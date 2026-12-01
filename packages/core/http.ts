@@ -67,6 +67,7 @@ import { decodeLabelImage, labelPrintInputSchema, labelVerifyInputSchema, printL
 import { listIntegrationHub, revokeProviderSecret, saveProviderSecret, testProviderConnection, updateIntegrationProvider, validateProviderConfig, type EnvMode, type LifecycleState, type ProviderDomain } from "./integrations-admin";
 import { assertStripeCheckoutAllowed, cancelPaypalManualInvoice, customerReportPaypalPaid, executeManualRefund, issuePaypalManualInvoice, listCustomerPaymentChannels, listPaypalManualQueue, reconcileStripeStatus, recordPaypalManualReceipt, requestPaypalManualInvoice, verifyPaypalManualPayment } from "./payment-providers";
 import { adminCancelOcrJob, adminListOcrJobs, adminOcrDiagnostics, adminRetryOcrJob, adminTestOcrExtract, confirmOcrCandidates, enqueueOcrJob, getCustomerOcrAvailability, getOcrJobDetail, listCustomerOcrJobs, mergeOcrCandidates, retryOcrJob, splitOcrCandidate, updateOcrCandidate } from "./ocr";
+import { attachPurchaseMaterial, attachPurchaseMaterialSchema, confirmPurchaseMaterial, confirmPurchaseMaterialSchema, confirmSizeChartSpec, confirmSizeChartSpecSchema, createSizeChartDraft, createSizeChartDraftSchema, getSizeChartSpecDetail, listCustomerPurchaseMaterials, listCustomerSizeChartSpecs, reviseSizeChartSpec, staffListOrderMaterialsAndSpecs, updateSizeChartDraft, updateSizeChartDraftSchema } from "./size-chart-spec";
 import { appendOrderOperationNote, appendTaskOperationNote } from "./order-operation-notes";
 import { operationNoteLimit } from "./order-note-limits";
 
@@ -1688,6 +1689,49 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const bytes=Buffer.from(await file.arrayBuffer());
     const mime=file.type || (file.name.toLowerCase().endsWith(".pdf") ? "application/pdf" : "image/png");
     return json(await transaction(db=>adminTestOcrExtract(db,a,hash(getCookie(req,"session")),{bytes,mime,provider_key:providerKey})));
+  }
+
+  // ---------- TASK-206 Structured Size Charts & Optional Purchase Materials ----------
+  if(method==="GET" && path==="/me/size-charts") {
+    const sg=url.searchParams.get("service_group_id")?idSchema.parse(url.searchParams.get("service_group_id")):undefined;
+    const ord=url.searchParams.get("order_id")?idSchema.parse(url.searchParams.get("order_id")):undefined;
+    const stRaw=url.searchParams.get("status");
+    const st=stRaw?z.enum(["draft","confirmed","superseded","archived"]).parse(stRaw):undefined;
+    return json(await transaction(db=>listCustomerSizeChartSpecs(db,actorRequired(actor),{service_group_id:sg,order_id:ord,status:st})));
+  }
+  const scDetail=path.match(/^\/me\/size-charts\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && scDetail) {
+    return json(await transaction(db=>getSizeChartSpecDetail(db,actorRequired(actor),idSchema.parse(scDetail[1]))));
+  }
+  if(method==="POST" && path==="/me/size-charts") {
+    return extraWrite(req,path,actor,createSizeChartDraftSchema,(db,a,b)=>createSizeChartDraft(db,a,b),201);
+  }
+  if(method==="PATCH" && scDetail) {
+    return extraWrite(req,path,actor,updateSizeChartDraftSchema,(db,a,b)=>updateSizeChartDraft(db,a,idSchema.parse(scDetail[1]),b));
+  }
+  const scConfirm=path.match(/^\/me\/size-charts\/([a-f0-9-]{36})\/confirm$/i);
+  if(method==="POST" && scConfirm) {
+    return extraWrite(req,path,actor,confirmSizeChartSpecSchema,(db,a,b)=>confirmSizeChartSpec(db,a,idSchema.parse(scConfirm[1]),b));
+  }
+  const scRevise=path.match(/^\/me\/size-charts\/([a-f0-9-]{36})\/revise$/i);
+  if(method==="POST" && scRevise) {
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>reviseSizeChartSpec(db,a,idSchema.parse(scRevise[1])),201);
+  }
+  if(method==="GET" && path==="/me/purchase-materials") {
+    const sg=url.searchParams.get("service_group_id")?idSchema.parse(url.searchParams.get("service_group_id")):undefined;
+    const ord=url.searchParams.get("order_id")?idSchema.parse(url.searchParams.get("order_id")):undefined;
+    return json(await transaction(db=>listCustomerPurchaseMaterials(db,actorRequired(actor),{service_group_id:sg,order_id:ord})));
+  }
+  if(method==="POST" && path==="/me/purchase-materials") {
+    return extraWrite(req,path,actor,attachPurchaseMaterialSchema,(db,a,b)=>attachPurchaseMaterial(db,a,b),201);
+  }
+  const pmConfirm=path.match(/^\/me\/purchase-materials\/([a-f0-9-]{36})\/confirm$/i);
+  if(method==="POST" && pmConfirm) {
+    return extraWrite(req,path,actor,confirmPurchaseMaterialSchema,(db,a,b)=>confirmPurchaseMaterial(db,a,idSchema.parse(pmConfirm[1]),b));
+  }
+  const staffMats=path.match(/^\/staff\/orders\/([a-f0-9-]{36})\/materials-and-specs$/i);
+  if(method==="GET" && staffMats) {
+    return json(await transaction(db=>staffListOrderMaterialsAndSpecs(db,actorRequired(actor),idSchema.parse(staffMats[1]))));
   }
 
   // ---------- TASK-194B & TASK-178 Admin Governance Routes ----------

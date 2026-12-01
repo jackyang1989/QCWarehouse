@@ -1340,9 +1340,19 @@ async function loadOwnedCartBundle(db: DB, orgId: string, cartId: string) {
               c.name_en AS catalog_name_en,
               c.name_zh AS catalog_name_zh,
               c.category_slug AS catalog_category_slug,
-              c.group_code AS catalog_group_code
+              c.group_code AS catalog_group_code,
+              sp.spec_code AS active_spec_code,
+              sp.version_no AS active_spec_version_no,
+              sp.title AS active_spec_title,
+              sp.status AS active_spec_status,
+              sp.unit AS active_spec_unit,
+              sp.measurement_basis AS active_spec_basis,
+              sp.evaluation_mode AS active_spec_evaluation_mode,
+              sp.spec_sha256 AS active_spec_sha256,
+              (SELECT count(*)::int FROM optional_purchase_materials opm WHERE opm.service_group_id = g.id AND opm.org_id = g.org_id) AS purchase_materials_count
        FROM commerce_service_groups g
        JOIN catalog_product_types c ON c.id = g.catalog_product_type_id
+       LEFT JOIN measurement_spec_versions sp ON sp.id = g.active_measurement_spec_version_id AND sp.org_id = g.org_id
        WHERE g.cart_id = $1 AND g.org_id = $2
        ORDER BY g.created_at ASC`,
       [cartId, orgId],
@@ -1379,6 +1389,21 @@ async function loadOwnedCartBundle(db: DB, orgId: string, cartId: string) {
     cart,
     service_groups: groups.map((g): Record<string, any> => ({
       ...g,
+      measurement_spec_mode: g.measurement_spec_mode ?? "record_actual_only",
+      active_measurement_spec: g.active_measurement_spec_version_id
+        ? {
+            id: g.active_measurement_spec_version_id,
+            spec_code: g.active_spec_code,
+            version_no: g.active_spec_version_no,
+            title: g.active_spec_title,
+            status: g.active_spec_status,
+            unit: g.active_spec_unit,
+            measurement_basis: g.active_spec_basis,
+            evaluation_mode: g.active_spec_evaluation_mode,
+            spec_sha256: g.active_spec_sha256,
+          }
+        : null,
+      purchase_materials_count: Number(g.purchase_materials_count ?? 0),
       module_coverages: coveragesByGroup.get(String(g.id)) ?? [],
     })),
     receivable_links: receivableLinks,

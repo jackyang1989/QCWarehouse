@@ -5,6 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatCurrencyFact, localizeErrorCode } from "../packages/core/i18n/messages";
 import type { EnabledLocale } from "../packages/core/locale-contract";
+import { CustomerSizeChartPanel } from "./customer-size-chart-panel";
 import { useLocale } from "./i18n-client";
 import { request, RequestError, Tag } from "./ui";
 
@@ -147,6 +148,19 @@ type CartServiceGroup = {
   quoted_total_cents: number | null;
   manual_quote_required: boolean;
   manual_quote_reasons: string[];
+  measurement_spec_mode?: "record_actual_only" | "confirmed_spec";
+  active_measurement_spec?: {
+    id: string;
+    spec_code: string;
+    version_no: number;
+    title: string;
+    status: string;
+    unit: string;
+    measurement_basis: string;
+    evaluation_mode: string;
+    spec_sha256: string | null;
+  } | null;
+  purchase_materials_count?: number;
   module_coverages: Array<{
     module_code: string;
     coverage_qty: number;
@@ -324,12 +338,14 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
     }
   }
 
-  async function refreshAll(alsoReprice = false, overrideCartId?: string) {
+  async function refreshAll(alsoReprice = false, overrideCartId?: string, silent = false) {
     const seq = ++refreshSeqRef.current;
-    setLoading(true);
-    setErr("");
-    setSummary(null);
-    setCheckoutResult(null);
+    if (!silent) {
+      setLoading(true);
+      setErr("");
+      setSummary(null);
+      setCheckoutResult(null);
+    }
     try {
       const targetCartQuery = overrideCartId ?? requestedCartId;
       const cartEndpoint = targetCartQuery ? `/cart?cart_id=${encodeURIComponent(targetCartQuery)}` : "/cart";
@@ -1689,6 +1705,15 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                         <span>{zh ? "授权对所选抽检件执行破坏性验证" : "Authorize destructive testing on selected units"}</span>
                       </label>
                     )}
+
+                    <CustomerSizeChartPanel
+                      locale={locale}
+                      serviceGroupId={grp.id}
+                      groupLabel={grp.group_label}
+                      activeSpec={grp.active_measurement_spec ?? null}
+                      purchaseMaterialsCount={grp.purchase_materials_count ?? 0}
+                      onUpdated={() => void refreshAll(false, bundle.cart?.id, true)}
+                    />
                   </div>
                 );
               })}

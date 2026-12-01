@@ -183,6 +183,14 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.OCR_JOB_CANCELLED", "This OCR job was cancelled by an administrator.", "该 OCR 识别任务已被管理员取消。"),
   entry("error.OBJECT_NOT_READY", "Complete file upload before running OCR or accessing this object.", "请先完成文件上传与核验后再发起 OCR 识别或访问对象。"),
   entry("error.PROVIDER_ELIGIBILITY_BLOCKED", "Provider activation is blocked because required credentials or compliance checks are incomplete.", "供应商尚未满足启用条件（缺少有效凭证或未通过合规检查），已拦截启用。"),
+  entry("error.BODY_SIZE_CONFIRMATION_REQUIRED", "Body-size reference tables require explicit customer confirmation before locking as garment specs.", "检测到人体参考尺码线索，必须由客户人工确认转换逻辑后方可锁定为成衣质检规格。"),
+  entry("error.LOW_CONFIDENCE_OR_CONFLICT_UNCONFIRMED", "Review low-confidence cells and half/full circumference warnings before confirming this spec.", "请先核对并确认低置信度单元格及半围/整围语义冲突项后再锁定规格。"),
+  entry("error.SUGGESTED_TOLERANCE_CONFIRMATION_REQUIRED", "Explicitly confirm platform-suggested tolerance defaults before locking this spec.", "使用平台建议公差模板须经客户明确勾选确认后方可锁定。"),
+  entry("error.SPEC_VERSION_IMMUTABLE", "Confirmed measurement specs are locked; create a new revision to make changes.", "已确认锁定的尺码规格版本不可修改，请基于该版本创建新修订版。"),
+  entry("error.SPEC_TARGET_AND_TOLERANCE_REQUIRED", "Provide positive target values and +/- tolerances on every row, or select record_actual_only.", "规格模式下所有行均需填写正数目标值与公差，或切换为仅记录实测值。"),
+  entry("error.MIXED_UNIT_CONFLICT", "Conflicting cm and inch units detected; select a unified unit and verify rows.", "检测到 cm 与 inch 混合单位，请统一规格单位并核对行数据。"),
+  entry("error.HISTORY_REUSE_REQUIRES_CONFIRMED_SPEC", "Only confirmed or superseded spec versions can be reused.", "仅可复用已确认或已替代的历史正式规格版本。"),
+  entry("error.SPEC_REVISE_REQUIRES_CONFIRMED", "Only confirmed or superseded spec versions can be revised into a new version.", "仅可基于已确认或已替代的正式规格版本发起新修订。"),
   entry("error.SERVER_ERROR", "The operation failed. Please retry or contact support.", "系统处理失败，请重试或联系技术支持。"),
 
   // Unified Notifications & Three-Portal Bell

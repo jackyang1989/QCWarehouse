@@ -485,6 +485,18 @@ export async function authorizeMediaRead(db: DB, actor: Actor, id: string) {
       if (orgOrderAttachment) {
         return m;
       }
+      const orgSizeOrPurchaseAttachment = (
+        await db.query(
+          `select 1 from measurement_spec_versions where org_id=$2 and source_media_id=$1
+           union all
+           select 1 from optional_purchase_materials where org_id=$2 and media_id=$1
+           limit 1`,
+          [id, org]
+        )
+      ).rowCount;
+      if (orgSizeOrPurchaseAttachment) {
+        return m;
+      }
     }
     if (m.kind === "intake_open" && m.org_id === org && m.package_id) {
       return m;
@@ -552,6 +564,18 @@ export async function authorizeMediaRead(db: DB, actor: Actor, id: string) {
           [id]
         )
       ).rowCount;
+    const specOrPurchaseAttachment =
+      m.kind === "attachment" &&
+      actor.roles.some(r => ["receiver", "inspector", "reviewer", "support", "warehouse_admin", "super_admin"].includes(r)) &&
+      (
+        await db.query(
+          `select 1 from measurement_spec_versions where source_media_id=$1
+           union all
+           select 1 from optional_purchase_materials where media_id=$1 and warehouse_visible=true
+           limit 1`,
+          [id]
+        )
+      ).rowCount;
     const claimOuter =
       ["intake_outer", "label_photo"].includes(m.kind) &&
       m.org_id === null &&
@@ -578,6 +602,7 @@ export async function authorizeMediaRead(db: DB, actor: Actor, id: string) {
         complianceAttachment ||
         paymentProofAttachment ||
         orderAttachment ||
+        specOrPurchaseAttachment ||
         claimOuter ||
         m.uploaded_by === actor.id ||
         (actor.roles.includes("super_admin") && m.kind !== "attachment") ||
