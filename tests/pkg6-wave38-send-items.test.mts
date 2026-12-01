@@ -1,0 +1,1042 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import Stripe from "stripe";
+
+const target = process.env.TEST_DATABASE_URL;
+assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
+const targetUrl = URL.parse(target);
+assert(targetUrl && ["postgres:", "postgresql:"].includes(targetUrl.protocol), "Expected a PostgreSQL test URL.");
+const databaseName = decodeURIComponent(targetUrl.pathname.slice(1));
+assert(/^qcw_test(?:-[a-z0-9-]+)?$/.test(databaseName), "Use a dedicated qcw_test database.");
+const appDatabase = process.env.DATABASE_URL ? URL.parse(process.env.DATABASE_URL) : null;
+assert.notEqual(
+  databaseName,
+  appDatabase && decodeURIComponent(appDatabase.pathname.slice(1)),
+  "The test database must be separate from the application database.",
+);
+
+process.env.DATABASE_URL = target;
+process.env.QCW_DEMO = "1";
+process.env.NODE_ENV = "test";
+const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
+
+const { handle } = await import("../packages/core/http");
+const { pool } = await import("../packages/db");
+const { registerStripeClientFactory } = await import("../packages/core/payment-merchants");
+const { localizeErrorCode } = await import("../packages/core/i18n/messages");
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+const KEY_A = "sk_test_wave38_alpha_0001";
+const WHSEC_A = "whsec_wave38_alpha_0001";
+const ACCT_A = "acct_wave38_alpha";
+
+type MockSession = {
+  id: string;
+  url: string;
+  status: "open" | "complete" | "expired";
+  payment_status: "unpaid" | "paid";
+  amount_total: number;
+  currency: string;
+  livemode: boolean;
+  payment_intent: string;
+  metadata: Record<string, string>;
+};
+
+let seqCounter = 1;
+const mockSessions = new Map<string, MockSession>();
+
+registerStripeClientFactory(() => {
+  return {
+    accounts: {
+      async retrieve() {
+        return { id: ACCT_A };
+      },
+    },
+    checkout: {
+      sessions: {
+        async create(params: Stripe.Checkout.SessionCreateParams) {
+          const n = seqCounter++;
+          const id = `cs_test_w38_${n}`;
+          const pi = `pi_w38_${n}`;
+          const amount = params.line_items?.[0]?.price_data?.unit_amount ?? 0;
+          const sess: MockSession = {
+            id,
+            url: `https://checkout.stripe.com/c/pay/${id}`,
+            status: "open",
+            payment_status: "unpaid",
+            amount_total: amount,
+            currency: "usd",
+            livemode: false,
+            payment_intent: pi,
+            metadata: (params.metadata ?? {}) as Record<string, string>,
+          };
+          mockSessions.set(id, sess);
+          return sess;
+        },
+        async retrieve(id: string) {
+          const sess = mockSessions.get(id);
+          assert(sess, `Missing mock session ${id}`);
+          return sess;
+        },
+        async expire(id: string) {
+          const sess = mockSessions.get(id)!;
+          sess.status = "expired";
+          return sess;
+        },
+      },
+    },
+    paymentIntents: {
+      async retrieve(piId: string) {
+        const sess = [...mockSessions.values()].find((s) => s.payment_intent === piId)!;
+        const chargeId = `ch_${piId}`;
+        return {
+          id: piId,
+          status: "succeeded",
+          livemode: false,
+          amount_received: sess.amount_total,
+          currency: "usd",
+          metadata: sess.metadata,
+          latest_charge: {
+            id: chargeId,
+            paid: true,
+            livemode: false,
+            amount: sess.amount_total,
+            currency: "usd",
+            payment_intent: piId,
+            receipt_url: `https://pay.stripe.com/receipts/${chargeId}`,
+          },
+        };
+      },
+    },
+    events: {
+      async list() {
+        return { data: [], has_more: false };
+      },
+    },
+  } as unknown as Stripe;
+});
+
+class Client {
+  private jar = new Map<string, string>();
+  async fetch(
+    path: string,
+    body?: unknown,
+    method = body === undefined ? "GET" : "POST",
+    expected = 200,
+    key = randomUUID(),
+  ) {
+    const csrf = this.jar.get("qcw_csrf");
+    const req = new Request(`${appOrigin}/api/v1${path}`, {
+      method,
+      headers: {
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(this.jar.size ? { cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ") } : {}),
+        ...(method === "GET" || !csrf ? {} : { "x-csrf-token": csrf }),
+        ...(method === "GET" ? {} : { "idempotency-key": key }),
+        origin: appOrigin,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const res = await handle(req, path.split("?")[0]);
+    for (const h of res.headers.getSetCookie()) {
+      const [kv] = h.split(";");
+      const i = kv.indexOf("=");
+      const k = kv.slice(0, i);
+      const v = kv.slice(i + 1);
+      if (v) this.jar.set(k, v);
+      else this.jar.delete(k);
+    }
+    const text = await res.text();
+    const parsed = text ? JSON.parse(text) : {};
+    assert.equal(res.status, expected, `${method} ${path} expected ${expected} got ${res.status}: ${text}`);
+    return { status: res.status, body: parsed };
+  }
+
+  async loginWithMfa(email: string, freshMfa = true) {
+    const { body: otp } = await this.fetch("/auth/otp/request", { email }, "POST", 202);
+    const { body: out } = await this.fetch(
+      "/auth/otp/verify",
+      { challenge_id: otp.challenge_id, code: otp.demo_code },
+      "POST",
+      200,
+    );
+    const cookie = this.jar.get("session");
+    if (cookie) {
+      await pool.query(
+        freshMfa
+          ? "update sessions set mfa_at = now() where token_hash = $1"
+          : "update sessions set mfa_at = now() - interval '2 hours' where token_hash = $1",
+        [sha256(cookie)],
+      );
+    }
+    return out;
+  }
+}
+
+async function postSignedWebhook(path: string, eventObj: Stripe.Event, whsec: string, expected = 200) {
+  const payload = JSON.stringify(eventObj);
+  const sig = Stripe.webhooks.generateTestHeaderString({ payload, secret: whsec });
+  const req = new Request(`${appOrigin}/api/v1${path}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "stripe-signature": sig,
+    },
+    body: payload,
+  });
+  const res = await handle(req, path);
+  const data = await res.json();
+  assert.equal(res.status, expected, `Webhook ${path} expected ${expected} got ${res.status}: ${JSON.stringify(data)}`);
+  return data;
+}
+
+function makeCheckoutCompletedEvent(sess: MockSession, accountId: string): Stripe.Event {
+  return {
+    id: `evt_${randomUUID().replace(/-/g, "").slice(0, 20)}`,
+    object: "event",
+    api_version: "2024-06-20",
+    created: Math.floor(Date.now() / 1000) - 5,
+    account: accountId,
+    livemode: false,
+    pending_webhooks: 1,
+    request: { id: null, idempotency_key: null },
+    type: "checkout.session.completed",
+    data: {
+      object: {
+        id: sess.id,
+        object: "checkout.session",
+        amount_total: sess.amount_total,
+        currency: "usd",
+        livemode: false,
+        payment_status: "paid",
+        status: "complete",
+        payment_intent: sess.payment_intent,
+        metadata: sess.metadata,
+      } as unknown as Stripe.Checkout.Session,
+    },
+  };
+}
+
+async function createIsolatedCustomer(email: string, orgName: string, recCode: string) {
+  const userId = randomUUID();
+  const orgId = randomUUID();
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'en', 'active')`, [userId, orgName]);
+  const emailId = randomUUID();
+  await pool.query(
+    `INSERT INTO user_emails (id, user_id, original_email, normalized_email, is_primary, login_enabled, verified_at)
+     VALUES ($1, $2, $3::text, $4::citext, true, true, now())`,
+    [emailId, userId, email, email],
+  );
+  await pool.query(
+    `INSERT INTO auth_identities (id, user_id, email_id, provider, issuer, subject, status, linked_at)
+     VALUES ($1, $2, $3, 'email_otp', 'qcwarehouse', $4, 'active', now())`,
+    [randomUUID(), userId, emailId, emailId],
+  );
+  await pool.query(`INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')`, [orgId, orgName]);
+  await pool.query(`INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')`, [userId, orgId]);
+  await pool.query(`INSERT INTO customer_receiving_profiles (user_id, org_id, receiving_code) VALUES ($1, $2, $3)`, [
+    userId,
+    orgId,
+    recCode,
+  ]);
+  await pool.query(`INSERT INTO customer_receiving_code_history (org_id, user_id, receiving_code, status) VALUES ($1, $2, $3, 'active')`, [
+    orgId,
+    userId,
+    recCode,
+  ]);
+  return { userId, orgId, email, receivingCode: recCode };
+}
+
+const fullAcks = {
+  terms_accepted: true,
+  scope_limitations_accepted: true,
+  storage_policy_accepted: true,
+  no_aql_certification_accepted: true,
+};
+
+let adminClient: Client;
+let reviewerClient: Client;
+let receivingClient: Client;
+let receivingId: string;
+let customerA: { userId: string; orgId: string; email: string; receivingCode: string };
+let customerB: { userId: string; orgId: string; email: string; receivingCode: string };
+let clientA: Client;
+let clientB: Client;
+let tShirtId: string;
+let merchantAId: string;
+let initialAddressId: string;
+
+async function createAndSettleCartOrder(
+  client: Client,
+  owner: { userId: string; orgId: string },
+  productTypeId: string,
+  qty: number,
+  groupLabel: string,
+  withMaterial = false,
+) {
+  const created = await client.fetch("/me/commerce/carts", { ui_locale_at_creation: "en-US" }, "POST", 201);
+  const cartId = created.body.cart.id as string;
+
+  const { body: grp } = await client.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "inspection",
+      group_label: groupLabel,
+      catalog_product_type_id: productTypeId,
+      expected_inbound_qty: qty,
+      purchased_base_inspection_qty: qty,
+      preset: "basic",
+      module_coverages: [],
+    },
+    "POST",
+    201,
+  );
+  const groupId = grp.service_group.id as string;
+
+  let materialId: string | undefined;
+  if (withMaterial) {
+    const mediaId = randomUUID();
+    await pool.query(
+      `INSERT INTO media_assets (id, org_id, kind, object_key, mime, size_bytes, sha256, status, uploaded_by)
+       VALUES ($1, $2, 'attachment', $3, 'application/pdf', 1200, $4, 'ready', $5)`,
+      [mediaId, owner.orgId, `test/${mediaId}.pdf`, "a".repeat(64), owner.userId],
+    );
+    materialId = randomUUID();
+    await pool.query(
+      `INSERT INTO optional_purchase_materials (id, org_id, service_group_id, material_kind, media_id, original_filename, customer_note, confirmation_status, created_by)
+       VALUES ($1, $2, $3, 'pdf', $4, 'factory-po-wave38.pdf', 'Step 2 uploaded doc', 'confirmed', $5)`,
+      [materialId, owner.orgId, groupId, mediaId, owner.userId],
+    );
+  }
+
+  let orderId = "";
+  let orderPublicNo = "";
+  let paymentId = "";
+
+  process.env.QCW_DEMO = "0";
+  try {
+    const payRes = await client.fetch(
+      `/cart/${cartId}/pay`,
+      {
+        channel: "stripe",
+        report_locale_set: ["en-US", "zh-CN"],
+        primary_report_locale: "zh-CN",
+        acknowledgements: fullAcks,
+      },
+      "POST",
+      200,
+    );
+    orderId = payRes.body.order_id as string;
+    orderPublicNo = payRes.body.order_public_no as string;
+    paymentId = payRes.body.attempt_id as string;
+  } finally {
+    process.env.QCW_DEMO = "1";
+  }
+
+  const pRow = (
+    await pool.query<{ provider_ref: string }>(`SELECT provider_ref FROM payments WHERE id = $1`, [paymentId])
+  ).rows[0]!;
+  const sessionId = pRow.provider_ref;
+
+  // Verify pre-payment boundary before settling webhook
+  const prePay = await client.fetch(`/orders/${orderId}/send-items`);
+  assert.equal(prePay.body.unlocked, false);
+  assert.equal(prePay.body.order.send_items_status, "awaiting_payment");
+  assert.equal(prePay.body.service_groups.length, 0);
+
+  const prePayErr = await client.fetch(
+    `/orders/${orderId}/parcels`,
+    { tracking_no: "SFUNPAID123456" },
+    "POST",
+    409,
+  );
+  assert.equal(prePayErr.body.error.code, "PAYMENT_REQUIRED_FOR_SEND_ITEMS");
+
+  const sess = mockSessions.get(sessionId)!;
+  sess.status = "complete";
+  sess.payment_status = "paid";
+  process.env.QCW_DEMO = "0";
+  try {
+    await postSignedWebhook(
+      "/webhooks/stripe/stripe-w38-a",
+      makeCheckoutCompletedEvent(sess, ACCT_A),
+      WHSEC_A,
+      200,
+    );
+  } finally {
+    process.env.QCW_DEMO = "1";
+  }
+
+  return { cartId, groupId, orderId, orderPublicNo, materialId };
+}
+
+before(async () => {
+  const actual = await pool.query<{ name: string }>("select current_database() name");
+  assert.equal(actual.rows[0].name, databaseName);
+  await pool.query("drop schema if exists public cascade; create schema public;");
+  for (const args of [
+    ["--env-file-if-exists=.env", "scripts/migrate.mjs"],
+    ["--env-file-if-exists=.env", "--import", "tsx", "scripts/demo.ts"],
+  ]) {
+    execFileSync(process.execPath, args, { env: process.env, stdio: "pipe" });
+  }
+  await pool.query("delete from verification_challenges where target_email::text = any($1::text[])", [
+    ["admin@qcw.test", "inspector@qcw.test", "reviewer@qcw.test", "receiving@qcw.test", "finance@qcw.test"],
+  ]);
+
+  adminClient = new Client();
+  await adminClient.loginWithMfa("admin@qcw.test", true);
+  await adminClient.fetch("/staff/admin/knowledge/seed-init", {}, "POST", 200);
+  await adminClient.fetch("/staff/admin/measurement-templates/seed-init", {}, "POST", 200);
+  await adminClient.fetch("/staff/admin/pricing/seed-init", {}, "POST", 200);
+
+  const capTool = await adminClient.fetch(
+    "/staff/admin/capabilities",
+    { code: "measurement_tool", method: "calibrated_tape_ruler" },
+    "POST",
+    200,
+  );
+  reviewerClient = new Client();
+  await reviewerClient.loginWithMfa("reviewer@qcw.test", true);
+  await reviewerClient.fetch(`/staff/admin/capabilities/${capTool.body.id}/approve`, {}, "POST", 200);
+
+  const { body: modList } = await adminClient.fetch("/staff/admin/knowledge/entities/inspection_module");
+  await reviewerClient.fetch(
+    "/staff/admin/knowledge/entities/inspection_module/batch-publish",
+    {
+      ids: modList.items.map((m: { id: string }) => m.id),
+      public_sellable: true,
+      note: "Publish modules for Wave 38",
+    },
+    "POST",
+    200,
+  );
+
+  const { body: mtList } = await adminClient.fetch("/staff/admin/measurement-templates");
+  await reviewerClient.fetch(
+    "/staff/admin/measurement-templates/batch-publish",
+    {
+      ids: (mtList.templates ?? []).map((t: { id: string }) => t.id),
+      note: "Publish measurement templates for Wave 38",
+    },
+    "POST",
+    200,
+  );
+
+  const { body: ptList } = await adminClient.fetch("/staff/admin/knowledge/entities/product_type");
+  const apparelPts = ptList.items
+    .filter((p: { category_slug: string }) => p.category_slug === "apparel")
+    .map((p: { id: string }) => p.id);
+  await reviewerClient.fetch(
+    "/staff/admin/knowledge/entities/product_type/batch-publish",
+    {
+      ids: apparelPts,
+      public_sellable: true,
+      note: "Publish apparel product types for Wave 38",
+    },
+    "POST",
+    200,
+  );
+
+  const { body: booksRes } = await adminClient.fetch("/staff/admin/pricing/books");
+  const book = booksRes.books.find((b: { code: string }) => b.code === "apparel_modular_usd");
+  assert(book, "Expected apparel_modular_usd book");
+  await adminClient.fetch(`/staff/admin/pricing/books/${book.id}/submit`, { note: "wave38 seed" }, "POST", 200);
+  await reviewerClient.fetch(`/staff/admin/pricing/books/${book.id}/publish`, { note: "wave38 publish" }, "POST", 200);
+
+  tShirtId = (await pool.query<{ id: string }>(`SELECT id FROM catalog_product_types WHERE code = 't_shirt' LIMIT 1`)).rows[0]!.id;
+  receivingClient = new Client();
+  await receivingClient.loginWithMfa("receiving@qcw.test", true);
+  receivingId = (
+    await pool.query<{ user_id: string }>(
+      `SELECT u.id AS user_id FROM users u JOIN user_emails e ON e.user_id = u.id WHERE e.normalized_email = 'receiving@qcw.test'`,
+    )
+  ).rows[0]!.user_id;
+
+  const leA = await adminClient.fetch(
+    "/staff/admin/legal-entities",
+    {
+      entity_code: "QCW-W38-A",
+      entity_type: "company",
+      public_trade_name: "QCW Wave 38 HK",
+      legal_name: "QCW Wave 38 HK Ltd",
+      jurisdiction: "HK",
+      registration_no: "BR-HK-W38-0001",
+      contact_email: "alpha-w38@qcw.test",
+      service_address: "Suite 10, Central, Hong Kong",
+    },
+    "POST",
+    201,
+  );
+  const leAId = leA.body.id as string;
+  await adminClient.fetch(
+    `/staff/admin/legal-entities/${leAId}/activate`,
+    { is_default_for_new_orders: true, reason: "Activate Legal Entity A for Wave 38" },
+    "POST",
+    200,
+  );
+
+  const mA = await adminClient.fetch(
+    "/staff/admin/merchant-instances",
+    {
+      instance_code: "stripe-w38-a",
+      provider: "stripe",
+      environment: "sandbox",
+      legal_entity_id: leAId,
+      external_account_id: ACCT_A,
+      supported_currencies: ["USD"],
+      settlement_account_masked: "ZA Bank ****3801",
+      status: "accepting_new",
+      is_primary_for_new_orders: true,
+    },
+    "POST",
+    201,
+  );
+  merchantAId = mA.body.id as string;
+  await adminClient.fetch(`/staff/admin/payments/merchants/${merchantAId}/secrets`, { secret_name: "secret_key", secret_value: KEY_A });
+  await adminClient.fetch(`/staff/admin/payments/merchants/${merchantAId}/secrets`, { secret_name: "webhook_secret", secret_value: WHSEC_A });
+
+  for (const kind of ["terms", "privacy", "restricted_items", "report_notice"] as const) {
+    const dt = await adminClient.fetch(
+      "/staff/admin/terms",
+      {
+        kind,
+        version: `2026.12-${randomUUID().slice(0, 6)}`,
+        content_md: `# QC Warehouse ${kind} Policy\nEffective production legal terms for ${kind}.`,
+      },
+      "POST",
+      201,
+    );
+    await adminClient.fetch(`/staff/admin/terms/${dt.body.id}/publish`, {});
+  }
+
+  customerA = await createIsolatedCustomer(`w38-a-${randomUUID().slice(0, 6)}@qcw.test`, "Wave38 Cust A", `QCW-W38A-${randomUUID().slice(0, 4).toUpperCase()}`);
+  customerB = await createIsolatedCustomer(`w38-b-${randomUUID().slice(0, 6)}@qcw.test`, "Wave38 Cust B", `QCW-W38B-${randomUUID().slice(0, 4).toUpperCase()}`);
+  clientA = new Client();
+  await clientA.loginWithMfa(customerA.email, true);
+  clientB = new Client();
+  await clientB.loginWithMfa(customerB.email, true);
+
+  // Configure an authoritative non-demo default warehouse address so QCW_DEMO="0" settlement captures address_id cleanly
+  initialAddressId = randomUUID();
+  await pool.query(`UPDATE warehouse_addresses SET is_default = false, active = false WHERE is_default = true`);
+  await pool.query(
+    `INSERT INTO warehouse_addresses (id, address_zh, address_en, contact_name, contact_phone, active, is_default)
+     VALUES ($1, '广东省佛山市南海区桂城街道华南质检1号仓', 'Bay 1, South China QC Hub, Guicheng, Nanhai, Foshan, Guangdong', 'QCW Hub 1', '13800007777', true, true)`,
+    [initialAddressId],
+  );
+});
+
+after(async () => {
+  registerStripeClientFactory(null);
+  await pool.end();
+});
+
+test("T38-1: Pre-payment boundary, settlement auto-unlock, group short codes, material reuse, and i18n", async () => {
+  const ord1 = await createAndSettleCartOrder(clientA, customerA, tShirtId, 10, "W38 Heavyweight Tee", true);
+
+  const ctxRes = await clientA.fetch(`/orders/${ord1.orderId}/send-items`);
+  assert.equal(ctxRes.body.unlocked, true);
+  assert.equal(ctxRes.body.order.state, "awaiting_samples");
+  assert.equal(ctxRes.body.receiving.receiving_code, customerA.receivingCode);
+  assert.equal(ctxRes.body.receiving.no_special_qc_label_required, true);
+  assert(ctxRes.body.receiving.supplier_instructions_zh.includes(customerA.receivingCode));
+  assert(ctxRes.body.receiving.supplier_instructions_en.includes(customerA.receivingCode));
+
+  assert.equal(ctxRes.body.service_groups.length, 1);
+  const sg = ctxRes.body.service_groups[0];
+  assert.equal(sg.group_short_code, `${ord1.orderPublicNo}-G1`);
+  assert.equal(sg.purchase_materials.length, 1);
+  assert.equal(sg.purchase_materials[0].id, ord1.materialId);
+  assert(ctxRes.body.receiving.supplier_instructions_zh.includes(sg.group_short_code));
+
+  // Verify group_short_code is immutable in PostgreSQL once populated
+  await assert.rejects(
+    () => pool.query(`UPDATE commerce_service_groups SET group_short_code = 'G-MUTATED' WHERE id = $1`, [ord1.groupId]),
+    /group_short_code is immutable once assigned/,
+  );
+
+  // Cross-tenant isolation check
+  await clientB.fetch(`/orders/${ord1.orderId}/send-items`, undefined, "GET", 404);
+  await clientB.fetch(`/orders/${ord1.orderId}/parcels`, { tracking_no: "SFWRONGORG99" }, "POST", 404);
+
+  // Verify i18n registration for Wave 38 error codes
+  for (const errCode of [
+    "PAYMENT_REQUIRED_FOR_SEND_ITEMS",
+    "PARCEL_LOCKED_AFTER_RECEIPT",
+    "ATTRIBUTION_QTY_MISMATCH",
+    "TRACKING_CLAIM_CONFLICT",
+  ]) {
+    const enMsg = localizeErrorCode(errCode, "en-US");
+    const zhMsg = localizeErrorCode(errCode, "zh-CN");
+    assert(enMsg && zhMsg && enMsg !== zhMsg, `Missing bilingual error message for ${errCode}`);
+  }
+});
+
+test("T38-2: Zero-OCR multi-parcel registration, delivery preferences, pre-receipt edit & post-receipt lock", async () => {
+  const ord = await createAndSettleCartOrder(clientA, customerA, tShirtId, 12, "W38 Multi-Parcel Tee", true);
+
+  // Update batch delivery preferences
+  const prefRes = await clientA.fetch(`/orders/${ord.orderId}/send-items/preferences`, {
+    allow_partial_batch_inspection: true,
+    batch_delivery_mode: "independent_first",
+    tracking_pending_declared: false,
+    customer_shipping_note: "Split 2 cartons cleanly",
+  });
+  assert.equal(prefRes.body.allow_partial_batch_inspection, true);
+  assert.equal(prefRes.body.customer_shipping_note, "Split 2 cartons cleanly");
+
+  // Register 2 parcels in one batch directly without any OCR upload
+  const regRes = await clientA.fetch(
+    `/orders/${ord.orderId}/parcels`,
+    {
+      parcels: [
+        {
+          tracking_no: "SFW38MULTI001",
+          carrier_code: "sf",
+          service_group_ids: [ord.groupId],
+          expected_parcel_qty: 6,
+          supplier_alias: "Supplier Alpha",
+          po_ref: "PO-W38-A",
+          purchase_material_ids: [ord.materialId!],
+        },
+        {
+          tracking_no: "YTOW38MULTI002",
+          carrier_code: "yto",
+          service_group_ids: [ord.groupId],
+          expected_parcel_qty: 6,
+          supplier_alias: "Supplier Beta",
+        },
+      ],
+    },
+    "POST",
+    201,
+  );
+  assert.equal(regRes.body.parcels.length, 2);
+  const advice1Id = regRes.body.parcels[0].advice_id as string;
+
+  // Edit binding while parcel is still pre-receipt
+  const patchRes = await clientA.fetch(
+    `/orders/${ord.orderId}/parcels/${advice1Id}/binding`,
+    {
+      service_group_ids: [ord.groupId],
+      expected_parcel_qty: 8,
+      supplier_alias: "Supplier Alpha Revised",
+    },
+    "PATCH",
+    200,
+  );
+  assert.deepEqual(patchRes.body.service_group_ids, [ord.groupId]);
+
+  // Simulate physical warehouse check-in for advice1Id
+  const pkgId = randomUUID();
+  await pool.query(
+    `INSERT INTO packages (id, code, org_id, advice_id, received_by, received_at, received_quantity, state)
+     VALUES ($1, $2, $3, $4, $5, now(), 8, 'checked_in')`,
+    [pkgId, `P-W38-${pkgId.slice(0, 6)}`, customerA.orgId, advice1Id, receivingId],
+  );
+
+  // Reload context -> advice1Id is now locked
+  const ctxAfterReceipt = await clientA.fetch(`/orders/${ord.orderId}/send-items`);
+  const p1 = ctxAfterReceipt.body.parcels.find((p: { advice_id: string }) => p.advice_id === advice1Id);
+  assert.equal(p1.editable_bindings, false);
+
+  const lockErr = await clientA.fetch(
+    `/orders/${ord.orderId}/parcels/${advice1Id}/binding`,
+    { service_group_ids: [ord.groupId], expected_parcel_qty: 4 },
+    "PATCH",
+    409,
+  );
+  assert.equal(lockErr.body.error.code, "PARCEL_LOCKED_AFTER_RECEIPT");
+});
+
+test("T38-3: T59 historical warehouse address snapshot protection & T63 zero-order pre-arrived parcel post-linking", async () => {
+  const ord1 = await createAndSettleCartOrder(clientA, customerA, tShirtId, 5, "W38 Historical Addr Tee", false);
+
+  // Register parcel under initial warehouse address
+  const reg = await clientA.fetch(
+    `/orders/${ord1.orderId}/parcels`,
+    {
+      tracking_no: "SFW38HISTADDR01",
+      carrier_code: "sf",
+      service_group_ids: [ord1.groupId],
+      expected_parcel_qty: 5,
+    },
+    "POST",
+    201,
+  );
+  const adviceId = reg.body.parcels[0].advice_id as string;
+
+  // Trigger DB immutability test on frozen snapshot
+  await assert.rejects(
+    () =>
+      pool.query(
+        `UPDATE order_send_items_configs SET receiving_address_snapshot = '{"tampered":true}'::jsonb WHERE order_id = $1`,
+        [ord1.orderId],
+      ),
+    /Frozen receiving_address_snapshot on order_send_items_configs is immutable/,
+  );
+
+  // Rotate default warehouse address to a new active address
+  const newAddrId = randomUUID();
+  await pool.query(`UPDATE warehouse_addresses SET is_default = false, active = false WHERE id = $1`, [initialAddressId]);
+  await pool.query(
+    `INSERT INTO warehouse_addresses (id, address_zh, address_en, contact_name, contact_phone, active, is_default)
+     VALUES ($1, '广东省东莞市南城街道新仓88号', '88 Nancheng New Hub, Dongguan, Guangdong', 'QCW New Hub', '13900008888', true, true)`,
+    [newAddrId],
+  );
+
+  // Old order frozen snapshot remains on initialAddressId & address_rotated = true
+  const rotatedCtx = await clientA.fetch(`/orders/${ord1.orderId}/send-items`);
+  assert.equal(rotatedCtx.body.receiving.address_rotated, true);
+  assert.equal(rotatedCtx.body.receiving.order_frozen_snapshot.address_id, initialAddressId);
+  assert.equal(rotatedCtx.body.receiving.current_default_address.id, newAddrId);
+  const oldParcel = rotatedCtx.body.parcels.find((p: { advice_id: string }) => p.advice_id === adviceId);
+  assert.equal(oldParcel.address_id, initialAddressId);
+  assert.equal(oldParcel.address_snapshot_is_historical, true);
+
+  // Parcel context endpoint also surfaces historical address flag + bindings
+  const pCtx = await clientA.fetch(`/me/parcels/${adviceId}/context`);
+  assert.equal(pCtx.body.address_id, initialAddressId);
+  assert.equal(pCtx.body.address_snapshot_is_historical, true);
+  assert.equal(pCtx.body.bindings.length, 1);
+
+  // T63: Unlinked parcel arrives before order exists -> linked later to newly paid order
+  const unlinkedReg = await clientA.fetch(
+    "/me/parcels",
+    {
+      address_id: newAddrId,
+      tracking_no: "ZTOW38ZEROORDER01",
+      carrier_code: "zto",
+    },
+    "POST",
+    201,
+  );
+  const unlinkedAdviceId = unlinkedReg.body.id as string;
+
+  const ord2 = await createAndSettleCartOrder(clientA, customerA, tShirtId, 4, "W38 Post-Link Order", false);
+  const preLinkCtx = await clientA.fetch(`/orders/${ord2.orderId}/send-items`);
+  assert(preLinkCtx.body.unlinked_parcels.some((u: { advice_id: string }) => u.advice_id === unlinkedAdviceId));
+
+  const linkRes = await clientA.fetch(`/orders/${ord2.orderId}/parcels/link`, {
+    advice_id: unlinkedAdviceId,
+    service_group_ids: [ord2.groupId],
+    expected_parcel_qty: 4,
+    supplier_alias: "Early Sender Co.",
+  });
+  assert.deepEqual(linkRes.body.service_group_ids, [ord2.groupId]);
+
+  const linkedCtx = await clientA.fetch(`/orders/${ord2.orderId}/send-items`);
+  assert(linkedCtx.body.parcels.some((p: { advice_id: string }) => p.advice_id === unlinkedAdviceId));
+
+  // Customer B cannot hijack Customer A's unlinked parcel
+  const ordB = await createAndSettleCartOrder(clientB, customerB, tShirtId, 2, "W38 CustB Order", false);
+  await clientB.fetch(
+    `/orders/${ordB.orderId}/parcels/link`,
+    { advice_id: unlinkedAdviceId, service_group_ids: [ordB.groupId] },
+    "POST",
+    404,
+  );
+});
+
+test("T38-4: Same-category multi-order photo disambiguation (RUX03/R04): split assignment, sum validation & uncommissioned hold", async () => {
+  const ordA1 = await createAndSettleCartOrder(clientA, customerA, tShirtId, 4, "Same-Cat Batch A1", false);
+  const ordA2 = await createAndSettleCartOrder(clientA, customerA, tShirtId, 2, "Same-Cat Batch A2", false);
+
+  const advRes = await clientA.fetch(
+    "/me/parcels",
+    {
+      address_id: (await pool.query<{ id: string }>(`SELECT id FROM warehouse_addresses WHERE is_default = true AND active = true LIMIT 1`)).rows[0]!.id,
+      tracking_no: "SFW38SAMECAT01",
+      carrier_code: "sf",
+    },
+    "POST",
+    201,
+  );
+  const adviceId = advRes.body.id as string;
+
+  const pkgId = randomUUID();
+  await pool.query(
+    `INSERT INTO packages (id, code, org_id, advice_id, received_by, received_at, received_quantity, state)
+     VALUES ($1, $2, $3, $4, $5, now(), 6, 'checked_in')`,
+    [pkgId, `P-ATTR-${pkgId.slice(0, 6)}`, customerA.orgId, adviceId, receivingId],
+  );
+  await pool.query(
+    `UPDATE tracking_records SET package_id = $1 WHERE advice_id = $2`,
+    [pkgId, adviceId],
+  );
+  const photoId = randomUUID();
+  await pool.query(
+    `INSERT INTO media_assets (id, org_id, package_id, kind, object_key, mime, size_bytes, sha256, status, uploaded_by)
+     VALUES ($1, $2, $3, 'intake_open', $4, 'image/jpeg', 2048, $5, 'ready', $6)`,
+    [photoId, customerA.orgId, pkgId, `test/${photoId}.jpg`, "b".repeat(64), receivingId],
+  );
+
+  // Warehouse receiving creates same-category multi-order photo attribution request
+  const reqCreate = await receivingClient.fetch(
+    `/staff/parcels/${pkgId}/attribution-requests`,
+    {
+      observed_qty: 6,
+      observed_summary: "6 black combed-cotton tees matching 2 same-category T-shirt orders",
+      photo_media_ids: [photoId],
+      candidates: [
+        { order_id: ordA1.orderId, service_group_id: ordA1.groupId, note: "Looks like A1 bulk" },
+        { order_id: ordA2.orderId, service_group_id: ordA2.groupId, note: "Looks like A2 follow-up" },
+      ],
+    },
+    "POST",
+    201,
+  );
+  const attrReqId = reqCreate.body.id as string;
+
+  // Customer A sees it inside attribution requests endpoint & parcel context
+  const listA = await clientA.fetch("/me/parcel-attribution-requests");
+  assert(listA.body.requests.some((r: { id: string }) => r.id === attrReqId));
+
+  // Cross-org Customer B cannot resolve it
+  await clientB.fetch(
+    `/me/parcel-attribution-requests/${attrReqId}/resolve`,
+    { action: "hold_as_uncommissioned", reason: "hijack attempt" },
+    "POST",
+    404,
+  );
+
+  // Sum mismatch (4 + 1 != 6) rejected with 422 ATTRIBUTION_QTY_MISMATCH
+  const mismatch = await clientA.fetch(
+    `/me/parcel-attribution-requests/${attrReqId}/resolve`,
+    {
+      action: "assign_targets",
+      targets: [
+        { order_id: ordA1.orderId, service_group_id: ordA1.groupId, allocated_qty: 4 },
+        { order_id: ordA2.orderId, service_group_id: ordA2.groupId, allocated_qty: 1 },
+      ],
+    },
+    "POST",
+    422,
+  );
+  assert.equal(mismatch.body.error.code, "ATTRIBUTION_QTY_MISMATCH");
+
+  // Duplicate target rejected with 422 DUPLICATE_ATTRIBUTION_TARGET
+  const dupTarget = await clientA.fetch(
+    `/me/parcel-attribution-requests/${attrReqId}/resolve`,
+    {
+      action: "assign_targets",
+      targets: [
+        { order_id: ordA1.orderId, service_group_id: ordA1.groupId, allocated_qty: 3 },
+        { order_id: ordA1.orderId, service_group_id: ordA1.groupId, allocated_qty: 3 },
+      ],
+    },
+    "POST",
+    422,
+  );
+  assert.equal(dupTarget.body.error.code, "DUPLICATE_ATTRIBUTION_TARGET");
+
+  // Valid split assignment (4 -> A1, 2 -> A2)
+  const resolved = await clientA.fetch(`/me/parcel-attribution-requests/${attrReqId}/resolve`, {
+    action: "assign_targets",
+    targets: [
+      { order_id: ordA1.orderId, service_group_id: ordA1.groupId, allocated_qty: 4 },
+      { order_id: ordA2.orderId, service_group_id: ordA2.groupId, allocated_qty: 2 },
+    ],
+    note: "4 pcs belong to A1, 2 pcs belong to A2",
+  });
+  assert.equal(resolved.body.status, "resolved_assigned");
+
+  const links = await pool.query<{ order_id: string }>(
+    `SELECT order_id FROM advice_orders WHERE advice_id = $1`,
+    [adviceId],
+  );
+  assert.equal(links.rowCount, 2);
+
+  // Double resolve returns 409 ATTRIBUTION_ALREADY_RESOLVED
+  const doubleRes = await clientA.fetch(
+    `/me/parcel-attribution-requests/${attrReqId}/resolve`,
+    { action: "hold_as_uncommissioned", reason: "double resolve" },
+    "POST",
+    409,
+  );
+  assert.equal(doubleRes.body.error.code, "ATTRIBUTION_ALREADY_RESOLVED");
+
+  // DB immutability trigger prevents reverting a resolved attribution request
+  await assert.rejects(
+    () => pool.query(`UPDATE parcel_attribution_requests SET status = 'pending_customer' WHERE id = $1`, [attrReqId]),
+    /Resolved parcel_attribution_requests are immutable/,
+  );
+
+  // Second request tests hold_as_uncommissioned
+  const pkgHoldId = randomUUID();
+  await pool.query(
+    `INSERT INTO packages (id, code, org_id, received_by, received_at, received_quantity, state)
+     VALUES ($1, $2, $3, $4, now(), 3, 'checked_in')`,
+    [pkgHoldId, `P-HOLD-${pkgHoldId.slice(0, 6)}`, customerA.orgId, receivingId],
+  );
+  await pool.query(
+    `INSERT INTO tracking_records (id, org_id, direction, package_id, carrier_code, tracking_norm, generation, transport_state, sync_state)
+     VALUES ($1, $2, 'inbound', $3, 'sf', 'SFW38HOLD02', 1, 'delivered', 'active')`,
+    [randomUUID(), customerA.orgId, pkgHoldId],
+  );
+  const holdPhotoId = randomUUID();
+  await pool.query(
+    `INSERT INTO media_assets (id, org_id, package_id, kind, object_key, mime, size_bytes, sha256, status, uploaded_by)
+     VALUES ($1, $2, $3, 'intake_open', $4, 'image/jpeg', 2048, $5, 'ready', $6)`,
+    [holdPhotoId, customerA.orgId, pkgHoldId, `test/${holdPhotoId}.jpg`, "c".repeat(64), receivingId],
+  );
+  const reqHold = await receivingClient.fetch(
+    `/staff/parcels/${pkgHoldId}/attribution-requests`,
+    {
+      observed_qty: 3,
+      observed_summary: "3 unexpected tees",
+      photo_media_ids: [holdPhotoId],
+      candidates: [{ order_id: ordA1.orderId, service_group_id: ordA1.groupId }],
+    },
+    "POST",
+    201,
+  );
+  const holdRes = await clientA.fetch(`/me/parcel-attribution-requests/${reqHold.body.id}/resolve`, {
+    action: "hold_as_uncommissioned",
+    reason: "Keep as uncommissioned stock for future order",
+  });
+  assert.equal(holdRes.body.status, "resolved_uncommissioned_hold");
+});
+
+test("T38-5: Unclaimed parcel self-claim anti-duplicate/anti-conflict + R07 controlled pre-report exit review", async () => {
+  // Unclaimed parcel sitting at warehouse without org assignment
+  const unPkgId = randomUUID();
+  await pool.query(
+    `INSERT INTO packages (id, code, org_id, received_by, received_at, received_quantity, condition_note, state)
+     VALUES ($1, $2, NULL, $3, now(), 5, 'unclaimed arrival', 'checked_in')`,
+    [unPkgId, `P-UNCL-${unPkgId.slice(0, 6)}`, receivingId],
+  );
+  await pool.query(
+    `INSERT INTO tracking_records (id, org_id, direction, package_id, carrier_code, tracking_norm, generation, transport_state, sync_state)
+     VALUES ($1, NULL, 'inbound', $2, 'sf', 'SFW38UNCLAIMED99', 1, 'delivered', 'active')`,
+    [randomUUID(), unPkgId],
+  );
+  const proofMediaId = randomUUID();
+  await pool.query(
+    `INSERT INTO media_assets (id, org_id, kind, object_key, mime, size_bytes, sha256, status, uploaded_by)
+     VALUES ($1, $2, 'attachment', $3, 'image/jpeg', 1024, $4, 'ready', $5)`,
+    [proofMediaId, customerA.orgId, `test/${proofMediaId}.jpg`, "d".repeat(64), customerA.userId],
+  );
+  const proofMediaBId = randomUUID();
+  await pool.query(
+    `INSERT INTO media_assets (id, org_id, kind, object_key, mime, size_bytes, sha256, status, uploaded_by)
+     VALUES ($1, $2, 'attachment', $3, 'image/jpeg', 1024, $4, 'ready', $5)`,
+    [proofMediaBId, customerB.orgId, `test/${proofMediaBId}.jpg`, "e".repeat(64), customerB.userId],
+  );
+
+  const ordA = await createAndSettleCartOrder(clientA, customerA, tShirtId, 5, "W38 Claim Target", false);
+
+  // Customer A claims -> creates pending claim ticket (packages.org_id MUST stay NULL until staff approval)
+  const claim1 = await clientA.fetch(
+    "/me/parcels/claim",
+    {
+      tracking_no: "SFW38UNCLAIMED99",
+      carrier_code: "sf",
+      proof_media_id: proofMediaId,
+      note: "Taobao order 998811",
+    },
+    "POST",
+    201,
+  );
+  assert.equal(claim1.body.state, "open");
+
+  const pkgCheck = await pool.query<{ org_id: string | null }>(`SELECT org_id FROM packages WHERE id = $1`, [unPkgId]);
+  assert.equal(pkgCheck.rows[0]?.org_id, null);
+
+  // Same-org claim returns idempotent active pending ticket (201/200 without duplicate ticket)
+  const replay = await clientA.fetch(
+    "/me/parcels/claim",
+    {
+      tracking_no: "SFW38UNCLAIMED99",
+      carrier_code: "sf",
+      proof_media_id: proofMediaId,
+    },
+    "POST",
+    201,
+  );
+  assert.equal(replay.body.id, claim1.body.id);
+  assert.equal(replay.body.idempotent_replay, true);
+
+  // Rival Customer B cannot hijack the same unclaimed parcel while claim is pending (409 TRACKING_CLAIM_CONFLICT)
+  const rivalErr = await clientB.fetch(
+    "/me/parcels/claim",
+    {
+      tracking_no: "SFW38UNCLAIMED99",
+      carrier_code: "sf",
+      proof_media_id: proofMediaBId,
+    },
+    "POST",
+    409,
+  );
+  assert.equal(rivalErr.body.error.code, "TRACKING_CLAIM_CONFLICT");
+
+  // Carrierless unclaimed parcel claimed with 'sf' also blocks rival claim using 'yto'
+  const nullCarPkgId = randomUUID();
+  await pool.query(
+    `INSERT INTO packages (id, code, org_id, received_by, received_at, received_quantity, condition_note, state)
+     VALUES ($1, $2, NULL, $3, now(), 2, 'carrierless arrival', 'checked_in')`,
+    [nullCarPkgId, `P-NOCAR-${nullCarPkgId.slice(0, 6)}`, receivingId],
+  );
+  await pool.query(
+    `INSERT INTO tracking_records (id, org_id, direction, package_id, carrier_code, tracking_norm, generation, transport_state, sync_state)
+     VALUES ($1, NULL, 'inbound', $2, NULL, 'NOCARRIERTRACK88', 1, 'delivered', 'active')`,
+    [randomUUID(), nullCarPkgId],
+  );
+  await clientA.fetch(
+    "/me/parcels/claim",
+    { tracking_no: "NOCARRIERTRACK88", carrier_code: "sf", proof_media_id: proofMediaId },
+    "POST",
+    201,
+  );
+  const crossCarrierErr = await clientB.fetch(
+    "/me/parcels/claim",
+    { tracking_no: "NOCARRIERTRACK88", carrier_code: "yto", proof_media_id: proofMediaBId },
+    "POST",
+    409,
+  );
+  assert.equal(crossCarrierErr.body.error.code, "TRACKING_CLAIM_CONFLICT");
+
+  // Controlled Pre-Report Exit Request (R07)
+  const exitReq = await clientA.fetch(
+    `/orders/${ordA.orderId}/send-items/exit-request`,
+    {
+      reason: "cancelled_before_inspection",
+      exit_action: "forward_domestic",
+      customer_note: "Need direct forward before QC inspection starts",
+      destination: {
+        recipient: "Forwarder Hub A",
+        phone: "13800001234",
+        address: "Shenzhen Baoan District Forwarder Bay 9",
+      },
+    },
+    "POST",
+    201,
+  );
+  const exitId = exitReq.body.id as string;
+  assert.equal(exitReq.body.status, "pending_warehouse_review");
+
+  // Customer cannot self-approve staff exit review (403)
+  await clientA.fetch(`/staff/exit-requests/${exitId}/review`, { decision: "approve", note: "self approve" }, "POST", 403);
+
+  // Warehouse admin approves pre-report exit request
+  const approved = await adminClient.fetch(`/staff/exit-requests/${exitId}/review`, {
+    decision: "approve",
+    note: "Verified pre-report exit before lab open-box",
+  });
+  assert.equal(approved.body.status, "approved_for_exit");
+
+  // Double review rejected (409 EXIT_REQUEST_ALREADY_REVIEWED)
+  const doubleReview = await adminClient.fetch(
+    `/staff/exit-requests/${exitId}/review`,
+    { decision: "reject", note: "too late" },
+    "POST",
+    409,
+  );
+  assert.equal(doubleReview.body.error.code, "EXIT_REQUEST_ALREADY_REVIEWED");
+});

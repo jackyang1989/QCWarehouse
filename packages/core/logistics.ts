@@ -147,7 +147,14 @@ export async function tracking(db:DB,actor:Actor,id:string,kind:"advice"|"shipme
 }
 export async function customerParcelContext(db:DB,actor:Actor,id:string) {
   const org=organization(actor);
-  await one(db,"select id from package_advices where id=$1 and org_id=$2",[id,org]);
+  const advice=await one<{id:string;address_id:string;address_snapshot:Record<string,unknown>}>(
+    db,
+    "select id,address_id,address_snapshot from package_advices where id=$1 and org_id=$2",
+    [id,org]
+  );
+  const currentDefaultAddr=(await db.query<{id:string}>(
+    "select id from warehouse_addresses where is_default and active limit 1"
+  )).rows[0]?.id??null;
   const t=await one(db,`select t.tracking_norm,p.id matched_package_id,p.code package_code,
     substring(p.condition_note from '^\\[outer:(intact|crushed|torn|wet)\\]') outer_condition,p.weight_g
     from tracking_records t left join packages p on p.id=t.package_id and p.org_id=t.org_id
@@ -157,6 +164,18 @@ export async function customerParcelContext(db:DB,actor:Actor,id:string) {
      where ao.advice_id=$1 and ao.org_id=$2 order by o.public_no`,
     [id,org]
   )).rows.map(r=>r.public_no);
+  const bindings=(await db.query<Record<string,unknown>>(
+    `select pgb.id,pgb.order_id,o.public_no order_public_no,pgb.service_group_id,
+            csg.group_short_code,csg.group_label,pgb.expected_parcel_qty,pgb.supplier_alias,
+            pgb.po_ref,pgb.declared_return_deadline_at,pgb.binding_source
+     from parcel_group_bindings pgb
+     join orders o on o.id=pgb.order_id and o.org_id=pgb.org_id
+     left join commerce_service_groups csg on csg.id=pgb.service_group_id and csg.org_id=pgb.org_id
+     where pgb.advice_id=$1 and pgb.org_id=$2
+     order by pgb.created_at asc`,
+    [id,org]
+  )).rows;
+  let pendingAttributionRequests:Record<string,unknown>[]=[];
   const planned=await one<{item_count:number;suppliers:string[]|null}>(
     db,
     `select count(*)::int item_count,
@@ -173,6 +192,13 @@ export async function customerParcelContext(db:DB,actor:Actor,id:string) {
   let openMediaIds:string[]=[];
   let loggedItems:unknown[]=[];
   if(t.matched_package_id) {
+    pendingAttributionRequests=(await db.query<Record<string,unknown>>(
+      `select id,status,observed_qty,observed_summary,photo_media_ids,candidate_targets,created_at
+       from parcel_attribution_requests
+       where package_id=$1 and org_id=$2 and status='pending_customer'
+       order by created_at desc`,
+      [t.matched_package_id,org]
+    )).rows;
     openMediaIds=(await db.query<{id:string}>(
       "select id from media_assets where package_id=$1 and org_id=$2 and kind='intake_open' and status='ready' order by captured_at asc nulls last,id asc limit 12",
       [t.matched_package_id,org]
@@ -198,11 +224,16 @@ export async function customerParcelContext(db:DB,actor:Actor,id:string) {
   return {
     advice_id:id,
     tracking_norm:t.tracking_norm,
+    address_id:advice.address_id,
+    address_snapshot:advice.address_snapshot,
+    address_snapshot_is_historical:Boolean(currentDefaultAddr && advice.address_id && String(advice.address_id)!==String(currentDefaultAddr)),
     package_code:t.package_code??null,
     outer_condition:t.outer_condition??null,
     weight_g:t.weight_g??null,
     open_media_ids:openMediaIds,
     order_numbers:orderNumbers,
+    bindings,
+    pending_attribution_requests:pendingAttributionRequests,
     declared_item_count:planned.item_count??0,
     declared_suppliers:planned.suppliers??[],
     logged_items:loggedItems,

@@ -11,6 +11,7 @@ import { CategoryTiles, matchShowcaseCategoryOffer, SHOWCASE_CATEGORIES } from "
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CustomerMultiChannelPaymentPanel, paypalInvoiceStatus } from "./customer-payments";
+import { CustomerSendItemsPanel } from "./customer-send-items";
 import { upload } from "./ui";
 import {
   deriveExpectedLinesFromServerLine, draftRecoveryKey, expandExpectedLinesToDraftItems, missingLineFields,
@@ -4965,6 +4966,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
     {o&&<>
       <Tabs path={section?base+"/"+section:base} links={sectionLinks}/>
       {o.state==="on_hold"&&<div className="notice" role="status"><strong>This order is currently on hold</strong>{o.hold_reason?`: ${o.hold_reason}`:""}.{paymentState==="paid"?" Your payment is recorded and will be applied when the hold is lifted.":""}</div>}
+      {section==="send-items"&&id&&<CustomerSendItemsPanel orderId={id} orderPublicNo={number} onUpdated={()=>{detail.reload();desk.reload();}}/>}
       {section==="parcels"&&parcelLinkStates.includes(o.state)&&<>
         {desk.error&&<><ErrorBlock error={desk.error}/><button type="button" onClick={desk.reload}>Retry registered parcels</button></>}
         {!desk.data&&!desk.error&&<p role="status">Loading registered parcels…</p>}
@@ -5043,7 +5045,10 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
         <div className="actions">
           {o.state==="awaiting_payment"&&<Link className="button primary sm" href={base+"/payment"}>Review payment</Link>}
           {o.state==="draft"&&<Link className="button primary sm" href={"/orders/new?draft="+encodeURIComponent(number)}>Edit in step-by-step wizard</Link>}
-          {o.state==="awaiting_samples"&&<Link className="button primary sm" href={base+"/parcels"}>{o.parcel_registration_due?"Register seller tracking":"Track inbound parcels"}</Link>}
+          {o.state==="awaiting_samples"&&<>
+            <Link className="button primary sm" href={base+"/send-items"}>{o.parcel_registration_due?"Send Your Items & register tracking":"Send Your Items"}</Link>
+            <Link className="button sm" href={base+"/parcels"}>Track inbound parcels</Link>
+          </>}
           {["report_ready","action_pending","cancelled"].includes(o.state)&&<Link className="button primary sm" href={base+"/dispositions"}>Open item instructions</Link>}
         </div>
       </div>}
@@ -5127,7 +5132,8 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
           </>}
           {returnedFromCheckout&&paymentState==="open"&&<p role="status">Waiting for payment confirmation.</p>}
           {paymentState==="paid"&&<div className="actions"><Tag>Payment confirmed</Tag>
-            {o.state==="awaiting_samples"&&<Link className="button primary" href={base+"/parcels"}>Register seller tracking</Link>}
+            {o.state==="awaiting_samples"&&<Link className="button primary" href={base+"/send-items"}>Send Your Items &amp; seller tracking</Link>}
+            {o.state==="awaiting_samples"&&<Link className="button" href={base+"/parcels"}>Inbound parcels</Link>}
             {payment.data?.charge?.id&&paymentContext.data?.attempts?.some((a:Row)=>a.receipt_available)&&<Action run={async()=>{
               const cid=payment.data?.charge?.id;
               if(!cid)return;
@@ -5935,8 +5941,17 @@ export function TrackView({kind,id,embedded=false}:{kind:"parcels"|"shipments";i
           {(receipt?.logged_item_count!=null||loggedItems.length>0)&&<div><dt>Items logged by warehouse</dt><dd>{receipt?.logged_item_count??loggedItems.length}{(ctx?.declared_item_count??0)>0?` (Expected ${ctx?.declared_item_count})`:""}</dd></div>}
           {outerCondition&&<div><dt>Outer carton condition</dt><dd>{outerCondition}</dd></div>}
           {linkedOrders.length>0&&<div><dt>Linked order(s)</dt><dd className="actions">{linkedOrders.map((no:string)=><Link key={no} className="code-btn" href={"/orders/"+no}>{no}</Link>)}</dd></div>}
+          {Array.isArray(ctx?.bindings)&&ctx.bindings.length>0&&<div><dt>Bound service groups</dt><dd className="actions flexwrap">{ctx.bindings.map((b:Row,i:number)=><Tag key={b.id??i} tone="blue">{b.group_short_code??b.group_label}</Tag>)}</dd></div>}
+          {ctx?.address_snapshot&&<div><dt>Receiving address snapshot</dt><dd className="small">{ctx.address_snapshot.recipient??ctx.address_snapshot.contact_name} · {ctx.address_snapshot.phone??ctx.address_snapshot.contact_phone} · {ctx.address_snapshot.address_zh} {ctx.address_snapshot_is_historical&&<Tag tone="yellow">Historical address</Tag>}</dd></div>}
           {Array.isArray(ctx?.declared_suppliers)&&ctx.declared_suppliers.length>0&&<div><dt>Declared supplier(s)</dt><dd>{ctx.declared_suppliers.join(", ")}</dd></div>}
         </dl>
+        {Array.isArray(ctx?.pending_attribution_requests)&&ctx.pending_attribution_requests.length>0&&(
+          <div className="notice warning" role="status" style={{marginTop:12}}>
+            <strong>Same-Category Multi-Order Attribution Needed ({ctx.pending_attribution_requests.length}):</strong>{" "}
+            Warehouse took open-box photos to confirm order/group assignment.{" "}
+            {linkedOrders[0]&&<Link href={`/orders/${linkedOrders[0]}/send-items`}>Resolve in Send Your Items →</Link>}
+          </div>
+        )}
         {openMediaIds.length>0&&(
           <div id="open-box-photos" className="card flat" style={{marginTop:12}}>
             <strong>Warehouse Open-Box Intake Photos ({openMediaIds.length})</strong>

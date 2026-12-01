@@ -240,6 +240,28 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.BENCHMARK_CATEGORY_MISMATCH", "The selected Golden Sample benchmark does not belong to this service group's product category.", "所选确认样基准所属商品类目与当前服务组不一致。"),
   entry("error.CART_NOT_EDITABLE", "Release or void the active order quote before modifying service groups in this cart.", "当前购物车已绑定待支付订单报价，请先释放该报价后再修改服务组。"),
   entry("error.ALREADY_PAID", "This order or cart has already been paid.", "该订单或购物车已完成支付，无需重复操作。"),
+
+  // Wave 38 Send Your Items & Parcel Attribution Error Codes
+  entry("error.PAYMENT_REQUIRED_FOR_SEND_ITEMS", "Complete payment first to unlock Send Your Items for this order.", "请先完成订单付款以解锁寄送样品（Send Your Items）与运单绑定。"),
+  entry("error.ORDER_NOT_ACCEPTING_PARCELS", "This order is not accepting new parcel registrations in its current state.", "该订单当前状态不再接受新的寄样包裹登记。"),
+  entry("error.SERVICE_GROUP_NOT_IN_ORDER", "Selected service group does not belong to this paid order.", "所选服务组不属于当前已付款订单。"),
+  entry("error.ORDER_LINE_NOT_IN_ORDER", "Selected order line does not belong to this order.", "所选订单明细行不属于当前订单。"),
+  entry("error.PURCHASE_MATERIAL_NOT_FOUND", "Referenced purchase material does not belong to your account.", "未找到对应的已上传采购资料或无权访问。"),
+  entry("error.PARCEL_NOT_LINKED_TO_ORDER", "This parcel tracking record is not linked to the specified order.", "该快递预报尚未关联当前订单。"),
+  entry("error.PARCEL_LOCKED_AFTER_RECEIPT", "This parcel has already been unpacked or identified at the warehouse; submit a verification response or support case for controlled adjustments.", "该包裹已在仓库拆包清点或核验，关联关系已锁定；如需变更请通过核验待办或客服工单处理。"),
+  entry("error.PARCEL_OWNER_UNVERIFIED", "Verify customer ownership of this parcel before dispatching candidate-order attribution confirmation.", "请先核验并绑定包裹所属客户后再发送同类多委托确认请求。"),
+  entry("error.ATTRIBUTION_REQUEST_ALREADY_PENDING", "A customer attribution confirmation request is already pending for this parcel.", "该包裹已有待客户确认的多委托归属请求。"),
+  entry("error.CANDIDATE_ORG_MISMATCH", "Candidate targets must belong strictly to the parcel owner organization and have confirmed payment.", "候选委托与服务组必须严格属于当前包裹所属客户且已完成付款。"),
+  entry("error.ATTRIBUTION_ALREADY_RESOLVED", "This parcel attribution request has already been resolved.", "该包裹归属确认请求已处理完成，无法重复提交。"),
+  entry("error.PARCEL_ALREADY_CLAIMED", "This parcel or tracking number has already been claimed or bound to your account.", "该包裹或运单号已绑定至您的账户，请勿重复认领。"),
+  entry("error.TRACKING_CLAIM_CONFLICT", "This tracking number cannot be self-claimed right now. Contact support if you believe there is an error.", "当前运单暂不支持自助认领，如有疑问请联系客服核实。"),
+  entry("error.REPORT_ALREADY_PUBLISHED_USE_DISPOSITION", "This order already has a published report; arrange item returns or shipping via standard dispositions.", "该订单已发布正式质检报告，请前往处置发运页面办理退货或转寄。"),
+  entry("error.EXIT_REQUEST_ALREADY_REVIEWED", "This pre-report exit request has already been reviewed by the warehouse.", "该报告前异常退出申请已完成仓库审核。"),
+  entry("error.RECEIVING_PROFILE_MISSING", "Customer permanent receiving code is not initialized.", "账户专属收件识别码尚未初始化。"),
+  entry("error.WAREHOUSE_ADDRESS_UNAVAILABLE", "No active Chinese warehouse receiving address is currently configured.", "当前暂无可用中文收货仓址配置，请联系客服确认。"),
+  entry("error.ATTRIBUTION_QTY_MISMATCH", "Allocated quantities across candidate orders must equal the observed parcel item count.", "各候选订单分配件数之和必须与仓库实收清点件数一致。"),
+  entry("error.DUPLICATE_ATTRIBUTION_TARGET", "Each candidate order or service group can only appear once per confirmation.", "单次归属确认中不可重复指定同一候选订单或服务组。"),
+  entry("error.DESTINATION_REQUIRED", "Provide a domestic forward or seller return destination address for pre-report exit.", "选择退回商家或直发转寄时，请提供完整收件人与地址信息。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

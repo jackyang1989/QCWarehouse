@@ -18,6 +18,7 @@ import { listCustomerPaymentChannels } from "./payment-providers";
 import { resolveMerchantStripeCredentials, resolvePrimaryActiveMerchant } from "./payment-merchants";
 import { checkout, closeSupersededStripeAttempt } from "./payments";
 import { newQuoteValidity } from "./quote-policy";
+import { ensureOrderSendItemsInitialized } from "./send-items";
 
 const localeEnum = z.enum(CART_SUPPORTED_LOCALES);
 
@@ -1602,6 +1603,30 @@ export async function settleCommerceCartOnPaymentConfirmed(
         `UPDATE commerce_service_groups SET history_product_id = $2 WHERE id = $1 AND history_product_id IS NULL`,
         [grp.id, histId],
       );
+    }
+  }
+
+  // Backfill optional purchase materials order_id & initialize post-payment Send Your Items config + group short codes
+  if (params.orderId) {
+    await db.query(
+      `UPDATE optional_purchase_materials opm
+       SET order_id = $1, updated_at = now()
+       FROM commerce_service_groups csg
+       WHERE opm.service_group_id = csg.id AND csg.converted_order_id = $1
+         AND opm.org_id = $2 AND opm.order_id IS NULL`,
+      [params.orderId, params.orgId],
+    );
+    const paidOrderRow = (
+      await db.query<{ paid_at: string | null }>(
+        `SELECT paid_at FROM orders WHERE id = $1 AND org_id = $2`,
+        [params.orderId, params.orgId],
+      )
+    ).rows[0];
+    const hasProfile = (
+      await db.query(`SELECT 1 FROM customer_receiving_profiles WHERE org_id = $1 LIMIT 1`, [params.orgId])
+    ).rowCount;
+    if (paidOrderRow?.paid_at && hasProfile) {
+      await ensureOrderSendItemsInitialized(db, params.orderId, params.orgId, null);
     }
   }
 }

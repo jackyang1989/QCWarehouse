@@ -1900,11 +1900,18 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                     {fmtUsd(checkoutResult.commercial_snapshot?.total_cents ?? checkoutResult.payment_handoff?.total_cents, locale)} ·{" "}
                     {checkoutResult.state ?? checkoutResult.payment_handoff?.settlement_status}
                   </div>
-                  {checkoutResult.payment_page_path && (
+                  {(checkoutResult.payment_page_path || (checkoutResult.state === "paid" && checkoutResult.order_public_no)) && (
                     <div className="actions">
-                      <Link className="button sm primary" href={checkoutResult.payment_page_path}>
-                        {zh ? "查看订单付款与收据状态" : "View Order Payment & Receipt"}
-                      </Link>
+                      {checkoutResult.payment_page_path && (
+                        <Link className="button sm primary" href={checkoutResult.payment_page_path}>
+                          {zh ? "查看订单付款与收据状态" : "View Order Payment & Receipt"}
+                        </Link>
+                      )}
+                      {checkoutResult.state === "paid" && checkoutResult.order_public_no && (
+                        <Link className="button sm" href={`/orders/${checkoutResult.order_public_no}/send-items`}>
+                          {zh ? "前往寄送样品 (Send Your Items)" : "Go to Send Your Items"}
+                        </Link>
+                      )}
                     </div>
                   )}
                 </div>

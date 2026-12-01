@@ -40,6 +40,7 @@ import { approveAndSendStructuredManualQuote, confirmGuestInquiryVerification, d
 import { addCartServiceGroup, addCartServiceGroupSchema, b2bProfileUpdateSchema, createCommerceCart, createCommerceCartSchema, freezeCartQuoteReceivableLinkSchema, freezeCommerceQuoteReceivableLink, getAdminCustomerB2bProfile, getCommerceCart, getCustomerB2bProfile, listCustomerProductHistory, precipitateCustomerProductHistory, precipitateHistoryProductSchema, resolveReceivingCodeAttribution, rotateCustomerReceivingCode, rotateReceivingCodeSchema, splitCustomerProductHistory, splitHistoryProductSchema, staffCustomerRestrictionSchema, updateAdminCustomerRestriction, updateCustomerB2bProfile, updateCustomerProductHistory, updateHistoryProductSchema } from "./commerce-domain";
 import { addCartFromHistorySchema, addCartFromProductHistory, applyCartModulesBatch, applyModulesBatchSchema, cartCheckoutSchema, deleteCartServiceGroup, duplicateCartServiceGroup, getActiveCustomerCart, getCustomerCommerceCatalog, listCustomerCallableGoldenSamples, listCustomerCommerceCarts, prepareCartCheckout, repriceCartSchema, repriceCommerceCart, updateCartServiceGroup, updateCartServiceGroupSchema, updateCommerceCart, updateCommerceCartSchema } from "./commerce-cart";
 import { cartPayInputSchema, executeCartPayment, executeRenewCartOrderQuote, getOrderPaymentContext, releaseExpiredCartCheckout, renewCartOrderQuoteSchema } from "./commerce-checkout";
+import { createAttributionRequestSchema, createParcelAttributionRequest, createPreReportExitRequest, getOrderSendItemsContext, linkExistingParcelToOrderGroups, linkOrderParcelInputSchema, listCustomerAttributionRequests, parcelClaimJsonSchema, preReportExitRequestSchema, registerOrderParcels, registerOrderParcelsInputSchema, resolveAttributionRequestSchema, resolveParcelAttributionRequest, reviewPreReportExitRequest, reviewPreReportExitSchema, submitParcelClaim, updateOrderParcelBinding, updateOrderSendItemsPreferences, updateParcelBindingSchema, updateSendItemsPreferencesSchema } from "./send-items";
 import { initializeCapacitySlaDefaults } from "./capacity-sla-seed";
 import { calculateWorkloadAndSla, extendOrderSlaCommitment, getCapacityPolicyDetail, getOrderSlaCommitments, getWarehouseCapacityDashboard, listCapacitySlaPolicies, pauseOrderSlaCommitment, publishCapacityPolicy, resumeOrderSlaCommitment, retireCapacityPolicy, rollbackCapacityPolicy, saveCapacityPolicyDraft, startOrderSlaCommitment, submitCapacityPolicy } from "./capacity-sla-engine";
 import { completeLaborEvent, correctLaborEvent, generateStandardCostMatrix, getCostModelDetail, getLaborCostOverview, getLaborStatistics, getOrderCostProfitBreakdown, listCostModels, listLaborBaselines, listLaborEvents, markStaleOpenLaborEventsPendingCalibration, pauseLaborEvent, publishCostModel, recordBackgroundSystemMetric, recordOrderCostEntry, resumeLaborEvent, retireCostModel, rollbackCostModel, saveCostModelDraft, simulateUnitEconomicsAndMargin, startLaborEvent, submitCostModel, updateLaborBaselineAssumption } from "./labor-cost-engine";
@@ -3482,6 +3483,62 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const key=idSchema.parse(req.headers.get("idempotency-key"));
     const body=renewCartOrderQuoteSchema.parse(await input(req));
     return json(await executeRenewCartOrderQuote(a,idSchema.parse(orderRenewCartQuoteMatch[1]),body,{scope:`${a.id}:POST:${path}`,key}));
+  }
+  const orderSendItemsMatch=path.match(/^\/orders\/([a-f0-9-]{36})\/send-items$/i);
+  if(method==="GET" && orderSendItemsMatch) {
+    return json(await transaction(db=>getOrderSendItemsContext(db,actorRequired(actor),idSchema.parse(orderSendItemsMatch[1]))));
+  }
+  const orderParcelsMatch=path.match(/^\/orders\/([a-f0-9-]{36})\/parcels$/i);
+  if(method==="POST" && orderParcelsMatch) {
+    return extraWrite(req,path,actor,registerOrderParcelsInputSchema,(db,a,b)=>registerOrderParcels(db,a,idSchema.parse(orderParcelsMatch[1]),b),201);
+  }
+  const orderParcelsLinkMatch=path.match(/^\/orders\/([a-f0-9-]{36})\/parcels\/link$/i);
+  if(method==="POST" && orderParcelsLinkMatch) {
+    return extraWrite(req,path,actor,linkOrderParcelInputSchema,(db,a,b)=>linkExistingParcelToOrderGroups(db,a,idSchema.parse(orderParcelsLinkMatch[1]),b));
+  }
+  const orderParcelBindingMatch=path.match(/^\/orders\/([a-f0-9-]{36})\/parcels\/([a-f0-9-]{36})\/binding$/i);
+  if(method==="PATCH" && orderParcelBindingMatch) {
+    return extraWrite(req,path,actor,updateParcelBindingSchema,(db,a,b)=>updateOrderParcelBinding(db,a,idSchema.parse(orderParcelBindingMatch[1]),idSchema.parse(orderParcelBindingMatch[2]),b));
+  }
+  const orderSendItemsPrefMatch=path.match(/^\/orders\/([a-f0-9-]{36})\/send-items\/preferences$/i);
+  if(method==="POST" && orderSendItemsPrefMatch) {
+    return extraWrite(req,path,actor,updateSendItemsPreferencesSchema,(db,a,b)=>updateOrderSendItemsPreferences(db,a,idSchema.parse(orderSendItemsPrefMatch[1]),b));
+  }
+  const orderExitReqMatch=path.match(/^\/orders\/([a-f0-9-]{36})\/send-items\/exit-request$/i);
+  if(method==="POST" && orderExitReqMatch) {
+    return extraWrite(req,path,actor,preReportExitRequestSchema,(db,a,b)=>createPreReportExitRequest(db,a,idSchema.parse(orderExitReqMatch[1]),b),201);
+  }
+  const staffExitReviewMatch=path.match(/^\/staff\/exit-requests\/([a-f0-9-]{36})\/review$/i);
+  if(method==="POST" && staffExitReviewMatch) {
+    return extraWrite(req,path,actor,reviewPreReportExitSchema,(db,a,b)=>reviewPreReportExitRequest(db,a,idSchema.parse(staffExitReviewMatch[1]),b));
+  }
+  const staffPkgAttrMatch=path.match(/^\/staff\/parcels\/([a-f0-9-]{36})\/attribution-requests$/i);
+  if(method==="POST" && staffPkgAttrMatch) {
+    return extraWrite(req,path,actor,createAttributionRequestSchema,(db,a,b)=>createParcelAttributionRequest(db,a,idSchema.parse(staffPkgAttrMatch[1]),b),201);
+  }
+  if(method==="GET" && path==="/me/parcel-attribution-requests") {
+    return json(await transaction(db=>listCustomerAttributionRequests(db,actorRequired(actor))));
+  }
+  const resolveAttrMatch=path.match(/^\/me\/parcel-attribution-requests\/([a-f0-9-]{36})\/resolve$/i);
+  if(method==="POST" && resolveAttrMatch) {
+    return extraWrite(req,path,actor,resolveAttributionRequestSchema,(db,a,b)=>resolveParcelAttributionRequest(db,a,idSchema.parse(resolveAttrMatch[1]),b));
+  }
+  if(method==="POST" && path==="/me/parcels/claim") {
+    if(req.headers.get("content-type")?.startsWith("multipart/form-data")) {
+      csrf(req,"session");
+      const a=actorRequired(actor);
+      const key=idSchema.parse(req.headers.get("idempotency-key"));
+      const {form,bytes}=await supportPhotoForm(req);
+      const fields=parcelClaimJsonSchema.parse({
+        tracking_no:form.get("tracking_no"),
+        carrier_code:form.get("carrier_code"),
+        advice_id:form.get("advice_id")||undefined,
+        note:form.get("note")||undefined,
+      });
+      const claimed=await transaction(db=>idempotent(db,`${a.id}:/me/parcels/claim`,key,{...fields,proof:hash(bytes)},()=>submitParcelClaim(db,a,fields,bytes)));
+      return json(claimed,claimed&&typeof claimed==="object"&&"idempotent_replay" in claimed?200:201);
+    }
+    return extraWrite(req,path,actor,parcelClaimJsonSchema,(db,a,b)=>submitParcelClaim(db,a,b),201);
   }
   if(method==="POST" && path==="/me/commerce/carts") {
     return extraWrite(req,path,actor,createCommerceCartSchema,(db,a,b)=>createCommerceCart(db,a,b),201);
