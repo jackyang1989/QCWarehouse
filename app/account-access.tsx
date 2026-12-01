@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState, type ReactNode } from "react";
 import { BRAND_NAME } from "../packages/core/brand";
 import type { SignInMethods } from "../packages/core/integrations";
+import { localizePublicPath, type EnabledLocale } from "../packages/core/locale-contract";
 import { staffDestination, staffHome, withDestination } from "../packages/core/portal-routes";
 import { Brand } from "./chrome";
 import { staffLoginCopy } from "./staff-login-copy";
@@ -15,21 +16,24 @@ const oauthMessages:Record<string,string>={
   link_required:"This email already has an account. Sign in using your existing method to access it.",
 };
 
-export function AccessShell({staff,children}:{staff:boolean;children:ReactNode}) {
-  return <div className="access-page" lang={staff?"zh-CN":"en"}>
-    <header className="access-header"><Brand/><Link href="/">{staff?"返回官网":"Back to website"}</Link></header>
+export function AccessShell({staff,locale="en-US",children}:{staff:boolean;locale?:EnabledLocale;children:ReactNode}) {
+  const effectiveLocale:EnabledLocale=staff?"zh-CN":locale;
+  const zh=!staff&&effectiveLocale==="zh-CN";
+  return <div className="access-page" lang={effectiveLocale}>
+    <header className="access-header"><Brand locale={effectiveLocale}/><Link href={staff?"/":localizePublicPath("/",effectiveLocale)}>{staff||zh?"返回官网":"Back to website"}</Link></header>
     <main className="access-main" id="main-content">{children}</main>
-    <footer className="access-footer"><Link href="/legal/privacy">{staff?"隐私政策":"Privacy"}</Link>
-      <Link href="/contact">{staff?"联系支持":"Contact support"}</Link></footer>
+    <footer className="access-footer"><Link href={staff?"/legal/privacy":localizePublicPath("/legal/privacy",effectiveLocale)}>{staff||zh?"隐私政策":"Privacy"}</Link>
+      <Link href={staff?"/contact":localizePublicPath("/contact",effectiveLocale)}>{staff||zh?"联系支持":"Contact support"}</Link></footer>
   </div>;
 }
 
 type Challenge={challenge_id:string;demo_code?:string};
 type SignInResult={kind:"staff"|"customer";state:"onboarding"|"signed_in"};
 
-export function Login({staff,methods,next,verify,oauth}:{
-  staff:boolean;methods:SignInMethods;next:string|null;verify:boolean;oauth?:string;
+export function Login({staff,methods,next,verify,oauth,locale="en-US"}:{
+  staff:boolean;methods:SignInMethods;next:string|null;verify:boolean;oauth?:string;locale?:EnabledLocale;
 }) {
+  const zh=!staff&&locale==="zh-CN";
   const [challenge,setChallenge]=useState<Challenge>();
   const [email,setEmail]=useState("");
   const [demoBusy,setDemoBusy]=useState(false);
@@ -81,10 +85,10 @@ export function Login({staff,methods,next,verify,oauth}:{
   }
 
   return <section className="panel access-card" aria-labelledby="access-title">
-    {!staff&&<p className="eyebrow">{BRAND_NAME} customer account</p>}
-    <h1 id="access-title">{staff?internalCopy.title:"Sign in or create an account"}</h1>
-    <p className="muted">{staff?internalCopy.description:"Sign in to open your workspace. New customers get a personal warehouse receiving code after registration."}</p>
-    {!staff&&next&&<p className="notice">You’ll return to your requested page after signing in.</p>}
+    {!staff&&<p className="eyebrow">{zh?`${BRAND_NAME} 客户账户`:`${BRAND_NAME} customer account`}</p>}
+    <h1 id="access-title">{staff?internalCopy.title:zh?"登录或创建客户账户":"Sign in or create an account"}</h1>
+    <p className="muted">{staff?internalCopy.description:zh?"登录后进入工作台继续质检购物车；新注册客户完成条款确认后将获得专属中国仓收件码。":"Sign in to open your workspace. New customers get a personal warehouse receiving code after registration."}</p>
+    {!staff&&next&&<p className="notice">{zh?"登录或注册完成后将自动返回您刚才的购物车 / 页面并保留语言偏好。":"You’ll return to your requested page after signing in."}</p>}
     {!staff&&oauth&&Object.hasOwn(oauthMessages,oauth)&&<ErrorBlock error={oauthMessages[oauth]}/>}
     {!staff&&!challenge&&<div className="sign-in-methods">
       {(["google","microsoft"] as const).map(provider=>{
@@ -235,24 +239,25 @@ export function AccountRecovery({emailAvailable}:{emailAvailable:boolean}) {
   </section>;
 }
 
-export function Onboarding({next}:{next:string|null}) {
+export function Onboarding({next,locale="en-US"}:{next:string|null;locale?:EnabledLocale}) {
+  const zh=locale==="zh-CN";
   const {data,error,reload}=useLoad("/public/terms");
   const terms=(data?.terms??[]).filter((t:{kind:string})=>t.kind==="terms"||t.kind==="privacy");
   return <section className="panel access-card" aria-labelledby="access-title">
-    <p className="eyebrow">{BRAND_NAME} customer account</p>
-    <h1 id="access-title">Activate your receiving address</h1><p className="muted">Review the account terms to get your permanent receiving code.</p>
-    {!data&&!error&&<p role="status">Loading account terms…</p>}
-    {error&&<><ErrorBlock error={error}/><button type="button" onClick={reload}>Retry</button></>}
-    {data&&terms.length!==2&&<p role="alert">Account terms are unavailable. <Link href="/contact">Contact support</Link> to continue.</p>}
-    {terms.length===2&&<Form label="Create my account" run={async f=>{
-      if(f.get("accept")!=="on") throw new Error("Accept both policies to continue.");
+    <p className="eyebrow">{zh?`${BRAND_NAME} 客户账户`:`${BRAND_NAME} customer account`}</p>
+    <h1 id="access-title">{zh?"激活您的专属仓收件地址":"Activate your receiving address"}</h1><p className="muted">{zh?"确认服务条款与隐私政策即可生成永久收件码，并继续恢复您的估价草稿。":"Review the account terms to get your permanent receiving code."}</p>
+    {!data&&!error&&<p role="status">{zh?"正在加载条款…":"Loading account terms…"}</p>}
+    {error&&<><ErrorBlock error={error}/><button type="button" onClick={reload}>{zh?"重试":"Retry"}</button></>}
+    {data&&terms.length!==2&&<p role="alert">{zh?"服务条款暂不可用，请联系支持继续。":"Account terms are unavailable."} {!zh&&<Link href="/contact">Contact support</Link>}</p>}
+    {terms.length===2&&<Form label={zh?"确认并激活账户":"Create my account"} run={async f=>{
+      if(f.get("accept")!=="on") throw new Error(zh?"请先勾选同意服务条款与隐私政策。":"Accept both policies to continue.");
       await request("/auth/registration/complete","POST",{terms_version_ids:terms.map((t:{id:string})=>t.id)});
-      location.assign(withDestination("/account",next));
+      location.assign(next&&next.startsWith("/cart")?next:withDestination("/account",next));
     }}>
       {terms.map((t:{id:string;kind:string;version:string;content_md:string})=><details key={t.id}>
-        <summary>{t.kind==="terms"?"Terms of service":"Privacy notice"} · {t.version}</summary><p className="policy-content">{t.content_md}</p></details>)}
-      <label className="check"><input type="checkbox" name="accept" required/> I accept the terms of service and privacy notice.</label>
+        <summary>{t.kind==="terms"?(zh?"服务条款":"Terms of service"):(zh?"隐私政策":"Privacy notice")} · {t.version}</summary><p className="policy-content">{t.content_md}</p></details>)}
+      <label className="check"><input type="checkbox" name="accept" required/> {zh?"我已阅读并同意服务条款和隐私政策。":"I accept the terms of service and privacy notice."}</label>
     </Form>}
-    <p className="small"><Link href={withDestination("/login",next)}>Return to sign in</Link></p>
+    <p className="small"><Link href={withDestination("/login",next)}>{zh?"返回登录":"Return to sign in"}</Link></p>
   </section>;
 }

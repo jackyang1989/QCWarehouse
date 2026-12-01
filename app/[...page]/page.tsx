@@ -82,7 +82,12 @@ export default async function Page({params,searchParams}:{params:Promise<{page:s
   }
   if(route.view==="account-recovery") {
     const methods=await signInMethods(pool);
-    return <AccessShell staff={false}><AccountRecovery emailAvailable={methods.email||methods.demo}/></AccessShell>;
+    const accessLocale=resolveAccountLocalePreferences({
+      surface:"public",
+      manualPreference:jar.get("qcw_locale")?.value??null,
+      acceptLanguageHeader:hdrs.get("accept-language"),
+    }).uiLocale;
+    return <AccessShell staff={false} locale={accessLocale}><AccountRecovery emailAvailable={methods.email||methods.demo}/></AccessShell>;
   }
   if(route.view==="login"||route.view==="staff-login"||route.view==="onboarding") {
     const search=await searchParams;
@@ -91,9 +96,14 @@ export default async function Page({params,searchParams}:{params:Promise<{page:s
     const staff=route.view==="staff-login";
     if(!staff&&actor?.kind==="customer") redirect(customerNext??"/account");
     if(route.view==="onboarding"&&!jar.has("qcw_onboarding")) redirect(withDestination("/login",customerNext));
-    return <AccessShell staff={staff}>{route.view==="onboarding"?<Onboarding next={customerNext}/>:
+    const accessLocale=staff?"zh-CN":resolveAccountLocalePreferences({
+      surface:"public",
+      manualPreference:jar.get("qcw_locale")?.value??null,
+      acceptLanguageHeader:hdrs.get("accept-language"),
+    }).uiLocale;
+    return <AccessShell staff={staff} locale={accessLocale}>{route.view==="onboarding"?<Onboarding next={customerNext} locale={accessLocale}/>:
       <Login staff={staff} methods={await signInMethods(pool)} next={staff?next:customerNext}
-        verify={search.verify==="1"} oauth={typeof search.oauth==="string"?search.oauth:undefined}/>}</AccessShell>;
+        verify={search.verify==="1"} oauth={typeof search.oauth==="string"?search.oauth:undefined} locale={accessLocale}/>}</AccessShell>;
   }
 
   const profile=route.area==="customer"&&actor?.kind==="customer"?await customerWorkspaceProfile(pool,actor):null;

@@ -14,6 +14,7 @@ import {
 
 export const ANON_DRAFT_DEFAULT_TTL_DAYS = 14;
 export const ALLOWED_ESTIMATOR_NEXT_PATHS = [
+  "/cart",
   "/orders/new",
   "/contact",
   "/zh/contact",
@@ -113,7 +114,7 @@ export function buildSafeEstimatorNextPath(
   for (const [k, v] of Object.entries(params)) {
     if (v === undefined || v === null || v === "") continue;
     // Never serialize tokens, credentials, prices, or emails into URLs
-    if (/token|secret|price|total|cents|email|phone|golden_sample_id/i.test(k)) continue;
+    if (/token|secret|price|total|cents|email|phone|golden_?sample_?id|org_?id/i.test(k)) continue;
     sp.set(k, String(v).slice(0, 80));
   }
   const qs = sp.toString();
@@ -187,7 +188,7 @@ export type PublicMultiGroupEstimateResult = {
   normalized_input: PublicEstimateInput;
 };
 
-function resolvePresetModules(
+export function resolvePresetModules(
   group: EstimatorServiceGroupInput,
   applicableModuleCodes: string[],
 ): z.infer<typeof estimatorModuleSelectionSchema>[] {
@@ -644,11 +645,29 @@ function summarizeDraftSnapshot(estimate: PublicMultiGroupEstimateResult) {
     book_version: estimate.book_version,
     currency: estimate.currency,
     total_base_qty: estimate.total_base_qty,
+    order_fixed_fee_cents: estimate.order_fixed_fee_cents,
     subtotal_cents: estimate.subtotal_cents,
     discount_cents: estimate.discount_cents,
     minimum_topup_cents: estimate.minimum_topup_cents,
     total_cents: estimate.total_cents,
     manual_quote_required: estimate.manual_quote_required,
+    groups: estimate.groups.map((g) => ({
+      group_id: g.group_id,
+      service_type: g.service_type,
+      product_type_code: g.product_type_code,
+      base_qty: g.base_qty,
+      preset: g.preset,
+      status: g.status,
+      subtotal_cents: g.subtotal_cents,
+      line_items: g.line_items.map((li) => ({
+        code: li.code,
+        module_code: li.module_code,
+        option_code: li.option_code,
+        quantity: li.quantity,
+        unit_cents: li.unit_cents,
+        amount_cents: li.amount_cents,
+      })),
+    })),
   };
 }
 
@@ -801,7 +820,36 @@ export async function getAnonymousEstimateDraft(
   }
 
   // Active draft: always recalculate live against current effective pricing book & catalog availability!
-  const estimate = await calculatePublicMultiGroupEstimate(db, row.draft_payload);
+  let estimate;
+  try {
+    estimate = await calculatePublicMultiGroupEstimate(db, row.draft_payload);
+  } catch (err) {
+    if (
+      err instanceof Problem &&
+      ["MODULE_NOT_APPLICABLE", "UNKNOWN_MODULE", "INVALID_MODULE_OPTION"].includes(err.code)
+    ) {
+      return {
+        draft_id: row.id,
+        status: "active" as const,
+        revision: row.revision,
+        locale: row.locale,
+        mode: row.mode,
+        source_route: row.source_route,
+        expires_at: row.expires_at.toISOString(),
+        updated_at: row.updated_at.toISOString(),
+        draft_payload: row.draft_payload,
+        recoverable_input: row.draft_payload,
+        can_recalculate: true,
+        price_changed: true,
+        discontinued_or_changed: true,
+        saved_book_version: row.last_book_version,
+        saved_total_cents: row.last_total_cents,
+        estimate: null,
+      };
+    }
+    throw err;
+  }
+
   const priceChanged =
     (row.last_total_cents !== null || estimate.total_cents !== null) &&
     (row.last_total_cents !== estimate.total_cents || row.last_book_version_id !== estimate.book_version_id);
@@ -945,6 +993,8 @@ export async function deleteAnonymousEstimateDraft(
          status = 'revoked',
          claimed_by_user_id = null,
          claimed_org_id = null,
+         claimed_cart_id = null,
+         claim_strategy = null,
          claimed_at = null,
          updated_at = now()
        where id = $1::uuid`,

@@ -6,6 +6,7 @@ import { renderVerificationEmail } from "./verification-email";
 import { emailSettings, oidcSettings, signInMethods, type OidcProvider } from "./integrations";
 import { pool, transaction, type DB } from "../db";
 import { Problem, audit, code, event, findReceivingProfiles, guard, hash, isDemo, lock, one, organization, receivingCode, role, uuid, type Actor } from "./common";
+import { toLegacyDbLocale, type EnabledLocale } from "./locale-contract";
 import { assertLastOwnerPreserved } from "./authz-contract";
 import { demoTermsVersion, demoWarehouseAddressZh, usableWarehouseAddressSql } from "./demo-fixtures";
 
@@ -282,7 +283,7 @@ export async function updateCustomerPreferences(db:DB,actor:Actor,input:Partial<
   await audit(db,actor,"update_customer_preferences","users",actor.id,{fields:Object.keys(input)});
   return profile;
 }
-export async function completeRegistration(secret:string,browser:string,termsIds:string[]) {
+export async function completeRegistration(secret:string,browser:string,termsIds:string[],initialLocale?:EnabledLocale) {
   return transaction(async db=>{
     const tokenHash=hash(secret);
     const pending = await one<Identity & {completed_user_id:string|null}>(db,`select *,provider_email as "providerEmail" from pending_registrations
@@ -302,7 +303,15 @@ export async function completeRegistration(secret:string,browser:string,termsIds
     guard(!(await db.query("select 1 from user_emails where normalized_email=$1 and login_enabled",[pending.email])).rowCount,
       "IDENTITY_LINK_REQUIRED","This email is already registered.");
     const userId=uuid(),orgId=uuid();
-    await db.query("insert into users(id,display_name) values($1,$2)",[userId,pending.email.split("@")[0]]);
+    if (initialLocale) {
+      await db.query(
+        `insert into users(id,display_name,locale,ui_locale,notification_locale)
+         values($1,$2,$3,$4,$5)`,
+        [userId, pending.email.split("@")[0], toLegacyDbLocale(initialLocale), initialLocale, initialLocale],
+      );
+    } else {
+      await db.query("insert into users(id,display_name) values($1,$2)",[userId,pending.email.split("@")[0]]);
+    }
     await db.query("insert into organizations(id,name) values($1,$2)",[orgId,"Personal workspace"]);
     await db.query("insert into memberships(user_id,org_id) values($1,$2)",[userId,orgId]);
     let assignedCode = "";

@@ -217,7 +217,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="parcel") content=<TrackView kind="parcels" id={route.id}/>;
   else if(route.view==="shipment") content=<OrderFulfillment key={route.id} id={route.id} kind="shipments"/>;
   else content=<CustomerDesk path={path==="/billing"?"/account/billing":path} demo={demo}/>;
-  const signOut=a?<Action run={async()=>{await request("/auth/logout","POST",{});if(a.kind==="customer") clearCustomerDraftRecovery(a.id);else{try{for(const k of Object.keys(window.localStorage)){if(k.startsWith("qcw_task_draft_"))window.localStorage.removeItem(k);}}catch{}}location.assign(a.kind==="staff"?"/staff/login":"/login");}}>{a.kind==="staff"?t(locale,"workspace.signOutStaff"):t(locale,"workspace.signOutCustomer")}</Action>:undefined;
+  const signOut=a?<Action run={async()=>{await request("/auth/logout","POST",{});try{window.localStorage.removeItem("qcw_anon_estimate_v1");}catch{}if(a.kind==="customer") clearCustomerDraftRecovery(a.id);else{try{for(const k of Object.keys(window.localStorage)){if(k.startsWith("qcw_task_draft_"))window.localStorage.removeItem(k);}}catch{}}location.assign(a.kind==="staff"?"/staff/login":"/login");}}>{a.kind==="staff"?t(locale,"workspace.signOutStaff"):t(locale,"workspace.signOutCustomer")}</Action>:undefined;
   const homeLink=a?.kind==="customer"?"/account":undefined;
   if(publicPage||!a||links.length===0) {
     const showContactWidget = publicPage && !["login", "staff-login", "onboarding", "account-recovery"].includes(route.view);

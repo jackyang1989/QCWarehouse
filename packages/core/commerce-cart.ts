@@ -429,12 +429,6 @@ export async function validateServiceGroupEligibility(
   const rawCoverages = input.module_coverages ?? [];
   for (const cov of rawCoverages) {
     guard(
-      cov.coverage_qty <= input.expected_inbound_qty,
-      "MODULE_COVERAGE_EXCEEDS_INBOUND",
-      `Module ${cov.module_code} coverage_qty (${cov.coverage_qty}) cannot exceed expected_inbound_qty (${input.expected_inbound_qty}).`,
-      422,
-    );
-    guard(
       cov.subtotal_cents === cov.coverage_qty * cov.unit_cents,
       "INVALID_COVERAGE_SUBTOTAL",
       `Module ${cov.module_code} subtotal_cents must equal coverage_qty * unit_cents.`,
@@ -603,7 +597,26 @@ export async function validateServiceGroupEligibility(
     minimum_order_cents: 0,
     discount_rules: [],
   };
-  const modDefs = (perGroupBook.module_rates ?? {}) as Record<string, { default_option?: string }>;
+  const modDefs = (perGroupBook.module_rates ?? {}) as Record<
+    string,
+    { default_option?: string; billing_unit?: string; options?: Record<string, { billing_unit?: string }> }
+  >;
+
+  for (const cov of rawCoverages) {
+    if (cov.module_code === "M01") continue;
+    const modDef = modDefs[cov.module_code];
+    const reqOpt = typeof cov.pricing_snapshot?.option_code === "string" ? cov.pricing_snapshot.option_code : modDef?.default_option;
+    const optUnit = reqOpt ? modDef?.options?.[reqOpt]?.billing_unit : undefined;
+    const effUnit = optUnit ?? modDef?.billing_unit ?? "per_piece";
+    if (effUnit === "per_piece" || effUnit === "per_set") {
+      guard(
+        cov.coverage_qty <= input.expected_inbound_qty,
+        "MODULE_COVERAGE_EXCEEDS_INBOUND",
+        `Module ${cov.module_code} coverage_qty (${cov.coverage_qty}) cannot exceed expected_inbound_qty (${input.expected_inbound_qty}).`,
+        422,
+      );
+    }
+  }
 
   let resolvedBookVersionId = effectiveVer.version_id;
   let resolvedTotalCents: number | null = null;
@@ -1388,8 +1401,19 @@ export async function listCustomerCommerceCarts(db: DB, actor: Actor) {
   return { carts };
 }
 
-export async function getActiveCustomerCart(db: DB, actor: Actor) {
+export async function getActiveCustomerCart(db: DB, actor: Actor, requestedCartId?: string) {
   const orgId = organization(actor);
+  if (requestedCartId) {
+    const requested = firstRow(
+      await db.query<{ id: string }>(
+        `SELECT id FROM commerce_carts
+         WHERE id = $1 AND org_id = $2 AND status IN ('draft', 'quoted')`,
+        [requestedCartId, orgId],
+      ),
+    );
+    guard(requested, "CART_NOT_FOUND", "Commerce cart not found or no longer active.", 404);
+    return loadOwnedCartBundle(db, orgId, requested.id);
+  }
   const existing = firstRow(
     await db.query<{ id: string }>(
       `SELECT id FROM commerce_carts
@@ -2127,6 +2151,13 @@ export async function repriceCommerceCart(
   }
 
   // §57.4 Single checkout-scoped fixed fee & minimum order top-up (NEVER duplicated across split groups/tasks!)
+  const maxOnlineQty = Number(rawBook.max_online_quantity ?? 300);
+  if (totalPurchasedBase > maxOnlineQty) {
+    anyManualQuote = true;
+    manualReasons.push(
+      `Checkout total purchased quantity (${totalPurchasedBase}) exceeds online checkout ceiling (${maxOnlineQty}).`,
+    );
+  }
   const orderFixedFeeCents = anyManualQuote ? 0 : Number(rawBook.order_fixed_fee_cents ?? 0);
   const afterFixed = groupsSubtotalCents + orderFixedFeeCents;
   const minOrderCents = Number(rawBook.minimum_order_cents ?? 0);
@@ -2135,10 +2166,11 @@ export async function repriceCommerceCart(
       ? minOrderCents - afterFixed
       : 0;
   const maxOnlineTotalCents = Number(rawBook.max_online_total_cents ?? 5_000_000);
-  const totalCents = anyManualQuote ? null : afterFixed + minimumTopupCents;
+  let totalCents = anyManualQuote ? null : afterFixed + minimumTopupCents;
   if (totalCents !== null && totalCents > maxOnlineTotalCents) {
     anyManualQuote = true;
     manualReasons.push(`Checkout total (${totalCents} cents) exceeds online checkout ceiling (${maxOnlineTotalCents} cents).`);
+    totalCents = null;
   }
 
   const groupDrifted = groupBreakdowns.some(

@@ -233,8 +233,12 @@ function localPortalUrl(path:string|null|undefined) {
 
 export function customerDestination(path:string|null|undefined) {
   const url=localPortalUrl(path);
-  const route=url&&resolvePortalRoute(url.pathname);
-  if(!url||route?.area!=="customer"||route.view==="demo") return null;
+  if(!url||url.username||url.password) return null;
+  for(const [k] of url.searchParams.entries()) {
+    if(/token|secret|price|total|cents|amount|email|phone|golden_?sample_?id|org_?id/i.test(k)) return null;
+  }
+  const route=resolvePortalRoute(url.pathname);
+  if(route?.area!=="customer"||route.view==="demo") return null;
   return url.pathname+url.search+url.hash;
 }
 

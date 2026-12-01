@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { formatCurrencyFact, localizeErrorCode } from "../packages/core/i18n/messages";
 import type { EnabledLocale } from "../packages/core/locale-contract";
 import { useLocale } from "./i18n-client";
@@ -216,9 +217,13 @@ function fmtUsd(
   return formatCurrencyFact(cents, "USD", locale);
 }
 
+const ANON_ESTIMATE_STORAGE_KEY = "qcw_anon_estimate_v1";
+
 export function CustomerInspectionCart({ customerId: _customerId }: { customerId: string }) {
   const { locale } = useLocale();
   const zh = locale === "zh-CN";
+  const searchParams = useSearchParams();
+  const requestedCartId = searchParams.get("cart_id");
 
   const [step, setStep] = useState<0 | 1 | 2>(0);
   const [loading, setLoading] = useState(true);
@@ -230,9 +235,21 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   const [catalog, setCatalog] = useState<CommerceCatalogPayload | null>(null);
   const [goldenSamples, setGoldenSamples] = useState<GoldenSamplesPayload | null>(null);
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
+  const [activeCarts, setActiveCarts] = useState<Array<{ id: string; status: string; group_count: number; updated_at: string }>>([]);
   const [bundle, setBundle] = useState<CartBundle>({ cart: null, service_groups: [] });
   const [summary, setSummary] = useState<RepriceSummary | null>(null);
   const [checkoutResult, setCheckoutResult] = useState<Record<string, any> | null>(null);
+
+  // Anonymous draft claim & conflict resolution state (TASK-201B)
+  const [claimToken, setClaimToken] = useState<string | null>(null);
+  const [claimPreview, setClaimPreview] = useState<Record<string, any> | null>(null);
+  const [claimStrategy, setClaimStrategy] = useState<"claim_new" | "merge" | "replace" | "keep_separate">("claim_new");
+  const [ackPriceChange, setAckPriceChange] = useState(false);
+  const [ackExpiredRestore, setAckExpiredRestore] = useState(false);
+  const [discontinuedAction, setDiscontinuedAction] = useState<"none" | "remove_affected" | "manual_quote_handoff">("none");
+  const [groupBenchmarks, setGroupBenchmarks] = useState<Record<string, string>>({});
+  const [claimBusy, setClaimBusy] = useState(false);
+  const refreshSeqRef = useRef(0);
 
   // Step 1 catalog filter & new-group quick controls
   const [search, setSearch] = useState("");
@@ -258,42 +275,198 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   });
   const [confirmPriceChange, setConfirmPriceChange] = useState(false);
 
-  async function refreshAll(alsoReprice = false) {
+  async function inspectPendingAnonDraft(bindingsOverride?: Record<string, string>) {
+    try {
+      const raw = window.localStorage.getItem(ANON_ESTIMATE_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as { draft_token?: string };
+      if (!parsed?.draft_token) return;
+      setClaimToken(parsed.draft_token);
+      const effectiveBindings = Object.fromEntries(
+        Object.entries(bindingsOverride ?? groupBenchmarks).filter(([, val]) => Boolean(val)),
+      );
+      const preview = await request("/me/draft-claims/preview", "POST", {
+        draft_token: parsed.draft_token,
+        ...(Object.keys(effectiveBindings).length > 0 ? { group_benchmark_bindings: effectiveBindings } : {}),
+      });
+      if (preview?.already_claimed) {
+        window.localStorage.removeItem(ANON_ESTIMATE_STORAGE_KEY);
+        setClaimToken(null);
+        setClaimPreview(null);
+        setNotice(
+          zh
+            ? "此匿名估价草稿此前已恢复至当前账号购物车。"
+            : "This anonymous estimate draft was already restored into your cart.",
+        );
+        return;
+      }
+      setClaimPreview(preview);
+      if (!bindingsOverride) {
+        setClaimStrategy(preview?.existing_cart ? "merge" : "claim_new");
+        setDiscontinuedAction(preview?.evaluation?.has_unavailable_or_discontinued ? "remove_affected" : "none");
+        setAckPriceChange(false);
+        setAckExpiredRestore(false);
+      }
+    } catch (e) {
+      if (
+        e instanceof RequestError &&
+        ["DRAFT_NOT_FOUND", "DRAFT_REVOKED", "DRAFT_CLAIMED_BY_OTHER_ACCOUNT"].includes(e.code ?? "")
+      ) {
+        try {
+          window.localStorage.removeItem(ANON_ESTIMATE_STORAGE_KEY);
+        } catch {}
+        setClaimToken(null);
+        setClaimPreview(null);
+        if (e.code !== "DRAFT_NOT_FOUND") {
+          setNotice(localizeErrorCode(e.code, locale, e.message));
+        }
+      }
+    }
+  }
+
+  async function refreshAll(alsoReprice = false, overrideCartId?: string) {
+    const seq = ++refreshSeqRef.current;
     setLoading(true);
     setErr("");
+    setSummary(null);
+    setCheckoutResult(null);
     try {
-      const [catRes, gsRes, cartRes, histRes] = await Promise.all([
+      const targetCartQuery = overrideCartId ?? requestedCartId;
+      const cartEndpoint = targetCartQuery ? `/cart?cart_id=${encodeURIComponent(targetCartQuery)}` : "/cart";
+      const [catRes, gsRes, cartRes, cartsListRes, histRes] = await Promise.all([
         request("/me/commerce/catalog"),
         request("/me/commerce/golden-samples"),
-        request("/cart"),
+        request(cartEndpoint),
+        request("/me/commerce/carts").catch(() => ({ carts: [] })),
         request("/me/product-history").catch(() => ({ items: [] })),
       ]);
+      if (seq !== refreshSeqRef.current) return;
       setCatalog(catRes);
       setGoldenSamples(gsRes);
       setBundle(cartRes);
+      const liveCarts = Array.isArray(cartsListRes?.carts)
+        ? cartsListRes.carts.filter((c: { status: string }) => c.status === "draft" || c.status === "quoted")
+        : [];
+      setActiveCarts(liveCarts);
       setHistoryItems(Array.isArray(histRes?.items) ? histRes.items : []);
       if (gsRes?.callable_samples?.length && !selectedRefId) {
         setSelectedRefId(gsRes.callable_samples[0].reference_sample_id);
       }
-      if (alsoReprice && cartRes?.cart?.id && cartRes?.service_groups?.length > 0) {
+      if ((alsoReprice || Boolean(targetCartQuery)) && cartRes?.cart?.id && cartRes?.service_groups?.length > 0) {
         const rep = await request(`/me/commerce/carts/${cartRes.cart.id}/reprice`, "POST", {});
+        if (seq !== refreshSeqRef.current) return;
         setSummary(rep.summary);
         setBundle(rep.bundle);
       }
+      await inspectPendingAnonDraft();
     } catch (e) {
+      if (seq !== refreshSeqRef.current) return;
       setErr(
         e instanceof RequestError
           ? localizeErrorCode(e.code, locale, e.message)
           : String(e),
       );
     } finally {
-      setLoading(false);
+      if (seq === refreshSeqRef.current) setLoading(false);
     }
   }
 
   useEffect(() => {
+    setStep(0);
+    setAcks({
+      terms_accepted: false,
+      scope_limitations_accepted: false,
+      storage_policy_accepted: false,
+      no_aql_certification_accepted: false,
+    });
+    setConfirmPriceChange(false);
+    setBatchSourceGroupId(null);
+    setBatchPreview(null);
     void refreshAll(false);
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestedCartId]);
+
+  async function handleExecuteClaim() {
+    if (!claimToken || !claimPreview) return;
+    setClaimBusy(true);
+    setErr("");
+    setNotice("");
+    try {
+      const nonEmptyBindings = Object.fromEntries(
+        Object.entries(groupBenchmarks).filter(([, val]) => Boolean(val)),
+      );
+      const res = await request("/me/draft-claims", "POST", {
+        draft_token: claimToken,
+        strategy: claimPreview.existing_cart ? claimStrategy : "claim_new",
+        expected_draft_revision: claimPreview.draft_revision,
+        ...(claimPreview.existing_cart
+          ? {
+              expected_existing_cart_id: claimPreview.existing_cart.cart_id,
+              expected_existing_cart_revision: claimPreview.existing_cart.revision,
+            }
+          : {}),
+        acknowledge_price_change: ackPriceChange,
+        acknowledge_expired_restore: ackExpiredRestore,
+        discontinued_action: discontinuedAction,
+        ...(Object.keys(nonEmptyBindings).length > 0 ? { group_benchmark_bindings: nonEmptyBindings } : {}),
+        preserve_ui_locale: true,
+      });
+      if (res.handoff_mode === "manual_quote") {
+        setNotice(
+          zh
+            ? "已为您保留草稿配置并转人工报价评估，请前往联系咨询页补充说明。"
+            : "Your draft has been preserved for manual staff quote review.",
+        );
+        if (res.inquiry_url) {
+          location.assign(res.inquiry_url);
+        }
+        return;
+      }
+      try {
+        window.localStorage.removeItem(ANON_ESTIMATE_STORAGE_KEY);
+      } catch {}
+      setClaimToken(null);
+      setClaimPreview(null);
+      if (res.bundle) setBundle(res.bundle);
+      if (res.reprice_summary) setSummary(res.reprice_summary);
+      setStep(1);
+      setNotice(
+        res.idempotent_replay
+          ? zh
+            ? "该匿名草稿此前已完成恢复，已加载原购物车。"
+            : "This anonymous draft was already claimed; loaded your restored cart."
+          : zh
+            ? "匿名估价草稿已安全恢复至购物车，所有服务组、模块与数量均已按最新权威价格重新核价。"
+            : "Anonymous estimate draft restored to your cart and repriced against the live catalog.",
+      );
+      const cartsListRes = await request("/me/commerce/carts").catch(() => ({ carts: [] }));
+      if (Array.isArray(cartsListRes?.carts)) {
+        setActiveCarts(cartsListRes.carts.filter((c: { status: string }) => c.status === "draft" || c.status === "quoted"));
+      }
+    } catch (e) {
+      if (
+        e instanceof RequestError &&
+        ["PRICE_CHANGE_CONFIRMATION_REQUIRED", "DRAFT_REVISION_CONFLICT", "CART_REVISION_CONFLICT", "DRAFT_ITEMS_UNAVAILABLE"].includes(e.code ?? "")
+      ) {
+        void inspectPendingAnonDraft(groupBenchmarks);
+      }
+      setErr(
+        e instanceof RequestError
+          ? localizeErrorCode(e.code, locale, e.message)
+          : String(e),
+      );
+    } finally {
+      setClaimBusy(false);
+    }
+  }
+
+  function handleDismissClaimPreview() {
+    try {
+      window.localStorage.removeItem(ANON_ESTIMATE_STORAGE_KEY);
+    } catch {}
+    setClaimToken(null);
+    setClaimPreview(null);
+  }
 
   async function ensureCartId(): Promise<string> {
     if (bundle.cart?.id) return bundle.cart.id;
@@ -800,6 +973,221 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
       {err && (
         <div className="panel" role="alert" style={{ borderColor: "#d9534f" }}>
           <strong>{zh ? "操作未能通过校验：" : "Validation Error:"}</strong> {err}
+        </div>
+      )}
+
+      {activeCarts.length > 1 && (
+        <div className="panel row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+          <span className="small muted">
+            {zh ? `当前共有 ${activeCarts.length} 份独立活动购物车：` : `${activeCarts.length} active draft carts in workspace:`}
+          </span>
+          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+            {activeCarts.map((c, idx) => (
+              <Link
+                key={c.id}
+                href={`/cart?cart_id=${encodeURIComponent(c.id)}`}
+                className={`button sm ${bundle.cart?.id === c.id ? "primary" : "ghost"}`}
+              >
+                {zh ? `草稿 #${idx + 1}（${c.group_count} 组）` : `Draft #${idx + 1} (${c.group_count} grp)`}
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {claimPreview && (
+        <div className="panel stack-sm" style={{ borderColor: "#2b6cb0" }} data-testid="anon-draft-claim-panel">
+          <div className="card-head">
+            <div>
+              <h2>{zh ? "恢复匿名估价草稿到正式购物车" : "Restore Your Anonymous Estimate Draft"}</h2>
+              <p className="muted small">
+                {zh
+                  ? `草稿模式：${claimPreview.mode} · 保留语言：${claimPreview.preserved_locale} · 第 ${claimPreview.draft_revision} 版`
+                  : `Mode: ${claimPreview.mode} · Preserved locale: ${claimPreview.preserved_locale} · Rev ${claimPreview.draft_revision}`}
+              </p>
+            </div>
+            <button type="button" className="button sm ghost" onClick={handleDismissClaimPreview}>
+              {zh ? "放弃认领并清除本地令牌" : "Discard Draft Token"}
+            </button>
+          </div>
+
+          {claimPreview.is_expired && (
+            <div className="notice" role="status">
+              <p style={{ margin: 0 }}>
+                {zh
+                  ? "该匿名草稿已超过有效期，但已为您保留配置；系统已按当前最新目录重新试算，需确认后再恢复。"
+                  : "This anonymous draft has expired; inputs were preserved and repriced against today's catalog. Confirm below to restore."}
+              </p>
+              <label className="check" style={{ marginTop: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={ackExpiredRestore}
+                  onChange={(e) => setAckExpiredRestore(e.target.checked)}
+                />
+                {zh ? "确认按实时目录重新核价并恢复此过期草稿" : "Confirm live repricing and restore expired draft"}
+              </label>
+            </div>
+          )}
+
+          {claimPreview.evaluation?.pricing_unavailable && (
+            <div className="line-note error" role="alert">
+              {zh
+                ? "当前系统暂无已生效的正式价格表（非 $0）；您的草稿输入已安全保留，暂不可直接下单。"
+                : "No published pricing book is currently effective (not $0); your draft inputs remain preserved."}
+            </div>
+          )}
+
+          {claimPreview.evaluation && !claimPreview.evaluation.pricing_unavailable && (
+            <>
+              <div className="stack-xs">
+                {(claimPreview.evaluation.groups as Array<Record<string, any>>).map((g) => (
+                  <div key={g.group_id} className="card flat" style={{ padding: "8px 12px" }}>
+                    <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                      <strong>
+                        {zh ? (g.product_type_name_zh ?? g.product_type_code) : (g.product_type_name_en ?? g.product_type_code)} ({g.service_type} · {g.base_qty})
+                      </strong>
+                      <Tag
+                        tone={
+                          g.claimability === "claimable"
+                            ? "green"
+                            : g.claimability === "partially_available" || g.claimability === "benchmark_selection_required"
+                              ? "blue"
+                              : "red"
+                        }
+                      >
+                        {g.claimability}
+                      </Tag>
+                    </div>
+                    {g.unavailable_reason_zh && (
+                      <div className="small muted">{zh ? g.unavailable_reason_zh : g.unavailable_reason_en}</div>
+                    )}
+                    {Array.isArray(g.discontinued_modules) && g.discontinued_modules.length > 0 && (
+                      <ul className="small" style={{ margin: "4px 0", paddingLeft: 18 }}>
+                        {g.discontinued_modules.map((dm: Record<string, string>) => (
+                          <li key={`${g.group_id}:${dm.module_code}`}>
+                            {zh ? dm.reason_zh : dm.reason_en}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {g.service_type === "reference_match" &&
+                      Array.isArray(g.callable_benchmarks) &&
+                      g.callable_benchmarks.length > 0 && (
+                        <label className="small" style={{ display: "block", marginTop: 6 }}>
+                          {zh ? "选择有效已付费确认样基准：" : "Select active paid Golden Sample:"}
+                          <select
+                            value={groupBenchmarks[g.group_id] ?? ""}
+                            onChange={(e) => {
+                              const nextBenchmarks = { ...groupBenchmarks };
+                              if (e.target.value) nextBenchmarks[g.group_id] = e.target.value;
+                              else delete nextBenchmarks[g.group_id];
+                              setGroupBenchmarks(nextBenchmarks);
+                              void inspectPendingAnonDraft(nextBenchmarks);
+                            }}
+                          >
+                            <option value="">{zh ? "请选择确认样基准…" : "Select Golden Sample…"}</option>
+                            {g.callable_benchmarks.map((cb: Record<string, any>) => (
+                              <option key={cb.reference_sample_id} value={cb.reference_sample_id}>
+                                {cb.item_code} · v{cb.version} ({cb.category_slug})
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                  </div>
+                ))}
+              </div>
+
+              {(claimPreview.evaluation.price_changed || claimPreview.evaluation.surviving_rate_changed) && (
+                <div className="notice" role="status">
+                  <p style={{ margin: 0 }}>
+                    <strong>{zh ? "价格或版本发生变更：" : "Pricing updated since saved estimate:"}</strong>{" "}
+                    {zh
+                      ? `原估算 v${claimPreview.evaluation.saved_book_version ?? "?"} (${fmtUsd(claimPreview.evaluation.saved_total_cents, locale)}) → 当前 v${claimPreview.evaluation.current_book_version ?? "?"} (${fmtUsd(claimPreview.evaluation.current_total_cents, locale)})`
+                      : `Saved v${claimPreview.evaluation.saved_book_version ?? "?"} (${fmtUsd(claimPreview.evaluation.saved_total_cents, locale)}) → Live v${claimPreview.evaluation.current_book_version ?? "?"} (${fmtUsd(claimPreview.evaluation.current_total_cents, locale)})`}
+                  </p>
+                  <label className="check" style={{ marginTop: 8 }}>
+                    <input
+                      type="checkbox"
+                      checked={ackPriceChange}
+                      onChange={(e) => setAckPriceChange(e.target.checked)}
+                    />
+                    {zh ? "我已核对旧新价格差异并确认按最新价目认领" : "I reviewed the updated prices and confirm"}
+                  </label>
+                </div>
+              )}
+
+              {claimPreview.evaluation.has_unavailable_or_discontinued && (
+                <div className="notice" role="status">
+                  <strong>{zh ? "存在已停售、不可用或缺少基准的项目：" : "Affected discontinued / unavailable items:"}</strong>
+                  <div className="row" style={{ gap: 12, marginTop: 8, flexWrap: "wrap" }}>
+                    <label className="check">
+                      <input
+                        type="radio"
+                        name="discontinued_action"
+                        checked={discontinuedAction === "remove_affected"}
+                        onChange={() => setDiscontinuedAction("remove_affected")}
+                      />
+                      {zh ? "仅移除受影响项，认领其余有效组（不自动替换服务）" : "Remove affected items only (no auto-substitution)"}
+                    </label>
+                    <label className="check">
+                      <input
+                        type="radio"
+                        name="discontinued_action"
+                        checked={discontinuedAction === "manual_quote_handoff"}
+                        onChange={() => setDiscontinuedAction("manual_quote_handoff")}
+                      />
+                      {zh ? "保留完整草稿并转人工报价" : "Keep full draft & request manual quote"}
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {claimPreview.existing_cart && (
+                <div className="notice" role="status">
+                  <strong>
+                    {zh
+                      ? `检测到现有购物车（${claimPreview.existing_cart.service_group_count} 个服务组 / ${claimPreview.existing_cart.total_purchased_base_qty} 件）：请选择处理方式（禁止静默覆盖）`
+                      : `Existing non-empty cart detected (${claimPreview.existing_cart.service_group_count} group(s), ${claimPreview.existing_cart.total_purchased_base_qty} pcs): choose how to proceed`}
+                  </strong>
+                  <div className="row" style={{ gap: 12, marginTop: 8, flexWrap: "wrap" }}>
+                    {(
+                      [
+                        ["merge", zh ? "合并到现有购物车" : "Merge into existing cart"],
+                        ["replace", zh ? "归档旧购物车并替换为新草稿" : "Archive existing & replace with draft"],
+                        ["keep_separate", zh ? "保留两份独立购物车草稿" : "Keep both as separate draft carts"],
+                      ] as const
+                    ).map(([val, lbl]) => (
+                      <label key={val} className="check">
+                        <input
+                          type="radio"
+                          name="claim_strategy"
+                          checked={claimStrategy === val}
+                          onChange={() => setClaimStrategy(val)}
+                        />
+                        {lbl}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="actions">
+                <button
+                  type="button"
+                  className="button primary"
+                  disabled={claimBusy || claimPreview.evaluation.pricing_unavailable}
+                  onClick={() => void handleExecuteClaim()}
+                >
+                  {claimBusy
+                    ? zh ? "正在处理认领…" : "Claiming draft…"
+                    : discontinuedAction === "manual_quote_handoff"
+                      ? zh ? "保留草稿并前往人工询价 →" : "Preserve Draft & Request Manual Quote →"
+                      : zh ? "确认恢复到正式购物车 →" : "Confirm & Restore Into Cart →"}
+                </button>
+              </div>
+            </>
+          )}
         </div>
       )}
       {notice && (

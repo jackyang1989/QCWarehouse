@@ -34,6 +34,8 @@ import { initializeLaborAndCostDefaults } from "./labor-cost-seed";
 import { deletePublicRetiredRoute, getAdminPublicContactConfig, getPublicContactConfig, listPublicRetiredRoutes, resolvePublicRetiredRoute, routeStatusQuerySchema, updatePublicContactConfig, upsertPublicRetiredRoute } from "./public-website";
 import { archiveCmsPage, assertPublicFunnelRateLimit, createCmsPreviewToken, createPublicMediaAsset, diffCmsPageVersions, getAdminWebsiteFunnelSummary, getAdminWebsiteOverview, getAdminWebsiteSeoAudit, getCmsPageDetail, getCmsPreviewByToken, getPublicCmsNavigation, getPublicCmsPage, listCmsPages, listPublicMediaAssets, publishCmsPage, recordPublicFunnelEvent, requestCmsPageTranslation, revokePublicMediaAsset, rollbackCmsPageVersion, saveCmsPageDraft, seedWebsiteCms, submitCmsPageForReview, updatePublicMediaAsset } from "./website-cms";
 import { assertPublicEstimateRateLimit, calculatePublicMultiGroupEstimate, createAnonymousEstimateDraft, deleteAnonymousEstimateDraft, getAnonymousEstimateDraft, updateAnonymousEstimateDraft } from "./public-estimator";
+import { claimAnonymousEstimateDraft, listCustomerDraftClaims, previewAnonymousDraftClaim } from "./draft-claim";
+import { normalizeLocaleTag } from "./locale-contract";
 import { approveAndSendStructuredManualQuote, confirmGuestInquiryVerification, declinePublicManualQuoteByToken, getAdminInquiryDetail, getPublicManualQuoteByToken, listAdminInquiries, saveStructuredManualQuoteDraft, startGuestInquiryVerification, submitStructuredInquiry, submitStructuredManualQuote, updateAdminInquiry, withdrawStructuredManualQuote } from "./inquiries-manual-quotes";
 import { addCartServiceGroup, addCartServiceGroupSchema, b2bProfileUpdateSchema, createCommerceCart, createCommerceCartSchema, freezeCartQuoteReceivableLinkSchema, freezeCommerceQuoteReceivableLink, getAdminCustomerB2bProfile, getCommerceCart, getCustomerB2bProfile, listCustomerProductHistory, precipitateCustomerProductHistory, precipitateHistoryProductSchema, resolveReceivingCodeAttribution, rotateCustomerReceivingCode, rotateReceivingCodeSchema, splitCustomerProductHistory, splitHistoryProductSchema, staffCustomerRestrictionSchema, updateAdminCustomerRestriction, updateCustomerB2bProfile, updateCustomerProductHistory, updateHistoryProductSchema } from "./commerce-domain";
 import { addCartFromHistorySchema, addCartFromProductHistory, applyCartModulesBatch, applyModulesBatchSchema, cartCheckoutSchema, deleteCartServiceGroup, duplicateCartServiceGroup, getActiveCustomerCart, getCustomerCommerceCatalog, listCustomerCallableGoldenSamples, listCustomerCommerceCarts, prepareCartCheckout, repriceCartSchema, repriceCommerceCart, updateCartServiceGroup, updateCartServiceGroupSchema, updateCommerceCart, updateCommerceCartSchema } from "./commerce-cart";
@@ -309,7 +311,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const browser=idSchema.safeParse(getCookie(req,"qcw_browser")).data??uuid();
     const body=await input(req);
     const created=await transaction(db=>createAnonymousEstimateDraft(db,browser,body));
-    return privateJson(created,201,[cookie("qcw_browser",browser,2592000)]);
+    return privateJson(created,201,[cookie("qcw_browser",browser,2592000),cookie("qcw_locale",created.locale,31536000)]);
   }
   const anonDraftMatch=path.match(/^\/public\/estimate-drafts\/([A-Za-z0-9_-]{32,128})$/);
   if(anonDraftMatch) {
@@ -323,7 +325,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       const rateKey=browser || req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "anon-public";
       assertPublicEstimateRateLimit(rateKey);
       const body=await input(req);
-      return privateJson(await transaction(db=>updateAnonymousEstimateDraft(db,browser,token,body)));
+      const updated=await transaction(db=>updateAnonymousEstimateDraft(db,browser,token,body));
+      return privateJson(updated,200,[cookie("qcw_locale",updated.locale,31536000)]);
     }
     if(method==="DELETE") {
       csrf(req,actor?"session":"origin_only");
@@ -393,8 +396,9 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const provider=oid[1]==="google"?"google":"microsoft";
     const clear=cookie("qcw_provider","",0);
     const next=oid[2]==="start"?customerDestination(url.searchParams.get("next")):null;
+    const browserAge=getCookie(req,"qcw_browser")?2592000:3600;
     try {
-      if(oid[2]==="start") return redirect(await startProvider(provider,browser,next),[cookie("qcw_browser",browser,3600),clear]);
+      if(oid[2]==="start") return redirect(await startProvider(provider,browser,next),[cookie("qcw_browser",browser,browserAge),clear]);
       const result=await finishProvider(provider,url,browser,actor,hash(getCookie(req,"session")));
       const destination=customerDestination(result.next);
       if(result.state==="link_continue") return redirect(result.authorization_url,[clear]);
@@ -427,7 +431,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       return json({error:{code:error.code,message:error.message}},error.status,[cookie("qcw_provider","",0)]);
     }
     const initiatorId=otpPurpose==="link"?actorRequired(actor).id:undefined;
-    return json(await startOtp(email,browser,identity,otpPurpose,initiatorId),202,[cookie("qcw_browser",browser,3600)]);
+    const browserAge=getCookie(req,"qcw_browser")?2592000:3600;
+    return json(await startOtp(email,browser,identity,otpPurpose,initiatorId),202,[cookie("qcw_browser",browser,browserAge)]);
   }
   if(method==="POST" && path==="/auth/otp/verify") {
     csrf(req,"origin_only");
@@ -439,7 +444,9 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     csrf(req,"origin_only");
     const {email}=z.object({email:emailSchema}).parse(await input(req));
     const result=await demoSwitchAccount(email);
-    return json({state:result.state,kind:result.kind},200,authResult(result));
+    const cookies=authResult(result);
+    if(actor) cookies.push(cookie("qcw_browser","",0));
+    return json({state:result.state,kind:result.kind},200,cookies);
   }
   if(method==="POST" && path==="/auth/reauth/start") {
     csrf(req);
@@ -591,7 +598,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     csrf(req);
     const sid=getCookie(req,"session");
     if(sid) await pool.query("update sessions set revoked_at=now() where token_hash=$1",[hash(sid)]);
-    return json({ok:true},200,[cookie("session","",0),cookie("qcw_onboarding","",0),cookie("qcw_provider","",0),csrfCookie("",0)]);
+    return json({ok:true},200,[cookie("session","",0),cookie("qcw_onboarding","",0),cookie("qcw_provider","",0),cookie("qcw_browser","",0),csrfCookie("",0)]);
   }
   if(method==="POST" && path==="/webhooks/stripe") {
     const event=await verifyStripe(await req.text(),req.headers.get("stripe-signature")??"");
@@ -3290,11 +3297,34 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const categorySlug=url.searchParams.get("category_slug")?.trim()||undefined;
     return json(await transaction(db=>listCustomerCallableGoldenSamples(db,actorRequired(actor),categorySlug)));
   }
+  if(method==="POST" && path==="/me/draft-claims/preview") {
+    csrf(req);
+    const a=actorRequired(actor);
+    const body=await input(req);
+    const browser=getCookie(req,"qcw_browser");
+    return privateJson(await transaction(db=>previewAnonymousDraftClaim(db,a,browser,body)));
+  }
+  if(method==="POST" && path==="/me/draft-claims") {
+    csrf(req);
+    const a=actorRequired(actor);
+    const key=idSchema.parse(req.headers.get("idempotency-key"));
+    const body=await input(req);
+    const browser=getCookie(req,"qcw_browser");
+    const claimed=await transaction(db=>idempotent(db,a.id+":"+path,key,body,()=>claimAnonymousEstimateDraft(db,a,browser,body)));
+    const cookiesToSet=(claimed.handoff_mode==="cart" && (body as {preserve_ui_locale?:boolean})?.preserve_ui_locale!==false)
+      ? [cookie("qcw_locale",claimed.preserved_locale,31536000)]
+      : [];
+    return privateJson(claimed,(claimed.idempotent_replay || claimed.handoff_mode==="manual_quote")?200:201,cookiesToSet);
+  }
+  if(method==="GET" && path==="/me/draft-claims") {
+    return privateJson(await transaction(db=>listCustomerDraftClaims(db,actorRequired(actor))));
+  }
   if(method==="GET" && path==="/me/commerce/carts") {
     return json(await transaction(db=>listCustomerCommerceCarts(db,actorRequired(actor))));
   }
   if(method==="GET" && path==="/cart") {
-    return json(await transaction(db=>getActiveCustomerCart(db,actorRequired(actor))));
+    const requestedCartId=url.searchParams.get("cart_id")?idSchema.parse(url.searchParams.get("cart_id")):undefined;
+    return json(await transaction(db=>getActiveCustomerCart(db,actorRequired(actor),requestedCartId)));
   }
   if(method==="POST" && (path==="/cart/from-history" || path==="/me/commerce/carts/from-history")) {
     return extraWrite(req,path,actor,addCartFromHistorySchema,(db,a,b)=>addCartFromProductHistory(db,a,b),201);
@@ -3478,7 +3508,9 @@ export async function handle(req:Request,path:string) {
     const key=op.parameters.some(p=>p.in==="header" && p.name.toLowerCase()==="idempotency-key")
       ?idSchema.parse(req.headers.get("idempotency-key")):null;
     if(op.operationId==="completeRegistration") {
-      const result=await completeRegistration(getCookie(req,"qcw_onboarding"),getCookie(req,"qcw_browser"),data.terms_version_ids);
+      const cookieLoc=normalizeLocaleTag(getCookie(req,"qcw_locale"));
+      const initialLocale=cookieLoc==="en-US"||cookieLoc==="zh-CN"?cookieLoc:undefined;
+      const result=await completeRegistration(getCookie(req,"qcw_onboarding"),getCookie(req,"qcw_browser"),data.terms_version_ids,initialLocale);
       return json(result.profile,status,[cookie("session",result.secret,2592000),csrfCookie(csrfTokenFor(result.secret),2592000),cookie("qcw_onboarding","",0)]);
     }
     const a=actorRequired(actor);

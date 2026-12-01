@@ -165,6 +165,18 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.COMPARE_SIZE_MISMATCH_UNCONFIRMED", "Confirm size comparability before comparing differing sizes.", "横向对比不同尺码样品前须先确认可比性。"),
   entry("error.ORDER_NOT_VERIFIED_FOR_HISTORY", "Draft, unpaid, or cancelled orders cannot enter Product History.", "草稿、未付款或已取消订单不能沉淀为已核实商品历史。"),
   entry("error.MANUAL_QUOTE_REQUIRED", "This configuration requires structured manual review before payment.", "当前配置需要人工评估报价，暂不支持直接自助结账。"),
+  entry("error.DRAFT_NOT_FOUND", "No saved anonymous estimate draft matches this browser session.", "当前浏览器会话未匹配到已保存的匿名估价草稿。"),
+  entry("error.DRAFT_REVOKED", "This anonymous estimate draft has been deleted or revoked.", "该匿名估价草稿已被删除或撤销。"),
+  entry("error.DRAFT_CLAIMED_BY_OTHER_ACCOUNT", "This anonymous estimate draft was already claimed by another account.", "该匿名估价草稿已被其他账号认领。"),
+  entry("error.DRAFT_REVISION_CONFLICT", "This draft changed in another tab; refresh before claiming.", "该草稿在其他标签页发生了变更，请刷新后重试。"),
+  entry("error.DRAFT_EXPIRED_CONFIRMATION_REQUIRED", "This draft has expired; review live prices and confirm restore before claiming.", "该匿名草稿已过期，请核对实时目录与价格并确认恢复。"),
+  entry("error.PRICE_CHANGE_CONFIRMATION_REQUIRED", "Published prices changed since your estimate; review differences and confirm.", "自上次估价后价目表已更新，请核对新旧差价并重新确认。"),
+  entry("error.DRAFT_ITEMS_UNAVAILABLE", "Some draft items or modules are discontinued/unavailable; choose remove affected or request a manual quote.", "草稿中包含已停售或不可用的商品/模块/基准，请选择移除受影响项或转人工报价。"),
+  entry("error.NO_CLAIMABLE_GROUPS_REMAINING", "No eligible product groups remain after removing unavailable items.", "移除不可用项后暂无可认领的商品组，建议转人工咨询报价。"),
+  entry("error.CART_CONFLICT_STRATEGY_REQUIRED", "Your account already has an active cart; choose merge, replace, or keep separate.", "当前账号已有未结账购物车，请选择合并、替换或另建独立草稿。"),
+  entry("error.CART_REVISION_CONFLICT", "Your active cart changed concurrently; refresh before retrying.", "您的现有购物车已在其他页面更新，请刷新后重试。"),
+  entry("error.PRICING_UNAVAILABLE", "No published pricing book is currently effective; your draft inputs remain preserved.", "当前暂无生效价格表，您的草稿输入已完整保留。"),
+  entry("error.REFERENCE_SAMPLE_REQUIRED", "Select an active paid Golden Sample benchmark before claiming a matching group.", "认领基准匹配组前须先选择一个有效且已结清保管费的确认样基准。"),
   entry("error.SERVER_ERROR", "The operation failed. Please retry or contact support.", "系统处理失败，请重试或联系技术支持。"),
 
   // Unified Notifications & Three-Portal Bell

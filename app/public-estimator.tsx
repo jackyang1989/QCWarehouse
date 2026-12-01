@@ -524,6 +524,62 @@ export function PublicModularEstimator({
     );
   }
 
+  async function handleContinueWithDraft() {
+    setDraftBusy(true);
+    setDraftNotice(null);
+    try {
+      const payload = {
+        mode,
+        locale,
+        source_route: hrefFor("/pricing"),
+        service_groups: groups,
+        promo_codes: promoCodes,
+      };
+      if (draftPointer?.draft_token) {
+        const res = await fetch(`/api/v1/public/estimate-drafts/${encodeURIComponent(draftPointer.draft_token)}`, {
+          method: "PUT",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json", ...csrfHeaders() },
+          body: JSON.stringify(payload),
+        });
+        if (res.ok) {
+          const body = await res.json();
+          const nextPtr: StoredDraftPointer = {
+            draft_token: draftPointer.draft_token,
+            draft_id: body.draft_id,
+            expires_at: body.expires_at,
+          };
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextPtr));
+          window.location.assign("/cart?claim_draft=1");
+          return;
+        }
+      }
+      const res = await fetch("/api/v1/public/estimate-drafts", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json", ...csrfHeaders() },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok || !body?.draft_token) {
+        setDraftNotice(body?.error?.message ?? (isZh ? "保存匿名估价草稿失败，当前配置已保留，请重试。" : "Could not save draft before handoff; your current inputs remain preserved."));
+        setDraftBusy(false);
+        return;
+      }
+      const nextPtr: StoredDraftPointer = {
+        draft_token: body.draft_token,
+        draft_id: body.draft_id,
+        expires_at: body.expires_at,
+      };
+      setDraftPointer(nextPtr);
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextPtr));
+      window.location.assign("/cart?claim_draft=1");
+    } catch {
+      setDraftNotice(isZh ? "网络异常，未能保存交接草稿；当前配置已保留，请重试。" : "Network error while saving draft; your configuration remains preserved.");
+      setDraftBusy(false);
+    }
+  }
+
   async function handleSaveDraft() {
     setDraftBusy(true);
     setDraftNotice(null);
@@ -1201,9 +1257,16 @@ export function PublicModularEstimator({
           )}
 
           <div style={{ display: "grid", gap: 8 }}>
-            <Link className="button primary full" href="/login?next=/pricing">
-              {isZh ? "登录后继续正式下单 / 认领草稿 →" : "Sign In to Continue With Draft →"}
-            </Link>
+            <button
+              type="button"
+              className="button primary full"
+              disabled={draftBusy}
+              onClick={() => void handleContinueWithDraft()}
+            >
+              {draftBusy
+                ? isZh ? "正在保存草稿并跳转…" : "Saving draft & continuing…"
+                : isZh ? "保存当前配置并在购物车认领 / 登录下单 →" : "Continue to Cart & Claim Draft →"}
+            </button>
             <Link
               className="button full"
               href={hrefFor(`/contact?topic=quote&qty=${totalQtySummary}&mode=${mode}`)}

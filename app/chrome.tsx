@@ -47,6 +47,7 @@ export function Brand({
 
 export async function switchDemoPortal(targetHref:string, demoEmail:string) {
   try {
+    try { window.localStorage.removeItem("qcw_anon_estimate_v1"); } catch {}
     await request("/auth/demo/switch","POST",{email:demoEmail});
   } catch {
     // Fall back to normal navigation when not in local demo mode
@@ -131,6 +132,7 @@ export function PublicHeader({accountHref,staff,path="/",actor,locale:explicitLo
 
   async function handleSignOut() {
     try {
+      try { window.localStorage.removeItem("qcw_anon_estimate_v1"); } catch {}
       await request("/auth/logout", "POST");
     } finally {
       location.assign("/login");
