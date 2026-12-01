@@ -12,6 +12,7 @@ import { AdminMeasurementTemplatesDesk } from "./admin-measurement-templates";
 import { AdminPricingDesk } from "./admin-pricing";
 import { AdminTranslationsDesk } from "./admin-translations";
 import { AdminWebsiteDesk } from "./admin-website";
+import { AdminInquiriesDesk } from "./admin-inquiries";
 import { ROLE_ZH } from "./admin-labels";
 import { AdminDisposalDetail, AdminIncidentDetail, AdminInspectionsWorkbench, AdminInspectionTaskDetail } from "./admin-operations";
 import { AdminMediaCenterDesk, AdminMediaDetailDesk } from "./admin-media";
@@ -21,6 +22,7 @@ import { Brand, InternalWorkspaceFooter, PublicFooter, PublicHeader, QuickSwitch
 import { FAQ } from "./faq";
 import { PublicContactWidget } from "./public-contact-widget";
 import { PublicInquiry } from "./public-inquiry";
+import { PublicManualQuotePage } from "./public-manual-quote";
 import { PublicCatalogRouter, PublicHowItWorks, PublicLegal } from "./public-site";
 import { ReportGuide } from "./report-guide";
 import { StorageLocations, StorageMove } from "./storage-desk";
@@ -129,6 +131,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="how-it-works") content=<PublicHowItWorks/>;
   else if(route.view==="faq") content=<FAQ/>;
   else if(route.view==="public-inquiry") content=<PublicInquiry/>;
+  else if(route.view==="public-manual-quote") content=<PublicManualQuotePage token={route.id} locale={locale}/>;
   else if(route.view==="report-guide") content=<ReportGuide/>;
   else if(route.view==="legal") content=<PublicLegal path={canonicalPublicPath}/>;
   else if(!a) content=null;
@@ -155,6 +158,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="admin-measurement-templates") content=<AdminMeasurementTemplatesDesk actor={a}/>;
   else if(route.view==="admin-pricing") content=<AdminPricingDesk actor={a}/>;
   else if(route.view==="admin-website") content=<AdminWebsiteDesk actor={a}/>;
+  else if(route.view==="admin-inquiries") content=<AdminInquiriesDesk actor={a}/>;
   else if(route.view==="staff-notifications") content=<StaffNotificationInbox actor={a} area={route.area as "warehouse"|"admin"}/>;
   else if(route.view==="warehouse-scan") content=<WarehouseScan actor={a}/>;
   else if(route.view==="warehouse-item") content=<WarehouseItemView code={route.id} actor={a}/>;

@@ -160,6 +160,14 @@ export const ACTION_CATALOG = {
   "cms.media_manage": { domain: "media", roles: ["super_admin", "template_admin", "reviewer"] },
   "cms.funnel_read": { domain: "catalog", roles: ["super_admin", "template_admin", "reviewer"] },
 
+  "inquiries.manage": { domain: "orders", roles: ["super_admin", "support", "reviewer"] },
+  "inquiries.quote_approve": {
+    domain: "orders",
+    roles: ["super_admin", "reviewer"],
+    requiresMfa: true,
+    sodDistinctFromActorFields: ["submitted_by", "updated_by"],
+  },
+
   "system.integrations": { domain: "system", roles: ["super_admin"], requiresMfa: true },
   "system.secrets_rotate": { domain: "system", roles: ["super_admin"], requiresMfa: true },
   "system.outbox_retry": { domain: "system", roles: ["super_admin"] },
@@ -187,6 +195,7 @@ export const ADMIN_DIRECT_ROUTE_ROLES: Record<string, readonly StaffRole[]> = {
   "/admin/knowledge": ["super_admin", "template_admin", "reviewer"],
   "/admin/measurement-templates": ["super_admin", "template_admin", "reviewer"],
   "/admin/website": ["super_admin", "template_admin", "reviewer"],
+  "/admin/inquiries": ["super_admin", "support", "reviewer"],
   "/admin/templates": ["super_admin"],
   "/admin/shipping-rates": ["super_admin"],
   "/admin/config": ["super_admin"],

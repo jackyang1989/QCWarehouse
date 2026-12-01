@@ -34,6 +34,7 @@ import { initializeLaborAndCostDefaults } from "./labor-cost-seed";
 import { deletePublicRetiredRoute, getAdminPublicContactConfig, getPublicContactConfig, listPublicRetiredRoutes, resolvePublicRetiredRoute, routeStatusQuerySchema, updatePublicContactConfig, upsertPublicRetiredRoute } from "./public-website";
 import { archiveCmsPage, assertPublicFunnelRateLimit, createCmsPreviewToken, createPublicMediaAsset, diffCmsPageVersions, getAdminWebsiteFunnelSummary, getAdminWebsiteOverview, getAdminWebsiteSeoAudit, getCmsPageDetail, getCmsPreviewByToken, getPublicCmsNavigation, getPublicCmsPage, listCmsPages, listPublicMediaAssets, publishCmsPage, recordPublicFunnelEvent, requestCmsPageTranslation, revokePublicMediaAsset, rollbackCmsPageVersion, saveCmsPageDraft, seedWebsiteCms, submitCmsPageForReview, updatePublicMediaAsset } from "./website-cms";
 import { assertPublicEstimateRateLimit, calculatePublicMultiGroupEstimate, createAnonymousEstimateDraft, deleteAnonymousEstimateDraft, getAnonymousEstimateDraft, updateAnonymousEstimateDraft } from "./public-estimator";
+import { approveAndSendStructuredManualQuote, confirmGuestInquiryVerification, declinePublicManualQuoteByToken, getAdminInquiryDetail, getPublicManualQuoteByToken, listAdminInquiries, saveStructuredManualQuoteDraft, startGuestInquiryVerification, submitStructuredInquiry, submitStructuredManualQuote, updateAdminInquiry, withdrawStructuredManualQuote } from "./inquiries-manual-quotes";
 import { initializeCapacitySlaDefaults } from "./capacity-sla-seed";
 import { calculateWorkloadAndSla, extendOrderSlaCommitment, getCapacityPolicyDetail, getOrderSlaCommitments, getWarehouseCapacityDashboard, listCapacitySlaPolicies, pauseOrderSlaCommitment, publishCapacityPolicy, resumeOrderSlaCommitment, retireCapacityPolicy, rollbackCapacityPolicy, saveCapacityPolicyDraft, startOrderSlaCommitment, submitCapacityPolicy } from "./capacity-sla-engine";
 import { completeLaborEvent, correctLaborEvent, generateStandardCostMatrix, getCostModelDetail, getLaborCostOverview, getLaborStatistics, getOrderCostProfitBreakdown, listCostModels, listLaborBaselines, listLaborEvents, markStaleOpenLaborEventsPendingCalibration, pauseLaborEvent, publishCostModel, recordBackgroundSystemMetric, recordOrderCostEntry, resumeLaborEvent, retireCostModel, rollbackCostModel, saveCostModelDraft, simulateUnitEconomicsAndMargin, startLaborEvent, submitCostModel, updateLaborBaselineAssumption } from "./labor-cost-engine";
@@ -340,6 +341,44 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const scope="public-inquiry:"+(customer?.org??hash(data.email));
     const result=await transaction(db=>idempotent(db,scope,key,data,()=>createPublicInquiry(db,customer,browser,data)));
     return json(result,201,[cookie("qcw_browser",browser,3600)]);
+  }
+  if(method==="POST" && path==="/public/inquiries/verify/start") {
+    csrf(req,actor?"session":"origin_only");
+    const browser=idSchema.safeParse(getCookie(req,"qcw_browser")).data??uuid();
+    const body=await input(req);
+    const result=await transaction(db=>startGuestInquiryVerification(db,browser,body));
+    return json(result,202,[cookie("qcw_browser",browser,3600)]);
+  }
+  if(method==="POST" && path==="/public/inquiries/verify/confirm") {
+    csrf(req,actor?"session":"origin_only");
+    const browser=idSchema.safeParse(getCookie(req,"qcw_browser")).data??"";
+    const body=await input(req);
+    return json(await runOtpVerification(db=>confirmGuestInquiryVerification(db,browser,body)));
+  }
+  if(method==="POST" && path==="/public/inquiries/structured") {
+    csrf(req,actor?"session":"origin_only");
+    const key=idSchema.parse(req.headers.get("idempotency-key"));
+    const body=await input(req);
+    const customer=actor?.kind==="customer"?actor:null;
+    const browser=idSchema.safeParse(getCookie(req,"qcw_browser")).data??uuid();
+    const emailHint=typeof body?.email==="string"?hash(body.email.trim().toLowerCase()):hash(browser);
+    const scope="public-inquiry-structured:"+(customer?.org??emailHint);
+    const result=await transaction(db=>idempotent(db,scope,key,body,()=>submitStructuredInquiry(db,customer,browser,body))) as {deduplicated?:boolean};
+    return json(result,result.deduplicated?200:201,[cookie("qcw_browser",browser,3600)]);
+  }
+  const publicManualQuoteMatch=path.match(/^\/public\/manual-quotes\/([A-Za-z0-9_-]{32,128})(\/decline)?$/);
+  if(publicManualQuoteMatch) {
+    const quoteToken=publicManualQuoteMatch[1];
+    if(method==="GET" && !publicManualQuoteMatch[2]) {
+      return privateJson(await transaction(db=>getPublicManualQuoteByToken(db,quoteToken)));
+    }
+    if(method==="POST" && publicManualQuoteMatch[2]==="/decline") {
+      csrf(req,actor?"session":"origin_only");
+      const key=idSchema.parse(req.headers.get("idempotency-key"));
+      const body=await input(req);
+      const scope="public-manual-quote-decline:"+hash(quoteToken);
+      return privateJson(await transaction(db=>idempotent(db,scope,key,body,()=>declinePublicManualQuoteByToken(db,quoteToken,body))));
+    }
   }
   if(method==="GET" && path==="/auth/providers") return json(await signInMethods(pool));
   if(method==="GET" && path==="/staff/admin/tracking/health") {
@@ -3185,6 +3224,40 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return json(await transaction(db=>getAdminWebsiteSeoAudit(db,actorRequired(actor))));
   }
 
+  // TASK-202: Admin Inquiries & Structured Manual Quotes (PAGE-M49)
+  if(method==="GET" && path==="/staff/admin/inquiries") {
+    return json(await transaction(db=>listAdminInquiries(db,actorRequired(actor),{
+      status:url.searchParams.get("status")??undefined,
+      verification_status:url.searchParams.get("verification_status")??undefined,
+      inquiry_type:url.searchParams.get("inquiry_type")??undefined,
+      assignee:url.searchParams.get("assignee")??undefined,
+      q:url.searchParams.get("q")??undefined,
+    })));
+  }
+  const adminInquiryDetail=path.match(/^\/staff\/admin\/inquiries\/([a-f0-9-]{36})$/i);
+  if(adminInquiryDetail && method==="GET") {
+    return json(await transaction(db=>getAdminInquiryDetail(db,actorRequired(actor),idSchema.parse(adminInquiryDetail[1]))));
+  }
+  if(adminInquiryDetail && method==="PATCH") {
+    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>updateAdminInquiry(db,a,idSchema.parse(adminInquiryDetail[1]),b));
+  }
+  const adminInquiryQuoteDraft=path.match(/^\/staff\/admin\/inquiries\/([a-f0-9-]{36})\/quotes$/i);
+  if(adminInquiryQuoteDraft && method==="POST") {
+    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>saveStructuredManualQuoteDraft(db,a,idSchema.parse(adminInquiryQuoteDraft[1]),b),201);
+  }
+  const adminManualQuoteAction=path.match(/^\/staff\/admin\/manual-quotes\/([a-f0-9-]{36})\/(submit|approve-send|withdraw)$/i);
+  if(adminManualQuoteAction && method==="POST") {
+    const quoteId=idSchema.parse(adminManualQuoteAction[1]);
+    const act=adminManualQuoteAction[2];
+    if(act==="submit") {
+      return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>submitStructuredManualQuote(db,a,quoteId,b));
+    }
+    if(act==="approve-send") {
+      return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>approveAndSendStructuredManualQuote(db,a,quoteId,b,staffSessionHash));
+    }
+    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>withdrawStructuredManualQuote(db,a,quoteId,b));
+  }
+
   return null;
 }
 async function extraWrite<S extends z.ZodType>(req:Request,path:string,actor:Actor|null,schema:S,run:(db:DB,actor:Actor,data:z.output<S>)=>Promise<unknown>,status=200) {
@@ -3335,13 +3408,13 @@ export async function handle(req:Request,path:string) {
         await audit(pool,actor,"rejected_"+e.code.toLowerCase(),"http_request",null,{code:e.code,reason:e.message}).catch(()=>undefined);
       }
       const response=json({error:{code:e.code,message:e.message}},e.status);
-      return path.startsWith("/public/report-shares/")?privateShareResponse(response):response;
+      return path.startsWith("/public/report-shares/")||path.startsWith("/public/manual-quotes/")?privateShareResponse(response):response;
     }
     if(e instanceof z.ZodError) return json({error:{code:"INVALID_REQUEST",message:e.issues.map(x=>x.path.join(".")+": "+x.message).join("; ")}},422);
     if(e instanceof Error && "code" in e && ["23505","23514","23503"].includes(String(e.code))) {
       return json({error:{code:"RECORD_CONFLICT",message:"This operation conflicts with an existing record or state."}},409);
     }
-    const logPath=path.startsWith("/public/report-shares/")?"/public/report-shares/{token}":path;
+    const logPath=path.startsWith("/public/report-shares/")?"/public/report-shares/{token}":path.startsWith("/public/manual-quotes/")?"/public/manual-quotes/{token}":path;
     console.error("QC Warehouse request failed",req.method,logPath,e instanceof Error?{name:e.name,code:"code" in e?e.code:undefined}:undefined);
     return json({error:{code:"SERVER_ERROR",message:"The operation failed. Retry or contact support."}},500);
   }

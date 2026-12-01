@@ -5,9 +5,18 @@ import { useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { localizePublicPath } from "../packages/core/locale-contract";
 import { useLocale } from "./i18n-client";
-import { Empty, ErrorBlock, Form, Panel, request, text, useLoad } from "./ui";
+import { Empty, ErrorBlock, Form, Panel, request, Tag, text, useLoad } from "./ui";
 
-type Receipt = { public_no: string; case_id?: string };
+type StructuredReceipt = {
+  inquiry_id: string;
+  public_no: string;
+  ticket_public_no: string;
+  status: string;
+  verification_status: string;
+  deduplicated?: boolean;
+  next_steps_en: string;
+  next_steps_zh: string;
+};
 
 type ContactConfig = {
   support_email: string;
@@ -23,11 +32,11 @@ type ContactConfig = {
 };
 
 const INQUIRY_TOPICS = [
-  { id: "general", labelEn: "General Questions", labelZh: "常规咨询", tag: "GENERAL" },
-  { id: "scope", labelEn: "Inspection Scope & Checkpoints", labelZh: "质检范围与查验要点", tag: "INSPECTION SCOPE" },
-  { id: "quote", labelEn: "Quantity / Custom Quotation (100+ Items)", labelZh: "大批量/定制报价（100+件）", tag: "CUSTOM QUOTATION" },
-  { id: "category", labelEn: "Category Availability", labelZh: "品类开放咨询", tag: "CATEGORY AVAILABILITY" },
-  { id: "existing", labelEn: "Existing Order Support", labelZh: "现有订单售后", tag: "EXISTING ORDER" },
+  { id: "general", inquiryType: "general", labelEn: "General Questions", labelZh: "常规咨询", tag: "GENERAL" },
+  { id: "scope", inquiryType: "complex_scope", labelEn: "Inspection Scope & Checkpoints", labelZh: "质检范围与查验要点", tag: "INSPECTION SCOPE" },
+  { id: "quote", inquiryType: "over_online_limit", labelEn: "Quantity / Custom Quotation (100+ Items)", labelZh: "大批量/定制报价（100+件）", tag: "CUSTOM QUOTATION" },
+  { id: "category", inquiryType: "pre_sales_custom", labelEn: "Category Availability", labelZh: "品类开放咨询", tag: "CATEGORY AVAILABILITY" },
+  { id: "existing", inquiryType: "after_sales", labelEn: "Existing Order Support", labelZh: "现有订单售后", tag: "EXISTING ORDER" },
 ] as const;
 
 export function PublicInquiry() {
@@ -38,9 +47,17 @@ export function PublicInquiry() {
   const { data, error, reload } = useLoad("/public/inquiry-categories");
   const contactConfigLoad = useLoad("/public/contact-config");
   const contactConfig = contactConfigLoad.data as ContactConfig | undefined;
-  const [receipt, setReceipt] = useState<Receipt>();
+
+  const [receipt, setReceipt] = useState<StructuredReceipt>();
   const [topic, setTopic] = useState<string>("general");
   const [sampleCount, setSampleCount] = useState<string>("1");
+  const [emailInput, setEmailInput] = useState<string>("");
+  const [verifyChallengeId, setVerifyChallengeId] = useState<string | null>(null);
+  const [verifyCode, setVerifyCode] = useState<string>("");
+  const [verifyDemoCode, setVerifyDemoCode] = useState<string | null>(null);
+  const [verifiedChallengeId, setVerifiedChallengeId] = useState<string | null>(null);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyMsg, setVerifyMsg] = useState<string | null>(null);
   const submission = useRef<{ payload: string; key: string }>(null);
 
   useEffect(() => {
@@ -72,6 +89,57 @@ export function PublicInquiry() {
     ? (contactConfig?.response_sla_zh ?? "1 个工作日内人工回复（非实时在线聊天）")
     : (contactConfig?.response_sla_en ?? "Within 1 Business Day (Async ticket review)");
 
+  async function startEmailVerification() {
+    const clean = emailInput.trim().toLowerCase();
+    if (!clean || !clean.includes("@")) {
+      setVerifyMsg(isZh ? "请先填写有效的联系邮箱。" : "Enter a valid email address first.");
+      return;
+    }
+    setVerifyBusy(true);
+    setVerifyMsg(null);
+    try {
+      const res = (await request("/public/inquiries/verify/start", "POST", {
+        email: clean,
+        locale,
+      })) as { challenge_id: string; masked_email: string; demo_code?: string };
+      setVerifyChallengeId(res.challenge_id);
+      setVerifiedChallengeId(null);
+      setVerifyDemoCode(res.demo_code ?? null);
+      setVerifyMsg(
+        isZh
+          ? `验证码已发送至 ${res.masked_email}（15 分钟有效）。`
+          : `Verification code sent to ${res.masked_email} (valid for 15 minutes).`,
+      );
+    } catch (e: unknown) {
+      setVerifyMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setVerifyBusy(false);
+    }
+  }
+
+  async function confirmEmailVerification() {
+    if (!verifyChallengeId || !/^\d{6}$/.test(verifyCode.trim())) {
+      setVerifyMsg(isZh ? "请输入 6 位数字验证码。" : "Enter the 6-digit verification code.");
+      return;
+    }
+    setVerifyBusy(true);
+    setVerifyMsg(null);
+    try {
+      const res = (await request("/public/inquiries/verify/confirm", "POST", {
+        challenge_id: verifyChallengeId,
+        code: verifyCode.trim(),
+      })) as { challenge_id: string; verified: boolean };
+      if (res.verified) {
+        setVerifiedChallengeId(res.challenge_id);
+        setVerifyMsg(isZh ? "邮箱已验证，提交咨询后将直接进入正式报价与客服队列。" : "Email verified! Your inquiry will enter the priority review queue.");
+      }
+    } catch (e: unknown) {
+      setVerifyMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setVerifyBusy(false);
+    }
+  }
+
   return (
     <>
       <div className="breadcrumb">
@@ -89,8 +157,8 @@ export function PublicInquiry() {
             <h1>{isZh ? "联系 QC Warehouse 质检支持团队" : "Contact QC Warehouse Inspection Support"}</h1>
             <p style={{ marginBottom: 14 }}>
               {isZh
-                ? "欢迎咨询服装类目检查要点、申请 100+ 件批量人工排期报价、了解规划中品类开放计划，或跟进已提交的质检订单。所有咨询均生成真实工单与邮件回执，不采用虚假实时聊天。"
-                : "Ask pre-order questions about apparel checkpoints, request custom batch pricing for 100+ items, inquire about planned product categories, or connect with support regarding an active order. Every inquiry logs a real tracked ticket (no live chat simulation)."}
+                ? "欢迎咨询服装类目检查要点、申请 100+ 件批量人工排期报价、了解规划中品类开放计划，或跟进已提交的质检订单。所有咨询均生成真实工单与编号，提交咨询不等于已报价或已下单收费。"
+                : "Ask pre-order questions about apparel checkpoints, request custom batch pricing for 100+ items, inquire about planned product categories, or connect with support. Every inquiry creates a tracked request without creating an order or charge."}
             </p>
             <p style={{ marginBottom: 16 }}>
               {isZh ? "官方联系邮箱：" : "Email support at "}
@@ -134,7 +202,6 @@ export function PublicInquiry() {
         </div>
       </section>
 
-      {/* Topic Selector */}
       <div className="pub-filter-pills" role="group" aria-label={isZh ? "选择咨询主题" : "Select inquiry topic"}>
         {INQUIRY_TOPICS.map((item) => (
           <button
@@ -148,41 +215,33 @@ export function PublicInquiry() {
         ))}
       </div>
 
-      {topic === "existing" && (
-        <div className="line-note" style={{ marginBottom: 18 }}>
-          <strong>{isZh ? "已有 QC Warehouse 客户账号？" : "Have an active QC Warehouse account?"}</strong>{" "}
-          {isZh ? (
-            <>
-              建议登录后从 <Link href="/support"><strong>客户工单</strong></Link> 或 <Link href="/orders"><strong>我的订单</strong></Link> 提交问题，系统将自动关联订单号（<span className="code">QW-…</span>）与包裹记录。如无法登录也可通过下方表单留言。
-            </>
-          ) : (
-            <>
-              Signing in and opening a ticket from <Link href="/support"><strong>Customer Support</strong></Link> or <Link href="/orders"><strong>My Orders</strong></Link> attaches your order ID (<span className="code">QW-…</span>) and parcel records automatically for faster resolution. You may also submit the form below if you cannot access your account.
-            </>
-          )}
-        </div>
-      )}
-
       <div className="detail-layout">
         <div>
           {receipt ? (
-            <Panel title={isZh ? "咨询已进入人工客服工单队列" : "Inquiry Logged in Support Queue"}>
-              <p role="status">
-                {isZh ? "您的咨询已成功创建工单，追踪编号：" : "Your inquiry has been recorded under ticket reference "}
-                <strong className="code">{receipt.public_no}</strong>.
-              </p>
-              <p>
-                {isZh
-                  ? "请妥善保存该工单编号以便后续跟进。运营与仓库支持团队将在工作时段内以中英双语人工审核您的范围与批量咨询。"
-                  : "Keep this reference number for follow-up. Our operations desk reviews scope and custom-quantity inquiries in English and Chinese business hours."}
-              </p>
-              <div className="actions" style={{ marginTop: 14 }}>
-                {receipt.case_id && (
-                  <Link className="button primary sm" href={"/support/cases/" + receipt.case_id}>
-                    {isZh ? "查看工单详情 →" : "Open Support Case →"}
-                  </Link>
+            <Panel title={isZh ? "咨询已登记" : "Inquiry Recorded"}>
+              <div className="row flexwrap" style={{ gap: 8, marginBottom: 10 }}>
+                <Tag tone="green">{receipt.public_no}</Tag>
+                <Tag tone="outline">{receipt.ticket_public_no}</Tag>
+                <Tag tone={receipt.verification_status === "unverified" ? "yellow" : "blue"}>
+                  {receipt.verification_status}
+                </Tag>
+                {receipt.deduplicated && (
+                  <Tag tone="outline">{isZh ? "已自动防重合并" : "Deduplicated"}</Tag>
                 )}
-                <button type="button" className="button sm" onClick={() => setReceipt(undefined)}>
+              </div>
+              <p role="status">{isZh ? receipt.next_steps_zh : receipt.next_steps_en}</p>
+              <div className="actions" style={{ marginTop: 14 }}>
+                <button
+                  type="button"
+                  className="button sm"
+                  onClick={() => {
+                    setReceipt(undefined);
+                    setVerifyChallengeId(null);
+                    setVerifiedChallengeId(null);
+                    setVerifyCode("");
+                    setVerifyMsg(null);
+                  }}
+                >
                   {isZh ? "继续发送下一条咨询" : "Send another inquiry"}
                 </button>
                 <Link className="button sm" href={hrefFor("/catalog")}>
@@ -205,29 +264,42 @@ export function PublicInquiry() {
                 !error &&
                 (data.categories.length ? (
                   <Form
-                    label={isZh ? "提交售前咨询并获取工单号" : "Submit Commercial Inquiry"}
+                    label={isZh ? "提交售前咨询并获取编号" : "Submit Commercial Inquiry"}
                     run={async (f) => {
                       const rawCompany = text(f, "company").trim();
-                      const rawOrderRef = text(f, "order_ref").trim();
+                      const rawSubject = text(f, "subject").trim();
                       const rawBody = text(f, "description").trim();
-                      const metaParts = [`[${selectedTopicObj.tag}]`];
-                      if (rawCompany) metaParts.push(`Brand/Company: ${rawCompany}`);
-                      if (rawOrderRef) metaParts.push(`Order/Waybill: ${rawOrderRef}`);
-                      const header = metaParts.join(" · ");
-                      const combined = `${header}\n${rawBody}`.slice(0, 1000);
                       const qtyNum = Math.max(1, Math.floor(Number(text(f, "sample_count")) || 1));
+                      let draftToken: string | undefined;
+                      try {
+                        const stored = window.localStorage.getItem("qcw_anon_estimate_token");
+                        if (stored && /^[A-Za-z0-9_-]{32,128}$/.test(stored)) {
+                          draftToken = stored;
+                        }
+                      } catch {
+                        // ignore storage access issues
+                      }
 
                       const payload = {
                         email: text(f, "email").toLowerCase(),
                         category_id: text(f, "category_id"),
+                        inquiry_type: selectedTopicObj.inquiryType,
+                        subject: rawSubject || `${selectedTopicObj.tag} (${qtyNum} items)`,
                         sample_count: qtyNum,
-                        description: combined,
+                        description: rawBody,
+                        ...(rawCompany ? { contact_company: rawCompany } : {}),
+                        source_route: isZh ? "/zh/contact" : "/contact",
+                        locale,
+                        ...(draftToken ? { anonymous_draft_token: draftToken } : {}),
+                        ...(verifiedChallengeId ? { verification_challenge_id: verifiedChallengeId } : {}),
                       };
                       const serialized = JSON.stringify(payload);
                       if (submission.current?.payload !== serialized) {
                         submission.current = { payload: serialized, key: crypto.randomUUID() };
                       }
-                      setReceipt(await request("/public/inquiries", "POST", payload, submission.current.key));
+                      setReceipt(
+                        (await request("/public/inquiries/structured", "POST", payload, submission.current.key)) as StructuredReceipt,
+                      );
                     }}
                   >
                     <div className="fields">
@@ -240,6 +312,11 @@ export function PublicInquiry() {
                           required
                           maxLength={254}
                           autoComplete="email"
+                          value={emailInput}
+                          onChange={(e) => {
+                            setEmailInput(e.target.value);
+                            setVerifiedChallengeId(null);
+                          }}
                         />
                       </label>
                       <label>
@@ -274,19 +351,64 @@ export function PublicInquiry() {
                       </label>
                     </div>
 
-                    {topic === "existing" && (
-                      <label style={{ marginTop: 12 }}>
-                        {isZh ? "订单号或国内快递单号（选填）" : "Order number or domestic tracking number (optional)"}
-                        <input name="order_ref" type="text" maxLength={80} placeholder={isZh ? "如 QW-… 或国内快递单号" : "e.g. QW-… or SF123456789"} />
-                      </label>
-                    )}
+                    {/* Optional Visitor Email Verification */}
+                    <div className="line-note" style={{ marginTop: 12, display: "grid", gap: 8 }}>
+                      <div className="row flexwrap" style={{ justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <span className="small">
+                          <strong>{isZh ? "可选：验证联系邮箱（推荐）" : "Optional: Verify Email Ownership (Recommended)"}</strong>
+                          {verifiedChallengeId
+                            ? isZh
+                              ? " — 已验证 ✓"
+                              : " — Verified ✓"
+                            : isZh
+                              ? "（未验证咨询将进入受控待确认队列，不会自动绑定账号）"
+                              : " (Unverified inquiries enter a controlled confirmation queue)"}
+                        </span>
+                        {!verifiedChallengeId && (
+                          <button type="button" className="button sm" disabled={verifyBusy} onClick={() => void startEmailVerification()}>
+                            {verifyBusy ? (isZh ? "发送中…" : "Sending…") : (isZh ? "发送 6 位验证码" : "Send 6-Digit Code")}
+                          </button>
+                        )}
+                      </div>
+                      {verifyChallengeId && !verifiedChallengeId && (
+                        <div className="row flexwrap" style={{ gap: 8, alignItems: "center" }}>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={6}
+                            value={verifyCode}
+                            onChange={(e) => setVerifyCode(e.target.value)}
+                            placeholder={isZh ? "输入 6 位验证码" : "6-digit code"}
+                            style={{ maxWidth: 160 }}
+                          />
+                          <button type="button" className="button sm primary" disabled={verifyBusy} onClick={() => void confirmEmailVerification()}>
+                            {isZh ? "确认验证" : "Verify Code"}
+                          </button>
+                          {verifyDemoCode && <span className="small code">Demo: {verifyDemoCode}</span>}
+                        </div>
+                      )}
+                      {verifyMsg && <p className="small" role="status" style={{ margin: 0 }}>{verifyMsg}</p>}
+                    </div>
 
-                    <label style={{ marginTop: 14 }}>
+                    <label style={{ marginTop: 12 }}>
+                      {isZh ? "咨询主题" : "Subject"}
+                      <input
+                        name="subject"
+                        type="text"
+                        required
+                        minLength={2}
+                        maxLength={150}
+                        defaultValue={isZh ? `${selectedTopicObj.labelZh}` : `${selectedTopicObj.labelEn}`}
+                      />
+                    </label>
+
+                    <label style={{ marginTop: 12 }}>
                       {isZh ? "请描述您的需求或问题" : "How can our inspection team help?"}
                       <textarea
                         name="description"
                         required
-                        maxLength={900}
+                        minLength={4}
+                        maxLength={2000}
                         defaultValue={
                           requestedItem
                             ? (isZh ? `咨询品类开通状态与质检可行性：${requestedItem}。 ` : `Inquiring about category readiness and inspection feasibility for: ${requestedItem}. `)
@@ -295,18 +417,14 @@ export function PublicInquiry() {
                         placeholder={
                           isZh
                             ? "请说明商品品类、预计数量、重点核验尺寸/工艺及期望交付时间…"
-                            : topic === "quote"
-                            ? "Describe your garment types, total quantity, target delivery window, and whether you need piece-by-piece checks…"
-                            : topic === "scope"
-                            ? "Tell us the garment construction, specific measurements, or defects you want documented…"
-                            : "Share your product type, approximate sample or batch size, and questions…"
+                            : "Share your product type, approximate sample or batch size, checkpoints, and target delivery window…"
                         }
                       />
                     </label>
                     <small>
                       {isZh
-                        ? "提交后会生成 QC Warehouse 真实人工客服工单（限 900 字内）。请勿在留言中填写密码或银行卡号。"
-                        : "Submitted inquiries create a real tracked support ticket in QC Warehouse (up to 900 characters). Do not include passwords or payment card numbers."}
+                        ? "提交咨询不会自动创建收费订单；相同内容的重复提交将被自动防重合并。"
+                        : "Submitting an inquiry never creates a paid order; duplicate submissions are automatically deduplicated."}
                     </small>
                   </Form>
                 ) : (
@@ -329,7 +447,7 @@ export function PublicInquiry() {
               </li>
               <li>
                 <b className="mark-ok">✓</b>
-                <span>{isZh ? "专项查验要点是否属于无损外观/尺寸查验范围" : "Whether a specialized checkpoint can be observed non-destructively"}</span>
+                <span>{isZh ? "结构化人工报价（含正式有效期、不可变版本与受控只读链接）" : "Structured manual quotes with formal validity, immutable versions & read-only guest link"}</span>
               </li>
               <li>
                 <b className="mark-no">—</b>

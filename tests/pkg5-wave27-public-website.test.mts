@@ -333,7 +333,7 @@ test("2. Retired 301/410 route registry, /gone HTTP 410 response, XSS safety, ro
   for (const priv of ["/admin", "/wh", "/account", "/orders", "/login", "/api/", "/gone"]) {
     assert(disallowList.includes(priv), `robots.txt must disallow ${priv}`);
   }
-  const s = sitemap();
+  const s = await sitemap();
   const urls = s.map((e) => e.url);
   assert(urls.includes(appOrigin));
   assert(urls.includes(`${appOrigin}/zh`));

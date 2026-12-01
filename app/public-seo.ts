@@ -281,6 +281,7 @@ const PORTAL_ROUTE_TITLES: Record<string, string> = {
   "/admin/integrations/ai": "AI 与翻译服务 · 运营管理后台",
   "/admin/translations": "动态翻译与审核任务中心 · 运营管理后台",
   "/admin/website": "官网内容、SEO 与发布中心 · 运营管理后台",
+  "/admin/inquiries": "咨询与结构化报价工作台 · 运营管理后台",
   "/admin/media": "媒体与证据中心 · 运营管理后台",
 };
 
@@ -314,6 +315,7 @@ export function portalTitleForRoute(path: string, route?: PortalRoute): string {
     if (route.view === "admin-disposal") return "特殊处置单 · 运营管理后台";
     if (route.view === "admin-inspection-task") return "质检任务监督 · 运营管理后台";
     if (route.view === "admin-media-detail") return "媒体证据详情 · 运营管理后台";
+    if (route.view === "public-manual-quote") return "Structured Manual Quote · QC Warehouse";
     if (route.area === "customer") return "My Workspace";
     if (route.area === "warehouse") return "仓库作业中心";
     if (route.area === "admin") return "运营管理后台";
