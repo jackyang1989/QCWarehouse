@@ -168,6 +168,10 @@ export const ACTION_CATALOG = {
     sodDistinctFromActorFields: ["submitted_by", "updated_by"],
   },
 
+  "customers.b2b_profile_manage": { domain: "orders", roles: ["super_admin", "support"] },
+  "customers.receiving_code_rotate": { domain: "orders", roles: ["super_admin", "warehouse_admin"], requiresMfa: true },
+  "customers.receiving_code_resolve": { domain: "orders", roles: ["super_admin", "warehouse_admin", "receiver", "support"] },
+
   "system.integrations": { domain: "system", roles: ["super_admin"], requiresMfa: true },
   "system.secrets_rotate": { domain: "system", roles: ["super_admin"], requiresMfa: true },
   "system.outbox_retry": { domain: "system", roles: ["super_admin"] },

@@ -35,6 +35,7 @@ import { deletePublicRetiredRoute, getAdminPublicContactConfig, getPublicContact
 import { archiveCmsPage, assertPublicFunnelRateLimit, createCmsPreviewToken, createPublicMediaAsset, diffCmsPageVersions, getAdminWebsiteFunnelSummary, getAdminWebsiteOverview, getAdminWebsiteSeoAudit, getCmsPageDetail, getCmsPreviewByToken, getPublicCmsNavigation, getPublicCmsPage, listCmsPages, listPublicMediaAssets, publishCmsPage, recordPublicFunnelEvent, requestCmsPageTranslation, revokePublicMediaAsset, rollbackCmsPageVersion, saveCmsPageDraft, seedWebsiteCms, submitCmsPageForReview, updatePublicMediaAsset } from "./website-cms";
 import { assertPublicEstimateRateLimit, calculatePublicMultiGroupEstimate, createAnonymousEstimateDraft, deleteAnonymousEstimateDraft, getAnonymousEstimateDraft, updateAnonymousEstimateDraft } from "./public-estimator";
 import { approveAndSendStructuredManualQuote, confirmGuestInquiryVerification, declinePublicManualQuoteByToken, getAdminInquiryDetail, getPublicManualQuoteByToken, listAdminInquiries, saveStructuredManualQuoteDraft, startGuestInquiryVerification, submitStructuredInquiry, submitStructuredManualQuote, updateAdminInquiry, withdrawStructuredManualQuote } from "./inquiries-manual-quotes";
+import { addCartServiceGroup, addCartServiceGroupSchema, b2bProfileUpdateSchema, createCommerceCart, createCommerceCartSchema, freezeCartQuoteReceivableLinkSchema, freezeCommerceQuoteReceivableLink, getAdminCustomerB2bProfile, getCommerceCart, getCustomerB2bProfile, listCustomerProductHistory, precipitateCustomerProductHistory, precipitateHistoryProductSchema, resolveReceivingCodeAttribution, rotateCustomerReceivingCode, rotateReceivingCodeSchema, splitCustomerProductHistory, splitHistoryProductSchema, staffCustomerRestrictionSchema, updateAdminCustomerRestriction, updateCustomerB2bProfile, updateCustomerProductHistory, updateHistoryProductSchema } from "./commerce-domain";
 import { initializeCapacitySlaDefaults } from "./capacity-sla-seed";
 import { calculateWorkloadAndSla, extendOrderSlaCommitment, getCapacityPolicyDetail, getOrderSlaCommitments, getWarehouseCapacityDashboard, listCapacitySlaPolicies, pauseOrderSlaCommitment, publishCapacityPolicy, resumeOrderSlaCommitment, retireCapacityPolicy, rollbackCapacityPolicy, saveCapacityPolicyDraft, startOrderSlaCommitment, submitCapacityPolicy } from "./capacity-sla-engine";
 import { completeLaborEvent, correctLaborEvent, generateStandardCostMatrix, getCostModelDetail, getLaborCostOverview, getLaborStatistics, getOrderCostProfitBreakdown, listCostModels, listLaborBaselines, listLaborEvents, markStaleOpenLaborEventsPendingCalibration, pauseLaborEvent, publishCostModel, recordBackgroundSystemMetric, recordOrderCostEntry, resumeLaborEvent, retireCostModel, rollbackCostModel, saveCostModelDraft, simulateUnitEconomicsAndMargin, startLaborEvent, submitCostModel, updateLaborBaselineAssumption } from "./labor-cost-engine";
@@ -3256,6 +3257,60 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>approveAndSendStructuredManualQuote(db,a,quoteId,b,staffSessionHash));
     }
     return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>withdrawStructuredManualQuote(db,a,quoteId,b));
+  }
+
+  // TASK-204: Commerce Domain, Customer Product History, Optional B2B Profile & Receiving Code Protection
+  if(method==="GET" && path==="/me/b2b-profile") {
+    return json(await transaction(db=>getCustomerB2bProfile(db,actorRequired(actor))));
+  }
+  if(method==="PUT" && path==="/me/b2b-profile") {
+    return extraWrite(req,path,actor,b2bProfileUpdateSchema,(db,a,b)=>updateCustomerB2bProfile(db,a,b));
+  }
+  if(method==="GET" && path==="/me/product-history") {
+    const includeArchived=url.searchParams.get("include_archived")==="1";
+    return json(await transaction(db=>listCustomerProductHistory(db,actorRequired(actor),{includeArchived})));
+  }
+  if(method==="POST" && path==="/me/product-history") {
+    return extraWrite(req,path,actor,precipitateHistoryProductSchema,(db,a,b)=>precipitateCustomerProductHistory(db,a,b),201);
+  }
+  const histSplitMatch=path.match(/^\/me\/product-history\/([a-f0-9-]{36})\/split$/i);
+  if(method==="POST" && histSplitMatch) {
+    return extraWrite(req,path,actor,splitHistoryProductSchema,(db,a,b)=>splitCustomerProductHistory(db,a,idSchema.parse(histSplitMatch[1]),b),201);
+  }
+  const histPatchMatch=path.match(/^\/me\/product-history\/([a-f0-9-]{36})$/i);
+  if(method==="PATCH" && histPatchMatch) {
+    return extraWrite(req,path,actor,updateHistoryProductSchema,(db,a,b)=>updateCustomerProductHistory(db,a,idSchema.parse(histPatchMatch[1]),b));
+  }
+  if(method==="POST" && path==="/me/commerce/carts") {
+    return extraWrite(req,path,actor,createCommerceCartSchema,(db,a,b)=>createCommerceCart(db,a,b),201);
+  }
+  const cartDetailMatch=path.match(/^\/me\/commerce\/carts\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && cartDetailMatch) {
+    return json(await transaction(db=>getCommerceCart(db,actorRequired(actor),idSchema.parse(cartDetailMatch[1]))));
+  }
+  const cartGroupMatch=path.match(/^\/me\/commerce\/carts\/([a-f0-9-]{36})\/service-groups$/i);
+  if(method==="POST" && cartGroupMatch) {
+    return extraWrite(req,path,actor,addCartServiceGroupSchema,(db,a,b)=>addCartServiceGroup(db,a,idSchema.parse(cartGroupMatch[1]),b),201);
+  }
+  const cartFreezeMatch=path.match(/^\/me\/commerce\/carts\/([a-f0-9-]{36})\/freeze-receivable-link$/i);
+  if(method==="POST" && cartFreezeMatch) {
+    return extraWrite(req,path,actor,freezeCartQuoteReceivableLinkSchema,(db,a,b)=>freezeCommerceQuoteReceivableLink(db,a,idSchema.parse(cartFreezeMatch[1]),b),201);
+  }
+  const adminCustB2bMatch=path.match(/^\/staff\/admin\/customers\/([a-f0-9-]{36})\/b2b-profile$/i);
+  if(method==="GET" && adminCustB2bMatch) {
+    return json(await transaction(db=>getAdminCustomerB2bProfile(db,actorRequired(actor),idSchema.parse(adminCustB2bMatch[1]))));
+  }
+  const adminCustRestrictMatch=path.match(/^\/staff\/admin\/customers\/([a-f0-9-]{36})\/restriction$/i);
+  if(method==="PATCH" && adminCustRestrictMatch) {
+    return extraWrite(req,path,actor,staffCustomerRestrictionSchema,(db,a,b)=>updateAdminCustomerRestriction(db,a,idSchema.parse(adminCustRestrictMatch[1]),b));
+  }
+  const adminCustRotateMatch=path.match(/^\/staff\/admin\/customers\/([a-f0-9-]{36})\/receiving-code\/rotate$/i);
+  if(method==="POST" && adminCustRotateMatch) {
+    return extraWrite(req,path,actor,rotateReceivingCodeSchema.omit({org_id:true}),(db,a,b)=>rotateCustomerReceivingCode(db,a,{...b,org_id:idSchema.parse(adminCustRotateMatch[1])},staffSessionHash));
+  }
+  if(method==="GET" && path==="/staff/admin/receiving-codes/resolve") {
+    const codeParam=z.string().trim().min(4).max(64).parse(url.searchParams.get("code")??"");
+    return json(await transaction(db=>resolveReceivingCodeAttribution(db,actorRequired(actor),codeParam)));
   }
 
   return null;
