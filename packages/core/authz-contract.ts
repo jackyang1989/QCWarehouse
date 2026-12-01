@@ -150,6 +150,16 @@ export const ACTION_CATALOG = {
   "ai.review_publish": { domain: "ai", roles: ["super_admin", "reviewer", "template_admin"], sodDistinctFromActorFields: ["author_id"] },
   "ai.export": { domain: "ai", roles: ["super_admin"], requiresMfa: true, sensitiveFields: ["export_payload"] },
 
+  "cms.edit_draft": { domain: "catalog", roles: ["super_admin", "template_admin", "reviewer"] },
+  "cms.publish_rollback": {
+    domain: "catalog",
+    roles: ["super_admin", "reviewer"],
+    requiresMfa: true,
+    sodDistinctFromActorFields: ["submitted_by", "updated_by"],
+  },
+  "cms.media_manage": { domain: "media", roles: ["super_admin", "template_admin", "reviewer"] },
+  "cms.funnel_read": { domain: "catalog", roles: ["super_admin", "template_admin", "reviewer"] },
+
   "system.integrations": { domain: "system", roles: ["super_admin"], requiresMfa: true },
   "system.secrets_rotate": { domain: "system", roles: ["super_admin"], requiresMfa: true },
   "system.outbox_retry": { domain: "system", roles: ["super_admin"] },
@@ -176,6 +186,7 @@ export const ADMIN_DIRECT_ROUTE_ROLES: Record<string, readonly StaffRole[]> = {
   "/admin/categories": ["super_admin"],
   "/admin/knowledge": ["super_admin", "template_admin", "reviewer"],
   "/admin/measurement-templates": ["super_admin", "template_admin", "reviewer"],
+  "/admin/website": ["super_admin", "template_admin", "reviewer"],
   "/admin/templates": ["super_admin"],
   "/admin/shipping-rates": ["super_admin"],
   "/admin/config": ["super_admin"],

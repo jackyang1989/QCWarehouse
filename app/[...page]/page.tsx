@@ -2,16 +2,17 @@ import type { Metadata } from "next";
 import { cookies, headers } from "next/headers";
 import { notFound, redirect } from "next/navigation";
 import { actorForSession, customerWorkspaceProfile } from "../../packages/core/auth";
-import { pool } from "../../packages/db";
+import { transaction, pool } from "../../packages/db";
 import { isDemo } from "../../packages/core/common";
 import { getLocalePreferencesForActor } from "../../packages/core/i18n-service";
 import { signInMethods } from "../../packages/core/integrations";
 import { resolveAccountLocalePreferences, resolveLocalizedPublicPath } from "../../packages/core/locale-contract";
 import { customerDestination, resolvePortalRoute, withDestination } from "../../packages/core/portal-routes";
+import { getPublicCmsPage } from "../../packages/core/website-cms";
 import { AccessShell, AccountRecovery, Login, Onboarding } from "../account-access";
 import { PublicHomePage } from "../page";
 import { Portal } from "../portal";
-import { metadataForPath } from "../public-seo";
+import { buildPageJsonLd, metadataForPath } from "../public-seo";
 
 type Search = Record<string,string|string[]|undefined>;
 
@@ -33,7 +34,20 @@ export async function generateMetadata({params,searchParams}:{params:Promise<{pa
   if (!route) return {};
   const isMarketing = route.area === "public" && PUBLIC_MARKETING_VIEWS.has(route.view);
   const next = route.view === "staff-login" ? (await searchParams).next : undefined;
-  return metadataForPath(path, isMarketing, route, typeof next === "string" ? next : undefined);
+  let cmsOverride: { title?: string; description?: string; ogImage?: string | null; indexable?: boolean } | null = null;
+  if (isMarketing) {
+    const { locale, canonicalBasePath } = resolveLocalizedPublicPath(path);
+    const cms = await transaction((db) => getPublicCmsPage(db, canonicalBasePath, locale)).catch(() => null);
+    if (cms) {
+      cmsOverride = {
+        title: cms.page.seo.title,
+        description: cms.page.seo.description,
+        ogImage: cms.page.seo.og_image,
+        indexable: cms.page.indexable,
+      };
+    }
+  }
+  return metadataForPath(path, isMarketing, route, typeof next === "string" ? next : undefined, cmsOverride);
 }
 
 export default async function Page({params,searchParams}:{params:Promise<{page:string[]}>;searchParams:Promise<Search>}) {
@@ -95,7 +109,14 @@ export default async function Page({params,searchParams}:{params:Promise<{page:s
     acceptLanguageHeader:hdrs.get("accept-language"),
   }).uiLocale;
 
-  return <Portal path={path} target={target} route={route} actor={actor} demo={demo}
-    timeZone={profile?.timezone??undefined} customerAccount={profile?.primary_email??profile?.display_name??undefined}
-    initialLocale={initialLocale}/>;
+  const isMarketing=route.area==="public"&&PUBLIC_MARKETING_VIEWS.has(route.view);
+  const canonicalBasePath=isMarketing?resolveLocalizedPublicPath(path).canonicalBasePath:"/";
+  const jsonLd=isMarketing?buildPageJsonLd(canonicalBasePath,initialLocale):null;
+
+  return <>
+    {jsonLd && <script type="application/ld+json" dangerouslySetInnerHTML={{__html:JSON.stringify(jsonLd)}}/>}
+    <Portal path={path} target={target} route={route} actor={actor} demo={demo}
+      timeZone={profile?.timezone??undefined} customerAccount={profile?.primary_email??profile?.display_name??undefined}
+      initialLocale={initialLocale}/>
+  </>;
 }

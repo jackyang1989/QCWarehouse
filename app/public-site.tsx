@@ -201,6 +201,8 @@ export function PublicServicesOverview() {
   const hrefFor = (base: string) => localizePublicPath(base, locale);
   const { data, error, reload } = useLoad("/catalog");
   const offers: CatalogOffer[] = data?.offers ?? [];
+  const { data: cmsCatalogData } = useLoad(`/public/cms/page?path=${encodeURIComponent("/catalog")}&locale=${encodeURIComponent(locale)}`);
+  const cmsIntro = (cmsCatalogData?.page?.blocks as Array<Record<string, any>> | undefined)?.[0];
   const inspOffers = offers.filter((o) => o.service === "inspection");
   const compOffers = offers.filter((o) => o.service === "compare");
   const refOffers = offers.filter((o) => o.service === "reference_match");
@@ -227,11 +229,12 @@ export function PublicServicesOverview() {
             <p className="pub-eyebrow">
               {isZh ? "01 · 服务总览 · 中国独立收货查验中心" : "01 · SERVICES OVERVIEW · CHINA RECEIVING CENTER"}
             </p>
-            <h1>{isZh ? "中国独立实物商品质检与供应商样品横向对比服务" : "Independent Product Inspection & Sample Comparison Services"}</h1>
+            <h1>{cmsIntro?.heading || (isZh ? "中国独立实物商品质检与供应商样品横向对比服务" : "Independent Product Inspection & Sample Comparison Services")}</h1>
             <p>
-              {isZh
-                ? "直接由国内任意卖家寄送样品或中小批量货品至 QC Warehouse。按需选择单件/中小批量逐件查验、2–3 家供应商同组横向对比，或封存标杆确认样比对——审阅完整实测报告后再逐件下达退货、存仓或发往集运指令。"
-                : "Ship supplier samples or small-batch inventory from any Chinese seller to QC Warehouse. Choose piece-by-piece inspection, 2–3 supplier sample comparison, or Golden Sample matching—then decide how each physical item should be routed."}
+              {cmsIntro?.body ||
+                (isZh
+                  ? "直接由国内任意卖家寄送样品或中小批量货品至 QC Warehouse。按需选择单件/中小批量逐件查验、2–3 家供应商同组横向对比，或封存标杆确认样比对——审阅完整实测报告后再逐件下达退货、存仓或发往集运指令。"
+                  : "Ship supplier samples or small-batch inventory from any Chinese seller to QC Warehouse. Choose piece-by-piece inspection, 2–3 supplier sample comparison, or Golden Sample matching—then decide how each physical item should be routed.")}
             </p>
             <div className="row flexwrap" style={{ gap: 10 }}>
               <Link className="button primary" href="/orders/new">
@@ -1929,6 +1932,8 @@ export function PublicPricing() {
   const hrefFor = (base: string) => localizePublicPath(base, locale);
   const { data, error, reload } = useLoad("/catalog");
   const offers: CatalogOffer[] = data?.offers ?? [];
+  const { data: cmsCatalogData } = useLoad(`/public/cms/page?path=${encodeURIComponent("/catalog")}&locale=${encodeURIComponent(locale)}`);
+  const cmsIntro = (cmsCatalogData?.page?.blocks as Array<Record<string, any>> | undefined)?.[0];
   const inspOffers = offers.filter((o) => o.service === "inspection");
   const compOffers = offers.filter((o) => o.service === "compare");
   const refOffers = offers.filter((o) => o.service === "reference_match");

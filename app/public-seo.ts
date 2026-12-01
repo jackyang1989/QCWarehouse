@@ -6,6 +6,7 @@ import {
   type EnabledLocale,
 } from "../packages/core/locale-contract";
 import { orderSections, type PortalRoute } from "../packages/core/portal-routes";
+import { buildPublicStructuredData } from "../packages/core/website-cms";
 import { staffLoginCopy } from "./staff-login-copy";
 
 export function publicSiteOrigin(): string {
@@ -279,6 +280,7 @@ const PORTAL_ROUTE_TITLES: Record<string, string> = {
   "/admin/integrations/storage": "对象存储配置 · 运营管理后台",
   "/admin/integrations/ai": "AI 与翻译服务 · 运营管理后台",
   "/admin/translations": "动态翻译与审核任务中心 · 运营管理后台",
+  "/admin/website": "官网内容、SEO 与发布中心 · 运营管理后台",
   "/admin/media": "媒体与证据中心 · 运营管理后台",
 };
 
@@ -319,7 +321,13 @@ export function portalTitleForRoute(path: string, route?: PortalRoute): string {
   return BRAND_NAME;
 }
 
-export function metadataForPath(path: string, isPublicMarketing: boolean, route?: PortalRoute, next?: string): Metadata {
+export function metadataForPath(
+  path: string,
+  isPublicMarketing: boolean,
+  route?: PortalRoute,
+  next?: string,
+  cmsOverride?: { title?: string; description?: string; ogImage?: string | null; indexable?: boolean } | null,
+): Metadata {
   const origin = publicSiteOrigin();
   const { locale, canonicalBasePath } = resolveLocalizedPublicPath(path);
   const seo = locale === "zh-CN" ? PUBLIC_ROUTE_SEO_ZH[canonicalBasePath] : PUBLIC_ROUTE_SEO[canonicalBasePath];
@@ -331,15 +339,19 @@ export function metadataForPath(path: string, isPublicMarketing: boolean, route?
     };
   }
 
+  const effectiveTitle = cmsOverride?.title?.trim() || seo.title;
+  const effectiveDescription = cmsOverride?.description?.trim() || seo.description;
+  const effectiveOgImage = cmsOverride?.ogImage ?? seo.ogImage ?? "/marketing/home-inspection-studio.webp";
+
   const ssrMeta = buildSsrLocaleMetadata(origin, canonicalBasePath, locale);
   const canonicalUrl = canonicalBasePath === "/" && locale === "en-US" ? origin : ssrMeta.canonical;
   const enAlternateUrl = canonicalBasePath === "/" ? origin : ssrMeta.hreflangAlternates["en-US"];
   const zhAlternateUrl = ssrMeta.hreflangAlternates["zh-CN"];
-  const ogImage = seo.ogImage ?? "/marketing/home-inspection-studio.webp";
 
   return {
-    title: canonicalBasePath === "/" ? { absolute: seo.title } : seo.title,
-    description: seo.description,
+    title: canonicalBasePath === "/" ? { absolute: effectiveTitle } : effectiveTitle,
+    description: effectiveDescription,
+    ...(cmsOverride?.indexable === false ? { robots: { index: false, follow: false } } : {}),
     alternates: {
       canonical: canonicalUrl,
       languages: {
@@ -354,24 +366,40 @@ export function metadataForPath(path: string, isPublicMarketing: boolean, route?
       locale: locale === "zh-CN" ? "zh_CN" : "en_US",
       alternateLocale: [locale === "zh-CN" ? "en_US" : "zh_CN"],
       url: canonicalUrl,
-      title: canonicalBasePath === "/" ? seo.title : `${seo.title} | ${BRAND_NAME}`,
-      description: seo.description,
+      title: canonicalBasePath === "/" ? effectiveTitle : `${effectiveTitle} | ${BRAND_NAME}`,
+      description: effectiveDescription,
       images: [
         {
-          url: ogImage,
+          url: effectiveOgImage,
           width: 1200,
           height: 675,
-          alt: seo.title,
+          alt: effectiveTitle,
         },
       ],
     },
     twitter: {
       card: "summary_large_image",
-      title: canonicalBasePath === "/" ? seo.title : `${seo.title} | ${BRAND_NAME}`,
-      description: seo.description,
-      images: [ogImage],
+      title: canonicalBasePath === "/" ? effectiveTitle : `${effectiveTitle} | ${BRAND_NAME}`,
+      description: effectiveDescription,
+      images: [effectiveOgImage],
     },
   };
+}
+
+export function buildPageJsonLd(
+  canonicalBasePath: string,
+  locale: EnabledLocale,
+  cmsOverride?: { title?: string; description?: string } | null,
+) {
+  const origin = publicSiteOrigin();
+  const seo = locale === "zh-CN" ? PUBLIC_ROUTE_SEO_ZH[canonicalBasePath] : PUBLIC_ROUTE_SEO[canonicalBasePath];
+  return buildPublicStructuredData({
+    origin,
+    canonicalBasePath,
+    locale,
+    pageTitle: cmsOverride?.title?.trim() || seo?.title || BRAND_NAME,
+    pageDescription: cmsOverride?.description?.trim() || seo?.description || "",
+  });
 }
 
 export function homeJsonLd() {

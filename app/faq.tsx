@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { localizePublicPath, type EnabledLocale } from "../packages/core/locale-contract";
 import { useLocale } from "./i18n-client";
+import { useLoad } from "./ui";
 
 type FaqEntry = {
   id: string;
@@ -264,6 +265,8 @@ export function FAQ() {
   const hrefFor = (base: string) => localizePublicPath(base, locale);
   const [query, setQuery] = useState("");
   const [activeCat, setActiveCat] = useState<string>("all");
+  const { data: cmsFaq } = useLoad(`/public/cms/page?path=${encodeURIComponent("/faq")}&locale=${encodeURIComponent(locale)}`);
+  const cmsFaqIntro = (cmsFaq?.page?.blocks as Array<Record<string, any>> | undefined)?.[0];
 
   useEffect(() => {
     const reveal = () => {
@@ -314,11 +317,12 @@ export function FAQ() {
             <p className="pub-eyebrow">
               {isZh ? "买家帮助中心 · 服务边界与仓内操作指引" : "BUYER HELP CENTER · DECISION & OPERATIONS FAQ"}
             </p>
-            <h1 style={{ marginBottom: 8 }}>{isZh ? "常见问题解答 (FAQ)" : "Frequently Asked Questions"}</h1>
+            <h1 style={{ marginBottom: 8 }}>{cmsFaqIntro?.heading || (isZh ? "常见问题解答 (FAQ)" : "Frequently Asked Questions")}</h1>
             <p style={{ marginBottom: 0 }}>
-              {isZh
-                ? "清晰解答多供应商分批发货、1–100+ 件逐件检验与横向对比规则、报告免责边界、退回中国卖家以及发往集运仓的完整履约机制。"
-                : "Clear, policy-accurate answers on shipping from multiple Chinese suppliers, 1–100+ item piece-by-piece checks, sample comparisons, scope boundaries, seller returns, and freight-forwarder handoff."}
+              {cmsFaqIntro?.body ||
+                (isZh
+                  ? "清晰解答多供应商分批发货、1–100+ 件逐件检验与横向对比规则、报告免责边界、退回中国卖家以及发往集运仓的完整履约机制。"
+                  : "Clear, policy-accurate answers on shipping from multiple Chinese suppliers, 1–100+ item piece-by-piece checks, sample comparisons, scope boundaries, seller returns, and freight-forwarder handoff.")}
             </p>
           </div>
           <div className="row flexwrap" style={{ gap: 10 }}>

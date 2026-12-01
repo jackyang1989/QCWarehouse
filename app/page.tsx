@@ -6,13 +6,30 @@ import { actorForSession } from "../packages/core/auth";
 import { isDemo } from "../packages/core/common";
 import { localizePublicPath, type EnabledLocale } from "../packages/core/locale-contract";
 import { catalog } from "../packages/core/orders";
+import { getPublicCmsPage } from "../packages/core/website-cms";
 import { PlatformIcon, PublicFooter, PublicHeader } from "./chrome";
 import { LocaleProvider } from "./i18n-client";
 import { PublicContactWidget } from "./public-contact-widget";
 import { homeJsonLd, metadataForPath } from "./public-seo";
 import { SampleReportPreview } from "./report-guide";
 
-export const metadata: Metadata = metadataForPath("/", true);
+export async function generateMetadata(): Promise<Metadata> {
+  const cms = await transaction((db) => getPublicCmsPage(db, "/", "en-US")).catch(() => null);
+  return metadataForPath(
+    "/",
+    true,
+    undefined,
+    undefined,
+    cms
+      ? {
+          title: cms.page.seo.title,
+          description: cms.page.seo.description,
+          ogImage: cms.page.seo.og_image,
+          indexable: cms.page.indexable,
+        }
+      : null,
+  );
+}
 
 type LiveOffer = {
   offer_id: string;
@@ -146,6 +163,8 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
   const actor = await actorForSession((await cookies()).get("session")?.value);
   const accountHref = actor?.kind === "customer" ? "/account" : undefined;
   const offers = (await transaction(catalog).catch(() => [])) as LiveOffer[];
+  const cmsHome = await transaction((db) => getPublicCmsPage(db, "/", locale)).catch(() => null);
+  const cmsHero = cmsHome?.page.blocks.find((b) => b.block_id === "home_hero" || b.block_type === "hero");
 
   const inspOffers = offers.filter((o) => o.service === "inspection");
   const compOffers = offers.filter((o) => o.service === "compare");
@@ -294,7 +313,7 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
         <section className="pub-hero" aria-labelledby="home-title">
           <div className="pub-hero-bg" aria-hidden="true">
             <img
-              src="/marketing/home-inspection-studio.webp"
+              src={cmsHero?.media?.public_url || "/marketing/home-inspection-studio.webp"}
               alt=""
               width={1920}
               height={1080}
@@ -304,24 +323,29 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
           </div>
           <div className="pub-hero-inner">
             <p className="pub-hero-kicker">
-              {isZh ? "中国独立第三方商品到仓质检中心" : "Independent Product Inspection in China"}
+              {cmsHero?.eyebrow || (isZh ? "中国独立第三方商品到仓质检中心" : "Independent Product Inspection in China")}
             </p>
             <h1 id="home-title">
-              {isZh
-                ? "货物发往海外前，在中国仓内先看清实品再决定。"
-                : "Inspect Before You Ship from China."}
+              {cmsHero?.heading ||
+                (isZh
+                  ? "货物发往海外前，在中国仓内先看清实品再决定。"
+                  : "Inspect Before You Ship from China.")}
             </h1>
             <p className="pub-hero-sub">
-              {isZh
-                ? "在承担高额国际运费之前，掌握实际到仓货品、实测尺寸与瑕疵证据。我们在中国本地仓为您拆包查验供应商样品、逐件全检中小批量货品并附高精度尺寸实拍，助您清晰决策退回卖家、留样封存或转寄发运。"
-                : "Know what arrived, what was checked, and what to do next — before paying for international shipping. We inspect supplier samples, check small-batch orders item by item, and document quality issues with measurements and photos so you can decide which items to return, store, or forward."}
+              {cmsHero?.body ||
+                (isZh
+                  ? "在承担高额国际运费之前，掌握实际到仓货品、实测尺寸与瑕疵证据。我们在中国本地仓为您拆包查验供应商样品、逐件全检中小批量货品并附高精度尺寸实拍，助您清晰决策退回卖家、留样封存或转寄发运。"
+                  : "Know what arrived, what was checked, and what to do next — before paying for international shipping. We inspect supplier samples, check small-batch orders item by item, and document quality issues with measurements and photos so you can decide which items to return, store, or forward.")}
             </p>
             <div className="pub-hero-actions">
-              <Link className="button primary" href="/orders/new">
-                {isZh ? "立即创建质检单 →" : "Start an Inspection →"}
+              <Link className="button primary" href={cmsHero?.cta_href ? hrefFor(cmsHero.cta_href) : "/orders/new"}>
+                {cmsHero?.cta_label || (isZh ? "立即创建质检单 →" : "Start an Inspection →")}
               </Link>
-              <Link className="button pub-btn-ghost" href={hrefFor("/report-guide")}>
-                {isZh ? "查看样板报告" : "View Sample Report"}
+              <Link
+                className="button pub-btn-ghost"
+                href={hrefFor(cmsHero?.secondary_cta_href || "/report-guide")}
+              >
+                {cmsHero?.secondary_cta_label || (isZh ? "查看样板报告" : "View Sample Report")}
               </Link>
             </div>
             <ul className="pub-hero-facts">

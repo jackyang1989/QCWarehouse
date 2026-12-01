@@ -32,6 +32,7 @@ import { initializeMeasurementTemplates } from "./measurement-seed";
 import { initializeUnifiedPricing } from "./pricing-seed";
 import { initializeLaborAndCostDefaults } from "./labor-cost-seed";
 import { deletePublicRetiredRoute, getAdminPublicContactConfig, getPublicContactConfig, listPublicRetiredRoutes, resolvePublicRetiredRoute, routeStatusQuerySchema, updatePublicContactConfig, upsertPublicRetiredRoute } from "./public-website";
+import { archiveCmsPage, assertPublicFunnelRateLimit, createCmsPreviewToken, createPublicMediaAsset, diffCmsPageVersions, getAdminWebsiteFunnelSummary, getAdminWebsiteOverview, getAdminWebsiteSeoAudit, getCmsPageDetail, getCmsPreviewByToken, getPublicCmsNavigation, getPublicCmsPage, listCmsPages, listPublicMediaAssets, publishCmsPage, recordPublicFunnelEvent, requestCmsPageTranslation, revokePublicMediaAsset, rollbackCmsPageVersion, saveCmsPageDraft, seedWebsiteCms, submitCmsPageForReview, updatePublicMediaAsset } from "./website-cms";
 import { assertPublicEstimateRateLimit, calculatePublicMultiGroupEstimate, createAnonymousEstimateDraft, deleteAnonymousEstimateDraft, getAnonymousEstimateDraft, updateAnonymousEstimateDraft } from "./public-estimator";
 import { initializeCapacitySlaDefaults } from "./capacity-sla-seed";
 import { calculateWorkloadAndSla, extendOrderSlaCommitment, getCapacityPolicyDetail, getOrderSlaCommitments, getWarehouseCapacityDashboard, listCapacitySlaPolicies, pauseOrderSlaCommitment, publishCapacityPolicy, resumeOrderSlaCommitment, retireCapacityPolicy, rollbackCapacityPolicy, saveCapacityPolicyDraft, startOrderSlaCommitment, submitCapacityPolicy } from "./capacity-sla-engine";
@@ -268,6 +269,24 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const query=routeStatusQuerySchema.parse({path:url.searchParams.get("path")??""});
     const resolved=await transaction(db=>resolvePublicRetiredRoute(db,query.path));
     return json(resolved ?? {found:false,path:query.path});
+  }
+  if(method==="GET" && path==="/public/cms/navigation") {
+    const loc=url.searchParams.get("locale")==="zh-CN"?"zh-CN":"en-US";
+    return json(await transaction(db=>getPublicCmsNavigation(db,loc)));
+  }
+  if(method==="GET" && path==="/public/cms/page") {
+    const pagePath=url.searchParams.get("path")??"/";
+    const loc=url.searchParams.get("locale")==="zh-CN"?"zh-CN":"en-US";
+    return json(await transaction(db=>getPublicCmsPage(db,pagePath,loc)));
+  }
+  if(method==="POST" && path==="/public/funnel-events") {
+    csrf(req,actor?"session":"origin_only");
+    const rateKey=idSchema.safeParse(getCookie(req,"qcw_browser")).data
+      ?? req.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
+      ?? "anon-public";
+    assertPublicFunnelRateLimit(rateKey);
+    const body=await input(req);
+    return json(await transaction(db=>recordPublicFunnelEvent(db,body)),201);
   }
   if(method==="POST" && path==="/public/estimate") {
     csrf(req,actor?"session":"origin_only");
@@ -3087,6 +3106,83 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   if(method==="DELETE" && path==="/staff/admin/public-retired-routes") {
     return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>deletePublicRetiredRoute(db,a,b,staffSessionHash));
+  }
+
+  // TASK-203: Website CMS, Bilingual Translation, Non-Author Publish/Rollback, Public Media, SEO & Privacy-Safe Funnel
+  if(method==="GET" && path==="/staff/admin/website/overview") {
+    return json(await transaction(db=>getAdminWebsiteOverview(db,actorRequired(actor))));
+  }
+  if(method==="POST" && path==="/staff/admin/website/seed-init") {
+    return extraWrite(req,path,actor,z.object({}).default({}),(db,a)=>seedWebsiteCms(db,a),201);
+  }
+  if(method==="GET" && path==="/staff/admin/website/pages") {
+    return json(await transaction(db=>listCmsPages(db,actorRequired(actor),{
+      status:url.searchParams.get("status")??undefined,
+      search:url.searchParams.get("search")??undefined,
+    })));
+  }
+  const cmsPageDetail=path.match(/^\/staff\/admin\/website\/pages\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && cmsPageDetail) {
+    return json(await transaction(db=>getCmsPageDetail(db,actorRequired(actor),idSchema.parse(cmsPageDetail[1]))));
+  }
+  const cmsPageDraft=path.match(/^\/staff\/admin\/website\/pages\/([a-f0-9-]{36})\/draft$/i);
+  if(method==="PUT" && cmsPageDraft) {
+    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>saveCmsPageDraft(db,a,idSchema.parse(cmsPageDraft[1]),b));
+  }
+  const cmsPageTranslate=path.match(/^\/staff\/admin\/website\/pages\/([a-f0-9-]{36})\/translate$/i);
+  if(method==="POST" && cmsPageTranslate) {
+    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>requestCmsPageTranslation(db,a,idSchema.parse(cmsPageTranslate[1]),b));
+  }
+  const cmsPreviewToken=path.match(/^\/staff\/admin\/website\/pages\/([a-f0-9-]{36})\/preview-token$/i);
+  if(method==="POST" && cmsPreviewToken) {
+    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()).default({}),(db,a,b)=>createCmsPreviewToken(db,a,idSchema.parse(cmsPreviewToken[1]),b),201);
+  }
+  const cmsPreviewRead=path.match(/^\/staff\/admin\/website\/preview\/([A-Za-z0-9_-]{16,128})$/);
+  if(method==="GET" && cmsPreviewRead) {
+    const loc=url.searchParams.get("locale")==="zh-CN"?"zh-CN":"en-US";
+    return privateJson(await transaction(db=>getCmsPreviewByToken(db,actorRequired(actor),cmsPreviewRead[1],loc)));
+  }
+  const cmsPageDiff=path.match(/^\/staff\/admin\/website\/pages\/([a-f0-9-]{36})\/diff$/i);
+  if(method==="GET" && cmsPageDiff) {
+    const fromV=z.coerce.number().int().min(1).parse(url.searchParams.get("from"));
+    const toV=z.coerce.number().int().min(1).parse(url.searchParams.get("to"));
+    return json(await transaction(db=>diffCmsPageVersions(db,actorRequired(actor),idSchema.parse(cmsPageDiff[1]),fromV,toV)));
+  }
+  const cmsPageAction=path.match(/^\/staff\/admin\/website\/pages\/([a-f0-9-]{36})\/(submit|publish|rollback|archive)$/i);
+  if(method==="POST" && cmsPageAction) {
+    const pageId=idSchema.parse(cmsPageAction[1]);
+    const act=cmsPageAction[2];
+    if(act==="submit") {
+      return extraWrite(req,path,actor,z.record(z.string(),z.unknown()).default({}),(db,a,b)=>submitCmsPageForReview(db,a,pageId,b));
+    }
+    if(act==="publish") {
+      return extraWrite(req,path,actor,z.record(z.string(),z.unknown()).default({}),(db,a,b)=>publishCmsPage(db,a,pageId,b,staffSessionHash));
+    }
+    if(act==="rollback") {
+      return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>rollbackCmsPageVersion(db,a,pageId,b,staffSessionHash));
+    }
+    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>archiveCmsPage(db,a,pageId,b,staffSessionHash));
+  }
+  if(method==="GET" && path==="/staff/admin/website/media") {
+    return json(await transaction(db=>listPublicMediaAssets(db,actorRequired(actor))));
+  }
+  if(method==="POST" && path==="/staff/admin/website/media") {
+    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>createPublicMediaAsset(db,a,b),201);
+  }
+  const cmsMediaUpdate=path.match(/^\/staff\/admin\/website\/media\/([a-f0-9-]{36})$/i);
+  if(method==="PUT" && cmsMediaUpdate) {
+    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>updatePublicMediaAsset(db,a,idSchema.parse(cmsMediaUpdate[1]),b));
+  }
+  const cmsMediaRevoke=path.match(/^\/staff\/admin\/website\/media\/([a-f0-9-]{36})\/revoke$/i);
+  if(method==="POST" && cmsMediaRevoke) {
+    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>revokePublicMediaAsset(db,a,idSchema.parse(cmsMediaRevoke[1]),b,staffSessionHash));
+  }
+  if(method==="GET" && path==="/staff/admin/website/funnel") {
+    const days=Number(url.searchParams.get("days")??30);
+    return json(await transaction(db=>getAdminWebsiteFunnelSummary(db,actorRequired(actor),days)));
+  }
+  if(method==="GET" && path==="/staff/admin/website/seo-audit") {
+    return json(await transaction(db=>getAdminWebsiteSeoAudit(db,actorRequired(actor))));
   }
 
   return null;
