@@ -2,9 +2,11 @@ import Stripe from "stripe";
 import { pool, transaction, type DB } from "../db";
 import { appOrigin, requireCustomerActive, requireStaffMfa } from "./auth";
 import { Problem, audit, code, event, guard, hash, idempotent, isDemo, lock, one, organization, paymentAwaitingResolution, paymentGrossCents, role, uuid, type Actor } from "./common";
+import { encryptSecret } from "./crypto";
 import { stripeCheckoutMode, stripeSettings, stripeSettingsFromDb, stripeSettlementCredentials } from "./integrations";
 import { activatePaidOrder, readyOrder } from "./orders";
 import { applyScopePositionsAndAdditions, computeOrderRefundStage, type ScopeAddition } from "./operations";
+import { createStripeClient, listActiveCheckoutModesWithCredentials, listWebhookVerificationCandidates, resolveMerchantStripeCredentials, resolvePrimaryActiveMerchant, type WebhookVerificationCandidate } from "./payment-merchants";
 import { inspectionScopePath } from "./portal-routes";
 const refundApprovalMfaMinutes=15;
 const stripeCheckoutMinSeconds=30*60;
@@ -48,14 +50,9 @@ function stripeFromSettings(settings: { key?: string; mode: string | null; webho
 }
 export async function scheduleCheckoutExpirations() {
   if(isDemo())return false;
-  const prefixes:string[]=[];
-  const modes:string[]=[];
-  for(const mode of ["test","live"] as const) {
-    if((await stripeSettlementCredentials(pool,mode)).key) {
-      prefixes.push(`cs_${mode}_%`);
-      modes.push(mode);
-    }
-  }
+  const activeCreds=await listActiveCheckoutModesWithCredentials(pool);
+  const prefixes=[...new Set(activeCreds.map(c=>`cs_${c.mode}_%`))];
+  const modes=[...new Set(activeCreds.map(c=>c.mode))];
   if(!prefixes.length)return false;
   return transaction(async db=>{
     await lock(db,checkoutExpirySchedulingLock);
@@ -108,9 +105,9 @@ export async function expireCheckout(db:DB,pid:string) {
   const sessionExpiry=Number(p.provider_data?.requested_checkout_expires_at);
   guard(p.voided_at||p.quote_expired||(Number.isFinite(sessionExpiry)&&sessionExpiry*1000<=Date.now()),
     "CHECKOUT_NOT_DUE","This checkout has not reached its expiration deadline.",409);
-  const {key}=await stripeSettlementCredentials(db,mode);
-  guard(key,"STRIPE_UNAVAILABLE","Credentials for the original Stripe payment environment are unavailable.",503);
-  const api=new Stripe(key,{timeout:10000,maxNetworkRetries:1});
+  const creds=await resolveMerchantStripeCredentials(db,{merchantInstanceId:p.merchant_instance_id,mode,forNewCheckout:false});
+  guard(creds.available&&creds.key,"STRIPE_UNAVAILABLE","Credentials for the original Stripe payment environment are unavailable.",503);
+  const api=createStripeClient(creds.key,{timeout:10000,maxNetworkRetries:1});
   const session=p.provider_ref?await api.checkout.sessions.retrieve(p.provider_ref):
     await findPreparedStripeCheckout(api,pid,p.created_at,p.quote_deadline);
   if(!session) {
@@ -148,8 +145,8 @@ export function verifiedStripeCharge(intent:Stripe.PaymentIntent,expected:{
 
 export async function chargeReceipt(actor:Actor,id:string) {
   const org=organization(actor);
-  const payment=await one<{id:string|null;intent_id:string|null;amount_cents:number;currency:string;provider_ref:string|null}>(pool,`
-    select p.id,p.provider_data->>'payment_intent' intent_id,c.amount_cents,c.currency,p.provider_ref
+  const payment=await one<{id:string|null;intent_id:string|null;amount_cents:number;currency:string;provider_ref:string|null;merchant_instance_id:string|null}>(pool,`
+    select p.id,p.provider_data->>'payment_intent' intent_id,c.amount_cents,c.currency,p.provider_ref,p.merchant_instance_id
     from charge_items c left join payments p on p.id=c.applied_payment_id and p.charge_item_id=c.id
       and p.provider='stripe' and p.state in ('succeeded','partially_refunded','refunded')
     where c.id=$1 and c.org_id=$2`,[id,org]);
@@ -157,10 +154,10 @@ export async function chargeReceipt(actor:Actor,id:string) {
   const mode=stripeCheckoutMode(payment.provider_ref);
   guard(payment.id&&intentId&&intentId.startsWith("pi_")&&mode,
     "RECEIPT_NOT_AVAILABLE","There is no Stripe receipt for this charge.",404);
-  const {key}=await stripeSettlementCredentials(pool,mode);
-  guard(key&&!isDemo(),
+  const creds=await resolveMerchantStripeCredentials(pool,{merchantInstanceId:payment.merchant_instance_id,mode,forNewCheckout:false});
+  guard(creds.available&&creds.key&&!isDemo(),
     "RECEIPT_UNAVAILABLE","The Stripe receipt is currently unavailable. Try again or contact Support.",503);
-  const api=new Stripe(key,{httpClient:Stripe.createFetchHttpClient(),timeout:10000,maxNetworkRetries:1});
+  const api=createStripeClient(creds.key,{httpClient:Stripe.createFetchHttpClient(),timeout:10000,maxNetworkRetries:1});
   let intent:Stripe.PaymentIntent;
   try {
     intent=await api.paymentIntents.retrieve(intentId,{expand:["latest_charge"]});
@@ -186,7 +183,12 @@ async function verifyCharge(db:DB,id:string,org:string,rev:number) {
   guard(!fee.voided_at && fee.quote_revision===rev,"QUOTE_STALE","Review the current quote.");
   return fee;
 }
-async function attempt(db:DB,id:string,amount:number) {
+async function attempt(
+  db:DB,
+  id:string,
+  amount:number,
+  binding?:{merchantInstanceId:string|null;legalEntityId:string|null;credentialVersion:number|null;environment:"sandbox"|"live"|null},
+) {
   const open=(await db.query("select * from payments where charge_item_id=$1 and provider='stripe' and state in ('requires_payment','processing')",[id])).rows[0];
   if(open) return open;
   const otherOpen=(await db.query<{id:string;provider:string;state:string;manual_state:string|null;external_transaction_id:string|null}>(
@@ -215,8 +217,20 @@ async function attempt(db:DB,id:string,amount:number) {
   const digest=hash(`stripe-checkout:${id}:${sequence.n}`);
   // Reuse the Stripe key if the transaction rolls back after the remote session was created.
   const pid=`${digest.slice(0,8)}-${digest.slice(8,12)}-8${digest.slice(13,16)}-8${digest.slice(17,20)}-${digest.slice(20,32)}`;
-  return one(db,`insert into payments(id,charge_item_id,provider,amount_cents,state,idempotency_key)
-    values($1::uuid,$2,'stripe',$3,'requires_payment',($1::uuid)::text) returning *`,[pid,id,amount]);
+  return one(
+    db,
+    `insert into payments(id,charge_item_id,provider,environment,merchant_instance_id,legal_entity_id,credential_version,amount_cents,state,idempotency_key)
+     values($1::uuid,$2,'stripe',$3,$4,$5,$6,$7,'requires_payment',($1::uuid)::text) returning *`,
+    [
+      pid,
+      id,
+      binding?.environment??"sandbox",
+      binding?.merchantInstanceId??null,
+      binding?.legalEntityId??null,
+      binding?.credentialVersion??null,
+      amount,
+    ],
+  );
 }
 type CheckoutResult={state:"requires_payment";attempt_id:string;checkout_url:string}|
   {state:"processing"|"paid";charge_item_id:string};
@@ -226,45 +240,102 @@ function requireCurrentQuote(valid:boolean) {
 }
 
 type PreparedCheckout={state:"requires_payment";attempt_id:string;reference:string|null;
-  params:Stripe.Checkout.SessionCreateParams|null;fee:Record<string,any>;demo:boolean;mode:string|null};
+  params:Stripe.Checkout.SessionCreateParams|null;fee:Record<string,any>;demo:boolean;mode:string|null;
+  merchantInstanceId:string|null;legalEntityId:string|null};
 async function prepareCheckout(db:DB,fee:Record<string,any>,org:string):Promise<PreparedCheckout|Exclude<CheckoutResult,{state:"requires_payment"}>> {
   const id=fee.id;
   if(fee.applied_payment_id || fee.free_authorization) return {state:"paid",charge_item_id:id};
   if((await db.query(`select 1 from payments p where p.charge_item_id=$1 and ${paymentAwaitingResolution} limit 1`,[id])).rowCount)
     return {state:"processing",charge_item_id:id};
-  const open=await attempt(db,id,fee.amount_cents);
+  let initialBinding:{merchantInstanceId:string|null;legalEntityId:string|null;credentialVersion:number|null;environment:"sandbox"|"live"|null}|undefined;
+  let newCreds:Awaited<ReturnType<typeof resolveMerchantStripeCredentials>>|null=null;
+  let globalCfg:Awaited<ReturnType<typeof stripeSettingsFromDb>>|null=null;
+  if(isDemo()) {
+    const primary=await resolvePrimaryActiveMerchant(db,"stripe");
+    if(primary) {
+      initialBinding={
+        merchantInstanceId:primary.id,
+        legalEntityId:primary.legal_entity_id,
+        credentialVersion:primary.config_version,
+        environment:primary.environment,
+      };
+    }
+  } else {
+    guard(!fee.is_test,"TEST_ORDER","Test orders use the isolated development checkout.");
+    globalCfg=await stripeSettingsFromDb(db);
+    guard(globalCfg.enabled!==false,"CHANNEL_DISABLED","Stripe Checkout is currently disabled by administrator.",409);
+    newCreds=await resolveMerchantStripeCredentials(db,{forNewCheckout:true});
+    initialBinding={
+      merchantInstanceId:newCreds.merchantInstanceId,
+      legalEntityId:newCreds.legalEntityId,
+      credentialVersion:newCreds.credentialVersion,
+      environment:newCreds.environment??globalCfg.environment,
+    };
+  }
+  const open=await attempt(db,id,fee.amount_cents,initialBinding);
   if(open.state==="processing") return {state:"processing",charge_item_id:id};
   if(isDemo()) {
     guard(!open.provider_data?.checkout_params&&(!open.provider_ref||open.provider_ref.startsWith("demo_")),
       "PAYMENT_MODE_MISMATCH","A provider checkout cannot be confirmed in demo mode.",409);
     requireCurrentQuote(fee.quote_valid);
-    return {state:"requires_payment",attempt_id:open.id,reference:null,params:null,fee,demo:true,mode:null};
+    return {
+      state:"requires_payment",attempt_id:open.id,reference:null,params:null,fee,demo:true,mode:null,
+      merchantInstanceId:open.merchant_instance_id??null,legalEntityId:open.legal_entity_id??null,
+    };
   }
-  guard(!fee.is_test,"TEST_ORDER","Test orders use the isolated development checkout.");
-  const stripeCfg=await stripeSettingsFromDb(db);
-  stripeFromSettings(stripeCfg);
+  const hasExistingAttempt=Boolean(open.merchant_instance_id||open.provider_ref||open.provider_data?.checkout_params);
+  const existingMode=stripeCheckoutMode(open.provider_ref)??(
+    open.provider_data?.checkout_mode==="live"||open.provider_data?.checkout_mode==="test"
+      ? (open.provider_data.checkout_mode as "live"|"test")
+      : null
+  );
+  const creds=hasExistingAttempt&&open.merchant_instance_id!==newCreds?.merchantInstanceId
+    ? await resolveMerchantStripeCredentials(db,{
+        merchantInstanceId:open.merchant_instance_id??null,
+        mode:existingMode,
+        forNewCheckout:false,
+      })
+    : newCreds!;
+  if(creds.source==="merchant_vault") {
+    guard(creds.available&&creds.key&&creds.webhook&&creds.mode,"STRIPE_UNAVAILABLE",creds.reason??"Merchant Stripe credentials are unavailable.",503);
+    guard(creds.mode!=="live"||globalCfg!.liveEnabled,"LIVE_PAYMENTS_DISABLED","Live payments have not been enabled.",503);
+  } else {
+    stripeFromSettings(globalCfg!);
+  }
   if(!open.provider_ref)requireCurrentQuote(fee.quote_valid);
-  const mode=stripeCfg.mode;
+  const mode=creds.mode;
   guard(open.provider_ref?open.provider_ref.startsWith(`cs_${mode}_`):!open.provider_data?.checkout_params||open.provider_data.checkout_mode===mode,
     "PAYMENT_MODE_MISMATCH","This payment attempt belongs to a different payment environment.",409);
   if(open.provider_ref||open.provider_data?.checkout_params)
-    return {state:"requires_payment",attempt_id:open.id,reference:open.provider_ref,params:open.provider_data?.checkout_params??null,fee,demo:false,mode};
+    return {
+      state:"requires_payment",attempt_id:open.id,reference:open.provider_ref,params:open.provider_data?.checkout_params??null,
+      fee,demo:false,mode,merchantInstanceId:open.merchant_instance_id??null,legalEntityId:open.legal_entity_id??null,
+    };
   const inspectionPayment=fee.order_number&&!fee.scope_revision_id;
   const returnPath=inspectionPayment?"/orders/"+fee.order_number+"/payment":
     fee.order_number&&fee.scope_revision_id?inspectionScopePath(fee.order_number,fee.scope_revision_id):"/account/billing";
   const requestedExpiry=Math.min(Math.floor(Date.now()/1000)+stripeCheckoutMaxSeconds,
     Math.max(Math.floor(new Date(fee.quote_expires_at).valueOf()/1000),Math.ceil(Date.now()/1000)+stripeCheckoutMinSeconds+stripeCheckoutClockMarginSeconds));
+  const meta:{payment_id:string;charge_item_id:string;org_id:string;merchant_instance_id?:string;legal_entity_id?:string}={
+    payment_id:open.id,charge_item_id:id,org_id:org,
+    ...(open.merchant_instance_id?{merchant_instance_id:String(open.merchant_instance_id)}:{}),
+    ...(open.legal_entity_id?{legal_entity_id:String(open.legal_entity_id)}:{}),
+  };
   const params:Stripe.Checkout.SessionCreateParams={
-    mode:"payment",client_reference_id:id,metadata:{payment_id:open.id,charge_item_id:id,org_id:org},
+    mode:"payment",client_reference_id:id,metadata:meta,
     expires_at:requestedExpiry,
     custom_text:{submit:{message:`Quote valid until ${new Date(fee.quote_expires_at).toUTCString()}. Payment after this deadline requires review and a new valid quote.`}},
-    payment_intent_data:{metadata:{payment_id:open.id,charge_item_id:id,org_id:org}},
+    payment_intent_data:{metadata:meta},
     line_items:[{quantity:1,price_data:{currency:"usd",unit_amount:fee.amount_cents,product_data:{name:`QC Warehouse · ${fee.purpose}`}}}],
     success_url:appOrigin()+returnPath+(inspectionPayment?"?checkout=returned":""),cancel_url:appOrigin()+returnPath,
   };
   await db.query("update payments set provider_data=provider_data||$2::jsonb where id=$1",[open.id,
-    {checkout_params:params,checkout_mode:mode,requested_checkout_expires_at:requestedExpiry,quote_expires_at:fee.quote_expires_at}]);
-  return {state:"requires_payment",attempt_id:open.id,reference:null,params,fee,demo:false,mode};
+    {checkout_params:params,checkout_mode:mode,requested_checkout_expires_at:requestedExpiry,quote_expires_at:fee.quote_expires_at,
+      ...(open.merchant_instance_id?{merchant_instance_id:open.merchant_instance_id}:{})}]);
+  return {
+    state:"requires_payment",attempt_id:open.id,reference:null,params,fee,demo:false,mode,
+    merchantInstanceId:open.merchant_instance_id??null,legalEntityId:open.legal_entity_id??null,
+  };
 }
 
 export async function checkout(actor:Actor,id:string,rev:number,request:{scope:string;key:string}):Promise<CheckoutResult> {
@@ -278,9 +349,16 @@ export async function checkout(actor:Actor,id:string,rev:number,request:{scope:s
     if(prepared.state!=="requires_payment")return prepared;
     let session:Stripe.Checkout.Session|undefined;
     if(!prepared.demo) {
-      const runtimeCfg=await stripeSettingsFromDb(pool);
-      guard(runtimeCfg.mode===prepared.mode,"PAYMENT_MODE_MISMATCH","Payment environment changed.",409);
-      const api=stripeFromSettings(runtimeCfg);
+      const globalCfg=await stripeSettingsFromDb(pool);
+      guard(globalCfg.enabled!==false,"CHANNEL_DISABLED","Stripe Checkout is currently disabled by administrator.",409);
+      const creds=await resolveMerchantStripeCredentials(pool,{
+        merchantInstanceId:prepared.merchantInstanceId,
+        mode:prepared.mode as "test"|"live"|null,
+        forNewCheckout:false,
+      });
+      guard(creds.available&&creds.key&&creds.mode===prepared.mode,"PAYMENT_MODE_MISMATCH","Payment environment changed or merchant credentials unavailable.",409);
+      guard(creds.mode!=="live"||globalCfg.liveEnabled,"LIVE_PAYMENTS_DISABLED","Live payments have not been enabled.",503);
+      const api=createStripeClient(creds.key,{timeout:10000,maxNetworkRetries:1});
       guard(prepared.reference||prepared.params,"CHECKOUT_UNAVAILABLE","Payment preparation is incomplete.",503);
       session=prepared.reference?await api.checkout.sessions.retrieve(prepared.reference):
         await api.checkout.sessions.create(prepared.params!,{idempotencyKey:prepared.attempt_id});
@@ -448,26 +526,69 @@ export async function demoPay(db:DB,actor:Actor,id:string) {
   return {state:charge.applied_payment_id===id?"paid":"processing",...(p.order_number?{order_number:p.order_number}:{}),
     ...(p.scope_revision_id?{scope_revision_id:p.scope_revision_id}:{})};
 }
-export async function verifyStripe(raw:string,signature:string) {
+export interface VerifiedStripeWebhookContext {
+  event:Stripe.Event;
+  merchantInstanceId:string|null;
+  instanceCode:string|null;
+  externalAccountId:string|null;
+  environment:"sandbox"|"live";
+  matchedViaGraceSecret:boolean;
+  raw:string;
+}
+
+export async function verifyStripeWithContext(
+  raw:string,
+  signature:string,
+  targetInstanceCode?:string,
+):Promise<VerifiedStripeWebhookContext> {
   guard(!isDemo(),"STRIPE_UNAVAILABLE","Stripe webhooks are unavailable.",503);
-  let hasSecret=false;
+  const candidates:WebhookVerificationCandidate[]=await listWebhookVerificationCandidates(pool,targetInstanceCode);
+  let hasSecret=candidates.length>0;
   let verifiedWrongMode=false;
-  for(const mode of ["test","live"] as const) {
-    const {webhook}=await stripeSettlementCredentials(pool,mode);
-    if(!webhook)continue;
+  let matchedCandidate:WebhookVerificationCandidate|null=null;
+  let matchedEvent:Stripe.Event|null=null;
+  for(const cand of candidates) {
     hasSecret=true;
     let event:Stripe.Event;
-    try {event=Stripe.webhooks.constructEvent(raw,signature,webhook);}
-    catch {continue;}
-    if(event.livemode===(mode==="live"))return event;
+    try {
+      event=Stripe.webhooks.constructEvent(raw,signature,cand.secret);
+    } catch {
+      continue;
+    }
+    if(event.livemode===(cand.mode==="live")) {
+      matchedCandidate=cand;
+      matchedEvent=event;
+      break;
+    }
     verifiedWrongMode=true;
+  }
+  if(matchedEvent && matchedCandidate) {
+    if(matchedCandidate.externalAccountId && matchedEvent.account && matchedEvent.account!==matchedCandidate.externalAccountId) {
+      throw new Problem("MERCHANT_ACCOUNT_MISMATCH","Webhook account does not match merchant instance.",409);
+    }
+    return {
+      event:matchedEvent,
+      merchantInstanceId:matchedCandidate.merchantInstanceId,
+      instanceCode:matchedCandidate.instanceCode,
+      externalAccountId:matchedCandidate.externalAccountId,
+      environment:matchedCandidate.environment,
+      matchedViaGraceSecret:matchedCandidate.matchedViaGraceSecret,
+      raw,
+    };
   }
   guard(hasSecret,"STRIPE_UNAVAILABLE","Stripe webhooks are unavailable.",503);
   guard(!verifiedWrongMode,"PAYMENT_MODE_MISMATCH","Webhook does not match the Stripe signing environment.",400);
   throw new Problem("SIGNATURE_INVALID","Webhook signature is invalid.",401);
 }
+
+export async function verifyStripe(raw:string,signature:string) {
+  return (await verifyStripeWithContext(raw,signature)).event;
+}
 function rejectedPaymentAmount() {
   return {rejection:new Problem("PAYMENT_AMOUNT_MISMATCH","Callback amount does not match the charge snapshot.",409)};
+}
+function rejectedMerchantMismatch() {
+  return {rejection:new Problem("MERCHANT_INSTANCE_MISMATCH","Webhook belongs to a different merchant instance than the payment.",409)};
 }
 
 function stripeRefundState(status:Stripe.Refund["status"]) {
@@ -481,16 +602,19 @@ function stripeRefundState(status:Stripe.Refund["status"]) {
   }
 }
 
-async function reconcileStripeRefund(db:DB,refund:Stripe.Refund,live:boolean) {
+async function reconcileStripeRefund(db:DB,refund:Stripe.Refund,live:boolean,merchantInstanceId?:string|null) {
   const intent=typeof refund.payment_intent==="string"?refund.payment_intent:refund.payment_intent?.id;
   const state=stripeRefundState(refund.status);
-  if(!intent||!state)return;
-  const p=(await db.query<{id:string;org_id:string;provider_ref:string;currency:string;amount_cents:number;order_id:string|null}>(`
-    select p.id,c.org_id,p.provider_ref,p.currency,p.amount_cents,q.order_id
+  if(!intent||!state)return {mismatch:false as const};
+  const p=(await db.query<{id:string;org_id:string;provider_ref:string;currency:string;amount_cents:number;order_id:string|null;merchant_instance_id:string|null}>(`
+    select p.id,c.org_id,p.provider_ref,p.currency,p.amount_cents,q.order_id,p.merchant_instance_id
     from payments p join charge_items c on c.id=p.charge_item_id
     left join inspection_quotes q on q.id=c.inspection_quote_id
     where p.provider='stripe' and p.provider_data->>'payment_intent'=$1`,[intent])).rows[0];
-  if(!p)return;
+  if(!p)return {mismatch:false as const};
+  if(merchantInstanceId && p.merchant_instance_id && p.merchant_instance_id!==merchantInstanceId) {
+    return {mismatch:true as const,paymentId:p.id,expectedMerchantId:p.merchant_instance_id};
+  }
   const mode=stripeCheckoutMode(p.provider_ref);
   guard(mode&&(mode==="live")===live&&refund.currency===p.currency.toLowerCase()&&
     Number.isSafeInteger(refund.amount)&&refund.amount>0&&refund.amount<=p.amount_cents,
@@ -508,30 +632,47 @@ async function reconcileStripeRefund(db:DB,refund:Stripe.Refund,live:boolean) {
       "REFUND_MISMATCH","The refund does not match the approved refund record.",409);
     // Pending snapshots can arrive after a terminal result. A returned refund is terminal for this provider reference.
     if(current.state==="failed"||current.state==="succeeded"&&state==="approved"||
-      current.state===state&&current.provider_ref)return;
-    await db.query("update refunds set provider_ref=$2,state=$3,revision=revision+1 where id=$1",[current.id,refund.id,state]);
+      current.state===state&&current.provider_ref)return {mismatch:false as const};
+    await db.query("update refunds set provider_ref=$2,state=$3,merchant_instance_id=coalesce(merchant_instance_id,$4),revision=revision+1 where id=$1",
+      [current.id,refund.id,state,p.merchant_instance_id??merchantInstanceId??null]);
     await recordRefundOutcome(db,current.id,p.id,state);
-    return;
+    return {mismatch:false as const};
   }
-  const added=(await db.query<{id:string}>(`insert into refunds(id,payment_id,source,amount_cents,reason,state,provider_ref)
-    values($1,$2,'provider_dashboard',$3,'Stripe dashboard',$4,$5) on conflict do nothing returning id`,
-  [uuid(),p.id,refund.amount,state,refund.id])).rows[0];
-  if(!added)return;
+  const added=(await db.query<{id:string}>(`insert into refunds(id,payment_id,merchant_instance_id,source,amount_cents,reason,state,provider_ref)
+    values($1,$2,$3,'provider_dashboard',$4,'Stripe dashboard',$5,$6) on conflict do nothing returning id`,
+  [uuid(),p.id,p.merchant_instance_id??merchantInstanceId??null,refund.amount,state,refund.id])).rows[0];
+  if(!added)return {mismatch:false as const};
   await db.query(`insert into tickets(id,public_no,org_id,order_id,category,subject,details)
     values($1,$2,$3,$4,'payment_refund','Reconcile Stripe dashboard refund',$5)`,
   [uuid(),code("PAY-"),p.org_id,p.order_id,{payment_id:p.id,refund_id:added.id,provider_ref:refund.id,
-    amount_cents:refund.amount,source:"provider_dashboard"}]);
+    merchant_instance_id:p.merchant_instance_id??merchantInstanceId??null,amount_cents:refund.amount,source:"provider_dashboard"}]);
   await recordRefundOutcome(db,added.id,p.id,state);
+  return {mismatch:false as const};
 }
 
-export async function stripeEvent(db:DB,e:Stripe.Event) {
-  const inserted=await db.query(`insert into payment_events(id,provider,event_id,type,payload) values($1,'stripe',$2,$3,$4)
-    on conflict(provider,event_id) do nothing`,[uuid(),e.id,e.type,e]);
+export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStripeWebhookContext>) {
+  const rawEncrypted=encryptSecret(ctx?.raw??JSON.stringify(e));
+  const envLabel=ctx?.environment??(e.livemode?"live":"sandbox");
+  const inserted=await db.query(
+    `insert into payment_events(id,provider,event_id,type,payload,merchant_instance_id,environment,external_account_id,encrypted_raw_payload,raw_payload_expires_at,matched_via_grace_secret)
+     values($1,'stripe',$2,$3,$4,$5,$6,$7,$8,now()+interval '30 days',$9)
+     on conflict(provider,event_id) do nothing`,
+    [uuid(),e.id,e.type,e,ctx?.merchantInstanceId??null,envLabel,ctx?.externalAccountId??e.account??null,rawEncrypted,Boolean(ctx?.matchedViaGraceSecret)],
+  );
   if(!inserted.rowCount) {
-    const rejected=await db.query(`select 1 from audit_events where action='payment_amount_mismatch'
+    const rejectedAmount=await db.query(`select 1 from audit_events where action='payment_amount_mismatch'
       and entity_type='payments' and after->>'event_id'=$1 limit 1`,[e.id]);
-    if(rejected.rowCount) return rejectedPaymentAmount();
+    if(rejectedAmount.rowCount) return rejectedPaymentAmount();
+    const rejectedMerchant=await db.query(`select 1 from audit_events where action='webhook_merchant_mismatch'
+      and entity_type='payments' and after->>'event_id'=$1 limit 1`,[e.id]);
+    if(rejectedMerchant.rowCount) return rejectedMerchantMismatch();
     return {received:true};
+  }
+  if(ctx?.merchantInstanceId) {
+    await db.query(`update merchant_instances set webhook_verified_at=coalesce(webhook_verified_at,now()) where id=$1`,[ctx.merchantInstanceId]);
+    if(ctx.matchedViaGraceSecret) {
+      await audit(db,null,"webhook_verified_via_grace_secret","merchant_instances",ctx.merchantInstanceId,{event_id:e.id,type:e.type});
+    }
   }
   if(["checkout.session.completed","checkout.session.async_payment_succeeded",
     "checkout.session.async_payment_failed","checkout.session.expired"].includes(e.type)) {
@@ -539,6 +680,14 @@ export async function stripeEvent(db:DB,e:Stripe.Event) {
     const pid=s.metadata?.payment_id;
     if(pid && /^[0-9a-f-]{36}$/i.test(pid)) {
       const p=await one(db,`select p.*,c.org_id,c.inspection_quote_id from payments p join charge_items c on c.id=p.charge_item_id where p.id=$1`,[pid]);
+      if((ctx?.merchantInstanceId && p.merchant_instance_id && p.merchant_instance_id!==ctx.merchantInstanceId) ||
+         (s.metadata?.merchant_instance_id && p.merchant_instance_id && s.metadata.merchant_instance_id!==p.merchant_instance_id)) {
+        await audit(db,null,"webhook_merchant_mismatch","payments",pid,{
+          event_id:e.id,expected_merchant_id:p.merchant_instance_id,received_merchant_id:ctx?.merchantInstanceId??s.metadata?.merchant_instance_id??null,
+        });
+        await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
+        return rejectedMerchantMismatch();
+      }
       const mode=stripeCheckoutMode(s.id);
       guard(p.provider==="stripe"&&mode&&(mode==="live")===e.livemode&&
         (!p.provider_data?.checkout_mode||p.provider_data.checkout_mode===mode),
@@ -567,22 +716,29 @@ export async function stripeEvent(db:DB,e:Stripe.Event) {
     }
   } else if(e.type==="charge.dispute.created" || e.type==="charge.dispute.closed" || e.type==="charge.dispute.updated") {
     const dispute=e.data.object;
-    const p=(await db.query<{id:string;charge_item_id:string;org_id:string;inspection_quote_id:string|null;dispatch_quote_id:string|null}>(
-      `select p.id,p.charge_item_id,c.org_id,c.inspection_quote_id,c.dispatch_quote_id
+    const p=(await db.query<{id:string;charge_item_id:string;org_id:string;inspection_quote_id:string|null;dispatch_quote_id:string|null;merchant_instance_id:string|null}>(
+      `select p.id,p.charge_item_id,c.org_id,c.inspection_quote_id,c.dispatch_quote_id,p.merchant_instance_id
        from payments p join charge_items c on c.id=p.charge_item_id
        where p.provider='stripe' and p.provider_data->>'payment_intent'=$1`,
       [typeof dispute.payment_intent==="string"?dispute.payment_intent:dispute.payment_intent?.id]
     )).rows[0];
     if(p) {
+      if(ctx?.merchantInstanceId && p.merchant_instance_id && p.merchant_instance_id!==ctx.merchantInstanceId) {
+        await audit(db,null,"webhook_merchant_mismatch","payments",p.id,{
+          event_id:e.id,dispute_id:dispute.id,expected_merchant_id:p.merchant_instance_id,received_merchant_id:ctx.merchantInstanceId,
+        });
+        await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
+        return rejectedMerchantMismatch();
+      }
       await lock(db,"org:"+p.org_id);
       const transition=await acceptDisputeEvent(db,e,dispute,p.id);
       if(!transition.accepted) {
         await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
         return {received:true};
       }
-      await db.query(`insert into payment_disputes(provider_id,payment_id,state,evidence_due_at,updated_at) values($1,$2,$3,$4,now())
-        on conflict(provider_id) do update set state=excluded.state,evidence_due_at=excluded.evidence_due_at,updated_at=now()`,
-        [dispute.id,p.id,dispute.status,dispute.evidence_details?.due_by?new Date(dispute.evidence_details.due_by*1000):null]);
+      await db.query(`insert into payment_disputes(provider_id,payment_id,merchant_instance_id,state,evidence_due_at,updated_at) values($1,$2,$3,$4,$5,now())
+        on conflict(provider_id) do update set state=excluded.state,merchant_instance_id=coalesce(payment_disputes.merchant_instance_id,excluded.merchant_instance_id),evidence_due_at=excluded.evidence_due_at,updated_at=now()`,
+        [dispute.id,p.id,p.merchant_instance_id??ctx?.merchantInstanceId??null,dispute.status,dispute.evidence_details?.due_by?new Date(dispute.evidence_details.due_by*1000):null]);
       if(transition.freeze) {
         const linkedOrders=(await db.query<{order_id:string}>(
           `select order_id from inspection_quotes where id=$1
@@ -624,14 +780,21 @@ export async function stripeEvent(db:DB,e:Stripe.Event) {
               code("DSP-"),
               p.org_id,
               linkedOrders[0]??null,
-              {dispute_id:dispute.id,payment_id:p.id,charge_item_id:p.charge_item_id,linked_order_ids:linkedOrders,priority:"urgent"},
+              {dispute_id:dispute.id,payment_id:p.id,charge_item_id:p.charge_item_id,merchant_instance_id:p.merchant_instance_id??ctx?.merchantInstanceId??null,linked_order_ids:linkedOrders,priority:"urgent"},
             ]
           );
         }
       }
     }
   } else if(e.type==="refund.created"||e.type==="refund.updated"||e.type==="refund.failed") {
-    await reconcileStripeRefund(db,e.data.object,e.livemode);
+    const refRes=await reconcileStripeRefund(db,e.data.object,e.livemode,ctx?.merchantInstanceId);
+    if(refRes.mismatch) {
+      await audit(db,null,"webhook_merchant_mismatch","payments",refRes.paymentId,{
+        event_id:e.id,expected_merchant_id:refRes.expectedMerchantId,received_merchant_id:ctx?.merchantInstanceId??null,
+      });
+      await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
+      return rejectedMerchantMismatch();
+    }
   }
   await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
   return {received:true};
@@ -704,12 +867,12 @@ export async function refundRequest(db:DB,actor:Actor,pid:string,cents:number,re
   role(actor,"support","super_admin");
   const first=await one(db,`select c.org_id from payments p join charge_items c on c.id=p.charge_item_id where p.id=$1`,[pid]);
   await lock(db,"org:"+first.org_id);
-  const p=await one(db,`select p.id,p.provider,p.state,c.inspection_quote_id,(${paymentGrossCents})-(${committedRefunds}) refundable_cents
+  const p=await one(db,`select p.id,p.provider,p.merchant_instance_id,p.state,c.inspection_quote_id,(${paymentGrossCents})-(${committedRefunds}) refundable_cents
     from payments p join charge_items c on c.id=p.charge_item_id where p.id=$1 for update of p`,[pid]);
   if(orderId) await one(db,`select id from inspection_quotes where id=$1 and order_id=$2`,[p.inspection_quote_id,orderId]);
   guard(refundableStates.includes(p.state) && cents>0 && cents<=p.refundable_cents,"REFUND_NOT_ALLOWED","Refund exceeds the available paid balance.");
-  const r=await one(db,`insert into refunds(id,payment_id,source,channel,amount_cents,reason,requested_by) values($1,$2,'platform',$3,$4,$5,$6)
-    returning id as refund_id,state`,[uuid(),pid,p.provider,cents,reason,actor.id]);
+  const r=await one(db,`insert into refunds(id,payment_id,merchant_instance_id,source,channel,amount_cents,reason,requested_by) values($1,$2,$3,'platform',$4,$5,$6,$7)
+    returning id as refund_id,state`,[uuid(),pid,p.merchant_instance_id??null,p.provider,cents,reason,actor.id]);
   await audit(db,actor,"request_refund","refunds",r.refund_id);
   return r;
 }
@@ -785,29 +948,57 @@ export async function executeRefund(db:DB,id:string) {
     await db.query("update refunds set notes=coalesce(notes,'Approved for manual finance execution') where id=$1",[id]);
     return;
   }
-  const r=await one(db,`select r.*,p.provider_data,p.currency,p.provider_ref payment_reference
-    from refunds r join payments p on p.id=r.payment_id where r.id=$1 for update of r`,[id]);
-  if(r.state!=="approved" || r.provider_ref) return;
+  const r=await one(db,`select r.*,p.provider_data,p.currency,p.provider_ref payment_reference,p.merchant_instance_id payment_merchant_instance_id,c.org_id,q.order_id
+    from refunds r join payments p on p.id=r.payment_id join charge_items c on c.id=p.charge_item_id left join inspection_quotes q on q.id=c.inspection_quote_id where r.id=$1 for update of r`,[id]);
+  if(r.state!=="approved" || r.provider_ref || r.manual_followup_required) return;
+  const boundMerchantId=r.merchant_instance_id??r.payment_merchant_instance_id??null;
   if(isDemo() && r.provider_data.demo) {
-    await db.query("update refunds set state='succeeded',provider_ref=$2,revision=revision+1 where id=$1",[id,"demo_refund_"+id]);
+    await db.query("update refunds set state='succeeded',provider_ref=$2,merchant_instance_id=coalesce(merchant_instance_id,$3),revision=revision+1 where id=$1",[id,"demo_refund_"+id,boundMerchantId]);
     await recordRefundOutcome(db,id,r.payment_id,"succeeded");
-    await audit(db,null,"refund_executed","refunds",id,{payment_id:r.payment_id,amount_cents:r.amount_cents,provider_ref:"demo_refund_"+id});
+    await audit(db,null,"refund_executed","refunds",id,{payment_id:r.payment_id,amount_cents:r.amount_cents,provider_ref:"demo_refund_"+id,merchant_instance_id:boundMerchantId});
     return;
   }
   const mode=stripeCheckoutMode(r.payment_reference);
   guard(mode&&!isDemo(),"PAYMENT_MODE_MISMATCH","The original Stripe payment environment could not be verified.",503);
-  const {key}=await stripeSettlementCredentials(db,mode);
-  guard(key,"STRIPE_UNAVAILABLE","Credentials for the original Stripe payment environment are unavailable.",503);
+  const creds=await resolveMerchantStripeCredentials(db,{merchantInstanceId:boundMerchantId,mode,forNewCheckout:false});
+  if(boundMerchantId && (!creds.available || !creds.key)) {
+    const reasonText=creds.reason??"ORIGINAL_MERCHANT_UNAVAILABLE";
+    await db.query(
+      `update refunds
+       set merchant_instance_id=coalesce(merchant_instance_id,$2),
+           manual_followup_required=true,
+           manual_followup_reason=$3,
+           revision=revision+1
+       where id=$1`,
+      [id,boundMerchantId,reasonText],
+    );
+    await db.query(
+      `insert into tickets(id,public_no,org_id,order_id,category,subject,details)
+       select $1,$2,$3,$4,'payment_refund','Manual refund follow-up: original merchant unavailable',$5
+       where not exists(select 1 from tickets where org_id=$3 and category='payment_refund' and state not in ('resolved','closed') and details->>'refund_id'=$6)`,
+      [
+        uuid(),
+        code("PAY-"),
+        r.org_id,
+        r.order_id??null,
+        {refund_id:id,payment_id:r.payment_id,merchant_instance_id:boundMerchantId,reason:reasonText,priority:"urgent"},
+        id,
+      ],
+    );
+    await audit(db,null,"refund_manual_followup_required","refunds",id,{payment_id:r.payment_id,merchant_instance_id:boundMerchantId,reason:reasonText});
+    return;
+  }
+  guard(creds.available&&creds.key,"STRIPE_UNAVAILABLE","Credentials for the original Stripe payment environment are unavailable.",503);
   const intent=r.provider_data?.payment_intent;
   guard(typeof intent==="string"&&intent.startsWith("pi_"),"PAYMENT_REFERENCE_MISSING","The original Stripe payment reference is unavailable.",409);
-  const result=await new Stripe(key,{timeout:10000,maxNetworkRetries:1}).refunds.create({payment_intent:intent,amount:r.amount_cents,metadata:{refund_id:id}},{idempotencyKey:id});
+  const result=await createStripeClient(creds.key,{timeout:10000,maxNetworkRetries:1}).refunds.create({payment_intent:intent,amount:r.amount_cents,metadata:{refund_id:id,...(boundMerchantId?{merchant_instance_id:String(boundMerchantId)}:{})}},{idempotencyKey:id});
   const nextState=stripeRefundState(result.status);
   guard(result.id&&nextState&&result.amount===r.amount_cents&&result.currency===r.currency.toLowerCase()&&
     (typeof result.payment_intent==="string"?result.payment_intent:result.payment_intent?.id)===intent,
     "REFUND_MISMATCH","The provider response does not match the approved refund.",409);
-  await db.query("update refunds set provider_ref=$2,state=$3,revision=revision+1 where id=$1",[id,result.id,nextState]);
+  await db.query("update refunds set provider_ref=$2,state=$3,merchant_instance_id=coalesce(merchant_instance_id,$4),revision=revision+1 where id=$1",[id,result.id,nextState,boundMerchantId]);
   await recordRefundOutcome(db,id,r.payment_id,nextState);
   if(nextState==="succeeded") {
-    await audit(db,null,"refund_executed","refunds",id,{payment_id:r.payment_id,amount_cents:r.amount_cents,provider_ref:result.id});
+    await audit(db,null,"refund_executed","refunds",id,{payment_id:r.payment_id,amount_cents:r.amount_cents,provider_ref:result.id,merchant_instance_id:boundMerchantId});
   }
 }

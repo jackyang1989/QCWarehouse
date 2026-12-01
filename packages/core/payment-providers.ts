@@ -11,6 +11,7 @@ import {
   type ProviderRow,
 } from "./integrations-admin";
 import { applyPayment, recordRefundOutcome } from "./payments";
+import { createStripeClient, resolveMerchantStripeCredentials, resolvePrimaryActiveMerchant } from "./payment-merchants";
 import type { DB } from "../db";
 
 export interface CustomerPaymentChannelDTO {
@@ -39,11 +40,16 @@ export async function listCustomerPaymentChannels(db: DB): Promise<CustomerPayme
   ).rows;
 
   const stripeCfg = await stripeSettingsFromDb(db);
+  const vaultedPrimary = await resolveMerchantStripeCredentials(db, { forNewCheckout: true });
   const out: CustomerPaymentChannelDTO[] = [];
 
   for (const p of providers) {
     if (p.provider_key === "stripe") {
-      const available=p.enabled&&(isDemo()||stripeCheckoutReady(stripeCfg));
+      const vaultReady =
+        vaultedPrimary.source === "merchant_vault" &&
+        vaultedPrimary.available &&
+        (vaultedPrimary.mode !== "live" || stripeCfg.liveEnabled);
+      const available = p.enabled && (isDemo() || stripeCheckoutReady(stripeCfg) || vaultReady);
       out.push({
         provider_key: "stripe",
         label: "Card / Apple Pay / Google Pay (Stripe)",
@@ -298,16 +304,19 @@ export async function requestPaypalManualInvoice(
       ).rows[0]?.original_email ?? null;
   }
 
+  const primaryPpMerchant = await resolvePrimaryActiveMerchant(db, "paypal_manual", provider.environment);
   const paymentId = uuid();
   await db.query(
     `insert into payments (
-       id, charge_item_id, provider, channel, environment, amount_cents, expected_amount_cents,
-       currency, state, manual_state, payer_email, idempotency_key, provider_data
-     ) values ($1,$2,'paypal_manual','paypal_manual_invoice',$3,$4,$4,$5,'requires_payment','requested',$6,$7,$8::jsonb)`,
+       id, charge_item_id, provider, channel, environment, merchant_instance_id, legal_entity_id,
+       amount_cents, expected_amount_cents, currency, state, manual_state, payer_email, idempotency_key, provider_data
+     ) values ($1,$2,'paypal_manual','paypal_manual_invoice',$3,$4,$5,$6,$6,$7,'requires_payment','requested',$8,$9,$10::jsonb)`,
     [
       paymentId,
       chargeItemId,
       provider.environment,
+      primaryPpMerchant?.id ?? null,
+      primaryPpMerchant?.legal_entity_id ?? null,
       charge.amount_cents,
       charge.currency,
       resolvedEmail,
@@ -943,14 +952,21 @@ export async function executeManualRefund(
     provider: string;
     payment_amount_cents: number;
     environment: EnvMode;
+    manual_followup_required: boolean;
   }>(
     db,
-    `select r.id, r.payment_id, r.amount_cents, r.state, r.revision, p.provider, p.amount_cents payment_amount_cents, p.environment
+    `select r.id, r.payment_id, r.amount_cents, r.state, r.revision, p.provider, p.amount_cents payment_amount_cents, p.environment,
+            r.manual_followup_required
      from refunds r join payments p on p.id = r.payment_id
      where r.id = $1 for update of r, p`,
     [refundId],
   );
-  guard(row.provider !== "stripe", "USE_STRIPE_REFUND", "Stripe refunds execute automatically through Stripe API.", 400);
+  guard(
+    row.provider !== "stripe" || row.manual_followup_required === true,
+    "USE_STRIPE_REFUND",
+    "Stripe refunds execute automatically through Stripe API unless original merchant manual follow-up is required.",
+    400,
+  );
   guard(row.state === "approved", "REFUND_NOT_APPROVED", "Only Finance-approved refunds can be marked manually executed.", 409);
 
   if (input.evidence_media_id) {
@@ -964,6 +980,7 @@ export async function executeManualRefund(
          channel = $2,
          provider_ref = $3,
          manual_refund_ref = $3,
+         manual_followup_required = false,
          evidence_media_id = coalesce($4, evidence_media_id),
          executed_by = $5,
          executed_at = now(),
@@ -982,6 +999,7 @@ export async function executeManualRefund(
     channel: row.provider,
     manual_refund_ref: ref,
     amount_cents: row.amount_cents,
+    manual_followup_cleared: row.manual_followup_required,
   });
   await recordIntegrationEvent(db, {
     provider_key: row.provider === "paypal_manual" ? "paypal_manual" : "stripe",
@@ -1000,57 +1018,93 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
   await requireStaffMfa(db, actor, sessionHash, 15);
   const settings = await stripeSettingsFromDb(db);
   const pending = (await db.query<{
-    id:string; provider_ref:string; amount_cents:number; currency:string; charge_item_id:string; org_id:string;
+    id:string; provider_ref:string; amount_cents:number; currency:string; charge_item_id:string; org_id:string; merchant_instance_id:string|null;
   }>(`
-    select p.id,p.provider_ref,p.amount_cents,p.currency,p.charge_item_id,c.org_id
+    select p.id,p.provider_ref,p.amount_cents,p.currency,p.charge_item_id,c.org_id,p.merchant_instance_id
     from payments p join charge_items c on c.id=p.charge_item_id
     where p.provider='stripe' and p.state in ('requires_payment','processing') and p.provider_ref ~ '^cs_(test|live)_'
-    order by p.updated_at desc limit 25
+    order by p.updated_at desc limit 50
   `)).rows;
-  const events=new Map<string,Stripe.Event>();
+  const eventsByRow=new Map<string,Stripe.Event>();
   const errors:string[]=[];
   let configured=false;
   let reconciled=0;
+  let instancesChecked=0;
 
-  for(const mode of isDemo()?[]:["test","live"] as const) {
-    const {key}=await stripeSettlementCredentials(db,mode);
-    if(!key) {
-      if(pending.some(row=>stripeCheckoutMode(row.provider_ref)===mode))
-        errors.push(`Credentials for pending ${mode} payments are unavailable.`);
-      continue;
+  if (!isDemo()) {
+    const groups=new Map<string,{merchantInstanceId:string|null;mode:"test"|"live";rows:typeof pending}>();
+    for(const row of pending) {
+      const m=stripeCheckoutMode(row.provider_ref);
+      if(!m) continue;
+      const gk=`${row.merchant_instance_id??"legacy"}:${m}`;
+      const existing=groups.get(gk)??{merchantInstanceId:row.merchant_instance_id,mode:m,rows:[]};
+      existing.rows.push(row);
+      groups.set(gk,existing);
     }
-    configured=true;
-    const references=new Set(pending.filter(row=>stripeCheckoutMode(row.provider_ref)===mode).map(row=>row.provider_ref));
-    if(!references.size)continue;
-    const client=new Stripe(key,{timeout:10000,maxNetworkRetries:1});
-    let cursor:string|undefined;
-    try {
-      for(let page=0;page<3;page++) {
-        const result:Stripe.ApiList<Stripe.Event>=await client.events.list({
-          types:["checkout.session.completed","checkout.session.async_payment_succeeded"],
-          limit:100,starting_after:cursor,
-        });
-        for(const event of result.data) {
-          const session=event.data.object as Stripe.Checkout.Session;
-          if((event.type==="checkout.session.completed"||event.type==="checkout.session.async_payment_succeeded")&&
-            event.livemode===(mode==="live")&&session.livemode===event.livemode&&
-            session.payment_status==="paid"&&references.has(session.id)&&Number.isSafeInteger(event.created)&&event.created>0) {
-            const previous=events.get(session.id);
-            if(!previous||event.created<previous.created)events.set(session.id,event);
-          }
-        }
-        cursor=result.data.at(-1)?.id;
-        if(!cursor||!result.has_more)break;
+
+    if (groups.size === 0) {
+      for (const mode of ["test", "live"] as const) {
+        const legacy = await stripeSettlementCredentials(db, mode);
+        if (legacy.key) configured = true;
       }
-    } catch(error) {
-      errors.push(`Could not read Stripe ${mode} payment events: ${error instanceof Error?error.message.slice(0,120):"lookup error"}`);
+      const primaryAny = await resolveMerchantStripeCredentials(db, { forNewCheckout: true });
+      if (primaryAny.available && primaryAny.key) configured = true;
+    }
+
+    for (const grp of groups.values()) {
+      const creds = await resolveMerchantStripeCredentials(db, {
+        merchantInstanceId: grp.merchantInstanceId,
+        mode: grp.mode,
+        forNewCheckout: false,
+      });
+      if (!creds.available || !creds.key) {
+        errors.push(`Credentials unavailable for ${grp.merchantInstanceId ?? grp.mode} (${creds.reason ?? "unconfigured"}).`);
+        continue;
+      }
+      configured = true;
+      instancesChecked++;
+      const references = new Set(grp.rows.map((r) => r.provider_ref));
+      const client = createStripeClient(creds.key, { timeout: 10000, maxNetworkRetries: 1 });
+      let cursor: string | undefined;
+      try {
+        for (let page = 0; page < 3; page++) {
+          const result: Stripe.ApiList<Stripe.Event> = await client.events.list({
+            types: ["checkout.session.completed", "checkout.session.async_payment_succeeded"],
+            limit: 100,
+            starting_after: cursor,
+          });
+          for (const evt of result.data) {
+            if (creds.externalAccountId && evt.account && evt.account !== creds.externalAccountId) continue;
+            const session = evt.data.object as Stripe.Checkout.Session;
+            if (
+              (evt.type === "checkout.session.completed" || evt.type === "checkout.session.async_payment_succeeded") &&
+              evt.livemode === (grp.mode === "live") &&
+              session.livemode === evt.livemode &&
+              session.payment_status === "paid" &&
+              references.has(session.id) &&
+              Number.isSafeInteger(evt.created) &&
+              evt.created > 0
+            ) {
+              const matchedRow = grp.rows.find((r) => r.provider_ref === session.id);
+              if (matchedRow) {
+                const previous = eventsByRow.get(matchedRow.id);
+                if (!previous || evt.created < previous.created) eventsByRow.set(matchedRow.id, evt);
+              }
+            }
+          }
+          cursor = result.data.at(-1)?.id;
+          if (!cursor || !result.has_more) break;
+        }
+      } catch (error) {
+        errors.push(`Could not read Stripe ${creds.instanceCode ?? grp.merchantInstanceId ?? grp.mode} events: ${error instanceof Error ? error.message.slice(0, 120) : "lookup error"}`);
+      }
     }
   }
 
   for(const row of pending.sort((a,b)=>a.org_id.localeCompare(b.org_id)||a.id.localeCompare(b.id))) {
-    const event=events.get(row.provider_ref);
-    if(!event)continue; // No verified completion time. Leave the signed webhook able to settle the payment.
-    const session=event.data.object as Stripe.Checkout.Session;
+    const evt=eventsByRow.get(row.id);
+    if(!evt)continue; // No verified completion time. Leave the signed webhook able to settle the payment.
+    const session=evt.data.object as Stripe.Checkout.Session;
     if(session.amount_total!==row.amount_cents||session.currency?.toLowerCase()!==row.currency.toLowerCase()||
       session.metadata?.payment_id!==row.id||session.metadata?.charge_item_id!==row.charge_item_id||session.metadata?.org_id!==row.org_id) {
       errors.push(`${row.id}: Stripe payment event does not match the charge`);
@@ -1058,8 +1112,8 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
     }
     await applyPayment(db,row.id,session.id,{
       payment_intent:typeof session.payment_intent==="string"?session.payment_intent:null,
-      reconciled:true,stripe_event_id:event.id,
-    },event.created);
+      reconciled:true,stripe_event_id:evt.id,
+    },evt.created);
     reconciled++;
   }
   if(!configured)errors.push("Stripe credentials are unavailable for reconciliation.");
@@ -1069,13 +1123,14 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
     environment: settings.environment,
     event_kind: "payment_sync",
     status: errors.length > 0 ? "warn" : "ok",
-    summary: `Stripe active reconcile (${settings.environment}): checked ${pending.length}, reconciled ${reconciled}, errors ${errors.length}.`,
+    summary: `Stripe active reconcile (${settings.environment}): checked ${pending.length} across ${instancesChecked} merchant scope(s), reconciled ${reconciled}, errors ${errors.length}.`,
     actor_id: actor.id,
   });
 
   await audit(db, actor, "stripe_active_reconcile", "integration_providers", null, {
     environment: settings.environment,
     checked: pending.length,
+    instances_checked: instancesChecked,
     reconciled,
     error_count: errors.length,
   });

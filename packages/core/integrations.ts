@@ -1,4 +1,5 @@
 import { isDemo } from "./common";
+import { decryptSecret } from "./crypto";
 import { resendSettings } from "./resend-settings";
 import type { DB } from "../db";
 
@@ -76,15 +77,47 @@ export async function stripeSettingsFromDb(db: Pick<import("../db").DB, "query">
   const vaultRowCount = (
     await db.query("select 1 from integration_secrets where provider_key='stripe' and environment=$1 limit 1", [targetEnv])
   ).rowCount;
+
+  const { resolveProviderSecret } = await import("./integrations-admin");
+  let dbKey = await resolveProviderSecret(db, "stripe", targetEnv, "secret_key");
+  let dbWebhook = await resolveProviderSecret(db, "stripe", targetEnv, "webhook_secret");
+  let usedVaultKey = false;
+  let usedVaultWebhook = false;
+
+  if (!dbKey || !dbWebhook) {
+    const primarySecrets = (
+      await db.query<{ secret_name: string; ciphertext: Buffer }>(
+        `select s.secret_name, s.ciphertext
+         from merchant_instances m
+         join merchant_instance_secrets s on s.merchant_instance_id = m.id
+         where m.provider = 'stripe'
+           and m.environment = $1
+           and m.status = 'accepting_new'
+           and m.is_primary_for_new_orders = true
+           and s.status = 'active'
+           and s.secret_name in ('secret_key', 'webhook_secret')
+         order by s.key_version desc`,
+        [targetEnv],
+      )
+    ).rows;
+    const skRow = primarySecrets.find((r) => r.secret_name === "secret_key");
+    const whRow = primarySecrets.find((r) => r.secret_name === "webhook_secret");
+    if (!dbKey && skRow) {
+      dbKey = decryptSecret(skRow.ciphertext);
+      usedVaultKey = true;
+    }
+    if (!dbWebhook && whRow) {
+      dbWebhook = decryptSecret(whRow.ciphertext);
+      usedVaultWebhook = true;
+    }
+  }
+  const merchantVaultUsed = Boolean(usedVaultKey || usedVaultWebhook);
   const dbGoverned =
     Boolean(providerRow.updated_by) ||
     providerRow.enabled === false ||
     targetEnv === "live" ||
-    Boolean(vaultRowCount);
-
-  const { resolveProviderSecret } = await import("./integrations-admin");
-  const dbKey = await resolveProviderSecret(db, "stripe", targetEnv, "secret_key");
-  const dbWebhook = await resolveProviderSecret(db, "stripe", targetEnv, "webhook_secret");
+    Boolean(vaultRowCount) ||
+    merchantVaultUsed;
 
   const key = dbGoverned ? (dbKey ?? undefined) : (dbKey ?? env.key);
   const webhook = dbGoverned ? (dbWebhook ?? undefined) : (dbWebhook ?? env.webhook);

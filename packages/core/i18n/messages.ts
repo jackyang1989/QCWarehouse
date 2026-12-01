@@ -191,6 +191,11 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.MIXED_UNIT_CONFLICT", "Conflicting cm and inch units detected; select a unified unit and verify rows.", "检测到 cm 与 inch 混合单位，请统一规格单位并核对行数据。"),
   entry("error.HISTORY_REUSE_REQUIRES_CONFIRMED_SPEC", "Only confirmed or superseded spec versions can be reused.", "仅可复用已确认或已替代的历史正式规格版本。"),
   entry("error.SPEC_REVISE_REQUIRES_CONFIRMED", "Only confirmed or superseded spec versions can be revised into a new version.", "仅可基于已确认或已替代的正式规格版本发起新修订。"),
+  entry("error.MERCHANT_INSTANCE_MISMATCH", "Webhook or transaction belongs to a different merchant account instance.", "回调或交易归属于不同的商户账号实例，已拒绝跨商户混用。"),
+  entry("error.MERCHANT_ACCOUNT_MISMATCH", "Stripe external account ID does not match the configured merchant instance.", "Stripe 外部账号 ID 与已配置的商户实例不一致。"),
+  entry("error.ORIGINAL_MERCHANT_UNAVAILABLE", "The originating merchant account is unavailable or revoked; route to manual finance reconciliation.", "原收款商户实例已不可用或密钥已吊销，请转入财务人工核对与处理。"),
+  entry("error.MERCHANT_HAS_OPEN_OBLIGATIONS", "Merchant instance still has pending checkouts, open disputes, or unresolved refunds.", "该商户实例仍有未结账会话、处理中争议或待办退款，暂不可直接停用/退役。"),
+  entry("error.MERCHANT_NOT_ACCEPTING_NEW", "Target merchant instance cannot accept new checkouts in its current state.", "目标商户实例当前状态不允许承接新收款。"),
   entry("error.SERVER_ERROR", "The operation failed. Please retry or contact support.", "系统处理失败，请重试或联系技术支持。"),
 
   // Unified Notifications & Three-Portal Bell

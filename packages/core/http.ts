@@ -49,7 +49,8 @@ import { catalog, issueManualQuote, orderDetail, quoteOrder, requestManualQuote,
 import { advise, assign, attachPackageOpenPhotos, bindUnmatchedPackageOwner, checkIn, customerIntakeClaims, decideIntakeClaim, getIntakeContext, identifyItem, intakeItems, linkParcelToOrder, lookup, quarantineItem, quarantinePackage, reportPackageQuantityDiscrepancy, requestIntakeClaim, reviewLateComparisonParcel, savePhoto, unassignItem, waybill } from "./intake";
 import { amendReport, amendReportInput, approveReport, checkTaskCompleteness, createReportDispute, editReportRevision, findInspectionTaskByScan, readReport, recordResults, recordTaskShot, recordTaskStep, reportDesk, returnReport, revisionChanges, staffReport, startTask, submitReport, submitReportRevision, submitTask, taskDetail, translateReportCandidate } from "./inspection";
 import { acceptQuote, amendDispatchBatch, calculateShippingPreview, cancelDisposition, checkStorageReminders, closeCompletedOrder, confirmBatch, handover, instruct, packShipment, planBatch, publishShippingRate, quoteBatch, readDispatchBatch, receiveReturn, releaseReferenceSample, storageQuote } from "./dispatch";
-import { chargeReceipt, checkout, demoPay, orderPayment, orderRefundPayments, refundApprove, refundReject, refundRequest, resolvePaymentDispute, stripeEvent, verifyStripe } from "./payments";
+import { chargeReceipt, checkout, demoPay, orderPayment, orderRefundPayments, refundApprove, refundReject, refundRequest, resolvePaymentDispute, stripeEvent, verifyStripeWithContext } from "./payments";
+import { getMerchantInstanceImpact, listMerchantInstanceObligations, listPaymentMerchantInstances, purgeExpiredRawWebhookPayloads, reconcileByMerchant, reconcileByMerchantCsv, reconcileByMerchantFilterSchema, revokeMerchantInstanceSecret, revokeMerchantSecretSchema, saveMerchantInstanceSecret, saveMerchantSecretSchema, switchPrimaryMerchantInstance, switchPrimaryMerchantSchema, testMerchantInstanceConnection, transitionPaymentMerchantSchema, transitionPaymentMerchantStatus } from "./payment-merchants";
 import { adminCustomerDetail, adminCustomerFilters, adminCustomersList, adminDisposalDetail, adminDispositionsOverview, adminIncidentDetail, adminInspectionTaskDetail, adminInspectionsOverview, adminPaymentDetail, adminPaymentListFilters, adminPaymentsList, adminRefundDetail, adminRefundListFilters, adminRefundsList, adminStorageLocationDetail } from "./admin-reads";
 import { approveTrackingTranslation, correctCustomerParcelTracking, correctStaffTracking, customerParcelContext, providerCallback, refreshTracking, submitTrackingTranslation, tracking, trackingAdmin, trackingMonitor, updateTrackingAlert, verificationState, verifyTracking } from "./logistics";
 import { adminDesk, bills, customerActions, customerDesk, customerInventory, customerNotifications, customerParcelTab, dispatchQueueStates, items, listCustomerOrders, listCustomerParcels, markAllNotificationsRead, markNotificationRead, notificationCategory, orderLedger, orderLedgerCsv, readOrderByPublicNumber, readStaffObjectSummary, reconcileFinance, referenceSamples, searchStaffOrders, staffOrderDetail, staffOrderFilters, warehouseDesk, warehouseDispatchBatch, warehouseDispatchQueue, warehouseItem, warehousePackage } from "./reads";
@@ -602,9 +603,20 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return json({ok:true},200,[cookie("session","",0),cookie("qcw_onboarding","",0),cookie("qcw_provider","",0),cookie("qcw_browser","",0),csrfCookie("",0)]);
   }
   if(method==="POST" && path==="/webhooks/stripe") {
-    const event=await verifyStripe(await req.text(),req.headers.get("stripe-signature")??"");
-    const result=await transaction(db=>stripeEvent(db,event));
+    const raw=await req.text();
+    guard(raw.length<=500000,"BODY_TOO_LARGE","Webhook payload too large.",413);
+    const ctx=await verifyStripeWithContext(raw,req.headers.get("stripe-signature")??"");
+    const result=await transaction(db=>stripeEvent(db,ctx.event,ctx));
     // Rejected payment evidence must commit before returning its error response.
+    if("rejection" in result) throw result.rejection;
+    return json(result);
+  }
+  const stripeMerchantWebhook=path.match(/^\/webhooks\/stripe\/([a-z0-9_-]{2,60})$/i);
+  if(method==="POST" && stripeMerchantWebhook) {
+    const raw=await req.text();
+    guard(raw.length<=500000,"BODY_TOO_LARGE","Webhook payload too large.",413);
+    const ctx=await verifyStripeWithContext(raw,req.headers.get("stripe-signature")??"",stripeMerchantWebhook[1]);
+    const result=await transaction(db=>stripeEvent(db,ctx.event,ctx));
     if("rejection" in result) throw result.rejection;
     return json(result);
   }
@@ -1689,6 +1701,57 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const bytes=Buffer.from(await file.arrayBuffer());
     const mime=file.type || (file.name.toLowerCase().endsWith(".pdf") ? "application/pdf" : "image/png");
     return json(await transaction(db=>adminTestOcrExtract(db,a,hash(getCookie(req,"session")),{bytes,mime,provider_key:providerKey})));
+  }
+
+  // ---------- TASK-207A Multi-Merchant Stripe Instance Governance & Reconciliation Routes ----------
+  if(method==="GET" && path==="/staff/admin/payments/merchants") {
+    return json(await transaction(db=>listPaymentMerchantInstances(db,actorRequired(actor))));
+  }
+  const merchantImpact=path.match(/^\/staff\/admin\/payments\/merchants\/([a-f0-9-]{36})\/impact$/i);
+  if(method==="GET" && merchantImpact) {
+    return json(await transaction(db=>getMerchantInstanceImpact(db,actorRequired(actor),idSchema.parse(merchantImpact[1]))));
+  }
+  const merchantOblig=path.match(/^\/staff\/admin\/payments\/merchants\/([a-f0-9-]{36})\/obligations$/i);
+  if(method==="GET" && merchantOblig) {
+    const limit=url.searchParams.get("limit")?z.coerce.number().int().min(1).max(200).parse(url.searchParams.get("limit")):50;
+    return json(await transaction(db=>listMerchantInstanceObligations(db,actorRequired(actor),idSchema.parse(merchantOblig[1]),limit)));
+  }
+  const merchantSecretSave=path.match(/^\/staff\/admin\/payments\/merchants\/([a-f0-9-]{36})\/secrets$/i);
+  if(method==="POST" && merchantSecretSave) {
+    return extraWrite(req,path,actor,saveMerchantSecretSchema,(db,a,b)=>
+      saveMerchantInstanceSecret(db,a,hash(getCookie(req,"session")),idSchema.parse(merchantSecretSave[1]),b));
+  }
+  const merchantSecretRevoke=path.match(/^\/staff\/admin\/payments\/merchants\/([a-f0-9-]{36})\/secrets\/revoke$/i);
+  if(method==="POST" && merchantSecretRevoke) {
+    return extraWrite(req,path,actor,revokeMerchantSecretSchema,(db,a,b)=>
+      revokeMerchantInstanceSecret(db,a,hash(getCookie(req,"session")),idSchema.parse(merchantSecretRevoke[1]),b));
+  }
+  const merchantTest=path.match(/^\/staff\/admin\/payments\/merchants\/([a-f0-9-]{36})\/test$/i);
+  if(method==="POST" && merchantTest) {
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>
+      testMerchantInstanceConnection(db,a,hash(getCookie(req,"session")),idSchema.parse(merchantTest[1])));
+  }
+  const merchantSwitch=path.match(/^\/staff\/admin\/payments\/merchants\/([a-f0-9-]{36})\/switch-primary$/i);
+  if(method==="POST" && merchantSwitch) {
+    return extraWrite(req,path,actor,switchPrimaryMerchantSchema,(db,a,b)=>
+      switchPrimaryMerchantInstance(db,a,hash(getCookie(req,"session")),idSchema.parse(merchantSwitch[1]),b));
+  }
+  const merchantTransition=path.match(/^\/staff\/admin\/payments\/merchants\/([a-f0-9-]{36})\/transition$/i);
+  if(method==="POST" && merchantTransition) {
+    return extraWrite(req,path,actor,transitionPaymentMerchantSchema,(db,a,b)=>
+      transitionPaymentMerchantStatus(db,a,hash(getCookie(req,"session")),idSchema.parse(merchantTransition[1]),b));
+  }
+  if(method==="GET" && path==="/staff/admin/payments/reconciliation-by-merchant") {
+    const q=reconcileByMerchantFilterSchema.parse(Object.fromEntries([...url.searchParams].filter(([,v])=>v!=="")));
+    return json(await transaction(db=>reconcileByMerchant(db,actorRequired(actor),q)));
+  }
+  if(method==="GET" && path==="/staff/admin/payments/reconciliation-by-merchant.csv") {
+    const q=reconcileByMerchantFilterSchema.parse(Object.fromEntries([...url.searchParams].filter(([,v])=>v!=="")));
+    const csv=await transaction(db=>reconcileByMerchantCsv(db,actorRequired(actor),q));
+    return new Response(csv,{status:200,headers:{"content-type":"text/csv; charset=utf-8","content-disposition":'attachment; filename="qcwarehouse-merchant-reconciliation.csv"','cache-control':"no-store","x-content-type-options":"nosniff"}});
+  }
+  if(method==="POST" && path==="/staff/admin/payments/webhooks/purge-expired") {
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>purgeExpiredRawWebhookPayloads(db,a,hash(getCookie(req,"session"))));
   }
 
   // ---------- TASK-206 Structured Size Charts & Optional Purchase Materials ----------

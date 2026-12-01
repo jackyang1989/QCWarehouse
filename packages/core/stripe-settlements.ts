@@ -1,7 +1,8 @@
 import Stripe from "stripe";
 import { pool, transaction, type DB } from "../db";
 import { audit, guard, isDemo, lock, one } from "./common";
-import { stripeCheckoutMode, stripeSettlementCredentials } from "./integrations";
+import { stripeCheckoutMode } from "./integrations";
+import { createStripeClient, listActiveCheckoutModesWithCredentials, resolveMerchantStripeCredentials } from "./payment-merchants";
 import { verifiedStripeCharge } from "./payments";
 
 export const stripeSettlementJob="payment.stripe_settlement";
@@ -12,9 +13,9 @@ const chargeTransactionTypes=new Set(["charge","payment"]);
 
 export async function scheduleStripeSettlements() {
   if(isDemo())return false;
-  const modes=await Promise.all((["test","live"] as const).map(async mode=>
-    (await stripeSettlementCredentials(pool,mode)).key?mode:null));
-  const prefixes=modes.filter(Boolean).map(mode=>`cs_${mode}_`);
+  const activeCreds=await listActiveCheckoutModesWithCredentials(pool);
+  const prefixes=[...new Set(activeCreds.map(c=>`cs_${c.mode}_`))];
+  const merchantIds=activeCreds.map(c=>c.merchantInstanceId).filter((v):v is string=>Boolean(v));
   if(!prefixes.length)return false;
   return transaction(async db=>{
     await lock(db,stripeSettlementJob);
@@ -23,9 +24,10 @@ export async function scheduleStripeSettlements() {
       where p.provider='stripe' and p.state in ('succeeded','partially_refunded','refunded')
         and left(p.provider_ref,8)=any($2::text[]) and left(p.provider_data->>'payment_intent',3)='pi_'
         and coalesce(p.provider_data->>'demo','false')<>'true'
+        and (p.merchant_instance_id is null or p.merchant_instance_id=any($4::uuid[]))
         and not exists(select 1 from payment_settlements s where s.payment_id=p.id and s.settled_at is not null)
         and not exists(select 1 from outbox_events j where j.type=$1 and j.payload->>'payment_id'=p.id::text)
-      order by p.created_at,p.id limit $3`,[stripeSettlementJob,prefixes,scheduledBatch]);
+      order by p.created_at,p.id limit $3`,[stripeSettlementJob,prefixes,scheduledBatch,merchantIds]);
     return Boolean(queued.rowCount);
   });
 }
@@ -38,18 +40,21 @@ function nextPoll(jobCreated:Date,availableOn?:number) {
 
 export async function importStripeSettlement(db:DB,paymentId:string,jobCreated:Date) {
   const payment=await one<{id:string;charge_id:string;org_id:string;provider_ref:string|null;intent_id:string|null;
-    amount_cents:number;currency:string;is_demo:boolean}>(db,`select p.id,c.id charge_id,c.org_id,p.provider_ref,
+    amount_cents:number;currency:string;is_demo:boolean;merchant_instance_id:string|null;legal_entity_id:string|null}>(db,
+    `select p.id,c.id charge_id,c.org_id,p.provider_ref,
       p.provider_data->>'payment_intent' intent_id,p.amount_cents,p.currency,
-      coalesce(p.provider_data->>'demo','false')='true' is_demo
+      coalesce(p.provider_data->>'demo','false')='true' is_demo,
+      p.merchant_instance_id,p.legal_entity_id
     from payments p join charge_items c on c.id=p.charge_item_id
     where p.id=$1 and p.provider='stripe' and p.state in ('succeeded','partially_refunded','refunded')`,[paymentId]);
   const mode=stripeCheckoutMode(payment.provider_ref);
   const intentId=payment.intent_id;
   guard(!isDemo()&&!payment.is_demo&&mode&&intentId&&intentId.startsWith("pi_"),
     "STRIPE_SETTLEMENT_MODE","The original Stripe payment environment could not be verified.",409);
-  const {key}=await stripeSettlementCredentials(db,mode);
-  guard(key,"STRIPE_UNAVAILABLE","The Stripe key for the original environment is unavailable.",503);
-  const api=new Stripe(key,{timeout:10_000,maxNetworkRetries:1});
+  const creds=await resolveMerchantStripeCredentials(db,{merchantInstanceId:payment.merchant_instance_id,mode,forNewCheckout:false});
+  guard(creds.available&&creds.key,payment.merchant_instance_id?"ORIGINAL_MERCHANT_UNAVAILABLE":"STRIPE_UNAVAILABLE",
+    "The Stripe key for the original merchant instance or environment is unavailable.",503);
+  const api=createStripeClient(creds.key,{timeout:10_000,maxNetworkRetries:1});
   const intent=await api.paymentIntents.retrieve(intentId,{expand:["latest_charge.balance_transaction"]});
   const charge=verifiedStripeCharge(intent,{
     intentId,paymentId:payment.id,chargeId:payment.charge_id,
@@ -78,16 +83,18 @@ export async function importStripeSettlement(db:DB,paymentId:string,jobCreated:D
   guard(!prior||prior.provider_transaction_id===tx.id,
     "STRIPE_SETTLEMENT_CONFLICT","The payment already has a different balance transaction.",409);
   const settledAt=tx.status==="available"?new Date(tx.available_on*1000):null;
-  const stored=await db.query(`insert into payment_settlements(provider_transaction_id,payment_id,gross_minor,fee_minor,net_minor,currency,exchange_rate,settled_at)
-    values($1,$2,$3,$4,$5,$6,$7,$8)
-    on conflict(provider_transaction_id) do update set settled_at=coalesce(payment_settlements.settled_at,excluded.settled_at)
+  const stored=await db.query(`insert into payment_settlements(provider_transaction_id,payment_id,merchant_instance_id,legal_entity_id,gross_minor,fee_minor,net_minor,currency,exchange_rate,settled_at)
+    values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+    on conflict(provider_transaction_id) do update set settled_at=coalesce(payment_settlements.settled_at,excluded.settled_at),
+      merchant_instance_id=coalesce(payment_settlements.merchant_instance_id,excluded.merchant_instance_id),
+      legal_entity_id=coalesce(payment_settlements.legal_entity_id,excluded.legal_entity_id)
     where payment_settlements.payment_id=excluded.payment_id and payment_settlements.gross_minor=excluded.gross_minor
       and payment_settlements.fee_minor=excluded.fee_minor and payment_settlements.net_minor=excluded.net_minor
       and payment_settlements.currency=excluded.currency and payment_settlements.exchange_rate is not distinct from excluded.exchange_rate
-    returning settled_at`,[tx.id,payment.id,tx.amount,tx.fee,tx.net,currency,tx.exchange_rate??null,settledAt]);
+    returning settled_at`,[tx.id,payment.id,payment.merchant_instance_id,payment.legal_entity_id??creds.legalEntityId,tx.amount,tx.fee,tx.net,currency,tx.exchange_rate??null,settledAt]);
   guard(stored.rowCount,"STRIPE_SETTLEMENT_CONFLICT","The existing balance transaction differs from the provider record.",409);
   if(!stored.rows[0].settled_at)return nextPoll(jobCreated,tx.available_on);
   if(!prior?.settled_at)
-    await audit(db,null,"stripe_balance_available","payments",paymentId,{balance_transaction_id:tx.id,available_at:stored.rows[0].settled_at});
+    await audit(db,null,"stripe_balance_available","payments",paymentId,{balance_transaction_id:tx.id,available_at:stored.rows[0].settled_at,merchant_instance_id:payment.merchant_instance_id});
   return null;
 }

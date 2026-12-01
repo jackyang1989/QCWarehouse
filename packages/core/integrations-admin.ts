@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { isDemo, one, role, uuid, audit, guard, type Actor } from "./common";
-import { unseal, seal } from "./crypto";
+import { decryptSecret, unseal, seal } from "./crypto";
 import { appOrigin, requireStaffMfa } from "./auth";
 import type { AuthzAction, StaffRole } from "./authz-contract";
 import { submitEmail } from "./email-transport";
@@ -770,6 +770,24 @@ export async function listActiveSecretNames(
   ).rows;
   const names = new Set(rows.filter((r) => r.status === "active").map((r) => r.secret_name));
   const revoked = new Set(rows.filter((r) => r.status === "revoked").map((r) => r.secret_name));
+  if (providerKey === "stripe") {
+    const primaryVaultRows = (
+      await db.query<{ secret_name: string }>(
+        `select distinct s.secret_name
+         from merchant_instances m
+         join merchant_instance_secrets s on s.merchant_instance_id = m.id
+         where m.provider = 'stripe'
+           and m.environment = $1
+           and m.status = 'accepting_new'
+           and m.is_primary_for_new_orders = true
+           and s.status = 'active'`,
+        [environment],
+      )
+    ).rows;
+    for (const r of primaryVaultRows) {
+      names.add(r.secret_name);
+    }
+  }
   if (def) {
     for (const s of def.secret_names) {
       if (!names.has(s) && !revoked.has(s) && envSecretFallback(providerKey, environment, s)) {
@@ -1477,7 +1495,26 @@ export async function testProviderConnection(
         : `PaddleOCR health check failed: ${health.error ?? "unknown error"}`;
       if (!ok) errorDetail = summary;
     } else if (providerKey === "stripe") {
-      const key = await resolveProviderSecret(db, "stripe", env, "secret_key");
+      let key = await resolveProviderSecret(db, "stripe", env, "secret_key");
+      if (!key) {
+        const vaultRow = (
+          await db.query<{ ciphertext: Buffer }>(
+            `select s.ciphertext
+             from merchant_instances m
+             join merchant_instance_secrets s on s.merchant_instance_id = m.id
+             where m.provider = 'stripe'
+               and m.environment = $1
+               and m.status = 'accepting_new'
+               and m.is_primary_for_new_orders = true
+               and s.status = 'active'
+               and s.secret_name = 'secret_key'
+             order by s.key_version desc
+             limit 1`,
+            [env],
+          )
+        ).rows[0];
+        if (vaultRow) key = decryptSecret(vaultRow.ciphertext);
+      }
       if (!key) {
         healthStatus = "unconfigured";
         summary = `No Stripe ${env} secret_key configured in Vault or environment.`;

@@ -2,10 +2,11 @@ import { z } from "zod";
 import type { DB } from "../db";
 import { audit, guard, isDemo, lock, one, role, uuid, type Actor } from "./common";
 import { requireStaffMfa } from "./auth";
+import { requireStaffPermission } from "./rbac-admin";
 import { emailChannelReadiness } from "./email";
 import { emitActiveSuperAdminEvent } from "./communications";
-import { integrationPreflight, signInMethods } from "./integrations";
-import { stripeSettingsFromDb } from "./integrations";
+import { integrationPreflight, signInMethods, stripeSettingsFromDb } from "./integrations";
+import { computeImpactCounts } from "./payment-merchants";
 import { demoWarehouseAddressZh } from "./demo-fixtures";
 
 export const legalEntityCreateSchema = z.object({
@@ -35,6 +36,7 @@ export const merchantInstanceCreateSchema = z.object({
 export const merchantInstanceStatusSchema = z.object({
   status: z.enum(["accepting_new", "legacy_only", "paused", "revoked", "retired"]),
   is_primary_for_new_orders: z.boolean().optional(),
+  force_with_open_obligations: z.boolean().optional(),
   reason: z.string().trim().min(4).max(500),
 });
 
@@ -255,6 +257,7 @@ export async function transitionMerchantInstanceStatus(
   sessionHash: string,
 ) {
   role(actor, "super_admin");
+  await requireStaffPermission(db, actor, "payments.configure");
   await requireStaffMfa(db, actor, sessionHash, 15);
   const existing = await one<{
     id: string;
@@ -270,6 +273,19 @@ export async function transitionMerchantInstanceStatus(
     [instanceId],
   );
   await lock(db, `merchant_instances:${existing.provider}:${existing.environment}`);
+  let forcedWithOpenObligations = false;
+  if (input.status === "retired" || input.status === "revoked") {
+    const impact = await computeImpactCounts(db, instanceId);
+    if (!impact.can_safely_retire) {
+      guard(
+        Boolean(input.force_with_open_obligations && input.reason.length >= 8),
+        "MERCHANT_HAS_OPEN_OBLIGATIONS",
+        `Merchant ${existing.instance_code} still has open obligations (${impact.blocking_reasons.join(", ")}). Switch to legacy_only/paused instead, or confirm force override with an >=8 char audit reason.`,
+        409,
+      );
+      forcedWithOpenObligations = true;
+    }
+  }
   const nextPrimary =
     input.status === "accepting_new" ? Boolean(input.is_primary_for_new_orders ?? existing.is_primary_for_new_orders) : false;
 
@@ -293,6 +309,7 @@ export async function transitionMerchantInstanceStatus(
     previous_status: existing.status,
     next_status: input.status,
     is_primary_for_new_orders: nextPrimary,
+    forced_with_open_obligations: forcedWithOpenObligations,
     reason: input.reason,
   });
   await emitActiveSuperAdminEvent(db, {

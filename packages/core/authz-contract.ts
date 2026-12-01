@@ -183,6 +183,9 @@ export const ACTION_CATALOG = {
   "ocr.configure": { domain: "system", roles: ["super_admin"], requiresMfa: true },
   "ocr.test_extract": { domain: "system", roles: ["super_admin", "warehouse_admin", "finance"], requiresMfa: true },
   "ocr.diagnose": { domain: "system", roles: ["super_admin", "warehouse_admin", "finance"] },
+  "payments.read": { domain: "finance", roles: ["super_admin", "finance"] },
+  "payments.configure": { domain: "system", roles: ["super_admin"], requiresMfa: true },
+  "payments.reconcile": { domain: "finance", roles: ["super_admin", "finance"], requiresMfa: true },
 } as const satisfies Record<string, ActionPolicy>;
 
 export type AuthzAction = keyof typeof ACTION_CATALOG;

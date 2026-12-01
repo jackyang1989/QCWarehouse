@@ -19,6 +19,7 @@ import {
 import { CopyId, StatusBanner } from "./admin-labels";
 import { AdminAiDesk } from "./admin-ai";
 import { AdminOcrDesk } from "./admin-ocr";
+import { AdminPaymentsMerchantsHub } from "./admin-payments-hub";
 import { AdminStorageDesk } from "./admin-storage";
 import type { Actor } from "../packages/core/common";
 
@@ -575,6 +576,8 @@ export function AdminIntegrationsDesk({ path, actor, demo = false }: { path: str
           ])}
         />
       </Panel>
+
+      {isPaymentsView && <AdminPaymentsMerchantsHub actor={actor} />}
     </div>
   );
 }
