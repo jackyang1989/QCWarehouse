@@ -36,6 +36,7 @@ import { archiveCmsPage, assertPublicFunnelRateLimit, createCmsPreviewToken, cre
 import { assertPublicEstimateRateLimit, calculatePublicMultiGroupEstimate, createAnonymousEstimateDraft, deleteAnonymousEstimateDraft, getAnonymousEstimateDraft, updateAnonymousEstimateDraft } from "./public-estimator";
 import { approveAndSendStructuredManualQuote, confirmGuestInquiryVerification, declinePublicManualQuoteByToken, getAdminInquiryDetail, getPublicManualQuoteByToken, listAdminInquiries, saveStructuredManualQuoteDraft, startGuestInquiryVerification, submitStructuredInquiry, submitStructuredManualQuote, updateAdminInquiry, withdrawStructuredManualQuote } from "./inquiries-manual-quotes";
 import { addCartServiceGroup, addCartServiceGroupSchema, b2bProfileUpdateSchema, createCommerceCart, createCommerceCartSchema, freezeCartQuoteReceivableLinkSchema, freezeCommerceQuoteReceivableLink, getAdminCustomerB2bProfile, getCommerceCart, getCustomerB2bProfile, listCustomerProductHistory, precipitateCustomerProductHistory, precipitateHistoryProductSchema, resolveReceivingCodeAttribution, rotateCustomerReceivingCode, rotateReceivingCodeSchema, splitCustomerProductHistory, splitHistoryProductSchema, staffCustomerRestrictionSchema, updateAdminCustomerRestriction, updateCustomerB2bProfile, updateCustomerProductHistory, updateHistoryProductSchema } from "./commerce-domain";
+import { addCartFromHistorySchema, addCartFromProductHistory, applyCartModulesBatch, applyModulesBatchSchema, cartCheckoutSchema, deleteCartServiceGroup, duplicateCartServiceGroup, getActiveCustomerCart, getCustomerCommerceCatalog, listCustomerCallableGoldenSamples, listCustomerCommerceCarts, prepareCartCheckout, repriceCartSchema, repriceCommerceCart, updateCartServiceGroup, updateCartServiceGroupSchema, updateCommerceCart, updateCommerceCartSchema } from "./commerce-cart";
 import { initializeCapacitySlaDefaults } from "./capacity-sla-seed";
 import { calculateWorkloadAndSla, extendOrderSlaCommitment, getCapacityPolicyDetail, getOrderSlaCommitments, getWarehouseCapacityDashboard, listCapacitySlaPolicies, pauseOrderSlaCommitment, publishCapacityPolicy, resumeOrderSlaCommitment, retireCapacityPolicy, rollbackCapacityPolicy, saveCapacityPolicyDraft, startOrderSlaCommitment, submitCapacityPolicy } from "./capacity-sla-engine";
 import { completeLaborEvent, correctLaborEvent, generateStandardCostMatrix, getCostModelDetail, getLaborCostOverview, getLaborStatistics, getOrderCostProfitBreakdown, listCostModels, listLaborBaselines, listLaborEvents, markStaleOpenLaborEventsPendingCalibration, pauseLaborEvent, publishCostModel, recordBackgroundSystemMetric, recordOrderCostEntry, resumeLaborEvent, retireCostModel, rollbackCostModel, saveCostModelDraft, simulateUnitEconomicsAndMargin, startLaborEvent, submitCostModel, updateLaborBaselineAssumption } from "./labor-cost-engine";
@@ -3281,6 +3282,26 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="PATCH" && histPatchMatch) {
     return extraWrite(req,path,actor,updateHistoryProductSchema,(db,a,b)=>updateCustomerProductHistory(db,a,idSchema.parse(histPatchMatch[1]),b));
   }
+  // TASK-205: Three-Step Catalog Cart, Eligibility/228A Gates & Product History Reuse
+  if(method==="GET" && path==="/me/commerce/catalog") {
+    return json(await transaction(db=>getCustomerCommerceCatalog(db,actorRequired(actor))));
+  }
+  if(method==="GET" && path==="/me/commerce/golden-samples") {
+    const categorySlug=url.searchParams.get("category_slug")?.trim()||undefined;
+    return json(await transaction(db=>listCustomerCallableGoldenSamples(db,actorRequired(actor),categorySlug)));
+  }
+  if(method==="GET" && path==="/me/commerce/carts") {
+    return json(await transaction(db=>listCustomerCommerceCarts(db,actorRequired(actor))));
+  }
+  if(method==="GET" && path==="/cart") {
+    return json(await transaction(db=>getActiveCustomerCart(db,actorRequired(actor))));
+  }
+  if(method==="POST" && (path==="/cart/from-history" || path==="/me/commerce/carts/from-history")) {
+    return extraWrite(req,path,actor,addCartFromHistorySchema,(db,a,b)=>addCartFromProductHistory(db,a,b),201);
+  }
+  if(method==="POST" && path==="/cart/checkout") {
+    return extraWrite(req,path,actor,cartCheckoutSchema,(db,a,b)=>prepareCartCheckout(db,a,b));
+  }
   if(method==="POST" && path==="/me/commerce/carts") {
     return extraWrite(req,path,actor,createCommerceCartSchema,(db,a,b)=>createCommerceCart(db,a,b),201);
   }
@@ -3288,9 +3309,31 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="GET" && cartDetailMatch) {
     return json(await transaction(db=>getCommerceCart(db,actorRequired(actor),idSchema.parse(cartDetailMatch[1]))));
   }
+  if(method==="PATCH" && cartDetailMatch) {
+    return extraWrite(req,path,actor,updateCommerceCartSchema,(db,a,b)=>updateCommerceCart(db,a,idSchema.parse(cartDetailMatch[1]),b));
+  }
   const cartGroupMatch=path.match(/^\/me\/commerce\/carts\/([a-f0-9-]{36})\/service-groups$/i);
   if(method==="POST" && cartGroupMatch) {
     return extraWrite(req,path,actor,addCartServiceGroupSchema,(db,a,b)=>addCartServiceGroup(db,a,idSchema.parse(cartGroupMatch[1]),b),201);
+  }
+  const cartGroupItemMatch=path.match(/^\/me\/commerce\/carts\/([a-f0-9-]{36})\/service-groups\/([a-f0-9-]{36})$/i);
+  if(method==="PATCH" && cartGroupItemMatch) {
+    return extraWrite(req,path,actor,updateCartServiceGroupSchema,(db,a,b)=>updateCartServiceGroup(db,a,idSchema.parse(cartGroupItemMatch[1]),idSchema.parse(cartGroupItemMatch[2]),b));
+  }
+  if(method==="DELETE" && cartGroupItemMatch) {
+    return extraWrite(req,path,actor,z.object({}).strict(),(db,a)=>deleteCartServiceGroup(db,a,idSchema.parse(cartGroupItemMatch[1]),idSchema.parse(cartGroupItemMatch[2])));
+  }
+  const cartGroupDupMatch=path.match(/^\/me\/commerce\/carts\/([a-f0-9-]{36})\/service-groups\/([a-f0-9-]{36})\/duplicate$/i);
+  if(method==="POST" && cartGroupDupMatch) {
+    return extraWrite(req,path,actor,z.object({}).strict(),(db,a)=>duplicateCartServiceGroup(db,a,idSchema.parse(cartGroupDupMatch[1]),idSchema.parse(cartGroupDupMatch[2])),201);
+  }
+  const cartBatchModsMatch=path.match(/^\/me\/commerce\/carts\/([a-f0-9-]{36})\/apply-modules-batch$/i);
+  if(method==="POST" && cartBatchModsMatch) {
+    return extraWrite(req,path,actor,applyModulesBatchSchema,(db,a,b)=>applyCartModulesBatch(db,a,idSchema.parse(cartBatchModsMatch[1]),b));
+  }
+  const cartRepriceMatch=path.match(/^\/me\/commerce\/carts\/([a-f0-9-]{36})\/reprice$/i);
+  if(method==="POST" && cartRepriceMatch) {
+    return extraWrite(req,path,actor,repriceCartSchema,(db,a,b)=>repriceCommerceCart(db,a,idSchema.parse(cartRepriceMatch[1]),b));
   }
   const cartFreezeMatch=path.match(/^\/me\/commerce\/carts\/([a-f0-9-]{36})\/freeze-receivable-link$/i);
   if(method==="POST" && cartFreezeMatch) {

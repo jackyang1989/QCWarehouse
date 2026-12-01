@@ -147,10 +147,41 @@ before(async () => {
   const admin = new Client();
   await admin.loginWithMfa(adminEmail, true);
   await admin.fetch("/staff/admin/knowledge/seed-init", {}, "POST", 200);
+  await admin.fetch("/staff/admin/measurement-templates/seed-init", {}, "POST", 200);
   await admin.fetch("/staff/admin/pricing/seed-init", {}, "POST", 200);
+
+  const capTool = await admin.fetch("/staff/admin/capabilities", {
+    code: "measurement_tool",
+    method: "calibrated_tape_ruler",
+  }, "POST", 200);
 
   const reviewer = new Client();
   await reviewer.loginWithMfa("reviewer@qcw.test", true);
+  await reviewer.fetch(`/staff/admin/capabilities/${capTool.body.id}/approve`, {}, "POST", 200);
+
+  const { body: modList } = await admin.fetch("/staff/admin/knowledge/entities/inspection_module");
+  const unpubMods = modList.items
+    .filter((m: { status: string }) => m.status !== "published")
+    .map((m: { id: string }) => m.id);
+  if (unpubMods.length > 0) {
+    await reviewer.fetch("/staff/admin/knowledge/entities/inspection_module/batch-publish", {
+      ids: unpubMods,
+      public_sellable: true,
+      note: "Publish inspection modules under Wave 32 T02 gates",
+    }, "POST", 200);
+  }
+
+  const { body: mtList } = await admin.fetch("/staff/admin/measurement-templates");
+  const unpubMts = (mtList.templates ?? mtList.items ?? [])
+    .filter((t: { status: string }) => t.status !== "published")
+    .map((t: { id: string }) => t.id);
+  if (unpubMts.length > 0) {
+    await reviewer.fetch("/staff/admin/measurement-templates/batch-publish", {
+      ids: unpubMts,
+      note: "Publish measurement templates under Wave 32 T02 gates",
+    }, "POST", 200);
+  }
+
   const { body: ptList } = await admin.fetch("/staff/admin/knowledge/entities/product_type");
   const unpubPts = ptList.items
     .filter((p: { category_slug: string; status: string }) => p.category_slug === "apparel" && p.status !== "published")

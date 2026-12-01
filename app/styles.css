@@ -3204,10 +3204,20 @@ button.admin-tab.active .admin-tab-count {
   pointer-events: none;
   border-radius: 4px;
 }
+.mobile-only-summary {
+  display: none;
+}
 @media (max-width: 900px) {
   .ocr-split-workspace,
-  .split-grid {
-    grid-template-columns: 1fr;
+  .split-grid,
+  .cart-two-col-layout {
+    grid-template-columns: 1fr !important;
+  }
+  .mobile-only-summary {
+    display: block;
+  }
+  .desktop-sticky-summary {
+    display: none;
   }
 }
 @media (max-width: 640px) {

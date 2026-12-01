@@ -1,0 +1,1441 @@
+"use client";
+
+import Link from "next/link";
+import { useEffect, useMemo, useState } from "react";
+import { formatCurrencyFact, localizeErrorCode } from "../packages/core/i18n/messages";
+import type { EnabledLocale } from "../packages/core/locale-contract";
+import { useLocale } from "./i18n-client";
+import { request, RequestError, Tag } from "./ui";
+
+type CatalogCategory = {
+  slug: string;
+  labels: Record<string, string>;
+  status: string;
+  sellable: boolean;
+  available_services: string[];
+};
+
+type CatalogGroup = {
+  group_code: string;
+  group_name_zh: string;
+  group_name_en: string;
+  count: number;
+};
+
+type CatalogProductType = {
+  id: string;
+  code: string;
+  category_slug: string;
+  group_code: string;
+  group_name_zh: string;
+  group_name_en: string;
+  name_zh: string;
+  name_en: string;
+  billing_unit: string;
+  quote_mode: string;
+  unit_base_cents: number | null;
+  manual_quote_required: boolean;
+  applicable_module_codes: string[];
+  measurement_template_ready: boolean;
+  available_services: Array<"inspection" | "compare" | "reference_match">;
+  reference_match_available: boolean;
+};
+
+type CatalogModule = {
+  code: string;
+  name_zh: string;
+  name_en: string;
+  description_zh: string;
+  description_en: string;
+  module_tier: string;
+  billing_unit: string;
+  default_option: string;
+  is_destructive_possible: boolean;
+  requires_customer_authorization: boolean;
+  options: Record<
+    string,
+    {
+      label_zh: string;
+      label_en: string;
+      unit_cents: number;
+      billing_unit?: string;
+      requires_destructive_auth?: boolean;
+      manual_quote?: boolean;
+    }
+  >;
+};
+
+type CommerceCatalogPayload = {
+  pricing_available: boolean;
+  pricing_book: {
+    book_version_id: string;
+    book_version: number;
+    currency: string;
+    rounding_mode: "ceil" | "round" | "floor";
+    order_fixed_fee_cents: number;
+    minimum_order_cents: number;
+    max_online_quantity: number;
+  } | null;
+  sampling_threshold: number;
+  categories: CatalogCategory[];
+  groups: CatalogGroup[];
+  product_types: CatalogProductType[];
+  modules: CatalogModule[];
+  terms: Array<{ id: string; kind: string; version: string }>;
+  storage_policy: { free_days_after_report: number };
+};
+
+type GoldenSamplesPayload = {
+  reference_match_capability_ready: boolean;
+  capability_blocked_reason: string | null;
+  callable_samples: Array<{
+    reference_sample_id: string;
+    item_id: string;
+    item_code: string;
+    version: number;
+    category_slug: string;
+    seal_code: string | null;
+    expires_at: string | null;
+  }>;
+  ineligible_samples: Array<{
+    reference_sample_id: string;
+    item_code: string;
+    version: number;
+    state: string;
+    category_slug: string;
+    ineligible_code: string;
+    ineligible_reason: string;
+  }>;
+};
+
+type HistoryItem = {
+  id: string;
+  catalog_product_type_id: string;
+  catalog_code: string;
+  catalog_name_en: string;
+  catalog_name_zh: string;
+  display_alias: string | null;
+  supplier_alias: string | null;
+  default_module_codes: string[];
+  provenance: string;
+  current_sellable: boolean;
+  favorite: boolean;
+};
+
+type CartServiceGroup = {
+  id: string;
+  service_type: "inspection" | "compare" | "reference_match";
+  group_label: string;
+  catalog_product_type_id: string;
+  catalog_code: string;
+  catalog_name_en: string;
+  catalog_name_zh: string;
+  catalog_category_slug: string;
+  reference_sample_id: string | null;
+  optional_sku_ref: string | null;
+  optional_supplier_alias: string | null;
+  optional_po_ref: string | null;
+  optional_variant_matrix: Array<Record<string, unknown>>;
+  structure_answers: Record<string, unknown>;
+  expected_inbound_qty: number;
+  purchased_base_inspection_qty: number;
+  is_full_batch_inbound: boolean;
+  sampling_strategy: string;
+  preset: "basic" | "standard" | "custom";
+  customer_authorized_destructive: boolean;
+  quoted_total_cents: number | null;
+  manual_quote_required: boolean;
+  manual_quote_reasons: string[];
+  module_coverages: Array<{
+    module_code: string;
+    coverage_qty: number;
+    overlap_mode: "allow_overlap" | "dedicated_sample";
+    unit_cents: number;
+    subtotal_cents: number;
+    pricing_snapshot?: Record<string, unknown>;
+  }>;
+};
+
+type CartBundle = {
+  cart: {
+    id: string;
+    status: string;
+    revision: number;
+    report_locale_set: EnabledLocale[];
+    primary_report_locale: EnabledLocale;
+    acknowledgements?: Record<string, unknown>;
+    frozen_quote_snapshot?: Record<string, unknown> | null;
+  } | null;
+  service_groups: CartServiceGroup[];
+};
+
+type RepriceSummary = {
+  cart_id: string;
+  book_version: number;
+  currency: string;
+  total_expected_inbound_qty: number;
+  total_purchased_base_qty: number;
+  groups_subtotal_cents: number | null;
+  order_fixed_fee_cents: number;
+  minimum_topup_cents: number;
+  total_cents: number | null;
+  manual_quote_required: boolean;
+  manual_quote_reasons: string[];
+  price_changed: boolean;
+  previous_total_cents: number | null;
+  groups: Array<{
+    group_id: string;
+    group_label: string;
+    service_type: string;
+    expected_inbound_qty: number;
+    purchased_base_inspection_qty: number;
+    subtotal_cents: number | null;
+    line_items: Array<{
+      code: string;
+      label_zh: string;
+      label_en: string;
+      quantity: number;
+      unit_cents: number;
+      amount_cents: number;
+    }>;
+  }>;
+  post_inspection_charges: {
+    domestic_shipping: { status: string; amount_cents: null; label_zh: string; label_en: string };
+    storage: { free_days: number; label_zh: string; label_en: string };
+  };
+  disclosures: string[];
+};
+
+function fmtUsd(
+  cents: number | null | undefined,
+  locale: EnabledLocale,
+  manualQuoteRequired = false,
+): string {
+  if (manualQuoteRequired) return locale === "zh-CN" ? "待人工报价" : "Manual quote";
+  if (cents === null || cents === undefined) return locale === "zh-CN" ? "待核价" : "Pending quote";
+  return formatCurrencyFact(cents, "USD", locale);
+}
+
+export function CustomerInspectionCart({ customerId: _customerId }: { customerId: string }) {
+  const { locale } = useLocale();
+  const zh = locale === "zh-CN";
+
+  const [step, setStep] = useState<0 | 1 | 2>(0);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [notice, setNotice] = useState("");
+  const [mobileSummaryOpen, setMobileSummaryOpen] = useState(false);
+
+  const [catalog, setCatalog] = useState<CommerceCatalogPayload | null>(null);
+  const [goldenSamples, setGoldenSamples] = useState<GoldenSamplesPayload | null>(null);
+  const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
+  const [bundle, setBundle] = useState<CartBundle>({ cart: null, service_groups: [] });
+  const [summary, setSummary] = useState<RepriceSummary | null>(null);
+  const [checkoutResult, setCheckoutResult] = useState<Record<string, any> | null>(null);
+
+  // Step 1 catalog filter & new-group quick controls
+  const [search, setSearch] = useState("");
+  const [groupFilter, setGroupFilter] = useState<string>("all");
+  const [newServiceType, setNewServiceType] = useState<"inspection" | "compare" | "reference_match">("inspection");
+  const [newQty, setNewQty] = useState(3);
+  const [newFullBatch, setNewFullBatch] = useState(false);
+  const [newInboundQty, setNewInboundQty] = useState(20);
+  const [selectedRefId, setSelectedRefId] = useState("");
+  const [showHistoryPicker, setShowHistoryPicker] = useState(false);
+
+  // Step 2 per-group UI state
+  const [expandedCoverageGroups, setExpandedCoverageGroups] = useState<Record<string, boolean>>({});
+  const [batchSourceGroupId, setBatchSourceGroupId] = useState<string | null>(null);
+  const [batchPreview, setBatchPreview] = useState<Array<Record<string, any>> | null>(null);
+
+  // Step 3 acknowledgements & locale
+  const [acks, setAcks] = useState({
+    terms_accepted: false,
+    scope_limitations_accepted: false,
+    storage_policy_accepted: false,
+    no_aql_certification_accepted: false,
+  });
+  const [confirmPriceChange, setConfirmPriceChange] = useState(false);
+
+  async function refreshAll(alsoReprice = false) {
+    setLoading(true);
+    setErr("");
+    try {
+      const [catRes, gsRes, cartRes, histRes] = await Promise.all([
+        request("/me/commerce/catalog"),
+        request("/me/commerce/golden-samples"),
+        request("/cart"),
+        request("/me/product-history").catch(() => ({ items: [] })),
+      ]);
+      setCatalog(catRes);
+      setGoldenSamples(gsRes);
+      setBundle(cartRes);
+      setHistoryItems(Array.isArray(histRes?.items) ? histRes.items : []);
+      if (gsRes?.callable_samples?.length && !selectedRefId) {
+        setSelectedRefId(gsRes.callable_samples[0].reference_sample_id);
+      }
+      if (alsoReprice && cartRes?.cart?.id && cartRes?.service_groups?.length > 0) {
+        const rep = await request(`/me/commerce/carts/${cartRes.cart.id}/reprice`, "POST", {});
+        setSummary(rep.summary);
+        setBundle(rep.bundle);
+      }
+    } catch (e) {
+      setErr(
+        e instanceof RequestError
+          ? localizeErrorCode(e.code, locale, e.message)
+          : String(e),
+      );
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void refreshAll(false);
+  }, []);
+
+  async function ensureCartId(): Promise<string> {
+    if (bundle.cart?.id) return bundle.cart.id;
+    const created = await request("/me/commerce/carts", "POST", { ui_locale_at_creation: locale });
+    return created.cart.id as string;
+  }
+
+  async function runReprice(cartId: string) {
+    const rep = await request(`/me/commerce/carts/${cartId}/reprice`, "POST", {});
+    setSummary(rep.summary);
+    setBundle(rep.bundle);
+    return rep;
+  }
+
+  async function addCatalogProductToCart(pt: CatalogProductType) {
+    setBusy(true);
+    setErr("");
+    setNotice("");
+    try {
+      const effectiveQty = newServiceType === "compare" ? Math.max(2, newQty) : Math.max(1, newQty);
+      const effectiveInbound = newFullBatch ? Math.max(effectiveQty, newInboundQty) : effectiveQty;
+      const cartId = await ensureCartId();
+      await request(`/me/commerce/carts/${cartId}/service-groups`, "POST", {
+        service_type: newServiceType,
+        catalog_product_type_id: pt.id,
+        expected_inbound_qty: effectiveInbound,
+        purchased_base_inspection_qty: effectiveQty,
+        is_full_batch_inbound: effectiveInbound > effectiveQty,
+        ...(newServiceType === "reference_match" ? { reference_sample_id: selectedRefId || undefined } : {}),
+        preset: "basic",
+        module_coverages: [],
+      });
+      await runReprice(cartId);
+      setNotice(
+        zh
+          ? `已添加「${pt.name_zh}」到购物车（无需建档或填写 SKU/采购单）。`
+          : `Added ${pt.name_en} to your inspection cart (no SKU or product profile required).`,
+      );
+    } catch (e) {
+      setErr(
+        e instanceof RequestError
+          ? localizeErrorCode(e.code, locale, e.message)
+          : String(e),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function addFromHistory(historyId: string) {
+    setBusy(true);
+    setErr("");
+    setNotice("");
+    try {
+      const res = await request("/cart/from-history", "POST", {
+        history_product_id: historyId,
+        cart_id: bundle.cart?.id,
+        expected_inbound_qty: Math.max(1, newQty),
+        purchased_base_inspection_qty: Math.max(1, newQty),
+        reuse_modules: true,
+        reuse_spec_snapshot: true,
+      });
+      await runReprice(res.cart_id);
+      setShowHistoryPicker(false);
+      const skipped = Array.isArray(res.skipped_unavailable_modules) ? res.skipped_unavailable_modules : [];
+      setNotice(
+        skipped.length > 0
+          ? zh
+            ? `已按最新目录与现行价格加入购物车；已自动跳过暂不可用模块：${skipped.join(", ")}`
+            : `Re-added with live pricing; skipped unavailable modules: ${skipped.join(", ")}`
+          : zh
+            ? "已从历史商品按最新目录与现行价格加入购物车。"
+            : "Added from Product History and repriced using current active schedule.",
+      );
+    } catch (e) {
+      setErr(
+        e instanceof RequestError
+          ? localizeErrorCode(e.code, locale, e.message)
+          : String(e),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function patchGroup(groupId: string, payload: Record<string, unknown>) {
+    if (!bundle.cart?.id) return;
+    setBusy(true);
+    setErr("");
+    try {
+      await request(`/me/commerce/carts/${bundle.cart.id}/service-groups/${groupId}`, "PATCH", payload);
+      await runReprice(bundle.cart.id);
+    } catch (e) {
+      setErr(
+        e instanceof RequestError
+          ? localizeErrorCode(e.code, locale, e.message)
+          : String(e),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeGroup(groupId: string) {
+    if (!bundle.cart?.id) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const res = await request(`/me/commerce/carts/${bundle.cart.id}/service-groups/${groupId}`, "DELETE", {});
+      setBundle(res);
+      if (res.service_groups?.length > 0) {
+        await runReprice(bundle.cart.id);
+      } else {
+        setSummary(null);
+      }
+    } catch (e) {
+      setErr(
+        e instanceof RequestError
+          ? localizeErrorCode(e.code, locale, e.message)
+          : String(e),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function duplicateGroup(groupId: string) {
+    if (!bundle.cart?.id) return;
+    setBusy(true);
+    setErr("");
+    try {
+      await request(`/me/commerce/carts/${bundle.cart.id}/service-groups/${groupId}/duplicate`, "POST", {});
+      await runReprice(bundle.cart.id);
+    } catch (e) {
+      setErr(
+        e instanceof RequestError
+          ? localizeErrorCode(e.code, locale, e.message)
+          : String(e),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function buildCoveragesPayload(
+    grp: CartServiceGroup,
+    mods: Array<{
+      module_code: string;
+      coverage_qty: number;
+      overlap_mode: "allow_overlap" | "dedicated_sample";
+      pricing_snapshot?: Record<string, unknown>;
+    }>,
+  ) {
+    return mods.map((m) => ({
+      module_code: m.module_code,
+      coverage_qty: Math.max(1, Math.min(grp.purchased_base_inspection_qty, m.coverage_qty)),
+      overlap_mode: m.overlap_mode,
+      unit_cents: 0,
+      subtotal_cents: 0,
+      ...(m.pricing_snapshot ? { pricing_snapshot: m.pricing_snapshot } : {}),
+    }));
+  }
+
+  async function applyPreset(grp: CartServiceGroup, preset: "basic" | "standard" | "custom") {
+    if (preset === "basic") {
+      await patchGroup(grp.id, { preset: "basic", module_coverages: [] });
+      return;
+    }
+    if (preset === "standard") {
+      const pt = catalog?.product_types.find((p) => p.id === grp.catalog_product_type_id);
+      const canM02 = pt?.applicable_module_codes.includes("M02");
+      const mods = canM02
+        ? [
+            {
+              module_code: "M02",
+              coverage_qty: grp.purchased_base_inspection_qty,
+              overlap_mode: "allow_overlap" as const,
+              pricing_snapshot: { option_code: "points_3", coverage_mode: "exact_count" },
+            },
+          ]
+        : [];
+      await patchGroup(grp.id, { preset: "standard", module_coverages: buildCoveragesPayload(grp, mods) });
+    }
+  }
+
+  async function toggleGroupModule(grp: CartServiceGroup, mod: CatalogModule) {
+    if (mod.code === "M01") return;
+    const exists = grp.module_coverages.some((c) => c.module_code === mod.code);
+    const nextList = exists
+      ? grp.module_coverages.filter((c) => c.module_code !== mod.code)
+      : [
+          ...grp.module_coverages,
+          {
+            module_code: mod.code,
+            coverage_qty: grp.purchased_base_inspection_qty,
+            overlap_mode: "allow_overlap" as const,
+            pricing_snapshot: { option_code: mod.default_option, coverage_mode: "exact_count" },
+          },
+        ];
+    await patchGroup(grp.id, { preset: "custom", module_coverages: buildCoveragesPayload(grp, nextList) });
+  }
+
+  async function previewBatchApply(sourceGrp: CartServiceGroup) {
+    if (!bundle.cart?.id) return;
+    const otherIds = bundle.service_groups.filter((g) => g.id !== sourceGrp.id).map((g) => g.id);
+    if (otherIds.length === 0) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const res = await request(`/me/commerce/carts/${bundle.cart.id}/apply-modules-batch`, "POST", {
+        source_group_id: sourceGrp.id,
+        target_group_ids: otherIds,
+        modules: buildCoveragesPayload(sourceGrp, sourceGrp.module_coverages),
+        dry_run: true,
+      });
+      setBatchSourceGroupId(sourceGrp.id);
+      setBatchPreview(res.previews ?? []);
+    } catch (e) {
+      setErr(
+        e instanceof RequestError
+          ? localizeErrorCode(e.code, locale, e.message)
+          : String(e),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmBatchApply() {
+    if (!bundle.cart?.id || !batchSourceGroupId) return;
+    const src = bundle.service_groups.find((g) => g.id === batchSourceGroupId);
+    const otherIds = bundle.service_groups.filter((g) => g.id !== batchSourceGroupId).map((g) => g.id);
+    if (!src || otherIds.length === 0) return;
+    setBusy(true);
+    setErr("");
+    try {
+      await request(`/me/commerce/carts/${bundle.cart.id}/apply-modules-batch`, "POST", {
+        source_group_id: src.id,
+        target_group_ids: otherIds,
+        modules: buildCoveragesPayload(src, src.module_coverages),
+        dry_run: false,
+      });
+      setBatchSourceGroupId(null);
+      setBatchPreview(null);
+      await runReprice(bundle.cart.id);
+      setNotice(
+        zh ? "已按兼容模块规则批量应用至其他分组。" : "Applied compatible modules across other cart groups.",
+      );
+    } catch (e) {
+      setErr(
+        e instanceof RequestError
+          ? localizeErrorCode(e.code, locale, e.message)
+          : String(e),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function updateReportLocaleChoice(choice: "en" | "zh" | "both") {
+    if (!bundle.cart?.id) return;
+    const set: EnabledLocale[] =
+      choice === "en" ? ["en-US"] : choice === "zh" ? ["zh-CN"] : ["en-US", "zh-CN"];
+    const primary: EnabledLocale = choice === "zh" ? "zh-CN" : "en-US";
+    setBusy(true);
+    setErr("");
+    try {
+      const updated = await request(`/me/commerce/carts/${bundle.cart.id}`, "PATCH", {
+        report_locale_set: set,
+        primary_report_locale: primary,
+      });
+      setBundle(updated);
+    } catch (e) {
+      setErr(
+        e instanceof RequestError
+          ? localizeErrorCode(e.code, locale, e.message)
+          : String(e),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCheckoutSubmit() {
+    if (!bundle.cart?.id) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const termsRow = catalog?.terms.find((tm) => tm.kind === "terms");
+      const res = await request("/cart/checkout", "POST", {
+        cart_id: bundle.cart.id,
+        terms_version_id: termsRow?.id ?? null,
+        report_locale_set: bundle.cart.report_locale_set,
+        primary_report_locale: bundle.cart.primary_report_locale,
+        acknowledgements: acks,
+        confirm_price_change: confirmPriceChange,
+      });
+      setCheckoutResult(res);
+      setSummary(res.summary);
+      setNotice(
+        zh
+          ? "商业报价、报告交付语言与条款确认已冻结，可移交正式支付收单。"
+          : "Quote, report delivery locales, and disclosures are frozen and ready for payment execution.",
+      );
+    } catch (e) {
+      setErr(
+        e instanceof RequestError
+          ? localizeErrorCode(e.code, locale, e.message)
+          : String(e),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const filteredProducts = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return (catalog?.product_types ?? []).filter((pt) => {
+      if (groupFilter !== "all" && pt.group_code !== groupFilter) return false;
+      if (!q) return true;
+      return (
+        pt.name_en.toLowerCase().includes(q) ||
+        pt.name_zh.toLowerCase().includes(q) ||
+        pt.code.toLowerCase().includes(q)
+      );
+    });
+  }, [catalog, search, groupFilter]);
+
+  const inactiveCategories = useMemo(
+    () => (catalog?.categories ?? []).filter((c) => !c.sellable),
+    [catalog],
+  );
+
+  const reportLocaleChoice: "en" | "zh" | "both" = useMemo(() => {
+    const set = bundle.cart?.report_locale_set ?? ["en-US"];
+    if (set.includes("en-US") && set.includes("zh-CN")) return "both";
+    if (set.includes("zh-CN")) return "zh";
+    return "en";
+  }, [bundle.cart?.report_locale_set]);
+
+  const displayManualQuote =
+    summary?.manual_quote_required ?? bundle.service_groups.some((g) => g.manual_quote_required);
+  const displayTotalCents = useMemo(() => {
+    if (summary) return summary.total_cents;
+    if (bundle.service_groups.length === 0) return null;
+    if (bundle.service_groups.some((g) => g.manual_quote_required || g.quoted_total_cents === null)) {
+      return null;
+    }
+    return bundle.service_groups.reduce((acc, g) => acc + Number(g.quoted_total_cents ?? 0), 0);
+  }, [summary, bundle.service_groups]);
+
+  const summaryPanelContent = (
+    <div className="stack-sm">
+      <div className="card-head">
+        <h3>{zh ? "商业报价摘要" : "Commercial Summary"}</h3>
+        {summary?.book_version && <Tag tone="blue">v{summary.book_version}</Tag>}
+      </div>
+      {bundle.service_groups.length === 0 ? (
+        <p className="muted small">
+          {zh
+            ? "在左侧目录点击商品类型即可开始，无需提前建立商品库或填写 SKU。"
+            : "Select any standard product type to start—no product profile or SKU required."}
+        </p>
+      ) : (
+        <>
+          <div className="stack-xs">
+            {(summary?.groups ?? bundle.service_groups.map((g) => ({
+              group_id: g.id,
+              group_label: g.group_label,
+              service_type: g.service_type,
+              expected_inbound_qty: g.expected_inbound_qty,
+              purchased_base_inspection_qty: g.purchased_base_inspection_qty,
+              subtotal_cents: g.quoted_total_cents,
+              manual_quote_required: g.manual_quote_required,
+              line_items: [],
+            }))).map((g) => (
+              <div key={g.group_id} className="card flat" style={{ padding: "10px 12px" }}>
+                <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                  <strong>{g.group_label}</strong>
+                  <strong>{fmtUsd(g.subtotal_cents, locale, Boolean((g as { manual_quote_required?: boolean }).manual_quote_required))}</strong>
+                </div>
+                <div className="muted small">
+                  {g.service_type} · {zh ? `委托检 ${g.purchased_base_inspection_qty} / 入仓 ${g.expected_inbound_qty}` : `${g.purchased_base_inspection_qty} inspected / ${g.expected_inbound_qty} inbound`}
+                </div>
+                {g.line_items?.map((li) => (
+                  <div
+                    key={li.code}
+                    className="row small muted"
+                    style={{ justifyContent: "space-between", marginTop: 4 }}
+                  >
+                    <span>
+                      {zh ? li.label_zh : li.label_en} × {li.quantity}
+                    </span>
+                    <span>{fmtUsd(li.amount_cents, locale)}</span>
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+
+          {summary && summary.order_fixed_fee_cents > 0 && (
+            <div className="row small" style={{ justifyContent: "space-between" }}>
+              <span>{zh ? "订单固定受理费（每单一次）" : "Order Preparation Fee (once per checkout)"}</span>
+              <span>{fmtUsd(summary.order_fixed_fee_cents, locale)}</span>
+            </div>
+          )}
+          {summary && summary.minimum_topup_cents > 0 && (
+            <div className="row small" style={{ justifyContent: "space-between" }}>
+              <span>{zh ? "最低消费差额补足（整单一次）" : "Minimum Order Top-Up (once per checkout)"}</span>
+              <span>{fmtUsd(summary.minimum_topup_cents, locale)}</span>
+            </div>
+          )}
+
+          <div className="row" style={{ justifyContent: "space-between", borderTop: "1px solid #d7e0ee", paddingTop: 10 }}>
+            <strong>{zh ? "质检服务总计 (USD)" : "Inspection Total (USD)"}</strong>
+            <strong>{fmtUsd(displayTotalCents, locale, displayManualQuote)}</strong>
+          </div>
+
+          <div className="card flat small muted" style={{ padding: "10px 12px" }}>
+            <div>
+              <strong>{zh ? "后续按实发生费用：" : "Post-inspection charges (separate):"}</strong>
+            </div>
+            <div>
+              {zh
+                ? "国内寄出/退回运费将在打包称重后按实际报价（非 $0 包邮）。"
+                : "Domestic return / forwarder freight is quoted after packing & weight (never $0)."}
+            </div>
+            <div>
+              {zh
+                ? `报告发布日起含 ${catalog?.storage_policy.free_days_after_report ?? 15} 个自然日免费保管；确认样需独立付费合同。`
+                : `${catalog?.storage_policy.free_days_after_report ?? 15} free calendar days after report publish; Golden Samples use separate custody contracts.`}
+            </div>
+            <div className="row" style={{ gap: 10, marginTop: 6 }}>
+              <Link href={zh ? "/zh/shipping-calculator" : "/shipping-calculator"}>
+                {zh ? "运费估算器" : "Shipping Calculator"}
+              </Link>
+              <Link href={zh ? "/zh/storage" : "/storage"}>
+                {zh ? "15 天保管规则" : "15-Day Storage Policy"}
+              </Link>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+
+  if (loading) {
+    return (
+      <section className="panel">
+        <h1>{zh ? "新建质检委托" : "Create an Inspection"}</h1>
+        <p className="muted">{zh ? "正在加载开放目录与现行价格表…" : "Loading catalog & live pricing schedule…"}</p>
+      </section>
+    );
+  }
+
+  return (
+    <section className="stack">
+      <div className="panel">
+        <div className="card-head">
+          <div>
+            <h1>{zh ? "新建质检委托" : "Create an Inspection"}</h1>
+            <p className="muted">
+              {zh
+                ? "三步标准目录购物车：Select Products → Configure Inspection → Review & Pay（无需商品建档、图片、SKU 或采购单）"
+                : "3-Step Catalog Checkout: Select Products → Configure Inspection → Review & Pay (no product profile, photos, SKU, or PO required)"}
+            </p>
+          </div>
+          <div className="actions">
+            <Link className="button sm ghost" href="/product-history">
+              {zh ? "历史商品复用" : "Product History"}
+            </Link>
+            <Link className="button sm ghost" href="/orders/new?legacy=1">
+              {zh ? "旧版模板草稿入口" : "Legacy Draft Wizard"}
+            </Link>
+          </div>
+        </div>
+
+        <div className="row" style={{ gap: 8, flexWrap: "wrap" }} role="tablist" aria-label={zh ? "下单步骤" : "Checkout steps"}>
+          {[
+            [0, zh ? "1. Select Products · 选择商品" : "1. Select Products"],
+            [1, zh ? "2. Configure Inspection · 配置质检" : "2. Configure Inspection"],
+            [2, zh ? "3. Review & Pay · 核对与支付准备" : "3. Review & Pay"],
+          ].map(([idx, label]) => (
+            <button
+              key={String(idx)}
+              type="button"
+              role="tab"
+              aria-selected={step === idx}
+              className={`button sm ${step === idx ? "primary" : "ghost"}`}
+              disabled={(idx === 1 || idx === 2) && bundle.service_groups.length === 0}
+              onClick={async () => {
+                setStep(idx as 0 | 1 | 2);
+                if (idx === 2 && bundle.cart?.id && bundle.service_groups.length > 0) {
+                  await runReprice(bundle.cart.id).catch(() => {});
+                }
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {err && (
+        <div className="panel" role="alert" style={{ borderColor: "#d9534f" }}>
+          <strong>{zh ? "操作未能通过校验：" : "Validation Error:"}</strong> {err}
+        </div>
+      )}
+      {notice && (
+        <div className="panel" role="status" style={{ borderColor: "#2e7d32" }}>
+          {notice}
+        </div>
+      )}
+
+      {/* Mobile collapsible summary */}
+      <div className="panel mobile-only-summary">
+        <button
+          type="button"
+          className="button sm full ghost"
+          onClick={() => setMobileSummaryOpen((v) => !v)}
+          aria-expanded={mobileSummaryOpen}
+        >
+          {mobileSummaryOpen
+            ? zh
+              ? "收起商业摘要"
+              : "Hide Commercial Summary"
+            : `${zh ? "查看商业摘要" : "View Commercial Summary"} · ${fmtUsd(displayTotalCents, locale, displayManualQuote)}`}
+        </button>
+        {mobileSummaryOpen && <div style={{ marginTop: 12 }}>{summaryPanelContent}</div>}
+      </div>
+
+      <div className="cart-two-col-layout" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.65fr) minmax(290px, 1fr)", gap: 16, alignItems: "start" }}>
+        <div className="stack">
+          {step === 0 && (
+            <>
+              <div className="panel stack-sm">
+                <div className="card-head">
+                  <h2>{zh ? "Step 1 · 从标准商品目录选择" : "Step 1 · Select Standard Products"}</h2>
+                  <button
+                    type="button"
+                    className="button sm"
+                    onClick={() => setShowHistoryPicker((v) => !v)}
+                  >
+                    {zh ? "从历史商品一键加入" : "Reuse from Product History"}
+                  </button>
+                </div>
+
+                {showHistoryPicker && (
+                  <div className="card flat stack-xs" style={{ padding: 12 }}>
+                    <strong>{zh ? "历史商品（重新按现价计算）" : "Product History (repriced live)"}</strong>
+                    {historyItems.length === 0 ? (
+                      <p className="muted small">
+                        {zh ? "暂无已核实的历史商品。" : "No verified product history items yet."}
+                      </p>
+                    ) : (
+                      historyItems.map((h) => (
+                        <div key={h.id} className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                          <div>
+                            <strong>{h.display_alias || (zh ? h.catalog_name_zh : h.catalog_name_en)}</strong>
+                            <span className="muted small"> · {h.catalog_code}</span>
+                          </div>
+                          <button
+                            type="button"
+                            className="button sm primary"
+                            disabled={busy || !h.current_sellable}
+                            onClick={() => void addFromHistory(h.id)}
+                          >
+                            {h.current_sellable
+                              ? zh
+                                ? "加入购物车"
+                                : "Add to Cart"
+                              : zh
+                                ? "类目未开放"
+                                : "Unavailable"}
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "end" }}>
+                  <label className="stack-xs">
+                    <span className="small muted">{zh ? "服务类型" : "Service"}</span>
+                    <select
+                      value={newServiceType}
+                      onChange={(e) => setNewServiceType(e.target.value as "inspection" | "compare" | "reference_match")}
+                    >
+                      <option value="inspection">{zh ? "标准验货 (Inspection)" : "Standard Inspection"}</option>
+                      <option value="compare">{zh ? "样品横向对比 (Compare)" : "Side-by-Side Compare"}</option>
+                      <option value="reference_match">{zh ? "确认样匹配 (Golden Match)" : "Golden Sample Match"}</option>
+                    </select>
+                  </label>
+                  <label className="stack-xs">
+                    <span className="small muted">{zh ? "拟质检件数" : "Units to Inspect"}</span>
+                    <input
+                      type="number"
+                      min={newServiceType === "compare" ? 2 : 1}
+                      max={10000}
+                      value={newQty}
+                      onChange={(e) => setNewQty(Math.max(1, Number(e.target.value || 1)))}
+                    />
+                  </label>
+                  <label className="row small" style={{ alignItems: "center", gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={newFullBatch}
+                      onChange={(e) => {
+                        setNewFullBatch(e.target.checked);
+                        if (e.target.checked && newInboundQty < newQty) setNewInboundQty(Math.max(50, newQty));
+                      }}
+                    />
+                    <span>{zh ? "整批到仓但仅抽检部分" : "Full batch inbound (inspect partial)"}</span>
+                  </label>
+                  {newFullBatch && (
+                    <label className="stack-xs">
+                      <span className="small muted">{zh ? "预计总到仓件数" : "Expected Inbound Qty"}</span>
+                      <input
+                        type="number"
+                        min={newQty}
+                        max={100000}
+                        value={newInboundQty}
+                        onChange={(e) => setNewInboundQty(Math.max(newQty, Number(e.target.value || newQty)))}
+                      />
+                    </label>
+                  )}
+                </div>
+
+                {newServiceType === "reference_match" && (
+                  <div className="card flat stack-xs" style={{ padding: 12 }}>
+                    <strong>{zh ? "选择有效确认样基准 (228A 契约门禁)" : "Select Callable Golden Sample Benchmark"}</strong>
+                    {!goldenSamples?.reference_match_capability_ready ? (
+                      <p className="muted small">
+                        {zh
+                          ? "当前确认样匹配能力尚未就绪，暂不开放匹配下单。"
+                          : "Golden Sample Matching capability is currently unavailable."}
+                      </p>
+                    ) : goldenSamples.callable_samples.length === 0 ? (
+                      <p className="muted small">
+                        {zh
+                          ? "您账户暂无处于有效已付托管期内的确认样。封存未付、冻结、到期或他人基准均不可调用；请先建立并激活确认样。"
+                          : "No active, paid, non-expired Golden Sample exists on your account. Sealed/unpaid, frozen, expired, or external benchmarks cannot be matched."}
+                      </p>
+                    ) : (
+                      <select value={selectedRefId} onChange={(e) => setSelectedRefId(e.target.value)}>
+                        {goldenSamples.callable_samples.map((gs) => (
+                          <option key={gs.reference_sample_id} value={gs.reference_sample_id}>
+                            {gs.item_code} (v{gs.version} · {gs.category_slug}{gs.seal_code ? ` · ${gs.seal_code}` : ""})
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {goldenSamples && goldenSamples.ineligible_samples.length > 0 && (
+                      <div className="small muted">
+                        {zh ? "不可调用确认样：" : "Ineligible benchmarks:"}{" "}
+                        {goldenSamples.ineligible_samples
+                          .map((s) => `${s.item_code} (${s.state}: ${s.ineligible_code})`)
+                          .join(" · ")}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <input
+                    type="search"
+                    placeholder={zh ? "搜索目录品类（如 T恤 / T-Shirt）…" : "Search catalog (e.g. T-Shirt, Hoodie)…"}
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    style={{ flex: "1 1 220px" }}
+                  />
+                  <button
+                    type="button"
+                    className={`button sm ${groupFilter === "all" ? "primary" : "ghost"}`}
+                    onClick={() => setGroupFilter("all")}
+                  >
+                    {zh ? "全部" : "All"}
+                  </button>
+                  {(catalog?.groups ?? []).map((g) => (
+                    <button
+                      key={g.group_code}
+                      type="button"
+                      className={`button sm ${groupFilter === g.group_code ? "primary" : "ghost"}`}
+                      onClick={() => setGroupFilter(g.group_code)}
+                    >
+                      {zh ? g.group_name_zh : g.group_name_en} ({g.count})
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid cols2">
+                  {filteredProducts.map((pt) => {
+                    const serviceSupported = pt.available_services.includes(newServiceType);
+                    const chosenRef = goldenSamples?.callable_samples.find(
+                      (s) => s.reference_sample_id === selectedRefId,
+                    );
+                    const refCategoryMatch = !chosenRef || chosenRef.category_slug === pt.category_slug;
+                    const refBlocked =
+                      newServiceType === "reference_match" &&
+                      (!goldenSamples?.reference_match_capability_ready || !chosenRef || !refCategoryMatch);
+                    return (
+                      <div key={pt.id} className="card flat" style={{ padding: 12 }}>
+                        <div className="row" style={{ justifyContent: "space-between", alignItems: "start" }}>
+                          <div>
+                            <strong>{zh ? pt.name_zh : pt.name_en}</strong>
+                            <div className="small muted">{zh ? pt.group_name_zh : pt.group_name_en}</div>
+                          </div>
+                          <strong>{fmtUsd(pt.unit_base_cents, locale, pt.manual_quote_required)}</strong>
+                        </div>
+                        <div className="row" style={{ justifyContent: "space-between", alignItems: "center", marginTop: 10 }}>
+                          <span className="small muted">
+                            {pt.billing_unit === "set" ? (zh ? "按套计价" : "per set") : zh ? "按件计价" : "per piece"}
+                          </span>
+                          <button
+                            type="button"
+                            className="button sm primary"
+                            disabled={busy || !catalog?.pricing_available || !serviceSupported || refBlocked}
+                            onClick={() => void addCatalogProductToCart(pt)}
+                          >
+                            {zh ? "+ 加入购物车" : "+ Add to Cart"}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {inactiveCategories.length > 0 && (
+                  <div className="small muted">
+                    {zh ? "暂未开放自助下单的类目：" : "Categories not yet active for checkout:"}{" "}
+                    {inactiveCategories.map((c) => `${c.labels?.[locale] ?? c.slug} (${c.status})`).join(" · ")}
+                  </div>
+                )}
+              </div>
+
+              {bundle.service_groups.length > 0 && (
+                <div className="panel stack-sm">
+                  <div className="card-head">
+                    <h2>{zh ? `当前购物车分组 (${bundle.service_groups.length})` : `Cart Service Groups (${bundle.service_groups.length})`}</h2>
+                    <button type="button" className="button primary sm" onClick={() => setStep(1)}>
+                      {zh ? "下一步：配置质检模块 →" : "Next: Configure Inspection →"}
+                    </button>
+                  </div>
+                  {bundle.service_groups.map((grp) => (
+                    <div key={grp.id} className="card flat stack-xs" style={{ padding: 12 }}>
+                      <div className="row" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
+                        <div>
+                          <strong>{grp.group_label}</strong>
+                          <span className="muted small"> · {grp.service_type}</span>
+                        </div>
+                        <div className="actions">
+                          <button type="button" className="button sm ghost" disabled={busy} onClick={() => void duplicateGroup(grp.id)}>
+                            {zh ? "复制分组" : "Duplicate"}
+                          </button>
+                          <button type="button" className="button sm danger" disabled={busy} onClick={() => void removeGroup(grp.id)}>
+                            {zh ? "移除" : "Remove"}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "end" }}>
+                        <label className="stack-xs">
+                          <span className="small muted">{zh ? "委托检测件数" : "Inspected Qty"}</span>
+                          <input
+                            type="number"
+                            min={grp.service_type === "compare" ? 2 : 1}
+                            max={grp.expected_inbound_qty}
+                            defaultValue={grp.purchased_base_inspection_qty}
+                            onBlur={(e) => {
+                              const nextPurchased = Math.max(1, Number(e.target.value || grp.purchased_base_inspection_qty));
+                              if (nextPurchased !== grp.purchased_base_inspection_qty) {
+                                void patchGroup(grp.id, {
+                                  purchased_base_inspection_qty: nextPurchased,
+                                  expected_inbound_qty: Math.max(grp.expected_inbound_qty, nextPurchased),
+                                });
+                              }
+                            }}
+                          />
+                        </label>
+                        <label className="stack-xs">
+                          <span className="small muted">{zh ? "预计总到仓件数" : "Expected Inbound Qty"}</span>
+                          <input
+                            type="number"
+                            min={grp.purchased_base_inspection_qty}
+                            defaultValue={grp.expected_inbound_qty}
+                            onBlur={(e) => {
+                              const nextIn = Math.max(grp.purchased_base_inspection_qty, Number(e.target.value || grp.expected_inbound_qty));
+                              if (nextIn !== grp.expected_inbound_qty) {
+                                void patchGroup(grp.id, {
+                                  expected_inbound_qty: nextIn,
+                                  is_full_batch_inbound: nextIn > grp.purchased_base_inspection_qty,
+                                });
+                              }
+                            }}
+                          />
+                        </label>
+                      </div>
+                      <details className="small">
+                        <summary>{zh ? "选填补充信息（SKU / 供应商别名 / 采购单 / 对比尺码确认）" : "Optional Info (SKU / Supplier Alias / PO / Compare Size Confirmation)"}</summary>
+                        <div className="row" style={{ gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+                          <input
+                            type="text"
+                            placeholder={zh ? "选填 SKU" : "Optional SKU"}
+                            defaultValue={grp.optional_sku_ref ?? ""}
+                            onBlur={(e) => void patchGroup(grp.id, { optional_sku_ref: e.target.value || null })}
+                          />
+                          <input
+                            type="text"
+                            placeholder={zh ? "选填供应商别名" : "Optional supplier alias"}
+                            defaultValue={grp.optional_supplier_alias ?? ""}
+                            onBlur={(e) => void patchGroup(grp.id, { optional_supplier_alias: e.target.value || null })}
+                          />
+                          <input
+                            type="text"
+                            placeholder={zh ? "选填采购单号" : "Optional PO ref"}
+                            defaultValue={grp.optional_po_ref ?? ""}
+                            onBlur={(e) => void patchGroup(grp.id, { optional_po_ref: e.target.value || null })}
+                          />
+                          {grp.service_type === "compare" && (
+                            <label className="row small" style={{ gap: 6 }}>
+                              <input
+                                type="checkbox"
+                                checked={grp.structure_answers?.size_mismatch_confirmed === true}
+                                onChange={(e) =>
+                                  void patchGroup(grp.id, {
+                                    structure_answers: {
+                                      ...(grp.structure_answers ?? {}),
+                                      size_mismatch_confirmed: e.target.checked,
+                                    },
+                                  })
+                                }
+                              />
+                              <span>{zh ? "若含不同尺码样品，本人确认仍作横向对比" : "Confirm comparability if samples use differing sizes"}</span>
+                            </label>
+                          )}
+                        </div>
+                      </details>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+
+          {step === 1 && (
+            <div className="panel stack-sm">
+              <div className="card-head">
+                <h2>{zh ? "Step 2 · 逐组配置质检模块与覆盖数量" : "Step 2 · Configure Modules & Coverage"}</h2>
+                <div className="actions">
+                  <button type="button" className="button sm ghost" onClick={() => setStep(0)}>
+                    ← {zh ? "返回选品" : "Back"}
+                  </button>
+                  <button
+                    type="button"
+                    className="button sm primary"
+                    onClick={async () => {
+                      setStep(2);
+                      if (bundle.cart?.id) await runReprice(bundle.cart.id).catch(() => {});
+                    }}
+                  >
+                    {zh ? "下一步：核对报价 →" : "Next: Review & Pay →"}
+                  </button>
+                </div>
+              </div>
+
+              {bundle.service_groups.map((grp) => {
+                const ptMeta = catalog?.product_types.find((p) => p.id === grp.catalog_product_type_id);
+                const applicableSet = new Set(ptMeta?.applicable_module_codes ?? []);
+                const eligibleGroupMods = (catalog?.modules ?? []).filter(
+                  (m) => m.code !== "M01" && applicableSet.has(m.code),
+                );
+                const threshold = catalog?.sampling_threshold ?? 20;
+                const covVisible =
+                  grp.purchased_base_inspection_qty >= threshold || Boolean(expandedCoverageGroups[grp.id]);
+
+                return (
+                  <div key={grp.id} className="card flat stack-sm" style={{ padding: 14 }}>
+                    <div className="row" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
+                      <div>
+                        <strong>{grp.group_label}</strong>
+                        <span className="muted small"> · {fmtUsd(grp.quoted_total_cents, locale, grp.manual_quote_required)}</span>
+                      </div>
+                      <div className="actions">
+                        {(["basic", "standard"] as const).map((pKey) => (
+                          <button
+                            key={pKey}
+                            type="button"
+                            className={`button sm ${grp.preset === pKey ? "primary" : "ghost"}`}
+                            disabled={busy}
+                            onClick={() => void applyPreset(grp, pKey)}
+                          >
+                            {pKey === "basic" ? (zh ? "Basic 基础" : "Basic") : zh ? "Standard 标准" : "Standard"}
+                          </button>
+                        ))}
+                        <Tag tone="outline">{grp.preset.toUpperCase()}</Tag>
+                        {bundle.service_groups.length > 1 && (
+                          <button
+                            type="button"
+                            className="button sm ghost"
+                            disabled={busy}
+                            onClick={() => void previewBatchApply(grp)}
+                          >
+                            {zh ? "应用至其他分组" : "Apply to All"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {grp.purchased_base_inspection_qty < threshold && (
+                      <div>
+                        <button
+                          type="button"
+                          className="button sm ghost"
+                          onClick={() =>
+                            setExpandedCoverageGroups((prev) => ({ ...prev, [grp.id]: !prev[grp.id] }))
+                          }
+                        >
+                          {covVisible
+                            ? zh
+                              ? "收起逐模块覆盖件数设置"
+                              : "Hide per-module coverage"
+                            : zh
+                              ? "自定义加项抽检件数"
+                              : "Customize quantity"}
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="stack-xs">
+                      {eligibleGroupMods.map((mod) => {
+                        const activeCov = grp.module_coverages.find((c) => c.module_code === mod.code);
+                        return (
+                          <div key={mod.code} className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", padding: "6px 0", borderBottom: "1px dashed #e2e8f0" }}>
+                            <label className="row" style={{ gap: 8, alignItems: "center" }}>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(activeCov)}
+                                disabled={busy}
+                                onChange={() => void toggleGroupModule(grp, mod)}
+                              />
+                              <span>
+                                <strong>{zh ? mod.name_zh : mod.name_en}</strong>
+                                <span className="muted small"> ({mod.code})</span>
+                              </span>
+                            </label>
+                            {activeCov && covVisible && (
+                              <div className="row small" style={{ gap: 8, alignItems: "center" }}>
+                                <label className="row" style={{ gap: 4 }}>
+                                  <span className="muted">{zh ? "覆盖件数" : "Qty"}</span>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={grp.purchased_base_inspection_qty}
+                                    defaultValue={activeCov.coverage_qty}
+                                    style={{ width: 72 }}
+                                    onBlur={(e) => {
+                                      const nextQty = Math.max(
+                                        1,
+                                        Math.min(grp.purchased_base_inspection_qty, Number(e.target.value || activeCov.coverage_qty)),
+                                      );
+                                      if (nextQty === activeCov.coverage_qty) return;
+                                      const updated = grp.module_coverages.map((c) =>
+                                        c.module_code === mod.code ? { ...c, coverage_qty: nextQty } : c,
+                                      );
+                                      void patchGroup(grp.id, {
+                                        preset: "custom",
+                                        module_coverages: buildCoveragesPayload(grp, updated),
+                                      });
+                                    }}
+                                  />
+                                </label>
+                                <select
+                                  value={activeCov.overlap_mode}
+                                  onChange={(e) => {
+                                    const mode = e.target.value as "allow_overlap" | "dedicated_sample";
+                                    const updated = grp.module_coverages.map((c) =>
+                                      c.module_code === mod.code ? { ...c, overlap_mode: mode } : c,
+                                    );
+                                    void patchGroup(grp.id, {
+                                      preset: "custom",
+                                      module_coverages: buildCoveragesPayload(grp, updated),
+                                    });
+                                  }}
+                                >
+                                  <option value="allow_overlap">{zh ? "允许同件重叠" : "Allow sample overlap"}</option>
+                                  <option value="dedicated_sample">{zh ? "独立专样检测" : "Dedicated sample"}</option>
+                                </select>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {eligibleGroupMods.some(
+                      (m) => m.requires_customer_authorization && grp.module_coverages.some((c) => c.module_code === m.code),
+                    ) && (
+                      <label className="row small" style={{ gap: 6 }}>
+                        <input
+                          type="checkbox"
+                          checked={grp.customer_authorized_destructive}
+                          onChange={(e) =>
+                            void patchGroup(grp.id, { customer_authorized_destructive: e.target.checked })
+                          }
+                        />
+                        <span>{zh ? "授权对所选抽检件执行破坏性验证" : "Authorize destructive testing on selected units"}</span>
+                      </label>
+                    )}
+                  </div>
+                );
+              })}
+
+              {batchPreview && (
+                <div className="card flat stack-xs" style={{ padding: 12, borderColor: "#3b82f6" }}>
+                  <strong>{zh ? "批量复制模块预览（兼容校验与价格差额）" : "Batch Apply Preview"}</strong>
+                  {batchPreview.map((p) => (
+                    <div key={p.group_id} className="small">
+                      <strong>{p.group_label}</strong>: {zh ? "将应用" : "Applies"} [{p.applied_module_codes.join(", ") || "M01"}] · {zh ? "新小计" : "Next subtotal"} {fmtUsd(p.next_total_cents, locale)}
+                      {p.skipped_modules?.length > 0 && (
+                        <span className="muted"> ({zh ? "跳过不兼容：" : "Skipped: "} {p.skipped_modules.map((s: any) => s.module_code).join(", ")})</span>
+                      )}
+                    </div>
+                  ))}
+                  <div className="actions">
+                    <button type="button" className="button sm primary" disabled={busy} onClick={() => void confirmBatchApply()}>
+                      {zh ? "确认应用" : "Confirm Apply"}
+                    </button>
+                    <button type="button" className="button sm ghost" onClick={() => setBatchPreview(null)}>
+                      {zh ? "取消" : "Cancel"}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {step === 2 && (
+            <div className="panel stack-sm">
+              <div className="card-head">
+                <h2>{zh ? "Step 3 · 核对交付语言、条款与确认" : "Step 3 · Review & Pay"}</h2>
+                <button type="button" className="button sm ghost" onClick={() => setStep(1)}>
+                  ← {zh ? "返回配置" : "Back"}
+                </button>
+              </div>
+
+              {summary?.price_changed && (
+                <div className="card flat stack-xs" style={{ padding: 12, borderColor: "#f59e0b" }}>
+                  <strong>{zh ? "价格或价目版本已更新" : "Pricing updated since last preview"}</strong>
+                  <label className="row small" style={{ gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={confirmPriceChange}
+                      onChange={(e) => setConfirmPriceChange(e.target.checked)}
+                    />
+                    <span>
+                      {zh
+                        ? `本人确认最新合计金额 ${fmtUsd(summary.total_cents, locale)}`
+                        : `I confirm the updated checkout total ${fmtUsd(summary.total_cents, locale)}`}
+                    </span>
+                  </label>
+                </div>
+              )}
+
+              <div className="card flat stack-xs" style={{ padding: 12 }}>
+                <strong>{zh ? "报告交付语言（与当前界面语言解耦）" : "Report Delivery Language (decoupled from UI language)"}</strong>
+                <div className="row" style={{ gap: 12, flexWrap: "wrap" }}>
+                  {[
+                    ["en", "English"],
+                    ["zh", "简体中文"],
+                    ["both", zh ? "双语各一份 (Both)" : "Both (English + 简体中文)"],
+                  ].map(([val, label]) => (
+                    <label key={val} className="row small" style={{ gap: 6 }}>
+                      <input
+                        type="radio"
+                        name="report_locale_choice"
+                        checked={reportLocaleChoice === val}
+                        disabled={busy}
+                        onChange={() => void updateReportLocaleChoice(val as "en" | "zh" | "both")}
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              <div className="card flat stack-xs" style={{ padding: 12 }}>
+                <strong>{zh ? "结账前必读确认" : "Required Pre-Checkout Acknowledgements"}</strong>
+                {[
+                  ["terms_accepted", zh ? "同意平台《服务条款》及退改政策" : "Accept Terms of Service & cancellation rules"],
+                  ["scope_limitations_accepted", zh ? "已知悉实际检验按选定样品执行，不含实验室认证" : "Understand inspection scope & non-lab boundaries"],
+                  ["storage_policy_accepted", zh ? "已知悉报告发布后享 15 天免费保管及超期计费规则" : "Accept 15-day post-report free storage & overdue rules"],
+                  ["no_aql_certification_accepted", zh ? "已知悉样品覆盖率报告不代表全批 AQL 质量认证" : "Acknowledge report verifies only submitted units (not AQL certification)"],
+                ].map(([key, label]) => (
+                  <label key={key} className="row small" style={{ gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(acks[key as keyof typeof acks])}
+                      onChange={(e) => setAcks((prev) => ({ ...prev, [key]: e.target.checked }))}
+                    />
+                    <span>{label}</span>
+                  </label>
+                ))}
+              </div>
+
+              {summary?.manual_quote_required ? (
+                <div className="card flat stack-xs" style={{ padding: 12, borderColor: "#d9534f" }}>
+                  <strong>{zh ? "需转人工结构化报价" : "Structured Manual Quote Required"}</strong>
+                  <p className="small muted">{summary.manual_quote_reasons.join(" · ")}</p>
+                  <Link className="button primary sm" href={zh ? "/zh/contact" : "/contact"}>
+                    {zh ? "前往提交人工报价咨询" : "Request Structured Manual Quote"}
+                  </Link>
+                </div>
+              ) : (
+                <div className="actions">
+                  <button
+                    type="button"
+                    className="button primary lg"
+                    disabled={busy || bundle.service_groups.length === 0}
+                    onClick={() => void handleCheckoutSubmit()}
+                  >
+                    {zh ? "确认商业快照并进入付款准备" : "Confirm Quote & Proceed to Payment Handoff"}
+                  </button>
+                </div>
+              )}
+
+              {checkoutResult && (
+                <div className="card flat stack-xs" style={{ padding: 12, borderColor: "#2e7d32" }}>
+                  <strong>{zh ? "已锁定报价快照（等待支付收单执行 · TASK-207）" : "Checkout Snapshot Frozen (Awaiting Payment Execution · TASK-207)"}</strong>
+                  <div className="small muted">
+                    {zh ? "合计：" : "Frozen Total: "}
+                    {fmtUsd(checkoutResult.payment_handoff?.total_cents, locale)} ·{" "}
+                    {checkoutResult.payment_handoff?.settlement_status}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <aside className="panel desktop-sticky-summary" style={{ position: "sticky", top: 16 }}>
+          {summaryPanelContent}
+        </aside>
+      </div>
+    </section>
+  );
+}

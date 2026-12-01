@@ -377,7 +377,7 @@ export function categoryIconName(value:string):string {
   return "packages";
 }
 const navIcons:Record<string,string>={
-  "/account":"overview","/orders":"orders","/orders/new":"add","/actions":"actions","/reports":"reports",
+  "/account":"overview","/orders":"orders","/orders/new":"add","/cart":"add","/product-history":"catalog","/actions":"actions","/reports":"reports",
   "/parcels":"packages","/items":"items","/account/billing":"payments","/billing":"payments",
   "/account/notifications":"notifications","/notifications":"notifications","/support":"support",
   "/wh":"overview","/wh/scan":"scan","/wh/intake":"intake","/wh/packages":"packages","/wh/samples":"items",
@@ -399,7 +399,7 @@ export function PlatformIcon({name}:{name:string}) {
 
 const navigationSections = {
   customer: [
-    ["Orders & Inspections",["/orders/new","/orders","/actions","/reports"]],
+    ["Orders & Inspections",["/orders/new","/orders","/product-history","/actions","/reports"]],
     ["Samples & Logistics",["/parcels","/items"]],
     ["Account",["/account","/account/billing","/account/notifications","/support"]],
   ],

@@ -3,6 +3,8 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { CustomerActions, CustomerDesk, DemoCheckout, NewOrder, OrderFulfillment, OrderView, ReportView, TrackView } from "./customer";
+import { CustomerInspectionCart } from "./customer-cart";
+import { CustomerProductHistory } from "./customer-product-history";
 import { AdminDesk, LogisticsConfiguration, LogisticsDesk, TaskView, WarehouseDesk, WarehouseDispatchBatch, WarehouseItemView, WarehousePackageView, WarehouseScan } from "./staff";
 import { AdminCustomerDetail, AdminCustomersDirectory } from "./admin-customers";
 import { AdminPaymentDetail, AdminRefundDetail } from "./admin-finance";
@@ -46,6 +48,8 @@ const CUSTOMER_TAB_KEYS: Record<string, string> = {
   "/account": "tab.customer.account",
   "/orders": "tab.customer.orders",
   "/orders/new": "tab.customer.newOrder",
+  "/cart": "tab.customer.cart",
+  "/product-history": "tab.customer.productHistory",
   "/parcels": "tab.customer.parcels",
   "/items": "tab.customer.items",
   "/reports": "tab.customer.reports",
@@ -194,7 +198,14 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
       </button>}
       <Link className={demo?"button":"button primary"} href={withDestination("/login",customerDestination(target))}>Sign in as a customer</Link>
     </div></section>;
-  else if(route.view==="new-order") content=<NewOrder key={a.id+target} customerId={a.id} demo={demo}/>;
+  else if(route.view==="customer-cart") content=<CustomerInspectionCart key={a.id+target} customerId={a.id}/>;
+  else if(route.view==="product-history") content=<CustomerProductHistory key={a.id}/>;
+  else if(route.view==="new-order") {
+    const legacyMode=/[?&](?:draft|offer|legacy)=/.test(target);
+    content=legacyMode
+      ? <NewOrder key={a.id+target} customerId={a.id} demo={demo}/>
+      : <CustomerInspectionCart key={a.id+target} customerId={a.id}/>;
+  }
   else if(route.view==="customer-actions") content=<CustomerActions/>;
   else if(route.view==="customer-case") content=<CustomerCase key={route.recordId??route.id} id={route.recordId??route.id} order={route.recordId?route.id:undefined}/>;
   else if((route.view==="order-quote"||route.view==="order-shipment")&&route.recordId) content=<OrderFulfillment key={route.recordId} order={route.id} id={route.recordId} kind={route.view==="order-quote"?"quotes":"shipments"}/>;

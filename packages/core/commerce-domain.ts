@@ -12,11 +12,10 @@ import {
   type Actor,
 } from "./common";
 import {
-  calculateUnifiedQuote,
-  loadCatalogPricingContext,
-  quoteRequestSchema,
-  resolveCurrentEffectiveVersion,
-} from "./pricing-engine";
+  assertOrgCommerceActive,
+  validateServiceGroupEligibility,
+  type CartPreset,
+} from "./commerce-cart";
 
 export const SUPPORTED_COMMERCE_LOCALES = ["en-US", "zh-CN"] as const;
 export type CommerceLocale = (typeof SUPPORTED_COMMERCE_LOCALES)[number];
@@ -99,6 +98,9 @@ export const precipitateHistoryProductSchema = z.object({
   provenance: z.enum(["auto_precipitated", "customer_confirmed_link"]).default("auto_precipitated"),
   source_order_id: z.string().uuid().nullable().optional(),
   source_warehouse_item_id: z.string().uuid().nullable().optional(),
+  authorized_photo_media_id: z.string().uuid().nullable().optional(),
+  source_report_version_id: z.string().uuid().nullable().optional(),
+  reference_sample_id: z.string().uuid().nullable().optional(),
   rationale: z.string().trim().max(500).optional(),
 }).strict();
 
@@ -156,6 +158,9 @@ export const addCartServiceGroupSchema = z.object({
   uninspected_custody_policy: z.record(z.string(), z.unknown()).optional(),
   sampling_strategy: z.enum(SAMPLING_STRATEGIES).default("full"),
   sampling_plan: z.record(z.string(), z.unknown()).optional(),
+  preset: z.enum(["basic", "standard", "custom"]).default("custom"),
+  customer_authorized_destructive: z.boolean().default(false),
+  archive_new_golden_samples: z.number().int().min(0).max(20).default(0),
   pricing_book_version_id: z.string().uuid().nullable().optional(),
   pricing_quote_id: z.string().uuid().nullable().optional(),
   quoted_total_cents: z.number().int().min(0).nullable().optional(),
@@ -203,24 +208,6 @@ async function ensureReceivingCodeHistoryForOrg(db: DB, orgId: string): Promise<
      ON CONFLICT (receiving_code) DO NOTHING`,
     [orgId],
   );
-}
-
-async function assertOrgCommerceActive(db: DB, orgId: string): Promise<void> {
-  const row = firstRow(
-    await db.query<{ service_restriction_status: string; service_restriction_reason: string | null }>(
-      `SELECT service_restriction_status, service_restriction_reason
-       FROM customer_b2b_profiles
-       WHERE org_id = $1`,
-      [orgId],
-    ),
-  );
-  if (row && row.service_restriction_status !== "active") {
-    throw new Problem(
-      "ACCOUNT_SERVICE_RESTRICTED",
-      `Organization commerce access is '${row.service_restriction_status}'${row.service_restriction_reason ? `: ${row.service_restriction_reason}` : "."}`,
-      403,
-    );
-  }
 }
 
 // ============================================================================
@@ -684,17 +671,30 @@ export async function listCustomerProductHistory(
     await db.query<Record<string, unknown>>(
       `SELECT h.*,
               c.code AS catalog_code,
+              c.category_slug AS category_slug,
               c.name_en AS catalog_name_en,
-              c.name_zh AS catalog_name_zh
+              c.name_zh AS catalog_name_zh,
+              (c.status = 'published' AND c.public_sellable AND c.capability_status = 'ready' AND cat.status = 'ACTIVE') AS current_sellable,
+              o.public_no AS linked_order_public_no,
+              o.state AS linked_order_state
        FROM customer_product_history h
        JOIN catalog_product_types c ON c.id = h.catalog_product_type_id
+       JOIN categories cat ON cat.slug = c.category_slug
+       LEFT JOIN orders o ON o.id = h.source_order_id AND o.org_id = h.org_id
        WHERE h.org_id = $1
          AND ($2::boolean OR h.archived = false)
        ORDER BY h.favorite DESC, h.updated_at DESC`,
       [orgId, includeArchived],
     )
   ).rows;
-  return { items: rows };
+  // Non-merged candidate hints (same catalog product type, distinct records remain separate unless user explicitly acts)
+  const items = rows.map((row) => ({
+    ...row,
+    candidate_same_category_ids: rows
+      .filter((other) => other.id !== row.id && other.catalog_product_type_id === row.catalog_product_type_id)
+      .map((other) => String(other.id)),
+  }));
+  return { items };
 }
 
 export async function precipitateCustomerProductHistory(
@@ -716,9 +716,18 @@ export async function precipitateCustomerProductHistory(
 
   if (input.source_order_id) {
     const ownedOrder = firstRow(
-      await db.query<{ id: string }>(`SELECT id FROM orders WHERE id = $1 AND org_id = $2`, [input.source_order_id, orgId]),
+      await db.query<{ id: string; state: string }>(
+        `SELECT id, state FROM orders WHERE id = $1 AND org_id = $2`,
+        [input.source_order_id, orgId],
+      ),
     );
     guard(ownedOrder, "CROSS_TENANT_FORBIDDEN", "Referenced source order does not belong to this customer organization.", 403);
+    guard(
+      !["draft", "awaiting_payment", "cancelled"].includes(ownedOrder.state),
+      "ORDER_NOT_VERIFIED_FOR_HISTORY",
+      `Order in state '${ownedOrder.state}' is a draft/unpaid/cancelled record and cannot precipitate into verified Product History.`,
+      422,
+    );
   }
   if (input.source_warehouse_item_id) {
     const ownedItem = firstRow(
@@ -734,16 +743,71 @@ export async function precipitateCustomerProductHistory(
       403,
     );
   }
+  if (input.authorized_photo_media_id) {
+    const ownedMedia = firstRow(
+      await db.query<{ id: string }>(
+        `SELECT id FROM media_assets WHERE id = $1 AND org_id = $2 AND status = 'ready'`,
+        [input.authorized_photo_media_id, orgId],
+      ),
+    );
+    guard(
+      ownedMedia,
+      "CROSS_TENANT_FORBIDDEN",
+      "Referenced authorized photo does not belong to this customer organization or is not ready.",
+      403,
+    );
+  }
+  if (input.reference_sample_id) {
+    const ownedRef = firstRow(
+      await db.query<{ id: string }>(
+        `SELECT id FROM reference_samples WHERE id = $1 AND org_id = $2`,
+        [input.reference_sample_id, orgId],
+      ),
+    );
+    guard(
+      ownedRef,
+      "CROSS_TENANT_FORBIDDEN",
+      "Referenced golden sample does not belong to this customer organization.",
+      403,
+    );
+  }
+  if (input.source_report_version_id) {
+    const ownedReportVer = firstRow(
+      await db.query<{ id: string }>(
+        `SELECT rv.id
+         FROM report_versions rv
+         JOIN reports r ON r.id = rv.report_id
+         JOIN orders o ON o.id = r.order_id
+         WHERE rv.id = $1 AND o.org_id = $2`,
+        [input.source_report_version_id, orgId],
+      ),
+    );
+    guard(
+      ownedReportVer,
+      "CROSS_TENANT_FORBIDDEN",
+      "Referenced report version does not belong to this customer organization.",
+      403,
+    );
+  }
 
   const inserted = firstRow(
     await db.query<Record<string, unknown>>(
       `INSERT INTO customer_product_history (
          org_id, catalog_product_type_id, display_alias, notes, supplier_alias,
          external_sku_ref, color_size_hint, spec_snapshot, default_module_codes,
-         provenance, source_order_id, source_warehouse_item_id, created_by
+         provenance, source_order_id, source_warehouse_item_id,
+         authorized_photo_media_id, source_report_version_id, reference_sample_id, created_by
        ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::text[], $10, $11, $12, $13
+         $1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::text[], $10, $11, $12, $13, $14, $15, $16
        )
+       ON CONFLICT (org_id, source_order_id, source_warehouse_item_id)
+       WHERE source_order_id IS NOT NULL AND source_warehouse_item_id IS NOT NULL
+       DO UPDATE SET
+         spec_snapshot = COALESCE(NULLIF(EXCLUDED.spec_snapshot, '{}'::jsonb), customer_product_history.spec_snapshot),
+         authorized_photo_media_id = COALESCE(EXCLUDED.authorized_photo_media_id, customer_product_history.authorized_photo_media_id),
+         source_report_version_id = COALESCE(EXCLUDED.source_report_version_id, customer_product_history.source_report_version_id),
+         reference_sample_id = COALESCE(EXCLUDED.reference_sample_id, customer_product_history.reference_sample_id),
+         updated_at = now()
        RETURNING *`,
       [
         orgId,
@@ -758,6 +822,9 @@ export async function precipitateCustomerProductHistory(
         input.provenance,
         input.source_order_id ?? null,
         input.source_warehouse_item_id ?? null,
+        input.authorized_photo_media_id ?? null,
+        input.source_report_version_id ?? null,
+        input.reference_sample_id ?? null,
         actor.id,
       ],
     ),
@@ -1100,32 +1167,8 @@ export async function addCartServiceGroup(
     409,
   );
 
-  guard(
-    input.purchased_base_inspection_qty <= input.expected_inbound_qty,
-    "INVALID_COVERAGE_QUANTITY",
-    "purchased_base_inspection_qty cannot exceed expected_inbound_qty.",
-    422,
-  );
-
   const isFullBatchInbound =
     input.is_full_batch_inbound ?? input.expected_inbound_qty > input.purchased_base_inspection_qty;
-  if (input.expected_inbound_qty > input.purchased_base_inspection_qty) {
-    guard(
-      isFullBatchInbound,
-      "FULL_BATCH_DECLARATION_REQUIRED",
-      "When expected_inbound_qty exceeds purchased_base_inspection_qty, is_full_batch_inbound must be true.",
-      422,
-    );
-  }
-
-  // Validate standard catalog product exists (NO product profile/SKU/PO required!)
-  const catalog = firstRow(
-    await db.query<{ id: string; code: string; name_en: string; name_zh: string }>(
-      `SELECT id, code, name_en, name_zh FROM catalog_product_types WHERE id = $1`,
-      [input.catalog_product_type_id],
-    ),
-  );
-  guard(catalog, "CATALOG_PRODUCT_NOT_FOUND", "Standard catalog product type not found.", 404);
 
   // If optional history_product_id is supplied, enforce strict same-org ownership
   if (input.history_product_id) {
@@ -1143,243 +1186,23 @@ export async function addCartServiceGroup(
     );
   }
 
-  // If optional reference_sample_id is supplied, enforce strict same-org ownership
-  if (input.reference_sample_id) {
-    const refSample = firstRow(
-      await db.query<{ id: string }>(
-        `SELECT id FROM reference_samples WHERE id = $1 AND org_id = $2`,
-        [input.reference_sample_id, orgId],
-      ),
-    );
-    guard(
-      refSample,
-      "CROSS_TENANT_FORBIDDEN",
-      "Referenced golden sample does not belong to this customer organization.",
-      403,
-    );
-  }
-
-  for (const cov of input.module_coverages ?? []) {
-    guard(
-      cov.coverage_qty <= input.expected_inbound_qty,
-      "MODULE_COVERAGE_EXCEEDS_INBOUND",
-      `Module ${cov.module_code} coverage_qty (${cov.coverage_qty}) cannot exceed expected_inbound_qty (${input.expected_inbound_qty}).`,
-      422,
-    );
-    guard(
-      cov.subtotal_cents === cov.coverage_qty * cov.unit_cents,
-      "INVALID_COVERAGE_SUBTOTAL",
-      `Module ${cov.module_code} subtotal_cents must equal coverage_qty * unit_cents.`,
-      422,
-    );
-  }
-
-  // Resolve authoritative server-side pricing (NEVER trust client-supplied prices)
-  let resolvedBookVersionId: string | null = null;
-  let resolvedTotalCents: number | null = null;
-  const resolvedModulePricing = new Map<
-    string,
-    { unit_cents: number; subtotal_cents: number; snapshot: Record<string, unknown> }
-  >();
-
-  if (input.pricing_quote_id) {
-    const pqRow = firstRow(
-      await db.query<{
-        id: string;
-        org_id: string | null;
-        book_version_id: string;
-        quote_kind: string;
-        service_type: string;
-        status: string;
-        manual_quote_required: boolean;
-        request_payload: Record<string, unknown>;
-        line_items: Array<Record<string, any>>;
-        total_cents: number;
-        expires_at: string | null;
-      }>(
-        `SELECT id, org_id, book_version_id, quote_kind, service_type, status,
-                manual_quote_required, request_payload, line_items, total_cents, expires_at
-         FROM pricing_quotes
-         WHERE id = $1`,
-        [input.pricing_quote_id],
-      ),
-    );
-    guard(
-      pqRow && pqRow.org_id === orgId,
-      "CROSS_TENANT_FORBIDDEN",
-      "Referenced pricing quote does not belong to this customer organization.",
-      403,
-    );
-    guard(
-      pqRow.quote_kind !== "simulation",
-      "INVALID_QUOTE_KIND",
-      "Simulation pricing quotes cannot be attached to a commerce service group.",
-      422,
-    );
-    guard(
-      pqRow.status === "open" || pqRow.status === "locked",
-      "QUOTE_STATUS_INVALID",
-      `Referenced pricing quote status '${pqRow.status}' cannot be used.`,
-      409,
-    );
-    guard(
-      !pqRow.expires_at || new Date(pqRow.expires_at).getTime() > Date.now(),
-      "QUOTE_EXPIRED",
-      "Referenced pricing quote has expired.",
-      409,
-    );
-    guard(
-      !pqRow.manual_quote_required,
-      "MANUAL_QUOTE_REQUIRED",
-      "A quote requiring manual staff pricing review cannot be auto-attached as a self-serve price.",
-      422,
-    );
-    const rp = (pqRow.request_payload ?? {}) as Record<string, unknown>;
-    guard(
-      pqRow.service_type === input.service_type &&
-        rp.product_type_code === catalog.code &&
-        Number(rp.base_qty) === input.purchased_base_inspection_qty,
-      "QUOTE_SCOPE_MISMATCH",
-      "Referenced pricing quote service_type, product_type_code, or base_qty does not match this service group.",
-      409,
-    );
-    const quoteModMap = new Map<string, number>();
-    const rawMods = Array.isArray(rp.modules) ? (rp.modules as Array<Record<string, unknown>>) : [];
-    for (const rm of rawMods) {
-      const code = String(rm.module_code ?? "");
-      if (!code || code === "M01") continue;
-      const qty = Number(rm.coverage_qty ?? (rm.coverage_mode === "exact_count" ? rm.coverage_qty : 0));
-      quoteModMap.set(code, (quoteModMap.get(code) ?? 0) + qty);
-    }
-    const reqModMap = new Map<string, number>();
-    for (const cov of input.module_coverages ?? []) {
-      if (cov.module_code === "M01") continue;
-      reqModMap.set(cov.module_code, (reqModMap.get(cov.module_code) ?? 0) + cov.coverage_qty);
-    }
-    const modMismatch =
-      quoteModMap.size !== reqModMap.size ||
-      Array.from(reqModMap.entries()).some(([k, qty]) => quoteModMap.get(k) !== qty);
-    guard(
-      !modMismatch,
-      "QUOTE_SCOPE_MISMATCH",
-      "Referenced pricing quote module coverages do not match this service group.",
-      409,
-    );
-
-    if (input.quoted_total_cents !== undefined && input.quoted_total_cents !== null) {
-      guard(
-        input.quoted_total_cents === Number(pqRow.total_cents),
-        "AMOUNT_MISMATCH",
-        "Client quoted_total_cents does not match authoritative pricing quote.",
-        409,
-      );
-    }
-    resolvedBookVersionId = pqRow.book_version_id;
-    resolvedTotalCents = Number(pqRow.total_cents);
-    const quoteLines = Array.isArray(pqRow.line_items) ? pqRow.line_items : [];
-    for (const cov of input.module_coverages ?? []) {
-      const li =
-        cov.module_code === "M01"
-          ? quoteLines.find((item) => item.module_code === "M01")
-          : quoteLines.find((item) => item.module_code === cov.module_code);
-      if (li) {
-        const unitCents =
-          Number(li.quantity) === cov.coverage_qty
-            ? Number(li.unit_cents)
-            : Math.floor(Number(li.amount_cents) / cov.coverage_qty);
-        resolvedModulePricing.set(cov.module_code, {
-          unit_cents: unitCents,
-          subtotal_cents: unitCents * cov.coverage_qty,
-          snapshot: {
-            ...(cov.pricing_snapshot ?? {}),
-            pricing_quote_id: pqRow.id,
-            book_version_id: pqRow.book_version_id,
-            option_code: li.option_code,
-            source_rule: li.source_rule,
-            server_amount_cents: li.amount_cents,
-          },
-        });
-      }
-    }
-  } else {
-    const effectiveVer = await resolveCurrentEffectiveVersion(db);
-    const catalogCtx = await loadCatalogPricingContext(db, catalog.code);
-    const catalogSellable =
-      catalogCtx.category_status.toUpperCase() === "ACTIVE" &&
-      catalogCtx.product_type_status === "published" &&
-      catalogCtx.public_sellable &&
-      catalogCtx.capability_status === "ready";
-
-    if (effectiveVer && catalogSellable) {
-      const snap = effectiveVer.effective_snapshot ?? {};
-      const modDefs = (snap.module_rates ?? {}) as Record<string, { default_option?: string }>;
-      const calcModules = (input.module_coverages ?? [])
-        .filter((cov) => cov.module_code !== "M01")
-        .map((cov) => {
-          const requestedOpt =
-            typeof cov.pricing_snapshot?.option_code === "string" ? cov.pricing_snapshot.option_code : undefined;
-          const optionCode = requestedOpt ?? modDefs[cov.module_code]?.default_option;
-          return {
-            module_code: cov.module_code,
-            ...(optionCode ? { option_code: optionCode } : {}),
-            coverage_mode: "exact_count" as const,
-            coverage_qty: cov.coverage_qty,
-          };
-        });
-
-      const calc = calculateUnifiedQuote(
-        snap,
-        catalogCtx,
-        quoteRequestSchema.parse({
-          service_type: input.service_type,
-          product_type_code: catalog.code,
-          base_qty: input.purchased_base_inspection_qty,
-          org_id: orgId,
-          modules: calcModules,
-          quote_kind: "formal",
-          allow_unpublished_catalog_in_sim: false,
-          promo_codes: [],
-        }),
-        { callerIsStaff: false },
-      );
-
-      if (!calc.manual_quote_required) {
-        if (input.quoted_total_cents !== undefined && input.quoted_total_cents !== null) {
-          guard(
-            input.quoted_total_cents === calc.total_cents,
-            "AMOUNT_MISMATCH",
-            "Client quoted_total_cents does not match server pricing calculation.",
-            409,
-          );
-        }
-        resolvedBookVersionId = effectiveVer.version_id;
-        resolvedTotalCents = calc.total_cents;
-        for (const cov of input.module_coverages ?? []) {
-          const lineItem =
-            cov.module_code === "M01"
-              ? calc.line_items.find((li) => li.module_code === "M01")
-              : calc.line_items.find((li) => li.module_code === cov.module_code);
-          if (lineItem) {
-            const unitCents =
-              lineItem.quantity === cov.coverage_qty
-                ? lineItem.unit_cents
-                : Math.floor(lineItem.amount_cents / cov.coverage_qty);
-            resolvedModulePricing.set(cov.module_code, {
-              unit_cents: unitCents,
-              subtotal_cents: unitCents * cov.coverage_qty,
-              snapshot: {
-                ...(cov.pricing_snapshot ?? {}),
-                book_version_id: effectiveVer.version_id,
-                option_code: lineItem.option_code,
-                source_rule: lineItem.source_rule,
-                server_amount_cents: lineItem.amount_cents,
-              },
-            });
-          }
-        }
-      }
-    }
-  }
+  // Single authoritative eligibility, TASK-228A benchmark & pricing gate
+  const validated = await validateServiceGroupEligibility(db, orgId, {
+    service_type: input.service_type,
+    catalog_product_type_id: input.catalog_product_type_id,
+    reference_sample_id: input.reference_sample_id ?? null,
+    expected_inbound_qty: input.expected_inbound_qty,
+    purchased_base_inspection_qty: input.purchased_base_inspection_qty,
+    is_full_batch_inbound: isFullBatchInbound,
+    optional_variant_matrix: input.optional_variant_matrix,
+    structure_answers: input.structure_answers,
+    preset: (input.preset ?? "custom") as CartPreset,
+    customer_authorized_destructive: input.customer_authorized_destructive ?? false,
+    archive_new_golden_samples: input.archive_new_golden_samples ?? 0,
+    module_coverages: input.module_coverages,
+    pricing_quote_id: input.pricing_quote_id ?? null,
+    quoted_total_cents: input.quoted_total_cents ?? null,
+  });
 
   const existingCount = firstRow(
     await db.query<{ cnt: string }>(
@@ -1387,7 +1210,7 @@ export async function addCartServiceGroup(
       [cartId, orgId],
     ),
   );
-  const autoLabel = `${catalog.name_en} Group ${Number(existingCount?.cnt ?? "0") + 1}`;
+  const autoLabel = `${validated.catalog.name_en} Group ${Number(existingCount?.cnt ?? "0") + 1}`;
 
   const group = firstRow(
     await db.query<Record<string, unknown>>(
@@ -1397,10 +1220,12 @@ export async function addCartServiceGroup(
          optional_po_ref, optional_variant_matrix, structure_answers,
          expected_inbound_qty, purchased_base_inspection_qty, is_full_batch_inbound,
          uninspected_custody_policy, sampling_strategy, sampling_plan,
+         preset, customer_authorized_destructive, archive_new_golden_samples,
+         locked_benchmark_version, manual_quote_required, manual_quote_reasons,
          pricing_book_version_id, pricing_quote_id, quoted_total_cents
        ) VALUES (
          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb,
-         $13, $14, $15, $16::jsonb, $17, $18::jsonb, $19, $20, $21
+         $13, $14, $15, $16::jsonb, $17, $18::jsonb, $19, $20, $21, $22, $23, $24::jsonb, $25, $26, $27
        )
        RETURNING *`,
       [
@@ -1422,19 +1247,21 @@ export async function addCartServiceGroup(
         JSON.stringify(input.uninspected_custody_policy ?? {}),
         input.sampling_strategy,
         JSON.stringify(input.sampling_plan ?? {}),
-        resolvedBookVersionId,
+        input.preset ?? "custom",
+        input.customer_authorized_destructive ?? false,
+        input.archive_new_golden_samples ?? 0,
+        validated.locked_benchmark_version,
+        validated.manual_quote_required,
+        JSON.stringify(validated.manual_quote_reasons),
+        validated.resolved_book_version_id,
         input.pricing_quote_id ?? null,
-        resolvedTotalCents,
+        validated.resolved_total_cents,
       ],
     ),
   )!;
 
   const insertedCoverages: Record<string, unknown>[] = [];
-  for (const cov of input.module_coverages ?? []) {
-    const serverMod = resolvedModulePricing.get(cov.module_code);
-    const dbUnitCents = serverMod ? serverMod.unit_cents : 0;
-    const dbSubtotalCents = serverMod ? serverMod.subtotal_cents : 0;
-    const dbSnapshot = serverMod ? serverMod.snapshot : (cov.pricing_snapshot ?? {});
+  for (const cov of validated.resolved_coverages) {
     const covRow = firstRow(
       await db.query<Record<string, unknown>>(
         `INSERT INTO commerce_group_module_coverages (
@@ -1448,9 +1275,9 @@ export async function addCartServiceGroup(
           cov.module_code,
           cov.coverage_qty,
           cov.overlap_mode,
-          dbUnitCents,
-          dbSubtotalCents,
-          JSON.stringify(dbSnapshot),
+          cov.unit_cents,
+          cov.subtotal_cents,
+          JSON.stringify(cov.pricing_snapshot),
         ],
       ),
     )!;
@@ -1458,7 +1285,7 @@ export async function addCartServiceGroup(
   }
 
   await db.query(
-    `UPDATE commerce_carts SET revision = revision + 1, updated_at = now() WHERE id = $1 AND org_id = $2`,
+    `UPDATE commerce_carts SET status = 'draft', revision = revision + 1, updated_at = now() WHERE id = $1 AND org_id = $2`,
     [cartId, orgId],
   );
 
@@ -1477,6 +1304,12 @@ export async function freezeCommerceQuoteReceivableLink(
 
   const loaded = await getCommerceCart(db, actor, cartId);
   const cart = loaded.cart;
+  guard(
+    cart.status === "draft" || cart.status === "quoted",
+    "CART_NOT_EDITABLE",
+    `Cannot freeze quote receivable link for cart in status '${String(cart.status)}'.`,
+    409,
+  );
   const serviceGroups = loaded.service_groups as Array<Record<string, any>>;
   guard(serviceGroups.length > 0, "EMPTY_CART", "Cannot freeze quote receivable link for an empty cart.", 422);
 
@@ -1502,12 +1335,34 @@ export async function freezeCommerceQuoteReceivableLink(
     );
   }
 
-  // Always verify and sum authoritative server-computed totals across all target service groups first
+  // Always re-validate current eligibility (T02 / AT-22 / 228A) and sum authoritative server-computed totals
   const targetGroups = input.service_group_id
     ? serviceGroups.filter((g) => String(g.id) === input.service_group_id)
     : serviceGroups;
   let targetGroupSumCents = 0;
   for (const g of targetGroups) {
+    await validateServiceGroupEligibility(db, orgId, {
+      service_type: g.service_type,
+      catalog_product_type_id: String(g.catalog_product_type_id),
+      reference_sample_id: g.reference_sample_id ? String(g.reference_sample_id) : null,
+      expected_inbound_qty: Number(g.expected_inbound_qty),
+      purchased_base_inspection_qty: Number(g.purchased_base_inspection_qty),
+      is_full_batch_inbound: Boolean(g.is_full_batch_inbound),
+      optional_variant_matrix: g.optional_variant_matrix,
+      structure_answers: g.structure_answers,
+      preset: (g.preset ?? "custom") as CartPreset,
+      customer_authorized_destructive: Boolean(g.customer_authorized_destructive),
+      archive_new_golden_samples: Number(g.archive_new_golden_samples ?? 0),
+      pricing_quote_id: g.pricing_quote_id ? String(g.pricing_quote_id) : null,
+      module_coverages: (g.module_coverages ?? []).map((mc: Record<string, any>) => ({
+        module_code: String(mc.module_code),
+        coverage_qty: Number(mc.coverage_qty),
+        overlap_mode: mc.overlap_mode === "dedicated_sample" ? "dedicated_sample" : "allow_overlap",
+        unit_cents: Number(mc.unit_cents ?? 0),
+        subtotal_cents: Number(mc.subtotal_cents ?? 0),
+        pricing_snapshot: (mc.pricing_snapshot ?? {}) as Record<string, unknown>,
+      })),
+    });
     const hasServerQuote =
       g.quoted_total_cents !== null &&
       g.quoted_total_cents !== undefined &&

@@ -1,0 +1,1086 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+
+const target = process.env.TEST_DATABASE_URL;
+assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
+const targetUrl = URL.parse(target);
+assert(targetUrl && ["postgres:", "postgresql:"].includes(targetUrl.protocol), "Expected a PostgreSQL test URL.");
+const databaseName = decodeURIComponent(targetUrl.pathname.slice(1));
+assert(/^qcw_test(?:-[a-z0-9-]+)?$/.test(databaseName), "Use a dedicated qcw_test database.");
+const appDatabase = process.env.DATABASE_URL ? URL.parse(process.env.DATABASE_URL) : null;
+assert.notEqual(
+  databaseName,
+  appDatabase && decodeURIComponent(appDatabase.pathname.slice(1)),
+  "The test database must be separate from the application database.",
+);
+
+process.env.DATABASE_URL = target;
+process.env.QCW_DEMO = "1";
+process.env.NODE_ENV = "test";
+const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
+
+const { handle } = await import("../packages/core/http");
+const { pool } = await import("../packages/db");
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+class Client {
+  private jar = new Map<string, string>();
+  async fetch(
+    path: string,
+    body?: unknown,
+    method = body === undefined ? "GET" : "POST",
+    expected = 200,
+    key = randomUUID(),
+  ) {
+    const csrf = this.jar.get("qcw_csrf");
+    const req = new Request(`${appOrigin}/api/v1${path}`, {
+      method,
+      headers: {
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(this.jar.size ? { cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ") } : {}),
+        ...(method === "GET" || !csrf ? {} : { "x-csrf-token": csrf }),
+        ...(method === "GET" ? {} : { "idempotency-key": key }),
+        origin: appOrigin,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const res = await handle(req, path.split("?")[0]);
+    for (const h of res.headers.getSetCookie()) {
+      const [kv] = h.split(";");
+      const i = kv.indexOf("=");
+      const k = kv.slice(0, i);
+      const v = kv.slice(i + 1);
+      if (v) this.jar.set(k, v);
+      else this.jar.delete(k);
+    }
+    const text = await res.text();
+    const parsed = text ? JSON.parse(text) : {};
+    assert.equal(res.status, expected, `${method} ${path} expected ${expected} got ${res.status}: ${text}`);
+    return { status: res.status, body: parsed };
+  }
+
+  async loginWithMfa(email: string, freshMfa = true) {
+    const { body: otp } = await this.fetch("/auth/otp/request", { email }, "POST", 202);
+    const { body: out } = await this.fetch(
+      "/auth/otp/verify",
+      { challenge_id: otp.challenge_id, code: otp.demo_code },
+      "POST",
+      200,
+    );
+    const cookie = this.jar.get("session");
+    if (cookie) {
+      await pool.query(
+        freshMfa
+          ? "update sessions set mfa_at = now() where token_hash = $1"
+          : "update sessions set mfa_at = now() - interval '2 hours' where token_hash = $1",
+        [sha256(cookie)],
+      );
+    }
+    return out;
+  }
+}
+
+async function createIsolatedCustomer(email: string, orgName: string, receivingCode: string) {
+  const userId = randomUUID();
+  const orgId = randomUUID();
+  await pool.query(
+    `INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'en', 'active')`,
+    [userId, orgName],
+  );
+  const emailId = randomUUID();
+  await pool.query(
+    `INSERT INTO user_emails (id, user_id, original_email, normalized_email, is_primary, login_enabled, verified_at)
+     VALUES ($1, $2, $3::text, $4::citext, true, true, now())`,
+    [emailId, userId, email, email],
+  );
+  await pool.query(
+    `INSERT INTO auth_identities (id, user_id, email_id, provider, issuer, subject, status, linked_at)
+     VALUES ($1, $2, $3, 'email_otp', 'qcwarehouse', $4, 'active', now())`,
+    [randomUUID(), userId, emailId, emailId],
+  );
+  await pool.query(`INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')`, [orgId, orgName]);
+  await pool.query(`INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')`, [userId, orgId]);
+  await pool.query(
+    `INSERT INTO customer_receiving_profiles (user_id, org_id, receiving_code) VALUES ($1, $2, $3)`,
+    [userId, orgId, receivingCode],
+  );
+  await pool.query(
+    `INSERT INTO customer_receiving_code_history (org_id, user_id, receiving_code, status) VALUES ($1, $2, $3, 'active')`,
+    [orgId, userId, receivingCode],
+  );
+  return { userId, orgId, email, receivingCode };
+}
+
+async function insertWarehouseItem(orgId: string, receivedBy: string, itemCode: string, itemId = randomUUID()) {
+  const pkgId = randomUUID();
+  const pkgCode = `P-${randomUUID().slice(0, 6).toUpperCase()}`;
+  await pool.query(
+    `INSERT INTO packages (id, code, org_id, received_by, received_at, received_quantity, state)
+     VALUES ($1, $2, $3, $4, now(), 1, 'checked_in')`,
+    [pkgId, pkgCode, orgId, receivedBy],
+  );
+  await pool.query(
+    `INSERT INTO warehouse_items (id, org_id, package_id, intake_batch_id, code, identity_state, condition_state, custody_state, received_at)
+     VALUES ($1, $2, $3, $4, $5, 'identified', 'good', 'stored', now())`,
+    [itemId, orgId, pkgId, randomUUID(), itemCode],
+  );
+  return itemId;
+}
+
+let tShirtId: string;
+let measurementCapId: string;
+let pricingBookId: string;
+let legalEntityId: string;
+let merchantInstanceId: string;
+let customerA: { userId: string; orgId: string; email: string; receivingCode: string };
+let customerB: { userId: string; orgId: string; email: string; receivingCode: string };
+let adminClient: Client;
+let reviewerClient: Client;
+
+before(async () => {
+  const actual = await pool.query<{ name: string }>("select current_database() name");
+  assert.equal(actual.rows[0].name, databaseName);
+  await pool.query("drop schema if exists public cascade; create schema public;");
+  for (const args of [
+    ["--env-file-if-exists=.env", "scripts/migrate.mjs"],
+    ["--env-file-if-exists=.env", "--import", "tsx", "scripts/demo.ts"],
+  ]) {
+    execFileSync(process.execPath, args, { env: process.env, stdio: "pipe" });
+  }
+  await pool.query("delete from verification_challenges where target_email::text = any($1::text[])", [
+    ["admin@qcw.test", "inspector@qcw.test", "reviewer@qcw.test", "receiving@qcw.test", "customer@qcw.test"],
+  ]);
+
+  adminClient = new Client();
+  await adminClient.loginWithMfa("admin@qcw.test", true);
+  await adminClient.fetch("/staff/admin/knowledge/seed-init", {}, "POST", 200);
+  await adminClient.fetch("/staff/admin/measurement-templates/seed-init", {}, "POST", 200);
+  await adminClient.fetch("/staff/admin/pricing/seed-init", {}, "POST", 200);
+
+  const capTool = await adminClient.fetch("/staff/admin/capabilities", {
+    code: "measurement_tool",
+    method: "calibrated_tape_ruler",
+  }, "POST", 200);
+  measurementCapId = capTool.body.id;
+
+  reviewerClient = new Client();
+  await reviewerClient.loginWithMfa("reviewer@qcw.test", true);
+  await reviewerClient.fetch(`/staff/admin/capabilities/${measurementCapId}/approve`, {}, "POST", 200);
+
+  const { body: modList } = await adminClient.fetch("/staff/admin/knowledge/entities/inspection_module");
+  await reviewerClient.fetch("/staff/admin/knowledge/entities/inspection_module/batch-publish", {
+    ids: modList.items.map((m: { id: string }) => m.id),
+    public_sellable: true,
+    note: "Publish modules for Wave 32",
+  }, "POST", 200);
+
+  const { body: mtList } = await adminClient.fetch("/staff/admin/measurement-templates");
+  await reviewerClient.fetch("/staff/admin/measurement-templates/batch-publish", {
+    ids: (mtList.templates ?? []).map((t: { id: string }) => t.id),
+    note: "Publish measurement templates for Wave 32",
+  }, "POST", 200);
+
+  const { body: ptList } = await adminClient.fetch("/staff/admin/knowledge/entities/product_type");
+  const apparelPts = ptList.items
+    .filter((p: { category_slug: string }) => p.category_slug === "apparel")
+    .map((p: { id: string }) => p.id);
+  await reviewerClient.fetch("/staff/admin/knowledge/entities/product_type/batch-publish", {
+    ids: apparelPts,
+    public_sellable: true,
+    note: "Publish apparel product types for Wave 32",
+  }, "POST", 200);
+
+  const { body: booksRes } = await adminClient.fetch("/staff/admin/pricing/books");
+  const book = booksRes.books.find((b: { code: string }) => b.code === "apparel_modular_usd");
+  assert(book, "Expected apparel_modular_usd book");
+  pricingBookId = book.id;
+  await adminClient.fetch(`/staff/admin/pricing/books/${pricingBookId}/submit`, { note: "wave32 seed" }, "POST", 200);
+  await reviewerClient.fetch(`/staff/admin/pricing/books/${pricingBookId}/publish`, { note: "wave32 publish" }, "POST", 200);
+
+  tShirtId = (await pool.query<{ id: string }>(`SELECT id FROM catalog_product_types WHERE code = 't_shirt' LIMIT 1`)).rows[0]!.id;
+
+  const leRow = (await pool.query<{ id: string }>(`SELECT id FROM legal_entities LIMIT 1`)).rows[0];
+  if (leRow) {
+    legalEntityId = leRow.id;
+  } else {
+    legalEntityId = randomUUID();
+    await pool.query(
+      `INSERT INTO legal_entities (id, entity_code, entity_type, public_trade_name, legal_name, jurisdiction, contact_email, service_address, status)
+       VALUES ($1, $2, 'company', 'QCW Test', 'QCW Test LLC', 'US', 'legal@qcw.test', '100 Main St', 'active')`,
+      [legalEntityId, `LE-W32-${randomUUID().slice(0, 6)}`],
+    );
+  }
+  const miRow = (await pool.query<{ id: string }>(`SELECT id FROM merchant_instances WHERE legal_entity_id = $1 LIMIT 1`, [legalEntityId])).rows[0];
+  if (miRow) {
+    merchantInstanceId = miRow.id;
+  } else {
+    merchantInstanceId = randomUUID();
+    await pool.query(
+      `INSERT INTO merchant_instances (id, instance_code, provider, environment, legal_entity_id, external_account_id, supported_currencies, settlement_account_masked, status)
+       VALUES ($1, $2, 'stripe', 'sandbox', $3, $4, ARRAY['USD'], '****1234', 'accepting_new')`,
+      [merchantInstanceId, `MI-W32-${randomUUID().slice(0, 6)}`, legalEntityId, `acct_w32_${randomUUID().slice(0, 8)}`],
+    );
+  }
+
+  customerA = await createIsolatedCustomer(`w32-a-${randomUUID().slice(0, 6)}@qcw.test`, "Wave32 Cust A", `QCW-W32A-${randomUUID().slice(0, 4).toUpperCase()}`);
+  customerB = await createIsolatedCustomer(`w32-b-${randomUUID().slice(0, 6)}@qcw.test`, "Wave32 Cust B", `QCW-W32B-${randomUUID().slice(0, 4).toUpperCase()}`);
+});
+
+after(async () => {
+  await pool.end();
+});
+
+test("TASK-205 (1/4): Zero-profile 3-step cart, 50-pc single row, 3x$5=$15 parity, compare T05, batch apply, single checkout min fee, T03 & price drift", async () => {
+  const clientA = new Client();
+  await clientA.loginWithMfa(customerA.email);
+
+  // GET /cart MUST be strictly read-only with zero DB write side effect when empty
+  const beforeCartsCount = Number((await pool.query<{ c: string }>(`SELECT count(*)::text c FROM commerce_carts WHERE org_id = $1`, [customerA.orgId])).rows[0]!.c);
+  const emptyCart = await clientA.fetch("/cart", undefined, "GET", 200);
+  assert.equal(emptyCart.body.cart, null);
+  assert.deepEqual(emptyCart.body.service_groups, []);
+  const afterCartsCount = Number((await pool.query<{ c: string }>(`SELECT count(*)::text c FROM commerce_carts WHERE org_id = $1`, [customerA.orgId])).rows[0]!.c);
+  assert.equal(afterCartsCount, beforeCartsCount, "GET /cart must not write DB rows");
+
+  // GET /me/commerce/catalog exposes apparel ONLY and strips internal L1-L5 codes
+  const catRes = await clientA.fetch("/me/commerce/catalog", undefined, "GET", 200);
+  assert.equal(catRes.body.pricing_available, true);
+  assert(catRes.body.product_types.some((p: { code: string }) => p.code === "t_shirt"));
+  assert(!catRes.body.product_types.some((p: { category_slug: string }) => p.category_slug !== "apparel"));
+  assert(!JSON.stringify(catRes.body).match(/"complexity_rates"|"BASE_L[1-5]"|"L[1-5]"/));
+
+  // Create cart with zero B2B profile, zero SKU/PO/photos; UI locale zh-CN stays decoupled from report locale en-US
+  const cartCreated = await clientA.fetch("/me/commerce/carts", { ui_locale_at_creation: "zh-CN" }, "POST", 201);
+  const cartId = cartCreated.body.cart.id as string;
+
+  // Group 1: 3-pc $5 base must calculate strictly $15 (1500 cents)
+  const g3 = await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: tShirtId,
+      expected_inbound_qty: 3,
+      purchased_base_inspection_qty: 3,
+      preset: "basic",
+      module_coverages: [],
+    },
+    "POST",
+    201,
+  );
+  assert.equal(g3.body.service_group.quoted_total_cents, 1500, "3 × $5 MUST equal $15.00 (1500 cents)");
+
+  // Group 2: 50 inbound / 20 inspected partial batch in ONE single row, plus percentage M02 (50% of 20 = 10 -> $120) + 5 M04 dedicated ($35) => 20*500 + 10*1200 + 5*700 = 25500
+  const g50 = await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: tShirtId,
+      expected_inbound_qty: 50,
+      purchased_base_inspection_qty: 20,
+      is_full_batch_inbound: true,
+      sampling_strategy: "percentage",
+      preset: "custom",
+      module_coverages: [
+        { module_code: "M02", coverage_qty: 10, overlap_mode: "allow_overlap", unit_cents: 0, subtotal_cents: 0, pricing_snapshot: { coverage_mode: "percentage", coverage_pct: 50 } },
+        { module_code: "M04", coverage_qty: 5, overlap_mode: "dedicated_sample", unit_cents: 0, subtotal_cents: 0 },
+      ],
+    },
+    "POST",
+    201,
+  );
+  assert.equal(g50.body.service_group.expected_inbound_qty, 50);
+  assert.equal(g50.body.service_group.purchased_base_inspection_qty, 20);
+  assert.equal(g50.body.service_group.quoted_total_cents, 25500);
+
+  // Compare service T05: differing optional variant sizes rejected without confirmation, accepted once confirmed
+  await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "compare",
+      catalog_product_type_id: tShirtId,
+      expected_inbound_qty: 3,
+      purchased_base_inspection_qty: 3,
+      optional_variant_matrix: [{ size: "M" }, { size: "L" }],
+    },
+    "POST",
+    422,
+  );
+  const gCompare = await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "compare",
+      catalog_product_type_id: tShirtId,
+      expected_inbound_qty: 3,
+      purchased_base_inspection_qty: 3,
+      optional_variant_matrix: [{ size: "M" }, { size: "L" }],
+      structure_answers: { size_mismatch_confirmed: true },
+    },
+    "POST",
+    201,
+  );
+  assert.equal(gCompare.body.service_group.service_type, "compare");
+
+  // Duplicate Group 1 & Batch-Apply M04 with dry_run preview + confirm apply
+  const dupRes = await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups/${g3.body.service_group.id}/duplicate`,
+    {},
+    "POST",
+    201,
+  );
+  assert.equal(dupRes.body.service_groups.length, 4);
+  const dupGroupId = dupRes.body.service_groups[3].id as string;
+
+  const dryBatch = await clientA.fetch(
+    `/me/commerce/carts/${cartId}/apply-modules-batch`,
+    {
+      source_group_id: g50.body.service_group.id,
+      target_group_ids: [dupGroupId],
+      modules: [
+        { module_code: "M04", coverage_qty: 5, overlap_mode: "allow_overlap", unit_cents: 0, subtotal_cents: 0 },
+        { module_code: "M99_FAKE", coverage_qty: 1, overlap_mode: "allow_overlap", unit_cents: 0, subtotal_cents: 0 },
+      ],
+      dry_run: true,
+    },
+    "POST",
+    200,
+  );
+  assert.equal(dryBatch.body.dry_run, true);
+  assert.equal(dryBatch.body.previews[0].skipped_modules[0].module_code, "M99_FAKE");
+  // M04 bounded to dupGroup's 3 units: 3*500 + 3*700 = 3600 cents
+  assert.equal(dryBatch.body.previews[0].next_total_cents, 3600);
+
+  await clientA.fetch(
+    `/me/commerce/carts/${cartId}/apply-modules-batch`,
+    {
+      source_group_id: g50.body.service_group.id,
+      target_group_ids: [dupGroupId],
+      modules: [{ module_code: "M04", coverage_qty: 5, overlap_mode: "allow_overlap", unit_cents: 0, subtotal_cents: 0 }],
+      dry_run: false,
+    },
+    "POST",
+    200,
+  );
+
+  // T03 ACK_REQUIRED check before checkout
+  await clientA.fetch(
+    "/cart/checkout",
+    {
+      cart_id: cartId,
+      report_locale_set: ["en-US", "zh-CN"],
+      primary_report_locale: "en-US",
+      acknowledgements: {
+        terms_accepted: true,
+        scope_limitations_accepted: true,
+        storage_policy_accepted: true,
+        no_aql_certification_accepted: false,
+      },
+    },
+    "POST",
+    422,
+  );
+
+  // Reprice baseline and verify shipping disclosure (null, NEVER $0)
+  const rep1 = await clientA.fetch(`/me/commerce/carts/${cartId}/reprice`, {}, "POST", 200);
+  assert.equal(rep1.body.summary.post_inspection_charges.domestic_shipping.status, "estimated_later");
+  assert.equal(rep1.body.summary.post_inspection_charges.domestic_shipping.amount_cents, null);
+  assert.equal(rep1.body.summary.post_inspection_charges.storage.free_days, 15);
+
+  // Checkout v1 succeeds and freezes snapshot
+  const chk1 = await clientA.fetch(
+    "/cart/checkout",
+    {
+      cart_id: cartId,
+      report_locale_set: ["en-US", "zh-CN"],
+      primary_report_locale: "en-US",
+      acknowledgements: {
+        terms_accepted: true,
+        scope_limitations_accepted: true,
+        storage_policy_accepted: true,
+        no_aql_certification_accepted: true,
+      },
+    },
+    "POST",
+    200,
+  );
+  assert.equal(chk1.body.payment_handoff.target_task, "TASK-207");
+  assert.deepEqual(chk1.body.cart.report_locale_set, ["en-US", "zh-CN"]);
+
+  // Publish Pricing Book v2 with order_fixed_fee_cents=500 & minimum_order_cents=200000 ($2000) to verify SINGLE-CHECKOUT fee scoping & PRICE_CHANGED_RECONFIRM_REQUIRED!
+  const { body: bookDetail } = await adminClient.fetch(`/staff/admin/pricing/books/${pricingBookId}`, undefined, "GET", 200);
+  await adminClient.fetch(
+    "/staff/admin/pricing/books",
+    {
+      id: pricingBookId,
+      code: bookDetail.book.code,
+      name_zh: bookDetail.book.name_zh,
+      name_en: bookDetail.book.name_en,
+      description_zh: bookDetail.book.description_zh,
+      description_en: bookDetail.book.description_en,
+      currency: bookDetail.book.currency,
+      rounding_mode: bookDetail.book.rounding_mode,
+      auto_volume_discount_enabled: false,
+      minimum_order_cents: 200000,
+      order_fixed_fee_cents: 500,
+      max_online_quantity: bookDetail.book.max_online_quantity,
+      max_online_total_cents: bookDetail.book.max_online_total_cents,
+      quote_validity_hours: bookDetail.book.quote_validity_hours,
+      complexity_rates: bookDetail.book.complexity_rates,
+      module_rates: bookDetail.book.module_rates,
+      service_rules: bookDetail.book.service_rules,
+    },
+    "POST",
+    200,
+  );
+  await adminClient.fetch(`/staff/admin/pricing/books/${pricingBookId}/submit`, { note: "v2 checkout fee test" }, "POST", 200);
+  await reviewerClient.fetch(`/staff/admin/pricing/books/${pricingBookId}/publish`, { note: "publish v2" }, "POST", 200);
+
+  // Checkout without confirm_price_change triggers 409 PRICE_CHANGED_RECONFIRM_REQUIRED
+  await clientA.fetch(
+    "/cart/checkout",
+    {
+      cart_id: cartId,
+      acknowledgements: {
+        terms_accepted: true,
+        scope_limitations_accepted: true,
+        storage_policy_accepted: true,
+        no_aql_certification_accepted: true,
+      },
+      confirm_price_change: false,
+    },
+    "POST",
+    409,
+  );
+
+  // With confirm_price_change=true, succeeds and charges order_fixed_fee_cents + minimum_topup ONCE across all 4 groups
+  const chk2 = await clientA.fetch(
+    "/cart/checkout",
+    {
+      cart_id: cartId,
+      acknowledgements: {
+        terms_accepted: true,
+        scope_limitations_accepted: true,
+        storage_policy_accepted: true,
+        no_aql_certification_accepted: true,
+      },
+      confirm_price_change: true,
+    },
+    "POST",
+    200,
+  );
+  assert.equal(chk2.body.summary.order_fixed_fee_cents, 500);
+  assert.equal(chk2.body.summary.total_cents, 200000);
+  assert.equal(
+    chk2.body.summary.groups_subtotal_cents + chk2.body.summary.order_fixed_fee_cents + chk2.body.summary.minimum_topup_cents,
+    200000,
+  );
+
+  // Restore book v3 without checkout min/fixed fee so remaining tests use clean unit pricing
+  await adminClient.fetch(
+    "/staff/admin/pricing/books",
+    {
+      id: pricingBookId,
+      code: bookDetail.book.code,
+      name_zh: bookDetail.book.name_zh,
+      name_en: bookDetail.book.name_en,
+      description_zh: bookDetail.book.description_zh,
+      description_en: bookDetail.book.description_en,
+      currency: bookDetail.book.currency,
+      rounding_mode: bookDetail.book.rounding_mode,
+      auto_volume_discount_enabled: false,
+      minimum_order_cents: 0,
+      order_fixed_fee_cents: 0,
+      max_online_quantity: bookDetail.book.max_online_quantity,
+      max_online_total_cents: bookDetail.book.max_online_total_cents,
+      quote_validity_hours: bookDetail.book.quote_validity_hours,
+      complexity_rates: bookDetail.book.complexity_rates,
+      module_rates: bookDetail.book.module_rates,
+      service_rules: bookDetail.book.service_rules,
+    },
+    "POST",
+    200,
+  );
+  await adminClient.fetch(`/staff/admin/pricing/books/${pricingBookId}/submit`, { note: "v3 reset fees" }, "POST", 200);
+  await reviewerClient.fetch(`/staff/admin/pricing/books/${pricingBookId}/publish`, { note: "publish v3" }, "POST", 200);
+});
+
+test("TASK-205 (2/4): TASK-228A Golden Sample benchmark matrix (candidate/sealed unpaid/active unpaid/frozen/expired/cross-tenant vs active paid) & capability block", async () => {
+  const clientA = new Client();
+  await clientA.loginWithMfa(customerA.email);
+
+  async function seedRef(
+    orgId: string,
+    opts: {
+      state: string;
+      benchmarkState: string;
+      settled: boolean;
+      contractId: string | null;
+      expiresOffsetDays: number;
+      frozenReason?: string;
+    },
+  ) {
+    const receivedBy = orgId === customerA.orgId ? customerA.userId : customerB.userId;
+    const itemId = await insertWarehouseItem(orgId, receivedBy, `S-${randomUUID().slice(0, 6).toUpperCase()}`);
+    const refId = randomUUID();
+    await pool.query(
+      `INSERT INTO reference_samples (
+         id, item_id, org_id, revision, authorization_snapshot, expires_at, state,
+         benchmark_state, category_slug, custody_contract_id, custody_receivable_settled, frozen_reason
+       ) VALUES (
+         $1, $2, $3, 1, '{"seal_code":"SEAL-TEST","category_slug":"apparel"}'::jsonb,
+         now() + make_interval(days => $4), $5, $6, 'apparel', $7, $8, $9
+       )`,
+      [
+        refId,
+        itemId,
+        orgId,
+        opts.expiresOffsetDays,
+        opts.state,
+        opts.benchmarkState,
+        opts.contractId,
+        opts.settled,
+        opts.frozenReason ?? null,
+      ],
+    );
+    return refId;
+  }
+
+  const refCandidate = await seedRef(customerA.orgId, { state: "pending_safe_storage", benchmarkState: "candidate", settled: false, contractId: null, expiresOffsetDays: 90 });
+  const refSealedUnpaid = await seedRef(customerA.orgId, { state: "pending_safe_storage", benchmarkState: "sealed", settled: false, contractId: null, expiresOffsetDays: 90 });
+  const refActiveUnpaid = await seedRef(customerA.orgId, { state: "active", benchmarkState: "active", settled: false, contractId: randomUUID(), expiresOffsetDays: 90 });
+  const refFrozen = await seedRef(customerA.orgId, { state: "active", benchmarkState: "frozen", settled: true, contractId: randomUUID(), expiresOffsetDays: 90, frozenReason: "Seal tampered" });
+  const refExpired = await seedRef(customerA.orgId, { state: "active", benchmarkState: "active", settled: true, contractId: randomUUID(), expiresOffsetDays: -2 });
+  const refCrossTenant = await seedRef(customerB.orgId, { state: "active", benchmarkState: "active", settled: true, contractId: randomUUID(), expiresOffsetDays: 90 });
+  const refValidA = await seedRef(customerA.orgId, { state: "active", benchmarkState: "active", settled: true, contractId: randomUUID(), expiresOffsetDays: 90 });
+
+  const gsList = await clientA.fetch("/me/commerce/golden-samples?category_slug=apparel", undefined, "GET", 200);
+  assert.equal(gsList.body.reference_match_capability_ready, true);
+  assert.equal(gsList.body.callable_samples.length, 1);
+  assert.equal(gsList.body.callable_samples[0].reference_sample_id, refValidA);
+  const ineligibleIds = new Set(gsList.body.ineligible_samples.map((x: { reference_sample_id: string }) => x.reference_sample_id));
+  assert(!ineligibleIds.has(refCrossTenant), "Cross-tenant benchmark MUST NOT leak into customer A list");
+  for (const id of [refCandidate, refSealedUnpaid, refActiveUnpaid, refFrozen, refExpired]) {
+    assert(ineligibleIds.has(id));
+  }
+
+  const cartRes = await clientA.fetch("/me/commerce/carts", {}, "POST", 201);
+  const cartId = cartRes.body.cart.id as string;
+
+  // All 6 invalid/cross-tenant benchmarks MUST fail server-side!
+  for (const [badRef, expectedStatus] of [
+    [refCandidate, 409],
+    [refSealedUnpaid, 409],
+    [refActiveUnpaid, 409],
+    [refFrozen, 409],
+    [refExpired, 409],
+    [refCrossTenant, 403],
+  ] as const) {
+    await clientA.fetch(
+      `/me/commerce/carts/${cartId}/service-groups`,
+      {
+        service_type: "reference_match",
+        catalog_product_type_id: tShirtId,
+        reference_sample_id: badRef,
+        expected_inbound_qty: 2,
+        purchased_base_inspection_qty: 2,
+      },
+      "POST",
+      expectedStatus,
+    );
+  }
+
+  // Only valid paid active benchmark succeeds
+  const validMatch = await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "reference_match",
+      catalog_product_type_id: tShirtId,
+      reference_sample_id: refValidA,
+      expected_inbound_qty: 5,
+      purchased_base_inspection_qty: 5,
+    },
+    "POST",
+    201,
+  );
+  assert.equal(validMatch.body.service_group.locked_benchmark_version, 1);
+  // $5*5 + $10 batch call + $8*5 match = 2500 + 1000 + 4000 = 7500 cents
+  assert.equal(validMatch.body.service_group.quoted_total_cents, 7500);
+
+  // Revoke reference_match template capability -> catalog projection & server cart BOTH block matching!
+  const refCapRow = (
+    await pool.query<{ id: string }>(
+      `SELECT cap.id FROM capabilities cap
+       JOIN template_capabilities tc ON tc.capability_id = cap.id
+       JOIN template_versions tv ON tv.id = tc.template_version_id
+       JOIN service_types st ON st.id = tv.service_type_id
+       JOIN categories c ON c.id = tv.category_id
+       WHERE c.slug = 'apparel' AND st.code = 'reference_match'
+       LIMIT 1`,
+    )
+  ).rows[0]!;
+  await adminClient.fetch(`/staff/admin/capabilities/${refCapRow.id}/revoke`, { reason: "Maintenance test" }, "POST", 200);
+
+  const gsAfterRevokeNoParam = await clientA.fetch("/me/commerce/golden-samples", undefined, "GET", 200);
+  assert.equal(gsAfterRevokeNoParam.body.reference_match_capability_ready, false, "P1: Omitting category_slug must still enforce capability check");
+  assert.equal(gsAfterRevokeNoParam.body.callable_samples.length, 0);
+
+  const gsAfterRevoke = await clientA.fetch("/me/commerce/golden-samples?category_slug=apparel", undefined, "GET", 200);
+  assert.equal(gsAfterRevoke.body.reference_match_capability_ready, false);
+  assert.equal(gsAfterRevoke.body.callable_samples.length, 0);
+
+  await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "reference_match",
+      catalog_product_type_id: tShirtId,
+      reference_sample_id: refValidA,
+      expected_inbound_qty: 2,
+      purchased_base_inspection_qty: 2,
+    },
+    "POST",
+    422,
+  );
+
+  // Restore capability approval & mark refValidA legacy state='released' (without touching benchmark_state='active') -> P1: must fail closed!
+  await pool.query(`UPDATE capabilities SET revoked_at = NULL WHERE id = $1`, [refCapRow.id]);
+  await pool.query(`UPDATE reference_samples SET state = 'released' WHERE id = $1`, [refValidA]);
+  await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "reference_match",
+      catalog_product_type_id: tShirtId,
+      reference_sample_id: refValidA,
+      expected_inbound_qty: 2,
+      purchased_base_inspection_qty: 2,
+    },
+    "POST",
+    409,
+  );
+  await pool.query(`UPDATE reference_samples SET state = 'active' WHERE id = $1`, [refValidA]);
+});
+
+test("TASK-205 (3/4): T02/T57/AT-01/AT-15/AT-22/G01 admission gates, capability revocation & shadow bags category (zero code edits)", async () => {
+  const clientA = new Client();
+  await clientA.loginWithMfa(customerA.email);
+  const cartId = (await clientA.fetch("/me/commerce/carts", {}, "POST", 201)).body.cart.id as string;
+
+  // Create PLANNED 'bags_shadow' category + unpublished product type
+  const shadowCatRes = await adminClient.fetch(
+    "/staff/admin/categories",
+    { slug: "bags_shadow", labels: { en: "Bags Shadow", "zh-CN": "箱包测试" } },
+    "POST",
+    200,
+  );
+  const shadowPtRes = await adminClient.fetch(
+    "/staff/admin/knowledge/entities/product_type",
+    {
+      code: "shadow_tote_bag",
+      category_slug: "bags_shadow",
+      group_code: "bags_non_open",
+      group_name_zh: "箱包（未开放）",
+      group_name_en: "Bags",
+      name_zh: "影子托特包",
+      name_en: "Shadow Tote Bag",
+      default_complexity_code: "L2",
+      billing_unit: "piece",
+      applicable_module_codes: ["M01"],
+      quote_mode: "online_standard",
+      capability_status: "ready",
+    },
+    "POST",
+    200,
+  );
+  const shadowPtId = shadowPtRes.body.id as string;
+
+  // AT-01 / AT-15: Unapproved category rejected by server & absent in client catalog
+  const catBefore = await clientA.fetch("/me/commerce/catalog", undefined, "GET", 200);
+  assert(!catBefore.body.product_types.some((p: { code: string }) => p.code === "shadow_tote_bag"));
+  await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: shadowPtId,
+      expected_inbound_qty: 2,
+      purchased_base_inspection_qty: 2,
+    },
+    "POST",
+    422,
+  );
+
+  // Test T02: unapproved (draft) module M09_UNPUB or unapproved measurement template rejected
+  await adminClient.fetch(
+    "/staff/admin/knowledge/entities/inspection_module",
+    {
+      code: "M98",
+      name_zh: "未审批模块",
+      name_en: "Unapproved Draft Module",
+      module_tier: "optional_addon",
+      billing_unit: "per_piece",
+    },
+    "POST",
+    200,
+  );
+  await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: tShirtId,
+      expected_inbound_qty: 2,
+      purchased_base_inspection_qty: 2,
+      module_coverages: [{ module_code: "M98", coverage_qty: 2, overlap_mode: "allow_overlap", unit_cents: 0, subtotal_cents: 0 }],
+    },
+    "POST",
+    422,
+  );
+
+  // Revoke measurement_tool capability -> M02 blocked cleanly!
+  await adminClient.fetch(`/staff/admin/capabilities/${measurementCapId}/revoke`, { reason: "Calibration expired" }, "POST", 200);
+  const catNoM02 = await clientA.fetch("/me/commerce/catalog", undefined, "GET", 200);
+  assert(!catNoM02.body.modules.some((m: { code: string }) => m.code === "M02"));
+  await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: tShirtId,
+      expected_inbound_qty: 2,
+      purchased_base_inspection_qty: 2,
+      module_coverages: [{ module_code: "M02", coverage_qty: 2, overlap_mode: "allow_overlap", unit_cents: 0, subtotal_cents: 0 }],
+    },
+    "POST",
+    422,
+  );
+  // Restore measurement_tool
+  await pool.query(`UPDATE capabilities SET revoked_at = NULL WHERE id = $1`, [measurementCapId]);
+
+  // T57: Admin/Reviewer configures & publishes shadow Bags category ONLY via config APIs (ZERO general code edits!)
+  const inspectionSvcId = (await pool.query<{ id: string }>(`SELECT id FROM service_types WHERE code = 'inspection' LIMIT 1`)).rows[0]!.id;
+  const tplContent = (await pool.query<{ content: unknown }>(`SELECT content FROM template_versions WHERE state = 'PUBLISHED' LIMIT 1`)).rows[0]!.content;
+  const bagsCap = await adminClient.fetch("/staff/admin/capabilities", { code: "bags_visual", method: "bags_table" }, "POST", 200);
+  await reviewerClient.fetch(`/staff/admin/capabilities/${bagsCap.body.id}/approve`, {}, "POST", 200);
+  const bagsTpl = await adminClient.fetch("/staff/admin/templates", {
+    template_key: "bags_shadow_v1",
+    category_id: shadowCatRes.body.id,
+    service_type_id: inspectionSvcId,
+    capability_ids: [bagsCap.body.id],
+    content: tplContent,
+  }, "POST", 200);
+  await reviewerClient.fetch(`/staff/admin/templates/${bagsTpl.body.id}/publish`, {}, "POST", 200);
+  await adminClient.fetch(`/staff/admin/categories/${shadowCatRes.body.id}/status`, {
+    status: "ACTIVE",
+    admission_snapshot: { sop_ref: "SOP-BAGS-SHADOW", training_completed: true, equipment_verified: true, pilot_evidence: "PILOT-1" },
+  }, "POST", 200);
+  await reviewerClient.fetch("/staff/admin/knowledge/entities/product_type/batch-publish", {
+    ids: [shadowPtId],
+    public_sellable: true,
+    note: "T57 shadow publish",
+  }, "POST", 200);
+
+  const catAfterT57 = await clientA.fetch("/me/commerce/catalog", undefined, "GET", 200);
+  assert(catAfterT57.body.product_types.some((p: { code: string }) => p.code === "shadow_tote_bag"));
+
+  // M02 without published measurement_template for shadow_tote_bag MUST fail 422 TEMPLATE_NOT_APPROVED
+  await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: shadowPtId,
+      expected_inbound_qty: 2,
+      purchased_base_inspection_qty: 2,
+      module_coverages: [{ module_code: "M02", coverage_qty: 2, overlap_mode: "allow_overlap", unit_cents: 0, subtotal_cents: 0 }],
+    },
+    "POST",
+    422,
+  );
+
+  const bagsGroup = await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: shadowPtId,
+      expected_inbound_qty: 3,
+      purchased_base_inspection_qty: 3,
+    },
+    "POST",
+    201,
+  );
+  // L2 $8 * 3 = $24 (2400 cents)
+  assert.equal(bagsGroup.body.service_group.quoted_total_cents, 2400);
+
+  // Freeze receivable snapshot BEFORE AT-22 capability revocation
+  const frozenLink = await clientA.fetch(
+    `/me/commerce/carts/${cartId}/freeze-receivable-link`,
+    {
+      service_group_id: bagsGroup.body.service_group.id,
+      legal_entity_id: legalEntityId,
+      merchant_instance_id: merchantInstanceId,
+      storage_policy_snapshot: { free_days: 15 },
+    },
+    "POST",
+    201,
+  );
+  assert.equal(frozenLink.body.link.amount_cents, 2400);
+
+  // AT-22: Revoking bags_visual immediately blocks NEW additions & repricing, while frozen historical snapshot remains intact
+  await adminClient.fetch(`/staff/admin/capabilities/${bagsCap.body.id}/revoke`, { reason: "AT-22 withdrawal" }, "POST", 200);
+  await clientA.fetch(`/me/commerce/carts/${cartId}/reprice`, {}, "POST", 422);
+  await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: shadowPtId,
+      expected_inbound_qty: 2,
+      purchased_base_inspection_qty: 2,
+    },
+    "POST",
+    422,
+  );
+  const frozenRead = await clientA.fetch(`/me/commerce/carts/${cartId}`, undefined, "GET", 200);
+  assert.equal(frozenRead.body.receivable_links.length, 1);
+  assert.equal(frozenRead.body.receivable_links[0].amount_cents, 2400);
+});
+
+test("TASK-205 (4/4): PAGE-C29 Product History rejects unpaid drafts, prevents auto-merge, and POST /cart/from-history reprices & skips unavailable modules", async () => {
+  const clientA = new Client();
+  await clientA.loginWithMfa(customerA.email);
+  const clientB = new Client();
+  await clientB.loginWithMfa(customerB.email);
+
+  // Draft/unpaid order cannot precipitate into Product History
+  const draftOrderId = randomUUID();
+  await pool.query(
+    `INSERT INTO orders (id, public_no, org_id, created_by, state) VALUES ($1, $2, $3, $4, 'draft')`,
+    [draftOrderId, `QW-D${randomUUID().slice(0, 6).toUpperCase()}`, customerA.orgId, customerA.userId],
+  );
+  await clientA.fetch(
+    "/me/product-history",
+    {
+      catalog_product_type_id: tShirtId,
+      display_alias: "Unpaid Draft Fake History",
+      source_order_id: draftOrderId,
+    },
+    "POST",
+    422,
+  );
+
+  // Two distinct verified orders/items with IDENTICAL category/color/size MUST remain separate rows (no auto-merge!)
+  const ord1 = randomUUID();
+  const ord2 = randomUUID();
+  const item1 = randomUUID();
+  const item2 = randomUUID();
+  for (const [oid, iid, code] of [
+    [ord1, item1, `S-${randomUUID().slice(0, 6).toUpperCase()}`],
+    [ord2, item2, `S-${randomUUID().slice(0, 6).toUpperCase()}`],
+  ]) {
+    await pool.query(
+      `INSERT INTO orders (id, public_no, org_id, created_by, state) VALUES ($1, $2, $3, $4, 'report_ready')`,
+      [oid, `QW-${randomUUID().slice(0, 7).toUpperCase()}`, customerA.orgId, customerA.userId],
+    );
+    await insertWarehouseItem(customerA.orgId, customerA.userId, code, iid);
+  }
+
+  const h1 = await clientA.fetch(
+    "/me/product-history",
+    {
+      catalog_product_type_id: tShirtId,
+      display_alias: "Cotton Tee Black M - Supplier 1",
+      color_size_hint: { color: "Black", size: "M" },
+      default_module_codes: ["M01", "M02", "M99_RETIRED"],
+      source_order_id: ord1,
+      source_warehouse_item_id: item1,
+    },
+    "POST",
+    201,
+  );
+  const h2 = await clientA.fetch(
+    "/me/product-history",
+    {
+      catalog_product_type_id: tShirtId,
+      display_alias: "Cotton Tee Black M - Supplier 2",
+      color_size_hint: { color: "Black", size: "M" },
+      default_module_codes: ["M01"],
+      source_order_id: ord2,
+      source_warehouse_item_id: item2,
+    },
+    "POST",
+    201,
+  );
+  assert.notEqual(h1.body.item.id, h2.body.item.id, "Distinct items/suppliers MUST NOT auto-merge");
+
+  // Cross-tenant reorder rejected cleanly
+  await clientB.fetch(
+    "/cart/from-history",
+    { history_product_id: h1.body.item.id, expected_inbound_qty: 2, purchased_base_inspection_qty: 2 },
+    "POST",
+    404,
+  );
+
+  // Reorder from h1 creates/uses cart, recalculates LIVE price ($5*4 + $12*4 = $68 => 6800 cents), skips M99_RETIRED, never copies old order ID!
+  const cartB = await clientA.fetch("/me/commerce/carts", {}, "POST", 201);
+  const reorder = await clientA.fetch(
+    "/cart/from-history",
+    {
+      history_product_id: h1.body.item.id,
+      cart_id: cartB.body.cart.id,
+      expected_inbound_qty: 4,
+      purchased_base_inspection_qty: 4,
+      reuse_modules: true,
+    },
+    "POST",
+    201,
+  );
+  assert.deepEqual(reorder.body.skipped_unavailable_modules, ["M99_RETIRED"]);
+  assert.equal(reorder.body.service_group.quoted_total_cents, 6800);
+  assert.equal(reorder.body.service_group.converted_order_id, null);
+
+  // P2: Cross-tenant/unknown source_report_version_id rejected on Product History
+  await clientA.fetch(
+    "/me/product-history",
+    {
+      catalog_product_type_id: tShirtId,
+      display_alias: "Invalid Report Link",
+      source_report_version_id: randomUUID(),
+    },
+    "POST",
+    403,
+  );
+
+  // P2: Lowering purchased_base_inspection_qty clamps module_coverages cleanly (4 -> 2, total $10+$24=3400)
+  const lowered = await clientA.fetch(
+    `/me/commerce/carts/${cartB.body.cart.id}/service-groups/${reorder.body.service_group.id}`,
+    { expected_inbound_qty: 2, purchased_base_inspection_qty: 2 },
+    "PATCH",
+    200,
+  );
+  const updatedGrp = lowered.body.service_groups.find((g: { id: string }) => g.id === reorder.body.service_group.id);
+  assert.equal(updatedGrp.module_coverages[0].coverage_qty, 2);
+  assert.equal(updatedGrp.quoted_total_cents, 3400);
+
+  // P1: Quote-substitution with archive_new_golden_samples mismatch blocked (409); valid quote attach + PATCH clears pricing_quote_id for clean freeze!
+  const formalQuote = await clientA.fetch(
+    "/pricing/quote",
+    { service_type: "inspection", product_type_code: "t_shirt", base_qty: 2, quote_kind: "formal", archive_new_golden_samples: 0 },
+    "POST",
+    201,
+  );
+  await clientA.fetch(
+    `/me/commerce/carts/${cartB.body.cart.id}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: tShirtId,
+      pricing_quote_id: formalQuote.body.quote_id,
+      archive_new_golden_samples: 1,
+      expected_inbound_qty: 2,
+      purchased_base_inspection_qty: 2,
+    },
+    "POST",
+    409,
+  );
+  const qAttached = await clientA.fetch(
+    `/me/commerce/carts/${cartB.body.cart.id}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: tShirtId,
+      pricing_quote_id: formalQuote.body.quote_id,
+      expected_inbound_qty: 2,
+      purchased_base_inspection_qty: 2,
+    },
+    "POST",
+    201,
+  );
+  const editedAttached = await clientA.fetch(
+    `/me/commerce/carts/${cartB.body.cart.id}/service-groups/${qAttached.body.service_group.id}`,
+    { expected_inbound_qty: 3, purchased_base_inspection_qty: 3 },
+    "PATCH",
+    200,
+  );
+  const patchedGrp = editedAttached.body.service_groups.find((g: { id: string }) => g.id === qAttached.body.service_group.id);
+  assert.equal(patchedGrp.pricing_quote_id, null, "PATCH must clear stale pricing_quote_id");
+
+  // Re-audit P2 #1 & #2: Percentage formal quote attaches cleanly; batch-apply & reprice clear pricing_quote_id so freeze succeeds!
+  const pctQuote = await clientA.fetch(
+    "/pricing/quote",
+    {
+      service_type: "inspection",
+      product_type_code: "t_shirt",
+      base_qty: 10,
+      quote_kind: "formal",
+      modules: [{ module_code: "M02", option_code: "points_3", coverage_mode: "percentage", coverage_pct: 50 }],
+    },
+    "POST",
+    201,
+  );
+  const pctAttached = await clientA.fetch(
+    `/me/commerce/carts/${cartB.body.cart.id}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: tShirtId,
+      pricing_quote_id: pctQuote.body.quote_id,
+      expected_inbound_qty: 10,
+      purchased_base_inspection_qty: 10,
+      module_coverages: [
+        { module_code: "M02", coverage_qty: 5, overlap_mode: "allow_overlap", unit_cents: 0, subtotal_cents: 0, pricing_snapshot: { option_code: "points_3" } },
+      ],
+    },
+    "POST",
+    201,
+  );
+  assert.equal(pctAttached.body.service_group.pricing_quote_id, pctQuote.body.quote_id);
+
+  // Batch-apply adds M04 to pctAttached -> clears stale pricing_quote_id so freeze-receivable-link succeeds!
+  const batchAfterQuote = await clientA.fetch(
+    `/me/commerce/carts/${cartB.body.cart.id}/apply-modules-batch`,
+    {
+      target_group_ids: [pctAttached.body.service_group.id],
+      modules: [
+        { module_code: "M02", coverage_qty: 5, overlap_mode: "allow_overlap", unit_cents: 0, subtotal_cents: 0, pricing_snapshot: { option_code: "points_3" } },
+        { module_code: "M04", coverage_qty: 3, overlap_mode: "allow_overlap", unit_cents: 0, subtotal_cents: 0 },
+      ],
+      dry_run: false,
+    },
+    "POST",
+    200,
+  );
+  const batGrp = batchAfterQuote.body.bundle.service_groups.find((g: { id: string }) => g.id === pctAttached.body.service_group.id);
+  assert.equal(batGrp.pricing_quote_id, null, "Batch apply must clear stale pricing_quote_id");
+  await clientA.fetch(
+    `/me/commerce/carts/${cartB.body.cart.id}/freeze-receivable-link`,
+    {
+      service_group_id: pctAttached.body.service_group.id,
+      legal_entity_id: legalEntityId,
+      merchant_instance_id: merchantInstanceId,
+    },
+    "POST",
+    201,
+  );
+
+  // Reprice on a quote-attached group ALSO clears stale pricing_quote_id
+  const reAttached = await clientA.fetch(
+    `/me/commerce/carts/${cartB.body.cart.id}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: tShirtId,
+      pricing_quote_id: formalQuote.body.quote_id,
+      expected_inbound_qty: 2,
+      purchased_base_inspection_qty: 2,
+    },
+    "POST",
+    201,
+  );
+  const repricedAfterQuote = await clientA.fetch(`/me/commerce/carts/${cartB.body.cart.id}/reprice`, {}, "POST", 200);
+  const repricedGrp = repricedAfterQuote.body.bundle.service_groups.find((g: { id: string }) => g.id === reAttached.body.service_group.id);
+  assert.equal(repricedGrp.pricing_quote_id, null, "Reprice must clear stale pricing_quote_id");
+
+  // P2: Reprice & freeze rejected on non-editable ('converted') cart (409 CART_NOT_EDITABLE)
+  await pool.query(`UPDATE commerce_carts SET status = 'converted' WHERE id = $1`, [cartB.body.cart.id]);
+  await clientA.fetch(`/me/commerce/carts/${cartB.body.cart.id}/reprice`, {}, "POST", 409);
+  await clientA.fetch(
+    `/me/commerce/carts/${cartB.body.cart.id}/freeze-receivable-link`,
+    { legal_entity_id: legalEntityId, merchant_instance_id: merchantInstanceId },
+    "POST",
+    409,
+  );
+});
