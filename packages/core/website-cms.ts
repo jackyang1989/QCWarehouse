@@ -424,8 +424,12 @@ async function hydrateStructuredRefs(
       }>(
         `select b.code, v.version, b.currency, v.publication_scope, v.effective_snapshot, v.effective_from
          from pricing_books b
-         join pricing_book_versions v on v.id = b.latest_published_version_id
-         where b.code = $1 and b.status = 'published' and v.state = 'PUBLISHED'
+         join pricing_book_versions v on v.book_id = b.id
+         where b.code = $1
+           and b.status = 'published'
+           and v.state = 'PUBLISHED'
+           and v.effective_from <= now()
+         order by v.version desc
          limit 1`,
         [refs.pricing_book_code],
       )
@@ -433,7 +437,7 @@ async function hydrateStructuredRefs(
     if (bookRow) {
       const snap = bookRow.effective_snapshot ?? {};
       const complexity = snap.complexity_rates ?? {};
-      const l1Base = Number(complexity?.L1?.base_cents ?? 0);
+      const l1Base = Number(complexity?.L1?.unit_cents ?? complexity?.L1?.base_cents ?? 0);
       const serviceRules = snap.service_rules ?? {};
       resolved.pricing_ref = {
         pricing_book_code: bookRow.code,
@@ -790,7 +794,7 @@ export async function requestCmsPageTranslation(db: DB, actor: Actor, pageId: st
 
   const result = await requestFieldOrFormTranslation(db, actor, {
     mode: input.mode,
-    purpose_code: "KNOWLEDGE_TRANSLATION_DRAFT",
+    purpose_code: "CMS_TEMPLATE_TRANSLATION_DRAFT",
     entity_type: "cms_page",
     entity_id: pageId,
     source_locale: input.source_locale,
@@ -1008,7 +1012,9 @@ export async function publishCmsPage(
   };
   const diffSummary = buildSnapshotDiff(prevVerRow?.snapshot ?? null, snapshot);
   const versionId = uuid();
-  const effectiveFrom = input.effective_from ? new Date(input.effective_from).toISOString() : new Date().toISOString();
+  const effectiveDate = input.effective_from ? new Date(input.effective_from) : new Date();
+  const effectiveFrom = effectiveDate.toISOString();
+  const isScheduledFuture = effectiveDate.getTime() > Date.now() + 1000;
 
   const verRow = await one<Record<string, any>>(
     db,
@@ -1029,6 +1035,7 @@ export async function publishCmsPage(
     ],
   );
 
+  const nextActiveVersionId = isScheduledFuture && page.active_version_id ? page.active_version_id : versionId;
   const updatedPage = await one<Record<string, any>>(
     db,
     `update cms_pages
@@ -1037,18 +1044,20 @@ export async function publishCmsPage(
          updated_at = now()
      where id = $1
      returning *`,
-    [pageId, versionId],
+    [pageId, nextActiveVersionId],
   );
 
   await audit(db, actor, "cms.page.published", "cms_page", pageId, {
     slug: updatedPage.slug,
     version: nextVersion,
     version_id: versionId,
+    scheduled_future: isScheduledFuture,
+    effective_from: effectiveFrom,
     diff_summary: diffSummary,
     note: input.note ?? null,
   });
 
-  return { page: updatedPage, published_version: verRow };
+  return { page: updatedPage, published_version: verRow, scheduled_future: isScheduledFuture };
 }
 
 export async function diffCmsPageVersions(
@@ -1213,8 +1222,17 @@ export async function archiveCmsPage(
   );
 
   const otherPages = (
-    await db.query<{ slug: string; status: string; draft_blocks: unknown }>(
-      "select slug, status, draft_blocks from cms_pages where id <> $1 and status <> 'archived'",
+    await db.query<{ slug: string; status: string; draft_blocks: unknown; live_blocks: unknown }>(
+      `select p.slug, p.status, p.draft_blocks, lv.snapshot->'blocks' as live_blocks
+       from cms_pages p
+       left join lateral (
+         select v.snapshot
+         from cms_page_versions v
+         where v.page_id = p.id and v.state = 'PUBLISHED' and v.effective_from <= now()
+         order by v.version desc
+         limit 1
+       ) lv on true
+       where p.id <> $1 and p.status <> 'archived'`,
       [pageId],
     )
   ).rows;
@@ -1223,8 +1241,11 @@ export async function archiveCmsPage(
   const impactedPages: string[] = [];
 
   for (const op of otherPages) {
-    const blocks = Array.isArray(op.draft_blocks) ? (op.draft_blocks as CmsStructuredBlock[]) : [];
-    const linksToTarget = blocks.some((b) => {
+    const candidateBlocks = [
+      ...(Array.isArray(op.draft_blocks) ? (op.draft_blocks as CmsStructuredBlock[]) : []),
+      ...(Array.isArray(op.live_blocks) ? (op.live_blocks as CmsStructuredBlock[]) : []),
+    ];
+    const linksToTarget = candidateBlocks.some((b) => {
       if (b.enabled === false) return false;
       for (const href of [b.cta_href, b.secondary_cta_href]) {
         if (!href) continue;
@@ -1439,11 +1460,25 @@ export async function getPublicCmsNavigation(db: DB, locale: EnabledLocale = "en
       nav_label_zh: string;
       nav_label_en: string;
     }>(
-      `select p.slug, p.page_kind, p.nav_group, p.nav_order, p.nav_label_zh, p.nav_label_en
+      `select p.slug,
+              p.page_kind,
+              coalesce(v.snapshot->>'nav_group', 'none') as nav_group,
+              coalesce((v.snapshot->>'nav_order')::int, 100) as nav_order,
+              coalesce(v.snapshot->>'nav_label_zh', p.nav_label_zh) as nav_label_zh,
+              coalesce(v.snapshot->>'nav_label_en', p.nav_label_en) as nav_label_en
        from cms_pages p
-       join cms_page_versions v on v.id = p.active_version_id
-       where p.status = 'published' and v.state = 'PUBLISHED' and p.nav_group <> 'none'
-       order by p.nav_group asc, p.nav_order asc, p.slug asc`,
+       join lateral (
+         select v1.snapshot
+         from cms_page_versions v1
+         where v1.page_id = p.id
+           and v1.state = 'PUBLISHED'
+           and v1.effective_from <= now()
+         order by v1.version desc
+         limit 1
+       ) v on true
+       where p.status <> 'archived'
+         and coalesce(v.snapshot->>'nav_group', 'none') <> 'none'
+       order by nav_group asc, nav_order asc, p.slug asc`,
     )
   ).rows;
 
@@ -1484,22 +1519,30 @@ export async function getPublicCmsPage(db: DB, rawPath: string, locale: EnabledL
       page_id: string;
       slug: string;
       page_kind: string;
-      indexable: boolean;
       version: number;
       published_at: string;
       snapshot: Record<string, any>;
     }>(
-      `select p.id as page_id, p.slug, p.page_kind, p.indexable,
+      `select p.id as page_id, p.slug, p.page_kind,
               v.version, v.published_at, v.snapshot
        from cms_pages p
-       join cms_page_versions v on v.id = p.active_version_id
-       where p.slug = $1 and p.status = 'published' and v.state = 'PUBLISHED'`,
+       join lateral (
+         select v1.version, v1.published_at, v1.snapshot
+         from cms_page_versions v1
+         where v1.page_id = p.id
+           and v1.state = 'PUBLISHED'
+           and v1.effective_from <= now()
+         order by v1.version desc
+         limit 1
+       ) v on true
+       where p.slug = $1 and p.status <> 'archived'`,
       [baseSlug],
     )
   ).rows[0];
   guard(row, "NOT_FOUND", `No published CMS page exists for '${baseSlug}'.`, 404);
 
   const snap = row.snapshot ?? {};
+  const liveIndexable = snap.indexable === undefined ? true : Boolean(snap.indexable);
   const blocks = (Array.isArray(snap.blocks) ? snap.blocks : []) as CmsStructuredBlock[];
   const enabledBlocks = blocks.filter((b) => b.enabled !== false).sort((a, b) => a.sort_order - b.sort_order);
   const mediaKeys = enabledBlocks.map((b) => b.media_asset_key).filter((k): k is string => Boolean(k));
@@ -1527,7 +1570,7 @@ export async function getPublicCmsPage(db: DB, rawPath: string, locale: EnabledL
       page_kind: row.page_kind,
       version: row.version,
       published_at: row.published_at,
-      indexable: row.indexable,
+      indexable: liveIndexable,
       locale,
       nav_label: String(locale === "zh-CN" ? snap.nav_label_zh : snap.nav_label_en),
       seo: {
@@ -1564,12 +1607,19 @@ export async function listIndexableCmsSitemapRoutes(db: Pick<DB, "query">): Prom
     await db.query<{ slug: string; page_kind: string; updated_at: string }>(
       `select p.slug, p.page_kind, coalesce(v.published_at, p.updated_at)::text as updated_at
        from cms_pages p
-       join cms_page_versions v on v.id = p.active_version_id
-       where p.status = 'published'
-         and p.indexable = true
-         and v.state = 'PUBLISHED'
+       join lateral (
+         select v1.published_at, v1.snapshot
+         from cms_page_versions v1
+         where v1.page_id = p.id
+           and v1.state = 'PUBLISHED'
+           and v1.effective_from <= now()
+         order by v1.version desc
+         limit 1
+       ) v on true
+       where p.status <> 'archived'
+         and coalesce((v.snapshot->>'indexable')::boolean, true) = true
          and not exists (select 1 from public_retired_routes rr where rr.path = p.slug)
-       order by p.nav_order asc, p.slug asc`,
+       order by coalesce((v.snapshot->>'nav_order')::int, 100) asc, p.slug asc`,
     )
   ).rows;
 }
@@ -1748,9 +1798,19 @@ export async function getAdminWebsiteSeoAudit(db: DB, actor: Actor) {
     await db.query<Record<string, any>>(
       `select p.id, p.slug, p.status, p.indexable, p.seo_title_zh, p.seo_title_en,
               p.seo_description_zh, p.seo_description_en, p.og_image_asset_id,
-              m.license_status as og_media_status, p.draft_blocks
+              m.license_status as og_media_status, p.draft_blocks,
+              lv.version as live_version, lv.snapshot as live_snapshot
        from cms_pages p
        left join public_media_assets m on m.id = p.og_image_asset_id
+       left join lateral (
+         select v1.version, v1.snapshot
+         from cms_page_versions v1
+         where v1.page_id = p.id
+           and v1.state = 'PUBLISHED'
+           and v1.effective_from <= now()
+         order by v1.version desc
+         limit 1
+       ) lv on true
        order by p.nav_order asc, p.slug asc`,
     )
   ).rows;
@@ -1775,12 +1835,15 @@ export async function getAdminWebsiteSeoAudit(db: DB, actor: Actor) {
         warnings.push(`revoked_media:${b.media_asset_key}`);
       }
     }
+    const hasLiveVersion = p.live_version !== null && p.live_version !== undefined;
+    const liveIndexable = p.live_snapshot?.indexable === undefined ? true : Boolean(p.live_snapshot.indexable);
     return {
       id: p.id,
       slug: p.slug,
       status: p.status,
       indexable: Boolean(p.indexable),
-      sitemap_included: p.status === "published" && Boolean(p.indexable) && !retiredSet.has(String(p.slug)),
+      live_version: p.live_version ?? null,
+      sitemap_included: p.status !== "archived" && hasLiveVersion && liveIndexable && !retiredSet.has(String(p.slug)),
       warnings,
       mode: isDemo() ? "demo" : "standard",
     };
