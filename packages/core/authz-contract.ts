@@ -179,6 +179,10 @@ export const ACTION_CATALOG = {
   "system.backup_run": { domain: "system", roles: ["super_admin"] },
   "system.recovery_approve": { domain: "system", roles: ["super_admin"], requiresMfa: true, sodDistinctFromActorFields: ["initiator_id"] },
   "system.health": { domain: "system", roles: ["super_admin"] },
+  "ocr.read": { domain: "system", roles: ["super_admin", "warehouse_admin", "finance", "support"] },
+  "ocr.configure": { domain: "system", roles: ["super_admin"], requiresMfa: true },
+  "ocr.test_extract": { domain: "system", roles: ["super_admin", "warehouse_admin", "finance"], requiresMfa: true },
+  "ocr.diagnose": { domain: "system", roles: ["super_admin", "warehouse_admin", "finance"] },
 } as const satisfies Record<string, ActionPolicy>;
 
 export type AuthzAction = keyof typeof ACTION_CATALOG;

@@ -3,8 +3,10 @@ import { promisify } from "node:util";
 import { isDemo, one, role, uuid, audit, guard, type Actor } from "./common";
 import { unseal, seal } from "./crypto";
 import { appOrigin, requireStaffMfa } from "./auth";
+import type { AuthzAction, StaffRole } from "./authz-contract";
 import { submitEmail } from "./email-transport";
 import { emailSettings } from "./integrations";
+import { requireStaffPermission } from "./rbac-admin";
 import { resendApiKey, resendSender, resendSettings, resendWebhookKey, RESEND_TEST_RECIPIENT, RESEND_WEBHOOK_PATH } from "./resend-settings";
 import type { DB } from "../db";
 
@@ -291,9 +293,18 @@ const PROVIDER_DEFS: ProviderDefinition[] = [
       max_pages: 10,
       max_file_mb: 15,
       timeout_ms: 25000,
+      max_retries: 1,
+      max_concurrency: 4,
       retention_days: 90,
       daily_quota_per_org: 50,
       concurrent_jobs_per_org: 3,
+      daily_call_limit: 500,
+      monthly_call_limit: 10000,
+      monthly_budget_usd: 0,
+      cost_per_1k_pages_usd: 0,
+      supported_purposes: ["purchase_evidence", "size_chart", "general_text"],
+      self_hosted_cost_note:
+        "Open-source ONNX model has zero external API fee; server CPU/RAM compute cost is tracked separately in infrastructure ops.",
       no_icp_required: true,
     },
     secret_names: [],
@@ -304,9 +315,17 @@ const PROVIDER_DEFS: ProviderDefinition[] = [
       "max_pages",
       "max_file_mb",
       "timeout_ms",
+      "max_retries",
+      "max_concurrency",
       "retention_days",
       "daily_quota_per_org",
       "concurrent_jobs_per_org",
+      "daily_call_limit",
+      "monthly_call_limit",
+      "monthly_budget_usd",
+      "cost_per_1k_pages_usd",
+      "supported_purposes",
+      "self_hosted_cost_note",
       "no_icp_required",
     ],
     url_config_keys: [],
@@ -326,18 +345,46 @@ const PROVIDER_DEFS: ProviderDefinition[] = [
     default_config: {
       endpoint: "https://vision.googleapis.com/v1/images:annotate",
       feature: "DOCUMENT_TEXT_DETECTION",
+      model: "DOCUMENT_TEXT_DETECTION",
+      languages: ["zh", "en"],
+      max_pages: 10,
+      max_file_mb: 15,
       free_tier_units_monthly: 1000,
       unit_price_per_1k_usd: 1.5,
       timeout_ms: 15000,
+      max_retries: 2,
+      max_concurrency: 4,
+      retention_days: 90,
+      daily_quota_per_org: 50,
+      concurrent_jobs_per_org: 3,
+      daily_call_limit: 300,
+      monthly_call_limit: 5000,
+      monthly_budget_usd: 25,
+      region: "global",
+      supported_purposes: ["purchase_evidence", "size_chart", "general_text"],
       no_icp_required: true,
     },
     secret_names: ["api_key", "service_account_json"],
     allowed_config_keys: [
       "endpoint",
       "feature",
+      "model",
+      "languages",
+      "max_pages",
+      "max_file_mb",
       "free_tier_units_monthly",
       "unit_price_per_1k_usd",
       "timeout_ms",
+      "max_retries",
+      "max_concurrency",
+      "retention_days",
+      "daily_quota_per_org",
+      "concurrent_jobs_per_org",
+      "daily_call_limit",
+      "monthly_call_limit",
+      "monthly_budget_usd",
+      "region",
+      "supported_purposes",
       "no_icp_required",
     ],
     url_config_keys: ["endpoint"],
@@ -358,18 +405,44 @@ const PROVIDER_DEFS: ProviderDefinition[] = [
     default_config: {
       location: "us",
       processor_url: "",
+      model: "document_ocr",
+      languages: ["zh", "en"],
+      max_pages: 15,
+      max_file_mb: 20,
       free_tier_units_monthly: 1000,
       unit_price_per_1k_usd: 1.5,
       timeout_ms: 20000,
+      max_retries: 2,
+      max_concurrency: 2,
+      retention_days: 90,
+      daily_quota_per_org: 30,
+      concurrent_jobs_per_org: 2,
+      daily_call_limit: 200,
+      monthly_call_limit: 3000,
+      monthly_budget_usd: 30,
+      supported_purposes: ["purchase_evidence", "size_chart", "general_text"],
       no_icp_required: true,
     },
     secret_names: ["access_token", "service_account_json"],
     allowed_config_keys: [
       "location",
       "processor_url",
+      "model",
+      "languages",
+      "max_pages",
+      "max_file_mb",
       "free_tier_units_monthly",
       "unit_price_per_1k_usd",
       "timeout_ms",
+      "max_retries",
+      "max_concurrency",
+      "retention_days",
+      "daily_quota_per_org",
+      "concurrent_jobs_per_org",
+      "daily_call_limit",
+      "monthly_call_limit",
+      "monthly_budget_usd",
+      "supported_purposes",
       "no_icp_required",
     ],
     url_config_keys: ["processor_url"],
@@ -734,6 +807,103 @@ function validateSecretFormat(providerKey: string, environment: EnvMode, secretN
   }
 }
 
+export function sanitizeOcrDiagnosticText(raw: string): string {
+  return raw
+    .replace(/([?&](?:key|api_key|token|secret|access_token)=)[^&\s]+/gi, "$1[REDACTED]")
+    .replace(/\b(AIza[0-9A-Za-z_-]{8,}|(?:sk|rk|pk)_(?:live|test)_[0-9A-Za-z_-]+|whsec_[0-9A-Za-z_-]+)\b/g, "[REDACTED_SECRET]")
+    .replace(/(Bearer\s+|X-goog-api-key:\s*)\S+/gi, "$1[REDACTED]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 240);
+}
+
+async function authorizeIntegrationAction(
+  db: DB,
+  actor: Actor,
+  providerKey: string | undefined,
+  domainHint: ProviderDomain | undefined,
+  ocrAction: AuthzAction,
+  fallbackRoles: StaffRole[],
+) {
+  const def = providerKey ? PROVIDER_MAP.get(providerKey) : undefined;
+  if (def?.domain === "ocr" || domainHint === "ocr") {
+    await requireStaffPermission(db, actor, ocrAction);
+  } else {
+    role(actor, ...fallbackRoles);
+  }
+}
+
+const OCR_INT_BOUNDS: Record<string, { min: number; max: number }> = {
+  timeout_ms: { min: 3000, max: 60000 },
+  max_retries: { min: 0, max: 5 },
+  max_concurrency: { min: 1, max: 50 },
+  max_pages: { min: 1, max: 30 },
+  max_file_mb: { min: 1, max: 50 },
+  retention_days: { min: 1, max: 365 },
+  daily_quota_per_org: { min: 1, max: 10000 },
+  concurrent_jobs_per_org: { min: 1, max: 20 },
+  daily_call_limit: { min: 1, max: 1_000_000 },
+  monthly_call_limit: { min: 1, max: 10_000_000 },
+  free_tier_units_monthly: { min: 0, max: 1_000_000 },
+};
+
+const OCR_FLOAT_BOUNDS: Record<string, { min: number; max: number }> = {
+  monthly_budget_usd: { min: 0, max: 100000 },
+  unit_price_per_1k_usd: { min: 0, max: 1000 },
+  cost_per_1k_pages_usd: { min: 0, max: 1000 },
+};
+
+const OCR_ALLOWED_LANGUAGES = new Set(["zh", "en", "zh-Hans", "zh-Hant", "ja", "ko", "es", "fr", "de", "it", "pt", "vi", "th"]);
+const OCR_ALLOWED_PURPOSES = new Set(["purchase_evidence", "size_chart", "general_text"]);
+
+function validateOcrConfigBounds(config: Record<string, unknown>) {
+  for (const [key, bounds] of Object.entries(OCR_INT_BOUNDS)) {
+    if (key in config) {
+      const val = Number(config[key]);
+      guard(
+        typeof config[key] === "number" && Number.isInteger(val) && val >= bounds.min && val <= bounds.max,
+        "INVALID_CONFIG_VALUE",
+        `Config key '${key}' must be an integer between ${bounds.min} and ${bounds.max}.`,
+        400,
+      );
+    }
+  }
+  for (const [key, bounds] of Object.entries(OCR_FLOAT_BOUNDS)) {
+    if (key in config) {
+      const val = Number(config[key]);
+      guard(
+        typeof config[key] === "number" && Number.isFinite(val) && val >= bounds.min && val <= bounds.max,
+        "INVALID_CONFIG_VALUE",
+        `Config key '${key}' must be a finite number between ${bounds.min} and ${bounds.max}.`,
+        400,
+      );
+    }
+  }
+  if ("languages" in config) {
+    const langs = config.languages;
+    guard(
+      Array.isArray(langs) &&
+        langs.length >= 1 &&
+        langs.length <= 16 &&
+        langs.every((l) => typeof l === "string" && OCR_ALLOWED_LANGUAGES.has(l)),
+      "INVALID_CONFIG_VALUE",
+      "Config key 'languages' must be a non-empty array of supported language codes.",
+      400,
+    );
+  }
+  if ("supported_purposes" in config) {
+    const purposes = config.supported_purposes;
+    guard(
+      Array.isArray(purposes) &&
+        purposes.length >= 1 &&
+        purposes.every((p) => typeof p === "string" && OCR_ALLOWED_PURPOSES.has(p)),
+      "INVALID_CONFIG_VALUE",
+      "Config key 'supported_purposes' must be a non-empty array of valid OCR purposes.",
+      400,
+    );
+  }
+}
+
 function checkLiveEligibility(
   providerKey: string,
   environment: EnvMode,
@@ -771,6 +941,12 @@ function checkLiveEligibility(
     if (!secretNames.has("webhook_secret")) blockers.push("Stripe Live webhook_secret (whsec_) is missing.");
     if (config.live_checkout_verified !== true) blockers.push("Stripe Live Checkout smoke check has not been verified yet.");
     if (config.live_webhook_verified !== true) blockers.push("Stripe Live Webhook delivery has not been verified yet.");
+  }
+  if (providerKey === "google_vision_ocr" && (enabled || lifecycleState === "enabled" || lifecycleState === "verified") && !secretNames.has("api_key")) {
+    blockers.push("Google Cloud Vision requires an active api_key before enabling.");
+  }
+  if (providerKey === "google_docai" && (enabled || lifecycleState === "enabled" || lifecycleState === "verified")) {
+    blockers.push("Google Document AI adapter is reserved and unverified; keep disabled until a live adapter is verified.");
   }
   return blockers;
 }
@@ -836,7 +1012,7 @@ export async function saveProviderSecret(
     secret_value: string;
   },
 ) {
-  role(actor, "super_admin");
+  await authorizeIntegrationAction(db, actor, input.provider_key, undefined, "ocr.configure", ["super_admin"]);
   await requireStaffMfa(db, actor, sessionHash, 15);
   await ensureIntegrationProvidersSeeded(db);
 
@@ -892,9 +1068,10 @@ export async function saveProviderSecret(
     `update integration_providers
      set lifecycle_state = case when lifecycle_state = 'disabled' then 'configured' else lifecycle_state end,
          config = config || $3::jsonb,
-         health_status = case when $4 and environment='live' then 'unknown' else health_status end,
-         last_checked_at = case when $4 and environment='live' then null else last_checked_at end,
-         last_check_summary = case when $4 and environment='live' then null else last_check_summary end,
+         health_status = case when ($4 and environment='live') or domain='ocr' then 'unknown' else health_status end,
+         last_checked_at = case when ($4 and environment='live') or domain='ocr' then null else last_checked_at end,
+         last_check_summary = case when ($4 and environment='live') or domain='ocr' then null else last_check_summary end,
+         last_error = case when domain='ocr' then null else last_error end,
          updated_by=$2, updated_at=now()
      where provider_key=$1`,
     [input.provider_key, actor.id,invalidatedChecks,reverifyStripe],
@@ -939,7 +1116,7 @@ export async function revokeProviderSecret(
     secret_name: string;
   },
 ) {
-  role(actor, "super_admin");
+  await authorizeIntegrationAction(db, actor, input.provider_key, undefined, "ocr.configure", ["super_admin"]);
   await requireStaffMfa(db, actor, sessionHash, 15);
   await ensureIntegrationProvidersSeeded(db);
 
@@ -962,8 +1139,15 @@ export async function revokeProviderSecret(
   await db.query(
     `update integration_providers
      set health_status = case when environment = $2 then 'unconfigured' else health_status end,
-         enabled = case when provider_key = 'stripe' and environment = $2 and $2 = 'live' then false else enabled end,
-         lifecycle_state = case when provider_key = 'stripe' and environment = $2 then 'configured' else lifecycle_state end,
+         enabled = case
+           when provider_key = 'stripe' and environment = $2 and $2 = 'live' then false
+           when provider_key = 'google_vision_ocr' and environment = $2 and $4 = 'api_key' then false
+           else enabled
+         end,
+         lifecycle_state = case
+           when provider_key in ('stripe', 'google_vision_ocr') and environment = $2 then 'configured'
+           else lifecycle_state
+         end,
          config = case
            when provider_key = 'stripe' and environment = $2 and $2 = 'live' and $4 = 'secret_key' then config || '{"live_checkout_verified":false}'::jsonb
            when provider_key = 'stripe' and environment = $2 and $2 = 'live' and $4 = 'webhook_secret' then config || '{"live_webhook_verified":false}'::jsonb
@@ -1010,7 +1194,7 @@ export async function updateIntegrationProvider(
     requires_icp?: boolean;
   },
 ) {
-  role(actor, "super_admin");
+  await authorizeIntegrationAction(db, actor, providerKey, undefined, "ocr.configure", ["super_admin"]);
   await requireStaffMfa(db, actor, sessionHash, 15);
   await ensureIntegrationProvidersSeeded(db);
 
@@ -1031,10 +1215,18 @@ export async function updateIntegrationProvider(
   for (const key of Object.keys(incomingConfig)) {
     guard(!FORBIDDEN_SECRET_CONFIG_KEYS.has(key), "SECRET_VIA_VAULT_ONLY", `Credential field '${key}' must be saved via the encrypted secrets endpoint, not config JSON.`, 400);
     guard(def.allowed_config_keys.includes(key), "INVALID_CONFIG_KEY", `Config key '${key}' is not allowed for '${providerKey}'.`, 400);
-    if (def.url_config_keys.includes(key) && incomingConfig[key] !== undefined && incomingConfig[key] !== null && incomingConfig[key] !== "") {
-      guard(typeof incomingConfig[key] === "string", "INVALID_EXTERNAL_URL", `Config key '${key}' must be a valid HTTPS URL string.`, 400);
-      assertSafeExternalUrl(String(incomingConfig[key]), def.allowed_hosts);
+    if (def.url_config_keys.includes(key)) {
+      if (providerKey === "google_vision_ocr" && (incomingConfig[key] === "" || incomingConfig[key] === null)) {
+        guard(false, "INVALID_EXTERNAL_URL", `Config key '${key}' must be a valid HTTPS URL string.`, 400);
+      }
+      if (incomingConfig[key] !== undefined && incomingConfig[key] !== null && incomingConfig[key] !== "") {
+        guard(typeof incomingConfig[key] === "string", "INVALID_EXTERNAL_URL", `Config key '${key}' must be a valid HTTPS URL string.`, 400);
+        assertSafeExternalUrl(String(incomingConfig[key]), def.allowed_hosts);
+      }
     }
+  }
+  if (def.domain === "ocr") {
+    validateOcrConfigBounds(incomingConfig);
   }
 
   const mergedConfig: Record<string, unknown> = {
@@ -1119,7 +1311,7 @@ function resendMissingFields(config: Record<string, unknown>, secrets: Set<strin
 }
 
 export async function validateProviderConfig(db: DB, actor: Actor, providerKey: string, environment?: EnvMode) {
-  role(actor, "super_admin", "finance");
+  await authorizeIntegrationAction(db, actor, providerKey, undefined, "ocr.read", ["super_admin", "finance"]);
   const provider = await getIntegrationProvider(db, providerKey);
   const def = PROVIDER_MAP.get(providerKey);
   const env = environment ?? provider.environment;
@@ -1204,7 +1396,7 @@ export async function testProviderConnection(
   providerKey: string,
   environment?: EnvMode,
 ) {
-  role(actor, "super_admin", "finance");
+  await authorizeIntegrationAction(db, actor, providerKey, undefined, "ocr.test_extract", ["super_admin", "finance"]);
   await requireStaffMfa(db, actor, sessionHash, 15);
   const provider = await getIntegrationProvider(db, providerKey);
   if (providerKey === "resend") {
@@ -1323,12 +1515,13 @@ export async function testProviderConnection(
           body: JSON.stringify({
             requests: [{ image: { content: tinyPngB64 }, features: [{ type: "DOCUMENT_TEXT_DETECTION" }] }],
           }),
+          redirect: "error",
           signal: AbortSignal.timeout(Number(provider.config.timeout_ms ?? 10000)),
         });
         ok = res.ok;
         healthStatus = ok ? "healthy" : "error";
         summary = ok ? "Google Cloud Vision DOCUMENT_TEXT_DETECTION reachable." : `Google Cloud Vision probe returned HTTP ${res.status}.`;
-        if (!ok) errorDetail = (await res.text()).slice(0, 200);
+        if (!ok) errorDetail = sanitizeOcrDiagnosticText(await res.text());
       }
     } else if (providerKey === "resend") {
       const mail = await resendSettings(db);
@@ -1395,7 +1588,7 @@ export async function testProviderConnection(
   } catch (err) {
     ok = false;
     healthStatus = "error";
-    errorDetail = err instanceof Error ? err.message.slice(0, 240) : "Connection probe failed.";
+    errorDetail = err instanceof Error ? sanitizeOcrDiagnosticText(err.message) : "Connection probe failed.";
     summary = `Connection test failed: ${errorDetail}`;
   }
 
@@ -1454,7 +1647,7 @@ export async function testProviderConnection(
 }
 
 export async function listIntegrationHub(db: DB, actor: Actor, domain?: ProviderDomain) {
-  role(actor, "super_admin", "finance", "warehouse_admin");
+  await authorizeIntegrationAction(db, actor, undefined, domain, "ocr.read", ["super_admin", "finance", "warehouse_admin"]);
   await ensureIntegrationProvidersSeeded(db);
 
   const providers = (
@@ -1468,6 +1661,7 @@ export async function listIntegrationHub(db: DB, actor: Actor, domain?: Provider
       domain ? [domain] : [],
     )
   ).rows;
+  const scopedProviderKeys = providers.map((p) => p.provider_key);
 
   const secrets = (
     await db.query<{
@@ -1482,10 +1676,17 @@ export async function listIntegrationHub(db: DB, actor: Actor, domain?: Provider
       rotated_at: string | null;
       revoked_at: string | null;
     }>(
-      `select id, provider_key, environment, secret_name, masked_hint, key_version, status, created_at, rotated_at, revoked_at
-       from integration_secrets
-       order by created_at desc
-       limit 200`,
+      domain
+        ? `select id, provider_key, environment, secret_name, masked_hint, key_version, status, created_at, rotated_at, revoked_at
+           from integration_secrets
+           where provider_key = any($1::text[])
+           order by created_at desc
+           limit 200`
+        : `select id, provider_key, environment, secret_name, masked_hint, key_version, status, created_at, rotated_at, revoked_at
+           from integration_secrets
+           order by created_at desc
+           limit 200`,
+      domain ? [scopedProviderKeys] : [],
     )
   ).rows;
 
@@ -1497,13 +1698,23 @@ export async function listIntegrationHub(db: DB, actor: Actor, domain?: Provider
       avg_latency_ms: number | null;
       cost_30d_usd: string;
     }>(
-      `select provider_key,
-              count(*) filter (where created_at > now() - interval '24 hours')::int as calls_24h,
-              count(*) filter (where created_at > now() - interval '24 hours' and status='error')::int as errors_24h,
-              round(avg(latency_ms) filter (where latency_ms is not null))::int as avg_latency_ms,
-              coalesce(sum(cost_estimate_usd) filter (where created_at > now() - interval '30 days'), 0)::text as cost_30d_usd
-       from integration_events
-       group by provider_key`,
+      domain
+        ? `select provider_key,
+                  count(*) filter (where created_at > now() - interval '24 hours')::int as calls_24h,
+                  count(*) filter (where created_at > now() - interval '24 hours' and status='error')::int as errors_24h,
+                  round(avg(latency_ms) filter (where latency_ms is not null))::int as avg_latency_ms,
+                  coalesce(sum(cost_estimate_usd) filter (where created_at > now() - interval '30 days'), 0)::text as cost_30d_usd
+           from integration_events
+           where provider_key = any($1::text[])
+           group by provider_key`
+        : `select provider_key,
+                  count(*) filter (where created_at > now() - interval '24 hours')::int as calls_24h,
+                  count(*) filter (where created_at > now() - interval '24 hours' and status='error')::int as errors_24h,
+                  round(avg(latency_ms) filter (where latency_ms is not null))::int as avg_latency_ms,
+                  coalesce(sum(cost_estimate_usd) filter (where created_at > now() - interval '30 days'), 0)::text as cost_30d_usd
+           from integration_events
+           group by provider_key`,
+      domain ? [scopedProviderKeys] : [],
     )
   ).rows;
 
@@ -1519,10 +1730,17 @@ export async function listIntegrationHub(db: DB, actor: Actor, domain?: Provider
       summary: string;
       created_at: string;
     }>(
-      `select id::text, provider_key, environment, event_kind, status, latency_ms, cost_estimate_usd::text, summary, created_at
-       from integration_events
-       order by id desc
-       limit 50`,
+      domain
+        ? `select id::text, provider_key, environment, event_kind, status, latency_ms, cost_estimate_usd::text, summary, created_at
+           from integration_events
+           where provider_key = any($1::text[])
+           order by id desc
+           limit 50`
+        : `select id::text, provider_key, environment, event_kind, status, latency_ms, cost_estimate_usd::text, summary, created_at
+           from integration_events
+           order by id desc
+           limit 50`,
+      domain ? [scopedProviderKeys] : [],
     )
   ).rows;
 

@@ -66,13 +66,21 @@ const adminTabs=[
   ["/admin/integrations/logistics","物流接入",staffAccess.trackingConfiguration],
 ] as const;
 
-export function staffTabs(area:"admin"|"warehouse",roles:readonly string[]):[string,string][] {
-  return (area==="admin"?adminTabs:warehouseTabs)
-    .filter(([, , allowed])=>hasStaffAccess(roles,allowed)).map(([path,label])=>[path,label]);
+const OCR_RBAC_PERMISSIONS = ["ocr.read", "ocr.configure", "ocr.test_extract", "ocr.diagnose"] as const;
+
+export function hasOcrPagePermission(permissions?: readonly string[]): boolean {
+  return Boolean(permissions?.some((p) => (OCR_RBAC_PERMISSIONS as readonly string[]).includes(p)));
 }
 
-export function canOpenStaffPage(path:string,route:PortalRoute,roles:readonly string[]) {
+export function staffTabs(area:"admin"|"warehouse",roles:readonly string[],permissions?:readonly string[]):[string,string][] {
+  return (area==="admin"?adminTabs:warehouseTabs)
+    .filter(([path, , allowed])=>hasStaffAccess(roles,allowed)||(path==="/admin/integrations/ocr"&&hasOcrPagePermission(permissions)))
+    .map(([path,label])=>[path,label]);
+}
+
+export function canOpenStaffPage(path:string,route:PortalRoute,roles:readonly string[],permissions?:readonly string[]) {
   if(route.area!=="admin"&&route.area!=="warehouse") return false;
+  if(path==="/admin/integrations/ocr"&&hasOcrPagePermission(permissions)) return true;
   if(route.view==="staff-notifications") return hasStaffAccess(roles,["receiver","inspector","reviewer","warehouse_admin","support","super_admin","template_admin","finance"]);
   if(route.view==="task") return hasStaffAccess(roles,["inspector","reviewer","warehouse_admin","super_admin"]);
   if(route.view==="dispatch-batch") return hasStaffAccess(roles,staffAccess.dispatch);
@@ -87,7 +95,7 @@ export function canOpenStaffPage(path:string,route:PortalRoute,roles:readonly st
   if(route.view==="warehouse-package"||route.view==="warehouse-item") return hasStaffAccess(roles,staffAccess.intake);
   const directRoles=ADMIN_DIRECT_ROUTE_ROLES[path];
   if(directRoles) return hasStaffAccess(roles,directRoles);
-  return staffTabs(route.area,roles).some(([link])=>link===path);
+  return staffTabs(route.area,roles,permissions).some(([link])=>link===path);
 }
 
 export const servicePages = {

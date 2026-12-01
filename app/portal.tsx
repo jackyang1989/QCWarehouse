@@ -19,7 +19,7 @@ import { ROLE_ZH } from "./admin-labels";
 import { AdminDisposalDetail, AdminIncidentDetail, AdminInspectionsWorkbench, AdminInspectionTaskDetail } from "./admin-operations";
 import { AdminMediaCenterDesk, AdminMediaDetailDesk } from "./admin-media";
 import { AdminOrderDetailWorkbench } from "./admin-orders";
-import { Action, request, Tag, WorkspaceTimeZone } from "./ui";
+import { Action, request, Tag, useLoad, WorkspaceTimeZone } from "./ui";
 import { Brand, InternalWorkspaceFooter, PublicFooter, PublicHeader, QuickSwitch, SiteFooter, switchDemoPortal, WorkspaceNavigation } from "./chrome";
 import { FAQ } from "./faq";
 import { PublicContactWidget } from "./public-contact-widget";
@@ -123,13 +123,16 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   const isStaff=route.area==="warehouse"||route.area==="admin";
   const publicPage=route.area==="public";
   const canonicalPublicPath=publicPage&&(path==="/zh"||path.startsWith("/zh/"))?(path.slice(3)||"/"):path;
-  const warehouseLinks=a?.kind==="staff"?staffTabs("warehouse",a.roles):[];
-  const adminLinks=a?.kind==="staff"?staffTabs("admin",a.roles):[];
+  const staffPermsLoad=useLoad(isStaff&&a?.kind==="staff"?"/staff/me/effective-permissions":null);
+  const effectivePermissions=staffPermsLoad.data?.permissions as string[]|undefined;
+  const warehouseLinks=a?.kind==="staff"?staffTabs("warehouse",a.roles,effectivePermissions):[];
+  const adminLinks=a?.kind==="staff"?staffTabs("admin",a.roles,effectivePermissions):[];
   const localizedCustomerTabs:[string,string][]=customerTabs.map(([href,label])=>[
     href,
     CUSTOMER_TAB_KEYS[href]?t(locale,CUSTOMER_TAB_KEYS[href]):label,
   ]);
   const links=route.area==="warehouse"?warehouseLinks:route.area==="admin"?adminLinks:a?.kind==="customer"?localizedCustomerTabs:[];
+  const waitingOcrRbacCheck=isStaff&&a?.kind==="staff"&&path==="/admin/integrations/ocr"&&!staffPermsLoad.data&&!staffPermsLoad.error;
   let content;
   if(route.view==="catalog") content=<PublicCatalogRouter path={canonicalPublicPath}/>;
   else if(route.view==="how-it-works") content=<PublicHowItWorks/>;
@@ -138,14 +141,14 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="public-manual-quote") content=<PublicManualQuotePage token={route.id} locale={locale}/>;
   else if(route.view==="report-guide") content=<ReportGuide/>;
   else if(route.view==="legal") content=<PublicLegal path={canonicalPublicPath}/>;
-  else if(!a) content=null;
+  else if(!a || waitingOcrRbacCheck) content=null;
   else if(isStaff && a.kind!=="staff") content=<section className="panel narrow"><h1>需要工作区权限</h1>
     <p>当前登录的是客户账号。请使用有权访问{route.area==="warehouse"?"仓库工作台":"管理后台"}的账号登录。</p>
     <div className="actions">
       <Link className="button primary" href={withDestination("/staff/login",target)}>前往{staffLoginCopy(target).title}</Link>
       <Link className="button" href="/orders">返回客户工作台</Link>
     </div></section>;
-  else if(isStaff&&!canOpenStaffPage(path,route,a.roles)) content=<section className="panel"><h1>当前账号角色无权访问该页面</h1>
+  else if(isStaff&&!canOpenStaffPage(path,route,a.roles,effectivePermissions)) content=<section className="panel"><h1>当前账号角色无权访问该页面</h1>
     <p>您当前登录的员工账号已分配角色：<strong>{a.roles.map(r=>ROLE_ZH[r]??r).join("、")||"未分配角色"}</strong>。按职责分离（SoD）与最小权限原则，该岗位未开放当前路径（<code className="code">{path}</code>）的访问权限。</p>
     <p className="muted">{demo?"如需在本地演示环境体验其他岗位流程，可点击下方切换为全权限演示管理员，或返回当前岗位工作区。":"如需开通该模块权限，请联系超级管理员在「员工权限」中提交岗位授权变更。"}</p>
     <div className="actions">

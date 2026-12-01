@@ -66,7 +66,7 @@ import { completeMediaUpload, createMediaReadUrl, createMediaUploadUrl, putMedia
 import { decodeLabelImage, labelPrintInputSchema, labelVerifyInputSchema, printLabels, readLabelPdf, readLabelPreviewPng, scanWarehouseCode, verifyLabelReadback } from "./labels";
 import { listIntegrationHub, revokeProviderSecret, saveProviderSecret, testProviderConnection, updateIntegrationProvider, validateProviderConfig, type EnvMode, type LifecycleState, type ProviderDomain } from "./integrations-admin";
 import { assertStripeCheckoutAllowed, cancelPaypalManualInvoice, customerReportPaypalPaid, executeManualRefund, issuePaypalManualInvoice, listCustomerPaymentChannels, listPaypalManualQueue, reconcileStripeStatus, recordPaypalManualReceipt, requestPaypalManualInvoice, verifyPaypalManualPayment } from "./payment-providers";
-import { adminListOcrJobs, adminTestOcrExtract, confirmOcrCandidates, enqueueOcrJob, getOcrJobDetail, listCustomerOcrJobs, mergeOcrCandidates, retryOcrJob, splitOcrCandidate, updateOcrCandidate } from "./ocr";
+import { adminCancelOcrJob, adminListOcrJobs, adminOcrDiagnostics, adminRetryOcrJob, adminTestOcrExtract, confirmOcrCandidates, enqueueOcrJob, getCustomerOcrAvailability, getOcrJobDetail, listCustomerOcrJobs, mergeOcrCandidates, retryOcrJob, splitOcrCandidate, updateOcrCandidate } from "./ocr";
 import { appendOrderOperationNote, appendTaskOperationNote } from "./order-operation-notes";
 import { operationNoteLimit } from "./order-note-limits";
 
@@ -1606,6 +1606,9 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     }),(db,a,b)=>executeManualRefund(db,a,hash(getCookie(req,"session")),idSchema.parse(manualRefundExec[1]),b));
   }
   // Customer & Admin OCR Endpoints
+  if(method==="GET" && path==="/me/ocr/status") {
+    return json(await transaction(db=>getCustomerOcrAvailability(db,actorRequired(actor))));
+  }
   if(method==="GET" && path==="/me/ocr/jobs") {
     const ordId=url.searchParams.get("order_id")?idSchema.parse(url.searchParams.get("order_id")):undefined;
     return json(await transaction(db=>listCustomerOcrJobs(db,actorRequired(actor),ordId)));
@@ -1616,11 +1619,15 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   if(method==="POST" && path==="/me/ocr/jobs") {
     return extraWrite(req,path,actor,z.object({
-      media_id:idSchema,
+      media_id:idSchema.optional(),
+      storage_object_id:idSchema.optional(),
       order_id:idSchema.optional(),
       batch_key:z.string().trim().max(128).optional(),
+      purpose:z.enum(["purchase_evidence","size_chart","general_text"]).optional(),
       force_rerun:z.boolean().optional(),
       execute_now:z.boolean().optional(),
+    }).refine((v)=>Boolean(v.media_id)!==Boolean(v.storage_object_id),{
+      message:"Provide exactly one of media_id or storage_object_id.",
     }),(db,a,b)=>enqueueOcrJob(db,a,b),201);
   }
   const meOcrRetry=path.match(/^\/me\/ocr\/jobs\/([a-f0-9-]{36})\/retry$/i);
@@ -1657,6 +1664,18 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   if(method==="GET" && path==="/staff/admin/ocr/jobs") {
     return json({jobs:await transaction(db=>adminListOcrJobs(db,actorRequired(actor)))});
+  }
+  if(method==="GET" && path==="/staff/admin/ocr/diagnostics") {
+    return json(await transaction(db=>adminOcrDiagnostics(db,actorRequired(actor))));
+  }
+  const adminOcrRetry=path.match(/^\/staff\/admin\/ocr\/jobs\/([a-f0-9-]{36})\/retry$/i);
+  if(method==="POST" && adminOcrRetry) {
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>adminRetryOcrJob(db,a,hash(getCookie(req,"session")),idSchema.parse(adminOcrRetry[1])));
+  }
+  const adminOcrCancel=path.match(/^\/staff\/admin\/ocr\/jobs\/([a-f0-9-]{36})\/cancel$/i);
+  if(method==="POST" && adminOcrCancel) {
+    return extraWrite(req,path,actor,z.object({reason:z.string().trim().min(2).max(300)}),
+      (db,a,b)=>adminCancelOcrJob(db,a,hash(getCookie(req,"session")),idSchema.parse(adminOcrCancel[1]),b.reason));
   }
   if(method==="POST" && path==="/staff/admin/ocr/test-extract") {
     csrf(req);

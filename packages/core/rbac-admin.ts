@@ -360,9 +360,27 @@ export async function computeEffectiveStaffPermissions(db: Pick<DB, "query">, ac
     permissions: [...effectivePerms].sort(),
     allowed_warehouse_ids: allowedWarehouses,
     pc_navigation: {
-      admin_tabs: staffTabs("admin", actor.roles).map(([path]) => path),
-      warehouse_tabs: staffTabs("warehouse", actor.roles).map(([path]) => path),
+      admin_tabs: staffTabs("admin", actor.roles, [...effectivePerms]).map(([path]) => path),
+      warehouse_tabs: staffTabs("warehouse", actor.roles, [...effectivePerms]).map(([path]) => path),
     },
     mobile_modules: [...mobileModules].sort(),
   };
+}
+
+/**
+ * Enforce preset role OR active custom RBAC permission (TASK-180) consistently across API handlers.
+ */
+export async function requireStaffPermission(
+  db: Pick<DB, "query">,
+  actor: Actor,
+  action: AuthzAction,
+) {
+  const effective = await computeEffectiveStaffPermissions(db, actor);
+  guard(
+    effective.permissions.includes(action),
+    "FORBIDDEN",
+    `Permission '${action}' is required for this operation.`,
+    403,
+  );
+  return effective;
 }

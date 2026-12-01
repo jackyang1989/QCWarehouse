@@ -18,6 +18,7 @@ import {
 } from "./ui";
 import { CopyId, StatusBanner } from "./admin-labels";
 import { AdminAiDesk } from "./admin-ai";
+import { AdminOcrDesk } from "./admin-ocr";
 import { AdminStorageDesk } from "./admin-storage";
 import type { Actor } from "../packages/core/common";
 
@@ -67,10 +68,12 @@ export function AdminIntegrationsDesk({ path, actor, demo = false }: { path: str
   if (path === "/admin/integrations/ai") {
     return <AdminAiDesk actor={actor} />;
   }
+  if (path === "/admin/integrations/ocr") {
+    return <AdminOcrDesk actor={actor} />;
+  }
   const isPaymentsView = path === "/admin/integrations/payments";
-  const isOcrView = path === "/admin/integrations/ocr";
   const isEmailView = path === "/admin/integrations/email";
-  const initialDomain = isPaymentsView ? "payment" : isOcrView ? "ocr" : isEmailView ? "email" : "all";
+  const initialDomain = isPaymentsView ? "payment" : isEmailView ? "email" : "all";
   const [domain, setDomain] = useState<string>(initialDomain);
   useEffect(() => {
     setDomain(initialDomain);
@@ -78,34 +81,15 @@ export function AdminIntegrationsDesk({ path, actor, demo = false }: { path: str
 
   const query = domain === "all" ? "" : `?domain=${encodeURIComponent(domain)}`;
   const { data, error, reload } = useLoad(`/staff/admin/integrations${query}`);
-  const ocrJobsLoad = useLoad(isOcrView ? "/staff/admin/ocr/jobs" : null);
-  const [selectedKey, setSelectedKey] = useState<string>(isOcrView ? "paddle_ocr" : isEmailView ? "resend" : "stripe");
+  const [selectedKey, setSelectedKey] = useState<string>(isEmailView ? "resend" : "stripe");
   const [notice, setNotice] = useState<{ tone: "info" | "warning" | "error" | "success"; text: string }>();
   const [actionError, setActionError] = useState<string>();
   const [reauthNeeded, setReauthNeeded] = useState(false);
 
-  // Interactive real OCR test extractor state
-  const [ocrFile, setOcrFile] = useState<File | null>(null);
-  const [ocrEnginePick, setOcrEnginePick] = useState<string>("");
-  const [ocrPreviewUrl, setOcrPreviewUrl] = useState<string | null>(null);
-  const [ocrTestBusy, setOcrTestBusy] = useState(false);
-  const [ocrResult, setOcrResult] = useState<Row | null>(null);
-
   useEffect(() => {
-    if (isOcrView) setSelectedKey("paddle_ocr");
-    else if (isPaymentsView) setSelectedKey("stripe");
+    if (isPaymentsView) setSelectedKey("stripe");
     else if (isEmailView) setSelectedKey("resend");
-  }, [isOcrView, isPaymentsView, isEmailView]);
-
-  useEffect(() => {
-    if (!ocrFile) {
-      setOcrPreviewUrl(null);
-      return;
-    }
-    const url = URL.createObjectURL(ocrFile);
-    setOcrPreviewUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [ocrFile]);
+  }, [isPaymentsView, isEmailView]);
 
   const isSuperAdmin = actor.roles.includes("super_admin");
   const providers: Row[] = data?.providers ?? [];
@@ -153,38 +137,13 @@ export function AdminIntegrationsDesk({ path, actor, demo = false }: { path: str
     }
   }
 
-  async function runTestOcrExtract() {
-    if (!ocrFile) return;
-    setActionError(undefined);
-    setOcrTestBusy(true);
-    try {
-      const fd = new FormData();
-      fd.append("file", ocrFile);
-      if (ocrEnginePick) fd.append("provider_key", ocrEnginePick);
-      const res = await request("/staff/admin/ocr/test-extract", "POST", fd);
-      setOcrResult(res);
-      setNotice({
-        tone: res.ok ? "success" : "error",
-        text: res.ok
-          ? `真实 OCR 执行完成（引擎：${res.provider_key}，耗时：${res.latency_ms}ms，提取 ${res.candidates?.length ?? 0} 条候选明细）`
-          : `OCR 失败 [${res.error_code ?? "ERROR"}]: ${res.error_message ?? "请检查文件或引擎状态"}`,
-      });
-      ocrJobsLoad.reload();
-      reload();
-    } catch (e) {
-      handleActionError(e);
-    } finally {
-      setOcrTestBusy(false);
-    }
-  }
-
   return (
     <div className="stack">
       <section className="page-head">
         <div>
           {!isEmailView && <p className="eyebrow">INTEGRATIONS</p>}
           <h1>
-            {isEmailView ? "邮件服务配置" : isPaymentsView ? "支付渠道配置" : isOcrView ? "OCR 文档识别" : "第三方集成"}
+            {isEmailView ? "邮件服务配置" : isPaymentsView ? "支付渠道配置" : "第三方集成"}
           </h1>
           <p className="subhead">
             {isEmailView ? "管理验证码和交易邮件的发件地址、投递回调与密钥。" : "统一管理 Stripe HK、PayPal 人工开票/自动预留、自托管 PaddleOCR ONNX、Google Cloud Vision 与运维接口；密钥经服务端 AES-256-GCM 密文库保管，永不向前端透出明文。"}
@@ -260,7 +219,7 @@ export function AdminIntegrationsDesk({ path, actor, demo = false }: { path: str
         </div>
       )}
 
-      {!isPaymentsView && !isOcrView && !isEmailView && (
+      {!isPaymentsView && !isEmailView && (
         <div className="actions" style={{ flexWrap: "wrap" }}>
           {Object.entries(DOMAIN_ZH).map(([k, label]) => (
             <button key={k} type="button" className={`button sm${domain === k ? " primary" : ""}`} onClick={() => setDomain(k)}>
@@ -599,110 +558,6 @@ export function AdminIntegrationsDesk({ path, actor, demo = false }: { path: str
             )}
           </Panel>
         </div>
-      )}
-
-      {isOcrView && (
-        <Panel
-          title="OCR 真实文件提取测试台 (Real PaddleOCR / Vision Testbench)"
-          subtitle="上传真实采购截图（PNG/JPG/WebP）或 PDF（商业发票/箱单/1688 订单导出），验证实时识别与结构化解析"
-        >
-          <div className="filters-grid" style={{ alignItems: "end" }}>
-            <label>
-              选择本地图片或 PDF 文件（最大 15MB / 10 页）
-              <input
-                type="file"
-                accept="image/jpeg,image/png,image/webp,application/pdf"
-                onChange={(e) => setOcrFile(e.target.files?.[0] ?? null)}
-              />
-            </label>
-            <label>
-              指定测试引擎（默认按优先级自动编排与降级备选）
-              <select value={ocrEnginePick} onChange={(e) => setOcrEnginePick(e.target.value)}>
-                <option value="">自动策略（主用 PaddleOCR PP-OCRv4）</option>
-                <option value="paddle_ocr">仅自托管 PaddleOCR (PP-OCRv4 ONNX)</option>
-                <option value="google_vision_ocr">Google Cloud Vision (DOCUMENT_TEXT_DETECTION)</option>
-              </select>
-            </label>
-            <div className="actions">
-              <button
-                type="button"
-                className="button primary"
-                disabled={!ocrFile || ocrTestBusy}
-                onClick={() => void runTestOcrExtract()}
-              >
-                {ocrTestBusy ? "正在执行真实 OCR 识别…" : "执行真实 OCR 识别测试"}
-              </button>
-            </div>
-          </div>
-
-          {ocrResult && (
-            <div className="split-grid" style={{ marginTop: 16 }}>
-              <div className="panel" style={{ padding: 14 }}>
-                <h3>原图 / 文本块预览与耗时：{ocrResult.latency_ms} ms</h3>
-                <p className="small muted">
-                  引擎：{ocrResult.provider_key} · 页数：{ocrResult.page_count} · 平均置信度：
-                  {ocrResult.confidence ? `${(Number(ocrResult.confidence) * 100).toFixed(1)}%` : "0%"}
-                </p>
-                {ocrPreviewUrl && ocrFile && !ocrFile.name.toLowerCase().endsWith(".pdf") && (
-                  <div style={{ position: "relative", border: "1px solid var(--border)", borderRadius: 8, overflow: "hidden", marginBottom: 12 }}>
-                    <img src={ocrPreviewUrl} alt="OCR 测试输入文件" style={{ width: "100%", height: "auto", display: "block" }} />
-                  </div>
-                )}
-                <label>
-                  Stage 1 原始识别文本
-                  <textarea readOnly rows={8} value={String(ocrResult.raw_text ?? "")} className="mono" style={{ width: "100%", fontSize: 12 }} />
-                </label>
-              </div>
-              <div className="panel" style={{ padding: 14 }}>
-                <h3>Stage 2 结构化订单解析结果 ({(ocrResult.candidates ?? []).length} 条候选明细)</h3>
-                {(ocrResult.warnings ?? []).length > 0 && (
-                  <StatusBanner tone="warning" title="解析提示">
-                    {(ocrResult.warnings as string[]).join("；")}
-                  </StatusBanner>
-                )}
-                {(ocrResult.candidates ?? []).length > 0 ? (
-                  <Table
-                    headers={["平台/单号/运单", "商品名称", "SKU", "颜色/尺码", "数量", "置信度"]}
-                    rows={(ocrResult.candidates as Row[]).map((c, idx) => [
-                      <div key={idx} className="cell-stack">
-                        <span className="small">{c.platform ?? "—"}</span>
-                        <small className="code">{c.platform_order_no ?? "—"}</small>
-                        <small className="code">{c.tracking_no ?? "—"}</small>
-                      </div>,
-                      <strong key="n">{c.item_name}</strong>,
-                      <code key="sku" className="code">{c.sku_code ?? "—"}</code>,
-                      <span key="v">{[c.color, c.size].filter(Boolean).join(" / ") || "—"}</span>,
-                      <strong key="q">{c.quantity}</strong>,
-                      <Tag key="cf" tone={Number(c.confidence) >= 0.8 ? "green" : Number(c.confidence) >= 0.72 ? "blue" : "yellow"}>
-                        {(Number(c.confidence) * 100).toFixed(0)}%
-                      </Tag>,
-                    ])}
-                  />
-                ) : (
-                  <p className="muted">未能自动提取出明确商品行，可检查左侧原始文本。</p>
-                )}
-              </div>
-            </div>
-          )}
-
-          <div style={{ marginTop: 18 }}>
-            <h3>最近 OCR 作业队列（客户与测试作业监控）</h3>
-            <Table
-              headers={["作业 ID", "类型", "引擎", "状态", "候选数", "置信度", "耗时", "错误", "创建时间"]}
-              rows={((ocrJobsLoad.data?.jobs as Row[]) ?? []).slice(0, 20).map((j) => [
-                <code key="id" className="code">{String(j.id).slice(0, 8)}</code>,
-                <Tag key="t" tone={j.is_test ? "gray" : "blue"}>{j.is_test ? "管理测试" : "客户委托"}</Tag>,
-                <span key="e" className="code">{j.provider_key}{j.fallback_provider_key ? ` -> ${j.fallback_provider_key}` : ""}</span>,
-                <Tag key="s" tone={j.state === "completed" ? "green" : j.state === "needs_review" ? "yellow" : j.state === "failed" ? "red" : "gray"}>{j.state}</Tag>,
-                String(j.candidate_count ?? 0),
-                j.confidence ? `${(Number(j.confidence) * 100).toFixed(0)}%` : "—",
-                j.latency_ms ? `${j.latency_ms}ms` : "—",
-                <span key="err" className="small">{j.error_code ?? "—"}</span>,
-                <span key="tm" className="small">{stamp(j.created_at, true)}</span>,
-              ])}
-            />
-          </div>
-        </Panel>
       )}
 
       <Panel title="近期集成调用与配置审计事件 (Top 50)" subtitle="脱敏展示实时调用延迟、密钥生命周期变化与异常摘要">

@@ -1,13 +1,14 @@
 import { pool, transaction } from "../db";
 import { publishReport } from "./inspection";
 import { executeRefund, expireCheckout, scheduleCheckoutExpirations } from "./payments";
-import { cleanupExpiredOcrJobs, runOcrJob } from "./ocr";
+import { cleanupExpiredOcrJobs, runOcrJobIsolated } from "./ocr";
 import { consumeTrackingCallback, subscribeTrackingOnce, syncTrackingOnce } from "./logistics";
 import { consumeEmailWebhook, deliverEmailOnce } from "./email";
 import { emitCommunicationEvent, emitActiveSuperAdminEvent } from "./communications";
 import { cleanupStaleMediaUploads } from "./media";
 import { cleanupExpiredUnfinishedUploads, processMediaJob } from "./capture-evidence";
 import { processTranslationJob } from "./ai-translation-service";
+import { QUEUE_EXECUTION_POOLS } from "./queue-contract";
 import { audit, guard, isDemo, one, role, type Actor } from "./common";
 import { requireStaffMfa } from "./auth";
 import { eligibleManualQuoteOrderSql } from "./orders";
@@ -15,7 +16,8 @@ import { pendingDispatchQuote, pendingStorageQuote } from "./dispatch";
 import { importStripeSettlement, scheduleStripeSettlements, stripeSettlementJob } from "./stripe-settlements";
 import type { DB } from "../db";
 
-const businessEvents=["payment.checkout_expire",stripeSettlementJob,"account.registered","report.render","media.process","refund.approved","refund.succeeded","refund.failed","ocr.extract","package.received","order.ready","order.identity_mismatch","order.cancelled","order.held","order.resumed","dispatch.quoted","storage.quoted","quote.offered","shipment.handed_over","shipment.return_received","payment.confirmed","report.published","report.amended","ticket.reply","tracking.exception_opened","reference.sealed","incident.resolved"];
+const businessEvents=["payment.checkout_expire",stripeSettlementJob,"account.registered","report.render","media.process","refund.approved","refund.succeeded","refund.failed","package.received","order.ready","order.identity_mismatch","order.cancelled","order.held","order.resumed","dispatch.quoted","storage.quoted","quote.offered","shipment.handed_over","shipment.return_received","payment.confirmed","report.published","report.amended","ticket.reply","tracking.exception_opened","reference.sealed","incident.resolved"];
+const managedOutboxEvents=[...businessEvents,"ocr.extract"];
 const maxJobAttempts=10;
 
 function eventDedupeKey(j:{id:string;type:string;payload:Record<string,unknown>}):string {
@@ -60,14 +62,14 @@ export async function failedJobs(db:DB,actor:Actor) {
     (select o.public_no from report_versions v join reports r on r.id=v.report_id join orders o on o.id=r.order_id
       where v.id::text=j.payload->>'version_id' and j.type='report.render') order_number
     from outbox_events j where j.processed_at is null and j.attempts>0 and j.type=any($1::text[])
-    order by j.attempts>=$2 desc,j.next_attempt_at,j.id limit 100`,[businessEvents,maxJobAttempts]);
+    order by j.attempts>=$2 desc,j.next_attempt_at,j.id limit 100`,[managedOutboxEvents,maxJobAttempts]);
   return {rows,max_attempts:maxJobAttempts};
 }
 export async function retryFailedJob(db:DB,actor:Actor,id:string,attempts:number,reason:string,sessionHash:string) {
   role(actor,"super_admin");
   await requireStaffMfa(db,actor,sessionHash);
   const job=await one(db,"select * from outbox_events where id=$1 for update",[id]);
-  guard(!job.processed_at&&job.attempts>0&&businessEvents.includes(job.type),"JOB_NOT_RETRYABLE","This job is already processed, pending, or requires a separate recovery procedure.");
+  guard(!job.processed_at&&job.attempts>0&&managedOutboxEvents.includes(job.type),"JOB_NOT_RETRYABLE","This job is already processed, pending, or requires a separate recovery procedure.");
   guard(job.attempts===attempts,"VERSION_CONFLICT","Reload the job queue and review the current failure.");
   await db.query("update outbox_events set attempts=0,last_error=null,next_attempt_at=now() where id=$1",[id]);
   await audit(db,actor,"retry_outbox","outbox_events",null,{job_id:id,type:job.type,previous_attempts:attempts,
@@ -88,7 +90,6 @@ export async function workOnce() {
       if(j.type==="report.render") await publishReport(db,j.payload.version_id);
       else if(j.type==="media.process") await processMediaJob(db,j.payload.job_id);
       else if(j.type==="refund.approved") await executeRefund(db,j.payload.refund_id);
-      else if(j.type==="ocr.extract") await runOcrJob(db,j.payload.job_id);
       else if(j.type==="payment.checkout_expire") await expireCheckout(db,j.payload.payment_id);
       else if(j.type===stripeSettlementJob) {
         const retryAt=await importStripeSettlement(db,j.payload.payment_id,j.created_at);
@@ -172,11 +173,51 @@ export async function workOnce() {
     if(await transaction(consumeEmailWebhook)) return true;
     if(await deliverEmailOnce()) return true;
     if(await transaction(consumeTrackingCallback)) return true;
+    if(await workOneOcrExtraction()) return true;
     return await workOneAiTranslation();
   } catch (error) {
     if(jobId) await pool.query(`update outbox_events set attempts=attempts+1,last_error=$2,
       next_attempt_at=now()+make_interval(secs=>least(900,10*(attempts+1))) where id=$1 and processed_at is null`,
       [jobId,error instanceof Error && "code" in error?String(error.code):"JOB_FAILED"]);
+    throw error;
+  }
+}
+
+async function workOneOcrExtraction(): Promise<boolean> {
+  const poolCfg = QUEUE_EXECUTION_POOLS.media_processing;
+  const claimed = await transaction(async db => {
+    const active = (await db.query<{ count: number }>(
+      "select count(*)::int as count from ocr_jobs where state = 'processing'",
+    )).rows[0]?.count ?? 0;
+    if (active >= poolCfg.maxConcurrency) return null;
+
+    const row = (await db.query<{ id: string; payload: { job_id?: string }; attempts: number }>(
+      `select id, payload, attempts from outbox_events
+       where type = 'ocr.extract' and processed_at is null and next_attempt_at <= now() and attempts < $1
+       order by created_at, id limit 1 for update skip locked`,
+      [poolCfg.maxAttempts],
+    )).rows[0];
+    if (!row) return null;
+    await db.query(
+      "update outbox_events set next_attempt_at = now() + make_interval(secs => $2) where id = $1",
+      [row.id, poolCfg.defaultLeaseSeconds],
+    );
+    return row;
+  });
+  if (!claimed) return false;
+  try {
+    if (claimed.payload?.job_id) {
+      await runOcrJobIsolated(claimed.payload.job_id);
+    }
+    await pool.query("update outbox_events set processed_at = now(), last_error = null where id = $1", [claimed.id]);
+    return true;
+  } catch (error) {
+    await pool.query(
+      `update outbox_events set attempts = attempts + 1, last_error = $2,
+         next_attempt_at = now() + make_interval(secs => least(900, (10 * power(2, least(attempts, 6)))::int))
+       where id = $1 and processed_at is null`,
+      [claimed.id, error instanceof Error && "code" in error ? String(error.code) : "OCR_JOB_FAILED"],
+    );
     throw error;
   }
 }

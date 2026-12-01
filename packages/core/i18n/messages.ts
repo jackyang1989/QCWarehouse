@@ -177,6 +177,12 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.CART_REVISION_CONFLICT", "Your active cart changed concurrently; refresh before retrying.", "您的现有购物车已在其他页面更新，请刷新后重试。"),
   entry("error.PRICING_UNAVAILABLE", "No published pricing book is currently effective; your draft inputs remain preserved.", "当前暂无生效价格表，您的草稿输入已完整保留。"),
   entry("error.REFERENCE_SAMPLE_REQUIRED", "Select an active paid Golden Sample benchmark before claiming a matching group.", "认领基准匹配组前须先选择一个有效且已结清保管费的确认样基准。"),
+  entry("error.OCR_DISABLED", "OCR helper is currently disabled; you may continue ordering or entering size charts manually.", "OCR 识别辅助当前未启用；您可以继续手工下单或手工填写尺码表。"),
+  entry("error.OCR_BUDGET_EXCEEDED", "The OCR provider has reached its monthly budget cap; please continue manually or switch providers.", "当前 OCR 供应商已达本月预算上限，请改用手工录入或联系管理员切换引擎。"),
+  entry("error.OCR_PROVIDER_RATE_LIMITED", "The OCR provider is temporarily rate-limited; retry shortly or continue manually.", "当前 OCR 供应商触发并发或调用限流，请稍后重试或继续手工录入。"),
+  entry("error.OCR_JOB_CANCELLED", "This OCR job was cancelled by an administrator.", "该 OCR 识别任务已被管理员取消。"),
+  entry("error.OBJECT_NOT_READY", "Complete file upload before running OCR or accessing this object.", "请先完成文件上传与核验后再发起 OCR 识别或访问对象。"),
+  entry("error.PROVIDER_ELIGIBILITY_BLOCKED", "Provider activation is blocked because required credentials or compliance checks are incomplete.", "供应商尚未满足启用条件（缺少有效凭证或未通过合规检查），已拦截启用。"),
   entry("error.SERVER_ERROR", "The operation failed. Please retry or contact support.", "系统处理失败，请重试或联系技术支持。"),
 
   // Unified Notifications & Three-Portal Bell
