@@ -130,6 +130,66 @@ export async function expireCheckout(db:DB,pid:string) {
   await db.query("update payments set state='canceled',updated_at=now() where id=$1",[pid]);
   await audit(db,null,"checkout_expired","payments",pid,{provider_ref:session.id});
 }
+
+export async function closeSupersededStripeAttempt(pid:string):Promise<"canceled"|"processing"> {
+  const row=await transaction(async db=>{
+    const owner=(await db.query<{org_id:string}>("select c.org_id from payments p join charge_items c on c.id=p.charge_item_id where p.id=$1",[pid])).rows[0];
+    if(!owner)return null;
+    await lock(db,"org:"+owner.org_id);
+    const p=await one<any>(db,`select p.*,c.org_id,c.amount_cents expected_amount,
+        coalesce(i.expires_at,d.expires_at,s.expires_at) quote_deadline
+      from payments p join charge_items c on c.id=p.charge_item_id
+      left join inspection_quotes i on i.id=c.inspection_quote_id
+      left join dispatch_quote_versions d on d.id=c.dispatch_quote_id
+      left join storage_quotes s on s.id=c.storage_quote_id
+      where p.id=$1 for update of p`,[pid]);
+    if(p.state!=="requires_payment")return {done:true as const,state:p.state as string,p};
+    return {done:false as const,p};
+  });
+  if(!row)return "canceled";
+  if(row.done)return row.state==="processing"||row.state==="succeeded"||row.state==="partially_refunded"?"processing":"canceled";
+  const p=row.p;
+  if(isDemo()||p.provider!=="stripe"||(!p.provider_ref&&!p.provider_data?.checkout_params)) {
+    await transaction(async db=>{
+      await lock(db,"org:"+p.org_id);
+      await db.query("update payments set state='canceled',updated_at=now() where id=$1 and state='requires_payment'",[pid]);
+    });
+    return "canceled";
+  }
+  const preparedMode=p.provider_data?.checkout_mode;
+  const recoverPrepared=!p.provider_ref&&p.provider_data?.checkout_params&&(preparedMode==="test"||preparedMode==="live");
+  const mode=stripeCheckoutMode(p.provider_ref)??(recoverPrepared?preparedMode:null);
+  guard(mode,"CHECKOUT_MODE_MISMATCH","The checkout does not match the configured payment environment.",503);
+  const creds=await resolveMerchantStripeCredentials(pool,{merchantInstanceId:p.merchant_instance_id,mode,forNewCheckout:false});
+  guard(creds.source!=="unavailable"&&creds.available&&creds.key,"STRIPE_UNAVAILABLE","Credentials for the original Stripe payment environment are unavailable.",503);
+  const api=createStripeClient(creds.key,{timeout:10000,maxNetworkRetries:1});
+  const session=p.provider_ref?await api.checkout.sessions.retrieve(p.provider_ref):
+    await findPreparedStripeCheckout(api,pid,p.created_at,p.quote_deadline);
+  if(!session) {
+    await transaction(async db=>{
+      await lock(db,"org:"+p.org_id);
+      await db.query("update payments set state='canceled',updated_at=now() where id=$1 and state='requires_payment'",[pid]);
+      await audit(db,null,"checkout_superseded_expired","payments",pid,{checkout_found:false});
+    });
+    return "canceled";
+  }
+  if(session.status==="complete") {
+    await transaction(async db=>{
+      await lock(db,"org:"+p.org_id);
+      await db.query("update payments set state='processing',updated_at=now() where id=$1 and state='requires_payment'",[pid]);
+      await audit(db,null,"checkout_completed_pending_webhook","payments",pid);
+    });
+    return "processing";
+  }
+  const closed=session.status==="expired"?session:await api.checkout.sessions.expire(session.id,{},{idempotencyKey:"checkout-supersede-expire:"+pid});
+  guard(closed.id===session.id&&closed.status==="expired","CHECKOUT_EXPIRY_UNCONFIRMED","Checkout expiration was not confirmed.",503);
+  await transaction(async db=>{
+    await lock(db,"org:"+p.org_id);
+    await db.query("update payments set state='canceled',updated_at=now() where id=$1 and state='requires_payment'",[pid]);
+    await audit(db,null,"checkout_superseded_expired","payments",pid,{provider_ref:session.id});
+  });
+  return "canceled";
+}
 export function verifiedStripeCharge(intent:Stripe.PaymentIntent,expected:{
   intentId:string;paymentId:string;chargeId:string;orgId:string;currency:string;amountCents:number;mode:"test"|"live";
 }) {
@@ -174,7 +234,8 @@ export async function chargeReceipt(actor:Actor,id:string) {
 }
 async function verifyCharge(db:DB,id:string,org:string,rev:number) {
   await lock(db,"org:"+org);
-  const fee=await one(db,`select c.*,coalesce(i.revision,d.revision,s.revision) quote_revision,
+  const fee=await one(db,`select c.*,c.merchant_instance_id charge_merchant_instance_id,c.legal_entity_id charge_legal_entity_id,
+    coalesce(i.revision,d.revision,s.revision) quote_revision,
     coalesce(i.expires_at,d.expires_at,s.expires_at) quote_expires_at,
     coalesce(i.expires_at,d.expires_at,s.expires_at)>clock_timestamp() quote_valid,o.is_test,o.public_no order_number
     from charge_items c left join inspection_quotes i on i.id=c.inspection_quote_id
@@ -251,23 +312,34 @@ async function prepareCheckout(db:DB,fee:Record<string,any>,org:string):Promise<
   let newCreds:Awaited<ReturnType<typeof resolveMerchantStripeCredentials>>|null=null;
   let globalCfg:Awaited<ReturnType<typeof stripeSettingsFromDb>>|null=null;
   if(isDemo()) {
-    const primary=await resolvePrimaryActiveMerchant(db,"stripe");
-    if(primary) {
+    if(fee.charge_merchant_instance_id) {
       initialBinding={
-        merchantInstanceId:primary.id,
-        legalEntityId:primary.legal_entity_id,
-        credentialVersion:primary.config_version,
-        environment:primary.environment,
+        merchantInstanceId:fee.charge_merchant_instance_id,
+        legalEntityId:fee.charge_legal_entity_id??null,
+        credentialVersion:null,
+        environment:"sandbox",
       };
+    } else {
+      const primary=await resolvePrimaryActiveMerchant(db,"stripe");
+      if(primary) {
+        initialBinding={
+          merchantInstanceId:primary.id,
+          legalEntityId:primary.legal_entity_id,
+          credentialVersion:primary.config_version,
+          environment:primary.environment,
+        };
+      }
     }
   } else {
     guard(!fee.is_test,"TEST_ORDER","Test orders use the isolated development checkout.");
     globalCfg=await stripeSettingsFromDb(db);
     guard(globalCfg.enabled!==false,"CHANNEL_DISABLED","Stripe Checkout is currently disabled by administrator.",409);
-    newCreds=await resolveMerchantStripeCredentials(db,{forNewCheckout:true});
+    newCreds=fee.charge_merchant_instance_id
+      ? await resolveMerchantStripeCredentials(db,{merchantInstanceId:fee.charge_merchant_instance_id,forNewCheckout:false})
+      : await resolveMerchantStripeCredentials(db,{forNewCheckout:true});
     initialBinding={
       merchantInstanceId:newCreds.merchantInstanceId,
-      legalEntityId:newCreds.legalEntityId,
+      legalEntityId:newCreds.legalEntityId??fee.charge_legal_entity_id??null,
       credentialVersion:newCreds.credentialVersion,
       environment:newCreds.environment??globalCfg.environment,
     };
@@ -296,7 +368,9 @@ async function prepareCheckout(db:DB,fee:Record<string,any>,org:string):Promise<
         forNewCheckout:false,
       })
     : newCreds!;
-  if(creds.source==="merchant_vault") {
+  if(creds.source==="unavailable") {
+    throw new Problem("STRIPE_UNAVAILABLE",creds.reason??"Merchant Stripe credentials are unavailable.",503);
+  } else if(creds.source==="merchant_vault") {
     guard(creds.available&&creds.key&&creds.webhook&&creds.mode,"STRIPE_UNAVAILABLE",creds.reason??"Merchant Stripe credentials are unavailable.",503);
     guard(creds.mode!=="live"||globalCfg!.liveEnabled,"LIVE_PAYMENTS_DISABLED","Live payments have not been enabled.",503);
   } else {
@@ -356,7 +430,7 @@ export async function checkout(actor:Actor,id:string,rev:number,request:{scope:s
         mode:prepared.mode as "test"|"live"|null,
         forNewCheckout:false,
       });
-      guard(creds.available&&creds.key&&creds.mode===prepared.mode,"PAYMENT_MODE_MISMATCH","Payment environment changed or merchant credentials unavailable.",409);
+      guard(creds.source!=="unavailable"&&creds.available&&creds.key&&creds.mode===prepared.mode,"PAYMENT_MODE_MISMATCH","Payment environment changed or merchant credentials unavailable.",409);
       guard(creds.mode!=="live"||globalCfg.liveEnabled,"LIVE_PAYMENTS_DISABLED","Live payments have not been enabled.",503);
       const api=createStripeClient(creds.key,{timeout:10000,maxNetworkRetries:1});
       guard(prepared.reference||prepared.params,"CHECKOUT_UNAVAILABLE","Payment preparation is incomplete.",503);
@@ -481,6 +555,18 @@ export async function applyPayment(db:DB,pid:string,providerRef:string,details:o
      where charge_item_id=$1 and id<>$2 and state='requires_payment'`,
     [charge.id,pid],
   );
+  const {settleCommerceCartOnPaymentConfirmed}=await import("./commerce-checkout");
+  await settleCommerceCartOnPaymentConfirmed(db,{
+    paymentId:pid,
+    chargeId:charge.id,
+    orgId:charge.org_id,
+    amountCents:Number(charge.amount_cents??payment.amount_cents??0),
+    currency:String(charge.currency??payment.currency??"USD"),
+    orderId:confirmedOrderId,
+    merchantInstanceId:payment.merchant_instance_id??null,
+    legalEntityId:payment.legal_entity_id??null,
+    chargeSnapshot:(charge.snapshot??null) as Record<string,any>|null,
+  });
   await audit(db,null,"payment_confirmed","charge_items",charge.id);
   await event(db,"payment.confirmed",{charge_id:charge.id,...(confirmedOrderId?{order_id:confirmedOrderId}:{})});
 }

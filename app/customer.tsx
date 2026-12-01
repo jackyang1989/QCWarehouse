@@ -4867,6 +4867,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const id=lookup.data?.id;
   const detail=useLoad(id?"/orders/"+id:null),terms=useLoad("/public/terms");
   const payment=useLoad(id&&(!section||section==="payment")?"/orders/"+id+"/payment":null);
+  const paymentContext=useLoad(id&&(!section||section==="payment")?"/orders/"+id+"/payment-context":null);
   const receiving=useLoad(section==="parcels"?"/me/receiving-address":null);
   const carriers=useLoad(section==="parcels"?"/carriers":null);
   const desk=useLoad(section==="parcels"?"/me/desk":null);
@@ -4874,6 +4875,8 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const sectionLinks:[string,string][]=[[base,"Overview"],...Object.entries(orderSections).map(([key,title]):[string,string]=>[base+"/"+key,title])];
   const [calculatedQuote,setQuote]=useState<Row>();
   const [checkoutNotice,setCheckoutNotice]=useState<{text:string;error?:boolean;expired?:boolean}>();
+  const [renewPriceConfirm,setRenewPriceConfirm]=useState(false);
+  const [renewNotice,setRenewNotice]=useState("");
   const [openedCase,setOpenedCase]=useState<string>();
   const [instructionCase,setInstructionCase]=useState<Row>();
   const [discrepancyNotice,setDiscrepancyNotice]=useState<string>("");
@@ -4894,7 +4897,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const paymentState=payment.data?.previous_checkout_expired?"reconciliation":payment.data?.state;
   const scopePayment=o?.scope_payment;
   const scopePaymentHref=scopePayment?inspectionScopePath(number,scopePayment.id):undefined;
-  const refreshPayment=()=>{detail.reload();payment.reload();};
+  const refreshPayment=()=>{detail.reload();payment.reload();paymentContext.reload();};
   useEffect(()=>{
     const target=location.hash.slice(1);
     if(calculatedQuote?.id) document.getElementById("inspection-quote")?.scrollIntoView({block:"start"});
@@ -5102,15 +5105,53 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
             "Payment is processing. We will update the order after confirmation."}</p>}
           {(paymentState==="expired"||checkoutNotice?.expired)&&<>
             <p>The quote has expired. Review a new quote for this order.</p>
-            {!manualRenewal&&<Action primary run={async()=>{
+            {renewNotice&&<p className="notice" role="status">{renewNotice}</p>}
+            {paymentContext.data?.order?.commerce_cart_id?<Action primary run={async()=>{
+              setRenewNotice("");
+              try {
+                await request("/orders/"+id+"/payment/renew-cart-quote","POST",{confirm_price_change:renewPriceConfirm});
+                setRenewPriceConfirm(false);
+                setCheckoutNotice(undefined);
+                refreshPayment();
+              } catch (e) {
+                if (e instanceof RequestError && e.code==="PRICE_CHANGED_RECONFIRM_REQUIRED") {
+                  setRenewPriceConfirm(true);
+                  setRenewNotice("Price has changed since the previous quote. Click again to confirm the updated price and renew the quote.");
+                  return;
+                }
+                throw e;
+              }
+            }}>{renewPriceConfirm?"Confirm updated price & renew cart quote":"Renew cart quote & continue payment"}</Action>:!manualRenewal&&<Action primary run={async()=>{
               setQuote(await request("/orders/"+id+"/quotes","POST",{revision:o.revision}));
             }}>Review a new quote</Action>}
           </>}
           {returnedFromCheckout&&paymentState==="open"&&<p role="status">Waiting for payment confirmation.</p>}
           {paymentState==="paid"&&<div className="actions"><Tag>Payment confirmed</Tag>
             {o.state==="awaiting_samples"&&<Link className="button primary" href={base+"/parcels"}>Register seller tracking</Link>}
+            {payment.data?.charge?.id&&paymentContext.data?.attempts?.some((a:Row)=>a.receipt_available)&&<Action run={async()=>{
+              const cid=payment.data?.charge?.id;
+              if(!cid)return;
+              const r=await request(`/charges/${cid}/receipt`);
+              if(r.receipt_url) window.open(r.receipt_url,"_blank","noopener,noreferrer");
+            }}>View Stripe receipt</Action>}
           </div>}
           {paymentState==="not_due"&&<p>{o.state==="draft"?"Calculate and accept a quote to create the inspection charge.":"There is no payable inspection charge for this order."}</p>}
+          {paymentContext.data&&<div className="card flat stack-xs" style={{padding:12,marginTop:10}}>
+            <strong>Frozen Commercial Snapshot &amp; Allocations</strong>
+            <div className="small muted">
+              Merchant: {paymentContext.data.merchant_binding?.instance_code??"legacy_global"}
+              {paymentContext.data.merchant_binding?.legal_name?` (${paymentContext.data.merchant_binding.legal_name})`:""}
+              {" · "}Report languages: {(paymentContext.data.report_delivery?.report_locale_set??["en-US"]).join(", ")} (primary {paymentContext.data.report_delivery?.primary_report_locale??"en-US"})
+            </div>
+            {paymentContext.data.storage_policy_snapshot&&<div className="small muted">
+              Storage policy: {paymentContext.data.storage_policy_snapshot.free_days??15} free days post-report
+            </div>}
+            {Array.isArray(paymentContext.data.allocations)&&paymentContext.data.allocations.length>0&&<ul className="small" style={{margin:0,paddingLeft:18}}>
+              {paymentContext.data.allocations.map((al:Row)=><li key={al.id}>
+                {al.allocation_key}: {usd(al.allocated_cents)} ({al.allocation_kind})
+              </li>)}
+            </ul>}
+          </div>}
         </>}
         {checkoutNotice&&(checkoutNotice.error?<ErrorBlock error={checkoutNotice.text}/>:<p role="status">{checkoutNotice.text}</p>)}
         <div className="actions"><button type="button" onClick={refreshPayment}>Refresh payment status</button>

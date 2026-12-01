@@ -2,6 +2,8 @@ import { z } from "zod";
 import type { DB } from "../db";
 import { currentTerms } from "./auth";
 import { audit, guard, organization, Problem, type Actor } from "./common";
+import { stripeSettingsFromDb } from "./integrations";
+import { resolvePrimaryActiveMerchant } from "./payment-merchants";
 import {
   assertBenchmarkCallableForMatching,
   GOLDEN_BENCHMARK_STATES,
@@ -216,7 +218,7 @@ export function normalizeReportLocaleSet(
   return { localeSet: deduped, primary };
 }
 
-function mapReferenceSampleToContract(r: {
+export function mapReferenceSampleToContract(r: {
   id: string;
   org_id: string;
   item_id: string;
@@ -1324,7 +1326,7 @@ export async function listCustomerCallableGoldenSamples(
 // Cart Editing, Duplication, Batch Modules, Reprice, History Reuse & Checkout
 // ============================================================================
 
-async function loadOwnedCartBundle(db: DB, orgId: string, cartId: string) {
+export async function loadOwnedCartBundle(db: DB, orgId: string, cartId: string) {
   const cart = firstRow(
     await db.query<Record<string, any>>(`SELECT * FROM commerce_carts WHERE id = $1 AND org_id = $2`, [
       cartId,
@@ -1539,6 +1541,45 @@ export async function updateCommerceCart(
   return loadOwnedCartBundle(db, orgId, cartId);
 }
 
+export async function assertCartEditableForGroupMutation(
+  db: DB,
+  cartId: string,
+  orgId: string,
+): Promise<{ id: string; status: string; converted_order_id: string | null }> {
+  const cart = firstRow(
+    await db.query<{ id: string; status: string; converted_order_id: string | null }>(
+      `SELECT id, status, converted_order_id FROM commerce_carts WHERE id = $1 AND org_id = $2 FOR UPDATE`,
+      [cartId, orgId],
+    ),
+  );
+  guard(cart, "CART_NOT_FOUND", "Commerce cart not found.", 404);
+  guard(
+    cart.status === "draft" || cart.status === "quoted",
+    "CART_NOT_EDITABLE",
+    "Only draft or quoted carts can modify service groups.",
+    409,
+  );
+  if (cart.converted_order_id) {
+    const hasOpenCharge = (
+      await db.query(
+        `SELECT 1
+         FROM charge_items c
+         JOIN inspection_quotes q ON q.id = c.inspection_quote_id
+         WHERE q.order_id = $1 AND c.org_id = $2 AND c.voided_at IS NULL
+         LIMIT 1`,
+        [cart.converted_order_id, orgId],
+      )
+    ).rowCount;
+    guard(
+      !hasOpenCharge,
+      "CART_NOT_EDITABLE",
+      "Release or void the active order quote before modifying cart service groups.",
+      409,
+    );
+  }
+  return cart;
+}
+
 export async function updateCartServiceGroup(
   db: DB,
   actor: Actor,
@@ -1549,14 +1590,9 @@ export async function updateCartServiceGroup(
   const input = updateCartServiceGroupSchema.parse(rawInput);
   const orgId = organization(actor);
   await assertOrgCommerceActive(db, orgId);
+  await assertCartEditableForGroupMutation(db, cartId, orgId);
 
   const bundle = await loadOwnedCartBundle(db, orgId, cartId);
-  guard(
-    bundle.cart.status === "draft" || bundle.cart.status === "quoted",
-    "CART_NOT_EDITABLE",
-    "Only draft or quoted carts can be edited.",
-    409,
-  );
   const existing = bundle.service_groups.find((g) => String(g.id) === groupId);
   guard(existing, "SERVICE_GROUP_NOT_FOUND", "Service group not found in this cart.", 404);
 
@@ -1705,18 +1741,18 @@ export async function updateCartServiceGroup(
 export async function deleteCartServiceGroup(db: DB, actor: Actor, cartId: string, groupId: string) {
   const orgId = organization(actor);
   await assertOrgCommerceActive(db, orgId);
+  await assertCartEditableForGroupMutation(db, cartId, orgId);
 
-  const cart = firstRow(
-    await db.query<{ status: string }>(`SELECT status FROM commerce_carts WHERE id = $1 AND org_id = $2 FOR UPDATE`, [
-      cartId,
-      orgId,
-    ]),
-  );
-  guard(cart, "CART_NOT_FOUND", "Commerce cart not found.", 404);
+  const hasAllocations = (
+    await db.query(
+      `SELECT 1 FROM payment_allocations WHERE service_group_id = $1 AND org_id = $2 LIMIT 1`,
+      [groupId, orgId],
+    )
+  ).rowCount;
   guard(
-    cart.status === "draft" || cart.status === "quoted",
+    !hasAllocations,
     "CART_NOT_EDITABLE",
-    "Only draft or quoted carts can remove service groups.",
+    "This service group is referenced by recorded payment allocations and cannot be deleted.",
     409,
   );
 
@@ -1736,14 +1772,9 @@ export async function deleteCartServiceGroup(db: DB, actor: Actor, cartId: strin
 export async function duplicateCartServiceGroup(db: DB, actor: Actor, cartId: string, groupId: string) {
   const orgId = organization(actor);
   await assertOrgCommerceActive(db, orgId);
+  await assertCartEditableForGroupMutation(db, cartId, orgId);
 
   const bundle = await loadOwnedCartBundle(db, orgId, cartId);
-  guard(
-    bundle.cart.status === "draft" || bundle.cart.status === "quoted",
-    "CART_NOT_EDITABLE",
-    "Only draft or quoted carts can duplicate service groups.",
-    409,
-  );
   const src = bundle.service_groups.find((g) => String(g.id) === groupId);
   guard(src, "SERVICE_GROUP_NOT_FOUND", "Service group not found in this cart.", 404);
 
@@ -1864,14 +1895,9 @@ export async function applyCartModulesBatch(
   const input = applyModulesBatchSchema.parse(rawInput);
   const orgId = organization(actor);
   await assertOrgCommerceActive(db, orgId);
+  await assertCartEditableForGroupMutation(db, cartId, orgId);
 
   const bundle = await loadOwnedCartBundle(db, orgId, cartId);
-  guard(
-    bundle.cart.status === "draft" || bundle.cart.status === "quoted",
-    "CART_NOT_EDITABLE",
-    "Only draft or quoted carts can batch-update modules.",
-    409,
-  );
 
   const catCatalog = await getCustomerCommerceCatalog(db, actor);
   const ptInfoMap = new Map(catCatalog.product_types.map((pt) => [pt.id, pt]));
@@ -2288,19 +2314,11 @@ export async function addCartFromProductHistory(
   guard(!hist.archived, "HISTORY_PRODUCT_ARCHIVED", "Archived history item must be restored before reordering.", 409);
 
   let targetCartId = input.cart_id;
-  if (targetCartId) {
-    const owned = firstRow(
-      await db.query<{ status: string }>(`SELECT status FROM commerce_carts WHERE id = $1 AND org_id = $2`, [
-        targetCartId,
-        orgId,
-      ]),
-    );
-    guard(owned, "CART_NOT_FOUND", "Target commerce cart not found.", 404);
-    guard(owned.status === "draft" || owned.status === "quoted", "CART_NOT_EDITABLE", "Target cart is not editable.", 409);
-  } else {
+  if (!targetCartId) {
     const active = await ensureActiveCustomerCart(db, actor);
     targetCartId = String(active.cart!.id);
   }
+  await assertCartEditableForGroupMutation(db, targetCartId, orgId);
 
   const baseQty = input.purchased_base_inspection_qty ?? input.expected_inbound_qty;
   const catalogSnapshot = await getCustomerCommerceCatalog(db, actor);
@@ -2456,6 +2474,8 @@ export async function prepareCartCheckout(
 
   const [latestTerms] = await currentTerms(db, ["terms"]);
   const resolvedTermsId = input.terms_version_id ?? latestTerms?.id ?? null;
+  const globalCfg = await stripeSettingsFromDb(db);
+  const primaryMerchant = await resolvePrimaryActiveMerchant(db, "stripe", globalCfg.environment);
 
   const frozenSnapshot = {
     frozen_at: new Date().toISOString(),
@@ -2479,6 +2499,8 @@ export async function prepareCartCheckout(
     `UPDATE commerce_carts
      SET status = 'quoted',
          terms_version_id = COALESCE($3, terms_version_id),
+         selected_legal_entity_id = COALESCE($7, selected_legal_entity_id),
+         selected_merchant_instance_id = COALESCE($8, selected_merchant_instance_id),
          storage_policy_snapshot = $4::jsonb,
          frozen_quote_snapshot = $5::jsonb,
          frozen_at = now(),
@@ -2493,6 +2515,8 @@ export async function prepareCartCheckout(
       JSON.stringify(summary.post_inspection_charges.storage),
       JSON.stringify(frozenSnapshot),
       expiresAt,
+      primaryMerchant?.legal_entity_id ?? null,
+      primaryMerchant?.id ?? null,
     ],
   );
 

@@ -12,6 +12,7 @@ import {
   type Actor,
 } from "./common";
 import {
+  assertCartEditableForGroupMutation,
   assertOrgCommerceActive,
   validateServiceGroupEligibility,
   type CartPreset,
@@ -1152,20 +1153,7 @@ export async function addCartServiceGroup(
   const input = addCartServiceGroupSchema.parse(rawInput);
   const orgId = organization(actor);
   await assertOrgCommerceActive(db, orgId);
-
-  const cart = firstRow(
-    await db.query<{ id: string; status: string }>(
-      `SELECT id, status FROM commerce_carts WHERE id = $1 AND org_id = $2`,
-      [cartId, orgId],
-    ),
-  );
-  guard(cart, "CART_NOT_FOUND", "Commerce cart not found.", 404);
-  guard(
-    cart.status === "draft" || cart.status === "quoted",
-    "CART_NOT_EDITABLE",
-    "Only draft or quoted carts can accept service groups.",
-    409,
-  );
+  await assertCartEditableForGroupMutation(db, cartId, orgId);
 
   const isFullBatchInbound =
     input.is_full_batch_inbound ?? input.expected_inbound_qty > input.purchased_base_inspection_qty;

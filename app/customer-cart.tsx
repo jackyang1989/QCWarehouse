@@ -253,6 +253,13 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   const [bundle, setBundle] = useState<CartBundle>({ cart: null, service_groups: [] });
   const [summary, setSummary] = useState<RepriceSummary | null>(null);
   const [checkoutResult, setCheckoutResult] = useState<Record<string, any> | null>(null);
+  const [paymentChannels, setPaymentChannels] = useState<Array<{
+    provider_key: string;
+    label: string;
+    available: boolean;
+    badge: string;
+    unavailable_reason: string | null;
+  }>>([]);
 
   // Anonymous draft claim & conflict resolution state (TASK-201B)
   const [claimToken, setClaimToken] = useState<string | null>(null);
@@ -349,17 +356,19 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
     try {
       const targetCartQuery = overrideCartId ?? requestedCartId;
       const cartEndpoint = targetCartQuery ? `/cart?cart_id=${encodeURIComponent(targetCartQuery)}` : "/cart";
-      const [catRes, gsRes, cartRes, cartsListRes, histRes] = await Promise.all([
+      const [catRes, gsRes, cartRes, cartsListRes, histRes, chRes] = await Promise.all([
         request("/me/commerce/catalog"),
         request("/me/commerce/golden-samples"),
         request(cartEndpoint),
         request("/me/commerce/carts").catch(() => ({ carts: [] })),
         request("/me/product-history").catch(() => ({ items: [] })),
+        request("/me/payment-channels").catch(() => ({ channels: [] })),
       ]);
       if (seq !== refreshSeqRef.current) return;
       setCatalog(catRes);
       setGoldenSamples(gsRes);
       setBundle(cartRes);
+      setPaymentChannels(Array.isArray(chRes?.channels) ? chRes.channels : []);
       const liveCarts = Array.isArray(cartsListRes?.carts)
         ? cartsListRes.carts.filter((c: { status: string }) => c.status === "draft" || c.status === "quoted")
         : [];
@@ -772,22 +781,42 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
     setErr("");
     try {
       const termsRow = catalog?.terms.find((tm) => tm.kind === "terms");
-      const res = await request("/cart/checkout", "POST", {
-        cart_id: bundle.cart.id,
+      const res = await request(`/cart/${bundle.cart.id}/pay`, "POST", {
+        channel: "stripe",
         terms_version_id: termsRow?.id ?? null,
+        terms_version_ids: catalog?.terms?.map((tm) => tm.id) ?? [],
         report_locale_set: bundle.cart.report_locale_set,
         primary_report_locale: bundle.cart.primary_report_locale,
         acknowledgements: acks,
         confirm_price_change: confirmPriceChange,
       });
       setCheckoutResult(res);
-      setSummary(res.summary);
+      if (res.checkout_url && typeof window !== "undefined") {
+        setNotice(
+          zh
+            ? `订单 ${res.order_public_no} 已锁价并跳转 Stripe 收银台…`
+            : `Order ${res.order_public_no} quote frozen; redirecting to Stripe Checkout…`,
+        );
+        window.location.assign(res.checkout_url);
+        return;
+      }
       setNotice(
-        zh
-          ? "商业报价、报告交付语言与条款确认已冻结，可移交正式支付收单。"
-          : "Quote, report delivery locales, and disclosures are frozen and ready for payment execution.",
+        res.state === "paid"
+          ? zh
+            ? `订单 ${res.order_public_no} 已到账，可前往寄送样品。`
+            : `Order ${res.order_public_no} payment confirmed; Send Your Items is unlocked.`
+          : zh
+            ? `订单 ${res.order_public_no} 已创建并锁价，等待完成支付。`
+            : `Order ${res.order_public_no} created with frozen quote and awaiting payment confirmation.`,
       );
     } catch (e) {
+      if (
+        e instanceof RequestError &&
+        (e.code === "PRICE_CHANGED_RECONFIRM_REQUIRED" || e.code === "BENCHMARK_VERSION_CHANGED") &&
+        bundle.cart?.id
+      ) {
+        await runReprice(bundle.cart.id).catch(() => undefined);
+      }
       setErr(
         e instanceof RequestError
           ? localizeErrorCode(e.code, locale, e.message)
@@ -1819,26 +1848,65 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                   </Link>
                 </div>
               ) : (
-                <div className="actions">
-                  <button
-                    type="button"
-                    className="button primary lg"
-                    disabled={busy || bundle.service_groups.length === 0}
-                    onClick={() => void handleCheckoutSubmit()}
-                  >
-                    {zh ? "确认商业快照并进入付款准备" : "Confirm Quote & Proceed to Payment Handoff"}
-                  </button>
+                <div className="stack-xs">
+                  {paymentChannels.length > 0 && (
+                    <div className="card flat stack-xs" style={{ padding: 10 }}>
+                      <strong className="small">{zh ? "当前收单渠道状态" : "Live Payment Channel Readiness"}</strong>
+                      <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                        {paymentChannels
+                          .filter((ch) => ch.provider_key === "stripe" || ch.available)
+                          .map((ch) => (
+                            <Tag key={ch.provider_key} tone={ch.available ? "green" : "yellow"}>
+                              {ch.label} · {ch.badge}
+                            </Tag>
+                          ))}
+                      </div>
+                      {paymentChannels.some((ch) => ch.provider_key === "stripe" && !ch.available && ch.unavailable_reason) && (
+                        <p className="small muted">
+                          {paymentChannels.find((ch) => ch.provider_key === "stripe")?.unavailable_reason}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  <div className="actions">
+                    <button
+                      type="button"
+                      className="button primary lg"
+                      disabled={
+                        busy ||
+                        bundle.service_groups.length === 0 ||
+                        (paymentChannels.length > 0 &&
+                          !paymentChannels.some((ch) => ch.provider_key === "stripe" && ch.available))
+                      }
+                      onClick={() => void handleCheckoutSubmit()}
+                    >
+                      {zh
+                        ? "确认报价并前往 Stripe 支付"
+                        : `Confirm & Pay ${summary?.total_cents != null ? fmtUsd(summary.total_cents, locale) : ""} via Stripe`}
+                    </button>
+                  </div>
                 </div>
               )}
 
               {checkoutResult && (
                 <div className="card flat stack-xs" style={{ padding: 12, borderColor: "#2e7d32" }}>
-                  <strong>{zh ? "已锁定报价快照（等待支付收单执行 · TASK-207）" : "Checkout Snapshot Frozen (Awaiting Payment Execution · TASK-207)"}</strong>
+                  <strong>
+                    {zh
+                      ? `已创建订单 ${checkoutResult.order_public_no ?? ""}（已锁定原商户与商业快照）`
+                      : `Order ${checkoutResult.order_public_no ?? ""} Frozen & Assigned to Original Merchant`}
+                  </strong>
                   <div className="small muted">
                     {zh ? "合计：" : "Frozen Total: "}
-                    {fmtUsd(checkoutResult.payment_handoff?.total_cents, locale)} ·{" "}
-                    {checkoutResult.payment_handoff?.settlement_status}
+                    {fmtUsd(checkoutResult.commercial_snapshot?.total_cents ?? checkoutResult.payment_handoff?.total_cents, locale)} ·{" "}
+                    {checkoutResult.state ?? checkoutResult.payment_handoff?.settlement_status}
                   </div>
+                  {checkoutResult.payment_page_path && (
+                    <div className="actions">
+                      <Link className="button sm primary" href={checkoutResult.payment_page_path}>
+                        {zh ? "查看订单付款与收据状态" : "View Order Payment & Receipt"}
+                      </Link>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

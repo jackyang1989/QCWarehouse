@@ -39,6 +39,7 @@ import { normalizeLocaleTag } from "./locale-contract";
 import { approveAndSendStructuredManualQuote, confirmGuestInquiryVerification, declinePublicManualQuoteByToken, getAdminInquiryDetail, getPublicManualQuoteByToken, listAdminInquiries, saveStructuredManualQuoteDraft, startGuestInquiryVerification, submitStructuredInquiry, submitStructuredManualQuote, updateAdminInquiry, withdrawStructuredManualQuote } from "./inquiries-manual-quotes";
 import { addCartServiceGroup, addCartServiceGroupSchema, b2bProfileUpdateSchema, createCommerceCart, createCommerceCartSchema, freezeCartQuoteReceivableLinkSchema, freezeCommerceQuoteReceivableLink, getAdminCustomerB2bProfile, getCommerceCart, getCustomerB2bProfile, listCustomerProductHistory, precipitateCustomerProductHistory, precipitateHistoryProductSchema, resolveReceivingCodeAttribution, rotateCustomerReceivingCode, rotateReceivingCodeSchema, splitCustomerProductHistory, splitHistoryProductSchema, staffCustomerRestrictionSchema, updateAdminCustomerRestriction, updateCustomerB2bProfile, updateCustomerProductHistory, updateHistoryProductSchema } from "./commerce-domain";
 import { addCartFromHistorySchema, addCartFromProductHistory, applyCartModulesBatch, applyModulesBatchSchema, cartCheckoutSchema, deleteCartServiceGroup, duplicateCartServiceGroup, getActiveCustomerCart, getCustomerCommerceCatalog, listCustomerCallableGoldenSamples, listCustomerCommerceCarts, prepareCartCheckout, repriceCartSchema, repriceCommerceCart, updateCartServiceGroup, updateCartServiceGroupSchema, updateCommerceCart, updateCommerceCartSchema } from "./commerce-cart";
+import { cartPayInputSchema, executeCartPayment, executeRenewCartOrderQuote, getOrderPaymentContext, releaseExpiredCartCheckout, renewCartOrderQuoteSchema } from "./commerce-checkout";
 import { initializeCapacitySlaDefaults } from "./capacity-sla-seed";
 import { calculateWorkloadAndSla, extendOrderSlaCommitment, getCapacityPolicyDetail, getOrderSlaCommitments, getWarehouseCapacityDashboard, listCapacitySlaPolicies, pauseOrderSlaCommitment, publishCapacityPolicy, resumeOrderSlaCommitment, retireCapacityPolicy, rollbackCapacityPolicy, saveCapacityPolicyDraft, startOrderSlaCommitment, submitCapacityPolicy } from "./capacity-sla-engine";
 import { completeLaborEvent, correctLaborEvent, generateStandardCostMatrix, getCostModelDetail, getLaborCostOverview, getLaborStatistics, getOrderCostProfitBreakdown, listCostModels, listLaborBaselines, listLaborEvents, markStaleOpenLaborEventsPendingCalibration, pauseLaborEvent, publishCostModel, recordBackgroundSystemMetric, recordOrderCostEntry, resumeLaborEvent, retireCostModel, rollbackCostModel, saveCostModelDraft, simulateUnitEconomicsAndMargin, startLaborEvent, submitCostModel, updateLaborBaselineAssumption } from "./labor-cost-engine";
@@ -3457,6 +3458,30 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   if(method==="POST" && path==="/cart/checkout") {
     return extraWrite(req,path,actor,cartCheckoutSchema,(db,a,b)=>prepareCartCheckout(db,a,b));
+  }
+  const cartPayMatch=path.match(/^\/cart\/([a-f0-9-]{36})\/pay$/i);
+  if(method==="POST" && cartPayMatch) {
+    csrf(req,"session");
+    const a=actorRequired(actor);
+    const key=idSchema.parse(req.headers.get("idempotency-key"));
+    const body=cartPayInputSchema.parse(await input(req));
+    return json(await executeCartPayment(a,idSchema.parse(cartPayMatch[1]),body,{scope:`${a.id}:POST:${path}`,key}));
+  }
+  const cartReleaseMatch=path.match(/^\/me\/commerce\/carts\/([a-f0-9-]{36})\/release-expired$/i);
+  if(method==="POST" && cartReleaseMatch) {
+    return extraWrite(req,path,actor,z.object({}).strict(),(db,a)=>releaseExpiredCartCheckout(db,a,idSchema.parse(cartReleaseMatch[1])));
+  }
+  const orderPayContextMatch=path.match(/^\/orders\/([a-f0-9-]{36})\/payment-context$/i);
+  if(method==="GET" && orderPayContextMatch) {
+    return json(await transaction(db=>getOrderPaymentContext(db,actorRequired(actor),idSchema.parse(orderPayContextMatch[1]))));
+  }
+  const orderRenewCartQuoteMatch=path.match(/^\/orders\/([a-f0-9-]{36})\/payment\/renew-cart-quote$/i);
+  if(method==="POST" && orderRenewCartQuoteMatch) {
+    csrf(req,"session");
+    const a=actorRequired(actor);
+    const key=idSchema.parse(req.headers.get("idempotency-key"));
+    const body=renewCartOrderQuoteSchema.parse(await input(req));
+    return json(await executeRenewCartOrderQuote(a,idSchema.parse(orderRenewCartQuoteMatch[1]),body,{scope:`${a.id}:POST:${path}`,key}));
   }
   if(method==="POST" && path==="/me/commerce/carts") {
     return extraWrite(req,path,actor,createCommerceCartSchema,(db,a,b)=>createCommerceCart(db,a,b),201);

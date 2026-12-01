@@ -234,6 +234,20 @@ export async function resolveMerchantStripeCredentials(
       };
     }
     const mode: "test" | "live" = inst.environment === "live" ? "live" : "test";
+    if (inst.provider !== "stripe") {
+      return {
+        available: false,
+        source: "unavailable",
+        reason: "ORIGINAL_MERCHANT_PROVIDER_MISMATCH",
+        merchantInstanceId: inst.id,
+        instanceCode: inst.instance_code,
+        legalEntityId: inst.legal_entity_id,
+        externalAccountId: inst.external_account_id,
+        credentialVersion: inst.config_version,
+        mode,
+        environment: inst.environment,
+      };
+    }
     if (inst.status === "revoked" || inst.status === "retired") {
       return {
         available: false,
@@ -283,18 +297,21 @@ export async function resolveMerchantStripeCredentials(
 
   if (opts.forNewCheckout) {
     const globalCfg = await stripeSettingsFromDb(db);
-    const primary = await resolvePrimaryActiveMerchant(db, "stripe", globalCfg.environment);
+    const [primary, anyVaultSecrets] = await Promise.all([
+      resolvePrimaryActiveMerchant(db, "stripe", globalCfg.environment),
+      db.query<{ c: number }>(
+        `select count(*)::int as c
+         from merchant_instance_secrets mis
+         join merchant_instances mi on mi.id = mis.merchant_instance_id
+         where mi.provider = 'stripe' and mi.environment = $1`,
+        [globalCfg.environment],
+      ),
+    ]);
+    const hasVaultSecretsInEnv = (anyVaultSecrets.rows[0]?.c ?? 0) > 0;
     if (primary) {
-      const [secKey, secWh, anyVaultSecrets] = await Promise.all([
+      const [secKey, secWh] = await Promise.all([
         resolveActiveMerchantSecretValue(db, primary.id, "secret_key"),
         resolveActiveMerchantSecretValue(db, primary.id, "webhook_secret"),
-        db.query<{ c: number }>(
-          `select count(*)::int as c
-           from merchant_instance_secrets mis
-           join merchant_instances mi on mi.id = mis.merchant_instance_id
-           where mi.provider = 'stripe' and mi.environment = $1`,
-          [primary.environment],
-        ),
       ]);
       const mode: "test" | "live" = primary.environment === "live" ? "live" : "test";
       if (secKey && secWh) {
@@ -313,7 +330,7 @@ export async function resolveMerchantStripeCredentials(
         };
       }
       // If any Stripe vault secrets exist in this environment, do NOT silently spill over to global env keys!
-      if ((anyVaultSecrets.rows[0]?.c ?? 0) > 0) {
+      if (hasVaultSecretsInEnv) {
         return {
           available: false,
           source: "unavailable",
@@ -341,6 +358,21 @@ export async function resolveMerchantStripeCredentials(
         environment: globalCfg.environment,
         key: globalCfg.key,
         webhook: globalCfg.webhook,
+      };
+    }
+
+    if (hasVaultSecretsInEnv) {
+      return {
+        available: false,
+        source: "unavailable",
+        reason: "NO_ACTIVE_PRIMARY_MERCHANT",
+        merchantInstanceId: null,
+        instanceCode: null,
+        legalEntityId: null,
+        externalAccountId: null,
+        credentialVersion: null,
+        mode: globalCfg.environment === "live" ? "live" : "test",
+        environment: globalCfg.environment,
       };
     }
 
