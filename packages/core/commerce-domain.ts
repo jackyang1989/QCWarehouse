@@ -7,9 +7,16 @@ import {
   guard,
   lock,
   organization,
+  Problem,
   role,
   type Actor,
 } from "./common";
+import {
+  calculateUnifiedQuote,
+  loadCatalogPricingContext,
+  quoteRequestSchema,
+  resolveCurrentEffectiveVersion,
+} from "./pricing-engine";
 
 export const SUPPORTED_COMMERCE_LOCALES = ["en-US", "zh-CN"] as const;
 export type CommerceLocale = (typeof SUPPORTED_COMMERCE_LOCALES)[number];
@@ -162,7 +169,7 @@ export const freezeCartQuoteReceivableLinkSchema = z.object({
   charge_item_id: z.string().uuid().nullable().optional(),
   legal_entity_id: z.string().uuid(),
   merchant_instance_id: z.string().uuid(),
-  amount_cents: z.number().int().min(0),
+  amount_cents: z.number().int().min(0).optional(),
   terms_version_id: z.string().uuid().nullable().optional(),
   storage_policy_snapshot: z.record(z.string(), z.unknown()).optional(),
   expires_in_hours: z.number().int().min(1).max(720).default(72),
@@ -196,6 +203,24 @@ async function ensureReceivingCodeHistoryForOrg(db: DB, orgId: string): Promise<
      ON CONFLICT (receiving_code) DO NOTHING`,
     [orgId],
   );
+}
+
+async function assertOrgCommerceActive(db: DB, orgId: string): Promise<void> {
+  const row = firstRow(
+    await db.query<{ service_restriction_status: string; service_restriction_reason: string | null }>(
+      `SELECT service_restriction_status, service_restriction_reason
+       FROM customer_b2b_profiles
+       WHERE org_id = $1`,
+      [orgId],
+    ),
+  );
+  if (row && row.service_restriction_status !== "active") {
+    throw new Problem(
+      "ACCOUNT_SERVICE_RESTRICTED",
+      `Organization commerce access is '${row.service_restriction_status}'${row.service_restriction_reason ? `: ${row.service_restriction_reason}` : "."}`,
+      403,
+    );
+  }
 }
 
 // ============================================================================
@@ -263,6 +288,7 @@ export async function updateCustomerB2bProfile(
   const input = b2bProfileUpdateSchema.parse(rawInput);
   const orgId = organization(actor);
   await lock(db, `customer_b2b_profile:${orgId}`);
+  await assertOrgCommerceActive(db, orgId);
 
   const existing = firstRow(
     await db.query<{
@@ -416,8 +442,10 @@ export async function updateAdminCustomerRestriction(
   actor: Actor,
   orgId: string,
   rawInput: z.infer<typeof staffCustomerRestrictionSchema>,
+  sessionHash: string,
 ) {
   role(actor, "super_admin", "support");
+  await requireStaffMfa(db, actor, sessionHash, 15);
   const input = staffCustomerRestrictionSchema.parse(rawInput);
   await lock(db, `customer_b2b_profile:${orgId}`);
 
@@ -469,7 +497,7 @@ export async function rotateCustomerReceivingCode(
   sessionHash: string,
 ) {
   role(actor, ...RECEIVING_CODE_ROTATE_ROLES);
-  await requireStaffMfa(db, actor, sessionHash);
+  await requireStaffMfa(db, actor, sessionHash, 15);
   const input = rotateReceivingCodeSchema.parse(rawInput);
 
   await lock(db, `receiving_code:${input.org_id}`);
@@ -602,13 +630,16 @@ export async function resolveReceivingCodeAttribution(db: DB, actor: Actor, rece
   );
 
   if (histRow) {
+    const graceStillActive =
+      histRow.status === "retired_in_transit" &&
+      (histRow.in_transit_grace_until === null || new Date(histRow.in_transit_grace_until).getTime() > Date.now());
     return {
       matched: true,
       org_id: histRow.org_id,
       user_id: histRow.user_id,
       receiving_code: histRow.receiving_code,
       status: histRow.status,
-      accepts_in_transit_parcel: histRow.status === "active" || histRow.status === "retired_in_transit",
+      accepts_in_transit_parcel: histRow.status === "active" || graceStillActive,
       in_transit_grace_until: histRow.in_transit_grace_until,
       grants_customer_data_access: false,
     };
@@ -673,6 +704,7 @@ export async function precipitateCustomerProductHistory(
 ) {
   const input = precipitateHistoryProductSchema.parse(rawInput);
   const orgId = organization(actor);
+  await assertOrgCommerceActive(db, orgId);
 
   const catalogRow = firstRow(
     await db.query<{ id: string; code: string; name_en: string; name_zh: string }>(
@@ -681,6 +713,27 @@ export async function precipitateCustomerProductHistory(
     ),
   );
   guard(catalogRow, "CATALOG_PRODUCT_NOT_FOUND", "Standard catalog product type not found.", 404);
+
+  if (input.source_order_id) {
+    const ownedOrder = firstRow(
+      await db.query<{ id: string }>(`SELECT id FROM orders WHERE id = $1 AND org_id = $2`, [input.source_order_id, orgId]),
+    );
+    guard(ownedOrder, "CROSS_TENANT_FORBIDDEN", "Referenced source order does not belong to this customer organization.", 403);
+  }
+  if (input.source_warehouse_item_id) {
+    const ownedItem = firstRow(
+      await db.query<{ id: string }>(
+        `SELECT id FROM warehouse_items WHERE id = $1 AND org_id = $2`,
+        [input.source_warehouse_item_id, orgId],
+      ),
+    );
+    guard(
+      ownedItem,
+      "CROSS_TENANT_FORBIDDEN",
+      "Referenced warehouse item does not belong to this customer organization.",
+      403,
+    );
+  }
 
   const inserted = firstRow(
     await db.query<Record<string, unknown>>(
@@ -736,6 +789,7 @@ export async function updateCustomerProductHistory(
 ) {
   const input = updateHistoryProductSchema.parse(rawInput);
   const orgId = organization(actor);
+  await assertOrgCommerceActive(db, orgId);
 
   const existing = firstRow(
     await db.query<Record<string, unknown>>(
@@ -746,24 +800,30 @@ export async function updateCustomerProductHistory(
   guard(existing, "HISTORY_PRODUCT_NOT_FOUND", "Customer product history item not found.", 404);
 
   const nextArchived = input.archived !== undefined ? input.archived : Boolean(existing.archived);
+  const hasAlias = input.display_alias !== undefined;
+  const hasNotes = input.notes !== undefined;
+  const hasSupplier = input.supplier_alias !== undefined;
   const updated = firstRow(
     await db.query<Record<string, unknown>>(
       `UPDATE customer_product_history
-       SET display_alias = COALESCE($3, display_alias),
-           notes = COALESCE($4, notes),
-           supplier_alias = COALESCE($5, supplier_alias),
-           favorite = COALESCE($6, favorite),
-           archived = $7,
-           archived_at = CASE WHEN $7 THEN COALESCE(archived_at, now()) ELSE NULL END,
+       SET display_alias = CASE WHEN $3::boolean THEN $4 ELSE display_alias END,
+           notes = CASE WHEN $5::boolean THEN $6 ELSE notes END,
+           supplier_alias = CASE WHEN $7::boolean THEN $8 ELSE supplier_alias END,
+           favorite = COALESCE($9, favorite),
+           archived = $10,
+           archived_at = CASE WHEN $10 THEN COALESCE(archived_at, now()) ELSE NULL END,
            updated_at = now()
        WHERE id = $1 AND org_id = $2
        RETURNING *`,
       [
         historyId,
         orgId,
-        input.display_alias !== undefined ? input.display_alias : null,
-        input.notes !== undefined ? input.notes : null,
-        input.supplier_alias !== undefined ? input.supplier_alias : null,
+        hasAlias,
+        hasAlias ? input.display_alias : null,
+        hasNotes,
+        hasNotes ? input.notes : null,
+        hasSupplier,
+        hasSupplier ? input.supplier_alias : null,
         input.favorite !== undefined ? input.favorite : null,
         nextArchived,
       ],
@@ -795,6 +855,7 @@ export async function splitCustomerProductHistory(
 ) {
   const input = splitHistoryProductSchema.parse(rawInput);
   const orgId = organization(actor);
+  await assertOrgCommerceActive(db, orgId);
 
   const parent = firstRow(
     await db.query<{
@@ -857,6 +918,62 @@ export async function createCommerceCart(
 ) {
   const input = createCommerceCartSchema.parse(rawInput);
   const orgId = organization(actor);
+  await assertOrgCommerceActive(db, orgId);
+
+  if (input.source_manual_quote_id) {
+    const mqRow = firstRow(
+      await db.query<{ id: string; org_id: string | null }>(
+        `SELECT id, org_id FROM structured_manual_quotes WHERE id = $1`,
+        [input.source_manual_quote_id],
+      ),
+    );
+    guard(
+      mqRow && mqRow.org_id === orgId,
+      "CROSS_TENANT_FORBIDDEN",
+      "Referenced manual quote does not belong to this customer organization.",
+      403,
+    );
+  }
+
+  if (input.source_estimate_draft_id) {
+    const draftRow = firstRow(
+      await db.query<{ id: string; status: string; expires_at: string; claimed_org_id: string | null }>(
+        `SELECT id, status, expires_at, claimed_org_id
+         FROM anonymous_estimate_drafts
+         WHERE id = $1`,
+        [input.source_estimate_draft_id],
+      ),
+    );
+    guard(draftRow, "DRAFT_NOT_FOUND", "Referenced estimate draft was not found.", 404);
+    guard(
+      draftRow.status !== "revoked" && draftRow.status !== "expired" && new Date(draftRow.expires_at).getTime() > Date.now(),
+      "DRAFT_EXPIRED_OR_REVOKED",
+      "Referenced estimate draft is expired or revoked.",
+      410,
+    );
+    guard(
+      !draftRow.claimed_org_id || draftRow.claimed_org_id === orgId,
+      "CROSS_TENANT_FORBIDDEN",
+      "Referenced estimate draft belongs to another customer organization.",
+      403,
+    );
+  }
+
+  if (input.selected_legal_entity_id && input.selected_merchant_instance_id) {
+    const merchantRow = firstRow(
+      await db.query<{ id: string; legal_entity_id: string }>(
+        `SELECT id, legal_entity_id FROM merchant_instances WHERE id = $1`,
+        [input.selected_merchant_instance_id],
+      ),
+    );
+    guard(merchantRow, "MERCHANT_INSTANCE_NOT_FOUND", "Merchant instance not found.", 404);
+    guard(
+      merchantRow.legal_entity_id === input.selected_legal_entity_id,
+      "MERCHANT_LEGAL_ENTITY_MISMATCH",
+      "Merchant instance does not belong to the specified legal entity.",
+      422,
+    );
+  }
 
   // Inherit default report locale from optional B2B profile without coupling to UI locale (§46)
   const profileDefaults = firstRow(
@@ -967,6 +1084,7 @@ export async function addCartServiceGroup(
 ) {
   const input = addCartServiceGroupSchema.parse(rawInput);
   const orgId = organization(actor);
+  await assertOrgCommerceActive(db, orgId);
 
   const cart = firstRow(
     await db.query<{ id: string; status: string }>(
@@ -1025,6 +1143,22 @@ export async function addCartServiceGroup(
     );
   }
 
+  // If optional reference_sample_id is supplied, enforce strict same-org ownership
+  if (input.reference_sample_id) {
+    const refSample = firstRow(
+      await db.query<{ id: string }>(
+        `SELECT id FROM reference_samples WHERE id = $1 AND org_id = $2`,
+        [input.reference_sample_id, orgId],
+      ),
+    );
+    guard(
+      refSample,
+      "CROSS_TENANT_FORBIDDEN",
+      "Referenced golden sample does not belong to this customer organization.",
+      403,
+    );
+  }
+
   for (const cov of input.module_coverages ?? []) {
     guard(
       cov.coverage_qty <= input.expected_inbound_qty,
@@ -1032,6 +1166,219 @@ export async function addCartServiceGroup(
       `Module ${cov.module_code} coverage_qty (${cov.coverage_qty}) cannot exceed expected_inbound_qty (${input.expected_inbound_qty}).`,
       422,
     );
+    guard(
+      cov.subtotal_cents === cov.coverage_qty * cov.unit_cents,
+      "INVALID_COVERAGE_SUBTOTAL",
+      `Module ${cov.module_code} subtotal_cents must equal coverage_qty * unit_cents.`,
+      422,
+    );
+  }
+
+  // Resolve authoritative server-side pricing (NEVER trust client-supplied prices)
+  let resolvedBookVersionId: string | null = null;
+  let resolvedTotalCents: number | null = null;
+  const resolvedModulePricing = new Map<
+    string,
+    { unit_cents: number; subtotal_cents: number; snapshot: Record<string, unknown> }
+  >();
+
+  if (input.pricing_quote_id) {
+    const pqRow = firstRow(
+      await db.query<{
+        id: string;
+        org_id: string | null;
+        book_version_id: string;
+        quote_kind: string;
+        service_type: string;
+        status: string;
+        manual_quote_required: boolean;
+        request_payload: Record<string, unknown>;
+        line_items: Array<Record<string, any>>;
+        total_cents: number;
+        expires_at: string | null;
+      }>(
+        `SELECT id, org_id, book_version_id, quote_kind, service_type, status,
+                manual_quote_required, request_payload, line_items, total_cents, expires_at
+         FROM pricing_quotes
+         WHERE id = $1`,
+        [input.pricing_quote_id],
+      ),
+    );
+    guard(
+      pqRow && pqRow.org_id === orgId,
+      "CROSS_TENANT_FORBIDDEN",
+      "Referenced pricing quote does not belong to this customer organization.",
+      403,
+    );
+    guard(
+      pqRow.quote_kind !== "simulation",
+      "INVALID_QUOTE_KIND",
+      "Simulation pricing quotes cannot be attached to a commerce service group.",
+      422,
+    );
+    guard(
+      pqRow.status === "open" || pqRow.status === "locked",
+      "QUOTE_STATUS_INVALID",
+      `Referenced pricing quote status '${pqRow.status}' cannot be used.`,
+      409,
+    );
+    guard(
+      !pqRow.expires_at || new Date(pqRow.expires_at).getTime() > Date.now(),
+      "QUOTE_EXPIRED",
+      "Referenced pricing quote has expired.",
+      409,
+    );
+    guard(
+      !pqRow.manual_quote_required,
+      "MANUAL_QUOTE_REQUIRED",
+      "A quote requiring manual staff pricing review cannot be auto-attached as a self-serve price.",
+      422,
+    );
+    const rp = (pqRow.request_payload ?? {}) as Record<string, unknown>;
+    guard(
+      pqRow.service_type === input.service_type &&
+        rp.product_type_code === catalog.code &&
+        Number(rp.base_qty) === input.purchased_base_inspection_qty,
+      "QUOTE_SCOPE_MISMATCH",
+      "Referenced pricing quote service_type, product_type_code, or base_qty does not match this service group.",
+      409,
+    );
+    const quoteModMap = new Map<string, number>();
+    const rawMods = Array.isArray(rp.modules) ? (rp.modules as Array<Record<string, unknown>>) : [];
+    for (const rm of rawMods) {
+      const code = String(rm.module_code ?? "");
+      if (!code || code === "M01") continue;
+      const qty = Number(rm.coverage_qty ?? (rm.coverage_mode === "exact_count" ? rm.coverage_qty : 0));
+      quoteModMap.set(code, (quoteModMap.get(code) ?? 0) + qty);
+    }
+    const reqModMap = new Map<string, number>();
+    for (const cov of input.module_coverages ?? []) {
+      if (cov.module_code === "M01") continue;
+      reqModMap.set(cov.module_code, (reqModMap.get(cov.module_code) ?? 0) + cov.coverage_qty);
+    }
+    const modMismatch =
+      quoteModMap.size !== reqModMap.size ||
+      Array.from(reqModMap.entries()).some(([k, qty]) => quoteModMap.get(k) !== qty);
+    guard(
+      !modMismatch,
+      "QUOTE_SCOPE_MISMATCH",
+      "Referenced pricing quote module coverages do not match this service group.",
+      409,
+    );
+
+    if (input.quoted_total_cents !== undefined && input.quoted_total_cents !== null) {
+      guard(
+        input.quoted_total_cents === Number(pqRow.total_cents),
+        "AMOUNT_MISMATCH",
+        "Client quoted_total_cents does not match authoritative pricing quote.",
+        409,
+      );
+    }
+    resolvedBookVersionId = pqRow.book_version_id;
+    resolvedTotalCents = Number(pqRow.total_cents);
+    const quoteLines = Array.isArray(pqRow.line_items) ? pqRow.line_items : [];
+    for (const cov of input.module_coverages ?? []) {
+      const li =
+        cov.module_code === "M01"
+          ? quoteLines.find((item) => item.module_code === "M01")
+          : quoteLines.find((item) => item.module_code === cov.module_code);
+      if (li) {
+        const unitCents =
+          Number(li.quantity) === cov.coverage_qty
+            ? Number(li.unit_cents)
+            : Math.floor(Number(li.amount_cents) / cov.coverage_qty);
+        resolvedModulePricing.set(cov.module_code, {
+          unit_cents: unitCents,
+          subtotal_cents: unitCents * cov.coverage_qty,
+          snapshot: {
+            ...(cov.pricing_snapshot ?? {}),
+            pricing_quote_id: pqRow.id,
+            book_version_id: pqRow.book_version_id,
+            option_code: li.option_code,
+            source_rule: li.source_rule,
+            server_amount_cents: li.amount_cents,
+          },
+        });
+      }
+    }
+  } else {
+    const effectiveVer = await resolveCurrentEffectiveVersion(db);
+    const catalogCtx = await loadCatalogPricingContext(db, catalog.code);
+    const catalogSellable =
+      catalogCtx.category_status.toUpperCase() === "ACTIVE" &&
+      catalogCtx.product_type_status === "published" &&
+      catalogCtx.public_sellable &&
+      catalogCtx.capability_status === "ready";
+
+    if (effectiveVer && catalogSellable) {
+      const snap = effectiveVer.effective_snapshot ?? {};
+      const modDefs = (snap.module_rates ?? {}) as Record<string, { default_option?: string }>;
+      const calcModules = (input.module_coverages ?? [])
+        .filter((cov) => cov.module_code !== "M01")
+        .map((cov) => {
+          const requestedOpt =
+            typeof cov.pricing_snapshot?.option_code === "string" ? cov.pricing_snapshot.option_code : undefined;
+          const optionCode = requestedOpt ?? modDefs[cov.module_code]?.default_option;
+          return {
+            module_code: cov.module_code,
+            ...(optionCode ? { option_code: optionCode } : {}),
+            coverage_mode: "exact_count" as const,
+            coverage_qty: cov.coverage_qty,
+          };
+        });
+
+      const calc = calculateUnifiedQuote(
+        snap,
+        catalogCtx,
+        quoteRequestSchema.parse({
+          service_type: input.service_type,
+          product_type_code: catalog.code,
+          base_qty: input.purchased_base_inspection_qty,
+          org_id: orgId,
+          modules: calcModules,
+          quote_kind: "formal",
+          allow_unpublished_catalog_in_sim: false,
+          promo_codes: [],
+        }),
+        { callerIsStaff: false },
+      );
+
+      if (!calc.manual_quote_required) {
+        if (input.quoted_total_cents !== undefined && input.quoted_total_cents !== null) {
+          guard(
+            input.quoted_total_cents === calc.total_cents,
+            "AMOUNT_MISMATCH",
+            "Client quoted_total_cents does not match server pricing calculation.",
+            409,
+          );
+        }
+        resolvedBookVersionId = effectiveVer.version_id;
+        resolvedTotalCents = calc.total_cents;
+        for (const cov of input.module_coverages ?? []) {
+          const lineItem =
+            cov.module_code === "M01"
+              ? calc.line_items.find((li) => li.module_code === "M01")
+              : calc.line_items.find((li) => li.module_code === cov.module_code);
+          if (lineItem) {
+            const unitCents =
+              lineItem.quantity === cov.coverage_qty
+                ? lineItem.unit_cents
+                : Math.floor(lineItem.amount_cents / cov.coverage_qty);
+            resolvedModulePricing.set(cov.module_code, {
+              unit_cents: unitCents,
+              subtotal_cents: unitCents * cov.coverage_qty,
+              snapshot: {
+                ...(cov.pricing_snapshot ?? {}),
+                book_version_id: effectiveVer.version_id,
+                option_code: lineItem.option_code,
+                source_rule: lineItem.source_rule,
+                server_amount_cents: lineItem.amount_cents,
+              },
+            });
+          }
+        }
+      }
+    }
   }
 
   const existingCount = firstRow(
@@ -1075,15 +1422,19 @@ export async function addCartServiceGroup(
         JSON.stringify(input.uninspected_custody_policy ?? {}),
         input.sampling_strategy,
         JSON.stringify(input.sampling_plan ?? {}),
-        input.pricing_book_version_id ?? null,
+        resolvedBookVersionId,
         input.pricing_quote_id ?? null,
-        input.quoted_total_cents ?? null,
+        resolvedTotalCents,
       ],
     ),
   )!;
 
   const insertedCoverages: Record<string, unknown>[] = [];
   for (const cov of input.module_coverages ?? []) {
+    const serverMod = resolvedModulePricing.get(cov.module_code);
+    const dbUnitCents = serverMod ? serverMod.unit_cents : 0;
+    const dbSubtotalCents = serverMod ? serverMod.subtotal_cents : 0;
+    const dbSnapshot = serverMod ? serverMod.snapshot : (cov.pricing_snapshot ?? {});
     const covRow = firstRow(
       await db.query<Record<string, unknown>>(
         `INSERT INTO commerce_group_module_coverages (
@@ -1097,9 +1448,9 @@ export async function addCartServiceGroup(
           cov.module_code,
           cov.coverage_qty,
           cov.overlap_mode,
-          cov.unit_cents,
-          cov.subtotal_cents,
-          JSON.stringify(cov.pricing_snapshot ?? {}),
+          dbUnitCents,
+          dbSubtotalCents,
+          JSON.stringify(dbSnapshot),
         ],
       ),
     )!;
@@ -1122,10 +1473,168 @@ export async function freezeCommerceQuoteReceivableLink(
 ) {
   const input = freezeCartQuoteReceivableLinkSchema.parse(rawInput);
   const orgId = organization(actor);
+  await assertOrgCommerceActive(db, orgId);
 
   const loaded = await getCommerceCart(db, actor, cartId);
   const cart = loaded.cart;
-  guard(loaded.service_groups.length > 0, "EMPTY_CART", "Cannot freeze quote receivable link for an empty cart.", 422);
+  const serviceGroups = loaded.service_groups as Array<Record<string, any>>;
+  guard(serviceGroups.length > 0, "EMPTY_CART", "Cannot freeze quote receivable link for an empty cart.", 422);
+
+  if (input.service_group_id) {
+    const ownedGroup = serviceGroups.find((g) => String(g.id) === input.service_group_id);
+    guard(
+      ownedGroup,
+      "SERVICE_GROUP_NOT_FOUND",
+      "Referenced service_group_id does not belong to this cart.",
+      404,
+    );
+  }
+
+  if (input.order_id) {
+    const ownedOrder = firstRow(
+      await db.query<{ id: string }>(`SELECT id FROM orders WHERE id = $1 AND org_id = $2`, [input.order_id, orgId]),
+    );
+    guard(
+      ownedOrder,
+      "CROSS_TENANT_FORBIDDEN",
+      "Referenced order does not belong to this customer organization.",
+      403,
+    );
+  }
+
+  // Always verify and sum authoritative server-computed totals across all target service groups first
+  const targetGroups = input.service_group_id
+    ? serviceGroups.filter((g) => String(g.id) === input.service_group_id)
+    : serviceGroups;
+  let targetGroupSumCents = 0;
+  for (const g of targetGroups) {
+    const hasServerQuote =
+      g.quoted_total_cents !== null &&
+      g.quoted_total_cents !== undefined &&
+      (g.pricing_book_version_id !== null || g.pricing_quote_id !== null);
+    guard(
+      hasServerQuote,
+      "AUTHORITATIVE_PRICE_REQUIRED",
+      "Cannot freeze receivable link without an authoritative server-computed service group quote.",
+      422,
+    );
+    targetGroupSumCents += Number(g.quoted_total_cents);
+  }
+
+  if (input.pricing_quote_id) {
+    const pqRow = firstRow(
+      await db.query<{
+        id: string;
+        org_id: string | null;
+        quote_kind: string;
+        status: string;
+        manual_quote_required: boolean;
+        total_cents: number;
+        expires_at: string | null;
+      }>(
+        `SELECT id, org_id, quote_kind, status, manual_quote_required, total_cents, expires_at
+         FROM pricing_quotes WHERE id = $1`,
+        [input.pricing_quote_id],
+      ),
+    );
+    guard(
+      pqRow && pqRow.org_id === orgId,
+      "CROSS_TENANT_FORBIDDEN",
+      "Referenced pricing quote does not belong to this customer organization.",
+      403,
+    );
+    guard(
+      pqRow.quote_kind !== "simulation",
+      "INVALID_QUOTE_KIND",
+      "Simulation pricing quotes cannot back a frozen receivable link.",
+      422,
+    );
+    guard(
+      pqRow.status === "open" || pqRow.status === "locked",
+      "QUOTE_STATUS_INVALID",
+      `Referenced pricing quote status '${pqRow.status}' cannot back a receivable link.`,
+      409,
+    );
+    guard(
+      !pqRow.expires_at || new Date(pqRow.expires_at).getTime() > Date.now(),
+      "QUOTE_EXPIRED",
+      "Referenced pricing quote has expired.",
+      409,
+    );
+    guard(
+      !pqRow.manual_quote_required,
+      "MANUAL_QUOTE_REQUIRED",
+      "A quote requiring manual pricing review cannot be frozen as an auto-priced receivable link.",
+      422,
+    );
+    guard(
+      Number(pqRow.total_cents) === targetGroupSumCents,
+      "AMOUNT_MISMATCH",
+      `Referenced pricing quote total (${pqRow.total_cents}) does not match cart target service groups (${targetGroupSumCents}).`,
+      409,
+    );
+  }
+
+  if (input.charge_item_id) {
+    const chargeRow = firstRow(
+      await db.query<{
+        id: string;
+        org_id: string;
+        amount_cents: number;
+        voided_at: string | null;
+        applied_payment_id: string | null;
+        inspection_quote_id: string | null;
+      }>(
+        `SELECT id, org_id, amount_cents, voided_at, applied_payment_id, inspection_quote_id
+         FROM charge_items WHERE id = $1`,
+        [input.charge_item_id],
+      ),
+    );
+    guard(
+      chargeRow && chargeRow.org_id === orgId,
+      "CROSS_TENANT_FORBIDDEN",
+      "Referenced charge item does not belong to this customer organization.",
+      403,
+    );
+    guard(!chargeRow.voided_at, "CHARGE_VOIDED", "Referenced charge item has been voided.", 409);
+    guard(
+      !chargeRow.applied_payment_id,
+      "CHARGE_ALREADY_PAID",
+      "Already-paid charge items cannot be bound to a new cart receivable link.",
+      409,
+    );
+    if (input.order_id && chargeRow.inspection_quote_id) {
+      const linkedQuote = firstRow(
+        await db.query<{ order_id: string }>(
+          `SELECT order_id FROM inspection_quotes WHERE id = $1`,
+          [chargeRow.inspection_quote_id],
+        ),
+      );
+      guard(
+        !linkedQuote || linkedQuote.order_id === input.order_id,
+        "ORDER_CHARGE_MISMATCH",
+        "Referenced charge item belongs to a different order than order_id.",
+        409,
+      );
+    }
+    guard(
+      Number(chargeRow.amount_cents) === targetGroupSumCents,
+      "AMOUNT_MISMATCH",
+      `Referenced charge item amount (${chargeRow.amount_cents}) does not match cart target service groups (${targetGroupSumCents}).`,
+      409,
+    );
+  }
+
+  const authoritativeAmountCents = targetGroupSumCents;
+
+  if (input.amount_cents !== undefined) {
+    guard(
+      input.amount_cents === authoritativeAmountCents,
+      "AMOUNT_MISMATCH",
+      `Submitted amount_cents (${input.amount_cents}) does not match authoritative server amount (${authoritativeAmountCents}).`,
+      409,
+    );
+  }
 
   // Verify merchant instance belongs to the specified legal entity
   const merchantRow = firstRow(
@@ -1164,6 +1673,7 @@ export async function freezeCommerceQuoteReceivableLink(
     primary_report_locale: primaryReportLocale,
     legal_entity_id: input.legal_entity_id,
     merchant_instance_id: input.merchant_instance_id,
+    authoritative_amount_cents: authoritativeAmountCents,
     terms_version_id: input.terms_version_id ?? null,
     storage_policy_snapshot: input.storage_policy_snapshot ?? {},
     customer_b2b_snapshot: profileRow ?? null,
@@ -1193,7 +1703,7 @@ export async function freezeCommerceQuoteReceivableLink(
         input.merchant_instance_id,
         reportLocaleSet,
         primaryReportLocale,
-        input.amount_cents,
+        authoritativeAmountCents,
         JSON.stringify(frozenSnapshot),
         actor.id,
       ],
@@ -1227,7 +1737,7 @@ export async function freezeCommerceQuoteReceivableLink(
 
   await audit(db, actor, "commerce_cart.quote_receivable_linked", "commerce_cart", cartId, {
     link_id: linkRow.id,
-    amount_cents: input.amount_cents,
+    amount_cents: authoritativeAmountCents,
     legal_entity_id: input.legal_entity_id,
     merchant_instance_id: input.merchant_instance_id,
   });

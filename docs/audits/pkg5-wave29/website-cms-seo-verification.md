@@ -1,7 +1,7 @@
 # PKG-5 Wave 29（TASK-203 · E413–E417）官网 CMS、SEO、双语发布与脱敏漏斗工程与交接验证报告
 
 - **任务编号**：`TASK-203`（`PKG-5 · E413–E417` · 对应权威指令 `§100 / §53.8 / PUB-14 / AI24 / PAGE-W06 / M12 / M37`）
-- **当前状态**：`待验收`（本地开发、6 项深度缺陷闭环整改、隔离备份演练、空库迁移、Wave 29 集成测试与 `QCW_DEMO=0` 生产构建已全部通过；**需在宿主机环境补跑 PyYAML `check.py`/`contract-check.test.py`、PaddleOCR 13 项历史子测与本地独立只读 Reviewer 终审**；`L04` 67 项正式门禁保持 `PRODUCTION_NOT_READY`）
+- **当前状态**：`待验收`（宿主机完整门禁、Nit 修复与独立只读终审已全部通过，`VERDICT: PASS`；`L04` 67 项正式门禁保持 `PRODUCTION_NOT_READY`）
 - **基线提交（Wave 28 `TASK-201`）**：`c7949f3`
 - **交接快照提交（前任 `codex-antigravity` WIP 留存）**：`e89cebf`（`e89cebf65acca561110663cd446e821d1a632771`，含 17 个 WIP 文件）
 - **受保护权威指令校验**：`docs/QC_Warehouse_生产级统一重构执行指令_最终完整01-116_AI服务与专业翻译全业务闭环版.md` SHA-256 = `5733d75114f34867d16e77ffa37aff5669837fa108f82af76e5ce265462d02b3`（零改动）；既有迁移 `001`–`035` 与 `docs/contracts/*` 零改动。
@@ -69,3 +69,17 @@
   - `PKG-5` 收官：`TASK-202`（咨询与结构化报价前半段）
   - `PKG-6` 开启：`TASK-204`（交易域与客户档案）
   - `L04` 全部 67 项正式生产门禁保持 `未验收` / `PRODUCTION_NOT_READY`。
+
+---
+
+## 5. 宿主机补跑验证与独立只读终审补充记录
+
+- **宿主机补充修复（Nit 闭环）**：
+  - `app/page.tsx`：补充 `ctaHref` 助手，确保中文首页下 `/orders/new` 等认证/门户路径不被错误加上 `/zh` 前缀；
+  - `app/public-site.tsx`：清理 `PublicPricing` 中未使用的重复 `/public/cms/page?path=/catalog` 查询；
+  - `app/[...page]/page.tsx`：将已发布 CMS 标题与描述注入 `buildPageJsonLd`（JSON-LD）；
+  - `packages/core/website-cms.ts`：`getPublicCmsPage` 对 `public_retired_routes` 统一返回 HTTP `410` 报错（避免无 `Location` 头的 `301` JSON 响应）；
+  - `packages/core/website-cms-seed.ts`：`insert into cms_pages ... on conflict (slug) do nothing returning id` 并发幂等保护；
+  - `tests/pkg3-wave17-i18n-platform.test.mts`：补齐 `I03` 用例中 `await sitemap()`（修复 Wave 29 异步 `sitemap` 回归）。
+- **宿主机全量门禁结果**：`npm run check`（0 错）、`npm run check:i18n`（104 固定键 / 16 组 SEO 路由对）、`python3 docs/contracts/check.py`（264 任务 / E1–E654 / 121 PAGE / 67 门禁）、`python3 tests/contract-check.test.py`（16/16）、完整 `npm run test:integration`（**233/233 PASS，0 fail / 0 skip**，含全部 13 项 PaddleOCR 子用例）及 `QCW_DEMO=0 npx next build`（Next.js 16.4.5）全部通过。
+- **宿主机独立只读审计链**：初审 `0fca65b5-346f-494d-b2b1-3a986664a259` 确认 Wave 29 核心与前端修复通过并指出 Nit → 复审 `f00e04b5-7ea4-4055-a5d9-7b56e7a3580a` 确认 Wave 29 Nit 与 `pkg3-wave17` 全部通过 → 终审 `9dd2f8c9-4679-4358-b37f-19e59e6e6cea` 签发 **`VERDICT: PASS`**（0 P0 / 0 P1 / 0 P2）。

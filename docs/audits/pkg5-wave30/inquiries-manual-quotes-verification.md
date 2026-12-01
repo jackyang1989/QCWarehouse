@@ -92,3 +92,11 @@
    - `python3 tests/contract-check.test.py`
    - `npm run test:integration`（含 `tests/round5-payments-ocr.test.mts` 中的 13 个 PaddleOCR 子用例）
 2. **独立只读 Reviewer 终审**：云端只读子 Agent 无法直接挂载本地 Mac 文件夹，需在宿主机由独立只读 Reviewer 针对本次本地提交执行代码与合约终审并签发 `VERDICT: PASS`。
+
+---
+
+## 5. 宿主机补跑验证与独立只读终审补充记录
+
+- **宿主机 Nit 修复**：`packages/core/inquiries-manual-quotes.ts` 补充 `\bon[a-z]+\s*=` 词边界避免误伤 `contact=`/`conditional=` 正常文本，并移除 `declinePublicManualQuoteByToken` 抛出 `QUOTE_EXPIRED` 前会被回滚的无效 `UPDATE`。
+- **宿主机全量门禁结果**：`npm run check`（0 错）、`npm run check:i18n`（104 固定键 / 16 SEO 对）、`python3 docs/contracts/check.py`（264 任务 / 121 PAGE / 67 门禁）、`python3 tests/contract-check.test.py`（16/16）、完整 `npm run test:integration`（**233/233 PASS，0 fail / 0 skip**，含全部 13 项 PaddleOCR 子用例）及 `QCW_DEMO=0 npx next build`（Next.js 16.4.5）全部通过。
+- **宿主机独立只读审计链**：初审 `0fca65b5-346f-494d-b2b1-3a986664a259` 确认 Wave 30 只读无副作用 `GET /public/manual-quotes/:token`、SoD + MFA、不可变快照、防枚举与脱敏全部通过并指出 2 项 Nit → 复审 `f00e04b5-7ea4-4055-a5d9-7b56e7a3580a` 确认 Wave 30 Nit 全部关闭 → 终审 `9dd2f8c9-4679-4358-b37f-19e59e6e6cea` 签发 **`VERDICT: PASS`**（0 P0 / 0 P1 / 0 P2）。

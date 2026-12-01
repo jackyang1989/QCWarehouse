@@ -760,35 +760,40 @@ export async function ensureWebsiteCmsSeeded(db: Pick<DB, "query">): Promise<{
       structured_refs: p.structured_refs,
     };
 
-    await db.query(
-      `insert into cms_pages (
-         id, slug, page_kind, status, indexable, nav_group, nav_order,
-         nav_label_zh, nav_label_en, seo_title_zh, seo_title_en,
-         seo_description_zh, seo_description_en, og_image_asset_id,
-         draft_blocks, structured_refs, draft_revision
-       ) values (
-         $1, $2, $3, 'published', true, $4, $5,
-         $6, $7, $8, $9,
-         $10, $11, $12,
-         $13::jsonb, $14::jsonb, 1
-       )`,
-      [
-        pageId,
-        p.slug,
-        p.page_kind,
-        p.nav_group,
-        p.nav_order,
-        p.nav_label_zh,
-        p.nav_label_en,
-        p.seo_title_zh,
-        p.seo_title_en,
-        p.seo_description_zh,
-        p.seo_description_en,
-        ogId,
-        JSON.stringify(p.blocks),
-        JSON.stringify(p.structured_refs),
-      ],
-    );
+    const inserted = (
+      await db.query<{ id: string }>(
+        `insert into cms_pages (
+           id, slug, page_kind, status, indexable, nav_group, nav_order,
+           nav_label_zh, nav_label_en, seo_title_zh, seo_title_en,
+           seo_description_zh, seo_description_en, og_image_asset_id,
+           draft_blocks, structured_refs, draft_revision
+         ) values (
+           $1, $2, $3, 'published', true, $4, $5,
+           $6, $7, $8, $9,
+           $10, $11, $12,
+           $13::jsonb, $14::jsonb, 1
+         )
+         on conflict (slug) do nothing
+         returning id`,
+        [
+          pageId,
+          p.slug,
+          p.page_kind,
+          p.nav_group,
+          p.nav_order,
+          p.nav_label_zh,
+          p.nav_label_en,
+          p.seo_title_zh,
+          p.seo_title_en,
+          p.seo_description_zh,
+          p.seo_description_en,
+          ogId,
+          JSON.stringify(p.blocks),
+          JSON.stringify(p.structured_refs),
+        ],
+      )
+    ).rows[0];
+    if (!inserted) continue;
 
     await db.query(
       `insert into cms_page_versions (

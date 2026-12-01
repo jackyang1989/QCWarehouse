@@ -1512,7 +1512,14 @@ export async function getPublicCmsPage(db: DB, rawPath: string, locale: EnabledL
       [baseSlug],
     )
   ).rows[0];
-  guard(!retired, "ROUTE_RETIRED", `Route '${baseSlug}' has been retired (${retired?.http_status}).`, retired?.http_status ?? 410);
+  guard(
+    !retired,
+    "ROUTE_RETIRED",
+    retired?.http_status === 301 && retired.redirect_to
+      ? `Route '${baseSlug}' has moved permanently to '${retired.redirect_to}'.`
+      : `Route '${baseSlug}' has been retired (410).`,
+    410,
+  );
 
   const row = (
     await db.query<{

@@ -1932,8 +1932,6 @@ export function PublicPricing() {
   const hrefFor = (base: string) => localizePublicPath(base, locale);
   const { data, error, reload } = useLoad("/catalog");
   const offers: CatalogOffer[] = data?.offers ?? [];
-  const { data: cmsCatalogData } = useLoad(`/public/cms/page?path=${encodeURIComponent("/catalog")}&locale=${encodeURIComponent(locale)}`);
-  const cmsIntro = (cmsCatalogData?.page?.blocks as Array<Record<string, any>> | undefined)?.[0];
   const inspOffers = offers.filter((o) => o.service === "inspection");
   const compOffers = offers.filter((o) => o.service === "compare");
   const refOffers = offers.filter((o) => o.service === "reference_match");

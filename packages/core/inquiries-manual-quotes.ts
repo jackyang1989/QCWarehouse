@@ -66,7 +66,7 @@ export const MANUAL_QUOTE_STATUSES = [
   "claimed",
 ] as const;
 
-const UNSAFE_MARKUP_RE = /<\s*(script|iframe|object|embed|style)\b|javascript\s*:|on[a-z]+\s*=/i;
+const UNSAFE_MARKUP_RE = /<\s*(script|iframe|object|embed|style)\b|javascript\s*:|\bon[a-z]+\s*=/i;
 
 function assertSafePlainText(value: string, fieldName: string) {
   guard(
@@ -1705,14 +1705,6 @@ export async function declinePublicManualQuoteByToken(
   guard(cur, "NOT_FOUND", "Quote link not found or no longer available.", 404);
 
   if (cur.status === "sent" && cur.valid_until && cur.valid_until.getTime() <= Date.now()) {
-    await db.query(
-      "update structured_manual_quotes set status = 'expired', revision = revision + 1, updated_at = now() where id = $1",
-      [cur.id],
-    );
-    await db.query(
-      "update inquiry_requests set status = 'expired', revision = revision + 1, updated_at = now() where id = $1 and status = 'quote_sent'",
-      [cur.inquiry_id],
-    );
     throw new Problem("QUOTE_EXPIRED", "This quote has expired and can no longer be declined.", 409);
   }
 

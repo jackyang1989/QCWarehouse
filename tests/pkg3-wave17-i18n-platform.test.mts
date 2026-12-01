@@ -234,7 +234,7 @@ test("PKG-3 Wave 17 (TASK-190): Full-site i18n platform, preferences, /zh SSR & 
     assert(inspector && reviewer);
   });
 
-  await suite.test("I03: /zh public SSR routing, private /zh/* rejection, canonical + hreflang SEO, sitemap & safe OAuth return", () => {
+  await suite.test("I03: /zh public SSR routing, private /zh/* rejection, canonical + hreflang SEO, sitemap & safe OAuth return", async () => {
     assert.deepEqual(resolvePortalRoute("/zh"), { area: "public", view: "public-home" });
     assert.deepEqual(resolvePortalRoute("/zh/catalog"), { area: "public", view: "catalog" });
     assert.deepEqual(resolvePortalRoute("/zh/services/compare"), { area: "public", view: "catalog" });
@@ -258,7 +258,7 @@ test("PKG-3 Wave 17 (TASK-190): Full-site i18n platform, preferences, /zh SSR & 
     const adminMeta = metadataForPath("/admin", false, resolvePortalRoute("/admin"));
     assert.deepEqual(adminMeta.robots, { index: false, follow: false });
 
-    const sm = sitemap();
+    const sm = await sitemap();
     assert.equal(sm.length, PUBLIC_ROUTE_SEO_KEYS.length * 2);
     assert(sm.some((e) => e.url.endsWith("/zh/pricing") && e.alternates?.languages?.["en-US"]?.endsWith("/pricing")));
     for (const priv of ["/admin", "/orders", "/wh", "/login", "/staff/login"]) {

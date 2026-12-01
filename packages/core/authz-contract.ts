@@ -169,6 +169,7 @@ export const ACTION_CATALOG = {
   },
 
   "customers.b2b_profile_manage": { domain: "orders", roles: ["super_admin", "support"] },
+  "customers.restriction_manage": { domain: "orders", roles: ["super_admin", "support"], requiresMfa: true },
   "customers.receiving_code_rotate": { domain: "orders", roles: ["super_admin", "warehouse_admin"], requiresMfa: true },
   "customers.receiving_code_resolve": { domain: "orders", roles: ["super_admin", "warehouse_admin", "receiver", "support"] },
 

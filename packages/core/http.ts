@@ -3302,7 +3302,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const adminCustRestrictMatch=path.match(/^\/staff\/admin\/customers\/([a-f0-9-]{36})\/restriction$/i);
   if(method==="PATCH" && adminCustRestrictMatch) {
-    return extraWrite(req,path,actor,staffCustomerRestrictionSchema,(db,a,b)=>updateAdminCustomerRestriction(db,a,idSchema.parse(adminCustRestrictMatch[1]),b));
+    return extraWrite(req,path,actor,staffCustomerRestrictionSchema,(db,a,b)=>updateAdminCustomerRestriction(db,a,idSchema.parse(adminCustRestrictMatch[1]),b,staffSessionHash));
   }
   const adminCustRotateMatch=path.match(/^\/staff\/admin\/customers\/([a-f0-9-]{36})\/receiving-code\/rotate$/i);
   if(method==="POST" && adminCustRotateMatch) {

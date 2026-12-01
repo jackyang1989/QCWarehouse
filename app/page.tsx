@@ -160,6 +160,13 @@ const PROCESS_STAGES = [
 export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLocale } = {}) {
   const isZh = locale === "zh-CN";
   const hrefFor = (base: string) => localizePublicPath(base, locale);
+  const ctaHref = (target: string | null | undefined, fallback: string) => {
+    const raw = (target ?? "").trim() || fallback;
+    if (/^\/(orders|account|parcels|items|reports|actions|billing|notifications|support|login|signup|onboarding|staff|wh|admin)(\/|$)/.test(raw)) {
+      return raw;
+    }
+    return hrefFor(raw);
+  };
   const actor = await actorForSession((await cookies()).get("session")?.value);
   const accountHref = actor?.kind === "customer" ? "/account" : undefined;
   const offers = (await transaction(catalog).catch(() => [])) as LiveOffer[];
@@ -338,12 +345,12 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
                   : "Know what arrived, what was checked, and what to do next — before paying for international shipping. We inspect supplier samples, check small-batch orders item by item, and document quality issues with measurements and photos so you can decide which items to return, store, or forward.")}
             </p>
             <div className="pub-hero-actions">
-              <Link className="button primary" href={cmsHero?.cta_href ? hrefFor(cmsHero.cta_href) : "/orders/new"}>
+              <Link className="button primary" href={ctaHref(cmsHero?.cta_href, "/orders/new")}>
                 {cmsHero?.cta_label || (isZh ? "立即创建质检单 →" : "Start an Inspection →")}
               </Link>
               <Link
                 className="button pub-btn-ghost"
-                href={hrefFor(cmsHero?.secondary_cta_href || "/report-guide")}
+                href={ctaHref(cmsHero?.secondary_cta_href, "/report-guide")}
               >
                 {cmsHero?.secondary_cta_label || (isZh ? "查看样板报告" : "View Sample Report")}
               </Link>

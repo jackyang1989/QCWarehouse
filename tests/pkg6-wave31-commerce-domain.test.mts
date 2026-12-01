@@ -147,13 +147,33 @@ before(async () => {
   const admin = new Client();
   await admin.loginWithMfa(adminEmail, true);
   await admin.fetch("/staff/admin/knowledge/seed-init", {}, "POST", 200);
+  await admin.fetch("/staff/admin/pricing/seed-init", {}, "POST", 200);
+
+  const reviewer = new Client();
+  await reviewer.loginWithMfa("reviewer@qcw.test", true);
+  const { body: ptList } = await admin.fetch("/staff/admin/knowledge/entities/product_type");
+  const unpubPts = ptList.items
+    .filter((p: { category_slug: string; status: string }) => p.category_slug === "apparel" && p.status !== "published")
+    .map((p: { id: string }) => p.id);
+  if (unpubPts.length > 0) {
+    await reviewer.fetch("/staff/admin/knowledge/entities/product_type/batch-publish", {
+      ids: unpubPts,
+      public_sellable: true,
+      note: "Publish apparel catalog for Wave 31 commerce domain tests",
+    }, "POST", 200);
+  }
+  const { body: booksRes } = await admin.fetch("/staff/admin/pricing/books");
+  const book = booksRes.books.find((b: { code: string }) => b.code === "apparel_modular_usd");
+  assert(book, "Expected seeded apparel_modular_usd pricing book.");
+  await admin.fetch(`/staff/admin/pricing/books/${book.id}/submit`, { note: "wave31 seed" }, "POST", 200);
+  await reviewer.fetch(`/staff/admin/pricing/books/${book.id}/publish`, { note: "Approve v1 sandbox pricing" }, "POST", 200);
 
   const catRow = (
     await pool.query<{ id: string }>(
-      `SELECT id FROM catalog_product_types ORDER BY created_at ASC LIMIT 1`,
+      `SELECT id FROM catalog_product_types WHERE code = 't_shirt' LIMIT 1`,
     )
   ).rows[0];
-  assert(catRow, "Expected at least one standard catalog_product_types row.");
+  assert(catRow, "Expected t_shirt catalog_product_types row.");
   catalogProductTypeId = catRow.id;
 
   const existingEntity = (
@@ -258,7 +278,24 @@ test("TASK-204 (1/3): Lightweight cart without mandatory product profile, per-mo
     422,
   );
 
+  // Reject mismatched client module coverage arithmetic (subtotal_cents !== coverage_qty * unit_cents)
+  await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: catalogProductTypeId,
+      expected_inbound_qty: 20,
+      purchased_base_inspection_qty: 20,
+      module_coverages: [
+        { module_code: "M02", coverage_qty: 10, overlap_mode: "allow_overlap", unit_cents: 1200, subtotal_cents: 1 },
+      ],
+    },
+    "POST",
+    422,
+  );
+
   // Add valid full-batch partial-inspection group (50 inbound, 20 base inspected, 10 M02, 5 M04 dedicated)
+  // Server derives authoritative pricing: 20*500 + 10*1200 + 5*700 = 25500 cents ($255.00)
   const groupRes = await clientA.fetch(
     `/me/commerce/carts/${cartId}/service-groups`,
     {
@@ -271,8 +308,8 @@ test("TASK-204 (1/3): Lightweight cart without mandatory product profile, per-mo
       sampling_strategy: "per_sku",
       sampling_plan: { denominator: "per_sku", rounding: "ceil", overlap_policy: "allow_overlap" },
       module_coverages: [
-        { module_code: "M02", coverage_qty: 10, overlap_mode: "allow_overlap", unit_cents: 250, subtotal_cents: 2500 },
-        { module_code: "M04", coverage_qty: 5, overlap_mode: "dedicated_sample", unit_cents: 400, subtotal_cents: 2000 },
+        { module_code: "M02", coverage_qty: 10, overlap_mode: "allow_overlap", unit_cents: 1200, subtotal_cents: 12000 },
+        { module_code: "M04", coverage_qty: 5, overlap_mode: "dedicated_sample", unit_cents: 700, subtotal_cents: 3500 },
       ],
     },
     "POST",
@@ -282,22 +319,68 @@ test("TASK-204 (1/3): Lightweight cart without mandatory product profile, per-mo
   assert.equal(groupRes.body.service_group.purchased_base_inspection_qty, 20);
   assert.equal(groupRes.body.service_group.is_full_batch_inbound, true);
   assert.equal(groupRes.body.service_group.module_coverages.length, 2);
+  assert.equal(groupRes.body.service_group.quoted_total_cents, 25500);
 
-  // Freeze quote-to-receivable link
+  // Reject client-tampered amount_cents on freeze-receivable-link (P0 anti-tampering)
+  await clientA.fetch(
+    `/me/commerce/carts/${cartId}/freeze-receivable-link`,
+    {
+      service_group_id: groupRes.body.service_group.id,
+      legal_entity_id: legalEntityId,
+      merchant_instance_id: merchantInstanceId,
+      amount_cents: 0,
+      storage_policy_snapshot: { free_days: 15 },
+    },
+    "POST",
+    409,
+  );
+
+  // Reject quote-substitution attack: a smaller $5 (1-item) quote cannot undercut a $255 group or attach to a 20-item group
+  const smallQuoteA = await clientA.fetch(
+    "/pricing/quote",
+    { service_type: "inspection", product_type_code: "t_shirt", base_qty: 1, quote_kind: "formal" },
+    "POST",
+    201,
+  );
+  await clientA.fetch(
+    `/me/commerce/carts/${cartId}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: catalogProductTypeId,
+      pricing_quote_id: smallQuoteA.body.quote_id,
+      expected_inbound_qty: 20,
+      purchased_base_inspection_qty: 20,
+    },
+    "POST",
+    409,
+  );
+  await clientA.fetch(
+    `/me/commerce/carts/${cartId}/freeze-receivable-link`,
+    {
+      service_group_id: groupRes.body.service_group.id,
+      pricing_quote_id: smallQuoteA.body.quote_id,
+      legal_entity_id: legalEntityId,
+      merchant_instance_id: merchantInstanceId,
+      storage_policy_snapshot: { free_days: 15 },
+    },
+    "POST",
+    409,
+  );
+
+  // Freeze quote-to-receivable link using authoritative server calculation
   const freezeRes = await clientA.fetch(
     `/me/commerce/carts/${cartId}/freeze-receivable-link`,
     {
       service_group_id: groupRes.body.service_group.id,
       legal_entity_id: legalEntityId,
       merchant_instance_id: merchantInstanceId,
-      amount_cents: 12500,
       storage_policy_snapshot: { free_days: 15 },
     },
     "POST",
     201,
   );
   const linkId = freezeRes.body.link.id;
-  assert.equal(freezeRes.body.link.amount_cents, 12500);
+  assert.equal(freezeRes.body.link.amount_cents, 25500);
   assert.deepEqual(freezeRes.body.link.report_locale_set, ["en-US"]);
 
   // Updating B2B profile & default report locale later MUST NOT alter frozen historical link
@@ -325,9 +408,13 @@ test("TASK-204 (1/3): Lightweight cart without mandatory product profile, per-mo
   assert.deepEqual(reloadedCart.body.receivable_links[0].report_locale_set, ["en-US"]);
   assert.equal(reloadedCart.body.receivable_links[0].frozen_snapshot.customer_b2b_snapshot, null);
 
-  // DB immutability trigger MUST reject modifying frozen amount/snapshot or deleting link
+  // DB immutability trigger MUST reject modifying frozen fields (including service_group_id/created_by/created_at) or deleting link
   await assert.rejects(
     () => pool.query(`UPDATE commerce_quote_receivable_links SET amount_cents = 999 WHERE id = $1`, [linkId]),
+    /cannot be modified/i,
+  );
+  await assert.rejects(
+    () => pool.query(`UPDATE commerce_quote_receivable_links SET service_group_id = NULL WHERE id = $1`, [linkId]),
     /cannot be modified/i,
   );
   await assert.rejects(
@@ -361,6 +448,16 @@ test("TASK-204 (2/3): Customer product history precipitation, explicit split & s
     200,
   );
   assert.equal(updatedHist.body.item.favorite, true);
+  assert.equal(updatedHist.body.item.notes, "Verified neckline stitching");
+
+  // Explicitly clearing nullable fields with null MUST persist null (P2 fix)
+  const clearedHist = await clientA.fetch(
+    `/me/product-history/${histIdA}`,
+    { notes: null },
+    "PATCH",
+    200,
+  );
+  assert.equal(clearedHist.body.item.notes, null);
 
   // Explicit split proves non-auto-merge separation
   const splitRes = await clientA.fetch(
@@ -392,6 +489,34 @@ test("TASK-204 (2/3): Customer product history precipitation, explicit split & s
       service_type: "inspection",
       catalog_product_type_id: catalogProductTypeId,
       history_product_id: histIdA,
+      expected_inbound_qty: 3,
+      purchased_base_inspection_qty: 3,
+    },
+    "POST",
+    403,
+  );
+
+  // Cross-tenant IDOR: Customer B cannot attach Customer A's pricing_quote
+  const clientAQuoteClient = new Client();
+  await clientAQuoteClient.loginWithMfa(customerA.email);
+  const quoteARes = await clientAQuoteClient.fetch(
+    "/pricing/quote",
+    {
+      service_type: "inspection",
+      product_type_code: "t_shirt",
+      base_qty: 3,
+      quote_kind: "formal",
+    },
+    "POST",
+    201,
+  );
+  const quoteIdA = quoteARes.body.quote_id;
+  await clientB.fetch(
+    `/me/commerce/carts/${cartB.body.cart.id}/service-groups`,
+    {
+      service_type: "inspection",
+      catalog_product_type_id: catalogProductTypeId,
+      pricing_quote_id: quoteIdA,
       expected_inbound_qty: 3,
       purchased_base_inspection_qty: 3,
     },
@@ -504,4 +629,42 @@ test("TASK-204 (3/3): Protected receiving code rotation (MFA enforced), in-trans
     () => pool.query(`DELETE FROM customer_profile_audit_snapshots WHERE id = $1`, [snapId]),
     /append-only and immutable/i,
   );
+
+  // Expired in_transit_grace_until MUST return accepts_in_transit_parcel: false (P2 fix)
+  await pool.query(
+    `UPDATE customer_receiving_code_history SET in_transit_grace_until = now() - interval '1 hour' WHERE receiving_code = $1`,
+    [customerA.receivingCode],
+  );
+  const expiredCodeRes = await admin.fetch(
+    `/staff/admin/receiving-codes/resolve?code=${encodeURIComponent(customerA.receivingCode)}`,
+    undefined,
+    "GET",
+    200,
+  );
+  assert.equal(expiredCodeRes.body.accepts_in_transit_parcel, false);
+
+  // Restriction requires fresh MFA (403 on stale MFA) & enforces ACCOUNT_SERVICE_RESTRICTED on customer writes (P1 fix)
+  await staleAdmin.fetch(
+    `/staff/admin/customers/${customerB.orgId}/restriction`,
+    { service_restriction_status: "restricted", reason: "Stale MFA check" },
+    "PATCH",
+    403,
+  );
+  await admin.fetch(
+    `/staff/admin/customers/${customerB.orgId}/restriction`,
+    { service_restriction_status: "restricted", reason: "Chargeback hold verification" },
+    "PATCH",
+    200,
+  );
+  const restrictedB = new Client();
+  await restrictedB.loginWithMfa(customerB.email);
+  await restrictedB.fetch("/me/commerce/carts", {}, "POST", 403);
+  await restrictedB.fetch("/me/b2b-profile", { business_name: "Blocked Edit" }, "PUT", 403);
+  await admin.fetch(
+    `/staff/admin/customers/${customerB.orgId}/restriction`,
+    { service_restriction_status: "active", reason: "Restriction lifted" },
+    "PATCH",
+    200,
+  );
+  await restrictedB.fetch("/me/commerce/carts", {}, "POST", 201);
 });

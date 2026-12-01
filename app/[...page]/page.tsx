@@ -111,7 +111,12 @@ export default async function Page({params,searchParams}:{params:Promise<{page:s
 
   const isMarketing=route.area==="public"&&PUBLIC_MARKETING_VIEWS.has(route.view);
   const canonicalBasePath=isMarketing?resolveLocalizedPublicPath(path).canonicalBasePath:"/";
-  const jsonLd=isMarketing?buildPageJsonLd(canonicalBasePath,initialLocale):null;
+  const cmsSeo=isMarketing
+    ? await transaction((db) => getPublicCmsPage(db, canonicalBasePath, initialLocale)).catch(() => null)
+    : null;
+  const jsonLd=isMarketing
+    ? buildPageJsonLd(canonicalBasePath, initialLocale, cmsSeo ? { title: cmsSeo.page.seo.title, description: cmsSeo.page.seo.description } : null)
+    : null;
 
   return <>
     {jsonLd && <script type="application/ld+json" dangerouslySetInnerHTML={{__html:JSON.stringify(jsonLd)}}/>}

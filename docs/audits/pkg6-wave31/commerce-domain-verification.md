@@ -68,3 +68,19 @@
 ### 3.2 红线守恒与宿主机待补跑项（透明披露）
 - 历史迁移 `001`–`037`、`docs/contracts/*`、冻结 01–116 指令与 67 项 `L04` 正式门禁零改动（保持 `PRODUCTION_NOT_READY`）。
 - 因沙箱 `/usr/bin/python3` 无宿主机 `PyYAML`/`PaddleOCR` 依赖且云端复审无法挂载本机文件夹，推送远端或最终签收前需在宿主机补跑：`python3 docs/contracts/check.py`、`python3 tests/contract-check.test.py`、完整 `npm run test:integration`（含 13 个 PaddleOCR 子测）与本地独立只读 Reviewer 终审。
+
+---
+
+## 4. 宿主机独立审计整改（`039_commerce_domain_hardening.sql`）与终审 PASS
+
+宿主机独立只读审计（`0fca65b5` 初审 `FAIL` 与 `f00e04b5` 复审 `FAIL`）检出 Wave 31 原实现中的 1 项 P0（客户端金额与低价同组织 `pricing_quote_id`/`charge_item_id` 替换绕过）、2 项 P1（跨租户外键 IDOR 与客户限制状态缺 MFA 及未阻断客户侧写）与 3 项 P2，现已全部完成闭环整改与独立终审签发 **`VERDICT: PASS`**：
+
+1. **Pre-`039` 隔离备份恢复演练**：基线 `001`–`038` 在 `qcw_t204h_pre`/`qcw_t204h_restore` 全部通过（`38` 迁移、`immutable_triggers_verified=5`、`dump_bytes=1023216`、`dump_sha256=b35555f1811617015ce2e054610c33320af3fe1674dee894f98b227a9aa59949`、`manifest_sha256=e785299d68876930ee28001e19fb9ca6487cf03aaf739b44f83c1d843354066b`、`rpo_seconds=0`、`rto_ms=851`、`corrupt_backup_rejected=true`）。
+2. **只加迁移 `packages/db/migrations/039_commerce_domain_hardening.sql` 与空库验收**：为 `reference_samples` / `charge_items` / `pricing_quotes` 与 `warehouse_items` 增补复合 `(id, org_id)` 唯一及跨租户外键约束、`chk_commerce_module_coverage_math` 行金额守恒约束，并强化 `enforce_commerce_quote_receivable_link_immutability` 冻结 `service_group_id`/`created_by`/`created_at` 与非空 `pricing_quote_id`/`charge_item_id`/`order_id`；临时空库 `qcw_t204h_empty` 顺序跑通 `001`–`039` + `verify.sql`。
+3. **领域与权限加固（`commerce-domain.ts` / `http.ts` / `authz-contract.ts`）**：
+   - **P0 防篡改与防替换**：`addCartServiceGroup` 强制经由 `pricing-engine.ts` `calculateUnifiedQuote` 或经完整作用域/状态/`manual_quote_required=false` 校验的同组织 `pricing_quotes` 服务端计价；`freezeCommerceQuoteReceivableLink` 强制先汇总目标组权威总额并验证 `pricing_quote_id`/`charge_item_id`（未支付、同订单、总额完全一致）及 `amount_cents`，拒收 `0` 元与低价报价替换（`409 AMOUNT_MISMATCH` / `QUOTE_SCOPE_MISMATCH`）。
+   - **P1 租户隔离与限制守卫**：全量校验 `source_manual_quote_id`/`source_estimate_draft_id`/`selected_legal_entity_id+merchant`/`source_order_id`/`source_warehouse_item_id`/`reference_sample_id`/`pricing_quote_id`/`charge_item_id`/`order_id`/`service_group_id` 同租户/同车归属；`PATCH /staff/admin/customers/:orgId/restriction` 接入 `staffSessionHash` 与 15 分钟 MFA，并在客户 7 个写入口强制校验 `assertOrgCommerceActive`（`403 ACCOUNT_SERVICE_RESTRICTED`）。
+   - **P2 精度修复**：`updateCustomerProductHistory` 支持显式传入 `null` 清空可空列；`resolveReceivingCodeAttribution` 严格判断 `in_transit_grace_until > now()`；`rotateCustomerReceivingCode` 显式传递 `15` 分钟 MFA 窗口。
+4. **宿主机全量门禁与独立终审**：
+   - `npm run check`（0 错）、`npm run check:i18n`（104 键 / 16 SEO 对）、`python3 docs/contracts/check.py`（264 任务 / 121 PAGE / 67 门禁）、`python3 tests/contract-check.test.py`（16/16）、完整 `npm run test:integration`（**233/233 PASS，0 fail / 0 skip**，含扩充后的 `pkg6-wave31-commerce-domain.test.mts` 与全部 13 项 PaddleOCR 子测）及 `QCW_DEMO=0 npx next build`（Next.js 16.4.5）全部通过。
+   - 宿主机独立只读 Reviewer 终审 `9dd2f8c9-4679-4358-b37f-19e59e6e6cea` 签发 **`VERDICT: PASS`**（0 P0 / 0 P1 / 0 P2）。
