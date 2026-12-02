@@ -4,10 +4,11 @@ import { currentTerms, requireCustomerActive } from "./auth";
 import { audit, code, event, guard, lock, one, organization, revision, role, unresolvedQuotePayment, uuid, type Actor } from "./common";
 import { validCarrier, waybill } from "./intake";
 import { assertItemNotFrozen, assertItemsOutsideQuarantine, assertZonePurpose, requireSpace } from "./storage";
+import { recordAddressUsage, resolveAddressForDispatch } from "./address-book";
 import { newQuoteValidity } from "./quote-policy";
 
-type Destination={recipient:string;phone:string;address:string;member_code?:string};
-type InstructionInput={action:string;item_id?:string;destination?:Destination;return_info?:Record<string,unknown>;terms_version_id:string;condition_note?:string;days?:number};
+type Destination={recipient:string;phone:string;address:string;member_code?:string;address_book_id?:string|null;address_snapshot_id?:string|null};
+type InstructionInput={action:string;item_id?:string;destination?:Destination;address_book_id?:string;address_snapshot_id?:string;return_info?:Record<string,unknown>;terms_version_id:string;condition_note?:string;days?:number};
 export async function instruct(db:DB,actor:Actor,itemId:string,input:InstructionInput,orderId?:string) {
   await requireCustomerActive(db,actor);
   const org=organization(actor);
@@ -73,15 +74,28 @@ export async function instruct(db:DB,actor:Actor,itemId:string,input:Instruction
     await audit(db,actor,"reserve_reference","reference_samples",ref.id,{version:nextRev.n,state:"pending_safe_storage",seal_code:sealCode});
     return out;
   }
+  let resolvedBookId:string|null=null;
+  let resolvedSnapshotId:string|null=null;
+  let storedDestination:Record<string,unknown>|null=input.destination??null;
   if(["to_forwarder","to_domestic_address","return_to_seller"].includes(input.action)) {
     guard(!(await db.query("select 1 from reference_samples where item_id=$1 and state='active' and expires_at>now()",[itemId])).rowCount,
       "REFERENCE_RELEASE_REQUIRED","Release the active reference sample authorization before shipping this item.");
-    guard(
-      Boolean(input.destination?.recipient?.trim() && input.destination?.phone?.trim() && input.destination?.address?.trim()),
-      "DESTINATION_INCOMPLETE","Provide the recipient, phone number, and full shipping address.",422
-    );
-    if(input.action==="to_forwarder") {
-      guard(Boolean(input.destination?.member_code?.trim()),"DESTINATION_INCOMPLETE","Provide your freight forwarder warehouse member/inbound code.",422);
+    if(input.address_book_id || input.address_snapshot_id) {
+      const resolved=await resolveAddressForDispatch(db,org,input.action,{
+        address_book_id:input.address_book_id,
+        address_snapshot_id:input.address_snapshot_id,
+      });
+      resolvedBookId=resolved.address_book_id;
+      resolvedSnapshotId=resolved.address_snapshot_id;
+      storedDestination=resolved.destination;
+    } else {
+      guard(
+        Boolean(input.destination?.recipient?.trim() && input.destination?.phone?.trim() && input.destination?.address?.trim()),
+        "DESTINATION_INCOMPLETE","Provide the recipient, phone number, and full shipping address.",422
+      );
+      if(input.action==="to_forwarder") {
+        guard(Boolean(input.destination?.member_code?.trim()),"DESTINATION_INCOMPLETE","Provide your freight forwarder warehouse member/inbound code.",422);
+      }
     }
   }
    let storedReturnInfo:Record<string,unknown>|null=input.return_info??null;
@@ -102,9 +116,20 @@ export async function instruct(db:DB,actor:Actor,itemId:string,input:Instruction
     guard(Number.isInteger(days) && days>=1 && days<=365,"INVALID_STORAGE_DAYS","Choose a valid storage extension period.",422);
     storedReturnInfo={...(input.return_info??{}),days};
   }
-  const out=await one(db,`insert into disposition_requests(org_id,item_id,action,destination,return_info,authorization_snapshot,state,created_by)
-    values($1,$2,$3,$4,$5,jsonb_build_object('terms_version_id',$6::uuid,'authorized_at',now()),'requested',$7)
-    returning id,item_id,state,revision`,[org,itemId,input.action,input.destination??null,storedReturnInfo,input.terms_version_id,actor.id]);
+  const out=await one(db,`insert into disposition_requests(org_id,item_id,action,destination,address_book_id,address_snapshot_id,return_info,authorization_snapshot,state,created_by)
+    values($1,$2,$3,$4,$5,$6,$7,jsonb_build_object('terms_version_id',$8::uuid,'authorized_at',now()),'requested',$9)
+    returning id,item_id,state,revision`,[org,itemId,input.action,storedDestination,resolvedBookId,resolvedSnapshotId,storedReturnInfo,input.terms_version_id,actor.id]);
+  if(resolvedSnapshotId) {
+    await recordAddressUsage(db,{
+      orgId:org,
+      addressBookId:resolvedBookId,
+      addressSnapshotId:resolvedSnapshotId,
+      entityType:"disposition",
+      entityId:String(out.id),
+      actorId:actor.id,
+      note:input.action,
+    });
+  }
   await audit(db,actor,"authorize_disposition","disposition_requests",out.id);
   return out;
 }
@@ -259,8 +284,22 @@ export async function planBatch(db:DB,actor:Actor,ids:string[]) {
       }
     }
   }
-  const b=await one<{id:string;revision:number}>(db,`insert into dispatch_batches(org_id,destination_snapshot,action,revision,state) values($1,$2,$3,1,'draft') returning id,revision`,[org,first.destination,first.action]);
+  const batchAddressSnapshotId=first.address_snapshot_id && rows.every(r=>r.address_snapshot_id===first.address_snapshot_id)
+    ? String(first.address_snapshot_id)
+    : null;
+  const b=await one<{id:string;revision:number}>(db,`insert into dispatch_batches(org_id,destination_snapshot,address_snapshot_id,action,revision,state) values($1,$2,$3,$4,1,'draft') returning id,revision`,[org,first.destination,batchAddressSnapshotId,first.action]);
   for(const r of rows) await db.query("insert into dispatch_batch_items(batch_id,item_id,disposition_id,org_id) values($1,$2,$3,$4)",[b.id,r.item_id,r.id,org]);
+  if(batchAddressSnapshotId) {
+    await recordAddressUsage(db,{
+      orgId:org,
+      addressBookId:first.address_book_id?String(first.address_book_id):null,
+      addressSnapshotId:batchAddressSnapshotId,
+      entityType:"dispatch_batch",
+      entityId:b.id,
+      actorId:actor.id,
+      note:"plan_dispatch",
+    });
+  }
   await audit(db,actor,"plan_dispatch","dispatch_batches",b.id,{action:first.action,item_count:rows.length});
   return {batch_id:b.id,revision:b.revision};
 }
@@ -457,7 +496,7 @@ export async function storageQuote(db:DB,actor:Actor,id:string,input?:{days?:num
 
 export async function readDispatchBatch(db:DB,actor:Actor,id:string) {
   const org=organization(actor);
-  const batch=await one(db,"select id,action,state,revision,destination_snapshot from dispatch_batches where id=$1 and org_id=$2",[id,org]);
+  const batch=await one(db,"select id,action,state,revision,destination_snapshot,address_snapshot_id from dispatch_batches where id=$1 and org_id=$2",[id,org]);
   const items=(await db.query(
     `select bi.item_id,bi.disposition_id,bi.released_at,w.code,w.custody_state,o.id order_id,o.public_no order_no,
             exists(select 1 from shipment_items si join shipments s on s.id=si.shipment_id where si.batch_id=bi.batch_id and si.item_id=bi.item_id and s.shipped_at is not null) shipped
@@ -485,7 +524,7 @@ export async function amendDispatchBatch(
   db:DB,
   actor:Actor,
   id:string,
-  input:{revision:number;destination?:Destination;remove_item_ids?:string[];reason:string}
+  input:{revision:number;destination?:Destination;address_book_id?:string;address_snapshot_id?:string;remove_item_ids?:string[];reason:string}
 ) {
   await requireCustomerActive(db,actor);
   const org=organization(actor);
@@ -506,20 +545,34 @@ export async function amendDispatchBatch(
   )).rows;
 
   const removeSet=new Set(input.remove_item_ids??[]);
-  guard(removeSet.size>0||input.destination,"AMENDMENT_UNCHANGED","Select items to remove or provide a new destination.",422);
+  const hasAddressUpdate=Boolean(input.destination||input.address_book_id||input.address_snapshot_id);
+  guard(removeSet.size>0||hasAddressUpdate,"AMENDMENT_UNCHANGED","Select items to remove or provide a new destination.",422);
   for(const remId of removeSet) {
     const m=members.find(x=>x.item_id===remId);
     guard(m,"PACK_MISMATCH","Select items that are currently active in this batch.");
     guard(!m.shipped,"SHIPMENT_ALREADY_HANDED_OVER","Items already handed over to a carrier cannot be removed or modified.");
   }
-  if(input.destination) {
+  let nextDestination:Record<string,unknown>|null=input.destination??null;
+  let nextBookId:string|null=null;
+  let nextSnapshotId:string|null=null;
+  if(hasAddressUpdate) {
     guard(!members.some(m=>m.shipped),"SHIPMENT_ALREADY_HANDED_OVER","Cannot change the batch destination after a parcel has been handed over; remove or re-batch unshipped items instead.");
-    guard(
-      Boolean(input.destination.recipient?.trim() && input.destination.phone?.trim() && input.destination.address?.trim()),
-      "DESTINATION_INCOMPLETE","Provide the recipient, phone number, and full shipping address.",422
-    );
-    if(b.action==="to_forwarder") {
-      guard(Boolean(input.destination.member_code?.trim()),"DESTINATION_INCOMPLETE","Provide your freight forwarder warehouse member code.",422);
+    if(input.address_book_id || input.address_snapshot_id) {
+      const resolved=await resolveAddressForDispatch(db,org,b.action,{
+        address_book_id:input.address_book_id,
+        address_snapshot_id:input.address_snapshot_id,
+      });
+      nextDestination=resolved.destination;
+      nextBookId=resolved.address_book_id;
+      nextSnapshotId=resolved.address_snapshot_id;
+    } else if(input.destination) {
+      guard(
+        Boolean(input.destination.recipient?.trim() && input.destination.phone?.trim() && input.destination.address?.trim()),
+        "DESTINATION_INCOMPLETE","Provide the recipient, phone number, and full shipping address.",422
+      );
+      if(b.action==="to_forwarder") {
+        guard(Boolean(input.destination.member_code?.trim()),"DESTINATION_INCOMPLETE","Provide your freight forwarder warehouse member code.",422);
+      }
     }
   }
 
@@ -538,10 +591,18 @@ export async function amendDispatchBatch(
   for(const remId of removeSet) {
     await db.query("update dispatch_batch_items set released_at=now() where batch_id=$1 and item_id=$2 and released_at is null",[id,remId]);
   }
-  if(input.destination) {
+  if(nextDestination) {
     const activeDispIds=members.filter(m=>!removeSet.has(m.item_id)).map(m=>m.disposition_id);
     if(activeDispIds.length>0) {
-      await db.query("update disposition_requests set destination=$2,revision=revision+1 where id=any($1::uuid[])",[activeDispIds,input.destination]);
+      await db.query(
+        `update disposition_requests
+         set destination=$2,
+             address_book_id=$3,
+             address_snapshot_id=$4,
+             revision=revision+1
+         where id=any($1::uuid[])`,
+        [activeDispIds,nextDestination,nextBookId,nextSnapshotId],
+      );
     }
   }
 
@@ -575,7 +636,7 @@ export async function amendDispatchBatch(
           charge_item_id:paidCharge.id,
           payment_id:paidCharge.applied_payment_id,
           removed_item_ids:[...removeSet],
-          destination_changed:Boolean(input.destination),
+          destination_changed:Boolean(nextDestination),
           reason:input.reason.trim(),
         },
       ]
@@ -587,13 +648,30 @@ export async function amendDispatchBatch(
   const nextState=remainingUnshipped.length===0?(anyShipped?"completed":"cancelled"):(b.state==="draft"?"draft":"confirmed");
   const nextRev=b.revision+1;
   await db.query(
-    "update dispatch_batches set destination_snapshot=coalesce($2,destination_snapshot),state=$3,revision=$4 where id=$1",
-    [id,input.destination??null,nextState,nextRev]
+    `update dispatch_batches
+     set destination_snapshot=coalesce($2,destination_snapshot),
+         address_snapshot_id=case when $2::jsonb is not null then $3 else address_snapshot_id end,
+         state=$4,
+         revision=$5
+     where id=$1`,
+    [id,nextDestination,nextSnapshotId,nextState,nextRev]
   );
+  if(nextSnapshotId) {
+    await recordAddressUsage(db,{
+      orgId:org,
+      addressBookId:nextBookId,
+      addressSnapshotId:nextSnapshotId,
+      entityType:"dispatch_batch",
+      entityId:id,
+      actorId:actor.id,
+      note:"amend_dispatch_batch",
+    });
+  }
   await audit(db,actor,"amend_dispatch_batch","dispatch_batches",id,{
     removed_item_ids:[...removeSet],
     unpacked_evidence:unpackedEvidence,
-    destination_changed:Boolean(input.destination),
+    destination_changed:Boolean(nextDestination),
+    address_snapshot_changed:Boolean(nextSnapshotId),
     next_state:nextState,
     refund_ticket_no:refundTicketNo,
   });

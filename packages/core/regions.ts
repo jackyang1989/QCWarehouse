@@ -422,10 +422,12 @@ export async function parseChineseAddress(db: Pick<DB, "query">, input: z.infer<
   const isHkMoTw = /(?:香港|澳門|澳门|台灣|台湾|Hong Kong|Macau|Taiwan)/i.test(compact);
   const isLikelyInternational = !/[\u4e00-\u9fff]/.test(compact) && /(?:USA|United States|UK|United Kingdom|Street|Ave|Road|Australia|Canada)/i.test(compact);
 
-  // Extract candidate tokens stripped of phone label to match regions from active version
+  // Normalize whitespace & extract explicit labels when present without dropping member codes
+  const explicitRecipientMatch = compact.match(/(?:收件人|收货人|联系人|姓名)[:：\s]*([^\s,，;；\d]{1,30}(?:\([^)]*\)|（[^）]*）|#?[A-Za-z0-9_-]+)?)/);
   const withoutPhones = compact
-    .replace(/(?:收件人|收货人|联系人|姓名|电话|手机|联系方式|地址|所在地区|详细地址)[:：]/g, " ")
+    .replace(/(?:收件人|收货人|联系人|姓名|电话|手机|联系方式|地址|所在地区|详细地址|邮编|邮政编码)[:：]/g, " ")
     .replace(contactPhoneRaw || "__NO_MATCH__", " ")
+    .replace(explicitPostalMatch?.[0] ?? "__NO_MATCH__", " ")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -536,30 +538,42 @@ export async function parseChineseAddress(db: Pick<DB, "query">, input: z.infer<
     needsConfirmation = true;
   }
 
-  // Infer recipient name from non-region token(s) next to phone without stripping embedded forwarder IDs
+  // Infer recipient name from labeled hint or non-region token(s) without stripping embedded forwarder IDs
+  const regionTextSet = new Set(selectedChain.flatMap((n) => [n.name_zh, n.short_name_zh]));
+  const isLikelyAddressToken = (t: string) =>
+    regionTextSet.has(t) ||
+    selectedChain.some((n) => n.name_zh && t.includes(n.name_zh) && t.length > n.name_zh.length) ||
+    /(?:省|市|区|县|自治州|街道|大道|路|巷|弄|号|栋|单元|室|村|仓库)$/.test(t) ||
+    /(?:省|市|区|县|街道|大道).*(?:号|栋|室|园|路)/.test(t);
   const tokens = withoutPhones.split(" ").filter(Boolean);
   let recipientName = "";
   let detailTokens: string[] = [];
-  if (tokens.length >= 2) {
-    // Usually first token before region/detail or token immediately adjacent to phone when short/name-like
-    const regionTextSet = new Set(selectedChain.flatMap((n) => [n.name_zh, n.short_name_zh]));
-    const firstNonRegion = tokens.find((t) => !regionTextSet.has(t) && t.length <= 28);
-    if (firstNonRegion && !/(?:省|市|区|县|路|街|道|号|栋|室|园|仓)$/.test(firstNonRegion)) {
+  if (explicitRecipientMatch?.[1]) {
+    const labeled = explicitRecipientMatch[1].trim();
+    if (labeled && !isLikelyAddressToken(labeled)) {
+      recipientName = labeled;
+    }
+  }
+  if (!recipientName && tokens.length >= 2) {
+    // Prefer a short non-address token at start or end without confusing address fragments with recipient name
+    const firstNonRegion = tokens.find((t) => t.length <= 28 && !isLikelyAddressToken(t));
+    if (firstNonRegion) {
       recipientName = firstNonRegion;
       detailTokens = tokens.filter((t) => t !== firstNonRegion);
     } else {
       detailTokens = tokens;
     }
   } else {
-    detailTokens = tokens;
+    detailTokens = recipientName ? tokens.filter((t) => t !== recipientName) : tokens;
   }
 
-  // If recipient is at the end (e.g., "... 88号 张伟(CW8899) 13800138000"), inspect last short token
-  if (!recipientName && tokens.length >= 2) {
-    const tail = tokens[tokens.length - 1]!;
-    if (tail.length <= 28 && !/(?:路|街|道|号|栋|室|园|村)$/.test(tail)) {
-      recipientName = tail;
-      detailTokens = tokens.slice(0, -1);
+  // No-newline / no-space Chinese paste fallback (e.g., "...A栋302转CW8899张伟13800138000")
+  if (!recipientName && compact.length > 0 && tokens.length === 1) {
+    const tailNameMatch = withoutPhones.match(/([\u4e00-\u9fff]{2,4}(?:\([A-Za-z0-9_-]{2,20}\)|（[A-Za-z0-9_-]{2,20}）)?)$/);
+    if (tailNameMatch?.[1] && !/(?:省|市|区|县|街|路|道|号|栋|室|园|村|镇|乡|仓)$/.test(tailNameMatch[1])) {
+      recipientName = tailNameMatch[1];
+      const prefix = withoutPhones.slice(0, withoutPhones.length - recipientName.length).trim();
+      detailTokens = prefix ? [prefix] : [];
     }
   }
 
@@ -581,6 +595,35 @@ export async function parseChineseAddress(db: Pick<DB, "query">, input: z.infer<
     needsConfirmation = true;
   }
 
+  const detailAddress = detailTokens.join(" ") || withoutPhones || raw;
+  const lowConfidenceFields: string[] = [];
+  const warnings: string[] = [];
+  if (contactPhoneMasked) {
+    lowConfidenceFields.push("contact_phone_raw");
+    warnings.push("masked_phone_not_dispatchable");
+  } else if (!contactPhoneNormalized) {
+    lowConfidenceFields.push("contact_phone_raw");
+    warnings.push("phone_missing_or_unrecognized");
+  }
+  if (!recipientName) {
+    lowConfidenceFields.push("recipient_name");
+    warnings.push("recipient_name_uncertain");
+  }
+  if (hasHierarchyConflict || ambiguityCandidates.length > 1 || selectedChain.length === 0) {
+    lowConfidenceFields.push("region_path");
+    warnings.push(hasHierarchyConflict ? "region_hierarchy_conflict" : ambiguityCandidates.length > 1 ? "ambiguous_region_match" : "region_not_matched");
+  } else if (marketScope === "cn_mainland" && !domesticAutoQuoteEligible) {
+    lowConfidenceFields.push("region_path");
+    warnings.push("county_tier_missing");
+  }
+  if (marketScope !== "cn_mainland") {
+    lowConfidenceFields.push("market_scope");
+    warnings.push(marketScope === "hk_mo_tw" ? "hk_mo_tw_no_auto_mainland_quote" : "international_no_auto_mainland_quote");
+  }
+  if (!detailAddress || detailAddress.length < 4) {
+    lowConfidenceFields.push("detail_address");
+  }
+
   return {
     version_id: versionId,
     raw_input_text: raw,
@@ -593,13 +636,15 @@ export async function parseChineseAddress(db: Pick<DB, "query">, input: z.infer<
     domestic_auto_quote_eligible: domesticAutoQuoteEligible,
     ready_for_dispatch: !contactPhoneMasked && Boolean(contactPhoneNormalized) && Boolean(recipientName) && marketScope === "cn_mainland" && !needsConfirmation,
     needs_confirmation: needsConfirmation,
+    low_confidence_fields: lowConfidenceFields,
+    warnings,
     region_path: {
       province: byLevel.get("province") ?? null,
       prefecture: byLevel.get("prefecture") ?? null,
       county: byLevel.get("county") ?? null,
     },
     candidates: ambiguityCandidates,
-    detail_address: detailTokens.join(" ") || raw,
+    detail_address: detailAddress,
   };
 }
 
@@ -648,7 +693,10 @@ export async function createAddressSnapshot(
 
   if (input.manual_unstandardized) {
     guard(
-      isStaff || input.purpose === "international_billing",
+      isStaff ||
+        input.purpose === "international_billing" ||
+        input.market_scope === "hk_mo_tw" ||
+        input.market_scope === "international",
       "STAFF_CONFIRMATION_REQUIRED",
       "Manual unstandardized domestic shipping snapshots require staff verification.",
       403,

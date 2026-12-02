@@ -163,6 +163,8 @@ export const ACTION_CATALOG = {
   "logistics.handover": { domain: "logistics", roles: ["warehouse_admin", "super_admin"], requiresWarehouseScope: true },
   "logistics.tracking_correct": { domain: "logistics", roles: ["super_admin", "support", "warehouse_admin"] },
   "logistics.cost_read": { domain: "logistics", roles: ["super_admin", "finance"], sensitiveFields: ["actual_cost", "profit_margin"] },
+  "address.read_customer": { domain: "logistics", roles: ["super_admin", "warehouse_admin", "support", "finance"], sensitiveFields: ["customer_contact"] },
+  "address.copy_shipping_text": { domain: "logistics", roles: ["super_admin", "warehouse_admin", "receiver", "support"], sensitiveFields: ["customer_contact"] },
 
   "finance.read_receivables": { domain: "finance", roles: staffAccess.finance, sensitiveFields: ["selling_price", "payment_reference"] },
   "finance.read_cost_profit": { domain: "finance", roles: staffAccess.finance, sensitiveFields: ["actual_cost", "profit_margin"] },

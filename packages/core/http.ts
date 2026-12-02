@@ -88,6 +88,7 @@ import {
   sealGoldenBenchmarkToVault,
 } from "./compare-golden-desk";
 import { acceptQuote, amendDispatchBatch, calculateShippingPreview, cancelDisposition, checkStorageReminders, closeCompletedOrder, confirmBatch, handover, instruct, packShipment, planBatch, publishShippingRate, quoteBatch, readDispatchBatch, receiveReturn, releaseReferenceSample, storageQuote } from "./dispatch";
+import { archiveCustomerAddress, archiveCustomerAddressSchema, createCustomerAddress, getCustomerAddressDetail, listCustomerAddresses, listStaffOrgAddressSnapshots, parseCustomerAddress, setDefaultForwarderAddress, setDefaultForwarderSchema, staffCopyAddressSchema, staffCopyAddressSnapshot, updateCustomerAddress } from "./address-book";
 import { chargeReceipt, checkout, demoPay, orderPayment, orderRefundPayments, refundApprove, refundReject, refundRequest, resolvePaymentDispute, stripeEvent, verifyStripeWithContext } from "./payments";
 import { getMerchantInstanceImpact, listMerchantInstanceObligations, listPaymentMerchantInstances, purgeExpiredRawWebhookPayloads, reconcileByMerchant, reconcileByMerchantCsv, reconcileByMerchantFilterSchema, revokeMerchantInstanceSecret, revokeMerchantSecretSchema, saveMerchantInstanceSecret, saveMerchantSecretSchema, switchPrimaryMerchantInstance, switchPrimaryMerchantSchema, testMerchantInstanceConnection, transitionPaymentMerchantSchema, transitionPaymentMerchantStatus } from "./payment-merchants";
 import { adminCustomerDetail, adminCustomerFilters, adminCustomersList, adminDisposalDetail, adminDispositionsOverview, adminIncidentDetail, adminInspectionTaskDetail, adminInspectionsOverview, adminPaymentDetail, adminPaymentListFilters, adminPaymentsList, adminRefundDetail, adminRefundListFilters, adminRefundsList, adminStorageLocationDetail } from "./admin-reads";
@@ -1404,6 +1405,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="POST" && amendBatch) return extraWrite(req,path,actor,z.object({
     revision:revSchema,
     destination:z.object({recipient:z.string().trim().min(1).max(120),phone:z.string().trim().min(1).max(40),address:z.string().trim().min(1).max(500),member_code:z.string().trim().max(80).optional()}).optional(),
+    address_book_id:idSchema.optional(),
+    address_snapshot_id:idSchema.optional(),
     remove_item_ids:z.array(idSchema).optional(),
     reason:z.string().trim().min(2).max(1000).optional().default("Customer amended dispatch batch"),
   }),(db,a,b)=>amendDispatchBatch(db,a,idSchema.parse(amendBatch[1]),b));
@@ -3752,6 +3755,64 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const adminCustB2bMatch=path.match(/^\/staff\/admin\/customers\/([a-f0-9-]{36})\/b2b-profile$/i);
   if(method==="GET" && adminCustB2bMatch) {
     return json(await transaction(db=>getAdminCustomerB2bProfile(db,actorRequired(actor),idSchema.parse(adminCustB2bMatch[1]))));
+  }
+
+  // Wave 47 Customer Address Book, Immutable Dispatch Snapshots & Safe Staff Copy (TASK-222)
+  if(method==="GET" && path==="/me/addresses") {
+    return json(await transaction(db=>listCustomerAddresses(db,actorRequired(actor),{
+      address_type:url.searchParams.get("address_type")??undefined,
+      include_archived:url.searchParams.get("include_archived")==="true",
+    })));
+  }
+  if(method==="POST" && path==="/me/addresses/parse") {
+    csrf(req,"session");
+    const a=actorRequired(actor);
+    const body=await input(req);
+    return json(await transaction(db=>parseCustomerAddress(db,a,body)));
+  }
+  if(method==="POST" && path==="/me/addresses") {
+    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>createCustomerAddress(db,a,b),201);
+  }
+  const myAddressDetailMatch=path.match(/^\/me\/addresses\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && myAddressDetailMatch) {
+    return json(await transaction(db=>getCustomerAddressDetail(db,actorRequired(actor),idSchema.parse(myAddressDetailMatch[1]))));
+  }
+  if(method==="PATCH" && myAddressDetailMatch) {
+    return extraWrite(req,path,actor,z.record(z.string(),z.unknown()),(db,a,b)=>updateCustomerAddress(db,a,idSchema.parse(myAddressDetailMatch[1]),b));
+  }
+  const myAddressDefaultMatch=path.match(/^\/me\/addresses\/([a-f0-9-]{36})\/default$/i);
+  if(method==="POST" && myAddressDefaultMatch) {
+    return extraWrite(req,path,actor,setDefaultForwarderSchema,(db,a,b)=>setDefaultForwarderAddress(db,a,idSchema.parse(myAddressDefaultMatch[1]),b));
+  }
+  const myAddressArchiveMatch=path.match(/^\/me\/addresses\/([a-f0-9-]{36})\/archive$/i);
+  if(method==="POST" && myAddressArchiveMatch) {
+    return extraWrite(req,path,actor,archiveCustomerAddressSchema,(db,a,b)=>archiveCustomerAddress(db,a,idSchema.parse(myAddressArchiveMatch[1]),b));
+  }
+  if(method==="POST" && path==="/me/dispositions") {
+    return extraWrite(req,path,actor,z.object({
+      item_id:idSchema,
+      order_id:idSchema.optional(),
+      action:z.enum(["to_forwarder","to_domestic_address","return_to_seller","retain","reserve_reference"]),
+      address_book_id:idSchema.optional(),
+      address_snapshot_id:idSchema.optional(),
+      destination:z.object({
+        recipient:z.string().trim().min(1).max(120),
+        phone:z.string().trim().min(1).max(40),
+        address:z.string().trim().min(1).max(500),
+      }).optional(),
+      terms_version_id:idSchema,
+      return_info:z.record(z.string(),z.unknown()).optional(),
+      days:z.number().int().min(1).max(365).optional(),
+      condition_note:z.string().max(500).optional(),
+    }),(db,a,b)=>instruct(db,a,b.item_id,b,b.order_id),201);
+  }
+  const staffCopyAddrSnapMatch=path.match(/^\/staff\/addresses\/snapshots\/([a-f0-9-]{36})\/copy$/i);
+  if(method==="POST" && staffCopyAddrSnapMatch) {
+    return extraWrite(req,path,actor,staffCopyAddressSchema,(db,a,b)=>staffCopyAddressSnapshot(db,a,idSchema.parse(staffCopyAddrSnapMatch[1]),b));
+  }
+  const staffOrgAddressesMatch=path.match(/^\/staff\/orgs\/([a-f0-9-]{36})\/addresses$/i);
+  if(method==="GET" && staffOrgAddressesMatch) {
+    return json(await transaction(db=>listStaffOrgAddressSnapshots(db,actorRequired(actor),idSchema.parse(staffOrgAddressesMatch[1]))));
   }
   const adminCustRestrictMatch=path.match(/^\/staff\/admin\/customers\/([a-f0-9-]{36})\/restriction$/i);
   if(method==="PATCH" && adminCustRestrictMatch) {

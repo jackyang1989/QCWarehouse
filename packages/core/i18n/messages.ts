@@ -88,6 +88,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("tab.customer.newOrder", "New Inspection", "新建质检委托"),
   entry("tab.customer.cart", "Inspection Cart", "质检购物车"),
   entry("tab.customer.productHistory", "Product History", "历史商品"),
+  entry("tab.customer.addresses", "Address Book", "地址簿"),
   entry("tab.customer.parcels", "Parcels", "包裹跟踪"),
   entry("tab.customer.items", "Items", "在库实物"),
   entry("tab.customer.reports", "Reports", "质检报告"),
@@ -362,6 +363,15 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.GOLDEN_VAULT_REQUIRES_BENCHMARK", "Items placed into a Golden Sample vault zone must have an approved or sealed Golden Sample benchmark.", "仅已获独立复核批准或已封存的确认样基准实物可放入确认样专柜区（reference）。"),
   entry("error.INVALID_BENCHMARK_STATE", "Benchmark state does not permit this transition.", "当前确认样基准状态不允许执行该流转操作。"),
   entry("error.BENCHMARK_QA_REQUIRED", "Independent QA approval is required before sealing a Golden Sample candidate to the vault.", "确认样候选基准须先通过独立复核（非发起人自审）后方可执行封存入柜。"),
+
+  // Wave 47 Customer Address Book & Dispatch Snapshot Error Codes
+  entry("error.MEMBER_CODE_FIELD_RETIRED", "Forwarder member identifiers must remain inside the recipient or detail address text; standalone member_code fields are no longer used.", "集运仓会员识别文字请直接保留在收件人或详细地址原文中，不再提供独立的 member_code 必填栏位。"),
+  entry("error.CONFIRMATION_REQUIRED", "Review and confirm the parsed address fields before saving.", "提交保存粘贴解析后的地址前，请先核对全部解析字段并勾选人工确认。"),
+  entry("error.DEFAULT_FORWARDER_TYPE_INVALID", "Only freight forwarder addresses can be marked as the default forwarder.", "仅“集运仓地址 (freight_forwarder)”可设为默认集运仓；卖家退货地址严禁设为默认集运仓。"),
+  entry("error.DEFAULT_ADDRESS_ACTION_REQUIRED", "Select a replacement default freight forwarder or explicitly clear the default before archiving.", "归档当前默认集运仓前，请先指定替补默认集运仓或确认清空默认集运仓。"),
+  entry("error.ADDRESS_NOT_DOMESTIC_DELIVERABLE", "Selected address is not eligible for automated domestic China shipping.", "所选地址属于非大陆可自动派送范围（如港澳台/境外或待核实地址），不可直接用于国内自动出库派送。"),
+  entry("error.MASKED_PHONE_NOT_DISPATCHABLE", "Masked phone numbers cannot be locked into a formal shipping address snapshot.", "脱敏手机号仅作展示，不可直接作为正式发运收件联系方式。"),
+  entry("error.STAFF_CONFIRMATION_REQUIRED", "Manual unstandardized domestic shipping snapshots require staff confirmation.", "非标手工国内地址快照须由授权员工核实确认。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

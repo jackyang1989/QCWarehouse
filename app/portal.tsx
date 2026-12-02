@@ -7,6 +7,7 @@ import { CustomerOrderExceptionDetail } from "./customer-order-exception";
 import { CustomerInspectionCart } from "./customer-cart";
 import { CustomerManualQuotesDesk } from "./customer-manual-quotes";
 import { CustomerProductHistory } from "./customer-product-history";
+import { CustomerAddressBookPage } from "./customer-addresses";
 import { AdminDesk, LogisticsConfiguration, LogisticsDesk, WarehouseDesk, WarehouseDispatchBatch, WarehouseItemView, WarehousePackageView, WarehouseScan } from "./staff";
 import { OrderInspectionRouter, ThreeColumnInspectionWorkbench } from "./warehouse-inspection-workbench";
 import { WarehouseCompareDesk, WarehousePutawayDesk } from "./warehouse-compare-putaway";
@@ -57,6 +58,7 @@ const CUSTOMER_TAB_KEYS: Record<string, string> = {
   "/orders/new": "tab.customer.newOrder",
   "/cart": "tab.customer.cart",
   "/product-history": "tab.customer.productHistory",
+  "/addresses": "tab.customer.addresses",
   "/parcels": "tab.customer.parcels",
   "/items": "tab.customer.items",
   "/reports": "tab.customer.reports",
@@ -219,6 +221,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="customer-cart") content=<CustomerInspectionCart key={a.id+target} customerId={a.id}/>;
   else if(route.view==="customer-manual-quotes") content=<CustomerManualQuotesDesk key={a.id+target}/>;
   else if(route.view==="product-history") content=<CustomerProductHistory key={a.id}/>;
+  else if(route.view==="customer-addresses") content=<CustomerAddressBookPage key={a.id} customerId={a.id}/>;
   else if(route.view==="new-order") {
     const legacyMode=/[?&](?:draft|offer|legacy)=/.test(target);
     content=legacyMode
