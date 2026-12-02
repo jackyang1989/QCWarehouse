@@ -17,6 +17,7 @@ import {
   type ThermalItemPayload,
 } from "./print-bridge-protocol";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
+import { readyOrder } from "./orders";
 
 export const LABEL_TYPES = [
   "item",
@@ -193,7 +194,7 @@ export const jobReadbackSchema = z.object({
   scanner_device_id: z.string().uuid().optional(),
 });
 
-async function resolveScopedWarehouses(db: DB, actor: Actor): Promise<string[] | null> {
+export async function resolveScopedWarehouses(db: DB, actor: Actor): Promise<string[] | null> {
   if (actor.roles.includes("super_admin")) return null;
   const eff = await computeEffectiveStaffPermissions(db, actor);
   const customScopeCount = (
@@ -212,7 +213,7 @@ async function resolveScopedWarehouses(db: DB, actor: Actor): Promise<string[] |
   return customScopeCount > 0 || profileLen > 0 ? eff.allowed_warehouse_ids : null;
 }
 
-async function assertWarehouseAccess(db: DB, actor: Actor, warehouseId: string | null | undefined): Promise<void> {
+export async function assertWarehouseAccess(db: DB, actor: Actor, warehouseId: string | null | undefined): Promise<void> {
   if (!warehouseId || actor.roles.includes("super_admin")) return;
   const scoped = await resolveScopedWarehouses(db, actor);
   if (scoped !== null) {
@@ -1827,19 +1828,21 @@ export async function createPrintJob(db: DB, actor: Actor, rawInput: unknown) {
   );
 
   const supersededJobIds = new Set<string>();
+  const voidedItemTargetIds = new Set<string>();
   for (const [idx, entry] of itemEntries.entries()) {
     if (entry.voidIds.length > 0) {
       const voidedRows = (
-        await db.query<{ job_id: string }>(
+        await db.query<{ job_id: string; target_type: string; target_id: string | null }>(
           `UPDATE label_print_job_items
            SET status = 'voided', voided_reason = $2, voided_by = $3, voided_at = now(), updated_at = now()
            WHERE id = ANY($1::uuid[])
-           RETURNING job_id`,
+           RETURNING job_id, target_type, target_id`,
           [entry.voidIds, `Superseded by reprint (${input.reprint_reason})`, actor.id],
         )
       ).rows;
       for (const vr of voidedRows) {
         if (vr.job_id !== jobId) supersededJobIds.add(vr.job_id);
+        if (vr.target_type === "item" && vr.target_id) voidedItemTargetIds.add(vr.target_id);
       }
     }
     const itemId = uuid();
@@ -1885,6 +1888,29 @@ export async function createPrintJob(db: DB, actor: Actor, rawInput: unknown) {
       JSON.stringify({ total_items: itemEntries.length, effective_mode: effectiveMode, fallback_reason: fallbackReason }),
     ],
   );
+
+  for (const targetItemId of voidedItemTargetIds) {
+    const otherVerified = (
+      await db.query<{ id: string }>(
+        `SELECT id FROM label_print_job_items
+         WHERE target_type = 'item' AND target_id = $1 AND status = 'readback_verified'
+         LIMIT 1`,
+        [targetItemId],
+      )
+    ).rows[0];
+    if (!otherVerified) {
+      await db.query(
+        `UPDATE warehouse_items
+         SET label_readback_verified_at = NULL,
+             label_readback_verified_by = NULL,
+             label_readback_job_id = NULL,
+             label_readback_required = true,
+             revision = revision + 1
+         WHERE id = $1`,
+        [targetItemId],
+      );
+    }
+  }
 
   for (const supJobId of supersededJobIds) {
     await recalculatePrintJobCounts(db, actor, supJobId);
@@ -2053,7 +2079,7 @@ export async function recordBridgeAck(db: DB, actor: Actor, jobId: string, rawIn
   return recalculatePrintJobCounts(db, actor, jobId);
 }
 
-async function recalculatePrintJobCounts(db: DB, actor: Actor, jobId: string) {
+export async function recalculatePrintJobCounts(db: DB, actor: Actor, jobId: string) {
   const counts = await one<{
     active_total: number;
     printed_cnt: number;
@@ -2327,6 +2353,28 @@ export async function voidPrintJobItem(db: DB, actor: Actor, itemId: string, raw
       JSON.stringify({ reason: input.reason, entity_code: item.entity_code }),
     ],
   );
+  if (item.target_type === "item" && item.target_id) {
+    const otherVerified = (
+      await db.query<{ id: string }>(
+        `SELECT id FROM label_print_job_items
+         WHERE target_type = 'item' AND target_id = $1 AND status = 'readback_verified' AND id <> $2
+         LIMIT 1`,
+        [item.target_id, itemId],
+      )
+    ).rows[0];
+    if (!otherVerified) {
+      await db.query(
+        `UPDATE warehouse_items
+         SET label_readback_verified_at = NULL,
+             label_readback_verified_by = NULL,
+             label_readback_job_id = NULL,
+             label_readback_required = true,
+             revision = revision + 1
+         WHERE id = $1`,
+        [item.target_id],
+      );
+    }
+  }
   return recalculatePrintJobCounts(db, actor, item.job_id);
 }
 
@@ -2388,8 +2436,16 @@ export async function verifyPrintJobReadback(db: DB, actor: Actor, jobId: string
 
   // Only printed/awaiting_readback/readback_verified stickers can be verified via scan; failed or queued stickers MUST be printed first
   const activeItems = (
-    await db.query<{ id: string; seq_no: number; entity_code: string; label_serial: string; status: string }>(
-      `SELECT id, seq_no, entity_code, label_serial, status
+    await db.query<{
+      id: string;
+      seq_no: number;
+      target_type: string;
+      target_id: string | null;
+      entity_code: string;
+      label_serial: string;
+      status: string;
+    }>(
+      `SELECT id, seq_no, target_type, target_id, entity_code, label_serial, status
        FROM label_print_job_items
        WHERE job_id = $1 AND status IN ('device_printed', 'awaiting_readback', 'readback_verified')
        ORDER BY seq_no ASC FOR UPDATE`,
@@ -2404,15 +2460,15 @@ export async function verifyPrintJobReadback(db: DB, actor: Actor, jobId: string
   );
 
   const unmatched: string[] = [];
-  const verifiedIds: string[] = [];
+  const verifiedHits: typeof activeItems = [];
   for (const code of scannedList) {
     const hit = activeItems.find(
       (it) => it.entity_code.toUpperCase() === code || it.label_serial.toUpperCase() === code,
     );
     if (!hit) {
       unmatched.push(code);
-    } else {
-      verifiedIds.push(hit.id);
+    } else if (!verifiedHits.some((h) => h.id === hit.id)) {
+      verifiedHits.push(hit);
     }
   }
 
@@ -2430,7 +2486,8 @@ export async function verifyPrintJobReadback(db: DB, actor: Actor, jobId: string
     );
   }
 
-  for (const hitId of verifiedIds) {
+  const verifiedItemIds: string[] = [];
+  for (const hit of verifiedHits) {
     await db.query(
       `UPDATE label_print_job_items
        SET status = 'readback_verified',
@@ -2439,13 +2496,43 @@ export async function verifyPrintJobReadback(db: DB, actor: Actor, jobId: string
            readback_scanner_device_id = $3,
            updated_at = now()
        WHERE id = $1`,
-      [hitId, actor.id, input.scanner_device_id ?? null],
+      [hit.id, actor.id, input.scanner_device_id ?? null],
     );
     await db.query(
       `INSERT INTO label_print_events (job_id, job_item_id, event_type, to_status, actor_id, device_id, detail)
        VALUES ($1, $2, 'readback_verified', 'readback_verified', $3, $4, $5::jsonb)`,
-      [jobId, hitId, actor.id, input.scanner_device_id ?? null, JSON.stringify({ scanned_count: scannedList.length })],
+      [jobId, hit.id, actor.id, input.scanner_device_id ?? null, JSON.stringify({ scanned_count: scannedList.length })],
     );
+    if (hit.target_type === "item" && hit.target_id) {
+      await db.query(
+        `UPDATE warehouse_items
+         SET label_readback_verified_at = now(),
+             label_readback_verified_by = $2,
+             label_readback_job_id = $3
+         WHERE id = $1`,
+        [hit.target_id, actor.id, jobId],
+      );
+      verifiedItemIds.push(hit.target_id);
+    }
+  }
+
+  if (verifiedItemIds.length > 0) {
+    const linkedOrders = (
+      await db.query<{ order_id: string }>(
+        `SELECT DISTINCT l.order_id
+         FROM order_line_item_links a
+         JOIN order_lines l ON l.id = a.order_line_id
+         JOIN orders o ON o.id = l.order_id
+         WHERE a.item_id = ANY($1::uuid[])
+           AND a.unlinked_at IS NULL
+           AND o.state = 'awaiting_samples'
+         ORDER BY l.order_id`,
+        [verifiedItemIds],
+      )
+    ).rows;
+    for (const ord of linkedOrders) {
+      await readyOrder(db, ord.order_id);
+    }
   }
 
   return recalculatePrintJobCounts(db, actor, jobId);

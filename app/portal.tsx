@@ -7,6 +7,7 @@ import { CustomerInspectionCart } from "./customer-cart";
 import { CustomerManualQuotesDesk } from "./customer-manual-quotes";
 import { CustomerProductHistory } from "./customer-product-history";
 import { AdminDesk, LogisticsConfiguration, LogisticsDesk, TaskView, WarehouseDesk, WarehouseDispatchBatch, WarehouseItemView, WarehousePackageView, WarehouseScan } from "./staff";
+import { WarehouseIdentifyWorkbench, WarehouseReceivingWorkbench } from "./warehouse-receiving";
 import { AdminCustomerDetail, AdminCustomersDirectory } from "./admin-customers";
 import { AdminPaymentDetail, AdminRefundDetail } from "./admin-finance";
 import { AdminIntegrationsDesk } from "./admin-integrations";
@@ -173,6 +174,8 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="admin-label-templates") content=<AdminLabelTemplatesDesk actor={a}/>;
   else if(route.view==="staff-notifications") content=<StaffNotificationInbox actor={a} area={route.area as "warehouse"|"admin"}/>;
   else if(route.view==="warehouse-scan") content=<WarehouseScan actor={a}/>;
+  else if(route.view==="warehouse-receiving") content=<WarehouseReceivingWorkbench actor={a}/>;
+  else if(route.view==="warehouse-identify") content=<WarehouseIdentifyWorkbench actor={a}/>;
   else if(route.view==="warehouse-item") content=<WarehouseItemView code={route.id} actor={a}/>;
   else if(route.view==="warehouse-package") content=<WarehousePackageView code={route.id} actor={a}/>;
   else if(route.view==="dispatch-batch") content=<WarehouseDispatchBatch key={route.id} id={route.id} actor={a}/>;

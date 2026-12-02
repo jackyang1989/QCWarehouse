@@ -426,7 +426,11 @@ export function businessDeadline(start:Date,days:number,holidays:Iterable<string
   return d;
 }
 export function orderItemReadiness(db:DB,id:string) {
-  return one<{total:number;ready:number}>(db,`select count(*)::int total,count(*) filter(where w.identity_state='identified' and w.custody_state in ('received','stored'))::int ready
+  return one<{total:number;ready:number}>(db,`select count(*)::int total,count(*) filter(
+    where w.identity_state='identified'
+      and w.custody_state in ('received','stored')
+      and (not coalesce(w.label_readback_required,false) or w.label_readback_verified_at is not null)
+  )::int ready
     from order_lines l join expected_items e on e.order_line_id=l.id and e.in_scope
     left join order_line_item_links a on a.expected_item_id=e.id and a.unlinked_at is null
     left join warehouse_items w on w.id=a.item_id where l.order_id=$1`,[id]);

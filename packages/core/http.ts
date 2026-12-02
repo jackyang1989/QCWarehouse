@@ -76,6 +76,28 @@ import { adminCancelOcrJob, adminListOcrJobs, adminOcrDiagnostics, adminRetryOcr
 import { attachPurchaseMaterial, attachPurchaseMaterialSchema, confirmPurchaseMaterial, confirmPurchaseMaterialSchema, confirmSizeChartSpec, confirmSizeChartSpecSchema, createSizeChartDraft, createSizeChartDraftSchema, getSizeChartSpecDetail, listCustomerPurchaseMaterials, listCustomerSizeChartSpecs, reviseSizeChartSpec, staffListOrderMaterialsAndSpecs, updateSizeChartDraft, updateSizeChartDraftSchema } from "./size-chart-spec";
 import { appendOrderOperationNote, appendTaskOperationNote } from "./order-operation-notes";
 import { operationNoteLimit } from "./order-note-limits";
+import {
+  batchIdentifyPackageItems,
+  batchIdentifySchema,
+  closeReceivingSession,
+  closeSessionSchema,
+  continuousCheckInParcel,
+  continuousCheckInSchema,
+  getPackageIdentificationWorkspace,
+  getReceivingWorkbenchState,
+  recordReceivingException,
+  recordReceivingExceptionSchema,
+  resolveReceivingException,
+  resolveReceivingExceptionSchema,
+  scanCodeSchema,
+  scanReceivingCode,
+  startReceivingSession,
+  startSessionSchema,
+  unpackPackageSchema,
+  unpackPackageWithComponents,
+  verifyReceivingReadback,
+  verifyReceivingReadbackSchema,
+} from "./receiving-workbench";
 
 type ContractOperation={
   operationId:string; "x-roles":string[];
@@ -3764,6 +3786,50 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const pjVoidItemRoute=path.match(/^\/staff\/print-jobs\/items\/([a-f0-9-]{36})\/void$/i);
   if(method==="POST" && pjVoidItemRoute) {
     return extraWrite(req,path,actor,voidPrintItemSchema,(db,a,b)=>voidPrintJobItem(db,a,idSchema.parse(pjVoidItemRoute[1]),b));
+  }
+
+  // Wave 42 Receiving, Unpacking, Identification & Readback (TASK-211 / E454–E459)
+  if(method==="GET" && path==="/staff/receiving/workbench") {
+    const whId=url.searchParams.get("warehouse_id");
+    return json(await transaction(db=>getReceivingWorkbenchState(db,actorRequired(actor),{
+      warehouse_id:whId?idSchema.parse(whId):undefined,
+    })));
+  }
+  if(method==="POST" && path==="/staff/receiving/sessions") {
+    return extraWrite(req,path,actor,startSessionSchema,(db,a,b)=>startReceivingSession(db,a,b),201);
+  }
+  const recvSessCloseRoute=path.match(/^\/staff\/receiving\/sessions\/([a-f0-9-]{36})\/close$/i);
+  if(method==="POST" && recvSessCloseRoute) {
+    return extraWrite(req,path,actor,closeSessionSchema,(db,a,b)=>closeReceivingSession(db,a,idSchema.parse(recvSessCloseRoute[1]),b));
+  }
+  const recvSessScanRoute=path.match(/^\/staff\/receiving\/sessions\/([a-f0-9-]{36})\/scan$/i);
+  if(method==="POST" && recvSessScanRoute) {
+    return extraWrite(req,path,actor,scanCodeSchema,(db,a,b)=>scanReceivingCode(db,a,idSchema.parse(recvSessScanRoute[1]),b));
+  }
+  if(method==="POST" && path==="/staff/receiving/check-in") {
+    return extraWrite(req,path,actor,continuousCheckInSchema,(db,a,b)=>continuousCheckInParcel(db,a,b),201);
+  }
+  const recvPkgUnpackRoute=path.match(/^\/staff\/receiving\/packages\/([a-f0-9-]{36})\/unpack$/i);
+  if(method==="POST" && recvPkgUnpackRoute) {
+    return extraWrite(req,path,actor,unpackPackageSchema,(db,a,b)=>unpackPackageWithComponents(db,a,idSchema.parse(recvPkgUnpackRoute[1]),b),201);
+  }
+  const pkgIdentifyRoute=path.match(/^\/staff\/packages\/([a-f0-9-]{36})\/identify$/i);
+  if(method==="GET" && pkgIdentifyRoute) {
+    return json(await transaction(db=>getPackageIdentificationWorkspace(db,actorRequired(actor),idSchema.parse(pkgIdentifyRoute[1]))));
+  }
+  if(method==="POST" && pkgIdentifyRoute) {
+    return extraWrite(req,path,actor,batchIdentifySchema,(db,a,b)=>batchIdentifyPackageItems(db,a,idSchema.parse(pkgIdentifyRoute[1]),b));
+  }
+  const recvPkgExcRoute=path.match(/^\/staff\/receiving\/packages\/([a-f0-9-]{36})\/exceptions$/i);
+  if(method==="POST" && recvPkgExcRoute) {
+    return extraWrite(req,path,actor,recordReceivingExceptionSchema,(db,a,b)=>recordReceivingException(db,a,idSchema.parse(recvPkgExcRoute[1]),b),201);
+  }
+  const recvExcResolveRoute=path.match(/^\/staff\/receiving\/exceptions\/([a-f0-9-]{36})\/resolve$/i);
+  if(method==="POST" && recvExcResolveRoute) {
+    return extraWrite(req,path,actor,resolveReceivingExceptionSchema,(db,a,b)=>resolveReceivingException(db,a,idSchema.parse(recvExcResolveRoute[1]),b));
+  }
+  if(method==="POST" && path==="/staff/receiving/readback") {
+    return extraWrite(req,path,actor,verifyReceivingReadbackSchema,(db,a,b)=>verifyReceivingReadback(db,a,b));
   }
 
   return null;

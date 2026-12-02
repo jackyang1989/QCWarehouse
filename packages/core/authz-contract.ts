@@ -82,6 +82,8 @@ export const ACTION_CATALOG = {
   "notifications.templates": { domain: "notifications", roles: ["super_admin"] },
 
   "warehouse.intake": { domain: "warehouse", roles: staffAccess.intake, requiresWarehouseScope: true },
+  "warehouse.identify": { domain: "warehouse", roles: ["receiver", "warehouse_admin"], requiresWarehouseScope: true },
+  "warehouse.receiving_exception": { domain: "warehouse", roles: ["receiver", "warehouse_admin", "support", "super_admin"], requiresWarehouseScope: true },
   "warehouse.claim_decide": { domain: "warehouse", roles: ["receiver", "warehouse_admin", "super_admin"], requiresWarehouseScope: true },
   "warehouse.print": { domain: "warehouse", roles: staffAccess.intake, requiresWarehouseScope: true },
   "labels.template_manage": { domain: "warehouse", roles: ["super_admin", "warehouse_admin"], requiresWarehouseScope: true },

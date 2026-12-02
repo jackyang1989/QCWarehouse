@@ -236,6 +236,8 @@ const PORTAL_ROUTE_TITLES: Record<string, string> = {
   "/support": "Support · My Workspace",
   "/wh": "仓库总览 · 仓库作业中心",
   "/wh/scan": "扫码查询 · 仓库作业中心",
+  "/wh/receiving": "连续收货工作台 · 仓库作业中心",
+  "/wh/identify": "拆包核身与贴标 · 仓库作业中心",
   "/wh/intake": "收货入库 · 仓库作业中心",
   "/wh/packages": "包裹台账 · 仓库作业中心",
   "/wh/samples": "样品建档 · 仓库作业中心",

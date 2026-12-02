@@ -149,6 +149,7 @@ export async function checkIn(
     outer_condition?:"intact"|"crushed"|"torn"|"wet";
     condition_note?:string;
     location_id?:string;
+    warehouse_id?:string;
   }
 ) {
   role(actor,"receiver","warehouse_admin");
@@ -184,20 +185,49 @@ export async function checkIn(
     await assertZonePurpose(db,input.location_id,{hasOwner:Boolean(t?.org_id),quarantined:false});
     targetLocId=input.location_id;
   } else if(!t?.org_id) {
-    const loc=(await db.query<{id:string}>("select id from storage_locations where zone='unmatched' and active order by code limit 1")).rows[0];
+    const loc=(await db.query<{id:string}>(
+      `select id from storage_locations
+       where zone='unmatched' and active
+         and ($1::uuid is null or warehouse_id=$1 or warehouse_id is null)
+       order by case when warehouse_id=$1 then 0 else 1 end, code limit 1`,
+      [input.warehouse_id??null]
+    )).rows[0];
     targetLocId=loc?.id??null;
   } else {
-    const loc=(await db.query<{id:string}>("select id from storage_locations where zone='receiving' and active order by code limit 1")).rows[0];
+    const loc=(await db.query<{id:string}>(
+      `select id from storage_locations
+       where zone='receiving' and active
+         and ($1::uuid is null or warehouse_id=$1 or warehouse_id is null)
+       order by case when warehouse_id=$1 then 0 else 1 end, code limit 1`,
+      [input.warehouse_id??null]
+    )).rows[0];
     targetLocId=loc?.id??null;
+  }
+  let resolvedWarehouseId:string|null=input.warehouse_id??null;
+  if(targetLocId) {
+    const locWh=(await db.query<{warehouse_id:string|null}>("select warehouse_id from storage_locations where id=$1",[targetLocId])).rows[0];
+    resolvedWarehouseId=input.warehouse_id??locWh?.warehouse_id??null;
   }
   let pkg: { id: string; state: string; revision: number } | undefined;
   for (let attempt = 0; attempt < 10; attempt++) {
     const inserted = await db.query<{ id: string; state: string; revision: number }>(
-      `insert into packages(code,org_id,advice_id,received_by,received_at,received_quantity,weight_g,state,location_id,condition_note)
-       values($1,$2,$3,$4,now(),0,$5,$6,$7,$8)
+      `insert into packages(code,org_id,advice_id,received_by,received_at,received_quantity,weight_g,state,location_id,condition_note,warehouse_id,unpack_status,outer_condition,weight_purpose)
+       values($1,$2,$3,$4,now(),0,$5,$6,$7,$8,$9,$10,$11,'logistics_receiving')
        on conflict (code) do nothing
        returning id,state,revision`,
-      [packageCode(attempt >= 5 ? 6 : 5),t?.org_id??null,t?.advice_id??null,actor.id,input.weight_g??null,late?"quarantined":t?.org_id?"checked_in":"unmatched",targetLocId,formattedConditionNote],
+      [
+        packageCode(attempt >= 5 ? 6 : 5),
+        t?.org_id??null,
+        t?.advice_id??null,
+        actor.id,
+        input.weight_g??null,
+        late?"quarantined":t?.org_id?"checked_in":"unmatched",
+        targetLocId,
+        formattedConditionNote,
+        resolvedWarehouseId,
+        late?"quarantined":"pending",
+        outerCondition,
+      ],
     );
     if (inserted.rows[0]) {
       pkg = inserted.rows[0];
@@ -216,9 +246,36 @@ export async function checkIn(
   else await db.query(`insert into tracking_records(direction,package_id,carrier_code,tracking_norm,generation,transport_state,sync_state,next_query_at)
     values('inbound',$1,$2,$3,1,'unknown',case when $2::text is null then 'needs_carrier' else 'pending' end,now())`,[pkg.id,carrier,tracking]);
   if(!t?.org_id) {
+    const unmTicketId=uuid();
     await db.query(`insert into tickets(id,public_no,org_id,category,subject,details)
       values($1,$2,null,'identity_unclear',$3,$4)`,
-      [uuid(),code("UNM-"),"Unmatched inbound parcel: "+tracking,{tracking_no:tracking,carrier_code:carrier,package_id:pkg.id,outer_condition:outerCondition}]);
+      [unmTicketId,code("UNM-"),"Unmatched inbound parcel: "+tracking,{tracking_no:tracking,carrier_code:carrier,package_id:pkg.id,outer_condition:outerCondition}]);
+    await db.query(
+      `insert into receiving_exceptions(org_id,warehouse_id,package_id,exception_type,scope_level,status,observed_summary,evidence_media_ids,ticket_id,created_by)
+       values(null,$1,$2,'unmatched_parcel','parcel_level','open',$3,$4,$5,$6)`,
+      [
+        resolvedWarehouseId,
+        pkg.id,
+        cleanNote || `Unmatched inbound parcel: ${tracking}`,
+        input.outer_media_ids,
+        unmTicketId,
+        actor.id,
+      ],
+    );
+  }
+  if(outerCondition!=="intact") {
+    await db.query(
+      `insert into receiving_exceptions(org_id,warehouse_id,package_id,exception_type,scope_level,status,observed_summary,evidence_media_ids,created_by)
+       values($1,$2,$3,'damaged_outer','parcel_level','open',$4,$5,$6)`,
+      [
+        t?.org_id??null,
+        resolvedWarehouseId,
+        pkg.id,
+        formattedConditionNote ?? `Outer carton condition: ${outerCondition}`,
+        input.outer_media_ids,
+        actor.id,
+      ],
+    );
   }
   if(late) {
     const ticketId=uuid();
@@ -296,13 +353,29 @@ export async function intakeItems(db:DB,actor:Actor,id:string,input:{revision:nu
       guard(!parent.parent_item_id,"COMPONENT_NESTING_INVALID","Components must attach to a top-level item in the same package.",422);
     }
     const row=await one<{id:string}>(db,`insert into warehouse_items(code,org_id,package_id,parent_item_id,intake_batch_id,
-      identity_state,condition_state,custody_state,location_id,received_at)
-      values($1,$2,$3,$4,$5,'pending','unchecked','received',$6,now()) returning id`,
-      [item.code,pkg.org_id,id,item.component_of??null,batchId,item.location_id]);
+      identity_state,condition_state,custody_state,location_id,received_at,item_kind,commission_state)
+      values($1,$2,$3,$4,$5,'pending','unchecked','received',$6,now(),$7,$8) returning id`,
+      [
+        item.code,
+        pkg.org_id,
+        id,
+        item.component_of??null,
+        batchId,
+        item.location_id,
+        item.component_of?"set_component":"physical_unit",
+        pkg.org_id?"uncommissioned":"unmatched_isolated",
+      ]);
     ids.push(row.id);
     await db.query(`insert into storage_events(item_id,to_location_id,action,operator_id) values($1,$2,'intake',$3)`,[row.id,item.location_id,actor.id]);
   }
-  await db.query("update packages set revision=revision+1,received_quantity=received_quantity+$2 where id=$1",[id,input.items.filter(x=>!x.component_of).length]);
+  await db.query(
+    `update packages
+     set revision=revision+1,
+         received_quantity=received_quantity+$2,
+         unpack_status=case when unpack_status='pending' then 'in_progress' else unpack_status end
+     where id=$1`,
+    [id,input.items.filter(x=>!x.component_of).length]
+  );
   await audit(db,actor,"intake_items","packages",id,{count:ids.length,intake_batch_id:batchId});
   return {item_ids:ids,revision:pkg.revision+1};
 }
@@ -363,7 +436,17 @@ export async function assign(db:DB,actor:Actor,itemId:string,input:{
   await attachEvidence(db,actor,input.evidence_ids,"label_photo",{org:line.org_id,package:item.package_id});
   const result=await one<{id:string}>(db,`insert into order_line_item_links(org_id,order_line_id,expected_item_id,item_id,linked_at)
     values($1,$2,$3,$4,now()) returning id`,[line.org_id,line.id,input.expected_item_id,itemId]);
-  await db.query("update warehouse_items set identity_state='identified',custody_state='stored',revision=revision+1 where id=$1",[itemId]);
+  await db.query(
+    `update warehouse_items
+     set identity_state='identified',
+         custody_state='stored',
+         commission_state='assigned_to_order',
+         identified_at=now(),
+         identified_by=$2,
+         revision=revision+1
+     where id=$1`,
+    [itemId,actor.id]
+  );
   await audit(db,actor,"assign_item","warehouse_items",itemId,{
     assignment_id:result.id,
     ...(trackingMismatchOverridden?{
@@ -392,7 +475,21 @@ export async function unassignItem(db:DB,actor:Actor,itemId:string,input:{revisi
   const order=await one<{id:string;state:string}>(db,"select id,state from orders where id=$1 for update",[line.order_id]);
   guard(order.state==="awaiting_samples","UNASSIGN_UNAVAILABLE","Items can only be unlinked before the order enters the inspection queue.");
   await db.query("update order_line_item_links set unlinked_at=now(),reason=$2 where id=$1",[link.id,input.reason.trim()]);
-  await db.query("update warehouse_items set identity_state='pending',revision=revision+1 where id=$1",[itemId]);
+  await db.query(
+    `update warehouse_items
+     set identity_state='pending',
+         commission_state='uncommissioned',
+         service_group_id=null,
+         identified_at=null,
+         identified_by=null,
+         label_readback_required=false,
+         label_readback_verified_at=null,
+         label_readback_verified_by=null,
+         label_readback_job_id=null,
+         revision=revision+1
+     where id=$1`,
+    [itemId]
+  );
   await audit(db,actor,"unassign_item","warehouse_items",itemId,{assignment_id:link.id,order_id:order.id,reason:input.reason.trim()});
   return {item_id:itemId,unlinked_assignment_id:link.id,revision:item.revision+1};
 }
@@ -627,7 +724,7 @@ export async function quarantinePackage(
     }
   }
   await db.query(
-    "update packages set state='quarantined',condition_note=$2,location_id=$3,revision=revision+1 where id=$1",
+    "update packages set state='quarantined',unpack_status='quarantined',condition_note=$2,location_id=$3,revision=revision+1 where id=$1",
     [packageId,input.reason.trim(),locId]
   );
   await db.query(
@@ -705,8 +802,26 @@ export async function bindUnmatchedPackageOwner(
     [profile.user_id,profile.org_id,address.id,address]
   );
   await db.query("update packages set org_id=$2,advice_id=$3,state='checked_in',revision=revision+1 where id=$1",[packageId,profile.org_id,advice.id]);
-  await db.query("update warehouse_items set org_id=$2,revision=revision+1 where package_id=$1 and org_id is null",[packageId,profile.org_id]);
+  await db.query(
+    `update warehouse_items
+     set org_id=$2,
+         commission_state=case when commission_state='unmatched_isolated' then 'uncommissioned' else commission_state end,
+         revision=revision+1
+     where package_id=$1 and org_id is null`,
+    [packageId,profile.org_id]
+  );
   await db.query("update media_assets set org_id=$2 where package_id=$1 and org_id is null",[packageId,profile.org_id]);
+  await db.query(
+    `update receiving_exceptions
+     set org_id=$2,
+         status='resolved',
+         resolved_by=$3,
+         resolved_at=now(),
+         resolution_note=$4,
+         updated_at=now()
+     where package_id=$1 and exception_type='unmatched_parcel' and status in ('open','waiting_customer')`,
+    [packageId,profile.org_id,actor.id,input.reason.trim()]
+  );
   await db.query(
     `update tracking_records set org_id=$2,advice_id=$3,revision=revision+1
      where package_id=$1 and direction='inbound' and closed_at is null`,
@@ -795,8 +910,26 @@ export async function decideIntakeClaim(db:DB,actor:Actor,id:string,decision:"ap
       values($1,$2,$3,$4) returning id`,[details.applicant_id,ticket.org_id,address.id,address]);
     await db.query("update packages set org_id=$2,advice_id=$3,state='checked_in',revision=revision+1 where id=$1",
       [match.package_id,ticket.org_id,advice.id]);
-    await db.query("update warehouse_items set org_id=$2,revision=revision+1 where package_id=$1 and org_id is null",[match.package_id,ticket.org_id]);
+    await db.query(
+      `update warehouse_items
+       set org_id=$2,
+           commission_state=case when commission_state='unmatched_isolated' then 'uncommissioned' else commission_state end,
+           revision=revision+1
+       where package_id=$1 and org_id is null`,
+      [match.package_id,ticket.org_id]
+    );
     await db.query("update media_assets set org_id=$2 where package_id=$1 and org_id is null",[match.package_id,ticket.org_id]);
+    await db.query(
+      `update receiving_exceptions
+       set org_id=$2,
+           status='resolved',
+           resolved_by=$3,
+           resolved_at=now(),
+           resolution_note=$4,
+           updated_at=now()
+       where package_id=$1 and exception_type='unmatched_parcel' and status in ('open','waiting_customer')`,
+      [match.package_id,ticket.org_id,actor.id,reason]
+    );
     await db.query(`update tracking_records set org_id=$2,advice_id=$3,carrier_code=coalesce(carrier_code,$4),
       sync_state=case when sync_state='needs_carrier' then 'pending' else sync_state end,
       next_query_at=coalesce(next_query_at,now()),revision=revision+1 where id=$1`,

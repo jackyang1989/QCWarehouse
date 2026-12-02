@@ -753,9 +753,10 @@ export async function markAllNotificationsRead(db:DB,actor:Actor) {
 }
 export async function warehousePackage(db:DB,actor:Actor,value:string,byCode=false) {
   role(actor,...staffAccess.intake);
-  const parcel=await one(db,`select p.id,p.code,p.state,p.revision,p.received_quantity,p.received_at,p.weight_g,
+  const parcel=await one(db,`select p.id,p.code,p.state,p.unpack_status,p.warehouse_id,p.declared_parcel_count,p.weight_purpose,
+    p.revision,p.received_quantity,p.received_at,p.weight_g,
     p.condition_note,p.org_id,sl.code location_code,sl.zone location_zone,
-    coalesce(substring(p.condition_note from '^\\[outer:([a-z_]+)\\]'),'intact') outer_condition,
+    coalesce(p.outer_condition,substring(p.condition_note from '^\\[outer:([a-z_]+)\\]'),'intact') outer_condition,
     array(select m.id from media_assets m where m.package_id=p.id and m.kind='intake_outer' and m.status='ready' order by m.captured_at) outer_media_ids,
     array(select m.id from media_assets m where m.package_id=p.id and m.kind='intake_open' and m.status='ready' order by m.captured_at) open_media_ids,
     (select crp.receiving_code from customer_receiving_profiles crp where crp.org_id=p.org_id limit 1) receiving_code,
@@ -772,6 +773,7 @@ export async function warehousePackage(db:DB,actor:Actor,value:string,byCode=fal
     left join tracking_records t on t.package_id=p.id and t.direction='inbound' and t.closed_at is null
     where ${byCode?"replace(upper(p.code),'-','')=replace(upper($1),'-','')":"p.id=$1"}`,[value]);
   const items=(await db.query(`select w.id,w.code,w.revision,w.parent_item_id,w.intake_batch_id,w.identity_state,w.condition_state,w.custody_state,
+    w.item_kind,w.component_role,w.commission_state,w.service_group_id,w.label_readback_required,w.label_readback_verified_at,
     l.code location,l.zone location_zone,o.public_no order_number,e.position expected_position,e.declared_fields,
     exists(select 1 from reference_samples r where r.item_id=w.id and r.state='active') is_reference_sample,
     ${itemInspectionStageSql} inspection_stage
@@ -781,6 +783,12 @@ export async function warehousePackage(db:DB,actor:Actor,value:string,byCode=fal
     left join order_lines ol on ol.id=a.order_line_id
     left join orders o on o.id=ol.order_id
     where w.package_id=$1 order by w.received_at,w.code`,[parcel.id])).rows;
+  const receivingExceptions=(await db.query(
+    `select re.id,re.exception_type,re.scope_level,re.status,re.expected_qty,re.actual_qty,re.observed_summary,re.created_at,k.public_no ticket_no
+     from receiving_exceptions re left join tickets k on k.id=re.ticket_id
+     where re.package_id=$1 order by re.created_at desc limit 20`,
+    [parcel.id],
+  )).rows;
   const history=(await db.query(`
     select ae.id::text id,ae.action,ae.at created_at,u.display_name actor_name,null::text item_code,null::text from_location,null::text to_location
     from audit_events ae left join users u on u.id=ae.actor_id
@@ -792,7 +800,7 @@ export async function warehousePackage(db:DB,actor:Actor,value:string,byCode=fal
     where wi.package_id=$1
     order by created_at desc,id desc limit 40`,[parcel.id])).rows;
   const intakeContext=await getIntakeContext(db,actor,{package_id:parcel.id});
-  return {parcel:{...parcel,intake_context:intakeContext},items,history,intake_context:intakeContext};
+  return {parcel:{...parcel,intake_context:intakeContext},items,history,intake_context:intakeContext,receiving_exceptions:receivingExceptions};
 }
 export async function warehouseItem(db:DB,actor:Actor,code:string) {
   role(actor,...staffAccess.intake);
@@ -800,6 +808,7 @@ export async function warehouseItem(db:DB,actor:Actor,code:string) {
   guard(sample,"NOT_FOUND","Warehouse item code not found.",404);
   const item=await one(db,`select w.id,w.code,w.org_id,w.revision,w.parent_item_id,w.intake_batch_id,w.received_at,w.storage_until,e.declared_fields->'actual_label_info' actual_label_info,
     w.identity_state,w.condition_state,w.custody_state,
+    w.item_kind,w.component_role,w.commission_state,w.service_group_id,w.label_readback_required,w.label_readback_verified_at,w.actual_attributes,
     ${itemHandlingHoldSql} handling_hold,
     p.code package_code,p.received_at package_received_at,
     coalesce(substring(p.condition_note from '^\\[outer:([a-z_]+)\\]'),'intact') package_outer_condition,
@@ -889,7 +898,11 @@ export async function warehouseItem(db:DB,actor:Actor,code:string) {
     :null;
   return {item:{id:item.id,code:item.code,revision:item.revision,parent_item_id:item.parent_item_id,
     intake_batch_id:item.intake_batch_id,identity_state:item.identity_state,condition_state:item.condition_state,
-    custody_state:item.custody_state,handling_hold:item.handling_hold??null,
+    custody_state:item.custody_state,
+    item_kind:item.item_kind,component_role:item.component_role??null,commission_state:item.commission_state,
+    service_group_id:item.service_group_id??null,label_readback_required:Boolean(item.label_readback_required),
+    label_readback_verified_at:item.label_readback_verified_at??null,actual_attributes:item.actual_attributes??{},
+    handling_hold:item.handling_hold??null,
     received_at:item.received_at,storage_until:item.storage_until??null,
     actual_label_info:item.actual_label_info??null,
     inspection_stage:item.inspection_stage??"pending",

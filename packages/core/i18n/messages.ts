@@ -301,6 +301,18 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.WAREHOUSE_SCOPE_DENIED", "Your account does not have permission for this warehouse's printers, templates, or print jobs.", "当前账号无权访问或操作所属仓库之外的打印机、标签模板或打印任务。"),
   entry("error.BRIDGE_AUTH_FAILED", "Local print bridge HMAC signature or dispatch ticket verification failed.", "本地打印桥接 HMAC 签名或短期下发凭据校验未通过。"),
   entry("error.LABEL_READBACK_MISMATCH", "Scanned barcode or QR payload does not match any active sticker on the target object or print job.", "扫码回读内容与目标实物或打印任务的有效贴纸编号不一致，请复核贴标是否正确。"),
+
+  // Wave 42 Receiving, Unpacking, Identification & Readback Error Codes
+  entry("error.OVERAGE_EXCEEDS_DECLARED_QTY", "Received item count exceeds remaining unlinked declared positions. Record extra items as uncommissioned overage.", "实收件数超出当前委托行剩余待绑定数量，请将多出实物单独登记为未委托多收件（overage）。"),
+  entry("error.COMPONENT_CANNOT_BE_ASSIGNED_INDEPENDENTLY", "Set components belong to their parent physical unit and cannot be commissioned or billed separately.", "套装子组件必须随主件共同建档与处置，禁止独立绑定委托或单独计费。"),
+  entry("error.ITEM_ALREADY_ASSIGNED", "One or more selected physical items are already linked to an active inspection order.", "所选实物中存在已绑定有效质检委托的对象，无法重复关联。"),
+  entry("error.UNIDENTIFIED_ITEMS_REMAINING", "Complete identification of all received physical items before confirming a SKU-level shortage.", "当前包裹或关联收货包裹内仍有未核身实物，核身清点完成前禁止虚构或提前确认 SKU 级短缺。"),
+  entry("error.UNPACK_INCOMPLETE_EMPTY", "Record at least one physical item or confirm an empty parcel before marking unpacking complete.", "标记拆包完成前，请至少建档一件实物或显式确认为空包裹异常。"),
+  entry("error.RECEIVING_SESSION_CLOSED", "This continuous receiving session has been closed. Start a new session before scanning.", "当前连续收货扫码会话已结束，请先开启新的收货会话后再扫描。"),
+  entry("error.RECEIVING_EXCEPTION_ALREADY_RESOLVED", "This receiving exception has already been resolved.", "该收货异常记录已处理完成，无需重复解决。"),
+  entry("error.WAREHOUSE_LOCATION_MISMATCH", "The selected storage location or workstation does not belong to the active warehouse.", "所选库位或工位不属于当前操作所属仓库，请重新核对。"),
+  entry("error.DUPLICATE_WAYBILL_SCAN", "This carrier tracking number was already checked in; review the existing parcel instead of creating a duplicate.", "该卖家运单已完成入仓实收登记，请直接查看已有包裹记录，系统禁止重复建包。"),
+  entry("error.LABEL_READBACK_REQUIRED_BEFORE_INSPECTION", "Complete physical barcode readback verification on all labeled items before entering the inspection queue.", "请先完成贴标实物的扫码回读核验，回读通过前禁止推进至质检执行队列。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

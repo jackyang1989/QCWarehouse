@@ -7,6 +7,7 @@ import { audit, extractReceivingCode, guard, one, resolveReceivingProfile, resol
 import { lookup, waybill } from "./intake";
 import { sampleCodePattern } from "./portal-routes";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
+import { readyOrder } from "./orders";
 
 export const labelSizeEnum = z.enum(["standard_80x50", "compact_50x30", "shelf_100x60"]);
 export type LabelSize = z.infer<typeof labelSizeEnum>;
@@ -1398,10 +1399,13 @@ export async function printLabels(
   };
 }
 
-async function assertPrintFileWarehouseScope(db: DB, actor: Actor, printId: string): Promise<void> {
-  if (actor.roles.includes("super_admin")) return;
-  const pj = (await db.query<{ warehouse_id: string | null }>(`SELECT warehouse_id FROM label_print_jobs WHERE id = $1`, [printId])).rows[0];
-  if (!pj?.warehouse_id) return;
+async function assertWarehouseScopeForId(
+  db: DB,
+  actor: Actor,
+  warehouseId: string | null | undefined,
+  message: string,
+): Promise<void> {
+  if (actor.roles.includes("super_admin") || !warehouseId) return;
   const eff = await computeEffectiveStaffPermissions(db, actor);
   const customScopeCount = (
     await db.query<{ n: number }>(
@@ -1418,12 +1422,23 @@ async function assertPrintFileWarehouseScope(db: DB, actor: Actor, printId: stri
   ).rows[0]?.n ?? 0;
   if (customScopeCount > 0 || profileLen > 0) {
     guard(
-      eff.allowed_warehouse_ids.includes(pj.warehouse_id),
+      eff.allowed_warehouse_ids.includes(warehouseId),
       "WAREHOUSE_SCOPE_DENIED",
-      "You do not have access to download labels for this warehouse.",
+      message,
       403,
     );
   }
+}
+
+async function assertPrintFileWarehouseScope(db: DB, actor: Actor, printId: string): Promise<void> {
+  if (actor.roles.includes("super_admin")) return;
+  const pj = (await db.query<{ warehouse_id: string | null }>(`SELECT warehouse_id FROM label_print_jobs WHERE id = $1`, [printId])).rows[0];
+  await assertWarehouseScopeForId(
+    db,
+    actor,
+    pj?.warehouse_id,
+    "You do not have access to download labels for this warehouse.",
+  );
 }
 
 export async function readLabelPdf(db: DB, actor: Actor, printId: string) {
@@ -1486,20 +1501,155 @@ export async function verifyLabelReadback(
   return { verified: true, ...single };
 }
 
+async function syncPrintJobCountsAfterReadback(db: DB, jobId: string): Promise<void> {
+  const counts = await one<{
+    active_total: number;
+    printed_cnt: number;
+    verified_cnt: number;
+    failed_cnt: number;
+    awaiting_cnt: number;
+    sent_cnt: number;
+  }>(
+    db,
+    `SELECT
+       count(*) FILTER (WHERE status NOT IN ('voided', 'quarantined'))::int AS active_total,
+       count(*) FILTER (WHERE status IN ('device_printed', 'awaiting_readback', 'readback_verified'))::int AS printed_cnt,
+       count(*) FILTER (WHERE status = 'readback_verified')::int AS verified_cnt,
+       count(*) FILTER (WHERE status = 'failed')::int AS failed_cnt,
+       count(*) FILTER (WHERE status = 'awaiting_readback')::int AS awaiting_cnt,
+       count(*) FILTER (WHERE status = 'sent_to_device')::int AS sent_cnt
+     FROM label_print_job_items
+     WHERE job_id = $1`,
+    [jobId],
+  );
+  let nextStatus = "queued";
+  if (counts.active_total === 0) nextStatus = "cancelled";
+  else if (counts.failed_cnt > 0 && counts.printed_cnt > 0) nextStatus = "partial_failed";
+  else if (counts.failed_cnt > 0) nextStatus = "failed";
+  else if (counts.active_total > 0 && counts.verified_cnt === counts.active_total) nextStatus = "readback_verified";
+  else if (counts.awaiting_cnt > 0 || counts.printed_cnt > 0) nextStatus = "awaiting_readback";
+  else if (counts.sent_cnt > 0) nextStatus = "sent_to_device";
+
+  await db.query(
+    `UPDATE label_print_jobs
+     SET status = $2, printed_items = $3, verified_items = $4, failed_items = $5, updated_at = now()
+     WHERE id = $1`,
+    [jobId, nextStatus, counts.printed_cnt, counts.verified_cnt, counts.failed_cnt],
+  );
+}
+
 async function verifySingleReadback(db: DB, actor: Actor, expected: string) {
   if (/^P(?:\d{5,8}|-[A-Z0-9-]{3,64})$/i.test(expected)) {
-    const pkg = await one<{ id: string; code: string }>(db, "select id, code from packages where replace(upper(code),'-','')=replace(upper($1),'-','')", [expected]);
+    const pkg = await one<{ id: string; code: string; warehouse_id: string | null }>(
+      db,
+      "select id, code, warehouse_id from packages where replace(upper(code),'-','')=replace(upper($1),'-','')",
+      [expected],
+    );
+    await assertWarehouseScopeForId(
+      db,
+      actor,
+      pkg.warehouse_id,
+      "You do not have access to verify labels in this warehouse.",
+    );
     await audit(db, actor, "verify_label_readback", "packages", pkg.id, { code: pkg.code });
     return { target_type: "package" as const, target_id: pkg.id, code: pkg.code };
   }
   if (sampleCodePattern.test(expected)) {
-    const item=await resolveSampleCode(db,expected);
-    guard(item,"NOT_FOUND","Warehouse item code not found.",404);
+    const item = await resolveSampleCode(db, expected);
+    guard(item, "NOT_FOUND", "Warehouse item code not found.", 404);
+    const itemMeta = await one<{
+      id: string;
+      code: string;
+      identity_state: string;
+      warehouse_id: string | null;
+    }>(
+      db,
+      `SELECT w.id, w.code, w.identity_state, COALESCE(p.warehouse_id, sl.warehouse_id) AS warehouse_id
+       FROM warehouse_items w
+       LEFT JOIN packages p ON p.id = w.package_id
+       LEFT JOIN storage_locations sl ON sl.id = w.location_id
+       WHERE w.id = $1 FOR UPDATE OF w`,
+      [item.id],
+    );
+    await assertWarehouseScopeForId(
+      db,
+      actor,
+      itemMeta.warehouse_id,
+      "You do not have access to verify labels in this warehouse.",
+    );
+    if (itemMeta.identity_state === "identified") {
+      const latestJobItem = (
+        await db.query<{ id: string; job_id: string; status: string }>(
+          `SELECT id, job_id, status
+           FROM label_print_job_items
+           WHERE target_type = 'item' AND target_id = $1
+             AND status NOT IN ('voided', 'quarantined')
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1
+           FOR UPDATE`,
+          [item.id],
+        )
+      ).rows[0];
+      let verifiedJobId: string | null = null;
+      if (latestJobItem) {
+        guard(
+          ["device_printed", "awaiting_readback", "readback_verified"].includes(latestJobItem.status),
+          "LABEL_READBACK_MISMATCH",
+          "Latest label sticker has not printed yet or failed printing (retry printing before readback).",
+          409,
+        );
+        verifiedJobId = latestJobItem.job_id;
+        if (latestJobItem.status !== "readback_verified") {
+          await db.query(
+            `UPDATE label_print_job_items
+             SET status = 'readback_verified',
+                 readback_verified_at = now(),
+                 readback_verified_by = $2,
+                 updated_at = now()
+             WHERE id = $1`,
+            [latestJobItem.id, actor.id],
+          );
+          await db.query(
+            `INSERT INTO label_print_events (job_id, job_item_id, event_type, to_status, actor_id, detail)
+             VALUES ($1, $2, 'readback_verified', 'readback_verified', $3, $4::jsonb)`,
+            [latestJobItem.job_id, latestJobItem.id, actor.id, JSON.stringify({ via: "verify_single_readback" })],
+          );
+          await syncPrintJobCountsAfterReadback(db, latestJobItem.job_id);
+        }
+      }
+      await db.query(
+        `UPDATE warehouse_items
+         SET label_readback_verified_at = now(),
+             label_readback_verified_by = $2,
+             label_readback_job_id = COALESCE($3, label_readback_job_id)
+         WHERE id = $1`,
+        [item.id, actor.id, verifiedJobId],
+      );
+      const linkedOrders = (
+        await db.query<{ order_id: string }>(
+          `SELECT DISTINCT l.order_id
+           FROM order_line_item_links a
+           JOIN order_lines l ON l.id = a.order_line_id
+           JOIN orders o ON o.id = l.order_id
+           WHERE a.item_id = $1 AND a.unlinked_at IS NULL AND o.state = 'awaiting_samples'`,
+          [item.id],
+        )
+      ).rows;
+      for (const ord of linkedOrders) {
+        await readyOrder(db, ord.order_id);
+      }
+    }
     await audit(db, actor, "verify_label_readback", "warehouse_items", item.id, { code: item.code });
     return { target_type: "item" as const, target_id: item.id, code: item.code };
   }
-  const loc = (await db.query<{ id: string; code: string }>("select id, code from storage_locations where upper(code)=$1", [expected])).rows[0];
+  const loc = (await db.query<{ id: string; code: string; warehouse_id: string | null }>("select id, code, warehouse_id from storage_locations where upper(code)=$1", [expected])).rows[0];
   if (loc) {
+    await assertWarehouseScopeForId(
+      db,
+      actor,
+      loc.warehouse_id,
+      "You do not have access to verify labels in this warehouse.",
+    );
     await audit(db, actor, "verify_label_readback", "storage_locations", loc.id, { code: loc.code });
     return { target_type: "location" as const, target_id: loc.id, code: loc.code };
   }
