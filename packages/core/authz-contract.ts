@@ -84,6 +84,9 @@ export const ACTION_CATALOG = {
   "warehouse.intake": { domain: "warehouse", roles: staffAccess.intake, requiresWarehouseScope: true },
   "warehouse.claim_decide": { domain: "warehouse", roles: ["receiver", "warehouse_admin", "super_admin"], requiresWarehouseScope: true },
   "warehouse.print": { domain: "warehouse", roles: staffAccess.intake, requiresWarehouseScope: true },
+  "labels.template_manage": { domain: "warehouse", roles: ["super_admin", "warehouse_admin"], requiresWarehouseScope: true },
+  "labels.template_publish": { domain: "warehouse", roles: ["super_admin", "warehouse_admin"], requiresWarehouseScope: true },
+  "labels.printer_configure": { domain: "warehouse", roles: ["super_admin", "warehouse_admin"], requiresWarehouseScope: true },
   "warehouse.move": { domain: "warehouse", roles: staffAccess.intake, requiresWarehouseScope: true },
   "warehouse.stocktake_entry": { domain: "warehouse", roles: staffAccess.intake, requiresWarehouseScope: true },
   "warehouse.stocktake_approve": {
@@ -217,6 +220,7 @@ export const ADMIN_DIRECT_ROUTE_ROLES: Record<string, readonly StaffRole[]> = {
   "/admin/inquiries": ["super_admin", "support", "reviewer"],
   "/admin/instructions": ["super_admin", "support"],
   "/admin/templates": ["super_admin"],
+  "/admin/label-templates": ["super_admin", "warehouse_admin"],
   "/admin/shipping-rates": ["super_admin"],
   "/admin/config": ["super_admin"],
   "/admin/legal": ["super_admin"],

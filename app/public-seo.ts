@@ -264,6 +264,7 @@ const PORTAL_ROUTE_TITLES: Record<string, string> = {
   "/admin/measurement-templates": "动态测量图模板编辑器 · 运营管理后台",
   "/admin/categories": "品类与服务 · 运营管理后台",
   "/admin/templates": "检查模板 · 运营管理后台",
+  "/admin/label-templates": "标签模板、打印桥接与扫码回读 · 运营管理后台",
   "/admin/settings": "仓址与模板 · 运营管理后台",
   "/admin/storage/locations": "库位管理 · 运营管理后台",
   "/admin/shipping-rates": "运费费率 · 运营管理后台",

@@ -6,6 +6,7 @@ import { appOrigin } from "./auth";
 import { audit, extractReceivingCode, guard, one, resolveReceivingProfile, resolveSampleCode, role, uuid, type Actor } from "./common";
 import { lookup, waybill } from "./intake";
 import { sampleCodePattern } from "./portal-routes";
+import { computeEffectiveStaffPermissions } from "./rbac-admin";
 
 export const labelSizeEnum = z.enum(["standard_80x50", "compact_50x30", "shelf_100x60"]);
 export type LabelSize = z.infer<typeof labelSizeEnum>;
@@ -483,7 +484,8 @@ export function decodeQrMatrix(matrix: boolean[][]): string | null {
 export async function renderLabelPng(
   code: string,
   targetType: "package" | "item" | "location",
-  size: LabelSize = "standard_80x50"
+  size: LabelSize = "standard_80x50",
+  options: { labelTitle?: string; testBanner?: boolean } = {}
 ): Promise<Buffer> {
   const baseDims =
     size === "compact_50x30"
@@ -498,7 +500,8 @@ export async function renderLabelPng(
   const qrSize = qr.length;
   const barcode = encodeCode128B(cleanCode);
   const typeLabel =
-    targetType === "package" ? "PACKAGE" : targetType === "location" ? "LOCATION" : "SAMPLE";
+    options.labelTitle ??
+    (targetType === "package" ? "PACKAGE" : targetType === "location" ? "LOCATION" : "SAMPLE");
 
   // Ensure narrowest bar module is >= 2px AND full 10X quiet zones fit with >= 16px margin on both sides
   const minRequiredWidth = barcode.length * 2 + 32;
@@ -545,8 +548,13 @@ export async function renderLabelPng(
   const availableTextWidth = Math.max(120, dims.width - textX - 16);
   const codeFontSize = Math.max(12, Math.min(maxCodeFontSize, Math.floor((availableTextWidth / Math.max(8, cleanCode.length)) * 1.65)));
 
+  const testStrip = options.testBanner
+    ? `<rect x="${textX}" y="${Math.floor(dims.height * 0.04)}" width="${Math.max(120, dims.width - textX - 16)}" height="22" rx="4" fill="#991b1b"/><text x="${textX + 8}" y="${Math.floor(dims.height * 0.04) + 16}" font-family="sans-serif" font-size="12" font-weight="bold" fill="#ffffff">TEST ONLY - NOT FOR PRODUCTION</text>`
+    : "";
+
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${dims.width}" height="${dims.height}" viewBox="0 0 ${dims.width} ${dims.height}">
     <rect width="100%" height="100%" fill="#ffffff"/>
+    ${testStrip}
     ${rects.join("")}
     <text x="${textX}" y="${Math.floor(dims.height * 0.28)}" font-family="monospace, sans-serif" font-size="${codeFontSize}" font-weight="bold" fill="#000000">${escapedCode}</text>
     <text x="${textX}" y="${Math.floor(dims.height * 0.44)}" font-family="sans-serif" font-size="14" font-weight="bold" fill="#334155">QC WAREHOUSE - ${escapedType}</text>
@@ -846,6 +854,7 @@ export async function scanWarehouseCode(db: DB, actor: Actor, rawCode: string, c
   role(actor, "receiver", "warehouse_admin", "inspector", "reviewer", "super_admin");
   const code = rawCode.trim();
   guard(code.length >= 3 && code.length <= 80, "SCAN_CODE_INVALID", "Enter a valid package, item, location, or tracking code.", 422);
+  guard(!/^TEST-/i.test(code), "TEST_LABEL_NOT_FOR_PRODUCTION", "Test print labels cannot enter production warehouse workflows.", 422);
 
   if (/^P(?:\d{5,8}|-[A-Z0-9-]{3,64})$/i.test(code)) {
     const normalized = code.toUpperCase();
@@ -1389,13 +1398,43 @@ export async function printLabels(
   };
 }
 
+async function assertPrintFileWarehouseScope(db: DB, actor: Actor, printId: string): Promise<void> {
+  if (actor.roles.includes("super_admin")) return;
+  const pj = (await db.query<{ warehouse_id: string | null }>(`SELECT warehouse_id FROM label_print_jobs WHERE id = $1`, [printId])).rows[0];
+  if (!pj?.warehouse_id) return;
+  const eff = await computeEffectiveStaffPermissions(db, actor);
+  const customScopeCount = (
+    await db.query<{ n: number }>(
+      `select count(*)::int n from staff_custom_role_assignments a join rbac_roles r on r.id=a.role_id
+       where a.user_id=$1 and r.status='active' and cardinality(a.warehouse_scope)>0`,
+      [actor.id],
+    )
+  ).rows[0]?.n ?? 0;
+  const profileLen = (
+    await db.query<{ n: number }>(
+      `select coalesce(cardinality(allowed_warehouse_ids),0)::int n from staff_profiles where user_id=$1`,
+      [actor.id],
+    )
+  ).rows[0]?.n ?? 0;
+  if (customScopeCount > 0 || profileLen > 0) {
+    guard(
+      eff.allowed_warehouse_ids.includes(pj.warehouse_id),
+      "WAREHOUSE_SCOPE_DENIED",
+      "You do not have access to download labels for this warehouse.",
+      403,
+    );
+  }
+}
+
 export async function readLabelPdf(db: DB, actor: Actor, printId: string) {
   role(actor, "receiver", "warehouse_admin", "inspector", "super_admin");
+  await assertPrintFileWarehouseScope(db, actor, printId);
   return one<{ data: Buffer; mime: string }>(db, "select data,mime from private_files where key=$1", ["labels/" + printId]);
 }
 
 export async function readLabelPreviewPng(db: DB, actor: Actor, printId: string) {
   role(actor, "receiver", "warehouse_admin", "inspector", "super_admin");
+  await assertPrintFileWarehouseScope(db, actor, printId);
   return one<{ data: Buffer; mime: string }>(db, "select data,mime from private_files where key=$1", ["labels/" + printId + ".png"]);
 }
 
@@ -1410,6 +1449,12 @@ export async function verifyLabelReadback(
   if (input.expected_codes?.length || input.scanned_codes?.length) {
     const expectedList = (input.expected_codes ?? []).map(c => c.trim().toUpperCase());
     const scannedList = (input.scanned_codes ?? []).map(c => c.trim().toUpperCase());
+    guard(
+      !expectedList.some(c => /^TEST-/.test(c)) && !scannedList.some(c => /^TEST-/.test(c)),
+      "TEST_LABEL_NOT_FOR_PRODUCTION",
+      "Test print labels cannot enter production readback verification.",
+      422
+    );
     guard(expectedList.length > 0 && scannedList.length > 0, "SCAN_CODE_INVALID", "Provide expected_codes and scanned_codes.", 422);
     const missing = expectedList.filter(c => !scannedList.includes(c));
     const unexpected = scannedList.filter(c => !expectedList.includes(c));
@@ -1430,6 +1475,12 @@ export async function verifyLabelReadback(
   const expected = (input.expected_code ?? "").trim().toUpperCase();
   const scanned = (input.scanned_code ?? "").trim().toUpperCase();
   guard(expected.length >= 3 && scanned.length >= 3, "SCAN_CODE_INVALID", "Provide expected_code and scanned_code.", 422);
+  guard(
+    !/^TEST-/.test(expected) && !/^TEST-/.test(scanned),
+    "TEST_LABEL_NOT_FOR_PRODUCTION",
+    "Test print labels cannot enter production readback verification.",
+    422
+  );
   guard(expected === scanned, "LABEL_READBACK_MISMATCH", "Scanned label code does not match the expected object code.", 409);
   const single = await verifySingleReadback(db, actor, expected);
   return { verified: true, ...single };

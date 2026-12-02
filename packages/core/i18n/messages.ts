@@ -287,6 +287,20 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.REPORT_ALREADY_PUBLISHED_USE_REVISION", "The inspection report has already been published. Direct approval is disabled; handle via post-publish revision authorization.", "报告已正式发布，禁止直接确认覆盖；须走发布后修订与客户授权流程。"),
   entry("error.INSTRUCTION_ALREADY_APPROVED_OR_PAID", "Approved, paid, or closed instructions cannot be cancelled or superseded directly.", "已批准、已付款或已完结的指令不可直接取消或替代。"),
   entry("error.ORDER_NOT_PAID", "Complete base order payment before issuing a paid supplemental instruction charge or refund adjustment.", "请先完成主订单付款，再签发或授权涉及费用的追加指令补款或减免。"),
+
+  // Wave 41 Label Templates, Controlled Local Print Bridge & Readback Error Codes
+  entry("error.LABEL_TEMPLATE_VALIDATION_FAILED", "Label template failed geometry, barcode quiet-zone, overlap, or privacy field checks.", "内部标签模板未通过尺寸、条码最小宽度/静区、元素重叠或隐私字段安全校验。"),
+  entry("error.LABEL_TEMPLATE_IMMUTABLE", "Published or archived label template versions cannot be edited in place; create a new draft version.", "已发布或归档的标签模板版本不可原地修改，请基于历史创建新草稿版本。"),
+  entry("error.CARRIER_WAYBILL_FORBIDDEN", "Internal warehouse templates must not mimic or redraw external carrier waybills.", "仓库内部热敏标签禁止模仿、重绘或伪造外部承运商电子面单。"),
+  entry("error.PRINT_BRIDGE_ENDPOINT_INVALID", "Local print bridge endpoint must use http/https on 127.0.0.1 or localhost with an explicit port.", "本地打印桥接地址仅允许绑定 127.0.0.1 或 localhost 回环地址及显式端口，禁止指向任意内网或外部主机。"),
+  entry("error.PRINTER_OFFLINE_USE_FALLBACK", "Configured thermal printer bridge is offline or unpaired; retry with browser PDF 100%-scale fallback.", "目标热敏打印机当前离线、未批准或未完成配对，请改用浏览器/PDF 100% 实际尺寸备用打印。"),
+  entry("error.PRINT_JOB_NO_FAILED_ITEMS", "No failed stickers remain on this print job; already printed or verified stickers will not be re-dispatched.", "当前打印任务没有失败标签待重试，系统不会重复提交已成功打印或已核验的标签。"),
+  entry("error.PRINT_JOB_NOT_CANCELLABLE", "Only unexecuted print jobs in generated or queued state can be cancelled.", "仅未下发执行的已生成或排队中打印任务允许取消。"),
+  entry("error.TEST_LABEL_NOT_FOR_PRODUCTION", "Test print barcodes (TEST-*) cannot enter production warehouse receiving, inspection, or dispatch workflows.", "测试打印条码（TEST-*）禁止进入正式收货、质检、库位或发运回读核验流程。"),
+  entry("error.REPRINT_REASON_REQUIRED", "Provide an explicit reprint reason when reprinting an existing label; no duplicate entity ID will be created.", "重打已有标签必须填写明确原因；重打会作废旧贴纸并保留原实物唯一编号。"),
+  entry("error.WAREHOUSE_SCOPE_DENIED", "Your account does not have permission for this warehouse's printers, templates, or print jobs.", "当前账号无权访问或操作所属仓库之外的打印机、标签模板或打印任务。"),
+  entry("error.BRIDGE_AUTH_FAILED", "Local print bridge HMAC signature or dispatch ticket verification failed.", "本地打印桥接 HMAC 签名或短期下发凭据校验未通过。"),
+  entry("error.LABEL_READBACK_MISMATCH", "Scanned barcode or QR payload does not match any active sticker on the target object or print job.", "扫码回读内容与目标实物或打印任务的有效贴纸编号不一致，请复核贴标是否正确。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

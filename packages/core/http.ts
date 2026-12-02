@@ -39,6 +39,7 @@ import { normalizeLocaleTag } from "./locale-contract";
 import { approveAndSendStructuredManualQuote, confirmGuestInquiryVerification, declinePublicManualQuoteByToken, getAdminInquiryDetail, getPublicManualQuoteByToken, listAdminInquiries, saveStructuredManualQuoteDraft, startGuestInquiryVerification, submitStructuredInquiry, submitStructuredManualQuote, updateAdminInquiry, withdrawStructuredManualQuote } from "./inquiries-manual-quotes";
 import { acceptManualQuoteSchema, declineMyManualQuote, declineMyManualQuoteSchema, executeAcceptManualQuote, getMyManualQuotePreview, listMyManualQuotes } from "./manual-quote-claims";
 import { assessOrderInstruction, authorizeInstructionSchema, authorizeOrderInstruction, cancelInstructionSchema, cancelOrderInstruction, clarifyInstructionSchema, createOrderInstructionSchema, getCustomerInstructionDetail, getStaffInstructionDetail, listOrderInstructionsForCustomer, listStaffInstructions, requestInstructionClarification, respondToInstructionClarification, saveManualInstructionTranslation, staffAssessInstructionSchema, staffClarificationSchema, staffSaveTranslationSchema, staffSupersedeInstructionSchema, submitOrderInstruction, supersedeOrderInstruction } from "./order-instructions";
+import { archiveTemplateVersion, bridgeAckSchema, cancelPrintJob, cloneLabelTemplate, createLabelTemplate, createPrintJob, createTemplateDraftVersion, getLabelTemplateDetail, getPrintJobDetail, jobReadbackSchema, listLabelTemplates, listPrinterDevices, listPrintJobs, pairPrinterBridge, publishTemplateVersion, recordBridgeAck, reprintJobSchema, reprintPrintJobItems, retryFailedPrintJobItems, testPrintLabelTemplate, updateTemplateDraftVersion, upsertPrinterDeviceConfig, verifyPrintJobReadback, voidPrintItemSchema, voidPrintJobItem } from "./label-templates";
 import { addCartServiceGroup, addCartServiceGroupSchema, b2bProfileUpdateSchema, createCommerceCart, createCommerceCartSchema, freezeCartQuoteReceivableLinkSchema, freezeCommerceQuoteReceivableLink, getAdminCustomerB2bProfile, getCommerceCart, getCustomerB2bProfile, listCustomerProductHistory, precipitateCustomerProductHistory, precipitateHistoryProductSchema, resolveReceivingCodeAttribution, rotateCustomerReceivingCode, rotateReceivingCodeSchema, splitCustomerProductHistory, splitHistoryProductSchema, staffCustomerRestrictionSchema, updateAdminCustomerRestriction, updateCustomerB2bProfile, updateCustomerProductHistory, updateHistoryProductSchema } from "./commerce-domain";
 import { addCartFromHistorySchema, addCartFromProductHistory, applyCartModulesBatch, applyModulesBatchSchema, cartCheckoutSchema, deleteCartServiceGroup, duplicateCartServiceGroup, getActiveCustomerCart, getCustomerCommerceCatalog, listCustomerCallableGoldenSamples, listCustomerCommerceCarts, prepareCartCheckout, repriceCartSchema, repriceCommerceCart, updateCartServiceGroup, updateCartServiceGroupSchema, updateCommerceCart, updateCommerceCartSchema } from "./commerce-cart";
 import { cartPayInputSchema, executeCartPayment, executeRenewCartOrderQuote, getOrderPaymentContext, releaseExpiredCartCheckout, renewCartOrderQuoteSchema } from "./commerce-checkout";
@@ -3670,6 +3671,99 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const staffInstrSupersede=path.match(/^\/staff\/instructions\/([a-f0-9-]{36})\/supersede$/i);
   if(method==="POST" && staffInstrSupersede) {
     return extraWrite(req,path,actor,staffSupersedeInstructionSchema,(db,a,b)=>supersedeOrderInstruction(db,a,idSchema.parse(staffInstrSupersede[1]),b));
+  }
+
+  // Wave 41 Label Templates, Printer Devices & Print Job Center (TASK-216A)
+  if(method==="GET" && path==="/staff/admin/label-templates") {
+    return json(await transaction(db=>listLabelTemplates(db,actorRequired(actor),{
+      label_type:url.searchParams.get("label_type")??undefined,
+      status:url.searchParams.get("status")??undefined,
+    })));
+  }
+  if(method==="POST" && path==="/staff/admin/label-templates") {
+    return extraWrite(req,path,actor,z.any(),(db,a,b)=>createLabelTemplate(db,a,b),201);
+  }
+  const tplDetailRoute=path.match(/^\/staff\/admin\/label-templates\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && tplDetailRoute) {
+    return json(await transaction(db=>getLabelTemplateDetail(db,actorRequired(actor),idSchema.parse(tplDetailRoute[1]))));
+  }
+  const tplDraftRoute=path.match(/^\/staff\/admin\/label-templates\/([a-f0-9-]{36})\/versions$/i);
+  if(method==="POST" && tplDraftRoute) {
+    return extraWrite(req,path,actor,z.object({base_version_id:idSchema.optional()}),(db,a,b)=>createTemplateDraftVersion(db,a,idSchema.parse(tplDraftRoute[1]),b.base_version_id),201);
+  }
+  const tplCloneRoute=path.match(/^\/staff\/admin\/label-templates\/([a-f0-9-]{36})\/clone$/i);
+  if(method==="POST" && tplCloneRoute) {
+    return extraWrite(req,path,actor,z.object({template_code:z.string().trim().min(3).max(64),name_zh:z.string().trim().optional(),name_en:z.string().trim().optional()}),
+      (db,a,b)=>cloneLabelTemplate(db,a,idSchema.parse(tplCloneRoute[1]),b),201);
+  }
+  const tplTestPrintRoute=path.match(/^\/staff\/admin\/label-templates\/([a-f0-9-]{36})\/test-print$/i);
+  if(method==="POST" && tplTestPrintRoute) {
+    return extraWrite(req,path,actor,z.object({version_id:idSchema.optional()}),(db,a,b)=>testPrintLabelTemplate(db,a,idSchema.parse(tplTestPrintRoute[1]),b.version_id),201);
+  }
+  const tplVerUpdateRoute=path.match(/^\/staff\/admin\/label-templates\/versions\/([a-f0-9-]{36})$/i);
+  if(method==="PATCH" && tplVerUpdateRoute) {
+    return extraWrite(req,path,actor,z.any(),(db,a,b)=>updateTemplateDraftVersion(db,a,idSchema.parse(tplVerUpdateRoute[1]),b));
+  }
+  const tplVerPublishRoute=path.match(/^\/staff\/admin\/label-templates\/versions\/([a-f0-9-]{36})\/publish$/i);
+  if(method==="POST" && tplVerPublishRoute) {
+    return extraWrite(req,path,actor,z.object({}).optional(),(db,a)=>publishTemplateVersion(db,a,idSchema.parse(tplVerPublishRoute[1])));
+  }
+  const tplVerArchiveRoute=path.match(/^\/staff\/admin\/label-templates\/versions\/([a-f0-9-]{36})\/archive$/i);
+  if(method==="POST" && tplVerArchiveRoute) {
+    return extraWrite(req,path,actor,z.object({}).optional(),(db,a)=>archiveTemplateVersion(db,a,idSchema.parse(tplVerArchiveRoute[1])));
+  }
+
+  if(method==="GET" && path==="/staff/admin/printers") {
+    const whId=url.searchParams.get("warehouse_id");
+    return json(await transaction(db=>listPrinterDevices(db,actorRequired(actor),whId?idSchema.parse(whId):null)));
+  }
+  const printerCfgRoute=path.match(/^\/staff\/admin\/printers\/([a-f0-9-]{36})\/config$/i);
+  if(method==="PUT" && printerCfgRoute) {
+    return extraWrite(req,path,actor,z.any(),(db,a,b)=>upsertPrinterDeviceConfig(db,a,idSchema.parse(printerCfgRoute[1]),b));
+  }
+  const printerPairRoute=path.match(/^\/staff\/admin\/printers\/([a-f0-9-]{36})\/pair-bridge$/i);
+  if(method==="POST" && printerPairRoute) {
+    return extraWrite(req,path,actor,z.object({ttl_minutes:z.number().int().min(5).max(60).optional()}),
+      (db,a,b)=>pairPrinterBridge(db,a,idSchema.parse(printerPairRoute[1]),b.ttl_minutes),201);
+  }
+
+  if(method==="GET" && path==="/staff/print-jobs") {
+    return json(await transaction(db=>listPrintJobs(db,actorRequired(actor),{
+      status:url.searchParams.get("status")??undefined,
+      label_type:url.searchParams.get("label_type")??undefined,
+    })));
+  }
+  if(method==="POST" && path==="/staff/print-jobs") {
+    return extraWrite(req,path,actor,z.any(),(db,a,b)=>createPrintJob(db,a,b),201);
+  }
+  const pjDetailRoute=path.match(/^\/staff\/print-jobs\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && pjDetailRoute) {
+    return json(await transaction(db=>getPrintJobDetail(db,actorRequired(actor),idSchema.parse(pjDetailRoute[1]))));
+  }
+  const pjAckRoute=path.match(/^\/staff\/print-jobs\/([a-f0-9-]{36})\/bridge-ack$/i);
+  if(method==="POST" && pjAckRoute) {
+    return extraWrite(req,path,actor,bridgeAckSchema,(db,a,b)=>recordBridgeAck(db,a,idSchema.parse(pjAckRoute[1]),b));
+  }
+  const pjRetryRoute=path.match(/^\/staff\/print-jobs\/([a-f0-9-]{36})\/retry-failed$/i);
+  if(method==="POST" && pjRetryRoute) {
+    return extraWrite(req,path,actor,z.object({}).optional(),(db,a)=>retryFailedPrintJobItems(db,a,idSchema.parse(pjRetryRoute[1])));
+  }
+  const pjCancelRoute=path.match(/^\/staff\/print-jobs\/([a-f0-9-]{36})\/cancel$/i);
+  if(method==="POST" && pjCancelRoute) {
+    return extraWrite(req,path,actor,z.object({reason:z.string().trim().max(300).optional()}),
+      (db,a,b)=>cancelPrintJob(db,a,idSchema.parse(pjCancelRoute[1]),b.reason));
+  }
+  const pjReprintRoute=path.match(/^\/staff\/print-jobs\/([a-f0-9-]{36})\/reprint$/i);
+  if(method==="POST" && pjReprintRoute) {
+    return extraWrite(req,path,actor,reprintJobSchema,(db,a,b)=>reprintPrintJobItems(db,a,idSchema.parse(pjReprintRoute[1]),b),201);
+  }
+  const pjReadbackRoute=path.match(/^\/staff\/print-jobs\/([a-f0-9-]{36})\/readback$/i);
+  if(method==="POST" && pjReadbackRoute) {
+    return extraWrite(req,path,actor,jobReadbackSchema,(db,a,b)=>verifyPrintJobReadback(db,a,idSchema.parse(pjReadbackRoute[1]),b));
+  }
+  const pjVoidItemRoute=path.match(/^\/staff\/print-jobs\/items\/([a-f0-9-]{36})\/void$/i);
+  if(method==="POST" && pjVoidItemRoute) {
+    return extraWrite(req,path,actor,voidPrintItemSchema,(db,a,b)=>voidPrintJobItem(db,a,idSchema.parse(pjVoidItemRoute[1]),b));
   }
 
   return null;
