@@ -16,6 +16,7 @@ import { AdminPricingDesk } from "./admin-pricing";
 import { AdminTranslationsDesk } from "./admin-translations";
 import { AdminWebsiteDesk } from "./admin-website";
 import { AdminInquiriesDesk } from "./admin-inquiries";
+import { AdminInstructionsDesk } from "./admin-instructions";
 import { ROLE_ZH } from "./admin-labels";
 import { AdminDisposalDetail, AdminIncidentDetail, AdminInspectionsWorkbench, AdminInspectionTaskDetail } from "./admin-operations";
 import { AdminMediaCenterDesk, AdminMediaDetailDesk } from "./admin-media";
@@ -167,6 +168,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="admin-pricing") content=<AdminPricingDesk actor={a}/>;
   else if(route.view==="admin-website") content=<AdminWebsiteDesk actor={a}/>;
   else if(route.view==="admin-inquiries") content=<AdminInquiriesDesk actor={a}/>;
+  else if(route.view==="admin-instructions") content=<AdminInstructionsDesk actor={a}/>;
   else if(route.view==="staff-notifications") content=<StaffNotificationInbox actor={a} area={route.area as "warehouse"|"admin"}/>;
   else if(route.view==="warehouse-scan") content=<WarehouseScan actor={a}/>;
   else if(route.view==="warehouse-item") content=<WarehouseItemView code={route.id} actor={a}/>;

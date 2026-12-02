@@ -1325,6 +1325,10 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
         [job.id],
       );
       await syncCompletedTranslationJobToDynamicFields(db, job.id);
+    if (job.entity_type === "order_inspection_instructions") {
+      const { syncCompletedInstructionTranslationJob } = await import("./order-instructions");
+      await syncCompletedInstructionTranslationJob(db, job.id);
+    }
       return { skip: true as const, cancelled: true };
     }
 
@@ -1539,6 +1543,10 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
         [job.id, cacheHits, cachedJobStatus],
       );
       await syncCompletedTranslationJobToDynamicFields(db, job.id);
+    if (job.entity_type === "order_inspection_instructions") {
+      const { syncCompletedInstructionTranslationJob } = await import("./order-instructions");
+      await syncCompletedInstructionTranslationJob(db, job.id);
+    }
       return { skip: true as const, cachedOnly: true };
     }
 
@@ -1859,6 +1867,10 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
         [job.id, nextJobStatus, usedFallback, cacheHits, attemptedProviderCalls, callResult.errorCode, callResult.errorSummary],
       );
       await syncCompletedTranslationJobToDynamicFields(db, job.id);
+    if (job.entity_type === "order_inspection_instructions") {
+      const { syncCompletedInstructionTranslationJob } = await import("./order-instructions");
+      await syncCompletedInstructionTranslationJob(db, job.id);
+    }
       return { skip: false, status: nextJobStatus, invocation_id: inv.id };
     }
 
@@ -1966,6 +1978,10 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
       [job.id, finalJobStatus, usedFallback, cacheHits, attemptedProviderCalls, rejectedCount],
     );
     await syncCompletedTranslationJobToDynamicFields(db, job.id);
+    if (job.entity_type === "order_inspection_instructions") {
+      const { syncCompletedInstructionTranslationJob } = await import("./order-instructions");
+      await syncCompletedInstructionTranslationJob(db, job.id);
+    }
 
     return {
       skip: false,

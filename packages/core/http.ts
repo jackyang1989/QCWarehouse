@@ -38,6 +38,7 @@ import { claimAnonymousEstimateDraft, listCustomerDraftClaims, previewAnonymousD
 import { normalizeLocaleTag } from "./locale-contract";
 import { approveAndSendStructuredManualQuote, confirmGuestInquiryVerification, declinePublicManualQuoteByToken, getAdminInquiryDetail, getPublicManualQuoteByToken, listAdminInquiries, saveStructuredManualQuoteDraft, startGuestInquiryVerification, submitStructuredInquiry, submitStructuredManualQuote, updateAdminInquiry, withdrawStructuredManualQuote } from "./inquiries-manual-quotes";
 import { acceptManualQuoteSchema, declineMyManualQuote, declineMyManualQuoteSchema, executeAcceptManualQuote, getMyManualQuotePreview, listMyManualQuotes } from "./manual-quote-claims";
+import { assessOrderInstruction, authorizeInstructionSchema, authorizeOrderInstruction, cancelInstructionSchema, cancelOrderInstruction, clarifyInstructionSchema, createOrderInstructionSchema, getCustomerInstructionDetail, getStaffInstructionDetail, listOrderInstructionsForCustomer, listStaffInstructions, requestInstructionClarification, respondToInstructionClarification, saveManualInstructionTranslation, staffAssessInstructionSchema, staffClarificationSchema, staffSaveTranslationSchema, staffSupersedeInstructionSchema, submitOrderInstruction, supersedeOrderInstruction } from "./order-instructions";
 import { addCartServiceGroup, addCartServiceGroupSchema, b2bProfileUpdateSchema, createCommerceCart, createCommerceCartSchema, freezeCartQuoteReceivableLinkSchema, freezeCommerceQuoteReceivableLink, getAdminCustomerB2bProfile, getCommerceCart, getCustomerB2bProfile, listCustomerProductHistory, precipitateCustomerProductHistory, precipitateHistoryProductSchema, resolveReceivingCodeAttribution, rotateCustomerReceivingCode, rotateReceivingCodeSchema, splitCustomerProductHistory, splitHistoryProductSchema, staffCustomerRestrictionSchema, updateAdminCustomerRestriction, updateCustomerB2bProfile, updateCustomerProductHistory, updateHistoryProductSchema } from "./commerce-domain";
 import { addCartFromHistorySchema, addCartFromProductHistory, applyCartModulesBatch, applyModulesBatchSchema, cartCheckoutSchema, deleteCartServiceGroup, duplicateCartServiceGroup, getActiveCustomerCart, getCustomerCommerceCatalog, listCustomerCallableGoldenSamples, listCustomerCommerceCarts, prepareCartCheckout, repriceCartSchema, repriceCommerceCart, updateCartServiceGroup, updateCartServiceGroupSchema, updateCommerceCart, updateCommerceCartSchema } from "./commerce-cart";
 import { cartPayInputSchema, executeCartPayment, executeRenewCartOrderQuote, getOrderPaymentContext, releaseExpiredCartCheckout, renewCartOrderQuoteSchema } from "./commerce-checkout";
@@ -1173,8 +1174,11 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="POST" && manual) return extraWrite(req,path,actor,z.object({revision:revSchema,reason:z.string().trim().min(4).max(1200)}),
     (db,a,b)=>requestManualQuote(db,a,idSchema.parse(manual[1]),b.revision,b.reason));
   const orderInstruction=path.match(/^\/orders\/([a-f0-9-]{36})\/inspection-instructions$/i);
-  if(method==="POST"&&orderInstruction) return extraWrite(req,path,actor,orderInstructionRequest,
-    (db,a,b)=>requestOrderInstruction(db,a,idSchema.parse(orderInstruction[1]),b.body),201);
+  if(method==="GET"&&orderInstruction) {
+    return json(await transaction(db=>listOrderInstructionsForCustomer(db,actorRequired(actor),idSchema.parse(orderInstruction[1]))));
+  }
+  if(method==="POST"&&orderInstruction) return extraWrite(req,path,actor,createOrderInstructionSchema,
+    (db,a,b)=>submitOrderInstruction(db,a,idSchema.parse(orderInstruction[1]),b),201);
   if(method==="GET" && path==="/me/cases") {
     const query=customerCaseQuery.parse(Object.fromEntries(url.searchParams));
     return json(await transaction(db=>customerCaseHistory(db,actorRequired(actor),query)));
@@ -3623,6 +3627,51 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return json(await transaction(db=>resolveReceivingCodeAttribution(db,actorRequired(actor),codeParam)));
   }
 
+  const custInstrDetail=path.match(/^\/me\/instructions\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && custInstrDetail) {
+    return json(await transaction(db=>getCustomerInstructionDetail(db,actorRequired(actor),idSchema.parse(custInstrDetail[1]))));
+  }
+  const custInstrClarify=path.match(/^\/me\/instructions\/([a-f0-9-]{36})\/clarify$/i);
+  if(method==="POST" && custInstrClarify) {
+    return extraWrite(req,path,actor,clarifyInstructionSchema,(db,a,b)=>respondToInstructionClarification(db,a,idSchema.parse(custInstrClarify[1]),b));
+  }
+  const custInstrAuthorize=path.match(/^\/me\/instructions\/([a-f0-9-]{36})\/authorize$/i);
+  if(method==="POST" && custInstrAuthorize) {
+    return extraWrite(req,path,actor,authorizeInstructionSchema,(db,a,b)=>authorizeOrderInstruction(db,a,idSchema.parse(custInstrAuthorize[1]),b));
+  }
+  const custInstrCancel=path.match(/^\/me\/instructions\/([a-f0-9-]{36})\/cancel$/i);
+  if(method==="POST" && custInstrCancel) {
+    return extraWrite(req,path,actor,cancelInstructionSchema,(db,a,b)=>cancelOrderInstruction(db,a,idSchema.parse(custInstrCancel[1]),b));
+  }
+  if(method==="GET" && path==="/staff/instructions") {
+    const q={
+      status:url.searchParams.get("status")??undefined,
+      order_id:url.searchParams.get("order_id")??undefined,
+      q:url.searchParams.get("q")??undefined,
+    };
+    return json(await transaction(db=>listStaffInstructions(db,actorRequired(actor),q)));
+  }
+  const staffInstrDetail=path.match(/^\/staff\/instructions\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && staffInstrDetail) {
+    return json(await transaction(db=>getStaffInstructionDetail(db,actorRequired(actor),idSchema.parse(staffInstrDetail[1]))));
+  }
+  const staffInstrTr=path.match(/^\/staff\/instructions\/([a-f0-9-]{36})\/translations$/i);
+  if(method==="POST" && staffInstrTr) {
+    return extraWrite(req,path,actor,staffSaveTranslationSchema,(db,a,b)=>saveManualInstructionTranslation(db,a,idSchema.parse(staffInstrTr[1]),b),201);
+  }
+  const staffInstrClarify=path.match(/^\/staff\/instructions\/([a-f0-9-]{36})\/clarification$/i);
+  if(method==="POST" && staffInstrClarify) {
+    return extraWrite(req,path,actor,staffClarificationSchema,(db,a,b)=>requestInstructionClarification(db,a,idSchema.parse(staffInstrClarify[1]),b));
+  }
+  const staffInstrAssess=path.match(/^\/staff\/instructions\/([a-f0-9-]{36})\/assess$/i);
+  if(method==="POST" && staffInstrAssess) {
+    return extraWrite(req,path,actor,staffAssessInstructionSchema,(db,a,b)=>assessOrderInstruction(db,a,idSchema.parse(staffInstrAssess[1]),b,staffSessionHash));
+  }
+  const staffInstrSupersede=path.match(/^\/staff\/instructions\/([a-f0-9-]{36})\/supersede$/i);
+  if(method==="POST" && staffInstrSupersede) {
+    return extraWrite(req,path,actor,staffSupersedeInstructionSchema,(db,a,b)=>supersedeOrderInstruction(db,a,idSchema.parse(staffInstrSupersede[1]),b));
+  }
+
   return null;
 }
 async function extraWrite<S extends z.ZodType>(req:Request,path:string,actor:Actor|null,schema:S,run:(db:DB,actor:Actor,data:z.output<S>)=>Promise<unknown>,status=200) {
@@ -3700,6 +3749,7 @@ async function dispatch(db:DB,actor:Actor,id:string,op:string,b:Record<string,an
       refunded_cents:x.refunded_cents,order_ids:x.order_ids,
       ...(x.posted_at?{posted_at:x.posted_at}:{}),
       ...(x.batch_id?{batch_id:x.batch_id}:{}),
+      ...(x.instruction_id?{instruction_id:x.instruction_id}:{}),
       ...(x.latest_attempt_state?{latest_attempt_state:x.latest_attempt_state}:{}),
     }))};
     case "references": return {items:await referenceSamples(db,actor)};

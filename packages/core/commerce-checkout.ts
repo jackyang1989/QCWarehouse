@@ -1022,17 +1022,21 @@ export async function executeCartPayment(
           accepted: true,
         }));
 
-        // Re-quote existing unpaid order after expiry or confirmed price/locale change
+        // Re-quote existing unpaid order after expiry or confirmed price/locale change (excluding scope/instruction supplements)
         await db.query(
           `UPDATE charge_items c SET voided_at = now()
            FROM inspection_quotes q
-           WHERE q.id = c.inspection_quote_id AND q.order_id = $1 AND c.applied_payment_id IS NULL AND c.voided_at IS NULL`,
+           WHERE q.id = c.inspection_quote_id AND q.order_id = $1
+             AND c.instruction_id IS NULL AND c.scope_revision_id IS NULL
+             AND c.applied_payment_id IS NULL AND c.voided_at IS NULL`,
           [existingOrder.id],
         );
         await db.query(
           `UPDATE payments p SET state = 'canceled', updated_at = now()
            FROM charge_items c JOIN inspection_quotes q ON q.id = c.inspection_quote_id
-           WHERE p.charge_item_id = c.id AND q.order_id = $1 AND p.state = 'requires_payment'`,
+           WHERE p.charge_item_id = c.id AND q.order_id = $1
+             AND c.instruction_id IS NULL AND c.scope_revision_id IS NULL
+             AND p.state = 'requires_payment'`,
           [existingOrder.id],
         );
         await db.query(
@@ -1723,7 +1727,9 @@ export async function releaseExpiredCartCheckout(db: DB, actor: Actor, cartId: s
         await db.query(
           `SELECT 1 FROM charge_items c
            JOIN inspection_quotes q ON q.id = c.inspection_quote_id
-           WHERE q.order_id = $1 AND c.org_id = $2 AND c.voided_at IS NULL
+           WHERE q.order_id = $1 AND c.org_id = $2
+             AND c.instruction_id IS NULL AND c.scope_revision_id IS NULL
+             AND c.voided_at IS NULL
              AND (${unresolvedQuotePayment})`,
           [order.id, orgId],
         )
@@ -1733,14 +1739,18 @@ export async function releaseExpiredCartCheckout(db: DB, actor: Actor, cartId: s
       await db.query(
         `UPDATE charge_items c SET voided_at = now()
          FROM inspection_quotes q
-         WHERE q.id = c.inspection_quote_id AND q.order_id = $1 AND c.applied_payment_id IS NULL AND c.voided_at IS NULL`,
+         WHERE q.id = c.inspection_quote_id AND q.order_id = $1
+           AND c.instruction_id IS NULL AND c.scope_revision_id IS NULL
+           AND c.applied_payment_id IS NULL AND c.voided_at IS NULL`,
         [order.id],
       );
       await db.query(
         `UPDATE payments p SET state = 'canceled', updated_at = now()
          FROM charge_items c
          JOIN inspection_quotes q ON q.id = c.inspection_quote_id
-         WHERE p.charge_item_id = c.id AND q.order_id = $1 AND p.state = 'requires_payment'`,
+         WHERE p.charge_item_id = c.id AND q.order_id = $1
+           AND c.instruction_id IS NULL AND c.scope_revision_id IS NULL
+           AND p.state = 'requires_payment'`,
         [order.id],
       );
     }
@@ -1941,13 +1951,17 @@ export async function executeRenewCartOrderQuote(
         await db.query(
           `UPDATE charge_items c SET voided_at = now()
            FROM inspection_quotes q
-           WHERE q.id = c.inspection_quote_id AND q.order_id = $1 AND c.applied_payment_id IS NULL AND c.voided_at IS NULL`,
+           WHERE q.id = c.inspection_quote_id AND q.order_id = $1
+             AND c.instruction_id IS NULL AND c.scope_revision_id IS NULL
+             AND c.applied_payment_id IS NULL AND c.voided_at IS NULL`,
           [order.id],
         );
         await db.query(
           `UPDATE payments p SET state = 'canceled', updated_at = now()
            FROM charge_items c JOIN inspection_quotes q ON q.id = c.inspection_quote_id
-           WHERE p.charge_item_id = c.id AND q.order_id = $1 AND p.state = 'requires_payment'`,
+           WHERE p.charge_item_id = c.id AND q.order_id = $1
+             AND c.instruction_id IS NULL AND c.scope_revision_id IS NULL
+             AND p.state = 'requires_payment'`,
           [order.id],
         );
         await db.query(

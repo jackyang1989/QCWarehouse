@@ -274,6 +274,19 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.INQUIRY_ALREADY_CONVERTED", "This inquiry has already been converted or closed.", "该咨询单已成交建单或关闭，无需重复认领。"),
   entry("error.MANUAL_QUOTE_CART_IMMUTABLE", "Manual-quote carts are bound to the accepted quote version and cannot be repriced, released, or modified as a standard cart.", "人工报价关联的购物车已锁定至当前接受的报价版本，不可作为普通购物车改价、编辑服务组或释放。"),
   entry("error.MANUAL_QUOTE_RENEWAL_REQUIRED", "This expired order originated from a structured manual quote. Contact support or request a refreshed manual quote rather than auto-repricing.", "该已过期订单来自结构化人工报价，不支持自动重算标准目录价格，请联系客服重新出具人工报价。"),
+
+  // Wave 40 Customer Instructions, Bidirectional Translation & Scope Authorization Error Codes
+  entry("error.INSTRUCTION_NOT_FOUND", "Inspection instruction or specification change request not found.", "未找到对应的质检追加指令或规格变更申请。"),
+  entry("error.INSTRUCTION_VERSION_STALE", "This instruction assessment or quote version was updated while you were reviewing it. Refresh and review the latest version.", "该追加指令的评估或报价版本已更新，请刷新后确认最新版本。"),
+  entry("error.INSTRUCTION_NOT_ACTIONABLE", "This instruction is not in an actionable state for the requested operation.", "当前追加指令所处状态不支持执行此操作。"),
+  entry("error.INSTRUCTION_REQUIRES_STRUCTURED_ASSESSMENT", "This instruction involves specification, fee, or execution-stage impact and must be processed through the structured Instructions Workbench.", "该指令涉及规格、费用或执行阶段变更，须通过结构化追加指令工作台完成评估与客户授权，不可直接以简单工单确认替代。"),
+  entry("error.HIGH_RISK_TRANSLATION_UNCONFIRMED", "Confirm the bilingual translation of this high-risk instruction before assessment or customer authorization.", "高风险追加指令或范围评估在确认执行前，必须先人工核对并确认双语译文。"),
+  entry("error.HIGH_RISK_CONFIRMATION_REQUIRED", "Check all required high-risk impact confirmations before authorizing this instruction.", "提交授权前，请勾选所有高风险影响、费用、破坏性测试或仅实测确认项。"),
+  entry("error.TRANSLATION_FACT_INTEGRITY_FAILED", "Translation verification detected altered or missing numbers, units, tolerances, or identifiers.", "译文一致性校验发现数值、单位、公差或业务编号缺失或被改动，已拦截确认。"),
+  entry("error.FEE_WAIVER_APPROVAL_REQUIRED", "Zero-fee paid scope adjustments require authorized super_admin fee-waiver approval with recent MFA.", "付费增项减免至零费用须由超级管理员通过近期二次认证并登记减免原因后批准。"),
+  entry("error.REPORT_ALREADY_PUBLISHED_USE_REVISION", "The inspection report has already been published. Direct approval is disabled; handle via post-publish revision authorization.", "报告已正式发布，禁止直接确认覆盖；须走发布后修订与客户授权流程。"),
+  entry("error.INSTRUCTION_ALREADY_APPROVED_OR_PAID", "Approved, paid, or closed instructions cannot be cancelled or superseded directly.", "已批准、已付款或已完结的指令不可直接取消或替代。"),
+  entry("error.ORDER_NOT_PAID", "Complete base order payment before issuing a paid supplemental instruction charge or refund adjustment.", "请先完成主订单付款，再签发或授权涉及费用的追加指令补款或减免。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

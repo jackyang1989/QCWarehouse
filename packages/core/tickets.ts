@@ -54,33 +54,8 @@ export const staffTicketEvent=z.discriminatedUnion("kind",[
 const instructionOrderStates=["awaiting_payment","awaiting_samples","samples_ready","queued"];
 
 export async function requestOrderInstruction(db:DB,actor:Actor,orderId:string,note:string) {
-  const org=organization(actor);
-  await lock(db,"org:"+org);
-  const order=await one<{state:string}>(db,"select state from orders where id=$1 and org_id=$2 for update",[orderId,org]);
-  guard(!["draft","closed","cancelled"].includes(order.state),"ORDER_INSTRUCTION_UNAVAILABLE",
-    "This order is unavailable for inspection instruction requests.",409);
-  const id=uuid(),public_no=code("C-"),origLocale=inferTextLocale(note);
-  const created=await one(db,`insert into tickets(id,public_no,org_id,order_id,category,subject,next_action_at,details,original_locale,source_channel)
-    values($1,$2,$3,$4,'non_standard_quote','Additional inspection instructions',now()+interval '24 hours',$5,$6,'portal')
-    returning id,public_no,state`,[id,public_no,org,orderId,{order_instruction:true},origLocale]);
-  await append(db,actor,id,"message",note,[],origLocale);
-  await audit(db,actor,"create_ticket","tickets",id,{order_instruction:true});
-  const staffRecipients=await supportQueueRecipients(db,null);
-  if(staffRecipients.length>0) {
-    await emitCommunicationEvent(db,{
-      sourceKind:"auto_event",
-      eventType:"ticket.created",
-      entityType:"tickets",
-      entityId:id,
-      orderId,
-      dedupeKey:`ticket.created:${id}`,
-      metadata:{ticket_id:id,public_no,category:"non_standard_quote"},
-      createdBy:actor.id,
-      channels:["in_app"],
-      recipients:staffRecipients,
-    });
-  }
-  return created;
+  const {submitOrderInstruction}=await import("./order-instructions");
+  return submitOrderInstruction(db,actor,orderId,{body:note});
 }
 
 async function orderAcceptsAdditionalInstructions(db:DB,orderId:string,orgId:string,write=false) {
@@ -194,6 +169,12 @@ export async function caseDetail(db:DB,actor:Actor,id:string,orderNumber:string|
     where p.org_id=$1 limit 1`,[k.org_id])).rows[0]??null:null;
   const linkedPaymentId=actor.kind==="staff"&&typeof k.details?.payment_id==="string"?k.details.payment_id:null;
   const linkedChargeItemId=actor.kind==="staff"&&typeof k.details?.charge_item_id==="string"?k.details.charge_item_id:null;
+  const linkedInstruction=actor.kind==="staff"&&k.details.order_instruction?(
+    await db.query<{id:string;public_no:string;status:string;category:string;fee_delta_cents:number;applied_at:string|null}>(
+      `select id,public_no,status,category,fee_delta_cents,applied_at from order_inspection_instructions where ticket_id=$1 limit 1`,
+      [id],
+    )
+  ).rows[0]??null:null;
   const teamOf=(cat:string)=>["receipt_mismatch","damage_or_loss","identity_unclear"].includes(cat)?"Warehouse & Ops":cat==="return_info_incomplete"?"Logistics & Billing":"Customer Support";
   return {id:k.id,public_no:k.public_no,subject:k.subject,category:k.category,state:k.state,revision:k.revision,
     original_locale:k.original_locale,source_channel:k.source_channel,
@@ -202,6 +183,7 @@ export async function caseDetail(db:DB,actor:Actor,id:string,orderNumber:string|
     handling_team:teamOf(k.category),assigned:Boolean(k.assignee_id),
     ...(k.details.order_instruction?{order_instruction:{decision:k.details.order_instruction_decision??null,
       ...(actor.kind==="staff"?{can_confirm:await orderAcceptsAdditionalInstructions(db,k.order_id,k.org_id)}:{})}}:{}),
+    ...(linkedInstruction?{linked_instruction:linkedInstruction}:{}),
     discrepancy_resolution:typeof k.details?.discrepancy_resolution==="string"?k.details.discrepancy_resolution:null,
     ...(actor.kind==="staff"?{order_state:k.order_state,customer,linked_payment_id:linkedPaymentId,linked_charge_item_id:linkedChargeItemId}:{}),
     incident,...(parcel?{parcel}:{}),
@@ -306,6 +288,14 @@ export async function replyToCase(db:DB,actor:Actor,id:string,input:z.infer<type
 }
 export async function writeStaffTicket(db:DB,actor:Actor,id:string,input:z.infer<typeof staffTicketEvent>) {
   role(actor,...staffAccess.orders);
+  if(input.kind==="decide_order_instruction") {
+    const pre=(await db.query<{org_id:string|null;instr_id:string|null}>(
+      `select k.org_id,(select id from order_inspection_instructions where ticket_id=k.id limit 1) as instr_id
+       from tickets k where k.id=$1`,[id]
+    )).rows[0];
+    if(pre?.org_id) await lock(db,"org:"+pre.org_id);
+    if(pre?.instr_id) await lock(db,"order_instruction:"+pre.instr_id);
+  }
   const k=await ticket(db,actor,id,null,true);
   revision(k.revision,input.revision);
   ensureOpen(k.state);
@@ -331,11 +321,75 @@ export async function writeStaffTicket(db:DB,actor:Actor,id:string,input:z.infer
     guard(assignee===actor.id||actor.roles.includes("super_admin"),"CASE_ASSIGNED","Claim this case before making changes.");
     if(input.kind==="decide_order_instruction") {
       guard(k.details.order_instruction===true&&k.order_id&&k.org_id,"ORDER_INSTRUCTION_UNAVAILABLE","This case is not an inspection instruction request.",422);
+      const linkedInstr=(await db.query<{
+        id:string;
+        category:string;
+        fee_delta_cents:number;
+        high_risk_flags:string[]|null;
+        destructive_test_risk:boolean;
+        objective_measurement_only:boolean;
+        retest_required:boolean;
+        post_publish_revision_required:boolean;
+        measurement_spec_version_id:string|null;
+        status:string;
+      }>(
+        `select id,category,fee_delta_cents,high_risk_flags,
+                destructive_test_risk,objective_measurement_only,retest_required,
+                post_publish_revision_required,measurement_spec_version_id,status
+         from order_inspection_instructions where ticket_id=$1 for update`,[id]
+      )).rows[0];
+      if(linkedInstr) {
+        guard(
+          ["requested","assessed"].includes(linkedInstr.status),
+          "INSTRUCTION_NOT_ACTIONABLE",
+          `Linked instruction in status '${linkedInstr.status}' must be managed through the Instructions Workbench.`,
+          409,
+        );
+        guard(
+          linkedInstr.category==="general_note" &&
+            Number(linkedInstr.fee_delta_cents??0)===0 &&
+            (!Array.isArray(linkedInstr.high_risk_flags)||linkedInstr.high_risk_flags.length===0) &&
+            !linkedInstr.destructive_test_risk &&
+            !linkedInstr.objective_measurement_only &&
+            !linkedInstr.retest_required &&
+            !linkedInstr.post_publish_revision_required &&
+            !linkedInstr.measurement_spec_version_id,
+          "INSTRUCTION_REQUIRES_STRUCTURED_ASSESSMENT",
+          "Structured, spec-linked, risk-flagged, or fee-bearing instructions must be assessed and customer-authorized via the Instructions Workbench.",
+          409,
+        );
+      }
       if(input.decision==="confirmed") {
-        await lock(db,"org:"+k.org_id);
         guard(await orderAcceptsAdditionalInstructions(db,k.order_id,k.org_id,true),"ORDER_INSTRUCTION_TOO_LATE",
           "Inspection has started or the order is unavailable. Explain the outcome in the support case.",409);
         await audit(db,actor,"customer_instruction_confirmed","orders",k.order_id,{body:input.body,ticket_id:id});
+      }
+      if(linkedInstr) {
+        const nextInstrStatus=input.decision==="confirmed"?"approved":"rejected";
+        await db.query(
+          `update order_inspection_instructions
+           set status=$2,
+               assessment_note_en=$3,
+               assessed_by=$4,
+               assessed_at=now(),
+               approved_by=case when $2='approved' then $4 else approved_by end,
+               approved_at=case when $2='approved' then now() else approved_at end,
+               declined_at=case when $2='rejected' then now() else declined_at end,
+               decline_reason=case when $2='rejected' then $3 else decline_reason end,
+               revision=revision+1,
+               updated_at=now()
+           where id=$1`,
+          [linkedInstr.id,nextInstrStatus,input.body,actor.id]
+        );
+        const nextVer=(await db.query<{v:number}>(
+          "select coalesce(max(version),0)::int+1 as v from order_instruction_versions where instruction_id=$1",[linkedInstr.id]
+        )).rows[0]!.v;
+        await db.query(
+          `insert into order_instruction_versions(instruction_id,org_id,version,event_type,status_snapshot,actor_id,actor_role,snapshot)
+           values($1,$2,$3,$4,$5,$6,$7,$8::jsonb)`,
+          [linkedInstr.id,k.org_id,nextVer,`ticket_decision_${input.decision}`,nextInstrStatus,actor.id,actor.roles.join(","),
+            JSON.stringify({ticket_id:id,decision:input.decision,body:input.body})]
+        );
       }
       await append(db,actor,id,"message",input.body);
       await db.query("update tickets set details=details||$2::jsonb where id=$1",[id,{order_instruction_decision:input.decision}]);

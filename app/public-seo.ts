@@ -282,6 +282,7 @@ const PORTAL_ROUTE_TITLES: Record<string, string> = {
   "/admin/translations": "动态翻译与审核任务中心 · 运营管理后台",
   "/admin/website": "官网内容、SEO 与发布中心 · 运营管理后台",
   "/admin/inquiries": "咨询与结构化报价工作台 · 运营管理后台",
+  "/admin/instructions": "追加要求、双向翻译与范围授权 · 运营管理后台",
   "/admin/media": "媒体与证据中心 · 运营管理后台",
 };
 

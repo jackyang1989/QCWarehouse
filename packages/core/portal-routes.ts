@@ -33,6 +33,7 @@ const adminTabs=[
   ["/admin/customers","客户档案",["super_admin"]],
   ["/admin/tickets","客户工单",staffAccess.orders],
   ["/admin/inquiries","咨询与报价",["super_admin","reviewer"]],
+  ["/admin/instructions","追加指令与授权",["super_admin"]],
   ["/admin/notifications","消息与收件箱",["super_admin"]],
   ["/admin/inspections","质检与报告",["super_admin"]],
   ["/admin/media","媒体与证据",["super_admin","warehouse_admin","reviewer"]],
@@ -93,6 +94,8 @@ export function canOpenStaffPage(path:string,route:PortalRoute,roles:readonly st
   if(route.view==="admin-incident") return hasStaffAccess(roles,["receiver","warehouse_admin","support","finance","super_admin"]);
   if(route.view==="admin-disposal") return hasStaffAccess(roles,["receiver","warehouse_admin","support","super_admin"]);
   if(route.view==="warehouse-package"||route.view==="warehouse-item") return hasStaffAccess(roles,staffAccess.intake);
+  if(route.view==="admin-inquiries") return hasStaffAccess(roles,["super_admin","support","reviewer"]);
+  if(route.view==="admin-instructions") return hasStaffAccess(roles,["super_admin","support"]);
   const directRoles=ADMIN_DIRECT_ROUTE_ROLES[path];
   if(directRoles) return hasStaffAccess(roles,directRoles);
   return staffTabs(route.area,roles,permissions).some(([link])=>link===path);
@@ -111,7 +114,7 @@ export const legalPages = {
 } as const;
 
 type Area = "public" | "customer" | "warehouse" | "admin";
-type StaticView = "public-home" | "catalog" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-actions" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-pricing" | "admin-website" | "admin-inquiries" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "report-desk" | "operations";
+type StaticView = "public-home" | "catalog" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-actions" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-pricing" | "admin-website" | "admin-inquiries" | "admin-instructions" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "report-desk" | "operations";
 type DetailView = "order" | "report" | "parcel" | "shipment" | "task" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-inspection-task" | "admin-media-detail" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
 export const orderSections={
   payment:"Payment","send-items":"Send Your Items",parcels:"Parcels",dispositions:"Item instructions",storage:"Storage",
@@ -164,6 +167,7 @@ for(const [paths,route] of [
   [["/admin/pricing"],{area:"admin",view:"admin-pricing"}],
   [["/admin/website"],{area:"admin",view:"admin-website"}],
   [["/admin/inquiries"],{area:"admin",view:"admin-inquiries"}],
+  [["/admin/instructions"],{area:"admin",view:"admin-instructions"}],
   [["/admin/integrations/logistics"],{area:"admin",view:"logistics-configuration"}],
 ] satisfies [string[],PortalRoute][]) {
   for(const path of paths) fixed.set(path,route);

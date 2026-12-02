@@ -100,6 +100,30 @@ export async function cancelOrder(db:DB,actor:Actor,id:string,rev:number) {
   await db.query(`update reference_reservations r set released_at=now() from inspection_groups g,order_lines l
     where r.group_id=g.id and g.order_line_id=l.id and l.order_id=$1 and r.released_at is null`,[id]);
   await db.query("update order_blocks set resolved_at=now() where order_id=$1 and resolved_at is null",[id]);
+  const cancelledInstrs=(await db.query<{id:string;ticket_id:string|null}>(
+    `update order_inspection_instructions
+     set status='cancelled',decline_exit_action='withdraw_request',declined_at=coalesce(declined_at,now()),revision=revision+1,updated_at=now()
+     where order_id=$1 and status in ('requested','clarification','assessed','awaiting_acceptance','awaiting_payment')
+     returning id,ticket_id`,
+    [id],
+  )).rows;
+  for(const ci of cancelledInstrs) {
+    const nextVer=(await db.query<{v:number}>(
+      `select coalesce(max(version),0)::int+1 as v from order_instruction_versions where instruction_id=$1`,[ci.id],
+    )).rows[0]!.v;
+    await db.query(
+      `insert into order_instruction_versions(instruction_id,org_id,version,event_type,status_snapshot,actor_id,actor_role,snapshot)
+       values($1,$2,$3,'cancelled_with_order','cancelled',$4,$5,$6::jsonb)`,
+      [ci.id,org,nextVer,actor.id,actor.kind==="customer"?"customer":actor.roles.join(","),JSON.stringify({order_id:id,reason:"Customer cancelled order"})],
+    );
+    if(ci.ticket_id) {
+      await db.query(
+        `update tickets set state='closed',resolved_at=coalesce(resolved_at,now()),next_action_at=null,revision=revision+1
+         where id=$1 and state<>'closed'`,
+        [ci.ticket_id],
+      );
+    }
+  }
   await db.query("update orders set state='cancelled',held_at=null,held_from_state=null,hold_reason=null,revision=revision+1 where id=$1",[id]);
   if(!o.paid_at && o.structured_manual_quote_id) {
     await db.query(

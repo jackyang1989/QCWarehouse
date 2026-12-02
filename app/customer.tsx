@@ -11,6 +11,7 @@ import { CategoryTiles, matchShowcaseCategoryOffer, SHOWCASE_CATEGORIES } from "
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CustomerMultiChannelPaymentPanel, paypalInvoiceStatus } from "./customer-payments";
+import { CustomerOrderInstructionsPanel } from "./customer-instructions";
 import { CustomerSendItemsPanel } from "./customer-send-items";
 import { upload } from "./ui";
 import {
@@ -5540,6 +5541,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
       <div className="actions"><Link href="/account">View your warehouse address</Link><Link href="/parcels">Open all parcels</Link></div>
     </Panel>}
     {!section&&<ScopeReview key={o.revision} orderId={id} onSave={detail.reload}/>}
+    {!section&&<CustomerOrderInstructionsPanel orderId={id} orderState={o.state} onChanged={detail.reload}/>}
     {!section&&(o.state!=="draft"||o.cases.length>0)&&<Panel title="Support, after-sales &amp; order actions">
       {(o.state!=="draft"||o.cases.length>0)&&<Table headers={["Case","Subject","Status"]} rows={o.cases.map((c:Row)=>[<Link className="code" href={base+"/cases/"+c.id}>{c.public_no}</Link>,c.subject,label(c.state)])} empty="No support cases are linked to this order."/>}
       {!['draft','closed','cancelled'].includes(o.state)&&<details className="card">

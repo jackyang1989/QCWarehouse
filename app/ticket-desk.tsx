@@ -366,6 +366,10 @@ export function StaffTicket({id,actor}:{id:string;actor:Row}) {
           {data.order_instruction&&<Form label="保存处理结果并回复客户" idempotent run={async(fields,key)=>{
             await update({kind:"decide_order_instruction",decision:text(fields,"decision"),body:text(fields,"body")},key);
           }}>
+            {data.linked_instruction&&<p className="small">
+              关联结构化追加指令 <span className="code">{data.linked_instruction.public_no}</span>（{data.linked_instruction.status}）
+              — <Link href="/admin/instructions">前往追加指令与范围授权台处理 →</Link>
+            </p>}
             <label>补充说明处理结果<select name="decision" defaultValue="" required>
               <option value="" disabled>选择处理结果</option>
               <option value="confirmed" disabled={!data.order_instruction.can_confirm}>确认并传给质检员</option>

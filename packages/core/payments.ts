@@ -28,7 +28,7 @@ export const inspectionPaymentForOrder=`left join lateral (
     else 'expired' end state,
     exists(select 1 from payments p where p.charge_item_id=c.id and p.state in ('succeeded','partially_refunded')) reconciliation_required
   from inspection_quotes q join charge_items c on c.inspection_quote_id=q.id and c.org_id=o.org_id and c.voided_at is null
-  where q.order_id=o.id and q.id::text=o.submission_snapshot->>'quote_id' and c.scope_revision_id is null
+  where q.order_id=o.id and q.id::text=o.submission_snapshot->>'quote_id' and c.scope_revision_id is null and c.instruction_id is null
 ) inspection_payment on true`;
 
 export async function orderPayment(db:DB,actor:Actor,id:string) {
@@ -385,9 +385,10 @@ async function prepareCheckout(db:DB,fee:Record<string,any>,org:string):Promise<
       state:"requires_payment",attempt_id:open.id,reference:open.provider_ref,params:open.provider_data?.checkout_params??null,
       fee,demo:false,mode,merchantInstanceId:open.merchant_instance_id??null,legalEntityId:open.legal_entity_id??null,
     };
-  const inspectionPayment=fee.order_number&&!fee.scope_revision_id;
+  const inspectionPayment=fee.order_number&&!fee.scope_revision_id&&!fee.instruction_id;
   const returnPath=inspectionPayment?"/orders/"+fee.order_number+"/payment":
-    fee.order_number&&fee.scope_revision_id?inspectionScopePath(fee.order_number,fee.scope_revision_id):"/account/billing";
+    fee.order_number&&fee.scope_revision_id?inspectionScopePath(fee.order_number,fee.scope_revision_id):
+      fee.order_number&&fee.instruction_id?"/orders/"+fee.order_number:"/account/billing";
   const requestedExpiry=Math.min(Math.floor(Date.now()/1000)+stripeCheckoutMaxSeconds,
     Math.max(Math.floor(new Date(fee.quote_expires_at).valueOf()/1000),Math.ceil(Date.now()/1000)+stripeCheckoutMinSeconds+stripeCheckoutClockMarginSeconds));
   const meta:{payment_id:string;charge_item_id:string;org_id:string;merchant_instance_id?:string;legal_entity_id?:string}={
@@ -515,6 +516,29 @@ export async function applyPayment(db:DB,pid:string,providerRef:string,details:o
       await readyOrder(db,order.id);
       await audit(db,null,"payment_confirmed","charge_items",charge.id,{scope_revision_id:charge.scope_revision_id});
       await event(db,"payment.confirmed",{charge_id:charge.id,order_id:order.id});
+      return;
+    }
+    if(charge.instruction_id) {
+      const {settleOrderInstructionPayment}=await import("./order-instructions");
+      const outcome=await settleOrderInstructionPayment(db,{
+        chargeId:charge.id,
+        paymentId:pid,
+        instructionId:charge.instruction_id,
+        orgId:charge.org_id,
+      });
+      if(outcome==="settled") {
+        await db.query("update charge_items set applied_payment_id=$2 where id=$1",[charge.id,pid]);
+        await db.query(
+          `update payments set state='canceled',
+             manual_state=case when provider='paypal_manual' then 'canceled' else manual_state end,
+             updated_at=now()
+           where charge_item_id=$1 and id<>$2 and state='requires_payment'`,
+          [charge.id,pid],
+        );
+        await readyOrder(db,order.id);
+        await audit(db,null,"payment_confirmed","charge_items",charge.id,{instruction_id:charge.instruction_id});
+        await event(db,"payment.confirmed",{charge_id:charge.id,order_id:order.id});
+      }
       return;
     }
     const heldForPayment=order.state==="on_hold" && order.held_from_state==="awaiting_payment" && order.submission_snapshot?.quote_id===charge.inspection_quote_id;

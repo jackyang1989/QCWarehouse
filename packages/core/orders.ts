@@ -285,7 +285,7 @@ export const expiredManualInspectionPaymentSql=`o.state='awaiting_payment' and e
   select 1 from inspection_quotes q join charge_items c on c.inspection_quote_id=q.id and c.org_id=o.org_id
   where q.order_id=o.id and q.id::text=o.submission_snapshot->>'quote_id'
     and q.terms_snapshot ? 'manual_request_id' and q.accepted_at is not null and q.expires_at<=now()
-    and c.scope_revision_id is null and c.voided_at is null and c.applied_payment_id is null and c.free_authorization is null
+    and c.scope_revision_id is null and c.instruction_id is null and c.voided_at is null and c.applied_payment_id is null and c.free_authorization is null
     and not ${unresolvedQuotePayment}
 )`;
 export const eligibleManualQuoteOrderSql=`(o.state='draft' or (${expiredManualInspectionPaymentSql}))`;
@@ -364,10 +364,10 @@ export async function submitOrder(db:DB,actor:Actor,id:string,input:{revision:nu
     current.length===q.line_snapshot.length,
     "QUOTE_STALE","Request a new quote before paying.");
   const existing=(await db.query(`select c.id from charge_items c join inspection_quotes q on q.id=c.inspection_quote_id
-    where q.order_id=$1 and c.org_id=$2 and c.voided_at is null and ${unresolvedQuotePayment}`,[id,order.org_id])).rowCount;
+    where q.order_id=$1 and c.org_id=$2 and c.instruction_id is null and c.scope_revision_id is null and c.voided_at is null and ${unresolvedQuotePayment}`,[id,order.org_id])).rowCount;
   guard(!existing,"PAYMENT_PROCESSING","Wait for the existing payment to resolve.");
   await db.query(`update charge_items c set voided_at=now() from inspection_quotes q
-    where q.id=c.inspection_quote_id and q.order_id=$1 and c.applied_payment_id is null and c.voided_at is null`,[id]);
+    where q.id=c.inspection_quote_id and q.order_id=$1 and c.instruction_id is null and c.scope_revision_id is null and c.applied_payment_id is null and c.voided_at is null`,[id]);
   await db.query("update inspection_quotes set accepted_at=now() where id=$1",[q.id]);
   if(manualId) await db.query("update manual_quote_requests set state='accepted' where id=$1",[manualId]);
   await db.query("insert into consents(id,order_id,user_id,terms_version_ids,acknowledgements) values($1,$2,$3,$4,$5)",[uuid(),id,actor.id,input.terms_version_ids,input.acknowledgements]);
