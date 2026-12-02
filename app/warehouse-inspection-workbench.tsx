@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { sanitizeSvgPure } from "../packages/core/svg-sanitizer-pure";
 import { OperationNotes } from "./operation-notes";
+import { PcCaptureConsole } from "./pc-capture-console";
 import {
   Action,
   DefectAnnotator,
@@ -392,6 +393,29 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
 
       {statusMessage && <div className="notice">{statusMessage}</div>}
       {saveError && <div className="panel" style={{ borderColor: "#dc2626", color: "#991b1b" }}>{saveError}</div>}
+
+      <PcCaptureConsole
+        inspectionTaskId={id}
+        workstationId={data.workstation_id ?? null}
+        checkpointCode={selectedPointId ?? null}
+        presetCode={data.active_camera_preset_code ?? null}
+        onSelectEvidence={async (evId) => {
+          setSaveError(null);
+          try {
+            await request(`/staff/evidence/${evId}/links`, "POST", {
+              entity_type: "inspection_task",
+              entity_id: id,
+              link_role: "qa_selected",
+              reason: selectedPointId ? `workbench_checkpoint:${selectedPointId}` : "workbench_selected",
+            });
+            setStatusMessage(
+              `已将服务端核验原件 ${evId} 通过媒体链路正式绑定到质检任务${selectedPointId ? ` (${selectedPointId})` : ""}。`,
+            );
+          } catch (err) {
+            setSaveError(err instanceof Error ? err.message : "Failed to link evidence to inspection task");
+          }
+        }}
+      />
 
       <div
         className="workbench-three-col"

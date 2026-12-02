@@ -528,6 +528,7 @@ export async function findInspectionTaskByScan(db:DB,actor:Actor,input:{code:str
 export async function taskDetail(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
   const t=await one(db,`select t.id,t.state,t.revision,t.order_line_id,t.assignee_id,u.display_name assignee_name,t.group_id,t.template_version_id,t.measurement_template_version_id,
+    t.warehouse_id,t.workstation_id,
     t.instruction_generation,t.applied_measurement_spec_version_id,t.active_instruction_ids,t.compiled_modules,
     t.active_camera_preset_code,t.workbench_autosave_at,t.last_sync_client_seq,v.content,
     v.version template_version,parsed_key.key template_key,

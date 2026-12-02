@@ -177,7 +177,7 @@ export const rollbackNativeReleaseSchema = z.object({
   reason: z.string().trim().min(4).max(400),
 });
 
-function isSupervisor(actor: Actor): boolean {
+export function isSupervisor(actor: Actor): boolean {
   return actor.roles.includes("warehouse_admin") || actor.roles.includes("super_admin");
 }
 
@@ -223,7 +223,7 @@ async function assertWarehouseStationExist(db: DB, warehouseId: string, workstat
   guard(ws.warehouse_id === warehouseId, "WAREHOUSE_LOCATION_MISMATCH", "Workstation does not belong to warehouse.", 422);
 }
 
-async function assertSessionLiveAndAuthorized(
+export async function assertSessionLiveAndAuthorized(
   db: DB,
   actor: Actor,
   sessionId: string,
@@ -730,6 +730,28 @@ export async function reconnectCaptureSession(
          where device_id = $1 and session_status in ('active', 'reconnecting')`,
         [pairing.device_id, `supervisor_takeover:${input.takeover_reason}`],
       );
+      const stoppedBursts = (
+        await db.query<{ id: string; session_id: string; parent_command_id: string }>(
+          `update capture_burst_batches
+           set batch_status = 'stopped', stopped_by = $2, stopped_at = now(), updated_at = now()
+           where device_id = $1 and batch_status = 'running'
+           returning id, session_id, parent_command_id`,
+          [pairing.device_id, actor.id],
+        )
+      ).rows;
+      for (const b of stoppedBursts) {
+        await db.query(
+          `update capture_commands
+           set command_status = 'cancelled', cancelled_at = now(), cancelled_by = $2, cancel_reason = 'session_superseded_on_reconnect'
+           where id = $1 and command_status in ('issued', 'acknowledged')`,
+          [b.parent_command_id, actor.id],
+        );
+        await db.query(
+          `insert into capture_command_events (command_id, session_id, device_id, event_type, actor_user_id, details_json)
+           values ($1, $2, $3, 'cancelled', $4, '{"reason":"session_superseded_on_reconnect"}'::jsonb)`,
+          [b.parent_command_id, b.session_id, pairing.device_id, actor.id],
+        );
+      }
       const claimed = await claimDeviceLease(db, actor, pairing.device_id, {
         workstation_id: pairing.workstation_id,
         duration_minutes: input.duration_minutes,
@@ -879,6 +901,28 @@ export async function unpairCaptureDevice(db: DB, actor: Actor, pairingId: strin
      where device_id = $1 and status = 'active'`,
     [pairing.device_id, `unpaired:${reason}`],
   );
+  const stoppedBursts = (
+    await db.query<{ id: string; session_id: string; parent_command_id: string }>(
+      `update capture_burst_batches
+       set batch_status = 'stopped', stopped_by = $2, stopped_at = now(), updated_at = now()
+       where device_id = $1 and batch_status = 'running'
+       returning id, session_id, parent_command_id`,
+      [pairing.device_id, actor.id],
+    )
+  ).rows;
+  for (const b of stoppedBursts) {
+    await db.query(
+      `update capture_commands
+       set command_status = 'cancelled', cancelled_at = now(), cancelled_by = $2, cancel_reason = 'device_unpaired'
+       where id = $1 and command_status in ('issued', 'acknowledged')`,
+      [b.parent_command_id, actor.id],
+    );
+    await db.query(
+      `insert into capture_command_events (command_id, session_id, device_id, event_type, actor_user_id, details_json)
+       values ($1, $2, $3, 'cancelled', $4, '{"reason":"device_unpaired"}'::jsonb)`,
+      [b.parent_command_id, b.session_id, pairing.device_id, actor.id],
+    );
+  }
   const pendingCount = (
     await one<{ n: number }>(
       db,
@@ -1158,7 +1202,13 @@ export async function checkContextSwitchGuard(db: DB, actor: Actor, sessionId: s
   };
 }
 
-export async function pollCaptureSessionEvents(db: DB, actor: Actor, sessionId: string, afterSeq = 0) {
+export async function pollCaptureSessionEvents(
+  db: DB,
+  actor: Actor,
+  sessionId: string,
+  afterSeq = 0,
+  afterControlSeq = 0,
+) {
   await requireStaffPermission(db, actor, "capture_channel.read");
   const session = (await db.query<any>(`select * from capture_control_sessions where id = $1`, [sessionId])).rows[0];
   guard(session, "NOT_FOUND", `Capture session '${sessionId}' not found.`, 404);
@@ -1176,6 +1226,12 @@ export async function pollCaptureSessionEvents(db: DB, actor: Actor, sessionId: 
       [sessionId, afterSeq],
     )
   ).rows;
+  const cameraControlEvents = (
+    await db.query(
+      `select * from capture_camera_control_events where session_id = $1 and seq > $2 order by seq asc limit 100`,
+      [sessionId, afterControlSeq],
+    )
+  ).rows;
   const activeCommands = (
     await db.query(
       `select * from capture_commands
@@ -1189,11 +1245,16 @@ export async function pollCaptureSessionEvents(db: DB, actor: Actor, sessionId: 
     session,
     command_events: commandEvents,
     webrtc_signals: webrtcSignals,
+    camera_control_events: cameraControlEvents,
     active_commands: activeCommands,
     max_seq: Math.max(
       afterSeq,
       ...commandEvents.map((e: any) => Number(e.seq)),
       ...webrtcSignals.map((s: any) => Number(s.seq)),
+    ),
+    max_control_seq: Math.max(
+      afterControlSeq,
+      ...cameraControlEvents.map((c: any) => Number(c.seq)),
     ),
   };
 }

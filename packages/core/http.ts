@@ -216,6 +216,23 @@ import {
   upsertTurnRelayConfig,
   verifyQueueEvidenceSchema,
 } from "./wireless-capture";
+import {
+  cameraControlAdjustmentSchema,
+  consolePreferencesSchema,
+  getCaptureConsolePreferences,
+  getPcCaptureConsoleContext,
+  requestGalleryImportSchema,
+  requestPhoneGalleryImport,
+  respondGalleryImportSchema,
+  respondPhoneGalleryImport,
+  saveCaptureConsolePreferences,
+  sendCameraControlAdjustment,
+  stopConsoleVideoSchema,
+  stopPcConsoleBurst,
+  stopPcConsoleVideo,
+  triggerConsoleShutterSchema,
+  triggerPcConsoleShutter,
+} from "./pc-capture-console";
 
 type ContractOperation={
   operationId:string; "x-roles":string[];
@@ -4238,7 +4255,14 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const capSessionEvents=path.match(/^\/staff\/capture\/sessions\/([a-f0-9-]{36})\/events$/i);
   if(method==="GET" && capSessionEvents) {
     const afterSeq=Number(url.searchParams.get("after_seq")??"0");
-    const payload=await transaction(db=>pollCaptureSessionEvents(db,actorRequired(actor),idSchema.parse(capSessionEvents[1]),Number.isFinite(afterSeq)?afterSeq:0));
+    const afterControlSeq=Number(url.searchParams.get("after_control_seq")??"0");
+    const payload=await transaction(db=>pollCaptureSessionEvents(
+      db,
+      actorRequired(actor),
+      idSchema.parse(capSessionEvents[1]),
+      Number.isFinite(afterSeq)?afterSeq:0,
+      Number.isFinite(afterControlSeq)?afterControlSeq:0,
+    ));
     if(url.searchParams.get("format")==="sse") {
       const sseBody=`id: ${payload.max_seq}\nevent: capture_channel_snapshot\ndata: ${JSON.stringify(payload)}\n\n`;
       return new Response(sseBody,{status:200,headers:{"content-type":"text/event-stream; charset=utf-8","cache-control":"no-store"}});
@@ -4304,6 +4328,53 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const capRelRollback=path.match(/^\/staff\/admin\/capture\/native-releases\/([a-f0-9-]{36})\/rollback$/i);
   if(method==="POST" && capRelRollback) {
     return extraWrite(req,path,actor,rollbackNativeReleaseSchema,(db,a,b)=>rollbackNativeCaptureRelease(db,a,idSchema.parse(capRelRollback[1]),b,staffSessionHash));
+  }
+
+  // Wave 51 Embedded PC Multi-Phone Capture Console (TASK-213)
+  if(method==="GET" && path==="/staff/capture/console/preferences") {
+    const wsScope=url.searchParams.get("workstation_scope")??"*";
+    return json(await transaction(db=>getCaptureConsolePreferences(db,actorRequired(actor),wsScope==="*"?"*":idSchema.parse(wsScope))));
+  }
+  if(method==="PUT" && path==="/staff/capture/console/preferences") {
+    return extraWrite(req,path,actor,consolePreferencesSchema,(db,a,b)=>saveCaptureConsolePreferences(db,a,b));
+  }
+  if(method==="GET" && path==="/staff/capture/console/context") {
+    const ws=url.searchParams.get("workstation_id");
+    const task=url.searchParams.get("inspection_task_id");
+    const preset=url.searchParams.get("preset_code")??undefined;
+    return json(await transaction(db=>getPcCaptureConsoleContext(db,actorRequired(actor),{
+      workstation_id:ws?idSchema.parse(ws):undefined,
+      inspection_task_id:task?idSchema.parse(task):undefined,
+      preset_code:preset,
+    })));
+  }
+  if(method==="POST" && path==="/staff/capture/console/shutter") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=triggerConsoleShutterSchema.parse(await input(req));
+    const res=await transaction(db=>idempotent(db,a.id+":"+path,key,data,()=>triggerPcConsoleShutter(db,a,data))) as {replayed?:boolean};
+    return json(res,res.replayed?200:201);
+  }
+  const capBurstStop=path.match(/^\/staff\/capture\/console\/bursts\/([a-f0-9-]{36})\/stop$/i);
+  if(method==="POST" && capBurstStop) {
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>stopPcConsoleBurst(db,a,idSchema.parse(capBurstStop[1])));
+  }
+  const capVideoStop=path.match(/^\/staff\/capture\/console\/videos\/([a-f0-9-]{36})\/stop$/i);
+  if(method==="POST" && capVideoStop) {
+    return extraWrite(req,path,actor,stopConsoleVideoSchema,(db,a,b)=>stopPcConsoleVideo(db,a,idSchema.parse(capVideoStop[1]),b));
+  }
+  if(method==="POST" && path==="/staff/capture/console/gallery-imports") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=requestGalleryImportSchema.parse(await input(req));
+    const res=await transaction(db=>idempotent(db,a.id+":"+path,key,data,()=>requestPhoneGalleryImport(db,a,data))) as {replayed?:boolean};
+    return json(res,res.replayed?200:201);
+  }
+  const capGalleryRespond=path.match(/^\/staff\/capture\/console\/gallery-imports\/([a-f0-9-]{36})\/respond$/i);
+  if(method==="POST" && capGalleryRespond) {
+    return extraWrite(req,path,actor,respondGalleryImportSchema,(db,a,b)=>respondPhoneGalleryImport(db,a,idSchema.parse(capGalleryRespond[1]),b));
+  }
+  const capCamControls=path.match(/^\/staff\/capture\/console\/sessions\/([a-f0-9-]{36})\/camera-controls$/i);
+  if(method==="POST" && capCamControls) {
+    return extraWrite(req,path,actor,cameraControlAdjustmentSchema,(db,a,b)=>sendCameraControlAdjustment(db,a,idSchema.parse(capCamControls[1]),b));
   }
 
   return null;

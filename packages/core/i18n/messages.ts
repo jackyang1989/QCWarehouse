@@ -405,6 +405,13 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.CLEANUP_NOT_VERIFIED", "Local device original cannot be deleted until server storage verification and SHA-256 checksum match succeed.", "服务端对象存储与 SHA-256 校验全部就绪前，严禁删除手机本地未确认的原件副本。"),
   entry("error.NATIVE_RELEASE_UNSIGNED", "Unsigned native Capture builds cannot be activated or restored for warehouse distribution.", "未完成代码签名指纹与证书登记的轻量原生 Capture 版本严禁激活发布或作为回滚目标。"),
   entry("error.NATIVE_PRIVACY_SCOPE_VIOLATION", "Native Capture manifests may only request camera (and opt-in mic), strictly barring full photo library, contacts, or location permissions.", "轻量原生摄影组件仅可申请相机及按需麦克风权限，严禁请求完整相册读取、通讯录或定位等非业务权限。"),
+
+  // Wave 51 Embedded PC Multi-Phone Capture Console Error Codes
+  entry("error.CAPTURE_COUNTDOWN_INVALID", "Shutter countdown delay must be 0, 3, 5, 10, or 15 seconds.", "鼠标快门延时仅支持 0、3、5、10 或 15 秒预设值。"),
+  entry("error.CAPTURE_BURST_ALREADY_RUNNING", "This camera already has a bounded burst sequence running; wait or stop it before starting another.", "当前机位正在执行有限连拍序列，请等待完成或先点击停止后再发起。"),
+  entry("error.CAPTURE_VIDEO_ALREADY_RECORDING", "Stop the active video recording on this camera before starting a new video recording.", "当前机位仍在持续录像中，请先停止当前录像再开启下一段录制。"),
+  entry("error.CAMERA_CAPABILITY_UNSUPPORTED", "Connected device hardware/browser does not support this camera adjustment or optical zoom claim.", "当前已连接机位设备或浏览器不支持该硬件控制参数，严禁将数字缩放冒充光学倍率。"),
+  entry("error.GALLERY_IMPORT_INVALID_STATE", "This phone gallery selection request cannot transition from its current terminal or mismatched state.", "该手机授权相册导入请求当前已结束或状态不匹配，无法执行此状态流转。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

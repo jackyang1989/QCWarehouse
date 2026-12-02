@@ -552,9 +552,9 @@ export async function cancelCaptureCommand(
   input: z.infer<typeof cancelCaptureCommandSchema>,
 ) {
   role(actor, ...STAFF_CAPTURE_ROLES);
-  const cmd = await one<{ id: string; command_status: string; command_issuer_user_id: string }>(
+  const cmd = await one<{ id: string; device_id: string | null; command_status: string; command_issuer_user_id: string }>(
     db,
-    "select id, command_status, command_issuer_user_id from capture_commands where id = $1 for update",
+    "select id, device_id, command_status, command_issuer_user_id from capture_commands where id = $1 for update",
     [commandId],
   );
   guard(
@@ -573,6 +573,25 @@ export async function cancelCaptureCommand(
      returning *`,
     [cmd.id, actor.id, input.reason],
   );
+  if (cmd.device_id) {
+    const activeSess = (
+      await db.query<{ id: string }>(
+        `select id from capture_control_sessions where device_id = $1 and session_status in ('active', 'reconnecting') order by updated_at desc limit 1`,
+        [cmd.device_id],
+      )
+    ).rows[0];
+    await db.query(
+      `insert into capture_command_events (command_id, session_id, device_id, event_type, actor_user_id, details_json)
+       values ($1, $2, $3, 'cancelled', $4, $5::jsonb)`,
+      [cmd.id, activeSess?.id ?? null, cmd.device_id, actor.id, JSON.stringify({ reason: input.reason })],
+    );
+    await db.query(
+      `update capture_burst_batches
+       set batch_status = 'stopped', stopped_by = $2, stopped_at = now(), updated_at = now()
+       where parent_command_id = $1 and batch_status = 'running'`,
+      [cmd.id, actor.id],
+    );
+  }
   await audit(db, actor, "capture_command_cancelled", "capture_commands", cmd.id, { reason: input.reason });
   return { command: updated };
 }

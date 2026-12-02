@@ -103,6 +103,13 @@ export const cameraPresetSchema = z.object({
   framing_notes_en: z.string().trim().max(600).default(""),
   requires_scale_ruler: z.boolean().default(true),
   recommended_resolution: z.string().trim().min(3).max(40).default("1920x1080"),
+  recommended_camera_role: z.enum(["A_overhead", "B_detail_macro", "C_mobile_handheld"]).default("A_overhead"),
+  capture_kind: z.enum(["photo", "burst", "video"]).default("photo"),
+  default_countdown_sec: z.union([z.literal(0), z.literal(3), z.literal(5), z.literal(10), z.literal(15)]).default(0),
+  max_burst_count: z.number().int().min(1).max(10).default(5),
+  burst_interval_ms: z.number().int().min(300).max(10000).default(1000),
+  max_video_duration_sec: z.number().int().min(5).max(600).default(60),
+  orientation_hint: z.enum(["landscape", "portrait", "auto"]).default("landscape"),
   sort_order: z.number().int().min(0).default(10),
   active: z.boolean().default(true),
 });
@@ -793,13 +800,18 @@ export async function saveCameraPreset(db: DB, actor: Actor, rawInput: unknown, 
     db,
     `insert into measurement_camera_presets (
       code, name_zh, name_en, view_key, framing_notes_zh, framing_notes_en,
-      requires_scale_ruler, recommended_resolution, sort_order, active
-    ) values ($1, $2, $3, $4, $5, $6, $7::boolean, $8, $9::int, $10::boolean)
+      requires_scale_ruler, recommended_resolution, recommended_camera_role,
+      capture_kind, default_countdown_sec, max_burst_count, burst_interval_ms,
+      max_video_duration_sec, orientation_hint, sort_order, active
+    ) values ($1, $2, $3, $4, $5, $6, $7::boolean, $8, $9, $10, $11::int, $12::int, $13::int, $14::int, $15, $16::int, $17::boolean)
     on conflict (code) do update set
       name_zh = excluded.name_zh, name_en = excluded.name_en, view_key = excluded.view_key,
       framing_notes_zh = excluded.framing_notes_zh, framing_notes_en = excluded.framing_notes_en,
       requires_scale_ruler = excluded.requires_scale_ruler, recommended_resolution = excluded.recommended_resolution,
-      sort_order = excluded.sort_order, active = excluded.active, updated_at = now()
+      recommended_camera_role = excluded.recommended_camera_role, capture_kind = excluded.capture_kind,
+      default_countdown_sec = excluded.default_countdown_sec, max_burst_count = excluded.max_burst_count,
+      burst_interval_ms = excluded.burst_interval_ms, max_video_duration_sec = excluded.max_video_duration_sec,
+      orientation_hint = excluded.orientation_hint, sort_order = excluded.sort_order, active = excluded.active, updated_at = now()
     returning *`,
     [
       input.code,
@@ -810,6 +822,13 @@ export async function saveCameraPreset(db: DB, actor: Actor, rawInput: unknown, 
       input.framing_notes_en,
       input.requires_scale_ruler,
       input.recommended_resolution,
+      input.recommended_camera_role,
+      input.capture_kind,
+      input.default_countdown_sec,
+      input.max_burst_count,
+      input.burst_interval_ms,
+      input.max_video_duration_sec,
+      input.orientation_hint,
       input.sort_order,
       input.active,
     ],
