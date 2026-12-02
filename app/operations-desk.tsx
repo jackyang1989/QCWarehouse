@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { Empty, ErrorBlock, Form, Panel, request, RequestError, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
 import { BizTag, StatusBanner } from "./admin-labels";
+import { AdminCaptureVerificationPanel } from "./admin-capture-verification";
 
 const EMAIL_STATE_ZH:Record<string,{label:string;tone:"green"|"yellow"|"red"|"blue"|"gray"}>={
   queued:{label:"排队待发送",tone:"gray"},
@@ -236,7 +237,7 @@ const gateLabels:Record<string,string>={
 function LaunchReadinessAndRehearsalPanel() {
   const readiness=useLoad("/staff/admin/launch-readiness");
   const d=readiness.data;
-  return <Panel title="实仓演练归档与生产上线门禁">
+  return <><Panel title="实仓演练归档与生产上线门禁">
     <p className="muted">统一管理 5 组实仓与预发布演练证据归档及复验（测试证据与生产证据严格分离）、香港运营主体配置、在途订单/批次/库存预检，以及生产上线门禁逐项签署（缺任一项即锁定为预发布 staging_only）。</p>
     {readiness.error&&<ErrorBlock error={readiness.error}/>}
     {d&&<>
@@ -349,5 +350,7 @@ function LaunchReadinessAndRehearsalPanel() {
         </div>
       </div>
     </>}
-  </Panel>;
+  </Panel>
+  <AdminCaptureVerificationPanel/>
+  </>;
 }

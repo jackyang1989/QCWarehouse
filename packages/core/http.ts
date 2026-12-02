@@ -19,6 +19,15 @@ import { createAddressSnapshot, createAddressSnapshotSchema, createRegionAlias, 
 import { adjustConsumableStock, archiveWarehouse, batchCreateWarehouseBins, binGovernanceSchema, consumableAdjustSchema, consumableCreateSchema, containerCreateSchema, containerMoveSchema, createAndDispatchTransfer, createPackagingConsumable, createWarehouse, createWarehouseContainer, createWarehouseZone, getWarehouseDetail, listPackagingConsumables, listWarehouses, locationReserveSchema, moveOrNestContainer, previewWarehouseDeactivationImpact, receiveWarehouseTransfer, recommendEmptyLocations, recommendLocationsQuerySchema, releaseLocationReservation, reserveLocationSpace, transferDispatchSchema, transferReceiveSchema, updateBinGovernance, updateWarehouseControls, warehouseBinBatchSchema, warehouseControlsSchema, warehouseCreateSchema, warehouseZoneCreateSchema } from "./warehouses";
 import { claimDeviceLease, createWorkstation, decideDeviceAuthorization, deviceAccessPolicySchema, deviceCalibrationOrFaultSchema, deviceDecisionSchema, deviceHeartbeat, deviceHeartbeatSchema, deviceLeaseClaimSchema, devicePreregisterSchema, deviceRequestSchema, deviceRevokeSchema, evaluateServiceSellability, getDeviceAccessPolicy, grantOrUpdateSkill, listDeviceAuthRequests, listDevices, listInspectorSkills, listStaffOwnNotifications, listWorkstations, markStaffNotificationRead, preregisterDevice, recordDeviceCalibrationOrFault, releaseDeviceLease, requestDeviceAuthorization, revokeDevice, revokeSkillGrant, sellabilityQuerySchema, setDeviceAccessPolicy, skillGrantSchema, skillRevokeSchema, updateWorkstationStatus, workstationCreateSchema, workstationStatusSchema } from "./workstations-devices";
 import { acceptTaskHandover, assignWorkItem, cancelTaskHandover, claimTaskLease, evidenceSubmitWithLeaseSchema, handoverAcceptSchema, handoverCancelSchema, handoverInitiateSchema, initiateTaskHandover, listDispatchWorkItems, listQuarantinedEvidence, listStaffShifts, pauseWorkItem, quarantineResolveSchema, registerDispatchWorkItem, resolveQuarantinedEvidence, resumeWorkItem, revokeStaffActiveLeases, staffShiftStatusSchema, staffShiftUpsertSchema, submitEvidenceWithLease, taskLeaseClaimSchema, updateStaffShiftStatus, upsertStaffShift, workItemAssignSchema, workItemPauseSchema, workItemRegisterSchema } from "./scheduling-dispatch";
+import {
+  getCaptureTechVerificationOverview,
+  issueIsolatedCaptureProbeCommand,
+  issueProbeCommandInputSchema,
+  recordCaptureRouteDecision,
+  recordCaptureTechVerificationRun,
+  recordRouteDecisionInputSchema,
+  recordVerificationRunInputSchema,
+} from "./capture-tech-verification";
 import { abortStorageUpload, authorizePrivateObjectRead, authorizePublicAssetUpload, authorizeStorageUpload, authorizeStorageUploadSchema, completeStorageUpload, completeStorageUploadSchema, deleteStorageObjectControlled, deleteStorageObjectSchema, issueMultipartPartUrl, listProviderCapabilities, multipartPartUrlSchema, recordBlockedDeletionAudit, streamPrivateObjectResponse, streamPublicAssetResponse } from "./storage-service";
 import { createStorageInstance, createStorageMigrationJob, deleteStorageInstance, getStorageInstanceDetail, getStorageMigrationJob, getStorageUsageMetrics, listStorageInstances, listStorageMigrationJobs, pauseStorageMigrationJob, probeStorageInstance, resumeStorageMigrationJob, retryFailedMigrationItems, revokeStorageInstanceSecret, rollbackStorageInstanceSecret, rollbackStorageMigrationJob, runStorageMigrationBatch, saveStorageInstanceSecret, saveStorageSecretSchema, revokeStorageSecretSchema, rollbackStorageSecretSchema, switchPrimaryStorageInstance, transitionStorageInstanceState, updateStorageInstance } from "./storage-hub";
 import { authorizeEvidenceUpload, authorizeEvidenceUploadSchema, cancelCaptureCommand, cancelCaptureCommandSchema, cleanupExpiredUnfinishedUploads, completeEvidenceUpload, getEvidenceDetail, issueCaptureCommand, issueCaptureCommandSchema, linkEvidenceSchema, linkEvidenceToEntity, listEvidenceSyncQueue, resolveQuarantinedEvidenceRecord, resolveQuarantineEvidenceSchema, retryMediaProcessingJob } from "./capture-evidence";
@@ -4151,6 +4160,20 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const staffFreightQuoteBatchRoute=path.match(/^\/staff\/freight\/batches\/([a-f0-9-]{36})\/quote$/i);
   if(method==="POST" && staffFreightQuoteBatchRoute) {
     return extraWrite(req,path,actor,formalBatchFreightQuoteSchema,(db,a,b)=>issueFormalDispatchFreightQuote(db,a,idSchema.parse(staffFreightQuoteBatchRoute[1]),b),201);
+  }
+
+  // Wave 49 Early Wireless Capture Technical Verification & Decision Gate (TASK-189A)
+  if(method==="GET" && path==="/staff/admin/capture-verification/overview") {
+    return json(await transaction(db=>getCaptureTechVerificationOverview(db,actorRequired(actor))));
+  }
+  if(method==="POST" && path==="/staff/admin/capture-verification/probe-command") {
+    return extraWrite(req,path,actor,issueProbeCommandInputSchema,(db,a,b)=>issueIsolatedCaptureProbeCommand(db,a,b),201);
+  }
+  if(method==="POST" && path==="/staff/admin/capture-verification/runs") {
+    return extraWrite(req,path,actor,recordVerificationRunInputSchema,(db,a,b)=>recordCaptureTechVerificationRun(db,a,b,staffSessionHash),201);
+  }
+  if(method==="POST" && path==="/staff/admin/capture-verification/decisions") {
+    return extraWrite(req,path,actor,recordRouteDecisionInputSchema,(db,a,b)=>recordCaptureRouteDecision(db,a,b,staffSessionHash),201);
   }
 
   return null;

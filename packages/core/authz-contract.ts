@@ -212,6 +212,14 @@ export const ACTION_CATALOG = {
   "media.annotate": { domain: "media", roles: ["inspector", "reviewer", "super_admin"] },
   "media.export": { domain: "media", roles: ["super_admin", "support", "reviewer"], sensitiveFields: ["export_payload"] },
   "media.delete_approve": { domain: "media", roles: ["super_admin"], requiresMfa: true, sodDistinctFromActorFields: ["requested_by"] },
+  "capture_verification.read": { domain: "device", roles: ["super_admin", "warehouse_admin", "reviewer"] },
+  "capture_verification.record": { domain: "device", roles: ["super_admin", "warehouse_admin"] },
+  "capture_verification.decide": {
+    domain: "device",
+    roles: ["super_admin", "reviewer"],
+    requiresMfa: true,
+    sodDistinctFromActorFields: ["proposed_by", "recorded_by"],
+  },
 
   "ai.read": { domain: "ai", roles: ["super_admin", "template_admin", "support", "reviewer"] },
   "ai.configure": { domain: "ai", roles: ["super_admin"], requiresMfa: true },

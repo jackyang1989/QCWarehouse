@@ -384,6 +384,15 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.FREIGHT_PICKUP_UNSUPPORTED", "Door-to-door pickup is not enabled on this freight rate template.", "当前运费模板未启用“支持上门取件（Pickup）”，不可勾选取件。"),
   entry("error.FREIGHT_SELF_PICKUP_UNSUPPORTED", "Self-pickup discount is not enabled on this freight rate template.", "当前运费模板未启用“支持自提（Self-Pickup）”，不可勾选自提。"),
   entry("error.FREIGHT_ZONE_CONFLICT", "Overlapping delivery zone rules with equal priority conflict for this destination.", "当前目的地命中多个同级等优先级的冲突区域组，请管理员调整区域组优先级或明确覆盖规则。"),
+
+  // Wave 49 Early Wireless Capture Tech Verification Error Codes
+  entry("error.CAPTURE_CANVAS_FALLBACK_FORBIDDEN", "Canvas preview screenshots cannot replace HD camera sensor originals; mark capability failed.", "禁止将 Canvas 取景截图冒充相机传感器高清原图通过验证，请标记为能力未达标（failed_capability）以触发必要原生分支。"),
+  entry("error.CAPTURE_LOCALSTORAGE_FORBIDDEN", "localStorage cannot persist raw photo/video originals; require OPFS, IndexedDB, or native sandbox.", "禁止使用 localStorage 持久化原始照片/视频，请改用 OPFS、IndexedDB 或原生沙盒存储。"),
+  entry("error.CAPTURE_REAL_HARDWARE_REQUIRED", "Real physical devices on non-lab warehouse Wi-Fi are required to sign off passed_real_hardware.", "签收 passed_real_hardware 必须具备真实物理 iPhone/Android/PC 与非隔离实验室网络证据。"),
+  entry("error.CAPTURE_PROBE_ISOLATION_VIOLATION", "Capture verification probes must stay isolated under evidence_purpose='device_test' with zero customer links.", "摄影技术验证探针必须严格隔离为 device_test 用途，严禁绑定任何真实客户订单或实物证据。"),
+  entry("error.CAPTURE_DECISION_HARDWARE_INCOMPLETE", "Real-hardware route sign-off requires verified iOS, Android, and PC runs.", "正式技术路线拍板须先具备真实物理 iPhone、Android 与 PC 三端实测通过记录。"),
+  entry("error.CAPTURE_TRACK_RUN_MISMATCH", "Selected iOS/Android track does not match the hardware platform verified in the referenced probe run.", "所选 iOS/Android 网页或原生路线与引用实测运行记录的设备平台类型不匹配。"),
+  entry("error.CAPTURE_CAPABILITY_INCOMPLETE", "A passing capture probe requires verified camera permissions, HD still capture, local persistence, direct upload, frozen late-upload, and reconnect recovery.", "通过验证的摄影探针必须完整满足相机权限、真高清静态拍摄、本地持久化、直传对象存储、冻结上下文恢复及断线重连。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

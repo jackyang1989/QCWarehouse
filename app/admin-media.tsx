@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { Action, Form, Panel, RequestError, Table, Tag, request, stamp, text, useLoad, type Row } from "./ui";
 import { StatusBanner } from "./admin-labels";
+import { AdminCaptureVerificationPanel } from "./admin-capture-verification";
 import type { Actor } from "../packages/core/common";
 
 const TRUST_TONE: Record<string, { label: string; tone: "green" | "blue" | "yellow" | "red" | "gray" }> = {
@@ -39,8 +40,9 @@ function formatBytes(raw: unknown): string {
 export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
   const isSuperAdmin = actor.roles.includes("super_admin");
   const isWarehouseAdmin = actor.roles.includes("warehouse_admin") || isSuperAdmin;
+  const canAccessCaptureSpike = actor.roles.some((r) => ["super_admin", "warehouse_admin", "reviewer"].includes(r));
   const [viewMode, setViewMode] = useState<"table" | "gallery">("table");
-  const [tab, setTab] = useState<"media" | "exports" | "retention" | "reconcile">("media");
+  const [tab, setTab] = useState<"media" | "exports" | "retention" | "reconcile" | "capture_spike">("media");
   const [page, setPage] = useState(1);
   const [filters, setFilters] = useState({
     date_basis: "uploaded_at",
@@ -136,6 +138,9 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
           <Action sm run={async () => setTab("exports")}>{tab === "exports" ? "● 私有导出任务" : "私有导出任务"}</Action>
           <Action sm run={async () => setTab("retention")}>{tab === "retention" ? "● 保留与删除审批" : "保留与删除审批"}</Action>
           <Action sm run={async () => setTab("reconcile")}>{tab === "reconcile" ? "● 守恒对账与恢复" : "守恒对账与恢复"}</Action>
+          {canAccessCaptureSpike && (
+            <Action sm run={async () => setTab("capture_spike")}>{tab === "capture_spike" ? "● 早期摄影探针 (189A)" : "早期摄影探针 (189A)"}</Action>
+          )}
         </div>
 
         {tab === "media" && (
@@ -512,6 +517,7 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
             />
           </div>
         )}
+        {tab === "capture_spike" && canAccessCaptureSpike && <AdminCaptureVerificationPanel />}
       </Panel>
     </div>
   );
