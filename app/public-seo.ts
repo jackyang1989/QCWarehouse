@@ -119,6 +119,15 @@ const PUBLIC_ROUTE_SEO: Record<string, RouteSeoConfig> = {
 
 export const PUBLIC_ROUTE_SEO_KEYS: string[] = Object.keys(PUBLIC_ROUTE_SEO);
 
+const PUBLIC_TOOL_ROUTE_SEO: Record<string, RouteSeoConfig> = {
+  "/shipping-calculator": {
+    title: "Domestic China Freight & Shipping Calculator",
+    description:
+      `Preview China domestic return or freight-forwarder dispatch shipping across actual weight, volumetric weight, direct volume, or parcel templates in CNY and USD.`,
+    ogImage: "/marketing/home-inspection-studio.webp",
+  },
+};
+
 export const PUBLIC_ROUTE_SEO_ZH: Record<string, RouteSeoConfig> = {
   "/": {
     title: `中国独立商品到仓实物检验与对比中心 | ${BRAND_NAME}`,
@@ -214,6 +223,15 @@ export const PUBLIC_ROUTE_SEO_ZH: Record<string, RouteSeoConfig> = {
 };
 
 export const PUBLIC_ROUTE_SEO_ZH_KEYS: string[] = Object.keys(PUBLIC_ROUTE_SEO_ZH);
+
+const PUBLIC_TOOL_ROUTE_SEO_ZH: Record<string, RouteSeoConfig> = {
+  "/shipping-calculator": {
+    title: "中国国内退货与转运运费试算器",
+    description:
+      "按实际重量、体积重、直接方数或按件模式试算中国境内退货卖家及发往集运仓运费，支持人民币/美元同步锁汇展示。",
+    ogImage: "/marketing/home-inspection-studio.webp",
+  },
+};
 
 const PORTAL_ROUTE_TITLES: Record<string, string> = {
   "/login": "Customer Sign In",
@@ -336,7 +354,10 @@ export function metadataForPath(
 ): Metadata {
   const origin = publicSiteOrigin();
   const { locale, canonicalBasePath } = resolveLocalizedPublicPath(path);
-  const seo = locale === "zh-CN" ? PUBLIC_ROUTE_SEO_ZH[canonicalBasePath] : PUBLIC_ROUTE_SEO[canonicalBasePath];
+  const seo =
+    locale === "zh-CN"
+      ? (PUBLIC_ROUTE_SEO_ZH[canonicalBasePath] ?? PUBLIC_TOOL_ROUTE_SEO_ZH[canonicalBasePath])
+      : (PUBLIC_ROUTE_SEO[canonicalBasePath] ?? PUBLIC_TOOL_ROUTE_SEO[canonicalBasePath]);
 
   if (!isPublicMarketing || !seo) {
     return {
@@ -398,7 +419,10 @@ export function buildPageJsonLd(
   cmsOverride?: { title?: string; description?: string } | null,
 ) {
   const origin = publicSiteOrigin();
-  const seo = locale === "zh-CN" ? PUBLIC_ROUTE_SEO_ZH[canonicalBasePath] : PUBLIC_ROUTE_SEO[canonicalBasePath];
+  const seo =
+    locale === "zh-CN"
+      ? (PUBLIC_ROUTE_SEO_ZH[canonicalBasePath] ?? PUBLIC_TOOL_ROUTE_SEO_ZH[canonicalBasePath])
+      : (PUBLIC_ROUTE_SEO[canonicalBasePath] ?? PUBLIC_TOOL_ROUTE_SEO[canonicalBasePath]);
   return buildPublicStructuredData({
     origin,
     canonicalBasePath,

@@ -51,6 +51,26 @@ import { completeLaborEvent, correctLaborEvent, generateStandardCostMatrix, getC
 import { batchAdjustPricingBook, clonePricingBook, createUnifiedQuote, exportPricingBookSnapshot, getPricingBookDetail, getPricingOverview, getPublicPublishedPricingProjection, getUnifiedQuoteDetail, listPricingBooks, listPricingBookVersions, publishPricingBook, quoteRequestSchema, retirePricingBook, revokeScheduledPricingBookVersion, rollbackPricingBook, runSection43WorkedExamples, savePricingBookDraft, submitPricingBook, verifyAndLockUnifiedQuote } from "./pricing-engine";
 import { batchPublishMeasurementTemplates, cloneMeasurementTemplate, getMeasurementOverview, getMeasurementTemplateDetail, listMeasurementTemplates, listMeasurementTemplateVersions, MEASUREMENT_READ_ROLES, publishMeasurementTemplate, retireMeasurementTemplate, rollbackMeasurementTemplate, saveCameraPreset, saveMeasurementTemplateDraft, submitMeasurementTemplate } from "./measurement-templates";
 import { batchKnowledgeTransition, cloneProductType, compileKnowledgeTaskBlueprint, exportKnowledgeSnapshot, getCatalogFormSchema, getKnowledgeRevisionHistory, getPublicCatalogKnowledge, listKnowledgeEntities, listKnowledgeOverview, parseKnowledgeKind, publishKnowledgeEntity, retireKnowledgeEntity, rollbackKnowledgeEntity, saveKnowledgeEntity, submitKnowledgeEntity } from "./knowledge-base";
+import {
+  calculateCustomerFreightEstimate,
+  calculateFreightInputSchema,
+  calculatePublicFreightPreview,
+  calculateStaffFreightPreview,
+  createDeliveryZoneSchema,
+  createFreightDeliveryZone,
+  createFreightTemplateSchema,
+  createFreightTemplateWithDraft,
+  createFreightVersionDraft,
+  formalBatchFreightQuoteSchema,
+  freightVersionDraftInputSchema,
+  getAdminFreightOverview,
+  issueFormalDispatchFreightQuote,
+  listPublicFreightTemplates,
+  publishFreightFxRate,
+  publishFreightFxSchema,
+  publishFreightVersion,
+  submitFreightVersionDraft,
+} from "./freight-engine";
 import { catalog, issueManualQuote, orderDetail, quoteOrder, requestManualQuote, saveOrder, submitOrder } from "./orders";
 import { advise, assign, attachPackageOpenPhotos, bindUnmatchedPackageOwner, checkIn, customerIntakeClaims, decideIntakeClaim, getIntakeContext, identifyItem, intakeItems, linkParcelToOrder, lookup, quarantineItem, quarantinePackage, reportPackageQuantityDiscrepancy, requestIntakeClaim, reviewLateComparisonParcel, savePhoto, unassignItem, waybill } from "./intake";
 import { amendReport, amendReportInput, approveReport, checkTaskCompleteness, createReportDispute, editReportRevision, findInspectionTaskByScan, readReport, recordResults, recordTaskShot, recordTaskStep, reportDesk, returnReport, revisionChanges, staffReport, startTask, submitReport, submitReportRevision, submitTask, taskDetail, translateReportCandidate } from "./inspection";
@@ -4072,6 +4092,65 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const custOrderExcRoute=path.match(/^\/orders\/([A-Za-z0-9-]+)\/exceptions\/([a-f0-9-]{36})$/i);
   if(method==="GET" && custOrderExcRoute) {
     return json(await transaction(db=>getCustomerOrderExceptionDetail(db,actorRequired(actor),custOrderExcRoute[1],idSchema.parse(custOrderExcRoute[2]))));
+  }
+
+  // Wave 48 Unified Five-Mode Freight Engine (TASK-223)
+  if(method==="GET" && path==="/public/shipping-rates/templates") {
+    return json(await transaction(db=>listPublicFreightTemplates(db,false)));
+  }
+  if(method==="POST" && path==="/public/shipping-rates/calculate") {
+    csrf(req,actor?"session":"origin_only");
+    const rateKey=idSchema.safeParse(getCookie(req,"qcw_browser")).data
+      ?? req.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
+      ?? "anon-public";
+    assertPublicEstimateRateLimit(rateKey);
+    const data=calculateFreightInputSchema.parse(await input(req));
+    return json(await transaction(db=>calculatePublicFreightPreview(db,data)));
+  }
+  if(method==="GET" && path==="/me/shipping-rates/templates") {
+    const a=actorRequired(actor);
+    guard(a.kind==="customer","FORBIDDEN","Customer account required.",403);
+    return json(await transaction(db=>listPublicFreightTemplates(db,false)));
+  }
+  if(method==="POST" && path==="/me/shipping-rates/calculate") {
+    csrf(req,"session");
+    const a=actorRequired(actor);
+    const data=calculateFreightInputSchema.parse(await input(req));
+    return json(await transaction(db=>calculateCustomerFreightEstimate(db,a,data)));
+  }
+  if(method==="GET" && path==="/staff/admin/freight/overview") {
+    return json(await transaction(db=>getAdminFreightOverview(db,actorRequired(actor))));
+  }
+  if(method==="POST" && path==="/staff/admin/freight/fx-rates") {
+    return extraWrite(req,path,actor,publishFreightFxSchema,(db,a,b)=>publishFreightFxRate(db,a,b,staffSessionHash),201);
+  }
+  if(method==="POST" && path==="/staff/admin/freight/zones") {
+    return extraWrite(req,path,actor,createDeliveryZoneSchema,(db,a,b)=>createFreightDeliveryZone(db,a,b,staffSessionHash),201);
+  }
+  if(method==="POST" && path==="/staff/admin/freight/templates") {
+    return extraWrite(req,path,actor,createFreightTemplateSchema,(db,a,b)=>createFreightTemplateWithDraft(db,a,b,staffSessionHash),201);
+  }
+  const freightTplVerRoute=path.match(/^\/staff\/admin\/freight\/templates\/([a-f0-9-]{36})\/versions$/i);
+  if(method==="POST" && freightTplVerRoute) {
+    return extraWrite(req,path,actor,freightVersionDraftInputSchema,(db,a,b)=>createFreightVersionDraft(db,a,idSchema.parse(freightTplVerRoute[1]),b,staffSessionHash),201);
+  }
+  const freightVerSubmitRoute=path.match(/^\/staff\/admin\/freight\/versions\/([a-f0-9-]{36})\/submit$/i);
+  if(method==="POST" && freightVerSubmitRoute) {
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>submitFreightVersionDraft(db,a,idSchema.parse(freightVerSubmitRoute[1]),staffSessionHash));
+  }
+  const freightVerPublishRoute=path.match(/^\/staff\/admin\/freight\/versions\/([a-f0-9-]{36})\/publish$/i);
+  if(method==="POST" && freightVerPublishRoute) {
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>publishFreightVersion(db,a,idSchema.parse(freightVerPublishRoute[1]),staffSessionHash));
+  }
+  if(method==="POST" && path==="/staff/admin/freight/calculate") {
+    csrf(req);
+    const a=actorRequired(actor);
+    const data=calculateFreightInputSchema.parse(await input(req));
+    return json(await transaction(db=>calculateStaffFreightPreview(db,a,data)));
+  }
+  const staffFreightQuoteBatchRoute=path.match(/^\/staff\/freight\/batches\/([a-f0-9-]{36})\/quote$/i);
+  if(method==="POST" && staffFreightQuoteBatchRoute) {
+    return extraWrite(req,path,actor,formalBatchFreightQuoteSchema,(db,a,b)=>issueFormalDispatchFreightQuote(db,a,idSchema.parse(staffFreightQuoteBatchRoute[1]),b),201);
   }
 
   return null;

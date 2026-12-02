@@ -332,7 +332,7 @@ const rateSchema=z.object({
   })).optional(),
 });
 export type ParcelPlan={item_ids:string[];weight_g:number;manual_amount_cents?:number;manual_reason?:string};
-function sameItems(a:string[],b:string[]) {
+export function sameItems(a:string[],b:string[]) {
   return a.length===b.length && new Set(a).size===a.length && a.every(x=>b.includes(x));
 }
 export async function publishShippingRate(

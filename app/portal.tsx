@@ -18,6 +18,8 @@ import { AdminIntegrationsDesk } from "./admin-integrations";
 import { AdminKnowledgeDesk } from "./admin-knowledge";
 import { AdminMeasurementTemplatesDesk } from "./admin-measurement-templates";
 import { AdminPricingDesk } from "./admin-pricing";
+import { AdminShippingRatesDesk } from "./admin-shipping-rates";
+import { PublicShippingCalculator } from "./public-shipping-calculator";
 import { AdminTranslationsDesk } from "./admin-translations";
 import { AdminWebsiteDesk } from "./admin-website";
 import { AdminInquiriesDesk } from "./admin-inquiries";
@@ -144,6 +146,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   const waitingOcrRbacCheck=isStaff&&a?.kind==="staff"&&path==="/admin/integrations/ocr"&&!staffPermsLoad.data&&!staffPermsLoad.error;
   let content;
   if(route.view==="catalog") content=<PublicCatalogRouter path={canonicalPublicPath}/>;
+  else if(route.view==="public-shipping-calculator") content=<PublicShippingCalculator/>;
   else if(route.view==="how-it-works") content=<PublicHowItWorks/>;
   else if(route.view==="faq") content=<FAQ/>;
   else if(route.view==="public-inquiry") content=<PublicInquiry/>;
@@ -173,6 +176,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="admin-knowledge") content=<AdminKnowledgeDesk actor={a}/>;
   else if(route.view==="admin-measurement-templates") content=<AdminMeasurementTemplatesDesk actor={a}/>;
   else if(route.view==="admin-pricing") content=<AdminPricingDesk actor={a}/>;
+  else if(route.view==="admin-shipping-rates") content=<AdminShippingRatesDesk actor={a}/>;
   else if(route.view==="admin-website") content=<AdminWebsiteDesk actor={a}/>;
   else if(route.view==="admin-inquiries") content=<AdminInquiriesDesk actor={a}/>;
   else if(route.view==="admin-instructions") content=<AdminInstructionsDesk actor={a}/>;

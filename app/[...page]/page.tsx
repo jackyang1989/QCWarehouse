@@ -19,6 +19,7 @@ type Search = Record<string,string|string[]|undefined>;
 const PUBLIC_MARKETING_VIEWS = new Set([
   "public-home",
   "catalog",
+  "public-shipping-calculator",
   "how-it-works",
   "faq",
   "report-guide",

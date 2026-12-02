@@ -372,6 +372,18 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.ADDRESS_NOT_DOMESTIC_DELIVERABLE", "Selected address is not eligible for automated domestic China shipping.", "所选地址属于非大陆可自动派送范围（如港澳台/境外或待核实地址），不可直接用于国内自动出库派送。"),
   entry("error.MASKED_PHONE_NOT_DISPATCHABLE", "Masked phone numbers cannot be locked into a formal shipping address snapshot.", "脱敏手机号仅作展示，不可直接作为正式发运收件联系方式。"),
   entry("error.STAFF_CONFIRMATION_REQUIRED", "Manual unstandardized domestic shipping snapshots require staff confirmation.", "非标手工国内地址快照须由授权员工核实确认。"),
+
+  // Wave 48 Unified Five-Mode Freight Engine Error Codes
+  entry("error.FREIGHT_MANUAL_QUOTE_REQUIRED", "This destination or template requires an explicit manual freight quote from staff.", "当前目的地或运费模板须由仓库/管理员出具人工运费报价，无法自动生成低价或零价。"),
+  entry("error.FREIGHT_REGION_BLOCKED", "Shipping to the selected destination region is currently blocked or restricted.", "所选收货行政区当前处于禁运或受限状态，请更换地址或申请人工评估。"),
+  entry("error.FREIGHT_INCOMPLETE_REGION", "Province-only or non-terminal selection cannot generate an automatic freight quote; select city and district/county.", "仅选到省级或非末级地市时无法自动生成正式发运价，请补全至区/县（或末级地市）。"),
+  entry("error.FREIGHT_FX_UNAVAILABLE", "No valid non-expired CNY/USD exchange rate is active; automatic USD conversion failed closed.", "当前无生效中的 CNY/USD 汇率或汇率已过期，系统已按 Fail-Closed 拦截自动折算。"),
+  entry("error.FREIGHT_MISSING_DIMENSIONS", "Parcel dimensions (L/W/H cm or volume m³) are required for this volumetric billing mode.", "当前体积重或直接方数计费模板必须提供完整长/宽/高（cm）或体积（m³），禁止未知尺寸零价放行。"),
+  entry("error.FREIGHT_MISSING_WEIGHT", "Parcel weight is required for weight-based billing.", "当前按重量计费模板必须提供有效实重（kg 或 g）。"),
+  entry("error.FREIGHT_PARCEL_OVER_LIMIT", "Parcel weight, volume, or edge dimension exceeds template limits; manual quoting is required.", "包裹重量、体积或单边尺寸超出当前模板上限，请转人工核价。"),
+  entry("error.FREIGHT_PICKUP_UNSUPPORTED", "Door-to-door pickup is not enabled on this freight rate template.", "当前运费模板未启用“支持上门取件（Pickup）”，不可勾选取件。"),
+  entry("error.FREIGHT_SELF_PICKUP_UNSUPPORTED", "Self-pickup discount is not enabled on this freight rate template.", "当前运费模板未启用“支持自提（Self-Pickup）”，不可勾选自提。"),
+  entry("error.FREIGHT_ZONE_CONFLICT", "Overlapping delivery zone rules with equal priority conflict for this destination.", "当前目的地命中多个同级等优先级的冲突区域组，请管理员调整区域组优先级或明确覆盖规则。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

@@ -190,6 +190,15 @@ export const ACTION_CATALOG = {
   "catalog.review": { domain: "catalog", roles: ["reviewer", "super_admin"], sodDistinctFromActorFields: ["author_id", "created_by"] },
   "catalog.publish_rollback": { domain: "catalog", roles: ["reviewer", "super_admin"], sodDistinctFromActorFields: ["author_id", "created_by"] },
   "shipping_rates.configure": { domain: "catalog", roles: ["super_admin"], requiresMfa: true },
+  "freight.read": { domain: "catalog", roles: ["super_admin", "finance", "warehouse_admin", "support", "reviewer"] },
+  "freight.manage_draft": { domain: "catalog", roles: ["super_admin"], requiresMfa: true },
+  "freight.publish": {
+    domain: "catalog",
+    roles: ["super_admin", "reviewer"],
+    requiresMfa: true,
+    sodDistinctFromActorFields: ["submitted_by", "created_by"],
+  },
+  "freight.fx_manage": { domain: "finance", roles: ["super_admin", "finance"], requiresMfa: true },
   "legal.configure": { domain: "catalog", roles: ["super_admin"], requiresMfa: true },
   "config.configure": { domain: "catalog", roles: ["super_admin"], requiresMfa: true },
 

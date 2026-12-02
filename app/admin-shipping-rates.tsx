@@ -1,0 +1,745 @@
+"use client";
+
+import { useState } from "react";
+import { Action, ErrorBlock, Panel, request, Table, Tag, useLoad } from "./ui";
+import type { Actor } from "../packages/core/common";
+
+type Row = Record<string, any>;
+
+const MODE_OPTIONS = [
+  ["actual_weight_kg", "1. 按实际重量 (kg)"],
+  ["volumetric_weight_kg", "2. 按体积重 (L×W×H / 抛比)"],
+  ["direct_volume_cbm", "3. 按直接方数 (m³)"],
+  ["per_parcel_fixed", "4. 按包裹固定计费"],
+  ["manual_quote", "5. 人工询价 / 禁用自动价"],
+] as const;
+
+type DraftRegionRule = {
+  match_scope: "default" | "delivery_zone" | "province" | "prefecture" | "county";
+  target_region_id?: string;
+  target_label: string;
+  delivery_zone_id?: string;
+  rule_kind: "rate" | "blocked" | "restricted_manual";
+  is_explicit_exception: boolean;
+  first_unit: string;
+  extra_step: string;
+  first_sell_cny_cents: string;
+  extra_sell_cny_cents: string;
+  first_cost_cny_cents: string;
+  extra_cost_cny_cents: string;
+  reason_zh?: string;
+};
+
+function fmtCny(cents?: number | null) {
+  if (typeof cents !== "number") return "—";
+  return `¥${(cents / 100).toFixed(2)}`;
+}
+
+function fmtUsd(cents?: number | null) {
+  if (typeof cents !== "number") return "—";
+  return `$${(cents / 100).toFixed(2)}`;
+}
+
+function useMunicipalitySafeRegions() {
+  const [provId, setProvId] = useState("");
+  const [cityId, setCityId] = useState("");
+  const [cntyId, setCntyId] = useState("");
+  const provincesLoad = useLoad("/regions/children?level=province&limit=100");
+  const provChildrenLoad = useLoad(provId ? `/regions/children?parent_id=${provId}&limit=100` : null);
+  const countiesLoad = useLoad(cityId ? `/regions/children?parent_id=${cityId}&limit=100` : null);
+  const directChildren: Row[] = provChildrenLoad.data?.items ?? [];
+  const prefectures = directChildren.filter((x) => x.level === "prefecture");
+  const directCounties = directChildren.filter((x) => x.level === "county");
+  const counties: Row[] = cityId ? (countiesLoad.data?.items ?? []) : directCounties;
+  const provinces: Row[] = provincesLoad.data?.items ?? [];
+  return {
+    provId,
+    setProvId,
+    cityId,
+    setCityId,
+    cntyId,
+    setCntyId,
+    provinces,
+    prefectures,
+    counties,
+  };
+}
+
+export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
+  const overview = useLoad("/staff/admin/freight/overview");
+  const [tab, setTab] = useState<"templates" | "fx" | "zones" | "preview">("templates");
+  const [err, setErr] = useState<string | null>(null);
+  const [banner, setBanner] = useState<string | null>(null);
+
+  // FX state
+  const [fxRate, setFxRate] = useState("7.20");
+  const [fxHours, setFxHours] = useState("168");
+  const [fxSource, setFxSource] = useState("pboc");
+
+  // Template / Version draft state
+  const [targetTemplateId, setTargetTemplateId] = useState("");
+  const [tplCode, setTplCode] = useState("");
+  const [tplNameZh, setTplNameZh] = useState("");
+  const [tplNameEn, setTplNameEn] = useState("");
+  const [carrierCode, setCarrierCode] = useState("sf_express");
+  const [publicVisible, setPublicVisible] = useState(true);
+  const [isDefault, setIsDefault] = useState(false);
+
+  const [billingMode, setBillingMode] = useState<string>("actual_weight_kg");
+  const [parcelScope, setParcelScope] = useState<"per_parcel" | "whole_shipment">("per_parcel");
+  const [volDivisor, setVolDivisor] = useState("6000");
+  const [volPolicy, setVolPolicy] = useState<"volumetric_only" | "max_actual_or_volumetric">("max_actual_or_volumetric");
+  const [supportsPickup, setSupportsPickup] = useState(false);
+  const [supportsSelfPickup, setSupportsSelfPickup] = useState(false);
+  const [handlingSellCny, setHandlingSellCny] = useState("0");
+  const [handlingCostCny, setHandlingCostCny] = useState("0");
+  const [minChargeSellCny, setMinChargeSellCny] = useState("0");
+  const [pickupFeeSellCny, setPickupFeeSellCny] = useState("0");
+  const [pickupFeeCostCny, setPickupFeeCostCny] = useState("0");
+  const [pickupFeeMode, setPickupFeeMode] = useState<"per_parcel" | "per_shipment">("per_parcel");
+  const [selfPickupDiscountCny, setSelfPickupDiscountCny] = useState("0");
+  const [maxWeightKg, setMaxWeightKg] = useState("");
+  const [maxVolumeCbm, setMaxVolumeCbm] = useState("");
+  const [maxSingleEdgeMm, setMaxSingleEdgeMm] = useState("");
+
+  // Rule builder state
+  const ruleRegions = useMunicipalitySafeRegions();
+  const [ruleScope, setRuleScope] = useState<DraftRegionRule["match_scope"]>("default");
+  const [ruleKind, setRuleKind] = useState<DraftRegionRule["rule_kind"]>("rate");
+  const [ruleZoneId, setRuleZoneId] = useState("");
+  const [ruleExplicitEx, setRuleExplicitEx] = useState(false);
+  const [firstUnit, setFirstUnit] = useState("1");
+  const [extraStep, setExtraStep] = useState("0.5");
+  const [firstSellCny, setFirstSellCny] = useState("800");
+  const [extraSellCny, setExtraSellCny] = useState("150");
+  const [firstCostCny, setFirstCostCny] = useState("500");
+  const [extraCostCny, setExtraCostCny] = useState("100");
+  const [ruleReasonZh, setRuleReasonZh] = useState("");
+  const [extraRules, setExtraRules] = useState<DraftRegionRule[]>([]);
+
+  // Zone builder state
+  const zoneRegions = useMunicipalitySafeRegions();
+  const [zoneCode, setZoneCode] = useState("");
+  const [zoneNameZh, setZoneNameZh] = useState("");
+  const [zoneNameEn, setZoneNameEn] = useState("");
+  const [zonePriority, setZonePriority] = useState("100");
+  const [zoneMembers, setZoneMembers] = useState<Array<{ region_id: string; label: string }>>([]);
+
+  // Preview state
+  const previewRegions = useMunicipalitySafeRegions();
+  const [previewTplId, setPreviewTplId] = useState("");
+  const [previewWeightKg, setPreviewWeightKg] = useState("1.5");
+  const [previewDims, setPreviewDims] = useState({ l: "40", w: "30", h: "25" });
+  const [previewPickup, setPreviewPickup] = useState(false);
+  const [previewSelfPickup, setPreviewSelfPickup] = useState(false);
+  const [previewResult, setPreviewResult] = useState<Row | null>(null);
+
+  const templates: Row[] = overview.data?.templates ?? [];
+  const zones: Row[] = overview.data?.zones ?? [];
+  const fxRates: Row[] = overview.data?.fx_rates ?? [];
+  const snapshots: Row[] = overview.data?.recent_snapshots ?? [];
+  const canReadCost = Boolean(overview.data?.can_read_cost);
+
+  function buildVersionPayload() {
+    const baseRule: DraftRegionRule = {
+      match_scope: "default",
+      target_label: "全区兜底默认规则",
+      rule_kind: billingMode === "manual_quote" ? "restricted_manual" : "rate",
+      is_explicit_exception: false,
+      first_unit: firstUnit,
+      extra_step: extraStep,
+      first_sell_cny_cents: firstSellCny,
+      extra_sell_cny_cents: extraSellCny,
+      first_cost_cny_cents: firstCostCny,
+      extra_cost_cny_cents: extraCostCny,
+      reason_zh: ruleReasonZh || undefined,
+    };
+    const combinedRules = extraRules.some((r) => r.match_scope === "default") ? extraRules : [baseRule, ...extraRules];
+    return {
+      billing_mode: billingMode,
+      parcel_scope: parcelScope,
+      volumetric_divisor: billingMode === "volumetric_weight_kg" ? Number(volDivisor) : undefined,
+      volumetric_weight_policy: volPolicy,
+      supports_pickup: supportsPickup,
+      supports_self_pickup: supportsSelfPickup,
+      handling_fee_sell_cny_cents: Number(handlingSellCny) || 0,
+      handling_fee_cost_cny_cents: Number(handlingCostCny) || 0,
+      min_charge_sell_cny_cents: Number(minChargeSellCny) || 0,
+      pickup_fee_sell_cny_cents: Number(pickupFeeSellCny) || 0,
+      pickup_fee_cost_cny_cents: Number(pickupFeeCostCny) || 0,
+      pickup_fee_mode: pickupFeeMode,
+      self_pickup_discount_cny_cents: Number(selfPickupDiscountCny) || 0,
+      max_weight_kg: maxWeightKg.trim() || undefined,
+      max_volume_cbm: maxVolumeCbm.trim() || undefined,
+      max_single_edge_mm: maxSingleEdgeMm.trim() ? Number(maxSingleEdgeMm) : undefined,
+      rules: combinedRules.map((r) => ({
+        match_scope: r.match_scope,
+        target_region_id: r.target_region_id,
+        delivery_zone_id: r.delivery_zone_id,
+        rule_kind: r.rule_kind,
+        is_explicit_exception: r.is_explicit_exception,
+        reason_zh: r.reason_zh,
+        ...(r.rule_kind === "rate"
+          ? {
+              first_unit: r.first_unit,
+              extra_step: r.extra_step,
+              first_sell_cny_cents: Number(r.first_sell_cny_cents),
+              extra_sell_cny_cents: Number(r.extra_sell_cny_cents),
+              first_cost_cny_cents: Number(r.first_cost_cny_cents),
+              extra_cost_cny_cents: Number(r.extra_cost_cny_cents),
+            }
+          : {}),
+      })),
+    };
+  }
+
+  return (
+    <div className="stack">
+      <section className="panel">
+        <div className="card-head">
+          <div>
+            <h1>五模式运费引擎与区域定价中心（PAGE-M10）</h1>
+            <p className="muted">
+              当前角色：{actor.roles.join(" / ")} · 支持实重 / 体积重(可配抛比) / m³ / 包裹 / 人工五模式、区域层级例外、CNY成本销售双轨与USD锁汇。
+            </p>
+          </div>
+          <div className="actions">
+            <button type="button" className={tab === "templates" ? "button primary" : "button"} onClick={() => setTab("templates")}>模板与版本</button>
+            <button type="button" className={tab === "fx" ? "button primary" : "button"} onClick={() => setTab("fx")}>CNY/USD 汇率锁汇</button>
+            <button type="button" className={tab === "zones" ? "button primary" : "button"} onClick={() => setTab("zones")}>区域组与快照</button>
+            <button type="button" className={tab === "preview" ? "button primary" : "button"} onClick={() => setTab("preview")}>内部试算校验</button>
+          </div>
+        </div>
+        {overview.error && <ErrorBlock error={overview.error} />}
+        {err && <ErrorBlock error={err} />}
+        {banner && <div className="notice">{banner}</div>}
+      </section>
+
+      {tab === "templates" && (
+        <>
+          <Panel title="创建新模板 v1 草稿 / 为既有模板追加 v2+ 新版本草稿">
+            <div className="grid three">
+              <label>
+                操作模式（新建模板或基于既有模板升版）
+                <select value={targetTemplateId} onChange={(e) => setTargetTemplateId(e.target.value)}>
+                  <option value="">新建全新运费模板 (v1)</option>
+                  {templates.map((t) => (
+                    <option key={t.id} value={t.id}>为 {t.code} ({t.name_zh}) 创建新版本草稿</option>
+                  ))}
+                </select>
+              </label>
+              {!targetTemplateId && (
+                <>
+                  <label>模板编码（大写字母/数字/_）<input value={tplCode} onChange={(e) => setTplCode(e.target.value.toUpperCase())} placeholder="DOM_ACTUAL_KG" /></label>
+                  <label>中文名称<input value={tplNameZh} onChange={(e) => setTplNameZh(e.target.value)} placeholder="国内标准实重运费" /></label>
+                </>
+              )}
+            </div>
+
+            {!targetTemplateId && (
+              <div className="grid three">
+                <label>英文名称<input value={tplNameEn} onChange={(e) => setTplNameEn(e.target.value)} placeholder="Domestic Standard Weight" /></label>
+                <label>承运商编码<input value={carrierCode} onChange={(e) => setCarrierCode(e.target.value)} /></label>
+                <div className="actions">
+                  <label className="check"><input type="checkbox" checked={publicVisible} onChange={(e) => setPublicVisible(e.target.checked)} /><span>公开试算器可见</span></label>
+                  <label className="check"><input type="checkbox" checked={isDefault} onChange={(e) => setIsDefault(e.target.checked)} /><span>发布后设为默认模板</span></label>
+                </div>
+              </div>
+            )}
+
+            <div className="grid four">
+              <label>
+                计费模式
+                <select value={billingMode} onChange={(e) => setBillingMode(e.target.value)}>
+                  {MODE_OPTIONS.map(([val, lbl]) => <option key={val} value={val}>{lbl}</option>)}
+                </select>
+              </label>
+              <label>
+                核算粒度
+                <select value={parcelScope} onChange={(e) => setParcelScope(e.target.value as "per_parcel" | "whole_shipment")}>
+                  <option value="per_parcel">逐包裹计费 (per_parcel)</option>
+                  <option value="whole_shipment">整批合并计费 (whole_shipment)</option>
+                </select>
+              </label>
+              {billingMode === "volumetric_weight_kg" && (
+                <>
+                  <label>可配置抛比（必填，非硬编码）<input value={volDivisor} onChange={(e) => setVolDivisor(e.target.value)} /></label>
+                  <label>
+                    重量比较策略
+                    <select value={volPolicy} onChange={(e) => setVolPolicy(e.target.value as any)}>
+                      <option value="max_actual_or_volumetric">取实重与体积重大者</option>
+                      <option value="volumetric_only">仅按体积重</option>
+                    </select>
+                  </label>
+                </>
+              )}
+            </div>
+
+            <div className="grid four">
+              <label>操作费销售 (CNY 分)<input value={handlingSellCny} onChange={(e) => setHandlingSellCny(e.target.value)} /></label>
+              <label>操作费成本 (CNY 分)<input value={handlingCostCny} onChange={(e) => setHandlingCostCny(e.target.value)} /></label>
+              <label>最低一票收费 (CNY 分)<input value={minChargeSellCny} onChange={(e) => setMinChargeSellCny(e.target.value)} /></label>
+              <label>自提减免 (CNY 分)<input value={selfPickupDiscountCny} onChange={(e) => setSelfPickupDiscountCny(e.target.value)} /></label>
+            </div>
+
+            <div className="grid four">
+              <label>上门取件销售价 (CNY 分)<input value={pickupFeeSellCny} onChange={(e) => setPickupFeeSellCny(e.target.value)} /></label>
+              <label>上门取件成本价 (CNY 分)<input value={pickupFeeCostCny} onChange={(e) => setPickupFeeCostCny(e.target.value)} /></label>
+              <label>
+                取件费方式
+                <select value={pickupFeeMode} onChange={(e) => setPickupFeeMode(e.target.value as any)}>
+                  <option value="per_parcel">逐包计收</option>
+                  <option value="per_shipment">按单计收</option>
+                </select>
+              </label>
+              <div className="actions">
+                <label className="check"><input type="checkbox" checked={supportsPickup} onChange={(e) => setSupportsPickup(e.target.checked)} /><span>启用上门取件 (supports_pickup)</span></label>
+                <label className="check"><input type="checkbox" checked={supportsSelfPickup} onChange={(e) => setSupportsSelfPickup(e.target.checked)} /><span>启用自提 (supports_self_pickup)</span></label>
+              </div>
+            </div>
+
+            <div className="grid three">
+              <label>限重上限 (kg，超限转人工)<input value={maxWeightKg} onChange={(e) => setMaxWeightKg(e.target.value)} placeholder="留空不限" /></label>
+              <label>限方上限 (m³)<input value={maxVolumeCbm} onChange={(e) => setMaxVolumeCbm(e.target.value)} placeholder="留空不限" /></label>
+              <label>最长单边上限 (mm)<input value={maxSingleEdgeMm} onChange={(e) => setMaxSingleEdgeMm(e.target.value)} placeholder="留空不限" /></label>
+            </div>
+
+            <h3>区域规则配置器（可添加省份/地市/区县/区域组定价、禁运或显式例外）</h3>
+            <div className="grid four">
+              <label>
+                匹配层级
+                <select value={ruleScope} onChange={(e) => setRuleScope(e.target.value as DraftRegionRule["match_scope"])}>
+                  <option value="default">default（全区兜底）</option>
+                  <option value="delivery_zone">delivery_zone（区域组）</option>
+                  <option value="province">province（省级）</option>
+                  <option value="prefecture">prefecture（地市级）</option>
+                  <option value="county">county（区县级）</option>
+                </select>
+              </label>
+              <label>
+                规则类型
+                <select value={ruleKind} onChange={(e) => setRuleKind(e.target.value as DraftRegionRule["rule_kind"])}>
+                  <option value="rate">正常计费 (rate)</option>
+                  <option value="blocked">区域禁运 (blocked)</option>
+                  <option value="restricted_manual">受限转人工 (restricted_manual)</option>
+                </select>
+              </label>
+              {ruleScope === "delivery_zone" && (
+                <label>
+                  选择区域组
+                  <select value={ruleZoneId} onChange={(e) => setRuleZoneId(e.target.value)}>
+                    <option value="">请选择区域组</option>
+                    {zones.map((z) => <option key={z.id} value={z.id}>{z.code} — {z.name_zh}</option>)}
+                  </select>
+                </label>
+              )}
+              <div className="actions">
+                <label className="check">
+                  <input type="checkbox" checked={ruleExplicitEx} onChange={(e) => setRuleExplicitEx(e.target.checked)} />
+                  <span>显式例外覆盖上级禁运 (is_explicit_exception)</span>
+                </label>
+              </div>
+            </div>
+
+            {["province", "prefecture", "county"].includes(ruleScope) && (
+              <div className="grid three">
+                <label>
+                  目标省份
+                  <select value={ruleRegions.provId} onChange={(e) => { ruleRegions.setProvId(e.target.value); ruleRegions.setCityId(""); ruleRegions.setCntyId(""); }}>
+                    <option value="">选择省份</option>
+                    {ruleRegions.provinces.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                  </select>
+                </label>
+                <label>
+                  目标城市
+                  <select value={ruleRegions.cityId} disabled={!ruleRegions.provId || ruleRegions.prefectures.length === 0} onChange={(e) => { ruleRegions.setCityId(e.target.value); ruleRegions.setCntyId(""); }}>
+                    <option value="">{ruleRegions.prefectures.length === 0 && ruleRegions.provId ? "— 直辖市 —" : "选择城市"}</option>
+                    {ruleRegions.prefectures.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                  </select>
+                </label>
+                <label>
+                  目标区县
+                  <select value={ruleRegions.cntyId} disabled={!ruleRegions.provId || (ruleRegions.prefectures.length > 0 && !ruleRegions.cityId)} onChange={(e) => ruleRegions.setCntyId(e.target.value)}>
+                    <option value="">选择区县</option>
+                    {ruleRegions.counties.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                  </select>
+                </label>
+              </div>
+            )}
+
+            <div className="grid four">
+              <label>首阶单位量<input value={firstUnit} onChange={(e) => setFirstUnit(e.target.value)} /></label>
+              <label>续阶单位量<input value={extraStep} onChange={(e) => setExtraStep(e.target.value)} /></label>
+              <label>首阶销售 (CNY 分)<input value={firstSellCny} onChange={(e) => setFirstSellCny(e.target.value)} /></label>
+              <label>续阶销售 (CNY 分)<input value={extraSellCny} onChange={(e) => setExtraSellCny(e.target.value)} /></label>
+            </div>
+            <div className="grid three">
+              <label>首阶成本 (CNY 分)<input value={firstCostCny} onChange={(e) => setFirstCostCny(e.target.value)} /></label>
+              <label>续阶成本 (CNY 分)<input value={extraCostCny} onChange={(e) => setExtraCostCny(e.target.value)} /></label>
+              <label>受限/禁运说明<input value={ruleReasonZh} onChange={(e) => setRuleReasonZh(e.target.value)} placeholder="选填原因" /></label>
+            </div>
+
+            <div className="actions">
+              <button
+                type="button"
+                className="button"
+                onClick={() => {
+                  setErr(null);
+                  let targetRegionId: string | undefined;
+                  let targetLabel = "全区默认";
+                  if (ruleScope === "province") targetRegionId = ruleRegions.provId || undefined;
+                  if (ruleScope === "prefecture") targetRegionId = ruleRegions.cityId || undefined;
+                  if (ruleScope === "county") targetRegionId = ruleRegions.cntyId || undefined;
+                  if (["province", "prefecture", "county"].includes(ruleScope)) {
+                    if (!targetRegionId) {
+                      setErr("请先选择对应层级的目标行政区。");
+                      return;
+                    }
+                    const found = [...ruleRegions.provinces, ...ruleRegions.prefectures, ...ruleRegions.counties].find((x) => x.id === targetRegionId);
+                    targetLabel = found?.name_zh ?? targetRegionId;
+                  } else if (ruleScope === "delivery_zone") {
+                    if (!ruleZoneId) {
+                      setErr("请选择区域组。");
+                      return;
+                    }
+                    targetLabel = zones.find((z) => z.id === ruleZoneId)?.code ?? ruleZoneId;
+                  }
+                  setExtraRules((prev) => [
+                    ...prev,
+                    {
+                      match_scope: ruleScope,
+                      target_region_id: targetRegionId,
+                      target_label: targetLabel,
+                      delivery_zone_id: ruleScope === "delivery_zone" ? ruleZoneId : undefined,
+                      rule_kind: ruleKind,
+                      is_explicit_exception: ruleExplicitEx,
+                      first_unit: firstUnit,
+                      extra_step: extraStep,
+                      first_sell_cny_cents: firstSellCny,
+                      extra_sell_cny_cents: extraSellCny,
+                      first_cost_cny_cents: firstCostCny,
+                      extra_cost_cny_cents: extraCostCny,
+                      reason_zh: ruleReasonZh || undefined,
+                    },
+                  ]);
+                }}
+              >
+                追加该条区域规则到草稿列表 ({extraRules.length})
+              </button>
+
+              {extraRules.length > 0 && (
+                <button type="button" className="button" onClick={() => setExtraRules([])}>清空追加规则</button>
+              )}
+
+              <Action
+                primary
+                run={async () => {
+                  setErr(null);
+                  try {
+                    const verPayload = buildVersionPayload();
+                    if (targetTemplateId) {
+                      const ver = await request(`/staff/admin/freight/templates/${targetTemplateId}/versions`, "POST", verPayload);
+                      setBanner(`已为模板追加 v${ver.version} 草稿。`);
+                    } else {
+                      const created = await request("/staff/admin/freight/templates", "POST", {
+                        code: tplCode,
+                        name_zh: tplNameZh,
+                        name_en: tplNameEn,
+                        carrier_code: carrierCode,
+                        carrier_name_zh: carrierCode,
+                        carrier_name_en: carrierCode,
+                        public_visible: publicVisible,
+                        is_default: isDefault,
+                        initial_version: verPayload,
+                      });
+                      setBanner(`已创建运费模板 ${created.template.code}（v1 草稿）。`);
+                    }
+                    overview.reload();
+                  } catch (e) {
+                    setErr(e instanceof Error ? e.message : "Failed to save draft");
+                  }
+                }}
+              >
+                {targetTemplateId ? "保存为新版本草稿 (v2+)" : "创建模板与 v1 草稿"}
+              </Action>
+            </div>
+
+            {extraRules.length > 0 && (
+              <Table
+                headers={["层级", "目标", "类型", "显式例外", "首阶/续阶销售"]}
+                rows={extraRules.map((r) => [
+                  r.match_scope,
+                  r.target_label,
+                  r.rule_kind,
+                  r.is_explicit_exception ? "是" : "否",
+                  r.rule_kind === "rate" ? `${r.first_sell_cny_cents}/${r.extra_sell_cny_cents} 分` : (r.reason_zh ?? "—"),
+                ])}
+              />
+            )}
+          </Panel>
+
+          <Panel title={`运费模板与不可变版本台账 (${templates.length})`}>
+            <Table
+              headers={["编码", "名称", "计费模式 / 粒度", "开关状态", "版本列表与双人发布"]}
+              rows={templates.map((t) => [
+                t.code,
+                `${t.name_zh} / ${t.name_en}`,
+                `${t.billing_mode} · ${t.parcel_scope}${t.volumetric_divisor ? ` (/${t.volumetric_divisor})` : ""}`,
+                `取件=${t.supports_pickup ? "开" : "关"} · 自提=${t.supports_self_pickup ? "开" : "关"} · 默认=${t.is_default ? "是" : "否"}`,
+                <div key={t.id} className="actions">
+                  {(t.versions ?? []).map((v: Row) => (
+                    <span key={v.id} className="actions">
+                      <Tag tone={v.status === "published" ? "green" : v.status === "draft" ? "yellow" : "gray"}>
+                        v{v.version} {v.status}
+                      </Tag>
+                      {v.status === "draft" && (
+                        <>
+                          <Action
+                            run={async () => {
+                              await request(`/staff/admin/freight/versions/${v.id}/submit`, "POST", {});
+                              setBanner(`已提交 ${t.code} v${v.version} 待独立复核发布。`);
+                              overview.reload();
+                            }}
+                          >
+                            提交复核
+                          </Action>
+                          <Action
+                            primary
+                            run={async () => {
+                              await request(`/staff/admin/freight/versions/${v.id}/publish`, "POST", {});
+                              setBanner(`已发布 ${t.code} v${v.version}。`);
+                              overview.reload();
+                            }}
+                          >
+                            SoD 发布
+                          </Action>
+                        </>
+                      )}
+                    </span>
+                  ))}
+                </div>,
+              ])}
+            />
+          </Panel>
+        </>
+      )}
+
+      {tab === "fx" && (
+        <Panel title="CNY → USD 汇率表与有效期管理（过期禁止折算）">
+          <div className="grid three">
+            <label>CNY / 1 USD 汇率<input value={fxRate} onChange={(e) => setFxRate(e.target.value)} /></label>
+            <label>有效小时数<input type="number" min={1} max={8760} value={fxHours} onChange={(e) => setFxHours(e.target.value)} /></label>
+            <label>来源说明<input value={fxSource} onChange={(e) => setFxSource(e.target.value)} /></label>
+          </div>
+          <div className="actions">
+            <Action
+              primary
+              run={async () => {
+                setErr(null);
+                try {
+                  const expiresAt = new Date(Date.now() + (Number(fxHours) || 168) * 3600_000).toISOString();
+                  await request("/staff/admin/freight/fx-rates", "POST", {
+                    cny_per_usd: fxRate,
+                    source: fxSource,
+                    expires_at: expiresAt,
+                  });
+                  setBanner(`已发布有效 CNY/USD 汇率：1 USD = ${fxRate} CNY`);
+                  overview.reload();
+                } catch (e) {
+                  setErr(e instanceof Error ? e.message : "Failed to publish FX rate");
+                }
+              }}
+            >
+              发布并生效新汇率（需 MFA）
+            </Action>
+          </div>
+          <Table
+            headers={["币对", "1 USD = CNY", "来源", "状态", "有效期至"]}
+            rows={fxRates.map((r) => [
+              r.pair,
+              r.cny_per_usd,
+              r.source,
+              <Tag key={r.id} tone={r.status === "active" ? "green" : "gray"}>{r.status}</Tag>,
+              new Date(r.expires_at).toLocaleString(),
+            ])}
+          />
+        </Panel>
+      )}
+
+      {tab === "zones" && (
+        <div className="stack">
+          <Panel title="新建区域组（按稳定区域键绑定省/市/区县）">
+            <div className="grid four">
+              <label>区域组编码<input value={zoneCode} onChange={(e) => setZoneCode(e.target.value.toUpperCase())} placeholder="ZONE_JZH" /></label>
+              <label>中文名称<input value={zoneNameZh} onChange={(e) => setZoneNameZh(e.target.value)} placeholder="江浙沪经济区" /></label>
+              <label>英文名称<input value={zoneNameEn} onChange={(e) => setZoneNameEn(e.target.value)} placeholder="JZH Metro Zone" /></label>
+              <label>优先级（越小越高）<input type="number" min={1} value={zonePriority} onChange={(e) => setZonePriority(e.target.value)} /></label>
+            </div>
+            <div className="grid three">
+              <label>
+                省份
+                <select value={zoneRegions.provId} onChange={(e) => { zoneRegions.setProvId(e.target.value); zoneRegions.setCityId(""); zoneRegions.setCntyId(""); }}>
+                  <option value="">选择省份</option>
+                  {zoneRegions.provinces.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                </select>
+              </label>
+              <label>
+                城市
+                <select value={zoneRegions.cityId} disabled={!zoneRegions.provId || zoneRegions.prefectures.length === 0} onChange={(e) => { zoneRegions.setCityId(e.target.value); zoneRegions.setCntyId(""); }}>
+                  <option value="">{zoneRegions.prefectures.length === 0 && zoneRegions.provId ? "— 直辖市 —" : "选择城市"}</option>
+                  {zoneRegions.prefectures.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                </select>
+              </label>
+              <label>
+                区县
+                <select value={zoneRegions.cntyId} disabled={!zoneRegions.provId || (zoneRegions.prefectures.length > 0 && !zoneRegions.cityId)} onChange={(e) => zoneRegions.setCntyId(e.target.value)}>
+                  <option value="">选择区县</option>
+                  {zoneRegions.counties.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+                </select>
+              </label>
+            </div>
+            <div className="actions">
+              <button
+                type="button"
+                className="button"
+                onClick={() => {
+                  const id = zoneRegions.cntyId || zoneRegions.cityId || zoneRegions.provId;
+                  if (!id) return;
+                  const label = [
+                    zoneRegions.provinces.find((p) => p.id === zoneRegions.provId)?.name_zh,
+                    zoneRegions.prefectures.find((c) => c.id === zoneRegions.cityId)?.name_zh,
+                    zoneRegions.counties.find((c) => c.id === zoneRegions.cntyId)?.name_zh,
+                  ].filter(Boolean).join("/");
+                  setZoneMembers((prev) => prev.some((m) => m.region_id === id) ? prev : [...prev, { region_id: id, label }]);
+                }}
+              >
+                添加选中区划成员 ({zoneMembers.length})
+              </button>
+              <Action
+                primary
+                run={async () => {
+                  setErr(null);
+                  try {
+                    const created = await request("/staff/admin/freight/zones", "POST", {
+                      code: zoneCode,
+                      name_zh: zoneNameZh,
+                      name_en: zoneNameEn,
+                      priority: Number(zonePriority) || 100,
+                      members: zoneMembers.map((m) => ({ region_id: m.region_id })),
+                    });
+                    setBanner(`已创建区域组 ${created.code} (${created.members.length} 个区划)。`);
+                    setZoneMembers([]);
+                    overview.reload();
+                  } catch (e) {
+                    setErr(e instanceof Error ? e.message : "Failed to create zone");
+                  }
+                }}
+              >
+                创建区域组（需 MFA）
+              </Action>
+            </div>
+            {zoneMembers.length > 0 && <p className="muted">待绑定成员：{zoneMembers.map((m) => m.label).join("，")}</p>}
+          </Panel>
+
+          <Panel title={`区域组定义 (${zones.length})`}>
+            <Table
+              headers={["区域组代码", "名称", "优先级", "成员区划数量"]}
+              rows={zones.map((z) => [z.code, `${z.name_zh} / ${z.name_en}`, String(z.priority), String((z.members ?? []).length)])}
+            />
+          </Panel>
+          <Panel title={`最近运费计算不可变快照 (${snapshots.length})`}>
+            <Table
+              headers={["类型", "模式", "销售 (CNY / USD)", ...(canReadCost ? ["成本 (CNY / USD)", "毛利 (CNY)"] : []), "锁定汇率"]}
+              rows={snapshots.map((s) => [
+                s.quote_kind,
+                s.billing_mode,
+                `${fmtCny(s.sell_cny_cents)} / ${fmtUsd(s.sell_usd_cents)}`,
+                ...(canReadCost
+                  ? [`${fmtCny(s.cost_cny_cents)} / ${fmtUsd(s.cost_usd_cents)}`, fmtCny(s.gross_margin_cny_cents)]
+                  : []),
+                s.fx_cny_per_usd ?? "—",
+              ])}
+            />
+          </Panel>
+        </div>
+      )}
+
+      {tab === "preview" && (
+        <Panel title="后台内部试算检验（支持私有模板；成本/毛利仅对具备 logistics.cost_read 权限账号可见）">
+          <div className="grid four">
+            <label>
+              模板
+              <select value={previewTplId || (templates[0]?.id ?? "")} onChange={(e) => setPreviewTplId(e.target.value)}>
+                {templates.map((t) => <option key={t.id} value={t.id}>{t.code} — {t.name_zh}</option>)}
+              </select>
+            </label>
+            <label>
+              省份
+              <select value={previewRegions.provId} onChange={(e) => { previewRegions.setProvId(e.target.value); previewRegions.setCityId(""); previewRegions.setCntyId(""); }}>
+                <option value="">选择省份</option>
+                {previewRegions.provinces.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+              </select>
+            </label>
+            <label>
+              地级市
+              <select value={previewRegions.cityId} disabled={!previewRegions.provId || previewRegions.prefectures.length === 0} onChange={(e) => { previewRegions.setCityId(e.target.value); previewRegions.setCntyId(""); }}>
+                <option value="">{previewRegions.prefectures.length === 0 && previewRegions.provId ? "— 直辖市 —" : "选择城市"}</option>
+                {previewRegions.prefectures.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+              </select>
+            </label>
+            <label>
+              区县
+              <select value={previewRegions.cntyId} disabled={!previewRegions.provId || (previewRegions.prefectures.length > 0 && !previewRegions.cityId)} onChange={(e) => previewRegions.setCntyId(e.target.value)}>
+                <option value="">选择区县</option>
+                {previewRegions.counties.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
+              </select>
+            </label>
+          </div>
+          <div className="grid four">
+            <label>实重 (kg)<input value={previewWeightKg} onChange={(e) => setPreviewWeightKg(e.target.value)} /></label>
+            <label>长 (cm)<input value={previewDims.l} onChange={(e) => setPreviewDims((d) => ({ ...d, l: e.target.value }))} /></label>
+            <label>宽 (cm)<input value={previewDims.w} onChange={(e) => setPreviewDims((d) => ({ ...d, w: e.target.value }))} /></label>
+            <label>高 (cm)<input value={previewDims.h} onChange={(e) => setPreviewDims((d) => ({ ...d, h: e.target.value }))} /></label>
+          </div>
+          <div className="actions">
+            <label className="check"><input type="checkbox" checked={previewPickup} onChange={(e) => { setPreviewPickup(e.target.checked); if (e.target.checked) setPreviewSelfPickup(false); }} /><span>上门取件</span></label>
+            <label className="check"><input type="checkbox" checked={previewSelfPickup} onChange={(e) => { setPreviewSelfPickup(e.target.checked); if (e.target.checked) setPreviewPickup(false); }} /><span>自提</span></label>
+            <Action
+              primary
+              run={async () => {
+                setErr(null);
+                try {
+                  const tplId = previewTplId || templates[0]?.id;
+                  const res = await request("/staff/admin/freight/calculate", "POST", {
+                    template_id: tplId,
+                    province_id: previewRegions.provId || undefined,
+                    prefecture_id: previewRegions.cityId || undefined,
+                    county_id: previewRegions.cntyId || undefined,
+                    pickup_requested: previewPickup,
+                    self_pickup_requested: previewSelfPickup,
+                    parcels: [{ weight_kg: previewWeightKg, length_cm: previewDims.l, width_cm: previewDims.w, height_cm: previewDims.h }],
+                  });
+                  setPreviewResult(res);
+                } catch (e) {
+                  setErr(e instanceof Error ? e.message : "Failed to calculate");
+                }
+              }}
+            >
+              运行试算
+            </Action>
+          </div>
+          {previewResult && (
+            <div className="panel">
+              <p>
+                应收：{fmtCny(previewResult.sell_cny_cents)} / {fmtUsd(previewResult.sell_usd_cents)}
+                {typeof previewResult.cost_cny_cents === "number" && (
+                  <> · 成本：{fmtCny(previewResult.cost_cny_cents)} ({fmtUsd(previewResult.cost_usd_cents)}) · 毛利：{fmtCny(previewResult.gross_margin_cny_cents)}</>
+                )}
+              </p>
+            </div>
+          )}
+        </Panel>
+      )}
+    </div>
+  );
+}
