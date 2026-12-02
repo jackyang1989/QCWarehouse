@@ -22,9 +22,11 @@ const warehouseTabs=[
   ["/wh/storage","库位移转",staffAccess.intake],
   ["/wh/inspection","检查队列",warehouseInspectionQueue],
   ["/wh/execute","执行检查",warehouseInspectionQueue],
+  ["/wh/compare","比较与基准专席",warehouseInspectionQueue],
   ["/wh/sync","同步队列",warehouseSyncQueue],
   ["/wh/review","报告复核",staffAccess.reportEditing],
   ["/wh/dispatch","出库待办",staffAccess.dispatch],
+  ["/wh/putaway","上架移库与盘点",staffAccess.intake],
   ["/wh/stocktakes","库存盘点",staffAccess.intake],
   ["/wh/logistics","物流监控",staffAccess.tracking],
   ["/wh/notifications","个人收件箱",warehouseOverview],
@@ -86,7 +88,8 @@ export function canOpenStaffPage(path:string,route:PortalRoute,roles:readonly st
   if(route.area!=="admin"&&route.area!=="warehouse") return false;
   if(path==="/admin/integrations/ocr"&&hasOcrPagePermission(permissions)) return true;
   if(route.view==="staff-notifications") return hasStaffAccess(roles,["receiver","inspector","reviewer","warehouse_admin","support","super_admin","template_admin","finance"]);
-  if(route.view==="task"||route.view==="order-inspect") return hasStaffAccess(roles,["inspector","reviewer","warehouse_admin","super_admin"]);
+  if(route.view==="task"||route.view==="order-inspect"||route.view==="warehouse-compare"||route.view==="warehouse-compare-task") return hasStaffAccess(roles,["inspector","reviewer","warehouse_admin","super_admin"]);
+  if(route.view==="warehouse-putaway") return hasStaffAccess(roles,staffAccess.intake);
   if(route.view==="dispatch-batch") return hasStaffAccess(roles,staffAccess.dispatch);
   if(route.view==="staff-report") return hasStaffAccess(roles,[...staffAccess.reportEditing,"support","inspector"]);
   if(route.view==="staff-ticket"||route.view==="staff-order") return hasStaffAccess(roles,staffAccess.orders);
@@ -118,8 +121,8 @@ export const legalPages = {
 } as const;
 
 type Area = "public" | "customer" | "warehouse" | "admin";
-type StaticView = "public-home" | "catalog" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-actions" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-pricing" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-receiving" | "warehouse-identify" | "report-desk" | "operations";
-type DetailView = "order" | "report" | "parcel" | "shipment" | "task" | "order-inspect" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "order-exception" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-inspection-task" | "admin-media-detail" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
+type StaticView = "public-home" | "catalog" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-actions" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-pricing" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-receiving" | "warehouse-identify" | "warehouse-compare" | "warehouse-putaway" | "report-desk" | "operations";
+type DetailView = "order" | "report" | "parcel" | "shipment" | "task" | "order-inspect" | "warehouse-compare-task" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "order-exception" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-inspection-task" | "admin-media-detail" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
 export const orderSections={
   payment:"Payment","send-items":"Send Your Items",parcels:"Parcels",dispositions:"Item instructions",storage:"Storage",
 } as const;
@@ -163,6 +166,8 @@ for(const [paths,route] of [
   [["/wh/scan"],{area:"warehouse",view:"warehouse-scan"}],
   [["/wh/receiving"],{area:"warehouse",view:"warehouse-receiving"}],
   [["/wh/identify"],{area:"warehouse",view:"warehouse-identify"}],
+  [["/wh/compare"],{area:"warehouse",view:"warehouse-compare"}],
+  [["/wh/putaway"],{area:"warehouse",view:"warehouse-putaway"}],
   [["/admin/storage/locations"],{area:"admin",view:"storage-locations"}],
   [["/admin/logistics"],{area:"admin",view:"logistics"}],
   [["/admin/notifications"],{area:"admin",view:"staff-notifications"}],
@@ -204,6 +209,7 @@ const details:{pattern:RegExp;area:Area;view:DetailView}[]=[
   {pattern:new RegExp("^/wh/orders/"+publicNo+"/inspect$"),area:"warehouse",view:"order-inspect"},
   {pattern:new RegExp("^/wh/orders/"+uuid+"/inspect$"),area:"warehouse",view:"order-inspect"},
   {pattern:new RegExp("^/wh/inspect/"+uuid+"$"),area:"warehouse",view:"task"},
+  {pattern:new RegExp("^/wh/compare/"+uuid+"$"),area:"warehouse",view:"warehouse-compare-task"},
   {pattern:new RegExp("^/wh/task/"+uuid+"$"),area:"warehouse",view:"task"},
   {pattern:new RegExp("^/wh/dispatch/"+uuid+"$"),area:"warehouse",view:"dispatch-batch"},
   {pattern:new RegExp("^/wh/review/"+uuid+"$"),area:"warehouse",view:"staff-report"},

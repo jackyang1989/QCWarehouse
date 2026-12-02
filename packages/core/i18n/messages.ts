@@ -343,6 +343,25 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.SOURCE_TEXT_REQUIRED", "Finding note text is empty; record an observation note before running translation.", "发现原备注内容为空，请先录入观察备注后再发起翻译。"),
   entry("error.TRANSLATION_TEXT_REQUIRED", "English translation text cannot be empty when saving or confirming finding notes.", "保存或确认双语发现备注时，英文译文内容不能为空。"),
   entry("error.INVALID_EVIDENCE_MEDIA", "All attached exception evidence media must be ready and owned by the task, order, or organization.", "关联的异常凭证媒体必须均已就绪，且属于当前任务、订单或客户组织。"),
+
+  // Wave 46 Comparison Desk, Golden Sample Vault/Callout & Putaway Capacity/Weight Conservation Error Codes
+  entry("error.NOT_A_GROUP_TASK", "This inspection task does not belong to a comparison or reference group.", "当前质检任务不属于横向比较组或确认样对照任务。"),
+  entry("error.CROSS_CATEGORY_COMPARISON_FORBIDDEN", "Samples from different product categories cannot be assessed as comparable.", "不同品类的实物严禁标记为同条件可比或跨品类横向对比。"),
+  entry("error.COMPARISON_GROUP_INCOMPLETE", "All comparison group members must arrive, be identified, and pass readback verification before comparability confirmation.", "比较组全员实物到齐、核身且完成标签扫码回读前，禁止确认可比或伪装齐套。"),
+  entry("error.INVALID_COMPARISON_MEMBERS", "Side-by-side comparison evidence requires at least two valid members from the same group.", "同框对比照至少须关联同一比较组内的两件及以上有效实测样本。"),
+  entry("error.UNOWNED_ITEM", "Golden sample candidate items must be matched to an owning customer organization.", "未认领的无主实物不可申报为客户确认样候选基准。"),
+  entry("error.BENCHMARK_IN_USE", "Golden sample benchmark is currently checked out to another inspection task; reseal it to the vault before reuse.", "该确认样基准正在被其他对照任务调用出库中，须先完成复封归位方可再次调用。"),
+  entry("error.BENCHMARK_NOT_CHECKED_OUT", "Golden sample benchmark is not currently checked out for a callout task.", "该确认样基准当前未处于外借调用状态，无需重复复封。"),
+  entry("error.LOCATION_UNAVAILABLE", "Target storage location is inactive or frozen.", "目标库位当前处于停用或盘点冻结状态，禁止上架或移库。"),
+  entry("error.LOCATION_CAPACITY_EXCEEDED", "Target storage location unit capacity (occupied + reserved) would be exceeded.", "目标库位物理占用与有效预留件数之和已达上限，禁止超容上架。"),
+  entry("error.LOCATION_WEIGHT_EXCEEDED", "Target storage location maximum physical weight limit would be exceeded.", "放入该实物后将超出目标库位最大承重上限（g），请改选其他库位。"),
+  entry("error.CONTAINER_CAPACITY_EXCEEDED", "Target warehouse container capacity limit would be exceeded.", "目标周转箱/托盘容量已满，禁止继续装入实物。"),
+  entry("error.CONTAINER_INACTIVE", "Target warehouse container is inactive or retired.", "目标周转容器已停用或退役。"),
+  entry("error.RESERVATION_INVALID", "Storage location reservation is inactive, expired, or bound to another location.", "所选库位预留记录已失效、过期或不属于当前目标库位。"),
+  entry("error.CROSS_WAREHOUSE_MOVE_FORBIDDEN", "Putaway and vault sealing cannot span separate physical warehouses directly.", "上架移库与确认样封存严禁跨越不同物理仓库直接操作。"),
+  entry("error.GOLDEN_VAULT_REQUIRES_BENCHMARK", "Items placed into a Golden Sample vault zone must have an approved or sealed Golden Sample benchmark.", "仅已获独立复核批准或已封存的确认样基准实物可放入确认样专柜区（reference）。"),
+  entry("error.INVALID_BENCHMARK_STATE", "Benchmark state does not permit this transition.", "当前确认样基准状态不允许执行该流转操作。"),
+  entry("error.BENCHMARK_QA_REQUIRED", "Independent QA approval is required before sealing a Golden Sample candidate to the vault.", "确认样候选基准须先通过独立复核（非发起人自审）后方可执行封存入柜。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

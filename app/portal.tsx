@@ -9,6 +9,7 @@ import { CustomerManualQuotesDesk } from "./customer-manual-quotes";
 import { CustomerProductHistory } from "./customer-product-history";
 import { AdminDesk, LogisticsConfiguration, LogisticsDesk, WarehouseDesk, WarehouseDispatchBatch, WarehouseItemView, WarehousePackageView, WarehouseScan } from "./staff";
 import { OrderInspectionRouter, ThreeColumnInspectionWorkbench } from "./warehouse-inspection-workbench";
+import { WarehouseCompareDesk, WarehousePutawayDesk } from "./warehouse-compare-putaway";
 import { WarehouseIdentifyWorkbench, WarehouseReceivingWorkbench } from "./warehouse-receiving";
 import { AdminCustomerDetail, AdminCustomersDirectory } from "./admin-customers";
 import { AdminPaymentDetail, AdminRefundDetail } from "./admin-finance";
@@ -202,6 +203,9 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="staff-ticket") content=<StaffTicket key={route.id} id={route.id} actor={a}/>;
   else if(route.view==="staff-order") content=<AdminOrderDetailWorkbench key={route.id} number={route.id} actor={a}/>;
   else if(route.view==="order-inspect") content=<OrderInspectionRouter key={route.id} orderRef={route.id} actor={a}/>;
+  else if(route.view==="warehouse-compare") content=<WarehouseCompareDesk actor={a}/>;
+  else if(route.view==="warehouse-compare-task") content=<WarehouseCompareDesk key={route.id} taskId={route.id} actor={a}/>;
+  else if(route.view==="warehouse-putaway") content=<WarehousePutawayDesk/>;
   else if(route.view==="task") content=<ThreeColumnInspectionWorkbench key={route.id} id={route.id} actor={a}/>;
   else if(route.view==="warehouse") content=<WarehouseDesk path={path} actor={a} demo={demo}/>;
   else if(a.kind!=="customer") content=<section className="panel narrow"><h1>Customer account required</h1>

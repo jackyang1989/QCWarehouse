@@ -455,6 +455,23 @@ export async function evaluateCompleteness(
         hint:`Resolve blocking workbench exception (${ex.exception_type}): ${ex.note_zh}`,
       });
     }
+
+    if(t.group_id) {
+      const compAssess=(await db.query<{comparability_status:string;incomparability_reason:string|null}>(
+        `select comparability_status,incomparability_reason from comparison_assessments where task_id=$1`,
+        [t.id]
+      )).rows[0];
+      if(compAssess?.comparability_status==="incomparable_blocked") {
+        missing.push({
+          sample_id:"task",
+          component:"main",
+          kind:"exception",
+          code:"incomparable_blocked",
+          label:"incomparable_blocked",
+          hint:compAssess.incomparability_reason||"Comparison group is marked incomparable and blocked from submission.",
+        });
+      }
+    }
   }
 
   return {ok:missing.length===0,missing};

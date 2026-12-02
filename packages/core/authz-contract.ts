@@ -131,6 +131,26 @@ export const ACTION_CATALOG = {
     roles: ["inspector", "reviewer", "support", "super_admin"],
     requiresWarehouseScope: true,
   },
+  "qc.compare_assess": {
+    domain: "qc",
+    roles: ["inspector", "reviewer", "warehouse_admin", "super_admin"],
+    requiresWarehouseScope: true,
+  },
+  "golden.candidate_manage": {
+    domain: "qc",
+    roles: ["inspector", "reviewer", "warehouse_admin", "super_admin"],
+    requiresWarehouseScope: true,
+  },
+  "golden.vault_seal": {
+    domain: "warehouse",
+    roles: ["receiver", "inspector", "warehouse_admin", "super_admin"],
+    requiresWarehouseScope: true,
+  },
+  "golden.callout_manage": {
+    domain: "qc",
+    roles: ["inspector", "reviewer", "warehouse_admin", "super_admin"],
+    requiresWarehouseScope: true,
+  },
   "qc.submit": { domain: "qc", roles: ["inspector", "super_admin"], requiresWarehouseScope: true },
   "qc.qa_reject": { domain: "qc", roles: ["reviewer", "super_admin"], sodDistinctFromActorFields: ["inspector_id", "author_id"] },
   "qc.qa_approve": { domain: "qc", roles: ["reviewer", "super_admin"], sodDistinctFromActorFields: ["inspector_id", "author_id"] },

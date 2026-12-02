@@ -67,6 +67,26 @@ import {
   translateFindingNoteSchema,
   translateInspectionFindingNote,
 } from "./inspection-workbench";
+import {
+  approveGoldenBenchmarkCandidate,
+  calloutGoldenBenchmarkForTask,
+  calloutGoldenSchema,
+  executePutawayMove,
+  executePutawayMoveSchema,
+  getComparisonDesk,
+  getPutawayWorkbenchContext,
+  listComparisonAndGoldenQueue,
+  proposeGoldenBenchmarkCandidate,
+  proposeGoldenCandidateSchema,
+  recordSideBySideEvidence,
+  recordSideBySideEvidenceSchema,
+  resealGoldenBenchmarkToVault,
+  resealGoldenSchema,
+  saveComparisonAssessment,
+  saveComparisonAssessmentSchema,
+  sealGoldenBenchmarkSchema,
+  sealGoldenBenchmarkToVault,
+} from "./compare-golden-desk";
 import { acceptQuote, amendDispatchBatch, calculateShippingPreview, cancelDisposition, checkStorageReminders, closeCompletedOrder, confirmBatch, handover, instruct, packShipment, planBatch, publishShippingRate, quoteBatch, readDispatchBatch, receiveReturn, releaseReferenceSample, storageQuote } from "./dispatch";
 import { chargeReceipt, checkout, demoPay, orderPayment, orderRefundPayments, refundApprove, refundReject, refundRequest, resolvePaymentDispute, stripeEvent, verifyStripeWithContext } from "./payments";
 import { getMerchantInstanceImpact, listMerchantInstanceObligations, listPaymentMerchantInstances, purgeExpiredRawWebhookPayloads, reconcileByMerchant, reconcileByMerchantCsv, reconcileByMerchantFilterSchema, revokeMerchantInstanceSecret, revokeMerchantSecretSchema, saveMerchantInstanceSecret, saveMerchantSecretSchema, switchPrimaryMerchantInstance, switchPrimaryMerchantSchema, testMerchantInstanceConnection, transitionPaymentMerchantSchema, transitionPaymentMerchantStatus } from "./payment-merchants";
@@ -922,6 +942,54 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const taskExceptionResolve=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/exceptions\/([a-f0-9-]{36})\/resolve$/i);
   if(method==="POST" && taskExceptionResolve) return extraWrite(req,path,actor,resolveExceptionSchema,
     (db,a,b)=>resolveTaskWorkbenchException(db,a,idSchema.parse(taskExceptionResolve[1]),idSchema.parse(taskExceptionResolve[2]),b));
+  if(method==="GET" && path==="/staff/compare/queue") {
+    return json(await transaction(db=>listComparisonAndGoldenQueue(db,actorRequired(actor))));
+  }
+  const taskCompare=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/compare$/i);
+  if(method==="GET" && taskCompare) {
+    return json(await transaction(db=>getComparisonDesk(db,actorRequired(actor),idSchema.parse(taskCompare[1]))));
+  }
+  const taskCompareAssess=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/compare\/assessment$/i);
+  if(method==="POST" && taskCompareAssess) {
+    return extraWrite(req,path,actor,saveComparisonAssessmentSchema,
+      (db,a,b)=>saveComparisonAssessment(db,a,idSchema.parse(taskCompareAssess[1]),b));
+  }
+  const taskCompareEv=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/compare\/evidence$/i);
+  if(method==="POST" && taskCompareEv) {
+    return extraWrite(req,path,actor,recordSideBySideEvidenceSchema,
+      (db,a,b)=>recordSideBySideEvidence(db,a,idSchema.parse(taskCompareEv[1]),b),201);
+  }
+  if(method==="POST" && path==="/staff/golden-samples/candidates") {
+    return extraWrite(req,path,actor,proposeGoldenCandidateSchema,
+      (db,a,b)=>proposeGoldenBenchmarkCandidate(db,a,b),201);
+  }
+  const goldenQaApprove=path.match(/^\/staff\/golden-samples\/([a-f0-9-]{36})\/qa-approve$/i);
+  if(method==="POST" && goldenQaApprove) {
+    return extraWrite(req,path,actor,z.object({}).passthrough(),
+      (db,a,b)=>approveGoldenBenchmarkCandidate(db,a,idSchema.parse(goldenQaApprove[1]),b));
+  }
+  if(method==="POST" && path==="/staff/golden-samples/seal") {
+    return extraWrite(req,path,actor,sealGoldenBenchmarkSchema,
+      (db,a,b)=>sealGoldenBenchmarkToVault(db,a,b));
+  }
+  const goldenCallout=path.match(/^\/staff\/golden-samples\/([a-f0-9-]{36})\/callout$/i);
+  if(method==="POST" && goldenCallout) {
+    return extraWrite(req,path,actor,calloutGoldenSchema,
+      (db,a,b)=>calloutGoldenBenchmarkForTask(db,a,idSchema.parse(goldenCallout[1]),b));
+  }
+  const goldenReseal=path.match(/^\/staff\/golden-samples\/([a-f0-9-]{36})\/reseal$/i);
+  if(method==="POST" && goldenReseal) {
+    return extraWrite(req,path,actor,resealGoldenSchema,
+      (db,a,b)=>resealGoldenBenchmarkToVault(db,a,idSchema.parse(goldenReseal[1]),b));
+  }
+  if(method==="GET" && path==="/staff/storage/putaway/context") {
+    const wid=url.searchParams.get("warehouse_id")?idSchema.parse(url.searchParams.get("warehouse_id")):undefined;
+    return json(await transaction(db=>getPutawayWorkbenchContext(db,actorRequired(actor),wid)));
+  }
+  if(method==="POST" && path==="/staff/storage/putaway") {
+    return extraWrite(req,path,actor,executePutawayMoveSchema,
+      (db,a,b)=>executePutawayMove(db,a,b));
+  }
   const taskNote=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/operation-notes$/i);
   if(method==="POST"&&taskNote) return extraWrite(req,path,actor,operationNote,
     (db,a,b)=>appendTaskOperationNote(db,a,idSchema.parse(taskNote[1]),b.body),201);

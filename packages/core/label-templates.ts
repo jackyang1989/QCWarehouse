@@ -1353,7 +1353,35 @@ async function resolveLabelTargets(db: DB, actor: Actor, labelType: LabelType, t
        ORDER BY r.revision DESC`,
       [uniqueIds],
     );
-    guard(rows.length === uniqueIds.length, "NOT_FOUND", "One or more reference sample seals were not found.", 404);
+    const foundRefIds = new Set(rows.map((r) => r.id));
+    const missingRefIds = uniqueIds.filter((uid) => !foundRefIds.has(uid));
+    const goldenRows =
+      missingRefIds.length > 0
+        ? (
+            await db.query<{
+              id: string;
+              item_code: string;
+              warehouse_id: string | null;
+              seal_code: string | null;
+              state: string;
+            }>(
+              `SELECT g.id, w.code AS item_code, COALESCE(sl.warehouse_id, g.warehouse_id) AS warehouse_id,
+                      COALESCE(g.seal_code, g.benchmark_code) AS seal_code, g.state
+               FROM golden_sample_benchmarks g
+               JOIN warehouse_items w ON w.id = g.item_id
+               LEFT JOIN storage_locations sl ON sl.id = COALESCE(g.vault_location_id, w.location_id)
+               WHERE g.id = ANY($1::uuid[])
+               ORDER BY g.version DESC`,
+              [missingRefIds],
+            )
+          ).rows
+        : [];
+    guard(
+      rows.length + goldenRows.length === uniqueIds.length,
+      "NOT_FOUND",
+      "One or more reference sample seals were not found.",
+      404,
+    );
     for (const r of rows) {
       await assertWarehouseAccess(db, actor, r.warehouse_id);
       const code = r.seal_code || `GS-${r.item_code}`;
@@ -1366,6 +1394,22 @@ async function resolveLabelTargets(db: DB, actor: Actor, labelType: LabelType, t
         fields: {
           seal_code: code,
           status_badge: `SEAL:${r.state.toUpperCase()}`,
+          do_not_open_notice: "GOLDEN SAMPLE SEALED - DO NOT OPEN",
+        },
+      });
+    }
+    for (const g of goldenRows) {
+      await assertWarehouseAccess(db, actor, g.warehouse_id);
+      const code = g.seal_code || `GS-${g.item_code}`;
+      out.push({
+        target_type: "reference_seal",
+        target_id: g.id,
+        entity_code: code,
+        warehouse_id: g.warehouse_id,
+        legacy_entity_type: "golden_sample_benchmarks",
+        fields: {
+          seal_code: code,
+          status_badge: `GOLDEN:${g.state.toUpperCase()}`,
           do_not_open_notice: "GOLDEN SAMPLE SEALED - DO NOT OPEN",
         },
       });
