@@ -1328,6 +1328,9 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     if (job.entity_type === "order_inspection_instructions") {
       const { syncCompletedInstructionTranslationJob } = await import("./order-instructions");
       await syncCompletedInstructionTranslationJob(db, job.id);
+    } else if (job.entity_type === "inspection_results") {
+      const { syncCompletedFindingTranslationJob } = await import("./inspection-workbench");
+      await syncCompletedFindingTranslationJob(db, job.id);
     }
       return { skip: true as const, cancelled: true };
     }
@@ -1546,6 +1549,9 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     if (job.entity_type === "order_inspection_instructions") {
       const { syncCompletedInstructionTranslationJob } = await import("./order-instructions");
       await syncCompletedInstructionTranslationJob(db, job.id);
+    } else if (job.entity_type === "inspection_results") {
+      const { syncCompletedFindingTranslationJob } = await import("./inspection-workbench");
+      await syncCompletedFindingTranslationJob(db, job.id);
     }
       return { skip: true as const, cachedOnly: true };
     }
@@ -1870,6 +1876,9 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     if (job.entity_type === "order_inspection_instructions") {
       const { syncCompletedInstructionTranslationJob } = await import("./order-instructions");
       await syncCompletedInstructionTranslationJob(db, job.id);
+    } else if (job.entity_type === "inspection_results") {
+      const { syncCompletedFindingTranslationJob } = await import("./inspection-workbench");
+      await syncCompletedFindingTranslationJob(db, job.id);
     }
       return { skip: false, status: nextJobStatus, invocation_id: inv.id };
     }
@@ -1981,6 +1990,9 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     if (job.entity_type === "order_inspection_instructions") {
       const { syncCompletedInstructionTranslationJob } = await import("./order-instructions");
       await syncCompletedInstructionTranslationJob(db, job.id);
+    } else if (job.entity_type === "inspection_results") {
+      const { syncCompletedFindingTranslationJob } = await import("./inspection-workbench");
+      await syncCompletedFindingTranslationJob(db, job.id);
     }
 
     return {

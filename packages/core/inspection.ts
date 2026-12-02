@@ -11,6 +11,7 @@ import { audit, code, event, guard, hash, lock, one, organization, reportCode, r
 import { attachEvidence } from "./intake";
 import { checkSchema, templateSchema } from "./orders";
 import { compileKnowledgeTaskBlueprint } from "./knowledge-base";
+import { assertWarehouseAccess } from "./label-templates";
 import { resolvePublishedMeasurementForProductType } from "./measurement-templates";
 import { staffAccess } from "./staff-access";
 import { sampleCodePattern } from "./portal-routes";
@@ -122,7 +123,7 @@ const componentLabels:Record<string,string>={
   group:"Comparison Group",
 };
 
-function roundMetric(n:number) {
+export function roundMetric(n:number) {
   return Math.round(n*1e6)/1e6;
 }
 
@@ -227,13 +228,13 @@ async function assertTaskItemsOutsideQuarantine(db:DB,t:{group_id?:string|null;t
 export type MissingCompletenessItem = {
   sample_id:string;
   component:string;
-  kind:"measurement"|"photo"|"observation"|"order_photo";
+  kind:"measurement"|"photo"|"observation"|"order_photo"|"instruction_ack"|"exception";
   code:string;
   label:string;
   hint:string;
 };
 
-async function evaluateCompleteness(
+export async function evaluateCompleteness(
   db:DB,
   t:{id?:string;group_id?:string|null;content?:unknown;line_attributes?:unknown;declared_fields?:unknown}&Record<string,any>
 ):Promise<{ok:boolean;missing:MissingCompletenessItem[]}> {
@@ -415,18 +416,65 @@ async function evaluateCompleteness(
     }
   }
 
+  if(t.id) {
+    const unackBindings=(await db.query<{instruction_public_no:string}>(
+      `select i.public_no as instruction_public_no
+       from order_instruction_task_bindings b
+       join order_inspection_instructions i on i.id=b.instruction_id
+       where b.task_id=$1 and b.acknowledged_at is null
+       order by b.applied_at asc`,
+      [t.id]
+    )).rows;
+    for(const ub of unackBindings) {
+      missing.push({
+        sample_id:"task",
+        component:"main",
+        kind:"instruction_ack",
+        code:ub.instruction_public_no,
+        label:`Acknowledge ${ub.instruction_public_no}`,
+        hint:`Confirm you have read applied instruction ${ub.instruction_public_no} before submitting this task.`,
+      });
+    }
+
+    const openBlockExceptions=(await db.query<{exception_type:string;note_zh:string}>(
+      `select exception_type,note_zh
+       from inspection_task_exceptions
+       where task_id=$1
+         and status in ('open','escalated')
+         and exception_type in ('uninspectable','tool_calibration_issue','destructive_test_blocked')
+       order by reported_at asc`,
+      [t.id]
+    )).rows;
+    for(const ex of openBlockExceptions) {
+      missing.push({
+        sample_id:"task",
+        component:"main",
+        kind:"exception",
+        code:ex.exception_type,
+        label:ex.exception_type,
+        hint:`Resolve blocking workbench exception (${ex.exception_type}): ${ex.note_zh}`,
+      });
+    }
+  }
+
   return {ok:missing.length===0,missing};
 }
 
 export async function checkTaskCompleteness(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
   const t=await one(db,`select t.id,t.revision,t.group_id,t.template_version_id,v.content,
-    l.attributes line_attributes,e.declared_fields
+    l.attributes line_attributes,e.declared_fields,
+    coalesce(sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=l.order_id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id
     from inspection_tasks t join template_versions v on v.id=t.template_version_id
     join order_lines l on l.id=t.order_line_id
     left join order_line_item_links a on a.id=t.assignment_id
+    left join warehouse_items w on w.id=a.item_id
+    left join packages pkg on pkg.id=w.package_id
+    left join storage_locations sl_pkg on sl_pkg.id=pkg.location_id
+    left join storage_locations sl on sl.id=w.location_id
     left join expected_items e on e.id=a.expected_item_id
     where t.id=$1`,[id]);
+  await assertWarehouseAccess(db,actor,(t.task_warehouse_id as string|null|undefined)??null);
   const res=await evaluateCompleteness(db,t);
   return {task_id:t.id,revision:t.revision,...res};
 }
@@ -463,11 +511,14 @@ export async function findInspectionTaskByScan(db:DB,actor:Actor,input:{code:str
 export async function taskDetail(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
   const t=await one(db,`select t.id,t.state,t.revision,t.order_line_id,t.assignee_id,u.display_name assignee_name,t.group_id,t.template_version_id,t.measurement_template_version_id,
-    t.instruction_generation,t.applied_measurement_spec_version_id,t.active_instruction_ids,t.compiled_modules,v.content,
+    t.instruction_generation,t.applied_measurement_spec_version_id,t.active_instruction_ids,t.compiled_modules,
+    t.active_camera_preset_code,t.workbench_autosave_at,t.last_sync_client_seq,v.content,
     v.version template_version,parsed_key.key template_key,
-    o.public_no,o.id order_id,o.revision order_revision,o.state order_state,o.sla_due_at,o.samples_ready_at,o.customer_notes,
+    o.org_id,o.public_no,o.id order_id,o.revision order_revision,o.state order_state,o.sla_due_at,o.samples_ready_at,o.customer_notes,
     crp.receiving_code,l.options line_options,l.attributes line_attributes,e.id expected_item_id,e.declared_fields,e.position expected_position,
-    w.id item_id,w.code item_code,w.service_group_id item_service_group_id,w.actual_attributes,sl.code location_code,pkg.code package_code,st.code service,so.title service_title,cat.labels category_labels,
+    w.id item_id,w.code item_code,w.service_group_id item_service_group_id,w.actual_attributes,sl.code location_code,pkg.code package_code,
+    coalesce(sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=o.id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id,
+    st.code service,so.title service_title,cat.labels category_labels,
     case when o.state='inspecting' then (select ae.after->>'reason' from reports r
       join report_versions rv on rv.report_id=r.id and rv.state='draft'
       join audit_events ae on ae.entity_id=rv.id and ae.entity_type='report_versions' and ae.action='return_report'
@@ -483,17 +534,31 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     left join expected_items e on e.id=a.expected_item_id
     left join warehouse_items w on w.id=a.item_id
     left join packages pkg on pkg.id=w.package_id
+    left join storage_locations sl_pkg on sl_pkg.id=pkg.location_id
     left join storage_locations sl on sl.id=w.location_id
     where t.id=$1`,[id]);
-  const siblingTasks=(await db.query(`select t2.id,t2.state,t2.revision,t2.assignee_id,w2.id item_id,w2.code item_code,e2.position,e2.declared_fields
+  await assertWarehouseAccess(db,actor,(t.task_warehouse_id as string|null|undefined)??null);
+  const siblingTasks=(await db.query(`select t2.id,t2.state,t2.revision,t2.assignee_id,u2.display_name assignee_name,t2.group_id,l2.id order_line_id,
+    so2.title service_title,w2.id item_id,w2.code item_code,w2.actual_attributes,sl2.code location_code,pkg2.code package_code,
+    e2.position,e2.declared_fields,
+    (select count(distinct (ir.item_key,ir.component))::int from inspection_results ir where ir.task_id=t2.id) done_count,
+    (select count(*)::int from inspection_results ir where ir.task_id=t2.id and ir.attempt=(
+      select max(ir2.attempt) from inspection_results ir2 where ir2.task_id=t2.id and ir2.item_key=ir.item_key and ir2.component=ir.component
+    ) and (ir.status='OBSERVED_ISSUE' or coalesce(ir.details->>'severity','') in ('material_issue','attention','uncertain'))) issue_count,
+    (select count(*)::int from order_instruction_task_bindings b2 where b2.task_id=t2.id) applied_instruction_count,
+    (select count(*)::int from order_instruction_task_bindings b2 where b2.task_id=t2.id and b2.acknowledged_at is null) unack_instruction_count
     from inspection_tasks t2 join order_lines l2 on l2.id=t2.order_line_id
+    join service_offers so2 on so2.id=l2.offer_id
+    left join users u2 on u2.id=t2.assignee_id
     left join order_line_item_links a2 on a2.id=t2.assignment_id
     left join warehouse_items w2 on w2.id=a2.item_id
+    left join storage_locations sl2 on sl2.id=w2.location_id
+    left join packages pkg2 on pkg2.id=w2.package_id
     left join expected_items e2 on e2.id=a2.expected_item_id
     where l2.order_id=$1 and t2.state<>'VOID'
     order by l2.id,e2.position nulls last,w2.code nulls last,t2.id`,[t.order_id])).rows;
   const tolerances=extractTolerances(t.line_options,t.line_attributes);
-  const shots=(await db.query(`select id,component,shot_code,point_code,sha256,created_at
+  const shots=(await db.query(`select id,component,shot_code,point_code,result_id,sha256,created_at
     from media_assets where task_id=$1 and status='ready' and (shot_code is not null or point_code is not null)
     order by created_at,id`,[id])).rows;
   const stepTimings=(await db.query(`select id,step_code,operator_id,started_at,ended_at,seconds
@@ -622,19 +687,243 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     const resolved=await resolvePublishedMeasurementForProductType(db,ptCode ?? "",frozenMeasVersionId);
     measurementDiagram=resolved?(resolved as Record<string,unknown>):null;
   }
+  const specCandidateIds=[
+    typeof t.applied_measurement_spec_version_id==="string"?t.applied_measurement_spec_version_id.trim():"",
+    typeof itemDecl.measurement_spec_version_id==="string"?itemDecl.measurement_spec_version_id.trim():"",
+    typeof lineAttr.measurement_spec_version_id==="string"?lineAttr.measurement_spec_version_id.trim():"",
+    typeof lineOptObj.measurement_spec_version_id==="string"?lineOptObj.measurement_spec_version_id.trim():"",
+  ].filter(Boolean);
+  if(specCandidateIds.length===0 && (taskItemServiceGroupId || taskLineServiceGroupId)) {
+    const sgRes=await db.query<{active_measurement_spec_version_id:string|null}>(
+      `select active_measurement_spec_version_id from commerce_service_groups where id=$1 and org_id=$2`,
+      [taskItemServiceGroupId ?? taskLineServiceGroupId,t.org_id],
+    );
+    if(sgRes.rows[0]?.active_measurement_spec_version_id) {
+      specCandidateIds.push(sgRes.rows[0].active_measurement_spec_version_id);
+    }
+  }
+  const itemSizeLabelRaw=taskActualAttr.size_label ?? taskActualAttr.size ?? itemDecl.size_label ?? itemDecl.size ?? null;
+  const itemSizeLabel=typeof itemSizeLabelRaw==="string"&&itemSizeLabelRaw.trim()?itemSizeLabelRaw.trim():null;
+  let resolvedSpec:Record<string,unknown>|null=null;
+  if(specCandidateIds.length>0) {
+    const specRow=(await db.query<Record<string,unknown>>(
+      `select id,spec_code,version_no,title,status,source_kind,evaluation_mode,unit,measurement_basis,
+        body_size_conversion_confirmed,stretch_state,tolerance_source,suggested_tolerance_confirmed,rows,confirmed_at
+       from measurement_spec_versions
+       where id=$1::uuid and org_id=$2 and status in ('confirmed','superseded')`,
+      [specCandidateIds[0],t.org_id],
+    )).rows[0];
+    if(specRow) {
+      const allRows=Array.isArray(specRow.rows)?(specRow.rows as Array<Record<string,unknown>>):[];
+      let filteredRows=allRows;
+      let specMismatchReason:string|null=null;
+      const hasSizeScopedRows=allRows.some(r=>String(r.size_label??"").trim().length>0);
+      if(itemSizeLabel && hasSizeScopedRows) {
+        filteredRows=allRows.filter(r=>{
+          const rowSize=String(r.size_label??"").trim();
+          return !rowSize || rowSize.toLowerCase()===itemSizeLabel.toLowerCase();
+        });
+        if(filteredRows.length===0) specMismatchReason="size_not_found_in_spec";
+      }
+      const hasSkuScopedRows=filteredRows.some(r=>typeof r.sku_ref==="string"&&r.sku_ref.trim().length>0);
+      if(taskSkuNorms.size>0 && hasSkuScopedRows) {
+        filteredRows=filteredRows.filter(r=>{
+          const ref=typeof r.sku_ref==="string"?r.sku_ref.trim().toUpperCase():"";
+          return !ref || taskSkuNorms.has(ref);
+        });
+        if(!specMismatchReason && filteredRows.length===0) specMismatchReason="sku_not_found_in_spec";
+      }
+      resolvedSpec={
+        ...specRow,
+        item_size_label:itemSizeLabel,
+        spec_mismatch_reason:specMismatchReason,
+        rows:filteredRows,
+        all_rows_count:allRows.length,
+      };
+    }
+  }
+  const taskComponents=await components(db,t);
+  const primaryComponent=taskComponents.find(c=>c.id==="main")?.id
+    ?? taskComponents.find(c=>!(c as Record<string,unknown>).is_reference)?.id
+    ?? taskComponents[0]?.id
+    ?? "main";
+  const resultsRows=(await db.query<Record<string,unknown>>(
+    `select r.*,array(select m.id from media_assets m where m.result_id=r.id order by m.id) evidence_ids
+     from inspection_results r where r.task_id=$1 order by r.item_key,r.component,r.attempt`,
+    [id],
+  )).rows;
+  const latestResultsByCompAndKey=new Map<string,Record<string,unknown>>();
+  for(const r of resultsRows) {
+    const compKey=`${String(r.component??"main")}::${String(r.item_key??"")}`;
+    const prev=latestResultsByCompAndKey.get(compKey);
+    if(!prev) {
+      latestResultsByCompAndKey.set(compKey,r);
+    } else if(Boolean(r.is_final) && !Boolean(prev.is_final)) {
+      latestResultsByCompAndKey.set(compKey,r);
+    } else if(Boolean(r.is_final)===Boolean(prev.is_final) && Number(r.attempt??0)>=Number(prev.attempt??0)) {
+      latestResultsByCompAndKey.set(compKey,r);
+    }
+  }
+  const pointMediaCount=new Map<string,number>();
+  for(const s of shots) {
+    const sComp=typeof s.component==="string"&&s.component.trim()?s.component.trim():"main";
+    if(sComp!==primaryComponent) continue;
+    const pc=typeof s.point_code==="string"?s.point_code.trim():"";
+    if(pc) pointMediaCount.set(pc,(pointMediaCount.get(pc)??0)+1);
+  }
+  const specRowsList=Array.isArray(resolvedSpec?.rows)?(resolvedSpec!.rows as Array<Record<string,unknown>>):[];
+  const specEvaluationMode=resolvedSpec?String(resolvedSpec.evaluation_mode??"spec_with_tolerance"):toleranceMode==="custom"?"spec_with_tolerance":"record_actual_only";
+  const specByPoint=new Map<string,Record<string,unknown>>();
+  for(const sr of specRowsList) {
+    const pc=String(sr.point_code??"").trim();
+    if(pc && !specByPoint.has(pc)) specByPoint.set(pc,sr);
+  }
+  const rawDiagramPoints=Array.isArray(measurementDiagram?.points)?(measurementDiagram!.points as Array<Record<string,unknown>>):[];
+  const seenPointCodes=new Set<string>();
+  const pointsState:Array<Record<string,unknown>>=[];
+  const buildPointState=(pt:Record<string,unknown>,fromSpec?:Record<string,unknown>)=>{
+    const pointId=String(pt.point_id??fromSpec?.point_code??"").trim();
+    if(!pointId || seenPointCodes.has(pointId)) return;
+    seenPointCodes.add(pointId);
+    const checkKey=typeof pt.check_item_code==="string"&&pt.check_item_code.trim()?pt.check_item_code.trim():pointId;
+    const specMatch=fromSpec ?? specByPoint.get(pointId) ?? specByPoint.get(checkKey);
+    const legacyTol=tolerances.find(tl=>tl.point_code===checkKey || tl.point_code===pointId);
+    const targetValue=specEvaluationMode==="record_actual_only"
+      ? null
+      : typeof specMatch?.target_value==="number"
+        ? Number(specMatch.target_value)
+        : legacyTol?.min!==undefined&&legacyTol?.max!==undefined
+          ? roundMetric((legacyTol.min+legacyTol.max)/2)
+          : null;
+    const tolPlus=specEvaluationMode==="record_actual_only"
+      ? null
+      : typeof specMatch?.tolerance_plus==="number"
+        ? Number(specMatch.tolerance_plus)
+        : legacyTol?.max!==undefined&&targetValue!==null
+          ? roundMetric(legacyTol.max-targetValue)
+          : typeof pt.default_tolerance_plus==="number"&&targetValue!==null
+            ? Number(pt.default_tolerance_plus)
+            : null;
+    const tolMinus=specEvaluationMode==="record_actual_only"
+      ? null
+      : typeof specMatch?.tolerance_minus==="number"
+        ? Number(specMatch.tolerance_minus)
+        : legacyTol?.min!==undefined&&targetValue!==null
+          ? roundMetric(targetValue-legacyTol.min)
+          : typeof pt.default_tolerance_minus==="number"&&targetValue!==null
+            ? Number(pt.default_tolerance_minus)
+            : null;
+    const minVal=targetValue!==null&&tolMinus!==null?roundMetric(targetValue-tolMinus):legacyTol?.min??null;
+    const maxVal=targetValue!==null&&tolPlus!==null?roundMetric(targetValue+tolPlus):legacyTol?.max??null;
+    const resRow=latestResultsByCompAndKey.get(`${primaryComponent}::${checkKey}`)
+      ?? latestResultsByCompAndKey.get(`${primaryComponent}::${pointId}`)
+      ?? latestResultsByCompAndKey.get(`${primaryComponent}::meas_${pointId}`);
+    const actualVal=resRow&&resRow.status==="RECORDED"&&typeof resRow.typed_value==="number"?Number(resRow.typed_value):null;
+    const deviation=actualVal!==null&&targetValue!==null?roundMetric(actualVal-targetValue):null;
+    const withinTolerance=actualVal!==null&&specEvaluationMode==="spec_with_tolerance"&&(minVal!==null||maxVal!==null)
+      ? (minVal===null||actualVal>=minVal)&&(maxVal===null||actualVal<=maxVal)
+      : null;
+    const retestThreshold=typeof pt.retest_threshold==="number"?Number(pt.retest_threshold):0.5;
+    const detailsObj=(typeof resRow?.details==="object"&&resRow.details?resRow.details:{}) as Record<string,unknown>;
+    const retryRequired=Boolean(detailsObj.retry_required) || (deviation!==null&&withinTolerance===false&&Math.abs(deviation)>=retestThreshold);
+    const uncertain=Boolean(detailsObj.uncertain);
+    let toleranceStatus:"pending"|"pass"|"warning"|"fail"|"recorded"="pending";
+    if(resRow) {
+      if(["NOT_APPLICABLE","NOT_TESTED","BLOCKED"].includes(String(resRow.status))) toleranceStatus="recorded";
+      else if(withinTolerance===false) toleranceStatus="fail";
+      else if(withinTolerance===true) {
+        const nearEdge=(minVal!==null&&actualVal!==null&&tolMinus!==null&&tolMinus>0&&actualVal-minVal<=tolMinus*0.2)
+          || (maxVal!==null&&actualVal!==null&&tolPlus!==null&&tolPlus>0&&maxVal-actualVal<=tolPlus*0.2);
+        toleranceStatus=uncertain||nearEdge?"warning":"pass";
+      } else {
+        toleranceStatus=uncertain?"warning":"recorded";
+      }
+    }
+    const resEvIds=Array.isArray(resRow?.evidence_ids)?resRow!.evidence_ids.length:0;
+    const evCount=Math.max(resEvIds,pointMediaCount.get(pointId)??0,pointMediaCount.get(checkKey)??0);
+    pointsState.push({
+      point_id:pointId,
+      view_key:String(pt.view_key??"front"),
+      component:primaryComponent,
+      check_key:checkKey,
+      point_code:pointId,
+      name_zh:String(pt.name_zh??specMatch?.point_label??pointId),
+      name_en:String(pt.name_en??specMatch?.point_label??pointId),
+      camera_preset_code:typeof pt.camera_preset_code==="string"?pt.camera_preset_code:null,
+      unit:String(specMatch?.unit??resolvedSpec?.unit??pt.unit??"cm"),
+      circumference_mode:String(specMatch?.circumference_mode??(pt.value_type==="derived_circumference"?"full_circumference":"linear")),
+      stretch_state:String(specMatch?.stretch_state??resolvedSpec?.stretch_state??"natural_relaxed"),
+      evaluation_mode:specEvaluationMode,
+      target_value:targetValue,
+      tolerance_plus:tolPlus,
+      tolerance_minus:tolMinus,
+      min:minVal,
+      max:maxVal,
+      actual_value:actualVal,
+      deviation,
+      within_tolerance:withinTolerance,
+      tolerance_status:toleranceStatus,
+      retry_required:retryRequired,
+      uncertain,
+      result_id:resRow?.id??null,
+      attempt:resRow?.attempt??null,
+      status:resRow?.status??"PENDING",
+      evidence_count:evCount,
+      requires_photo:Boolean(pt.requires_photo),
+      is_required:pt.is_required!==false,
+    });
+  };
+  for(const pt of rawDiagramPoints) buildPointState(pt);
+  for(const sr of specRowsList) buildPointState({},sr);
+  const resultTranslations=(await db.query<Record<string,unknown>>(
+    `select * from inspection_result_translations where task_id=$1 and is_current=true order by updated_at desc,id desc`,
+    [id],
+  )).rows;
+  const taskExceptions=(await db.query<Record<string,unknown>>(
+    `select e.*,ru.display_name as reported_by_name,rv.display_name as resolved_by_name
+     from inspection_task_exceptions e
+     left join users ru on ru.id=e.reported_by
+     left join users rv on rv.id=e.resolved_by
+     where e.task_id=$1
+     order by e.reported_at desc,e.id desc`,
+    [id],
+  )).rows;
+  const effectivePresetCode=typeof t.active_camera_preset_code==="string"&&t.active_camera_preset_code.trim()
+    ? t.active_camera_preset_code.trim()
+    : Array.isArray(measurementDiagram?.camera_preset_codes)&&measurementDiagram!.camera_preset_codes.length>0
+      ? String(measurementDiagram!.camera_preset_codes[0])
+      : null;
   return {
     ...t,
     tolerances,
-    tolerance_mode:toleranceMode,
+    tolerance_mode:resolvedSpec?specEvaluationMode:toleranceMode,
+    resolved_spec:resolvedSpec,
     knowledge_blueprint:knowledgeBlueprint,
     measurement_diagram:measurementDiagram,
+    measurement_diagram_state:{
+      evaluation_mode:specEvaluationMode,
+      unit:resolvedSpec?.unit??"cm",
+      size_label:itemSizeLabel,
+      active_camera_preset_code:effectivePresetCode,
+      points_state:pointsState,
+      summary:{
+        total:pointsState.length,
+        recorded:pointsState.filter(p=>p.tolerance_status!=="pending").length,
+        pass:pointsState.filter(p=>p.tolerance_status==="pass").length,
+        warning:pointsState.filter(p=>p.tolerance_status==="warning").length,
+        fail:pointsState.filter(p=>p.tolerance_status==="fail").length,
+        pending:pointsState.filter(p=>p.tolerance_status==="pending").length,
+        retry_required:pointsState.filter(p=>p.retry_required===true).length,
+      },
+    },
+    active_camera_preset_code:effectivePresetCode,
     measurement_template_version_id:frozenMeasVersionId,
     attachment_ids:referenceAttachments.map(a=>a.id),
     reference_attachments:referenceAttachments,
     purchase_evidences:purchaseEvidences,
     product_url:productUrl,
     content:filteredContent,
-    components:await components(db,t),
+    components:taskComponents,
     sibling_tasks:siblingTasks,
     shots,
     step_timings:stepTimings,
@@ -642,9 +931,10 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     operation_notes:await orderOperationNotes(db,t.order_id,id),
     applied_instructions:appliedInstructions,
     pending_approved_instructions:pendingApprovedInstructions,
+    result_translations:resultTranslations,
+    task_exceptions:taskExceptions,
     completeness,
-    results:(await db.query(`select r.*,array(select m.id from media_assets m where m.result_id=r.id order by m.id) evidence_ids
-      from inspection_results r where r.task_id=$1 order by r.item_key,r.component,r.attempt`,[id])).rows,
+    results:resultsRows,
   };
 }
 function dto(t:{id:string;state:string;revision:number;template_version_id:string}) {

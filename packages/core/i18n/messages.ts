@@ -334,6 +334,15 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.TASK_OUT_OF_INSTRUCTION_SCOPE", "One or more specified tasks do not match the authorized order, line, SKU, or group scope.", "所选质检任务超出该指令已批准的订单、行项目、SKU 或服务组范围。"),
   entry("error.NO_TARGET_TASKS_COMPILED", "No compiled non-void inspection tasks exist yet matching this instruction scope.", "当前尚无匹配该指令目标范围的已编译有效质检任务，无法标记为已应用（applied）。"),
   entry("error.ORDER_NOT_ACTIONABLE", "Orders that are cancelled or closed cannot accept new task bindings or supplemental proposals.", "已取消或已结案的订单不支持继续绑定任务或发起追加变更。"),
+
+  // Wave 45 Professional Three-Column Inspection Workbench Error Codes
+  entry("error.SEMANTIC_FACT_MISMATCH", "Translated finding text failed numerical/negation fact integrity check; review wording or explicitly acknowledge warnings.", "发现备注译文的数值、单位或否定语义事实核对未通过，请人工核对修正或显式确认保留。"),
+  entry("error.INVALID_CAMERA_PRESET", "Selected camera preset does not exist in the measurement camera preset catalog.", "所选推荐机位预设不存在，请选择有效机位预设。"),
+  entry("error.CAMERA_PRESET_INACTIVE", "Selected camera preset is currently disabled in the measurement template catalog.", "所选推荐机位预设当前已在模板库中停用。"),
+  entry("error.EXCEPTION_ALREADY_RESOLVED", "This workbench exception record has already been marked resolved.", "该工作台异常记录已处于已解决状态，无需重复处理。"),
+  entry("error.SOURCE_TEXT_REQUIRED", "Finding note text is empty; record an observation note before running translation.", "发现原备注内容为空，请先录入观察备注后再发起翻译。"),
+  entry("error.TRANSLATION_TEXT_REQUIRED", "English translation text cannot be empty when saving or confirming finding notes.", "保存或确认双语发现备注时，英文译文内容不能为空。"),
+  entry("error.INVALID_EVIDENCE_MEDIA", "All attached exception evidence media must be ready and owned by the task, order, or organization.", "关联的异常凭证媒体必须均已就绪，且属于当前任务、订单或客户组织。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

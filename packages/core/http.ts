@@ -54,6 +54,19 @@ import { batchKnowledgeTransition, cloneProductType, compileKnowledgeTaskBluepri
 import { catalog, issueManualQuote, orderDetail, quoteOrder, requestManualQuote, saveOrder, submitOrder } from "./orders";
 import { advise, assign, attachPackageOpenPhotos, bindUnmatchedPackageOwner, checkIn, customerIntakeClaims, decideIntakeClaim, getIntakeContext, identifyItem, intakeItems, linkParcelToOrder, lookup, quarantineItem, quarantinePackage, reportPackageQuantityDiscrepancy, requestIntakeClaim, reviewLateComparisonParcel, savePhoto, unassignItem, waybill } from "./intake";
 import { amendReport, amendReportInput, approveReport, checkTaskCompleteness, createReportDispute, editReportRevision, findInspectionTaskByScan, readReport, recordResults, recordTaskShot, recordTaskStep, reportDesk, returnReport, revisionChanges, staffReport, startTask, submitReport, submitReportRevision, submitTask, taskDetail, translateReportCandidate } from "./inspection";
+import {
+  autosaveWorkbenchMeasurements,
+  autosaveWorkbenchSchema,
+  getOrderInspectionWorkbenchIndex,
+  reportExceptionSchema,
+  reportTaskWorkbenchException,
+  resolveExceptionSchema,
+  resolveTaskWorkbenchException,
+  selectCameraPresetSchema,
+  selectTaskCameraPreset,
+  translateFindingNoteSchema,
+  translateInspectionFindingNote,
+} from "./inspection-workbench";
 import { acceptQuote, amendDispatchBatch, calculateShippingPreview, cancelDisposition, checkStorageReminders, closeCompletedOrder, confirmBatch, handover, instruct, packShipment, planBatch, publishShippingRate, quoteBatch, readDispatchBatch, receiveReturn, releaseReferenceSample, storageQuote } from "./dispatch";
 import { chargeReceipt, checkout, demoPay, orderPayment, orderRefundPayments, refundApprove, refundReject, refundRequest, resolvePaymentDispute, stripeEvent, verifyStripeWithContext } from "./payments";
 import { getMerchantInstanceImpact, listMerchantInstanceObligations, listPaymentMerchantInstances, purgeExpiredRawWebhookPayloads, reconcileByMerchant, reconcileByMerchantCsv, reconcileByMerchantFilterSchema, revokeMerchantInstanceSecret, revokeMerchantSecretSchema, saveMerchantInstanceSecret, saveMerchantSecretSchema, switchPrimaryMerchantInstance, switchPrimaryMerchantSchema, testMerchantInstanceConnection, transitionPaymentMerchantSchema, transitionPaymentMerchantStatus } from "./payment-merchants";
@@ -890,8 +903,25 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const orderId=idSchema.nullable().parse(url.searchParams.get("order_id"));
     return json(await transaction(db=>findInspectionTaskByScan(db,actorRequired(actor),{code,order_id:orderId})));
   }
+  const orderInspectIndex=path.match(/^\/staff\/orders\/([a-f0-9-]{36}|QW-?[A-Z0-9]{4,16})\/inspection$/i);
+  if(method==="GET" && orderInspectIndex) return json(await transaction(db=>getOrderInspectionWorkbenchIndex(db,actorRequired(actor),orderInspectIndex[1])));
   const task=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})$/i);
   if(method==="GET" && task) return json(await transaction(db=>taskDetail(db,actorRequired(actor),idSchema.parse(task[1]))));
+  const taskAutosave=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/autosave$/i);
+  if(method==="POST" && taskAutosave) return extraWrite(req,path,actor,autosaveWorkbenchSchema,
+    (db,a,b)=>autosaveWorkbenchMeasurements(db,a,idSchema.parse(taskAutosave[1]),b));
+  const taskPreset=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/camera-preset$/i);
+  if(method==="POST" && taskPreset) return extraWrite(req,path,actor,selectCameraPresetSchema,
+    (db,a,b)=>selectTaskCameraPreset(db,a,idSchema.parse(taskPreset[1]),b));
+  const taskResultTranslate=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/results\/([a-f0-9-]{36})\/translate$/i);
+  if(method==="POST" && taskResultTranslate) return extraWrite(req,path,actor,translateFindingNoteSchema,
+    (db,a,b)=>translateInspectionFindingNote(db,a,idSchema.parse(taskResultTranslate[1]),idSchema.parse(taskResultTranslate[2]),b));
+  const taskExceptions=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/exceptions$/i);
+  if(method==="POST" && taskExceptions) return extraWrite(req,path,actor,reportExceptionSchema,
+    (db,a,b)=>reportTaskWorkbenchException(db,a,idSchema.parse(taskExceptions[1]),b),201);
+  const taskExceptionResolve=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/exceptions\/([a-f0-9-]{36})\/resolve$/i);
+  if(method==="POST" && taskExceptionResolve) return extraWrite(req,path,actor,resolveExceptionSchema,
+    (db,a,b)=>resolveTaskWorkbenchException(db,a,idSchema.parse(taskExceptionResolve[1]),idSchema.parse(taskExceptionResolve[2]),b));
   const taskNote=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/operation-notes$/i);
   if(method==="POST"&&taskNote) return extraWrite(req,path,actor,operationNote,
     (db,a,b)=>appendTaskOperationNote(db,a,idSchema.parse(taskNote[1]),b.body),201);

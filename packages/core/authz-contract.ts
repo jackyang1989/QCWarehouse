@@ -121,6 +121,16 @@ export const ACTION_CATALOG = {
   },
   "qc.upload_evidence": { domain: "qc", roles: ["inspector", "receiver", "warehouse_admin", "super_admin"], requiresWarehouseScope: true },
   "qc.retest": { domain: "qc", roles: ["inspector", "reviewer", "super_admin"], requiresWarehouseScope: true },
+  "qc.exception_manage": {
+    domain: "qc",
+    roles: ["inspector", "reviewer", "warehouse_admin", "super_admin", "support"],
+    requiresWarehouseScope: true,
+  },
+  "qc.finding_translate": {
+    domain: "qc",
+    roles: ["inspector", "reviewer", "support", "super_admin"],
+    requiresWarehouseScope: true,
+  },
   "qc.submit": { domain: "qc", roles: ["inspector", "super_admin"], requiresWarehouseScope: true },
   "qc.qa_reject": { domain: "qc", roles: ["reviewer", "super_admin"], sodDistinctFromActorFields: ["inspector_id", "author_id"] },
   "qc.qa_approve": { domain: "qc", roles: ["reviewer", "super_admin"], sodDistinctFromActorFields: ["inspector_id", "author_id"] },

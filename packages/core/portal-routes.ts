@@ -86,7 +86,7 @@ export function canOpenStaffPage(path:string,route:PortalRoute,roles:readonly st
   if(route.area!=="admin"&&route.area!=="warehouse") return false;
   if(path==="/admin/integrations/ocr"&&hasOcrPagePermission(permissions)) return true;
   if(route.view==="staff-notifications") return hasStaffAccess(roles,["receiver","inspector","reviewer","warehouse_admin","support","super_admin","template_admin","finance"]);
-  if(route.view==="task") return hasStaffAccess(roles,["inspector","reviewer","warehouse_admin","super_admin"]);
+  if(route.view==="task"||route.view==="order-inspect") return hasStaffAccess(roles,["inspector","reviewer","warehouse_admin","super_admin"]);
   if(route.view==="dispatch-batch") return hasStaffAccess(roles,staffAccess.dispatch);
   if(route.view==="staff-report") return hasStaffAccess(roles,[...staffAccess.reportEditing,"support","inspector"]);
   if(route.view==="staff-ticket"||route.view==="staff-order") return hasStaffAccess(roles,staffAccess.orders);
@@ -119,7 +119,7 @@ export const legalPages = {
 
 type Area = "public" | "customer" | "warehouse" | "admin";
 type StaticView = "public-home" | "catalog" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-actions" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-pricing" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-receiving" | "warehouse-identify" | "report-desk" | "operations";
-type DetailView = "order" | "report" | "parcel" | "shipment" | "task" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "order-exception" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-inspection-task" | "admin-media-detail" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
+type DetailView = "order" | "report" | "parcel" | "shipment" | "task" | "order-inspect" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "order-exception" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-inspection-task" | "admin-media-detail" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
 export const orderSections={
   payment:"Payment","send-items":"Send Your Items",parcels:"Parcels",dispositions:"Item instructions",storage:"Storage",
 } as const;
@@ -201,6 +201,9 @@ const details:{pattern:RegExp;area:Area;view:DetailView}[]=[
   {pattern:new RegExp("^/admin/media/"+uuid+"$"),area:"admin",view:"admin-media-detail"},
   {pattern:new RegExp("^/parcels/"+uuid+"$"),area:"customer",view:"parcel"},
   {pattern:new RegExp("^/shipments/"+uuid+"$"),area:"customer",view:"shipment"},
+  {pattern:new RegExp("^/wh/orders/"+publicNo+"/inspect$"),area:"warehouse",view:"order-inspect"},
+  {pattern:new RegExp("^/wh/orders/"+uuid+"/inspect$"),area:"warehouse",view:"order-inspect"},
+  {pattern:new RegExp("^/wh/inspect/"+uuid+"$"),area:"warehouse",view:"task"},
   {pattern:new RegExp("^/wh/task/"+uuid+"$"),area:"warehouse",view:"task"},
   {pattern:new RegExp("^/wh/dispatch/"+uuid+"$"),area:"warehouse",view:"dispatch-batch"},
   {pattern:new RegExp("^/wh/review/"+uuid+"$"),area:"warehouse",view:"staff-report"},
