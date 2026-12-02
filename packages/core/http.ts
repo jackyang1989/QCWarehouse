@@ -179,6 +179,43 @@ import {
   replaceSamplingPlanItem,
   samplingPreviewSchema,
 } from "./sampling-compiler";
+import {
+  activateNativeCaptureRelease,
+  authorizeLocalDeviceCleanup,
+  checkContextSwitchGuard,
+  claimCapturePairingChallenge,
+  claimPairingChallengeSchema,
+  confirmCapturePairingChallenge,
+  confirmPairingChallengeSchema,
+  createNativeCaptureRelease,
+  createNativeReleaseSchema,
+  getTurnRelayConfigSummary,
+  getWirelessCaptureChannelOverview,
+  issueCapturePairingChallenge,
+  issueEphemeralRtcCredentials,
+  issuePairingChallengeSchema,
+  linkAndVerifyQueueItemEvidence,
+  markLocalDeviceCleaned,
+  pollCaptureSessionEvents,
+  postWebRtcSignal,
+  postWebRtcSignalSchema,
+  reconnectCaptureSession,
+  reconnectCaptureSessionSchema,
+  recordCaptureCommandEvent,
+  recordCommandEventSchema,
+  registerLocalPersistedCapture,
+  registerLocalQueueItemSchema,
+  rollbackNativeCaptureRelease,
+  rollbackNativeReleaseSchema,
+  unpairCaptureDevice,
+  updateCaptureSessionTelemetry,
+  updateLocalUploadProgress,
+  updateLocalUploadProgressSchema,
+  updateTelemetrySchema,
+  upsertTurnConfigSchema,
+  upsertTurnRelayConfig,
+  verifyQueueEvidenceSchema,
+} from "./wireless-capture";
 
 type ContractOperation={
   operationId:string; "x-roles":string[];
@@ -4174,6 +4211,99 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   if(method==="POST" && path==="/staff/admin/capture-verification/decisions") {
     return extraWrite(req,path,actor,recordRouteDecisionInputSchema,(db,a,b)=>recordCaptureRouteDecision(db,a,b,staffSessionHash),201);
+  }
+
+  // Wave 50 Three-Channel Wireless Capture Protocol & Native Capture Release Governance (TASK-189)
+  if(method==="GET" && path==="/staff/capture/channels/overview") {
+    const wh=url.searchParams.get("warehouse_id");
+    return json(await transaction(db=>getWirelessCaptureChannelOverview(db,actorRequired(actor),wh?idSchema.parse(wh):undefined)));
+  }
+  if(method==="POST" && path==="/staff/capture/pairing-challenges") {
+    return extraWrite(req,path,actor,issuePairingChallengeSchema,(db,a,b)=>issueCapturePairingChallenge(db,a,b),201);
+  }
+  if(method==="POST" && path==="/staff/capture/pairing-challenges/claim") {
+    return extraWrite(req,path,actor,claimPairingChallengeSchema,(db,a,b)=>claimCapturePairingChallenge(db,a,b));
+  }
+  const capPairConfirm=path.match(/^\/staff\/capture\/pairing-challenges\/([a-f0-9-]{36})\/confirm$/i);
+  if(method==="POST" && capPairConfirm) {
+    return extraWrite(req,path,actor,confirmPairingChallengeSchema,(db,a,b)=>confirmCapturePairingChallenge(db,a,idSchema.parse(capPairConfirm[1]),b));
+  }
+  const capUnpair=path.match(/^\/staff\/capture\/pairings\/([a-f0-9-]{36})\/unpair$/i);
+  if(method==="POST" && capUnpair) {
+    return extraWrite(req,path,actor,z.object({reason:z.string().trim().min(2).max(300)}),(db,a,b)=>unpairCaptureDevice(db,a,idSchema.parse(capUnpair[1]),b.reason));
+  }
+  if(method==="POST" && path==="/staff/capture/sessions/reconnect") {
+    return extraWrite(req,path,actor,reconnectCaptureSessionSchema,(db,a,b)=>reconnectCaptureSession(db,a,b));
+  }
+  const capSessionEvents=path.match(/^\/staff\/capture\/sessions\/([a-f0-9-]{36})\/events$/i);
+  if(method==="GET" && capSessionEvents) {
+    const afterSeq=Number(url.searchParams.get("after_seq")??"0");
+    const payload=await transaction(db=>pollCaptureSessionEvents(db,actorRequired(actor),idSchema.parse(capSessionEvents[1]),Number.isFinite(afterSeq)?afterSeq:0));
+    if(url.searchParams.get("format")==="sse") {
+      const sseBody=`id: ${payload.max_seq}\nevent: capture_channel_snapshot\ndata: ${JSON.stringify(payload)}\n\n`;
+      return new Response(sseBody,{status:200,headers:{"content-type":"text/event-stream; charset=utf-8","cache-control":"no-store"}});
+    }
+    return json(payload);
+  }
+  const capSessionTelemetry=path.match(/^\/staff\/capture\/sessions\/([a-f0-9-]{36})\/telemetry$/i);
+  if(method==="POST" && capSessionTelemetry) {
+    return extraWrite(req,path,actor,updateTelemetrySchema,(db,a,b)=>updateCaptureSessionTelemetry(db,a,idSchema.parse(capSessionTelemetry[1]),b));
+  }
+  const capContextGuard=path.match(/^\/staff\/capture\/sessions\/([a-f0-9-]{36})\/context-switch-guard$/i);
+  if(method==="GET" && capContextGuard) {
+    return json(await transaction(db=>checkContextSwitchGuard(db,actorRequired(actor),idSchema.parse(capContextGuard[1]))));
+  }
+  const capRtcCreds=path.match(/^\/staff\/capture\/sessions\/([a-f0-9-]{36})\/rtc-credentials$/i);
+  if(method==="POST" && capRtcCreds) {
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>issueEphemeralRtcCredentials(db,a,idSchema.parse(capRtcCreds[1])));
+  }
+  const capRtcSignals=path.match(/^\/staff\/capture\/sessions\/([a-f0-9-]{36})\/rtc-signals$/i);
+  if(method==="POST" && capRtcSignals) {
+    return extraWrite(req,path,actor,postWebRtcSignalSchema,(db,a,b)=>postWebRtcSignal(db,a,idSchema.parse(capRtcSignals[1]),b),201);
+  }
+  const capCmdEvent=path.match(/^\/staff\/capture\/commands\/([a-f0-9-]{36})\/events$/i);
+  if(method==="POST" && capCmdEvent) {
+    return extraWrite(req,path,actor,recordCommandEventSchema,(db,a,b)=>recordCaptureCommandEvent(db,a,idSchema.parse(capCmdEvent[1]),b),201);
+  }
+  if(method==="POST" && path==="/staff/capture/local-queue") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=registerLocalQueueItemSchema.parse(await input(req));
+    const res=await transaction(db=>idempotent(db,a.id+":"+path,key,data,()=>registerLocalPersistedCapture(db,a,data))) as {replayed?:boolean};
+    return json(res,res.replayed?200:201);
+  }
+  const capQueueProgress=path.match(/^\/staff\/capture\/local-queue\/([a-f0-9-]{36})\/progress$/i);
+  if((method==="PATCH" || method==="POST") && capQueueProgress) {
+    return extraWrite(req,path,actor,updateLocalUploadProgressSchema,(db,a,b)=>updateLocalUploadProgress(db,a,idSchema.parse(capQueueProgress[1]),b));
+  }
+  const capQueueVerify=path.match(/^\/staff\/capture\/local-queue\/([a-f0-9-]{36})\/verify-evidence$/i);
+  if(method==="POST" && capQueueVerify) {
+    return extraWrite(req,path,actor,verifyQueueEvidenceSchema,(db,a,b)=>linkAndVerifyQueueItemEvidence(db,a,idSchema.parse(capQueueVerify[1]),b));
+  }
+  const capQueueCleanupAuth=path.match(/^\/staff\/capture\/local-queue\/([a-f0-9-]{36})\/authorize-cleanup$/i);
+  if(method==="POST" && capQueueCleanupAuth) {
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>authorizeLocalDeviceCleanup(db,a,idSchema.parse(capQueueCleanupAuth[1])));
+  }
+  const capQueueCleaned=path.match(/^\/staff\/capture\/local-queue\/([a-f0-9-]{36})\/mark-cleaned$/i);
+  if(method==="POST" && capQueueCleaned) {
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>markLocalDeviceCleaned(db,a,idSchema.parse(capQueueCleaned[1])));
+  }
+  if(method==="GET" && path==="/staff/admin/capture/turn-config") {
+    const wh=url.searchParams.get("warehouse_id")??undefined;
+    return json(await transaction(db=>getTurnRelayConfigSummary(db,actorRequired(actor),wh)));
+  }
+  if(method==="PUT" && path==="/staff/admin/capture/turn-config") {
+    return extraWrite(req,path,actor,upsertTurnConfigSchema,(db,a,b)=>upsertTurnRelayConfig(db,a,b,staffSessionHash));
+  }
+  if(method==="POST" && path==="/staff/admin/capture/native-releases") {
+    return extraWrite(req,path,actor,createNativeReleaseSchema,(db,a,b)=>createNativeCaptureRelease(db,a,b,staffSessionHash),201);
+  }
+  const capRelActivate=path.match(/^\/staff\/admin\/capture\/native-releases\/([a-f0-9-]{36})\/activate$/i);
+  if(method==="POST" && capRelActivate) {
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>activateNativeCaptureRelease(db,a,idSchema.parse(capRelActivate[1]),staffSessionHash));
+  }
+  const capRelRollback=path.match(/^\/staff\/admin\/capture\/native-releases\/([a-f0-9-]{36})\/rollback$/i);
+  if(method==="POST" && capRelRollback) {
+    return extraWrite(req,path,actor,rollbackNativeReleaseSchema,(db,a,b)=>rollbackNativeCaptureRelease(db,a,idSchema.parse(capRelRollback[1]),b,staffSessionHash));
   }
 
   return null;

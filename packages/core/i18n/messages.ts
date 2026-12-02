@@ -393,6 +393,18 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.CAPTURE_DECISION_HARDWARE_INCOMPLETE", "Real-hardware route sign-off requires verified iOS, Android, and PC runs.", "正式技术路线拍板须先具备真实物理 iPhone、Android 与 PC 三端实测通过记录。"),
   entry("error.CAPTURE_TRACK_RUN_MISMATCH", "Selected iOS/Android track does not match the hardware platform verified in the referenced probe run.", "所选 iOS/Android 网页或原生路线与引用实测运行记录的设备平台类型不匹配。"),
   entry("error.CAPTURE_CAPABILITY_INCOMPLETE", "A passing capture probe requires verified camera permissions, HD still capture, local persistence, direct upload, frozen late-upload, and reconnect recovery.", "通过验证的摄影探针必须完整满足相机权限、真高清静态拍摄、本地持久化、直传对象存储、冻结上下文恢复及断线重连。"),
+
+  // Wave 50 Wireless Capture Three-Channel Protocol Error Codes
+  entry("error.PAIRING_CHALLENGE_EXPIRED", "This wireless capture pairing QR or manual code has expired. Issue a new challenge on the PC station.", "无线摄影配对二维码或手动配对码已过期，请在 PC 工位重新签发一次配对挑战。"),
+  entry("error.PAIRING_CHALLENGE_REPLAYED", "This pairing challenge has already been used or cancelled; single-use tokens cannot be replayed.", "该配对挑战已使用或已作废，一次性配对凭据严禁重放复用。"),
+  entry("error.PAIRING_CHALLENGE_LOCKED", "Pairing challenge locked after too many invalid attempts.", "配对挑战连续校验失败次数超限已被锁定，请在 PC 端重新生成配对码。"),
+  entry("error.DEVICE_REVOKED_OR_STALE_GENERATION", "Capture device authorization was revoked, superseded, or expired; re-pair with explicit approval.", "该摄影设备授权已撤销、世代过期或租约失效，旧会话已阻断，请重新核准配对。"),
+  entry("error.DEVICE_LEASE_CONFLICT", "This camera is actively controlled by another operator session; request handover or authorized supervisor takeover.", "该机位当前正由其他员工控制租约占用，请发起正常交接或由主管执行授权接管。"),
+  entry("error.COMMAND_ALREADY_CAPTURED", "Shutter or video recording already captured an original file; select, retake, or quarantine it rather than silent cancellation.", "快门或录像已实际生成原件，系统禁止静默取消，请按证据选用、重拍或隔离处理。"),
+  entry("error.DEVICE_STORAGE_LOW", "Device available storage is below the safe minimum; upload queued originals or free verified space before new captures.", "设备可用存储空间已低于安全阈值，请先完成待传队列上传或释放已核验副本后再继续拍摄。"),
+  entry("error.CLEANUP_NOT_VERIFIED", "Local device original cannot be deleted until server storage verification and SHA-256 checksum match succeed.", "服务端对象存储与 SHA-256 校验全部就绪前，严禁删除手机本地未确认的原件副本。"),
+  entry("error.NATIVE_RELEASE_UNSIGNED", "Unsigned native Capture builds cannot be activated or restored for warehouse distribution.", "未完成代码签名指纹与证书登记的轻量原生 Capture 版本严禁激活发布或作为回滚目标。"),
+  entry("error.NATIVE_PRIVACY_SCOPE_VIOLATION", "Native Capture manifests may only request camera (and opt-in mic), strictly barring full photo library, contacts, or location permissions.", "轻量原生摄影组件仅可申请相机及按需麦克风权限，严禁请求完整相册读取、通讯录或定位等非业务权限。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

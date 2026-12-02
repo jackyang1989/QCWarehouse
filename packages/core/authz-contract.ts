@@ -206,6 +206,16 @@ export const ACTION_CATALOG = {
   "device.approve": { domain: "device", roles: ["warehouse_admin", "super_admin"], sodDistinctFromActorFields: ["requested_by", "applicant_id"] },
   "device.control_lease": { domain: "device", roles: ["inspector", "warehouse_admin", "super_admin"], requiresWarehouseScope: true },
   "device.revoke": { domain: "device", roles: ["warehouse_admin", "super_admin"] },
+  "capture_channel.read": { domain: "device", roles: ["receiver", "inspector", "reviewer", "warehouse_admin", "super_admin"] },
+  "capture_channel.pair": { domain: "device", roles: ["receiver", "inspector", "warehouse_admin", "super_admin"], requiresWarehouseScope: true },
+  "capture_channel.control": { domain: "device", roles: ["receiver", "inspector", "warehouse_admin", "super_admin"], requiresWarehouseScope: true },
+  "capture_channel.configure": { domain: "device", roles: ["super_admin", "warehouse_admin"], requiresMfa: true },
+  "capture_channel.release_approve": {
+    domain: "device",
+    roles: ["super_admin", "reviewer"],
+    requiresMfa: true,
+    sodDistinctFromActorFields: ["created_by"],
+  },
 
   "media.read": { domain: "media", roles: ["receiver", "inspector", "reviewer", "warehouse_admin", "support", "finance", "super_admin"] },
   "media.upload": { domain: "media", roles: ["receiver", "inspector", "warehouse_admin", "support", "super_admin"] },

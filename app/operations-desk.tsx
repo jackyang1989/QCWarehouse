@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Empty, ErrorBlock, Form, Panel, request, RequestError, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
 import { BizTag, StatusBanner } from "./admin-labels";
 import { AdminCaptureVerificationPanel } from "./admin-capture-verification";
+import { AdminCaptureChannelsPanel } from "./admin-capture-channels";
 
 const EMAIL_STATE_ZH:Record<string,{label:string;tone:"green"|"yellow"|"red"|"blue"|"gray"}>={
   queued:{label:"排队待发送",tone:"gray"},
@@ -352,5 +353,6 @@ function LaunchReadinessAndRehearsalPanel() {
     </>}
   </Panel>
   <AdminCaptureVerificationPanel/>
+  <AdminCaptureChannelsPanel/>
   </>;
 }

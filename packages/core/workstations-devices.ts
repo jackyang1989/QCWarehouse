@@ -858,6 +858,35 @@ export async function revokeDevice(
     )
   ).rows;
 
+  await db.query(
+    `update capture_device_pairings
+     set status = 'revoked', unpaired_by = $2, unpaired_at = now(), unpair_reason = $3, updated_at = now()
+     where device_id = $1 and status = 'active'`,
+    [device.id, actor.id, input.reason],
+  );
+  const revokedSessions = (
+    await db.query<{ id: string }>(
+      `update capture_control_sessions
+       set session_status = 'revoked', control_channel_state = 'disconnected', preview_channel_state = 'disconnected',
+           closed_at = now(), close_reason = 'device_revoked', updated_at = now()
+       where device_id = $1 and session_status in ('active', 'reconnecting')
+       returning id`,
+      [device.id],
+    )
+  ).rows;
+  if (revokedSessions.length > 0) {
+    await db.query(
+      `delete from capture_webrtc_signals where session_id = any($1::uuid[])`,
+      [revokedSessions.map((s) => s.id)],
+    );
+  }
+  await db.query(
+    `update capture_commands
+     set command_status = 'cancelled', cancelled_at = now(), cancelled_by = $2, cancel_reason = $3
+     where device_id = $1 and command_status in ('issued', 'acknowledged')`,
+    [device.id, actor.id, `Device revoked: ${input.reason}`],
+  );
+
   const adminIds = await resolveAdminUserIds(db, ADMIN_ROLES);
   const recipients = [
     ...killedLeases.map((l) => l.holder_user_id),
