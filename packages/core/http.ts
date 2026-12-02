@@ -233,6 +233,23 @@ import {
   triggerConsoleShutterSchema,
   triggerPcConsoleShutter,
 } from "./pc-capture-console";
+import {
+  createDefectSchema,
+  createInspectionDefect,
+  freezePhotoEditSchema,
+  freezePhotoEditVersion,
+  getPhotoEditorContext,
+  linkDefectEvidence,
+  linkDefectEvidenceSchema,
+  listTaskDefects,
+  qaReturnPhotoEditSchema,
+  qaReturnPhotoEditVersion,
+  renderPhotoEditVersion,
+  savePhotoEditDraft,
+  savePhotoEditDraftSchema,
+  updateDefectSchema,
+  updateInspectionDefect,
+} from "./photo-editor";
 
 type ContractOperation={
   operationId:string; "x-roles":string[];
@@ -4375,6 +4392,47 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const capCamControls=path.match(/^\/staff\/capture\/console\/sessions\/([a-f0-9-]{36})\/camera-controls$/i);
   if(method==="POST" && capCamControls) {
     return extraWrite(req,path,actor,cameraControlAdjustmentSchema,(db,a,b)=>sendCameraControlAdjustment(db,a,idSchema.parse(capCamControls[1]),b));
+  }
+
+  // Wave 52 Non-Destructive Evidence Photo Editor & D01 Defect Findings (TASK-215)
+  const taskDefectsRoute=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/defects$/i);
+  if(taskDefectsRoute && method==="GET") {
+    return json(await transaction(db=>listTaskDefects(db,actorRequired(actor),idSchema.parse(taskDefectsRoute[1]))));
+  }
+  if(taskDefectsRoute && method==="POST") {
+    return extraWrite(req,path,actor,createDefectSchema,(db,a,b)=>createInspectionDefect(db,a,idSchema.parse(taskDefectsRoute[1]),b),201);
+  }
+  const defectRoute=path.match(/^\/staff\/defects\/([a-f0-9-]{36})$/i);
+  if(defectRoute && method==="PATCH") {
+    return extraWrite(req,path,actor,updateDefectSchema,(db,a,b)=>updateInspectionDefect(db,a,idSchema.parse(defectRoute[1]),b));
+  }
+  const defectEvRoute=path.match(/^\/staff\/defects\/([a-f0-9-]{36})\/evidence$/i);
+  if(defectEvRoute && method==="POST") {
+    return extraWrite(req,path,actor,linkDefectEvidenceSchema,(db,a,b)=>linkDefectEvidence(db,a,idSchema.parse(defectEvRoute[1]),b),201);
+  }
+  const photoEditorCtxRoute=path.match(/^\/staff\/evidence\/([a-f0-9-]{36})\/editor$/i);
+  if(photoEditorCtxRoute && method==="GET") {
+    return json(await transaction(db=>getPhotoEditorContext(db,actorRequired(actor),idSchema.parse(photoEditorCtxRoute[1]))));
+  }
+  const photoEditsRoute=path.match(/^\/staff\/evidence\/([a-f0-9-]{36})\/edits$/i);
+  if(photoEditsRoute && method==="POST") {
+    return extraWrite(req,path,actor,savePhotoEditDraftSchema,(db,a,b)=>savePhotoEditDraft(db,a,idSchema.parse(photoEditsRoute[1]),b));
+  }
+  const photoRenderRoute=path.match(/^\/staff\/evidence\/edits\/([a-f0-9-]{36})\/render$/i);
+  if(photoRenderRoute && method==="POST") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),eid=idSchema.parse(photoRenderRoute[1]);
+    const res=await transaction(db=>idempotent(db,a.id+":"+path,key,{edit_id:eid},()=>renderPhotoEditVersion(db,a,eid))) as {failed?:boolean;status?:number;error?:unknown;edit_version?:unknown};
+    if(res.failed) return json({error:res.error,edit_version:res.edit_version},res.status??502);
+    return json(res,200);
+  }
+  const photoQaReturnRoute=path.match(/^\/staff\/evidence\/edits\/([a-f0-9-]{36})\/qa-return$/i);
+  if(photoQaReturnRoute && method==="POST") {
+    return extraWrite(req,path,actor,qaReturnPhotoEditSchema,(db,a,b)=>qaReturnPhotoEditVersion(db,a,idSchema.parse(photoQaReturnRoute[1]),b));
+  }
+  const photoFreezeRoute=path.match(/^\/staff\/evidence\/edits\/([a-f0-9-]{36})\/freeze$/i);
+  if(photoFreezeRoute && method==="POST") {
+    return extraWrite(req,path,actor,freezePhotoEditSchema,(db,a,b)=>freezePhotoEditVersion(db,a,idSchema.parse(photoFreezeRoute[1]),b));
   }
 
   return null;

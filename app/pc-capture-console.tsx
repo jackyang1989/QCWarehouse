@@ -11,12 +11,14 @@ export function PcCaptureConsole({
   checkpointCode,
   presetCode,
   onSelectEvidence,
+  onOpenEditor,
 }: {
   inspectionTaskId: string;
   workstationId?: string | null;
   checkpointCode?: string | null;
   presetCode?: string | null;
   onSelectEvidence?: (evidenceId: string) => void | Promise<void>;
+  onOpenEditor?: (evidenceId: string, readyMediaList: Row[]) => void;
 }) {
   const qs = new URLSearchParams({ inspection_task_id: inspectionTaskId });
   if (workstationId) qs.set("workstation_id", workstationId);
@@ -461,6 +463,9 @@ export function PcCaptureConsole({
                   <Tag tone={m.processing_state === "ready" ? "green" : "yellow"}>{m.processing_state}</Tag>
                   {onSelectEvidence && m.processing_state === "ready" && (
                     <Action sm run={async () => onSelectEvidence(m.id)}>选用证据</Action>
+                  )}
+                  {onOpenEditor && m.media_kind === "photo" && m.original_ready && (
+                    <Action sm run={async () => onOpenEditor(m.id, readyMedia)}>标注编辑</Action>
                   )}
                 </div>
               ))}

@@ -412,6 +412,14 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.CAPTURE_VIDEO_ALREADY_RECORDING", "Stop the active video recording on this camera before starting a new video recording.", "当前机位仍在持续录像中，请先停止当前录像再开启下一段录制。"),
   entry("error.CAMERA_CAPABILITY_UNSUPPORTED", "Connected device hardware/browser does not support this camera adjustment or optical zoom claim.", "当前已连接机位设备或浏览器不支持该硬件控制参数，严禁将数字缩放冒充光学倍率。"),
   entry("error.GALLERY_IMPORT_INVALID_STATE", "This phone gallery selection request cannot transition from its current terminal or mismatched state.", "该手机授权相册导入请求当前已结束或状态不匹配，无法执行此状态流转。"),
+  // Wave 52 Non-Destructive Evidence Photo Editor & Defect Error Codes
+  entry("error.PHOTO_RETOUCH_FORBIDDEN", "Beauty, stain removal, airbrush, or color-altering filters are strictly forbidden on QC inspection photos.", "质检证据图严禁使用美颜、去污、AI 涂抹消除瑕疵或改变商品实际颜色/白平衡的操作。"),
+  entry("error.EVIDENCE_ITEM_MISMATCH", "This photo belongs to a different physical item and cannot be attached to this defect or task.", "该证据照片归属其他实物样品，严禁跨实物错误复用至本缺陷或任务。"),
+  entry("error.PHOTO_EDIT_VERSION_FROZEN", "This annotated photo version is already frozen by QA/report approval; save changes as a new version instead.", "该标注图版本已随 QA 或正式报告冻结不可篡改，如需修改请另存为新版本。"),
+  entry("error.PHOTO_EDIT_NOT_RENDERABLE", "This edit version cannot be rendered or approved from its current state.", "当前编辑版本所处状态不允许直接渲染合成或执行 QA 审批/退回操作。"),
+  entry("error.PHOTO_EDIT_INVALID_COORDS", "Normalized crop, redaction, or vector annotation coordinates must remain within [0, 1].", "标准化裁剪框、隐私遮挡区域或矢量标注坐标越界，必须位于 [0, 1] 原图坐标系内。"),
+  entry("error.PHOTO_EDIT_QA_SOD_VIOLATION", "Independent QA cannot approve, freeze, or return an annotated photo edited by the same staff member.", "独立 QA 审阅人不得对本人编辑标注的证据图执行退回或冻结签收（SoD 职责分离）。"),
+  entry("error.PHOTO_RENDER_FAILED", "Annotated derivative image rendering failed while original evidence remained intact; retry when ready.", "标注派生图渲染或上传失败，原始证据图及哈希完整未受损，可安全重试生成。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

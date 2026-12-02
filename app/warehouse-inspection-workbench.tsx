@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { sanitizeSvgPure } from "../packages/core/svg-sanitizer-pure";
+import { EvidencePhotoEditorModal } from "./evidence-photo-editor";
 import { OperationNotes } from "./operation-notes";
 import { PcCaptureConsole } from "./pc-capture-console";
 import {
@@ -95,6 +96,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   const storageKey = `qcw_wb_queue_${actor?.id ?? "staff"}_${id}`;
 
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
+  const [editingEvidenceId, setEditingEvidenceId] = useState<string | null>(null);
+  const [editorMediaList, setEditorMediaList] = useState<Row[]>([]);
   const [activeViewKey, setActiveViewKey] = useState<string | null>(null);
   const [centerTab, setCenterTab] = useState<"diagram" | "spec" | "reference" | "camera">("diagram");
   const [checkFilter, setCheckFilter] = useState<"all" | "pending" | "issue" | "done">("all");
@@ -415,7 +418,25 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
             setSaveError(err instanceof Error ? err.message : "Failed to link evidence to inspection task");
           }
         }}
+        onOpenEditor={(evId, list) => {
+          setEditorMediaList(list);
+          setEditingEvidenceId(evId);
+        }}
       />
+
+      {editingEvidenceId && (
+        <EvidencePhotoEditorModal
+          key={editingEvidenceId}
+          evidenceId={editingEvidenceId}
+          inspectionTaskId={id}
+          evidenceList={editorMediaList}
+          onSelectEvidenceId={(nextId) => setEditingEvidenceId(nextId)}
+          onClose={() => {
+            setEditingEvidenceId(null);
+            reload();
+          }}
+        />
+      )}
 
       <div
         className="workbench-three-col"

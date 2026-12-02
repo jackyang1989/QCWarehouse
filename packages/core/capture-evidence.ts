@@ -1588,6 +1588,9 @@ export async function linkEvidenceToEntity(
   } else if (input.entity_type === "golden_sample") {
     const gs = await one<{ org_id: string }>(db, "select org_id from reference_samples where id = $1", [input.entity_id]);
     resolvedOrgId = gs.org_id;
+  } else if (input.entity_type === "defect") {
+    const df = await one<{ org_id: string }>(db, "select org_id from inspection_defect_findings where id = $1", [input.entity_id]);
+    resolvedOrgId = df.org_id;
   }
 
   if (resolvedOrgId && input.org_id) {
