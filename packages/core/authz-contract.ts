@@ -64,6 +64,16 @@ export const ACTION_CATALOG = {
   "orders.manual_quote": { domain: "orders", roles: ["super_admin", "support"] },
   "orders.scope_change": { domain: "orders", roles: ["super_admin", "support"] },
   "orders.instructions_manage": { domain: "orders", roles: ["super_admin", "support"] },
+  "orders.instructions_apply": {
+    domain: "orders",
+    roles: ["super_admin", "support", "warehouse_admin"],
+    requiresWarehouseScope: true,
+  },
+  "orders.instructions_propose": {
+    domain: "orders",
+    roles: ["super_admin", "support", "warehouse_admin", "inspector", "reviewer"],
+    requiresWarehouseScope: true,
+  },
   "orders.instructions_fee_waive": {
     domain: "orders",
     roles: ["super_admin"],
@@ -104,6 +114,11 @@ export const ACTION_CATALOG = {
 
   "qc.claim_task": { domain: "qc", roles: ["inspector", "super_admin"], requiresWarehouseScope: true },
   "qc.execute": { domain: "qc", roles: ["inspector", "super_admin"], requiresWarehouseScope: true },
+  "qc.instruction_acknowledge": {
+    domain: "qc",
+    roles: ["inspector", "reviewer", "warehouse_admin", "super_admin"],
+    requiresWarehouseScope: true,
+  },
   "qc.upload_evidence": { domain: "qc", roles: ["inspector", "receiver", "warehouse_admin", "super_admin"], requiresWarehouseScope: true },
   "qc.retest": { domain: "qc", roles: ["inspector", "reviewer", "super_admin"], requiresWarehouseScope: true },
   "qc.submit": { domain: "qc", roles: ["inspector", "super_admin"], requiresWarehouseScope: true },

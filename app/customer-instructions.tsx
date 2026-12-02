@@ -143,6 +143,28 @@ export function CustomerOrderInstructionsPanel({
                   </p>
                 )}
 
+                {appliedFlag && Array.isArray(instr.task_bindings) && instr.task_bindings.length > 0 && (
+                  <div className="card" style={{ padding: 8, marginTop: 8 }}>
+                    <strong className="small">
+                      Bound Warehouse Tasks ({instr.task_bindings.length})
+                    </strong>
+                    <div style={{ display: "grid", gap: 4, marginTop: 4 }}>
+                      {(instr.task_bindings as Array<Record<string, unknown>>).map((tb) => (
+                        <div key={String(tb.id)} className="small muted code">
+                          {tb.item_code ? String(tb.item_code) : String(tb.task_id).slice(0, 8)} ·{" "}
+                          {String(tb.binding_mode)} · task rev {String(tb.task_revision_before)} →{" "}
+                          {String(tb.task_revision_after)}
+                          {tb.binding_mode === "post_publish_revision_pending"
+                            ? " · Pending Post-Publish Revision"
+                            : tb.acknowledged_at
+                              ? " · Inspector Acknowledged"
+                              : " · Ready for Warehouse Execution"}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {instr.status === "clarification" && (
                   <div className="card" style={{ padding: 10, marginTop: 8 }}>
                     <strong>Clarification Requested by Support</strong>

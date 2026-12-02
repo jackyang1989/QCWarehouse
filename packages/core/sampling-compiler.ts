@@ -147,7 +147,7 @@ function deterministicSeedDigest(seed: string, itemId: string): string {
   return createHash("sha256").update(`${seed}:${itemId}`).digest("hex");
 }
 
-async function resolveCalendarParams(db: DB) {
+export async function resolveCalendarParams(db: DB) {
   const rows = (
     await db.query<{ key: string; value: string }>(
       "SELECT key, value FROM app_config WHERE key IN ('calendar.holidays','business_holidays','calendar.extra_workdays')",

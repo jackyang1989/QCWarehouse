@@ -1,0 +1,1272 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import Stripe from "stripe";
+
+const target = process.env.TEST_DATABASE_URL;
+assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
+const targetUrl = URL.parse(target);
+assert(targetUrl && ["postgres:", "postgresql:"].includes(targetUrl.protocol), "Expected a PostgreSQL test URL.");
+const databaseName = decodeURIComponent(targetUrl.pathname.slice(1));
+assert(/^qcw_test(?:-[a-z0-9-]+)?$/.test(databaseName), "Use a dedicated qcw_test database.");
+const appDatabase = process.env.DATABASE_URL ? URL.parse(process.env.DATABASE_URL) : null;
+assert.notEqual(
+  databaseName,
+  appDatabase && decodeURIComponent(appDatabase.pathname.slice(1)),
+  "The test database must be separate from the application database.",
+);
+
+process.env.DATABASE_URL = target;
+process.env.QCW_DEMO = "1";
+process.env.NODE_ENV = "test";
+const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
+
+const { handle } = await import("../packages/core/http");
+const { pool } = await import("../packages/db");
+const { registerStripeClientFactory } = await import("../packages/core/payment-merchants");
+const { localizeErrorCode } = await import("../packages/core/i18n/messages");
+const { staffTabs } = await import("../packages/core/portal-routes");
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+const KEY_W44 = "sk_test_wave44_0001";
+const WHSEC_W44 = "whsec_wave44_0001";
+const ACCT_W44 = "acct_wave44_alpha";
+
+type MockSession = {
+  id: string;
+  url: string;
+  status: "open" | "complete" | "expired";
+  payment_status: "unpaid" | "paid";
+  amount_total: number;
+  currency: string;
+  livemode: boolean;
+  payment_intent: string;
+  metadata: Record<string, string>;
+};
+
+let seqCounter = 1;
+const mockSessions = new Map<string, MockSession>();
+
+registerStripeClientFactory(() => {
+  return {
+    accounts: {
+      async retrieve() {
+        return { id: ACCT_W44 };
+      },
+    },
+    checkout: {
+      sessions: {
+        async create(params: Stripe.Checkout.SessionCreateParams) {
+          const n = seqCounter++;
+          const id = `cs_test_w44_${n}`;
+          const pi = `pi_w44_${n}`;
+          const amount = params.line_items?.[0]?.price_data?.unit_amount ?? 0;
+          const sess: MockSession = {
+            id,
+            url: `https://checkout.stripe.com/c/pay/${id}`,
+            status: "open",
+            payment_status: "unpaid",
+            amount_total: amount,
+            currency: "usd",
+            livemode: false,
+            payment_intent: pi,
+            metadata: (params.metadata ?? {}) as Record<string, string>,
+          };
+          mockSessions.set(id, sess);
+          return sess;
+        },
+        async retrieve(id: string) {
+          const sess = mockSessions.get(id);
+          assert(sess, `Missing mock session ${id}`);
+          return sess;
+        },
+        async expire(id: string) {
+          const sess = mockSessions.get(id)!;
+          sess.status = "expired";
+          return sess;
+        },
+      },
+    },
+    paymentIntents: {
+      async retrieve(piId: string) {
+        const sess = [...mockSessions.values()].find((s) => s.payment_intent === piId)!;
+        const chargeId = `ch_${piId}`;
+        return {
+          id: piId,
+          status: "succeeded",
+          latest_charge: {
+            id: chargeId,
+            paid: true,
+            livemode: false,
+            amount: sess.amount_total,
+            currency: "usd",
+            payment_intent: piId,
+            receipt_url: `https://pay.stripe.com/receipts/${chargeId}`,
+          },
+        };
+      },
+    },
+    events: {
+      async list() {
+        return { data: [], has_more: false };
+      },
+    },
+  } as unknown as Stripe;
+});
+
+async function sendSignedWebhook(path: string, eventObj: Stripe.Event, secret: string, expected = 200) {
+  const payload = JSON.stringify(eventObj);
+  const sig = Stripe.webhooks.generateTestHeaderString({ payload, secret });
+  const req = new Request(`${appOrigin}/api/v1${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "stripe-signature": sig },
+    body: payload,
+  });
+  const res = await handle(req, path);
+  const data = await res.json();
+  assert.equal(res.status, expected, `Webhook ${path} expected ${expected} got ${res.status}: ${JSON.stringify(data)}`);
+  return data;
+}
+
+function makeCheckoutCompletedEvent(sess: MockSession, accountId: string): Stripe.Event {
+  return {
+    id: `evt_${randomUUID().replace(/-/g, "").slice(0, 20)}`,
+    object: "event",
+    api_version: "2024-06-20",
+    created: Math.floor(Date.now() / 1000) - 5,
+    account: accountId,
+    livemode: false,
+    pending_webhooks: 1,
+    request: { id: null, idempotency_key: null },
+    type: "checkout.session.completed",
+    data: {
+      object: {
+        id: sess.id,
+        object: "checkout.session",
+        amount_total: sess.amount_total,
+        currency: "usd",
+        livemode: false,
+        payment_status: "paid",
+        status: "complete",
+        payment_intent: sess.payment_intent,
+        metadata: sess.metadata,
+      } as unknown as Stripe.Checkout.Session,
+    },
+  };
+}
+
+class Client {
+  private jar = new Map<string, string>();
+  async fetch(
+    path: string,
+    body?: unknown,
+    method = body === undefined ? "GET" : "POST",
+    expected = 200,
+    key = randomUUID(),
+  ) {
+    const csrf = this.jar.get("qcw_csrf");
+    const req = new Request(`${appOrigin}/api/v1${path}`, {
+      method,
+      headers: {
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(this.jar.size ? { cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ") } : {}),
+        ...(method === "GET" || !csrf ? {} : { "x-csrf-token": csrf }),
+        ...(method === "GET" ? {} : { "idempotency-key": key }),
+        origin: appOrigin,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const res = await handle(req, path.split("?")[0]);
+    for (const h of res.headers.getSetCookie?.() ?? []) {
+      const [kv] = h.split(";");
+      const i = kv.indexOf("=");
+      const k = kv.slice(0, i);
+      const v = kv.slice(i + 1);
+      if (v) this.jar.set(k, v);
+      else this.jar.delete(k);
+    }
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    assert.equal(res.status, expected, `${method} ${path} expected ${expected} got ${res.status}: ${text}`);
+    return { status: res.status, body: data };
+  }
+
+  async loginEmail(email: string) {
+    const start = await this.fetch("/auth/otp/request", { email }, "POST", 202);
+    await this.fetch("/auth/otp/verify", {
+      challenge_id: start.body.challenge_id,
+      code: start.body.demo_code,
+    });
+    const cookie = this.jar.get("session");
+    if (cookie) {
+      await pool.query(`UPDATE sessions SET mfa_at = now() WHERE token_hash = $1`, [sha256(cookie)]);
+    }
+  }
+}
+
+async function createEmailLogin(userId: string, email: string) {
+  const emailId = randomUUID();
+  await pool.query(
+    `INSERT INTO user_emails (id, user_id, original_email, normalized_email, is_primary, login_enabled, verified_at)
+     VALUES ($1, $2, $3::text, $4::citext, true, true, now())`,
+    [emailId, userId, email, email],
+  );
+  await pool.query(
+    `INSERT INTO auth_identities (id, user_id, email_id, provider, issuer, subject, status, linked_at)
+     VALUES ($1, $2, $3, 'email_otp', 'qcwarehouse', $4, 'active', now())`,
+    [randomUUID(), userId, emailId, emailId],
+  );
+}
+
+async function createStaff(
+  roleName: string,
+  prefix: string,
+  allowedWarehouses: string[] | null,
+): Promise<{ client: Client; userId: string }> {
+  const userId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'zh-CN', 'active')`, [
+    userId,
+    `${prefix} Staff`,
+  ]);
+  await createEmailLogin(userId, email);
+  await pool.query(`INSERT INTO staff_roles (user_id, role) VALUES ($1, $2)`, [userId, roleName]);
+  if (allowedWarehouses) {
+    await pool.query(
+      `INSERT INTO staff_profiles (user_id, employee_no, work_email, employment_status, account_security_status, preferred_locale, allowed_warehouse_ids)
+       VALUES ($1, $2, $3, 'active', 'active', 'zh-CN', $4::text[])`,
+      [userId, `EMP44-${userId.slice(0, 6)}`, email, allowedWarehouses],
+    );
+  }
+  const client = new Client();
+  await client.loginEmail(email);
+  return { client, userId };
+}
+
+async function createCustomer(prefix: string, recCode: string) {
+  const userId = randomUUID();
+  const orgId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'en', 'active')`, [
+    userId,
+    `${prefix} Cust`,
+  ]);
+  await createEmailLogin(userId, email);
+  await pool.query(`INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')`, [
+    orgId,
+    `${prefix} Org`,
+  ]);
+  await pool.query(`INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')`, [userId, orgId]);
+  await pool.query(
+    `INSERT INTO customer_receiving_profiles (user_id, org_id, receiving_code) VALUES ($1, $2, $3)`,
+    [userId, orgId, recCode],
+  );
+  await pool.query(
+    `INSERT INTO customer_receiving_code_history (org_id, user_id, receiving_code, status) VALUES ($1, $2, $3, 'active')`,
+    [orgId, userId, recCode],
+  );
+  const client = new Client();
+  await client.loginEmail(email);
+  return { userId, orgId, email, client };
+}
+
+let adminClient: Client;
+let adminUserId: string;
+let supportClient: Client;
+let financeClient: Client;
+let whAdminAClient: Client;
+let whAdminBClient: Client;
+let inspectorAClient: Client;
+let inspectorAId: string;
+let inspectorBClient: Client;
+let reviewerClient: Client;
+
+let custA: Awaited<ReturnType<typeof createCustomer>>;
+let custB: Awaited<ReturnType<typeof createCustomer>>;
+
+let whAId: string;
+let whBId: string;
+let locAId: string;
+let locBId: string;
+let legalEntityId: string;
+let merchantW44Id: string;
+let offerId: string;
+let categoryId: string;
+let templateVersionId: string;
+let compareOfferId: string;
+let compareTemplateVersionId: string;
+
+async function createCompiledOrderFixture(opts?: {
+  label?: string;
+  withCompiledTasks?: boolean;
+  withPublishedReport?: boolean;
+  taskAState?: "READY" | "IN_PROGRESS" | "SUBMITTED";
+}) {
+  const withCompiledTasks = opts?.withCompiledTasks ?? true;
+  const orderId = randomUUID();
+  const publicNo = `QW44${randomUUID().replace(/-/g, "").slice(0, 7).toUpperCase()}`;
+  const lineAId = randomUUID();
+  const lineBId = randomUUID();
+  const expAId = randomUUID();
+  const expBId = randomUUID();
+  const slaDueAt = new Date(Date.now() + 72 * 3600 * 1000).toISOString();
+
+  await pool.query(
+    `INSERT INTO orders (
+       id, public_no, org_id, created_by, state, revision, price_cents, currency, paid_at,
+       sla_due_at, merchant_instance_id, legal_entity_id, submission_snapshot
+     ) VALUES ($1, $2, $3, $4, $5, 1, 8000, 'USD', now(), $6, $7, $8, $9::jsonb)`,
+    [
+      orderId,
+      publicNo,
+      custA.orgId,
+      custA.userId,
+      opts?.withPublishedReport ? "report_ready" : withCompiledTasks ? "queued" : "awaiting_samples",
+      slaDueAt,
+      merchantW44Id,
+      legalEntityId,
+      JSON.stringify({ label: opts?.label ?? "W44", lines: [] }),
+    ],
+  );
+  await pool.query(
+    `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
+     VALUES ($1, $2, $3, $4, $5, $6, 1, '{"sku":"SKU-ALPHA"}'::jsonb, '{"sku_code":"SKU-ALPHA"}'::jsonb),
+            ($7, $2, $3, $4, $5, $6, 1, '{"sku":"SKU-BETA"}'::jsonb, '{"sku_code":"SKU-BETA"}'::jsonb)`,
+    [lineAId, custA.orgId, orderId, offerId, categoryId, templateVersionId, lineBId],
+  );
+  await pool.query(
+    `INSERT INTO expected_items (id, order_line_id, position, declared_fields, in_scope)
+     VALUES ($1, $2, 1, '{"sku_code":"SKU-ALPHA","name":"Jacket Alpha"}'::jsonb, true),
+            ($3, $4, 1, '{"sku_code":"SKU-BETA","name":"Jacket Beta"}'::jsonb, true)`,
+    [expAId, lineAId, expBId, lineBId],
+  );
+
+  let taskAId: string | null = null;
+  let taskBId: string | null = null;
+  let itemACode: string | null = null;
+  let itemBCode: string | null = null;
+
+  if (withCompiledTasks) {
+    const pkgId = randomUUID();
+    const batchId = randomUUID();
+    const itemAId = randomUUID();
+    const itemBId = randomUUID();
+    const linkAId = randomUUID();
+    const linkBId = randomUUID();
+    itemACode = `S44A-${itemAId.slice(0, 6).toUpperCase()}`;
+    itemBCode = `S44B-${itemBId.slice(0, 6).toUpperCase()}`;
+
+    await pool.query(
+      `INSERT INTO packages (id, code, org_id, warehouse_id, received_by, received_at, state, outer_condition, unpack_status)
+       VALUES ($1, $2, $3, $4, $5, now(), 'stored', 'intact', 'contents_mapped')`,
+      [pkgId, `P44-${pkgId.slice(0, 8).toUpperCase()}`, custA.orgId, whAId, adminUserId],
+    );
+    const intakeBatchId = randomUUID();
+    await pool.query(
+      `INSERT INTO warehouse_items (
+         id, code, org_id, package_id, location_id, intake_batch_id,
+         identity_state, condition_state, custody_state, received_at, item_kind,
+         actual_attributes, label_readback_required, label_readback_verified_at
+       ) VALUES
+         ($1, $2, $3, $4, $5, $8, 'identified', 'good', 'stored', now(), 'physical_unit', '{"sku_code":"SKU-ALPHA"}'::jsonb, true, now()),
+         ($6, $7, $3, $4, $5, $8, 'identified', 'good', 'stored', now(), 'physical_unit', '{"sku_code":"SKU-BETA"}'::jsonb, true, now())`,
+      [itemAId, itemACode, custA.orgId, pkgId, locAId, itemBId, itemBCode, intakeBatchId],
+    );
+    await pool.query(
+      `INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at)
+       VALUES ($1, $2, $3, $4, $5, now()), ($6, $2, $7, $8, $9, now())`,
+      [linkAId, custA.orgId, lineAId, expAId, itemAId, linkBId, lineBId, expBId, itemBId],
+    );
+
+    const planId = randomUUID();
+    await pool.query(
+      `INSERT INTO sampling_plan_versions (
+         id, org_id, warehouse_id, order_id, order_line_id, plan_version, batch_no,
+         selection_method, expected_inbound_qty, arrived_physical_qty, identified_ready_qty,
+         purchased_base_qty, selected_qty, uninspected_qty, candidate_item_ids, module_coverages_snapshot, status, created_by
+       ) VALUES ($1, $2, $3, $4, $5, 1, 1, 'full', 1, 1, 1, 1, 1, 0, ARRAY[$6::uuid], '[]'::jsonb, 'compiled', $7)`,
+      [planId, custA.orgId, whAId, orderId, lineAId, itemAId, adminUserId],
+    );
+    await pool.query(
+      `INSERT INTO compiled_task_batches (
+         id, batch_code, org_id, order_id, order_line_id, plan_version_id, warehouse_id,
+         service_type, batch_no, is_partial_batch, purchased_qty, compiled_qty, uninspected_custody_qty,
+         batch_sla_days, batch_sla_due_at, status, compiled_by
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'inspection', 1, false, 1, 1, 0, 3, $8, 'compiled', $9)`,
+      [batchId, `BAT44-${batchId.slice(0, 6)}`, custA.orgId, orderId, lineAId, planId, whAId, slaDueAt, adminUserId],
+    );
+
+    taskAId = randomUUID();
+    taskBId = randomUUID();
+    const stateA = opts?.taskAState ?? (opts?.withPublishedReport ? "QA_APPROVED" : "READY");
+    await pool.query(
+      `INSERT INTO inspection_tasks (
+         id, order_line_id, assignment_id, template_version_id, state, revision,
+         assignee_id, compiled_batch_id, compiled_modules, batch_sla_due_at
+       ) VALUES
+         ($1, $2, $3, $4, $5, 1, $6, $7, ARRAY['base_inspection']::text[], $8),
+         ($9, $10, $11, $4, 'READY', 1, NULL, NULL, ARRAY['base_inspection']::text[], $8)`,
+      [
+        taskAId,
+        lineAId,
+        linkAId,
+        templateVersionId,
+        stateA,
+        stateA === "READY" ? null : inspectorAId,
+        batchId,
+        slaDueAt,
+        taskBId,
+        lineBId,
+        linkBId,
+      ],
+    );
+
+    if (opts?.withPublishedReport) {
+      const reportId = randomUUID();
+      const reportVersionId = randomUUID();
+      await pool.query(
+        `INSERT INTO reports (id, order_id, public_no, current_version, published_version)
+         VALUES ($1, $2, $3, 1, 1)`,
+        [reportId, orderId, `RP44-${reportId.slice(0, 8).toUpperCase()}`],
+      );
+      await pool.query(
+        `INSERT INTO report_versions (id, report_id, version, state, snapshot, pdf_key, pdf_sha256, created_by, reviewed_by, reviewed_at, published_at)
+         VALUES ($1, $2, 1, 'published', $3::jsonb, $4, $5, $6, $7, now(), now())`,
+        [
+          reportVersionId,
+          reportId,
+          JSON.stringify({ order_id: orderId, items: [itemACode] }),
+          `reports/${reportId}/v1.pdf`,
+          sha256(reportVersionId),
+          inspectorAId,
+          adminUserId,
+        ],
+      );
+    }
+  }
+
+  return { orderId, publicNo, lineAId, lineBId, expAId, expBId, taskAId, taskBId, itemACode, itemBCode };
+}
+
+before(async () => {
+  const actual = await pool.query<{ name: string }>("SELECT current_database() AS name");
+  assert.equal(actual.rows[0].name, databaseName);
+  await pool.query("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;");
+  for (const args of [
+    ["--env-file-if-exists=.env", "scripts/migrate.mjs"],
+    ["--env-file-if-exists=.env", "--import", "tsx", "scripts/demo.ts"],
+  ]) {
+    execFileSync(process.execPath, args, { env: { ...process.env, DATABASE_URL: target }, stdio: "pipe" });
+  }
+  await pool.query("DELETE FROM verification_challenges WHERE target_email::text = ANY($1::text[])", [
+    ["admin@qcw.test", "inspector@qcw.test", "reviewer@qcw.test", "receiving@qcw.test", "finance@qcw.test"],
+  ]);
+
+  adminClient = new Client();
+  await adminClient.loginEmail("admin@qcw.test");
+  adminUserId = (
+    await pool.query<{ user_id: string }>(`SELECT user_id FROM user_emails WHERE normalized_email = 'admin@qcw.test' LIMIT 1`)
+  ).rows[0]!.user_id;
+
+  const tplRows = (
+    await pool.query<{ code: string; offer_id: string; category_id: string; template_version_id: string }>(
+      `SELECT st.code, ot.offer_id, ot.category_id, ot.template_version_id
+       FROM offer_templates ot
+       JOIN service_types st ON st.id = ot.service_type_id
+       JOIN template_versions tv ON tv.id = ot.template_version_id
+       WHERE tv.state = 'PUBLISHED'`,
+    )
+  ).rows;
+  const inspTpl = tplRows.find((r) => r.code === "inspection")!;
+  const cmpTpl = tplRows.find((r) => r.code === "compare")!;
+  offerId = inspTpl.offer_id;
+  categoryId = inspTpl.category_id;
+  templateVersionId = inspTpl.template_version_id;
+  compareOfferId = cmpTpl.offer_id;
+  compareTemplateVersionId = cmpTpl.template_version_id;
+
+  const leRes = await adminClient.fetch(
+    "/staff/admin/legal-entities",
+    {
+      entity_code: "LE-W44-A",
+      entity_type: "company",
+      legal_name: "QC Warehouse Wave 44 Ltd",
+      public_trade_name: "QC Warehouse Wave 44",
+      jurisdiction: "HK",
+      registration_no: "BR-HK-W44-0001",
+      contact_email: "billing-w44@qcw.test",
+      service_address: "Suite 44, Central, Hong Kong",
+    },
+    "POST",
+    201,
+  );
+  legalEntityId = leRes.body.id as string;
+  await adminClient.fetch(`/staff/admin/legal-entities/${legalEntityId}/activate`, {
+    is_default_for_new_orders: true,
+    reason: "Activate LE-W44-A",
+  });
+
+  const mRes = await adminClient.fetch(
+    "/staff/admin/merchant-instances",
+    {
+      instance_code: "stripe-w44-a",
+      provider: "stripe",
+      environment: "sandbox",
+      legal_entity_id: legalEntityId,
+      external_account_id: ACCT_W44,
+      supported_currencies: ["USD"],
+      settlement_account_masked: "ZA Bank ****4401",
+      status: "accepting_new",
+      is_primary_for_new_orders: true,
+    },
+    "POST",
+    201,
+  );
+  merchantW44Id = mRes.body.id as string;
+  await adminClient.fetch(`/staff/admin/payments/merchants/${merchantW44Id}/secrets`, {
+    secret_name: "secret_key",
+    secret_value: KEY_W44,
+  });
+  await adminClient.fetch(`/staff/admin/payments/merchants/${merchantW44Id}/secrets`, {
+    secret_name: "webhook_secret",
+    secret_value: WHSEC_W44,
+  });
+
+  whAId = randomUUID();
+  whBId = randomUUID();
+  locAId = randomUUID();
+  locBId = randomUUID();
+  await pool.query(
+    `INSERT INTO warehouses (id, warehouse_code, name_zh, name_en, status, accept_new_orders, accept_inbound_transit, allow_fulfillment, allow_dispatch, created_by)
+     VALUES ($1, $3, '波次44A仓', 'Wave 44 A', 'active', true, true, true, true, $5),
+            ($2, $4, '波次44B仓', 'Wave 44 B', 'active', true, true, true, true, $5)`,
+    [whAId, whBId, `WH44A-${whAId.slice(0, 4)}`, `WH44B-${whBId.slice(0, 4)}`, adminUserId],
+  );
+  await pool.query(
+    `INSERT INTO storage_locations (id, code, zone, capacity, active, warehouse_id)
+     VALUES ($1, $3, 'post_inspection', 500, true, $5),
+            ($2, $4, 'post_inspection', 500, true, $6)`,
+    [locAId, locBId, `W44A-${locAId.slice(0, 4)}`, `W44B-${locBId.slice(0, 4)}`, whAId, whBId],
+  );
+
+  supportClient = (await createStaff("support", "w44-sup", null)).client;
+  financeClient = (await createStaff("finance", "w44-fin", null)).client;
+  whAdminAClient = (await createStaff("warehouse_admin", "w44-wha", [whAId])).client;
+  whAdminBClient = (await createStaff("warehouse_admin", "w44-whb", [whBId])).client;
+  const inspA = await createStaff("inspector", "w44-insp-a", [whAId]);
+  inspectorAClient = inspA.client;
+  inspectorAId = inspA.userId;
+  inspectorBClient = (await createStaff("inspector", "w44-insp-b", [whBId])).client;
+  reviewerClient = (await createStaff("reviewer", "w44-rev", null)).client;
+
+  custA = await createCustomer("w44-ca", `QCW44A${randomUUID().slice(0, 4).toUpperCase()}`);
+  custB = await createCustomer("w44-cb", `QCW44B${randomUUID().slice(0, 4).toUpperCase()}`);
+});
+
+after(async () => {
+  await pool.end();
+});
+
+test("T44-1 (F01 / T131): Approved instruction binds exact task revision, delivers bilingual text & attachments to task read, records immutable read-ack & keeps unrelated SKU untouched", async () => {
+  const fx = await createCompiledOrderFixture({ label: "T44-1" });
+  const attId = randomUUID();
+  const prevSpecId = randomUUID();
+  const nextSpecId = randomUUID();
+  await pool.query(
+    `INSERT INTO media_assets (id, org_id, kind, object_key, mime, size_bytes, sha256, status)
+     VALUES ($1, $2, 'attachment', $3, 'image/png', 120, $4, 'ready')`,
+    [attId, custA.orgId, `w44/${attId}.png`, sha256(attId)],
+  );
+  await pool.query(
+    `INSERT INTO measurement_spec_versions (id, org_id, order_id, spec_code, version_no, title, status, source_kind, unit, rows, confirmed_by, confirmed_at, created_by)
+     VALUES ($1, $2, $3, 'SPEC-W44-A', 1, 'Initial Spec', 'confirmed', 'manual', 'cm', '[{"pom_code":"CHEST","target":52}]'::jsonb, $4, now(), $4)`,
+    [prevSpecId, custA.orgId, fx.orderId, custA.userId],
+  );
+  await pool.query(
+    `INSERT INTO measurement_spec_versions (id, org_id, order_id, parent_spec_version_id, spec_code, version_no, title, status, source_kind, unit, rows, confirmed_by, confirmed_at, created_by)
+     VALUES ($1, $2, $3, $4, 'SPEC-W44-A', 2, 'Updated Spec', 'confirmed', 'manual', 'cm', '[{"pom_code":"CHEST","target":54}]'::jsonb, $5, now(), $5)`,
+    [nextSpecId, custA.orgId, fx.orderId, prevSpecId, custA.userId],
+  );
+
+  // Customer submits structured spec_correction scoped strictly to SKU-ALPHA (lineA)
+  const sub = await custA.client.fetch(
+    `/orders/${fx.orderId}/inspection-instructions`,
+    {
+      body: "Check double-stitch seam on CHEST 54cm and attach close-up evidence.",
+      category: "spec_correction",
+      target_scope_type: "order_line",
+      order_line_id: fx.lineAId,
+      target_sku_ref: "SKU-ALPHA",
+      measurement_spec_version_id: nextSpecId,
+      attachment_media_ids: [attId],
+    },
+    "POST",
+    201,
+  );
+  const instrId = String(sub.body.instruction_id);
+
+  // Support confirms zh-CN translation + sends for customer authorization -> customer authorizes (`approved`, NOT `applied`)
+  await supportClient.fetch(
+    `/staff/instructions/${instrId}/translations`,
+    {
+      direction: "customer_to_staff",
+      translated_text: "请核对胸围 CHEST 54cm 双线缝线并附微距照片证据。",
+      confirm_translation: true,
+    },
+    "POST",
+    201,
+  );
+  const assessed = await supportClient.fetch(`/staff/instructions/${instrId}/assess`, {
+    action: "send_for_customer_authorization",
+    executable_assessment: "executable_as_is",
+    sla_impact_business_days: 1,
+    assessment_note_en: "Updated measurement CHEST 54cm (+1 business day).",
+  });
+  const auth = await custA.client.fetch(`/me/instructions/${instrId}/authorize`, {
+    decision: "accept",
+    expected_version: Number(assessed.body.version),
+    confirm_high_risk: true,
+  });
+  assert.equal(auth.body.status, "approved");
+  assert.equal(auth.body.applied, false);
+
+  // TaskDetail BEFORE binding: shows pending_approved_instructions on Task A ONLY, NOT applied_instructions, and NOT on unrelated SKU Task B!
+  const beforeTaskA = await inspectorAClient.fetch(`/staff/inspection-tasks/${fx.taskAId}`);
+  assert.equal(beforeTaskA.body.applied_instructions.length, 0);
+  assert.equal(beforeTaskA.body.pending_approved_instructions.length, 1);
+  assert.equal(beforeTaskA.body.pending_approved_instructions[0].id, instrId);
+  const beforeTaskB = await inspectorAClient.fetch(`/staff/inspection-tasks/${fx.taskBId}`);
+  assert.equal(beforeTaskB.body.pending_approved_instructions.length, 0);
+
+  // Apply preview on Task A only
+  const preview = await whAdminAClient.fetch(`/staff/instructions/${instrId}/apply-preview`);
+  assert.equal(preview.body.blockers.length, 0);
+  assert.equal(preview.body.target_tasks.length, 1);
+  assert.equal(preview.body.target_tasks[0].task_id, fx.taskAId);
+  assert.equal(preview.body.target_tasks[0].recommended_binding_mode, "in_place_pre_inspection");
+
+  const orderBefore = (await pool.query<{ sla_due_at: string }>(`SELECT sla_due_at FROM orders WHERE id = $1`, [fx.orderId])).rows[0]!;
+
+  // Bind instruction to Task A with exact versions
+  const applyRes = await whAdminAClient.fetch(`/staff/instructions/${instrId}/apply`, {
+    expected_instruction_revision: Number(preview.body.instruction.revision),
+    expected_version: Number(preview.body.instruction.version),
+    application_mode: "in_place_task_update",
+    task_bindings: [{ task_id: fx.taskAId!, expected_task_revision: 1 }],
+    note: "Bound spec v2 to Line A task",
+  });
+  assert.equal(applyRes.body.status, "applied");
+  assert.equal(applyRes.body.task_bindings.length, 1);
+  const bindingId = String(applyRes.body.task_bindings[0].id);
+  assert.equal(applyRes.body.task_bindings[0].task_revision_before, 1);
+  assert.equal(applyRes.body.task_bindings[0].task_revision_after, 2);
+  assert.equal(applyRes.body.task_bindings[0].binding_mode, "in_place_pre_inspection");
+
+  // Order SLA extended by +1 business day
+  const orderAfter = (await pool.query<{ sla_due_at: string }>(`SELECT sla_due_at FROM orders WHERE id = $1`, [fx.orderId])).rows[0]!;
+  assert(new Date(orderAfter.sla_due_at).getTime() > new Date(orderBefore.sla_due_at).getTime());
+
+  // Unrelated Task B (SKU-BETA) MUST remain completely untouched (revision 1, generation 0, 0 bindings)
+  const afterTaskB = await inspectorAClient.fetch(`/staff/inspection-tasks/${fx.taskBId}`);
+  assert.equal(afterTaskB.body.revision, 1);
+  assert.equal(afterTaskB.body.instruction_generation, 0);
+  assert.equal(afterTaskB.body.applied_instructions.length, 0);
+
+  // Task A read returns full bilingual text, spec link, merged reference attachment & version trace
+  const afterTaskA = await inspectorAClient.fetch(`/staff/inspection-tasks/${fx.taskAId}`);
+  assert.equal(afterTaskA.body.revision, 2);
+  assert.equal(afterTaskA.body.instruction_generation, 1);
+  assert.equal(afterTaskA.body.applied_measurement_spec_version_id, nextSpecId);
+  assert.equal(afterTaskA.body.pending_approved_instructions.length, 0);
+  assert.equal(afterTaskA.body.applied_instructions.length, 1);
+  const bound = afterTaskA.body.applied_instructions[0];
+  assert.equal(bound.original_text, "Check double-stitch seam on CHEST 54cm and attach close-up evidence.");
+  assert.equal(bound.staff_translation_text, "请核对胸围 CHEST 54cm 双线缝线并附微距照片证据。");
+  assert.equal(bound.approved_version, Number(assessed.body.version));
+  assert(
+    (afterTaskA.body.reference_attachments as Array<{ id: string; source: string }>).some(
+      (a) => a.id === attId && a.source === "instruction",
+    ),
+    "Instruction media attachment must merge into task reference_attachments",
+  );
+
+  // Inspector acknowledges reading the applied instruction on exact task revision 2
+  const ackRes = await inspectorAClient.fetch(
+    `/staff/inspection-tasks/${fx.taskAId}/instructions/${bindingId}/acknowledge`,
+    { expected_task_revision: 2, note: "Read and understood double-stitch check" },
+  );
+  assert.equal(ackRes.body.acknowledged, true);
+  assert.equal(ackRes.body.already_acknowledged, false);
+  assert.equal(ackRes.body.binding.acknowledged_task_revision, 2);
+
+  // Idempotent second ack does not throw and keeps immutable ack metadata
+  const ackReplay = await inspectorAClient.fetch(
+    `/staff/inspection-tasks/${fx.taskAId}/instructions/${bindingId}/acknowledge`,
+    { expected_task_revision: 2 },
+  );
+  assert.equal(ackReplay.body.acknowledged, true);
+  assert.equal(ackReplay.body.already_acknowledged, true);
+
+  // Database immutability trigger (SQLSTATE '55000') forbids UPDATE and DELETE on acknowledged binding rows
+  await assert.rejects(
+    () =>
+      pool.query(`UPDATE order_instruction_task_bindings SET original_text = 'tampered' WHERE id = $1`, [bindingId]),
+    (err: { code?: string }) => err.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`DELETE FROM order_instruction_task_bindings WHERE id = $1`, [bindingId]),
+    (err: { code?: string }) => err.code === "55000",
+  );
+
+  // Staff instruction detail exposes task_bindings with acknowledged_by_name
+  const staffDetail = await supportClient.fetch(`/staff/instructions/${instrId}`);
+  assert.equal(staffDetail.body.instruction.status, "applied");
+  assert.equal(staffDetail.body.task_bindings.length, 1);
+  assert.ok(staffDetail.body.task_bindings[0].acknowledged_at);
+});
+
+test("T44-2: Rejects duplicate apply, cancelled/unapproved/unpaid instructions, unauthorized/cross-warehouse roles, stale task revision, incomplete/out-of-scope bindings & no compiled tasks", async () => {
+  const fx = await createCompiledOrderFixture({ label: "T44-2" });
+
+  // Submit note on Line A -> approve directly -> apply once -> duplicate apply -> 409 INSTRUCTION_ALREADY_APPLIED
+  const sub1 = await custA.client.fetch(
+    `/orders/${fx.orderId}/inspection-instructions`,
+    { body: "Standard pocket reinforce note.", category: "general_note", target_scope_type: "order_line", order_line_id: fx.lineAId },
+    "POST",
+    201,
+  );
+  const instr1 = String(sub1.body.instruction_id);
+  const app1 = await supportClient.fetch(`/staff/instructions/${instr1}/assess`, {
+    action: "approve_now",
+    executable_assessment: "executable_as_is",
+    assessment_note_en: "Approved note",
+  });
+  assert.equal(app1.body.status, "approved");
+
+  // Unauthorized roles calling /apply -> 403
+  await custA.client.fetch(
+    `/staff/instructions/${instr1}/apply`,
+    { expected_instruction_revision: app1.body.revision },
+    "POST",
+    403,
+  );
+  await financeClient.fetch(
+    `/staff/instructions/${instr1}/apply`,
+    { expected_instruction_revision: app1.body.revision },
+    "POST",
+    403,
+  );
+  await inspectorAClient.fetch(
+    `/staff/instructions/${instr1}/apply`,
+    { expected_instruction_revision: app1.body.revision },
+    "POST",
+    403,
+  );
+
+  // Cross-warehouse warehouse_admin B -> 403 WAREHOUSE_SCOPE_DENIED
+  const whErr = await whAdminBClient.fetch(
+    `/staff/instructions/${instr1}/apply`,
+    { expected_instruction_revision: app1.body.revision },
+    "POST",
+    403,
+  );
+  assert.equal(whErr.body.error.code, "WAREHOUSE_SCOPE_DENIED");
+
+  // Out-of-scope task_bindings (passing Task B for Line A instruction) -> 409 TASK_OUT_OF_INSTRUCTION_SCOPE
+  const outScopeErr = await whAdminAClient.fetch(
+    `/staff/instructions/${instr1}/apply`,
+    {
+      expected_instruction_revision: app1.body.revision,
+      task_bindings: [{ task_id: fx.taskBId!, expected_task_revision: 1 }],
+    },
+    "POST",
+    409,
+  );
+  assert.equal(outScopeErr.body.error.code, "TASK_OUT_OF_INSTRUCTION_SCOPE");
+
+  // Stale task revision -> 409 TASK_VERSION_CONFLICT
+  const staleTaskErr = await whAdminAClient.fetch(
+    `/staff/instructions/${instr1}/apply`,
+    {
+      expected_instruction_revision: app1.body.revision,
+      task_bindings: [{ task_id: fx.taskAId!, expected_task_revision: 99 }],
+    },
+    "POST",
+    409,
+  );
+  assert.equal(staleTaskErr.body.error.code, "TASK_VERSION_CONFLICT");
+
+  // Valid apply succeeds, then duplicate apply returns 409 INSTRUCTION_ALREADY_APPLIED
+  const firstApply = await whAdminAClient.fetch(`/staff/instructions/${instr1}/apply`, {
+    expected_instruction_revision: app1.body.revision,
+    task_bindings: [{ task_id: fx.taskAId!, expected_task_revision: 1 }],
+  });
+  const firstBindingId = String(firstApply.body.task_bindings[0].id);
+  const dupErr = await whAdminAClient.fetch(
+    `/staff/instructions/${instr1}/apply`,
+    { expected_instruction_revision: app1.body.revision + 1 },
+    "POST",
+    409,
+  );
+  assert.equal(dupErr.body.error.code, "INSTRUCTION_ALREADY_APPLIED");
+
+  // Cross-warehouse admin B STILL gets 403 WAREHOUSE_SCOPE_DENIED even on already-applied instructions (no 409 state oracle)
+  const crossDupErr = await whAdminBClient.fetch(
+    `/staff/instructions/${instr1}/apply`,
+    { expected_instruction_revision: app1.body.revision + 1 },
+    "POST",
+    403,
+  );
+  assert.equal(crossDupErr.body.error.code, "WAREHOUSE_SCOPE_DENIED");
+
+  // Cross-warehouse inspector B cannot acknowledge Task A's instruction -> 403 WAREHOUSE_SCOPE_DENIED
+  const crossAck = await inspectorBClient.fetch(
+    `/staff/inspection-tasks/${fx.taskAId}/instructions/${firstBindingId}/acknowledge`,
+    { expected_task_revision: 2 },
+    "POST",
+    403,
+  );
+  assert.equal(crossAck.body.error.code, "WAREHOUSE_SCOPE_DENIED");
+
+  // Cancelled/withdrawn instruction cannot be applied -> 409 INSTRUCTION_NOT_APPLICABLE
+  const subCancelled = await custA.client.fetch(
+    `/orders/${fx.orderId}/inspection-instructions`,
+    { body: "Withdrawn note check.", category: "general_note", target_scope_type: "order_line", order_line_id: fx.lineAId },
+    "POST",
+    201,
+  );
+  await custA.client.fetch(`/me/instructions/${subCancelled.body.instruction_id}/cancel`, { reason: "No longer needed" });
+  const cancelApplyErr = await whAdminAClient.fetch(
+    `/staff/instructions/${subCancelled.body.instruction_id}/apply`,
+    { expected_instruction_revision: 2 },
+    "POST",
+    409,
+  );
+  assert.equal(cancelApplyErr.body.error.code, "INSTRUCTION_NOT_APPLICABLE");
+
+  // Order-scoped instruction partial task_bindings omission rejected -> 409 TASK_OUT_OF_INSTRUCTION_SCOPE
+  const subOrder = await custA.client.fetch(
+    `/orders/${fx.orderId}/inspection-instructions`,
+    { body: "Apply barcode check across whole order.", category: "general_note", target_scope_type: "order" },
+    "POST",
+    201,
+  );
+  const appOrder = await supportClient.fetch(`/staff/instructions/${subOrder.body.instruction_id}/assess`, {
+    action: "approve_now",
+    executable_assessment: "executable_as_is",
+    assessment_note_en: "Whole order approved",
+  });
+  const omitErr = await whAdminAClient.fetch(
+    `/staff/instructions/${subOrder.body.instruction_id}/apply`,
+    {
+      expected_instruction_revision: appOrder.body.revision,
+      task_bindings: [{ task_id: fx.taskAId!, expected_task_revision: 2 }],
+    },
+    "POST",
+    409,
+  );
+  assert.equal(omitErr.body.error.code, "TASK_OUT_OF_INSTRUCTION_SCOPE");
+
+  // Order with NO compiled tasks yet cannot apply an approved instruction -> 409 NO_TARGET_TASKS_COMPILED
+  const noTaskFx = await createCompiledOrderFixture({ label: "T44-2-NoTasks", withCompiledTasks: false });
+  const subNoTask = await custA.client.fetch(
+    `/orders/${noTaskFx.orderId}/inspection-instructions`,
+    { body: "Pre-arrival note", category: "general_note", target_scope_type: "order" },
+    "POST",
+    201,
+  );
+  const appNoTask = await supportClient.fetch(`/staff/instructions/${subNoTask.body.instruction_id}/assess`, {
+    action: "approve_now",
+    executable_assessment: "executable_as_is",
+    assessment_note_en: "Wait for tasks to compile",
+  });
+  const noTaskErr = await supportClient.fetch(
+    `/staff/instructions/${subNoTask.body.instruction_id}/apply`,
+    { expected_instruction_revision: appNoTask.body.revision },
+    "POST",
+    409,
+  );
+  assert.equal(noTaskErr.body.error.code, "NO_TARGET_TASKS_COMPILED");
+
+  // Simulated unpaid/voided obligation guard on approved row -> 409 INSTRUCTION_PAYMENT_REQUIRED
+  await pool.query(
+    `UPDATE order_inspection_instructions SET fee_delta_cents = 1500 WHERE id = $1`,
+    [subOrder.body.instruction_id],
+  );
+  const unpaidErr = await whAdminAClient.fetch(
+    `/staff/instructions/${subOrder.body.instruction_id}/apply`,
+    { expected_instruction_revision: appOrder.body.revision },
+    "POST",
+    409,
+  );
+  assert.equal(unpaidErr.body.error.code, "INSTRUCTION_PAYMENT_REQUIRED");
+});
+
+test("T44-3 (32-P / CART-04 / T108 / I18N09 / AI13): Staff complexity proposal, semantic fact guard, platform-error zero-fee & Stripe settlement -> apply", async () => {
+  const fx = await createCompiledOrderFixture({ label: "T44-3" });
+
+  // 1. Semantic fact protection rejects mismatched numbers/USD amounts (422 TRANSLATION_FACT_INTEGRITY_FAILED)
+  const factErr = await whAdminAClient.fetch(
+    `/staff/orders/${fx.orderId}/instructions/propose`,
+    {
+      category: "paid_scope_change",
+      target_scope_type: "order_line",
+      order_line_id: fx.lineAId,
+      target_sku_ref: "SKU-ALPHA",
+      fee_delta_cents: 4500,
+      original_text_en: "Multi-layer down jacket requires 12-point lining & zipper supplement (+$45.00 USD).",
+      staff_note_zh: "羽绒服补充报价仅 +$99.00 USD（数字被篡改，10个测量点）。",
+    },
+    "POST",
+    422,
+  );
+  assert.equal(factErr.body.error.code, "TRANSLATION_FACT_INTEGRITY_FAILED");
+
+  // 2. Platform-error / platform_correction proposal cannot charge positive customer fee even without explicit responsibility_party (CART-04 -> 422 VALIDATION_FAILED)
+  await whAdminAClient.fetch(
+    `/staff/orders/${fx.orderId}/instructions/propose`,
+    {
+      category: "platform_correction",
+      target_scope_type: "order_line",
+      order_line_id: fx.lineAId,
+      fee_delta_cents: 1200,
+      original_text_en: "Platform misrouted jacket zipper check.",
+      staff_note_zh: "平台纠错补充拉链检查，不向客户加收费。",
+    },
+    "POST",
+    422,
+  );
+
+  // Platform-error $0 proposal succeeds and customer approves without payment -> applies cleanly
+  const platZero = await whAdminAClient.fetch(
+    `/staff/orders/${fx.orderId}/instructions/propose`,
+    {
+      category: "platform_correction",
+      target_scope_type: "order_line",
+      order_line_id: fx.lineAId,
+      target_sku_ref: "SKU-ALPHA",
+      responsibility_party: "platform_error",
+      fee_delta_cents: 0,
+      original_text_en: "Platform correction: re-verify 4 zipper sliders at zero customer charge.",
+      staff_note_zh: "平台责任免费补充核查 4 个拉链头。",
+    },
+    "POST",
+    201,
+  );
+  const custPlatAuth = await custA.client.fetch(`/me/instructions/${platZero.body.id}/authorize`, {
+    decision: "accept",
+    expected_version: Number(platZero.body.version),
+    confirm_high_risk: true,
+  });
+  assert.equal(custPlatAuth.body.status, "approved");
+
+  // 3. Warehouse proposes paid under-declared complexity quote (+$45.00 USD, 32-P) for Line A only (T108 cross-line isolation)
+  const prop = await whAdminAClient.fetch(
+    `/staff/orders/${fx.orderId}/instructions/propose`,
+    {
+      category: "paid_scope_change",
+      target_scope_type: "order_line",
+      order_line_id: fx.lineAId,
+      target_sku_ref: "SKU-ALPHA",
+      responsibility_party: "customer_requested",
+      fee_delta_cents: 4500,
+      sla_impact_business_days: 1,
+      proposed_scope_delta: { add_modules: ["lining_zipper_deep_check"] },
+      original_text_en: "Down jacket has quilted lining + hidden zippers (+$45.00 USD, +1 business day).",
+      staff_note_zh: "羽绒服含内衬与暗袋拉链，需补充报价 +$45.00 USD（+1工作日）。",
+    },
+    "POST",
+    201,
+  );
+  const propId = String(prop.body.id);
+  assert.equal(prop.body.status, "awaiting_acceptance");
+  assert.equal(prop.body.initiated_by_side, "staff");
+
+  // Customer accepts -> awaiting_payment -> cannot bind to task while unpaid (`409 INSTRUCTION_NOT_APPLICABLE`)
+  const authPay = await custA.client.fetch(`/me/instructions/${propId}/authorize`, {
+    decision: "accept",
+    expected_version: Number(prop.body.version),
+    confirm_high_risk: true,
+  });
+  assert.equal(authPay.body.status, "awaiting_payment");
+  const chargeId = String(authPay.body.charge_item_id);
+
+  await whAdminAClient.fetch(
+    `/staff/instructions/${propId}/apply`,
+    { expected_instruction_revision: 2 },
+    "POST",
+    409,
+  );
+
+  // Settle supplemental charge via Stripe checkout + webhook on original merchant
+  process.env.QCW_DEMO = "0";
+  try {
+    await custA.client.fetch(`/charges/${chargeId}/checkout`, {
+      quote_revision: Number(authPay.body.quote_revision),
+    });
+    const sess = [...mockSessions.values()].find((s) => s.metadata?.charge_item_id === chargeId)!;
+    assert(sess);
+    sess.status = "complete";
+    sess.payment_status = "paid";
+    await sendSignedWebhook("/webhooks/stripe/stripe-w44-a", makeCheckoutCompletedEvent(sess, ACCT_W44), WHSEC_W44);
+  } finally {
+    process.env.QCW_DEMO = "1";
+  }
+
+  // Now settled -> status is `approved`, still NOT `applied` until `/apply` binds tasks
+  const settledDetail = await supportClient.fetch(`/staff/instructions/${propId}`);
+  assert.equal(settledDetail.body.instruction.status, "approved");
+  assert.equal(settledDetail.body.instruction.applied_at, null);
+
+  // Apply to Line A tasks -> records obligation_id, paid_payment_id & adds module `lining_zipper_deep_check`
+  const appliedPaid = await whAdminAClient.fetch(`/staff/instructions/${propId}/apply`, {
+    expected_instruction_revision: Number(settledDetail.body.instruction.revision),
+    task_bindings: [{ task_id: fx.taskAId!, expected_task_revision: 1 }],
+  });
+  assert.equal(appliedPaid.body.status, "applied");
+  assert.equal(appliedPaid.body.obligation_id, chargeId);
+  assert.ok(appliedPaid.body.task_bindings[0].paid_payment_id);
+
+  const taskARow = (
+    await pool.query<{ compiled_modules: string[]; instruction_generation: number }>(
+      `SELECT compiled_modules, instruction_generation FROM inspection_tasks WHERE id = $1`,
+      [fx.taskAId],
+    )
+  ).rows[0]!;
+  assert(taskARow.compiled_modules.includes("lining_zipper_deep_check"));
+  assert.equal(taskARow.instruction_generation, 1);
+
+  const taskBRow = (
+    await pool.query<{ compiled_modules: string[]; revision: number }>(
+      `SELECT compiled_modules, revision FROM inspection_tasks WHERE id = $1`,
+      [fx.taskBId],
+    )
+  ).rows[0]!;
+  assert.equal(taskBRow.revision, 1);
+  assert(!taskBRow.compiled_modules.includes("lining_zipper_deep_check"));
+
+  // Late decline/payment guard: declined staff proposal can never become approved or applied
+  const declProp = await whAdminAClient.fetch(
+    `/staff/orders/${fx.orderId}/instructions/propose`,
+    {
+      category: "paid_scope_change",
+      target_scope_type: "order_line",
+      order_line_id: fx.lineBId,
+      fee_delta_cents: 1800,
+      original_text_en: "Optional waterproof coating check (+$18.00 USD).",
+      staff_note_zh: "可选防水涂层检测补充报价 +$18.00 USD。",
+    },
+    "POST",
+    201,
+  );
+  await custA.client.fetch(`/me/instructions/${declProp.body.id}/authorize`, {
+    decision: "decline",
+    expected_version: Number(declProp.body.version),
+    exit_action: "keep_original_scope",
+  });
+  await whAdminAClient.fetch(
+    `/staff/instructions/${declProp.body.id}/apply`,
+    { expected_instruction_revision: 2 },
+    "POST",
+    409,
+  );
+});
+
+test("T44-4: In-progress non-overwrite retest binding preserves results; published report enforces explicit post_publish_revision_queue without mutating published task/results/report", async () => {
+  // 1. In-progress task with recorded result: applying spec_correction binds as retest_attempt_required & preserves existing results
+  const fxInProg = await createCompiledOrderFixture({ label: "T44-4-InProg", taskAState: "IN_PROGRESS" });
+  const resId = randomUUID();
+  await pool.query(
+    `INSERT INTO inspection_results (id, task_id, item_key, component, attempt, status, typed_value, unit, method, is_final, recorded_by)
+     VALUES ($1, $2, 'CHEST', 'main', 1, 'RECORDED', '52.0'::jsonb, 'cm', 'measure', true, $3)`,
+    [resId, fxInProg.taskAId, inspectorAId],
+  );
+
+  const subInProg = await custA.client.fetch(
+    `/orders/${fxInProg.orderId}/inspection-instructions`,
+    { body: "Tolerance tightened to 52.0cm ±0.2cm.", category: "spec_correction", target_scope_type: "order_line", order_line_id: fxInProg.lineAId },
+    "POST",
+    201,
+  );
+  await supportClient.fetch(
+    `/staff/instructions/${subInProg.body.instruction_id}/translations`,
+    { direction: "customer_to_staff", translated_text: "胸围公差收紧至 52.0cm ±0.2cm。", confirm_translation: true },
+    "POST",
+    201,
+  );
+  const assInProg = await supportClient.fetch(`/staff/instructions/${subInProg.body.instruction_id}/assess`, {
+    action: "send_for_customer_authorization",
+    executable_assessment: "requires_new_retest",
+    assessment_note_en: "Requires new retest attempt for CHEST 52.0cm ±0.2cm without overwriting prior result.",
+  });
+  const authInProg = await custA.client.fetch(`/me/instructions/${subInProg.body.instruction_id}/authorize`, {
+    decision: "accept",
+    expected_version: Number(assInProg.body.version),
+    confirm_high_risk: true,
+  });
+  assert.equal(authInProg.body.status, "approved");
+
+  const prevInProg = await whAdminAClient.fetch(`/staff/instructions/${subInProg.body.instruction_id}/apply-preview`);
+  // Explicit in_place_task_update mode must reject IN_PROGRESS spec_correction requiring a retest attempt
+  await whAdminAClient.fetch(
+    `/staff/instructions/${subInProg.body.instruction_id}/apply`,
+    {
+      expected_instruction_revision: Number(prevInProg.body.instruction.revision),
+      application_mode: "in_place_task_update",
+      task_bindings: [{ task_id: fxInProg.taskAId!, expected_task_revision: 1 }],
+    },
+    "POST",
+    409,
+  );
+  const bindInProg = await whAdminAClient.fetch(`/staff/instructions/${subInProg.body.instruction_id}/apply`, {
+    expected_instruction_revision: Number(prevInProg.body.instruction.revision),
+    task_bindings: [{ task_id: fxInProg.taskAId!, expected_task_revision: 1 }],
+  });
+  assert.equal(bindInProg.body.status, "applied");
+  assert.equal(bindInProg.body.task_bindings[0].binding_mode, "retest_attempt_required");
+  assert.equal(bindInProg.body.task_bindings[0].requires_retest_attempt, true);
+
+  // Prior inspection_results attempt=1 row preserved verbatim
+  const savedRes = (
+    await pool.query<{ status: string; typed_value: number; is_final: boolean }>(
+      `SELECT status, typed_value::float8 AS typed_value, is_final FROM inspection_results WHERE id = $1`,
+      [resId],
+    )
+  ).rows[0]!;
+  assert.equal(savedRes.status, "RECORDED");
+  assert.equal(savedRes.typed_value, 52.0);
+  assert.equal(savedRes.is_final, true);
+
+  // 2. Published report guard: rejects `auto` / `in_place_task_update` (409 REPORT_ALREADY_PUBLISHED_USE_REVISION), accepts `post_publish_revision_queue` without overwriting task/report
+  const fxPub = await createCompiledOrderFixture({ label: "T44-4-Pub", withPublishedReport: true });
+  const subPub = await custA.client.fetch(
+    `/orders/${fxPub.orderId}/inspection-instructions`,
+    { body: "Correct garment fabric note post report publication.", category: "platform_correction", target_scope_type: "order_line", order_line_id: fxPub.lineAId },
+    "POST",
+    201,
+  );
+  await supportClient.fetch(
+    `/staff/instructions/${subPub.body.instruction_id}/translations`,
+    { direction: "customer_to_staff", translated_text: "报告发布后更正成衣面料说明。", confirm_translation: true },
+    "POST",
+    201,
+  );
+  const assPub = await supportClient.fetch(`/staff/instructions/${subPub.body.instruction_id}/assess`, {
+    action: "send_for_customer_authorization",
+    executable_assessment: "post_publish_revision_only",
+    responsibility_party: "platform_error",
+    fee_delta_cents: 0,
+    assessment_note_en: "Proceed via controlled post-publish revision (§91.6).",
+  });
+  await custA.client.fetch(`/me/instructions/${subPub.body.instruction_id}/authorize`, {
+    decision: "accept",
+    expected_version: Number(assPub.body.version),
+    confirm_high_risk: true,
+    confirm_post_publish_revision: true,
+  });
+
+  // Auto / in-place blocked with 409 REPORT_ALREADY_PUBLISHED_USE_REVISION
+  const prevPub = await whAdminAClient.fetch(`/staff/instructions/${subPub.body.instruction_id}/apply-preview`);
+  const blockedAuto = await whAdminAClient.fetch(
+    `/staff/instructions/${subPub.body.instruction_id}/apply`,
+    { expected_instruction_revision: Number(prevPub.body.instruction.revision), application_mode: "auto" },
+    "POST",
+    409,
+  );
+  assert.equal(blockedAuto.body.error.code, "REPORT_ALREADY_PUBLISHED_USE_REVISION");
+
+  // Explicit post_publish_revision_queue binds without changing QA_APPROVED task revision/state or report_versions
+  const pubBind = await whAdminAClient.fetch(`/staff/instructions/${subPub.body.instruction_id}/apply`, {
+    expected_instruction_revision: Number(prevPub.body.instruction.revision),
+    application_mode: "post_publish_revision_queue",
+    task_bindings: [{ task_id: fxPub.taskAId!, expected_task_revision: 1 }],
+  });
+  assert.equal(pubBind.body.status, "applied");
+  assert.ok(pubBind.body.published_report_version_id);
+  assert.equal(pubBind.body.task_bindings[0].binding_mode, "post_publish_revision_pending");
+  assert.equal(pubBind.body.task_bindings[0].task_revision_before, 1);
+  assert.equal(pubBind.body.task_bindings[0].task_revision_after, 1);
+
+  const taskAfterPub = (
+    await pool.query<{ state: string; revision: number }>(`SELECT state, revision FROM inspection_tasks WHERE id = $1`, [
+      fxPub.taskAId,
+    ])
+  ).rows[0]!;
+  assert.equal(taskAfterPub.state, "QA_APPROVED");
+  assert.equal(taskAfterPub.revision, 1);
+});
+
+test("T44-5: Customer PAGE-C05 sanitization, cross-customer isolation, staffOrderDetail parity, i18n keys & adminTabs invariant", async () => {
+  const fx = await createCompiledOrderFixture({ label: "T44-5" });
+  const sub = await custA.client.fetch(
+    `/orders/${fx.orderId}/inspection-instructions`,
+    { body: "Record sleeve fold width accurately.", category: "general_note", target_scope_type: "order_line", order_line_id: fx.lineAId },
+    "POST",
+    201,
+  );
+  const app = await supportClient.fetch(`/staff/instructions/${sub.body.instruction_id}/assess`, {
+    action: "approve_now",
+    executable_assessment: "executable_as_is",
+    assessment_note_en: "Approved note for customer read parity",
+  });
+  await whAdminAClient.fetch(`/staff/instructions/${sub.body.instruction_id}/apply`, {
+    expected_instruction_revision: app.body.revision,
+    task_bindings: [{ task_id: fx.taskAId!, expected_task_revision: 1 }],
+  });
+
+  // Customer A list & detail expose task_bindings WITHOUT internal staff PII
+  const custList = await custA.client.fetch(`/orders/${fx.orderId}/inspection-instructions`);
+  assert.equal(custList.body.instructions.length, 1);
+  assert.equal(custList.body.instructions[0].task_bindings.length, 1);
+  assert.equal(custList.body.instructions[0].task_bindings[0].applied_by, undefined);
+  assert.equal(custList.body.instructions[0].task_bindings[0].applied_by_name, undefined);
+
+  const custDetail = await custA.client.fetch(`/me/instructions/${sub.body.instruction_id}`);
+  assert.equal(custDetail.body.task_bindings.length, 1);
+  assert.equal(custDetail.body.task_bindings[0].applied_by, undefined);
+
+  // Cross-customer B denied cleanly (404)
+  await custB.client.fetch(`/me/instructions/${sub.body.instruction_id}`, undefined, "GET", 404);
+  await custB.client.fetch(`/orders/${fx.orderId}/inspection-instructions`, undefined, "GET", 404);
+
+  // Staff order detail includes instructions summary with accurate binding_count
+  const staffOrder = await supportClient.fetch(`/staff/orders/by-number/${fx.publicNo}`);
+  assert.equal(staffOrder.body.instructions.length, 1);
+  assert.equal(staffOrder.body.instructions[0].status, "applied");
+  assert.equal(staffOrder.body.instructions[0].binding_count, 1);
+
+  // Wave 44 i18n error localization parity
+  for (const codeKey of [
+    "INSTRUCTION_ALREADY_APPLIED",
+    "INSTRUCTION_NOT_APPLICABLE",
+    "INSTRUCTION_PAYMENT_REQUIRED",
+    "TASK_VERSION_CONFLICT",
+    "TASK_OUT_OF_INSTRUCTION_SCOPE",
+    "NO_TARGET_TASKS_COMPILED",
+    "ORDER_NOT_ACTIONABLE",
+  ]) {
+    const en = localizeErrorCode(codeKey, "en-US");
+    const zh = localizeErrorCode(codeKey, "zh-CN");
+    assert(en && !en.includes("error."), `Missing en-US localization for ${codeKey}`);
+    assert(zh && !zh.includes("error."), `Missing zh-CN localization for ${codeKey}`);
+    assert.notEqual(en, zh);
+  }
+
+  // Preserve adminTabs exact tab lists
+  assert.deepEqual(
+    staffTabs("admin", ["finance"]).map(([path]) => path),
+    ["/admin", "/admin/finance"],
+  );
+  assert.deepEqual(
+    staffTabs("admin", ["support"]).map(([path]) => path),
+    ["/admin", "/admin/orders", "/admin/tickets", "/admin/logistics"],
+  );
+  assert.deepEqual(
+    staffTabs("admin", ["template_admin"]).map(([path]) => path),
+    ["/admin", "/admin/settings", "/admin/translations"],
+  );
+});

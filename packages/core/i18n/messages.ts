@@ -325,6 +325,15 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.COMPARE_GROUP_INCOMPLETE", "Comparison group requires all ordered members to arrive and finish readback verification before compilation.", "比较组（compare）必须待全部对照样本齐套且完成核身回读后才可编译执行任务。"),
   entry("error.CALIBRATION_EXPIRED_OR_MISSING", "Required warehouse device calibration or certified inspector skill grant is missing or expired.", "执行该批次所需的仓库设备校准或质检员技能资质已过期或未就绪。"),
   entry("error.CANDIDATE_NOT_IDENTIFIED", "Selected physical unit must be identified, in custody, and label readback-verified before sampling.", "候选物理实物必须已完成收货核身、在库保管且通过标签扫码回读后方可入选抽检。"),
+
+  // Wave 44 Instruction Task-Version Binding & Bilingual Execution Read Error Codes
+  entry("error.INSTRUCTION_ALREADY_APPLIED", "This instruction has already been bound and applied to inspection tasks.", "该追加指令已正式绑定并应用到质检任务版本，禁止重复应用。"),
+  entry("error.INSTRUCTION_NOT_APPLICABLE", "Only approved instructions with confirmed authorization can be bound to tasks.", "仅已完成批准授权的追加指令可绑定至真实质检任务（未批/已撤回/已替代不可应用）。"),
+  entry("error.INSTRUCTION_PAYMENT_REQUIRED", "The supplemental fee obligation must be paid and confirmed before binding to tasks.", "付费追加指令的补款账单必须实付确认后方可生效绑定至质检任务。"),
+  entry("error.TASK_VERSION_CONFLICT", "Target inspection task revision changed concurrently; reload task state before binding or acknowledging.", "目标质检任务版本号发生并发变更，请刷新任务最新状态后再执行绑定或已读确认。"),
+  entry("error.TASK_OUT_OF_INSTRUCTION_SCOPE", "One or more specified tasks do not match the authorized order, line, SKU, or group scope.", "所选质检任务超出该指令已批准的订单、行项目、SKU 或服务组范围。"),
+  entry("error.NO_TARGET_TASKS_COMPILED", "No compiled non-void inspection tasks exist yet matching this instruction scope.", "当前尚无匹配该指令目标范围的已编译有效质检任务，无法标记为已应用（applied）。"),
+  entry("error.ORDER_NOT_ACTIONABLE", "Orders that are cancelled or closed cannot accept new task bindings or supplemental proposals.", "已取消或已结案的订单不支持继续绑定任务或发起追加变更。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

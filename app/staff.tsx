@@ -1353,6 +1353,42 @@ export function TaskView({id,actor}:{id:string;actor:Row}) {
       </div>
     </Panel>
 
+    {Array.isArray(data.pending_approved_instructions)&&data.pending_approved_instructions.length>0&&<div className="notice" style={{marginBottom:12,borderLeft:"4px solid #d97706"}}>
+      <strong>待绑定已批准追加指令 ({data.pending_approved_instructions.length} 项)：</strong>
+      客户/运营已批准范围或费用授权，请待管理员/仓管在指令工作台执行 <span className="code">Instruction.apply</span> 绑定任务版本后再执行。
+    </div>}
+
+    {Array.isArray(data.applied_instructions)&&data.applied_instructions.length>0&&<Panel title={`已绑定生效追加指令 (${data.applied_instructions.length})`} subtitle="已绑定本任务版本且含核对后译文与客户原文，质检员须阅读并确认已读（TASK-209B）。">
+      <div style={{display:"grid",gap:10}}>
+        {data.applied_instructions.map((ai:Row)=><div className="card" key={String(ai.binding_id)} style={{padding:10}}>
+          <div className="row" style={{justifyContent:"space-between",gap:8,flexWrap:"wrap"}}>
+            <div>
+              <strong className="code">{String(ai.instruction_public_no)}</strong> · {String(ai.category)} ·{" "}
+              <Tag tone="blue">{String(ai.binding_mode)}</Tag>
+              {ai.requires_retest_attempt&&<Tag tone="red">需复测尝试 (Retest Required)</Tag>}
+              {ai.objective_measurement_only&&<Tag tone="outline">仅记录实测</Tag>}
+              {ai.destructive_test_risk&&<Tag tone="red">破坏性风险</Tag>}
+            </div>
+            <span className="small muted code">Task rev {String(ai.task_revision_before)} → {String(ai.task_revision_after)}</span>
+          </div>
+          {ai.staff_translation_text&&<p style={{marginTop:6}}><strong>员工译文 ({String(ai.staff_translation_locale??"zh-CN")})：</strong>{String(ai.staff_translation_text)}</p>}
+          <p className="small muted" style={{marginTop:4}}><strong>客户原文 ({String(ai.original_locale)})：</strong>{String(ai.original_text)}</p>
+          {Array.isArray(ai.attachment_media_ids)&&ai.attachment_media_ids.length>0&&<div className="actions" style={{marginTop:6}}>
+            <MediaButton ids={ai.attachment_media_ids.map(String)} label={`查看参考附件 (${ai.attachment_media_ids.length})`}/>
+          </div>}
+          <div className="row" style={{justifyContent:"space-between",marginTop:8,gap:8,flexWrap:"wrap"}}>
+            <span className="small muted">
+              应用时间: {String(ai.applied_at).slice(0,19)} {ai.acknowledged_at?`· 已由 ${String(ai.acknowledged_by_name??"员工")} 于 ${String(ai.acknowledged_at).slice(0,19)} 确认已读`:"· 尚未确认已读"}
+            </span>
+            {!ai.acknowledged_at&&<Action primary run={async()=>{
+              await request(`/staff/inspection-tasks/${id}/instructions/${String(ai.binding_id)}/acknowledge`,"POST",{expected_task_revision:Number(data.revision)});
+              reload();
+            }}>确认已读 (Acknowledge)</Action>}
+          </div>
+        </div>)}
+      </div>
+    </Panel>}
+
     <OperationNotes notes={data.operation_notes??[]} reload={reload} writePath={data.state!=="VOID"&&
       (data.assignee_id===actor.id||actor.roles.some((r:string)=>["reviewer","warehouse_admin","super_admin"].includes(r)))
       ?`/staff/inspection-tasks/${id}/operation-notes`:undefined}/>

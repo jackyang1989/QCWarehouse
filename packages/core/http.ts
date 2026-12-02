@@ -39,6 +39,7 @@ import { normalizeLocaleTag } from "./locale-contract";
 import { approveAndSendStructuredManualQuote, confirmGuestInquiryVerification, declinePublicManualQuoteByToken, getAdminInquiryDetail, getPublicManualQuoteByToken, listAdminInquiries, saveStructuredManualQuoteDraft, startGuestInquiryVerification, submitStructuredInquiry, submitStructuredManualQuote, updateAdminInquiry, withdrawStructuredManualQuote } from "./inquiries-manual-quotes";
 import { acceptManualQuoteSchema, declineMyManualQuote, declineMyManualQuoteSchema, executeAcceptManualQuote, getMyManualQuotePreview, listMyManualQuotes } from "./manual-quote-claims";
 import { assessOrderInstruction, authorizeInstructionSchema, authorizeOrderInstruction, cancelInstructionSchema, cancelOrderInstruction, clarifyInstructionSchema, createOrderInstructionSchema, getCustomerInstructionDetail, getStaffInstructionDetail, listOrderInstructionsForCustomer, listStaffInstructions, requestInstructionClarification, respondToInstructionClarification, saveManualInstructionTranslation, staffAssessInstructionSchema, staffClarificationSchema, staffSaveTranslationSchema, staffSupersedeInstructionSchema, submitOrderInstruction, supersedeOrderInstruction } from "./order-instructions";
+import { acknowledgeTaskInstruction, acknowledgeTaskInstructionSchema, applyInstructionSchema, applyOrderInstructionToTasks, previewInstructionApplication, proposeStaffInstructionSchema, proposeStaffOrderInstruction } from "./instruction-application";
 import { archiveTemplateVersion, bridgeAckSchema, cancelPrintJob, cloneLabelTemplate, createLabelTemplate, createPrintJob, createTemplateDraftVersion, getLabelTemplateDetail, getPrintJobDetail, jobReadbackSchema, listLabelTemplates, listPrinterDevices, listPrintJobs, pairPrinterBridge, publishTemplateVersion, recordBridgeAck, reprintJobSchema, reprintPrintJobItems, retryFailedPrintJobItems, testPrintLabelTemplate, updateTemplateDraftVersion, upsertPrinterDeviceConfig, verifyPrintJobReadback, voidPrintItemSchema, voidPrintJobItem } from "./label-templates";
 import { addCartServiceGroup, addCartServiceGroupSchema, b2bProfileUpdateSchema, createCommerceCart, createCommerceCartSchema, freezeCartQuoteReceivableLinkSchema, freezeCommerceQuoteReceivableLink, getAdminCustomerB2bProfile, getCommerceCart, getCustomerB2bProfile, listCustomerProductHistory, precipitateCustomerProductHistory, precipitateHistoryProductSchema, resolveReceivingCodeAttribution, rotateCustomerReceivingCode, rotateReceivingCodeSchema, splitCustomerProductHistory, splitHistoryProductSchema, staffCustomerRestrictionSchema, updateAdminCustomerRestriction, updateCustomerB2bProfile, updateCustomerProductHistory, updateHistoryProductSchema } from "./commerce-domain";
 import { addCartFromHistorySchema, addCartFromProductHistory, applyCartModulesBatch, applyModulesBatchSchema, cartCheckoutSchema, deleteCartServiceGroup, duplicateCartServiceGroup, getActiveCustomerCart, getCustomerCommerceCatalog, listCustomerCallableGoldenSamples, listCustomerCommerceCarts, prepareCartCheckout, repriceCartSchema, repriceCommerceCart, updateCartServiceGroup, updateCartServiceGroupSchema, updateCommerceCart, updateCommerceCartSchema } from "./commerce-cart";
@@ -3710,6 +3711,22 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const staffInstrSupersede=path.match(/^\/staff\/instructions\/([a-f0-9-]{36})\/supersede$/i);
   if(method==="POST" && staffInstrSupersede) {
     return extraWrite(req,path,actor,staffSupersedeInstructionSchema,(db,a,b)=>supersedeOrderInstruction(db,a,idSchema.parse(staffInstrSupersede[1]),b));
+  }
+  const staffInstrApplyPreview=path.match(/^\/staff\/instructions\/([a-f0-9-]{36})\/apply-preview$/i);
+  if(method==="GET" && staffInstrApplyPreview) {
+    return json(await transaction(db=>previewInstructionApplication(db,actorRequired(actor),idSchema.parse(staffInstrApplyPreview[1]))));
+  }
+  const staffInstrApply=path.match(/^\/staff\/instructions\/([a-f0-9-]{36})\/apply$/i);
+  if(method==="POST" && staffInstrApply) {
+    return extraWrite(req,path,actor,applyInstructionSchema,(db,a,b)=>applyOrderInstructionToTasks(db,a,idSchema.parse(staffInstrApply[1]),b));
+  }
+  const staffTaskInstrAck=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/instructions\/([a-f0-9-]{36})\/acknowledge$/i);
+  if(method==="POST" && staffTaskInstrAck) {
+    return extraWrite(req,path,actor,acknowledgeTaskInstructionSchema,(db,a,b)=>acknowledgeTaskInstruction(db,a,idSchema.parse(staffTaskInstrAck[1]),idSchema.parse(staffTaskInstrAck[2]),b));
+  }
+  const staffOrderProposeInstr=path.match(/^\/staff\/orders\/([a-f0-9-]{36})\/instructions\/propose$/i);
+  if(method==="POST" && staffOrderProposeInstr) {
+    return extraWrite(req,path,actor,proposeStaffInstructionSchema,(db,a,b)=>proposeStaffOrderInstruction(db,a,idSchema.parse(staffOrderProposeInstr[1]),b),201);
   }
 
   // Wave 41 Label Templates, Printer Devices & Print Job Center (TASK-216A)

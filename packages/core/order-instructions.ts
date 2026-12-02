@@ -154,7 +154,7 @@ function inferTextLocale(text: string, hint?: string | null): EnabledLocale {
   return /[\u4e00-\u9fff]/.test(text) ? "zh-CN" : "en-US";
 }
 
-function isHighRiskInstruction(row: {
+export function isHighRiskInstruction(row: {
   category: string;
   fee_delta_cents: number;
   destructive_test_risk: boolean;
@@ -184,7 +184,7 @@ async function supportQueueRecipients(db: DB) {
   return rows.map((r) => ({ userId: r.user_id, kind: "staff" as const }));
 }
 
-async function validateOwnedAttachments(db: DB, orgId: string, mediaIds: readonly string[]) {
+export async function validateOwnedAttachments(db: DB, orgId: string, mediaIds: readonly string[]) {
   if (!mediaIds.length) return [];
   const deduped = [...new Set(mediaIds)];
   const rows = (
@@ -202,7 +202,7 @@ async function validateOwnedAttachments(db: DB, orgId: string, mediaIds: readonl
   return deduped;
 }
 
-async function validateScopeTargetsAndComputeSpecDiff(
+export async function validateScopeTargetsAndComputeSpecDiff(
   db: DB,
   orgId: string,
   orderId: string,
@@ -432,7 +432,7 @@ export async function detectOrderInstructionExecutionStage(
   return "pre_inspection";
 }
 
-async function appendInstructionVersion(
+export async function appendInstructionVersion(
   db: DB,
   instructionId: string,
   orgId: string,
@@ -2305,7 +2305,42 @@ export async function listOrderInstructionsForCustomer(db: DB, actor: Actor, ord
       [orderId, orgId],
     )
   ).rows;
-  return { instructions: rows };
+
+  const instrIds = rows.map((r) => String(r.id));
+  const bindingsByInstr = new Map<string, Array<Record<string, any>>>();
+  if (instrIds.length > 0) {
+    const bindingRows = (
+      await db.query<Record<string, any>>(
+        `SELECT b.id, b.instruction_id, b.task_id, b.order_line_id,
+                b.source_version, b.approved_version,
+                b.task_revision_before, b.task_revision_after,
+                b.binding_mode, b.requires_retest_attempt, b.retest_responsibility,
+                b.published_report_version_id, b.obligation_id,
+                b.applied_at, b.acknowledged_at, b.acknowledged_task_revision,
+                t.state AS task_state, w.code AS item_code
+         FROM order_instruction_task_bindings b
+         JOIN inspection_tasks t ON t.id = b.task_id
+         LEFT JOIN order_line_item_links olil ON olil.id = t.assignment_id
+         LEFT JOIN warehouse_items w ON w.id = olil.item_id
+         WHERE b.instruction_id = ANY($1::uuid[]) AND b.org_id = $2
+         ORDER BY b.applied_at ASC, b.task_id ASC`,
+        [instrIds, orgId],
+      )
+    ).rows;
+    for (const br of bindingRows) {
+      const k = String(br.instruction_id);
+      const list = bindingsByInstr.get(k) ?? [];
+      list.push(br);
+      bindingsByInstr.set(k, list);
+    }
+  }
+
+  return {
+    instructions: rows.map((r) => ({
+      ...r,
+      task_bindings: bindingsByInstr.get(String(r.id)) ?? [],
+    })),
+  };
 }
 
 export async function getCustomerInstructionDetail(db: DB, actor: Actor, instructionId: string) {
@@ -2349,7 +2384,26 @@ export async function getCustomerInstructionDetail(db: DB, actor: Actor, instruc
     )
   ).rows;
 
-  return { instruction: instr, versions, translations };
+  const taskBindings = (
+    await db.query<Record<string, any>>(
+      `SELECT b.id, b.task_id, b.order_line_id,
+              b.source_version, b.approved_version,
+              b.task_revision_before, b.task_revision_after,
+              b.binding_mode, b.requires_retest_attempt, b.retest_responsibility,
+              b.published_report_version_id, b.obligation_id,
+              b.applied_at, b.acknowledged_at, b.acknowledged_task_revision,
+              t.state AS task_state, w.code AS item_code
+       FROM order_instruction_task_bindings b
+       JOIN inspection_tasks t ON t.id = b.task_id
+       LEFT JOIN order_line_item_links olil ON olil.id = t.assignment_id
+       LEFT JOIN warehouse_items w ON w.id = olil.item_id
+       WHERE b.instruction_id = $1 AND b.org_id = $2
+       ORDER BY b.applied_at ASC, b.task_id ASC`,
+      [instructionId, orgId],
+    )
+  ).rows;
+
+  return { instruction: instr, versions, translations, task_bindings: taskBindings };
 }
 
 export async function listStaffInstructions(
@@ -2430,10 +2484,29 @@ export async function getStaffInstructionDetail(db: DB, actor: Actor, instructio
     expected_item_id: instr.expected_item_id,
   });
 
+  const taskBindings = (
+    await db.query<Record<string, any>>(
+      `SELECT b.*, t.state AS task_state, t.revision AS current_task_revision,
+              w.code AS item_code,
+              au.display_name AS applied_by_name,
+              ku.display_name AS acknowledged_by_name
+       FROM order_instruction_task_bindings b
+       JOIN inspection_tasks t ON t.id = b.task_id
+       LEFT JOIN order_line_item_links olil ON olil.id = t.assignment_id
+       LEFT JOIN warehouse_items w ON w.id = olil.item_id
+       LEFT JOIN users au ON au.id = b.applied_by
+       LEFT JOIN users ku ON ku.id = b.acknowledged_by
+       WHERE b.instruction_id = $1
+       ORDER BY b.applied_at ASC, b.task_id ASC`,
+      [instructionId],
+    )
+  ).rows;
+
   return {
     instruction: instr,
     versions,
     translations,
+    task_bindings: taskBindings,
     live_execution_stage: liveExecutionStage,
   };
 }

@@ -27,6 +27,10 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
   const [feeWaiverApproved, setFeeWaiverApproved] = useState(false);
   const [feeWaiverReason, setFeeWaiverReason] = useState("");
   const [supersedeReason, setSupersedeReason] = useState("");
+  const [applicationMode, setApplicationMode] = useState<
+    "auto" | "in_place_task_update" | "retest_attempt_required" | "post_publish_revision_queue"
+  >("auto");
+  const [applyNote, setApplyNote] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -45,12 +49,26 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
     setFeeWaiverApproved(false);
     setFeeWaiverReason("");
     setSupersedeReason("");
+    setApplicationMode("auto");
+    setApplyNote("");
   }, [selectedId]);
 
   const items: Row[] = Array.isArray(listLoad.data?.instructions) ? listLoad.data.instructions : [];
   const instr: Row | undefined = detailLoad.data?.instruction;
+  const applyPreviewLoad = useLoad(
+    instr && String(instr.status) === "approved"
+      ? `/staff/instructions/${encodeURIComponent(String(instr.id))}/apply-preview`
+      : null,
+  );
   const versions: Row[] = Array.isArray(detailLoad.data?.versions) ? detailLoad.data.versions : [];
   const translations: Row[] = Array.isArray(detailLoad.data?.translations) ? detailLoad.data.translations : [];
+  const taskBindings: Row[] = Array.isArray(detailLoad.data?.task_bindings) ? detailLoad.data.task_bindings : [];
+  const previewTasks: Row[] = Array.isArray(applyPreviewLoad.data?.target_tasks)
+    ? applyPreviewLoad.data.target_tasks
+    : [];
+  const previewBlockers: string[] = Array.isArray(applyPreviewLoad.data?.blockers)
+    ? applyPreviewLoad.data.blockers
+    : [];
   const liveStage: string = detailLoad.data?.live_execution_stage ?? instr?.execution_stage_at_assessment ?? "pre_inspection";
 
   return (
@@ -354,6 +372,117 @@ export function AdminInstructionsDesk({ actor: _actor }: { actor: Row }) {
                         提交评估结论
                       </Action>
                     </div>
+                  </div>
+                </div>
+              )}
+
+              {String(instr.status) === "approved" && (
+                <div className="card" style={{ padding: 12 }}>
+                  <strong>绑定真实质检任务版本 (Instruction.apply · TASK-209B)</strong>
+                  <p className="small muted" style={{ marginTop: 4 }}>
+                    严格校验已批授权、补款到账、译文确认与仓库范围，绑定目标任务版本后才标记为{" "}
+                    <span className="code">applied</span>（未绑定不宣称生效）。
+                  </p>
+                  {applyPreviewLoad.error && <ErrorBlock error={applyPreviewLoad.error} />}
+                  {previewBlockers.length > 0 && (
+                    <div className="notice" style={{ marginTop: 8 }}>
+                      <strong>阻塞条件：</strong>
+                      <span className="code">{previewBlockers.join(", ")}</span>
+                    </div>
+                  )}
+                  {previewTasks.length > 0 && (
+                    <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
+                      <div className="small">
+                        <strong>待绑定目标任务 ({previewTasks.length})：</strong>
+                        {previewTasks.map((t) => (
+                          <div key={String(t.task_id)} className="small code" style={{ marginTop: 2 }}>
+                            {String(t.task_id).slice(0, 8)} · {String(t.item_code ?? "组任务")} · 状态 {String(t.state)} ·
+                            rev {String(t.revision)} · 建议模式 {String(t.recommended_binding_mode)}
+                          </div>
+                        ))}
+                      </div>
+                      <div className="grid2">
+                        <label>
+                          应用模式
+                          <select
+                            value={applicationMode}
+                            onChange={(e) => setApplicationMode(e.target.value as typeof applicationMode)}
+                          >
+                            <option value="auto">自动匹配任务阶段 (auto)</option>
+                            <option value="in_place_task_update">未开检就地升版 (in_place_task_update)</option>
+                            <option value="retest_attempt_required">已开工保留旧果并建复测 (retest_attempt_required)</option>
+                            <option value="post_publish_revision_queue">已发布入修订队列不覆盖 (post_publish_revision_queue)</option>
+                          </select>
+                        </label>
+                        <label>
+                          绑定备注（可选）
+                          <input
+                            value={applyNote}
+                            onChange={(e) => setApplyNote(e.target.value)}
+                            placeholder="如：确认绑定尺码表 v2 至 SKU-A 任务"
+                          />
+                        </label>
+                      </div>
+                      <div className="actions">
+                        <Action
+                          primary
+                          run={async () => {
+                            await request(`/staff/instructions/${String(instr.id)}/apply`, "POST", {
+                              expected_instruction_revision: Number(instr.revision),
+                              expected_version: Number(instr.version),
+                              application_mode: applicationMode,
+                              task_bindings: previewTasks.map((t) => ({
+                                task_id: String(t.task_id),
+                                expected_task_revision: Number(t.revision),
+                              })),
+                              ...(applyNote.trim() ? { note: applyNote.trim() } : {}),
+                            });
+                            setNotice("指令已正式绑定至真实质检任务版本（applied）。");
+                            detailLoad.reload();
+                            listLoad.reload();
+                            applyPreviewLoad.reload();
+                          }}
+                        >
+                          执行绑定并标记 Applied
+                        </Action>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {taskBindings.length > 0 && (
+                <div className="card" style={{ padding: 12 }}>
+                  <strong>任务版本绑定审计明细 ({taskBindings.length} 项 · 不可变记录)</strong>
+                  <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
+                    {taskBindings.map((tb) => (
+                      <div key={String(tb.id)} className="small" style={{ borderTop: "1px solid #e2e8f0", paddingTop: 6 }}>
+                        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                          <span className="code">{String(tb.task_id).slice(0, 8)}</span>
+                          <span>实物: {String(tb.item_code ?? "组任务")}</span>
+                          <Tag tone="blue">{String(tb.binding_mode)}</Tag>
+                          <span className="code">
+                            任务版 rev {String(tb.task_revision_before)} → {String(tb.task_revision_after)}
+                          </span>
+                          {tb.binding_mode === "post_publish_revision_pending" ? (
+                            <Tag tone="gray">待发布后修订 (TASK-221)</Tag>
+                          ) : tb.task_state === "SUBMITTED" || tb.task_state === "QA_APPROVED" ? (
+                            <Tag tone="gray">待 QA 复核 (TASK-219)</Tag>
+                          ) : (
+                            <Tag tone="gray">待仓库执行 (TASK-212)</Tag>
+                          )}
+                          {Boolean(instr.refund_ticket_id) && (
+                            <Tag tone="gray">待售后/财务退补处置 (TASK-232)</Tag>
+                          )}
+                        </div>
+                        <div className="small muted">
+                          应用人: {String(tb.applied_by_name ?? tb.applied_by)} ·{" "}
+                          {tb.acknowledged_at
+                            ? `质检员已读确认 (${String(tb.acknowledged_by_name ?? tb.acknowledged_by)} @ ${String(tb.acknowledged_at).slice(0, 19)})`
+                            : "待质检员任务内确认已读"}
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}

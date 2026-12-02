@@ -1537,6 +1537,14 @@ export async function staffOrderDetail(db:DB,actor:Actor,publicNo:string) {
     from customer_receiving_profiles p join users u on u.id=p.user_id left join user_emails e on e.user_id=u.id and e.is_primary
     where p.org_id=$1 limit 1`,[org_id])).rows[0]??null;
   const shipments=(await orderShipments(db,id,org_id)).map(({id:shipment_id,batch_id,carrier_code,state,tracking_norm,shipped_at,action})=>({id:shipment_id,batch_id,carrier_code,state,tracking_norm,shipped_at,action}));
+  const {rows:instructions}=await db.query(`select i.id,i.public_no,i.category,i.status,i.initiated_by_side,
+    i.target_scope_type,i.order_line_id,i.fee_delta_cents,i.version,i.revision,
+    i.approved_at,i.applied_at,i.applied_obligation_id,i.original_locale,i.original_text,
+    i.staff_translation_text,i.responsibility_party,i.retest_required,i.post_publish_revision_required,
+    (select count(*)::int from order_instruction_task_bindings b where b.instruction_id=i.id) as binding_count
+    from order_inspection_instructions i
+    where i.order_id=$1 and i.org_id=$2
+    order by i.created_at desc`,[id,org_id]);
   return {order:orderDTO(order),is_test:order.is_test,price_cents:order.price_cents,currency:order.currency??"USD",
     customer_notes:order.customer_notes??null,held_at:order.held_at,held_from_state:order.held_from_state,hold_reason:order.hold_reason,
     created_at:order.created_at,updated_at:order.updated_at,paid_at:order.paid_at,
@@ -1544,7 +1552,7 @@ export async function staffOrderDetail(db:DB,actor:Actor,publicNo:string) {
     customer,lines,items,expected_lines_summary,parcels,tasks,reports,quotes,charges,
     payments:payments.map(p=>({...p,display_ref:`PAY-${String(p.id).replace(/-/g,"").slice(0,8).toUpperCase()}`})),
     refunds:refunds.map(r=>({...r,display_ref:`RFD-${String(r.id).replace(/-/g,"").slice(0,8).toUpperCase()}`})),
-    dispositions,tickets,blocks,activity,shipments,operation_notes:await orderOperationNotes(db,id)};
+    dispositions,tickets,blocks,activity,shipments,instructions,operation_notes:await orderOperationNotes(db,id)};
 }
 
 export async function reconcileFinance(db:DB,actor:Actor,includeTest=true,filters?:{query:string;purpose:string;page?:number}) {

@@ -462,11 +462,12 @@ export async function findInspectionTaskByScan(db:DB,actor:Actor,input:{code:str
 
 export async function taskDetail(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
-  const t=await one(db,`select t.id,t.state,t.revision,t.assignee_id,u.display_name assignee_name,t.group_id,t.template_version_id,t.measurement_template_version_id,v.content,
+  const t=await one(db,`select t.id,t.state,t.revision,t.order_line_id,t.assignee_id,u.display_name assignee_name,t.group_id,t.template_version_id,t.measurement_template_version_id,
+    t.instruction_generation,t.applied_measurement_spec_version_id,t.active_instruction_ids,t.compiled_modules,v.content,
     v.version template_version,parsed_key.key template_key,
     o.public_no,o.id order_id,o.revision order_revision,o.state order_state,o.sla_due_at,o.samples_ready_at,o.customer_notes,
-    crp.receiving_code,l.options line_options,l.attributes line_attributes,e.declared_fields,e.position expected_position,
-    w.id item_id,w.code item_code,sl.code location_code,pkg.code package_code,st.code service,so.title service_title,cat.labels category_labels,
+    crp.receiving_code,l.options line_options,l.attributes line_attributes,e.id expected_item_id,e.declared_fields,e.position expected_position,
+    w.id item_id,w.code item_code,w.service_group_id item_service_group_id,w.actual_attributes,sl.code location_code,pkg.code package_code,st.code service,so.title service_title,cat.labels category_labels,
     case when o.state='inspecting' then (select ae.after->>'reason' from reports r
       join report_versions rv on rv.report_id=r.id and rv.state='draft'
       join audit_events ae on ae.entity_id=rv.id and ae.entity_type='report_versions' and ae.action='return_report'
@@ -513,8 +514,8 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
   const lineAttr=(typeof t.line_attributes==="object"&&t.line_attributes?t.line_attributes:{}) as Record<string,unknown>;
   const itemDecl=(typeof t.declared_fields==="object"&&t.declared_fields?t.declared_fields:{}) as Record<string,unknown>;
   const seenAttIds=new Set<string>();
-  const referenceAttachments:Array<{id:string;purpose:string;name:string|null;source:"item"|"line"}>=[];
-  const pushAttachments=(rawIds:unknown,purposeRaw:unknown,nameRaw:unknown,source:"item"|"line")=>{
+  const referenceAttachments:Array<{id:string;purpose:string;name:string|null;source:"item"|"line"|"instruction"}>=[];
+  const pushAttachments=(rawIds:unknown,purposeRaw:unknown,nameRaw:unknown,source:"item"|"line"|"instruction")=>{
     if(!Array.isArray(rawIds)) return;
     const purpose=typeof purposeRaw==="string"&&["reference_photo","size_chart","attachment"].includes(purposeRaw)?purposeRaw:"reference_photo";
     const name=typeof nameRaw==="string"&&nameRaw.trim()?nameRaw.trim():null;
@@ -540,6 +541,55 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     ))) as Record<string,unknown>|undefined;
     if(matchedEl) pushAttachments(matchedEl.attachment_ids??matchedEl.evidence_ids,matchedEl.attachment_purpose,matchedEl.attachment_name,"item");
   }
+  const appliedInstructions=(await db.query<Record<string,unknown>>(`select b.id as binding_id,b.instruction_id,b.source_version,b.approved_version,
+    b.task_revision_before,b.task_revision_after,b.binding_mode,b.requires_retest_attempt,b.retest_responsibility,
+    b.published_report_version_id,b.obligation_id,b.paid_payment_id,b.approved_scope_snapshot,
+    b.original_locale,b.original_text,b.staff_translation_locale,b.staff_translation_text,
+    b.staff_translation_source,b.staff_translation_confirmed_at,b.measurement_spec_version_id,
+    b.attachment_media_ids,b.applied_by,au.display_name as applied_by_name,b.applied_at,
+    b.acknowledged_by,ku.display_name as acknowledged_by_name,b.acknowledged_at,b.acknowledged_task_revision,
+    i.public_no as instruction_public_no,i.category,i.status as instruction_status,i.initiated_by_side,
+    i.spec_diff_summary,i.objective_measurement_only,i.destructive_test_risk,
+    i.assessment_note_en,i.assessment_note_zh
+    from order_instruction_task_bindings b
+    join order_inspection_instructions i on i.id=b.instruction_id
+    left join users au on au.id=b.applied_by
+    left join users ku on ku.id=b.acknowledged_by
+    where b.task_id=$1
+    order by b.applied_at desc,b.id desc`,[id])).rows;
+  for(const ai of appliedInstructions) {
+    pushAttachments(ai.attachment_media_ids,"attachment",String(ai.instruction_public_no??"Instruction attachment"),"instruction");
+  }
+  const pendingApprovedRows=(await db.query<Record<string,unknown>>(`select i.id,i.public_no,i.category,i.target_scope_type,
+    i.service_group_id,i.order_line_id,i.expected_item_id,i.target_sku_ref,i.target_module_code,
+    i.original_locale,i.original_text,i.staff_translation_locale,i.staff_translation_text,
+    i.version,i.revision,i.approved_at,i.retest_required,i.post_publish_revision_required
+    from order_inspection_instructions i
+    where i.order_id=$1 and i.status='approved'
+      and (i.order_line_id is null or i.order_line_id=$2)
+      and not exists(select 1 from order_instruction_task_bindings b where b.instruction_id=i.id and b.task_id=$3)
+    order by i.approved_at desc nulls last,i.created_at desc`,[t.order_id,t.order_line_id,id])).rows;
+  const taskActualAttr=(typeof t.actual_attributes==="object"&&t.actual_attributes?t.actual_attributes:{}) as Record<string,unknown>;
+  const taskLineOpts=(typeof t.line_options==="object"&&t.line_options?t.line_options:{}) as Record<string,unknown>;
+  const taskCompiledModules=Array.isArray(t.compiled_modules)?t.compiled_modules.map(String):[];
+  const taskGroupId=t.group_id?String(t.group_id):null;
+  const taskExpectedItemId=t.expected_item_id?String(t.expected_item_id):null;
+  const taskLineServiceGroupId=typeof taskLineOpts.service_group_id==="string"?taskLineOpts.service_group_id:null;
+  const taskItemServiceGroupId=t.item_service_group_id?String(t.item_service_group_id):null;
+  const taskSkuNorms=new Set([
+    String(taskActualAttr.sku_code??"").trim().toUpperCase(),
+    String(itemDecl.sku_code??"").trim().toUpperCase(),
+    String(attrs.sku_code??"").trim().toUpperCase(),
+  ].filter(Boolean));
+  const pendingApprovedInstructions=pendingApprovedRows.filter(row=>{
+    const scope=String(row.target_scope_type??"order");
+    if(scope==="expected_item" && row.expected_item_id && String(row.expected_item_id)!==taskExpectedItemId) return false;
+    if(scope==="service_group" && row.service_group_id && String(row.service_group_id)!==taskLineServiceGroupId && String(row.service_group_id)!==taskItemServiceGroupId) return false;
+    if(scope==="comparison_group" && !taskGroupId) return false;
+    if(scope==="module" && row.target_module_code && !taskCompiledModules.includes(String(row.target_module_code).trim())) return false;
+    const ref=typeof row.target_sku_ref==="string"?row.target_sku_ref.trim().toUpperCase():"";
+    return !ref || taskSkuNorms.has(ref);
+  });
   const purchaseEvidences=Array.isArray(lineAttr.purchase_evidences)?lineAttr.purchase_evidences:[];
   const productUrl=(typeof itemDecl.product_url==="string"&&itemDecl.product_url.trim())
     ||(typeof lineAttr.product_url==="string"&&lineAttr.product_url.trim())
@@ -590,6 +640,8 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     step_timings:stepTimings,
     labor_time_events:laborTimeEvents,
     operation_notes:await orderOperationNotes(db,t.order_id,id),
+    applied_instructions:appliedInstructions,
+    pending_approved_instructions:pendingApprovedInstructions,
     completeness,
     results:(await db.query(`select r.*,array(select m.id from media_assets m where m.result_id=r.id order by m.id) evidence_ids
       from inspection_results r where r.task_id=$1 order by r.item_key,r.component,r.attempt`,[id])).rows,
