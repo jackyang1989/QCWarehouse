@@ -119,7 +119,7 @@ export const legalPages = {
 
 type Area = "public" | "customer" | "warehouse" | "admin";
 type StaticView = "public-home" | "catalog" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-actions" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-pricing" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-receiving" | "warehouse-identify" | "report-desk" | "operations";
-type DetailView = "order" | "report" | "parcel" | "shipment" | "task" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-inspection-task" | "admin-media-detail" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
+type DetailView = "order" | "report" | "parcel" | "shipment" | "task" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "order-exception" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-inspection-task" | "admin-media-detail" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
 export const orderSections={
   payment:"Payment","send-items":"Send Your Items",parcels:"Parcels",dispositions:"Item instructions",storage:"Storage",
 } as const;
@@ -186,6 +186,7 @@ const details:{pattern:RegExp;area:Area;view:DetailView}[]=[
   {pattern:new RegExp("^/orders/"+publicNo+"(?:/("+Object.keys(orderSections).join("|")+"))?$"),area:"customer",view:"order"},
   {pattern:new RegExp("^/orders/"+publicNo+"/report(?:/versions/([1-9][0-9]{0,9}))?$"),area:"customer",view:"report"},
   {pattern:new RegExp("^/orders/"+publicNo+"/cases/"+uuid+"$"),area:"customer",view:"customer-case"},
+  {pattern:new RegExp("^/orders/"+publicNo+"/exceptions/"+uuid+"$"),area:"customer",view:"order-exception"},
   {pattern:new RegExp("^/orders/"+publicNo+"/quotes/"+uuid+"$"),area:"customer",view:"order-quote"},
   {pattern:new RegExp("^/orders/"+publicNo+"/shipments/"+uuid+"$"),area:"customer",view:"order-shipment"},
   {pattern:new RegExp("^/support/cases/"+uuid+"$"),area:"customer",view:"customer-case"},
@@ -233,7 +234,7 @@ export function resolvePortalRoute(path:string):PortalRoute|undefined {
     const match=pattern.exec(path);
     if(match) {
       if(!match[2]) return {area,view,id:match[1]};
-      if(view==="customer-case"||view==="order-quote"||view==="order-shipment")return {area,view,id:match[1],recordId:match[2]};
+      if(view==="customer-case"||view==="order-exception"||view==="order-quote"||view==="order-shipment")return {area,view,id:match[1],recordId:match[2]};
       if(view==="order")return {area,view,id:match[1],section:match[2] as OrderSection};
       const version=Number(match[2]);
       if(version<=2147483647) return {area,view,id:match[1],version};

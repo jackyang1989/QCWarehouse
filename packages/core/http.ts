@@ -98,6 +98,23 @@ import {
   verifyReceivingReadback,
   verifyReceivingReadbackSchema,
 } from "./receiving-workbench";
+import {
+  cancelSamplingPlan,
+  cancelSamplingPlanSchema,
+  compileSamplingBatchSchema,
+  compileSamplingPlanBatch,
+  getCustomerOrderExceptionDetail,
+  getOrderScopeReconciliation,
+  getSamplingContext,
+  getSamplingPlanDetail,
+  listStaffQueue,
+  lockSamplingPlan,
+  lockSamplingPlanSchema,
+  previewSamplingPlan,
+  replaceSamplingItemSchema,
+  replaceSamplingPlanItem,
+  samplingPreviewSchema,
+} from "./sampling-compiler";
 
 type ContractOperation={
   operationId:string; "x-roles":string[];
@@ -3830,6 +3847,55 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   if(method==="POST" && path==="/staff/receiving/readback") {
     return extraWrite(req,path,actor,verifyReceivingReadbackSchema,(db,a,b)=>verifyReceivingReadback(db,a,b));
+  }
+
+  // Wave 43 Physical Sampling Plans & Batch Task Compilation Routes (TASK-210)
+  if(method==="GET" && path==="/staff/sampling-plans/context") {
+    return json(await transaction(db=>getSamplingContext(db,actorRequired(actor),{
+      order_id:url.searchParams.get("order_id")??undefined,
+      package_id:url.searchParams.get("package_id")??undefined,
+    })));
+  }
+  if(method==="POST" && path==="/staff/sampling-plans/preview") {
+    csrf(req);
+    const a=actorRequired(actor);
+    const data=samplingPreviewSchema.parse(await input(req));
+    return json(await transaction(db=>previewSamplingPlan(db,a,data)));
+  }
+  if(method==="POST" && path==="/staff/sampling-plans/lock") {
+    return extraWrite(req,path,actor,lockSamplingPlanSchema,(db,a,b)=>lockSamplingPlan(db,a,b),201);
+  }
+  const sampDetailRoute=path.match(/^\/staff\/sampling-plans\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && sampDetailRoute) {
+    return json(await transaction(db=>getSamplingPlanDetail(db,actorRequired(actor),idSchema.parse(sampDetailRoute[1]))));
+  }
+  const sampReplaceRoute=path.match(/^\/staff\/sampling-plans\/([a-f0-9-]{36})\/replace$/i);
+  if(method==="POST" && sampReplaceRoute) {
+    return extraWrite(req,path,actor,replaceSamplingItemSchema,(db,a,b)=>replaceSamplingPlanItem(db,a,idSchema.parse(sampReplaceRoute[1]),b));
+  }
+  const sampCancelRoute=path.match(/^\/staff\/sampling-plans\/([a-f0-9-]{36})\/cancel$/i);
+  if(method==="POST" && sampCancelRoute) {
+    return extraWrite(req,path,actor,cancelSamplingPlanSchema,(db,a,b)=>cancelSamplingPlan(db,a,idSchema.parse(sampCancelRoute[1]),b));
+  }
+  const sampCompileRoute=path.match(/^\/staff\/sampling-plans\/([a-f0-9-]{36})\/compile$/i);
+  if(method==="POST" && sampCompileRoute) {
+    return extraWrite(req,path,actor,compileSamplingBatchSchema,(db,a,b)=>compileSamplingPlanBatch(db,a,idSchema.parse(sampCompileRoute[1]),b));
+  }
+  const orderScopeRecRoute=path.match(/^\/staff\/orders\/([a-f0-9-]{36})\/scope-reconciliation$/i);
+  if(method==="GET" && orderScopeRecRoute) {
+    return json(await transaction(db=>getOrderScopeReconciliation(db,actorRequired(actor),idSchema.parse(orderScopeRecRoute[1]))));
+  }
+  if(method==="GET" && path==="/staff/queue") {
+    return json(await transaction(db=>listStaffQueue(db,actorRequired(actor),{
+      warehouse_id:url.searchParams.get("warehouse_id")??undefined,
+      service_type:url.searchParams.get("service_type")??undefined,
+      state:url.searchParams.get("state")??undefined,
+      limit:url.searchParams.get("limit")??undefined,
+    })));
+  }
+  const custOrderExcRoute=path.match(/^\/orders\/([A-Za-z0-9-]+)\/exceptions\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && custOrderExcRoute) {
+    return json(await transaction(db=>getCustomerOrderExceptionDetail(db,actorRequired(actor),custOrderExcRoute[1],idSchema.parse(custOrderExcRoute[2]))));
   }
 
   return null;

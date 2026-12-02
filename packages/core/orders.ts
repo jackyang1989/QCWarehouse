@@ -394,7 +394,7 @@ export async function activatePaidOrder(db:DB,orderId:string) {
   await readyOrder(db,orderId);
 }
 
-function parseDateList(raw:unknown):Set<string> {
+export function parseDateList(raw:unknown):Set<string> {
   if(!raw) return new Set();
   if(Array.isArray(raw)) {
     return new Set(raw.map(x=>String(x).trim()).filter(Boolean));
@@ -437,7 +437,12 @@ export function orderItemReadiness(db:DB,id:string) {
 }
 
 export const orderAcceptsSampleAssignmentSql=`o.paid_at is not null and (
-  o.state='awaiting_samples' or (o.state='on_hold' and o.held_from_state='awaiting_samples'
+  o.state='awaiting_samples'
+  or (o.state in ('queued','inspecting')
+    and exists(select 1 from compiled_task_batches ctb where ctb.order_id=o.id and ctb.is_partial_batch and ctb.status<>'cancelled')
+    and exists(select 1 from order_lines ol join expected_items ei on ei.order_line_id=ol.id and ei.in_scope
+      where ol.order_id=o.id and not exists(select 1 from order_line_item_links a where a.expected_item_id=ei.id and a.unlinked_at is null)))
+  or (o.state='on_hold' and o.held_from_state='awaiting_samples'
     and exists(select 1 from order_blocks b where b.order_id=o.id and b.reason='quantity_discrepancy'
       and b.resolved_at is null and exists(select 1 from tickets k where k.order_id=o.id and k.org_id=o.org_id
         and k.public_no like 'QTY-%' and k.details->>'package_id'=b.object_key and k.details->>'discrepancy_type'='shortage'))
@@ -448,6 +453,14 @@ export const orderAcceptsSampleAssignmentSql=`o.paid_at is not null and (
 export async function readyOrder(db:DB,id:string) {
   const order=await one(db,"select * from orders where id=$1 for update",[id]);
   if(order.state!=="awaiting_samples" || !order.paid_at) return;
+  const samplingControlled=await one<{n:number}>(db,`select count(*)::int n
+    from order_lines l
+    left join commerce_service_groups g on g.id::text=l.options->>'service_group_id' and g.org_id=l.org_id
+    where l.order_id=$1
+      and (coalesce(g.is_full_batch_inbound,false)
+        or (g.id is not null and g.sampling_strategy<>'full')
+        or exists(select 1 from sampling_plan_versions spv where spv.order_line_id=l.id and spv.status in ('locked','compiled')))`,[id]);
+  if(samplingControlled.n>0) return;
   const counts=await orderItemReadiness(db,id);
   if(!counts.total || counts.total!==counts.ready || (await db.query("select 1 from order_blocks where order_id=$1 and resolved_at is null",[id])).rowCount) return;
   const lines=(await db.query(`select l.*,st.code service from order_lines l join service_offers o on o.id=l.offer_id join service_types st on st.id=o.service_type_id where l.order_id=$1`,[id])).rows;

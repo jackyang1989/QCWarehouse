@@ -1728,9 +1728,9 @@ export async function batchIdentifyPackageItems(
     "Select an order line within the customer's paid scope for identification.",
     422,
   );
-  const line = await one<{ id: string; org_id: string; order_id: string }>(
+  const line = await one<{ id: string; org_id: string; order_id: string; options: Record<string, any> }>(
     db,
-    "SELECT id, org_id, order_id FROM order_lines WHERE id = $1 AND org_id = $2",
+    "SELECT id, org_id, order_id, options FROM order_lines WHERE id = $1 AND org_id = $2",
     [input.order_line_id, initial.org_id],
   );
   const order = await one<{ id: string; public_no: string; state: string; accepts_assignment: boolean }>(
@@ -1746,20 +1746,37 @@ export async function batchIdentifyPackageItems(
     409,
   );
 
-  if (input.service_group_id) {
-    const grp = await one<{ id: string; org_id: string; converted_order_id: string | null }>(
+  const effectiveServiceGroupId =
+    input.service_group_id ??
+    (typeof line.options?.service_group_id === "string" ? line.options.service_group_id : null);
+  let groupRow: {
+    id: string;
+    org_id: string;
+    converted_order_id: string | null;
+    is_full_batch_inbound: boolean;
+    expected_inbound_qty: number;
+  } | null = null;
+  if (effectiveServiceGroupId) {
+    groupRow = await one<{
+      id: string;
+      org_id: string;
+      converted_order_id: string | null;
+      is_full_batch_inbound: boolean;
+      expected_inbound_qty: number;
+    }>(
       db,
-      "SELECT id, org_id, converted_order_id FROM commerce_service_groups WHERE id = $1",
-      [input.service_group_id],
+      "SELECT id, org_id, converted_order_id, is_full_batch_inbound, expected_inbound_qty FROM commerce_service_groups WHERE id = $1",
+      [effectiveServiceGroupId],
     );
     guard(
-      grp.org_id === initial.org_id && grp.converted_order_id === order.id,
+      groupRow.org_id === initial.org_id && groupRow.converted_order_id === order.id,
       "SERVICE_GROUP_NOT_IN_ORDER",
       "Selected service group does not belong to this customer order.",
       409,
     );
   }
 
+  const deferLinkingForFullBatch = Boolean(groupRow?.is_full_batch_inbound && !input.expected_item_ids?.length);
   const availableExpected = (
     await db.query<{ id: string; position: number; declared_fields: Record<string, unknown> | null }>(
       `SELECT e.id, e.position, e.declared_fields
@@ -1776,8 +1793,22 @@ export async function batchIdentifyPackageItems(
     )
   ).rows;
 
-  let chosenExpected: typeof availableExpected;
-  if (input.expected_item_ids?.length) {
+  let chosenExpected: typeof availableExpected = [];
+  if (deferLinkingForFullBatch && groupRow) {
+    const grpIdentified = await one<{ n: number }>(
+      db,
+      `SELECT count(*)::int AS n
+       FROM warehouse_items
+       WHERE service_group_id = $1 AND parent_item_id IS NULL AND identity_state = 'identified'`,
+      [groupRow.id],
+    );
+    guard(
+      grpIdentified.n + sortedItemIds.length <= groupRow.expected_inbound_qty,
+      "OVERAGE_EXCEEDS_DECLARED_QTY",
+      `Received batch (${grpIdentified.n + sortedItemIds.length}) exceeds declared expected inbound quantity (${groupRow.expected_inbound_qty}). Route extra items via uncommissioned_extra.`,
+      409,
+    );
+  } else if (input.expected_item_ids?.length) {
     guard(
       input.expected_item_ids.length === sortedItemIds.length,
       "VALIDATION_FAILED",
@@ -1850,7 +1881,7 @@ export async function batchIdentifyPackageItems(
       packageId,
       order.id,
       line.id,
-      input.service_group_id ?? null,
+      effectiveServiceGroupId,
       normalizedMode === "single_item" ? "single_item" : "same_scope_batch",
       sortedItemIds,
       sortedItemIds.length,
@@ -1864,12 +1895,14 @@ export async function batchIdentifyPackageItems(
 
   for (let i = 0; i < sortedItemIds.length; i++) {
     const itemId = sortedItemIds[i]!;
-    const exp = chosenExpected[i]!;
-    await db.query(
-      `INSERT INTO order_line_item_links (org_id, order_line_id, expected_item_id, item_id, linked_at)
-       VALUES ($1, $2, $3, $4, now())`,
-      [initial.org_id, line.id, exp.id, itemId],
-    );
+    if (!deferLinkingForFullBatch) {
+      const exp = chosenExpected[i]!;
+      await db.query(
+        `INSERT INTO order_line_item_links (org_id, order_line_id, expected_item_id, item_id, linked_at)
+         VALUES ($1, $2, $3, $4, now())`,
+        [initial.org_id, line.id, exp.id, itemId],
+      );
+    }
     await db.query(
       `UPDATE warehouse_items
        SET identity_state = 'identified',
@@ -1888,7 +1921,7 @@ export async function batchIdentifyPackageItems(
        WHERE id = $1`,
       [
         itemId,
-        input.service_group_id ?? null,
+        effectiveServiceGroupId,
         actor.id,
         batch.id,
         input.require_label_readback,

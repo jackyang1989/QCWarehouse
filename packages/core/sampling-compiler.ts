@@ -1,0 +1,2422 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import { type DB } from "../db";
+import { audit, code, event, guard, one, organization, role, uuid, type Actor } from "./common";
+import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
+import { businessDeadline, parseDateList } from "./orders";
+
+export const SAMPLING_METHODS = [
+  "full",
+  "per_sku",
+  "percentage",
+  "designated_samples",
+  "random_seeded",
+] as const;
+
+export const REPLACEMENT_REASONS = ["damaged", "lost", "uninspectable", "wrong_item"] as const;
+
+export const samplingContextQuerySchema = z.object({
+  order_id: z.string().uuid().optional(),
+  package_id: z.string().uuid().optional(),
+});
+
+export const samplingPreviewSchema = z.object({
+  order_id: z.string().uuid(),
+  order_line_id: z.string().uuid(),
+  service_group_id: z.string().uuid().optional(),
+  selection_method: z.enum(SAMPLING_METHODS).default("full"),
+  selection_seed: z.string().trim().min(1).max(120).optional(),
+  target_qty: z.number().int().positive().max(500).optional(),
+  percentage: z.number().min(1).max(100).optional(),
+  sku_allocations: z
+    .array(
+      z.object({
+        sku_key: z.string().trim().min(1).max(160),
+        qty: z.number().int().nonnegative().max(500),
+      }),
+    )
+    .optional(),
+  designated_item_ids: z.array(z.string().uuid()).min(1).max(500).optional(),
+  allow_partial_batch: z.boolean().default(false),
+  warehouse_id: z.string().uuid().optional(),
+});
+
+export const lockSamplingPlanSchema = samplingPreviewSchema.extend({
+  notes: z.string().trim().max(1000).optional(),
+});
+
+export const replaceSamplingItemSchema = z.object({
+  original_item_id: z.string().uuid(),
+  replacement_item_id: z.string().uuid(),
+  reason_code: z.enum(REPLACEMENT_REASONS),
+  reason_note: z.string().trim().min(4).max(1000),
+  same_approved_scope: z.boolean().default(true),
+  customer_approved_by: z.string().uuid().optional(),
+  supervisor_approved_by: z.string().uuid().optional(),
+  fee_delta_cents: z.number().int().default(0),
+});
+
+export const cancelSamplingPlanSchema = z.object({
+  reason: z.string().trim().min(4).max(1000),
+});
+
+export const compileSamplingBatchSchema = z.object({
+  warehouse_id: z.string().uuid().optional(),
+  enforce_calibration_gate: z.boolean().default(false),
+  enforce_skill_gate: z.boolean().default(false),
+  notes: z.string().trim().max(1000).optional(),
+});
+
+export const staffQueueQuerySchema = z.object({
+  warehouse_id: z.string().uuid().optional(),
+  service_type: z.enum(["inspection", "compare", "reference_match"]).optional(),
+  state: z.string().trim().max(40).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(100),
+});
+
+interface CandidateItemRow {
+  id: string;
+  code: string;
+  package_id: string;
+  package_code: string;
+  warehouse_id: string | null;
+  identity_state: string;
+  custody_state: string;
+  condition_state: string;
+  commission_state: string;
+  service_group_id: string | null;
+  label_readback_required: boolean;
+  label_readback_verified_at: string | null;
+  actual_attributes: Record<string, any>;
+  sampling_disposition: string;
+  linked_assignment_id: string | null;
+  linked_expected_item_id: string | null;
+  linked_declared_fields: Record<string, any> | null;
+  active_plan_role: string | null;
+  sku_key: string;
+}
+
+interface ModuleCoverageDef {
+  module_code: string;
+  coverage_qty: number;
+  overlap_mode: "allow_overlap" | "dedicated_sample";
+  unit_cents: number;
+  subtotal_cents: number;
+}
+
+function deriveSkuKey(
+  attrs: Record<string, any> | null | undefined,
+  declared: Record<string, any> | null | undefined,
+): string {
+  const candidates = [
+    attrs?.sku_key,
+    attrs?.sku_code,
+    declared?.sku_code,
+    declared?.sample_code,
+    attrs?.color && attrs?.size ? `${attrs.color}/${attrs.size}` : null,
+    declared?.color_declared && declared?.size_label ? `${declared.color_declared}/${declared.size_label}` : null,
+    attrs?.color,
+    attrs?.size,
+    declared?.color_declared,
+    declared?.size_label,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim().length > 0) return c.trim();
+  }
+  return "DEFAULT";
+}
+
+function itemMatchesSkuKey(it: CandidateItemRow, targetKey: string): boolean {
+  const normTarget = targetKey.trim().toUpperCase();
+  const values = [
+    it.sku_key,
+    it.actual_attributes?.sku_key,
+    it.actual_attributes?.sku_code,
+    it.actual_attributes?.color,
+    it.actual_attributes?.size,
+    it.linked_declared_fields?.sku_code,
+    it.linked_declared_fields?.sample_code,
+    it.linked_declared_fields?.color_declared,
+    it.linked_declared_fields?.size_label,
+    it.code,
+  ];
+  return values.some((v) => typeof v === "string" && v.trim().toUpperCase() === normTarget);
+}
+
+function deterministicSeedDigest(seed: string, itemId: string): string {
+  return createHash("sha256").update(`${seed}:${itemId}`).digest("hex");
+}
+
+async function resolveCalendarParams(db: DB) {
+  const rows = (
+    await db.query<{ key: string; value: string }>(
+      "SELECT key, value FROM app_config WHERE key IN ('calendar.holidays','business_holidays','calendar.extra_workdays')",
+    )
+  ).rows;
+  const holidays = new Set<string>();
+  const extraWorkdays = new Set<string>();
+  for (const row of rows) {
+    const parsed = parseDateList(row.value);
+    if (row.key === "calendar.extra_workdays") parsed.forEach((d) => extraWorkdays.add(d));
+    else parsed.forEach((d) => holidays.add(d));
+  }
+  return { holidays, extraWorkdays };
+}
+
+async function loadLineScopeContext(
+  db: DB,
+  actor: Actor,
+  input: { order_id: string; order_line_id: string; service_group_id?: string; warehouse_id?: string },
+) {
+  const order = await one<{
+    id: string;
+    org_id: string;
+    public_no: string;
+    state: string;
+    paid_at: string | null;
+    submission_snapshot: Record<string, any>;
+    sla_due_at: string | null;
+    samples_ready_at: string | null;
+  }>(
+    db,
+    `SELECT id, org_id, public_no, state, paid_at, submission_snapshot, sla_due_at, samples_ready_at
+     FROM orders WHERE id = $1`,
+    [input.order_id],
+  );
+  guard(order.paid_at, "ASSIGNMENT_UNAVAILABLE", "Order must be paid before locking a physical sampling plan.", 409);
+
+  const line = await one<{
+    id: string;
+    order_id: string;
+    org_id: string;
+    offer_id: string;
+    category_id: string;
+    template_version_id: string;
+    quantity: number;
+    options: Record<string, any>;
+    attributes: Record<string, any>;
+    category_code: string;
+    category_name_en: string;
+    service_code: "inspection" | "compare" | "reference_match";
+  }>(
+    db,
+    `SELECT l.*, c.slug AS category_code, COALESCE(c.labels->>'en', c.slug) AS category_name_en,
+            st.code AS service_code
+     FROM order_lines l
+     JOIN service_offers so ON so.id = l.offer_id
+     JOIN service_types st ON st.id = so.service_type_id
+     JOIN categories c ON c.id = l.category_id
+     WHERE l.id = $1 AND l.order_id = $2`,
+    [input.order_line_id, order.id],
+  );
+
+  const effectiveGroupId =
+    input.service_group_id ??
+    (typeof line.options?.service_group_id === "string" ? line.options.service_group_id : null);
+
+  let serviceGroup: Record<string, any> | null = null;
+  if (effectiveGroupId) {
+    serviceGroup = await one<Record<string, any>>(
+      db,
+      `SELECT * FROM commerce_service_groups WHERE id = $1 AND org_id = $2`,
+      [effectiveGroupId, order.org_id],
+    );
+    guard(
+      serviceGroup.converted_order_id === order.id,
+      "SERVICE_GROUP_NOT_IN_ORDER",
+      "Service group does not belong to this order.",
+      409,
+    );
+  }
+
+  let moduleCoverages: ModuleCoverageDef[] = [];
+  if (effectiveGroupId) {
+    const covRows = (
+      await db.query<Record<string, any>>(
+        `SELECT module_code, coverage_qty, overlap_mode, unit_cents, subtotal_cents
+         FROM commerce_group_module_coverages
+         WHERE service_group_id = $1 AND org_id = $2
+         ORDER BY created_at ASC, id ASC`,
+        [effectiveGroupId, order.org_id],
+      )
+    ).rows;
+    moduleCoverages = covRows.map((r) => ({
+      module_code: String(r.module_code),
+      coverage_qty: Number(r.coverage_qty),
+      overlap_mode: r.overlap_mode === "dedicated_sample" ? "dedicated_sample" : "allow_overlap",
+      unit_cents: Number(r.unit_cents ?? 0),
+      subtotal_cents: Number(r.subtotal_cents ?? 0),
+    }));
+  } else if (Array.isArray(line.options?.modules)) {
+    moduleCoverages = (line.options.modules as any[]).map((m) => ({
+      module_code: String(m.module_code ?? m),
+      coverage_qty: Number(m.coverage_qty ?? line.quantity),
+      overlap_mode: m.overlap_mode === "dedicated_sample" ? "dedicated_sample" : "allow_overlap",
+      unit_cents: Number(m.unit_cents ?? 0),
+      subtotal_cents: Number(m.subtotal_cents ?? 0),
+    }));
+  }
+
+  const rawItems = (
+    await db.query<Omit<CandidateItemRow, "sku_key">>(
+      `SELECT w.id, w.code, w.package_id, p.code AS package_code,
+              COALESCE(p.warehouse_id, sl.warehouse_id) AS warehouse_id,
+              w.identity_state, w.custody_state, w.condition_state, w.commission_state,
+              w.service_group_id, COALESCE(w.label_readback_required, false) AS label_readback_required,
+              w.label_readback_verified_at, COALESCE(w.actual_attributes, '{}'::jsonb) AS actual_attributes,
+              w.sampling_disposition,
+              olil.id AS linked_assignment_id,
+              olil.expected_item_id AS linked_expected_item_id,
+              ei.declared_fields AS linked_declared_fields,
+              (
+                SELECT spi.selection_role
+                FROM sampling_plan_items spi
+                JOIN sampling_plan_versions spv ON spv.id = spi.plan_version_id
+                WHERE spi.warehouse_item_id = w.id
+                  AND spv.status IN ('locked', 'compiled')
+                  AND spv.order_line_id = $2
+                ORDER BY spv.plan_version DESC
+                LIMIT 1
+              ) AS active_plan_role
+       FROM warehouse_items w
+       JOIN packages p ON p.id = w.package_id
+       LEFT JOIN storage_locations sl ON sl.id = w.location_id
+       LEFT JOIN order_line_item_links olil ON olil.item_id = w.id AND olil.unlinked_at IS NULL AND olil.order_line_id = $2
+       LEFT JOIN expected_items ei ON ei.id = olil.expected_item_id
+       LEFT JOIN advice_orders ao ON ao.advice_id = p.advice_id AND ao.order_id = $1
+       WHERE w.parent_item_id IS NULL
+         AND (
+           olil.id IS NOT NULL
+           OR ($3::uuid IS NOT NULL AND w.service_group_id = $3 AND w.org_id = $4)
+           OR (
+             ao.order_id IS NOT NULL
+             AND w.org_id = $4
+             AND w.service_group_id IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM order_line_item_links any_link
+               WHERE any_link.item_id = w.id AND any_link.unlinked_at IS NULL
+             )
+           )
+         )
+         AND w.custody_state IN ('received', 'stored')
+       ORDER BY w.code ASC`,
+      [order.id, line.id, effectiveGroupId, order.org_id],
+    )
+  ).rows;
+
+  const allItems: CandidateItemRow[] = rawItems.map((r) => ({
+    ...r,
+    sku_key: deriveSkuKey(r.actual_attributes, r.linked_declared_fields),
+  }));
+
+  const whQueryRows = (
+    await db.query<{ warehouse_id: string }>(
+      `SELECT DISTINCT wid AS warehouse_id
+       FROM (
+         SELECT p.warehouse_id AS wid
+         FROM advice_orders ao
+         JOIN packages p ON p.advice_id = ao.advice_id
+         WHERE ao.order_id = $1 AND p.warehouse_id IS NOT NULL
+         UNION
+         SELECT COALESCE(p.warehouse_id, sl.warehouse_id) AS wid
+         FROM order_line_item_links olil
+         JOIN warehouse_items wi ON wi.id = olil.item_id
+         JOIN packages p ON p.id = wi.package_id
+         LEFT JOIN storage_locations sl ON sl.id = wi.location_id
+         WHERE olil.order_line_id = $2 AND olil.unlinked_at IS NULL
+         UNION
+         SELECT COALESCE(p.warehouse_id, sl.warehouse_id) AS wid
+         FROM warehouse_items wi
+         JOIN packages p ON p.id = wi.package_id
+         LEFT JOIN storage_locations sl ON sl.id = wi.location_id
+         WHERE $3::uuid IS NOT NULL AND wi.service_group_id = $3
+         UNION
+         SELECT warehouse_id AS wid
+         FROM sampling_plan_versions
+         WHERE order_line_id = $2 AND warehouse_id IS NOT NULL
+       ) w
+       WHERE wid IS NOT NULL`,
+      [order.id, line.id, effectiveGroupId],
+    )
+  ).rows;
+  const warehouseIds = new Set<string>();
+  if (input.warehouse_id) warehouseIds.add(input.warehouse_id);
+  for (const r of whQueryRows) warehouseIds.add(r.warehouse_id);
+  for (const it of allItems) {
+    if (it.warehouse_id) warehouseIds.add(it.warehouse_id);
+  }
+  for (const wid of warehouseIds) {
+    await assertWarehouseAccess(db, actor, wid);
+  }
+  const effectiveWarehouseId =
+    input.warehouse_id ??
+    allItems.find((it) => it.warehouse_id)?.warehouse_id ??
+    whQueryRows[0]?.warehouse_id ??
+    null;
+
+  const eligibleCandidates = allItems.filter(
+    (it) =>
+      it.identity_state === "identified" &&
+      (!it.label_readback_required || Boolean(it.label_readback_verified_at)) &&
+      it.sampling_disposition !== "selected_for_inspection" &&
+      it.sampling_disposition !== "replaced_out" &&
+      !["selected_for_inspection", "replacement_in", "replaced_out"].includes(it.active_plan_role ?? ""),
+  );
+
+  const unidentifiedPending = allItems.filter(
+    (it) => it.identity_state === "pending" && it.commission_state !== "extra_overage",
+  );
+  const unverifiedReadback = allItems.filter(
+    (it) =>
+      it.identity_state === "identified" &&
+      it.label_readback_required &&
+      !it.label_readback_verified_at,
+  );
+
+  const purchasedBaseQty = serviceGroup
+    ? Number(serviceGroup.purchased_base_inspection_qty)
+    : Number(line.quantity);
+  const expectedInboundQty = serviceGroup
+    ? Number(serviceGroup.expected_inbound_qty)
+    : Number(line.quantity);
+
+  return {
+    order,
+    line,
+    serviceGroup,
+    effectiveGroupId,
+    moduleCoverages,
+    allItems,
+    eligibleCandidates,
+    unidentifiedPending,
+    unverifiedReadback,
+    purchasedBaseQty,
+    expectedInboundQty,
+    effectiveWarehouseId,
+  };
+}
+
+function buildSelectionAndModules(params: {
+  method: (typeof SAMPLING_METHODS)[number];
+  seed?: string;
+  targetQty?: number;
+  percentage?: number;
+  skuAllocations?: { sku_key: string; qty: number }[];
+  designatedItemIds?: string[];
+  eligibleCandidates: CandidateItemRow[];
+  remainingQuota: number;
+  purchasedBaseQty: number;
+  moduleCoverages: ModuleCoverageDef[];
+  serviceType: "inspection" | "compare" | "reference_match";
+  allowPartialBatch: boolean;
+}) {
+  const {
+    method,
+    seed,
+    targetQty,
+    percentage,
+    skuAllocations,
+    designatedItemIds,
+    eligibleCandidates,
+    remainingQuota,
+    purchasedBaseQty,
+    moduleCoverages,
+    serviceType,
+    allowPartialBatch,
+  } = params;
+
+  guard(
+    remainingQuota > 0,
+    "SAMPLING_EXCEEDS_PURCHASED_SCOPE",
+    `Purchased inspection quota (${purchasedBaseQty}) has already been fully allocated.`,
+    422,
+  );
+
+  if (serviceType === "compare") {
+    guard(
+      !allowPartialBatch && remainingQuota === purchasedBaseQty && eligibleCandidates.length >= purchasedBaseQty,
+      "COMPARE_GROUP_INCOMPLETE",
+      `Compare group requires all ${purchasedBaseQty} members identified before locking (no partial batch allowed).`,
+      409,
+    );
+  }
+
+  let selectedItems: CandidateItemRow[] = [];
+
+  if (method === "designated_samples") {
+    const ids = designatedItemIds ?? [];
+    guard(ids.length > 0, "VALIDATION_FAILED", "Provide designated_item_ids for designated_samples method.", 422);
+    const uniqueIds = [...new Set(ids)];
+    guard(uniqueIds.length === ids.length, "VALIDATION_FAILED", "Duplicate item_id in designated_item_ids.", 422);
+    guard(
+      uniqueIds.length <= remainingQuota,
+      "SAMPLING_EXCEEDS_PURCHASED_SCOPE",
+      `Selected ${uniqueIds.length} designated sample(s), exceeding remaining paid scope (${remainingQuota}).`,
+      422,
+    );
+    const map = new Map(eligibleCandidates.map((c) => [c.id, c]));
+    selectedItems = uniqueIds.map((id) => {
+      const hit = map.get(id);
+      guard(
+        hit,
+        "CANDIDATE_NOT_IDENTIFIED",
+        `Designated item ${id} is not identified, readback-verified, and available for sampling.`,
+        409,
+      );
+      return hit;
+    });
+  } else if (method === "per_sku") {
+    const allocs = skuAllocations ?? [];
+    guard(allocs.length > 0, "VALIDATION_FAILED", "Provide sku_allocations for per_sku sampling.", 422);
+    const requestedTotal = allocs.reduce((s, a) => s + a.qty, 0);
+    guard(requestedTotal > 0, "VALIDATION_FAILED", "At least 1 unit must be allocated in sku_allocations.", 422);
+    guard(
+      requestedTotal <= remainingQuota,
+      "SAMPLING_EXCEEDS_PURCHASED_SCOPE",
+      `SKU allocations total ${requestedTotal}, exceeding remaining paid quota (${remainingQuota}).`,
+      422,
+    );
+    const used = new Set<string>();
+    for (const alloc of allocs) {
+      if (alloc.qty === 0) continue;
+      const matching = eligibleCandidates.filter((c) => !used.has(c.id) && itemMatchesSkuKey(c, alloc.sku_key));
+      guard(
+        matching.length >= alloc.qty,
+        "SAMPLING_TARGET_MISSING",
+        `Requested ${alloc.qty} identified unit(s) for SKU/variant '${alloc.sku_key}', but only ${matching.length} ready unit(s) exist. Do not substitute silently.`,
+        409,
+      );
+      for (const pick of matching.slice(0, alloc.qty)) {
+        used.add(pick.id);
+        selectedItems.push(pick);
+      }
+    }
+  } else if (method === "random_seeded") {
+    const effectiveSeed = (seed ?? "").trim();
+    guard(effectiveSeed.length > 0, "VALIDATION_FAILED", "selection_seed is required for random_seeded sampling.", 422);
+    const desired = targetQty ?? remainingQuota;
+    guard(
+      desired <= remainingQuota,
+      "SAMPLING_EXCEEDS_PURCHASED_SCOPE",
+      `Requested random sample count (${desired}) exceeds remaining paid quota (${remainingQuota}).`,
+      422,
+    );
+    guard(
+      eligibleCandidates.length >= desired,
+      "SAMPLING_CANDIDATES_INSUFFICIENT",
+      `Random sampling requires ${desired} identified candidates, but only ${eligibleCandidates.length} are ready.`,
+      409,
+    );
+    const sortedCanonical = [...eligibleCandidates].sort((a, b) => a.id.localeCompare(b.id));
+    const ranked = sortedCanonical
+      .map((item) => ({ item, digest: deterministicSeedDigest(effectiveSeed, item.id) }))
+      .sort((a, b) => a.digest.localeCompare(b.digest));
+    selectedItems = ranked.slice(0, desired).map((r) => r.item);
+  } else if (method === "percentage") {
+    const pct = percentage ?? 100;
+    const computed = Math.max(1, Math.ceil((eligibleCandidates.length * pct) / 100));
+    const desired = targetQty ?? Math.min(computed, remainingQuota);
+    guard(
+      desired <= remainingQuota,
+      "SAMPLING_EXCEEDS_PURCHASED_SCOPE",
+      `Percentage sample target (${desired}) exceeds remaining paid quota (${remainingQuota}).`,
+      422,
+    );
+    guard(
+      eligibleCandidates.length >= desired,
+      "SAMPLING_CANDIDATES_INSUFFICIENT",
+      `Percentage sampling requires ${desired} identified candidates, but only ${eligibleCandidates.length} are ready.`,
+      409,
+    );
+    selectedItems = eligibleCandidates.slice(0, desired);
+  } else {
+    // 'full' method
+    const desired = targetQty ?? Math.min(remainingQuota, eligibleCandidates.length);
+    guard(
+      desired <= remainingQuota,
+      "SAMPLING_EXCEEDS_PURCHASED_SCOPE",
+      `Requested count (${desired}) exceeds remaining paid quota (${remainingQuota}).`,
+      422,
+    );
+    guard(
+      eligibleCandidates.length >= desired,
+      "SAMPLING_CANDIDATES_INSUFFICIENT",
+      `Full selection requires ${desired} identified candidates, but only ${eligibleCandidates.length} are ready.`,
+      409,
+    );
+    if (!allowPartialBatch && serviceType === "compare") {
+      guard(
+        desired === remainingQuota && eligibleCandidates.length >= remainingQuota,
+        "COMPARE_GROUP_INCOMPLETE",
+        `Compare group requires all ${remainingQuota} members identified before locking.`,
+        409,
+      );
+    }
+    selectedItems = eligibleCandidates.slice(0, desired);
+  }
+
+  guard(
+    selectedItems.length > 0,
+    "SAMPLING_CANDIDATES_INSUFFICIENT",
+    "No eligible identified physical units are available to lock into this sampling plan.",
+    409,
+  );
+  if (serviceType === "compare") {
+    guard(
+      !allowPartialBatch && selectedItems.length === purchasedBaseQty,
+      "COMPARE_GROUP_INCOMPLETE",
+      `Compare group requires all ${purchasedBaseQty} members identified before locking (no partial batch allowed).`,
+      409,
+    );
+  }
+
+  // Allocate modules honoring overlap_mode ('allow_overlap' vs 'dedicated_sample')
+  const moduleAssignments = new Map<string, string[]>();
+  for (const it of selectedItems) {
+    moduleAssignments.set(it.id, ["base_inspection"]);
+  }
+  const dedicatedUsedIds = new Set<string>();
+  const secondaryCoverage = [...moduleCoverages]
+    .filter((m) => m.module_code !== "base_inspection")
+    .sort((a, b) => {
+      const aDed = a.overlap_mode === "dedicated_sample" ? 0 : 1;
+      const bDed = b.overlap_mode === "dedicated_sample" ? 0 : 1;
+      if (aDed !== bDed) return aDed - bDed;
+      return a.module_code.localeCompare(b.module_code);
+    });
+
+  for (const cov of secondaryCoverage) {
+    const desiredModQty = Math.min(cov.coverage_qty, selectedItems.length);
+    guard(
+      cov.coverage_qty <= purchasedBaseQty,
+      "SAMPLING_EXCEEDS_PURCHASED_SCOPE",
+      `Module '${cov.module_code}' coverage (${cov.coverage_qty}) cannot exceed purchased base quantity (${purchasedBaseQty}).`,
+      422,
+    );
+    if (cov.overlap_mode === "allow_overlap") {
+      // Allow overlap with base_inspection and other allow_overlap modules while preserving
+      // dedicated_sample slots whenever sufficient non-dedicated units exist.
+      const nonDedicatedPool = selectedItems.filter((it) => !dedicatedUsedIds.has(it.id));
+      const fallbackPool = selectedItems.filter((it) => dedicatedUsedIds.has(it.id));
+      for (const it of [...nonDedicatedPool, ...fallbackPool].slice(0, desiredModQty)) {
+        moduleAssignments.get(it.id)!.push(cov.module_code);
+      }
+    } else {
+      // dedicated_sample: pick items not already carrying ANY secondary module if possible,
+      // and strictly never sharing with another dedicated_sample module.
+      const cleanPool = selectedItems.filter(
+        (it) => !dedicatedUsedIds.has(it.id) && moduleAssignments.get(it.id)!.length === 1,
+      );
+      const fallbackNonDedicated = selectedItems.filter(
+        (it) => !dedicatedUsedIds.has(it.id) && moduleAssignments.get(it.id)!.length > 1,
+      );
+      const pool = [...cleanPool, ...fallbackNonDedicated];
+      guard(
+        pool.length >= desiredModQty,
+        "SAMPLING_CANDIDATES_INSUFFICIENT",
+        `Dedicated-sample module '${cov.module_code}' requires ${desiredModQty} disjoint unit(s), but only ${pool.length} disjoint unit(s) remain among selected samples.`,
+        409,
+      );
+      for (const it of pool.slice(0, desiredModQty)) {
+        dedicatedUsedIds.add(it.id);
+        moduleAssignments.get(it.id)!.push(cov.module_code);
+      }
+    }
+  }
+
+  const selectedIdSet = new Set(selectedItems.map((s) => s.id));
+  const unselectedItems = eligibleCandidates.filter((c) => !selectedIdSet.has(c.id));
+
+  return {
+    selectedItems,
+    unselectedItems,
+    moduleAssignments,
+  };
+}
+
+async function resolveRemainingModuleCoverages(
+  db: DB,
+  orderLineId: string,
+  moduleCoverages: ModuleCoverageDef[],
+  purchasedBaseQty: number,
+): Promise<ModuleCoverageDef[]> {
+  const usedRows = (
+    await db.query<{ mod: string; cnt: number }>(
+      `SELECT unnest(spi.assigned_modules) AS mod, count(*)::int AS cnt
+       FROM sampling_plan_items spi
+       JOIN sampling_plan_versions spv ON spv.id = spi.plan_version_id
+       WHERE spv.order_line_id = $1
+         AND spv.status IN ('locked', 'compiled')
+         AND spi.selection_role IN ('selected_for_inspection', 'replacement_in')
+       GROUP BY 1`,
+      [orderLineId],
+    )
+  ).rows;
+  const usedMap = new Map(usedRows.map((r) => [r.mod, Number(r.cnt)]));
+  const out: ModuleCoverageDef[] = [];
+  for (const cov of moduleCoverages) {
+    if (cov.module_code === "base_inspection") {
+      out.push(cov);
+      continue;
+    }
+    guard(
+      cov.coverage_qty <= purchasedBaseQty,
+      "SAMPLING_EXCEEDS_PURCHASED_SCOPE",
+      `Module '${cov.module_code}' coverage (${cov.coverage_qty}) cannot exceed purchased base quantity (${purchasedBaseQty}).`,
+      422,
+    );
+    const remaining = Math.max(0, cov.coverage_qty - (usedMap.get(cov.module_code) ?? 0));
+    if (remaining > 0) {
+      out.push({ ...cov, coverage_qty: remaining });
+    }
+  }
+  return out;
+}
+
+export async function getSamplingContext(db: DB, actor: Actor, rawQuery: unknown) {
+  role(actor, "receiver", "warehouse_admin", "inspector", "reviewer", "support", "super_admin");
+  const query = samplingContextQuerySchema.parse(rawQuery);
+  const scoped = await resolveScopedWarehouses(db, actor);
+
+  let targetOrderIds: string[] = [];
+  if (query.order_id) {
+    targetOrderIds = [query.order_id];
+  } else if (query.package_id) {
+    const pkg = await one<{ id: string; org_id: string | null; warehouse_id: string | null }>(
+      db,
+      "SELECT id, org_id, warehouse_id FROM packages WHERE id = $1",
+      [query.package_id],
+    );
+    await assertWarehouseAccess(db, actor, pkg.warehouse_id);
+    targetOrderIds = (
+      await db.query<{ order_id: string }>(
+        `SELECT DISTINCT o.id AS order_id
+         FROM advice_orders ao
+         JOIN packages p ON p.advice_id = ao.advice_id
+         JOIN orders o ON o.id = ao.order_id
+         WHERE p.id = $1 AND o.paid_at IS NOT NULL
+         UNION
+         SELECT DISTINCT ol.order_id
+         FROM warehouse_items wi
+         JOIN order_line_item_links olil ON olil.item_id = wi.id AND olil.unlinked_at IS NULL
+         JOIN order_lines ol ON ol.id = olil.order_line_id
+         WHERE wi.package_id = $1`,
+        [query.package_id],
+      )
+    ).rows.map((r) => r.order_id);
+  } else {
+    targetOrderIds = (
+      await db.query<{ id: string }>(
+        `SELECT DISTINCT o.id
+         FROM orders o
+         WHERE o.paid_at IS NOT NULL
+           AND o.state IN ('awaiting_samples', 'queued', 'inspecting')
+           AND (
+             $1::uuid[] IS NULL
+             OR NOT EXISTS (
+               SELECT 1 FROM advice_orders ao
+               JOIN packages p ON p.advice_id = ao.advice_id
+               WHERE ao.order_id = o.id AND p.warehouse_id IS NOT NULL AND NOT (p.warehouse_id = ANY($1::uuid[]))
+             )
+           )
+         ORDER BY o.id DESC
+         LIMIT 25`,
+        [scoped],
+      )
+    ).rows.map((r) => r.id);
+  }
+
+  const lineEntries: Record<string, any>[] = [];
+  for (const oid of targetOrderIds) {
+    const lines = (
+      await db.query<{ id: string }>(
+        "SELECT id FROM order_lines WHERE order_id = $1 ORDER BY id ASC",
+        [oid],
+      )
+    ).rows;
+    for (const ln of lines) {
+      try {
+        const ctx = await loadLineScopeContext(db, actor, { order_id: oid, order_line_id: ln.id });
+        const plans = (
+          await db.query<Record<string, any>>(
+            `SELECT spv.*,
+                    ctb.id AS compiled_batch_id, ctb.batch_code, ctb.status AS batch_status,
+                    ctb.batch_sla_due_at, ctb.calibration_ready, ctb.skill_ready, ctb.is_partial_batch
+             FROM sampling_plan_versions spv
+             LEFT JOIN compiled_task_batches ctb ON ctb.plan_version_id = spv.id
+             WHERE spv.order_line_id = $1
+             ORDER BY spv.plan_version DESC`,
+            [ln.id],
+          )
+        ).rows;
+        const skuSummaryMap = new Map<string, { sku_key: string; identified_ready: number; selected: number; uninspected: number }>();
+        for (const it of ctx.allItems.filter((x) => x.identity_state === "identified")) {
+          const entry = skuSummaryMap.get(it.sku_key) ?? {
+            sku_key: it.sku_key,
+            identified_ready: 0,
+            selected: 0,
+            uninspected: 0,
+          };
+          if (it.sampling_disposition === "selected_for_inspection") entry.selected += 1;
+          else if (it.sampling_disposition === "uninspected_custody_only") entry.uninspected += 1;
+          if (
+            (!it.label_readback_required || Boolean(it.label_readback_verified_at)) &&
+            it.sampling_disposition !== "selected_for_inspection" &&
+            it.sampling_disposition !== "replaced_out"
+          ) {
+            entry.identified_ready += 1;
+          }
+          skuSummaryMap.set(it.sku_key, entry);
+        }
+
+        lineEntries.push({
+          order_id: ctx.order.id,
+          order_public_no: ctx.order.public_no,
+          order_state: ctx.order.state,
+          order_line_id: ctx.line.id,
+          service_type: ctx.line.service_code,
+          category_code: ctx.line.category_code,
+          category_name_en: ctx.line.category_name_en,
+          service_group_id: ctx.effectiveGroupId,
+          group_label: ctx.serviceGroup?.group_label ?? ctx.line.category_name_en,
+          warehouse_id: ctx.effectiveWarehouseId,
+          expected_inbound_qty: ctx.expectedInboundQty,
+          arrived_physical_qty: ctx.allItems.length,
+          identified_ready_qty: ctx.eligibleCandidates.length,
+          unidentified_pending_qty: ctx.unidentifiedPending.length,
+          unverified_readback_qty: ctx.unverifiedReadback.length,
+          purchased_base_inspection_qty: ctx.purchasedBaseQty,
+          is_full_batch_inbound: Boolean(ctx.serviceGroup?.is_full_batch_inbound),
+          sampling_strategy: ctx.serviceGroup?.sampling_strategy ?? "full",
+          module_coverages: ctx.moduleCoverages,
+          sku_breakdown: [...skuSummaryMap.values()],
+          eligible_candidates: ctx.eligibleCandidates.map((c) => ({
+            id: c.id,
+            code: c.code,
+            package_code: c.package_code,
+            sku_key: c.sku_key,
+            sampling_disposition: c.sampling_disposition,
+            actual_attributes: c.actual_attributes,
+          })),
+          plans,
+        });
+      } catch (err: any) {
+        // Ignore cross-warehouse orders when listing unscoped global workbench context
+        if (!query.order_id && err?.status === 403) continue;
+        throw err;
+      }
+    }
+  }
+
+  return { lines: lineEntries };
+}
+
+export async function previewSamplingPlan(db: DB, actor: Actor, rawInput: unknown) {
+  role(actor, "receiver", "warehouse_admin", "inspector", "reviewer", "super_admin");
+  const input = samplingPreviewSchema.parse(rawInput);
+  const ctx = await loadLineScopeContext(db, actor, {
+    order_id: input.order_id,
+    order_line_id: input.order_line_id,
+    service_group_id: input.service_group_id,
+    warehouse_id: input.warehouse_id,
+  });
+
+  const activeSelectedSum = (
+    await db.query<{ allocated: number }>(
+      `SELECT COALESCE(SUM(selected_qty), 0)::int AS allocated
+       FROM sampling_plan_versions
+       WHERE order_line_id = $1 AND status IN ('locked', 'compiled')`,
+      [ctx.line.id],
+    )
+  ).rows[0]!.allocated;
+
+  const remainingQuota = ctx.purchasedBaseQty - activeSelectedSum;
+  const remainingModules = await resolveRemainingModuleCoverages(
+    db,
+    ctx.line.id,
+    ctx.moduleCoverages,
+    ctx.purchasedBaseQty,
+  );
+  const computed = buildSelectionAndModules({
+    method: input.selection_method,
+    seed: input.selection_seed,
+    targetQty: input.target_qty,
+    percentage: input.percentage,
+    skuAllocations: input.sku_allocations,
+    designatedItemIds: input.designated_item_ids,
+    eligibleCandidates: ctx.eligibleCandidates,
+    remainingQuota,
+    purchasedBaseQty: ctx.purchasedBaseQty,
+    moduleCoverages: remainingModules,
+    serviceType: ctx.line.service_code,
+    allowPartialBatch: input.allow_partial_batch,
+  });
+
+  return {
+    preview: true,
+    order_id: ctx.order.id,
+    order_line_id: ctx.line.id,
+    service_group_id: ctx.effectiveGroupId,
+    service_type: ctx.line.service_code,
+    selection_method: input.selection_method,
+    expected_inbound_qty: ctx.expectedInboundQty,
+    arrived_physical_qty: ctx.allItems.length,
+    identified_ready_qty: ctx.eligibleCandidates.length,
+    unidentified_pending_qty: ctx.unidentifiedPending.length,
+    unverified_readback_qty: ctx.unverifiedReadback.length,
+    purchased_base_qty: ctx.purchasedBaseQty,
+    remaining_quota: remainingQuota,
+    selected_qty: computed.selectedItems.length,
+    uninspected_qty: computed.unselectedItems.length,
+    selected_items: computed.selectedItems.map((s) => ({
+      id: s.id,
+      code: s.code,
+      sku_key: s.sku_key,
+      assigned_modules: computed.moduleAssignments.get(s.id) ?? ["base_inspection"],
+    })),
+    uninspected_items: computed.unselectedItems.map((u) => ({
+      id: u.id,
+      code: u.code,
+      sku_key: u.sku_key,
+    })),
+  };
+}
+
+export async function lockSamplingPlan(db: DB, actor: Actor, rawInput: unknown) {
+  role(actor, "receiver", "warehouse_admin", "super_admin");
+  const input = lockSamplingPlanSchema.parse(rawInput);
+  const ctx = await loadLineScopeContext(db, actor, {
+    order_id: input.order_id,
+    order_line_id: input.order_line_id,
+    service_group_id: input.service_group_id,
+    warehouse_id: input.warehouse_id,
+  });
+
+  const existingPlans = (
+    await db.query<{
+      id: string;
+      plan_version: number;
+      batch_no: number;
+      selection_method: string;
+      selection_seed: string | null;
+      candidate_item_ids: string[];
+      selected_qty: number;
+      status: string;
+    }>(
+      `SELECT id, plan_version, batch_no, selection_method, selection_seed,
+              candidate_item_ids, selected_qty, status
+       FROM sampling_plan_versions
+       WHERE order_line_id = $1
+       ORDER BY plan_version DESC
+       FOR UPDATE`,
+      [ctx.line.id],
+    )
+  ).rows;
+
+  const activePlans = existingPlans.filter((p) => p.status === "locked" || p.status === "compiled");
+  const allocatedQty = activePlans.reduce((s, p) => s + Number(p.selected_qty), 0);
+  const remainingQuota = ctx.purchasedBaseQty - allocatedQty;
+
+  if (activePlans.length > 0) {
+    const previouslyCovered = new Set(activePlans.flatMap((p) => p.candidate_item_ids ?? []));
+    const hasNewCandidates = ctx.eligibleCandidates.some((c) => !previouslyCovered.has(c.id));
+    const hasUncompiledDraft = activePlans.some((p) => p.status === "locked");
+    const usesRandomSeeded =
+      input.selection_method === "random_seeded" ||
+      activePlans.some((p) => p.selection_method === "random_seeded");
+    const candidateRequirement = usesRandomSeeded
+      ? hasNewCandidates
+      : ctx.eligibleCandidates.length > 0;
+    guard(
+      Boolean(input.allow_partial_batch) &&
+        !hasUncompiledDraft &&
+        remainingQuota > 0 &&
+        candidateRequirement,
+      "SAMPLING_PLAN_ALREADY_LOCKED",
+      "An active sampling plan is already locked for this scope. Cancel or compile it before changing candidates; silent re-rolling is forbidden.",
+      409,
+    );
+  }
+
+  // Prevent silent random_seeded re-rolling over the exact same candidate pool even after cancellation
+  if (input.selection_method === "random_seeded" && existingPlans.length > 0) {
+    const currentPoolKey = ctx.eligibleCandidates
+      .map((c) => c.id)
+      .sort()
+      .join(",");
+    const prevSamePoolRandom = existingPlans.find(
+      (p) =>
+        p.selection_method === "random_seeded" &&
+        [...(p.candidate_item_ids ?? [])].sort().join(",") === currentPoolKey &&
+        p.selection_seed !== (input.selection_seed ?? null),
+    );
+    guard(
+      !prevSamePoolRandom,
+      "SAMPLING_PLAN_ALREADY_LOCKED",
+      "Cannot re-roll random sampling seed over the same locked candidate pool.",
+      409,
+    );
+  }
+
+  const remainingModules = await resolveRemainingModuleCoverages(
+    db,
+    ctx.line.id,
+    ctx.moduleCoverages,
+    ctx.purchasedBaseQty,
+  );
+  const computed = buildSelectionAndModules({
+    method: input.selection_method,
+    seed: input.selection_seed,
+    targetQty: input.target_qty,
+    percentage: input.percentage,
+    skuAllocations: input.sku_allocations,
+    designatedItemIds: input.designated_item_ids,
+    eligibleCandidates: ctx.eligibleCandidates,
+    remainingQuota,
+    purchasedBaseQty: ctx.purchasedBaseQty,
+    moduleCoverages: remainingModules,
+    serviceType: ctx.line.service_code,
+    allowPartialBatch: input.allow_partial_batch,
+  });
+
+  const nextPlanVersion = (existingPlans[0]?.plan_version ?? 0) + 1;
+  const nextBatchNo = (activePlans[0]?.batch_no ?? 0) + 1;
+  const candidateIdsSorted = ctx.eligibleCandidates.map((c) => c.id).sort();
+
+  const plan = await one<Record<string, any>>(
+    db,
+    `INSERT INTO sampling_plan_versions (
+       org_id, warehouse_id, order_id, order_line_id, service_group_id,
+       plan_version, batch_no, selection_method, selection_seed,
+       expected_inbound_qty, arrived_physical_qty, identified_ready_qty,
+       purchased_base_qty, selected_qty, uninspected_qty,
+       candidate_item_ids, module_coverages_snapshot, uninspected_custody_policy,
+       status, notes, created_by
+     ) VALUES (
+       $1, $2, $3, $4, $5, $6, $7, $8, $9,
+       $10, $11, $12, $13, $14, $15,
+       $16::uuid[], $17::jsonb, $18::jsonb,
+       'locked', $19, $20
+     )
+     RETURNING *`,
+    [
+      ctx.order.org_id,
+      ctx.effectiveWarehouseId,
+      ctx.order.id,
+      ctx.line.id,
+      ctx.effectiveGroupId,
+      nextPlanVersion,
+      nextBatchNo,
+      input.selection_method,
+      input.selection_seed ?? null,
+      ctx.expectedInboundQty,
+      ctx.allItems.length,
+      ctx.eligibleCandidates.length,
+      ctx.purchasedBaseQty,
+      computed.selectedItems.length,
+      computed.unselectedItems.length,
+      candidateIdsSorted,
+      JSON.stringify(ctx.moduleCoverages),
+      JSON.stringify(ctx.serviceGroup?.uninspected_custody_policy ?? {}),
+      input.notes ?? null,
+      actor.id,
+    ],
+  );
+
+  for (let idx = 0; idx < computed.selectedItems.length; idx++) {
+    const sel = computed.selectedItems[idx]!;
+    const mods = computed.moduleAssignments.get(sel.id) ?? ["base_inspection"];
+    await db.query(
+      `INSERT INTO sampling_plan_items (
+         plan_version_id, org_id, warehouse_item_id, order_line_id, expected_item_id, assignment_id,
+         selection_role, assigned_modules, sku_key, selection_rank, selection_reason
+       ) VALUES ($1, $2, $3, $4, $5, $6, 'selected_for_inspection', $7::text[], $8, $9, $10)`,
+      [
+        plan.id,
+        ctx.order.org_id,
+        sel.id,
+        ctx.line.id,
+        sel.linked_expected_item_id ?? null,
+        sel.linked_assignment_id ?? null,
+        mods,
+        sel.sku_key,
+        idx + 1,
+        `Locked by ${input.selection_method}${input.selection_seed ? ` (seed:${input.selection_seed})` : ""}`,
+      ],
+    );
+    await db.query(
+      `UPDATE warehouse_items
+       SET sampling_disposition = 'selected_for_inspection',
+           sampling_plan_version_id = $2,
+           revision = revision + 1
+       WHERE id = $1`,
+      [sel.id, plan.id],
+    );
+  }
+
+  for (const un of computed.unselectedItems) {
+    await db.query(
+      `INSERT INTO sampling_plan_items (
+         plan_version_id, org_id, warehouse_item_id, order_line_id, expected_item_id, assignment_id,
+         selection_role, assigned_modules, sku_key, selection_reason
+       ) VALUES ($1, $2, $3, $4, NULL, NULL, 'uninspected_custody_only', ARRAY[]::text[], $5, $6)`,
+      [
+        plan.id,
+        ctx.order.org_id,
+        un.id,
+        ctx.line.id,
+        un.sku_key,
+        "Unselected physical unit held for custody/disposition only (no inspection task generated)",
+      ],
+    );
+    await db.query(
+      `UPDATE warehouse_items
+       SET sampling_disposition = 'uninspected_custody_only',
+           sampling_plan_version_id = $2,
+           revision = revision + 1
+       WHERE id = $1`,
+      [un.id, plan.id],
+    );
+  }
+
+  await audit(db, actor, "lock_sampling_plan", "sampling_plan_versions", plan.id, {
+    order_id: ctx.order.id,
+    order_line_id: ctx.line.id,
+    selection_method: input.selection_method,
+    selected_qty: computed.selectedItems.length,
+    uninspected_qty: computed.unselectedItems.length,
+  });
+
+  return getSamplingPlanDetail(db, actor, plan.id);
+}
+
+export async function getSamplingPlanDetail(db: DB, actor: Actor, planId: string) {
+  role(actor, "receiver", "warehouse_admin", "inspector", "reviewer", "support", "super_admin");
+  const plan = await one<Record<string, any>>(
+    db,
+    `SELECT spv.*, o.public_no AS order_public_no, o.state AS order_state,
+            st.code AS service_type, c.slug AS category_code, COALESCE(c.labels->>'en', c.slug) AS category_name_en
+     FROM sampling_plan_versions spv
+     JOIN orders o ON o.id = spv.order_id
+     JOIN order_lines ol ON ol.id = spv.order_line_id
+     JOIN service_offers so ON so.id = ol.offer_id
+     JOIN service_types st ON st.id = so.service_type_id
+     JOIN categories c ON c.id = ol.category_id
+     WHERE spv.id = $1`,
+    [planId],
+  );
+  await assertWarehouseAccess(db, actor, plan.warehouse_id ?? null);
+
+  const items = (
+    await db.query<Record<string, any>>(
+      `SELECT spi.*, wi.code AS item_code, wi.identity_state, wi.custody_state, wi.condition_state,
+              wi.sampling_disposition, p.code AS package_code, p.warehouse_id
+       FROM sampling_plan_items spi
+       JOIN warehouse_items wi ON wi.id = spi.warehouse_item_id
+       JOIN packages p ON p.id = wi.package_id
+       WHERE spi.plan_version_id = $1
+       ORDER BY CASE spi.selection_role
+                  WHEN 'selected_for_inspection' THEN 1
+                  WHEN 'replacement_in' THEN 2
+                  WHEN 'replaced_out' THEN 3
+                  ELSE 4
+                END, spi.selection_rank NULLS LAST, wi.code ASC`,
+      [planId],
+    )
+  ).rows;
+  const replacements = (
+    await db.query<Record<string, any>>(
+      `SELECT sre.*, orig.code AS original_item_code, rep.code AS replacement_item_code
+       FROM sampling_replacement_events sre
+       JOIN warehouse_items orig ON orig.id = sre.original_item_id
+       JOIN warehouse_items rep ON rep.id = sre.replacement_item_id
+       WHERE sre.plan_version_id = $1
+       ORDER BY sre.created_at DESC`,
+      [planId],
+    )
+  ).rows;
+  const compiledBatch = (
+    await db.query<Record<string, any>>(
+      `SELECT * FROM compiled_task_batches WHERE plan_version_id = $1`,
+      [planId],
+    )
+  ).rows[0] ?? null;
+  const tasks = compiledBatch
+    ? (
+        await db.query<Record<string, any>>(
+          `SELECT t.*, olil.item_id, wi.code AS item_code
+           FROM inspection_tasks t
+           LEFT JOIN order_line_item_links olil ON olil.id = t.assignment_id
+           LEFT JOIN warehouse_items wi ON wi.id = olil.item_id
+           WHERE t.compiled_batch_id = $1
+           ORDER BY t.id ASC`,
+          [compiledBatch.id],
+        )
+      ).rows
+    : [];
+
+  return {
+    plan,
+    items,
+    replacements,
+    compiled_batch: compiledBatch,
+    tasks,
+  };
+}
+
+export async function replaceSamplingPlanItem(
+  db: DB,
+  actor: Actor,
+  planId: string,
+  rawInput: unknown,
+) {
+  role(actor, "receiver", "warehouse_admin", "inspector", "super_admin");
+  const input = replaceSamplingItemSchema.parse(rawInput);
+
+  const plan = await one<Record<string, any>>(
+    db,
+    `SELECT spv.*, ol.template_version_id, st.code AS service_type
+     FROM sampling_plan_versions spv
+     JOIN order_lines ol ON ol.id = spv.order_line_id
+     JOIN service_offers so ON so.id = ol.offer_id
+     JOIN service_types st ON st.id = so.service_type_id
+     WHERE spv.id = $1 FOR UPDATE OF spv`,
+    [planId],
+  );
+  await assertWarehouseAccess(db, actor, plan.warehouse_id ?? null);
+  guard(
+    plan.status === "locked" || plan.status === "compiled",
+    "SAMPLING_PLAN_ALREADY_STARTED",
+    `Cannot replace samples in plan with status '${plan.status}'.`,
+    409,
+  );
+
+  if (!input.same_approved_scope) {
+    guard(
+      Boolean(input.customer_approved_by || input.supervisor_approved_by),
+      "REPLACEMENT_OUT_OF_SCOPE",
+      "Replacement outside the originally approved SKU/scope requires explicit customer or supervisor authorization.",
+      409,
+    );
+  }
+
+  const origPlanItem = await one<Record<string, any>>(
+    db,
+    `SELECT * FROM sampling_plan_items
+     WHERE plan_version_id = $1 AND warehouse_item_id = $2 FOR UPDATE`,
+    [planId, input.original_item_id],
+  );
+  guard(
+    origPlanItem.selection_role === "selected_for_inspection" || origPlanItem.selection_role === "replacement_in",
+    "VALIDATION_FAILED",
+    "Only an actively selected sample can be replaced.",
+    422,
+  );
+
+  // Post-inspection freeze check: NEVER allow silent post-inspection replacement!
+  let existingTask: { id: string; state: string; group_id: string | null } | null = null;
+  if (origPlanItem.assignment_id) {
+    existingTask =
+      (
+        await db.query<{ id: string; state: string; group_id: string | null }>(
+          `SELECT id, state, group_id FROM inspection_tasks
+           WHERE assignment_id = $1 AND state <> 'VOID'
+           UNION
+           SELECT t.id, t.state, t.group_id FROM group_members gm
+           JOIN inspection_tasks t ON t.group_id = gm.group_id AND t.state <> 'VOID'
+           WHERE gm.assignment_id = $1
+           LIMIT 1`,
+          [origPlanItem.assignment_id],
+        )
+      ).rows[0] ?? null;
+  }
+  if (existingTask) {
+    guard(
+      existingTask.state === "READY",
+      "ITEM_ALREADY_INSPECTED_NO_SILENT_REPLACE",
+      `Sample task is already in '${existingTask.state}'. Cannot replace after inspection started; file a separate retest or discrepancy case.`,
+      409,
+    );
+    const hasRecordedResults = (
+      await db.query(`SELECT 1 FROM inspection_results WHERE task_id = $1 LIMIT 1`, [existingTask.id])
+    ).rowCount;
+    guard(
+      !hasRecordedResults,
+      "ITEM_ALREADY_INSPECTED_NO_SILENT_REPLACE",
+      "Sample already has recorded inspection measurements. Cannot silently replace after inspection.",
+      409,
+    );
+  }
+
+  const repItem = await one<Record<string, any>>(
+    db,
+    `SELECT w.*, p.warehouse_id AS pkg_warehouse_id, p.advice_id AS pkg_advice_id,
+            COALESCE(w.actual_attributes, '{}'::jsonb) AS attrs
+     FROM warehouse_items w
+     JOIN packages p ON p.id = w.package_id
+     WHERE w.id = $1 AND w.org_id = $2 FOR UPDATE OF w`,
+    [input.replacement_item_id, plan.org_id],
+  );
+  await assertWarehouseAccess(db, actor, repItem.pkg_warehouse_id ?? null);
+  guard(
+    repItem.parent_item_id === null &&
+      repItem.identity_state === "identified" &&
+      ["received", "stored"].includes(repItem.custody_state) &&
+      (!repItem.label_readback_required || Boolean(repItem.label_readback_verified_at)),
+    "CANDIDATE_NOT_IDENTIFIED",
+    "Replacement physical unit must be identified, in custody, and label readback-verified.",
+    409,
+  );
+  guard(
+    repItem.sampling_disposition !== "selected_for_inspection" && repItem.sampling_disposition !== "replaced_out",
+    "SAMPLING_CANDIDATES_INSUFFICIENT",
+    "Replacement physical unit is already selected or replaced out in another plan.",
+    409,
+  );
+  if (plan.service_group_id) {
+    guard(
+      repItem.service_group_id === plan.service_group_id,
+      "REPLACEMENT_OUT_OF_SCOPE",
+      "Replacement item belongs to a different or unassigned service group.",
+      409,
+    );
+  } else {
+    const repLink = (
+      await db.query<{ order_line_id: string }>(
+        `SELECT order_line_id FROM order_line_item_links WHERE item_id = $1 AND unlinked_at IS NULL`,
+        [repItem.id],
+      )
+    ).rows[0];
+    if (repLink) {
+      guard(
+        repLink.order_line_id === plan.order_line_id,
+        "REPLACEMENT_OUT_OF_SCOPE",
+        "Replacement item is linked to a different order line.",
+        409,
+      );
+    } else {
+      const inOrderAdvice = repItem.pkg_advice_id
+        ? (
+            await db.query(
+              `SELECT 1 FROM advice_orders WHERE advice_id = $1 AND order_id = $2`,
+              [repItem.pkg_advice_id, plan.order_id],
+            )
+          ).rowCount
+        : 0;
+      guard(
+        Number(inOrderAdvice ?? 0) > 0 && !repItem.service_group_id,
+        "REPLACEMENT_OUT_OF_SCOPE",
+        "Replacement item does not belong to this customer order scope.",
+        409,
+      );
+    }
+  }
+
+  const origSku = String(origPlanItem.sku_key ?? "").trim().toUpperCase();
+  const repSku = deriveSkuKey(repItem.attrs, null).trim().toUpperCase();
+  const skuChanged = Boolean(origSku && repSku && origSku !== "DEFAULT" && repSku !== "DEFAULT" && origSku !== repSku);
+  const effectiveSameApprovedScope = input.same_approved_scope && !skuChanged;
+  if (!effectiveSameApprovedScope) {
+    guard(
+      Boolean(input.customer_approved_by || input.supervisor_approved_by),
+      "REPLACEMENT_OUT_OF_SCOPE",
+      "Replacement outside the originally approved SKU/scope requires explicit customer or supervisor authorization.",
+      409,
+    );
+  }
+
+  let newAssignmentId: string | null = null;
+  let newExpectedItemId: string | null = origPlanItem.expected_item_id ?? null;
+  let replacementTaskId: string | null = null;
+
+  if (plan.status === "compiled") {
+    const batch = await one<Record<string, any>>(
+      db,
+      `SELECT * FROM compiled_task_batches WHERE plan_version_id = $1 FOR UPDATE`,
+      [planId],
+    );
+    // Transfer the expected slot & void old READY task atomically
+    if (origPlanItem.assignment_id) {
+      if (existingTask && !existingTask.group_id) {
+        await db.query(`UPDATE inspection_tasks SET state = 'VOID', revision = revision + 1 WHERE id = $1`, [
+          existingTask.id,
+        ]);
+        await db.query(
+          `UPDATE dispatch_work_items SET dispatch_status = 'cancelled', updated_at = now()
+           WHERE inspection_task_id = $1 AND dispatch_status IN ('queued', 'assigned')`,
+          [existingTask.id],
+        );
+      }
+      await db.query(
+        `UPDATE order_line_item_links SET unlinked_at = now(), reason = $2 WHERE id = $1`,
+        [origPlanItem.assignment_id, `Replaced out in sampling plan (${input.reason_code}): ${input.reason_note}`],
+      );
+    }
+    if (!newExpectedItemId) {
+      const freeExp = (
+        await db.query<{ id: string }>(
+          `SELECT e.id FROM expected_items e
+           WHERE e.order_line_id = $1 AND e.in_scope
+             AND NOT EXISTS (SELECT 1 FROM order_line_item_links a WHERE a.expected_item_id = e.id AND a.unlinked_at IS NULL)
+           ORDER BY e.position ASC LIMIT 1 FOR UPDATE`,
+          [plan.order_line_id],
+        )
+      ).rows[0];
+      newExpectedItemId = freeExp?.id ?? null;
+    }
+    guard(newExpectedItemId, "VALIDATION_FAILED", "No expected slot available to transfer for replacement.", 409);
+
+    const existingRepLink = (
+      await db.query<{ id: string; order_line_id: string; expected_item_id: string }>(
+        `SELECT id, order_line_id, expected_item_id FROM order_line_item_links WHERE item_id = $1 AND unlinked_at IS NULL FOR UPDATE`,
+        [repItem.id],
+      )
+    ).rows[0];
+    if (existingRepLink && existingRepLink.order_line_id === plan.order_line_id) {
+      newAssignmentId = existingRepLink.id;
+      newExpectedItemId = existingRepLink.expected_item_id;
+    } else {
+      if (existingRepLink) {
+        guard(
+          false,
+          "SAMPLING_CANDIDATES_INSUFFICIENT",
+          "Replacement item is already actively linked to another order line.",
+          409,
+        );
+      }
+      const insertedLink = await one<{ id: string }>(
+        db,
+        `INSERT INTO order_line_item_links (org_id, order_line_id, expected_item_id, item_id, linked_at)
+         VALUES ($1, $2, $3, $4, now()) RETURNING id`,
+        [plan.org_id, plan.order_line_id, newExpectedItemId, repItem.id],
+      );
+      newAssignmentId = insertedLink.id;
+    }
+
+    if (plan.service_type === "inspection") {
+      const insertedTask = await one<{ id: string }>(
+        db,
+        `INSERT INTO inspection_tasks (
+           order_line_id, template_version_id, assignment_id, state,
+           warehouse_id, required_skill_code, sampling_plan_version_id, compiled_batch_id,
+           compiled_modules, required_device_roles, calibration_verified, batch_sla_due_at
+         ) VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8::text[], $9::text[], $10, $11)
+         RETURNING id`,
+        [
+          plan.order_line_id,
+          plan.template_version_id,
+          newAssignmentId,
+          batch.warehouse_id,
+          batch.required_skill_code,
+          plan.id,
+          batch.id,
+          origPlanItem.assigned_modules ?? ["base_inspection"],
+          batch.required_device_roles ?? ["scanner", "camera"],
+          Boolean(batch.calibration_ready),
+          batch.batch_sla_due_at,
+        ],
+      );
+      replacementTaskId = insertedTask.id;
+      if (batch.warehouse_id) {
+        await db.query(
+          `INSERT INTO dispatch_work_items (
+             warehouse_id, task_domain, source_entity_id, inspection_task_id,
+             required_role, required_skill_code, priority, dispatch_status, sla_due_at, created_by
+           ) VALUES ($1, 'inspection', $2, $3, 'inspector', $4, 100, 'queued', $5, $6)
+           ON CONFLICT (task_domain, source_entity_id) DO NOTHING`,
+          [batch.warehouse_id, replacementTaskId, replacementTaskId, batch.required_skill_code, batch.batch_sla_due_at, actor.id],
+        );
+      }
+    } else if (existingTask?.group_id && origPlanItem.assignment_id) {
+      await db.query(
+        `DELETE FROM group_members WHERE group_id = $1 AND assignment_id = $2`,
+        [existingTask.group_id, origPlanItem.assignment_id],
+      );
+      await db.query(
+        `INSERT INTO group_members (group_id, assignment_id, order_line_id) VALUES ($1, $2, $3)
+         ON CONFLICT DO NOTHING`,
+        [existingTask.group_id, newAssignmentId, plan.order_line_id],
+      );
+      replacementTaskId = existingTask.id;
+    }
+  }
+
+  // Update sampling_plan_items (preserving original row as replaced_out; upserting replacement row as replacement_in)
+  await db.query(
+    `UPDATE sampling_plan_items
+     SET selection_role = 'replaced_out',
+         replaced_by_item_id = $2,
+         selection_reason = $3,
+         updated_at = now()
+     WHERE id = $1`,
+    [origPlanItem.id, repItem.id, `${input.reason_code}: ${input.reason_note}`],
+  );
+  await db.query(
+    `UPDATE warehouse_items
+     SET sampling_disposition = 'replaced_out', revision = revision + 1
+     WHERE id = $1`,
+    [input.original_item_id],
+  );
+
+  const existingRepPlanItem = (
+    await db.query<{ id: string }>(
+      `SELECT id FROM sampling_plan_items WHERE plan_version_id = $1 AND warehouse_item_id = $2 FOR UPDATE`,
+      [planId, input.replacement_item_id],
+    )
+  ).rows[0];
+  if (existingRepPlanItem) {
+    await db.query(
+      `UPDATE sampling_plan_items
+       SET selection_role = 'replacement_in',
+           expected_item_id = $2,
+           assignment_id = COALESCE($3, assignment_id),
+           assigned_modules = $4::text[],
+           selection_rank = $5,
+           selection_reason = $6,
+           updated_at = now()
+       WHERE id = $1`,
+      [
+        existingRepPlanItem.id,
+        newExpectedItemId,
+        newAssignmentId,
+        origPlanItem.assigned_modules ?? ["base_inspection"],
+        origPlanItem.selection_rank,
+        `Replacement for ${input.original_item_id}: ${input.reason_note}`,
+      ],
+    );
+  } else {
+    await db.query(
+      `INSERT INTO sampling_plan_items (
+         plan_version_id, org_id, warehouse_item_id, order_line_id, expected_item_id, assignment_id,
+         selection_role, assigned_modules, sku_key, selection_rank, selection_reason
+       ) VALUES ($1, $2, $3, $4, $5, $6, 'replacement_in', $7::text[], $8, $9, $10)`,
+      [
+        planId,
+        plan.org_id,
+        input.replacement_item_id,
+        plan.order_line_id,
+        newExpectedItemId,
+        newAssignmentId,
+        origPlanItem.assigned_modules ?? ["base_inspection"],
+        deriveSkuKey(repItem.attrs, null),
+        origPlanItem.selection_rank,
+        `Replacement for ${input.original_item_id}: ${input.reason_note}`,
+      ],
+    );
+  }
+  await db.query(
+    `UPDATE warehouse_items
+     SET sampling_disposition = 'selected_for_inspection',
+         sampling_plan_version_id = $2,
+         revision = revision + 1
+     WHERE id = $1`,
+    [input.replacement_item_id, planId],
+  );
+
+  await db.query(
+    `INSERT INTO sampling_replacement_events (
+       plan_version_id, org_id, order_id, original_item_id, replacement_item_id,
+       original_task_id, replacement_task_id, reason_code, reason_note,
+       same_approved_scope, customer_approval_required, customer_approved_by, supervisor_approved_by,
+       fee_delta_cents, created_by
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+    [
+      planId,
+      plan.org_id,
+      plan.order_id,
+      input.original_item_id,
+      input.replacement_item_id,
+      existingTask?.id ?? null,
+      replacementTaskId,
+      input.reason_code,
+      input.reason_note,
+      input.same_approved_scope && !skuChanged,
+      !(input.same_approved_scope && !skuChanged),
+      input.customer_approved_by ?? null,
+      input.supervisor_approved_by ?? null,
+      input.fee_delta_cents,
+      actor.id,
+    ],
+  );
+
+  await audit(db, actor, "replace_sampling_plan_item", "sampling_plan_versions", planId, {
+    original_item_id: input.original_item_id,
+    replacement_item_id: input.replacement_item_id,
+    reason_code: input.reason_code,
+    same_approved_scope: input.same_approved_scope && !skuChanged,
+  });
+
+  return getSamplingPlanDetail(db, actor, planId);
+}
+
+export async function cancelSamplingPlan(
+  db: DB,
+  actor: Actor,
+  planId: string,
+  rawInput: unknown,
+) {
+  role(actor, "receiver", "warehouse_admin", "super_admin");
+  const input = cancelSamplingPlanSchema.parse(rawInput);
+
+  const plan = await one<Record<string, any>>(
+    db,
+    `SELECT * FROM sampling_plan_versions WHERE id = $1 FOR UPDATE`,
+    [planId],
+  );
+  await assertWarehouseAccess(db, actor, plan.warehouse_id ?? null);
+  guard(
+    plan.status === "locked" || plan.status === "compiled",
+    "SAMPLING_PLAN_ALREADY_STARTED",
+    `Sampling plan cannot be cancelled from status '${plan.status}'.`,
+    409,
+  );
+
+  const startedCount = await one<{ n: number }>(
+    db,
+    `SELECT count(*)::int AS n FROM inspection_tasks
+     WHERE sampling_plan_version_id = $1 AND state IN ('ASSIGNED', 'IN_PROGRESS', 'SUBMITTED', 'QA_APPROVED')`,
+    [planId],
+  );
+  guard(
+    startedCount.n === 0,
+    "SAMPLING_PLAN_ALREADY_STARTED",
+    "Cannot cancel sampling plan after one or more compiled tasks have started execution.",
+    409,
+  );
+
+  const voidedGroupIds = (
+    await db.query<{ group_id: string }>(
+      `SELECT DISTINCT group_id FROM inspection_tasks
+       WHERE sampling_plan_version_id = $1 AND state = 'READY' AND group_id IS NOT NULL`,
+      [planId],
+    )
+  ).rows.map((r) => r.group_id);
+
+  await db.query(
+    `UPDATE dispatch_work_items d
+     SET dispatch_status = 'cancelled', updated_at = now()
+     FROM inspection_tasks t
+     WHERE d.inspection_task_id = t.id
+       AND t.sampling_plan_version_id = $1
+       AND d.dispatch_status IN ('queued', 'assigned')`,
+    [planId],
+  );
+  await db.query(
+    `UPDATE inspection_tasks SET state = 'VOID', revision = revision + 1
+     WHERE sampling_plan_version_id = $1 AND state = 'READY'`,
+    [planId],
+  );
+  if (voidedGroupIds.length > 0) {
+    await db.query(
+      `UPDATE reference_reservations
+       SET released_at = COALESCE(released_at, now())
+       WHERE group_id = ANY($1::uuid[]) AND released_at IS NULL`,
+      [voidedGroupIds],
+    );
+  }
+  await db.query(
+    `UPDATE compiled_task_batches SET status = 'cancelled', updated_at = now()
+     WHERE plan_version_id = $1`,
+    [planId],
+  );
+  if (plan.status === "compiled" && plan.service_group_id) {
+    const grpMeta = (
+      await db.query<{ is_full_batch_inbound: boolean }>(
+        `SELECT is_full_batch_inbound FROM commerce_service_groups WHERE id = $1`,
+        [plan.service_group_id],
+      )
+    ).rows[0];
+    if (grpMeta?.is_full_batch_inbound) {
+      await db.query(
+        `UPDATE order_line_item_links olil
+         SET unlinked_at = now(), reason = $2
+         FROM sampling_plan_items spi
+         WHERE spi.plan_version_id = $1
+           AND spi.assignment_id = olil.id
+           AND olil.unlinked_at IS NULL`,
+        [planId, `Sampling plan cancelled: ${input.reason}`],
+      );
+      await db.query(
+        `UPDATE sampling_plan_items
+         SET assignment_id = NULL, expected_item_id = NULL, updated_at = now()
+         WHERE plan_version_id = $1`,
+        [planId],
+      );
+    }
+  }
+  await db.query(
+    `UPDATE warehouse_items
+     SET sampling_disposition = 'unspecified',
+         sampling_plan_version_id = NULL,
+         revision = revision + 1
+     WHERE sampling_plan_version_id = $1`,
+    [planId],
+  );
+  await db.query(
+    `UPDATE sampling_plan_versions
+     SET status = 'cancelled', cancelled_by = $2, cancelled_reason = $3, cancelled_at = now(), updated_at = now()
+     WHERE id = $1`,
+    [planId, actor.id, input.reason],
+  );
+
+  await audit(db, actor, "cancel_sampling_plan", "sampling_plan_versions", planId, { reason: input.reason });
+  return getSamplingPlanDetail(db, actor, planId);
+}
+
+export async function compileSamplingPlanBatch(
+  db: DB,
+  actor: Actor,
+  planId: string,
+  rawInput: unknown,
+) {
+  role(actor, "receiver", "warehouse_admin", "super_admin");
+  const input = compileSamplingBatchSchema.parse(rawInput ?? {});
+
+  const plan = await one<Record<string, any>>(
+    db,
+    `SELECT spv.*, o.state AS order_state, o.submission_snapshot,
+            ol.template_version_id, ol.options AS line_options,
+            st.code AS service_type, c.slug AS category_code
+     FROM sampling_plan_versions spv
+     JOIN orders o ON o.id = spv.order_id
+     JOIN order_lines ol ON ol.id = spv.order_line_id
+     JOIN service_offers so ON so.id = ol.offer_id
+     JOIN service_types st ON st.id = so.service_type_id
+     JOIN categories c ON c.id = ol.category_id
+     WHERE spv.id = $1 FOR UPDATE OF spv, o`,
+    [planId],
+  );
+  const warehouseId = input.warehouse_id ?? plan.warehouse_id ?? null;
+  await assertWarehouseAccess(db, actor, warehouseId);
+
+  // Idempotent replay when already compiled
+  if (plan.status === "compiled") {
+    return getSamplingPlanDetail(db, actor, planId);
+  }
+  guard(
+    plan.status === "locked",
+    "SAMPLING_PLAN_ALREADY_STARTED",
+    `Sampling plan in status '${plan.status}' cannot be compiled.`,
+    409,
+  );
+
+  const selectedPlanItems = (
+    await db.query<Record<string, any>>(
+      `SELECT spi.*, wi.identity_state, wi.custody_state,
+              COALESCE(wi.label_readback_required, false) AS label_readback_required,
+              wi.label_readback_verified_at
+       FROM sampling_plan_items spi
+       JOIN warehouse_items wi ON wi.id = spi.warehouse_item_id
+       WHERE spi.plan_version_id = $1
+         AND spi.selection_role IN ('selected_for_inspection', 'replacement_in')
+       ORDER BY spi.selection_rank ASC NULLS LAST FOR UPDATE OF spi, wi`,
+      [planId],
+    )
+  ).rows;
+  guard(selectedPlanItems.length > 0, "SAMPLING_CANDIDATES_INSUFFICIENT", "No selected items in sampling plan.", 409);
+
+  for (const sit of selectedPlanItems) {
+    guard(
+      sit.identity_state === "identified" &&
+        ["received", "stored"].includes(sit.custody_state) &&
+        (!sit.label_readback_required || Boolean(sit.label_readback_verified_at)),
+      "CANDIDATE_NOT_IDENTIFIED",
+      "Every selected physical item must remain identified and label readback-verified before batch compilation.",
+      409,
+    );
+  }
+
+  // Compare group dependency: NEVER compile partial compare batch with missing members!
+  if (plan.service_type === "compare") {
+    guard(
+      selectedPlanItems.length === Number(plan.purchased_base_qty),
+      "COMPARE_GROUP_INCOMPLETE",
+      `Compare group requires all ${plan.purchased_base_qty} samples ready before compilation (currently ${selectedPlanItems.length}).`,
+      409,
+    );
+  }
+
+  const referenceId = plan.line_options?.reference_id ?? null;
+  if (plan.service_type === "reference_match") {
+    const ref = (
+      await db.query(
+        `SELECT r.id FROM reference_samples r JOIN warehouse_items w ON w.id = r.item_id
+         WHERE r.id = $1 AND r.org_id = $2 AND r.state = 'active' AND r.expires_at > now() AND w.custody_state = 'stored'
+           AND NOT EXISTS (SELECT 1 FROM reference_reservations WHERE reference_id = r.id AND released_at IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM disposition_requests WHERE item_id = w.id AND state NOT IN ('completed', 'cancelled'))
+         FOR UPDATE OF r, w`,
+        [referenceId, plan.org_id],
+      )
+    ).rows[0];
+    guard(ref, "REFERENCE_UNAVAILABLE", "The selected reference sample is expired or unavailable.", 409);
+  }
+
+  const allModules = new Set<string>();
+  for (const sit of selectedPlanItems) {
+    for (const mod of sit.assigned_modules ?? []) allModules.add(String(mod));
+  }
+  const hasMeasurement = [...allModules].some((m) => /measure|dimension|weight/i.test(m));
+  const requiredDeviceRoles = hasMeasurement ? ["scanner", "camera", "scale"] : ["scanner", "camera"];
+  const requiredSkillCode = `${plan.category_code}:${plan.service_type}`;
+
+  // Skill & Calibration Readiness Evaluation
+  let skillReady = true;
+  let calibrationReady = true;
+  const warnings: string[] = [];
+
+  const activeSkills = await one<{ n: number }>(
+    db,
+    `SELECT count(*)::int AS n FROM inspector_skill_grants
+     WHERE status = 'active'
+       AND (valid_until IS NULL OR valid_until > now())
+       AND (skill_code = $1 OR category_code = $2)`,
+    [requiredSkillCode, plan.category_code],
+  );
+  if (activeSkills.n === 0) {
+    skillReady = false;
+    warnings.push(`No active certified inspector skill grant found for '${requiredSkillCode}'.`);
+  }
+  if (input.enforce_skill_gate) {
+    guard(
+      skillReady,
+      "CALIBRATION_EXPIRED_OR_MISSING",
+      `Batch requires active inspector skill grant for '${requiredSkillCode}'.`,
+      409,
+    );
+  }
+
+  if (warehouseId) {
+    const whDevices = (
+      await db.query<{
+        device_role: string;
+        approval_status: string;
+        online_status: string;
+        calibration_due_at: string | null;
+      }>(
+        `SELECT device_role, approval_status, online_status, calibration_due_at
+         FROM warehouse_devices
+         WHERE warehouse_id = $1 AND approval_status = 'approved' AND device_role = ANY($2::text[])`,
+        [warehouseId, requiredDeviceRoles],
+      )
+    ).rows;
+    const nowMs = Date.now();
+    for (const dRole of requiredDeviceRoles) {
+      const candidates = whDevices.filter((d) => d.device_role === dRole);
+      const validCap = candidates.some(
+        (d) =>
+          d.online_status !== "calibration_expired" &&
+          (!d.calibration_due_at || new Date(d.calibration_due_at).getTime() > nowMs),
+      );
+      if (candidates.length > 0 && !validCap) {
+        calibrationReady = false;
+        warnings.push(`All approved '${dRole}' devices in warehouse have expired calibration.`);
+      } else if (candidates.length === 0 && input.enforce_calibration_gate) {
+        calibrationReady = false;
+        warnings.push(`No approved '${dRole}' device registered in warehouse.`);
+      }
+    }
+  } else if (input.enforce_calibration_gate) {
+    calibrationReady = false;
+    warnings.push("No warehouse_id specified for calibration verification.");
+  }
+
+  if (input.enforce_calibration_gate) {
+    guard(
+      calibrationReady,
+      "CALIBRATION_EXPIRED_OR_MISSING",
+      warnings.join(" ") || "Required warehouse device calibration is missing or expired.",
+      409,
+    );
+  }
+
+  const { holidays, extraWorkdays } = await resolveCalendarParams(db);
+  const snapLines = Array.isArray(plan.submission_snapshot?.lines)
+    ? (plan.submission_snapshot.lines as Array<{ service_code?: string; business_days?: number }>)
+    : [];
+  const matchingSnap = snapLines.find((s) => s.service_code === plan.service_type) ?? snapLines[0];
+  const slaDays = Math.max(1, Number(matchingSnap?.business_days ?? 3));
+  const batchSlaDueAt = businessDeadline(new Date(), slaDays, holidays, extraWorkdays);
+  const otherIncomplete = await one<{ n: number }>(
+    db,
+    `SELECT count(*)::int AS n
+     FROM order_lines ol2
+     JOIN expected_items ei2 ON ei2.order_line_id = ol2.id AND ei2.in_scope
+     WHERE ol2.order_id = $1
+       AND ol2.id <> $2
+       AND NOT EXISTS (
+         SELECT 1 FROM order_line_item_links l2
+         WHERE l2.expected_item_id = ei2.id AND l2.unlinked_at IS NULL
+       )`,
+    [plan.order_id, plan.order_line_id],
+  );
+  const isPartialBatch =
+    selectedPlanItems.length < Number(plan.purchased_base_qty) || otherIncomplete.n > 0;
+  const batchCode = code("BAT-");
+
+  const compiledBatch = await one<Record<string, any>>(
+    db,
+    `INSERT INTO compiled_task_batches (
+       batch_code, org_id, order_id, order_line_id, service_group_id, plan_version_id,
+       warehouse_id, service_type, batch_no, is_partial_batch,
+       purchased_qty, compiled_qty, uninspected_custody_qty,
+       required_skill_code, required_device_roles, calibration_ready, skill_ready, readiness_warnings,
+       batch_sla_days, batch_sla_due_at, status, compiled_by
+     ) VALUES (
+       $1, $2, $3, $4, $5, $6,
+       $7, $8, $9, $10,
+       $11, $12, $13,
+       $14, $15::text[], $16, $17, $18::jsonb,
+       $19, $20, 'compiled', $21
+     )
+     RETURNING *`,
+    [
+      batchCode,
+      plan.org_id,
+      plan.order_id,
+      plan.order_line_id,
+      plan.service_group_id ?? null,
+      plan.id,
+      warehouseId,
+      plan.service_type,
+      plan.batch_no,
+      isPartialBatch,
+      plan.purchased_base_qty,
+      selectedPlanItems.length,
+      plan.uninspected_qty,
+      requiredSkillCode,
+      requiredDeviceRoles,
+      calibrationReady,
+      skillReady,
+      JSON.stringify(warnings),
+      slaDays,
+      batchSlaDueAt,
+      actor.id,
+    ],
+  );
+
+  // Ensure every selected item has an active order_line_item_links row
+  const freeExpectedRows = (
+    await db.query<{ id: string }>(
+      `SELECT e.id FROM expected_items e
+       WHERE e.order_line_id = $1 AND e.in_scope
+         AND NOT EXISTS (SELECT 1 FROM order_line_item_links a WHERE a.expected_item_id = e.id AND a.unlinked_at IS NULL)
+       ORDER BY e.position ASC FOR UPDATE`,
+      [plan.order_line_id],
+    )
+  ).rows;
+  let freeIdx = 0;
+  const boundAssignmentIds: string[] = [];
+
+  for (const sit of selectedPlanItems) {
+    let assignId = sit.assignment_id as string | null;
+    let expId = sit.expected_item_id as string | null;
+    if (!assignId) {
+      const existingItemLink = (
+        await db.query<{ id: string; order_line_id: string; expected_item_id: string }>(
+          `SELECT id, order_line_id, expected_item_id FROM order_line_item_links
+           WHERE item_id = $1 AND unlinked_at IS NULL FOR UPDATE`,
+          [sit.warehouse_item_id],
+        )
+      ).rows[0];
+      if (existingItemLink) {
+        guard(
+          existingItemLink.order_line_id === plan.order_line_id,
+          "ASSIGNMENT_UNAVAILABLE",
+          "Selected item is already linked to a different order line.",
+          409,
+        );
+        assignId = existingItemLink.id;
+        expId = existingItemLink.expected_item_id;
+      } else {
+        const nextExp = freeExpectedRows[freeIdx++];
+        guard(nextExp, "SAMPLING_EXCEEDS_PURCHASED_SCOPE", "No remaining declared expected position on order line.", 409);
+        const insertedLink = await one<{ id: string }>(
+          db,
+          `INSERT INTO order_line_item_links (org_id, order_line_id, expected_item_id, item_id, linked_at)
+           VALUES ($1, $2, $3, $4, now()) RETURNING id`,
+          [plan.org_id, plan.order_line_id, nextExp.id, sit.warehouse_item_id],
+        );
+        assignId = insertedLink.id;
+        expId = nextExp.id;
+      }
+      await db.query(
+        `UPDATE sampling_plan_items SET expected_item_id = $2, assignment_id = $3, updated_at = now() WHERE id = $1`,
+        [sit.id, expId, assignId],
+      );
+    }
+    boundAssignmentIds.push(assignId);
+
+    if (plan.service_type === "inspection") {
+      const existingTask = (
+        await db.query<{ id: string; state: string }>(
+          `SELECT id, state FROM inspection_tasks WHERE assignment_id = $1 AND state <> 'VOID' FOR UPDATE`,
+          [assignId],
+        )
+      ).rows[0];
+      let taskRowId: string;
+      if (existingTask) {
+        guard(
+          existingTask.state === "READY",
+          "SAMPLING_PLAN_ALREADY_STARTED",
+          `Inspection task for item is already in state '${existingTask.state}'.`,
+          409,
+        );
+        await db.query(
+          `UPDATE inspection_tasks
+           SET warehouse_id = COALESCE($2, warehouse_id),
+               required_skill_code = COALESCE($3, required_skill_code),
+               sampling_plan_version_id = $4,
+               compiled_batch_id = $5,
+               compiled_modules = $6::text[],
+               required_device_roles = $7::text[],
+               calibration_verified = $8,
+               batch_sla_due_at = $9,
+               revision = revision + 1
+           WHERE id = $1`,
+          [
+            existingTask.id,
+            warehouseId,
+            requiredSkillCode,
+            plan.id,
+            compiledBatch.id,
+            sit.assigned_modules ?? ["base_inspection"],
+            requiredDeviceRoles,
+            calibrationReady,
+            batchSlaDueAt,
+          ],
+        );
+        taskRowId = existingTask.id;
+      } else {
+        const taskRow = await one<{ id: string }>(
+          db,
+          `INSERT INTO inspection_tasks (
+             order_line_id, template_version_id, assignment_id, state,
+             warehouse_id, required_skill_code, sampling_plan_version_id, compiled_batch_id,
+             compiled_modules, required_device_roles, calibration_verified, batch_sla_due_at
+           ) VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8::text[], $9::text[], $10, $11)
+           RETURNING id`,
+          [
+            plan.order_line_id,
+            plan.template_version_id,
+            assignId,
+            warehouseId,
+            requiredSkillCode,
+            plan.id,
+            compiledBatch.id,
+            sit.assigned_modules ?? ["base_inspection"],
+            requiredDeviceRoles,
+            calibrationReady,
+            batchSlaDueAt,
+          ],
+        );
+        taskRowId = taskRow.id;
+      }
+      if (warehouseId) {
+        await db.query(
+          `INSERT INTO dispatch_work_items (
+             warehouse_id, task_domain, source_entity_id, inspection_task_id,
+             required_role, required_skill_code, priority, dispatch_status, sla_due_at, created_by
+           ) VALUES ($1, 'inspection', $2, $3, 'inspector', $4, 100, 'queued', $5, $6)
+           ON CONFLICT (task_domain, source_entity_id) DO NOTHING`,
+          [warehouseId, taskRowId, taskRowId, requiredSkillCode, batchSlaDueAt, actor.id],
+        );
+      }
+    }
+  }
+
+  if (plan.service_type === "compare" || plan.service_type === "reference_match") {
+    const grp = await one<{ id: string }>(
+      db,
+      `INSERT INTO inspection_groups (order_line_id, purpose, reference_id) VALUES ($1, $2, $3) RETURNING id`,
+      [plan.order_line_id, plan.service_type, referenceId],
+    );
+    for (const assignId of boundAssignmentIds) {
+      await db.query(
+        `INSERT INTO group_members (group_id, assignment_id, order_line_id) VALUES ($1, $2, $3)`,
+        [grp.id, assignId, plan.order_line_id],
+      );
+    }
+    if (referenceId) {
+      await db.query(
+        `INSERT INTO reference_reservations (id, reference_id, group_id, reserved_at) VALUES ($1, $2, $3, now())`,
+        [uuid(), referenceId, grp.id],
+      );
+    }
+    const grpTask = await one<{ id: string }>(
+      db,
+      `INSERT INTO inspection_tasks (
+         order_line_id, template_version_id, group_id, state,
+         warehouse_id, required_skill_code, sampling_plan_version_id, compiled_batch_id,
+         compiled_modules, required_device_roles, calibration_verified, batch_sla_due_at
+       ) VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8::text[], $9::text[], $10, $11)
+       RETURNING id`,
+      [
+        plan.order_line_id,
+        plan.template_version_id,
+        grp.id,
+        warehouseId,
+        requiredSkillCode,
+        plan.id,
+        compiledBatch.id,
+        [...allModules],
+        requiredDeviceRoles,
+        calibrationReady,
+        batchSlaDueAt,
+      ],
+    );
+    if (warehouseId) {
+      await db.query(
+        `INSERT INTO dispatch_work_items (
+           warehouse_id, task_domain, source_entity_id, inspection_task_id,
+           required_role, required_skill_code, priority, dispatch_status, sla_due_at, created_by
+         ) VALUES ($1, 'inspection', $2, $3, 'inspector', $4, 100, 'queued', $5, $6)
+         ON CONFLICT (task_domain, source_entity_id) DO NOTHING`,
+        [warehouseId, grpTask.id, grpTask.id, requiredSkillCode, batchSlaDueAt, actor.id],
+      );
+    }
+  }
+
+  await db.query(`UPDATE sampling_plan_versions SET status = 'compiled', updated_at = now() WHERE id = $1`, [planId]);
+
+  if (plan.order_state === "awaiting_samples") {
+    await db.query(
+      `UPDATE orders
+       SET state = 'queued',
+           samples_ready_at = COALESCE(samples_ready_at, now()),
+           sla_due_at = COALESCE(sla_due_at, $2),
+           revision = revision + 1
+       WHERE id = $1`,
+      [plan.order_id, batchSlaDueAt],
+    );
+  }
+
+  await event(db, "sampling.batch_compiled", {
+    org_id: plan.org_id,
+    order_id: plan.order_id,
+    plan_version_id: planId,
+    batch_id: compiledBatch.id,
+    batch_code: batchCode,
+    compiled_qty: selectedPlanItems.length,
+    is_partial_batch: isPartialBatch,
+  });
+  await audit(db, actor, "compile_sampling_batch", "compiled_task_batches", compiledBatch.id, {
+    plan_version_id: planId,
+    order_id: plan.order_id,
+    compiled_qty: selectedPlanItems.length,
+    uninspected_qty: plan.uninspected_qty,
+  });
+
+  return getSamplingPlanDetail(db, actor, planId);
+}
+
+export async function getOrderScopeReconciliation(db: DB, actor: Actor, orderId: string) {
+  role(actor, "receiver", "warehouse_admin", "inspector", "reviewer", "support", "finance", "super_admin");
+  const order = await one<Record<string, any>>(
+    db,
+    `SELECT o.*, c.name AS org_name
+     FROM orders o
+     JOIN organizations c ON c.id = o.org_id
+     WHERE o.id = $1`,
+    [orderId],
+  );
+  const scoped = await resolveScopedWarehouses(db, actor);
+
+  const manualQuoteClaim =
+    (
+      await db.query<Record<string, any>>(
+        `SELECT smqc.*, smq.quote_no AS quote_code, smq.total_cents AS quote_total_cents
+         FROM structured_manual_quote_claims smqc
+         JOIN structured_manual_quotes smq ON smq.id = smqc.quote_id
+         WHERE smqc.converted_order_id = $1`,
+        [orderId],
+      )
+    ).rows[0] ?? null;
+
+  const charges = (
+    await db.query<Record<string, any>>(
+      `SELECT DISTINCT ci.id, ci.purpose, ci.amount_cents, ci.currency,
+              ci.applied_payment_id, p.state AS payment_state,
+              (p.state IN ('succeeded', 'partially_refunded', 'refunded') OR ci.applied_payment_id IS NOT NULL) AS is_paid
+       FROM charge_items ci
+       LEFT JOIN inspection_quotes iq ON iq.id = ci.inspection_quote_id
+       LEFT JOIN commerce_quote_receivable_links qrl ON qrl.charge_item_id = ci.id
+       LEFT JOIN payments p ON p.id = ci.applied_payment_id
+       WHERE ci.voided_at IS NULL
+         AND (iq.order_id = $1 OR qrl.order_id = $1)
+       ORDER BY ci.id ASC`,
+      [orderId],
+    )
+  ).rows;
+  const lines = (
+    await db.query<Record<string, any>>(
+      `SELECT ol.id, ol.quantity, ol.options, ol.attributes, st.code AS service_type, c.slug AS category_code,
+              csg.id AS service_group_id, csg.group_label, csg.expected_inbound_qty,
+              csg.purchased_base_inspection_qty, csg.is_full_batch_inbound, csg.sampling_strategy
+       FROM order_lines ol
+       JOIN service_offers so ON so.id = ol.offer_id
+       JOIN service_types st ON st.id = so.service_type_id
+       JOIN categories c ON c.id = ol.category_id
+       LEFT JOIN commerce_service_groups csg ON csg.id::text = ol.options->>'service_group_id' AND csg.org_id = ol.org_id
+       WHERE ol.order_id = $1
+       ORDER BY ol.id ASC`,
+      [orderId],
+    )
+  ).rows;
+  const batches = (
+    await db.query<Record<string, any>>(
+      `SELECT ctb.*, spv.selection_method, spv.selection_seed, spv.module_coverages_snapshot
+       FROM compiled_task_batches ctb
+       JOIN sampling_plan_versions spv ON spv.id = ctb.plan_version_id
+       WHERE ctb.order_id = $1
+       ORDER BY ctb.batch_no ASC`,
+      [orderId],
+    )
+  ).rows;
+  if (scoped) {
+    const allOrderWhs = (
+      await db.query<{ warehouse_id: string }>(
+        `SELECT DISTINCT wid AS warehouse_id
+         FROM (
+           SELECT p.warehouse_id AS wid
+           FROM advice_orders ao
+           JOIN packages p ON p.advice_id = ao.advice_id
+           WHERE ao.order_id = $1 AND p.warehouse_id IS NOT NULL
+           UNION
+           SELECT COALESCE(p.warehouse_id, sl.warehouse_id) AS wid
+           FROM order_lines ol
+           JOIN order_line_item_links olil ON olil.order_line_id = ol.id AND olil.unlinked_at IS NULL
+           JOIN warehouse_items wi ON wi.id = olil.item_id
+           JOIN packages p ON p.id = wi.package_id
+           LEFT JOIN storage_locations sl ON sl.id = wi.location_id
+           WHERE ol.order_id = $1
+           UNION
+           SELECT COALESCE(p.warehouse_id, sl.warehouse_id) AS wid
+           FROM commerce_service_groups csg
+           JOIN warehouse_items wi ON wi.service_group_id = csg.id
+           JOIN packages p ON p.id = wi.package_id
+           LEFT JOIN storage_locations sl ON sl.id = wi.location_id
+           WHERE csg.converted_order_id = $1
+           UNION
+           SELECT warehouse_id AS wid
+           FROM sampling_plan_versions
+           WHERE order_id = $1 AND warehouse_id IS NOT NULL
+           UNION
+           SELECT warehouse_id AS wid
+           FROM compiled_task_batches
+           WHERE order_id = $1 AND warehouse_id IS NOT NULL
+         ) w
+         WHERE wid IS NOT NULL`,
+        [orderId],
+      )
+    ).rows;
+    for (const pw of allOrderWhs) {
+      await assertWarehouseAccess(db, actor, pw.warehouse_id);
+    }
+  }
+
+  const tasks = (
+    await db.query<Record<string, any>>(
+      `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.state, t.compiled_batch_id,
+              t.compiled_modules, olil.item_id, wi.code AS item_code, wi.sampling_disposition
+       FROM inspection_tasks t
+       JOIN order_lines ol ON ol.id = t.order_line_id
+       LEFT JOIN order_line_item_links olil ON olil.id = t.assignment_id
+       LEFT JOIN warehouse_items wi ON wi.id = olil.item_id
+       WHERE ol.order_id = $1 AND t.state <> 'VOID'
+       ORDER BY t.id ASC`,
+      [orderId],
+    )
+  ).rows;
+
+  const uninspectedItems = (
+    await db.query<{ id: string; code: string; package_id: string }>(
+      `SELECT DISTINCT wi.id, wi.code, wi.package_id
+       FROM warehouse_items wi
+       JOIN sampling_plan_items spi ON spi.warehouse_item_id = wi.id
+       JOIN sampling_plan_versions spv ON spv.id = spi.plan_version_id
+       WHERE spv.order_id = $1 AND wi.sampling_disposition = 'uninspected_custody_only'`,
+      [orderId],
+    )
+  ).rows;
+
+  const mismatches: string[] = [];
+  for (const ln of lines) {
+    const purchased = Number(ln.purchased_base_inspection_qty ?? ln.quantity);
+    const lineBatches = batches.filter((b) => b.order_line_id === ln.id && b.status !== "cancelled");
+    const compiledSum = lineBatches.reduce((s, b) => s + Number(b.compiled_qty), 0);
+    if (compiledSum > purchased) {
+      mismatches.push(`Line ${ln.id} compiled ${compiledSum} > purchased ${purchased}`);
+    }
+    if (ln.service_type === "compare") {
+      for (const b of lineBatches) {
+        if (Number(b.compiled_qty) !== purchased) {
+          mismatches.push(`Compare batch ${b.batch_code} compiled ${b.compiled_qty} != purchased ${purchased}`);
+        }
+      }
+    }
+  }
+  for (const t of tasks) {
+    if (t.sampling_disposition === "uninspected_custody_only") {
+      mismatches.push(`Task ${t.id} improperly targets uninspected_custody_only item ${t.item_code}`);
+    }
+  }
+  if (manualQuoteClaim) {
+    const paidCharges = charges
+      .filter((c) => Boolean(c.is_paid))
+      .reduce((s, c) => s + Number(c.amount_cents), 0);
+    if (paidCharges < Number(manualQuoteClaim.quote_total_cents)) {
+      mismatches.push(
+        `Paid charges (${paidCharges}) < accepted manual quote total (${manualQuoteClaim.quote_total_cents})`,
+      );
+    }
+  }
+
+  return {
+    order_id: order.id,
+    order_public_no: order.public_no,
+    order_state: order.state,
+    manual_quote_claim: manualQuoteClaim,
+    charges,
+    lines,
+    compiled_batches: batches,
+    active_tasks: tasks,
+    uninspected_custody_items: uninspectedItems,
+    scope_consistent: mismatches.length === 0,
+    mismatches,
+  };
+}
+
+export async function listStaffQueue(db: DB, actor: Actor, rawQuery: unknown) {
+  role(actor, "receiver", "warehouse_admin", "inspector", "reviewer", "super_admin");
+  const query = staffQueueQuerySchema.parse(rawQuery);
+  const scoped = await resolveScopedWarehouses(db, actor);
+  if (query.warehouse_id) {
+    await assertWarehouseAccess(db, actor, query.warehouse_id);
+  }
+
+  const batches = (
+    await db.query<Record<string, any>>(
+      `SELECT ctb.*, o.public_no AS order_public_no, o.state AS order_state,
+              spv.selection_method, spv.plan_version, w.warehouse_code, w.name_zh AS warehouse_name_zh
+       FROM compiled_task_batches ctb
+       JOIN orders o ON o.id = ctb.order_id
+       JOIN sampling_plan_versions spv ON spv.id = ctb.plan_version_id
+       LEFT JOIN warehouses w ON w.id = ctb.warehouse_id
+       WHERE ctb.status <> 'cancelled'
+         AND ($1::uuid IS NULL OR ctb.warehouse_id = $1)
+         AND ($2::uuid[] IS NULL OR ctb.warehouse_id IS NULL OR ctb.warehouse_id = ANY($2::uuid[]))
+         AND ($3::text IS NULL OR ctb.service_type = $3)
+       ORDER BY ctb.batch_sla_due_at ASC NULLS LAST, ctb.compiled_at DESC
+       LIMIT $4`,
+      [query.warehouse_id ?? null, scoped, query.service_type ?? null, query.limit],
+    )
+  ).rows;
+
+  const tasks = (
+    await db.query<Record<string, any>>(
+      `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.assignee_id, t.state, t.revision,
+              t.warehouse_id, t.required_skill_code, t.compiled_batch_id, t.compiled_modules,
+              t.required_device_roles, t.calibration_verified, t.batch_sla_due_at,
+              o.id AS order_id, o.public_no AS order_public_no, o.state AS order_state,
+              st.code AS service_type, c.slug AS category_code, wi.code AS item_code, p.code AS package_code
+       FROM inspection_tasks t
+       JOIN order_lines ol ON ol.id = t.order_line_id
+       JOIN orders o ON o.id = ol.order_id
+       JOIN service_offers so ON so.id = ol.offer_id
+       JOIN service_types st ON st.id = so.service_type_id
+       JOIN categories c ON c.id = ol.category_id
+       LEFT JOIN order_line_item_links olil ON olil.id = t.assignment_id
+       LEFT JOIN warehouse_items wi ON wi.id = olil.item_id
+       LEFT JOIN packages p ON p.id = wi.package_id
+       WHERE t.state <> 'VOID'
+         AND ($1::uuid IS NULL OR COALESCE(t.warehouse_id, p.warehouse_id) = $1)
+         AND ($2::uuid[] IS NULL OR COALESCE(t.warehouse_id, p.warehouse_id) IS NULL OR COALESCE(t.warehouse_id, p.warehouse_id) = ANY($2::uuid[]))
+         AND ($3::text IS NULL OR st.code = $3)
+         AND ($4::text IS NULL OR t.state = $4)
+       ORDER BY COALESCE(t.batch_sla_due_at, o.sla_due_at) ASC NULLS LAST, t.id ASC
+       LIMIT $5`,
+      [query.warehouse_id ?? null, scoped, query.service_type ?? null, query.state ?? null, query.limit],
+    )
+  ).rows;
+
+  return { batches, tasks };
+}
+
+export async function getCustomerOrderExceptionDetail(
+  db: DB,
+  actor: Actor,
+  orderRef: string,
+  exceptionId: string,
+) {
+  const orgId = organization(actor);
+  const isUuid = /^[a-f0-9-]{36}$/i.test(orderRef);
+  const order = await one<Record<string, any>>(
+    db,
+    isUuid
+      ? `SELECT * FROM orders WHERE id = $1 AND org_id = $2`
+      : `SELECT * FROM orders WHERE public_no = $1 AND org_id = $2`,
+    [orderRef, orgId],
+  );
+
+  const recExc =
+    (
+      await db.query<Record<string, any>>(
+        `SELECT re.*, p.code AS package_code, t.public_no AS ticket_no, t.state AS ticket_state, t.details AS ticket_details
+         FROM receiving_exceptions re
+         LEFT JOIN packages p ON p.id = re.package_id
+         LEFT JOIN tickets t ON t.id = re.ticket_id
+         WHERE re.id = $1 AND re.org_id = $2 AND (re.order_id = $3 OR re.order_id IS NULL)`,
+        [exceptionId, orgId, order.id],
+      )
+    ).rows[0] ?? null;
+
+  const ticketExc =
+    recExc?.ticket_id
+      ? null
+      : (
+          await db.query<Record<string, any>>(
+            `SELECT * FROM tickets WHERE id = $1 AND org_id = $2 AND order_id = $3`,
+            [exceptionId, orgId, order.id],
+          )
+        ).rows[0] ?? null;
+
+  guard(recExc || ticketExc, "NOT_FOUND", "Order exception case not found.", 404);
+
+  const blocks = (
+    await db.query<Record<string, any>>(
+      `SELECT id, reason, object_key, opened_at, resolved_at FROM order_blocks WHERE order_id = $1 ORDER BY opened_at DESC`,
+      [order.id],
+    )
+  ).rows;
+
+  const mediaIds: string[] = [...(recExc?.evidence_media_ids ?? ticketExc?.details?.evidence_ids ?? [])].filter(
+    (x) => typeof x === "string",
+  );
+  const evidenceMedia =
+    mediaIds.length > 0
+      ? (
+          await db.query<{ id: string; kind: string; sha256: string; status: string }>(
+            `SELECT id, kind, sha256, status FROM media_assets WHERE id = ANY($1::uuid[]) AND org_id = $2`,
+            [mediaIds, orgId],
+          )
+        ).rows
+      : [];
+
+  return {
+    order: {
+      id: order.id,
+      public_no: order.public_no,
+      state: order.state,
+      revision: order.revision,
+    },
+    exception: recExc ?? ticketExc,
+    kind: recExc ? "receiving_exception" : "ticket",
+    order_blocks: blocks,
+    evidence_media: evidenceMedia,
+    available_actions: {
+      mismatch_response_path: `/api/v1/orders/${order.id}/mismatch-response`,
+      convert_to_two_path: `/api/v1/orders/${order.id}/convert-to-two`,
+      extend_path: `/api/v1/orders/${order.id}/extend`,
+    },
+  };
+}

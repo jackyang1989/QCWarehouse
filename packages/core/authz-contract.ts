@@ -83,6 +83,8 @@ export const ACTION_CATALOG = {
 
   "warehouse.intake": { domain: "warehouse", roles: staffAccess.intake, requiresWarehouseScope: true },
   "warehouse.identify": { domain: "warehouse", roles: ["receiver", "warehouse_admin"], requiresWarehouseScope: true },
+  "warehouse.sampling": { domain: "warehouse", roles: ["receiver", "warehouse_admin", "inspector", "super_admin"], requiresWarehouseScope: true },
+  "warehouse.task_compile": { domain: "warehouse", roles: ["receiver", "warehouse_admin", "super_admin"], requiresWarehouseScope: true },
   "warehouse.receiving_exception": { domain: "warehouse", roles: ["receiver", "warehouse_admin", "support", "super_admin"], requiresWarehouseScope: true },
   "warehouse.claim_decide": { domain: "warehouse", roles: ["receiver", "warehouse_admin", "super_admin"], requiresWarehouseScope: true },
   "warehouse.print": { domain: "warehouse", roles: staffAccess.intake, requiresWarehouseScope: true },

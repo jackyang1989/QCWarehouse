@@ -313,6 +313,18 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.WAREHOUSE_LOCATION_MISMATCH", "The selected storage location or workstation does not belong to the active warehouse.", "所选库位或工位不属于当前操作所属仓库，请重新核对。"),
   entry("error.DUPLICATE_WAYBILL_SCAN", "This carrier tracking number was already checked in; review the existing parcel instead of creating a duplicate.", "该卖家运单已完成入仓实收登记，请直接查看已有包裹记录，系统禁止重复建包。"),
   entry("error.LABEL_READBACK_REQUIRED_BEFORE_INSPECTION", "Complete physical barcode readback verification on all labeled items before entering the inspection queue.", "请先完成贴标实物的扫码回读核验，回读通过前禁止推进至质检执行队列。"),
+
+  // Wave 43 Physical Sampling Plans & Batch Task Compilation Error Codes
+  entry("error.SAMPLING_EXCEEDS_PURCHASED_SCOPE", "Selected sample count or module coverage exceeds the customer's paid scope quota.", "所选抽检件数或模块覆盖数量超出客户已购检测范围额度。"),
+  entry("error.SAMPLING_TARGET_MISSING", "Requested SKU, color, or size lacks enough identified candidates; silent substitution is forbidden.", "指定款式/颜色/尺码的已核身候选实物数量不足，系统禁止静默换样替代。"),
+  entry("error.SAMPLING_PLAN_ALREADY_LOCKED", "A sampling plan is already locked for this scope; silent re-rolling of candidates is forbidden.", "该委托范围已锁定选样计划或历史随机种子候选集，禁止重复锁样或重掷筛选。"),
+  entry("error.SAMPLING_CANDIDATES_INSUFFICIENT", "Insufficient identified, readback-verified physical candidates are available for this sampling or module constraint.", "满足当前抽检方式或独立样本模块（dedicated_sample）约束的已核身可用实物不足。"),
+  entry("error.ITEM_ALREADY_INSPECTED_NO_SILENT_REPLACE", "Inspection has already started or results exist for this sample; silent replacement is blocked.", "该实物已进入质检或已有实测记录，禁止静默替换样本（请按复测或异常流程处理）。"),
+  entry("error.REPLACEMENT_OUT_OF_SCOPE", "Replacement outside the originally approved SKU/group scope requires explicit customer or supervisor authorization.", "超出原批准规格/服务组范围的实物替换必须获得客户或主管显式授权。"),
+  entry("error.SAMPLING_PLAN_ALREADY_STARTED", "This sampling plan cannot be cancelled or recompiled because execution has already started or it was cancelled.", "该选样批次已开始执行或已撤销，无法再取消未开检计划或重新锁样。"),
+  entry("error.COMPARE_GROUP_INCOMPLETE", "Comparison group requires all ordered members to arrive and finish readback verification before compilation.", "比较组（compare）必须待全部对照样本齐套且完成核身回读后才可编译执行任务。"),
+  entry("error.CALIBRATION_EXPIRED_OR_MISSING", "Required warehouse device calibration or certified inspector skill grant is missing or expired.", "执行该批次所需的仓库设备校准或质检员技能资质已过期或未就绪。"),
+  entry("error.CANDIDATE_NOT_IDENTIFIED", "Selected physical unit must be identified, in custody, and label readback-verified before sampling.", "候选物理实物必须已完成收货核身、在库保管且通过标签扫码回读后方可入选抽检。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

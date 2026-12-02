@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { CustomerActions, CustomerDesk, DemoCheckout, NewOrder, OrderFulfillment, OrderView, ReportView, TrackView } from "./customer";
+import { CustomerOrderExceptionDetail } from "./customer-order-exception";
 import { CustomerInspectionCart } from "./customer-cart";
 import { CustomerManualQuotesDesk } from "./customer-manual-quotes";
 import { CustomerProductHistory } from "./customer-product-history";
@@ -220,6 +221,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   }
   else if(route.view==="customer-actions") content=<CustomerActions/>;
   else if(route.view==="customer-case") content=<CustomerCase key={route.recordId??route.id} id={route.recordId??route.id} order={route.recordId?route.id:undefined}/>;
+  else if(route.view==="order-exception"&&route.recordId) content=<CustomerOrderExceptionDetail key={route.recordId} orderRef={route.id} exceptionId={route.recordId}/>;
   else if((route.view==="order-quote"||route.view==="order-shipment")&&route.recordId) content=<OrderFulfillment key={route.recordId} order={route.id} id={route.recordId} kind={route.view==="order-quote"?"quotes":"shipments"}/>;
   else if(route.view==="report") content=<ReportView key={route.id} number={route.id} version={route.version}/>;
   else if(path==="/reports") content=<PublishedReports/>;

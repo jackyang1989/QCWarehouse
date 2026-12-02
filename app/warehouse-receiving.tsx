@@ -23,6 +23,7 @@ import {
   type Row,
 } from "./ui";
 import { StatusBanner } from "./admin-labels";
+import { WarehouseSamplingSection } from "./warehouse-sampling";
 import type { Actor } from "../packages/core/common";
 
 const STATE_LABEL_ZH: Record<string, string> = {
@@ -956,6 +957,8 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
           </div>
         </div>
       )}
+
+      {detail && parcel && <WarehouseSamplingSection packageId={String(parcel.id)} actor={actor} />}
     </>
   );
 }
