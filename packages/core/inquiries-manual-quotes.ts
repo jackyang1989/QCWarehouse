@@ -251,7 +251,7 @@ function verifyCodeHmac(challengeId: string, otp: string): string {
   return createHmac("sha256", pepper()).update(`${challengeId}:inquiry_verify:${otp}`).digest("hex");
 }
 
-async function supportQueueRecipients(db: DB, assigneeId: string | null) {
+export async function supportQueueRecipients(db: DB, assigneeId: string | null) {
   if (assigneeId) return [{ userId: assigneeId, kind: "staff" as const }];
   const { rows } = await db.query<{ user_id: string }>(
     `select distinct sr.user_id
@@ -794,13 +794,18 @@ export async function listAdminInquiries(
        lq.current_version as latest_quote_version,
        lq.currency as latest_quote_currency,
        lq.total_cents as latest_quote_total_cents,
-       lq.valid_until as latest_quote_valid_until
+       lq.valid_until as latest_quote_valid_until,
+       lq.converted_order_public_no as latest_order_public_no,
+       lq.claim_payment_status as latest_claim_payment_status
      from inquiry_requests ir
      join tickets t on t.id = ir.ticket_id
      left join users u on u.id = ir.assignee_id
      left join lateral (
-       select q.id, q.quote_no, q.status, q.current_version, q.currency, q.total_cents, q.valid_until
+       select q.id, q.quote_no, q.status, q.current_version, q.currency, q.total_cents, q.valid_until,
+              o.public_no as converted_order_public_no, smqc.payment_status as claim_payment_status
        from structured_manual_quotes q
+       left join structured_manual_quote_claims smqc on smqc.quote_id = q.id
+       left join orders o on o.id = coalesce(smqc.converted_order_id, q.converted_order_id)
        where q.inquiry_id = ir.id
        order by q.created_at desc, q.id desc
        limit 1
@@ -899,8 +904,16 @@ export async function getAdminInquiryDetail(db: DB, actor: Actor, inquiryId: str
        q.created_by, q.updated_by, q.submitted_by, q.submitted_at,
        q.approved_by, q.approved_at, q.sent_at,
        q.declined_at, q.declined_reason, q.withdrawn_at, q.withdrawn_reason,
-       q.superseded_by_quote_id, q.revision, q.created_at, q.updated_at
+       q.superseded_by_quote_id, q.claimed_by_user_id, q.claimed_at,
+       coalesce(smqc.converted_order_id, q.converted_order_id) as converted_order_id,
+       o.public_no as converted_order_public_no,
+       o.state as converted_order_state,
+       smqc.payment_status as claim_payment_status,
+       smqc.paid_at as claim_paid_at,
+       q.revision, q.created_at, q.updated_at
      from structured_manual_quotes q
+     left join structured_manual_quote_claims smqc on smqc.quote_id = q.id
+     left join orders o on o.id = coalesce(smqc.converted_order_id, q.converted_order_id)
      where q.inquiry_id = $1
      order by q.created_at desc, q.id desc`,
     [inquiryId],

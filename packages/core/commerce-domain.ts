@@ -1293,6 +1293,12 @@ export async function freezeCommerceQuoteReceivableLink(
   const loaded = await getCommerceCart(db, actor, cartId);
   const cart = loaded.cart;
   guard(
+    !cart.source_manual_quote_id,
+    "MANUAL_QUOTE_CART_IMMUTABLE",
+    "Manual-quote carts use the immutable quote snapshot and cannot bind ad-hoc receivable links.",
+    409,
+  );
+  guard(
     cart.status === "draft" || cart.status === "quoted",
     "CART_NOT_EDITABLE",
     `Cannot freeze quote receivable link for cart in status '${String(cart.status)}'.`,

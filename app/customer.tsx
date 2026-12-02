@@ -5111,7 +5111,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
           {(paymentState==="expired"||checkoutNotice?.expired)&&<>
             <p>The quote has expired. Review a new quote for this order.</p>
             {renewNotice&&<p className="notice" role="status">{renewNotice}</p>}
-            {paymentContext.data?.order?.commerce_cart_id?<Action primary run={async()=>{
+            {paymentContext.data?.commercial_snapshot?.source==="structured_manual_quote"?<Link className="button primary sm" href="/quotes">Request refreshed manual quote →</Link>:paymentContext.data?.order?.commerce_cart_id?<Action primary run={async()=>{
               setRenewNotice("");
               try {
                 await request("/orders/"+id+"/payment/renew-cart-quote","POST",{confirm_price_change:renewPriceConfirm});
@@ -5144,6 +5144,10 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
           {paymentState==="not_due"&&<p>{o.state==="draft"?"Calculate and accept a quote to create the inspection charge.":"There is no payable inspection charge for this order."}</p>}
           {paymentContext.data&&<div className="card flat stack-xs" style={{padding:12,marginTop:10}}>
             <strong>Frozen Commercial Snapshot &amp; Allocations</strong>
+            {paymentContext.data.commercial_snapshot?.source==="structured_manual_quote"&&<div className="small">
+              <Tag tone="blue">Manual Quote {paymentContext.data.commercial_snapshot.manual_quote_no} v{paymentContext.data.commercial_snapshot.manual_quote_version}</Tag>{" · "}
+              Inquiry <span className="code">{paymentContext.data.commercial_snapshot.inquiry_public_no}</span>
+            </div>}
             <div className="small muted">
               Merchant: {paymentContext.data.merchant_binding?.instance_code??"legacy_global"}
               {paymentContext.data.merchant_binding?.legal_name?` (${paymentContext.data.merchant_binding.legal_name})`:""}
@@ -6249,6 +6253,9 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
     })()}
     {isOrders&&<Panel title="Your orders">
       <>
+        <div className="actions" style={{marginBottom:10}}>
+          <Link className="button sm" href="/quotes">Structured Manual Quotes &amp; Claims →</Link>
+        </div>
         <div className="actions workspace-filters" style={{marginTop:0,marginBottom:12}} aria-label="Quick order status presets">
           {[
             ["","All orders"],

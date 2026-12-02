@@ -262,6 +262,18 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.ATTRIBUTION_QTY_MISMATCH", "Allocated quantities across candidate orders must equal the observed parcel item count.", "各候选订单分配件数之和必须与仓库实收清点件数一致。"),
   entry("error.DUPLICATE_ATTRIBUTION_TARGET", "Each candidate order or service group can only appear once per confirmation.", "单次归属确认中不可重复指定同一候选订单或服务组。"),
   entry("error.DESTINATION_REQUIRED", "Provide a domestic forward or seller return destination address for pre-report exit.", "选择退回商家或直发转寄时，请提供完整收件人与地址信息。"),
+
+  // Wave 39 Manual Quote Claim & Order Conversion Error Codes
+  entry("error.MANUAL_QUOTE_IDENTITY_MISMATCH", "This manual quote belongs to another verified email or customer account and cannot be claimed by your account.", "该人工报价绑定于其他已验证邮箱或客户账号，当前账号无权查看或认领。"),
+  entry("error.QUOTE_SUPERSEDED", "This manual quote version has been replaced by a newer revision. Open the latest quote version to continue.", "该报价版本已被运营团队发布的更新版本替代，请查看最新有效版本。"),
+  entry("error.QUOTE_DECLINED", "This manual quote was already declined and cannot be converted into an order.", "该人工报价已被拒绝，无法继续转为正式订单。"),
+  entry("error.QUOTE_WITHDRAWN", "This manual quote was withdrawn by the operations team.", "该人工报价已被运营团队撤回，不再有效。"),
+  entry("error.QUOTE_VERSION_MISMATCH", "The active manual quote version changed while you were reviewing it. Refresh and confirm the latest version.", "人工报价版本已更新，请刷新并确认最新报价版本后再提交。"),
+  entry("error.EXISTING_CART_CHOICE_REQUIRED", "Choose whether to keep your existing draft cart separate or clear it before claiming this manual quote.", "检测到您存在待结算购物车草稿，请明确选择“保留并单独建单”或“清空旧草稿后建单”。"),
+  entry("error.MANUAL_QUOTE_CURRENCY_UNSUPPORTED", "Only USD manual quotes are enabled for direct online payment conversion.", "当前仅支持美元（USD）人工报价在线转单支付，其他币种请联系客服线下/专项处理。"),
+  entry("error.INQUIRY_ALREADY_CONVERTED", "This inquiry has already been converted or closed.", "该咨询单已成交建单或关闭，无需重复认领。"),
+  entry("error.MANUAL_QUOTE_CART_IMMUTABLE", "Manual-quote carts are bound to the accepted quote version and cannot be repriced, released, or modified as a standard cart.", "人工报价关联的购物车已锁定至当前接受的报价版本，不可作为普通购物车改价、编辑服务组或释放。"),
+  entry("error.MANUAL_QUOTE_RENEWAL_REQUIRED", "This expired order originated from a structured manual quote. Contact support or request a refreshed manual quote rather than auto-repricing.", "该已过期订单来自结构化人工报价，不支持自动重算标准目录价格，请联系客服重新出具人工报价。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

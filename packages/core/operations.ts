@@ -101,6 +101,26 @@ export async function cancelOrder(db:DB,actor:Actor,id:string,rev:number) {
     where r.group_id=g.id and g.order_line_id=l.id and l.order_id=$1 and r.released_at is null`,[id]);
   await db.query("update order_blocks set resolved_at=now() where order_id=$1 and resolved_at is null",[id]);
   await db.query("update orders set state='cancelled',held_at=null,held_from_state=null,hold_reason=null,revision=revision+1 where id=$1",[id]);
+  if(!o.paid_at && o.structured_manual_quote_id) {
+    await db.query(
+      `update structured_manual_quote_claims set payment_status='cancelled',updated_at=now()
+       where converted_order_id=$1 and org_id=$2 and payment_status='awaiting_payment'`,
+      [id, org],
+    );
+    await db.query(
+      `update inquiry_requests ir set status='assigned',revision=ir.revision+1,updated_at=now()
+       from structured_manual_quotes q
+       where q.id=$1 and ir.id=q.inquiry_id and ir.status='accepted'`,
+      [o.structured_manual_quote_id],
+    );
+    if(o.commerce_cart_id) {
+      await db.query(
+        `update commerce_carts set status='abandoned',revision=revision+1,updated_at=now()
+         where id=$1 and org_id=$2 and status in ('draft','quoted')`,
+        [o.commerce_cart_id, org],
+      );
+    }
+  }
   await syncOrderSlaOnCancel(db,actor,id,"Customer cancelled order");
   if(o.paid_at && preview) {
     await db.query(

@@ -229,7 +229,7 @@ async function findActiveNonEmptyCart(
               COALESCE((SELECT sum(g.purchased_base_inspection_qty)::int FROM commerce_service_groups g WHERE g.cart_id = c.id AND g.org_id = c.org_id), 0) AS total_purchased_base_qty,
               COALESCE((SELECT sum(g.expected_inbound_qty)::int FROM commerce_service_groups g WHERE g.cart_id = c.id AND g.org_id = c.org_id), 0) AS total_expected_inbound_qty
        FROM commerce_carts c
-       WHERE c.org_id = $1 AND c.status IN ('draft', 'quoted')
+       WHERE c.org_id = $1 AND c.status IN ('draft', 'quoted') AND c.source_manual_quote_id IS NULL
        ORDER BY c.updated_at DESC${lockSql}`,
       [orgId],
     )
@@ -1224,7 +1224,7 @@ export async function claimAnonymousEstimateDraft(
       const emptyCart = firstRow(
         await db.query<{ id: string }>(
           `SELECT c.id FROM commerce_carts c
-           WHERE c.org_id = $1 AND c.status = 'draft'
+           WHERE c.org_id = $1 AND c.status = 'draft' AND c.source_manual_quote_id IS NULL
              AND NOT EXISTS(SELECT 1 FROM commerce_service_groups g WHERE g.cart_id = c.id AND g.org_id = c.org_id)
            ORDER BY c.updated_at DESC
            LIMIT 1

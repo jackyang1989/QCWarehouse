@@ -37,6 +37,7 @@ import { assertPublicEstimateRateLimit, calculatePublicMultiGroupEstimate, creat
 import { claimAnonymousEstimateDraft, listCustomerDraftClaims, previewAnonymousDraftClaim } from "./draft-claim";
 import { normalizeLocaleTag } from "./locale-contract";
 import { approveAndSendStructuredManualQuote, confirmGuestInquiryVerification, declinePublicManualQuoteByToken, getAdminInquiryDetail, getPublicManualQuoteByToken, listAdminInquiries, saveStructuredManualQuoteDraft, startGuestInquiryVerification, submitStructuredInquiry, submitStructuredManualQuote, updateAdminInquiry, withdrawStructuredManualQuote } from "./inquiries-manual-quotes";
+import { acceptManualQuoteSchema, declineMyManualQuote, declineMyManualQuoteSchema, executeAcceptManualQuote, getMyManualQuotePreview, listMyManualQuotes } from "./manual-quote-claims";
 import { addCartServiceGroup, addCartServiceGroupSchema, b2bProfileUpdateSchema, createCommerceCart, createCommerceCartSchema, freezeCartQuoteReceivableLinkSchema, freezeCommerceQuoteReceivableLink, getAdminCustomerB2bProfile, getCommerceCart, getCustomerB2bProfile, listCustomerProductHistory, precipitateCustomerProductHistory, precipitateHistoryProductSchema, resolveReceivingCodeAttribution, rotateCustomerReceivingCode, rotateReceivingCodeSchema, splitCustomerProductHistory, splitHistoryProductSchema, staffCustomerRestrictionSchema, updateAdminCustomerRestriction, updateCustomerB2bProfile, updateCustomerProductHistory, updateHistoryProductSchema } from "./commerce-domain";
 import { addCartFromHistorySchema, addCartFromProductHistory, applyCartModulesBatch, applyModulesBatchSchema, cartCheckoutSchema, deleteCartServiceGroup, duplicateCartServiceGroup, getActiveCustomerCart, getCustomerCommerceCatalog, listCustomerCallableGoldenSamples, listCustomerCommerceCarts, prepareCartCheckout, repriceCartSchema, repriceCommerceCart, updateCartServiceGroup, updateCartServiceGroupSchema, updateCommerceCart, updateCommerceCartSchema } from "./commerce-cart";
 import { cartPayInputSchema, executeCartPayment, executeRenewCartOrderQuote, getOrderPaymentContext, releaseExpiredCartCheckout, renewCartOrderQuoteSchema } from "./commerce-checkout";
@@ -3539,6 +3540,34 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       return json(claimed,claimed&&typeof claimed==="object"&&"idempotent_replay" in claimed?200:201);
     }
     return extraWrite(req,path,actor,parcelClaimJsonSchema,(db,a,b)=>submitParcelClaim(db,a,b),201);
+  }
+  if(method==="GET" && path==="/me/manual-quotes") {
+    return privateJson(await transaction(db=>listMyManualQuotes(db,actorRequired(actor))));
+  }
+  if(method==="GET" && path==="/me/manual-quotes/preview") {
+    const tokenParam=url.searchParams.get("token")?.trim();
+    const quoteIdParam=url.searchParams.get("quote_id")?.trim();
+    const quoteNoParam=url.searchParams.get("quote_no")?.trim();
+    return privateJson(await transaction(db=>getMyManualQuotePreview(db,actorRequired(actor),{
+      ...(tokenParam?{token:z.string().trim().min(32).max(128).parse(tokenParam)}:{}),
+      ...(quoteIdParam?{quoteId:idSchema.parse(quoteIdParam)}:{}),
+      ...(quoteNoParam?{quoteNo:z.string().trim().min(3).max(64).parse(quoteNoParam)}:{}),
+    })));
+  }
+  const myManualQuoteDetailMatch=path.match(/^\/me\/manual-quotes\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && myManualQuoteDetailMatch) {
+    return privateJson(await transaction(db=>getMyManualQuotePreview(db,actorRequired(actor),{quoteId:idSchema.parse(myManualQuoteDetailMatch[1])})));
+  }
+  if(method==="POST" && path==="/me/manual-quotes/accept") {
+    csrf(req,"session");
+    const a=actorRequired(actor);
+    const key=idSchema.parse(req.headers.get("idempotency-key"));
+    const body=acceptManualQuoteSchema.parse(await input(req));
+    return privateJson(await executeAcceptManualQuote(a,body,{scope:`${a.id}:POST:${path}`,key}));
+  }
+  const myManualQuoteDeclineMatch=path.match(/^\/me\/manual-quotes\/([a-f0-9-]{36})\/decline$/i);
+  if(method==="POST" && myManualQuoteDeclineMatch) {
+    return extraWrite(req,path,actor,declineMyManualQuoteSchema,(db,a,b)=>declineMyManualQuote(db,a,idSchema.parse(myManualQuoteDeclineMatch[1]),b));
   }
   if(method==="POST" && path==="/me/commerce/carts") {
     return extraWrite(req,path,actor,createCommerceCartSchema,(db,a,b)=>createCommerceCart(db,a,b),201);

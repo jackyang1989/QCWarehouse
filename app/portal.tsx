@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { CustomerActions, CustomerDesk, DemoCheckout, NewOrder, OrderFulfillment, OrderView, ReportView, TrackView } from "./customer";
 import { CustomerInspectionCart } from "./customer-cart";
+import { CustomerManualQuotesDesk } from "./customer-manual-quotes";
 import { CustomerProductHistory } from "./customer-product-history";
 import { AdminDesk, LogisticsConfiguration, LogisticsDesk, TaskView, WarehouseDesk, WarehouseDispatchBatch, WarehouseItemView, WarehousePackageView, WarehouseScan } from "./staff";
 import { AdminCustomerDetail, AdminCustomersDirectory } from "./admin-customers";
@@ -202,6 +203,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
       <Link className={demo?"button":"button primary"} href={withDestination("/login",customerDestination(target))}>Sign in as a customer</Link>
     </div></section>;
   else if(route.view==="customer-cart") content=<CustomerInspectionCart key={a.id+target} customerId={a.id}/>;
+  else if(route.view==="customer-manual-quotes") content=<CustomerManualQuotesDesk key={a.id+target}/>;
   else if(route.view==="product-history") content=<CustomerProductHistory key={a.id}/>;
   else if(route.view==="new-order") {
     const legacyMode=/[?&](?:draft|offer|legacy)=/.test(target);

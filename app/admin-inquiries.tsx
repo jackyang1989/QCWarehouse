@@ -30,6 +30,8 @@ type InquiryRow = {
   latest_quote_currency: string | null;
   latest_quote_total_cents: number | null;
   latest_quote_valid_until: string | null;
+  latest_order_public_no?: string | null;
+  latest_claim_payment_status?: string | null;
 };
 
 type InquiryListResp = {
@@ -63,6 +65,10 @@ type QuoteRecord = {
   sent_at: string | null;
   declined_reason: string | null;
   withdrawn_reason: string | null;
+  converted_order_id?: string | null;
+  converted_order_public_no?: string | null;
+  converted_order_state?: string | null;
+  claim_payment_status?: string | null;
 };
 
 type InquiryDetailResp = {
@@ -315,6 +321,11 @@ export function AdminInquiriesDesk({ actor }: { actor: Actor }) {
                         <div>
                           <span className="code">{row.latest_quote_no}</span> v{row.latest_quote_version} · {row.latest_quote_status}
                           <div className="small muted">{fmtMoney(row.latest_quote_total_cents, row.latest_quote_currency)}</div>
+                          {row.latest_order_public_no && (
+                            <div className="small">
+                              订单 <Link className="code" href={`/admin/orders/${row.latest_order_public_no}`}>{row.latest_order_public_no}</Link> · {row.latest_claim_payment_status ?? "awaiting_payment"}
+                            </div>
+                          )}
                         </div>
                       ) : "—"}
                     </td>
@@ -359,6 +370,11 @@ export function AdminInquiriesDesk({ actor }: { actor: Actor }) {
                           总额：<strong>{fmtMoney(q.total_cents, q.currency)}</strong> · 有效期至：{q.valid_until ? new Date(q.valid_until).toLocaleString() : "—"}
                         </div>
                         <div className="small muted">{q.scope_summary_zh}</div>
+                        {q.converted_order_public_no && (
+                          <div className="small">
+                            关联正式委托：<Link className="code" href={`/admin/orders/${q.converted_order_public_no}`}>{q.converted_order_public_no}</Link>（{q.converted_order_state ?? "—"} / 付款状态：{q.claim_payment_status ?? "awaiting_payment"}）
+                          </div>
+                        )}
                         {q.declined_reason && <div className="small">拒绝原因：{q.declined_reason}</div>}
                         {q.withdrawn_reason && <div className="small">撤回原因：{q.withdrawn_reason}</div>}
                         <div className="actions">

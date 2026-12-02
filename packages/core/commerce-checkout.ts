@@ -44,7 +44,7 @@ export const renewCartOrderQuoteSchema = z
   })
   .strict();
 
-type ResolvedOfferTemplate = {
+export type ResolvedOfferTemplate = {
   offer_id: string;
   category_id: string;
   category_slug: string;
@@ -53,7 +53,7 @@ type ResolvedOfferTemplate = {
   business_days: number;
 };
 
-type FrozenMerchantBinding = {
+export type FrozenMerchantBinding = {
   merchantInstanceId: string | null;
   instanceCode: string | null;
   legalEntityId: string | null;
@@ -176,7 +176,7 @@ function computeCommercialFingerprint(
   );
 }
 
-async function resolveOfferTemplateForGroup(
+export async function resolveOfferTemplateForGroup(
   db: DB,
   productTypeId: string,
   serviceType: string,
@@ -415,7 +415,7 @@ async function findOpenStripeAttemptIdsForOrder(db: DB, orderId: string, orgId: 
   ).rows.map((r) => String(r.id));
 }
 
-async function resolveFrozenMerchantBinding(
+export async function resolveFrozenMerchantBinding(
   db: Pick<DB, "query">,
   channel: "stripe" | "paypal_manual",
 ): Promise<FrozenMerchantBinding> {
@@ -534,7 +534,7 @@ async function resolveFrozenMerchantBinding(
   };
 }
 
-async function validateAndResolveCheckoutTerms(
+export async function validateAndResolveCheckoutTerms(
   db: DB,
   termsVersionId?: string | null,
   termsVersionIds?: string[],
@@ -734,6 +734,12 @@ export async function executeCartPayment(
           )
         ).rows[0];
         guard(cartRow, "CART_NOT_FOUND", "Commerce cart not found.", 404);
+        guard(
+          !cartRow.source_manual_quote_id,
+          "MANUAL_QUOTE_CART_IMMUTABLE",
+          "Structured manual quote carts are settled through the converted order and cannot be repriced via cart checkout.",
+          409,
+        );
         guard(
           cartRow.status !== "expired" && cartRow.status !== "abandoned",
           "CART_EXPIRED",
@@ -1628,6 +1634,44 @@ export async function settleCommerceCartOnPaymentConfirmed(
     if (paidOrderRow?.paid_at && hasProfile) {
       await ensureOrderSendItemsInitialized(db, params.orderId, params.orgId, null);
     }
+    if (paidOrderRow?.paid_at) {
+      const smqRow = (
+        await db.query<{ structured_manual_quote_id: string | null; public_no: string }>(
+          `SELECT structured_manual_quote_id, public_no FROM orders WHERE id = $1 AND org_id = $2`,
+          [params.orderId, params.orgId],
+        )
+      ).rows[0];
+      if (smqRow?.structured_manual_quote_id) {
+        const claimUpdated = (
+          await db.query<{ inquiry_id: string; ticket_id: string }>(
+            `UPDATE structured_manual_quote_claims c
+             SET payment_status = 'paid', paid_at = COALESCE(c.paid_at, now()), updated_at = now()
+             FROM structured_manual_quotes q
+             WHERE c.converted_order_id = $1 AND c.org_id = $2 AND c.quote_id = q.id
+               AND c.payment_status <> 'paid'
+             RETURNING c.inquiry_id, q.ticket_id`,
+            [params.orderId, params.orgId],
+          )
+        ).rows[0];
+        if (claimUpdated) {
+          await db.query(
+            `UPDATE inquiry_requests
+             SET status = 'converted', revision = revision + 1, updated_at = now()
+             WHERE id = $1 AND status IN ('accepted', 'quote_sent')`,
+            [claimUpdated.inquiry_id],
+          );
+          await db.query(
+            `INSERT INTO ticket_events (id, ticket_id, actor_type, actor_id, kind, body, media_ids, original_locale)
+             VALUES ($1, $2, 'staff', null, 'internal_note', $3, '{}', 'en-US')`,
+            [
+              uuid(),
+              claimUpdated.ticket_id,
+              `Manual quote payment settled; order ${smqRow.public_no} activated and Send Your Items unlocked.`,
+            ],
+          );
+        }
+      }
+    }
   }
 }
 
@@ -1644,6 +1688,12 @@ export async function releaseExpiredCartCheckout(db: DB, actor: Actor, cartId: s
     )
   ).rows[0];
   guard(cart, "CART_NOT_FOUND", "Commerce cart not found.", 404);
+  guard(
+    !cart.source_manual_quote_id,
+    "MANUAL_QUOTE_CART_IMMUTABLE",
+    "Structured manual quote carts cannot be unlocked into draft editing via release-expired.",
+    409,
+  );
   guard(cart.status !== "converted", "ALREADY_PAID", "Paid converted carts cannot be released.", 409);
 
   if (cart.converted_order_id) {
@@ -1755,13 +1805,20 @@ export async function executeRenewCartOrderQuote(
           paid_at: string | null;
           customer_notes: string | null;
           commerce_cart_id: string | null;
+          structured_manual_quote_id: string | null;
         }>(
-          `SELECT id, public_no, state, paid_at, customer_notes, commerce_cart_id
+          `SELECT id, public_no, state, paid_at, customer_notes, commerce_cart_id, structured_manual_quote_id
            FROM orders WHERE id = $1 AND org_id = $2 FOR UPDATE`,
           [orderId, orgId],
         )
       ).rows[0];
       guard(order, "NOT_FOUND", "Order not found.", 404);
+      guard(
+        !order.structured_manual_quote_id,
+        "MANUAL_QUOTE_RENEWAL_REQUIRED",
+        "Expired structured manual quotes must be renewed or re-quoted by support rather than auto-repriced.",
+        409,
+      );
       guard(order.commerce_cart_id, "NOT_CART_ORDER", "This endpoint renews quotes only for cart-originated orders.", 400);
       guard(!order.paid_at, "ALREADY_PAID", "Paid orders do not require quote renewal.", 409);
       guard(

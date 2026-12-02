@@ -1420,6 +1420,7 @@ export async function listCustomerCommerceCarts(db: DB, actor: Actor) {
               (SELECT count(*)::int FROM commerce_service_groups g WHERE g.cart_id = c.id AND g.org_id = c.org_id) AS group_count
        FROM commerce_carts c
        WHERE c.org_id = $1
+         AND c.source_manual_quote_id IS NULL
        ORDER BY c.updated_at DESC
        LIMIT 30`,
       [orgId],
@@ -1434,7 +1435,7 @@ export async function getActiveCustomerCart(db: DB, actor: Actor, requestedCartI
     const requested = firstRow(
       await db.query<{ id: string }>(
         `SELECT id FROM commerce_carts
-         WHERE id = $1 AND org_id = $2 AND status IN ('draft', 'quoted')`,
+         WHERE id = $1 AND org_id = $2 AND status IN ('draft', 'quoted') AND source_manual_quote_id IS NULL`,
         [requestedCartId, orgId],
       ),
     );
@@ -1444,7 +1445,7 @@ export async function getActiveCustomerCart(db: DB, actor: Actor, requestedCartI
   const existing = firstRow(
     await db.query<{ id: string }>(
       `SELECT id FROM commerce_carts
-       WHERE org_id = $1 AND status IN ('draft', 'quoted')
+       WHERE org_id = $1 AND status IN ('draft', 'quoted') AND source_manual_quote_id IS NULL
        ORDER BY updated_at DESC
        LIMIT 1`,
       [orgId],
@@ -1493,6 +1494,12 @@ export async function updateCommerceCart(
     ]),
   );
   guard(cur, "CART_NOT_FOUND", "Commerce cart not found.", 404);
+  guard(
+    !cur.source_manual_quote_id,
+    "MANUAL_QUOTE_CART_IMMUTABLE",
+    "Manual-quote carts are bound to the accepted quote version and cannot be updated.",
+    409,
+  );
   guard(
     cur.status === "draft" || cur.status === "quoted",
     "CART_NOT_EDITABLE",
@@ -1547,12 +1554,23 @@ export async function assertCartEditableForGroupMutation(
   orgId: string,
 ): Promise<{ id: string; status: string; converted_order_id: string | null }> {
   const cart = firstRow(
-    await db.query<{ id: string; status: string; converted_order_id: string | null }>(
-      `SELECT id, status, converted_order_id FROM commerce_carts WHERE id = $1 AND org_id = $2 FOR UPDATE`,
+    await db.query<{
+      id: string;
+      status: string;
+      converted_order_id: string | null;
+      source_manual_quote_id: string | null;
+    }>(
+      `SELECT id, status, converted_order_id, source_manual_quote_id FROM commerce_carts WHERE id = $1 AND org_id = $2 FOR UPDATE`,
       [cartId, orgId],
     ),
   );
   guard(cart, "CART_NOT_FOUND", "Commerce cart not found.", 404);
+  guard(
+    !cart.source_manual_quote_id,
+    "MANUAL_QUOTE_CART_IMMUTABLE",
+    "Manual-quote carts are frozen to the accepted quote version and cannot edit service groups.",
+    409,
+  );
   guard(
     cart.status === "draft" || cart.status === "quoted",
     "CART_NOT_EDITABLE",
@@ -2041,6 +2059,12 @@ export async function repriceCommerceCart(
   await assertOrgCommerceActive(db, orgId);
 
   const bundle = await loadOwnedCartBundle(db, orgId, cartId);
+  guard(
+    !bundle.cart.source_manual_quote_id,
+    "MANUAL_QUOTE_CART_IMMUTABLE",
+    "Manual-quote carts are bound to the accepted quote version and cannot be repriced.",
+    409,
+  );
   guard(
     bundle.cart.status === "draft" || bundle.cart.status === "quoted",
     "CART_NOT_EDITABLE",

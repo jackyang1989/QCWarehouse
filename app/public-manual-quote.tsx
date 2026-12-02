@@ -285,8 +285,21 @@ export function PublicManualQuotePage({ token, locale }: { token: string; locale
                   {isZh ? quote.claim_handoff_note_zh : quote.claim_handoff_note_en}
                 </p>
                 <div className="actions" style={{ marginTop: 12 }}>
-                  <Link className="button primary sm" href="/login">
-                    {isZh ? "登录客户工作区" : "Sign In to Workspace"}
+                  <Link
+                    className="button primary sm"
+                    href={
+                      quote.status === "sent"
+                        ? `/login?next=${encodeURIComponent(`/quotes/claim?quote=${quote.quote_no}`)}`
+                        : "/login"
+                    }
+                  >
+                    {quote.status === "sent"
+                      ? isZh
+                        ? "登录验证身份并认领报价"
+                        : "Sign In to Claim & Accept Quote"
+                      : isZh
+                        ? "登录客户工作区"
+                        : "Sign In to Workspace"}
                   </Link>
                   <Link className="button sm" href={hrefFor("/contact")}>
                     {isZh ? "联系客服调整范围" : "Contact Support to Adjust"}
