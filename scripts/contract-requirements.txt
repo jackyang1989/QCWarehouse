@@ -1,0 +1,4 @@
+# Contract verification dependencies (docs/contracts/check.py & tests/contract-check.test.py)
+# Kept separate from scripts/ocr-requirements.txt so OCR and contract dependencies stay clean.
+PyYAML==6.0.4
+jsonschema==4.25.1

@@ -1,58 +1,152 @@
 name: Core contract
+
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
-  pull_request:
 
 permissions:
   contents: read
 
+concurrency:
+  group: core-contract-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  APP_URL: http://localhost:3000
+  AUTH_OTP_PEPPER: ci-placeholder-pepper-do-not-use-in-production-32chars
+  QCW_DEMO: "0"
+  STRIPE_LIVE_ENABLED: "0"
+  REPORT_SHARING_ENABLED: "0"
+
 jobs:
-  verify:
+  python-contracts:
+    name: python-contracts
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: qcwarehouse
-          POSTGRES_PASSWORD: qcwarehouse-ci
-          POSTGRES_DB: qcw_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U qcwarehouse -d qcw_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
-    env:
-      TEST_DATABASE_URL: postgresql://qcwarehouse:qcwarehouse-ci@127.0.0.1:5432/qcw_test
-      APP_URL: http://localhost:3000
-      AUTH_OTP_PEPPER: ci-only-fixture-pepper-never-use-in-production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install locked Python contract & OCR dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r scripts/ocr-requirements.txt -r scripts/contract-requirements.txt
+      - name: Run Python contract gates
+        run: bash scripts/gate.sh python-contracts
+
+  node-checks:
+    name: node-checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 22
+          node-version: "22"
           package-manager-cache: false
-      - run: npm ci
-      - name: Validate documented contracts
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Run TypeScript & i18n checks
+        run: bash scripts/gate.sh node-checks
+
+  database:
+    name: database
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: qcwarehouse
+          POSTGRES_PASSWORD: qcwarehouse-ci-placeholder
+          POSTGRES_DB: qcw_empty_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U qcwarehouse -d qcw_empty_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      GATE_DATABASE_URL: postgresql://qcwarehouse:qcwarehouse-ci-placeholder@127.0.0.1:5432/qcw_empty_ci
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Run empty-DB migrations, verify.sql & immutable trigger assertions
+        run: bash scripts/gate.sh database
+
+  build:
+    name: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: postgresql://placeholder:placeholder@127.0.0.1:5432/qcw_build_placeholder
+      TEST_DATABASE_URL: postgresql://placeholder:placeholder@127.0.0.1:5432/qcw_test_placeholder
+      QCW_DEMO: "0"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Run production Next.js build
+        run: bash scripts/gate.sh build
+
+  integration:
+    name: integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: qcwarehouse
+          POSTGRES_PASSWORD: qcwarehouse-ci-placeholder
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U qcwarehouse -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgresql://qcwarehouse:qcwarehouse-ci-placeholder@127.0.0.1:5432/qcwarehouse_placeholder
+      GATE_TEST_ADMIN_URL: postgresql://qcwarehouse:qcwarehouse-ci-placeholder@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install locked Python OCR & contract dependencies
         run: |
-          python3 -m venv "$RUNNER_TEMP/qcw-contract"
-          "$RUNNER_TEMP/qcw-contract/bin/python" -m pip install 'PyYAML==6.0.1' 'jsonschema==4.23.0'
-          "$RUNNER_TEMP/qcw-contract/bin/python" docs/contracts/check.py
-          "$RUNNER_TEMP/qcw-contract/bin/python" tests/contract-check.test.py
-      - name: Migrate empty database and verify relations
-        run: |
-          DATABASE_URL="$TEST_DATABASE_URL" npm run db:migrate
-          psql "$TEST_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f docs/contracts/verify.sql
-      - name: Install the OCR runtime
-        run: |
-          python3 -m venv "$RUNNER_TEMP/qcw-ocr"
-          "$RUNNER_TEMP/qcw-ocr/bin/python" -m pip install -r scripts/ocr-requirements.txt
-          echo "$RUNNER_TEMP/qcw-ocr/bin" >> "$GITHUB_PATH"
-      - run: npm run test:integration
-      - run: npm run build
-      - run: npm run check
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r scripts/ocr-requirements.txt -r scripts/contract-requirements.txt
+      - name: Run full integration test suite
+        run: bash scripts/gate.sh integration
