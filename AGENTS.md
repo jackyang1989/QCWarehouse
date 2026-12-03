@@ -69,7 +69,8 @@
 
 - **提交前必须运行统一门禁**：所有 Agent 提交前必须运行 `scripts/gate.sh`（详见 [docs/ci-gate.md](docs/ci-gate.md)），并与 GitHub Actions CI（[`.github/workflows/core-contract.yml`](.github/workflows/core-contract.yml)）保持同一套门禁入口；本地 `.venv` 仅用于开发便利，不替代干净 CI 环境的权威结果。
 - **严禁放宽或绕过门禁**：不得为了通过检查而修改、削弱或跳过任何现有门禁脚本、契约校验、断言或测试用例；遇到失败必须如实报告原因与日志位置。
-- **分支开发与 PR 合并**：所有开发须在独立分支上进行（如 `wave/*`、`ci/*`），推送分支并通过 Pull Request 合并到 `main`，不直接向 `main` 推送未经门禁验证的提交。
+- **开工前切分支**：先 `git fetch origin`；若工作区有未提交改动，执行 `git switch -c wave/<任务名>`（改动随之带过去）；若工作区干净，执行 `git switch -c wave/<任务名> origin/main`。禁止在 `main` 上直接提交，禁止 `git reset --hard` 与 force push。
+- **完工后自动提 PR 并挂 Auto-merge**：推送独立分支 `git push -u origin wave/<任务名>` 后，直接执行 `gh pr create --fill && gh pr merge --auto --squash`（仓库已开启 **Allow auto-merge** 与 **Automatically delete head branches**），由 GitHub Actions 5 项 CI 全绿后自动 Squash 合并进 `main` 并清理旧分支，无需人工手动点击。严禁修改分支保护等仓库设置；若推送或 PR 被拒绝，立即停下来报告原因，不得绕过。
 
 <!-- BEGIN:nextjs-agent-rules -->
 
