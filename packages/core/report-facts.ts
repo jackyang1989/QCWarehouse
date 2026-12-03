@@ -1,0 +1,2231 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import { type DB } from "../db";
+import { audit, guard, lock, one, uuid, type Actor } from "./common";
+import { assertAllowedWording } from "./inspection";
+import { resolveTaskWarehouseId } from "./inspection-workbench";
+import { assertWarehouseAccess } from "./label-templates";
+import { requireStaffPermission } from "./rbac-admin";
+
+export const REPORT_KINDS = [
+  "product_inspection",
+  "sample_comparison",
+  "golden_sample_matching",
+] as const;
+export type ReportKind = (typeof REPORT_KINDS)[number];
+
+export const REPORT_LOCALES = ["en-US", "zh-CN"] as const;
+export type ReportLocale = (typeof REPORT_LOCALES)[number];
+
+export const REPORT_ARTIFACT_KINDS = ["pdf", "online_document"] as const;
+export type ReportArtifactKind = (typeof REPORT_ARTIFACT_KINDS)[number];
+
+export const RENDER_FAILURE_STAGES = [
+  "build_document",
+  "render",
+  "upload",
+  "verify",
+] as const;
+export type RenderFailureStage = (typeof RENDER_FAILURE_STAGES)[number];
+
+export const REPORT_FACT_SCHEMA_VERSION = "2026.1.0";
+export const REPORT_GENERATOR_VERSION = "qcw-report-facts/1.0.0";
+export const DEFAULT_TEMPLATE_SEMANTIC_VERSION = "tpl-qcw-report-v1.0.0";
+
+const ZERO_UUID = "00000000-0000-0000-0000-000000000000";
+
+const translationEntrySchema = z.object({
+  source_key: z.string().trim().min(1).max(200),
+  source_text: z.string().trim().min(1).max(2000).optional(),
+  translated_text: z.string().trim().min(1).max(2000),
+  source_kind: z.enum(["human", "ai_verified", "glossary", "passthrough"]).default("human"),
+});
+
+const customerToleranceSchema = z.object({
+  target: z.number().finite(),
+  plus: z.number().finite().nonnegative(),
+  minus: z.number().finite().nonnegative(),
+  unit: z.string().trim().min(1).max(24),
+});
+
+export const freezeReportFactsSchema = z.object({
+  order_line_id: z.string().uuid(),
+  compiled_batch_id: z.string().uuid().nullable().optional(),
+  service_group_id: z.string().uuid().nullable().optional(),
+  report_kind: z.enum(REPORT_KINDS),
+  template_semantic_version: z.string().trim().min(1).max(120).optional(),
+  render_template_version: z.string().trim().min(1).max(120).optional(),
+  artifact_kinds: z.array(z.enum(REPORT_ARTIFACT_KINDS)).min(1).max(2).optional(),
+  terminology_versions: z.record(z.string(), z.string().trim().min(1).max(60)).optional(),
+  locale_translations: z.record(z.string(), z.array(translationEntrySchema)).optional(),
+  customer_supplied_tolerances: z.record(z.string(), customerToleranceSchema).optional(),
+});
+
+export const supplementReportLocaleSchema = z.object({
+  locale: z.enum(REPORT_LOCALES),
+  artifact_kinds: z.array(z.enum(REPORT_ARTIFACT_KINDS)).min(1).max(2).optional(),
+  render_template_version: z.string().trim().min(1).max(120).optional(),
+  terminology_versions: z.record(z.string(), z.string().trim().min(1).max(60)).optional(),
+  translations: z.array(translationEntrySchema).optional(),
+});
+
+export const refreshVariantTranslationsSchema = z.object({
+  translations: z.array(translationEntrySchema).min(0).max(500),
+  terminology_versions: z.record(z.string(), z.string().trim().min(1).max(60)).optional(),
+  render_template_version: z.string().trim().min(1).max(120).optional(),
+});
+
+export const enqueueRenderJobSchema = z.object({
+  render_template_version: z.string().trim().min(1).max(120).optional(),
+});
+
+export const claimRenderJobSchema = z.object({
+  worker_id: z.string().trim().min(2).max(120),
+  lease_seconds: z.number().int().min(15).max(3600).default(300),
+});
+
+export const completeRenderJobSchema = z.object({
+  worker_id: z.string().trim().min(2).max(120),
+  storage_object_id: z.string().uuid(),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  page_count: z.number().int().min(1).max(5000).nullable().optional(),
+});
+
+export const failRenderJobSchema = z.object({
+  worker_id: z.string().trim().min(2).max(120),
+  failure_stage: z.enum(RENDER_FAILURE_STAGES),
+  error_code: z.string().trim().min(2).max(80),
+  error_message: z.string().trim().min(1).max(1000),
+});
+
+export const reviewVariantQaSchema = z.object({
+  decision: z.enum(["approve", "return"]),
+  note: z.string().trim().max(500).optional(),
+});
+
+export const publishVariantSchema = z.object({
+  note: z.string().trim().max(500).optional(),
+});
+
+/**
+ * Deterministic canonical JSON serialization:
+ * - Recursively sorts object keys lexicographically
+ * - Drops undefined object properties
+ * - Serializes Date instances as ISO strings
+ * - Preserves array element order
+ */
+export function canonicalJson(value: unknown): string {
+  if (value === null) return "null";
+  if (value === undefined) return "null";
+  if (typeof value === "boolean" || typeof value === "number") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (value instanceof Date) {
+    return JSON.stringify(value.toISOString());
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(String(value));
+}
+
+export function sha256Canonical(value: unknown): string {
+  return createHash("sha256").update(canonicalJson(value)).digest("hex");
+}
+
+function normalizeLocaleList(raw: unknown): ReportLocale[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ReportLocale[] = [];
+  for (const item of raw) {
+    if ((item === "en-US" || item === "zh-CN") && !out.includes(item)) {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function containsCjk(text: string): boolean {
+  return /[\u3400-\u9fff\uf900-\ufaff]/.test(text);
+}
+
+function roundMetricValue(v: number): number {
+  return Math.round(v * 10000) / 10000;
+}
+
+function parseNumericTypedValue(typedValue: unknown): number | null {
+  if (typeof typedValue === "number" && Number.isFinite(typedValue)) return typedValue;
+  if (typeof typedValue === "string") {
+    const trimmed = typedValue.trim();
+    if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return Number.isFinite(n) ? n : null;
+    }
+  }
+  if (typedValue && typeof typedValue === "object" && !Array.isArray(typedValue)) {
+    const obj = typedValue as Record<string, unknown>;
+    if (typeof obj.value === "number" && Number.isFinite(obj.value)) return obj.value;
+    if (typeof obj.measured === "number" && Number.isFinite(obj.measured)) return obj.measured;
+  }
+  return null;
+}
+
+type TranslatableSourceItem = {
+  source_key: string;
+  field: string;
+  text_zh: string | null;
+  text_en: string | null;
+};
+
+type VariantTranslationSnapshotItem = {
+  source_key: string;
+  field: string;
+  locale: ReportLocale;
+  source_text: string;
+  translated_text: string;
+  source_kind: string;
+};
+
+type VariantBlocker = {
+  code: "MISSING_LOCALE_TRANSLATION";
+  locale: ReportLocale;
+  source_key: string;
+  field: string;
+  message: string;
+};
+
+function buildLocaleTranslationState(
+  locale: ReportLocale,
+  translatableItems: TranslatableSourceItem[],
+  suppliedTranslations: Array<z.infer<typeof translationEntrySchema>>,
+): {
+  translation_snapshot: VariantTranslationSnapshotItem[];
+  translation_snapshot_hash: string;
+  blockers: VariantBlocker[];
+  render_status: "pending_translation" | "ready_to_render";
+} {
+  const suppliedByKey = new Map<string, z.infer<typeof translationEntrySchema>>();
+  for (const t of suppliedTranslations) {
+    assertAllowedWording(t.translated_text);
+    if (t.source_text) assertAllowedWording(t.source_text);
+    suppliedByKey.set(t.source_key, t);
+  }
+
+  const snapshot: VariantTranslationSnapshotItem[] = [];
+  const blockers: VariantBlocker[] = [];
+
+  for (const item of translatableItems) {
+    const supplied = suppliedByKey.get(item.source_key);
+    if (supplied) {
+      snapshot.push({
+        source_key: item.source_key,
+        field: item.field,
+        locale,
+        source_text: supplied.source_text ?? item.text_zh ?? item.text_en ?? "",
+        translated_text: supplied.translated_text,
+        source_kind: supplied.source_kind,
+      });
+      continue;
+    }
+
+    if (locale === "en-US") {
+      if (item.text_en && item.text_en.trim().length > 0 && !containsCjk(item.text_en)) {
+        snapshot.push({
+          source_key: item.source_key,
+          field: item.field,
+          locale,
+          source_text: item.text_zh ?? item.text_en,
+          translated_text: item.text_en.trim(),
+          source_kind: "passthrough",
+        });
+      } else if (item.text_zh && item.text_zh.trim().length > 0) {
+        blockers.push({
+          code: "MISSING_LOCALE_TRANSLATION",
+          locale,
+          source_key: item.source_key,
+          field: item.field,
+          message: `Missing en-US translation for ${item.source_key} (${item.field}).`,
+        });
+      }
+    } else {
+      // zh-CN
+      if (item.text_zh && item.text_zh.trim().length > 0) {
+        snapshot.push({
+          source_key: item.source_key,
+          field: item.field,
+          locale,
+          source_text: item.text_en ?? item.text_zh,
+          translated_text: item.text_zh.trim(),
+          source_kind: "passthrough",
+        });
+      } else if (item.text_en && item.text_en.trim().length > 0) {
+        blockers.push({
+          code: "MISSING_LOCALE_TRANSLATION",
+          locale,
+          source_key: item.source_key,
+          field: item.field,
+          message: `Missing zh-CN translation for ${item.source_key} (${item.field}).`,
+        });
+      }
+    }
+  }
+
+  // Include any extra supplied entries deterministically sorted by source_key
+  const coveredKeys = new Set(snapshot.map((s) => s.source_key));
+  for (const [k, s] of [...suppliedByKey.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (!coveredKeys.has(k)) {
+      snapshot.push({
+        source_key: k,
+        field: "custom",
+        locale,
+        source_text: s.source_text ?? s.translated_text,
+        translated_text: s.translated_text,
+        source_kind: s.source_kind,
+      });
+    }
+  }
+
+  snapshot.sort((a, b) => a.source_key.localeCompare(b.source_key));
+  blockers.sort((a, b) => a.source_key.localeCompare(b.source_key));
+
+  return {
+    translation_snapshot: snapshot,
+    translation_snapshot_hash: sha256Canonical(snapshot),
+    blockers,
+    render_status: blockers.length > 0 ? "pending_translation" : "ready_to_render",
+  };
+}
+
+function extractTranslatableItemsFromFacts(facts: Record<string, unknown>): TranslatableSourceItem[] {
+  const items: TranslatableSourceItem[] = [];
+  const results = Array.isArray(facts.inspection_results)
+    ? (facts.inspection_results as Array<Record<string, unknown>>)
+    : [];
+  for (const r of results) {
+    const baseKey = `result:${String(r.task_id)}:${String(r.component)}:${String(r.item_key)}`;
+    const reason = typeof r.reason === "string" && r.reason.trim() ? r.reason.trim() : null;
+    if (reason) {
+      const isZh = containsCjk(reason);
+      items.push({
+        source_key: `${baseKey}:reason`,
+        field: "result.reason",
+        text_zh: isZh ? reason : null,
+        text_en: isZh ? null : reason,
+      });
+    }
+    if (typeof r.typed_value === "string" && r.typed_value.trim()) {
+      const tv = r.typed_value.trim();
+      const isZh = containsCjk(tv);
+      items.push({
+        source_key: `${baseKey}:typed_value`,
+        field: "result.typed_value",
+        text_zh: isZh ? tv : null,
+        text_en: isZh ? null : tv,
+      });
+    }
+  }
+
+  const defects = Array.isArray(facts.defects)
+    ? (facts.defects as Array<Record<string, unknown>>)
+    : [];
+  for (const d of defects) {
+    const defectNo = String(d.defect_no ?? d.id);
+    const noteZh = typeof d.note_zh === "string" && d.note_zh.trim() ? d.note_zh.trim() : null;
+    const noteEn = typeof d.note_en === "string" && d.note_en.trim() ? d.note_en.trim() : null;
+    if (noteZh || noteEn) {
+      items.push({
+        source_key: `defect:${defectNo}:note`,
+        field: "defect.note",
+        text_zh: noteZh,
+        text_en: noteEn,
+      });
+    }
+  }
+
+  const comparison =
+    facts.comparison && typeof facts.comparison === "object"
+      ? (facts.comparison as Record<string, unknown>)
+      : null;
+  if (comparison) {
+    const assessments = Array.isArray(comparison.assessments)
+      ? (comparison.assessments as Array<Record<string, unknown>>)
+      : [];
+    for (const a of assessments) {
+      const nz = typeof a.notes_zh === "string" && a.notes_zh.trim() ? a.notes_zh.trim() : null;
+      const ne = typeof a.notes_en === "string" && a.notes_en.trim() ? a.notes_en.trim() : null;
+      if (nz || ne) {
+        items.push({
+          source_key: `comparison_assessment:${String(a.id)}:notes`,
+          field: "comparison_assessment.notes",
+          text_zh: nz,
+          text_en: ne,
+        });
+      }
+    }
+    const sideBySide = Array.isArray(comparison.side_by_side_evidence)
+      ? (comparison.side_by_side_evidence as Array<Record<string, unknown>>)
+      : [];
+    for (const ev of sideBySide) {
+      const dz = typeof ev.diff_summary_zh === "string" && ev.diff_summary_zh.trim() ? ev.diff_summary_zh.trim() : null;
+      const de = typeof ev.diff_summary_en === "string" && ev.diff_summary_en.trim() ? ev.diff_summary_en.trim() : null;
+      if (dz || de) {
+        items.push({
+          source_key: `comparison_evidence:${String(ev.id)}:diff_summary`,
+          field: "comparison_evidence.diff_summary",
+          text_zh: dz,
+          text_en: de,
+        });
+      }
+    }
+  }
+
+  items.sort((a, b) => a.source_key.localeCompare(b.source_key));
+  return items;
+}
+
+async function resolveOrderLineScope(
+  db: DB,
+  orderLineId: string,
+  compiledBatchId?: string | null,
+) {
+  const line = (
+    await db.query<{
+      id: string;
+      order_id: string;
+      org_id: string;
+      offer_id: string;
+      category_id: string;
+      template_version_id: string;
+      quantity: number;
+      options: Record<string, unknown>;
+      attributes: Record<string, unknown>;
+      public_no: string;
+      order_state: string;
+      commercial_snapshot: Record<string, unknown> | null;
+      category_slug: string;
+      category_labels: Record<string, unknown>;
+      offer_sku_code: string;
+      offer_title: Record<string, unknown>;
+      template_key: string;
+      template_version: number;
+    }>(
+      `SELECT l.id, l.order_id, l.org_id, l.offer_id, l.category_id, l.template_version_id,
+              l.quantity, l.options, l.attributes,
+              o.public_no, o.state AS order_state, o.commercial_snapshot,
+              c.slug AS category_slug, c.labels AS category_labels,
+              so.sku_code AS offer_sku_code, so.title AS offer_title,
+              tv.template_key, tv.version AS template_version
+       FROM order_lines l
+       JOIN orders o ON o.id = l.order_id
+       JOIN categories c ON c.id = l.category_id
+       JOIN service_offers so ON so.id = l.offer_id
+       JOIN template_versions tv ON tv.id = l.template_version_id
+       WHERE l.id = $1`,
+      [orderLineId],
+    )
+  ).rows[0];
+  guard(line, "NOT_FOUND", `Order line '${orderLineId}' not found.`, 404);
+
+  type CompiledBatchRow = {
+    id: string;
+    batch_code: string;
+    order_id: string;
+    order_line_id: string;
+    org_id: string;
+    service_group_id: string | null;
+    plan_version_id: string;
+    warehouse_id: string | null;
+    service_type: string;
+    batch_no: number;
+    is_partial_batch: boolean;
+    purchased_qty: number;
+    compiled_qty: number;
+    uninspected_custody_qty: number;
+    status: string;
+  };
+  let batch: CompiledBatchRow | null = null;
+
+  if (compiledBatchId) {
+    batch =
+      (
+        await db.query<CompiledBatchRow>(
+          `SELECT id, batch_code, order_id, order_line_id, org_id, service_group_id,
+                  plan_version_id, warehouse_id, service_type, batch_no, is_partial_batch,
+                  purchased_qty, compiled_qty, uninspected_custody_qty, status
+           FROM compiled_task_batches
+           WHERE id = $1`,
+          [compiledBatchId],
+        )
+      ).rows[0] ?? null;
+    guard(batch, "NOT_FOUND", `Compiled task batch '${compiledBatchId}' not found.`, 404);
+    guard(
+      batch.order_line_id === line.id && batch.org_id === line.org_id,
+      "REPORT_BATCH_SCOPE_MISMATCH",
+      "Compiled task batch does not belong to the specified order line and organization.",
+      422,
+    );
+  }
+
+  let warehouseId: string | null = batch?.warehouse_id ?? null;
+  if (!warehouseId) {
+    const spRow = (
+      await db.query<{ warehouse_id: string | null }>(
+        `SELECT warehouse_id FROM sampling_plan_versions
+         WHERE order_line_id = $1 AND warehouse_id IS NOT NULL
+         ORDER BY plan_version DESC LIMIT 1`,
+        [orderLineId],
+      )
+    ).rows[0];
+    warehouseId = spRow?.warehouse_id ?? null;
+  }
+  if (!warehouseId) {
+    const taskRow = (
+      await db.query<{ id: string; warehouse_id: string | null }>(
+        `SELECT id, warehouse_id FROM inspection_tasks
+         WHERE order_line_id = $1 AND state <> 'VOID'
+         ORDER BY id ASC LIMIT 1`,
+        [orderLineId],
+      )
+    ).rows[0];
+    if (taskRow) {
+      warehouseId = taskRow.warehouse_id ?? (await resolveTaskWarehouseId(db, taskRow.id));
+    }
+  }
+
+  return { line, batch, warehouseId };
+}
+
+async function resolveOrderReportLocaleSet(
+  db: DB,
+  orderId: string,
+  commercialSnapshot: Record<string, unknown> | null,
+): Promise<{
+  report_locale_set: ReportLocale[];
+  primary_report_locale: ReportLocale;
+  locale_set_source: "order_commercial_snapshot" | "quote_receivable_snapshot" | "platform_default";
+}> {
+  // 1. Check orders.commercial_snapshot
+  if (commercialSnapshot && typeof commercialSnapshot === "object") {
+    const snapLocales = normalizeLocaleList(commercialSnapshot.report_locale_set);
+    if (snapLocales.length > 0) {
+      const rawPrimary = commercialSnapshot.primary_report_locale;
+      const primary: ReportLocale =
+        (rawPrimary === "en-US" || rawPrimary === "zh-CN") && snapLocales.includes(rawPrimary)
+          ? rawPrimary
+          : snapLocales[0];
+      return {
+        report_locale_set: snapLocales,
+        primary_report_locale: primary,
+        locale_set_source: "order_commercial_snapshot",
+      };
+    }
+  }
+
+  // 2. Check commerce_quote_receivable_links
+  const linkRow = (
+    await db.query<{ report_locale_set: string[]; primary_report_locale: string }>(
+      `SELECT report_locale_set, primary_report_locale
+       FROM commerce_quote_receivable_links
+       WHERE order_id = $1 AND status <> 'voided'
+       ORDER BY created_at DESC LIMIT 1`,
+      [orderId],
+    )
+  ).rows[0];
+  if (linkRow) {
+    const linkLocales = normalizeLocaleList(linkRow.report_locale_set);
+    if (linkLocales.length > 0) {
+      const primary: ReportLocale =
+        (linkRow.primary_report_locale === "en-US" || linkRow.primary_report_locale === "zh-CN") &&
+        linkLocales.includes(linkRow.primary_report_locale)
+          ? linkRow.primary_report_locale
+          : linkLocales[0];
+      return {
+        report_locale_set: linkLocales,
+        primary_report_locale: primary,
+        locale_set_source: "quote_receivable_snapshot",
+      };
+    }
+  }
+
+  // 3. Platform default
+  return {
+    report_locale_set: ["en-US"],
+    primary_report_locale: "en-US",
+    locale_set_source: "platform_default",
+  };
+}
+
+function buildDeterministicReportCode(
+  publicNo: string,
+  reportKind: ReportKind,
+  scopeSuffix: string,
+): string {
+  const kindTag =
+    reportKind === "product_inspection"
+      ? "PI"
+      : reportKind === "sample_comparison"
+        ? "SC"
+        : "GS";
+  const cleanOrder = publicNo.replace(/[^A-Z0-9]/gi, "").toUpperCase().slice(0, 16) || "ORD";
+  const digest = createHash("sha256")
+    .update(`${publicNo}:${reportKind}:${scopeSuffix}`)
+    .digest("hex")
+    .slice(0, 8)
+    .toUpperCase();
+  return `RB-${kindTag}-${cleanOrder}-${digest}`;
+}
+
+async function resolveBusinessReportScope(db: DB, businessReportId: string) {
+  const br = (
+    await db.query<{
+      id: string;
+      org_id: string;
+      order_id: string;
+      order_line_id: string;
+      compiled_batch_id: string | null;
+      service_group_id: string | null;
+      report_kind: ReportKind;
+      report_code: string;
+      current_fact_version: number | null;
+      created_by: string;
+      created_at: string;
+      updated_at: string;
+    }>(`SELECT * FROM report_business_reports WHERE id = $1`, [businessReportId])
+  ).rows[0];
+  guard(br, "NOT_FOUND", `Business report '${businessReportId}' not found.`, 404);
+  const { warehouseId } = await resolveOrderLineScope(db, br.order_line_id, br.compiled_batch_id);
+  return { businessReport: br, warehouseId };
+}
+
+export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown) {
+  await requireStaffPermission(db, actor, "report.facts_freeze");
+  const input = freezeReportFactsSchema.parse(rawInput);
+
+  const { line, batch, warehouseId } = await resolveOrderLineScope(
+    db,
+    input.order_line_id,
+    input.compiled_batch_id,
+  );
+  await assertWarehouseAccess(db, actor, warehouseId);
+
+  const resolvedServiceGroupId = input.service_group_id ?? batch?.service_group_id ?? null;
+  if (resolvedServiceGroupId) {
+    const sg = (
+      await db.query<{ id: string; org_id: string }>(
+        `SELECT id, org_id FROM commerce_service_groups WHERE id = $1`,
+        [resolvedServiceGroupId],
+      )
+    ).rows[0];
+    guard(
+      sg && sg.org_id === line.org_id,
+      "REPORT_BATCH_SCOPE_MISMATCH",
+      "Specified service_group_id does not belong to this order's organization.",
+      422,
+    );
+  }
+
+  const scopeBatchKey = batch?.id ?? ZERO_UUID;
+  await lock(db, `report_facts:${line.id}:${scopeBatchKey}:${input.report_kind}`);
+
+  // 1. Resolve or create immutable business report identity
+  let br = (
+    await db.query<{
+      id: string;
+      org_id: string;
+      order_id: string;
+      order_line_id: string;
+      compiled_batch_id: string | null;
+      service_group_id: string | null;
+      report_kind: ReportKind;
+      report_code: string;
+      current_fact_version: number | null;
+    }>(
+      `SELECT * FROM report_business_reports
+       WHERE order_line_id = $1
+         AND COALESCE(compiled_batch_id, $2::uuid) = $3::uuid
+         AND report_kind = $4
+       FOR UPDATE`,
+      [line.id, ZERO_UUID, scopeBatchKey, input.report_kind],
+    )
+  ).rows[0];
+
+  if (!br) {
+    const reportCode = buildDeterministicReportCode(
+      line.public_no,
+      input.report_kind,
+      `${line.id}:${scopeBatchKey}`,
+    );
+    br = await one(
+      db,
+      `INSERT INTO report_business_reports (
+         id, org_id, order_id, order_line_id, compiled_batch_id, service_group_id,
+         report_kind, report_code, current_fact_version, created_by
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL,$9)
+       RETURNING *`,
+      [
+        uuid(),
+        line.org_id,
+        line.order_id,
+        line.id,
+        batch?.id ?? null,
+        resolvedServiceGroupId,
+        input.report_kind,
+        reportCode,
+        actor.id,
+      ],
+    );
+  }
+
+  // 2. Load sampling plan & custody separation (never falsify coverage)
+  const samplingPlan = (
+    await db.query<{
+      id: string;
+      plan_version: number;
+      batch_no: number;
+      selection_method: string;
+      selection_seed: string | null;
+      expected_inbound_qty: number;
+      arrived_physical_qty: number;
+      identified_ready_qty: number;
+      purchased_base_qty: number;
+      selected_qty: number;
+      uninspected_qty: number;
+      status: string;
+      uninspected_custody_policy: Record<string, unknown>;
+    }>(
+      batch
+        ? `SELECT id, plan_version, batch_no, selection_method, selection_seed,
+                  expected_inbound_qty, arrived_physical_qty, identified_ready_qty,
+                  purchased_base_qty, selected_qty, uninspected_qty, status,
+                  uninspected_custody_policy
+           FROM sampling_plan_versions WHERE id = $1`
+        : `SELECT id, plan_version, batch_no, selection_method, selection_seed,
+                  expected_inbound_qty, arrived_physical_qty, identified_ready_qty,
+                  purchased_base_qty, selected_qty, uninspected_qty, status,
+                  uninspected_custody_policy
+           FROM sampling_plan_versions
+           WHERE order_line_id = $1 AND status IN ('compiled', 'locked')
+           ORDER BY plan_version DESC LIMIT 1`,
+      [batch ? batch.plan_version_id : line.id],
+    )
+  ).rows[0] ?? null;
+
+  const samplingItems = samplingPlan
+    ? (
+        await db.query<{
+          warehouse_item_id: string;
+          item_code: string;
+          selection_role: string;
+          assigned_modules: string[];
+          sku_key: string | null;
+          selection_rank: number | null;
+          replaced_by_item_id: string | null;
+        }>(
+          `SELECT spi.warehouse_item_id, wi.code AS item_code, spi.selection_role,
+                  spi.assigned_modules, spi.sku_key, spi.selection_rank, spi.replaced_by_item_id
+           FROM sampling_plan_items spi
+           JOIN warehouse_items wi ON wi.id = spi.warehouse_item_id
+           WHERE spi.plan_version_id = $1
+           ORDER BY spi.selection_rank ASC NULLS LAST, wi.code ASC`,
+          [samplingPlan.id],
+        )
+      ).rows
+    : [];
+
+  // 3. Load inspection tasks in scope
+  const tasks = (
+    await db.query<{
+      id: string;
+      order_line_id: string;
+      assignment_id: string | null;
+      group_id: string | null;
+      state: string;
+      compiled_batch_id: string | null;
+      compiled_modules: string[];
+      warehouse_item_id: string | null;
+      item_code: string | null;
+    }>(
+      batch
+        ? `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.state,
+                  t.compiled_batch_id, t.compiled_modules,
+                  a.item_id AS warehouse_item_id, wi.code AS item_code
+           FROM inspection_tasks t
+           LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
+           LEFT JOIN warehouse_items wi ON wi.id = a.item_id
+           WHERE t.order_line_id = $1 AND t.compiled_batch_id = $2 AND t.state <> 'VOID'
+           ORDER BY wi.code ASC NULLS LAST, t.id ASC`
+        : `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.state,
+                  t.compiled_batch_id, t.compiled_modules,
+                  a.item_id AS warehouse_item_id, wi.code AS item_code
+           FROM inspection_tasks t
+           LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
+           LEFT JOIN warehouse_items wi ON wi.id = a.item_id
+           WHERE t.order_line_id = $1 AND t.state <> 'VOID'
+           ORDER BY wi.code ASC NULLS LAST, t.id ASC`,
+      batch ? [line.id, batch.id] : [line.id],
+    )
+  ).rows;
+
+  guard(
+    tasks.length > 0,
+    "REPORT_FACTS_INCOMPLETE",
+    "No active inspection tasks exist in the requested order line / batch scope.",
+    422,
+  );
+
+  const taskIds = tasks.map((t) => t.id);
+
+  // 4. Load final inspection results (preserve NOT_TESTED / NOT_APPLICABLE / BLOCKED, T23 tolerances only when customer supplied)
+  const rawResults = (
+    await db.query<{
+      id: string;
+      task_id: string;
+      item_key: string;
+      component: string;
+      attempt: number;
+      status: string;
+      typed_value: unknown;
+      unit: string | null;
+      method: string;
+      reason: string | null;
+      details: Record<string, unknown> | null;
+      recorded_at: string;
+    }>(
+      `SELECT id, task_id, item_key, component, attempt, status, typed_value,
+              unit, method, reason, details, recorded_at
+       FROM inspection_results
+       WHERE task_id = ANY($1::uuid[]) AND is_final = true
+       ORDER BY task_id ASC, component ASC, item_key ASC`,
+      [taskIds],
+    )
+  ).rows;
+
+  const lineTolerances =
+    line.attributes &&
+    typeof line.attributes === "object" &&
+    line.attributes.tolerances &&
+    typeof line.attributes.tolerances === "object"
+      ? (line.attributes.tolerances as Record<string, z.infer<typeof customerToleranceSchema>>)
+      : {};
+  const suppliedTolerances: Record<string, z.infer<typeof customerToleranceSchema>> = {
+    ...lineTolerances,
+    ...(input.customer_supplied_tolerances ?? {}),
+  };
+
+  const inspectionResults = rawResults.map((r) => {
+    if (r.reason) assertAllowedWording(r.reason);
+    if (typeof r.typed_value === "string") assertAllowedWording(r.typed_value);
+
+    const customerTol = suppliedTolerances[r.item_key] ?? null;
+    const numericVal = parseNumericTypedValue(r.typed_value);
+    let toleranceEvaluation: Record<string, unknown> | null = null;
+    if (customerTol && numericVal !== null && r.status === "RECORDED") {
+      const diff = roundMetricValue(numericVal - customerTol.target);
+      const withinBounds = diff >= -customerTol.minus && diff <= customerTol.plus;
+      toleranceEvaluation = {
+        customer_supplied: true,
+        target: customerTol.target,
+        plus: customerTol.plus,
+        minus: customerTol.minus,
+        unit: customerTol.unit,
+        deviation: diff,
+        within_customer_tolerance: withinBounds,
+      };
+    }
+
+    return {
+      id: r.id,
+      task_id: r.task_id,
+      item_key: r.item_key,
+      component: r.component,
+      attempt: r.attempt,
+      status: r.status,
+      typed_value: r.typed_value ?? null,
+      unit: r.unit ?? null,
+      method: r.method,
+      reason: r.reason ?? null,
+      tolerance: toleranceEvaluation,
+      recorded_at: r.recorded_at,
+    };
+  });
+
+  // 5. Load D01+ defect findings & linked original/annotated evidence references
+  const rawDefects = (
+    await db.query<{
+      id: string;
+      defect_no: string;
+      inspection_task_id: string;
+      warehouse_item_id: string | null;
+      defect_type_code: string | null;
+      part_code: string | null;
+      title_zh: string;
+      title_en: string;
+      quantity: number;
+      severity: string;
+      description_zh: string;
+      description_en: string;
+      note_zh: string | null;
+      note_en: string | null;
+      translation_status: string;
+      evidence_links: Array<Record<string, unknown>>;
+    }>(
+      `SELECT d.id, d.defect_no, d.inspection_task_id, d.warehouse_item_id,
+              d.defect_type_code, d.part_code, d.title_zh, d.title_en, d.quantity,
+              d.severity, d.description_zh, d.description_en, d.note_zh, d.note_en,
+              d.translation_status,
+              COALESCE((
+                SELECT json_agg(json_build_object(
+                  'evidence_id', dl.evidence_id,
+                  'evidence_role', dl.evidence_role,
+                  'edit_version_id', dl.edit_version_id,
+                  'capture_key', m.capture_key,
+                  'media_kind', m.media_kind,
+                  'original_sha256', m.original_sha256,
+                  'annotated_sha256', epv.rendered_sha256,
+                  'annotated_edit_version', epv.edit_version,
+                  'annotated_status', epv.status
+                ) ORDER BY dl.evidence_role ASC, dl.evidence_id ASC)
+                FROM defect_evidence_links dl
+                JOIN media_evidence_records m ON m.id = dl.evidence_id
+                LEFT JOIN evidence_photo_edit_versions epv ON epv.id = dl.edit_version_id
+                WHERE dl.defect_id = d.id
+              ), '[]'::json) AS evidence_links
+       FROM inspection_defect_findings d
+       WHERE d.inspection_task_id = ANY($1::uuid[])
+       ORDER BY d.defect_no ASC, d.id ASC`,
+      [taskIds],
+    )
+  ).rows;
+
+  const defects = rawDefects.map((d) => {
+    assertAllowedWording(d.title_zh, d.title_en, d.note_zh, d.note_en);
+    return {
+      id: d.id,
+      defect_no: d.defect_no,
+      inspection_task_id: d.inspection_task_id,
+      warehouse_item_id: d.warehouse_item_id,
+      defect_type_code: d.defect_type_code,
+      part_code: d.part_code,
+      title_zh: d.title_zh,
+      title_en: d.title_en,
+      quantity: d.quantity,
+      severity: d.severity,
+      description_zh: d.description_zh,
+      description_en: d.description_en,
+      note_zh: d.note_zh,
+      note_en: d.note_en,
+      translation_status: d.translation_status,
+      evidence_links: d.evidence_links ?? [],
+    };
+  });
+
+  // 6. Load task-level original evidence index (preserving original_sha256)
+  const evidenceIndex = (
+    await db.query<{
+      evidence_id: string;
+      task_id: string;
+      capture_key: string;
+      media_kind: string;
+      evidence_purpose: string;
+      original_sha256: string;
+      latest_edit_version_id: string | null;
+      latest_rendered_sha256: string | null;
+    }>(
+      `SELECT m.id AS evidence_id,
+              l.entity_id AS task_id,
+              m.capture_key,
+              m.media_kind,
+              m.evidence_purpose,
+              m.original_sha256,
+              (SELECT epv.id FROM evidence_photo_edit_versions epv
+               WHERE epv.evidence_id = m.id AND epv.status IN ('ready', 'frozen')
+               ORDER BY epv.edit_version DESC LIMIT 1) AS latest_edit_version_id,
+              (SELECT epv.rendered_sha256 FROM evidence_photo_edit_versions epv
+               WHERE epv.evidence_id = m.id AND epv.status IN ('ready', 'frozen')
+               ORDER BY epv.edit_version DESC LIMIT 1) AS latest_rendered_sha256
+       FROM media_evidence_links l
+       JOIN media_evidence_records m ON m.id = l.evidence_id
+       WHERE l.entity_type = 'inspection_task'
+         AND l.entity_id = ANY($1::uuid[])
+         AND l.status = 'active'
+         AND m.is_business_evidence = true
+         AND m.processing_state NOT IN ('quarantined', 'cancelled')
+       ORDER BY l.entity_id ASC, m.id ASC`,
+      [taskIds],
+    )
+  ).rows;
+
+  // 7. Kind-specific facts aggregation
+  let comparisonSection: Record<string, unknown> | null = null;
+  let goldenSection: Record<string, unknown> | null = null;
+
+  if (input.report_kind === "sample_comparison") {
+    const assessments = (
+      await db.query<{
+        id: string;
+        task_id: string;
+        group_id: string;
+        same_lighting: boolean;
+        same_table_surface: boolean;
+        same_tape_calibration: boolean;
+        same_category_verified: boolean;
+        size_variance_mode: string;
+        comparability_status: string;
+        incomparability_reason: string | null;
+        member_count_expected: number;
+        member_count_ready: number;
+        notes_zh: string | null;
+        notes_en: string | null;
+      }>(
+        `SELECT id, task_id, group_id, same_lighting, same_table_surface,
+                same_tape_calibration, same_category_verified, size_variance_mode,
+                comparability_status, incomparability_reason, member_count_expected,
+                member_count_ready, notes_zh, notes_en
+         FROM comparison_assessments
+         WHERE task_id = ANY($1::uuid[])
+         ORDER BY task_id ASC`,
+        [taskIds],
+      )
+    ).rows;
+
+    for (const a of assessments) {
+      assertAllowedWording(a.notes_zh, a.notes_en, a.incomparability_reason);
+    }
+
+    const sideBySide = (
+      await db.query<{
+        id: string;
+        task_id: string;
+        group_id: string;
+        media_asset_id: string;
+        member_item_ids: string[];
+        check_key: string | null;
+        diff_summary_zh: string;
+        diff_summary_en: string | null;
+        severity: string;
+      }>(
+        `SELECT id, task_id, group_id, media_asset_id, member_item_ids,
+                check_key, diff_summary_zh, diff_summary_en, severity
+         FROM comparison_side_by_side_evidence
+         WHERE task_id = ANY($1::uuid[])
+         ORDER BY task_id ASC, id ASC`,
+        [taskIds],
+      )
+    ).rows;
+
+    for (const ev of sideBySide) {
+      assertAllowedWording(ev.diff_summary_zh, ev.diff_summary_en);
+    }
+
+    // Group members & per-metric max_minus_min (T24: missing member value => null & "—")
+    const groupIds = Array.from(
+      new Set(tasks.map((t) => t.group_id).filter((g): g is string => Boolean(g))),
+    );
+    const expectedMemberCount =
+      assessments[0]?.member_count_expected ??
+      (groupIds.length > 0
+        ? Number(
+            (
+              await one<{ c: number }>(
+                db,
+                `SELECT count(*)::int AS c FROM group_members WHERE group_id = ANY($1::uuid[])`,
+                [groupIds],
+              )
+            ).c,
+          )
+        : tasks.length);
+
+    const metricBuckets = new Map<
+      string,
+      { unit: string | null; values: number[]; missingCount: number }
+    >();
+    for (const r of inspectionResults) {
+      const bucket = metricBuckets.get(r.item_key) ?? {
+        unit: r.unit,
+        values: [],
+        missingCount: 0,
+      };
+      const num = r.status === "RECORDED" ? parseNumericTypedValue(r.typed_value) : null;
+      if (num === null) {
+        bucket.missingCount += 1;
+      } else {
+        bucket.values.push(num);
+      }
+      metricBuckets.set(r.item_key, bucket);
+    }
+
+    const metricSpreads = [...metricBuckets.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([itemKey, bucket]) => {
+        const missing =
+          bucket.missingCount > 0 || bucket.values.length < Math.max(2, expectedMemberCount);
+        if (missing || bucket.values.length === 0) {
+          return {
+            item_key: itemKey,
+            unit: bucket.unit,
+            sample_count_recorded: bucket.values.length,
+            expected_member_count: expectedMemberCount,
+            min: null,
+            max: null,
+            max_minus_min: null,
+            display_diff: "—",
+          };
+        }
+        const min = Math.min(...bucket.values);
+        const max = Math.max(...bucket.values);
+        const diff = roundMetricValue(max - min);
+        return {
+          item_key: itemKey,
+          unit: bucket.unit,
+          sample_count_recorded: bucket.values.length,
+          expected_member_count: expectedMemberCount,
+          min,
+          max,
+          max_minus_min: diff,
+          display_diff: `${diff}${bucket.unit ? ` ${bucket.unit}` : ""}`,
+        };
+      });
+
+    comparisonSection = {
+      group_ids: groupIds.sort(),
+      assessments,
+      side_by_side_evidence: sideBySide,
+      metric_spreads: metricSpreads,
+    };
+  }
+
+  if (input.report_kind === "golden_sample_matching") {
+    const groupRows = (
+      await db.query<{ id: string; reference_id: string | null }>(
+        `SELECT id, reference_id FROM inspection_groups
+         WHERE order_line_id = $1 AND purpose = 'reference_match'
+         ORDER BY id ASC`,
+        [line.id],
+      )
+    ).rows;
+    const referenceIds = groupRows
+      .map((g) => g.reference_id)
+      .filter((r): r is string => Boolean(r));
+
+    const benchmarks = (
+      await db.query<{
+        id: string;
+        benchmark_code: string;
+        item_id: string;
+        reference_sample_id: string | null;
+        category_slug: string;
+        version: number;
+        state: string;
+        seal_code: string | null;
+        archived_measurement_spec_hash: string;
+        measurement_snapshot: Record<string, unknown>;
+        sealed_at: string | null;
+        expires_at: string | null;
+      }>(
+        `SELECT id, benchmark_code, item_id, reference_sample_id, category_slug,
+                version, state, seal_code, archived_measurement_spec_hash,
+                measurement_snapshot, sealed_at, expires_at
+         FROM golden_sample_benchmarks
+         WHERE org_id = $1
+           AND (
+             task_id = ANY($2::uuid[])
+             OR active_callout_task_id = ANY($2::uuid[])
+             OR order_id = $3
+             OR (cardinality($4::uuid[]) > 0 AND reference_sample_id = ANY($4::uuid[]))
+           )
+         ORDER BY benchmark_code ASC, version DESC`,
+        [line.org_id, taskIds, line.order_id, referenceIds],
+      )
+    ).rows;
+
+    const benchmarkIds = benchmarks.map((b) => b.id);
+    const calloutEvents =
+      benchmarkIds.length > 0
+        ? (
+            await db.query<{
+              id: string;
+              benchmark_id: string;
+              task_id: string | null;
+              event_type: string;
+              seal_code_before: string | null;
+              seal_code_after: string | null;
+              note: string | null;
+              created_at: string;
+            }>(
+              `SELECT id, benchmark_id, task_id, event_type, seal_code_before,
+                      seal_code_after, note, created_at
+               FROM golden_sample_callout_events
+               WHERE benchmark_id = ANY($1::uuid[])
+               ORDER BY created_at ASC, id ASC`,
+              [benchmarkIds],
+            )
+          ).rows
+        : [];
+
+    goldenSection = {
+      reference_ids: referenceIds.sort(),
+      benchmarks,
+      callout_events: calloutEvents,
+    };
+  }
+
+  // 8. Build sampling & uninspected custody disclosure
+  const inspectedItemCodes = samplingItems.length
+    ? samplingItems
+        .filter((i) => i.selection_role === "selected_for_inspection" || i.selection_role === "replacement_in")
+        .map((i) => i.item_code)
+    : tasks.map((t) => t.item_code).filter((c): c is string => Boolean(c));
+
+  const uninspectedCustodyItems = samplingItems
+    .filter((i) => i.selection_role === "uninspected_custody_only")
+    .map((i) => ({
+      warehouse_item_id: i.warehouse_item_id,
+      item_code: i.item_code,
+      sku_key: i.sku_key,
+    }));
+
+  const declaredQty = samplingPlan?.expected_inbound_qty ?? line.quantity;
+  const arrivedQty = samplingPlan?.arrived_physical_qty ?? Math.max(inspectedItemCodes.length, tasks.length);
+  const identifiedQty = samplingPlan?.identified_ready_qty ?? Math.max(inspectedItemCodes.length, tasks.length);
+  const selectedQty = samplingPlan?.selected_qty ?? inspectedItemCodes.length;
+  const uninspectedQty = samplingPlan?.uninspected_qty ?? uninspectedCustodyItems.length;
+
+  // 9. Assemble single canonical, locale-neutral frozen facts JSON
+  const factsPayload: Record<string, unknown> = {
+    schema_version: REPORT_FACT_SCHEMA_VERSION,
+    report_kind: input.report_kind,
+    business_report_code: br.report_code,
+    scope: {
+      org_id: line.org_id,
+      order_id: line.order_id,
+      order_public_no: line.public_no,
+      order_line_id: line.id,
+      compiled_batch_id: batch?.id ?? null,
+      compiled_batch_code: batch?.batch_code ?? null,
+      service_group_id: resolvedServiceGroupId,
+      warehouse_id: warehouseId,
+      category_slug: line.category_slug,
+      offer_sku_code: line.offer_sku_code,
+      template_key: line.template_key,
+      template_version: line.template_version,
+    },
+    sampling_disclosure: {
+      plan_version_id: samplingPlan?.id ?? null,
+      plan_version: samplingPlan?.plan_version ?? null,
+      selection_method: samplingPlan?.selection_method ?? "full",
+      selection_seed: samplingPlan?.selection_seed ?? null,
+      declared_qty: declaredQty,
+      arrived_physical_qty: arrivedQty,
+      identified_ready_qty: identifiedQty,
+      purchased_base_qty: samplingPlan?.purchased_base_qty ?? line.quantity,
+      selected_for_inspection_qty: selectedQty,
+      uninspected_custody_only_qty: uninspectedQty,
+      is_partial_sampling: uninspectedQty > 0,
+      inspected_item_codes: inspectedItemCodes,
+      uninspected_custody_items: uninspectedCustodyItems,
+      uninspected_custody_policy: samplingPlan?.uninspected_custody_policy ?? {},
+    },
+    tasks: tasks.map((t) => ({
+      id: t.id,
+      state: t.state,
+      warehouse_item_id: t.warehouse_item_id,
+      item_code: t.item_code,
+      group_id: t.group_id,
+      compiled_modules: [...(t.compiled_modules ?? [])].sort(),
+    })),
+    inspection_results: inspectionResults,
+    defects,
+    evidence_index: evidenceIndex,
+    ...(comparisonSection ? { comparison: comparisonSection } : {}),
+    ...(goldenSection ? { golden_benchmark: goldenSection } : {}),
+  };
+
+  const factHash = sha256Canonical(factsPayload);
+  const localeConfig = await resolveOrderReportLocaleSet(
+    db,
+    line.order_id,
+    line.commercial_snapshot,
+  );
+
+  // 10. Supersede previous frozen fact version (if any) & insert new frozen fact version
+  const nextFactVersion = (br.current_fact_version ?? 0) + 1;
+  const newFactVersionId = uuid();
+
+  const priorFrozen = (
+    await db.query<{ id: string }>(
+      `SELECT id FROM report_fact_versions
+       WHERE business_report_id = $1 AND status = 'frozen'
+       FOR UPDATE`,
+      [br.id],
+    )
+  ).rows[0];
+
+  if (priorFrozen) {
+    // Supersede live non-published variants on prior fact version first
+    await db.query(
+      `UPDATE report_language_variants
+       SET render_status = 'superseded', superseded_at = now(), updated_at = now()
+       WHERE fact_version_id = $1 AND published_at IS NULL AND render_status <> 'superseded'`,
+      [priorFrozen.id],
+    );
+    await db.query(
+      `UPDATE report_fact_versions
+       SET status = 'superseded', superseded_at = now()
+       WHERE id = $1`,
+      [priorFrozen.id],
+    );
+  }
+
+  const templateSemVer = input.template_semantic_version ?? DEFAULT_TEMPLATE_SEMANTIC_VERSION;
+  const renderTplVer = input.render_template_version ?? templateSemVer;
+
+  const factVersionRow = await one<{
+    id: string;
+    business_report_id: string;
+    fact_version: number;
+    fact_hash: string;
+    report_locale_set: ReportLocale[];
+    primary_report_locale: ReportLocale;
+    locale_set_source: string;
+    status: string;
+  }>(
+    db,
+    `INSERT INTO report_fact_versions (
+       id, business_report_id, org_id, fact_version, schema_version,
+       generator_version, template_semantic_version, facts, fact_hash,
+       report_locale_set, primary_report_locale, locale_set_source,
+       status, created_by
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10::text[],$11,$12,'frozen',$13)
+     RETURNING *`,
+    [
+      newFactVersionId,
+      br.id,
+      line.org_id,
+      nextFactVersion,
+      REPORT_FACT_SCHEMA_VERSION,
+      REPORT_GENERATOR_VERSION,
+      templateSemVer,
+      canonicalJson(factsPayload),
+      factHash,
+      localeConfig.report_locale_set,
+      localeConfig.primary_report_locale,
+      localeConfig.locale_set_source,
+      actor.id,
+    ],
+  );
+
+  // Back-link superseded_by on prior frozen version (only status/superseded_at/superseded_by allowed before becoming superseded;
+  // note: guard_report_fact_versions_immutable blocks updates once OLD.status = 'superseded', so keep superseded_by link via separate check?
+  // Because priorFrozen is already marked 'superseded', we skip mutating it further — the fact_version sequence strictly links them.)
+
+  await db.query(
+    `UPDATE report_business_reports
+     SET current_fact_version = $2, updated_at = now()
+     WHERE id = $1`,
+    [br.id, nextFactVersion],
+  );
+
+  // 11. Seed independent per-locale × per-artifact_kind language variants
+  const terminologyVersions = input.terminology_versions ?? { glossary: "v1" };
+  const terminologyHash = sha256Canonical(terminologyVersions);
+  const artifactKinds: ReportArtifactKind[] = Array.from(
+    new Set(input.artifact_kinds ?? ["pdf", "online_document"]),
+  );
+  const translatableItems = extractTranslatableItemsFromFacts(factsPayload);
+
+  const variants: Array<Record<string, unknown>> = [];
+  for (const locale of localeConfig.report_locale_set) {
+    const suppliedForLocale = input.locale_translations?.[locale] ?? [];
+    const transState = buildLocaleTranslationState(locale, translatableItems, suppliedForLocale);
+
+    for (const artifactKind of artifactKinds) {
+      const variantRow = await one(
+        db,
+        `INSERT INTO report_language_variants (
+           id, business_report_id, fact_version_id, org_id, locale, artifact_kind,
+           generation_revision, origin, render_template_version,
+           terminology_versions, terminology_hash,
+           translation_snapshot, translation_snapshot_hash,
+           blockers, render_status, qa_status, requested_by
+         ) VALUES ($1,$2,$3,$4,$5,$6,1,'initial_delivery',$7,$8::jsonb,$9,$10::jsonb,$11,$12::jsonb,$13,'not_ready',$14)
+         RETURNING *`,
+        [
+          uuid(),
+          br.id,
+          newFactVersionId,
+          line.org_id,
+          locale,
+          artifactKind,
+          renderTplVer,
+          canonicalJson(terminologyVersions),
+          terminologyHash,
+          canonicalJson(transState.translation_snapshot),
+          transState.translation_snapshot_hash,
+          canonicalJson(transState.blockers),
+          transState.render_status,
+          actor.id,
+        ],
+      );
+      variants.push(variantRow);
+    }
+  }
+
+  await audit(db, actor, "report_facts_frozen", "report_fact_versions", newFactVersionId, {
+    business_report_id: br.id,
+    report_code: br.report_code,
+    report_kind: input.report_kind,
+    fact_version: nextFactVersion,
+    fact_hash: factHash,
+    report_locale_set: localeConfig.report_locale_set,
+    variant_count: variants.length,
+  });
+
+  return {
+    business_report: { ...br, current_fact_version: nextFactVersion },
+    fact_version: factVersionRow,
+    variants,
+  };
+}
+
+export async function getReportFactsOverview(
+  db: DB,
+  actor: Actor,
+  businessReportId: string,
+) {
+  await requireStaffPermission(db, actor, "report.facts_read");
+  const { businessReport, warehouseId } = await resolveBusinessReportScope(db, businessReportId);
+  await assertWarehouseAccess(db, actor, warehouseId);
+
+  const factVersions = (
+    await db.query(
+      `SELECT * FROM report_fact_versions
+       WHERE business_report_id = $1
+       ORDER BY fact_version DESC`,
+      [businessReport.id],
+    )
+  ).rows;
+
+  const variants = (
+    await db.query(
+      `SELECT * FROM report_language_variants
+       WHERE business_report_id = $1
+       ORDER BY fact_version_id DESC, locale ASC, artifact_kind ASC, generation_revision DESC`,
+      [businessReport.id],
+    )
+  ).rows;
+
+  const variantIds = variants.map((v) => String(v.id));
+  const renderJobs =
+    variantIds.length > 0
+      ? (
+          await db.query(
+            `SELECT * FROM report_render_jobs
+             WHERE variant_id = ANY($1::uuid[])
+             ORDER BY created_at DESC, attempt_no DESC`,
+            [variantIds],
+          )
+        ).rows
+      : [];
+
+  return {
+    business_report: businessReport,
+    fact_versions: factVersions,
+    variants,
+    render_jobs: renderJobs,
+  };
+}
+
+export async function listOrderBusinessReports(db: DB, actor: Actor, orderId: string) {
+  await requireStaffPermission(db, actor, "report.facts_read");
+  const ord = (
+    await db.query<{ id: string; org_id: string; public_no: string }>(
+      `SELECT id, org_id, public_no FROM orders WHERE id = $1`,
+      [orderId],
+    )
+  ).rows[0];
+  guard(ord, "NOT_FOUND", `Order '${orderId}' not found.`, 404);
+
+  const reports = (
+    await db.query<{
+      id: string;
+      org_id: string;
+      order_id: string;
+      order_line_id: string;
+      compiled_batch_id: string | null;
+      report_kind: ReportKind;
+      report_code: string;
+      current_fact_version: number | null;
+      created_at: string;
+      updated_at: string;
+    }>(
+      `SELECT * FROM report_business_reports
+       WHERE order_id = $1
+       ORDER BY created_at ASC, id ASC`,
+      [orderId],
+    )
+  ).rows;
+
+  const filtered: Array<Record<string, unknown>> = [];
+  for (const br of reports) {
+    const { warehouseId } = await resolveOrderLineScope(db, br.order_line_id, br.compiled_batch_id);
+    await assertWarehouseAccess(db, actor, warehouseId);
+    const currentFact = (
+      await db.query(
+        `SELECT id, fact_version, fact_hash, report_locale_set, primary_report_locale, locale_set_source, status, created_at
+         FROM report_fact_versions
+         WHERE business_report_id = $1 AND status = 'frozen'
+         LIMIT 1`,
+        [br.id],
+      )
+    ).rows[0] ?? null;
+
+    const liveVariants = currentFact
+      ? (
+          await db.query(
+            `SELECT id, locale, artifact_kind, generation_revision, origin, render_status,
+                    qa_status, candidate_sha256, published_sha256, published_at, blockers
+             FROM report_language_variants
+             WHERE fact_version_id = $1 AND render_status <> 'superseded'
+             ORDER BY locale ASC, artifact_kind ASC`,
+            [currentFact.id],
+          )
+        ).rows
+      : [];
+
+    filtered.push({
+      ...br,
+      current_fact: currentFact,
+      live_variants: liveVariants,
+    });
+  }
+
+  return {
+    order_id: ord.id,
+    order_public_no: ord.public_no,
+    business_reports: filtered,
+  };
+}
+
+export async function requestSupplementalReportLocale(
+  db: DB,
+  actor: Actor,
+  businessReportId: string,
+  rawInput: unknown,
+) {
+  await requireStaffPermission(db, actor, "report.locale_supplement");
+  const input = supplementReportLocaleSchema.parse(rawInput);
+
+  const { businessReport, warehouseId } = await resolveBusinessReportScope(db, businessReportId);
+  await assertWarehouseAccess(db, actor, warehouseId);
+  await lock(db, `report_supplement:${businessReport.id}`);
+
+  const currentFact = (
+    await db.query<{
+      id: string;
+      fact_version: number;
+      fact_hash: string;
+      facts: Record<string, unknown>;
+      template_semantic_version: string;
+    }>(
+      `SELECT id, fact_version, fact_hash, facts, template_semantic_version
+       FROM report_fact_versions
+       WHERE business_report_id = $1 AND status = 'frozen'
+       LIMIT 1`,
+      [businessReport.id],
+    )
+  ).rows[0];
+  guard(
+    currentFact,
+    "REPORT_FACTS_INCOMPLETE",
+    "No frozen fact version exists on this business report to attach a supplemental locale.",
+    409,
+  );
+
+  const artifactKinds: ReportArtifactKind[] = Array.from(
+    new Set(input.artifact_kinds ?? ["pdf", "online_document"]),
+  );
+
+  const existingLive = (
+    await db.query<{ id: string; artifact_kind: string }>(
+      `SELECT id, artifact_kind FROM report_language_variants
+       WHERE fact_version_id = $1 AND locale = $2 AND artifact_kind = ANY($3::text[])
+         AND render_status <> 'superseded'`,
+      [currentFact.id, input.locale, artifactKinds],
+    )
+  ).rows;
+  guard(
+    existingLive.length === 0,
+    "REPORT_LOCALE_ALREADY_EXISTS",
+    `Locale '${input.locale}' already has live variant(s) on frozen fact version v${currentFact.fact_version}.`,
+    409,
+  );
+
+  const translatableItems = extractTranslatableItemsFromFacts(currentFact.facts);
+  const transState = buildLocaleTranslationState(
+    input.locale,
+    translatableItems,
+    input.translations ?? [],
+  );
+  const terminologyVersions = input.terminology_versions ?? { glossary: "v1" };
+  const terminologyHash = sha256Canonical(terminologyVersions);
+  const renderTplVer = input.render_template_version ?? currentFact.template_semantic_version;
+
+  const createdVariants: Array<Record<string, unknown>> = [];
+  for (const artifactKind of artifactKinds) {
+    const nextGenRev = (
+      await one<{ v: number }>(
+        db,
+        `SELECT COALESCE(MAX(generation_revision), 0)::int + 1 AS v
+         FROM report_language_variants
+         WHERE fact_version_id = $1 AND locale = $2 AND artifact_kind = $3`,
+        [currentFact.id, input.locale, artifactKind],
+      )
+    ).v;
+
+    const row = await one(
+      db,
+      `INSERT INTO report_language_variants (
+         id, business_report_id, fact_version_id, org_id, locale, artifact_kind,
+         generation_revision, origin, render_template_version,
+         terminology_versions, terminology_hash,
+         translation_snapshot, translation_snapshot_hash,
+         blockers, render_status, qa_status, requested_by
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,'supplemental_request',$8,$9::jsonb,$10,$11::jsonb,$12,$13::jsonb,$14,'not_ready',$15)
+       RETURNING *`,
+      [
+        uuid(),
+        businessReport.id,
+        currentFact.id,
+        businessReport.org_id,
+        input.locale,
+        artifactKind,
+        nextGenRev,
+        renderTplVer,
+        canonicalJson(terminologyVersions),
+        terminologyHash,
+        canonicalJson(transState.translation_snapshot),
+        transState.translation_snapshot_hash,
+        canonicalJson(transState.blockers),
+        transState.render_status,
+        actor.id,
+      ],
+    );
+    createdVariants.push(row);
+  }
+
+  await audit(db, actor, "report_locale_supplemented", "report_business_reports", businessReport.id, {
+    fact_version_id: currentFact.id,
+    fact_hash: currentFact.fact_hash,
+    locale: input.locale,
+    artifact_kinds: artifactKinds,
+  });
+
+  return {
+    business_report_id: businessReport.id,
+    fact_version_id: currentFact.id,
+    fact_hash: currentFact.fact_hash,
+    locale: input.locale,
+    variants: createdVariants,
+  };
+}
+
+async function resolveVariantWithScope(db: DB, variantId: string) {
+  const variant = (
+    await db.query<{
+      id: string;
+      business_report_id: string;
+      fact_version_id: string;
+      org_id: string;
+      locale: ReportLocale;
+      artifact_kind: ReportArtifactKind;
+      generation_revision: number;
+      origin: "initial_delivery" | "supplemental_request";
+      render_template_version: string;
+      terminology_versions: Record<string, string>;
+      terminology_hash: string;
+      translation_snapshot: Array<Record<string, unknown>>;
+      translation_snapshot_hash: string;
+      blockers: Array<Record<string, unknown>>;
+      render_status: string;
+      candidate_storage_object_id: string | null;
+      candidate_sha256: string | null;
+      page_count: number | null;
+      rendered_at: string | null;
+      qa_status: string;
+      qa_reviewed_by: string | null;
+      qa_reviewed_at: string | null;
+      published_storage_object_id: string | null;
+      published_sha256: string | null;
+      published_at: string | null;
+      requested_by: string;
+    }>(`SELECT * FROM report_language_variants WHERE id = $1 FOR UPDATE`, [variantId])
+  ).rows[0];
+  guard(variant, "NOT_FOUND", `Report language variant '${variantId}' not found.`, 404);
+
+  const { businessReport, warehouseId } = await resolveBusinessReportScope(
+    db,
+    variant.business_report_id,
+  );
+  const factVersion = await one<{
+    id: string;
+    fact_version: number;
+    fact_hash: string;
+    facts: Record<string, unknown>;
+    status: string;
+  }>(
+    db,
+    `SELECT id, fact_version, fact_hash, facts, status FROM report_fact_versions WHERE id = $1`,
+    [variant.fact_version_id],
+  );
+
+  return { variant, businessReport, factVersion, warehouseId };
+}
+
+export async function refreshVariantTranslations(
+  db: DB,
+  actor: Actor,
+  variantId: string,
+  rawInput: unknown,
+) {
+  await requireStaffPermission(db, actor, "report.facts_freeze");
+  const input = refreshVariantTranslationsSchema.parse(rawInput);
+
+  const { variant, factVersion, warehouseId } = await resolveVariantWithScope(db, variantId);
+  await assertWarehouseAccess(db, actor, warehouseId);
+
+  guard(
+    !variant.published_at && variant.render_status !== "superseded",
+    "REPORT_VARIANT_IMMUTABLE",
+    "Published or superseded report language variants are immutable.",
+    409,
+  );
+  guard(
+    variant.render_status !== "rendering",
+    "REPORT_RENDER_JOB_ACTIVE",
+    "Cannot modify translations while a render job is actively running.",
+    409,
+  );
+
+  const translatableItems = extractTranslatableItemsFromFacts(factVersion.facts);
+  const transState = buildLocaleTranslationState(
+    variant.locale,
+    translatableItems,
+    input.translations,
+  );
+  const nextTerminology = input.terminology_versions ?? variant.terminology_versions;
+  const nextTerminologyHash = sha256Canonical(nextTerminology);
+  const nextTemplateVer = input.render_template_version ?? variant.render_template_version;
+
+  // If a candidate artifact already exists, DB trigger freezes inputs on this row:
+  // supersede it and allocate generation_revision + 1 on the SAME fact_version_id!
+  if (variant.candidate_sha256) {
+    await db.query(
+      `UPDATE report_language_variants
+       SET render_status = 'superseded', superseded_at = now(), updated_at = now()
+       WHERE id = $1`,
+      [variant.id],
+    );
+    const nextGenRev = variant.generation_revision + 1;
+    const nextVariant = await one(
+      db,
+      `INSERT INTO report_language_variants (
+         id, business_report_id, fact_version_id, org_id, locale, artifact_kind,
+         generation_revision, origin, render_template_version,
+         terminology_versions, terminology_hash,
+         translation_snapshot, translation_snapshot_hash,
+         blockers, render_status, qa_status, requested_by
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12::jsonb,$13,$14::jsonb,$15,'not_ready',$16)
+       RETURNING *`,
+      [
+        uuid(),
+        variant.business_report_id,
+        variant.fact_version_id,
+        variant.org_id,
+        variant.locale,
+        variant.artifact_kind,
+        nextGenRev,
+        variant.origin,
+        nextTemplateVer,
+        canonicalJson(nextTerminology),
+        nextTerminologyHash,
+        canonicalJson(transState.translation_snapshot),
+        transState.translation_snapshot_hash,
+        canonicalJson(transState.blockers),
+        transState.render_status,
+        actor.id,
+      ],
+    );
+    await audit(db, actor, "report_variant_regenerated", "report_language_variants", String(nextVariant.id), {
+      previous_variant_id: variant.id,
+      generation_revision: nextGenRev,
+      render_status: transState.render_status,
+    });
+    return { regenerated: true, variant: nextVariant };
+  }
+
+  const updated = await one(
+    db,
+    `UPDATE report_language_variants
+     SET render_template_version = $2,
+         terminology_versions = $3::jsonb,
+         terminology_hash = $4,
+         translation_snapshot = $5::jsonb,
+         translation_snapshot_hash = $6,
+         blockers = $7::jsonb,
+         render_status = $8,
+         updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [
+      variant.id,
+      nextTemplateVer,
+      canonicalJson(nextTerminology),
+      nextTerminologyHash,
+      canonicalJson(transState.translation_snapshot),
+      transState.translation_snapshot_hash,
+      canonicalJson(transState.blockers),
+      transState.render_status,
+    ],
+  );
+  await audit(db, actor, "report_variant_translations_refreshed", "report_language_variants", variant.id, {
+    render_status: transState.render_status,
+    blocker_count: transState.blockers.length,
+  });
+  return { regenerated: false, variant: updated };
+}
+
+export async function enqueueReportRenderJob(
+  db: DB,
+  actor: Actor,
+  variantId: string,
+  rawInput: unknown = {},
+) {
+  await requireStaffPermission(db, actor, "report.render_enqueue");
+  const input = enqueueRenderJobSchema.parse(rawInput ?? {});
+
+  const { variant, factVersion, warehouseId } = await resolveVariantWithScope(db, variantId);
+  await assertWarehouseAccess(db, actor, warehouseId);
+  await lock(db, `report_render:${variant.id}`);
+
+  guard(
+    !variant.published_at && variant.render_status !== "superseded",
+    "REPORT_VARIANT_IMMUTABLE",
+    "Published or superseded variants cannot be rendered.",
+    409,
+  );
+  guard(
+    variant.render_status !== "pending_translation",
+    "REPORT_VARIANT_TRANSLATION_BLOCKED",
+    "Variant has unresolved translation blockers and cannot be queued for rendering.",
+    422,
+  );
+
+  // If an active (queued/claimed) render job already exists, return it idempotently
+  const activeJob = (
+    await db.query(
+      `SELECT * FROM report_render_jobs
+       WHERE variant_id = $1 AND status IN ('queued', 'claimed')
+       LIMIT 1`,
+      [variant.id],
+    )
+  ).rows[0];
+  if (activeJob) {
+    return { replayed: true, job: activeJob, variant };
+  }
+
+  // If already rendered with the same inputs, return the succeeded job idempotently
+  if (variant.render_status === "rendered") {
+    const succeededJob = (
+      await db.query(
+        `SELECT * FROM report_render_jobs
+         WHERE variant_id = $1 AND status = 'succeeded'
+         ORDER BY attempt_no DESC LIMIT 1`,
+        [variant.id],
+      )
+    ).rows[0];
+    if (succeededJob) {
+      return { replayed: true, job: succeededJob, variant };
+    }
+  }
+
+  const nextAttempt = (
+    await one<{ a: number }>(
+      db,
+      `SELECT COALESCE(MAX(attempt_no), 0)::int + 1 AS a
+       FROM report_render_jobs WHERE variant_id = $1`,
+      [variant.id],
+    )
+  ).a;
+
+  const templateVer = input.render_template_version ?? variant.render_template_version;
+  const idempotencyKey = sha256Canonical({
+    variant_id: variant.id,
+    input_fact_hash: factVersion.fact_hash,
+    input_translation_hash: variant.translation_snapshot_hash,
+    input_template_version: templateVer,
+    attempt_no: nextAttempt,
+  });
+
+  const job = await one(
+    db,
+    `INSERT INTO report_render_jobs (
+       id, variant_id, org_id, idempotency_key,
+       input_fact_hash, input_translation_hash, input_template_version,
+       attempt_no, status, requested_by
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'queued',$9)
+     RETURNING *`,
+    [
+      uuid(),
+      variant.id,
+      variant.org_id,
+      idempotencyKey,
+      factVersion.fact_hash,
+      variant.translation_snapshot_hash,
+      templateVer,
+      nextAttempt,
+      actor.id,
+    ],
+  );
+
+  const updatedVariant = await one(
+    db,
+    `UPDATE report_language_variants
+     SET render_status = 'rendering', updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [variant.id],
+  );
+
+  await audit(db, actor, "report_render_job_enqueued", "report_render_jobs", String(job.id), {
+    variant_id: variant.id,
+    attempt_no: nextAttempt,
+    idempotency_key: idempotencyKey,
+  });
+
+  return { replayed: false, job, variant: updatedVariant };
+}
+
+export async function claimReportRenderJob(
+  db: DB,
+  actor: Actor,
+  jobId: string,
+  rawInput: unknown,
+) {
+  await requireStaffPermission(db, actor, "report.render_enqueue");
+  const input = claimRenderJobSchema.parse(rawInput);
+
+  const job = (
+    await db.query<{
+      id: string;
+      variant_id: string;
+      status: string;
+      worker_id: string | null;
+      lease_expires_at: string | null;
+    }>(`SELECT * FROM report_render_jobs WHERE id = $1 FOR UPDATE`, [jobId])
+  ).rows[0];
+  guard(job, "NOT_FOUND", `Render job '${jobId}' not found.`, 404);
+
+  const { warehouseId } = await resolveVariantWithScope(db, job.variant_id);
+  await assertWarehouseAccess(db, actor, warehouseId);
+
+  guard(
+    !["succeeded", "failed", "cancelled"].includes(job.status),
+    "REPORT_RENDER_JOB_TERMINAL",
+    `Render job in terminal status '${job.status}' cannot be claimed.`,
+    409,
+  );
+  if (job.status === "claimed" && job.worker_id !== input.worker_id) {
+    const stillValid = job.lease_expires_at && new Date(job.lease_expires_at).getTime() > Date.now();
+    guard(
+      !stillValid,
+      "REPORT_RENDER_JOB_ACTIVE",
+      `Render job is currently leased by worker '${job.worker_id}'.`,
+      409,
+    );
+  }
+
+  const updated = await one(
+    db,
+    `UPDATE report_render_jobs
+     SET status = 'claimed',
+         worker_id = $2,
+         claimed_at = now(),
+         lease_expires_at = now() + ($3 || ' seconds')::interval,
+         updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [job.id, input.worker_id, String(input.lease_seconds)],
+  );
+
+  return updated;
+}
+
+export async function completeReportRenderJob(
+  db: DB,
+  actor: Actor,
+  jobId: string,
+  rawInput: unknown,
+) {
+  await requireStaffPermission(db, actor, "report.render_enqueue");
+  const input = completeRenderJobSchema.parse(rawInput);
+
+  const job = (
+    await db.query<{
+      id: string;
+      variant_id: string;
+      org_id: string;
+      status: string;
+      worker_id: string | null;
+    }>(`SELECT * FROM report_render_jobs WHERE id = $1 FOR UPDATE`, [jobId])
+  ).rows[0];
+  guard(job, "NOT_FOUND", `Render job '${jobId}' not found.`, 404);
+
+  const { variant, warehouseId } = await resolveVariantWithScope(db, job.variant_id);
+  await assertWarehouseAccess(db, actor, warehouseId);
+
+  guard(
+    !["succeeded", "failed", "cancelled"].includes(job.status),
+    "REPORT_RENDER_JOB_TERMINAL",
+    `Render job in terminal status '${job.status}' cannot be completed.`,
+    409,
+  );
+  guard(
+    job.status === "claimed" && job.worker_id === input.worker_id,
+    "REPORT_RENDER_JOB_ACTIVE",
+    "Render job must be claimed by the completing worker before completion.",
+    409,
+  );
+  if (variant.artifact_kind === "pdf") {
+    guard(
+      typeof input.page_count === "number" && input.page_count >= 1,
+      "INVALID_REQUEST",
+      "PDF render completion requires page_count >= 1.",
+      422,
+    );
+  }
+
+  const storageObj = (
+    await db.query<{ id: string; org_id: string | null }>(
+      `SELECT id, org_id FROM storage_objects WHERE id = $1`,
+      [input.storage_object_id],
+    )
+  ).rows[0];
+  guard(storageObj, "NOT_FOUND", `Storage object '${input.storage_object_id}' not found.`, 404);
+  if (storageObj.org_id) {
+    guard(
+      storageObj.org_id === variant.org_id,
+      "CROSS_TENANT_EVIDENCE_FORBIDDEN",
+      "Rendered storage object belongs to a different organization.",
+      403,
+    );
+  }
+
+  const completedJob = await one(
+    db,
+    `UPDATE report_render_jobs
+     SET status = 'succeeded',
+         completed_at = now(),
+         updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [job.id],
+  );
+
+  const updatedVariant = await one(
+    db,
+    `UPDATE report_language_variants
+     SET render_status = 'rendered',
+         candidate_storage_object_id = $2,
+         candidate_sha256 = $3,
+         page_count = $4,
+         rendered_at = now(),
+         qa_status = 'pending_qa',
+         updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [variant.id, input.storage_object_id, input.sha256, input.page_count ?? null],
+  );
+
+  await audit(db, actor, "report_render_job_succeeded", "report_render_jobs", job.id, {
+    variant_id: variant.id,
+    candidate_sha256: input.sha256,
+    page_count: input.page_count ?? null,
+  });
+
+  return { job: completedJob, variant: updatedVariant };
+}
+
+export async function failReportRenderJob(
+  db: DB,
+  actor: Actor,
+  jobId: string,
+  rawInput: unknown,
+) {
+  await requireStaffPermission(db, actor, "report.render_enqueue");
+  const input = failRenderJobSchema.parse(rawInput);
+
+  const job = (
+    await db.query<{
+      id: string;
+      variant_id: string;
+      status: string;
+      worker_id: string | null;
+    }>(`SELECT * FROM report_render_jobs WHERE id = $1 FOR UPDATE`, [jobId])
+  ).rows[0];
+  guard(job, "NOT_FOUND", `Render job '${jobId}' not found.`, 404);
+
+  const { variant, warehouseId } = await resolveVariantWithScope(db, job.variant_id);
+  await assertWarehouseAccess(db, actor, warehouseId);
+
+  guard(
+    !["succeeded", "failed", "cancelled"].includes(job.status),
+    "REPORT_RENDER_JOB_TERMINAL",
+    `Render job in terminal status '${job.status}' cannot be failed.`,
+    409,
+  );
+  guard(
+    job.status === "claimed" && job.worker_id === input.worker_id,
+    "REPORT_RENDER_JOB_ACTIVE",
+    "Render job must be claimed by the reporting worker before recording failure.",
+    409,
+  );
+
+  const failedJob = await one(
+    db,
+    `UPDATE report_render_jobs
+     SET status = 'failed',
+         failure_stage = $2,
+         error_code = $3,
+         error_message = $4,
+         completed_at = now(),
+         updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [job.id, input.failure_stage, input.error_code, input.error_message],
+  );
+
+  const updatedVariant = await one(
+    db,
+    `UPDATE report_language_variants
+     SET render_status = 'render_failed',
+         updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [variant.id],
+  );
+
+  await audit(db, actor, "report_render_job_failed", "report_render_jobs", job.id, {
+    variant_id: variant.id,
+    failure_stage: input.failure_stage,
+    error_code: input.error_code,
+  });
+
+  return { job: failedJob, variant: updatedVariant };
+}
+
+export async function reviewReportVariantQa(
+  db: DB,
+  actor: Actor,
+  variantId: string,
+  rawInput: unknown,
+) {
+  await requireStaffPermission(db, actor, "qc.qa_approve");
+  const input = reviewVariantQaSchema.parse(rawInput);
+
+  const { variant, warehouseId } = await resolveVariantWithScope(db, variantId);
+  await assertWarehouseAccess(db, actor, warehouseId);
+
+  guard(
+    !variant.published_at && variant.render_status !== "superseded",
+    "REPORT_VARIANT_IMMUTABLE",
+    "Published or superseded variants cannot be QA-reviewed.",
+    409,
+  );
+  guard(
+    variant.render_status === "rendered" && Boolean(variant.candidate_sha256),
+    "REPORT_FACTS_INCOMPLETE",
+    "Only rendered variants with a candidate artifact can undergo QA review.",
+    409,
+  );
+  guard(
+    variant.requested_by !== actor.id,
+    "REPORT_VARIANT_QA_SOD_VIOLATION",
+    "Independent QA reviewer cannot review a report language variant they requested (SoD violation).",
+    403,
+  );
+
+  const nextQaStatus = input.decision === "approve" ? "qa_approved" : "qa_returned";
+  const updated = await one(
+    db,
+    `UPDATE report_language_variants
+     SET qa_status = $2,
+         qa_reviewed_by = $3,
+         qa_reviewed_at = now(),
+         updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [variant.id, nextQaStatus, actor.id],
+  );
+
+  await audit(db, actor, "report_variant_qa_reviewed", "report_language_variants", variant.id, {
+    decision: input.decision,
+    qa_status: nextQaStatus,
+    note: input.note ?? null,
+  });
+
+  return updated;
+}
+
+export async function publishReportVariant(
+  db: DB,
+  actor: Actor,
+  variantId: string,
+  rawInput: unknown = {},
+) {
+  await requireStaffPermission(db, actor, "qc.qa_approve");
+  const input = publishVariantSchema.parse(rawInput ?? {});
+
+  const { variant, warehouseId } = await resolveVariantWithScope(db, variantId);
+  await assertWarehouseAccess(db, actor, warehouseId);
+
+  guard(
+    !variant.published_at && variant.render_status !== "superseded",
+    "REPORT_VARIANT_IMMUTABLE",
+    "Variant is already published or superseded.",
+    409,
+  );
+  guard(
+    variant.qa_status === "qa_approved" && Boolean(variant.candidate_storage_object_id) && Boolean(variant.candidate_sha256),
+    "REPORT_FACTS_INCOMPLETE",
+    "Variant must be QA-approved with a rendered candidate before publishing.",
+    409,
+  );
+
+  const updated = await one(
+    db,
+    `UPDATE report_language_variants
+     SET published_storage_object_id = candidate_storage_object_id,
+         published_sha256 = candidate_sha256,
+         published_at = now(),
+         updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [variant.id],
+  );
+
+  await audit(db, actor, "report_variant_published", "report_language_variants", variant.id, {
+    published_sha256: variant.candidate_sha256,
+    note: input.note ?? null,
+  });
+
+  return updated;
+}

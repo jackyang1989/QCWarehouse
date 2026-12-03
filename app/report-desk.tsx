@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { Action, checked, CodeButton, Empty, ErrorBlock, Field, Form, MediaButton, Panel, request, Select, StaffObjectDrawer, type StaffObjectTarget, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
+import { ReportFactsPanel } from "./report-facts-panel";
 
 const states:Record<string,string>={draft:"修订草稿",submitted:"待独立复核",qa_approved:"待生成 PDF",published:"已发布",superseded:"历史版本"};
 export function ReportDesk({actor}:{actor?:Row}={}) {
@@ -378,6 +379,7 @@ export function StaffReport({id,actor}:{id:string;actor:Row}) {
         }}><label>修订原因<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>
       </Panel>}
       {data.state==="qa_approved"&&<Empty>等待后台生成并校验 PDF。生成成功后客户可以查看新版本。</Empty>}
+      <ReportFactsPanel orderId={data.order_id} actor={actor} />
     </>}
     <button type="button" onClick={reload}>刷新报告状态</button>
     <StaffObjectDrawer target={drawer} actor={actor} onClose={()=>setDrawer(null)}/>

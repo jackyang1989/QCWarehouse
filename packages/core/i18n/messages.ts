@@ -420,6 +420,15 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.PHOTO_EDIT_INVALID_COORDS", "Normalized crop, redaction, or vector annotation coordinates must remain within [0, 1].", "标准化裁剪框、隐私遮挡区域或矢量标注坐标越界，必须位于 [0, 1] 原图坐标系内。"),
   entry("error.PHOTO_EDIT_QA_SOD_VIOLATION", "Independent QA cannot approve, freeze, or return an annotated photo edited by the same staff member.", "独立 QA 审阅人不得对本人编辑标注的证据图执行退回或冻结签收（SoD 职责分离）。"),
   entry("error.PHOTO_RENDER_FAILED", "Annotated derivative image rendering failed while original evidence remained intact; retry when ready.", "标注派生图渲染或上传失败，原始证据图及哈希完整未受损，可安全重试生成。"),
+  // Wave 53 Report Facts, Language Variants & Idempotent Render Contract Error Codes
+  entry("error.REPORT_FACTS_INCOMPLETE", "Required inspection tasks, frozen facts, or QA approval are incomplete for this report action.", "当前报告操作所需的质检任务、冻结事实版本或独立 QA 审批尚未齐备。"),
+  entry("error.REPORT_LOCALE_ALREADY_EXISTS", "This language variant already exists on the current frozen fact version.", "当前冻结事实版本已存在该语言变体，请勿重复申请。"),
+  entry("error.REPORT_VARIANT_TRANSLATION_BLOCKED", "Resolve all missing translation blockers for this language variant before queueing rendering.", "该语言变体仍有未完成的翻译阻断项，补齐译文前不可提交渲染。"),
+  entry("error.REPORT_VARIANT_IMMUTABLE", "Published or superseded report language variants are immutable.", "已发布或已被替代的报告语言变体不可修改或重复渲染。"),
+  entry("error.REPORT_VARIANT_QA_SOD_VIOLATION", "Independent QA cannot review a report language variant requested by the same staff member.", "独立 QA 审阅人不得复核由本人发起生成的报告语言变体（SoD 职责分离）。"),
+  entry("error.REPORT_RENDER_JOB_ACTIVE", "A render job is already active or leased by another worker for this variant.", "该语言变体已有正在执行或已被其他工作节点认领的渲染任务。"),
+  entry("error.REPORT_RENDER_JOB_TERMINAL", "Terminal render jobs (succeeded, failed, or cancelled) are immutable.", "已进入终态（成功、失败或已取消）的渲染任务记录不可修改。"),
+  entry("error.REPORT_BATCH_SCOPE_MISMATCH", "Specified compiled task batch or service group does not match the order line and organization scope.", "指定的编译任务批次或服务组与目标订单行及所属客户组织不匹配。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

@@ -155,6 +155,14 @@ export const ACTION_CATALOG = {
   "qc.qa_reject": { domain: "qc", roles: ["reviewer", "super_admin"], sodDistinctFromActorFields: ["inspector_id", "author_id"] },
   "qc.qa_approve": { domain: "qc", roles: ["reviewer", "super_admin"], sodDistinctFromActorFields: ["inspector_id", "author_id"] },
   "qc.report_publish": { domain: "qc", roles: ["reviewer", "super_admin"], sodDistinctFromActorFields: ["inspector_id", "author_id"] },
+  "report.facts_read": {
+    domain: "qc",
+    roles: ["super_admin", "support", "warehouse_admin", "inspector", "reviewer"],
+    requiresWarehouseScope: true,
+  },
+  "report.facts_freeze": { domain: "qc", roles: ["inspector", "reviewer", "super_admin"], requiresWarehouseScope: true },
+  "report.render_enqueue": { domain: "qc", roles: ["inspector", "reviewer", "super_admin"], requiresWarehouseScope: true },
+  "report.locale_supplement": { domain: "qc", roles: ["support", "reviewer", "super_admin"] },
 
   "logistics.pick_pack": { domain: "logistics", roles: ["warehouse_admin", "super_admin"], requiresWarehouseScope: true },
   "logistics.quote": { domain: "logistics", roles: ["warehouse_admin", "super_admin"], requiresWarehouseScope: true },

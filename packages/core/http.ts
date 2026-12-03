@@ -250,6 +250,28 @@ import {
   updateDefectSchema,
   updateInspectionDefect,
 } from "./photo-editor";
+import {
+  claimRenderJobSchema,
+  claimReportRenderJob,
+  completeRenderJobSchema,
+  completeReportRenderJob,
+  enqueueRenderJobSchema,
+  enqueueReportRenderJob,
+  failRenderJobSchema,
+  failReportRenderJob,
+  freezeReportFacts,
+  freezeReportFactsSchema,
+  getReportFactsOverview,
+  listOrderBusinessReports,
+  publishReportVariant,
+  publishVariantSchema,
+  refreshVariantTranslations,
+  refreshVariantTranslationsSchema,
+  requestSupplementalReportLocale,
+  reviewReportVariantQa,
+  reviewVariantQaSchema,
+  supplementReportLocaleSchema,
+} from "./report-facts";
 
 type ContractOperation={
   operationId:string; "x-roles":string[];
@@ -4433,6 +4455,55 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const photoFreezeRoute=path.match(/^\/staff\/evidence\/edits\/([a-f0-9-]{36})\/freeze$/i);
   if(photoFreezeRoute && method==="POST") {
     return extraWrite(req,path,actor,freezePhotoEditSchema,(db,a,b)=>freezePhotoEditVersion(db,a,idSchema.parse(photoFreezeRoute[1]),b));
+  }
+
+  // ---------- TASK-217 (Wave 53): Report Facts, Per-Locale Variants & Idempotent Render Jobs ----------
+  const orderBizReportsRoute=path.match(/^\/staff\/orders\/([a-f0-9-]{36})\/business-reports$/i);
+  if(orderBizReportsRoute && method==="GET") {
+    return json(await transaction(db=>listOrderBusinessReports(db,actorRequired(actor),idSchema.parse(orderBizReportsRoute[1]))));
+  }
+  if(path==="/staff/reports/business/freeze" && method==="POST") {
+    return extraWrite(req,path,actor,freezeReportFactsSchema,(db,a,b)=>freezeReportFacts(db,a,b),201);
+  }
+  const bizReportDetailRoute=path.match(/^\/staff\/reports\/business\/([a-f0-9-]{36})$/i);
+  if(bizReportDetailRoute && method==="GET") {
+    return json(await transaction(db=>getReportFactsOverview(db,actorRequired(actor),idSchema.parse(bizReportDetailRoute[1]))));
+  }
+  const bizReportSupplementRoute=path.match(/^\/staff\/reports\/business\/([a-f0-9-]{36})\/supplement-locale$/i);
+  if(bizReportSupplementRoute && method==="POST") {
+    return extraWrite(req,path,actor,supplementReportLocaleSchema,(db,a,b)=>requestSupplementalReportLocale(db,a,idSchema.parse(bizReportSupplementRoute[1]),b),201);
+  }
+  const variantTransRoute=path.match(/^\/staff\/reports\/variants\/([a-f0-9-]{36})\/translations$/i);
+  if(variantTransRoute && method==="POST") {
+    return extraWrite(req,path,actor,refreshVariantTranslationsSchema,(db,a,b)=>refreshVariantTranslations(db,a,idSchema.parse(variantTransRoute[1]),b));
+  }
+  const variantRenderJobRoute=path.match(/^\/staff\/reports\/variants\/([a-f0-9-]{36})\/render-jobs$/i);
+  if(variantRenderJobRoute && method==="POST") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=enqueueRenderJobSchema.parse(await input(req));
+    const vid=idSchema.parse(variantRenderJobRoute[1]);
+    const res=await transaction(db=>idempotent(db,a.id+":"+path,key,data,()=>enqueueReportRenderJob(db,a,vid,data))) as {replayed?:boolean};
+    return json(res,res.replayed?200:201);
+  }
+  const variantQaRoute=path.match(/^\/staff\/reports\/variants\/([a-f0-9-]{36})\/qa-review$/i);
+  if(variantQaRoute && method==="POST") {
+    return extraWrite(req,path,actor,reviewVariantQaSchema,(db,a,b)=>reviewReportVariantQa(db,a,idSchema.parse(variantQaRoute[1]),b));
+  }
+  const variantPublishRoute=path.match(/^\/staff\/reports\/variants\/([a-f0-9-]{36})\/publish$/i);
+  if(variantPublishRoute && method==="POST") {
+    return extraWrite(req,path,actor,publishVariantSchema,(db,a,b)=>publishReportVariant(db,a,idSchema.parse(variantPublishRoute[1]),b));
+  }
+  const renderJobClaimRoute=path.match(/^\/staff\/reports\/render-jobs\/([a-f0-9-]{36})\/claim$/i);
+  if(renderJobClaimRoute && method==="POST") {
+    return extraWrite(req,path,actor,claimRenderJobSchema,(db,a,b)=>claimReportRenderJob(db,a,idSchema.parse(renderJobClaimRoute[1]),b));
+  }
+  const renderJobCompleteRoute=path.match(/^\/staff\/reports\/render-jobs\/([a-f0-9-]{36})\/complete$/i);
+  if(renderJobCompleteRoute && method==="POST") {
+    return extraWrite(req,path,actor,completeRenderJobSchema,(db,a,b)=>completeReportRenderJob(db,a,idSchema.parse(renderJobCompleteRoute[1]),b));
+  }
+  const renderJobFailRoute=path.match(/^\/staff\/reports\/render-jobs\/([a-f0-9-]{36})\/fail$/i);
+  if(renderJobFailRoute && method==="POST") {
+    return extraWrite(req,path,actor,failRenderJobSchema,(db,a,b)=>failReportRenderJob(db,a,idSchema.parse(renderJobFailRoute[1]),b));
   }
 
   return null;
