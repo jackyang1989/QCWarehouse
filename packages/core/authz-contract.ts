@@ -163,6 +163,10 @@ export const ACTION_CATALOG = {
   "report.facts_freeze": { domain: "qc", roles: ["inspector", "reviewer", "super_admin"], requiresWarehouseScope: true },
   "report.render_enqueue": { domain: "qc", roles: ["inspector", "reviewer", "super_admin"], requiresWarehouseScope: true },
   "report.locale_supplement": { domain: "qc", roles: ["support", "reviewer", "super_admin"] },
+  "report.templates_read": { domain: "catalog", roles: ["super_admin", "template_admin", "reviewer", "warehouse_admin", "support"] },
+  "report.templates_manage": { domain: "catalog", roles: ["super_admin", "template_admin", "reviewer"] },
+  "report.templates_publish": { domain: "catalog", roles: ["super_admin", "reviewer"], sodDistinctFromActorFields: ["created_by", "submitted_by"] },
+  "report.render_execute": { domain: "qc", roles: ["super_admin", "reviewer", "warehouse_admin", "inspector"] },
 
   "logistics.pick_pack": { domain: "logistics", roles: ["warehouse_admin", "super_admin"], requiresWarehouseScope: true },
   "logistics.quote": { domain: "logistics", roles: ["warehouse_admin", "super_admin"], requiresWarehouseScope: true },
@@ -302,6 +306,7 @@ export const ADMIN_DIRECT_ROUTE_ROLES: Record<string, readonly StaffRole[]> = {
   "/admin/categories": ["super_admin"],
   "/admin/knowledge": ["super_admin", "template_admin", "reviewer"],
   "/admin/measurement-templates": ["super_admin", "template_admin", "reviewer"],
+  "/admin/report-templates": ["super_admin", "template_admin", "reviewer"],
   "/admin/website": ["super_admin", "template_admin", "reviewer"],
   "/admin/inquiries": ["super_admin", "support", "reviewer"],
   "/admin/instructions": ["super_admin", "support"],
