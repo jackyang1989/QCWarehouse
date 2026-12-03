@@ -67,7 +67,7 @@
 
 ## 8. 统一门禁与分支协作规范
 
-- **提交前必须运行统一门禁**：所有 Agent 提交前必须运行 `scripts/gate.sh`（详见 [docs/ci-gate.md](docs/ci-gate.md)），并与 GitHub Actions CI（`.github/workflows/ci.yml`）保持同一套门禁入口；本地 `.venv` 仅用于开发便利，不替代干净 CI 环境的权威结果。
+- **提交前必须运行统一门禁**：所有 Agent 提交前必须运行 `scripts/gate.sh`（详见 [docs/ci-gate.md](docs/ci-gate.md)），并与 GitHub Actions CI（[`.github/workflows/core-contract.yml`](.github/workflows/core-contract.yml)）保持同一套门禁入口；本地 `.venv` 仅用于开发便利，不替代干净 CI 环境的权威结果。
 - **严禁放宽或绕过门禁**：不得为了通过检查而修改、削弱或跳过任何现有门禁脚本、契约校验、断言或测试用例；遇到失败必须如实报告原因与日志位置。
 - **分支开发与 PR 合并**：所有开发须在独立分支上进行（如 `wave/*`、`ci/*`），推送分支并通过 Pull Request 合并到 `main`，不直接向 `main` 推送未经门禁验证的提交。
 
