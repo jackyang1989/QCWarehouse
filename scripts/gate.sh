@@ -215,8 +215,12 @@ run_integration() {
   fi
 
   if [ -n "$disposable_db" ]; then
+    GATE_CLEANUP_ADMIN_URL="$admin_url"
+    GATE_CLEANUP_DISPOSABLE_DB="$disposable_db"
     cleanup_disposable_db() {
-      psql "$admin_url" -X -v ON_ERROR_STOP=0 -c "DROP DATABASE IF EXISTS \"$disposable_db\" WITH (FORCE);" >/dev/null 2>&1 || true
+      if [ -n "${GATE_CLEANUP_ADMIN_URL:-}" ] && [ -n "${GATE_CLEANUP_DISPOSABLE_DB:-}" ]; then
+        psql "$GATE_CLEANUP_ADMIN_URL" -X -v ON_ERROR_STOP=0 -c "DROP DATABASE IF EXISTS \"$GATE_CLEANUP_DISPOSABLE_DB\" WITH (FORCE);" >/dev/null 2>&1 || true
+      fi
     }
     trap cleanup_disposable_db EXIT
     echo "==> [gate:integration] Creating disposable test database '$disposable_db'"
