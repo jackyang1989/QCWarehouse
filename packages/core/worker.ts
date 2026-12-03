@@ -8,6 +8,7 @@ import { emitCommunicationEvent, emitActiveSuperAdminEvent } from "./communicati
 import { cleanupStaleMediaUploads } from "./media";
 import { cleanupExpiredUnfinishedUploads, processMediaJob } from "./capture-evidence";
 import { processTranslationJob } from "./ai-translation-service";
+import { executeReportRenderJob } from "./report-renderer";
 import { QUEUE_EXECUTION_POOLS } from "./queue-contract";
 import { audit, guard, isDemo, one, role, type Actor } from "./common";
 import { requireStaffMfa } from "./auth";
@@ -173,6 +174,7 @@ export async function workOnce() {
     if(await transaction(consumeEmailWebhook)) return true;
     if(await deliverEmailOnce()) return true;
     if(await transaction(consumeTrackingCallback)) return true;
+    if(await workOneReportVariantRender()) return true;
     if(await workOneOcrExtraction()) return true;
     return await workOneAiTranslation();
   } catch (error) {
@@ -181,6 +183,49 @@ export async function workOnce() {
       [jobId,error instanceof Error && "code" in error?String(error.code):"JOB_FAILED"]);
     throw error;
   }
+}
+
+async function workOneReportVariantRender(): Promise<boolean> {
+  const poolCfg = QUEUE_EXECUTION_POOLS.report_render;
+  const claimedId = await transaction(async (db) => {
+    const active =
+      (
+        await db.query<{ count: number }>(
+          `select count(*)::int as count from report_render_jobs
+           where status = 'claimed' and (lease_expires_at is null or lease_expires_at > now())`,
+        )
+      ).rows[0]?.count ?? 0;
+    if (active >= poolCfg.maxConcurrency) return null;
+
+    const job = (
+      await db.query<{ id: string }>(
+        `select id from report_render_jobs
+         where (status = 'queued' or (status = 'claimed' and lease_expires_at is not null and lease_expires_at <= now()))
+           and attempt_no <= $1
+         order by created_at asc, id asc
+         limit 1 for update skip locked`,
+        [poolCfg.maxAttempts],
+      )
+    ).rows[0];
+    if (!job) return null;
+
+    await db.query(
+      `update report_render_jobs
+       set status = 'claimed',
+           worker_id = 'worker:report-render-pool',
+           claimed_at = now(),
+           lease_expires_at = now() + make_interval(secs => $2),
+           updated_at = now()
+       where id = $1`,
+      [job.id, poolCfg.defaultLeaseSeconds],
+    );
+    return job.id;
+  });
+  if (!claimedId) return false;
+  await transaction((db) =>
+    executeReportRenderJob(db, claimedId, { workerId: "worker:report-render-pool" }),
+  );
+  return true;
 }
 
 async function workOneOcrExtraction(): Promise<boolean> {

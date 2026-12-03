@@ -272,6 +272,25 @@ import {
   reviewVariantQaSchema,
   supplementReportLocaleSchema,
 } from "./report-facts";
+import {
+  createReportTemplate,
+  createTemplateInputSchema,
+  getReportTemplateDetail,
+  listReportTemplates,
+  publishReportTemplateVersion,
+  rollbackReportTemplateVersion,
+  saveDraftVersionInputSchema,
+  saveReportTemplateDraftVersion,
+  seedDefaultReportTemplates,
+  submitReportTemplateVersion,
+} from "./report-templates";
+import {
+  executeReportRenderJob,
+  listReportRenderArtifacts,
+  previewReportTemplateVersion,
+  previewTemplateSchema,
+  readReportRenderArtifactContent,
+} from "./report-renderer";
 
 type ContractOperation={
   operationId:string; "x-roles":string[];
@@ -4504,6 +4523,65 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const renderJobFailRoute=path.match(/^\/staff\/reports\/render-jobs\/([a-f0-9-]{36})\/fail$/i);
   if(renderJobFailRoute && method==="POST") {
     return extraWrite(req,path,actor,failRenderJobSchema,(db,a,b)=>failReportRenderJob(db,a,idSchema.parse(renderJobFailRoute[1]),b));
+  }
+
+  // ---------- TASK-218 (Wave 54): Five Professional Report Templates & Same-Source Async Rendering ----------
+  if(path==="/staff/admin/report-templates/seed" && method==="POST") {
+    return extraWrite(req,path,actor,z.object({}).default({}),(db,a)=>seedDefaultReportTemplates(db,a),201);
+  }
+  if(path==="/staff/admin/report-templates" && method==="GET") {
+    return json(await transaction(db=>listReportTemplates(db,actorRequired(actor),{
+      template_kind:url.searchParams.get("template_kind"),
+      status:url.searchParams.get("status"),
+    })));
+  }
+  if(path==="/staff/admin/report-templates" && method==="POST") {
+    return extraWrite(req,path,actor,createTemplateInputSchema,(db,a,b)=>createReportTemplate(db,a,b),201);
+  }
+  const reportTplDetail=path.match(/^\/staff\/admin\/report-templates\/([a-f0-9-]{36})$/i);
+  if(reportTplDetail && method==="GET") {
+    return json(await transaction(db=>getReportTemplateDetail(db,actorRequired(actor),idSchema.parse(reportTplDetail[1]))));
+  }
+  const reportTplDraftVer=path.match(/^\/staff\/admin\/report-templates\/([a-f0-9-]{36})\/versions$/i);
+  if(reportTplDraftVer && method==="POST") {
+    return extraWrite(req,path,actor,saveDraftVersionInputSchema,(db,a,b)=>saveReportTemplateDraftVersion(db,a,idSchema.parse(reportTplDraftVer[1]),b),201);
+  }
+  const reportTplRollback=path.match(/^\/staff\/admin\/report-templates\/([a-f0-9-]{36})\/rollback$/i);
+  if(reportTplRollback && method==="POST") {
+    return extraWrite(req,path,actor,z.object({target_version_id:idSchema}).strict(),(db,a,b)=>rollbackReportTemplateVersion(db,a,idSchema.parse(reportTplRollback[1]),b.target_version_id));
+  }
+  const reportTplVerSubmit=path.match(/^\/staff\/admin\/report-templates\/versions\/([a-f0-9-]{36})\/submit$/i);
+  if(reportTplVerSubmit && method==="POST") {
+    return extraWrite(req,path,actor,z.object({}).default({}),(db,a)=>submitReportTemplateVersion(db,a,idSchema.parse(reportTplVerSubmit[1])));
+  }
+  const reportTplVerPublish=path.match(/^\/staff\/admin\/report-templates\/versions\/([a-f0-9-]{36})\/publish$/i);
+  if(reportTplVerPublish && method==="POST") {
+    return extraWrite(req,path,actor,z.object({}).default({}),(db,a)=>publishReportTemplateVersion(db,a,idSchema.parse(reportTplVerPublish[1])));
+  }
+  const reportTplVerPreview=path.match(/^\/staff\/admin\/report-templates\/versions\/([a-f0-9-]{36})\/preview$/i);
+  if(reportTplVerPreview && method==="POST") {
+    csrf(req);
+    const a=actorRequired(actor);
+    const body=previewTemplateSchema.parse(await input(req));
+    return json(await transaction(db=>previewReportTemplateVersion(db,a,idSchema.parse(reportTplVerPreview[1]),body)));
+  }
+  const renderJobExecRoute=path.match(/^\/staff\/reports\/render-jobs\/([a-f0-9-]{36})\/execute$/i);
+  if(renderJobExecRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.object({worker_id:z.string().trim().min(2).max(120).optional()}).default({}),
+      (db,a,b)=>executeReportRenderJob(db,idSchema.parse(renderJobExecRoute[1]),{actor:a,workerId:b.worker_id}));
+  }
+  if(path==="/staff/reports/render-artifacts" && method==="GET") {
+    const vid=url.searchParams.get("variant_id");
+    const brid=url.searchParams.get("business_report_id");
+    return json(await transaction(db=>listReportRenderArtifacts(db,actorRequired(actor),{
+      variant_id:vid?idSchema.parse(vid):null,
+      business_report_id:brid?idSchema.parse(brid):null,
+    })));
+  }
+  const renderArtifactDl=path.match(/^\/staff\/reports\/render-artifacts\/([a-f0-9-]{36})\/download$/i);
+  if(renderArtifactDl && method==="GET") {
+    const res=await transaction(db=>readReportRenderArtifactContent(db,actorRequired(actor),idSchema.parse(renderArtifactDl[1])));
+    return binary({data:res.data,mime:res.mime});
   }
 
   return null;

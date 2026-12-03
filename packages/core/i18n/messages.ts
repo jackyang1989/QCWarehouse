@@ -429,6 +429,14 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.REPORT_RENDER_JOB_ACTIVE", "A render job is already active or leased by another worker for this variant.", "该语言变体已有正在执行或已被其他工作节点认领的渲染任务。"),
   entry("error.REPORT_RENDER_JOB_TERMINAL", "Terminal render jobs (succeeded, failed, or cancelled) are immutable.", "已进入终态（成功、失败或已取消）的渲染任务记录不可修改。"),
   entry("error.REPORT_BATCH_SCOPE_MISMATCH", "Specified compiled task batch or service group does not match the order line and organization scope.", "指定的编译任务批次或服务组与目标订单行及所属客户组织不匹配。"),
+  entry("error.REPORT_TEMPLATE_EXISTS", "A report template with this code already exists.", "该编码的报告模板已存在。"),
+  entry("error.REPORT_TEMPLATE_ARCHIVED", "Archived report templates cannot be modified or accept new draft versions.", "已归档的报告模板不可修改或创建新草稿版本。"),
+  entry("error.REPORT_TEMPLATE_UNSAFE_CONTENT", "Report template configuration cannot contain scripts, event handlers, or raw SQL.", "报告模板配置禁止包含脚本、事件处理器或原始 SQL。"),
+  entry("error.REPORT_TEMPLATE_DUPLICATE_SECTION", "Report template cannot contain duplicate section keys.", "报告模板中存在重复的章节标识。"),
+  entry("error.REPORT_TEMPLATE_LOCALE_COPY_MISSING", "Report template is missing required copy for one or more selected locales.", "报告模板缺少所选语种的必需双语文案，无法保存或发布。"),
+  entry("error.REPORT_TEMPLATE_INVALID_STATE", "This report template version is not in a valid state for the requested action.", "该报告模板版本当前状态不允许执行此操作。"),
+  entry("error.REPORT_TEMPLATE_SOD_VIOLATION", "Independent reviewer required: author or submitter cannot publish their own report template version.", "需独立审核人发布：模板起草人或提审人不可自行批准发布（SoD 职责分离）。"),
+  entry("error.REPORT_TEMPLATE_NOT_PUBLISHED", "No published report template is available for this report type.", "当前报告类型尚无已发布的可用模板。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(
