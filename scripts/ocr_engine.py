@@ -69,10 +69,25 @@ def _normalize_box(box: Any, width: int, height: int) -> list[float]:
 
 def _run_rapidocr_on_pil(ocr_engine: Any, img: Any, page: int) -> list[dict[str, Any]]:
     import numpy as np
+    from PIL import Image
 
     rgb = img.convert("RGB")
     w, h = rgb.size
-    arr = np.array(rgb)
+    # PP-OCRv4's 48px recognition head drops ASCII spaces on small/low-res
+    # screenshots (e.g. 960x240 size charts). Upscale small images up to 2x
+    # (capped at 2400px on the long edge, matching extract_pdf) while keeping
+    # normalized [0..1] bboxes and original width/height metadata intact.
+    long_edge = max(1, w, h)
+    upscale = min(2.0, 2400.0 / float(long_edge))
+    if upscale > 1.05:
+        infer_img = rgb.resize(
+            (max(1, int(round(w * upscale))), max(1, int(round(h * upscale)))),
+            Image.Resampling.LANCZOS,
+        )
+    else:
+        infer_img = rgb
+    iw, ih = infer_img.size
+    arr = np.array(infer_img)
     result, _elapsed = ocr_engine(arr)
     blocks: list[dict[str, Any]] = []
     if not result:
@@ -88,7 +103,7 @@ def _run_rapidocr_on_pil(ocr_engine: Any, img: Any, page: int) -> list[dict[str,
                 "page": page,
                 "text": text,
                 "confidence": round(max(0.0, min(1.0, score)), 4),
-                "bbox": _normalize_box(box, w, h),
+                "bbox": _normalize_box(box, iw, ih),
                 "width": w,
                 "height": h,
             }
