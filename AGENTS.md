@@ -65,12 +65,13 @@
 
 规格 §4–7 查模型、状态、权限和 API，§8–10 查模板、报告和费用，§11.9 查页面，§14 查测试。附录 B 是功能编号，附录 C 是 Stripe，附录 D 是仓库 SOP。保留 PAGE、FEAT、TASK、T、AT 前缀，例如 PAGE-M06 为退款页面，FEAT-M06 为财务功能，TASK-006 为独立排期项。
 
-## 8. 统一门禁与分支协作规范
+## 8. 统一门禁与 main 协作规范
 
-- **提交前必须运行统一门禁**：所有 Agent 提交前必须运行 `scripts/gate.sh`（详见 [docs/ci-gate.md](docs/ci-gate.md)），并与 GitHub Actions CI（[`.github/workflows/core-contract.yml`](.github/workflows/core-contract.yml)）保持同一套门禁入口；本地 `.venv` 仅用于开发便利，不替代干净 CI 环境的权威结果。
-- **严禁放宽或绕过门禁**：不得为了通过检查而修改、削弱或跳过任何现有门禁脚本、契约校验、断言或测试用例；遇到失败必须如实报告原因与日志位置。
-- **开工前切分支**：先 `git fetch origin`；若工作区有未提交改动，执行 `git switch -c wave/<任务名>`（改动随之带过去）；若工作区干净，执行 `git switch -c wave/<任务名> origin/main`。禁止在 `main` 上直接提交，禁止 `git reset --hard` 与 force push。
-- **完工后自动提 PR 并挂 Auto-merge**：推送独立分支 `git push -u origin wave/<任务名>` 后，直接执行 `gh pr create --fill && gh pr merge --auto --squash`（仓库已开启 **Allow auto-merge** 与 **Automatically delete head branches**），由 GitHub Actions 5 项 CI 全绿后自动 Squash 合并进 `main` 并清理旧分支，无需人工手动点击。严禁修改分支保护等仓库设置；若推送或 PR 被拒绝，立即停下来报告原因，不得绕过。
+- 直接在 `main` 上开发和提交，不创建分支，不开 PR。
+- 推送前必须运行 `scripts/gate.sh`（详见 [统一门禁说明](docs/ci-gate.md)），本地门禁未通过时不得推送。
+- 禁止为了通过检查而修改或放宽门禁脚本、断言或测试。
+- 推送后 CI 在后台运行，无需等待。CI 失败时，在开始下一个任务前修复。
+- 禁止 force push，禁止修改仓库设置。
 
 <!-- BEGIN:nextjs-agent-rules -->
 

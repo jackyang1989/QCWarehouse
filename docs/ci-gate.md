@@ -58,4 +58,4 @@ bash scripts/gate.sh all
 ## 3. 安全与协作约定
 - CI 仅使用 `permissions: contents: read`，仅在 `pull_request (main)` 与 `push (main)` 触发，避免 PR 分支重复运行；所有外部 Action 均固定到具体 commit SHA，并启用按分支取消旧运行的 `concurrency` 策略（`main` 分支不取消）。
 - CI 不读取、不输出任何真实第三方密钥（支付、邮件、OAuth 均使用占位值或沙箱夹具）。
-- 开发应在独立分支上进行，通过 PR 合并至 `main`，不直接向 `main` 推送未经 CI 验证的提交。
+- 开发和提交直接在 `main` 上进行。本地统一门禁通过后推送，CI 在后台运行。CI 失败时，在开始下一个任务前修复。详见 [AGENTS.md](../AGENTS.md#8-统一门禁与-main-协作规范)。
