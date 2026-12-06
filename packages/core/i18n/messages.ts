@@ -542,6 +542,16 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.WHATSAPP_TEMPLATE_UNAPPROVED", "Meta WhatsApp template is missing or not in APPROVED state.", "对应语种的 WhatsApp 模板未经 Meta 官方审核批准（APPROVED），禁止违规降级发送。"),
   entry("error.WHATSAPP_24H_WINDOW_CLOSED", "Free-text WhatsApp messages require a verified customer inbound message within the past 24 hours; use an APPROVED Meta template instead.", "超出客户 24 小时主动交互客服窗口时禁止发送自由文本，须使用已批准 Meta 模板。"),
   entry("error.MANDATORY_NOTIFICATION_RULE", "Mandatory security and transactional notification rules cannot be disabled.", "安全告警与必达交易规则属于系统强约束通知，禁止被全局关闭。"),
+  entry("error.HIGH_RISK_REPLY_CONFIRMATION_REQUIRED", "High-risk customer reply involving money, measurements, specs, or authorization requires preview and explicit confirmation.", "涉及金额、尺寸、公差、范围或授权的高风险客户回复须先预览译文并人工明确确认后再发送。"),
+  entry("error.SUPPORT_TRANSLATION_UNAVAILABLE", "Cross-language reply requires a translated preview or manual translation before delivery.", "跨语种客户回复须具备确认译文或人工填写目标语言内容后再发出。"),
+  entry("error.INTERNAL_NOTE_TRANSLATION_FORBIDDEN", "Internal support notes cannot be translated or queued for external customer release.", "工单内部备注仅限内部协作，严禁转译或推送为客户可见内容。"),
+  entry("error.TICKET_ALREADY_MERGED", "This duplicate support case has already been merged into a primary case.", "该重复工单已完成归并至主工单，不可再次合并或重复操作。"),
+  entry("error.CROSS_TENANT_MERGE_FORBIDDEN", "Support cases from different customer accounts cannot be merged.", "严禁跨客户或不同组织账号合并工单，避免客户上下文交叉泄露。"),
+  entry("error.TICKET_REOPEN_FORBIDDEN", "Merged duplicate cases cannot be reopened directly; work on the primary case.", "已归并的重复工单不可直接重开，请在主工单继续沟通或处置。"),
+  entry("error.SUPPORT_BATCH_LIMIT_EXCEEDED", "Batch support ticket assignment is limited to 50 tickets per request.", "单次批量分派工单不得超过 50 条，请缩小勾选范围后再执行。"),
+  entry("error.ASSIGNEE_INVALID", "Assignee must be an active support or admin staff member.", "指派负责人须为在职且具备对应处理权限的客服或管理员账号。"),
+  entry("error.CASE_CONTACT_REQUIRED", "A verified customer account is required before sending a public portal reply.", "仅已归属确认客户的工单支持公开回复，未验证访客请先外部跟进并登记内部记录。"),
+  entry("error.SUPPORT_OUTBOUND_RETEST_UNAVAILABLE", "Items have already left warehouse custody; physical re-inspection cannot be scheduled.", "关联实物均已出库交接，无法发起仓库实物复测，请按出库受限规则出具说明。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

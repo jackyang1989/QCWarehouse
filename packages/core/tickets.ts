@@ -112,7 +112,7 @@ async function ticket(db:DB,actor:Actor,id:string,orderNumber:string|null,write=
   const org=actor.kind==="customer"?organization(actor):null;
   if(org===null)role(actor,...staffAccess.orders);
   return one(db,`select k.id,k.org_id,k.order_id,k.public_no,k.subject,k.category,k.state,k.revision,k.created_at,k.resolved_at,k.next_action_at,k.assignee_id,
-    k.original_locale,k.source_channel,u.display_name assignee,o.public_no order_number,o.state order_state,k.details
+    k.original_locale,k.source_channel,k.merged_into_ticket_id,u.display_name assignee,o.public_no order_number,o.state order_state,k.details
     from tickets k left join orders o on o.id=k.order_id and o.org_id=k.org_id left join users u on u.id=k.assignee_id
     where k.id=$1 and ($2::uuid is null or k.org_id=$2) and ($3::text is null or o.public_no=$3)${write?" for update of k":""}`,
     [id,org,orderNumber]);
@@ -128,10 +128,11 @@ export async function caseDetail(db:DB,actor:Actor,id:string,orderNumber:string|
     proof_id:k.details.proof_id,
     advice_id:k.details.decision==="approve"?(await one(db,`select ${approvedIntakeAdviceSql} advice_id from tickets k where id=$1`,[id])).advice_id:null,
   }:null;
-  const {rows:events}=await db.query(`select e.id,e.actor_type,e.kind,e.body,e.original_locale,e.media_ids,e.created_at,
+  const {rows:events}=await db.query(`select e.id,e.actor_type,e.kind,coalesce(case when $2::boolean then e.body else coalesce(e.delivered_body_snapshot,e.body) end,e.body) as body,
+    e.original_locale,e.media_ids,e.created_at,
     case when $2::boolean then u.display_name else null end actor_name
     from ticket_events e left join users u on u.id=e.actor_id
-    where e.ticket_id=$1 and ($2::boolean or e.kind='message') order by e.created_at,e.id`,[id,actor.kind==="staff"]);
+    where e.ticket_id=$1 and ($2::boolean or (e.kind='message' and e.visibility='public')) order by e.created_at,e.id`,[id,actor.kind==="staff"]);
   const recovery=actor.kind==="staff"?(await db.query(`select r.id,r.user_id,r.state,r.requested_by as support_reviewer_id,
     r.approved_by as admin_approver_id,r.execute_after as executable_after,r.executed_at,p.receiving_code,u.status as user_status
     from recovery_requests r left join users u on u.id=r.user_id left join customer_receiving_profiles p on p.user_id=u.id
@@ -177,7 +178,7 @@ export async function caseDetail(db:DB,actor:Actor,id:string,orderNumber:string|
   ).rows[0]??null:null;
   const teamOf=(cat:string)=>["receipt_mismatch","damage_or_loss","identity_unclear"].includes(cat)?"Warehouse & Ops":cat==="return_info_incomplete"?"Logistics & Billing":"Customer Support";
   return {id:k.id,public_no:k.public_no,subject:k.subject,category:k.category,state:k.state,revision:k.revision,
-    original_locale:k.original_locale,source_channel:k.source_channel,
+    original_locale:k.original_locale,source_channel:k.source_channel,merged_into_ticket_id:k.merged_into_ticket_id,
     created_at:k.created_at,resolved_at:k.resolved_at,
     next_action_at:k.next_action_at,order_number:k.order_number,
     handling_team:teamOf(k.category),assigned:Boolean(k.assignee_id),
@@ -197,7 +198,7 @@ export async function canReadCasePhoto(db:DB,actor:Actor,id:string) {
   const org=actor.kind==="customer"?organization(actor):null;
   if(!staff&&!org)return false;
   const match=await db.query(`select 1 from ticket_events e join tickets k on k.id=e.ticket_id
-    where $1=any(e.media_ids) and ($2::boolean or k.org_id=$3 and e.kind='message') limit 1`,[id,staff,org]);
+    where $1=any(e.media_ids) and ($2::boolean or (k.org_id=$3 and e.kind='message' and e.visibility='public')) limit 1`,[id,staff,org]);
   return !!match.rowCount;
 }
 
@@ -249,8 +250,10 @@ export async function staffTicketQueue(
 async function append(db:DB,actor:Actor|null,id:string,kind:string,message:string,mediaIds:string[]=[],origLocale?:EnabledLocale){
   const eventId=uuid();
   const resolvedLocale=origLocale??inferTextLocale(message);
-  await db.query("insert into ticket_events(id,ticket_id,actor_type,actor_id,kind,body,media_ids,original_locale) values($1,$2,$3,$4,$5,$6,$7,$8)",
-    [eventId,id,actor?.kind??"customer",actor?.id??null,kind,message,mediaIds,resolvedLocale]);
+  const visibility=kind==="message"?"public":"internal";
+  const sourceChannel=actor?.kind==="staff"?"staff_portal":"portal";
+  await db.query("insert into ticket_events(id,ticket_id,actor_type,actor_id,kind,visibility,source_channel,body,media_ids,original_locale,delivered_locale,delivered_body_snapshot) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+    [eventId,id,actor?.kind??"customer",actor?.id??null,kind,visibility,sourceChannel,message,mediaIds,resolvedLocale,visibility==="public"?resolvedLocale:null,visibility==="public"?message:null]);
   await audit(db,actor,"ticket_"+kind,"tickets",id,{event_id:eventId});
 }
 function ensureOpen(state:string) {
@@ -413,6 +416,12 @@ export async function writeStaffTicket(db:DB,actor:Actor,id:string,input:z.infer
     }
   }
   await db.query(`update tickets set state=$2,assignee_id=$3,next_action_at=$4,revision=revision+1,
-    resolved_at=case when $2='resolved' then now() else resolved_at end where id=$1`,[id,state,assignee,due]);
+    first_human_reply_at=case when $5='reply' then coalesce(first_human_reply_at,now()) else first_human_reply_at end,
+    resolved_at=case when $2='resolved' then now() else resolved_at end where id=$1`,[id,state,assignee,due,input.kind]);
+  await db.query(
+    `insert into ticket_lifecycle_history(ticket_id,event_type,actor_id,from_state,to_state,from_assignee_id,to_assignee_id,details)
+     values($1,$2,$3,$4,$5,$6,$7,$8::jsonb)`,
+    [id,"staff_"+input.kind,actor.id,k.state,state,k.assignee_id,assignee,JSON.stringify({})],
+  );
   return {id,state,revision:k.revision+1};
 }

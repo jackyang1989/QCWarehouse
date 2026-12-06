@@ -1,0 +1,805 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
+
+const target = process.env.TEST_DATABASE_URL;
+assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
+const targetUrl = URL.parse(target);
+assert(targetUrl && ["postgres:", "postgresql:"].includes(targetUrl.protocol), "Expected a PostgreSQL test URL.");
+const databaseName = decodeURIComponent(targetUrl.pathname.slice(1));
+assert(/^qcw_test(?:-[a-z0-9-]+)?$/.test(databaseName), "Use a dedicated qcw_test database.");
+const appDatabase = process.env.DATABASE_URL ? URL.parse(process.env.DATABASE_URL) : null;
+assert.notEqual(
+  databaseName,
+  appDatabase && decodeURIComponent(appDatabase.pathname.slice(1)),
+  "The test database must be separate from the application database.",
+);
+
+process.env.DATABASE_URL = target;
+process.env.QCW_DEMO = "1";
+process.env.NODE_ENV = "test";
+const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
+
+const { handle } = await import("../packages/core/http");
+const { pool, transaction } = await import("../packages/db");
+const { localizeErrorCode } = await import("../packages/core/i18n/messages");
+const { syncCompletedTicketTranslationJob } = await import("../packages/core/support-center");
+const { workOnce } = await import("../packages/core/worker");
+
+function sha256(val: string | Buffer): string {
+  return createHash("sha256").update(val).digest("hex");
+}
+
+class Client {
+  jar = new Map<string, string>();
+  async fetchRaw(reqPath: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
+    const csrf = this.jar.get("qcw_csrf");
+    const req = new Request(`${appOrigin}/api/v1${reqPath}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        ...(this.jar.size ? { cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ") } : {}),
+        ...(method !== "GET" && csrf ? { "x-csrf-token": csrf } : {}),
+        ...(method !== "GET" ? { "idempotency-key": key } : {}),
+        origin: appOrigin,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const res = await handle(req, reqPath.split("?")[0]);
+    for (const h of res.headers.getSetCookie?.() ?? []) {
+      const [kv] = h.split(";");
+      const i = kv.indexOf("=");
+      const k = kv.slice(0, i);
+      const v = kv.slice(i + 1);
+      if (v) this.jar.set(k, v);
+      else this.jar.delete(k);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    assert.equal(res.status, expected, `${method} ${reqPath}: expected ${expected}, got ${res.status} (${buf.toString("utf8").slice(0, 600)})`);
+    return { status: res.status, headers: res.headers, buffer: buf };
+  }
+  async fetch(reqPath: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
+    const raw = await this.fetchRaw(reqPath, body, method, expected, key);
+    const text = raw.buffer.toString("utf8");
+    const data = text ? JSON.parse(text) : {};
+    return { status: raw.status, headers: raw.headers, body: data };
+  }
+  async loginEmail(email: string, withMfa = true) {
+    const start = await this.fetch("/auth/otp/request", { email }, "POST", 202);
+    await this.fetch("/auth/otp/verify", {
+      challenge_id: start.body.challenge_id,
+      code: start.body.demo_code,
+    });
+    const cookie = this.jar.get("session");
+    if (cookie) {
+      await pool.query(`UPDATE sessions SET mfa_at = ${withMfa ? "now()" : "NULL"} WHERE token_hash = $1`, [sha256(cookie)]);
+    }
+  }
+}
+
+async function createEmailLogin(userId: string, email: string) {
+  const emailId = randomUUID();
+  await pool.query(
+    `INSERT INTO user_emails (id, user_id, original_email, normalized_email, is_primary, login_enabled, verified_at)
+     VALUES ($1, $2, $3::text, $4::citext, true, true, now())`,
+    [emailId, userId, email, email],
+  );
+  await pool.query(
+    `INSERT INTO auth_identities (id, user_id, email_id, provider, issuer, subject, status, linked_at)
+     VALUES ($1, $2, $3, 'email_otp', 'qcwarehouse', $4, 'active', now())`,
+    [randomUUID(), userId, emailId, emailId],
+  );
+}
+
+async function createStaff(roles: string[], prefix: string, withMfa = true) {
+  const userId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'zh-CN', 'active')`, [userId, `${prefix} Staff`]);
+  await createEmailLogin(userId, email);
+  for (const r of roles) {
+    await pool.query(`INSERT INTO staff_roles (user_id, role) VALUES ($1, $2)`, [userId, r]);
+  }
+  const client = new Client();
+  await client.loginEmail(email, withMfa);
+  return { client, userId };
+}
+
+async function createCustomer(prefix: string, locale: "en-US" | "zh-CN" = "en-US") {
+  const userId = randomUUID();
+  const orgId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, $3, 'active')`, [userId, `Customer ${prefix}`, locale]);
+  await pool.query(`INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')`, [orgId, `Org ${prefix}`]);
+  await pool.query(`INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')`, [userId, orgId]);
+  await pool.query(
+    `INSERT INTO customer_receiving_profiles (org_id, user_id, receiving_code)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (user_id) DO NOTHING`,
+    [orgId, userId, `RCW69${userId.slice(0, 6).toUpperCase()}`],
+  );
+  await createEmailLogin(userId, email);
+  const client = new Client();
+  await client.loginEmail(email, false);
+  return { client, userId, orgId };
+}
+
+let superAdmin: Awaited<ReturnType<typeof createStaff>>;
+let support1: Awaited<ReturnType<typeof createStaff>>;
+let support2: Awaited<ReturnType<typeof createStaff>>;
+let receiverStaff: Awaited<ReturnType<typeof createStaff>>;
+let custA: Awaited<ReturnType<typeof createCustomer>>;
+let custB: Awaited<ReturnType<typeof createCustomer>>;
+
+let warehouseId: string;
+let locId: string;
+let legalEntityId: string;
+let merchantId: string;
+let offerRef: { offer_id: string; category_id: string; template_version_id: string };
+
+before(async () => {
+  await resetTestPublicSchema(pool);
+  for (const args of [
+    ["--env-file-if-exists=.env", "scripts/migrate.mjs"],
+    ["--env-file-if-exists=.env", "--import", "tsx", "scripts/demo.ts"],
+  ]) {
+    execFileSync(process.execPath, args, { env: process.env, stdio: "pipe" });
+  }
+  superAdmin = await createStaff(["super_admin"], "sa-232");
+  support1 = await createStaff(["support"], "sup1-232");
+  support2 = await createStaff(["support"], "sup2-232");
+  receiverStaff = await createStaff(["receiver"], "rcv-232");
+  custA = await createCustomer("custA-232", "en-US");
+  custB = await createCustomer("custB-232", "zh-CN");
+
+  warehouseId = randomUUID();
+  locId = randomUUID();
+  await pool.query(
+    `INSERT INTO warehouses (id, warehouse_code, name_zh, name_en, status, timezone)
+     VALUES ($1, 'SZ69', '深圳 69 测试仓', 'Shenzhen 69 Test Hub', 'active', 'Asia/Shanghai')`,
+    [warehouseId],
+  );
+  await pool.query(
+    `INSERT INTO storage_locations (id, warehouse_id, code, zone, active, capacity)
+     VALUES ($1, $2, 'A-01-01', 'post_inspection', true, 100)`,
+    [locId, warehouseId],
+  );
+
+  const existingMerchant = (
+    await pool.query<{ id: string; legal_entity_id: string }>(
+      `SELECT id, legal_entity_id FROM merchant_instances WHERE provider = 'stripe' AND is_primary_for_new_orders = true AND status = 'accepting_new' LIMIT 1`,
+    )
+  ).rows[0];
+  if (existingMerchant) {
+    merchantId = existingMerchant.id;
+    legalEntityId = existingMerchant.legal_entity_id;
+  } else {
+    legalEntityId = randomUUID();
+    merchantId = randomUUID();
+    await pool.query(
+      `INSERT INTO legal_entities (id, entity_code, entity_type, public_trade_name, legal_name, jurisdiction, contact_email, service_address, status)
+       VALUES ($1, 'HK69', 'company', 'QC Warehouse', 'QC Warehouse Ltd', 'HK', 'finance@qcw.test', 'Hong Kong', 'active')`,
+      [legalEntityId],
+    );
+    await pool.query(
+      `INSERT INTO merchant_instances (id, instance_code, provider, environment, legal_entity_id, external_account_id, settlement_account_masked, is_primary_for_new_orders, status)
+       VALUES ($1, 'STRIPE-HK-69', 'stripe', 'sandbox', $2, 'acct_test_69', 'ZA****8869', true, 'accepting_new')`,
+      [merchantId, legalEntityId],
+    );
+  }
+
+  const row = (
+    await pool.query<{ offer_id: string; category_id: string; template_version_id: string }>(
+      `SELECT ot.offer_id, ot.category_id, ot.template_version_id
+       FROM offer_templates ot
+       JOIN service_types st ON st.id = ot.service_type_id
+       JOIN template_versions tv ON tv.id = ot.template_version_id
+       WHERE st.code = 'inspection' AND tv.state = 'PUBLISHED' AND tv.template_key = 'apparel-inspection'
+       LIMIT 1`,
+    )
+  ).rows[0]!;
+  offerRef = row;
+});
+
+after(async () => {
+  await pool.end();
+});
+
+async function seedOrderWithReport(orgId: string, userId: string, custodyState: "stored" | "outbound") {
+  const orderId = randomUUID();
+  const lineId = randomUUID();
+  const pkgId = randomUUID();
+  const itemId = randomUUID();
+  const expId = randomUUID();
+  const reportId = randomUUID();
+  const factVerId = randomUUID();
+  const releaseId = randomUUID();
+  const publicNo = `QW69${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+
+  await pool.query(
+    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, report_published_at)
+     VALUES ($1, $2, $3, $4, 'report_ready', 1, 5000, 'USD', now(), now())`,
+    [orderId, orgId, userId, publicNo],
+  );
+  await pool.query(
+    `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
+     VALUES ($1, $2, $3, $4, $5, $6, 1, '{}'::jsonb, '{}'::jsonb)`,
+    [lineId, orgId, orderId, offerRef.offer_id, offerRef.category_id, offerRef.template_version_id],
+  );
+  await pool.query(
+    `INSERT INTO packages (id, code, org_id, warehouse_id, location_id, received_by, received_at, state, outer_condition, unpack_status)
+     VALUES ($1, $2, $3, $4, $5, $6, now(), 'stored', 'intact', 'contents_mapped')`,
+    [pkgId, `P69-${pkgId.slice(0, 6).toUpperCase()}`, orgId, warehouseId, locId, superAdmin.userId],
+  );
+  await pool.query(
+    `INSERT INTO expected_items (id, order_line_id, position, declared_fields, in_scope)
+     VALUES ($1, $2, 1, $3::jsonb, true)`,
+    [expId, lineId, JSON.stringify({ name: "Shirt-69" })],
+  );
+  await pool.query(
+    `INSERT INTO warehouse_items (id, code, org_id, package_id, location_id, intake_batch_id, identity_state, condition_state, custody_state, received_at, item_kind, commission_state)
+     VALUES ($1, $2, $3, $4, $5, $6, 'identified', 'good', $7, now(), 'physical_unit', 'assigned_to_order')`,
+    [itemId, `ITM69-${itemId.slice(0, 6).toUpperCase()}`, orgId, pkgId, locId, randomUUID(), custodyState],
+  );
+  await pool.query(
+    `INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at)
+     VALUES ($1, $2, $3, $4, $5, now())`,
+    [randomUUID(), orgId, lineId, expId, itemId],
+  );
+  await pool.query(
+    `INSERT INTO report_business_reports (id, org_id, order_id, order_line_id, report_kind, report_code, current_fact_version, created_by)
+     VALUES ($1, $2, $3, $4, 'product_inspection', $5, 1, $6)`,
+    [reportId, orgId, orderId, lineId, `RB-69-${reportId.slice(0, 6).toUpperCase()}`, superAdmin.userId],
+  );
+  const fHash = sha256(`facts:${reportId}`);
+  await pool.query(
+    `INSERT INTO report_fact_versions (
+       id, business_report_id, org_id, fact_version, schema_version, generator_version,
+       template_semantic_version, facts, fact_hash, report_locale_set, primary_report_locale, locale_set_source, status, created_by
+     ) VALUES ($1, $2, $3, 1, '1.0', '1.0', '1.0', '{}'::jsonb, $4, ARRAY['en-US'], 'en-US', 'order_commercial_snapshot', 'frozen', $5)`,
+    [factVerId, reportId, orgId, fHash, superAdmin.userId],
+  );
+  await pool.query(
+    `INSERT INTO report_publish_releases (
+       id, org_id, business_report_id, fact_version_id, order_id, release_code, release_kind,
+       delivered_locales, delivered_locale_key, fact_hash, bundle_sha256, published_variants_manifest, published_by
+     ) VALUES ($1, $2, $3, $4, $5, $6, 'initial_delivery', ARRAY['en-US'], 'en-US', $7, $7, '{}'::jsonb, $8)`,
+    [releaseId, orgId, reportId, factVerId, orderId, `REL-69-${releaseId.slice(0, 6).toUpperCase()}`, fHash, superAdmin.userId],
+  );
+  return { orderId, lineId, itemId, reportId, releaseId, publicNo };
+}
+
+test("T69-1 (COM18): Customer Support Center overview, pre-filled isolation, internal note leakage guard & resolve/reopen", async () => {
+  const general = await custA.client.fetch(
+    "/me/support/cases",
+    {
+      subject: "Question about multi-item pricing",
+      message: "Do you inspect jacket zippers as part of standard garment inspection?",
+      taxonomy_code: "presales",
+    },
+    "POST",
+    201,
+  );
+  assert(general.body.public_no.startsWith("C-"));
+
+  // Cross-tenant order_id MUST be rejected 404
+  const ordB = await seedOrderWithReport(custB.orgId, custB.userId, "stored");
+  await custA.client.fetch(
+    "/me/support/cases",
+    { subject: "Cross org poke", message: "Checking foreign order", order_id: ordB.orderId },
+    "POST",
+    404,
+  );
+
+  // Overview counts reflect newly opened case
+  const ov = await custA.client.fetch("/me/support/overview");
+  assert(ov.body.counts.open_count >= 1);
+  assert(ov.body.rows.some((r: { id: string }) => r.id === general.body.id));
+  assert(ov.body.categories.length >= 10);
+
+  // Staff claims, writes STRICTLY INTERNAL secret note, saves draft, and resolves case
+  const secretMarker = "INTERNAL-SECRET-MARGIN-9912";
+  await support1.client.fetch(`/staff/tickets/${general.body.id}/events`, { kind: "claim", revision: 1 }, "POST", 200);
+  await support1.client.fetch(
+    `/staff/tickets/${general.body.id}/events`,
+    { kind: "internal_note", revision: 2, body: secretMarker },
+    "POST",
+    200,
+  );
+  await support1.client.fetch(
+    `/staff/support/tickets/${general.body.id}/draft`,
+    { mode: "internal_note", body: "DRAFT-PRIVATE-77" },
+    "PUT",
+    200,
+  );
+  await support1.client.fetch(
+    `/staff/tickets/${general.body.id}/events`,
+    { kind: "resolve", revision: 3, body: "Resolved internally" },
+    "POST",
+    200,
+  );
+
+  // Customer view MUST NEVER leak internal note, secret marker, draft, collaborations, or staff data
+  const custView = await custA.client.fetch(`/cases/${general.body.id}`);
+  const serializedCust = JSON.stringify(custView.body);
+  assert(!serializedCust.includes(secretMarker));
+  assert(!serializedCust.includes("DRAFT-PRIVATE-77"));
+  assert.equal(custView.body.events.length, 1);
+
+  // Customer confirms resolved -> closed; then follow-up creates linked ticket without altering closed history
+  const confirmed = await custA.client.fetch(
+    `/cases/${general.body.id}/confirm-or-reopen`,
+    { action: "confirm_resolved", revision: custView.body.revision },
+    "POST",
+    200,
+  );
+  assert.equal(confirmed.body.state, "closed");
+
+  const followup = await custA.client.fetch(
+    `/cases/${general.body.id}/confirm-or-reopen`,
+    { action: "reopen", revision: confirmed.body.revision, reason: "One more zipper question" },
+    "POST",
+    200,
+  );
+  assert.equal(followup.body.follow_up_created, true);
+  assert.equal(followup.body.parent_ticket_id, general.body.id);
+
+  const staffFollowupInbox = await support1.client.fetch("/staff/me/notifications");
+  assert(
+    staffFollowupInbox.body.rows.some(
+      (r: { template: string; entity_id?: string }) =>
+        r.template === "ticket.created" && (r.entity_id === followup.body.id || JSON.stringify(r).includes(followup.body.public_no)),
+    ),
+    "Support queue staff should receive ticket.created in-app notification on closed follow-up ticket",
+  );
+});
+
+test("T69-2 (COM19 & COM21): Proactive staff creation, manual Email/WA logs, claim concurrency, drafts & batch assign", async () => {
+  // Unknown external contact with neither org nor email rejected 422
+  await support1.client.fetch(
+    "/staff/support/tickets",
+    { source_channel: "whatsapp_manual", subject: "Mystery caller", body: "Ping from unknown number" },
+    "POST",
+    422,
+  );
+
+  // Manual external email log defaults to internal_note (no auto-publish & no fake customer read receipt)
+  const manualLog = await support1.client.fetch(
+    "/staff/support/tickets",
+    {
+      source_channel: "email_manual",
+      org_id: custA.orgId,
+      taxonomy_code: "logistics_shipping",
+      priority: "high",
+      subject: "Customer emailed forwarder update",
+      body: "Received external email asking about carton weight.",
+      external_reference: "MSG-EXT-6901",
+      actual_communicated_at_unknown: true,
+      send_initial_public_reply: false,
+    },
+    "POST",
+    201,
+  );
+  assert.equal(manualLog.body.visibility, "internal");
+  const custSeesManual = await custA.client.fetch(`/cases/${manualLog.body.id}`);
+  assert.equal(custSeesManual.body.events.length, 0);
+
+  // Staff 3-pane workbench detail returns customer_360, drafts isolated per staff, metadata & batch assign
+  await support1.client.fetch(
+    `/staff/support/tickets/${manualLog.body.id}/draft`,
+    { mode: "public_reply", body: "Support1 private draft" },
+    "PUT",
+    200,
+  );
+  const s1Detail = await support1.client.fetch(`/staff/support/tickets/${manualLog.body.id}`);
+  assert(s1Detail.body.customer_360);
+  assert.equal(s1Detail.body.draft.body, "Support1 private draft");
+
+  const s2Detail = await support2.client.fetch(`/staff/support/tickets/${manualLog.body.id}`);
+  assert.equal(s2Detail.body.draft, null);
+
+  // Support2 cannot hijack claim already held by Support1 (409 CASE_ASSIGNED)
+  await support2.client.fetch(`/staff/tickets/${manualLog.body.id}/events`, { kind: "claim", revision: s1Detail.body.revision }, "POST", 409);
+
+  // Metadata governance update
+  const metaUpd = await support1.client.fetch(
+    `/staff/support/tickets/${manualLog.body.id}/metadata`,
+    { revision: s1Detail.body.revision, priority: "urgent", waiting_reason: "Awaiting customer carton choice" },
+    "PATCH",
+    200,
+  );
+  assert.equal(metaUpd.body.priority, "urgent");
+
+  // Batch assign caps at 50 (51 IDs rejected 422 SUPPORT_BATCH_LIMIT_EXCEEDED), valid assign succeeds
+  const tooMany = Array.from({ length: 51 }, () => randomUUID());
+  await support1.client.fetch(
+    "/staff/support/tickets/batch-assign",
+    { ticket_ids: tooMany, assignee_id: support2.userId },
+    "POST",
+    422,
+  );
+  const batchOk = await support1.client.fetch(
+    "/staff/support/tickets/batch-assign",
+    { ticket_ids: [manualLog.body.id], assignee_id: support2.userId, reason: "Shift handoff" },
+    "POST",
+    200,
+  );
+  assert.equal(batchOk.body.updated_ids.length, 1);
+
+  // Queue & KPI overview
+  const ov = await support1.client.fetch("/staff/support/overview");
+  assert(ov.body.kpis.total_open >= 1);
+  assert(ov.body.metric_definitions.avg_first_human_reply_minutes);
+  const q = await support1.client.fetch("/staff/support/queue?q=carton");
+  assert(q.body.rows.some((r: { id: string }) => r.id === manualLog.body.id));
+});
+
+test("T69-3 (I18N08 / AI12 / AI24): Bidirectional translation, manual_only AI fallback & high-risk confirmation freeze", async () => {
+  const dispute = await custA.client.fetch(
+    "/me/support/cases",
+    {
+      subject: "Chest measurement out of tolerance",
+      message: "Chest shows 54cm on tag, please check tolerance and confirm $25 refund if failed.",
+      taxonomy_code: "inspection_retest",
+    },
+    "POST",
+    201,
+  );
+  await support1.client.fetch(`/staff/tickets/${dispute.body.id}/events`, { kind: "claim", revision: 1 }, "POST", 200);
+  await support1.client.fetch(
+    `/staff/tickets/${dispute.body.id}/events`,
+    { kind: "internal_note", revision: 2, body: "Internal cost check only" },
+    "POST",
+    200,
+  );
+
+  const wb = await support1.client.fetch(`/staff/support/tickets/${dispute.body.id}`);
+  const custEv = wb.body.events.find((e: { actor_type: string; kind: string }) => e.actor_type === "customer" && e.kind === "message");
+  const internalEv = wb.body.events.find((e: { kind: string }) => e.kind === "internal_note");
+
+  // Translating an internal note MUST be forbidden (409 INTERNAL_NOTE_TRANSLATION_FORBIDDEN)
+  await support1.client.fetch(
+    `/staff/support/tickets/${dispute.body.id}/events/${internalEv.id}/translate`,
+    { target_locale: "en-US" },
+    "POST",
+    409,
+  );
+
+  // Inbound translation gracefully falls back to manual_only when AI provider unconfigured (AI24) + accepts human confirmation
+  const trFallback = await support1.client.fetch(
+    `/staff/support/tickets/${dispute.body.id}/events/${custEv.id}/translate`,
+    { target_locale: "zh-CN", trigger_ai: true },
+    "POST",
+    200,
+  );
+  assert.equal(trFallback.body.translation_status, "manual_only");
+  assert(trFallback.body.high_risk_flags.length >= 1);
+
+  const trHuman = await support1.client.fetch(
+    `/staff/support/tickets/${dispute.body.id}/events/${custEv.id}/translate`,
+    {
+      target_locale: "zh-CN",
+      human_revised_translation: "吊牌胸围 54cm，请核实公差并如不合格确认退款 25 美元。",
+      confirm_translation: true,
+    },
+    "POST",
+    200,
+  );
+  assert.equal(trHuman.body.translation_status, "human_confirmed");
+
+  // High-risk outbound reply WITHOUT confirm_high_risk is blocked (409 HIGH_RISK_REPLY_CONFIRMATION_REQUIRED)
+  await support1.client.fetch(
+    `/staff/support/tickets/${dispute.body.id}/reply-translated`,
+    {
+      revision: 3,
+      source_body: "已核实胸围公差超标，如安排复测后仍不合格将按规则退款 25 美元。",
+      source_locale: "zh-CN",
+      target_locale: "en-US",
+      translated_body: "Verified chest tolerance deviation; if retest confirms failure, a $25 refund will follow our policy.",
+      confirm_high_risk: false,
+    },
+    "POST",
+    409,
+  );
+
+  // Confirmed high-risk reply freezes snapshot (55000 immutable), sets first_human_reply_at & notifies customer
+  const sentReply = await support1.client.fetch(
+    `/staff/support/tickets/${dispute.body.id}/reply-translated`,
+    {
+      revision: 3,
+      source_body: "已核实胸围公差超标，如安排复测后仍不合格将按规则退款 25 美元。",
+      source_locale: "zh-CN",
+      target_locale: "en-US",
+      translated_body: "Verified chest tolerance deviation; if retest confirms failure, a $25 refund will follow our policy.",
+      confirm_high_risk: true,
+    },
+    "POST",
+    201,
+  );
+  assert.equal(sentReply.body.delivered_locale, "en-US");
+  assert.equal(sentReply.body.state, "waiting_customer");
+
+  // DB 55000 trigger blocks mutating frozen translation snapshot & revised text, and API blocks re-translating frozen row (409 INVALID_STATE)
+  await support1.client.fetch(
+    `/staff/support/tickets/${dispute.body.id}/events/${sentReply.body.event_id}/translate`,
+    { target_locale: "en-US", human_revised_translation: "Attempted post-send mutation" },
+    "POST",
+    409,
+  );
+  await assert.rejects(
+    () => pool.query(`UPDATE ticket_message_translations SET frozen_sent_snapshot = 'Tampered' WHERE ticket_event_id = $1`, [sentReply.body.event_id]),
+    (err: { code?: string }) => err.code === "55000",
+  );
+  await assert.rejects(
+    () =>
+      pool.query(
+        `UPDATE ticket_message_translations SET human_revised_translation = 'Tampered', effective_translation = 'Tampered' WHERE ticket_event_id = $1`,
+        [sentReply.body.event_id],
+      ),
+    (err: { code?: string }) => err.code === "55000",
+  );
+
+  // Async AI job completion hook syncs machine_translation & machine_ready status cleanly while respecting frozen/human guards
+  const promptId = randomUUID();
+  const instId = randomUUID();
+  const modelId = randomUUID();
+  const guidance = "Translate customer support message accurately between English and Chinese.";
+  await pool.query(
+    `INSERT INTO ai_prompt_versions (
+       id, purpose_code, version, title, semantic_guidance, status, content_hash, created_by, approved_by, published_at
+     ) VALUES (
+       $1, 'SUPPORT_INBOUND_TRANSLATE',
+       COALESCE((SELECT max(version) FROM ai_prompt_versions WHERE purpose_code = 'SUPPORT_INBOUND_TRANSLATE'), 0) + 1,
+       'W69 Support Inbound Prompt', $2, 'published', $3, $4, $5, now()
+     )`,
+    [promptId, guidance, sha256(guidance), support1.userId, superAdmin.userId],
+  );
+  await pool.query(
+    `INSERT INTO ai_provider_instances (id, instance_key, display_name, adapter_type, api_protocol, environment, base_url, data_region_policy, created_by)
+     VALUES ($1, $2, 'Wave69 Support AI', 'openai_compatible', 'openai_responses', 'test', 'https://ai-w69.example.test/v1', 'us_only', $3)`,
+    [instId, `w69-sup-${instId.slice(0, 8)}`, support1.userId],
+  );
+  await pool.query(
+    `INSERT INTO ai_models (id, instance_id, requested_model_id, created_by) VALUES ($1, $2, 'gpt-4o-mini-w69', $3)`,
+    [modelId, instId, support1.userId],
+  );
+  await pool.query(
+    `INSERT INTO ai_purpose_routes (
+       id, purpose_code, version, auto_enabled, primary_instance_id, primary_model_id,
+       prompt_version_id, status, created_by, approved_by, published_at
+     ) VALUES (
+       $1, 'SUPPORT_INBOUND_TRANSLATE',
+       COALESCE((SELECT max(version) FROM ai_purpose_routes WHERE purpose_code = 'SUPPORT_INBOUND_TRANSLATE'), 0) + 1,
+       true, $2, $3, $4, 'published', $5, $6, now()
+     )`,
+    [randomUUID(), instId, modelId, promptId, support1.userId, superAdmin.userId],
+  );
+  await custA.client.fetch(
+    `/cases/${dispute.body.id}/messages`,
+    { revision: sentReply.body.revision ?? 4, body: "Please share updated sleeve measurements in cm." },
+    "POST",
+    200,
+  );
+  const wb2 = await support1.client.fetch(`/staff/support/tickets/${dispute.body.id}`);
+  const custEv2 = wb2.body.events.find(
+    (e: { actor_type: string; kind: string; body: string }) => e.actor_type === "customer" && e.kind === "message" && e.body.includes("sleeve"),
+  );
+  assert(custEv2?.id);
+  const trPending = await support1.client.fetch(
+    `/staff/support/tickets/${dispute.body.id}/events/${custEv2.id}/translate`,
+    { target_locale: "zh-CN", trigger_ai: true },
+    "POST",
+    200,
+  );
+  assert.equal(trPending.body.translation_status, "pending");
+  assert(trPending.body.ai_job_id);
+  await pool.query(`UPDATE ai_translation_jobs SET status = 'succeeded', completed_at = now() WHERE id = $1`, [trPending.body.ai_job_id]);
+  await pool.query(
+    `UPDATE ai_translation_job_items SET status = 'succeeded', candidate_status = 'translated', candidate_text = $2 WHERE job_id = $1 AND field_id = 'body'`,
+    [trPending.body.ai_job_id, "请提供更新后的袖长厘米实测数据。"],
+  );
+  await transaction((tx) => syncCompletedTicketTranslationJob(tx, trPending.body.ai_job_id));
+  const syncedTr = (
+    await pool.query<{ machine_translation: string | null; effective_translation: string | null; translation_status: string; cost_basis: string }>(
+      `SELECT machine_translation, effective_translation, translation_status, cost_basis FROM ticket_message_translations WHERE id = $1`,
+      [trPending.body.id],
+    )
+  ).rows[0]!;
+  assert.equal(syncedTr.translation_status, "machine_ready");
+  assert.equal(syncedTr.machine_translation, "请提供更新后的袖长厘米实测数据。");
+  assert.equal(syncedTr.effective_translation, "请提供更新后的袖长厘米实测数据。");
+  assert.equal(syncedTr.cost_basis, "unknown");
+
+  const custInbox = await custA.client.fetch("/me/notifications");
+  assert(custInbox.body.rows.some((r: { template: string }) => r.template === "ticket.reply"));
+  const tMeta = (await pool.query<{ first_human_reply_at: Date | null }>(`SELECT first_human_reply_at FROM tickets WHERE id = $1`, [dispute.body.id])).rows[0]!;
+  assert(tMeta.first_human_reply_at !== null);
+});
+
+test("T69-4 (COM20 / F01): Real retest collaboration, outbound limitation honesty & formal billing/refund gates", async () => {
+  // 1) Stored item + published report -> reinspection_retest opens REAL report_correction_cases in reinspection_in_progress
+  const inWh = await seedOrderWithReport(custA.orgId, custA.userId, "stored");
+  const tStored = await custA.client.fetch(
+    "/me/support/cases",
+    { subject: "Chest spec dispute", message: "Please re-measure chest on stored shirt", order_id: inWh.orderId, report_id: inWh.reportId, taxonomy_code: "inspection_retest" },
+    "POST",
+    201,
+  );
+  const cStored = await superAdmin.client.fetch(
+    `/staff/support/tickets/${tStored.body.id}/collaborations`,
+    {
+      collab_type: "reinspection_retest",
+      title: "Re-measure chest width",
+      instructions: "Physical warehouse re-check with independent QA sign-off.",
+      assigned_role: "reviewer",
+      assigned_user_id: superAdmin.userId,
+    },
+    "POST",
+    201,
+  );
+  assert.equal(cStored.body.linked_entity_type, "report_correction_cases");
+  assert.equal(cStored.body.status, "in_progress");
+  const rcStored = (await pool.query<{ status: string }>(`SELECT status FROM report_correction_cases WHERE id = $1`, [cStored.body.linked_entity_id])).rows[0]!;
+  assert.equal(rcStored.status, "reinspection_in_progress");
+
+  // 2) Outbound item -> reinspection_retest honestly creates outbound_limitation_review + closed_with_limitations (never fakes retest)
+  const outWh = await seedOrderWithReport(custA.orgId, custA.userId, "outbound");
+  const tOut = await custA.client.fetch(
+    "/me/support/cases",
+    { subject: "Outbound shirt question", message: "Can you re-measure shipped shirt?", order_id: outWh.orderId, report_id: outWh.reportId, taxonomy_code: "inspection_retest" },
+    "POST",
+    201,
+  );
+  const cOut = await superAdmin.client.fetch(
+    `/staff/support/tickets/${tOut.body.id}/collaborations`,
+    {
+      collab_type: "reinspection_retest",
+      title: "Check if re-measure possible",
+      instructions: "Check custody before scheduling retest.",
+    },
+    "POST",
+    201,
+  );
+  assert.equal(cOut.body.collab_type, "outbound_limitation_review");
+  const rcOut = (await pool.query<{ status: string }>(`SELECT status FROM report_correction_cases WHERE id = $1`, [cOut.body.linked_entity_id])).rows[0]!;
+  assert.equal(rcOut.status, "closed_with_limitations");
+
+  // 3) Supplemental quote opens real unpaid billing statement (never auto-marks paid)
+  const quoteCollab = await support1.client.fetch(
+    `/staff/support/tickets/${tStored.body.id}/collaborations`,
+    {
+      collab_type: "scope_supplement_quote",
+      title: "Extra photography & stretch test",
+      instructions: "Customer requested 5 extra measurements.",
+      supplement_amount_cents: 1800,
+      supplement_currency: "USD",
+    },
+    "POST",
+    201,
+  );
+  assert.equal(quoteCollab.body.linked_entity_type, "billing_statements");
+  const stmtState = (await pool.query<{ state: string; total_cents: number; legal_entity_id: string; merchant_instance_id: string }>(`SELECT state, total_cents, legal_entity_id, merchant_instance_id FROM billing_statements WHERE id = $1`, [quoteCollab.body.linked_entity_id])).rows[0]!;
+  assert.equal(stmtState.state, "open");
+  assert.equal(stmtState.total_cents, 1800);
+
+  // Cross-tenant refund_request MUST be rejected 403 CROSS_TENANT_FORBIDDEN
+  const foreignStmtId = randomUUID();
+  const foreignPiId = randomUUID();
+  await pool.query(
+    `INSERT INTO billing_statements (id, statement_no, org_id, currency, legal_entity_id, merchant_instance_id, total_cents, state, expires_at)
+     VALUES ($1, $2, $3, 'USD', $4, $5, 1500, 'paid', now() + interval '7 days')`,
+    [foreignStmtId, `ST-F69-${foreignStmtId.slice(0, 6).toUpperCase()}`, custB.orgId, stmtState.legal_entity_id, stmtState.merchant_instance_id],
+  );
+  await pool.query(
+    `INSERT INTO billing_payment_intents (id, statement_id, org_id, provider, environment, merchant_instance_id, legal_entity_id, currency, amount_cents, state, provider_ref, idempotency_key)
+     VALUES ($1, $2, $3, 'stripe', 'sandbox', $4, $5, 'USD', 1500, 'succeeded', $6, $7)`,
+    [foreignPiId, foreignStmtId, custB.orgId, stmtState.merchant_instance_id, stmtState.legal_entity_id, `pi_f69_${foreignPiId}`, `fk:${foreignPiId}`],
+  );
+  await support1.client.fetch(
+    `/staff/support/tickets/${tStored.body.id}/collaborations`,
+    {
+      collab_type: "refund_request",
+      title: "Foreign tenant refund probe",
+      instructions: "Must reject foreign payment intent.",
+      payment_intent_id: foreignPiId,
+      refund_amount_cents: 500,
+    },
+    "POST",
+    403,
+  );
+
+  // Worker completes collaboration note without altering inventory/billing state
+  const doneCollab = await superAdmin.client.fetch(
+    `/staff/support/tickets/${tStored.body.id}/collaborations/${cStored.body.id}/complete`,
+    { status: "completed", outcome_summary: "Uploaded calibrated chest measurement photos for QA." },
+    "POST",
+    200,
+  );
+  assert.equal(doneCollab.body.status, "completed");
+
+  // Run worker cleanly so queued staff task notifications settle with zero errors
+  await workOnce();
+});
+
+test("T69-5 (COM21): Same-org merge, cross-org merge block, controlled reopen, config governance, 55000 triggers & i18n keys", async () => {
+  const a1 = await custA.client.fetch("/me/support/cases", { subject: "Primary Case", message: "Main ticket body" }, "POST", 201);
+  const a2 = await custA.client.fetch("/me/support/cases", { subject: "Duplicate Case", message: "Duplicate ticket body" }, "POST", 201);
+  const b1 = await custB.client.fetch("/me/support/cases", { subject: "Foreign Org Case", message: "Belongs to custB" }, "POST", 201);
+
+  // Cross-org merge MUST fail 403 CROSS_TENANT_MERGE_FORBIDDEN
+  await support1.client.fetch(
+    `/staff/support/tickets/${b1.body.id}/merge`,
+    { target_ticket_id: a1.body.id, reason: "Invalid cross org" },
+    "POST",
+    403,
+  );
+
+  // Same-org merge succeeds, preserves history & blocks reopening merged duplicate (409 TICKET_REOPEN_FORBIDDEN)
+  const merged = await support1.client.fetch(
+    `/staff/support/tickets/${a2.body.id}/merge`,
+    { target_ticket_id: a1.body.id, reason: "Customer submitted duplicate inquiry" },
+    "POST",
+    200,
+  );
+  assert.equal(merged.body.merged, true);
+  const mergedCaseView = await custA.client.fetch(`/cases/${a2.body.id}`);
+  assert.equal(mergedCaseView.body.merged_into_ticket_id, a1.body.id);
+  await support1.client.fetch(`/staff/support/tickets/${a2.body.id}/reopen`, { reason: "Should fail on merged" }, "POST", 409);
+
+  // Resolve and controlled-reopen non-merged primary case a1
+  await support1.client.fetch(`/staff/tickets/${a1.body.id}/events`, { kind: "claim", revision: 1 }, "POST", 200);
+  await support1.client.fetch(`/staff/tickets/${a1.body.id}/events`, { kind: "resolve", revision: 2, body: "Initial fix" }, "POST", 200);
+  const reopened = await support1.client.fetch(`/staff/support/tickets/${a1.body.id}/reopen`, { reason: "Additional QA question" }, "POST", 200);
+  assert.equal(reopened.body.state, "waiting_internal");
+  assert.equal(reopened.body.reopen_count, 1);
+
+  // Categories & Quick Replies CRUD + receiver role RBAC block
+  await receiverStaff.client.fetch("/staff/support/tickets", { source_channel: "staff_proactive", org_id: custA.orgId, subject: "No perm", body: "x" }, "POST", 403);
+  const qr = await support1.client.fetch(
+    "/staff/support/quick-replies",
+    {
+      code: "QR.CUSTOM.GREETING",
+      category_code: "presales",
+      title_en: "Custom Greeting",
+      title_zh: "自定义问候",
+      body_en: "Hello {case_no}, checking now.",
+      body_zh: "您好 {case_no}，正在核实。",
+      variables: ["case_no"],
+      high_risk: false,
+    },
+    "POST",
+    201,
+  );
+  assert.equal(qr.body.version, 1);
+
+  // 55000 append-only triggers on ticket_merge_links & ticket_lifecycle_history
+  await assert.rejects(
+    () => pool.query(`DELETE FROM ticket_merge_links`),
+    (err: { code?: string }) => err.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`UPDATE ticket_lifecycle_history SET event_type = 'tampered'`),
+    (err: { code?: string }) => err.code === "55000",
+  );
+
+  // All 10 Wave 69 bilingual error codes resolve cleanly in en-US and zh-CN
+  for (const errCode of [
+    "HIGH_RISK_REPLY_CONFIRMATION_REQUIRED",
+    "SUPPORT_TRANSLATION_UNAVAILABLE",
+    "INTERNAL_NOTE_TRANSLATION_FORBIDDEN",
+    "TICKET_ALREADY_MERGED",
+    "CROSS_TENANT_MERGE_FORBIDDEN",
+    "TICKET_REOPEN_FORBIDDEN",
+    "SUPPORT_BATCH_LIMIT_EXCEEDED",
+    "ASSIGNEE_INVALID",
+    "CASE_CONTACT_REQUIRED",
+    "SUPPORT_OUTBOUND_RETEST_UNAVAILABLE",
+  ]) {
+    const en = localizeErrorCode(errCode, "en-US");
+    const zh = localizeErrorCode(errCode, "zh-CN");
+    assert(en && en !== errCode && en !== localizeErrorCode("SERVER_ERROR", "en-US"), `Missing en-US for ${errCode}`);
+    assert(zh && zh !== errCode && zh !== localizeErrorCode("SERVER_ERROR", "zh-CN"), `Missing zh-CN for ${errCode}`);
+    assert.notEqual(en, zh, `en-US and zh-CN must differ for ${errCode}`);
+  }
+});

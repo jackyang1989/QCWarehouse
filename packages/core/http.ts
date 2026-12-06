@@ -179,6 +179,28 @@ import { customerDestination, sampleCodePattern, withDestination } from "./porta
 import { customerFulfillmentQuote, customerShipment, orderFulfillmentRecord } from "./fulfillment-reads";
 import { renewScopeSupplement } from "./operations";
 import { canReadCasePhoto, caseDetail, createPublicInquiry, customerCaseHistory, customerCaseQuery, customerTicketMessage, inquiryCategories, orderInstructionRequest, publicInquiry, replyToCase, requestOrderInstruction, staffTicketEvent, staffTicketQueue, writeStaffTicket } from "./tickets";
+import {
+  batchAssignStaffTickets,
+  completeTicketCollaboration,
+  createCustomerSupportCase,
+  createCustomerSupportCaseSchema,
+  createTicketCollaborationAction,
+  customerConfirmOrReopenCase,
+  getCustomerSupportOverview,
+  getStaffSupportOverview,
+  getStaffTicketWorkbenchDetail,
+  listSupportCategoriesAndTemplates,
+  mergeDuplicateTickets,
+  proactiveCreateStaffTicket,
+  reopenClosedTicket,
+  saveStaffTicketDraft,
+  searchStaffSupportQueue,
+  sendTranslatedStaffPublicReply,
+  translateTicketEventMessage,
+  updateTicketGovernanceMetadata,
+  upsertSupportCategory,
+  upsertSupportQuickReply,
+} from "./support-center";
 import { approveDisposalCase, approveIncidentResolution, approveStocktake, createDisposalCase, createIncident, createLocations, createStocktake, customerReadIncident, customerRespondIncident, executeDisposalCase, listIncidents, listOverdueAndRestrictedQueue, listStocktakes, locationBatchSchema, locationMaster, proposeIncidentResolution, resolveIncidentCompensation, scanStocktakeItem, setLocationActive, storageMovementDesk, submitStocktake } from "./storage";
 import { acceptScope, approveCapability, cancelOrder, computeOrderRefundStage, configureLegalEntity, convertOrderToTwo, createCapability, createCategory, createTermsVersion, discrepancyResolutionKind, evaluateLaunchReadiness, exportCustomerPrivacyData, extendOrderArrival, holdOrder, moveItem, newTemplate, orderCaseCategory, publishSkuPrice, publishTemplate, publishTermsVersion, recordLaunchSignoff, recordRecoveryDrill, recordRehearsalRun, reportIssue, requestCustomerPrivacyAction, requestOrderAfterSales, respondOrderMismatch, resumeOrder, revokeCapability, scopeProposal, scopeReview, setAddress, setDisposalExecutionSwitch, setOfferEnabled, staffSchemas, systemHealthAndBackupCheck, updateBusinessCalendar, updateCategoryStatus, updateWarehouseAddress, upsertOffer } from "./operations";
 import { createReportShare, listPublishedReports, listReportShares, readSharedPhoto, readSharedReport, reportSharingEnabled, revokeReportShare, shareInput, shareTokenPattern } from "./report-shares";
@@ -1123,6 +1145,94 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   if(ticketRoute&&method==="POST"&&ticketRoute[2]) return extraWrite(req,path,actor,staffTicketEvent,
     (db,a,b)=>writeStaffTicket(db,a,idSchema.parse(ticketRoute[1]),b));
+
+  // PKG-10 Wave 69 (TASK-232 · E586–E591) Three-Pane Async Support Center, Translation & Collaborations
+  if(method==="GET"&&path==="/me/support/overview") {
+    return json(await transaction(db=>getCustomerSupportOverview(db,actorRequired(actor),Object.fromEntries(url.searchParams))));
+  }
+  if(method==="POST"&&path==="/me/support/cases") {
+    if(req.headers.get("content-type")?.startsWith("multipart/form-data")) {
+      csrf(req);
+      const customer=actorRequired(actor);organization(customer);
+      const key=idSchema.parse(req.headers.get("idempotency-key"));
+      const {form,photos}=await supportPhotosForm(req);
+      const rawBody={
+        subject:form.get("subject"),
+        message:form.get("message"),
+        taxonomy_code:form.get("taxonomy_code")||undefined,
+        category:form.get("category")||undefined,
+        order_id:form.get("order_id")||undefined,
+        parcel_id:form.get("parcel_id")||undefined,
+        report_id:form.get("report_id")||undefined,
+        statement_id:form.get("statement_id")||undefined,
+      };
+      const parsed=createCustomerSupportCaseSchema.parse(rawBody);
+      return json(await transaction(db=>idempotent(db,customer.id+":"+path,key,{...parsed,photo:hash(Buffer.concat(photos))},
+        ()=>createCustomerSupportCase(db,customer,parsed,photos))),201);
+    }
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createCustomerSupportCase(db,a,b,[]),201);
+  }
+  const caseConfirmReopenRoute=path.match(/^\/cases\/([a-f0-9-]{36})\/confirm-or-reopen$/i);
+  if(method==="POST"&&caseConfirmReopenRoute) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>customerConfirmOrReopenCase(db,a,idSchema.parse(caseConfirmReopenRoute[1]),b));
+  }
+  if(method==="GET"&&path==="/staff/support/overview") {
+    return json(await transaction(db=>getStaffSupportOverview(db,actorRequired(actor))));
+  }
+  if(method==="GET"&&path==="/staff/support/queue") {
+    return json(await transaction(db=>searchStaffSupportQueue(db,actorRequired(actor),Object.fromEntries(url.searchParams))));
+  }
+  if(method==="POST"&&path==="/staff/support/tickets") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>proactiveCreateStaffTicket(db,a,b),201);
+  }
+  if(method==="POST"&&path==="/staff/support/tickets/batch-assign") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>batchAssignStaffTickets(db,a,b));
+  }
+  if(method==="GET"&&path==="/staff/support/config") {
+    return json(await transaction(db=>listSupportCategoriesAndTemplates(db,actorRequired(actor))));
+  }
+  if(method==="POST"&&path==="/staff/support/categories") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>upsertSupportCategory(db,a,b),201);
+  }
+  if(method==="POST"&&path==="/staff/support/quick-replies") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>upsertSupportQuickReply(db,a,b),201);
+  }
+  const supportTicketDetail=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})$/i);
+  if(method==="GET"&&supportTicketDetail) {
+    return json(await transaction(db=>getStaffTicketWorkbenchDetail(db,actorRequired(actor),idSchema.parse(supportTicketDetail[1]))));
+  }
+  const supportTicketMeta=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})\/metadata$/i);
+  if(method==="PATCH"&&supportTicketMeta) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>updateTicketGovernanceMetadata(db,a,idSchema.parse(supportTicketMeta[1]),b));
+  }
+  const supportTicketDraft=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})\/draft$/i);
+  if(method==="PUT"&&supportTicketDraft) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>saveStaffTicketDraft(db,a,idSchema.parse(supportTicketDraft[1]),b));
+  }
+  const supportTicketReply=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})\/reply-translated$/i);
+  if(method==="POST"&&supportTicketReply) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>sendTranslatedStaffPublicReply(db,a,idSchema.parse(supportTicketReply[1]),b),201);
+  }
+  const supportEventTranslate=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})\/events\/([a-f0-9-]{36})\/translate$/i);
+  if(method==="POST"&&supportEventTranslate) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>translateTicketEventMessage(db,a,idSchema.parse(supportEventTranslate[1]),idSchema.parse(supportEventTranslate[2]),b));
+  }
+  const supportTicketCollab=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})\/collaborations$/i);
+  if(method==="POST"&&supportTicketCollab) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createTicketCollaborationAction(db,a,idSchema.parse(supportTicketCollab[1]),b),201);
+  }
+  const supportCollabComplete=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})\/collaborations\/([a-f0-9-]{36})\/complete$/i);
+  if(method==="POST"&&supportCollabComplete) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>completeTicketCollaboration(db,a,idSchema.parse(supportCollabComplete[1]),idSchema.parse(supportCollabComplete[2]),b));
+  }
+  const supportTicketMerge=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})\/merge$/i);
+  if(method==="POST"&&supportTicketMerge) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>mergeDuplicateTickets(db,a,idSchema.parse(supportTicketMerge[1]),b));
+  }
+  const supportTicketReopen=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})\/reopen$/i);
+  if(method==="POST"&&supportTicketReopen) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>reopenClosedTicket(db,a,idSchema.parse(supportTicketReopen[1]),b));
+  }
   if(method==="GET" && path==="/me/receiving-address") {
     const a=actorRequired(actor);organization(a);
     const {receiving}=await import("./auth");

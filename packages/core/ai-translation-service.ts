@@ -1331,6 +1331,9 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     } else if (job.entity_type === "inspection_results") {
       const { syncCompletedFindingTranslationJob } = await import("./inspection-workbench");
       await syncCompletedFindingTranslationJob(db, job.id);
+    } else if (job.entity_type === "ticket_events") {
+      const { syncCompletedTicketTranslationJob } = await import("./support-center");
+      await syncCompletedTicketTranslationJob(db, job.id);
     }
       return { skip: true as const, cancelled: true };
     }
@@ -1552,6 +1555,9 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     } else if (job.entity_type === "inspection_results") {
       const { syncCompletedFindingTranslationJob } = await import("./inspection-workbench");
       await syncCompletedFindingTranslationJob(db, job.id);
+    } else if (job.entity_type === "ticket_events") {
+      const { syncCompletedTicketTranslationJob } = await import("./support-center");
+      await syncCompletedTicketTranslationJob(db, job.id);
     }
       return { skip: true as const, cachedOnly: true };
     }
@@ -1879,6 +1885,9 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     } else if (job.entity_type === "inspection_results") {
       const { syncCompletedFindingTranslationJob } = await import("./inspection-workbench");
       await syncCompletedFindingTranslationJob(db, job.id);
+    } else if (job.entity_type === "ticket_events") {
+      const { syncCompletedTicketTranslationJob } = await import("./support-center");
+      await syncCompletedTicketTranslationJob(db, job.id);
     }
       return { skip: false, status: nextJobStatus, invocation_id: inv.id };
     }
@@ -1993,6 +2002,9 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     } else if (job.entity_type === "inspection_results") {
       const { syncCompletedFindingTranslationJob } = await import("./inspection-workbench");
       await syncCompletedFindingTranslationJob(db, job.id);
+    } else if (job.entity_type === "ticket_events") {
+      const { syncCompletedTicketTranslationJob } = await import("./support-center");
+      await syncCompletedTicketTranslationJob(db, job.id);
     }
 
     return {
