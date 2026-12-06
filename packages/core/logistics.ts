@@ -5,6 +5,7 @@ import { encryptSecret, decryptSecret, requireStaffMfa } from "./auth";
 import { trackingSettings } from "./integrations";
 import { validCarrier, waybill } from "./intake";
 import { staffAccess } from "./staff-access";
+import { assertWarehouseAccess } from "./label-templates";
 import { Problem, audit, event, guard, hash, isDemo, lock, one, organization, revision, role, uuid, type Actor } from "./common";
 
 const md5=(s:string)=>createHash("md5").update(s).digest("hex").toUpperCase();
@@ -93,12 +94,13 @@ async function storeSnapshot(db:DB,id:string,locale:string,source:string,input:u
 export async function tracking(db:DB,actor:Actor,id:string,kind:"advice"|"shipment",locale:string) {
   const org=organization(actor);
   const filter=kind==="advice"?"t.advice_id":"t.shipment_id";
+  const orderClause=kind==="shipment"?"(t.direction='carrier_return') asc, t.generation desc":"t.generation desc";
   const t=await one(db,`select t.*,coalesce(p.state,s.state) warehouse_state,c.labels,
       p.received_at warehouse_received_at,
       coalesce((select count(*)::int from warehouse_items wi where wi.package_id=p.id and wi.parent_item_id is null),p.received_quantity) logged_item_count,
       substring(p.condition_note from '^\\[outer:(intact|crushed|torn|wet)\\]') outer_condition
     from tracking_records t left join packages p on p.id=t.package_id and p.org_id=t.org_id
-    left join shipments s on s.id=t.shipment_id left join carriers c on c.code=t.carrier_code where ${filter}=$1 and t.org_id=$2 and t.closed_at is null order by t.generation desc limit 1`,[id,org]);
+    left join shipments s on s.id=t.shipment_id left join carriers c on c.code=t.carrier_code where ${filter}=$1 and t.org_id=$2 and t.closed_at is null order by ${orderClause} limit 1`,[id,org]);
   const lang=locale==="zh-CN"?"zh-CN":"en";
   const snapshot=(await db.query(`select fetched_at,latest_event_at,events_json from tracking_snapshots where tracker_id=$1 and locale=$2
     order by latest_event_at desc nulls last,fetched_at desc limit 1`,[t.id,lang])).rows[0];
@@ -359,28 +361,74 @@ export async function correctCustomerParcelTracking(
   return {tracking_id:next.id,generation:next.generation,revision:next.revision,tracking_no:norm,carrier_code:carrierCode,sync_state:"pending"};
 }
 export async function correctStaffTracking(
-  db:DB,actor:Actor,trackerId:string,input:{revision:number;carrier_code:string;tracking_no:string;reason:string;evidence_ids?:string[]},sessionHash:string
+  db:DB,actor:Actor,trackerId:string,input:{revision:number;carrier_code:string;tracking_no:string;reason:string;evidence_ids?:string[];phone?:string},sessionHash:string
 ) {
-  role(actor,"warehouse_admin","super_admin");
+  role(actor,"warehouse_admin","support","super_admin");
   await requireStaffMfa(db,actor,sessionHash,15);
   const norm=waybill(input.tracking_no);
   const carrierCode=await validCarrier(db,input.carrier_code);
+  const metaPre=(await db.query<{org_id:string|null}>("select org_id from tracking_records where id=$1 and closed_at is null",[trackerId])).rows[0];
+  if(metaPre?.org_id) {
+    await lock(db,"org:"+metaPre.org_id);
+  }
   await lock(db,"waybill:"+norm);
   const t=await one(db,"select * from tracking_records where id=$1 and closed_at is null for update",[trackerId]);
   revision(t.revision,input.revision);
+  const linkedDispatch=t.shipment_id
+    ?(await db.query<{carton_id:string;warehouse_id:string;job_id:string}>(
+      `select carton_id,warehouse_id,job_id from outbound_carton_dispatches where shipment_id=$1 limit 1 for update`,
+      [t.shipment_id],
+    )).rows[0]??null
+    :null;
+  if(linkedDispatch) {
+    await assertWarehouseAccess(db,actor,linkedDispatch.warehouse_id);
+  }
+  const evidenceIds=[...new Set(input.evidence_ids??[])];
   if(t.shipment_id) {
-    guard(input.evidence_ids && input.evidence_ids.length>=1,"EVIDENCE_REQUIRED","Outbound waybill correction after handover requires label photo evidence.",422);
+    guard(evidenceIds.length>=1,"EVIDENCE_REQUIRED","Outbound waybill correction after handover requires label photo evidence.",422);
+    for(const mediaId of evidenceIds.sort()) {
+      const m=await one<{id:string;org_id:string|null;shipment_id:string|null}>(
+        db,
+        `select id,org_id,shipment_id from media_assets
+         where id=$1 and kind in ('dispatch','label_photo','attachment') and status='ready' for update`,
+        [mediaId],
+      );
+      guard((!m.org_id || m.org_id===t.org_id) && (!m.shipment_id || m.shipment_id===t.shipment_id),
+        "EVIDENCE_MISMATCH","Photo evidence belongs to a different organization or shipment.");
+      await db.query("update media_assets set org_id=coalesce(org_id,$2),shipment_id=coalesce(shipment_id,$3) where id=$1",[mediaId,t.org_id,t.shipment_id]);
+    }
   }
   const conflicts=await db.query(`select 1 from tracking_records where closed_at is null and tracking_norm=$1
     and (carrier_code is null or carrier_code=$2) and id<>$3`,[norm,carrierCode,t.id]);
-  guard(!conflicts.rowCount,"TRACKING_REVIEW_REQUIRED","This tracking number conflicts with another active record.");
+  const cartonConflicts=await db.query(`select 1 from outbound_carton_dispatches
+    where dispatch_state<>'booking_cancelled' and carrier_code=$1 and tracking_norm=$2
+      and ($3::uuid is null or carton_id<>$3)`,[carrierCode,norm,linkedDispatch?.carton_id??null]);
+  guard(!conflicts.rowCount && !cartonConflicts.rowCount,"TRACKING_REVIEW_REQUIRED","This tracking number conflicts with another active record.");
+  const nextPhoneCipher=input.phone!==undefined
+    ? await shippingLabelPhone(db,carrierCode,input.phone)
+    : t.source_phone_ciphertext;
   await db.query("update tracking_records set closed_at=now(),sync_state='superseded',revision=revision+1 where id=$1",[t.id]);
   const next=await one<{id:string;generation:number;revision:number}>(db,`insert into tracking_records(
-    org_id,direction,advice_id,package_id,shipment_id,carrier_code,tracking_norm,generation,supersedes_id,source_phone_ciphertext,transport_state,sync_state,next_query_at,revision
-  ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'unknown','pending',now(),1) returning id,generation,revision`,
-  [t.org_id,t.direction,t.advice_id,t.package_id,t.shipment_id,carrierCode,norm,t.generation+1,t.id,t.source_phone_ciphertext]);
+    org_id,direction,advice_id,package_id,shipment_id,batch_id,carrier_code,tracking_norm,generation,supersedes_id,source_phone_ciphertext,transport_state,sync_state,next_query_at,revision,revision_reason
+  ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'unknown','pending',now(),1,$12) returning id,generation,revision`,
+  [t.org_id,t.direction,t.advice_id,t.package_id,t.shipment_id,t.batch_id,carrierCode,norm,t.generation+1,t.id,nextPhoneCipher,input.reason.trim().slice(0,500)]);
+  if(t.shipment_id && t.direction!=="carrier_return") {
+    await db.query("update shipments set carrier_code=$2,tracking_norm=$3,revision=revision+1 where id=$1",[t.shipment_id,carrierCode,norm]);
+    if(linkedDispatch) {
+      await db.query(
+        `update outbound_carton_dispatches set carrier_code=$2,tracking_norm=$3,outbound_tracker_id=$4,revision=revision+1,updated_at=now()
+         where carton_id=$1`,
+        [linkedDispatch.carton_id,carrierCode,norm,next.id],
+      );
+      await db.query(
+        `insert into outbound_handover_scan_logs(job_id,batch_id,carton_id,org_id,warehouse_id,event_type,scanned_waybill,result_code,note,actor_id)
+         values($1,$2,$3,$4,$5,'waybill_corrected',$6,'WAYBILL_CORRECTED',$7,$8)`,
+        [linkedDispatch.job_id,t.batch_id,linkedDispatch.carton_id,t.org_id,linkedDispatch.warehouse_id,norm,input.reason.trim().slice(0,600),actor.id],
+      );
+    }
+  }
   await event(db,"tracking.corrected",{tracker_id:next.id,supersedes_id:t.id,reason:input.reason});
-  await audit(db,actor,"staff_correct_tracking","tracking_records",next.id,{supersedes_id:t.id,tracking_norm:norm,carrier_code:carrierCode,reason:input.reason,evidence_ids:input.evidence_ids??[]});
+  await audit(db,actor,"staff_correct_tracking","tracking_records",next.id,{supersedes_id:t.id,tracking_norm:norm,carrier_code:carrierCode,reason:input.reason,evidence_ids:evidenceIds});
   return {tracking_id:next.id,generation:next.generation,revision:next.revision,tracking_no:norm,carrier_code:carrierCode};
 }
 export async function submitTrackingTranslation(

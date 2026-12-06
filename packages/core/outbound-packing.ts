@@ -1075,6 +1075,68 @@ async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includ
       ).rows
     : [];
 
+  const dispatchesRaw = (
+    await db.query<Record<string, unknown>>(
+      `SELECT id, job_id, batch_id, carton_id, org_id, warehouse_id, dispatch_state,
+              external_channel, external_order_ref, carrier_code, tracking_norm,
+              external_label_media_ids, handover_evidence_media_ids,
+              actual_shipping_cost_cny_cents, cost_ledger_entry_id, cost_voucher_media_ids,
+              shipment_id, outbound_tracker_id, booked_at::text, waybill_registered_at::text,
+              handed_over_at::text, handed_over_by, external_cancel_notice, cancelled_at::text,
+              revision, created_at::text, updated_at::text
+       FROM outbound_carton_dispatches
+       WHERE job_id = $1
+       ORDER BY created_at ASC`,
+      [jobId],
+    )
+  ).rows;
+  const dispatches = dispatchesRaw.map((d) => {
+    if (includeCost) return d;
+    const copy = { ...d };
+    delete copy.actual_shipping_cost_cny_cents;
+    delete copy.cost_ledger_entry_id;
+    delete copy.cost_voucher_media_ids;
+    return copy;
+  });
+
+  const shipments = (
+    await db.query<Record<string, unknown>>(
+      `SELECT s.id, s.batch_id, s.weight_g, s.state, s.carrier_code, s.tracking_norm,
+              s.shipped_at::text, s.returned_at::text, s.revision,
+              ARRAY(SELECT si.item_id FROM shipment_items si WHERE si.shipment_id = s.id ORDER BY si.item_id) AS item_ids,
+              ARRAY(SELECT sr.item_id FROM shipment_return_items sr WHERE sr.shipment_id = s.id ORDER BY sr.item_id) AS returned_item_ids,
+              (SELECT tr.transport_state FROM tracking_records tr
+               WHERE tr.shipment_id = s.id AND tr.direction <> 'carrier_return' AND tr.closed_at IS NULL
+               ORDER BY tr.generation DESC LIMIT 1) AS transport_state,
+              COALESCE(
+                (SELECT jsonb_agg(jsonb_build_object(
+                   'tracking_id', rt.id, 'carrier_code', rt.carrier_code,
+                   'tracking_no', rt.tracking_norm, 'transport_state', rt.transport_state,
+                   'sync_state', rt.sync_state
+                 ) ORDER BY rt.generation DESC)
+                 FROM tracking_records rt
+                 WHERE rt.shipment_id = s.id AND rt.direction = 'carrier_return' AND rt.closed_at IS NULL),
+                '[]'::jsonb
+              ) AS return_trackers
+       FROM shipments s
+       WHERE s.batch_id = $1
+       ORDER BY s.shipped_at ASC NULLS LAST, s.id ASC`,
+      [batchId],
+    )
+  ).rows;
+
+  const returnReceipts = (
+    await db.query<Record<string, unknown>>(
+      `SELECT id, shipment_id, carton_id, return_carrier_code, return_tracking_norm, return_tracker_id,
+              returned_item_ids, location_id, responsibility, return_reason, reintake_clock_ids,
+              received_at::text, created_at::text
+       FROM outbound_shipment_return_receipts
+       WHERE job_id = $1
+       ORDER BY created_at DESC`,
+      [jobId],
+    )
+  ).rows;
+
   return {
     job: jobRow,
     pick_list: items.map((it, idx) => ({
@@ -1083,6 +1145,9 @@ async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includ
       picked: pickedSet.has(it.item_id),
     })),
     cartons,
+    dispatches,
+    shipments,
+    return_receipts: returnReceipts,
     scan_events: scanEvents,
     active_quote: quote,
     receivables,
@@ -2036,6 +2101,19 @@ export async function reopenPackForRepackOrAddressChange(
     "Cannot reopen a pick-pack job after all items have been handed over.",
     409,
   );
+  const alreadyReleasedOrHanded = await one<{ released_cnt: number; handed_cnt: number }>(
+    db,
+    `SELECT
+       (SELECT count(*)::int FROM dispatch_batch_items WHERE batch_id = $1 AND released_at IS NOT NULL) AS released_cnt,
+       (SELECT count(*)::int FROM outbound_carton_dispatches WHERE job_id = $2 AND dispatch_state IN ('handed_over', 'return_received')) AS handed_cnt`,
+    [job.dispatch_batch_id, jobId],
+  );
+  guard(
+    alreadyReleasedOrHanded.released_cnt === 0 && alreadyReleasedOrHanded.handed_cnt === 0,
+    "INVALID_STATE",
+    "Cannot reopen a pick-pack job once one or more cartons have been physically handed over.",
+    409,
+  );
 
   // Check active receivables and linked statements before allowing repack/re-quote
   if (job.active_receivable_ids.length > 0) {
@@ -2173,6 +2251,18 @@ export async function reopenPackForRepackOrAddressChange(
      SET status = 'voided', updated_at = now()
      WHERE job_id = $1 AND status IN ('open', 'sealed')`,
     [job.id],
+  );
+  await db.query(
+    `UPDATE outbound_carton_dispatches
+     SET dispatch_state = 'booking_cancelled',
+         external_cancel_notice = 'Released on repack/address-change reopen; voided carton waybill lock cleared.',
+         cancelled_at = now(),
+         cancelled_by = $2,
+         revision = revision + 1,
+         updated_at = now()
+     WHERE job_id = $1
+       AND dispatch_state NOT IN ('handed_over', 'return_received', 'booking_cancelled')`,
+    [job.id, actor.id],
   );
   await db.query(
     `UPDATE dispatch_batches SET state = 'confirmed', revision = revision + 1 WHERE id = $1`,
@@ -2768,6 +2858,17 @@ export async function listCustomerOutboundShipments(db: DB, actor: Actor) {
       item_count: detail.pick_list.length,
       items: detail.pick_list,
       cartons: detail.cartons,
+      dispatches: detail.dispatches.map((d) => ({
+        carton_id: d.carton_id,
+        dispatch_state: d.dispatch_state,
+        carrier_code: d.carrier_code ?? null,
+        tracking_norm: d.tracking_norm ?? null,
+        shipment_id: d.shipment_id ?? null,
+        outbound_tracker_id: d.outbound_tracker_id ?? null,
+        handed_over_at: d.handed_over_at ?? null,
+      })),
+      shipments: detail.shipments,
+      return_receipts: detail.return_receipts,
       active_quote: detail.active_quote,
       receivables: detail.receivables,
     });

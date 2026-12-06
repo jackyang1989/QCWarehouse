@@ -1,0 +1,1372 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
+
+const target = process.env.TEST_DATABASE_URL;
+assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
+const targetUrl = URL.parse(target);
+assert(targetUrl && ["postgres:", "postgresql:"].includes(targetUrl.protocol), "Expected a PostgreSQL test URL.");
+const databaseName = decodeURIComponent(targetUrl.pathname.slice(1));
+assert(/^qcw_test(?:-[a-z0-9-]+)?$/.test(databaseName), "Use a dedicated qcw_test database.");
+const appDatabase = process.env.DATABASE_URL ? URL.parse(process.env.DATABASE_URL) : null;
+assert.notEqual(
+  databaseName,
+  appDatabase && decodeURIComponent(appDatabase.pathname.slice(1)),
+  "The test database must be separate from the application database.",
+);
+
+process.env.DATABASE_URL = target;
+process.env.QCW_DEMO = "1";
+process.env.NODE_ENV = "test";
+const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
+
+const { handle } = await import("../packages/core/http");
+const { pool, transaction } = await import("../packages/db");
+const { seedAuthoritativeChinaRegions } = await import("../packages/core/regions-seed");
+const { reconcileStripeSecondaryBillingWebhook } = await import("../packages/core/unified-receivables");
+const { consumeTrackingCallback } = await import("../packages/core/logistics");
+const { localizeErrorCode } = await import("../packages/core/i18n/messages");
+const { encryptSecret } = await import("../packages/core/auth");
+
+function sha256(val: string | Buffer): string {
+  return createHash("sha256").update(val).digest("hex");
+}
+
+function md5Upper(val: string): string {
+  return createHash("md5").update(val).digest("hex").toUpperCase();
+}
+
+class Client {
+  jar = new Map<string, string>();
+  async fetchRaw(reqPath: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
+    const csrf = this.jar.get("qcw_csrf");
+    const req = new Request(`${appOrigin}/api/v1${reqPath}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        ...(this.jar.size ? { cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ") } : {}),
+        ...(method !== "GET" && csrf ? { "x-csrf-token": csrf } : {}),
+        ...(method !== "GET" ? { "idempotency-key": key } : {}),
+        origin: appOrigin,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const res = await handle(req, reqPath.split("?")[0]);
+    for (const h of res.headers.getSetCookie?.() ?? []) {
+      const [kv] = h.split(";");
+      const i = kv.indexOf("=");
+      const k = kv.slice(0, i);
+      const v = kv.slice(i + 1);
+      if (v) this.jar.set(k, v);
+      else this.jar.delete(k);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    assert.equal(res.status, expected, `${method} ${reqPath}: expected ${expected}, got ${res.status} (${buf.toString("utf8").slice(0, 600)})`);
+    return { status: res.status, headers: res.headers, buffer: buf };
+  }
+  async fetch(reqPath: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
+    const raw = await this.fetchRaw(reqPath, body, method, expected, key);
+    const text = raw.buffer.toString("utf8");
+    const data = text ? JSON.parse(text) : {};
+    return { status: raw.status, headers: raw.headers, body: data };
+  }
+  async loginEmail(email: string, withMfa = true) {
+    const start = await this.fetch("/auth/otp/request", { email }, "POST", 202);
+    await this.fetch("/auth/otp/verify", {
+      challenge_id: start.body.challenge_id,
+      code: start.body.demo_code,
+    });
+    const cookie = this.jar.get("session");
+    if (cookie) {
+      await pool.query(`UPDATE sessions SET mfa_at = ${withMfa ? "now()" : "NULL"} WHERE token_hash = $1`, [sha256(cookie)]);
+    }
+  }
+}
+
+async function createEmailLogin(userId: string, email: string) {
+  const emailId = randomUUID();
+  await pool.query(
+    `INSERT INTO user_emails (id, user_id, original_email, normalized_email, is_primary, login_enabled, verified_at)
+     VALUES ($1, $2, $3::text, $4::citext, true, true, now())`,
+    [emailId, userId, email, email],
+  );
+  await pool.query(
+    `INSERT INTO auth_identities (id, user_id, email_id, provider, issuer, subject, status, linked_at)
+     VALUES ($1, $2, $3, 'email_otp', 'qcwarehouse', $4, 'active', now())`,
+    [randomUUID(), userId, emailId, emailId],
+  );
+}
+
+async function createStaff(roles: string[], prefix: string, allowedWarehouses?: string[], withMfa = true) {
+  const userId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'zh-CN', 'active')`, [userId, `${prefix} Staff`]);
+  await createEmailLogin(userId, email);
+  for (const r of roles) {
+    await pool.query(`INSERT INTO staff_roles (user_id, role) VALUES ($1, $2)`, [userId, r]);
+  }
+  if (allowedWarehouses) {
+    await pool.query(
+      `INSERT INTO staff_profiles (user_id, employee_no, work_email, employment_status, account_security_status, preferred_locale, allowed_warehouse_ids)
+       VALUES ($1, $2, $3, 'active', 'active', 'zh-CN', $4::text[])`,
+      [userId, `EMP66-${userId.slice(0, 6)}`, email, allowedWarehouses],
+    );
+  }
+  const client = new Client();
+  await client.loginEmail(email, withMfa);
+  return { client, userId };
+}
+
+async function createCustomer(prefix: string) {
+  const userId = randomUUID();
+  const orgId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'en-US', 'active')`, [userId, `Customer ${prefix}`]);
+  await pool.query(`INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')`, [orgId, `Org ${prefix}`]);
+  await pool.query(`INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')`, [userId, orgId]);
+  await pool.query(
+    `INSERT INTO customer_receiving_profiles (org_id, user_id, receiving_code)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (user_id) DO NOTHING`,
+    [orgId, userId, `RCW66${userId.slice(0, 6).toUpperCase()}`],
+  );
+  await createEmailLogin(userId, email);
+  const client = new Client();
+  await client.loginEmail(email, false);
+  return { client, userId, orgId };
+}
+
+async function createReadyMedia(kind: "dispatch" | "label_photo" | "intake_open", uploadedBy: string, orgId?: string) {
+  const id = randomUUID();
+  await pool.query(
+    `INSERT INTO media_assets (id, org_id, kind, object_key, mime, size_bytes, sha256, status, captured_at, uploaded_by)
+     VALUES ($1, $2, $3, $4, 'image/jpeg', 2048, $5, 'ready', now(), $6)`,
+    [id, orgId ?? null, kind, `w66/${kind}/${id}.jpg`, sha256(id), uploadedBy],
+  );
+  return id;
+}
+
+async function lookupRegionPath(provinceCode: string, prefectureCode: string | null, countyCode: string) {
+  const prov = (await pool.query<{ id: string; version_id: string }>(`SELECT id, version_id FROM regions WHERE official_code = $1 LIMIT 1`, [provinceCode])).rows[0]!;
+  const pref = prefectureCode
+    ? (await pool.query<{ id: string }>(`SELECT id FROM regions WHERE official_code = $1 AND version_id = $2 LIMIT 1`, [prefectureCode, prov.version_id])).rows[0]
+    : null;
+  const county = (await pool.query<{ id: string }>(`SELECT id FROM regions WHERE official_code = $1 AND version_id = $2 LIMIT 1`, [countyCode, prov.version_id])).rows[0]!;
+  return {
+    region_version_id: prov.version_id,
+    province_region_id: prov.id,
+    prefecture_region_id: pref?.id,
+    county_region_id: county.id,
+  };
+}
+
+let superAdmin: Awaited<ReturnType<typeof createStaff>>;
+let reviewerAdmin: Awaited<ReturnType<typeof createStaff>>;
+let financeStaff: Awaited<ReturnType<typeof createStaff>>;
+let whAdmin1: Awaited<ReturnType<typeof createStaff>>;
+let whAdmin2: Awaited<ReturnType<typeof createStaff>>;
+let inspectorStaff: Awaited<ReturnType<typeof createStaff>>;
+let supportStaff: Awaited<ReturnType<typeof createStaff>>;
+let custA: Awaited<ReturnType<typeof createCustomer>>;
+
+let wh1Id: string;
+let wh2Id: string;
+let locA1Id: string;
+let locReturnId: string;
+let locWh2Id: string;
+let primaryMerchantId: string;
+let legalEntityId: string;
+let freightTemplateId: string;
+let cartonTemplateId: string;
+let forwarderBookId: string;
+let szRegion: Awaited<ReturnType<typeof lookupRegionPath>>;
+let tplRef: { offer_id: string; category_id: string; template_version_id: string };
+
+async function createOrderWithItems(args: {
+  orgId: string;
+  userId: string;
+  count: number;
+  orderState: "report_ready" | "action_pending";
+  tag: string;
+  startLiveStorageClocks?: boolean;
+}) {
+  const orderId = randomUUID();
+  const lineId = randomUUID();
+  const pkgId = randomUUID();
+  await pool.query(
+    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at)
+     VALUES ($1, $2, $3, $4, $5, 1, 8800, 'USD', now())`,
+    [orderId, args.orgId, args.userId, `QW66${args.tag}${randomUUID().replace(/-/g, "").slice(0, 5).toUpperCase()}`, args.orderState],
+  );
+  await pool.query(
+    `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, '{}'::jsonb, '{}'::jsonb)`,
+    [lineId, args.orgId, orderId, tplRef.offer_id, tplRef.category_id, tplRef.template_version_id, args.count],
+  );
+  await pool.query(
+    `INSERT INTO packages (id, code, org_id, warehouse_id, location_id, received_by, received_at, state, outer_condition, unpack_status)
+     VALUES ($1, $2, $3, $4, $5, $6, now(), 'stored', 'intact', 'contents_mapped')`,
+    [pkgId, `P66-${pkgId.slice(0, 6).toUpperCase()}`, args.orgId, wh1Id, locA1Id, superAdmin.userId],
+  );
+  const itemIds: string[] = [];
+  const itemCodes: string[] = [];
+  for (let i = 1; i <= args.count; i++) {
+    const expId = randomUUID();
+    const itemId = randomUUID();
+    const itemCode = `ITM66-${args.tag}-${i}-${itemId.slice(0, 4).toUpperCase()}`;
+    await pool.query(
+      `INSERT INTO expected_items (id, order_line_id, position, declared_fields, in_scope)
+       VALUES ($1, $2, $3, $4::jsonb, true)`,
+      [expId, lineId, i, JSON.stringify({ name: `Garment-${args.tag}-${i}` })],
+    );
+    await pool.query(
+      `INSERT INTO warehouse_items (id, code, org_id, package_id, location_id, intake_batch_id, identity_state, condition_state, custody_state, received_at, item_kind, commission_state)
+       VALUES ($1, $2, $3, $4, $5, $6, 'identified', 'good', 'stored', now(), 'physical_unit', 'assigned_to_order')`,
+      [itemId, itemCode, args.orgId, pkgId, locA1Id, randomUUID()],
+    );
+    await pool.query(
+      `INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at)
+       VALUES ($1, $2, $3, $4, $5, now())`,
+      [randomUUID(), args.orgId, lineId, expId, itemId],
+    );
+    if (args.startLiveStorageClocks) {
+      const clockId = randomUUID();
+      const freeUntil = new Date(Date.now() + 15 * 86_400_000).toISOString();
+      await pool.query(
+        `INSERT INTO storage_custody_clocks (
+           id, org_id, warehouse_item_id, order_id, order_line_id, clock_kind, status,
+           locked_policy_snapshot, policy_timezone, free_window_days, free_started_at, free_until_at
+         ) VALUES ($1, $2, $3, $4, $5, 'post_report_free', 'free_active', '{}'::jsonb, 'Asia/Shanghai', 15, now(), $6::timestamptz)`,
+        [clockId, args.orgId, itemId, orderId, lineId, freeUntil],
+      );
+      await pool.query(
+        `INSERT INTO storage_billing_segments (
+           clock_id, org_id, warehouse_item_id, billing_mode, tier_code,
+           unit_rate_cents, quantity_units, currency, effective_from, change_reason, created_by
+         ) VALUES ($1, $2, $3, 'per_item', 'standard_apparel', 50, 1, 'USD', now(), 'w66_seed', $4)`,
+        [clockId, args.orgId, itemId, superAdmin.userId],
+      );
+      await pool.query(`UPDATE warehouse_items SET storage_until = $2::timestamptz WHERE id = $1`, [itemId, freeUntil]);
+    }
+    itemIds.push(itemId);
+    itemCodes.push(itemCode);
+  }
+  return { orderId, lineId, itemIds, itemCodes };
+}
+
+async function consolidateAndPackCartons(args: {
+  customer: Awaited<ReturnType<typeof createCustomer>>;
+  itemGroups: string[][];
+  itemCodes: string[];
+  weightsG?: number[];
+  exitChannel?: "to_forwarder" | "to_domestic_address" | "customer_self_pickup";
+  addressBookId?: string;
+}) {
+  const allItemIds = args.itemGroups.flat();
+  const planRes = await args.customer.client.fetch(
+    "/me/dispatch/consolidate",
+    {
+      item_ids: allItemIds,
+      exit_channel: args.exitChannel ?? "to_forwarder",
+      address_book_id: args.addressBookId ?? forwarderBookId,
+    },
+    "POST",
+    201,
+  );
+  const jobId = String(planRes.body.job.id);
+  const dispatchBatchId = String(planRes.body.job.dispatch_batch_id);
+  for (const code of args.itemCodes) {
+    await whAdmin1.client.fetch(`/staff/packing/jobs/${jobId}/pick-scan`, { scanned_code: code }, "POST", 200);
+  }
+  const cartons: Array<{ id: string; carton_no: string; internal_label_code: string; item_ids: string[] }> = [];
+  for (let i = 0; i < args.itemGroups.length; i++) {
+    const cRes = await whAdmin1.client.fetch(
+      `/staff/packing/jobs/${jobId}/cartons`,
+      {
+        carton_template_id: cartonTemplateId,
+        item_ids: args.itemGroups[i],
+        actual_weight_g: args.weightsG?.[i] ?? 1200,
+        weigh_source: "electronic_scale",
+      },
+      "POST",
+      201,
+    );
+    const sealed = await whAdmin1.client.fetch(`/staff/packing/jobs/${jobId}/cartons/${cRes.body.carton.id}/seal`, {}, "POST", 200);
+    cartons.push({
+      id: String(sealed.body.carton.id),
+      carton_no: String(sealed.body.carton.carton_no),
+      internal_label_code: String(sealed.body.carton.internal_label_code),
+      item_ids: args.itemGroups[i]!,
+    });
+  }
+  const quoteRes = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${jobId}/formal-quote`,
+    { template_id: freightTemplateId },
+    "POST",
+    201,
+  );
+  return {
+    jobId,
+    dispatchBatchId,
+    cartons,
+    quoteRes: quoteRes.body,
+    receivableIds: (quoteRes.body.receivables as Array<{ id: string }>).map((r) => r.id),
+  };
+}
+
+async function payObligationsViaStripe(customer: Client, obligationIds: string[]) {
+  const stmt = await customer.fetch("/me/billing/statements", { obligation_ids: obligationIds }, "POST", 201);
+  const chk = await customer.fetch(
+    `/me/billing/statements/${stmt.body.statement.id}/checkout`,
+    { provider: "stripe" },
+    "POST",
+    200,
+  );
+  const intentId = String(chk.body.intent.id);
+  const amountCents = Number(chk.body.intent.amount_cents);
+  const stripeEvent = {
+    id: `evt_w66_${randomUUID()}`,
+    created: Math.floor(Date.now() / 1000),
+    type: "checkout.session.completed",
+    data: {
+      object: {
+        id: `cs_w66_${randomUUID()}`,
+        payment_status: "paid",
+        amount_total: amountCents,
+        currency: "usd",
+        payment_intent: `pi_w66_${randomUUID()}`,
+        metadata: {
+          billing_intent_id: intentId,
+          merchant_instance_id: primaryMerchantId,
+        },
+      },
+    },
+  } as unknown as Parameters<typeof reconcileStripeSecondaryBillingWebhook>[1];
+  await transaction((db) => reconcileStripeSecondaryBillingWebhook(db, stripeEvent, primaryMerchantId));
+}
+
+before(async () => {
+  const actual = await pool.query<{ name: string }>(`SELECT current_database() AS name`);
+  assert.equal(actual.rows[0].name, databaseName);
+  await resetTestPublicSchema(pool);
+  for (const args of [
+    ["--env-file-if-exists=.env", "scripts/migrate.mjs"],
+    ["--env-file-if-exists=.env", "--import", "tsx", "scripts/demo.ts"],
+  ]) {
+    execFileSync(process.execPath, args, { env: process.env, stdio: "pipe" });
+  }
+  await pool.query(`DELETE FROM verification_challenges WHERE target_email::text = ANY($1::text[])`, [
+    ["admin", "receiving", "inspector"].map((n) => `${n}@qcw.test`),
+  ]);
+  await pool.query(`UPDATE integration_providers SET enabled = true WHERE provider_key = 'stripe'`);
+
+  await transaction((db) => seedAuthoritativeChinaRegions(db, { includeTownships: false }));
+  szRegion = await lookupRegionPath("440000", "440300", "440306");
+
+  tplRef = (
+    await pool.query<{ offer_id: string; category_id: string; template_version_id: string }>(
+      `SELECT ot.offer_id, ot.category_id, ot.template_version_id
+       FROM offer_templates ot
+       JOIN service_types st ON st.id = ot.service_type_id
+       JOIN template_versions tv ON tv.id = ot.template_version_id
+       WHERE st.code = 'inspection' AND tv.state = 'PUBLISHED' AND tv.template_key = 'apparel-inspection'
+       LIMIT 1`,
+    )
+  ).rows[0]!;
+
+  wh1Id = randomUUID();
+  wh2Id = randomUUID();
+  locA1Id = randomUUID();
+  locReturnId = randomUUID();
+  locWh2Id = randomUUID();
+  await pool.query(
+    `INSERT INTO warehouses (id, warehouse_code, name_zh, name_en, status, accept_new_orders, accept_inbound_transit, allow_fulfillment, allow_dispatch)
+     VALUES ($1, $2, '深圳66人工菜鸟交接仓', 'Shenzhen W66 Dispatch Hub', 'active', true, true, true, true),
+            ($3, $4, '杭州66隔离仓', 'Hangzhou W66 Isolated Hub', 'active', true, true, true, true)`,
+    [wh1Id, `WH66A-${wh1Id.slice(0, 4)}`, wh2Id, `WH66B-${wh2Id.slice(0, 4)}`],
+  );
+  await pool.query(
+    `INSERT INTO storage_locations (id, code, zone, capacity, active, warehouse_id)
+     VALUES ($1, 'A66-01', 'post_inspection', 500, true, $3),
+            ($2, 'R66-01', 'post_inspection', 500, true, $3),
+            ($4, 'H66-01', 'post_inspection', 500, true, $5)`,
+    [locA1Id, locReturnId, wh1Id, locWh2Id, wh2Id],
+  );
+
+  superAdmin = await createStaff(["super_admin"], "sa-225", [wh1Id, wh2Id], true);
+  reviewerAdmin = await createStaff(["reviewer"], "rev-225", [wh1Id], true);
+  financeStaff = await createStaff(["finance", "warehouse_admin"], "fin-225", [wh1Id], true);
+  whAdmin1 = await createStaff(["warehouse_admin"], "wh1-225", [wh1Id], true);
+  whAdmin2 = await createStaff(["warehouse_admin"], "wh2-225", [wh2Id], true);
+  inspectorStaff = await createStaff(["inspector"], "insp-225", [wh1Id], true);
+  supportStaff = await createStaff(["support"], "sup-225", [wh1Id], true);
+  custA = await createCustomer("custA-225");
+
+  const leRes = await superAdmin.client.fetch(
+    "/staff/admin/legal-entities",
+    {
+      entity_code: "QCW-W66-LE",
+      entity_type: "company",
+      public_trade_name: "QCW Wave66 HK",
+      legal_name: "QCW Wave66 HK Limited",
+      jurisdiction: "HK",
+      registration_no: "BR-HK-W66-01",
+      contact_email: "w66@qcw.test",
+      service_address: "Suite 66, Hong Kong",
+    },
+    "POST",
+    201,
+  );
+  legalEntityId = String(leRes.body.id);
+  await superAdmin.client.fetch(`/staff/admin/legal-entities/${legalEntityId}/activate`, { is_default_for_new_orders: true, reason: "Activate W66 LE" });
+
+  const m1Res = await superAdmin.client.fetch(
+    "/staff/admin/merchant-instances",
+    {
+      instance_code: "stripe-w66-primary",
+      provider: "stripe",
+      environment: "sandbox",
+      legal_entity_id: legalEntityId,
+      external_account_id: "acct_w66_primary",
+      supported_currencies: ["USD"],
+      settlement_account_masked: "ZA ****6601",
+      status: "accepting_new",
+      is_primary_for_new_orders: true,
+    },
+    "POST",
+    201,
+  );
+  primaryMerchantId = String(m1Res.body.id);
+  await superAdmin.client.fetch(`/staff/admin/payments/merchants/${primaryMerchantId}/secrets`, { secret_name: "secret_key", secret_value: "sk_test_w66_primary" });
+
+  // Publish storage policy & FX + freight template + carton template
+  const spDraft = await superAdmin.client.fetch("/staff/admin/storage-policy/seed", {}, "POST", 201);
+  await superAdmin.client.fetch(`/staff/admin/storage-policy/versions/${spDraft.body.policy.id}/submit`, {}, "POST", 200);
+  await reviewerAdmin.client.fetch(`/staff/admin/storage-policy/versions/${spDraft.body.policy.id}/publish`, {}, "POST", 200);
+
+  await superAdmin.client.fetch(
+    "/staff/admin/freight/fx-rates",
+    { cny_per_usd: "7.200000", source: "pboc", expires_at: new Date(Date.now() + 7 * 86_400_000).toISOString() },
+    "POST",
+    201,
+  );
+  const frtRes = await superAdmin.client.fetch(
+    "/staff/admin/freight/templates",
+    {
+      code: "W66_STD_WEIGHT",
+      name_zh: "W66标准快递",
+      name_en: "W66 Standard Freight",
+      carrier_code: "zto",
+      carrier_name_zh: "中通快递",
+      carrier_name_en: "ZTO Express",
+      is_default: true,
+      initial_version: {
+        billing_mode: "actual_weight_kg",
+        parcel_scope: "per_parcel",
+        supports_pickup: true,
+        supports_self_pickup: true,
+        handling_fee_sell_cny_cents: 300,
+        handling_fee_cost_cny_cents: 120,
+        rules: [
+          {
+            match_scope: "default",
+            rule_kind: "rate",
+            first_unit: 1,
+            extra_step: 0.5,
+            first_sell_cny_cents: 1000,
+            extra_sell_cny_cents: 200,
+            first_cost_cny_cents: 600,
+            extra_cost_cny_cents: 100,
+          },
+        ],
+      },
+    },
+    "POST",
+    201,
+  );
+  freightTemplateId = String(frtRes.body.template.id);
+  const verId = String(frtRes.body.draft_version.id);
+  await superAdmin.client.fetch(`/staff/admin/freight/versions/${verId}/submit`, {}, "POST", 200);
+  await reviewerAdmin.client.fetch(`/staff/admin/freight/versions/${verId}/publish`, {}, "POST", 200);
+
+  const fwdAddr = await custA.client.fetch(
+    "/me/addresses",
+    {
+      address_type: "freight_forwarder",
+      nickname: "深圳集运W66",
+      is_default_forwarder: true,
+      confirmed: true,
+      recipient_name: "陈集运(请贴外箱唛头W66-FWD)",
+      contact_phone_raw: "13800138066",
+      ...szRegion,
+      detail_address: "机场国际转运中心B栋66号 集运识别码FWD-W66",
+      market_scope: "cn_mainland",
+    },
+    "POST",
+    201,
+  );
+  forwarderBookId = String(fwdAddr.body.id);
+
+  const tplCarton = await whAdmin1.client.fetch(
+    "/staff/packing/carton-templates",
+    {
+      warehouse_id: wh1Id,
+      code: "CTN-W66-M",
+      name_zh: "W66标准纸箱",
+      name_en: "W66 Standard Carton",
+      length_cm: 40,
+      width_cm: 30,
+      height_cm: 25,
+      tare_weight_g: 400,
+      material_cost_cny_cents: 400,
+      material_sell_cny_cents: 800,
+      handling_sell_cny_cents: 200,
+    },
+    "POST",
+    201,
+  );
+  cartonTemplateId = String(tplCarton.body.id);
+
+  // Check new i18n keys exist cleanly
+  assert(!localizeErrorCode("CARTON_SCAN_MISMATCH", "en-US").includes("SERVER_ERROR"));
+  assert(!localizeErrorCode("RETURN_WAYBILL_MUST_BE_INDEPENDENT", "zh-CN").includes("SERVER_ERROR"));
+});
+
+after(async () => {
+  await pool.end();
+});
+
+// ============================================================================
+// T66-1 (SHP-02 / UX-W10 / Z21): Manual CaiNiao Dispatch Sheet, Payment Gate,
+// Batch Import Preview & Zero Inventory Deduction Before Physical Handover
+// ============================================================================
+test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, batch import preview & zero inventory deduction before handover", async () => {
+  const o1 = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 2, orderState: "report_ready", tag: "T1", startLiveStorageClocks: true });
+  const packed = await consolidateAndPackCartons({
+    customer: custA,
+    itemGroups: [[o1.itemIds[0]!], [o1.itemIds[1]!]],
+    itemCodes: o1.itemCodes,
+    weightsG: [1100, 1200],
+  });
+
+  // 1. CaiNiao manual sheet preserves verbatim forwarder identification text and has zero auto-order API
+  const sheet = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/cainiao-sheet`);
+  assert.equal(sheet.body.manual_mode.manual_cainiao_mode, true);
+  assert.equal(sheet.body.manual_mode.external_auto_order_api, false);
+  assert.equal(sheet.body.manual_mode.auto_waybill_api, false);
+  assert(String(sheet.body.copy_blocks.recipient_copy_text).includes("集运识别码FWD-W66"));
+  assert(String(sheet.body.copy_blocks.sender_copy_text).length > 5);
+  assert.equal(sheet.body.release_eligibility.eligible, false);
+  assert.equal("actual_shipping_cost_cny_cents" in sheet.body.cartons[0], false, "warehouse_admin without cost_read must not see CNY cost fields");
+
+  // 2. Unpaid job rejects BOTH manual waybill registration and physical handover, committing audit/scan rejection logs with zero inventory deduction
+  const unpaidWaybillRes = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/waybill`,
+    {
+      external_channel: "cainiao_merchant",
+      carrier_code: "zto",
+      tracking_no: "ZTO66UNPAID001",
+    },
+    "POST",
+    409,
+  );
+  assert.equal(unpaidWaybillRes.body.error.code, "OUTBOUND_RELEASE_BLOCKED");
+
+  const hoPhoto = await createReadyMedia("dispatch", whAdmin1.userId);
+  const unpaidHoRes = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/handover`,
+    {
+      scanned_carton_code: packed.cartons[0]!.internal_label_code,
+      carrier_code: "zto",
+      tracking_no: "ZTO66UNPAID001",
+      evidence_ids: [hoPhoto],
+    },
+    "POST",
+    409,
+  );
+  assert.equal(unpaidHoRes.body.error.code, "OUTBOUND_RELEASE_BLOCKED");
+
+  const { rows: rejectedLogs } = await pool.query(
+    `SELECT event_type, result_code FROM outbound_handover_scan_logs WHERE job_id = $1 ORDER BY created_at ASC`,
+    [packed.jobId],
+  );
+  assert(rejectedLogs.filter((r) => r.event_type === "handover_rejected_unpaid").length >= 2);
+
+  // Confirm zero shipments and zero custody deduction
+  assert.equal((await pool.query(`SELECT 1 FROM shipments WHERE batch_id = $1`, [packed.dispatchBatchId])).rowCount, 0);
+  const { rows: storedRows } = await pool.query(`SELECT custody_state FROM warehouse_items WHERE id = ANY($1::uuid[])`, [o1.itemIds]);
+  assert(storedRows.every((r) => r.custody_state === "stored"));
+
+  // 3. Settle actual Stripe payment via webhook -> unlock job
+  await payObligationsViaStripe(custA.client, packed.receivableIds);
+
+  // 4. Register manual waybill on Carton 0 & test batch import dry_run/commit on Carton 1
+  const labelPhoto = await createReadyMedia("label_photo", whAdmin1.userId);
+  const wb1 = "ZTO66C100001";
+  const regRes = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/waybill`,
+    {
+      external_channel: "cainiao_merchant",
+      external_order_ref: "CN-ORDER-6601",
+      carrier_code: "zto",
+      tracking_no: wb1,
+      external_label_media_ids: [labelPhoto],
+    },
+    "POST",
+    200,
+  );
+  assert.equal(regRes.body.inventory_deducted, false);
+  assert.equal(regRes.body.dispatch.dispatch_state, "awaiting_handover");
+  assert.equal(regRes.body.dispatch.tracking_norm, wb1);
+
+  const wb2 = "YTO66C200002";
+  const batchDryRun = await whAdmin1.client.fetch(
+    "/staff/outbound/waybills/batch-import",
+    {
+      dry_run: true,
+      rows: [
+        { carton_no: packed.cartons[1]!.carton_no, carrier_code: "yto", tracking_no: wb2 },
+        { carton_no: packed.cartons[1]!.carton_no, carrier_code: "yto", tracking_no: "YTO66DUP" }, // dup carton
+        { carton_no: "OUT-MISSING-999", carrier_code: "zto", tracking_no: "ZTO66NONE" }, // missing carton
+      ],
+    },
+    "POST",
+    200,
+  );
+  assert.equal(batchDryRun.body.dry_run, true);
+  assert.equal(batchDryRun.body.valid_count, 1);
+  assert.equal(batchDryRun.body.rejected_count, 2);
+  assert.equal(batchDryRun.body.inventory_deducted, false);
+
+  const batchCommit = await whAdmin1.client.fetch(
+    "/staff/outbound/waybills/batch-import",
+    {
+      dry_run: false,
+      rows: [
+        { carton_no: packed.cartons[1]!.carton_no, carrier_code: "yto", tracking_no: wb2, external_order_ref: "CN-ORDER-6602" },
+        { carton_no: "OUT-MISSING-999", carrier_code: "zto", tracking_no: "ZTO66NONE" },
+      ],
+    },
+    "POST",
+    200,
+  );
+  assert.equal(batchCommit.body.imported_count, 1);
+  assert.equal(batchCommit.body.rejected_count, 1);
+  assert.equal(batchCommit.body.inventory_deducted, false);
+
+  // Confirm registering waybills did NOT create shipments, deduct inventory, or stop storage clocks!
+  assert.equal((await pool.query(`SELECT 1 FROM shipments WHERE batch_id = $1`, [packed.dispatchBatchId])).rowCount, 0);
+  const { rows: afterRegItems } = await pool.query(`SELECT custody_state FROM warehouse_items WHERE id = ANY($1::uuid[])`, [o1.itemIds]);
+  assert(afterRegItems.every((r) => r.custody_state === "stored"));
+  const { rows: liveClocks } = await pool.query(`SELECT status FROM storage_custody_clocks WHERE warehouse_item_id = ANY($1::uuid[])`, [o1.itemIds]);
+  assert(liveClocks.every((c) => c.status === "free_active"));
+
+  // 5. Cancel external booking on Carton 1: clears local ref and explicitly warns external platform is NOT auto-cancelled
+  const cancelRes = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[1]!.id}/cancel-booking`,
+    { reason: "Need switch courier after buyer notice", confirmed_external_manual_cancel: true },
+    "POST",
+    200,
+  );
+  assert.equal(cancelRes.body.external_cancelled_automatically, false);
+  assert.equal(cancelRes.body.dispatch_state, "ready_to_book");
+  assert(String(cancelRes.body.notice).includes("NOT automatically cancelled"));
+});
+
+// ============================================================================
+// T66-2 (SHP-03 / UX-W10 / FIN-04): Per-Carton Barcode + Waybill Scan Handover,
+// Partial Handover, Rejections, Clock Stop & Actual CaiNiao Cost Isolation
+// ============================================================================
+test("T66-2 (SHP-03 / UX-W10): Per-carton scan handover, partial batch handover, mismatch/duplicate rejections, storage clock stop & CNY cost ledger", async () => {
+  const o1 = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 3, orderState: "report_ready", tag: "T2", startLiveStorageClocks: true });
+  const packed = await consolidateAndPackCartons({
+    customer: custA,
+    itemGroups: [[o1.itemIds[0]!, o1.itemIds[1]!], [o1.itemIds[2]!]],
+    itemCodes: o1.itemCodes,
+    weightsG: [1600, 950],
+  });
+  await payObligationsViaStripe(custA.client, packed.receivableIds);
+
+  const wbCarton1 = "ZTO66HAND001";
+  const wbCarton2 = "YTO66HAND002";
+  await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/waybill`,
+    { external_channel: "cainiao_merchant", external_order_ref: "CN-66-H1", carrier_code: "zto", tracking_no: wbCarton1 },
+    "POST",
+    200,
+  );
+
+  // Suggest carrier returns manual confirmation required
+  const sug = await whAdmin1.client.fetch("/staff/outbound/carriers/suggest", { tracking_no: wbCarton2 }, "POST", 200);
+  assert.equal(sug.body.requires_manual_confirmation, true);
+  assert.equal(sug.body.manual_mode.external_auto_order_api, false);
+
+  const hoEvidence1 = await createReadyMedia("dispatch", whAdmin1.userId);
+  const hoEvidence2 = await createReadyMedia("dispatch", whAdmin1.userId);
+
+  // 1. Wrong carton barcode scan -> 409 CARTON_SCAN_MISMATCH + persisted scan log
+  const wrongBarcode = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/handover`,
+    {
+      scanned_carton_code: packed.cartons[1]!.internal_label_code,
+      carrier_code: "zto",
+      tracking_no: wbCarton1,
+      evidence_ids: [hoEvidence1],
+    },
+    "POST",
+    409,
+  );
+  assert.equal(wrongBarcode.body.error.code, "CARTON_SCAN_MISMATCH");
+
+  // 2. Wrong waybill scan vs registered waybill -> 409 WAYBILL_SCAN_MISMATCH + persisted scan log
+  const wrongWaybill = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/handover`,
+    {
+      scanned_carton_code: packed.cartons[0]!.internal_label_code,
+      carrier_code: "zto",
+      tracking_no: "ZTO66WRONGWB999",
+      evidence_ids: [hoEvidence1],
+    },
+    "POST",
+    409,
+  );
+  assert.equal(wrongWaybill.body.error.code, "WAYBILL_SCAN_MISMATCH");
+
+  // 3. Handover Carton 1 -> PARTIAL handover! Only items 0 & 1 become outbound, Carton 2 item 2 stays stored, batch stays 'paid'
+  const ho1Key = randomUUID();
+  const ho1 = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/handover`,
+    {
+      scanned_carton_code: packed.cartons[0]!.internal_label_code,
+      carrier_code: "zto",
+      tracking_no: wbCarton1,
+      scanned_item_codes: [o1.itemCodes[0]!, o1.itemCodes[1]!],
+      evidence_ids: [hoEvidence1],
+      operation_note: "Handed carton 1 to ZTO courier",
+    },
+    "POST",
+    200,
+    ho1Key,
+  );
+  assert.equal(ho1.body.partial_handover, true);
+  assert.equal(ho1.body.batch_state, "paid");
+  assert.equal(ho1.body.remaining_unreleased_count, 1);
+
+  // Check Carton 1 items outbound + clocks stopped, Carton 2 item STILL stored + clock STILL active!
+  const { rows: itemsAfterHo1 } = await pool.query(
+    `SELECT id, custody_state FROM warehouse_items WHERE id = ANY($1::uuid[])`,
+    [o1.itemIds],
+  );
+  const byId = new Map(itemsAfterHo1.map((r) => [r.id, r.custody_state]));
+  assert.equal(byId.get(o1.itemIds[0]!), "outbound");
+  assert.equal(byId.get(o1.itemIds[1]!), "outbound");
+  assert.equal(byId.get(o1.itemIds[2]!), "stored");
+
+  const { rows: clocksAfterHo1 } = await pool.query(
+    `SELECT warehouse_item_id, status, stopped_at FROM storage_custody_clocks WHERE warehouse_item_id = ANY($1::uuid[])`,
+    [o1.itemIds],
+  );
+  const clkMap = new Map(clocksAfterHo1.map((c) => [c.warehouse_item_id, c]));
+  assert.equal(clkMap.get(o1.itemIds[0]!)?.status, "dispatched_stopped");
+  assert.equal(clkMap.get(o1.itemIds[1]!)?.status, "dispatched_stopped");
+  assert.equal(clkMap.get(o1.itemIds[2]!)?.status, "free_active");
+
+  // Reopen repack blocked once any carton is handed over
+  await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/reopen-repack`,
+    { reason: "Try repack after partial handover" },
+    "POST",
+    409,
+  );
+
+  // Re-handover Carton 1 with new idempotency key rejected as CARTON_ALREADY_HANDED_OVER
+  const reHo1 = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/handover`,
+    {
+      scanned_carton_code: packed.cartons[0]!.internal_label_code,
+      carrier_code: "zto",
+      tracking_no: wbCarton1,
+      evidence_ids: [hoEvidence1],
+    },
+    "POST",
+    409,
+  );
+  assert.equal(reHo1.body.error.code, "CARTON_ALREADY_HANDED_OVER");
+
+  // 4. Duplicate active waybill on Carton 2 rejected as TRACKING_REVIEW_REQUIRED
+  const dupWbHo2 = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[1]!.id}/handover`,
+    {
+      scanned_carton_code: packed.cartons[1]!.internal_label_code,
+      carrier_code: "zto",
+      tracking_no: wbCarton1,
+      evidence_ids: [hoEvidence2],
+    },
+    "POST",
+    409,
+  );
+  assert.equal(dupWbHo2.body.error.code, "TRACKING_REVIEW_REQUIRED");
+
+  // 5. Record pre-handover actual cost on Carton 2, verify mismatched cost on handover rejected (409 DUPLICATE_EXTERNAL_REF), then handover Carton 2 cleanly
+  await financeStaff.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[1]!.id}/actual-cost`,
+    {
+      actual_shipping_cost_cny_cents: 1250,
+      external_channel: "cainiao_merchant",
+      external_ref: "CN-BILL-6602-PRE",
+      voucher_note: "Pre-handover CaiNiao cost for Carton 2",
+    },
+    "POST",
+    201,
+  );
+  const mismatchCostHo2 = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[1]!.id}/handover`,
+    {
+      scanned_carton_code: packed.cartons[1]!.internal_label_code,
+      carrier_code: "yto",
+      tracking_no: wbCarton2,
+      evidence_ids: [hoEvidence2],
+      actual_shipping_cost_cny_cents: 1999,
+    },
+    "POST",
+    409,
+  );
+  assert.equal(mismatchCostHo2.body.error.code, "DUPLICATE_EXTERNAL_REF");
+
+  const ho2 = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[1]!.id}/handover`,
+    {
+      scanned_carton_code: packed.cartons[1]!.internal_label_code,
+      carrier_code: "yto",
+      tracking_no: wbCarton2,
+      evidence_ids: [hoEvidence2],
+    },
+    "POST",
+    200,
+  );
+  assert.equal(ho2.body.partial_handover, false);
+  assert.equal(ho2.body.batch_state, "completed");
+  assert.equal(ho2.body.remaining_unreleased_count, 0);
+  const { rows: [c2CostCheck] } = await pool.query(
+    `SELECT actual_shipping_cost_cny_cents FROM outbound_carton_dispatches WHERE carton_id = $1`,
+    [packed.cartons[1]!.id],
+  );
+  assert.equal(c2CostCheck.actual_shipping_cost_cny_cents, 1250, "Pre-recorded ledger cost must remain synchronized");
+
+  // 6. Record actual CaiNiao CNY freight cost via financeStaff & verify receivables untouched and customer NEVER sees CNY cost
+  const beforeRec = await pool.query(`SELECT id, amount_cents, paid_cents FROM receivable_obligations WHERE id = ANY($1::uuid[]) ORDER BY id`, [
+    packed.receivableIds,
+  ]);
+  const voucherId = await createReadyMedia("attachment" as never, financeStaff.userId).catch(() => createReadyMedia("dispatch", financeStaff.userId));
+  const costRes = await financeStaff.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/actual-cost`,
+    {
+      actual_shipping_cost_cny_cents: 1850,
+      external_channel: "cainiao_merchant",
+      external_ref: "CN-BILL-6601",
+      cost_voucher_media_ids: [voucherId],
+      voucher_note: "CaiNiao merchant statement #CN-BILL-6601",
+    },
+    "POST",
+    201,
+  );
+  assert.equal(costRes.body.currency, "CNY");
+  assert.equal(costRes.body.dispatch.actual_shipping_cost_cny_cents, 1850);
+
+  // Duplicate actual cost entry on same carton rejected 409
+  await financeStaff.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/actual-cost`,
+    {
+      actual_shipping_cost_cny_cents: 1999,
+      external_channel: "cainiao_merchant",
+      external_ref: "CN-BILL-6602",
+      voucher_note: "Duplicate overwrite attempt",
+    },
+    "POST",
+    409,
+  );
+
+  const afterRec = await pool.query(`SELECT id, amount_cents, paid_cents FROM receivable_obligations WHERE id = ANY($1::uuid[]) ORDER BY id`, [
+    packed.receivableIds,
+  ]);
+  assert.deepEqual(afterRec.rows, beforeRec.rows, "Actual CNY carrier cost must NEVER mutate customer receivable amounts");
+
+  const custView = await custA.client.fetch("/me/outbound-shipments");
+  const custJob = custView.body.items.find((x: { job: { id: string } }) => x.job.id === packed.jobId);
+  assert(custJob);
+  assert.equal(custJob.shipments.length, 2);
+  for (const d of custJob.dispatches) {
+    assert.equal("actual_shipping_cost_cny_cents" in d, false);
+    assert.equal("cost_ledger_entry_id" in d, false);
+  }
+});
+
+// ============================================================================
+// T66-3 (§19 Kuaidi100 Protocol Preservation + MFA Outbound Waybill Correction)
+// ============================================================================
+test("T66-3 (§19 Logistics Protocol + MFA Waybill Correction): Kuaidi100 signature, bilingual SoD translation, alert lifecycle & MFA waybill correction", async () => {
+  const o1 = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 2, orderState: "report_ready", tag: "T3" });
+  const packed = await consolidateAndPackCartons({
+    customer: custA,
+    itemGroups: [[o1.itemIds[0]!], [o1.itemIds[1]!]],
+    itemCodes: o1.itemCodes,
+  });
+  await payObligationsViaStripe(custA.client, packed.receivableIds);
+
+  const hoEvidence1 = await createReadyMedia("dispatch", whAdmin1.userId);
+  const hoEvidence2 = await createReadyMedia("dispatch", whAdmin1.userId);
+  const wb1 = "ZTO66K100001";
+  const wb2 = "YTO66K100002";
+
+  const ho1 = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/handover`,
+    { scanned_carton_code: packed.cartons[0]!.internal_label_code, carrier_code: "zto", tracking_no: wb1, evidence_ids: [hoEvidence1] },
+    "POST",
+    200,
+  );
+  const shipmentId1 = String(ho1.body.shipment_id);
+  const trackerId1 = String(ho1.body.tracking_id);
+
+  await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[1]!.id}/handover`,
+    { scanned_carton_code: packed.cartons[1]!.internal_label_code, carrier_code: "yto", tracking_no: wb2, evidence_ids: [hoEvidence2] },
+    "POST",
+    200,
+  );
+
+  // 1. Seed a Kuaidi100 subscription for outbound trackerId1 and verify §19 callback signature & bilingual SoD pipeline
+  const cbToken = randomBytes(32).toString("hex");
+  const cbSalt = randomBytes(32).toString("hex");
+  await pool.query(
+    `INSERT INTO tracking_subscriptions (tracker_id, provider, callback_token, salt_ciphertext, credential_version, status)
+     VALUES ($1, 'kuaidi100', $2, $3, '1', 'active')`,
+    [trackerId1, cbToken, encryptSecret(cbSalt)],
+  );
+
+  const pushParam = JSON.stringify({
+    status: "polling",
+    lastResult: {
+      com: "zhongtong",
+      nu: wb1,
+      state: "2",
+      data: [{ context: "快件派送异常，收件人拒收，派件员电话 13800009999，取件码 B1-22", ftime: "2026-12-06 15:00:00", statusCode: "201" }],
+    },
+  });
+
+  // Invalid signature rejected with 400 SIGNATURE_INVALID
+  const badSigReq = new Request(`${appOrigin}/api/v1/webhooks/tracking/kuaidi100/${cbToken}`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ param: pushParam, sign: "00000000000000000000000000000000" }).toString(),
+  });
+  const badSigRes = await handle(badSigReq, `/webhooks/tracking/kuaidi100/${cbToken}`);
+  assert.equal(badSigRes.status, 400);
+
+  // Valid signature accepted & consumed -> opens exception tracking_alert & stores Chinese source event
+  const okSigReq = new Request(`${appOrigin}/api/v1/webhooks/tracking/kuaidi100/${cbToken}`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ param: pushParam, sign: md5Upper(pushParam + cbSalt) }).toString(),
+  });
+  const okSigRes = await handle(okSigReq, `/webhooks/tracking/kuaidi100/${cbToken}`);
+  assert.equal(okSigRes.status, 200);
+  await transaction((db) => consumeTrackingCallback(db));
+
+  const { rows: evRows } = await pool.query(`SELECT id, text_zh FROM tracking_events WHERE tracker_id = $1`, [trackerId1]);
+  assert.equal(evRows.length, 1);
+  assert(!evRows[0]!.text_zh.includes("13800009999"), "Tracking redaction must mask raw phone numbers");
+
+  const { rows: alertRows } = await pool.query(`SELECT id, kind, state FROM tracking_alerts WHERE tracker_id = $1`, [trackerId1]);
+  assert.equal(alertRows.length, 1);
+  assert.equal(alertRows[0]!.kind, "exception");
+
+  // Bilingual translation SoD: self-approval rejected (403), peer support approval accepted -> visible in customer 'en' snapshot
+  const trDraft = await whAdmin1.client.fetch(
+    `/staff/tracking/${trackerId1}/translations`,
+    { tracking_event_id: evRows[0]!.id, source_hash: sha256(evRows[0]!.text_zh), text_en: "Delivery exception: recipient refused parcel." },
+    "POST",
+    201,
+  );
+  await whAdmin1.client.fetch(`/staff/tracking-translations/${trDraft.body.id}/approve`, {}, "POST", 403);
+  await supportStaff.client.fetch(`/staff/tracking-translations/${trDraft.body.id}/approve`, {}, "POST", 200);
+
+  const custTrack = await custA.client.fetch(`/shipments/${shipmentId1}/tracking?locale=en`);
+  assert.equal(custTrack.body.tracking_no, wb1);
+  assert.equal(custTrack.body.transport_state, "exception");
+  assert.equal(custTrack.body.events[0]?.source, "manual_reviewed");
+
+  // 2. Staff MFA waybill correction: rejects missing evidence / non-MFA / active conflict; updates tracker + shipment + carton dispatch preserving handed_over_at
+  const whNoMfa = await createStaff(["warehouse_admin"], "wh1-nomfa", [wh1Id], false);
+  const labelFixPhoto = await createReadyMedia("label_photo", whAdmin1.userId);
+  await whNoMfa.client.fetch(
+    `/staff/shipments/${shipmentId1}/correct-waybill`,
+    { revision: 1, carrier_code: "sf", tracking_no: "SF66FIX001", reason: "Re-labeled at depot", evidence_ids: [labelFixPhoto], phone: "13800138066" },
+    "POST",
+    403,
+  );
+  // Conflict with Carton 2 active waybill rejected
+  await whAdmin1.client.fetch(
+    `/staff/shipments/${shipmentId1}/correct-waybill`,
+    { revision: 1, carrier_code: "yto", tracking_no: wb2, reason: "Conflict check", evidence_ids: [labelFixPhoto] },
+    "POST",
+    409,
+  );
+
+  const corrected = await whAdmin1.client.fetch(
+    `/staff/shipments/${shipmentId1}/correct-waybill`,
+    {
+      revision: 1,
+      carrier_code: "sf",
+      tracking_no: "SF66CORR001",
+      reason: "Carrier swapped ZTO bag to SF label at pickup scan",
+      evidence_ids: [labelFixPhoto],
+      phone: "13800138066",
+    },
+    "POST",
+    200,
+  );
+  assert.equal(corrected.body.tracking_no, "SF66CORR001");
+  assert.equal(corrected.body.generation, 2);
+
+  const { rows: [oldTracker] } = await pool.query(`SELECT sync_state, closed_at FROM tracking_records WHERE id = $1`, [trackerId1]);
+  assert.equal(oldTracker.sync_state, "superseded");
+  assert(oldTracker.closed_at !== null);
+
+  const { rows: [dispAfterCorr] } = await pool.query(
+    `SELECT tracking_norm, carrier_code, handover_evidence_media_ids, handed_over_at FROM outbound_carton_dispatches WHERE shipment_id = $1`,
+    [shipmentId1],
+  );
+  assert.equal(dispAfterCorr.tracking_norm, "SF66CORR001");
+  assert.equal(dispAfterCorr.carrier_code, "sf");
+  assert.deepEqual(dispAfterCorr.handover_evidence_media_ids, [hoEvidence1]);
+
+  // Direct /staff/tracking/:id/correct also checks carton conflicts and keeps outbound_carton_dispatches synchronized
+  const directSync = await whAdmin1.client.fetch(
+    `/staff/tracking/${corrected.body.tracking_id}/correct`,
+    {
+      revision: corrected.body.revision,
+      carrier_code: "zto",
+      tracking_no: "ZTO66DIRSYNC1",
+      reason: "Direct tracking correction also syncs dispatch carton row",
+      evidence_ids: [labelFixPhoto],
+    },
+    "POST",
+    200,
+  );
+  const { rows: [dispAfterDirect] } = await pool.query(
+    `SELECT tracking_norm, carrier_code, outbound_tracker_id FROM outbound_carton_dispatches WHERE shipment_id = $1`,
+    [shipmentId1],
+  );
+  assert.equal(dispAfterDirect.tracking_norm, "ZTO66DIRSYNC1");
+  assert.equal(dispAfterDirect.carrier_code, "zto");
+  assert.equal(dispAfterDirect.outbound_tracker_id, directSync.body.tracking_id);
+});
+
+// ============================================================================
+// T66-4 (SHP-03 / Z22 / C04): Rejected Shipment Return Re-Intake with
+// Independent Return Waybill, Exact Original Item Restoration & Custody Clock Preservation
+// ============================================================================
+test("T66-4 (SHP-03 / Z22 / C04): Rejected parcel re-intake with independent return waybill, original item restoration & return_reintake storage clock", async () => {
+  const o1 = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 2, orderState: "report_ready", tag: "T4", startLiveStorageClocks: true });
+  const packed = await consolidateAndPackCartons({
+    customer: custA,
+    itemGroups: [o1.itemIds],
+    itemCodes: o1.itemCodes,
+  });
+  await payObligationsViaStripe(custA.client, packed.receivableIds);
+
+  const hoEvidence = await createReadyMedia("dispatch", whAdmin1.userId);
+  const outWb = "ZTO66OUTRET001";
+  const ho = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/handover`,
+    { scanned_carton_code: packed.cartons[0]!.internal_label_code, carrier_code: "zto", tracking_no: outWb, evidence_ids: [hoEvidence] },
+    "POST",
+    200,
+  );
+  const shipmentId = String(ho.body.shipment_id);
+  const outTrackerId = String(ho.body.tracking_id);
+
+  // Reject cross-warehouse return location_id (wh2 location on wh1 shipment)
+  const retEvidence = await createReadyMedia("intake_open", whAdmin1.userId);
+  await superAdmin.client.fetch(
+    `/staff/shipments/${shipmentId}/return-received`,
+    {
+      revision: 1,
+      item_ids: [o1.itemIds[0]!],
+      evidence_ids: [retEvidence],
+      location_id: locWh2Id,
+      return_carrier_code: "zto",
+      return_tracking_no: "ZTO66CROSSWH1",
+      responsibility: "carrier",
+      return_reason: "Cross-warehouse location must be blocked",
+    },
+    "POST",
+    409,
+  );
+
+  // Reject reusing exact same outbound waybill as return waybill
+  const sameWbRes = await whAdmin1.client.fetch(
+    `/staff/shipments/${shipmentId}/return-received`,
+    {
+      revision: 1,
+      item_ids: [o1.itemIds[0]!],
+      evidence_ids: [retEvidence],
+      location_id: locReturnId,
+      return_carrier_code: "zto",
+      return_tracking_no: outWb,
+      responsibility: "platform",
+      return_reason: "Address label misprinted at forwarder dock",
+    },
+    "POST",
+    422,
+  );
+  assert.equal(sameWbRes.body.error.code, "RETURN_WAYBILL_MUST_BE_INDEPENDENT");
+
+  // Receive partial return (item 0) with independent carrier_return waybill #1 under platform responsibility
+  const retWb1 = "ZTO66RETINDEP01";
+  const retRes1 = await whAdmin1.client.fetch(
+    `/staff/shipments/${shipmentId}/return-received`,
+    {
+      revision: 1,
+      item_ids: [o1.itemIds[0]!],
+      evidence_ids: [retEvidence],
+      location_id: locReturnId,
+      return_carrier_code: "zto",
+      return_tracking_no: retWb1,
+      responsibility: "platform",
+      return_reason: "Partial box 1 rejected due to outer tear; carrier returned to warehouse",
+    },
+    "POST",
+    200,
+  );
+  assert.equal(retRes1.body.return_status, "partial");
+  assert.equal(retRes1.body.return_tracking_no, retWb1);
+  assert.equal(retRes1.body.reintake_clock_ids.length, 1);
+
+  // Receive remaining item (item 1) with independent carrier_return waybill #2 (supersedes first return tracker cleanly without 23505)
+  const retEvidence2 = await createReadyMedia("intake_open", whAdmin1.userId);
+  const retWb2 = "ZTO66RETINDEP02";
+  const retRes = await whAdmin1.client.fetch(
+    `/staff/shipments/${shipmentId}/return-received`,
+    {
+      revision: retRes1.body.revision,
+      item_ids: [o1.itemIds[1]!],
+      evidence_ids: [retEvidence2],
+      location_id: locReturnId,
+      return_carrier_code: "zto",
+      return_tracking_no: retWb2,
+      responsibility: "platform",
+      return_reason: "Second item from split return delivered to warehouse",
+    },
+    "POST",
+    200,
+  );
+  assert.equal(retRes.body.return_status, "complete");
+  assert.equal(retRes.body.return_tracking_no, retWb2);
+  assert.equal(retRes.body.reintake_clock_ids.length, 1);
+
+  // Verify independent trackers: outbound tracker remains open & un-overwritten, carrier_return generation 2 active & generation 1 superseded
+  const { rows: trackers } = await pool.query(
+    `SELECT id, direction, tracking_norm, parent_tracker_id, supersedes_id, closed_at, sync_state, generation FROM tracking_records WHERE shipment_id = $1 ORDER BY direction ASC, generation ASC`,
+    [shipmentId],
+  );
+  assert.equal(trackers.length, 3);
+  const outTr = trackers.find((t) => t.id === outTrackerId)!;
+  const activeRetTr = trackers.find((t) => t.direction === "carrier_return" && t.closed_at === null)!;
+  assert.equal(outTr.tracking_norm, outWb);
+  assert.equal(outTr.closed_at, null);
+  assert.equal(activeRetTr.tracking_norm, retWb2);
+  assert.equal(activeRetTr.generation, 2);
+  assert.equal(activeRetTr.parent_tracker_id, outTrackerId);
+
+  // Verify exact original warehouse_item restored (zero duplicates!)
+  const { rows: itemsAfterRet } = await pool.query(
+    `SELECT id, code, custody_state, location_id FROM warehouse_items WHERE org_id = $1 AND code = $2`,
+    [custA.orgId, o1.itemCodes[0]!],
+  );
+  assert.equal(itemsAfterRet.length, 1);
+  assert.equal(itemsAfterRet[0]!.id, o1.itemIds[0]);
+  assert.equal(itemsAfterRet[0]!.custody_state, "stored");
+  assert.equal(itemsAfterRet[0]!.location_id, locReturnId);
+
+  // Verify historical dispatched_stopped clock is untouched AND new return_reintake clock is paused_platform
+  const { rows: clocks } = await pool.query(
+    `SELECT id, clock_kind, status, paused_responsibility FROM storage_custody_clocks WHERE warehouse_item_id = $1 ORDER BY created_at ASC`,
+    [o1.itemIds[0]!],
+  );
+  assert.equal(clocks.length, 2);
+  assert.equal(clocks[0]!.clock_kind, "post_report_free");
+  assert.equal(clocks[0]!.status, "dispatched_stopped");
+  assert.equal(clocks[1]!.clock_kind, "return_reintake");
+  assert.equal(clocks[1]!.status, "paused_platform");
+  assert.equal(clocks[1]!.paused_responsibility, "platform");
+
+  // Idempotent replay does not duplicate receipt or items and uses consistent received_item_ids + return_tracking_no keys
+  const retryRet = await whAdmin1.client.fetch(
+    `/staff/shipments/${shipmentId}/return-received`,
+    {
+      revision: retRes.body.revision,
+      item_ids: o1.itemIds,
+      evidence_ids: [retEvidence2],
+      location_id: locReturnId,
+      responsibility: "platform",
+      return_reason: "Duplicate webhook/scan retry",
+    },
+    "POST",
+    200,
+  );
+  assert.equal(retryRet.body.idempotent_replay, true);
+  assert.equal(retryRet.body.received_item_ids.length, 2);
+  assert.equal(retryRet.body.return_tracking_no, retWb2);
+  assert.equal(
+    (await pool.query(`SELECT 1 FROM outbound_shipment_return_receipts WHERE shipment_id = $1`, [shipmentId])).rowCount,
+    2,
+  );
+
+  // Customer tracking view still shows primary outbound waybill AND /me/outbound-shipments exposes independent return_trackers
+  const custTrack = await custA.client.fetch(`/shipments/${shipmentId}/tracking?locale=en`);
+  assert.equal(custTrack.body.tracking_no, outWb);
+  const custOut = await custA.client.fetch("/me/outbound-shipments");
+  const custJob = custOut.body.items.find((x: { job: { id: string } }) => x.job.id === packed.jobId);
+  assert(custJob);
+  assert.equal(custJob.shipments[0].return_trackers.length, 1);
+  assert.equal(custJob.shipments[0].return_trackers[0].tracking_no, retWb2);
+});
+
+// ============================================================================
+// T66-5 (RBAC / SHP-04 / DB-55000): Role & Warehouse Scope Isolation,
+// Pickup Channel Policy Enforcement & Post-Handover DB Immutability Triggers
+// ============================================================================
+test("T66-5 (RBAC / SHP-04 / DB-55000): Unauthorized role/warehouse blocks, disabled pickup guard & 55000 triggers on handover/logs/receipts", async () => {
+  const o1 = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 1, orderState: "report_ready", tag: "T5" });
+  const packed = await consolidateAndPackCartons({
+    customer: custA,
+    itemGroups: [[o1.itemIds[0]!]],
+    itemCodes: o1.itemCodes,
+  });
+  await payObligationsViaStripe(custA.client, packed.receivableIds);
+
+  const hoEvidence = await createReadyMedia("dispatch", whAdmin1.userId);
+  const pickupEvidence = await createReadyMedia("dispatch", whAdmin1.userId);
+
+  // 1. Unauthorized role (inspector, customer) and out-of-scope warehouse admin (whAdmin2) blocked with 403
+  await inspectorStaff.client.fetch(`/staff/packing/jobs/${packed.jobId}/cainiao-sheet`, undefined, "GET", 403);
+  await custA.client.fetch(`/staff/packing/jobs/${packed.jobId}/cainiao-sheet`, undefined, "GET", 403);
+  await whAdmin2.client.fetch(`/staff/packing/jobs/${packed.jobId}/cainiao-sheet`, undefined, "GET", 403);
+  await whAdmin2.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/handover`,
+    { scanned_carton_code: packed.cartons[0]!.internal_label_code, carrier_code: "zto", tracking_no: "ZTO66SCOPE1", evidence_ids: [hoEvidence] },
+    "POST",
+    403,
+  );
+  await inspectorStaff.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/handover`,
+    { scanned_carton_code: packed.cartons[0]!.internal_label_code, carrier_code: "zto", tracking_no: "ZTO66RBAC1", evidence_ids: [hoEvidence] },
+    "POST",
+    403,
+  );
+
+  // 2. SHP-04 pickup channel closed by default -> customer cannot consolidate customer_self_pickup until enabled, and pickup handover requires authorization code
+  const oPick = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 1, orderState: "report_ready", tag: "T5P" });
+  await custA.client.fetch(
+    "/me/dispatch/consolidate",
+    { item_ids: oPick.itemIds, exit_channel: "customer_self_pickup" },
+    "POST",
+    409,
+  );
+  await superAdmin.client.fetch(
+    `/staff/warehouses/${wh1Id}/dispatch-channels`,
+    { customer_self_pickup: true, reason: "Enable self-pickup for T66-5 verification" },
+    "PUT",
+    200,
+  );
+  const packedPickup = await consolidateAndPackCartons({
+    customer: custA,
+    itemGroups: [[oPick.itemIds[0]!]],
+    itemCodes: oPick.itemCodes,
+    exitChannel: "customer_self_pickup",
+  });
+  await payObligationsViaStripe(custA.client, packedPickup.receivableIds);
+  const missingAuthPickup = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packedPickup.jobId}/cartons/${packedPickup.cartons[0]!.id}/handover`,
+    {
+      scanned_carton_code: packedPickup.cartons[0]!.internal_label_code,
+      carrier_code: "zto",
+      tracking_no: "ZTO66PICKUP1",
+      evidence_ids: [pickupEvidence],
+    },
+    "POST",
+    422,
+  );
+  assert.equal(missingAuthPickup.body.error.code, "PICKUP_AUTHORIZATION_REQUIRED");
+
+  const okPickup = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packedPickup.jobId}/cartons/${packedPickup.cartons[0]!.id}/handover`,
+    {
+      scanned_carton_code: packedPickup.cartons[0]!.internal_label_code,
+      carrier_code: "zto",
+      tracking_no: "ZTO66PICKUP1",
+      evidence_ids: [pickupEvidence],
+      pickup_authorization_code: "AUTH-W66-999",
+      pickup_person_name: "Li Picked Up",
+    },
+    "POST",
+    200,
+  );
+  assert.equal(okPickup.body.batch_state, "completed");
+
+  // Disable pickup again cleanly (closing channel after verification)
+  await superAdmin.client.fetch(
+    `/staff/warehouses/${wh1Id}/dispatch-channels`,
+    { customer_self_pickup: false, reason: "Close self-pickup after T66-5 check" },
+    "PUT",
+    200,
+  );
+
+  // 3. Handover normal carton + receive return -> verify DB 55000 triggers block tampering & deletes
+  const ho = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/handover`,
+    { scanned_carton_code: packed.cartons[0]!.internal_label_code, carrier_code: "zto", tracking_no: "ZTO66TRIG001", evidence_ids: [hoEvidence] },
+    "POST",
+    200,
+  );
+  const retEvidence = await createReadyMedia("intake_open", whAdmin1.userId);
+  await whAdmin1.client.fetch(
+    `/staff/shipments/${ho.body.shipment_id}/return-received`,
+    {
+      revision: 1,
+      item_ids: o1.itemIds,
+      evidence_ids: [retEvidence],
+      location_id: locReturnId,
+      return_carrier_code: "zto",
+      return_tracking_no: "ZTO66TRIGRET1",
+      responsibility: "customer",
+      return_reason: "Trigger verification",
+    },
+    "POST",
+    200,
+  );
+
+  await assert.rejects(
+    () =>
+      pool.query(`DELETE FROM outbound_carton_dispatches WHERE carton_id = $1`, [packed.cartons[0]!.id]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () =>
+      pool.query(`UPDATE outbound_carton_dispatches SET dispatch_state = 'awaiting_handover' WHERE carton_id = $1`, [
+        packed.cartons[0]!.id,
+      ]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`UPDATE outbound_handover_scan_logs SET result_code = 'TAMPERED' WHERE job_id = $1`, [packed.jobId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`DELETE FROM outbound_shipment_return_receipts WHERE shipment_id = $1`, [ho.body.shipment_id]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+});

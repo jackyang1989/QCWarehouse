@@ -511,6 +511,13 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.REFUNDED_OBLIGATION_BLOCKS_DISPATCH", "Refunded or partially refunded billing obligations relock outbound dispatch and require re-quoting or repayment.", "关联账单已发生退款或部分退款，系统已重新锁定出库批次，须重新核验计价并结算后方可交接。"),
   entry("error.STALE_PACK_QUOTE_SUPERSEDED", "This billing statement references a packing quote superseded by repack or address change; generate a fresh statement.", "该账单关联的打包正式报价已因重包或改址作废，请基于最新打包结果重新生成账单后支付。"),
   entry("error.PACKING_OR_QUOTE_NOT_READY", "Pick-pack job must have sealed cartons and an active formal quote before outbound release verification.", "拣货合箱任务须完成实重实尺封箱并具备有效正式报价后，方可校验出库解锁资格。"),
+  entry("error.CARTON_SCAN_MISMATCH", "Scanned carton label does not match the selected sealed carton.", "所扫纸箱内部箱贴条码与当前交接纸箱不一致，请重新核对箱贴。"),
+  entry("error.WAYBILL_SCAN_MISMATCH", "Scanned waybill does not match the registered carrier or tracking number for this carton.", "所扫承运商运单号与该纸箱已登记运单不一致，已拒绝误交接。"),
+  entry("error.CARTON_ALREADY_HANDED_OVER", "This carton has already been physically handed over.", "该纸箱已完成实仓扫码交接出库，严禁重复扫描交接或重复扣减库存。"),
+  entry("error.RETURN_WAYBILL_MUST_BE_INDEPENDENT", "Return-to-warehouse parcel must carry an independent return waybill distinct from the outbound waybill.", "拒收退件回库必须登记独立退回运单号，不得复用或覆盖原出库发运运单。"),
+  entry("error.PICKUP_AUTHORIZATION_REQUIRED", "Authorized pickup handover requires valid pickup authorization code and pickup person identity.", "自提或上门取件交接须提供有效取件授权码、取件人核验信息及交接留证。"),
+  entry("error.EXTERNAL_BOOKING_CANNOT_CANCEL_AFTER_HANDOVER", "External booking cannot be cancelled after physical handover; process any carrier rejection via return-received intake.", "纸箱已完成物理交接出库，不可取消外部下单登记；如承运商退回请走拒收退件回库。"),
+  entry("error.LOCATION_WAREHOUSE_MISMATCH", "Return putaway storage location must belong to the shipment's warehouse.", "退件回库目标库位必须属于原出库包裹所在的授权仓库，严禁跨仓误放。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

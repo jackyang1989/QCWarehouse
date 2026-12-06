@@ -127,6 +127,17 @@ import { chargeReceipt, checkout, demoPay, orderPayment, orderRefundPayments, re
 import { getMerchantInstanceImpact, listMerchantInstanceObligations, listPaymentMerchantInstances, purgeExpiredRawWebhookPayloads, reconcileByMerchant, reconcileByMerchantCsv, reconcileByMerchantFilterSchema, revokeMerchantInstanceSecret, revokeMerchantSecretSchema, saveMerchantInstanceSecret, saveMerchantSecretSchema, switchPrimaryMerchantInstance, switchPrimaryMerchantSchema, testMerchantInstanceConnection, transitionPaymentMerchantSchema, transitionPaymentMerchantStatus } from "./payment-merchants";
 import { adminCustomerDetail, adminCustomerFilters, adminCustomersList, adminDisposalDetail, adminDispositionsOverview, adminIncidentDetail, adminInspectionTaskDetail, adminInspectionsOverview, adminPaymentDetail, adminPaymentListFilters, adminPaymentsList, adminRefundDetail, adminRefundListFilters, adminRefundsList, adminStorageLocationDetail } from "./admin-reads";
 import { approveTrackingTranslation, correctCustomerParcelTracking, correctStaffTracking, customerParcelContext, providerCallback, refreshTracking, submitTrackingTranslation, tracking, trackingAdmin, trackingMonitor, updateTrackingAlert, verificationState, verifyTracking } from "./logistics";
+import {
+  cancelExternalCartonBooking,
+  correctOutboundShipmentWaybill,
+  getManualCaiNiaoDispatchSheet,
+  handoverCartonByScanIsolated,
+  previewAndImportBatchWaybills,
+  receiveRejectedShipmentReturn,
+  recordCartonActualShippingCost,
+  registerManualCartonWaybillIsolated,
+  suggestCarrierFromWaybill,
+} from "./outbound-handover";
 import { adminDesk, bills, customerActions, customerDesk, customerInventory, customerNotifications, customerParcelTab, dispatchQueueStates, items, listCustomerOrders, listCustomerParcels, markAllNotificationsRead, markNotificationRead, notificationCategory, orderLedger, orderLedgerCsv, readOrderByPublicNumber, readStaffObjectSummary, reconcileFinance, referenceSamples, searchStaffOrders, staffOrderDetail, staffOrderFilters, warehouseDesk, warehouseDispatchBatch, warehouseDispatchQueue, warehouseItem, warehousePackage } from "./reads";
 import { staffAccess } from "./staff-access";
 import { customerDestination, sampleCodePattern, withDestination } from "./portal-routes";
@@ -1588,7 +1599,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const staffCorrect=path.match(/^\/staff\/tracking\/([a-f0-9-]{36})\/correct$/i);
   if(staffCorrect && method==="POST") return extraWrite(req,path,actor,z.object({
     revision:revSchema,carrier_code:z.string().min(1).max(40),tracking_no:z.string().min(5).max(80),
-    reason:z.string().trim().min(4).max(1000),evidence_ids:z.array(idSchema).optional()
+    reason:z.string().trim().min(4).max(1000),evidence_ids:z.array(idSchema).optional(),phone:z.string().max(30).optional()
   }),(db,a,b)=>correctStaffTracking(db,a,idSchema.parse(staffCorrect[1]),b,hash(getCookie(req,"session"))));
   const staffTranslation=path.match(/^\/staff\/tracking\/([a-f0-9-]{36})\/translations$/i);
   if(staffTranslation && method==="POST") return extraWrite(req,path,actor,z.object({
@@ -5220,6 +5231,49 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     csrf(req);
     const a=actorRequired(actor);
     return json(await assertOutboundJobReadyForHandoverIsolated(a,idSchema.parse(packVerifyReleaseRoute[1])));
+  }
+
+  // PKG-9 Wave 66 (TASK-225 · E563–E568) Manual CaiNiao Dispatch, Per-Carton Scan Handover, Costs & Returns
+  const packCaiNiaoSheetRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/cainiao-sheet$/i);
+  if(packCaiNiaoSheetRoute && method==="GET") {
+    return json(await transaction(db=>getManualCaiNiaoDispatchSheet(db,actorRequired(actor),idSchema.parse(packCaiNiaoSheetRoute[1]))));
+  }
+  const packCartonWaybillRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/cartons\/([a-f0-9-]{36})\/waybill$/i);
+  if(packCartonWaybillRoute && method==="POST") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=z.unknown().parse(await input(req));
+    return json(await runIdempotentExternal(a.id+":"+path,key,data,()=>registerManualCartonWaybillIsolated(a,idSchema.parse(packCartonWaybillRoute[1]),idSchema.parse(packCartonWaybillRoute[2]),data)));
+  }
+  const packCartonCancelBookingRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/cartons\/([a-f0-9-]{36})\/cancel-booking$/i);
+  if(packCartonCancelBookingRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>cancelExternalCartonBooking(db,a,idSchema.parse(packCartonCancelBookingRoute[1]),idSchema.parse(packCartonCancelBookingRoute[2]),b));
+  }
+  const packCartonHandoverRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/cartons\/([a-f0-9-]{36})\/handover$/i);
+  if(packCartonHandoverRoute && method==="POST") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=z.unknown().parse(await input(req));
+    return json(await runIdempotentExternal(a.id+":"+path,key,data,()=>handoverCartonByScanIsolated(a,idSchema.parse(packCartonHandoverRoute[1]),idSchema.parse(packCartonHandoverRoute[2]),data)));
+  }
+  const packCartonCostRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/cartons\/([a-f0-9-]{36})\/actual-cost$/i);
+  if(packCartonCostRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>recordCartonActualShippingCost(db,a,idSchema.parse(packCartonCostRoute[1]),idSchema.parse(packCartonCostRoute[2]),b),201);
+  }
+  if(path==="/staff/outbound/waybills/batch-import" && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>previewAndImportBatchWaybills(db,a,b));
+  }
+  if(path==="/staff/outbound/carriers/suggest" && method==="POST") {
+    csrf(req);
+    const a=actorRequired(actor);
+    const data=z.unknown().parse(await input(req));
+    return json(await transaction(db=>suggestCarrierFromWaybill(db,a,data)));
+  }
+  const staffShipmentCorrectWaybillRoute=path.match(/^\/staff\/shipments\/([a-f0-9-]{36})\/correct-waybill$/i);
+  if(staffShipmentCorrectWaybillRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>correctOutboundShipmentWaybill(db,a,idSchema.parse(staffShipmentCorrectWaybillRoute[1]),b,hash(getCookie(req,"session")??"")));
+  }
+  const staffShipmentReturnReceivedRoute=path.match(/^\/staff\/shipments\/([a-f0-9-]{36})\/return-received$/i);
+  if(staffShipmentReturnReceivedRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>receiveRejectedShipmentReturn(db,a,idSchema.parse(staffShipmentReturnReceivedRoute[1]),b));
   }
 
   // PKG-9 Wave 59 (TASK-230 · E544–E546 · PAGE-C27) Signed No-Login Payment Links & Stop-Reminders
