@@ -2095,17 +2095,22 @@ export async function retryTranslationJob(
   return { job_id: job.id, status: "queued" };
 }
 
-export async function invalidateTenantTranslationCache(db: DB, actor: Actor, tenantScopeKey: string) {
-  role(actor, "super_admin", "reviewer");
+export async function invalidateTenantTranslationCacheInternal(db: DB, tenantScopeKey: string) {
   const res = await db.query(
     "update ai_translation_cache set invalidated_at = now() where tenant_scope_key = $1 and invalidated_at is null",
     [tenantScopeKey],
   );
+  return { invalidated_count: res.rowCount ?? 0 };
+}
+
+export async function invalidateTenantTranslationCache(db: DB, actor: Actor, tenantScopeKey: string) {
+  role(actor, "super_admin", "reviewer");
+  const result = await invalidateTenantTranslationCacheInternal(db, tenantScopeKey);
   await audit(db, actor, "ai_translation_cache_invalidated", "ai_translation_cache", null, {
     tenant_scope_key: tenantScopeKey,
-    invalidated_count: res.rowCount ?? 0,
+    invalidated_count: result.invalidated_count,
   });
-  return { invalidated_count: res.rowCount ?? 0 };
+  return result;
 }
 
 export async function seedDefaultEvalCases(db: DB, actor: Actor) {

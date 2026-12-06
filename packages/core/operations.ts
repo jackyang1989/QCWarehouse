@@ -11,6 +11,7 @@ import { scopeSupplementState } from "./scope-payment";
 import { assertItemNotFrozen, assertZonePurpose, requestedReferenceDisposition, requireSpace } from "./storage";
 import { newQuoteValidity } from "./quote-policy";
 import { invalidatePaymentLinksAndRemindersForStatement } from "./unified-receivables";
+import { buildCustomerPrivacyExport, createPrivacyRequestRecord } from "./privacy-closure";
 
 export async function computeOrderRefundStage(
   db:DB,
@@ -1364,148 +1365,15 @@ export async function convertOrderToTwo(
   };
 }
 export async function exportCustomerPrivacyData(db:DB,actor:Actor) {
-  const org=organization(actor);
-  const user=await one<{
-    id:string;
-    display_name:string|null;
-    locale:string;
-    timezone:string;
-    status:string;
-    created_at:Date;
-  }>(db,"select id,display_name,locale,timezone,status,created_at from users where id=$1",[actor.id]);
-  const emails=(await db.query(
-    "select id,original_email,is_primary,login_enabled,verified_at,delivery_state from user_emails where user_id=$1 order by is_primary desc,id",
-    [actor.id]
-  )).rows;
-  const identities=(await db.query(
-    "select id,provider,status,linked_at,last_authenticated_at from auth_identities where user_id=$1 order by linked_at",
-    [actor.id]
-  )).rows;
-  const receivingProfile=(await db.query(
-    "select receiving_code,created_at from customer_receiving_profiles where user_id=$1 and org_id=$2",
-    [actor.id,org]
-  )).rows[0]??null;
-  const orders=(await db.query(
-    "select id,public_no,state,price_cents,currency,created_at,paid_at,sla_due_at from orders where org_id=$1 order by created_at desc",
-    [org]
-  )).rows;
-  const items=(await db.query(
-    "select id,code,custody_state,identity_state,received_at,storage_until from warehouse_items where org_id=$1 order by received_at desc",
-    [org]
-  )).rows;
-  const charges=(await db.query(
-    "select id,purpose,amount_cents,currency,applied_payment_id,voided_at from charge_items where org_id=$1 order by id desc",
-    [org]
-  )).rows;
-  const consents=(await db.query(
-    "select id,order_id,terms_version_ids,acknowledgements,created_at from consents where user_id=$1 order by created_at desc",
-    [actor.id]
-  )).rows;
-  const privacyRequests=(await db.query(
-    "select id,public_no,state,subject,details,created_at,resolved_at from tickets where org_id=$1 and category='privacy_share' order by created_at desc",
-    [org]
-  )).rows;
-  const activeGoldenBenchmarks = (
-    await db.query<{ c: number }>(
-      `select count(*)::int c from golden_sample_benchmarks
-       where org_id=$1 and state in ('sealed','contract_pending_payment','active','frozen','expired')`,
-      [org],
-    )
-  ).rows[0]?.c ?? 0;
-  const activeOrders=orders.filter((o:{state:string})=>!["closed","cancelled"].includes(o.state)).length;
-  const storedItems=items.filter((i:{custody_state:string})=>["received","stored"].includes(i.custody_state)).length;
-  const unpaidCharges=charges.filter((c:{voided_at:unknown;applied_payment_id:unknown})=>!c.voided_at && !c.applied_payment_id).length;
-  await audit(db,actor,"export_privacy_data","users",actor.id,{
-    count:orders.length,
-  });
-  return {
-    exported_at:new Date().toISOString(),
-    user,
-    emails,
-    identities,
-    receiving_profile:receivingProfile,
-    orders,
-    items,
-    charges,
-    consents,
-    privacy_requests:privacyRequests,
-    retention_exceptions:{
-      active_orders:activeOrders,
-      stored_items:storedItems,
-      unpaid_charges:unpaidCharges,
-      active_golden_benchmarks:activeGoldenBenchmarks,
-      can_close_immediately:activeOrders===0 && storedItems===0 && unpaidCharges===0 && activeGoldenBenchmarks===0,
-      financial_and_audit_retained:true,
-      policy_note:"Financial settlements, tax/payment records, published report hashes, active Golden Sample custody contracts, and immutable security audit logs are retained under statutory compliance exceptions.",
-    },
-  };
+  return buildCustomerPrivacyExport(db,actor);
 }
 
 export async function requestCustomerPrivacyAction(
   db:DB,
   actor:Actor,
-  input:{kind:"export"|"deletion";note?:string}
+  input:{kind:"export"|"deletion"|"access_export"|"rectification"|"erasure_closure"|"consent_withdrawal";note?:string;target_fields?:string[]}
 ) {
-  const org=organization(actor);
-  await lock(db,"org:"+org);
-  const {active_orders,stored_items,unpaid_charges,active_golden_benchmarks}=await one<{
-    active_orders:number;
-    stored_items:number;
-    unpaid_charges:number;
-    active_golden_benchmarks:number;
-  }>(
-    db,
-    `select
-       (select count(*)::int from orders where org_id=$1 and state not in ('closed','cancelled')) active_orders,
-       (select count(*)::int from warehouse_items where org_id=$1 and custody_state in ('received','stored')) stored_items,
-       (select count(*)::int from charge_items where org_id=$1 and voided_at is null and applied_payment_id is null and free_authorization is null) unpaid_charges,
-       (select count(*)::int from golden_sample_benchmarks where org_id=$1 and state in ('sealed','contract_pending_payment','active','frozen','expired')) active_golden_benchmarks`,
-    [org]
-  );
-  const canCloseImmediately=active_orders===0 && stored_items===0 && unpaid_charges===0 && active_golden_benchmarks===0;
-  const ticketId=uuid(),publicNo=code("PRV-");
-  const subject=input.kind==="deletion"
-    ?"Account deletion and data erasure request"
-    :"Personal data export archive request";
-  const details={
-    privacy_kind:input.kind,
-    note:input.note?.trim()??null,
-    active_orders,
-    stored_items,
-    unpaid_charges,
-    active_golden_benchmarks,
-    can_close_immediately:canCloseImmediately,
-    financial_and_audit_retained:true,
-  };
-  await db.query(
-    `insert into tickets(id,public_no,org_id,category,state,subject,details,next_action_at)
-     values($1,$2,$3,'privacy_share','open',$4,$5,now()+interval '24 hours')`,
-    [ticketId,publicNo,org,subject,details]
-  );
-  await db.query(
-    `insert into ticket_events(id,ticket_id,actor_type,actor_id,kind,body)
-     values($1,$2,'customer',$3,'message',$4)`,
-    [uuid(),ticketId,actor.id,input.note?.trim()||subject]
-  );
-  await audit(db,actor,"request_privacy_action","tickets",ticketId,{
-    kind:input.kind,
-    active:canCloseImmediately,
-    active_golden_benchmarks,
-  });
-  return {
-    ticket_id:ticketId,
-    public_no:publicNo,
-    kind:input.kind,
-    state:"open",
-    retention_exceptions:{
-      active_orders,
-      stored_items,
-      unpaid_charges,
-      active_golden_benchmarks,
-      can_close_immediately:canCloseImmediately,
-      financial_and_audit_retained:true,
-    },
-  };
+  return createPrivacyRequestRecord(db,actor,input);
 }
 
 export async function systemHealthAndBackupCheck(db:DB,actor:Actor) {
@@ -2135,8 +2003,9 @@ export const staffSchemas={
     reason:z.string().trim().min(3).max(500),
   }),
   privacyRequest:z.object({
-    kind:z.enum(["export","deletion"]),
+    kind:z.enum(["export","deletion","access_export","rectification","erasure_closure","consent_withdrawal"]),
     note:z.string().trim().max(1000).optional(),
+    target_fields:z.array(z.string().trim().min(1).max(64)).max(20).optional(),
   }),
   recoveryDrill:z.object({
     environment:z.string().trim().max(100).optional(),

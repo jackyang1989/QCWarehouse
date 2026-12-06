@@ -44,7 +44,19 @@ export function extractReceivingCode(raw: string): string {
 export const receivingCodeKey = (raw:string) => extractReceivingCode(raw).replace(/-/g, "");
 export async function findReceivingProfiles(db:Pick<DB,"query">, raw:string) {
   return (await db.query<{user_id:string;org_id:string;receiving_code:string}>(
-    "select user_id,org_id,receiving_code from customer_receiving_profiles where replace(upper(receiving_code),'-','')=$1 limit 2",
+    `select user_id, org_id, receiving_code
+     from (
+       select user_id, org_id, receiving_code
+       from customer_receiving_profiles
+       where replace(upper(receiving_code), '-', '') = $1
+       union
+       select user_id, org_id, receiving_code
+       from customer_receiving_code_history
+       where status in ('active', 'retired_in_transit')
+         and (in_transit_grace_until is null or in_transit_grace_until > now())
+         and replace(upper(receiving_code), '-', '') = $1
+     ) matched
+     limit 2`,
     [receivingCodeKey(raw)],
   )).rows;
 }

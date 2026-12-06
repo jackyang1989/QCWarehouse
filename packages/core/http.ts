@@ -203,6 +203,23 @@ import {
 } from "./support-center";
 import { approveDisposalCase, approveIncidentResolution, approveStocktake, createDisposalCase, createIncident, createLocations, createStocktake, customerReadIncident, customerRespondIncident, executeDisposalCase, listIncidents, listOverdueAndRestrictedQueue, listStocktakes, locationBatchSchema, locationMaster, proposeIncidentResolution, resolveIncidentCompensation, scanStocktakeItem, setLocationActive, storageMovementDesk, submitStocktake } from "./storage";
 import { acceptScope, approveCapability, cancelOrder, computeOrderRefundStage, configureLegalEntity, convertOrderToTwo, createCapability, createCategory, createTermsVersion, discrepancyResolutionKind, evaluateLaunchReadiness, exportCustomerPrivacyData, extendOrderArrival, holdOrder, moveItem, newTemplate, orderCaseCategory, publishSkuPrice, publishTemplate, publishTermsVersion, recordLaunchSignoff, recordRecoveryDrill, recordRehearsalRun, reportIssue, requestCustomerPrivacyAction, requestOrderAfterSales, respondOrderMismatch, resumeOrder, revokeCapability, scopeProposal, scopeReview, setAddress, setDisposalExecutionSwitch, setOfferEnabled, staffSchemas, systemHealthAndBackupCheck, updateBusinessCalendar, updateCategoryStatus, updateWarehouseAddress, upsertOffer } from "./operations";
+import {
+  approvePrivacyRequest,
+  completeManualPrivacyTask,
+  createPrivacyExportBundle,
+  downloadPrivacyExportBundle,
+  evaluateCustomerClosureObligations,
+  executePrivacyRequest,
+  getStaffPrivacyRequestDetail,
+  listCustomerPrivacyRequests,
+  listPrivacyRetentionPolicies,
+  listStaffPrivacyRequests,
+  restrictCustomerAccountForClosure,
+  reviewPrivacyRequest,
+  revokePrivacyExportBundle,
+  verifyPrivacyRequestIdentity,
+  withdrawCustomerPrivacyRequest,
+} from "./privacy-closure";
 import { createReportShare, listPublishedReports, listReportShares, readSharedPhoto, readSharedReport, reportSharingEnabled, revokeReportShare, shareInput, shareTokenPattern } from "./report-shares";
 import { auditFilters, readAudit } from "./audit-read";
 import { completeMediaUpload, createMediaReadUrl, createMediaUploadUrl, putMediaStaging, readMediaBinary, uploadUrlInputSchema } from "./media";
@@ -5591,6 +5608,102 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       runStaffBillingReminderDispatch(db,a,b.as_of));
   }
 
+  return handleWave70PrivacyRoutes(req,path,url,actor);
+}
+
+async function handleWave70PrivacyRoutes(req:Request,path:string,url:URL,actor:Actor|null):Promise<Response|null> {
+  const method=req.method;
+  if(method==="GET" && path==="/me/privacy/obligations") {
+    return json(await transaction(db=>{
+      const a=actorRequired(actor);
+      return evaluateCustomerClosureObligations(db,a.id,organization(a));
+    }));
+  }
+  if(method==="GET" && path==="/me/privacy/requests") {
+    return json(await transaction(db=>listCustomerPrivacyRequests(db,actorRequired(actor))));
+  }
+  const mePrivVerify=path.match(/^\/me\/privacy\/requests\/([a-f0-9-]{36})\/verify-identity$/i);
+  if(mePrivVerify && method==="POST") {
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>
+      verifyPrivacyRequestIdentity(db,a,idSchema.parse(mePrivVerify[1]),hash(getCookie(req,"session"))));
+  }
+  const mePrivWithdraw=path.match(/^\/me\/privacy\/requests\/([a-f0-9-]{36})\/withdraw$/i);
+  if(mePrivWithdraw && method==="POST") {
+    return extraWrite(req,path,actor,z.object({reason:z.string().trim().max(500).optional()}),(db,a,b)=>
+      withdrawCustomerPrivacyRequest(db,a,idSchema.parse(mePrivWithdraw[1]),b.reason));
+  }
+  if(method==="POST" && path==="/me/privacy/exports") {
+    return extraWrite(req,path,actor,z.object({
+      request_id:idSchema.optional(),
+      expires_hours:z.number().int().min(1).max(168).optional(),
+    }),(db,a,b)=>createPrivacyExportBundle(db,a,b),201);
+  }
+  if(method==="GET" && path==="/me/privacy/exports") {
+    return json(await transaction(async db=>({
+      export_bundles:(await listCustomerPrivacyRequests(db,actorRequired(actor))).export_bundles,
+    })));
+  }
+  const mePrivDownload=path.match(/^\/me\/privacy\/exports\/([a-f0-9-]{36})\/download$/i);
+  if(mePrivDownload && method==="GET") {
+    const tokenParam=url.searchParams.get("token")??undefined;
+    const dl=await transaction(db=>downloadPrivacyExportBundle(db,actorRequired(actor),idSchema.parse(mePrivDownload[1]),tokenParam));
+    return new Response(new Uint8Array(dl.data),{
+      status:200,
+      headers:{
+        "content-type":"application/json; charset=utf-8",
+        "content-disposition":`attachment; filename="${dl.filename}"`,
+        "cache-control":"no-store",
+      },
+    });
+  }
+  const mePrivRevoke=path.match(/^\/me\/privacy\/exports\/([a-f0-9-]{36})\/revoke$/i);
+  if(mePrivRevoke && method==="POST") {
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>
+      revokePrivacyExportBundle(db,a,idSchema.parse(mePrivRevoke[1])));
+  }
+  if(method==="POST" && path==="/me/account/restrict") {
+    return extraWrite(req,path,actor,z.object({reason:z.string().trim().min(2).max(500).optional()}),(db,a,b)=>
+      restrictCustomerAccountForClosure(db,a,hash(getCookie(req,"session")),b));
+  }
+  if(method==="GET" && path==="/staff/privacy/policies") {
+    return json(await transaction(db=>listPrivacyRetentionPolicies(db,actorRequired(actor))));
+  }
+  if(method==="GET" && path==="/staff/privacy/requests") {
+    return json(await transaction(db=>listStaffPrivacyRequests(db,actorRequired(actor),{
+      status:url.searchParams.get("status")??undefined,
+      q:url.searchParams.get("q")??undefined,
+    })));
+  }
+  const staffPrivDetail=path.match(/^\/staff\/privacy\/requests\/([a-f0-9-]{36})$/i);
+  if(staffPrivDetail && method==="GET") {
+    return json(await transaction(db=>getStaffPrivacyRequestDetail(db,actorRequired(actor),idSchema.parse(staffPrivDetail[1]))));
+  }
+  const staffPrivReview=path.match(/^\/staff\/privacy\/requests\/([a-f0-9-]{36})\/review$/i);
+  if(staffPrivReview && method==="POST") {
+    return extraWrite(req,path,actor,z.object({
+      note:z.string().trim().min(2).max(1000).optional(),
+      mark_identity_verified:z.boolean().optional(),
+      identity_verification_method:z.string().trim().min(2).max(80).optional(),
+      allow_partial_retention_review:z.boolean().optional(),
+    }),(db,a,b)=>reviewPrivacyRequest(db,a,idSchema.parse(staffPrivReview[1]),b));
+  }
+  const staffPrivApprove=path.match(/^\/staff\/privacy\/requests\/([a-f0-9-]{36})\/approve$/i);
+  if(staffPrivApprove && method==="POST") {
+    return extraWrite(req,path,actor,z.object({note:z.string().trim().min(2).max(1000).optional()}),(db,a,b)=>
+      approvePrivacyRequest(db,a,idSchema.parse(staffPrivApprove[1]),b,hash(getCookie(req,"session"))));
+  }
+  const staffPrivExecute=path.match(/^\/staff\/privacy\/requests\/([a-f0-9-]{36})\/execute$/i);
+  if(staffPrivExecute && method==="POST") {
+    return extraWrite(req,path,actor,z.object({close_account_if_eligible:z.boolean().optional()}),(db,a,b)=>
+      executePrivacyRequest(db,a,idSchema.parse(staffPrivExecute[1]),b,hash(getCookie(req,"session"))));
+  }
+  const staffPrivManualTask=path.match(/^\/staff\/privacy\/requests\/([a-f0-9-]{36})\/tasks\/([a-f0-9-]{36})\/manual-complete$/i);
+  if(staffPrivManualTask && method==="POST") {
+    return extraWrite(req,path,actor,z.object({
+      completion_note:z.string().trim().min(4).max(800),
+      external_ref:z.string().trim().max(120).optional(),
+    }),(db,a,b)=>completeManualPrivacyTask(db,a,idSchema.parse(staffPrivManualTask[1]),idSchema.parse(staffPrivManualTask[2]),b,hash(getCookie(req,"session"))));
+  }
   return null;
 }
 async function extraWrite<S extends z.ZodType>(req:Request,path:string,actor:Actor|null,schema:S,run:(db:DB,actor:Actor,data:z.output<S>)=>Promise<unknown>,status=200) {

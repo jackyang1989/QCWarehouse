@@ -9,6 +9,7 @@ import { Problem, audit, code, event, findReceivingProfiles, guard, hash, isDemo
 import { toLegacyDbLocale, type EnabledLocale } from "./locale-contract";
 import { assertLastOwnerPreserved } from "./authz-contract";
 import { demoTermsVersion, demoWarehouseAddressZh, usableWarehouseAddressSql } from "./demo-fixtures";
+import { evaluateCustomerClosureObligations, executeAccountRevocationsAndTombstones } from "./privacy-closure";
 
 const token = () => randomBytes(32).toString("base64url");
 export function appOrigin() {
@@ -316,14 +317,20 @@ export async function completeRegistration(secret:string,browser:string,termsIds
     await db.query("insert into memberships(user_id,org_id) values($1,$2)",[userId,orgId]);
     let assignedCode = "";
     await lock(db,"receiving-code-allocation");
-    for (let attempt = 0; attempt < 10; attempt++) {
+    for (let attempt = 0; attempt < 20; attempt++) {
       const candidate = receivingCode();
       if((await findReceivingProfiles(db,candidate)).length)continue;
+      const reservedAlias = (await db.query("select 1 from customer_receiving_code_history where replace(upper(receiving_code),'-','')=replace(upper($1),'-','') limit 1", [candidate])).rowCount;
+      if (reservedAlias) continue;
       const inserted = await db.query(
         "insert into customer_receiving_profiles(user_id,org_id,receiving_code) values($1,$2,$3) on conflict (receiving_code) do nothing returning receiving_code",
         [userId, orgId, candidate],
       );
       if (inserted.rowCount) {
+        await db.query(
+          "insert into customer_receiving_code_history(org_id,user_id,receiving_code,status,rotation_reason) values($1,$2,$3,'active','Initial registration allocation') on conflict (receiving_code) do nothing",
+          [orgId, userId, candidate],
+        );
         assignedCode = candidate;
         break;
       }
@@ -995,19 +1002,22 @@ export async function closeCustomerAccount(db:DB,actor:Actor,sessionHash:string)
   await requireCustomerReauth(db,actor,sessionHash);
   const org=organization(actor);
   await lock(db,"org:"+org);
-  await one(db,"select id from users where id=$1 for update",[actor.id]);
-  const activeItems=(await db.query("select 1 from warehouse_items where org_id=$1 and custody_state in ('received','stored') limit 1",[org])).rowCount;
-  const activeOrders=(await db.query("select 1 from orders where org_id=$1 and state not in ('closed','cancelled') limit 1",[org])).rowCount;
-  const unpaidCharges=(await db.query("select 1 from charge_items where org_id=$1 and voided_at is null and applied_payment_id is null and free_authorization is null limit 1",[org])).rowCount;
-  guard(!activeItems && !activeOrders && !unpaidCharges,
+  const userRow=await one<{id:string;auth_version:number;status:string}>(db,"select id,auth_version,status from users where id=$1 for update",[actor.id]);
+  const obligations=await evaluateCustomerClosureObligations(db,actor.id,org);
+  guard(obligations.can_close_immediately,
     "ACCOUNT_HAS_ACTIVE_OBLIGATIONS","Resolve open orders, unpaid charges, or stored items before closing your account.",409);
-  await db.query("update auth_identities set status='revoked',email_id=null where user_id=$1",[actor.id]);
-  await db.query("update user_emails set is_primary=false,login_enabled=false where user_id=$1",[actor.id]);
-  await db.query("update sessions set revoked_at=now() where user_id=$1 and revoked_at is null",[actor.id]);
-  await db.query("update users set status='closed',auth_version=auth_version+1,updated_at=now() where id=$1",[actor.id]);
+  const nextAuthVersion=userRow.auth_version+1;
+  await db.query("update users set status='closed',auth_version=$2,updated_at=now() where id=$1",[actor.id,nextAuthVersion]);
+  await executeAccountRevocationsAndTombstones(db,actor,{
+    userId:actor.id,
+    orgId:org,
+    nextAuthVersion,
+    reason:"Customer self-service account closure",
+    deidentifyProfile:false,
+  });
   await db.query("insert into account_security_events(user_id,actor_id,kind,outcome,request_id) values($1,$1,'account_closed','succeeded',$2)",[actor.id,uuid()]);
-  await audit(db,actor,"close_customer_account","users",actor.id);
-  return {closed:true};
+  await audit(db,actor,"close_customer_account","users",actor.id,{obligations_cleared:true});
+  return {closed:true,obligations_cleared:true};
 }
 
 export async function staffUpdateUserStatus(

@@ -6910,6 +6910,8 @@ function AccountSecurity({receivingCode}:{receivingCode:string}) {
   const identities=useLoad("/me/identities");
   const sessions=useLoad("/me/sessions");
   const methods=useLoad("/auth/providers");
+  const obligations=useLoad("/me/privacy/obligations");
+  const privQueue=useLoad("/me/privacy/requests");
   const [pendingLink,setPendingLink]=useState<"google"|"microsoft">();
   const [reauthChallenge,setReauthChallenge]=useState<{challenge_id:string;demo_code?:string;email?:string}>();
   const [backupChallenge,setBackupChallenge]=useState<{email:string;challenge_id:string;demo_code?:string}>();
@@ -6923,7 +6925,7 @@ function AccountSecurity({receivingCode}:{receivingCode:string}) {
     new_email:string;verification_email:string;current_challenge_id?:string;current_demo_code?:string;new_challenge_id:string;new_demo_code?:string;
   }>();
   const [removal,setRemoval]=useState<{identity:Row;address?:string;challenge?:{challenge_id:string;demo_code?:string;verification_email:string}}>();
-  const refreshAll=()=>{identities.reload();sessions.reload();};
+  const refreshAll=()=>{identities.reload();sessions.reload();obligations.reload();privQueue.reload();};
   const info=identities.data;
   const activeIdentities:Row[]=info?.identities??[];
   const emails:Row[]=info?.emails??[];
@@ -7181,9 +7183,25 @@ function AccountSecurity({receivingCode}:{receivingCode:string}) {
       }}>Sign out all other devices</Action>}
     </Panel>
     <Panel title="Privacy, data export &amp; retention policy">
-      <p className="muted">Download a machine-readable archive of your account, orders, items, charges, and consent records, or submit a formal privacy request.</p>
+      <p className="muted">Download a redacted archive of your account, orders, items, charges, and consent records, queue a private export bundle, or manage formal privacy requests.</p>
+      {obligations.data&&<div style={{marginBottom:12}}>
+        <p className="small">
+          <strong>Closure readiness:</strong>{" "}
+          {obligations.data.can_close_immediately
+            ? "Eligible to close immediately (0 blocking obligations)."
+            : `${(obligations.data.blocking_obligations??[]).length} active obligation category(ies) must be settled before account closure.`}
+          {obligations.data.zero_fee_authorized_count>0&&` (${obligations.data.zero_fee_authorized_count} zero-fee authorized record(s) do not block closure.)`}
+        </p>
+        {(obligations.data.blocking_obligations??[]).length>0&&<ul>
+          {(obligations.data.blocking_obligations??[]).map((b:Row)=><li key={b.category}>{b.category}: <strong>{b.count}</strong> — {b.summary_en}</li>)}
+        </ul>}
+      </div>}
       <div className="actions">
         <a className="button" href="/api/v1/me/privacy/export" target="_blank" rel="noreferrer">Download personal data JSON</a>
+        <Action run={async()=>{
+          await request("/me/privacy/exports","POST",{});
+          refreshAll();
+        }}>Queue private export archive</Action>
         <Action run={async()=>{
           await request("/me/privacy/requests","POST",{kind:"export",note:"Customer requested personal data archive"});
           refreshAll();
@@ -7192,10 +7210,47 @@ function AccountSecurity({receivingCode}:{receivingCode:string}) {
           await request("/me/privacy/requests","POST",{kind:"deletion",note:"Customer requested account deletion review"});
           refreshAll();
         }}>Request data deletion review</Action>
+        {info.status==="active"&&(obligations.data?.service_restriction_status??"active")==="active"&&info.reauthenticated&&<Action run={async()=>{
+          await request("/me/account/restrict","POST",{reason:"Freeze new orders while settling active obligations"});
+          refreshAll();
+        }}>Freeze new orders before closure</Action>}
+        {obligations.data?.service_restriction_status==="restricted"&&<p className="notice" role="status">New commerce orders are frozen while you settle remaining obligations or close your account.</p>}
       </div>
+      {(privQueue.data?.export_bundles??[]).length>0&&<div style={{marginTop:12}}>
+        <strong className="small">Private export archives</strong>
+        <Table
+          headers={["Archive","Status","Size","Expires","Actions"]}
+          rows={(privQueue.data?.export_bundles??[]).map((b:Row)=>[
+            <span key="id" className="code">{String(b.id).slice(0,8)}</span>,
+            <Tag key="st" tone={b.status==="ready"?"green":b.status==="failed"?"red":"yellow"}>{b.status}</Tag>,
+            b.byte_size!=null?`${Math.round(Number(b.byte_size)/1024)} KB`:"—",
+            stamp(b.expires_at),
+            <div key="act" className="actions">
+              {b.status==="ready"&&<a className="button sm" href={`/api/v1/me/privacy/exports/${b.id}/download`} target="_blank" rel="noreferrer">Download</a>}
+              {!["revoked","expired"].includes(b.status)&&<Action sm run={async()=>{await request(`/me/privacy/exports/${b.id}/revoke`,"POST",{});privQueue.reload();}}>Revoke</Action>}
+            </div>,
+          ])}
+        />
+      </div>}
+      {(privQueue.data?.requests??[]).length>0&&<div style={{marginTop:12}}>
+        <strong className="small">Formal privacy requests</strong>
+        <Table
+          headers={["Ref","Kind","Status","Submitted","Actions"]}
+          rows={(privQueue.data?.requests??[]).map((r:Row)=>[
+            <span key="no" className="code">{r.public_no}</span>,
+            r.request_kind,
+            <Tag key="st" tone={r.status==="completed"?"green":r.status==="withdrawn"?"gray":r.status==="failed_retryable"?"red":"yellow"}>{r.status}</Tag>,
+            stamp(r.created_at),
+            <div key="act" className="actions">
+              {r.status==="identity_verification_pending"&&info.reauthenticated&&<Action sm run={async()=>{await request(`/me/privacy/requests/${r.id}/verify-identity`,"POST",{});privQueue.reload();}}>Verify identity</Action>}
+              {!["completed","partially_retained","withdrawn","processing"].includes(r.status)&&<Action sm run={async()=>{await request(`/me/privacy/requests/${r.id}/withdraw`,"POST",{reason:"Customer withdrew request"});privQueue.reload();}}>Withdraw</Action>}
+            </div>,
+          ])}
+        />
+      </div>}
     </Panel>
     <Panel title="Close account">
-      <p className="muted">You can close your account when there are no active orders, stored warehouse items, or unpaid charges. Historical audit and financial records are retained per policy.</p>
+      <p className="muted">You can close your account once all authoritative obligations (active orders, stored items, Golden Samples, unpaid charges, pending refunds, disputes, or open tickets) are settled. Lawfully required records follow category retention policies.</p>
       <Action run={async()=>{
         await request("/me/account/close","POST",{});
         location.assign("/login");

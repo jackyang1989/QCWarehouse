@@ -1,7 +1,6 @@
 import { z } from "zod";
 import type { DB } from "../db";
 import { enqueueTranslationJob } from "./ai-translation-service";
-import { requireCustomerActive } from "./auth";
 import { audit, code, guard, lock, one, organization, revision, role, uuid, type Actor } from "./common";
 import { emitCommunicationEvent } from "./communications";
 import { savePhoto } from "./intake";
@@ -181,7 +180,6 @@ export const customerSupportOverviewQuerySchema = z.object({
 });
 
 export async function getCustomerSupportOverview(db: DB, actor: Actor, rawQuery: unknown = {}) {
-  await requireCustomerActive(db, actor);
   const orgId = organization(actor)!;
   const query = customerSupportOverviewQuerySchema.parse(rawQuery ?? {});
   const pageSize = 20;
@@ -257,7 +255,6 @@ export async function createCustomerSupportCase(
   rawInput: unknown,
   photos: Buffer[] = [],
 ) {
-  await requireCustomerActive(db, actor);
   const orgId = organization(actor)!;
   const input = createCustomerSupportCaseSchema.parse(rawInput ?? {});
   guard(photos.length <= 4, "VALIDATION_FAILED", "Attach up to 4 evidence photos per message.", 422);
@@ -419,7 +416,6 @@ export async function customerConfirmOrReopenCase(
   ticketId: string,
   rawInput: unknown,
 ) {
-  await requireCustomerActive(db, actor);
   const orgId = organization(actor)!;
   const input = customerConfirmOrReopenSchema.parse(rawInput ?? {});
   const row = await one<{

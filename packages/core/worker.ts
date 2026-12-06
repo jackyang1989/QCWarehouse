@@ -21,6 +21,7 @@ import { executeSecondaryBillingRefund } from "./unified-receivables";
 import { executeBillingPaymentReminderOutbox } from "./payment-links";
 import { processDueScheduledCampaigns } from "./notifications-center";
 import { dispatchNextQueuedWhatsAppForWorker } from "./whatsapp-cloud";
+import { workNextPrivacyExportFromPool } from "./privacy-closure";
 import type { DB } from "../db";
 
 const businessEvents=["payment.checkout_expire",stripeSettlementJob,"account.registered","report.render","media.process","refund.approved","refund.succeeded","refund.failed","billing.statement_paid","billing.payment_reminder","billing.refund_execute","billing.dispute_opened","package.received","order.ready","order.identity_mismatch","order.cancelled","order.held","order.resumed","dispatch.quoted","storage.quoted","storage.clock_notice","quote.offered","shipment.handed_over","shipment.return_received","payment.confirmed","report.published","report.amended","report.business_published","report.supplemental_locale_published","report.correction_opened","report.revoked","report.correction_closed_limitation","ticket.reply","tracking.exception_opened","reference.sealed","golden.custody_activated","golden.custody_reminder","golden.custody_expired","golden.custody_frozen","golden.custody_retired","incident.resolved"];
@@ -233,7 +234,8 @@ export async function workOnce() {
     if(await transaction(consumeTrackingCallback)) return true;
     if(await workOneReportVariantRender()) return true;
     if(await workOneOcrExtraction()) return true;
-    return await workOneAiTranslation();
+    if(await workOneAiTranslation()) return true;
+    return await workNextPrivacyExportFromPool();
   } catch (error) {
     if(jobId) await pool.query(`update outbox_events set attempts=attempts+1,last_error=$2,
       next_attempt_at=now()+make_interval(secs=>least(900,10*(attempts+1))) where id=$1 and processed_at is null`,

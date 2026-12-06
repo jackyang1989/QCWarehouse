@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { DB } from "../db";
+import { invalidateTenantTranslationCacheInternal } from "./ai-translation-service";
 import { requireStaffMfa } from "./auth";
 import { EVIDENCE_PURPOSES, EVIDENCE_SOURCE_TYPES, TIME_SOURCES } from "./capture-evidence";
 import { audit, guard, one, role, uuid, type Actor } from "./common";
@@ -2089,10 +2090,22 @@ export async function resolveMediaReconciliationAnomaly(
   return { anomaly: updated };
 }
 
+export type RevocationTombstoneEntityType =
+  | "device_revocation"
+  | "staff_session_revocation"
+  | "report_share_revocation"
+  | "media_controlled_delete"
+  | "customer_account_closure"
+  | "customer_session_revocation"
+  | "payment_link_revocation"
+  | "whatsapp_consent_revocation"
+  | "ai_cache_purge"
+  | "privacy_deidentification";
+
 export async function recordRevocationTombstone(
   db: DB,
   params: {
-    entityType: "device_revocation" | "staff_session_revocation" | "report_share_revocation" | "media_controlled_delete";
+    entityType: RevocationTombstoneEntityType;
     entityId: string;
     minAuthGeneration?: number | null;
     revokedBy: string | null;
@@ -2146,6 +2159,12 @@ export async function replayRevocationTombstones(db: DB, actor: Actor, sessionHa
   let sessionsRevoked = 0;
   let sharesRevoked = 0;
   let mediaDeletedEnforced = 0;
+  let customerClosuresEnforced = 0;
+  let customerSessionsRevoked = 0;
+  let paymentLinksRevoked = 0;
+  let whatsappRevoked = 0;
+  let aiCachesPurged = 0;
+  let privacyDeidentificationsEnforced = 0;
 
   for (const t of rows) {
     if (t.entity_type === "device_revocation") {
@@ -2175,11 +2194,19 @@ export async function replayRevocationTombstones(db: DB, actor: Actor, sessionHa
       );
       sessionsRevoked += res.rowCount ?? 0;
     } else if (t.entity_type === "report_share_revocation") {
-      const res = await db.query(
+      const rsRes = await db.query(
         "update report_shares set revoked_at = coalesce(revoked_at, now()) where id = $1 and revoked_at is null",
         [t.entity_id],
       );
-      sharesRevoked += res.rowCount ?? 0;
+      const brsRes = await db.query(
+        `update business_report_shares
+         set revoked_at = coalesce(revoked_at, now()),
+             revoked_by = coalesce(revoked_by, $2),
+             revoke_reason = coalesce(revoke_reason, $3)
+         where id = $1 and revoked_at is null`,
+        [t.entity_id, actor.id, t.reason.slice(0, 300)],
+      );
+      sharesRevoked += (rsRes.rowCount ?? 0) + (brsRes.rowCount ?? 0);
     } else if (t.entity_type === "media_controlled_delete") {
       const ev = (
         await db.query<{ id: string; original_object_id: string }>(
@@ -2207,6 +2234,97 @@ export async function replayRevocationTombstones(db: DB, actor: Actor, sessionHa
         );
         mediaDeletedEnforced += 1;
       }
+    } else if (t.entity_type === "customer_account_closure") {
+      const uRes = await db.query(
+        `update users
+         set status = 'closed',
+             auth_version = greatest(auth_version, coalesce($2, auth_version + 1)),
+             updated_at = now()
+         where id = $1 and (status <> 'closed' or ($2::int is not null and auth_version < $2))`,
+        [t.entity_id, t.min_auth_generation],
+      );
+      const sRes = await db.query(
+        "update sessions set revoked_at = coalesce(revoked_at, now()) where user_id = $1 and revoked_at is null",
+        [t.entity_id],
+      );
+      await db.query("update auth_identities set status = 'revoked', email_id = null where user_id = $1 and status <> 'revoked'", [t.entity_id]);
+      await db.query("update user_emails set is_primary = false, login_enabled = false where user_id = $1 and (is_primary or login_enabled)", [t.entity_id]);
+      await db.query(
+        `update privacy_export_bundles
+         set status = 'revoked', revoked_at = coalesce(revoked_at, now()), revoked_by = coalesce(revoked_by, $2), updated_at = now()
+         where user_id = $1 and status in ('queued', 'generating', 'ready')`,
+        [t.entity_id, actor.id],
+      );
+      customerClosuresEnforced += uRes.rowCount ?? 0;
+      customerSessionsRevoked += sRes.rowCount ?? 0;
+    } else if (t.entity_type === "customer_session_revocation") {
+      await db.query(
+        `update users set auth_version = greatest(auth_version, coalesce($2, auth_version + 1)), updated_at = now() where id = $1`,
+        [t.entity_id, t.min_auth_generation],
+      );
+      const sRes = await db.query(
+        "update sessions set revoked_at = coalesce(revoked_at, now()) where user_id = $1 and revoked_at is null",
+        [t.entity_id],
+      );
+      await db.query(
+        "update verification_challenges set consumed_at = coalesce(consumed_at, now()) where initiator_user_id = $1 and consumed_at is null",
+        [t.entity_id],
+      );
+      customerSessionsRevoked += sRes.rowCount ?? 0;
+    } else if (t.entity_type === "payment_link_revocation") {
+      const plRes = await db.query(
+        `update billing_payment_links
+         set state = 'revoked',
+             revoked_at = coalesce(revoked_at, now()),
+             revoked_by = coalesce(revoked_by, $2),
+             revoke_reason = coalesce(revoke_reason, $3),
+             updated_at = now()
+         where id = $1 and state = 'active'`,
+        [t.entity_id, actor.id, t.reason],
+      );
+      paymentLinksRevoked += plRes.rowCount ?? 0;
+    } else if (t.entity_type === "whatsapp_consent_revocation") {
+      const waRes = await db.query(
+        `update customer_whatsapp_contacts
+         set verification_status = 'revoked',
+             consent_status = 'withdrawn',
+             consent_withdrawn_at = coalesce(consent_withdrawn_at, now()),
+             updated_at = now()
+         where user_id = $1 and (verification_status <> 'revoked' or consent_status <> 'withdrawn')`,
+        [t.entity_id],
+      );
+      await db.query(
+        `update notification_channel_deliveries
+         set state = 'suppressed', error_code = 'TOMBSTONE_WA_REVOKED', updated_at = now()
+         where recipient_user_id = $1 and channel = 'whatsapp' and state in ('queued', 'deferred')`,
+        [t.entity_id],
+      );
+      whatsappRevoked += waRes.rowCount ?? 0;
+    } else if (t.entity_type === "ai_cache_purge") {
+      const scopeKey = `org:${t.entity_id}`;
+      await db.query(
+        `update ai_translation_jobs
+         set status = 'cancelled', last_error_code = 'TOMBSTONE_PURGE', last_error_summary = $2, updated_at = now()
+         where tenant_scope_key = $1 and status in ('queued', 'retry_wait', 'running')`,
+        [scopeKey, t.reason.slice(0, 200)],
+      );
+      const res = await invalidateTenantTranslationCacheInternal(db, scopeKey);
+      aiCachesPurged += res.invalidated_count;
+    } else if (t.entity_type === "privacy_deidentification") {
+      await db.query("update users set display_name = null, updated_at = now() where id = $1 and display_name is not null", [t.entity_id]);
+      await db.query(
+        `update customer_address_book
+         set recipient_name = 'REDACTED', contact_phone_raw = 'REDACTED', contact_phone_normalized = null,
+             detail_address = 'REDACTED', raw_input_text = null, status = 'archived',
+             archived_at = coalesce(archived_at, now()), updated_by = $2, updated_at = now()
+         where org_id in (select org_id from memberships where user_id = $1) and status <> 'archived'`,
+        [t.entity_id, actor.id],
+      );
+      await db.query(
+        "update customer_receiving_code_history set status = 'revoked', retired_at = coalesce(retired_at, now()) where user_id = $1 and status = 'active'",
+        [t.entity_id],
+      );
+      privacyDeidentificationsEnforced += 1;
     }
     await db.query("update recovery_revocation_tombstones set last_replayed_at = now() where id = $1", [t.id]);
   }
@@ -2217,6 +2335,12 @@ export async function replayRevocationTombstones(db: DB, actor: Actor, sessionHa
     sessions_revoked: sessionsRevoked,
     shares_revoked: sharesRevoked,
     media_deleted_enforced: mediaDeletedEnforced,
+    customer_closures_enforced: customerClosuresEnforced,
+    customer_sessions_revoked: customerSessionsRevoked,
+    payment_links_revoked: paymentLinksRevoked,
+    whatsapp_revoked: whatsappRevoked,
+    ai_caches_purged: aiCachesPurged,
+    privacy_deidentifications_enforced: privacyDeidentificationsEnforced,
   };
   await audit(db, actor, "recovery_revocation_tombstones_replayed", "recovery_revocation_tombstones", actor.id, summary);
   return summary;

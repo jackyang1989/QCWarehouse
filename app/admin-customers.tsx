@@ -47,6 +47,12 @@ export function AdminCustomersDirectory() {
   const params = new URLSearchParams({ status: statusFilter, page: String(page), limit: "30" });
   if (q) params.set("q", q);
   const { data, error, reload } = useLoad(`/staff/admin/customers?${params.toString()}`);
+  const privReqList = useLoad("/staff/privacy/requests");
+  const [selectedPrivId, setSelectedPrivId] = useState<string | null>(null);
+  const privDetail = useLoad(selectedPrivId ? `/staff/privacy/requests/${selectedPrivId}` : null);
+  const [privNotice, setPrivNotice] = useState("");
+  const [markIdentityVerified, setMarkIdentityVerified] = useState(false);
+  const [allowPartialRetention, setAllowPartialRetention] = useState(false);
   const rows: Row[] = data?.rows ?? [];
 
   return (
@@ -145,6 +151,87 @@ export function AdminCustomersDirectory() {
             )}
           </>
         )}
+      </Panel>
+
+      <Panel
+        title="隐私合规请求、留存例外与关户执行队列 (Privacy Requests)"
+        subtitle={`共 ${privReqList.data?.rows?.length ?? 0} 条正式隐私合规记录`}
+      >
+        {privNotice && <StatusBanner tone="success" title="隐私请求操作已更新">{privNotice}</StatusBanner>}
+        <Table
+          headers={["请求编号", "收件码", "类型", "状态", "身份核验", "复核 / 审批", "操作"]}
+          rows={(privReqList.data?.rows ?? []).map((pr: Row) => [
+            <span key="no" className="code">{pr.public_no}</span>,
+            <span key="rc" className="code">{pr.receiving_code ?? "—"}</span>,
+            pr.request_kind,
+            <Tag key="st" tone={pr.status === "completed" ? "green" : pr.status === "failed_retryable" ? "red" : "yellow"}>{pr.status}</Tag>,
+            pr.identity_verified_at ? "已核验" : "待核验",
+            `${pr.reviewed_by ? "已核查" : "待核查"} / ${pr.approved_by ? "已批" : "待批"}`,
+            <button key="btn" type="button" className="button sm" onClick={() => {
+              setSelectedPrivId(String(pr.id));
+              setMarkIdentityVerified(false);
+              setAllowPartialRetention(false);
+            }}>查看 / 审查</button>,
+          ])}
+          empty="暂无正式隐私请求。"
+        />
+        {privDetail.data?.request && (() => {
+          const privReq = privDetail.data.request;
+          const liveObs = privDetail.data.live_obligations;
+          return (
+            <div style={{ marginTop: 14 }}>
+              <hr className="divider" />
+              <p className="small">
+                <strong>当前查看：</strong> <span className="code">{privReq.public_no}</span> · 状态 <strong>{privReq.status}</strong> · 实时阻断义务 {liveObs?.blocking_obligations?.length ?? 0} 类
+              </p>
+              <div className="actions" style={{ marginBottom: 8 }}>
+                {!privReq.identity_verified_at && (
+                  <label className="small">
+                    <input
+                      type="checkbox"
+                      checked={markIdentityVerified}
+                      onChange={e => setMarkIdentityVerified(e.target.checked)}
+                    />{" "}
+                    确认已完成线下身份核验
+                  </label>
+                )}
+                {(liveObs?.blocking_obligations?.length ?? 0) > 0 && privReq.request_kind === "erasure_closure" && (
+                  <label className="small">
+                    <input
+                      type="checkbox"
+                      checked={allowPartialRetention}
+                      onChange={e => setAllowPartialRetention(e.target.checked)}
+                    />{" "}
+                    存在未结义务时仍推进部分留存复核
+                  </label>
+                )}
+              </div>
+              <div className="actions">
+                <Action sm run={async () => {
+                  await request(`/staff/privacy/requests/${privReq.id}/review`, "POST", {
+                    mark_identity_verified: markIdentityVerified,
+                    allow_partial_retention_review: allowPartialRetention,
+                  });
+                  setPrivNotice("已完成实时义务核查与影响预览。");
+                  privReqList.reload();
+                  privDetail.reload();
+                }}>初步核查</Action>
+                <Action sm run={async () => {
+                  await request(`/staff/privacy/requests/${privReq.id}/approve`, "POST", { note: "Independent privacy SoD approval" });
+                  setPrivNotice("已签署独立 MFA 审批。");
+                  privReqList.reload();
+                  privDetail.reload();
+                }}>独立审批 (MFA)</Action>
+                <Action sm primary run={async () => {
+                  await request(`/staff/privacy/requests/${privReq.id}/execute`, "POST", { close_account_if_eligible: true });
+                  setPrivNotice("已执行分项清理、墓碑写入与留存记录核验。");
+                  privReqList.reload();
+                  privDetail.reload();
+                }}>执行受控清理 (MFA)</Action>
+              </div>
+            </div>
+          );
+        })()}
       </Panel>
     </>
   );
@@ -256,6 +343,22 @@ export function AdminCustomerDetail({ id, actor }: { id: string; actor: Row }) {
                     ]}
                   />
                   <Field name="reason" label="变更依据与审批原因（审计必填）" />
+                </Form>
+                <hr className="divider" />
+                <Form
+                  inline
+                  key={`rec-rotate-${p.id}-${p.receiving_code}`}
+                  label="受控更换专属收件码 (MFA)"
+                  run={async f => {
+                    const res = await request(`/staff/admin/customers/${p.org_id}/receiving-code/rotate`, "POST", {
+                      reason: text(f, "rotate_reason"),
+                      in_transit_grace_days: 180,
+                    });
+                    setNotice(`收件码已从 ${res.previous_code?.receiving_code ?? p.receiving_code} 更换为 ${res.active_code?.receiving_code ?? "新码"}，旧码已保留 180 天在途识别并永不复用于他人。`);
+                    reload();
+                  }}
+                >
+                  <Field name="rotate_reason" label="更换原因（如疑泄露/改名）" required />
                 </Form>
               </>
             )}

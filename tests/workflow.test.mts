@@ -3886,8 +3886,17 @@ test("account security, identity linking, email change, dual-control recovery, r
   const obligationErr=await recoveredSession.fetch("/me/account/close",{},"POST",409);
   assert.equal(obligationErr.error.code,"ACCOUNT_HAS_ACTIVE_OBLIGATIONS");
 
-  // Cancel the draft order and close the account
+  // Cancel the draft order -> open cancellation refund review ticket from draft still blocks closure (409) until settled
   await recoveredSession.fetch(`/orders/${restrictedDraft.id}/cancel`,{revision:restrictedDraft.revision,reason:"Closing account"});
+  const refundBlockerErr=await recoveredSession.fetch("/me/account/close",{},"POST",409);
+  assert.equal(refundBlockerErr.error.code,"ACCOUNT_HAS_ACTIVE_OBLIGATIONS");
+  const refundTicket=(await pool.query<{id:string;revision:number}>(
+    `select id,revision from tickets where order_id=$1 and category='payment_refund' and state='open' limit 1`,
+    [draft.id],
+  )).rows[0]!;
+  await admin.fetch(`/staff/tickets/${refundTicket.id}/events`,{
+    kind:"resolve",revision:refundTicket.revision,body:"Cancellation refund review settled prior to account closure.",
+  });
   const closed=await recoveredSession.fetch("/me/account/close",{});
   assert.equal(closed.closed,true);
   await recoveredSession.fetch("/me",undefined,"GET",401);

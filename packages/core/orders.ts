@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { DB } from "../db";
 import { currentTerms, requireCustomerActive, requireTerms } from "./auth";
+import { assertOrgCommerceActive } from "./commerce-cart";
 import { audit, code, event, guard, isDemo, lock, one, orderCode, organization, revision, role, unresolvedQuotePayment, uuid, type Actor } from "./common";
 import { inboundParcelOrders, inboundShortageConfirmed, orderAttributedParcelItems, orderInboundRegistration, orderQuotes, orderShipments } from "./fulfillment-reads";
 import { scopeSupplementForOrder } from "./scope-payment";
@@ -167,6 +168,7 @@ export async function saveOrder(db:DB,actor:Actor,input:{lines:LineInput[];custo
     await db.query("delete from order_lines where order_id=$1",[id]);
     order=await one(db,"update orders set customer_notes=coalesce($2,customer_notes),revision=revision+1,updated_at=now() where id=$1 returning *",[id,input.customer_notes??null]);
   } else {
+    await assertOrgCommerceActive(db, org);
     let createdOrder = null;
     for (let attempt = 0; attempt < 10; attempt++) {
       const inserted = await db.query(
@@ -351,6 +353,7 @@ export async function submitOrder(db:DB,actor:Actor,id:string,input:{revision:nu
   const order=await ownOrder(db,actor,id,true);
   revision(order.revision,input.revision);
   guard(order.state==="draft" || order.state==="awaiting_payment","ORDER_NOT_EDITABLE","Order is already in fulfillment.");
+  if(order.state==="draft") await assertOrgCommerceActive(db,order.org_id);
   const q=await one(db,`select *,expires_at>now() valid from inspection_quotes where id=$1 and order_id=$2 for update`,[input.quote_id,id]);
   const terms=await currentTerms(db,orderTerms);
   requireTerms(terms,input.terms_version_ids,4);

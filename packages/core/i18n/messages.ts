@@ -552,6 +552,15 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.ASSIGNEE_INVALID", "Assignee must be an active support or admin staff member.", "指派负责人须为在职且具备对应处理权限的客服或管理员账号。"),
   entry("error.CASE_CONTACT_REQUIRED", "A verified customer account is required before sending a public portal reply.", "仅已归属确认客户的工单支持公开回复，未验证访客请先外部跟进并登记内部记录。"),
   entry("error.SUPPORT_OUTBOUND_RETEST_UNAVAILABLE", "Items have already left warehouse custody; physical re-inspection cannot be scheduled.", "关联实物均已出库交接，无法发起仓库实物复测，请按出库受限规则出具说明。"),
+  entry("error.PRIVACY_REQUEST_TERMINAL", "This privacy request is already finalized or processing and cannot be modified or withdrawn.", "该隐私请求已进入处理中或终态，无法再修改或撤回。"),
+  entry("error.PRIVACY_REVIEW_REQUIRED", "This privacy request must undergo initial staff review before independent approval.", "该隐私请求须先完成初步核查，方可提交独立审批。"),
+  entry("error.PRIVACY_IDENTITY_UNVERIFIED", "Customer identity verification is required before approving this privacy request.", "审批该隐私请求前必须先完成客户身份核验。"),
+  entry("error.PRIVACY_NOT_APPROVED", "Independent SoD approval is required before executing privacy erasure or de-identification.", "执行隐私清理或去标识前必须取得独立双人审批。"),
+  entry("error.PRIVACY_EXPORT_REVOKED", "This personal data export archive has been revoked.", "该个人数据导出压缩档案已被撤销，无法继续下载。"),
+  entry("error.PRIVACY_EXPORT_EXPIRED", "This personal data export archive link has expired. Request a fresh export if needed.", "该个人数据导出档案链接已过期，如需查看请重新发起导出。"),
+  entry("error.PRIVACY_EXPORT_NOT_READY", "Your personal data export archive is still being prepared.", "个人数据导出档案仍在生成中，请稍候。"),
+  entry("error.ACCOUNT_CLOSED", "This customer account is already closed.", "该客户账号已处于关闭状态。"),
+  entry("error.RECEIVING_CODE_EXHAUSTED", "Unable to allocate a fresh unique receiving code. Please retry.", "暂时无法分配新的唯一专属收件码，请稍后重试。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(
