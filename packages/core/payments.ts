@@ -788,6 +788,21 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
     "checkout.session.async_payment_failed","checkout.session.expired"].includes(e.type)) {
     const s=e.data.object as Stripe.Checkout.Session;
     const pid=s.metadata?.payment_id;
+    if(!pid && s.metadata?.billing_intent_id) {
+      const {reconcileStripeSecondaryBillingWebhook}=await import("./unified-receivables");
+      try {
+        await reconcileStripeSecondaryBillingWebhook(db,e,ctx?.merchantInstanceId??null);
+      } catch(err) {
+        if(err instanceof Error && err.message==="MERCHANT_INSTANCE_MISMATCH_WEBHOOK") {
+          await audit(db,null,"webhook_merchant_mismatch","payments",s.metadata.billing_intent_id,{
+            event_id:e.id,received_merchant_id:ctx?.merchantInstanceId??s.metadata?.merchant_instance_id??null,
+          });
+          await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
+          return rejectedMerchantMismatch();
+        }
+        throw err;
+      }
+    }
     if(pid && /^[0-9a-f-]{36}$/i.test(pid)) {
       const p=await one(db,`select p.*,c.org_id,c.inspection_quote_id from payments p join charge_items c on c.id=p.charge_item_id where p.id=$1`,[pid]);
       if((ctx?.merchantInstanceId && p.merchant_instance_id && p.merchant_instance_id!==ctx.merchantInstanceId) ||
@@ -832,6 +847,21 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
        where p.provider='stripe' and p.provider_data->>'payment_intent'=$1`,
       [typeof dispute.payment_intent==="string"?dispute.payment_intent:dispute.payment_intent?.id]
     )).rows[0];
+    if(!p) {
+      const {reconcileStripeSecondaryBillingWebhook}=await import("./unified-receivables");
+      try {
+        await reconcileStripeSecondaryBillingWebhook(db,e,ctx?.merchantInstanceId??null);
+      } catch(err) {
+        if(err instanceof Problem && err.code==="MERCHANT_INSTANCE_MISMATCH") {
+          await audit(db,null,"webhook_merchant_mismatch","payments",dispute.id,{
+            event_id:e.id,dispute_id:dispute.id,received_merchant_id:ctx?.merchantInstanceId??null,
+          });
+          await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
+          return rejectedMerchantMismatch();
+        }
+        throw err;
+      }
+    }
     if(p) {
       if(ctx?.merchantInstanceId && p.merchant_instance_id && p.merchant_instance_id!==ctx.merchantInstanceId) {
         await audit(db,null,"webhook_merchant_mismatch","payments",p.id,{
@@ -904,6 +934,19 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
       });
       await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
       return rejectedMerchantMismatch();
+    }
+    const {reconcileStripeSecondaryBillingWebhook}=await import("./unified-receivables");
+    try {
+      await reconcileStripeSecondaryBillingWebhook(db,e,ctx?.merchantInstanceId??null);
+    } catch(err) {
+      if(err instanceof Error && err.message==="MERCHANT_INSTANCE_MISMATCH_WEBHOOK") {
+        await audit(db,null,"webhook_merchant_mismatch","payments",(e.data.object as {id?:string}).id??null,{
+          event_id:e.id,received_merchant_id:ctx?.merchantInstanceId??null,
+        });
+        await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
+        return rejectedMerchantMismatch();
+      }
+      throw err;
     }
   }
   await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);

@@ -16,9 +16,10 @@ import { eligibleManualQuoteOrderSql } from "./orders";
 import { pendingDispatchQuote, pendingStorageQuote } from "./dispatch";
 import { importStripeSettlement, scheduleStripeSettlements, stripeSettlementJob } from "./stripe-settlements";
 import { runStorageAccrualAndReminderCycle } from "./ordinary-storage";
+import { executeSecondaryBillingRefund } from "./unified-receivables";
 import type { DB } from "../db";
 
-const businessEvents=["payment.checkout_expire",stripeSettlementJob,"account.registered","report.render","media.process","refund.approved","refund.succeeded","refund.failed","package.received","order.ready","order.identity_mismatch","order.cancelled","order.held","order.resumed","dispatch.quoted","storage.quoted","storage.clock_notice","quote.offered","shipment.handed_over","shipment.return_received","payment.confirmed","report.published","report.amended","report.business_published","report.supplemental_locale_published","ticket.reply","tracking.exception_opened","reference.sealed","incident.resolved"];
+const businessEvents=["payment.checkout_expire",stripeSettlementJob,"account.registered","report.render","media.process","refund.approved","refund.succeeded","refund.failed","billing.statement_paid","billing.refund_execute","billing.dispute_opened","package.received","order.ready","order.identity_mismatch","order.cancelled","order.held","order.resumed","dispatch.quoted","storage.quoted","storage.clock_notice","quote.offered","shipment.handed_over","shipment.return_received","payment.confirmed","report.published","report.amended","report.business_published","report.supplemental_locale_published","ticket.reply","tracking.exception_opened","reference.sealed","incident.resolved"];
 const managedOutboxEvents=[...businessEvents,"ocr.extract"];
 const maxJobAttempts=10;
 
@@ -40,6 +41,12 @@ function eventDedupeKey(j:{id:string;type:string;payload:Record<string,unknown>}
     case "refund.succeeded":
     case "refund.failed":
       return j.payload?.refund_id?`${j.type}:${j.payload.refund_id}`:`outbox:${j.id}`;
+    case "billing.statement_paid":
+      return j.payload?.payment_intent_id?`billing.statement_paid:${j.payload.payment_intent_id}`:`outbox:${j.id}`;
+    case "billing.refund_execute":
+      return j.payload?.billing_refund_id?`billing.refund_execute:${j.payload.billing_refund_id}`:`outbox:${j.id}`;
+    case "billing.dispute_opened":
+      return j.payload?.provider_dispute_id?`billing.dispute_opened:${j.payload.provider_dispute_id}`:`outbox:${j.id}`;
     case "quote.offered":
     case "dispatch.quoted":
     case "storage.quoted":
@@ -99,6 +106,7 @@ export async function workOnce() {
       if(j.type==="report.render") await publishReport(db,j.payload.version_id);
       else if(j.type==="media.process") await processMediaJob(db,j.payload.job_id);
       else if(j.type==="refund.approved") await executeRefund(db,j.payload.refund_id);
+      else if(j.type==="billing.refund_execute") await executeSecondaryBillingRefund(db,j.payload.billing_refund_id);
       else if(j.type==="payment.checkout_expire") await expireCheckout(db,j.payload.payment_id);
       else if(j.type===stripeSettlementJob) {
         const retryAt=await importStripeSettlement(db,j.payload.payment_id,j.created_at);

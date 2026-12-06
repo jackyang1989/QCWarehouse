@@ -463,6 +463,16 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.STORAGE_CLOCK_ALREADY_ACTIVE", "An active ordinary storage clock already exists for this warehouse item.", "该库内实物已存在运行中的普通仓储计时器，禁止重复开账计时。"),
   entry("error.STORAGE_VOLUME_MEASUREMENT_REQUIRED", "Measured storage volume in cubic meters (> 0) is required before enabling per-volume billing.", "切换按实际占用体积计费前，必须录入大于 0 的实测体积（m³），禁止盲目估算。"),
   entry("error.STORAGE_WAIVER_EXCEEDS_OUTSTANDING", "Requested waiver or reversal amount exceeds remaining outstanding storage charges.", "减免或冲销金额不得超过当前尚未结清的累计超期仓储费用余额。"),
+  // Wave 58 Unified Receivables, Secondary Billing Engine & Original-Merchant Reconciliation Error Codes
+  entry("error.REWORK_CHARGE_FORBIDDEN", "Platform rework or defect remediation obligations cannot bill the customer.", "平台责任返工、重拍或纠错义务严禁向客户收取正数费用。"),
+  entry("error.OBLIGATION_ALREADY_BILLED", "This receivable obligation is already attached to an active billing statement.", "该独立应收义务已纳入生效中的账单，请勿重复并单收费。"),
+  entry("error.STATEMENT_NOT_PAYABLE", "This billing statement state does not allow checkout or payment confirmation.", "当前账单状态不允许发起结算、支付或核准操作。"),
+  entry("error.STATEMENT_EXPIRED", "This billing statement has expired; request a fresh billing statement before paying.", "该二次账单报价已超过有效期，请先重新生成有效账单后再付款。"),
+  entry("error.ORIGINAL_MERCHANT_REQUIRED", "Refunds must route strictly through the exact original payment merchant account instance.", "退款必须严格原路退回原收款商户账户实例，严禁跨主体或跨商户账号窜退。"),
+  entry("error.REFUND_EXCEEDS_PAID", "Requested refund exceeds the remaining paid refundable balance.", "申请退款金额超出该笔实收款项及对应明细的剩余可退余额。"),
+  entry("error.PAYMENT_NOT_SERVER_CONFIRMED", "Only server-verified provider webhooks or dual-control finance verification can settle obligations.", "仅限服务端渠道回调或财务双人核销可确认到账解锁，前端回跳不可冒充已付款。"),
+  entry("error.CONCURRENT_DOUBLE_PAYMENT_DETECTED", "A competing payment attempt is already processing or settled for this statement.", "检测到同一账单存在并发处理中或已到账的支付尝试，系统已阻断双付并转入财务对账。"),
+  entry("error.UNSETTLED_RECEIVABLE_BLOCKS_DISPATCH", "Unpaid required receivable obligations block outbound dispatch without payment or formal authorization.", "存在尚未结清且未获正式免费/豁免授权的必需应收义务，严禁放行出库交接。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

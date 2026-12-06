@@ -21,6 +21,7 @@ import {
   type Row,
 } from "./ui";
 import type { Actor } from "../packages/core/common";
+import { AdminUnifiedReceivablesPanel } from "./admin-receivables-billing";
 import {
   AdminTabs,
   AUDIT_ACTION_ZH,
@@ -587,6 +588,7 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
           />
         </Panel>
       )}
+      <AdminUnifiedReceivablesPanel />
     </>
   );
 }
@@ -985,6 +987,7 @@ export function AdminRefundsWorkbench() {
           />
         )}
       </Panel>
+      <AdminUnifiedReceivablesPanel />
     </>
   );
 }

@@ -344,6 +344,38 @@ import {
   transitionStorageClockState,
   waiveStorageFeeSchema,
 } from "./ordinary-storage";
+import {
+  approveOrRejectSecondaryBillingRefund,
+  cancelOrExpireSecondaryStatement,
+  costLedgerEntrySchema,
+  createReceivableObligation,
+  createSecondaryBillingStatement,
+  decideBillingRefundSchema,
+  demoConfirmSecondaryStatementPayment,
+  getCustomerUnifiedBillingOverview,
+  getSecondaryStatementReceiptForCustomer,
+  getUnifiedFinanceReconciliation,
+  grantReceivableFreeAuthorization,
+  importCarrierCostBatch,
+  initiateSecondaryStatementCheckout,
+  listStaffObligationsAndStatements,
+  listStaffSecondaryRefundsAndDisputes,
+  manualAdjustmentSchema,
+  materializeStorageObligationsForClock,
+  openDisputeSchema,
+  openOrUpdateSecondaryBillingDispute,
+  recordCarrierOrPackingCostEntry,
+  recordFinanceManualAdjustment,
+  recordPaypalReceiptSchema,
+  recordSecondaryPaypalManualReceipt,
+  requestBillingRefundSchema,
+  requestSecondaryBillingRefund,
+  resolveDisputeSchema,
+  resolveSecondaryBillingDispute,
+  statementCheckoutSchema,
+  verifyPaypalReceiptSchema,
+  verifySecondaryPaypalManualPayment,
+} from "./unified-receivables";
 
 type ContractOperation={
   operationId:string; "x-roles":string[];
@@ -4866,6 +4898,87 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
         });
       },
     );
+  }
+
+  // ---------- TASK-229 (Wave 58): Unified Receivables, Secondary Billing & Original-Merchant Reconciliation ----------
+  if(path==="/me/billing/unified" && method==="GET") {
+    return json(await transaction(db=>getCustomerUnifiedBillingOverview(db,actorRequired(actor))));
+  }
+  if(path==="/me/billing/statements" && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createSecondaryBillingStatement(db,a,b),201);
+  }
+  const billStmtCheckoutRoute=path.match(/^\/me\/billing\/statements\/([a-f0-9-]{36})\/checkout$/i);
+  if(billStmtCheckoutRoute && method==="POST") {
+    return extraWrite(req,path,actor,statementCheckoutSchema,(db,a,b)=>initiateSecondaryStatementCheckout(db,a,idSchema.parse(billStmtCheckoutRoute[1]),b,idSchema.parse(req.headers.get("idempotency-key"))));
+  }
+  const billIntentDemoPayRoute=path.match(/^\/me\/billing\/intents\/([a-f0-9-]{36})\/demo-pay$/i);
+  if(billIntentDemoPayRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.object({}).default({}),(db,a)=>demoConfirmSecondaryStatementPayment(db,a,idSchema.parse(billIntentDemoPayRoute[1])));
+  }
+  const billStmtReceiptRoute=path.match(/^\/me\/billing\/statements\/([a-f0-9-]{36})\/receipt$/i);
+  if(billStmtReceiptRoute && method==="GET") {
+    return json(await transaction(db=>getSecondaryStatementReceiptForCustomer(db,actorRequired(actor),idSchema.parse(billStmtReceiptRoute[1]))));
+  }
+  if(path==="/staff/billing/obligations" && method==="GET") {
+    const orgId=url.searchParams.get("org_id");
+    return json(await transaction(db=>listStaffObligationsAndStatements(db,actorRequired(actor),orgId?idSchema.parse(orgId):null)));
+  }
+  if(path==="/staff/billing/obligations" && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createReceivableObligation(db,a,b),201);
+  }
+  const matClockRoute=path.match(/^\/staff\/billing\/clocks\/([a-f0-9-]{36})\/materialize-storage$/i);
+  if(matClockRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.object({}).default({}),(db,a)=>materializeStorageObligationsForClock(db,a,idSchema.parse(matClockRoute[1])),201);
+  }
+  const obFreeAuthRoute=path.match(/^\/staff\/billing\/obligations\/([a-f0-9-]{36})\/free-authorization$/i);
+  if(obFreeAuthRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>grantReceivableFreeAuthorization(db,a,idSchema.parse(obFreeAuthRoute[1]),b,hash(getCookie(req,"session")??"")));
+  }
+  if(path==="/staff/billing/statements" && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createSecondaryBillingStatement(db,a,b),201);
+  }
+  const staffStmtCancelRoute=path.match(/^\/staff\/billing\/statements\/([a-f0-9-]{36})\/cancel$/i);
+  if(staffStmtCancelRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.object({reason:z.string().trim().min(2).max(400),state:z.enum(["cancelled","expired"]).default("cancelled")}),(db,a,b)=>cancelOrExpireSecondaryStatement(db,a,idSchema.parse(staffStmtCancelRoute[1]),b.reason,b.state));
+  }
+  const billIntentPaypalRecRoute=path.match(/^\/staff\/billing\/intents\/([a-f0-9-]{36})\/paypal-record$/i);
+  if(billIntentPaypalRecRoute && method==="POST") {
+    return extraWrite(req,path,actor,recordPaypalReceiptSchema,(db,a,b)=>recordSecondaryPaypalManualReceipt(db,a,idSchema.parse(billIntentPaypalRecRoute[1]),b));
+  }
+  const billIntentPaypalVerRoute=path.match(/^\/staff\/billing\/intents\/([a-f0-9-]{36})\/paypal-verify$/i);
+  if(billIntentPaypalVerRoute && method==="POST") {
+    return extraWrite(req,path,actor,verifyPaypalReceiptSchema,(db,a,b)=>verifySecondaryPaypalManualPayment(db,a,idSchema.parse(billIntentPaypalVerRoute[1]),b,hash(getCookie(req,"session")??"")));
+  }
+  if(path==="/staff/billing/refunds" && method==="GET") {
+    return json(await transaction(db=>listStaffSecondaryRefundsAndDisputes(db,actorRequired(actor))));
+  }
+  const billIntentRefundReqRoute=path.match(/^\/staff\/billing\/intents\/([a-f0-9-]{36})\/refunds$/i);
+  if(billIntentRefundReqRoute && method==="POST") {
+    return extraWrite(req,path,actor,requestBillingRefundSchema,(db,a,b)=>requestSecondaryBillingRefund(db,a,idSchema.parse(billIntentRefundReqRoute[1]),b),201);
+  }
+  const billRefundDecisionRoute=path.match(/^\/staff\/billing\/refunds\/([a-f0-9-]{36})\/decision$/i);
+  if(billRefundDecisionRoute && method==="POST") {
+    return extraWrite(req,path,actor,decideBillingRefundSchema,(db,a,b)=>approveOrRejectSecondaryBillingRefund(db,a,idSchema.parse(billRefundDecisionRoute[1]),b,hash(getCookie(req,"session")??"")));
+  }
+  const billIntentDisputeRoute=path.match(/^\/staff\/billing\/intents\/([a-f0-9-]{36})\/disputes$/i);
+  if(billIntentDisputeRoute && method==="POST") {
+    return extraWrite(req,path,actor,openDisputeSchema,(db,a,b)=>openOrUpdateSecondaryBillingDispute(db,a,idSchema.parse(billIntentDisputeRoute[1]),b),201);
+  }
+  const billDisputeResolveRoute=path.match(/^\/staff\/billing\/disputes\/([a-f0-9-]{36})\/resolve$/i);
+  if(billDisputeResolveRoute && method==="POST") {
+    return extraWrite(req,path,actor,resolveDisputeSchema,(db,a,b)=>resolveSecondaryBillingDispute(db,a,idSchema.parse(billDisputeResolveRoute[1]),b,hash(getCookie(req,"session")??"")));
+  }
+  if(path==="/staff/billing/reconciliation" && method==="GET") {
+    return json(await transaction(db=>getUnifiedFinanceReconciliation(db,actorRequired(actor))));
+  }
+  if(path==="/staff/billing/costs" && method==="POST") {
+    return extraWrite(req,path,actor,costLedgerEntrySchema,(db,a,b)=>recordCarrierOrPackingCostEntry(db,a,b),201);
+  }
+  if(path==="/staff/billing/costs/import" && method==="POST") {
+    return extraWrite(req,path,actor,z.object({rows:z.array(z.unknown()).min(1).max(200)}),(db,a,b)=>importCarrierCostBatch(db,a,b.rows),201);
+  }
+  if(path==="/staff/billing/adjustments" && method==="POST") {
+    return extraWrite(req,path,actor,manualAdjustmentSchema,(db,a,b)=>recordFinanceManualAdjustment(db,a,b,hash(getCookie(req,"session")??"")),201);
   }
 
   return null;

@@ -295,6 +295,9 @@ export const ACTION_CATALOG = {
   },
   "storage.clock_manage": { domain: "warehouse", roles: ["super_admin", "warehouse_admin", "finance", "support"], requiresWarehouseScope: true },
   "storage.fee_waive": { domain: "finance", roles: ["super_admin", "finance"], requiresMfa: true },
+  "billing.obligations_manage": { domain: "finance", roles: ["super_admin", "finance", "support", "warehouse_admin"] },
+  "billing.waiver_approve": { domain: "finance", roles: ["super_admin", "finance"], requiresMfa: true },
+  "billing.reconcile_adjust": { domain: "finance", roles: ["super_admin", "finance"], requiresMfa: true },
 } as const satisfies Record<string, ActionPolicy>;
 
 export type AuthzAction = keyof typeof ACTION_CATALOG;

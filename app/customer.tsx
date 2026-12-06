@@ -11,6 +11,7 @@ import { CategoryTiles, matchShowcaseCategoryOffer, SHOWCASE_CATEGORIES } from "
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CustomerMultiChannelPaymentPanel, paypalInvoiceStatus } from "./customer-payments";
+import { CustomerUnifiedBillingObligationsPanel } from "./customer-billing-obligations";
 import { CustomerOrderInstructionsPanel } from "./customer-instructions";
 import { CustomerSendItemsPanel } from "./customer-send-items";
 import { upload } from "./ui";
@@ -6752,7 +6753,9 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
         <span>Page {refundPage}</span>
         {data.has_more_refunds&&<Link className="button" href={billingPageHref("refund",refundPage+1)}>Next page</Link>}
       </nav>}
-    </Panel></div></>}
+    </Panel></div>
+    <CustomerUnifiedBillingObligationsPanel demo={demo} />
+    </>}
     {isHelp&&(()=>{
       const qOrder=search.get("order")?.trim()??"";
       const qCategory=search.get("category")?.trim()??"";
