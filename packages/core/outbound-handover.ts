@@ -12,6 +12,7 @@ import { validCarrier, waybill } from "./intake";
 import { correctStaffTracking } from "./logistics";
 import { resolveActivePublishedPolicySnapshot } from "./ordinary-storage";
 import { evaluateOutboundJobReleaseEligibility } from "./outbound-packing";
+import { recordPostClosureEventInternal } from "./post-closure-events";
 import { assertZonePurpose, requireSpace } from "./storage";
 
 export const MANUAL_DISPATCH_CAPABILITIES = {
@@ -2482,6 +2483,29 @@ export async function receiveRejectedShipmentReturn(
     responsibility: parsed.responsibility,
     reintake_clock_ids: reintakeClockIds,
   });
+
+  const linkedOrderIds = [...new Set(fresh.map((f) => f.order_id).filter((id): id is string => Boolean(id)))];
+  for (const ordId of linkedOrderIds) {
+    const ord = (
+      await db.query<{ id: string; state: string }>(
+        `SELECT id, state FROM orders WHERE id = $1`,
+        [ordId],
+      )
+    ).rows[0];
+    if (ord && ord.state === "closed") {
+      await recordPostClosureEventInternal(db, {
+        orderId: ord.id,
+        orgId: shMeta.org_id,
+        eventKind: "shipment_return_reintake",
+        affectedDimensions: ["physical_custody", "shipment", "after_sales"],
+        sourceEntityType: "outbound_shipment_return_receipt",
+        sourceEntityId: receipt.id,
+        reopenedScope: "disposition_only",
+        summary: `Rejected outbound shipment (${sh.tracking_norm ?? shipmentId}) returned to warehouse custody (${parsed.return_reason}).`,
+        actorId: actor.id,
+      });
+    }
+  }
   await event(db, "shipment.return_received", {
     shipment_id: shipmentId,
     receipt_id: receipt.id,

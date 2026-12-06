@@ -518,6 +518,20 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.PICKUP_AUTHORIZATION_REQUIRED", "Authorized pickup handover requires valid pickup authorization code and pickup person identity.", "自提或上门取件交接须提供有效取件授权码、取件人核验信息及交接留证。"),
   entry("error.EXTERNAL_BOOKING_CANNOT_CANCEL_AFTER_HANDOVER", "External booking cannot be cancelled after physical handover; process any carrier rejection via return-received intake.", "纸箱已完成物理交接出库，不可取消外部下单登记；如承运商退回请走拒收退件回库。"),
   entry("error.LOCATION_WAREHOUSE_MISMATCH", "Return putaway storage location must belong to the shipment's warehouse.", "退件回库目标库位必须属于原出库包裹所在的授权仓库，严禁跨仓误放。"),
+  entry("error.UNSETTLED_ORDER_OBLIGATIONS", "Unpaid receivables, charges, or unbilled overdue storage accruals block order closure.", "订单存在未结清应收、待付费用或未出账超期仓储费，暂不可完结关闭。"),
+  entry("error.PENDING_REFUND_BLOCKS_CLOSURE", "Pending or approved-not-yet-executed refunds block order closure.", "订单存在待审核或待执行退款，需完成退款闭环后方可关闭。"),
+  entry("error.ACTIVE_DISPUTE_BLOCKS_CLOSURE", "Unresolved payment disputes or chargebacks block order closure.", "订单存在未决支付争议或拒付核查，结案前禁止关闭订单。"),
+  entry("error.PAYMENT_IN_PROGRESS_BLOCKS_CLOSURE", "Payment checkout or settlement is currently processing; wait for provider confirmation before closing.", "订单关联支付正在渠道处理中，请等待支付确认后再校验结案。"),
+  entry("error.SHIPMENT_HANDOVER_INCOMPLETE", "Packing, quoting, waybill registration, or payment does not complete dispatch; cartons must be physically handed over.", "打包、报价、登单或付款均不代表发运完结，所有纸箱须完成实仓扫码交接后方可闭环。"),
+  entry("error.GOLDEN_BENCHMARK_TRANSFER_INCOMPLETE", "Pending Golden Sample benchmarks must be QA-approved and vault-sealed before transferring independent custody.", "待处理确认样须完成 QA 审批及封存落库以转移至独立基准生命周期后，订单方可完结。"),
+  entry("error.OPEN_POST_CLOSURE_EVENT", "Unresolved post-closure return, dispute, or after-sales events must be resolved before re-closing.", "订单存在未解决的结案后退件、争议、改稿或售后事件，需处理完结后方可重新关单。"),
+  entry("error.OPEN_AFTER_SALES_TICKET", "Open refund or after-sales tickets must be resolved before closing the order.", "订单存在尚未完结的退款或售后工单，请处理完毕后再关闭订单。"),
+  entry("error.INSPECTION_INCOMPLETE", "Inspection tasks must all reach QA_APPROVED or VOID before order closure.", "订单仍有未完成的检验或复核任务，须全部达到 QA 放行或作废后方可结案。"),
+  entry("error.OPEN_REPORT_CORRECTION", "Open post-publish report correction cases must be finalized before closing the order.", "订单存在未办结的发布后报告勘误或重检改稿单，须办结后再闭环。"),
+  entry("error.OPEN_SCOPE_REVISION", "An unresolved scope revision proposal awaits customer acceptance or decline-exit resolution.", "订单存在未决的检验范围调整或增补提案，须客户确认或走拒绝退出分支后方可结案。"),
+  entry("error.OPEN_INSTRUCTION_REQUEST", "Custom instruction assessment or supplement payment requests remain open.", "订单存在待评估、待确认或待付款的额外指令请求，请先完成处理。"),
+  entry("error.PHYSICAL_EXCEPTION_OPEN", "Unresolved disposal cases, warehouse incidents, holds, or exceptions block order closure.", "实物仍存在未结案的销毁、仓内异常事件、锁定或收验异常处理，暂不可结案。"),
+  entry("error.CONSUMABLE_OUT_OF_STOCK", "Packaging consumable stock is insufficient; restock or request a supervisor substitution before continuing.", "当前包材库存不足，请联系主管审批替代包材或补货后再执行操作。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

@@ -26,6 +26,7 @@ import {
   type ReceivableState,
 } from "./receivables-contract";
 import { canonicalJson } from "./report-facts";
+import { recordPostClosureEventInternal } from "./post-closure-events";
 
 export const createObligationSchema = z.object({
   org_id: z.string().uuid(),
@@ -2177,6 +2178,22 @@ export async function openOrUpdateSecondaryBillingDispute(
          ON CONFLICT (order_id, reason, object_key) WHERE resolved_at IS NULL DO NOTHING`,
         [uuid(), orderId, input.provider_dispute_id],
       );
+      const ordState = (
+        await db.query<{ state: string }>(`SELECT state FROM orders WHERE id = $1`, [orderId])
+      ).rows[0]?.state;
+      if (ordState === "closed") {
+        await recordPostClosureEventInternal(db, {
+          orderId,
+          orgId: intent.org_id,
+          eventKind: "payment_dispute",
+          affectedDimensions: ["financial", "after_sales"],
+          sourceEntityType: "billing_dispute",
+          sourceEntityId: String(disp.id),
+          reopenedScope: "financial_only",
+          summary: `Post-closure payment dispute '${input.provider_dispute_id}' (${input.state}) opened for settlement.`,
+          actorId: actor?.id ?? null,
+        });
+      }
     }
     await db.query(
       `INSERT INTO tickets (id, public_no, org_id, order_id, category, subject, details)

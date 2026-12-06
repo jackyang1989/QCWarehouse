@@ -5707,7 +5707,25 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
   });
   assert.equal(handedMain.state,"shipped");
 
-  // 7. TASK-105 (T53): Now that all items of oMain are outbound, closing the order succeeds
+  // 7. TASK-105 (T53) + Wave 67 Six-Dimension Gate:
+  // Incident service fee refund (approvedInc.service_refund_id) is still 'requested', so closure must block until settled.
+  const closePendingRefund=await admin.fetch(`/staff/orders/${oMain.id}/close`,{},"POST",409);
+  assert.equal(closePendingRefund.error.code,"PENDING_REFUND_BLOCKS_CLOSURE");
+  await admin.fetch(`/staff/refunds/${approvedInc.service_refund_id}/approve`,{revision:1},"POST",202);
+  process.env.QCW_DEMO="1";
+  try { for(let count=0;count<500&&await workOnce();count++){ /* execute incident service fee refund */ } }
+  finally { process.env.QCW_DEMO="0"; }
+
+  // Open after-sales re-inspection ticket (afterSales.ticket_id) also blocks closure until resolved.
+  const closeOpenTicket=await admin.fetch(`/staff/orders/${oMain.id}/close`,{},"POST",409);
+  assert.equal(closeOpenTicket.error.code,"OPEN_AFTER_SALES_TICKET");
+  await admin.fetch(`/staff/tickets/${afterSales.ticket_id}/events`,{
+    kind:"resolve",
+    revision:1,
+    body:"Re-verified sleeve measurement and closed after-sales ticket.",
+  });
+
+  // Now that all items of oMain are outbound, refunds settled, and after-sales tickets closed, closing the order succeeds
   const closedMain=await admin.fetch(`/staff/orders/${oMain.id}/close`,{});
   assert.equal(closedMain.state,"closed");
 });

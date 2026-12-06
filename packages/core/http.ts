@@ -138,6 +138,17 @@ import {
   registerManualCartonWaybillIsolated,
   suggestCarrierFromWaybill,
 } from "./outbound-handover";
+import {
+  closeOrderWithSixDimensionGate,
+  consumeOrSubstituteConsumable,
+  declineScopeRevisionWithExit,
+  getOrderClosurePolicy,
+  getOrderClosurePrecheck,
+  getWarehouseShiftHandoffSummary,
+  openOrderPostClosureEvent,
+  resolveOrderPostClosureEvent,
+  updateOrderClosurePolicy,
+} from "./order-closure";
 import { adminDesk, bills, customerActions, customerDesk, customerInventory, customerNotifications, customerParcelTab, dispatchQueueStates, items, listCustomerOrders, listCustomerParcels, markAllNotificationsRead, markNotificationRead, notificationCategory, orderLedger, orderLedgerCsv, readOrderByPublicNumber, readStaffObjectSummary, reconcileFinance, referenceSamples, searchStaffOrders, staffOrderDetail, staffOrderFilters, warehouseDesk, warehouseDispatchBatch, warehouseDispatchQueue, warehouseItem, warehousePackage } from "./reads";
 import { staffAccess } from "./staff-access";
 import { customerDestination, sampleCodePattern, withDestination } from "./portal-routes";
@@ -1926,7 +1937,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="POST" && staffCloseOrder) {
     return extraWrite(req,path,actor,z.object({
       revision:revSchema.optional(),
-    }),(db,a,b)=>closeCompletedOrder(db,a,idSchema.parse(staffCloseOrder[1]),b));
+      note:z.string().trim().max(600).optional(),
+    }),(db,a,b)=>closeOrderWithSixDimensionGate(db,a,idSchema.parse(staffCloseOrder[1]),b));
   }
   const staffResolveDispute=path.match(/^\/staff\/disputes\/([^/]+)\/resolve$/i);
   if(method==="POST" && staffResolveDispute) {
@@ -5274,6 +5286,48 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const staffShipmentReturnReceivedRoute=path.match(/^\/staff\/shipments\/([a-f0-9-]{36})\/return-received$/i);
   if(staffShipmentReturnReceivedRoute && method==="POST") {
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>receiveRejectedShipmentReturn(db,a,idSchema.parse(staffShipmentReturnReceivedRoute[1]),b));
+  }
+
+  // PKG-10 Wave 67 (TASK-226 · E569–E573) Six-Dimension Order Closure, Reopen Events, Scope Decline & Consumables
+  const orderClosureSummaryRoute=path.match(/^\/orders\/([a-f0-9-]{36})\/closure-summary$/i);
+  if(orderClosureSummaryRoute && method==="GET") {
+    return json(await transaction(db=>getOrderClosurePrecheck(db,actorRequired(actor),idSchema.parse(orderClosureSummaryRoute[1]))));
+  }
+  const staffOrderClosurePrecheckRoute=path.match(/^\/staff\/orders\/([a-f0-9-]{36})\/closure-precheck$/i);
+  if(staffOrderClosurePrecheckRoute && method==="GET") {
+    return json(await transaction(db=>getOrderClosurePrecheck(db,actorRequired(actor),idSchema.parse(staffOrderClosurePrecheckRoute[1]),{staffOnly:true})));
+  }
+  const declineScopeRoute=path.match(/^\/orders\/([a-f0-9-]{36})\/decline-scope-revision$/i);
+  if(declineScopeRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>declineScopeRevisionWithExit(db,a,idSchema.parse(declineScopeRoute[1]),b));
+  }
+  const staffDeclineScopeRoute=path.match(/^\/staff\/orders\/([a-f0-9-]{36})\/decline-scope-revision$/i);
+  if(staffDeclineScopeRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>declineScopeRevisionWithExit(db,a,idSchema.parse(staffDeclineScopeRoute[1]),b));
+  }
+  const customerPostClosureEventRoute=path.match(/^\/orders\/([a-f0-9-]{36})\/post-closure-events$/i);
+  if(customerPostClosureEventRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>openOrderPostClosureEvent(db,a,idSchema.parse(customerPostClosureEventRoute[1]),b),201);
+  }
+  const staffPostClosureEventRoute=path.match(/^\/staff\/orders\/([a-f0-9-]{36})\/post-closure-events$/i);
+  if(staffPostClosureEventRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>openOrderPostClosureEvent(db,a,idSchema.parse(staffPostClosureEventRoute[1]),b),201);
+  }
+  const resolvePostClosureEventRoute=path.match(/^\/staff\/order-post-closure-events\/([a-f0-9-]{36})\/resolve$/i);
+  if(resolvePostClosureEventRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>resolveOrderPostClosureEvent(db,a,idSchema.parse(resolvePostClosureEventRoute[1]),b));
+  }
+  if(path==="/staff/admin/order-closure-policy") {
+    if(method==="GET") return json(await transaction(db=>getOrderClosurePolicy(db,actorRequired(actor))));
+    if(method==="PUT") return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>updateOrderClosurePolicy(db,a,b,hash(getCookie(req,"session")??"")));
+  }
+  const consumeConsumableRoute=path.match(/^\/staff\/warehouse-consumables\/([a-f0-9-]{36})\/consume$/i);
+  if(consumeConsumableRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>consumeOrSubstituteConsumable(db,a,idSchema.parse(consumeConsumableRoute[1]),b));
+  }
+  const warehouseShiftHandoffRoute=path.match(/^\/staff\/warehouses\/([a-f0-9-]{36})\/shift-handoff$/i);
+  if(warehouseShiftHandoffRoute && method==="GET") {
+    return json(await transaction(db=>getWarehouseShiftHandoffSummary(db,actorRequired(actor),idSchema.parse(warehouseShiftHandoffRoute[1]))));
   }
 
   // PKG-9 Wave 59 (TASK-230 · E544–E546 · PAGE-C27) Signed No-Login Payment Links & Stop-Reminders

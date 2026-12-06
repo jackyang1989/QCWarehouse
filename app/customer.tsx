@@ -4896,6 +4896,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const lookup=useLoad("/orders/by-number/"+number);
   const id=lookup.data?.id;
   const detail=useLoad(id?"/orders/"+id:null),terms=useLoad("/public/terms");
+  const closureSummary=useLoad(id&&!section?"/orders/"+id+"/closure-summary":null);
   const payment=useLoad(id&&(!section||section==="payment")?"/orders/"+id+"/payment":null);
   const paymentContext=useLoad(id&&(!section||section==="payment")?"/orders/"+id+"/payment-context":null);
   const receiving=useLoad(section==="parcels"?"/me/receiving-address":null);
@@ -5114,6 +5115,29 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
             {o.report_published_at&&<li><Link href={base+"/report"}>Report published</Link> <small>{stamp(o.report_published_at)}</small></li>}
             {o.closed_at&&<li>Order closed <small>{stamp(o.closed_at)}</small></li>}
           </ol>
+          {closureSummary.data&&(
+            <div style={{marginTop:10}}>
+              <div className="actions" style={{flexWrap:"wrap"}}>
+                <Tag tone={closureSummary.data.eligible?"green":"yellow"}>
+                  Closure Status: {o.state==="closed"?closureSummary.data.closure_mode:closureSummary.data.eligible?"Ready for Closure":"Ongoing Obligations"}
+                </Tag>
+                {(closureSummary.data.ongoing_obligations?.active_golden_benchmarks??[]).map((g:Row)=>(
+                  <Tag key={g.benchmark_id} tone="blue">Independent Golden Sample: {g.benchmark_code} ({g.state})</Tag>
+                ))}
+                {(closureSummary.data.ongoing_obligations?.active_shipments??[]).map((s:Row)=>(
+                  <Tag key={s.id} tone="blue">Shipment in transit: {s.carrier_code??"carrier"} {s.tracking_norm??""}</Tag>
+                ))}
+                {(closureSummary.data.post_closure_events??[]).filter((e:Row)=>e.status!=="resolved").map((e:Row)=>(
+                  <Tag key={e.id} tone="red">Post-closure follow-up: {e.event_kind} ({e.reopened_scope})</Tag>
+                ))}
+              </div>
+              {!closureSummary.data.eligible&&(closureSummary.data.blockers??[]).length>0&&(
+                <p className="small muted" style={{marginTop:6}}>
+                  Remaining before closure: {(closureSummary.data.blockers??[]).map((b:Row)=>b.message).join(" · ")}
+                </p>
+              )}
+            </div>
+          )}
           {o.sla_due_at&&["queued","inspecting","qa_review"].includes(o.state)&&<p className="small muted">Estimated report by {stamp(o.sla_due_at)}.</p>}
         </Panel>
       </>}

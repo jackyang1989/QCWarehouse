@@ -550,6 +550,11 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
   const [actionNotice, setActionNotice] = useState("");
 
   const order = data?.order;
+  const closurePrecheck = useLoad(order?.id ? `/staff/orders/${order.id}/closure-precheck` : null);
+  const reloadAll = () => {
+    reload();
+    closurePrecheck.reload();
+  };
   const cust = data?.customer;
   const skuSummary = data?.expected_lines_summary;
   const breakdown: Row[] = skuSummary?.lines_breakdown ?? [];
@@ -594,7 +599,7 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
           )}
         </div>
         <div className="head-actions">
-          <button type="button" className="button sm" onClick={reload}>刷新订单事实</button>
+          <button type="button" className="button sm" onClick={reloadAll}>刷新订单事实</button>
         </div>
       </div>
 
@@ -686,6 +691,69 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
                     empty="当前订单无任何历史或未解决的阻塞记录。"
                   />
                 </Panel>
+
+                {closurePrecheck.data && (
+                  <Panel
+                    title="六维结案完结门禁与结案后异常事件"
+                    subtitle="校验质检范围、实物退留弃、独立确认样转出、实仓发运交接、应收退款争议与工单全部清零，严禁强制绕过。"
+                  >
+                    <div className="actions" style={{ marginBottom: 10, flexWrap: "wrap" }}>
+                      <Tag tone={closurePrecheck.data.eligible ? "green" : "red"}>
+                        {closurePrecheck.data.eligible ? "六维核查全部通过 · 允许结案" : `存在 ${closurePrecheck.data.blockers?.length ?? 0} 项阻塞`}
+                      </Tag>
+                      <Tag tone="blue">结案模式：{closurePrecheck.data.closure_mode}</Tag>
+                      {closurePrecheck.data.dimensions && Object.entries(closurePrecheck.data.dimensions).map(([dim, info]: [string, any]) => (
+                        <Tag key={dim} tone={info?.passed ? "green" : "red"}>
+                          {dim}: {info?.passed ? "PASS" : "BLOCKED"}
+                        </Tag>
+                      ))}
+                    </div>
+                    {(closurePrecheck.data.blockers ?? []).length > 0 && (
+                      <Table
+                        headers={["阻塞维度", "错误码", "说明"]}
+                        rows={(closurePrecheck.data.blockers ?? []).map((b: Row) => [
+                          b.dimension,
+                          <Tag key={b.code} tone="red">{b.code}</Tag>,
+                          b.message,
+                        ])}
+                      />
+                    )}
+                    {(closurePrecheck.data.ongoing_obligations?.active_golden_benchmarks ?? []).length > 0 && (
+                      <div className="notice" style={{ marginTop: 10 }}>
+                        <strong>已独立转出的确认样基准（不受母订单关闭影响）：</strong>
+                        {(closurePrecheck.data.ongoing_obligations.active_golden_benchmarks ?? []).map((g: Row) => g.benchmark_code).join(", ")}
+                      </div>
+                    )}
+                    {(closurePrecheck.data.post_closure_events ?? []).length > 0 && (
+                      <div style={{ marginTop: 12 }}>
+                        <h4>结案后重开 / 退件 / 争议 / 勘误事件</h4>
+                        {(closurePrecheck.data.post_closure_events ?? []).map((ev: Row) => (
+                          <div key={ev.id} className="notice" style={{ marginTop: 8 }}>
+                            <div className="actions">
+                              <Tag tone={ev.status === "resolved" ? "green" : "red"}>{ev.event_kind} · {ev.status}</Tag>
+                              <Tag tone="gray">重开范围：{ev.reopened_scope}</Tag>
+                            </div>
+                            <p>{ev.summary}</p>
+                            {ev.status !== "resolved" && (
+                              <Form
+                                label="核验实际解决并办结事件"
+                                run={async f => {
+                                  await request(`/staff/order-post-closure-events/${ev.id}/resolve`, "POST", {
+                                    resolution_note: text(f, "resolution_note"),
+                                  });
+                                  setActionNotice("结案后事件已核验解决。");
+                                  reloadAll();
+                                }}
+                              >
+                                <Field label="办结依据说明" name="resolution_note" />
+                              </Form>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </Panel>
+                )}
               </div>
 
               <div className="admin-detail-side">
@@ -725,13 +793,14 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
                       <Field label="暂停原因（将冻结下游作业）" name="reason" />
                     </Form>
                   )}
-                  {["report_ready", "action_pending"].includes(order.state) && (
+                  {(["report_ready", "action_pending"].includes(order.state) ||
+                    (order.state === "cancelled" && (closurePrecheck.data?.closure_records ?? []).length === 0)) && (
                     <div className="actions" style={{ marginTop: 10 }}>
                       <Action primary run={async () => {
                         await request(`/staff/orders/${order.id}/close`, "POST", { revision: order.revision });
-                        setActionNotice("所有件后处置与账务均已结清，订单已正式完结。");
-                        reload();
-                      }}>验证条件并完结关闭订单</Action>
+                        setActionNotice("六维结案核查通过，所有件后处置与账务均已结清，订单已正式完结。");
+                        reloadAll();
+                      }}>执行六维核查并完结关闭订单</Action>
                     </div>
                   )}
                 </Panel>

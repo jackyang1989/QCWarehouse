@@ -6,6 +6,7 @@ import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-template
 import { pauseOrResumeOrderStorageForPlatformRework } from "./ordinary-storage";
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
+import { recordPostClosureEventInternal } from "./post-closure-events";
 import { createPlatformReworkZeroObligation } from "./unified-receivables";
 
 export const CORRECTION_KINDS = [
@@ -724,6 +725,23 @@ export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: u
     paused_clock_ids: pausedClockIds,
     revoked_share_ids: revokedShareIds,
   });
+
+  const orderStateRow = (
+    await db.query<{ state: string }>(`SELECT state FROM orders WHERE id = $1`, [reportRow.order_id])
+  ).rows[0];
+  if (orderStateRow && orderStateRow.state === "closed") {
+    await recordPostClosureEventInternal(db, {
+      orderId: reportRow.order_id,
+      orgId: reportRow.org_id,
+      eventKind: "report_correction",
+      affectedDimensions: ["inspection", "after_sales"],
+      sourceEntityType: "report_correction_case",
+      sourceEntityId: caseId,
+      reopenedScope: "report_revision_only",
+      summary: `Post-closure report correction '${caseCode}' opened: ${input.reason}`,
+      actorId: actor.id,
+    });
+  }
 
   return loadCaseChildren(db, finalCase);
 }

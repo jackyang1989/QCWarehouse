@@ -6,6 +6,7 @@ import { isPdfBytes, processImageBytes, validatePdfBytes } from "./media";
 import { orderAcceptsSampleAssignmentSql, readyOrder, summarizeExpectedLines } from "./orders";
 import { assertZonePurpose, requireSpace } from "./storage";
 import { declaredItemTracking, inboundParcelOrders, inboundShortageConfirmed, orderAttributedParcelItems } from "./fulfillment-reads";
+import { recordPostClosureEventInternal } from "./post-closure-events";
 
 export function waybill(value:string) {
   const normalized=value.replace(/\s+/g,"").toUpperCase();
@@ -179,8 +180,23 @@ export async function checkIn(
   guard(t?.org_id||cleanNote.length>=4,"UNMATCHED_PARCEL_NOTE_REQUIRED",
     "Describe the unmatched parcel before placing it in the verification area (at least 4 characters).",422);
   const late=t?.org_id&&t.advice_id?await lateComparisonParcel(db,t.advice_id,tracking):null;
+  const cancelledOrderOnly=t?.org_id&&t.advice_id&&!late
+    ?(await db.query<{id:string;org_id:string;public_no:string}>(
+      `select o.id,o.org_id,o.public_no
+       from advice_orders ao join orders o on o.id=ao.order_id
+       where ao.advice_id=$1
+         and o.state='cancelled'
+         and not exists (
+           select 1 from advice_orders ao2 join orders o2 on o2.id=ao2.order_id
+           where ao2.advice_id=$1 and o2.state<>'cancelled'
+         )
+       order by o.created_at asc limit 1`,
+      [t.advice_id]
+    )).rows[0]??null
+    :null;
+  const quarantinedArrival=Boolean(late || cancelledOrderOnly);
   let targetLocId:string|null=null;
-  if(late) targetLocId=await resolveQuarantineLocation(db,input.location_id);
+  if(quarantinedArrival) targetLocId=await resolveQuarantineLocation(db,input.location_id);
   else if(input.location_id) {
     await assertZonePurpose(db,input.location_id,{hasOwner:Boolean(t?.org_id),quarantined:false});
     targetLocId=input.location_id;
@@ -221,11 +237,11 @@ export async function checkIn(
         t?.advice_id??null,
         actor.id,
         input.weight_g??null,
-        late?"quarantined":t?.org_id?"checked_in":"unmatched",
+        quarantinedArrival?"quarantined":t?.org_id?"checked_in":"unmatched",
         targetLocId,
         formattedConditionNote,
         resolvedWarehouseId,
-        late?"quarantined":"pending",
+        quarantinedArrival?"quarantined":"pending",
         outerCondition,
       ],
     );
@@ -237,7 +253,7 @@ export async function checkIn(
   guard(pkg, "PACKAGE_CODE_EXHAUSTED", "Could not allocate a unique package code. Try again.", 503);
   if(targetLocId) {
     await db.query("insert into storage_events(package_id,to_location_id,action,operator_id) values($1,$2,$3,$4)",
-      [pkg.id,targetLocId,late?"quarantine":t?.org_id?"intake_receiving":"intake_unmatched",actor.id]);
+      [pkg.id,targetLocId,quarantinedArrival?"quarantine":t?.org_id?"intake_receiving":"intake_unmatched",actor.id]);
   }
   await attachEvidence(db,actor,input.outer_media_ids,"intake_outer",{org:t?.org_id??null,package:pkg.id});
   if(t) await db.query(`update tracking_records set package_id=$2,carrier_code=coalesce(carrier_code,$3),
@@ -286,6 +302,36 @@ export async function checkIn(
       [uuid(),ticketId,`The warehouse has set aside seller parcel ${tracking} for verification. Please reply if the tracking number differs from your shipment. Your original inspection scope stays the same.`]);
     await event(db,"ticket.reply",{ticket_id:ticketId,org_id:late.org_id});
     await audit(db,actor,"late_comparison_parcel_held","packages",pkg.id,{ticket_id:ticketId,order_id:late.order_id});
+  }
+  if(cancelledOrderOnly) {
+    const cancelLateTicketId=uuid();
+    await db.query(
+      `insert into tickets(id,public_no,org_id,order_id,category,state,subject,details)
+       values($1,$2,$3,$4,'receipt_mismatch','waiting_customer','Late parcel arrived for cancelled order',$5)`,
+      [cancelLateTicketId,code("C-"),cancelledOrderOnly.org_id,cancelledOrderOnly.id,
+        {package_id:pkg.id,tracking_no:tracking,late_parcel_after_cancel:true}],
+    );
+    await db.query(
+      `insert into receiving_exceptions(org_id,warehouse_id,package_id,order_id,exception_type,scope_level,status,observed_summary,evidence_media_ids,ticket_id,created_by)
+       values($1,$2,$3,$4,'unmatched_parcel','parcel_level','quarantined',$5,$6,$7,$8)`,
+      [cancelledOrderOnly.org_id,resolvedWarehouseId,pkg.id,cancelledOrderOnly.id,
+        `Late parcel '${tracking}' arrived after order ${cancelledOrderOnly.public_no} was cancelled; isolated in quarantine.`,
+        input.outer_media_ids,cancelLateTicketId,actor.id],
+    );
+    await recordPostClosureEventInternal(db,{
+      orderId:cancelledOrderOnly.id,
+      orgId:cancelledOrderOnly.org_id,
+      eventKind:"late_parcel_after_cancel",
+      affectedDimensions:["physical_custody","after_sales"],
+      sourceEntityType:"package",
+      sourceEntityId:pkg.id,
+      reopenedScope:"custody_and_after_sales",
+      summary:`Late parcel '${tracking}' arrived after order cancellation and was placed in quarantine without restarting inspection tasks.`,
+      actorId:actor.id,
+    });
+    await audit(db,actor,"late_parcel_after_cancel_quarantined","packages",pkg.id,{
+      order_id:cancelledOrderOnly.id,ticket_id:cancelLateTicketId,tracking_no:tracking,
+    });
   }
   await audit(db,actor,"physical_check_in","packages",pkg.id,{outer_condition:outerCondition,condition_note:formattedConditionNote,location_id:targetLocId});
   await event(db,"package.received",{package_id:pkg.id});

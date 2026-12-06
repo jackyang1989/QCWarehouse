@@ -10,6 +10,7 @@ import { activatePaidOrder, catalog, orderItemReadiness, priceSchema, readyOrder
 import { scopeSupplementState } from "./scope-payment";
 import { assertItemNotFrozen, assertZonePurpose, requestedReferenceDisposition, requireSpace } from "./storage";
 import { newQuoteValidity } from "./quote-policy";
+import { invalidatePaymentLinksAndRemindersForStatement } from "./unified-receivables";
 
 export async function computeOrderRefundStage(
   db:DB,
@@ -85,8 +86,20 @@ export async function computeOrderRefundStage(
   };
 }
 
-export async function cancelOrder(db:DB,actor:Actor,id:string,rev:number) {
-  const org=organization(actor);
+export async function cancelOrder(
+  db:DB,
+  actor:Actor,
+  id:string,
+  rev:number,
+  opts?:{allowStaffOrgId?:string}
+) {
+  let org:string;
+  if(opts?.allowStaffOrgId) {
+    role(actor,"support","super_admin");
+    org=opts.allowStaffOrgId;
+  } else {
+    org=organization(actor);
+  }
   await lock(db,"org:"+org);
   const o=await one(db,"select * from orders where id=$1 and org_id=$2 for update",[id,org]);
   revision(o.revision,rev);
@@ -100,6 +113,60 @@ export async function cancelOrder(db:DB,actor:Actor,id:string,rev:number) {
   await db.query(`update reference_reservations r set released_at=now() from inspection_groups g,order_lines l
     where r.group_id=g.id and g.order_line_id=l.id and l.order_id=$1 and r.released_at is null`,[id]);
   await db.query("update order_blocks set resolved_at=now() where order_id=$1 and resolved_at is null",[id]);
+  await db.query(
+    `update scope_revisions
+     set declined_at=now(), declined_by=$2, decline_reason='order_cancelled'
+     where order_id=$1 and accepted_at is null and declined_at is null`,
+    [id, actor.id],
+  );
+  const cancelledObs=(await db.query<{id:string}>(
+    `update receivable_obligations
+     set state='cancelled',
+         voided_at=coalesce(voided_at,now()),
+         void_reason='order_cancelled',
+         updated_at=now()
+     where order_id=$1
+       and voided_at is null
+       and state in ('estimated','pending_confirmation','open','failed','expired')
+     returning id`,
+    [id],
+  )).rows.map(r=>r.id);
+  if(cancelledObs.length>0) {
+    const openStmtIds=(await db.query<{id:string}>(
+      `select bs.id
+       from billing_statements bs
+       where bs.state='open'
+         and exists (
+           select 1 from billing_statement_items bsi
+           where bsi.statement_id=bs.id and bsi.obligation_id=any($1::uuid[])
+         )
+       for update`,
+      [cancelledObs],
+    )).rows.map(r=>r.id);
+    if(openStmtIds.length>0) {
+      await db.query(`update billing_statements set state='superseded',updated_at=now() where id=any($1::uuid[])`,[openStmtIds]);
+      await db.query(`update billing_statement_items set is_active=false where statement_id=any($1::uuid[]) and is_active=true`,[openStmtIds]);
+      for(const stmtId of openStmtIds) {
+        await invalidatePaymentLinksAndRemindersForStatement(db, stmtId, "canceled", {
+          actorId: actor.id,
+          reason: `order_cancelled:${id}`,
+        });
+      }
+    }
+  }
+  await db.query(
+    `update location_reservations
+     set status='released', released_at=coalesce(released_at,now())
+     where status='active'
+       and (
+         reference_id=$1::uuid::text
+         or (reference_type='inbound_advice' and reference_id in (select advice_id::text from advice_orders where order_id=$1::uuid))
+         or (reference_type='qc_task' and reference_id in (
+           select it.id::text from inspection_tasks it join order_lines ol on ol.id=it.order_line_id where ol.order_id=$1::uuid
+         ))
+       )`,
+    [id],
+  );
   const cancelledInstrs=(await db.query<{id:string;ticket_id:string|null}>(
     `update order_inspection_instructions
      set status='cancelled',decline_exit_action='withdraw_request',declined_at=coalesce(declined_at,now()),revision=revision+1,updated_at=now()

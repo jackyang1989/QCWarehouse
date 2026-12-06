@@ -6,7 +6,8 @@ import { encryptSecret } from "./crypto";
 import { stripeCheckoutMode, stripeSettings, stripeSettingsFromDb, stripeSettlementCredentials } from "./integrations";
 import { activatePaidOrder, readyOrder } from "./orders";
 import { applyScopePositionsAndAdditions, computeOrderRefundStage, type ScopeAddition } from "./operations";
-import { createStripeClient, listActiveCheckoutModesWithCredentials, listWebhookVerificationCandidates, resolveMerchantStripeCredentials, resolvePrimaryActiveMerchant, type WebhookVerificationCandidate } from "./payment-merchants";
+import { resolveMerchantStripeCredentials, createStripeClient, listActiveCheckoutModesWithCredentials, listWebhookVerificationCandidates, resolvePrimaryActiveMerchant, type WebhookVerificationCandidate } from "./payment-merchants";
+import { recordPostClosureEventInternal } from "./post-closure-events";
 import { inspectionScopePath } from "./portal-routes";
 const refundApprovalMfaMinutes=15;
 const stripeCheckoutMinSeconds=30*60;
@@ -906,6 +907,18 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
              on conflict(order_id,reason,object_key) where resolved_at is null do nothing`,
             [uuid(),ordId,dispute.id]
           );
+          if(ord.state==="closed") {
+            await recordPostClosureEventInternal(db,{
+              orderId:ordId,
+              orgId:p.org_id,
+              eventKind:"payment_dispute",
+              affectedDimensions:["financial","after_sales"],
+              sourceEntityType:"legacy_payment_dispute",
+              sourceEntityId:p.id,
+              reopenedScope:"financial_only",
+              summary:`Post-closure legacy payment dispute '${dispute.id}' (${dispute.status}) opened.`,
+            });
+          }
         }
         const existingTicket=(await db.query(
           "select 1 from tickets where org_id=$1 and category='payment_refund' and details->>'dispute_id'=$2",
@@ -976,6 +989,18 @@ export async function resolvePaymentDispute(
   );
   if(input.decision==="release_freeze") {
     await db.query("update payment_disputes set state='resolved_by_staff',updated_at=now() where provider_id=$1",[providerId]);
+    await db.query(
+      `update tickets
+       set state='resolved',
+           resolved_at=coalesce(resolved_at,now()),
+           next_action_at=null,
+           revision=revision+1
+       where org_id=$1
+         and category='payment_refund'
+         and details->>'dispute_id'=$2
+         and state not in ('resolved','closed')`,
+      [d.org_id,providerId]
+    );
     const blocks=(await db.query<{order_id:string}>(
       "update order_blocks set resolved_at=now() where reason='payment_dispute' and object_key=$1 and resolved_at is null returning order_id",
       [providerId]

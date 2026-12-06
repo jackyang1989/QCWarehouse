@@ -6,6 +6,7 @@ import { validCarrier, waybill } from "./intake";
 import { assertItemNotFrozen, assertItemsOutsideQuarantine, assertZonePurpose, requireSpace } from "./storage";
 import { recordAddressUsage, resolveAddressForDispatch } from "./address-book";
 import { newQuoteValidity } from "./quote-policy";
+import { recordPostClosureEventInternal } from "./post-closure-events";
 
 type Destination={recipient:string;phone:string;address:string;member_code?:string;address_book_id?:string|null;address_snapshot_id?:string|null};
 type InstructionInput={action:string;item_id?:string;destination?:Destination;address_book_id?:string;address_snapshot_id?:string;return_info?:Record<string,unknown>;terms_version_id:string;condition_note?:string;days?:number};
@@ -792,29 +793,9 @@ export async function handover(db:DB,actor:Actor,id:string,input:{revision:numbe
   await event(db,"shipment.handed_over",{shipment_id:id,tracking_id:t.id});
   return {shipment_id:id,tracking_id:t.id,state:"shipped"};
 }
-export async function closeCompletedOrder(db:DB,actor:Actor,orderId:string,input?:{revision?:number}) {
-  role(actor,"warehouse_admin","support","super_admin");
-  const initial=await one(db,"select org_id from orders where id=$1",[orderId]);
-  await lock(db,"org:"+initial.org_id);
-  const o=await one(db,"select * from orders where id=$1 for update",[orderId]);
-  if(input?.revision!==undefined) revision(o.revision,input.revision);
-  guard(["report_ready","action_pending"].includes(o.state),"ORDER_CLOSE_UNAVAILABLE","Only orders with published reports can be closed.");
-  const openBlocks=(await db.query("select 1 from order_blocks where order_id=$1 and resolved_at is null",[orderId])).rowCount;
-  guard(!openBlocks,"ORDER_BLOCKED","Resolve all active order blocks before closing.");
-  const inStorage=(await db.query(
-    `select w.id from order_lines l join order_line_item_links a on a.order_line_id=l.id and a.unlinked_at is null
-     join warehouse_items w on w.id=a.item_id
-     where l.order_id=$1 and w.custody_state in ('received','stored') limit 1`,
-    [orderId]
-  )).rowCount;
-  guard(!inStorage,"ITEMS_STILL_IN_STORAGE","Cannot close an order while physical samples remain in warehouse storage.");
-  const updated=await one<{id:string;state:string;revision:number;closed_at:Date}>(
-    db,
-    "update orders set state='closed',closed_at=now(),revision=revision+1 where id=$1 returning id,state,revision,closed_at",
-    [orderId]
-  );
-  await audit(db,actor,"close_order","orders",orderId);
-  return updated;
+export async function closeCompletedOrder(db:DB,actor:Actor,orderId:string,input?:{revision?:number;note?:string}) {
+  const { closeOrderWithSixDimensionGate } = await import("./order-closure");
+  return closeOrderWithSixDimensionGate(db, actor, orderId, input);
 }
 export async function receiveReturn(db:DB,actor:Actor,id:string,input:{revision:number;item_ids:string[];evidence_ids:string[];location_id:string;received_at:string}) {
   role(actor,"warehouse_admin","super_admin");
@@ -842,6 +823,31 @@ export async function receiveReturn(db:DB,actor:Actor,id:string,input:{revision:
   }
   const all=members.filter(m=>m.received_at || fresh.includes(m)).map(m=>m.item_id);
   const done=all.length===members.length;
-  if(fresh.length) await db.query("update shipments set revision=revision+1,state=case when $2 then 'returned' else state end,returned_at=case when $2 then now() else returned_at end where id=$1",[id,done]);
+  if(fresh.length) {
+    await db.query("update shipments set revision=revision+1,state=case when $2 then 'returned' else state end,returned_at=case when $2 then now() else returned_at end where id=$1",[id,done]);
+    const returnedOrderRows=(await db.query<{id:string;org_id:string}>(
+      `select distinct o.id, o.org_id
+       from order_line_item_links l
+       join order_lines ol on ol.id = l.order_line_id
+       join orders o on o.id = ol.order_id
+       where l.item_id = any($1::uuid[])
+         and l.unlinked_at is null
+         and o.state = 'closed'`,
+      [fresh.map((f)=>f.item_id)],
+    )).rows;
+    for(const ord of returnedOrderRows) {
+      await recordPostClosureEventInternal(db,{
+        orderId: ord.id,
+        orgId: ord.org_id,
+        eventKind: "shipment_return_reintake",
+        affectedDimensions: ["physical_custody", "shipment", "after_sales"],
+        sourceEntityType: "shipment_return",
+        sourceEntityId: id,
+        reopenedScope: "disposition_only",
+        summary: `Returned shipment '${id}' re-entered warehouse custody after order closure.`,
+        actorId: actor.id,
+      });
+    }
+  }
   return {shipment_id:id,revision:sh.revision+Number(fresh.length>0),received_item_ids:all,return_status:done?"complete":"partial"};
 }
