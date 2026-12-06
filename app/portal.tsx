@@ -8,10 +8,12 @@ import { CustomerInspectionCart } from "./customer-cart";
 import { CustomerManualQuotesDesk } from "./customer-manual-quotes";
 import { CustomerProductHistory } from "./customer-product-history";
 import { CustomerAddressBookPage } from "./customer-addresses";
+import { CustomerShipmentsDesk } from "./customer-shipments";
 import { AdminDesk, LogisticsConfiguration, LogisticsDesk, WarehouseDesk, WarehouseDispatchBatch, WarehouseItemView, WarehousePackageView, WarehouseScan } from "./staff";
 import { OrderInspectionRouter, ThreeColumnInspectionWorkbench } from "./warehouse-inspection-workbench";
 import { WarehouseCompareDesk, WarehousePutawayDesk } from "./warehouse-compare-putaway";
 import { WarehouseIdentifyWorkbench, WarehouseReceivingWorkbench } from "./warehouse-receiving";
+import { WarehousePackingDesk } from "./warehouse-packing";
 import { AdminCustomerDetail, AdminCustomersDirectory } from "./admin-customers";
 import { AdminPaymentDetail, AdminRefundDetail } from "./admin-finance";
 import { AdminIntegrationsDesk } from "./admin-integrations";
@@ -216,6 +218,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="warehouse-compare") content=<WarehouseCompareDesk actor={a}/>;
   else if(route.view==="warehouse-compare-task") content=<WarehouseCompareDesk key={route.id} taskId={route.id} actor={a}/>;
   else if(route.view==="warehouse-putaway") content=<WarehousePutawayDesk/>;
+  else if(route.view==="warehouse-packing") content=<WarehousePackingDesk actor={a}/>;
   else if(route.view==="task") content=<ThreeColumnInspectionWorkbench key={route.id} id={route.id} actor={a}/>;
   else if(route.view==="warehouse") content=<WarehouseDesk path={path} actor={a} demo={demo}/>;
   else if(a.kind!=="customer") content=<section className="panel narrow"><h1>Customer account required</h1>
@@ -230,6 +233,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="customer-manual-quotes") content=<CustomerManualQuotesDesk key={a.id+target}/>;
   else if(route.view==="product-history") content=<CustomerProductHistory key={a.id}/>;
   else if(route.view==="customer-addresses") content=<CustomerAddressBookPage key={a.id} customerId={a.id}/>;
+  else if(route.view==="customer-shipments") content=<CustomerShipmentsDesk key={a.id}/>;
   else if(route.view==="new-order") {
     const legacyMode=/[?&](?:draft|offer|legacy)=/.test(target);
     content=legacyMode

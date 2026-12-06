@@ -486,6 +486,15 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.REPORT_RELEASE_UNDER_REVISION", "Sharing is temporarily paused while this report release is under post-publish correction review.", "该版质检报告正在发布后纠偏复核中，线上分享功能已暂时冻结。"),
   entry("error.REINSPECTION_BLOCKED_OUTBOUND", "Physical re-inspection is blocked because all commissioned items have already left warehouse custody.", "涉事样品已全部出库离开本仓托管，无法在仓内执行物理复检。"),
   entry("error.BENCHMARK_FROZEN_BY_CORRECTION", "This golden sample benchmark is frozen while an open report correction is under review.", "该标杆件基准当前处于质检报告纠偏冻结状态，暂不可调出用于横向比对。"),
+  entry("error.DISPATCH_CHANNEL_DISABLED", "This outbound dispatch channel is currently disabled for the selected warehouse.", "所选仓库当前未开启该出库寄送方式，暂无法受理此类发运申请。"),
+  entry("error.CROSS_ORG_CONSOLIDATION_FORBIDDEN", "Items from different customer accounts cannot be consolidated or dispatched together.", "不同客户名下的实物严禁跨客户合并装箱发运。"),
+  entry("error.ITEM_ALREADY_LOCKED_FOR_DISPATCH", "One or more selected items are already locked in another active dispatch batch or carton.", "所选实物中存在已被其他出库单或包裹锁定的项目，不可重复拣货出库。"),
+  entry("error.ITEM_FROZEN_OR_BLOCKED", "One or more selected items are frozen, quarantined, held by a golden benchmark, or under an active order block.", "所选实物处于隔离、冻结、订单拦截、争议或确认样锁定状态，暂不可申请出库。"),
+  entry("error.MIS_PICK_ITEM_MISMATCH", "Scanned item does not belong to the authorized pick list for this packing job.", "扫码实物不在本合箱打包任务的授权拣货清单内，请重新核对库位与样品码。"),
+  entry("error.PACKING_INCOMPLETE", "All authorized items must be packed and sealed into weighed cartons before issuing a formal freight quote.", "全部授权出库实物须完成分箱封箱并确认实测重量尺寸后，方可生成正式运费报价。"),
+  entry("error.PACK_MEASUREMENTS_REQUIRED", "Confirmed positive actual weight and outer carton dimensions are required.", "必须录入实测正数重量及完整外箱长宽高尺寸。"),
+  entry("error.DISPATCH_PAYMENT_IN_PROGRESS_OR_PAID", "Cannot reopen or repack while payment for this quote is processing, settled, or disputed.", "当前运费账单正在支付处理、已完成实付或处于争议中，不可直接改箱或重包作废。"),
+  entry("error.PRE_REPORT_EXIT_INVALID", "Items without a published report require an authorized pre-report exit reason.", "尚无有效正式质检报告的样品须具备合法的报告前退出理由方可执行受控退回或转寄。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

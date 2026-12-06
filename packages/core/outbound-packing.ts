@@ -1,0 +1,2215 @@
+import { z } from "zod";
+import { pool, transaction, type DB } from "../db";
+import { recordAddressUsage, resolveAddressForDispatch } from "./address-book";
+import { requireCustomerActive, requireStaffMfa } from "./auth";
+import {
+  audit,
+  guard,
+  lock,
+  one,
+  organization,
+  Problem,
+  uuid,
+  type Actor,
+} from "./common";
+import { sameItems } from "./dispatch";
+import {
+  convertCnyCentsToUsdCents,
+  issueFormalDispatchFreightQuote,
+  stripSensitiveFreightCostFields,
+} from "./freight-engine";
+import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
+import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
+import { canonicalJson } from "./report-facts";
+import { assertItemNotFrozen, assertItemsOutsideQuarantine } from "./storage";
+import {
+  createReceivableObligation,
+  invalidatePaymentLinksAndRemindersForStatement,
+} from "./unified-receivables";
+
+export const EXIT_CHANNELS = [
+  "to_forwarder",
+  "return_to_seller",
+  "to_domestic_address",
+  "customer_courier_pickup",
+  "forwarder_pickup",
+  "customer_self_pickup",
+] as const;
+export type ExitChannel = (typeof EXIT_CHANNELS)[number];
+
+export const PRE_REPORT_EXIT_REASONS = [
+  "cancelled_before_inspection",
+  "wrong_item_received",
+  "over_received_surplus",
+  "uncommissioned_item",
+  "uninspectable_item",
+  "scope_change_declined",
+] as const;
+export type PreReportExitReason = (typeof PRE_REPORT_EXIT_REASONS)[number];
+
+type MisPickLog = {
+  job_id: string;
+  batch_id: string;
+  org_id: string;
+  item_id: string | null;
+  scanned_code: string;
+  note: string;
+  actor_id: string;
+};
+
+class MisPickError extends Problem {
+  readonly misPickLog: MisPickLog;
+  constructor(message: string, misPickLog: MisPickLog) {
+    super("MIS_PICK_ITEM_MISMATCH", message, 409);
+    this.misPickLog = misPickLog;
+  }
+}
+
+const destinationSchema = z.object({
+  recipient: z.string().trim().min(1).max(120),
+  phone: z.string().trim().min(1).max(40),
+  address: z.string().trim().min(1).max(500),
+  member_code: z.string().trim().max(80).optional(),
+  province_id: z.string().uuid().optional(),
+  prefecture_id: z.string().uuid().optional(),
+  county_id: z.string().uuid().optional(),
+  township_id: z.string().uuid().optional(),
+});
+
+const prepaidLabelSchema = z.object({
+  verified: z.boolean().optional().default(false),
+  carrier_code: z.string().trim().min(1).max(40),
+  waybill_no: z.string().trim().min(3).max(80),
+  seller_return_ref: z.string().trim().min(1).max(120).optional(),
+  seller_address_text: z.string().trim().min(4).max(500).optional(),
+  return_deadline_at: z.string().datetime({ offset: true }).optional(),
+  prepaid_label_media_id: z.string().uuid().optional(),
+  note: z.string().trim().max(500).optional(),
+});
+
+export const verifyPrepaidLabelSchema = z.object({
+  verified: z.boolean(),
+  prepaid_label_media_id: z.string().uuid().optional(),
+  seller_address_text: z.string().trim().min(4).max(500).optional(),
+  note: z.string().trim().min(2).max(500),
+});
+
+export const updateChannelPolicySchema = z.object({
+  to_forwarder: z.boolean().optional(),
+  return_to_seller: z.boolean().optional(),
+  to_domestic_address: z.boolean().optional(),
+  customer_courier_pickup: z.boolean().optional(),
+  forwarder_pickup: z.boolean().optional(),
+  customer_self_pickup: z.boolean().optional(),
+  international_direct: z.boolean().optional(),
+  note: z.string().trim().max(500).optional(),
+  reason: z.string().trim().min(2).max(600),
+});
+
+export const createCartonTemplateSchema = z.object({
+  warehouse_id: z.string().uuid().optional(),
+  code: z.string().trim().min(2).max(48),
+  name_zh: z.string().trim().min(2).max(120),
+  name_en: z.string().trim().min(2).max(120),
+  length_cm: z.number().positive().max(500),
+  width_cm: z.number().positive().max(500),
+  height_cm: z.number().positive().max(500),
+  tare_weight_g: z.number().int().min(0).max(50_000),
+  material_cost_cny_cents: z.number().int().min(0).max(500_000).default(0),
+  material_sell_cny_cents: z.number().int().min(0).max(500_000).default(0),
+  handling_sell_cny_cents: z.number().int().min(0).max(500_000).default(0),
+});
+
+export const consolidateDispatchSchema = z.object({
+  org_id: z.string().uuid().optional(),
+  item_ids: z.array(z.string().uuid()).min(1).max(100),
+  exit_channel: z.enum(EXIT_CHANNELS),
+  pre_report_exit_reason: z.enum(PRE_REPORT_EXIT_REASONS).optional(),
+  address_book_id: z.string().uuid().optional(),
+  address_snapshot_id: z.string().uuid().optional(),
+  destination: destinationSchema.optional(),
+  prepaid_label_info: prepaidLabelSchema.optional(),
+  customer_note: z.string().trim().max(600).optional(),
+});
+
+export const recordPickScanSchema = z.object({
+  scanned_code: z.string().trim().min(1).max(128),
+  expected_item_id: z.string().uuid().optional(),
+  note: z.string().trim().max(500).optional(),
+});
+
+export const upsertCartonSchema = z.object({
+  carton_id: z.string().uuid().optional(),
+  carton_template_id: z.string().uuid().optional(),
+  item_ids: z.array(z.string().uuid()).min(1).max(100),
+  actual_weight_g: z.number().int().positive().max(1_000_000).optional(),
+  tare_weight_g: z.number().int().min(0).max(50_000).optional(),
+  length_cm: z.number().positive().max(500).optional(),
+  width_cm: z.number().positive().max(500).optional(),
+  height_cm: z.number().positive().max(500).optional(),
+  weigh_source: z.enum(["electronic_scale", "manual_verified"]).default("manual_verified"),
+  seal_photo_media_ids: z.array(z.string().uuid()).max(20).optional(),
+  packing_material_cny_cents: z.number().int().min(0).max(500_000).optional(),
+  packing_material_cost_cny_cents: z.number().int().min(0).max(500_000).optional(),
+});
+
+export const sealCartonSchema = z.object({
+  actual_weight_g: z.number().int().positive().max(1_000_000).optional(),
+  length_cm: z.number().positive().max(500).optional(),
+  width_cm: z.number().positive().max(500).optional(),
+  height_cm: z.number().positive().max(500).optional(),
+  weigh_source: z.enum(["electronic_scale", "manual_verified"]).optional(),
+  seal_photo_media_ids: z.array(z.string().uuid()).max(20).optional(),
+});
+
+export const issuePackFormalQuoteSchema = z.object({
+  revision: z.number().int().positive().optional(),
+  template_id: z.string().uuid().optional(),
+  template_version_id: z.string().uuid().optional(),
+  province_id: z.string().uuid().optional(),
+  prefecture_id: z.string().uuid().optional(),
+  county_id: z.string().uuid().optional(),
+  township_id: z.string().uuid().optional(),
+  note: z.string().trim().max(500).optional(),
+});
+
+export const reopenRepackSchema = z.object({
+  reason: z.string().trim().min(2).max(600),
+  new_address_book_id: z.string().uuid().optional(),
+  new_address_snapshot_id: z.string().uuid().optional(),
+  new_destination: destinationSchema.optional(),
+});
+
+export const listPickPackJobsSchema = z.object({
+  status: z.string().trim().max(40).optional(),
+  warehouse_id: z.string().uuid().optional(),
+});
+
+function mapExitChannelToLegacyAction(
+  exitChannel: ExitChannel,
+): "to_forwarder" | "return_to_seller" | "to_domestic_address" {
+  if (exitChannel === "to_forwarder" || exitChannel === "forwarder_pickup") return "to_forwarder";
+  if (exitChannel === "return_to_seller") return "return_to_seller";
+  return "to_domestic_address";
+}
+
+function defaultChannelPolicy(warehouseId: string) {
+  return {
+    warehouse_id: warehouseId,
+    to_forwarder: true,
+    return_to_seller: true,
+    to_domestic_address: true,
+    customer_courier_pickup: false,
+    forwarder_pickup: false,
+    customer_self_pickup: false,
+    international_direct: false,
+    note: null as string | null,
+    updated_by: null as string | null,
+    updated_at: null as string | null,
+  };
+}
+
+async function readWarehouseChannelPolicyInternal(db: DB, warehouseId: string) {
+  const wh = (
+    await db.query<{ id: string }>(`SELECT id FROM warehouses WHERE id = $1`, [warehouseId])
+  ).rows[0];
+  guard(wh, "NOT_FOUND", `Warehouse '${warehouseId}' not found.`, 404);
+  const row = (
+    await db.query<Record<string, unknown>>(
+      `SELECT warehouse_id, to_forwarder, return_to_seller, to_domestic_address,
+              customer_courier_pickup, forwarder_pickup, customer_self_pickup,
+              international_direct, note, updated_by, updated_at::text
+       FROM warehouse_dispatch_channel_policies
+       WHERE warehouse_id = $1`,
+      [warehouseId],
+    )
+  ).rows[0];
+  return row ?? defaultChannelPolicy(warehouseId);
+}
+
+export async function getWarehouseDispatchChannelPolicy(db: DB, actor: Actor, warehouseId: string) {
+  await requireStaffPermission(db, actor, "logistics.pick_pack");
+  await assertWarehouseAccess(db, actor, warehouseId);
+  return readWarehouseChannelPolicyInternal(db, warehouseId);
+}
+
+export async function updateWarehouseDispatchChannelPolicy(
+  db: DB,
+  actor: Actor,
+  sessionHash: string,
+  warehouseId: string,
+  rawInput: unknown,
+) {
+  await requireStaffPermission(db, actor, "logistics.quote");
+  await requireStaffMfa(db, actor, sessionHash, 15);
+  await assertWarehouseAccess(db, actor, warehouseId);
+  const input = updateChannelPolicySchema.parse(rawInput ?? {});
+
+  if (input.international_direct === true) {
+    throw new Problem(
+      "DISPATCH_CHANNEL_DISABLED",
+      "International direct dispatch is disabled in R1 and cannot be enabled.",
+      409,
+    );
+  }
+
+  const prev = await readWarehouseChannelPolicyInternal(db, warehouseId);
+  const next = {
+    to_forwarder: input.to_forwarder ?? Boolean(prev.to_forwarder),
+    return_to_seller: input.return_to_seller ?? Boolean(prev.return_to_seller),
+    to_domestic_address: input.to_domestic_address ?? Boolean(prev.to_domestic_address),
+    customer_courier_pickup: input.customer_courier_pickup ?? Boolean(prev.customer_courier_pickup),
+    forwarder_pickup: input.forwarder_pickup ?? Boolean(prev.forwarder_pickup),
+    customer_self_pickup: input.customer_self_pickup ?? Boolean(prev.customer_self_pickup),
+    international_direct: false,
+    note: input.note ?? (prev.note as string | null) ?? null,
+  };
+
+  const saved = (
+    await db.query<Record<string, unknown>>(
+      `INSERT INTO warehouse_dispatch_channel_policies (
+         warehouse_id, to_forwarder, return_to_seller, to_domestic_address,
+         customer_courier_pickup, forwarder_pickup, customer_self_pickup,
+         international_direct, note, updated_by
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,false,$8,$9)
+       ON CONFLICT (warehouse_id) DO UPDATE SET
+         to_forwarder = EXCLUDED.to_forwarder,
+         return_to_seller = EXCLUDED.return_to_seller,
+         to_domestic_address = EXCLUDED.to_domestic_address,
+         customer_courier_pickup = EXCLUDED.customer_courier_pickup,
+         forwarder_pickup = EXCLUDED.forwarder_pickup,
+         customer_self_pickup = EXCLUDED.customer_self_pickup,
+         note = EXCLUDED.note,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = now()
+       RETURNING *`,
+      [
+        warehouseId,
+        next.to_forwarder,
+        next.return_to_seller,
+        next.to_domestic_address,
+        next.customer_courier_pickup,
+        next.forwarder_pickup,
+        next.customer_self_pickup,
+        next.note,
+        actor.id,
+      ],
+    )
+  ).rows[0]!;
+
+  await db.query(
+    `INSERT INTO warehouse_dispatch_channel_audits (
+       warehouse_id, previous_policy, new_policy, reason, changed_by
+     ) VALUES ($1,$2::jsonb,$3::jsonb,$4,$5)`,
+    [warehouseId, canonicalJson(prev), canonicalJson(next), input.reason, actor.id],
+  );
+
+  await audit(db, actor, "update_warehouse_dispatch_channels", "warehouse", warehouseId, {
+    reason: input.reason,
+    new_policy: next,
+  });
+
+  return saved;
+}
+
+export async function listCartonTemplates(db: DB, actor: Actor, warehouseId?: string | null) {
+  await requireStaffPermission(db, actor, "logistics.pick_pack");
+  if (warehouseId) {
+    await assertWarehouseAccess(db, actor, warehouseId);
+  }
+  const scoped = await resolveScopedWarehouses(db, actor);
+  const includeCost = await resolveCanReadCost(db, actor);
+  const rows = (
+    await db.query<Record<string, unknown>>(
+      `SELECT id, warehouse_id, code, name_zh, name_en, length_cm::float8, width_cm::float8,
+              height_cm::float8, tare_weight_g, material_cost_cny_cents,
+              material_sell_cny_cents, handling_sell_cny_cents, active, created_at::text
+       FROM packing_carton_templates
+       WHERE active = true
+         AND ($1::uuid IS NULL OR warehouse_id IS NULL OR warehouse_id = $1)
+       ORDER BY code ASC`,
+      [warehouseId ?? null],
+    )
+  ).rows.map((r) => sanitizeCostRow(r, includeCost));
+  return {
+    items:
+      scoped === null
+        ? rows
+        : rows.filter((r) => !r.warehouse_id || scoped.includes(String(r.warehouse_id))),
+  };
+}
+
+export async function createCartonTemplate(db: DB, actor: Actor, rawInput: unknown) {
+  await requireStaffPermission(db, actor, "logistics.pick_pack");
+  const input = createCartonTemplateSchema.parse(rawInput ?? {});
+  if (input.warehouse_id) {
+    await assertWarehouseAccess(db, actor, input.warehouse_id);
+  }
+  const row = (
+    await db.query<Record<string, unknown>>(
+      `INSERT INTO packing_carton_templates (
+         warehouse_id, code, name_zh, name_en, length_cm, width_cm, height_cm,
+         tare_weight_g, material_cost_cny_cents, material_sell_cny_cents, handling_sell_cny_cents,
+         created_by
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+       RETURNING *`,
+      [
+        input.warehouse_id ?? null,
+        input.code,
+        input.name_zh,
+        input.name_en,
+        input.length_cm,
+        input.width_cm,
+        input.height_cm,
+        input.tare_weight_g,
+        input.material_cost_cny_cents,
+        input.material_sell_cny_cents,
+        input.handling_sell_cny_cents,
+        actor.id,
+      ],
+    )
+  ).rows[0]!;
+  await audit(db, actor, "create_packing_carton_template", "packing_carton_template", String(row.id), {
+    code: input.code,
+    warehouse_id: input.warehouse_id ?? null,
+  });
+  return row;
+}
+
+async function lockAndCheckItemsEligibility(
+  db: DB,
+  orgId: string,
+  itemIds: string[],
+  opts: { preReportExitReason?: PreReportExitReason },
+) {
+  const uniqueIds = [...new Set(itemIds)].sort();
+  guard(uniqueIds.length === itemIds.length && uniqueIds.length > 0, "INVALID_REQUEST", "Duplicate or empty item_ids in request.", 422);
+
+  const items = (
+    await db.query<{
+      id: string;
+      org_id: string | null;
+      code: string;
+      package_id: string | null;
+      location_id: string | null;
+      parent_item_id: string | null;
+      custody_state: string;
+      identity_state: string;
+      condition_state: string;
+      commission_state: string | null;
+      warehouse_id: string | null;
+      location_code: string | null;
+      order_id: string | null;
+      order_state: string | null;
+      order_public_no: string | null;
+      expected_item_id: string | null;
+    }>(
+      `SELECT w.id, w.org_id, w.code, w.package_id, w.location_id, w.parent_item_id,
+              w.custody_state, w.identity_state, w.condition_state, w.commission_state,
+              COALESCE(sl.warehouse_id, p.warehouse_id) AS warehouse_id,
+              sl.code AS location_code,
+              ol.order_id, o.state AS order_state, o.public_no AS order_public_no,
+              l.expected_item_id
+       FROM warehouse_items w
+       LEFT JOIN storage_locations sl ON sl.id = w.location_id
+       LEFT JOIN packages p ON p.id = w.package_id
+       LEFT JOIN order_line_item_links l ON l.item_id = w.id AND l.unlinked_at IS NULL
+       LEFT JOIN order_lines ol ON ol.id = l.order_line_id
+       LEFT JOIN orders o ON o.id = ol.order_id
+       WHERE w.id = ANY($1::uuid[])
+       ORDER BY w.id ASC
+       FOR UPDATE OF w`,
+      [uniqueIds],
+    )
+  ).rows;
+
+  // Deduplicate in case an item had multiple lines, keeping sorted order
+  const itemById = new Map<string, (typeof items)[number]>();
+  for (const row of items) {
+    if (!itemById.has(row.id)) itemById.set(row.id, row);
+  }
+  guard(itemById.size === uniqueIds.length, "NOT_FOUND", "One or more warehouse items do not exist.", 404);
+  const lockedItems = uniqueIds.map((id) => itemById.get(id)!);
+
+  for (const it of lockedItems) {
+    if (it.org_id !== orgId) {
+      throw new Problem(
+        "CROSS_ORG_CONSOLIDATION_FORBIDDEN",
+        "Items belonging to a different customer organization cannot be consolidated or dispatched together.",
+        403,
+      );
+    }
+    if (!["received", "stored"].includes(it.custody_state) || it.parent_item_id) {
+      throw new Problem(
+        "ITEM_FROZEN_OR_BLOCKED",
+        `Item '${it.code}' is not in dispatchable warehouse custody (${it.custody_state}).`,
+        409,
+      );
+    }
+    if (it.identity_state === "quarantined") {
+      throw new Problem(
+        "ITEM_FROZEN_OR_BLOCKED",
+        `Item '${it.code}' is quarantined and cannot be scheduled for dispatch.`,
+        409,
+      );
+    }
+  }
+
+  await assertItemsOutsideQuarantine(db, uniqueIds, "ITEM_FROZEN_OR_BLOCKED");
+  await assertItemNotFrozen(db, uniqueIds, "ITEM_FROZEN_OR_BLOCKED");
+
+  // Double-lock prevention across dispatch_batch_items & disposition_requests
+  const activeBatchDup = (
+    await db.query<{ item_id: string }>(
+      `SELECT item_id FROM dispatch_batch_items WHERE item_id = ANY($1::uuid[]) AND released_at IS NULL LIMIT 1`,
+      [uniqueIds],
+    )
+  ).rows[0];
+  if (activeBatchDup) {
+    throw new Problem(
+      "ITEM_ALREADY_LOCKED_FOR_DISPATCH",
+      "An item is already locked in an active dispatch batch and cannot be double-picked.",
+      409,
+    );
+  }
+  const activeDispDup = (
+    await db.query<{ item_id: string }>(
+      `SELECT item_id FROM disposition_requests
+       WHERE item_id = ANY($1::uuid[]) AND state NOT IN ('completed', 'cancelled')
+       LIMIT 1`,
+      [uniqueIds],
+    )
+  ).rows[0];
+  if (activeDispDup) {
+    throw new Problem(
+      "ITEM_ALREADY_LOCKED_FOR_DISPATCH",
+      "An item already has an active handling instruction.",
+      409,
+    );
+  }
+
+  // Golden sample benchmark or legacy reference lock check
+  const goldenLock = (
+    await db.query<{ id: string }>(
+      `SELECT id FROM golden_sample_benchmarks
+       WHERE item_id = ANY($1::uuid[])
+         AND state IN ('qa_approved', 'sealed', 'contract_pending_payment', 'active', 'frozen')
+       LIMIT 1`,
+      [uniqueIds],
+    )
+  ).rows[0];
+  if (goldenLock) {
+    throw new Problem(
+      "ITEM_FROZEN_OR_BLOCKED",
+      "Golden sample benchmark items must be retired/retrieved through the custody flow before normal dispatch.",
+      409,
+    );
+  }
+  const refLock = (
+    await db.query<{ id: string }>(
+      `SELECT id FROM reference_samples
+       WHERE item_id = ANY($1::uuid[]) AND state IN ('active', 'pending_safe_storage') AND expires_at > now()
+       LIMIT 1`,
+      [uniqueIds],
+    )
+  ).rows[0];
+  if (refLock) {
+    throw new Problem(
+      "ITEM_FROZEN_OR_BLOCKED",
+      "Reference sample lock must be released before outbound dispatch.",
+      409,
+    );
+  }
+
+  // Order blocks / hold / active payment dispute check
+  const orderIds = Array.from(new Set(lockedItems.map((i) => i.order_id).filter((v): v is string => Boolean(v))));
+  if (orderIds.length > 0) {
+    const heldOrder = lockedItems.find((i) => i.order_state === "on_hold");
+    if (heldOrder) {
+      throw new Problem(
+        "ITEM_FROZEN_OR_BLOCKED",
+        `Order '${heldOrder.order_public_no ?? heldOrder.order_id}' is on hold and cannot be dispatched.`,
+        409,
+      );
+    }
+    const openBlock = (
+      await db.query<{ reason: string }>(
+        `SELECT reason FROM order_blocks WHERE order_id = ANY($1::uuid[]) AND resolved_at IS NULL LIMIT 1`,
+        [orderIds],
+      )
+    ).rows[0];
+    if (openBlock) {
+      throw new Problem(
+        "ITEM_FROZEN_OR_BLOCKED",
+        `Linked order has an active freeze/block (${openBlock.reason}).`,
+        409,
+      );
+    }
+    const openDispute = (
+      await db.query<{ provider_id: string }>(
+        `SELECT d.provider_id
+         FROM inspection_quotes iq
+         JOIN charge_items c ON c.inspection_quote_id = iq.id
+         JOIN payments p ON p.charge_item_id = c.id
+         JOIN payment_disputes d ON d.payment_id = p.id
+         WHERE iq.order_id = ANY($1::uuid[]) AND d.state <> 'resolved_by_staff'
+         LIMIT 1`,
+        [orderIds],
+      )
+    ).rows[0];
+    if (openDispute) {
+      throw new Problem("ITEM_FROZEN_OR_BLOCKED", "Linked inspection order has an unresolved payment dispute.", 409);
+    }
+    const billingDisputeOrRec = (
+      await db.query<{ id: string }>(
+        `SELECT r.id
+         FROM receivable_obligations r
+         WHERE (r.order_id = ANY($1::uuid[]) OR r.warehouse_item_id = ANY($2::uuid[]))
+           AND r.state = 'disputed'
+         UNION ALL
+         SELECT bd.id
+         FROM billing_disputes bd
+         JOIN billing_statement_items bsi ON bsi.statement_id = bd.statement_id
+         JOIN receivable_obligations ro ON ro.id = bsi.obligation_id
+         WHERE (ro.order_id = ANY($1::uuid[]) OR ro.warehouse_item_id = ANY($2::uuid[]))
+           AND bd.resolved_by IS NULL
+         LIMIT 1`,
+        [orderIds, uniqueIds],
+      )
+    ).rows[0];
+    if (billingDisputeOrRec) {
+      throw new Problem("ITEM_FROZEN_OR_BLOCKED", "Linked receivable or billing statement has an active dispute.", 409);
+    }
+  } else {
+    const itemRecDispute = (
+      await db.query<{ id: string }>(
+        `SELECT r.id
+         FROM receivable_obligations r
+         WHERE r.warehouse_item_id = ANY($1::uuid[])
+           AND r.state = 'disputed'
+         UNION ALL
+         SELECT bd.id
+         FROM billing_disputes bd
+         JOIN billing_statement_items bsi ON bsi.statement_id = bd.statement_id
+         JOIN receivable_obligations ro ON ro.id = bsi.obligation_id
+         WHERE ro.warehouse_item_id = ANY($1::uuid[])
+           AND bd.resolved_by IS NULL
+         LIMIT 1`,
+        [uniqueIds],
+      )
+    ).rows[0];
+    if (itemRecDispute) {
+      throw new Problem("ITEM_FROZEN_OR_BLOCKED", "Warehouse item has an active disputed receivable or billing statement.", 409);
+    }
+  }
+
+  // Report completion vs Pre-Report Legal Exit gate (R07)
+  if (!opts.preReportExitReason) {
+    for (const it of lockedItems) {
+      if (!it.order_id) {
+        throw new Problem(
+          "PRE_REPORT_EXIT_INVALID",
+          `Uncommissioned item '${it.code}' requires an authorized pre_report_exit_reason.`,
+          422,
+        );
+      }
+      const orderReady = ["report_ready", "action_pending", "cancelled", "closed"].includes(it.order_state ?? "");
+      if (!orderReady) {
+        const pubRel = (
+          await db.query<{ id: string }>(
+            `SELECT r.id
+             FROM report_publish_releases r
+             WHERE r.order_id = $1
+               AND NOT EXISTS (
+                 SELECT 1 FROM report_release_status_overrides ov
+                 WHERE ov.release_id = r.id AND ov.status = 'revoked'
+               )
+             LIMIT 1`,
+            [it.order_id],
+          )
+        ).rows[0];
+        if (!pubRel) {
+          throw new Problem(
+            "PRE_REPORT_EXIT_INVALID",
+            `Order '${it.order_public_no ?? it.order_id}' has no published report yet; specify a valid pre_report_exit_reason or complete inspection.`,
+            409,
+          );
+        }
+      }
+    }
+  } else {
+    for (const it of lockedItems) {
+      if (opts.preReportExitReason === "uncommissioned_item") {
+        guard(
+          !it.order_id ||
+            ["uncommissioned", "extra_overage", "wrong_item_hold", "unmatched_isolated"].includes(
+              it.commission_state ?? "",
+            ),
+          "PRE_REPORT_EXIT_INVALID",
+          `Item '${it.code}' is commissioned under an active inspection order and cannot use 'uncommissioned_item' exit.`,
+          409,
+        );
+      } else if (opts.preReportExitReason === "wrong_item_received") {
+        const hasExc = it.order_id
+          ? (
+              await db.query<{ id: string }>(
+                `SELECT e.id FROM inspection_task_exceptions e
+                 JOIN inspection_tasks t ON t.id = e.task_id
+                 JOIN order_lines ol ON ol.id = t.order_line_id
+                 WHERE ol.order_id = $1 AND e.status = 'open'
+                 LIMIT 1`,
+                [it.order_id],
+              )
+            ).rows[0]
+          : undefined;
+        guard(
+          ["wrong_item_hold", "unmatched_isolated", "extra_overage"].includes(it.commission_state ?? "") ||
+            it.identity_state === "mismatch" ||
+            Boolean(hasExc),
+          "PRE_REPORT_EXIT_INVALID",
+          `Item '${it.code}' has no recorded wrong-item or identity-mismatch evidence for 'wrong_item_received' exit.`,
+          409,
+        );
+      } else if (opts.preReportExitReason === "over_received_surplus") {
+        guard(
+          ["extra_overage", "uncommissioned"].includes(it.commission_state ?? "") || it.order_state === "cancelled",
+          "PRE_REPORT_EXIT_INVALID",
+          `Item '${it.code}' is not surplus/over-received inventory.`,
+          409,
+        );
+      } else if (opts.preReportExitReason === "cancelled_before_inspection") {
+        const completedTasks = it.order_id
+          ? (
+              await db.query<{ id: string }>(
+                `SELECT t.id FROM inspection_tasks t
+                 JOIN order_lines ol ON ol.id = t.order_line_id
+                 WHERE ol.order_id = $1 AND t.state IN ('SUBMITTED', 'QA_APPROVED')
+                 LIMIT 1`,
+                [it.order_id],
+              )
+            ).rows[0]
+          : undefined;
+        guard(
+          it.order_state === "cancelled" && !completedTasks,
+          "PRE_REPORT_EXIT_INVALID",
+          `Item '${it.code}' requires pre-inspection cancelled order status for 'cancelled_before_inspection'.`,
+          409,
+        );
+      } else if (opts.preReportExitReason === "uninspectable_item") {
+        const openUninsp = it.order_id
+          ? (
+              await db.query<{ id: string }>(
+                `SELECT id FROM inspection_task_exceptions
+                 WHERE order_id = $1
+                   AND status IN ('open', 'escalated')
+                   AND exception_type IN ('uninspectable', 'sample_damage_discovered', 'destructive_test_blocked')
+                 LIMIT 1`,
+                [it.order_id],
+              )
+            ).rows[0]
+          : undefined;
+        guard(
+          ["damaged", "unusable"].includes(it.condition_state) || Boolean(openUninsp),
+          "PRE_REPORT_EXIT_INVALID",
+          `Item '${it.code}' does not qualify for 'uninspectable_item' pre-report exit.`,
+          409,
+        );
+      } else if (opts.preReportExitReason === "scope_change_declined") {
+        const declinedRev = it.order_id
+          ? (
+              await db.query<{ id: string }>(
+                `SELECT id FROM scope_revisions WHERE order_id = $1 AND accepted_at IS NULL LIMIT 1`,
+                [it.order_id],
+              )
+            ).rows[0]
+          : undefined;
+        guard(
+          it.order_state === "on_hold" || it.order_state === "cancelled" || Boolean(declinedRev),
+          "PRE_REPORT_EXIT_INVALID",
+          `Item '${it.code}' does not have an order hold, cancellation, or scope revision supporting 'scope_change_declined'.`,
+          409,
+        );
+      }
+    }
+  }
+
+  guard(
+    lockedItems.every((i) => Boolean(i.warehouse_id)),
+    "INVALID_REQUEST",
+    "All outbound items must have a verified warehouse location or inbound package warehouse.",
+    422,
+  );
+  const warehouseIds = Array.from(new Set(lockedItems.map((i) => i.warehouse_id!)));
+  guard(
+    warehouseIds.length === 1,
+    "INVALID_REQUEST",
+    "All items in a consolidated pick-pack job must reside in the same fulfillment warehouse.",
+    422,
+  );
+
+  return { lockedItems, warehouseId: warehouseIds[0]! };
+}
+
+export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, rawInput: unknown) {
+  const input = consolidateDispatchSchema.parse(rawInput ?? {});
+  let orgId: string;
+  if (actor.kind === "customer") {
+    await requireCustomerActive(db, actor);
+    orgId = organization(actor);
+    guard(!input.org_id || input.org_id === orgId, "FORBIDDEN", "Cannot consolidate items for another organization.", 403);
+  } else {
+    await requireStaffPermission(db, actor, "logistics.pick_pack");
+    guard(input.org_id, "INVALID_REQUEST", "Staff consolidation/pre-report exit requires org_id.", 422);
+    orgId = input.org_id!;
+  }
+
+  await lock(db, `org:${orgId}`);
+
+  const { lockedItems, warehouseId } = await lockAndCheckItemsEligibility(db, orgId, input.item_ids, {
+    preReportExitReason: input.pre_report_exit_reason,
+  });
+  if (actor.kind === "staff") {
+    await assertWarehouseAccess(db, actor, warehouseId);
+  }
+
+  const channelPolicy = await readWarehouseChannelPolicyInternal(db, warehouseId);
+  const channelEnabled = Boolean(channelPolicy[input.exit_channel]);
+  if (!channelEnabled) {
+    throw new Problem(
+      "DISPATCH_CHANNEL_DISABLED",
+      `Outbound channel '${input.exit_channel}' is disabled for warehouse '${warehouseId}'.`,
+      409,
+    );
+  }
+
+  // Prepaid label return validation: customers cannot self-verify prepaid labels!
+  let sanitizedPrepaidLabelInfo: Record<string, unknown> | null = null;
+  if (input.prepaid_label_info) {
+    guard(
+      input.exit_channel === "return_to_seller",
+      "INVALID_REQUEST",
+      "Prepaid seller label metadata is only valid for 'return_to_seller'.",
+      422,
+    );
+    if (input.prepaid_label_info.return_deadline_at) {
+      guard(
+        new Date(input.prepaid_label_info.return_deadline_at).getTime() > Date.now(),
+        "RETURN_DEADLINE_EXPIRED",
+        "Seller return deadline has already passed; confirm an extended deadline with the seller first.",
+        409,
+      );
+    }
+    if (input.prepaid_label_info.prepaid_label_media_id) {
+      const m = (
+        await db.query<{ id: string; org_id: string | null }>(
+          `SELECT id, org_id FROM media_assets WHERE id = $1`,
+          [input.prepaid_label_info.prepaid_label_media_id],
+        )
+      ).rows[0];
+      guard(m && (!m.org_id || m.org_id === orgId), "NOT_FOUND", "Prepaid label media asset not found in organization.", 404);
+    }
+    sanitizedPrepaidLabelInfo = {
+      ...input.prepaid_label_info,
+      verified: actor.kind === "staff" ? Boolean(input.prepaid_label_info.verified) : false,
+      ...(actor.kind === "staff" && input.prepaid_label_info.verified
+        ? { verified_by: actor.id, verified_at: new Date().toISOString() }
+        : { status: "submitted_pending_staff_verify" }),
+    };
+  }
+
+  // Destination resolution via customer address book/snapshot or verified payload (without requiring standalone member_code)
+  let addressBookId: string | null = input.address_book_id ?? null;
+  let addressSnapshotId: string | null = input.address_snapshot_id ?? null;
+  let destinationSnapshot: Record<string, unknown>;
+  const legacyAction = mapExitChannelToLegacyAction(input.exit_channel);
+
+  if (input.address_book_id || input.address_snapshot_id) {
+    const resolved = await resolveAddressForDispatch(db, orgId, legacyAction, {
+      address_book_id: input.address_book_id,
+      address_snapshot_id: input.address_snapshot_id,
+    });
+    addressBookId = resolved.address_book_id;
+    addressSnapshotId = resolved.address_snapshot_id;
+    destinationSnapshot = resolved.destination;
+  } else {
+    guard(
+      input.destination,
+      "DESTINATION_INCOMPLETE",
+      "Provide an address_book_id, address_snapshot_id, or full destination recipient, phone, and address.",
+      422,
+    );
+    destinationSnapshot = {
+      recipient: input.destination!.recipient,
+      phone: input.destination!.phone,
+      address: input.destination!.address,
+      ...(input.destination!.member_code ? { member_code: input.destination!.member_code } : {}),
+      ...(input.destination!.province_id ? { province_id: input.destination!.province_id } : {}),
+      ...(input.destination!.prefecture_id ? { prefecture_id: input.destination!.prefecture_id } : {}),
+      ...(input.destination!.county_id ? { county_id: input.destination!.county_id } : {}),
+      ...(input.destination!.township_id ? { township_id: input.destination!.township_id } : {}),
+    };
+  }
+
+  const returnInfoSnapshot =
+    legacyAction === "return_to_seller"
+      ? {
+          requested_from_seller: true,
+          customer_pays_shipping: !(sanitizedPrepaidLabelInfo?.verified === true),
+          ...(sanitizedPrepaidLabelInfo ?? {}),
+        }
+      : null;
+
+  const batchRow = await one<{ id: string; revision: number }>(
+    db,
+    `INSERT INTO dispatch_batches (org_id, destination_snapshot, address_snapshot_id, action, revision, state)
+     VALUES ($1,$2::jsonb,$3,$4,1,'confirmed')
+     RETURNING id, revision`,
+    [orgId, canonicalJson(destinationSnapshot), addressSnapshotId, legacyAction],
+  );
+
+  for (const it of lockedItems) {
+    const disp = await one<{ id: string }>(
+      db,
+      `INSERT INTO disposition_requests (
+         org_id, item_id, action, destination, return_info, authorization_snapshot, state, created_by
+       ) VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6::jsonb,'requested',$7)
+       RETURNING id`,
+      [
+        orgId,
+        it.id,
+        legacyAction,
+        canonicalJson(destinationSnapshot),
+        returnInfoSnapshot ? canonicalJson(returnInfoSnapshot) : null,
+        canonicalJson({
+          authorized_by: actor.id,
+          authorized_at: new Date().toISOString(),
+          exit_channel: input.exit_channel,
+          pre_report_exit_reason: input.pre_report_exit_reason ?? null,
+          prepaid_label: sanitizedPrepaidLabelInfo?.verified === true,
+          customer_note: input.customer_note ?? null,
+        }),
+        actor.id,
+      ],
+    );
+    await db.query(
+      `INSERT INTO dispatch_batch_items (batch_id, item_id, disposition_id, org_id)
+       VALUES ($1,$2,$3,$4)`,
+      [batchRow.id, it.id, disp.id, orgId],
+    );
+  }
+
+  if (addressSnapshotId) {
+    await recordAddressUsage(db, {
+      orgId,
+      addressBookId,
+      addressSnapshotId,
+      entityType: "dispatch_batch",
+      entityId: batchRow.id,
+      actorId: actor.id,
+      note: `consolidate:${input.exit_channel}`,
+    });
+  }
+
+  const jobId = uuid();
+  const jobCode = `PKJ-${uuid().slice(0, 10).toUpperCase()}`;
+  const jobRow = (
+    await db.query<Record<string, unknown>>(
+      `INSERT INTO outbound_pick_pack_jobs (
+         id, job_code, org_id, warehouse_id, dispatch_batch_id, exit_channel,
+         pre_report_exit_reason, prepaid_label_info, address_snapshot_id,
+         destination_snapshot, status, created_by
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10::jsonb,'pick_queued',$11)
+       RETURNING *`,
+      [
+        jobId,
+        jobCode,
+        orgId,
+        warehouseId,
+        batchRow.id,
+        input.exit_channel,
+        input.pre_report_exit_reason ?? null,
+        sanitizedPrepaidLabelInfo ? canonicalJson(sanitizedPrepaidLabelInfo) : null,
+        addressSnapshotId,
+        canonicalJson(destinationSnapshot),
+        actor.id,
+      ],
+    )
+  ).rows[0]!;
+
+  // Location-sorted pick list
+  const pickList = [...lockedItems]
+    .sort((a, b) => {
+      const locA = a.location_code ?? "ZZZ";
+      const locB = b.location_code ?? "ZZZ";
+      return locA !== locB ? locA.localeCompare(locB) : a.code.localeCompare(b.code);
+    })
+    .map((it, idx) => ({
+      pick_sequence: idx + 1,
+      item_id: it.id,
+      item_code: it.code,
+      order_id: it.order_id,
+      order_public_no: it.order_public_no,
+      location_code: it.location_code,
+      condition_state: it.condition_state,
+      picked: false,
+    }));
+
+  await audit(db, actor, "create_cross_order_consolidation_plan", "outbound_pick_pack_job", jobId, {
+    job_code: jobCode,
+    batch_id: batchRow.id,
+    item_count: lockedItems.length,
+    exit_channel: input.exit_channel,
+    pre_report_exit_reason: input.pre_report_exit_reason ?? null,
+  });
+
+  return {
+    job: jobRow,
+    dispatch_batch_id: batchRow.id,
+    pick_list: pickList,
+  };
+}
+
+async function resolveCanReadCost(db: DB, actor: Actor): Promise<boolean> {
+  if (actor.kind !== "staff") return false;
+  if (actor.roles.includes("super_admin")) return true;
+  const eff = await computeEffectiveStaffPermissions(db, actor);
+  return (
+    eff.permissions.includes("logistics.cost_read" as never) ||
+    eff.permissions.includes("finance.read_cost_profit" as never)
+  );
+}
+
+function sanitizeCostRow<T extends Record<string, unknown>>(row: T, includeCost: boolean): T {
+  const base = stripSensitiveFreightCostFields(row, includeCost);
+  if (includeCost) return base;
+  const copy = { ...base };
+  delete copy.packing_material_cost_cny_cents;
+  delete copy.material_cost_cny_cents;
+  return copy;
+}
+
+async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includeCost: boolean) {
+  const jobId = String(jobRow.id);
+  const batchId = String(jobRow.dispatch_batch_id);
+
+  const items = (
+    await db.query<{
+      item_id: string;
+      item_code: string;
+      custody_state: string;
+      condition_state: string;
+      location_code: string | null;
+      order_id: string | null;
+      order_public_no: string | null;
+    }>(
+      `SELECT dbi.item_id, w.code AS item_code, w.custody_state, w.condition_state,
+              sl.code AS location_code, ol.order_id, o.public_no AS order_public_no
+       FROM dispatch_batch_items dbi
+       JOIN warehouse_items w ON w.id = dbi.item_id
+       LEFT JOIN storage_locations sl ON sl.id = w.location_id
+       LEFT JOIN order_line_item_links l ON l.item_id = w.id AND l.unlinked_at IS NULL
+       LEFT JOIN order_lines ol ON ol.id = l.order_line_id
+       LEFT JOIN orders o ON o.id = ol.order_id
+       WHERE dbi.batch_id = $1 AND dbi.released_at IS NULL
+       ORDER BY sl.code ASC NULLS LAST, w.code ASC`,
+      [batchId],
+    )
+  ).rows;
+
+  const scanEvents = (
+    await db.query<Record<string, unknown>>(
+      `SELECT id, item_id, carton_id, event_type, scanned_code, expected_location_code, note, actor_id, created_at::text
+       FROM outbound_pick_scan_events
+       WHERE job_id = $1
+       ORDER BY created_at ASC`,
+      [jobId],
+    )
+  ).rows;
+
+  const pickedSet = new Set(
+    scanEvents.filter((e) => e.event_type === "pick_scan_ok" && e.item_id).map((e) => String(e.item_id)),
+  );
+
+  const rawCartons = (
+    await db.query<Record<string, unknown>>(
+      `SELECT id, job_id, batch_id, org_id, carton_no, carton_index, carton_template_id,
+              item_ids, actual_weight_g, tare_weight_g, length_cm::float8, width_cm::float8,
+              height_cm::float8, volume_cbm::float8, weigh_source, weigh_confirmed_at::text,
+              weigh_confirmed_by, seal_photo_media_ids, packing_material_cny_cents,
+              packing_material_cost_cny_cents, internal_label_code, status, created_at::text
+       FROM outbound_pick_pack_cartons
+       WHERE job_id = $1
+       ORDER BY carton_index ASC`,
+      [jobId],
+    )
+  ).rows;
+  const cartons = rawCartons.map((c) => sanitizeCostRow(c, includeCost));
+
+  const quote = jobRow.active_quote_version_id
+    ? (
+        await db.query<Record<string, unknown>>(
+          `SELECT id, batch_id, revision, freight_quote_snapshot_id, snapshot, amount_cents, expires_at::text, accepted_at::text
+           FROM dispatch_quote_versions
+           WHERE id = $1`,
+          [jobRow.active_quote_version_id],
+        )
+      ).rows[0] ?? null
+    : null;
+
+  const recIds = Array.isArray(jobRow.active_receivable_ids) ? (jobRow.active_receivable_ids as string[]) : [];
+  const receivables = recIds.length
+    ? (
+        await db.query<Record<string, unknown>>(
+          `SELECT id, obligation_no, purpose, state, currency, amount_cents, paid_cents, refunded_cents,
+                  quote_version_id, quote_expires_at::text, description_en, description_zh, created_at::text
+           FROM receivable_obligations
+           WHERE id = ANY($1::uuid[])
+           ORDER BY created_at ASC`,
+          [recIds],
+        )
+      ).rows
+    : [];
+
+  return {
+    job: jobRow,
+    pick_list: items.map((it, idx) => ({
+      ...it,
+      pick_sequence: idx + 1,
+      picked: pickedSet.has(it.item_id),
+    })),
+    cartons,
+    scan_events: scanEvents,
+    active_quote: quote,
+    receivables,
+  };
+}
+
+export async function listStaffPickPackJobs(db: DB, actor: Actor, rawQuery: unknown = {}) {
+  await requireStaffPermission(db, actor, "logistics.pick_pack");
+  const q = listPickPackJobsSchema.parse(rawQuery ?? {});
+  if (q.warehouse_id) {
+    await assertWarehouseAccess(db, actor, q.warehouse_id);
+  }
+  const scoped = await resolveScopedWarehouses(db, actor);
+  const rows = (
+    await db.query<Record<string, unknown>>(
+      `SELECT j.*, db.state AS batch_state, db.action AS batch_action,
+              (SELECT count(*)::int FROM dispatch_batch_items dbi WHERE dbi.batch_id = j.dispatch_batch_id AND dbi.released_at IS NULL) AS item_count
+       FROM outbound_pick_pack_jobs j
+       JOIN dispatch_batches db ON db.id = j.dispatch_batch_id
+       WHERE ($1::text IS NULL OR j.status = $1)
+         AND ($2::uuid IS NULL OR j.warehouse_id = $2)
+       ORDER BY j.created_at DESC
+       LIMIT 100`,
+      [q.status ?? null, q.warehouse_id ?? null],
+    )
+  ).rows;
+  return {
+    items:
+      scoped === null
+        ? rows
+        : rows.filter((r) => scoped.includes(String(r.warehouse_id))),
+  };
+}
+
+export async function getPickPackJobDetail(db: DB, actor: Actor, jobId: string) {
+  await requireStaffPermission(db, actor, "logistics.pick_pack");
+  const job = (
+    await db.query<Record<string, unknown>>(`SELECT * FROM outbound_pick_pack_jobs WHERE id = $1`, [jobId])
+  ).rows[0];
+  guard(job, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
+  await assertWarehouseAccess(db, actor, String(job.warehouse_id));
+  const canCost = await resolveCanReadCost(db, actor);
+  return loadJobFullDetail(db, job, canCost);
+}
+
+export async function recordPickScan(db: DB, actor: Actor, jobId: string, rawInput: unknown) {
+  await requireStaffPermission(db, actor, "logistics.pick_pack");
+  const input = recordPickScanSchema.parse(rawInput ?? {});
+
+  const job = (
+    await db.query<Record<string, unknown>>(
+      `SELECT * FROM outbound_pick_pack_jobs WHERE id = $1 FOR UPDATE`,
+      [jobId],
+    )
+  ).rows[0];
+  guard(job, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
+  await assertWarehouseAccess(db, actor, String(job.warehouse_id));
+  guard(
+    !["cancelled", "superseded", "quoted_pending_payment"].includes(String(job.status)),
+    "INVALID_STATE",
+    `Cannot pick scan while job is in state '${job.status}'.`,
+    409,
+  );
+
+  const authorizedRows = (
+    await db.query<{ item_id: string; item_code: string; location_code: string | null }>(
+      `SELECT dbi.item_id, w.code AS item_code, sl.code AS location_code
+       FROM dispatch_batch_items dbi
+       JOIN warehouse_items w ON w.id = dbi.item_id
+       LEFT JOIN storage_locations sl ON sl.id = w.location_id
+       WHERE dbi.batch_id = $1 AND dbi.released_at IS NULL`,
+      [job.dispatch_batch_id],
+    )
+  ).rows;
+
+  const normalizedScan = input.scanned_code.trim();
+  const matched = authorizedRows.find(
+    (r) =>
+      r.item_id === normalizedScan ||
+      r.item_code.toUpperCase() === normalizedScan.toUpperCase(),
+  );
+
+  if (!matched || (input.expected_item_id && matched.item_id !== input.expected_item_id)) {
+    throw new MisPickError(
+      `Scanned item '${normalizedScan}' does not match the authorized pick list for job '${job.job_code}'.`,
+      {
+        job_id: String(job.id),
+        batch_id: String(job.dispatch_batch_id),
+        org_id: String(job.org_id),
+        item_id: matched?.item_id ?? null,
+        scanned_code: normalizedScan,
+        note: input.note ?? "Scanned item does not belong to authorized pick list.",
+        actor_id: actor.id,
+      },
+    );
+  }
+
+  const alreadyScanned = (
+    await db.query<{ id: string }>(
+      `SELECT id FROM outbound_pick_scan_events
+       WHERE job_id = $1 AND item_id = $2 AND event_type = 'pick_scan_ok'
+       LIMIT 1`,
+      [job.id, matched.item_id],
+    )
+  ).rows[0];
+
+  if (!alreadyScanned) {
+    await db.query(
+      `INSERT INTO outbound_pick_scan_events (
+         job_id, batch_id, org_id, item_id, event_type, scanned_code, expected_location_code, note, actor_id
+       ) VALUES ($1,$2,$3,$4,'pick_scan_ok',$5,$6,$7,$8)`,
+      [
+        job.id,
+        job.dispatch_batch_id,
+        job.org_id,
+        matched.item_id,
+        normalizedScan,
+        matched.location_code,
+        input.note ?? null,
+        actor.id,
+      ],
+    );
+  }
+
+  const updatedJob = (
+    await db.query<Record<string, unknown>>(
+      `UPDATE outbound_pick_pack_jobs
+       SET status = CASE WHEN status IN ('pick_queued', 'repack_required') THEN 'picking' ELSE status END,
+           updated_at = now()
+       WHERE id = $1
+       RETURNING *`,
+      [job.id],
+    )
+  ).rows[0]!;
+
+  const canCost = await resolveCanReadCost(db, actor);
+  return loadJobFullDetail(db, updatedJob, canCost);
+}
+
+/** Runs recordPickScan in TX and persists mis_pick_rejected out-of-transaction so it survives 409 rollback. */
+export async function recordPickScanIsolated(actor: Actor, jobId: string, rawInput: unknown) {
+  try {
+    return await transaction((db) => recordPickScan(db, actor, jobId, rawInput));
+  } catch (err) {
+    if (err instanceof MisPickError) {
+      const log = err.misPickLog;
+      await pool.query(
+        `INSERT INTO outbound_pick_scan_events (
+           job_id, batch_id, org_id, item_id, event_type, scanned_code, note, actor_id
+         ) VALUES ($1,$2,$3,$4,'mis_pick_rejected',$5,$6,$7)`,
+        [
+          log.job_id,
+          log.batch_id,
+          log.org_id,
+          log.item_id,
+          log.scanned_code,
+          log.note,
+          log.actor_id,
+        ],
+      );
+      throw new Problem(err.code, err.message, err.status);
+    }
+    throw err;
+  }
+}
+
+export async function verifyPrepaidSellerLabel(
+  db: DB,
+  actor: Actor,
+  jobId: string,
+  rawInput: unknown,
+) {
+  await requireStaffPermission(db, actor, "logistics.pick_pack");
+  const input = verifyPrepaidLabelSchema.parse(rawInput ?? {});
+  const job = (
+    await db.query<Record<string, unknown>>(
+      `SELECT * FROM outbound_pick_pack_jobs WHERE id = $1 FOR UPDATE`,
+      [jobId],
+    )
+  ).rows[0];
+  guard(job, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
+  await assertWarehouseAccess(db, actor, String(job.warehouse_id));
+  guard(job.exit_channel === "return_to_seller", "INVALID_STATE", "Prepaid label verification only applies to return_to_seller jobs.", 409);
+  guard(
+    !["cancelled", "superseded", "quoted_pending_payment"].includes(String(job.status)),
+    "INVALID_STATE",
+    `Cannot verify prepaid label in job status '${job.status}'.`,
+    409,
+  );
+  const existingInfo = (job.prepaid_label_info ?? null) as Record<string, unknown> | null;
+  guard(existingInfo && typeof existingInfo.waybill_no === "string", "NOT_FOUND", "No prepaid label was submitted for this job.", 404);
+
+  if (existingInfo.return_deadline_at && new Date(String(existingInfo.return_deadline_at)).getTime() <= Date.now()) {
+    throw new Problem("RETURN_DEADLINE_EXPIRED", "Seller return deadline has expired; obtain an updated seller authorization.", 409);
+  }
+  const mediaId = input.prepaid_label_media_id ?? (existingInfo.prepaid_label_media_id as string | undefined);
+  if (mediaId) {
+    const m = (
+      await db.query<{ id: string; org_id: string | null }>(`SELECT id, org_id FROM media_assets WHERE id = $1`, [mediaId])
+    ).rows[0];
+    guard(m && (!m.org_id || m.org_id === job.org_id), "NOT_FOUND", "Prepaid label media asset not found in organization.", 404);
+  }
+
+  const nextInfo = {
+    ...existingInfo,
+    ...(mediaId ? { prepaid_label_media_id: mediaId } : {}),
+    ...(input.seller_address_text ? { seller_address_text: input.seller_address_text } : {}),
+    verified: input.verified,
+    verified_by: actor.id,
+    verified_at: new Date().toISOString(),
+    verification_note: input.note,
+    status: input.verified ? "verified_by_staff" : "rejected_by_staff",
+  };
+  const updated = (
+    await db.query<Record<string, unknown>>(
+      `UPDATE outbound_pick_pack_jobs
+       SET prepaid_label_info = $2::jsonb,
+           updated_at = now()
+       WHERE id = $1
+       RETURNING *`,
+      [job.id, canonicalJson(nextInfo)],
+    )
+  ).rows[0]!;
+
+  await audit(db, actor, "verify_prepaid_seller_label", "outbound_pick_pack_job", String(job.id), {
+    verified: input.verified,
+    note: input.note,
+  });
+  const canCost = await resolveCanReadCost(db, actor);
+  return loadJobFullDetail(db, updated, canCost);
+}
+
+export async function upsertPackCarton(db: DB, actor: Actor, jobId: string, rawInput: unknown) {
+  await requireStaffPermission(db, actor, "logistics.pick_pack");
+  const input = upsertCartonSchema.parse(rawInput ?? {});
+
+  const job = (
+    await db.query<Record<string, unknown>>(
+      `SELECT * FROM outbound_pick_pack_jobs WHERE id = $1 FOR UPDATE`,
+      [jobId],
+    )
+  ).rows[0];
+  guard(job, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
+  await assertWarehouseAccess(db, actor, String(job.warehouse_id));
+  guard(
+    !["cancelled", "superseded", "quoted_pending_payment"].includes(String(job.status)),
+    "INVALID_STATE",
+    `Cannot pack cartons while job is in state '${job.status}'.`,
+    409,
+  );
+
+  const authorizedIds = (
+    await db.query<{ item_id: string }>(
+      `SELECT item_id FROM dispatch_batch_items WHERE batch_id = $1 AND released_at IS NULL`,
+      [job.dispatch_batch_id],
+    )
+  ).rows.map((r) => r.item_id);
+
+  const uniqueCartonItems = [...new Set(input.item_ids)];
+  guard(
+    uniqueCartonItems.length === input.item_ids.length &&
+      uniqueCartonItems.every((id) => authorizedIds.includes(id)),
+    "PACK_MISMATCH",
+    "All carton items must be distinct members of the dispatch batch.",
+    422,
+  );
+
+  // Check disjointness across other non-voided cartons in this job
+  const otherCartons = (
+    await db.query<{ id: string; item_ids: string[] }>(
+      `SELECT id, item_ids FROM outbound_pick_pack_cartons
+       WHERE job_id = $1 AND status <> 'voided' AND ($2::uuid IS NULL OR id <> $2)`,
+      [job.id, input.carton_id ?? null],
+    )
+  ).rows;
+  const usedElsewhere = new Set(otherCartons.flatMap((c) => c.item_ids));
+  guard(
+    !uniqueCartonItems.some((id) => usedElsewhere.has(id)),
+    "ITEM_ALREADY_LOCKED_FOR_DISPATCH",
+    "One or more items are already assigned to another active carton in this job.",
+    409,
+  );
+
+  let tplRow: {
+    id: string;
+    length_cm: number;
+    width_cm: number;
+    height_cm: number;
+    tare_weight_g: number;
+    material_cost_cny_cents: number;
+    material_sell_cny_cents: number;
+  } | undefined;
+  if (input.carton_template_id) {
+    tplRow = (
+      await db.query<{
+        id: string;
+        length_cm: number;
+        width_cm: number;
+        height_cm: number;
+        tare_weight_g: number;
+        material_cost_cny_cents: number;
+        material_sell_cny_cents: number;
+      }>(
+        `SELECT id, length_cm::float8, width_cm::float8, height_cm::float8, tare_weight_g,
+                material_cost_cny_cents, material_sell_cny_cents
+         FROM packing_carton_templates
+         WHERE id = $1 AND active = true AND (warehouse_id IS NULL OR warehouse_id = $2)`,
+        [input.carton_template_id, job.warehouse_id],
+      )
+    ).rows[0];
+    guard(tplRow, "NOT_FOUND", `Packing carton template '${input.carton_template_id}' not found.`, 404);
+  }
+
+  const lengthCm = input.length_cm ?? tplRow?.length_cm;
+  const widthCm = input.width_cm ?? tplRow?.width_cm;
+  const heightCm = input.height_cm ?? tplRow?.height_cm;
+  const actualWeightG = input.actual_weight_g;
+  if (!lengthCm || !widthCm || !heightCm || !actualWeightG) {
+    throw new Problem(
+      "PACK_MEASUREMENTS_REQUIRED",
+      "Carton packing requires actual_weight_g and positive length_cm, width_cm, and height_cm.",
+      422,
+    );
+  }
+
+  const tareWeightG = input.tare_weight_g ?? tplRow?.tare_weight_g ?? 0;
+  const materialSellCny = input.packing_material_cny_cents ?? tplRow?.material_sell_cny_cents ?? 0;
+  const materialCostCny = input.packing_material_cost_cny_cents ?? tplRow?.material_cost_cny_cents ?? 0;
+  const volumeCbm = Number(((lengthCm * widthCm * heightCm) / 1_000_000).toFixed(6));
+
+  let savedCarton: Record<string, unknown>;
+  if (input.carton_id) {
+    const existing = (
+      await db.query<{ id: string; status: string }>(
+        `SELECT id, status FROM outbound_pick_pack_cartons WHERE id = $1 AND job_id = $2 FOR UPDATE`,
+        [input.carton_id, job.id],
+      )
+    ).rows[0];
+    guard(existing && existing.status === "open", "INVALID_STATE", "Only open cartons can be reassigned.", 409);
+    savedCarton = (
+      await db.query<Record<string, unknown>>(
+        `UPDATE outbound_pick_pack_cartons
+         SET carton_template_id = $2,
+             item_ids = $3::uuid[],
+             actual_weight_g = $4,
+             tare_weight_g = $5,
+             length_cm = $6,
+             width_cm = $7,
+             height_cm = $8,
+             volume_cbm = $9,
+             weigh_source = $10,
+             seal_photo_media_ids = $11::uuid[],
+             packing_material_cny_cents = $12,
+             packing_material_cost_cny_cents = $13,
+             updated_at = now()
+         WHERE id = $1
+         RETURNING *`,
+        [
+          existing.id,
+          tplRow?.id ?? null,
+          uniqueCartonItems,
+          actualWeightG,
+          tareWeightG,
+          lengthCm,
+          widthCm,
+          heightCm,
+          volumeCbm,
+          input.weigh_source,
+          input.seal_photo_media_ids ?? [],
+          materialSellCny,
+          materialCostCny,
+        ],
+      )
+    ).rows[0]!;
+    await db.query(
+      `INSERT INTO outbound_pick_scan_events (
+         job_id, batch_id, org_id, carton_id, event_type, scanned_code, note, actor_id
+       ) VALUES ($1,$2,$3,$4,'carton_reassigned',$5,$6,$7)`,
+      [job.id, job.dispatch_batch_id, job.org_id, existing.id, String(savedCarton.carton_no), `Items: ${uniqueCartonItems.length}`, actor.id],
+    );
+  } else {
+    const nextIdxRow = (
+      await db.query<{ n: number }>(
+        `SELECT coalesce(max(carton_index), 0)::int + 1 AS n FROM outbound_pick_pack_cartons WHERE job_id = $1`,
+        [job.id],
+      )
+    ).rows[0]!;
+    const cartonId = uuid();
+    const cartonNo = `OUT-${uuid().slice(0, 10).toUpperCase()}`;
+    const internalLabelCode = `LBL-${cartonNo}`;
+    savedCarton = (
+      await db.query<Record<string, unknown>>(
+        `INSERT INTO outbound_pick_pack_cartons (
+           id, job_id, batch_id, org_id, carton_no, carton_index, carton_template_id,
+           item_ids, actual_weight_g, tare_weight_g, length_cm, width_cm, height_cm, volume_cbm,
+           weigh_source, seal_photo_media_ids, packing_material_cny_cents,
+           packing_material_cost_cny_cents, internal_label_code, status
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::uuid[],$9,$10,$11,$12,$13,$14,$15,$16::uuid[],$17,$18,$19,'open')
+         RETURNING *`,
+        [
+          cartonId,
+          job.id,
+          job.dispatch_batch_id,
+          job.org_id,
+          cartonNo,
+          nextIdxRow.n,
+          tplRow?.id ?? null,
+          uniqueCartonItems,
+          actualWeightG,
+          tareWeightG,
+          lengthCm,
+          widthCm,
+          heightCm,
+          volumeCbm,
+          input.weigh_source,
+          input.seal_photo_media_ids ?? [],
+          materialSellCny,
+          materialCostCny,
+          internalLabelCode,
+        ],
+      )
+    ).rows[0]!;
+    await db.query(
+      `INSERT INTO outbound_pick_scan_events (
+         job_id, batch_id, org_id, carton_id, event_type, scanned_code, note, actor_id
+       ) VALUES ($1,$2,$3,$4,'carton_assigned',$5,$6,$7)`,
+      [job.id, job.dispatch_batch_id, job.org_id, cartonId, cartonNo, `Assigned ${uniqueCartonItems.length} item(s)`, actor.id],
+    );
+  }
+
+  await db.query(
+    `UPDATE outbound_pick_pack_jobs
+     SET status = CASE WHEN status IN ('pick_queued', 'picking', 'repack_required') THEN 'packing' ELSE status END,
+         updated_at = now()
+     WHERE id = $1`,
+    [job.id],
+  );
+
+  const canCost = await resolveCanReadCost(db, actor);
+  return { carton: sanitizeCostRow(savedCarton, canCost) };
+}
+
+export async function sealPackCarton(
+  db: DB,
+  actor: Actor,
+  jobId: string,
+  cartonId: string,
+  rawInput: unknown,
+) {
+  await requireStaffPermission(db, actor, "logistics.pick_pack");
+  const input = sealCartonSchema.parse(rawInput ?? {});
+
+  const job = (
+    await db.query<Record<string, unknown>>(
+      `SELECT * FROM outbound_pick_pack_jobs WHERE id = $1 FOR UPDATE`,
+      [jobId],
+    )
+  ).rows[0];
+  guard(job, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
+  await assertWarehouseAccess(db, actor, String(job.warehouse_id));
+  guard(
+    !["cancelled", "superseded", "quoted_pending_payment"].includes(String(job.status)),
+    "INVALID_STATE",
+    `Cannot seal cartons while job is in state '${job.status}'.`,
+    409,
+  );
+
+  const carton = (
+    await db.query<{
+      id: string;
+      status: string;
+      carton_no: string;
+      actual_weight_g: number;
+      length_cm: number;
+      width_cm: number;
+      height_cm: number;
+      weigh_source: string;
+      seal_photo_media_ids: string[];
+    }>(
+      `SELECT id, status, carton_no, actual_weight_g, length_cm::float8, width_cm::float8, height_cm::float8,
+              weigh_source, seal_photo_media_ids
+       FROM outbound_pick_pack_cartons
+       WHERE id = $1 AND job_id = $2
+       FOR UPDATE`,
+      [cartonId, job.id],
+    )
+  ).rows[0];
+  guard(carton, "NOT_FOUND", `Carton '${cartonId}' not found.`, 404);
+  guard(carton.status === "open", "INVALID_STATE", `Carton '${carton.carton_no}' is already ${carton.status}.`, 409);
+
+  const finalWeight = input.actual_weight_g ?? carton.actual_weight_g;
+  const finalL = input.length_cm ?? carton.length_cm;
+  const finalW = input.width_cm ?? carton.width_cm;
+  const finalH = input.height_cm ?? carton.height_cm;
+  const finalVol = Number(((finalL * finalW * finalH) / 1_000_000).toFixed(6));
+
+  if (finalWeight <= 0 || finalL <= 0 || finalW <= 0 || finalH <= 0) {
+    throw new Problem(
+      "PACK_MEASUREMENTS_REQUIRED",
+      "Confirmed positive weight and dimensions are required to seal a carton.",
+      422,
+    );
+  }
+
+  const sealed = (
+    await db.query<Record<string, unknown>>(
+      `UPDATE outbound_pick_pack_cartons
+       SET actual_weight_g = $2,
+           length_cm = $3,
+           width_cm = $4,
+           height_cm = $5,
+           volume_cbm = $6,
+           weigh_source = $7,
+           weigh_confirmed_at = now(),
+           weigh_confirmed_by = $8,
+           seal_photo_media_ids = $9::uuid[],
+           status = 'sealed',
+           updated_at = now()
+       WHERE id = $1
+       RETURNING *`,
+      [
+        carton.id,
+        finalWeight,
+        finalL,
+        finalW,
+        finalH,
+        finalVol,
+        input.weigh_source ?? carton.weigh_source,
+        actor.id,
+        input.seal_photo_media_ids ?? carton.seal_photo_media_ids,
+      ],
+    )
+  ).rows[0]!;
+
+  await db.query(
+    `INSERT INTO outbound_pick_scan_events (
+       job_id, batch_id, org_id, carton_id, event_type, scanned_code, note, actor_id
+     ) VALUES ($1,$2,$3,$4,'carton_sealed',$5,$6,$7)`,
+    [job.id, job.dispatch_batch_id, job.org_id, carton.id, carton.carton_no, `Weight ${finalWeight}g`, actor.id],
+  );
+
+  // Check if all authorized items are covered by sealed cartons
+  const authorizedIds = (
+    await db.query<{ item_id: string }>(
+      `SELECT item_id FROM dispatch_batch_items WHERE batch_id = $1 AND released_at IS NULL`,
+      [job.dispatch_batch_id],
+    )
+  ).rows.map((r) => r.item_id);
+  const allActiveCartons = (
+    await db.query<{ status: string; item_ids: string[] }>(
+      `SELECT status, item_ids FROM outbound_pick_pack_cartons WHERE job_id = $1 AND status <> 'voided'`,
+      [job.id],
+    )
+  ).rows;
+  const sealedItems = allActiveCartons.filter((c) => c.status === "sealed").flatMap((c) => c.item_ids);
+  const allOpenGone = allActiveCartons.every((c) => c.status === "sealed");
+  if (allOpenGone && sameItems(sealedItems, authorizedIds)) {
+    await db.query(
+      `UPDATE outbound_pick_pack_jobs SET status = 'weighed_ready_for_quote', updated_at = now() WHERE id = $1`,
+      [job.id],
+    );
+  }
+
+  const canCost = await resolveCanReadCost(db, actor);
+  return { carton: sanitizeCostRow(sealed, canCost) };
+}
+
+export async function issueActualPackFormalQuote(db: DB, actor: Actor, jobId: string, rawInput: unknown) {
+  await requireStaffPermission(db, actor, "logistics.quote");
+  const input = issuePackFormalQuoteSchema.parse(rawInput ?? {});
+
+  const job = (
+    await db.query<{
+      id: string;
+      job_code: string;
+      org_id: string;
+      warehouse_id: string;
+      dispatch_batch_id: string;
+      exit_channel: ExitChannel;
+      pre_report_exit_reason: PreReportExitReason | null;
+      prepaid_label_info: Record<string, unknown> | null;
+      address_snapshot_id: string | null;
+      destination_snapshot: Record<string, unknown>;
+      status: string;
+      revision: number;
+    }>(`SELECT * FROM outbound_pick_pack_jobs WHERE id = $1 FOR UPDATE`, [jobId])
+  ).rows[0];
+  guard(job, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
+  await assertWarehouseAccess(db, actor, job.warehouse_id);
+  guard(
+    job.status === "weighed_ready_for_quote" || job.status === "packing",
+    "PACKING_INCOMPLETE",
+    `Pick-pack job '${job.job_code}' cannot be quoted in status '${job.status}'.`,
+    409,
+  );
+
+  const authorizedIds = (
+    await db.query<{ item_id: string }>(
+      `SELECT item_id FROM dispatch_batch_items WHERE batch_id = $1 AND released_at IS NULL`,
+      [job.dispatch_batch_id],
+    )
+  ).rows.map((r) => r.item_id);
+
+  // Re-verify custody, order blocks & benchmark freezes before issuing formal quote
+  await assertItemsOutsideQuarantine(db, authorizedIds, "ITEM_FROZEN_OR_BLOCKED");
+  await assertItemNotFrozen(db, authorizedIds, "ITEM_FROZEN_OR_BLOCKED");
+  const openBlock = (
+    await db.query<{ reason: string }>(
+      `SELECT ob.reason
+       FROM order_line_item_links l
+       JOIN order_lines ol ON ol.id = l.order_line_id
+       JOIN order_blocks ob ON ob.order_id = ol.order_id AND ob.resolved_at IS NULL
+       WHERE l.item_id = ANY($1::uuid[]) AND l.unlinked_at IS NULL
+       LIMIT 1`,
+      [authorizedIds],
+    )
+  ).rows[0];
+  if (openBlock) {
+    throw new Problem("ITEM_FROZEN_OR_BLOCKED", `Cannot issue formal quote while order has active block (${openBlock.reason}).`, 409);
+  }
+
+  const cartons = (
+    await db.query<{
+      id: string;
+      carton_no: string;
+      status: string;
+      item_ids: string[];
+      actual_weight_g: number;
+      length_cm: number;
+      width_cm: number;
+      height_cm: number;
+      volume_cbm: number;
+      weigh_confirmed_at: string | null;
+      packing_material_cny_cents: number;
+      template_handling_sell_cny_cents: number;
+    }>(
+      `SELECT c.id, c.carton_no, c.status, c.item_ids, c.actual_weight_g,
+              c.length_cm::float8, c.width_cm::float8, c.height_cm::float8, c.volume_cbm::float8,
+              c.weigh_confirmed_at::text, c.packing_material_cny_cents,
+              COALESCE(t.handling_sell_cny_cents, 0) AS template_handling_sell_cny_cents
+       FROM outbound_pick_pack_cartons c
+       LEFT JOIN packing_carton_templates t ON t.id = c.carton_template_id
+       WHERE c.job_id = $1 AND c.status <> 'voided'
+       ORDER BY c.carton_index ASC`,
+      [job.id],
+    )
+  ).rows;
+
+  if (cartons.length === 0 || cartons.some((c) => c.status !== "sealed")) {
+    throw new Problem(
+      "PACKING_INCOMPLETE",
+      "Every active carton must be sealed with confirmed weight and dimensions before formal quoting.",
+      409,
+    );
+  }
+  const coveredItemIds = cartons.flatMap((c) => c.item_ids);
+  if (!sameItems(coveredItemIds, authorizedIds)) {
+    throw new Problem(
+      "PACKING_INCOMPLETE",
+      "Sealed cartons do not cover all authorized items in the dispatch batch.",
+      409,
+    );
+  }
+  if (cartons.some((c) => !c.weigh_confirmed_at || c.actual_weight_g <= 0 || c.length_cm <= 0 || c.width_cm <= 0 || c.height_cm <= 0)) {
+    throw new Problem(
+      "PACK_MEASUREMENTS_REQUIRED",
+      "Confirmed positive weight and dimensions are required on every carton.",
+      422,
+    );
+  }
+
+  const batchRow = await one<{ revision: number }>(
+    db,
+    `SELECT revision FROM dispatch_batches WHERE id = $1 FOR UPDATE`,
+    [job.dispatch_batch_id],
+  );
+
+  const totalMaterialCnyCents = cartons.reduce((sum, c) => sum + Number(c.packing_material_cny_cents ?? 0), 0);
+  const totalTemplateHandlingCnyCents = cartons.reduce((sum, c) => sum + Number(c.template_handling_sell_cny_cents ?? 0), 0);
+  const totalCartonFeesCnyCents = totalMaterialCnyCents + totalTemplateHandlingCnyCents;
+  const destSnap = job.destination_snapshot as Record<string, string | undefined>;
+  const parcelInputs = cartons.map((c) => ({
+    parcel_label: c.carton_no,
+    item_ids: c.item_ids,
+    weight_g: c.actual_weight_g,
+    length_cm: c.length_cm,
+    width_cm: c.width_cm,
+    height_cm: c.height_cm,
+  }));
+
+  const isVerifiedPrepaidReturn =
+    job.exit_channel === "return_to_seller" &&
+    Boolean(job.prepaid_label_info && job.prepaid_label_info.verified === true);
+
+  let quoteId: string;
+  let quoteExpiresAt: string;
+  let cnyPerUsdStr = "";
+  let carrierFreightUsdCents = 0;
+  let packingHandlingUsdCents = 0;
+  let quoteResponse: Record<string, unknown>;
+
+  if (isVerifiedPrepaidReturn) {
+    // Prepaid label supplied & staff-verified: $0 carrier freight, still converts carton material/handling via non-expired FX
+    const latestFx = (
+      await db.query<{ cny_per_usd: string }>(
+        `SELECT cny_per_usd::text FROM freight_fx_rates
+         WHERE pair = 'CNY_USD' AND status = 'active' AND effective_at <= now() AND expires_at > now()
+         ORDER BY effective_at DESC LIMIT 1`,
+      )
+    ).rows[0];
+    if (totalCartonFeesCnyCents > 0) {
+      guard(latestFx, "FREIGHT_FX_UNAVAILABLE", "No active non-expired CNY_USD exchange rate is available.", 422);
+      cnyPerUsdStr = latestFx.cny_per_usd;
+      packingHandlingUsdCents = Math.max(1, convertCnyCentsToUsdCents(totalCartonFeesCnyCents, cnyPerUsdStr));
+    } else if (latestFx) {
+      cnyPerUsdStr = latestFx.cny_per_usd;
+    }
+
+    const nextQuoteRev = (
+      await one<{ n: number }>(
+        db,
+        `SELECT coalesce(max(revision), 0)::int + 1 AS n FROM dispatch_quote_versions WHERE batch_id = $1`,
+        [job.dispatch_batch_id],
+      )
+    ).n;
+    const nextBatchRev = Math.max(batchRow.revision + 1, nextQuoteRev);
+    quoteExpiresAt = new Date(Date.now() + 72 * 3_600_000).toISOString();
+
+    const dq = await one<{ quote_id: string; revision: number; amount_cents: number }>(
+      db,
+      `INSERT INTO dispatch_quote_versions (
+         batch_id, revision, snapshot, amount_cents, expires_at
+       ) VALUES ($1,$2,$3::jsonb,$4,$5)
+       RETURNING id AS quote_id, revision, amount_cents`,
+      [
+        job.dispatch_batch_id,
+        nextBatchRev,
+        canonicalJson({
+          billing_mode: "prepaid_seller_label",
+          sell_cny_cents: totalCartonFeesCnyCents,
+          sell_usd_cents: packingHandlingUsdCents,
+          carrier_freight_usd_cents: 0,
+          packing_material_cny_cents: totalMaterialCnyCents,
+          carton_handling_cny_cents: totalTemplateHandlingCnyCents,
+          cny_per_usd: cnyPerUsdStr || null,
+          destination: job.destination_snapshot,
+          prepaid_label_info: job.prepaid_label_info,
+          parcels: cartons.map((c) => ({
+            parcel_label: c.carton_no,
+            item_ids: c.item_ids,
+            weight_g: c.actual_weight_g,
+            amount_cents: 0,
+          })),
+          expires_at: quoteExpiresAt,
+        }),
+        packingHandlingUsdCents,
+        quoteExpiresAt,
+      ],
+    );
+    await db.query(`UPDATE dispatch_batches SET state = 'quoted', revision = $2 WHERE id = $1`, [
+      job.dispatch_batch_id,
+      nextBatchRev,
+    ]);
+    quoteId = dq.quote_id;
+    quoteResponse = {
+      quote_id: dq.quote_id,
+      revision: dq.revision,
+      amount_cents: dq.amount_cents,
+      carrier_freight_usd_cents: 0,
+      packing_handling_usd_cents: packingHandlingUsdCents,
+      prepaid_seller_label: true,
+      expires_at: quoteExpiresAt,
+    };
+  } else {
+    const issued = (await issueFormalDispatchFreightQuote(db, actor, job.dispatch_batch_id, {
+      revision: batchRow.revision,
+      template_id: input.template_id,
+      template_version_id: input.template_version_id,
+      address_snapshot_id: job.address_snapshot_id ?? undefined,
+      province_id: input.province_id ?? destSnap.province_id,
+      prefecture_id: input.prefecture_id ?? destSnap.prefecture_id,
+      county_id: input.county_id ?? destSnap.county_id,
+      township_id: input.township_id ?? destSnap.township_id,
+      pickup_requested:
+        job.exit_channel === "customer_courier_pickup" || job.exit_channel === "forwarder_pickup",
+      self_pickup_requested: job.exit_channel === "customer_self_pickup",
+      parcels: parcelInputs,
+    })) as Record<string, any>;
+
+    quoteId = String(issued.quote_id);
+    quoteExpiresAt = String(issued.expires_at);
+    cnyPerUsdStr = String(issued.cny_per_usd ?? "");
+
+    const fees = (issued.breakdown?.fees ?? {}) as Record<string, unknown>;
+    const handlingUsd = Number(fees.handling_fee_sell_usd_cents ?? 0);
+    const totalQuoteUsd = Number(issued.sell_usd_cents ?? issued.amount_cents ?? 0);
+    const cartonFeeUsd =
+      totalCartonFeesCnyCents > 0
+        ? (guard(cnyPerUsdStr.length > 0, "FREIGHT_FX_UNAVAILABLE", "Exchange rate missing on quote.", 422),
+          Math.max(1, convertCnyCentsToUsdCents(totalCartonFeesCnyCents, cnyPerUsdStr)))
+        : 0;
+
+    packingHandlingUsdCents = Math.max(0, handlingUsd + cartonFeeUsd);
+    carrierFreightUsdCents = Math.max(0, totalQuoteUsd - handlingUsd);
+    quoteResponse = {
+      ...issued,
+      carrier_freight_usd_cents: carrierFreightUsdCents,
+      packing_handling_usd_cents: packingHandlingUsdCents,
+    };
+  }
+
+  // Create recomputable receivable obligations
+  const createdReceivables: Array<Record<string, unknown>> = [];
+  const freightPurpose = job.exit_channel === "return_to_seller" ? "seller_return" : "domestic_freight";
+
+  if (carrierFreightUsdCents > 0) {
+    const rec = await createReceivableObligation(db, actor, {
+      org_id: job.org_id,
+      purpose: freightPurpose,
+      currency: "USD",
+      amount_cents: carrierFreightUsdCents,
+      rework_zero_fee: false,
+      dispatch_batch_id: job.dispatch_batch_id,
+      quote_version_id: quoteId,
+      quote_expires_at: quoteExpiresAt,
+      source_ref_type: "dispatch_pack_freight",
+      source_ref_id: `${quoteId}:freight`,
+      rate_policy_snapshot: {
+        job_id: job.id,
+        job_code: job.job_code,
+        exit_channel: job.exit_channel,
+        cny_per_usd: cnyPerUsdStr || null,
+        carton_count: cartons.length,
+        total_actual_weight_g: cartons.reduce((s, c) => s + c.actual_weight_g, 0),
+      },
+      description_en: `Formal outbound freight for ${job.job_code} (${cartons.length} carton(s))`,
+      description_zh: `正式出库运费 ${job.job_code}（${cartons.length} 箱）`,
+    });
+    createdReceivables.push(rec);
+  }
+
+  if (packingHandlingUsdCents > 0) {
+    const recPack = await createReceivableObligation(db, actor, {
+      org_id: job.org_id,
+      purpose: "packing_handling",
+      currency: "USD",
+      amount_cents: packingHandlingUsdCents,
+      rework_zero_fee: false,
+      dispatch_batch_id: job.dispatch_batch_id,
+      quote_version_id: quoteId,
+      quote_expires_at: quoteExpiresAt,
+      source_ref_type: "dispatch_pack_material_handling",
+      source_ref_id: `${quoteId}:packing`,
+      rate_policy_snapshot: {
+        job_id: job.id,
+        job_code: job.job_code,
+        packing_material_cny_cents: totalMaterialCnyCents,
+        carton_handling_cny_cents: totalTemplateHandlingCnyCents,
+        cny_per_usd: cnyPerUsdStr || null,
+      },
+      description_en: `Packing material & handling fee for ${job.job_code}`,
+      description_zh: `包装耗材及操作费 ${job.job_code}`,
+    });
+    createdReceivables.push(recPack);
+  }
+
+  const receivableIds = createdReceivables.map((r) => String(r.id));
+  const updatedJob = (
+    await db.query<Record<string, unknown>>(
+      `UPDATE outbound_pick_pack_jobs
+       SET status = 'quoted_pending_payment',
+           active_quote_version_id = $2,
+           active_receivable_ids = $3::uuid[],
+           updated_at = now()
+       WHERE id = $1
+       RETURNING *`,
+      [job.id, quoteId, receivableIds],
+    )
+  ).rows[0]!;
+
+  await audit(db, actor, "issue_actual_pack_formal_quote", "outbound_pick_pack_job", job.id, {
+    job_code: job.job_code,
+    quote_id: quoteId,
+    receivable_ids: receivableIds,
+    carrier_freight_usd_cents: carrierFreightUsdCents,
+    packing_handling_usd_cents: packingHandlingUsdCents,
+  });
+
+  return {
+    job: updatedJob,
+    quote: quoteResponse,
+    receivables: createdReceivables,
+  };
+}
+
+export async function reopenPackForRepackOrAddressChange(
+  db: DB,
+  actor: Actor,
+  jobId: string,
+  rawInput: unknown,
+) {
+  await requireStaffPermission(db, actor, "logistics.pick_pack");
+  const input = reopenRepackSchema.parse(rawInput ?? {});
+
+  const job = (
+    await db.query<{
+      id: string;
+      job_code: string;
+      org_id: string;
+      warehouse_id: string;
+      dispatch_batch_id: string;
+      exit_channel: ExitChannel;
+      address_snapshot_id: string | null;
+      destination_snapshot: Record<string, unknown>;
+      active_quote_version_id: string | null;
+      active_receivable_ids: string[];
+      revision: number;
+      status: string;
+    }>(`SELECT * FROM outbound_pick_pack_jobs WHERE id = $1 FOR UPDATE`, [jobId])
+  ).rows[0];
+  guard(job, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
+  await assertWarehouseAccess(db, actor, job.warehouse_id);
+  guard(
+    !["cancelled", "superseded"].includes(job.status),
+    "INVALID_STATE",
+    `Cannot reopen terminal pick-pack job (${job.status}).`,
+    409,
+  );
+
+  // Check active receivables and linked statements before allowing repack/re-quote
+  if (job.active_receivable_ids.length > 0) {
+    const recs = (
+      await db.query<{ id: string; state: string }>(
+        `SELECT id, state FROM receivable_obligations WHERE id = ANY($1::uuid[]) FOR UPDATE`,
+        [job.active_receivable_ids],
+      )
+    ).rows;
+    if (
+      recs.some((r) =>
+        ["processing", "partially_paid", "paid", "refunding", "partially_refunded", "disputed"].includes(r.state),
+      )
+    ) {
+      throw new Problem(
+        "DISPATCH_PAYMENT_IN_PROGRESS_OR_PAID",
+        "Cannot invalidate or repack an outbound quote while payment or refund is in progress, paid, or disputed.",
+        409,
+      );
+    }
+
+    const linkedStmts = (
+      await db.query<{ id: string; state: string }>(
+        `SELECT bs.id, bs.state
+         FROM billing_statements bs
+         WHERE EXISTS (
+           SELECT 1 FROM billing_statement_items bsi
+           WHERE bsi.statement_id = bs.id AND bsi.obligation_id = ANY($1::uuid[])
+         )
+         FOR UPDATE OF bs`,
+        [job.active_receivable_ids],
+      )
+    ).rows;
+    if (linkedStmts.some((s) => ["processing", "paid", "partially_refunded", "disputed"].includes(s.state))) {
+      throw new Problem(
+        "DISPATCH_PAYMENT_IN_PROGRESS_OR_PAID",
+        "Cannot invalidate a consolidated billing statement while payment is processing, settled, or disputed.",
+        409,
+      );
+    }
+
+    const stmtIds = linkedStmts.map((s) => s.id);
+    if (stmtIds.length > 0) {
+      const blockingIntents = (
+        await db.query<{ id: string }>(
+          `SELECT id FROM billing_payment_intents
+           WHERE statement_id = ANY($1::uuid[])
+             AND (
+               state IN ('processing', 'succeeded', 'partially_refunded', 'refunded')
+               OR manual_state IN ('receipt_recorded', 'underpaid', 'overpaid', 'verified')
+             )
+           LIMIT 1`,
+          [stmtIds],
+        )
+      ).rows[0];
+      if (blockingIntents) {
+        throw new Problem(
+          "DISPATCH_PAYMENT_IN_PROGRESS_OR_PAID",
+          "Cannot invalidate a consolidated billing statement with an active or recorded payment attempt.",
+          409,
+        );
+      }
+      await db.query(
+        `UPDATE billing_payment_intents
+         SET state = 'canceled', updated_at = now()
+         WHERE statement_id = ANY($1::uuid[]) AND state = 'requires_payment'`,
+        [stmtIds],
+      );
+    }
+
+    for (const s of linkedStmts) {
+      if (s.state === "open") {
+        await db.query(`UPDATE billing_statements SET state = 'superseded', updated_at = now() WHERE id = $1`, [s.id]);
+        await db.query(
+          `UPDATE billing_statement_items SET is_active = false WHERE statement_id = $1 AND is_active = true`,
+          [s.id],
+        );
+        await invalidatePaymentLinksAndRemindersForStatement(db, s.id, "superseded", {
+          actorId: actor.id,
+          reason: `repack:${input.reason}`,
+        });
+      }
+    }
+
+    await db.query(
+      `UPDATE receivable_obligations
+       SET state = 'superseded',
+           voided_at = COALESCE(voided_at, now()),
+           void_reason = $2,
+           updated_at = now()
+       WHERE id = ANY($1::uuid[])
+         AND state IN ('estimated', 'pending_confirmation', 'open', 'failed')`,
+      [job.active_receivable_ids, input.reason.slice(0, 500)],
+    );
+  }
+
+  let nextAddressSnapshotId = job.address_snapshot_id;
+  let nextDestination = job.destination_snapshot;
+  const legacyAction = mapExitChannelToLegacyAction(job.exit_channel);
+  if (input.new_address_book_id || input.new_address_snapshot_id) {
+    const resolved = await resolveAddressForDispatch(db, job.org_id, legacyAction, {
+      address_book_id: input.new_address_book_id,
+      address_snapshot_id: input.new_address_snapshot_id,
+    });
+    nextAddressSnapshotId = resolved.address_snapshot_id;
+    nextDestination = resolved.destination;
+    await db.query(
+      `UPDATE dispatch_batches
+       SET address_snapshot_id = $2, destination_snapshot = $3::jsonb
+       WHERE id = $1`,
+      [job.dispatch_batch_id, nextAddressSnapshotId, canonicalJson(nextDestination)],
+    );
+  } else if (input.new_destination) {
+    nextAddressSnapshotId = null;
+    nextDestination = {
+      recipient: input.new_destination.recipient,
+      phone: input.new_destination.phone,
+      address: input.new_destination.address,
+      ...(input.new_destination.member_code ? { member_code: input.new_destination.member_code } : {}),
+      ...(input.new_destination.province_id ? { province_id: input.new_destination.province_id } : {}),
+      ...(input.new_destination.prefecture_id ? { prefecture_id: input.new_destination.prefecture_id } : {}),
+      ...(input.new_destination.county_id ? { county_id: input.new_destination.county_id } : {}),
+      ...(input.new_destination.township_id ? { township_id: input.new_destination.township_id } : {}),
+    };
+    await db.query(
+      `UPDATE dispatch_batches
+       SET address_snapshot_id = NULL, destination_snapshot = $2::jsonb
+       WHERE id = $1`,
+      [job.dispatch_batch_id, canonicalJson(nextDestination)],
+    );
+  }
+
+  await db.query(
+    `UPDATE outbound_pick_pack_cartons
+     SET status = 'voided', updated_at = now()
+     WHERE job_id = $1 AND status IN ('open', 'sealed')`,
+    [job.id],
+  );
+  await db.query(
+    `UPDATE dispatch_batches SET state = 'confirmed', revision = revision + 1 WHERE id = $1`,
+    [job.dispatch_batch_id],
+  );
+
+  const updatedJob = (
+    await db.query<Record<string, unknown>>(
+      `UPDATE outbound_pick_pack_jobs
+       SET status = 'repack_required',
+           address_snapshot_id = $2,
+           destination_snapshot = $3::jsonb,
+           active_quote_version_id = NULL,
+           active_receivable_ids = '{}'::uuid[],
+           revision = revision + 1,
+           updated_at = now()
+       WHERE id = $1
+       RETURNING *`,
+      [job.id, nextAddressSnapshotId, canonicalJson(nextDestination)],
+    )
+  ).rows[0]!;
+
+  await db.query(
+    `INSERT INTO outbound_pick_scan_events (
+       job_id, batch_id, org_id, event_type, scanned_code, note, actor_id
+     ) VALUES ($1,$2,$3,'repack_reset',$4,$5,$6)`,
+    [job.id, job.dispatch_batch_id, job.org_id, job.job_code, input.reason, actor.id],
+  );
+
+  await audit(db, actor, "reopen_pack_for_repack_or_address_change", "outbound_pick_pack_job", job.id, {
+    job_code: job.job_code,
+    reason: input.reason,
+  });
+
+  const canCost = await resolveCanReadCost(db, actor);
+  return loadJobFullDetail(db, updatedJob, canCost);
+}
+
+export async function listCustomerOutboundShipments(db: DB, actor: Actor) {
+  await requireCustomerActive(db, actor);
+  const orgId = organization(actor);
+
+  const jobs = (
+    await db.query<Record<string, unknown>>(
+      `SELECT id, job_code, org_id, warehouse_id, dispatch_batch_id, exit_channel,
+              pre_report_exit_reason, address_snapshot_id, destination_snapshot,
+              status, revision, active_quote_version_id, active_receivable_ids,
+              created_at::text, updated_at::text
+       FROM outbound_pick_pack_jobs
+       WHERE org_id = $1
+       ORDER BY created_at DESC
+       LIMIT 100`,
+      [orgId],
+    )
+  ).rows;
+
+  const items: Array<Record<string, unknown>> = [];
+  for (const job of jobs) {
+    const detail = await loadJobFullDetail(db, job, false);
+    items.push({
+      job: detail.job,
+      item_count: detail.pick_list.length,
+      items: detail.pick_list,
+      cartons: detail.cartons,
+      active_quote: detail.active_quote,
+      receivables: detail.receivables,
+    });
+  }
+  return { items };
+}

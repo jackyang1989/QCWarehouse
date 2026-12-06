@@ -400,6 +400,23 @@ import {
   scheduleBillingPaymentReminders,
   scheduleReminderSchema,
 } from "./payment-links";
+import {
+  createCartonTemplate,
+  createCrossOrderConsolidationPlan,
+  getPickPackJobDetail,
+  getWarehouseDispatchChannelPolicy,
+  issueActualPackFormalQuote,
+  listCartonTemplates,
+  listCustomerOutboundShipments,
+  listStaffPickPackJobs,
+  recordPickScan,
+  recordPickScanIsolated,
+  reopenPackForRepackOrAddressChange,
+  sealPackCarton,
+  updateWarehouseDispatchChannelPolicy,
+  upsertPackCarton,
+  verifyPrepaidSellerLabel,
+} from "./outbound-packing";
 
 type ContractOperation={
   operationId:string; "x-roles":string[];
@@ -5043,6 +5060,67 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   if(path==="/staff/billing/adjustments" && method==="POST") {
     return extraWrite(req,path,actor,manualAdjustmentSchema,(db,a,b)=>recordFinanceManualAdjustment(db,a,b,hash(getCookie(req,"session")??"")),201);
+  }
+
+  // PKG-9 Wave 61 (TASK-224 · E539–E543 · PAGE-H21/C10/C11/C21/C30/M05)
+  const whChannelsRoute=path.match(/^\/staff\/warehouses\/([a-f0-9-]{36})\/dispatch-channels$/i);
+  if(whChannelsRoute && method==="GET") {
+    return json(await transaction(db=>getWarehouseDispatchChannelPolicy(db,actorRequired(actor),idSchema.parse(whChannelsRoute[1]))));
+  }
+  if(whChannelsRoute && (method==="PUT"||method==="POST")) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>updateWarehouseDispatchChannelPolicy(db,a,hash(getCookie(req,"session")??""),idSchema.parse(whChannelsRoute[1]),b));
+  }
+  if(path==="/staff/packing/carton-templates" && method==="GET") {
+    const whId=url.searchParams.get("warehouse_id");
+    return json(await transaction(db=>listCartonTemplates(db,actorRequired(actor),whId?idSchema.parse(whId):null)));
+  }
+  if(path==="/staff/packing/carton-templates" && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createCartonTemplate(db,a,b),201);
+  }
+  if(path==="/me/dispatch/consolidate" && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createCrossOrderConsolidationPlan(db,a,b),201);
+  }
+  if(path==="/staff/dispatch/pre-report-exit" && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createCrossOrderConsolidationPlan(db,a,b),201);
+  }
+  if(path==="/me/outbound-shipments" && method==="GET") {
+    return json(await transaction(db=>listCustomerOutboundShipments(db,actorRequired(actor))));
+  }
+  if(path==="/staff/packing/jobs" && method==="GET") {
+    return json(await transaction(db=>listStaffPickPackJobs(db,actorRequired(actor),{
+      status:url.searchParams.get("status")||undefined,
+      warehouse_id:url.searchParams.get("warehouse_id")||undefined,
+    })));
+  }
+  const packJobDetailRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})$/i);
+  if(packJobDetailRoute && method==="GET") {
+    return json(await transaction(db=>getPickPackJobDetail(db,actorRequired(actor),idSchema.parse(packJobDetailRoute[1]))));
+  }
+  const packPickScanRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/pick-scan$/i);
+  if(packPickScanRoute && method==="POST") {
+    csrf(req);
+    const a=actorRequired(actor),data=await input(req);
+    return json(await recordPickScanIsolated(a,idSchema.parse(packPickScanRoute[1]),data));
+  }
+  const packPrepaidVerifyRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/verify-prepaid-label$/i);
+  if(packPrepaidVerifyRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>verifyPrepaidSellerLabel(db,a,idSchema.parse(packPrepaidVerifyRoute[1]),b));
+  }
+  const packCartonsRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/cartons$/i);
+  if(packCartonsRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>upsertPackCarton(db,a,idSchema.parse(packCartonsRoute[1]),b),201);
+  }
+  const packCartonSealRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/cartons\/([a-f0-9-]{36})\/seal$/i);
+  if(packCartonSealRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>sealPackCarton(db,a,idSchema.parse(packCartonSealRoute[1]),idSchema.parse(packCartonSealRoute[2]),b));
+  }
+  const packFormalQuoteRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/formal-quote$/i);
+  if(packFormalQuoteRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>issueActualPackFormalQuote(db,a,idSchema.parse(packFormalQuoteRoute[1]),b),201);
+  }
+  const packReopenRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/reopen-repack$/i);
+  if(packReopenRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>reopenPackForRepackOrAddressChange(db,a,idSchema.parse(packReopenRoute[1]),b));
   }
 
   // PKG-9 Wave 59 (TASK-230 · E544–E546 · PAGE-C27) Signed No-Login Payment Links & Stop-Reminders

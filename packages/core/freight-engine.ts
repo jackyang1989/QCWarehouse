@@ -936,7 +936,7 @@ const SENSITIVE_FREIGHT_COST_KEYS = new Set([
   "extra_cost_cny_cents",
 ]);
 
-function stripSensitiveFreightCostFields<T extends Record<string, unknown>>(obj: T, includeCost: boolean): T {
+export function stripSensitiveFreightCostFields<T extends Record<string, unknown>>(obj: T, includeCost: boolean): T {
   if (includeCost) return obj;
   const scrub = (val: unknown): unknown => {
     if (Array.isArray(val)) return val.map(scrub);
