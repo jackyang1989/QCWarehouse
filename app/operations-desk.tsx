@@ -40,7 +40,8 @@ export function OperationsDesk() {
   const [retriedEmail,setRetriedEmail]=useState<string>();
   return <>
     <div className="page-head"><h1>后台作业与邮件通道恢复</h1>
-      <p className="muted">核对失败原因、重试幂等安全性、邮件通道告警与退信抑制状态，完成修复后重新安排作业或受控补发通知。</p></div>
+      <p className="muted">核对失败原因、重试幂等安全性、邮件通道告警与退信抑制状态，完成修复后重新安排作业或受控补发通知。</p>
+      <div className="actions" style={{marginTop:8}}><Link className="button sm" href="/admin/reconciliation">前往六维事实守恒对账中心 (PAGE-M39) →</Link></div></div>
     {error&&<ErrorBlock error={error}/>}
     {email.error&&<ErrorBlock error={email.error}/>}
     {email.data?.channel_alert?.message&&<div className="notice" role="alert"><strong>邮件通道独立告警：</strong>{email.data.channel_alert.message}</div>}

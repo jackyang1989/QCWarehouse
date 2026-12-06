@@ -561,6 +561,12 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.PRIVACY_EXPORT_NOT_READY", "Your personal data export archive is still being prepared.", "个人数据导出档案仍在生成中，请稍候。"),
   entry("error.ACCOUNT_CLOSED", "This customer account is already closed.", "该客户账号已处于关闭状态。"),
   entry("error.RECEIVING_CODE_EXHAUSTED", "Unable to allocate a fresh unique receiving code. Please retry.", "暂时无法分配新的唯一专属收件码，请稍后重试。"),
+  entry("error.RECONCILIATION_FAKE_RESOLVE_FORBIDDEN", "Discrepancies cannot be marked resolved without an authoritative verification scan confirming clean state.", "禁止未经实质修复与再次核验直接将对账差异伪装为已解决。"),
+  entry("error.RECONCILIATION_ACTION_INCOMPATIBLE", "The selected compensation action does not apply to this discrepancy anomaly code.", "所选合法补偿动作与当前对账差异异常码不匹配。"),
+  entry("error.RECONCILIATION_DISCREPANCY_TERMINAL", "This reconciliation discrepancy is already finalized and cannot be mutated.", "该对账差异已进入核验结案或终态，无法重复修改。"),
+  entry("error.RECONCILIATION_SOD_REQUIRED", "Manual exception disposition requires an independent second reviewer or approver.", "人工例外结案须满足独立双人复核/审批职责分离约束。"),
+  entry("error.CROSS_MERCHANT_DRIFT_DETECTED", "Billing statement items span multiple legal entities, merchant accounts, or currencies.", "当前账单存在跨主体、跨商户账户或跨币种混装漂移，请按单商户核对。"),
+  entry("error.ENTITY_GRAPH_UNAVAILABLE", "Unable to build cross-entity trace graph for the requested identifier.", "无法为指定业务对象标识构建跨端双向关联链路。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

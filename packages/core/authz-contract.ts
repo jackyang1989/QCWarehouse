@@ -336,6 +336,7 @@ export const ADMIN_DIRECT_ROUTE_ROLES: Record<string, readonly StaffRole[]> = {
   "/admin/incidents": staffAccess.orders,
   "/admin/refunds": staffAccess.finance,
   "/admin/payments": staffAccess.finance,
+  "/admin/reconciliation": ["super_admin", "finance", "warehouse_admin"],
   "/admin/catalog": ["super_admin"],
   "/admin/pricing": ["super_admin", "finance", "reviewer"],
   "/admin/categories": ["super_admin"],

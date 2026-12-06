@@ -82,6 +82,19 @@ import {
 } from "./freight-engine";
 import { catalog, issueManualQuote, orderDetail, quoteOrder, requestManualQuote, saveOrder, submitOrder } from "./orders";
 import { advise, assign, attachPackageOpenPhotos, bindUnmatchedPackageOwner, checkIn, customerIntakeClaims, decideIntakeClaim, getIntakeContext, identifyItem, intakeItems, linkParcelToOrder, lookup, quarantineItem, quarantinePackage, reportPackageQuantityDiscrepancy, requestIntakeClaim, reviewLateComparisonParcel, savePhoto, unassignItem, waybill } from "./intake";
+import {
+  acknowledgeReconciliationDiscrepancy,
+  COMPENSATION_ACTION_KINDS,
+  executeDiscrepancyCompensation,
+  getEntityCrossLinkGraph,
+  getMerchantCurrencyConservationSummary,
+  getReconciliationDiscrepancyDetail,
+  getSixDimReconciliationOverview,
+  listReconciliationDiscrepancies,
+  listReconciliationScans,
+  RECONCILIATION_DIMENSIONS,
+  runSixDimReconciliationScan,
+} from "./six-dim-reconciliation";
 import { amendReport, amendReportInput, approveReport, checkTaskCompleteness, createReportDispute, editReportRevision, findInspectionTaskByScan, readReport, recordResults, recordTaskShot, recordTaskStep, reportDesk, returnReport, revisionChanges, staffReport, startTask, submitReport, submitReportRevision, submitTask, taskDetail, translateReportCandidate } from "./inspection";
 import {
   autosaveWorkbenchMeasurements,
@@ -5608,7 +5621,66 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       runStaffBillingReminderDispatch(db,a,b.as_of));
   }
 
-  return handleWave70PrivacyRoutes(req,path,url,actor);
+  const privResp = await handleWave70PrivacyRoutes(req,path,url,actor);
+  if(privResp) return privResp;
+  return handleWave71ReconciliationRoutes(req,path,url,actor);
+}
+
+async function handleWave71ReconciliationRoutes(req:Request,path:string,url:URL,actor:Actor|null):Promise<Response|null> {
+  const method=req.method;
+  if(method==="GET" && path==="/staff/admin/reconciliation/overview") {
+    return json(await transaction(db=>getSixDimReconciliationOverview(db,actorRequired(actor))));
+  }
+  if(method==="POST" && path==="/staff/admin/reconciliation/scan") {
+    return extraWrite(req,path,actor,z.object({
+      dimensions:z.array(z.enum(RECONCILIATION_DIMENSIONS)).min(1).max(6).optional(),
+      scope_org_id:idSchema.optional(),
+      scope_warehouse_id:idSchema.optional(),
+      run_mode:z.enum(["manual_full","manual_targeted","scheduled","post_compensation_reverify"]).optional(),
+    }),(db,a,b)=>runSixDimReconciliationScan(db,a,b),201);
+  }
+  if(method==="GET" && path==="/staff/admin/reconciliation/scans") {
+    const limit=url.searchParams.get("limit")?z.coerce.number().int().min(1).max(100).parse(url.searchParams.get("limit")):undefined;
+    return json(await transaction(db=>listReconciliationScans(db,actorRequired(actor),limit)));
+  }
+  if(method==="GET" && path==="/staff/admin/reconciliation/discrepancies") {
+    return json(await transaction(db=>listReconciliationDiscrepancies(db,actorRequired(actor),{
+      dimension:url.searchParams.get("dimension")??undefined,
+      status:url.searchParams.get("status")??undefined,
+      severity:url.searchParams.get("severity")??undefined,
+      q:url.searchParams.get("q")??undefined,
+      page:url.searchParams.get("page")?z.coerce.number().int().min(1).max(10000).parse(url.searchParams.get("page")):undefined,
+      limit:url.searchParams.get("limit")?z.coerce.number().int().min(1).max(100).parse(url.searchParams.get("limit")):undefined,
+    })));
+  }
+  const reconDetail=path.match(/^\/staff\/admin\/reconciliation\/discrepancies\/([a-f0-9-]{36})$/i);
+  if(reconDetail && method==="GET") {
+    return json(await transaction(db=>getReconciliationDiscrepancyDetail(db,actorRequired(actor),idSchema.parse(reconDetail[1]))));
+  }
+  const reconAck=path.match(/^\/staff\/admin\/reconciliation\/discrepancies\/([a-f0-9-]{36})\/acknowledge$/i);
+  if(reconAck && method==="POST") {
+    return extraWrite(req,path,actor,z.object({owner_user_id:idSchema.optional()}),(db,a,b)=>
+      acknowledgeReconciliationDiscrepancy(db,a,idSchema.parse(reconAck[1]),b));
+  }
+  const reconComp=path.match(/^\/staff\/admin\/reconciliation\/discrepancies\/([a-f0-9-]{36})\/compensate$/i);
+  if(reconComp && method==="POST") {
+    return extraWrite(req,path,actor,z.object({
+      action_kind:z.enum(COMPENSATION_ACTION_KINDS),
+      reason:z.string().trim().min(2).max(1000),
+      approved_by:idSchema.optional(),
+    }),(db,a,b)=>executeDiscrepancyCompensation(db,a,idSchema.parse(reconComp[1]),b,hash(getCookie(req,"session"))));
+  }
+  if(method==="GET" && path==="/staff/admin/reconciliation/cross-links") {
+    return json(await transaction(db=>getEntityCrossLinkGraph(db,actorRequired(actor),{
+      entity_type:url.searchParams.get("entity_type")??"",
+      entity_id:url.searchParams.get("entity_id")??"",
+    })));
+  }
+  if(method==="GET" && path==="/staff/admin/reconciliation/merchant-currency") {
+    const includeTest=url.searchParams.get("include_test")==="1";
+    return json(await transaction(db=>getMerchantCurrencyConservationSummary(db,actorRequired(actor),{includeTest})));
+  }
+  return null;
 }
 
 async function handleWave70PrivacyRoutes(req:Request,path:string,url:URL,actor:Actor|null):Promise<Response|null> {
