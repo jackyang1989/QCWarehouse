@@ -16,11 +16,12 @@ import { eligibleManualQuoteOrderSql } from "./orders";
 import { pendingDispatchQuote, pendingStorageQuote } from "./dispatch";
 import { importStripeSettlement, scheduleStripeSettlements, stripeSettlementJob } from "./stripe-settlements";
 import { runStorageAccrualAndReminderCycle } from "./ordinary-storage";
+import { runGoldenCustodyExpiryAndReminderSweep } from "./golden-custody";
 import { executeSecondaryBillingRefund } from "./unified-receivables";
 import { executeBillingPaymentReminderOutbox } from "./payment-links";
 import type { DB } from "../db";
 
-const businessEvents=["payment.checkout_expire",stripeSettlementJob,"account.registered","report.render","media.process","refund.approved","refund.succeeded","refund.failed","billing.statement_paid","billing.payment_reminder","billing.refund_execute","billing.dispute_opened","package.received","order.ready","order.identity_mismatch","order.cancelled","order.held","order.resumed","dispatch.quoted","storage.quoted","storage.clock_notice","quote.offered","shipment.handed_over","shipment.return_received","payment.confirmed","report.published","report.amended","report.business_published","report.supplemental_locale_published","report.correction_opened","report.revoked","report.correction_closed_limitation","ticket.reply","tracking.exception_opened","reference.sealed","incident.resolved"];
+const businessEvents=["payment.checkout_expire",stripeSettlementJob,"account.registered","report.render","media.process","refund.approved","refund.succeeded","refund.failed","billing.statement_paid","billing.payment_reminder","billing.refund_execute","billing.dispute_opened","package.received","order.ready","order.identity_mismatch","order.cancelled","order.held","order.resumed","dispatch.quoted","storage.quoted","storage.clock_notice","quote.offered","shipment.handed_over","shipment.return_received","payment.confirmed","report.published","report.amended","report.business_published","report.supplemental_locale_published","report.correction_opened","report.revoked","report.correction_closed_limitation","ticket.reply","tracking.exception_opened","reference.sealed","golden.custody_activated","golden.custody_reminder","golden.custody_expired","golden.custody_frozen","golden.custody_retired","incident.resolved"];
 const managedOutboxEvents=[...businessEvents,"ocr.extract"];
 const maxJobAttempts=10;
 
@@ -58,6 +59,19 @@ function eventDedupeKey(j:{id:string;type:string;payload:Record<string,unknown>}
       return j.payload?.clock_id&&j.payload?.stage_code
         ?`storage.clock_notice:${j.payload.clock_id}:${j.payload.stage_code}`
         :`outbox:${j.id}`;
+    case "golden.custody_activated":
+      return j.payload?.contract_id?`golden.custody_activated:${j.payload.contract_id}`:`outbox:${j.id}`;
+    case "golden.custody_reminder":
+      return j.payload?.contract_id&&j.payload?.stage_code
+        ?`golden.custody_reminder:${j.payload.contract_id}:${j.payload.stage_code}`
+        :`outbox:${j.id}`;
+    case "golden.custody_expired":
+      return j.payload?.benchmark_id&&j.payload?.contract_id
+        ?`golden.custody_expired:${j.payload.benchmark_id}:${j.payload.contract_id}`
+        :`outbox:${j.id}`;
+    case "golden.custody_frozen":
+    case "golden.custody_retired":
+      return j.payload?.benchmark_id?`${j.type}:${j.payload.benchmark_id}`:`outbox:${j.id}`;
     case "report.published":
       return j.payload?.order_id?`report.published:${j.payload.order_id}:${j.payload.version??1}`:`outbox:${j.id}`;
     case "report.amended":
@@ -163,6 +177,21 @@ export async function workOnce() {
           const source=j.type==="dispatch.quoted"?`dispatch_quote_versions q join dispatch_batches b on b.id=q.batch_id where ${pendingDispatchQuote}`:
             `storage_quotes q join disposition_requests d on d.id=q.disposition_id where ${pendingStorageQuote}`;
           deliver=Boolean((await db.query(`select 1 from ${source} and q.id=$1`,[j.payload.quote_id])).rowCount);
+        }
+        if(j.type==="golden.custody_reminder" && j.payload?.reminder_id) {
+          const liveRem=(
+            await db.query<{id:string}>(
+              `SELECT id FROM golden_sample_reminder_deliveries WHERE id = $1 AND status = 'queued' FOR UPDATE`,
+              [j.payload.reminder_id],
+            )
+          ).rows[0];
+          deliver=Boolean(liveRem);
+          if(liveRem) {
+            await db.query(
+              `UPDATE golden_sample_reminder_deliveries SET status = 'sent', updated_at = now() WHERE id = $1`,
+              [liveRem.id],
+            );
+          }
         }
         const recipient=!deliver?null:(await db.query<{user_id:string;org_id:string}>(`select p.user_id,p.org_id from customer_receiving_profiles p where org_id=coalesce(
           (select org_id from orders where id=$1),(select org_id from packages where id=$2),
@@ -327,5 +356,6 @@ export async function trackingTick() {
   const evCleaned=(await transaction(cleanupExpiredUnfinishedUploads)).cleaned>0;
   const ocrCleaned=(await transaction(cleanupExpiredOcrJobs)).cleaned>0;
   const storageTick=await transaction(db=>runStorageAccrualAndReminderCycle(db));
-  return scheduled||settlement||subscribed||synced||cleaned||evCleaned||ocrCleaned||storageTick.accrued_entries_created>0||storageTick.reminders_queued>0;
+  const goldenTick=await transaction(db=>runGoldenCustodyExpiryAndReminderSweep(db));
+  return scheduled||settlement||subscribed||synced||cleaned||evCleaned||ocrCleaned||storageTick.accrued_entries_created>0||storageTick.reminders_queued>0||goldenTick.expired_count>0||goldenTick.reminders_queued>0;
 }

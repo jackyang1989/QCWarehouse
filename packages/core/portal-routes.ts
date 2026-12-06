@@ -4,7 +4,7 @@ import { hasStaffAccess, staffAccess } from "./staff-access";
 const sampleCodeBody="(?:S[A-Z0-9]{5,8}|S-[A-Z0-9-]{1,64}|DSP-?[A-Z0-9-]{1,64})";
 export const sampleCodePattern=new RegExp("^"+sampleCodeBody+"$","i");
 export const customerTabs:[string,string][]=[
-  ["/account","Account"],["/orders","Orders"],["/orders/new","New Inspection"],["/product-history","Product History"],["/addresses","Address Book"],["/parcels","Parcels"],["/items","Items"],["/shipments","Shipments"],
+  ["/account","Account"],["/orders","Orders"],["/orders/new","New Inspection"],["/product-history","Product History"],["/addresses","Address Book"],["/parcels","Parcels"],["/items","Items"],["/shipments","Shipments"],["/golden-samples","Golden Samples"],
   ["/reports","Reports"],["/account/billing","Billing"],["/support","Support"],
   ["/actions","Action Required"],["/account/notifications","Notifications"],
 ];
@@ -124,7 +124,7 @@ export const legalPages = {
 } as const;
 
 type Area = "public" | "customer" | "warehouse" | "admin";
-type StaticView = "public-home" | "catalog" | "public-shipping-calculator" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-addresses" | "customer-actions" | "customer-shipments" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-report-templates" | "admin-pricing" | "admin-shipping-rates" | "admin-storage-policy" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-receiving" | "warehouse-identify" | "warehouse-compare" | "warehouse-putaway" | "warehouse-packing" | "report-desk" | "operations";
+type StaticView = "public-home" | "catalog" | "public-shipping-calculator" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-addresses" | "customer-actions" | "customer-shipments" | "customer-golden-samples" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-report-templates" | "admin-pricing" | "admin-shipping-rates" | "admin-storage-policy" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-receiving" | "warehouse-identify" | "warehouse-compare" | "warehouse-putaway" | "warehouse-packing" | "report-desk" | "operations";
 type DetailView = "order" | "report" | "parcel" | "shipment" | "task" | "order-inspect" | "warehouse-compare-task" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "order-exception" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-inspection-task" | "admin-media-detail" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
 export const orderSections={
   payment:"Payment","send-items":"Send Your Items",parcels:"Parcels",dispositions:"Item instructions",storage:"Storage",
@@ -177,6 +177,7 @@ for(const [paths,route] of [
   [["/wh/putaway"],{area:"warehouse",view:"warehouse-putaway"}],
   [["/wh/packing"],{area:"warehouse",view:"warehouse-packing"}],
   [["/shipments"],{area:"customer",view:"customer-shipments"}],
+  [["/golden-samples"],{area:"customer",view:"customer-golden-samples"}],
   [["/admin/storage/locations"],{area:"admin",view:"storage-locations"}],
   [["/admin/logistics"],{area:"admin",view:"logistics"}],
   [["/admin/notifications"],{area:"admin",view:"staff-notifications"}],

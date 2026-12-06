@@ -350,6 +350,93 @@ export async function createReceivableObligation(db: DB, actor: Actor, rawInput:
   return row;
 }
 
+export async function issueGoldenCustodyReceivableObligation(
+  db: DB,
+  actor: Actor,
+  input: {
+    org_id: string;
+    purpose: "reference_sealing" | "reference_renewal";
+    currency: "USD" | "CNY";
+    amount_cents: number;
+    order_id?: string | null;
+    warehouse_item_id: string;
+    rate_policy_snapshot: Record<string, unknown>;
+    source_ref_id: string;
+    description_en: string;
+    description_zh: string;
+  },
+) {
+  const binding = await resolveDefaultMerchantBinding(db);
+  const obligationId = uuid();
+  const obligationNo = `OBL-${uuid().slice(0, 10).toUpperCase()}`;
+  const draftContract: ReceivableObligationContract = {
+    id: obligationId,
+    orgId: input.org_id,
+    purpose: input.purpose,
+    amountCents: input.amount_cents,
+    currency: input.currency,
+    state: "open",
+    merchantInstanceId: binding.merchantInstanceId,
+    legalEntityId: binding.legalEntityId,
+    quoteVersionId: null,
+    quoteExpiresAt: null,
+    appliedPaymentId: null,
+    freeAuthorizationRef: null,
+    voidedAt: null,
+    reworkZeroFee: false,
+  };
+  assertReworkChargeZero(draftContract);
+  guard(
+    Number.isInteger(input.amount_cents) && input.amount_cents > 0,
+    "INVALID_REQUEST",
+    "Golden Sample custody receivable obligation amount_cents must be a positive integer.",
+    422,
+  );
+
+  const row = await one<ObligationDbRow>(
+    db,
+    `INSERT INTO receivable_obligations (
+       id, obligation_no, org_id, purpose, state, currency, amount_cents, rework_zero_fee,
+       legal_entity_id, merchant_instance_id, order_id, warehouse_item_id,
+       rate_policy_snapshot, source_ref_type, source_ref_id,
+       description_en, description_zh, created_by
+     ) VALUES (
+       $1,$2,$3,$4,'open',$5,$6,false,
+       $7,$8,$9,$10,
+       $11::jsonb,'golden_sample_custody_contract',$12,
+       $13,$14,$15
+     )
+     RETURNING *`,
+    [
+      obligationId,
+      obligationNo,
+      input.org_id,
+      input.purpose,
+      input.currency,
+      input.amount_cents,
+      binding.legalEntityId,
+      binding.merchantInstanceId,
+      input.order_id ?? null,
+      input.warehouse_item_id,
+      canonicalJson(input.rate_policy_snapshot),
+      input.source_ref_id,
+      input.description_en,
+      input.description_zh,
+      actor.id,
+    ],
+  );
+
+  await audit(db, actor, "create_receivable_obligation", "receivable_obligation", row.id, {
+    purpose: row.purpose,
+    amount_cents: row.amount_cents,
+    currency: row.currency,
+    merchant_instance_id: row.merchant_instance_id,
+    source_ref_type: "golden_sample_custody_contract",
+    source_ref_id: input.source_ref_id,
+  });
+  return row;
+}
+
 /** Internal domain helper for platform-error rework: enforces $0 rework invariant without requiring billing role. */
 export async function createPlatformReworkZeroObligation(
   db: DB,
@@ -583,6 +670,10 @@ export async function grantReceivableFreeAuthorization(
     [ob.id, canonicalJson(authPayload)],
   );
   await audit(db, actor, "grant_receivable_free_authorization", "receivable_obligation", ob.id, authPayload);
+  if (ob.purpose === "reference_sealing" || ob.purpose === "reference_renewal") {
+    const { applyGoldenCustodyContractPaymentSettlement } = await import("./golden-custody");
+    await applyGoldenCustodyContractPaymentSettlement(db, [ob.id], null, null);
+  }
   for (const sId of openStmtIds) {
     await invalidatePaymentLinksAndRemindersForStatement(db, sId, "superseded", {
       actorId: actor.id,
@@ -665,7 +756,12 @@ export async function verifyOutboundFinancialReleaseForObligations(
 
 // ---------- 2. Consolidatable Secondary Billing Statements & Server-Verified Checkout ----------
 
-export async function createSecondaryBillingStatement(db: DB, actor: Actor, rawInput: unknown) {
+export async function createSecondaryBillingStatement(
+  db: DB,
+  actor: Actor,
+  rawInput: unknown,
+  options?: { bypassStaffBillingPermission?: boolean },
+) {
   const input = createStatementSchema.parse(rawInput ?? {});
   let targetOrgId: string;
   if (actor.kind === "customer") {
@@ -679,7 +775,9 @@ export async function createSecondaryBillingStatement(db: DB, actor: Actor, rawI
       403,
     );
   } else {
-    await requireStaffPermission(db, actor, "billing.obligations_manage");
+    if (!options?.bypassStaffBillingPermission) {
+      await requireStaffPermission(db, actor, "billing.obligations_manage");
+    }
     guard(input.org_id, "INVALID_REQUEST", "Staff statement creation requires org_id.", 422);
     targetOrgId = input.org_id!;
   }
@@ -1232,6 +1330,15 @@ export async function settleSecondaryBillingIntent(
     paidIntentId: intent.id,
     reason: "statement_settled",
   });
+  if (obs.some((o) => o.purpose === "reference_sealing" || o.purpose === "reference_renewal")) {
+    const { applyGoldenCustodyContractPaymentSettlement } = await import("./golden-custody");
+    await applyGoldenCustodyContractPaymentSettlement(
+      db,
+      obs.map((o) => o.id),
+      intent.id,
+      st.id,
+    );
+  }
   await db.query(
     `INSERT INTO outbox_events (type, payload)
      VALUES ('billing.statement_paid', $1::jsonb)`,
@@ -1890,6 +1997,14 @@ export async function openOrUpdateSecondaryBillingDispute(
        WHERE id = ANY($1::uuid[])`,
       [linked.map((l) => l.obligation_id)],
     );
+    if (linked.length > 0) {
+      const { freezeGoldenBenchmarksForBillingDispute } = await import("./golden-custody");
+      await freezeGoldenBenchmarksForBillingDispute(
+        db,
+        linked.map((l) => l.obligation_id),
+        input.provider_dispute_id,
+      );
+    }
     const uniqueOrders = [...new Set(linked.map((l) => l.order_id).filter((v): v is string => Boolean(v)))];
     for (const orderId of uniqueOrders) {
       await db.query(

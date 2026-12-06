@@ -657,8 +657,8 @@ export async function customerNotifications(db:DB,actor:Actor,unread=false,befor
       and case $6::text
         when 'orders' then n.template like 'order.%'
         when 'reports' then n.template like 'report.%'
-        when 'parcels' then n.template like 'package.%' or n.template like 'tracking.%' or n.template like 'shipment.%' or n.template='reference.sealed'
-        when 'billing' then n.template like 'payment.%' or n.template like 'refund.%' or n.template like '%.quoted' or n.template='quote.offered'
+        when 'parcels' then n.template like 'package.%' or n.template like 'tracking.%' or n.template like 'shipment.%' or n.template in ('reference.sealed','golden.custody_frozen','golden.custody_retired')
+        when 'billing' then n.template like 'payment.%' or n.template like 'billing.%' or n.template like 'refund.%' or n.template like '%.quoted' or n.template in ('quote.offered','golden.custody_activated','golden.custody_reminder','golden.custody_expired')
         when 'support' then n.template like 'ticket.%' or n.template like 'incident.%' or n.template in ('email.delivery_failed','account.registered')
         when 'security' then coalesce(n.nr_category,'')='security' or n.template='account.security_alert'
         when 'announcements' then coalesce(n.source_kind,'')='announcement'

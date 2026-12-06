@@ -1338,6 +1338,13 @@ export async function exportCustomerPrivacyData(db:DB,actor:Actor) {
     "select id,public_no,state,subject,details,created_at,resolved_at from tickets where org_id=$1 and category='privacy_share' order by created_at desc",
     [org]
   )).rows;
+  const activeGoldenBenchmarks = (
+    await db.query<{ c: number }>(
+      `select count(*)::int c from golden_sample_benchmarks
+       where org_id=$1 and state in ('sealed','contract_pending_payment','active','frozen','expired')`,
+      [org],
+    )
+  ).rows[0]?.c ?? 0;
   const activeOrders=orders.filter((o:{state:string})=>!["closed","cancelled"].includes(o.state)).length;
   const storedItems=items.filter((i:{custody_state:string})=>["received","stored"].includes(i.custody_state)).length;
   const unpaidCharges=charges.filter((c:{voided_at:unknown;applied_payment_id:unknown})=>!c.voided_at && !c.applied_payment_id).length;
@@ -1359,9 +1366,10 @@ export async function exportCustomerPrivacyData(db:DB,actor:Actor) {
       active_orders:activeOrders,
       stored_items:storedItems,
       unpaid_charges:unpaidCharges,
-      can_close_immediately:activeOrders===0 && storedItems===0 && unpaidCharges===0,
+      active_golden_benchmarks:activeGoldenBenchmarks,
+      can_close_immediately:activeOrders===0 && storedItems===0 && unpaidCharges===0 && activeGoldenBenchmarks===0,
       financial_and_audit_retained:true,
-      policy_note:"Financial settlements, tax/payment records, published report hashes, and immutable security audit logs are retained under statutory compliance exceptions.",
+      policy_note:"Financial settlements, tax/payment records, published report hashes, active Golden Sample custody contracts, and immutable security audit logs are retained under statutory compliance exceptions.",
     },
   };
 }
@@ -1373,19 +1381,21 @@ export async function requestCustomerPrivacyAction(
 ) {
   const org=organization(actor);
   await lock(db,"org:"+org);
-  const {active_orders,stored_items,unpaid_charges}=await one<{
+  const {active_orders,stored_items,unpaid_charges,active_golden_benchmarks}=await one<{
     active_orders:number;
     stored_items:number;
     unpaid_charges:number;
+    active_golden_benchmarks:number;
   }>(
     db,
     `select
        (select count(*)::int from orders where org_id=$1 and state not in ('closed','cancelled')) active_orders,
        (select count(*)::int from warehouse_items where org_id=$1 and custody_state in ('received','stored')) stored_items,
-       (select count(*)::int from charge_items where org_id=$1 and voided_at is null and applied_payment_id is null and free_authorization is null) unpaid_charges`,
+       (select count(*)::int from charge_items where org_id=$1 and voided_at is null and applied_payment_id is null and free_authorization is null) unpaid_charges,
+       (select count(*)::int from golden_sample_benchmarks where org_id=$1 and state in ('sealed','contract_pending_payment','active','frozen','expired')) active_golden_benchmarks`,
     [org]
   );
-  const canCloseImmediately=active_orders===0 && stored_items===0 && unpaid_charges===0;
+  const canCloseImmediately=active_orders===0 && stored_items===0 && unpaid_charges===0 && active_golden_benchmarks===0;
   const ticketId=uuid(),publicNo=code("PRV-");
   const subject=input.kind==="deletion"
     ?"Account deletion and data erasure request"
@@ -1396,6 +1406,7 @@ export async function requestCustomerPrivacyAction(
     active_orders,
     stored_items,
     unpaid_charges,
+    active_golden_benchmarks,
     can_close_immediately:canCloseImmediately,
     financial_and_audit_retained:true,
   };
@@ -1412,6 +1423,7 @@ export async function requestCustomerPrivacyAction(
   await audit(db,actor,"request_privacy_action","tickets",ticketId,{
     kind:input.kind,
     active:canCloseImmediately,
+    active_golden_benchmarks,
   });
   return {
     ticket_id:ticketId,
@@ -1422,6 +1434,7 @@ export async function requestCustomerPrivacyAction(
       active_orders,
       stored_items,
       unpaid_charges,
+      active_golden_benchmarks,
       can_close_immediately:canCloseImmediately,
       financial_and_audit_retained:true,
     },

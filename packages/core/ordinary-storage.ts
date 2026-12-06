@@ -508,6 +508,17 @@ export async function startPostReportStorageClockForRelease(
 
   const startedClocks: Array<Record<string, unknown>> = [];
   for (const itemId of params.itemIds) {
+    // §64.5 Mutual exclusion: Golden Sample benchmark items NEVER auto-enter ordinary storage billing clocks
+    const goldenLock = (
+      await db.query<{ id: string }>(
+        `SELECT id FROM golden_sample_benchmarks
+         WHERE item_id = $1 AND state IN ('qa_approved', 'sealed', 'contract_pending_payment', 'active', 'frozen', 'expired')
+         LIMIT 1`,
+        [itemId],
+      )
+    ).rows[0];
+    if (goldenLock) continue;
+
     // Idempotency: if a post_report_free clock already exists for this item, NEVER reset it
     const existingPostReport = (
       await db.query(
@@ -671,7 +682,7 @@ export async function startCustomerWaitingClock(
   const activeBenchmark = (
     await db.query<{ id: string }>(
       `SELECT id FROM golden_sample_benchmarks
-       WHERE item_id = $1 AND state IN ('qa_approved', 'sealed', 'contract_pending_payment', 'active', 'frozen')
+       WHERE item_id = $1 AND state IN ('qa_approved', 'sealed', 'contract_pending_payment', 'active', 'frozen', 'expired')
        LIMIT 1`,
       [item.id],
     )

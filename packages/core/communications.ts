@@ -91,7 +91,9 @@ export function classifyNotificationCategory(
     template.startsWith("package.") ||
     template.startsWith("tracking.") ||
     template.startsWith("shipment.") ||
-    template === "reference.sealed"
+    template === "reference.sealed" ||
+    template === "golden.custody_frozen" ||
+    template === "golden.custody_retired"
   ) {
     return "parcels";
   }
@@ -101,7 +103,10 @@ export function classifyNotificationCategory(
     template.startsWith("refund.") ||
     template.endsWith(".quoted") ||
     template === "quote.offered" ||
-    template.startsWith("owner.merchant")
+    template.startsWith("owner.merchant") ||
+    template === "golden.custody_activated" ||
+    template === "golden.custody_reminder" ||
+    template === "golden.custody_expired"
   ) {
     return "billing";
   }
@@ -186,6 +191,7 @@ export function notificationActionPath(
       ? `/account/billing?statement=${payload.statement_id}`
       : "/account/billing";
   }
+  if (template.startsWith("golden.")) return "/golden-samples";
   if (template === "account.registered" || template === "email.delivery_failed") return "/account";
   if (typeof payload.shipment_id === "string") return `/shipments/${payload.shipment_id}`;
   if (typeof payload.advice_id === "string") return `/parcels/${payload.advice_id}`;
@@ -217,6 +223,11 @@ export function buildInAppTitle(template: string, locale: EnabledLocale, orderPu
     "tracking.exception_opened": `物流承运商上报异常${ref}`,
     "dispatch.quoted": `正式运费报价已生成${ref}`,
     "storage.quoted": `仓储续存报价已生成${ref}`,
+    "golden.custody_activated": "确认样独立保管合同已激活生效",
+    "golden.custody_reminder": "确认样保管合同即将到期或已到期提醒",
+    "golden.custody_expired": "确认样保管合同已到期并停用调用权限",
+    "golden.custody_frozen": "确认样状态异常已冻结并暂停匹配调用",
+    "golden.custody_retired": "确认样基准已按申请正式退役",
     "quote.offered": `人工质检报价已发布${ref}`,
     "refund.succeeded": `退款已处理完成${ref}`,
     "refund.failed": `退款需人工跟进${ref}`,
@@ -258,6 +269,11 @@ export function buildInAppTitle(template: string, locale: EnabledLocale, orderPu
     "tracking.exception_opened": `Carrier reported a delivery exception${ref}`,
     "dispatch.quoted": `Your shipping quote is ready${ref}`,
     "storage.quoted": `Your storage extension quote is ready${ref}`,
+    "golden.custody_activated": "Golden Sample custody contract activated",
+    "golden.custody_reminder": "Golden Sample custody term reminder",
+    "golden.custody_expired": "Golden Sample custody expired and deactivated",
+    "golden.custody_frozen": "Golden Sample frozen pending anomaly review",
+    "golden.custody_retired": "Golden Sample benchmark retired",
     "quote.offered": `A manual inspection quote is ready${ref}`,
     "refund.succeeded": `Your refund was processed${ref}`,
     "refund.failed": `Your refund requires follow-up${ref}`,
@@ -996,8 +1012,8 @@ export async function backfillLegacyNotifications(db: DB) {
        case
          when n.template like 'order.%' then 'orders'
          when n.template like 'report.%' then 'reports'
-         when n.template like 'package.%' or n.template like 'tracking.%' or n.template like 'shipment.%' or n.template = 'reference.sealed' then 'parcels'
-         when n.template like 'payment.%' or n.template like 'refund.%' or n.template like '%.quoted' or n.template = 'quote.offered' then 'billing'
+         when n.template like 'package.%' or n.template like 'tracking.%' or n.template like 'shipment.%' or n.template in ('reference.sealed', 'golden.custody_frozen', 'golden.custody_retired') then 'parcels'
+         when n.template like 'payment.%' or n.template like 'billing.%' or n.template like 'refund.%' or n.template like '%.quoted' or n.template in ('quote.offered', 'golden.custody_activated', 'golden.custody_reminder', 'golden.custody_expired') then 'billing'
          when n.template like 'ticket.%' or n.template like 'incident.%' or n.template in ('email.delivery_failed', 'account.registered') then 'support'
          when n.template in ('email.channel_degraded', 'staff.sessions_revoked', 'account.security_alert', 'staff.invited', 'staff.activated', 'staff.offboarded', 'staff.role_changed') then 'security'
          else 'system'

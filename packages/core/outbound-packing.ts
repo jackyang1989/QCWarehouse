@@ -493,7 +493,7 @@ async function lockAndCheckItemsEligibility(
     await db.query<{ id: string }>(
       `SELECT id FROM golden_sample_benchmarks
        WHERE item_id = ANY($1::uuid[])
-         AND state IN ('qa_approved', 'sealed', 'contract_pending_payment', 'active', 'frozen')
+         AND state IN ('qa_approved', 'sealed', 'contract_pending_payment', 'active', 'frozen', 'expired')
        LIMIT 1`,
       [uniqueIds],
     )

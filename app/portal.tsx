@@ -9,6 +9,7 @@ import { CustomerManualQuotesDesk } from "./customer-manual-quotes";
 import { CustomerProductHistory } from "./customer-product-history";
 import { CustomerAddressBookPage } from "./customer-addresses";
 import { CustomerShipmentsDesk } from "./customer-shipments";
+import { CustomerGoldenSamplesDesk } from "./customer-golden-samples";
 import { AdminDesk, LogisticsConfiguration, LogisticsDesk, WarehouseDesk, WarehouseDispatchBatch, WarehouseItemView, WarehousePackageView, WarehouseScan } from "./staff";
 import { OrderInspectionRouter, ThreeColumnInspectionWorkbench } from "./warehouse-inspection-workbench";
 import { WarehouseCompareDesk, WarehousePutawayDesk } from "./warehouse-compare-putaway";
@@ -234,6 +235,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="product-history") content=<CustomerProductHistory key={a.id}/>;
   else if(route.view==="customer-addresses") content=<CustomerAddressBookPage key={a.id} customerId={a.id}/>;
   else if(route.view==="customer-shipments") content=<CustomerShipmentsDesk key={a.id}/>;
+  else if(route.view==="customer-golden-samples") content=<CustomerGoldenSamplesDesk key={a.id}/>;
   else if(route.view==="new-order") {
     const legacyMode=/[?&](?:draft|offer|legacy)=/.test(target);
     content=legacyMode

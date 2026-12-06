@@ -312,6 +312,8 @@ async function freezeLinkedBenchmarksForCase(
          WHERE id = $1`,
         [bench.id, `report_correction:${args.caseCode}`],
       );
+      const { syncReferenceSampleFromBenchmark } = await import("./golden-custody");
+      await syncReferenceSampleFromBenchmark(db, bench.id);
     }
 
     const impactRow = (
@@ -1027,6 +1029,8 @@ export async function resolveCorrectionBenchmarkImpact(
       }
     }
   }
+  const { syncReferenceSampleFromBenchmark } = await import("./golden-custody");
+  await syncReferenceSampleFromBenchmark(db, bench.id);
 
   await audit(db, actor, `report_correction_benchmark_${nextAction}`, "report_correction_benchmark_impact", impact.id, {
     case_code: caseRow.case_code,

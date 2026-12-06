@@ -4,6 +4,7 @@ import type { DB } from "../db";
 import type { StaffScopeContext } from "./authz-contract";
 import { audit, guard, one, Problem, role, uuid, type Actor } from "./common";
 import { approveCandidateBenchmark, assertBenchmarkCallableForMatching, sealApprovedBenchmark, type GoldenBenchmarkContract } from "./golden-sample-contract";
+import { syncReferenceSampleFromBenchmark } from "./golden-custody";
 import { assertAllowedWording, roundMetric } from "./inspection";
 import { resolveTaskWarehouseId } from "./inspection-workbench";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
@@ -980,6 +981,8 @@ export async function sealGoldenBenchmarkToVault(
     [row.id, sealedContract.state, loc.id, loc.warehouse_id, sealCode, input.seal_photo_media_id, actor.id],
   );
 
+  await syncReferenceSampleFromBenchmark(db, String(row.id));
+
   await audit(db, actor, "golden_benchmark_sealed", "golden_sample_benchmarks", String(row.id), {
     benchmark_code: row.benchmark_code,
     seal_code: sealCode,
@@ -1048,6 +1051,7 @@ export async function calloutGoldenBenchmarkForTask(
     `UPDATE golden_sample_benchmarks
      SET active_callout_task_id = $2,
          active_callout_at = now(),
+         usage_count = usage_count + 1,
          updated_at = now()
      WHERE id = $1
      RETURNING *`,

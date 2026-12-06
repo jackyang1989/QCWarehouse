@@ -96,26 +96,31 @@ import {
   translateFindingNoteSchema,
   translateInspectionFindingNote,
 } from "./inspection-workbench";
+import { approveGoldenBenchmarkCandidate, calloutGoldenBenchmarkForTask, calloutGoldenSchema, executePutawayMove, executePutawayMoveSchema, getComparisonDesk, getPutawayWorkbenchContext, listComparisonAndGoldenQueue, proposeGoldenBenchmarkCandidate, proposeGoldenCandidateSchema, recordSideBySideEvidence, recordSideBySideEvidenceSchema, resealGoldenBenchmarkToVault, resealGoldenSchema, saveComparisonAssessment, saveComparisonAssessmentSchema, sealGoldenBenchmarkSchema, sealGoldenBenchmarkToVault } from "./compare-golden-desk";
 import {
-  approveGoldenBenchmarkCandidate,
-  calloutGoldenBenchmarkForTask,
-  calloutGoldenSchema,
-  executePutawayMove,
-  executePutawayMoveSchema,
-  getComparisonDesk,
-  getPutawayWorkbenchContext,
-  listComparisonAndGoldenQueue,
-  proposeGoldenBenchmarkCandidate,
-  proposeGoldenCandidateSchema,
-  recordSideBySideEvidence,
-  recordSideBySideEvidenceSchema,
-  resealGoldenBenchmarkToVault,
-  resealGoldenSchema,
-  saveComparisonAssessment,
-  saveComparisonAssessmentSchema,
-  sealGoldenBenchmarkSchema,
-  sealGoldenBenchmarkToVault,
-} from "./compare-golden-desk";
+  createGoldenCustodyContract,
+  freezeGoldenBenchmark,
+  freezeGoldenBenchmarkSchema,
+  getCustomerGoldenSampleDetail,
+  getStaffGoldenBenchmarkDetail,
+  listCustomerGoldenSamples,
+  listGoldenStoragePolicies,
+  listStaffGoldenBenchmarks,
+  publishGoldenPolicySchema,
+  publishGoldenStoragePolicy,
+  replaceGoldenBenchmark,
+  replaceGoldenBenchmarkSchema,
+  requestGoldenBenchmarkRetrieval,
+  retireGoldenBenchmark,
+  retireGoldenBenchmarkSchema,
+  retrieveGoldenBenchmarkSchema,
+  runGoldenSweepAdminAction,
+  saveGoldenPolicyDraftSchema,
+  saveGoldenStoragePolicyDraft,
+  selectGoldenContractSchema,
+  unfreezeGoldenBenchmark,
+  unfreezeGoldenBenchmarkSchema,
+} from "./golden-custody";
 import { acceptQuote, amendDispatchBatch, calculateShippingPreview, cancelDisposition, checkStorageReminders, closeCompletedOrder, confirmBatch, handover, instruct, packShipment, planBatch, publishShippingRate, quoteBatch, readDispatchBatch, receiveReturn, releaseReferenceSample, storageQuote } from "./dispatch";
 import { archiveCustomerAddress, archiveCustomerAddressSchema, createCustomerAddress, getCustomerAddressDetail, listCustomerAddresses, listStaffOrgAddressSnapshots, parseCustomerAddress, setDefaultForwarderAddress, setDefaultForwarderSchema, staffCopyAddressSchema, staffCopyAddressSnapshot, updateCustomerAddress } from "./address-book";
 import { chargeReceipt, checkout, demoPay, orderPayment, orderRefundPayments, refundApprove, refundReject, refundRequest, resolvePaymentDispute, stripeEvent, verifyStripeWithContext } from "./payments";
@@ -1252,6 +1257,57 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="POST" && goldenReseal) {
     return extraWrite(req,path,actor,resealGoldenSchema,
       (db,a,b)=>resealGoldenBenchmarkToVault(db,a,idSchema.parse(goldenReseal[1]),b));
+  }
+  if(method==="GET" && path==="/staff/golden-samples/policies") {
+    return json(await transaction(db=>listGoldenStoragePolicies(db,actorRequired(actor))));
+  }
+  if(method==="POST" && path==="/staff/golden-samples/policies/draft") {
+    return extraWrite(req,path,actor,saveGoldenPolicyDraftSchema,(db,a,b)=>saveGoldenStoragePolicyDraft(db,a,b),201);
+  }
+  const goldenPolicyPublish=path.match(/^\/staff\/golden-samples\/policies\/([a-f0-9-]{36})\/publish$/i);
+  if(method==="POST" && goldenPolicyPublish) {
+    return extraWrite(req,path,actor,publishGoldenPolicySchema,
+      (db,a,b)=>publishGoldenStoragePolicy(db,a,idSchema.parse(goldenPolicyPublish[1]),b,hash(getCookie(req,"session"))));
+  }
+  if(method==="GET" && path==="/staff/golden-samples/benchmarks") {
+    return json(await transaction(db=>listStaffGoldenBenchmarks(db,actorRequired(actor),{
+      state:url.searchParams.get("state")?.trim()||undefined,
+      org_id:url.searchParams.get("org_id")?.trim()||undefined,
+      warehouse_id:url.searchParams.get("warehouse_id")?.trim()||undefined,
+    })));
+  }
+  if(method==="POST" && path==="/staff/golden-samples/custody/run-sweep") {
+    return extraWrite(req,path,actor,z.object({as_of:z.string().optional()}).passthrough(),
+      (db,a,b)=>runGoldenSweepAdminAction(db,a,b));
+  }
+  const staffGoldenDetail=path.match(/^\/staff\/golden-samples\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && staffGoldenDetail) {
+    return json(await transaction(db=>getStaffGoldenBenchmarkDetail(db,actorRequired(actor),idSchema.parse(staffGoldenDetail[1]))));
+  }
+  const goldenFreeze=path.match(/^\/staff\/golden-samples\/([a-f0-9-]{36})\/freeze$/i);
+  if(method==="POST" && goldenFreeze) {
+    return extraWrite(req,path,actor,freezeGoldenBenchmarkSchema,
+      (db,a,b)=>freezeGoldenBenchmark(db,a,idSchema.parse(goldenFreeze[1]),b));
+  }
+  const goldenUnfreeze=path.match(/^\/staff\/golden-samples\/([a-f0-9-]{36})\/unfreeze$/i);
+  if(method==="POST" && goldenUnfreeze) {
+    return extraWrite(req,path,actor,unfreezeGoldenBenchmarkSchema,
+      (db,a,b)=>unfreezeGoldenBenchmark(db,a,idSchema.parse(goldenUnfreeze[1]),b,hash(getCookie(req,"session"))));
+  }
+  const staffGoldenReplace=path.match(/^\/staff\/golden-samples\/([a-f0-9-]{36})\/replace$/i);
+  if(method==="POST" && staffGoldenReplace) {
+    return extraWrite(req,path,actor,replaceGoldenBenchmarkSchema,
+      (db,a,b)=>replaceGoldenBenchmark(db,a,idSchema.parse(staffGoldenReplace[1]),b),201);
+  }
+  const staffGoldenRetire=path.match(/^\/staff\/golden-samples\/([a-f0-9-]{36})\/retire$/i);
+  if(method==="POST" && staffGoldenRetire) {
+    return extraWrite(req,path,actor,retireGoldenBenchmarkSchema,
+      (db,a,b)=>retireGoldenBenchmark(db,a,idSchema.parse(staffGoldenRetire[1]),b));
+  }
+  const staffGoldenContract=path.match(/^\/staff\/golden-samples\/([a-f0-9-]{36})\/contracts$/i);
+  if(method==="POST" && staffGoldenContract) {
+    return extraWrite(req,path,actor,selectGoldenContractSchema,
+      (db,a,b)=>createGoldenCustodyContract(db,a,idSchema.parse(staffGoldenContract[1]),b),201);
   }
   if(method==="GET" && path==="/staff/storage/putaway/context") {
     const wid=url.searchParams.get("warehouse_id")?idSchema.parse(url.searchParams.get("warehouse_id")):undefined;
@@ -3841,6 +3897,37 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="GET" && path==="/me/commerce/golden-samples") {
     const categorySlug=url.searchParams.get("category_slug")?.trim()||undefined;
     return json(await transaction(db=>listCustomerCallableGoldenSamples(db,actorRequired(actor),categorySlug)));
+  }
+  if(method==="GET" && path==="/me/reference-samples") {
+    return json(await transaction(async db=>({items:await referenceSamples(db,actorRequired(actor))})));
+  }
+  if(method==="GET" && path==="/me/golden-samples") {
+    return json(await transaction(db=>listCustomerGoldenSamples(db,actorRequired(actor))));
+  }
+  const meGoldenDetail=path.match(/^\/me\/golden-samples\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && meGoldenDetail) {
+    return json(await transaction(db=>getCustomerGoldenSampleDetail(db,actorRequired(actor),idSchema.parse(meGoldenDetail[1]))));
+  }
+  const meGoldenContract=path.match(/^\/me\/golden-samples\/([a-f0-9-]{36})\/(contracts|extend)$/i);
+  if(method==="POST" && meGoldenContract) {
+    const isExtend=meGoldenContract[2].toLowerCase()==="extend";
+    return extraWrite(req,path,actor,selectGoldenContractSchema,
+      (db,a,b)=>createGoldenCustodyContract(db,a,idSchema.parse(meGoldenContract[1]),isExtend?{...b,contract_kind:"renewal"}:b),201);
+  }
+  const meGoldenReplace=path.match(/^\/me\/golden-samples\/([a-f0-9-]{36})\/replace$/i);
+  if(method==="POST" && meGoldenReplace) {
+    return extraWrite(req,path,actor,replaceGoldenBenchmarkSchema,
+      (db,a,b)=>replaceGoldenBenchmark(db,a,idSchema.parse(meGoldenReplace[1]),b),201);
+  }
+  const meGoldenRetire=path.match(/^\/me\/golden-samples\/([a-f0-9-]{36})\/retire$/i);
+  if(method==="POST" && meGoldenRetire) {
+    return extraWrite(req,path,actor,retireGoldenBenchmarkSchema,
+      (db,a,b)=>retireGoldenBenchmark(db,a,idSchema.parse(meGoldenRetire[1]),b));
+  }
+  const meGoldenRetrieve=path.match(/^\/me\/golden-samples\/([a-f0-9-]{36})\/retrieve$/i);
+  if(method==="POST" && meGoldenRetrieve) {
+    return extraWrite(req,path,actor,retrieveGoldenBenchmarkSchema,
+      (db,a,b)=>requestGoldenBenchmarkRetrieval(db,a,idSchema.parse(meGoldenRetrieve[1]),b));
   }
   if(method==="POST" && path==="/me/draft-claims/preview") {
     csrf(req);

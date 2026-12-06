@@ -499,6 +499,11 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.COMPARISON_NOT_COMPARABLE", "This comparison group is blocked or lacks confirmed same-condition comparability.", "该比较组已被判定为不可比或未确认同条件可比，禁止通过。"),
   entry("error.COMPARISON_SIZE_VARIANCE_UNNOTED", "Differing sample sizes require explicit natural-size-variance notation before comparison approval.", "跨尺码对比须显式标注自然尺差不判缺陷后方可通过。"),
   entry("error.COMPARISON_EVIDENCE_REQUIRED", "Sample Comparison QA approval and publishing require at least one multi-member side-by-side photo evidence record.", "横向比较报告在独立 QA 与发布前至少须具备一条同框对比照片证据。"),
+  entry("error.AUTO_RENEW_FORBIDDEN", "Golden Sample custody contracts forbid automatic renewal; select an explicit 30, 90, 180, or 365-day term.", "确认样独立保管合同严禁自动续费，请由客户显式选择 30/90/180/365 天周期。"),
+  entry("error.BENCHMARK_NOT_CONTRACTABLE", "Golden Sample benchmark must be QA-approved and vault-sealed before selecting or renewing a custody contract.", "确认样基准须先完成独立 QA 与专柜铅封后，才可选定或续签独立保管合同。"),
+  entry("error.CONTRACT_PAYMENT_IN_PROGRESS", "Cannot replace or cancel this custody contract while its billing statement or payment intent is processing or settled.", "当前保管合同账单正在支付处理、已完成实付或存在争议，不可直接取消或覆盖。"),
+  entry("error.BENCHMARK_ALREADY_EXISTS", "This physical item already has an active Golden Sample benchmark lifecycle.", "该实物已关联在有效期或流程中的确认样基准生命周期，禁止重复建档。"),
+  entry("error.INVALID_POLICY_STATE", "Only draft or submitted Golden Sample custody policies can be published.", "仅草稿或待审状态的确认样保管政策版本允许执行正式发布。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(
