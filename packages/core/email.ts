@@ -222,11 +222,12 @@ export async function deliverEmailOnce() {
         attempt: number;
         user_id: string;
         template: string;
+        payload: Record<string, unknown> | null;
         notification_locale: string | null;
         order_public_no: string | null;
         order_is_test: boolean;
       }>(
-        `select d.id, d.notification_id, d.address_snapshot, d.attempt, n.user_id, n.template,
+        `select d.id, d.notification_id, d.address_snapshot, d.attempt, n.user_id, n.template, n.payload,
                 n.locale as notification_locale, o.public_no as order_public_no, coalesce(o.is_test, false) as order_is_test
          from email_deliveries d
          join notifications n on n.id = d.notification_id
@@ -281,12 +282,21 @@ export async function deliverEmailOnce() {
       await notifyEmailChannelAlert(db, row.id, "PROVIDER_UNCONFIGURED");
       return { handled: true as const };
     }
-    const rendered = await renderTransactionalEmailFromTemplate(db, {
-      templateCode: row.template,
-      locale: row.notification_locale,
-      orderPublicNo: row.order_public_no,
-      isTest: row.order_is_test,
-    });
+    const explicitSubject = typeof row.payload?.explicit_subject === "string" ? row.payload.explicit_subject : null;
+    const explicitBody = typeof row.payload?.explicit_body === "string" ? row.payload.explicit_body : null;
+    const rendered = explicitSubject && explicitBody
+      ? {
+          subject: row.order_is_test && !explicitSubject.startsWith("[TEST] ") ? `[TEST] ${explicitSubject}` : explicitSubject,
+          text: explicitBody,
+          locale: (row.notification_locale === "zh-CN" ? "zh-CN" : "en-US") as EnabledLocale,
+          templateVersion: null as number | null,
+        }
+      : await renderTransactionalEmailFromTemplate(db, {
+          templateCode: row.template,
+          locale: row.notification_locale,
+          orderPublicNo: row.order_public_no,
+          isTest: row.order_is_test,
+        });
     await db.query(
       `update email_deliveries
        set provider = $2, state = 'unknown', error_code = $3, locale = $4, template_version = $5,

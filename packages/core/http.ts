@@ -121,6 +121,30 @@ import {
   unfreezeGoldenBenchmark,
   unfreezeGoldenBenchmarkSchema,
 } from "./golden-custody";
+import {
+  getCustomerWhatsAppProfile,
+  getWhatsAppChannelConfig,
+  receiveMetaWhatsAppWebhook,
+  saveWhatsAppChannelSecret,
+  updateCustomerWhatsAppConsent,
+  updateWhatsAppChannelConfig,
+  upsertCustomerWhatsAppContact,
+  upsertWhatsAppApprovedTemplate,
+  verifyMetaWebhookChallenge,
+} from "./whatsapp-cloud";
+import {
+  cancelNotificationCampaign,
+  createNotificationAutomationRuleDraft,
+  createOrPreviewNotificationCampaign,
+  getAdminNotificationCenterOverview,
+  listNotificationAutomationRules,
+  listNotificationCampaigns,
+  publishNotificationAutomationRule,
+  publishOrScheduleNotificationCampaign,
+  retractInAppNotification,
+  retryNotificationChannelDelivery,
+  sendCorrectionNotification,
+} from "./notifications-center";
 import { acceptQuote, amendDispatchBatch, calculateShippingPreview, cancelDisposition, checkStorageReminders, closeCompletedOrder, confirmBatch, handover, instruct, packShipment, planBatch, publishShippingRate, quoteBatch, readDispatchBatch, receiveReturn, releaseReferenceSample, storageQuote } from "./dispatch";
 import { archiveCustomerAddress, archiveCustomerAddressSchema, createCustomerAddress, getCustomerAddressDetail, listCustomerAddresses, listStaffOrgAddressSnapshots, parseCustomerAddress, setDefaultForwarderAddress, setDefaultForwarderSchema, staffCopyAddressSchema, staffCopyAddressSnapshot, updateCustomerAddress } from "./address-book";
 import { chargeReceipt, checkout, demoPay, orderPayment, orderRefundPayments, refundApprove, refundReject, refundRequest, resolvePaymentDispute, stripeEvent, verifyStripeWithContext } from "./payments";
@@ -1004,6 +1028,22 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const receive=path.endsWith("/resend")?receiveResendWebhook:receivePostmarkWebhook;
     return json(await transaction(db=>receive(db,req,raw)));
   }
+  if(path==="/webhooks/whatsapp") {
+    if(method==="GET") {
+      const challenge=await transaction(db=>verifyMetaWebhookChallenge(
+        db,
+        url.searchParams.get("hub.mode"),
+        url.searchParams.get("hub.verify_token"),
+        url.searchParams.get("hub.challenge"),
+      ));
+      return new Response(challenge,{status:200,headers:{"content-type":"text/plain; charset=utf-8"}});
+    }
+    if(method==="POST") {
+      const raw=await req.text();
+      guard(raw.length<=500000,"BODY_TOO_LARGE","Webhook payload too large.",413);
+      return json(await transaction(db=>receiveMetaWhatsAppWebhook(db,req,raw)));
+    }
+  }
   const callback=path.match(/^\/webhooks\/tracking\/kuaidi100\/([a-f0-9]{64})$/);
   if(method==="POST" && callback) {
     const raw=await req.text();
@@ -1041,6 +1081,13 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     (db,a)=>markNotificationRead(db,a,idSchema.parse(readNotice[1])));
   if(method==="POST"&&path==="/me/notifications/read-all")return extraWrite(req,path,actor,z.object({}).strict(),
     (db,a)=>markAllNotificationsRead(db,a));
+  if(path==="/me/whatsapp") {
+    if(method==="GET") return json(await transaction(db=>getCustomerWhatsAppProfile(db,actorRequired(actor))));
+    if(method==="PUT") return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>upsertCustomerWhatsAppContact(db,a,b));
+  }
+  if(method==="POST" && path==="/me/whatsapp/consent") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>updateCustomerWhatsAppConsent(db,a,b));
+  }
   if(method==="GET" && path==="/actions") {
     const page=z.coerce.number().int().min(1).max(10000).optional().parse(url.searchParams.get("page")??undefined);
     return json(await transaction(db=>customerActions(db,actorRequired(actor),page)));
@@ -2698,6 +2745,53 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   if(method==="POST" && path==="/staff/admin/communications/reconcile-legacy") {
     return extraWrite(req,path,actor,z.object({}).strict(),(db,a)=>runLegacyReconciliation(db,a));
+  }
+
+  // PKG-10 Wave 68 (TASK-231 · E574–E579) Complete Notification Center & Meta WhatsApp Cloud API Adapter
+  if(method==="GET" && path==="/staff/admin/notifications/overview") {
+    return json(await transaction(db=>getAdminNotificationCenterOverview(db,actorRequired(actor))));
+  }
+  if(path==="/staff/admin/notifications/rules") {
+    if(method==="GET") return json(await transaction(db=>listNotificationAutomationRules(db,actorRequired(actor))));
+    if(method==="POST") return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createNotificationAutomationRuleDraft(db,a,b),201);
+  }
+  const publishRuleRoute=path.match(/^\/staff\/admin\/notifications\/rules\/([a-f0-9-]{36})\/publish$/i);
+  if(method==="POST" && publishRuleRoute) {
+    return extraWrite(req,path,actor,z.object({}).strict(),(db,a)=>publishNotificationAutomationRule(db,a,idSchema.parse(publishRuleRoute[1]),hash(getCookie(req,"session")??"")));
+  }
+  if(path==="/staff/admin/notifications/campaigns") {
+    if(method==="GET") return json(await transaction(db=>listNotificationCampaigns(db,actorRequired(actor))));
+    if(method==="POST") return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createOrPreviewNotificationCampaign(db,a,b),201);
+  }
+  const publishCampaignRoute=path.match(/^\/staff\/admin\/notifications\/campaigns\/([a-f0-9-]{36})\/publish$/i);
+  if(method==="POST" && publishCampaignRoute) {
+    return extraWrite(req,path,actor,z.object({}).strict(),(db,a)=>publishOrScheduleNotificationCampaign(db,a,idSchema.parse(publishCampaignRoute[1]),hash(getCookie(req,"session")??"")));
+  }
+  const cancelCampaignRoute=path.match(/^\/staff\/admin\/notifications\/campaigns\/([a-f0-9-]{36})\/cancel$/i);
+  if(method==="POST" && cancelCampaignRoute) {
+    return extraWrite(req,path,actor,z.object({}).strict(),(db,a)=>cancelNotificationCampaign(db,a,idSchema.parse(cancelCampaignRoute[1])));
+  }
+  const retractMasterRoute=path.match(/^\/staff\/admin\/notifications\/([a-f0-9-]{36})\/retract$/i);
+  if(method==="POST" && retractMasterRoute) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>retractInAppNotification(db,a,idSchema.parse(retractMasterRoute[1]),b));
+  }
+  const correctMasterRoute=path.match(/^\/staff\/admin\/notifications\/([a-f0-9-]{36})\/correct$/i);
+  if(method==="POST" && correctMasterRoute) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>sendCorrectionNotification(db,a,idSchema.parse(correctMasterRoute[1]),b,hash(getCookie(req,"session")??"")));
+  }
+  const retryDeliveryRoute=path.match(/^\/staff\/admin\/notifications\/deliveries\/([a-f0-9-]{36})\/retry$/i);
+  if(method==="POST" && retryDeliveryRoute) {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>retryNotificationChannelDelivery(db,a,idSchema.parse(retryDeliveryRoute[1]),b,hash(getCookie(req,"session")??"")));
+  }
+  if(path==="/staff/admin/whatsapp/config") {
+    if(method==="GET") return json(await transaction(db=>getWhatsAppChannelConfig(db,actorRequired(actor))));
+    if(method==="PUT") return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>updateWhatsAppChannelConfig(db,a,b,hash(getCookie(req,"session")??"")));
+  }
+  if(method==="POST" && path==="/staff/admin/whatsapp/secrets") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>saveWhatsAppChannelSecret(db,a,b,hash(getCookie(req,"session")??"")),201);
+  }
+  if(method==="POST" && path==="/staff/admin/whatsapp/templates") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>upsertWhatsAppApprovedTemplate(db,a,b,hash(getCookie(req,"session")??"")),201);
   }
 
   // ---------- TASK-184 Scheduling, Dispatch, Task Leases, Handovers & Late-Evidence Quarantine ----------

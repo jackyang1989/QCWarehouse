@@ -532,6 +532,16 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.OPEN_INSTRUCTION_REQUEST", "Custom instruction assessment or supplement payment requests remain open.", "订单存在待评估、待确认或待付款的额外指令请求，请先完成处理。"),
   entry("error.PHYSICAL_EXCEPTION_OPEN", "Unresolved disposal cases, warehouse incidents, holds, or exceptions block order closure.", "实物仍存在未结案的销毁、仓内异常事件、锁定或收验异常处理，暂不可结案。"),
   entry("error.CONSUMABLE_OUT_OF_STOCK", "Packaging consumable stock is insufficient; restock or request a supervisor substitution before continuing.", "当前包材库存不足，请联系主管审批替代包材或补货后再执行操作。"),
+  entry("error.INVALID_WHATSAPP_PHONE", "WhatsApp number must be a valid international E.164 phone number (e.g. +14155550123).", "WhatsApp 联系号码须符合国际 E.164 格式（例如 +8613800138000）。"),
+  entry("error.WHATSAPP_CHANNEL_DISABLED", "WhatsApp Cloud API channel is unverified or disabled.", "WhatsApp 官方 Cloud API 通道尚未完成认证或未启用，请改用站内或事务邮件。"),
+  entry("error.WHATSAPP_CHANNEL_UNVERIFIED", "WhatsApp Cloud API cannot be enabled until Business Account & Phone Number ID verification completes.", "必须先完成 WhatsApp 商业账户与发送号码身份核验，方允许开启生产或测试通道。"),
+  entry("error.WHATSAPP_CONFIG_INCOMPLETE", "Meta Business Account ID and Phone Number ID are required before enabling WhatsApp.", "启用 WhatsApp 通道前须先填齐 Meta Business Account ID 与 Phone Number ID。"),
+  entry("error.WHATSAPP_SECRET_MISSING", "Encrypted Meta WhatsApp Cloud API access_token must be stored before enabling.", "必须先加密保存有效的 Meta WhatsApp Cloud API 访问令牌，方允许启用发送。"),
+  entry("error.WHATSAPP_CONTACT_UNVERIFIED", "Customer WhatsApp number has not been verified.", "客户 WhatsApp 号码尚未完成所有权核验，严禁假定本人并外发消息。"),
+  entry("error.WHATSAPP_CONSENT_WITHDRAWN", "Customer has not granted or has withdrawn WhatsApp notification consent.", "客户未授权或已撤回 WhatsApp 通知同意，已自动停发对应消息。"),
+  entry("error.WHATSAPP_TEMPLATE_UNAPPROVED", "Meta WhatsApp template is missing or not in APPROVED state.", "对应语种的 WhatsApp 模板未经 Meta 官方审核批准（APPROVED），禁止违规降级发送。"),
+  entry("error.WHATSAPP_24H_WINDOW_CLOSED", "Free-text WhatsApp messages require a verified customer inbound message within the past 24 hours; use an APPROVED Meta template instead.", "超出客户 24 小时主动交互客服窗口时禁止发送自由文本，须使用已批准 Meta 模板。"),
+  entry("error.MANDATORY_NOTIFICATION_RULE", "Mandatory security and transactional notification rules cannot be disabled.", "安全告警与必达交易规则属于系统强约束通知，禁止被全局关闭。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

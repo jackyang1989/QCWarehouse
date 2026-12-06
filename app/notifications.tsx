@@ -7,7 +7,7 @@ import type { Actor } from "../packages/core/common";
 import { t } from "../packages/core/i18n/messages";
 import type { EnabledLocale } from "../packages/core/locale-contract";
 import { billingChargePath, billingQuotePath } from "../packages/core/portal-routes";
-import { Action, Empty, ErrorBlock, Panel, request, Tag, Table, useLoad, useWorkspaceStamp, type Row } from "./ui";
+import { Action, Empty, ErrorBlock, Field, Form, Panel, request, Tag, Table, text, useLoad, useWorkspaceStamp, type Row } from "./ui";
 
 const noticeTitles: Record<string, string> = {
   "account.registered": "Your workspace is ready",
@@ -199,6 +199,8 @@ export function NotificationInbox() {
   if (cat !== "all") params.set("category", cat);
   if (before) params.set("before", before);
   const { data, error, reload } = useLoad("/me/notifications" + (params.size ? "?" + params : ""));
+  const whatsapp = useLoad("/me/whatsapp");
+  const [waNotice, setWaNotice] = useState("");
 
   function firstPage(category: string, onlyUnread: boolean) {
     const first = new URLSearchParams();
@@ -280,6 +282,68 @@ export function NotificationInbox() {
           {before && <Link href={firstPage(cat, unread)}>Back to first page</Link>}
           {!error && data?.next_before && <Link href={"/account/notifications?" + next}>Older updates →</Link>}
         </div>
+      </Panel>
+
+      <Panel
+        title="WhatsApp Notifications (Optional · Isolated from Shipping Phones)"
+        subtitle="Only verified opt-in WhatsApp numbers receive approved Meta notifications. Withdrawal stops future optional sends immediately."
+      >
+        {whatsapp.error && <ErrorBlock error={whatsapp.error} />}
+        {waNotice && <p className="notice" role="status">{waNotice}</p>}
+        {whatsapp.data && (
+          <>
+            <div className="actions" style={{ marginBottom: 10, flexWrap: "wrap" }}>
+              <Tag tone={whatsapp.data.channel_available ? "green" : "yellow"}>
+                Platform Channel: {String(whatsapp.data.channel_status ?? "unconfigured")}
+              </Tag>
+              <Tag tone={whatsapp.data.contact?.verification_status === "verified" ? "green" : "gray"}>
+                Phone: {whatsapp.data.contact ? `${whatsapp.data.contact.masked_phone} (${whatsapp.data.contact.verification_status})` : "Not registered"}
+              </Tag>
+              <Tag tone={whatsapp.data.contact?.consent_status === "granted" ? "green" : "gray"}>
+                Consent: {String(whatsapp.data.contact?.consent_status ?? "not_granted")}
+              </Tag>
+            </div>
+            <Form
+              label="Save / update WhatsApp phone (E.164)"
+              run={async (f) => {
+                await request("/me/whatsapp", "PUT", { phone_e164: text(f, "phone_e164") });
+                setWaNotice("WhatsApp number saved (unverified until verification completes).");
+                whatsapp.reload();
+              }}
+            >
+              <Field label="International WhatsApp number (+E.164)" name="phone_e164" />
+            </Form>
+            {whatsapp.data.contact && (
+              <div className="actions" style={{ marginTop: 8 }}>
+                {whatsapp.data.contact.verification_status === "verified" && whatsapp.data.contact.consent_status !== "granted" && (
+                  <Action
+                    primary
+                    sm
+                    run={async () => {
+                      await request("/me/whatsapp/consent", "POST", { action: "grant", purpose: "order_and_billing" });
+                      setWaNotice("WhatsApp notification consent granted.");
+                      whatsapp.reload();
+                    }}
+                  >
+                    Enable WhatsApp notifications
+                  </Action>
+                )}
+                {whatsapp.data.contact.consent_status === "granted" && (
+                  <Action
+                    sm
+                    run={async () => {
+                      await request("/me/whatsapp/consent", "POST", { action: "withdraw" });
+                      setWaNotice("WhatsApp notification consent withdrawn and queued optional messages suppressed.");
+                      whatsapp.reload();
+                    }}
+                  >
+                    Withdraw WhatsApp consent
+                  </Action>
+                )}
+              </div>
+            )}
+          </>
+        )}
       </Panel>
 
       {selectedId && detail && (
@@ -418,6 +482,11 @@ export function StaffNotificationInbox({
   const { data, error, reload } = useLoad("/staff/me/notifications" + (params.size ? "?" + params : ""));
   const historyUrl = canReadScopedHistory ? `/staff/admin/communications/history?channel=${historyFilterChannel}` : null;
   const historyLoad = useLoad(historyUrl);
+  const overviewLoad = useLoad(canReadScopedHistory && area === "admin" ? "/staff/admin/notifications/overview" : null);
+  const rulesLoad = useLoad(canReadScopedHistory && area === "admin" ? "/staff/admin/notifications/rules" : null);
+  const campaignsLoad = useLoad(canReadScopedHistory && area === "admin" ? "/staff/admin/notifications/campaigns" : null);
+  const waCfgLoad = useLoad(isSuperAdmin && area === "admin" ? "/staff/admin/whatsapp/config" : null);
+  const [centerNotice, setCenterNotice] = useState("");
 
   const rows = (data?.notifications ?? []) as Row[];
   const homeHref = area === "warehouse" ? "/wh" : "/admin";
@@ -590,11 +659,158 @@ export function StaffNotificationInbox({
             Dedupe: <code className="code">{String(commDetail.master?.dedupe_key ?? "")}</code> · Status:{" "}
             <strong>{String(commDetail.master?.status ?? "")}</strong>
           </p>
+          {area === "admin" && canReadScopedHistory && (
+            <div className="actions" style={{ marginBottom: 8 }}>
+              <Action
+                sm
+                run={async () => {
+                  await request(`/staff/admin/notifications/${commDetail.master.id}/retract`, "POST", {
+                    reason: "Admin retracted in-app visibility via notification center.",
+                  });
+                  setCenterNotice("已撤回该通知的站内可见性，审计与投递快照保留。");
+                  historyLoad.reload();
+                  overviewLoad.reload();
+                }}
+              >
+                撤回站内展示
+              </Action>
+            </div>
+          )}
           <pre style={{ fontSize: "0.8rem" }}>{JSON.stringify(commDetail.deliveries ?? [], null, 2)}</pre>
           <button type="button" className="button sm" onClick={() => setCommDetail(null)}>
             关闭追溯
           </button>
         </Panel>
+      )}
+
+      {canReadScopedHistory && area === "admin" && (
+        <>
+          {centerNotice && <p className="notice" role="status">{centerNotice}</p>}
+
+          <Panel title="运营通知中心总览与渠道成本口径" subtitle="严格区分逻辑通知数、接收人次、渠道投递数与尝试次数；未知费用明确标为 unknown，绝不伪造零元。">
+            {overviewLoad.data && (
+              <div className="metric-strip">
+                <div className="metric">
+                  <span>逻辑通知 / 接收人次</span>
+                  <strong>{overviewLoad.data.summary?.logical_notifications ?? 0} / {overviewLoad.data.summary?.total_recipients ?? 0}</strong>
+                  <small>站内及多渠道独立投递总数：{overviewLoad.data.summary?.total_channel_deliveries ?? 0}</small>
+                </div>
+                <div className="metric">
+                  <span>累计投递尝试 / 退信失败</span>
+                  <strong>{overviewLoad.data.summary?.total_attempts ?? 0} / {overviewLoad.data.summary?.failed_backlog ?? 0}</strong>
+                  <small>已抑制(suppressed)：{overviewLoad.data.summary?.suppressed_count ?? 0} · 未知状态：{overviewLoad.data.summary?.unknown_count ?? 0}</small>
+                </div>
+                <div className="metric">
+                  <span>WhatsApp Cloud API 状态</span>
+                  <strong>{overviewLoad.data.whatsapp_health?.enabled ? "已启用" : "未启用 / 受控关闭"}</strong>
+                  <small>认证：{overviewLoad.data.whatsapp_health?.verification_status ?? "unconfigured"} ({overviewLoad.data.whatsapp_health?.environment ?? "sandbox"})</small>
+                </div>
+              </div>
+            )}
+          </Panel>
+
+          <Panel title="定向发送、群组与公告草稿 / 定时批次" subtitle="支持指定用户、客户群或员工公告；逐收件人隔离生成投递，严禁跨客户泄漏名单。">
+            <Form
+              label="新建定向 / 公告通知草稿"
+              run={async (f) => {
+                const res = await request("/staff/admin/notifications/campaigns", "POST", {
+                  source_kind: text(f, "source_kind") || "announcement",
+                  audience_mode: text(f, "audience_mode") || "all_staff",
+                  channels: ["in_app"],
+                  category: text(f, "category") || "announcements",
+                  subject_en: text(f, "subject_en"),
+                  subject_zh: text(f, "subject_zh"),
+                  body_en: text(f, "body_en"),
+                  body_zh: text(f, "body_zh"),
+                });
+                setCenterNotice(`已创建草稿 ${res.campaign.campaign_code}（预览受众 ${res.preview.eligible_count} 人）。`);
+                campaignsLoad.reload();
+              }}
+            >
+              <Field label="来源类型 (manual_targeted / group_targeted / announcement)" name="source_kind" value="announcement" />
+              <Field label="受众范围 (all_staff / all_customers / customer_group)" name="audience_mode" value="all_staff" />
+              <Field label="分类 (announcements / system / support)" name="category" value="announcements" />
+              <Field label="英文标题" name="subject_en" />
+              <Field label="中文标题" name="subject_zh" />
+              <Field label="英文正文" name="body_en" />
+              <Field label="中文正文" name="body_zh" />
+            </Form>
+            <Table
+              headers={["批次编号", "受众 / 渠道", "状态", "预览 / 实发 / 跳过", "操作"]}
+              rows={((campaignsLoad.data?.campaigns ?? []) as Row[]).map((cmp) => [
+                <span className="code" key={cmp.id}>{cmp.campaign_code}</span>,
+                `${cmp.audience_mode} · ${(cmp.channels ?? []).join(",")}`,
+                <Tag key="st" tone={cmp.status === "completed" ? "green" : cmp.status === "cancelled" ? "gray" : "yellow"}>{cmp.status}</Tag>,
+                `${cmp.preview_recipient_count} / ${cmp.actual_sent_count} / ${cmp.skipped_count}`,
+                <div className="actions" key="acts">
+                  {cmp.status === "draft" && (
+                    <Action
+                      sm
+                      primary
+                      run={async () => {
+                        await request(`/staff/admin/notifications/campaigns/${cmp.id}/publish`, "POST", {});
+                        setCenterNotice(`批次 ${cmp.campaign_code} 已正式执行发送。`);
+                        campaignsLoad.reload();
+                        historyLoad.reload();
+                        overviewLoad.reload();
+                      }}
+                    >
+                      正式发布
+                    </Action>
+                  )}
+                  {["draft", "scheduled"].includes(cmp.status) && (
+                    <Action
+                      sm
+                      run={async () => {
+                        await request(`/staff/admin/notifications/campaigns/${cmp.id}/cancel`, "POST", {});
+                        setCenterNotice(`批次 ${cmp.campaign_code} 已取消。`);
+                        campaignsLoad.reload();
+                      }}
+                    >
+                      取消
+                    </Action>
+                  )}
+                </div>,
+              ])}
+            />
+          </Panel>
+
+          <Panel title="事件触发规则与必达交易保护" subtitle="必达安全与交易通知受 DB/服务双约束禁止全局停用，规则变更遵循草稿-独立审批（SoD+MFA）发布。">
+            <Table
+              headers={["规则编号", "事件", "版本 / 状态", "必达", "渠道"]}
+              rows={((rulesLoad.data?.rules ?? []) as Row[]).map((r) => [
+                <span className="code" key={r.id}>{r.rule_code}</span>,
+                r.event_type,
+                `v${r.version} · ${r.status}`,
+                r.is_mandatory_transactional ? <Tag key="m" tone="red">必达不可关</Tag> : <Tag key="o" tone="gray">可配置</Tag>,
+                (r.channels ?? []).join(", "),
+              ])}
+            />
+          </Panel>
+
+          {isSuperAdmin && waCfgLoad.data?.config && (
+            <Panel title="Meta WhatsApp Cloud API 渠道适配与模板核验" subtitle="未完成商业账户/号码认证与加密令牌配置时通道保持关闭，禁止伪造启用状态。">
+              <div className="actions" style={{ marginBottom: 8 }}>
+                <Tag tone={waCfgLoad.data.config.enabled ? "green" : "yellow"}>
+                  启用：{String(waCfgLoad.data.config.enabled)}
+                </Tag>
+                <Tag tone="blue">环境：{waCfgLoad.data.config.environment}</Tag>
+                <Tag tone="blue">认证：{waCfgLoad.data.config.verification_status}</Tag>
+                <Tag tone="gray">API：{waCfgLoad.data.config.api_version}</Tag>
+              </div>
+              <Table
+                headers={["Meta 模板名", "语言", "分类", "Meta 审批状态"]}
+                rows={((waCfgLoad.data.templates ?? []) as Row[]).map((tpl) => [
+                  <span className="code" key={tpl.id}>{tpl.template_name}</span>,
+                  tpl.locale,
+                  tpl.category,
+                  <Tag key="ms" tone={tpl.meta_status === "APPROVED" ? "green" : "red"}>{tpl.meta_status}</Tag>,
+                ])}
+                empty="尚未同步 Meta WhatsApp 批准模板。"
+              />
+            </Panel>
+          )}
+        </>
       )}
     </>
   );

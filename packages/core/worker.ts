@@ -19,6 +19,8 @@ import { runStorageAccrualAndReminderCycle } from "./ordinary-storage";
 import { runGoldenCustodyExpiryAndReminderSweep } from "./golden-custody";
 import { executeSecondaryBillingRefund } from "./unified-receivables";
 import { executeBillingPaymentReminderOutbox } from "./payment-links";
+import { processDueScheduledCampaigns } from "./notifications-center";
+import { dispatchNextQueuedWhatsAppForWorker } from "./whatsapp-cloud";
 import type { DB } from "../db";
 
 const businessEvents=["payment.checkout_expire",stripeSettlementJob,"account.registered","report.render","media.process","refund.approved","refund.succeeded","refund.failed","billing.statement_paid","billing.payment_reminder","billing.refund_execute","billing.dispute_opened","package.received","order.ready","order.identity_mismatch","order.cancelled","order.held","order.resumed","dispatch.quoted","storage.quoted","storage.clock_notice","quote.offered","shipment.handed_over","shipment.return_received","payment.confirmed","report.published","report.amended","report.business_published","report.supplemental_locale_published","report.correction_opened","report.revoked","report.correction_closed_limitation","ticket.reply","tracking.exception_opened","reference.sealed","golden.custody_activated","golden.custody_reminder","golden.custody_expired","golden.custody_frozen","golden.custody_retired","incident.resolved"];
@@ -226,6 +228,8 @@ export async function workOnce() {
     if(worked) return true;
     if(await transaction(consumeEmailWebhook)) return true;
     if(await deliverEmailOnce()) return true;
+    if(await transaction(processDueScheduledCampaigns)) return true;
+    if(await workOneQueuedWhatsApp()) return true;
     if(await transaction(consumeTrackingCallback)) return true;
     if(await workOneReportVariantRender()) return true;
     if(await workOneOcrExtraction()) return true;
@@ -236,6 +240,10 @@ export async function workOnce() {
       [jobId,error instanceof Error && "code" in error?String(error.code):"JOB_FAILED"]);
     throw error;
   }
+}
+
+async function workOneQueuedWhatsApp(): Promise<boolean> {
+  return dispatchNextQueuedWhatsAppForWorker(QUEUE_EXECUTION_POOLS.delivery_notification.maxAttempts);
 }
 
 async function workOneReportVariantRender(): Promise<boolean> {

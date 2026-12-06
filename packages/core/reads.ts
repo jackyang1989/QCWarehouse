@@ -636,6 +636,8 @@ export async function customerNotifications(db:DB,actor:Actor,unread=false,befor
     left join notification_recipients nr on nr.legacy_notification_id=n.id
     left join notification_masters nm on nm.id=nr.notification_id
     where n.user_id=$1
+      and (nr.id is null or not exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id=nr.id)
+           or exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id=nr.id and ncd.channel='in_app'))
     union all
     select nr.id,nm.template_code as template,nr.locale,nr.read_at,nr.created_at,
       case when nm.entity_type='orders' and nm.entity_id ~ '^[0-9a-f-]{36}$' then nm.entity_id::uuid else null::uuid end as order_id,
@@ -650,6 +652,8 @@ export async function customerNotifications(db:DB,actor:Actor,unread=false,befor
     from notification_recipients nr
     join notification_masters nm on nm.id=nr.notification_id
     where nr.recipient_user_id=$1 and nr.legacy_notification_id is null
+      and (not exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id=nr.id)
+           or exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id=nr.id and ncd.channel='in_app'))
   ), batch as (
     select * from unified n
     where n.retracted_at is null
@@ -708,9 +712,13 @@ export async function customerNotifications(db:DB,actor:Actor,unread=false,befor
   const unread_count=(await one<{n:number}>(db,`select (
     (select count(*)::int from notifications n
      left join notification_recipients nr on nr.legacy_notification_id=n.id
-     where n.user_id=$1 and nr.retracted_at is null and coalesce(nr.read_at,n.read_at) is null) +
-    (select count(*)::int from notification_recipients
-     where recipient_user_id=$1 and legacy_notification_id is null and retracted_at is null and read_at is null)
+     where n.user_id=$1 and nr.retracted_at is null and coalesce(nr.read_at,n.read_at) is null
+       and (nr.id is null or not exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id=nr.id)
+            or exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id=nr.id and ncd.channel='in_app'))) +
+    (select count(*)::int from notification_recipients nr
+     where nr.recipient_user_id=$1 and nr.legacy_notification_id is null and nr.retracted_at is null and nr.read_at is null
+       and (not exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id=nr.id)
+            or exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id=nr.id and ncd.channel='in_app')))
   )::int as n`,[actor.id])).n;
   return {rows:page,unread_count,next_before:rows.length>pageSize?page.at(-1)?.id:null};
 }

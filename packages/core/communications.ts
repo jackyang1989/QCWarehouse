@@ -386,9 +386,114 @@ export async function emitCommunicationEvent(db: DB, input: EmitCommunicationEve
   if (uniqueRecipients.size === 0) return { notification_id: null, created: false, recipient_count: 0 };
 
   const sourceKind = input.sourceKind ?? "auto_event";
-  const templateCode = input.templateCode ?? input.eventType;
-  const masterLocale = toEnabledLocale(uniqueRecipients.values().next().value?.locale, "en-US");
-  const requestedChannels = [...new Set(input.channels ?? ["in_app"])];
+  const activeRule = (
+    await db.query<{
+      id: string;
+      version: number;
+      is_mandatory_transactional: boolean;
+      channels: string[];
+      template_code: string;
+      merge_window_minutes: number;
+      stop_conditions: string[];
+      rate_limit_per_hour: number;
+    }>(
+      `select id, version, is_mandatory_transactional, channels, template_code,
+              merge_window_minutes, stop_conditions, rate_limit_per_hour
+       from notification_automation_rules
+       where event_type = $1 and status = 'published' and enabled = true
+       limit 1`,
+      [input.eventType],
+    )
+  ).rows[0];
+
+  const metaObj = input.metadata ?? {};
+  if (activeRule && !activeRule.is_mandatory_transactional && activeRule.stop_conditions.length > 0) {
+    const stmtId = typeof metaObj.statement_id === "string" ? metaObj.statement_id : null;
+    if (stmtId) {
+      const st = (
+        await db.query<{ state: string }>(`select state from billing_statements where id = $1`, [stmtId])
+      ).rows[0]?.state;
+      if (
+        (st === "paid" && activeRule.stop_conditions.includes("statement_paid")) ||
+        (st === "cancelled" && activeRule.stop_conditions.includes("statement_cancelled")) ||
+        (st === "superseded" && activeRule.stop_conditions.includes("statement_superseded"))
+      ) {
+        return { notification_id: null, created: false, recipient_count: 0 };
+      }
+    }
+    const taskId = typeof metaObj.task_id === "string" ? metaObj.task_id : null;
+    if (taskId && activeRule.stop_conditions.includes("task_approved")) {
+      const tState = (
+        await db.query<{ state: string }>(`select state from inspection_tasks where id = $1`, [taskId])
+      ).rows[0]?.state;
+      if (tState === "QA_APPROVED") {
+        return { notification_id: null, created: false, recipient_count: 0 };
+      }
+    }
+  }
+
+  let effectiveRecipients = [...uniqueRecipients.values()];
+  const mergeEntityId = maskInlineEmails(input.entityId ?? null);
+  if (activeRule && !activeRule.is_mandatory_transactional) {
+    const filtered: CommunicationRecipientTarget[] = [];
+    for (const target of effectiveRecipients) {
+      if (activeRule.merge_window_minutes > 0) {
+        const merged = (
+          await db.query(
+            `select 1
+             from notification_masters nm
+             join notification_recipients nr on nr.notification_id = nm.id
+             where nm.event_type = $1
+               and nr.recipient_user_id = $2
+               and nm.entity_type = $4
+               and nm.entity_id is not distinct from $5
+               and nm.created_at >= now() - ($3::int * interval '1 minute')
+             limit 1`,
+            [input.eventType, target.userId, activeRule.merge_window_minutes, input.entityType, mergeEntityId],
+          )
+        ).rows[0];
+        if (merged) continue;
+      }
+      const hourCount =
+        (
+          await db.query<{ cnt: number }>(
+            `select count(*)::int as cnt
+             from notification_masters nm
+             join notification_recipients nr on nr.notification_id = nm.id
+             where nm.event_type = $1
+               and nr.recipient_user_id = $2
+               and nm.created_at >= now() - interval '1 hour'`,
+            [input.eventType, target.userId],
+          )
+        ).rows[0]?.cnt ?? 0;
+      if (hourCount >= activeRule.rate_limit_per_hour) continue;
+      filtered.push(target);
+    }
+    effectiveRecipients = filtered;
+    if (effectiveRecipients.length === 0) {
+      return { notification_id: null, created: false, recipient_count: 0 };
+    }
+  }
+
+  const templateCode = input.templateCode ?? activeRule?.template_code ?? input.eventType;
+  const masterLocale = toEnabledLocale(effectiveRecipients[0]?.locale, "en-US");
+  const baseChannels = [...new Set(input.channels ?? (activeRule?.channels as NotificationChannel[] | undefined) ?? ["in_app"])];
+  if (
+    activeRule &&
+    sourceKind === "auto_event" &&
+    activeRule.channels.includes("whatsapp") &&
+    !baseChannels.includes("whatsapp")
+  ) {
+    const waOn = (
+      await db.query<{ enabled: boolean; verification_status: string }>(
+        `select enabled, verification_status from whatsapp_channel_config where config_code = 'WHATSAPP-CLOUD-DEFAULT'`,
+      )
+    ).rows[0];
+    if (waOn?.enabled && waOn?.verification_status === "verified") {
+      baseChannels.push("whatsapp");
+    }
+  }
+  const requestedChannels = baseChannels;
   const safeEntityId = maskInlineEmails(input.entityId ?? null);
   const safeDedupeKey = maskInlineEmails(input.dedupeKey) ?? input.dedupeKey;
   const metadataPayload = sanitizeCommunicationMetadata({
@@ -396,12 +501,13 @@ export async function emitCommunicationEvent(db: DB, input: EmitCommunicationEve
     event_id: input.eventId ?? null,
     entity_type: input.entityType,
     entity_id: safeEntityId,
+    ...(activeRule ? { automation_rule_id: activeRule.id, automation_rule_version: activeRule.version } : {}),
   });
   const masterCta = notificationActionPath(
     templateCode,
     metadataPayload,
     input.orderPublicNo,
-    uniqueRecipients.size === 1 ? uniqueRecipients.values().next().value?.kind ?? "customer" : "staff",
+    effectiveRecipients.length === 1 ? effectiveRecipients[0]?.kind ?? "customer" : "staff",
   );
   const masterRendered = await renderTransactionalEmailFromTemplate(db, {
     templateCode,
@@ -480,7 +586,8 @@ export async function emitCommunicationEvent(db: DB, input: EmitCommunicationEve
   if (!masterId) return { notification_id: null, created: false, recipient_count: 0 };
 
   let createdRecipients = 0;
-  for (const target of uniqueRecipients.values()) {
+  const needsLegacyRow = requestedChannels.includes("in_app") || requestedChannels.includes("email");
+  for (const target of effectiveRecipients) {
     const recLocale = await resolveRecipientLocale(db, target.userId, target.kind, target.locale);
     const recRendered = await renderTransactionalEmailFromTemplate(db, {
       templateCode,
@@ -495,30 +602,33 @@ export async function emitCommunicationEvent(db: DB, input: EmitCommunicationEve
     const category = classifyNotificationCategory(templateCode, sourceKind);
 
     const legacyDedupe =
-      uniqueRecipients.size === 1 ? safeDedupeKey : `${safeDedupeKey}:${target.userId}`;
-    let legacyRow = (
-      await db.query<{ id: string }>(
-        `insert into notifications(user_id, order_id, template, locale, payload, dedupe_key)
-         values($1, $2, $3, $4, $5::jsonb, $6)
-         on conflict (dedupe_key) do nothing
-         returning id`,
-        [
-          target.userId,
-          input.orderId ?? null,
-          templateCode,
-          recLocale,
-          JSON.stringify(metadataPayload),
-          legacyDedupe,
-        ],
-      )
-    ).rows[0];
-    if (!legacyRow) {
+      effectiveRecipients.length === 1 ? safeDedupeKey : `${safeDedupeKey}:${target.userId}`;
+    let legacyRow: { id: string } | undefined;
+    if (needsLegacyRow) {
       legacyRow = (
         await db.query<{ id: string }>(
-          "select id from notifications where dedupe_key = $1 and user_id = $2 limit 1",
-          [legacyDedupe, target.userId],
+          `insert into notifications(user_id, order_id, template, locale, payload, dedupe_key)
+           values($1, $2, $3, $4, $5::jsonb, $6)
+           on conflict (dedupe_key) do nothing
+           returning id`,
+          [
+            target.userId,
+            input.orderId ?? null,
+            templateCode,
+            recLocale,
+            JSON.stringify(metadataPayload),
+            legacyDedupe,
+          ],
         )
       ).rows[0];
+      if (!legacyRow) {
+        legacyRow = (
+          await db.query<{ id: string }>(
+            "select id from notifications where dedupe_key = $1 and user_id = $2 limit 1",
+            [legacyDedupe, target.userId],
+          )
+        ).rows[0];
+      }
     }
 
     const recipientRow = (
@@ -585,6 +695,31 @@ export async function emitCommunicationEvent(db: DB, input: EmitCommunicationEve
     ) {
       await queueNotificationEmail(db, legacyRow.id, target.userId, target.emailOverride ?? undefined);
       await syncEmailDeliveriesForLegacyNotification(db, legacyRow.id, masterId, recipientRow.id, recRendered, Boolean(input.isTest));
+    }
+
+    if (requestedChannels.includes("whatsapp") && target.kind === "customer") {
+      await db.query(
+        `insert into notification_channel_deliveries (
+           notification_id, recipient_id, recipient_user_id, channel, template_code, template_version,
+           rendered_locale, rendered_subject, rendered_body, content_origin, state, is_test, queued_at
+         ) values (
+           $1, $2, $3, 'whatsapp', $4, $5,
+           $6, $7, $8, $9, 'queued', $10, now()
+         )
+         on conflict (recipient_id, channel) do nothing`,
+        [
+          masterId,
+          recipientRow.id,
+          target.userId,
+          templateCode,
+          recRendered.templateVersion,
+          recLocale,
+          recTitle,
+          recRendered.text,
+          recRendered.templateVersion !== null ? "template_snapshot" : "explicit_snapshot",
+          Boolean(input.isTest),
+        ],
+      );
     }
   }
 
@@ -1259,6 +1394,8 @@ export async function listStaffInbox(
        left join notification_masters nm on nm.id = nr.notification_id
        where n.user_id = $1
          and (nr.retracted_at is null)
+         and (nr.id is null or not exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id = nr.id)
+              or exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id = nr.id and ncd.channel = 'in_app'))
        union all
        select
          nr.id as id,
@@ -1292,6 +1429,8 @@ export async function listStaffInbox(
        where nr.recipient_user_id = $1
          and nr.legacy_notification_id is null
          and nr.retracted_at is null
+         and (not exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id = nr.id)
+              or exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id = nr.id and ncd.channel = 'in_app'))
      )
      select * from combined c
      where (not $2::boolean or c.read_at is null)
@@ -1313,9 +1452,15 @@ export async function listStaffInbox(
   const unreadRow = (
     await db.query<{ c: number }>(
       `select (
-         (select count(*)::int from notifications where user_id = $1 and read_at is null) +
-         (select count(*)::int from notification_recipients
-          where recipient_user_id = $1 and legacy_notification_id is null and retracted_at is null and read_at is null)
+         (select count(*)::int from notifications n
+          left join notification_recipients nr on nr.legacy_notification_id = n.id
+          where n.user_id = $1 and nr.retracted_at is null and coalesce(nr.read_at, n.read_at) is null
+            and (nr.id is null or not exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id = nr.id)
+                 or exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id = nr.id and ncd.channel = 'in_app'))) +
+         (select count(*)::int from notification_recipients nr
+          where nr.recipient_user_id = $1 and nr.legacy_notification_id is null and nr.retracted_at is null and nr.read_at is null
+            and (not exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id = nr.id)
+                 or exists (select 1 from notification_channel_deliveries ncd where ncd.recipient_id = nr.id and ncd.channel = 'in_app')))
        )::int as c`,
       [actor.id],
     )
@@ -1493,7 +1638,7 @@ async function loadLiveStaffScope(db: Pick<DB, "query">, actor: Actor, scope?: S
   return { accountStatus: userRow?.status ?? "disabled" };
 }
 
-const SCOPED_SUPPORT_FILTER_SQL = `
+export const SCOPED_SUPPORT_FILTER_SQL = `
   nm.source_kind <> 'security_alert'
   and nm.event_type not like 'owner.%'
   and nm.event_type not like 'staff.%'
