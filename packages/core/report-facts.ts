@@ -101,6 +101,8 @@ export const failRenderJobSchema = z.object({
 export const reviewVariantQaSchema = z.object({
   decision: z.enum(["approve", "return"]),
   note: z.string().trim().max(500).optional(),
+  checklist: z.record(z.string().trim().min(1).max(80), z.boolean()).optional(),
+  verified_item_keys: z.array(z.string().trim().min(1).max(160)).max(500).optional(),
 });
 
 export const publishVariantSchema = z.object({
@@ -1453,6 +1455,17 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     [br.id, nextFactVersion],
   );
 
+  if (priorFrozen) {
+    await db.query(
+      `UPDATE report_qa_reviews
+       SET invalidated_at = now(),
+           invalidation_reason = 'superseded_by_new_fact_version',
+           invalidated_by_fact_version_id = $2
+       WHERE fact_version_id = $1 AND invalidated_at IS NULL`,
+      [priorFrozen.id, newFactVersionId],
+    );
+  }
+
   // 11. Seed independent per-locale × per-artifact_kind language variants
   const terminologyVersions = input.terminology_versions ?? { glossary: "v1" };
   const terminologyHash = sha256Canonical(terminologyVersions);
@@ -1762,7 +1775,7 @@ export async function requestSupplementalReportLocale(
   };
 }
 
-async function resolveVariantWithScope(db: DB, variantId: string) {
+export async function resolveVariantWithScope(db: DB, variantId: string) {
   const variant = (
     await db.query<{
       id: string;
@@ -1890,6 +1903,23 @@ export async function assertReportQaSod(
       "Inspector who authored defect findings cannot QA-approve or publish the resulting report variant (SoD violation).",
       403,
     );
+
+    const selfPhotoEditHit = (
+      await db.query(
+        `SELECT 1 FROM evidence_photo_edit_versions
+         WHERE inspection_task_id = ANY($1::uuid[])
+           AND status <> 'qa_returned'
+           AND (created_by = $2 OR updated_by = $2)
+         LIMIT 1`,
+        [taskIds, actor.id],
+      )
+    ).rowCount;
+    guard(
+      !selfPhotoEditHit,
+      "REPORT_VARIANT_QA_SOD_VIOLATION",
+      "Staff member who created or edited non-destructive evidence photos cannot QA-approve or publish the resulting report variant (SoD violation).",
+      403,
+    );
   }
 }
 
@@ -1932,12 +1962,19 @@ export async function refreshVariantTranslations(
   // supersede it and allocate generation_revision + 1 on the SAME fact_version_id!
   if (variant.candidate_sha256) {
     await db.query(
+      `UPDATE report_render_jobs
+       SET status = 'cancelled', completed_at = now(), updated_at = now()
+       WHERE variant_id = $1 AND status IN ('queued', 'claimed')`,
+      [variant.id],
+    );
+    await db.query(
       `UPDATE report_language_variants
        SET render_status = 'superseded', superseded_at = now(), updated_at = now()
        WHERE id = $1`,
       [variant.id],
     );
     const nextGenRev = variant.generation_revision + 1;
+    const nextVariantId = uuid();
     const nextVariant = await one(
       db,
       `INSERT INTO report_language_variants (
@@ -1949,7 +1986,7 @@ export async function refreshVariantTranslations(
        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12::jsonb,$13,$14::jsonb,$15,'not_ready',$16)
        RETURNING *`,
       [
-        uuid(),
+        nextVariantId,
         variant.business_report_id,
         variant.fact_version_id,
         variant.org_id,
@@ -1966,6 +2003,41 @@ export async function refreshVariantTranslations(
         transState.render_status,
         actor.id,
       ],
+    );
+    await db.query(
+      `UPDATE report_qa_reviews
+       SET invalidated_at = now(),
+           invalidation_reason = 'superseded_by_new_generation_revision',
+           invalidated_by_variant_id = $2
+       WHERE variant_id = $1 AND invalidated_at IS NULL`,
+      [variant.id, nextVariantId],
+    );
+    await db.query(
+      `UPDATE report_qa_reviews r
+       SET invalidated_at = now(),
+           invalidation_reason = 'invalidated_by_locale_translation_update',
+           invalidated_by_variant_id = $3
+       FROM report_language_variants sib
+       WHERE sib.id = r.variant_id
+         AND sib.fact_version_id = $1
+         AND sib.locale = $2
+         AND sib.id <> $3
+         AND sib.render_status <> 'superseded'
+         AND sib.translation_snapshot_hash <> $4
+         AND r.invalidated_at IS NULL`,
+      [variant.fact_version_id, variant.locale, nextVariantId, transState.translation_snapshot_hash],
+    );
+    await db.query(
+      `UPDATE report_language_variants
+       SET qa_status = 'pending_qa', updated_at = now()
+       WHERE fact_version_id = $1
+         AND locale = $2
+         AND id <> $3
+         AND published_at IS NULL
+         AND render_status <> 'superseded'
+         AND qa_status = 'qa_approved'
+         AND translation_snapshot_hash <> $4`,
+      [variant.fact_version_id, variant.locale, nextVariantId, transState.translation_snapshot_hash],
     );
     await audit(db, actor, "report_variant_regenerated", "report_language_variants", String(nextVariant.id), {
       previous_variant_id: variant.id,
@@ -1998,6 +2070,33 @@ export async function refreshVariantTranslations(
       canonicalJson(transState.blockers),
       transState.render_status,
     ],
+  );
+  await db.query(
+    `UPDATE report_qa_reviews r
+     SET invalidated_at = now(),
+         invalidation_reason = 'invalidated_by_locale_translation_update',
+         invalidated_by_variant_id = $3
+     FROM report_language_variants sib
+     WHERE sib.id = r.variant_id
+       AND sib.fact_version_id = $1
+       AND sib.locale = $2
+       AND sib.id <> $3
+       AND sib.render_status <> 'superseded'
+       AND sib.translation_snapshot_hash <> $4
+       AND r.invalidated_at IS NULL`,
+    [variant.fact_version_id, variant.locale, variant.id, transState.translation_snapshot_hash],
+  );
+  await db.query(
+    `UPDATE report_language_variants
+     SET qa_status = 'pending_qa', updated_at = now()
+     WHERE fact_version_id = $1
+       AND locale = $2
+       AND id <> $3
+       AND published_at IS NULL
+       AND render_status <> 'superseded'
+       AND qa_status = 'qa_approved'
+       AND translation_snapshot_hash <> $4`,
+    [variant.fact_version_id, variant.locale, variant.id, transState.translation_snapshot_hash],
   );
   await audit(db, actor, "report_variant_translations_refreshed", "report_language_variants", variant.id, {
     render_status: transState.render_status,
@@ -2341,8 +2440,8 @@ export async function reviewReportVariantQa(
   variantId: string,
   rawInput: unknown,
 ) {
-  await requireStaffPermission(db, actor, "qc.qa_approve");
   const input = reviewVariantQaSchema.parse(rawInput);
+  await requireStaffPermission(db, actor, input.decision === "return" ? "qc.qa_reject" : "qc.qa_approve");
 
   const { variant, businessReport, factVersion, warehouseId } = await resolveVariantWithScope(db, variantId);
   await assertWarehouseAccess(db, actor, warehouseId);
@@ -2354,12 +2453,84 @@ export async function reviewReportVariantQa(
     409,
   );
   guard(
-    variant.render_status === "rendered" && Boolean(variant.candidate_sha256),
+    factVersion.status === "frozen",
+    "REPORT_FACT_VERSION_STALE",
+    "Cannot QA-review a variant belonging to a superseded fact version.",
+    409,
+  );
+  guard(
+    variant.render_status === "rendered" && Boolean(variant.candidate_sha256) && Boolean(variant.candidate_storage_object_id),
     "REPORT_FACTS_INCOMPLETE",
     "Only rendered variants with a candidate artifact can undergo QA review.",
     409,
   );
   await assertReportQaSod(db, actor, variant, factVersion, businessReport);
+
+  const latestArtifact = (
+    await db.query<{
+      id: string;
+      template_version_id: string;
+      source_document_hash: string;
+      output_sha256: string;
+      storage_object_id: string;
+    }>(
+      `SELECT id, template_version_id, source_document_hash, output_sha256, storage_object_id
+       FROM report_render_artifacts
+       WHERE variant_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [variant.id],
+    )
+  ).rows[0] ?? null;
+
+  if (input.decision === "approve") {
+    guard(
+      !Array.isArray(variant.blockers) || variant.blockers.length === 0,
+      "REPORT_TRANSLATION_BLOCKERS_OPEN",
+      "Resolve all translation blockers on this language variant before QA approval.",
+      409,
+    );
+    const openReturns =
+      (
+        await db.query<{ count: number }>(
+          `SELECT count(*)::int AS count
+           FROM report_qa_return_items
+           WHERE fact_version_id = $1
+             AND status = 'open'
+             AND (variant_id = $2 OR locale IS NULL OR locale = $3)`,
+          [factVersion.id, variant.id, variant.locale],
+        )
+      ).rows[0]?.count ?? 0;
+    guard(
+      openReturns === 0,
+      "REPORT_QA_RETURNS_OPEN",
+      "Resolve all open targeted QA return items on this variant/locale before approval.",
+      409,
+    );
+    if (latestArtifact) {
+      guard(
+        latestArtifact.output_sha256 === variant.candidate_sha256 &&
+          latestArtifact.storage_object_id === variant.candidate_storage_object_id,
+        "REPORT_QA_DRIFT_DETECTED",
+        "Rendered artifact digest no longer matches the variant candidate SHA-256.",
+        409,
+      );
+      const { computeExpectedSourceDocumentHashForVariant } = await import("./report-renderer");
+      const expectedDoc = await computeExpectedSourceDocumentHashForVariant(
+        db,
+        variant.id,
+        latestArtifact.template_version_id,
+      );
+      guard(
+        expectedDoc.source_document_hash === latestArtifact.source_document_hash &&
+          expectedDoc.fact_hash === factVersion.fact_hash &&
+          expectedDoc.translation_snapshot_hash === variant.translation_snapshot_hash,
+        "REPORT_QA_DRIFT_DETECTED",
+        "Variant inputs drifted after candidate rendering; re-render candidate before QA approval.",
+        409,
+      );
+    }
+  }
 
   const nextQaStatus = input.decision === "approve" ? "qa_approved" : "qa_returned";
   const updated = await one(
@@ -2374,13 +2545,56 @@ export async function reviewReportVariantQa(
     [variant.id, nextQaStatus, actor.id],
   );
 
+  await db.query(
+    `UPDATE report_qa_reviews
+     SET invalidated_at = now(),
+         invalidation_reason = 'superseded_by_newer_qa_review',
+         invalidated_by_variant_id = $2
+     WHERE variant_id = $1 AND invalidated_at IS NULL`,
+    [variant.id, variant.id],
+  );
+
+  const qaReview = await one(
+    db,
+    `INSERT INTO report_qa_reviews (
+       id, org_id, business_report_id, fact_version_id, variant_id,
+       render_artifact_id, locale, artifact_kind, fact_hash, candidate_sha256,
+       source_document_hash, translation_snapshot_hash, template_version_id,
+       decision, checklist, verified_item_keys, notes, reviewer_id, requested_by_snapshot
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::text[],$17,$18,$19)
+     RETURNING *`,
+    [
+      uuid(),
+      variant.org_id,
+      variant.business_report_id,
+      variant.fact_version_id,
+      variant.id,
+      latestArtifact?.id ?? null,
+      variant.locale,
+      variant.artifact_kind,
+      factVersion.fact_hash,
+      variant.candidate_sha256,
+      latestArtifact?.source_document_hash ?? null,
+      variant.translation_snapshot_hash,
+      latestArtifact?.template_version_id ?? null,
+      input.decision,
+      canonicalJson(input.checklist ?? {}),
+      input.verified_item_keys ?? [],
+      input.note ?? null,
+      actor.id,
+      variant.requested_by,
+    ],
+  );
+
   await audit(db, actor, "report_variant_qa_reviewed", "report_language_variants", variant.id, {
     decision: input.decision,
     qa_status: nextQaStatus,
+    qa_review_id: qaReview.id,
+    candidate_sha256: variant.candidate_sha256,
     note: input.note ?? null,
   });
 
-  return updated;
+  return { ...updated, qa_review: qaReview };
 }
 
 export async function publishReportVariant(
@@ -2402,11 +2616,98 @@ export async function publishReportVariant(
     409,
   );
   guard(
+    factVersion.status === "frozen",
+    "REPORT_FACT_VERSION_STALE",
+    "Cannot publish a variant belonging to a superseded fact version.",
+    409,
+  );
+  guard(
     variant.qa_status === "qa_approved" && Boolean(variant.candidate_storage_object_id) && Boolean(variant.candidate_sha256),
     "REPORT_FACTS_INCOMPLETE",
     "Variant must be QA-approved with a rendered candidate before publishing.",
     409,
   );
+  const openReturns =
+    (
+      await db.query<{ count: number }>(
+        `SELECT count(*)::int AS count
+         FROM report_qa_return_items
+         WHERE fact_version_id = $1
+           AND status = 'open'
+           AND (variant_id = $2 OR locale IS NULL OR locale = $3)`,
+        [factVersion.id, variant.id, variant.locale],
+      )
+    ).rows[0]?.count ?? 0;
+  guard(
+    openReturns === 0,
+    "REPORT_QA_RETURNS_OPEN",
+    "Resolve all open targeted QA return items before publishing.",
+    409,
+  );
+
+  const activeApproval = (
+    await db.query<{
+      id: string;
+      fact_hash: string;
+      candidate_sha256: string;
+      translation_snapshot_hash: string;
+    }>(
+      `SELECT id, fact_hash, candidate_sha256, translation_snapshot_hash
+       FROM report_qa_reviews
+       WHERE variant_id = $1 AND decision = 'approve' AND invalidated_at IS NULL
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [variant.id],
+    )
+  ).rows[0];
+  if (activeApproval) {
+    guard(
+      activeApproval.fact_hash === factVersion.fact_hash &&
+        activeApproval.candidate_sha256 === variant.candidate_sha256 &&
+        activeApproval.translation_snapshot_hash === variant.translation_snapshot_hash,
+      "REPORT_QA_DRIFT_DETECTED",
+      "QA approval snapshot does not match current candidate hash or frozen facts.",
+      409,
+    );
+  }
+  const latestArtifact = (
+    await db.query<{
+      template_version_id: string;
+      source_document_hash: string;
+      output_sha256: string;
+      storage_object_id: string;
+    }>(
+      `SELECT template_version_id, source_document_hash, output_sha256, storage_object_id
+       FROM report_render_artifacts
+       WHERE variant_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [variant.id],
+    )
+  ).rows[0] ?? null;
+  if (latestArtifact) {
+    guard(
+      latestArtifact.output_sha256 === variant.candidate_sha256 &&
+        latestArtifact.storage_object_id === variant.candidate_storage_object_id,
+      "REPORT_QA_DRIFT_DETECTED",
+      "Rendered artifact digest no longer matches the variant candidate SHA-256.",
+      409,
+    );
+    const { computeExpectedSourceDocumentHashForVariant } = await import("./report-renderer");
+    const expectedDoc = await computeExpectedSourceDocumentHashForVariant(
+      db,
+      variant.id,
+      latestArtifact.template_version_id,
+    );
+    guard(
+      expectedDoc.source_document_hash === latestArtifact.source_document_hash &&
+        expectedDoc.fact_hash === factVersion.fact_hash &&
+        expectedDoc.translation_snapshot_hash === variant.translation_snapshot_hash,
+      "REPORT_QA_DRIFT_DETECTED",
+      "Canonical report document drifted after candidate rendering; re-render before publishing.",
+      409,
+    );
+  }
   await assertReportQaSod(db, actor, variant, factVersion, businessReport);
 
   const updated = await one(

@@ -1508,6 +1508,87 @@ async function resolveRenderWriteStorage(db: Pick<DB, "query">): Promise<{
   return { provider: null, instance: null };
 }
 
+export async function computeExpectedSourceDocumentHashForVariant(
+  db: DB,
+  variantId: string,
+  templateVersionId?: string | null,
+): Promise<{
+  source_document_hash: string;
+  template_version_id: string;
+  fact_version_id: string;
+  fact_hash: string;
+  translation_snapshot_hash: string;
+}> {
+  const row = await one<{
+    id: string;
+    business_report_id: string;
+    fact_version_id: string;
+    locale: ReportLocale;
+    render_template_version: string;
+    translation_snapshot: Array<Record<string, unknown>>;
+    translation_snapshot_hash: string;
+    fact_version: number;
+    fact_hash: string;
+    facts: Record<string, unknown>;
+    report_kind: string;
+  }>(
+    db,
+    `SELECT v.id, v.business_report_id, v.fact_version_id, v.locale,
+            v.render_template_version, v.translation_snapshot, v.translation_snapshot_hash,
+            fv.fact_version, fv.fact_hash, fv.facts, br.report_kind
+     FROM report_language_variants v
+     JOIN report_fact_versions fv ON fv.id = v.fact_version_id
+     JOIN report_business_reports br ON br.id = v.business_report_id
+     WHERE v.id = $1`,
+    [variantId],
+  );
+
+  let template: TemplateRenderSnapshot | null = null;
+  if (templateVersionId) {
+    template =
+      (
+        await db.query<TemplateRenderSnapshot>(
+          `SELECT v.id as version_id, t.template_code, t.template_kind, v.version_no, v.semantic_version,
+                  v.config_hash, v.page_config, v.sections_config, v.copy_bundle
+           FROM report_template_versions v
+           JOIN report_templates t ON t.id = v.template_id
+           WHERE v.id = $1
+           LIMIT 1`,
+          [templateVersionId],
+        )
+      ).rows[0] ?? null;
+  }
+  if (!template) {
+    const scope = (row.facts.scope && typeof row.facts.scope === "object"
+      ? row.facts.scope
+      : {}) as Record<string, unknown>;
+    template = await resolveTemplateSnapshotForVariant(
+      db,
+      row.render_template_version,
+      row.report_kind,
+      String(scope.category_slug ?? "all"),
+    );
+  }
+
+  const { source_document_hash } = buildCanonicalRenderDocument({
+    template,
+    locale: row.locale,
+    facts: row.facts,
+    factVersionId: row.fact_version_id,
+    factVersion: row.fact_version,
+    factHash: row.fact_hash,
+    translationSnapshot: row.translation_snapshot,
+  });
+
+  return {
+    source_document_hash,
+    template_version_id: template.version_id,
+    fact_version_id: row.fact_version_id,
+    fact_hash: row.fact_hash,
+    translation_snapshot_hash: row.translation_snapshot_hash,
+  };
+}
+
 function variantKindForArtifact(artifactKind: ReportArtifactKind): "report_pdf" | "export" {
   return artifactKind === "pdf" ? "report_pdf" : "export";
 }
@@ -2048,6 +2129,117 @@ export async function listReportRenderArtifacts(
   return { artifacts: rows };
 }
 
+export interface StorageObjectReadPlan {
+  storage_object_id: string;
+  storage_provider_key: string;
+  object_key: string;
+  declared_mime: string;
+  expected_sha256: string;
+  localBytes: Buffer | null;
+  provider: ObjectStorageProvider | null;
+}
+
+export async function prepareStorageObjectReadPlan(
+  db: DB,
+  storageObjectId: string,
+): Promise<StorageObjectReadPlan> {
+  const so = await one<{
+    id: string;
+    storage_provider_key: string;
+    storage_instance_id: string | null;
+    object_key: string;
+    declared_mime: string;
+    verified_sha256: string | null;
+    expected_sha256: string | null;
+  }>(
+    db,
+    `select id, storage_provider_key, storage_instance_id, object_key, declared_mime,
+            verified_sha256, expected_sha256
+     from storage_objects where id = $1`,
+    [storageObjectId],
+  );
+  const expectedSha = so.verified_sha256 ?? so.expected_sha256 ?? "";
+  if (so.storage_provider_key === "local_private") {
+    const pf = (
+      await db.query<{ data: Buffer }>(`select data from private_files where key = $1`, [so.object_key])
+    ).rows[0];
+    guard(
+      Boolean(pf),
+      "REPORT_PUBLISH_STORAGE_VERIFY_FAILED",
+      `Local report object '${so.object_key}' is missing from private storage.`,
+      502,
+    );
+    return {
+      storage_object_id: so.id,
+      storage_provider_key: so.storage_provider_key,
+      object_key: so.object_key,
+      declared_mime: so.declared_mime,
+      expected_sha256: expectedSha,
+      localBytes: pf.data,
+      provider: null,
+    };
+  }
+
+  const { provider } = await resolveObjectStorageProviderForRead(db, {
+    storage_instance_id: so.storage_instance_id,
+    storage_provider_key: so.storage_provider_key,
+  });
+  guard(Boolean(provider), "OBJECT_STORAGE_UNAVAILABLE", "Object storage read provider unavailable.", 503);
+  return {
+    storage_object_id: so.id,
+    storage_provider_key: so.storage_provider_key,
+    object_key: so.object_key,
+    declared_mime: so.declared_mime,
+    expected_sha256: expectedSha,
+    localBytes: null,
+    provider,
+  };
+}
+
+export async function fetchAndVerifyStorageObjectBytesOutOfTx(
+  plan: StorageObjectReadPlan,
+  opts?: { expectedSha256?: string; artifactKind?: ReportArtifactKind },
+): Promise<{ data: Buffer; sha256: string; byte_length: number }> {
+  let data: Buffer;
+  if (plan.localBytes) {
+    data = plan.localBytes;
+  } else {
+    guard(plan.provider, "OBJECT_STORAGE_UNAVAILABLE", "Object storage read provider unavailable.", 503);
+    const streamRes = await plan.provider.getObjectStream(plan.object_key);
+    const reader = streamRes.body.getReader();
+    const chunks: Uint8Array[] = [];
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) chunks.push(value);
+    }
+    data = Buffer.concat(chunks);
+  }
+  guard(
+    data.length > 0,
+    "REPORT_PUBLISH_STORAGE_VERIFY_FAILED",
+    `Stored report object '${plan.object_key}' is empty.`,
+    502,
+  );
+  if (opts?.artifactKind === "pdf") {
+    guard(
+      data.subarray(0, 5).toString("ascii") === "%PDF-",
+      "REPORT_PUBLISH_STORAGE_VERIFY_FAILED",
+      `Stored PDF object '${plan.object_key}' failed %PDF- signature check.`,
+      502,
+    );
+  }
+  const verifiedSha = createHash("sha256").update(data).digest("hex");
+  const expected = opts?.expectedSha256 ?? plan.expected_sha256;
+  guard(
+    Boolean(expected) && verifiedSha === expected,
+    "ARTIFACT_INTEGRITY_MISMATCH",
+    "Stored report artifact digest does not match recorded SHA-256.",
+    502,
+  );
+  return { data, sha256: verifiedSha, byte_length: data.length };
+}
+
 export async function readReportRenderArtifactContent(actor: Actor, artifactId: string) {
   const meta = await transaction(async (db) => {
     await requireStaffPermission(db, actor, "report.facts_read");
@@ -2057,14 +2249,12 @@ export async function readReportRenderArtifactContent(actor: Actor, artifactId: 
       variant_id: string | null;
       artifact_kind: ReportArtifactKind;
       output_sha256: string;
-      storage_provider_key: string;
-      storage_instance_id: string | null;
-      object_key: string;
+      storage_object_id: string;
       declared_mime: string;
     }>(
       db,
       `select a.id, a.business_report_id, a.variant_id, a.artifact_kind, a.output_sha256,
-              so.storage_provider_key, so.storage_instance_id, so.object_key, so.declared_mime
+              a.storage_object_id, so.declared_mime
        from report_render_artifacts a
        join storage_objects so on so.id = a.storage_object_id
        where a.id = $1`,
@@ -2086,46 +2276,19 @@ export async function readReportRenderArtifactContent(actor: Actor, artifactId: 
       await assertWarehouseAccess(db, actor, warehouseId);
     }
 
-    if (row.storage_provider_key === "local_private") {
-      const pf = await one<{ data: Buffer }>(db, `select data from private_files where key = $1`, [row.object_key]);
-      return { row, localBytes: pf.data, provider: null };
-    }
-
-    const { provider } = await resolveObjectStorageProviderForRead(db, {
-      storage_instance_id: row.storage_instance_id,
-      storage_provider_key: row.storage_provider_key,
-    });
-    return { row, localBytes: null, provider };
+    const plan = await prepareStorageObjectReadPlan(db, row.storage_object_id);
+    return { row, plan };
   });
 
-  let data: Buffer;
-  if (meta.localBytes) {
-    data = meta.localBytes;
-  } else {
-    guard(meta.provider, "OBJECT_STORAGE_UNAVAILABLE", "Object storage read provider unavailable.", 503);
-    const streamRes = await meta.provider.getObjectStream(meta.row.object_key);
-    const reader = streamRes.body.getReader();
-    const chunks: Uint8Array[] = [];
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) chunks.push(value);
-    }
-    data = Buffer.concat(chunks);
-  }
-
-  const verifiedSha = createHash("sha256").update(data).digest("hex");
-  guard(
-    verifiedSha === meta.row.output_sha256,
-    "ARTIFACT_INTEGRITY_MISMATCH",
-    "Stored report artifact digest does not match recorded SHA-256.",
-    500,
-  );
+  const verified = await fetchAndVerifyStorageObjectBytesOutOfTx(meta.plan, {
+    expectedSha256: meta.row.output_sha256,
+    artifactKind: meta.row.artifact_kind,
+  });
   return {
     id: meta.row.id,
     artifact_kind: meta.row.artifact_kind,
     mime: meta.row.declared_mime,
-    sha256: verifiedSha,
-    data,
+    sha256: verified.sha256,
+    data: verified.data,
   };
 }

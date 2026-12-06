@@ -291,6 +291,20 @@ import {
   previewTemplateSchema,
   readReportRenderArtifactContent,
 } from "./report-renderer";
+import {
+  createReportQaTargetedReturn,
+  getBusinessReportQaWorkbench,
+  listBusinessReportQaQueue,
+  oneClickGenerateBusinessReportForQa,
+  oneClickGenerateSchema,
+  publishBusinessReportReleaseIsolated,
+  publishBusinessReleaseSchema,
+  resolveQaReturnItemSchema,
+  resolveReportQaReturnItem,
+  targetedReturnSchema,
+  verifyQaReturnItemSchema,
+  verifyReportQaReturnItem,
+} from "./report-qa-publish";
 
 type ContractOperation={
   operationId:string; "x-roles":string[];
@@ -4585,6 +4599,43 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(renderArtifactDl && method==="GET") {
     const res=await readReportRenderArtifactContent(actorRequired(actor),idSchema.parse(renderArtifactDl[1]));
     return binary({data:res.data,mime:res.mime});
+  }
+
+  // ---------- TASK-219 (Wave 55): Independent QA Workbench & Atomic Multi-Locale Report Publish ----------
+  if(path==="/staff/reports/qa-queue" && method==="GET") {
+    return json(await transaction(db=>listBusinessReportQaQueue(db,actorRequired(actor),{
+      issue_category:url.searchParams.get("issue_category"),
+      status:url.searchParams.get("status"),
+    })));
+  }
+  if(path==="/staff/reports/business/one-click-submit" && method==="POST") {
+    return extraWrite(req,path,actor,oneClickGenerateSchema,(db,a,b)=>oneClickGenerateBusinessReportForQa(db,a,b),201);
+  }
+  const qaWorkbenchRoute=path.match(/^\/staff\/reports\/business\/([a-f0-9-]{36})\/qa-workbench$/i);
+  if(qaWorkbenchRoute && method==="GET") {
+    return json(await transaction(db=>getBusinessReportQaWorkbench(db,actorRequired(actor),idSchema.parse(qaWorkbenchRoute[1]),{
+      issue_category:url.searchParams.get("issue_category"),
+    })));
+  }
+  const qaTargetedReturnRoute=path.match(/^\/staff\/reports\/variants\/([a-f0-9-]{36})\/qa-return$/i);
+  if(qaTargetedReturnRoute && method==="POST") {
+    return extraWrite(req,path,actor,targetedReturnSchema,(db,a,b)=>createReportQaTargetedReturn(db,a,idSchema.parse(qaTargetedReturnRoute[1]),b),201);
+  }
+  const qaReturnResolveRoute=path.match(/^\/staff\/reports\/qa-returns\/([a-f0-9-]{36})\/resolve$/i);
+  if(qaReturnResolveRoute && method==="POST") {
+    return extraWrite(req,path,actor,resolveQaReturnItemSchema,(db,a,b)=>resolveReportQaReturnItem(db,a,idSchema.parse(qaReturnResolveRoute[1]),b));
+  }
+  const qaReturnVerifyRoute=path.match(/^\/staff\/reports\/qa-returns\/([a-f0-9-]{36})\/verify$/i);
+  if(qaReturnVerifyRoute && method==="POST") {
+    return extraWrite(req,path,actor,verifyQaReturnItemSchema,(db,a,b)=>verifyReportQaReturnItem(db,a,idSchema.parse(qaReturnVerifyRoute[1]),b));
+  }
+  const bizReportPublishReleaseRoute=path.match(/^\/staff\/reports\/business\/([a-f0-9-]{36})\/publish-release$/i);
+  if(bizReportPublishReleaseRoute && method==="POST") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key"));
+    const body=publishBusinessReleaseSchema.parse(await input(req));
+    const bid=idSchema.parse(bizReportPublishReleaseRoute[1]);
+    return json(await runIdempotentExternal(a.id+":"+path,key,body,()=>publishBusinessReportReleaseIsolated(a,bid,body)));
   }
 
   return null;

@@ -439,6 +439,15 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.REPORT_TEMPLATE_NOT_PUBLISHED", "No published report template is available for this report type.", "当前报告类型尚无已发布的可用模板。"),
   entry("error.REPORT_TEMPLATE_MANDATORY_SECTION_LOCKED", "Mandatory compliance, scope, defect, and evidence sections cannot be disabled or hidden.", "强制保护章节（识别信息、边界/未检声明、缺陷清单、证据索引及签发声明）不可禁用或条件隐藏。"),
   entry("error.REPORT_MEASUREMENT_UNIT_MISMATCH", "Recorded measurement unit is incompatible with the customer tolerance or comparison unit.", "实测计量单位与客户公差或对比基准单位不兼容，禁止直接跨单位相减。"),
+  // Wave 55 Independent QA Workbench & Atomic Multi-Locale Report Publish Error Codes
+  entry("error.REPORT_FACT_VERSION_STALE", "This frozen report fact version has been superseded; reload the latest revision before reviewing or publishing.", "该报告冻结事实版本已被新版替代，请加载最新事实版本后再执行复核或发布。"),
+  entry("error.REPORT_TRANSLATION_BLOCKERS_OPEN", "Resolve all missing translation blockers on this language variant before QA approval.", "该语言变体仍存在未解决的翻译阻断项，补齐并完成译文审核前禁止通过 QA。"),
+  entry("error.REPORT_QA_RETURNS_OPEN", "All targeted QA return items for this report scope must be resolved before approval or release.", "当前报告或语种范围仍有未关闭的 QA 定向退回项，完成整改前禁止审批或发布。"),
+  entry("error.REPORT_QA_DRIFT_DETECTED", "Report facts, translations, template configuration, or candidate artifact hash drifted after rendering or QA approval; re-render and re-approve.", "检测到候选渲染或 QA 审批后事实、译文、模板配置或产物哈希发生漂移，已阻断发布并须重新渲染复核。"),
+  entry("error.REPORT_LOCALE_QA_INCOMPLETE", "All required delivery locales and their candidate PDF/online artifacts must complete independent QA before release.", "订单所选交付语种集合中仍有语言或候选文件尚未完成独立 QA 审批，禁止部分通过替代整批发布或提前启动免费仓储。"),
+  entry("error.REPORT_PUBLISH_STORAGE_VERIFY_FAILED", "Candidate artifact failed object storage existence, byte signature, or SHA-256 verification; publish was safely aborted without state change.", "正式发布前对象存储文件存在性、PDF 文件头或 SHA-256 哈希核验失败，系统已阻断提交并保持订单与免费仓储状态未变更。"),
+  entry("error.REPORT_COMPLETENESS_BLOCKED", "Resolve open inspection workbench exceptions or blocking flags before one-click report generation.", "请先关闭未解决的质检工作台异常或订单阻断项，再一键生成并提交候选报告。"),
+  entry("error.REPORT_QA_RETURN_NOT_OPEN", "This targeted QA return item is not in an actionable state for resolution or QA verification.", "该 QA 定向退回项当前状态不允许执行此补正或验证操作。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

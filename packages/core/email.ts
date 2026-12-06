@@ -67,8 +67,10 @@ export function renderEmailContent(template: string, orderPublicNo: string | nul
       };
     case "report.published":
     case "report.amended":
+    case "report.business_published":
+    case "report.supplemental_locale_published":
       return {
-        subject: `${prefix}Inspection report ready${ref}`,
+        subject: `${prefix}${template === "report.supplemental_locale_published" ? "Supplemental report language ready" : "Inspection report ready"}${ref}`,
         text: `Your inspection report${ref} has been published. Open ${orderPublicNo ? `${origin}/orders/${orderPublicNo}/report` : `${origin}/reports`} to review findings and choose item dispositions.`,
       };
     case "shipment.handed_over":
@@ -854,6 +856,8 @@ function templateActionLink(templateCode: string, orderPublicNo: string | null, 
       return orderPublicNo ? `${origin}/orders/${orderPublicNo}` : `${origin}/orders`;
     case "report.published":
     case "report.amended":
+    case "report.business_published":
+    case "report.supplemental_locale_published":
       return orderPublicNo ? `${origin}/orders/${orderPublicNo}/report` : `${origin}/reports`;
     case "shipment.handed_over":
       return orderPublicNo ? `${origin}/orders/${orderPublicNo}` : `${origin}/account`;

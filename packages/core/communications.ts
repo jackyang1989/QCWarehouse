@@ -171,8 +171,11 @@ export function notificationActionPath(
     return "/wh/notifications";
   }
   if (ticketId) return `/support/cases/${ticketId}`;
-  if (orderPublicNo && typeof payload.version !== "undefined" && template.startsWith("report.")) {
-    return `/orders/${orderPublicNo}/report/versions/${String(payload.version)}`;
+  if (orderPublicNo && template.startsWith("report.")) {
+    if (typeof payload.version !== "undefined") {
+      return `/orders/${orderPublicNo}/report/versions/${String(payload.version)}`;
+    }
+    return `/orders/${orderPublicNo}/report`;
   }
   if (template === "payment.confirmed" || template === "dispatch.quoted") {
     return orderPublicNo && template === "payment.confirmed" ? `/orders/${orderPublicNo}/parcels` : "/account/billing";
@@ -198,6 +201,8 @@ export function buildInAppTitle(template: string, locale: EnabledLocale, orderPu
     "order.cancelled": `质检订单已取消${ref}`,
     "report.published": `质检报告已发布${ref}`,
     "report.amended": `质检报告已发布修订版${ref}`,
+    "report.business_published": `正式质检报告已发布${ref}`,
+    "report.supplemental_locale_published": `质检报告补充语种版本已发布${ref}`,
     "shipment.handed_over": `出库包裹已交寄承运商${ref}`,
     "shipment.return_received": `退回包裹已回仓签收${ref}`,
     "tracking.exception_opened": `物流承运商上报异常${ref}`,
@@ -233,6 +238,8 @@ export function buildInAppTitle(template: string, locale: EnabledLocale, orderPu
     "order.cancelled": `Inspection cancelled${ref}`,
     "report.published": `Your inspection report is ready${ref}`,
     "report.amended": `An updated report has been published${ref}`,
+    "report.business_published": `Your official inspection report is ready${ref}`,
+    "report.supplemental_locale_published": `Your requested additional report language is ready${ref}`,
     "shipment.handed_over": `Your parcel has been handed to the carrier${ref}`,
     "shipment.return_received": `Returned items have been received at the warehouse${ref}`,
     "tracking.exception_opened": `Carrier reported a delivery exception${ref}`,
