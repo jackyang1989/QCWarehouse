@@ -20,7 +20,7 @@ import { executeSecondaryBillingRefund } from "./unified-receivables";
 import { executeBillingPaymentReminderOutbox } from "./payment-links";
 import type { DB } from "../db";
 
-const businessEvents=["payment.checkout_expire",stripeSettlementJob,"account.registered","report.render","media.process","refund.approved","refund.succeeded","refund.failed","billing.statement_paid","billing.payment_reminder","billing.refund_execute","billing.dispute_opened","package.received","order.ready","order.identity_mismatch","order.cancelled","order.held","order.resumed","dispatch.quoted","storage.quoted","storage.clock_notice","quote.offered","shipment.handed_over","shipment.return_received","payment.confirmed","report.published","report.amended","report.business_published","report.supplemental_locale_published","ticket.reply","tracking.exception_opened","reference.sealed","incident.resolved"];
+const businessEvents=["payment.checkout_expire",stripeSettlementJob,"account.registered","report.render","media.process","refund.approved","refund.succeeded","refund.failed","billing.statement_paid","billing.payment_reminder","billing.refund_execute","billing.dispute_opened","package.received","order.ready","order.identity_mismatch","order.cancelled","order.held","order.resumed","dispatch.quoted","storage.quoted","storage.clock_notice","quote.offered","shipment.handed_over","shipment.return_received","payment.confirmed","report.published","report.amended","report.business_published","report.supplemental_locale_published","report.correction_opened","report.revoked","report.correction_closed_limitation","ticket.reply","tracking.exception_opened","reference.sealed","incident.resolved"];
 const managedOutboxEvents=[...businessEvents,"ocr.extract"];
 const maxJobAttempts=10;
 
@@ -65,6 +65,10 @@ function eventDedupeKey(j:{id:string;type:string;payload:Record<string,unknown>}
     case "report.business_published":
     case "report.supplemental_locale_published":
       return j.payload?.release_id?`${j.type}:${j.payload.release_id}`:`outbox:${j.id}`;
+    case "report.correction_opened":
+    case "report.revoked":
+    case "report.correction_closed_limitation":
+      return j.payload?.case_id?`${j.type}:${j.payload.case_id}`:`outbox:${j.id}`;
     case "shipment.handed_over":
       return j.payload?.shipment_id?`shipment.handed_over:${j.payload.shipment_id}`:`outbox:${j.id}`;
     case "tracking.exception_opened":

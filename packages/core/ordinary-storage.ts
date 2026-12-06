@@ -980,6 +980,150 @@ export async function transitionStorageClockState(
   return updated;
 }
 
+/** Pause active storage clocks on platform-error report correction, or resume ONLY those paused clocks (never resets the 15-day post-report free window). */
+export async function pauseOrResumeOrderStorageForPlatformRework(
+  db: DB,
+  actor: Actor,
+  orderId: string,
+  action: "pause" | "resume",
+  reason: string,
+  targetClockIds?: string[],
+): Promise<string[]> {
+  const effectiveAt = new Date().toISOString();
+  const effectiveMs = new Date(effectiveAt).getTime();
+  const touchedIds: string[] = [];
+
+  if (action === "pause") {
+    const clocks = (
+      await db.query<{
+        id: string;
+        org_id: string;
+        warehouse_item_id: string;
+        clock_kind: string;
+        status: string;
+        free_until_at: string;
+      }>(
+        `SELECT sc.id, sc.org_id, sc.warehouse_item_id, sc.clock_kind, sc.status, sc.free_until_at
+         FROM storage_custody_clocks sc
+         WHERE sc.status IN ('free_active', 'waiting_free', 'overdue_accruing')
+           AND EXISTS (
+             SELECT 1
+             FROM warehouse_items wi
+             JOIN order_line_item_links l ON l.item_id = wi.id AND l.unlinked_at IS NULL
+             JOIN order_lines ol ON ol.id = l.order_line_id
+             WHERE wi.id = sc.warehouse_item_id
+               AND ol.order_id = $1
+           )
+         FOR UPDATE OF sc`,
+        [orderId],
+      )
+    ).rows;
+
+    for (const clock of clocks) {
+      await db.query(
+        `UPDATE storage_custody_clocks
+         SET status = 'paused_platform',
+             paused_started_at = $2::timestamptz,
+             paused_responsibility = 'platform',
+             updated_at = now()
+         WHERE id = $1`,
+        [clock.id, effectiveAt],
+      );
+      await db.query(
+        `INSERT INTO storage_clock_events (
+           clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
+           responsibility, effective_at, free_until_before, free_until_after, actor_id, reason, metadata
+         ) VALUES (
+           $1,$2,$3,'pause_platform_delay',$4,'paused_platform','platform',$5::timestamptz,$6::timestamptz,$6::timestamptz,$7,$8,$9::jsonb
+         )`,
+        [
+          clock.id,
+          clock.org_id,
+          clock.warehouse_item_id,
+          clock.status,
+          effectiveAt,
+          clock.free_until_at,
+          actor.id,
+          reason,
+          canonicalJson({ source: "report_correction_platform_rework" }),
+        ],
+      );
+      touchedIds.push(clock.id);
+    }
+    return touchedIds;
+  }
+
+  if (!targetClockIds?.length) return [];
+  const clocks = (
+    await db.query<{
+      id: string;
+      org_id: string;
+      warehouse_item_id: string;
+      clock_kind: string;
+      status: string;
+      free_until_at: string;
+      paused_started_at: string | null;
+    }>(
+      `SELECT id, org_id, warehouse_item_id, clock_kind, status, free_until_at, paused_started_at
+       FROM storage_custody_clocks
+       WHERE id = ANY($1::uuid[])
+         AND status = 'paused_platform'
+       FOR UPDATE`,
+      [targetClockIds],
+    )
+  ).rows;
+
+  for (const clock of clocks) {
+    const startMs = clock.paused_started_at ? new Date(clock.paused_started_at).getTime() : effectiveMs;
+    const extraPauseSecs = Math.max(0, Math.round((effectiveMs - startMs) / 1000));
+    const shifted = new Date(new Date(clock.free_until_at).getTime() + extraPauseSecs * 1000);
+    const nextStatus =
+      effectiveMs > shifted.getTime()
+        ? "overdue_accruing"
+        : clock.clock_kind === "customer_waiting"
+          ? "waiting_free"
+          : "free_active";
+    await db.query(
+      `UPDATE storage_custody_clocks
+       SET status = $2,
+           free_until_at = $3::timestamptz,
+           paused_started_at = NULL,
+           paused_responsibility = NULL,
+           accumulated_platform_paused_seconds = accumulated_platform_paused_seconds + $4,
+           updated_at = now()
+       WHERE id = $1`,
+      [clock.id, nextStatus, shifted.toISOString(), extraPauseSecs],
+    );
+    await db.query(
+      `UPDATE warehouse_items SET storage_until = $2::timestamptz WHERE id = $1`,
+      [clock.warehouse_item_id, shifted.toISOString()],
+    );
+    await db.query(
+      `INSERT INTO storage_clock_events (
+         clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
+         responsibility, effective_at, free_until_before, free_until_after, actor_id, reason, metadata
+       ) VALUES (
+         $1,$2,$3,'resume_from_platform_pause',$4,$5,'platform',$6::timestamptz,$7::timestamptz,$8::timestamptz,$9,$10,$11::jsonb
+       )`,
+      [
+        clock.id,
+        clock.org_id,
+        clock.warehouse_item_id,
+        clock.status,
+        nextStatus,
+        effectiveAt,
+        clock.free_until_at,
+        shifted.toISOString(),
+        actor.id,
+        reason,
+        canonicalJson({ extra_platform_paused_seconds: extraPauseSecs, source: "report_correction_platform_rework" }),
+      ],
+    );
+    touchedIds.push(clock.id);
+  }
+  return touchedIds;
+}
+
 // ---------- 3. Mutually Exclusive Billing Segments & Automated 24h Accruals (STG-03) ----------
 
 export async function changeStorageBillingSegment(

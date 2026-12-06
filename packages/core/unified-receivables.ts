@@ -350,6 +350,90 @@ export async function createReceivableObligation(db: DB, actor: Actor, rawInput:
   return row;
 }
 
+/** Internal domain helper for platform-error rework: enforces $0 rework invariant without requiring billing role. */
+export async function createPlatformReworkZeroObligation(
+  db: DB,
+  actor: Actor,
+  input: {
+    org_id: string;
+    order_id: string;
+    source_ref_type: string;
+    source_ref_id: string;
+    currency?: "USD" | "CNY";
+    description_en: string;
+    description_zh: string;
+  },
+) {
+  const currency = input.currency ?? "USD";
+  const primary = await resolvePrimaryActiveMerchant(db, "stripe");
+  const draftContract: ReceivableObligationContract = {
+    id: "new",
+    orgId: input.org_id,
+    purpose: "customer_reinspection",
+    amountCents: 0,
+    currency,
+    state: "paid",
+    merchantInstanceId: primary?.id ?? "",
+    legalEntityId: primary?.legal_entity_id ?? "",
+    quoteVersionId: null,
+    quoteExpiresAt: null,
+    appliedPaymentId: null,
+    freeAuthorizationRef: "platform_rework_zero_fee",
+    voidedAt: null,
+    reworkZeroFee: true,
+  };
+  assertReworkChargeZero(draftContract);
+
+  const obligationId = uuid();
+  const obligationNo = `OBL-${uuid().slice(0, 10).toUpperCase()}`;
+  const freeAuth = {
+    kind: "platform_rework_zero_fee",
+    authorized_by: actor.id,
+    authorized_at: new Date().toISOString(),
+  };
+
+  const row = await one<ObligationDbRow>(
+    db,
+    `INSERT INTO receivable_obligations (
+       id, obligation_no, org_id, purpose, state, currency, amount_cents, rework_zero_fee,
+       legal_entity_id, merchant_instance_id, order_id,
+       rate_policy_snapshot, source_ref_type, source_ref_id, free_authorization,
+       description_en, description_zh, created_by
+     ) VALUES (
+       $1,$2,$3,'customer_reinspection','paid',$4,0,true,
+       $5,$6,$7,
+       $8::jsonb,$9,$10,$11::jsonb,
+       $12,$13,$14
+     )
+     RETURNING *`,
+    [
+      obligationId,
+      obligationNo,
+      input.org_id,
+      currency,
+      primary?.legal_entity_id ?? null,
+      primary?.id ?? null,
+      input.order_id,
+      canonicalJson({ rework_zero_fee: true, reason: input.source_ref_type }),
+      input.source_ref_type,
+      input.source_ref_id,
+      canonicalJson(freeAuth),
+      input.description_en,
+      input.description_zh,
+      actor.id,
+    ],
+  );
+
+  await audit(db, actor, "create_platform_rework_zero_obligation", "receivable_obligation", row.id, {
+    purpose: row.purpose,
+    amount_cents: 0,
+    rework_zero_fee: true,
+    source_ref_type: input.source_ref_type,
+    source_ref_id: input.source_ref_id,
+  });
+  return row;
+}
+
 export async function materializeStorageObligationsForClock(db: DB, actor: Actor, clockId: string) {
   await requireStaffPermission(db, actor, "billing.obligations_manage");
   const clock = (

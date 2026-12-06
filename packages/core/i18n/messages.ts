@@ -480,6 +480,12 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.PAYMENT_LINK_SUPERSEDED", "A newer payment link or statement version has replaced this link.", "已生成更新版本的账单或付款链接，当前旧链接已自动作废。"),
   entry("error.PAYMENT_LINK_ALREADY_PAID", "This billing statement has already been paid. No additional payment is needed.", "该账单已完成付款，无需重复支付。"),
   entry("error.PAYMENT_LINK_NOT_PAYABLE", "This payment link is currently frozen or unavailable for checkout.", "当前账单处于冻结、争议或不可支付状态，暂无法通过该链接付款。"),
+  entry("error.REPORT_CORRECTION_SOD_VIOLATION", "The reviewer approving a report revocation cannot be the same staff member who opened the correction case.", "批准报告撤销的复核人员不可与发起该纠偏工单的操作员为同一人（SoD）。"),
+  entry("error.REPORT_ALREADY_REVOKED", "This report release has already been revoked.", "该版质检报告已撤销作废，不可重复撤销。"),
+  entry("error.REPORT_RELEASE_REVOKED", "This report release has been revoked due to post-publish quality correction and can no longer be viewed or downloaded.", "该版质检报告因发布后质量纠偏已撤销作废，线上查看与分享链接已停止提供。"),
+  entry("error.REPORT_RELEASE_UNDER_REVISION", "Sharing is temporarily paused while this report release is under post-publish correction review.", "该版质检报告正在发布后纠偏复核中，线上分享功能已暂时冻结。"),
+  entry("error.REINSPECTION_BLOCKED_OUTBOUND", "Physical re-inspection is blocked because all commissioned items have already left warehouse custody.", "涉事样品已全部出库离开本仓托管，无法在仓内执行物理复检。"),
+  entry("error.BENCHMARK_FROZEN_BY_CORRECTION", "This golden sample benchmark is frozen while an open report correction is under review.", "该标杆件基准当前处于质检报告纠偏冻结状态，暂不可调出用于横向比对。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

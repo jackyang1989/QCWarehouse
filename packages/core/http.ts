@@ -325,6 +325,17 @@ import {
   verifyPublicBusinessReport,
 } from "./customer-reports";
 import {
+  approveReportReleaseRevocation,
+  closeCorrectionWithOutboundLimitation,
+  completeReportCorrectionWithRevision,
+  getCustomerReportCorrections,
+  getReportCorrectionCaseDetail,
+  initiateReportReinspection,
+  listReportCorrectionCases,
+  openReportCorrectionCase,
+  resolveCorrectionBenchmarkImpact,
+} from "./report-corrections";
+import {
   applyStorageFeeWaiverOrReversal,
   changeBillingSegmentSchema,
   changeStorageBillingSegment,
@@ -4732,6 +4743,43 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const custBizReportRoute=path.match(/^\/me\/business-reports\/([a-f0-9-]{36})$/i);
   if(custBizReportRoute && method==="GET") {
     return json(await transaction(db=>getCustomerBusinessReportDetail(db,actorRequired(actor),idSchema.parse(custBizReportRoute[1]))));
+  }
+  const custBizReportCorrectionsRoute=path.match(/^\/me\/business-reports\/([a-f0-9-]{36})\/corrections$/i);
+  if(custBizReportCorrectionsRoute && method==="GET") {
+    return json(await transaction(db=>getCustomerReportCorrections(db,actorRequired(actor),idSchema.parse(custBizReportCorrectionsRoute[1]))));
+  }
+  if(path==="/staff/reports/corrections" && method==="GET") {
+    return json(await transaction(db=>listReportCorrectionCases(db,actorRequired(actor),{
+      business_report_id:url.searchParams.get("business_report_id")||undefined,
+      status:url.searchParams.get("status")||undefined,
+    })));
+  }
+  if(path==="/staff/reports/corrections" && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>openReportCorrectionCase(db,a,b),201);
+  }
+  const staffCorrectionDetailRoute=path.match(/^\/staff\/reports\/corrections\/([a-f0-9-]{36})$/i);
+  if(staffCorrectionDetailRoute && method==="GET") {
+    return json(await transaction(db=>getReportCorrectionCaseDetail(db,actorRequired(actor),idSchema.parse(staffCorrectionDetailRoute[1]))));
+  }
+  const staffCorrectionRevokeRoute=path.match(/^\/staff\/reports\/corrections\/([a-f0-9-]{36})\/revoke$/i);
+  if(staffCorrectionRevokeRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>approveReportReleaseRevocation(db,a,hash(getCookie(req,"session")??""),idSchema.parse(staffCorrectionRevokeRoute[1]),b));
+  }
+  const staffCorrectionReinspectRoute=path.match(/^\/staff\/reports\/corrections\/([a-f0-9-]{36})\/reinspection\/start$/i);
+  if(staffCorrectionReinspectRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>initiateReportReinspection(db,a,idSchema.parse(staffCorrectionReinspectRoute[1]),b));
+  }
+  const staffCorrectionBenchResolveRoute=path.match(/^\/staff\/reports\/corrections\/([a-f0-9-]{36})\/benchmarks\/([a-f0-9-]{36})\/resolve$/i);
+  if(staffCorrectionBenchResolveRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>resolveCorrectionBenchmarkImpact(db,a,hash(getCookie(req,"session")??""),idSchema.parse(staffCorrectionBenchResolveRoute[1]),idSchema.parse(staffCorrectionBenchResolveRoute[2]),b));
+  }
+  const staffCorrectionCompleteRoute=path.match(/^\/staff\/reports\/corrections\/([a-f0-9-]{36})\/complete-revision$/i);
+  if(staffCorrectionCompleteRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>completeReportCorrectionWithRevision(db,a,idSchema.parse(staffCorrectionCompleteRoute[1]),b));
+  }
+  const staffCorrectionLimitationRoute=path.match(/^\/staff\/reports\/corrections\/([a-f0-9-]{36})\/close-limitation$/i);
+  if(staffCorrectionLimitationRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>closeCorrectionWithOutboundLimitation(db,a,idSchema.parse(staffCorrectionLimitationRoute[1]),b));
   }
   const custBizReportFileRoute=path.match(/^\/me\/business-reports\/([a-f0-9-]{36})\/file$/i);
   if(custBizReportFileRoute && method==="GET") {

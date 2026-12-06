@@ -51,6 +51,7 @@ export function ReportVerifyClient({ reportCode }: { reportCode: string }) {
         <Panel title="Verification Result">
           <div className="row flexwrap" style={{ gap: 12, marginBottom: 12 }}>
             <Tag tone={toneByStatus[data.status] ?? "gray"}>{String(data.status).toUpperCase()}</Tag>
+            {data.revision_in_progress && <Tag tone="yellow">REVISION IN PROGRESS</Tag>}
             {data.current_release_code && <span className="code">Release: {data.current_release_code}</span>}
             {data.matched_release_code && data.status === "valid_superseded" && (
               <span className="small muted">
@@ -58,6 +59,37 @@ export function ReportVerifyClient({ reportCode }: { reportCode: string }) {
               </span>
             )}
           </div>
+          {(data.correction_notice_en || data.external_recall_disclaimer_en) && (
+            <div
+              className="notice"
+              style={{
+                marginBottom: 12,
+                borderColor: data.status === "revoked" ? "#d92d20" : undefined,
+              }}
+            >
+              {data.correction_notice_en && (
+                <p style={{ margin: "0 0 6px 0" }}>
+                  <strong>{data.status === "revoked" ? "Revoked Report Release:" : "Correction Status:"}</strong>{" "}
+                  {data.correction_notice_en}
+                </p>
+              )}
+              {data.correction_notice_zh && (
+                <p className="muted small" style={{ margin: "0 0 6px 0" }}>
+                  {data.correction_notice_zh}
+                </p>
+              )}
+              {data.external_recall_disclaimer_en && (
+                <p className="muted small" style={{ margin: "0 0 4px 0" }}>
+                  {data.external_recall_disclaimer_en}
+                </p>
+              )}
+              {data.external_recall_disclaimer_zh && (
+                <p className="muted small" style={{ margin: 0 }}>
+                  {data.external_recall_disclaimer_zh}
+                </p>
+              )}
+            </div>
+          )}
           {data.status !== "not_found" ? (
             <dl className="grid cols3">
               <div><dt>Report Code</dt><dd className="code">{data.report_code}</dd></div>

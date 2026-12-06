@@ -2,9 +2,13 @@ import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { transaction, type DB } from "../db";
 import { appOrigin } from "./auth";
-import { audit, guard, hash, idempotent, one, organization, uuid, type Actor } from "./common";
+import { audit, guard, hash, idempotent, one, organization, Problem, uuid, type Actor } from "./common";
 import { renderQrSvg } from "./qr-code";
 import { requireStaffPermission } from "./rbac-admin";
+import {
+  EXTERNAL_RECALL_DISCLAIMER_EN,
+  EXTERNAL_RECALL_DISCLAIMER_ZH,
+} from "./report-corrections";
 import {
   canonicalJson,
   type ReportArtifactKind,
@@ -34,6 +38,74 @@ export const SERVICE_SAMPLE_KINDS = [
 ] as const;
 
 export type ServiceSampleKind = (typeof SERVICE_SAMPLE_KINDS)[number];
+
+type ReleaseOverrideEntry = {
+  release_id: string;
+  status: string;
+  replacement_release_id: string | null;
+  reason: string;
+};
+
+async function loadReleaseOverrideMap(
+  db: DB,
+  releaseIds: string[],
+): Promise<Map<string, ReleaseOverrideEntry>> {
+  const map = new Map<string, ReleaseOverrideEntry>();
+  if (releaseIds.length === 0) return map;
+  const rows = (
+    await db.query<ReleaseOverrideEntry>(
+      `SELECT release_id, status, replacement_release_id, reason
+       FROM report_release_status_overrides
+       WHERE release_id = ANY($1::uuid[])
+       ORDER BY created_at DESC, id DESC`,
+      [releaseIds],
+    )
+  ).rows;
+  for (const r of rows) {
+    const existing = map.get(r.release_id);
+    if (!existing) {
+      map.set(r.release_id, r);
+      continue;
+    }
+    // 'revoked' is strictly terminal for a historical release even after later revisions
+    if (r.status === "revoked" && existing.status !== "revoked") {
+      map.set(r.release_id, {
+        ...r,
+        replacement_release_id: existing.replacement_release_id ?? r.replacement_release_id,
+      });
+    }
+  }
+  return map;
+}
+
+async function assertReleaseShareable(db: DB, releaseId: string) {
+  const ov = (await loadReleaseOverrideMap(db, [releaseId])).get(releaseId);
+  if (ov?.status === "revoked") {
+    throw new Problem(
+      "REPORT_RELEASE_REVOKED",
+      "This report release has been revoked due to quality correction.",
+      409,
+    );
+  }
+  if (ov?.status === "under_revision") {
+    throw new Problem(
+      "REPORT_RELEASE_UNDER_REVISION",
+      "Sharing is paused while this report release is under post-publish correction review.",
+      409,
+    );
+  }
+}
+
+async function assertReleaseNotRevoked(db: DB, releaseId: string) {
+  const ov = (await loadReleaseOverrideMap(db, [releaseId])).get(releaseId);
+  if (ov?.status === "revoked") {
+    throw new Problem(
+      "REPORT_RELEASE_REVOKED",
+      "This report release has been revoked due to quality correction.",
+      409,
+    );
+  }
+}
 
 export const REQUESTABLE_LOCALES = ["en-US", "zh-CN"] as const;
 
@@ -409,10 +481,22 @@ export async function listCustomerBusinessReports(db: DB, actor: Actor) {
       ).rows
     : [];
 
+  const releaseIds = rows.map((r) => r.latest_release_id);
+  const overrideMap = await loadReleaseOverrideMap(db, releaseIds);
+
   return rows.map((r) => {
     const delivered = Array.isArray(r.delivered_locales) ? r.delivered_locales : [];
     const availableAdditional = REQUESTABLE_LOCALES.filter((loc) => !delivered.includes(loc));
     const pendingRequests = openReqRows.filter((req) => req.business_report_id === r.business_report_id);
+    const ovStatus = overrideMap.get(r.latest_release_id)?.status;
+    const lifecycleStatus =
+      ovStatus === "revoked"
+        ? "revoked"
+        : ovStatus === "under_revision"
+          ? "under_revision"
+          : ovStatus === "superseded_by_revision"
+            ? "superseded"
+            : "valid";
     return {
       business_report_id: r.business_report_id,
       report_code: r.report_code,
@@ -421,6 +505,7 @@ export async function listCustomerBusinessReports(db: DB, actor: Actor) {
       order_public_no: r.order_public_no,
       order_state: r.order_state,
       current_fact_version: r.current_fact_version,
+      release_lifecycle_status: lifecycleStatus,
       latest_release: {
         release_id: r.latest_release_id,
         release_code: r.latest_release_code,
@@ -512,6 +597,31 @@ export async function getCustomerBusinessReportDetail(db: DB, actor: Actor, busi
   ).rows;
 
   const shares = await listBusinessReportShares(db, actor, header.id);
+  const ovMap = await loadReleaseOverrideMap(db, releases.map((r) => r.id));
+  const latestCorrectionCase = (
+    await db.query<{
+      case_code: string;
+      status: string;
+      correction_kind: string;
+      responsibility: string;
+      reason: string;
+      physical_custody_at_open: string;
+      reinspection_blocked_reason: string | null;
+      revoked_at: string | null;
+      closed_at: string | null;
+      created_at: string;
+    }>(
+      `SELECT case_code, status, correction_kind, responsibility, reason,
+              physical_custody_at_open, reinspection_blocked_reason,
+              revoked_at::text, closed_at::text, created_at::text
+       FROM report_correction_cases
+       WHERE business_report_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [header.id],
+    )
+  ).rows[0] ?? null;
+  const latestRelOv = ovMap.get(releases[0].id)?.status;
   const verificationUrl = `${appOrigin()}/verify/report/${header.report_code}`;
 
   return {
@@ -523,6 +633,15 @@ export async function getCustomerBusinessReportDetail(db: DB, actor: Actor, busi
     order_state: header.order_state,
     current_fact_version: latestFactRow.fact_version,
     current_fact_hash: latestFactRow.fact_hash,
+    release_lifecycle_status:
+      latestRelOv === "revoked"
+        ? "revoked"
+        : latestRelOv === "under_revision"
+          ? "under_revision"
+          : latestRelOv === "superseded_by_revision"
+            ? "superseded"
+            : "valid",
+    correction_summary: latestCorrectionCase,
     delivered_locales: deliveredLocales,
     available_additional_locales: availableAdditionalLocales,
     locale_requests: localeRequests,
@@ -536,6 +655,8 @@ export async function getCustomerBusinessReportDetail(db: DB, actor: Actor, busi
       delivered_locales: r.delivered_locales,
       published_at: r.published_at,
       is_current_fact_version: r.fact_version === latestFactVersion,
+      override_status: ovMap.get(r.id)?.status ?? null,
+      replacement_release_id: ovMap.get(r.id)?.replacement_release_id ?? null,
       free_storage_started_at: r.free_storage_started_at,
       free_storage_until: r.free_storage_until,
       artifacts: sanitizeManifestForCustomer(r.published_variants_manifest).map((a) => ({
@@ -599,6 +720,8 @@ export async function downloadCustomerBusinessReportArtifactIsolated(
       404,
     );
 
+    await assertReleaseNotRevoked(db, matched!.release.id);
+
     const readPlan = await prepareStorageObjectReadPlan(db, matched!.item.storage_object_id);
     await audit(db, actor, "download_customer_business_report", "report_publish_release", matched!.release.id, {
       business_report_id: br.id,
@@ -654,6 +777,7 @@ export async function exportCustomerBusinessReportCsv(
     )
   ).rows[0];
   guard(release, "NOT_FOUND", "No published report release found.", 404);
+  await assertReleaseNotRevoked(db, release.id);
 
   const fv = await one<{ facts: Record<string, unknown> }>(
     db,
@@ -900,6 +1024,7 @@ export async function createBusinessReportShare(
       ? releases.find((r) => r.id === input.release_id)
       : releases[0];
     guard(targetRelease, "NOT_FOUND", "Specified published release was not found on this report.", 404);
+    await assertReleaseShareable(db, targetRelease!.id);
 
     // Allowed locales are scoped to locales delivered across published releases of that fact version
     const availableLocales = new Set<ReportLocale>();
@@ -1056,8 +1181,10 @@ export async function readPublicBusinessReportShareIsolated(token: string) {
       )
     ).rows[0];
 
+    guard(share, "REPORT_SHARE_UNAVAILABLE", "This shared report link has expired or been revoked.", 410);
+    await assertReleaseShareable(db, share.release_id);
     guard(
-      share && share.revoked_at === null && new Date(share.expires_at).getTime() > Date.now(),
+      share.revoked_at === null && new Date(share.expires_at).getTime() > Date.now(),
       "REPORT_SHARE_UNAVAILABLE",
       "This shared report link has expired or been revoked.",
       410,
@@ -1161,8 +1288,10 @@ export async function downloadPublicBusinessReportShareFileIsolated(
       )
     ).rows[0];
 
+    guard(share, "REPORT_SHARE_UNAVAILABLE", "This shared report link has expired or been revoked.", 410);
+    await assertReleaseShareable(db, share.release_id);
     guard(
-      share && share.revoked_at === null && new Date(share.expires_at).getTime() > Date.now(),
+      share.revoked_at === null && new Date(share.expires_at).getTime() > Date.now(),
       "REPORT_SHARE_UNAVAILABLE",
       "This shared report link has expired or been revoked.",
       410,
@@ -1314,7 +1443,29 @@ export async function verifyPublicBusinessReport(
     new Set(currentReleases.flatMap((r) => r.delivered_locales)),
   ) as ReportLocale[];
 
-  let resultStatus: "valid_current" | "valid_superseded" | "hash_mismatch" = "valid_current";
+  const overrideByReleaseId = await loadReleaseOverrideMap(
+    db,
+    releases.map((r) => r.id),
+  );
+
+  const latestCase = (
+    await db.query<{
+      status: string;
+      reason: string;
+      responsibility: string;
+      physical_custody_at_open: string;
+      reinspection_blocked_reason: string | null;
+    }>(
+      `SELECT status, reason, responsibility, physical_custody_at_open, reinspection_blocked_reason
+       FROM report_correction_cases
+       WHERE business_report_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [br.id],
+    )
+  ).rows[0] ?? null;
+
+  let resultStatus: "valid_current" | "valid_superseded" | "revoked" | "hash_mismatch" = "valid_current";
   let matchedRelease = currentReleases[0];
 
   if (parsed.pdf_sha256) {
@@ -1341,6 +1492,13 @@ export async function verifyPublicBusinessReport(
     }
   }
 
+  const matchedOverride = resultStatus === "hash_mismatch" ? undefined : overrideByReleaseId.get(matchedRelease.id);
+  if (matchedOverride?.status === "revoked") {
+    resultStatus = "revoked";
+  } else if (matchedOverride?.status === "superseded_by_revision" && resultStatus === "valid_current") {
+    resultStatus = "valid_superseded";
+  }
+
   await db.query(
     `INSERT INTO report_verification_events (
        report_code, business_report_id, matched_release_id, matched_fact_version_id,
@@ -1364,12 +1522,22 @@ export async function verifyPublicBusinessReport(
   // Build sanitized per-locale PDF fingerprints ONLY (never expose staff/device IDs or private links)
   const currentPdfHashes: Record<string, string> = {};
   for (const rel of currentReleases) {
+    if (overrideByReleaseId.get(rel.id)?.status === "revoked") continue;
     for (const m of rel.published_variants_manifest ?? []) {
       if (m.artifact_kind === "pdf" && !currentPdfHashes[m.locale]) {
         currentPdfHashes[m.locale] = m.sha256;
       }
     }
   }
+
+  const replacementCode =
+    matchedOverride?.replacement_release_id
+      ? releases.find((r) => r.id === matchedOverride.replacement_release_id)?.release_code ?? currentReleases[0].release_code
+      : currentReleases[0].release_code;
+
+  const revisionInProgress =
+    matchedOverride?.status === "under_revision" ||
+    Boolean(latestCase && ["open", "investigating", "reinspection_in_progress", "awaiting_qa_revision"].includes(latestCase.status));
 
   return {
     status: resultStatus,
@@ -1385,8 +1553,30 @@ export async function verifyPublicBusinessReport(
     published_history_count: releases.length,
     matched_release_code: resultStatus === "hash_mismatch" ? null : matchedRelease.release_code,
     matched_fact_version: resultStatus === "hash_mismatch" ? null : matchedRelease.fact_version,
-    superseded_by_release_code: resultStatus === "valid_superseded" ? currentReleases[0].release_code : null,
+    superseded_by_release_code:
+      resultStatus === "valid_superseded" || (resultStatus === "revoked" && currentReleases[0].id !== matchedRelease.id)
+        ? replacementCode
+        : null,
     current_pdf_sha256_by_locale: currentPdfHashes,
+    revision_in_progress: revisionInProgress,
+    correction_notice_en:
+      resultStatus === "revoked"
+        ? `This report release has been revoked pending correction (${matchedOverride?.reason ?? latestCase?.reason ?? "quality correction"}).`
+        : revisionInProgress
+          ? `A post-publish correction review is currently underway (${latestCase?.reason ?? "under revision"}).`
+          : latestCase?.status === "closed_with_limitations"
+            ? `Correction note: closed with physical custody limitation (${latestCase.reinspection_blocked_reason ?? "items outbound"}).`
+            : null,
+    correction_notice_zh:
+      resultStatus === "revoked"
+        ? `该版报告已因质量纠偏被撤销作废（${matchedOverride?.reason ?? latestCase?.reason ?? "纠偏撤销"}）。`
+        : revisionInProgress
+          ? `本报告当前处于发布后纠偏复核中（${latestCase?.reason ?? "修订核查中"}）。`
+          : latestCase?.status === "closed_with_limitations"
+            ? `纠偏受限结案说明：${latestCase.reinspection_blocked_reason ?? "样品已出库无法物理复检"}。`
+            : null,
+    external_recall_disclaimer_en: resultStatus === "revoked" || latestCase ? EXTERNAL_RECALL_DISCLAIMER_EN : null,
+    external_recall_disclaimer_zh: resultStatus === "revoked" || latestCase ? EXTERNAL_RECALL_DISCLAIMER_ZH : null,
     verified_at: new Date().toISOString(),
   };
 }

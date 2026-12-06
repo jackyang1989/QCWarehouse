@@ -78,6 +78,21 @@ export function renderEmailContent(template: string, orderPublicNo: string | nul
         subject: `${prefix}${template === "report.supplemental_locale_published" ? "Supplemental report language ready" : "Inspection report ready"}${ref}`,
         text: `Your inspection report${ref} has been published. Open ${orderPublicNo ? `${origin}/orders/${orderPublicNo}/report` : `${origin}/reports`} to review findings and choose item dispositions.`,
       };
+    case "report.correction_opened":
+      return {
+        subject: `${prefix}Notice: Inspection report under correction review${ref}`,
+        text: `A post-publish correction review has been opened for your report${ref}. Online share links have been paused while QA reviews the findings. Note: offline PDFs or external copies cannot be recalled remotely. Open ${origin}/reports to monitor updates.`,
+      };
+    case "report.revoked":
+      return {
+        subject: `${prefix}Important: Inspection report release revoked${ref}`,
+        text: `A published report release${ref} has been revoked following quality review. Public verification reflects revoked status and share links are disabled. Note: previously downloaded PDFs or external forwards cannot be recalled remotely. Open ${origin}/reports for details.`,
+      };
+    case "report.correction_closed_limitation":
+      return {
+        subject: `${prefix}Report correction closed with physical custody limitation${ref}`,
+        text: `A post-publish correction review${ref} was closed with a documented physical custody limitation because commissioned samples are already outside warehouse custody. Note: previously downloaded PDFs or external forwards cannot be recalled remotely. Open ${origin}/reports for details.`,
+      };
     case "shipment.handed_over":
       return {
         subject: `${prefix}Shipment handed over to carrier${ref}`,
@@ -865,6 +880,9 @@ function templateActionLink(templateCode: string, orderPublicNo: string | null, 
     case "report.amended":
     case "report.business_published":
     case "report.supplemental_locale_published":
+    case "report.correction_opened":
+    case "report.revoked":
+    case "report.correction_closed_limitation":
       return orderPublicNo ? `${origin}/orders/${orderPublicNo}/report` : `${origin}/reports`;
     case "shipment.handed_over":
       return orderPublicNo ? `${origin}/orders/${orderPublicNo}` : `${origin}/account`;

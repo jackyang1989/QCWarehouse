@@ -1,0 +1,1044 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { after, before, test } from "node:test";
+import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
+
+const target = process.env.TEST_DATABASE_URL;
+assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
+const targetUrl = URL.parse(target);
+assert(targetUrl && ["postgres:", "postgresql:"].includes(targetUrl.protocol), "Expected a PostgreSQL test URL.");
+const databaseName = decodeURIComponent(targetUrl.pathname.slice(1));
+assert(/^qcw_test(?:-[a-z0-9-]+)?$/.test(databaseName), "Use a dedicated qcw_test database.");
+const appDatabase = process.env.DATABASE_URL ? URL.parse(process.env.DATABASE_URL) : null;
+assert.notEqual(
+  databaseName,
+  appDatabase && decodeURIComponent(appDatabase.pathname.slice(1)),
+  "The test database must be separate from the application database.",
+);
+
+process.env.DATABASE_URL = target;
+process.env.QCW_DEMO = "1";
+process.env.NODE_ENV = "test";
+const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
+
+const { handle } = await import("../packages/core/http");
+const { pool } = await import("../packages/db");
+const { S3CompatibleStorageProvider, canonicalizeQuery } = await import("../packages/core/object-storage");
+const { registerRuntimeObjectStorageProvider } = await import("../packages/core/storage-service");
+const { registerTestAllowedStorageEndpointOrigin } = await import("../packages/core/storage-hub");
+const { executeReportRenderJobIsolated } = await import("../packages/core/report-renderer");
+const { localizeErrorCode } = await import("../packages/core/i18n/messages");
+const { staffTabs } = await import("../packages/core/portal-routes");
+
+const ACCESS_KEY = "QCWW60TESTKEY";
+const SECRET_KEY = "qcw-w60-report-secret-0123456789abcdef";
+const REGION = "auto";
+const BUCKET = "qcw-w60-reports";
+const s3Store = new Map<string, { body: Buffer; contentType: string; etag: string; versionId: string }>();
+
+function verifySigV4W60(req: IncomingMessage, fullUrl: URL, payload: Buffer): boolean {
+  const auth = req.headers.authorization;
+  if (typeof auth === "string" && auth.startsWith("AWS4-HMAC-SHA256 ")) {
+    const credMatch = auth.match(/Credential=([^,]+)/);
+    const shMatch = auth.match(/SignedHeaders=([^,]+)/);
+    const sigMatch = auth.match(/Signature=([a-f0-9]+)/);
+    if (!credMatch || !shMatch || !sigMatch) return false;
+    const [accessKey, dateStamp, region, service, reqType] = credMatch[1].split("/");
+    if (accessKey !== ACCESS_KEY || region !== REGION || service !== "s3" || reqType !== "aws4_request") return false;
+    const amzDate = String(req.headers["x-amz-date"] ?? "");
+    const payloadHash = String(req.headers["x-amz-content-sha256"] ?? "");
+    if (payloadHash !== "UNSIGNED-PAYLOAD" && payloadHash !== createHash("sha256").update(payload).digest("hex")) return false;
+    const signedKeys = shMatch[1].split(";");
+    const canonicalHeaders = signedKeys.map((k) => `${k}:${String(req.headers[k] ?? "").trim()}\n`).join("");
+    const canonicalRequest = [
+      (req.method ?? "GET").toUpperCase(),
+      fullUrl.pathname,
+      canonicalizeQuery(fullUrl.searchParams),
+      canonicalHeaders,
+      shMatch[1],
+      payloadHash,
+    ].join("\n");
+    const scope = `${dateStamp}/${region}/s3/aws4_request`;
+    const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, createHash("sha256").update(canonicalRequest).digest("hex")].join("\n");
+    const kDate = createHmac("sha256", `AWS4${SECRET_KEY}`).update(dateStamp).digest();
+    const kRegion = createHmac("sha256", kDate).update(region).digest();
+    const kService = createHmac("sha256", kRegion).update("s3").digest();
+    const kSigning = createHmac("sha256", kService).update("aws4_request").digest();
+    return createHmac("sha256", kSigning).update(stringToSign).digest("hex") === sigMatch[1];
+  }
+  return false;
+}
+
+const s3Server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+  const chunks: Buffer[] = [];
+  for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+  const payload = Buffer.concat(chunks);
+  const fullUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+  if (!verifySigV4W60(req, fullUrl, payload)) {
+    res.writeHead(403);
+    res.end("SignatureDoesNotMatch");
+    return;
+  }
+  const key = decodeURIComponent(fullUrl.pathname.replace(/^\/+/, ""));
+  if (req.method === "PUT") {
+    const etag = `"${createHash("md5").update(payload).digest("hex")}"`;
+    const versionId = `v-${randomUUID().slice(0, 8)}`;
+    s3Store.set(key, {
+      body: payload,
+      contentType: String(req.headers["content-type"] ?? "application/octet-stream"),
+      etag,
+      versionId,
+    });
+    res.writeHead(200, { ETag: etag, "x-amz-version-id": versionId });
+    res.end();
+    return;
+  }
+  if (req.method === "HEAD") {
+    const obj = s3Store.get(key);
+    if (!obj) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Length": String(obj.body.length),
+      "Content-Type": obj.contentType,
+      ETag: obj.etag,
+    });
+    res.end();
+    return;
+  }
+  if (req.method === "GET") {
+    const obj = s3Store.get(key);
+    if (!obj) {
+      res.writeHead(404);
+      res.end("NoSuchKey");
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Length": String(obj.body.length),
+      "Content-Type": obj.contentType,
+      ETag: obj.etag,
+    });
+    res.end(obj.body);
+    return;
+  }
+  res.writeHead(405);
+  res.end();
+});
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+class Client {
+  jar = new Map<string, string>();
+  cookieHeader() {
+    return Array.from(this.jar.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join("; ");
+  }
+  async fetchRaw(reqPath: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
+    const csrf = this.jar.get("qcw_csrf");
+    const req = new Request(`${appOrigin}/api/v1${reqPath}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        ...(this.jar.size ? { cookie: this.cookieHeader() } : {}),
+        ...(method === "GET" || !csrf ? {} : { "x-csrf-token": csrf }),
+        ...(method !== "GET" ? { "idempotency-key": key } : {}),
+        origin: appOrigin,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const res = await handle(req, reqPath.split("?")[0]);
+    for (const h of res.headers.getSetCookie?.() ?? []) {
+      const [kv] = h.split(";");
+      const i = kv.indexOf("=");
+      const k = kv.slice(0, i);
+      const v = kv.slice(i + 1);
+      if (v) this.jar.set(k, v);
+      else this.jar.delete(k);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    assert.equal(res.status, expected, `${method} ${reqPath}: expected ${expected}, got ${res.status} (${buf.toString("utf8").slice(0, 500)})`);
+    return { status: res.status, headers: res.headers, buffer: buf };
+  }
+  async fetch(reqPath: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
+    const raw = await this.fetchRaw(reqPath, body, method, expected, key);
+    const text = raw.buffer.toString("utf8");
+    const data = text ? JSON.parse(text) : {};
+    return { status: raw.status, headers: raw.headers, body: data };
+  }
+  async loginEmail(email: string, withMfa = true) {
+    const start = await this.fetch("/auth/otp/request", { email }, "POST", 202);
+    await this.fetch("/auth/otp/verify", {
+      challenge_id: start.body.challenge_id,
+      code: start.body.demo_code,
+    });
+    const cookie = this.jar.get("session");
+    if (cookie) {
+      await pool.query(`UPDATE sessions SET mfa_at = ${withMfa ? "now()" : "NULL"} WHERE token_hash = $1`, [sha256(cookie)]);
+    }
+  }
+}
+
+async function createEmailLogin(userId: string, email: string) {
+  const emailId = randomUUID();
+  await pool.query(
+    `INSERT INTO user_emails (id, user_id, original_email, normalized_email, is_primary, login_enabled, verified_at)
+     VALUES ($1, $2, $3::text, $4::citext, true, true, now())`,
+    [emailId, userId, email, email],
+  );
+  await pool.query(
+    `INSERT INTO auth_identities (id, user_id, email_id, provider, issuer, subject, status, linked_at)
+     VALUES ($1, $2, $3, 'email_otp', 'qcwarehouse', $4, 'active', now())`,
+    [randomUUID(), userId, emailId, emailId],
+  );
+}
+
+async function createStaff(roles: string[], prefix: string, allowedWarehouses?: string[], withMfa = true) {
+  const userId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'zh-CN', 'active')`, [userId, `${prefix} Staff`]);
+  await createEmailLogin(userId, email);
+  for (const r of roles) {
+    await pool.query(`INSERT INTO staff_roles (user_id, role) VALUES ($1, $2)`, [userId, r]);
+  }
+  if (allowedWarehouses) {
+    await pool.query(
+      `INSERT INTO staff_profiles (user_id, employee_no, work_email, employment_status, account_security_status, preferred_locale, allowed_warehouse_ids)
+       VALUES ($1, $2, $3, 'active', 'active', 'zh-CN', $4::text[])`,
+      [userId, `EMP60-${userId.slice(0, 6)}`, email, allowedWarehouses],
+    );
+  }
+  const client = new Client();
+  await client.loginEmail(email, withMfa);
+  return { client, userId };
+}
+
+async function createCustomer(prefix: string) {
+  const userId = randomUUID();
+  const orgId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'en-US', 'active')`, [userId, `Customer ${prefix}`]);
+  await pool.query(`INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')`, [orgId, `Org ${prefix}`]);
+  await pool.query(`INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')`, [userId, orgId]);
+  await pool.query(
+    `INSERT INTO customer_receiving_profiles (org_id, user_id, receiving_code)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (user_id) DO NOTHING`,
+    [orgId, userId, `RCW60${userId.slice(0, 6).toUpperCase()}`],
+  );
+  await createEmailLogin(userId, email);
+  const client = new Client();
+  await client.loginEmail(email, false);
+  return { client, userId, orgId };
+}
+
+let superAdmin: Awaited<ReturnType<typeof createStaff>>;
+let tplAdmin: Awaited<ReturnType<typeof createStaff>>;
+let reviewerA: Awaited<ReturnType<typeof createStaff>>;
+let reviewerBNoMfa: Awaited<ReturnType<typeof createStaff>>;
+let reviewerWh2Only: Awaited<ReturnType<typeof createStaff>>;
+let inspectorA: Awaited<ReturnType<typeof createStaff>>;
+let custA: Awaited<ReturnType<typeof createCustomer>>;
+let custB: Awaited<ReturnType<typeof createCustomer>>;
+
+let wh1Id: string;
+let wh2Id: string;
+let loc1Id: string;
+let tplRef: { offer_id: string; category_id: string; template_version_id: string };
+
+async function createAndPublishOrderReport(args: {
+  orgId: string;
+  userId: string;
+  custodyState: "stored" | "outbound";
+  tag: string;
+}) {
+  const orderId = randomUUID();
+  const lineId = randomUUID();
+  const pkgId = randomUUID();
+  const expId = randomUUID();
+  const itemId = randomUUID();
+  const linkId = randomUUID();
+  const taskId = randomUUID();
+  const resultId = randomUUID();
+
+  await pool.query(
+    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, commercial_snapshot)
+     VALUES ($1, $2, $3, $4, 'inspecting', 1, 9900, 'USD', now(),
+             '{"report_locale_set":["en-US"],"primary_report_locale":"en-US","storage_policy_snapshot":{"free_days":15,"timezone":"Asia/Shanghai","policy_version":"2026-w60"}}'::jsonb)`,
+    [orderId, args.orgId, args.userId, `QW60${args.tag}${randomUUID().replace(/-/g, "").slice(0, 5).toUpperCase()}`],
+  );
+  await pool.query(
+    `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
+     VALUES ($1, $2, $3, $4, $5, $6, 1, '{}'::jsonb, '{}'::jsonb)`,
+    [lineId, args.orgId, orderId, tplRef.offer_id, tplRef.category_id, tplRef.template_version_id],
+  );
+  await pool.query(
+    `INSERT INTO expected_items (id, order_line_id, position, declared_fields, in_scope)
+     VALUES ($1, $2, 1, $3::jsonb, true)`,
+    [expId, lineId, JSON.stringify({ name: `Sample-${args.tag}` })],
+  );
+  await pool.query(
+    `INSERT INTO packages (id, code, org_id, warehouse_id, location_id, received_by, received_at, state, outer_condition, unpack_status)
+     VALUES ($1, $2, $3, $4, $5, $6, now(), 'stored', 'intact', 'contents_mapped')`,
+    [pkgId, `P60-${pkgId.slice(0, 6).toUpperCase()}`, args.orgId, wh1Id, loc1Id, superAdmin.userId],
+  );
+  await pool.query(
+    `INSERT INTO warehouse_items (id, code, org_id, package_id, location_id, intake_batch_id, identity_state, condition_state, custody_state, received_at, item_kind)
+     VALUES ($1, $2, $3, $4, $5, $6, 'identified', 'good', $7, now(), 'physical_unit')`,
+    [itemId, `ITM60-${itemId.slice(0, 5)}`, args.orgId, pkgId, args.custodyState === "stored" ? loc1Id : null, randomUUID(), args.custodyState],
+  );
+  await pool.query(
+    `INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at)
+     VALUES ($1, $2, $3, $4, $5, now())`,
+    [linkId, args.orgId, lineId, expId, itemId],
+  );
+  await pool.query(
+    `INSERT INTO inspection_tasks (id, order_line_id, assignment_id, template_version_id, warehouse_id, state, revision, assignee_id, compiled_modules)
+     VALUES ($1, $2, $3, $4, $5, 'SUBMITTED', 1, $6, ARRAY['measurements','visual']::text[])`,
+    [taskId, lineId, linkId, tplRef.template_version_id, wh1Id, inspectorA.userId],
+  );
+  await pool.query(
+    `INSERT INTO inspection_results (id, task_id, item_key, component, attempt, status, typed_value, unit, method, reason, is_final, recorded_by)
+     VALUES ($1, $2, 'chest_width', 'measurement', 1, 'RECORDED', '54.2'::jsonb, 'cm', 'calibrated_tape', 'Initial measurement', true, $3)`,
+    [resultId, taskId, inspectorA.userId],
+  );
+
+  // Use stored status temporarily so publish_release gate sees item in storage if outbound fixture requested later
+  if (args.custodyState === "outbound") {
+    await pool.query(`UPDATE warehouse_items SET custody_state = 'stored', location_id = $2 WHERE id = $1`, [itemId, loc1Id]);
+  }
+
+  const submitted = await inspectorA.client.fetch(
+    "/staff/reports/business/one-click-submit",
+    { order_line_id: lineId, report_kind: "product_inspection", notes: `Submit ${args.tag}` },
+    "POST",
+    201,
+  );
+  const reportId = String(submitted.body.business_report.id);
+  const reportCode = String(submitted.body.business_report.report_code);
+
+  for (const rj of submitted.body.render_jobs as Array<{ job: { id: string } }>) {
+    await executeReportRenderJobIsolated(rj.job.id, { workerId: `worker:w60-${args.tag}` });
+  }
+  const variantsRes = await inspectorA.client.fetch(`/staff/reports/business/${reportId}`);
+  for (const v of variantsRes.body.variants as Array<{ id: string }>) {
+    await reviewerA.client.fetch(
+      `/staff/reports/variants/${v.id}/qa-review`,
+      { decision: "approve", comment: `QA approved ${args.tag}` },
+      "POST",
+      200,
+    );
+  }
+  const pubRes = await reviewerA.client.fetch(
+    `/staff/reports/business/${reportId}/publish-release`,
+    { release_kind: "initial_delivery", notes: `Publish ${args.tag}` },
+    "POST",
+    200,
+  );
+  const v1PdfSha = (pubRes.body.release.published_variants_manifest as Array<{ locale: string; artifact_kind: string; sha256: string }>).find(
+    (m) => m.locale === "en-US" && m.artifact_kind === "pdf",
+  )!.sha256;
+
+  if (args.custodyState === "outbound") {
+    await pool.query(`UPDATE warehouse_items SET custody_state = 'outbound', location_id = NULL WHERE id = $1`, [itemId]);
+  }
+
+  return {
+    orderId,
+    lineId,
+    itemId,
+    taskId,
+    resultId,
+    reportId,
+    reportCode,
+    v1ReleaseId: String(pubRes.body.release.id),
+    v1ReleaseCode: String(pubRes.body.release.release_code),
+    v1PdfSha,
+  };
+}
+
+before(async () => {
+  await new Promise<void>((resolve) => s3Server.listen(0, "127.0.0.1", resolve));
+  const addr = s3Server.address();
+  assert(addr && typeof addr === "object");
+  const s3Endpoint = `http://127.0.0.1:${addr.port}`;
+  registerTestAllowedStorageEndpointOrigin(s3Endpoint);
+
+  const actual = await pool.query<{ name: string }>(`SELECT current_database() AS name`);
+  assert.equal(actual.rows[0].name, databaseName);
+  await resetTestPublicSchema(pool);
+  for (const args of [
+    ["--env-file-if-exists=.env", "scripts/migrate.mjs"],
+    ["--env-file-if-exists=.env", "--import", "tsx", "scripts/demo.ts"],
+  ]) {
+    execFileSync(process.execPath, args, { env: process.env, stdio: "pipe" });
+  }
+  await pool.query(`DELETE FROM verification_challenges WHERE target_email::text = ANY($1::text[])`, [
+    ["admin", "receiving", "inspector"].map((n) => `${n}@qcw.test`),
+  ]);
+
+  registerRuntimeObjectStorageProvider(
+    new S3CompatibleStorageProvider({
+      providerKey: "w60-test-s3",
+      providerType: "cloudflare_r2",
+      endpoint: s3Endpoint,
+      region: REGION,
+      bucket: BUCKET,
+      accessKeyId: ACCESS_KEY,
+      secretAccessKey: SECRET_KEY,
+      addressingStyle: "path",
+      allowInsecureLoopbackForTest: true,
+    }),
+  );
+
+  tplRef = (
+    await pool.query<{ offer_id: string; category_id: string; template_version_id: string }>(
+      `SELECT ot.offer_id, ot.category_id, ot.template_version_id
+       FROM offer_templates ot
+       JOIN service_types st ON st.id = ot.service_type_id
+       JOIN template_versions tv ON tv.id = ot.template_version_id
+       WHERE st.code = 'inspection' AND tv.state = 'PUBLISHED' AND tv.template_key = 'apparel-inspection'
+       LIMIT 1`,
+    )
+  ).rows[0]!;
+
+  wh1Id = randomUUID();
+  wh2Id = randomUUID();
+  loc1Id = randomUUID();
+  await pool.query(
+    `INSERT INTO warehouses (id, warehouse_code, name_zh, name_en, status, accept_new_orders, accept_inbound_transit, allow_fulfillment, allow_dispatch)
+     VALUES ($1, $2, '深圳60主仓', 'Shenzhen W60 Primary Hub', 'active', true, true, true, true),
+            ($3, $4, '杭州60副仓', 'Hangzhou W60 Secondary Hub', 'active', true, true, true, true)`,
+    [wh1Id, `WH60A-${wh1Id.slice(0, 4)}`, wh2Id, `WH60B-${wh2Id.slice(0, 4)}`],
+  );
+  await pool.query(
+    `INSERT INTO storage_locations (id, code, zone, capacity, active, warehouse_id)
+     VALUES ($1, $2, 'post_inspection', 500, true, $3)`,
+    [loc1Id, `LOC60-${loc1Id.slice(0, 4)}`, wh1Id],
+  );
+
+  superAdmin = await createStaff(["super_admin"], "sa-221", [wh1Id, wh2Id], true);
+  tplAdmin = await createStaff(["template_admin"], "tpla-221", [wh1Id], true);
+  reviewerA = await createStaff(["reviewer"], "revA-221", [wh1Id], true);
+  reviewerBNoMfa = await createStaff(["reviewer"], "revB-221", [wh1Id], false);
+  reviewerWh2Only = await createStaff(["reviewer"], "revWh2-221", [wh2Id], true);
+  inspectorA = await createStaff(["inspector"], "inspA-221", [wh1Id], true);
+  custA = await createCustomer("custA-221");
+  custB = await createCustomer("custB-221");
+
+  const seeded = await tplAdmin.client.fetch("/staff/admin/report-templates/seed", {}, "POST", 201);
+  for (const t of seeded.body.templates as Array<{ version_id: string }>) {
+    await tplAdmin.client.fetch(`/staff/admin/report-templates/versions/${t.version_id}/submit`, {}, "POST", 200);
+    await reviewerA.client.fetch(`/staff/admin/report-templates/versions/${t.version_id}/publish`, {}, "POST", 200);
+  }
+});
+
+after(async () => {
+  await pool.end();
+  await new Promise<void>((resolve) => s3Server.close(() => resolve()));
+});
+
+test("T60-1: Open platform-error correction case, SoD/MFA revocation, share & download blocking, $0 rework, and external recall disclaimer", async () => {
+  const ordA = await createAndPublishOrderReport({ orgId: custA.orgId, userId: custA.userId, custodyState: "stored", tag: "T1A" });
+  const unrelatedOrd = await createAndPublishOrderReport({ orgId: custA.orgId, userId: custA.userId, custodyState: "stored", tag: "UNREL" });
+
+  // Create active share link for Recipient X before correction
+  const shareRes = await custA.client.fetch(
+    `/me/business-reports/${ordA.reportId}/shares`,
+    { allowed_locales: ["en-US"], allow_pdf_download: true, recipient_label: "Buyer QA Team", ttl_hours: 168 },
+    "POST",
+    201,
+  );
+  const shareToken = String(shareRes.body.token);
+
+  // Verify initial storage clock exists and is free_active
+  const clockBefore = (
+    await pool.query<{ id: string; status: string; free_until_at: string }>(
+      `SELECT id, status, free_until_at::text FROM storage_custody_clocks WHERE warehouse_item_id = $1 LIMIT 1`,
+      [ordA.itemId],
+    )
+  ).rows[0];
+  assert(clockBefore, "Expected publish-release to start post_report_free storage clock");
+  assert.equal(clockBefore.status, "free_active");
+
+  // Open correction case (platform_error -> $0 rework + clock pause + share revoked + under_revision override + order_blocks freeze on ordA ONLY)
+  const opened = await inspectorA.client.fetch(
+    "/staff/reports/corrections",
+    {
+      business_report_id: ordA.reportId,
+      correction_kind: "major_factual_error",
+      severity: "critical",
+      responsibility: "platform_error",
+      reason: "Measured chest width unit misread during report compilation",
+      scope_summary: "Impacts chest_width row only; sample physically held in warehouse",
+    },
+    "POST",
+    201,
+  );
+  const cCase = opened.body.case;
+  const caseId = String(cCase.id);
+  assert.equal(cCase.physical_custody_at_open, "in_warehouse");
+  assert.equal(cCase.status, "open");
+  assert(cCase.rework_obligation_id, "Platform error correction must create $0 rework obligation");
+  assert.deepEqual(cCase.frozen_item_ids, [ordA.itemId]);
+  assert(cCase.paused_clock_ids.includes(clockBefore.id), "Expected active storage clock to be paused");
+
+  // Verify $0 rework obligation row
+  const oblRow = (
+    await pool.query<{ amount_cents: number; rework_zero_fee: boolean; state: string }>(
+      `SELECT amount_cents, rework_zero_fee, state FROM receivable_obligations WHERE id = $1`,
+      [cCase.rework_obligation_id],
+    )
+  ).rows[0]!;
+  assert.equal(oblRow.amount_cents, 0);
+  assert.equal(oblRow.rework_zero_fee, true);
+  assert.equal(oblRow.state, "paid");
+
+  // Verify order_blocks only on ordA, NEVER on unrelatedOrd
+  const blocksA = (await pool.query(`SELECT reason FROM order_blocks WHERE order_id = $1 AND resolved_at IS NULL`, [ordA.orderId])).rows;
+  const blocksUnrel = (await pool.query(`SELECT reason FROM order_blocks WHERE order_id = $1 AND resolved_at IS NULL`, [unrelatedOrd.orderId])).rows;
+  assert.equal(blocksA.length, 1);
+  assert.equal(blocksA[0].reason, "report_correction_freeze");
+  assert.equal(blocksUnrel.length, 0);
+
+  // Verify storage clock paused
+  const clockPaused = (
+    await pool.query<{ status: string }>(`SELECT status FROM storage_custody_clocks WHERE id = $1`, [clockBefore.id])
+  ).rows[0]!;
+  assert.equal(clockPaused.status, "paused_platform");
+
+  // Minting a new share while under_revision must be blocked with 409 REPORT_RELEASE_UNDER_REVISION
+  const underRevShareBlocked = await custA.client.fetch(
+    `/me/business-reports/${ordA.reportId}/shares`,
+    { allowed_locales: ["en-US"], recipient_label: "Sneaky share" },
+    "POST",
+    409,
+  );
+  assert.equal(underRevShareBlocked.body.error.code, "REPORT_RELEASE_UNDER_REVISION");
+
+  // SoD check: inspectorA (opener) cannot self-approve revocation
+  const sodFail = await inspectorA.client.fetch(`/staff/reports/corrections/${caseId}/revoke`, { reason: "Self revoke attempt" }, "POST", 403);
+  assert.equal(sodFail.body.error.code, "FORBIDDEN");
+
+  // Give inspectorA qc.qa_approve temporarily or test another opener vs same opener holding reviewer role:
+  // Re-open or test MFA check with reviewerBNoMfa -> 403 / 401 MFA required
+  const noMfaFail = await reviewerBNoMfa.client.fetch(`/staff/reports/corrections/${caseId}/revoke`, { reason: "No MFA" }, "POST", 403);
+  assert(noMfaFail.body.error.code);
+
+  // Add reviewer role to inspectorA just to verify explicit REPORT_CORRECTION_SOD_VIOLATION guard!
+  await pool.query(`INSERT INTO staff_roles (user_id, role) VALUES ($1, 'reviewer') ON CONFLICT DO NOTHING`, [inspectorA.userId]);
+  const selfSodRes = await inspectorA.client.fetch(`/staff/reports/corrections/${caseId}/revoke`, { reason: "Self QA revoke" }, "POST", 403);
+  assert.equal(selfSodRes.body.error.code, "REPORT_CORRECTION_SOD_VIOLATION");
+
+  // Independent reviewerA (with MFA) approves revocation
+  const revoked = await reviewerA.client.fetch(
+    `/staff/reports/corrections/${caseId}/revoke`,
+    { reason: "Independent QA confirmed measurement error; release v1 revoked" },
+    "POST",
+    200,
+  );
+  assert.equal(revoked.body.case.status, "revoked");
+  assert.equal(revoked.body.case.revoked_approved_by, reviewerA.userId);
+  assert(
+    revoked.body.notifications.some((n: { external_recall_disclaimer: string }) =>
+      n.external_recall_disclaimer.includes("cannot be recalled remotely"),
+    ),
+  );
+
+  // Duplicate revoke must fail cleanly with 409 REPORT_ALREADY_REVOKED
+  const dupRevoke = await reviewerA.client.fetch(`/staff/reports/corrections/${caseId}/revoke`, { reason: "Duplicate" }, "POST", 409);
+  assert.equal(dupRevoke.body.error.code, "REPORT_ALREADY_REVOKED");
+
+  // Public QR verify must reflect status = "revoked" + external recall disclaimer
+  const verifyRes = await custA.client.fetch(`/public/reports/verify/${encodeURIComponent(ordA.reportCode)}?channel=public_qr`, undefined, "GET", 200);
+  assert.equal(verifyRes.body.status, "revoked");
+  assert(verifyRes.body.external_recall_disclaimer_en.includes("cannot be recalled remotely"));
+
+  // Share endpoint & customer artifact download must reject revoked release with 409 REPORT_RELEASE_REVOKED
+  const shareReadBlocked = await custA.client.fetch(`/public/business-report-shares/${encodeURIComponent(shareToken)}`, undefined, "GET", 409);
+  assert.equal(shareReadBlocked.body.error.code, "REPORT_RELEASE_REVOKED");
+  const dlBlocked = await custA.client.fetch(`/me/business-reports/${ordA.reportId}/file?locale=en-US&format=pdf&release_id=${ordA.v1ReleaseId}`, undefined, "GET", 409);
+  assert.equal(dlBlocked.body.error.code, "REPORT_RELEASE_REVOKED");
+  const csvBlocked = await custA.client.fetch(`/me/business-reports/${ordA.reportId}/export.csv`, undefined, "GET", 409);
+  assert.equal(csvBlocked.body.error.code, "REPORT_RELEASE_REVOKED");
+  const mintRevokedShareBlocked = await custA.client.fetch(
+    `/me/business-reports/${ordA.reportId}/shares`,
+    { allowed_locales: ["en-US"], recipient_label: "Blocked revoked share" },
+    "POST",
+    409,
+  );
+  assert.equal(mintRevokedShareBlocked.body.error.code, "REPORT_RELEASE_REVOKED");
+
+  // Publish v2 amendment on revoked ordA & complete correction case -> v1 MUST STAY PERMANENTLY REVOKED while v2 becomes valid_current!
+  await pool.query(`UPDATE inspection_results SET typed_value = '55.0'::jsonb, reason = 'Fixed unit typo' WHERE id = $1`, [ordA.resultId]);
+  const ordASubmitV2 = await inspectorA.client.fetch(
+    "/staff/reports/business/one-click-submit",
+    { order_line_id: ordA.lineId, report_kind: "product_inspection", force_refreeze: true, notes: "OrdA v2 fix" },
+    "POST",
+    201,
+  );
+  for (const rj of ordASubmitV2.body.render_jobs as Array<{ job: { id: string } }>) {
+    await executeReportRenderJobIsolated(rj.job.id, { workerId: "worker:w60-orda-v2" });
+  }
+  const ordAFacts = await inspectorA.client.fetch(`/staff/reports/business/${ordA.reportId}`);
+  const ordAV2Variants = (ordAFacts.body.variants as Array<{ id: string; fact_version_id: string }>).filter(
+    (v) => v.fact_version_id === String(ordASubmitV2.body.fact_version.id),
+  );
+  for (const v of ordAV2Variants) {
+    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve", comment: "Approve OrdA v2" }, "POST", 200);
+  }
+  const ordAPubV2 = await reviewerA.client.fetch(
+    `/staff/reports/business/${ordA.reportId}/publish-release`,
+    { release_kind: "amendment", notes: "Publish OrdA v2 after v1 revoke" },
+    "POST",
+    200,
+  );
+  const ordAV2ReleaseId = String(ordAPubV2.body.release.id);
+  const ordAV2PdfSha = (ordAPubV2.body.release.published_variants_manifest as Array<{ locale: string; artifact_kind: string; sha256: string }>).find(
+    (m) => m.locale === "en-US" && m.artifact_kind === "pdf",
+  )!.sha256;
+  await reviewerA.client.fetch(
+    `/staff/reports/corrections/${caseId}/complete-revision`,
+    { new_release_id: ordAV2ReleaseId, resolution_note: "Replaced revoked v1 with v2" },
+    "POST",
+    200,
+  );
+  // v1 PDF hash MUST still verify as revoked (never flipped back to valid_superseded), and v1 download still 409!
+  const verifyRevokedAfterV2 = await custA.client.fetch(
+    `/public/reports/verify/${encodeURIComponent(ordA.reportCode)}?pdf_sha256=${ordA.v1PdfSha}`,
+  );
+  assert.equal(verifyRevokedAfterV2.body.status, "revoked");
+  await custA.client.fetch(`/me/business-reports/${ordA.reportId}/file?locale=en-US&format=pdf&release_id=${ordA.v1ReleaseId}`, undefined, "GET", 409);
+  const verifyCurrentV2 = await custA.client.fetch(
+    `/public/reports/verify/${encodeURIComponent(ordA.reportCode)}?pdf_sha256=${ordAV2PdfSha}`,
+  );
+  assert.equal(verifyCurrentV2.body.status, "valid_current");
+
+  // Outbox events recorded for report.correction_opened & report.revoked
+  const outboxTypes = (
+    await pool.query<{ type: string }>(`SELECT type FROM outbox_events WHERE payload->>'case_id' = $1 ORDER BY id ASC`, [caseId])
+  ).rows.map((r) => r.type);
+  assert.deepEqual(outboxTypes, ["report.correction_opened", "report.revoked"]);
+});
+
+test("T60-2: Benchmark automatic freeze on correction, referencing order impact, callout block, and MFA restore/retire decisions", async () => {
+  const benchOrd = await createAndPublishOrderReport({ orgId: custA.orgId, userId: custA.userId, custodyState: "stored", tag: "BNCH" });
+  const refOrd = await createAndPublishOrderReport({ orgId: custA.orgId, userId: custA.userId, custodyState: "stored", tag: "REFO" });
+
+  // Seed an active golden_sample_benchmark linked to benchOrd and referenced by refOrd via golden_sample_callout_events
+  const benchId = randomUUID();
+  await pool.query(
+    `INSERT INTO golden_sample_benchmarks (
+       id, benchmark_code, org_id, item_id, order_id, task_id, warehouse_id, vault_location_id,
+       category_slug, version, state, seal_code, archived_measurement_spec_hash, measurement_snapshot,
+       proposed_by, qa_approved_by, qa_approved_at, sealed_by, sealed_at,
+       custody_contract_id, custody_receivable_settled
+     ) VALUES (
+       $1, $2, $3, $4, $5, $6, $7, $8,
+       'apparel-knit', 1, 'active', $9, $10, '{}'::jsonb,
+       $11, $12, now(), $11, now(),
+       'GCON-W60-1', true
+     )`,
+    [
+      benchId,
+      `GSB-W60-${benchId.slice(0, 5)}`,
+      custA.orgId,
+      benchOrd.itemId,
+      benchOrd.orderId,
+      benchOrd.taskId,
+      wh1Id,
+      loc1Id,
+      `SEAL60-${benchId.slice(0, 6)}`,
+      sha256("w60-spec"),
+      inspectorA.userId,
+      reviewerA.userId,
+    ],
+  );
+  await pool.query(
+    `INSERT INTO golden_sample_callout_events (
+       benchmark_id, org_id, warehouse_id, task_id, event_type, note, actor_id
+     ) VALUES ($1, $2, $3, $4, 'callout_checked_out', 'Referenced for W60 batch', $5)`,
+    [benchId, custA.orgId, wh1Id, refOrd.taskId, inspectorA.userId],
+  );
+
+  // Open correction on benchOrd -> automatically freezes benchId and captures refOrd + refOrd report!
+  const opened = await reviewerA.client.fetch(
+    "/staff/reports/corrections",
+    {
+      business_report_id: benchOrd.reportId,
+      correction_kind: "wrong_identity_binding",
+      severity: "major",
+      responsibility: "external_change",
+      reason: "Supplier changed fabric lot after sealing golden sample",
+    },
+    "POST",
+    201,
+  );
+  const caseId = String(opened.body.case.id);
+  assert.deepEqual(opened.body.case.frozen_benchmark_ids, [benchId]);
+  assert.equal(opened.body.benchmark_impacts.length, 1);
+  const impact = opened.body.benchmark_impacts[0];
+  assert.equal(impact.action_taken, "frozen");
+  assert(impact.referencing_order_ids.includes(refOrd.orderId), "Expected referencing_order_ids to include refOrd.orderId");
+  assert(impact.referencing_report_ids.includes(refOrd.reportId), "Expected referencing_report_ids to include refOrd.reportId");
+
+  // Trying to call out the frozen benchmark fails with 409 BENCHMARK_FROZEN_BY_CORRECTION
+  const calloutBlocked = await inspectorA.client.fetch(
+    `/staff/golden-samples/${benchId}/callout`,
+    { task_id: refOrd.taskId, note: "Callout should be blocked while frozen by correction" },
+    "POST",
+    409,
+  );
+  assert.equal(calloutBlocked.body.error.code, "BENCHMARK_FROZEN_BY_CORRECTION");
+
+  // MFA-protected restore returns benchmark to active state
+  const restored = await reviewerA.client.fetch(
+    `/staff/reports/corrections/${caseId}/benchmarks/${impact.id}/resolve`,
+    { decision: "restore", resolution_note: "Verified original physical benchmark measurements intact" },
+    "POST",
+    200,
+  );
+  assert.equal(restored.body.benchmark_impacts[0].action_taken, "restored");
+  assert.equal(restored.body.benchmark_impacts[0].current_benchmark_state, "active");
+
+  // Multi-case overlapping freeze on an active benchmark must preserve original 'active' state when both restore!
+  const overlapCase1 = await reviewerA.client.fetch(
+    "/staff/reports/corrections",
+    {
+      business_report_id: benchOrd.reportId,
+      correction_kind: "major_factual_error",
+      severity: "major",
+      responsibility: "platform_error",
+      reason: "Overlap freeze case 1 on active benchmark",
+    },
+    "POST",
+    201,
+  );
+  const overlapCase2 = await inspectorA.client.fetch(
+    "/staff/reports/corrections",
+    {
+      business_report_id: benchOrd.reportId,
+      correction_kind: "editorial_errata",
+      severity: "minor",
+      responsibility: "external_change",
+      reason: "Overlap freeze case 2 on same already-frozen benchmark",
+    },
+    "POST",
+    201,
+  );
+  const impOverlap1 = overlapCase1.body.benchmark_impacts[0];
+  const impOverlap2 = overlapCase2.body.benchmark_impacts[0];
+  assert.equal(impOverlap1.previous_benchmark_state, "active");
+  assert.equal(impOverlap2.previous_benchmark_state, "active");
+  // Restoring case 1 keeps benchmark frozen while case 2 is still open; restoring case 2 returns it to 'active' (NOT 'sealed')!
+  const resOverlap1 = await reviewerA.client.fetch(
+    `/staff/reports/corrections/${overlapCase1.body.case.id}/benchmarks/${impOverlap1.id}/resolve`,
+    { decision: "restore", resolution_note: "Case 1 cleared" },
+    "POST",
+    200,
+  );
+  assert.equal(resOverlap1.body.benchmark_impacts[0].current_benchmark_state, "frozen");
+  const resOverlap2 = await reviewerA.client.fetch(
+    `/staff/reports/corrections/${overlapCase2.body.case.id}/benchmarks/${impOverlap2.id}/resolve`,
+    { decision: "restore", resolution_note: "Case 2 cleared; restore active" },
+    "POST",
+    200,
+  );
+  assert.equal(resOverlap2.body.benchmark_impacts[0].current_benchmark_state, "active");
+
+  // Second correction case retiring the benchmark permanently
+  const opened2 = await reviewerA.client.fetch(
+    "/staff/reports/corrections",
+    {
+      business_report_id: benchOrd.reportId,
+      correction_kind: "reinspection_required",
+      severity: "critical",
+      responsibility: "customer_requested",
+      reason: "Customer retired SKU golden reference permanently",
+    },
+    "POST",
+    201,
+  );
+  const impact2 = opened2.body.benchmark_impacts[0];
+  const retired = await reviewerA.client.fetch(
+    `/staff/reports/corrections/${opened2.body.case.id}/benchmarks/${impact2.id}/resolve`,
+    { decision: "retire", resolution_note: "Benchmark permanently retired per QA & customer alignment" },
+    "POST",
+    200,
+  );
+  assert.equal(retired.body.benchmark_impacts[0].action_taken, "retired");
+  assert.equal(retired.body.benchmark_impacts[0].current_benchmark_state, "retired");
+});
+
+test("T60-3: Complete correction with amendment release, unblock order, resume storage clock without 15-day reset, and QR valid_superseded", async () => {
+  const revOrd = await createAndPublishOrderReport({ orgId: custA.orgId, userId: custA.userId, custodyState: "stored", tag: "REV" });
+  const initialClock = (
+    await pool.query<{ id: string; free_until_at: string }>(
+      `SELECT id, free_until_at::text FROM storage_custody_clocks WHERE warehouse_item_id = $1 LIMIT 1`,
+      [revOrd.itemId],
+    )
+  ).rows[0]!;
+  const initialFreeMs = new Date(initialClock.free_until_at).getTime();
+
+  const opened = await inspectorA.client.fetch(
+    "/staff/reports/corrections",
+    {
+      business_report_id: revOrd.reportId,
+      correction_kind: "major_factual_error",
+      severity: "major",
+      responsibility: "platform_error",
+      reason: "Correcting chest_width measurement from 54.2 to 54.8 cm",
+    },
+    "POST",
+    201,
+  );
+  const caseId = String(opened.body.case.id);
+
+  // Backdate paused_started_at by 120 seconds so elapsed pause is deterministic (>0s and <<15 days)
+  await pool.query(`UPDATE storage_custody_clocks SET paused_started_at = now() - interval '120 seconds' WHERE id = $1`, [initialClock.id]);
+
+  // Physical re-inspection succeeds while item is in warehouse
+  const reinspRes = await inspectorA.client.fetch(`/staff/reports/corrections/${caseId}/reinspection/start`, { note: "Rechecking item in bay A" }, "POST", 200);
+  assert.equal(reinspRes.body.case.status, "reinspection_in_progress");
+
+  // Mutate inspection_result -> refreeze v2 -> render -> QA approve -> publish amendment release
+  await pool.query(
+    `UPDATE inspection_results SET typed_value = '54.8'::jsonb, reason = 'Re-measured chest width' WHERE id = $1`,
+    [revOrd.resultId],
+  );
+  const submitV2 = await inspectorA.client.fetch(
+    "/staff/reports/business/one-click-submit",
+    { order_line_id: revOrd.lineId, report_kind: "product_inspection", force_refreeze: true, notes: "Corrected v2 facts" },
+    "POST",
+    201,
+  );
+  for (const rj of submitV2.body.render_jobs as Array<{ job: { id: string } }>) {
+    await executeReportRenderJobIsolated(rj.job.id, { workerId: "worker:w60-rev2" });
+  }
+  const v2Facts = await inspectorA.client.fetch(`/staff/reports/business/${revOrd.reportId}`);
+  const v2FactVersionId = String(submitV2.body.fact_version.id);
+  const v2Variants = (v2Facts.body.variants as Array<{ id: string; fact_version_id: string; qa_status: string }>).filter(
+    (v) => v.fact_version_id === v2FactVersionId,
+  );
+  assert(v2Variants.length > 0);
+  for (const v of v2Variants) {
+    if (v.qa_status !== "approved") {
+      await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve", comment: "QA approved v2" }, "POST", 200);
+    }
+  }
+  const pubV2 = await reviewerA.client.fetch(
+    `/staff/reports/business/${revOrd.reportId}/publish-release`,
+    { release_kind: "amendment", notes: "Publish amended v2 release" },
+    "POST",
+    200,
+  );
+  const v2ReleaseId = String(pubV2.body.release.id);
+  const v2ReleaseCode = String(pubV2.body.release.release_code);
+  const v2PdfSha = (pubV2.body.release.published_variants_manifest as Array<{ locale: string; artifact_kind: string; sha256: string }>).find(
+    (m) => m.locale === "en-US" && m.artifact_kind === "pdf",
+  )!.sha256;
+
+  // Passing an older/same v1 release when resolving a correction case on v2/v1 must be rejected cleanly
+  await reviewerA.client.fetch(
+    `/staff/reports/corrections/${caseId}/complete-revision`,
+    { new_release_id: revOrd.v1ReleaseId, resolution_note: "Invalid non-newer target" },
+    "POST",
+    409,
+  );
+
+  // Complete correction case with new amendment release
+  const completed = await reviewerA.client.fetch(
+    `/staff/reports/corrections/${caseId}/complete-revision`,
+    { new_release_id: v2ReleaseId, resolution_note: "Replaced v1 with amended v2 after physical re-check" },
+    "POST",
+    200,
+  );
+  assert.equal(completed.body.case.status, "superseded");
+  assert.equal(completed.body.case.new_release_id, v2ReleaseId);
+
+  // Order block resolved and storage clock resumed WITHOUT resetting 15-day window (shift ~ 120s, never +15d)
+  const openBlocks = (await pool.query(`SELECT id FROM order_blocks WHERE order_id = $1 AND resolved_at IS NULL`, [revOrd.orderId])).rows;
+  assert.equal(openBlocks.length, 0);
+  const resumedClock = (
+    await pool.query<{ status: string; free_until_at: string; accumulated_platform_paused_seconds: string }>(
+      `SELECT status, free_until_at::text, accumulated_platform_paused_seconds FROM storage_custody_clocks WHERE id = $1`,
+      [initialClock.id],
+    )
+  ).rows[0]!;
+  assert.equal(resumedClock.status, "free_active");
+  const deltaSecs = (new Date(resumedClock.free_until_at).getTime() - initialFreeMs) / 1000;
+  assert(deltaSecs >= 115 && deltaSecs <= 180, `Expected clock shift ~120s without 15d reset, got ${deltaSecs}s`);
+
+  // QR verify old PDF -> valid_superseded pointing to v2ReleaseCode; new PDF -> valid_current!
+  const verifyOld = await custA.client.fetch(`/public/reports/verify/${encodeURIComponent(revOrd.reportCode)}?pdf_sha256=${revOrd.v1PdfSha}`);
+  assert.equal(verifyOld.body.status, "valid_superseded");
+  assert.equal(verifyOld.body.superseded_by_release_code, v2ReleaseCode);
+
+  const verifyNew = await custA.client.fetch(`/public/reports/verify/${encodeURIComponent(revOrd.reportCode)}?pdf_sha256=${v2PdfSha}`);
+  assert.equal(verifyNew.body.status, "valid_current");
+});
+
+test("T60-4: Outbound physical custody blocks reinspection (REINSPECTION_BLOCKED_OUTBOUND) and supports closed_with_limitations", async () => {
+  const outOrd = await createAndPublishOrderReport({ orgId: custA.orgId, userId: custA.userId, custodyState: "outbound", tag: "OUTB" });
+
+  const opened = await inspectorA.client.fetch(
+    "/staff/reports/corrections",
+    {
+      business_report_id: outOrd.reportId,
+      correction_kind: "editorial_errata",
+      severity: "minor",
+      responsibility: "external_change",
+      reason: "Care label note typo discovered after outbound handover",
+    },
+    "POST",
+    201,
+  );
+  const caseId = String(opened.body.case.id);
+  assert.equal(opened.body.case.physical_custody_at_open, "fully_outbound");
+  assert.deepEqual(opened.body.case.frozen_item_ids, []);
+
+  // No warehouse block placed when items are already outbound
+  const openBlocks = (await pool.query(`SELECT id FROM order_blocks WHERE order_id = $1 AND resolved_at IS NULL`, [outOrd.orderId])).rows;
+  assert.equal(openBlocks.length, 0);
+
+  // Attempting to initiate physical reinspection fails with 409 REINSPECTION_BLOCKED_OUTBOUND
+  const reinspBlocked = await inspectorA.client.fetch(`/staff/reports/corrections/${caseId}/reinspection/start`, {}, "POST", 409);
+  assert.equal(reinspBlocked.body.error.code, "REINSPECTION_BLOCKED_OUTBOUND");
+
+  // Close with documented limitation
+  const closed = await reviewerA.client.fetch(
+    `/staff/reports/corrections/${caseId}/close-limitation`,
+    {
+      limitation_reason: "Samples already handed over to carrier and out of warehouse custody; physical re-check impossible.",
+      resolution_note: "Documented limitation and issued advisory notice to customer.",
+    },
+    "POST",
+    200,
+  );
+  assert.equal(closed.body.case.status, "closed_with_limitations");
+  assert(
+    closed.body.notifications.some(
+      (n: { outbox_event_id: string | null }) => typeof n.outbox_event_id === "string" && n.outbox_event_id.length > 0,
+    ),
+    "Expected closed_with_limitations to enqueue outbox notification event",
+  );
+
+  // Customer redacted endpoint returns documented limitation without internal staff UUIDs
+  const custView = await custA.client.fetch(`/me/business-reports/${outOrd.reportId}/corrections`);
+  assert.equal(custView.body.items.length, 1);
+  assert.equal(custView.body.items[0].status, "closed_with_limitations");
+  assert(custView.body.items[0].reinspection_blocked_reason.includes("out of warehouse custody"));
+  assert.equal(custView.body.items[0].opened_by, undefined);
+  assert.equal(custView.body.items[0].revoked_approved_by, undefined);
+});
+
+test("T60-5: DB 55000 immutability triggers, tenant/RBAC/warehouse isolation, staffTabs parity, and bilingual i18n error codes", async () => {
+  const errCodes = [
+    "REPORT_CORRECTION_SOD_VIOLATION",
+    "REPORT_ALREADY_REVOKED",
+    "REPORT_RELEASE_REVOKED",
+    "REPORT_RELEASE_UNDER_REVISION",
+    "REINSPECTION_BLOCKED_OUTBOUND",
+    "BENCHMARK_FROZEN_BY_CORRECTION",
+  ];
+  for (const code of errCodes) {
+    assert.notEqual(localizeErrorCode("en-US", code), code, `Missing en-US i18n entry for ${code}`);
+    assert.notEqual(localizeErrorCode("zh-CN", code), code, `Missing zh-CN i18n entry for ${code}`);
+  }
+  assert(staffTabs("warehouse", ["reviewer"]).some(([p]) => p === "/wh/review"), "staffTabs must remain intact with /wh/review tab");
+
+  const sampleOrd = await createAndPublishOrderReport({ orgId: custA.orgId, userId: custA.userId, custodyState: "outbound", tag: "ISO" });
+  const opened = await reviewerA.client.fetch(
+    "/staff/reports/corrections",
+    {
+      business_report_id: sampleOrd.reportId,
+      correction_kind: "editorial_errata",
+      severity: "minor",
+      responsibility: "platform_error",
+      reason: "Test immutability triggers & cross-org isolation",
+    },
+    "POST",
+    201,
+  );
+  const caseId = String(opened.body.case.id);
+  const ovId = String(opened.body.overrides[0].id);
+  const notifId = String(opened.body.notifications[0].id);
+
+  // Tenant isolation & warehouse scope checks
+  await custB.client.fetch(`/me/business-reports/${sampleOrd.reportId}/corrections`, undefined, "GET", 403);
+  await custA.client.fetch("/staff/reports/corrections", undefined, "GET", 403);
+  await reviewerWh2Only.client.fetch(`/staff/reports/corrections/${caseId}`, undefined, "GET", 403);
+
+  // DB 55000 immutability checks on 068 tables
+  await assert.rejects(pool.query(`DELETE FROM report_correction_cases WHERE id = $1`, [caseId]), (e: { code?: string }) => e.code === "55000");
+  await assert.rejects(
+    pool.query(`UPDATE report_correction_cases SET case_code = 'RCOR-TAMPER' WHERE id = $1`, [caseId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    pool.query(`UPDATE report_release_status_overrides SET status = 'revoked' WHERE id = $1`, [ovId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    pool.query(`DELETE FROM report_release_status_overrides WHERE id = $1`, [ovId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    pool.query(`UPDATE report_correction_notifications SET recipient_label = 'tampered' WHERE id = $1`, [notifId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    pool.query(`DELETE FROM report_correction_notifications WHERE id = $1`, [notifId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+
+  // report_correction_benchmark_impacts 55000 immutability + terminal report_correction_cases immutability
+  const benchImpOrd = await createAndPublishOrderReport({ orgId: custA.orgId, userId: custA.userId, custodyState: "stored", tag: "BIMP" });
+  const bId = randomUUID();
+  await pool.query(
+    `INSERT INTO golden_sample_benchmarks (
+       id, benchmark_code, org_id, item_id, order_id, task_id, warehouse_id, vault_location_id,
+       category_slug, version, state, seal_code, archived_measurement_spec_hash, measurement_snapshot,
+       proposed_by, qa_approved_by, qa_approved_at, sealed_by, sealed_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'apparel-knit',1,'sealed',$9,$10,'{}'::jsonb,$11,$12,now(),$11,now())`,
+    [bId, `GSB-B60-${bId.slice(0, 5)}`, custA.orgId, benchImpOrd.itemId, benchImpOrd.orderId, benchImpOrd.taskId, wh1Id, loc1Id, `SB60-${bId.slice(0, 6)}`, sha256("b60"), inspectorA.userId, reviewerA.userId],
+  );
+  const bCaseRes = await reviewerA.client.fetch(
+    "/staff/reports/corrections",
+    { business_report_id: benchImpOrd.reportId, correction_kind: "editorial_errata", severity: "minor", responsibility: "external_change", reason: "Trigger test on impacts" },
+    "POST",
+    201,
+  );
+  const bImpactId = String(bCaseRes.body.benchmark_impacts[0].id);
+  await assert.rejects(
+    pool.query(`DELETE FROM report_correction_benchmark_impacts WHERE id = $1`, [bImpactId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await reviewerA.client.fetch(
+    `/staff/reports/corrections/${bCaseRes.body.case.id}/benchmarks/${bImpactId}/resolve`,
+    { decision: "retire", resolution_note: "Retire for immutable guard test" },
+    "POST",
+    200,
+  );
+  await assert.rejects(
+    pool.query(`UPDATE report_correction_benchmark_impacts SET action_taken = 'restored' WHERE id = $1`, [bImpactId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  // Close caseId (outbound) as closed_with_limitations and verify ANY column update on terminal case row is rejected (55000)
+  await reviewerA.client.fetch(
+    `/staff/reports/corrections/${caseId}/close-limitation`,
+    { limitation_reason: "Terminal row immutability test", resolution_note: "Terminal row lock verification" },
+    "POST",
+    200,
+  );
+  await assert.rejects(
+    pool.query(`UPDATE report_correction_cases SET resolution_note = 'tampered note' WHERE id = $1`, [caseId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+});

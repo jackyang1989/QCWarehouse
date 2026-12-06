@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { DB } from "../db";
 import type { StaffScopeContext } from "./authz-contract";
-import { audit, guard, one, role, uuid, type Actor } from "./common";
+import { audit, guard, one, Problem, role, uuid, type Actor } from "./common";
 import { approveCandidateBenchmark, assertBenchmarkCallableForMatching, sealApprovedBenchmark, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { assertAllowedWording, roundMetric } from "./inspection";
 import { resolveTaskWarehouseId } from "./inspection-workbench";
@@ -974,6 +974,14 @@ export async function calloutGoldenBenchmarkForTask(
     [input.task_id],
   );
   guard(taskRow.state !== "VOID", "INVALID_TASK_STATE", "Cannot call out a benchmark to a VOID inspection task.", 422);
+
+  if (row.state === "frozen" && String(row.frozen_reason ?? "").startsWith("report_correction:")) {
+    throw new Problem(
+      "BENCHMARK_FROZEN_BY_CORRECTION",
+      "Golden sample benchmark is frozen pending post-publish report correction review.",
+      409,
+    );
+  }
 
   // Uses canonical contract gate (blocks candidate/qa_approved/sealed/unpaid/frozen/expired/cross-org/cross-category)
   assertBenchmarkCallableForMatching(toContract(row), taskRow.org_id, taskRow.category_slug);

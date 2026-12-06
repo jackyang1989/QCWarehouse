@@ -11,6 +11,8 @@ export function ReportDesk({actor}:{actor?:Row}={}) {
   const query=useSearchParams().get("order")?.trim().toUpperCase()??"";
   const [stateFilter,setStateFilter]=useState<"all"|"submitted"|"qa_approved"|"published"|"draft">("all");
   const {data,error,reload}=useLoad("/staff/reports"+(query?"?"+new URLSearchParams({order:query}):""));
+  const corrections=useLoad("/staff/reports/corrections");
+  const correctionRows:Row[]=corrections.data?.items??[];
   const allRows:Row[]=data?.rows??[];
   const filteredRows=allRows.filter((v:Row)=>stateFilter==="all"?true:v.state===stateFilter);
   const canReviewRole=Boolean(actor?.roles?.some((r:string)=>r==="reviewer"||r==="super_admin"));
@@ -19,10 +21,26 @@ export function ReportDesk({actor}:{actor?:Row}={}) {
       <div><h1>报告复核与修订工作台</h1>
         <p className="muted">按复核状态分组核对实测数据、中英文译文及图片证据；严禁检验员自审，发布版本不可被后续草稿覆盖。</p></div>
       <div className="head-actions">
-        <button type="button" className="button sm" onClick={reload}>刷新报告队列</button>
+        <button type="button" className="button sm" onClick={()=>{reload();corrections.reload();}}>刷新报告队列</button>
       </div>
     </div>
     {actor&&!canReviewRole&&<div className="notice" style={{marginBottom:12}}><strong>只读监督视图：</strong>当前账号角色仅可查阅报告版本与复核进度；批准或退回重检仅限独立复核员（reviewer）。</div>}
+    {correctionRows.length>0&&(
+      <Panel title="发布后纠偏、撤销与标杆冻结工单">
+        <Table
+          headers={["纠偏工单","报告编号","纠偏类型 / 责任","在库状态","状态","关联冻结"]}
+          rows={correctionRows.map((c:Row)=>[
+            <span key="code" className="code">{c.case_code}</span>,
+            <span key="rc" className="code">{c.report_code??c.business_report_id}</span>,
+            `${c.correction_kind} · ${c.responsibility}`,
+            c.physical_custody_at_open,
+            <Tag key="st" tone={c.status==="revoked"?"red":c.status==="superseded"?"green":c.status==="closed_with_limitations"?"gray":"yellow"}>{c.status}</Tag>,
+            `样品:${Array.isArray(c.frozen_item_ids)?c.frozen_item_ids.length:0} · 标杆:${Array.isArray(c.frozen_benchmark_ids)?c.frozen_benchmark_ids.length:0}`,
+          ])}
+          empty="暂无报告纠偏工单。"
+        />
+      </Panel>
+    )}
     <Panel title="报告版本队列">
       <div className="actions" style={{marginBottom:10,flexWrap:"wrap"}}>
         {([

@@ -533,10 +533,14 @@ export async function oneClickGenerateBusinessReportForQa(
   guard(line, "NOT_FOUND", `Order line '${input.order_line_id}' not found.`, 404);
   await assertWarehouseAccess(db, actor, line.order_warehouse_id);
 
-  // Completeness gates (§48.1): no open order_blocks and no open workbench exceptions on active tasks
+  // Completeness gates (§48.1): no open order_blocks (other than post-publish correction freeze being resolved by an amendment) and no open workbench exceptions on active tasks
   const unresolvedBlocks = (
     await db.query<{ id: string; reason: string; object_key: string }>(
-      `SELECT id, reason, object_key FROM order_blocks WHERE order_id = $1 AND resolved_at IS NULL`,
+      `SELECT id, reason, object_key
+       FROM order_blocks
+       WHERE order_id = $1
+         AND resolved_at IS NULL
+         AND reason <> 'report_correction_freeze'`,
       [line.order_id],
     )
   ).rows;
@@ -1645,11 +1649,15 @@ export async function publishBusinessReportReleaseIsolated(
       };
     }
 
-    // Order block check
+    // Order block check (allow amendment releases to supersede a post-publish report_correction_freeze)
     const activeBlocks = (
       await db.query<{ id: string; reason: string }>(
-        `SELECT id, reason FROM order_blocks WHERE order_id = $1 AND resolved_at IS NULL`,
-        [order.id],
+        `SELECT id, reason
+         FROM order_blocks
+         WHERE order_id = $1
+           AND resolved_at IS NULL
+           AND (reason <> 'report_correction_freeze' OR $2::text <> 'amendment')`,
+        [order.id, releaseKind],
       )
     ).rows;
     if (activeBlocks.length > 0) {
@@ -1996,8 +2004,13 @@ export async function publishBusinessReportReleaseIsolated(
 
       const activeBlocks = (
         await db.query<{ id: string }>(
-          `SELECT id FROM order_blocks WHERE order_id = $1 AND resolved_at IS NULL FOR UPDATE`,
-          [lockedOrder.id],
+          `SELECT id
+           FROM order_blocks
+           WHERE order_id = $1
+             AND resolved_at IS NULL
+             AND (reason <> 'report_correction_freeze' OR $2::text <> 'amendment')
+           FOR UPDATE`,
+          [lockedOrder.id, prep.releaseKind],
         )
       ).rows;
       guard(
