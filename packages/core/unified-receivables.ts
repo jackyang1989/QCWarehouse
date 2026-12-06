@@ -240,6 +240,7 @@ async function resolveDefaultMerchantBinding(
 export async function createReceivableObligation(db: DB, actor: Actor, rawInput: unknown) {
   await requireStaffPermission(db, actor, "billing.obligations_manage");
   const input = createObligationSchema.parse(rawInput ?? {});
+  await lock(db, `org:${input.org_id}`);
 
   const draftContract: ReceivableObligationContract = {
     id: "new",
@@ -347,6 +348,10 @@ export async function createReceivableObligation(db: DB, actor: Actor, rawInput:
     merchant_instance_id: row.merchant_instance_id,
     rework_zero_fee: row.rework_zero_fee,
   });
+  if (row.state === "open" && (input.dispatch_batch_id || input.warehouse_item_id)) {
+    const { syncOutboundDispatchBatchReleaseFromObligations } = await import("./outbound-packing");
+    await syncOutboundDispatchBatchReleaseFromObligations(db, [row.id]);
+  }
   return row;
 }
 
@@ -610,6 +615,12 @@ export async function grantReceivableFreeAuthorization(
   await requireStaffMfa(db, actor, sessionHash, 15);
   const input = grantFreeAuthSchema.parse(rawInput ?? {});
 
+  const preOrg = (
+    await db.query<{ org_id: string }>(`SELECT org_id FROM receivable_obligations WHERE id = $1`, [obligationId])
+  ).rows[0];
+  guard(preOrg, "NOT_FOUND", `Receivable obligation '${obligationId}' not found.`, 404);
+  await lock(db, `org:${preOrg.org_id}`);
+
   const ob = (
     await db.query<ObligationDbRow>(`SELECT * FROM receivable_obligations WHERE id = $1 FOR UPDATE`, [obligationId])
   ).rows[0];
@@ -674,6 +685,8 @@ export async function grantReceivableFreeAuthorization(
     const { applyGoldenCustodyContractPaymentSettlement } = await import("./golden-custody");
     await applyGoldenCustodyContractPaymentSettlement(db, [ob.id], null, null);
   }
+  const { syncOutboundDispatchBatchReleaseFromObligations } = await import("./outbound-packing");
+  await syncOutboundDispatchBatchReleaseFromObligations(db, [ob.id]);
   for (const sId of openStmtIds) {
     await invalidatePaymentLinksAndRemindersForStatement(db, sId, "superseded", {
       actorId: actor.id,
@@ -752,6 +765,66 @@ export async function verifyOutboundFinancialReleaseForObligations(
     409,
   );
   return assertOutboundFinancialReleaseAuthorized(orderState, rows.map(toObligationContract));
+}
+
+async function resolveObligationCustodyAndOrders(
+  db: DB,
+  obligationIds: string[],
+): Promise<{ anyHandedOver: boolean; orderIds: string[]; dispatchBatchIds: string[] }> {
+  if (!obligationIds.length) {
+    return { anyHandedOver: false, orderIds: [], dispatchBatchIds: [] };
+  }
+  const directRows = (
+    await db.query<{
+      order_id: string | null;
+      dispatch_batch_id: string | null;
+      custody_state: string | null;
+    }>(
+      `SELECT o.order_id, o.dispatch_batch_id, w.custody_state
+       FROM receivable_obligations o
+       LEFT JOIN warehouse_items w ON w.id = o.warehouse_item_id
+       WHERE o.id = ANY($1::uuid[])`,
+      [obligationIds],
+    )
+  ).rows;
+  const orderIdSet = new Set<string>();
+  const batchIdSet = new Set<string>();
+  let anyHandedOver = false;
+  for (const r of directRows) {
+    if (r.order_id) orderIdSet.add(r.order_id);
+    if (r.dispatch_batch_id) batchIdSet.add(r.dispatch_batch_id);
+    if (HANDED_OVER_CUSTODY_STATES.has(r.custody_state ?? "")) anyHandedOver = true;
+  }
+
+  const batchIds = [...batchIdSet];
+  if (batchIds.length > 0) {
+    const batchLinked = (
+      await db.query<{
+        released_at: string | null;
+        custody_state: string | null;
+        order_id: string | null;
+      }>(
+        `SELECT bi.released_at::text, w.custody_state, ol.order_id
+         FROM dispatch_batch_items bi
+         JOIN warehouse_items w ON w.id = bi.item_id
+         LEFT JOIN order_line_item_links l ON l.item_id = bi.item_id AND l.unlinked_at IS NULL
+         LEFT JOIN order_lines ol ON ol.id = l.order_line_id
+         WHERE bi.batch_id = ANY($1::uuid[])`,
+        [batchIds],
+      )
+    ).rows;
+    for (const r of batchLinked) {
+      if (r.released_at || HANDED_OVER_CUSTODY_STATES.has(r.custody_state ?? "")) {
+        anyHandedOver = true;
+      }
+      if (r.order_id) orderIdSet.add(r.order_id);
+    }
+  }
+  return {
+    anyHandedOver,
+    orderIds: [...orderIdSet],
+    dispatchBatchIds: batchIds,
+  };
 }
 
 // ---------- 2. Consolidatable Secondary Billing Statements & Server-Verified Checkout ----------
@@ -979,6 +1052,46 @@ export async function initiateSecondaryStatementCheckout(
     )
   ).rows[0];
   guard(!expiredQuoteOb, "QUOTE_EXPIRED", "An underlying quote in this statement has expired; issue a fresh statement.", 409);
+
+  const nonOpenOb = (
+    await db.query<{ id: string }>(
+      `SELECT o.id
+       FROM receivable_obligations o
+       JOIN billing_statement_items bsi ON bsi.obligation_id = o.id
+       WHERE bsi.statement_id = $1 AND bsi.is_active = true
+         AND (o.state <> 'open' OR o.voided_at IS NOT NULL)
+       LIMIT 1`,
+      [st.id],
+    )
+  ).rows[0];
+  guard(!nonOpenOb, "STATEMENT_NOT_PAYABLE", "Statement contains obligations that are no longer open for payment.", 409);
+
+  const stalePackOb = (
+    await db.query<{ id: string }>(
+      `SELECT o.id
+       FROM receivable_obligations o
+       JOIN billing_statement_items bsi ON bsi.obligation_id = o.id
+       JOIN outbound_pick_pack_jobs j
+         ON j.dispatch_batch_id = o.dispatch_batch_id
+        AND j.status NOT IN ('cancelled', 'superseded')
+       WHERE bsi.statement_id = $1
+         AND bsi.is_active = true
+         AND o.dispatch_batch_id IS NOT NULL
+         AND (
+           o.quote_version_id IS NOT NULL
+           OR o.source_ref_type IN ('dispatch_pack_freight', 'dispatch_pack_material_handling')
+         )
+         AND NOT (o.id = ANY(j.active_receivable_ids))
+       LIMIT 1`,
+      [st.id],
+    )
+  ).rows[0];
+  guard(
+    !stalePackOb,
+    "STALE_PACK_QUOTE_SUPERSEDED",
+    "This statement includes a superseded packing quote after repack or address change; generate a fresh statement.",
+    409,
+  );
 
   if (input.provider === "paypal_manual") {
     const ppProvider = (
@@ -1339,6 +1452,11 @@ export async function settleSecondaryBillingIntent(
       st.id,
     );
   }
+  const { syncOutboundDispatchBatchReleaseFromObligations } = await import("./outbound-packing");
+  await syncOutboundDispatchBatchReleaseFromObligations(
+    db,
+    obs.map((o) => o.id),
+  );
   await db.query(
     `INSERT INTO outbox_events (type, payload)
      VALUES ('billing.statement_paid', $1::jsonb)`,
@@ -1577,9 +1695,11 @@ export async function requestSecondaryBillingRefund(
     )
   ).rows;
 
-  const physicalCustodyAlreadyHandedOver = allocs.some((a) =>
-    HANDED_OVER_CUSTODY_STATES.has(a.custody_state ?? ""),
+  const custodyInfo = await resolveObligationCustodyAndOrders(
+    db,
+    allocs.map((a) => a.obligation_id),
   );
+  const physicalCustodyAlreadyHandedOver = custodyInfo.anyHandedOver;
 
   const checkRes = assertOriginalMerchantRefund({
     payment: {
@@ -1796,6 +1916,21 @@ async function applySecondaryRefundOutcome(
       merchant_instance_id: merchantInstanceId,
       provider_ref: providerRef,
     });
+    if (nextState === "failed") {
+      const failAllocs = (
+        await db.query<{ obligation_id: string }>(
+          `SELECT obligation_id FROM billing_refund_allocations WHERE refund_id = $1 ORDER BY obligation_id`,
+          [refundId],
+        )
+      ).rows;
+      if (failAllocs.length > 0) {
+        const { syncOutboundDispatchBatchReleaseFromObligations } = await import("./outbound-packing");
+        await syncOutboundDispatchBatchReleaseFromObligations(
+          db,
+          failAllocs.map((fa) => fa.obligation_id),
+        );
+      }
+    }
     return updated;
   }
 
@@ -1837,6 +1972,11 @@ async function applySecondaryRefundOutcome(
     provider_ref: providerRef,
     amount_cents: amountCents,
   });
+  const { syncOutboundDispatchBatchReleaseFromObligations } = await import("./outbound-packing");
+  await syncOutboundDispatchBatchReleaseFromObligations(
+    db,
+    refAllocs.map((ra) => ra.obligation_id),
+  );
   return updated;
 }
 
@@ -1918,6 +2058,19 @@ export async function approveOrRejectSecondaryBillingRefund(
     merchant_instance_id: r.merchant_instance_id,
     reason: input.reason,
   });
+  const allocObs = (
+    await db.query<{ obligation_id: string }>(
+      `SELECT obligation_id FROM billing_refund_allocations WHERE refund_id = $1 ORDER BY obligation_id`,
+      [r.id],
+    )
+  ).rows;
+  if (allocObs.length > 0) {
+    const { syncOutboundDispatchBatchReleaseFromObligations } = await import("./outbound-packing");
+    await syncOutboundDispatchBatchReleaseFromObligations(
+      db,
+      allocObs.map((a) => a.obligation_id),
+    );
+  }
   return approved;
 }
 
@@ -1963,7 +2116,11 @@ export async function openOrUpdateSecondaryBillingDispute(
       [intent.id],
     )
   ).rows;
-  const handedOver = linked.some((l) => HANDED_OVER_CUSTODY_STATES.has(l.custody_state ?? ""));
+  const custodyInfo = await resolveObligationCustodyAndOrders(
+    db,
+    linked.map((l) => l.obligation_id),
+  );
+  const handedOver = custodyInfo.anyHandedOver;
 
   const disp = await one(
     db,
@@ -1974,6 +2131,8 @@ export async function openOrUpdateSecondaryBillingDispute(
      ON CONFLICT (provider_dispute_id) DO UPDATE
        SET state = EXCLUDED.state,
            evidence_due_at = COALESCE(EXCLUDED.evidence_due_at, billing_disputes.evidence_due_at),
+           physical_custody_already_handed_over = (billing_disputes.physical_custody_already_handed_over OR EXCLUDED.physical_custody_already_handed_over),
+           requires_manual_risk_review = (billing_disputes.requires_manual_risk_review OR EXCLUDED.requires_manual_risk_review),
            updated_at = now()
      RETURNING *`,
     [
@@ -1990,7 +2149,7 @@ export async function openOrUpdateSecondaryBillingDispute(
     ],
   );
 
-  if (!isProviderDisputeClosed(input.state) && input.state !== "resolved_by_staff") {
+  if (!["won", "warning_closed", "resolved_by_staff"].includes(input.state)) {
     await db.query(`UPDATE billing_statements SET state = 'disputed', updated_at = now() WHERE id = $1`, [intent.statement_id]);
     await db.query(
       `UPDATE receivable_obligations SET state = 'disputed', updated_at = now()
@@ -2004,8 +2163,13 @@ export async function openOrUpdateSecondaryBillingDispute(
         linked.map((l) => l.obligation_id),
         input.provider_dispute_id,
       );
+      const { syncOutboundDispatchBatchReleaseFromObligations } = await import("./outbound-packing");
+      await syncOutboundDispatchBatchReleaseFromObligations(
+        db,
+        linked.map((l) => l.obligation_id),
+      );
     }
-    const uniqueOrders = [...new Set(linked.map((l) => l.order_id).filter((v): v is string => Boolean(v)))];
+    const uniqueOrders = custodyInfo.orderIds;
     for (const orderId of uniqueOrders) {
       await db.query(
         `INSERT INTO order_blocks (id, order_id, reason, object_key, opened_at)
@@ -2052,6 +2216,12 @@ export async function resolveSecondaryBillingDispute(
   await requireStaffPermission(db, actor, "finance.dispute");
   await requireStaffMfa(db, actor, sessionHash, 15);
   const input = resolveDisputeSchema.parse(rawInput ?? {});
+
+  const preDispute = (
+    await db.query<{ org_id: string }>(`SELECT org_id FROM billing_disputes WHERE id = $1`, [disputeId])
+  ).rows[0];
+  guard(preDispute, "NOT_FOUND", `Billing dispute '${disputeId}' not found.`, 404);
+  await lock(db, `org:${preDispute.org_id}`);
 
   const d = (
     await db.query<{
@@ -2116,6 +2286,16 @@ export async function resolveSecondaryBillingDispute(
        WHERE bpa.payment_intent_id = $1 AND bpa.obligation_id = o.id AND o.state = 'disputed'`,
       [d.payment_intent_id],
     );
+    const disputeObIds = (
+      await db.query<{ obligation_id: string }>(
+        `SELECT obligation_id FROM billing_payment_allocations WHERE payment_intent_id = $1`,
+        [d.payment_intent_id],
+      )
+    ).rows.map((r) => r.obligation_id);
+    if (disputeObIds.length > 0) {
+      const { syncOutboundDispatchBatchReleaseFromObligations } = await import("./outbound-packing");
+      await syncOutboundDispatchBatchReleaseFromObligations(db, disputeObIds);
+    }
   }
   await audit(db, actor, "resolve_secondary_billing_dispute", "billing_dispute", d.id, {
     decision: input.decision,

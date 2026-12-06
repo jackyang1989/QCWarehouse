@@ -1303,6 +1303,7 @@ export async function runStorageAccrualAndReminderCycle(
   let accruedTotalCents = 0;
   let remindersQueued = 0;
   let clocksProcessed = 0;
+  const accruedItemIds: string[] = [];
 
   for (const clock of clocks) {
     clocksProcessed++;
@@ -1489,6 +1490,14 @@ export async function runStorageAccrualAndReminderCycle(
         [clock.id, lastCycleEndIso, highestCycleIndex, clockAddedCents],
       );
     }
+    if (clockAddedCents > 0) {
+      accruedItemIds.push(clock.warehouse_item_id);
+    }
+  }
+
+  if (accruedItemIds.length > 0) {
+    const { syncOutboundDispatchBatchReleaseFromItems } = await import("./outbound-packing");
+    await syncOutboundDispatchBatchReleaseFromItems(db, [...new Set(accruedItemIds)]);
   }
 
   return {

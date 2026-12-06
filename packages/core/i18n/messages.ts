@@ -505,6 +505,12 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.BENCHMARK_ALREADY_EXISTS", "This physical item already has an active Golden Sample benchmark lifecycle.", "该实物已关联在有效期或流程中的确认样基准生命周期，禁止重复建档。"),
   entry("error.INVALID_POLICY_STATE", "Only draft or submitted Golden Sample custody policies can be published.", "仅草稿或待审状态的确认样保管政策版本允许执行正式发布。"),
   entry("error.GOLDEN_BENCHMARK_REQUIRED", "Golden Sample Matching reports require at least one locked verified Golden Sample benchmark.", "确认样匹配对照报告至少须关联并锁定一份经核验的有效确认样基准。"),
+  entry("error.UNPAID_NEW_OBLIGATIONS_BLOCK_DISPATCH", "Newly accrued or unsettled item or batch obligations block outbound handover until settled or legally waived.", "待交接实物或批次存在新增未清偿或未豁免应收义务，须结清后方可放行出库。"),
+  entry("error.OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH", "Unbilled overdue ordinary storage fee accruals must be materialized and settled or legally waived before handover.", "待出库实物存在尚未出账的超期普通仓储计提费用，须生成应收并结清或合法豁免后方可出库。"),
+  entry("error.DISPUTED_OBLIGATION_BLOCKS_DISPATCH", "A linked payment dispute blocks outbound handover until finance resolves the dispute.", "关联账单正处于支付争议冻结中，财务核实结案前禁止出库放行。"),
+  entry("error.REFUNDED_OBLIGATION_BLOCKS_DISPATCH", "Refunded or partially refunded billing obligations relock outbound dispatch and require re-quoting or repayment.", "关联账单已发生退款或部分退款，系统已重新锁定出库批次，须重新核验计价并结算后方可交接。"),
+  entry("error.STALE_PACK_QUOTE_SUPERSEDED", "This billing statement references a packing quote superseded by repack or address change; generate a fresh statement.", "该账单关联的打包正式报价已因重包或改址作废，请基于最新打包结果重新生成账单后支付。"),
+  entry("error.PACKING_OR_QUOTE_NOT_READY", "Pick-pack job must have sealed cartons and an active formal quote before outbound release verification.", "拣货合箱任务须完成实重实尺封箱并具备有效正式报价后，方可校验出库解锁资格。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

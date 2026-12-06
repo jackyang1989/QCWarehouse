@@ -1,0 +1,1066 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
+
+const target = process.env.TEST_DATABASE_URL;
+assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
+const targetUrl = URL.parse(target);
+assert(targetUrl && ["postgres:", "postgresql:"].includes(targetUrl.protocol), "Expected a PostgreSQL test URL.");
+const databaseName = decodeURIComponent(targetUrl.pathname.slice(1));
+assert(/^qcw_test(?:-[a-z0-9-]+)?$/.test(databaseName), "Use a dedicated qcw_test database.");
+const appDatabase = process.env.DATABASE_URL ? URL.parse(process.env.DATABASE_URL) : null;
+assert.notEqual(
+  databaseName,
+  appDatabase && decodeURIComponent(appDatabase.pathname.slice(1)),
+  "The test database must be separate from the application database.",
+);
+
+process.env.DATABASE_URL = target;
+process.env.QCW_DEMO = "1";
+process.env.NODE_ENV = "test";
+const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
+
+const { handle } = await import("../packages/core/http");
+const { pool, transaction } = await import("../packages/db");
+const { seedAuthoritativeChinaRegions } = await import("../packages/core/regions-seed");
+const { reconcileStripeSecondaryBillingWebhook } = await import("../packages/core/unified-receivables");
+const { localizeErrorCode } = await import("../packages/core/i18n/messages");
+
+function sha256(val: string | Buffer): string {
+  return createHash("sha256").update(val).digest("hex");
+}
+
+class Client {
+  jar = new Map<string, string>();
+  async fetchRaw(reqPath: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
+    const csrf = this.jar.get("qcw_csrf");
+    const req = new Request(`${appOrigin}/api/v1${reqPath}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        ...(this.jar.size ? { cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ") } : {}),
+        ...(method !== "GET" && csrf ? { "x-csrf-token": csrf } : {}),
+        ...(method !== "GET" ? { "idempotency-key": key } : {}),
+        origin: appOrigin,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const res = await handle(req, reqPath.split("?")[0]);
+    for (const h of res.headers.getSetCookie?.() ?? []) {
+      const [kv] = h.split(";");
+      const i = kv.indexOf("=");
+      const k = kv.slice(0, i);
+      const v = kv.slice(i + 1);
+      if (v) this.jar.set(k, v);
+      else this.jar.delete(k);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    assert.equal(res.status, expected, `${method} ${reqPath}: expected ${expected}, got ${res.status} (${buf.toString("utf8").slice(0, 600)})`);
+    return { status: res.status, headers: res.headers, buffer: buf };
+  }
+  async fetch(reqPath: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
+    const raw = await this.fetchRaw(reqPath, body, method, expected, key);
+    const text = raw.buffer.toString("utf8");
+    const data = text ? JSON.parse(text) : {};
+    return { status: raw.status, headers: raw.headers, body: data };
+  }
+  async loginEmail(email: string, withMfa = true) {
+    const start = await this.fetch("/auth/otp/request", { email }, "POST", 202);
+    await this.fetch("/auth/otp/verify", {
+      challenge_id: start.body.challenge_id,
+      code: start.body.demo_code,
+    });
+    const cookie = this.jar.get("session");
+    if (cookie) {
+      await pool.query(`UPDATE sessions SET mfa_at = ${withMfa ? "now()" : "NULL"} WHERE token_hash = $1`, [sha256(cookie)]);
+    }
+  }
+}
+
+async function createEmailLogin(userId: string, email: string) {
+  const emailId = randomUUID();
+  await pool.query(
+    `INSERT INTO user_emails (id, user_id, original_email, normalized_email, is_primary, login_enabled, verified_at)
+     VALUES ($1, $2, $3::text, $4::citext, true, true, now())`,
+    [emailId, userId, email, email],
+  );
+  await pool.query(
+    `INSERT INTO auth_identities (id, user_id, email_id, provider, issuer, subject, status, linked_at)
+     VALUES ($1, $2, $3, 'email_otp', 'qcwarehouse', $4, 'active', now())`,
+    [randomUUID(), userId, emailId, emailId],
+  );
+}
+
+async function createStaff(roles: string[], prefix: string, allowedWarehouses?: string[], withMfa = true) {
+  const userId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'zh-CN', 'active')`, [userId, `${prefix} Staff`]);
+  await createEmailLogin(userId, email);
+  for (const r of roles) {
+    await pool.query(`INSERT INTO staff_roles (user_id, role) VALUES ($1, $2)`, [userId, r]);
+  }
+  if (allowedWarehouses) {
+    await pool.query(
+      `INSERT INTO staff_profiles (user_id, employee_no, work_email, employment_status, account_security_status, preferred_locale, allowed_warehouse_ids)
+       VALUES ($1, $2, $3, 'active', 'active', 'zh-CN', $4::text[])`,
+      [userId, `EMP65-${userId.slice(0, 6)}`, email, allowedWarehouses],
+    );
+  }
+  const client = new Client();
+  await client.loginEmail(email, withMfa);
+  return { client, userId };
+}
+
+async function createCustomer(prefix: string) {
+  const userId = randomUUID();
+  const orgId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'en-US', 'active')`, [userId, `Customer ${prefix}`]);
+  await pool.query(`INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')`, [orgId, `Org ${prefix}`]);
+  await pool.query(`INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')`, [userId, orgId]);
+  await pool.query(
+    `INSERT INTO customer_receiving_profiles (org_id, user_id, receiving_code)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (user_id) DO NOTHING`,
+    [orgId, userId, `RCW65${userId.slice(0, 6).toUpperCase()}`],
+  );
+  await createEmailLogin(userId, email);
+  const client = new Client();
+  await client.loginEmail(email, false);
+  return { client, userId, orgId };
+}
+
+async function lookupRegionPath(provinceCode: string, prefectureCode: string | null, countyCode: string) {
+  const prov = (await pool.query<{ id: string; version_id: string }>(`SELECT id, version_id FROM regions WHERE official_code = $1 LIMIT 1`, [provinceCode])).rows[0]!;
+  const pref = prefectureCode
+    ? (await pool.query<{ id: string }>(`SELECT id FROM regions WHERE official_code = $1 AND version_id = $2 LIMIT 1`, [prefectureCode, prov.version_id])).rows[0]
+    : null;
+  const county = (await pool.query<{ id: string }>(`SELECT id FROM regions WHERE official_code = $1 AND version_id = $2 LIMIT 1`, [countyCode, prov.version_id])).rows[0]!;
+  return {
+    region_version_id: prov.version_id,
+    province_region_id: prov.id,
+    prefecture_region_id: pref?.id,
+    county_region_id: county.id,
+  };
+}
+
+let superAdmin: Awaited<ReturnType<typeof createStaff>>;
+let reviewerAdmin: Awaited<ReturnType<typeof createStaff>>;
+let financeStaff: Awaited<ReturnType<typeof createStaff>>;
+let whAdmin1: Awaited<ReturnType<typeof createStaff>>;
+let whAdmin2: Awaited<ReturnType<typeof createStaff>>;
+let custA: Awaited<ReturnType<typeof createCustomer>>;
+let custB: Awaited<ReturnType<typeof createCustomer>>;
+
+let wh1Id: string;
+let wh2Id: string;
+let locA1Id: string;
+let locVaultId: string;
+let primaryMerchantId: string;
+let backupMerchantId: string;
+let legalEntityId: string;
+let freightTemplateId: string;
+let cartonTemplateId: string;
+let forwarderBookId: string;
+let altDomesticBookId: string;
+let szRegion: Awaited<ReturnType<typeof lookupRegionPath>>;
+let tplRef: { offer_id: string; category_id: string; template_version_id: string };
+
+async function createOrderWithItems(args: {
+  orgId: string;
+  userId: string;
+  count: number;
+  orderState: "report_ready" | "action_pending";
+  tag: string;
+}) {
+  const orderId = randomUUID();
+  const lineId = randomUUID();
+  const pkgId = randomUUID();
+  await pool.query(
+    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at)
+     VALUES ($1, $2, $3, $4, $5, 1, 8800, 'USD', now())`,
+    [orderId, args.orgId, args.userId, `QW65${args.tag}${randomUUID().replace(/-/g, "").slice(0, 5).toUpperCase()}`, args.orderState],
+  );
+  await pool.query(
+    `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, '{}'::jsonb, '{}'::jsonb)`,
+    [lineId, args.orgId, orderId, tplRef.offer_id, tplRef.category_id, tplRef.template_version_id, args.count],
+  );
+  await pool.query(
+    `INSERT INTO packages (id, code, org_id, warehouse_id, location_id, received_by, received_at, state, outer_condition, unpack_status)
+     VALUES ($1, $2, $3, $4, $5, $6, now(), 'stored', 'intact', 'contents_mapped')`,
+    [pkgId, `P65-${pkgId.slice(0, 6).toUpperCase()}`, args.orgId, wh1Id, locA1Id, superAdmin.userId],
+  );
+  const itemIds: string[] = [];
+  const itemCodes: string[] = [];
+  for (let i = 1; i <= args.count; i++) {
+    const expId = randomUUID();
+    const itemId = randomUUID();
+    const itemCode = `ITM65-${args.tag}-${i}-${itemId.slice(0, 4).toUpperCase()}`;
+    await pool.query(
+      `INSERT INTO expected_items (id, order_line_id, position, declared_fields, in_scope)
+       VALUES ($1, $2, $3, $4::jsonb, true)`,
+      [expId, lineId, i, JSON.stringify({ name: `Sample-${args.tag}-${i}` })],
+    );
+    await pool.query(
+      `INSERT INTO warehouse_items (id, code, org_id, package_id, location_id, intake_batch_id, identity_state, condition_state, custody_state, received_at, item_kind, commission_state)
+       VALUES ($1, $2, $3, $4, $5, $6, 'identified', 'good', 'stored', now(), 'physical_unit', 'assigned_to_order')`,
+      [itemId, itemCode, args.orgId, pkgId, locA1Id, randomUUID()],
+    );
+    await pool.query(
+      `INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at)
+       VALUES ($1, $2, $3, $4, $5, now())`,
+      [randomUUID(), args.orgId, lineId, expId, itemId],
+    );
+    itemIds.push(itemId);
+    itemCodes.push(itemCode);
+  }
+  return { orderId, lineId, itemIds, itemCodes };
+}
+
+async function consolidateAndPackCartons(args: {
+  customer: Awaited<ReturnType<typeof createCustomer>>;
+  itemGroups: string[][];
+  itemCodes: string[];
+  weightsG?: number[];
+  exitChannel?: "to_forwarder" | "to_domestic_address";
+  addressBookId?: string;
+}) {
+  const allItemIds = args.itemGroups.flat();
+  const planRes = await args.customer.client.fetch(
+    "/me/dispatch/consolidate",
+    {
+      item_ids: allItemIds,
+      exit_channel: args.exitChannel ?? "to_forwarder",
+      address_book_id: args.addressBookId ?? forwarderBookId,
+    },
+    "POST",
+    201,
+  );
+  const jobId = String(planRes.body.job.id);
+  const dispatchBatchId = String(planRes.body.job.dispatch_batch_id);
+  for (const code of args.itemCodes) {
+    await whAdmin1.client.fetch(`/staff/packing/jobs/${jobId}/pick-scan`, { scanned_code: code }, "POST", 200);
+  }
+  const cartonIds: string[] = [];
+  for (let i = 0; i < args.itemGroups.length; i++) {
+    const cRes = await whAdmin1.client.fetch(
+      `/staff/packing/jobs/${jobId}/cartons`,
+      {
+        carton_template_id: cartonTemplateId,
+        item_ids: args.itemGroups[i],
+        actual_weight_g: args.weightsG?.[i] ?? 1200,
+        weigh_source: "electronic_scale",
+      },
+      "POST",
+      201,
+    );
+    const cId = String(cRes.body.carton.id);
+    await whAdmin1.client.fetch(`/staff/packing/jobs/${jobId}/cartons/${cId}/seal`, {}, "POST", 200);
+    cartonIds.push(cId);
+  }
+  const quoteRes = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${jobId}/formal-quote`,
+    { template_id: freightTemplateId },
+    "POST",
+    201,
+  );
+  return {
+    jobId,
+    dispatchBatchId,
+    cartonIds,
+    quoteRes: quoteRes.body,
+    receivableIds: (quoteRes.body.receivables as Array<{ id: string }>).map((r) => r.id),
+  };
+}
+
+async function deliverStripeBillingWebhook(intentId: string, amountCents: number, merchantId = primaryMerchantId) {
+  const stripeEvent = {
+    id: `evt_w65_${randomUUID()}`,
+    created: Math.floor(Date.now() / 1000),
+    type: "checkout.session.completed",
+    data: {
+      object: {
+        id: `cs_w65_${randomUUID()}`,
+        payment_status: "paid",
+        amount_total: amountCents,
+        currency: "usd",
+        payment_intent: `pi_w65_${randomUUID()}`,
+        metadata: {
+          billing_intent_id: intentId,
+          merchant_instance_id: merchantId,
+        },
+      },
+    },
+  } as unknown as Parameters<typeof reconcileStripeSecondaryBillingWebhook>[1];
+  return transaction((db) => reconcileStripeSecondaryBillingWebhook(db, stripeEvent, merchantId));
+}
+
+before(async () => {
+  const actual = await pool.query<{ name: string }>(`SELECT current_database() AS name`);
+  assert.equal(actual.rows[0].name, databaseName);
+  await resetTestPublicSchema(pool);
+  for (const args of [
+    ["--env-file-if-exists=.env", "scripts/migrate.mjs"],
+    ["--env-file-if-exists=.env", "--import", "tsx", "scripts/demo.ts"],
+  ]) {
+    execFileSync(process.execPath, args, { env: process.env, stdio: "pipe" });
+  }
+  await pool.query(`DELETE FROM verification_challenges WHERE target_email::text = ANY($1::text[])`, [
+    ["admin", "receiving", "inspector"].map((n) => `${n}@qcw.test`),
+  ]);
+  await pool.query(`UPDATE integration_providers SET enabled = true WHERE provider_key = 'stripe'`);
+
+  await transaction((db) => seedAuthoritativeChinaRegions(db, { includeTownships: false }));
+  szRegion = await lookupRegionPath("440000", "440300", "440306");
+
+  tplRef = (
+    await pool.query<{ offer_id: string; category_id: string; template_version_id: string }>(
+      `SELECT ot.offer_id, ot.category_id, ot.template_version_id
+       FROM offer_templates ot
+       JOIN service_types st ON st.id = ot.service_type_id
+       JOIN template_versions tv ON tv.id = ot.template_version_id
+       WHERE st.code = 'inspection' AND tv.state = 'PUBLISHED' AND tv.template_key = 'apparel-inspection'
+       LIMIT 1`,
+    )
+  ).rows[0]!;
+
+  wh1Id = randomUUID();
+  wh2Id = randomUUID();
+  locA1Id = randomUUID();
+  locVaultId = randomUUID();
+  await pool.query(
+    `INSERT INTO warehouses (id, warehouse_code, name_zh, name_en, status, accept_new_orders, accept_inbound_transit, allow_fulfillment, allow_dispatch)
+     VALUES ($1, $2, '深圳65账单解锁仓', 'Shenzhen W65 Release Hub', 'active', true, true, true, true),
+            ($3, $4, '杭州65隔离仓', 'Hangzhou W65 Isolated Hub', 'active', true, true, true, true)`,
+    [wh1Id, `WH65A-${wh1Id.slice(0, 4)}`, wh2Id, `WH65B-${wh2Id.slice(0, 4)}`],
+  );
+  await pool.query(
+    `INSERT INTO storage_locations (id, code, zone, capacity, active, warehouse_id)
+     VALUES ($1, 'A65-01', 'post_inspection', 500, true, $3),
+            ($2, 'V65-01', 'reference', 200, true, $3)`,
+    [locA1Id, locVaultId, wh1Id],
+  );
+
+  superAdmin = await createStaff(["super_admin"], "sa-229b", [wh1Id, wh2Id], true);
+  reviewerAdmin = await createStaff(["reviewer"], "rev-229b", [wh1Id], true);
+  financeStaff = await createStaff(["finance", "warehouse_admin"], "fin-229b", [wh1Id], true);
+  whAdmin1 = await createStaff(["warehouse_admin"], "wh1-229b", [wh1Id], true);
+  whAdmin2 = await createStaff(["warehouse_admin"], "wh2-229b", [wh2Id], true);
+  custA = await createCustomer("custA-229b");
+  custB = await createCustomer("custB-229b");
+
+  // Legal entity + 2 Stripe merchant instances (primary & alt) for original-merchant enforcement
+  const leRes = await superAdmin.client.fetch(
+    "/staff/admin/legal-entities",
+    {
+      entity_code: "QCW-W65-LE",
+      entity_type: "company",
+      public_trade_name: "QCW Wave65 HK",
+      legal_name: "QCW Wave65 HK Limited",
+      jurisdiction: "HK",
+      registration_no: "BR-HK-W65-01",
+      contact_email: "w65@qcw.test",
+      service_address: "Suite 65, Hong Kong",
+    },
+    "POST",
+    201,
+  );
+  legalEntityId = String(leRes.body.id);
+  await superAdmin.client.fetch(`/staff/admin/legal-entities/${legalEntityId}/activate`, { is_default_for_new_orders: true, reason: "Activate W65 LE" });
+
+  const m1Res = await superAdmin.client.fetch(
+    "/staff/admin/merchant-instances",
+    {
+      instance_code: "stripe-w65-primary",
+      provider: "stripe",
+      environment: "sandbox",
+      legal_entity_id: legalEntityId,
+      external_account_id: "acct_w65_primary",
+      supported_currencies: ["USD"],
+      settlement_account_masked: "ZA ****6501",
+      status: "accepting_new",
+      is_primary_for_new_orders: true,
+    },
+    "POST",
+    201,
+  );
+  primaryMerchantId = String(m1Res.body.id);
+  await superAdmin.client.fetch(`/staff/admin/payments/merchants/${primaryMerchantId}/secrets`, { secret_name: "secret_key", secret_value: "sk_test_w65_primary" });
+
+  const m2Res = await superAdmin.client.fetch(
+    "/staff/admin/merchant-instances",
+    {
+      instance_code: "stripe-w65-backup",
+      provider: "stripe",
+      environment: "sandbox",
+      legal_entity_id: legalEntityId,
+      external_account_id: "acct_w65_backup",
+      supported_currencies: ["USD"],
+      settlement_account_masked: "ZA ****6502",
+      status: "accepting_new",
+      is_primary_for_new_orders: false,
+    },
+    "POST",
+    201,
+  );
+  backupMerchantId = String(m2Res.body.id);
+  await superAdmin.client.fetch(`/staff/admin/payments/merchants/${backupMerchantId}/secrets`, { secret_name: "secret_key", secret_value: "sk_test_w65_backup" });
+
+  // Publish storage policy & golden custody policy
+  const spDraft = await superAdmin.client.fetch("/staff/admin/storage-policy/seed", {}, "POST", 201);
+  await superAdmin.client.fetch(`/staff/admin/storage-policy/versions/${spDraft.body.policy.id}/submit`, {}, "POST", 200);
+  await reviewerAdmin.client.fetch(`/staff/admin/storage-policy/versions/${spDraft.body.policy.id}/publish`, {}, "POST", 200);
+
+  // Publish FX + freight template + carton template
+  await superAdmin.client.fetch(
+    "/staff/admin/freight/fx-rates",
+    { cny_per_usd: "7.200000", source: "pboc", expires_at: new Date(Date.now() + 7 * 86_400_000).toISOString() },
+    "POST",
+    201,
+  );
+  const frtRes = await superAdmin.client.fetch(
+    "/staff/admin/freight/templates",
+    {
+      code: "W65_STD_WEIGHT",
+      name_zh: "W65标准快递",
+      name_en: "W65 Standard Freight",
+      carrier_code: "sf_express",
+      carrier_name_zh: "顺丰速运",
+      carrier_name_en: "SF Express",
+      is_default: true,
+      initial_version: {
+        billing_mode: "actual_weight_kg",
+        parcel_scope: "per_parcel",
+        supports_pickup: true,
+        supports_self_pickup: true,
+        handling_fee_sell_cny_cents: 300,
+        handling_fee_cost_cny_cents: 120,
+        rules: [
+          {
+            match_scope: "default",
+            rule_kind: "rate",
+            first_unit: 1,
+            extra_step: 0.5,
+            first_sell_cny_cents: 1000,
+            extra_sell_cny_cents: 200,
+            first_cost_cny_cents: 600,
+            extra_cost_cny_cents: 100,
+          },
+        ],
+      },
+    },
+    "POST",
+    201,
+  );
+  freightTemplateId = String(frtRes.body.template.id);
+  const verId = String(frtRes.body.draft_version.id);
+  await superAdmin.client.fetch(`/staff/admin/freight/versions/${verId}/submit`, {}, "POST", 200);
+  await reviewerAdmin.client.fetch(`/staff/admin/freight/versions/${verId}/publish`, {}, "POST", 200);
+
+  const fwdAddr = await custA.client.fetch(
+    "/me/addresses",
+    {
+      address_type: "freight_forwarder",
+      nickname: "深圳集运W65",
+      is_default_forwarder: true,
+      confirmed: true,
+      recipient_name: "林集运",
+      contact_phone_raw: "13800138065",
+      ...szRegion,
+      detail_address: "机场物流园88号",
+      market_scope: "cn_mainland",
+    },
+    "POST",
+    201,
+  );
+  forwarderBookId = String(fwdAddr.body.id);
+
+  const domAddr = await custA.client.fetch(
+    "/me/addresses",
+    {
+      address_type: "other_domestic",
+      nickname: "深圳改址直收",
+      confirmed: true,
+      recipient_name: "王收件",
+      contact_phone_raw: "13900139065",
+      ...szRegion,
+      detail_address: "南山区科技路99号",
+      market_scope: "cn_mainland",
+    },
+    "POST",
+    201,
+  );
+  altDomesticBookId = String(domAddr.body.id);
+
+  const tplCarton = await whAdmin1.client.fetch(
+    "/staff/packing/carton-templates",
+    {
+      warehouse_id: wh1Id,
+      code: "CTN-W65-M",
+      name_zh: "W65标准箱",
+      name_en: "W65 Standard Carton",
+      length_cm: 40,
+      width_cm: 30,
+      height_cm: 25,
+      tare_weight_g: 400,
+      material_cost_cny_cents: 400,
+      material_sell_cny_cents: 800,
+      handling_sell_cny_cents: 200,
+    },
+    "POST",
+    201,
+  );
+  cartonTemplateId = String(tplCarton.body.id);
+});
+
+after(async () => {
+  await pool.end();
+});
+
+// ============================================================================
+// T65-1 (BILL-01 / FRT-03 / SHP-01): Multi-Obligation Consolidation + Webhook Settlement -> Auto Unlock
+// ============================================================================
+test("T65-1 (BILL-01 / FRT-03 / SHP-01): Consolidate packed freight+handling + storage + golden renewal + scope supplement -> webhook settles & unlocks dispatch", async () => {
+  const o1 = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 2, orderState: "report_ready", tag: "T1A" });
+  const o2 = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 1, orderState: "action_pending", tag: "T1B" });
+
+  // 1. Pack & formally quote consolidated job across o1 + o2
+  const packed = await consolidateAndPackCartons({
+    customer: custA,
+    itemGroups: [[o1.itemIds[0]!, o1.itemIds[1]!], [o2.itemIds[0]!]],
+    itemCodes: [...o1.itemCodes, ...o2.itemCodes],
+    weightsG: [1400, 900],
+  });
+  assert.equal(packed.receivableIds.length, 2, "Must materialize domestic_freight + packing_handling obligations");
+
+  // Unpaid job fails verify-release with 409 UNSETTLED_RECEIVABLE_BLOCKS_DISPATCH
+  const blockedBeforePay = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/verify-release`,
+    {},
+    "POST",
+    409,
+  );
+  assert.equal(blockedBeforePay.body.error.code, "UNSETTLED_RECEIVABLE_BLOCKS_DISPATCH");
+
+  // 2. Create additional distinct obligations: overdue_storage, golden reference_renewal & scope_addition
+  const ovOb = await superAdmin.client.fetch(
+    "/staff/billing/obligations",
+    {
+      org_id: custA.orgId,
+      purpose: "overdue_storage",
+      currency: "USD",
+      amount_cents: 450,
+      order_id: o1.orderId,
+      warehouse_item_id: o1.itemIds[0],
+      source_ref_type: "w65_storage",
+      source_ref_id: `ov-${randomUUID()}`,
+      description_en: "Overdue ordinary storage for T1A",
+      description_zh: "超期普通仓储费 T1A",
+    },
+    "POST",
+    201,
+  );
+  const scopeOb = await superAdmin.client.fetch(
+    "/staff/billing/obligations",
+    {
+      org_id: custA.orgId,
+      purpose: "scope_addition",
+      currency: "USD",
+      amount_cents: 1200,
+      order_id: o2.orderId,
+      warehouse_item_id: o2.itemIds[0],
+      source_ref_type: "w65_scope",
+      source_ref_id: `scp-${randomUUID()}`,
+      description_en: "Customer requested additional measurement",
+      description_zh: "客户追加测量服务费",
+    },
+    "POST",
+    201,
+  );
+
+  // Also create an active Golden Sample & renewal contract payable in the SAME consolidated statement
+  const gsOrd = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 1, orderState: "report_ready", tag: "T1G" });
+  const gsMediaId = randomUUID();
+  await pool.query(
+    `INSERT INTO media_assets (id, org_id, order_id, item_id, kind, object_key, mime, size_bytes, sha256, status, uploaded_by)
+     VALUES ($1,$2,$3,$4,'shot',$5,'image/jpeg',1024,$6,'ready',$7)`,
+    [gsMediaId, custA.orgId, gsOrd.orderId, gsOrd.itemIds[0], `gs65-${gsMediaId}.jpg`, sha256(gsMediaId), whAdmin1.userId],
+  );
+  const cand = await superAdmin.client.fetch(
+    "/staff/golden-samples/candidates",
+    { item_id: gsOrd.itemIds[0], category_slug: "apparel", measurement_snapshot: { chest_width: 53.0 }, note: "W65 golden" },
+    "POST",
+    201,
+  );
+  await reviewerAdmin.client.fetch(`/staff/golden-samples/${cand.body.id}/qa-approve`, {}, "POST", 200);
+  await whAdmin1.client.fetch("/staff/golden-samples/seal", {
+    benchmark_id: cand.body.id,
+    vault_location_id: locVaultId,
+    seal_code: `GS65-${cand.body.id.slice(0, 6).toUpperCase()}`,
+    seal_photo_media_id: gsMediaId,
+  });
+  // Select initial contract and settle via server webhook, then renew in consolidated statement!
+  const initCon = await custA.client.fetch(`/me/golden-samples/${cand.body.id}/contracts`, { term_days: 30, size_tier: "standard", auto_renew: false }, "POST", 201);
+  const initChk = await custA.client.fetch(`/me/billing/statements/${initCon.body.billing_statement.id}/checkout`, { provider: "stripe" }, "POST", 200);
+  await deliverStripeBillingWebhook(String(initChk.body.intent.id), Number(initCon.body.contract.total_fee_cents));
+
+  const renewCon = await custA.client.fetch(`/me/golden-samples/${cand.body.id}/contracts`, { term_days: 90, size_tier: "standard", auto_renew: false }, "POST", 201);
+  // Void standalone auto-generated renewal statement to consolidate its obligation into the master multi-business statement
+  await superAdmin.client.fetch(`/staff/billing/statements/${renewCon.body.billing_statement.id}/cancel`, {
+    reason: "Customer bundling renewal with packed dispatch + storage + scope",
+    state: "cancelled",
+  });
+  const renewObId = String(renewCon.body.receivable_obligation.id);
+
+  // 3. Consolidate ALL 5 obligations into 1 statement
+  const allObIds = [...packed.receivableIds, String(ovOb.body.id), String(scopeOb.body.id), renewObId];
+  const masterStmt = await custA.client.fetch(
+    "/me/billing/statements",
+    { obligation_ids: allObIds, note: "Master post-pack + storage + scope + golden renewal checkout" },
+    "POST",
+    201,
+  );
+  const totalCents = Number(masterStmt.body.statement.total_cents);
+  const expectedSum = (masterStmt.body.items as Array<{ amount_cents: number }>).reduce((s, r) => s + r.amount_cents, 0);
+  assert.equal(totalCents, expectedSum);
+  assert.equal(masterStmt.body.items.length, 5);
+
+  const chk = await custA.client.fetch(`/me/billing/statements/${masterStmt.body.statement.id}/checkout`, { provider: "stripe" }, "POST", 200);
+  const whRes = await deliverStripeBillingWebhook(String(chk.body.intent.id), totalCents);
+  assert.equal(whRes.handled, true);
+  const whOutcome = whRes.result as { reconciled_only: boolean; allocated_cents: number };
+  assert.equal(whOutcome.reconciled_only, false);
+  assert.equal(whOutcome.allocated_cents, totalCents);
+
+  // 4. Verify cent-exact allocations, Golden renewal extended, dispatch_batches auto-unlocked -> 'paid', & verify-release PASS
+  const allocSum = (
+    await pool.query<{ s: number; cnt: number }>(
+      `SELECT SUM(allocated_cents)::int AS s, count(*)::int AS cnt FROM billing_payment_allocations WHERE payment_intent_id = $1`,
+      [chk.body.intent.id],
+    )
+  ).rows[0]!;
+  assert.equal(allocSum.cnt, 5);
+  assert.equal(allocSum.s, totalCents);
+
+  const gsDetail = await custA.client.fetch(`/me/golden-samples/${cand.body.id}`);
+  assert.equal(gsDetail.body.benchmark.state, "active");
+
+  const batchAfter = (
+    await pool.query<{ state: string }>(`SELECT state FROM dispatch_batches WHERE id = $1`, [packed.dispatchBatchId])
+  ).rows[0]!;
+  assert.equal(batchAfter.state, "paid", "Stripe webhook settlement must automatically advance dispatch_batches to 'paid'");
+
+  const elig = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/release-eligibility`);
+  assert.equal(elig.body.eligible, true);
+  assert.equal(elig.body.dispatch_batch_state, "paid");
+
+  const verify = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 200);
+  assert.equal(verify.body.eligible, true);
+
+  // Zero internal cost leakage in customer shipment reads
+  const custShips = await custA.client.fetch("/me/outbound-shipments");
+  assert.equal(JSON.stringify(custShips.body).includes("cost_cny_cents"), false);
+});
+
+// ============================================================================
+// T65-2 (BILL-02): Payment Links, Repack Address Change Invalidates Stale Quote/Statement, Late Webhook & Double-Pay Reconciliation
+// ============================================================================
+test("T65-2 (BILL-02): Signed link GET read-only -> repack+address invalidates stale quote/link -> late webhook & double-pay route to reconciliation", async () => {
+  const oPack = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 2, orderState: "report_ready", tag: "T2R" });
+  const packedV1 = await consolidateAndPackCartons({
+    customer: custA,
+    itemGroups: [oPack.itemIds],
+    itemCodes: oPack.itemCodes,
+    weightsG: [1100],
+  });
+
+  const stmtV1 = await custA.client.fetch(
+    "/me/billing/statements",
+    { obligation_ids: packedV1.receivableIds },
+    "POST",
+    201,
+  );
+  const linkV1 = await custA.client.fetch(`/me/billing/statements/${stmtV1.body.statement.id}/payment-links`, {}, "POST", 201);
+  const tokenV1 = String(linkV1.body.payment_url).split("/pay/")[1]!;
+
+  // Mail scanner GET on signed payment link is strictly read-only (does not create payment intents)
+  const anon = new Client();
+  const scanView = await anon.fetch(`/public/pay/${tokenV1}`);
+  assert.equal(scanView.body.status, "payable");
+  const intentsAfterGet = (
+    await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM billing_payment_intents WHERE statement_id = $1`, [stmtV1.body.statement.id])
+  ).rows[0]!.n;
+  assert.equal(intentsAfterGet, 0);
+
+  // Customer creates an intent on V1 BEFORE repack (to simulate in-flight stale attempt / late webhook)
+  await anon.fetch(`/public/pay/${tokenV1}/checkout`, { provider: "stripe" }, "POST", 200);
+  const staleIntentId = (
+    await pool.query<{ id: string }>(
+      `SELECT id FROM billing_payment_intents WHERE statement_id = $1 ORDER BY created_at DESC LIMIT 1`,
+      [stmtV1.body.statement.id],
+    )
+  ).rows[0]!.id;
+
+  // Warehouse reopens pack for repack + domestic address change -> supersedes V1 quote, statement & payment link!
+  await whAdmin1.client.fetch(`/staff/packing/jobs/${packedV1.jobId}/reopen-repack`, {
+    reason: "Customer requested domestic address redirect & compact box repack",
+    new_address_book_id: altDomesticBookId,
+  });
+
+  const scanAfterRepack = await anon.fetch(`/public/pay/${tokenV1}`);
+  assert.equal(scanAfterRepack.body.status, "superseded");
+  await anon.fetch(`/public/pay/${tokenV1}/checkout`, { provider: "stripe" }, "POST", 409);
+
+  // Late webhook arrives for the superseded V1 intent -> MUST route to reconciliation ticket and NEVER unlock dispatch!
+  const lateWh = await deliverStripeBillingWebhook(staleIntentId, Number(stmtV1.body.statement.total_cents));
+  const lateResult = lateWh.result as { reconciled_only: boolean; reason: string };
+  assert.equal(lateResult.reconciled_only, true);
+  assert(["statement_in_superseded_state", "concurrent_duplicate_payment"].includes(lateResult.reason));
+
+  const batchStillLocked = (
+    await pool.query<{ state: string }>(`SELECT state FROM dispatch_batches WHERE id = $1`, [packedV1.dispatchBatchId])
+  ).rows[0]!;
+  assert.notEqual(batchStillLocked.state, "paid", "Late webhook for superseded quote must NEVER unlock dispatch");
+
+  // Repack with higher 2600g weight -> fresh V2 quote, V2 statement, V2 payment link
+  const c2Res = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packedV1.jobId}/cartons`,
+    { carton_template_id: cartonTemplateId, item_ids: oPack.itemIds, actual_weight_g: 2600, weigh_source: "electronic_scale" },
+    "POST",
+    201,
+  );
+  await whAdmin1.client.fetch(`/staff/packing/jobs/${packedV1.jobId}/cartons/${c2Res.body.carton.id}/seal`, {}, "POST", 200);
+  const q2Res = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packedV1.jobId}/formal-quote`,
+    { template_id: freightTemplateId },
+    "POST",
+    201,
+  );
+  const obV2Ids = (q2Res.body.receivables as Array<{ id: string }>).map((r) => r.id);
+  const stmtV2 = await custA.client.fetch("/me/billing/statements", { obligation_ids: obV2Ids }, "POST", 201);
+  const totalV2 = Number(stmtV2.body.statement.total_cents);
+  assert(totalV2 > Number(stmtV1.body.statement.total_cents), "Heavier repack quote V2 must reprice upward above V1");
+
+  const chkV2A = await custA.client.fetch(`/me/billing/statements/${stmtV2.body.statement.id}/checkout`, { provider: "stripe" }, "POST", 200);
+  const intentA = String(chkV2A.body.intent.id);
+
+  // First webhook settles V2 & unlocks dispatch; second competing canceled/late intent webhook arrives for same statement -> routes cleanly to reconciliation!
+  const whA = await deliverStripeBillingWebhook(intentA, totalV2);
+  assert.equal((whA.result as { reconciled_only: boolean }).reconciled_only, false);
+
+  const competingIntentB = randomUUID();
+  await pool.query(
+    `INSERT INTO billing_payment_intents (
+       id, statement_id, org_id, provider, environment, merchant_instance_id, legal_entity_id,
+       currency, amount_cents, state, provider_ref, idempotency_key
+     ) VALUES ($1,$2,$3,'stripe','sandbox',$4,$5,'USD',$6,'canceled',$7,$8)`,
+    [competingIntentB, stmtV2.body.statement.id, custA.orgId, primaryMerchantId, legalEntityId, totalV2, `cs_comp_${competingIntentB}`, `conc:${competingIntentB}`],
+  );
+  const whB = await deliverStripeBillingWebhook(competingIntentB, totalV2);
+  const whBRes = whB.result as { reconciled_only: boolean; reason: string };
+  assert.equal(whBRes.reconciled_only, true);
+  assert.equal(whBRes.reason, "concurrent_duplicate_payment");
+
+  const reconTickets = (
+    await pool.query<{ details: { reason: string } }>(
+      `SELECT details FROM tickets WHERE category = 'payment_refund' AND details->>'payment_intent_id' = ANY($1::text[])`,
+      [[staleIntentId, competingIntentB]],
+    )
+  ).rows;
+  assert.equal(reconTickets.length, 2);
+
+  const verifyV2 = await whAdmin1.client.fetch(`/staff/packing/jobs/${packedV1.jobId}/verify-release`, {}, "POST", 200);
+  assert.equal(verifyV2.body.eligible, true);
+
+  // Finding 1 regression: legitimate non-quote obligation carrying dispatch_batch_id (not in active_receivable_ids) MUST succeed at checkout & block release until paid!
+  const batchAddonOb = await superAdmin.client.fetch(
+    "/staff/billing/obligations",
+    {
+      org_id: custA.orgId,
+      purpose: "scope_addition",
+      currency: "USD",
+      amount_cents: 600,
+      dispatch_batch_id: packedV1.dispatchBatchId,
+      source_ref_type: "w65_batch_addon",
+      source_ref_id: `baddon-${randomUUID()}`,
+      description_en: "Additional carton reinforcement fee",
+      description_zh: "附加纸箱加固费",
+    },
+    "POST",
+    201,
+  );
+  const addonStmt = await custA.client.fetch("/me/billing/statements", { obligation_ids: [batchAddonOb.body.id] }, "POST", 201);
+  const addonChk = await custA.client.fetch(`/me/billing/statements/${addonStmt.body.statement.id}/checkout`, { provider: "stripe" }, "POST", 200);
+  await deliverStripeBillingWebhook(String(addonChk.body.intent.id), Number(addonStmt.body.statement.total_cents));
+  await whAdmin1.client.fetch(`/staff/packing/jobs/${packedV1.jobId}/verify-release`, {}, "POST", 200);
+});
+
+// ============================================================================
+// T65-3: Post-Payment Unbilled Accrual / New Overdue Storage Re-Locks Dispatch -> MFA Legal Waiver Unlocks
+// ============================================================================
+test("T65-3: Overdue storage accrual/obligation arising after pack settlement re-locks dispatch; MFA legal waiver unlocks handover", async () => {
+  const o3 = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 1, orderState: "report_ready", tag: "T3W" });
+  const packed = await consolidateAndPackCartons({
+    customer: custA,
+    itemGroups: [o3.itemIds],
+    itemCodes: o3.itemCodes,
+    weightsG: [950],
+  });
+
+  // Pay initial packed quote -> dispatch unlocked ('paid')
+  const stmt = await custA.client.fetch("/me/billing/statements", { obligation_ids: packed.receivableIds }, "POST", 201);
+  const chk = await custA.client.fetch(`/me/billing/statements/${stmt.body.statement.id}/checkout`, { provider: "stripe" }, "POST", 200);
+  await deliverStripeBillingWebhook(String(chk.body.intent.id), Number(stmt.body.statement.total_cents));
+  await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 200);
+
+  // Before handover completes, a new overdue storage accrual hits this remaining item -> blocks release with OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH!
+  const clockId = randomUUID();
+  const segId = randomUUID();
+  await pool.query(
+    `INSERT INTO storage_custody_clocks (
+       id, org_id, warehouse_item_id, order_id, clock_kind, status, locked_policy_snapshot, free_window_days, free_started_at, free_until_at, accrued_cycles, accrued_gross_cents
+     ) VALUES ($1,$2,$3,$4,'post_report_free','overdue_accruing','{"free_days":15}'::jsonb,15,now() - interval '20 days',now() - interval '5 days',5,250)`,
+    [clockId, custA.orgId, o3.itemIds[0], o3.orderId],
+  );
+  await pool.query(
+    `INSERT INTO storage_billing_segments (
+       id, clock_id, org_id, warehouse_item_id, billing_mode, tier_code, unit_rate_cents, quantity_units, currency, effective_from, change_reason
+     ) VALUES ($1,$2,$3,$4,'per_item','standard_apparel',50,1,'USD',now() - interval '5 days','overdue_accrual_test')`,
+    [segId, clockId, custA.orgId, o3.itemIds[0]],
+  );
+  await pool.query(
+    `INSERT INTO storage_fee_accruals (
+       id, clock_id, segment_id, org_id, warehouse_item_id, accrual_period_key, entry_kind, cycle_index,
+       cycle_started_at, cycle_ended_at, billing_mode, tier_code, unit_rate_cents, quantity_units, amount_cents, currency
+     ) VALUES ($1,$2,$3,$4,$5,'2026-12-06:5','accrual',1,now() - interval '5 days',now(),'per_item','standard_apparel',50,1,250,'USD')`,
+    [randomUUID(), clockId, segId, custA.orgId, o3.itemIds[0]],
+  );
+
+  const errAccrual = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 409);
+  assert.equal(errAccrual.body.error.code, "OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH");
+
+  // Finding 2 regression: re-lock and audit MUST commit permanently even when verify-release throws 409!
+  const relockedAfter409 = (await pool.query<{ state: string }>(`SELECT state FROM dispatch_batches WHERE id = $1`, [packed.dispatchBatchId])).rows[0]!;
+  assert.equal(relockedAfter409.state, "quoted", "verify-release 409 must persist dispatch_batches re-lock outside rolled-back error");
+  const relockAudits = (
+    await pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM audit_events WHERE action = 'outbound_dispatch_relocked' AND entity_id = $1`,
+      [packed.dispatchBatchId],
+    )
+  ).rows[0]!.n;
+  assert(relockAudits >= 1, "verify-release 409 must persist outbound_dispatch_relocked audit log");
+
+  // Materializing the accrual creates an 'open' overdue_storage obligation and re-locks dispatch_batches -> 'quoted'
+  const mat = await superAdmin.client.fetch(`/staff/billing/clocks/${clockId}/materialize-storage`, {}, "POST", 201);
+  const newOvId = String(mat.body.obligation.id);
+  const errNewOb = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 409);
+  assert.equal(errNewOb.body.error.code, "UNPAID_NEW_OBLIGATIONS_BLOCK_DISPATCH");
+
+  const relockedBatch = (await pool.query<{ state: string }>(`SELECT state FROM dispatch_batches WHERE id = $1`, [packed.dispatchBatchId])).rows[0]!;
+  assert.equal(relockedBatch.state, "quoted");
+
+  // Staff grants MFA-verified legal waiver -> batch automatically unlocks back to 'paid'
+  await financeStaff.client.fetch(
+    `/staff/billing/obligations/${newOvId}/free-authorization`,
+    { kind: "goodwill_waiver", reason: "Customer waited for warehouse stocktake; waive $2.50 storage fee" },
+    "POST",
+    200,
+  );
+  const unlockedBatch = (await pool.query<{ state: string }>(`SELECT state FROM dispatch_batches WHERE id = $1`, [packed.dispatchBatchId])).rows[0]!;
+  assert.equal(unlockedBatch.state, "paid");
+
+  const okRelease = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 200);
+  assert.equal(okRelease.body.eligible, true);
+
+  // Finding 3 regression: post-quote item quarantine MUST fail verify-release with ITEM_FROZEN_OR_BLOCKED & re-lock batch
+  await pool.query(`UPDATE warehouse_items SET identity_state = 'quarantined' WHERE id = $1`, [o3.itemIds[0]]);
+  const errQuar = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 409);
+  assert.equal(errQuar.body.error.code, "ITEM_FROZEN_OR_BLOCKED");
+  const batchAfterQuar = (await pool.query<{ state: string }>(`SELECT state FROM dispatch_batches WHERE id = $1`, [packed.dispatchBatchId])).rows[0]!;
+  assert.equal(batchAfterQuar.state, "quoted");
+});
+
+// ============================================================================
+// T65-4: Partial Handover + Chargeback Dispute + Original-Merchant Partial Refund Re-Lock
+// ============================================================================
+test("T65-4: Partial handover flags dispute/refund manual risk review, blocks all cross-order IDs & relocks unshipped carton", async () => {
+  const oA = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 1, orderState: "report_ready", tag: "T4A" });
+  const oB = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 1, orderState: "report_ready", tag: "T4B" });
+
+  const packed = await consolidateAndPackCartons({
+    customer: custA,
+    itemGroups: [oA.itemIds, oB.itemIds],
+    itemCodes: [...oA.itemCodes, ...oB.itemCodes],
+    weightsG: [1000, 1000],
+  });
+  const stmt = await custA.client.fetch("/me/billing/statements", { obligation_ids: packed.receivableIds }, "POST", 201);
+  const chk = await custA.client.fetch(`/me/billing/statements/${stmt.body.statement.id}/checkout`, { provider: "stripe" }, "POST", 200);
+  const intentId = String(chk.body.intent.id);
+  const totalPaid = Number(stmt.body.statement.total_cents);
+  await deliverStripeBillingWebhook(intentId, totalPaid);
+
+  // Partial handover: Carton 1 (oA) handed over, Carton 2 (oB) still awaiting handover in warehouse
+  await pool.query(`UPDATE dispatch_batch_items SET released_at = now() WHERE batch_id = $1 AND item_id = $2`, [packed.dispatchBatchId, oA.itemIds[0]]);
+  await pool.query(`UPDATE warehouse_items SET custody_state = 'outbound', location_id = NULL WHERE id = $1`, [oA.itemIds[0]]);
+
+  // Repack after all vs remaining: verify reopen fails if zero remaining items exist later; first test dispute while oB remains!
+  const disp = await financeStaff.client.fetch(
+    `/staff/billing/intents/${intentId}/disputes`,
+    { provider_dispute_id: `dp_w65_${randomUUID()}`, state: "needs_response", amount_cents: totalPaid },
+    "POST",
+    201,
+  );
+  assert.equal(disp.body.physical_custody_already_handed_over, true);
+  assert.equal(disp.body.requires_manual_risk_review, true);
+
+  // Both cross-order IDs (oA and oB) MUST receive payment_dispute order_blocks & batch MUST re-lock to 'quoted'
+  const blocks = (
+    await pool.query<{ order_id: string }>(
+      `SELECT order_id FROM order_blocks WHERE reason = 'payment_dispute' AND object_key = $1 AND resolved_at IS NULL`,
+      [disp.body.provider_dispute_id],
+    )
+  ).rows.map((r) => r.order_id);
+  assert(blocks.includes(oA.orderId) && blocks.includes(oB.orderId), "Dispute must block ALL cross-order IDs in consolidated batch");
+
+  const verifyBlocked = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 409);
+  assert.equal(verifyBlocked.body.error.code, "DISPUTED_OBLIGATION_BLOCKS_DISPATCH");
+
+  // Dispute won -> MFA release_freeze clears blocks & unlocks Carton 2 again
+  await financeStaff.client.fetch(
+    `/staff/billing/intents/${intentId}/disputes`,
+    { provider_dispute_id: disp.body.provider_dispute_id, state: "won" },
+    "POST",
+    201,
+  );
+  await superAdmin.client.fetch(
+    `/staff/billing/disputes/${disp.body.id}/resolve`,
+    { decision: "release_freeze", reason: "Issuer closed chargeback in merchant favor" },
+    "POST",
+    200,
+  );
+  await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 200);
+
+  // Original-merchant refund guard: wrong backupMerchantId -> 409 ORIGINAL_MERCHANT_REQUIRED
+  await financeStaff.client.fetch(
+    `/staff/billing/intents/${intentId}/refunds`,
+    { amount_cents: 100, target_merchant_instance_id: backupMerchantId, reason: "Wrong merchant attempt" },
+    "POST",
+    409,
+  );
+
+  // Original-merchant partial refund -> sets handed_over risk flag; approval/execution re-locks Carton 2 ('REFUNDED_OBLIGATION_BLOCKS_DISPATCH')
+  const refReq = await financeStaff.client.fetch(
+    `/staff/billing/intents/${intentId}/refunds`,
+    { amount_cents: 100, target_merchant_instance_id: primaryMerchantId, reason: "Partial goodwill freight refund" },
+    "POST",
+    201,
+  );
+  assert.equal(refReq.body.refund.physical_custody_already_handed_over, true);
+  assert.equal(refReq.body.refund.requires_manual_risk_review, true);
+
+  await superAdmin.client.fetch(
+    `/staff/billing/refunds/${refReq.body.refund.id}/decision`,
+    { decision: "approve", revision: 1, reason: "Finance second-person approval for partial freight refund" },
+    "POST",
+    200,
+  );
+
+  const afterApprove = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 409);
+  assert.equal(afterApprove.body.error.code, "REFUNDED_OBLIGATION_BLOCKS_DISPATCH");
+
+  // Deliver Stripe refund.updated ('succeeded') webhook -> transitions obligation to 'partially_refunded' & keeps dispatch re-locked
+  const refundWebhook = {
+    id: `evt_ref_w65_${randomUUID()}`,
+    created: Math.floor(Date.now() / 1000),
+    type: "refund.updated",
+    data: {
+      object: {
+        id: `re_w65_${randomUUID()}`,
+        status: "succeeded",
+        payment_intent: (
+          await pool.query<{ provider_payment_intent_id: string }>(`SELECT provider_payment_intent_id FROM billing_payment_intents WHERE id = $1`, [intentId])
+        ).rows[0]!.provider_payment_intent_id,
+        metadata: { billing_refund_id: String(refReq.body.refund.id) },
+      },
+    },
+  } as unknown as Parameters<typeof reconcileStripeSecondaryBillingWebhook>[1];
+  await transaction((db) => reconcileStripeSecondaryBillingWebhook(db, refundWebhook, primaryMerchantId));
+
+  const afterRefundWebhook = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 409);
+  assert.equal(afterRefundWebhook.body.error.code, "REFUNDED_OBLIGATION_BLOCKS_DISPATCH");
+
+  // Handing over Carton 2 removes all remaining un-handed-over items -> reopen-repack MUST fail with 409 INVALID_STATE
+  await pool.query(`UPDATE dispatch_batch_items SET released_at = now() WHERE batch_id = $1 AND item_id = $2`, [packed.dispatchBatchId, oB.itemIds[0]]);
+  await pool.query(`UPDATE warehouse_items SET custody_state = 'outbound', location_id = NULL WHERE id = $1`, [oB.itemIds[0]]);
+  await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/reopen-repack`, { reason: "Attempt reopen after full handover" }, "POST", 409);
+
+  // Finding 5 regression: direct 'lost' chargeback without prior open dispute MUST freeze obligations, insert order_blocks & re-lock dispatch
+  const oLost = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 1, orderState: "report_ready", tag: "T4L" });
+  const packedLost = await consolidateAndPackCartons({
+    customer: custA,
+    itemGroups: [oLost.itemIds],
+    itemCodes: oLost.itemCodes,
+    weightsG: [900],
+  });
+  const stmtLost = await custA.client.fetch("/me/billing/statements", { obligation_ids: packedLost.receivableIds }, "POST", 201);
+  const chkLost = await custA.client.fetch(`/me/billing/statements/${stmtLost.body.statement.id}/checkout`, { provider: "stripe" }, "POST", 200);
+  await deliverStripeBillingWebhook(String(chkLost.body.intent.id), Number(stmtLost.body.statement.total_cents));
+  await whAdmin1.client.fetch(`/staff/packing/jobs/${packedLost.jobId}/verify-release`, {}, "POST", 200);
+
+  await financeStaff.client.fetch(
+    `/staff/billing/intents/${chkLost.body.intent.id}/disputes`,
+    { provider_dispute_id: `dp_lost_${randomUUID()}`, state: "lost", amount_cents: Number(stmtLost.body.statement.total_cents) },
+    "POST",
+    201,
+  );
+  const lostBlocked = await whAdmin1.client.fetch(`/staff/packing/jobs/${packedLost.jobId}/verify-release`, {}, "POST", 409);
+  assert.equal(lostBlocked.body.error.code, "DISPUTED_OBLIGATION_BLOCKS_DISPATCH");
+});
+
+// ============================================================================
+// T65-5: Tenant/Warehouse Isolation, Zero-Price Prohibition & Bilingual Error Codes
+// ============================================================================
+test("T65-5: Cross-warehouse 403, cross-tenant 403, no-fake-zero guard & bilingual Wave 65 error keys", async () => {
+  const o5 = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 1, orderState: "report_ready", tag: "T5I" });
+  const packed = await consolidateAndPackCartons({
+    customer: custA,
+    itemGroups: [o5.itemIds],
+    itemCodes: o5.itemCodes,
+    weightsG: [800],
+  });
+
+  // Cross-warehouse isolation (whAdmin2 only scoped to wh2Id)
+  await whAdmin2.client.fetch(`/staff/packing/jobs/${packed.jobId}/release-eligibility`, undefined, "GET", 403);
+  await whAdmin2.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 403);
+
+  // Cross-tenant consolidation / statement isolation
+  await custB.client.fetch(
+    "/me/billing/statements",
+    { obligation_ids: packed.receivableIds },
+    "POST",
+    403,
+  );
+
+  // No-fake-zero guard: wiping active_receivable_ids without verified $0 prepaid label cannot unlock
+  await pool.query(`UPDATE outbound_pick_pack_jobs SET active_receivable_ids = '{}'::uuid[] WHERE id = $1`, [packed.jobId]);
+  const noFakeZero = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 409);
+  assert.equal(noFakeZero.body.error.code, "MISSING_DISPATCH_OBLIGATIONS");
+
+  // Bilingual check for all 6 new error codes
+  for (const code of [
+    "UNPAID_NEW_OBLIGATIONS_BLOCK_DISPATCH",
+    "OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH",
+    "DISPUTED_OBLIGATION_BLOCKS_DISPATCH",
+    "REFUNDED_OBLIGATION_BLOCKS_DISPATCH",
+    "STALE_PACK_QUOTE_SUPERSEDED",
+    "PACKING_OR_QUOTE_NOT_READY",
+  ]) {
+    const en = localizeErrorCode(code, "en-US");
+    const zh = localizeErrorCode(code, "zh-CN");
+    assert(en.length > 8 && en !== code, `Missing en-US localization for ${code}`);
+    assert(zh.length > 6 && zh !== code, `Missing zh-CN localization for ${code}`);
+  }
+});

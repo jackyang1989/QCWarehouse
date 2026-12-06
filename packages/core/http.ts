@@ -406,8 +406,10 @@ import {
   scheduleReminderSchema,
 } from "./payment-links";
 import {
+  assertOutboundJobReadyForHandoverIsolated,
   createCartonTemplate,
   createCrossOrderConsolidationPlan,
+  getOutboundJobReleaseEligibility,
   getPickPackJobDetail,
   getWarehouseDispatchChannelPolicy,
   issueActualPackFormalQuote,
@@ -5208,6 +5210,16 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const packReopenRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/reopen-repack$/i);
   if(packReopenRoute && method==="POST") {
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>reopenPackForRepackOrAddressChange(db,a,idSchema.parse(packReopenRoute[1]),b));
+  }
+  const packReleaseEligRoute=path.match(/^\/staff\/(?:packing\/jobs|outbound\/pick-pack-jobs)\/([a-f0-9-]{36})\/release-eligibility$/i);
+  if(packReleaseEligRoute && method==="GET") {
+    return json(await transaction(db=>getOutboundJobReleaseEligibility(db,actorRequired(actor),idSchema.parse(packReleaseEligRoute[1]))));
+  }
+  const packVerifyReleaseRoute=path.match(/^\/staff\/(?:packing\/jobs|outbound\/pick-pack-jobs)\/([a-f0-9-]{36})\/verify-release$/i);
+  if(packVerifyReleaseRoute && method==="POST") {
+    csrf(req);
+    const a=actorRequired(actor);
+    return json(await assertOutboundJobReadyForHandoverIsolated(a,idSchema.parse(packVerifyReleaseRoute[1])));
   }
 
   // PKG-9 Wave 59 (TASK-230 · E544–E546 · PAGE-C27) Signed No-Login Payment Links & Stop-Reminders

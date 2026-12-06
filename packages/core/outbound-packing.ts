@@ -21,7 +21,12 @@ import {
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
-import { assertItemNotFrozen, assertItemsOutsideQuarantine } from "./storage";
+import {
+  assertItemNotFrozen,
+  assertItemsOutsideQuarantine,
+  itemHandlingHoldSql,
+  itemQuarantineSql,
+} from "./storage";
 import {
   createReceivableObligation,
   invalidatePaymentLinksAndRemindersForStatement,
@@ -1649,6 +1654,13 @@ export async function issueActualPackFormalQuote(db: DB, actor: Actor, jobId: st
   await requireStaffPermission(db, actor, "logistics.quote");
   const input = issuePackFormalQuoteSchema.parse(rawInput ?? {});
 
+  const preOrg = (
+    await db.query<{ org_id: string }>(`SELECT org_id FROM outbound_pick_pack_jobs WHERE id = $1`, [jobId])
+  ).rows[0];
+  if (preOrg) {
+    await lock(db, `org:${preOrg.org_id}`);
+  }
+
   const job = (
     await db.query<{
       id: string;
@@ -1982,6 +1994,13 @@ export async function reopenPackForRepackOrAddressChange(
   await requireStaffPermission(db, actor, "logistics.pick_pack");
   const input = reopenRepackSchema.parse(rawInput ?? {});
 
+  const preOrg = (
+    await db.query<{ org_id: string }>(`SELECT org_id FROM outbound_pick_pack_jobs WHERE id = $1`, [jobId])
+  ).rows[0];
+  if (preOrg) {
+    await lock(db, `org:${preOrg.org_id}`);
+  }
+
   const job = (
     await db.query<{
       id: string;
@@ -2004,6 +2023,17 @@ export async function reopenPackForRepackOrAddressChange(
     !["cancelled", "superseded"].includes(job.status),
     "INVALID_STATE",
     `Cannot reopen terminal pick-pack job (${job.status}).`,
+    409,
+  );
+  const remainingBatchItems = await one<{ cnt: number }>(
+    db,
+    `SELECT count(*)::int AS cnt FROM dispatch_batch_items WHERE batch_id = $1 AND released_at IS NULL`,
+    [job.dispatch_batch_id],
+  );
+  guard(
+    remainingBatchItems.cnt > 0,
+    "INVALID_STATE",
+    "Cannot reopen a pick-pack job after all items have been handed over.",
     409,
   );
 
@@ -2097,7 +2127,7 @@ export async function reopenPackForRepackOrAddressChange(
            void_reason = $2,
            updated_at = now()
        WHERE id = ANY($1::uuid[])
-         AND state IN ('estimated', 'pending_confirmation', 'open', 'failed')`,
+         AND state IN ('estimated', 'pending_confirmation', 'open', 'failed', 'expired')`,
       [job.active_receivable_ids, input.reason.slice(0, 500)],
     );
   }
@@ -2179,6 +2209,537 @@ export async function reopenPackForRepackOrAddressChange(
 
   const canCost = await resolveCanReadCost(db, actor);
   return loadJobFullDetail(db, updatedJob, canCost);
+}
+
+export type OutboundReleaseBlocker = {
+  code: string;
+  message: string;
+  detail?: Record<string, unknown>;
+};
+
+export type OutboundReleaseEligibilityResult = {
+  eligible: boolean;
+  job_id: string;
+  job_code: string;
+  dispatch_batch_id: string;
+  dispatch_batch_state: string;
+  job_status: string;
+  active_quote_version_id: string | null;
+  required_obligation_ids: string[];
+  unpaid_obligation_ids: string[];
+  disputed_obligation_ids: string[];
+  refunded_obligation_ids: string[];
+  new_unpaid_item_obligation_ids: string[];
+  sealed_carton_count: number;
+  remaining_item_count: number;
+  handed_over_item_count: number;
+  blockers: OutboundReleaseBlocker[];
+};
+
+export async function evaluateOutboundJobReleaseEligibility(
+  db: DB,
+  jobId: string,
+  opts?: { lockRows?: boolean },
+): Promise<OutboundReleaseEligibilityResult> {
+  const lockSuffix = opts?.lockRows ? " FOR UPDATE" : "";
+  const job = (
+    await db.query<{
+      id: string;
+      job_code: string;
+      org_id: string;
+      warehouse_id: string;
+      dispatch_batch_id: string;
+      status: string;
+      active_quote_version_id: string | null;
+      active_receivable_ids: string[];
+      prepaid_label_info: Record<string, unknown> | null;
+    }>(`SELECT * FROM outbound_pick_pack_jobs WHERE id = $1${lockSuffix}`, [jobId])
+  ).rows[0];
+  guard(job, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
+
+  const batch = await one<{ id: string; state: string; revision: number }>(
+    db,
+    `SELECT id, state, revision FROM dispatch_batches WHERE id = $1${lockSuffix}`,
+    [job.dispatch_batch_id],
+  );
+
+  const batchItems = (
+    await db.query<{ item_id: string; released_at: string | null; custody_state: string }>(
+      `SELECT bi.item_id, bi.released_at::text, w.custody_state
+       FROM dispatch_batch_items bi
+       JOIN warehouse_items w ON w.id = bi.item_id
+       WHERE bi.batch_id = $1
+       ORDER BY bi.item_id ASC${opts?.lockRows ? " FOR UPDATE OF w" : ""}`,
+      [job.dispatch_batch_id],
+    )
+  ).rows;
+
+  const remainingItemIds = batchItems.filter((r) => !r.released_at).map((r) => r.item_id);
+  const handedOverCount = batchItems.filter((r) => Boolean(r.released_at)).length;
+
+  const cartons = (
+    await db.query<{ id: string; status: string; item_ids: string[] }>(
+      `SELECT id, status, item_ids
+       FROM outbound_pick_pack_cartons
+       WHERE job_id = $1 AND status <> 'voided'`,
+      [job.id],
+    )
+  ).rows;
+  const sealedCartons = cartons.filter((c) => c.status === "sealed");
+  const sealedItemSet = new Set(sealedCartons.flatMap((c) => c.item_ids ?? []));
+
+  const blockers: OutboundReleaseBlocker[] = [];
+  const unpaidObligationIds: string[] = [];
+  const disputedObligationIds: string[] = [];
+  const refundedObligationIds: string[] = [];
+  const newUnpaidItemObligationIds: string[] = [];
+  const reqObIds = [...(job.active_receivable_ids ?? [])];
+  const allRelevantObIds = new Set<string>(reqObIds);
+
+  if (job.status !== "quoted_pending_payment" || !job.active_quote_version_id) {
+    blockers.push({
+      code: "PACKING_OR_QUOTE_NOT_READY",
+      message: `Pick-pack job '${job.job_code}' in status '${job.status}' does not have an active formal quote.`,
+      detail: { job_status: job.status, active_quote_version_id: job.active_quote_version_id },
+    });
+  }
+
+  if (reqObIds.length === 0) {
+    let validZeroPrepaid = false;
+    if (job.active_quote_version_id && job.prepaid_label_info?.verified === true) {
+      const qRow = (
+        await db.query<{ amount_cents: number }>(
+          `SELECT amount_cents FROM dispatch_quote_versions WHERE id = $1`,
+          [job.active_quote_version_id],
+        )
+      ).rows[0];
+      validZeroPrepaid = Boolean(qRow && Number(qRow.amount_cents) === 0);
+    }
+    if (!validZeroPrepaid) {
+      blockers.push({
+        code: "MISSING_DISPATCH_OBLIGATIONS",
+        message: "Outbound dispatch release requires active billable receivable obligations or verified $0 prepaid label quote.",
+      });
+    }
+  } else {
+    const reqObs = (
+      await db.query<{
+        id: string;
+        purpose: string;
+        state: string;
+        applied_payment_intent_id: string | null;
+        free_authorization: Record<string, unknown> | null;
+        quote_expires_at: Date | null;
+        voided_at: Date | null;
+      }>(
+        `SELECT id, purpose, state, applied_payment_intent_id, free_authorization, quote_expires_at, voided_at
+         FROM receivable_obligations
+         WHERE id = ANY($1::uuid[])
+         ORDER BY id ASC${lockSuffix}`,
+        [reqObIds],
+      )
+    ).rows;
+    if (reqObs.length !== reqObIds.length) {
+      blockers.push({
+        code: "MISSING_DISPATCH_OBLIGATIONS",
+        message: "One or more required pack receivable obligations are missing.",
+      });
+    }
+    for (const ob of reqObs) {
+      const settled =
+        !ob.voided_at &&
+        ob.state === "paid" &&
+        (Boolean(ob.applied_payment_intent_id) || Boolean(ob.free_authorization));
+      if (!settled) {
+        if (ob.state === "disputed") {
+          disputedObligationIds.push(ob.id);
+          blockers.push({
+            code: "DISPUTED_OBLIGATION_BLOCKS_DISPATCH",
+            message: `Required obligation '${ob.id}' is disputed; handover blocked pending finance resolution.`,
+            detail: { obligation_id: ob.id, purpose: ob.purpose },
+          });
+        } else if (ob.state === "refunded" || ob.state === "partially_refunded") {
+          refundedObligationIds.push(ob.id);
+          blockers.push({
+            code: "REFUNDED_OBLIGATION_BLOCKS_DISPATCH",
+            message: `Required obligation '${ob.id}' has state '${ob.state}'; dispatch re-locked.`,
+            detail: { obligation_id: ob.id, purpose: ob.purpose, state: ob.state },
+          });
+        } else if (ob.quote_expires_at && ob.quote_expires_at.getTime() <= Date.now()) {
+          unpaidObligationIds.push(ob.id);
+          blockers.push({
+            code: "QUOTE_EXPIRED",
+            message: `Formal pack obligation '${ob.id}' quote expired before settlement.`,
+            detail: { obligation_id: ob.id, purpose: ob.purpose },
+          });
+        } else {
+          unpaidObligationIds.push(ob.id);
+          blockers.push({
+            code: "UNSETTLED_RECEIVABLE_BLOCKS_DISPATCH",
+            message: `Required obligation '${ob.id}' (${ob.purpose}, state=${ob.state}) is unpaid and unwaived.`,
+            detail: { obligation_id: ob.id, purpose: ob.purpose, state: ob.state },
+          });
+        }
+      }
+    }
+  }
+
+  // Also check any additional active obligations linked to this batch or its remaining un-handed-over items
+  const extraObs = (
+    await db.query<{
+      id: string;
+      purpose: string;
+      state: string;
+      applied_payment_intent_id: string | null;
+      free_authorization: Record<string, unknown> | null;
+      warehouse_item_id: string | null;
+    }>(
+      `SELECT id, purpose, state, applied_payment_intent_id, free_authorization, warehouse_item_id
+       FROM receivable_obligations
+       WHERE voided_at IS NULL
+         AND state NOT IN ('cancelled', 'superseded')
+         AND NOT (id = ANY($3::uuid[]))
+         AND (
+           dispatch_batch_id = $1
+           OR (cardinality($2::uuid[]) > 0 AND warehouse_item_id = ANY($2::uuid[]))
+         )
+       ORDER BY id ASC${lockSuffix}`,
+      [job.dispatch_batch_id, remainingItemIds, reqObIds],
+    )
+  ).rows;
+  for (const ob of extraObs) {
+    allRelevantObIds.add(ob.id);
+    const settled = ob.state === "paid" && (Boolean(ob.applied_payment_intent_id) || Boolean(ob.free_authorization));
+    if (!settled) {
+      if (ob.state === "disputed") {
+        disputedObligationIds.push(ob.id);
+        blockers.push({
+          code: "DISPUTED_OBLIGATION_BLOCKS_DISPATCH",
+          message: `Linked item/batch obligation '${ob.id}' is disputed.`,
+          detail: { obligation_id: ob.id, purpose: ob.purpose },
+        });
+      } else if (ob.state === "refunded" || ob.state === "partially_refunded") {
+        refundedObligationIds.push(ob.id);
+        blockers.push({
+          code: "REFUNDED_OBLIGATION_BLOCKS_DISPATCH",
+          message: `Linked item/batch obligation '${ob.id}' is in '${ob.state}' state.`,
+          detail: { obligation_id: ob.id, purpose: ob.purpose },
+        });
+      } else {
+        newUnpaidItemObligationIds.push(ob.id);
+        blockers.push({
+          code: "UNPAID_NEW_OBLIGATIONS_BLOCK_DISPATCH",
+          message: `Unsettled item/batch obligation '${ob.id}' (${ob.purpose}, state=${ob.state}) blocks outbound handover.`,
+          detail: { obligation_id: ob.id, purpose: ob.purpose, warehouse_item_id: ob.warehouse_item_id },
+        });
+      }
+    }
+  }
+
+  // Catch unmaterialized positive storage_fee_accruals on remaining items
+  if (remainingItemIds.length > 0) {
+    const unbilledStorage = (
+      await db.query<{ warehouse_item_id: string; unbilled_cents: number }>(
+        `SELECT a.warehouse_item_id, SUM(a.amount_cents)::int AS unbilled_cents
+         FROM storage_fee_accruals a
+         WHERE a.warehouse_item_id = ANY($1::uuid[])
+           AND NOT EXISTS (
+             SELECT 1 FROM receivable_obligation_sources s
+             WHERE s.source_kind = 'storage_fee_accrual' AND s.source_id = a.id
+           )
+         GROUP BY a.warehouse_item_id
+         HAVING SUM(a.amount_cents) > 0`,
+        [remainingItemIds],
+      )
+    ).rows;
+    if (unbilledStorage.length > 0) {
+      blockers.push({
+        code: "OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH",
+        message: "Remaining items have unmaterialized overdue storage fee accruals that must be billed and settled or waived before handover.",
+        detail: { items: unbilledStorage },
+      });
+    }
+
+    const blockedOrders = (
+      await db.query<{ order_id: string; reason: string }>(
+        `SELECT DISTINCT ol.order_id, COALESCE(ob.reason, 'order_on_hold') AS reason
+         FROM order_line_item_links l
+         JOIN order_lines ol ON ol.id = l.order_line_id
+         JOIN orders o ON o.id = ol.order_id
+         LEFT JOIN order_blocks ob ON ob.order_id = o.id AND ob.resolved_at IS NULL
+         WHERE l.item_id = ANY($1::uuid[])
+           AND l.unlinked_at IS NULL
+           AND (o.state = 'on_hold' OR ob.id IS NOT NULL)
+         LIMIT 5`,
+        [remainingItemIds],
+      )
+    ).rows;
+    if (blockedOrders.length > 0) {
+      blockers.push({
+        code: "ITEM_FROZEN_OR_BLOCKED",
+        message: `Linked order has active hold or block (${blockedOrders[0]!.reason}).`,
+        detail: { blocked_orders: blockedOrders },
+      });
+    }
+
+    const itemHolds = (
+      await db.query<{ id: string; quarantined: boolean; hold_reason: string | null }>(
+        `SELECT w.id,
+                (${itemQuarantineSql}) AS quarantined,
+                (${itemHandlingHoldSql}) AS hold_reason
+         FROM warehouse_items w
+         WHERE w.id = ANY($1::uuid[])
+           AND ((${itemQuarantineSql}) OR (${itemHandlingHoldSql}) IS NOT NULL)`,
+        [remainingItemIds],
+      )
+    ).rows;
+    if (itemHolds.length > 0) {
+      blockers.push({
+        code: "ITEM_FROZEN_OR_BLOCKED",
+        message: "Remaining items are quarantined, restricted, or frozen under stocktake/incident review.",
+        detail: { held_items: itemHolds },
+      });
+    }
+
+    const badCustody = batchItems.filter((r) => !r.released_at && !["received", "stored"].includes(r.custody_state));
+    const missingFromSealedCartons = remainingItemIds.filter((id) => !sealedItemSet.has(id));
+    if (badCustody.length > 0 || sealedCartons.length === 0 || missingFromSealedCartons.length > 0) {
+      blockers.push({
+        code: "PACKING_INCOMPLETE",
+        message: "Remaining outbound items must remain in warehouse custody and be packed in sealed cartons.",
+        detail: {
+          bad_custody_count: badCustody.length,
+          sealed_carton_count: sealedCartons.length,
+          missing_item_count: missingFromSealedCartons.length,
+        },
+      });
+    }
+  } else {
+    blockers.push({
+      code: "PACKING_OR_QUOTE_NOT_READY",
+      message: "No un-handed-over items remain in this pick-pack job.",
+    });
+  }
+
+  if (allRelevantObIds.size > 0) {
+    const relevantIds = [...allRelevantObIds];
+    const approvedRefundObs = (
+      await db.query<{ obligation_id: string }>(
+        `SELECT DISTINCT bra.obligation_id
+         FROM billing_refund_allocations bra
+         JOIN billing_refunds br ON br.id = bra.refund_id
+         WHERE bra.obligation_id = ANY($1::uuid[]) AND br.state = 'approved'`,
+        [relevantIds],
+      )
+    ).rows;
+    for (const r of approvedRefundObs) {
+      if (!refundedObligationIds.includes(r.obligation_id)) {
+        refundedObligationIds.push(r.obligation_id);
+        blockers.push({
+          code: "REFUNDED_OBLIGATION_BLOCKS_DISPATCH",
+          message: `Approved refund is pending execution for linked obligation '${r.obligation_id}'; dispatch re-locked.`,
+          detail: { obligation_id: r.obligation_id },
+        });
+      }
+    }
+
+    const blockingDisputes = (
+      await db.query<{ obligation_id: string; provider_dispute_id: string; state: string }>(
+        `SELECT DISTINCT bpa.obligation_id, bd.provider_dispute_id, bd.state
+         FROM billing_payment_allocations bpa
+         JOIN billing_disputes bd ON bd.payment_intent_id = bpa.payment_intent_id
+         WHERE bpa.obligation_id = ANY($1::uuid[])
+           AND bd.state NOT IN ('won', 'warning_closed', 'resolved_by_staff')`,
+        [relevantIds],
+      )
+    ).rows;
+    for (const d of blockingDisputes) {
+      if (!disputedObligationIds.includes(d.obligation_id)) {
+        disputedObligationIds.push(d.obligation_id);
+        blockers.push({
+          code: "DISPUTED_OBLIGATION_BLOCKS_DISPATCH",
+          message: `Linked payment dispute '${d.provider_dispute_id}' (${d.state}) blocks outbound handover.`,
+          detail: { obligation_id: d.obligation_id, provider_dispute_id: d.provider_dispute_id, state: d.state },
+        });
+      }
+    }
+  }
+
+  return {
+    eligible: blockers.length === 0,
+    job_id: job.id,
+    job_code: job.job_code,
+    dispatch_batch_id: job.dispatch_batch_id,
+    dispatch_batch_state: batch.state,
+    job_status: job.status,
+    active_quote_version_id: job.active_quote_version_id,
+    required_obligation_ids: [...allRelevantObIds],
+    unpaid_obligation_ids: unpaidObligationIds,
+    disputed_obligation_ids: disputedObligationIds,
+    refunded_obligation_ids: refundedObligationIds,
+    new_unpaid_item_obligation_ids: newUnpaidItemObligationIds,
+    sealed_carton_count: sealedCartons.length,
+    remaining_item_count: remainingItemIds.length,
+    handed_over_item_count: handedOverCount,
+    blockers,
+  };
+}
+
+async function syncOutboundDispatchJobsList(
+  db: DB,
+  jobs: Array<{ job_id: string; org_id: string }>,
+): Promise<OutboundReleaseEligibilityResult[]> {
+  const synced: OutboundReleaseEligibilityResult[] = [];
+  for (const row of jobs) {
+    await lock(db, `org:${row.org_id}`);
+    const verdict = await evaluateOutboundJobReleaseEligibility(db, row.job_id, { lockRows: true });
+    if (verdict.eligible && verdict.dispatch_batch_state === "quoted") {
+      await db.query(
+        `UPDATE dispatch_batches SET state = 'paid', revision = revision + 1 WHERE id = $1 AND state = 'quoted'`,
+        [verdict.dispatch_batch_id],
+      );
+      await audit(db, null, "outbound_dispatch_financially_unlocked", "dispatch_batches", verdict.dispatch_batch_id, {
+        job_id: verdict.job_id,
+        obligation_ids: verdict.required_obligation_ids,
+      });
+      verdict.dispatch_batch_state = "paid";
+    } else if (!verdict.eligible && verdict.dispatch_batch_state === "paid") {
+      await db.query(
+        `UPDATE dispatch_batches SET state = 'quoted', revision = revision + 1 WHERE id = $1 AND state = 'paid'`,
+        [verdict.dispatch_batch_id],
+      );
+      await audit(db, null, "outbound_dispatch_relocked", "dispatch_batches", verdict.dispatch_batch_id, {
+        job_id: verdict.job_id,
+        blockers: verdict.blockers,
+      });
+      verdict.dispatch_batch_state = "quoted";
+    }
+    synced.push(verdict);
+  }
+  return synced;
+}
+
+export async function syncOutboundDispatchBatchReleaseFromObligations(
+  db: DB,
+  affectedObligationIds: string[],
+) {
+  if (!affectedObligationIds.length) return [];
+  const jobs = (
+    await db.query<{ job_id: string; org_id: string }>(
+      `SELECT DISTINCT j.id AS job_id, j.org_id
+       FROM outbound_pick_pack_jobs j
+       WHERE j.status NOT IN ('cancelled', 'superseded')
+         AND EXISTS (
+           SELECT 1 FROM receivable_obligations o
+           WHERE o.id = ANY($1::uuid[])
+             AND (
+               o.id = ANY(j.active_receivable_ids)
+               OR o.dispatch_batch_id = j.dispatch_batch_id
+               OR EXISTS (
+                 SELECT 1 FROM dispatch_batch_items bi
+                 WHERE bi.batch_id = j.dispatch_batch_id
+                   AND bi.released_at IS NULL
+                   AND bi.item_id = o.warehouse_item_id
+               )
+             )
+         )
+       ORDER BY j.id ASC`,
+      [affectedObligationIds],
+    )
+  ).rows;
+  return syncOutboundDispatchJobsList(db, jobs);
+}
+
+export async function syncOutboundDispatchBatchReleaseFromItems(
+  db: DB,
+  itemIds: string[],
+) {
+  if (!itemIds.length) return [];
+  const jobs = (
+    await db.query<{ job_id: string; org_id: string }>(
+      `SELECT DISTINCT j.id AS job_id, j.org_id
+       FROM outbound_pick_pack_jobs j
+       JOIN dispatch_batch_items bi ON bi.batch_id = j.dispatch_batch_id
+       WHERE j.status NOT IN ('cancelled', 'superseded')
+         AND bi.released_at IS NULL
+         AND bi.item_id = ANY($1::uuid[])
+       ORDER BY j.id ASC`,
+      [itemIds],
+    )
+  ).rows;
+  return syncOutboundDispatchJobsList(db, jobs);
+}
+
+export async function getOutboundJobReleaseEligibility(db: DB, actor: Actor, jobId: string) {
+  const perms = await computeEffectiveStaffPermissions(db, actor);
+  const permSet = new Set(perms.permissions);
+  guard(
+    permSet.has("logistics.pick_pack") || permSet.has("billing.obligations_manage"),
+    "FORBIDDEN",
+    "Missing 'logistics.pick_pack' or 'billing.obligations_manage' permission.",
+    403,
+  );
+  const job = (
+    await db.query<{ warehouse_id: string }>(`SELECT warehouse_id FROM outbound_pick_pack_jobs WHERE id = $1`, [jobId])
+  ).rows[0];
+  guard(job, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
+  await assertWarehouseAccess(db, actor, job.warehouse_id);
+  return evaluateOutboundJobReleaseEligibility(db, jobId, { lockRows: false });
+}
+
+async function verifyAndSyncOutboundJobReleaseInTx(db: DB, actor: Actor, jobId: string) {
+  await requireStaffPermission(db, actor, "logistics.pick_pack");
+  const job = (
+    await db.query<{ warehouse_id: string; org_id: string }>(
+      `SELECT warehouse_id, org_id FROM outbound_pick_pack_jobs WHERE id = $1`,
+      [jobId],
+    )
+  ).rows[0];
+  guard(job, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
+  await assertWarehouseAccess(db, actor, job.warehouse_id);
+  await lock(db, `org:${job.org_id}`);
+
+  const verdict = await evaluateOutboundJobReleaseEligibility(db, jobId, { lockRows: true });
+  if (verdict.eligible && verdict.dispatch_batch_state === "quoted") {
+    await db.query(
+      `UPDATE dispatch_batches SET state = 'paid', revision = revision + 1 WHERE id = $1 AND state = 'quoted'`,
+      [verdict.dispatch_batch_id],
+    );
+    await audit(db, actor, "outbound_dispatch_financially_unlocked", "dispatch_batches", verdict.dispatch_batch_id, {
+      job_id: verdict.job_id,
+      obligation_ids: verdict.required_obligation_ids,
+    });
+    verdict.dispatch_batch_state = "paid";
+  } else if (!verdict.eligible && verdict.dispatch_batch_state === "paid") {
+    await db.query(
+      `UPDATE dispatch_batches SET state = 'quoted', revision = revision + 1 WHERE id = $1 AND state = 'paid'`,
+      [verdict.dispatch_batch_id],
+    );
+    await audit(db, actor, "outbound_dispatch_relocked", "dispatch_batches", verdict.dispatch_batch_id, {
+      job_id: verdict.job_id,
+      blockers: verdict.blockers,
+    });
+    verdict.dispatch_batch_state = "quoted";
+  }
+  return verdict;
+}
+
+export async function assertOutboundJobReadyForHandover(db: DB, actor: Actor, jobId: string) {
+  const verdict = await verifyAndSyncOutboundJobReleaseInTx(db, actor, jobId);
+  if (!verdict.eligible) {
+    const primary = verdict.blockers[0]!;
+    throw new Problem(primary.code, primary.message, 409);
+  }
+  return verdict;
+}
+
+export async function assertOutboundJobReadyForHandoverIsolated(actor: Actor, jobId: string) {
+  const verdict = await transaction((db) => verifyAndSyncOutboundJobReleaseInTx(db, actor, jobId));
+  if (!verdict.eligible) {
+    const primary = verdict.blockers[0]!;
+    throw new Problem(primary.code, primary.message, 409);
+  }
+  return verdict;
 }
 
 export async function listCustomerOutboundShipments(db: DB, actor: Actor) {
