@@ -448,6 +448,12 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.REPORT_PUBLISH_STORAGE_VERIFY_FAILED", "Candidate artifact failed object storage existence, byte signature, or SHA-256 verification; publish was safely aborted without state change.", "正式发布前对象存储文件存在性、PDF 文件头或 SHA-256 哈希核验失败，系统已阻断提交并保持订单与免费仓储状态未变更。"),
   entry("error.REPORT_COMPLETENESS_BLOCKED", "Resolve open inspection workbench exceptions or blocking flags before one-click report generation.", "请先关闭未解决的质检工作台异常或订单阻断项，再一键生成并提交候选报告。"),
   entry("error.REPORT_QA_RETURN_NOT_OPEN", "This targeted QA return item is not in an actionable state for resolution or QA verification.", "该 QA 定向退回项当前状态不允许执行此补正或验证操作。"),
+  // Wave 56 Customer Report Center, Controlled Sharing, Verification & Public Samples Error Codes
+  entry("error.REPORT_PUBLISHED_VARIANT_NOT_FOUND", "The requested published report format or language variant is not available yet.", "尚未找到所请求的已发布报告文件或对应语言版本。"),
+  entry("error.REPORT_LOCALE_ALREADY_DELIVERED", "This language variant has already been published on the current report version.", "当前报告版本已交付该语言版本，无需重复申请。"),
+  entry("error.REPORT_LOCALE_REQUEST_ALREADY_OPEN", "A supplemental language request for this report and locale is already in progress.", "该报告的此语言补充申请已提交且正在处理中，请勿重复提交。"),
+  entry("error.REPORT_SHARE_UNAVAILABLE", "This shared report link is invalid, expired, or has been revoked.", "该共享报告链接无效、已过期或已被客户撤销。"),
+  entry("error.REPORT_SHARE_ALREADY_REVOKED", "This shared report link has already been revoked.", "该共享报告链接已被撤销，无法重复操作。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

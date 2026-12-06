@@ -398,6 +398,27 @@ export function ReportGuide() {
   const hrefFor = (base: string) => localizePublicPath(base, locale);
   const [showAnnotations, setShowAnnotations] = useState(true);
   const [lightbox, setLightbox] = useState<LightboxItem | null>(null);
+  const [liveSamples, setLiveSamples] = useState<Array<{
+    sample_code: string;
+    service_kind: string;
+    locale: string;
+    sample_badge_en: string;
+    sample_badge_zh: string;
+    pdf_page_count: number;
+    online_html_url: string;
+    pdf_url: string;
+  }>>([]);
+
+  useEffect(() => {
+    fetch("/api/v1/public/sample-reports", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload) => {
+        if (payload && Array.isArray(payload.items)) {
+          setLiveSamples(payload.items);
+        }
+      })
+      .catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     if (!lightbox) return;
@@ -1045,6 +1066,42 @@ export function ReportGuide() {
                 {isZh ? "立即创建委托 →" : "Start an Inspection →"}
               </Link>
             </div>
+          </div>
+
+          <div id="live-bilingual-samples" style={{ marginTop: 18 }}>
+            <h4 style={{ margin: "0 0 8px", color: "#102038" }}>
+              {isZh
+                ? "三类服务双语公开示例文件（测试演示数据 · TEST SAMPLE）"
+                : "Live Bilingual Sample Deliverables Across All 3 Services (TEST SAMPLE FIXTURES)"}
+            </h4>
+            <p className="small muted" style={{ marginTop: 0 }}>
+              {isZh
+                ? "以下公开示例直接由系统 A4 HTML/PDF 同源渲染引擎生成并明确标记“测试样例”，仅供演示字段与排版。"
+                : "Generated directly by QC Warehouse's same-source A4 HTML/PDF engine and explicitly marked as non-commercial test samples."}
+            </p>
+            {liveSamples.length > 0 ? (
+              <div className="grid cols3" style={{ gap: 12 }}>
+                {liveSamples.map((smp) => (
+                  <div key={smp.sample_code} className="def" style={{ padding: 12 }}>
+                    <div><span className="tag yellow">{isZh ? smp.sample_badge_zh : smp.sample_badge_en}</span></div>
+                    <strong style={{ display: "block", marginTop: 6 }}>{smp.service_kind} · {smp.locale}</strong>
+                    <span className="small muted">{smp.sample_code} · {smp.pdf_page_count}p PDF</span>
+                    <div className="row flexwrap" style={{ gap: 8, marginTop: 8 }}>
+                      <a className="button sm" href={smp.online_html_url} target="_blank" rel="noreferrer">
+                        {isZh ? "在线 HTML 示例" : "Online HTML"}
+                      </a>
+                      <a className="button sm" href={smp.pdf_url} target="_blank" rel="noreferrer">
+                        {isZh ? "下载 A4 PDF" : "Download A4 PDF"}
+                      </a>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="small muted" style={{ margin: 0 }}>
+                {isZh ? "三类服务（Standard / Comparison / Golden Sample）双语 PDF 示例可通过后台种子初始化后实时提供下载。" : "Live bilingual HTML/PDF downloads for all three services appear here once initialized."}
+              </p>
+            )}
           </div>
         </section>
       </article>

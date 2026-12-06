@@ -1583,14 +1583,19 @@ export async function publishBusinessReportReleaseIsolated(
       };
     }
     if (releaseKind === "supplemental_locale") {
-      if (!priorInitial || String(priorInitial.fact_version_id) !== currentFact.id) {
+      const hasCurrentFactPrimaryRelease = priorReleases.some(
+        (r) =>
+          String(r.fact_version_id) === currentFact.id &&
+          (r.release_kind === "initial_delivery" || r.release_kind === "amendment"),
+      );
+      if (!priorInitial || !hasCurrentFactPrimaryRelease) {
         return {
           already_published: false as const,
           precheck_error: {
             code: "REPORT_LOCALE_QA_INCOMPLETE",
             status: 409,
-            message: "Supplemental locale release requires an existing initial_delivery on the current frozen fact version.",
-            details: { has_initial_delivery: Boolean(priorInitial) },
+            message: "Supplemental locale release requires an existing initial_delivery or amendment release on the current frozen fact version.",
+            details: { has_initial_delivery: Boolean(priorInitial), has_current_base_release: hasCurrentFactPrimaryRelease },
           },
           businessReport,
           currentFact,
@@ -2186,6 +2191,20 @@ export async function publishBusinessReportReleaseIsolated(
           actor.id,
           input.notes ?? null,
         ],
+      );
+
+      // Automatically fulfill matching customer supplemental locale requests delivered by this release.
+      await db.query(
+        `UPDATE customer_report_locale_requests
+         SET status = 'fulfilled',
+             fulfilled_release_id = $3,
+             fulfilled_at = now(),
+             handled_by = $4,
+             updated_at = now()
+         WHERE business_report_id = $1
+           AND status IN ('requested', 'in_progress')
+           AND requested_locale = ANY($2::text[])`,
+        [prep.businessReport.id, prep.targetLocales, releaseId, actor.id],
       );
 
       if (prep.releaseKind === "initial_delivery") {

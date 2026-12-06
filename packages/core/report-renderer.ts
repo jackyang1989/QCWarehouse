@@ -7,6 +7,8 @@ import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf
 import { z } from "zod";
 import { pool, transaction, type DB } from "../db";
 import { audit, guard, one, uuid, type Actor } from "./common";
+import { appOrigin } from "./auth";
+import { encodeQrMatrix, renderQrSvg } from "./qr-code";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { assertProductionStorageAllowed, type ObjectStorageProvider } from "./object-storage";
 import { requireStaffPermission } from "./rbac-admin";
@@ -190,6 +192,9 @@ export interface CanonicalRenderDocument {
     created_at: string;
   }>;
   warnings: string[];
+  verification_path?: string;
+  is_test_sample?: boolean;
+  sample_badge?: string;
 }
 
 function escapeHtml(raw: string): string {
@@ -574,6 +579,8 @@ export function buildCanonicalRenderDocument(params: {
   factVersion: number;
   factHash: string;
   translationSnapshot?: Array<Record<string, unknown>> | null;
+  isTestSample?: boolean;
+  sampleBadge?: string | null;
 }): { document: CanonicalRenderDocument; source_document_hash: string } {
   const { template, locale, facts, factVersionId, factVersion, factHash } = params;
   const copy = template.copy_bundle[locale] ?? template.copy_bundle["en-US"] ?? template.copy_bundle["zh-CN"];
@@ -803,6 +810,12 @@ export function buildCanonicalRenderDocument(params: {
     warnings.push("PARTIAL_SAMPLING_UNINSPECTED_CUSTODY_PRESENT");
   }
 
+  const rawReportCode = formatMissing(facts.business_report_code);
+  const verificationPath =
+    !params.isTestSample && /^RB-[A-Z0-9-]{4,60}$/.test(rawReportCode)
+      ? `/verify/report/${rawReportCode}`
+      : undefined;
+
   const document: CanonicalRenderDocument = {
     renderer_version: REPORT_RENDERER_VERSION,
     locale,
@@ -814,7 +827,7 @@ export function buildCanonicalRenderDocument(params: {
     fact_version_id: factVersionId,
     fact_version: factVersion,
     fact_hash: factHash,
-    report_code: formatMissing(facts.business_report_code),
+    report_code: rawReportCode,
     order_public_no: formatMissing(scope.order_public_no),
     category_slug: formatMissing(scope.category_slug),
     offer_sku_code: formatMissing(scope.offer_sku_code),
@@ -849,6 +862,13 @@ export function buildCanonicalRenderDocument(params: {
     benchmarks,
     benchmark_callout_events: benchmarkCalloutEvents,
     warnings,
+    ...(verificationPath ? { verification_path: verificationPath } : {}),
+    ...(params.isTestSample
+      ? {
+          is_test_sample: true,
+          ...(params.sampleBadge ? { sample_badge: params.sampleBadge } : {}),
+        }
+      : {}),
   };
 
   return { document, source_document_hash: sha256Canonical(document) };
@@ -963,8 +983,26 @@ export function renderReportHtml(
     sectionHtmlParts.push(`<section data-section="${escapeHtml(sec.key)}"><h2>${escapeHtml(sec.title)}</h2>${body}</section>`);
   }
 
-  const watermarkHtml = doc.page_config.watermark_text
-    ? `<div class="watermark">${escapeHtml(doc.page_config.watermark_text)}</div>`
+  const watermarkText = doc.is_test_sample
+    ? (doc.sample_badge ?? (isZh ? "测试样例 · TEST SAMPLE" : "SAMPLE / TEST DATA — NOT A COMMERCIAL ORDER"))
+    : doc.page_config.watermark_text;
+  const watermarkHtml = watermarkText
+    ? `<div class="watermark">${escapeHtml(watermarkText)}</div>`
+    : "";
+  const sampleBannerHtml = doc.is_test_sample
+    ? `<div class="notice" data-test-sample="true"><strong>${escapeHtml(doc.sample_badge ?? (isZh ? "公开测试样例（仅用于版式与字段演示）" : "PUBLIC TEST SAMPLE (Demonstration Only — Non-Commercial Fixture)"))}</strong></div>`
+    : "";
+  const verifyUrl = doc.verification_path ? `${appOrigin()}${doc.verification_path}` : null;
+  const verifyQrSvg = verifyUrl
+    ? renderQrSvg(verifyUrl, {
+        pxSize: 72,
+        label: isZh ? `验真二维码 ${doc.report_code}` : `Verification QR ${doc.report_code}`,
+      })
+    : null;
+  const verifyFooterHtml = verifyUrl
+    ? `<div class="verify-box" style="display:flex;align-items:center;gap:10px;margin-top:8px;">${
+        verifyQrSvg ?? ""
+      }<div><strong>${isZh ? "官方验真链接" : "Official Verification"}</strong><br><a href="${escapeHtml(verifyUrl)}">${escapeHtml(verifyUrl)}</a></div></div>`
     : "";
 
   const html = [
@@ -990,9 +1028,9 @@ export function renderReportHtml(
     `</style></head>`,
     `<body data-source-document-hash="${escapeHtml(sourceDocumentHash)}" data-template-version="${escapeHtml(doc.template_semantic_version)}" data-locale="${escapeHtml(doc.locale)}">`,
     watermarkHtml,
-    `<header class="doc-header"><div>${escapeHtml(headerText)}</div><h1>${escapeHtml(doc.copy.report_title)}</h1><div>${escapeHtml(doc.copy.subtitle)}</div></header>`,
+    `<header class="doc-header"><div>${escapeHtml(headerText)}</div><h1>${escapeHtml(doc.copy.report_title)}</h1><div>${escapeHtml(doc.copy.subtitle)}</div>${sampleBannerHtml}</header>`,
     `<main>${sectionHtmlParts.join("")}</main>`,
-    `<footer class="doc-footer">${escapeHtml(footerText)} · Source Hash: ${escapeHtml(sourceDocumentHash)}</footer>`,
+    `<footer class="doc-footer"><div>${escapeHtml(footerText)} · Source Hash: ${escapeHtml(sourceDocumentHash)}</div>${verifyFooterHtml}</footer>`,
     `</body></html>`,
   ].join("\n");
 
@@ -1183,11 +1221,14 @@ export async function renderReportPdf(
       thickness: 0.75,
       color: primaryColor,
     });
-    if (doc.page_config.watermark_text) {
-      drawTextRunLine(p, doc.page_config.watermark_text, {
-        x: pageWidth * 0.22,
+    const wmText = doc.is_test_sample
+      ? (doc.sample_badge ?? (isZh ? "测试样例 · TEST SAMPLE" : "SAMPLE / TEST DATA"))
+      : doc.page_config.watermark_text;
+    if (wmText) {
+      drawTextRunLine(p, wmText, {
+        x: pageWidth * 0.16,
         y: pageHeight * 0.5,
-        size: 26,
+        size: doc.is_test_sample ? 18 : 26,
         isBold: true,
         color: rgb(0.9, 0.9, 0.9),
       });
@@ -1251,6 +1292,63 @@ export async function renderReportPdf(
       : `SourceDocHash: ${sourceDocumentHash} | FactHash: ${doc.fact_hash}`,
     { size: 7.5, color: rgb(0.4, 0.45, 0.52) },
   );
+  if (doc.is_test_sample) {
+    drawTextLines(
+      doc.sample_badge ??
+        (isZh ? "[公开测试样例] 仅供格式与服务示例参考，非真实客户委托" : "[PUBLIC TEST SAMPLE] Demonstration Only - Non-Commercial Fixture"),
+      { size: 8.5, bold: true, color: accentColor },
+    );
+  }
+  if (doc.verification_path) {
+    const verifyUrl = `${appOrigin()}${doc.verification_path}`;
+    const qrMatrix = encodeQrMatrix(verifyUrl);
+    if (qrMatrix) {
+      const boxPt = 44;
+      ensureSpace(boxPt + 10);
+      const cellPt = boxPt / (qrMatrix.length + 4);
+      const qrTopY = y;
+      page.drawRectangle({
+        x: m.left,
+        y: qrTopY - boxPt,
+        width: boxPt,
+        height: boxPt,
+        color: rgb(1, 1, 1),
+        borderColor: rgb(0.8, 0.85, 0.9),
+        borderWidth: 0.5,
+      });
+      for (let r = 0; r < qrMatrix.length; r++) {
+        for (let c = 0; c < qrMatrix[r].length; c++) {
+          if (qrMatrix[r][c]) {
+            page.drawRectangle({
+              x: m.left + (c + 2) * cellPt,
+              y: qrTopY - (r + 3) * cellPt,
+              width: cellPt,
+              height: cellPt,
+              color: rgb(0.06, 0.09, 0.16),
+            });
+          }
+        }
+      }
+      drawTextRunLine(
+        page,
+        isZh ? `官方扫码/网址验真 (${doc.report_code}):` : `Official Verification QR & URL (${doc.report_code}):`,
+        { x: m.left + boxPt + 10, y: qrTopY - 14, size: 8, isBold: true, color: primaryColor },
+      );
+      drawTextRunLine(page, verifyUrl, {
+        x: m.left + boxPt + 10,
+        y: qrTopY - 26,
+        size: 7.5,
+        isBold: false,
+        color: accentColor,
+      });
+      y = qrTopY - boxPt - 6;
+    } else {
+      drawTextLines(isZh ? `官方验真网址：${verifyUrl}` : `Official Verify URL: ${verifyUrl}`, {
+        size: 7.5,
+        color: accentColor,
+      });
+    }
+  }
   y -= 6;
 
   for (const sec of doc.sections) {
@@ -1438,7 +1536,7 @@ export async function renderReportPdf(
   return { bytes, sha256, byte_length: bytes.length, page_count: totalPages };
 }
 
-async function resolveTemplateSnapshotForVariant(
+export async function resolveTemplateSnapshotForVariant(
   db: DB,
   templateVersionRef: string | null | undefined,
   reportKind: string,
@@ -1493,7 +1591,7 @@ async function resolveTemplateSnapshotForVariant(
   };
 }
 
-async function resolveRenderWriteStorage(db: Pick<DB, "query">): Promise<{
+export async function resolveRenderWriteStorage(db: Pick<DB, "query">): Promise<{
   provider: ObjectStorageProvider | null;
   instance: StorageInstanceRow | null;
 }> {

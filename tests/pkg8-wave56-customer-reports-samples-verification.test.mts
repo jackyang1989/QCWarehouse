@@ -1,0 +1,914 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { after, before, test } from "node:test";
+
+const target = process.env.TEST_DATABASE_URL;
+assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
+const targetUrl = URL.parse(target);
+assert(targetUrl && ["postgres:", "postgresql:"].includes(targetUrl.protocol), "Expected a PostgreSQL test URL.");
+const databaseName = decodeURIComponent(targetUrl.pathname.slice(1));
+assert(/^qcw_test(?:-[a-z0-9-]+)?$/.test(databaseName), "Use a dedicated qcw_test database.");
+const appDatabase = process.env.DATABASE_URL ? URL.parse(process.env.DATABASE_URL) : null;
+assert.notEqual(
+  databaseName,
+  appDatabase && decodeURIComponent(appDatabase.pathname.slice(1)),
+  "The test database must be separate from the application database.",
+);
+
+process.env.DATABASE_URL = target;
+process.env.QCW_DEMO = "1";
+process.env.NODE_ENV = "test";
+const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
+
+const { handle } = await import("../packages/core/http");
+const { pool } = await import("../packages/db");
+const { S3CompatibleStorageProvider, canonicalizeQuery } = await import("../packages/core/object-storage");
+const { registerRuntimeObjectStorageProvider } = await import("../packages/core/storage-service");
+const { registerTestAllowedStorageEndpointOrigin } = await import("../packages/core/storage-hub");
+const { executeReportRenderJobIsolated } = await import("../packages/core/report-renderer");
+const { localizeErrorCode } = await import("../packages/core/i18n/messages");
+
+const ACCESS_KEY = "QCWW56TESTKEY";
+const SECRET_KEY = "qcw-w56-report-secret-0123456789abcdef";
+const REGION = "auto";
+const BUCKET = "qcw-w56-reports";
+const s3Store = new Map<string, { body: Buffer; contentType: string; etag: string; versionId: string }>();
+
+function verifySigV4W56(req: IncomingMessage, fullUrl: URL, payload: Buffer): boolean {
+  const auth = req.headers.authorization;
+  if (typeof auth === "string" && auth.startsWith("AWS4-HMAC-SHA256 ")) {
+    const credMatch = auth.match(/Credential=([^,]+)/);
+    const shMatch = auth.match(/SignedHeaders=([^,]+)/);
+    const sigMatch = auth.match(/Signature=([a-f0-9]+)/);
+    if (!credMatch || !shMatch || !sigMatch) return false;
+    const [accessKey, dateStamp, region, service, reqType] = credMatch[1].split("/");
+    if (accessKey !== ACCESS_KEY || region !== REGION || service !== "s3" || reqType !== "aws4_request") return false;
+    const amzDate = String(req.headers["x-amz-date"] ?? "");
+    const payloadHash = String(req.headers["x-amz-content-sha256"] ?? "");
+    if (payloadHash !== "UNSIGNED-PAYLOAD" && payloadHash !== createHash("sha256").update(payload).digest("hex")) return false;
+    const signedKeys = shMatch[1].split(";");
+    const canonicalHeaders = signedKeys.map((k) => `${k}:${String(req.headers[k] ?? "").trim()}\n`).join("");
+    const canonicalRequest = [
+      (req.method ?? "GET").toUpperCase(),
+      fullUrl.pathname,
+      canonicalizeQuery(fullUrl.searchParams),
+      canonicalHeaders,
+      shMatch[1],
+      payloadHash,
+    ].join("\n");
+    const scope = `${dateStamp}/${region}/s3/aws4_request`;
+    const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, createHash("sha256").update(canonicalRequest).digest("hex")].join("\n");
+    const kDate = createHmac("sha256", `AWS4${SECRET_KEY}`).update(dateStamp).digest();
+    const kRegion = createHmac("sha256", kDate).update(region).digest();
+    const kService = createHmac("sha256", kRegion).update("s3").digest();
+    const kSigning = createHmac("sha256", kService).update("aws4_request").digest();
+    return createHmac("sha256", kSigning).update(stringToSign).digest("hex") === sigMatch[1];
+  }
+  return false;
+}
+
+const s3Server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+  const chunks: Buffer[] = [];
+  for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+  const payload = Buffer.concat(chunks);
+  const fullUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+  if (!verifySigV4W56(req, fullUrl, payload)) {
+    res.writeHead(403);
+    res.end("SignatureDoesNotMatch");
+    return;
+  }
+  const key = decodeURIComponent(fullUrl.pathname.replace(/^\/+/, ""));
+  if (req.method === "PUT") {
+    const etag = `"${createHash("md5").update(payload).digest("hex")}"`;
+    const versionId = `v-${randomUUID().slice(0, 8)}`;
+    s3Store.set(key, {
+      body: payload,
+      contentType: String(req.headers["content-type"] ?? "application/octet-stream"),
+      etag,
+      versionId,
+    });
+    res.writeHead(200, { etag, "x-amz-version-id": versionId });
+    res.end();
+    return;
+  }
+  if (req.method === "HEAD") {
+    const obj = s3Store.get(key);
+    if (!obj) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      "content-length": String(obj.body.length),
+      "content-type": obj.contentType,
+      etag: obj.etag,
+      "x-amz-version-id": obj.versionId,
+    });
+    res.end();
+    return;
+  }
+  if (req.method === "GET") {
+    const obj = s3Store.get(key);
+    if (!obj) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      "content-length": String(obj.body.length),
+      "content-type": obj.contentType,
+      etag: obj.etag,
+      "x-amz-version-id": obj.versionId,
+    });
+    res.end(obj.body);
+    return;
+  }
+  if (req.method === "DELETE") {
+    s3Store.delete(key);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  res.writeHead(405);
+  res.end();
+});
+
+function sha256(val: string | Buffer): string {
+  return createHash("sha256").update(val).digest("hex");
+}
+
+class Client {
+  private jar = new Map<string, string>();
+  async fetchRaw(
+    reqPath: string,
+    body?: unknown,
+    method = body === undefined ? "GET" : "POST",
+    expected = 200,
+    key = randomUUID(),
+  ) {
+    const csrf = this.jar.get("qcw_csrf");
+    const req = new Request(`${appOrigin}/api/v1${reqPath}`, {
+      method,
+      headers: {
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(this.jar.size ? { cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ") } : {}),
+        ...(method === "GET" || !csrf ? {} : { "x-csrf-token": csrf }),
+        ...(method === "GET" ? {} : { "idempotency-key": key }),
+        origin: appOrigin,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const res = await handle(req, reqPath.split("?")[0]);
+    for (const h of res.headers.getSetCookie?.() ?? []) {
+      const [kv] = h.split(";");
+      const i = kv.indexOf("=");
+      const k = kv.slice(0, i);
+      const v = kv.slice(i + 1);
+      if (v) this.jar.set(k, v);
+      else this.jar.delete(k);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    assert.equal(
+      res.status,
+      expected,
+      `${method} ${reqPath}: expected ${expected}, got ${res.status} (${buf.toString("utf8").slice(0, 500)})`,
+    );
+    return { status: res.status, headers: res.headers, buffer: buf };
+  }
+
+  async fetch(
+    reqPath: string,
+    body?: unknown,
+    method = body === undefined ? "GET" : "POST",
+    expected = 200,
+    key = randomUUID(),
+  ) {
+    const raw = await this.fetchRaw(reqPath, body, method, expected, key);
+    const text = raw.buffer.toString("utf8");
+    const data = text ? JSON.parse(text) : {};
+    return { status: raw.status, headers: raw.headers, body: data };
+  }
+
+  async loginEmail(email: string, withMfa = true) {
+    const start = await this.fetch("/auth/otp/request", { email }, "POST", 202);
+    await this.fetch("/auth/otp/verify", {
+      challenge_id: start.body.challenge_id,
+      code: start.body.demo_code,
+    });
+    const cookie = this.jar.get("session");
+    if (cookie) {
+      await pool.query(`UPDATE sessions SET mfa_at = ${withMfa ? "now()" : "NULL"} WHERE token_hash = $1`, [
+        sha256(cookie),
+      ]);
+    }
+  }
+}
+
+async function createEmailLogin(userId: string, email: string) {
+  const emailId = randomUUID();
+  await pool.query(
+    `INSERT INTO user_emails (id, user_id, original_email, normalized_email, is_primary, login_enabled, verified_at)
+     VALUES ($1, $2, $3::text, $4::citext, true, true, now())`,
+    [emailId, userId, email, email],
+  );
+  await pool.query(
+    `INSERT INTO auth_identities (id, user_id, email_id, provider, issuer, subject, status, linked_at)
+     VALUES ($1, $2, $3, 'email_otp', 'qcwarehouse', $4, 'active', now())`,
+    [randomUUID(), userId, emailId, emailId],
+  );
+}
+
+async function createStaff(roles: string[], prefix: string, allowedWarehouses?: string[]) {
+  const userId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'zh-CN', 'active')`, [
+    userId,
+    `${prefix} Staff`,
+  ]);
+  await createEmailLogin(userId, email);
+  for (const r of roles) {
+    await pool.query(`INSERT INTO staff_roles (user_id, role) VALUES ($1, $2)`, [userId, r]);
+  }
+  if (allowedWarehouses) {
+    await pool.query(
+      `INSERT INTO staff_profiles (user_id, employee_no, work_email, employment_status, account_security_status, preferred_locale, allowed_warehouse_ids)
+       VALUES ($1, $2, $3, 'active', 'active', 'zh-CN', $4::text[])`,
+      [userId, `EMP56-${userId.slice(0, 6)}`, email, allowedWarehouses],
+    );
+  }
+  const client = new Client();
+  await client.loginEmail(email, true);
+  return { client, userId };
+}
+
+async function createCustomer(prefix: string) {
+  const userId = randomUUID();
+  const orgId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'en-US', 'active')`, [
+    userId,
+    `Customer ${prefix}`,
+  ]);
+  await pool.query(`INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')`, [orgId, `Org ${prefix}`]);
+  await pool.query(`INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')`, [userId, orgId]);
+  await pool.query(
+    `INSERT INTO customer_receiving_profiles (org_id, user_id, receiving_code)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (user_id) DO NOTHING`,
+    [orgId, userId, `RCW56${userId.slice(0, 6).toUpperCase()}`],
+  );
+  await createEmailLogin(userId, email);
+  const client = new Client();
+  await client.loginEmail(email, false);
+  return { client, userId, orgId };
+}
+
+function extractPdfText(pdfBytes: Buffer): string {
+  const pyScript = [
+    "import sys, io",
+    "from pypdf import PdfReader",
+    "r = PdfReader(io.BytesIO(sys.stdin.buffer.read()))",
+    "print('\\n'.join((p.extract_text() or '') for p in r.pages))",
+  ].join("; ");
+  return execFileSync("python3", ["-c", pyScript], { input: pdfBytes, encoding: "utf8" });
+}
+
+let tplAdmin: Awaited<ReturnType<typeof createStaff>>;
+let reviewerA: Awaited<ReturnType<typeof createStaff>>;
+let inspectorA: Awaited<ReturnType<typeof createStaff>>;
+let translatorA: Awaited<ReturnType<typeof createStaff>>;
+let superAdmin: Awaited<ReturnType<typeof createStaff>>;
+let custA: Awaited<ReturnType<typeof createCustomer>>;
+let custB: Awaited<ReturnType<typeof createCustomer>>;
+
+let whId: string;
+let locId: string;
+let tplRef: { offer_id: string; category_id: string; template_version_id: string };
+
+let enOrderId: string;
+let enLineId: string;
+let enTaskId: string;
+let enReportId: string;
+let enReportCode: string;
+let enV1PdfSha256: string;
+let enV1ReleaseId: string;
+let enV1ReleaseCode: string;
+
+let draftReportId: string;
+let draftReportCode: string;
+
+before(async () => {
+  await new Promise<void>((resolve) => s3Server.listen(0, "127.0.0.1", resolve));
+  const addr = s3Server.address();
+  assert(addr && typeof addr === "object");
+  const s3Endpoint = `http://127.0.0.1:${addr.port}`;
+  registerTestAllowedStorageEndpointOrigin(s3Endpoint);
+
+  const actual = await pool.query<{ name: string }>(`SELECT current_database() AS name`);
+  assert.equal(actual.rows[0].name, databaseName);
+  await pool.query(`DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;`);
+  for (const args of [
+    ["--env-file-if-exists=.env", "scripts/migrate.mjs"],
+    ["--env-file-if-exists=.env", "--import", "tsx", "scripts/demo.ts"],
+  ]) {
+    execFileSync(process.execPath, args, { env: process.env, stdio: "pipe" });
+  }
+  await pool.query(`DELETE FROM verification_challenges WHERE target_email::text = ANY($1::text[])`, [
+    ["admin", "receiving", "inspector"].map((n) => `${n}@qcw.test`),
+  ]);
+
+  registerRuntimeObjectStorageProvider(
+    new S3CompatibleStorageProvider({
+      providerKey: "w56-test-s3",
+      providerType: "cloudflare_r2",
+      endpoint: s3Endpoint,
+      region: REGION,
+      bucket: BUCKET,
+      accessKeyId: ACCESS_KEY,
+      secretAccessKey: SECRET_KEY,
+      addressingStyle: "path",
+      allowInsecureLoopbackForTest: true,
+    }),
+  );
+
+  tplRef = (
+    await pool.query<{ offer_id: string; category_id: string; template_version_id: string }>(
+      `SELECT ot.offer_id, ot.category_id, ot.template_version_id
+       FROM offer_templates ot
+       JOIN service_types st ON st.id = ot.service_type_id
+       JOIN template_versions tv ON tv.id = ot.template_version_id
+       WHERE st.code = 'inspection' AND tv.state = 'PUBLISHED' AND tv.template_key = 'apparel-inspection'
+       LIMIT 1`,
+    )
+  ).rows[0]!;
+
+  whId = randomUUID();
+  locId = randomUUID();
+  await pool.query(
+    `INSERT INTO warehouses (id, warehouse_code, name_zh, name_en, status, accept_new_orders, accept_inbound_transit, allow_fulfillment, allow_dispatch)
+     VALUES ($1, $2, '深圳56交付仓', 'Shenzhen W56 Delivery Hub', 'active', true, true, true, true)`,
+    [whId, `WH56-${whId.slice(0, 4)}`],
+  );
+  await pool.query(
+    `INSERT INTO storage_locations (id, code, zone, capacity, active, warehouse_id)
+     VALUES ($1, $2, 'post_inspection', 500, true, $3)`,
+    [locId, `LOC56-${locId.slice(0, 4)}`, whId],
+  );
+
+  superAdmin = await createStaff(["super_admin"], "sa-220", [whId]);
+  tplAdmin = await createStaff(["template_admin"], "tpla-220", [whId]);
+  reviewerA = await createStaff(["reviewer"], "rev-220", [whId]);
+  inspectorA = await createStaff(["inspector"], "insp-220", [whId]);
+  translatorA = await createStaff(["inspector"], "trans-220", [whId]);
+  custA = await createCustomer("custA-220");
+  custB = await createCustomer("custB-220");
+
+  // Seed & publish all five report templates cleanly under SoD
+  const seeded = await tplAdmin.client.fetch("/staff/admin/report-templates/seed", {}, "POST", 201);
+  for (const t of seeded.body.templates as Array<{ version_id: string }>) {
+    await tplAdmin.client.fetch(`/staff/admin/report-templates/versions/${t.version_id}/submit`, {}, "POST", 200);
+    await reviewerA.client.fetch(`/staff/admin/report-templates/versions/${t.version_id}/publish`, {}, "POST", 200);
+  }
+
+  // Create en-US only order for Customer A + formula-like measurement note to test CSV sanitization + 15d free storage
+  enOrderId = randomUUID();
+  enLineId = randomUUID();
+  const pkgId = randomUUID();
+  const expId = randomUUID();
+  const itemId = randomUUID();
+  const linkId = randomUUID();
+  enTaskId = randomUUID();
+
+  await pool.query(
+    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, commercial_snapshot)
+     VALUES ($1, $2, $3, $4, 'inspecting', 1, 9900, 'USD', now(),
+             '{"report_locale_set":["en-US"],"primary_report_locale":"en-US","storage_policy_snapshot":{"free_days":15,"timezone":"Asia/Shanghai","policy_version":"2026-w56"}}'::jsonb)`,
+    [enOrderId, custA.orgId, custA.userId, `QW56EN${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`],
+  );
+  await pool.query(
+    `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
+     VALUES ($1, $2, $3, $4, $5, $6, 1, '{}'::jsonb, '{}'::jsonb)`,
+    [enLineId, custA.orgId, enOrderId, tplRef.offer_id, tplRef.category_id, tplRef.template_version_id],
+  );
+  await pool.query(
+    `INSERT INTO expected_items (id, order_line_id, position, declared_fields, in_scope)
+     VALUES ($1, $2, 1, '{"name":"Jacket-W56"}'::jsonb, true)`,
+    [expId, enLineId],
+  );
+  await pool.query(
+    `INSERT INTO packages (id, code, org_id, warehouse_id, location_id, received_by, received_at, state, outer_condition, unpack_status)
+     VALUES ($1, $2, $3, $4, $5, $6, now(), 'stored', 'intact', 'contents_mapped')`,
+    [pkgId, `P56-${pkgId.slice(0, 6).toUpperCase()}`, custA.orgId, whId, locId, superAdmin.userId],
+  );
+  await pool.query(
+    `INSERT INTO warehouse_items (id, code, org_id, package_id, location_id, intake_batch_id, identity_state, condition_state, custody_state, received_at, item_kind)
+     VALUES ($1, $2, $3, $4, $5, $6, 'identified', 'good', 'stored', now(), 'physical_unit')`,
+    [itemId, `ITM56-${itemId.slice(0, 5)}`, custA.orgId, pkgId, locId, randomUUID()],
+  );
+  await pool.query(
+    `INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at)
+     VALUES ($1, $2, $3, $4, $5, now())`,
+    [linkId, custA.orgId, enLineId, expId, itemId],
+  );
+  await pool.query(
+    `INSERT INTO inspection_tasks (id, order_line_id, assignment_id, template_version_id, warehouse_id, state, revision, assignee_id, compiled_modules)
+     VALUES ($1, $2, $3, $4, $5, 'SUBMITTED', 1, $6, ARRAY['measurements','visual']::text[])`,
+    [enTaskId, enLineId, linkId, tplRef.template_version_id, whId, inspectorA.userId],
+  );
+  await pool.query(
+    `INSERT INTO inspection_results (id, task_id, item_key, component, attempt, status, typed_value, unit, method, reason, is_final, recorded_by)
+     VALUES ($1, $2, 'chest_width', 'measurement', 1, 'RECORDED', '55.4'::jsonb, 'cm', 'calibrated_tape', '=SUM(1+2)@formula', true, $3)`,
+    [randomUUID(), enTaskId, inspectorA.userId],
+  );
+
+  // One-click submit, render en-US, independent QA approve, and publish v1 release!
+  const submitted = await inspectorA.client.fetch(
+    "/staff/reports/business/one-click-submit",
+    {
+      order_line_id: enLineId,
+      report_kind: "product_inspection",
+      notes: "Initial en-US delivery setup",
+    },
+    "POST",
+    201,
+  );
+  enReportId = submitted.body.business_report.id;
+  enReportCode = submitted.body.business_report.report_code;
+
+  for (const rj of submitted.body.render_jobs as Array<{ job: { id: string } }>) {
+    await executeReportRenderJobIsolated(rj.job.id, { workerId: "worker:w56-init" });
+  }
+  const variantsRes = await inspectorA.client.fetch(`/staff/reports/business/${enReportId}`);
+  for (const v of variantsRes.body.variants as Array<{ id: string }>) {
+    await reviewerA.client.fetch(
+      `/staff/reports/variants/${v.id}/qa-review`,
+      { decision: "approve", comment: "Independent QA approved for Wave 56" },
+      "POST",
+      200,
+    );
+  }
+  const pubRes = await reviewerA.client.fetch(
+    `/staff/reports/business/${enReportId}/publish-release`,
+    { release_kind: "initial_delivery", notes: "Publish W56 initial delivery" },
+    "POST",
+    200,
+  );
+  enV1ReleaseId = String(pubRes.body.release.id);
+  enV1ReleaseCode = String(pubRes.body.release.release_code);
+  const enPdfManifest = (pubRes.body.release.published_variants_manifest as Array<{ locale: string; artifact_kind: string; sha256: string }>).find(
+    (m) => m.locale === "en-US" && m.artifact_kind === "pdf",
+  );
+  assert(enPdfManifest);
+  enV1PdfSha256 = enPdfManifest.sha256;
+
+  // Also create an UNPUBLISHED draft business report on custA to verify strict draft hiding
+  const draftOrderId = randomUUID();
+  const draftLineId = randomUUID();
+  const draftExpId = randomUUID();
+  const draftItemId = randomUUID();
+  const draftLinkId = randomUUID();
+  const draftTaskId = randomUUID();
+  await pool.query(
+    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, commercial_snapshot)
+     VALUES ($1, $2, $3, $4, 'inspecting', 1, 5000, 'USD', now(),
+             '{"report_locale_set":["en-US"],"primary_report_locale":"en-US"}'::jsonb)`,
+    [draftOrderId, custA.orgId, custA.userId, `QW56DR${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`],
+  );
+  await pool.query(
+    `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
+     VALUES ($1, $2, $3, $4, $5, $6, 1, '{}'::jsonb, '{}'::jsonb)`,
+    [draftLineId, custA.orgId, draftOrderId, tplRef.offer_id, tplRef.category_id, tplRef.template_version_id],
+  );
+  await pool.query(
+    `INSERT INTO expected_items (id, order_line_id, position, declared_fields, in_scope)
+     VALUES ($1, $2, 1, '{"name":"Draft-Item"}'::jsonb, true)`,
+    [draftExpId, draftLineId],
+  );
+  await pool.query(
+    `INSERT INTO warehouse_items (id, code, org_id, package_id, location_id, intake_batch_id, identity_state, condition_state, custody_state, received_at, item_kind)
+     VALUES ($1, $2, $3, $4, $5, $6, 'identified', 'good', 'stored', now(), 'physical_unit')`,
+    [draftItemId, `DRF56-${draftItemId.slice(0, 5)}`, custA.orgId, pkgId, locId, randomUUID()],
+  );
+  await pool.query(
+    `INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at)
+     VALUES ($1, $2, $3, $4, $5, now())`,
+    [draftLinkId, custA.orgId, draftLineId, draftExpId, draftItemId],
+  );
+  await pool.query(
+    `INSERT INTO inspection_tasks (id, order_line_id, assignment_id, template_version_id, warehouse_id, state, revision, assignee_id, compiled_modules)
+     VALUES ($1, $2, $3, $4, $5, 'SUBMITTED', 1, $6, ARRAY['measurements']::text[])`,
+    [draftTaskId, draftLineId, draftLinkId, tplRef.template_version_id, whId, inspectorA.userId],
+  );
+  await pool.query(
+    `INSERT INTO inspection_results (id, task_id, item_key, component, attempt, status, typed_value, unit, method, is_final, recorded_by)
+     VALUES ($1, $2, 'sleeve_length', 'measurement', 1, 'RECORDED', '61.2'::jsonb, 'cm', 'calibrated_tape', true, $3)`,
+    [randomUUID(), draftTaskId, inspectorA.userId],
+  );
+  const draftInit = await inspectorA.client.fetch(
+    "/staff/reports/business/one-click-submit",
+    { order_line_id: draftLineId, report_kind: "product_inspection" },
+    "POST",
+    201,
+  );
+  draftReportId = draftInit.body.business_report.id;
+  draftReportCode = draftInit.body.business_report.report_code;
+});
+
+after(async () => {
+  await new Promise<void>((resolve) => s3Server.close(() => resolve()));
+  await pool.end();
+});
+
+test("T56-1 (E517 · Customer Report Center Isolation, Draft Hiding, Exact Downloads & Sanitized CSV)", async () => {
+  // 1. Customer list shows ONLY published report, never draftReportId, and exposes zero staff/device IDs
+  const listRes = await custA.client.fetch("/me/business-reports");
+  const ids = (listRes.body.items as Array<{ business_report_id: string }>).map((x) => x.business_report_id);
+  assert(ids.includes(enReportId));
+  assert(!ids.includes(draftReportId), "Unpublished draft report must never appear in customer list");
+
+  const rawListJson = JSON.stringify(listRes.body);
+  assert(!rawListJson.includes(inspectorA.userId), "Must never expose inspector staff ID");
+  assert(!rawListJson.includes(reviewerA.userId), "Must never expose reviewer staff ID");
+  assert(!rawListJson.includes("EMP56-"), "Must never expose employee_no");
+  assert(!rawListJson.includes("workstation"), "Must never expose workstation fields");
+
+  // 2. Customer detail & draft report 404 & cross-tenant 404
+  await custA.client.fetch(`/me/business-reports/${draftReportId}`, undefined, "GET", 404);
+  await custA.client.fetchRaw(`/me/business-reports/${draftReportId}/file?locale=en-US&format=pdf`, undefined, "GET", 404);
+  await custB.client.fetch(`/me/business-reports/${enReportId}`, undefined, "GET", 404);
+  await custB.client.fetchRaw(`/me/business-reports/${enReportId}/file?locale=en-US&format=pdf`, undefined, "GET", 404);
+  await custB.client.fetchRaw(`/me/business-reports/${enReportId}/export.csv`, undefined, "GET", 404);
+
+  const detail = await custA.client.fetch(`/me/business-reports/${enReportId}`);
+  assert.equal(detail.body.report_code, enReportCode);
+  assert.deepEqual(detail.body.available_additional_locales, ["zh-CN"]);
+  assert(Array.isArray(detail.body.downstream_actions) && detail.body.downstream_actions.length === 4);
+  for (const act of detail.body.downstream_actions as Array<{ href: string }>) {
+    assert(act.href.startsWith(`/orders/${detail.body.order_public_no}?`), `Expected public_no href, got ${act.href}`);
+  }
+  assert(detail.body.verification_url.endsWith(`/verify/report/${enReportCode}`));
+  assert(String(detail.body.verification_qr_svg).includes("<svg"));
+
+  // 3. Exact PDF & HTML downloads matching published SHA-256 and non-self-referential QR link
+  const pdfDl = await custA.client.fetchRaw(`/me/business-reports/${enReportId}/file?locale=en-US&format=pdf`, undefined, "GET", 200);
+  assert.equal(pdfDl.buffer.subarray(0, 5).toString("ascii"), "%PDF-");
+  assert.equal(sha256(pdfDl.buffer), enV1PdfSha256);
+  assert.equal(pdfDl.headers.get("x-report-sha256"), enV1PdfSha256);
+  const extractedPdfText = extractPdfText(pdfDl.buffer);
+  assert(extractedPdfText.includes(`/verify/report/${enReportCode}`), "PDF must embed own-domain verification path");
+  assert(!extractedPdfText.includes(enV1PdfSha256), "PDF must NOT contain its own self-referential SHA-256");
+
+  const htmlDl = await custA.client.fetchRaw(`/me/business-reports/${enReportId}/file?locale=en-US&format=html`, undefined, "GET", 200);
+  const htmlStr = htmlDl.buffer.toString("utf8");
+  assert(htmlStr.includes(`/verify/report/${enReportCode}`));
+  assert(htmlDl.headers.get("content-security-policy")?.includes("default-src 'none'"));
+
+  // Missing unpublished zh-CN pdf returns localized 404 error
+  const miss = await custA.client.fetch(`/me/business-reports/${enReportId}/file?locale=zh-CN&format=pdf`, undefined, "GET", 404);
+  assert.equal(miss.body.error.code, "REPORT_PUBLISHED_VARIANT_NOT_FOUND");
+
+  // 4. CSV export neutralizes formula injection & hides internal IDs
+  const csvRes = await custA.client.fetchRaw(`/me/business-reports/${enReportId}/export.csv`, undefined, "GET", 200);
+  const csvText = csvRes.buffer.toString("utf8");
+  assert(csvText.includes("'=SUM(1+2)@formula"), "Formula injection cell must be escaped with leading quote");
+  assert(!csvText.includes(inspectorA.userId));
+});
+
+test("T56-2 (E517 · Controlled Business Report Sharing, Restrictions, Immediate Revocation & 064 DB Guard)", async () => {
+  // 1. Disallow cross-tenant share creation and unpublished locale sharing
+  await custB.client.fetch(`/me/business-reports/${enReportId}/shares`, { allowed_locales: ["en-US"] }, "POST", 404);
+  await custA.client.fetch(`/me/business-reports/${enReportId}/shares`, { allowed_locales: ["zh-CN"] }, "POST", 422);
+
+  // 2. Create share allowing PDF download
+  const created1 = await custA.client.fetch(
+    `/me/business-reports/${enReportId}/shares`,
+    { allowed_locales: ["en-US"], recipient_label: "Factory-QA", allow_pdf_download: true, ttl_hours: 48 },
+    "POST",
+    201,
+  );
+  const token1 = String(created1.body.token);
+  assert(token1.length >= 32);
+  assert(created1.body.share_url.endsWith(`/r/b/${token1}`));
+
+  // Verify raw token is NEVER stored in DB (neither business_report_shares nor idempotency_keys.response)
+  const dbRow = (await pool.query(`SELECT token_hash, token_preview FROM business_report_shares WHERE id = $1`, [created1.body.share.id])).rows[0];
+  assert.equal(dbRow.token_hash, sha256(token1));
+  assert(!JSON.stringify(dbRow).includes(token1));
+  const idempLeak = await pool.query(`SELECT response FROM idempotency_keys WHERE response::text LIKE $1`, [`%${token1}%`]);
+  assert.equal(idempLeak.rowCount, 0, "idempotency_keys.response must never contain plaintext share token");
+
+  // 3. Unauthenticated public share read + headers + PDF download
+  const anon = new Client();
+  const pubView = await anon.fetch(`/public/business-report-shares/${token1}`, undefined, "GET", 200);
+  assert.equal(pubView.headers.get("cache-control"), "private, no-store");
+  assert.equal(pubView.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(pubView.headers.get("x-robots-tag"), "noindex, nofollow");
+  assert.equal(pubView.body.report_code, enReportCode);
+  assert(!JSON.stringify(pubView.body).includes(inspectorA.userId));
+  assert(!JSON.stringify(pubView.body).includes("EMP56-"));
+
+  const sharedPdf = await anon.fetchRaw(`/public/business-report-shares/${token1}/file?locale=en-US&format=pdf`, undefined, "GET", 200);
+  assert.equal(sha256(sharedPdf.buffer), enV1PdfSha256);
+
+  // 4. Online-only share blocks PDF download with 403
+  const createdNoPdf = await custA.client.fetch(
+    `/me/business-reports/${enReportId}/shares`,
+    { allowed_locales: ["en-US"], allow_pdf_download: false, ttl_hours: 24 },
+    "POST",
+    201,
+  );
+  await anon.fetch(`/public/business-report-shares/${createdNoPdf.body.token}/file?locale=en-US&format=pdf`, undefined, "GET", 403);
+  await anon.fetchRaw(`/public/business-report-shares/${createdNoPdf.body.token}/file?locale=en-US&format=html`, undefined, "GET", 200);
+
+  // 5. Revoke share immediately blocks public read & download with 410 + noindex/no-store headers
+  await custB.client.fetch(`/me/business-report-shares/${created1.body.share.id}/revoke`, {}, "POST", 404);
+  await custA.client.fetch(`/me/business-report-shares/${created1.body.share.id}/revoke`, { reason: "Done sharing" }, "POST", 200);
+  await custA.client.fetch(`/me/business-report-shares/${created1.body.share.id}/revoke`, {}, "POST", 409);
+
+  const afterRevoke = await anon.fetch(`/public/business-report-shares/${token1}`, undefined, "GET", 410);
+  assert.equal(afterRevoke.body.error.code, "REPORT_SHARE_UNAVAILABLE");
+  assert.equal(afterRevoke.headers.get("cache-control"), "private, no-store");
+  assert.equal(afterRevoke.headers.get("x-robots-tag"), "noindex, nofollow");
+  await anon.fetch(`/public/business-report-shares/${token1}/file?locale=en-US&format=pdf`, undefined, "GET", 410);
+
+  // 6. DB 55000 trigger blocks physical delete or unrevoking
+  await assert.rejects(
+    () => pool.query(`DELETE FROM business_report_shares WHERE id = $1`, [created1.body.share.id]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`UPDATE business_report_shares SET revoked_at = NULL, revoked_by = NULL WHERE id = $1`, [created1.body.share.id]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+});
+
+test("T56-3 (E518 · QR Verification, Historical Superseded Hash Check, Leakage Block & Append-Only Audit)", async () => {
+  const anon = new Client();
+
+  // 1. Valid current by code + by v1 PDF hash
+  const vCurrent = await anon.fetch(`/public/reports/verify/${enReportCode}?pdf_sha256=${enV1PdfSha256}`);
+  assert.equal(vCurrent.body.status, "valid_current");
+  assert.equal(vCurrent.body.current_release_code, enV1ReleaseCode);
+  assert(!JSON.stringify(vCurrent.body).includes(inspectorA.userId));
+  assert(!JSON.stringify(vCurrent.body).includes(reviewerA.userId));
+
+  // 2. Hash mismatch & Not found (including unpublished draft code)
+  const vMismatch = await anon.fetch(
+    `/public/reports/verify/${enReportCode}`,
+    { pdf_sha256: "f".repeat(64) },
+    "POST",
+    200,
+  );
+  assert.equal(vMismatch.body.status, "hash_mismatch");
+
+  const vDraft = await anon.fetch(`/public/reports/verify/${draftReportCode}`);
+  assert.equal(vDraft.body.status, "not_found");
+  const vMissing = await anon.fetch(`/public/reports/verify/RB-NONEXISTENT-9999`);
+  assert.equal(vMissing.body.status, "not_found");
+  const vShort = await anon.fetch(`/public/reports/verify/X`);
+  assert.equal(vShort.body.status, "not_found");
+  await anon.fetch(`/public/reports/verify/%E0%A4%A`, undefined, "GET", 400);
+
+  // 3. Publish Fact v2 amendment release -> checking v1 PDF hash must now report valid_superseded!
+  await pool.query(
+    `UPDATE inspection_results SET typed_value = '55.8'::jsonb, reason = 'Rechecked v2 calibration', recorded_at = now()
+     WHERE task_id = $1 AND item_key = 'chest_width'`,
+    [enTaskId],
+  );
+  const v2Init = await inspectorA.client.fetch(
+    "/staff/reports/business/one-click-submit",
+    {
+      order_line_id: enLineId,
+      report_kind: "product_inspection",
+      force_refreeze: true,
+      notes: "Fact v2 update",
+    },
+    "POST",
+    201,
+  );
+  assert.equal(v2Init.body.fact_version.fact_version, 2);
+  for (const rj of v2Init.body.render_jobs as Array<{ job: { id: string } }>) {
+    await executeReportRenderJobIsolated(rj.job.id, { workerId: "worker:w56-v2" });
+  }
+  for (const v of v2Init.body.variants as Array<{ id: string }>) {
+    await reviewerA.client.fetch(
+      `/staff/reports/variants/${v.id}/qa-review`,
+      { decision: "approve", comment: "v2 QA approved" },
+      "POST",
+      200,
+    );
+  }
+  const v2Pub = await reviewerA.client.fetch(
+    `/staff/reports/business/${enReportId}/publish-release`,
+    { release_kind: "amendment", notes: "Publish v2 amendment" },
+    "POST",
+    200,
+  );
+  const v2PdfSha = (v2Pub.body.release.published_variants_manifest as Array<{ locale: string; artifact_kind: string; sha256: string }>).find(
+    (m) => m.locale === "en-US" && m.artifact_kind === "pdf",
+  )!.sha256;
+
+  const checkOldOnV2 = await anon.fetch(`/public/reports/verify/${enReportCode}?pdf_sha256=${enV1PdfSha256}`);
+  assert.equal(checkOldOnV2.body.status, "valid_superseded");
+  assert.equal(checkOldOnV2.body.matched_release_code, enV1ReleaseCode);
+  assert.equal(checkOldOnV2.body.superseded_by_release_code, v2Pub.body.release.release_code);
+
+  const checkNewOnV2 = await anon.fetch(`/public/reports/verify/${enReportCode}?pdf_sha256=${v2PdfSha}`);
+  assert.equal(checkNewOnV2.body.status, "valid_current");
+  assert.equal(checkNewOnV2.body.current_fact_version, 2);
+
+  // 4. Verify append-only trigger (55000) on report_verification_events
+  const evRow = (await pool.query<{ id: string }>(`SELECT id FROM report_verification_events ORDER BY id DESC LIMIT 1`)).rows[0];
+  await assert.rejects(
+    () => pool.query(`UPDATE report_verification_events SET result_status = 'revoked' WHERE id = $1`, [evRow.id]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`DELETE FROM report_verification_events WHERE id = $1`, [evRow.id]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+});
+
+test("T56-4 (E517 · Supplemental Locale Request -> Auto-Fulfilled On Publish -> Preserved Free Storage -> 064 Guard)", async () => {
+  // Capture current free_storage_until before supplemental zh-CN publish
+  const beforeDetail = await custA.client.fetch(`/me/business-reports/${enReportId}`);
+  const freeUntilBefore = beforeDetail.body.releases.find((r: { release_kind: string }) => r.release_kind === "initial_delivery")?.free_storage_until;
+
+  // 1. Reject already delivered en-US locale request (409)
+  const dupDelivered = await custA.client.fetch(
+    `/me/business-reports/${enReportId}/locale-requests`,
+    { locale: "en-US" },
+    "POST",
+    409,
+  );
+  assert.equal(dupDelivered.body.error.code, "REPORT_LOCALE_ALREADY_DELIVERED");
+
+  // 2. Customer requests supplemental zh-CN translation (201) + duplicate blocked (409)
+  const reqZh = await custA.client.fetch(
+    `/me/business-reports/${enReportId}/locale-requests`,
+    { locale: "zh-CN", reason: "Need Chinese copy for supplier factory team" },
+    "POST",
+    201,
+  );
+  assert.equal(reqZh.body.status, "requested");
+  assert.equal(reqZh.body.requested_locale, "zh-CN");
+
+  const dupOpen = await custA.client.fetch(
+    `/me/business-reports/${enReportId}/locale-requests`,
+    { locale: "zh-CN" },
+    "POST",
+    409,
+  );
+  assert.equal(dupOpen.body.error.code, "REPORT_LOCALE_REQUEST_ALREADY_OPEN");
+
+  // 3. Staff provisions supplemental zh-CN variant -> resolve translation blocker -> render -> QA approve -> publish supplemental release
+  const supRes = await superAdmin.client.fetch(
+    `/staff/reports/business/${enReportId}/supplement-locale`,
+    { locale: "zh-CN" },
+    "POST",
+    201,
+  );
+  for (const sv of supRes.body.variants as Array<{ id: string }>) {
+    await superAdmin.client.fetch(
+      `/staff/reports/variants/${sv.id}/translations`,
+      {
+        translations: [
+          {
+            source_key: `result:${enTaskId}:measurement:chest_width:reason`,
+            source_text: "Rechecked v2 calibration",
+            translated_text: "复检校准说明",
+            source_kind: "human",
+          },
+        ],
+      },
+      "POST",
+      200,
+    );
+    const enq = await inspectorA.client.fetch(`/staff/reports/variants/${sv.id}/render-jobs`, {}, "POST", 201);
+    await executeReportRenderJobIsolated(enq.body.job.id, { workerId: "worker:w56-zh" });
+    await reviewerA.client.fetch(
+      `/staff/reports/variants/${sv.id}/qa-review`,
+      { decision: "approve", comment: "zh-CN QA approved" },
+      "POST",
+      200,
+    );
+  }
+  const supPub = await reviewerA.client.fetch(
+    `/staff/reports/business/${enReportId}/publish-release`,
+    { release_kind: "supplemental_locale", target_locales: ["zh-CN"], notes: "Supplemental zh-CN delivery" },
+    "POST",
+    200,
+  );
+
+  // 4. Customer detail shows request auto-fulfilled & zh-CN PDF downloadable & free storage preserved!
+  const afterDetail = await custA.client.fetch(`/me/business-reports/${enReportId}`);
+  const fulfilled = (afterDetail.body.locale_requests as Array<{ id: string; status: string; fulfilled_release_id: string }>).find(
+    (r) => r.id === reqZh.body.id,
+  );
+  assert.equal(fulfilled?.status, "fulfilled");
+  assert.equal(fulfilled?.fulfilled_release_id, supPub.body.release.id);
+  const freeUntilAfter = afterDetail.body.releases.find((r: { release_kind: string }) => r.release_kind === "initial_delivery")?.free_storage_until;
+  assert.equal(freeUntilAfter, freeUntilBefore);
+
+  const zhPdfDl = await custA.client.fetchRaw(`/me/business-reports/${enReportId}/file?locale=zh-CN&format=pdf`, undefined, "GET", 200);
+  const zhText = extractPdfText(zhPdfDl.buffer);
+  assert(zhText.includes("官方扫码/网址验真") || zhText.includes("标准质检报告"), "zh-CN supplemental PDF must contain Chinese typography");
+
+  // 5. Terminal customer_report_locale_requests 55000 immutability guard
+  await assert.rejects(
+    () => pool.query(`UPDATE customer_report_locale_requests SET status = 'cancelled' WHERE id = $1`, [reqZh.body.id]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`DELETE FROM customer_report_locale_requests WHERE id = $1`, [reqZh.body.id]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+});
+
+test("T56-5 (E519 · Three Services × Two Locales Public Samples Clearly Badged as Test + Storage + i18n)", async () => {
+  // 1. Customer & non-publish staff forbidden from seeding public samples
+  await custA.client.fetch("/staff/admin/public-sample-reports/seed", {}, "POST", 403);
+  await inspectorA.client.fetch("/staff/admin/public-sample-reports/seed", {}, "POST", 403);
+
+  // 2. Authorized template publisher seeds all 6 public samples (3 services × 2 locales) through real renderer + S3
+  const seedRes = await reviewerA.client.fetch("/staff/admin/public-sample-reports/seed", {}, "POST", 201);
+  assert.equal(seedRes.body.items.length, 6);
+
+  // 3. Unauthenticated public listing & download across all 6 sample deliverables
+  const anon = new Client();
+  const listPub = await anon.fetch("/public/sample-reports");
+  assert.equal(listPub.body.is_test_samples, true);
+  assert.equal(listPub.body.items.length, 6);
+
+  const seenCombos = new Set<string>();
+  for (const item of listPub.body.items as Array<{
+    sample_code: string;
+    service_kind: string;
+    locale: string;
+    is_test_sample: boolean;
+    sample_badge_en: string;
+    sample_badge_zh: string;
+    pdf_sha256: string;
+    online_html_sha256: string;
+    pdf_url: string;
+    online_html_url: string;
+  }>) {
+    assert.equal(item.is_test_sample, true);
+    assert(item.sample_badge_en.includes("TEST SAMPLE"));
+    assert(item.sample_badge_zh.includes("测试样例"));
+    seenCombos.add(`${item.service_kind}:${item.locale}`);
+
+    const htmlRes = await anon.fetchRaw(`/public/sample-reports/${encodeURIComponent(item.sample_code)}/file?format=html`, undefined, "GET", 200);
+    assert.equal(sha256(htmlRes.buffer), item.online_html_sha256);
+    assert(htmlRes.buffer.toString("utf8").includes(`data-test-sample="true"`));
+
+    const pdfRes = await anon.fetchRaw(`/public/sample-reports/${encodeURIComponent(item.sample_code)}/file?format=pdf`, undefined, "GET", 200);
+    assert.equal(pdfRes.buffer.subarray(0, 5).toString("ascii"), "%PDF-");
+    assert.equal(sha256(pdfRes.buffer), item.pdf_sha256);
+    const extracted = extractPdfText(pdfRes.buffer);
+    assert(!extracted.includes(item.pdf_sha256), "Sample PDF must not embed its own self-referential SHA-256");
+    if (item.locale === "zh-CN") {
+      assert(extracted.includes("测试样例"), "zh-CN sample PDF must visibly state test sample badge");
+    } else {
+      assert(extracted.includes("TEST SAMPLE"), "en-US sample PDF must visibly state test sample badge");
+    }
+    if (item.service_kind === "product_inspection") {
+      assert(extracted.includes("DEF-SMP-01"), "product_inspection sample must render defect DEF-SMP-01");
+      assert(!htmlRes.buffer.toString("utf8").includes("<td>—</td><td>minor</td>"), "defect title must not be blank");
+    } else if (item.service_kind === "sample_comparison") {
+      assert(extracted.includes("33 g/m2"), "sample_comparison sample must render comparison_matrix diff");
+    } else if (item.service_kind === "golden_sample_matching") {
+      assert(extracted.includes("GSB-SAMPLE-001"), "golden_sample_matching sample must render benchmark_reference");
+    }
+  }
+  assert.equal(seenCombos.size, 6);
+
+  // Verify DB 55000 trigger on public_sample_report_catalog
+  const firstSample = listPub.body.items[0];
+  await assert.rejects(
+    () => pool.query(`DELETE FROM public_sample_report_catalog WHERE sample_code = $1`, [firstSample.sample_code]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () =>
+      pool.query(`UPDATE public_sample_report_catalog SET pdf_sha256 = $2 WHERE sample_code = $1`, [
+        firstSample.sample_code,
+        "0".repeat(64),
+      ]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+
+  // Verify new Wave 56 bilingual i18n error codes
+  for (const key of [
+    "error.REPORT_PUBLISHED_VARIANT_NOT_FOUND",
+    "error.REPORT_LOCALE_ALREADY_DELIVERED",
+    "error.REPORT_LOCALE_REQUEST_ALREADY_OPEN",
+    "error.REPORT_SHARE_UNAVAILABLE",
+    "error.REPORT_SHARE_ALREADY_REVOKED",
+  ]) {
+    assert.notEqual(localizeErrorCode(key, "en-US"), key);
+    assert.notEqual(localizeErrorCode(key, "zh-CN"), key);
+  }
+});

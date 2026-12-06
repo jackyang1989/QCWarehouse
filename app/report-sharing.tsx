@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Action, checked, Empty, ErrorBlock, Form, Panel, request, Select, stamp, useWorkspaceStamp, Table, Tag, text, useLoad, type Row } from "./ui";
@@ -36,9 +36,70 @@ export function PublishedReports() {
     inspecting:{label:"Inspection underway",tone:"blue"},
     qa_review:{label:"Independent QA review",tone:"yellow"},
   };
+  const {data:bizData,error:bizError,reload:reloadBiz}=useLoad("/me/business-reports");
+  const [selectedBizId,setSelectedBizId]=useState<string|null>(null);
+  const {data:bizDetail,reload:reloadBizDetail}=useLoad(selectedBizId?"/me/business-reports/"+selectedBizId:null);
+  const [createdBizShare,setCreatedBizShare]=useState<{url:string;token:string}|null>(null);
+  const bizItems:Row[]=bizData?.items??[];
   return <>
     <div className="page-head"><h1>Reports</h1>
-      <p className="muted">Find a published report, search by SKU or product name, or track active inspections in progress.</p></div>
+      <p className="muted">Find a published report, search by SKU or product name, verify authenticity via QR, or track active inspections in progress.</p></div>
+    <Panel title={`Official Bilingual Business Reports (${bizItems.length})`} subtitle="Published, QA-verified reports. Unpublished drafts remain strictly hidden; downloaded HTML/PDF match the exact approved snapshot.">
+      {bizError&&<ErrorBlock error={bizError}/>}
+      {bizData&&<Table headers={["Report Code","Order","Service","Delivered Locales","Published","Free Storage","Actions"]} rows={bizItems.map((item:Row)=>[
+        <span key="rc" className="code">{item.report_code}</span>,
+        <Link key="ord" href={"/orders/"+item.order_public_no}>{item.order_public_no}</Link>,
+        String(item.report_kind??"product_inspection").replace(/_/g," "),
+        <div key="locs" className="actions">{(item.delivered_locales??[]).map((loc:string)=><Tag key={loc} tone="blue">{loc}</Tag>)}{(item.available_additional_locales??[]).map((loc:string)=><Action key={"req-"+loc} sm run={async()=>{
+          await request("/me/business-reports/"+item.business_report_id+"/locale-requests","POST",{locale:loc},crypto.randomUUID());
+          reloadBiz();
+          if(selectedBizId===item.business_report_id)reloadBizDetail();
+        }}>Request {loc}</Action>)}</div>,
+        stamp(item.latest_release?.published_at),
+        item.free_storage_until?stamp(item.free_storage_until):<span className="small muted">—</span>,
+        <div key="acts" className="actions">
+          {(item.delivered_locales??[]).map((loc:string)=><Fragment key={"dl-"+loc}>
+            <a className="button sm" href={`/api/v1/me/business-reports/${item.business_report_id}/file?locale=${encodeURIComponent(loc)}&format=pdf`} target="_blank" rel="noreferrer">{loc} PDF</a>
+            <a className="button sm" href={`/api/v1/me/business-reports/${item.business_report_id}/file?locale=${encodeURIComponent(loc)}&format=html`} target="_blank" rel="noreferrer">{loc} Online</a>
+          </Fragment>)}
+          <a className="button sm" href={`/api/v1/me/business-reports/${item.business_report_id}/export.csv`}>CSV</a>
+          <Link className="button sm" href={`/verify/report/${encodeURIComponent(String(item.report_code))}`}>QR Verify</Link>
+          <Action sm run={async()=>{setSelectedBizId(selectedBizId===item.business_report_id?null:item.business_report_id);setCreatedBizShare(null);}}>
+            {selectedBizId===item.business_report_id?"Hide Details":"Shares & Actions"}
+          </Action>
+        </div>,
+      ])} empty="Published bilingual reports will appear here once QA approves and releases them."/>}
+      {bizDetail&&<div className="panel" style={{marginTop:12}}>
+        <div className="row between flexwrap" style={{gap:12}}>
+          <div><strong>{bizDetail.report_code}</strong> · Order {bizDetail.order_public_no} · Fact v{bizDetail.current_fact_version}</div>
+          <div className="actions">
+            {(bizDetail.downstream_actions??[]).map((da:Row)=><Link key={da.action} className="button sm" href={da.href}>{da.label_en}</Link>)}
+            <Action sm run={async()=>{
+              const res=await request("/me/business-reports/"+bizDetail.business_report_id+"/shares","POST",{
+                allowed_locales:bizDetail.delivered_locales,allow_pdf_download:true,ttl_hours:168,
+              },crypto.randomUUID());
+              setCreatedBizShare({url:res.share_url,token:res.token});
+              reloadBizDetail();
+            }}>Create Controlled Share Link</Action>
+          </div>
+        </div>
+        {createdBizShare&&<div className="notice" style={{marginTop:8}}>
+          <label>One-time Share Link<input readOnly value={createdBizShare.url} onFocus={e=>e.currentTarget.select()}/></label>
+        </div>}
+        <Table headers={["Token Preview","Locales","PDF Allowed","Expires","Views","Status",""]} rows={(bizDetail.shares??[]).map((s:Row)=>[
+          <span key="tp" className="code">{s.token_preview}</span>,
+          (s.allowed_locales??[]).join(", "),
+          s.allow_pdf_download?"Yes":"No",
+          stamp(s.expires_at),
+          String(s.access_count??0),
+          s.revoked_at?<Tag tone="red">Revoked</Tag>:<Tag tone="green">Active</Tag>,
+          !s.revoked_at&&<Action key="rev" sm run={async()=>{
+            await request("/me/business-report-shares/"+s.id+"/revoke","POST",{reason:"revoked_in_portal"},crypto.randomUUID());
+            reloadBizDetail();
+          }}>Revoke</Action>,
+        ])} empty="No controlled share links created yet."/>
+      </div>}
+    </Panel>
     {inProgress.length>0&&<Panel title={`Inspections In Progress (${inProgress.length})`} subtitle="Reports are published automatically after inspection and independent QA approval.">
       <Table headers={["Order","Service","Stage","Units","Estimated / SLA",""]} rows={inProgress.map((o:Row)=>{
         const st=progressLabels[o.state]??{label:String(o.state).replace(/_/g," "),tone:"gray" as const};
@@ -135,7 +196,7 @@ export function SharedReport({token}:{token:string}) {
     </div>
     {error&&<><ErrorBlock error="This shared report is unavailable."/><button type="button" onClick={reload}>Try again</button></>}
     {!data&&!error&&<p role="status">Loading shared report…</p>}
-    {data&&!error&&data.sections.map((section:Row,s:number)=><Panel title={section.title} key={s}>
+      {data&&!error&&data.sections.map((section:Row,s:number)=><Panel title={section.title} key={s}>
       <Table headers={["Item","Check","Result","Evidence"]} rows={section.results.map((result:Row,r:number)=>[
         result.item,result.label,[labels[result.status]??result.status,result.value,result.unit].filter(v=>v!==null&&v!==undefined).map(String).join(" · "),
         <div className="actions">{Array.from({length:result.photo_count},(_,p)=><a key={p} className="evidence-open"
@@ -144,5 +205,34 @@ export function SharedReport({token}:{token:string}) {
         </a>)}</div>,
       ])}/>
     </Panel>)}
+  </main>;
+}
+
+export function SharedBusinessReport({token}:{token:string}) {
+  const path="/public/business-report-shares/"+token;
+  const {data,error,reload}=useLoad(path);
+  return <main id="main-content" className="shell public-shell">
+    <div className="page-head">
+      <p className="eyebrow">QC WAREHOUSE / CONTROLLED SHARED REPORT</p>
+      <h1>{data&&!error?data.report_code:"Shared inspection report"}</h1>
+      {data&&!error&&<p>Order {data.order_public_no} · Release {data.release_code} · Fact v{data.fact_version}{data.is_superseded?" (Superseded by newer revision)":""}</p>}
+    </div>
+    {error&&<><ErrorBlock error="This shared report link is unavailable, expired, or has been revoked."/><button type="button" onClick={reload}>Try again</button></>}
+    {!data&&!error&&<p role="status">Loading shared report…</p>}
+    {data&&!error&&<>
+      <Panel title="Published Artifacts & Verification">
+        <div className="actions">
+          {(data.artifacts??[]).map((a:Row,idx:number)=><a key={idx} className="button sm" href={a.download_url} target="_blank" rel="noreferrer">
+            {a.locale} {a.artifact_kind==="pdf"?"PDF":"Online View"}
+          </a>)}
+          <a className="button sm" href={data.verification_url} target="_blank" rel="noreferrer">Verify Authenticity (QR)</a>
+        </div>
+      </Panel>
+      {data.sanitized_facts&&<Panel title="Inspection Measurements & Sampling Disclosure">
+        <Table headers={["Point","Component","Status","Actual","Unit"]} rows={(data.sanitized_facts.measurements??[]).map((m:Row,i:number)=>[
+          <span key={"k"+i} className="code">{m.item_key}</span>,m.component,m.status,String(m.typed_value??"—"),String(m.unit??"—"),
+        ])} empty="No measurement rows recorded."/>
+      </Panel>}
+    </>}
   </main>;
 }

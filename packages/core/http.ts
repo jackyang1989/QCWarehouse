@@ -305,6 +305,25 @@ import {
   verifyQaReturnItemSchema,
   verifyReportQaReturnItem,
 } from "./report-qa-publish";
+import {
+  createBusinessReportShare,
+  createBusinessReportShareSchema,
+  createCustomerReportLocaleRequest,
+  downloadCustomerBusinessReportArtifactIsolated,
+  downloadPublicBusinessReportShareFileIsolated,
+  downloadPublicSampleReportFileIsolated,
+  exportCustomerBusinessReportCsv,
+  getCustomerBusinessReportDetail,
+  listBusinessReportShares,
+  listCustomerBusinessReports,
+  listPublicSampleReports,
+  readPublicBusinessReportShareIsolated,
+  requestSupplementalLocaleSchema,
+  revokeBusinessReportShare,
+  revokeBusinessReportShareSchema,
+  seedAndRenderPublicSampleReportsIsolated,
+  verifyPublicBusinessReport,
+} from "./customer-reports";
 
 type ContractOperation={
   operationId:string; "x-roles":string[];
@@ -4638,6 +4657,125 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return json(await runIdempotentExternal(a.id+":"+path,key,body,()=>publishBusinessReportReleaseIsolated(a,bid,body)));
   }
 
+  // ---------- TASK-220 (Wave 56): Customer Report Center, Controlled Sharing, QR Verification & Bilingual Public Samples ----------
+  if(path==="/me/business-reports" && method==="GET") {
+    return json({items:await transaction(db=>listCustomerBusinessReports(db,actorRequired(actor)))});
+  }
+  const custBizReportRoute=path.match(/^\/me\/business-reports\/([a-f0-9-]{36})$/i);
+  if(custBizReportRoute && method==="GET") {
+    return json(await transaction(db=>getCustomerBusinessReportDetail(db,actorRequired(actor),idSchema.parse(custBizReportRoute[1]))));
+  }
+  const custBizReportFileRoute=path.match(/^\/me\/business-reports\/([a-f0-9-]{36})\/file$/i);
+  if(custBizReportFileRoute && method==="GET") {
+    const res=await downloadCustomerBusinessReportArtifactIsolated(actorRequired(actor),idSchema.parse(custBizReportFileRoute[1]),{
+      locale:url.searchParams.get("locale"),
+      format:url.searchParams.get("format"),
+      releaseId:url.searchParams.get("release_id")?idSchema.parse(url.searchParams.get("release_id")):null,
+    });
+    return new Response(new Uint8Array(res.bytes),{headers:{
+      "content-type":res.content_type,
+      "content-disposition":`inline; filename="${res.filename}"`,
+      "cache-control":"private, no-store",
+      "x-content-type-options":"nosniff",
+      "x-report-sha256":res.sha256,
+      ...(res.content_type.startsWith("text/html")?{"content-security-policy":"default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'"}:{}),
+    }});
+  }
+  const custBizReportCsvRoute=path.match(/^\/me\/business-reports\/([a-f0-9-]{36})\/export\.csv$/i);
+  if(custBizReportCsvRoute && method==="GET") {
+    const res=await transaction(db=>exportCustomerBusinessReportCsv(db,actorRequired(actor),idSchema.parse(custBizReportCsvRoute[1]),{
+      releaseId:url.searchParams.get("release_id")?idSchema.parse(url.searchParams.get("release_id")):null,
+    }));
+    return new Response(res.csv,{headers:{
+      "content-type":"text/csv; charset=utf-8",
+      "content-disposition":`attachment; filename="${res.filename}"`,
+      "cache-control":"private, no-store",
+      "x-content-type-options":"nosniff",
+    }});
+  }
+  const custLocaleReqRoute=path.match(/^\/me\/business-reports\/([a-f0-9-]{36})\/locale-requests$/i);
+  if(custLocaleReqRoute && method==="POST") {
+    return extraWrite(req,path,actor,requestSupplementalLocaleSchema,(db,a,b)=>createCustomerReportLocaleRequest(db,a,idSchema.parse(custLocaleReqRoute[1]),b),201);
+  }
+  const custBizSharesRoute=path.match(/^\/me\/business-reports\/([a-f0-9-]{36})\/shares$/i);
+  if(custBizSharesRoute && method==="GET") {
+    return json({items:await transaction(db=>listBusinessReportShares(db,actorRequired(actor),idSchema.parse(custBizSharesRoute[1])))});
+  }
+  if(custBizSharesRoute && method==="POST") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),bid=idSchema.parse(custBizSharesRoute[1]),body=await input(req);
+    return json(await transaction(db=>createBusinessReportShare(db,a,bid,body,{scope:a.id+":"+path,key})),201);
+  }
+  const custBizShareRevokeRoute=path.match(/^\/me\/business-report-shares\/([a-f0-9-]{36})\/revoke$/i);
+  if(custBizShareRevokeRoute && method==="POST") {
+    return extraWrite(req,path,actor,revokeBusinessReportShareSchema,(db,a,b)=>revokeBusinessReportShare(db,a,idSchema.parse(custBizShareRevokeRoute[1]),b));
+  }
+  const pubBizShareFileRoute=path.match(/^\/public\/business-report-shares\/([A-Za-z0-9_-]{32,64})\/file$/);
+  if(pubBizShareFileRoute && method==="GET") {
+    const res=await downloadPublicBusinessReportShareFileIsolated(pubBizShareFileRoute[1],{
+      locale:url.searchParams.get("locale"),
+      format:url.searchParams.get("format"),
+    });
+    return privateShareResponse(new Response(new Uint8Array(res.bytes),{headers:{
+      "content-type":res.content_type,
+      "content-disposition":`inline; filename="${res.filename}"`,
+      "x-content-type-options":"nosniff",
+      "x-report-sha256":res.sha256,
+      ...(res.content_type.startsWith("text/html")?{"content-security-policy":"default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'"}:{}),
+    }}));
+  }
+  const pubBizShareRoute=path.match(/^\/public\/business-report-shares\/([A-Za-z0-9_-]{32,64})$/);
+  if(pubBizShareRoute && method==="GET") {
+    return privateJson(await readPublicBusinessReportShareIsolated(pubBizShareRoute[1]));
+  }
+  const pubVerifyRoute=path.match(/^\/public\/reports\/verify\/([^/]+)$/);
+  if(pubVerifyRoute && (method==="GET" || method==="POST")) {
+    const rawQuery=method==="POST"
+      ? await input(req)
+      : {
+          pdf_sha256:url.searchParams.get("pdf_sha256")||undefined,
+          locale:url.searchParams.get("locale")||undefined,
+          channel:url.searchParams.get("channel")||"public_qr",
+        };
+    let reportCode:string;
+    try { reportCode=decodeURIComponent(pubVerifyRoute[1]); }
+    catch { throw new Problem("INVALID_REQUEST","Malformed report verification code.",400); }
+    return privateJson(await transaction(db=>verifyPublicBusinessReport(db,{
+      reportCode,
+      rawQuery,
+      ip:req.headers.get("x-forwarded-for")??req.headers.get("x-real-ip")??null,
+      userAgent:req.headers.get("user-agent"),
+    })));
+  }
+  if(path==="/public/sample-reports" && method==="GET") {
+    return json({
+      is_test_samples:true,
+      disclaimer_en:"All public sample reports below use explicitly marked test fixture data for layout and scope demonstration only.",
+      disclaimer_zh:"以下公开示例报告均使用明确标注的测试演示数据，仅供查看服务范围与报告版式。",
+      items:await transaction(db=>listPublicSampleReports(db)),
+    });
+  }
+  const pubSampleFileRoute=path.match(/^\/public\/sample-reports\/([^/]+)\/file$/);
+  if(pubSampleFileRoute && method==="GET") {
+    let sampleCode:string;
+    try { sampleCode=decodeURIComponent(pubSampleFileRoute[1]); }
+    catch { throw new Problem("INVALID_REQUEST","Malformed public sample code.",400); }
+    const res=await downloadPublicSampleReportFileIsolated(sampleCode,url.searchParams.get("format"));
+    return new Response(new Uint8Array(res.bytes),{headers:{
+      "content-type":res.content_type,
+      "content-disposition":`inline; filename="${res.filename}"`,
+      "cache-control":"public, max-age=300",
+      "x-content-type-options":"nosniff",
+      "x-report-sha256":res.sha256,
+      ...(res.content_type.startsWith("text/html")?{"content-security-policy":"default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'"}:{}),
+    }});
+  }
+  if(path==="/staff/admin/public-sample-reports/seed" && method==="POST") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key"));
+    return json(await runIdempotentExternal(a.id+":"+path,key,{seed:true},()=>seedAndRenderPublicSampleReportsIsolated(a)),201);
+  }
+
   return null;
 }
 async function extraWrite<S extends z.ZodType>(req:Request,path:string,actor:Actor|null,schema:S,run:(db:DB,actor:Actor,data:z.output<S>)=>Promise<unknown>,status=200) {
@@ -4791,13 +4929,13 @@ export async function handle(req:Request,path:string) {
         await audit(pool,actor,"rejected_"+e.code.toLowerCase(),"http_request",null,{code:e.code,reason:e.message}).catch(()=>undefined);
       }
       const response=json({error:{code:e.code,message:e.message}},e.status);
-      return path.startsWith("/public/report-shares/")||path.startsWith("/public/manual-quotes/")?privateShareResponse(response):response;
+      return path.startsWith("/public/report-shares/")||path.startsWith("/public/business-report-shares/")||path.startsWith("/public/reports/verify/")||path.startsWith("/public/manual-quotes/")?privateShareResponse(response):response;
     }
     if(e instanceof z.ZodError) return json({error:{code:"INVALID_REQUEST",message:e.issues.map(x=>x.path.join(".")+": "+x.message).join("; ")}},422);
     if(e instanceof Error && "code" in e && ["23505","23514","23503"].includes(String(e.code))) {
       return json({error:{code:"RECORD_CONFLICT",message:"This operation conflicts with an existing record or state."}},409);
     }
-    const logPath=path.startsWith("/public/report-shares/")?"/public/report-shares/{token}":path.startsWith("/public/manual-quotes/")?"/public/manual-quotes/{token}":path;
+    const logPath=path.startsWith("/public/report-shares/")?"/public/report-shares/{token}":path.startsWith("/public/business-report-shares/")?"/public/business-report-shares/{token}":path.startsWith("/public/manual-quotes/")?"/public/manual-quotes/{token}":path;
     console.error("QC Warehouse request failed",req.method,logPath,e instanceof Error?{name:e.name,code:"code" in e?e.code:undefined}:undefined);
     return json({error:{code:"SERVER_ERROR",message:"The operation failed. Retry or contact support."}},500);
   }
