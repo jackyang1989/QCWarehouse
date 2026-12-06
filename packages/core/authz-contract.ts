@@ -166,7 +166,7 @@ export const ACTION_CATALOG = {
   "report.templates_read": { domain: "catalog", roles: ["super_admin", "template_admin", "reviewer", "warehouse_admin", "support"] },
   "report.templates_manage": { domain: "catalog", roles: ["super_admin", "template_admin", "reviewer"] },
   "report.templates_publish": { domain: "catalog", roles: ["super_admin", "reviewer"], sodDistinctFromActorFields: ["created_by", "submitted_by"] },
-  "report.render_execute": { domain: "qc", roles: ["super_admin", "reviewer", "warehouse_admin", "inspector"] },
+  "report.render_execute": { domain: "qc", roles: ["super_admin", "reviewer", "warehouse_admin", "inspector"], requiresWarehouseScope: true },
 
   "logistics.pick_pack": { domain: "logistics", roles: ["warehouse_admin", "super_admin"], requiresWarehouseScope: true },
   "logistics.quote": { domain: "logistics", roles: ["warehouse_admin", "super_admin"], requiresWarehouseScope: true },

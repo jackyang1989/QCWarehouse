@@ -285,7 +285,7 @@ import {
   submitReportTemplateVersion,
 } from "./report-templates";
 import {
-  executeReportRenderJob,
+  executeReportRenderJobIsolated,
   listReportRenderArtifacts,
   previewReportTemplateVersion,
   previewTemplateSchema,
@@ -4563,12 +4563,15 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     csrf(req);
     const a=actorRequired(actor);
     const body=previewTemplateSchema.parse(await input(req));
-    return json(await transaction(db=>previewReportTemplateVersion(db,a,idSchema.parse(reportTplVerPreview[1]),body)));
+    return json(await previewReportTemplateVersion(a,idSchema.parse(reportTplVerPreview[1]),body));
   }
   const renderJobExecRoute=path.match(/^\/staff\/reports\/render-jobs\/([a-f0-9-]{36})\/execute$/i);
   if(renderJobExecRoute && method==="POST") {
-    return extraWrite(req,path,actor,z.object({worker_id:z.string().trim().min(2).max(120).optional()}).default({}),
-      (db,a,b)=>executeReportRenderJob(db,idSchema.parse(renderJobExecRoute[1]),{actor:a,workerId:b.worker_id}));
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key"));
+    const body=z.object({worker_id:z.string().trim().min(2).max(120).optional()}).default({}).parse(await input(req));
+    const jid=idSchema.parse(renderJobExecRoute[1]);
+    return json(await runIdempotentExternal(a.id+":"+path,key,body,()=>executeReportRenderJobIsolated(jid,{actor:a,workerId:body.worker_id})));
   }
   if(path==="/staff/reports/render-artifacts" && method==="GET") {
     const vid=url.searchParams.get("variant_id");
@@ -4580,7 +4583,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const renderArtifactDl=path.match(/^\/staff\/reports\/render-artifacts\/([a-f0-9-]{36})\/download$/i);
   if(renderArtifactDl && method==="GET") {
-    const res=await transaction(db=>readReportRenderArtifactContent(db,actorRequired(actor),idSchema.parse(renderArtifactDl[1])));
+    const res=await readReportRenderArtifactContent(actorRequired(actor),idSchema.parse(renderArtifactDl[1]));
     return binary({data:res.data,mime:res.mime});
   }
 

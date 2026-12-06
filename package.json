@@ -23,7 +23,9 @@
     "node": ">=22"
   },
   "dependencies": {
+    "@pdf-lib/fontkit": "1.1.1",
     "@province-city-china/data": "9.0.0",
+    "@reogrid/font-sc": "2.0.0",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
     "next": "16.4.5",

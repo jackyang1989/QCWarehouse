@@ -1,7 +1,8 @@
 import { z } from "zod";
 import type { DB } from "../db";
-import { audit, guard, lock, one, role, uuid, type Actor } from "./common";
+import { audit, guard, lock, one, uuid, type Actor } from "./common";
 import { assertAllowedWording } from "./inspection";
+import { requireStaffPermission } from "./rbac-admin";
 import { sha256Canonical } from "./report-facts";
 
 export const REPORT_TEMPLATE_KINDS = [
@@ -132,16 +133,61 @@ const DEFAULT_NOT_INSPECTED_ZH = [
   "未入仓或未列入本次抽检范围的大货批次质量",
 ];
 
+export const MANDATORY_SECTIONS_BY_KIND: Record<
+  ReportTemplateKind,
+  ReadonlyArray<{ key: string; allowedConditions: readonly SectionDisplayCondition[] }>
+> = {
+  product_inspection: [
+    { key: "identification", allowedConditions: ["always"] },
+    { key: "summary", allowedConditions: ["always"] },
+    { key: "scope_and_uninspected", allowedConditions: ["has_uninspected_items", "always"] },
+    { key: "defects_d01", allowedConditions: ["has_defects", "always"] },
+    { key: "photo_evidence", allowedConditions: ["has_photos", "always"] },
+    { key: "exclusions_and_signoff", allowedConditions: ["always"] },
+  ],
+  sample_comparison: [
+    { key: "identification", allowedConditions: ["always"] },
+    { key: "summary", allowedConditions: ["always"] },
+    { key: "comparison_matrix", allowedConditions: ["has_comparison_diffs", "always"] },
+    { key: "defects_d01", allowedConditions: ["has_defects", "always"] },
+    { key: "photo_evidence", allowedConditions: ["has_photos", "always"] },
+    { key: "exclusions_and_signoff", allowedConditions: ["always"] },
+  ],
+  golden_sample_matching: [
+    { key: "identification", allowedConditions: ["always"] },
+    { key: "benchmark_reference", allowedConditions: ["has_benchmark", "always"] },
+    { key: "summary", allowedConditions: ["always"] },
+    { key: "defects_d01", allowedConditions: ["has_defects", "always"] },
+    { key: "photo_evidence", allowedConditions: ["has_photos", "always"] },
+    { key: "exclusions_and_signoff", allowedConditions: ["always"] },
+  ],
+  measurement_supplement: [
+    { key: "identification", allowedConditions: ["always"] },
+    { key: "item_measurements", allowedConditions: ["has_measurements", "always"] },
+    { key: "exclusions_and_signoff", allowedConditions: ["always"] },
+  ],
+  reinspection_revision: [
+    { key: "identification", allowedConditions: ["always"] },
+    { key: "summary", allowedConditions: ["always"] },
+    { key: "defects_d01", allowedConditions: ["has_defects", "always"] },
+    { key: "photo_evidence", allowedConditions: ["has_photos", "always"] },
+    { key: "exclusions_and_signoff", allowedConditions: ["always"] },
+  ],
+};
+
 function validateTemplatePayload(
+  templateKind: ReportTemplateKind,
   supportedLocales: readonly string[],
   pageConfig: PageConfig,
   sectionsConfig: SectionConfig[],
   copyBundle: CopyBundle,
 ) {
   const seenKeys = new Set<string>();
+  const sectionByKey = new Map<string, SectionConfig>();
   for (const sec of sectionsConfig) {
     guard(!seenKeys.has(sec.key), "REPORT_TEMPLATE_DUPLICATE_SECTION", `Duplicate section key '${sec.key}'.`, 422);
     seenKeys.add(sec.key);
+    sectionByKey.set(sec.key, sec);
     assertSafeTemplateText(sec.title_en, sec.title_zh);
   }
   assertSafeTemplateText(
@@ -167,6 +213,16 @@ function validateTemplatePayload(
       entry!.uninspected_notice,
       entry!.signoff_label,
       ...entry!.not_inspected_items,
+    );
+  }
+  const mandatory = MANDATORY_SECTIONS_BY_KIND[templateKind] ?? [];
+  for (const reqSec of mandatory) {
+    const found = sectionByKey.get(reqSec.key);
+    guard(
+      Boolean(found && found.enabled && reqSec.allowedConditions.includes(found.display_condition)),
+      "REPORT_TEMPLATE_MANDATORY_SECTION_LOCKED",
+      `Mandatory section '${reqSec.key}' for '${templateKind}' must remain present, enabled, and unobscured.`,
+      422,
     );
   }
 }
@@ -385,20 +441,12 @@ export function getDefaultReportTemplateSpecs(): DefaultTemplateSeedSpec[] {
 }
 
 export async function seedDefaultReportTemplates(db: DB, actor: Actor) {
-  role(actor, "super_admin", "template_admin", "reviewer");
+  await requireStaffPermission(db, actor, "report.templates_manage");
   await lock(db, "report_templates_seed");
   const specs = getDefaultReportTemplateSpecs();
   let created = 0;
   let existing = 0;
   const templates: Array<{ id: string; template_code: string; template_kind: string; version_id: string }> = [];
-
-  // Ensure an independent reviewer id exists for initial seed publishing if possible, otherwise keep as draft or system-seeded.
-  const altReviewer = (await db.query<{ id: string }>(
-    `select u.id from users u join staff_roles sr on sr.user_id = u.id
-     where u.status = 'active' and u.id <> $1 and sr.role in ('super_admin', 'reviewer')
-     order by u.created_at asc limit 1`,
-    [actor.id],
-  )).rows[0]?.id ?? null;
 
   for (const spec of specs) {
     const found = (await db.query<{ id: string; active_version_id: string | null }>(
@@ -448,39 +496,24 @@ export async function seedDefaultReportTemplates(db: DB, actor: Actor) {
       ],
     );
 
-    const publishNow = Boolean(altReviewer);
+    // Seed baseline templates strictly as drafts so an independent reviewer must explicitly approve & publish (SoD).
     await db.query(
       `insert into report_template_versions(
         id, template_id, version_no, semantic_version, status,
-        page_config, sections_config, copy_bundle, config_hash, change_summary,
-        created_by, submitted_by, submitted_at, reviewed_by, published_at
-      ) values (
-        $1,$2,1,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14
-      )`,
+        page_config, sections_config, copy_bundle, config_hash, change_summary, created_by
+      ) values ($1,$2,1,$3,'draft',$4,$5,$6,$7,$8,$9)`,
       [
         versionId,
         templateId,
         semanticVersion,
-        publishNow ? "published" : "draft",
         JSON.stringify(spec.page_config),
         JSON.stringify(spec.sections_config),
         JSON.stringify(spec.copy_bundle),
         configHash,
-        "Initial baseline template seed (TASK-218)",
+        "Initial baseline template seed (TASK-218 draft awaiting independent QA publish)",
         actor.id,
-        publishNow ? actor.id : null,
-        publishNow ? new Date().toISOString() : null,
-        publishNow ? altReviewer : null,
-        publishNow ? new Date().toISOString() : null,
       ],
     );
-
-    if (publishNow) {
-      await db.query(
-        `update report_templates set active_version_id = $2, updated_at = now() where id = $1`,
-        [templateId, versionId],
-      );
-    }
 
     created++;
     templates.push({
@@ -506,7 +539,7 @@ export async function listReportTemplates(
   actor: Actor,
   filters?: { template_kind?: string | null; status?: string | null },
 ) {
-  role(actor, "super_admin", "template_admin", "reviewer", "warehouse_admin", "support");
+  await requireStaffPermission(db, actor, "report.templates_read");
   const { rows } = await db.query<Record<string, unknown>>(
     `select t.*,
        av.version_no as active_version_no,
@@ -526,7 +559,7 @@ export async function listReportTemplates(
 }
 
 export async function getReportTemplateDetail(db: DB, actor: Actor, templateId: string) {
-  role(actor, "super_admin", "template_admin", "reviewer", "warehouse_admin", "support");
+  await requireStaffPermission(db, actor, "report.templates_read");
   const template = await one<Record<string, unknown>>(
     db,
     `select * from report_templates where id = $1`,
@@ -546,10 +579,16 @@ export async function getReportTemplateDetail(db: DB, actor: Actor, templateId: 
 }
 
 export async function createReportTemplate(db: DB, actor: Actor, rawInput: unknown) {
-  role(actor, "super_admin", "template_admin", "reviewer");
+  await requireStaffPermission(db, actor, "report.templates_manage");
   const input = createTemplateInputSchema.parse(rawInput);
   assertSafeTemplateText(input.name_en, input.name_zh, input.change_summary);
-  validateTemplatePayload(input.supported_locales, input.page_config, input.sections_config, input.copy_bundle);
+  validateTemplatePayload(
+    input.template_kind,
+    input.supported_locales,
+    input.page_config,
+    input.sections_config,
+    input.copy_bundle,
+  );
 
   await lock(db, `report_template:${input.template_code}`);
   const dup = await db.query(`select 1 from report_templates where template_code = $1`, [input.template_code]);
@@ -615,7 +654,7 @@ export async function saveReportTemplateDraftVersion(
   templateId: string,
   rawInput: unknown,
 ) {
-  role(actor, "super_admin", "template_admin", "reviewer");
+  await requireStaffPermission(db, actor, "report.templates_manage");
   const input = saveDraftVersionInputSchema.parse(rawInput);
   assertSafeTemplateText(input.change_summary);
 
@@ -629,7 +668,7 @@ export async function saveReportTemplateDraftVersion(
   }>(db, `select id, template_code, template_kind, supported_locales, status from report_templates where id = $1 for update`, [templateId]);
   guard(tpl.status === "active", "REPORT_TEMPLATE_ARCHIVED", "Archived templates cannot create new draft versions.", 409);
 
-  validateTemplatePayload(tpl.supported_locales, input.page_config, input.sections_config, input.copy_bundle);
+  validateTemplatePayload(tpl.template_kind, tpl.supported_locales, input.page_config, input.sections_config, input.copy_bundle);
   const configHash = sha256Canonical({
     template_code: tpl.template_code,
     template_kind: tpl.template_kind,
@@ -638,14 +677,14 @@ export async function saveReportTemplateDraftVersion(
     copy_bundle: input.copy_bundle,
   });
 
-  const existingDraft = (await db.query<{ id: string; version_no: number }>(
-    `select id, version_no from report_template_versions
+  const existingDraft = (await db.query<{ id: string; version_no: number; created_by: string }>(
+    `select id, version_no, created_by from report_template_versions
      where template_id = $1 and status = 'draft'
      order by version_no desc limit 1 for update`,
     [templateId],
   )).rows[0];
 
-  if (existingDraft) {
+  if (existingDraft && existingDraft.created_by === actor.id) {
     const updated = await one<Record<string, unknown>>(
       db,
       `update report_template_versions
@@ -669,6 +708,16 @@ export async function saveReportTemplateDraftVersion(
     );
     await audit(db, actor, "update_report_template_draft", "report_template_versions", existingDraft.id, { config_hash: configHash });
     return { version: updated, created_new_version: false };
+  }
+
+  // Retire prior draft by a different author so created_by always reflects the true editor and DB SoD holds.
+  if (existingDraft && existingDraft.created_by !== actor.id) {
+    await db.query(
+      `update report_template_versions
+       set status = 'retired', retired_at = now(), updated_at = now()
+       where id = $1`,
+      [existingDraft.id],
+    );
   }
 
   const nextNo = (await one<{ n: number }>(
@@ -702,7 +751,7 @@ export async function saveReportTemplateDraftVersion(
 }
 
 export async function submitReportTemplateVersion(db: DB, actor: Actor, versionId: string) {
-  role(actor, "super_admin", "template_admin", "reviewer");
+  await requireStaffPermission(db, actor, "report.templates_manage");
   const ver = await one<{ id: string; template_id: string; status: string }>(
     db,
     `select id, template_id, status from report_template_versions where id = $1 for update`,
@@ -722,7 +771,7 @@ export async function submitReportTemplateVersion(db: DB, actor: Actor, versionI
 }
 
 export async function publishReportTemplateVersion(db: DB, actor: Actor, versionId: string) {
-  role(actor, "super_admin", "reviewer");
+  await requireStaffPermission(db, actor, "report.templates_publish");
   const ver = await one<{
     id: string;
     template_id: string;
@@ -746,12 +795,12 @@ export async function publishReportTemplateVersion(db: DB, actor: Actor, version
   );
 
   await lock(db, `report_template_id:${ver.template_id}`);
-  const tpl = await one<{ id: string; supported_locales: string[]; active_version_id: string | null }>(
+  const tpl = await one<{ id: string; template_kind: ReportTemplateKind; supported_locales: string[]; active_version_id: string | null }>(
     db,
-    `select id, supported_locales, active_version_id from report_templates where id = $1 for update`,
+    `select id, template_kind, supported_locales, active_version_id from report_templates where id = $1 for update`,
     [ver.template_id],
   );
-  validateTemplatePayload(tpl.supported_locales, ver.page_config, ver.sections_config, ver.copy_bundle);
+  validateTemplatePayload(tpl.template_kind, tpl.supported_locales, ver.page_config, ver.sections_config, ver.copy_bundle);
 
   if (tpl.active_version_id && tpl.active_version_id !== versionId) {
     await db.query(
@@ -785,7 +834,7 @@ export async function rollbackReportTemplateVersion(
   templateId: string,
   targetVersionId: string,
 ) {
-  role(actor, "super_admin", "template_admin", "reviewer");
+  await requireStaffPermission(db, actor, "report.templates_manage");
   await lock(db, `report_template_id:${templateId}`);
   const target = await one<{
     id: string;

@@ -12,14 +12,15 @@
    - `packages/db/migrations/062_report_templates_and_async_rendering.sql`
    - 新增 `report_templates`（含 `trg_report_templates_guard` SQLSTATE `55000` 防删除/防改标识）、`report_template_versions`（含 DB 级 SoD 约束 `reviewed_by <> created_by AND reviewed_by <> submitted_by`、`uq_report_template_versions_published`、`trg_report_template_versions_immutable` SQLSTATE `55000`）、`report_render_artifacts`（append-only `trg_report_render_artifacts_immutable` SQLSTATE `55000`）与 `report_template_seed_runs`。
    - 未改动任何已应用迁移 `001`–`061` 及既有 `reports`/`report_versions` 流程。
-2. **五类专业模板版本管理与安全校验**：
+2. **五类专业模板版本管理、安全校验与强制章节保护（§47.3）**：
    - `packages/core/report-templates.ts`
-   - 内置 5 类标准模板幂等初始化（`product_inspection`、`sample_comparison`、`golden_sample_matching`、`measurement_supplement`、`reinspection_revision`），强校验脚本/SQL 注入拦截（`REPORT_TEMPLATE_UNSAFE_CONTENT`）、主观禁用词拦截（`FORBIDDEN_WORDING`）、章节去重、中英双语文案完整度、草稿→提审→独立 SoD 发布→历史版本回滚与冻结。
-3. **同源 HTML / A4 PDF 渲染引擎与异步 Worker 渲染池**：
+   - 内置 5 类标准模板幂等初始化（`product_inspection`、`sample_comparison`、`golden_sample_matching`、`measurement_supplement`、`reinspection_revision`），初始化严格保持为草稿（不伪造他人 `reviewed_by` 签名）；接入动态 RBAC `requireStaffPermission`、防脚本/SQL 注入与主观禁用词（`assertAllowedWording`）、强制保护章节锁定（`MANDATORY_SECTIONS_BY_KIND`，拦截关闭或隐藏关键合规/缺陷/证据章节）、异人编辑草稿自动退役旧草稿并归属新作者，以及提审→独立 SoD 发布→不可变新版本回滚。
+3. **同源 HTML / A4 真中文字体嵌入 PDF 渲染引擎与 3 阶段出事务异步池**：
    - `packages/core/report-renderer.ts`
-   - `buildCanonicalRenderDocument` 统一计算 `source_document_hash` 并执行 11 项条件渲染规则（§47.2：未购包装模块省略包装节、无视频省略视频节、无客户公差省略公差合格率并展示无公差声明、缺测差值显示 `—`、在库未检隔离披露）。
-   - `renderReportHtml`（严格 HTML 实体转义 + A4 `@page` 分页样式）与 `renderReportPdf`（`pdf-lib` 真实多页 A4 PDF、跨页重复表头、`Page X of Y` 页脚、水印与安全字符编码）共享同一 `CanonicalRenderDocument` 与 `source_document_hash`。
-   - `packages/core/worker.ts` 接入 `workOneReportVariantRender()`，按 `QUEUE_EXECUTION_POOLS.report_render`（`maxConcurrency: 2`, `defaultLeaseSeconds: 120`, `maxAttempts: 8`）异步认领并执行 `report_render_jobs`，写入不可变 `storage_objects` + `private_files` + `report_render_artifacts` 并在失败时通过 `SAVEPOINT` 回滚记录 `failure_stage` 支持重试。
+   - `buildCanonicalRenderDocument` 统一计算 `source_document_hash` 并执行 11 项条件渲染规则（§47.2），完整输出确认样 `measurement_snapshot` 与 `callout_events`；
+   - `renderReportHtml`（严格 HTML 实体转义 + A4 `@page` 分页样式）与 `renderReportPdf`（`pdf-lib` + `@pdf-lib/fontkit@1.1.1` + OFL-1.1 `@reogrid/font-sc@2.0.0` 子集化嵌入 `NotoSansSC-Regular/Bold.ttf` 搭配 Helvetica 混合字形路由，零 `[U+XXXX]` 乱码，原生保留 `±/×/°/Ø/—` 与完整中文化页眉/表头/`第 X 页 / 共 Y 页` 页脚，经 `.venv/bin/python3` + `pypdf` 实测提取文本验证）；
+   - `executeReportRenderJobIsolated` 与 `packages/core/worker.ts`（`QUEUE_EXECUTION_POOLS.report_render`）按「短事务认领（兼全链路动态 RBAC/跨仓守卫、`409 REPORT_RENDER_JOB_TERMINAL` 与已替代变体自动取消）→ 事务外渲染校验与统一对象存储上传（`storage-hub` / `storage-service` S3，无外置配置时方落回 `local_private`）→ 短事务写 `storage_objects` + `report_render_artifacts` 闭环」执行，绝不跨长耗时渲染/上传持有数据库事务锁；
+   - `previewReportTemplateVersion` 对 `fact_version_id` 实单预览强制要求 `report.facts_read` 与 `assertWarehouseAccess`，隔离 `template_admin` 与跨仓越权读取。
 4. **HTTP 路由、动态 RBAC、i18n 与 `PAGE-M24` 后台页面**：
    - `packages/core/http.ts`：注册 `/staff/admin/report-templates/*`（`seed`/列表/新建/详情/草稿版本/提审/独立发布/回滚/同源预览）与 `/staff/reports/render-jobs/:jobId/execute`、`/staff/reports/render-artifacts`、`/staff/reports/render-artifacts/:artifactId/download`。
    - `packages/core/authz-contract.ts`、`packages/core/portal-routes.ts`、`packages/core/i18n/messages.ts`：新增 4 项权限动作、8 项中英双语错误码、`/admin/report-templates` 路由映射，严格保持 `staffTabs("admin", ["finance"|"support"|"template_admin"])` 精确不变式。
@@ -46,10 +47,14 @@
 
 | 门禁项 | 执行命令 | 结果 |
 | --- | --- | --- |
-| TypeScript 类型检查 | `npm run check` | **PASS**（0 错误） |
-| 静态 i18n 检查 | `npm run check:i18n` | **PASS**（343 固定键 en-US/zh-CN 完整，16 SEO 路由配对） |
-| 权威契约与负向回归 | `.venv/bin/python3 docs/contracts/check.py && .venv/bin/python3 tests/contract-check.test.py` | **PASS**（264 任务 / 16 负向用例全过） |
-| 生产模式构建 | `QCW_DEMO=0 DATABASE_URL="postgres://127.0.0.1:5432/postgres" npx next build` | **PASS**（Turbopack 零报错） |
-| 数据库空库迁移门禁 | `GATE_DATABASE_URL="postgres://127.0.0.1:5432/qcw_gate_t218" bash scripts/gate.sh database` | **PASS**（001–062、`verify.sql` 与触发器全过） |
-| Wave 54 集成测试 | `tests/pkg8-wave54-report-templates-rendering.test.mts` | **PASS**（5/5 用例全绿，`T54-1`–`T54-6`） |
-| Wave 53 回归测试 | `tests/pkg8-wave53-report-facts-variants.test.mts` | **PASS**（6/6 用例全绿） |
+| TypeScript 类型检查 | `bash scripts/gate.sh node-checks`（`npm run check`） | **PASS**（0 错误） |
+| 静态 i18n 检查 | `npm run check:i18n` | **PASS**（345 固定键 en-US/zh-CN 完整，16 SEO 路由配对） |
+| 权威契约与负向回归 | `bash scripts/gate.sh python-contracts` | **PASS**（264 任务 / 16 负向用例全过） |
+| 生产模式构建 | `bash scripts/gate.sh build`（`QCW_DEMO=0 npx next build`） | **PASS**（Next.js 16.4.5 Turbopack 零报错） |
+| 数据库空库迁移门禁 | `bash scripts/gate.sh database` | **PASS**（001–062、`verify.sql` 与触发器全过） |
+| 全量 5 阶段集成测试 | `bash scripts/gate.sh integration`（`scripts/gate.sh all`） | **PASS**（**363/363 PASS**, 0 fail, 0 skip；含 Wave 54 `T54-1`–`T54-6` 6/6 与 Wave 53 `6/6`） |
+
+## 4. 独立只读审计与整改闭环（2026-12-06）
+
+- 首轮独立只读审计（`55b93419-706f-489b-847b-8d7032b1f6c3`）检出 3 P0 / 6 P1 / 3 P2（无真中文字体嵌入及 `[U+XXXX]` 乱码、跨仓/越权预览与下载漏洞、跨长耗时渲染/上传持事务锁及绕过统一对象存储、种子伪造他人审批、绕过动态 RBAC、缺失强制章节锁定等），已在根因层逐一彻底整改并新增 `pypdf` 中文提取与环回 S3 验证用例。
+- 复审终审（`867cee43-3868-41dc-8d0b-0f25058fe749`）正式签发 **`VERDICT: PASS | 0 P0 / 0 P1 / 0 P2`**。

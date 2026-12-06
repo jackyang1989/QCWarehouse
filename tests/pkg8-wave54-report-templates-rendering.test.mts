@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { after, before, test } from "node:test";
 
 const target = process.env.TEST_DATABASE_URL;
@@ -22,11 +24,133 @@ process.env.NODE_ENV = "test";
 const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
 
 const { handle } = await import("../packages/core/http");
-const { pool, transaction } = await import("../packages/db");
+const { pool } = await import("../packages/db");
 const { workOnce } = await import("../packages/core/worker");
-const { executeReportRenderJob } = await import("../packages/core/report-renderer");
+const { S3CompatibleStorageProvider, canonicalizeQuery } = await import("../packages/core/object-storage");
+const { registerRuntimeObjectStorageProvider } = await import("../packages/core/storage-service");
+const { registerTestAllowedStorageEndpointOrigin } = await import("../packages/core/storage-hub");
+const { executeReportRenderJobIsolated } = await import("../packages/core/report-renderer");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
 const { canOpenStaffPage, resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
+
+const pythonExe = existsSync(".venv/bin/python3") ? ".venv/bin/python3" : "python3";
+
+function extractPdfTextWithPypdf(pdfBytes: Buffer): string {
+  const b64 = pdfBytes.toString("base64");
+  return execFileSync(
+    pythonExe,
+    [
+      "-c",
+      "import sys,base64,io,pypdf; r=pypdf.PdfReader(io.BytesIO(base64.b64decode(sys.stdin.read()))); print('\\n'.join((p.extract_text() or '') for p in r.pages))",
+    ],
+    { input: b64, encoding: "utf8", maxBuffer: 10 * 1024 * 1024 },
+  );
+}
+
+const ACCESS_KEY = "QCWW54TESTKEY";
+const SECRET_KEY = "qcw-w54-report-secret-0123456789abcdef";
+const REGION = "auto";
+const BUCKET = "qcw-w54-reports";
+const s3Store = new Map<string, { body: Buffer; contentType: string; etag: string; versionId: string }>();
+
+function verifySigV4W54(req: IncomingMessage, fullUrl: URL, payload: Buffer): boolean {
+  const auth = req.headers.authorization;
+  if (typeof auth === "string" && auth.startsWith("AWS4-HMAC-SHA256 ")) {
+    const credMatch = auth.match(/Credential=([^,]+)/);
+    const shMatch = auth.match(/SignedHeaders=([^,]+)/);
+    const sigMatch = auth.match(/Signature=([a-f0-9]+)/);
+    if (!credMatch || !shMatch || !sigMatch) return false;
+    const [accessKey, dateStamp, region, service, reqType] = credMatch[1].split("/");
+    if (accessKey !== ACCESS_KEY || region !== REGION || service !== "s3" || reqType !== "aws4_request") return false;
+    const amzDate = String(req.headers["x-amz-date"] ?? "");
+    const payloadHash = String(req.headers["x-amz-content-sha256"] ?? "");
+    if (payloadHash !== "UNSIGNED-PAYLOAD" && payloadHash !== createHash("sha256").update(payload).digest("hex")) return false;
+    const signedKeys = shMatch[1].split(";");
+    const canonicalHeaders = signedKeys.map((k) => `${k}:${String(req.headers[k] ?? "").trim()}\n`).join("");
+    const canonicalRequest = [
+      (req.method ?? "GET").toUpperCase(),
+      fullUrl.pathname,
+      canonicalizeQuery(fullUrl.searchParams),
+      canonicalHeaders,
+      shMatch[1],
+      payloadHash,
+    ].join("\n");
+    const scope = `${dateStamp}/${region}/s3/aws4_request`;
+    const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, createHash("sha256").update(canonicalRequest).digest("hex")].join("\n");
+    const kDate = createHmac("sha256", `AWS4${SECRET_KEY}`).update(dateStamp).digest();
+    const kRegion = createHmac("sha256", kDate).update(region).digest();
+    const kService = createHmac("sha256", kRegion).update("s3").digest();
+    const kSigning = createHmac("sha256", kService).update("aws4_request").digest();
+    return createHmac("sha256", kSigning).update(stringToSign).digest("hex") === sigMatch[1];
+  }
+  return false;
+}
+
+const s3Server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+  const chunks: Buffer[] = [];
+  for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+  const payload = Buffer.concat(chunks);
+  const fullUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+  if (!verifySigV4W54(req, fullUrl, payload)) {
+    res.writeHead(403);
+    res.end("SignatureDoesNotMatch");
+    return;
+  }
+  const key = decodeURIComponent(fullUrl.pathname.replace(/^\/+/, ""));
+  if (req.method === "PUT") {
+    const etag = `"${createHash("md5").update(payload).digest("hex")}"`;
+    const versionId = `v-${randomUUID().slice(0, 8)}`;
+    s3Store.set(key, {
+      body: payload,
+      contentType: String(req.headers["content-type"] ?? "application/octet-stream"),
+      etag,
+      versionId,
+    });
+    res.writeHead(200, { etag, "x-amz-version-id": versionId });
+    res.end();
+    return;
+  }
+  if (req.method === "HEAD") {
+    const obj = s3Store.get(key);
+    if (!obj) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      "content-length": String(obj.body.length),
+      "content-type": obj.contentType,
+      etag: obj.etag,
+      "x-amz-version-id": obj.versionId,
+    });
+    res.end();
+    return;
+  }
+  if (req.method === "GET") {
+    const obj = s3Store.get(key);
+    if (!obj) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      "content-length": String(obj.body.length),
+      "content-type": obj.contentType,
+      etag: obj.etag,
+      "x-amz-version-id": obj.versionId,
+    });
+    res.end(obj.body);
+    return;
+  }
+  if (req.method === "DELETE") {
+    s3Store.delete(key);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  res.writeHead(405);
+  res.end();
+});
 
 function sha256(val: string | Buffer): string {
   return createHash("sha256").update(val).digest("hex");
@@ -156,22 +280,36 @@ let superAdmin: Awaited<ReturnType<typeof createStaff>>;
 let tplAdmin: Awaited<ReturnType<typeof createStaff>>;
 let reviewerA: Awaited<ReturnType<typeof createStaff>>;
 let inspectorA: Awaited<ReturnType<typeof createStaff>>;
+let inspectorOtherWh: Awaited<ReturnType<typeof createStaff>>;
 let financeA: Awaited<ReturnType<typeof createStaff>>;
 let custA: Awaited<ReturnType<typeof createCustomer>>;
 
 let whId: string;
+let whOtherId: string;
 let locId: string;
 let piOrderId: string;
 let piLineId: string;
 let piTaskId: string;
+let gsOrderId: string;
+let gsLineId: string;
 
 let piTemplateId: string;
 let piTemplateV1Id: string;
 let piTemplateV2Id: string;
 let scTemplateV1Id: string;
+let gsTemplateV1Id: string;
+let piFactVersionId: string;
+let piBusinessReportId: string;
 let publishedArtifactId: string;
+let failedRenderJobId: string;
 
 before(async () => {
+  await new Promise<void>((resolve) => s3Server.listen(0, "127.0.0.1", resolve));
+  const addr = s3Server.address();
+  assert(addr && typeof addr === "object");
+  const s3Endpoint = `http://127.0.0.1:${addr.port}`;
+  registerTestAllowedStorageEndpointOrigin(s3Endpoint);
+
   const actual = await pool.query<{ name: string }>(`SELECT current_database() AS name`);
   assert.equal(actual.rows[0].name, databaseName);
   await pool.query(`DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;`);
@@ -185,6 +323,20 @@ before(async () => {
     ["admin", "receiving", "inspector"].map((n) => `${n}@qcw.test`),
   ]);
 
+  registerRuntimeObjectStorageProvider(
+    new S3CompatibleStorageProvider({
+      providerKey: "w54-test-s3",
+      providerType: "cloudflare_r2",
+      endpoint: s3Endpoint,
+      region: REGION,
+      bucket: BUCKET,
+      accessKeyId: ACCESS_KEY,
+      secretAccessKey: SECRET_KEY,
+      addressingStyle: "path",
+      allowInsecureLoopbackForTest: true,
+    }),
+  );
+
   const tplRow = (
     await pool.query<{ offer_id: string; category_id: string; template_version_id: string }>(
       `SELECT ot.offer_id, ot.category_id, ot.template_version_id
@@ -197,11 +349,13 @@ before(async () => {
   ).rows[0]!;
 
   whId = randomUUID();
+  whOtherId = randomUUID();
   locId = randomUUID();
   await pool.query(
     `INSERT INTO warehouses (id, warehouse_code, name_zh, name_en, status, accept_new_orders, accept_inbound_transit, allow_fulfillment, allow_dispatch)
-     VALUES ($1, $2, '深圳54模板渲染仓', 'Shenzhen W54 Render Lab', 'active', true, true, true, true)`,
-    [whId, `WH54-${whId.slice(0, 4)}`],
+     VALUES ($1, $3, '深圳54模板渲染仓', 'Shenzhen W54 Render Lab', 'active', true, true, true, true),
+            ($2, $4, '苏州54隔离仓', 'Suzhou W54 Isolated Lab', 'active', true, true, true, true)`,
+    [whId, whOtherId, `WH54A-${whId.slice(0, 4)}`, `WH54B-${whOtherId.slice(0, 4)}`],
   );
   await pool.query(
     `INSERT INTO storage_locations (id, code, zone, capacity, active, warehouse_id)
@@ -213,6 +367,7 @@ before(async () => {
   tplAdmin = await createStaff(["template_admin"], "tpla-218");
   reviewerA = await createStaff(["reviewer"], "rev-218", [whId]);
   inspectorA = await createStaff(["inspector"], "insp-218", [whId]);
+  inspectorOtherWh = await createStaff(["inspector"], "inspo-218", [whOtherId]);
   financeA = await createStaff(["finance"], "fin-218");
   custA = await createCustomer("cust-218");
 
@@ -266,13 +421,86 @@ before(async () => {
      VALUES ($1, $2, 'chest_width', 'measurement', 1, 'RECORDED', '54.2'::jsonb, 'cm', 'calibrated_tape', NULL, true, $3)`,
     [randomUUID(), piTaskId, inspectorA.userId],
   );
+
+  // Seed Golden Sample Matching order for P2-1 benchmark snapshot + callout event rendering
+  gsOrderId = randomUUID();
+  gsLineId = randomUUID();
+  const gsExpId = randomUUID();
+  const gsItemId = randomUUID();
+  const gsLinkId = randomUUID();
+  const gsTaskId = randomUUID();
+  const gsBenchmarkId = randomUUID();
+  await pool.query(
+    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at)
+     VALUES ($1, $2, $3, $4, 'inspecting', 1, 7000, 'USD', now())`,
+    [gsOrderId, custA.orgId, custA.userId, `QW54GS${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`],
+  );
+  await pool.query(
+    `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
+     VALUES ($1, $2, $3, $4, $5, $6, 1, '{}'::jsonb, '{}'::jsonb)`,
+    [gsLineId, custA.orgId, gsOrderId, tplRow.offer_id, tplRow.category_id, tplRow.template_version_id],
+  );
+  await pool.query(
+    `INSERT INTO expected_items (id, order_line_id, position, declared_fields, in_scope)
+     VALUES ($1, $2, 1, '{"name":"Golden-Matched"}'::jsonb, true)`,
+    [gsExpId, gsLineId],
+  );
+  await pool.query(
+    `INSERT INTO warehouse_items (id, code, org_id, package_id, location_id, intake_batch_id, identity_state, condition_state, custody_state, received_at, item_kind)
+     VALUES ($1, $2, $3, $4, $5, $6, 'identified', 'good', 'stored', now(), 'physical_unit')`,
+    [gsItemId, `ITM54-GS-${gsItemId.slice(0, 4)}`, custA.orgId, pkgId, locId, randomUUID()],
+  );
+  await pool.query(
+    `INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at)
+     VALUES ($1, $2, $3, $4, $5, now())`,
+    [gsLinkId, custA.orgId, gsLineId, gsExpId, gsItemId],
+  );
+  await pool.query(
+    `INSERT INTO inspection_tasks (id, order_line_id, assignment_id, template_version_id, warehouse_id, state, revision, compiled_modules)
+     VALUES ($1, $2, $3, $4, $5, 'SUBMITTED', 1, ARRAY['measurements']::text[])`,
+    [gsTaskId, gsLineId, gsLinkId, tplRow.template_version_id, whId],
+  );
+  await pool.query(
+    `INSERT INTO inspection_results (id, task_id, item_key, component, attempt, status, typed_value, unit, method, reason, is_final, recorded_by)
+     VALUES ($1, $2, 'chest_width', 'measurement', 1, 'RECORDED', '52.1'::jsonb, 'cm', 'calibrated_tape', NULL, true, $3)`,
+    [randomUUID(), gsTaskId, inspectorA.userId],
+  );
+  await pool.query(
+    `INSERT INTO golden_sample_benchmarks (
+       id, benchmark_code, org_id, item_id, order_id, task_id, warehouse_id, category_slug,
+       version, state, seal_code, archived_measurement_spec_hash, measurement_snapshot,
+       proposed_by, qa_approved_by, qa_approved_at, sealed_by, sealed_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,'apparel',1,'sealed',$8,$9,'{"chest_width_cm":52.0,"shoulder_cm":44.5}'::jsonb,$10,$11,now(),$10,now())`,
+    [
+      gsBenchmarkId,
+      `GSB54-${gsBenchmarkId.slice(0, 5).toUpperCase()}`,
+      custA.orgId,
+      gsItemId,
+      gsOrderId,
+      gsTaskId,
+      whId,
+      `SEAL54-${gsBenchmarkId.slice(0, 5)}`,
+      sha256("gs-spec-54"),
+      inspectorA.userId,
+      reviewerA.userId,
+    ],
+  );
+  await pool.query(
+    `INSERT INTO golden_sample_callout_events (
+       id, benchmark_id, org_id, warehouse_id, task_id, event_type, seal_code_before, seal_code_after, note, actor_id
+     ) VALUES ($1,$2,$3,$4,$5,'callout_checked_out',$6,$6,'Issued under seal for matching',$7)`,
+    [randomUUID(), gsBenchmarkId, custA.orgId, whId, gsTaskId, `SEAL54-${gsBenchmarkId.slice(0, 5)}`, inspectorA.userId],
+  );
 });
 
 after(async () => {
+  registerRuntimeObjectStorageProvider(null);
+  registerTestAllowedStorageEndpointOrigin(null);
+  await new Promise<void>((resolve) => s3Server.close(() => resolve()));
   await pool.end();
 });
 
-test("T54-1 (Seed Five Professional Templates & Safety Guards): idempotent seed + reject script/SQL/forbidden wording/duplicate section/missing locale", async () => {
+test("T54-1 (Seed Five Templates as Drafts Without Forged SoD, Safety & Mandatory Section Locks)", async () => {
   const seed1 = await tplAdmin.client.fetch("/staff/admin/report-templates/seed", {}, "POST", 201);
   assert.equal(seed1.body.created, 5);
   assert.equal(seed1.body.existing, 0);
@@ -282,8 +510,20 @@ test("T54-1 (Seed Five Professional Templates & Safety Guards): idempotent seed 
   assert.equal(seed2.body.created, 0);
   assert.equal(seed2.body.existing, 5);
 
+  const listDraft = await tplAdmin.client.fetch("/staff/admin/report-templates");
+  assert.equal(listDraft.body.templates.length, 5);
+  // P1-2: Seed MUST NOT fabricate another human reviewer's SoD signature
+  for (const t of listDraft.body.templates) {
+    assert.equal(t.active_version_id, null, "Seeded template must remain unpublished draft until real QA review");
+  }
+
+  // tplAdmin submits all 5 v1 drafts and independent reviewerA publishes each
+  for (const t of seed1.body.templates) {
+    await tplAdmin.client.fetch(`/staff/admin/report-templates/versions/${t.version_id}/submit`, {}, "POST", 200);
+    await reviewerA.client.fetch(`/staff/admin/report-templates/versions/${t.version_id}/publish`, {}, "POST", 200);
+  }
+
   const list = await tplAdmin.client.fetch("/staff/admin/report-templates");
-  assert.equal(list.body.templates.length, 5);
   const kinds = new Set(list.body.templates.map((t: any) => t.template_kind));
   assert.deepEqual(
     kinds,
@@ -298,11 +538,13 @@ test("T54-1 (Seed Five Professional Templates & Safety Guards): idempotent seed 
 
   const piTpl = list.body.templates.find((t: any) => t.template_kind === "product_inspection");
   const scTpl = list.body.templates.find((t: any) => t.template_kind === "sample_comparison");
-  assert(piTpl && scTpl);
-  assert(piTpl.active_version_id, "Seeded template should be published with independent reviewer");
+  const gsTpl = list.body.templates.find((t: any) => t.template_kind === "golden_sample_matching");
+  assert(piTpl && scTpl && gsTpl);
+  assert(piTpl.active_version_id);
   piTemplateId = piTpl.id;
   piTemplateV1Id = piTpl.active_version_id;
   scTemplateV1Id = scTpl.active_version_id;
+  gsTemplateV1Id = gsTpl.active_version_id;
 
   const baseCopy = {
     "en-US": {
@@ -387,33 +629,68 @@ test("T54-1 (Seed Five Professional Templates & Safety Guards): idempotent seed 
     422,
   );
   assert.equal(missLoc.body.error.code, "REPORT_TEMPLATE_LOCALE_COPY_MISSING");
+
+  // P1-4 (§47.3): Reject disabling or omitting mandatory compliance/defect sections
+  const piDet = await tplAdmin.client.fetch(`/staff/admin/report-templates/${piTemplateId}`);
+  const activeV1 = piDet.body.versions[0];
+  const badMandatory = await tplAdmin.client.fetch(
+    `/staff/admin/report-templates/${piTemplateId}/versions`,
+    {
+      page_config: activeV1.page_config,
+      sections_config: activeV1.sections_config.map((s: any) =>
+        s.key === "defects_d01" ? { ...s, enabled: false } : s,
+      ),
+      copy_bundle: activeV1.copy_bundle,
+    },
+    "POST",
+    422,
+  );
+  assert.equal(badMandatory.body.error.code, "REPORT_TEMPLATE_MANDATORY_SECTION_LOCKED");
 });
 
-test("T54-2 (Versioning, SoD Publishing, Rollback & 062 DB Immutability Triggers)", async () => {
+test("T54-2 (Versioning, Cross-Editor Draft Tracking, SoD Publishing, Rollback & 062 DB Immutability)", async () => {
   const detail = await tplAdmin.client.fetch(`/staff/admin/report-templates/${piTemplateId}`);
   const v1 = detail.body.versions[0];
   assert.equal(v1.version_no, 1);
   assert.equal(v1.status, "published");
 
-  // Save draft v2 with custom watermark
-  const draftRes = await tplAdmin.client.fetch(
+  // P1-2: Draft created by tplAdmin, then edited by reviewerA -> retires v2 and creates v3 owned by reviewerA (prevents reviewerA self-publish!)
+  const draftV2 = await tplAdmin.client.fetch(
     `/staff/admin/report-templates/${piTemplateId}/versions`,
     {
-      page_config: { ...v1.page_config, watermark_text: "QCW-V2-VERIFIED" },
+      page_config: { ...v1.page_config, watermark_text: "INITIAL-DRAFT" },
       sections_config: v1.sections_config,
       copy_bundle: v1.copy_bundle,
-      change_summary: "Add verified watermark in v2",
+      change_summary: "Initial draft v2 by tplAdmin",
     },
     "POST",
     201,
   );
-  piTemplateV2Id = draftRes.body.version.id;
-  assert.equal(draftRes.body.version.version_no, 2);
-  assert.equal(draftRes.body.version.status, "draft");
+  assert.equal(draftV2.body.version.version_no, 2);
 
-  // Submit v2 by superAdmin (who has publish role) and verify self-publish is blocked by SoD (403)
-  await superAdmin.client.fetch(`/staff/admin/report-templates/versions/${piTemplateV2Id}/submit`, {}, "POST", 200);
-  const selfPub = await superAdmin.client.fetch(
+  const editByReviewer = await reviewerA.client.fetch(
+    `/staff/admin/report-templates/${piTemplateId}/versions`,
+    {
+      semantic_version: "tpl-product-inspection@2.0.0",
+      page_config: { ...v1.page_config, watermark_text: "QCW-V2-VERIFIED" },
+      sections_config: v1.sections_config,
+      copy_bundle: v1.copy_bundle,
+      change_summary: "Edited draft by reviewerA",
+    },
+    "POST",
+    201,
+  );
+  piTemplateV2Id = editByReviewer.body.version.id;
+  assert.equal(editByReviewer.body.version.version_no, 3);
+  assert.equal(editByReviewer.body.version.created_by, reviewerA.userId);
+  const v2Check = await pool.query<{ status: string }>(`SELECT status FROM report_template_versions WHERE id = $1`, [
+    draftV2.body.version.id,
+  ]);
+  assert.equal(v2Check.rows[0]?.status, "retired");
+
+  // tplAdmin submits v3; reviewerA (who authored v3!) MUST be blocked by SoD (403); superAdmin publishes v3!
+  await tplAdmin.client.fetch(`/staff/admin/report-templates/versions/${piTemplateV2Id}/submit`, {}, "POST", 200);
+  const selfPub = await reviewerA.client.fetch(
     `/staff/admin/report-templates/versions/${piTemplateV2Id}/publish`,
     {},
     "POST",
@@ -421,8 +698,7 @@ test("T54-2 (Versioning, SoD Publishing, Rollback & 062 DB Immutability Triggers
   );
   assert.equal(selfPub.body.error.code, "REPORT_TEMPLATE_SOD_VIOLATION");
 
-  // Independent reviewerA publishes v2 -> v1 becomes superseded
-  const pubRes = await reviewerA.client.fetch(
+  const pubRes = await superAdmin.client.fetch(
     `/staff/admin/report-templates/versions/${piTemplateV2Id}/publish`,
     {},
     "POST",
@@ -430,14 +706,14 @@ test("T54-2 (Versioning, SoD Publishing, Rollback & 062 DB Immutability Triggers
   );
   assert.equal(pubRes.body.version.status, "published");
 
-  // Rollback from historical v1 creates v3 draft
+  // Rollback from historical v1 creates v4 draft
   const rbRes = await tplAdmin.client.fetch(
     `/staff/admin/report-templates/${piTemplateId}/rollback`,
     { target_version_id: piTemplateV1Id },
     "POST",
     200,
   );
-  assert.equal(rbRes.body.version.version_no, 3);
+  assert.equal(rbRes.body.version.version_no, 4);
   assert.equal(rbRes.body.version.status, "draft");
 
   // 062 DB immutability triggers block DELETE and historical UPDATE with SQLSTATE 55000
@@ -455,7 +731,7 @@ test("T54-2 (Versioning, SoD Publishing, Rollback & 062 DB Immutability Triggers
   );
 });
 
-test("T54-3 & T54-4 (Conditional Rendering, Edge Scenarios, Multi-Page A4 Pagination & Same-Source HTML/PDF Parity)", async () => {
+test("T54-3 (Real Embedded CJK & Special-Symbol PDF Verification + Conditional Rendering Parity)", async () => {
   // 1. standard_no_tolerance: omits packaging_check, video_links, tolerance_summary; same source_document_hash across HTML & PDF!
   const stdHtmlEn = await tplAdmin.client.fetch(
     `/staff/admin/report-templates/versions/${piTemplateV2Id}/preview`,
@@ -481,7 +757,7 @@ test("T54-3 & T54-4 (Conditional Rendering, Edge Scenarios, Multi-Page A4 Pagina
   assert.equal(stdPdfBuf.subarray(0, 5).toString("ascii"), "%PDF-");
   assert.equal(sha256(stdPdfBuf), stdPdfEn.body.output_sha256);
 
-  // 2. with_tolerances_and_video: includes packaging_check, video_links, tolerance_summary
+  // 2. with_tolerances_and_video in zh-CN: verify REAL Chinese text extraction via pypdf (NO [U+XXXX] gibberish!)
   const tvHtml = await tplAdmin.client.fetch(
     `/staff/admin/report-templates/versions/${piTemplateV2Id}/preview`,
     { locale: "zh-CN", artifact_kind: "online_document", scenario: "with_tolerances_and_video" },
@@ -500,7 +776,15 @@ test("T54-3 & T54-4 (Conditional Rendering, Edge Scenarios, Multi-Page A4 Pagina
   assert(tvHtml.body.conditional_sections_included.includes("tolerance_summary"));
   assert(tvHtml.body.html.includes("50.0% (1/2)"));
 
-  // 3. special_chars_and_missing_diff: HTML escaping prevents raw <script>, missing diff displays "—", PDF never crashes
+  const zhPdfBytes = Buffer.from(tvPdf.body.pdf_base64, "base64");
+  const zhExtracted = extractPdfTextWithPypdf(zhPdfBytes);
+  assert(!zhExtracted.includes("[U+"), "zh-CN PDF must NEVER emit [U+XXXX] hex escapes");
+  assert(zhExtracted.includes("标准商品质检报告"), `Expected Chinese report title in PDF text, got: ${zhExtracted.slice(0, 300)}`);
+  assert(zhExtracted.includes("客户公差符合率"), "Expected localized Chinese tolerance summary in PDF");
+  assert(zhExtracted.includes("第 1 页"), "Expected localized Chinese page footer in PDF");
+  assert(zhExtracted.includes("50.0% (1/2)"), "Expected pass rate in PDF");
+
+  // 3. special_chars_and_missing_diff: preserves Ø, ±, ×, °, — natively in BOTH HTML & PDF!
   const spHtml = await tplAdmin.client.fetch(
     `/staff/admin/report-templates/versions/${scTemplateV1Id}/preview`,
     { locale: "en-US", artifact_kind: "online_document", scenario: "special_chars_and_missing_diff" },
@@ -516,21 +800,53 @@ test("T54-3 & T54-4 (Conditional Rendering, Edge Scenarios, Multi-Page A4 Pagina
   assert.equal(spHtml.body.source_document_hash, spPdf.body.source_document_hash);
   assert(!spHtml.body.html.includes("<script>alert"), "HTML preview must escape script tags");
   assert(spHtml.body.html.includes("—"), "Missing comparison diff must render as em-dash '—'");
-  assert.equal(Buffer.from(spPdf.body.pdf_base64, "base64").subarray(0, 5).toString("ascii"), "%PDF-");
 
-  // 4. large_batch_50_items: real multi-page A4 PDF pagination (page_count >= 3) + uninspected custody section
+  const spExtracted = extractPdfTextWithPypdf(Buffer.from(spPdf.body.pdf_base64, "base64"));
+  assert(!spExtracted.includes("[U+"), "Special chars PDF must NEVER emit [U+XXXX] escapes");
+  assert(spExtracted.includes("Ø") && spExtracted.includes("±0.2") && spExtracted.includes("—"), `Expected Ø, ±0.2, — in PDF text, got: ${spExtracted}`);
+});
+
+test("T54-4 (Large-Batch Multi-Page A4 Pagination & Golden Sample Matching Callout/Snapshot Rendering)", async () => {
+  // 1. large_batch_50_items: real multi-page A4 PDF pagination (page_count >= 3) + uninspected custody section
   const batchPdf = await tplAdmin.client.fetch(
     `/staff/admin/report-templates/versions/${piTemplateV2Id}/preview`,
-    { locale: "en-US", artifact_kind: "pdf", scenario: "large_batch_50_items" },
+    { locale: "zh-CN", artifact_kind: "pdf", scenario: "large_batch_50_items" },
     "POST",
     200,
   );
   assert(batchPdf.body.page_count >= 3, `Expected multi-page A4 PDF (>= 3 pages), got ${batchPdf.body.page_count}`);
   assert(batchPdf.body.conditional_sections_included.includes("scope_and_uninspected"));
+  const batchTxt = extractPdfTextWithPypdf(Buffer.from(batchPdf.body.pdf_base64, "base64"));
+  assert(batchTxt.includes(`第 ${batchPdf.body.page_count} 页 / 共 ${batchPdf.body.page_count} 页`));
+
+  // 2. P2-1: Golden Sample Matching real fact freeze -> HTML & PDF render callout_events + measurement_snapshot
+  const gsFreeze = await inspectorA.client.fetch(
+    "/staff/reports/business/freeze",
+    { order_line_id: gsLineId, report_kind: "golden_sample_matching" },
+    "POST",
+    201,
+  );
+  const gsFactId = gsFreeze.body.fact_version.id;
+  const gsHtml = await reviewerA.client.fetch(
+    `/staff/admin/report-templates/versions/${gsTemplateV1Id}/preview`,
+    { locale: "en-US", artifact_kind: "online_document", fact_version_id: gsFactId },
+    "POST",
+    200,
+  );
+  const gsPdf = await reviewerA.client.fetch(
+    `/staff/admin/report-templates/versions/${gsTemplateV1Id}/preview`,
+    { locale: "en-US", artifact_kind: "pdf", fact_version_id: gsFactId },
+    "POST",
+    200,
+  );
+  assert.equal(gsHtml.body.source_document_hash, gsPdf.body.source_document_hash);
+  assert(gsHtml.body.html.includes("callout_checked_out") && gsHtml.body.html.includes("chest_width_cm"));
+  const gsTxt = extractPdfTextWithPypdf(Buffer.from(gsPdf.body.pdf_base64, "base64"));
+  assert(gsTxt.includes("callout_checked_out") && gsTxt.includes("chest_width_cm"));
 });
 
-test("T54-5 (End-to-End Async Worker Pool, Real Candidate Artifacts, Failure Recovery & Historical Publish Freeze)", async () => {
-  // Freeze Wave 53 facts with pinned template v2 semantic_version
+test("T54-5 (Out-of-TX Worker Pool, Unified S3 Object Storage, Terminal Job 409 & Historical Publish Freeze)", async () => {
+  // Freeze Wave 53 facts with pinned template v2 semantic_version ("tpl-product-inspection@2.0.0")
   const freezeRes = await inspectorA.client.fetch(
     "/staff/reports/business/freeze",
     {
@@ -541,6 +857,8 @@ test("T54-5 (End-to-End Async Worker Pool, Real Candidate Artifacts, Failure Rec
     "POST",
     201,
   );
+  piBusinessReportId = freezeRes.body.business_report.id;
+  piFactVersionId = freezeRes.body.fact_version.id;
   const enPdfVar = freezeRes.body.variants.find((v: any) => v.locale === "en-US" && v.artifact_kind === "pdf");
   const enHtmlVar = freezeRes.body.variants.find((v: any) => v.locale === "en-US" && v.artifact_kind === "online_document");
   const zhPdfVar = freezeRes.body.variants.find((v: any) => v.locale === "zh-CN" && v.artifact_kind === "pdf");
@@ -552,16 +870,16 @@ test("T54-5 (End-to-End Async Worker Pool, Real Candidate Artifacts, Failure Rec
   assert.equal(enqPdf.body.job.status, "queued");
   assert.equal(enqHtml.body.job.status, "queued");
 
-  // Execute asynchronously via real workOnce() loop (QUEUE_EXECUTION_POOLS.report_render)
+  // Execute asynchronously via real workOnce() loop (QUEUE_EXECUTION_POOLS.report_render + 3-phase out-of-TX)
   let ticks = 0;
   while (ticks < 10 && (await workOnce())) {
     ticks++;
   }
   assert(ticks >= 2, "Worker should process both queued render jobs");
 
-  // Verify both artifacts exist, share identical source_document_hash, and real bytes download cleanly with matching SHA-256
+  // Verify both artifacts uploaded to S3 storage_provider_key = 'w54-test-s3' (NOT private_files BYTEA!)
   const arts = await reviewerA.client.fetch(
-    `/staff/reports/render-artifacts?business_report_id=${freezeRes.body.business_report.id}`,
+    `/staff/reports/render-artifacts?business_report_id=${piBusinessReportId}`,
   );
   assert.equal(arts.body.artifacts.length, 2);
   const pdfArt = arts.body.artifacts.find((a: any) => a.artifact_kind === "pdf");
@@ -569,6 +887,23 @@ test("T54-5 (End-to-End Async Worker Pool, Real Candidate Artifacts, Failure Rec
   assert(pdfArt && htmlArt);
   assert.equal(pdfArt.source_document_hash, htmlArt.source_document_hash);
   publishedArtifactId = pdfArt.id;
+
+  const soCheck = await pool.query<{
+    id: string;
+    storage_provider_key: string;
+    variant_kind: string;
+    object_key: string;
+  }>(`SELECT id, storage_provider_key, variant_kind, object_key FROM storage_objects WHERE id = ANY($1::uuid[])`, [
+    [pdfArt.storage_object_id, htmlArt.storage_object_id],
+  ]);
+  for (const so of soCheck.rows) {
+    assert.equal(so.storage_provider_key, "w54-test-s3");
+    assert(s3Store.has(`${BUCKET}/${so.object_key}`), "Artifact bytes must reside in configured S3 object storage");
+    const pfCount = await pool.query(`SELECT 1 FROM private_files WHERE key = $1`, [so.object_key]);
+    assert.equal(pfCount.rowCount, 0, "private_files BYTEA must not duplicate external object storage");
+  }
+  assert.equal(soCheck.rows.find((r) => r.id === pdfArt.storage_object_id)?.variant_kind, "report_pdf");
+  assert.equal(soCheck.rows.find((r) => r.id === htmlArt.storage_object_id)?.variant_kind, "export");
 
   const dlPdf = await reviewerA.client.fetchRaw(`/staff/reports/render-artifacts/${pdfArt.id}/download`, undefined, "GET", 200);
   assert.equal(dlPdf.buffer.subarray(0, 5).toString("ascii"), "%PDF-");
@@ -579,26 +914,45 @@ test("T54-5 (End-to-End Async Worker Pool, Real Candidate Artifacts, Failure Rec
   const pubVar = await reviewerA.client.fetch(`/staff/reports/variants/${enPdfVar.id}/publish`, {}, "POST", 200);
   assert.equal(pubVar.body.published_sha256, pdfArt.output_sha256);
 
-  // Failure recovery test on zh-CN PDF: simulate render failure -> variant becomes render_failed -> retry succeeds
+  // Failure recovery test on zh-CN PDF: simulate render failure outside TX -> 409 terminal guard on re-exec -> attempt 2 succeeds!
   const enqZh1 = await inspectorA.client.fetch(`/staff/reports/variants/${zhPdfVar.id}/render-jobs`, {}, "POST", 201);
-  const simFail = await transaction((db) =>
-    executeReportRenderJob(db, enqZh1.body.job.id, { simulateFailureStage: "render" }),
-  );
+  failedRenderJobId = enqZh1.body.job.id;
+  const simFail = await executeReportRenderJobIsolated(failedRenderJobId, { simulateFailureStage: "render" });
   assert.equal(simFail.status, "failed");
   assert.equal(simFail.failure_stage, "render");
+
+  // P1-1: executing an already-failed job returns HTTP 409 REPORT_RENDER_JOB_TERMINAL (not 500!)
+  const reExecTerm = await reviewerA.client.fetch(
+    `/staff/reports/render-jobs/${failedRenderJobId}/execute`,
+    {},
+    "POST",
+    409,
+  );
+  assert.equal(reExecTerm.body.error.code, "REPORT_RENDER_JOB_TERMINAL");
 
   const enqZh2 = await inspectorA.client.fetch(`/staff/reports/variants/${zhPdfVar.id}/render-jobs`, {}, "POST", 201);
   assert.equal(enqZh2.body.job.attempt_no, 2);
   const execZh2 = await reviewerA.client.fetch(`/staff/reports/render-jobs/${enqZh2.body.job.id}/execute`, {}, "POST", 200);
   assert.equal(execZh2.body.status, "succeeded");
 
-  // Publish template v3 and verify already-published en-US PDF variant & artifact are completely unaffected!
-  const tplDetail = await tplAdmin.client.fetch(`/staff/admin/report-templates/${piTemplateId}`);
-  const v3Draft = tplDetail.body.versions.find((v: any) => v.version_no === 3);
-  await tplAdmin.client.fetch(`/staff/admin/report-templates/versions/${v3Draft.id}/submit`, {}, "POST", 200);
-  await reviewerA.client.fetch(`/staff/admin/report-templates/versions/${v3Draft.id}/publish`, {}, "POST", 200);
+  // Download generated zh-CN PDF from S3 and verify real CJK text extraction via pypdf
+  const dlZhPdf = await reviewerA.client.fetchRaw(
+    `/staff/reports/render-artifacts/${execZh2.body.artifact.id}/download`,
+    undefined,
+    "GET",
+    200,
+  );
+  const workerZhTxt = extractPdfTextWithPypdf(dlZhPdf.buffer);
+  assert(!workerZhTxt.includes("[U+"));
+  assert(workerZhTxt.includes("标准商品质检报告") && workerZhTxt.includes("54.2"));
 
-  const overviewAfter = await reviewerA.client.fetch(`/staff/reports/business/${freezeRes.body.business_report.id}`);
+  // Publish template v4 (rollback from v1) and verify already-published en-US PDF variant & artifact are unaffected!
+  const tplDetail = await tplAdmin.client.fetch(`/staff/admin/report-templates/${piTemplateId}`);
+  const v4Draft = tplDetail.body.versions.find((v: any) => v.version_no === 4);
+  await tplAdmin.client.fetch(`/staff/admin/report-templates/versions/${v4Draft.id}/submit`, {}, "POST", 200);
+  await reviewerA.client.fetch(`/staff/admin/report-templates/versions/${v4Draft.id}/publish`, {}, "POST", 200);
+
+  const overviewAfter = await reviewerA.client.fetch(`/staff/reports/business/${piBusinessReportId}`);
   const pubRowAfter = overviewAfter.body.variants.find((v: any) => v.id === enPdfVar.id);
   assert.equal(pubRowAfter.published_sha256, pdfArt.output_sha256);
   assert.equal(pubRowAfter.render_template_version, "tpl-product-inspection@2.0.0");
@@ -610,10 +964,67 @@ test("T54-5 (End-to-End Async Worker Pool, Real Candidate Artifacts, Failure Rec
   );
 });
 
-test("T54-6 (RBAC, PAGE-M24 Route, staffTabs Exact Invariants & Bilingual Error Codes)", async () => {
+test("T54-6 (RBAC, Cross-Warehouse & template_admin Isolation, Custom Role, PAGE-M24 & i18n)", async () => {
   // Unauthorized roles rejected
   await financeA.client.fetch("/staff/admin/report-templates", undefined, "GET", 403);
   await custA.client.fetch("/staff/admin/report-templates", undefined, "GET", 403);
+
+  // P0-2: template_admin can preview synthetic scenario (200) but CANNOT access real fact_version_id (403)
+  await tplAdmin.client.fetch(
+    `/staff/admin/report-templates/versions/${piTemplateV2Id}/preview`,
+    { locale: "en-US", artifact_kind: "online_document", scenario: "standard_no_tolerance" },
+    "POST",
+    200,
+  );
+  await tplAdmin.client.fetch(
+    `/staff/admin/report-templates/versions/${piTemplateV2Id}/preview`,
+    { locale: "en-US", artifact_kind: "online_document", fact_version_id: piFactVersionId },
+    "POST",
+    403,
+  );
+
+  // P0-2: Cross-warehouse inspectorOtherWh (whOtherId) blocked from whId artifacts, download, preview-by-fact & unfiltered listing
+  await inspectorOtherWh.client.fetch(
+    `/staff/reports/render-artifacts?business_report_id=${piBusinessReportId}`,
+    undefined,
+    "GET",
+    403,
+  );
+  await inspectorOtherWh.client.fetch(
+    `/staff/reports/render-artifacts/${publishedArtifactId}/download`,
+    undefined,
+    "GET",
+    403,
+  );
+  const crossList = await inspectorOtherWh.client.fetch("/staff/reports/render-artifacts");
+  assert.equal(
+    crossList.body.artifacts.some((a: any) => a.business_report_id === piBusinessReportId),
+    false,
+    "Cross-warehouse staff must never see whId artifacts in unfiltered list",
+  );
+  await inspectorOtherWh.client.fetch(
+    `/staff/admin/report-templates/versions/${piTemplateV2Id}/preview`,
+    { locale: "en-US", artifact_kind: "online_document", fact_version_id: piFactVersionId },
+    "POST",
+    403,
+  );
+
+  // P1-3: Dynamic custom RBAC role grants report.templates_read cleanly
+  const customReader = await createStaff(["receiver"], "custom-tpl-reader", [whId]);
+  await customReader.client.fetch("/staff/admin/report-templates", undefined, "GET", 403);
+  const roleId = randomUUID();
+  await pool.query(
+    `INSERT INTO rbac_roles (id, role_code, display_name_en, display_name_zh, permissions, status, is_system_preset, created_by, approved_by)
+     VALUES ($1, $2, 'Template Viewer', '模板查看员', ARRAY['report.templates_read']::text[], 'active', false, $3, $4)`,
+    [roleId, `tpl_view_${roleId.slice(0, 6)}`, superAdmin.userId, reviewerA.userId],
+  );
+  await pool.query(
+    `INSERT INTO staff_custom_role_assignments (user_id, role_id, warehouse_scope, assigned_by)
+     VALUES ($1, $2, ARRAY[]::text[], $3)`,
+    [customReader.userId, roleId, superAdmin.userId],
+  );
+  const customList = await customReader.client.fetch("/staff/admin/report-templates");
+  assert.equal(customList.body.templates.length, 5);
 
   // PAGE-M24 route & access control
   const route = resolvePortalRoute("/admin/report-templates");
@@ -646,6 +1057,7 @@ test("T54-6 (RBAC, PAGE-M24 Route, staffTabs Exact Invariants & Bilingual Error 
     "REPORT_TEMPLATE_INVALID_STATE",
     "REPORT_TEMPLATE_SOD_VIOLATION",
     "REPORT_TEMPLATE_NOT_PUBLISHED",
+    "REPORT_TEMPLATE_MANDATORY_SECTION_LOCKED",
   ]) {
     assert(localizeErrorCode(code, "en-US") !== localizeErrorCode("UNKNOWN_54", "en-US"), `Missing en-US for ${code}`);
     assert(localizeErrorCode(code, "zh-CN") !== localizeErrorCode("UNKNOWN_54", "zh-CN"), `Missing zh-CN for ${code}`);

@@ -411,8 +411,10 @@ before(async () => {
        ($1,$2,'body_length','main',1,'RECORDED','70.0'::jsonb,'cm','flat_tape',NULL,true,$5),
        ($3,$4,'body_length','main',1,'RECORDED','71.6'::jsonb,'cm','flat_tape',NULL,true,$5),
        ($6,$2,'sleeve_length','main',1,'RECORDED','62.0'::jsonb,'cm','flat_tape',NULL,true,$5),
-       ($7,$4,'sleeve_length','main',1,'NOT_TESTED',NULL,NULL,'flat_tape','Sleeveless sample variant',true,$5)`,
-    [randomUUID(), scTaskId, randomUUID(), scTask2Id, inspectorA.userId, randomUUID(), randomUUID()],
+       ($7,$4,'sleeve_length','main',1,'NOT_TESTED',NULL,NULL,'flat_tape','Sleeveless sample variant',true,$5),
+       ($8,$2,'seam_finish_obs','visual',1,'RECORDED','"Even flatlock seam"'::jsonb,NULL,'visual_check',NULL,true,$5),
+       ($9,$4,'seam_finish_obs','visual',1,'RECORDED','"Even flatlock seam"'::jsonb,NULL,'visual_check',NULL,true,$5)`,
+    [randomUUID(), scTaskId, randomUUID(), scTask2Id, inspectorA.userId, randomUUID(), randomUUID(), randomUUID(), randomUUID()],
   );
   await pool.query(
     `INSERT INTO comparison_assessments (
@@ -601,6 +603,23 @@ test("T53-2 (Sample Comparison & Golden Sample Matching Facts): T24 missing-valu
   const sleeveSpread = spreads.find((m: any) => m.item_key === "sleeve_length");
   assert.equal(sleeveSpread.max_minus_min, null);
   assert.equal(sleeveSpread.display_diff, "—");
+  // Qualitative observation keys must NOT pollute metric_spreads
+  assert.equal(spreads.some((m: any) => m.item_key === "seam_finish_obs"), false);
+
+  // Active render jobs on superseded fact versions must cancel cleanly on re-freeze (P1-1)
+  const scEnPdf = scRes.body.variants.find((v: any) => v.locale === "en-US" && v.artifact_kind === "pdf");
+  const scEnq = await inspectorA.client.fetch(`/staff/reports/variants/${scEnPdf.id}/render-jobs`, {}, "POST", 201);
+  const scReFreeze = await inspectorA.client.fetch(
+    "/staff/reports/business/freeze",
+    { order_line_id: scLineId, report_kind: "sample_comparison" },
+    "POST",
+    201,
+  );
+  assert.equal(scReFreeze.body.fact_version.fact_version, 2);
+  const cancelledJobRow = await pool.query<{ status: string }>(`SELECT status FROM report_render_jobs WHERE id = $1`, [
+    scEnq.body.job.id,
+  ]);
+  assert.equal(cancelledJobRow.rows[0]?.status, "cancelled");
 
   // Golden sample matching (defaults to platform_default en-US when no commercial_snapshot)
   const gsRes = await inspectorA.client.fetch(
@@ -841,6 +860,54 @@ test("T53-6 (RBAC, Warehouse Scope Isolation, Overview Read & Bilingual Error Co
   assert.equal(listRes.body.business_reports.length, 1);
   assert.equal(listRes.body.business_reports[0].current_fact.fact_hash, piFactHash);
 
+  // Cross-warehouse inspector denied even before any business reports exist on an order (P2-3)
+  const emptyWhAOrderId = randomUUID();
+  await pool.query(
+    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at)
+     VALUES ($1,$2,$3,$4,'queued',1,1000,'USD',now())`,
+    [emptyWhAOrderId, custA.orgId, custA.userId, `QW53EMPTY${emptyWhAOrderId.slice(0, 5).toUpperCase()}`],
+  );
+  await pool.query(
+    `INSERT INTO order_sla_commitments (
+       order_id, batch_key, warehouse_id, estimated_workload_minutes, effective_capacity_minutes_per_day,
+       safety_buffer_minutes, created_by, updated_by
+     ) VALUES ($1, 'ORDER', $2, 30, 480, 15, $3, $3)`,
+    [emptyWhAOrderId, whId, superAdmin.userId],
+  );
+  await inspectorOtherWh.client.fetch(`/staff/orders/${emptyWhAOrderId}/business-reports`, undefined, "GET", 403);
+
+  // Unit conversion & incompatible unit rejection (P1-6): mm tolerance converts cleanly; g vs cm rejected (422)
+  const mmTolRes = await inspectorA.client.fetch(
+    "/staff/reports/business/freeze",
+    {
+      order_line_id: gsLineId,
+      report_kind: "golden_sample_matching",
+      customer_supplied_tolerances: {
+        chest_width: { target: 520, plus: 5, minus: 5, unit: "mm" },
+      },
+    },
+    "POST",
+    201,
+  );
+  const mmChest = mmTolRes.body.fact_version.facts.inspection_results.find((r: any) => r.item_key === "chest_width");
+  assert.equal(mmChest.tolerance.converted_value, 522);
+  assert.equal(mmChest.tolerance.deviation, 2);
+  assert.equal(mmChest.tolerance.within_customer_tolerance, true);
+
+  const unitErr = await inspectorA.client.fetch(
+    "/staff/reports/business/freeze",
+    {
+      order_line_id: gsLineId,
+      report_kind: "golden_sample_matching",
+      customer_supplied_tolerances: {
+        chest_width: { target: 200, plus: 10, minus: 10, unit: "g" },
+      },
+    },
+    "POST",
+    422,
+  );
+  assert.equal(unitErr.body.error.code, "REPORT_MEASUREMENT_UNIT_MISMATCH");
+
   // Cross-warehouse inspector denied (403), customer denied (403), inspector denied supplement-locale (403)
   await inspectorOtherWh.client.fetch(`/staff/reports/business/${piBusinessReportId}`, undefined, "GET", 403);
   await custA.client.fetch(`/staff/reports/business/${piBusinessReportId}`, undefined, "GET", 403);
@@ -858,11 +925,50 @@ test("T53-6 (RBAC, Warehouse Scope Isolation, Overview Read & Bilingual Error Co
     403,
   );
 
-  // Ensure zh-CN variant & en-US online_document are still independently untouched
+  // Supplemental-locale SoD (P1-5): inspectorA cannot QA-approve supportA's supplemental zh-CN variant!
+  await supportA.client.fetch(`/staff/reports/variants/${piZhPdfVariantId}/render-jobs`, {}, "POST", 403);
+  const zhEnqInsp = await inspectorA.client.fetch(`/staff/reports/variants/${piZhPdfVariantId}/render-jobs`, {}, "POST", 201);
+  await inspectorA.client.fetch(
+    `/staff/reports/render-jobs/${zhEnqInsp.body.job.id}/claim`,
+    { worker_id: "pdf-worker-sod" },
+    "POST",
+    200,
+  );
+  const zhStorageObjId = randomUUID();
+  await pool.query(
+    `INSERT INTO storage_objects (id, storage_provider_key, bucket, object_key, org_id, owner_user_id, purpose, visibility, declared_mime, size_bytes, expected_sha256, verified_sha256, status, is_immutable, variant_kind, created_by)
+     VALUES ($1,'local_private','qcw-test',$2,$3,$4,'report_render_candidate','private','application/pdf',2048,$5,$5,'ready',true,'report_pdf',$4)`,
+    [zhStorageObjId, `reports/w53/${zhStorageObjId}.pdf`, custA.orgId, reviewerA.userId, sha256("zh-cand")],
+  );
+  await inspectorA.client.fetch(
+    `/staff/reports/render-jobs/${zhEnqInsp.body.job.id}/complete`,
+    { worker_id: "pdf-worker-sod", storage_object_id: zhStorageObjId, sha256: sha256("zh-cand"), page_count: 3 },
+    "POST",
+    200,
+  );
+  // Create a custom role granting qc.qa_approve to test inspector-author SoD even when inspector holds QA permission
+  const qaRoleId = randomUUID();
+  await pool.query(
+    `INSERT INTO rbac_roles (id, role_code, display_name_en, display_name_zh, permissions, status, is_system_preset, created_by, approved_by)
+     VALUES ($1, $2, 'Temporary QA', '临时复核', ARRAY['qc.qa_approve']::text[], 'active', false, $3, $4)`,
+    [qaRoleId, `tmp_qa_${qaRoleId.slice(0, 6)}`, reviewerA.userId, superAdmin.userId],
+  );
+  await pool.query(
+    `INSERT INTO staff_custom_role_assignments (user_id, role_id, warehouse_scope, assigned_by)
+     VALUES ($1, $2, ARRAY[$3]::text[], $4)`,
+    [inspectorA.userId, qaRoleId, whId, reviewerA.userId],
+  );
+  const selfSodErr = await inspectorA.client.fetch(
+    `/staff/reports/variants/${piZhPdfVariantId}/qa-review`,
+    { decision: "approve" },
+    "POST",
+    403,
+  );
+  assert.equal(selfSodErr.body.error.code, "REPORT_VARIANT_QA_SOD_VIOLATION");
+
+  // Ensure en-US online_document is still independently untouched
   assert(piZhPdfVariantId && piEnOnlineVariantId);
-  const zhRow = overview.body.variants.find((v: any) => v.id === piZhPdfVariantId);
   const enOnlineRow = overview.body.variants.find((v: any) => v.id === piEnOnlineVariantId);
-  assert.equal(zhRow.render_status, "ready_to_render");
   assert.equal(enOnlineRow.render_status, "pending_translation");
 
   // Bilingual error localization check for all Wave 53 error codes
@@ -875,6 +981,7 @@ test("T53-6 (RBAC, Warehouse Scope Isolation, Overview Read & Bilingual Error Co
     "REPORT_RENDER_JOB_ACTIVE",
     "REPORT_RENDER_JOB_TERMINAL",
     "REPORT_BATCH_SCOPE_MISMATCH",
+    "REPORT_MEASUREMENT_UNIT_MISMATCH",
   ]) {
     assert(localizeErrorCode(code, "en-US") !== localizeErrorCode("UNKNOWN_53", "en-US"), `Missing en-US for ${code}`);
     assert(localizeErrorCode(code, "zh-CN") !== localizeErrorCode("UNKNOWN_53", "zh-CN"), `Missing zh-CN for ${code}`);

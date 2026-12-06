@@ -6,6 +6,18 @@ import type { Actor } from "../packages/core/common";
 
 type Row = Record<string, any>;
 
+const MANDATORY_SECTION_KEYS = new Set([
+  "identification",
+  "summary",
+  "scope_and_uninspected",
+  "comparison_matrix",
+  "benchmark_reference",
+  "item_measurements",
+  "defects_d01",
+  "photo_evidence",
+  "exclusions_and_signoff",
+]);
+
 const KIND_LABELS: Record<string, string> = {
   product_inspection: "标准商品质检报告",
   sample_comparison: "多样品横向对比报告",
@@ -113,7 +125,7 @@ export function AdminReportTemplatesDesk({ actor }: { actor: Actor }) {
               primary
               run={async () => {
                 const res = (await request("/staff/admin/report-templates/seed", "POST", {})) as Row;
-                setBanner(`五类标准报告模板幂等初始化完成：新增 ${String(res.created ?? 0)} 套，保留既有 ${String(res.existing ?? 0)} 套。`);
+                setBanner(`五类标准报告模板幂等初始化完成（草稿状态）：新增 ${String(res.created ?? 0)} 套，保留既有 ${String(res.existing ?? 0)} 套。请由独立复核人提交并发布生效。`);
                 reloadAll();
               }}
             >
@@ -285,7 +297,14 @@ export function AdminReportTemplatesDesk({ actor }: { actor: Actor }) {
                       ↓
                     </button>
                   </div>,
-                  <span key="key" className="code">{String(sec.key)}</span>,
+                  <span key="key" className="code">
+                    {String(sec.key)}
+                    {MANDATORY_SECTION_KEYS.has(String(sec.key)) && (
+                      <span style={{ marginLeft: 6 }}>
+                        <Tag tone="outline">强制保护章节</Tag>
+                      </span>
+                    )}
+                  </span>,
                   <input
                     key="zh"
                     value={String(sec.title_zh ?? "")}
@@ -299,6 +318,7 @@ export function AdminReportTemplatesDesk({ actor }: { actor: Actor }) {
                   <select
                     key="cond"
                     value={String(sec.display_condition ?? "always")}
+                    disabled={["identification", "summary", "exclusions_and_signoff"].includes(String(sec.key))}
                     onChange={(e) => updateSection(idx, { display_condition: e.target.value })}
                   >
                     {DISPLAY_CONDITIONS.map((c) => (
@@ -311,6 +331,7 @@ export function AdminReportTemplatesDesk({ actor }: { actor: Actor }) {
                     key="enab"
                     type="checkbox"
                     checked={Boolean(sec.enabled)}
+                    disabled={MANDATORY_SECTION_KEYS.has(String(sec.key))}
                     onChange={(e) => updateSection(idx, { enabled: e.target.checked })}
                   />,
                 ])}

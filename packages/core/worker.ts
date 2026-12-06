@@ -8,7 +8,7 @@ import { emitCommunicationEvent, emitActiveSuperAdminEvent } from "./communicati
 import { cleanupStaleMediaUploads } from "./media";
 import { cleanupExpiredUnfinishedUploads, processMediaJob } from "./capture-evidence";
 import { processTranslationJob } from "./ai-translation-service";
-import { executeReportRenderJob } from "./report-renderer";
+import { executeReportRenderJobIsolated } from "./report-renderer";
 import { QUEUE_EXECUTION_POOLS } from "./queue-contract";
 import { audit, guard, isDemo, one, role, type Actor } from "./common";
 import { requireStaffMfa } from "./auth";
@@ -222,9 +222,7 @@ async function workOneReportVariantRender(): Promise<boolean> {
     return job.id;
   });
   if (!claimedId) return false;
-  await transaction((db) =>
-    executeReportRenderJob(db, claimedId, { workerId: "worker:report-render-pool" }),
-  );
+  await executeReportRenderJobIsolated(claimedId, { workerId: "worker:report-render-pool" });
   return true;
 }
 

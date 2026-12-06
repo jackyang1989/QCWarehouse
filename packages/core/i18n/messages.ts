@@ -437,6 +437,8 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.REPORT_TEMPLATE_INVALID_STATE", "This report template version is not in a valid state for the requested action.", "该报告模板版本当前状态不允许执行此操作。"),
   entry("error.REPORT_TEMPLATE_SOD_VIOLATION", "Independent reviewer required: author or submitter cannot publish their own report template version.", "需独立审核人发布：模板起草人或提审人不可自行批准发布（SoD 职责分离）。"),
   entry("error.REPORT_TEMPLATE_NOT_PUBLISHED", "No published report template is available for this report type.", "当前报告类型尚无已发布的可用模板。"),
+  entry("error.REPORT_TEMPLATE_MANDATORY_SECTION_LOCKED", "Mandatory compliance, scope, defect, and evidence sections cannot be disabled or hidden.", "强制保护章节（识别信息、边界/未检声明、缺陷清单、证据索引及签发声明）不可禁用或条件隐藏。"),
+  entry("error.REPORT_MEASUREMENT_UNIT_MISMATCH", "Recorded measurement unit is incompatible with the customer tolerance or comparison unit.", "实测计量单位与客户公差或对比基准单位不兼容，禁止直接跨单位相减。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

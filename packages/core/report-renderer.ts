@@ -1,10 +1,17 @@
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import fontkit from "@pdf-lib/fontkit";
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
 import { z } from "zod";
-import type { DB } from "../db";
-import { audit, guard, one, role, uuid, type Actor } from "./common";
+import { pool, transaction, type DB } from "../db";
+import { audit, guard, one, uuid, type Actor } from "./common";
+import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
+import { assertProductionStorageAllowed, type ObjectStorageProvider } from "./object-storage";
+import { requireStaffPermission } from "./rbac-admin";
 import {
-  canonicalJson,
+  resolveBusinessReportScope,
   sha256Canonical,
   type ReportArtifactKind,
   type ReportLocale,
@@ -17,8 +24,27 @@ import {
   type SectionConfig,
   type SectionDisplayCondition,
 } from "./report-templates";
+import { resolveConfiguredWriteProvider, type StorageInstanceRow } from "./storage-hub";
+import { getRuntimeObjectStorageProvider, resolveObjectStorageProviderForRead } from "./storage-service";
 
-export const REPORT_RENDERER_VERSION = "qcw-a4-same-source/1.0.0";
+export const REPORT_RENDERER_VERSION = "qcw-a4-same-source/1.1.0";
+
+const nodeRequire = createRequire(import.meta.url);
+let cachedCjkFontBytes: { regular: Buffer; bold: Buffer } | null = null;
+
+function loadCjkFontBytes(): { regular: Buffer; bold: Buffer } {
+  if (!cachedCjkFontBytes) {
+    const cwdDir = path.join(process.cwd(), "node_modules", "@reogrid", "font-sc");
+    const fontDir = existsSync(path.join(cwdDir, "NotoSansSC-Regular.ttf"))
+      ? cwdDir
+      : path.dirname(nodeRequire.resolve("@reogrid/font-sc/package.json"));
+    cachedCjkFontBytes = {
+      regular: readFileSync(path.join(fontDir, "NotoSansSC-Regular.ttf")),
+      bold: readFileSync(path.join(fontDir, "NotoSansSC-Bold.ttf")),
+    };
+  }
+  return cachedCjkFontBytes;
+}
 
 export const PREVIEW_SCENARIOS = [
   "standard_no_tolerance",
@@ -154,6 +180,14 @@ export interface CanonicalRenderDocument {
     seal_code: string | null;
     state: string;
     spec_hash: string;
+    measurement_snapshot: Record<string, unknown>;
+  }>;
+  benchmark_callout_events: Array<{
+    event_type: string;
+    seal_code_before: string | null;
+    seal_code_after: string | null;
+    note: string | null;
+    created_at: string;
   }>;
   warnings: string[];
 }
@@ -698,6 +732,20 @@ export function buildCanonicalRenderDocument(params: {
     seal_code: typeof b.seal_code === "string" ? b.seal_code : null,
     state: formatMissing(b.state),
     spec_hash: formatMissing(b.archived_measurement_spec_hash),
+    measurement_snapshot:
+      b.measurement_snapshot && typeof b.measurement_snapshot === "object"
+        ? (b.measurement_snapshot as Record<string, unknown>)
+        : {},
+  }));
+  const rawCalloutEvents = goldenRaw && Array.isArray(goldenRaw.callout_events)
+    ? (goldenRaw.callout_events as Array<Record<string, unknown>>)
+    : [];
+  const benchmarkCalloutEvents = rawCalloutEvents.map((ev) => ({
+    event_type: formatMissing(ev.event_type),
+    seal_code_before: typeof ev.seal_code_before === "string" ? ev.seal_code_before : null,
+    seal_code_after: typeof ev.seal_code_after === "string" ? ev.seal_code_after : null,
+    note: typeof ev.note === "string" ? ev.note : null,
+    created_at: formatMissing(ev.created_at),
   }));
 
   const uninspectedQty = Number(samplingRaw.uninspected_custody_only_qty ?? 0);
@@ -799,6 +847,7 @@ export function buildCanonicalRenderDocument(params: {
     packaging_items: packagingItems,
     comparison_spreads: comparisonSpreads,
     benchmarks,
+    benchmark_callout_events: benchmarkCalloutEvents,
     warnings,
   };
 
@@ -836,11 +885,25 @@ export function renderReportHtml(
       body = `<p class="notice">${escapeHtml(doc.copy.uninspected_notice)}</p>
         <p>${isZh ? "在库未检编号" : "Uninspected Item Codes"}: ${escapeHtml(doc.sampling.uninspected_item_codes.join(", ") || "—")}</p>`;
     } else if (sec.key === "benchmark_reference") {
-      body = `<table><thead><tr><th>${isZh ? "确认样编号" : "Benchmark"}</th><th>${isZh ? "版本" : "Ver"}</th><th>${isZh ? "封签号" : "Seal"}</th><th>${isZh ? "状态" : "State"}</th></tr></thead><tbody>` +
-        doc.benchmarks.map((b) =>
-          `<tr><td>${escapeHtml(b.benchmark_code)}</td><td>v${b.version}</td><td>${escapeHtml(b.seal_code ?? "—")}</td><td>${escapeHtml(b.state)}</td></tr>`
-        ).join("") +
-        `</tbody></table>`;
+      const benchRows = doc.benchmarks.map((b) => {
+        const snapEntries = Object.entries(b.measurement_snapshot).slice(0, 6);
+        const snapStr = snapEntries.length
+          ? snapEntries.map(([k, v]) => `${k}: ${typeof v === "object" && v !== null ? JSON.stringify(v) : String(v)}`).join(" | ")
+          : "—";
+        return `<tr><td>${escapeHtml(b.benchmark_code)}</td><td>v${b.version}</td><td>${escapeHtml(b.seal_code ?? "—")}</td><td>${escapeHtml(b.state)}</td><td><code>${escapeHtml(b.spec_hash.slice(0, 14))}</code></td><td>${escapeHtml(snapStr)}</td></tr>`;
+      }).join("");
+      const calloutHtml = doc.benchmark_callout_events.length
+        ? `<ul>${doc.benchmark_callout_events
+            .map(
+              (ev) =>
+                `<li><strong>${escapeHtml(ev.event_type)}</strong> (${escapeHtml(ev.seal_code_before ?? "—")} → ${escapeHtml(ev.seal_code_after ?? "—")})${ev.note ? ` · ${escapeHtml(ev.note)}` : ""}</li>`,
+            )
+            .join("")}</ul>`
+        : "";
+      body = `<table><thead><tr><th>${isZh ? "确认样编号" : "Benchmark"}</th><th>${isZh ? "版本" : "Ver"}</th><th>${isZh ? "封签号" : "Seal"}</th><th>${isZh ? "状态" : "State"}</th><th>${isZh ? "规格哈希" : "Spec Hash"}</th><th>${isZh ? "基准测量快照" : "Baseline Snapshot"}</th></tr></thead><tbody>` +
+        benchRows +
+        `</tbody></table>` +
+        calloutHtml;
     } else if (sec.key === "item_measurements") {
       body = `<table><thead><tr>
         <th>${isZh ? "样品" : "Sample"}</th><th>${isZh ? "点位" : "Point"}</th>
@@ -940,31 +1003,22 @@ export function renderReportHtml(
   return { html, buffer, sha256, byte_length: buffer.length, page_count: pageCount };
 }
 
-function toPdfSafeAscii(raw: string): string {
-  const normalized = raw
-    .replace(/—|–/g, "--")
-    .replace(/±/g, "+/-")
-    .replace(/×/g, "x")
-    .replace(/°/g, " deg")
-    .replace(/Ø|ø/g, "Dia.")
-    .replace(/·/g, " | ")
-    .replace(/[“”]/g, '"')
-    .replace(/[‘’]/g, "'");
-  let out = "";
-  for (const ch of normalized) {
-    const code = ch.charCodeAt(0);
-    if (code >= 0x20 && code <= 0x7e) {
-      out += ch;
-    } else if (code >= 0xa0 && code <= 0xff) {
-      out += ch;
-    } else if (ch === "\n" || ch === "\r" || ch === "\t") {
-      out += " ";
-    } else {
-      // Preserve deterministic non-WinAnsi characters safely as hex escapes so StandardFonts never crash
-      out += `[U+${code.toString(16).toUpperCase()}]`;
-    }
-  }
-  return out;
+interface FontkitBackedEmbedder {
+  font?: {
+    glyphForCodePoint?: (cp: number) => { id: number } | null | undefined;
+  };
+}
+
+function isWinAnsiEncodable(cp: number): boolean {
+  return (cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff);
+}
+
+function normalizeGlyphChar(rawChar: string): string {
+  if (rawChar === "\n" || rawChar === "\r" || rawChar === "\t") return " ";
+  if (rawChar === "✓" || rawChar === "✔") return "√";
+  if (rawChar === "✗" || rawChar === "✘") return "×";
+  if (rawChar === "\u200b" || rawChar === "\ufeff") return "";
+  return rawChar;
 }
 
 function parseHexColor(hex: string) {
@@ -975,29 +1029,102 @@ function parseHexColor(hex: string) {
   return rgb(Number.isFinite(r) ? r : 0.06, Number.isFinite(g) ? g : 0.16, Number.isFinite(b) ? b : 0.26);
 }
 
-function wrapLine(text: string, maxChars: number): string[] {
-  const safe = toPdfSafeAscii(text);
-  if (safe.length <= maxChars) return [safe];
-  const lines: string[] = [];
-  let cursor = 0;
-  while (cursor < safe.length) {
-    lines.push(safe.slice(cursor, cursor + maxChars));
-    cursor += maxChars;
-  }
-  return lines;
-}
-
 export async function renderReportPdf(
   doc: CanonicalRenderDocument,
   sourceDocumentHash: string,
 ): Promise<{ bytes: Buffer; sha256: string; byte_length: number; page_count: number }> {
+  const isZh = doc.locale === "zh-CN";
   const pdf = await PDFDocument.create();
-  pdf.setTitle(`${toPdfSafeAscii(doc.copy.report_title)} - ${doc.report_code}`);
+  pdf.registerFontkit(fontkit);
+
+  const cjkBytes = loadCjkFontBytes();
+  const cjkRegular = await pdf.embedFont(cjkBytes.regular, { subset: true });
+  const cjkBold = await pdf.embedFont(cjkBytes.bold, { subset: true });
+  const latinRegular = await pdf.embedFont(StandardFonts.Helvetica);
+  const latinBold = await pdf.embedFont(StandardFonts.HelveticaBold);
+
+  const glyphCheckCache = new Map<number, boolean>();
+  const hasCjkGlyph = (fontObj: PDFFont, cp: number): boolean => {
+    const cacheKey = (fontObj === cjkBold ? 0x1000000 : 0) | cp;
+    const cached = glyphCheckCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const fkFont = (fontObj as unknown as { embedder?: FontkitBackedEmbedder }).embedder?.font;
+    let supported = false;
+    if (fkFont?.glyphForCodePoint) {
+      const gid = fkFont.glyphForCodePoint(cp);
+      supported = Boolean(gid && gid.id > 0);
+    }
+    glyphCheckCache.set(cacheKey, supported);
+    return supported;
+  };
+
+  type TextRun = { text: string; font: PDFFont };
+  const segmentRuns = (raw: string, isBold = false): TextRun[] => {
+    const cjk = isBold ? cjkBold : cjkRegular;
+    const latin = isBold ? latinBold : latinRegular;
+    const runs: TextRun[] = [];
+    for (const origCh of raw) {
+      const ch = normalizeGlyphChar(origCh);
+      if (!ch) continue;
+      const cp = ch.codePointAt(0) ?? 0x20;
+      let chosenFont: PDFFont | null = null;
+      if (hasCjkGlyph(cjk, cp)) {
+        chosenFont = cjk;
+      } else if (isWinAnsiEncodable(cp)) {
+        chosenFont = latin;
+      } else if (hasCjkGlyph(cjk, 0x20)) {
+        chosenFont = cjk;
+      }
+      if (!chosenFont) continue;
+      const safeChar = chosenFont === cjk && !hasCjkGlyph(cjk, cp) ? " " : ch;
+      const last = runs[runs.length - 1];
+      if (last && last.font === chosenFont) {
+        last.text += safeChar;
+      } else {
+        runs.push({ text: safeChar, font: chosenFont });
+      }
+    }
+    return runs;
+  };
+
+  const measureTextWidth = (text: string, size: number, isBold = false): number => {
+    let w = 0;
+    for (const run of segmentRuns(text, isBold)) {
+      w += run.font.widthOfTextAtSize(run.text, size);
+    }
+    return w;
+  };
+
+  const drawTextRunLine = (
+    p: PDFPage,
+    text: string,
+    opts: { x: number; y: number; size: number; isBold?: boolean; color: ReturnType<typeof rgb> },
+  ) => {
+    let cursorX = opts.x;
+    for (const run of segmentRuns(text, opts.isBold)) {
+      p.drawText(run.text, {
+        x: cursorX,
+        y: opts.y,
+        size: opts.size,
+        font: run.font,
+        color: opts.color,
+      });
+      cursorX += run.font.widthOfTextAtSize(run.text, opts.size);
+    }
+  };
+
+  const sanitizeMetadata = (raw: string): string => {
+    let out = "";
+    for (const ch of raw) {
+      const norm = normalizeGlyphChar(ch);
+      if (norm) out += norm;
+    }
+    return out;
+  };
+
+  pdf.setTitle(sanitizeMetadata(`${doc.copy.report_title} - ${doc.report_code}`));
   pdf.setSubject(`SourceHash=${sourceDocumentHash}; Template=${doc.template_semantic_version}; Locale=${doc.locale}`);
   pdf.setProducer(REPORT_RENDERER_VERSION);
-
-  const font = await pdf.embedFont(StandardFonts.Helvetica);
-  const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
 
   const isLandscape = doc.page_config.orientation === "landscape";
   const pageWidth = isLandscape ? 841.89 : 595.28;
@@ -1006,19 +1133,48 @@ export async function renderReportPdf(
   const contentWidth = pageWidth - m.left - m.right;
   const primaryColor = parseHexColor(doc.page_config.brand_primary_hex);
   const accentColor = parseHexColor(doc.page_config.brand_accent_hex);
-  const maxChars = Math.max(60, Math.floor(contentWidth / 5.4));
+
+  const wrapLineToWidth = (raw: string, size: number, maxWidth: number, isBold = false): string[] => {
+    const clean = sanitizeMetadata(raw).trimEnd();
+    if (!clean) return [""];
+    const lines: string[] = [];
+    let current = "";
+    let currentWidth = 0;
+    for (const ch of clean) {
+      const charW = measureTextWidth(ch, size, isBold);
+      if (current && currentWidth + charW > maxWidth) {
+        // Try breaking on last ASCII space if close to end for English prose readability
+        const lastSpace = current.lastIndexOf(" ");
+        if (lastSpace > current.length * 0.6) {
+          lines.push(current.slice(0, lastSpace));
+          const remainder = current.slice(lastSpace + 1) + ch;
+          current = remainder;
+          currentWidth = measureTextWidth(remainder, size, isBold);
+          continue;
+        }
+        lines.push(current);
+        current = ch === " " ? "" : ch;
+        currentWidth = current ? charW : 0;
+      } else {
+        current += ch;
+        currentWidth += charW;
+      }
+    }
+    if (current) lines.push(current);
+    return lines.length > 0 ? lines : [""];
+  };
 
   const pages: PDFPage[] = [];
   let page!: PDFPage;
   let y = 0;
 
   const drawRunningHeader = (p: PDFPage) => {
-    const hdr = doc.locale === "zh-CN" ? doc.page_config.header_text_zh : doc.page_config.header_text_en;
-    p.drawText(toPdfSafeAscii(`${hdr} | ${doc.report_code}`), {
+    const hdr = isZh ? doc.page_config.header_text_zh : doc.page_config.header_text_en;
+    drawTextRunLine(p, `${hdr} | ${doc.report_code}`, {
       x: m.left,
       y: pageHeight - m.top + 14,
       size: 8,
-      font: bold,
+      isBold: true,
       color: primaryColor,
     });
     p.drawLine({
@@ -1028,11 +1184,11 @@ export async function renderReportPdf(
       color: primaryColor,
     });
     if (doc.page_config.watermark_text) {
-      p.drawText(toPdfSafeAscii(doc.page_config.watermark_text), {
-        x: pageWidth * 0.25,
+      drawTextRunLine(p, doc.page_config.watermark_text, {
+        x: pageWidth * 0.22,
         y: pageHeight * 0.5,
-        size: 28,
-        font: bold,
+        size: 26,
+        isBold: true,
         color: rgb(0.9, 0.9, 0.9),
       });
     }
@@ -1046,14 +1202,14 @@ export async function renderReportPdf(
   };
 
   const ensureSpace = (needed: number, repeatTableHeader?: string) => {
-    if (y - needed < m.bottom + 18) {
+    if (y - needed < m.bottom + 20) {
       openPage();
       if (repeatTableHeader) {
-        page.drawText(toPdfSafeAscii(repeatTableHeader), {
+        drawTextRunLine(page, repeatTableHeader, {
           x: m.left,
           y,
           size: 8.5,
-          font: bold,
+          isBold: true,
           color: primaryColor,
         });
         y -= 13;
@@ -1061,14 +1217,17 @@ export async function renderReportPdf(
     }
   };
 
-  const drawTextLines = (text: string, opts?: { size?: number; f?: PDFFont; color?: ReturnType<typeof rgb>; repeatHeader?: string }) => {
+  const drawTextLines = (
+    text: string,
+    opts?: { size?: number; bold?: boolean; color?: ReturnType<typeof rgb>; repeatHeader?: string },
+  ) => {
     const size = opts?.size ?? 9;
-    const f = opts?.f ?? font;
+    const isBold = Boolean(opts?.bold);
     const color = opts?.color ?? rgb(0.12, 0.16, 0.23);
-    const lineH = size + 3.5;
-    for (const line of wrapLine(text, maxChars)) {
+    const lineH = size + 4;
+    for (const line of wrapLineToWidth(text, size, contentWidth, isBold)) {
       ensureSpace(lineH, opts?.repeatHeader);
-      page.drawText(line, { x: m.left, y, size, font: f, color });
+      drawTextRunLine(page, line, { x: m.left, y, size, isBold, color });
       y -= lineH;
     }
   };
@@ -1076,50 +1235,93 @@ export async function renderReportPdf(
   openPage();
 
   // Document title banner
-  drawTextLines(doc.copy.report_title, { size: 15, f: bold, color: primaryColor });
+  drawTextLines(doc.copy.report_title, { size: 15, bold: true, color: primaryColor });
   if (doc.copy.subtitle) {
     drawTextLines(doc.copy.subtitle, { size: 9.5, color: rgb(0.35, 0.42, 0.5) });
   }
   drawTextLines(
-    `Report: ${doc.report_code} | Order: ${doc.order_public_no} | Locale: ${doc.locale} | Template: ${doc.template_semantic_version}`,
+    isZh
+      ? `报告编号：${doc.report_code} ｜ 订单号：${doc.order_public_no} ｜ 语言：${doc.locale} ｜ 模板：${doc.template_semantic_version}`
+      : `Report: ${doc.report_code} | Order: ${doc.order_public_no} | Locale: ${doc.locale} | Template: ${doc.template_semantic_version}`,
     { size: 8.5, color: accentColor },
   );
-  drawTextLines(`SourceDocHash: ${sourceDocumentHash} | FactHash: ${doc.fact_hash}`, { size: 7.5, color: rgb(0.4, 0.45, 0.52) });
+  drawTextLines(
+    isZh
+      ? `同源文档哈希：${sourceDocumentHash} ｜ 冻结事实哈希：${doc.fact_hash}`
+      : `SourceDocHash: ${sourceDocumentHash} | FactHash: ${doc.fact_hash}`,
+    { size: 7.5, color: rgb(0.4, 0.45, 0.52) },
+  );
   y -= 6;
 
   for (const sec of doc.sections) {
     ensureSpace(28);
-    page.drawText(toPdfSafeAscii(`[${sec.key.toUpperCase()}] ${sec.title}`), {
+    drawTextRunLine(page, `[${sec.key.toUpperCase()}] ${sec.title}`, {
       x: m.left,
       y,
       size: 11,
-      font: bold,
+      isBold: true,
       color: accentColor,
     });
-    y -= 14;
+    y -= 15;
 
     if (sec.key === "identification") {
-      drawTextLines(`Category: ${doc.category_slug} | Offer: ${doc.offer_sku_code} | Fact v${doc.fact_version}`);
-      drawTextLines(`Template Config Hash: ${doc.template_config_hash}`);
+      drawTextLines(
+        isZh
+          ? `品类：${doc.category_slug} ｜ 服务编码：${doc.offer_sku_code} ｜ 事实版本：v${doc.fact_version}`
+          : `Category: ${doc.category_slug} | Offer: ${doc.offer_sku_code} | Fact v${doc.fact_version}`,
+      );
+      drawTextLines(
+        isZh ? `模板配置哈希：${doc.template_config_hash}` : `Template Config Hash: ${doc.template_config_hash}`,
+      );
     } else if (sec.key === "summary") {
       drawTextLines(doc.copy.scope_notice);
       drawTextLines(
-        `Arrived: ${doc.sampling.arrived_physical_qty} | Inspected: ${doc.sampling.selected_for_inspection_qty} | Uninspected Custody: ${doc.sampling.uninspected_custody_only_qty}`,
-        { f: bold },
+        isZh
+          ? `收仓实物：${doc.sampling.arrived_physical_qty} ｜ 本次实检：${doc.sampling.selected_for_inspection_qty} ｜ 在库未检：${doc.sampling.uninspected_custody_only_qty}`
+          : `Arrived: ${doc.sampling.arrived_physical_qty} | Inspected: ${doc.sampling.selected_for_inspection_qty} | Uninspected Custody: ${doc.sampling.uninspected_custody_only_qty}`,
+        { bold: true },
       );
       if (!doc.flags.has_tolerances) {
         drawTextLines(doc.copy.no_tolerance_notice, { color: primaryColor });
       }
     } else if (sec.key === "scope_and_uninspected") {
       drawTextLines(doc.copy.uninspected_notice);
-      drawTextLines(`Uninspected Codes: ${doc.sampling.uninspected_item_codes.join(", ") || "--"}`);
+      drawTextLines(
+        isZh
+          ? `在库未检编号：${doc.sampling.uninspected_item_codes.join("、") || "—"}`
+          : `Uninspected Codes: ${doc.sampling.uninspected_item_codes.join(", ") || "—"}`,
+      );
     } else if (sec.key === "benchmark_reference") {
       for (const b of doc.benchmarks) {
-        drawTextLines(`Benchmark ${b.benchmark_code} v${b.version} | Seal: ${b.seal_code ?? "--"} | State: ${b.state}`);
+        drawTextLines(
+          isZh
+            ? `确认样 ${b.benchmark_code} v${b.version} ｜ 封签：${b.seal_code ?? "—"} ｜ 状态：${b.state} ｜ 规格哈希：${b.spec_hash.slice(0, 16)}`
+            : `Benchmark ${b.benchmark_code} v${b.version} | Seal: ${b.seal_code ?? "—"} | State: ${b.state} | SpecHash: ${b.spec_hash.slice(0, 16)}`,
+        );
+        const snapEntries = Object.entries(b.measurement_snapshot).slice(0, 6);
+        if (snapEntries.length > 0) {
+          const snapLine = snapEntries
+            .map(([k, v]) => `${k}: ${typeof v === "object" && v !== null ? JSON.stringify(v) : String(v)}`)
+            .join(" | ");
+          drawTextLines(
+            isZh ? `基准测量快照：${snapLine}` : `Baseline Measurement Snapshot: ${snapLine}`,
+            { size: 8.2 },
+          );
+        }
+      }
+      for (const ev of doc.benchmark_callout_events) {
+        drawTextLines(
+          isZh
+            ? `封存/调用记录：${ev.event_type}（${ev.seal_code_before ?? "—"} → ${ev.seal_code_after ?? "—"}）${ev.note ? ` · ${ev.note}` : ""}`
+            : `Custody Event: ${ev.event_type} (${ev.seal_code_before ?? "—"} -> ${ev.seal_code_after ?? "—"})${ev.note ? ` | ${ev.note}` : ""}`,
+          { size: 8.2 },
+        );
       }
     } else if (sec.key === "item_measurements") {
-      const tblHdr = "SAMPLE | POINT | ACTUAL | UNIT | SPEC | DEVIATION";
-      drawTextLines(tblHdr, { size: 8.5, f: bold, color: primaryColor });
+      const tblHdr = isZh
+        ? "样品 | 测点 | 实测值 | 单位 | 目标/公差 | 偏差"
+        : "SAMPLE | POINT | ACTUAL | UNIT | SPEC | DEVIATION";
+      drawTextLines(tblHdr, { size: 8.5, bold: true, color: primaryColor });
       for (const r of doc.measurements) {
         drawTextLines(
           `${r.sample_code} | ${r.point_key} | ${r.actual_display} | ${r.unit} | ${r.spec_display} | ${r.deviation_display}`,
@@ -1127,8 +1329,10 @@ export async function renderReportPdf(
         );
       }
     } else if (sec.key === "comparison_matrix") {
-      const tblHdr = "METRIC | RECORDED | MIN | MAX | DIFF (MAX-MIN)";
-      drawTextLines(tblHdr, { size: 8.5, f: bold, color: primaryColor });
+      const tblHdr = isZh
+        ? "测量项 | 已测/总数 | 最小值 | 最大值 | 极差 (Max-Min)"
+        : "METRIC | RECORDED | MIN | MAX | DIFF (MAX-MIN)";
+      drawTextLines(tblHdr, { size: 8.5, bold: true, color: primaryColor });
       for (const s of doc.comparison_spreads) {
         drawTextLines(
           `${s.item_key} | ${s.sample_count_recorded}/${s.expected_member_count} | ${s.min_display} | ${s.max_display} | ${s.diff_display}`,
@@ -1137,15 +1341,25 @@ export async function renderReportPdf(
       }
     } else if (sec.key === "tolerance_summary") {
       drawTextLines(
-        `Tolerance Rate: ${doc.tolerance_stats.pass_rate_display ?? "--"} (Within: ${doc.tolerance_stats.within_count}, Out: ${doc.tolerance_stats.out_of_tolerance_count})`,
-        { f: bold },
+        isZh
+          ? `客户公差符合率：${doc.tolerance_stats.pass_rate_display ?? "—"}（符合：${doc.tolerance_stats.within_count}，超差：${doc.tolerance_stats.out_of_tolerance_count}）`
+          : `Tolerance Rate: ${doc.tolerance_stats.pass_rate_display ?? "—"} (Within: ${doc.tolerance_stats.within_count}, Out: ${doc.tolerance_stats.out_of_tolerance_count})`,
+        { bold: true },
       );
     } else if (sec.key === "visual_workmanship") {
-      drawTextLines(`Inspected Samples: ${doc.sampling.inspected_item_codes.join(", ") || "--"}`);
-      drawTextLines(`Recorded Defects Count: ${doc.defects.length}`);
+      drawTextLines(
+        isZh
+          ? `已检样品编号：${doc.sampling.inspected_item_codes.join("、") || "—"}`
+          : `Inspected Samples: ${doc.sampling.inspected_item_codes.join(", ") || "—"}`,
+      );
+      drawTextLines(
+        isZh ? `已登记缺陷条目数：${doc.defects.length}` : `Recorded Defects Count: ${doc.defects.length}`,
+      );
     } else if (sec.key === "defects_d01") {
-      const tblHdr = "DEFECT | TITLE | SEVERITY | QTY | OBSERVATION";
-      drawTextLines(tblHdr, { size: 8.5, f: bold, color: primaryColor });
+      const tblHdr = isZh
+        ? "缺陷编号 | 标题 | 等级 | 数量 | 客观描述"
+        : "DEFECT | TITLE | SEVERITY | QTY | OBSERVATION";
+      drawTextLines(tblHdr, { size: 8.5, bold: true, color: primaryColor });
       for (const d of doc.defects) {
         drawTextLines(
           `${d.defect_no} | ${d.title} | ${d.severity} | ${d.quantity} | ${d.description}`,
@@ -1157,28 +1371,40 @@ export async function renderReportPdf(
         drawTextLines(`${p.sample_code} | ${p.point_key}: ${p.actual_display}`);
       }
       if (doc.packaging_items.length === 0) {
-        drawTextLines("Packaging and labeling module verified per commissioned scope.");
+        drawTextLines(
+          isZh
+            ? "已按委托范围完成包装与标识核查。"
+            : "Packaging and labeling module verified per commissioned scope.",
+        );
       }
     } else if (sec.key === "photo_evidence") {
       for (const p of doc.photos) {
-        drawTextLines(`PHOTO ${p.capture_key} (${p.purpose}) | orig=${p.original_sha256.slice(0, 16)}`);
+        drawTextLines(
+          isZh
+            ? `照片 ${p.capture_key}（${p.purpose}）｜ 原件=${p.original_sha256.slice(0, 16)}`
+            : `PHOTO ${p.capture_key} (${p.purpose}) | orig=${p.original_sha256.slice(0, 16)}`,
+        );
       }
     } else if (sec.key === "video_links") {
       for (const v of doc.videos) {
-        drawTextLines(`VIDEO ${v.capture_key} (${v.purpose}) | orig=${v.original_sha256.slice(0, 16)}`);
+        drawTextLines(
+          isZh
+            ? `视频 ${v.capture_key}（${v.purpose}）｜ 原件=${v.original_sha256.slice(0, 16)}`
+            : `VIDEO ${v.capture_key} (${v.purpose}) | orig=${v.original_sha256.slice(0, 16)}`,
+        );
       }
     } else if (sec.key === "exclusions_and_signoff") {
       for (const ex of doc.copy.not_inspected_items) {
         drawTextLines(`- ${ex}`, { size: 8.2 });
       }
-      drawTextLines(`${doc.copy.signoff_label} | ${doc.template_semantic_version}`, { size: 8.5, f: bold });
+      drawTextLines(`${doc.copy.signoff_label} | ${doc.template_semantic_version}`, { size: 8.5, bold: true });
     }
     y -= 6;
   }
 
-  // Stamp running footer with Page X of Y on every page
+  // Stamp running footer with localized Page X of Y on every page
   const totalPages = pages.length;
-  const ftr = doc.locale === "zh-CN" ? doc.page_config.footer_text_zh : doc.page_config.footer_text_en;
+  const ftr = isZh ? doc.page_config.footer_text_zh : doc.page_config.footer_text_en;
   for (let i = 0; i < totalPages; i++) {
     const p = pages[i];
     p.drawLine({
@@ -1187,18 +1413,21 @@ export async function renderReportPdf(
       thickness: 0.5,
       color: rgb(0.75, 0.8, 0.86),
     });
-    p.drawText(toPdfSafeAscii(ftr).slice(0, 88), {
+    const footerLines = wrapLineToWidth(ftr, 7.5, contentWidth - 90, false);
+    drawTextRunLine(p, footerLines[0] ?? "", {
       x: m.left,
       y: m.bottom - 4,
       size: 7.5,
-      font,
+      isBold: false,
       color: rgb(0.4, 0.45, 0.52),
     });
-    p.drawText(`Page ${i + 1} of ${totalPages}`, {
-      x: pageWidth - m.right - 64,
+    const pageLabel = isZh ? `第 ${i + 1} 页 / 共 ${totalPages} 页` : `Page ${i + 1} of ${totalPages}`;
+    const labelW = measureTextWidth(pageLabel, 7.5, true);
+    drawTextRunLine(p, pageLabel, {
+      x: Math.max(m.left + 80, pageWidth - m.right - labelW),
       y: m.bottom - 4,
       size: 7.5,
-      font: bold,
+      isBold: true,
       color: primaryColor,
     });
   }
@@ -1264,132 +1493,119 @@ async function resolveTemplateSnapshotForVariant(
   };
 }
 
-export async function persistImmutableCandidateArtifact(
-  db: DB,
-  params: {
-    orgId: string;
-    ownerUserId: string;
-    variantId: string;
-    artifactKind: ReportArtifactKind;
-    bytes: Buffer;
-    sha256: string;
-  },
-): Promise<{ storageObjectId: string; objectKey: string }> {
-  const storageObjectId = uuid();
-  const ext = params.artifactKind === "pdf" ? "pdf" : "html";
-  const mime = params.artifactKind === "pdf" ? "application/pdf" : "text/html";
-  const objectKey = `reports/${params.orgId}/${params.variantId}/${params.artifactKind}/${storageObjectId}.${ext}`;
-
-  await db.query(
-    `insert into private_files(key, data, mime) values ($1, $2, $3)`,
-    [objectKey, params.bytes, mime],
-  );
-
-  await db.query(
-    `insert into storage_objects(
-      id, storage_provider_key, bucket, object_key, org_id, owner_user_id,
-      purpose, visibility, declared_mime, detected_mime, size_bytes,
-      expected_sha256, verified_sha256, status, is_immutable, variant_kind,
-      created_by, verified_at
-    ) values (
-      $1, 'local_private', 'qcw-reports', $2, $3, $4,
-      'report_render_candidate', 'private', $5, $5, $6,
-      $7, $7, 'ready', true, 'report_pdf',
-      $4, now()
-    )`,
-    [
-      storageObjectId,
-      objectKey,
-      params.orgId,
-      params.ownerUserId,
-      mime,
-      params.bytes.length,
-      params.sha256,
-    ],
-  );
-
-  return { storageObjectId, objectKey };
+async function resolveRenderWriteStorage(db: Pick<DB, "query">): Promise<{
+  provider: ObjectStorageProvider | null;
+  instance: StorageInstanceRow | null;
+}> {
+  const configured = await resolveConfiguredWriteProvider(db, {
+    visibilityScope: "private_evidence",
+    purpose: "report_render_candidate",
+  });
+  if (configured) return { provider: configured.provider, instance: configured.instance };
+  const runtime = getRuntimeObjectStorageProvider();
+  if (runtime) return { provider: runtime, instance: null };
+  assertProductionStorageAllowed(false);
+  return { provider: null, instance: null };
 }
 
-export async function executeReportRenderJob(
-  db: DB,
+function variantKindForArtifact(artifactKind: ReportArtifactKind): "report_pdf" | "export" {
+  return artifactKind === "pdf" ? "report_pdf" : "export";
+}
+
+export async function executeReportRenderJobIsolated(
   jobId: string,
   opts?: { workerId?: string; actor?: Actor; simulateFailureStage?: "build_document" | "render" | "upload" | "verify" },
 ) {
-  if (opts?.actor) {
-    role(opts.actor, "super_admin", "reviewer", "warehouse_admin", "inspector");
-  }
   const workerId = opts?.workerId ?? "worker:report-render-pool";
 
-  const job = await one<{
-    id: string;
-    variant_id: string;
-    org_id: string;
-    input_template_version: string;
-    status: string;
-    worker_id: string | null;
-  }>(
-    db,
-    `select id, variant_id, org_id, input_template_version, status, worker_id
-     from report_render_jobs where id = $1 for update`,
-    [jobId],
-  );
-
-  if (job.status === "succeeded" || job.status === "cancelled") {
-    return { skipped: true, status: job.status, job };
-  }
-
-  if (job.status === "queued") {
-    await db.query(
-      `update report_render_jobs
-       set status = 'claimed', worker_id = $2, claimed_at = now(),
-           lease_expires_at = now() + interval '120 seconds', updated_at = now()
-       where id = $1`,
-      [job.id, workerId],
+  // Phase 1 (short TX): validate RBAC/warehouse scope, lock & claim job, load immutable inputs, release locks immediately.
+  const prep = await transaction(async (db) => {
+    const job = await one<{
+      id: string;
+      variant_id: string;
+      org_id: string;
+      input_template_version: string;
+      status: string;
+      worker_id: string | null;
+    }>(
+      db,
+      `select id, variant_id, org_id, input_template_version, status, worker_id
+       from report_render_jobs where id = $1 for update`,
+      [jobId],
     );
-  }
 
-  const variant = await one<{
-    id: string;
-    business_report_id: string;
-    fact_version_id: string;
-    org_id: string;
-    locale: ReportLocale;
-    artifact_kind: ReportArtifactKind;
-    render_template_version: string;
-    translation_snapshot: Array<Record<string, unknown>>;
-    requested_by: string;
-    published_at: string | null;
-    render_status: string;
-  }>(
-    db,
-    `select * from report_language_variants where id = $1 for update`,
-    [job.variant_id],
-  );
+    guard(
+      job.status !== "failed",
+      "REPORT_RENDER_JOB_TERMINAL",
+      "Failed render jobs are terminal; enqueue a new render attempt to retry.",
+      409,
+    );
 
-  const factRow = await one<{
-    id: string;
-    fact_version: number;
-    fact_hash: string;
-    facts: Record<string, unknown>;
-  }>(
-    db,
-    `select id, fact_version, fact_hash, facts from report_fact_versions where id = $1`,
-    [variant.fact_version_id],
-  );
+    const variant = await one<{
+      id: string;
+      business_report_id: string;
+      fact_version_id: string;
+      org_id: string;
+      locale: ReportLocale;
+      artifact_kind: ReportArtifactKind;
+      render_template_version: string;
+      translation_snapshot: Array<Record<string, unknown>>;
+      requested_by: string;
+      published_at: string | null;
+      render_status: string;
+    }>(
+      db,
+      `select * from report_language_variants where id = $1 for update`,
+      [job.variant_id],
+    );
 
-  const br = await one<{ report_kind: string }>(
-    db,
-    `select report_kind from report_business_reports where id = $1`,
-    [variant.business_report_id],
-  );
-
-  let currentStage: "build_document" | "render" | "upload" | "verify" = "build_document";
-  await db.query("savepoint report_render_exec");
-  try {
-    if (opts?.simulateFailureStage === "build_document") {
-      throw new Error("Simulated build_document failure");
+    const { businessReport: br, warehouseId } = await resolveBusinessReportScope(db, variant.business_report_id);
+    if (opts?.actor) {
+      await requireStaffPermission(db, opts.actor, "report.render_execute");
+      await assertWarehouseAccess(db, opts.actor, warehouseId);
     }
+
+    if (job.status === "succeeded" || job.status === "cancelled") {
+      return { action: "skip" as const, status: job.status, job, variant };
+    }
+
+    if (variant.render_status === "superseded" || Boolean(variant.published_at)) {
+      const cancelled = await one<Record<string, unknown>>(
+        db,
+        `update report_render_jobs
+         set status = 'cancelled', completed_at = now(), updated_at = now()
+         where id = $1 returning *`,
+        [job.id],
+      );
+      return { action: "skip" as const, status: "cancelled", job: cancelled, variant };
+    }
+
+    if (job.status === "queued" || job.status === "claimed") {
+      await db.query(
+        `update report_render_jobs
+         set status = 'claimed', worker_id = $2, claimed_at = coalesce(claimed_at, now()),
+             lease_expires_at = now() + interval '120 seconds', updated_at = now()
+         where id = $1`,
+        [job.id, workerId],
+      );
+      await db.query(
+        `update report_language_variants set render_status = 'rendering', updated_at = now()
+         where id = $1 and render_status <> 'rendering'`,
+        [variant.id],
+      );
+    }
+
+    const factRow = await one<{
+      id: string;
+      fact_version: number;
+      fact_hash: string;
+      facts: Record<string, unknown>;
+    }>(
+      db,
+      `select id, fact_version, fact_hash, facts from report_fact_versions where id = $1`,
+      [variant.fact_version_id],
+    );
+
     const scope = (factRow.facts.scope && typeof factRow.facts.scope === "object"
       ? factRow.facts.scope
       : {}) as Record<string, unknown>;
@@ -1400,14 +1616,43 @@ export async function executeReportRenderJob(
       String(scope.category_slug ?? "all"),
     );
 
-    const { document, source_document_hash } = buildCanonicalRenderDocument({
+    const writeStorage = await resolveRenderWriteStorage(db);
+
+    return {
+      action: "execute" as const,
+      job,
+      variant,
+      factRow,
       template,
-      locale: variant.locale,
-      facts: factRow.facts,
-      factVersionId: factRow.id,
-      factVersion: factRow.fact_version,
-      factHash: factRow.fact_hash,
-      translationSnapshot: variant.translation_snapshot,
+      writeStorage,
+    };
+  });
+
+  if (prep.action === "skip") {
+    return { skipped: true, status: prep.status, job: prep.job };
+  }
+
+  // Phase 2 (outside DB TX): build canonical document, render HTML/PDF, verify bytes, upload to object storage.
+  let currentStage: "build_document" | "render" | "upload" | "verify" = "build_document";
+  const storageObjectId = uuid();
+  const ext = prep.variant.artifact_kind === "pdf" ? "pdf" : "html";
+  const mime = prep.variant.artifact_kind === "pdf" ? "application/pdf" : "text/html";
+  const objectKey = `reports/${prep.variant.org_id}/${prep.variant.id}/${prep.variant.artifact_kind}/${storageObjectId}.${ext}`;
+  let uploadedExternalKey: string | null = null;
+  const externalProvider = prep.writeStorage.provider;
+
+  try {
+    if (opts?.simulateFailureStage === "build_document") {
+      throw new Error("Simulated build_document failure");
+    }
+    const { document, source_document_hash } = buildCanonicalRenderDocument({
+      template: prep.template,
+      locale: prep.variant.locale,
+      facts: prep.factRow.facts,
+      factVersionId: prep.factRow.id,
+      factVersion: prep.factRow.fact_version,
+      factHash: prep.factRow.fact_hash,
+      translationSnapshot: prep.variant.translation_snapshot,
     });
 
     currentStage = "render";
@@ -1417,7 +1662,7 @@ export async function executeReportRenderJob(
     let bytes: Buffer;
     let sha256: string;
     let pageCount: number;
-    if (variant.artifact_kind === "pdf") {
+    if (prep.variant.artifact_kind === "pdf") {
       const pdfRes = await renderReportPdf(document, source_document_hash);
       bytes = pdfRes.bytes;
       sha256 = pdfRes.sha256;
@@ -1434,192 +1679,294 @@ export async function executeReportRenderJob(
       throw new Error("Simulated artifact verification failure");
     }
     guard(bytes.length > 0, "RENDER_EMPTY_OUTPUT", "Rendered artifact is empty.", 500);
-    if (variant.artifact_kind === "pdf") {
-      guard(bytes.subarray(0, 5).toString("ascii") === "%PDF-", "RENDER_INVALID_PDF", "PDF output missing %PDF- header.", 500);
+    if (prep.variant.artifact_kind === "pdf") {
+      guard(
+        bytes.subarray(0, 5).toString("ascii") === "%PDF-",
+        "RENDER_INVALID_PDF",
+        "PDF output missing %PDF- header.",
+        500,
+      );
     }
 
     currentStage = "upload";
     if (opts?.simulateFailureStage === "upload") {
       throw new Error("Simulated object storage upload failure");
     }
-    const { storageObjectId } = await persistImmutableCandidateArtifact(db, {
-      orgId: variant.org_id,
-      ownerUserId: opts?.actor?.id ?? variant.requested_by,
-      variantId: variant.id,
-      artifactKind: variant.artifact_kind,
-      bytes,
-      sha256,
-    });
 
-    const artifact = await one<Record<string, unknown>>(
-      db,
-      `insert into report_render_artifacts(
-        id, org_id, business_report_id, fact_version_id, variant_id, render_job_id,
-        template_version_id, locale, artifact_kind, source_document_hash, output_sha256,
-        storage_object_id, byte_length, page_count,
-        conditional_sections_included, conditional_sections_omitted, render_warnings, renderer_version
-      ) values (
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18
-      ) returning *`,
-      [
-        uuid(),
-        variant.org_id,
-        variant.business_report_id,
-        variant.fact_version_id,
-        variant.id,
-        job.id,
-        template.version_id,
-        variant.locale,
-        variant.artifact_kind,
-        source_document_hash,
-        sha256,
-        storageObjectId,
-        bytes.length,
-        pageCount,
-        document.conditional_sections_included,
-        document.conditional_sections_omitted,
-        JSON.stringify(document.warnings),
-        REPORT_RENDERER_VERSION,
-      ],
-    );
+    let objectVersionId: string | null = null;
+    if (externalProvider) {
+      const putRes = await externalProvider.putObject(objectKey, new Uint8Array(bytes), mime);
+      uploadedExternalKey = objectKey;
+      objectVersionId = putRes.versionId;
+      const head = await externalProvider.headObject(objectKey);
+      guard(
+        head.exists && head.sizeBytes === bytes.length,
+        "RENDER_STORAGE_VERIFY_FAILED",
+        "Uploaded report object failed verification in object storage.",
+        502,
+      );
+    }
 
-    const completedJob = await one<Record<string, unknown>>(
-      db,
-      `update report_render_jobs
-       set status = 'succeeded', completed_at = now(), updated_at = now()
-       where id = $1 returning *`,
-      [job.id],
-    );
+    // Phase 3 (short TX): record storage_objects (+ local_private fallback if unconfigured in test/dev), artifact, job & variant completion.
+    const committed = await transaction(async (db) => {
+      const lockedVar = await one<{ id: string; render_status: string; published_at: string | null }>(
+        db,
+        `select id, render_status, published_at from report_language_variants where id = $1 for update`,
+        [prep.variant.id],
+      );
+      if (lockedVar.render_status === "superseded" || Boolean(lockedVar.published_at)) {
+        const cancelled = await one<Record<string, unknown>>(
+          db,
+          `update report_render_jobs
+           set status = 'cancelled', completed_at = now(), updated_at = now()
+           where id = $1 returning *`,
+          [prep.job.id],
+        );
+        return { skipped: true as const, status: "cancelled" as const, job: cancelled };
+      }
 
-    const updatedVariant = await one<Record<string, unknown>>(
-      db,
-      `update report_language_variants
-       set render_status = 'rendered',
-           candidate_storage_object_id = $2,
-           candidate_sha256 = $3,
-           page_count = $4,
-           rendered_at = now(),
-           qa_status = 'pending_qa',
-           updated_at = now()
-       where id = $1 returning *`,
-      [variant.id, storageObjectId, sha256, pageCount],
-    );
+      if (!externalProvider) {
+        await db.query(`insert into private_files(key, data, mime) values ($1, $2, $3)`, [objectKey, bytes, mime]);
+      }
 
-    await db.query("release savepoint report_render_exec");
+      const ownerUserId = opts?.actor?.id ?? prep.variant.requested_by;
+      await db.query(
+        `insert into storage_objects(
+          id, storage_provider_key, bucket, object_key, object_version_id, org_id, owner_user_id,
+          purpose, visibility, declared_mime, detected_mime, size_bytes,
+          expected_sha256, verified_sha256, status, is_immutable, variant_kind,
+          created_by, verified_at, storage_instance_id
+        ) values (
+          $1, $2, $3, $4, $5, $6, $7,
+          'report_render_candidate', 'private', $8, $8, $9,
+          $10, $10, 'ready', true, $11,
+          $7, now(), $12
+        )`,
+        [
+          storageObjectId,
+          externalProvider ? externalProvider.providerKey : "local_private",
+          externalProvider ? externalProvider.bucket : "qcw-reports",
+          objectKey,
+          objectVersionId,
+          prep.variant.org_id,
+          ownerUserId,
+          mime,
+          bytes.length,
+          sha256,
+          variantKindForArtifact(prep.variant.artifact_kind),
+          prep.writeStorage.instance?.id ?? null,
+        ],
+      );
 
-    if (opts?.actor) {
-      await audit(db, opts.actor, "execute_report_render_job", "report_render_jobs", job.id, {
-        variant_id: variant.id,
-        artifact_id: artifact.id,
+      const artifact = await one<Record<string, unknown>>(
+        db,
+        `insert into report_render_artifacts(
+          id, org_id, business_report_id, fact_version_id, variant_id, render_job_id,
+          template_version_id, locale, artifact_kind, source_document_hash, output_sha256,
+          storage_object_id, byte_length, page_count,
+          conditional_sections_included, conditional_sections_omitted, render_warnings, renderer_version
+        ) values (
+          $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18
+        ) returning *`,
+        [
+          uuid(),
+          prep.variant.org_id,
+          prep.variant.business_report_id,
+          prep.variant.fact_version_id,
+          prep.variant.id,
+          prep.job.id,
+          prep.template.version_id,
+          prep.variant.locale,
+          prep.variant.artifact_kind,
+          source_document_hash,
+          sha256,
+          storageObjectId,
+          bytes.length,
+          pageCount,
+          document.conditional_sections_included,
+          document.conditional_sections_omitted,
+          JSON.stringify(document.warnings),
+          REPORT_RENDERER_VERSION,
+        ],
+      );
+
+      const completedJob = await one<Record<string, unknown>>(
+        db,
+        `update report_render_jobs
+         set status = 'succeeded', completed_at = now(), updated_at = now()
+         where id = $1 returning *`,
+        [prep.job.id],
+      );
+
+      const updatedVariant = await one<Record<string, unknown>>(
+        db,
+        `update report_language_variants
+         set render_status = 'rendered',
+             candidate_storage_object_id = $2,
+             candidate_sha256 = $3,
+             page_count = $4,
+             rendered_at = now(),
+             qa_status = 'pending_qa',
+             updated_at = now()
+         where id = $1 returning *`,
+        [prep.variant.id, storageObjectId, sha256, pageCount],
+      );
+
+      if (opts?.actor) {
+        await audit(db, opts.actor, "execute_report_render_job", "report_render_jobs", prep.job.id, {
+          variant_id: prep.variant.id,
+          artifact_id: artifact.id,
+          source_document_hash,
+          output_sha256: sha256,
+          page_count: pageCount,
+          storage_provider: externalProvider ? externalProvider.providerKey : "local_private",
+        });
+      }
+
+      return {
+        skipped: false as const,
+        status: "succeeded" as const,
+        job: completedJob,
+        variant: updatedVariant,
+        artifact,
         source_document_hash,
         output_sha256: sha256,
         page_count: pageCount,
-      });
-    }
+      };
+    });
 
-    return {
-      skipped: false,
-      status: "succeeded",
-      job: completedJob,
-      variant: updatedVariant,
-      artifact,
-      source_document_hash,
-      output_sha256: sha256,
-      page_count: pageCount,
-    };
+    if (committed.skipped && uploadedExternalKey && externalProvider) {
+      await externalProvider.deleteObject(uploadedExternalKey).catch(() => undefined);
+    }
+    return committed;
   } catch (err) {
-    await db.query("rollback to savepoint report_render_exec");
-    await db.query("release savepoint report_render_exec");
-    const errCode = err instanceof Error && "code" in err ? String((err as { code?: unknown }).code) : "RENDER_EXECUTION_FAILED";
+    if (uploadedExternalKey && externalProvider) {
+      await externalProvider.deleteObject(uploadedExternalKey).catch(() => undefined);
+    }
+    const errCode =
+      err instanceof Error && "code" in err ? String((err as { code?: unknown }).code) : "RENDER_EXECUTION_FAILED";
     const errMsg = (err instanceof Error ? err.message : "Report render failed").slice(0, 800);
 
-    const failedJob = await one<Record<string, unknown>>(
-      db,
-      `update report_render_jobs
-       set status = 'failed', failure_stage = $2, error_code = $3, error_message = $4,
-           completed_at = now(), updated_at = now()
-       where id = $1 returning *`,
-      [job.id, currentStage, errCode, errMsg],
-    );
+    const failedResult = await transaction(async (db) => {
+      const currentJob = await one<{ status: string }>(
+        db,
+        `select status from report_render_jobs where id = $1 for update`,
+        [prep.job.id],
+      );
+      if (["succeeded", "failed", "cancelled"].includes(currentJob.status)) {
+        return { skipped: true as const, status: currentJob.status, job: currentJob, variant: null };
+      }
 
-    const failedVariant = await one<Record<string, unknown>>(
-      db,
-      `update report_language_variants
-       set render_status = 'render_failed', updated_at = now()
-       where id = $1 returning *`,
-      [variant.id],
-    );
+      const failedJob = await one<Record<string, unknown>>(
+        db,
+        `update report_render_jobs
+         set status = 'failed', failure_stage = $2, error_code = $3, error_message = $4,
+             completed_at = now(), updated_at = now()
+         where id = $1 returning *`,
+        [prep.job.id, currentStage, errCode, errMsg],
+      );
 
-    return {
-      skipped: false,
-      status: "failed",
-      failure_stage: currentStage,
-      error_code: errCode,
-      error_message: errMsg,
-      job: failedJob,
-      variant: failedVariant,
-    };
+      const lockedVar = await one<{ id: string; render_status: string; published_at: string | null }>(
+        db,
+        `select id, render_status, published_at from report_language_variants where id = $1 for update`,
+        [prep.variant.id],
+      );
+      let failedVariant: Record<string, unknown> = lockedVar;
+      if (lockedVar.render_status !== "superseded" && !lockedVar.published_at) {
+        failedVariant = await one<Record<string, unknown>>(
+          db,
+          `update report_language_variants
+           set render_status = 'render_failed', updated_at = now()
+           where id = $1 returning *`,
+          [prep.variant.id],
+        );
+      }
+
+      return {
+        skipped: false as const,
+        status: "failed" as const,
+        failure_stage: currentStage,
+        error_code: errCode,
+        error_message: errMsg,
+        job: failedJob,
+        variant: failedVariant,
+      };
+    });
+
+    return failedResult;
   }
 }
 
 export async function previewReportTemplateVersion(
-  db: DB,
   actor: Actor,
   versionId: string,
   rawInput: unknown,
 ) {
-  role(actor, "super_admin", "template_admin", "reviewer", "warehouse_admin", "support");
   const input = previewTemplateSchema.parse(rawInput ?? {});
 
-  const row = await one<{
-    version_id: string;
-    template_code: string;
-    template_kind: ReportTemplateKind;
-    version_no: number;
-    semantic_version: string;
-    config_hash: string;
-    page_config: PageConfig;
-    sections_config: SectionConfig[];
-    copy_bundle: CopyBundle;
-  }>(
-    db,
-    `select v.id as version_id, t.template_code, t.template_kind, v.version_no, v.semantic_version,
-            v.config_hash, v.page_config, v.sections_config, v.copy_bundle
-     from report_template_versions v
-     join report_templates t on t.id = v.template_id
-     where v.id = $1`,
-    [versionId],
-  );
-
-  let facts: Record<string, unknown>;
-  let factVersion = 1;
-  let factHash: string;
-  let factVersionId: string | null = null;
-
-  if (input.fact_version_id) {
-    const fv = await one<{ id: string; fact_version: number; fact_hash: string; facts: Record<string, unknown> }>(
+  const prep = await transaction(async (db) => {
+    await requireStaffPermission(db, actor, "report.templates_read");
+    const row = await one<{
+      version_id: string;
+      template_code: string;
+      template_kind: ReportTemplateKind;
+      version_no: number;
+      semantic_version: string;
+      config_hash: string;
+      page_config: PageConfig;
+      sections_config: SectionConfig[];
+      copy_bundle: CopyBundle;
+    }>(
       db,
-      `select id, fact_version, fact_hash, facts from report_fact_versions where id = $1`,
-      [input.fact_version_id],
+      `select v.id as version_id, t.template_code, t.template_kind, v.version_no, v.semantic_version,
+              v.config_hash, v.page_config, v.sections_config, v.copy_bundle
+       from report_template_versions v
+       join report_templates t on t.id = v.template_id
+       where v.id = $1`,
+      [versionId],
     );
-    facts = fv.facts;
-    factVersion = fv.fact_version;
-    factHash = fv.fact_hash;
-    factVersionId = fv.id;
-  } else {
+
+    if (input.fact_version_id) {
+      await requireStaffPermission(db, actor, "report.facts_read");
+      const fv = await one<{
+        id: string;
+        business_report_id: string;
+        fact_version: number;
+        fact_hash: string;
+        facts: Record<string, unknown>;
+      }>(
+        db,
+        `select id, business_report_id, fact_version, fact_hash, facts from report_fact_versions where id = $1`,
+        [input.fact_version_id],
+      );
+      const { warehouseId } = await resolveBusinessReportScope(db, fv.business_report_id);
+      await assertWarehouseAccess(db, actor, warehouseId);
+      return {
+        row,
+        facts: fv.facts,
+        factVersion: fv.fact_version,
+        factHash: fv.fact_hash,
+        factVersionId: fv.id,
+      };
+    }
+
     const built = buildPreviewFactsForScenario(input.scenario, row.template_kind);
-    facts = built.facts;
-    factVersion = built.fact_version;
-    factHash = built.fact_hash;
-  }
+    return {
+      row,
+      facts: built.facts,
+      factVersion: built.fact_version,
+      factHash: built.fact_hash,
+      factVersionId: null,
+    };
+  });
 
   const { document, source_document_hash } = buildCanonicalRenderDocument({
-    template: row,
+    template: prep.row,
     locale: input.locale,
-    facts,
-    factVersionId,
-    factVersion,
-    factHash,
+    facts: prep.facts,
+    factVersionId: prep.factVersionId,
+    factVersion: prep.factVersion,
+    factHash: prep.factHash,
   });
 
   if (input.artifact_kind === "pdf") {
@@ -1658,51 +2005,127 @@ export async function listReportRenderArtifacts(
   actor: Actor,
   filters?: { variant_id?: string | null; business_report_id?: string | null },
 ) {
-  role(actor, "super_admin", "reviewer", "warehouse_admin", "inspector", "support");
+  await requireStaffPermission(db, actor, "report.facts_read");
+
+  if (filters?.variant_id) {
+    const vRow = (
+      await db.query<{ business_report_id: string }>(
+        `select business_report_id from report_language_variants where id = $1`,
+        [filters.variant_id],
+      )
+    ).rows[0];
+    if (vRow) {
+      const { warehouseId } = await resolveBusinessReportScope(db, vRow.business_report_id);
+      await assertWarehouseAccess(db, actor, warehouseId);
+    }
+  }
+  if (filters?.business_report_id) {
+    const { warehouseId } = await resolveBusinessReportScope(db, filters.business_report_id);
+    await assertWarehouseAccess(db, actor, warehouseId);
+  }
+
+  const scopedWarehouses = await resolveScopedWarehouses(db, actor);
+  if (scopedWarehouses !== null && scopedWarehouses.length === 0) {
+    return { artifacts: [] };
+  }
+
   const { rows } = await db.query<Record<string, unknown>>(
     `select a.*, tv.semantic_version as template_semantic_version, t.template_code
      from report_render_artifacts a
      join report_template_versions tv on tv.id = a.template_version_id
      join report_templates t on t.id = tv.template_id
+     join report_fact_versions fv on fv.id = a.fact_version_id
      where ($1::uuid is null or a.variant_id = $1)
        and ($2::uuid is null or a.business_report_id = $2)
+       and (
+         $3::text[] is null
+         or (fv.facts->'scope'->>'warehouse_id') = any($3::text[])
+       )
      order by a.created_at desc
      limit 100`,
-    [filters?.variant_id ?? null, filters?.business_report_id ?? null],
+    [filters?.variant_id ?? null, filters?.business_report_id ?? null, scopedWarehouses],
   );
   return { artifacts: rows };
 }
 
-export async function readReportRenderArtifactContent(db: DB, actor: Actor, artifactId: string) {
-  role(actor, "super_admin", "reviewer", "warehouse_admin", "inspector", "support");
-  const row = await one<{
-    id: string;
-    artifact_kind: ReportArtifactKind;
-    output_sha256: string;
-    object_key: string;
-    declared_mime: string;
-    data: Buffer;
-  }>(
-    db,
-    `select a.id, a.artifact_kind, a.output_sha256, so.object_key, so.declared_mime, pf.data
-     from report_render_artifacts a
-     join storage_objects so on so.id = a.storage_object_id
-     join private_files pf on pf.key = so.object_key
-     where a.id = $1`,
-    [artifactId],
-  );
-  const verifiedSha = createHash("sha256").update(row.data).digest("hex");
+export async function readReportRenderArtifactContent(actor: Actor, artifactId: string) {
+  const meta = await transaction(async (db) => {
+    await requireStaffPermission(db, actor, "report.facts_read");
+    const row = await one<{
+      id: string;
+      business_report_id: string | null;
+      variant_id: string | null;
+      artifact_kind: ReportArtifactKind;
+      output_sha256: string;
+      storage_provider_key: string;
+      storage_instance_id: string | null;
+      object_key: string;
+      declared_mime: string;
+    }>(
+      db,
+      `select a.id, a.business_report_id, a.variant_id, a.artifact_kind, a.output_sha256,
+              so.storage_provider_key, so.storage_instance_id, so.object_key, so.declared_mime
+       from report_render_artifacts a
+       join storage_objects so on so.id = a.storage_object_id
+       where a.id = $1`,
+      [artifactId],
+    );
+
+    let brId = row.business_report_id;
+    if (!brId && row.variant_id) {
+      const vRow = (
+        await db.query<{ business_report_id: string }>(
+          `select business_report_id from report_language_variants where id = $1`,
+          [row.variant_id],
+        )
+      ).rows[0];
+      brId = vRow?.business_report_id ?? null;
+    }
+    if (brId) {
+      const { warehouseId } = await resolveBusinessReportScope(db, brId);
+      await assertWarehouseAccess(db, actor, warehouseId);
+    }
+
+    if (row.storage_provider_key === "local_private") {
+      const pf = await one<{ data: Buffer }>(db, `select data from private_files where key = $1`, [row.object_key]);
+      return { row, localBytes: pf.data, provider: null };
+    }
+
+    const { provider } = await resolveObjectStorageProviderForRead(db, {
+      storage_instance_id: row.storage_instance_id,
+      storage_provider_key: row.storage_provider_key,
+    });
+    return { row, localBytes: null, provider };
+  });
+
+  let data: Buffer;
+  if (meta.localBytes) {
+    data = meta.localBytes;
+  } else {
+    guard(meta.provider, "OBJECT_STORAGE_UNAVAILABLE", "Object storage read provider unavailable.", 503);
+    const streamRes = await meta.provider.getObjectStream(meta.row.object_key);
+    const reader = streamRes.body.getReader();
+    const chunks: Uint8Array[] = [];
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) chunks.push(value);
+    }
+    data = Buffer.concat(chunks);
+  }
+
+  const verifiedSha = createHash("sha256").update(data).digest("hex");
   guard(
-    verifiedSha === row.output_sha256,
+    verifiedSha === meta.row.output_sha256,
     "ARTIFACT_INTEGRITY_MISMATCH",
     "Stored report artifact digest does not match recorded SHA-256.",
     500,
   );
   return {
-    id: row.id,
-    artifact_kind: row.artifact_kind,
-    mime: row.declared_mime,
+    id: meta.row.id,
+    artifact_kind: meta.row.artifact_kind,
+    mime: meta.row.declared_mime,
     sha256: verifiedSha,
-    data: row.data,
+    data,
   };
 }

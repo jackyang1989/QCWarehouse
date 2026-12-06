@@ -162,6 +162,59 @@ function roundMetricValue(v: number): number {
   return Math.round(v * 10000) / 10000;
 }
 
+function normalizeMeasurementUnit(unit: string | null | undefined): {
+  group: "length" | "mass" | "count" | "percent";
+  factorToBase: number;
+  canonical: string;
+} | null {
+  if (!unit) return null;
+  const u = unit.trim().toLowerCase();
+  if (u === "mm" || u === "millimeter" || u === "millimeters") return { group: "length", factorToBase: 0.1, canonical: "mm" };
+  if (u === "cm" || u === "centimeter" || u === "centimeters") return { group: "length", factorToBase: 1, canonical: "cm" };
+  if (u === "m" || u === "meter" || u === "meters") return { group: "length", factorToBase: 100, canonical: "m" };
+  if (u === "in" || u === "inch" || u === "inches" || u === "\"") return { group: "length", factorToBase: 2.54, canonical: "in" };
+  if (u === "g" || u === "gram" || u === "grams") return { group: "mass", factorToBase: 1, canonical: "g" };
+  if (u === "kg" || u === "kilogram" || u === "kilograms") return { group: "mass", factorToBase: 1000, canonical: "kg" };
+  if (u === "oz" || u === "ounce" || u === "ounces") return { group: "mass", factorToBase: 28.349523125, canonical: "oz" };
+  if (u === "lb" || u === "lbs" || u === "pound" || u === "pounds") return { group: "mass", factorToBase: 453.59237, canonical: "lb" };
+  if (u === "%" || u === "pct" || u === "percent") return { group: "percent", factorToBase: 1, canonical: "%" };
+  if (u === "pcs" || u === "pc" || u === "piece" || u === "pieces" || u === "count") return { group: "count", factorToBase: 1, canonical: "pcs" };
+  return null;
+}
+
+export function convertMeasurementUnit(
+  value: number,
+  fromUnit: string | null | undefined,
+  toUnit: string | null | undefined,
+): number {
+  const fromClean = fromUnit?.trim() || null;
+  const toClean = toUnit?.trim() || null;
+  if (!fromClean || !toClean) {
+    if (fromClean !== toClean) {
+      guard(
+        false,
+        "REPORT_MEASUREMENT_UNIT_MISMATCH",
+        `Recorded unit '${fromClean ?? "missing"}' is incompatible with target unit '${toClean ?? "missing"}'.`,
+        422,
+      );
+    }
+    return value;
+  }
+  if (fromClean.toLowerCase() === toClean.toLowerCase()) return value;
+  const fromNorm = normalizeMeasurementUnit(fromClean);
+  const toNorm = normalizeMeasurementUnit(toClean);
+  if (fromNorm && toNorm && fromNorm.group === toNorm.group) {
+    return roundMetricValue((value * fromNorm.factorToBase) / toNorm.factorToBase);
+  }
+  guard(
+    false,
+    "REPORT_MEASUREMENT_UNIT_MISMATCH",
+    `Measurement unit '${fromClean}' cannot be converted to '${toClean}'.`,
+    422,
+  );
+  throw new Error("unreachable");
+}
+
 function parseNumericTypedValue(typedValue: unknown): number | null {
   if (typeof typedValue === "number" && Number.isFinite(typedValue)) return typedValue;
   if (typeof typedValue === "string") {
@@ -417,13 +470,14 @@ async function resolveOrderLineScope(
       offer_title: Record<string, unknown>;
       template_key: string;
       template_version: number;
+      template_content: Record<string, unknown>;
     }>(
       `SELECT l.id, l.order_id, l.org_id, l.offer_id, l.category_id, l.template_version_id,
               l.quantity, l.options, l.attributes,
               o.public_no, o.state AS order_state, o.commercial_snapshot,
               c.slug AS category_slug, c.labels AS category_labels,
               so.sku_code AS offer_sku_code, so.title AS offer_title,
-              tv.template_key, tv.version AS template_version
+              tv.template_key, tv.version AS template_version, tv.content AS template_content
        FROM order_lines l
        JOIN orders o ON o.id = l.order_id
        JOIN categories c ON c.id = l.category_id
@@ -500,8 +554,35 @@ async function resolveOrderLineScope(
       warehouseId = taskRow.warehouse_id ?? (await resolveTaskWarehouseId(db, taskRow.id));
     }
   }
+  if (!warehouseId) {
+    warehouseId = await resolveOrderWarehouseScope(db, line.order_id);
+  }
 
   return { line, batch, warehouseId };
+}
+
+export async function resolveOrderWarehouseScope(db: DB, orderId: string): Promise<string | null> {
+  const row = (
+    await db.query<{ warehouse_id: string | null }>(
+      `SELECT COALESCE(
+         (SELECT warehouse_id FROM compiled_task_batches WHERE order_id = $1 AND warehouse_id IS NOT NULL ORDER BY batch_no ASC LIMIT 1),
+         (SELECT warehouse_id FROM sampling_plan_versions WHERE order_id = $1 AND warehouse_id IS NOT NULL ORDER BY plan_version DESC LIMIT 1),
+         (SELECT t.warehouse_id FROM inspection_tasks t JOIN order_lines l ON l.id = t.order_line_id WHERE l.order_id = $1 AND t.state <> 'VOID' AND t.warehouse_id IS NOT NULL ORDER BY t.id ASC LIMIT 1),
+         (SELECT warehouse_id FROM order_sla_commitments WHERE order_id = $1 AND warehouse_id IS NOT NULL ORDER BY created_at DESC LIMIT 1),
+         (SELECT COALESCE(sl.warehouse_id, slp.warehouse_id)
+          FROM order_line_item_links a
+          JOIN order_lines l ON l.id = a.order_line_id
+          JOIN warehouse_items w ON w.id = a.item_id
+          LEFT JOIN storage_locations sl ON sl.id = w.location_id
+          LEFT JOIN packages p ON p.id = w.package_id
+          LEFT JOIN storage_locations slp ON slp.id = p.location_id
+          WHERE l.order_id = $1 AND COALESCE(sl.warehouse_id, slp.warehouse_id) IS NOT NULL
+          ORDER BY a.linked_at ASC LIMIT 1)
+       ) AS warehouse_id`,
+      [orderId],
+    )
+  ).rows[0];
+  return row?.warehouse_id ?? null;
 }
 
 async function resolveOrderReportLocaleSet(
@@ -584,7 +665,7 @@ function buildDeterministicReportCode(
   return `RB-${kindTag}-${cleanOrder}-${digest}`;
 }
 
-async function resolveBusinessReportScope(db: DB, businessReportId: string) {
+export async function resolveBusinessReportScope(db: DB, businessReportId: string) {
   const br = (
     await db.query<{
       id: string;
@@ -829,7 +910,8 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     const numericVal = parseNumericTypedValue(r.typed_value);
     let toleranceEvaluation: Record<string, unknown> | null = null;
     if (customerTol && numericVal !== null && r.status === "RECORDED") {
-      const diff = roundMetricValue(numericVal - customerTol.target);
+      const convertedVal = convertMeasurementUnit(numericVal, r.unit, customerTol.unit);
+      const diff = roundMetricValue(convertedVal - customerTol.target);
       const withinBounds = diff >= -customerTol.minus && diff <= customerTol.plus;
       toleranceEvaluation = {
         customer_supplied: true,
@@ -837,6 +919,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
         plus: customerTol.plus,
         minus: customerTol.minus,
         unit: customerTol.unit,
+        converted_value: convertedVal,
         deviation: diff,
         within_customer_tolerance: withinBounds,
       };
@@ -1044,21 +1127,44 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
           )
         : tasks.length);
 
+    const numericCheckKeys = new Set<string>();
+    const rawTplChecks =
+      line.template_content && typeof line.template_content === "object" && Array.isArray((line.template_content as { checks?: unknown }).checks)
+        ? ((line.template_content as { checks: Array<Record<string, unknown>> }).checks)
+        : [];
+    for (const c of rawTplChecks) {
+      if (typeof c.key === "string" && (c.type === "number" || c.kind === "measurement")) {
+        numericCheckKeys.add(c.key);
+      }
+    }
+    for (const r of inspectionResults) {
+      if (
+        r.component === "measurement" ||
+        (r.status === "RECORDED" && parseNumericTypedValue(r.typed_value) !== null)
+      ) {
+        numericCheckKeys.add(r.item_key);
+      }
+    }
+
     const metricBuckets = new Map<
       string,
       { unit: string | null; values: number[]; missingCount: number }
     >();
     for (const r of inspectionResults) {
+      if (!numericCheckKeys.has(r.item_key)) continue;
       const bucket = metricBuckets.get(r.item_key) ?? {
         unit: r.unit,
         values: [],
         missingCount: 0,
       };
+      if (!bucket.unit && r.unit) bucket.unit = r.unit;
       const num = r.status === "RECORDED" ? parseNumericTypedValue(r.typed_value) : null;
       if (num === null) {
         bucket.missingCount += 1;
       } else {
-        bucket.values.push(num);
+        const normalizedNum =
+          bucket.unit && r.unit ? convertMeasurementUnit(num, r.unit, bucket.unit) : num;
+        bucket.values.push(normalizedNum);
       }
       metricBuckets.set(r.item_key, bucket);
     }
@@ -1270,7 +1376,20 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   ).rows[0];
 
   if (priorFrozen) {
-    // Supersede live non-published variants on prior fact version first
+    // Cancel active render jobs on soon-to-be-superseded variants first so workers never spin on immutable variants
+    await db.query(
+      `UPDATE report_render_jobs
+       SET status = 'cancelled',
+           completed_at = now(),
+           updated_at = now()
+       WHERE variant_id IN (
+         SELECT id FROM report_language_variants
+         WHERE fact_version_id = $1 AND published_at IS NULL AND render_status <> 'superseded'
+       )
+         AND status IN ('queued', 'claimed')`,
+      [priorFrozen.id],
+    );
+    // Supersede live non-published variants on prior fact version
     await db.query(
       `UPDATE report_language_variants
        SET render_status = 'superseded', superseded_at = now(), updated_at = now()
@@ -1473,6 +1592,11 @@ export async function listOrderBusinessReports(db: DB, actor: Actor, orderId: st
       [orderId],
     )
   ).rows;
+
+  if (reports.length === 0) {
+    const orderWarehouseId = await resolveOrderWarehouseScope(db, ord.id);
+    await assertWarehouseAccess(db, actor, orderWarehouseId);
+  }
 
   const filtered: Array<Record<string, unknown>> = [];
   for (const br of reports) {
@@ -1681,13 +1805,92 @@ async function resolveVariantWithScope(db: DB, variantId: string) {
     fact_hash: string;
     facts: Record<string, unknown>;
     status: string;
+    created_by: string;
   }>(
     db,
-    `SELECT id, fact_version, fact_hash, facts, status FROM report_fact_versions WHERE id = $1`,
+    `SELECT id, fact_version, fact_hash, facts, status, created_by FROM report_fact_versions WHERE id = $1`,
     [variant.fact_version_id],
   );
 
   return { variant, businessReport, factVersion, warehouseId };
+}
+
+export async function assertReportQaSod(
+  db: DB,
+  actor: Actor,
+  variant: { requested_by: string; business_report_id: string },
+  factVersion: { created_by: string; facts: Record<string, unknown> },
+  businessReport: { order_line_id: string; compiled_batch_id: string | null },
+) {
+  guard(
+    variant.requested_by !== actor.id && factVersion.created_by !== actor.id,
+    "REPORT_VARIANT_QA_SOD_VIOLATION",
+    "Independent QA reviewer cannot review or publish a report variant/fact snapshot they created or requested (SoD violation).",
+    403,
+  );
+
+  const factTasks = Array.isArray(factVersion.facts.tasks)
+    ? (factVersion.facts.tasks as Array<Record<string, unknown>>)
+    : [];
+  const taskIdsFromFacts = factTasks
+    .map((t) => (typeof t.id === "string" ? t.id : null))
+    .filter((id): id is string => Boolean(id));
+
+  let taskIds = taskIdsFromFacts;
+  if (taskIds.length === 0) {
+    const rows = (
+      await db.query<{ id: string }>(
+        businessReport.compiled_batch_id
+          ? `SELECT id FROM inspection_tasks WHERE order_line_id = $1 AND compiled_batch_id = $2 AND state <> 'VOID'`
+          : `SELECT id FROM inspection_tasks WHERE order_line_id = $1 AND state <> 'VOID'`,
+        businessReport.compiled_batch_id
+          ? [businessReport.order_line_id, businessReport.compiled_batch_id]
+          : [businessReport.order_line_id],
+      )
+    ).rows;
+    taskIds = rows.map((r) => r.id);
+  }
+
+  if (taskIds.length > 0) {
+    const selfTaskHit = (
+      await db.query(
+        `SELECT 1 FROM inspection_tasks WHERE id = ANY($1::uuid[]) AND assignee_id = $2 LIMIT 1`,
+        [taskIds, actor.id],
+      )
+    ).rowCount;
+    guard(
+      !selfTaskHit,
+      "REPORT_VARIANT_QA_SOD_VIOLATION",
+      "Inspector assigned to an inspected task cannot QA-approve or publish its report variant (SoD violation).",
+      403,
+    );
+
+    const selfResultHit = (
+      await db.query(
+        `SELECT 1 FROM inspection_results WHERE task_id = ANY($1::uuid[]) AND recorded_by = $2 LIMIT 1`,
+        [taskIds, actor.id],
+      )
+    ).rowCount;
+    guard(
+      !selfResultHit,
+      "REPORT_VARIANT_QA_SOD_VIOLATION",
+      "Inspector who recorded inspection results cannot QA-approve or publish the resulting report variant (SoD violation).",
+      403,
+    );
+
+    const selfDefectHit = (
+      await db.query(
+        `SELECT 1 FROM inspection_defect_findings WHERE inspection_task_id = ANY($1::uuid[]) AND created_by = $2 LIMIT 1`,
+        [taskIds, actor.id],
+      )
+    ).rowCount;
+    guard(
+      !selfDefectHit,
+      "REPORT_VARIANT_QA_SOD_VIOLATION",
+      "Inspector who authored defect findings cannot QA-approve or publish the resulting report variant (SoD violation).",
+      403,
+    );
+  }
 }
 
 export async function refreshVariantTranslations(
@@ -2141,7 +2344,7 @@ export async function reviewReportVariantQa(
   await requireStaffPermission(db, actor, "qc.qa_approve");
   const input = reviewVariantQaSchema.parse(rawInput);
 
-  const { variant, warehouseId } = await resolveVariantWithScope(db, variantId);
+  const { variant, businessReport, factVersion, warehouseId } = await resolveVariantWithScope(db, variantId);
   await assertWarehouseAccess(db, actor, warehouseId);
 
   guard(
@@ -2156,12 +2359,7 @@ export async function reviewReportVariantQa(
     "Only rendered variants with a candidate artifact can undergo QA review.",
     409,
   );
-  guard(
-    variant.requested_by !== actor.id,
-    "REPORT_VARIANT_QA_SOD_VIOLATION",
-    "Independent QA reviewer cannot review a report language variant they requested (SoD violation).",
-    403,
-  );
+  await assertReportQaSod(db, actor, variant, factVersion, businessReport);
 
   const nextQaStatus = input.decision === "approve" ? "qa_approved" : "qa_returned";
   const updated = await one(
@@ -2191,10 +2389,10 @@ export async function publishReportVariant(
   variantId: string,
   rawInput: unknown = {},
 ) {
-  await requireStaffPermission(db, actor, "qc.qa_approve");
+  await requireStaffPermission(db, actor, "qc.report_publish");
   const input = publishVariantSchema.parse(rawInput ?? {});
 
-  const { variant, warehouseId } = await resolveVariantWithScope(db, variantId);
+  const { variant, businessReport, factVersion, warehouseId } = await resolveVariantWithScope(db, variantId);
   await assertWarehouseAccess(db, actor, warehouseId);
 
   guard(
@@ -2209,6 +2407,7 @@ export async function publishReportVariant(
     "Variant must be QA-approved with a rendered candidate before publishing.",
     409,
   );
+  await assertReportQaSod(db, actor, variant, factVersion, businessReport);
 
   const updated = await one(
     db,
