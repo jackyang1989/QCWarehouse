@@ -113,9 +113,26 @@ export interface CanonicalComparisonSpread {
   unit: string;
   sample_count_recorded: number;
   expected_member_count: number;
+  values_by_member?: Record<string, number | null>;
   min_display: string;
   max_display: string;
   diff_display: string;
+}
+
+export interface CanonicalComparisonMember {
+  item_code: string;
+  supplier_alias: string | null;
+  product_name: string | null;
+  sku_code: string | null;
+  color_label: string | null;
+  size_label: string | null;
+}
+
+export interface CanonicalComparisonSideBySide {
+  check_key: string | null;
+  member_count: number;
+  diff_summary: string;
+  severity: string;
 }
 
 export interface CanonicalSectionBlock {
@@ -176,6 +193,9 @@ export interface CanonicalRenderDocument {
   videos: CanonicalEvidenceRow[];
   packaging_items: CanonicalMeasurementRow[];
   comparison_spreads: CanonicalComparisonSpread[];
+  comparison_members?: CanonicalComparisonMember[];
+  comparison_side_by_side?: CanonicalComparisonSideBySide[];
+  comparison_size_variance_note?: string | null;
   benchmarks: Array<{
     benchmark_code: string;
     version: number;
@@ -722,10 +742,49 @@ export function buildCanonicalRenderDocument(params: {
     unit: formatMissing(s.unit),
     sample_count_recorded: Number(s.sample_count_recorded ?? 0),
     expected_member_count: Number(s.expected_member_count ?? 0),
+    ...(s.values_by_member && typeof s.values_by_member === "object"
+      ? { values_by_member: s.values_by_member as Record<string, number | null> }
+      : {}),
     min_display: s.min === null || s.min === undefined ? "—" : String(s.min),
     max_display: s.max === null || s.max === undefined ? "—" : String(s.max),
     diff_display: formatMissing(s.display_diff),
   }));
+  const rawCompMembers = compRaw && Array.isArray(compRaw.members)
+    ? (compRaw.members as Array<Record<string, unknown>>)
+    : [];
+  const comparisonMembers: CanonicalComparisonMember[] = rawCompMembers.map((m) => ({
+    item_code: formatMissing(m.item_code),
+    supplier_alias: typeof m.supplier_alias === "string" && m.supplier_alias ? m.supplier_alias : null,
+    product_name: typeof m.product_name === "string" && m.product_name ? m.product_name : null,
+    sku_code: typeof m.sku_code === "string" && m.sku_code ? m.sku_code : null,
+    color_label: typeof m.color_label === "string" && m.color_label ? m.color_label : null,
+    size_label: typeof m.size_label === "string" && m.size_label ? m.size_label : null,
+  }));
+  const rawCompEvidence = compRaw && Array.isArray(compRaw.side_by_side_evidence)
+    ? (compRaw.side_by_side_evidence as Array<Record<string, unknown>>)
+    : [];
+  const comparisonSideBySide: CanonicalComparisonSideBySide[] = rawCompEvidence.map((ev) => {
+    const trText = ev.id ? trMap.get(`comparison_evidence:${String(ev.id)}:diff_summary`) : undefined;
+    return {
+      check_key: typeof ev.check_key === "string" ? ev.check_key : null,
+      member_count: Array.isArray(ev.member_item_ids) ? ev.member_item_ids.length : 0,
+      diff_summary:
+        locale === "zh-CN"
+          ? formatMissing(trText ?? ev.diff_summary_zh ?? ev.diff_summary_en)
+          : formatMissing(trText ?? ev.diff_summary_en ?? ev.diff_summary_zh),
+      severity: formatMissing(ev.severity),
+    };
+  });
+  const comparisonSizeVarianceNote =
+    compRaw && compRaw.cross_size_detected === true
+      ? locale === "zh-CN"
+        ? typeof compRaw.natural_size_variance_disclaimer_zh === "string"
+          ? compRaw.natural_size_variance_disclaimer_zh
+          : "提示：本组对比样品包含不同尺码，实测尺寸差异属于自然尺差，不直接判定为质量缺陷。"
+        : typeof compRaw.natural_size_variance_disclaimer_en === "string"
+          ? compRaw.natural_size_variance_disclaimer_en
+          : "Note: Samples belong to different labeled sizes; dimensional differences reflect natural size grading and are not classified as workmanship defects."
+      : null;
 
   const goldenRaw = facts.golden_benchmark && typeof facts.golden_benchmark === "object"
     ? (facts.golden_benchmark as Record<string, unknown>)
@@ -769,7 +828,8 @@ export function buildCanonicalRenderDocument(params: {
     has_videos: videos.length > 0,
     has_packaging_module: hasPackagingModule,
     has_uninspected_items: uninspectedQty > 0,
-    has_comparison_diffs: comparisonSpreads.length > 0,
+    has_comparison_diffs:
+      comparisonSpreads.length > 0 || comparisonMembers.length > 0 || comparisonSideBySide.length > 0,
     has_benchmark: benchmarks.length > 0,
     is_revision: factVersion > 1 || template.template_kind === "reinspection_revision",
   };
@@ -859,6 +919,9 @@ export function buildCanonicalRenderDocument(params: {
     videos,
     packaging_items: packagingItems,
     comparison_spreads: comparisonSpreads,
+    comparison_members: comparisonMembers,
+    comparison_side_by_side: comparisonSideBySide,
+    comparison_size_variance_note: comparisonSizeVarianceNote,
     benchmarks,
     benchmark_callout_events: benchmarkCalloutEvents,
     warnings,
@@ -935,15 +998,59 @@ export function renderReportHtml(
         ).join("") +
         `</tbody></table>`;
     } else if (sec.key === "comparison_matrix") {
-      body = `<table><thead><tr>
-        <th>${isZh ? "测量项" : "Metric"}</th><th>${isZh ? "已测/总数" : "Recorded"}</th>
+      const membersList = doc.comparison_members ?? [];
+      const memberTableHtml =
+        membersList.length > 0
+          ? `<p class="notice">${isZh ? "参与横向比较样品身份" : "Compared Sample Identities"}</p><table><thead><tr>
+            <th>${isZh ? "样品码" : "Sample"}</th><th>${isZh ? "供应商" : "Supplier"}</th>
+            <th>${isZh ? "品名" : "Product"}</th><th>SKU</th>
+            <th>${isZh ? "颜色" : "Color"}</th><th>${isZh ? "尺码" : "Size"}</th>
+          </tr></thead><tbody>` +
+            membersList
+              .map(
+                (m) =>
+                  `<tr><td>${escapeHtml(m.item_code)}</td><td>${escapeHtml(m.supplier_alias ?? "—")}</td><td>${escapeHtml(m.product_name ?? "—")}</td><td>${escapeHtml(m.sku_code ?? "—")}</td><td>${escapeHtml(m.color_label ?? "—")}</td><td>${escapeHtml(m.size_label ?? "—")}</td></tr>`,
+              )
+              .join("") +
+            `</tbody></table>`
+          : "";
+      const sizeNoteHtml = doc.comparison_size_variance_note
+        ? `<p class="notice">${escapeHtml(doc.comparison_size_variance_note)}</p>`
+        : "";
+      const spreadsHtml =
+        doc.comparison_spreads.length > 0
+          ? `<table><thead><tr>
+        <th>${isZh ? "测量项" : "Metric"}</th><th>${isZh ? "逐件明细" : "Per-Sample"}</th>
+        <th>${isZh ? "已测/总数" : "Recorded"}</th>
         <th>${isZh ? "最小值" : "Min"}</th><th>${isZh ? "最大值" : "Max"}</th>
         <th>${isZh ? "极差 (Max-Min)" : "Diff (Max-Min)"}</th>
       </tr></thead><tbody>` +
-        doc.comparison_spreads.map((s) =>
-          `<tr><td>${escapeHtml(s.item_key)}</td><td>${s.sample_count_recorded}/${s.expected_member_count}</td><td>${escapeHtml(s.min_display)}</td><td>${escapeHtml(s.max_display)}</td><td>${escapeHtml(s.diff_display)}</td></tr>`
-        ).join("") +
-        `</tbody></table>`;
+            doc.comparison_spreads
+              .map((s) => {
+                const memberDetail =
+                  s.values_by_member && Object.keys(s.values_by_member).length > 0
+                    ? Object.entries(s.values_by_member)
+                        .map(([k, v]) => `${k}: ${v ?? "—"}`)
+                        .join(", ")
+                    : "—";
+                return `<tr><td>${escapeHtml(s.item_key)}</td><td>${escapeHtml(memberDetail)}</td><td>${s.sample_count_recorded}/${s.expected_member_count}</td><td>${escapeHtml(s.min_display)}</td><td>${escapeHtml(s.max_display)}</td><td>${escapeHtml(s.diff_display)}</td></tr>`;
+              })
+              .join("") +
+            `</tbody></table>`
+          : "";
+      const sbsList = doc.comparison_side_by_side ?? [];
+      const sbsHtml =
+        sbsList.length > 0
+          ? `<p class="notice">${isZh ? "同框对比视觉证据" : "Side-by-Side Comparison Evidence"}</p><ul>` +
+            sbsList
+              .map(
+                (ev) =>
+                  `<li>[${escapeHtml(ev.severity)}] ${ev.check_key ? `${escapeHtml(ev.check_key)} · ` : ""}${escapeHtml(ev.diff_summary)} (${ev.member_count} ${isZh ? "件同框" : "samples"})</li>`,
+              )
+              .join("") +
+            `</ul>`
+          : "";
+      body = memberTableHtml + sizeNoteHtml + spreadsHtml + sbsHtml;
     } else if (sec.key === "tolerance_summary") {
       body = `<p>${isZh ? "客户公差符合率" : "Customer Tolerance Rate"}: <strong>${escapeHtml(doc.tolerance_stats.pass_rate_display ?? "—")}</strong>
         (${isZh ? "符合" : "Within"}: ${doc.tolerance_stats.within_count}, ${isZh ? "超差" : "Outside"}: ${doc.tolerance_stats.out_of_tolerance_count})</p>`;
@@ -1427,15 +1534,42 @@ export async function renderReportPdf(
         );
       }
     } else if (sec.key === "comparison_matrix") {
-      const tblHdr = isZh
-        ? "测量项 | 已测/总数 | 最小值 | 最大值 | 极差 (Max-Min)"
-        : "METRIC | RECORDED | MIN | MAX | DIFF (MAX-MIN)";
-      drawTextLines(tblHdr, { size: 8.5, bold: true, color: primaryColor });
-      for (const s of doc.comparison_spreads) {
-        drawTextLines(
-          `${s.item_key} | ${s.sample_count_recorded}/${s.expected_member_count} | ${s.min_display} | ${s.max_display} | ${s.diff_display}`,
-          { size: 8.2, repeatHeader: tblHdr },
-        );
+      if ((doc.comparison_members ?? []).length > 0) {
+        for (const m of doc.comparison_members ?? []) {
+          drawTextLines(
+            `${m.item_code} | ${m.supplier_alias ?? "—"} | ${m.product_name ?? "—"} | ${m.sku_code ?? "—"} | ${m.color_label ?? "—"} | ${m.size_label ?? "—"}`,
+            { size: 8.0 },
+          );
+        }
+      }
+      if (doc.comparison_size_variance_note) {
+        drawTextLines(doc.comparison_size_variance_note, { size: 8.2 });
+      }
+      if (doc.comparison_spreads.length > 0) {
+        const tblHdr = isZh
+          ? "测量项 | 已测/总数 | 最小值 | 最大值 | 极差 (Max-Min)"
+          : "METRIC | RECORDED | MIN | MAX | DIFF (MAX-MIN)";
+        drawTextLines(tblHdr, { size: 8.5, bold: true, color: primaryColor });
+        for (const s of doc.comparison_spreads) {
+          const memberDetail =
+            s.values_by_member && Object.keys(s.values_by_member).length > 0
+              ? ` [${Object.entries(s.values_by_member)
+                  .map(([k, v]) => `${k}:${v ?? "—"}`)
+                  .join(", ")}]`
+              : "";
+          drawTextLines(
+            `${s.item_key} | ${s.sample_count_recorded}/${s.expected_member_count} | ${s.min_display} | ${s.max_display} | ${s.diff_display}${memberDetail}`,
+            { size: 8.2, repeatHeader: tblHdr },
+          );
+        }
+      }
+      if ((doc.comparison_side_by_side ?? []).length > 0) {
+        for (const ev of doc.comparison_side_by_side ?? []) {
+          drawTextLines(
+            `[${ev.severity}] ${ev.check_key ? `${ev.check_key} | ` : ""}${ev.diff_summary} (${ev.member_count})`,
+            { size: 8.0 },
+          );
+        }
       }
     } else if (sec.key === "tolerance_summary") {
       drawTextLines(

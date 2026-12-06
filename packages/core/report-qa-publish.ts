@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { pool, transaction, type DB } from "../db";
-import { audit, guard, lock, one, uuid, type Actor } from "./common";
+import { audit, guard, lock, one, Problem, uuid, type Actor } from "./common";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { qaReturnPhotoEditVersion } from "./photo-editor";
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
@@ -11,6 +11,7 @@ import {
 } from "./ordinary-storage";
 import {
   assertReportQaSod,
+  assertSampleComparisonPublishable,
   canonicalJson,
   enqueueReportRenderJob,
   freezeReportFacts,
@@ -1702,6 +1703,29 @@ export async function publishBusinessReportReleaseIsolated(
       };
     }
 
+    if (businessReport.report_kind === "sample_comparison") {
+      try {
+        assertSampleComparisonPublishable(currentFact.facts);
+      } catch (err) {
+        if (err instanceof Problem) {
+          return {
+            already_published: false as const,
+            precheck_error: {
+              code: err.code,
+              status: err.status,
+              message: err.message,
+              details: {},
+            },
+            businessReport,
+            currentFact,
+            releaseKind,
+            targetLocales,
+          };
+        }
+        throw err;
+      }
+    }
+
     const bundleVariants = liveVariants.filter((v) => targetLocales.includes(v.locale));
     const perLocaleBlockers: Record<string, string[]> = {};
     let hasDriftError: string | null = null;
@@ -2080,6 +2104,10 @@ export async function publishBusinessReportReleaseIsolated(
         }
       }
 
+      if (prep.businessReport.report_kind === "sample_comparison") {
+        assertSampleComparisonPublishable(prep.currentFact.facts);
+      }
+
       if (opts?.simulateFailureStage === "db_commit") {
         throw new Error("Simulated atomic DB commit failure");
       }
@@ -2145,7 +2173,13 @@ export async function publishBusinessReportReleaseIsolated(
                  AND EXISTS (
                    SELECT 1 FROM inspection_tasks t
                    WHERE t.order_line_id = $1
-                     AND t.assignment_id = l.id
+                     AND (
+                       t.assignment_id = l.id
+                       OR EXISTS (
+                         SELECT 1 FROM group_members gm
+                         WHERE gm.group_id = t.group_id AND gm.assignment_id = l.id
+                       )
+                     )
                      AND ($3::uuid IS NULL OR t.compiled_batch_id = $3)
                      AND t.state IN ('SUBMITTED', 'QA_APPROVED')
                  )

@@ -68,7 +68,7 @@ async function resolveCompareTaskWarehouseId(
     await db.query<{ warehouse_id: string | null }>(
       `SELECT COALESCE(sl.warehouse_id, sl_pkg.warehouse_id) AS warehouse_id
        FROM group_members gm
-       JOIN order_line_item_links a ON a.id = gm.assignment_id
+       JOIN order_line_item_links a ON a.id = gm.assignment_id AND a.unlinked_at IS NULL
        JOIN warehouse_items w ON w.id = a.item_id
        LEFT JOIN storage_locations sl ON sl.id = w.location_id
        LEFT JOIN packages pkg ON pkg.id = w.package_id
@@ -198,6 +198,8 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
   const t = await one<Record<string, any>>(
     db,
     `SELECT t.id, t.state, t.revision, t.order_line_id, t.assignee_id, t.group_id,
+            l.quantity AS line_quantity,
+            (SELECT count(*)::int FROM expected_items ei WHERE ei.order_line_id = l.id AND ei.in_scope) AS in_scope_expected_count,
             v.content, o.id AS order_id, o.public_no, o.org_id, o.state AS order_state,
             cat.slug AS category_slug, cat.labels AS category_labels,
             g.purpose AS group_purpose, g.reference_id
@@ -221,7 +223,7 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
               w.label_readback_required, w.label_readback_verified_at, w.actual_attributes,
               sl.code AS location_code, sl.warehouse_id
        FROM group_members gm
-       JOIN order_line_item_links a ON a.id = gm.assignment_id
+       JOIN order_line_item_links a ON a.id = gm.assignment_id AND a.unlinked_at IS NULL
        LEFT JOIN expected_items e ON e.id = a.expected_item_id
        LEFT JOIN warehouse_items w ON w.id = a.item_id
        LEFT JOIN storage_locations sl ON sl.id = w.location_id
@@ -232,6 +234,25 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
   ).rows;
 
   const lineCat = String(t.category_slug ?? "apparel");
+  const rawMemberItemIds = memberRows.map((m) => m.item_id).filter((x): x is string => Boolean(x));
+  const photosByItemId = new Map<string, Array<{ id: string; kind: string; object_key: string }>>();
+  if (rawMemberItemIds.length > 0) {
+    const assetRows = (
+      await db.query<{ id: string; item_id: string; kind: string; object_key: string }>(
+        `SELECT id, item_id, kind, object_key
+         FROM media_assets
+         WHERE item_id = ANY($1::uuid[]) AND status = 'ready'
+         ORDER BY id ASC`,
+        [rawMemberItemIds],
+      )
+    ).rows;
+    for (const a of assetRows) {
+      const list = photosByItemId.get(String(a.item_id)) ?? [];
+      list.push({ id: String(a.id), kind: String(a.kind), object_key: String(a.object_key) });
+      photosByItemId.set(String(a.item_id), list);
+    }
+  }
+
   const members = memberRows.map((m) => {
     const decl = (m.declared_fields && typeof m.declared_fields === "object" ? m.declared_fields : {}) as Record<string, unknown>;
     const attr = (m.actual_attributes && typeof m.actual_attributes === "object" ? m.actual_attributes : {}) as Record<string, unknown>;
@@ -243,18 +264,24 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
       m.condition_state !== "restricted" &&
       ["received", "stored"].includes(String(m.custody_state ?? "")) &&
       readbackVerified;
+    const itemIdStr = m.item_id ? String(m.item_id) : null;
     return {
       assignment_id: String(m.assignment_id),
       component_key: String(m.item_code ?? `member_${m.assignment_id}`),
-      item_id: m.item_id ? String(m.item_id) : null,
+      item_id: itemIdStr,
       item_code: m.item_code ? String(m.item_code) : null,
       position: m.position ?? null,
+      supplier_alias: String(attr.supplier_alias ?? attr.supplier ?? decl.supplier_alias ?? decl.supplier ?? "") || null,
+      product_name: String(attr.product_name ?? decl.name ?? decl.product_name ?? "") || null,
+      sku_code: String(attr.sku_code ?? decl.sku_code ?? decl.sku ?? "") || null,
+      color_label: String(attr.color_label ?? attr.color ?? decl.color_declared ?? decl.color ?? "") || null,
       size_label: String(attr.size_label ?? attr.size ?? decl.size_label ?? decl.size ?? "") || null,
       category_slug: memberCat,
       identity_state: m.identity_state ?? "missing",
       custody_state: m.custody_state ?? "missing",
       readback_verified: readbackVerified,
       location_code: m.location_code ?? null,
+      member_photos: itemIdStr ? (photosByItemId.get(itemIdStr) ?? []) : [],
       ready,
       is_reference: false,
     };
@@ -285,12 +312,17 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
       item_id: String(rs.item_id),
       item_code: String(rs.item_code),
       position: 0,
+      supplier_alias: null,
+      product_name: String(attr.product_name ?? "") || null,
+      sku_code: String(attr.sku_code ?? attr.sku ?? "") || null,
+      color_label: String(attr.color_label ?? attr.color ?? "") || null,
       size_label: String(attr.size_label ?? attr.size ?? "") || null,
       category_slug: String(attr.category_slug ?? lineCat).trim() || lineCat,
       identity_state: "identified",
       custody_state: "stored",
       readback_verified: true,
       location_code: rs.location_code ?? null,
+      member_photos: [],
       ready: rs.state === "active",
       is_reference: true,
     };
@@ -299,7 +331,14 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
   const allDisplayMembers = refMember ? [refMember, ...members] : members;
   const distinctCategories = new Set(allDisplayMembers.map((m) => m.category_slug));
   const crossCategoryDetected = distinctCategories.size > 1;
-  const minExpected = t.group_purpose === "compare" ? Math.max(2, members.length) : Math.max(1, members.length);
+  const distinctSizes = new Set(
+    allDisplayMembers.map((m) => m.size_label?.trim().toUpperCase()).filter((s): s is string => Boolean(s)),
+  );
+  const crossSizeDetected = distinctSizes.size > 1;
+  const minExpected =
+    t.group_purpose === "compare"
+      ? Math.max(2, Number(t.line_quantity ?? 2), Number(t.in_scope_expected_count ?? 2), members.length)
+      : Math.max(1, members.length);
   const readyMemberCount = members.filter((m) => m.ready).length;
   const isCompleteSet = members.length >= minExpected && readyMemberCount === members.length && (!t.reference_id || Boolean(refMember?.ready));
 
@@ -355,6 +394,7 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
         spread,
         baseline_value: baselineValue,
         deviations_from_baseline: deviationsFromBaseline,
+        natural_size_variance: crossSizeDetected,
       };
     });
 
@@ -396,10 +436,11 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
       category_slug: lineCat,
     },
     members: allDisplayMembers,
-    expected_member_count: members.length,
+    expected_member_count: minExpected,
     ready_member_count: readyMemberCount,
     is_complete_set: isCompleteSet,
     cross_category_detected: crossCategoryDetected,
+    cross_size_detected: crossSizeDetected,
     diff_matrix: diffMatrix,
     assessment,
     side_by_side_evidence: sideBySideEvidence,
@@ -472,6 +513,15 @@ export async function saveComparisonAssessment(
       "Comparable status requires confirming identical lighting, inspection surface, and calibrated tape conditions.",
       422,
     );
+    if (desk.cross_size_detected) {
+      guard(
+        input.size_variance_mode === "cross_size_natural_variance_noted" &&
+          input.comparability_status === "comparable_with_size_note",
+        "COMPARISON_SIZE_VARIANCE_UNNOTED",
+        "Samples of different sizes require explicit cross_size_natural_variance_noted and comparable_with_size_note assessment.",
+        422,
+      );
+    }
   } else {
     guard(
       Boolean(input.incomparability_reason?.trim()),
@@ -589,7 +639,7 @@ export async function recordSideBySideEvidence(
   const groupItemRows = (
     await db.query<{ item_id: string }>(
       `SELECT a.item_id FROM group_members gm
-       JOIN order_line_item_links a ON a.id = gm.assignment_id
+       JOIN order_line_item_links a ON a.id = gm.assignment_id AND a.unlinked_at IS NULL
        WHERE gm.group_id = $1 AND a.item_id IS NOT NULL`,
       [t.group_id],
     )

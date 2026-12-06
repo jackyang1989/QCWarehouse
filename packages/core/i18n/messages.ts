@@ -495,6 +495,10 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.PACK_MEASUREMENTS_REQUIRED", "Confirmed positive actual weight and outer carton dimensions are required.", "必须录入实测正数重量及完整外箱长宽高尺寸。"),
   entry("error.DISPATCH_PAYMENT_IN_PROGRESS_OR_PAID", "Cannot reopen or repack while payment for this quote is processing, settled, or disputed.", "当前运费账单正在支付处理、已完成实付或处于争议中，不可直接改箱或重包作废。"),
   entry("error.PRE_REPORT_EXIT_INVALID", "Items without a published report require an authorized pre-report exit reason.", "尚无有效正式质检报告的样品须具备合法的报告前退出理由方可执行受控退回或转寄。"),
+  entry("error.COMPARISON_ASSESSMENT_REQUIRED", "Save a comparability assessment before freezing or publishing Sample Comparison facts.", "冻结或发布横向比较报告前须先保存同条件可比性评估。"),
+  entry("error.COMPARISON_NOT_COMPARABLE", "This comparison group is blocked or lacks confirmed same-condition comparability.", "该比较组已被判定为不可比或未确认同条件可比，禁止通过。"),
+  entry("error.COMPARISON_SIZE_VARIANCE_UNNOTED", "Differing sample sizes require explicit natural-size-variance notation before comparison approval.", "跨尺码对比须显式标注自然尺差不判缺陷后方可通过。"),
+  entry("error.COMPARISON_EVIDENCE_REQUIRED", "Sample Comparison QA approval and publishing require at least one multi-member side-by-side photo evidence record.", "横向比较报告在独立 QA 与发布前至少须具备一条同框对比照片证据。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

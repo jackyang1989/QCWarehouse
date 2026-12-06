@@ -689,6 +689,58 @@ export async function resolveBusinessReportScope(db: DB, businessReportId: strin
   return { businessReport: br, warehouseId };
 }
 
+export function assertSampleComparisonPublishable(facts: Record<string, unknown>) {
+  const comp =
+    facts.comparison && typeof facts.comparison === "object"
+      ? (facts.comparison as Record<string, unknown>)
+      : null;
+  const assessments = Array.isArray(comp?.assessments)
+    ? (comp!.assessments as Array<Record<string, unknown>>)
+    : [];
+  guard(
+    assessments.length > 0,
+    "COMPARISON_ASSESSMENT_REQUIRED",
+    "Sample Comparison report cannot be QA-approved or published without a saved comparability assessment.",
+    409,
+  );
+  for (const a of assessments) {
+    guard(
+      Boolean(a.same_category_verified),
+      "CROSS_CATEGORY_COMPARISON_FORBIDDEN",
+      "Cross-category comparison or unverified category parity cannot be published.",
+      422,
+    );
+    guard(
+      (a.comparability_status === "comparable" || a.comparability_status === "comparable_with_size_note") &&
+        Boolean(a.same_lighting) &&
+        Boolean(a.same_table_surface) &&
+        Boolean(a.same_tape_calibration),
+      "COMPARISON_NOT_COMPARABLE",
+      "Sample Comparison report cannot be published while group is incomparable_blocked or missing same-condition parity.",
+      409,
+    );
+  }
+  const members = Array.isArray(comp?.members) ? (comp!.members as Array<Record<string, unknown>>) : [];
+  const expectedCount = Number(comp?.expected_member_count ?? assessments[0]?.member_count_expected ?? 2);
+  const readyCount = Number(assessments[0]?.member_count_ready ?? members.length);
+  guard(
+    members.length >= Math.max(2, expectedCount) || readyCount >= Math.max(2, expectedCount),
+    "COMPARISON_GROUP_INCOMPLETE",
+    "All Sample Comparison members must be complete and identified before QA approval or publishing.",
+    409,
+  );
+  const evidence = Array.isArray(comp?.side_by_side_evidence)
+    ? (comp!.side_by_side_evidence as Array<Record<string, unknown>>)
+    : [];
+  guard(
+    evidence.length >= 1 &&
+      evidence.every((ev) => Array.isArray(ev.member_item_ids) && new Set(ev.member_item_ids).size >= 2),
+    "COMPARISON_EVIDENCE_REQUIRED",
+    "Sample Comparison report requires at least one verified side-by-side multi-member photo evidence record before QA approval or publishing.",
+    409,
+  );
+}
+
 export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown) {
   await requireStaffPermission(db, actor, "report.facts_freeze");
   const input = freezeReportFactsSchema.parse(rawInput);
@@ -1111,23 +1163,146 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       assertAllowedWording(ev.diff_summary_zh, ev.diff_summary_en);
     }
 
-    // Group members & per-metric max_minus_min (T24: missing member value => null & "—")
+    // Group members, comparability gates & per-metric max_minus_min (T24: missing member value => null & "—")
+    guard(
+      assessments.length > 0,
+      "COMPARISON_ASSESSMENT_REQUIRED",
+      "A saved comparability assessment is required before freezing Sample Comparison report facts.",
+      409,
+    );
+    for (const a of assessments) {
+      guard(
+        a.same_category_verified,
+        "CROSS_CATEGORY_COMPARISON_FORBIDDEN",
+        "Cross-category comparison or unverified category parity is forbidden.",
+        422,
+      );
+      guard(
+        (a.comparability_status === "comparable" || a.comparability_status === "comparable_with_size_note") &&
+          a.same_lighting &&
+          a.same_table_surface &&
+          a.same_tape_calibration,
+        "COMPARISON_NOT_COMPARABLE",
+        a.incomparability_reason
+          ? `Comparison group is blocked/not comparable: ${a.incomparability_reason}`
+          : "Comparison group requires comparable status under identical lighting, surface, and calibrated tape.",
+        409,
+      );
+    }
+
     const groupIds = Array.from(
       new Set(tasks.map((t) => t.group_id).filter((g): g is string => Boolean(g))),
     );
-    const expectedMemberCount =
-      assessments[0]?.member_count_expected ??
-      (groupIds.length > 0
-        ? Number(
-            (
-              await one<{ c: number }>(
-                db,
-                `SELECT count(*)::int AS c FROM group_members WHERE group_id = ANY($1::uuid[])`,
-                [groupIds],
-              )
-            ).c,
+    const inScopeExpectedCount = Number(
+      (
+        await one<{ c: number }>(
+          db,
+          `SELECT count(*)::int AS c FROM expected_items WHERE order_line_id = $1 AND in_scope`,
+          [line.id],
+        )
+      ).c,
+    );
+    const expectedRequired = Math.max(2, Number(line.quantity ?? 2), inScopeExpectedCount);
+
+    const memberRows = groupIds.length
+      ? (
+          await db.query<{
+            assignment_id: string;
+            position: number | null;
+            declared_fields: Record<string, unknown> | null;
+            item_id: string | null;
+            item_code: string | null;
+            identity_state: string | null;
+            condition_state: string | null;
+            custody_state: string | null;
+            label_readback_required: boolean | null;
+            label_readback_verified_at: string | null;
+            actual_attributes: Record<string, unknown> | null;
+          }>(
+            `SELECT gm.assignment_id, e.position, e.declared_fields,
+                    w.id AS item_id, w.code AS item_code, w.identity_state, w.condition_state, w.custody_state,
+                    w.label_readback_required, w.label_readback_verified_at::text, w.actual_attributes
+             FROM group_members gm
+             JOIN order_line_item_links l ON l.id = gm.assignment_id AND l.unlinked_at IS NULL
+             LEFT JOIN expected_items e ON e.id = l.expected_item_id
+             LEFT JOIN warehouse_items w ON w.id = l.item_id
+             WHERE gm.group_id = ANY($1::uuid[])
+             ORDER BY e.position ASC NULLS LAST, w.code ASC NULLS LAST, gm.assignment_id ASC`,
+            [groupIds],
           )
-        : tasks.length);
+        ).rows
+      : [];
+
+    guard(
+      memberRows.length >= expectedRequired,
+      "COMPARISON_GROUP_INCOMPLETE",
+      `Sample Comparison requires all ${expectedRequired} group members linked and verified (found ${memberRows.length}).`,
+      409,
+    );
+
+    const comparisonMembers = memberRows.map((m, idx) => {
+      const decl = (m.declared_fields && typeof m.declared_fields === "object" ? m.declared_fields : {}) as Record<string, unknown>;
+      const attr = (m.actual_attributes && typeof m.actual_attributes === "object" ? m.actual_attributes : {}) as Record<string, unknown>;
+      const readbackOk = !m.label_readback_required || Boolean(m.label_readback_verified_at);
+      guard(
+        Boolean(m.item_id) &&
+          m.identity_state === "identified" &&
+          m.condition_state !== "restricted" &&
+          readbackOk,
+        "COMPARISON_GROUP_INCOMPLETE",
+        `Comparison member '${m.item_code ?? m.assignment_id}' is missing physical identification or label readback verification.`,
+        409,
+      );
+      const memberCat = String(attr.category_slug ?? decl.category_slug ?? line.category_slug).trim() || line.category_slug;
+      return {
+        assignment_id: String(m.assignment_id),
+        item_id: String(m.item_id),
+        item_code: String(m.item_code),
+        position: m.position ?? idx + 1,
+        supplier_alias: String(attr.supplier_alias ?? attr.supplier ?? decl.supplier_alias ?? decl.supplier ?? "") || null,
+        product_name: String(attr.product_name ?? decl.name ?? decl.product_name ?? "") || null,
+        sku_code: String(attr.sku_code ?? decl.sku_code ?? decl.sku ?? "") || null,
+        color_label: String(attr.color_label ?? attr.color ?? decl.color_declared ?? decl.color ?? "") || null,
+        size_label: String(attr.size_label ?? attr.size ?? decl.size_label ?? decl.size ?? "") || null,
+        category_slug: memberCat,
+        identity_state: String(m.identity_state),
+        custody_state: String(m.custody_state ?? "stored"),
+      };
+    });
+
+    const distinctMemberCats = new Set(comparisonMembers.map((m) => m.category_slug));
+    guard(
+      distinctMemberCats.size === 1 && distinctMemberCats.has(line.category_slug),
+      "CROSS_CATEGORY_COMPARISON_FORBIDDEN",
+      "Cross-category samples cannot be combined inside a Sample Comparison report.",
+      422,
+    );
+
+    const distinctSizes = new Set(
+      comparisonMembers.map((m) => m.size_label?.trim().toUpperCase()).filter((s): s is string => Boolean(s)),
+    );
+    const crossSizeDetected = distinctSizes.size > 1;
+    if (crossSizeDetected) {
+      guard(
+        assessments.every(
+          (a) =>
+            a.size_variance_mode === "cross_size_natural_variance_noted" &&
+            a.comparability_status === "comparable_with_size_note",
+        ),
+        "COMPARISON_SIZE_VARIANCE_UNNOTED",
+        "Samples of differing sizes require explicit cross_size_natural_variance_noted assessment before freezing facts.",
+        422,
+      );
+    }
+
+    const expectedMemberCount = Math.max(expectedRequired, comparisonMembers.length, assessments[0]?.member_count_expected ?? 2);
+
+    const taskItemCodeMap = new Map<string, string>();
+    for (const tk of tasks) {
+      if (tk.item_code) taskItemCodeMap.set(tk.id, tk.item_code);
+    }
+    const memberByItemId = new Map(comparisonMembers.map((m) => [m.item_id, m.item_code]));
+    const memberByItemCode = new Map(comparisonMembers.map((m) => [m.item_code, m.item_code]));
 
     const numericCheckKeys = new Set<string>();
     const rawTplChecks =
@@ -1150,7 +1325,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
 
     const metricBuckets = new Map<
       string,
-      { unit: string | null; values: number[]; missingCount: number }
+      { unit: string | null; values: number[]; missingCount: number; byMember: Record<string, number | null> }
     >();
     for (const r of inspectionResults) {
       if (!numericCheckKeys.has(r.item_key)) continue;
@@ -1158,15 +1333,27 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
         unit: r.unit,
         values: [],
         missingCount: 0,
+        byMember: {},
       };
       if (!bucket.unit && r.unit) bucket.unit = r.unit;
+      const memberCode =
+        memberByItemCode.get(r.component) ??
+        memberByItemId.get(r.component) ??
+        taskItemCodeMap.get(r.task_id) ??
+        null;
       const num = r.status === "RECORDED" ? parseNumericTypedValue(r.typed_value) : null;
       if (num === null) {
         bucket.missingCount += 1;
+        if (memberCode && !(memberCode in bucket.byMember)) {
+          bucket.byMember[memberCode] = null;
+        }
       } else {
         const normalizedNum =
           bucket.unit && r.unit ? convertMeasurementUnit(num, r.unit, bucket.unit) : num;
         bucket.values.push(normalizedNum);
+        if (memberCode) {
+          bucket.byMember[memberCode] = normalizedNum;
+        }
       }
       metricBuckets.set(r.item_key, bucket);
     }
@@ -1174,6 +1361,10 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     const metricSpreads = [...metricBuckets.entries()]
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([itemKey, bucket]) => {
+        const valuesByMember: Record<string, number | null> = {};
+        for (const m of comparisonMembers) {
+          valuesByMember[m.item_code] = m.item_code in bucket.byMember ? bucket.byMember[m.item_code] : null;
+        }
         const missing =
           bucket.missingCount > 0 || bucket.values.length < Math.max(2, expectedMemberCount);
         if (missing || bucket.values.length === 0) {
@@ -1182,6 +1373,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
             unit: bucket.unit,
             sample_count_recorded: bucket.values.length,
             expected_member_count: expectedMemberCount,
+            values_by_member: valuesByMember,
             min: null,
             max: null,
             max_minus_min: null,
@@ -1196,6 +1388,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
           unit: bucket.unit,
           sample_count_recorded: bucket.values.length,
           expected_member_count: expectedMemberCount,
+          values_by_member: valuesByMember,
           min,
           max,
           max_minus_min: diff,
@@ -1205,6 +1398,15 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
 
     comparisonSection = {
       group_ids: groupIds.sort(),
+      expected_member_count: expectedMemberCount,
+      members: comparisonMembers,
+      cross_size_detected: crossSizeDetected,
+      natural_size_variance_disclaimer_en: crossSizeDetected
+        ? "Note: Samples belong to different labeled sizes; dimensional differences reflect natural size grading and are not classified as workmanship defects."
+        : null,
+      natural_size_variance_disclaimer_zh: crossSizeDetected
+        ? "提示：本组对比样品包含不同尺码，实测尺寸差异属于自然尺差，不直接判定为质量缺陷。"
+        : null,
       assessments,
       side_by_side_evidence: sideBySide,
       metric_spreads: metricSpreads,
@@ -2466,6 +2668,10 @@ export async function reviewReportVariantQa(
   );
   await assertReportQaSod(db, actor, variant, factVersion, businessReport);
 
+  if (input.decision === "approve" && businessReport.report_kind === "sample_comparison") {
+    assertSampleComparisonPublishable(factVersion.facts as Record<string, unknown>);
+  }
+
   const latestArtifact = (
     await db.query<{
       id: string;
@@ -2709,6 +2915,10 @@ export async function publishReportVariant(
     );
   }
   await assertReportQaSod(db, actor, variant, factVersion, businessReport);
+
+  if (businessReport.report_kind === "sample_comparison") {
+    assertSampleComparisonPublishable(factVersion.facts as Record<string, unknown>);
+  }
 
   const updated = await one(
     db,

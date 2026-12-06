@@ -100,6 +100,9 @@ export function WarehouseCompareDesk({ taskId, actor }: { taskId?: string; actor
                 <Tag tone={desk.data.cross_category_detected ? "red" : "green"}>
                   {desk.data.cross_category_detected ? "跨品类禁止对比" : "同品类校验通过"}
                 </Tag>
+                {desk.data.cross_size_detected && (
+                  <Tag tone="blue">跨尺码对比 · 需显式标注自然尺差不判缺陷</Tag>
+                )}
                 <Tag tone={desk.data.is_complete_set ? "green" : "yellow"}>
                   {desk.data.is_complete_set ? "全员已核身回读齐套" : "成员未齐/待回读"}
                 </Tag>
@@ -107,12 +110,15 @@ export function WarehouseCompareDesk({ taskId, actor }: { taskId?: string; actor
             }
           >
             <Table
-              headers={["成员角色", "实物编码", "尺码", "品类", "核身/保管状态", "扫码回读", "当前库位"]}
+              headers={["成员角色", "实物编码", "供应商", "品名 / SKU", "颜色 / 尺码", "品类", "照片数", "核身/保管状态", "扫码回读", "当前库位"]}
               rows={(desk.data.members ?? []).map((m: Row) => [
                 m.is_reference ? <Tag key="r" tone="blue">确认样基准</Tag> : <Tag key="r" tone="gray">待比样本</Tag>,
                 <strong key="c" className="code">{m.item_code ?? m.component_key}</strong>,
-                m.size_label ?? "—",
+                m.supplier_alias ?? "—",
+                `${m.product_name ?? "—"} / ${m.sku_code ?? "—"}`,
+                `${m.color_label ?? "—"} / ${m.size_label ?? "—"}`,
                 <span key="cat" className="code">{m.category_slug}</span>,
+                String(Array.isArray(m.member_photos) ? m.member_photos.length : 0),
                 `${m.identity_state} / ${m.custody_state}`,
                 <Tag key="rb" tone={m.readback_verified ? "green" : "red"}>{m.readback_verified ? "已核验" : "未回读"}</Tag>,
                 <span key="l" className="code">{m.location_code ?? "—"}</span>,

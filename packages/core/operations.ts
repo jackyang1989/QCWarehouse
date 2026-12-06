@@ -1128,7 +1128,7 @@ export async function convertOrderToTwo(
   input:{revision?:number;expected_item_id?:string;drop_label?:string;reason?:string}
 ) {
   const org=actor.kind==="customer"?organization(actor):null;
-  if(org===null) role(actor,"support","super_admin");
+  if(org===null) role(actor,"support","warehouse_admin","super_admin");
   const initial=await one<{org_id:string}>(db,"select org_id from orders where id=$1 and ($2::uuid is null or org_id=$2)",[orderId,org]);
   await lock(db,"org:"+initial.org_id);
   const order=await one(db,"select * from orders where id=$1 for update",[orderId]);
@@ -1139,13 +1139,14 @@ export async function convertOrderToTwo(
     position:number;
     declared_fields:Record<string,unknown>;
     order_line_id:string;
+    attributes:Record<string,unknown>;
     category_id:string;
     offer_id:string;
     template_version_id:string;
     service_type_id:string;
     linked_item_id:string|null;
   }>(
-    `select e.id,e.position,e.declared_fields,l.id as order_line_id,l.category_id,l.offer_id,l.template_version_id,
+    `select e.id,e.position,e.declared_fields,l.id as order_line_id,l.attributes,l.category_id,l.offer_id,l.template_version_id,
             so.service_type_id,a.item_id as linked_item_id
      from order_lines l
      join service_offers so on so.id=l.offer_id
@@ -1166,15 +1167,30 @@ export async function convertOrderToTwo(
   guard(dropped,"CONVERT_TO_TWO_UNAVAILABLE","Select the unreceived sample position to drop.",422);
   guard(!dropped.linked_item_id,"CONVERT_TO_TWO_UNAVAILABLE","Only a sample position that has not yet arrived can be dropped in a 3-to-2 conversion.");
   const lineId=dropped.order_line_id;
+  const serviceGroupId=typeof dropped.attributes?.service_group_id==="string"?dropped.attributes.service_group_id:null;
   const alreadyConverted=(await db.query(
     "select 1 from scope_revisions where order_id=$1 and accepted_at is not null and proposed_snapshot->>'conversion'='three_to_two' and proposed_snapshot->>'order_line_id'=$2",
     [orderId,lineId]
   )).rowCount;
   guard(!alreadyConverted,"CONVERT_TO_TWO_UNAVAILABLE","This comparison line has already been converted from 3 to 2 items.");
   const snapshotLines=(order.submission_snapshot?.lines??[]) as {order_line_id:string;quantity:number;amount_cents:number}[];
-  const origLine=snapshotLines.find(l=>l.order_line_id===lineId);
-  guard(origLine,"CONVERT_TO_TWO_UNAVAILABLE","Original line price snapshot is missing.");
-  const twoOffer=(await db.query<{offer_id:string;rules:{package_cents?:number;unit_cents?:number}}>(
+  const allocPlan=Array.isArray(order.commercial_snapshot?.allocation_plan)
+    ?(order.commercial_snapshot.allocation_plan as Array<{allocation_kind?:string;service_group_id?:string|null;allocated_cents?:number}>)
+    :[];
+  const snapGroups=Array.isArray(order.commercial_snapshot?.groups)
+    ?(order.commercial_snapshot.groups as Array<{group_id?:string;subtotal_cents?:number}>)
+    :[];
+  const groupAllocAmount=serviceGroupId
+    ?(allocPlan.find(a=>a.allocation_kind==="service_group"&&a.service_group_id===serviceGroupId)?.allocated_cents
+      ?? snapGroups.find(g=>g.group_id===serviceGroupId)?.subtotal_cents)
+    :undefined;
+  const origAmountCents=
+    (typeof groupAllocAmount==="number" ? groupAllocAmount : undefined) ??
+    snapshotLines.find(l=>l.order_line_id===lineId)?.amount_cents ??
+    Number(order.price_cents);
+  guard(Number.isFinite(origAmountCents) && origAmountCents>=0,"CONVERT_TO_TWO_UNAVAILABLE","Original line price snapshot is missing.");
+
+  const twoOffer=serviceGroupId ? undefined : (await db.query<{offer_id:string;rules:{package_cents?:number;unit_cents?:number}}>(
     `select so.id as offer_id,sp.rules
      from service_offers so
      join offer_templates ot on ot.offer_id=so.id and ot.category_id=$1 and ot.service_type_id=$2 and ot.template_version_id=$3
@@ -1187,12 +1203,44 @@ export async function convertOrderToTwo(
      order by (sp.rules->>'minimum')::int desc limit 1`,
     [dropped.category_id,dropped.service_type_id,dropped.template_version_id,order.paid_at??order.created_at]
   )).rows[0];
-  const twoCents=twoOffer
-    ?(twoOffer.rules.package_cents??(twoOffer.rules.unit_cents!*2))
-    :Math.floor((origLine.amount_cents*2)/3);
-  const adjustmentCents=Math.min(0,twoCents-origLine.amount_cents);
+
+  const bookVersionId=
+    order.commercial_snapshot?.book_version_id ??
+    order.commercial_snapshot?.pricing_book_version_id ??
+    null;
+  let twoCents:number;
+  if(twoOffer) {
+    twoCents=twoOffer.rules.package_cents??(twoOffer.rules.unit_cents!*2);
+  } else if(serviceGroupId && bookVersionId) {
+    const pb=(await db.query<{effective_snapshot:{service_rules?:{compare_2_items_cents?:number;compare_3_items_cents?:number}}}>(
+      `select effective_snapshot from pricing_book_versions where id=$1`,
+      [bookVersionId]
+    )).rows[0];
+    const sr=pb?.effective_snapshot?.service_rules;
+    if(sr && typeof sr.compare_3_items_cents==="number" && typeof sr.compare_2_items_cents==="number") {
+      const compareFeeDelta=Math.max(0,sr.compare_3_items_cents-sr.compare_2_items_cents);
+      const nonCompareShare=Math.max(0,origAmountCents-sr.compare_3_items_cents);
+      const perSampleShare=Math.floor(nonCompareShare/3);
+      twoCents=Math.max(0,origAmountCents-compareFeeDelta-perSampleShare);
+    } else {
+      twoCents=Math.floor((origAmountCents*2)/3);
+    }
+  } else {
+    twoCents=Math.floor((origAmountCents*2)/3);
+  }
+  const adjustmentCents=Math.min(0,twoCents-origAmountCents);
   await db.query("update expected_items set in_scope=false where id=$1",[dropped.id]);
   await db.query("update order_lines set quantity=2,offer_id=coalesce($2,offer_id) where id=$1",[lineId,twoOffer?.offer_id??null]);
+  if(serviceGroupId) {
+    await db.query(
+      "update commerce_service_groups set purchased_base_inspection_qty=2,expected_inbound_qty=least(expected_inbound_qty,2),updated_at=now() where id=$1 and converted_order_id=$2 and service_type='compare' and purchased_base_inspection_qty=3",
+      [serviceGroupId,orderId]
+    );
+    await db.query(
+      "update commerce_group_module_coverages set coverage_qty=least(coverage_qty,2),updated_at=now() where service_group_id=$1 and coverage_qty>2",
+      [serviceGroupId]
+    );
+  }
   const allInScope=(await db.query<{id:string}>(
     "select e.id from expected_items e join order_lines l on l.id=e.order_line_id where l.order_id=$1 and e.in_scope",
     [orderId]
