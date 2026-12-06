@@ -1,0 +1,1590 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import type { DB } from "../db";
+import { requireStaffMfa } from "./auth";
+import { audit, guard, one, organization, uuid, type Actor } from "./common";
+import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
+import { requireStaffPermission } from "./rbac-admin";
+import { canonicalJson } from "./report-facts";
+
+export const STORAGE_BILLING_MODES = [
+  "per_item",
+  "per_carton",
+  "per_volume_cbm",
+  "special_manual_quote",
+] as const;
+export type StorageBillingMode = (typeof STORAGE_BILLING_MODES)[number];
+
+export const STORAGE_TIER_CODES = [
+  "light_item",
+  "standard_apparel",
+  "heavy_apparel",
+  "carton_small",
+  "carton_medium",
+  "carton_large",
+  "bulk_cbm",
+  "special_manual_quote",
+] as const;
+export type StorageTierCode = (typeof STORAGE_TIER_CODES)[number];
+
+const TIER_TO_MODE: Record<StorageTierCode, StorageBillingMode> = {
+  light_item: "per_item",
+  standard_apparel: "per_item",
+  heavy_apparel: "per_item",
+  carton_small: "per_carton",
+  carton_medium: "per_carton",
+  carton_large: "per_carton",
+  bulk_cbm: "per_volume_cbm",
+  special_manual_quote: "special_manual_quote",
+};
+
+export const rateScheduleSchema = z.object({
+  currency: z.enum(["USD", "CNY"]).default("USD"),
+  light_item_cents: z.number().int().min(1).max(100_000).default(15),
+  standard_apparel_cents: z.number().int().min(1).max(100_000).default(25),
+  heavy_apparel_cents: z.number().int().min(1).max(100_000).default(40),
+  carton_small_cents: z.number().int().min(1).max(100_000).default(50),
+  carton_medium_cents: z.number().int().min(1).max(100_000).default(100),
+  carton_large_cents: z.number().int().min(1).max(100_000).default(200),
+  bulk_cbm_cents: z.number().int().min(1).max(500_000).default(600),
+  billing_cycle_hours: z.number().int().min(1).max(24).default(24),
+  rounding_mode: z.enum(["started_24h_cycle"]).default("started_24h_cycle"),
+});
+
+export const reminderScheduleSchema = z.object({
+  before_expiry_days: z.array(z.number().int().min(1).max(60)).min(1).max(10).default([5, 3, 1]),
+  overdue_days: z.array(z.number().int().min(1).max(180)).min(1).max(10).default([7, 15, 30, 60]),
+});
+
+export const saveStoragePolicyDraftSchema = z.object({
+  policy_code: z.string().trim().min(3).max(40).regex(/^[A-Z0-9_-]+$/).default("ORDINARY-DEFAULT"),
+  timezone: z.string().trim().min(3).max(64).default("Asia/Shanghai"),
+  ordinary_free_days: z.number().int().min(1).max(365).default(15),
+  bulk_free_days: z.number().int().min(1).max(365).default(15),
+  waiting_default_days: z.number().int().min(1).max(365).default(15),
+  statement_cycle_days: z.number().int().min(1).max(365).default(30),
+  rate_schedule: rateScheduleSchema.optional(),
+  reminder_schedule: reminderScheduleSchema.optional(),
+  notes: z.string().trim().max(1000).optional(),
+});
+
+export const startWaitingClockSchema = z.object({
+  order_id: z.string().uuid().optional(),
+  order_line_id: z.string().uuid().optional(),
+  free_days_override: z.number().int().min(1).max(365).optional(),
+  tier_code: z.enum(STORAGE_TIER_CODES).default("standard_apparel"),
+  volume_cbm: z.number().positive().max(1000).optional(),
+  reason: z.string().trim().min(2).max(400),
+  started_at: z.string().datetime().optional(),
+});
+
+export const transitionClockSchema = z.object({
+  action: z.enum([
+    "pause_platform_outbound",
+    "pause_platform_delay",
+    "pause_manual_quote",
+    "resume_from_platform_pause",
+    "customer_cancel_or_awaiting_payment",
+    "stop_dispatched",
+    "stop_cancelled",
+  ]),
+  effective_at: z.string().datetime().optional(),
+  reason: z.string().trim().min(2).max(400),
+});
+
+export const changeBillingSegmentSchema = z.object({
+  tier_code: z.enum(STORAGE_TIER_CODES),
+  quantity_units: z.number().positive().max(10_000).default(1),
+  volume_cbm: z.number().positive().max(1000).optional(),
+  effective_from: z.string().datetime().optional(),
+  reason: z.string().trim().min(2).max(300),
+});
+
+export const waiveStorageFeeSchema = z.object({
+  entry_kind: z.enum(["waiver", "reversal"]).default("waiver"),
+  amount_cents: z.number().int().min(1).max(10_000_000),
+  reason: z.string().trim().min(3).max(500),
+});
+
+export type RateSchedule = z.infer<typeof rateScheduleSchema>;
+export type ReminderSchedule = z.infer<typeof reminderScheduleSchema>;
+
+const DEFAULT_RATE_SCHEDULE: RateSchedule = rateScheduleSchema.parse({});
+const DEFAULT_REMINDER_SCHEDULE: ReminderSchedule = reminderScheduleSchema.parse({});
+
+export function simulateStorageRateThresholds(rates: RateSchedule) {
+  const examples = [
+    { scenario: "single_standard_10d", mode: "per_item", qty: 1, days: 10, total_cents: rates.standard_apparel_cents * 10 },
+    { scenario: "carton_small_0_04cbm_vs_bulk", carton_daily_cents: rates.carton_small_cents, cbm_daily_cents: Math.round(rates.bulk_cbm_cents * 0.04) },
+    { scenario: "carton_medium_0_12cbm_vs_bulk", carton_daily_cents: rates.carton_medium_cents, cbm_daily_cents: Math.round(rates.bulk_cbm_cents * 0.12) },
+    { scenario: "carton_large_0_28cbm_vs_bulk", carton_daily_cents: rates.carton_large_cents, cbm_daily_cents: Math.round(rates.bulk_cbm_cents * 0.28) },
+    { scenario: "bulk_1_5cbm_daily", cbm: 1.5, total_daily_cents: Math.round(rates.bulk_cbm_cents * 1.5) },
+  ];
+  const warnings: string[] = [];
+  if (rates.carton_small_cents > rates.carton_medium_cents || rates.carton_medium_cents > rates.carton_large_cents) {
+    warnings.push("CARTON_TIER_ORDER_INVERSION");
+  }
+  return { examples, warnings };
+}
+
+function sha256Hex(raw: string): string {
+  return createHash("sha256").update(raw).digest("hex");
+}
+
+function unitRateFromSnapshot(snapshot: Record<string, unknown>, tier: StorageTierCode): {
+  unit_rate_cents: number;
+  currency: "USD" | "CNY";
+} {
+  const ratesRaw =
+    snapshot.rate_schedule && typeof snapshot.rate_schedule === "object"
+      ? (snapshot.rate_schedule as Record<string, unknown>)
+      : DEFAULT_RATE_SCHEDULE;
+  const currency = ratesRaw.currency === "CNY" ? "CNY" : "USD";
+  if (tier === "special_manual_quote") return { unit_rate_cents: 0, currency };
+  const map: Record<Exclude<StorageTierCode, "special_manual_quote">, number> = {
+    light_item: Number(ratesRaw.light_item_cents ?? DEFAULT_RATE_SCHEDULE.light_item_cents),
+    standard_apparel: Number(ratesRaw.standard_apparel_cents ?? DEFAULT_RATE_SCHEDULE.standard_apparel_cents),
+    heavy_apparel: Number(ratesRaw.heavy_apparel_cents ?? DEFAULT_RATE_SCHEDULE.heavy_apparel_cents),
+    carton_small: Number(ratesRaw.carton_small_cents ?? DEFAULT_RATE_SCHEDULE.carton_small_cents),
+    carton_medium: Number(ratesRaw.carton_medium_cents ?? DEFAULT_RATE_SCHEDULE.carton_medium_cents),
+    carton_large: Number(ratesRaw.carton_large_cents ?? DEFAULT_RATE_SCHEDULE.carton_large_cents),
+    bulk_cbm: Number(ratesRaw.bulk_cbm_cents ?? DEFAULT_RATE_SCHEDULE.bulk_cbm_cents),
+  };
+  return { unit_rate_cents: Math.max(0, Math.round(map[tier])), currency };
+}
+
+function defaultPolicySnapshot() {
+  return {
+    policy_version_id: null as string | null,
+    semantic_version: "ORDINARY-DEFAULT@draft-default",
+    timezone: "Asia/Shanghai",
+    ordinary_free_days: 15,
+    bulk_free_days: 15,
+    waiting_default_days: 15,
+    statement_cycle_days: 30,
+    rate_schedule: DEFAULT_RATE_SCHEDULE,
+    reminder_schedule: DEFAULT_REMINDER_SCHEDULE,
+  };
+}
+
+export async function resolveActivePublishedPolicySnapshot(db: Pick<DB, "query">, policyCode = "ORDINARY-DEFAULT") {
+  const pub = (
+    await db.query<{
+      id: string;
+      semantic_version: string;
+      timezone: string;
+      ordinary_free_days: number;
+      bulk_free_days: number;
+      waiting_default_days: number;
+      statement_cycle_days: number;
+      rate_schedule: RateSchedule;
+      reminder_schedule: ReminderSchedule;
+    }>(
+      `SELECT id, semantic_version, timezone, ordinary_free_days, bulk_free_days,
+              waiting_default_days, statement_cycle_days, rate_schedule, reminder_schedule
+       FROM storage_policy_versions
+       WHERE policy_code = $1 AND status = 'published'
+       LIMIT 1`,
+      [policyCode],
+    )
+  ).rows[0];
+  if (!pub) return defaultPolicySnapshot();
+  return {
+    policy_version_id: pub.id,
+    semantic_version: pub.semantic_version,
+    timezone: pub.timezone,
+    ordinary_free_days: pub.ordinary_free_days,
+    bulk_free_days: pub.bulk_free_days,
+    waiting_default_days: pub.waiting_default_days,
+    statement_cycle_days: pub.statement_cycle_days,
+    rate_schedule: pub.rate_schedule,
+    reminder_schedule: pub.reminder_schedule,
+  };
+}
+
+export async function buildLockedOrderStoragePolicySnapshot(
+  db: Pick<DB, "query">,
+  legacyBookStorage?: Record<string, unknown> | null,
+) {
+  const active = await resolveActivePublishedPolicySnapshot(db, "ORDINARY-DEFAULT");
+  const legacyDaysRaw = Number(legacyBookStorage?.free_days);
+  const freeDays =
+    active.policy_version_id || !Number.isInteger(legacyDaysRaw) || legacyDaysRaw < 0 || legacyDaysRaw > 365
+      ? active.ordinary_free_days
+      : legacyDaysRaw;
+  return {
+    policy_version_id: active.policy_version_id,
+    policy_version: active.semantic_version,
+    free_days: freeDays,
+    bulk_free_days: active.bulk_free_days,
+    waiting_default_days: active.waiting_default_days,
+    statement_cycle_days: active.statement_cycle_days,
+    timezone: active.timezone,
+    rate_schedule: active.rate_schedule,
+    reminder_schedule: active.reminder_schedule,
+    ...(typeof legacyBookStorage?.overdue_daily_cents === "number"
+      ? { overdue_daily_cents: legacyBookStorage.overdue_daily_cents }
+      : {}),
+    ...(typeof legacyBookStorage?.label_zh === "string" ? { label_zh: legacyBookStorage.label_zh } : {}),
+    ...(typeof legacyBookStorage?.label_en === "string" ? { label_en: legacyBookStorage.label_en } : {}),
+  };
+}
+
+async function resolveWarehouseIdForItem(db: Pick<DB, "query">, itemId: string): Promise<string | null> {
+  const row = (
+    await db.query<{ warehouse_id: string | null }>(
+      `SELECT COALESCE(sl.warehouse_id, p.warehouse_id)::text AS warehouse_id
+       FROM warehouse_items w
+       LEFT JOIN storage_locations sl ON sl.id = w.location_id
+       LEFT JOIN packages p ON p.id = w.package_id
+       WHERE w.id = $1`,
+      [itemId],
+    )
+  ).rows[0];
+  return row?.warehouse_id ?? null;
+}
+
+// ---------- 1. Storage Policy Configuration, SoD Publish & Rollback (PAGE-M26 / PAGE-W12) ----------
+
+export async function getPublicStoragePolicySummary(db: Pick<DB, "query">) {
+  const active = await resolveActivePublishedPolicySnapshot(db, "ORDINARY-DEFAULT");
+  return {
+    is_published_policy: Boolean(active.policy_version_id),
+    semantic_version: active.semantic_version,
+    timezone: active.timezone,
+    ordinary_free_days: active.ordinary_free_days,
+    bulk_free_days: active.bulk_free_days,
+    waiting_default_days: active.waiting_default_days,
+    statement_cycle_days: active.statement_cycle_days,
+    rate_schedule: active.rate_schedule,
+    reminder_schedule: active.reminder_schedule,
+    golden_sample_policy_summary: {
+      included_with_ordinary_free_days: false,
+      note_en: "Golden Sample long-term storage uses an independent paid contract after sealing/approval; regular orders start their free days only after the official QA-approved report is published.",
+      note_zh: "确认样长期保存采用独立批准封存与付费合同体系，不包含在普通 15 天免费期内；普通与大货实物仅自正式 QA 报告可访问时起算免费保管期。",
+    },
+  };
+}
+
+export async function listStoragePolicies(db: DB, actor: Actor) {
+  await requireStaffPermission(db, actor, "storage.policy_manage");
+  const versions = (
+    await db.query(
+      `SELECT id, policy_code, version_no, semantic_version, status, timezone,
+              ordinary_free_days, bulk_free_days, waiting_default_days, statement_cycle_days,
+              rate_schedule, reminder_schedule, config_hash, simulation_summary,
+              created_by, submitted_by, submitted_at, published_by, published_at, superseded_at, notes, created_at
+       FROM storage_policy_versions
+       ORDER BY policy_code ASC, version_no DESC`,
+    )
+  ).rows;
+  return { versions };
+}
+
+export async function seedDefaultStoragePolicyDraft(db: DB, actor: Actor) {
+  await requireStaffPermission(db, actor, "storage.policy_manage");
+  const existing = (
+    await db.query(`SELECT id, semantic_version, status FROM storage_policy_versions WHERE policy_code = 'ORDINARY-DEFAULT' LIMIT 1`)
+  ).rows[0];
+  if (existing) {
+    return { created: false, policy: existing };
+  }
+  const sim = simulateStorageRateThresholds(DEFAULT_RATE_SCHEDULE);
+  const configHash = sha256Hex(
+    canonicalJson({
+      timezone: "Asia/Shanghai",
+      ordinary_free_days: 15,
+      bulk_free_days: 15,
+      waiting_default_days: 15,
+      statement_cycle_days: 30,
+      rate_schedule: DEFAULT_RATE_SCHEDULE,
+      reminder_schedule: DEFAULT_REMINDER_SCHEDULE,
+    }),
+  );
+  const row = await one(
+    db,
+    `INSERT INTO storage_policy_versions (
+       policy_code, version_no, semantic_version, status, timezone,
+       ordinary_free_days, bulk_free_days, waiting_default_days, statement_cycle_days,
+       rate_schedule, reminder_schedule, config_hash, simulation_summary, created_by, notes
+     ) VALUES (
+       'ORDINARY-DEFAULT', 1, 'ORDINARY-DEFAULT@v1', 'draft', 'Asia/Shanghai',
+       15, 15, 15, 30,
+       $1::jsonb, $2::jsonb, $3, $4::jsonb, $5, 'Default 15-day ordinary/bulk storage policy draft'
+     )
+     RETURNING *`,
+    [
+      canonicalJson(DEFAULT_RATE_SCHEDULE),
+      canonicalJson(DEFAULT_REMINDER_SCHEDULE),
+      configHash,
+      canonicalJson(sim),
+      actor.id,
+    ],
+  );
+  await audit(db, actor, "seed_storage_policy_draft", "storage_policy_version", String(row.id), {
+    semantic_version: row.semantic_version,
+  });
+  return { created: true, policy: row };
+}
+
+export async function saveStoragePolicyDraft(db: DB, actor: Actor, rawInput: unknown) {
+  await requireStaffPermission(db, actor, "storage.policy_manage");
+  const input = saveStoragePolicyDraftSchema.parse(rawInput ?? {});
+  const rates = rateScheduleSchema.parse(input.rate_schedule ?? DEFAULT_RATE_SCHEDULE);
+  const reminders = reminderScheduleSchema.parse(input.reminder_schedule ?? DEFAULT_REMINDER_SCHEDULE);
+  const sim = simulateStorageRateThresholds(rates);
+  guard(
+    sim.warnings.length === 0,
+    "STORAGE_POLICY_RATE_INVERSION",
+    `Rate schedule has carton tier inversion warnings: ${sim.warnings.join(", ")}`,
+    422,
+  );
+
+  const nextNo =
+    (
+      await db.query<{ next_no: number }>(
+        `SELECT COALESCE(MAX(version_no), 0) + 1 AS next_no FROM storage_policy_versions WHERE policy_code = $1`,
+        [input.policy_code],
+      )
+    ).rows[0]?.next_no ?? 1;
+  const semanticVersion = `${input.policy_code}@v${nextNo}`;
+  const configHash = sha256Hex(
+    canonicalJson({
+      timezone: input.timezone,
+      ordinary_free_days: input.ordinary_free_days,
+      bulk_free_days: input.bulk_free_days,
+      waiting_default_days: input.waiting_default_days,
+      statement_cycle_days: input.statement_cycle_days,
+      rate_schedule: rates,
+      reminder_schedule: reminders,
+    }),
+  );
+
+  const row = await one(
+    db,
+    `INSERT INTO storage_policy_versions (
+       policy_code, version_no, semantic_version, status, timezone,
+       ordinary_free_days, bulk_free_days, waiting_default_days, statement_cycle_days,
+       rate_schedule, reminder_schedule, config_hash, simulation_summary, created_by, notes
+     ) VALUES ($1,$2,$3,'draft',$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12::jsonb,$13,$14)
+     RETURNING *`,
+    [
+      input.policy_code,
+      nextNo,
+      semanticVersion,
+      input.timezone,
+      input.ordinary_free_days,
+      input.bulk_free_days,
+      input.waiting_default_days,
+      input.statement_cycle_days,
+      canonicalJson(rates),
+      canonicalJson(reminders),
+      configHash,
+      canonicalJson(sim),
+      actor.id,
+      input.notes ?? null,
+    ],
+  );
+  await audit(db, actor, "create_storage_policy_draft", "storage_policy_version", String(row.id), {
+    semantic_version: semanticVersion,
+  });
+  return row;
+}
+
+export async function submitStoragePolicyVersion(db: DB, actor: Actor, policyVersionId: string) {
+  await requireStaffPermission(db, actor, "storage.policy_manage");
+  const row = await one<{ id: string; status: string }>(
+    db,
+    `SELECT id, status FROM storage_policy_versions WHERE id = $1 FOR UPDATE`,
+    [policyVersionId],
+  );
+  guard(row.status === "draft", "STORAGE_POLICY_INVALID_STATE", "Only draft storage policies can be submitted.", 409);
+  const updated = await one(
+    db,
+    `UPDATE storage_policy_versions
+     SET status = 'submitted', submitted_by = $2, submitted_at = now(), updated_at = now()
+     WHERE id = $1 RETURNING *`,
+    [row.id, actor.id],
+  );
+  await audit(db, actor, "submit_storage_policy", "storage_policy_version", row.id, {});
+  return updated;
+}
+
+export async function publishStoragePolicyVersion(
+  db: DB,
+  actor: Actor,
+  policyVersionId: string,
+  sessionHash: string,
+) {
+  await requireStaffPermission(db, actor, "storage.policy_publish");
+  await requireStaffMfa(db, actor, sessionHash, 15);
+  const target = await one<{
+    id: string;
+    policy_code: string;
+    status: string;
+    created_by: string;
+    submitted_by: string | null;
+  }>(
+    db,
+    `SELECT id, policy_code, status, created_by, submitted_by
+     FROM storage_policy_versions WHERE id = $1 FOR UPDATE`,
+    [policyVersionId],
+  );
+  guard(
+    target.status === "submitted",
+    "STORAGE_POLICY_INVALID_STATE",
+    "Storage policy must be in 'submitted' status before publishing.",
+    409,
+  );
+  guard(
+    target.created_by !== actor.id && target.submitted_by !== actor.id,
+    "STORAGE_POLICY_SOD_VIOLATION",
+    "Independent approver required: policy creator or submitter cannot publish their own storage policy.",
+    403,
+  );
+
+  await db.query(
+    `UPDATE storage_policy_versions
+     SET status = 'superseded', superseded_at = now(), updated_at = now()
+     WHERE policy_code = $1 AND status = 'published' AND id <> $2`,
+    [target.policy_code, target.id],
+  );
+
+  const published = await one(
+    db,
+    `UPDATE storage_policy_versions
+     SET status = 'published', published_by = $2, published_at = now(), updated_at = now()
+     WHERE id = $1 RETURNING *`,
+    [target.id, actor.id],
+  );
+  await audit(db, actor, "publish_storage_policy", "storage_policy_version", target.id, {
+    policy_code: target.policy_code,
+  });
+  return published;
+}
+
+// ---------- 2. Post-Report & Customer-Waiting Clock Starts (STG-01 / STG-02) ----------
+
+export async function startPostReportStorageClockForRelease(
+  db: DB,
+  params: {
+    orgId: string;
+    orderId: string;
+    orderLineId: string;
+    businessReportId: string;
+    releaseId: string;
+    itemIds: string[];
+    startedAt: string;
+    commercialSnapshot: Record<string, unknown> | null;
+    actorId: string;
+  },
+) {
+  if (params.itemIds.length === 0) return { started_clocks: [] };
+
+  const activePolicy = await resolveActivePublishedPolicySnapshot(db, "ORDINARY-DEFAULT");
+  const snapRaw =
+    params.commercialSnapshot?.storage_policy_snapshot &&
+    typeof params.commercialSnapshot.storage_policy_snapshot === "object"
+      ? (params.commercialSnapshot.storage_policy_snapshot as Record<string, unknown>)
+      : {};
+
+  // Honor historical/order-locked commitments (e.g. legacy 30d/90d free days & locked rates)
+  const lockedFreeDays = Number(snapRaw.free_days ?? activePolicy.ordinary_free_days);
+  const effectiveDays = Number.isFinite(lockedFreeDays) && lockedFreeDays >= 0 ? Math.min(365, Math.floor(lockedFreeDays)) : 15;
+  const timezone = typeof snapRaw.timezone === "string" ? snapRaw.timezone : activePolicy.timezone;
+  const lockedSnapshot = {
+    source: Object.keys(snapRaw).length > 0 ? "order_commercial_snapshot" : "active_storage_policy",
+    policy_version_id: snapRaw.policy_version_id ?? activePolicy.policy_version_id,
+    policy_version: snapRaw.policy_version ?? activePolicy.semantic_version,
+    free_days: effectiveDays,
+    timezone,
+    rate_schedule:
+      snapRaw.rate_schedule && typeof snapRaw.rate_schedule === "object"
+        ? snapRaw.rate_schedule
+        : activePolicy.rate_schedule,
+    reminder_schedule: activePolicy.reminder_schedule,
+    statement_cycle_days: Number(snapRaw.statement_cycle_days ?? activePolicy.statement_cycle_days),
+  };
+
+  const startedClocks: Array<Record<string, unknown>> = [];
+  for (const itemId of params.itemIds) {
+    // Idempotency: if a post_report_free clock already exists for this item, NEVER reset it
+    const existingPostReport = (
+      await db.query(
+        `SELECT id FROM storage_custody_clocks
+         WHERE warehouse_item_id = $1 AND clock_kind = 'post_report_free'
+           AND status NOT IN ('cancelled_stopped')
+         LIMIT 1`,
+        [itemId],
+      )
+    ).rows[0];
+    if (existingPostReport) continue;
+
+    // Close any non-stopped prior clock (customer_waiting / overdue_accruing / paused) at release boundary without double-charging (§64.2)
+    const liveWaiting = (
+      await db.query<{ id: string; status: string }>(
+        `SELECT id, status FROM storage_custody_clocks
+         WHERE warehouse_item_id = $1 AND status NOT IN ('dispatched_stopped', 'cancelled_stopped')
+         FOR UPDATE`,
+        [itemId],
+      )
+    ).rows[0];
+    if (liveWaiting) {
+      await db.query(
+        `UPDATE storage_billing_segments
+         SET effective_to = GREATEST(effective_from, $2::timestamptz)
+         WHERE clock_id = $1 AND effective_to IS NULL`,
+        [liveWaiting.id, params.startedAt],
+      );
+      await db.query(
+        `UPDATE storage_custody_clocks
+         SET status = 'cancelled_stopped',
+             paused_started_at = NULL,
+             paused_responsibility = NULL,
+             stopped_at = $2::timestamptz,
+             stop_reason = 'switched_to_post_report_free_clock',
+             updated_at = now()
+         WHERE id = $1`,
+        [liveWaiting.id, params.startedAt],
+      );
+      await db.query(
+        `INSERT INTO storage_clock_events (
+           clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
+           responsibility, effective_at, actor_id, reason
+         ) VALUES ($1, $2, $3, 'waiting_switched_to_post_report', $4, 'cancelled_stopped', 'system', $5::timestamptz, $6, $7)`,
+        [
+          liveWaiting.id,
+          params.orgId,
+          itemId,
+          liveWaiting.status,
+          params.startedAt,
+          params.actorId,
+          "Formal inspection report released; switched from waiting clock without double-billing.",
+        ],
+      );
+    }
+
+    const freeUntilTs = (
+      await one<{ until_at: string }>(
+        db,
+        `SELECT ($1::timestamptz + make_interval(days => $2))::text AS until_at`,
+        [params.startedAt, effectiveDays],
+      )
+    ).until_at;
+    await db.query(
+      `UPDATE warehouse_items SET storage_until = $2::timestamptz WHERE id = $1`,
+      [itemId, freeUntilTs],
+    );
+
+    const clock = await one<Record<string, unknown>>(
+      db,
+      `INSERT INTO storage_custody_clocks (
+         org_id, warehouse_item_id, order_id, order_line_id, business_report_id, initial_release_id,
+         clock_kind, status, policy_version_id, locked_policy_snapshot, policy_timezone,
+         free_window_days, free_started_at, free_until_at
+       ) VALUES (
+         $1, $2, $3, $4, $5, $6,
+         'post_report_free', 'free_active', $7, $8::jsonb, $9,
+         $10, $11::timestamptz, $12::timestamptz
+       )
+       RETURNING *`,
+      [
+        params.orgId,
+        itemId,
+        params.orderId,
+        params.orderLineId,
+        params.businessReportId,
+        params.releaseId,
+        typeof lockedSnapshot.policy_version_id === "string" ? lockedSnapshot.policy_version_id : null,
+        canonicalJson(lockedSnapshot),
+        timezone,
+        effectiveDays,
+        params.startedAt,
+        freeUntilTs,
+      ],
+    );
+
+    const rateInfo = unitRateFromSnapshot(lockedSnapshot, "standard_apparel");
+    await db.query(
+      `INSERT INTO storage_billing_segments (
+         clock_id, org_id, warehouse_item_id, billing_mode, tier_code,
+         unit_rate_cents, quantity_units, currency, effective_from, change_reason, created_by
+       ) VALUES (
+         $1, $2, $3, 'per_item', 'standard_apparel',
+         $4, 1, $5, $6::timestamptz, 'initial_post_report_segment', $7
+       )`,
+      [clock.id, params.orgId, itemId, rateInfo.unit_rate_cents, rateInfo.currency, params.startedAt, params.actorId],
+    );
+
+    await db.query(
+      `INSERT INTO storage_clock_events (
+         clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
+         responsibility, effective_at, free_until_after, actor_id, reason
+       ) VALUES (
+         $1, $2, $3, 'report_published_free_started', NULL, 'free_active',
+         'system', $4::timestamptz, $5::timestamptz, $6, 'Started free custody window after QA-approved initial report publish'
+       )`,
+      [clock.id, params.orgId, itemId, params.startedAt, freeUntilTs, params.actorId],
+    );
+
+    await db.query(
+      `INSERT INTO storage_reminder_dispatches (clock_id, org_id, reminder_key, stage_code, scheduled_for)
+       VALUES ($1, $2, $3, 'report_published_free_started', $4::timestamptz)
+       ON CONFLICT (clock_id, reminder_key) DO NOTHING`,
+      [clock.id, params.orgId, `start:${clock.id}`, params.startedAt],
+    );
+
+    startedClocks.push(clock);
+  }
+  return { started_clocks: startedClocks };
+}
+
+export async function startCustomerWaitingClock(
+  db: DB,
+  actor: Actor,
+  itemId: string,
+  rawInput: unknown,
+) {
+  await requireStaffPermission(db, actor, "storage.clock_manage");
+  const input = startWaitingClockSchema.parse(rawInput ?? {});
+  const item = (
+    await db.query<{ id: string; org_id: string | null; custody_state: string }>(
+      `SELECT id, org_id, custody_state FROM warehouse_items WHERE id = $1 FOR UPDATE`,
+      [itemId],
+    )
+  ).rows[0];
+  guard(item, "NOT_FOUND", `Warehouse item '${itemId}' not found.`, 404);
+  guard(
+    item.org_id,
+    "STORAGE_UNKNOWN_OWNER_BILLING_FORBIDDEN",
+    "Cannot create a storage billing or customer waiting clock for an unclaimed item without an owning customer account.",
+    422,
+  );
+  guard(
+    ["received", "stored"].includes(item.custody_state),
+    "STORAGE_CLOCK_INVALID_STATE",
+    "Waiting clock can only be started while item is in warehouse custody.",
+    409,
+  );
+  await assertWarehouseAccess(db, actor, await resolveWarehouseIdForItem(db, item.id));
+
+  const activeBenchmark = (
+    await db.query<{ id: string }>(
+      `SELECT id FROM golden_sample_benchmarks
+       WHERE item_id = $1 AND state IN ('qa_approved', 'sealed', 'contract_pending_payment', 'active', 'frozen')
+       LIMIT 1`,
+      [item.id],
+    )
+  ).rows[0];
+  guard(
+    !activeBenchmark,
+    "STORAGE_CLOCK_INVALID_STATE",
+    "Golden Sample benchmark items use independent custody contracts and cannot start ordinary waiting clocks.",
+    409,
+  );
+
+  if (input.order_id) {
+    const ordCheck = (
+      await db.query<{ id: string }>(
+        `SELECT id FROM orders WHERE id = $1 AND org_id = $2`,
+        [input.order_id, item.org_id],
+      )
+    ).rows[0];
+    guard(ordCheck, "NOT_FOUND", "Referenced order not found for this item's organization.", 404);
+  }
+  if (input.order_line_id) {
+    const lineCheck = (
+      await db.query<{ id: string; order_id: string }>(
+        `SELECT id, order_id FROM order_lines WHERE id = $1 AND org_id = $2`,
+        [input.order_line_id, item.org_id],
+      )
+    ).rows[0];
+    guard(lineCheck, "NOT_FOUND", "Referenced order line not found for this item's organization.", 404);
+    guard(
+      !input.order_id || lineCheck.order_id === input.order_id,
+      "STORAGE_CLOCK_INVALID_STATE",
+      "Referenced order line does not belong to the specified order.",
+      422,
+    );
+  }
+
+  const liveClock = (
+    await db.query<{ id: string }>(
+      `SELECT id FROM storage_custody_clocks
+       WHERE warehouse_item_id = $1 AND status NOT IN ('dispatched_stopped', 'cancelled_stopped')`,
+      [item.id],
+    )
+  ).rows[0];
+  guard(!liveClock, "STORAGE_CLOCK_ALREADY_ACTIVE", "An active storage clock already exists for this item.", 409);
+
+  const mode = TIER_TO_MODE[input.tier_code];
+  if (mode === "per_volume_cbm") {
+    guard(
+      typeof input.volume_cbm === "number" && input.volume_cbm > 0,
+      "STORAGE_VOLUME_MEASUREMENT_REQUIRED",
+      "Measured storage volume (m3) is required before enabling per-volume billing.",
+      422,
+    );
+  }
+
+  const activePolicy = await resolveActivePublishedPolicySnapshot(db, "ORDINARY-DEFAULT");
+  const waitDays = input.free_days_override ?? activePolicy.waiting_default_days;
+  const startedTs = input.started_at ?? new Date().toISOString();
+  const freeUntilTs = (
+    await one<{ until_at: string }>(
+      db,
+      `SELECT ($1::timestamptz + make_interval(days => $2))::text AS until_at`,
+      [startedTs, waitDays],
+    )
+  ).until_at;
+  const snapshot = {
+    source: "customer_waiting_policy",
+    policy_version_id: activePolicy.policy_version_id,
+    policy_version: activePolicy.semantic_version,
+    free_days: waitDays,
+    timezone: activePolicy.timezone,
+    rate_schedule: activePolicy.rate_schedule,
+    reminder_schedule: activePolicy.reminder_schedule,
+  };
+
+  const clock = await one<Record<string, unknown>>(
+    db,
+    `INSERT INTO storage_custody_clocks (
+       org_id, warehouse_item_id, order_id, order_line_id, clock_kind, status,
+       policy_version_id, locked_policy_snapshot, policy_timezone,
+       free_window_days, free_started_at, free_until_at
+     ) VALUES (
+       $1, $2, $3, $4, 'customer_waiting', 'waiting_free',
+       $5, $6::jsonb, $7, $8, $9::timestamptz, $10::timestamptz
+     )
+     RETURNING *`,
+    [
+      item.org_id,
+      item.id,
+      input.order_id ?? null,
+      input.order_line_id ?? null,
+      activePolicy.policy_version_id,
+      canonicalJson(snapshot),
+      activePolicy.timezone,
+      waitDays,
+      startedTs,
+      freeUntilTs,
+    ],
+  );
+
+  const rateInfo = unitRateFromSnapshot(snapshot, input.tier_code);
+  const qty = mode === "per_volume_cbm" ? input.volume_cbm! : 1;
+  await db.query(
+    `INSERT INTO storage_billing_segments (
+       clock_id, org_id, warehouse_item_id, billing_mode, tier_code,
+       unit_rate_cents, quantity_units, volume_cbm, currency, effective_from, change_reason, created_by
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::timestamptz,$11,$12)`,
+    [
+      clock.id,
+      item.org_id,
+      item.id,
+      mode,
+      input.tier_code,
+      rateInfo.unit_rate_cents,
+      qty,
+      input.volume_cbm ?? null,
+      rateInfo.currency,
+      startedTs,
+      input.reason,
+      actor.id,
+    ],
+  );
+
+  await db.query(
+    `INSERT INTO storage_clock_events (
+       clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
+       responsibility, effective_at, free_until_after, actor_id, reason
+     ) VALUES ($1,$2,$3,'customer_waiting_started',NULL,'waiting_free','customer',$4::timestamptz,$5::timestamptz,$6,$7)`,
+    [clock.id, item.org_id, item.id, startedTs, freeUntilTs, actor.id, input.reason],
+  );
+
+  await audit(db, actor, "start_customer_waiting_storage_clock", "storage_custody_clock", String(clock.id), {
+    item_id: item.id,
+    wait_days: waitDays,
+  });
+  return clock;
+}
+
+export async function transitionStorageClockState(
+  db: DB,
+  actor: Actor,
+  clockId: string,
+  rawInput: unknown,
+) {
+  await requireStaffPermission(db, actor, "storage.clock_manage");
+  const input = transitionClockSchema.parse(rawInput ?? {});
+  const clock = (
+    await db.query<{
+      id: string;
+      org_id: string;
+      warehouse_item_id: string;
+      clock_kind: string;
+      status: string;
+      free_until_at: string;
+      paused_started_at: string | null;
+      accumulated_platform_paused_seconds: string;
+      accrued_gross_cents: number;
+    }>(`SELECT * FROM storage_custody_clocks WHERE id = $1 FOR UPDATE`, [clockId])
+  ).rows[0];
+  guard(clock, "NOT_FOUND", `Storage clock '${clockId}' not found.`, 404);
+  await assertWarehouseAccess(db, actor, await resolveWarehouseIdForItem(db, clock.warehouse_item_id));
+  guard(
+    clock.status !== "dispatched_stopped" && clock.status !== "cancelled_stopped",
+    "STORAGE_CLOCK_INVALID_STATE",
+    "Cannot transition an already stopped storage clock.",
+    409,
+  );
+
+  const effectiveAt = input.effective_at ?? new Date().toISOString();
+  const effectiveDate = new Date(effectiveAt);
+  let nextStatus = clock.status;
+  let newFreeUntil = clock.free_until_at;
+  let pausedStartedAt = clock.paused_started_at;
+  let pausedResp: "platform" | "customer" | null = null;
+  let extraPlatformPauseSecs = 0;
+  let stoppedAt: string | null = null;
+  let responsibility: "platform" | "customer" | "system" = "system";
+
+  if (input.action === "pause_platform_outbound" || input.action === "pause_platform_delay") {
+    guard(clock.status !== "paused_platform", "STORAGE_CLOCK_INVALID_STATE", "Clock is already paused for platform handling.", 409);
+    nextStatus = "paused_platform";
+    pausedStartedAt = effectiveAt;
+    pausedResp = "platform";
+    responsibility = "platform";
+  } else if (input.action === "pause_manual_quote") {
+    nextStatus = "paused_manual_quote";
+    pausedStartedAt = clock.paused_started_at ?? effectiveAt;
+    pausedResp = "platform";
+    responsibility = "platform";
+  } else if (input.action === "resume_from_platform_pause") {
+    guard(
+      clock.status === "paused_platform" || clock.status === "paused_manual_quote",
+      "STORAGE_CLOCK_INVALID_STATE",
+      "Clock is not currently paused on platform responsibility.",
+      409,
+    );
+    const startMs = clock.paused_started_at ? new Date(clock.paused_started_at).getTime() : effectiveDate.getTime();
+    extraPlatformPauseSecs = Math.max(0, Math.round((effectiveDate.getTime() - startMs) / 1000));
+    const shifted = new Date(new Date(clock.free_until_at).getTime() + extraPlatformPauseSecs * 1000);
+    newFreeUntil = shifted.toISOString();
+    pausedStartedAt = null;
+    pausedResp = null;
+    responsibility = "platform";
+    nextStatus =
+      effectiveDate.getTime() > shifted.getTime()
+        ? "overdue_accruing"
+        : clock.clock_kind === "customer_waiting"
+          ? "waiting_free"
+          : "free_active";
+  } else if (input.action === "customer_cancel_or_awaiting_payment") {
+    // Customer cancel or awaiting-payment resume MUST NEVER refresh or grant a new 15-day window!
+    if (clock.status === "paused_platform" && clock.paused_started_at) {
+      // Preserve ONLY the prior platform hold seconds up to quote/cancel boundary
+      extraPlatformPauseSecs = Math.max(
+        0,
+        Math.round((effectiveDate.getTime() - new Date(clock.paused_started_at).getTime()) / 1000),
+      );
+      newFreeUntil = new Date(new Date(clock.free_until_at).getTime() + extraPlatformPauseSecs * 1000).toISOString();
+    }
+    pausedStartedAt = null;
+    pausedResp = null;
+    responsibility = "customer";
+    nextStatus =
+      effectiveDate.getTime() > new Date(newFreeUntil).getTime()
+        ? "overdue_accruing"
+        : clock.clock_kind === "customer_waiting"
+          ? "waiting_free"
+          : "free_active";
+  } else if (input.action === "stop_dispatched" || input.action === "stop_cancelled") {
+    nextStatus = input.action === "stop_dispatched" ? "dispatched_stopped" : "cancelled_stopped";
+    stoppedAt = effectiveAt;
+    pausedStartedAt = null;
+    pausedResp = null;
+    await db.query(
+      `UPDATE storage_billing_segments SET effective_to = GREATEST(effective_from, $2::timestamptz)
+       WHERE clock_id = $1 AND effective_to IS NULL`,
+      [clock.id, effectiveAt],
+    );
+    await db.query(
+      `UPDATE warehouse_items SET storage_until = NULL WHERE id = $1 AND storage_until IS NOT NULL`,
+      [clock.warehouse_item_id],
+    );
+  }
+
+  const updated = await one<Record<string, unknown>>(
+    db,
+    `UPDATE storage_custody_clocks
+     SET status = $2,
+         free_until_at = $3::timestamptz,
+         paused_started_at = $4::timestamptz,
+         paused_responsibility = $5,
+         accumulated_platform_paused_seconds = accumulated_platform_paused_seconds + $6,
+         stopped_at = COALESCE($7::timestamptz, stopped_at),
+         stop_reason = CASE WHEN $7 IS NOT NULL THEN $8 ELSE stop_reason END,
+         updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [
+      clock.id,
+      nextStatus,
+      newFreeUntil,
+      pausedStartedAt,
+      pausedResp,
+      extraPlatformPauseSecs,
+      stoppedAt,
+      input.reason,
+    ],
+  );
+
+  await db.query(
+    `UPDATE warehouse_items SET storage_until = $2::timestamptz
+     WHERE id = $1 AND $3::timestamptz IS NULL`,
+    [clock.warehouse_item_id, newFreeUntil, stoppedAt],
+  );
+
+  await db.query(
+    `INSERT INTO storage_clock_events (
+       clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
+       responsibility, effective_at, free_until_before, free_until_after, actor_id, reason, metadata
+     ) VALUES (
+       $1,$2,$3,$4,$5,$6,$7,$8::timestamptz,$9::timestamptz,$10::timestamptz,$11,$12,$13::jsonb
+     )`,
+    [
+      clock.id,
+      clock.org_id,
+      clock.warehouse_item_id,
+      input.action,
+      clock.status,
+      nextStatus,
+      responsibility,
+      effectiveAt,
+      clock.free_until_at,
+      newFreeUntil,
+      actor.id,
+      input.reason,
+      canonicalJson({ extra_platform_paused_seconds: extraPlatformPauseSecs }),
+    ],
+  );
+
+  await audit(db, actor, `storage_clock_${input.action}`, "storage_custody_clock", clock.id, {
+    previous_status: clock.status,
+    new_status: nextStatus,
+    free_until_before: clock.free_until_at,
+    free_until_after: newFreeUntil,
+  });
+  return updated;
+}
+
+// ---------- 3. Mutually Exclusive Billing Segments & Automated 24h Accruals (STG-03) ----------
+
+export async function changeStorageBillingSegment(
+  db: DB,
+  actor: Actor,
+  clockId: string,
+  rawInput: unknown,
+) {
+  await requireStaffPermission(db, actor, "storage.clock_manage");
+  const input = changeBillingSegmentSchema.parse(rawInput ?? {});
+  const mode = TIER_TO_MODE[input.tier_code];
+  if (mode === "per_volume_cbm") {
+    guard(
+      typeof input.volume_cbm === "number" && input.volume_cbm > 0,
+      "STORAGE_VOLUME_MEASUREMENT_REQUIRED",
+      "Measured storage volume (m3) is required before switching to per-volume billing.",
+      422,
+    );
+  }
+
+  const clock = (
+    await db.query<{
+      id: string;
+      org_id: string;
+      warehouse_item_id: string;
+      status: string;
+      locked_policy_snapshot: Record<string, unknown>;
+    }>(`SELECT id, org_id, warehouse_item_id, status, locked_policy_snapshot FROM storage_custody_clocks WHERE id = $1 FOR UPDATE`, [clockId])
+  ).rows[0];
+  guard(clock, "NOT_FOUND", `Storage clock '${clockId}' not found.`, 404);
+  await assertWarehouseAccess(db, actor, await resolveWarehouseIdForItem(db, clock.warehouse_item_id));
+  guard(
+    clock.status !== "dispatched_stopped" && clock.status !== "cancelled_stopped",
+    "STORAGE_CLOCK_INVALID_STATE",
+    "Cannot change billing segment on a stopped clock.",
+    409,
+  );
+
+  const effectiveFrom = input.effective_from ?? new Date().toISOString();
+  const effectiveFromMs = new Date(effectiveFrom).getTime();
+  const activeSeg = (
+    await db.query<{ id: string; effective_from: Date }>(
+      `SELECT id, effective_from FROM storage_billing_segments WHERE clock_id = $1 AND effective_to IS NULL FOR UPDATE`,
+      [clock.id],
+    )
+  ).rows[0];
+  if (activeSeg) {
+    guard(
+      effectiveFromMs >= activeSeg.effective_from.getTime(),
+      "STORAGE_CLOCK_INVALID_STATE",
+      "Billing segment effective_from timestamp cannot predate the currently active segment.",
+      422,
+    );
+  }
+  await db.query(
+    `UPDATE storage_billing_segments
+     SET effective_to = $2::timestamptz
+     WHERE clock_id = $1 AND effective_to IS NULL`,
+    [clock.id, effectiveFrom],
+  );
+
+  // Use the clock's locked policy snapshot rates so rate changes never retroactively reprice old clocks
+  const rateInfo = unitRateFromSnapshot(clock.locked_policy_snapshot, input.tier_code);
+  const qtyUnits = mode === "per_volume_cbm" ? input.volume_cbm! : input.quantity_units;
+  const newSegment = await one(
+    db,
+    `INSERT INTO storage_billing_segments (
+       clock_id, org_id, warehouse_item_id, billing_mode, tier_code,
+       unit_rate_cents, quantity_units, volume_cbm, currency, effective_from, change_reason, created_by
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::timestamptz,$11,$12)
+     RETURNING *`,
+    [
+      clock.id,
+      clock.org_id,
+      clock.warehouse_item_id,
+      mode,
+      input.tier_code,
+      rateInfo.unit_rate_cents,
+      qtyUnits,
+      input.volume_cbm ?? null,
+      rateInfo.currency,
+      effectiveFrom,
+      input.reason,
+      actor.id,
+    ],
+  );
+
+  let nextEventStatus = clock.status;
+  if (mode === "special_manual_quote" && clock.status !== "paused_manual_quote") {
+    nextEventStatus = "paused_manual_quote";
+    await db.query(
+      `UPDATE storage_custody_clocks
+       SET status = 'paused_manual_quote',
+           paused_started_at = COALESCE(paused_started_at, $2::timestamptz),
+           paused_responsibility = 'platform',
+           updated_at = now()
+       WHERE id = $1`,
+      [clock.id, effectiveFrom],
+    );
+  }
+
+  await db.query(
+    `INSERT INTO storage_clock_events (
+       clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
+       responsibility, effective_at, actor_id, reason, metadata
+     ) VALUES ($1,$2,$3,'billing_segment_changed',$4,$5,'system',$6::timestamptz,$7,$8,$9::jsonb)`,
+    [
+      clock.id,
+      clock.org_id,
+      clock.warehouse_item_id,
+      clock.status,
+      nextEventStatus,
+      effectiveFrom,
+      actor.id,
+      input.reason,
+      canonicalJson({ billing_mode: mode, tier_code: input.tier_code, unit_rate_cents: rateInfo.unit_rate_cents, quantity_units: qtyUnits }),
+    ],
+  );
+
+  await audit(db, actor, "change_storage_billing_segment", "storage_custody_clock", clock.id, {
+    billing_mode: mode,
+    tier_code: input.tier_code,
+    quantity_units: qtyUnits,
+  });
+  return newSegment;
+}
+
+export async function runStorageAccrualAndReminderCycle(
+  db: DB,
+  opts?: { asOf?: Date; clockIds?: string[] },
+) {
+  const asOf = opts?.asOf ?? new Date();
+  const asOfMs = asOf.getTime();
+  const DAY_MS = 86_400_000;
+
+  const clocks = (
+    await db.query<{
+      id: string;
+      org_id: string;
+      warehouse_item_id: string;
+      order_id: string | null;
+      status: string;
+      locked_policy_snapshot: Record<string, unknown>;
+      free_until_at: Date;
+      accrued_cycles: number;
+      accrued_gross_cents: number;
+      disposal_review_flagged_at: Date | null;
+    }>(
+      opts?.clockIds?.length
+        ? `SELECT id, org_id, warehouse_item_id, order_id, status, locked_policy_snapshot,
+                  free_until_at, accrued_cycles, accrued_gross_cents, disposal_review_flagged_at
+           FROM storage_custody_clocks
+           WHERE id = ANY($1::uuid[]) AND status NOT IN ('dispatched_stopped', 'cancelled_stopped')
+           ORDER BY id FOR UPDATE`
+        : `SELECT id, org_id, warehouse_item_id, order_id, status, locked_policy_snapshot,
+                  free_until_at, accrued_cycles, accrued_gross_cents, disposal_review_flagged_at
+           FROM storage_custody_clocks
+           WHERE status NOT IN ('dispatched_stopped', 'cancelled_stopped', 'paused_platform', 'paused_manual_quote')
+             AND free_until_at <= $1::timestamptz + interval '5 days'
+           ORDER BY COALESCE(last_accrued_cycle_end, free_until_at) ASC LIMIT 500 FOR UPDATE SKIP LOCKED`,
+      opts?.clockIds?.length ? [opts.clockIds] : [asOf.toISOString()],
+    )
+  ).rows;
+
+  let accruedEntriesCreated = 0;
+  let accruedTotalCents = 0;
+  let remindersQueued = 0;
+  let clocksProcessed = 0;
+
+  for (const clock of clocks) {
+    clocksProcessed++;
+    const freeUntilMs = clock.free_until_at.getTime();
+    const remindersCfgRaw = clock.locked_policy_snapshot.reminder_schedule as Partial<ReminderSchedule> | undefined;
+    const beforeDays = Array.isArray(remindersCfgRaw?.before_expiry_days)
+      ? remindersCfgRaw!.before_expiry_days
+      : DEFAULT_REMINDER_SCHEDULE.before_expiry_days;
+    const overdueDays = Array.isArray(remindersCfgRaw?.overdue_days)
+      ? remindersCfgRaw!.overdue_days
+      : DEFAULT_REMINDER_SCHEDULE.overdue_days;
+
+    // 1. Deduplicated reminders (before expiry, day 0, and overdue thresholds; pauses suppress overdue reminders)
+    const reminderCandidates: Array<{ stageCode: string; reminderKey: string }> = [];
+    const msUntilExpiry = freeUntilMs - asOfMs;
+    if (clock.status !== "paused_platform" && clock.status !== "paused_manual_quote") {
+      if (msUntilExpiry > 0) {
+        for (const d of beforeDays) {
+          if (msUntilExpiry <= d * DAY_MS && (d === 5 || d === 3 || d === 1)) {
+            reminderCandidates.push({
+              stageCode: `expiring_${d}d`,
+              reminderKey: `expiring_${d}d:${clock.free_until_at.toISOString().slice(0, 10)}`,
+            });
+          }
+        }
+      } else {
+        reminderCandidates.push({
+          stageCode: "expired_day0",
+          reminderKey: `expired_day0:${clock.free_until_at.toISOString().slice(0, 10)}`,
+        });
+        const overdueElapsedDays = Math.floor((asOfMs - freeUntilMs) / DAY_MS);
+        for (const od of overdueDays) {
+          if (overdueElapsedDays >= od && (od === 7 || od === 15 || od === 30 || od === 60)) {
+            const stage = od === 60 ? "overdue_60d_review" : `overdue_${od}d`;
+            reminderCandidates.push({
+              stageCode: stage,
+              reminderKey: `${stage}:${clock.free_until_at.toISOString().slice(0, 10)}`,
+            });
+          }
+        }
+      }
+    }
+
+    for (const rem of reminderCandidates) {
+      const existingRem = (
+        await db.query(
+          `SELECT id FROM storage_reminder_dispatches WHERE clock_id = $1 AND reminder_key = $2`,
+          [clock.id, rem.reminderKey],
+        )
+      ).rows[0];
+      if (!existingRem) {
+        const outboxRow = await one<{ id: string }>(
+          db,
+          `INSERT INTO outbox_events (type, payload)
+           VALUES ('storage.clock_notice', $1::jsonb) RETURNING id::text AS id`,
+          [
+            JSON.stringify({
+              clock_id: clock.id,
+              org_id: clock.org_id,
+              order_id: clock.order_id,
+              item_id: clock.warehouse_item_id,
+              stage_code: rem.stageCode,
+              free_until_at: clock.free_until_at.toISOString(),
+            }),
+          ],
+        );
+        await db.query(
+          `INSERT INTO storage_reminder_dispatches (clock_id, org_id, reminder_key, stage_code, outbox_event_id, scheduled_for)
+           VALUES ($1, $2, $3, $4, $5::bigint, $6::timestamptz)
+           ON CONFLICT (clock_id, reminder_key) DO NOTHING`,
+          [clock.id, clock.org_id, rem.reminderKey, rem.stageCode, outboxRow.id, asOf.toISOString()],
+        );
+        remindersQueued++;
+        if (rem.stageCode === "overdue_60d_review" && !clock.disposal_review_flagged_at) {
+          await db.query(
+            `UPDATE storage_custody_clocks SET disposal_review_flagged_at = $2::timestamptz, updated_at = now() WHERE id = $1`,
+            [clock.id, asOf.toISOString()],
+          );
+        }
+      }
+    }
+
+    // 2. Automated 24h billing accrual (skipped during platform/manual pauses or before expiry)
+    if (clock.status === "paused_platform" || clock.status === "paused_manual_quote" || asOfMs <= freeUntilMs) {
+      continue;
+    }
+
+    const segments = (
+      await db.query<{
+        id: string;
+        billing_mode: StorageBillingMode;
+        tier_code: StorageTierCode;
+        unit_rate_cents: number;
+        quantity_units: string;
+        currency: "USD" | "CNY";
+        effective_from: Date;
+        effective_to: Date | null;
+      }>(
+        `SELECT id, billing_mode, tier_code, unit_rate_cents, quantity_units, currency, effective_from, effective_to
+         FROM storage_billing_segments
+         WHERE clock_id = $1
+         ORDER BY effective_from ASC`,
+        [clock.id],
+      )
+    ).rows;
+    if (segments.length === 0) continue;
+
+    let cycleIndex = 1;
+    let clockAddedCents = 0;
+    let lastCycleEndIso: string | null = null;
+    let highestCycleIndex = clock.accrued_cycles;
+
+    while (true) {
+      const cycleStartMs = freeUntilMs + (cycleIndex - 1) * DAY_MS;
+      const cycleEndMs = cycleStartMs + DAY_MS;
+      if (cycleStartMs >= asOfMs) break; // Charge every started 24h service cycle strictly after free_until_at
+
+      // Find the segment covering cycleStartMs (falling back to latest segment started before cycleEndMs)
+      const activeSeg =
+        segments.find(
+          (s) =>
+            s.effective_from.getTime() <= cycleStartMs &&
+            (s.effective_to === null || s.effective_to.getTime() > cycleStartMs),
+        ) ??
+        [...segments].reverse().find((s) => s.effective_from.getTime() < cycleEndMs);
+
+      if (activeSeg && activeSeg.billing_mode !== "special_manual_quote" && activeSeg.unit_rate_cents > 0) {
+        const qtyNum = Number(activeSeg.quantity_units);
+        const amountCents = Math.round(activeSeg.unit_rate_cents * qtyNum);
+        if (amountCents > 0) {
+          const periodKey = `cycle:${clock.id}:${cycleIndex}`;
+          const inserted = (
+            await db.query<{ id: string }>(
+              `INSERT INTO storage_fee_accruals (
+                 clock_id, segment_id, org_id, warehouse_item_id, accrual_period_key, entry_kind,
+                 cycle_index, cycle_started_at, cycle_ended_at, billing_mode, tier_code,
+                 unit_rate_cents, quantity_units, amount_cents, currency
+               ) VALUES (
+                 $1, $2, $3, $4, $5, 'accrual',
+                 $6, $7::timestamptz, $8::timestamptz, $9, $10,
+                 $11, $12, $13, $14
+               )
+               ON CONFLICT (clock_id, accrual_period_key, entry_kind) DO NOTHING
+               RETURNING id`,
+              [
+                clock.id,
+                activeSeg.id,
+                clock.org_id,
+                clock.warehouse_item_id,
+                periodKey,
+                cycleIndex,
+                new Date(cycleStartMs).toISOString(),
+                new Date(cycleEndMs).toISOString(),
+                activeSeg.billing_mode,
+                activeSeg.tier_code,
+                activeSeg.unit_rate_cents,
+                activeSeg.quantity_units,
+                amountCents,
+                activeSeg.currency,
+              ],
+            )
+          ).rows[0];
+          if (inserted) {
+            accruedEntriesCreated++;
+            accruedTotalCents += amountCents;
+            clockAddedCents += amountCents;
+          }
+        }
+      }
+      highestCycleIndex = Math.max(highestCycleIndex, cycleIndex);
+      lastCycleEndIso = new Date(cycleEndMs).toISOString();
+      cycleIndex++;
+    }
+
+    if (clockAddedCents > 0 || clock.status !== "overdue_accruing") {
+      await db.query(
+        `UPDATE storage_custody_clocks
+         SET status = 'overdue_accruing',
+             last_accrued_cycle_end = COALESCE($2::timestamptz, last_accrued_cycle_end),
+             accrued_cycles = GREATEST(accrued_cycles, $3),
+             accrued_gross_cents = accrued_gross_cents + $4,
+             updated_at = now()
+         WHERE id = $1`,
+        [clock.id, lastCycleEndIso, highestCycleIndex, clockAddedCents],
+      );
+    }
+  }
+
+  return {
+    clocks_processed: clocksProcessed,
+    accrued_entries_created: accruedEntriesCreated,
+    accrued_total_cents: accruedTotalCents,
+    reminders_queued: remindersQueued,
+  };
+}
+
+export async function applyStorageFeeWaiverOrReversal(
+  db: DB,
+  actor: Actor,
+  clockId: string,
+  rawInput: unknown,
+  sessionHash: string,
+) {
+  await requireStaffPermission(db, actor, "storage.fee_waive");
+  await requireStaffMfa(db, actor, sessionHash, 15);
+  const input = waiveStorageFeeSchema.parse(rawInput ?? {});
+
+  const clock = (
+    await db.query<{
+      id: string;
+      org_id: string;
+      warehouse_item_id: string;
+      status: string;
+      accrued_gross_cents: number;
+      waived_cents: number;
+      accrued_cycles: number;
+    }>(`SELECT id, org_id, warehouse_item_id, status, accrued_gross_cents, waived_cents, accrued_cycles FROM storage_custody_clocks WHERE id = $1 FOR UPDATE`, [clockId])
+  ).rows[0];
+  guard(clock, "NOT_FOUND", `Storage clock '${clockId}' not found.`, 404);
+  const remaining = clock.accrued_gross_cents - clock.waived_cents;
+  guard(
+    input.amount_cents <= remaining,
+    "STORAGE_WAIVER_EXCEEDS_OUTSTANDING",
+    `Waiver/reversal amount (${input.amount_cents}) exceeds remaining outstanding storage fees (${remaining}).`,
+    422,
+  );
+
+  const seg = await one<{
+    id: string;
+    billing_mode: string;
+    tier_code: string;
+    unit_rate_cents: number;
+    quantity_units: string;
+    currency: string;
+  }>(
+    db,
+    `SELECT id, billing_mode, tier_code, unit_rate_cents, quantity_units, currency
+     FROM storage_billing_segments WHERE clock_id = $1 ORDER BY effective_from DESC LIMIT 1`,
+    [clock.id],
+  );
+
+  const periodKey = `${input.entry_kind}:${clock.id}:${uuid()}`;
+  const entry = await one(
+    db,
+    `INSERT INTO storage_fee_accruals (
+       clock_id, segment_id, org_id, warehouse_item_id, accrual_period_key, entry_kind,
+       cycle_index, cycle_started_at, cycle_ended_at, billing_mode, tier_code,
+       unit_rate_cents, quantity_units, amount_cents, currency, waived_by, reason
+     ) VALUES (
+       $1, $2, $3, $4, $5, $6,
+       $7, now(), now(), $8, $9,
+       $10, $11, $12, $13, $14, $15
+     )
+     RETURNING *`,
+    [
+      clock.id,
+      seg.id,
+      clock.org_id,
+      clock.warehouse_item_id,
+      periodKey,
+      input.entry_kind,
+      Math.max(1, clock.accrued_cycles),
+      seg.billing_mode,
+      seg.tier_code,
+      seg.unit_rate_cents,
+      seg.quantity_units,
+      -input.amount_cents,
+      seg.currency,
+      actor.id,
+      input.reason,
+    ],
+  );
+
+  await db.query(
+    `UPDATE storage_custody_clocks SET waived_cents = waived_cents + $2, updated_at = now() WHERE id = $1`,
+    [clock.id, input.amount_cents],
+  );
+
+  await db.query(
+    `INSERT INTO storage_clock_events (
+       clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
+       responsibility, effective_at, actor_id, reason, metadata
+     ) VALUES ($1,$2,$3,$4,$5,$5,'system',now(),$6,$7,$8::jsonb)`,
+    [
+      clock.id,
+      clock.org_id,
+      clock.warehouse_item_id,
+      `storage_fee_${input.entry_kind}`,
+      clock.status,
+      actor.id,
+      input.reason,
+      canonicalJson({ amount_cents: input.amount_cents, entry_id: entry.id }),
+    ],
+  );
+
+  await audit(db, actor, `storage_fee_${input.entry_kind}`, "storage_custody_clock", clock.id, {
+    amount_cents: input.amount_cents,
+    entry_id: entry.id,
+  });
+  return entry;
+}
+
+// ---------- 4. Customer Order Storage View (PAGE-C13) & Staff Ledger ----------
+
+export async function getOrderStorageSummaryForCustomer(
+  db: DB,
+  actor: Actor,
+  orderIdOrPublicNo: string,
+) {
+  guard(actor.kind === "customer", "FORBIDDEN", "Customer organization context required.", 403);
+  const orgId = organization(actor);
+  guard(orgId, "FORBIDDEN", "Customer organization context required.", 403);
+
+  const isUuid = /^[a-f0-9-]{36}$/i.test(orderIdOrPublicNo);
+  const ord = (
+    await db.query<{ id: string; public_no: string; state: string; report_published_at: string | null }>(
+      isUuid
+        ? `SELECT id, public_no, state, report_published_at FROM orders WHERE id = $1 AND org_id = $2`
+        : `SELECT id, public_no, state, report_published_at FROM orders WHERE public_no = $1 AND org_id = $2`,
+      [orderIdOrPublicNo, orgId],
+    )
+  ).rows[0];
+  guard(ord, "NOT_FOUND", "Order not found.", 404);
+
+  const clocks = (
+    await db.query<{
+      id: string;
+      warehouse_item_id: string;
+      item_code: string;
+      clock_kind: string;
+      status: string;
+      policy_timezone: string;
+      free_window_days: number;
+      free_started_at: string;
+      free_until_at: string;
+      accumulated_platform_paused_seconds: string;
+      last_accrued_cycle_end: string | null;
+      accrued_cycles: number;
+      accrued_gross_cents: number;
+      waived_cents: number;
+      outstanding_cents: number;
+      locked_policy_snapshot: Record<string, unknown>;
+      billing_mode: string | null;
+      tier_code: string | null;
+      unit_rate_cents: number | null;
+      quantity_units: string | null;
+      currency: string | null;
+    }>(
+      `SELECT c.id, c.warehouse_item_id, w.code AS item_code, c.clock_kind, c.status,
+              c.policy_timezone, c.free_window_days, c.free_started_at, c.free_until_at,
+              c.accumulated_platform_paused_seconds, c.last_accrued_cycle_end,
+              c.accrued_cycles, c.accrued_gross_cents, c.waived_cents, c.outstanding_cents,
+              c.locked_policy_snapshot,
+              seg.billing_mode, seg.tier_code, seg.unit_rate_cents, seg.quantity_units, seg.currency
+       FROM storage_custody_clocks c
+       JOIN warehouse_items w ON w.id = c.warehouse_item_id
+       LEFT JOIN storage_billing_segments seg ON seg.clock_id = c.id AND seg.effective_to IS NULL
+       WHERE c.org_id = $1
+         AND (
+           c.order_id = $2
+           OR EXISTS (
+             SELECT 1 FROM order_line_item_links l
+             JOIN order_lines ol ON ol.id = l.order_line_id
+             WHERE ol.order_id = $2 AND l.item_id = c.warehouse_item_id AND l.unlinked_at IS NULL
+           )
+         )
+       ORDER BY c.free_started_at DESC`,
+      [orgId, ord.id],
+    )
+  ).rows;
+
+  const nowMs = Date.now();
+  const totalOutstandingCents = clocks.reduce((acc, c) => acc + Number(c.outstanding_cents ?? 0), 0);
+  const publicPolicy = await getPublicStoragePolicySummary(db);
+
+  return {
+    order_id: ord.id,
+    order_public_no: ord.public_no,
+    order_state: ord.state,
+    report_published_at: ord.report_published_at,
+    total_outstanding_cents: totalOutstandingCents,
+    policy_summary: publicPolicy,
+    items: clocks.map((c) => {
+      const remainingMs = new Date(c.free_until_at).getTime() - nowMs;
+      return {
+        clock_id: c.id,
+        item_id: c.warehouse_item_id,
+        item_code: c.item_code,
+        clock_kind: c.clock_kind,
+        status: c.status,
+        policy_timezone: c.policy_timezone,
+        locked_policy_version: (c.locked_policy_snapshot?.policy_version as string) ?? "locked",
+        free_window_days: c.free_window_days,
+        free_started_at: c.free_started_at,
+        free_until_at: c.free_until_at,
+        remaining_free_days: remainingMs > 0 ? Math.ceil(remainingMs / 86_400_000) : 0,
+        platform_paused_seconds: Number(c.accumulated_platform_paused_seconds ?? 0),
+        billing_mode: c.billing_mode,
+        tier_code: c.tier_code,
+        daily_rate_cents: c.unit_rate_cents && c.quantity_units ? Math.round(c.unit_rate_cents * Number(c.quantity_units)) : 0,
+        currency: c.currency ?? "USD",
+        accrued_cycles: c.accrued_cycles,
+        last_accrued_cycle_end: c.last_accrued_cycle_end,
+        accrued_gross_cents: c.accrued_gross_cents,
+        waived_cents: c.waived_cents,
+        outstanding_cents: c.outstanding_cents,
+      };
+    }),
+  };
+}
+
+export async function listStaffStorageClocks(
+  db: DB,
+  actor: Actor,
+  opts?: { status?: string | null; orgId?: string | null },
+) {
+  await requireStaffPermission(db, actor, "storage.clock_manage");
+  const scopedWarehouses = await resolveScopedWarehouses(db, actor);
+  if (scopedWarehouses !== null && scopedWarehouses.length === 0) {
+    return { items: [] };
+  }
+  const clocks = (
+    await db.query(
+      `SELECT c.*, w.code AS item_code, COALESCE(sl.warehouse_id, p.warehouse_id)::text AS warehouse_id,
+              seg.billing_mode, seg.tier_code, seg.unit_rate_cents, seg.quantity_units, seg.currency
+       FROM storage_custody_clocks c
+       JOIN warehouse_items w ON w.id = c.warehouse_item_id
+       LEFT JOIN storage_locations sl ON sl.id = w.location_id
+       LEFT JOIN packages p ON p.id = w.package_id
+       LEFT JOIN storage_billing_segments seg ON seg.clock_id = c.id AND seg.effective_to IS NULL
+       WHERE ($1::text IS NULL OR c.status = $1)
+         AND ($2::uuid IS NULL OR c.org_id = $2)
+         AND ($3::uuid[] IS NULL OR COALESCE(sl.warehouse_id, p.warehouse_id) = ANY($3::uuid[]))
+       ORDER BY c.free_until_at ASC
+       LIMIT 200`,
+      [opts?.status ?? null, opts?.orgId ?? null, scopedWarehouses],
+    )
+  ).rows;
+  return { items: clocks };
+}

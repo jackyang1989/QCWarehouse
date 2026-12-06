@@ -286,6 +286,15 @@ export const ACTION_CATALOG = {
   "payments.read": { domain: "finance", roles: ["super_admin", "finance"] },
   "payments.configure": { domain: "system", roles: ["super_admin"], requiresMfa: true },
   "payments.reconcile": { domain: "finance", roles: ["super_admin", "finance"], requiresMfa: true },
+  "storage.policy_manage": { domain: "catalog", roles: ["super_admin", "finance", "reviewer"] },
+  "storage.policy_publish": {
+    domain: "catalog",
+    roles: ["super_admin", "reviewer"],
+    requiresMfa: true,
+    sodDistinctFromActorFields: ["created_by", "submitted_by"],
+  },
+  "storage.clock_manage": { domain: "warehouse", roles: ["super_admin", "warehouse_admin", "finance", "support"], requiresWarehouseScope: true },
+  "storage.fee_waive": { domain: "finance", roles: ["super_admin", "finance"], requiresMfa: true },
 } as const satisfies Record<string, ActionPolicy>;
 
 export type AuthzAction = keyof typeof ACTION_CATALOG;
@@ -313,6 +322,7 @@ export const ADMIN_DIRECT_ROUTE_ROLES: Record<string, readonly StaffRole[]> = {
   "/admin/templates": ["super_admin"],
   "/admin/label-templates": ["super_admin", "warehouse_admin"],
   "/admin/shipping-rates": ["super_admin"],
+  "/admin/storage-policy": ["super_admin", "finance", "reviewer"],
   "/admin/config": ["super_admin"],
   "/admin/legal": ["super_admin"],
   "/admin/users": ["super_admin"],

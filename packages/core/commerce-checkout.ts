@@ -16,6 +16,7 @@ import { assertBenchmarkCallableForMatching } from "./golden-sample-contract";
 import { stripeSettingsFromDb } from "./integrations";
 import { listCustomerPaymentChannels } from "./payment-providers";
 import { resolveMerchantStripeCredentials, resolvePrimaryActiveMerchant } from "./payment-merchants";
+import { buildLockedOrderStoragePolicySnapshot } from "./ordinary-storage";
 import { checkout, closeSupersededStripeAttempt } from "./payments";
 import { newQuoteValidity } from "./quote-policy";
 import { ensureOrderSendItemsInitialized } from "./send-items";
@@ -834,6 +835,11 @@ export async function executeCartPayment(
         500,
       );
 
+      const lockedStoragePolicySnapshot = await buildLockedOrderStoragePolicySnapshot(
+        db,
+        summary.post_inspection_charges.storage,
+      );
+
       const commercialSnapshot = {
         cart_id: cartId,
         frozen_at: new Date().toISOString(),
@@ -853,7 +859,7 @@ export async function executeCartPayment(
         terms_version_ids: termsInfo.termsVersionIds,
         terms_snapshot: termsInfo.snapshot,
         acknowledgements: bundle.cart.acknowledgements,
-        storage_policy_snapshot: summary.post_inspection_charges.storage,
+        storage_policy_snapshot: lockedStoragePolicySnapshot,
         merchant_binding: {
           channel: input.channel,
           merchant_instance_id: binding.merchantInstanceId,
@@ -1177,7 +1183,7 @@ export async function executeCartPayment(
             binding.legalEntityId,
             binding.merchantInstanceId,
             termsInfo.primaryTermsId,
-            JSON.stringify(summary.post_inspection_charges.storage),
+            JSON.stringify(lockedStoragePolicySnapshot),
             JSON.stringify(commercialSnapshot),
             validity.expires_at,
           ],
@@ -1352,7 +1358,7 @@ export async function executeCartPayment(
           binding.legalEntityId,
           binding.merchantInstanceId,
           termsInfo.primaryTermsId,
-          JSON.stringify(summary.post_inspection_charges.storage),
+          JSON.stringify(lockedStoragePolicySnapshot),
           JSON.stringify(commercialSnapshot),
           validity.expires_at,
         ],
@@ -1911,6 +1917,10 @@ export async function executeRenewCartOrderQuote(
       const validity = await newQuoteValidity(db, "inspection");
       const totalCents = Math.max(0, Number(summary.total_cents ?? 0));
       const allocationPlan = buildAllocationPlan(summary);
+      const lockedStoragePolicySnapshot = await buildLockedOrderStoragePolicySnapshot(
+        db,
+        summary.post_inspection_charges.storage,
+      );
       const commercialSnapshot = {
         cart_id: cart.id,
         frozen_at: new Date().toISOString(),
@@ -1930,7 +1940,7 @@ export async function executeRenewCartOrderQuote(
         terms_version_ids: termsInfo.termsVersionIds,
         terms_snapshot: termsInfo.snapshot,
         acknowledgements: bundle.cart.acknowledgements,
-        storage_policy_snapshot: summary.post_inspection_charges.storage,
+        storage_policy_snapshot: lockedStoragePolicySnapshot,
         merchant_binding: {
           channel: "stripe",
           merchant_instance_id: binding.merchantInstanceId,
@@ -2088,7 +2098,7 @@ export async function executeRenewCartOrderQuote(
             binding.legalEntityId,
             binding.merchantInstanceId,
             termsInfo.primaryTermsId,
-            JSON.stringify(summary.post_inspection_charges.storage),
+            JSON.stringify(lockedStoragePolicySnapshot),
             JSON.stringify(commercialSnapshot),
             validity.expires_at,
           ],

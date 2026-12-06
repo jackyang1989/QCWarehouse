@@ -454,6 +454,15 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.REPORT_LOCALE_REQUEST_ALREADY_OPEN", "A supplemental language request for this report and locale is already in progress.", "该报告的此语言补充申请已提交且正在处理中，请勿重复提交。"),
   entry("error.REPORT_SHARE_UNAVAILABLE", "This shared report link is invalid, expired, or has been revoked.", "该共享报告链接无效、已过期或已被客户撤销。"),
   entry("error.REPORT_SHARE_ALREADY_REVOKED", "This shared report link has already been revoked.", "该共享报告链接已被撤销，无法重复操作。"),
+  // Wave 57 Ordinary Storage Obligations & Automated Custody Clocks Error Codes
+  entry("error.STORAGE_POLICY_RATE_INVERSION", "Carton tier rates must increase monotonically from small to large to avoid pricing inversions.", "纸箱日费率须保持小箱 ≤ 中箱 ≤ 大箱递增，禁止出现定价倒挂。"),
+  entry("error.STORAGE_POLICY_INVALID_STATE", "This storage policy version state does not permit the requested action.", "该仓储政策版本当前状态不允许执行此操作。"),
+  entry("error.STORAGE_POLICY_SOD_VIOLATION", "Independent approver required: creator or submitter cannot publish their own storage policy version.", "需独立审核人发布：仓储政策创建人或提审人不得自行批准发布（SoD 职责分离）。"),
+  entry("error.STORAGE_UNKNOWN_OWNER_BILLING_FORBIDDEN", "Cannot start a customer storage or waiting billing clock for an unclaimed item without an owning account.", "未知归属或未认领实物禁止启动客户等待或超期计费计时器。"),
+  entry("error.STORAGE_CLOCK_INVALID_STATE", "This storage custody clock state does not permit the requested transition.", "该实物仓储计时器当前状态不允许执行此状态变更。"),
+  entry("error.STORAGE_CLOCK_ALREADY_ACTIVE", "An active ordinary storage clock already exists for this warehouse item.", "该库内实物已存在运行中的普通仓储计时器，禁止重复开账计时。"),
+  entry("error.STORAGE_VOLUME_MEASUREMENT_REQUIRED", "Measured storage volume in cubic meters (> 0) is required before enabling per-volume billing.", "切换按实际占用体积计费前，必须录入大于 0 的实测体积（m³），禁止盲目估算。"),
+  entry("error.STORAGE_WAIVER_EXCEEDS_OUTSTANDING", "Requested waiver or reversal amount exceeds remaining outstanding storage charges.", "减免或冲销金额不得超过当前尚未结清的累计超期仓储费用余额。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

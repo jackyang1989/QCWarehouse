@@ -6,6 +6,10 @@ import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-template
 import { qaReturnPhotoEditVersion } from "./photo-editor";
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
 import {
+  resolveActivePublishedPolicySnapshot,
+  startPostReportStorageClockForRelease,
+} from "./ordinary-storage";
+import {
   assertReportQaSod,
   canonicalJson,
   enqueueReportRenderJob,
@@ -2068,6 +2072,14 @@ export async function publishBusinessReportReleaseIsolated(
       }
 
       const policyInfo = parseFreeStorageDaysFromSnapshot(lockedOrder.commercial_snapshot?.storage_policy_snapshot);
+      if (policyInfo.policy_source !== "order_commercial_snapshot") {
+        const activePolicy = await resolveActivePublishedPolicySnapshot(db, "ORDINARY-DEFAULT");
+        policyInfo.free_days = activePolicy.ordinary_free_days;
+        policyInfo.timezone = activePolicy.timezone;
+        if (activePolicy.policy_version_id) {
+          policyInfo.policy_source = "active_storage_policy";
+        }
+      }
       let freeStorageItems: Array<{ id: string; storage_until: string }> = [];
       let freeStorageStartedAt: string | null = null;
       let freeStorageUntil: string | null = null;
@@ -2097,8 +2109,9 @@ export async function publishBusinessReportReleaseIsolated(
           [prep.businessReport.order_line_id],
         );
 
-        // Start 15-day free storage ONLY for non-benchmark custody items linked to this line without an existing clock.
-        if (policyInfo.free_days > 0) {
+        // Start post-report free storage ONLY for inspected custody items matching this report's line/batch
+        // (never uninspected sampling units or active/sealed Golden Samples).
+        if (policyInfo.free_days >= 0) {
           const tsRow = await one<{ started_at: string; until_at: string }>(
             db,
             `SELECT now()::text AS started_at, (now() + make_interval(days => $1))::text AS until_at`,
@@ -2109,20 +2122,33 @@ export async function publishBusinessReportReleaseIsolated(
           freeStorageItems = (
             await db.query<{ id: string; storage_until: string }>(
               `UPDATE warehouse_items w
-               SET storage_until = COALESCE(w.storage_until, now() + make_interval(days => $2))
+               SET storage_until = now() + make_interval(days => $2)
                FROM order_line_item_links l
                WHERE w.id = l.item_id
                  AND l.order_line_id = $1
                  AND l.unlinked_at IS NULL
                  AND w.custody_state IN ('received', 'stored')
-                 AND w.storage_until IS NULL
+                 AND w.sampling_disposition <> 'uninspected_custody_only'
+                 AND EXISTS (
+                   SELECT 1 FROM inspection_tasks t
+                   WHERE t.order_line_id = $1
+                     AND t.assignment_id = l.id
+                     AND ($3::uuid IS NULL OR t.compiled_batch_id = $3)
+                     AND t.state IN ('SUBMITTED', 'QA_APPROVED')
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM storage_custody_clocks scc
+                   WHERE scc.warehouse_item_id = w.id
+                     AND scc.clock_kind = 'post_report_free'
+                     AND scc.status <> 'cancelled_stopped'
+                 )
                  AND NOT EXISTS (
                    SELECT 1 FROM golden_sample_benchmarks gsb
                    WHERE gsb.item_id = w.id
                      AND gsb.state IN ('qa_approved', 'sealed', 'contract_pending_payment', 'active', 'frozen')
                  )
                RETURNING w.id, w.storage_until::text AS storage_until`,
-              [prep.businessReport.order_line_id, policyInfo.free_days],
+              [prep.businessReport.order_line_id, policyInfo.free_days, prep.businessReport.compiled_batch_id ?? null],
             )
           ).rows;
         }
@@ -2206,6 +2232,20 @@ export async function publishBusinessReportReleaseIsolated(
            AND requested_locale = ANY($2::text[])`,
         [prep.businessReport.id, prep.targetLocales, releaseId, actor.id],
       );
+
+      if (prep.releaseKind === "initial_delivery" && freeStorageItems.length > 0 && freeStorageStartedAt) {
+        await startPostReportStorageClockForRelease(db, {
+          orgId: prep.order.org_id,
+          orderId: lockedOrder.id,
+          orderLineId: prep.businessReport.order_line_id,
+          businessReportId: prep.businessReport.id,
+          releaseId,
+          itemIds: freeStorageItems.map((i) => i.id),
+          startedAt: freeStorageStartedAt,
+          commercialSnapshot: lockedOrder.commercial_snapshot,
+          actorId: actor.id,
+        });
+      }
 
       if (prep.releaseKind === "initial_delivery") {
         // Transition order to report_ready only when ALL order lines, active compiled batches,

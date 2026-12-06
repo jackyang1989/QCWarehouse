@@ -23,6 +23,7 @@ import {
 } from "./commerce-checkout";
 import { emitCommunicationEvent } from "./communications";
 import { supportQueueRecipients } from "./inquiries-manual-quotes";
+import { buildLockedOrderStoragePolicySnapshot } from "./ordinary-storage";
 import { resolveMerchantStripeCredentials } from "./payment-merchants";
 import { listCustomerPaymentChannels } from "./payment-providers";
 import { checkout } from "./payments";
@@ -795,6 +796,8 @@ export async function executeAcceptManualQuote(
       snapshot_index: i,
     }));
 
+    const lockedStoragePolicySnapshot = await buildLockedOrderStoragePolicySnapshot(db, null);
+
     const commercialSnapshot = {
       source: "structured_manual_quote" as const,
       manual_quote_id: ctx.quote.id,
@@ -818,6 +821,7 @@ export async function executeAcceptManualQuote(
       terms_version_ids: termsInfo.termsVersionIds,
       terms_snapshot: termsInfo.snapshot,
       acknowledgements: input.acknowledgements,
+      storage_policy_snapshot: lockedStoragePolicySnapshot,
       merchant_binding: {
         channel: input.channel,
         merchant_instance_id: binding.merchantInstanceId,

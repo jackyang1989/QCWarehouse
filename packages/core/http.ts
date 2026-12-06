@@ -324,6 +324,26 @@ import {
   seedAndRenderPublicSampleReportsIsolated,
   verifyPublicBusinessReport,
 } from "./customer-reports";
+import {
+  applyStorageFeeWaiverOrReversal,
+  changeBillingSegmentSchema,
+  changeStorageBillingSegment,
+  getOrderStorageSummaryForCustomer,
+  getPublicStoragePolicySummary,
+  listStaffStorageClocks,
+  listStoragePolicies,
+  publishStoragePolicyVersion,
+  runStorageAccrualAndReminderCycle,
+  saveStoragePolicyDraft,
+  saveStoragePolicyDraftSchema,
+  seedDefaultStoragePolicyDraft,
+  startCustomerWaitingClock,
+  startWaitingClockSchema,
+  submitStoragePolicyVersion,
+  transitionClockSchema,
+  transitionStorageClockState,
+  waiveStorageFeeSchema,
+} from "./ordinary-storage";
 
 type ContractOperation={
   operationId:string; "x-roles":string[];
@@ -4774,6 +4794,78 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     csrf(req);
     const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key"));
     return json(await runIdempotentExternal(a.id+":"+path,key,{seed:true},()=>seedAndRenderPublicSampleReportsIsolated(a)),201);
+  }
+
+  // ---------- TASK-227 (Wave 57): Ordinary Storage Policies, Custody Clocks & Automated Accruals ----------
+  if(path==="/public/storage-policy" && method==="GET") {
+    return json(await transaction(db=>getPublicStoragePolicySummary(db)));
+  }
+  const orderStorageRoute=path.match(/^\/orders\/([^/]+)\/storage$/i);
+  if(orderStorageRoute && method==="GET") {
+    return json(await transaction(db=>getOrderStorageSummaryForCustomer(db,actorRequired(actor),orderStorageRoute[1])));
+  }
+  if(path==="/staff/admin/storage-policy" && method==="GET") {
+    return json(await transaction(db=>listStoragePolicies(db,actorRequired(actor))));
+  }
+  if(path==="/staff/admin/storage-policy/seed" && method==="POST") {
+    return extraWrite(req,path,actor,z.object({}).default({}),(db,a)=>seedDefaultStoragePolicyDraft(db,a),201);
+  }
+  if(path==="/staff/admin/storage-policy" && method==="POST") {
+    return extraWrite(req,path,actor,saveStoragePolicyDraftSchema,(db,a,b)=>saveStoragePolicyDraft(db,a,b),201);
+  }
+  const storagePolicySubmitRoute=path.match(/^\/staff\/admin\/storage-policy\/versions\/([a-f0-9-]{36})\/submit$/i);
+  if(storagePolicySubmitRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.object({}).default({}),(db,a)=>submitStoragePolicyVersion(db,a,idSchema.parse(storagePolicySubmitRoute[1])));
+  }
+  const storagePolicyPublishRoute=path.match(/^\/staff\/admin\/storage-policy\/versions\/([a-f0-9-]{36})\/publish$/i);
+  if(storagePolicyPublishRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.object({}).default({}),(db,a)=>publishStoragePolicyVersion(db,a,idSchema.parse(storagePolicyPublishRoute[1]),hash(getCookie(req,"session")??"")));
+  }
+  if(path==="/staff/storage/clocks" && method==="GET") {
+    return json(await transaction(db=>listStaffStorageClocks(db,actorRequired(actor),{
+      status:url.searchParams.get("status"),
+      orgId:url.searchParams.get("org_id")?idSchema.parse(url.searchParams.get("org_id")):null,
+    })));
+  }
+  const itemWaitingClockRoute=path.match(/^\/staff\/warehouse\/items\/([a-f0-9-]{36})\/waiting-clock$/i);
+  if(itemWaitingClockRoute && method==="POST") {
+    return extraWrite(req,path,actor,startWaitingClockSchema,(db,a,b)=>startCustomerWaitingClock(db,a,idSchema.parse(itemWaitingClockRoute[1]),b),201);
+  }
+  const clockTransitionRoute=path.match(/^\/staff\/storage\/clocks\/([a-f0-9-]{36})\/transition$/i);
+  if(clockTransitionRoute && method==="POST") {
+    return extraWrite(req,path,actor,transitionClockSchema,(db,a,b)=>transitionStorageClockState(db,a,idSchema.parse(clockTransitionRoute[1]),b));
+  }
+  const clockSegmentRoute=path.match(/^\/staff\/storage\/clocks\/([a-f0-9-]{36})\/segment$/i);
+  if(clockSegmentRoute && method==="POST") {
+    return extraWrite(req,path,actor,changeBillingSegmentSchema,(db,a,b)=>changeStorageBillingSegment(db,a,idSchema.parse(clockSegmentRoute[1]),b));
+  }
+  const clockWaiveRoute=path.match(/^\/staff\/storage\/clocks\/([a-f0-9-]{36})\/waive$/i);
+  if(clockWaiveRoute && method==="POST") {
+    return extraWrite(req,path,actor,waiveStorageFeeSchema,(db,a,b)=>applyStorageFeeWaiverOrReversal(db,a,idSchema.parse(clockWaiveRoute[1]),b,hash(getCookie(req,"session")??"")));
+  }
+  if(path==="/staff/storage/run-accrual-cycle" && method==="POST") {
+    return extraWrite(
+      req,
+      path,
+      actor,
+      z.object({ as_of: z.string().datetime().optional(), clock_ids: z.array(idSchema).max(50).optional() }).default({}),
+      async (db, a, b) => {
+        const { requireStaffPermission } = await import("./rbac-admin");
+        await requireStaffPermission(db, a, "storage.clock_manage");
+        if (b.as_of) {
+          guard(
+            isDemo() || process.env.NODE_ENV === "test",
+            "FORBIDDEN",
+            "Custom as_of accrual timestamp override is restricted to demo/test environments.",
+            403,
+          );
+        }
+        return runStorageAccrualAndReminderCycle(db, {
+          asOf: b.as_of ? new Date(b.as_of) : undefined,
+          clockIds: b.clock_ids,
+        });
+      },
+    );
   }
 
   return null;

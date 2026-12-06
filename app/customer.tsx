@@ -4657,6 +4657,33 @@ export function NewOrder({customerId,demo=false}:{customerId:string;demo?:boolea
     </div>}
   </>;
 }
+function OrderOrdinaryStoragePanel({orderNo}:{orderNo:string}) {
+  const stamp=useWorkspaceStamp();
+  const {data,error}=useLoad(`/orders/${encodeURIComponent(orderNo)}/storage`);
+  const items:Row[]=data?.items??[];
+  return <Panel
+    title="Ordinary Storage & Free Custody Clock (PAGE-C13)"
+    subtitle="Free days start only when your official QA-approved report is published. Platform delays never reduce free days."
+  >
+    {error&&<ErrorBlock error={error}/>}
+    {!data&&!error&&<p role="status">Loading ordinary storage clocks…</p>}
+    {data&&<Table
+      headers={["Item","Clock Kind","Status","Locked Policy","Free Until","Remaining Days","Daily Rate","Accrued / Outstanding"]}
+      rows={items.map((it:Row)=>[
+        <span key="c" className="code">{it.item_code}</span>,
+        String(it.clock_kind),
+        <Tag key="s" tone={it.status==="overdue_accruing"?"red":it.status==="paused_platform"?"yellow":"green"}>{it.status}</Tag>,
+        `${it.locked_policy_version} (${it.free_window_days}d · ${it.policy_timezone})`,
+        stamp(it.free_until_at),
+        `${it.remaining_free_days} day(s)`,
+        `${it.billing_mode??"—"} · $${(Number(it.daily_rate_cents??0)/100).toFixed(2)}/day`,
+        `$${(Number(it.accrued_gross_cents??0)/100).toFixed(2)} / $${(Number(it.outstanding_cents??0)/100).toFixed(2)}`,
+      ])}
+      empty="No post-report or customer-waiting ordinary storage clock has started for this order yet."
+    />}
+  </Panel>;
+}
+
 type CustomerTrackingTarget={kind:"parcels"|"shipments";id:string;code?:string};
 
 function CustomerTrackingDrawer({target,onClose}:{target:CustomerTrackingTarget|null;onClose:()=>void}) {
@@ -5027,6 +5054,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
             <InboundParcelForm address={receiving.data.warehouse_address} carriers={carriers.data.carriers} orderId={o.id} lateComparison
               onSave={()=>{detail.reload();desk.reload();}}/>}
       </Panel>}
+      {section==="storage"&&<OrderOrdinaryStoragePanel orderNo={number}/>}
       {(section==="dispositions"||section==="storage")&&<OrderHandling
         order={o}
         storage={section==="storage"}

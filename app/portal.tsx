@@ -20,6 +20,7 @@ import { AdminMeasurementTemplatesDesk } from "./admin-measurement-templates";
 import { AdminReportTemplatesDesk } from "./admin-report-templates";
 import { AdminPricingDesk } from "./admin-pricing";
 import { AdminShippingRatesDesk } from "./admin-shipping-rates";
+import { AdminStoragePolicyDesk } from "./admin-storage-policy";
 import { PublicShippingCalculator } from "./public-shipping-calculator";
 import { AdminTranslationsDesk } from "./admin-translations";
 import { AdminWebsiteDesk } from "./admin-website";
@@ -179,6 +180,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="admin-report-templates") content=<AdminReportTemplatesDesk actor={a}/>;
   else if(route.view==="admin-pricing") content=<AdminPricingDesk actor={a}/>;
   else if(route.view==="admin-shipping-rates") content=<AdminShippingRatesDesk actor={a}/>;
+  else if(route.view==="admin-storage-policy") content=<AdminStoragePolicyDesk actor={a}/>;
   else if(route.view==="admin-website") content=<AdminWebsiteDesk actor={a}/>;
   else if(route.view==="admin-inquiries") content=<AdminInquiriesDesk actor={a}/>;
   else if(route.view==="admin-instructions") content=<AdminInstructionsDesk actor={a}/>;
