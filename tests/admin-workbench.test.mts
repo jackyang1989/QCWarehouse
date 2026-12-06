@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { after, before, test } from "node:test";
 import sharp from "sharp";
+import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
 const target = process.env.TEST_DATABASE_URL;
 assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
@@ -31,7 +32,7 @@ const { sampleCode } = await import("../packages/core/common");
 before(async () => {
   const actual = await pool.query<{ name: string }>("select current_database() name");
   assert.equal(actual.rows[0].name, databaseName, "Connected to a different database than expected.");
-  await pool.query("drop schema if exists public cascade; create schema public;");
+  await resetTestPublicSchema(pool);
   for (const args of [
     ["--env-file-if-exists=.env", "scripts/migrate.mjs"],
     ["--env-file-if-exists=.env", "--import", "tsx", "scripts/demo.ts"],

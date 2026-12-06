@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
+import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
 const target = process.env.TEST_DATABASE_URL;
 assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
@@ -109,7 +110,7 @@ let staffSupportId = "";
 before(async () => {
   const actual = await pool.query<{ name: string }>("select current_database() name");
   assert.equal(actual.rows[0].name, databaseName);
-  await pool.query("drop schema if exists public cascade; create schema public;");
+  await resetTestPublicSchema(pool);
   for (const args of [
     ["--env-file-if-exists=.env", "scripts/migrate.mjs"],
     ["--env-file-if-exists=.env", "--import", "tsx", "scripts/demo.ts"],

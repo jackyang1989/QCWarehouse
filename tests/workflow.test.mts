@@ -9,6 +9,7 @@ import Stripe from "stripe";
 import { assertCoreCoverage, assertCoreResponse } from "./core-responses";
 import { canOpenStaffPage, customerDestination, resolvePortalRoute, staffDestination, staffTabs } from "../packages/core/portal-routes";
 import { assertIdempotencyContract, authorizeOwnerBootstrap } from "../packages/core/authz-contract";
+import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
 const target=process.env.TEST_DATABASE_URL;
 assert(target,"Set TEST_DATABASE_URL to an isolated qcw_test database.");
@@ -37,7 +38,7 @@ const newSampleCode=()=>`S${fixtureSampleSequence++}`;
 before(async()=>{
   const actual=await pool.query<{name:string}>("select current_database() name");
   assert.equal(actual.rows[0].name,databaseName,"Connected to a different database than expected.");
-  await pool.query("drop schema if exists public cascade; create schema public;");
+  await resetTestPublicSchema(pool);
   for(const args of [["--env-file-if-exists=.env","scripts/migrate.mjs"],["--env-file-if-exists=.env","--import","tsx","scripts/demo.ts"]])
     execFileSync(process.execPath,args,{env:process.env,stdio:"pipe"});
   await pool.query(readFileSync(new URL("./shadow-categories.sql",import.meta.url),"utf8"));
