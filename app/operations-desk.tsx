@@ -48,13 +48,15 @@ export function OperationsDesk() {
     {!data&&!error&&<p role="status">正在读取失败队列…</p>}
     {data&&!error&&<Panel title="失败待处理作业队列" subtitle="所有受控重试均携带原乐观锁尝试次数 (attempts) 校验，避免并发重复重排。" badge={<button type="button" className="button sm" onClick={reload}>刷新作业状态</button>}>
       {!data.rows.length&&<Empty>当前没有可重排的失败作业。</Empty>}
-      {data.rows.map((job:Row)=><details className="card" key={job.id+"-"+job.attempts}>
+      {data.rows.map((job:Row)=>{
+        const maxAtt=job.max_attempts??data.max_attempts;
+        return <details className="card" key={job.id+"-"+job.attempts}>
         <summary><span className="code">#{job.id}</span> · {jobNames[job.type]??job.type} · <Tag>
-          {job.attempts>=data.max_attempts?"自动重试已耗尽":"等待自动重试"}
+          {job.attempts>=maxAtt?"自动重试已耗尽":"等待自动重试"}
         </Tag></summary>
         <p className="small muted" style={{margin:"8px 0"}}>{jobSafetyNotes[job.type]??"幂等通知作业：若目标邮箱处于硬退信/投诉抑制状态将自动拦截外发。"}</p>
         <Table headers={["已尝试","最近错误码","下一自动重试","关联订单"]} rows={[[
-          job.attempts,job.last_error??"—",job.attempts>=data.max_attempts?"等待人工恢复":stamp(job.next_attempt_at),
+          `${job.attempts} / ${maxAtt}`,job.last_error??"—",job.attempts>=maxAtt?"等待人工恢复":stamp(job.next_attempt_at),
           job.order_number?<Link href={"/admin/orders/"+job.order_number}>{job.order_number}</Link>:"—",
         ]]}/>
         <Form label="重新安排原作业" run={async fields=>{
@@ -67,7 +69,8 @@ export function OperationsDesk() {
             throw e;
           }
         }}><label>修复内容与重排依据<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>
-      </details>)}
+      </details>;
+      })}
     </Panel>}
     <Panel title="邮件投递状态与退信抑制监测">
       <StatusBanner tone="info" title="发送语义严格区分（禁止将「通道受理」等同于「客户收妥」）">
@@ -113,6 +116,7 @@ export function OperationsDesk() {
     {scheduled&&<p className="notice" role="status">作业 #{scheduled} 已重新排队，处理结果请刷新核对。</p>}
     {retriedEmail&&<p className="notice" role="status">邮件记录 {retriedEmail} 已创建新投递尝试并加入队列。</p>}
     {reauth&&<p className="notice"><Link href="/staff/login?next=%2Fadmin%2Foperations">重新验证员工身份后继续</Link></p>}
+    <WorkerPoolRuntimePanel/>
     <SystemHealthAndRecoveryPanel/>
     <LaunchReadinessAndRehearsalPanel/>
   </>;
@@ -356,4 +360,150 @@ function LaunchReadinessAndRehearsalPanel() {
   <AdminCaptureVerificationPanel/>
   <AdminCaptureChannelsPanel/>
   </>;
+}
+
+function WorkerPoolRuntimePanel() {
+  const overview = useLoad("/staff/admin/jobs/overview");
+  const d = overview.data;
+  const [opMsg, setOpMsg] = useState<string>();
+  const [opErr, setOpErr] = useState<string>();
+
+  const runSchedAction = async (jobKey: string, action: "pause" | "resume" | "run-now") => {
+    setOpErr(undefined);
+    try {
+      const payload = action === "pause"
+        ? { reason: "Paused from Operations Console" }
+        : { reason: "Triggered from Operations Console" };
+      await request(`/staff/admin/jobs/schedules/${jobKey}/${action}`, "POST", payload);
+      setOpMsg(`定时任务 ${jobKey} 操作 (${action}) 已执行。`);
+      overview.reload();
+    } catch (e) {
+      setOpErr(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  return (
+    <Panel
+      title="多池 Worker 运行时、心跳、死信与定时调度控制台"
+      subtitle="隔离 5 级执行池防止批翻/视频/渲染阻塞支付与通知；支持失租回收监测、unknown_outcome 外部对账与 10 类定时任务单实例检查点。"
+      badge={<button type="button" className="button sm" onClick={overview.reload}>刷新运行池</button>}
+    >
+      {overview.error && <ErrorBlock error={overview.error} />}
+      {opErr && <ErrorBlock error={opErr} />}
+      {opMsg && <p className="notice" role="status">{opMsg}</p>}
+      {d && (
+        <>
+          <div className="metric-strip" aria-label="多池实时队列概览">
+            <div className="metric">
+              <span>全站维护暂停</span>
+              <strong>{d.maintenance_mode ? "已暂停定时副作用" : "正常运行中"}</strong>
+              <small>渲染 {d.secondary_queues?.render_pending ?? 0} · OCR {d.secondary_queues?.ocr_pending ?? 0}</small>
+            </div>
+            <div className="metric">
+              <span>AI 翻译 / 隐私归档 / WA</span>
+              <strong>{d.secondary_queues?.ai_pending ?? 0} / {d.secondary_queues?.privacy_pending ?? 0} / {d.secondary_queues?.wa_queued ?? 0}</strong>
+              <small>独立分池隔离执行</small>
+            </div>
+            <div className="metric">
+              <span>活跃心跳进程</span>
+              <strong>{(d.heartbeats ?? []).length}</strong>
+              <small>含 5 执行池与 Scheduler</small>
+            </div>
+            <div className="metric">
+              <span>待处置 / Unknown 作业</span>
+              <strong>{(d.actionable_jobs ?? []).length}</strong>
+              <small>已脱敏载荷 + 业务跳转</small>
+            </div>
+          </div>
+
+          <Table
+            headers={["执行池", "优先级", "活跃租约 / 并发上限", "待跑 / 重试中", "死信 / Unknown", "24h 完成 / 最老等待"]}
+            rows={(d.pools ?? []).map((p: Row) => [
+              <span key="p" className="code">{p.pool}</span>,
+              p.priority,
+              `${p.leased_active_count ?? 0} / ${p.max_concurrency}`,
+              `${p.pending_count ?? 0} / ${p.retry_wait_count ?? 0}`,
+              `${p.exhausted_count ?? 0} / ${p.unknown_outcome_count ?? 0}`,
+              `${p.completed_last_24h ?? 0} · ${p.oldest_pending_age_seconds ?? 0}s`,
+            ])}
+          />
+
+          <div className="ops-columns" style={{ marginTop: 12 }}>
+            <div>
+              <Table
+                headers={["Worker ID", "所属池", "状态", "活跃 / 上限", "RSS / Heap (MB)", "最近心跳"]}
+                rows={(d.heartbeats ?? []).map((h: Row) => [
+                  <span key="w" className="code">{h.worker_id}</span>,
+                  h.pool,
+                  <Tag key="s">{h.status}</Tag>,
+                  `${h.active_jobs} / ${h.max_concurrency}`,
+                  `${h.rss_mb} / ${h.heap_used_mb}`,
+                  stamp(h.last_heartbeat_at),
+                ])}
+                empty="暂无 Worker 心跳记录。"
+              />
+            </div>
+
+            <div>
+              <Table
+                headers={["定时任务", "池", "周期", "状态 / 漏跑", "上次影响 / 耗时", "操作"]}
+                rows={(d.scheduled_jobs ?? []).map((s: Row) => [
+                  <span key="k" className="code">{s.job_key}</span>,
+                  s.pool,
+                  `${s.interval_seconds}s`,
+                  <span>{s.paused ? "paused" : s.last_status} (missed:{s.missed_runs_detected ?? 0})</span>,
+                  `${s.last_affected_count ?? 0} (${s.last_duration_ms ?? 0}ms)`,
+                  <div className="actions" key="a">
+                    {s.paused
+                      ? <button type="button" className="button sm" onClick={() => runSchedAction(s.job_key, "resume")}>恢复</button>
+                      : <button type="button" className="button sm" onClick={() => runSchedAction(s.job_key, "pause")}>暂停</button>}
+                    {!s.paused && (
+                      <button type="button" className="button sm" onClick={() => runSchedAction(s.job_key, "run-now")}>立即触发</button>
+                    )}
+                  </div>,
+                ])}
+              />
+            </div>
+          </div>
+
+          {(d.actionable_jobs ?? []).map((j: Row) => (
+            <details className="card" key={"op-" + j.id}>
+              <summary>
+                <span className="code">#{j.id}</span> · {j.type} · 池 <span className="code">{j.pool}</span> · 结果态 <Tag>{j.outcome_state}</Tag> · 尝试 {j.attempts}
+              </summary>
+              <p className="small muted">脱敏摘要：<span className="code">{JSON.stringify(j.payload_summary ?? {})}</span>{j.business_link ? <> · <Link href={j.business_link}>跳转关联业务模块 →</Link></> : null}</p>
+              {j.outcome_state === "unknown_outcome" ? (
+                <Form label="外部状态对账与授权（禁止盲目重放）" run={async (f) => {
+                  await request(`/staff/admin/jobs/${j.id}/reconcile-unknown`, "POST", {
+                    external_status: text(f, "external_status"),
+                    operator_approved_replay: f.get("operator_approved_replay") === "on",
+                    evidence_note: text(f, "evidence_note"),
+                  });
+                  overview.reload();
+                }}>
+                  <label>外部实际状态<select name="external_status" defaultValue="confirmed_applied">
+                    <option value="confirmed_applied">外部已确认完成（confirmed_applied）</option>
+                    <option value="confirmed_not_sent">外部确认未执行（confirmed_not_sent）</option>
+                    <option value="still_unknown">仍未明（still_unknown）</option>
+                  </select></label>
+                  <label><input type="checkbox" name="operator_approved_replay" /> 人工已复核并显式批准安全重放</label>
+                  <label>对账凭据说明<input name="evidence_note" required minLength={4} /></label>
+                </Form>
+              ) : (
+                <Form label="受控取消该滞留/死信作业" run={async (f) => {
+                  await request(`/staff/admin/jobs/${j.id}/cancel`, "POST", {
+                    reason: text(f, "reason"),
+                    expected_attempts: j.attempts,
+                  });
+                  overview.reload();
+                }}>
+                  <label>取消原因与审计说明<input name="reason" required minLength={4} /></label>
+                </Form>
+              )}
+            </details>
+          ))}
+        </>
+      )}
+    </Panel>
+  );
 }

@@ -573,6 +573,11 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.SITE_NOT_ACCEPTING_ORDERS", "New order submissions are temporarily paused by site maintenance configuration. Existing orders, reports, billing, and tickets remain accessible.", "全站新单提交当前已由运维配置暂停，已提交订单、报告、账单与客服工单仍可正常访问。"),
   entry("error.INVALID_REGION_REFERENCE", "The selected region or warehouse ID does not reference an active published administrative region.", "所选地区或仓库编码未关联当前已激活的正式行政区划或仓库实体。"),
   entry("error.CONFIG_VERSION_NOT_FOUND", "Requested configuration version record could not be found.", "未找到指定的配置版本历史记录。"),
+  entry("error.UNKNOWN_OUTCOME_REQUIRES_RECONCILE", "External side-effect outcome is unknown; verify the upstream provider status via /reconcile-unknown before replaying.", "外部渠道操作结果处于未知状态，严禁盲目重放或取消，请先核对外部实况后完成对账。"),
+  entry("error.JOB_ALREADY_CANCELLED", "This background job has already been cancelled and cannot be modified.", "该后台异步作业已被管理员取消，无法再次重排或重复取消。"),
+  entry("error.SCHEDULE_JOB_PAUSED", "This scheduled job is currently paused; resume it before manual execution.", "当前定时任务处于暂停状态，请先恢复调度后再手动触发。"),
+  entry("error.SCHEDULE_JOB_NOT_FOUND", "The requested scheduled job key does not exist.", "未找到指定的定时调度任务标识。"),
+  entry("error.STALE_QUEUE_LEASE", "Worker lease expired or was reclaimed before completion commit.", "Worker 执行租约已过期或已被其他健康节点接管，本次陈旧提交已安全回滚。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

@@ -8,7 +8,8 @@ import { transaction, pool, type DB } from "../db";
 import { actorFrom, appOrigin, closeCustomerAccount, completeRegistration, confirmBackupEmail, confirmEmailChange, cookie, csrfCookie, csrfTokenFor, currentTerms, customerPreferences, decideAccountRecovery, demoSwitchAccount, executeAccountRecovery, finishProvider, getCookie, linkProviderIdentity, listIdentities, listSessions, pendingProvider, publicPolicy, readAccountRecoveryStatus, readRecoveryProgress, reportDownloadSignature, reportShareToken, requestAccountRecovery, requestBackupEmail, requestEmailChange, requestIdentityRemoval, revokeOtherSessions, revokeSession, runOtpVerification, staffSignIn, staffUpdateUserRoles, staffUpdateUserStatus, startCustomerReauth, startOtp, startProvider, startProviderAccountRefresh, unlinkIdentity, updateCustomerPreferences, verifyCsrfToken, verifyCustomerReauth, verifyOtp, verifyReportDownload } from "./auth";
 import { Problem, audit, guard, hash, idempotent, isDemo, lock, one, organization, role, uuid, type Actor } from "./common";
 import { integrationPreflight, signInMethods } from "./integrations";
-import { failedJobs, retryFailedJob } from "./worker";
+import { failedJobs, retryFailedJob, triggerScheduledJobNow } from "./worker";
+import { cancelOutboxJob, getWorkerOperationsOverview, pauseScheduledJob, reconcileUnknownOutcomeOutboxJob, resumeScheduledJob } from "./worker-runtime";
 import { quotePolicy, quotePolicyInput, saveQuotePolicy } from "./quote-policy";
 import { customerEmailDeliveryStatus, createNotificationTemplateDraft, emailChannelReadiness, listNotificationTemplates, publishNotificationTemplate, receivePostmarkWebhook, receiveResendWebhook, retryEmailDelivery, staffEmailDeliveries } from "./email";
 import { adminCommunicationHistoryQuerySchema, getAdminCommunicationDetail, getCustomerNotificationDetail, getStaffNotificationDetail, listAdminCommunicationHistory, listStaffInbox, markAllStaffInboxRead, markStaffInboxRead, runLegacyReconciliation, staffNotificationQuerySchema } from "./communications";
@@ -1374,11 +1375,48 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return json(await transaction(db=>readAudit(db,actorRequired(actor),filters)));
   }
   if(method==="GET"&&path==="/staff/admin/jobs") return json(await transaction(db=>failedJobs(db,actorRequired(actor))));
+  if(method==="GET"&&path==="/staff/admin/jobs/overview") {
+    return json(await transaction(db=>getWorkerOperationsOverview(db,actorRequired(actor))));
+  }
   const retryJob=path.match(/^\/staff\/admin\/jobs\/([0-9]+)\/retry$/);
   if(method==="POST"&&retryJob) {
     const id=z.string().regex(/^[1-9][0-9]{0,18}$/).refine(v=>BigInt(v)<=9223372036854775807n).parse(retryJob[1]);
     return extraWrite(req,path,actor,z.object({attempts:z.number().int().positive(),reason:z.string().trim().min(4).max(1000)}).strict(),
       (db,a,b)=>retryFailedJob(db,a,id,b.attempts,b.reason,hash(getCookie(req,"session"))));
+  }
+  const cancelJob=path.match(/^\/staff\/admin\/jobs\/([0-9]+)\/cancel$/);
+  if(method==="POST"&&cancelJob) {
+    const id=z.string().regex(/^[1-9][0-9]{0,18}$/).refine(v=>BigInt(v)<=9223372036854775807n).parse(cancelJob[1]);
+    return extraWrite(req,path,actor,z.object({
+      reason:z.string().trim().min(4).max(1000),
+      expected_attempts:z.number().int().min(0).optional(),
+    }).strict(),
+      (db,a,b)=>cancelOutboxJob(db,a,id,b.reason,hash(getCookie(req,"session")),b.expected_attempts));
+  }
+  const reconcileUnknownJob=path.match(/^\/staff\/admin\/jobs\/([0-9]+)\/reconcile-unknown$/);
+  if(method==="POST"&&reconcileUnknownJob) {
+    const id=z.string().regex(/^[1-9][0-9]{0,18}$/).refine(v=>BigInt(v)<=9223372036854775807n).parse(reconcileUnknownJob[1]);
+    return extraWrite(req,path,actor,z.object({
+      external_status:z.enum(["confirmed_applied","confirmed_not_sent","still_unknown"]),
+      operator_approved_replay:z.boolean().optional(),
+      evidence_note:z.string().trim().min(4).max(1000),
+    }).strict(),
+      (db,a,b)=>reconcileUnknownOutcomeOutboxJob(db,a,id,b,hash(getCookie(req,"session"))));
+  }
+  const schedPause=path.match(/^\/staff\/admin\/jobs\/schedules\/([a-z0-9_]+)\/pause$/i);
+  if(method==="POST"&&schedPause) {
+    return extraWrite(req,path,actor,z.object({reason:z.string().trim().min(2).max(500)}).strict(),
+      (db,a,b)=>pauseScheduledJob(db,a,schedPause[1],b.reason,hash(getCookie(req,"session"))));
+  }
+  const schedResume=path.match(/^\/staff\/admin\/jobs\/schedules\/([a-z0-9_]+)\/resume$/i);
+  if(method==="POST"&&schedResume) {
+    return extraWrite(req,path,actor,z.object({reason:z.string().trim().min(2).max(500).optional()}).strict(),
+      (db,a,b)=>resumeScheduledJob(db,a,schedResume[1],b.reason??"Resumed by operator",hash(getCookie(req,"session"))));
+  }
+  const schedRunNow=path.match(/^\/staff\/admin\/jobs\/schedules\/([a-z0-9_]+)\/run-now$/i);
+  if(method==="POST"&&schedRunNow) {
+    return extraWrite(req,path,actor,z.object({reason:z.string().trim().min(2).max(500).optional()}).strict(),
+      async (_db,a,b)=>triggerScheduledJobNow(a,schedRunNow[1],b.reason??"Manual trigger",hash(getCookie(req,"session"))));
   }
   if(method==="GET"&&path==="/staff/admin/email-deliveries") {
     const state=url.searchParams.get("state")?.trim()||null;

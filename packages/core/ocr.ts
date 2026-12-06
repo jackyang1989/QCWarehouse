@@ -1016,16 +1016,18 @@ async function finalizeJobExecution(
     storage_object_id: string | null;
   },
   outcome: Awaited<ReturnType<typeof executePreparedOcrPipeline>>,
-  options?: { abortIfCancelled?: boolean },
+  options?: { abortIfCancelled?: boolean; managedByOutboxWorker?: boolean },
 ) {
   if (options?.abortIfCancelled) {
     const current = await one<{ state: string }>(db, "select state from ocr_jobs where id=$1 for update", [jobId]);
     if (current.state === "canceled") {
-      await db.query(
-        `update outbox_events set processed_at = coalesce(processed_at, now())
-         where type = 'ocr.extract' and payload->>'job_id' = $1 and processed_at is null`,
-        [jobId],
-      );
+      if (!options?.managedByOutboxWorker) {
+        await db.query(
+          `update outbox_events set processed_at = coalesce(processed_at, now())
+           where type = 'ocr.extract' and payload->>'job_id' = $1 and processed_at is null`,
+          [jobId],
+        );
+      }
       return getOcrJobRaw(db, jobId);
     }
   }
@@ -1123,11 +1125,13 @@ async function finalizeJobExecution(
     );
   }
 
-  await db.query(
-    `update outbox_events set processed_at = coalesce(processed_at, now())
-     where type = 'ocr.extract' and payload->>'job_id' = $1 and processed_at is null`,
-    [jobId],
-  );
+  if (!options?.managedByOutboxWorker) {
+    await db.query(
+      `update outbox_events set processed_at = coalesce(processed_at, now())
+       where type = 'ocr.extract' and payload->>'job_id' = $1 and processed_at is null`,
+      [jobId],
+    );
+  }
 
   await recordIntegrationEvent(db, {
     provider_key: stage1.provider_key,
@@ -1150,7 +1154,7 @@ async function finalizeJobExecution(
  * Worker-safe isolated OCR job runner: keeps Postgres row locks ONLY in tiny Phase 1 & Phase 3 transactions
  * so slow OCR subprocess or remote HTTPS calls NEVER hold database locks (TASK-238A / §54).
  */
-export async function runOcrJobIsolated(jobId: string) {
+export async function runOcrJobIsolated(jobId: string, opts?: { managedByOutboxWorker?: boolean }) {
   const prep = await transaction(async (db) => {
     const job = await one<{
       id: string;
@@ -1215,11 +1219,13 @@ export async function runOcrJobIsolated(jobId: string) {
          where id = $1`,
         [jobId],
       );
-      await db.query(
-        `update outbox_events set processed_at = coalesce(processed_at, now())
-         where type = 'ocr.extract' and payload->>'job_id' = $1 and processed_at is null`,
-        [jobId],
-      );
+      if (!opts?.managedByOutboxWorker) {
+        await db.query(
+          `update outbox_events set processed_at = coalesce(processed_at, now())
+           where type = 'ocr.extract' and payload->>'job_id' = $1 and processed_at is null`,
+          [jobId],
+        );
+      }
       return getOcrJobRaw(db, jobId);
     });
   }
@@ -1245,7 +1251,7 @@ export async function runOcrJobIsolated(jobId: string) {
           storage_object_id: locator.storageObj?.id ?? job.storage_object_id,
         },
         outcome,
-        { abortIfCancelled: true },
+        { abortIfCancelled: true, managedByOutboxWorker: opts?.managedByOutboxWorker },
       ),
     );
   } catch (err) {
@@ -1283,11 +1289,13 @@ export async function runOcrJobIsolated(jobId: string) {
           actor_id: job.created_by,
         });
       }
-      await db.query(
-        `update outbox_events set processed_at = coalesce(processed_at, now()), last_error = $2
-         where type = 'ocr.extract' and payload->>'job_id' = $1 and processed_at is null`,
-        [jobId, errCode],
-      );
+      if (!opts?.managedByOutboxWorker) {
+        await db.query(
+          `update outbox_events set processed_at = coalesce(processed_at, now()), last_error = $2
+           where type = 'ocr.extract' and payload->>'job_id' = $1 and processed_at is null`,
+          [jobId, errCode],
+        );
+      }
       return getOcrJobRaw(db, jobId);
     });
   }
