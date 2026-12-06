@@ -567,6 +567,12 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.RECONCILIATION_SOD_REQUIRED", "Manual exception disposition requires an independent second reviewer or approver.", "人工例外结案须满足独立双人复核/审批职责分离约束。"),
   entry("error.CROSS_MERCHANT_DRIFT_DETECTED", "Billing statement items span multiple legal entities, merchant accounts, or currencies.", "当前账单存在跨主体、跨商户账户或跨币种混装漂移，请按单商户核对。"),
   entry("error.ENTITY_GRAPH_UNAVAILABLE", "Unable to build cross-entity trace graph for the requested identifier.", "无法为指定业务对象标识构建跨端双向关联链路。"),
+  entry("error.CONFIG_SAFETY_BASELINE_IMMUTABLE", "Security, tenant isolation, QA review, secret, and env keys cannot be modified via business configuration.", "安全、租户隔离、独立质检复核、密钥或环境变量属于不可变安全底线，严禁通过业务配置修改。"),
+  entry("error.CONFIG_KEY_UNSUPPORTED", "This configuration key is not registered in the governed Config Inventory schema.", "该配置键未纳入受控配置清单（Config Inventory），请前往对应权威领域工作台修改。"),
+  entry("error.CONFIG_SOD_REQUIRED", "Publishing or rolling back sensitive configuration changes requires a second active super_admin approval.", "敏感配置变更的发布或回滚须由另一名在岗超级管理员完成双人审批（SoD）。"),
+  entry("error.SITE_NOT_ACCEPTING_ORDERS", "New order submissions are temporarily paused by site maintenance configuration. Existing orders, reports, billing, and tickets remain accessible.", "全站新单提交当前已由运维配置暂停，已提交订单、报告、账单与客服工单仍可正常访问。"),
+  entry("error.INVALID_REGION_REFERENCE", "The selected region or warehouse ID does not reference an active published administrative region.", "所选地区或仓库编码未关联当前已激活的正式行政区划或仓库实体。"),
+  entry("error.CONFIG_VERSION_NOT_FOUND", "Requested configuration version record could not be found.", "未找到指定的配置版本历史记录。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

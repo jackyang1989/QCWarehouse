@@ -24,6 +24,7 @@ import { AdminDispositionsWorkbench, AdminIncidentsWorkbench, AdminOverviewDashb
 import { BilingualEntityPanel } from "./bilingual-editor";
 import { OperationNoteList, OperationNotes } from "./operation-notes";
 import { operationNoteLimit } from "../packages/core/order-note-limits";
+import { GlobalConfigInventoryDesk } from "./admin-config-inventory";
 
 function generateRandomSampleCode():string {
   const buf=new Uint32Array(1);
@@ -2166,7 +2167,7 @@ const LEGAL_KIND_ZH: Record<string, string> = {
 
 export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:boolean}) {
   const {data,error,reload}=useLoad("/staff/admin/desk"),terms=useLoad("/public/terms");
-  const [configTab,setConfigTab]=useState<"addresses"|"quote_policy"|"calendar">("addresses");
+  const [configTab,setConfigTab]=useState<"addresses"|"quote_policy"|"calendar"|"inventory">("addresses");
   const [catalogTab,setCatalogTab]=useState<"categories"|"offers">("categories");
   const [previewLegal,setPreviewLegal]=useState<Row|null>(null);
   const [previewTemplate,setPreviewTemplate]=useState<Row|null>(null);
@@ -2236,6 +2237,7 @@ export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:b
           {id:"addresses",label:"收货公仓地址版本",count:(data.addresses??[]).length},
           {id:"quote_policy",label:"报价有效期规则"},
           {id:"calendar",label:"工作日历与 SLA 节假日"},
+          {id:"inventory",label:"28域配置总览与治理",count:28},
         ]}
       />
       {configTab==="addresses"&&<>
@@ -2273,23 +2275,27 @@ export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:b
           />
           <hr className="divider"/>
           <Form label="新增公共收件仓址版本" run={async f=>{
+            const regionId=text(f,"region_id").trim();
             await request("/staff/admin/warehouse-addresses","POST",{
               address_zh:text(f,"address_zh"),
               address_en:text(f,"address_en"),
               contact_name:text(f,"contact_name"),
               contact_phone:text(f,"contact_phone"),
               is_default:text(f,"is_default")==="true",
+              ...(regionId?{region_id:regionId}:{}),
             });
             reload();
           }}>
             <Field name="address_zh" label="中文地址（含专属码占位提示）"/><Field name="address_en" label="英文参考地址"/>
             <Field name="contact_name" label="仓库收件人"/><Field name="contact_phone" label="仓库电话"/>
+            <Field name="region_id" label="绑定有效行政区划 Region UUID（可选，校验激活区划）"/>
             <Select name="is_default" label="生效策略" choices={[{id:"true",label:"立即设为唯一默认公仓"},{id:"false",label:"先作为候选地址保存"}]}/>
           </Form>
         </Panel>
       </>}
       {configTab==="quote_policy"&&<QuotePolicyEditor policy={data.quote_policy} onSave={reload}/>}
       {configTab==="calendar"&&<BusinessCalendarEditor calendar={data.calendar} onSave={reload}/>}
+      {configTab==="inventory"&&<GlobalConfigInventoryDesk onSaved={reload}/>}
     </>}
 
     {page==="legal"&&superAdmin&&<>

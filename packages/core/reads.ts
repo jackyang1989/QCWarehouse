@@ -15,6 +15,7 @@ import { quotePolicy } from "./quote-policy";
 import { itemInspectionStageSql } from "./inspection-stage";
 import { orderOperationNotes } from "./order-operation-notes";
 import { effectiveLaunchMode } from "./operations";
+import { getSiteMaintenanceNotice } from "./global-config-inventory";
 
 const inventoryJoins=`from warehouse_items w
     left join order_line_item_links a on a.item_id=w.id and a.unlinked_at is null
@@ -607,9 +608,10 @@ export async function customerDesk(db:DB,actor:Actor,includeItems=true,focusedCh
       and e.after->>'previous_default_address_id' is not null and e.at>=p.created_at
     order by e.at desc limit 1`,[profile.warehouse_address?.id??null,actor.id])).rows[0];
   const charges=await bills(db,actor,focusedCharge,chargePage);
+  const maintenance_notice=await getSiteMaintenanceNotice(db);
   return {summary,orders,advices,shipments,quotes,inspectionQuotes,batches,active_batches,recent_destinations,reports,tickets,
     refunds:refundPage?refunds.slice(0,billingPageSize):refunds,notices,references,
-    profile,warehouse_address_changed_at:addressChange?.at??null,email_delivery:await customerEmailDeliveryStatus(db,actor),
+    maintenance_notice,profile,warehouse_address_changed_at:addressChange?.at??null,email_delivery:await customerEmailDeliveryStatus(db,actor),
     items:includeItems?await items(db,actor):[],bills:chargePage?charges.slice(0,billingPageSize):charges,
     ...(chargePage?{has_more_charges:charges.length>billingPageSize}:{}),
     ...(refundPage?{has_more_refunds:refunds.length>billingPageSize}:{})};
@@ -1257,7 +1259,7 @@ export async function adminDesk(db:DB,actor:Actor) {
       where user_id=$1 and template='warehouse.address_required'
       and not exists(select 1 from warehouse_addresses where is_default and active) limit 1`,[actor.id])).rowCount===1:false,
     addresses:actor.roles.includes("super_admin")?(await db.query(
-      `select w.id,w.address_zh,w.address_en,w.contact_name,w.contact_phone,w.active,w.is_default,w.created_at,
+      `select w.id,w.address_zh,w.address_en,w.contact_name,w.contact_phone,w.active,w.is_default,w.region_id,w.warehouse_id,w.created_at,
               (select count(*)::int from package_advices pa where pa.address_id=w.id) advice_count
        from warehouse_addresses w
        order by w.is_default desc,w.active desc,w.created_at desc`

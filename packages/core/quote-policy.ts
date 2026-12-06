@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
 import { audit, guard, lock, one, role, type Actor } from "./common";
+import { recordDirectConfigPublishVersion } from "./global-config-inventory";
 
 const key="quotes.validity";
 const minutes=z.number().int().min(30).max(43_200);
@@ -29,6 +30,14 @@ export async function saveQuotePolicy(db:DB,actor:Actor,input:z.infer<typeof quo
   await one(db,`insert into app_config(key,value,updated_by,updated_at) values($1,$2,$3,clock_timestamp())
     on conflict(key) do update set value=excluded.value,updated_by=excluded.updated_by,
       updated_at=greatest(excluded.updated_at,app_config.updated_at+interval '1 millisecond') returning key`,[key,next,actor.id]);
+  const {updated_at: _prevTs, ...prevVal} = previous;
+  await recordDirectConfigPublishVersion(db, actor, {
+    key,
+    domain_id: "customer_quotes",
+    value: next,
+    previous_value: prevVal,
+    reason: "Updated quote validity policy",
+  });
   await audit(db,actor,"update_quote_policy","app_config",null,{previous,next});
   return quotePolicy(db);
 }

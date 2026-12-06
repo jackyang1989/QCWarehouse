@@ -13,6 +13,7 @@ import {
   type CartCommerceLocale,
 } from "./commerce-cart";
 import { assertBenchmarkCallableForMatching } from "./golden-sample-contract";
+import { assertSiteAcceptingOrders } from "./global-config-inventory";
 import { stripeSettingsFromDb } from "./integrations";
 import { listCustomerPaymentChannels } from "./payment-providers";
 import { resolveMerchantStripeCredentials, resolvePrimaryActiveMerchant } from "./payment-merchants";
@@ -747,6 +748,9 @@ export async function executeCartPayment(
           "This commerce cart has expired or was released; start or reactivate a draft first.",
           409,
         );
+        if (!cartRow.converted_order_id) {
+          await assertSiteAcceptingOrders(db);
+        }
 
         if (cartRow.status === "converted" && cartRow.converted_order_id) {
           const existingOrder = await one<{

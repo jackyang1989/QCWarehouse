@@ -1,8 +1,9 @@
 import { z } from "zod";
 import type { DB } from "../db";
-import { requireCustomerActive } from "./auth";
+import { requireCustomerActive, requireStaffMfa } from "./auth";
 import { syncOrderSlaOnCancel, syncOrderSlaOnHold, syncOrderSlaOnResume } from "./capacity-sla-engine";
 import { audit, code, event, guard, hash, isDemo, lock, one, organization, revision, role, uuid, type Actor } from "./common";
+import { recordDirectConfigPublishVersion } from "./global-config-inventory";
 import { emailSettings, integrationPreflight, stripeSettingsFromDb } from "./integrations";
 import { demoTermsVersion, demoWarehouseAddressZh } from "./demo-fixtures";
 import { savePhoto } from "./intake";
@@ -379,24 +380,35 @@ export async function resumeOrder(db:DB,actor:Actor,id:string,reason:string) {
 export async function setAddress(
   db:DB,
   actor:Actor,
-  data:{address_zh:string;address_en:string;contact_name:string;contact_phone:string;is_default?:boolean}
+  data:{address_zh:string;address_en:string;contact_name:string;contact_phone:string;is_default?:boolean;region_id?:string;warehouse_id?:string}
 ) {
   role(actor,"super_admin");
   await lock(db,"warehouse_default_address");
+  if(data.region_id) {
+    const activeDataset=(await db.query<{id:string}>("select id from region_dataset_versions where status='active' limit 1")).rows[0];
+    const reg=activeDataset
+      ? (await db.query<{id:string}>("select id from regions where id=$1 and version_id=$2 and status='active' limit 1",[data.region_id,activeDataset.id])).rows[0]
+      : (await db.query<{id:string}>("select id from regions where id=$1 and status='active' limit 1",[data.region_id])).rows[0];
+    guard(reg,"INVALID_REGION_REFERENCE","region_id must reference an active region in the current active region dataset.",422);
+  }
+  if(data.warehouse_id) {
+    const wh=(await db.query<{id:string}>("select id from warehouses where id=$1 and status='active' limit 1",[data.warehouse_id])).rows[0];
+    guard(wh,"INVALID_REGION_REFERENCE","warehouse_id must reference an active warehouse.",422);
+  }
   const isDefault=data.is_default!==false;
   let previousDefault:string|undefined;
   if(isDefault) {
     previousDefault=(await db.query<{id:string}>("update warehouse_addresses set is_default=false where is_default returning id")).rows[0]?.id;
   }
-  const a=await one<{id:string;is_default:boolean;active:boolean}>(
+  const a=await one<{id:string;is_default:boolean;active:boolean;region_id:string|null;warehouse_id:string|null}>(
     db,
-    `insert into warehouse_addresses(id,address_zh,address_en,contact_name,contact_phone,active,is_default)
-     values($1,$2,$3,$4,$5,true,$6)
-     returning id,is_default,active`,
-    [uuid(),data.address_zh,data.address_en,data.contact_name,data.contact_phone,isDefault]
+    `insert into warehouse_addresses(id,address_zh,address_en,contact_name,contact_phone,active,is_default,region_id,warehouse_id)
+     values($1,$2,$3,$4,$5,true,$6,$7,$8)
+     returning id,is_default,active,region_id,warehouse_id`,
+    [uuid(),data.address_zh,data.address_en,data.contact_name,data.contact_phone,isDefault,data.region_id??null,data.warehouse_id??null]
   );
   await audit(db,actor,isDefault?"set_default_address":"create_warehouse_address","warehouse_addresses",a.id,
-    {is_default:a.is_default,active:a.active,previous_default_address_id:previousDefault});
+    {is_default:a.is_default,active:a.active,region_id:a.region_id,warehouse_id:a.warehouse_id,previous_default_address_id:previousDefault});
   return a;
 }
 
@@ -453,6 +465,8 @@ export async function updateBusinessCalendar(
   role(actor,"super_admin");
   const holidays=[...new Set(input.holidays.map(d=>d.trim()).filter(Boolean))].sort();
   const extraWorkdays=[...new Set((input.extra_workdays??[]).map(d=>d.trim()).filter(Boolean))].sort();
+  const prevHolRow=(await db.query<{value:unknown}>("select value from app_config where key='calendar.holidays'")).rows[0];
+  const prevWorkRow=(await db.query<{value:unknown}>("select value from app_config where key='calendar.extra_workdays'")).rows[0];
   await db.query(
     `insert into app_config(key,value,updated_by,updated_at)
      values('calendar.holidays',$1::jsonb,$2,now())
@@ -465,6 +479,20 @@ export async function updateBusinessCalendar(
      on conflict(key) do update set value=excluded.value,updated_by=excluded.updated_by,updated_at=now()`,
     [JSON.stringify(extraWorkdays),actor.id]
   );
+  await recordDirectConfigPublishVersion(db,actor,{
+    key:"calendar.holidays",
+    domain_id:"warehouse_calendar",
+    value:holidays,
+    previous_value:prevHolRow?prevHolRow.value:[],
+    reason:"Updated business calendar holidays",
+  });
+  await recordDirectConfigPublishVersion(db,actor,{
+    key:"calendar.extra_workdays",
+    domain_id:"warehouse_calendar",
+    value:extraWorkdays,
+    previous_value:prevWorkRow?prevWorkRow.value:[],
+    reason:"Updated business calendar extra workdays",
+  });
   await audit(db,actor,"update_business_calendar","app_config",null,{
     count:holidays.length,
     days:extraWorkdays.length,
@@ -1498,15 +1526,25 @@ export async function systemHealthAndBackupCheck(db:DB,actor:Actor) {
 export async function setDisposalExecutionSwitch(
   db:DB,
   actor:Actor,
-  input:{enabled:boolean;legal_policy_ref?:string}
+  input:{enabled:boolean;legal_policy_ref?:string},
+  sessionHash?:string,
 ) {
   role(actor,"super_admin");
+  if(sessionHash!==undefined) await requireStaffMfa(db,actor,sessionHash);
+  const prevRow=(await db.query<{value:unknown}>("select value from app_config where key='disposal.production_execution_enabled'")).rows[0];
   await db.query(
     `insert into app_config(key,value,updated_by,updated_at)
      values('disposal.production_execution_enabled',$1::jsonb,$2,now())
      on conflict(key) do update set value=excluded.value,updated_by=excluded.updated_by,updated_at=now()`,
     [JSON.stringify(Boolean(input.enabled)),actor.id]
   );
+  await recordDirectConfigPublishVersion(db,actor,{
+    key:"disposal.production_execution_enabled",
+    domain_id:"devices_ops",
+    value:Boolean(input.enabled),
+    previous_value:prevRow?prevRow.value:false,
+    reason:input.legal_policy_ref?.trim()||"Updated production disposal switch",
+  });
   await audit(db,actor,"set_disposal_execution_switch","app_config",null,{
     active:Boolean(input.enabled),
     reason:input.legal_policy_ref?.trim()??null,
@@ -1983,6 +2021,8 @@ export const staffSchemas={
     contact_name:z.string().min(1).max(100),
     contact_phone:z.string().min(5).max(30),
     is_default:z.boolean().optional(),
+    region_id:z.string().uuid().optional(),
+    warehouse_id:z.string().uuid().optional(),
   }),
   addressUpdate:z.object({
     is_default:z.boolean().optional(),

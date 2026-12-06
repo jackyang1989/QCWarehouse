@@ -3,6 +3,7 @@ import { z } from "zod";
 import { type DB } from "../db";
 import { audit, guard, lock, one, uuid, type Actor } from "./common";
 import { assertAllowedWording } from "./inspection";
+import { getStudioLightDescription } from "./global-config-inventory";
 import { resolveTaskWarehouseId } from "./inspection-workbench";
 import { assertWarehouseAccess } from "./label-templates";
 import { requireStaffPermission } from "./rbac-admin";
@@ -1628,11 +1629,14 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   const selectedQty = samplingPlan?.selected_qty ?? inspectedItemCodes.length;
   const uninspectedQty = samplingPlan?.uninspected_qty ?? uninspectedCustodyItems.length;
 
+  const studioLightDescription = await getStudioLightDescription(db);
+
   // 9. Assemble single canonical, locale-neutral frozen facts JSON
   const factsPayload: Record<string, unknown> = {
     schema_version: REPORT_FACT_SCHEMA_VERSION,
     report_kind: input.report_kind,
     business_report_code: br.report_code,
+    studio_light_description: studioLightDescription,
     scope: {
       org_id: line.org_id,
       order_id: line.order_id,

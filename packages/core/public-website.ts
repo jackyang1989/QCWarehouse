@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
 import { audit, guard, one, role, type Actor } from "./common";
+import { getSiteMaintenanceNotice } from "./global-config-inventory";
 import { localizePublicPath, type EnabledLocale } from "./locale-contract";
 
 export const PUBLIC_CONTACT_ADMIN_ROLES = ["super_admin", "support"] as const;
@@ -125,6 +126,7 @@ export const retiredRouteDeleteSchema = z.object({
 });
 
 export async function getPublicContactConfig(db: Pick<DB, "query">) {
+  const maintenanceNotice = await getSiteMaintenanceNotice(db);
   const row = (
     await db.query<Record<string, any>>(
       `select support_email, whatsapp_enabled, whatsapp_verified, whatsapp_number, whatsapp_url,
@@ -134,7 +136,7 @@ export async function getPublicContactConfig(db: Pick<DB, "query">) {
        where id='default'`,
     )
   ).rows[0];
-  if (!row) return { ...DEFAULT_PUBLIC_CONTACT_CONFIG };
+  if (!row) return { ...DEFAULT_PUBLIC_CONTACT_CONFIG, maintenance_notice: maintenanceNotice };
   const waNumber = typeof row.whatsapp_number === "string" ? row.whatsapp_number.trim() : "";
   const waUrl = typeof row.whatsapp_url === "string" ? row.whatsapp_url.trim() : "";
   const waVisible =
@@ -156,6 +158,7 @@ export async function getPublicContactConfig(db: Pick<DB, "query">) {
     widget_enabled: Boolean(row.widget_enabled),
     widget_notice_zh: String(row.widget_notice_zh),
     widget_notice_en: String(row.widget_notice_en),
+    maintenance_notice: maintenanceNotice,
     updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : null,
   };
 }

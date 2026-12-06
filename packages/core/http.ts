@@ -95,6 +95,15 @@ import {
   RECONCILIATION_DIMENSIONS,
   runSixDimReconciliationScan,
 } from "./six-dim-reconciliation";
+import {
+  approvePublishConfigVersion,
+  exportSanitizedConfigInventory,
+  getGlobalConfigInventory,
+  getGovernedConfigKeyDetail,
+  rollbackGovernedConfigKey,
+  runGlobalConfigConsistencyVerification,
+  saveGovernedConfigKey,
+} from "./global-config-inventory";
 import { amendReport, amendReportInput, approveReport, checkTaskCompleteness, createReportDispute, editReportRevision, findInspectionTaskByScan, readReport, recordResults, recordTaskShot, recordTaskStep, reportDesk, returnReport, revisionChanges, staffReport, startTask, submitReport, submitReportRevision, submitTask, taskDetail, translateReportCandidate } from "./inspection";
 import {
   autosaveWorkbenchMeasurements,
@@ -1838,7 +1847,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     witness_note:z.string().trim().max(1000).optional(),
   }),(db,a,b)=>executeDisposalCase(db,a,idSchema.parse(disposalExecute[1]),b));
   if(method==="POST" && path==="/staff/admin/disposal-execution-switch")
-    return extraWrite(req,path,actor,staffSchemas.disposalSwitch,setDisposalExecutionSwitch);
+    return extraWrite(req,path,actor,staffSchemas.disposalSwitch,(db,a,b)=>setDisposalExecutionSwitch(db,a,b,hash(getCookie(req,"session"))));
   if(method==="GET" && path==="/staff/admin/launch-readiness")
     return json(await transaction(db=>evaluateLaunchReadiness(db,actorRequired(actor))));
   if(method==="POST" && path==="/staff/admin/rehearsal-runs")
@@ -5623,7 +5632,50 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
 
   const privResp = await handleWave70PrivacyRoutes(req,path,url,actor);
   if(privResp) return privResp;
-  return handleWave71ReconciliationRoutes(req,path,url,actor);
+  const reconResp = await handleWave71ReconciliationRoutes(req,path,url,actor);
+  if(reconResp) return reconResp;
+  return handleWave72ConfigRoutes(req,path,url,actor);
+}
+
+async function handleWave72ConfigRoutes(req:Request,path:string,_url:URL,actor:Actor|null):Promise<Response|null> {
+  const method=req.method;
+  if(method==="GET" && path==="/staff/admin/config/inventory") {
+    return json(await transaction(db=>getGlobalConfigInventory(db,actorRequired(actor))));
+  }
+  if(method==="GET" && path==="/staff/admin/config/export") {
+    return json(await transaction(db=>exportSanitizedConfigInventory(db,actorRequired(actor))));
+  }
+  if(method==="POST" && path==="/staff/admin/config/verify") {
+    return extraWrite(req,path,actor,z.object({}).optional(),(db,a)=>runGlobalConfigConsistencyVerification(db,a),201);
+  }
+  const cfgApproveRoute=path.match(/^\/staff\/admin\/config\/([a-z0-9._-]+)\/versions\/([a-f0-9-]{36})\/approve$/i);
+  if(cfgApproveRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.object({note:z.string().trim().max(500).optional()}).optional(),
+      (db,a,b)=>approvePublishConfigVersion(db,a,decodeURIComponent(cfgApproveRoute[1]),idSchema.parse(cfgApproveRoute[2]),b,hash(getCookie(req,"session"))));
+  }
+  const cfgRollbackRoute=path.match(/^\/staff\/admin\/config\/([a-z0-9._-]+)\/rollback$/i);
+  if(cfgRollbackRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.object({
+      target_version_id:idSchema,
+      reason:z.string().trim().min(2).max(600),
+    }),(db,a,b)=>rollbackGovernedConfigKey(db,a,decodeURIComponent(cfgRollbackRoute[1]),b,hash(getCookie(req,"session"))));
+  }
+  const cfgKeyRoute=path.match(/^\/staff\/admin\/config\/([a-z0-9._-]+)$/i);
+  if(cfgKeyRoute) {
+    const keyName=decodeURIComponent(cfgKeyRoute[1]);
+    if(method==="GET") {
+      return json(await transaction(db=>getGovernedConfigKeyDetail(db,actorRequired(actor),keyName)));
+    }
+    if(method==="PUT" || method==="POST") {
+      return extraWrite(req,path,actor,z.object({
+        value:z.unknown(),
+        change_reason:z.string().trim().min(2).max(600),
+        mode:z.enum(["draft","publish"]).optional(),
+        expected_updated_at:z.string().nullable().optional(),
+      }),(db,a,b)=>saveGovernedConfigKey(db,a,keyName,b,hash(getCookie(req,"session"))));
+    }
+  }
+  return null;
 }
 
 async function handleWave71ReconciliationRoutes(req:Request,path:string,url:URL,actor:Actor|null):Promise<Response|null> {

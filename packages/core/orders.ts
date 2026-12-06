@@ -9,6 +9,7 @@ import { customerItemHandlingHoldSql } from "./storage";
 import { newQuoteValidity } from "./quote-policy";
 import { itemInspectionStageSql } from "./inspection-stage";
 import { skuNoteLimit } from "./order-note-limits";
+import { assertSiteAcceptingOrders } from "./global-config-inventory";
 
 export const checkSchema = z.object({
   key:z.string().min(1).max(80), label:z.string().min(1).max(120), zh:z.string().min(1).max(120),
@@ -353,7 +354,10 @@ export async function submitOrder(db:DB,actor:Actor,id:string,input:{revision:nu
   const order=await ownOrder(db,actor,id,true);
   revision(order.revision,input.revision);
   guard(order.state==="draft" || order.state==="awaiting_payment","ORDER_NOT_EDITABLE","Order is already in fulfillment.");
-  if(order.state==="draft") await assertOrgCommerceActive(db,order.org_id);
+  if(order.state==="draft") {
+    await assertSiteAcceptingOrders(db);
+    await assertOrgCommerceActive(db,order.org_id);
+  }
   const q=await one(db,`select *,expires_at>now() valid from inspection_quotes where id=$1 and order_id=$2 for update`,[input.quote_id,id]);
   const terms=await currentTerms(db,orderTerms);
   requireTerms(terms,input.terms_version_ids,4);
