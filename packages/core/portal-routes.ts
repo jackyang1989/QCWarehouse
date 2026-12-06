@@ -66,6 +66,7 @@ const adminTabs=[
   ["/admin/users","员工权限",["super_admin"]],
   ["/admin/audit","审计日志",["super_admin"]],
   ["/admin/operations","后台任务",["super_admin"]],
+  ["/admin/backups","备份与恢复",["super_admin"]],
   ["/admin/integrations","第三方集成",["super_admin"]],
   ["/admin/integrations/payments","支付渠道配置",["super_admin"]],
   ["/admin/integrations/email","邮件服务配置",["super_admin"]],
@@ -125,7 +126,7 @@ export const legalPages = {
 } as const;
 
 type Area = "public" | "customer" | "warehouse" | "admin";
-type StaticView = "public-home" | "catalog" | "public-shipping-calculator" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-addresses" | "customer-actions" | "customer-shipments" | "customer-golden-samples" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-report-templates" | "admin-pricing" | "admin-shipping-rates" | "admin-storage-policy" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "admin-reconciliation" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-receiving" | "warehouse-identify" | "warehouse-compare" | "warehouse-putaway" | "warehouse-packing" | "report-desk" | "operations";
+type StaticView = "public-home" | "catalog" | "public-shipping-calculator" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-addresses" | "customer-actions" | "customer-shipments" | "customer-golden-samples" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-report-templates" | "admin-pricing" | "admin-shipping-rates" | "admin-storage-policy" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "admin-reconciliation" | "admin-backups" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-receiving" | "warehouse-identify" | "warehouse-compare" | "warehouse-putaway" | "warehouse-packing" | "report-desk" | "operations";
 type DetailView = "order" | "report" | "parcel" | "shipment" | "task" | "order-inspect" | "warehouse-compare-task" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "order-exception" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-inspection-task" | "admin-media-detail" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
 export const orderSections={
   payment:"Payment","send-items":"Send Your Items",parcels:"Parcels",dispositions:"Item instructions",storage:"Storage",
@@ -193,6 +194,7 @@ for(const [paths,route] of [
   [["/admin/instructions"],{area:"admin",view:"admin-instructions"}],
   [["/admin/label-templates"],{area:"admin",view:"admin-label-templates"}],
   [["/admin/reconciliation"],{area:"admin",view:"admin-reconciliation"}],
+  [["/admin/backups"],{area:"admin",view:"admin-backups"}],
   [["/admin/integrations/logistics"],{area:"admin",view:"logistics-configuration"}],
 ] satisfies [string[],PortalRoute][]) {
   for(const path of paths) fixed.set(path,route);

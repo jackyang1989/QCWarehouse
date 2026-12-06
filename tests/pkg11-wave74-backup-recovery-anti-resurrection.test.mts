@@ -1,0 +1,564 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
+
+const target = process.env.TEST_DATABASE_URL;
+assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
+const targetUrl = URL.parse(target);
+assert(targetUrl && ["postgres:", "postgresql:"].includes(targetUrl.protocol), "Expected a PostgreSQL test URL.");
+const databaseName = decodeURIComponent(targetUrl.pathname.slice(1));
+assert(/^qcw_test(?:-[a-z0-9-]+)?$/.test(databaseName), "Use a dedicated qcw_test database.");
+const appDatabase = process.env.DATABASE_URL ? URL.parse(process.env.DATABASE_URL) : null;
+assert.notEqual(
+  databaseName,
+  appDatabase && decodeURIComponent(appDatabase.pathname.slice(1)),
+  "The test database must be separate from the application database.",
+);
+
+process.env.DATABASE_URL = target;
+
+const { pool } = await import("../packages/db");
+const { appOrigin } = await import("../packages/core/auth");
+const { handle } = await import("../packages/core/http");
+const { localizeErrorCode } = await import("../packages/core/i18n/messages");
+const { resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
+const { ADMIN_DIRECT_ROUTE_ROLES } = await import("../packages/core/authz-contract");
+const { countResurrectedTombstoneZombies } = await import("../packages/core/backup-recovery-center");
+
+function sha256(v: string) {
+  return createHash("sha256").update(v).digest("hex");
+}
+
+const origin = appOrigin();
+
+class Client {
+  jar = new Map<string, string>();
+
+  async fetch(reqPath: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
+    const csrf = this.jar.get("qcw_csrf");
+    const req = new Request(`${origin}/api/v1${reqPath}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        ...(this.jar.size ? { cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ") } : {}),
+        ...(method !== "GET" && csrf ? { "x-csrf-token": csrf } : {}),
+        ...(method !== "GET" ? { "idempotency-key": key } : {}),
+        origin,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const res = await handle(req, reqPath.split("?")[0]);
+    for (const h of res.headers.getSetCookie?.() ?? []) {
+      const [kv] = h.split(";");
+      const i = kv.indexOf("=");
+      const k = kv.slice(0, i);
+      const v = kv.slice(i + 1);
+      if (v) this.jar.set(k, v);
+      else this.jar.delete(k);
+    }
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    assert.equal(res.status, expected, `${method} ${reqPath}: expected ${expected}, got ${res.status} (${text.slice(0, 600)})`);
+    return { status: res.status, headers: res.headers, body: data };
+  }
+
+  async loginEmail(email: string, withMfa = true) {
+    const start = await this.fetch("/auth/otp/request", { email }, "POST", 202);
+    await this.fetch("/auth/otp/verify", { challenge_id: start.body.challenge_id, code: start.body.demo_code });
+    const cookie = this.jar.get("session");
+    if (cookie) {
+      await pool.query(`UPDATE sessions SET mfa_at = ${withMfa ? "now()" : "NULL"} WHERE token_hash = $1`, [sha256(cookie)]);
+    }
+  }
+}
+
+async function createEmailLogin(userId: string, email: string) {
+  const emailId = randomUUID();
+  await pool.query(
+    `INSERT INTO user_emails (id, user_id, original_email, normalized_email, is_primary, login_enabled, verified_at)
+     VALUES ($1, $2, $3::text, $4::citext, true, true, now())`,
+    [emailId, userId, email, email],
+  );
+  await pool.query(
+    `INSERT INTO auth_identities (id, user_id, email_id, provider, issuer, subject, status, linked_at)
+     VALUES ($1, $2, $3, 'email_otp', 'qcwarehouse', $4, 'active', now())`,
+    [randomUUID(), userId, emailId, emailId],
+  );
+}
+
+async function createStaff(roles: string[], prefix: string, withMfa = true) {
+  const userId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'zh-CN', 'active')`, [userId, `${prefix} Staff`]);
+  await createEmailLogin(userId, email);
+  for (const r of roles) {
+    await pool.query(`INSERT INTO staff_roles (user_id, role) VALUES ($1, $2)`, [userId, r]);
+  }
+  const client = new Client();
+  await client.loginEmail(email, withMfa);
+  return { client, userId, email };
+}
+
+async function createCustomer(prefix: string) {
+  const userId = randomUUID();
+  const orgId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  const rCode = `RCW74${userId.slice(0, 6).toUpperCase()}`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'en-US', 'active')`, [userId, `Cust ${prefix}`]);
+  await pool.query(`INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')`, [orgId, `Org ${prefix}`]);
+  await pool.query(`INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')`, [userId, orgId]);
+  await pool.query(
+    `INSERT INTO customer_receiving_profiles (org_id, user_id, receiving_code) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO NOTHING`,
+    [orgId, userId, rCode],
+  );
+  await createEmailLogin(userId, email);
+  const client = new Client();
+  await client.loginEmail(email, false);
+  return { client, userId, orgId, email };
+}
+
+let superAdmin1: Awaited<ReturnType<typeof createStaff>>;
+let superAdmin2: Awaited<ReturnType<typeof createStaff>>;
+let noMfaSuperAdmin: Awaited<ReturnType<typeof createStaff>>;
+let financeStaff: Awaited<ReturnType<typeof createStaff>>;
+let whAdmin: Awaited<ReturnType<typeof createStaff>>;
+let primaryStorageId: string;
+let sameBucketSecondaryStorageId: string;
+let distinctBackupStorageId: string;
+
+before(async () => {
+  await resetTestPublicSchema(pool);
+  for (const args of [
+    ["--env-file-if-exists=.env", "scripts/migrate.mjs"],
+    ["--env-file-if-exists=.env", "--import", "tsx", "scripts/demo.ts"],
+  ]) {
+    execFileSync(process.execPath, args, { env: process.env, stdio: "pipe" });
+  }
+  superAdmin1 = await createStaff(["super_admin"], "sa1-236", true);
+  superAdmin2 = await createStaff(["super_admin"], "sa2-236", true);
+  noMfaSuperAdmin = await createStaff(["super_admin"], "sanomfa-236", false);
+  financeStaff = await createStaff(["finance"], "fin-236", true);
+  whAdmin = await createStaff(["warehouse_admin"], "wha-236", true);
+
+  // Seed primary, same-bucket secondary (must be rejected!), and distinct secondary off-site backup storage instances
+  primaryStorageId = randomUUID();
+  sameBucketSecondaryStorageId = randomUUID();
+  distinctBackupStorageId = randomUUID();
+  await pool.query(`UPDATE storage_instances SET lifecycle_state = 'read_only_legacy' WHERE storage_role = 'primary'`);
+  await pool.query(
+    `INSERT INTO storage_instances (id, instance_key, display_name, provider_type, storage_role, visibility_scope, environment, lifecycle_state, bucket, region, endpoint_url, created_by)
+     VALUES ($1, 'pri-w74', 'Primary Media Bucket', 'cloudflare_r2', 'primary', 'private_evidence', 'sandbox', 'active', 'qcw-media-primary-74', 'auto', 'https://r2-primary.example.invalid', $2),
+            ($3, 'samebkt-w74', 'Same-Bucket Secondary', 'cloudflare_r2', 'independent_backup', 'private_evidence', 'sandbox', 'active', 'qcw-media-primary-74', 'auto', 'https://r2-same.example.invalid', $2),
+            ($4, 'bkp-w74', 'Independent DR Copy Bucket', 'amazon_s3', 'independent_backup', 'private_evidence', 'sandbox', 'active', 'qcw-dr-offsite-74', 'ap-southeast-1', 'https://s3-backup.example.invalid', $2)`,
+    [primaryStorageId, superAdmin1.userId, sameBucketSecondaryStorageId, distinctBackupStorageId],
+  );
+});
+
+after(async () => {
+  await pool.end();
+});
+
+let verifiedBackupRunId: string;
+let verifiedRestoreRunId: string;
+let failedBackupRunId: string;
+
+test("T74-1 (OPS-01 / §68.2–68.3): Backup policy guard, distinct copy check, failed missing-object honesty, zero secret leakage & 55000", async () => {
+  // Initial overview must report honest 'unknown', NOT fake 'verified'
+  const initOv = await superAdmin1.client.fetch("/staff/admin/backups/overview");
+  assert.equal(initOv.body.honest_status, "unknown");
+  assert.equal(initOv.body.independent_storage_copies.distinct_backup_target_configured, false);
+
+  // Cannot falsely mark pitr_verified=true on logical_pg_dump
+  const badPitr = await superAdmin1.client.fetch(
+    "/staff/admin/backups/policy",
+    { db_backup_mode: "logical_pg_dump", pitr_verified: true },
+    "PUT",
+    422,
+  );
+  assert.equal(badPitr.body.error.code, "BACKUP_PITR_UNSUPPORTED_FOR_LOGICAL");
+
+  // Cannot manually toggle pitr_verified=true even under physical_wal_pitr without PITR verification evidence
+  const badWalPitr = await superAdmin1.client.fetch(
+    "/staff/admin/backups/policy",
+    { db_backup_mode: "physical_wal_pitr", pitr_verified: true },
+    "PUT",
+    422,
+  );
+  assert.equal(badWalPitr.body.error.code, "VALIDATION_FAILED");
+
+  // Cannot pick primary storage instance as independent backup copy
+  const sameBucket = await superAdmin1.client.fetch(
+    "/staff/admin/backups/policy",
+    { backup_target_instance_id: primaryStorageId },
+    "PUT",
+    422,
+  );
+  assert.equal(sameBucket.body.error.code, "BACKUP_TARGET_SAME_AS_PRIMARY");
+
+  // Configure valid independent backup target
+  const polOk = await superAdmin1.client.fetch(
+    "/staff/admin/backups/policy",
+    { backup_target_instance_id: distinctBackupStorageId, retention_daily_count: 30, target_rpo_seconds: 900 },
+    "PUT",
+    200,
+  );
+  assert.equal(polOk.body.policy.backup_target_instance_id, distinctBackupStorageId);
+
+  // Override backup run target with a different instance sharing primary's bucket -> 422 BACKUP_TARGET_SAME_AS_PRIMARY
+  const sameBucketRun = await superAdmin1.client.fetch(
+    "/staff/admin/backups/runs",
+    { trigger_kind: "manual", independent_copy_storage_instance_id: sameBucketSecondaryStorageId },
+    "POST",
+    422,
+  );
+  assert.equal(sameBucketRun.body.error.code, "BACKUP_TARGET_SAME_AS_PRIMARY");
+
+  // Backup with missing objects MUST be persisted as 'failed', NEVER marked verified
+  const failedBkp = await superAdmin1.client.fetch(
+    "/staff/admin/backups/runs",
+    { trigger_kind: "manual", missing_objects_count: 2 },
+    "POST",
+    201,
+  );
+  failedBackupRunId = failedBkp.body.backup_run.id;
+  assert.equal(failedBkp.body.backup_run.status, "failed");
+  assert.equal(failedBkp.body.backup_run.independent_copy_verified, false);
+
+  // Healthy backup with distinct copy succeeds as 'awaiting_restore_drill' without leaking any secrets
+  const okBkp = await superAdmin1.client.fetch(
+    "/staff/admin/backups/runs",
+    { trigger_kind: "pre_release", git_sha: "test-w74-sha" },
+    "POST",
+    201,
+  );
+  verifiedBackupRunId = okBkp.body.backup_run.id;
+  assert.equal(okBkp.body.backup_run.status, "awaiting_restore_drill");
+  assert.equal(okBkp.body.backup_run.independent_copy_verified, true);
+  assert(okBkp.body.backup_run.manifest_sha256 && okBkp.body.backup_run.db_dump_sha256);
+  const manifestText = JSON.stringify(okBkp.body.backup_run.manifest_json);
+  assert(manifestText.includes("excluded_secret_tables"));
+  assert(!manifestText.includes("encrypted_value"));
+
+  // 55000 blocks DELETE and tampering on verified backup_runs
+  await assert.rejects(
+    () => pool.query(`DELETE FROM backup_runs WHERE id = $1`, [verifiedBackupRunId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`UPDATE backup_runs SET db_dump_sha256 = $2 WHERE id = $1`, [verifiedBackupRunId, sha256("tampered")]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+});
+
+test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isolated guard & 10-class tombstone anti-resurrection", async () => {
+  // Outbound side effects enabled -> 422 RECOVERY_OUTBOUND_SIDE_EFFECTS_FORBIDDEN
+  const outb = await superAdmin1.client.fetch(
+    `/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`,
+    { target_db_fingerprint: "qcw_dr_isolated_74", outbound_side_effects_disabled: false },
+    "POST",
+    422,
+  );
+  assert.equal(outb.body.error.code, "RECOVERY_OUTBOUND_SIDE_EFFECTS_FORBIDDEN");
+
+  // Non-isolated target DB matching active database -> 409 RECOVERY_NOT_ISOLATED
+  const sameDb = await superAdmin1.client.fetch(
+    `/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`,
+    { target_db_fingerprint: databaseName, outbound_side_effects_disabled: true },
+    "POST",
+    409,
+  );
+  assert.equal(sameDb.body.error.code, "RECOVERY_NOT_ISOLATED");
+
+  // Tampered checksum -> 422 BACKUP_INTEGRITY_MISMATCH + durable failed verification run persisted!
+  const corruptRes = await superAdmin1.client.fetch(
+    `/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`,
+    {
+      target_db_fingerprint: "qcw_dr_isolated_corrupt_74",
+      outbound_side_effects_disabled: true,
+      observed_dump_sha256: sha256("corrupted-bytes"),
+    },
+    "POST",
+    422,
+  );
+  assert.equal(corruptRes.body.error.code, "BACKUP_INTEGRITY_MISMATCH");
+  const failedPersist = await pool.query<{ status: string; corrupt_backup_rejected: boolean }>(
+    `SELECT status, corrupt_backup_rejected FROM restore_verification_runs WHERE backup_run_id = $1 AND status = 'failed'`,
+    [verifiedBackupRunId],
+  );
+  assert.equal(failedPersist.rows[0]?.corrupt_backup_rejected, true);
+
+  // Non-test/production verify-restore without full CLI digest/corrupt/zombie proofs must be rejected (422 VALIDATION_FAILED)
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevDemo = process.env.QCW_DEMO;
+  try {
+    process.env.NODE_ENV = "production";
+    process.env.QCW_DEMO = "0";
+    await superAdmin1.client.fetch(
+      `/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`,
+      { target_db_fingerprint: "qcw_prod_unverified_claim_74", outbound_side_effects_disabled: true },
+      "POST",
+      422,
+    );
+  } finally {
+    process.env.NODE_ENV = prevNodeEnv;
+    if (prevDemo === undefined) delete process.env.QCW_DEMO;
+    else process.env.QCW_DEMO = prevDemo;
+  }
+
+  // Negative zombie test: if any zombie count is non-zero, MUST persist 'failed' verification, return 422 TOMBSTONE_RESURRECTION_DETECTED, and NOT mark backup_runs 'restore_verified'
+  const zombieFailRes = await superAdmin1.client.fetch(
+    `/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`,
+    {
+      target_db_fingerprint: "qcw_dr_zombie_detected_74",
+      outbound_side_effects_disabled: true,
+      isolated_zombie_counts: { closed_sessions: 1 },
+    },
+    "POST",
+    422,
+  );
+  assert.equal(zombieFailRes.body.error.code, "TOMBSTONE_RESURRECTION_DETECTED");
+  const zombiePersist = await pool.query<{ status: string; failure_reason: string }>(
+    `SELECT status, failure_reason FROM restore_verification_runs WHERE backup_run_id = $1 AND failure_reason = 'TOMBSTONE_RESURRECTION_DETECTED'`,
+    [verifiedBackupRunId],
+  );
+  assert.equal(zombiePersist.rows[0]?.status, "failed");
+  const stillAwaiting = await pool.query<{ status: string }>(`SELECT status FROM backup_runs WHERE id = $1`, [verifiedBackupRunId]);
+  assert.equal(stillAwaiting.rows[0]?.status, "awaiting_restore_drill");
+
+  // Seed closed customer + zombie active session + revoked staff session + withdrawn WhatsApp contact + AI cache purge tombstone
+  const closedCust = await createCustomer("tomb-closed-74");
+  const revokedStaff = await createStaff(["support"], "tomb-staff-74", false);
+  await pool.query(
+    `INSERT INTO recovery_revocation_tombstones (id, entity_type, entity_id, reason, revoked_by)
+     VALUES ($1, 'customer_account_closure', $2, 'Closed customer anti-resurrection', $3),
+            ($4, 'whatsapp_consent_revocation', $2, 'Withdrawn WA consent', $3),
+            ($5, 'ai_cache_purge', $6, 'Closed customer AI cache purge', $3),
+            ($7, 'staff_session_revocation', $8, 'Revoked staff anti-resurrection', $3)`,
+    [randomUUID(), closedCust.userId, superAdmin1.userId, randomUUID(), randomUUID(), closedCust.orgId, randomUUID(), revokedStaff.userId],
+  );
+  // Also insert an active session simulating pre-crash stale snapshot resurrection before replay
+  await pool.query(
+    `INSERT INTO sessions (id, user_id, kind, token_hash, auth_version, expires_at)
+     VALUES ($1, $2, 'customer', $3, 1, now() + interval '1 day')`,
+    [randomUUID(), closedCust.userId, sha256("zombie-session-token-" + randomUUID())],
+  );
+  await pool.query(
+    `INSERT INTO customer_whatsapp_contacts (id, org_id, user_id, e164_phone_ciphertext, masked_phone, country_code, phone_hash, verification_status, consent_status)
+     VALUES ($1, $2, $3, $4, '+86***0000', '+86', $5, 'verified', 'granted')
+     ON CONFLICT (user_id) DO NOTHING`,
+    [randomUUID(), closedCust.orgId, closedCust.userId, Buffer.from("enc"), sha256("phone-74")],
+  );
+
+  // Confirm 10-class detector catches resurrected zombies BEFORE replay
+  const beforeZombies = await countResurrectedTombstoneZombies(pool);
+  assert(beforeZombies.zombie_closed_users_or_sessions > 0);
+  assert(beforeZombies.zombie_staff_sessions > 0);
+  assert(beforeZombies.zombie_withdrawn_whatsapp > 0);
+
+  // Execute isolated restore verification -> replays tombstones, checks 0 zombies across all 10 classes, transitions backup -> restore_verified!
+  const verOk = await superAdmin1.client.fetch(
+    `/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`,
+    {
+      environment_kind: "isolated_empty_db",
+      target_db_fingerprint: `qcw_dr_isolated_pass_${Date.now()}`,
+      outbound_side_effects_disabled: true,
+    },
+    "POST",
+    201,
+  );
+  verifiedRestoreRunId = verOk.body.restore_verification_run.id;
+  assert.equal(verOk.body.restore_verification_run.status, "passed");
+  assert.equal(verOk.body.domain_integrity_checks.cap28_zero_resurrection, true);
+  assert(verOk.body.tombstone_summary.replayed_tombstones >= 4);
+
+  // Confirm zero zombies remain across all 10 tombstone classes AFTER replay
+  const afterZombies = await countResurrectedTombstoneZombies(pool);
+  for (const [k, v] of Object.entries(afterZombies)) {
+    assert.equal(v, 0, `Expected 0 zombies after replay for ${k}`);
+  }
+
+  // Assert backward status transition from restore_verified is blocked by 55000
+  await assert.rejects(
+    () => pool.query(`UPDATE backup_runs SET status = 'awaiting_restore_drill' WHERE id = $1`, [verifiedBackupRunId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+
+  // 55000 blocks UPDATE and DELETE on completed restore_verification_runs
+  await assert.rejects(
+    () => pool.query(`UPDATE restore_verification_runs SET status = 'failed' WHERE id = $1`, [verifiedRestoreRunId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`DELETE FROM restore_verification_runs WHERE id = $1`, [verifiedRestoreRunId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+
+  // System health reflects verified backup restore cleanly
+  const health = await superAdmin1.client.fetch("/staff/admin/system-health");
+  assert.equal(health.body.checks.backup_restore.status, "operational");
+});
+
+test("T74-3 (REG16 / COM22 / I18N20 / AI23 / 32-Z): 7-domain watermark reconciliation & isolated non-public 3rd locale preservation", async () => {
+  // Add an isolated non-public 3rd locale (enabled=false) verifying I18N20 extensibility without exposing public 3rd language
+  await pool.query(
+    `INSERT INTO i18n_locales (code, bcp47, native_label, english_label, enabled, selectable, public_path_prefix, legacy_db_code, is_core)
+     VALUES ('ja-JP', 'ja-JP', '日本語', 'Japanese', false, false, '/ja', 'ja-JP', false)
+     ON CONFLICT (code) DO NOTHING`,
+  );
+
+  const ov = await superAdmin1.client.fetch("/staff/admin/backups/overview");
+  assert.equal(ov.body.honest_status, "verified");
+  const verRun = ov.body.restore_verification_runs.find((r: { id: string }) => r.id === verifiedRestoreRunId);
+  assert(verRun);
+  assert.equal(verRun.watermark_reconciliation.i18n_reports.enabled_locales, 2, "Public/enabled locales must remain strictly 2");
+  assert(verRun.watermark_reconciliation.i18n_reports.total_locales >= 2);
+  assert(typeof verRun.watermark_reconciliation.orders_coexistence.total_orders === "number");
+  assert(typeof verRun.watermark_reconciliation.regions_freight.active_region_versions === "number");
+  assert(typeof verRun.watermark_reconciliation.communications_privacy.open_or_resolved_tickets === "number");
+  assert(typeof verRun.watermark_reconciliation.ai_usage.ai_usage_entries === "number");
+});
+
+test("T74-4 (OPS-04 / §68.4–68.5): Controlled production restore approval requires verified drill & second super_admin SoD", async () => {
+  // Cannot request approval for a failed backup -> 409 BACKUP_NOT_RESTORE_VERIFIED
+  const badReq = await superAdmin1.client.fetch(
+    "/staff/admin/backups/restore-approvals",
+    {
+      backup_run_id: failedBackupRunId,
+      restore_verification_run_id: verifiedRestoreRunId,
+      target_environment: "production-blue",
+      maintenance_mode_confirmed: true,
+      rollback_plan: "Restore pre-cutover snapshot within 15 minutes",
+      external_watermark_plan: "Reconcile Stripe webhooks + Kuaidi100 watermarks",
+    },
+    "POST",
+    409,
+  );
+  assert.equal(badReq.body.error.code, "BACKUP_NOT_RESTORE_VERIFIED");
+
+  // Request approval for verified backup
+  const reqOk = await superAdmin1.client.fetch(
+    "/staff/admin/backups/restore-approvals",
+    {
+      backup_run_id: verifiedBackupRunId,
+      restore_verification_run_id: verifiedRestoreRunId,
+      target_environment: "staging-release-candidate",
+      maintenance_mode_confirmed: true,
+      rollback_plan: "Switch DNS/load balancer back to blue instance using frozen pre-restore snapshot",
+      external_watermark_plan: "Replay missed Stripe events via settlement cursor and verify Kuaidi100 subscription watermarks",
+    },
+    "POST",
+    201,
+  );
+  const approvalId = reqOk.body.approval.id;
+  assert.equal(reqOk.body.approval.status, "pending_approval");
+
+  // Requester CANNOT self-approve (403 BACKUP_RESTORE_SOD_REQUIRED)
+  const selfDec = await superAdmin1.client.fetch(
+    `/staff/admin/backups/restore-approvals/${approvalId}/decide`,
+    { decision: "approved_for_ops_runbook" },
+    "POST",
+    403,
+  );
+  assert.equal(selfDec.body.error.code, "BACKUP_RESTORE_SOD_REQUIRED");
+
+  // Second super_admin with MFA approves Ops Runbook (no one-click prod overwrite)
+  const approved = await superAdmin2.client.fetch(
+    `/staff/admin/backups/restore-approvals/${approvalId}/decide`,
+    { decision: "approved_for_ops_runbook" },
+    "POST",
+    200,
+  );
+  assert.equal(approved.body.approval.status, "approved_for_ops_runbook");
+  assert.equal(approved.body.ops_runbook_steps.length, 5);
+
+  // Overview exposes ops_runbook_steps on approved_for_ops_runbook row (PAGE-M28 display parity)
+  const ovApp = await superAdmin1.client.fetch("/staff/admin/backups/overview");
+  const appRow = ovApp.body.production_restore_approvals.find((a: { id: string }) => a.id === approvalId);
+  assert.equal(appRow?.ops_runbook_steps?.length, 5);
+
+  // Second approval request can be rejected by second super_admin with reason
+  const req2 = await superAdmin1.client.fetch(
+    "/staff/admin/backups/restore-approvals",
+    {
+      backup_run_id: verifiedBackupRunId,
+      restore_verification_run_id: verifiedRestoreRunId,
+      target_environment: "production-canary",
+      maintenance_mode_confirmed: true,
+      rollback_plan: "Abort cutover immediately on canary mismatch",
+      external_watermark_plan: "Reconcile Stripe + Postmark watermarks prior to cutover",
+    },
+    "POST",
+    201,
+  );
+  const rejRes = await superAdmin2.client.fetch(
+    `/staff/admin/backups/restore-approvals/${req2.body.approval.id}/decide`,
+    { decision: "rejected", reason: "Cutover window postponed pending carrier check" },
+    "POST",
+    200,
+  );
+  assert.equal(rejRes.body.approval.status, "rejected");
+  assert.equal(rejRes.body.approval.rejection_reason, "Cutover window postponed pending carrier check");
+
+  // 55000 blocks UPDATE or DELETE on terminal approval record
+  await assert.rejects(
+    () => pool.query(`UPDATE production_restore_approvals SET status = 'rejected' WHERE id = $1`, [approvalId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`DELETE FROM production_restore_approvals WHERE id = $1`, [approvalId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+});
+
+test("T74-5 (PAGE-M28 / RBAC / Real pg_dump+pg_restore E2E CLI): CLI drill, route parity, staffTabs & 7 bilingual errors", async () => {
+  // Real pg_dump -> corrupt archive reject -> clean empty isolated DB pg_restore CLI execution!
+  const rawJson = execFileSync(process.execPath, ["scripts/verify-backup-restore-e2e.mjs"], {
+    env: { ...process.env, SOURCE_DATABASE_URL: target },
+    encoding: "utf8",
+  });
+  const e2e = JSON.parse(rawJson);
+  assert.equal(e2e.ok, true);
+  assert.equal(e2e.outbound_side_effects_disabled, true);
+  assert.equal(e2e.corrupt_backup_rejected, true);
+  assert(e2e.migrations_count >= 79);
+  assert.equal(e2e.zombies.closed_sessions, 0);
+  assert.equal(e2e.zombies.revoked_leases, 0);
+  assert(e2e.rpo_seconds >= 0 && e2e.rto_ms >= 1);
+
+  // RBAC & MFA checks
+  const cust = await createCustomer("rbac-74");
+  await cust.client.fetch("/staff/admin/backups/overview", undefined, "GET", 403);
+  await financeStaff.client.fetch("/staff/admin/backups/overview", undefined, "GET", 403);
+  await whAdmin.client.fetch("/staff/admin/backups/overview", undefined, "GET", 403);
+  const noMfaRun = await noMfaSuperAdmin.client.fetch("/staff/admin/backups/runs", { trigger_kind: "manual" }, "POST", 403);
+  assert.equal(noMfaRun.body.error.code, "STAFF_REAUTH_REQUIRED");
+
+  // PAGE-M28 /admin/backups route & preserved staffTabs parity
+  const r = resolvePortalRoute("/admin/backups");
+  assert.equal(r?.area, "admin");
+  assert.equal(r?.view, "admin-backups");
+  assert.deepEqual(ADMIN_DIRECT_ROUTE_ROLES["/admin/backups"], ["super_admin"]);
+  assert.deepEqual(staffTabs("admin", ["finance"]).map(([p]) => p), ["/admin", "/admin/finance"]);
+  assert.deepEqual(staffTabs("admin", ["support"]).map(([p]) => p), ["/admin", "/admin/orders", "/admin/tickets", "/admin/logistics"]);
+  assert.deepEqual(staffTabs("admin", ["template_admin"]).map(([p]) => p), ["/admin", "/admin/settings", "/admin/translations"]);
+
+  // 8 bilingual error codes complete
+  for (const errCode of [
+    "RECOVERY_OUTBOUND_SIDE_EFFECTS_FORBIDDEN",
+    "BACKUP_INTEGRITY_MISMATCH",
+    "BACKUP_NOT_RESTORE_VERIFIED",
+    "BACKUP_RESTORE_SOD_REQUIRED",
+    "BACKUP_RUN_NOT_FOUND",
+    "BACKUP_TARGET_SAME_AS_PRIMARY",
+    "BACKUP_PITR_UNSUPPORTED_FOR_LOGICAL",
+    "TOMBSTONE_RESURRECTION_DETECTED",
+  ]) {
+    const en = localizeErrorCode(errCode, "en-US");
+    const zh = localizeErrorCode(errCode, "zh-CN");
+    assert(en && en !== errCode && en !== localizeErrorCode("SERVER_ERROR", "en-US"), `Missing en-US for ${errCode}`);
+    assert(zh && zh !== errCode && zh !== localizeErrorCode("SERVER_ERROR", "zh-CN"), `Missing zh-CN for ${errCode}`);
+    assert.notEqual(en, zh);
+  }
+});

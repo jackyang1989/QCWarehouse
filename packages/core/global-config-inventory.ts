@@ -591,7 +591,7 @@ export const GLOBAL_CONFIG_INVENTORY_DOMAINS: readonly ConfigDomainDefinition[] 
     spec_ref: "S12 / §68–70",
     owner_task: "TASK-238A",
     admin_page_code: "PAGE-M28",
-    admin_route: "/admin/operations",
+    admin_route: "/admin/backups",
     authoritative_tables: ["outbox_events", "recovery_runs", "config_consistency_audit_runs"],
     app_config_keys: ["launch.rehearsal_runs", "launch.signoff"],
     visible_roles: ["super_admin"],

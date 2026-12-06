@@ -254,6 +254,14 @@ import { attachPurchaseMaterial, attachPurchaseMaterialSchema, confirmPurchaseMa
 import { appendOrderOperationNote, appendTaskOperationNote } from "./order-operation-notes";
 import { operationNoteLimit } from "./order-note-limits";
 import {
+  createLogicalBackupRun,
+  decideProductionRestoreApproval,
+  executeIsolatedRestoreVerification,
+  getBackupRecoveryCenterOverview,
+  requestProductionRestoreApproval,
+  updateBackupPolicy,
+} from "./backup-recovery-center";
+import {
   batchIdentifyPackageItems,
   batchIdentifySchema,
   closeReceivingSession,
@@ -5668,11 +5676,41 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       runStaffBillingReminderDispatch(db,a,b.as_of));
   }
 
-  const privResp = await handleWave70PrivacyRoutes(req,path,url,actor);
-  if(privResp) return privResp;
-  const reconResp = await handleWave71ReconciliationRoutes(req,path,url,actor);
-  if(reconResp) return reconResp;
-  return handleWave72ConfigRoutes(req,path,url,actor);
+  return handlePostWave70Routes(req,path,url,actor);
+}
+
+async function handlePostWave70Routes(req:Request,path:string,url:URL,actor:Actor|null):Promise<Response|null> {
+  return (await handleWave70PrivacyRoutes(req,path,url,actor))
+    ?? (await handleWave71ReconciliationRoutes(req,path,url,actor))
+    ?? (await handleWave74BackupRoutes(req,path,url,actor))
+    ?? handleWave72ConfigRoutes(req,path,url,actor);
+}
+
+async function handleWave74BackupRoutes(req:Request,path:string,_url:URL,actor:Actor|null):Promise<Response|null> {
+  const method=req.method;
+  if(method==="GET" && path==="/staff/admin/backups/overview") {
+    return json(await transaction(db=>getBackupRecoveryCenterOverview(db,actorRequired(actor))));
+  }
+  if(method==="PUT" && path==="/staff/admin/backups/policy") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>updateBackupPolicy(db,a,b,hash(getCookie(req,"session"))));
+  }
+  if(method==="POST" && path==="/staff/admin/backups/runs") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createLogicalBackupRun(db,a,b,hash(getCookie(req,"session"))),201);
+  }
+  const verifyRestoreRoute=path.match(/^\/staff\/admin\/backups\/runs\/([a-f0-9-]{36})\/verify-restore$/i);
+  if(verifyRestoreRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),
+      (db,a,b)=>executeIsolatedRestoreVerification(db,a,idSchema.parse(verifyRestoreRoute[1]),b,hash(getCookie(req,"session"))),201);
+  }
+  if(method==="POST" && path==="/staff/admin/backups/restore-approvals") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>requestProductionRestoreApproval(db,a,b,hash(getCookie(req,"session"))),201);
+  }
+  const decideApprovalRoute=path.match(/^\/staff\/admin\/backups\/restore-approvals\/([a-f0-9-]{36})\/decide$/i);
+  if(decideApprovalRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),
+      (db,a,b)=>decideProductionRestoreApproval(db,a,idSchema.parse(decideApprovalRoute[1]),b,hash(getCookie(req,"session"))));
+  }
+  return null;
 }
 
 async function handleWave72ConfigRoutes(req:Request,path:string,_url:URL,actor:Actor|null):Promise<Response|null> {

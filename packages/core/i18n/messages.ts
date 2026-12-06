@@ -578,6 +578,14 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.SCHEDULE_JOB_PAUSED", "This scheduled job is currently paused; resume it before manual execution.", "当前定时任务处于暂停状态，请先恢复调度后再手动触发。"),
   entry("error.SCHEDULE_JOB_NOT_FOUND", "The requested scheduled job key does not exist.", "未找到指定的定时调度任务标识。"),
   entry("error.STALE_QUEUE_LEASE", "Worker lease expired or was reclaimed before completion commit.", "Worker 执行租约已过期或已被其他健康节点接管，本次陈旧提交已安全回滚。"),
+  entry("error.RECOVERY_OUTBOUND_SIDE_EFFECTS_FORBIDDEN", "Isolated restore verification requires outbound payment, email, SMS, and webhook side effects to be disabled.", "隔离恢复核验必须在禁用真实支付、邮件、短信及 Webhook 外发副作用的前提下执行。"),
+  entry("error.BACKUP_INTEGRITY_MISMATCH", "Backup dump or manifest SHA-256 checksum failed integrity verification.", "备份转储包或清单元数据 SHA-256 校验失败，已拒绝损坏或被篡改的备份。"),
+  entry("error.BACKUP_NOT_RESTORE_VERIFIED", "Only backup runs that passed isolated restore verification can be submitted for production restore approval.", "仅已完成干净隔离恢复验证并实测通过的备份批次，方能申请正式恢复审批。"),
+  entry("error.BACKUP_RESTORE_SOD_REQUIRED", "Production restore Runbook approval requires a second active super_admin distinct from the requester.", "正式环境恢复 Runbook 审批须由与申请人不同的第二名在岗超级管理员完成双人复核（SoD）。"),
+  entry("error.BACKUP_RUN_NOT_FOUND", "Requested backup run record could not be found.", "未找到指定的系统备份批次记录。"),
+  entry("error.BACKUP_TARGET_SAME_AS_PRIMARY", "Independent backup storage target cannot share the same instance or bucket as primary media storage.", "独立备份副本存储目标不得与主媒体对象存储共用同一实例或存储桶。"),
+  entry("error.BACKUP_PITR_UNSUPPORTED_FOR_LOGICAL", "PITR verified flag cannot be enabled while backup mode is logical_pg_dump.", "当备份模式为逻辑转储（logical_pg_dump）时，禁止虚标开启物理 WAL/PITR 验证状态。"),
+  entry("error.TOMBSTONE_RESURRECTION_DETECTED", "Restore verification blocked: revoked sessions, devices, payment links, shares, media, or closed accounts resurrected after replay.", "恢复核验失败：检测到已撤销的会话、设备、付款链接、报告分享、受控删除媒体或已关户账号发生防复活违规。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(
