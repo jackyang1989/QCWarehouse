@@ -37,6 +37,11 @@ export function renderEmailContent(template: string, orderPublicNo: string | nul
         text: `Your payment${ref} has been confirmed. Open ${link} to register seller tracking numbers or review your billing receipt.`,
       };
     }
+    case "billing.payment_reminder":
+      return {
+        subject: `${prefix}Payment reminder for your QC Warehouse statement${ref}`,
+        text: `You have an open QC Warehouse billing statement awaiting payment${ref}. Open ${origin}/account/billing or use your payment link to complete checkout.`,
+      };
     case "intake.checked_in":
     case "package.received":
       return {
@@ -849,6 +854,8 @@ function templateActionLink(templateCode: string, orderPublicNo: string | null, 
   switch (templateCode) {
     case "payment.confirmed":
       return orderPublicNo ? `${origin}/orders/${orderPublicNo}/parcels` : `${origin}/account/billing`;
+    case "billing.payment_reminder":
+      return `${origin}/account/billing`;
     case "package.received":
       return orderPublicNo ? `${origin}/orders/${orderPublicNo}/parcels` : `${origin}/parcels`;
     case "order.ready":

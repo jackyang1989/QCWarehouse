@@ -10,6 +10,8 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
   const [provider, setProvider] = useState<"stripe" | "paypal_manual">("stripe");
   const [busyMsg, setBusyMsg] = useState("");
   const [errMsg, setErrMsg] = useState("");
+  const [issuedPayUrl, setIssuedPayUrl] = useState("");
+  const [issuedLinkId, setIssuedLinkId] = useState("");
 
   const obligations: Row[] = data?.obligations ?? [];
   const statements: Row[] = data?.statements ?? [];
@@ -29,6 +31,28 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
         {error && <ErrorBlock error={error} />}
         {errMsg && <ErrorBlock error={errMsg} />}
         {busyMsg && <p role="status" className="notice">{busyMsg}</p>}
+        {issuedPayUrl && (
+          <div className="notice" style={{ marginBottom: 12 }}>
+            <div className="row flexwrap" style={{ gap: 8, alignItems: "center" }}>
+              <span className="small">Scoped No-Login Pay Link:</span>
+              <code className="code">{issuedPayUrl}</code>
+              {issuedLinkId && (
+                <Action
+                  sm
+                  run={async () => {
+                    await request(`/me/billing/payment-links/${issuedLinkId}/revoke`, "POST", { reason: "Customer revoked payment link" });
+                    setIssuedPayUrl("");
+                    setIssuedLinkId("");
+                    setBusyMsg("Payment link revoked.");
+                    reload();
+                  }}
+                >
+                  Revoke Link
+                </Action>
+              )}
+            </div>
+          </div>
+        )}
 
         {data && (
           <div className="row flexwrap" style={{ gap: 16, marginBottom: 12 }}>
@@ -119,31 +143,48 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
                 <strong key="tot">{st.currency} {(Number(st.total_cents) / 100).toFixed(2)}</strong>,
                 <Tag key="s" tone={st.state === "paid" ? "green" : st.state === "disputed" ? "red" : "yellow"}>{st.state}</Tag>,
                 st.state === "open" ? (
-                  <Action
-                    key="pay"
-                    primary
-                    sm
-                    run={async () => {
-                      setErrMsg("");
-                      try {
-                        const co = await request(`/me/billing/statements/${st.id}/checkout`, "POST", { provider });
-                        if (demo && co.intent?.id && provider === "stripe") {
-                          await request(`/me/billing/intents/${co.intent.id}/demo-pay`, "POST", {});
-                          setBusyMsg(`Statement ${st.statement_no} settled in sandbox.`);
-                          reload();
-                        } else if (co.checkout_url) {
-                          window.location.href = co.checkout_url;
-                        } else {
-                          setBusyMsg(`Payment intent initialized for ${st.statement_no}.`);
-                          reload();
+                  <div key="pay-actions" className="row flexwrap" style={{ gap: 6 }}>
+                    <Action
+                      primary
+                      sm
+                      run={async () => {
+                        setErrMsg("");
+                        try {
+                          const co = await request(`/me/billing/statements/${st.id}/checkout`, "POST", { provider });
+                          if (demo && co.intent?.id && provider === "stripe") {
+                            await request(`/me/billing/intents/${co.intent.id}/demo-pay`, "POST", {});
+                            setBusyMsg(`Statement ${st.statement_no} settled in sandbox.`);
+                            reload();
+                          } else if (co.checkout_url) {
+                            window.location.href = co.checkout_url;
+                          } else {
+                            setBusyMsg(`Payment intent initialized for ${st.statement_no}.`);
+                            reload();
+                          }
+                        } catch (e) {
+                          setErrMsg(e instanceof Error ? e.message : "Checkout initiation failed.");
                         }
-                      } catch (e) {
-                        setErrMsg(e instanceof Error ? e.message : "Checkout initiation failed.");
-                      }
-                    }}
-                  >
-                    {demo ? "Demo Pay Statement" : "Pay Statement"}
-                  </Action>
+                      }}
+                    >
+                      {demo ? "Demo Pay Statement" : "Pay Statement"}
+                    </Action>
+                    <Action
+                      sm
+                      run={async () => {
+                        setErrMsg("");
+                        try {
+                          const res = await request(`/me/billing/statements/${st.id}/payment-links`, "POST", { purpose: "statement_checkout" });
+                          setIssuedPayUrl(res.payment_url ?? "");
+                          setIssuedLinkId(res.link?.id ?? "");
+                          setBusyMsg(`Signed payment link ${res.link?.link_code ?? ""} generated for ${st.statement_no}.`);
+                        } catch (e) {
+                          setErrMsg(e instanceof Error ? e.message : "Failed to issue payment link.");
+                        }
+                      }}
+                    >
+                      Get Shareable Pay Link
+                    </Action>
+                  </div>
                 ) : (
                   <span key="done" className="small muted">{st.paid_at ? "Receipt Ready (Non-Tax)" : st.state}</span>
                 ),

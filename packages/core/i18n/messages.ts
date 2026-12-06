@@ -473,6 +473,13 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.PAYMENT_NOT_SERVER_CONFIRMED", "Only server-verified provider webhooks or dual-control finance verification can settle obligations.", "仅限服务端渠道回调或财务双人核销可确认到账解锁，前端回跳不可冒充已付款。"),
   entry("error.CONCURRENT_DOUBLE_PAYMENT_DETECTED", "A competing payment attempt is already processing or settled for this statement.", "检测到同一账单存在并发处理中或已到账的支付尝试，系统已阻断双付并转入财务对账。"),
   entry("error.UNSETTLED_RECEIVABLE_BLOCKS_DISPATCH", "Unpaid required receivable obligations block outbound dispatch without payment or formal authorization.", "存在尚未结清且未获正式免费/豁免授权的必需应收义务，严禁放行出库交接。"),
+  // Wave 59 Signed No-Login Payment Links & Stop-Reminder Error Codes
+  entry("error.PAYMENT_LINK_INVALID", "This payment link signature is invalid or corrupted. Sign in to view your billing statement.", "付款链接签名无效或已被篡改，请登录账号后查看最新账单。"),
+  entry("error.PAYMENT_LINK_EXPIRED", "This payment link or billing statement has expired. Sign in to request a fresh statement.", "该付款链接或账单报价已超过有效期，请登录后重新生成有效账单。"),
+  entry("error.PAYMENT_LINK_REVOKED", "This payment link has been revoked and can no longer be used for payment.", "该付款链接已被撤销，无法继续用于发起支付。"),
+  entry("error.PAYMENT_LINK_SUPERSEDED", "A newer payment link or statement version has replaced this link.", "已生成更新版本的账单或付款链接，当前旧链接已自动作废。"),
+  entry("error.PAYMENT_LINK_ALREADY_PAID", "This billing statement has already been paid. No additional payment is needed.", "该账单已完成付款，无需重复支付。"),
+  entry("error.PAYMENT_LINK_NOT_PAYABLE", "This payment link is currently frozen or unavailable for checkout.", "当前账单处于冻结、争议或不可支付状态，暂无法通过该链接付款。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

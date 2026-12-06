@@ -376,6 +376,19 @@ import {
   verifyPaypalReceiptSchema,
   verifySecondaryPaypalManualPayment,
 } from "./unified-receivables";
+import {
+  handlePublicPaymentLinkCheckout,
+  handlePublicPaymentLinkSummary,
+  issuePaymentLinkSchema,
+  issueSignedPaymentLink,
+  listStatementPaymentLinks,
+  publicCheckoutSchema,
+  revokePaymentLinkSchema,
+  revokeSignedPaymentLink,
+  runStaffBillingReminderDispatch,
+  scheduleBillingPaymentReminders,
+  scheduleReminderSchema,
+} from "./payment-links";
 
 type ContractOperation={
   operationId:string; "x-roles":string[];
@@ -405,6 +418,9 @@ const operationNote=z.object({body:z.string().trim().min(2).max(operationNoteLim
 const emailSchema=z.email().max(254).transform(v=>v.toLowerCase());
 const photoKinds=z.enum(["intake_outer","intake_open","label_photo","shot","defect","dispatch","attachment"]);
 const publicShareRoute=new RegExp("^/public/report-shares/("+shareTokenPattern+")(?:/photos/(\\d{1,6})/(\\d{1,6})/(\\d{1,6}))?$");
+function isPrivatePublicRoute(path:string) {
+  return path.startsWith("/public/report-shares/")||path.startsWith("/public/business-report-shares/")||path.startsWith("/public/reports/verify/")||path.startsWith("/public/manual-quotes/")||path.startsWith("/public/pay/");
+}
 function privateShareResponse(response:Response) {
   response.headers.set("cache-control","private, no-store");
   response.headers.set("referrer-policy","no-referrer");
@@ -4981,6 +4997,63 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return extraWrite(req,path,actor,manualAdjustmentSchema,(db,a,b)=>recordFinanceManualAdjustment(db,a,b,hash(getCookie(req,"session")??"")),201);
   }
 
+  // PKG-9 Wave 59 (TASK-230 · E544–E546 · PAGE-C27) Signed No-Login Payment Links & Stop-Reminders
+  const xffParts = req.headers.get("x-forwarded-for")?.split(",").map((s)=>s.trim()).filter(Boolean) ?? [];
+  const trustedClientIp = req.headers.get("cf-connecting-ip")?.trim() || req.headers.get("x-real-ip")?.trim() || (xffParts.length ? xffParts[xffParts.length - 1]! : "");
+  const clientIdentityKey = trustedClientIp || getCookie(req,"qcw_browser") || `ua:${req.headers.get("user-agent") ?? ""}:${req.headers.get("accept-language") ?? ""}`;
+  const publicPayClientHash = hash("paylink-client:" + clientIdentityKey);
+  const publicPayMatch = path.match(/^\/public\/pay\/([^/]+)(\/checkout)?$/);
+  if(publicPayMatch) {
+    const payToken = publicPayMatch[1];
+    if(method==="GET" && !publicPayMatch[2]) {
+      return privateJson(await handlePublicPaymentLinkSummary(payToken,publicPayClientHash));
+    }
+    if(method==="POST" && publicPayMatch[2]==="/checkout") {
+      csrf(req,"origin_only");
+      const key = idSchema.parse(req.headers.get("idempotency-key"));
+      const data = publicCheckoutSchema.parse(await input(req));
+      return privateJson(await handlePublicPaymentLinkCheckout(payToken,data,key,publicPayClientHash),200);
+    }
+  }
+  const meStmtPayLinksRoute = path.match(/^\/me\/billing\/statements\/([a-f0-9-]{36})\/payment-links$/i);
+  if(meStmtPayLinksRoute) {
+    const stmtId = idSchema.parse(meStmtPayLinksRoute[1]);
+    if(method==="GET") {
+      return privateJson(await transaction(db=>listStatementPaymentLinks(db,actorRequired(actor),stmtId)));
+    }
+    if(method==="POST") {
+      csrf(req);
+      const a = actorRequired(actor);
+      idSchema.parse(req.headers.get("idempotency-key"));
+      const data = issuePaymentLinkSchema.parse(await input(req));
+      return privateJson(await transaction(db=>issueSignedPaymentLink(db,a,stmtId,data)),201);
+    }
+  }
+  const meRevokePayLinkRoute = path.match(/^\/me\/billing\/payment-links\/([a-f0-9-]{36})\/revoke$/i);
+  if(meRevokePayLinkRoute && method==="POST") {
+    return extraWrite(req,path,actor,revokePaymentLinkSchema,(db,a,b)=>revokeSignedPaymentLink(db,a,idSchema.parse(meRevokePayLinkRoute[1]),b));
+  }
+  const staffStmtPayLinksRoute = path.match(/^\/staff\/billing\/statements\/([a-f0-9-]{36})\/payment-links$/i);
+  if(staffStmtPayLinksRoute && method==="POST") {
+    csrf(req);
+    const a = actorRequired(actor);
+    idSchema.parse(req.headers.get("idempotency-key"));
+    const data = issuePaymentLinkSchema.parse(await input(req));
+    return privateJson(await transaction(db=>issueSignedPaymentLink(db,a,idSchema.parse(staffStmtPayLinksRoute[1]),data)),201);
+  }
+  const staffRevokePayLinkRoute = path.match(/^\/staff\/billing\/payment-links\/([a-f0-9-]{36})\/revoke$/i);
+  if(staffRevokePayLinkRoute && method==="POST") {
+    return extraWrite(req,path,actor,revokePaymentLinkSchema,(db,a,b)=>revokeSignedPaymentLink(db,a,idSchema.parse(staffRevokePayLinkRoute[1]),b));
+  }
+  const staffStmtRemindersRoute = path.match(/^\/staff\/billing\/statements\/([a-f0-9-]{36})\/reminders\/schedule$/i);
+  if(staffStmtRemindersRoute && method==="POST") {
+    return extraWrite(req,path,actor,scheduleReminderSchema,(db,a,b)=>scheduleBillingPaymentReminders(db,a,idSchema.parse(staffStmtRemindersRoute[1]),b),201);
+  }
+  if(path==="/staff/billing/reminders/run" && method==="POST") {
+    return extraWrite(req,path,actor,z.object({as_of:z.string().datetime().optional()}),(db,a,b)=>
+      runStaffBillingReminderDispatch(db,a,b.as_of));
+  }
+
   return null;
 }
 async function extraWrite<S extends z.ZodType>(req:Request,path:string,actor:Actor|null,schema:S,run:(db:DB,actor:Actor,data:z.output<S>)=>Promise<unknown>,status=200) {
@@ -5089,7 +5162,8 @@ export async function handle(req:Request,path:string) {
     if(!entry) {
       const response=await extras(req,path,actor);
       if(response) return response;
-      return json({error:{code:"NOT_FOUND",message:"This endpoint does not exist."}},404);
+      const notFound=json({error:{code:"NOT_FOUND",message:"This endpoint does not exist."}},404);
+      return isPrivatePublicRoute(path)?privateShareResponse(notFound):notFound;
     }
     const {op,validate,status,re}=entry;
     const args=re.exec(path)?.slice(1)??[];
@@ -5134,14 +5208,19 @@ export async function handle(req:Request,path:string) {
         await audit(pool,actor,"rejected_"+e.code.toLowerCase(),"http_request",null,{code:e.code,reason:e.message}).catch(()=>undefined);
       }
       const response=json({error:{code:e.code,message:e.message}},e.status);
-      return path.startsWith("/public/report-shares/")||path.startsWith("/public/business-report-shares/")||path.startsWith("/public/reports/verify/")||path.startsWith("/public/manual-quotes/")?privateShareResponse(response):response;
+      return isPrivatePublicRoute(path)?privateShareResponse(response):response;
     }
-    if(e instanceof z.ZodError) return json({error:{code:"INVALID_REQUEST",message:e.issues.map(x=>x.path.join(".")+": "+x.message).join("; ")}},422);
+    if(e instanceof z.ZodError) {
+      const res=json({error:{code:"INVALID_REQUEST",message:e.issues.map(x=>x.path.join(".")+": "+x.message).join("; ")}},422);
+      return isPrivatePublicRoute(path)?privateShareResponse(res):res;
+    }
     if(e instanceof Error && "code" in e && ["23505","23514","23503"].includes(String(e.code))) {
-      return json({error:{code:"RECORD_CONFLICT",message:"This operation conflicts with an existing record or state."}},409);
+      const res=json({error:{code:"RECORD_CONFLICT",message:"This operation conflicts with an existing record or state."}},409);
+      return isPrivatePublicRoute(path)?privateShareResponse(res):res;
     }
-    const logPath=path.startsWith("/public/report-shares/")?"/public/report-shares/{token}":path.startsWith("/public/business-report-shares/")?"/public/business-report-shares/{token}":path.startsWith("/public/manual-quotes/")?"/public/manual-quotes/{token}":path;
+    const logPath=path.startsWith("/public/report-shares/")?"/public/report-shares/{token}":path.startsWith("/public/business-report-shares/")?"/public/business-report-shares/{token}":path.startsWith("/public/manual-quotes/")?"/public/manual-quotes/{token}":path.startsWith("/public/pay/")?"/public/pay/{token}":path;
     console.error("QC Warehouse request failed",req.method,logPath,e instanceof Error?{name:e.name,code:"code" in e?e.code:undefined}:undefined);
-    return json({error:{code:"SERVER_ERROR",message:"The operation failed. Retry or contact support."}},500);
+    const serverErr=json({error:{code:"SERVER_ERROR",message:"The operation failed. Retry or contact support."}},500);
+    return isPrivatePublicRoute(path)?privateShareResponse(serverErr):serverErr;
   }
 }

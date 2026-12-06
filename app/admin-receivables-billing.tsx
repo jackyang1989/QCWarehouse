@@ -13,8 +13,10 @@ export function AdminUnifiedReceivablesPanel() {
   const [costRef, setCostRef] = useState("");
   const [costCents, setCostCents] = useState("1200");
   const [costNote, setCostNote] = useState("Actual domestic parcel freight voucher");
+  const [staffPayUrl, setStaffPayUrl] = useState("");
 
   const obligations: Row[] = obLoad.data?.obligations ?? [];
+  const statements: Row[] = obLoad.data?.statements ?? [];
   const byMerchant: Row[] = recLoad.data?.by_merchant ?? [];
   const agingByCur: Row[] = recLoad.data?.receivables_aging_by_currency ?? [];
   const aging = recLoad.data?.receivables_aging ?? {};
@@ -40,6 +42,11 @@ export function AdminUnifiedReceivablesPanel() {
         )}
         {err && <ErrorBlock error={err} />}
         {notice && <p role="status" className="notice">{notice}</p>}
+        {staffPayUrl && (
+          <p className="notice">
+            已签发免登录账单链接（仅展示一次）：<code className="code">{staffPayUrl}</code>
+          </p>
+        )}
 
         {recLoad.data && (agingByCur.length > 0 ? agingByCur : [aging]).map((ag, idx) => (
           <div key={String(ag.currency ?? idx)} className="row flexwrap" style={{ gap: 12, marginBottom: 10 }}>
@@ -120,6 +127,41 @@ export function AdminUnifiedReceivablesPanel() {
             />
           )}
         </div>
+
+        {statements.length > 0 && (
+          <div style={{ marginTop: 14 }}>
+            <h4>二次合并账单与免登录链接 ({statements.length})</h4>
+            <Table
+              headers={["账单号", "商户", "金额", "状态", "免登录链接操作"]}
+              rows={statements.slice(0, 12).map((st) => [
+                <span key="no" className="code">{st.statement_no}</span>,
+                <span key="m" className="code">{st.instance_code}</span>,
+                fmtCur(st.currency, st.total_cents),
+                <Tag key="s" tone={st.state === "paid" ? "green" : st.state === "open" ? "yellow" : "gray"}>{st.state}</Tag>,
+                st.state === "open" ? (
+                  <Action
+                    key="lnk"
+                    sm
+                    run={async () => {
+                      setErr("");
+                      try {
+                        const res = await request(`/staff/billing/statements/${st.id}/payment-links`, "POST", { purpose: "statement_checkout" });
+                        setStaffPayUrl(res.payment_url ?? "");
+                        setNotice(`已为 ${st.statement_no} 生成签名免登录链接 ${res.link?.link_code ?? ""}。`);
+                      } catch (e) {
+                        setErr(e instanceof Error ? e.message : "生成免登录链接失败。");
+                      }
+                    }}
+                  >
+                    生成付款链接
+                  </Action>
+                ) : (
+                  <span key="done" className="small muted">{st.state}</span>
+                ),
+              ])}
+            />
+          </div>
+        )}
 
         {(refunds.length > 0 || disputes.length > 0) && (
           <div style={{ marginTop: 14 }}>

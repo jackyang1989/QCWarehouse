@@ -97,6 +97,7 @@ export function classifyNotificationCategory(
   }
   if (
     template.startsWith("payment.") ||
+    template.startsWith("billing.") ||
     template.startsWith("refund.") ||
     template.endsWith(".quoted") ||
     template === "quote.offered" ||
@@ -180,7 +181,11 @@ export function notificationActionPath(
   if (template === "payment.confirmed" || template === "dispatch.quoted") {
     return orderPublicNo && template === "payment.confirmed" ? `/orders/${orderPublicNo}/parcels` : "/account/billing";
   }
-  if (template === "storage.quoted") return "/account/billing";
+  if (template === "storage.quoted" || template === "billing.payment_reminder") {
+    return template === "billing.payment_reminder" && typeof payload.statement_id === "string"
+      ? `/account/billing?statement=${payload.statement_id}`
+      : "/account/billing";
+  }
   if (template === "account.registered" || template === "email.delivery_failed") return "/account";
   if (typeof payload.shipment_id === "string") return `/shipments/${payload.shipment_id}`;
   if (typeof payload.advice_id === "string") return `/parcels/${payload.advice_id}`;
@@ -192,6 +197,7 @@ export function buildInAppTitle(template: string, locale: EnabledLocale, orderPu
   const ref = orderPublicNo ? ` (${orderPublicNo})` : "";
   const zh: Record<string, string> = {
     "account.registered": "工作台已就绪",
+    "billing.payment_reminder": `待付款账单提醒${ref}`,
     "payment.confirmed": `付款已确认${ref}`,
     "package.received": `仓库已签收包裹${ref}`,
     "order.ready": `样品已到齐待质检${ref}`,
@@ -229,6 +235,7 @@ export function buildInAppTitle(template: string, locale: EnabledLocale, orderPu
   };
   const en: Record<string, string> = {
     "account.registered": "Your workspace is ready",
+    "billing.payment_reminder": `Payment reminder for your billing statement${ref}`,
     "payment.confirmed": `Payment confirmed${ref}`,
     "package.received": `The warehouse received your parcel${ref}`,
     "order.ready": `Your items are ready for inspection${ref}`,

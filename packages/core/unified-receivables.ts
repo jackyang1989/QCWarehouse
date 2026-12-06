@@ -499,7 +499,63 @@ export async function grantReceivableFreeAuthorization(
     [ob.id, canonicalJson(authPayload)],
   );
   await audit(db, actor, "grant_receivable_free_authorization", "receivable_obligation", ob.id, authPayload);
+  for (const sId of openStmtIds) {
+    await invalidatePaymentLinksAndRemindersForStatement(db, sId, "superseded", {
+      actorId: actor.id,
+      reason: `obligation_waived:${input.reason}`,
+    });
+  }
   return updated;
+}
+
+export async function invalidatePaymentLinksAndRemindersForStatement(
+  db: DB,
+  statementId: string,
+  outcome: "paid" | "canceled" | "expired" | "superseded",
+  opts: { paidIntentId?: string; actorId?: string; reason?: string } = {},
+) {
+  if (outcome === "paid") {
+    await db.query(
+      `UPDATE billing_payment_links
+       SET state = 'paid',
+           paid_at = COALESCE(paid_at, now()),
+           paid_intent_id = COALESCE(paid_intent_id, $2),
+           updated_at = now()
+       WHERE statement_id = $1 AND state = 'active'`,
+      [statementId, opts.paidIntentId ?? null],
+    );
+  } else {
+    const linkState = outcome === "canceled" ? "revoked" : outcome;
+    await db.query(
+      `UPDATE billing_payment_links
+       SET state = $2,
+           revoked_at = CASE WHEN $2 = 'revoked' THEN COALESCE(revoked_at, now()) ELSE revoked_at END,
+           revoked_by = CASE WHEN $2 = 'revoked' THEN COALESCE(revoked_by, $3::uuid) ELSE revoked_by END,
+           revoke_reason = COALESCE(revoke_reason, $4),
+           updated_at = now()
+       WHERE statement_id = $1 AND state = 'active'`,
+      [statementId, linkState, opts.actorId ?? null, opts.reason ?? `statement_${outcome}`],
+    );
+  }
+
+  const stopState =
+    outcome === "paid"
+      ? "stopped_paid"
+      : outcome === "canceled"
+        ? "stopped_canceled"
+        : outcome === "expired"
+          ? "stopped_expired"
+          : "stopped_superseded";
+
+  await db.query(
+    `UPDATE billing_payment_reminders
+     SET state = $2,
+         stopped_at = COALESCE(stopped_at, now()),
+         stop_reason = COALESCE(stop_reason, $3),
+         updated_at = now()
+     WHERE statement_id = $1 AND state IN ('scheduled', 'queued')`,
+    [statementId, stopState, opts.reason ?? `statement_${outcome}`],
+  );
 }
 
 export async function verifyOutboundFinancialReleaseForObligations(
@@ -684,6 +740,12 @@ export async function cancelOrExpireSecondaryStatement(
      WHERE statement_id = $1 AND state = 'requires_payment'`,
     [st.id],
   );
+  await invalidatePaymentLinksAndRemindersForStatement(
+    db,
+    st.id,
+    nextState === "expired" ? "expired" : "canceled",
+    { actorId: actor.id, reason },
+  );
   await audit(db, actor, `secondary_statement_${nextState}`, "billing_statement", st.id, { reason });
   return updated;
 }
@@ -694,9 +756,16 @@ export async function initiateSecondaryStatementCheckout(
   statementId: string,
   rawInput: unknown,
   idempotencyKey: string,
+  options?: {
+    returnUrls?: { successUrl: string; cancelUrl: string };
+    demoCheckoutUrl?: string;
+    bypassCustomerSessionCheck?: boolean;
+  },
 ) {
-  guard(actor.kind === "customer", "FORBIDDEN", "Customer checkout session required.", 403);
-  await requireCustomerActive(db, actor);
+  if (!options?.bypassCustomerSessionCheck) {
+    guard(actor.kind === "customer", "FORBIDDEN", "Customer checkout session required.", 403);
+    await requireCustomerActive(db, actor);
+  }
   const orgId = organization(actor)!;
   const input = statementCheckoutSchema.parse(rawInput ?? {});
   await lock(db, `org:${orgId}`);
@@ -786,7 +855,7 @@ export async function initiateSecondaryStatementCheckout(
 
   if (input.provider === "stripe") {
     if (isDemo()) {
-      checkoutUrl = `${appOrigin()}/checkout/demo-billing/${intentId}`;
+      checkoutUrl = options?.demoCheckoutUrl ?? `${appOrigin()}/checkout/demo-billing/${intentId}`;
       providerData = { demo: true, checkout_url: checkoutUrl };
     } else {
       const globalCfg = await stripeSettingsFromDb(db);
@@ -838,8 +907,8 @@ export async function initiateSecondaryStatementCheckout(
               },
             },
           ],
-          success_url: `${appOrigin()}/account/billing?statement=${st.id}&checkout=returned`,
-          cancel_url: `${appOrigin()}/account/billing?statement=${st.id}`,
+          success_url: options?.returnUrls?.successUrl ?? `${appOrigin()}/account/billing?statement=${st.id}&checkout=returned`,
+          cancel_url: options?.returnUrls?.cancelUrl ?? `${appOrigin()}/account/billing?statement=${st.id}`,
         },
         { idempotencyKey: intentId },
       );
@@ -1075,6 +1144,10 @@ export async function settleSecondaryBillingIntent(
      WHERE statement_id = $1 AND id <> $2 AND state = 'requires_payment'`,
     [st.id, intent.id],
   );
+  await invalidatePaymentLinksAndRemindersForStatement(db, st.id, "paid", {
+    paidIntentId: intent.id,
+    reason: "statement_settled",
+  });
   await db.query(
     `INSERT INTO outbox_events (type, payload)
      VALUES ('billing.statement_paid', $1::jsonb)`,

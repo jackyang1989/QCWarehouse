@@ -52,6 +52,7 @@ export default function robots(): MetadataRoute.Robots {
           "/staff",
           "/gone",
           "/r/",
+          "/pay/",
           "/quotes/manual/",
           "/zh/quotes/manual/",
         ],

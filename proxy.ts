@@ -15,6 +15,8 @@ export async function proxy(request: NextRequest) {
     pathname.startsWith("/brand/") ||
     pathname.startsWith("/marketing/") ||
     pathname.startsWith("/r/") ||
+    pathname.startsWith("/pay/") ||
+    pathname.startsWith("/verify/") ||
     pathname === "/icon.png" ||
     pathname === "/icon.svg" ||
     pathname === "/apple-icon.png" ||
