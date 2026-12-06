@@ -236,8 +236,8 @@ async function freezeLinkedBenchmarksForCase(
   impacts: Array<Record<string, unknown>>;
 }> {
   const benchmarks = (
-    await db.query<{ id: string; state: string; frozen_reason: string | null }>(
-      `SELECT id, state, frozen_reason
+    await db.query<{ id: string; state: string; frozen_reason: string | null; reference_sample_id: string | null }>(
+      `SELECT id, state, frozen_reason, reference_sample_id
        FROM golden_sample_benchmarks
        WHERE org_id = $1
          AND state NOT IN ('retired', 'retrieved')
@@ -268,12 +268,25 @@ async function freezeLinkedBenchmarksForCase(
 
     const refOrdersRows = (
       await db.query<{ ref_order_id: string }>(
-        `SELECT DISTINCT ol.order_id AS ref_order_id
-         FROM golden_sample_callout_events gce
-         JOIN inspection_tasks t ON t.id = gce.task_id
-         JOIN order_lines ol ON ol.id = t.order_line_id
-         WHERE gce.benchmark_id = $1`,
-        [bench.id],
+        `SELECT DISTINCT src.ref_order_id
+         FROM (
+           SELECT ol.order_id AS ref_order_id
+           FROM golden_sample_callout_events gce
+           JOIN inspection_tasks t ON t.id = gce.task_id
+           JOIN order_lines ol ON ol.id = t.order_line_id
+           WHERE gce.benchmark_id = $1
+           UNION ALL
+           SELECT ol.order_id AS ref_order_id
+           FROM inspection_groups ig
+           JOIN order_lines ol ON ol.id = ig.order_line_id
+           WHERE ig.purpose = 'reference_match' AND $2::uuid IS NOT NULL AND ig.reference_id = $2
+           UNION ALL
+           SELECT csg.converted_order_id AS ref_order_id
+           FROM commerce_service_groups csg
+           WHERE csg.converted_order_id IS NOT NULL AND $2::uuid IS NOT NULL AND csg.reference_sample_id = $2
+         ) src
+         WHERE src.ref_order_id IS NOT NULL AND src.ref_order_id <> $3`,
+        [bench.id, bench.reference_sample_id, args.orderId],
       )
     ).rows;
     const referencingOrderIds = refOrdersRows.map((r) => r.ref_order_id);

@@ -211,6 +211,15 @@ export interface CanonicalRenderDocument {
     note: string | null;
     created_at: string;
   }>;
+  benchmark_deltas?: Array<{
+    benchmark_code: string;
+    item_code: string;
+    metric_key: string;
+    baseline_display: string;
+    actual_display: string;
+    delta_display: string;
+    unit: string;
+  }>;
   warnings: string[];
   verification_path?: string;
   is_test_sample?: boolean;
@@ -813,6 +822,18 @@ export function buildCanonicalRenderDocument(params: {
     note: typeof ev.note === "string" ? ev.note : null,
     created_at: formatMissing(ev.created_at),
   }));
+  const rawBenchmarkDeltas = goldenRaw && Array.isArray(goldenRaw.benchmark_deltas)
+    ? (goldenRaw.benchmark_deltas as Array<Record<string, unknown>>)
+    : [];
+  const benchmarkDeltas = rawBenchmarkDeltas.map((d) => ({
+    benchmark_code: formatMissing(d.benchmark_code),
+    item_code: formatMissing(d.item_code),
+    metric_key: formatMissing(d.metric_key),
+    baseline_display: d.baseline_value === null || d.baseline_value === undefined ? "—" : String(d.baseline_value),
+    actual_display: d.actual_value === null || d.actual_value === undefined ? "—" : String(d.actual_value),
+    delta_display: formatMissing(d.display_delta ?? d.delta),
+    unit: formatMissing(d.unit),
+  }));
 
   const uninspectedQty = Number(samplingRaw.uninspected_custody_only_qty ?? 0);
   const hasPackagingModule =
@@ -924,6 +945,7 @@ export function buildCanonicalRenderDocument(params: {
     comparison_size_variance_note: comparisonSizeVarianceNote,
     benchmarks,
     benchmark_callout_events: benchmarkCalloutEvents,
+    benchmark_deltas: benchmarkDeltas,
     warnings,
     ...(verificationPath ? { verification_path: verificationPath } : {}),
     ...(params.isTestSample
@@ -983,9 +1005,25 @@ export function renderReportHtml(
             )
             .join("")}</ul>`
         : "";
+      const deltasList = doc.benchmark_deltas ?? [];
+      const deltasHtml = deltasList.length
+        ? `<p class="notice">${isZh ? "新来货样与确认样基准实测偏差对照" : "Incoming Sample vs. Golden Benchmark Deltas"}</p><table><thead><tr>
+          <th>${isZh ? "基准编号" : "Benchmark"}</th><th>${isZh ? "来货样品" : "Sample"}</th>
+          <th>${isZh ? "测量项" : "Metric"}</th><th>${isZh ? "基准值" : "Baseline"}</th>
+          <th>${isZh ? "实测值" : "Actual"}</th><th>${isZh ? "差值" : "Delta"}</th>
+        </tr></thead><tbody>` +
+          deltasList
+            .map(
+              (d) =>
+                `<tr><td>${escapeHtml(d.benchmark_code)}</td><td>${escapeHtml(d.item_code)}</td><td>${escapeHtml(d.metric_key)}</td><td>${escapeHtml(d.baseline_display)}</td><td>${escapeHtml(d.actual_display)}</td><td>${escapeHtml(d.delta_display)}</td></tr>`,
+            )
+            .join("") +
+          `</tbody></table>`
+        : "";
       body = `<table><thead><tr><th>${isZh ? "确认样编号" : "Benchmark"}</th><th>${isZh ? "版本" : "Ver"}</th><th>${isZh ? "封签号" : "Seal"}</th><th>${isZh ? "状态" : "State"}</th><th>${isZh ? "规格哈希" : "Spec Hash"}</th><th>${isZh ? "基准测量快照" : "Baseline Snapshot"}</th></tr></thead><tbody>` +
         benchRows +
         `</tbody></table>` +
+        deltasHtml +
         calloutHtml;
     } else if (sec.key === "item_measurements") {
       body = `<table><thead><tr>
@@ -1521,6 +1559,18 @@ export async function renderReportPdf(
             : `Custody Event: ${ev.event_type} (${ev.seal_code_before ?? "—"} -> ${ev.seal_code_after ?? "—"})${ev.note ? ` | ${ev.note}` : ""}`,
           { size: 8.2 },
         );
+      }
+      if ((doc.benchmark_deltas ?? []).length > 0) {
+        const deltaHdr = isZh
+          ? "确认样编号 | 来货样品 | 测量项 | 基准 | 实测 | 差值"
+          : "BENCHMARK | SAMPLE | METRIC | BASELINE | ACTUAL | DELTA";
+        drawTextLines(deltaHdr, { size: 8.5, bold: true, color: primaryColor });
+        for (const d of doc.benchmark_deltas ?? []) {
+          drawTextLines(
+            `${d.benchmark_code} | ${d.item_code} | ${d.metric_key} | ${d.baseline_display} | ${d.actual_display} | ${d.delta_display}`,
+            { size: 8.2, repeatHeader: deltaHdr },
+          );
+        }
       }
     } else if (sec.key === "item_measurements") {
       const tblHdr = isZh

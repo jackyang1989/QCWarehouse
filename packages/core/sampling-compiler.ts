@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { type DB } from "../db";
 import { audit, code, event, guard, one, organization, role, uuid, type Actor } from "./common";
+import { assertBenchmarkCallableForMatching, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { businessDeadline, parseDateList } from "./orders";
 
@@ -1738,17 +1739,78 @@ export async function compileSamplingPlanBatch(
 
   const referenceId = plan.line_options?.reference_id ?? null;
   if (plan.service_type === "reference_match") {
+    const canonicalBench = (
+      await db.query<Record<string, any>>(
+        `SELECT * FROM golden_sample_benchmarks WHERE reference_sample_id = $1 FOR UPDATE`,
+        [referenceId],
+      )
+    ).rows[0];
+    if (canonicalBench) {
+      const benchContract: GoldenBenchmarkContract = {
+        benchmarkId: String(canonicalBench.id),
+        version: Number(canonicalBench.version),
+        orgId: String(canonicalBench.org_id),
+        itemId: String(canonicalBench.item_id),
+        categorySlug: String(canonicalBench.category_slug),
+        proposedBy: String(canonicalBench.proposed_by),
+        qaApprovedBy: canonicalBench.qa_approved_by ? String(canonicalBench.qa_approved_by) : null,
+        state: canonicalBench.state,
+        custodyContractId: canonicalBench.custody_contract_id ? String(canonicalBench.custody_contract_id) : null,
+        custodyReceivableSettled: Boolean(canonicalBench.custody_receivable_settled),
+        expiresAt: canonicalBench.expires_at ? new Date(canonicalBench.expires_at).toISOString() : null,
+        frozenReason: canonicalBench.frozen_reason ? String(canonicalBench.frozen_reason) : null,
+        reservedCallsCount: canonicalBench.active_callout_task_id ? 1 : 0,
+        archivedMeasurementSpecHash: String(canonicalBench.archived_measurement_spec_hash),
+        parentOrderClosed: false,
+      };
+      const checked = assertBenchmarkCallableForMatching(benchContract, String(plan.org_id), String(plan.category_code));
+      guard(
+        !canonicalBench.active_callout_task_id,
+        "BENCHMARK_IN_USE",
+        "The selected Golden Sample benchmark is currently checked out for another task.",
+        409,
+      );
+      if (plan.service_group_id) {
+        const grpLock = (
+          await db.query<{ locked_benchmark_version: number | null }>(
+            `SELECT locked_benchmark_version FROM commerce_service_groups WHERE id = $1`,
+            [plan.service_group_id],
+          )
+        ).rows[0];
+        if (grpLock?.locked_benchmark_version !== null && grpLock?.locked_benchmark_version !== undefined) {
+          guard(
+            checked.lockedVersion === Number(grpLock.locked_benchmark_version),
+            "BENCHMARK_VERSION_CHANGED",
+            "Golden Sample benchmark revision changed since checkout; reconfirm before compiling matching tasks.",
+            409,
+          );
+        }
+      }
+    }
+
     const ref = (
-      await db.query(
+      await db.query<{ id: string }>(
         `SELECT r.id FROM reference_samples r JOIN warehouse_items w ON w.id = r.item_id
          WHERE r.id = $1 AND r.org_id = $2 AND r.state = 'active' AND r.expires_at > now() AND w.custody_state = 'stored'
-           AND NOT EXISTS (SELECT 1 FROM reference_reservations WHERE reference_id = r.id AND released_at IS NULL)
            AND NOT EXISTS (SELECT 1 FROM disposition_requests WHERE item_id = w.id AND state NOT IN ('completed', 'cancelled'))
          FOR UPDATE OF r, w`,
         [referenceId, plan.org_id],
       )
     ).rows[0];
     guard(ref, "REFERENCE_UNAVAILABLE", "The selected reference sample is expired or unavailable.", 409);
+
+    const activeReservation = (
+      await db.query<{ id: string }>(
+        `SELECT id FROM reference_reservations WHERE reference_id = $1 AND released_at IS NULL LIMIT 1 FOR UPDATE`,
+        [referenceId],
+      )
+    ).rows[0];
+    guard(
+      !activeReservation,
+      "BENCHMARK_IN_USE",
+      "The selected Golden Sample benchmark is already reserved by an active matching inspection.",
+      409,
+    );
   }
 
   const allModules = new Set<string>();

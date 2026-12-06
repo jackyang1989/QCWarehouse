@@ -504,6 +504,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.CONTRACT_PAYMENT_IN_PROGRESS", "Cannot replace or cancel this custody contract while its billing statement or payment intent is processing or settled.", "当前保管合同账单正在支付处理、已完成实付或存在争议，不可直接取消或覆盖。"),
   entry("error.BENCHMARK_ALREADY_EXISTS", "This physical item already has an active Golden Sample benchmark lifecycle.", "该实物已关联在有效期或流程中的确认样基准生命周期，禁止重复建档。"),
   entry("error.INVALID_POLICY_STATE", "Only draft or submitted Golden Sample custody policies can be published.", "仅草稿或待审状态的确认样保管政策版本允许执行正式发布。"),
+  entry("error.GOLDEN_BENCHMARK_REQUIRED", "Golden Sample Matching reports require at least one locked verified Golden Sample benchmark.", "确认样匹配对照报告至少须关联并锁定一份经核验的有效确认样基准。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

@@ -741,6 +741,28 @@ export function assertSampleComparisonPublishable(facts: Record<string, unknown>
   );
 }
 
+export function assertGoldenMatchingPublishable(facts: Record<string, unknown>) {
+  const golden =
+    facts.golden_benchmark && typeof facts.golden_benchmark === "object"
+      ? (facts.golden_benchmark as Record<string, unknown>)
+      : null;
+  const benchmarks = Array.isArray(golden?.benchmarks)
+    ? (golden!.benchmarks as Array<Record<string, unknown>>)
+    : [];
+  guard(
+    benchmarks.length > 0 &&
+      benchmarks.every(
+        (b) =>
+          typeof b.archived_measurement_spec_hash === "string" &&
+          b.archived_measurement_spec_hash.length > 0 &&
+          !["candidate", "qa_approved"].includes(String(b.state ?? "")),
+      ),
+    "GOLDEN_BENCHMARK_REQUIRED",
+    "Golden Sample Matching reports require at least one locked verified Golden Sample benchmark.",
+    409,
+  );
+}
+
 export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown) {
   await requireStaffPermission(db, actor, "report.facts_freeze");
   const input = freezeReportFactsSchema.parse(rawInput);
@@ -1446,16 +1468,32 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
                 measurement_snapshot, sealed_at, expires_at
          FROM golden_sample_benchmarks
          WHERE org_id = $1
+           AND state NOT IN ('candidate', 'qa_approved')
+           AND qa_approved_by IS NOT NULL
+           AND sealed_at IS NOT NULL
            AND (
-             task_id = ANY($2::uuid[])
-             OR active_callout_task_id = ANY($2::uuid[])
-             OR order_id = $3
-             OR (cardinality($4::uuid[]) > 0 AND reference_sample_id = ANY($4::uuid[]))
+             (cardinality($2::uuid[]) > 0 AND (
+               task_id = ANY($2::uuid[])
+               OR active_callout_task_id = ANY($2::uuid[])
+               OR EXISTS (
+                 SELECT 1 FROM golden_sample_callout_events gce
+                 WHERE gce.benchmark_id = golden_sample_benchmarks.id
+                   AND gce.task_id = ANY($2::uuid[])
+               )
+             ))
+             OR (cardinality($3::uuid[]) > 0 AND reference_sample_id = ANY($3::uuid[]))
            )
          ORDER BY benchmark_code ASC, version DESC`,
-        [line.org_id, taskIds, line.order_id, referenceIds],
+        [line.org_id, taskIds, referenceIds],
       )
     ).rows;
+
+    guard(
+      benchmarks.length > 0,
+      "GOLDEN_BENCHMARK_REQUIRED",
+      "Golden Sample Matching reports require at least one verified Golden Sample benchmark linked to the order.",
+      409,
+    );
 
     const benchmarkIds = benchmarks.map((b) => b.id);
     const calloutEvents =
@@ -1475,16 +1513,97 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
                       seal_code_after, note, created_at
                FROM golden_sample_callout_events
                WHERE benchmark_id = ANY($1::uuid[])
+                 AND (task_id = ANY($2::uuid[]) OR task_id IS NULL)
                ORDER BY created_at ASC, id ASC`,
-              [benchmarkIds],
+              [benchmarkIds, taskIds],
             )
           ).rows
         : [];
 
+    // Build item_id -> item_code and task_id -> item_code lookups so real group-task UUIDs
+    // (recordResults writes warehouse_items.id into r.component) and single-item 'main'/'measurement'
+    // components both resolve cleanly to canonical warehouse_items.code.
+    const lineItemsRows = (
+      await db.query<{ item_id: string; item_code: string }>(
+        `SELECT DISTINCT w.id AS item_id, w.code AS item_code
+         FROM order_line_item_links l
+         JOIN warehouse_items w ON w.id = l.item_id
+         WHERE l.order_line_id = $1 AND l.unlinked_at IS NULL`,
+        [line.id],
+      )
+    ).rows;
+    const itemCodeById = new Map<string, string>();
+    const itemCodeSet = new Set<string>();
+    for (const li of lineItemsRows) {
+      itemCodeById.set(li.item_id, li.item_code);
+      itemCodeSet.add(li.item_code);
+    }
+    const taskItemCodeById = new Map<string, string>();
+    for (const t of tasks) {
+      if (t.item_code) taskItemCodeById.set(t.id, t.item_code);
+    }
+    const benchmarkDeltas: Array<{
+      benchmark_code: string;
+      item_code: string;
+      metric_key: string;
+      baseline_value: number;
+      actual_value: number;
+      delta: number;
+      unit: string | null;
+      display_delta: string;
+    }> = [];
+    for (const b of benchmarks) {
+      const snap = b.measurement_snapshot ?? {};
+      for (const [metricKey, rawBase] of Object.entries(snap)) {
+        const baseNum = parseNumericTypedValue(rawBase);
+        if (baseNum === null) continue;
+        for (const r of inspectionResults) {
+          if (r.status !== "RECORDED" || r.item_key !== metricKey) continue;
+          const actualNum = parseNumericTypedValue(r.typed_value);
+          if (actualNum === null) continue;
+          const delta = roundMetricValue(actualNum - baseNum);
+          const itemCode =
+            itemCodeById.get(r.component) ??
+            (itemCodeSet.has(r.component) ? r.component : null) ??
+            taskItemCodeById.get(r.task_id) ??
+            (r.component && !["default", "main", "measurement"].includes(r.component)
+              ? r.component
+              : r.task_id);
+          benchmarkDeltas.push({
+            benchmark_code: b.benchmark_code,
+            item_code: itemCode,
+            metric_key: metricKey,
+            baseline_value: baseNum,
+            actual_value: actualNum,
+            delta,
+            unit: r.unit ?? null,
+            display_delta: `${delta > 0 ? `+${delta}` : String(delta)}${r.unit ? ` ${r.unit}` : ""}`,
+          });
+        }
+      }
+    }
+    benchmarkDeltas.sort((a, b) =>
+      a.benchmark_code.localeCompare(b.benchmark_code) ||
+      a.item_code.localeCompare(b.item_code) ||
+      a.metric_key.localeCompare(b.metric_key),
+    );
+
+    const lockedBenchmarks = benchmarks.map((b) => ({
+      benchmark_id: b.id,
+      benchmark_code: b.benchmark_code,
+      version: b.version,
+      seal_code: b.seal_code,
+      archived_measurement_spec_hash: b.archived_measurement_spec_hash,
+      state_at_freeze: b.state,
+      expires_at_freeze: b.expires_at,
+    }));
+
     goldenSection = {
       reference_ids: referenceIds.sort(),
       benchmarks,
+      locked_benchmarks: lockedBenchmarks,
       callout_events: calloutEvents,
+      benchmark_deltas: benchmarkDeltas,
     };
   }
 
@@ -2671,6 +2790,9 @@ export async function reviewReportVariantQa(
   if (input.decision === "approve" && businessReport.report_kind === "sample_comparison") {
     assertSampleComparisonPublishable(factVersion.facts as Record<string, unknown>);
   }
+  if (input.decision === "approve" && businessReport.report_kind === "golden_sample_matching") {
+    assertGoldenMatchingPublishable(factVersion.facts as Record<string, unknown>);
+  }
 
   const latestArtifact = (
     await db.query<{
@@ -2918,6 +3040,9 @@ export async function publishReportVariant(
 
   if (businessReport.report_kind === "sample_comparison") {
     assertSampleComparisonPublishable(factVersion.facts as Record<string, unknown>);
+  }
+  if (businessReport.report_kind === "golden_sample_matching") {
+    assertGoldenMatchingPublishable(factVersion.facts as Record<string, unknown>);
   }
 
   const updated = await one(

@@ -10,6 +10,7 @@ import {
   startPostReportStorageClockForRelease,
 } from "./ordinary-storage";
 import {
+  assertGoldenMatchingPublishable,
   assertReportQaSod,
   assertSampleComparisonPublishable,
   canonicalJson,
@@ -1703,9 +1704,13 @@ export async function publishBusinessReportReleaseIsolated(
       };
     }
 
-    if (businessReport.report_kind === "sample_comparison") {
+    if (businessReport.report_kind === "sample_comparison" || businessReport.report_kind === "golden_sample_matching") {
       try {
-        assertSampleComparisonPublishable(currentFact.facts);
+        if (businessReport.report_kind === "sample_comparison") {
+          assertSampleComparisonPublishable(currentFact.facts);
+        } else {
+          assertGoldenMatchingPublishable(currentFact.facts);
+        }
       } catch (err) {
         if (err instanceof Problem) {
           return {
@@ -2106,6 +2111,8 @@ export async function publishBusinessReportReleaseIsolated(
 
       if (prep.businessReport.report_kind === "sample_comparison") {
         assertSampleComparisonPublishable(prep.currentFact.facts);
+      } else if (prep.businessReport.report_kind === "golden_sample_matching") {
+        assertGoldenMatchingPublishable(prep.currentFact.facts);
       }
 
       if (opts?.simulateFailureStage === "db_commit") {
@@ -2192,7 +2199,7 @@ export async function publishBusinessReportReleaseIsolated(
                  AND NOT EXISTS (
                    SELECT 1 FROM golden_sample_benchmarks gsb
                    WHERE gsb.item_id = w.id
-                     AND gsb.state IN ('qa_approved', 'sealed', 'contract_pending_payment', 'active', 'frozen')
+                     AND gsb.state IN ('qa_approved', 'sealed', 'contract_pending_payment', 'active', 'frozen', 'expired')
                  )
                RETURNING w.id, w.storage_until::text AS storage_until`,
               [prep.businessReport.order_line_id, policyInfo.free_days, prep.businessReport.compiled_batch_id ?? null],

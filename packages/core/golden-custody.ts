@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { DB } from "../db";
+import { pool, type DB } from "../db";
 import { requireCustomerActive, requireStaffMfa } from "./auth";
 import { audit, guard, isDemo, lock, one, organization, Problem, role, uuid, type Actor } from "./common";
 import {
@@ -1627,6 +1627,53 @@ export async function freezeGoldenBenchmarksForBillingDispute(
   return { frozen_ids: frozenIds };
 }
 
+async function assertNoActiveReferenceReservation(
+  db: DB,
+  actor: Actor,
+  benchmark: Record<string, any>,
+  requestedAction: "replace" | "retire" | "retrieve",
+) {
+  if (benchmark.active_callout_task_id) {
+    await audit(pool, actor, "golden_outbound_conflict", "golden_sample_benchmarks", String(benchmark.id), {
+      requested_action: requestedAction,
+      active_callout_task_id: benchmark.active_callout_task_id,
+      reason: "Golden sample benchmark is currently checked out to an inspection task.",
+    });
+    throw new Problem(
+      "BENCHMARK_IN_USE",
+      "Golden sample benchmark is currently checked out to an inspection task and must be resealed first.",
+      409,
+    );
+  }
+  if (isUuidString(benchmark.reference_sample_id)) {
+    const activeRes = (
+      await db.query<{ reservation_id: string; group_id: string; order_line_id: string; order_id: string }>(
+        `SELECT rr.id AS reservation_id, rr.group_id, g.order_line_id, ol.order_id
+         FROM reference_reservations rr
+         JOIN inspection_groups g ON g.id = rr.group_id
+         JOIN order_lines ol ON ol.id = g.order_line_id
+         WHERE rr.reference_id = $1 AND rr.released_at IS NULL
+         LIMIT 1`,
+        [benchmark.reference_sample_id],
+      )
+    ).rows[0];
+    if (activeRes) {
+      await audit(pool, actor, "golden_outbound_conflict", "golden_sample_benchmarks", String(benchmark.id), {
+        requested_action: requestedAction,
+        reservation_id: activeRes.reservation_id,
+        group_id: activeRes.group_id,
+        order_id: activeRes.order_id,
+        reason: "Golden sample benchmark has an unreleased matching reservation.",
+      });
+      throw new Problem(
+        "BENCHMARK_IN_USE",
+        "Golden sample benchmark is reserved by an active matching order and cannot be replaced, retired, or retrieved until released.",
+        409,
+      );
+    }
+  }
+}
+
 export async function replaceGoldenBenchmark(
   db: DB,
   actor: Actor,
@@ -1654,12 +1701,7 @@ export async function replaceGoldenBenchmark(
     `Benchmark in state '${prior.state}' cannot be replaced.`,
     409,
   );
-  guard(
-    !prior.active_callout_task_id,
-    "BENCHMARK_IN_USE",
-    "Golden sample benchmark is currently checked out to an inspection task and must be resealed before replacement.",
-    409,
-  );
+  await assertNoActiveReferenceReservation(db, actor, prior, "replace");
 
   const newItem = await one<{
     id: string;
@@ -1844,12 +1886,7 @@ export async function retireGoldenBenchmark(
     `Benchmark in state '${benchmark.state}' cannot be retired.`,
     409,
   );
-  guard(
-    !benchmark.active_callout_task_id,
-    "BENCHMARK_IN_USE",
-    "Golden sample benchmark is currently checked out to an inspection task and must be resealed before retirement.",
-    409,
-  );
+  await assertNoActiveReferenceReservation(db, actor, benchmark, "retire");
   guard(
     !String(benchmark.frozen_reason ?? "").startsWith("report_correction:"),
     "BENCHMARK_FROZEN_BY_CORRECTION",
@@ -1969,12 +2006,7 @@ export async function requestGoldenBenchmarkRetrieval(
     `Benchmark in state '${benchmark.state}' cannot be retrieved.`,
     409,
   );
-  guard(
-    !benchmark.active_callout_task_id,
-    "BENCHMARK_IN_USE",
-    "Golden sample benchmark is currently checked out to an inspection task and must be resealed before retrieval.",
-    409,
-  );
+  await assertNoActiveReferenceReservation(db, actor, benchmark, "retrieve");
   guard(
     !String(benchmark.frozen_reason ?? "").startsWith("report_correction:"),
     "BENCHMARK_FROZEN_BY_CORRECTION",
