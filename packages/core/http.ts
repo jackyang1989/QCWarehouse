@@ -254,6 +254,18 @@ import { attachPurchaseMaterial, attachPurchaseMaterialSchema, confirmPurchaseMa
 import { appendOrderOperationNote, appendTaskOperationNote } from "./order-operation-notes";
 import { operationNoteLimit } from "./order-note-limits";
 import {
+  GATED_214B_ACTIONS,
+  getMobileWorkbenchHome,
+  mobileListInbox,
+  mobileMarkInboxRead,
+  mobileReceiveParcel,
+  mobileReportException,
+  mobileScanCode,
+  rejectGatedTask214bAction,
+  switchMobileTerminalMode,
+  syncMobileOfflineDrafts,
+} from "./mobile-workbench";
+import {
   acknowledgeMonitoringAlert,
   dispatchQueuedMonitoringAlerts,
   getMonitoringOverview,
@@ -5695,7 +5707,51 @@ async function handlePostWave70Routes(req:Request,path:string,url:URL,actor:Acto
     ?? (await handleWave71ReconciliationRoutes(req,path,url,actor))
     ?? (await handleWave74BackupRoutes(req,path,url,actor))
     ?? (await handleWave75MonitoringRoutes(req,path,url,actor))
+    ?? (await handleWave76MobileWorkbenchRoutes(req,path,url,actor))
     ?? handleWave72ConfigRoutes(req,path,url,actor);
+}
+
+async function handleWave76MobileWorkbenchRoutes(req:Request,path:string,url:URL,actor:Actor|null):Promise<Response|null> {
+  const method=req.method;
+  const sess=hash(getCookie(req,"session"));
+  if(method==="GET" && path==="/staff/mobile/home") {
+    return json(await transaction(db=>getMobileWorkbenchHome(db,actorRequired(actor),sess)));
+  }
+  if(method==="POST" && path==="/staff/mobile/mode-switch") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>switchMobileTerminalMode(db,a,b,sess));
+  }
+  if(method==="POST" && path==="/staff/mobile/scan") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>mobileScanCode(db,a,b,sess));
+  }
+  if(method==="POST" && path==="/staff/mobile/receiving/intake") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>mobileReceiveParcel(db,a,b,sess),201);
+  }
+  if(method==="POST" && path==="/staff/mobile/exceptions") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>mobileReportException(db,a,b,sess),201);
+  }
+  if(method==="GET" && path==="/staff/mobile/inbox") {
+    const q=staffNotificationQuerySchema.parse({
+      category:url.searchParams.get("category")??undefined,
+      unread:url.searchParams.get("unread")??undefined,
+      before:url.searchParams.get("before")??undefined,
+    });
+    return json(await transaction(db=>mobileListInbox(db,actorRequired(actor),q,sess)));
+  }
+  const mobRead=path.match(/^\/staff\/mobile\/inbox\/([a-f0-9-]{36})\/read$/i);
+  if(mobRead && method==="POST") {
+    return extraWrite(req,path,actor,z.object({}).optional(),(db,a)=>mobileMarkInboxRead(db,a,idSchema.parse(mobRead[1]),sess));
+  }
+  if(method==="POST" && path==="/staff/mobile/offline-drafts/sync") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>syncMobileOfflineDrafts(db,a,b,sess));
+  }
+  const gatedMob=path.match(/^\/staff\/mobile\/inventory\/([a-z0-9_-]+)$/i);
+  if(gatedMob && method==="POST") {
+    const act=gatedMob[1];
+    if((GATED_214B_ACTIONS as readonly string[]).includes(act)) {
+      return extraWrite(req,path,actor,z.unknown(),(db,a)=>rejectGatedTask214bAction(db,a,act,sess));
+    }
+  }
+  return null;
 }
 
 async function handleWave75MonitoringRoutes(req:Request,path:string,_url:URL,actor:Actor|null):Promise<Response|null> {

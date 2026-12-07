@@ -591,6 +591,11 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.MONITORING_CHANNEL_UNSAFE_URL", "External alert channel requires a public HTTPS URL and blocks localhost or private network addresses.", "外部告警通道必须配置公网 HTTPS 地址，严禁指向本地回环或内网地址（SSRF 防护）。"),
   entry("error.MONITORING_PROBE_DOMAIN_INVALID", "Requested monitoring domain key is invalid.", "请求的监控域标识不合法。"),
   entry("error.MONITORING_CHECK_CADENCE_INVALID", "Periodic ops check cadence must be daily, weekly, or monthly.", "运维定期巡检周期必须为日检（daily）、周检（weekly）或月检（monthly）。"),
+  entry("error.MOBILE_MODE_HANDOFF_REQUIRED", "Release the active fixed-station camera lease or confirm explicit handoff before switching to handheld mobile mode.", "切回手持个人移动作业模式前，必须显式释放或交接当前固定机位设备控制租约。"),
+  entry("error.MOBILE_CAPABILITY_NOT_GRANTED", "Your staff role or current release phase does not grant this mobile operation.", "当前员工岗位权限或当前上线阶段未开放该手机端操作，已由服务端拦截。"),
+  entry("error.MOBILE_WAREHOUSE_SCOPE_DENIED", "Your account is not authorized to operate inside the requested warehouse on mobile.", "当前员工账号无权在目标仓库执行手机端现场作业。"),
+  entry("error.MOBILE_OFFLINE_DRAFT_CONFLICT", "Offline draft conflicts with newer server state; inspect and resolve on PC workbench.", "离线草稿与服务端最新业务版本存在冲突，请点击交接链接回电脑端核对处理。"),
+  entry("error.MOBILE_SESSION_REVOKED", "Mobile terminal session has been revoked or staff credentials were disabled.", "手机终端会话或员工岗位授权已被撤销/停用，请退出后重新验证。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(
