@@ -62,7 +62,7 @@ type MisPickLog = {
   actor_id: string;
 };
 
-class MisPickError extends Problem {
+export class MisPickError extends Problem {
   readonly misPickLog: MisPickLog;
   constructor(message: string, misPickLog: MisPickLog) {
     super("MIS_PICK_ITEM_MISMATCH", message, 409);

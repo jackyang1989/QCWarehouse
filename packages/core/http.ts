@@ -254,14 +254,22 @@ import { attachPurchaseMaterial, attachPurchaseMaterialSchema, confirmPurchaseMa
 import { appendOrderOperationNote, appendTaskOperationNote } from "./order-operation-notes";
 import { operationNoteLimit } from "./order-note-limits";
 import {
-  GATED_214B_ACTIONS,
   getMobileWorkbenchHome,
+  mobileExecutePutawayMove,
+  mobileHandoverCartonIsolated,
   mobileListInbox,
+  mobileListPickPackJobs,
+  mobileListStocktakes,
   mobileMarkInboxRead,
+  mobilePickScanIsolated,
   mobileReceiveParcel,
+  mobileRegisterCartonWaybillIsolated,
   mobileReportException,
   mobileScanCode,
-  rejectGatedTask214bAction,
+  mobileScanStocktakeItem,
+  mobileSealPackCarton,
+  mobileSubmitStocktake,
+  mobileUpsertPackCarton,
   switchMobileTerminalMode,
   syncMobileOfflineDrafts,
 } from "./mobile-workbench";
@@ -5744,12 +5752,49 @@ async function handleWave76MobileWorkbenchRoutes(req:Request,path:string,url:URL
   if(method==="POST" && path==="/staff/mobile/offline-drafts/sync") {
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>syncMobileOfflineDrafts(db,a,b,sess));
   }
-  const gatedMob=path.match(/^\/staff\/mobile\/inventory\/([a-z0-9_-]+)$/i);
-  if(gatedMob && method==="POST") {
-    const act=gatedMob[1];
-    if((GATED_214B_ACTIONS as readonly string[]).includes(act)) {
-      return extraWrite(req,path,actor,z.unknown(),(db,a)=>rejectGatedTask214bAction(db,a,act,sess));
-    }
+  // TASK-214B: Real Mobile Full Operations (Putaway/Move, Stocktake, Pick/Pack/Seal, Waybill & Handover)
+  if(method==="POST" && path==="/staff/mobile/inventory/putaway") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>mobileExecutePutawayMove(db,a,b,sess,"putaway"));
+  }
+  if(method==="POST" && path==="/staff/mobile/inventory/move") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>mobileExecutePutawayMove(db,a,b,sess,"move"));
+  }
+  if(method==="GET" && path==="/staff/mobile/stocktakes") {
+    return json(await transaction(db=>mobileListStocktakes(db,actorRequired(actor),sess)));
+  }
+  if(method==="POST" && path==="/staff/mobile/inventory/stocktake") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>mobileScanStocktakeItem(db,a,b,sess));
+  }
+  if(method==="POST" && path==="/staff/mobile/inventory/stocktake/submit") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>mobileSubmitStocktake(db,a,b,sess));
+  }
+  if(method==="GET" && path==="/staff/mobile/pick-pack/jobs") {
+    const q={
+      status:url.searchParams.get("status")??undefined,
+      warehouse_id:url.searchParams.get("warehouse_id")??undefined,
+    };
+    return json(await transaction(db=>mobileListPickPackJobs(db,actorRequired(actor),q,sess)));
+  }
+  if(method==="POST" && path==="/staff/mobile/inventory/pick") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=z.unknown().parse(await input(req));
+    return json(await runIdempotentExternal(a.id+":"+path,key,data,()=>mobilePickScanIsolated(a,data,sess)));
+  }
+  if(method==="POST" && path==="/staff/mobile/inventory/pack") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>mobileUpsertPackCarton(db,a,b,sess));
+  }
+  if(method==="POST" && path==="/staff/mobile/inventory/seal") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>mobileSealPackCarton(db,a,b,sess));
+  }
+  if(method==="POST" && path==="/staff/mobile/inventory/waybill") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=z.unknown().parse(await input(req));
+    return json(await runIdempotentExternal(a.id+":"+path,key,data,()=>mobileRegisterCartonWaybillIsolated(a,data,sess)));
+  }
+  if(method==="POST" && path==="/staff/mobile/inventory/handover") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=z.unknown().parse(await input(req));
+    return json(await runIdempotentExternal(a.id+":"+path,key,data,()=>mobileHandoverCartonIsolated(a,data,sess)));
   }
   return null;
 }

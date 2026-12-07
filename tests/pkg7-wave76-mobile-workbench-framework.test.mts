@@ -24,7 +24,7 @@ const { appOrigin } = await import("../packages/core/auth");
 const { handle } = await import("../packages/core/http");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
 const { canOpenStaffPage, resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
-const { GATED_214B_ACTIONS } = await import("../packages/core/mobile-workbench");
+const { MOBILE_INVENTORY_ACTIONS } = await import("../packages/core/mobile-workbench");
 
 function sha256(v: string) {
   return createHash("sha256").update(v).digest("hex");
@@ -191,9 +191,9 @@ test("T76-1 (§87.5 / G06): mobile home derives server-only role capabilities, r
   assert.equal(rcvHome.body.capabilities.receiving_intake.enabled, true);
   assert.equal(rcvHome.body.capabilities.exception_report.enabled, true);
   assert.equal(rcvHome.body.capabilities.inbox_notifications.enabled, true);
-  assert.equal(rcvHome.body.capabilities.inventory_putaway_move.enabled, false);
-  assert.equal(rcvHome.body.capabilities.inventory_putaway_move.gated_by, "TASK-214B");
-  assert.equal(rcvHome.body.capabilities.stocktake.enabled, false);
+  assert.equal(rcvHome.body.capabilities.inventory_putaway_move.enabled, true);
+  assert.equal(rcvHome.body.capabilities.stocktake.enabled, true);
+  assert.equal(rcvHome.body.capabilities.stocktake.approval_pc_sod_only, true);
   assert.equal(rcvHome.body.capabilities.picking_packing.enabled, false);
   assert.equal(rcvHome.body.capabilities.outbound_handover.enabled, false);
   assert.deepEqual(rcvHome.body.authorized_warehouses.map((w: { id: string }) => w.id), [warehouseAId]);
@@ -246,10 +246,10 @@ test("T76-1 (§87.5 / G06): mobile home derives server-only role capabilities, r
   const insWaybill = await inspectorAll.client.fetch("/staff/mobile/scan", { code: "TRK-WAYBILL-ONLY-001" }, "POST", 403);
   assert.equal(insWaybill.body.error.code, "MOBILE_CAPABILITY_NOT_GRANTED");
 
-  // All 6 gated TASK-214B actions fail 403 MOBILE_CAPABILITY_NOT_GRANTED even for super_admin
-  for (const act of GATED_214B_ACTIONS) {
-    const gated = await superAdmin.client.fetch(`/staff/mobile/inventory/${act}`, { reason: "attempt" }, "POST", 403);
-    assert.equal(gated.body.error.code, "MOBILE_CAPABILITY_NOT_GRANTED");
+  // All mobile inventory/outbound operational actions strictly deny unauthorized roles (finance/support) with 403 MOBILE_CAPABILITY_NOT_GRANTED
+  for (const act of MOBILE_INVENTORY_ACTIONS) {
+    const denied = await financeStaff.client.fetch(`/staff/mobile/inventory/${act}`, { reason: "attempt" }, "POST", 403);
+    assert.equal(denied.body.error.code, "MOBILE_CAPABILITY_NOT_GRANTED");
   }
 });
 

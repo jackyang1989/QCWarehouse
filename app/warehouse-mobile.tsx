@@ -6,7 +6,13 @@ import { ErrorBlock, Form, Panel, request, stamp, Table, Tag, text, useLoad, typ
 
 type OfflineDraft = {
   client_draft_id: string;
-  draft_kind: "scan_note" | "receiving_intake" | "exception_report";
+  draft_kind:
+    | "scan_note"
+    | "receiving_intake"
+    | "exception_report"
+    | "putaway_move"
+    | "stocktake_scan"
+    | "pick_scan";
   warehouse_id?: string;
   payload: Record<string, unknown>;
   created_at: string;
@@ -71,7 +77,11 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
   const hasAnyHandheldCap = Boolean(
     d?.capabilities?.scan_lookup?.enabled ||
       d?.capabilities?.receiving_intake?.enabled ||
-      d?.capabilities?.exception_report?.enabled,
+      d?.capabilities?.exception_report?.enabled ||
+      d?.capabilities?.inventory_putaway_move?.enabled ||
+      d?.capabilities?.stocktake?.enabled ||
+      d?.capabilities?.picking_packing?.enabled ||
+      d?.capabilities?.outbound_handover?.enabled,
   );
 
   return (
@@ -79,17 +89,12 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
       <div className="page-head">
         <h1>仓库移动端按权作业中心（PAGE-H23 · {rolesList.join(" / ") || "staff"}）</h1>
         <p className="muted">
-          遵循 §87.5 / §114.4：固定机位摄影与个人账号手持作业严格隔离；所有能力卡片与仓库作用域由服务端实时计算，离线草稿未获服务端确认前绝不冒充已入库。
+          遵循 §87.5 / §114.4 / CAP13 / COM03–06：固定机位摄影与个人账号手持作业严格隔离；所有能力卡片、库内操作与仓库作用域均由服务端实时计算，离线草稿未获服务端确认前绝不冒充已入库或已出库。
         </p>
         <div className="actions" style={{ marginTop: 8 }}>
-          <Link className="button sm" href="/wh/execute">PC 质检与摄影台</Link>
-          {!isFixedStation && (
-            <>
-              <Link className="button sm" href="/wh/scan">PC 扫码工作台</Link>
-              <Link className="button sm" href="/wh/receiving">PC 连续收货</Link>
-              <Link className="button sm" href="/wh/notifications">员工个人收件箱</Link>
-            </>
-          )}
+          {(d?.pc_handoff_links ?? [{ code: "capture", label_zh: "PC 质检与摄影台", href: "/wh/execute" }]).map((lnk: Row) => (
+            <Link key={lnk.code} className="button sm" href={lnk.href}>{lnk.label_zh}</Link>
+          ))}
         </div>
       </div>
 
@@ -122,7 +127,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
             </div>
             {!isFixedStation && (
               <div className="metric">
-                <span>未读个人收件箱 / 本地草稿</span>
+                <span>未读收件箱 / 本地草稿</span>
                 <strong>{d.unread_inbox_count ?? 0} / {offlineDrafts.length}</strong>
                 <small>离线草稿需重连重验权限后提交</small>
               </div>
@@ -186,24 +191,24 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
           {isFixedStation ? (
             <Panel title="固定机位摄影隔离模式（fixed_capture_station）">
               <p className="notice" role="status">
-                当前设备处于【固定机位摄影模式】（设备：{d.active_session?.device_code ?? d.active_session?.device_id ?? "已登记机位"}）。依据 §87.5 / §114.4 安全隔离规定，本模式已屏蔽个人收件箱、手持收货、扫码查单与离线草稿；如需恢复手持个人作业，请在上方勾选“确认释放并交接 PC 控制租约”后切换为 handheld_mobile。
+                当前设备处于【固定机位摄影模式】（设备：{d.active_session?.device_code ?? d.active_session?.device_id ?? "已登记机位"}）。依据 §87.5 / §114.4 安全隔离规定，本模式已屏蔽个人收件箱、手持收货、库内作业、拣货出库与离线草稿；如需恢复手持个人作业，请在上方勾选“确认释放并交接 PC 控制租约”后切换为 handheld_mobile。
               </p>
               <Link className="button sm" href="/wh/execute">前往 PC 多机位摄影控制台 →</Link>
             </Panel>
           ) : (
             <>
-              <Panel title="按权能力清单（仅真实已就绪后端开放操作；214B 能力明确门禁隔离）">
+              <Panel title="按权能力清单（TASK-214B 全业务真实消费者已就绪）">
                 <Table
                   headers={["功能域", "状态", "权威说明 / 电脑端交接"]}
                   rows={[
                     ["扫码查询 (scan_lookup)", d.capabilities?.scan_lookup?.enabled ? <Tag tone="green">已开放</Tag> : <Tag tone="gray">无权限</Tag>, d.capabilities?.scan_lookup?.reason],
                     ["连续扫码收货 (receiving_intake)", d.capabilities?.receiving_intake?.enabled ? <Tag tone="green">已开放</Tag> : <Tag tone="gray">无权限</Tag>, d.capabilities?.receiving_intake?.reason],
                     ["收货/库存异常登记 (exception_report)", d.capabilities?.exception_report?.enabled ? <Tag tone="green">已开放</Tag> : <Tag tone="gray">无权限</Tag>, d.capabilities?.exception_report?.reason],
+                    ["上架与移库 (inventory_putaway_move)", d.capabilities?.inventory_putaway_move?.enabled ? <Tag tone="green">已开放</Tag> : <Tag tone="gray">无权限</Tag>, d.capabilities?.inventory_putaway_move?.reason],
+                    ["库存盘点录入/提交 (stocktake)", d.capabilities?.stocktake?.enabled ? <Tag tone="green">已开放</Tag> : <Tag tone="gray">无权限</Tag>, d.capabilities?.stocktake?.reason],
+                    ["拣货扫码与装封箱 (picking_packing)", d.capabilities?.picking_packing?.enabled ? <Tag tone="green">已开放</Tag> : <Tag tone="gray">无权限</Tag>, d.capabilities?.picking_packing?.reason],
+                    ["箱贴运单与扫描交接 (outbound_handover)", d.capabilities?.outbound_handover?.enabled ? <Tag tone="green">已开放</Tag> : <Tag tone="gray">无权限</Tag>, d.capabilities?.outbound_handover?.reason],
                     ["个人通知收件箱 (inbox_notifications)", d.capabilities?.inbox_notifications?.enabled ? <Tag tone="green">已开放</Tag> : <Tag tone="gray">无权限</Tag>, d.capabilities?.inbox_notifications?.reason],
-                    ["上架移库 (inventory_putaway_move)", <Tag tone="blue">TASK-214B 门禁</Tag>, d.capabilities?.inventory_putaway_move?.reason],
-                    ["库存盘点 (stocktake)", <Tag tone="blue">TASK-214B 门禁</Tag>, d.capabilities?.stocktake?.reason],
-                    ["拣货打包 (picking_packing)", <Tag tone="blue">TASK-214B 门禁</Tag>, d.capabilities?.picking_packing?.reason],
-                    ["出库逐箱交接 (outbound_handover)", <Tag tone="blue">TASK-214B 门禁</Tag>, d.capabilities?.outbound_handover?.reason],
                   ]}
                 />
               </Panel>
@@ -275,6 +280,214 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                 )}
               </div>
 
+              {(d.capabilities?.inventory_putaway_move?.enabled || d.capabilities?.stocktake?.enabled) && (
+                <div className="ops-columns">
+                  {d.capabilities?.inventory_putaway_move?.enabled && (
+                    <Panel title="移动端上架与移库（复用 executePutawayMove）">
+                      <Form
+                        label="扫码确认上架 / 移库"
+                        run={async (f) => {
+                          setErr(undefined);
+                          const action = text(f, "action_label") === "move" ? "move" : "putaway";
+                          const reason = text(f, "reason").trim();
+                          const res = await request(`/staff/mobile/inventory/${action}`, "POST", {
+                            item_code: text(f, "item_code").trim(),
+                            location_code: text(f, "location_code").trim(),
+                            ...(reason ? { reason } : {}),
+                          });
+                          setNotice(`已完成${action === "move" ? "移库" : "上架"}（实时校验冻结/容量/仓域），可跳转 PC 查看。`);
+                          if (res?.pc_handoff_url) home.reload();
+                        }}
+                      >
+                        <div className="grid two">
+                          <label>作业类型
+                            <select name="action_label" defaultValue="putaway">
+                              <option value="putaway">上架 (putaway)</option>
+                              <option value="move">移库 (move)</option>
+                            </select>
+                          </label>
+                          <label>实物条码<input name="item_code" placeholder="如 S12345" required /></label>
+                        </div>
+                        <div className="grid two">
+                          <label>目标库位编码<input name="location_code" placeholder="如 A-01-01-01" required /></label>
+                          <label>移库说明<input name="reason" placeholder="可选" /></label>
+                        </div>
+                      </Form>
+                      <Link className="button sm" href="/wh/putaway">交接回 PC 上架/移库台 →</Link>
+                    </Panel>
+                  )}
+
+                  {d.capabilities?.stocktake?.enabled && (
+                    <Panel title="移动端盘点扫描与提交（独立审批留 PC SoD）">
+                      <Form
+                        label="登记盘点实扫结果"
+                        run={async (f) => {
+                          setErr(undefined);
+                          const actualLoc = text(f, "actual_location").trim();
+                          const note = text(f, "note").trim();
+                          const res = await request("/staff/mobile/inventory/stocktake", "POST", {
+                            stocktake_id: text(f, "stocktake_id").trim(),
+                            item_code: text(f, "item_code").trim(),
+                            status: text(f, "status") || "matched",
+                            ...(actualLoc ? { actual_location: actualLoc } : {}),
+                            ...(note ? { note } : {}),
+                          });
+                          setNotice(`盘点扫描已写入服务端（状态：${res.scan?.state ?? "recorded"}）。`);
+                          home.reload();
+                        }}
+                      >
+                        <div className="grid two">
+                          <label>盘点单 UUID
+                            <input name="stocktake_id" defaultValue={d.active_stocktakes_preview?.[0]?.id ?? ""} required />
+                          </label>
+                          <label>实物条码<input name="item_code" placeholder="如 S12345" required /></label>
+                        </div>
+                        <div className="grid two">
+                          <label>盘点结果
+                            <select name="status" defaultValue="matched">
+                              <option value="matched">在位一致 (matched)</option>
+                              <option value="relocated">实际移位 (relocated)</option>
+                              <option value="missing">盘亏缺失 (missing)</option>
+                              <option value="found">找回实盘 (found)</option>
+                            </select>
+                          </label>
+                          <label>实盘库位编码<input name="actual_location" placeholder="移位/找回必填" /></label>
+                        </div>
+                        <label>说明<input name="note" placeholder="可选" /></label>
+                      </Form>
+                      <Form
+                        label="提交盘点单进入 PC 独立复核（SoD）"
+                        run={async (f) => {
+                          setErr(undefined);
+                          const reason = text(f, "reason").trim();
+                          await request("/staff/mobile/inventory/stocktake/submit", "POST", {
+                            stocktake_id: text(f, "stocktake_id").trim(),
+                            ...(reason ? { reason } : {}),
+                          });
+                          setNotice("盘点单已提交，请交由独立复核人在 PC 盘点台审批差异调整。");
+                          home.reload();
+                        }}
+                      >
+                        <div className="grid two">
+                          <label>待提交盘点单 UUID
+                            <input name="stocktake_id" defaultValue={d.active_stocktakes_preview?.[0]?.id ?? ""} required />
+                          </label>
+                          <label>提交说明<input name="reason" placeholder="可选" /></label>
+                        </div>
+                      </Form>
+                      <Link className="button sm" href="/wh/stocktakes">前往 PC 盘点台（提交及独立 SoD 审批）→</Link>
+                    </Panel>
+                  )}
+                </div>
+              )}
+
+              {(d.capabilities?.picking_packing?.enabled || d.capabilities?.outbound_handover?.enabled) && (
+                <div className="ops-columns">
+                  {d.capabilities?.picking_packing?.enabled && (
+                    <Panel title="移动端拣货扫码（复用 recordPickScanIsolated · 错拣落库留痕）">
+                      <Form
+                        label="提交拣货实物扫码"
+                        run={async (f) => {
+                          setErr(undefined);
+                          const note = text(f, "note").trim();
+                          await request("/staff/mobile/inventory/pick", "POST", {
+                            job_id: text(f, "job_id").trim(),
+                            scanned_code: text(f, "scanned_code").trim(),
+                            ...(note ? { note } : {}),
+                          });
+                          setNotice("拣货扫码核验通过；如需合箱称重/正式报价请交接回 PC 打包台。");
+                          home.reload();
+                        }}
+                      >
+                        <div className="grid two">
+                          <label>拣货打包单 UUID
+                            <input name="job_id" defaultValue={d.active_pick_pack_jobs_preview?.[0]?.id ?? ""} required />
+                          </label>
+                          <label>扫入实物码<input name="scanned_code" placeholder="扫入 S- 实物码" required /></label>
+                        </div>
+                        <label>拣货备注<input name="note" placeholder="可选" /></label>
+                      </Form>
+                      <Link className="button sm" href="/wh/packing">交接回 PC 拣货合箱打包台 →</Link>
+                    </Panel>
+                  )}
+
+                  {d.capabilities?.outbound_handover?.enabled && (
+                    <Panel title="移动端出库箱贴运单与扫描交接（实时付款/冻结硬门禁）">
+                      {d.capabilities?.outbound_handover?.waybill_register_enabled && (
+                        <Form
+                          label="登记纸箱人工运单号（菜鸟/线下底单）"
+                          run={async (f) => {
+                            setErr(undefined);
+                            await request("/staff/mobile/inventory/waybill", "POST", {
+                              job_id: text(f, "job_id").trim(),
+                              carton_id: text(f, "carton_id").trim(),
+                              payload: {
+                                external_channel: text(f, "external_channel") || "cainiao_merchant",
+                                carrier_code: text(f, "carrier_code").trim(),
+                                tracking_no: text(f, "tracking_no").trim(),
+                              },
+                            });
+                            setNotice("已登记纸箱出库运单号（未交接不扣减库存）。");
+                            home.reload();
+                          }}
+                        >
+                          <div className="grid two">
+                            <label>出库作业单 UUID<input name="job_id" defaultValue={d.active_pick_pack_jobs_preview?.[0]?.id ?? ""} required /></label>
+                            <label>纸箱 Carton UUID<input name="carton_id" required /></label>
+                          </div>
+                          <div className="grid two">
+                            <label>承运商代码<input name="carrier_code" placeholder="如 zto / sf" required /></label>
+                            <label>运单号<input name="tracking_no" minLength={5} required /></label>
+                          </div>
+                          <label>打单渠道
+                            <select name="external_channel" defaultValue="cainiao_merchant">
+                              <option value="cainiao_merchant">菜鸟裹裹商家版 (cainiao_merchant)</option>
+                              <option value="external_other">其他外部快递打单 (external_other)</option>
+                              <option value="seller_prepaid_label">卖家预付面单 (seller_prepaid_label)</option>
+                              <option value="authorized_pickup">授权自提 (authorized_pickup)</option>
+                            </select>
+                          </label>
+                        </Form>
+                      )}
+                      {d.capabilities?.outbound_handover?.handover_scan_enabled && (
+                        <Form
+                          label="扫描外箱与运单确认交接承运商"
+                          run={async (f) => {
+                            setErr(undefined);
+                            await request("/staff/mobile/inventory/handover", "POST", {
+                              job_id: text(f, "job_id").trim(),
+                              carton_id: text(f, "carton_id").trim(),
+                              payload: {
+                                scanned_carton_code: text(f, "scanned_carton_code").trim(),
+                                tracking_no: text(f, "tracking_no").trim(),
+                                carrier_code: text(f, "carrier_code").trim() || undefined,
+                                evidence_ids: [text(f, "evidence_media_id").trim()],
+                              },
+                            });
+                            setNotice("出库交接已通过付款/冻结守卫并正式扣减在库状态。");
+                            home.reload();
+                          }}
+                        >
+                          <div className="grid two">
+                            <label>出库作业单 UUID<input name="job_id" defaultValue={d.active_pick_pack_jobs_preview?.[0]?.id ?? ""} required /></label>
+                            <label>纸箱 Carton UUID<input name="carton_id" required /></label>
+                          </div>
+                          <div className="grid two">
+                            <label>实扫箱号 / 内部箱标<input name="scanned_carton_code" placeholder="如 CTN-..." required /></label>
+                            <label>实扫运单号<input name="tracking_no" minLength={5} required /></label>
+                          </div>
+                          <div className="grid two">
+                            <label>承运商代码<input name="carrier_code" placeholder="如 sf / yto" /></label>
+                            <label>交接底单 Media UUID<input name="evidence_media_id" required /></label>
+                          </div>
+                        </Form>
+                      )}
+                      <Link className="button sm" href="/wh/dispatch">交接回 PC 出库发运工作台 →</Link>
+                    </Panel>
+                  )}
+                </div>
+              )}
+
               {(d.capabilities?.exception_report?.enabled || hasAnyHandheldCap) && (
                 <div className="ops-columns">
                   {d.capabilities?.exception_report?.enabled && (
@@ -322,7 +535,7 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                   )}
 
                   {hasAnyHandheldCap && (
-                    <Panel title="T41 离线草稿暂存（未确认不冒充入库 · 重连重验）">
+                    <Panel title="T41 / COM06 离线草稿暂存（未确认不冒充完成 · 重连重验）">
                       {d.capabilities?.scan_lookup?.enabled && (
                         <Form
                           label="暂存本地扫码离线草稿（待重连后同步服务端）"
@@ -352,16 +565,23 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
                           onClick={async () => {
                             setErr(undefined);
                             try {
-                              const out = await request("/staff/mobile/offline-drafts/sync", "POST", {
-                                drafts: offlineDrafts.map(({ client_draft_id, draft_kind, warehouse_id, payload }) => ({
-                                  client_draft_id,
-                                  draft_kind,
-                                  ...(warehouse_id ? { warehouse_id } : {}),
-                                  payload,
-                                })),
-                              });
-                              saveDrafts([]);
-                              setNotice(`离线草稿已由服务端重验处理：共 ${out.synced_count ?? 0} 条。`);
+                              let totalSynced = 0;
+                              let remaining = [...offlineDrafts];
+                              while (remaining.length > 0) {
+                                const chunk = remaining.slice(0, 25);
+                                const out = await request("/staff/mobile/offline-drafts/sync", "POST", {
+                                  drafts: chunk.map(({ client_draft_id, draft_kind, warehouse_id, payload }) => ({
+                                    client_draft_id,
+                                    draft_kind,
+                                    ...(warehouse_id ? { warehouse_id } : {}),
+                                    payload,
+                                  })),
+                                });
+                                totalSynced += Number(out.synced_count ?? chunk.length);
+                                remaining = remaining.slice(25);
+                                saveDrafts(remaining);
+                              }
+                              setNotice(`离线草稿已由服务端重验处理：共 ${totalSynced} 条。`);
                               home.reload();
                             } catch (e) {
                               setErr(e instanceof Error ? e.message : String(e));
