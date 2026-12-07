@@ -599,6 +599,9 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.LABOR_VERIFICATION_PROVENANCE_MISMATCH", "Observation provenance conflicts with campaign evidence mode or lacks physical sample and approved device proof.", "工时观测来源与复验活动模式冲突，或缺少真实样品编号与已批准设备凭证。"),
   entry("error.LABOR_VERIFICATION_EVENT_NOT_COMPLETED", "Only completed or corrected labor time events can be ingested into verification snapshots.", "仅已完成或已校准的真实工时事件可计入工时复验统计快照。"),
   entry("error.LABOR_VERIFICATION_APPROVAL_RESERVED_197B", "Commercial pricing and SLA production approval is reserved for business owner sign-off in TASK-197B.", "正式商业定价与 SLA 生产批准须在 TASK-197B 由业务负责人审批，199B 仅输出复验事实。"),
+  entry("error.EXCEPTION_SOURCE_STILL_ACTIVE", "Cannot mark exception closed while its authoritative business source is still active; complete the underlying operational or financial action first.", "异常对应的真实业务源仍处于活跃状态，禁止手工标记已解决；请先完成真实业务或账务处置。"),
+  entry("error.PROFIT_PREFLIGHT_DUPLICATE_CHARGE", "Draft tariff preflight detected duplicate or overlapping addon module charges.", "费率发布前试算检测到附加模块重复或重叠收费，已阻断草稿通过。"),
+  entry("error.PROFIT_PREFLIGHT_UNKNOWN_COSTS", "Published cost model or FX basis is incomplete; unknown costs cannot be treated as zero.", "已发布成本模型或汇率口径不完整，未知成本不可按 0 参与利润核算。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

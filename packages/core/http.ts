@@ -97,6 +97,16 @@ import {
   runSixDimReconciliationScan,
 } from "./six-dim-reconciliation";
 import {
+  exportAdminFinanceOrdersCsv,
+  getAdminExecutiveOverview,
+  getAdminFinanceOrders,
+  getRealProfitAnalytics,
+  getStaffStorageAccounting,
+  listUnifiedExceptions,
+  runProfitPreflightRux10,
+  triageUnifiedException,
+} from "./exception-profit-center";
+import {
   approvePublishConfigVersion,
   exportSanitizedConfigInventory,
   getGlobalConfigInventory,
@@ -5723,6 +5733,7 @@ async function handlePostWave70Routes(req:Request,path:string,url:URL,actor:Acto
     ?? (await handleWave75MonitoringRoutes(req,path,url,actor))
     ?? (await handleWave76MobileWorkbenchRoutes(req,path,url,actor))
     ?? (await handleWave78LaborVerificationRoutes(req,path,url,actor))
+    ?? (await handleWave79ExceptionProfitRoutes(req,path,url,actor))
     ?? handleWave72ConfigRoutes(req,path,url,actor);
 }
 
@@ -5745,6 +5756,77 @@ async function handleWave78LaborVerificationRoutes(req:Request,path:string,url:U
   const compRoute=path.match(/^\/staff\/admin\/labor-verification\/campaigns\/([a-f0-9-]{36})\/compute$/i);
   if(compRoute && method==="POST") {
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>computeLaborVerificationSnapshot(db,a,idSchema.parse(compRoute[1]),b),201);
+  }
+  return null;
+}
+
+async function handleWave79ExceptionProfitRoutes(req:Request,path:string,url:URL,actor:Actor|null):Promise<Response|null> {
+  const method=req.method;
+  if(method==="GET" && path==="/staff/admin/overview") {
+    return json(await transaction(db=>getAdminExecutiveOverview(db,actorRequired(actor))));
+  }
+  if(method==="GET" && path==="/staff/admin/exceptions") {
+    const q={
+      domain:url.searchParams.get("domain")??undefined,
+      severity:url.searchParams.get("severity")??undefined,
+      warehouse_id:url.searchParams.get("warehouse_id")??undefined,
+      triage_status:url.searchParams.get("triage_status")??undefined,
+      assigned_to:url.searchParams.get("assigned_to")??undefined,
+      include_closed:url.searchParams.get("include_closed")??undefined,
+      limit:url.searchParams.get("limit")??undefined,
+    };
+    return json(await transaction(db=>listUnifiedExceptions(db,actorRequired(actor),q)));
+  }
+  const triageRoute=path.match(/^\/staff\/admin\/exceptions\/([^/]+)\/triage$/);
+  if(triageRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>triageUnifiedException(db,a,triageRoute[1],b));
+  }
+  if(method==="GET" && path==="/staff/admin/profit-analytics") {
+    const q={
+      from:url.searchParams.get("from")??undefined,
+      to:url.searchParams.get("to")??undefined,
+      org_id:url.searchParams.get("org_id")??undefined,
+      include_test:url.searchParams.get("include_test")??undefined,
+    };
+    return json(await transaction(db=>getRealProfitAnalytics(db,actorRequired(actor),q)));
+  }
+  if(method==="POST" && path==="/staff/admin/profit-analytics/preflight-rux10") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>runProfitPreflightRux10(db,a,b),201);
+  }
+  if(method==="GET" && path==="/staff/admin/storage-accounting") {
+    const orgId=url.searchParams.get("org_id")?.trim()||null;
+    if(orgId) idSchema.parse(orgId);
+    return json(await transaction(db=>getStaffStorageAccounting(db,actorRequired(actor),orgId)));
+  }
+  if(method==="GET" && path==="/staff/admin/finance/orders") {
+    const q={
+      from:url.searchParams.get("from")??undefined,
+      to:url.searchParams.get("to")??undefined,
+      org_id:url.searchParams.get("org_id")??undefined,
+      include_test:url.searchParams.get("include_test")??undefined,
+      limit:url.searchParams.get("limit")??undefined,
+    };
+    return json(await transaction(db=>getAdminFinanceOrders(db,actorRequired(actor),q)));
+  }
+  if(method==="GET" && path==="/staff/admin/finance/orders.csv") {
+    const sess=hash(getCookie(req,"session"));
+    const q={
+      from:url.searchParams.get("from")??undefined,
+      to:url.searchParams.get("to")??undefined,
+      org_id:url.searchParams.get("org_id")??undefined,
+      include_test:url.searchParams.get("include_test")??undefined,
+      limit:url.searchParams.get("limit")??undefined,
+    };
+    const csv=await transaction(db=>exportAdminFinanceOrdersCsv(db,actorRequired(actor),sess,q));
+    return new Response(csv,{
+      status:200,
+      headers:{
+        "content-type":"text/csv; charset=utf-8",
+        "content-disposition":'attachment; filename="finance-orders.csv"',
+        "cache-control":"no-store",
+        "x-content-type-options":"nosniff",
+      },
+    });
   }
   return null;
 }
