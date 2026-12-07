@@ -1,0 +1,1352 @@
+import { statfsSync } from "node:fs";
+import os from "node:os";
+import { z } from "zod";
+import type { DB } from "../db";
+import { requireStaffMfa } from "./auth";
+import { audit, guard, isDemo, one, role, uuid, type Actor } from "./common";
+import { seal, unseal } from "./crypto";
+import { assertSafeStorageEndpoint, assertSafeStorageEndpointDns } from "./object-storage";
+
+export const MONITORING_DOMAINS = [
+  { key: "database", label_en: "PostgreSQL & Locks", label_zh: "数据库与锁健康", critical: true },
+  { key: "object_storage", label_en: "Object Storage Hub", label_zh: "对象存储与校验", critical: true },
+  { key: "payments", label_en: "Payments & Outbox", label_zh: "支付通道与结算", critical: true },
+  { key: "email", label_en: "Transactional Email", label_zh: "事务邮件投递", critical: true },
+  { key: "whatsapp", label_en: "WhatsApp Channel", label_zh: "WhatsApp 通道", critical: false },
+  { key: "ai_translation", label_en: "AI & Translation", label_zh: "AI 与翻译服务", critical: false },
+  { key: "ocr", label_en: "OCR Extraction", label_zh: "OCR 识别队列", critical: false },
+  { key: "logistics_tracking", label_en: "Logistics Tracking", label_zh: "物流轨迹订阅", critical: false },
+  { key: "capture_devices", label_en: "Capture Devices", label_zh: "摄影扫码设备", critical: false },
+  { key: "worker_pools", label_en: "Worker Pools & Schedules", label_zh: "Worker 池与定时", critical: true },
+  { key: "pdf_rendering", label_en: "PDF Rendering Queue", label_zh: "PDF 渲染队列", critical: true },
+  { key: "temp_disk_runtime", label_en: "Host Temp Disk & Runtime", label_zh: "主机临时盘与内存", critical: true },
+  { key: "backup_recovery", label_en: "Backup & Restore Proof", label_zh: "备份与隔离恢复", critical: true },
+] as const;
+
+export type MonitoringDomainKey = (typeof MONITORING_DOMAINS)[number]["key"];
+export type MonitoringStatus = "operational" | "degraded" | "unavailable" | "unknown" | "disabled";
+
+const DOMAIN_META = new Map<string, (typeof MONITORING_DOMAINS)[number]>(
+  MONITORING_DOMAINS.map((d) => [d.key, d]),
+);
+
+const probeSweepSchema = z.object({
+  domains: z.array(z.string().trim().min(2).max(64)).optional(),
+  freshness_ttl_seconds: z.number().int().min(10).max(86400).default(300),
+}).strict();
+
+const ackAlertSchema = z.object({
+  note: z.string().trim().min(2).max(1000).optional(),
+}).strict();
+
+const resolveAlertSchema = z.object({
+  note: z.string().trim().min(2).max(1000).optional(),
+}).strict();
+
+const updateChannelSchema = z.object({
+  enabled: z.boolean(),
+  endpoint_url: z.string().trim().min(8).max(600).nullable().optional(),
+  min_severity: z.enum(["info", "warning", "critical"]).optional(),
+}).strict();
+
+const periodicCheckSchema = z.object({
+  cadence: z.string().trim().min(2).max(24),
+}).strict();
+
+function assertValidDomainKeys(keys: string[] | undefined): MonitoringDomainKey[] {
+  if (!keys || keys.length === 0) return MONITORING_DOMAINS.map((d) => d.key);
+  const unique: MonitoringDomainKey[] = [];
+  for (const k of keys) {
+    guard(DOMAIN_META.has(k), "MONITORING_PROBE_DOMAIN_INVALID", `Unknown monitoring domain: ${k}`, 422);
+    const dk = k as MonitoringDomainKey;
+    if (!unique.includes(dk)) unique.push(dk);
+  }
+  return unique;
+}
+
+const SEVERITY_RANK: Record<string, number> = {
+  info: 1,
+  warning: 2,
+  critical: 3,
+};
+
+function severityMeetsMinimum(alertSeverity: string, minSeverity: string): boolean {
+  return (SEVERITY_RANK[alertSeverity] ?? 0) >= (SEVERITY_RANK[minSeverity] ?? 99);
+}
+
+function validateAndMaskExternalWebhookUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = assertSafeStorageEndpoint(rawUrl, { allowInsecureLoopbackForTest: false });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Invalid or unsafe external alert webhook URL.";
+    guard(false, "MONITORING_CHANNEL_UNSAFE_URL", msg, 422);
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  guard(
+    host !== "metadata.google.internal" && host !== "metadata",
+    "MONITORING_CHANNEL_UNSAFE_URL",
+    "Cloud metadata endpoints are forbidden for external alert channels.",
+    422,
+  );
+  // Strip credentials, query string, and hash so webhook secrets are never stored or echoed in endpoint_masked
+  const pathPart = parsed.pathname.length > 40 ? `${parsed.pathname.slice(0, 40)}...` : parsed.pathname;
+  return `https://${parsed.host}${pathPart}`;
+}
+
+export function getPublicLiveness() {
+  return {
+    status: "ok" as const,
+    probe: "liveness" as const,
+    checked_at: new Date().toISOString(),
+  };
+}
+
+export async function getPublicReadiness(db: Pick<DB, "query">): Promise<{
+  httpStatus: 200 | 503;
+  body: { status: "operational" | "degraded" | "unavailable"; probe: "readiness"; checked_at: string };
+}> {
+  const checkedAt = new Date().toISOString();
+  try {
+    await db.query("SELECT 1");
+    const mig = await db.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM qc_migrations`);
+    const cnt = mig.rows[0]?.cnt ?? 0;
+    if (cnt < 80) {
+      return {
+        httpStatus: 503,
+        body: { status: "unavailable", probe: "readiness", checked_at: checkedAt },
+      };
+    }
+    return {
+      httpStatus: 200,
+      body: { status: "operational", probe: "readiness", checked_at: checkedAt },
+    };
+  } catch {
+    return {
+      httpStatus: 503,
+      body: { status: "unavailable", probe: "readiness", checked_at: checkedAt },
+    };
+  }
+}
+
+export function getHostRuntimeMetrics() {
+  const mem = process.memoryUsage();
+  const tmpDir = os.tmpdir();
+  let diskFreeBytes = 0;
+  let diskTotalBytes = 0;
+  let diskFreePct = 0;
+  try {
+    const st = statfsSync(tmpDir);
+    const bsize = Number(st.bsize || 4096);
+    diskFreeBytes = Number(st.bavail) * bsize;
+    diskTotalBytes = Number(st.blocks) * bsize;
+    diskFreePct = diskTotalBytes > 0 ? Number(((diskFreeBytes / diskTotalBytes) * 100).toFixed(2)) : 0;
+  } catch {
+    diskFreeBytes = 0;
+    diskTotalBytes = 0;
+    diskFreePct = 0;
+  }
+  return {
+    node_version: process.version,
+    uptime_seconds: Math.round(process.uptime()),
+    rss_mb: Math.round(mem.rss / 1048576),
+    heap_used_mb: Math.round(mem.heapUsed / 1048576),
+    load_avg_1m: Number(os.loadavg()[0]?.toFixed(2) ?? 0),
+    free_mem_mb: Math.round(os.freemem() / 1048576),
+    total_mem_mb: Math.round(os.totalmem() / 1048576),
+    tmp_free_mb: Math.round(diskFreeBytes / 1048576),
+    tmp_total_mb: Math.round(diskTotalBytes / 1048576),
+    tmp_free_pct: diskFreePct,
+  };
+}
+
+type ProbeResult = {
+  domain_key: MonitoringDomainKey;
+  probe_kind: "passive_metrics" | "active_safe_probe" | "external_heartbeat";
+  status: MonitoringStatus;
+  latency_ms: number;
+  summary_en: string;
+  summary_zh: string;
+  error_code: string | null;
+  alert_code: string | null;
+  alert_severity: "info" | "warning" | "critical" | null;
+  runbook_hint: string;
+  metrics: Record<string, unknown>;
+};
+
+async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: MonitoringDomainKey): Promise<ProbeResult> {
+  const t0 = Date.now();
+  if (domainKey === "database") {
+    const ping = await db.query<{ migs: number; trigs: number; active_conns: number; waiting_locks: number; db_bytes: string }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM qc_migrations) AS migs,
+         (SELECT COUNT(*)::int FROM pg_trigger WHERE NOT tgisinternal AND tgname IN ('immutable_audit','immutable_logistics','freeze_report','freeze_template','freeze_inspection_quote')) AS trigs,
+         (SELECT COUNT(*)::int FROM pg_stat_activity WHERE datname = current_database() AND state <> 'idle') AS active_conns,
+         (SELECT COUNT(*)::int FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock') AS waiting_locks,
+         pg_database_size(current_database())::bigint::text AS db_bytes`,
+    );
+    const r = ping.rows[0];
+    const latency = Math.max(1, Date.now() - t0);
+    if (r.trigs < 5 || r.migs < 80) {
+      return {
+        domain_key: domainKey,
+        probe_kind: "active_safe_probe",
+        status: "unavailable",
+        latency_ms: latency,
+        summary_en: `Core DB schema/triggers incomplete (migrations=${r.migs}, immutable_triggers=${r.trigs}/5).`,
+        summary_zh: `核心数据库迁移或不可变触发器不完整（迁移=${r.migs}，触发器=${r.trigs}/5）。`,
+        error_code: "DB_INTEGRITY_DEGRADED",
+        alert_code: "DB_SCHEMA_OR_TRIGGERS_MISSING",
+        alert_severity: "critical",
+        runbook_hint: "Inspect qc_migrations and pg_trigger immediately; do not serve traffic until 5/5 core triggers are enabled.",
+        metrics: r,
+      };
+    }
+    const status: MonitoringStatus = r.waiting_locks >= 5 ? "degraded" : "operational";
+    return {
+      domain_key: domainKey,
+      probe_kind: "active_safe_probe",
+      status,
+      latency_ms: latency,
+      summary_en: status === "operational" ? `PostgreSQL healthy (${latency}ms, ${r.migs} migrations, ${r.waiting_locks} lock waits).` : `Elevated DB lock waits (${r.waiting_locks}).`,
+      summary_zh: status === "operational" ? `PostgreSQL 正常（${latency}ms，迁移 ${r.migs}，锁等待 ${r.waiting_locks}）。` : `数据库存在锁等待升高（${r.waiting_locks}）。`,
+      error_code: status === "degraded" ? "DB_LOCK_CONTENTION" : null,
+      alert_code: status === "degraded" ? "DB_LOCK_CONTENTION" : null,
+      alert_severity: status === "degraded" ? "warning" : null,
+      runbook_hint: "Check pg_stat_activity for long-running locks and terminate blocking idle-in-transaction sessions.",
+      metrics: r,
+    };
+  }
+
+  if (domainKey === "object_storage") {
+    const res = await db.query<{ active_primary: number; ready_cnt: number; failed_or_quarantined: number; ready_bytes: string }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM storage_instances WHERE storage_role = 'primary' AND lifecycle_state = 'active') AS active_primary,
+         (SELECT COUNT(*)::int FROM storage_objects WHERE status = 'ready') AS ready_cnt,
+         (SELECT COUNT(*)::int FROM storage_objects WHERE status IN ('failed', 'quarantined')) AS failed_or_quarantined,
+         COALESCE((SELECT SUM(size_bytes) FROM storage_objects WHERE status = 'ready'), 0)::bigint::text AS ready_bytes`,
+    );
+    const r = res.rows[0];
+    const latency = Math.max(1, Date.now() - t0);
+    if (r.active_primary === 0) {
+      return {
+        domain_key: domainKey,
+        probe_kind: "passive_metrics",
+        status: "unknown",
+        latency_ms: latency,
+        summary_en: "No active primary object storage instance configured (cannot report operational).",
+        summary_zh: "未配置活跃主对象存储实例（未知状态，不得伪装绿色）。",
+        error_code: "STORAGE_PRIMARY_UNCONFIGURED",
+        alert_code: null,
+        alert_severity: null,
+        runbook_hint: "Configure and verify an active primary storage instance on /admin/integrations/storage.",
+        metrics: r,
+      };
+    }
+    const status: MonitoringStatus = r.failed_or_quarantined > 0 ? "degraded" : "operational";
+    return {
+      domain_key: domainKey,
+      probe_kind: "passive_metrics",
+      status,
+      latency_ms: latency,
+      summary_en: status === "operational" ? `Object storage ready (${r.ready_cnt} objects).` : `${r.failed_or_quarantined} failed or quarantined storage objects.`,
+      summary_zh: status === "operational" ? `对象存储正常（就绪对象 ${r.ready_cnt} 个）。` : `存在 ${r.failed_or_quarantined} 个失败或隔离存储对象。`,
+      error_code: status === "degraded" ? "STORAGE_OBJECT_ERRORS" : null,
+      alert_code: status === "degraded" ? "STORAGE_OBJECT_ERRORS" : null,
+      alert_severity: status === "degraded" ? "warning" : null,
+      runbook_hint: "Inspect failed/quarantined storage_objects and bucket CORS/presign permissions.",
+      metrics: r,
+    };
+  }
+
+  if (domainKey === "payments") {
+    const res = await db.query<{ active_merchants: number; failed_payments: number; pay_outbox_dead: number; pay_unknown: number }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM merchant_instances WHERE status = 'accepting_new') AS active_merchants,
+         (SELECT COUNT(*)::int FROM payments WHERE state = 'failed') AS failed_payments,
+         (SELECT COUNT(*)::int FROM outbox_events WHERE pool = 'payment_settlement' AND processed_at IS NULL AND cancelled_at IS NULL AND attempts >= 8) AS pay_outbox_dead,
+         (SELECT COUNT(*)::int FROM outbox_events WHERE pool = 'payment_settlement' AND processed_at IS NULL AND cancelled_at IS NULL AND outcome_state = 'unknown_outcome') AS pay_unknown`,
+    );
+    const r = res.rows[0];
+    const latency = Math.max(1, Date.now() - t0);
+    if (r.active_merchants === 0) {
+      return {
+        domain_key: domainKey,
+        probe_kind: "passive_metrics",
+        status: "unknown",
+        latency_ms: latency,
+        summary_en: "No active merchant instance accepting new payments.",
+        summary_zh: "尚无接单中的商户收款实例（状态未知）。",
+        error_code: "MERCHANT_UNCONFIGURED",
+        alert_code: null,
+        alert_severity: null,
+        runbook_hint: "Activate a Stripe/PayPal merchant instance before accepting live checkout.",
+        metrics: r,
+      };
+    }
+    const status: MonitoringStatus = r.pay_outbox_dead > 0 || r.pay_unknown > 0 ? "degraded" : "operational";
+    return {
+      domain_key: domainKey,
+      probe_kind: "passive_metrics",
+      status,
+      latency_ms: latency,
+      summary_en: status === "operational" ? `Payments operational (${r.active_merchants} active merchant instances).` : `Payment settlement alerts: dead=${r.pay_outbox_dead}, unknown_outcome=${r.pay_unknown}.`,
+      summary_zh: status === "operational" ? `支付渠道与结算正常（${r.active_merchants} 个接单商户实例）。` : `支付结算存在异常积压（死信=${r.pay_outbox_dead}，未知状态=${r.pay_unknown}）。`,
+      error_code: status === "degraded" ? "PAYMENT_OUTBOX_DEGRADED" : null,
+      alert_code: status === "degraded" ? "PAYMENT_SETTLEMENT_FAULT" : null,
+      alert_severity: status === "degraded" ? "critical" : null,
+      runbook_hint: "Reconcile unknown_outcome jobs on /admin/operations against Stripe Dashboard before any retry.",
+      metrics: r,
+    };
+  }
+
+  if (domainKey === "email") {
+    const res = await db.query<{
+      enabled_providers: number;
+      failed_24h: number;
+      submitted_24h: number;
+      delivered_24h: number;
+      dead_notify_outbox: number;
+    }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM integration_providers WHERE domain = 'email' AND enabled = true AND lifecycle_state IN ('configured', 'verified', 'enabled')) AS enabled_providers,
+         (SELECT COUNT(*)::int FROM email_deliveries WHERE state IN ('failed', 'unknown') AND updated_at >= now() - interval '24 hours') AS failed_24h,
+         (SELECT COUNT(*)::int FROM email_deliveries WHERE state = 'submitted' AND updated_at >= now() - interval '24 hours') AS submitted_24h,
+         (SELECT COUNT(*)::int FROM email_deliveries WHERE state = 'delivered' AND updated_at >= now() - interval '24 hours') AS delivered_24h,
+         (SELECT COUNT(*)::int FROM outbox_events WHERE pool = 'delivery_notification' AND processed_at IS NULL AND cancelled_at IS NULL AND attempts >= 8) AS dead_notify_outbox`,
+    );
+    const r = res.rows[0];
+    const latency = Math.max(1, Date.now() - t0);
+    if (r.dead_notify_outbox > 0 || r.failed_24h >= 5) {
+      return {
+        domain_key: domainKey,
+        probe_kind: "passive_metrics",
+        status: "degraded",
+        latency_ms: latency,
+        summary_en: `Email delivery faults (failed_24h=${r.failed_24h}, dead_outbox=${r.dead_notify_outbox}).`,
+        summary_zh: `邮件投递异常（24h 失败/未知=${r.failed_24h}，死信=${r.dead_notify_outbox}）。`,
+        error_code: "EMAIL_DELIVERY_FAULT",
+        alert_code: "EMAIL_DELIVERY_FAULT",
+        alert_severity: "warning",
+        runbook_hint: "Check Postmark/Resend suppression list, provider API health, and failed email deliveries.",
+        metrics: r,
+      };
+    }
+    if (r.enabled_providers === 0) {
+      return {
+        domain_key: domainKey,
+        probe_kind: "passive_metrics",
+        status: "unknown",
+        latency_ms: latency,
+        summary_en: "No enabled email provider configured yet (unknown, not green).",
+        summary_zh: "尚未启用任何邮件服务商（未知状态，禁止标绿）。",
+        error_code: "EMAIL_PROVIDER_UNCONFIGURED",
+        alert_code: null,
+        alert_severity: null,
+        runbook_hint: "Configure and enable Postmark or Resend on /admin/integrations/email.",
+        metrics: r,
+      };
+    }
+    return {
+      domain_key: domainKey,
+      probe_kind: "passive_metrics",
+      status: "operational",
+      latency_ms: latency,
+      summary_en: `Email pipeline operational (${r.enabled_providers} enabled provider(s), 24h delivered=${r.delivered_24h}, submitted=${r.submitted_24h}).`,
+      summary_zh: `邮件通道正常（${r.enabled_providers} 个启用通道，24h 送达=${r.delivered_24h}，已提交=${r.submitted_24h}）。`,
+      error_code: null,
+      alert_code: null,
+      alert_severity: null,
+      runbook_hint: "Check Postmark/Resend suppression list, provider API health, and failed email deliveries.",
+      metrics: r,
+    };
+  }
+
+  if (domainKey === "whatsapp") {
+    const res = await db.query<{ enabled_cnt: number; verified_cnt: number; failed_wa: number }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM whatsapp_channel_config WHERE enabled = true) AS enabled_cnt,
+         (SELECT COUNT(*)::int FROM whatsapp_channel_config WHERE enabled = true AND verification_status = 'verified') AS verified_cnt,
+         (SELECT COUNT(*)::int FROM notification_channel_deliveries WHERE channel = 'whatsapp' AND state = 'failed') AS failed_wa`,
+    );
+    const r = res.rows[0];
+    const latency = Math.max(1, Date.now() - t0);
+    if (r.enabled_cnt === 0) {
+      return {
+        domain_key: domainKey,
+        probe_kind: "passive_metrics",
+        status: "disabled",
+        latency_ms: latency,
+        summary_en: "Optional WhatsApp channel is disabled (does not degrade site readiness).",
+        summary_zh: "可选 WhatsApp 通道未启用（不影响整站可用性）。",
+        error_code: null,
+        alert_code: null,
+        alert_severity: null,
+        runbook_hint: "Optional capability; configure only when WhatsApp Business API credentials are approved.",
+        metrics: r,
+      };
+    }
+    const status: MonitoringStatus = r.verified_cnt === 0 || r.failed_wa > 0 ? "degraded" : "operational";
+    return {
+      domain_key: domainKey,
+      probe_kind: "passive_metrics",
+      status,
+      latency_ms: latency,
+      summary_en: status === "operational" ? "WhatsApp Business channel operational." : `WhatsApp channel degraded (verified=${r.verified_cnt}, failed=${r.failed_wa}).`,
+      summary_zh: status === "operational" ? "WhatsApp 通道运行正常。" : `WhatsApp 通道降级（已认证=${r.verified_cnt}，失败投递=${r.failed_wa}）。`,
+      error_code: status === "degraded" ? "WHATSAPP_CHANNEL_DEGRADED" : null,
+      alert_code: status === "degraded" ? "WHATSAPP_CHANNEL_DEGRADED" : null,
+      alert_severity: status === "degraded" ? "warning" : null,
+      runbook_hint: "Verify Meta webhook token & customer opt-in status.",
+      metrics: r,
+    };
+  }
+
+  if (domainKey === "ai_translation") {
+    const res = await db.query<{ approved_cnt: number; unhealthy_cnt: number; failed_jobs: number }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM ai_provider_instances WHERE status = 'approved') AS approved_cnt,
+         (SELECT COUNT(*)::int FROM ai_provider_instances WHERE status = 'approved' AND last_health_status IN ('error', 'degraded')) AS unhealthy_cnt,
+         (SELECT COUNT(*)::int FROM ai_translation_jobs WHERE status IN ('failed', 'unknown_outcome')) AS failed_jobs`,
+    );
+    const r = res.rows[0];
+    const latency = Math.max(1, Date.now() - t0);
+    if (r.approved_cnt === 0) {
+      return {
+        domain_key: domainKey,
+        probe_kind: "passive_metrics",
+        status: "disabled",
+        latency_ms: latency,
+        summary_en: "AI translation provider is not active; manual human translation fallback active.",
+        summary_zh: "AI 翻译暂未启用已批准供应商，已自动保持人工翻译兜底。",
+        error_code: null,
+        alert_code: null,
+        alert_severity: null,
+        runbook_hint: "Approve an OpenAI/Compatible instance in /admin/integrations/ai when needed.",
+        metrics: r,
+      };
+    }
+    const status: MonitoringStatus = r.unhealthy_cnt > 0 || r.failed_jobs > 0 ? "degraded" : "operational";
+    return {
+      domain_key: domainKey,
+      probe_kind: "passive_metrics",
+      status,
+      latency_ms: latency,
+      summary_en: status === "operational" ? `AI translation healthy (${r.approved_cnt} approved instances).` : `AI translation degraded (unhealthy_providers=${r.unhealthy_cnt}, failed_jobs=${r.failed_jobs}).`,
+      summary_zh: status === "operational" ? `AI 翻译服务正常（${r.approved_cnt} 个已批准实例）。` : `AI 翻译降级（异常实例=${r.unhealthy_cnt}，失败任务=${r.failed_jobs}）。`,
+      error_code: status === "degraded" ? "AI_TRANSLATION_DEGRADED" : null,
+      alert_code: status === "degraded" ? "AI_TRANSLATION_DEGRADED" : null,
+      alert_severity: status === "degraded" ? "warning" : null,
+      runbook_hint: "Inspect AI provider quota/probe status on /admin/integrations/ai; human draft path stays operational.",
+      metrics: r,
+    };
+  }
+
+  if (domainKey === "ocr") {
+    const res = await db.query<{ enabled_providers: number; failed_ocr: number; stuck_ocr: number; total_ocr: number }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM integration_providers WHERE domain = 'ocr' AND enabled = true AND lifecycle_state IN ('configured', 'verified', 'enabled')) AS enabled_providers,
+         (SELECT COUNT(*)::int FROM ocr_jobs WHERE state = 'failed') AS failed_ocr,
+         (SELECT COUNT(*)::int FROM ocr_jobs WHERE state = 'processing' AND COALESCE(started_at, created_at) < now() - interval '10 minutes') AS stuck_ocr,
+         (SELECT COUNT(*)::int FROM ocr_jobs) AS total_ocr`,
+    );
+    const r = res.rows[0];
+    const latency = Math.max(1, Date.now() - t0);
+    if (r.failed_ocr > 0 || r.stuck_ocr > 0) {
+      return {
+        domain_key: domainKey,
+        probe_kind: "passive_metrics",
+        status: "degraded",
+        latency_ms: latency,
+        summary_en: `OCR queue degraded (failed=${r.failed_ocr}, stuck=${r.stuck_ocr}).`,
+        summary_zh: `OCR 队列异常（失败=${r.failed_ocr}，超时=${r.stuck_ocr}），手工录入不受影响。`,
+        error_code: "OCR_QUEUE_DEGRADED",
+        alert_code: "OCR_QUEUE_DEGRADED",
+        alert_severity: "warning",
+        runbook_hint: "Check OCR provider credentials on /admin/integrations/ocr; customer manual entry bypasses OCR.",
+        metrics: r,
+      };
+    }
+    if (r.enabled_providers === 0 && r.total_ocr === 0) {
+      return {
+        domain_key: domainKey,
+        probe_kind: "passive_metrics",
+        status: "disabled",
+        latency_ms: latency,
+        summary_en: "Optional OCR provider is disabled; manual form entry remains available.",
+        summary_zh: "可选 OCR 服务未启用，手工表单录入正常可用。",
+        error_code: null,
+        alert_code: null,
+        alert_severity: null,
+        runbook_hint: "Enable an OCR provider on /admin/integrations/ocr when needed.",
+        metrics: r,
+      };
+    }
+    return {
+      domain_key: domainKey,
+      probe_kind: "passive_metrics",
+      status: "operational",
+      latency_ms: latency,
+      summary_en: `OCR queue nominal (${r.enabled_providers} enabled provider(s), failed=${r.failed_ocr}, stuck=${r.stuck_ocr}).`,
+      summary_zh: `OCR 队列正常（${r.enabled_providers} 个启用通道，失败=${r.failed_ocr}，超时=${r.stuck_ocr}）。`,
+      error_code: null,
+      alert_code: null,
+      alert_severity: null,
+      runbook_hint: "Check OCR provider credentials on /admin/integrations/ocr; customer manual entry bypasses OCR.",
+      metrics: r,
+    };
+  }
+
+  if (domainKey === "logistics_tracking") {
+    const res = await db.query<{ active_subs: number; failed_subs: number; open_alerts: number }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM tracking_subscriptions WHERE status = 'active') AS active_subs,
+         (SELECT COUNT(*)::int FROM tracking_subscriptions WHERE status = 'failed') AS failed_subs,
+         (SELECT COUNT(*)::int FROM tracking_alerts WHERE state <> 'resolved') AS open_alerts`,
+    );
+    const r = res.rows[0];
+    const latency = Math.max(1, Date.now() - t0);
+    if (r.active_subs === 0 && r.failed_subs === 0) {
+      return {
+        domain_key: domainKey,
+        probe_kind: "passive_metrics",
+        status: "unknown",
+        latency_ms: latency,
+        summary_en: `No active Kuaidi100 subscriptions yet (open_tracking_alerts=${r.open_alerts}).`,
+        summary_zh: `暂无活跃物流订阅实例（未知待验证；未关闭物流告警=${r.open_alerts}）。`,
+        error_code: null,
+        alert_code: null,
+        alert_severity: null,
+        runbook_hint: "Manual shipping closure stays operational; validate Kuaidi100 subscription callbacks when credentials arrive.",
+        metrics: r,
+      };
+    }
+    const status: MonitoringStatus = r.failed_subs > 0 ? "degraded" : "operational";
+    return {
+      domain_key: domainKey,
+      probe_kind: "passive_metrics",
+      status,
+      latency_ms: latency,
+      summary_en: status === "operational" ? `Tracking subscriptions active (${r.active_subs}).` : `${r.failed_subs} tracking subscription failures.`,
+      summary_zh: status === "operational" ? `物流订阅正常（活跃 ${r.active_subs}）。` : `存在 ${r.failed_subs} 个失败的物流轨迹订阅。`,
+      error_code: status === "degraded" ? "TRACKING_SUB_FAILED" : null,
+      alert_code: status === "degraded" ? "TRACKING_SUB_FAILED" : null,
+      alert_severity: status === "degraded" ? "warning" : null,
+      runbook_hint: "Review tracking_subscriptions on /admin/integrations/logistics.",
+      metrics: r,
+    };
+  }
+
+  if (domainKey === "capture_devices") {
+    const res = await db.query<{ approved_cnt: number; online_cnt: number; fault_cnt: number; active_leases: number }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM warehouse_devices WHERE approval_status = 'approved') AS approved_cnt,
+         (SELECT COUNT(*)::int FROM warehouse_devices WHERE approval_status = 'approved' AND online_status = 'online') AS online_cnt,
+         (SELECT COUNT(*)::int FROM warehouse_devices WHERE approval_status = 'approved' AND online_status IN ('fault', 'calibration_expired')) AS fault_cnt,
+         (SELECT COUNT(*)::int FROM device_control_leases WHERE status = 'active' AND expires_at > now()) AS active_leases`,
+    );
+    const r = res.rows[0];
+    const latency = Math.max(1, Date.now() - t0);
+    if (r.approved_cnt === 0) {
+      return {
+        domain_key: domainKey,
+        probe_kind: "passive_metrics",
+        status: "unknown",
+        latency_ms: latency,
+        summary_en: "No approved warehouse capture/scan devices registered yet (unknown, not green).",
+        summary_zh: "尚无已批准在用摄影/扫码设备（未知状态，不伪装绿色）。",
+        error_code: "NO_APPROVED_CAPTURE_DEVICES",
+        alert_code: null,
+        alert_severity: null,
+        runbook_hint: "Approve warehouse devices in Workstation & Device console prior to warehouse shift.",
+        metrics: r,
+      };
+    }
+    const status: MonitoringStatus = r.fault_cnt > 0 || r.online_cnt === 0 ? "degraded" : "operational";
+    return {
+      domain_key: domainKey,
+      probe_kind: "passive_metrics",
+      status,
+      latency_ms: latency,
+      summary_en: status === "operational" ? `Capture devices online (${r.online_cnt}/${r.approved_cnt}).` : `Capture device warning: online=${r.online_cnt}/${r.approved_cnt}, faults=${r.fault_cnt}.`,
+      summary_zh: status === "operational" ? `摄影设备在线（${r.online_cnt}/${r.approved_cnt}）。` : `摄影设备降级：在线 ${r.online_cnt}/${r.approved_cnt}，故障/超期校准 ${r.fault_cnt}。`,
+      error_code: status === "degraded" ? "CAPTURE_DEVICE_OFFLINE_OR_FAULT" : null,
+      alert_code: status === "degraded" ? "CAPTURE_DEVICE_OFFLINE_OR_FAULT" : null,
+      alert_severity: status === "degraded" ? "warning" : null,
+      runbook_hint: "Check warehouse Wi-Fi pairing & PC capture camera leases.",
+      metrics: r,
+    };
+  }
+
+  if (domainKey === "worker_pools") {
+    const res = await db.query<{ fresh_workers: number; pending_cnt: number; dead_cnt: number; unknown_cnt: number; paused_schedules: number; missed_runs: number }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM worker_heartbeats WHERE last_heartbeat_at >= now() - interval '90 seconds' AND status IN ('running', 'draining')) AS fresh_workers,
+         (SELECT COUNT(*)::int FROM outbox_events WHERE processed_at IS NULL AND cancelled_at IS NULL AND outcome_state = 'normal' AND attempts < 8) AS pending_cnt,
+         (SELECT COUNT(*)::int FROM outbox_events WHERE processed_at IS NULL AND cancelled_at IS NULL AND attempts >= 8) AS dead_cnt,
+         (SELECT COUNT(*)::int FROM outbox_events WHERE processed_at IS NULL AND cancelled_at IS NULL AND outcome_state = 'unknown_outcome') AS unknown_cnt,
+         (SELECT COUNT(*)::int FROM scheduled_job_checkpoints WHERE paused = true) AS paused_schedules,
+         COALESCE((SELECT SUM(missed_runs_detected)::int FROM scheduled_job_checkpoints), 0) AS missed_runs`,
+    );
+    const r = res.rows[0];
+    const latency = Math.max(1, Date.now() - t0);
+    if (r.fresh_workers === 0) {
+      return {
+        domain_key: domainKey,
+        probe_kind: "external_heartbeat",
+        status: "unavailable",
+        latency_ms: latency,
+        summary_en: `No active Worker heartbeat within 90s (pending_jobs=${r.pending_cnt}, dead=${r.dead_cnt}).`,
+        summary_zh: `90 秒内未检测到活跃 Worker 心跳（待处理任务=${r.pending_cnt}，死信=${r.dead_cnt}）。`,
+        error_code: "WORKER_HEARTBEAT_STALE",
+        alert_code: "WORKER_DOWN_NO_HEARTBEAT",
+        alert_severity: "critical",
+        runbook_hint: "Restart `npm run worker` service, verify DB pool connectivity, and check /admin/operations for stuck leases.",
+        metrics: r,
+      };
+    }
+    const status: MonitoringStatus = r.dead_cnt > 0 || r.unknown_cnt > 0 ? "degraded" : "operational";
+    return {
+      domain_key: domainKey,
+      probe_kind: "external_heartbeat",
+      status,
+      latency_ms: latency,
+      summary_en: status === "operational" ? `Worker pools active (${r.fresh_workers} lanes alive, pending=${r.pending_cnt}).` : `Worker queues have dead=${r.dead_cnt}, unknown_outcome=${r.unknown_cnt}.`,
+      summary_zh: status === "operational" ? `Worker 执行池活跃（${r.fresh_workers} 通道在线，待处理=${r.pending_cnt}）。` : `Worker 队列存在死信=${r.dead_cnt} 或未知外部状态=${r.unknown_cnt}。`,
+      error_code: status === "degraded" ? "WORKER_DEAD_OR_UNKNOWN_JOBS" : null,
+      alert_code: status === "degraded" ? "WORKER_DEAD_OR_UNKNOWN_JOBS" : null,
+      alert_severity: status === "degraded" ? "warning" : null,
+      runbook_hint: "Inspect dead/unknown_outcome jobs in /admin/operations and reconcile before safe-retry.",
+      metrics: r,
+    };
+  }
+
+  if (domainKey === "pdf_rendering") {
+    const res = await db.query<{ failed_cnt: number; stale_claimed: number; queued_cnt: number }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM report_render_jobs WHERE status = 'failed') AS failed_cnt,
+         (SELECT COUNT(*)::int FROM report_render_jobs WHERE status = 'claimed' AND lease_expires_at < now()) AS stale_claimed,
+         (SELECT COUNT(*)::int FROM report_render_jobs WHERE status = 'queued') AS queued_cnt`,
+    );
+    const r = res.rows[0];
+    const latency = Math.max(1, Date.now() - t0);
+    const status: MonitoringStatus = r.failed_cnt > 0 || r.stale_claimed > 0 ? "degraded" : "operational";
+    return {
+      domain_key: domainKey,
+      probe_kind: "passive_metrics",
+      status,
+      latency_ms: latency,
+      summary_en: status === "operational" ? `PDF rendering queue healthy (queued=${r.queued_cnt}).` : `PDF rendering faults (failed=${r.failed_cnt}, stale_claimed=${r.stale_claimed}).`,
+      summary_zh: status === "operational" ? `PDF 渲染队列正常（排队=${r.queued_cnt}）。` : `PDF 渲染异常（失败=${r.failed_cnt}，过期锁=${r.stale_claimed}）。`,
+      error_code: status === "degraded" ? "PDF_RENDER_FAULT" : null,
+      alert_code: status === "degraded" ? "PDF_RENDER_FAULT" : null,
+      alert_severity: status === "degraded" ? "warning" : null,
+      runbook_hint: "Inspect failed report_render_jobs and verify Chromium/font assets + temp disk space.",
+      metrics: r,
+    };
+  }
+
+  if (domainKey === "temp_disk_runtime") {
+    const host = getHostRuntimeMetrics();
+    const latency = Math.max(1, Date.now() - t0);
+    let status: MonitoringStatus = "operational";
+    let errCode: string | null = null;
+    let sev: "info" | "warning" | "critical" | null = null;
+    if (host.tmp_total_mb > 0 && (host.tmp_free_pct < 5 || host.tmp_free_mb < 512)) {
+      status = "unavailable";
+      errCode = "TEMP_DISK_CRITICAL";
+      sev = "critical";
+    } else if (host.tmp_total_mb > 0 && (host.tmp_free_pct < 12 || host.tmp_free_mb < 1024)) {
+      status = "degraded";
+      errCode = "TEMP_DISK_LOW";
+      sev = "warning";
+    }
+    return {
+      domain_key: domainKey,
+      probe_kind: "active_safe_probe",
+      status,
+      latency_ms: latency,
+      summary_en: `Tmp disk free ${host.tmp_free_mb} MiB (${host.tmp_free_pct}%), Node RSS ${host.rss_mb} MiB, load1=${host.load_avg_1m}.`,
+      summary_zh: `临时盘可用 ${host.tmp_free_mb} MiB (${host.tmp_free_pct}%)，Node RSS ${host.rss_mb} MiB，负载 ${host.load_avg_1m}。`,
+      error_code: errCode,
+      alert_code: errCode,
+      alert_severity: sev,
+      runbook_hint: "Clean stale /tmp media/export workdirs and run scheduled orphaned temp file sweep.",
+      metrics: host,
+    };
+  }
+
+  // backup_recovery
+  const res = await db.query<{
+    latest_id: string | null;
+    latest_status: string | null;
+    independent_copy_verified: boolean | null;
+    latest_created_at: Date | null;
+    passed_ver_cnt: number;
+  }>(
+    `SELECT
+       (SELECT id FROM backup_runs ORDER BY created_at DESC LIMIT 1) AS latest_id,
+       (SELECT status FROM backup_runs ORDER BY created_at DESC LIMIT 1) AS latest_status,
+       (SELECT independent_copy_verified FROM backup_runs ORDER BY created_at DESC LIMIT 1) AS independent_copy_verified,
+       (SELECT created_at FROM backup_runs ORDER BY created_at DESC LIMIT 1) AS latest_created_at,
+       (SELECT COUNT(*)::int FROM restore_verification_runs v
+        WHERE v.backup_run_id = (SELECT id FROM backup_runs ORDER BY created_at DESC LIMIT 1)
+          AND v.status = 'passed'
+          AND COALESCE((v.domain_integrity_checks->>'cap28_zero_resurrection')::boolean, false) = true) AS passed_ver_cnt`,
+  );
+  const r = res.rows[0];
+  const latency = Math.max(1, Date.now() - t0);
+  if (!r.latest_id) {
+    return {
+      domain_key: domainKey,
+      probe_kind: "passive_metrics",
+      status: "unknown",
+      latency_ms: latency,
+      summary_en: "No backup & restore verification run recorded yet (unknown, not green).",
+      summary_zh: "尚无系统备份与隔离恢复验证记录（未知状态，禁止标绿）。",
+      error_code: "BACKUP_UNVERIFIED",
+      alert_code: null,
+      alert_severity: null,
+      runbook_hint: "Run backup and isolated restore verification on /admin/backups.",
+      metrics: r,
+    };
+  }
+  if (r.latest_status === "failed") {
+    return {
+      domain_key: domainKey,
+      probe_kind: "passive_metrics",
+      status: "degraded",
+      latency_ms: latency,
+      summary_en: "Latest backup run failed integrity check.",
+      summary_zh: "最近一次系统备份完整性校验失败。",
+      error_code: "BACKUP_RUN_FAILED",
+      alert_code: "BACKUP_RUN_FAILED",
+      alert_severity: "critical",
+      runbook_hint: "Open /admin/backups, inspect missing object error summary, and re-run backup + restore verification.",
+      metrics: r,
+    };
+  }
+  const verifiedOk = r.latest_status === "restore_verified" && r.independent_copy_verified === true && r.passed_ver_cnt > 0;
+  return {
+    domain_key: domainKey,
+    probe_kind: "passive_metrics",
+    status: verifiedOk ? "operational" : "degraded",
+    latency_ms: latency,
+    summary_en: verifiedOk ? "Latest backup has distinct copy and zero-resurrection restore proof." : `Latest backup is '${r.latest_status}' awaiting independent copy / restore verification.`,
+    summary_zh: verifiedOk ? "最近一次备份已完成独立副本核验与零复活隔离恢复验证。" : `最近备份处于 ${r.latest_status}，尚未闭环独立副本或隔离恢复演练。`,
+    error_code: verifiedOk ? null : "BACKUP_DRILL_INCOMPLETE",
+    alert_code: verifiedOk ? null : null,
+    alert_severity: null,
+    runbook_hint: "Execute isolated restore drill via /admin/backups.",
+    metrics: r,
+  };
+}
+
+export async function runMonitoringProbeSweep(db: DB, actor: Actor, rawInput: unknown, sessionHash: string) {
+  role(actor, "super_admin");
+  await requireStaffMfa(db, actor, sessionHash, 15);
+  const input = probeSweepSchema.parse(rawInput ?? {});
+  const domainKeys = assertValidDomainKeys(input.domains);
+
+  const channelsRes = await db.query<{ channel_key: string; enabled: boolean; min_severity: string; has_target: boolean }>(
+    `SELECT channel_key, enabled, min_severity, (endpoint_ciphertext IS NOT NULL) AS has_target
+     FROM monitoring_alert_channels
+     WHERE enabled = true`,
+  );
+
+  const insertedSnapshots: unknown[] = [];
+  for (const dk of domainKeys) {
+    const res = await runSingleDomainProbe(db, dk);
+    const snap = await one(
+      db,
+      `INSERT INTO monitoring_probe_snapshots (
+         id, domain_key, probe_kind, status, latency_ms, freshness_ttl_seconds, observed_at,
+         summary_en, summary_zh, error_code, metrics_json, triggered_by
+       ) VALUES ($1, $2, $3, $4, $5, $6, now(), $7, $8, $9, $10::jsonb, $11)
+       RETURNING *`,
+      [
+        uuid(),
+        res.domain_key,
+        res.probe_kind,
+        res.status,
+        res.latency_ms,
+        input.freshness_ttl_seconds,
+        res.summary_en,
+        res.summary_zh,
+        res.error_code,
+        JSON.stringify(res.metrics),
+        actor.id,
+      ],
+    );
+    insertedSnapshots.push(snap);
+
+    if ((res.status === "unavailable" || res.status === "degraded") && res.alert_code && res.alert_severity) {
+      const dedupKey = `${res.domain_key}:${res.alert_code}`;
+      const existing = (
+        await db.query<{ id: string }>(
+          `SELECT id FROM monitoring_alerts WHERE dedup_key = $1 AND status IN ('open', 'acknowledged') LIMIT 1`,
+          [dedupKey],
+        )
+      ).rows[0];
+      const matchingChannels = channelsRes.rows.filter(
+        (ch) => ch.has_target && severityMeetsMinimum(res.alert_severity!, ch.min_severity),
+      );
+      const extStatus = matchingChannels.length > 0 ? "queued" : "not_configured";
+      if (existing) {
+        await db.query(
+          `UPDATE monitoring_alerts
+           SET last_seen_at = now(),
+               occurrence_count = occurrence_count + 1,
+               severity = $2,
+               summary = $3,
+               external_channel_status = $4,
+               updated_at = now()
+           WHERE id = $1`,
+          [existing.id, res.alert_severity, res.summary_en, extStatus],
+        );
+      } else {
+        await db.query(
+          `INSERT INTO monitoring_alerts (
+             id, dedup_key, domain_key, severity, status, alert_code, title_en, title_zh, summary, runbook_hint,
+             external_channel_status, linked_entity_type, linked_entity_id
+           ) VALUES ($1, $2, $3, $4, 'open', $5, $6, $7, $8, $9, $10, 'monitoring_domain', $3)`,
+          [
+            uuid(),
+            dedupKey,
+            res.domain_key,
+            res.alert_severity,
+            res.alert_code,
+            `${DOMAIN_META.get(res.domain_key)?.label_en ?? res.domain_key}: ${res.alert_code}`,
+            `${DOMAIN_META.get(res.domain_key)?.label_zh ?? res.domain_key}: ${res.alert_code}`,
+            res.summary_en,
+            res.runbook_hint,
+            extStatus,
+          ],
+        );
+      }
+    } else if (res.status === "operational" || res.status === "disabled") {
+      await db.query(
+        `UPDATE monitoring_alerts
+         SET status = 'resolved',
+             resolved_at = now(),
+             resolution_source = 'probe_recovery',
+             updated_at = now()
+         WHERE domain_key = $1 AND status IN ('open', 'acknowledged')`,
+        [res.domain_key],
+      );
+    }
+  }
+
+  await audit(db, actor, "run_monitoring_probe_sweep", "monitoring_probe_snapshots", actor.id, {
+    domains_probed: domainKeys.length,
+    freshness_ttl_seconds: input.freshness_ttl_seconds,
+  });
+
+  return { probed_count: insertedSnapshots.length, snapshots: insertedSnapshots };
+}
+
+export async function getMonitoringOverview(db: DB, actor: Actor) {
+  role(actor, "super_admin");
+
+  const snapRows = (
+    await db.query<{
+      id: string;
+      domain_key: MonitoringDomainKey;
+      probe_kind: string;
+      status: MonitoringStatus;
+      latency_ms: number | null;
+      freshness_ttl_seconds: number;
+      observed_at: Date;
+      summary_en: string;
+      summary_zh: string;
+      error_code: string | null;
+      metrics_json: Record<string, unknown>;
+    }>(
+      `SELECT DISTINCT ON (domain_key)
+         id, domain_key, probe_kind, status, latency_ms, freshness_ttl_seconds, observed_at,
+         summary_en, summary_zh, error_code, metrics_json
+       FROM monitoring_probe_snapshots
+       ORDER BY domain_key ASC, observed_at DESC`,
+    )
+  ).rows;
+  const byDomain = new Map(snapRows.map((r) => [r.domain_key, r]));
+
+  const alertsRes = await db.query(
+    `SELECT * FROM monitoring_alerts
+     ORDER BY (status = 'open') DESC, (status = 'acknowledged') DESC, last_seen_at DESC LIMIT 40`,
+  );
+  const channelsRes = await db.query(
+    `SELECT channel_key, channel_type, display_name, endpoint_masked, enabled, min_severity,
+            last_delivery_status, last_delivery_at, last_error_code, updated_by, updated_at,
+            (endpoint_ciphertext IS NOT NULL) AS has_endpoint_secret
+     FROM monitoring_alert_channels ORDER BY channel_key ASC`,
+  );
+  const checksRes = await db.query(
+    `SELECT * FROM ops_periodic_check_runs ORDER BY created_at DESC LIMIT 20`,
+  );
+
+  const nowMs = Date.now();
+  let staleCount = 0;
+  let hasCriticalUnavailable = false;
+  let hasCriticalDegraded = false;
+  let hasCriticalUnknownOrStale = false;
+
+  const domains = MONITORING_DOMAINS.map((meta) => {
+    const snap = byDomain.get(meta.key) ?? null;
+    if (!snap) {
+      staleCount += 1;
+      if (meta.critical) hasCriticalUnknownOrStale = true;
+      return {
+        domain_key: meta.key,
+        label_en: meta.label_en,
+        label_zh: meta.label_zh,
+        critical: meta.critical,
+        effective_status: "unknown" as const,
+        raw_status: "unknown" as const,
+        is_stale: true,
+        age_seconds: null,
+        freshness_ttl_seconds: 300,
+        latency_ms: null,
+        observed_at: null,
+        summary_en: "No probe snapshot recorded yet (unknown, not green).",
+        summary_zh: "尚无真实探针样本（未知状态，不显示绿色正常）。",
+        error_code: null,
+        metrics: {},
+      };
+    }
+
+    const ageSeconds = Math.max(0, Math.round((nowMs - new Date(snap.observed_at).getTime()) / 1000));
+    const isStale = ageSeconds > snap.freshness_ttl_seconds;
+    if (isStale) staleCount += 1;
+
+    const effectiveStatus = isStale ? ("stale_unknown" as const) : snap.status;
+    if (meta.critical) {
+      if (effectiveStatus === "unavailable") hasCriticalUnavailable = true;
+      else if (effectiveStatus === "degraded") hasCriticalDegraded = true;
+      else if (effectiveStatus === "unknown" || effectiveStatus === "stale_unknown") hasCriticalUnknownOrStale = true;
+    }
+
+    return {
+      domain_key: meta.key,
+      label_en: meta.label_en,
+      label_zh: meta.label_zh,
+      critical: meta.critical,
+      effective_status: effectiveStatus,
+      raw_status: snap.status,
+      is_stale: isStale,
+      age_seconds: ageSeconds,
+      freshness_ttl_seconds: snap.freshness_ttl_seconds,
+      latency_ms: snap.latency_ms,
+      observed_at: snap.observed_at,
+      summary_en: isStale ? `Stale telemetry (${ageSeconds}s > ${snap.freshness_ttl_seconds}s TTL): ${snap.summary_en}` : snap.summary_en,
+      summary_zh: isStale ? `指标已过期陈旧（${ageSeconds}s > ${snap.freshness_ttl_seconds}s TTL）：${snap.summary_zh}` : snap.summary_zh,
+      error_code: snap.error_code,
+      metrics: snap.metrics_json ?? {},
+    };
+  });
+
+  let overallStatus: "operational" | "degraded" | "unavailable" | "unknown" = "operational";
+  if (hasCriticalUnavailable) overallStatus = "unavailable";
+  else if (hasCriticalDegraded) overallStatus = "degraded";
+  else if (hasCriticalUnknownOrStale) overallStatus = "unknown";
+
+  const alerts = alertsRes.rows as Array<{ status: string; severity: string }>;
+  const openAlertsCount = alerts.filter((a) => a.status !== "resolved").length;
+  const criticalAlertsCount = alerts.filter((a) => a.status !== "resolved" && a.severity === "critical").length;
+
+  return {
+    overall_status: overallStatus,
+    stale_domains_count: staleCount,
+    open_alerts_count: openAlertsCount,
+    critical_alerts_count: criticalAlertsCount,
+    domains,
+    alerts: alertsRes.rows,
+    channels: channelsRes.rows,
+    periodic_checks: checksRes.rows,
+    host_runtime: getHostRuntimeMetrics(),
+  };
+}
+
+export async function acknowledgeMonitoringAlert(
+  db: DB,
+  actor: Actor,
+  alertId: string,
+  rawInput: unknown,
+  sessionHash: string,
+) {
+  role(actor, "super_admin");
+  await requireStaffMfa(db, actor, sessionHash, 15);
+  const input = ackAlertSchema.parse(rawInput ?? {});
+
+  const current = (
+    await db.query<{ id: string; status: string; domain_key: string; alert_code: string }>(
+      `SELECT id, status, domain_key, alert_code FROM monitoring_alerts WHERE id = $1 FOR UPDATE`,
+      [alertId],
+    )
+  ).rows[0];
+  guard(current, "MONITORING_ALERT_NOT_FOUND", "Monitoring alert not found.", 404);
+  guard(current.status !== "resolved", "INVALID_STATE_TRANSITION", "Resolved alerts cannot be re-acknowledged.", 409);
+
+  const updated = await one(
+    db,
+    `UPDATE monitoring_alerts
+     SET status = 'acknowledged',
+         acknowledged_by = $2,
+         acknowledged_at = coalesce(acknowledged_at, now()),
+         ack_note = coalesce($3, ack_note),
+         updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [alertId, actor.id, input.note ?? null],
+  );
+  await audit(db, actor, "acknowledge_monitoring_alert", "monitoring_alerts", alertId, {
+    domain_key: current.domain_key,
+    alert_code: current.alert_code,
+  });
+  return { alert: updated };
+}
+
+export async function resolveMonitoringAlert(
+  db: DB,
+  actor: Actor,
+  alertId: string,
+  rawInput: unknown,
+  sessionHash: string,
+) {
+  role(actor, "super_admin");
+  await requireStaffMfa(db, actor, sessionHash, 15);
+  const input = resolveAlertSchema.parse(rawInput ?? {});
+
+  const current = (
+    await db.query<{ id: string; status: string; domain_key: MonitoringDomainKey; alert_code: string }>(
+      `SELECT id, status, domain_key, alert_code FROM monitoring_alerts WHERE id = $1 FOR UPDATE`,
+      [alertId],
+    )
+  ).rows[0];
+  guard(current, "MONITORING_ALERT_NOT_FOUND", "Monitoring alert not found.", 404);
+  guard(current.status !== "resolved", "INVALID_STATE_TRANSITION", "Alert is already resolved.", 409);
+
+  // Re-evaluate the actual live domain probe so operators cannot fake recovery while the fault remains!
+  const liveProbe = await runSingleDomainProbe(db, current.domain_key);
+  await db.query(
+    `INSERT INTO monitoring_probe_snapshots (
+       id, domain_key, probe_kind, status, latency_ms, freshness_ttl_seconds, observed_at,
+       summary_en, summary_zh, error_code, metrics_json, triggered_by
+     ) VALUES ($1, $2, $3, $4, $5, 300, now(), $6, $7, $8, $9::jsonb, $10)`,
+    [
+      uuid(),
+      liveProbe.domain_key,
+      liveProbe.probe_kind,
+      liveProbe.status,
+      liveProbe.latency_ms,
+      liveProbe.summary_en,
+      liveProbe.summary_zh,
+      liveProbe.error_code,
+      JSON.stringify(liveProbe.metrics),
+      actor.id,
+    ],
+  );
+
+  guard(
+    liveProbe.status === "operational" || liveProbe.status === "disabled",
+    "MONITORING_ALERT_FAULT_STILL_ACTIVE",
+    `Cannot resolve alert while domain '${current.domain_key}' live probe status is '${liveProbe.status}'.`,
+    409,
+  );
+
+  const updated = await one(
+    db,
+    `UPDATE monitoring_alerts
+     SET status = 'resolved',
+         resolved_by = $2,
+         resolved_at = now(),
+         resolution_source = 'operator_verified_recovery',
+         ack_note = coalesce($3, ack_note),
+         updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [alertId, actor.id, input.note ?? null],
+  );
+  await audit(db, actor, "resolve_monitoring_alert", "monitoring_alerts", alertId, {
+    domain_key: current.domain_key,
+    live_probe_status: liveProbe.status,
+  });
+  return { alert: updated, verified_probe_status: liveProbe.status };
+}
+
+export async function updateMonitoringAlertChannel(
+  db: DB,
+  actor: Actor,
+  channelKey: string,
+  rawInput: unknown,
+  sessionHash: string,
+) {
+  role(actor, "super_admin");
+  await requireStaffMfa(db, actor, sessionHash, 15);
+  const input = updateChannelSchema.parse(rawInput ?? {});
+
+  const current = (
+    await db.query<{
+      channel_key: string;
+      channel_type: string;
+      endpoint_masked: string | null;
+      endpoint_ciphertext: Buffer | null;
+      min_severity: string;
+    }>(
+      `SELECT channel_key, channel_type, endpoint_masked, endpoint_ciphertext, min_severity
+       FROM monitoring_alert_channels WHERE channel_key = $1 FOR UPDATE`,
+      [channelKey],
+    )
+  ).rows[0];
+  guard(current, "NOT_FOUND", "Monitoring alert channel not found.", 404);
+
+  let nextMasked = current.endpoint_masked;
+  let nextCiphertext = current.endpoint_ciphertext;
+  if (input.endpoint_url === null) {
+    nextMasked = null;
+    nextCiphertext = null;
+  } else if (input.endpoint_url !== undefined) {
+    nextMasked = current.channel_type === "webhook" ? validateAndMaskExternalWebhookUrl(input.endpoint_url) : input.endpoint_url.trim();
+    nextCiphertext = seal(input.endpoint_url.trim());
+  }
+
+  if (input.enabled) {
+    guard(
+      Boolean(nextMasked && nextCiphertext),
+      "VALIDATION_FAILED",
+      "Endpoint URL must be configured before enabling an external alert channel.",
+      422,
+    );
+  }
+
+  const nextDeliveryStatus = !input.enabled || !nextMasked ? "unconfigured" : "untested";
+  const updated = await one(
+    db,
+    `UPDATE monitoring_alert_channels
+     SET enabled = $2,
+         endpoint_masked = $3,
+         endpoint_ciphertext = $4,
+         min_severity = $5,
+         last_delivery_status = $6,
+         updated_by = $7,
+         updated_at = now()
+     WHERE channel_key = $1
+     RETURNING channel_key, channel_type, display_name, endpoint_masked, enabled, min_severity,
+               last_delivery_status, last_delivery_at, last_error_code, updated_by, updated_at,
+               (endpoint_ciphertext IS NOT NULL) AS has_endpoint_secret`,
+    [channelKey, input.enabled, nextMasked, nextCiphertext, input.min_severity ?? current.min_severity, nextDeliveryStatus, actor.id],
+  );
+  await audit(db, actor, "update_monitoring_alert_channel", "monitoring_alert_channels", null, {
+    channel_key: channelKey,
+    enabled: input.enabled,
+    min_severity: input.min_severity ?? current.min_severity,
+    endpoint_masked: nextMasked,
+  });
+  return { channel: updated };
+}
+
+export async function dispatchQueuedMonitoringAlerts(
+  db: DB,
+  actor: Actor,
+  sessionHash: string,
+  options?: { fetchImpl?: typeof fetch; skipDnsForTest?: boolean },
+) {
+  role(actor, "super_admin");
+  await requireStaffMfa(db, actor, sessionHash, 15);
+
+  const queuedAlerts = (
+    await db.query<{
+      id: string;
+      domain_key: string;
+      severity: string;
+      alert_code: string;
+      title_en: string;
+      summary: string;
+    }>(
+      `SELECT id, domain_key, severity, alert_code, title_en, summary
+       FROM monitoring_alerts
+       WHERE status IN ('open', 'acknowledged') AND external_channel_status = 'queued'
+       ORDER BY last_seen_at DESC LIMIT 20`,
+    )
+  ).rows;
+
+  const activeChannels = (
+    await db.query<{
+      channel_key: string;
+      channel_type: string;
+      min_severity: string;
+      endpoint_ciphertext: Buffer | null;
+    }>(
+      `SELECT channel_key, channel_type, min_severity, endpoint_ciphertext
+       FROM monitoring_alert_channels
+       WHERE enabled = true AND channel_type = 'webhook' AND endpoint_ciphertext IS NOT NULL`,
+    )
+  ).rows;
+
+  const fetchFn = options?.fetchImpl ?? fetch;
+  let deliveredCount = 0;
+  let failedCount = 0;
+
+  for (const alert of queuedAlerts) {
+    const targets = activeChannels.filter((ch) => severityMeetsMinimum(alert.severity, ch.min_severity));
+    if (targets.length === 0) {
+      await db.query(
+        `UPDATE monitoring_alerts SET external_channel_status = 'not_configured', updated_at = now() WHERE id = $1`,
+        [alert.id],
+      );
+      continue;
+    }
+
+    let anyDelivered = false;
+    let lastErrorCode: string | null = null;
+    for (const ch of targets) {
+      let targetUrl = "";
+      try {
+        targetUrl = unseal(ch.endpoint_ciphertext!);
+        if (!options?.skipDnsForTest) {
+          await assertSafeStorageEndpointDns(targetUrl, { allowInsecureLoopbackForTest: false });
+        } else {
+          validateAndMaskExternalWebhookUrl(targetUrl);
+        }
+        const res = await fetchFn(targetUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json", "user-agent": "QC-Warehouse-Monitoring/1.0" },
+          body: JSON.stringify({
+            alert_id: alert.id,
+            domain_key: alert.domain_key,
+            severity: alert.severity,
+            alert_code: alert.alert_code,
+            title: alert.title_en,
+            summary: alert.summary,
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (res.ok) {
+          anyDelivered = true;
+          await db.query(
+            `UPDATE monitoring_alert_channels
+             SET last_delivery_status = 'delivered', last_delivery_at = now(), last_error_code = null, updated_at = now()
+             WHERE channel_key = $1`,
+            [ch.channel_key],
+          );
+        } else {
+          lastErrorCode = `HTTP_${res.status}`;
+          await db.query(
+            `UPDATE monitoring_alert_channels
+             SET last_delivery_status = 'failed', last_delivery_at = now(), last_error_code = $2, updated_at = now()
+             WHERE channel_key = $1`,
+            [ch.channel_key, lastErrorCode],
+          );
+        }
+      } catch (err) {
+        lastErrorCode = err instanceof Error ? err.name || "WEBHOOK_DELIVERY_ERROR" : "WEBHOOK_DELIVERY_ERROR";
+        await db.query(
+          `UPDATE monitoring_alert_channels
+           SET last_delivery_status = 'failed', last_delivery_at = now(), last_error_code = $2, updated_at = now()
+           WHERE channel_key = $1`,
+          [ch.channel_key, lastErrorCode.slice(0, 80)],
+        );
+      }
+    }
+
+    if (anyDelivered) {
+      deliveredCount += 1;
+      await db.query(
+        `UPDATE monitoring_alerts
+         SET external_channel_status = 'delivered', external_notified_at = now(), updated_at = now()
+         WHERE id = $1`,
+        [alert.id],
+      );
+    } else {
+      failedCount += 1;
+      await db.query(
+        `UPDATE monitoring_alerts
+         SET external_channel_status = 'failed', updated_at = now()
+         WHERE id = $1`,
+        [alert.id],
+      );
+    }
+  }
+
+  await audit(db, actor, "dispatch_queued_monitoring_alerts", "monitoring_alerts", actor.id, {
+    queued_count: queuedAlerts.length,
+    delivered_count: deliveredCount,
+    failed_count: failedCount,
+  });
+
+  return { queued_count: queuedAlerts.length, delivered_count: deliveredCount, failed_count: failedCount };
+}
+
+export async function runPeriodicOpsCheck(db: DB, actor: Actor, rawInput: unknown, sessionHash: string) {
+  role(actor, "super_admin");
+  await requireStaffMfa(db, actor, sessionHash, 15);
+  const input = periodicCheckSchema.parse(rawInput ?? {});
+  guard(
+    input.cadence === "daily" || input.cadence === "weekly" || input.cadence === "monthly",
+    "MONITORING_CHECK_CADENCE_INVALID",
+    "Periodic check cadence must be one of: daily, weekly, monthly.",
+    422,
+  );
+  const cadence = input.cadence as "daily" | "weekly" | "monthly";
+  const startedAt = new Date().toISOString();
+
+  await runMonitoringProbeSweep(db, actor, {}, sessionHash);
+  const ov = await getMonitoringOverview(db, actor);
+
+  const extraRow = await one<{
+    open_recon_discrepancies: number;
+    latest_config_audit_age_hours: number | null;
+    retention_policies_cnt: number;
+    tombstones_cnt: number;
+    unreplayed_tombstones_cnt: number;
+  }>(
+    db,
+    `SELECT
+       (SELECT COUNT(*)::int FROM reconciliation_discrepancies WHERE status IN ('open', 'acknowledged', 'compensating', 'pending_reverification')) AS open_recon_discrepancies,
+       (SELECT CASE WHEN MAX(created_at) IS NULL THEN NULL ELSE EXTRACT(EPOCH FROM (now() - MAX(created_at))) / 3600.0 END::int FROM config_consistency_audit_runs) AS latest_config_audit_age_hours,
+       (SELECT COUNT(*)::int FROM privacy_retention_policies) AS retention_policies_cnt,
+       (SELECT COUNT(*)::int FROM recovery_revocation_tombstones) AS tombstones_cnt,
+       (SELECT COUNT(*)::int FROM recovery_revocation_tombstones WHERE last_replayed_at IS NULL) AS unreplayed_tombstones_cnt`,
+  );
+
+  const checkStatus: "passed" | "degraded" | "failed" =
+    ov.overall_status === "unavailable" || ov.critical_alerts_count > 0
+      ? "failed"
+      : ov.overall_status === "degraded" || ov.overall_status === "unknown" || (cadence !== "daily" && extraRow.open_recon_discrepancies > 0)
+        ? "degraded"
+        : "passed";
+
+  const runId = uuid();
+  const runCode = `CHK-${cadence.toUpperCase()}-${Date.now()}-${runId.slice(0, 6).toUpperCase()}`;
+  const runRow = await one(
+    db,
+    `INSERT INTO ops_periodic_check_runs (
+       id, run_code, cadence, status, open_critical_alerts, stale_domains_count, checks_json, executed_by, started_at, finished_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, now())
+     RETURNING *`,
+    [
+      runId,
+      runCode,
+      cadence,
+      checkStatus,
+      ov.critical_alerts_count,
+      ov.stale_domains_count,
+      JSON.stringify({
+        cadence,
+        overall_status: ov.overall_status,
+        open_alerts_count: ov.open_alerts_count,
+        critical_alerts_count: ov.critical_alerts_count,
+        is_demo: isDemo(),
+        reconciliation_and_governance: extraRow,
+      }),
+      actor.id,
+      startedAt,
+    ],
+  );
+  await audit(db, actor, "run_periodic_ops_check", "ops_periodic_check_runs", runId, {
+    cadence,
+    status: checkStatus,
+    open_critical_alerts: ov.critical_alerts_count,
+  });
+  return { periodic_check: runRow, overview_status: ov.overall_status };
+}

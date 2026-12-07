@@ -586,6 +586,11 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.BACKUP_TARGET_SAME_AS_PRIMARY", "Independent backup storage target cannot share the same instance or bucket as primary media storage.", "独立备份副本存储目标不得与主媒体对象存储共用同一实例或存储桶。"),
   entry("error.BACKUP_PITR_UNSUPPORTED_FOR_LOGICAL", "PITR verified flag cannot be enabled while backup mode is logical_pg_dump.", "当备份模式为逻辑转储（logical_pg_dump）时，禁止虚标开启物理 WAL/PITR 验证状态。"),
   entry("error.TOMBSTONE_RESURRECTION_DETECTED", "Restore verification blocked: revoked sessions, devices, payment links, shares, media, or closed accounts resurrected after replay.", "恢复核验失败：检测到已撤销的会话、设备、付款链接、报告分享、受控删除媒体或已关户账号发生防复活违规。"),
+  entry("error.MONITORING_ALERT_NOT_FOUND", "Monitoring alert could not be found.", "未找到指定的系统监控告警记录。"),
+  entry("error.MONITORING_ALERT_FAULT_STILL_ACTIVE", "Alert cannot be resolved while the live domain probe still detects an active, degraded, or unknown fault.", "监控探针仍检测到该域处于异常、降级或未知状态，禁止人工虚假关闭告警。"),
+  entry("error.MONITORING_CHANNEL_UNSAFE_URL", "External alert channel requires a public HTTPS URL and blocks localhost or private network addresses.", "外部告警通道必须配置公网 HTTPS 地址，严禁指向本地回环或内网地址（SSRF 防护）。"),
+  entry("error.MONITORING_PROBE_DOMAIN_INVALID", "Requested monitoring domain key is invalid.", "请求的监控域标识不合法。"),
+  entry("error.MONITORING_CHECK_CADENCE_INVALID", "Periodic ops check cadence must be daily, weekly, or monthly.", "运维定期巡检周期必须为日检（daily）、周检（weekly）或月检（monthly）。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

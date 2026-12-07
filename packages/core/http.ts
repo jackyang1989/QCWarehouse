@@ -254,6 +254,17 @@ import { attachPurchaseMaterial, attachPurchaseMaterialSchema, confirmPurchaseMa
 import { appendOrderOperationNote, appendTaskOperationNote } from "./order-operation-notes";
 import { operationNoteLimit } from "./order-note-limits";
 import {
+  acknowledgeMonitoringAlert,
+  dispatchQueuedMonitoringAlerts,
+  getMonitoringOverview,
+  getPublicLiveness,
+  getPublicReadiness,
+  resolveMonitoringAlert,
+  runMonitoringProbeSweep,
+  runPeriodicOpsCheck,
+  updateMonitoringAlertChannel,
+} from "./monitoring-center";
+import {
   createLogicalBackupRun,
   decideProductionRestoreApproval,
   executeIsolatedRestoreVerification,
@@ -5683,7 +5694,54 @@ async function handlePostWave70Routes(req:Request,path:string,url:URL,actor:Acto
   return (await handleWave70PrivacyRoutes(req,path,url,actor))
     ?? (await handleWave71ReconciliationRoutes(req,path,url,actor))
     ?? (await handleWave74BackupRoutes(req,path,url,actor))
+    ?? (await handleWave75MonitoringRoutes(req,path,url,actor))
     ?? handleWave72ConfigRoutes(req,path,url,actor);
+}
+
+async function handleWave75MonitoringRoutes(req:Request,path:string,_url:URL,actor:Actor|null):Promise<Response|null> {
+  const method=req.method;
+  if(method==="GET" && path==="/health/live") {
+    return json(getPublicLiveness());
+  }
+  if(method==="GET" && path==="/health/ready") {
+    const ready=await getPublicReadiness(pool);
+    return json(ready.body,ready.httpStatus);
+  }
+  if(method==="GET" && path==="/staff/admin/monitoring/overview") {
+    return json(await transaction(db=>getMonitoringOverview(db,actorRequired(actor))));
+  }
+  if(method==="POST" && path==="/staff/admin/monitoring/probe") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>runMonitoringProbeSweep(db,a,b,hash(getCookie(req,"session"))),201);
+  }
+  if(method==="POST" && path==="/staff/admin/monitoring/checks") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>runPeriodicOpsCheck(db,a,b,hash(getCookie(req,"session"))),201);
+  }
+  if(method==="POST" && path==="/staff/admin/monitoring/alerts/dispatch") {
+    return extraWrite(req,path,actor,z.object({}).optional(),
+      (db,a)=>dispatchQueuedMonitoringAlerts(db,a,hash(getCookie(req,"session"))));
+  }
+  const ackRoute=path.match(/^\/staff\/admin\/monitoring\/alerts\/([a-f0-9-]{36})\/ack$/i);
+  if(ackRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),
+      (db,a,b)=>acknowledgeMonitoringAlert(db,a,idSchema.parse(ackRoute[1]),b,hash(getCookie(req,"session"))));
+  }
+  const resolveRoute=path.match(/^\/staff\/admin\/monitoring\/alerts\/([a-f0-9-]{36})\/resolve$/i);
+  if(resolveRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),
+      (db,a,b)=>resolveMonitoringAlert(db,a,idSchema.parse(resolveRoute[1]),b,hash(getCookie(req,"session"))));
+  }
+  const chRoute=path.match(/^\/staff\/admin\/monitoring\/channels\/([a-z0-9._-]+)$/i);
+  if(chRoute && (method==="PUT" || method==="POST")) {
+    return extraWrite(req,path,actor,z.unknown(),
+      (db,a,b)=>updateMonitoringAlertChannel(db,a,decodeURIComponent(chRoute[1]),b,hash(getCookie(req,"session"))));
+  }
+  const safeRetryRoute=path.match(/^\/staff\/admin\/monitoring\/jobs\/([0-9]+)\/safe-retry$/);
+  if(safeRetryRoute && method==="POST") {
+    const id=z.string().regex(/^[1-9][0-9]{0,18}$/).refine(v=>BigInt(v)<=9223372036854775807n).parse(safeRetryRoute[1]);
+    return extraWrite(req,path,actor,z.object({attempts:z.number().int().positive(),reason:z.string().trim().min(4).max(1000)}).strict(),
+      (db,a,b)=>retryFailedJob(db,a,id,b.attempts,b.reason,hash(getCookie(req,"session"))));
+  }
+  return null;
 }
 
 async function handleWave74BackupRoutes(req:Request,path:string,_url:URL,actor:Actor|null):Promise<Response|null> {

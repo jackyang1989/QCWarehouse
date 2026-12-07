@@ -1,0 +1,531 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
+
+const target = process.env.TEST_DATABASE_URL;
+assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
+const targetUrl = URL.parse(target);
+assert(targetUrl && ["postgres:", "postgresql:"].includes(targetUrl.protocol), "Expected a PostgreSQL test URL.");
+const databaseName = decodeURIComponent(targetUrl.pathname.slice(1));
+assert(/^qcw_test(?:-[a-z0-9-]+)?$/.test(databaseName), "Use a dedicated qcw_test database.");
+const appDatabase = process.env.DATABASE_URL ? URL.parse(process.env.DATABASE_URL) : null;
+assert.notEqual(
+  databaseName,
+  appDatabase && decodeURIComponent(appDatabase.pathname.slice(1)),
+  "The test database must be separate from the application database.",
+);
+
+process.env.DATABASE_URL = target;
+
+const { pool, transaction } = await import("../packages/db");
+const { appOrigin } = await import("../packages/core/auth");
+const { handle } = await import("../packages/core/http");
+const { localizeErrorCode } = await import("../packages/core/i18n/messages");
+const { resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
+const { ADMIN_DIRECT_ROUTE_ROLES } = await import("../packages/core/authz-contract");
+const { GET: nextHealthRoute } = await import("../app/api/health/[probe]/route");
+const { dispatchQueuedMonitoringAlerts, getPublicReadiness } = await import("../packages/core/monitoring-center");
+
+function sha256(v: string) {
+  return createHash("sha256").update(v).digest("hex");
+}
+
+const origin = appOrigin();
+
+class Client {
+  jar = new Map<string, string>();
+
+  async fetch(reqPath: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
+    const csrf = this.jar.get("qcw_csrf");
+    const req = new Request(`${origin}/api/v1${reqPath}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        ...(this.jar.size ? { cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ") } : {}),
+        ...(method !== "GET" && csrf ? { "x-csrf-token": csrf } : {}),
+        ...(method !== "GET" ? { "idempotency-key": key } : {}),
+        origin,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const res = await handle(req, reqPath.split("?")[0]);
+    for (const h of res.headers.getSetCookie?.() ?? []) {
+      const [kv] = h.split(";");
+      const i = kv.indexOf("=");
+      const k = kv.slice(0, i);
+      const v = kv.slice(i + 1);
+      if (v) this.jar.set(k, v);
+      else this.jar.delete(k);
+    }
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    assert.equal(res.status, expected, `${method} ${reqPath}: expected ${expected}, got ${res.status} (${text.slice(0, 600)})`);
+    return { status: res.status, headers: res.headers, body: data };
+  }
+
+  async loginEmail(email: string, withMfa = true) {
+    const start = await this.fetch("/auth/otp/request", { email }, "POST", 202);
+    await this.fetch("/auth/otp/verify", { challenge_id: start.body.challenge_id, code: start.body.demo_code });
+    const cookie = this.jar.get("session");
+    if (cookie) {
+      await pool.query(`UPDATE sessions SET mfa_at = ${withMfa ? "now()" : "NULL"} WHERE token_hash = $1`, [sha256(cookie)]);
+    }
+  }
+}
+
+async function createEmailLogin(userId: string, email: string) {
+  const emailId = randomUUID();
+  await pool.query(
+    `INSERT INTO user_emails (id, user_id, original_email, normalized_email, is_primary, login_enabled, verified_at)
+     VALUES ($1, $2, $3::text, $4::citext, true, true, now())`,
+    [emailId, userId, email, email],
+  );
+  await pool.query(
+    `INSERT INTO auth_identities (id, user_id, email_id, provider, issuer, subject, status, linked_at)
+     VALUES ($1, $2, $3, 'email_otp', 'qcwarehouse', $4, 'active', now())`,
+    [randomUUID(), userId, emailId, emailId],
+  );
+}
+
+async function createStaff(roles: string[], prefix: string, withMfa = true) {
+  const userId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'zh-CN', 'active')`, [userId, `${prefix} Staff`]);
+  await createEmailLogin(userId, email);
+  for (const r of roles) {
+    await pool.query(`INSERT INTO staff_roles (user_id, role) VALUES ($1, $2)`, [userId, r]);
+  }
+  const client = new Client();
+  await client.loginEmail(email, withMfa);
+  return { client, userId, email };
+}
+
+async function createCustomer(prefix: string) {
+  const userId = randomUUID();
+  const orgId = randomUUID();
+  const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
+  const rCode = `RCW75${userId.slice(0, 6).toUpperCase()}`;
+  await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'en-US', 'active')`, [userId, `Cust ${prefix}`]);
+  await pool.query(`INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')`, [orgId, `Org ${prefix}`]);
+  await pool.query(`INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')`, [userId, orgId]);
+  await pool.query(
+    `INSERT INTO customer_receiving_profiles (org_id, user_id, receiving_code) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO NOTHING`,
+    [orgId, userId, rCode],
+  );
+  await createEmailLogin(userId, email);
+  const client = new Client();
+  await client.loginEmail(email, false);
+  return { client, userId, orgId, email };
+}
+
+let superAdmin: Awaited<ReturnType<typeof createStaff>>;
+let noMfaSuperAdmin: Awaited<ReturnType<typeof createStaff>>;
+let financeStaff: Awaited<ReturnType<typeof createStaff>>;
+let whAdmin: Awaited<ReturnType<typeof createStaff>>;
+
+before(async () => {
+  await resetTestPublicSchema(pool);
+  for (const args of [
+    ["--env-file-if-exists=.env", "scripts/migrate.mjs"],
+    ["--env-file-if-exists=.env", "--import", "tsx", "scripts/demo.ts"],
+  ]) {
+    execFileSync(process.execPath, args, { env: process.env, stdio: "pipe" });
+  }
+  superAdmin = await createStaff(["super_admin"], "sa1-237", true);
+  noMfaSuperAdmin = await createStaff(["super_admin"], "sanomfa-237", false);
+  financeStaff = await createStaff(["finance"], "fin-237", true);
+  whAdmin = await createStaff(["warehouse_admin"], "wha-237", true);
+
+  // Seed active primary storage & verified backup so critical storage/backup domains can be healthy when worker runs
+  await pool.query(`UPDATE storage_instances SET lifecycle_state = 'read_only_legacy' WHERE storage_role = 'primary'`);
+  await pool.query(
+    `INSERT INTO storage_instances (id, instance_key, display_name, provider_type, storage_role, visibility_scope, environment, lifecycle_state, bucket, region, endpoint_url, created_by)
+     VALUES ($1, 'pri-w75', 'Primary Storage W75', 'cloudflare_r2', 'primary', 'private_evidence', 'sandbox', 'active', 'qcw-media-primary-75', 'auto', 'https://r2-primary.example.invalid', $2)`,
+    [randomUUID(), superAdmin.userId],
+  );
+});
+
+after(async () => {
+  await pool.end();
+});
+
+test("T75-1 (§69.1 / OPS-03): Public /api/health/{live,ready} zero-leakage & initial honest unknown state", async () => {
+  const liveRes = await nextHealthRoute(new Request(`${origin}/api/health/live`), { params: Promise.resolve({ probe: "live" }) });
+  assert.equal(liveRes.status, 200);
+  const liveBody = await liveRes.json();
+  assert.equal(liveBody.status, "ok");
+  assert.equal(liveBody.probe, "liveness");
+  assert(!JSON.stringify(liveBody).includes("postgres://"));
+
+  const readyRes = await nextHealthRoute(new Request(`${origin}/api/health/ready`), { params: Promise.resolve({ probe: "ready" }) });
+  assert.equal(readyRes.status, 200);
+  const readyBody = await readyRes.json();
+  assert.equal(readyBody.status, "operational");
+  assert.equal(readyBody.probe, "readiness");
+  assert(!JSON.stringify(readyBody).includes("qc_migrations"));
+
+  const missingRes = await nextHealthRoute(new Request(`${origin}/api/health/other`), { params: Promise.resolve({ probe: "other" }) });
+  assert.equal(missingRes.status, 404);
+
+  const apiLive = await superAdmin.client.fetch("/health/live");
+  assert.equal(apiLive.body.status, "ok");
+  const apiReady = await superAdmin.client.fetch("/health/ready");
+  assert.equal(apiReady.body.status, "operational");
+
+  // Partial-migration guard: DB with only 13 migrations MUST fail readiness (503 unavailable)
+  const partialReadiness = await getPublicReadiness({
+    query: async () => ({ rows: [{ cnt: 13 }] }) as never,
+  });
+  assert.equal(partialReadiness.httpStatus, 503);
+  assert.equal(partialReadiness.body.status, "unavailable");
+
+  // Initial admin overview MUST return honest 'unknown' (NEVER fake 'operational')
+  const initOv = await superAdmin.client.fetch("/staff/admin/monitoring/overview");
+  assert.equal(initOv.body.overall_status, "unknown");
+  assert.equal(initOv.body.stale_domains_count, 13);
+  assert.equal(initOv.body.domains.length, 13);
+});
+
+test("T75-2 (OPS-03 / §69): Worker down fault detection, alert dedup, optional isolation & stale TTL expiry", async () => {
+  // Verify invalid domain probe rejected -> 422 MONITORING_PROBE_DOMAIN_INVALID
+  const badDom = await superAdmin.client.fetch("/staff/admin/monitoring/probe", { domains: ["nonexistent_domain"] }, "POST", 422);
+  assert.equal(badDom.body.error.code, "MONITORING_PROBE_DOMAIN_INVALID");
+
+  // Insert an already-stale snapshot for 'database' BEFORE probing other domains -> overview must mark 'stale_unknown' (non-green!)
+  const staleSnapId = randomUUID();
+  await pool.query(
+    `INSERT INTO monitoring_probe_snapshots (id, domain_key, probe_kind, status, latency_ms, freshness_ttl_seconds, observed_at, summary_en, summary_zh)
+     VALUES ($1, 'database', 'active_safe_probe', 'operational', 5, 10, now() - interval '30 seconds', 'Stale snapshot', '过期指标')`,
+    [staleSnapId],
+  );
+
+  // Probe the remaining 12 domains while NO worker heartbeats exist -> worker_pools unavailable & critical alert opened!
+  const p1 = await superAdmin.client.fetch(
+    "/staff/admin/monitoring/probe",
+    {
+      domains: [
+        "object_storage",
+        "payments",
+        "email",
+        "whatsapp",
+        "ai_translation",
+        "ocr",
+        "logistics_tracking",
+        "capture_devices",
+        "worker_pools",
+        "pdf_rendering",
+        "temp_disk_runtime",
+        "backup_recovery",
+      ],
+      freshness_ttl_seconds: 300,
+    },
+    "POST",
+    201,
+  );
+  assert.equal(p1.body.probed_count, 12);
+
+  const ov1 = await superAdmin.client.fetch("/staff/admin/monitoring/overview");
+  assert.equal(ov1.body.overall_status, "unavailable");
+  const wpDom = ov1.body.domains.find((d: { domain_key: string }) => d.domain_key === "worker_pools");
+  assert.equal(wpDom.effective_status, "unavailable");
+  assert.equal(wpDom.error_code, "WORKER_HEARTBEAT_STALE");
+  const waDom = ov1.body.domains.find((d: { domain_key: string }) => d.domain_key === "whatsapp");
+  assert.equal(waDom.effective_status, "disabled");
+  const emailDom = ov1.body.domains.find((d: { domain_key: string }) => d.domain_key === "email");
+  assert.equal(emailDom.effective_status, "operational", "Seeded enabled email provider should report operational");
+  const ocrDom = ov1.body.domains.find((d: { domain_key: string }) => d.domain_key === "ocr");
+  assert.equal(ocrDom.effective_status, "operational", "Seeded enabled OCR provider should report operational");
+
+  // Disable email & ocr providers -> email MUST become 'unknown' (critical) & ocr 'disabled' (optional)
+  const prevEmailProviders = (
+    await pool.query<{ id: string }>(
+      `UPDATE integration_providers SET enabled = false WHERE domain IN ('email', 'ocr') AND enabled = true RETURNING id`,
+    )
+  ).rows;
+  await superAdmin.client.fetch("/staff/admin/monitoring/probe", { domains: ["email", "ocr"] }, "POST", 201);
+  const ovNoEmailOcr = await superAdmin.client.fetch("/staff/admin/monitoring/overview");
+  assert.equal(
+    ovNoEmailOcr.body.domains.find((d: { domain_key: string }) => d.domain_key === "email")?.effective_status,
+    "unknown",
+  );
+  assert.equal(
+    ovNoEmailOcr.body.domains.find((d: { domain_key: string }) => d.domain_key === "ocr")?.effective_status,
+    "disabled",
+  );
+  if (prevEmailProviders.length > 0) {
+    await pool.query(
+      `UPDATE integration_providers SET enabled = true WHERE id = ANY($1::uuid[])`,
+      [prevEmailProviders.map((r) => r.id)],
+    );
+  }
+  await superAdmin.client.fetch("/staff/admin/monitoring/probe", { domains: ["email", "ocr"] }, "POST", 201);
+  const dbStale = ov1.body.domains.find((d: { domain_key: string }) => d.domain_key === "database");
+  assert.equal(dbStale.is_stale, true);
+  assert.equal(dbStale.effective_status, "stale_unknown");
+
+  // Run repeat probe while worker still stopped -> occurrence_count increments on same dedup alert (no duplicate open rows!)
+  await superAdmin.client.fetch("/staff/admin/monitoring/probe", { domains: ["worker_pools"], freshness_ttl_seconds: 300 }, "POST", 201);
+  const ov2 = await superAdmin.client.fetch("/staff/admin/monitoring/overview");
+  const wpAlerts = ov2.body.alerts.filter(
+    (a: { domain_key: string; status: string }) => a.domain_key === "worker_pools" && a.status !== "resolved",
+  );
+  assert.equal(wpAlerts.length, 1);
+  assert.equal(wpAlerts[0].occurrence_count, 2);
+});
+
+test("T75-3 (OPS-03 / §69.2): Ack does not clear fault, resolve blocks while fault active, auto-resolves on recovery & 55000", async () => {
+  // First refresh database probe so only worker_pools fault remains
+  await superAdmin.client.fetch("/staff/admin/monitoring/probe", { domains: ["database"], freshness_ttl_seconds: 300 }, "POST", 201);
+
+  const ov = await superAdmin.client.fetch("/staff/admin/monitoring/overview");
+  const alertRow = ov.body.alerts.find(
+    (a: { domain_key: string; status: string }) => a.domain_key === "worker_pools" && a.status === "open",
+  );
+  assert(alertRow);
+
+  // Ack alert -> status becomes 'acknowledged', still active
+  const acked = await superAdmin.client.fetch(
+    `/staff/admin/monitoring/alerts/${alertRow.id}/ack`,
+    { note: "Investigating worker container restart" },
+    "POST",
+    200,
+  );
+  assert.equal(acked.body.alert.status, "acknowledged");
+
+  // Attempt resolve while NO fresh worker heartbeat exists -> MUST fail 409 MONITORING_ALERT_FAULT_STILL_ACTIVE!
+  const fakeResolve = await superAdmin.client.fetch(
+    `/staff/admin/monitoring/alerts/${alertRow.id}/resolve`,
+    { note: "Attempting premature resolve" },
+    "POST",
+    409,
+  );
+  assert.equal(fakeResolve.body.error.code, "MONITORING_ALERT_FAULT_STILL_ACTIVE");
+
+  // Start healthy worker heartbeat -> probe recovery auto-resolves alert and restores worker_pools to operational!
+  await pool.query(
+    `INSERT INTO worker_heartbeats (worker_id, pool, status, pid, active_jobs, max_concurrency, rss_mb, heap_used_mb, event_loop_lag_ms, last_heartbeat_at)
+     VALUES ('worker-w75-pay-1', 'payment_settlement', 'running', 9001, 0, 4, 128, 64, 2, now())
+     ON CONFLICT (worker_id) DO UPDATE SET last_heartbeat_at = now(), status = 'running'`,
+  );
+  await superAdmin.client.fetch("/staff/admin/monitoring/probe", { domains: ["worker_pools"], freshness_ttl_seconds: 300 }, "POST", 201);
+
+  const ovAfter = await superAdmin.client.fetch("/staff/admin/monitoring/overview");
+  const wpAfter = ovAfter.body.domains.find((d: { domain_key: string }) => d.domain_key === "worker_pools");
+  assert.equal(wpAfter.effective_status, "operational");
+  const resolvedAlert = ovAfter.body.alerts.find((a: { id: string }) => a.id === alertRow.id);
+  assert.equal(resolvedAlert.status, "resolved");
+  assert.equal(resolvedAlert.resolution_source, "probe_recovery");
+
+  // 55000 blocks DELETE on monitoring_probe_snapshots and monitoring_alerts, and UPDATE on resolved monitoring_alerts
+  await assert.rejects(
+    () => pool.query(`DELETE FROM monitoring_alerts WHERE id = $1`, [alertRow.id]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`UPDATE monitoring_alerts SET status = 'open' WHERE id = $1`, [alertRow.id]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`UPDATE monitoring_alerts SET summary = 'tampered' WHERE id = $1`, [alertRow.id]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`DELETE FROM monitoring_probe_snapshots WHERE domain_key = 'worker_pools'`),
+    (e: { code?: string }) => e.code === "55000",
+  );
+});
+
+test("T75-4 (§69.2 / §70): External alert channel SSRF guard, Daily/Weekly/Monthly checks & safe retry proxy", async () => {
+  // Private/loopback/HTTP/IPv6-mapped IPv4/unspecified/CGNAT webhook URLs rejected -> 422 MONITORING_CHANNEL_UNSAFE_URL
+  for (const unsafeUrl of [
+    "http://hooks.example.com/alert",
+    "https://127.0.0.1/hook",
+    "https://169.254.169.254/latest/meta-data",
+    "https://10.0.0.5/internal-hook",
+    "https://[::ffff:127.0.0.1]/hook",
+    "https://[::ffff:169.254.169.254]/latest/meta-data",
+    "https://[::ffff:10.0.0.1]/hook",
+    "https://[::]/hook",
+    "https://100.64.0.1/hook",
+  ]) {
+    const r = await superAdmin.client.fetch(
+      "/staff/admin/monitoring/channels/primary_ops_webhook",
+      { enabled: true, endpoint_url: unsafeUrl, min_severity: "warning" },
+      "PUT",
+      422,
+    );
+    assert.equal(r.body.error.code, "MONITORING_CHANNEL_UNSAFE_URL", `Should block unsafe URL: ${unsafeUrl}`);
+  }
+
+  // Public fc-prefixed domain MUST NOT be falsely blocked by ULA fc00::/7 check
+  const fcOk = await superAdmin.client.fetch(
+    "/staff/admin/monitoring/channels/primary_ops_webhook",
+    { enabled: true, endpoint_url: "https://fc-alerts.example.com/webhooks/ops", min_severity: "warning" },
+    "PUT",
+    200,
+  );
+  assert.equal(fcOk.body.channel.endpoint_masked, "https://fc-alerts.example.com/webhooks/ops");
+
+  // Valid HTTPS webhook URL seals full URL in endpoint_ciphertext & strips query secrets from endpoint_masked
+  const chOk = await superAdmin.client.fetch(
+    "/staff/admin/monitoring/channels/primary_ops_webhook",
+    { enabled: true, endpoint_url: "https://alerts.qcw-ops.example.com/webhooks/ops?token=supersecret123", min_severity: "critical" },
+    "PUT",
+    200,
+  );
+  assert.equal(chOk.body.channel.enabled, true);
+  assert.equal(chOk.body.channel.endpoint_masked, "https://alerts.qcw-ops.example.com/webhooks/ops");
+  assert.equal(chOk.body.channel.has_endpoint_secret, true);
+  assert.equal(chOk.body.channel.last_delivery_status, "untested");
+  assert(!JSON.stringify(chOk.body).includes("supersecret123"));
+  assert(!JSON.stringify(chOk.body).includes("endpoint_ciphertext"));
+
+  // Updating enabled/min_severity WITHOUT re-entering endpoint_url preserves encrypted secret intact
+  const chKeep = await superAdmin.client.fetch(
+    "/staff/admin/monitoring/channels/primary_ops_webhook",
+    { enabled: true, min_severity: "critical" },
+    "PUT",
+    200,
+  );
+  assert.equal(chKeep.body.channel.endpoint_masked, "https://alerts.qcw-ops.example.com/webhooks/ops");
+  assert.equal(chKeep.body.channel.has_endpoint_secret, true);
+
+  // Stop worker heartbeat -> probe triggers critical alert queued (NEVER fake 'delivered'), while warning alert stays 'not_configured' for critical-only channel
+  await pool.query(`DELETE FROM worker_heartbeats`);
+  await superAdmin.client.fetch("/staff/admin/monitoring/probe", { domains: ["worker_pools", "object_storage"] }, "POST", 201);
+  const ovQueued = await superAdmin.client.fetch("/staff/admin/monitoring/overview");
+  const critAlert = ovQueued.body.alerts.find(
+    (a: { domain_key: string; status: string }) => a.domain_key === "worker_pools" && a.status !== "resolved",
+  );
+  assert.equal(critAlert?.external_channel_status, "queued", "Must stay 'queued' until real HTTP delivery completes");
+
+  const sessionToken = superAdmin.client.jar.get("session")!;
+  const actorObj = { id: superAdmin.userId, roles: ["super_admin"], email: superAdmin.email, kind: "staff" as const, locale: "zh-CN" as const };
+  // Dispatch failure (HTTP 502) -> marks both alert and channel 'failed'
+  const failDisp = await transaction((db) =>
+    dispatchQueuedMonitoringAlerts(db, actorObj, sha256(sessionToken), {
+      skipDnsForTest: true,
+      fetchImpl: async () => new Response("Bad Gateway", { status: 502 }),
+    }),
+  );
+  assert.equal(failDisp.failed_count, 1);
+  const ovFailDisp = await superAdmin.client.fetch("/staff/admin/monitoring/overview");
+  assert.equal(ovFailDisp.body.channels[0].last_delivery_status, "failed");
+  assert.equal(ovFailDisp.body.channels[0].last_error_code, "HTTP_502");
+
+  // Re-probe to queue again & dispatch HTTP 200 -> verifies full sealed URL (with ?token=supersecret123) and marks 'delivered'
+  await superAdmin.client.fetch("/staff/admin/monitoring/probe", { domains: ["worker_pools"] }, "POST", 201);
+  let calledUrl = "";
+  const okDisp = await transaction((db) =>
+    dispatchQueuedMonitoringAlerts(db, actorObj, sha256(sessionToken), {
+      skipDnsForTest: true,
+      fetchImpl: async (url) => {
+        calledUrl = String(url);
+        return new Response("ok", { status: 200 });
+      },
+    }),
+  );
+  assert.equal(okDisp.delivered_count, 1);
+  assert.equal(calledUrl, "https://alerts.qcw-ops.example.com/webhooks/ops?token=supersecret123");
+  const ovOkDisp = await superAdmin.client.fetch("/staff/admin/monitoring/overview");
+  assert.equal(ovOkDisp.body.channels[0].last_delivery_status, "delivered");
+
+  // Disable webhook channel again & restore healthy worker heartbeat before periodic checks test
+  await superAdmin.client.fetch(
+    "/staff/admin/monitoring/channels/primary_ops_webhook",
+    { enabled: false },
+    "PUT",
+    200,
+  );
+  await pool.query(
+    `INSERT INTO worker_heartbeats (worker_id, pool, status, pid, active_jobs, max_concurrency, rss_mb, heap_used_mb, event_loop_lag_ms, last_heartbeat_at)
+     VALUES ('worker-w75-pay-1', 'payment_settlement', 'running', 9001, 0, 4, 128, 64, 2, now())
+     ON CONFLICT (worker_id) DO UPDATE SET last_heartbeat_at = now(), status = 'running'`,
+  );
+
+  // Periodic check rejects invalid cadence -> 422 MONITORING_CHECK_CADENCE_INVALID
+  const badCad = await superAdmin.client.fetch("/staff/admin/monitoring/checks", { cadence: "hourly" }, "POST", 422);
+  assert.equal(badCad.body.error.code, "MONITORING_CHECK_CADENCE_INVALID");
+
+  // Run Daily / Weekly / Monthly checks -> persisted & immutable via 55000
+  const checkIds: string[] = [];
+  for (const cadence of ["daily", "weekly", "monthly"] as const) {
+    const chk = await superAdmin.client.fetch("/staff/admin/monitoring/checks", { cadence }, "POST", 201);
+    assert.equal(chk.body.periodic_check.cadence, cadence);
+    checkIds.push(chk.body.periodic_check.id);
+  }
+  await assert.rejects(
+    () => pool.query(`DELETE FROM ops_periodic_check_runs WHERE id = $1`, [checkIds[0]]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+  await assert.rejects(
+    () => pool.query(`UPDATE ops_periodic_check_runs SET status = 'passed' WHERE id = $1`, [checkIds[0]]),
+    (e: { code?: string }) => e.code === "55000",
+  );
+
+  // Safe-retry proxy reuses retryFailedJob: blocks unknown_outcome with 409, safely retries normal dead/failed job
+  const unkJob = await pool.query<{ id: string }>(
+    `INSERT INTO outbox_events (type, pool, payload, outcome_state, attempts, last_error)
+     VALUES ('refund.approved', 'payment_settlement', '{}'::jsonb, 'unknown_outcome', 8, 'STRIPE_TIMEOUT')
+     RETURNING id::text AS id`,
+  );
+  const blockUnk = await superAdmin.client.fetch(
+    `/staff/admin/monitoring/jobs/${unkJob.rows[0].id}/safe-retry`,
+    { attempts: 8, reason: "Try blind retry on unknown payment outcome" },
+    "POST",
+    409,
+  );
+  assert.equal(blockUnk.body.error.code, "UNKNOWN_OUTCOME_REQUIRES_RECONCILE");
+
+  const safeJob = await pool.query<{ id: string }>(
+    `INSERT INTO outbox_events (type, pool, payload, outcome_state, attempts, last_error)
+     VALUES ('report.render', 'report_render', '{}'::jsonb, 'normal', 3, 'PDF_TIMEOUT')
+     RETURNING id::text AS id`,
+  );
+  const retryOk = await superAdmin.client.fetch(
+    `/staff/admin/monitoring/jobs/${safeJob.rows[0].id}/safe-retry`,
+    { attempts: 3, reason: "Transient Chromium timeout resolved; verified safe replay" },
+    "POST",
+    200,
+  );
+  assert.equal(retryOk.body.state, "pending");
+});
+
+test("T75-5 (PAGE-M29 / RBAC / Wave 73 parity / Bilingual errors): Strict RBAC, routes, staffTabs & 5 bilingual errors", async () => {
+  const cust = await createCustomer("rbac-75");
+  await cust.client.fetch("/staff/admin/monitoring/overview", undefined, "GET", 403);
+  await financeStaff.client.fetch("/staff/admin/monitoring/overview", undefined, "GET", 403);
+  await whAdmin.client.fetch("/staff/admin/monitoring/overview", undefined, "GET", 403);
+  const noMfa = await noMfaSuperAdmin.client.fetch("/staff/admin/monitoring/probe", {}, "POST", 403);
+  assert.equal(noMfa.body.error.code, "STAFF_REAUTH_REQUIRED");
+
+  // PAGE-M29 route parity & preserved staffTabs
+  const r = resolvePortalRoute("/admin/monitoring");
+  assert.equal(r?.area, "admin");
+  assert.equal(r?.view, "admin-monitoring");
+  assert.deepEqual(ADMIN_DIRECT_ROUTE_ROLES["/admin/monitoring"], ["super_admin"]);
+  assert.deepEqual(staffTabs("admin", ["finance"]).map(([p]) => p), ["/admin", "/admin/finance"]);
+  assert.deepEqual(staffTabs("admin", ["support"]).map(([p]) => p), ["/admin", "/admin/orders", "/admin/tickets", "/admin/logistics"]);
+  assert.deepEqual(staffTabs("admin", ["template_admin"]).map(([p]) => p), ["/admin", "/admin/settings", "/admin/translations"]);
+
+  // Preserve Wave 73 T73-5 invariant: scheduled_job_checkpoints stays 10 rows
+  const sj = await pool.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM scheduled_job_checkpoints`);
+  assert.equal(sj.rows[0].cnt, 10);
+
+  // 5 new bilingual error codes complete
+  for (const errCode of [
+    "MONITORING_ALERT_NOT_FOUND",
+    "MONITORING_ALERT_FAULT_STILL_ACTIVE",
+    "MONITORING_CHANNEL_UNSAFE_URL",
+    "MONITORING_PROBE_DOMAIN_INVALID",
+    "MONITORING_CHECK_CADENCE_INVALID",
+  ]) {
+    const en = localizeErrorCode(errCode, "en-US");
+    const zh = localizeErrorCode(errCode, "zh-CN");
+    assert(en && en !== errCode && en !== localizeErrorCode("SERVER_ERROR", "en-US"), `Missing en-US for ${errCode}`);
+    assert(zh && zh !== errCode && zh !== localizeErrorCode("SERVER_ERROR", "zh-CN"), `Missing zh-CN for ${errCode}`);
+    assert.notEqual(en, zh);
+  }
+});
