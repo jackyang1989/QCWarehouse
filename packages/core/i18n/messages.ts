@@ -596,6 +596,9 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.MOBILE_WAREHOUSE_SCOPE_DENIED", "Your account is not authorized to operate inside the requested warehouse on mobile.", "当前员工账号无权在目标仓库执行手机端现场作业。"),
   entry("error.MOBILE_OFFLINE_DRAFT_CONFLICT", "Offline draft conflicts with newer server state; inspect and resolve on PC workbench.", "离线草稿与服务端最新业务版本存在冲突，请点击交接链接回电脑端核对处理。"),
   entry("error.MOBILE_SESSION_REVOKED", "Mobile terminal session has been revoked or staff credentials were disabled.", "手机终端会话或员工岗位授权已被撤销/停用，请退出后重新验证。"),
+  entry("error.LABOR_VERIFICATION_PROVENANCE_MISMATCH", "Observation provenance conflicts with campaign evidence mode or lacks physical sample and approved device proof.", "工时观测来源与复验活动模式冲突，或缺少真实样品编号与已批准设备凭证。"),
+  entry("error.LABOR_VERIFICATION_EVENT_NOT_COMPLETED", "Only completed or corrected labor time events can be ingested into verification snapshots.", "仅已完成或已校准的真实工时事件可计入工时复验统计快照。"),
+  entry("error.LABOR_VERIFICATION_APPROVAL_RESERVED_197B", "Commercial pricing and SLA production approval is reserved for business owner sign-off in TASK-197B.", "正式商业定价与 SLA 生产批准须在 TASK-197B 由业务负责人审批，199B 仅输出复验事实。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

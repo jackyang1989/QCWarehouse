@@ -274,6 +274,12 @@ import {
   syncMobileOfflineDrafts,
 } from "./mobile-workbench";
 import {
+  computeLaborVerificationSnapshot,
+  createLaborVerificationCampaign,
+  getLaborVerificationOverview,
+  ingestLaborVerificationObservation,
+} from "./labor-cost-verification";
+import {
   acknowledgeMonitoringAlert,
   dispatchQueuedMonitoringAlerts,
   getMonitoringOverview,
@@ -5716,7 +5722,31 @@ async function handlePostWave70Routes(req:Request,path:string,url:URL,actor:Acto
     ?? (await handleWave74BackupRoutes(req,path,url,actor))
     ?? (await handleWave75MonitoringRoutes(req,path,url,actor))
     ?? (await handleWave76MobileWorkbenchRoutes(req,path,url,actor))
+    ?? (await handleWave78LaborVerificationRoutes(req,path,url,actor))
     ?? handleWave72ConfigRoutes(req,path,url,actor);
+}
+
+async function handleWave78LaborVerificationRoutes(req:Request,path:string,url:URL,actor:Actor|null):Promise<Response|null> {
+  const method=req.method;
+  if(method==="GET" && path==="/staff/admin/labor-verification/overview") {
+    const q={
+      warehouse_id:url.searchParams.get("warehouse_id")??undefined,
+      evidence_mode:url.searchParams.get("evidence_mode")??undefined,
+    };
+    return json(await transaction(db=>getLaborVerificationOverview(db,actorRequired(actor),q)));
+  }
+  if(method==="POST" && path==="/staff/admin/labor-verification/campaigns") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createLaborVerificationCampaign(db,a,b),201);
+  }
+  const obsRoute=path.match(/^\/staff\/admin\/labor-verification\/campaigns\/([a-f0-9-]{36})\/observations$/i);
+  if(obsRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>ingestLaborVerificationObservation(db,a,idSchema.parse(obsRoute[1]),b),201);
+  }
+  const compRoute=path.match(/^\/staff\/admin\/labor-verification\/campaigns\/([a-f0-9-]{36})\/compute$/i);
+  if(compRoute && method==="POST") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>computeLaborVerificationSnapshot(db,a,idSchema.parse(compRoute[1]),b),201);
+  }
+  return null;
 }
 
 async function handleWave76MobileWorkbenchRoutes(req:Request,path:string,url:URL,actor:Actor|null):Promise<Response|null> {

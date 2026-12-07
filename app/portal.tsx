@@ -34,6 +34,7 @@ import { AdminLabelTemplatesDesk } from "./admin-label-templates";
 import { AdminReconciliationDesk } from "./admin-reconciliation";
 import { AdminBackupsDesk } from "./admin-backups";
 import { AdminMonitoringDesk } from "./admin-monitoring";
+import { AdminDispatchVerificationDesk } from "./admin-dispatch";
 import { ROLE_ZH } from "./admin-labels";
 import { AdminDisposalDetail, AdminIncidentDetail, AdminInspectionsWorkbench, AdminInspectionTaskDetail } from "./admin-operations";
 import { AdminMediaCenterDesk, AdminMediaDetailDesk } from "./admin-media";
@@ -195,6 +196,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="admin-reconciliation") content=<AdminReconciliationDesk actor={a}/>;
   else if(route.view==="admin-backups") content=<AdminBackupsDesk/>;
   else if(route.view==="admin-monitoring") content=<AdminMonitoringDesk/>;
+  else if(route.view==="admin-dispatch") content=<AdminDispatchVerificationDesk actor={a}/>;
   else if(route.view==="staff-notifications") content=<StaffNotificationInbox actor={a} area={route.area as "warehouse"|"admin"}/>;
   else if(route.view==="warehouse-scan") content=<WarehouseScan actor={a}/>;
   else if(route.view==="warehouse-mobile") content=<WarehouseMobileDesk actor={a}/>;
