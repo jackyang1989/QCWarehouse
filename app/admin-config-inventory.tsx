@@ -44,11 +44,13 @@ const STATUS_TONE: Record<string, "green" | "yellow" | "red" | "gray"> = {
 
 export function GlobalConfigInventoryDesk({ onSaved }: { onSaved?: () => void }) {
   const inv = useLoad("/staff/admin/config/inventory");
+  const comm = useLoad("/staff/admin/commercial-approval/overview");
   const [groupFilter, setGroupFilter] = useState("all");
   const [selectedKey, setSelectedKey] = useState("quotes.validity");
   const [notice, setNotice] = useState("");
   const [verifyRes, setVerifyRes] = useState<Row | null>(null);
   const [exportSnapshot, setExportSnapshot] = useState<Row | null>(null);
+  const [selectedCommPkg, setSelectedCommPkg] = useState<Row | null>(null);
 
   const keyDetail = useLoad(selectedKey ? `/staff/admin/config/${encodeURIComponent(selectedKey)}` : null);
 
@@ -285,6 +287,148 @@ export function GlobalConfigInventoryDesk({ onSaved }: { onSaved?: () => void })
             ])}
             empty="当前无待审批敏感配置。"
           />
+        </Panel>
+      )}
+
+      {comm.error && <ErrorBlock error={comm.error} />}
+      {comm.data && (
+        <Panel
+          title="商业批准与正式配置准备（TASK-197B · BUSINESS_APPROVED 治理门禁）"
+          subtitle={`当前状态：${comm.data.effective_commercial_status} · 生产发布状态：${comm.data.production_release_state}（归口 ${comm.data.production_approval_owner}）`}
+        >
+          <div className="metric-strip">
+            <div className="metric">
+              <span>商业审批态势</span>
+              <strong>
+                <Tag
+                  tone={
+                    comm.data.effective_commercial_status === "BUSINESS_APPROVED_READY_FOR_OFFICIAL_CONFIG"
+                      ? "green"
+                      : comm.data.effective_commercial_status === "REAPPROVAL_REQUIRED_CONFIG_DRIFT"
+                        ? "red"
+                        : "yellow"
+                  }
+                >
+                  {comm.data.effective_commercial_status}
+                </Tag>
+              </strong>
+              <small>配置/能力指纹：{String(comm.data.live_fingerprint ?? "").slice(0, 12)}…</small>
+            </div>
+            <div className="metric">
+              <span>缺失前置项</span>
+              <strong>{(comm.data.missing_prerequisites ?? []).length} 项</strong>
+              <small>未齐备禁止签发 BUSINESS_APPROVED</small>
+            </div>
+            <div className="metric">
+              <span>生产启用闸门</span>
+              <strong><Tag tone="gray">{comm.data.production_release_state}</Tag></strong>
+              <small>197B 仅记录可正式配置，生产启用归 TASK-243</small>
+            </div>
+          </div>
+          {Array.isArray(comm.data.missing_prerequisites) && comm.data.missing_prerequisites.length > 0 && (
+            <Table
+              headers={["缺失域", "阻断码", "说明"]}
+              rows={comm.data.missing_prerequisites.map((m: Row) => [
+                <span key="d" className="code">{m.domain}</span>,
+                <Tag key="c" tone="yellow">{m.code}</Tag>,
+                String(m.detail ?? ""),
+              ])}
+              empty=""
+            />
+          )}
+          <Form
+            label="生成商业审批候选包（DRAFT_CANDIDATE）"
+            run={async (f) => {
+              const body: Record<string, unknown> = {
+                package_code: text(f, "package_code").trim().toUpperCase(),
+              };
+              const shiftRef = text(f, "shift_trial_evidence_ref").trim();
+              if (shiftRef) body.shift_trial_evidence_ref = shiftRef;
+              const note = text(f, "decision_note").trim();
+              if (note) body.decision_note = note;
+              const res = await request("/staff/admin/commercial-approval/packages", "POST", body);
+              setNotice(`已生成商业候选审批包 ${res.package?.package_code}（缺失前置：${(res.missing_prerequisites ?? []).length} 项）。`);
+              comm.reload();
+            }}
+          >
+            <div className="grid two">
+              <Field name="package_code" label="候选审批包编号" required />
+              <Field name="shift_trial_evidence_ref" label="TASK-240 实仓班次实证编号（获批必填）" />
+            </div>
+            <Field name="decision_note" label="准备说明（可选）" />
+          </Form>
+          <Table
+            headers={["候选包编号", "审批态", "生产态", "指纹前缀", "缺失前置", "时间", "业务负责人独立审批（需 MFA + SoD）"]}
+            rows={(comm.data.packages ?? []).map((p: Row) => [
+              <span key={p.id} className="code">{p.package_code}</span>,
+              <Tag key="ds" tone={p.decision_state === "BUSINESS_APPROVED" ? "green" : p.decision_state === "REJECTED" ? "red" : "yellow"}>{p.decision_state}</Tag>,
+              <Tag key="ps" tone="gray">{p.production_release_state}</Tag>,
+              <span key="fp" className="code">{String(p.config_capability_fingerprint ?? "").slice(0, 10)}</span>,
+              `${Array.isArray(p.missing_prerequisites_json) ? p.missing_prerequisites_json.length : 0} 项`,
+              stamp(p.approved_at ?? p.created_at),
+              p.decision_state === "DRAFT_CANDIDATE" ? (
+                <Action
+                  key="ops"
+                  sm
+                  primary={selectedCommPkg?.id === p.id}
+                  run={async () => setSelectedCommPkg(p)}
+                >
+                  {selectedCommPkg?.id === p.id ? "正在裁决" : "填写审批/驳回"}
+                </Action>
+              ) : (
+                <span key="done" className="small muted">{p.decision_state}</span>
+              ),
+            ])}
+            empty="尚未生成商业审批候选包。"
+          />
+          {selectedCommPkg && selectedCommPkg.decision_state === "DRAFT_CANDIDATE" && (
+            <Form
+              label={`提交业务负责人裁决（${selectedCommPkg.package_code}）`}
+              run={async (f) => {
+                const decision = text(f, "decision") === "reject" ? "reject" : "approve";
+                const payload: Record<string, unknown> = { decision };
+                const shiftRef = text(f, "shift_trial_evidence_ref").trim();
+                const att = text(f, "business_owner_attestation").trim();
+                const note = text(f, "decision_note").trim();
+                if (shiftRef) payload.shift_trial_evidence_ref = shiftRef;
+                if (att) payload.business_owner_attestation = att;
+                if (note) payload.decision_note = note;
+                const out = await request(
+                  `/staff/admin/commercial-approval/packages/${selectedCommPkg.id}/decide`,
+                  "POST",
+                  payload,
+                );
+                setNotice(`候选包 ${selectedCommPkg.package_code} 已更新为 ${out.package?.decision_state}（生产态维持 ${out.production_release_state}）。`);
+                setSelectedCommPkg(null);
+                comm.reload();
+              }}
+            >
+              <div className="grid two">
+                <Select
+                  name="decision"
+                  label="裁决结果"
+                  value="approve"
+                  choices={[
+                    { id: "approve", label: "批准（BUSINESS_APPROVED，须齐备全部前置与 SoD）" },
+                    { id: "reject", label: "驳回（REJECTED，须填写说明）" },
+                  ]}
+                />
+                <Field
+                  name="shift_trial_evidence_ref"
+                  label="TASK-240 实仓班次实证编号"
+                  value={String(selectedCommPkg.shift_trial_evidence_ref ?? "")}
+                />
+              </div>
+              <Field
+                name="business_owner_attestation"
+                label="业务负责人确认声明（批准必填，>= 12 字符）"
+              />
+              <Field
+                name="decision_note"
+                label="审批/驳回说明（驳回必填，>= 5 字符）"
+              />
+            </Form>
+          )}
         </Panel>
       )}
 

@@ -602,6 +602,9 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.EXCEPTION_SOURCE_STILL_ACTIVE", "Cannot mark exception closed while its authoritative business source is still active; complete the underlying operational or financial action first.", "异常对应的真实业务源仍处于活跃状态，禁止手工标记已解决；请先完成真实业务或账务处置。"),
   entry("error.PROFIT_PREFLIGHT_DUPLICATE_CHARGE", "Draft tariff preflight detected duplicate or overlapping addon module charges.", "费率发布前试算检测到附加模块重复或重叠收费，已阻断草稿通过。"),
   entry("error.PROFIT_PREFLIGHT_UNKNOWN_COSTS", "Published cost model or FX basis is incomplete; unknown costs cannot be treated as zero.", "已发布成本模型或汇率口径不完整，未知成本不可按 0 参与利润核算。"),
+  entry("error.COMMERCIAL_APPROVAL_PREREQUISITES_INCOMPLETE", "Commercial BUSINESS_APPROVED cannot be recorded while required R06 real trial, RUX10 preflight, shift evidence, or published policy domains are incomplete.", "R06 实仓工时证据、RUX10 试算、实仓班次实证或必选商业配置域未齐备，禁止签发 BUSINESS_APPROVED。"),
+  entry("error.COMMERCIAL_CONFIG_DRIFT_DETECTED", "Commercial configuration or warehouse capability has drifted since this candidate package was prepared; prepare a fresh package for re-approval.", "候选审批包生成后商业配置或仓库能力已发生漂移，请重新生成候选包后再由业务负责人审批。"),
+  entry("error.COMMERCIAL_APPROVAL_SOD_VIOLATION", "Commercial approval requires separation of duties between package preparer and approving business owner.", "商业批准强制要求候选包准备人与业务审批负责人分离（SoD），禁止自建自批。"),
 ];
 
 const MESSAGE_MAP = new Map<string, FixedResourceEntry>(

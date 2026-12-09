@@ -97,6 +97,11 @@ import {
   runSixDimReconciliationScan,
 } from "./six-dim-reconciliation";
 import {
+  decideCommercialApprovalPackage,
+  getCommercialApprovalOverview,
+  prepareCommercialApprovalPackage,
+} from "./commercial-approval";
+import {
   exportAdminFinanceOrdersCsv,
   getAdminExecutiveOverview,
   getAdminFinanceOrders,
@@ -5734,6 +5739,7 @@ async function handlePostWave70Routes(req:Request,path:string,url:URL,actor:Acto
     ?? (await handleWave76MobileWorkbenchRoutes(req,path,url,actor))
     ?? (await handleWave78LaborVerificationRoutes(req,path,url,actor))
     ?? (await handleWave79ExceptionProfitRoutes(req,path,url,actor))
+    ?? (await handleWave81CommercialApprovalRoutes(req,path,url,actor))
     ?? handleWave72ConfigRoutes(req,path,url,actor);
 }
 
@@ -5827,6 +5833,22 @@ async function handleWave79ExceptionProfitRoutes(req:Request,path:string,url:URL
         "x-content-type-options":"nosniff",
       },
     });
+  }
+  return null;
+}
+
+async function handleWave81CommercialApprovalRoutes(req:Request,path:string,_url:URL,actor:Actor|null):Promise<Response|null> {
+  const method=req.method;
+  if(method==="GET" && path==="/staff/admin/commercial-approval/overview") {
+    return json(await transaction(db=>getCommercialApprovalOverview(db,actorRequired(actor))));
+  }
+  if(method==="POST" && path==="/staff/admin/commercial-approval/packages") {
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>prepareCommercialApprovalPackage(db,a,b),201);
+  }
+  const decideRoute=path.match(/^\/staff\/admin\/commercial-approval\/packages\/([a-f0-9-]{36})\/decide$/i);
+  if(decideRoute && method==="POST") {
+    const sess=hash(getCookie(req,"session"));
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>decideCommercialApprovalPackage(db,a,sess,idSchema.parse(decideRoute[1]),b));
   }
   return null;
 }

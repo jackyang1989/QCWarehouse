@@ -236,6 +236,14 @@ export const ACTION_CATALOG = {
   "freight.fx_manage": { domain: "finance", roles: ["super_admin", "finance"], requiresMfa: true },
   "legal.configure": { domain: "catalog", roles: ["super_admin"], requiresMfa: true },
   "config.configure": { domain: "catalog", roles: ["super_admin"], requiresMfa: true },
+  "commercial_approval.read": { domain: "system", roles: ["super_admin", "finance", "reviewer"] },
+  "commercial_approval.prepare": { domain: "system", roles: ["super_admin"] },
+  "commercial_approval.decide": {
+    domain: "system",
+    roles: ["super_admin"],
+    requiresMfa: true,
+    sodDistinctFromActorFields: ["prepared_by"],
+  },
 
   "device.apply": { domain: "device", roles: ["inspector", "receiver", "warehouse_admin", "super_admin"], requiresWarehouseScope: true },
   "device.approve": { domain: "device", roles: ["warehouse_admin", "super_admin"], sodDistinctFromActorFields: ["requested_by", "applicant_id"] },
