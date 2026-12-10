@@ -18,6 +18,8 @@ assert.notEqual(
 );
 
 process.env.DATABASE_URL = target;
+process.env.QCW_DEMO = "1";
+process.env.NODE_ENV = "test";
 
 const { pool } = await import("../packages/db");
 const { appOrigin } = await import("../packages/core/auth");
