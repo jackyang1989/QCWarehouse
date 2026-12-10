@@ -1839,10 +1839,9 @@ export async function evaluateLaunchReadiness(db:DB,actor:Actor) {
   return launchReadiness(db);
 }
 
-export async function effectiveLaunchMode(db:DB) {
-  const signoff=(await db.query<{mode:string}>("select value->>'target_mode' mode from app_config where key='launch.signoff'")).rows[0];
-  if(signoff?.mode!=="production")return "staging_only";
-  return (await launchReadiness(db)).effective_mode;
+export function effectiveLaunchMode() {
+  // The legacy operations flow authorizes staging only. TASK-243 owns production authorization.
+  return "staging_only" as const;
 }
 
 async function launchReadiness(db:DB) {
@@ -1927,19 +1926,18 @@ async function launchReadiness(db:DB) {
     email_live:(await emailSettings(db)).enabled,
     stripe_live:preflight.stripe.mode==="live"&&preflight.stripe.checkoutConfigured,
     kuaidi100_live:Boolean(preflight.kuaidi100.queryConfigured && preflight.kuaidi100.httpsCallbackConfigured),
+    task_243_production_approval:false,
   };
   const missingGates=Object.entries(gates)
     .filter(([,ok])=>!ok)
     .map(([name])=>name);
   const allGatesSatisfied=missingGates.length===0;
-  const effectiveMode:"staging_only"|"production"=
-    allGatesSatisfied && signoff?.target_mode==="production"?"production":"staging_only";
   return {
     checked_at:new Date().toISOString(),
     gates,
     missing_gates:missingGates,
     all_gates_satisfied:allGatesSatisfied,
-    effective_mode:effectiveMode,
+    effective_mode:effectiveLaunchMode(),
     in_flight_summary:{
       in_flight_orders:counts.in_flight_orders,
       in_flight_batches:counts.in_flight_batches,
@@ -1972,18 +1970,15 @@ export async function recordLaunchSignoff(
   }
 ) {
   role(actor,"super_admin");
+  guard(
+    input.target_mode==="staging_only",
+    "LAUNCH_GATES_INCOMPLETE",
+    "Production authorization requires a valid commercial approval and TASK-243 acceptance for the frozen candidate. The legacy sign-off stays in staging_only.",
+    409
+  );
   await lock(db,"launch:signoff");
   const readiness=await evaluateLaunchReadiness(db,actor);
-  if(input.target_mode==="production") {
-    guard(
-      readiness.all_gates_satisfied,
-      "LAUNCH_GATES_INCOMPLETE",
-      `Cannot open production mode while §23 launch gates are incomplete (${readiness.missing_gates.join(", ")}); system remains in staging_only.`,
-      409
-    );
-  }
-  const effectiveMode:"staging_only"|"production"=
-    input.target_mode==="production" && readiness.all_gates_satisfied?"production":"staging_only";
+  const effectiveMode=readiness.effective_mode;
   const signoff={
     target_mode:input.target_mode,
     effective_mode:effectiveMode,
@@ -2003,7 +1998,7 @@ export async function recordLaunchSignoff(
   );
   await audit(db,actor,"record_launch_signoff","app_config",null,{
     code:effectiveMode,
-    active:effectiveMode==="production",
+    active:false,
     count:readiness.missing_gates.length,
   });
   return {

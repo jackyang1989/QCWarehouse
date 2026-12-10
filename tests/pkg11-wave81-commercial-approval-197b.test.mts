@@ -405,6 +405,25 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
   const ovAfter = await ownerA.client.fetch("/staff/admin/commercial-approval/overview");
   assert.equal(ovAfter.body.effective_commercial_status, "BUSINESS_APPROVED_READY_FOR_OFFICIAL_CONFIG");
   assert.equal(ovAfter.body.config_drift_detected, false);
+
+  const readiness = await ownerB.client.fetch("/staff/admin/launch-readiness");
+  assert.equal(readiness.body.effective_mode, "staging_only");
+  assert.ok(readiness.body.missing_gates.includes("task_243_production_approval"));
+  const blocked = await ownerB.client.fetch(
+    "/staff/admin/launch-signoff",
+    {
+      target_mode: "production",
+      rollback_contact: "ops-oncall@qcw.test",
+      notes: "Commercial approval is present in the fixture. TASK-243 has no acceptance record.",
+    },
+    "POST",
+    409,
+  );
+  assert.equal(blocked.body.error.code, "LAUNCH_GATES_INCOMPLETE");
+  assert.deepEqual(
+    (await ownerB.client.fetch("/staff/admin/launch-readiness")).body.signoff,
+    readiness.body.signoff,
+  );
 });
 
 test("T81-3: config or capability change automatically invalidates BUSINESS_APPROVED into REAPPROVAL_REQUIRED_CONFIG_DRIFT & blocks stale candidate approval", async () => {

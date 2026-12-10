@@ -1202,7 +1202,7 @@ export async function adminDesk(db:DB,actor:Actor) {
   return {
     overviewMetrics,
     dailyTrend,
-    effectiveLaunchMode:await effectiveLaunchMode(db),
+    effectiveLaunchMode:effectiveLaunchMode(),
     orders:ops?(await db.query("select id,public_no,state,coalesce(is_test,false) is_test,sla_due_at,created_at from orders order by created_at desc limit 150")).rows:[],
     tickets:ops?(await db.query("select id,public_no,subject,category,state,next_action_at from tickets order by created_at desc limit 150")).rows:[],
     claims:ops?(await db.query(`select k.id,k.public_no,k.state,k.details->>'tracking_no' tracking_no,

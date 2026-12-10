@@ -6534,6 +6534,8 @@ test("Week 29 & Week 30 rehearsal archiving, Hong Kong legal entity configuratio
   assert.equal(initialReadiness.gates.legal_terms,false);
   assert.equal(initialReadiness.gates.legal_entity_configured,false);
   assert.equal(initialReadiness.gates.rehearsal_sets_completed,false);
+  assert.equal(initialReadiness.gates.task_243_production_approval,false);
+  assert.ok(initialReadiness.missing_gates.includes("task_243_production_approval"));
   assert.equal(initialReadiness.effective_mode,"staging_only");
   assert.equal(typeof initialReadiness.in_flight_summary.in_flight_orders,"number");
 
@@ -6607,18 +6609,7 @@ test("Week 29 & Week 30 rehearsal archiving, Hong Kong legal entity configuratio
   await recordFirstScenario("real_warehouse",true,true);
   assert.equal((await admin.fetch("/staff/admin/launch-readiness")).gates.rehearsal_sets_completed,true);
 
-  // 5. TASK-150: Attempting to sign off target_mode="production" while external live provider gates are missing is blocked with 409 LAUNCH_GATES_INCOMPLETE ("缺一项即维持预发布")
-  if(!updatedReadiness.all_gates_satisfied) {
-    const prodBlocked=await admin.fetch("/staff/admin/launch-signoff",{
-      target_mode:"production",
-      rollback_contact:"ops-oncall@qcwarehouse.com",
-      first_order_invite_enabled:false,
-      notes:"Attempt production switch before external live keys are injected",
-    },"POST",409);
-    assert.equal(prodBlocked.error.code,"LAUNCH_GATES_INCOMPLETE");
-  }
-
-  // 6. TASK-148 to TASK-150: Signing off staging_only mode records rollback contact, penny test ref, and first-order invite state
+  // TASK-148 to TASK-150: Staging sign-off records rollback contact, penny test ref, and first-order invite state.
   const stagingSignoff=await admin.fetch("/staff/admin/launch-signoff",{
     target_mode:"staging_only",
     rollback_contact:"ops-oncall@qcwarehouse.com (+852-5555-0199)",
@@ -6629,10 +6620,22 @@ test("Week 29 & Week 30 rehearsal archiving, Hong Kong legal entity configuratio
   assert.equal(stagingSignoff.effective_mode,"staging_only");
   assert.equal(stagingSignoff.signoff.rollback_contact,"ops-oncall@qcwarehouse.com (+852-5555-0199)");
   assert.equal(stagingSignoff.signoff.first_order_invite_enabled,true);
+  // T147: A production request through the legacy route cannot replace the staging sign-off.
+  const prodBlocked=await admin.fetch("/staff/admin/launch-signoff",{
+    target_mode:"production",
+    rollback_contact:"ops-oncall@qcwarehouse.com",
+    first_order_invite_enabled:false,
+    notes:"Attempt production sign-off without TASK-243 evidence",
+  },"POST",409);
+  assert.equal(prodBlocked.error.code,"LAUNCH_GATES_INCOMPLETE");
+  assert.deepEqual((await admin.fetch("/staff/admin/launch-readiness")).signoff,stagingSignoff.signoff);
   const previousSignoff={...stagingSignoff.signoff,target_mode:"production",effective_mode:"production"};
   await pool.query("update app_config set value=$1 where key='launch.signoff'",[previousSignoff]);
   try {
-    assert.equal((await admin.fetch("/staff/admin/launch-readiness")).effective_mode,"staging_only");
+    const currentReadiness=await admin.fetch("/staff/admin/launch-readiness");
+    assert.equal(currentReadiness.effective_mode,"staging_only");
+    assert.equal(currentReadiness.all_gates_satisfied,false);
+    assert.deepEqual(currentReadiness.signoff,previousSignoff);
     assert.equal((await admin.fetch("/staff/admin/desk")).effectiveLaunchMode,"staging_only");
   } finally {
     await pool.query("update app_config set value=$1 where key='launch.signoff'",[stagingSignoff.signoff]);
