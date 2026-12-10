@@ -317,7 +317,12 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   await reviewer.fetch("/staff/inspector-skills", { user_id: inspector2Id, skill_code: "apparel_macro", status: "active" }, "PUT");
 
   // Schedule today's shifts; marking inspector2 on_leave blocks assignment
-  const today = (await pool.query<{ d: string }>("select current_date::text d")).rows[0].d;
+  const today = (
+    await pool.query<{ d: string }>(
+      "select (now() at time zone timezone)::date::text as d from warehouses where id = $1",
+      [wh.id],
+    )
+  ).rows[0].d;
   await admin.fetch(
     "/staff/shifts",
     {
@@ -352,12 +357,13 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
       "PUT",
     )
   ).shift;
-  await admin.fetch(
+  const unavailable = await admin.fetch(
     `/staff/dispatch/work-items/${wi.id}/assign`,
     { assignee_id: inspector2Id, workstation_id: wsB2.id },
     "POST",
     409,
   );
+  assert.equal(unavailable.error.code, "STAFF_ON_LEAVE");
   await admin.fetch(`/staff/shifts/${shift2.id}/status`, { status: "scheduled" }, "PATCH");
 
   // Supervisor assigns to inspector1 (sends task.assigned notification)
