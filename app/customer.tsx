@@ -4,6 +4,7 @@ import Link from "next/link";
 import { ScopeReview } from "./scope-review";
 import { ReportShares } from "./report-sharing";
 import { RecentUpdates } from "./notifications";
+import { useLocale } from "./i18n-client";
 import { ParcelOwnershipReviews } from "./ticket-desk";
 import { categoryIconName, PlatformIcon } from "./chrome";
 import { ApparelIllustration } from "./report-guide";
@@ -6080,6 +6081,8 @@ function orderNextAction(o:Row):{label:string;href:string} {
 export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
   const stamp=useWorkspaceStamp();
   const search=useSearchParams();
+  const {locale}=useLocale();
+  const copy=(en:string,zh:string)=>locale==="zh-CN"?zh:en;
   const router=useRouter();
   const orderParams=new URLSearchParams();
   for(const key of ["q","state","page"]) {
@@ -6216,8 +6219,8 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
     if(/^(case|quote|charge|item)-[a-zA-Z0-9-]{1,64}$/.test(id)||id==="billing-charges"||id==="billing-refunds")
       document.getElementById(id)?.scrollIntoView({block:"start"});
   },[data,path]);
-  if(error)return <><ErrorBlock error={error}/><button type="button" onClick={reload}>Retry workspace</button></>;
-  if(!data)return <p role="status">Loading your account…</p>;
+  if(error)return <><ErrorBlock error={error}/><button type="button" onClick={reload}>{copy("Retry workspace", "重试加载工作台")}</button></>;
+  if(!data)return <p role="status">{copy("Loading your account…", "正在加载账户…")}</p>;
   const addr=data.profile.warehouse_address;
   const isHome=path==="/account",isSecurity=path==="/account/security",isParcels=path==="/parcels",isOrders=path==="/orders",isHelp=path==="/support";
   const orders:Row[]=data.orders;
@@ -6244,33 +6247,33 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
   const itemCounts=inventory.data?.summary;
   const parcelRows:Row[]=parcelList.data?.rows??[];
   return <>
-    {data.email_delivery?.banner_message&&<div className="notice" role="alert"><strong>{data.email_delivery.banner_message}</strong>{data.email_delivery.masked_email?` (${data.email_delivery.masked_email})`:""}. Important updates remain available in your account notifications and action centre. <Link href="/account/security">Update email in account security →</Link></div>}
+    {data.email_delivery?.banner_message&&<div className="notice" role="alert"><strong>{data.email_delivery.banner_message}</strong>{data.email_delivery.masked_email?` (${data.email_delivery.masked_email})`:""}. {copy("Updates are available in your notifications.", "可在消息通知中查看最新动态。")} <Link href="/account/security">{copy("Update account email →", "更新账户邮箱 →")}</Link></div>}
     {isHome&&<>
       <div className="page-head row">
-        <div><h1>Workspace Overview</h1><p className="muted">Priority actions, active inspections, completed reports and your China warehouse receiving address.</p></div>
+        <div><h1>{copy("Workspace Overview", "客户工作台")}</h1><p className="muted">{copy("Priority actions, active inspections, completed reports and your China warehouse receiving address.", "查看待办、质检进度、已发布报告和仓库收件地址。")}</p></div>
         <div className="head-actions">
-          <Link className="button sm" href="/parcels">Register Parcel</Link>
-          <Link className="button sm" href="/reports">Published Reports</Link>
-          <Link className="button sm" href="/account/security">Profile &amp; security</Link>
-          <Link className="button primary sm" href="/orders/new">+ Create Inspection</Link>
+          <Link className="button sm" href="/parcels">{copy("Register Parcel", "登记包裹")}</Link>
+          <Link className="button sm" href="/reports">{copy("Published Reports", "已发布报告")}</Link>
+          <Link className="button sm" href="/account/security">{copy("Profile & security", "账户与安全")}</Link>
+          <Link className="button primary sm" href="/orders/new">{copy("+ Create Inspection", "新建质检委托")}</Link>
         </div>
       </div>
-      {homeActions.error&&<><ErrorBlock error={homeActions.error}/><button type="button" onClick={homeActions.reload}>Retry actions</button></>}
-      {!homeActions.data&&!homeActions.error&&<p role="status">Loading actions…</p>}
+      {homeActions.error&&<><ErrorBlock error={homeActions.error}/><button type="button" onClick={homeActions.reload}>{copy("Retry actions", "重试加载待办")}</button></>}
+      {!homeActions.data&&!homeActions.error&&<p role="status">{copy("Loading actions…", "正在加载待办…")}</p>}
       {(homeActions.data?.rows?.length??0)>0&&<div className="order-next" role="status">
-        <div><h2>Action Required ({homeActions.data!.rows.length})</h2><ul className="workspace-actions-list">{homeActions.data!.rows.slice(0,4).map((action:Row)=>
-          <li key={action.kind+action.id}><Link href={customerActionHref(action)}><strong>{actionTitles[action.state]??"Review action"}</strong></Link>
+        <div><h2>{copy(`Action required (${homeActions.data!.rows.length})`, `待办事项（${homeActions.data!.rows.length}）`)}</h2><ul className="workspace-actions-list">{homeActions.data!.rows.slice(0,4).map((action:Row)=>
+          <li key={action.kind+action.id}><Link href={customerActionHref(action)}><strong>{locale==="zh-CN"?"查看待办":actionTitles[action.state]??"Review action"}</strong></Link>
             {action.order_public_no&&<span className="code"> · {action.order_public_no}</span>}
             {action.summary&&<span className="small muted"> — {action.summary}</span>}
             {action.amount_cents!=null&&<span className="small"> ({usd(action.amount_cents)})</span>}
             {action.reference&&action.reference!==action.order_public_no&&<span className="code"> · {action.reference}</span>}</li>)}</ul></div>
-        <div className="actions"><Link className="button primary sm" href="/actions">Review actions →</Link></div>
+        <div className="actions"><Link className="button primary sm" href="/actions">{copy("Review actions →", "查看待办 →")}</Link></div>
       </div>}
-      <div className="metric-strip" aria-label="Account summary">
-        <Link className="metric" href="/orders"><span>Active Inspections</span><strong>{data.summary.active_inspections}</strong><small>Submitted inspections still open</small></Link>
-        <Link className="metric" href="/parcels"><span>Parcels</span><strong>{data.summary.awaiting_check_in}</strong><small>awaiting check-in · {data.summary.checked_in} checked in at warehouse</small></Link>
-        <Link className="metric" href="/items"><span>Items Awaiting Instructions</span><strong>{data.summary.awaiting_instructions}</strong><small>{data.summary.in_custody} items in warehouse custody</small></Link>
-        <Link className="metric" href="/account/billing"><span>Quotes Awaiting Approval</span><strong>{data.summary.pending_quotes}</strong><small>Inspection, shipping and storage quotes</small></Link>
+      <div className="metric-strip" aria-label={copy("Account summary", "账户概览")}>
+        <Link className="metric" href="/orders"><span>{copy("Active Inspections", "进行中的质检")}</span><strong>{data.summary.active_inspections}</strong><small>{copy("Submitted inspections still open", "已提交且尚未结案")}</small></Link>
+        <Link className="metric" href="/parcels"><span>{copy("Parcels", "待签收包裹")}</span><strong>{data.summary.awaiting_check_in}</strong><small>{copy(`Awaiting check-in · ${data.summary.checked_in} received`, `待仓库签收 · 已签收 ${data.summary.checked_in} 件`)}</small></Link>
+        <Link className="metric" href="/items"><span>{copy("Items Awaiting Instructions", "待处置实物")}</span><strong>{data.summary.awaiting_instructions}</strong><small>{copy(`${data.summary.in_custody} items in storage`, `在库保管 ${data.summary.in_custody} 件`)}</small></Link>
+        <Link className="metric" href="/account/billing"><span>{copy("Quotes Awaiting Approval", "待确认报价")}</span><strong>{data.summary.pending_quotes}</strong><small>{copy("Inspection, shipping and storage quotes", "质检、运输和仓储报价")}</small></Link>
       </div>
     </>}
     {isSecurity&&<AccountSecurity receivingCode={data.profile.receiving_code}/>}
@@ -6291,18 +6294,18 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
           <div className="cell-stack"><span>{o.service_title??"—"}</span>{lineSummary&&<small>{lineSummary}</small>}</div>,
           <div className="cell-stack">
             <Tag tone={o.state==="on_hold"?"red":["report_ready","action_pending"].includes(o.state)?"green":o.state==="draft"?"gray":"blue"}>{label(o.state)}</Tag>
-            {o.has_intake_discrepancy&&<small className="bad">Intake discrepancy</small>}
+            {o.has_intake_discrepancy&&<small className="bad">{copy("Intake discrepancy", "收货差异")}</small>}
           </div>,
           <Link className="small" href={nextAction.href}>{nextAction.label} →</Link>,
         ];
       };
       return <>
-        <Panel title={`In-Progress Orders (${inProgress.length})`}>
-          {inProgress.length?<Table headers={["Order","Service & counts","Inspection status","Next action"]} rows={inProgress.slice(0,5).map(renderHomeRow)}/>:<Empty>No active inspections right now. Start one from New Inspection.</Empty>}
-          <Link href="/orders">View all orders →</Link>
+        <Panel title={copy(`In-progress orders (${inProgress.length})`, `进行中的订单（${inProgress.length}）`)}>
+          {inProgress.length?<Table headers={locale==="zh-CN"?["订单","服务与数量","质检状态","下一步"]:["Order","Service & counts","Inspection status","Next action"]} rows={inProgress.slice(0,5).map(renderHomeRow)}/>:<Empty>{copy("No active inspections right now. Start one from New Inspection.", "暂无进行中的质检，可新建质检委托。")}</Empty>}
+          <Link href="/orders">{copy("View all orders →", "查看全部订单 →")}</Link>
         </Panel>
-        {completed.length>0&&<Panel title={`Recently Completed (${completed.length})`}>
-          <Table headers={["Order","Service & counts","Status","Next action"]} rows={completed.slice(0,3).map(renderHomeRow)}/>
+        {completed.length>0&&<Panel title={copy(`Recently completed (${completed.length})`, `近期完成（${completed.length}）`)}>
+          <Table headers={locale==="zh-CN"?["订单","服务与数量","状态","下一步"]:["Order","Service & counts","Status","Next action"]} rows={completed.slice(0,3).map(renderHomeRow)}/>
         </Panel>}
       </>;
     })()}
@@ -6383,39 +6386,39 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
         {orderList.data.has_more&&<Link className="button" href={ordersHref(page+1)}>Next page</Link>}
       </nav>}
     </Panel>}
-    {isHome&&<Panel title="China Warehouse Receiving Address" subtitle="Include your permanent receiving code on the seller’s shipping label."
-      badge={demo?<Tag tone="yellow">Test address</Tag>:addr?<Tag tone="green">Current address</Tag>:undefined}>
+    {isHome&&<Panel title={copy("China warehouse receiving address","中国仓库收件地址")} subtitle={copy("Include your permanent receiving code on the seller’s shipping label.","请在卖家运单上保留您的专属收件码。")}
+      badge={demo?<Tag tone="yellow">{copy("Test address", "测试地址")}</Tag>:addr?<Tag tone="green">{copy("Current address", "当前地址")}</Tag>:undefined}>
       {demo&&<div className="demo-address-alert" role="note">
-        <strong>Sandbox / Test Warehouse Address — Do Not Ship Real Commercial Cargo</strong>
+        <strong>{copy("Sandbox / Test Warehouse Address — Do Not Ship Real Commercial Cargo", "测试仓库地址，请勿用于真实发货")}</strong>
         <p className="small" style={{margin:"4px 0 0"}}>
-          You are viewing a local/test receiving address for <span className="mono">{data.profile.receiving_code}</span>. Only use a verified production receiving address before dispatching physical inventory.
+          {copy("This address is for the test workspace.", "此地址仅供测试工作区使用。")} <span className="mono">{data.profile.receiving_code}</span>
         </p>
       </div>}
-      {data.warehouse_address_changed_at&&<p className="notice" role="status">The warehouse address changed on {stamp(data.warehouse_address_changed_at)}. Use the current address below for new shipments.</p>}
-      <div className="receiving-code"><span className="small muted">Permanent Personal Receiving Code</span><strong className="code">{data.profile.receiving_code}</strong></div>
+      {data.warehouse_address_changed_at&&<p className="notice" role="status">{copy(`The warehouse address changed on ${stamp(data.warehouse_address_changed_at)}. Use the address below for new shipments.`, `仓库地址已于 ${stamp(data.warehouse_address_changed_at)} 更新，新寄送请使用下方地址。`)}</p>}
+      <div className="receiving-code"><span className="small muted">{copy("Permanent Personal Receiving Code", "永久专属收件码")}</span><strong className="code">{data.profile.receiving_code}</strong></div>
       {addr?(()=>{
         const fullAddrZh=`${addr.address_zh}@${data.profile.receiving_code}@【QCW质检仓·勿删】`;
         const fullCopyLine=`${addr.recipient}，${addr.phone}，${fullAddrZh}`;
         return <>
         <dl className="def" style={{marginBottom:12}}>
-          <dt>Chinese Shipping Address (Paste Directly into 1688 / Taobao / Seller Order)</dt>
+          <dt>{copy("Chinese Shipping Address (Paste Directly into 1688 / Taobao / Seller Order)", "中文收件地址，可直接复制到卖家订单")}</dt>
           <dd style={{fontSize:"1rem",lineHeight:1.6}}>{fullCopyLine}</dd>
           <dd className="small muted" style={{marginTop:6,fontWeight:400}}>
-            收件人 (Recipient)：<strong style={{color:"var(--ink)"}}>{addr.recipient}</strong> &nbsp;·&nbsp; 电话 (Phone)：<strong style={{color:"var(--ink)"}}>{addr.phone}</strong> &nbsp;·&nbsp; 地址 (Address)：<strong style={{color:"var(--ink)"}}>{fullAddrZh}</strong>
+            {copy("Recipient", "收件人")} · <strong style={{color:"var(--ink)"}}>{addr.recipient}</strong> &nbsp;·&nbsp; {copy("Phone", "电话")} · <strong style={{color:"var(--ink)"}}>{addr.phone}</strong> &nbsp;·&nbsp; {copy("Address", "地址")} · <strong style={{color:"var(--ink)"}}>{fullAddrZh}</strong>
           </dd>
         </dl>
         <div className="actions">
           <Action primary run={async()=>{
             await navigator.clipboard.writeText(fullCopyLine);
             setAddressCopied(true);
-          }}>Copy Chinese shipping address</Action>
-          {addressCopied&&<span role="status">Address copied.</span>}
-          <Link className="button sm" href="/parcels">Register seller tracking →</Link>
-          <Link className="button sm" href="/items">Manage warehouse items →</Link>
+          }}>{copy("Copy Chinese shipping address", "复制中文收件地址")}</Action>
+          {addressCopied&&<span role="status">{copy("Address copied.", "地址已复制。")}</span>}
+          <Link className="button sm" href="/parcels">{copy("Register seller tracking →", "登记卖家运单 →")}</Link>
+          <Link className="button sm" href="/items">{copy("Manage warehouse items →", "查看在库实物 →")}</Link>
         </div>
       </>;
-      })():<Empty>The warehouse address is awaiting configuration.</Empty>}
-      {next&&<Link className="button primary" href={next}>Continue to your selected page</Link>}
+      })():<Empty>{copy("The warehouse address is awaiting configuration.", "仓库收件地址待配置。")}</Empty>}
+      {next&&<Link className="button primary" href={next}>{copy("Continue to your selected page", "继续前往选定页面")}</Link>}
     </Panel>}
     {isHome&&<RecentUpdates notices={data.notices} onRead={reload}/>}
     {isHome&&<ProfilePreferences/>}
@@ -6878,27 +6881,29 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
 }
 
 function ProfilePreferences() {
+  const {locale}=useLocale();
+  const zh=locale==="zh-CN";
   const {data,error,reload}=useLoad("/me");
   const router=useRouter();
   const [saved,setSaved]=useState(false);
-  return <Panel title="Profile and time zone">
-    {error&&<><ErrorBlock error={error}/><button className="button sm" onClick={reload}>Retry</button></>}
-    {!data&&!error&&<p role="status">Loading profile…</p>}
-    {data?.profile&&<Form key={JSON.stringify(data.profile)} label="Save display preferences" run={async fields=>{
+  return <Panel title={zh?"个人资料与时区":"Profile and time zone"}>
+    {error&&<><ErrorBlock error={error}/><button className="button sm" onClick={reload}>{zh?"重试":"Retry"}</button></>}
+    {!data&&!error&&<p role="status">{zh?"正在加载个人资料…":"Loading profile…"}</p>}
+    {data?.profile&&<Form key={JSON.stringify(data.profile)} label={zh?"保存显示设置":"Save display preferences"} run={async fields=>{
       setSaved(false);
       await request("/me","PATCH",{display_name:text(fields,"display_name")||null,timezone:text(fields,"timezone")||null});
       reload();
       router.refresh();
       setSaved(true);
     }}>
-      <label>Profile name<input name="display_name" defaultValue={data.profile.display_name??""} maxLength={120} aria-describedby="profile-name-hint"/></label>
-      <small id="profile-name-hint">Manage sign-in separately in <Link href="/account/security">Sign-in methods &amp; security</Link>.</small>
-      <label>Display time zone<input name="timezone" list="workspace-timezones" defaultValue={data.profile.timezone??""}
-        placeholder="Browser time zone" maxLength={80} aria-describedby="display-timezone-hint"/></label>
+      <label>{zh?"显示名称":"Profile name"}<input name="display_name" defaultValue={data.profile.display_name??""} maxLength={120} aria-describedby="profile-name-hint"/></label>
+      <small id="profile-name-hint"><Link href="/account/security">{zh?"登录方式与账户安全":"Sign-in methods & security"}</Link></small>
+      <label>{zh?"显示时区":"Display time zone"}<input name="timezone" list="workspace-timezones" defaultValue={data.profile.timezone??""}
+        placeholder={zh?"浏览器时区":"Browser time zone"} maxLength={80} aria-describedby="display-timezone-hint"/></label>
       <datalist id="workspace-timezones"><option value="UTC"/>{Intl.supportedValuesOf("timeZone").map(zone=><option key={zone} value={zone}/>)}</datalist>
-      <small id="display-timezone-hint">Choose a time zone for workspace dates. Leave blank to use your browser’s setting.</small>
+      <small id="display-timezone-hint">{zh?"留空时使用浏览器时区。":"Leave blank to use your browser’s time zone."}</small>
     </Form>}
-    {saved&&<p className="notice ok" role="status">Display preferences saved.</p>}
+    {saved&&<p className="notice ok" role="status">{zh?"显示设置已保存。":"Display preferences saved."}</p>}
   </Panel>;
 }
 

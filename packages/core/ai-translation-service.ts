@@ -96,7 +96,7 @@ export const enqueueTranslationJobSchema = z.object({
 export const runEvalSuiteSchema = z.object({
   purpose_code: z.enum(AI_PURPOSE_CODES),
   route_version_id: z.uuid().optional(),
-  candidates_by_case_code: z.record(z.string(), z.string()),
+  candidates_by_case_code: z.record(z.string(), z.string().max(10_000)),
 });
 
 export const reviewEvalHumanQaSchema = z.object({
@@ -2211,6 +2211,7 @@ export async function runTranslationEvalSuite(db: DB, actor: Actor, rawBody: Rec
     }
     details.push({
       case_code: c.case_code,
+      candidate_text: candidate,
       ok: sem.ok,
       violations: sem.violations,
     });

@@ -1,17 +1,18 @@
 "use client";
 
 import { useState } from "react";
+import { useLocale } from "./i18n-client";
 import { Action, ErrorBlock, Panel, request, Table, Tag, useLoad } from "./ui";
 import type { Actor } from "../packages/core/common";
 
 type Row = Record<string, any>;
 
 const MODE_OPTIONS = [
-  ["actual_weight_kg", "1. 按实际重量 (kg)"],
-  ["volumetric_weight_kg", "2. 按体积重 (L×W×H / 抛比)"],
-  ["direct_volume_cbm", "3. 按直接方数 (m³)"],
-  ["per_parcel_fixed", "4. 按包裹固定计费"],
-  ["manual_quote", "5. 人工询价 / 禁用自动价"],
+  ["actual_weight_kg", "按实际重量（千克）", "Actual weight (kg)"],
+  ["volumetric_weight_kg", "按体积重", "Volumetric weight"],
+  ["direct_volume_cbm", "按体积（立方米）", "Volume (m³)"],
+  ["per_parcel_fixed", "按包裹固定计费", "Flat rate per parcel"],
+  ["manual_quote", "人工报价", "Manual quote"],
 ] as const;
 
 type DraftRegionRule = {
@@ -66,6 +67,8 @@ function useMunicipalitySafeRegions() {
 }
 
 export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
+  const { locale } = useLocale();
+  const copy = (zh: string, en: string) => locale === "zh-CN" ? zh : en;
   const overview = useLoad("/staff/admin/freight/overview");
   const [tab, setTab] = useState<"templates" | "fx" | "zones" | "preview">("templates");
   const [err, setErr] = useState<string | null>(null);
@@ -198,16 +201,16 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
       <section className="panel">
         <div className="card-head">
           <div>
-            <h1>五模式运费引擎与区域定价中心（PAGE-M10）</h1>
+            <h1>{copy("运费费率", "Shipping rates")}</h1>
             <p className="muted">
-              当前角色：{actor.roles.join(" / ")} · 支持实重 / 体积重(可配抛比) / m³ / 包裹 / 人工五模式、区域层级例外、CNY成本销售双轨与USD锁汇。
+              {copy("维护计费模板、区域规则和汇率，试算后再发布。", "Manage rate templates, regional rules and exchange rates. Preview a quote before publishing.")}
             </p>
           </div>
           <div className="actions">
-            <button type="button" className={tab === "templates" ? "button primary" : "button"} onClick={() => setTab("templates")}>模板与版本</button>
-            <button type="button" className={tab === "fx" ? "button primary" : "button"} onClick={() => setTab("fx")}>CNY/USD 汇率锁汇</button>
-            <button type="button" className={tab === "zones" ? "button primary" : "button"} onClick={() => setTab("zones")}>区域组与快照</button>
-            <button type="button" className={tab === "preview" ? "button primary" : "button"} onClick={() => setTab("preview")}>内部试算校验</button>
+            <button type="button" className={tab === "templates" ? "button primary" : "button"} onClick={() => setTab("templates")}>{copy("模板与版本", "Templates and versions")}</button>
+            <button type="button" className={tab === "fx" ? "button primary" : "button"} onClick={() => setTab("fx")}>{copy("汇率锁定", "Exchange rates")}</button>
+            <button type="button" className={tab === "zones" ? "button primary" : "button"} onClick={() => setTab("zones")}>{copy("区域组与快照", "Regional groups and snapshots")}</button>
+            <button type="button" className={tab === "preview" ? "button primary" : "button"} onClick={() => setTab("preview")}>{copy("运费试算", "Rate preview")}</button>
           </div>
         </div>
         {overview.error && <ErrorBlock error={overview.error} />}
@@ -217,118 +220,118 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
 
       {tab === "templates" && (
         <>
-          <Panel title="创建新模板 v1 草稿 / 为既有模板追加 v2+ 新版本草稿">
-            <div className="grid three">
+          <Panel title={copy("运费模板草稿", "Draft shipping template")}>
+            <div className="grid cols3 form">
               <label>
-                操作模式（新建模板或基于既有模板升版）
+                {copy("操作", "Action")}
                 <select value={targetTemplateId} onChange={(e) => setTargetTemplateId(e.target.value)}>
-                  <option value="">新建全新运费模板 (v1)</option>
+                  <option value="">{copy("新建模板", "Create template")}</option>
                   {templates.map((t) => (
-                    <option key={t.id} value={t.id}>为 {t.code} ({t.name_zh}) 创建新版本草稿</option>
+                    <option key={t.id} value={t.id}>{copy(`创建新版本 · ${t.name_zh}`, `New revision · ${t.name_en}`)}</option>
                   ))}
                 </select>
               </label>
               {!targetTemplateId && (
                 <>
-                  <label>模板编码（大写字母/数字/_）<input value={tplCode} onChange={(e) => setTplCode(e.target.value.toUpperCase())} placeholder="DOM_ACTUAL_KG" /></label>
-                  <label>中文名称<input value={tplNameZh} onChange={(e) => setTplNameZh(e.target.value)} placeholder="国内标准实重运费" /></label>
+                  <label>{copy("模板编码", "Template code")}<input value={tplCode} onChange={(e) => setTplCode(e.target.value.toUpperCase())} placeholder="DOM_ACTUAL_KG" /></label>
+                  <label>{copy("中文名称", "Chinese name")}<input value={tplNameZh} onChange={(e) => setTplNameZh(e.target.value)} placeholder="国内标准实重运费" /></label>
                 </>
               )}
             </div>
 
             {!targetTemplateId && (
-              <div className="grid three">
-                <label>英文名称<input value={tplNameEn} onChange={(e) => setTplNameEn(e.target.value)} placeholder="Domestic Standard Weight" /></label>
-                <label>承运商编码<input value={carrierCode} onChange={(e) => setCarrierCode(e.target.value)} /></label>
+              <div className="grid cols3 form">
+                <label>{copy("英文名称", "English name")}<input value={tplNameEn} onChange={(e) => setTplNameEn(e.target.value)} placeholder="Domestic Standard Weight" /></label>
+                <label>{copy("承运商编码", "Carrier code")}<input value={carrierCode} onChange={(e) => setCarrierCode(e.target.value)} /></label>
                 <div className="actions">
-                  <label className="check"><input type="checkbox" checked={publicVisible} onChange={(e) => setPublicVisible(e.target.checked)} /><span>公开试算器可见</span></label>
-                  <label className="check"><input type="checkbox" checked={isDefault} onChange={(e) => setIsDefault(e.target.checked)} /><span>发布后设为默认模板</span></label>
+                  <label className="check"><input type="checkbox" checked={publicVisible} onChange={(e) => setPublicVisible(e.target.checked)} /><span>{copy("公开试算器可见", "Show in public calculator")}</span></label>
+                  <label className="check"><input type="checkbox" checked={isDefault} onChange={(e) => setIsDefault(e.target.checked)} /><span>{copy("发布后设为默认模板", "Make default on publication")}</span></label>
                 </div>
               </div>
             )}
 
-            <div className="grid four">
+            <div className="grid cols4 form">
               <label>
-                计费模式
+                {copy("计费模式", "Billing method")}
                 <select value={billingMode} onChange={(e) => setBillingMode(e.target.value)}>
-                  {MODE_OPTIONS.map(([val, lbl]) => <option key={val} value={val}>{lbl}</option>)}
+                  {MODE_OPTIONS.map(([val, zh, en]) => <option key={val} value={val}>{copy(zh, en)}</option>)}
                 </select>
               </label>
               <label>
-                核算粒度
+                {copy("计费范围", "Billing scope")}
                 <select value={parcelScope} onChange={(e) => setParcelScope(e.target.value as "per_parcel" | "whole_shipment")}>
-                  <option value="per_parcel">逐包裹计费 (per_parcel)</option>
-                  <option value="whole_shipment">整批合并计费 (whole_shipment)</option>
+                  <option value="per_parcel">{copy("逐包计费", "Per parcel")}</option>
+                  <option value="whole_shipment">{copy("整票计费", "Per shipment")}</option>
                 </select>
               </label>
               {billingMode === "volumetric_weight_kg" && (
                 <>
-                  <label>可配置抛比（必填，非硬编码）<input value={volDivisor} onChange={(e) => setVolDivisor(e.target.value)} /></label>
+                  <label>{copy("体积重换算系数", "Volumetric divisor")}<input value={volDivisor} onChange={(e) => setVolDivisor(e.target.value)} /></label>
                   <label>
-                    重量比较策略
+                    {copy("重量取值", "Weight selection")}
                     <select value={volPolicy} onChange={(e) => setVolPolicy(e.target.value as any)}>
-                      <option value="max_actual_or_volumetric">取实重与体积重大者</option>
-                      <option value="volumetric_only">仅按体积重</option>
+                      <option value="max_actual_or_volumetric">{copy("取实重与体积重大者", "Greater of actual and volumetric weight")}</option>
+                      <option value="volumetric_only">{copy("仅按体积重", "Volumetric weight only")}</option>
                     </select>
                   </label>
                 </>
               )}
             </div>
 
-            <div className="grid four">
-              <label>操作费销售 (CNY 分)<input value={handlingSellCny} onChange={(e) => setHandlingSellCny(e.target.value)} /></label>
-              <label>操作费成本 (CNY 分)<input value={handlingCostCny} onChange={(e) => setHandlingCostCny(e.target.value)} /></label>
-              <label>最低一票收费 (CNY 分)<input value={minChargeSellCny} onChange={(e) => setMinChargeSellCny(e.target.value)} /></label>
-              <label>自提减免 (CNY 分)<input value={selfPickupDiscountCny} onChange={(e) => setSelfPickupDiscountCny(e.target.value)} /></label>
+            <div className="grid cols4 form">
+              <label>{copy("操作费售价（分）", "Handling price (CNY cents)")}<input value={handlingSellCny} onChange={(e) => setHandlingSellCny(e.target.value)} /></label>
+              <label>{copy("操作费成本（分）", "Handling cost (CNY cents)")}<input value={handlingCostCny} onChange={(e) => setHandlingCostCny(e.target.value)} /></label>
+              <label>{copy("每票最低收费（分）", "Minimum shipment charge (CNY cents)")}<input value={minChargeSellCny} onChange={(e) => setMinChargeSellCny(e.target.value)} /></label>
+              <label>{copy("自提减免（分）", "Self-pickup discount (CNY cents)")}<input value={selfPickupDiscountCny} onChange={(e) => setSelfPickupDiscountCny(e.target.value)} /></label>
             </div>
 
-            <div className="grid four">
-              <label>上门取件销售价 (CNY 分)<input value={pickupFeeSellCny} onChange={(e) => setPickupFeeSellCny(e.target.value)} /></label>
-              <label>上门取件成本价 (CNY 分)<input value={pickupFeeCostCny} onChange={(e) => setPickupFeeCostCny(e.target.value)} /></label>
+            <div className="grid cols4 form">
+              <label>{copy("上门取件售价（分）", "Pickup price (CNY cents)")}<input value={pickupFeeSellCny} onChange={(e) => setPickupFeeSellCny(e.target.value)} /></label>
+              <label>{copy("上门取件成本（分）", "Pickup cost (CNY cents)")}<input value={pickupFeeCostCny} onChange={(e) => setPickupFeeCostCny(e.target.value)} /></label>
               <label>
-                取件费方式
+                {copy("取件费计费方式", "Pickup fee basis")}
                 <select value={pickupFeeMode} onChange={(e) => setPickupFeeMode(e.target.value as any)}>
-                  <option value="per_parcel">逐包计收</option>
-                  <option value="per_shipment">按单计收</option>
+                  <option value="per_parcel">{copy("逐包计收", "Per parcel")}</option>
+                  <option value="per_shipment">{copy("按单计收", "Per shipment")}</option>
                 </select>
               </label>
               <div className="actions">
-                <label className="check"><input type="checkbox" checked={supportsPickup} onChange={(e) => setSupportsPickup(e.target.checked)} /><span>启用上门取件 (supports_pickup)</span></label>
-                <label className="check"><input type="checkbox" checked={supportsSelfPickup} onChange={(e) => setSupportsSelfPickup(e.target.checked)} /><span>启用自提 (supports_self_pickup)</span></label>
+                <label className="check"><input type="checkbox" checked={supportsPickup} onChange={(e) => setSupportsPickup(e.target.checked)} /><span>{copy("启用上门取件", "Enable carrier pickup")}</span></label>
+                <label className="check"><input type="checkbox" checked={supportsSelfPickup} onChange={(e) => setSupportsSelfPickup(e.target.checked)} /><span>{copy("启用自提", "Enable self-pickup")}</span></label>
               </div>
             </div>
 
-            <div className="grid three">
-              <label>限重上限 (kg，超限转人工)<input value={maxWeightKg} onChange={(e) => setMaxWeightKg(e.target.value)} placeholder="留空不限" /></label>
-              <label>限方上限 (m³)<input value={maxVolumeCbm} onChange={(e) => setMaxVolumeCbm(e.target.value)} placeholder="留空不限" /></label>
-              <label>最长单边上限 (mm)<input value={maxSingleEdgeMm} onChange={(e) => setMaxSingleEdgeMm(e.target.value)} placeholder="留空不限" /></label>
+            <div className="grid cols3 form">
+              <label>{copy("重量上限（千克）", "Maximum weight (kg)")}<input value={maxWeightKg} onChange={(e) => setMaxWeightKg(e.target.value)} placeholder={copy("留空不限", "Leave blank for no limit")} /></label>
+              <label>{copy("体积上限（立方米）", "Maximum volume (m³)")}<input value={maxVolumeCbm} onChange={(e) => setMaxVolumeCbm(e.target.value)} placeholder={copy("留空不限", "Leave blank for no limit")} /></label>
+              <label>{copy("单边长度上限（毫米）", "Maximum side length (mm)")}<input value={maxSingleEdgeMm} onChange={(e) => setMaxSingleEdgeMm(e.target.value)} placeholder={copy("留空不限", "Leave blank for no limit")} /></label>
             </div>
 
-            <h3>区域规则配置器（可添加省份/地市/区县/区域组定价、禁运或显式例外）</h3>
-            <div className="grid four">
+            <h3>{copy("区域计费规则", "Regional rate rules")}</h3>
+            <div className="grid cols4 form">
               <label>
-                匹配层级
+                {copy("适用范围", "Applies to")}
                 <select value={ruleScope} onChange={(e) => setRuleScope(e.target.value as DraftRegionRule["match_scope"])}>
-                  <option value="default">default（全区兜底）</option>
-                  <option value="delivery_zone">delivery_zone（区域组）</option>
-                  <option value="province">province（省级）</option>
-                  <option value="prefecture">prefecture（地市级）</option>
-                  <option value="county">county（区县级）</option>
+                  <option value="default">{copy("默认规则", "Default")}</option>
+                  <option value="delivery_zone">{copy("区域组", "Regional group")}</option>
+                  <option value="province">{copy("省级", "Province")}</option>
+                  <option value="prefecture">{copy("地市级", "City")}</option>
+                  <option value="county">{copy("区县级", "District")}</option>
                 </select>
               </label>
               <label>
-                规则类型
+                {copy("规则类型", "Rule type")}
                 <select value={ruleKind} onChange={(e) => setRuleKind(e.target.value as DraftRegionRule["rule_kind"])}>
-                  <option value="rate">正常计费 (rate)</option>
-                  <option value="blocked">区域禁运 (blocked)</option>
-                  <option value="restricted_manual">受限转人工 (restricted_manual)</option>
+                  <option value="rate">{copy("正常计费", "Apply rate")}</option>
+                  <option value="blocked">{copy("区域禁运", "Block shipping")}</option>
+                  <option value="restricted_manual">{copy("转人工报价", "Manual quote required")}</option>
                 </select>
               </label>
               {ruleScope === "delivery_zone" && (
                 <label>
-                  选择区域组
+                  {copy("选择区域组", "Choose regional group")}
                   <select value={ruleZoneId} onChange={(e) => setRuleZoneId(e.target.value)}>
-                    <option value="">请选择区域组</option>
+                    <option value="">{copy("请选择区域组", "Choose a group")}</option>
                     {zones.map((z) => <option key={z.id} value={z.id}>{z.code} — {z.name_zh}</option>)}
                   </select>
                 </label>
@@ -336,17 +339,17 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
               <div className="actions">
                 <label className="check">
                   <input type="checkbox" checked={ruleExplicitEx} onChange={(e) => setRuleExplicitEx(e.target.checked)} />
-                  <span>显式例外覆盖上级禁运 (is_explicit_exception)</span>
+                  <span>{copy("允许例外并覆盖上级禁运", "Override parent restriction")}</span>
                 </label>
               </div>
             </div>
 
             {["province", "prefecture", "county"].includes(ruleScope) && (
-              <div className="grid three">
+              <div className="grid cols3 form">
                 <label>
-                  目标省份
+                  {copy("省份", "Province")}
                   <select value={ruleRegions.provId} onChange={(e) => { ruleRegions.setProvId(e.target.value); ruleRegions.setCityId(""); ruleRegions.setCntyId(""); }}>
-                    <option value="">选择省份</option>
+                    <option value="">{copy("选择省份", "Choose province")}</option>
                     {ruleRegions.provinces.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
                   </select>
                 </label>
@@ -358,25 +361,25 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
                   </select>
                 </label>
                 <label>
-                  目标区县
+                  {copy("区县", "District")}
                   <select value={ruleRegions.cntyId} disabled={!ruleRegions.provId || (ruleRegions.prefectures.length > 0 && !ruleRegions.cityId)} onChange={(e) => ruleRegions.setCntyId(e.target.value)}>
-                    <option value="">选择区县</option>
+                    <option value="">{copy("选择区县", "Choose district")}</option>
                     {ruleRegions.counties.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
                   </select>
                 </label>
               </div>
             )}
 
-            <div className="grid four">
-              <label>首阶单位量<input value={firstUnit} onChange={(e) => setFirstUnit(e.target.value)} /></label>
-              <label>续阶单位量<input value={extraStep} onChange={(e) => setExtraStep(e.target.value)} /></label>
-              <label>首阶销售 (CNY 分)<input value={firstSellCny} onChange={(e) => setFirstSellCny(e.target.value)} /></label>
-              <label>续阶销售 (CNY 分)<input value={extraSellCny} onChange={(e) => setExtraSellCny(e.target.value)} /></label>
+            <div className="grid cols4 form">
+              <label>{copy("首阶单位量", "First-tier units")}<input value={firstUnit} onChange={(e) => setFirstUnit(e.target.value)} /></label>
+              <label>{copy("续阶单位量", "Additional units")}<input value={extraStep} onChange={(e) => setExtraStep(e.target.value)} /></label>
+              <label>{copy("首阶售价（分）", "First-tier price (CNY cents)")}<input value={firstSellCny} onChange={(e) => setFirstSellCny(e.target.value)} /></label>
+              <label>{copy("续阶售价（分）", "Additional price (CNY cents)")}<input value={extraSellCny} onChange={(e) => setExtraSellCny(e.target.value)} /></label>
             </div>
-            <div className="grid three">
-              <label>首阶成本 (CNY 分)<input value={firstCostCny} onChange={(e) => setFirstCostCny(e.target.value)} /></label>
-              <label>续阶成本 (CNY 分)<input value={extraCostCny} onChange={(e) => setExtraCostCny(e.target.value)} /></label>
-              <label>受限/禁运说明<input value={ruleReasonZh} onChange={(e) => setRuleReasonZh(e.target.value)} placeholder="选填原因" /></label>
+            <div className="grid cols3 form">
+              <label>{copy("首阶成本（分）", "First-tier cost (CNY cents)")}<input value={firstCostCny} onChange={(e) => setFirstCostCny(e.target.value)} /></label>
+              <label>{copy("续阶成本（分）", "Additional cost (CNY cents)")}<input value={extraCostCny} onChange={(e) => setExtraCostCny(e.target.value)} /></label>
+              <label>{copy("限制说明", "Restriction note")}<input value={ruleReasonZh} onChange={(e) => setRuleReasonZh(e.target.value)} placeholder={copy("选填原因", "Optional reason")} /></label>
             </div>
 
             <div className="actions">
@@ -526,7 +529,7 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
 
       {tab === "fx" && (
         <Panel title="CNY → USD 汇率表与有效期管理（过期禁止折算）">
-          <div className="grid three">
+          <div className="grid cols3 form">
             <label>CNY / 1 USD 汇率<input value={fxRate} onChange={(e) => setFxRate(e.target.value)} /></label>
             <label>有效小时数<input type="number" min={1} max={8760} value={fxHours} onChange={(e) => setFxHours(e.target.value)} /></label>
             <label>来源说明<input value={fxSource} onChange={(e) => setFxSource(e.target.value)} /></label>
@@ -569,17 +572,17 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
       {tab === "zones" && (
         <div className="stack">
           <Panel title="新建区域组（按稳定区域键绑定省/市/区县）">
-            <div className="grid four">
+            <div className="grid cols4 form">
               <label>区域组编码<input value={zoneCode} onChange={(e) => setZoneCode(e.target.value.toUpperCase())} placeholder="ZONE_JZH" /></label>
-              <label>中文名称<input value={zoneNameZh} onChange={(e) => setZoneNameZh(e.target.value)} placeholder="江浙沪经济区" /></label>
-              <label>英文名称<input value={zoneNameEn} onChange={(e) => setZoneNameEn(e.target.value)} placeholder="JZH Metro Zone" /></label>
+              <label>{copy("中文名称", "Chinese name")}<input value={zoneNameZh} onChange={(e) => setZoneNameZh(e.target.value)} placeholder="江浙沪经济区" /></label>
+              <label>{copy("英文名称", "English name")}<input value={zoneNameEn} onChange={(e) => setZoneNameEn(e.target.value)} placeholder="JZH Metro Zone" /></label>
               <label>优先级（越小越高）<input type="number" min={1} value={zonePriority} onChange={(e) => setZonePriority(e.target.value)} /></label>
             </div>
-            <div className="grid three">
+            <div className="grid cols3 form">
               <label>
                 省份
                 <select value={zoneRegions.provId} onChange={(e) => { zoneRegions.setProvId(e.target.value); zoneRegions.setCityId(""); zoneRegions.setCntyId(""); }}>
-                  <option value="">选择省份</option>
+                  <option value="">{copy("选择省份", "Choose province")}</option>
                   {zoneRegions.provinces.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
                 </select>
               </label>
@@ -593,7 +596,7 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
               <label>
                 区县
                 <select value={zoneRegions.cntyId} disabled={!zoneRegions.provId || (zoneRegions.prefectures.length > 0 && !zoneRegions.cityId)} onChange={(e) => zoneRegions.setCntyId(e.target.value)}>
-                  <option value="">选择区县</option>
+                  <option value="">{copy("选择区县", "Choose district")}</option>
                   {zoneRegions.counties.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
                 </select>
               </label>
@@ -666,7 +669,7 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
 
       {tab === "preview" && (
         <Panel title="后台内部试算检验（支持私有模板；成本/毛利仅对具备 logistics.cost_read 权限账号可见）">
-          <div className="grid four">
+          <div className="grid cols4 form">
             <label>
               模板
               <select value={previewTplId || (templates[0]?.id ?? "")} onChange={(e) => setPreviewTplId(e.target.value)}>
@@ -676,7 +679,7 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
             <label>
               省份
               <select value={previewRegions.provId} onChange={(e) => { previewRegions.setProvId(e.target.value); previewRegions.setCityId(""); previewRegions.setCntyId(""); }}>
-                <option value="">选择省份</option>
+                <option value="">{copy("选择省份", "Choose province")}</option>
                 {previewRegions.provinces.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
               </select>
             </label>
@@ -690,12 +693,12 @@ export function AdminShippingRatesDesk({ actor }: { actor: Actor }) {
             <label>
               区县
               <select value={previewRegions.cntyId} disabled={!previewRegions.provId || (previewRegions.prefectures.length > 0 && !previewRegions.cityId)} onChange={(e) => previewRegions.setCntyId(e.target.value)}>
-                <option value="">选择区县</option>
+                <option value="">{copy("选择区县", "Choose district")}</option>
                 {previewRegions.counties.map((r) => <option key={r.id} value={r.id}>{r.name_zh}</option>)}
               </select>
             </label>
           </div>
-          <div className="grid four">
+          <div className="grid cols4 form">
             <label>实重 (kg)<input value={previewWeightKg} onChange={(e) => setPreviewWeightKg(e.target.value)} /></label>
             <label>长 (cm)<input value={previewDims.l} onChange={(e) => setPreviewDims((d) => ({ ...d, l: e.target.value }))} /></label>
             <label>宽 (cm)<input value={previewDims.w} onChange={(e) => setPreviewDims((d) => ({ ...d, w: e.target.value }))} /></label>

@@ -537,7 +537,7 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     assert.equal(missingBlock.error.code, "LOCALE_PUBLICATION_BLOCKED");
 
     // Even if `summary` exists as machine_draft / pending AI, publish-entity blocks it; once human-reviewed & different author, reviewer publishes cleanly!
-    await tplAdmin.fetch(
+    const summary = await tplAdmin.fetch(
       "/staff/admin/i18n/translations",
       {
         entity_type: "service_offer",
@@ -573,6 +573,16 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
       "POST",
       201,
     );
+    const unreviewed = await reviewer.fetch(
+      "/staff/admin/translations/publish-entity",
+      { entity_type: "service_offer", entity_id: entId, required_fields: ["title", "summary", "disclaimer"], required_locales: ["en-US"] },
+      "POST",
+      409,
+    );
+    assert.equal(unreviewed.error.code, "LOCALE_PUBLICATION_BLOCKED");
+    for (const { translation } of [f1, summary, selfDoc]) {
+      await reviewer.fetch(`/staff/admin/i18n/translations/${translation.id}/decide`, { decision: "approve" }, "POST", 200);
+    }
     const selfPub = await admin1.fetch(
       "/staff/admin/translations/publish-entity",
       {

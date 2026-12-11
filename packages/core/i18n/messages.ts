@@ -58,6 +58,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("lang.enUS", "English", "English"),
   entry("lang.zhCN", "简体中文", "简体中文"),
   entry("lang.switchLabel", "Language selector", "切换界面语言"),
+  entry("lang.saveFailed", "Language could not be saved. Try again.", "语言保存失败，请重试。"),
   entry("lang.saving", "Saving...", "保存中..."),
 
   // Workspace Context & Common Navigation
@@ -81,6 +82,22 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
     "{brand} {area} · 时区 {timeZone} · 全操作实时写入不可变审计台账",
     ["brand", "area", "timeZone"],
   ),
+
+  entry("workspace.groupOrders", "Orders & Inspections", "订单与质检"),
+  entry("workspace.groupLogistics", "Samples & Logistics", "实物与物流"),
+  entry("workspace.groupAccount", "Account", "账户"),
+  entry("workspace.groupWarehouse", "Operations", "运营作业"),
+  entry("workspace.groupAdmin", "Operations", "运营管理"),
+  entry("workspace.groupConfiguration", "Configuration", "平台配置"),
+  entry("workspace.groupMore", "More", "更多"),
+  entry("workspace.expandSidebar", "Expand sidebar", "展开侧栏菜单"),
+  entry("workspace.collapseSidebar", "Collapse sidebar", "收起侧栏菜单"),
+  entry("workspace.closeNavigation", "Close workspace navigation", "关闭工作区导航"),
+  entry("workspace.demoNoteTitle", "Demo environment", "演示环境"),
+  entry("workspace.demoNote", "Demo data is isolated from external payments, shipping and email.", "演示数据与正式收付款、物流和邮件隔离。"),
+  entry("tab.customer.shipments", "Shipments", "出库发运"),
+  entry("tab.customer.goldenSamples", "Golden Samples", "确认样"),
+  entry("workspace.account", "Account", "账户"),
 
   // Customer Tabs
   entry("tab.customer.account", "Account", "账户概览"),

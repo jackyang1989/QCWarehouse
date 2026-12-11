@@ -722,7 +722,7 @@ export async function publishEntityTranslations(db: DB, actor: Actor, rawBody: R
         blockers.push({ field_key: fieldKey, locale, status: latest?.status ?? "missing", reason: "Missing or empty translation." });
         continue;
       }
-      if (["untranslated", "queued", "stale", "failed", "machine_draft"].includes(latest.status)) {
+      if (!["approved", "published"].includes(latest.status)) {
         blockers.push({
           field_key: fieldKey,
           locale,
@@ -754,8 +754,6 @@ export async function publishEntityTranslations(db: DB, actor: Actor, rawBody: R
     await db.query(
       `update i18n_dynamic_translations
        set status = 'published',
-           approved_by = coalesce(approved_by, $2),
-           approved_at = coalesce(approved_at, now()),
            published_at = now(),
            updated_by = $2,
            updated_at = now()

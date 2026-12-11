@@ -238,6 +238,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   const zh = locale === "zh-CN";
   const searchParams = useSearchParams();
   const requestedCartId = searchParams.get("cart_id");
+  const requestedOffer = searchParams.get("offer");
 
   const [step, setStep] = useState<0 | 1 | 2>(0);
   const [loading, setLoading] = useState(true);
@@ -276,6 +277,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   const [search, setSearch] = useState("");
   const [groupFilter, setGroupFilter] = useState<string>("all");
   const [newServiceType, setNewServiceType] = useState<"inspection" | "compare" | "reference_match">("inspection");
+  const serviceEdited = useRef(false);
+  const [requestedCategory, setRequestedCategory] = useState<string>();
   const [newQty, setNewQty] = useState(3);
   const [newFullBatch, setNewFullBatch] = useState(false);
   const [newInboundQty, setNewInboundQty] = useState(20);
@@ -295,6 +298,21 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
     no_aql_certification_accepted: false,
   });
   const [confirmPriceChange, setConfirmPriceChange] = useState(false);
+
+  useEffect(() => {
+    if (!requestedOffer) return;
+    const controller = new AbortController();
+    void request("/catalog", "GET", undefined, undefined, controller.signal).then(result => {
+      if (controller.signal.aborted || serviceEdited.current) return;
+      const offers: Array<{ offer_id: string; sku_code: string; service: string; category_slug?: string }> = result.offers ?? [];
+      const offer = offers.find(row => row.offer_id === requestedOffer || row.sku_code === requestedOffer);
+      if (offer?.service === "inspection" || offer?.service === "compare" || offer?.service === "reference_match") {
+        setNewServiceType(offer.service);
+        setRequestedCategory(offer.category_slug || undefined);
+      }
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [requestedOffer]);
 
   async function inspectPendingAnonDraft(bindingsOverride?: Record<string, string>) {
     try {
@@ -830,6 +848,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (catalog?.product_types ?? []).filter((pt) => {
+      if (requestedCategory && pt.category_slug !== requestedCategory) return false;
       if (groupFilter !== "all" && pt.group_code !== groupFilter) return false;
       if (!q) return true;
       return (
@@ -838,7 +857,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
         pt.code.toLowerCase().includes(q)
       );
     });
-  }, [catalog, search, groupFilter]);
+  }, [catalog, search, groupFilter, requestedCategory]);
 
   const inactiveCategories = useMemo(
     () => (catalog?.categories ?? []).filter((c) => !c.sellable),
@@ -975,7 +994,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
             <h1>{zh ? "新建质检委托" : "Create an Inspection"}</h1>
             <p className="muted">
               {zh
-                ? "三步标准目录购物车：Select Products → Configure Inspection → Review & Pay（无需商品建档、图片、SKU 或采购单）"
+                ? "选择商品、配置质检、核对与支付。商品档案、图片、SKU 和采购单均可选填。"
                 : "3-Step Catalog Checkout: Select Products → Configure Inspection → Review & Pay (no product profile, photos, SKU, or PO required)"}
             </p>
           </div>
@@ -983,17 +1002,14 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
             <Link className="button sm ghost" href="/product-history">
               {zh ? "历史商品复用" : "Product History"}
             </Link>
-            <Link className="button sm ghost" href="/orders/new?legacy=1">
-              {zh ? "旧版模板草稿入口" : "Legacy Draft Wizard"}
-            </Link>
           </div>
         </div>
 
         <div className="row" style={{ gap: 8, flexWrap: "wrap" }} role="tablist" aria-label={zh ? "下单步骤" : "Checkout steps"}>
           {[
-            [0, zh ? "1. Select Products · 选择商品" : "1. Select Products"],
-            [1, zh ? "2. Configure Inspection · 配置质检" : "2. Configure Inspection"],
-            [2, zh ? "3. Review & Pay · 核对与支付准备" : "3. Review & Pay"],
+            [0, zh ? "1. 选择商品" : "1. Select Products"],
+            [1, zh ? "2. 配置质检" : "2. Configure Inspection"],
+            [2, zh ? "3. 核对与支付" : "3. Review & Pay"],
           ].map(([idx, label]) => (
             <button
               key={String(idx)}
@@ -1313,11 +1329,14 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                     <span className="small muted">{zh ? "服务类型" : "Service"}</span>
                     <select
                       value={newServiceType}
-                      onChange={(e) => setNewServiceType(e.target.value as "inspection" | "compare" | "reference_match")}
+                      onChange={(e) => {
+                        serviceEdited.current = true;
+                        setNewServiceType(e.target.value as "inspection" | "compare" | "reference_match");
+                      }}
                     >
-                      <option value="inspection">{zh ? "标准验货 (Inspection)" : "Standard Inspection"}</option>
-                      <option value="compare">{zh ? "样品横向对比 (Compare)" : "Side-by-Side Compare"}</option>
-                      <option value="reference_match">{zh ? "确认样匹配 (Golden Match)" : "Golden Sample Match"}</option>
+                      <option value="inspection">{zh ? "标准验货" : "Standard Inspection"}</option>
+                      <option value="compare">{zh ? "样品横向对比" : "Side-by-Side Compare"}</option>
+                      <option value="reference_match">{zh ? "确认样匹配" : "Golden Sample Match"}</option>
                     </select>
                   </label>
                   <label className="stack-xs">
@@ -1355,6 +1374,9 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                   )}
                 </div>
 
+                {requestedCategory && <button type="button" className="button sm" onClick={() => setRequestedCategory(undefined)}>
+                  {zh ? "查看所有品类" : "Show all categories"}
+                </button>}
                 {newServiceType === "reference_match" && (
                   <div className="card flat stack-xs" style={{ padding: 12 }}>
                     <strong>{zh ? "选择有效确认样基准 (228A 契约门禁)" : "Select Callable Golden Sample Benchmark"}</strong>

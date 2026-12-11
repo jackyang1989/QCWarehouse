@@ -73,6 +73,8 @@ const CUSTOMER_TAB_KEYS: Record<string, string> = {
   "/cart": "tab.customer.cart",
   "/product-history": "tab.customer.productHistory",
   "/addresses": "tab.customer.addresses",
+  "/shipments": "tab.customer.shipments",
+  "/golden-samples": "tab.customer.goldenSamples",
   "/parcels": "tab.customer.parcels",
   "/items": "tab.customer.items",
   "/reports": "tab.customer.reports",
@@ -148,8 +150,8 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   const canonicalPublicPath=publicPage&&(path==="/zh"||path.startsWith("/zh/"))?(path.slice(3)||"/"):path;
   const staffPermsLoad=useLoad(isStaff&&a?.kind==="staff"?"/staff/me/effective-permissions":null);
   const effectivePermissions=staffPermsLoad.data?.permissions as string[]|undefined;
-  const warehouseLinks=a?.kind==="staff"?staffTabs("warehouse",a.roles,effectivePermissions):[];
-  const adminLinks=a?.kind==="staff"?staffTabs("admin",a.roles,effectivePermissions):[];
+  const warehouseLinks=a?.kind==="staff"?staffTabs("warehouse",a.roles,effectivePermissions,locale):[];
+  const adminLinks=a?.kind==="staff"?staffTabs("admin",a.roles,effectivePermissions,locale):[];
   const localizedCustomerTabs:[string,string][]=customerTabs.map(([href,label])=>[
     href,
     CUSTOMER_TAB_KEYS[href]?t(locale,CUSTOMER_TAB_KEYS[href]):label,
@@ -251,7 +253,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="customer-shipments") content=<CustomerShipmentsDesk key={a.id}/>;
   else if(route.view==="customer-golden-samples") content=<CustomerGoldenSamplesDesk key={a.id}/>;
   else if(route.view==="new-order") {
-    const legacyMode=/[?&](?:draft|offer|legacy)=/.test(target);
+    const legacyMode=/[?&](?:draft|legacy)=/.test(target);
     content=legacyMode
       ? <NewOrder key={a.id+target} customerId={a.id} demo={demo}/>
       : <CustomerInspectionCart key={a.id+target} customerId={a.id}/>;
@@ -315,7 +317,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
         <WorkspaceNotificationBell area={route.area as "customer"|"warehouse"|"admin"} actor={a} locale={locale}/>
         <WorkspaceLanguageSwitcher locale={locale}/>
         {!isStaff&&a.kind==="customer"&&<Link className="workspace-account" href="/account/security" aria-current={path==="/account/security"?"page":undefined}>
-          <strong title={customerAccount}>{customerAccount??"Account"}</strong>
+          <strong title={customerAccount}>{customerAccount??t(locale,"workspace.account")}</strong>
           <span>{t(locale,"workspace.securityLink")}</span>
         </Link>}
         {isStaff && staffRoleSummary && <Tag tone="blue">{t(locale,"workspace.rolePrefix",{roles:staffRoleSummary})}</Tag>}

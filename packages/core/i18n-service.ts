@@ -545,6 +545,21 @@ export async function decideDynamicTranslation(
       "Separation of duties forbids author from approving or publishing their own translation.",
       403,
     );
+    if (input.decision === "publish") {
+      guard(
+        existing.status === "approved",
+        "LOCALE_PUBLICATION_BLOCKED",
+        "Approve this translation revision before publishing it.",
+        409,
+      );
+    } else {
+      guard(
+        ["human_draft", "machine_draft", "pending_review"].includes(existing.status),
+        "RECORD_CONFLICT",
+        "Only a draft or a translation pending review can be approved.",
+        409,
+      );
+    }
   }
 
   const nextStatus =

@@ -5,6 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Action, checked, CodeButton, DateInput, DefectAnnotator, type DefectAnnotation, Empty, ErrorBlock, Field, FileInput, Form, MediaButton, ModalDrawer, Panel, Photo, request, RequestError, Select, StaffObjectDrawer, type StaffObjectTarget, stamp, Table, Tag, text, upload, useLoad, usd, type Row } from "./ui";
 import { switchDemoPortal } from "./chrome";
+import { useLocale } from "./i18n-client";
 import { staffTabs } from "../packages/core/portal-routes";
 import {
   AdminTabs,
@@ -61,6 +62,8 @@ function formatLogisticsErrorZh(code?:string|null) {
 }
 const options=(rows:Row[],name="code")=>rows.map(r=>({id:r.id,label:String(r[name])}));
 export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;demo?:boolean}) {
+  const {locale}=useLocale();
+  const copy=(en:string,zh:string)=>locale==="zh-CN"?zh:en;
   const {data,error,reload}=useLoad("/staff/desk"),carriers=useLoad("/carriers");
   const [lookup,setLookup]=useState<{tracking:string;carrier:string;result:Row;context?:Row}>();
   const [receiving,setReceiving]=useState(false);
@@ -128,8 +131,8 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
   },[path]);
 
   if(error)return <ErrorBlock error={error}/>;
-  if(!data)return <p>正在加载工作台…</p>;
-  const availableLinks=staffTabs("warehouse",actor.roles);
+  if(!data)return <p>{copy("Loading workbench…","正在加载工作台…")}</p>;
+  const availableLinks=staffTabs("warehouse",actor.roles,undefined,locale);
   const canReceive=actor.roles.some((r:string)=>["receiver","warehouse_admin","super_admin"].includes(r));
   const canIntakeWrite=actor.roles.some((r:string)=>["receiver","warehouse_admin"].includes(r));
   const canPrintLabels=actor.roles.some((r:string)=>["receiver","warehouse_admin","super_admin"].includes(r));
@@ -158,7 +161,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
   });
   const groups=Object.values(filteredTasks.reduce((g:Record<string,Row[]>,t:Row)=>{(g[t.order_id]??=[]).push(t);return g;},{})) as Row[][];
   const heading={
-    overview:["仓库总览","按登录员工岗位角色展示实时精确作业待办、签收催查、质检与出库队列。"],
+    overview:[copy("Warehouse overview","仓库总览"),copy("View the receiving, inspection and dispatch work assigned to your role.","查看本岗位的收货、质检与出库待办。")],
     intake:["收货入库","快递公司签收不等于 QC Warehouse 仓库实收。记录外箱、开箱照片与逐件实物后才能确认。"],
     packages:["包裹详情","实物包裹与原始运单、入库事务分别保存。"],
     samples:["样品识别与建档","客户物件标识与委托明细独立管理，支持快速筛选与核身。"],
@@ -169,23 +172,23 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
   }[current]??["仓库总览","实物、证据、费用与物流是不同的业务事实。"];
   const m=data.metrics??{};
   const intakeMetrics:[string,string,number,string][]=[
-    ["/wh/logistics","签收未实收",Number(m.delivered_unreceived_count??0),"承运商妥投待扫码入库"],
-    ["/wh/intake#intake-unpack","待拆包包裹",Number(m.unpacked_pending_count??0),"已核收待逐件建档"],
-    ["/wh/packages","无主待认领",Number(m.unmatched_parcel_count??0),"缺专属收件码或未绑定"],
-    ["/wh/samples","待核身绑定",Number(m.pending_id_count??0),"在库待绑定订单/SKU"],
-    ["/wh/storage","待封存留样",Number(m.pending_reference_count??0),"待移入专柜/盘点 ("+Number(m.active_stocktakes_count??0)+"进行中)"],
-    ["/wh/packages","已隔离异常包",Number(m.quarantined_packages_count??0),"待主管或客服介入"],
+    ["/wh/logistics",copy("Awaiting warehouse receipt","签收未实收"),Number(m.delivered_unreceived_count??0),"承运商妥投待扫码入库"],
+    ["/wh/intake#intake-unpack",copy("Awaiting unpacking","待拆包包裹"),Number(m.unpacked_pending_count??0),"已核收待逐件建档"],
+    ["/wh/packages",copy("Unclaimed parcels","无主待认领"),Number(m.unmatched_parcel_count??0),"缺专属收件码或未绑定"],
+    ["/wh/samples",copy("Awaiting identification","待核身绑定"),Number(m.pending_id_count??0),"在库待绑定订单/SKU"],
+    ["/wh/storage",copy("Samples awaiting storage","待封存留样"),Number(m.pending_reference_count??0),"待移入专柜/盘点 ("+Number(m.active_stocktakes_count??0)+"进行中)"],
+    ["/wh/packages",copy("Quarantined parcels","已隔离异常包"),Number(m.quarantined_packages_count??0),"待主管或客服介入"],
   ];
   const qcMetrics:[string,string,number,string][]=[
     ...(canViewTasks?[
-      ["/wh/inspection","待领取任务",Number(m.ready_task_count??0),`在检 ${m.in_progress_task_count??0} / 活跃总计 ${m.total_active_task_count??0}`] as [string,string,number,string],
-      ["/wh/inspection","QA 退回 / SLA超时",Number(m.returned_task_count??0)+Number(m.overdue_task_count??0),`退回 ${m.returned_task_count??0} / 超时 ${m.overdue_task_count??0}`] as [string,string,number,string],
+      ["/wh/inspection",copy("Unclaimed inspections","待领取任务"),Number(m.ready_task_count??0),copy(`${m.in_progress_task_count??0} in progress · ${m.total_active_task_count??0} active`, `在检 ${m.in_progress_task_count??0} · 活跃总计 ${m.total_active_task_count??0}`)] as [string,string,number,string],
+      ["/wh/inspection",copy("Returned or overdue","QA 退回 / SLA超时"),Number(m.returned_task_count??0)+Number(m.overdue_task_count??0),copy(`${m.returned_task_count??0} returned · ${m.overdue_task_count??0} overdue`, `退回 ${m.returned_task_count??0} · 超时 ${m.overdue_task_count??0}`)] as [string,string,number,string],
     ]:[]),
     ...(canReview?[
-      ["/wh/review","待 QA 复核",Number(m.pending_qa_count??0),"独立审核后生成客户报告"] as [string,string,number,string],
+      ["/wh/review",copy("Awaiting QA","待 QA 复核"),Number(m.pending_qa_count??0),"独立审核后生成客户报告"] as [string,string,number,string],
     ]:[]),
     ...(canShip?[
-      ["/wh/dispatch","待处理出库",Number(m.actionable_dispatch_count??0),"待报价 / 待付款 / 待打包交接"] as [string,string,number,string],
+      ["/wh/dispatch",copy("Dispatch work","待处理出库"),Number(m.actionable_dispatch_count??0),"待报价 / 待付款 / 待打包交接"] as [string,string,number,string],
     ]:[]),
   ];
   const overviewMetrics=[...(canReceive?intakeMetrics:[]),...qcMetrics];
@@ -299,21 +302,21 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
   const safeSmpPage=Math.min(samplePage,smpTotalPages);
   const smpSlice=filteredSamples.slice((safeSmpPage-1)*SMP_PER_PAGE,safeSmpPage*SMP_PER_PAGE);
 
-  return <><div className="page-head row"><div><p className="eyebrow">WAREHOUSE OPERATIONS</p><h1>{heading[0]}</h1><p className="muted">{heading[1]}</p></div>
+  return <><div className="page-head row"><div><h1>{heading[0]}</h1><p className="muted">{heading[1]}</p></div>
     {current==="overview"&&<div className="head-actions">
-      <Link className="button primary" href="/wh/scan">扫码工作台</Link>
-      {canIntakeWrite?<Link className="button" href="/wh/intake">收货入库</Link>:canReceive&&<Link className="button" href="/wh/packages">包裹台账</Link>}
-      {canViewTasks&&<Link className="button" href="/wh/inspection">{canInspect?"检查队列":"质检监督"}</Link>}
-      {canReview&&<Link className="button" href="/wh/review">{canReviewWrite?"QA 复核":"复核监督"}</Link>}
-      {canShip&&<Link className="button" href="/wh/dispatch">{canShipWrite?"出库交接":"出库监督"}</Link>}
+      <Link className="button primary" href="/wh/scan">{copy("Scanner","扫码工作台")}</Link>
+      {canIntakeWrite?<Link className="button" href="/wh/intake">{copy("Receiving","收货入库")}</Link>:canReceive&&<Link className="button" href="/wh/packages">{copy("Parcels","包裹台账")}</Link>}
+      {canViewTasks&&<Link className="button" href="/wh/inspection">{canInspect?copy("Inspection queue","检查队列"):copy("Inspection oversight","质检监督")}</Link>}
+      {canReview&&<Link className="button" href="/wh/review">{canReviewWrite?copy("QA review","QA 复核"):copy("Review oversight","复核监督")}</Link>}
+      {canShip&&<Link className="button" href="/wh/dispatch">{canShipWrite?copy("Dispatch","出库交接"):copy("Dispatch oversight","出库监督")}</Link>}
     </div>}
   </div>
     {demo&&<div className="row flexwrap" role="region" aria-label="演示员工角色切换" style={{marginBottom:16,justifyContent:"flex-start",gap:10}}>
-      <span className="label-inline">演示员工角色</span>
+      <span className="label-inline">{copy("Demo employee role","演示员工角色")}</span>
       <select
         className="input"
         style={{width:170}}
-        aria-label="演示员工角色"
+        aria-label={copy("Demo employee role","演示员工角色")}
         value={activeRoleKey}
         onChange={e=>{
           const map:Record<string,[string,string]>={
@@ -327,27 +330,25 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
           void switchDemoPortal(dest,email);
         }}
       >
-        <option value="receiving">收货员</option>
-        <option value="inspector">检查员</option>
-        <option value="reviewer">复核员</option>
+        <option value="receiving">{copy("Receiver","收货员")}</option>
+        <option value="inspector">{copy("Inspector","检查员")}</option>
+        <option value="reviewer">{copy("Reviewer","复核员")}</option>
         <option value="warehouse">仓管</option>
         <option value="admin">超级管理员</option>
       </select>
-      <Tag tone="yellow">本地演示切换服务端员工会话</Tag>
+      <Tag tone="yellow">{copy("Changes the demo employee session","本地演示切换服务端员工会话")}</Tag>
     </div>}
     {current==="overview"&&<>
-      <div className="stats" aria-label="仓库作业摘要">{overviewMetrics.map(([href,title,value,detail])=>
+      <div className="stats" aria-label={copy("Warehouse workload","仓库作业摘要")}>{overviewMetrics.map(([href,title,value,detail])=>
         <Link className="stat" href={href} key={title}><span className="label">{title}</span><strong className="value">{value}</strong><small className="detail">{detail}</small></Link>)}</div>
       <div className="grid cols2">
-        <Panel title="本岗位今日作业队列" subtitle="严格按当前岗位权限裁剪可见队列与可执行动作，避免越权或盲目跳转。">
-          <Table headers={["对象 / 订单","客户 / 责任人","运单 / 库位 / SLA","状态 / 阻塞","下一步"]} rows={todayRows} empty="本岗位当前暂无待处理作业。"/>
+        <Panel title={copy("Today’s work for your role","本岗位今日作业队列")}>
+          <Table headers={locale==="zh-CN"?["对象 / 订单","客户 / 责任人","运单 / 库位 / SLA","状态 / 阻塞","下一步"]:["Object / order","Customer / assignee","Tracking / location / SLA","Status","Next action"]} rows={todayRows} empty={copy("There is no pending work for this role.","本岗位当前暂无待处理作业。")}/>
         </Panel>
-        <Panel title="本岗位开放工作台入口">
+        <Panel title={copy("Workbenches","可用工作台")}>
           <div className="grid cols2">
             {availableLinks.filter(([href])=>href!=="/wh").map(([href,name])=><Link className="button sm" key={href} href={href}>{name}</Link>)}
           </div>
-          <hr className="sep"/>
-          <div className="line-note">员工端所有页面与写入权限严格与服务端 RBAC / OpenAPI 契约对齐；只读角色禁止执行写操作。</div>
         </Panel>
       </div>
     </>}

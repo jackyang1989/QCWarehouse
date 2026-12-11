@@ -437,6 +437,7 @@ test("3. Real public catalog, offer form-schema, task compiler, bilingual overla
   );
   const reviewer = new Client();
   await reviewer.loginWithMfa("reviewer@qcw.test");
+  await reviewer.fetch(`/staff/admin/i18n/translations/${manualTrans.translation.id}/decide`, { decision: "approve" });
   await reviewer.fetch(`/staff/admin/i18n/translations/${manualTrans.translation.id}/decide`, {
     decision: "publish",
   });

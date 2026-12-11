@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { useLocale } from "./locale-context";
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 export type Row=Record<string,any>;
@@ -73,7 +73,7 @@ async function withUploadRetry<T>(fn:()=>Promise<T>,attempts=3):Promise<T> {
 }
 export async function upload(file:FormDataEntryValue|null,kind:string,scope?:Record<string,string>):Promise<string> {
   if(!(file instanceof File) || !file.size) {
-    const zh=typeof location!=="undefined"&&isStaffPath(location.pathname);
+    const zh=browserUsesChinese();
     throw new Error(zh?"请选择照片。":"Please choose a photo.");
   }
   const {bytes,mime}=await compressImageClient(file);
@@ -98,12 +98,11 @@ export async function upload(file:FormDataEntryValue|null,kind:string,scope?:Rec
   await withUploadRetry(()=>request(`/media/${ticket.media_id}/complete`,"POST",{},completedIdempotency));
   return ticket.media_id;
 }
-function isStaffPath(p?:string|null) {
-  return Boolean(p&&(p.startsWith("/wh")||p.startsWith("/admin")||p.startsWith("/staff")));
+function browserUsesChinese() {
+  return typeof document !== "undefined" && document.documentElement.lang === "zh-CN";
 }
-function useIsStaffLocale() {
-  const pathname=usePathname();
-  return isStaffPath(pathname);
+function useIsChinese() {
+  return useLocale().locale === "zh-CN";
 }
 export const usd=(c:number)=>new Intl.NumberFormat("en-US",{style:"currency",currency:"USD"}).format(c/100);
 export function QuoteCountdown({expiresAt}:{expiresAt?:string}) {
@@ -125,7 +124,7 @@ export const stamp=(t?:string,zhOverride?:boolean,timeZone?:string)=>{
   if(!t)return "—";
   const d=new Date(t);
   if(Number.isNaN(d.getTime()))return "—";
-  const zh=zhOverride??(typeof location!=="undefined"&&isStaffPath(location.pathname));
+  const zh=zhOverride??(browserUsesChinese());
   return new Intl.DateTimeFormat(zh?"zh-CN":"en-US",{
     year:"numeric",month:zh?"2-digit":"short",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false,timeZone,
   }).format(d);
@@ -150,7 +149,7 @@ export function DateInput({
 }:{
   name:string;mode?:"date"|"datetime";defaultValue?:string;required?:boolean;ariaLabelledBy?:string;onValueChange?:(v:string)=>void;
 }) {
-  const zh=useIsStaffLocale();
+  const zh=useIsChinese();
   const [val,setValState]=useState(String(defaultValue??""));
   const setVal=(next:string)=>{setValState(next);onValueChange?.(next);};
   const [open,setOpen]=useState(false);
@@ -312,7 +311,7 @@ export function DateInput({
 export function FileInput({name="photo",accept="image/jpeg,image/png,image/webp,image/heic",required=false,capture,multiple=false}:{
   name?:string;accept?:string;required?:boolean;capture?:"user"|"environment";multiple?:boolean;
 }) {
-  const zh=useIsStaffLocale();
+  const zh=useIsChinese();
   const [fileName,setFileName]=useState("");
   return <span className="file-picker">
     <span className="file-picker-btn">{zh?(multiple?"选择多张照片":"选择文件"):(multiple?"Choose photos":"Choose file")}</span>
@@ -410,14 +409,14 @@ export function Field({label,name,type="text",value,required=true,min,max,step}:
   return <label>{label}<input name={name} type={type} defaultValue={value} required={required} min={min} max={max} step={step}/></label>;
 }
 export function Select({name,label,choices,required=true,value}:{name:string;label:string;choices:{id:string;label:string}[];required?:boolean;value?:string}) {
-  const zh=useIsStaffLocale();
+  const zh=useIsChinese();
   return <label>{label}<select name={name} required={required} defaultValue={value??""}>
     <option value="">{required?(zh?"— 请选择 —":"— Select —"):(zh?"— 全部 / 不限 —":"— Optional —")}</option>
     {choices.map(x=><option key={x.id} value={x.id}>{x.label}</option>)}
   </select></label>;
 }
 export function Photo({name="photo",label}:{name?:string;label?:string}) {
-  const zh=useIsStaffLocale();
+  const zh=useIsChinese();
   return <label>{label??(zh?"现场照片":"Photo evidence")}<FileInput name={name} accept="image/jpeg,image/png,image/webp,image/heic" capture="environment" required/></label>;
 }
 export function Panel({title,subtitle,badge,children,id}:{title:ReactNode;subtitle?:ReactNode;badge?:ReactNode;children:ReactNode;id?:string}) {
@@ -436,7 +435,7 @@ export function Tag({children,tone}:{children:ReactNode;tone?:"green"|"yellow"|"
   return <span className={`tag${auto?" "+auto:""}`}>{children}</span>;
 }
 export function ErrorBlock({error}:{error:string}) {
-  const zh=useIsStaffLocale();
+  const zh=useIsChinese();
   const display = zh && (error === "This action requires staff permission." || error === "This action requires a different role.")
     ? "当前员工账号未分配执行该操作的岗位角色权限（按职责分离与最小权限控制拦截）。"
     : error;
@@ -463,7 +462,7 @@ export function ModalDrawer({
 }:{
   open:boolean;onClose:()=>void;title:ReactNode;subtitle?:ReactNode;centered?:boolean;wide?:boolean;compact?:boolean;footer?:ReactNode;children:ReactNode;
 }) {
-  const zh=useIsStaffLocale();
+  const zh=useIsChinese();
   const headingId=useId(),descriptionId=useId();
   const closeButton=useRef<HTMLButtonElement>(null);
   useEffect(()=>{
@@ -515,7 +514,7 @@ export function MediaLightbox({
 }:{
   ids:string[];labels?:string[];annotations?:DefectAnnotation[];initialIndex?:number;onClose:()=>void;
 }) {
-  const zh=useIsStaffLocale();
+  const zh=useIsChinese();
   const [idx,setIdx]=useState(()=>Math.min(Math.max(0,initialIndex),Math.max(0,ids.length-1)));
   const [zoomed,setZoomed]=useState(false);
   const [showOverlay,setShowOverlay]=useState(true);
@@ -635,7 +634,7 @@ export function MediaButton({
 }:{
   ids:string[];labels?:string[];annotations?:DefectAnnotation[];label?:ReactNode;sm?:boolean;
 }) {
-  const zh=useIsStaffLocale();
+  const zh=useIsChinese();
   const [openIdx,setOpenIdx]=useState<number|null>(null);
   if(!ids?.length)return null;
   const annSuffix=annotations?.length?(zh?` · ${annotations.length}处标注`:` · ${annotations.length} marker(s)`):"";

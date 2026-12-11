@@ -141,7 +141,7 @@ test("PKG-3 Wave 17 (TASK-190): Full-site i18n platform, preferences, /zh SSR & 
     assert.doesNotMatch(formatted, /CN¥|RMB|￥/);
   });
 
-  await suite.test("I02: three independent preferences, staff default zh-CN ignoring English Accept-Language & future locale isolation", async () => {
+  await suite.test("I02: three independent preferences, browser UI language and staff Chinese fallback & future locale isolation", async () => {
     const customer = new Client();
     await customer.login("customer@qcw.test");
     const admin = new Client();
@@ -158,11 +158,11 @@ test("PKG-3 Wave 17 (TASK-190): Full-site i18n platform, preferences, /zh SSR & 
     assert.equal(fr.enabled, false);
     assert.equal(fr.selectable, false);
 
-    // Staff defaults to zh-CN even when Accept-Language is en-US
+    // Staff UI follows a supported browser language when the account has no saved choice.
     const staffPrefsDefault = await admin.fetch("/me/locale-preferences", undefined, "GET", 200, {
       "accept-language": "en-US,en;q=0.9",
     });
-    assert.equal(staffPrefsDefault.ui_locale, "zh-CN");
+    assert.equal(staffPrefsDefault.ui_locale, "en-US");
     assert.equal(staffPrefsDefault.notification_locale, "zh-CN");
     assert.equal(staffPrefsDefault.report_locale, "en-US");
 
@@ -220,7 +220,7 @@ test("PKG-3 Wave 17 (TASK-190): Full-site i18n platform, preferences, /zh SSR & 
         surface: "staff",
         acceptLanguageHeader: "en-US,en;q=0.9",
       }).uiLocale,
-      "zh-CN",
+      "en-US",
     );
     assert.equal(
       resolveAccountLocalePreferences({
@@ -372,6 +372,12 @@ test("PKG-3 Wave 17 (TASK-190): Full-site i18n platform, preferences, /zh SSR & 
     assert.equal(snapDenied.error.code, "FORBIDDEN");
 
     // Super admin approves & publishes + locks human translation
+    const beforeApproval = await admin.fetch(
+      `/staff/admin/i18n/translations/${transId}/decide`,
+      { decision: "publish" }, "POST", 409,
+    );
+    assert.equal(beforeApproval.error.code, "LOCALE_PUBLICATION_BLOCKED");
+    await admin.fetch(`/staff/admin/i18n/translations/${transId}/decide`, { decision: "approve" }, "POST", 200);
     const published = await admin.fetch(
       `/staff/admin/i18n/translations/${transId}/decide`,
       { decision: "publish" },
@@ -464,6 +470,7 @@ test("PKG-3 Wave 17 (TASK-190): Full-site i18n platform, preferences, /zh SSR & 
       "POST",
       201,
     );
+    await admin.fetch(`/staff/admin/i18n/translations/${v2.translation.id}/decide`, { decision: "approve" }, "POST", 200);
     await admin.fetch(
       `/staff/admin/i18n/translations/${v2.translation.id}/decide`,
       { decision: "publish" },

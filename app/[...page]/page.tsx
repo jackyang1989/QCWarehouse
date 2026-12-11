@@ -97,8 +97,8 @@ export default async function Page({params,searchParams}:{params:Promise<{page:s
     const staff=route.view==="staff-login";
     if(!staff&&actor?.kind==="customer") redirect(customerNext??"/account");
     if(route.view==="onboarding"&&!jar.has("qcw_onboarding")) redirect(withDestination("/login",customerNext));
-    const accessLocale=staff?"zh-CN":resolveAccountLocalePreferences({
-      surface:"public",
+    const accessLocale=resolveAccountLocalePreferences({
+      surface:staff?"staff":"public",
       manualPreference:jar.get("qcw_locale")?.value??null,
       acceptLanguageHeader:hdrs.get("accept-language"),
     }).uiLocale;

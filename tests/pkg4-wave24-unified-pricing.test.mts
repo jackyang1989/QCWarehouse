@@ -523,6 +523,7 @@ test("3. T01 PRICE_CHANGED, T30 historical lock protection, batch-adjust preview
     "POST",
     201,
   );
+  await reviewer.fetch(`/staff/admin/i18n/translations/${dynTrans.translation.id}/decide`, { decision: "approve" });
   await reviewer.fetch(`/staff/admin/i18n/translations/${dynTrans.translation.id}/decide`, { decision: "publish" });
   const cat2 = await anon.fetch("/catalog");
   assert.equal(cat2.pricing_catalog.book_version, 2);
@@ -906,6 +907,7 @@ test("5. Scheduled future effective_from, revoke version, persistent 409 QUOTE_E
     "POST",
     201,
   );
+  await reviewer.fetch(`/staff/admin/i18n/translations/${staleTrans.translation.id}/decide`, { decision: "approve" });
   await reviewer.fetch(`/staff/admin/i18n/translations/${staleTrans.translation.id}/decide`, { decision: "publish" });
   const catFallback = await anon.fetch("/catalog");
   assert.equal(catFallback.pricing_catalog.name_en, "Apparel Unified Policy Book");

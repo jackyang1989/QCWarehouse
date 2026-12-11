@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useLocale } from "./i18n-client";
 import { useSearchParams } from "next/navigation";
 import { useState } from "react";
 import type { Actor } from "../packages/core/common";
@@ -91,12 +92,14 @@ function UpdatesTable({
   onRead: () => void;
   onSelect?: (id: string) => void;
 }) {
+  const { locale } = useLocale();
+  const copy = (en:string, zh:string)=>locale==="zh-CN"?zh:en;
   const stamp = useWorkspaceStamp();
   return (
     <>
       {notices.length ? (
         <Table
-          headers={["Update", "Channels", "Received", "Status", ""]}
+          headers={locale==="zh-CN"?["消息","渠道","收到时间","状态",""]:["Update","Channels","Received","Status",""]}
           rows={notices.map((notice) => {
             const href = customerHrefForNotice(notice);
             const title = (notice.title_snapshot as string | null) ?? noticeTitles[notice.template] ?? "Account update";
@@ -137,7 +140,7 @@ function UpdatesTable({
                 )}
               </div>,
               stamp(notice.created_at),
-              notice.read_at ? "Read" : "Unread",
+              notice.read_at ? copy("Read", "已读") : copy("Unread", "未读"),
               <div className="actions">
                 {onSelect && (
                   <button type="button" className="button sm" onClick={() => onSelect(String(notice.id))}>
@@ -171,17 +174,18 @@ function UpdatesTable({
           })}
         />
       ) : (
-        <Empty>No updates yet.</Empty>
+        <Empty>{copy("No updates yet.", "暂无消息。")}</Empty>
       )}
     </>
   );
 }
 
 export function RecentUpdates({ notices, onRead }: { notices: Row[]; onRead: () => void }) {
+  const { locale } = useLocale();
   return (
-    <Panel title="Recent activity">
+    <Panel title={locale==="zh-CN"?"最近动态":"Recent activity"}>
       <UpdatesTable notices={notices.slice(0, 5)} onRead={onRead} />
-      <Link href="/account/notifications">View all notifications →</Link>
+      <Link href="/account/notifications">{locale==="zh-CN"?"查看全部消息 →":"View all notifications →"}</Link>
     </Panel>
   );
 }

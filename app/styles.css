@@ -3230,3 +3230,65 @@ button.admin-tab.active .admin-tab-count {
     max-width: 100%;
   }
 }
+
+.locale-select {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.locale-select select {
+  min-height: 2.5rem;
+  padding: 0 0.65rem;
+  color: inherit;
+  background: var(--surface, #fff);
+  border: 1px solid var(--line, #cad4e5);
+  border-radius: 0.55rem;
+  font: inherit;
+  font-size: 0.875rem;
+}
+
+.address-book-layout {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+.address-book-editor :is(input, select, textarea) {
+  min-width: 0;
+}
+
+.address-book-editor input[type="checkbox"] {
+  flex: 0 0 auto;
+}
+
+@media (max-width: 900px) {
+  .address-book-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.translation-text {
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.translation-text p {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.translation-comparison {
+  margin: 12px 0;
+}
+
+@media (max-width: 700px) {
+  .grid.translation-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

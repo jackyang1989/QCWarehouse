@@ -390,7 +390,7 @@ test("TASK-190A: fixed vs dynamic resources, stale detection, historical snapsho
   );
 });
 
-test("TASK-190A: 3 independent preference tiers, staff zh-CN default, SSR hreflang & OAuth return preservation", () => {
+test("TASK-190A: 3 independent preference tiers, browser language preference, SSR hreflang & OAuth return preservation", () => {
   // Public route explicit URL wins over cookie/Accept-Language without causing redirect loop.
   const pubZh = resolveAccountLocalePreferences({
     surface: "public",
@@ -411,12 +411,14 @@ test("TASK-190A: 3 independent preference tiers, staff zh-CN default, SSR hrefla
   assert.equal(customerPrefs.notificationLocale, "en-US");
   assert.equal(customerPrefs.reportLocale, "en-US");
 
-  // Staff portal defaults to zh-CN and refuses to auto-switch to en-US just from Accept-Language (§53.2).
+  // Browser language applies before any saved preference. The staff fallback is Chinese.
   const staffDefault = resolveAccountLocalePreferences({
     surface: "staff",
     acceptLanguageHeader: "en-US,en;q=0.9",
   });
-  assert.equal(staffDefault.uiLocale, "zh-CN");
+  assert.equal(staffDefault.uiLocale, "en-US");
+  assert.equal(resolveAccountLocalePreferences({ surface: "staff" }).uiLocale, "zh-CN");
+  assert.equal(resolveAccountLocalePreferences({ surface: "staff", acceptLanguageHeader: "en-US", manualPreference: "zh-CN" }).uiLocale, "zh-CN");
 
   // Routing / SSR metadata & hreflang integrity.
   assert.deepEqual(resolveLocalizedPublicPath("/zh/catalog"), { locale: "zh-CN", canonicalBasePath: "/catalog" });

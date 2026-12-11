@@ -1,14 +1,8 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { useLocale } from "./i18n-client";
 import { Empty, ErrorBlock, Panel, request, RequestError, Table, Tag, useLoad, type Row } from "./ui";
-
-const ADDRESS_TYPE_LABELS: Record<string, string> = {
-  freight_forwarder: "Freight Forwarder",
-  supplier_return: "Supplier Return Address",
-  other_domestic: "Other Domestic Address",
-  international_billing: "International Billing / Overseas",
-};
 
 type RegionOption = {
   id: string;
@@ -20,6 +14,16 @@ type RegionOption = {
 };
 
 export function CustomerAddressBookPage({ customerId }: { customerId: string }) {
+  const { locale } = useLocale();
+  const copy = (en: string, zh: string) => locale === "zh-CN" ? zh : en;
+  const addressTypes: Record<string, string> = {
+    freight_forwarder: copy("Freight forwarder", "集运仓"),
+    supplier_return: copy("Supplier return", "退商家地址"),
+    other_domestic: copy("Other domestic address", "其他国内地址"),
+    international_billing: copy("International billing", "境外账单地址"),
+  };
+  const regionLabel = (region: RegionOption) => locale === "en-US" && region.name_en
+    ? `${region.name_zh} (${region.name_en})` : region.name_zh;
   const [typeFilter, setTypeFilter] = useState<string>("");
   const [includeArchived, setIncludeArchived] = useState<boolean>(false);
   const queryUrl = `/me/addresses?${new URLSearchParams({
@@ -270,41 +274,42 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
   return (
     <section key={customerId} style={{ display: "grid", gap: 14 }}>
       <Panel
-        title="PAGE-C26 · Address Book & Shipping Snapshots"
-        subtitle="Manage multiple Freight Forwarder, Supplier Return, Domestic Delivery, and International Billing addresses. Editing or archiving preserves historical dispatch and quote snapshots verbatim."
+        title={copy("Address book", "地址簿")}
+        subtitle={copy("Manage addresses for forwarding, returns, domestic delivery and international billing.", "管理集运仓、退商家、国内寄送及境外账单地址。")}
       >
         <div className="notice small">
-          <strong>Forwarder Identifier Preservation:</strong> Paste your complete Chinese forwarder instructions directly. Any member code stays verbatim inside the <strong>Recipient Name</strong> or <strong>Detail Address</strong> (no separate mandatory Member ID column).
+          {copy("Paste the full Chinese address. Keep any forwarder code where it appears in the original text.", "可直接粘贴完整中文地址。请把集运编号保留在原文的位置。")}
         </div>
         {notice && <div className="notice" style={{ marginTop: 8 }}>{notice}</div>}
         {formError && <ErrorBlock error={formError.message} />}
         {listLoad.error && <ErrorBlock error={listLoad.error} />}
       </Panel>
 
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(340px, 1.15fr) minmax(320px, 1fr)", gap: 14, alignItems: "start" }}>
+      <div className="address-book-layout" data-page-id="PAGE-C26">
         <Panel
-          title={editingId ? "Edit Address Book Entry (Creates New Snapshot Revision)" : "Add New Address / Paste Chinese Shipping Info"}
+          title={editingId ? copy("Edit address", "编辑地址") : copy("Add an address", "新增地址")}
         >
-          <div style={{ display: "grid", gap: 10 }}>
+          <div className="form address-book-editor">
             <div>
-              <label className="small muted">Smart Paste Chinese Address (Optional multi-line or single-line text)</label>
+              <label htmlFor="address-book-paste">{copy("Smart Paste Chinese Address (Optional multi-line or single-line text)","粘贴中文地址（选填）")}</label>
               <textarea
+                id="address-book-paste"
                 rows={3}
                 value={rawPaste}
                 onChange={(e) => {
                   setRawPaste(e.target.value);
                   setConfirmed(false);
                 }}
-                placeholder="Example: 张伟(CW8899) 13812345678 广东省深圳市宝安区福永街道88号(入库码CW8899)"
+                placeholder={copy("Example: 张伟(CW8899) 13812345678 广东省深圳市宝安区福永街道88号(入库码CW8899)","例如：张伟(CW8899) 13812345678 广东省深圳市宝安区福永街道88号(入库码CW8899)")}
                 style={{ width: "100%", marginTop: 4 }}
               />
               <div className="actions" style={{ marginTop: 6 }}>
                 <button type="button" className="button sm primary" disabled={busy || !rawPaste.trim()} onClick={() => void handleParsePaste()}>
-                  Parse Chinese Address
+                  {copy("Parse Chinese Address","识别地址")}
                 </button>
                 {editingId && (
                   <button type="button" className="button sm" onClick={resetForm}>
-                    Cancel Edit
+                    {copy("Cancel Edit","取消编辑")}
                   </button>
                 )}
               </div>
@@ -313,21 +318,21 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
             {parseResult && (
               <div className="notice small" style={{ display: "grid", gap: 6 }}>
                 <div>
-                  <strong>Parse Review:</strong>{" "}
+                  <strong>{copy("Parse Review:","识别结果")}</strong>{" "}
                   {parseResult.ready_for_dispatch ? (
-                    <Tag tone="green">Domestic Dispatch Ready</Tag>
+                    <Tag tone="green">{copy("Domestic Dispatch Ready","可用于国内发货")}</Tag>
                   ) : (
-                    <Tag tone="yellow">Needs Manual Verification</Tag>
+                    <Tag tone="yellow">{copy("Needs Manual Verification","需人工核对")}</Tag>
                   )}
                   {Array.isArray(parseResult.warnings) && parseResult.warnings.length > 0 && (
                     <span className="muted" style={{ marginLeft: 8 }}>
-                      Warnings: {parseResult.warnings.join(", ")}
+                      {copy("Warnings: ","提示")}{parseResult.warnings.join(", ")}
                     </span>
                   )}
                 </div>
                 {Array.isArray(parseResult.candidates) && parseResult.candidates.length > 0 && (
                   <div>
-                    <div className="small">Ambiguous or conflicting region candidates — pick the correct one:</div>
+                    <div className="small">{copy("Ambiguous or conflicting region candidates — pick the correct one:","识别到多个地区，请选择正确的一项。")}</div>
                     <div className="actions" style={{ flexWrap: "wrap", marginTop: 4 }}>
                       {parseResult.candidates.map((cand: Row) => (
                         <button
@@ -344,15 +349,15 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
                 )}
                 {Array.isArray(parseResult.possible_duplicates) && parseResult.possible_duplicates.length > 0 && (
                   <div className="small" style={{ color: "#b45309" }}>
-                    Possible duplicate active address detected: {parseResult.possible_duplicates.map((d: Row) => `${d.nickname} (${d.phone_masked})`).join("; ")}
+                    {copy("Possible duplicate active address detected: ","可能已有相同地址")}{parseResult.possible_duplicates.map((d: Row) => `${d.nickname} (${d.phone_masked})`).join("; ")}
                   </div>
                 )}
               </div>
             )}
 
-            <form onSubmit={(e) => void handleSaveAddress(e)} style={{ display: "grid", gap: 8 }}>
+            <form onSubmit={(e) => void handleSaveAddress(e)} className="form">
               <label>
-                Address Type
+                {copy("Address Type","地址用途")}
                 <select
                   value={addressType}
                   onChange={(e) => {
@@ -369,40 +374,40 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
                   }}
                   style={{ width: "100%" }}
                 >
-                  {Object.entries(ADDRESS_TYPE_LABELS).map(([k, label]) => (
+                  {Object.entries(addressTypes).map(([k, label]) => (
                     <option key={k} value={k}>{label}</option>
                   ))}
                 </select>
               </label>
 
               <label>
-                Nickname / Label
-                <input required value={nickname} onChange={(e) => setNickname(e.target.value)} placeholder="e.g. Shenzhen Baoan Forwarder A" style={{ width: "100%" }} />
+                {copy("Nickname / Label","地址昵称")}
+                <input required value={nickname} onChange={(e) => setNickname(e.target.value)} placeholder={copy("e.g. Shenzhen Baoan Forwarder A","例如：深圳宝安集运仓")} style={{ width: "100%" }} />
               </label>
 
               <label style={{ borderColor: lowConfidence.has("recipient_name") ? "#d97706" : undefined }}>
-                Recipient Name (keep inline forwarder code if given)
-                <input required value={recipientName} onChange={(e) => setRecipientName(e.target.value)} placeholder="e.g. 张伟(CW8899)" style={{ width: "100%" }} />
+                {copy("Recipient Name (keep inline forwarder code if given)","收件人（如原文有集运编号，请保留）")}
+                <input required value={recipientName} onChange={(e) => setRecipientName(e.target.value)} placeholder={copy("e.g. 张伟(CW8899)","例如：张伟(CW8899)")} style={{ width: "100%" }} />
               </label>
 
               <label style={{ borderColor: lowConfidence.has("contact_phone_raw") ? "#d97706" : undefined }}>
-                Contact Phone (unmasked mobile or landline; never masked ****)
-                <input required value={contactPhoneRaw} onChange={(e) => setContactPhoneRaw(e.target.value)} placeholder="e.g. 13812345678 or 0755-82345678-102" style={{ width: "100%" }} />
+                {copy("Contact Phone (unmasked mobile or landline; never masked ****)","联系电话（完整手机或座机号码）")}
+                <input required value={contactPhoneRaw} onChange={(e) => setContactPhoneRaw(e.target.value)} placeholder={copy("e.g. 13812345678 or 0755-82345678-102","例如：13812345678 或 0755-82345678-102")} style={{ width: "100%" }} />
               </label>
 
               <label>
-                Market Scope
+                {copy("Market Scope","适用地区")}
                 <select value={marketScope} onChange={(e) => setMarketScope(e.target.value as "cn_mainland" | "hk_mo_tw" | "international")} style={{ width: "100%" }}>
-                  <option value="cn_mainland">China Mainland (Standard Domestic Region)</option>
-                  <option value="hk_mo_tw">HK / Macau / Taiwan (Chinese Original Preserved; Manual Domestic Exclusion)</option>
-                  <option value="international">International Billing / Overseas</option>
+                  <option value="cn_mainland">{copy("China Mainland (Standard Domestic Region)","中国大陆")}</option>
+                  <option value="hk_mo_tw">{copy("HK / Macau / Taiwan (Chinese Original Preserved; Manual Domestic Exclusion)","香港、澳门及台湾")}</option>
+                  <option value="international">{copy("International Billing / Overseas","境外账单地址")}</option>
                 </select>
               </label>
 
               {marketScope === "cn_mainland" && (
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
+                <div className="grid cols3">
                   <label>
-                    Province
+                    {copy("Province","省份")}
                     <select
                       value={provinceId}
                       onChange={(e) => {
@@ -412,14 +417,14 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
                       }}
                       style={{ width: "100%" }}
                     >
-                      <option value="">-- Select Province --</option>
+                      <option value="">{copy("-- Select Province --","选择省份")}</option>
                       {provinceList.map((p) => (
-                        <option key={p.id} value={p.id}>{p.name_zh} ({p.name_en})</option>
+                        <option key={p.id} value={p.id}>{regionLabel(p)}</option>
                       ))}
                     </select>
                   </label>
                   <label>
-                    Prefecture / City
+                    {copy("Prefecture / City","地市")}
                     <select
                       value={prefectureId}
                       disabled={!provinceId || prefectureList.length === 0}
@@ -429,18 +434,18 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
                       }}
                       style={{ width: "100%" }}
                     >
-                      <option value="">{prefectureList.length === 0 && provinceId ? "(Direct Municipality / County-level)" : "-- Select City --"}</option>
+                      <option value="">{prefectureList.length === 0 && provinceId ? copy("Direct-administered area", "直辖地区") : copy("Choose a city", "选择地市")}</option>
                       {prefectureList.map((p) => (
-                        <option key={p.id} value={p.id}>{p.name_zh}</option>
+                        <option key={p.id} value={p.id}>{regionLabel(p)}</option>
                       ))}
                     </select>
                   </label>
                   <label>
-                    County / District
+                    {copy("County / District","区县")}
                     <select value={countyId} disabled={!provinceId || countyList.length === 0} onChange={(e) => setCountyId(e.target.value)} style={{ width: "100%" }}>
-                      <option value="">-- Select County --</option>
+                      <option value="">{copy("-- Select County --","选择区县")}</option>
                       {countyList.map((c) => (
-                        <option key={c.id} value={c.id}>{c.name_zh}</option>
+                        <option key={c.id} value={c.id}>{regionLabel(c)}</option>
                       ))}
                     </select>
                   </label>
@@ -448,17 +453,17 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
               )}
 
               <label style={{ borderColor: lowConfidence.has("detail_address") ? "#d97706" : undefined }}>
-                Street / Building / Detail Address (Chinese original preserved)
+                {copy("Street / Building / Detail Address (Chinese original preserved)","详细地址（保留中文原文）")}
                 <input required value={detailAddress} onChange={(e) => setDetailAddress(e.target.value)} placeholder="福海大道88号A栋 (入库码CW8899)" style={{ width: "100%" }} />
               </label>
 
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <div className="grid cols2">
                 <label>
-                  Postal Code (Optional)
+                  {copy("Postal Code (Optional)","邮编（选填）")}
                   <input value={postalCode} onChange={(e) => setPostalCode(e.target.value)} placeholder="518103" style={{ width: "100%" }} />
                 </label>
                 <label>
-                  Forwarder / Receiving Note (Optional)
+                  {copy("Forwarder / Receiving Note (Optional)","收件备注（选填）")}
                   <input value={deliveryNote} onChange={(e) => setDeliveryNote(e.target.value)} placeholder="入库请扫条码" style={{ width: "100%" }} />
                 </label>
               </div>
@@ -466,53 +471,53 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
               {addressType === "freight_forwarder" && (
                 <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
                   <input type="checkbox" checked={isDefaultForwarder} onChange={(e) => setIsDefaultForwarder(e.target.checked)} />
-                  Set as Default Freight Forwarder (preselected when dispatching; seller return addresses cannot be default)
+                  {copy("Set as Default Freight Forwarder (preselected when dispatching; seller return addresses cannot be default)","设为默认集运仓")}
                 </label>
               )}
 
               <div className="panel" style={{ background: "rgba(0,0,0,0.03)", padding: 8 }}>
-                <div className="small muted">Shipping Text Preview (exact verbatim Chinese text saved to immutable snapshot):</div>
+                <div className="small muted">{copy("Shipping Text Preview (exact verbatim Chinese text saved to immutable snapshot):","中文寄件文本预览")}</div>
                 <pre className="small code" style={{ whiteSpace: "pre-wrap", margin: "4px 0 0" }}>{previewShippingText}</pre>
               </div>
 
               <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
-                I confirm recipient, phone number, region hierarchy, and inline forwarder identification text are accurate.
+                {copy("I confirm recipient, phone number, region hierarchy, and inline forwarder identification text are accurate.","我已核对收件人、电话、地区和集运编号。")}
               </label>
 
               <button type="submit" className="button primary" disabled={busy}>
-                {editingId ? "Save Revision & Mint New Snapshot" : "Confirm & Save to Address Book"}
+                {editingId ? copy("Save changes", "保存修改") : copy("Save address", "保存地址")}
               </button>
             </form>
           </div>
         </Panel>
 
         <Panel
-          title={`Saved Addresses (${items.length})`}
+          title={copy(`Saved addresses (${items.length})`, `已保存地址（${items.length}）`)}
           badge={
             <div className="actions">
               <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
-                <option value="">All Types</option>
-                {Object.entries(ADDRESS_TYPE_LABELS).map(([k, label]) => (
+                <option value="">{copy("All Types","全部地址类型")}</option>
+                {Object.entries(addressTypes).map(([k, label]) => (
                   <option key={k} value={k}>{label}</option>
                 ))}
               </select>
               <label className="small" style={{ display: "flex", gap: 4, alignItems: "center" }}>
                 <input type="checkbox" checked={includeArchived} onChange={(e) => setIncludeArchived(e.target.checked)} />
-                Show Archived
+                {copy("Show Archived","显示已归档地址")}
               </label>
             </div>
           }
         >
           {items.length === 0 ? (
-            <Empty>No addresses saved yet. Your first QC order does not require an address book entry.</Empty>
+            <Empty>{copy("No addresses saved yet. Your first QC order does not require an address book entry.","暂无地址。首笔质检委托可以直接下单。")}</Empty>
           ) : (
             <Table
-              headers={["Nickname & Type", "Recipient & Masked Contact", "Masked Summary", "Default / Usage", "Actions"]}
+              headers={[copy("Address", "地址"), copy("Recipient", "收件人"), copy("Summary", "地址摘要"), copy("Status", "状态"), copy("Actions", "操作")]}
               rows={items.map((r: Row) => [
                 <div key="n">
                   <strong>{r.nickname}</strong>
-                  <div className="small muted">{ADDRESS_TYPE_LABELS[r.address_type] ?? r.address_type}</div>
+                  <div className="small muted">{addressTypes[r.address_type] ?? r.address_type}</div>
                 </div>,
                 <div key="rec">
                   <span>{r.recipient_name}</span>
@@ -520,18 +525,18 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
                 </div>,
                 <span key="sum" className="small">{r.address_summary}</span>,
                 <div key="st">
-                  {r.is_default_forwarder && <Tag tone="green">Default Forwarder</Tag>}
-                  {r.status === "archived" && <Tag tone="gray">Archived</Tag>}
-                  {!r.domestic_deliverable && <Tag tone="yellow">Non-Mainland / Manual</Tag>}
-                  <div className="small muted">Used {r.usage_count ?? 0}x · v{r.revision}</div>
+                  {r.is_default_forwarder && <Tag tone="green">{copy("Default Forwarder","默认集运仓")}</Tag>}
+                  {r.status === "archived" && <Tag tone="gray">{copy("Archived","已归档")}</Tag>}
+                  {!r.domestic_deliverable && <Tag tone="yellow">{copy("Non-Mainland / Manual","非大陆地址 / 人工确认")}</Tag>}
+                  <div className="small muted">{copy(`Used ${r.usage_count ?? 0} times · v${r.revision}`, `已使用 ${r.usage_count ?? 0} 次 · 第 ${r.revision} 版`)}</div>
                 </div>,
                 <div key="act" className="actions" style={{ flexWrap: "wrap" }}>
                   <button type="button" className="button sm" onClick={() => setSelectedId(String(r.id))}>
-                    Inspect / Copy
+                    {copy("Inspect / Copy","查看或复制")}
                   </button>
                   {r.status === "active" && r.address_type === "freight_forwarder" && !r.is_default_forwarder && (
                     <button type="button" className="button sm" disabled={busy} onClick={() => void handleSetDefault(String(r.id), Number(r.revision))}>
-                      Set Default
+                      {copy("Set Default","设为默认")}
                     </button>
                   )}
                   {r.status === "active" && (
@@ -544,7 +549,7 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
                         setClearDefaultOnArchive(false);
                       }}
                     >
-                      Archive
+                      {copy("Archive","归档")}
                     </button>
                   )}
                 </div>,
@@ -554,11 +559,11 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
 
           {archivingEntry && (
             <div className="notice" style={{ marginTop: 12, display: "grid", gap: 8 }}>
-              <strong>Archive Address: {archivingEntry.nickname}</strong>
+              <strong>{copy("Archive address", "归档地址")} · {archivingEntry.nickname}</strong>
               {archivingEntry.is_default_forwarder ? (
                 <>
                   <div className="small">
-                    This is your current <strong>Default Freight Forwarder</strong>. Select a replacement active freight forwarder OR explicitly clear your default forwarder (supplier return addresses cannot be promoted automatically).
+                    {copy("Choose a new default forwarder or clear the current default.", "请选择新的默认集运仓，或清除当前默认项。")}
                   </div>
                   <select
                     value={replacementDefaultId}
@@ -567,7 +572,7 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
                       if (e.target.value) setClearDefaultOnArchive(false);
                     }}
                   >
-                    <option value="">-- Select replacement freight forwarder --</option>
+                    <option value="">{copy("-- Select replacement freight forwarder --","选择新的默认集运仓")}</option>
                     {activeForwarders
                       .filter((f) => f.id !== archivingEntry.id)
                       .map((f) => (
@@ -583,11 +588,11 @@ export function CustomerAddressBookPage({ customerId }: { customerId: string }) 
                         if (e.target.checked) setReplacementDefaultId("");
                       }}
                     />
-                    Clear default freight forwarder instead (choose explicitly at next dispatch)
+                    {copy("Clear default freight forwarder instead (choose explicitly at next dispatch)","清除默认集运仓，下次出库时重新选择")}
                   </label>
                 </>
               ) : (
-                <div className="small">Archived addresses cannot be selected for new shipments, while historical quotes and orders stay intact.</div>
+                <div className="small">{copy("Archived addresses cannot be selected for new shipments, while historical quotes and orders stay intact.","已归档地址无法用于新出库，历史报价和订单仍保留原地址。")}</div>
               )}
               <div className="actions">
                 <button type="button" className="button sm primary" disabled={busy} onClick={() => void handleArchiveConfirm()}>

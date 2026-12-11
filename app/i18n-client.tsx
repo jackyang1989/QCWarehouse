@@ -1,22 +1,13 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { t } from "../packages/core/i18n/messages";
 import { localizePublicPath, type EnabledLocale } from "../packages/core/locale-contract";
 import { request } from "./ui";
 
-type LocaleContextValue = {
-  locale: EnabledLocale;
-  saving: boolean;
-  switchLocale: (next: EnabledLocale, options?: { publicRoutePath?: string }) => Promise<void>;
-};
-
-const LocaleContext = createContext<LocaleContextValue>({
-  locale: "en-US",
-  saving: false,
-  switchLocale: async () => {},
-});
+import { LocaleContext, useLocale } from "./locale-context";
+export { useLocale } from "./locale-context";
 
 export function LocaleProvider({
   initialLocale,
@@ -30,6 +21,7 @@ export function LocaleProvider({
   const router = useRouter();
   const [locale, setLocale] = useState<EnabledLocale>(initialLocale);
   const [saving, setSaving] = useState(false);
+  const [switchError, setSwitchError] = useState(false);
 
   useEffect(() => {
     setLocale(initialLocale);
@@ -47,6 +39,7 @@ export function LocaleProvider({
   ) {
     if (next === locale && !options?.publicRoutePath) return;
     setSaving(true);
+    setSwitchError(false);
     try {
       if (authenticated) {
         await request("/me/locale-preferences", "PATCH", { ui_locale: next });
@@ -60,95 +53,43 @@ export function LocaleProvider({
         router.refresh();
       }
     } catch {
-      // Preserve explicit UI stability if offline; navigation still updates SSR cookie on /zh routes.
-      if (options?.publicRoutePath) {
-        router.push(localizePublicPath(options.publicRoutePath, next));
-        router.refresh();
-      }
+      setSwitchError(true);
     } finally {
       setSaving(false);
     }
   }
 
   return (
-    <LocaleContext.Provider value={{ locale, saving, switchLocale }}>
+    <LocaleContext.Provider value={{ locale, saving, switchError, switchLocale }}>
       {children}
     </LocaleContext.Provider>
   );
 }
 
-export function useLocale(): LocaleContextValue {
-  return useContext(LocaleContext);
+
+function LanguageSelect({ active, publicPath }: { active: EnabledLocale; publicPath?: string }) {
+  const { saving, switchError, switchLocale } = useLocale();
+  return <div className="locale-select">
+    <select aria-label={t(active, "lang.switchLabel")} value={active} disabled={saving}
+      onChange={event => void switchLocale(event.target.value as EnabledLocale,
+        publicPath === undefined ? undefined : { publicRoutePath: publicPath })}>
+      <option value="en-US" lang="en">English</option>
+      <option value="zh-CN" lang="zh-CN">简体中文</option>
+    </select>
+    {switchError && <span className="small bad" role="alert">{t(active, "lang.saveFailed")}</span>}
+  </div>;
 }
 
-export function PublicLanguageSwitcher({
-  path = "/",
-  locale: propLocale,
-}: {
+export function PublicLanguageSwitcher({ path = "/", locale }: {
   path?: string;
   authenticated?: boolean;
   locale?: EnabledLocale;
 }) {
   const ctx = useLocale();
-  const activeLocale = propLocale ?? ctx.locale;
-
-  function onSelect(next: EnabledLocale) {
-    if (ctx.saving) return;
-    void ctx.switchLocale(next, { publicRoutePath: path });
-  }
-
-  return (
-    <div className="lang-switch" role="group" aria-label={t(activeLocale, "lang.switchLabel")}>
-      <button
-        type="button"
-        className={`button sm${activeLocale === "en-US" ? " primary" : ""}`}
-        aria-pressed={activeLocale === "en-US"}
-        disabled={ctx.saving}
-        onClick={() => onSelect("en-US")}
-      >
-        EN
-      </button>
-      <button
-        type="button"
-        className={`button sm${activeLocale === "zh-CN" ? " primary" : ""}`}
-        aria-pressed={activeLocale === "zh-CN"}
-        disabled={ctx.saving}
-        onClick={() => onSelect("zh-CN")}
-      >
-        中文
-      </button>
-    </div>
-  );
+  return <LanguageSelect active={locale ?? ctx.locale} publicPath={path} />;
 }
 
-export function WorkspaceLanguageSwitcher({
-  locale: explicitLocale,
-}: {
-  locale?: EnabledLocale;
-}) {
-  const { locale, saving, switchLocale } = useLocale();
-  const active = explicitLocale ?? locale;
-
-  return (
-    <div className="lang-switch workspace-lang-switch" role="group" aria-label={t(active, "lang.switchLabel")}>
-      <button
-        type="button"
-        className={`button sm${active === "en-US" ? " primary" : ""}`}
-        aria-pressed={active === "en-US"}
-        disabled={saving}
-        onClick={() => void switchLocale("en-US")}
-      >
-        EN
-      </button>
-      <button
-        type="button"
-        className={`button sm${active === "zh-CN" ? " primary" : ""}`}
-        aria-pressed={active === "zh-CN"}
-        disabled={saving}
-        onClick={() => void switchLocale("zh-CN")}
-      >
-        中文
-      </button>
-    </div>
-  );
+export function WorkspaceLanguageSwitcher({ locale }: { locale?: EnabledLocale }) {
+  const ctx = useLocale();
+  return <LanguageSelect active={locale ?? ctx.locale} />;
 }

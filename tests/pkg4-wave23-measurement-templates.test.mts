@@ -808,6 +808,7 @@ test("4. T127 immutable task freeze + real catalog/compiler/inspection consumers
     "POST",
     201,
   );
+  await reviewer.fetch(`/staff/admin/i18n/translations/${createdTrans.translation.id}/decide`, { decision: "approve" });
   await reviewer.fetch(`/staff/admin/i18n/translations/${createdTrans.translation.id}/decide`, { decision: "publish" });
 
   const schemaTranslated = await anon.fetch(`/catalog/form-schema?offer_id=${offerId}&product_type_code=t_shirt`);
@@ -889,6 +890,7 @@ test("4. T127 immutable task freeze + real catalog/compiler/inspection consumers
     "POST",
     201,
   );
+  await reviewer.fetch(`/staff/admin/i18n/translations/${mismatchedTrans.translation.id}/decide`, { decision: "approve" });
   await reviewer.fetch(`/staff/admin/i18n/translations/${mismatchedTrans.translation.id}/decide`, { decision: "publish" });
   const taskFrozenSourceGuard = await inspOnly.fetch(`/staff/inspection-tasks/${readyTask.id}`);
   const chestPtFrozen = taskFrozenSourceGuard.measurement_diagram.points.find(

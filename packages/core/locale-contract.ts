@@ -334,8 +334,7 @@ export function resolveAccountLocalePreferences(params: {
     const candidate = manualLoc ?? acctUiLoc ?? fromAccept ?? "en-US";
     uiLocale = isEnabled(candidate) ? candidate : "en-US";
   } else {
-    // §53.2: Internal staff workspace defaults to zh-CN and ignores English Accept-Language when unset.
-    const candidate = manualLoc ?? acctUiLoc ?? "zh-CN";
+    const candidate = manualLoc ?? acctUiLoc ?? fromAccept ?? "zh-CN";
     uiLocale = isEnabled(candidate) ? candidate : "zh-CN";
   }
 
@@ -355,13 +354,12 @@ function isEnabled(locale: RegisteredLocale | null | undefined): locale is Enabl
 
 function parseAcceptLanguage(header: string | null | undefined): EnabledLocale | null {
   if (!header) return null;
-  const tags = header
-    .split(",")
-    .map((part) => part.split(";")[0]?.trim())
-    .filter(Boolean);
-  for (const tag of tags) {
-    const normalized = normalizeLocaleTag(tag);
-    if (isEnabled(normalized)) return normalized;
+  const preferences = header.split(",").map(part => {
+    const [tag, preference] = part.trim().split(";");
+    return { locale: normalizeLocaleTag(tag), weight: preference?.trim().startsWith("q=") ? Number(preference.trim().slice(2)) : 1 };
+  }).filter(({ weight }) => weight > 0 && weight <= 1).sort((a, b) => b.weight - a.weight);
+  for (const { locale } of preferences) {
+    if (isEnabled(locale)) return locale;
   }
   return null;
 }

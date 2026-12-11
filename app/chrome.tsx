@@ -401,16 +401,16 @@ export function PlatformIcon({name}:{name:string}) {
 
 const navigationSections = {
   customer: [
-    ["Orders & Inspections",["/orders/new","/orders","/product-history","/actions","/reports"]],
-    ["Samples & Logistics",["/parcels","/items"]],
-    ["Account",["/account","/account/billing","/account/notifications","/support"]],
+    ["workspace.groupOrders",["/orders/new","/orders","/product-history","/actions","/reports"]],
+    ["workspace.groupLogistics",["/parcels","/items"]],
+    ["workspace.groupAccount",["/account","/account/billing","/account/notifications","/support"]],
   ],
   warehouse: [
-    ["运营作业",["/wh","/wh/scan","/wh/intake","/wh/packages","/wh/samples","/wh/storage","/wh/inspection","/wh/execute","/wh/sync","/wh/review","/wh/dispatch","/wh/logistics","/wh/stocktakes","/wh/notifications"]],
+    ["workspace.groupWarehouse",["/wh","/wh/scan","/wh/intake","/wh/packages","/wh/samples","/wh/storage","/wh/inspection","/wh/execute","/wh/sync","/wh/review","/wh/dispatch","/wh/logistics","/wh/stocktakes","/wh/notifications"]],
   ],
   admin: [
-    ["运营管理",["/admin","/admin/orders","/admin/customers","/admin/tickets","/admin/notifications","/admin/inspections","/admin/media","/admin/dispositions","/admin/refunds","/admin/payments","/admin/finance","/admin/logistics","/admin/incidents"]],
-    ["平台配置",["/admin/catalog","/admin/pricing","/admin/knowledge","/admin/measurement-templates","/admin/website","/admin/templates","/admin/storage/locations","/admin/shipping-rates","/admin/config","/admin/legal","/admin/users","/admin/audit","/admin/operations","/admin/integrations","/admin/integrations/payments","/admin/integrations/ocr","/admin/integrations/logistics","/admin/integrations/email","/admin/integrations/storage"]],
+    ["workspace.groupAdmin",["/admin","/admin/orders","/admin/customers","/admin/tickets","/admin/notifications","/admin/inspections","/admin/media","/admin/dispositions","/admin/refunds","/admin/payments","/admin/finance","/admin/logistics","/admin/incidents"]],
+    ["workspace.groupConfiguration",["/admin/catalog","/admin/pricing","/admin/knowledge","/admin/measurement-templates","/admin/website","/admin/templates","/admin/storage/locations","/admin/shipping-rates","/admin/config","/admin/legal","/admin/users","/admin/audit","/admin/operations","/admin/integrations","/admin/integrations/payments","/admin/integrations/ocr","/admin/integrations/logistics","/admin/integrations/email","/admin/integrations/storage"]],
   ],
 } satisfies Record<string,[string,string[]][]>;
 
@@ -419,6 +419,7 @@ export function WorkspaceNavigation({
 }:{
   area:keyof typeof navigationSections;title:string;links:[string,string][];path:string;demo?:boolean;mobileOpen?:boolean;onCloseMobile?:()=>void;collapsed?:boolean;onToggleCollapse?:()=>void;
 }) {
+  const { locale } = useLocale();
   const normPath = path==="/billing"?"/account/billing":path==="/notifications"?"/account/notifications":path;
   const current=(/^\/orders\/[^/]+\/report(\/|$)/.test(normPath)?"/reports":undefined)
     ?? links.find(([href])=>href===normPath)?.[0]
@@ -430,10 +431,10 @@ export function WorkspaceNavigation({
     ? []
     : links.filter(([href])=>!(area==="admin"&&hasAdminCatalog&&href==="/admin/settings") && !grouped.some(([,group])=>group.some(([url])=>url===href)));
   const sections = area==="admin"
-    ? grouped.map(([name, group])=>[name,name==="平台配置"?[...group,...otherLinks]:group] as const)
-    : [...grouped,["More",otherLinks] as const];
+    ? grouped.map(([name, group])=>[name,name==="workspace.groupConfiguration"?[...group,...otherLinks]:group] as const)
+    : [...grouped,["workspace.groupMore",otherLinks] as const];
   const isStaff = area==="warehouse" || area==="admin";
-  const toggleLabel = isStaff ? (collapsed ? "展开侧栏菜单" : "收起侧栏菜单") : (collapsed ? "Expand sidebar" : "Collapse sidebar");
+  const toggleLabel = t(locale, collapsed ? "workspace.expandSidebar" : "workspace.collapseSidebar");
   const asideRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -460,7 +461,7 @@ export function WorkspaceNavigation({
   >
     <div className="workspace-sidebar-title">
       <div className="row" style={{justifyContent:"space-between",alignItems:"center",gap:8}}>
-        <strong>{area==="customer"?"My Workspace":area==="warehouse"?"仓库作业中心":"运营管理后台"}</strong>
+        <strong>{title}</strong>
         {onToggleCollapse && (
           <button
             type="button"
@@ -490,7 +491,7 @@ export function WorkspaceNavigation({
           <button
             type="button"
             className="workspace-drawer-close"
-            aria-label="Close workspace navigation"
+            aria-label={t(locale,"workspace.closeNavigation")}
             onClick={onCloseMobile}
           >
             ✕
@@ -500,15 +501,15 @@ export function WorkspaceNavigation({
     </div>
     <nav className="workspace-nav" aria-label={title}>
       {sections.filter(([,group])=>group.length>0).map(([name,group])=><div className="workspace-nav-group" key={name}>
-        <p>{name}</p>
+        <p>{t(locale,name)}</p>
         {group.map(([href,label])=><Link key={href} href={href} aria-current={href===current?"page":undefined} title={collapsed?label:undefined} onClick={onCloseMobile}>
           <PlatformIcon name={navIcons[href]??"orders"}/><span>{label}</span>
         </Link>)}
       </div>)}
     </nav>
     {isStaff&&demo&&<div className="sidebar-note">
-      <b>演示模式说明</b>
-      本机模拟数据与正式外部资金/物流/发信通道隔离。
+      <b>{t(locale,"workspace.demoNoteTitle")}</b>
+      {t(locale,"workspace.demoNote")}
     </div>}
   </aside>;
 }

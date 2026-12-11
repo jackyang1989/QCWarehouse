@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Action, ErrorBlock, Panel, request, Tag, type Row } from "./ui";
+import { useLocale } from "./i18n-client";
+import { TranslationComparison, translationStatusLabel } from "./translation-comparison";
 import type { AiPurposeCode } from "../packages/core/ai-contract";
 import type { Actor } from "../packages/core/common";
 
@@ -44,6 +46,8 @@ export function BilingualEntityPanel({
   fields: readonly BilingualFieldSpec[];
   actor?: Actor | Row | null;
 }) {
+  const { locale } = useLocale();
+  const copy = (en: string, zh: string) => locale === "zh-CN" ? zh : en;
   const [rows, setRows] = useState<Row[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -97,6 +101,7 @@ export function BilingualEntityPanel({
   useEffect(() => {
     mounted.current = true;
     clearPendingTimers();
+    setRows([]);
     lastHashByKey.current = {};
     setDraftEdits({});
     setBanner(null);
@@ -117,12 +122,13 @@ export function BilingualEntityPanel({
   }
 
   function triggerDebouncedAutoBlur(f: BilingualFieldSpec) {
-    if (!autoFillOnBlur || !f.source_text.trim()) return;
+    if (!autoFillOnBlur || !f.source_text.trim() || latestByField.get(f.field_key)?.translated_text || draftEdits[f.field_key]?.trim()) return;
     const dedupeSig = `${entityId}:${f.field_key}:${f.source_revision ?? 1}:${f.source_text.trim()}`;
     if (lastHashByKey.current[f.field_key] === dedupeSig) return;
     const existingTimer = debounceTimers.current[f.field_key];
     if (existingTimer) clearTimeout(existingTimer);
 
+    const objectGeneration = loadSeq.current;
     const capturedEntityId = entityId;
     debounceTimers.current[f.field_key] = setTimeout(async () => {
       delete debounceTimers.current[f.field_key];
@@ -144,29 +150,32 @@ export function BilingualEntityPanel({
             },
           ],
         })) as { manual_fallback?: boolean; queued?: boolean; glossary_applied?: unknown[] };
-        if (!mounted.current || capturedEntityId !== entityId) return;
-        if (res.manual_fallback) {
-          setBanner("AI 自动翻译未启用或未配置路由；已保持人工双语录入可用，不阻塞草稿保存。");
-        } else if (res.glossary_applied?.length) {
-          setBanner("已命中已审批双语术语词典，零外部调用直接复用权威译文。");
-        } else if (res.queued) {
-          setBanner(`已提交 ${f.label} 的去抖异步翻译任务。`);
-        }
+        if (!mounted.current || objectGeneration !== loadSeq.current) return;
+        setBanner(requestResult(res));
         await loadTranslations();
       } catch (e) {
-        if (mounted.current && capturedEntityId === entityId) {
+        if (mounted.current && objectGeneration === loadSeq.current) {
+          delete lastHashByKey.current[f.field_key];
           setError(e);
         }
       }
     }, 600);
   }
 
+  function requestResult(res: { queued?: boolean; manual_fallback?: boolean; glossary_applied?: unknown[]; deduplicated?: unknown[] }) {
+    if (res.manual_fallback) return copy("Automatic translation is unavailable. You can enter a translation manually.", "自动翻译暂不可用，可以手工填写译文。");
+    if (res.queued) return copy("Translation queued. Review the result when it is ready.", "翻译已排队。生成后请核对译文。");
+    if (res.glossary_applied?.length) return copy("An approved glossary translation was reused.", "已复用经审核的术语译文。");
+    if (res.deduplicated?.length) return copy("Translation is already queued.", "已有翻译任务在排队。");
+    return copy("No eligible fields were queued.", "没有可加入队列的字段。");
+  }
+
   const canReview = actor?.kind === "staff" && Array.isArray(actor.roles) && (actor.roles.includes("reviewer") || actor.roles.includes("super_admin"));
 
   return (
     <Panel
-      title={`动态双语工作区 · ${entityLabel}`}
-      subtitle={`实体 ${entityType} (${entityId.slice(0, 8)}…) · 源语言 ${sourceLocale} -> 目标语言 ${targetLocale} · 业务编码/数值/价格保持单次维护`}
+      title={copy(`Translations · ${entityLabel}`, `双语译文 · ${entityLabel}`)}
+      subtitle={copy(`Source ${sourceLocale} → target ${targetLocale}`, `原文 ${sourceLocale} → 译文 ${targetLocale}`)}
     >
       <div className="row flexwrap" style={{ gap: 10, marginBottom: 10, alignItems: "center" }}>
         <label style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
@@ -175,13 +184,13 @@ export function BilingualEntityPanel({
             checked={autoFillOnBlur}
             onChange={(e) => setAutoFillOnBlur(e.target.checked)}
           />
-          失焦去抖自动补全缺失译文（600ms去重，不覆盖人工锁）
+          {copy("Automatically fill missing translations", "自动补全缺失译文")}
         </label>
         <Action
           sm
           run={async () => {
             setError(null);
-            const nonEmpty = fields.filter((f) => f.source_text.trim().length > 0);
+            const nonEmpty = fields.filter((f) => f.source_text.trim() && !draftEdits[f.field_key]?.trim());
             if (!nonEmpty.length) return;
             const res = (await request("/staff/admin/translations/request", "POST", {
               mode: "whole_form",
@@ -197,13 +206,11 @@ export function BilingualEntityPanel({
                 placeholders: f.placeholders ?? [],
               })),
             })) as { queued?: boolean; glossary_applied?: unknown[]; skipped_protected?: unknown[] };
-            setBanner(
-              `整表翻译：术语命中 ${res.glossary_applied?.length ?? 0} 项，跳过受保护字段 ${res.skipped_protected?.length ?? 0} 项，${res.queued ? "已入队异步翻译" : "无需重复调用 AI"}`,
-            );
+            setBanner(requestResult(res));
             await loadTranslations();
           }}
         >
-          整表一键翻译
+          {copy("Translate eligible fields", "翻译表单待处理字段")}
         </Action>
         {canReview && (
           <Action
@@ -217,15 +224,15 @@ export function BilingualEntityPanel({
                 required_fields: fields.map((f) => f.field_key),
                 required_locales: [targetLocale],
               });
-              setBanner("已通过双语完整性核验并发布全部目标语言字段。");
+              setBanner(copy("The approved translations are published.", "已发布审核通过的译文。"));
               await loadTranslations();
             }}
           >
-            核验并发布整表译文
+            {copy("Publish approved translations", "发布已审核的表单译文")}
           </Action>
         )}
         <button type="button" className="button sm" onClick={() => void loadTranslations()} disabled={loading}>
-          刷新状态
+          {copy("Refresh status", "刷新状态")}
         </button>
       </div>
 
@@ -245,70 +252,58 @@ export function BilingualEntityPanel({
             <div key={f.field_key} style={{ border: "1px solid var(--line, #e2e8f0)", borderRadius: 8, padding: 12 }}>
               <div className="row flexwrap" style={{ justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
                 <div>
-                  <strong>{f.label}</strong> (<code>{f.field_key}</code>)
-                  {cur?.revision ? <span className="muted"> · rev.{String(cur.revision)}</span> : null}
+                  <strong>{f.label}</strong>
+                  {cur?.revision ? <span className="muted"> · {copy("Revision", "版本")} {String(cur.revision)}</span> : null}
                 </div>
                 <div className="row flexwrap" style={{ gap: 6 }}>
-                  <Tag tone={DYN_TONE[curStatus] ?? "gray"}>{curStatus}</Tag>
-                  {cur?.human_locked ? <Tag tone="blue">人工锁定</Tag> : null}
-                  {curStatus === "stale" ? <Tag tone="red">源文已更新，待重审</Tag> : null}
+                  <Tag tone={DYN_TONE[curStatus] ?? "gray"}>{translationStatusLabel(curStatus, locale)}</Tag>
+                  {cur?.human_locked ? <Tag tone="blue">{copy("Human translation locked", "人工译文已锁定")}</Tag> : null}
+                  {curStatus === "stale" ? <Tag tone="red">{copy("Source changed", "原文已更新，待重审")}</Tag> : null}
                 </div>
               </div>
 
-              <div className="muted" style={{ fontSize: 13, marginBottom: 8 }}>
-                <strong>源文 ({sourceLocale})：</strong>{f.source_text || "（未填写源文）"}
+              <div className="grid cols2 translation-columns form">
+                <div className="translation-text" lang={sourceLocale}>
+                  <strong>{copy("Source text", "原文")} · {sourceLocale}</strong>
+                  <p onBlur={() => triggerDebouncedAutoBlur(f)} tabIndex={0}>{f.source_text || copy("No source text", "尚无原文")}</p>
+                </div>
+                <label>{copy("Translation", "译文")} · {targetLocale}
+                  <textarea
+                    lang={targetLocale}
+                    value={editVal}
+                    onChange={(e) => setDraftEdits((prev) => ({ ...prev, [f.field_key]: e.target.value }))}
+                    onBlur={() => triggerDebouncedAutoBlur(f)}
+                  />
+                </label>
               </div>
 
               {candText && (candStatus === "pending_apply" || candStatus === "stale_candidate") && (
-                <div style={{ background: "#fffbeb", border: "1px solid #f59e0b", borderRadius: 6, padding: 8, marginBottom: 8 }}>
-                  <div>
-                    <strong>AI 候选译文 ({candStatus === "stale_candidate" ? "已过期，仅作参考" : "待核对应用"})：</strong>
-                    {candText}
-                  </div>
-                  <div className="row flexwrap" style={{ gap: 6, marginTop: 6 }}>
-                    {candStatus === "pending_apply" && cur?.id && (
-                      <Action
-                        sm
-                        run={async () => {
-                          await request(`/staff/admin/translations/${cur.id}/apply-candidate`, "POST", {
-                            expected_revision: Number(cur.revision),
-                            confirm_overwrite_human_lock: Boolean(cur.human_locked),
-                          });
-                          clearDraftField(f.field_key);
-                          setBanner(`已应用 ${f.label} 的候选译文生成新修订版。`);
-                          await loadTranslations();
-                        }}
-                      >
-                        应用候选（生成新修订版）
-                      </Action>
-                    )}
-                    {cur?.id && (
-                      <Action
-                        sm
-                        run={async () => {
-                          await request(`/staff/admin/translations/${cur.id}/reject-candidate`, "POST", {});
-                          clearDraftField(f.field_key);
-                          setBanner(`已拒绝 ${f.label} 的候选译文。`);
-                          await loadTranslations();
-                        }}
-                      >
-                        拒绝候选
-                      </Action>
-                    )}
-                  </div>
-                </div>
+                <TranslationComparison
+                  key={`${cur?.id}:${candStatus}:${candText}`}
+                  current={curText}
+                  candidate={candText}
+                  stale={candStatus === "stale_candidate"}
+                  humanLocked={Boolean(cur?.human_locked)}
+                  canAct={Boolean(cur?.id) && !Object.hasOwn(draftEdits, f.field_key)}
+                  onApply={async (confirm) => {
+                    await request(`/staff/admin/translations/${cur!.id}/apply-candidate`, "POST", {
+                      expected_revision: Number(cur!.revision),
+                      confirm_overwrite_human_lock: confirm,
+                    });
+                    setBanner(copy("Candidate saved as a new revision for review.", "候选已另存为新版本，等待审核。"));
+                    await loadTranslations();
+                  }}
+                  onReject={async () => {
+                    await request(`/staff/admin/translations/${cur!.id}/reject-candidate`, "POST", {});
+                    await loadTranslations();
+                  }}
+                />
               )}
 
-              <div className="row flexwrap" style={{ gap: 8, alignItems: "center" }}>
-                <input
-                  style={{ flex: 1, minWidth: 260 }}
-                  value={editVal}
-                  placeholder={`输入 ${targetLocale} 译文（AI未配置亦可纯人工填写）`}
-                  onChange={(e) => setDraftEdits((prev) => ({ ...prev, [f.field_key]: e.target.value }))}
-                  onBlur={() => triggerDebouncedAutoBlur(f)}
-                />
+              <div className="form-actions">
                 <Action
                   sm
+                  disabled={!f.source_text.trim() || !editVal.trim() || editVal === curText}
                   run={async () => {
                     await request("/staff/admin/i18n/translations", "POST", {
                       entity_type: entityType,
@@ -317,20 +312,21 @@ export function BilingualEntityPanel({
                       locale: targetLocale,
                       source_locale: sourceLocale,
                       source_revision: f.source_revision ?? 1,
-                      source_text: f.source_text || f.label,
+                      source_text: f.source_text,
                       translated_text: editVal,
                       translator_kind: "human",
                       submit_for_review: true,
                     });
                     clearDraftField(f.field_key);
-                    setBanner(`已保存 ${f.label} 的人工译文草稿并提交审校。`);
+                    setBanner(copy("Manual translation submitted for review.", "人工译文已提交审核。"));
                     await loadTranslations();
                   }}
                 >
-                  保存人工译文
+                  {copy("Submit manual translation", "提交人工译文")}
                 </Action>
                 <Action
                   sm
+                  disabled={!f.source_text.trim()}
                   run={async () => {
                     const res = (await request("/staff/admin/translations/request", "POST", {
                       mode: "single_field",
@@ -348,33 +344,33 @@ export function BilingualEntityPanel({
                         },
                       ],
                     })) as { queued?: boolean; glossary_applied?: unknown[] };
-                    setBanner(res.glossary_applied?.length ? "已直接复用审批术语。" : "已加入单字段异步翻译队列。");
+                    setBanner(requestResult(res));
                     await loadTranslations();
                   }}
                 >
-                  翻译此字段
+                  {copy("Translate field", "翻译此字段")}
                 </Action>
-                {canReview && cur?.id && !["stale", "failed", "untranslated", "queued"].includes(curStatus) && (
+                {canReview && cur?.id && cur.created_by !== actor?.id && ["human_draft", "machine_draft", "pending_review"].includes(curStatus) && (
                   <>
                     <Action
                       sm
                       run={async () => {
                         await request(`/staff/admin/i18n/translations/${cur.id}/decide`, "POST", { decision: "approve" });
-                        setBanner(`已审核通过 ${f.label}。`);
+                        setBanner(copy("Translation approved.", "译文已审核通过。"));
                         await loadTranslations();
                       }}
                     >
-                      SoD 审核通过
+                      {copy("Approve translation", "审核通过")}
                     </Action>
                     <Action
                       sm
                       run={async () => {
                         await request(`/staff/admin/i18n/translations/${cur.id}/decide`, "POST", { decision: "lock_human" });
-                        setBanner(`已锁定 ${f.label}（禁止任何 AI 自动覆盖）。`);
+                        setBanner(copy("Translation locked.", "译文已锁定。"));
                         await loadTranslations();
                       }}
                     >
-                      锁定人工译文
+                      {copy("Lock translation", "锁定人工译文")}
                     </Action>
                   </>
                 )}

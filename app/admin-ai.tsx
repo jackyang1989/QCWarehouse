@@ -2,7 +2,9 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { Action, ErrorBlock, Form, Panel, request, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
+import { translationPurposeLabel } from "./translation-comparison";
+import { useLocale } from "./i18n-client";
+import { Action, ErrorBlock, Form, Panel, request, Select, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
 import { AI_PURPOSE_CODES } from "../packages/core/ai-contract";
 import type { Actor } from "../packages/core/common";
 
@@ -23,6 +25,8 @@ const HEALTH_TONE: Record<string, "green" | "yellow" | "red" | "gray"> = {
 };
 
 export function AdminAiDesk({ actor }: { actor: Actor }) {
+  const { locale } = useLocale();
+  const copy = (en: string, zh: string) => locale === "zh-CN" ? zh : en;
   const overview = useLoad("/staff/admin/ai/overview");
   const invocations = useLoad("/staff/admin/ai/invocations");
   const costLedger = useLoad("/staff/admin/ai/costs");
@@ -36,7 +40,11 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
   >("overview");
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>("");
   const [selectedModelId, setSelectedModelId] = useState<string>("");
+  const [routePurpose, setRoutePurpose] = useState<string>(AI_PURPOSE_CODES[0]);
+  const [qaRunId, setQaRunId] = useState<string>("");
+  const [evaluationPurpose, setEvaluationPurpose] = useState<string>("REPORT_TEXT_LOCALIZE");
   const [banner, setBanner] = useState<string | null>(null);
+  const [secretFormVersion, setSecretFormVersion] = useState(0);
 
   const d = overview.data as Record<string, any> | undefined;
   const instances = (d?.instances ?? []) as Row[];
@@ -47,9 +55,38 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
   const routeRows = ((routesLoad.data as { routes?: Row[] } | undefined)?.routes ?? []) as Row[];
   const glossaryRows = ((glossaryLoad.data as { terms?: Row[] } | undefined)?.terms ?? []) as Row[];
   const evalRunRows = ((evalsLoad.data as { eval_runs?: Row[] } | undefined)?.eval_runs ?? []) as Row[];
+  const evalCases = ((evalsLoad.data as { eval_cases?: Row[] } | undefined)?.eval_cases ?? []) as Row[];
+  const selectedEvaluation = evalRunRows.find(r => r.id === qaRunId);
   const activeInstanceId = selectedInstanceId || String(instances[0]?.id ?? "");
+  const activeSecrets = secrets.filter(r => String(r.instance_id) === activeInstanceId);
   const activeModelId = selectedModelId || String(models[0]?.id ?? "");
   const isSuperAdmin = actor.kind === "staff" && actor.roles.includes("super_admin");
+  const providerLabel = (adapter: string) => adapter === "openai_official" ? copy("OpenAI", "OpenAI 官方") : copy("OpenAI-compatible", "OpenAI 兼容服务");
+  const environmentLabel = (environment: string) => environment === "production" ? copy("Production", "生产") : copy("Test", "测试");
+  const protocolLabel = (protocol: string) => protocol === "openai_responses" ? copy("Responses API", "响应接口") : copy("Chat Completions", "聊天补全接口");
+
+  const instanceChoices = instances.map(r => ({ id: String(r.id), label: `${r.display_name} · ${environmentLabel(String(r.environment))}` }));
+  const instanceName = (id: string) => String(instances.find(r => r.id === id)?.display_name ?? "—");
+  const modelChoices = models.map(r => ({ id: String(r.id), label: `${r.requested_model_id} · ${instanceName(r.instance_id)}` }));
+  const purposeLabel = (code: string) => translationPurposeLabel(code, locale);
+  const statusLabels: Record<string, [string, string]> = {
+    approved: ["Approved", "已审核"], tested: ["Tested", "已测试"], draft: ["Draft", "草稿"],
+    disabled: ["Disabled", "已停用"], archived: ["Archived", "已归档"], published: ["Published", "已发布"],
+    deprecated: ["Deprecated", "已弃用"], rolled_back: ["Rolled back", "已回滚"],
+    passed: ["Passed", "通过"], failed: ["Failed", "失败"], rejected: ["Rejected", "已驳回"],
+    pending_human_qa: ["Awaiting independent review", "待独立审核"],
+    verified: ["Verified", "已验证"], degraded: ["Degraded", "异常"],
+    error: ["Failed", "失败"], unconfigured: ["Unconfigured", "待配置"], unknown: ["Unknown", "未知"],
+    active: ["Active", "生效中"], superseded: ["Superseded", "已替换"], revoked: ["Revoked", "已撤销"],
+  };
+  const stateLabel = (value: unknown) => {
+    const labels = statusLabels[String(value)];
+    return labels ? copy(...labels) : copy("Unknown", "未知");
+  };
+  const credentialLabels: Record<string, [string, string]> = {
+    api_key: ["API key", "API 密钥"], organization_header: ["Organization header", "组织请求头"],
+    project_header: ["Project header", "项目请求头"],
+  };
 
   function reloadAll() {
     overview.reload();
@@ -64,21 +101,21 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
   return (
     <div className="stack">
       <Panel
-        title="PAGE-M42 · AI 与专业翻译服务管理中心"
-        subtitle="OpenAI 官方与 Compatible 文本适配器 · 密文凭证 · 不可变费率版本 · 9大业务用途路由 · 专业术语与语义防护"
+        title={copy("AI and translation", "AI 与翻译服务")}
+        subtitle={copy("Configure providers, translation routing and spending controls.", "配置供应商、翻译用途和费用控制。")}
       >
         <div className="row flexwrap" style={{ gap: 8 }}>
           {([
-            ["overview", "总览"],
-            ["instances", `供应商实例 (${instances.length})`],
-            ["models", `模型与费率 (${models.length})`],
-            ["routes", `9用途路由 (${routeRows.length})`],
-            ["prompts", `提示词版本 (${promptRows.length})`],
-            ["glossary", `专业术语 (${glossaryRows.length})`],
-            ["evals", `双语评测 (${evalRunRows.length})`],
-            ["budgets", "预算与成本策略"],
-            ["invocations", "调用审计日志"],
-            ["costs", "费用归集与对账"],
+            ["overview", copy("Overview", "总览")],
+            ["instances", copy("Providers", "供应商实例")],
+            ["models", copy("Models and rates", "模型与费率")],
+            ["routes", copy("Routing", "用途路由")],
+            ["prompts", copy("Prompts", "提示词版本")],
+            ["glossary", copy("Glossary", "专业术语")],
+            ["evals", copy("Evaluations", "双语评测")],
+            ["budgets", copy("Budgets", "预算与成本策略")],
+            ["invocations", copy("Audit log", "调用审计日志")],
+            ["costs", copy("Cost reconciliation", "费用归集与对账")],
           ] as const).map(([key, label]) => (
             <button
               key={key}
@@ -90,7 +127,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
             </button>
           ))}
           <Link className="button sm" href="/admin/translations">
-            动态翻译与审核任务中心 (PAGE-M43) →
+            {copy("Translation and review →", "翻译与审核 →")}
           </Link>
         </div>
         {banner && <div className="line-note" style={{ marginTop: 10 }}>{banner}</div>}
@@ -103,7 +140,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
       {evalsLoad.error && <ErrorBlock error={evalsLoad.error} />}
 
       {tab === "overview" && d && (
-        <Panel title="AI 运行与资金健康总览">
+        <Panel title={copy("AI operations and spending", "AI 运行与资金健康总览")}>
           <div className="row flexwrap" style={{ gap: 10 }}>
             <Tag tone={d.configured_ready_production ? "green" : "yellow"}>
               生产实例：{d.configured_ready_production ? "已批准就绪" : "未就绪（维持人工兜底）"}
@@ -127,25 +164,25 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
 
       {tab === "instances" && (
         <>
-          <Panel title="已注册 AI 供应商实例">
+          <Panel title={copy("Registered providers", "已注册供应商实例")}>
             <Table
-              headers={["标识", "显示名称", "适配器", "协议", "环境", "生命周期", "探测健康", "治理操作"]}
-              empty="暂未配置任何 AI 供应商实例；无密钥时全站可保持纯人工翻译与固定双语运行。"
+              headers={[copy("Key", "标识"), copy("Name", "名称"), copy("Provider", "供应商"), copy("Protocol", "接口"), copy("Environment", "环境"), copy("Status", "状态"), copy("Connectivity", "连接状态"), copy("Actions", "操作")]}
+              empty={copy("No providers configured. Manual translation is available.", "暂无供应商。可继续使用人工翻译。")}
               rows={instances.map((r) => [
                 <code key="k">{String(r.instance_key)}</code>,
                 String(r.display_name ?? ""),
-                <code key="a">{String(r.adapter_type)}</code>,
-                <code key="p">{String(r.api_protocol)}</code>,
-                <Tag key="e" tone={r.environment === "production" ? "blue" : "gray"}>{String(r.environment)}</Tag>,
-                <Tag key="s" tone={STATUS_TONE[String(r.status)] ?? "gray"}>{String(r.status)}</Tag>,
-                <Tag key="h" tone={HEALTH_TONE[String(r.last_health_status)] ?? "gray"}>{String(r.last_health_status)}</Tag>,
+                providerLabel(String(r.adapter_type)),
+                protocolLabel(String(r.api_protocol)),
+                <Tag key="e" tone={r.environment === "production" ? "blue" : "gray"}>{environmentLabel(String(r.environment))}</Tag>,
+                <Tag key="s" tone={STATUS_TONE[String(r.status)] ?? "gray"}>{stateLabel(r.status)}</Tag>,
+                <Tag key="h" tone={HEALTH_TONE[String(r.last_health_status)] ?? "gray"}>{stateLabel(r.last_health_status)}</Tag>,
                 <div key="act" className="row flexwrap" style={{ gap: 6 }}>
-                  <button type="button" className="button sm" onClick={() => setSelectedInstanceId(String(r.id))}>选中</button>
+                  <button type="button" className="button sm" onClick={() => setSelectedInstanceId(String(r.id))}>{copy("Configure", "配置此实例")}</button>
                   {isSuperAdmin && (
                     <>
-                      <Action sm run={async () => { const res = await request(`/staff/admin/ai/instances/${r.id}/probe`, "POST", {}) as { probe: { summary: string } }; setBanner(res.probe.summary); reloadAll(); }}>探测</Action>
-                      <Action sm run={async () => { await request(`/staff/admin/ai/instances/${r.id}/approve`, "POST", {}); setBanner("实例已通过 SoD 审批"); reloadAll(); }}>审批上线</Action>
-                      <Action sm run={async () => { await request(`/staff/admin/ai/instances/${r.id}/models/sync`, "POST", {}); setBanner("已完成模型列表同步尝试"); reloadAll(); }}>同步模型</Action>
+                      <Action sm run={async () => { const res = await request(`/staff/admin/ai/instances/${r.id}/probe`, "POST", {}) as { probe: { summary: string } }; setBanner(res.probe.summary); reloadAll(); }}>{copy("Test connection", "测试连接")}</Action>
+                      <Action sm run={async () => { await request(`/staff/admin/ai/instances/${r.id}/approve`, "POST", {}); setBanner("实例已通过 SoD 审批"); reloadAll(); }}>{copy("Approve provider", "审核实例")}</Action>
+                      <Action sm run={async () => { await request(`/staff/admin/ai/instances/${r.id}/models/sync`, "POST", {}); setBanner("已完成模型列表同步尝试"); reloadAll(); }}>{copy("Fetch models", "获取模型")}</Action>
                     </>
                   )}
                 </div>,
@@ -154,10 +191,10 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
           </Panel>
 
           {isSuperAdmin && (
-            <div className="row flexwrap" style={{ gap: 16, alignItems: "flex-start" }}>
-              <Panel title="新增 AI 供应商实例">
+            <div className="grid cols2" style={{ alignItems: "start" }}>
+              <Panel title={copy("Add a provider", "新增供应商实例")}>
                 <Form
-                  label="创建实例草稿"
+                  label={copy("Create draft", "创建实例草稿")}
                   run={async (fd) => {
                     const res = await request("/staff/admin/ai/instances", "POST", {
                       instance_key: text(fd, "instance_key"),
@@ -166,75 +203,85 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                       api_protocol: text(fd, "api_protocol") || "openai_chat_completions",
                       environment: text(fd, "environment") || "test",
                       base_url: text(fd, "base_url") || "https://api.openai.com/v1",
-                      data_region_policy: text(fd, "data_region_policy") || "US/Commercial API No-Training",
+                      data_region_policy: text(fd, "data_region_policy"),
                       allowed_purposes: [...AI_PURPOSE_CODES],
                       requested_capabilities: ["language_translation_only"],
                       daily_budget_cents: Number(text(fd, "daily_budget_cents") || 500),
                       monthly_budget_cents: Number(text(fd, "monthly_budget_cents") || 5000),
                     }) as { instance: { id: string } };
                     setSelectedInstanceId(res.instance.id);
-                    setBanner("已创建实例草稿（需独立配置密钥、探测并由另一管理员 SoD 审批）");
+                    setBanner(copy("Draft created. Add a credential, test the connection and request independent approval.", "草稿已创建。请配置凭证、测试连接，并由另一管理员审核。"));
                     reloadAll();
                   }}
                 >
-                  <label>实例 Key <input name="instance_key" required placeholder="openai-test-1" /></label>
-                  <label>名称 <input name="display_name" required placeholder="OpenAI Test Studio" /></label>
-                  <label>适配器
+                  <label>{copy("Instance key", "实例标识")}<input name="instance_key" required placeholder="openai-test-1" /></label>
+                  <label>{copy("Name", "名称")}<input name="display_name" required /></label>
+                  <label>{copy("Provider", "供应商类型")}
                     <select name="adapter_type" defaultValue="openai_official">
-                      <option value="openai_official">openai_official (OpenAI 官方)</option>
-                      <option value="openai_compatible">openai_compatible (兼容 API)</option>
+                      <option value="openai_official">{providerLabel("openai_official")}</option>
+                      <option value="openai_compatible">{providerLabel("openai_compatible")}</option>
                     </select>
                   </label>
-                  <label>协议
+                  <label>{copy("Protocol", "接口协议")}
                     <select name="api_protocol" defaultValue="openai_chat_completions">
-                      <option value="openai_chat_completions">openai_chat_completions</option>
-                      <option value="openai_responses">openai_responses (仅官方)</option>
+                      <option value="openai_chat_completions">{protocolLabel("openai_chat_completions")}</option>
+                      <option value="openai_responses">{protocolLabel("openai_responses")}</option>
                     </select>
                   </label>
-                  <label>环境
+                  <label>{copy("Environment", "运行环境")}
                     <select name="environment" defaultValue="test">
-                      <option value="test">test (测试)</option>
-                      <option value="production">production (生产)</option>
+                      <option value="test">{environmentLabel("test")}</option>
+                      <option value="production">{environmentLabel("production")}</option>
                     </select>
                   </label>
-                  <label>HTTPS Base URL <input name="base_url" required defaultValue="https://api.openai.com/v1" /></label>
-                  <label>数据合规政策 <input name="data_region_policy" required defaultValue="US/Commercial API No-Training" /></label>
-                  <label>日预算上限(分) <input name="daily_budget_cents" type="number" defaultValue={500} /></label>
-                  <label>月预算上限(分) <input name="monthly_budget_cents" type="number" defaultValue={5000} /></label>
+                  <label>{copy("HTTPS endpoint", "HTTPS 接口地址")}<input name="base_url" required defaultValue="https://api.openai.com/v1" /></label>
+                  <label>{copy("Data handling policy", "数据处理政策")}<input name="data_region_policy" required placeholder={copy("Region and verified retention terms", "填写处理地域和已核实的数据保留条款")} /></label>
+                  <div className="grid cols2">
+                    <label>{copy("Daily budget (¢)", "日预算上限（分）")}<input name="daily_budget_cents" type="number" defaultValue={500} /></label>
+                    <label>{copy("Monthly budget (¢)", "月预算上限（分）")}<input name="monthly_budget_cents" type="number" defaultValue={5000} /></label>
+                  </div>
                 </Form>
               </Panel>
 
-              <Panel title="实例凭证加密写入（永不回显明文）">
+              <Panel title={copy("Provider credentials", "供应商凭证")}>
                 <Form
-                  label="加密写入/轮换密钥"
+                  key={`${activeInstanceId}:${secretFormVersion}`}
+                  label={copy("Save or rotate credential", "保存或轮换凭证")}
+                  submitDisabled={!instances.some(r => String(r.id) === activeInstanceId)}
                   run={async (fd) => {
-                    const id = text(fd, "instance_id") || activeInstanceId;
+                    const id = text(fd, "instance_id");
                     await request(`/staff/admin/ai/instances/${id}/secrets`, "POST", {
                       secret_name: text(fd, "secret_name") || "api_key",
                       secret_value: text(fd, "secret_value"),
                     });
-                    setBanner("密钥已加密存储（实例健康状态重置为待重新探测）");
+                    setBanner(copy("Credential saved. Test the connection again before use.", "凭证已保存，请重新测试连接。"));
+                    setSecretFormVersion(version => version + 1);
                     reloadAll();
                   }}
                 >
-                  <label>目标实例 ID <input key={`secret-inst-${activeInstanceId}`} name="instance_id" required defaultValue={activeInstanceId} /></label>
-                  <label>凭证类型
-                    <select name="secret_name" defaultValue="api_key">
-                      <option value="api_key">api_key</option>
-                      <option value="organization_header">organization_header</option>
-                      <option value="project_header">project_header</option>
+                  <label>{copy("Provider instance", "目标实例")}
+                    <select name="instance_id" required value={activeInstanceId} onChange={e => setSelectedInstanceId(e.target.value)}>
+                      <option value="">{copy("Create a provider first", "请先创建实例")}</option>
+                      {instances.map(r => <option key={r.id} value={r.id}>{r.display_name} · {environmentLabel(String(r.environment))}</option>)}
                     </select>
                   </label>
-                  <label>Secret 值 <input name="secret_value" type="password" required autoComplete="off" /></label>
+                  <label>{copy("Credential type", "凭证类型")}
+                    <select name="secret_name" defaultValue="api_key">
+                      <option value="api_key">{copy("API key", "API 密钥")}</option>
+                      <option value="organization_header">{copy("Organization header", "组织请求头")}</option>
+                      <option value="project_header">{copy("Project header", "项目请求头")}</option>
+                    </select>
+                  </label>
+                  <label>{copy("Credential value", "凭证值")}<input name="secret_value" type="password" required autoComplete="off" /></label>
                 </Form>
                 <Table
-                  headers={["凭证", "版本", "掩码", "状态"]}
-                  empty="暂无已配置凭证"
-                  rows={secrets.map((r) => [
-                    String(r.secret_name ?? ""),
+                  headers={locale === "zh-CN" ? ["凭证", "版本", "掩码", "状态"] : ["Credential", "Version", "Masked value", "Status"]}
+                  empty={copy("No credentials configured for this instance.", "此实例暂无已配置凭证。")}
+                  rows={activeSecrets.map((r) => [
+                    copy(...(credentialLabels[String(r.secret_name)] ?? ["Unknown", "未知凭证"])),
                     `v${r.version}`,
                     <code key="m">{String(r.masked_preview ?? "")}</code>,
-                    <Tag key="st" tone={r.status === "active" ? "green" : "gray"}>{String(r.status)}</Tag>,
+                    <Tag key="st" tone={r.status === "active" ? "green" : "gray"}>{stateLabel(r.status)}</Tag>,
                   ])}
                 />
               </Panel>
@@ -245,10 +292,10 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
 
       {tab === "models" && (
         <>
-          <Panel title="模型目录与合成句结构化实测">
+          <Panel title={copy("Models and translation probes", "模型目录与合成句结构化实测")}>
             <Table
               headers={["请求模型 ID", "实际快照", "来源", "测试", "审批", "操作"]}
-              empty="暂无已注册模型"
+              empty={copy("No models have been registered.", "暂无已注册模型")}
               rows={models.map((r) => [
                 <code key="rm">{String(r.requested_model_id)}</code>,
                 <code key="om">{String(r.observed_model_snapshot ?? "未知")}</code>,
@@ -256,11 +303,11 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                 <Tag key="ts" tone={r.last_test_status === "passed" ? "green" : r.last_test_status === "failed" ? "red" : "gray"}>{String(r.last_test_status)}</Tag>,
                 <Tag key="ap" tone={r.approved ? "green" : "yellow"}>{r.approved ? "已批准" : "未批准"}</Tag>,
                 <div key="act" className="row flexwrap" style={{ gap: 6 }}>
-                  <button type="button" className="button sm" onClick={() => setSelectedModelId(String(r.id))}>选中</button>
+                  <button type="button" className="button sm" onClick={() => setSelectedModelId(String(r.id))}>{copy("Configure", "配置此实例")}</button>
                   {isSuperAdmin && (
                     <>
-                      <Action sm run={async () => { const res = await request(`/staff/admin/ai/models/${r.id}/test`, "POST", { target_locale: "zh-CN" }) as { ok: boolean }; setBanner(res.ok ? "合成句结构化翻译测试通过" : "合成测试未通过，请查调用日志"); reloadAll(); }}>合成测试</Action>
-                      <Action sm run={async () => { await request(`/staff/admin/ai/models/${r.id}/approve`, "POST", {}); setBanner("模型已通过 SoD 审批"); reloadAll(); }}>审批模型</Action>
+                      <Action sm run={async () => { const res = await request(`/staff/admin/ai/models/${r.id}/test`, "POST", { target_locale: "zh-CN" }) as { ok: boolean }; setBanner(res.ok ? "合成句结构化翻译测试通过" : "合成测试未通过，请查调用日志"); reloadAll(); }}>{copy("Test on synthetic text", "合成测试")}</Action>
+                      <Action sm run={async () => { await request(`/staff/admin/ai/models/${r.id}/approve`, "POST", {}); setBanner("模型已通过 SoD 审批"); reloadAll(); }}>{copy("Approve model", "审批模型")}</Action>
                     </>
                   )}
                 </div>,
@@ -268,34 +315,34 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
             />
           </Panel>
           {isSuperAdmin && (
-            <div className="row flexwrap" style={{ gap: 16 }}>
-              <Panel title="手工登记精确模型 ID">
+            <div className="grid cols2" style={{ alignItems: "start" }}>
+              <Panel title={copy("Register a provider model", "手工登记精确模型 ID")}>
                 <Form
-                  label="登记模型"
+                  label={copy("Register model", "登记模型")}
                   run={async (fd) => {
-                    const id = text(fd, "instance_id") || activeInstanceId;
+                    const id = text(fd, "instance_id");
                     const res = await request(`/staff/admin/ai/instances/${id}/models`, "POST", {
                       requested_model_id: text(fd, "requested_model_id"),
                       supports_structured_output: text(fd, "supports_structured_output") === "1",
                     }) as { model: { id: string } };
                     setSelectedModelId(res.model.id);
-                    setBanner("已手动登记模型");
+                    setBanner(copy("Model registered.", "已手动登记模型"));
                     reloadAll();
                   }}
                 >
-                  <label>实例 ID <input key={`model-inst-${activeInstanceId}`} name="instance_id" required defaultValue={activeInstanceId} /></label>
-                  <label>Model ID <input name="requested_model_id" required placeholder="gpt-4o-mini" /></label>
-                  <label>结构化输出
+                  <Select key={activeInstanceId} label={copy("Provider instance", "供应商实例")} name="instance_id" choices={instanceChoices} value={activeInstanceId} />
+                  <label>{copy("Provider model ID", "供应商模型标识")}<input name="requested_model_id" required /></label>
+                  <label>{copy("Structured output", "结构化输出")}
                     <select name="supports_structured_output" defaultValue="1">
-                      <option value="1">支持 strict json_schema</option>
-                      <option value="0">仅 json_object / 文本</option>
+                      <option value="1">{copy("Supports strict JSON Schema", "支持 strict json_schema")}</option>
+                      <option value="0">{copy("JSON object or text", "仅 json_object / 文本")}</option>
                     </select>
                   </label>
                 </Form>
               </Panel>
-              <Panel title="追加不可变费率版本 (micros/1k tokens)">
+              <Panel title={copy("Create a rate version", "追加不可变费率版本 (micros/1k tokens)")}>
                 <Form
-                  label="追加费率版本"
+                  label={copy("Save rate version", "追加费率版本")}
                   run={async (fd) => {
                     const mid = text(fd, "model_id") || activeModelId;
                     await request(`/staff/admin/ai/models/${mid}/rates`, "POST", {
@@ -304,14 +351,14 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                       output_micros_per_1k_tokens: Number(text(fd, "output_micros") || 600),
                       rate_source: text(fd, "rate_source") || "official_schedule",
                     });
-                    setBanner("已追加不可变费率新版本");
+                    setBanner(copy("New rate version saved.", "已追加不可变费率新版本"));
                     reloadAll();
                   }}
                 >
-                  <label>模型 ID <input key={`rate-model-${activeModelId}`} name="model_id" required defaultValue={activeModelId} /></label>
-                  <label>输入单价(micros/1k) <input name="input_micros" type="number" defaultValue={150} /></label>
-                  <label>输出单价(micros/1k) <input name="output_micros" type="number" defaultValue={600} /></label>
-                  <label>费率来源
+                  <Select key={activeModelId} label={copy("Model", "模型")} name="model_id" choices={modelChoices} value={activeModelId} />
+                  <label>{copy("Input rate in micros per 1,000 tokens", "输入单价(micros/1k)")} <input name="input_micros" type="number" defaultValue={150} /></label>
+                  <label>{copy("Output rate in micros per 1,000 tokens", "输出单价(micros/1k)")} <input name="output_micros" type="number" defaultValue={600} /></label>
+                  <label>{copy("Rate source", "费率来源")}
                     <select name="rate_source" defaultValue="official_schedule">
                       <option value="official_schedule">official_schedule</option>
                       <option value="contract_rate">contract_rate</option>
@@ -327,12 +374,12 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
 
       {tab === "routes" && (
         <div className="stack">
-          <Panel title="9 大业务用途主备模型路由与生效版本">
+          <Panel title={copy("Model routing by translation purpose", "9 大业务用途主备模型路由与生效版本")}>
             <Table
               headers={["用途代码", "版本", "自动开启", "高风险确认", "主实例/模型", "备用实例/模型", "状态", "操作"]}
-              empty="暂未发布任何用途路由（所有页面均保持手工路径或人工译文兜底）"
+              empty={copy("No routes are published. Manual translation remains available.", "暂未发布任何用途路由（所有页面均保持手工路径或人工译文兜底）")}
               rows={routeRows.map((r) => [
-                <code key="pc">{String(r.purpose_code)}</code>,
+                <span key="pc">{purposeLabel(String(r.purpose_code))}</span>,
                 `v${r.version}`,
                 r.auto_enabled ? "开启" : "关闭",
                 r.requires_human_confirmation ? "必须人工确认" : "低风险可配",
@@ -341,10 +388,10 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                 <Tag key="st" tone={r.status === "published" ? "green" : r.status === "draft" ? "yellow" : "gray"}>{String(r.status)}</Tag>,
                 <div key="act" className="row flexwrap" style={{ gap: 6 }}>
                   {isSuperAdmin && r.status === "draft" && (
-                    <Action sm run={async () => { await request(`/staff/admin/ai/routes/${r.id}/publish`, "POST", {}); setBanner("路由已发布生效"); reloadAll(); }}>发布</Action>
+                    <Action sm run={async () => { await request(`/staff/admin/ai/routes/${r.id}/publish`, "POST", {}); setBanner("路由已发布生效"); reloadAll(); }}>{copy("Publish", "发布")}</Action>
                   )}
                   {isSuperAdmin && (r.status === "deprecated" || r.status === "rolled_back") && (
-                    <Action sm run={async () => { await request(`/staff/admin/ai/routes/${r.id}/rollback`, "POST", {}); setBanner("已回滚至该路由配置并生成新版本号"); reloadAll(); }}>回滚至此版</Action>
+                    <Action sm run={async () => { await request(`/staff/admin/ai/routes/${r.id}/rollback`, "POST", {}); setBanner("已回滚至该路由配置并生成新版本号"); reloadAll(); }}>{copy("Restore this version", "回滚至此版")}</Action>
                   )}
                 </div>,
               ])}
@@ -352,21 +399,22 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
           </Panel>
 
           {isSuperAdmin && (
-            <div className="row flexwrap" style={{ gap: 16, alignItems: "flex-start" }}>
-              <Panel title="新建业务用途路由草稿（需另一管理员 SoD 发布）">
+            <div className="grid cols2" style={{ alignItems: "start" }}>
+              <Panel title={copy("Create a routing draft", "新建业务用途路由草稿（需另一管理员 SoD 发布）")}>
                 <Form
-                  label="创建路由草稿"
+                  label={copy("Create routing draft", "创建路由草稿")}
                   run={async (fd) => {
                     const purposeCode = text(fd, "purpose_code");
-                    const fallbackInst = text(fd, "fallback_instance_id");
-                    const fallbackMod = text(fd, "fallback_model_id");
+                    const primaryModel = models.find(r => r.id === text(fd, "primary_model_id"));
+                    const fallbackModel = models.find(r => r.id === text(fd, "fallback_model_id"));
+                    if (!primaryModel) return;
                     const reqConfirm = text(fd, "requires_human_confirmation") === "1";
                     await request("/staff/admin/ai/routes", "POST", {
                       purpose_code: purposeCode,
-                      primary_instance_id: text(fd, "primary_instance_id"),
-                      primary_model_id: text(fd, "primary_model_id"),
-                      fallback_instance_id: fallbackInst || null,
-                      fallback_model_id: fallbackMod || null,
+                      primary_instance_id: primaryModel.instance_id,
+                      primary_model_id: primaryModel.id,
+                      fallback_instance_id: fallbackModel?.instance_id ?? null,
+                      fallback_model_id: fallbackModel?.id ?? null,
                       prompt_version_id: text(fd, "prompt_version_id"),
                       requires_human_confirmation: reqConfirm,
                       high_risk_purpose: reqConfirm,
@@ -376,34 +424,34 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                     reloadAll();
                   }}
                 >
-                  <label>业务用途
-                    <select name="purpose_code" defaultValue={AI_PURPOSE_CODES[0]}>
-                      {AI_PURPOSE_CODES.map((c) => <option key={c} value={c}>{c}</option>)}
+                  <label>{copy("Use case", "业务用途")}
+                    <select name="purpose_code" value={routePurpose} onChange={e => setRoutePurpose(e.target.value)}>
+                      {AI_PURPOSE_CODES.map((c) => <option key={c} value={c}>{purposeLabel(c)}</option>)}
                     </select>
                   </label>
-                  <label>主实例 ID <input name="primary_instance_id" required defaultValue={activeInstanceId} /></label>
-                  <label>主模型 ID <input name="primary_model_id" required defaultValue={activeModelId} /></label>
-                  <label>备用实例 ID (可选，同环境同合规政策) <input name="fallback_instance_id" placeholder="留空表示不启用备用" /></label>
-                  <label>备用模型 ID (可选) <input name="fallback_model_id" placeholder="留空表示不启用备用" /></label>
-                  <label>绑定提示词版本 ID <input name="prompt_version_id" required defaultValue={String(promptRows[0]?.id ?? "")} /></label>
-                  <label>自动翻译开启
+                  <Select label={copy("Primary model", "主模型")} name="primary_model_id" choices={modelChoices} />
+                  <Select label={copy("Fallback model", "备用模型")} name="fallback_model_id" choices={modelChoices} required={false} />
+                  <Select key={routePurpose} label={copy("Prompt version", "提示词版本")} name="prompt_version_id"
+                    choices={promptRows.filter(r => r.purpose_code === routePurpose)
+                      .map(r => ({ id: String(r.id), label: `${r.title} · v${r.version}` }))} />
+                  <label>{copy("Automatic translation", "自动翻译开启")}
                     <select name="auto_enabled" defaultValue="1">
-                      <option value="1">开启</option>
-                      <option value="0">关闭（纯人工兜底）</option>
+                      <option value="1">{copy("On", "开启")}</option>
+                      <option value="0">{copy("Off (manual translation)", "关闭（纯人工兜底）")}</option>
                     </select>
                   </label>
-                  <label>高风险人工确认门禁
+                  <label>{copy("Human confirmation", "高风险人工确认门禁")}
                     <select name="requires_human_confirmation" defaultValue="1">
-                      <option value="1">必须人工确认后生效</option>
-                      <option value="0">低风险用途直接落地</option>
+                      <option value="1">{copy("Require human confirmation", "必须人工确认后生效")}</option>
+                      <option value="0">{copy("Allow automatic handling for eligible low-risk cases", "低风险用途直接落地")}</option>
                     </select>
                   </label>
                 </Form>
               </Panel>
 
-              <Panel title="按租户作用域失效翻译缓存（严禁跨租户共用）">
+              <Panel title={copy("Invalidate a tenant translation cache", "按租户作用域失效翻译缓存（严禁跨租户共用）")}>
                 <Form
-                  label="立即失效租户缓存"
+                  label={copy("Invalidate tenant cache", "立即失效租户缓存")}
                   run={async (fd) => {
                     const res = await request("/staff/admin/ai/cache/invalidate", "POST", {
                       tenant_scope_key: text(fd, "tenant_scope_key"),
@@ -412,7 +460,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                     reloadAll();
                   }}
                 >
-                  <label>租户作用域 Key <input name="tenant_scope_key" required defaultValue="internal:staff" placeholder="org:<uuid> 或 internal:staff" /></label>
+                  <label>{copy("Tenant scope", "租户作用域 Key")} <input name="tenant_scope_key" required defaultValue="internal:staff" placeholder="org:<uuid> 或 internal:staff" /></label>
                 </Form>
               </Panel>
             </div>
@@ -422,27 +470,27 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
 
       {tab === "prompts" && (
         <div className="stack">
-          <Panel title="用途级不可变提示词模板与语义防护规则">
+          <Panel title={copy("Prompt versions by use case", "用途级不可变提示词模板与语义防护规则")}>
             {isSuperAdmin && (
               <div style={{ marginBottom: 10 }}>
-                <Action sm run={async () => { await request("/staff/admin/ai/prompts/seed", "POST", {}); setBanner("已初始化 9 个默认业务用途提示词草稿"); reloadAll(); }}>初始化 9 用途默认提示词</Action>
+                <Action sm run={async () => { await request("/staff/admin/ai/prompts/seed", "POST", {}); setBanner("已初始化 9 个默认业务用途提示词草稿"); reloadAll(); }}>{copy("Create default prompt drafts", "初始化 9 用途默认提示词")}</Action>
               </div>
             )}
             <Table
               headers={["用途", "版本", "标题", "Schema", "状态", "操作"]}
-              empty="暂无提示词模板"
+              empty={copy("No prompt templates.", "暂无提示词模板")}
               rows={promptRows.map((r) => [
-                <code key="pc">{String(r.purpose_code)}</code>,
+                <span key="pc">{purposeLabel(String(r.purpose_code))}</span>,
                 `v${r.version}`,
                 String(r.title ?? ""),
                 String(r.output_schema_version ?? "v1"),
                 <Tag key="st" tone={r.status === "published" ? "green" : r.status === "draft" ? "yellow" : "gray"}>{String(r.status)}</Tag>,
                 <div key="act" className="row flexwrap" style={{ gap: 6 }}>
                   {isSuperAdmin && r.status === "draft" && (
-                    <Action sm run={async () => { await request(`/staff/admin/ai/prompts/${r.id}/publish`, "POST", {}); setBanner("提示词版本已发布"); reloadAll(); }}>发布</Action>
+                    <Action sm run={async () => { await request(`/staff/admin/ai/prompts/${r.id}/publish`, "POST", {}); setBanner("提示词版本已发布"); reloadAll(); }}>{copy("Publish", "发布")}</Action>
                   )}
                   {isSuperAdmin && (r.status === "deprecated" || r.status === "rolled_back") && (
-                    <Action sm run={async () => { await request(`/staff/admin/ai/prompts/${r.id}/rollback`, "POST", {}); setBanner("已回滚提示词并生成新发布版本"); reloadAll(); }}>回滚至此版</Action>
+                    <Action sm run={async () => { await request(`/staff/admin/ai/prompts/${r.id}/rollback`, "POST", {}); setBanner("已回滚提示词并生成新发布版本"); reloadAll(); }}>{copy("Restore this version", "回滚至此版")}</Action>
                   )}
                 </div>,
               ])}
@@ -450,7 +498,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
           </Panel>
 
           {isSuperAdmin && (
-            <Panel title="新增不可变提示词模板草稿">
+            <Panel title={copy("New prompt draft", "新增不可变提示词模板草稿")}>
               <Form
                 label="创建提示词草稿"
                 run={async (fd) => {
@@ -464,14 +512,14 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                   reloadAll();
                 }}
               >
-                <label>业务用途
+                <label>{copy("Use case", "业务用途")}
                   <select name="purpose_code" defaultValue={AI_PURPOSE_CODES[0]}>
-                    {AI_PURPOSE_CODES.map((c) => <option key={c} value={c}>{c}</option>)}
+                    {AI_PURPOSE_CODES.map((c) => <option key={c} value={c}>{purposeLabel(c)}</option>)}
                   </select>
                 </label>
-                <label>标题 <input name="title" required placeholder="Apparel Defect Semantic Guide v2" /></label>
-                <label>允许占位符 (逗号分隔) <input name="allowed_variables" placeholder="order_no, sample_code" /></label>
-                <label>语义约束正文 (禁止动态表达式/URL/脚本) <textarea name="semantic_guidance" rows={3} required /></label>
+                <label>{copy("Title", "标题")} <input name="title" required placeholder="Apparel Defect Semantic Guide v2" /></label>
+                <label>{copy("Allowed placeholders (comma-separated)", "允许占位符 (逗号分隔)")} <input name="allowed_variables" placeholder="order_no, sample_code" /></label>
+                <label>{copy("Translation guidance", "语义约束正文 (禁止动态表达式/URL/脚本)")} <textarea name="semantic_guidance" rows={3} required /></label>
               </Form>
             </Panel>
           )}
@@ -480,10 +528,10 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
 
       {tab === "glossary" && (
         <div className="stack">
-          <Panel title="专业双语术语词典（先术语，严禁 AI 自审）">
+          <Panel title={copy("Professional glossary", "专业双语术语词典（先术语，严禁 AI 自审）")}>
             <Table
               headers={["术语域", "Key", "源词", "目标译法", "来源", "状态", "操作"]}
-              empty="暂无专业术语记录"
+              empty={copy("No professional terms recorded.", "暂无专业术语记录")}
               rows={glossaryRows.map((r) => [
                 String(r.domain),
                 <code key="tk">{String(r.term_key)}</code>,
@@ -492,13 +540,13 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                 <Tag key="ak" tone={r.author_kind === "ai_draft" ? "yellow" : "blue"}>{String(r.author_kind)}</Tag>,
                 <Tag key="st" tone={r.status === "approved" ? "green" : "yellow"}>{String(r.status)}</Tag>,
                 r.status === "draft" && (actor.kind === "staff" && (actor.roles.includes("reviewer") || actor.roles.includes("super_admin"))) ? (
-                  <Action sm run={async () => { await request(`/staff/admin/ai/glossary/${r.id}/approve`, "POST", {}); setBanner("术语已审批生效"); reloadAll(); }}>审批</Action>
+                  <Action sm run={async () => { await request(`/staff/admin/ai/glossary/${r.id}/approve`, "POST", {}); setBanner("术语已审批生效"); reloadAll(); }}>{copy("Approve", "审批")}</Action>
                 ) : null,
               ])}
             />
           </Panel>
 
-          <Panel title="录入专业双语术语条目（须由独立审核员 SoD 批准）">
+          <Panel title={copy("Add a glossary term for independent review", "录入专业双语术语条目（须由独立审核员 SoD 批准）")}>
             <Form
               label="保存术语草稿"
               run={async (fd) => {
@@ -516,24 +564,24 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                 reloadAll();
               }}
             >
-              <label>术语域 <input name="domain" defaultValue="apparel_qc" required /></label>
+              <label>{copy("Glossary domain", "术语域")} <input name="domain" defaultValue="apparel_qc" required /></label>
               <label>Term Key <input name="term_key" required placeholder="pom_half_chest" /></label>
-              <label>源语言
+              <label>{copy("Source language", "源语言")}
                 <select name="source_locale" defaultValue="zh-CN">
                   <option value="zh-CN">zh-CN</option>
                   <option value="en-US">en-US</option>
                 </select>
               </label>
-              <label>源术语 <input name="source_term" required placeholder="平铺半胸宽" /></label>
-              <label>目标语言
+              <label>{copy("Source term", "源术语")} <input name="source_term" required placeholder="平铺半胸宽" /></label>
+              <label>{copy("Target language", "目标语言")}
                 <select name="target_locale" defaultValue="en-US">
                   <option value="en-US">en-US</option>
                   <option value="zh-CN">zh-CN</option>
                 </select>
               </label>
-              <label>权威目标译法 <input name="target_term" required placeholder="1/2 Flat Chest Width" /></label>
-              <label>禁用错译词 (逗号分隔) <input name="disallowed_translations" placeholder="full chest circumference" /></label>
-              <label>起草来源
+              <label>{copy("Approved wording to propose", "权威目标译法")} <input name="target_term" required placeholder="1/2 Flat Chest Width" /></label>
+              <label>{copy("Disallowed wording (comma-separated)", "禁用错译词 (逗号分隔)")} <input name="disallowed_translations" placeholder="full chest circumference" /></label>
+              <label>{copy("Draft source", "起草来源")}
                 <select name="author_kind" defaultValue="human">
                   <option value="human">human</option>
                   <option value="ai_draft">ai_draft</option>
@@ -546,65 +594,116 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
 
       {tab === "evals" && (
         <div className="stack">
-          <Panel title="专业双语测试语料与回归评测门禁（事实错误零容忍）">
+          <Panel title={copy("Bilingual translation evaluations", "专业双语测试语料与回归评测门禁（事实错误零容忍）")}>
             {isSuperAdmin && (
               <div style={{ marginBottom: 10 }}>
-                <Action sm run={async () => { await request("/staff/admin/ai/evals/seed", "POST", {}); setBanner("已载入默认服装质检双语测试语料"); reloadAll(); }}>载入默认双语评测语料</Action>
+                <Action sm run={async () => { await request("/staff/admin/ai/evals/seed", "POST", {}); setBanner("已载入默认服装质检双语测试语料"); reloadAll(); }}>{copy("Load synthetic evaluation cases", "载入默认双语评测语料")}</Action>
               </div>
             )}
             <Table
               headers={["用途", "用例数", "守护通过", "事实错误数", "自动判定", "人工QA", "记录时间", "QA审批"]}
-              empty="暂无双语评测运行记录"
+              empty={copy("No evaluation runs.", "暂无双语评测运行记录")}
               rows={evalRunRows.map((r) => [
-                <code key="pc">{String(r.purpose_code)}</code>,
+                <span key="pc">{purposeLabel(String(r.purpose_code))}</span>,
                 String(r.total_cases),
                 String(r.passed_semantic_guards),
                 <Tag key="fe" tone={Number(r.protected_fact_errors) === 0 ? "green" : "red"}>{String(r.protected_fact_errors)}</Tag>,
                 <Tag key="as" tone={r.automated_status === "passed" ? "green" : "red"}>{String(r.automated_status)}</Tag>,
                 <Tag key="hq" tone={r.human_qa_status === "approved" ? "green" : r.human_qa_status === "rejected" ? "red" : "yellow"}>{String(r.human_qa_status)}</Tag>,
                 stamp(String(r.created_at ?? "")),
-                r.human_qa_status === "pending_human_qa" && (actor.kind === "staff" && (actor.roles.includes("reviewer") || actor.roles.includes("super_admin"))) ? (
+                Array.isArray(r.details) ? (
                   <div key="qa" className="row flexwrap" style={{ gap: 6 }}>
-                    <Action sm run={async () => { await request(`/staff/admin/ai/evals/${r.id}/review`, "POST", { decision: "approved", notes: "Verified via admin QA console." }); setBanner("评测已通过人工 QA 审批"); reloadAll(); }}>通过QA</Action>
-                    <Action sm run={async () => { await request(`/staff/admin/ai/evals/${r.id}/review`, "POST", { decision: "rejected", notes: "Rejected via admin QA console." }); setBanner("已驳回该评测运行"); reloadAll(); }}>驳回</Action>
+                    <button type="button" className="button sm" onClick={()=>setQaRunId(String(r.id))}>{copy("Open evidence", "查看评测记录")}</button>
                   </div>
                 ) : null,
               ])}
             />
           </Panel>
 
-          <Panel title="执行双语回归评测">
+          {selectedEvaluation && <Panel title={copy("Evaluation evidence", "翻译评测记录")}>
+            <div className="stack">
+              {((selectedEvaluation.details ?? []) as Row[]).map(result => {
+                const caseRow = evalCases.find(r => r.case_code === result.case_code);
+                return <div className="grid cols2 translation-columns" key={result.case_code}>
+                  <div className="translation-text">
+                    <strong>{copy("Source", "原文")} · {String(result.case_code)}</strong>
+                    <p>{String(caseRow?.source_text ?? "—")}</p>
+                  </div>
+                  <div className="translation-text">
+                    <strong>{copy("Candidate checked", "本次校验的译文")}</strong>
+                    <p>{String(result.candidate_text ?? copy("This run did not retain the candidate.", "本次历史评测未留存候选译文。"))}</p>
+                    <Tag tone={result.ok ? "green" : "red"}>{result.ok ? copy("Fact checks passed", "事实保护校验通过") : copy("Fact check failed", "事实保护校验未通过")}</Tag>
+                  </div>
+                </div>;
+              })}
+            </div>
+            {selectedEvaluation.human_qa_status === "pending_human_qa" && selectedEvaluation.created_by !== actor.id &&
+              actor.kind === "staff" && (isSuperAdmin || actor.roles.includes("reviewer")) &&
+              <Form label={copy("Record independent review", "记录独立审核")} run={async fd=>{
+                await request(`/staff/admin/ai/evals/${selectedEvaluation.id}/review`, "POST", {
+                  decision:text(fd,"decision"), notes:text(fd,"notes"),
+                });
+                setQaRunId("");
+                reloadAll();
+              }}>
+                <label>{copy("Decision", "审核结论")}
+                  <select name="decision">
+                    <option value="rejected">{copy("Reject", "驳回")}</option>
+                    <option value="approved" disabled={Number(selectedEvaluation.protected_fact_errors) !== 0 ||
+                      !(selectedEvaluation.details as Row[]).every(r => typeof r.candidate_text === "string")}>{copy("Approve", "批准")}</option>
+                  </select>
+                </label>
+                <label>{copy("Review notes", "审核依据")}<textarea name="notes" required minLength={2} maxLength={1000} /></label>
+              </Form>}
+          </Panel>}
+
+          <Panel title={copy("Check supplied translations", "校验已取得的候选译文")}
+            subtitle={copy("Enter the translations for the selected synthetic cases. This check makes no provider calls.",
+              "按合成用例填写已取得的译文。此次校验不会调用供应商接口。")}>
             <Form
-              label="运行语义保护评测套件"
+              key={evaluationPurpose}
+              label={copy("Check translations", "校验译文")}
+              submitDisabled={!evalCases.some(r=>r.purpose_code===evaluationPurpose)}
               run={async (fd) => {
                 const routeId = text(fd, "route_version_id");
-                const candidates = JSON.parse(text(fd, "candidates_json") || "{}");
-                await request("/staff/admin/ai/evals/run", "POST", {
-                  purpose_code: text(fd, "purpose_code"),
+                const candidates = Object.fromEntries(evalCases.filter(r=>r.purpose_code===evaluationPurpose)
+                  .map(r=>[String(r.case_code),text(fd,`case:${r.case_code}`)]));
+                const result = await request("/staff/admin/ai/evals/run", "POST", {
+                  purpose_code: evaluationPurpose,
                   ...(routeId ? { route_version_id: routeId } : {}),
                   candidates_by_case_code: candidates,
-                });
-                setBanner("已生成双语评测运行记录，等待独立 QA 审核员批准");
+                }) as {eval_run:Row};
+                setQaRunId(String(result.eval_run.id));
+                setBanner(copy("Check recorded. An independent reviewer can inspect the results.", "校验已记录，独立审核人可核对结果。"));
                 reloadAll();
               }}
             >
-              <label>业务用途
-                <select name="purpose_code" defaultValue="REPORT_TEXT_LOCALIZE">
-                  {AI_PURPOSE_CODES.map((c) => <option key={c} value={c}>{c}</option>)}
+              <label>{copy("Use case", "业务用途")}
+                <select name="purpose_code" value={evaluationPurpose} onChange={e=>setEvaluationPurpose(e.target.value)}>
+                  {AI_PURPOSE_CODES.map(c=><option key={c} value={c}>{purposeLabel(c)}</option>)}
                 </select>
               </label>
-              <label>指定路由版本 ID (可选，支持草稿路由预检) <input name="route_version_id" placeholder="留空则匹配已发布或最新草稿路由" /></label>
-              <label>候选译文 JSON ({"{\"CASE_CODE\": \"candidate\"}"}) <textarea name="candidates_json" rows={3} defaultValue="{}" required /></label>
+              <Select label={copy("Route version", "路由版本")} name="route_version_id" required={false}
+                choices={routeRows.filter(r=>r.purpose_code===evaluationPurpose).map(r=>({id:String(r.id),label:`v${r.version} · ${stateLabel(r.status)}`}))} />
+              {evalCases.filter(r=>r.purpose_code===evaluationPurpose).map(r=><div className="grid cols2 translation-columns" key={r.case_code}>
+                <div className="translation-text" lang={String(r.source_locale)}>
+                  <strong>{copy("Source", "原文")} · {String(r.source_locale)}</strong>
+                  <p>{String(r.source_text)}</p>
+                </div>
+                <label>{copy("Candidate", "候选译文")} · {String(r.target_locale)}
+                  <textarea name={`case:${r.case_code}`} lang={String(r.target_locale)} maxLength={10000} required />
+                </label>
+              </div>)}
             </Form>
           </Panel>
         </div>
       )}
 
       {tab === "budgets" && (
-        <Panel title="全局 / 实例 / 用途硬预算策略">
+        <Panel title={copy("Spending limits by scope", "全局 / 实例 / 用途硬预算策略")}>
           <Table
             headers={["作用域", "范围键", "周期", "硬限额(分)", "单次上限(分)"]}
-            empty="暂无自定义全局/用途预算策略（仅受各实例自身日/月预算上限约束）"
+            empty={copy("No custom policies. Instance limits continue to apply.", "暂无自定义全局/用途预算策略（仅受各实例自身日/月预算上限约束）")}
             rows={policies.map((r) => [
               String(r.scope_type ?? ""),
               <code key="sk">{String(r.scope_key)}</code>,
@@ -628,7 +727,7 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                 reloadAll();
               }}
             >
-              <label>作用域
+              <label>{copy("Scope", "作用域")}
                 <select name="scope_type" defaultValue="global">
                   <option value="global">global</option>
                   <option value="instance">instance</option>
@@ -636,27 +735,27 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
                 </select>
               </label>
               <label>Scope Key <input name="scope_key" required defaultValue="global" /></label>
-              <label>周期
+              <label>{copy("Period", "周期")}
                 <select name="period_type" defaultValue="daily">
                   <option value="daily">daily</option>
                   <option value="monthly">monthly</option>
                 </select>
               </label>
-              <label>硬上限(分) <input name="hard_limit_cents" type="number" defaultValue={1000} /></label>
+              <label>{copy("Hard spending limit in cents", "硬上限(分)")} <input name="hard_limit_cents" type="number" defaultValue={1000} /></label>
             </Form>
           )}
         </Panel>
       )}
 
       {tab === "invocations" && (
-        <Panel title="调用审计流水（脱敏元数据，不存原文/密钥）">
+        <Panel title={copy("Provider call audit", "调用审计流水（脱敏元数据，不存原文/密钥）")}>
           <Table
             headers={["时间", "动作", "用途", "状态", "错误码", "费用状态", "估算(分)"]}
-            empty="暂无 AI 调用记录"
+            empty={copy("No AI calls recorded.", "暂无 AI 调用记录")}
             rows={(((invocations.data as { invocations?: Row[] } | undefined)?.invocations) ?? []).map((r) => [
               stamp(String(r.created_at ?? "")),
               <code key="ik">{String(r.invocation_kind)}</code>,
-              <code key="pc">{String(r.purpose_code)}</code>,
+              <span key="pc">{purposeLabel(String(r.purpose_code))}</span>,
               <Tag key="st" tone={r.status === "succeeded" ? "green" : r.status === "timeout_unknown" ? "yellow" : "red"}>{String(r.status)}</Tag>,
               <code key="ec">{String(r.error_code ?? "-")}</code>,
               String(r.cost_status ?? ""),
@@ -667,10 +766,10 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
       )}
 
       {tab === "costs" && (
-        <Panel title="费用归集台账与账单对账">
+        <Panel title={copy("Costs and billing reconciliation", "费用归集台账与账单对账")}>
           <Table
             headers={["归属对象", "调用次数", "已知估算总额(分)", "未知待核笔数"]}
-            empty="暂无成本归集数据"
+            empty={copy("No cost records.", "暂无成本归集数据")}
             rows={(((costLedger.data as { by_cost_center?: Row[] } | undefined)?.by_cost_center) ?? []).map((r) => [
               <code key="cc">{String(r.cost_center)}</code>,
               String(r.call_count),
