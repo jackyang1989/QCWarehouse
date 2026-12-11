@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Action, ErrorBlock, Panel, request, Tag, useLoad, type Row } from "./ui";
+import { PcBrowserPreview } from "./capture-browser-preview";
 
 type ConsoleLayoutMode = "collapsed" | "docked" | "enlarged";
 
@@ -202,13 +203,11 @@ export function PcCaptureConsole({
               >
                 <div className="actions" style={{ justifyContent: "space-between" }}>
                   <span>目标机位：{activeSession.camera_role} · {activeSession.device_code}</span>
-                  <Tag tone={activeSession.preview_channel_state === "lan_direct" || activeSession.preview_channel_state === "turn_relay" ? "green" : "yellow"}>
-                    {activeSession.preview_channel_state === "idle" ? "待建预览流（非实时冻结）" : activeSession.preview_channel_state}
-                  </Tag>
                 </div>
                 <p className="small" style={{ marginTop: 6, color: "#cbd5e1" }}>
                   权限：{activeSession.camera_permission_state} · 控制：{activeSession.control_channel_state} · 上传：{activeSession.upload_channel_state}
                 </p>
+                <PcBrowserPreview key={activeSession.id} sessionId={activeSession.id} />
               </div>
 
               {/* Mouse Shutter 0/3/5/10/15s, Bounded Burst, Video, Gallery Import */}

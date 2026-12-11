@@ -565,6 +565,16 @@ test("T51-1 (CAP02 Layout Preferences & Preset Recommendation): docked/enlarged 
     [presetCode],
   );
 
+  const unannounced = await inspectorA.client.fetch(
+    `/staff/capture/console/context?workstation_id=${stationId}&inspection_task_id=${task1Id}&preset_code=${presetCode}`,
+  );
+  assert.equal(unannounced.body.preset_recommendation.recommended_camera_available, false);
+  for (const sessionId of [sessionIosId, sessionAndId]) {
+    await inspectorA.client.fetch(`/staff/capture/sessions/${sessionId}/telemetry`, {
+      control_channel_state: "connected", camera_permission_state: "granted",
+    }, "POST", 200);
+  }
+
   const ctxOk = await inspectorA.client.fetch(
     `/staff/capture/console/context?workstation_id=${stationId}&inspection_task_id=${task1Id}&preset_code=${presetCode}`,
   );
@@ -585,6 +595,30 @@ test("T51-1 (CAP02 Layout Preferences & Preset Recommendation): docked/enlarged 
   );
   assert.equal(ctxFallback.body.preset_recommendation.recommended_camera_available, false);
   assert.equal(ctxFallback.body.preset_recommendation.fallback_sessions.length >= 2, true);
+});
+
+test("Browser device-test still is leased to one camera and can only be claimed once", async () => {
+  const result = await inspectorA.client.fetch("/staff/capture/console/shutter", {
+    command_key: `BROWSER-STILL-${randomUUID()}`,
+    session_id: sessionAndId,
+    action_mode: "still",
+    evidence_purpose: "device_test",
+    countdown_sec: 0,
+  }, "POST", 201);
+  const command = result.body.command;
+  assert.equal(command.device_id, devAndId);
+  assert(command.control_lease_id);
+  assert(Number(command.device_auth_generation) > 0);
+  assert.equal(command.org_id, null);
+
+  const target = `/staff/capture/sessions/${sessionAndId}/browser-photo`;
+  const other = `/staff/capture/sessions/${sessionIosId}/browser-photo`;
+  assert.equal((await inspectorA.client.fetch(target)).body.command_id, command.id);
+  assert.equal((await inspectorA.client.fetch(other)).body.command_id, null);
+  await inspectorA.client.fetch(other, { command_id: command.id }, "POST", 409);
+  await inspectorA.client.fetch(target, { command_id: command.id }, "POST", 200);
+  await inspectorA.client.fetch(target, { command_id: command.id }, "POST", 409);
+  assert.equal((await inspectorA.client.fetch(target)).body.command_id, null);
 });
 
 test("T51-2 (CAP03 & CAP04 Single-Target Mouse Shutter 0/3/5/10/15s, Bounded Burst & Video Start/Stop): single-device targeting, concurrent guards & active recording persistence", async () => {

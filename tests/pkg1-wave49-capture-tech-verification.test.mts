@@ -649,11 +649,11 @@ test("T49-3 (§113.3 Decision Gate): blocks approved_with_real_devices until rea
     201,
   );
 
-  // Track recommendation reflects asymmetric iOS-Native + Android-Web decision
+  // Self-attested runs with reused photos and no archived video cannot verify hardware.
   const ovReal = await reviewerAdmin.client.fetch("/staff/admin/capture-verification/overview");
-  assert.equal(ovReal.body.real_hardware_gate.status_badge, "REAL_HARDWARE_VERIFIED");
+  assert.equal(ovReal.body.real_hardware_gate.status_badge, "PENDING_REAL_HARDWARE");
   assert.equal(ovReal.body.real_hardware_gate.ios_track, "native_ios_avfoundation");
-  assert.equal(ovReal.body.real_hardware_gate.android_track, "web_chrome");
+  assert.equal(ovReal.body.real_hardware_gate.android_track, "pending_real_device_verification");
   assert.deepEqual(ovReal.body.real_hardware_gate.required_native_platforms, ["ios"]);
 
   // Dual-control SoD: technician who recorded real runs CANNOT approve final decision (grant decide temporarily or test via super_admin who recorded)
@@ -695,8 +695,8 @@ test("T49-3 (§113.3 Decision Gate): blocks approved_with_real_devices until rea
     403,
   );
 
-  // Distinct reviewer with MFA signs off cleanly
-  const approved = await reviewerAdmin.client.fetch(
+  // A different reviewer still cannot sign off with incomplete or reused originals.
+  const refused = await reviewerAdmin.client.fetch(
     "/staff/admin/capture-verification/decisions",
     {
       ios_track: "native_ios_avfoundation",
@@ -714,10 +714,9 @@ test("T49-3 (§113.3 Decision Gate): blocks approved_with_real_devices until rea
       rationale: "Approved asymmetric architecture: iOS lightweight AVFoundation Capture + Android Chrome Web.",
     },
     "POST",
-    201,
+    422,
   );
-  assert.equal(approved.body.decision_status, "approved_with_real_devices");
-  assert.equal(approved.body.approved_by, reviewerAdmin.userId);
+  assert.equal(refused.body.error.code, "CAPTURE_DECISION_HARDWARE_INCOMPLETE");
 });
 
 test("T49-4 (Recommendation Engine & DB Immutability): track-run alignment & SQLSTATE 55000 triggers", async () => {
@@ -1062,5 +1061,5 @@ test("T49-6 (Hardening Guards): storage readiness, FK/ownership scope, platform 
   }
   const ovAfterBulk = await reviewerAdmin.client.fetch("/staff/admin/capture-verification/overview");
   assert.equal(ovAfterBulk.body.runs.length, 50, "Display table paginates latest 50");
-  assert.equal(ovAfterBulk.body.real_hardware_gate.status_badge, "REAL_HARDWARE_VERIFIED", "Real-hardware gate ignores >50 harness eviction");
+  assert.equal(ovAfterBulk.body.real_hardware_gate.status_badge, "PENDING_REAL_HARDWARE", "Harness volume cannot turn incomplete physical evidence into verified hardware");
 });

@@ -228,6 +228,11 @@ test("T50-1 (CAP01 Persistent Pairing & Dual-Camera Reconnect): dual phones pair
   );
   assert(chIos.body.qr_payload.token);
   assert.equal(chIos.body.manual_code.length, 8);
+  const browserStatus = `/staff/capture/pairing-challenges/${chIos.body.challenge.id}`;
+  const browserSession = `/staff/capture/browser-session?device_id=${iphoneDevId}`;
+  assert.deepEqual((await inspectorA.client.fetch(browserStatus)).body, { status: "pending", device_code: null });
+  await inspectorB.client.fetch(browserStatus, undefined, "GET", 404);
+  assert.deepEqual((await inspectorA.client.fetch(browserSession)).body, { session_id: null });
 
   // Verify audit_events never logged plaintext token/manual_code
   const auditRow = (
@@ -255,6 +260,9 @@ test("T50-1 (CAP01 Persistent Pairing & Dual-Camera Reconnect): dual phones pair
     "POST",
     200,
   );
+  const claimed = await inspectorA.client.fetch(browserStatus);
+  assert.equal(claimed.body.status, "claimed");
+  assert.match(claimed.body.device_code, /^CAM-IOS-/);
   const pairIos = await inspectorA.client.fetch(
     `/staff/capture/pairing-challenges/${chIos.body.challenge.id}/confirm`,
     {},
@@ -263,6 +271,11 @@ test("T50-1 (CAP01 Persistent Pairing & Dual-Camera Reconnect): dual phones pair
   );
   assert.equal(pairIos.body.pairing.camera_role, "A_overhead");
   assert.equal(pairIos.body.session.session_status, "active");
+  assert.deepEqual((await inspectorA.client.fetch(browserSession)).body, { session_id: pairIos.body.session.id });
+  const scopedBrowserSession = `${browserSession}&challenge_id=${chIos.body.challenge.id}`;
+  assert.deepEqual((await inspectorA.client.fetch(scopedBrowserSession)).body, { session_id: pairIos.body.session.id });
+  assert.deepEqual((await inspectorA.client.fetch(`${browserSession}&challenge_id=${randomUUID()}`)).body, { session_id: null });
+  assert.deepEqual((await inspectorB.client.fetch(browserSession)).body, { session_id: null });
 
   // Single-use replay blocked (409 PAIRING_CHALLENGE_REPLAYED)
   const replay = await inspectorA.client.fetch(
@@ -461,6 +474,11 @@ test("T50-3 (CAP05 & CAP08 WebRTC Preview Signaling & Ephemeral TURN): unconfigu
   const sseRes = await whAdmin.client.fetch(`/staff/capture/sessions/${iosSession.id}/events?format=sse&after_seq=0`);
   assert(sseRes.headers.get("content-type")?.includes("text/event-stream"));
   assert(String(sseRes.body).includes("event: capture_channel_snapshot"));
+  const signalsPath = `/staff/capture/sessions/${iosSession.id}/rtc-signals?sender=mobile_camera`;
+  const { body: received } = await whAdmin.client.fetch(signalsPath);
+  assert.equal(received.signals.at(-1).signal_type, "offer");
+  assert.deepEqual((await whAdmin.client.fetch(`${signalsPath}&after=${received.signals.at(-1).seq}`)).body.signals, []);
+  await inspectorB.client.fetch(signalsPath, undefined, "GET", 409);
 });
 
 test("T50-4 (CAP09 Local Persistence Queue, Resumable Upload & Controlled Cleanup Gate): blocks localStorage/canvas/low-storage, partial retry & verified-only cleanup", async () => {

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { DB } from "../db";
-import { audit, guard, lock, one, uuid, type Actor } from "./common";
+import { audit, guard, lock, one, Problem, uuid, type Actor } from "./common";
 import { requireStaffMfa } from "./auth";
 import { requireStaffPermission } from "./rbac-admin";
 import { issueCaptureCommand } from "./capture-evidence";
@@ -181,6 +181,7 @@ async function assertIsolatedProbeEvidence(
   evidenceId: string,
   expectedSha?: string | null,
   scope?: { warehouseId?: string | null; workstationId?: string | null },
+  verifiedCapture?: { deviceId: string; kind: "photo" | "video"; commandId?: string; width?: number; height?: number },
 ) {
   const row = (
     await db.query<{
@@ -193,6 +194,14 @@ async function assertIsolatedProbeEvidence(
       warehouse_id: string | null;
       workstation_id: string | null;
       original_sha256: string;
+      device_id: string | null;
+      media_kind: string;
+      pixel_width: number | null;
+      pixel_height: number | null;
+      duration_ms: number | null;
+      command_id: string | null;
+      command_device_id: string | null;
+      command_purpose: string | null;
       storage_status: string | null;
       storage_purpose: string | null;
       storage_org_id: string | null;
@@ -201,10 +210,13 @@ async function assertIsolatedProbeEvidence(
     }>(
       `select m.id, m.evidence_purpose, m.source_type, m.is_business_evidence, m.original_ready, m.processing_state,
               m.warehouse_id, m.workstation_id, m.original_sha256,
+              m.device_id, m.media_kind, m.pixel_width, m.pixel_height, m.actual_duration_ms as duration_ms,
+              m.command_id, c.device_id as command_device_id, c.evidence_purpose as command_purpose,
               s.status as storage_status, s.purpose as storage_purpose, s.org_id as storage_org_id, s.verified_sha256 as storage_verified_sha256,
               exists(select 1 from media_evidence_links l where l.evidence_id = m.id and l.entity_type <> 'device_test') as has_non_test_link
        from media_evidence_records m
        left join storage_objects s on s.id = m.original_object_id
+       left join capture_commands c on c.id = m.command_id
        where m.id = $1`,
       [evidenceId],
     )
@@ -255,6 +267,20 @@ async function assertIsolatedProbeEvidence(
       row.workstation_id === scope.workstationId,
       "WAREHOUSE_LOCATION_MISMATCH",
       "Probe evidence belongs to a different workstation than the verification run.",
+      422,
+    );
+  }
+  if (verifiedCapture) {
+    guard(
+      row.warehouse_id === scope?.warehouseId && row.workstation_id === scope.workstationId &&
+        row.device_id === verifiedCapture.deviceId && row.command_device_id === verifiedCapture.deviceId &&
+        row.command_purpose === "device_test" && row.media_kind === verifiedCapture.kind &&
+        (!verifiedCapture.commandId || row.command_id === verifiedCapture.commandId) &&
+        (verifiedCapture.kind === "photo"
+          ? row.pixel_width === verifiedCapture.width && row.pixel_height === verifiedCapture.height
+          : Number(row.duration_ms) > 0),
+      "CAPTURE_DECISION_HARDWARE_INCOMPLETE",
+      "Stored media and its command must match the verified workstation, device and capture type.",
       422,
     );
   }
@@ -397,6 +423,30 @@ function runPassesRealHardwareStillAndStorage(run: CaptureTechVerificationRunRow
   );
 }
 
+async function assertRealProbeEvidence(db: Pick<DB, "query">, run: CaptureTechVerificationRunRow) {
+  const { warehouse_id, workstation_id, device_id, probe_command_id, still_media_evidence_id,
+    video_media_evidence_id, still_original_sha256, still_original_width, still_original_height } = run;
+  guard(warehouse_id && workstation_id && device_id && probe_command_id && still_media_evidence_id && video_media_evidence_id &&
+    still_original_sha256 && still_original_width && still_original_height && run.video_recording_ok &&
+    run.preview_transport !== "unavailable" && run.preview_webrtc_latency_ms != null && run.control_ws_rtt_ms != null,
+    "CAPTURE_DECISION_HARDWARE_INCOMPLETE",
+    "A real-device pass requires verified original photo and video, authorized device and workstation, and preview and control measurements.",
+    422);
+  await validateProbeInfrastructureScope(db, { warehouse_id, workstation_id, device_id, requireApprovedDevice: true });
+  const scope = { warehouseId: warehouse_id, workstationId: workstation_id };
+  await assertIsolatedProbeEvidence(db, still_media_evidence_id, still_original_sha256, scope, {
+    deviceId: device_id, kind: "photo", commandId: probe_command_id, width: still_original_width, height: still_original_height,
+  });
+  await assertIsolatedProbeEvidence(db, video_media_evidence_id, null, scope, {
+    deviceId: device_id, kind: "video",
+  });
+}
+
+function runsShareTrial(ios: CaptureTechVerificationRunRow, android: CaptureTechVerificationRunRow, pc: CaptureTechVerificationRunRow) {
+  return ios.warehouse_id === android.warehouse_id && ios.warehouse_id === pc.warehouse_id &&
+    new Set([ios.device_id, android.device_id, pc.device_id]).size === 3;
+}
+
 /**
  * Computes Web-vs-Necessary-Native routing recommendation from recorded real-hardware probes (§113.3).
  */
@@ -513,7 +563,24 @@ export async function getCaptureTechVerificationOverview(db: Pick<DB, "query">, 
     )
   ).rows;
 
-  const recommendation = evaluatePlatformTrackRecommendation(realCandidateRuns);
+  const verifiedRuns = [];
+  for (const run of realCandidateRuns.filter(runPassesRealHardwareStillAndStorage)) {
+    try {
+      await assertRealProbeEvidence(db, run);
+      verifiedRuns.push(run);
+    } catch (error) {
+      if (!(error instanceof Problem)) throw error;
+    }
+  }
+  const recommendation = evaluatePlatformTrackRecommendation([
+    ...verifiedRuns,
+    ...realCandidateRuns.filter(run => run.verdict === "failed_capability"),
+  ]);
+  const iosRuns = verifiedRuns.filter(run => run.device_platform.startsWith("ios_"));
+  const androidRuns = verifiedRuns.filter(run => run.device_platform.startsWith("android_"));
+  const pcRuns = verifiedRuns.filter(run => run.device_platform === "desktop_browser");
+  recommendation.ready_for_final_selection = iosRuns.some(ios =>
+    androidRuns.some(android => pcRuns.some(pc => runsShareTrial(ios, android, pc))));
 
   return {
     inventory: {
@@ -882,6 +949,11 @@ export async function recordCaptureRouteDecision(
       "Dual-control SoD requires route sign-off by a reviewer distinct from the hardware run recorder.",
       403,
     );
+    for (const run of [iosRun, androidRun, pcRun]) {
+      await assertRealProbeEvidence(db, run);
+    }
+    guard(runsShareTrial(iosRun, androidRun, pcRun), "CAPTURE_DECISION_HARDWARE_INCOMPLETE",
+      "Final sign-off requires three distinct verified devices from the same warehouse.", 422);
   }
 
   const nextVer = (

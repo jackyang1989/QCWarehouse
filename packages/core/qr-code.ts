@@ -342,7 +342,7 @@ function penaltyScore(grid: boolean[][]): number {
 }
 
 export function encodeQrMatrix(text: string): boolean[][] | null {
-  const bytes = Buffer.from(text, "utf8");
+  const bytes = new TextEncoder().encode(text);
   // Version <= 8 Byte mode capacity check (4-bit mode + 8-bit count = 12 bits header)
   const spec = QR_M_SPECS.find((s) => s.totalDataCodewords * 8 >= 12 + bytes.length * 8 + 4);
   if (!spec) return null;

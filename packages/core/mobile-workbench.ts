@@ -948,10 +948,15 @@ export async function switchMobileTerminalMode(
   return { session, released_leases_count: releasedLeasesCount };
 }
 
-export async function mobileScanCode(db: DB, actor: Actor, rawInput: unknown, sessionHash: string) {
+export async function requireMobileScan(db: DB, actor: Actor, sessionHash: string) {
   const ctx = await resolveLiveMobileAuthContext(db, actor, sessionHash);
   await assertHandheldModeReady(db, ctx.liveActor.id);
   guard(ctx.capabilities.scan_lookup.enabled, "MOBILE_CAPABILITY_NOT_GRANTED", ctx.capabilities.scan_lookup.reason, 403);
+  return ctx;
+}
+
+export async function mobileScanCode(db: DB, actor: Actor, rawInput: unknown, sessionHash: string) {
+  const ctx = await requireMobileScan(db, actor, sessionHash);
   const input = scanInputSchema.parse(rawInput ?? {});
   await assertMobileWarehouseScope(db, ctx.liveActor, input.warehouse_id);
 

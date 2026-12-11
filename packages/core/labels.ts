@@ -739,19 +739,19 @@ function tryDecodeGrayscaleBuffer(
  * Supports rotated (0/90/180/270), tilted (±15°/±8°), low-contrast, low-resolution, dark-background,
  * and damaged-1D (via 2D QR fallback) images.
  */
-export async function decodeLabelImage(imageBytes: Buffer): Promise<{
+export async function decodeLabelImage(imageBytes: Buffer, limitInputPixels = 268_402_689): Promise<{
   decoded: boolean;
   code: string | null;
   symbology: "CODE_128B" | "QR_CODE" | null;
 }> {
   try {
-    const meta = await sharp(imageBytes).metadata();
+    const meta = await sharp(imageBytes, { limitInputPixels }).metadata();
     const minDim = Math.min(meta.width ?? 480, meta.height ?? 300);
     const angles = [0, -15, 15, -8, 8, 90, 180, 270];
 
     for (const angle of angles) {
       for (const normalizeContrast of [false, true]) {
-        let baseImg = sharp(imageBytes).grayscale();
+        let baseImg = sharp(imageBytes, { limitInputPixels }).grayscale();
         if (normalizeContrast) baseImg = baseImg.normalize();
         if (minDim < 220) {
           baseImg = baseImg.resize({

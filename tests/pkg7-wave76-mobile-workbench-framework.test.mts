@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
+import sharp from "sharp";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
 const target = process.env.TEST_DATABASE_URL;
@@ -27,6 +28,7 @@ const { handle } = await import("../packages/core/http");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
 const { canOpenStaffPage, resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
 const { MOBILE_INVENTORY_ACTIONS } = await import("../packages/core/mobile-workbench");
+const { renderLabelPng } = await import("../packages/core/labels");
 
 function sha256(v: string) {
   return createHash("sha256").update(v).digest("hex");
@@ -42,13 +44,13 @@ class Client {
     const req = new Request(`${origin}/api/v1${reqPath}`, {
       method,
       headers: {
-        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        ...(body !== undefined && !(body instanceof FormData) ? { "content-type": "application/json" } : {}),
         ...(this.jar.size ? { cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ") } : {}),
         ...(method !== "GET" && csrf ? { "x-csrf-token": csrf } : {}),
         ...(method !== "GET" ? { "idempotency-key": key } : {}),
         origin,
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined || body instanceof FormData ? body : JSON.stringify(body),
     });
     const res = await handle(req, reqPath.split("?")[0]);
     for (const h of res.headers.getSetCookie?.() ?? []) {
@@ -389,6 +391,20 @@ test("T76-3 (Ready Backends & Warehouse Scope): enforces staff allowed_warehouse
   // Scan the tracking code just checked in -> delegates to scanWarehouseCode + PC scan link
   const scanRes = await receiverA.client.fetch("/staff/mobile/scan", { code: tracking }, "POST", 200);
   assert.equal(scanRes.body.pc_handoff_url, `/wh/scan?code=${encodeURIComponent(tracking)}`);
+
+  const parcelCode = (await pool.query<{ code: string }>("select code from packages where id = $1", [pkgId])).rows[0].code;
+  const scanImage = new FormData();
+  const labelImage = await sharp(await renderLabelPng(parcelCode, "package")).jpeg({ quality: 92 }).toBuffer();
+  scanImage.set("image", new Blob([new Uint8Array(labelImage)], { type: "image/jpeg" }), "label.jpg");
+  const imageResult = await receiverA.client.fetch("/staff/mobile/scan/image", scanImage, "POST", 200);
+  assert.equal(imageResult.body.pc_handoff_url, `/wh/scan?code=${encodeURIComponent(parcelCode)}`);
+  await supportStaff.client.fetch("/staff/mobile/scan/image", scanImage, "POST", 403);
+  await customer.client.fetch("/staff/mobile/scan/image", scanImage, "POST", 403);
+
+  const invalidScan = new FormData();
+  invalidScan.set("image", new Blob(["invalid jpeg"], { type: "image/jpeg" }), "invalid.jpg");
+  const scanFailed = await receiverA.client.fetch("/staff/mobile/scan/image", invalidScan, "POST", 422);
+  assert.equal(scanFailed.body.error.code, "BARCODE_NOT_DECODED");
 
   // File receiving exception on the checked-in parcel -> delegates to recordReceivingException (using a fresh label_photo asset)
   const excMediaId = await createReadyMedia(receiverA.userId, "label_photo");

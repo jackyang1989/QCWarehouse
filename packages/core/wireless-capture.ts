@@ -483,6 +483,19 @@ export async function claimCapturePairingChallenge(
   return updated;
 }
 
+export async function getCapturePairingChallengeStatus(db: DB, actor: Actor, challengeId: string) {
+  await requireStaffPermission(db, actor, "capture_channel.pair");
+  const challenge = await one<{ warehouse_id: string; status: string; device_code: string | null }>(db,
+    `select c.warehouse_id, case when c.status in ('pending', 'claimed') and c.expires_at <= now()
+        then 'expired' else c.status end as status, d.device_code
+     from capture_pairing_challenges c
+     left join warehouse_devices d on d.id = c.claimed_device_id
+     where c.id = $1 and (c.issued_by = $2 or c.claimed_by = $2)`,
+    [challengeId, actor.id]);
+  await assertWarehouseAccess(db, actor, challenge.warehouse_id);
+  return { status: challenge.status, device_code: challenge.device_code };
+}
+
 export async function confirmCapturePairingChallenge(
   db: DB,
   actor: Actor,
@@ -589,7 +602,7 @@ export async function confirmCapturePairingChallenge(
     `insert into capture_device_pairings (
        id, warehouse_id, workstation_id, device_id, camera_role, pairing_version,
        device_auth_generation, status, paired_by, last_connected_at
-     ) values ($1,$2,$3,$4,$5,$6,$7,'active',$8,now()) returning *`,
+     ) values ($1,$2,$3,$4,$5,$6,$7,'active',$8,null) returning *`,
     [
       pairingId,
       challenge.warehouse_id,
@@ -609,7 +622,7 @@ export async function confirmCapturePairingChallenge(
        id, pairing_id, warehouse_id, workstation_id, device_id, camera_role,
        control_lease_id, operator_user_id, device_auth_generation, session_version,
        session_status, control_channel_state, preview_channel_state
-     ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,'active','connected','idle') returning *`,
+     ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,'active','disconnected','idle') returning *`,
     [
       sessionId,
       pairingId,
@@ -1208,6 +1221,7 @@ export async function pollCaptureSessionEvents(
   sessionId: string,
   afterSeq = 0,
   afterControlSeq = 0,
+  afterSignalSeq = 0,
 ) {
   await requireStaffPermission(db, actor, "capture_channel.read");
   const session = (await db.query<any>(`select * from capture_control_sessions where id = $1`, [sessionId])).rows[0];
@@ -1223,7 +1237,7 @@ export async function pollCaptureSessionEvents(
   const webrtcSignals = (
     await db.query(
       `select * from capture_webrtc_signals where session_id = $1 and seq > $2 and expires_at > now() order by seq asc limit 100`,
-      [sessionId, afterSeq],
+      [sessionId, afterSignalSeq],
     )
   ).rows;
   const cameraControlEvents = (
@@ -1236,8 +1250,9 @@ export async function pollCaptureSessionEvents(
     await db.query(
       `select * from capture_commands
        where device_id = $1 and command_status in ('issued', 'acknowledged') and (expires_at is null or expires_at > now())
+         and control_lease_id = $2 and device_auth_generation = $3
        order by server_issued_at asc`,
-      [session.device_id],
+      [session.device_id, session.control_lease_id, session.device_auth_generation],
     )
   ).rows;
 
@@ -1247,11 +1262,8 @@ export async function pollCaptureSessionEvents(
     webrtc_signals: webrtcSignals,
     camera_control_events: cameraControlEvents,
     active_commands: activeCommands,
-    max_seq: Math.max(
-      afterSeq,
-      ...commandEvents.map((e: any) => Number(e.seq)),
-      ...webrtcSignals.map((s: any) => Number(s.seq)),
-    ),
+    max_seq: Math.max(afterSeq, ...commandEvents.map((e: any) => Number(e.seq))),
+    max_signal_seq: Math.max(afterSignalSeq, ...webrtcSignals.map((s: any) => Number(s.seq))),
     max_control_seq: Math.max(
       afterControlSeq,
       ...cameraControlEvents.map((c: any) => Number(c.seq)),
@@ -1418,6 +1430,73 @@ export async function postWebRtcSignal(
      returning *`,
     [uuid(), sessionId, input.sender_side, actor.id, input.signal_type, JSON.stringify(input.payload)],
   );
+}
+
+export async function getBrowserCaptureSession(db: DB, actor: Actor, deviceId: string, challengeId?: string) {
+  await requireStaffPermission(db, actor, "capture_channel.control");
+  const result = await db.query<{ id: string }>(
+    `select s.id from capture_control_sessions s
+     join device_control_leases l on l.id = s.control_lease_id
+     where s.device_id = $1 and s.operator_user_id = $2 and s.session_status in ('active', 'reconnecting')
+       and l.status = 'active' and l.holder_user_id = $2 and l.expires_at > now()
+       and ($3::uuid is null or exists (
+         select 1 from capture_pairing_challenges c
+         where c.id = $3 and c.status = 'confirmed' and c.claimed_by = $2 and c.claimed_device_id = $1
+           and c.workstation_id = s.workstation_id and c.camera_role = s.camera_role and s.created_at >= c.claimed_at
+       ))
+     order by s.created_at desc limit 1`, [deviceId, actor.id, challengeId ?? null]);
+  const current = result.rows[0];
+  if (!current) return { session_id: null };
+  await assertSessionLiveAndAuthorized(db, actor, current.id);
+  return { session_id: current.id };
+}
+
+export async function listBrowserCaptureDevices(db: DB, actor: Actor) {
+  await requireStaffPermission(db, actor, "capture_channel.control");
+  const scoped = await resolveScopedWarehouses(db, actor);
+  const result = await db.query(
+    `select d.id, d.device_code, w.warehouse_code
+     from warehouse_devices d join warehouses w on w.id = d.warehouse_id
+     where d.approval_status = 'approved' and d.device_role = 'camera' and w.status = 'active'
+       and ($1::uuid[] is null or d.warehouse_id = any($1::uuid[]))
+     order by d.device_code limit 100`, [scoped]);
+  return { devices: result.rows };
+}
+
+export async function listBrowserRtcSignals(db: DB, actor: Actor, sessionId: string, after: number,
+  sender: z.infer<typeof postWebRtcSignalSchema>["sender_side"]) {
+  await requireStaffPermission(db, actor, "capture_channel.control");
+  await assertSessionLiveAndAuthorized(db, actor, sessionId);
+  const result = await db.query(
+    `select seq, signal_type, payload_json from capture_webrtc_signals
+     where session_id = $1 and sender_side = $2 and seq > $3 and expires_at > now()
+     order by seq limit 100`, [sessionId, sender, after]);
+  return { signals: result.rows };
+}
+
+export async function nextBrowserPhoto(db: DB, actor: Actor, sessionId: string) {
+  await requireStaffPermission(db, actor, "capture_channel.control");
+  const session = await assertSessionLiveAndAuthorized(db, actor, sessionId);
+  const rows = (await db.query<{ id: string }>(
+    `select id from capture_commands where device_id = $1 and control_lease_id = $2
+      and device_auth_generation = $3 and capture_mode = 'photo' and command_status = 'issued'
+      and (expires_at is null or expires_at > now()) order by server_issued_at, id limit 1`,
+    [session.device_id, session.control_lease_id, session.device_auth_generation])).rows;
+  return { command_id: rows[0]?.id ?? null };
+}
+
+export async function claimBrowserPhoto(db: DB, actor: Actor, sessionId: string, commandId: string) {
+  await requireStaffPermission(db, actor, "capture_channel.control");
+  const session = await assertSessionLiveAndAuthorized(db, actor, sessionId);
+  const result = await db.query<{ id: string; source_type: string; evidence_purpose: string; capture_params: unknown }>(
+    `select id, source_type, evidence_purpose, capture_params from capture_commands
+      where id = $1 and device_id = $2 and control_lease_id = $3 and device_auth_generation = $4
+        and capture_mode = 'photo' and command_status = 'issued' and (expires_at is null or expires_at > now())
+      for update`, [commandId, session.device_id, session.control_lease_id, session.device_auth_generation]);
+  const command = result.rows[0];
+  guard(command, "RECORD_CONFLICT", "This photo command is no longer available for capture.", 409);
+  await recordCaptureCommandEvent(db, actor, commandId, { session_id: sessionId, event_type: "delivered", details: {} });
+  return { ...command, device_id: session.device_id };
 }
 
 export async function registerLocalPersistedCapture(

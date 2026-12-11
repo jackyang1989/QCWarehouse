@@ -1,7 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Action, Empty, ErrorBlock, Panel, request, Table, Tag, useLoad, type Row } from "./ui";
+import { renderQrSvg } from "../packages/core/qr-code";
+import { CAPTURE_HEARTBEAT_MAX_AGE_MS, PcBrowserPreview } from "./capture-browser-preview";
 
 export function AdminCaptureChannelsPanel() {
   const overview = useLoad("/staff/capture/channels/overview");
@@ -13,8 +15,10 @@ export function AdminCaptureChannelsPanel() {
   const [issuedChallenge, setIssuedChallenge] = useState<{
     challengeId: string;
     manualCode: string;
-    token: string;
+    qr: string | null;
   } | null>(null);
+  const [previewSessionId, setPreviewSessionId] = useState<string>();
+  const pairingStatus = useLoad(issuedChallenge ? `/staff/capture/pairing-challenges/${issuedChallenge.challengeId}` : null);
 
   const [turnWhId, setTurnWhId] = useState("*");
   const [turnUrlsText, setTurnUrlsText] = useState("turns:turn.qcwarehouse.internal:5349");
@@ -44,6 +48,21 @@ export function AdminCaptureChannelsPanel() {
   const queueItems: Row[] = ch?.local_upload_queue ?? [];
   const turnConfigs: Row[] = ch?.turn_configs ?? [];
   const releases: Row[] = ch?.native_releases ?? [];
+  const pairingState = pairingStatus.data?.status;
+  const { reload: reloadPairingStatus } = pairingStatus;
+  const { reload: reloadOverview } = overview;
+  const shouldPollPairing = Boolean(issuedChallenge) && !["confirmed", "expired", "cancelled", "locked"].includes(pairingState);
+  useEffect(() => {
+    if (!shouldPollPairing) return;
+    const timer = window.setInterval(reloadPairingStatus, 1600);
+    return () => window.clearInterval(timer);
+  }, [shouldPollPairing, reloadPairingStatus]);
+  const hasSessions = sessions.length > 0;
+  useEffect(() => {
+    if (!hasSessions) return;
+    const timer = window.setInterval(reloadOverview, 5000);
+    return () => window.clearInterval(timer);
+  }, [hasSessions, reloadOverview]);
 
   return (
     <Panel
@@ -108,12 +127,14 @@ export function AdminCaptureChannelsPanel() {
                   workstation_id: workstationId,
                   camera_role: cameraRole,
                 });
+                const url = new URL("/wh/camera", window.location.origin);
+                url.hash = new URLSearchParams({ capture: res.qr_payload.token }).toString();
+                const svg = renderQrSvg(url.toString(), { pxSize: 240, label: "手机工位配对二维码" });
                 setIssuedChallenge({
                   challengeId: res.challenge.id,
                   manualCode: res.manual_code,
-                  token: res.qr_payload.token,
+                  qr: svg ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}` : null,
                 });
-                setBanner(`已签发一次性配对码（挑战 ${res.challenge.id}）：手动码 ${res.manual_code}（仅展示一次，审计日志不落明文）。`);
               } catch (e) {
                 setErr(e instanceof Error ? e.message : "Failed to issue pairing challenge");
               }
@@ -124,7 +145,20 @@ export function AdminCaptureChannelsPanel() {
         </div>
         {issuedChallenge && (
           <div className="notice">
-            <code>challenge_id={issuedChallenge.challengeId}</code> · <code>manual_code={issuedChallenge.manualCode}</code>
+            {pairingStatus.error && <ErrorBlock error={pairingStatus.error} />}
+            {(!pairingState || pairingState === "pending") && <>
+              <p>请先在手机登录同一操作员账号，然后扫描二维码，或在移动工作台输入备用码。</p>
+              {issuedChallenge.qr && <img src={issuedChallenge.qr} alt="手机工位配对二维码" width={240} height={240} />}
+              <p>备用码 <code>{issuedChallenge.manualCode}</code></p>
+            </>}
+            {pairingState === "claimed" && <Action primary run={async () => {
+              const result = await request(`/staff/capture/pairing-challenges/${issuedChallenge.challengeId}/confirm`, "POST", {});
+              setIssuedChallenge(null);
+              setBanner("配对已确认。请在手机端开启相机，再打开电脑预览。");
+              setPreviewSessionId(result.session.id);
+              reloadOverview();
+            }}>确认设备 {pairingStatus.data?.device_code}</Action>}
+            {["expired", "cancelled", "locked"].includes(pairingState) && <p role="status">配对码已失效，请重新签发。</p>}
           </div>
         )}
       </div>
@@ -132,15 +166,18 @@ export function AdminCaptureChannelsPanel() {
       <div className="panel">
         <h3>2. 实时三通道会话状态（控制 / 预览 / 相机权限 / 上传 独立监测）</h3>
         <Table
-          headers={["设备", "机位", "租约状态", "控制通道", "预览通道", "相机/存储", "操作"]}
+          headers={["设备", "机位", "会话", "控制通道", "相机/存储", "操作"]}
           rows={sessions.map((s) => [
             s.device_code,
             s.camera_role,
             <Tag key={s.id} tone={s.session_status === "active" ? "green" : "red"}>{s.session_status}</Tag>,
-            s.control_channel_state,
-            s.preview_channel_state,
+            s.session_status === "active" && s.control_channel_state === "connected" &&
+              s.camera_permission_state === "granted" && Date.now() - Date.parse(s.last_control_ack_at) < CAPTURE_HEARTBEAT_MAX_AGE_MS
+              ? "手机在线" : "等待手机或心跳已过期",
             `${s.camera_permission_state} / ${s.upload_channel_state}`,
-            <Action
+            <div key={s.id} className="actions">
+              {s.session_status === "active" && <Action sm run={async () => setPreviewSessionId(s.id)}>选择预览</Action>}
+              <Action
               key={`unp-${s.pairing_id}`}
               sm
               run={async () => {
@@ -158,10 +195,22 @@ export function AdminCaptureChannelsPanel() {
               }}
             >
               安全解绑
-            </Action>,
+              </Action>
+            </div>,
           ])}
           empty="暂无活跃无线摄影控制会话。"
         />
+        {previewSessionId && sessions.some(s => s.id === previewSessionId && s.session_status === "active") &&
+          <div className="stack">
+            <PcBrowserPreview key={previewSessionId} sessionId={previewSessionId} />
+            <Action sm idempotent run={async key => {
+              await request("/staff/capture/console/shutter", "POST", {
+                command_key: key ?? crypto.randomUUID(), session_id: previewSessionId,
+                action_mode: "still", evidence_purpose: "device_test", countdown_sec: 0, expires_in_seconds: 30,
+              }, key);
+              setBanner("已发送工位测试快门。请核对手机的拍摄和原件归档状态。");
+            }}>拍一张工位测试照片</Action>
+          </div>}
         <p className="small muted">历史及活跃持久配对共 {pairings.length} 条（刷新页面无需重新扫码即可重连已批准且代次一致设备）。</p>
       </div>
 

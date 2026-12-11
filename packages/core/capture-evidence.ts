@@ -3,6 +3,7 @@ import sharp from "sharp";
 import { z } from "zod";
 import type { DB } from "../db";
 import { audit, guard, one, organization, Problem, role, uuid, type Actor } from "./common";
+import { assertWarehouseAccess } from "./label-templates";
 import { resolveConfiguredWriteProvider } from "./storage-hub";
 import {
   abortStorageUpload,
@@ -435,7 +436,8 @@ export async function issueCaptureCommand(
   let workstationId = biz.workstationId;
   let controlLeaseId = input.control_lease_id ?? null;
 
-  if (["pc_remote_mobile", "mobile_local_capture", "pc_camera_capture"].includes(input.source_type)) {
+  const leasedDeviceTest = input.source_type === "device_test" && controlLeaseId !== null;
+  if (leasedDeviceTest || ["pc_remote_mobile", "mobile_local_capture", "pc_camera_capture"].includes(input.source_type)) {
     guard(Boolean(input.device_id), "DEVICE_REQUIRED", `Source type '${input.source_type}' requires a registered device_id.`, 422);
     const dev = await one<{
       id: string;
@@ -450,6 +452,12 @@ export async function issueCaptureCommand(
       [input.device_id],
     );
     guard(dev.approval_status === "approved", "DEVICE_NOT_APPROVED", `Device '${dev.id}' is not approved (${dev.approval_status}).`, 409);
+    if (leasedDeviceTest) {
+      await assertWarehouseAccess(db, actor, dev.warehouse_id);
+      guard((!warehouseId || warehouseId === dev.warehouse_id) &&
+        (!workstationId || !dev.workstation_id || workstationId === dev.workstation_id),
+        "WAREHOUSE_LOCATION_MISMATCH", "Device test must use the device's authorized warehouse and workstation.", 422);
+    }
     deviceAuthGeneration = dev.auth_generation;
     warehouseId = warehouseId ?? dev.warehouse_id;
     workstationId = workstationId ?? dev.workstation_id;

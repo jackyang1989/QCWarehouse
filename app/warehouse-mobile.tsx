@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { ErrorBlock, Form, Panel, request, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
+import { MobileBarcodeCamera } from "./mobile-barcode-camera";
 
 type OfflineDraft = {
   client_draft_id: string;
@@ -134,6 +135,9 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
             )}
           </div>
 
+          {d.capabilities?.fixed_capture_station?.enabled &&
+            <Link className="button" href="/wh/camera">打开手机摄影配对</Link>}
+
           <Panel title="终端工作模式隔离与显式控制权交接（§114.4）">
             <Form
               label="切换手机作业模式"
@@ -215,7 +219,11 @@ export function WarehouseMobileDesk({ actor }: { actor: Row }) {
 
               <div className="ops-columns">
                 {d.capabilities?.scan_lookup?.enabled && (
-                  <Panel title="移动端扫码查验（复用 scanWarehouseCode）">
+                  <Panel title="移动端扫码查验">
+                    <MobileBarcodeCamera onResult={result => {
+                      setErr(undefined);
+                      setScanResult(result);
+                    }} />
                     <Form
                       label="扫码查询运单 / 包裹 / 实物条码"
                       run={async (f) => {

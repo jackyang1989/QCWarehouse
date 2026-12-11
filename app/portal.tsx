@@ -15,6 +15,7 @@ import { OrderInspectionRouter, ThreeColumnInspectionWorkbench } from "./warehou
 import { WarehouseCompareDesk, WarehousePutawayDesk } from "./warehouse-compare-putaway";
 import { WarehouseIdentifyWorkbench, WarehouseReceivingWorkbench } from "./warehouse-receiving";
 import { WarehouseMobileDesk } from "./warehouse-mobile";
+import { MobileCapturePairing } from "./mobile-capture-pairing";
 import { WarehousePackingDesk } from "./warehouse-packing";
 import { AdminCustomerDetail, AdminCustomersDirectory } from "./admin-customers";
 import { AdminPaymentDetail, AdminRefundDetail } from "./admin-finance";
@@ -201,6 +202,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="admin-exceptions") content=<AdminExceptionsProfitDesk actor={a}/>;
   else if(route.view==="staff-notifications") content=<StaffNotificationInbox actor={a} area={route.area as "warehouse"|"admin"}/>;
   else if(route.view==="warehouse-scan") content=<WarehouseScan actor={a}/>;
+  else if(route.view==="warehouse-camera") content=<MobileCapturePairing actorId={a.id}/>;
   else if(route.view==="warehouse-mobile") content=<WarehouseMobileDesk actor={a}/>;
   else if(route.view==="warehouse-receiving") content=<WarehouseReceivingWorkbench actor={a}/>;
   else if(route.view==="warehouse-identify") content=<WarehouseIdentifyWorkbench actor={a}/>;
