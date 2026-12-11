@@ -160,6 +160,13 @@ before(async () => {
   await reviewer.loginWithMfa("reviewer@qcw.test", true);
   await reviewer.fetch(`/staff/admin/capabilities/${capTool.body.id}/approve`, {}, "POST", 200);
 
+  for (const module of ["M04"]) {
+    const { body: checks } = await admin.fetch(`/staff/admin/knowledge/entities/check_item?module_code=${module}`);
+    await reviewer.fetch("/staff/admin/knowledge/entities/check_item/batch-publish", {
+      ids: checks.items.map((item: { id: string }) => item.id), note: "Isolated visual check procedures",
+    }, "POST", 200);
+  }
+
   const { body: modList } = await admin.fetch("/staff/admin/knowledge/entities/inspection_module");
   const unpubMods = modList.items
     .filter((m: { status: string }) => m.status !== "published")

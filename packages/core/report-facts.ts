@@ -6,6 +6,7 @@ import { assertAllowedWording, evaluateCompleteness } from "./inspection";
 import { purchasedMeasurement } from "./measurement-execution";
 import { convertMeasurementUnit } from "./measurement-units";
 import { purchasedWeighing } from "./weighing-execution";
+import { assignedVisualInspections, loadVisualPhotos, purchasedVisualInspections } from "./visual-inspection-execution";
 import { getStudioLightDescription } from "./global-config-inventory";
 import { resolveTaskWarehouseId } from "./inspection-workbench";
 import { assertWarehouseAccess } from "./label-templates";
@@ -901,10 +902,11 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   );
   const scopedMeasurement = line.commerce_cart_id ? purchasedMeasurement(line.attributes) : undefined;
   const scopedWeighing = line.commerce_cart_id ? purchasedWeighing(line.attributes) : undefined;
-  if (scopedMeasurement || scopedWeighing) {
+  const scopedVisual = line.commerce_cart_id ? purchasedVisualInspections(line.attributes) : [];
+  if (scopedMeasurement || scopedWeighing || scopedVisual.length) {
     for (const task of tasks) {
-      guard(["SUBMITTED", "QA_APPROVED"].includes(task.state) && (!scopedWeighing || task.compiled_batch_id), "REPORT_FACTS_INCOMPLETE",
-        "Submit each inspection task before freezing the report for this measurement scope.", 422);
+      guard(["SUBMITTED", "QA_APPROVED"].includes(task.state) && ((!scopedWeighing && !scopedVisual.length) || task.compiled_batch_id), "REPORT_FACTS_INCOMPLETE",
+        "Compile and submit each applicable inspection task before freezing its purchased checks.", 422);
       const completion = await evaluateCompleteness(db, {
         ...task, content: line.template_content, line_attributes: line.attributes, commerce_cart_id: line.commerce_cart_id,
       });
@@ -939,6 +941,25 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       [taskIds],
     )
   ).rows;
+
+  const visualByTask = new Map(tasks.map(task => [task.id,
+    assignedVisualInspections({ ...task, commerce_cart_id: line.commerce_cart_id, line_attributes: line.attributes }),
+  ]));
+  const visualRows = rawResults.flatMap(row => {
+    const scope = visualByTask.get(row.task_id)?.find(entry => entry.checks.some(check => check.key === row.item_key));
+    const check = scope?.checks.find(entry => entry.key === row.item_key);
+    return scope && check ? [{ row, scope, check }] : [];
+  });
+  const visualPhotos = await loadVisualPhotos(db, visualRows.map(({ row }) => row.id));
+  const visualObservations = visualRows.map(({ row, scope, check }) => ({
+    result_id: row.id, task_id: row.task_id, component: row.component, module_code: scope.module_code,
+    check_key: check.key, label_en: check.label, label_zh: check.zh,
+    method_en: check.method, method_zh: check.method_zh, limit_en: check.limit_en, limit_zh: check.limit_zh,
+    knowledge_check_version: check.knowledge_check_version, observed: row.typed_value,
+    ...(check.visual_input ? { [check.visual_input]: row.details?.[check.visual_input] } : {}),
+    ...(scope.studio_light_description ? { studio_light_description: scope.studio_light_description } : {}),
+    photos: visualPhotos.filter(photo => photo.result_id === row.id).map(({ evidence_id, original_sha256 }) => ({ evidence_id, original_sha256 })),
+  }));
 
   const lineTolerances =
     line.attributes &&
@@ -1676,6 +1697,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       } : {}),
     })),
     inspection_results: inspectionResults,
+    ...(visualObservations.length ? { visual_observations: visualObservations } : {}),
     defects,
     evidence_index: evidenceIndex,
     ...(comparisonSection ? { comparison: comparisonSection } : {}),

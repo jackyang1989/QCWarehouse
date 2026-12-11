@@ -16,6 +16,7 @@ import { resolvePublishedMeasurementForProductType } from "./measurement-templat
 import { purchasedMeasurement } from "./measurement-execution";
 import { convertMeasurementUnit } from "./measurement-units";
 import { assertWeighingEquipment, purchasedWeighing } from "./weighing-execution";
+import { assignedVisualInspections, loadVisualPhotos, purchasedVisualInspections, visualResultDetails } from "./visual-inspection-execution";
 import { staffAccess } from "./staff-access";
 import { sampleCodePattern } from "./portal-routes";
 import { assertItemsOutsideQuarantine } from "./storage";
@@ -194,7 +195,8 @@ function executionTemplate(task: TaskModuleScope & { content?: unknown }) {
   const template = templateSchema.parse(task.content);
   const purchase = task.commerce_cart_id ? purchasedMeasurement(task.line_attributes) : undefined;
   const weighing = task.commerce_cart_id ? purchasedWeighing(task.line_attributes) : undefined;
-  if (!purchase && weighing === undefined) return template;
+  const visual = assignedVisualInspections(task);
+  if (!purchase && weighing === undefined && !visual.length) return template;
   const dimensional = taskHasDimensionalChecks(task);
   const checks = template.checks.filter(check =>
     (weighing === undefined || check.key !== "unit_weight_g") &&
@@ -212,6 +214,9 @@ function executionTemplate(task: TaskModuleScope & { content?: unknown }) {
     }
   }
   if (weighing && modules.includes("M05")) checks.push(weighing.check);
+  for (const scope of visual) {
+    for (const check of scope.checks) checks.push(check);
+  }
   return { ...template, checks };
 }
 
@@ -277,6 +282,7 @@ export async function evaluateCompleteness(
   const fixedPointIds = new Set(t.commerce_cart_id ? purchasedMeasurement(t.line_attributes)?.points.map(point => point.point_id) : []);
   const weighing = t.commerce_cart_id ? purchasedWeighing(t.line_attributes) : undefined;
   if (weighing) fixedPointIds.add(weighing.check.key);
+  const visualChecks = new Map(assignedVisualInspections(t).flatMap(scope => scope.checks).map(check => [check.key, check]));
   const members=await components(db,t);
   const attrs:Record<string,unknown>={
     ...(typeof t.line_attributes==="object"&&t.line_attributes?t.line_attributes as Record<string,unknown>:{}),
@@ -304,6 +310,8 @@ export async function evaluateCompleteness(
     `select id,component,shot_code from media_assets where task_id=$1 and status='ready' and shot_code is not null`,
     [t.id]
   )).rows;
+  const visualResultIds = allResults.filter(row => row.is_final && visualChecks.has(row.item_key)).map(row => row.id);
+  const visualPhotoResultIds = new Set((await loadVisualPhotos(db, visualResultIds)).map(photo => photo.result_id));
 
   const missing:MissingCompletenessItem[]=[];
 
@@ -316,8 +324,12 @@ export async function evaluateCompleteness(
       const attempts=allResults.filter(r=>r.component===member.id && r.item_key===c.key);
       const finalResult=attempts.find(r=>r.is_final);
       const itemKind=c.type==="number"?"measurement":"observation";
+      const visualCheck = visualChecks.get(c.key);
+      const validVisualResult = !visualCheck || Boolean(finalResult?.status === "RECORDED" &&
+        typeof finalResult.typed_value === "string" && finalResult.typed_value.trim() &&
+        visualResultDetails(visualCheck, finalResult.details ?? {}).success);
 
-      if(c.required && (!finalResult || finalResult.status==="BLOCKED" || (fixedPointIds.has(c.key) && finalResult.status !== "RECORDED"))) {
+      if(c.required && (!finalResult || !validVisualResult || finalResult.status==="BLOCKED" || (fixedPointIds.has(c.key) && finalResult.status !== "RECORDED"))) {
         missing.push({
           sample_id:member.code,
           component:member.id,
@@ -408,7 +420,8 @@ export async function evaluateCompleteness(
             hint:`Describe the observed issue for ${c.label} (${member.code}).`,
           });
         }
-      } else if(c.evidence && finalResult.status==="RECORDED" && !finalResult.has_evidence) {
+      } else if(c.evidence && finalResult.status==="RECORDED" &&
+        !(visualCheck ? visualPhotoResultIds.has(finalResult.id) : finalResult.has_evidence)) {
         missing.push({
           sample_id:member.code,
           component:member.id,
@@ -1025,6 +1038,9 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
   }
   const blocked=(await db.query("select 1 from order_blocks where order_id=$1 and resolved_at is null limit 1",[t.order_id])).rowCount;
   guard(t.state==="READY" && ["queued","inspecting"].includes(t.order_state) && !blocked,"TASK_UNAVAILABLE","The task is already claimed or blocked.");
+  if (t.commerce_cart_id && purchasedVisualInspections(t.line_attributes).length) {
+    guard(t.compiled_batch_id && t.task_item_id, "VISUAL_SCOPE_UNAVAILABLE", "Compile the purchased visual checks for the received item before starting.", 409);
+  }
   const weighing = t.commerce_cart_id ? purchasedWeighing(t.line_attributes) : undefined;
   if (weighing) {
     guard(t.compiled_batch_id, "WEIGHING_SCOPE_UNAVAILABLE", "Compile the purchased weighing allocation before beginning this order line.", 409);
@@ -1089,6 +1105,7 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
   guard(!t.paused_at,"TASK_PAUSED","This task is currently paused or undergoing handover.");
   guard(t.state==="IN_PROGRESS" && t.assignee_id===actor.id && t.order_state==="inspecting","TASK_UNAVAILABLE","This task is not assigned to you.");
   const template=executionTemplate(t),members=await components(db,t);
+  const visualChecks = new Map(assignedVisualInspections(t).flatMap(scope => scope.checks).map(check => [check.key, check]));
   const weighing = t.commerce_cart_id ? purchasedWeighing(t.line_attributes) : undefined;
   if (weighing && t.compiled_modules?.includes("M05") &&
     results.some(value => value.item_key === weighing.check.key && value.status === "RECORDED")) {
@@ -1098,6 +1115,7 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
   const touchedKeys=new Set<string>();
   for(const value of results) {
     const check=template.checks.find(c=>c.key===value.item_key);
+    const visualCheck = visualChecks.get(value.item_key);
     const componentAllowed=members.some(m=>m.id===value.component) && (Boolean(t.group_id) || !check?.component || check.component===value.component);
     guard(check && componentAllowed && check.method===value.method,"RESULT_INVALID","Check, item, and method must match the template.",422);
     if(value.status==="RECORDED") {
@@ -1106,6 +1124,12 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
       if (weighing?.check.key === check.key) {
         guard(typeof value.typed_value === "number" && Number.isFinite(value.typed_value) && value.typed_value > 0,
           "RESULT_INVALID", "Enter a positive measured mass in the configured unit.", 422);
+      }
+      if (visualCheck) {
+        guard(typeof value.typed_value === "string" && value.typed_value.trim(), "RESULT_INVALID", "Describe the actual visual observation.", 422);
+        const visual = visualResultDetails(visualCheck, value.details ?? {});
+        guard(visual.success, "RESULT_INVALID", "Record the required lighting conditions or the printed fiber label observation.", 422);
+        if (visualCheck.visual_input === "color_conditions" && visual.data) assertAllowedWording(...Object.values(visual.data));
       }
     }
     if(["NOT_TESTED","NOT_APPLICABLE","BLOCKED"].includes(value.status)) {
@@ -1154,6 +1178,14 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
       value.unit??null,value.method,value.reason??null,serializedDetails,value.is_final,actor.id]);
     if(value.evidence_ids?.length) {
       await attachEvidence(db,actor,value.evidence_ids,"shot",{org:t.org_id,task:id});
+      if (visualCheck) {
+        const linked = await db.query(`UPDATE media_assets SET item_id=$2,point_code=$3
+          WHERE id=ANY($1::uuid[]) AND (item_id IS NULL OR item_id=$2)
+            AND (point_code IS NULL OR point_code=$3) AND mime LIKE 'image/%' RETURNING id`,
+        [value.evidence_ids,t.task_item_id,value.item_key]);
+        guard(t.task_item_id && linked.rows.length === value.evidence_ids.length, "EVIDENCE_MISMATCH",
+          "Attach photos that belong to this item and visual checkpoint.", 422);
+      }
       const crossComp=(await db.query(
         `select 1 from media_assets where id=any($1::uuid[]) and component is not null and component<>$2`,
         [value.evidence_ids,value.component]

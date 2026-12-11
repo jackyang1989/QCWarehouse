@@ -15,6 +15,7 @@ import {
 import { validateCommerceVariants, type VariantAllocations } from "./commerce-variants";
 import type { PurchasedMeasurement } from "./measurement-execution";
 import type { PurchasedWeighing } from "./weighing-execution";
+import type { PurchasedVisualInspection } from "./visual-inspection-execution";
 import { assertBenchmarkCallableForMatching } from "./golden-sample-contract";
 import { assertSiteAcceptingOrders } from "./global-config-inventory";
 import { stripeSettingsFromDb } from "./integrations";
@@ -190,6 +191,10 @@ function computeCommercialFingerprint(
       ...(groups.some(group => group.weighing_execution) ? {
         weighing_execution: groups.filter(group => group.weighing_execution)
           .map(group => ({ group_id: group.group_id, scope: group.weighing_execution })),
+      } : {}),
+      ...(groups.some(group => group.visual_inspections?.length) ? {
+        visual_inspections: groups.filter(group => group.visual_inspections?.length)
+          .map(group => ({ group_id: group.group_id, scope: group.visual_inspections })),
       } : {}),
     }),
   );
@@ -598,6 +603,7 @@ type FrozenGroupQuote = {
   priced_structure?: unknown[];
   measurement_execution?: PurchasedMeasurement;
   weighing_execution?: PurchasedWeighing | null;
+  visual_inspections?: PurchasedVisualInspection[];
   variant_module_coverages?: Array<{ module_code: string; option_code: string; allocations: VariantAllocations }>;
 };
 
@@ -671,6 +677,7 @@ function buildOrderLinePayload(
     ...(summaryGroup.priced_structure?.length ? { priced_structure: summaryGroup.priced_structure } : {}),
     ...(summaryGroup.measurement_execution ? { measurement_execution: summaryGroup.measurement_execution } : {}),
     ...(summaryGroup.weighing_execution !== undefined ? { weighing_execution: summaryGroup.weighing_execution } : {}),
+    ...(summaryGroup.visual_inspections?.length ? { visual_inspections: summaryGroup.visual_inspections } : {}),
   };
   const snapshotLine = {
     category_id: tpl.category_id,

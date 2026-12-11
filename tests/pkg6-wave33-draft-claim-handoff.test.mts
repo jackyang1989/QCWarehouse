@@ -169,6 +169,13 @@ before(async () => {
   await reviewerClient.fetch(`/staff/admin/capabilities/${measurementCapId}/approve`, {}, "POST", 200);
   await reviewerClient.fetch(`/staff/admin/capabilities/${capScale.body.id}/approve`, {}, "POST", 200);
 
+  for (const module of ["M03"]) {
+    const { body: checks } = await adminClient.fetch(`/staff/admin/knowledge/entities/check_item?module_code=${module}`);
+    await reviewerClient.fetch("/staff/admin/knowledge/entities/check_item/batch-publish", {
+      ids: checks.items.map((item: { id: string }) => item.id), note: "Isolated visual check procedures",
+    }, "POST", 200);
+  }
+
   const { body: modList } = await adminClient.fetch("/staff/admin/knowledge/entities/inspection_module");
   await reviewerClient.fetch(
     "/staff/admin/knowledge/entities/inspection_module/batch-publish",

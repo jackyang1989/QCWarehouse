@@ -147,6 +147,12 @@ export interface CanonicalSectionBlock {
   photo_layout?: string;
 }
 
+type CanonicalVisualObservation = {
+  sample_code: string; module_code: string; title: string; observation: string;
+  method: string; limit: string; context: string[];
+  photos: Array<{ evidence_id: string; original_sha256: string }>;
+};
+
 export interface CanonicalRenderDocument {
   renderer_version: string;
   locale: ReportLocale;
@@ -187,6 +193,7 @@ export interface CanonicalRenderDocument {
     variant_assignments?: Array<{ item_code: string; variant: string; addons: string[] }>;
   };
   measurements: CanonicalMeasurementRow[];
+  visual_observations?: CanonicalVisualObservation[];
   tolerance_stats: {
     evaluated_count: number;
     within_count: number;
@@ -653,6 +660,32 @@ export function buildCanonicalRenderDocument(params: {
     ? (facts.inspection_results as Array<Record<string, unknown>>)
     : [];
   const includesWeighing = rawResults.some(result => result.weighing === true);
+  const rawVisual = (Array.isArray(facts.visual_observations) ? facts.visual_observations : []) as Array<Record<string, any>>;
+  const visualIds = new Set(rawVisual.map(row => row.result_id));
+  const visualObservations = rawVisual.map((row): CanonicalVisualObservation => {
+    const zh = locale === "zh-CN";
+    const context: string[] = [];
+    if (row.color_conditions) {
+      const { lighting, background, exposure, white_balance } = row.color_conditions;
+      context.push(zh
+        ? `取证条件｜光源 ${lighting} · 背景 ${background} · 曝光 ${exposure} · 白平衡 ${white_balance}`
+        : `Capture conditions | Light ${lighting} · Background ${background} · Exposure ${exposure} · White balance ${white_balance}`);
+    }
+    if (row.label_transcription) {
+      const label = row.label_transcription;
+      const printed = label.status === "readable" ? label.text
+        : label.status === "absent" ? (zh ? "未见成分标签" : "Label absent") : (zh ? "无法辨认" : "Unreadable");
+      context.push(zh ? `标签印字｜${printed}` : `Printed label only | ${printed}`);
+    }
+    return {
+      sample_code: taskCodeById.get(String(row.task_id)) ?? "—", module_code: String(row.module_code),
+      title: formatMissing(zh ? row.label_zh : row.label_en),
+      observation: trMap.get(`result:${row.task_id}:${row.component}:${row.check_key}:typed_value`) ?? formatMissing(row.observed),
+      method: formatMissing(zh ? row.method_zh : row.method_en),
+      limit: formatMissing(zh ? row.limit_zh : row.limit_en),
+      context, photos: row.photos,
+    };
+  });
 
   const measurements: CanonicalMeasurementRow[] = [];
   const packagingItems: CanonicalMeasurementRow[] = [];
@@ -661,6 +694,7 @@ export function buildCanonicalRenderDocument(params: {
   let tolOut = 0;
 
   for (const r of rawResults) {
+    if (visualIds.has(r.id)) continue;
     const taskId = String(r.task_id ?? "");
     const component = String(r.component ?? "measurement");
     const itemKey = String(r.item_key ?? "point");
@@ -893,6 +927,11 @@ export function buildCanonicalRenderDocument(params: {
       photo_layout: sec.photo_layout,
     });
   }
+  if (visualObservations.length) {
+    includedKeys.push("purchased_visual_observations");
+    includedSections.push({ key: "purchased_visual_observations", display_condition: "always",
+      title: locale === "zh-CN" ? "颜色与面料专项检查" : "Purchased Color & Fabric Checks" });
+  }
 
   const inspectedCodes = Array.isArray(samplingRaw.inspected_item_codes)
     ? samplingRaw.inspected_item_codes.map((x) => String(x))
@@ -949,6 +988,7 @@ export function buildCanonicalRenderDocument(params: {
       ...(variantAssignments.length ? { variant_assignments: variantAssignments } : {}),
     },
     measurements,
+    ...(visualObservations.length ? { visual_observations: visualObservations } : {}),
     tolerance_stats: {
       evaluated_count: tolEvaluated,
       within_count: tolWithin,
@@ -1137,6 +1177,13 @@ export function renderReportHtml(
           ).join("") +
           `</tbody></table>`
         : `<p>${isZh ? "本报告无已记录的包装核查结果。" : "No packaging check results are recorded in this report."}</p>`;
+    } else if (sec.key === "purchased_visual_observations") {
+      body = (doc.visual_observations ?? []).map(row => `<article>
+        <h3>${escapeHtml(`${row.sample_code} · ${row.title}`)}</h3>
+        <p>${escapeHtml(row.observation)}</p><p>${escapeHtml(row.method)}</p><p>${escapeHtml(row.limit)}</p>
+        ${row.context.map(value => `<p>${escapeHtml(value)}</p>`).join("")}
+        <ul>${row.photos.map(photo => `<li>${isZh ? "原件照片" : "Original photo"} ${escapeHtml(photo.evidence_id)} · SHA-256 <code>${escapeHtml(photo.original_sha256)}</code></li>`).join("")}</ul>
+      </article>`).join("");
     } else if (sec.key === "photo_evidence") {
       body = `<div class="photo-grid cols-${doc.page_config.photo_columns}">` +
         doc.photos.map((p) =>
@@ -1693,6 +1740,14 @@ export async function renderReportPdf(
             ? "本报告无已记录的包装核查结果。"
             : "No packaging check results are recorded in this report.",
         );
+      }
+    } else if (sec.key === "purchased_visual_observations") {
+      for (const row of doc.visual_observations ?? []) {
+        drawTextLines(`${row.sample_code} | ${row.title}`, { bold: true });
+        for (const line of [row.observation, row.method, row.limit, ...row.context]) drawTextLines(line, { size: 8.2 });
+        for (const photo of row.photos) {
+          drawTextLines(`${isZh ? "原件照片" : "Original photo"} ${photo.evidence_id} | SHA-256 ${photo.original_sha256}`, { size: 8 });
+        }
       }
     } else if (sec.key === "photo_evidence") {
       for (const p of doc.photos) {

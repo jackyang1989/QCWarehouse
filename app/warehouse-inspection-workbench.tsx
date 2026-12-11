@@ -104,6 +104,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   const [centerTab, setCenterTab] = useState<"diagram" | "spec" | "reference" | "camera">("diagram");
   const [checkFilter, setCheckFilter] = useState<"all" | "pending" | "issue" | "done">("all");
   const [draftValues, setDraftValues] = useState<Record<string, string>>({});
+  const [draftVisual, setDraftVisual] = useState<Record<string, Record<string, string>>>({});
   const [draftNotesZh, setDraftNotesZh] = useState<Record<string, string>>({});
   const [draftStatuses, setDraftStatuses] = useState<Record<string, string>>({});
   const [draftReasons, setDraftReasons] = useState<Record<string, string>>({});
@@ -298,6 +299,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
       const uncertain = Boolean(draftUncertain[rowKey]);
       const annotations = annotationsByKey[rowKey];
       const evidenceIds = draftEvidenceIds[rowKey] ?? [];
+      const visual = draftVisual[rowKey] ?? {};
+      const previous = chk.limit_en !== undefined
+        ? (data.results ?? []).find((row: Row) => row.item_key === chk.key && row.component === compId && row.is_final)
+        : undefined;
 
       let typedValue: unknown = undefined;
       if (status === "RECORDED") {
@@ -309,7 +314,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
           }
           typedValue = parsed;
         } else {
-          typedValue = rawVal ?? "";
+          typedValue = rawVal ?? previous?.typed_value ?? "";
         }
       }
 
@@ -320,6 +325,16 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         ...(uncertain ? { uncertain: true } : {}),
         ...(annotations && annotations.length > 0 ? { annotations } : {}),
       };
+      if (status === "RECORDED" && chk.visual_input === "color_conditions") {
+        const last = previous?.details?.color_conditions;
+        details.color_conditions = { lighting: visual.lighting ?? last?.lighting, background: visual.background ?? last?.background,
+          exposure: visual.exposure ?? last?.exposure, white_balance: visual.white_balance ?? last?.white_balance };
+      }
+      if (status === "RECORDED" && chk.visual_input === "label_transcription") {
+        const last = previous?.details?.label_transcription;
+        const labelStatus = visual.label_status ?? last?.status ?? "readable";
+        details.label_transcription = labelStatus === "readable" ? { status: labelStatus, text: visual.label_text ?? last?.text } : { status: labelStatus };
+      }
 
       const itemPayload: Record<string, unknown> = {
         item_key: chk.key,
@@ -361,6 +376,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   const scopedModules: Row[] = Array.isArray(data.line_attributes?.module_coverages)
     ? data.line_attributes.module_coverages.filter((module: Row) => module.variant_allocations) : [];
   const assignedAddons = scopedModules.filter(module => data.compiled_modules?.includes(module.module_code));
+  const colorLighting = (data.line_attributes?.visual_inspections ?? []).find((scope: Row) => scope.module_code === "M03")?.studio_light_description;
 
   return (
     <section className="workbench-shell" style={{ display: "grid", gap: 12 }}>
@@ -868,6 +884,11 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                       draftValues[rowKey] ??
                       (latestResult?.typed_value !== undefined && latestResult?.typed_value !== null ? String(latestResult.typed_value) : "");
                     const activeTranslation = latestResult ? translationsByResult.get(String(latestResult.id)) : undefined;
+                    const visualCheck = typeof c.limit_en === "string";
+                    const visualDraft = draftVisual[rowKey] ?? {};
+                    const updateVisual = (key: string, value: string) => setDraftVisual(prev => ({
+                      ...prev, [rowKey]: { ...prev[rowKey], [key]: value },
+                    }));
 
                     return (
                       <div
@@ -888,6 +909,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                         </div>
 
                         {c.method_zh && <p className="small muted">{locale === "zh-CN" ? c.method_zh : c.method}</p>}
+                        {c.visual_input === "color_conditions" && colorLighting && <p className="small muted">{colorLighting}</p>}
+                        {visualCheck && <p className="small muted">{locale === "zh-CN" ? c.limit_zh : c.limit_en} · {locale === "zh-CN" ? "必须附实物原件照片" : "Original item photo required"}</p>}
                         {pointState && (
                           <div className="small muted" style={{ marginTop: 4 }}>
                             目标：{pointState.target_value ?? "仅记录实测"} · 范围：[{pointState.min ?? "—"} ~ {pointState.max ?? "—"}] ·{" "}
@@ -904,14 +927,23 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                 aria-label={`状态 ${c.key}`}
                               >
                                 <option value="RECORDED">已测记录 (RECORDED)</option>
-                                <option value="OBSERVED_ISSUE">观察到瑕疵 (OBSERVED_ISSUE)</option>
-                                <option value="NOT_OBSERVED">未发现异常 (NOT_OBSERVED)</option>
-                                <option value="NOT_TESTED">未检测 (NOT_TESTED)</option>
-                                <option value="NOT_APPLICABLE">不适用 (NOT_APPLICABLE)</option>
+                                {!visualCheck && <>
+                                  <option value="OBSERVED_ISSUE">观察到瑕疵 (OBSERVED_ISSUE)</option>
+                                  <option value="NOT_OBSERVED">未发现异常 (NOT_OBSERVED)</option>
+                                  <option value="NOT_TESTED">未检测 (NOT_TESTED)</option>
+                                  <option value="NOT_APPLICABLE">不适用 (NOT_APPLICABLE)</option>
+                                </>}
                                 <option value="BLOCKED">受阻 (BLOCKED)</option>
                               </select>
 
-                              {currentStatus === "RECORDED" && (
+                              {currentStatus === "RECORDED" && visualCheck && <textarea
+                                className="input"
+                                aria-label={locale === "zh-CN" ? "实物观察结果" : "Observed findings"}
+                                placeholder={locale === "zh-CN" ? "记录实物观察结果及适用的比较对象" : "Describe the observation and applicable reference"}
+                                rows={3} value={currentVal}
+                                onChange={e => setDraftValues(prev => ({ ...prev, [rowKey]: e.target.value }))}
+                              />}
+                              {currentStatus === "RECORDED" && !visualCheck && (
                                 <input
                                   ref={(el) => {
                                     rightInputRefs.current[rowKey] = el;
@@ -932,6 +964,29 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                               )}
                             </div>
 
+                            {currentStatus === "RECORDED" && c.visual_input === "color_conditions" && <div className="form grid">
+                              {([ ["lighting", "光源", "Lighting"], ["background", "背景", "Background"],
+                                ["exposure", "曝光", "Exposure"], ["white_balance", "白平衡", "White balance"] ] as const).map(([key, labelZh, labelEn]) =>
+                                <label key={key}>{locale === "zh-CN" ? labelZh : labelEn}
+                                  <input value={visualDraft[key] ?? latestResult?.details?.color_conditions?.[key] ?? ""} maxLength={240}
+                                    onChange={e => updateVisual(key, e.target.value)} />
+                                </label>)}
+                            </div>}
+                            {currentStatus === "RECORDED" && c.visual_input === "label_transcription" && <div className="form grid">
+                              <label>{locale === "zh-CN" ? "成分标签状态" : "Fiber label condition"}
+                                <select value={visualDraft.label_status ?? latestResult?.details?.label_transcription?.status ?? "readable"}
+                                  onChange={e => updateVisual("label_status", e.target.value)}>
+                                  <option value="readable">{locale === "zh-CN" ? "清晰可读" : "Readable"}</option>
+                                  <option value="absent">{locale === "zh-CN" ? "未见标签" : "Label absent"}</option>
+                                  <option value="unreadable">{locale === "zh-CN" ? "无法辨认" : "Unreadable"}</option>
+                                </select>
+                              </label>
+                              {(visualDraft.label_status ?? latestResult?.details?.label_transcription?.status ?? "readable") === "readable" &&
+                                <label>{locale === "zh-CN" ? "标签成分原文" : "Printed fiber text"}
+                                  <input value={visualDraft.label_text ?? latestResult?.details?.label_transcription?.text ?? ""} maxLength={240}
+                                    onChange={e => updateVisual("label_text", e.target.value)} />
+                                </label>}
+                            </div>}
                             {currentStatus === "OBSERVED_ISSUE" && (
                               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                                 <select

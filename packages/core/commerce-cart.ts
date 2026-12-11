@@ -26,6 +26,7 @@ import {
 import { validateCommerceVariants, validateVariantAllocations, type CommerceVariant, type VariantAllocations } from "./commerce-variants";
 import { resolvePurchasedMeasurement, type PurchasedMeasurement } from "./measurement-execution";
 import { resolvePurchasedWeighing, type PurchasedWeighing } from "./weighing-execution";
+import { isVisualModule, resolvePurchasedVisualInspection, type PurchasedVisualInspection } from "./visual-inspection-execution";
 
 export const CART_SUPPORTED_LOCALES = ["en-US", "zh-CN"] as const;
 export type CartCommerceLocale = (typeof CART_SUPPORTED_LOCALES)[number];
@@ -189,6 +190,7 @@ export type ValidatedServiceGroupResult = {
   variants?: CommerceVariant[];
   measurement_execution?: PurchasedMeasurement;
   weighing_execution?: PurchasedWeighing | null;
+  visual_inspections?: PurchasedVisualInspection[];
   variant_module_coverages?: Array<{ module_code: string; option_code: string; allocations: VariantAllocations }>;
   locked_benchmark_version: number | null;
   line_items: PricingLineItem[];
@@ -918,6 +920,7 @@ export async function validateServiceGroupEligibility(
   }
 
   let weighingExecution: PurchasedWeighing | null | undefined;
+  const visualInspections: PurchasedVisualInspection[] = [];
   if (input.service_type === "inspection") {
     weighingExecution = null;
     const purchased = resolvedCoverages.find(coverage => coverage.module_code === "M05");
@@ -925,6 +928,15 @@ export async function validateServiceGroupEligibility(
       weighingExecution = await resolvePurchasedWeighing(db, String(purchased.pricing_snapshot.option_code ?? ""),
         ptRow.group_code, input.customer_authorized_destructive === true);
       purchased.pricing_snapshot.weighing_check_version = weighingExecution.knowledge_check_version;
+    }
+    if (!manualQuoteRequired && resolvedTotalCents !== null) {
+      for (const coverage of resolvedCoverages) {
+        if (!isVisualModule(coverage.module_code)) continue;
+        const procedure = await resolvePurchasedVisualInspection(db, coverage.module_code, coverage.pricing_snapshot.option_code, ptRow.group_code);
+        visualInspections.push(procedure);
+        coverage.pricing_snapshot.visual_check_versions = procedure.checks.map(check => check.knowledge_check_version);
+        if (procedure.studio_light_description) coverage.pricing_snapshot.studio_light_description = procedure.studio_light_description;
+      }
     }
   }
 
@@ -947,6 +959,7 @@ export async function validateServiceGroupEligibility(
     ...(variants.length ? { variants } : {}),
     ...(measurementExecution ? { measurement_execution: measurementExecution } : {}),
     ...(weighingExecution !== undefined ? { weighing_execution: weighingExecution } : {}),
+    ...(visualInspections.length ? { visual_inspections: visualInspections } : {}),
     ...(scopedCoverages.length ? { variant_module_coverages: scopedCoverages } : {}),
     ...(structural.status === "eligible" ? {
       priced_structure: structural.questions.map(({ key, label_zh, label_en }) =>
@@ -2221,6 +2234,7 @@ export async function repriceCommerceCart(
     variants?: CommerceVariant[];
     measurement_execution?: PurchasedMeasurement;
     weighing_execution?: PurchasedWeighing | null;
+    visual_inspections?: PurchasedVisualInspection[];
     variant_module_coverages?: ValidatedServiceGroupResult["variant_module_coverages"];
     line_items: PricingLineItem[];
   }> = [];
@@ -2260,6 +2274,13 @@ export async function repriceCommerceCart(
     if (validated.weighing_execution && typeof previousWeighing === "number" &&
       previousWeighing !== validated.weighing_execution.knowledge_check_version) {
       executionScopeChanged = true;
+    }
+    for (const procedure of validated.visual_inspections ?? []) {
+      const previous = covs.find(cov => cov.module_code === procedure.module_code)?.pricing_snapshot;
+      if (Array.isArray(previous?.visual_check_versions) && (
+        JSON.stringify(previous.visual_check_versions) !== JSON.stringify(procedure.checks.map(check => check.knowledge_check_version)) ||
+        previous.studio_light_description !== procedure.studio_light_description
+      )) executionScopeChanged = true;
     }
 
     const prevGroupTotal = grp.quoted_total_cents !== null && grp.quoted_total_cents !== undefined
@@ -2335,6 +2356,7 @@ export async function repriceCommerceCart(
       ...(validated.variants ? { variants: validated.variants } : {}),
       ...(validated.measurement_execution ? { measurement_execution: validated.measurement_execution } : {}),
       ...(validated.weighing_execution !== undefined ? { weighing_execution: validated.weighing_execution } : {}),
+      ...(validated.visual_inspections?.length ? { visual_inspections: validated.visual_inspections } : {}),
       ...(validated.variant_module_coverages ? { variant_module_coverages: validated.variant_module_coverages } : {}),
       line_items: validated.structure_quote_status && validated.structure_quote_status !== "eligible" ? [] : validated.line_items,
     });
