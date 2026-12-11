@@ -2095,7 +2095,7 @@ export async function retryTranslationJob(
   return { job_id: job.id, status: "queued" };
 }
 
-export async function invalidateTenantTranslationCacheInternal(db: DB, tenantScopeKey: string) {
+export async function invalidateTenantTranslationCacheInternal(db: Pick<DB, "query">, tenantScopeKey: string) {
   const res = await db.query(
     "update ai_translation_cache set invalidated_at = now() where tenant_scope_key = $1 and invalidated_at is null",
     [tenantScopeKey],

@@ -372,6 +372,8 @@ test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isola
   );
   assert.equal(verOk.body.restore_verification_run.id, verifiedRestoreRunId);
   assert.equal(verOk.body.restore_verification_run.status, "passed");
+  const leftoverDatabase = await pool.query("SELECT datname FROM pg_database WHERE datname = $1", [verOk.body.restore_verification_run.target_db_fingerprint]);
+  assert.equal(leftoverDatabase.rowCount, 0, "The isolated database must be dropped before the CLI returns");
   assert.equal(verOk.body.domain_integrity_checks.cap28_zero_resurrection, true);
   assert(verOk.body.tombstone_summary.replayed_tombstones >= 4);
   assert.deepEqual(await countResurrectedTombstoneZombies(pool), beforeZombies, "CLI replay changed the source database");

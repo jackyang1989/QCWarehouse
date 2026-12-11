@@ -151,16 +151,12 @@ async function run() {
     assert.equal(dstSnap.triggers, srcSnap.triggers, "Immutable trigger count mismatch after restore");
     assert.deepEqual(dstSnap.watermarks, srcSnap.watermarks, "7-domain watermark parity failed after restore");
     const { applyRecoveryRevocationTombstones } = await tsImport("../packages/core/media-center.ts", import.meta.url);
-    const isolatedPool = new pg.Pool({ connectionString: restoreUrl.toString(), max: 1 });
+    const restoredDb = new pg.Client({ connectionString: restoreUrl.toString() });
     try {
-      const restoredDb = await isolatedPool.connect();
-      try {
-        await applyRecoveryRevocationTombstones(restoredDb, null);
-      } finally {
-        restoredDb.release();
-      }
+      await restoredDb.connect();
+      await applyRecoveryRevocationTombstones(restoredDb, null);
     } finally {
-      await isolatedPool.end();
+      await restoredDb.end();
     }
     const { zombies } = await collectE2EWatermarkCheck(restoreUrl.toString());
     for (const [k, v] of Object.entries(zombies)) {
@@ -194,16 +190,12 @@ async function run() {
       ),
     );
   } finally {
-    if (dbCreated) {
-      await adminClient
-        .query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND pid<>pg_backend_pid()`, [
-          restoreDbName,
-        ])
-        .catch(() => undefined);
-      await adminClient.query(`DROP DATABASE IF EXISTS "${restoreDbName.replaceAll('"', '""')}"`).catch(() => undefined);
+    try {
+      if (dbCreated) await adminClient.query(`DROP DATABASE "${restoreDbName.replaceAll('"', '""')}"`);
+    } finally {
+      await adminClient.end().catch(() => undefined);
+      rmSync(workDir, { recursive: true, force: true });
     }
-    await adminClient.end().catch(() => undefined);
-    rmSync(workDir, { recursive: true, force: true });
   }
 }
 

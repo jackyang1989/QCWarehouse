@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { open } from "node:fs/promises";
 import pg from "pg";
-import type { PoolClient } from "pg";
 import { z } from "zod";
 import { collectDomainWatermarkSnapshot, countResurrectedTombstoneZombies } from "../packages/core/backup-recovery-center";
 import { audit, guard, one } from "../packages/core/common";
@@ -79,7 +78,7 @@ async function readManifest(provider: ObjectStorageProvider, key: string, expect
   return { data: backupManifest.parse(JSON.parse(payload.toString("utf8"))), digest };
 }
 
-async function verifyMediaCopies(restore: PoolClient, provider: ObjectStorageProvider, prefix: string) {
+async function verifyMediaCopies(restore: pg.Client, provider: ObjectStorageProvider, prefix: string) {
   const invalidLocal = await one<{ count: number }>(restore,
     `SELECT count(*)::int AS count FROM storage_objects o LEFT JOIN private_files f ON f.key = o.object_key
      WHERE o.status = 'ready' AND o.storage_provider_key = 'local_private'
@@ -118,8 +117,7 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
   const restoreName = `qcw_dr_verify_${randomUUID().replaceAll("-", "")}`;
   const restoreUrl = new URL(restoreAdminUrl);
   restoreUrl.pathname = `/${restoreName}`;
-  const restorePool = new pg.Pool({ connectionString: restoreUrl.href, max: 1 });
-  let restore: PoolClient | undefined;
+  const restore = new pg.Client({ connectionString: restoreUrl.href });
   const dir = mkdtempSync(join(tmpdir(), "qcw-controlled-restore-"));
   let created = false;
   let registered = false;
@@ -195,7 +193,7 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
         PGSSLMODE: restoreUrl.searchParams.get("sslmode") ?? undefined },
       timeout: 3_600_000, stdio: "pipe",
     });
-    restore = await restorePool.connect();
+    await restore.connect();
     const actualWatermarks = await collectDomainWatermarkSnapshot(restore);
     const matches = (field: keyof typeof actualWatermarks) => stableJson(actualWatermarks[field]) === stableJson(data.watermarks[field]);
     const domainChecks = {
@@ -267,10 +265,9 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
     }
     throw error;
   } finally {
-    restore?.release(true);
-    await restorePool.end();
     try {
-      if (created) await admin.query(`DROP DATABASE "${restoreName}" WITH (FORCE)`);
+      await restore.end();
+      if (created) await admin.query(`DROP DATABASE "${restoreName}"`);
     } finally {
       await admin.end().catch(() => undefined);
       await source.end().catch(() => undefined);

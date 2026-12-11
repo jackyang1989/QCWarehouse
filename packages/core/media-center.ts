@@ -2148,7 +2148,7 @@ export async function replayRevocationTombstones(db: DB, actor: Actor, sessionHa
   return applyRecoveryRevocationTombstones(db, actor);
 }
 
-export async function applyRecoveryRevocationTombstones(db: DB, actor: Actor | null) {
+export async function applyRecoveryRevocationTombstones(db: Pick<DB, "query">, actor: Actor | null) {
   const rows = (
     await db.query<{
       id: string;
