@@ -763,6 +763,7 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
       [order.id, orgId],
     )
   ).rows;
+  const linesByGroup = new Map(orderLines.map(line => [line.options?.service_group_id, line]));
 
   const linkedParcels = (
     await db.query<{
@@ -901,6 +902,8 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
     },
     service_groups: serviceGroups.map((g) => ({
       ...g,
+      variants: Array.isArray(linesByGroup.get(g.id)?.attributes?.expected_lines)
+        ? linesByGroup.get(g.id)!.attributes.expected_lines : [],
       purchase_materials: materials.filter((m) => String(m.service_group_id) === g.id),
       bindings: bindingRows.filter((b) => String(b.service_group_id) === g.id),
     })),

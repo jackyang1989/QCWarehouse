@@ -1178,3 +1178,96 @@ test("TASK-205: published construction conditions govern estimates, restored car
   );
   assert.deepEqual(orderLine.attributes.priced_structure, approvedStructure);
 });
+
+test("UX-C02: 50 units in six declared variants survive checkout and identify the correct received positions", async () => {
+  const customer = new Client();
+  await customer.loginWithMfa(customerA.email);
+  const other = new Client();
+  await other.loginWithMfa(customerB.email);
+  const receiver = new Client();
+  await receiver.loginWithMfa("receiving@qcw.test");
+  const { body: { cart } } = await customer.fetch("/me/commerce/carts", {}, "POST", 201);
+  const groups = `/me/commerce/carts/${cart.id}/service-groups`;
+  const { body: { service_group: group } } = await customer.fetch(groups, {
+    catalog_product_type_id: tShirtId,
+    service_type: "inspection",
+    preset: "basic",
+    purchased_base_inspection_qty: 50,
+    expected_inbound_qty: 50,
+  }, "POST", 201);
+
+  const variants = [9, 9, 8, 8, 8, 8].map((inspection_qty, index) => ({
+    variant_id: randomUUID(), sku_code: `TEE-${index + 1}`,
+    color: index % 2 === 0 ? "Black" : "Blue",
+    size: ["S", "M", "L"][Math.floor(index / 2)]!,
+    supplier_alias: `Supplier ${(index % 3) + 1}`,
+    purchase_order_ref: `PO-${(index % 5) + 1}`,
+    inspection_qty,
+  }));
+  const editPath = `${groups}/${group.id}`;
+  await other.fetch(editPath, { optional_variant_matrix: variants }, "PATCH", 404);
+  const badQty = await customer.fetch(editPath, { optional_variant_matrix: variants.slice(1) }, "PATCH", 422);
+  assert.equal(badQty.body.error.code, "VARIANT_QUANTITY_MISMATCH");
+  const overlap = [{ ...variants[0]!, color: "", size: "" }, ...variants.slice(1)];
+  overlap[1] = { ...overlap[1]!, sku_code: overlap[0]!.sku_code };
+  const badVariant = await customer.fetch(editPath, { optional_variant_matrix: overlap }, "PATCH", 422);
+  assert.equal(badVariant.body.error.code, "INVALID_VARIANT_MATRIX");
+  const { body: { service_groups } } = await customer.fetch(editPath, { optional_variant_matrix: variants }, "PATCH");
+  assert.deepEqual(service_groups[0].optional_variant_matrix, variants);
+
+  const { body: payment } = await customer.fetch(`/cart/${cart.id}/pay`, {
+    channel: "stripe", confirm_price_change: true,
+    acknowledgements: {
+      terms_accepted: true, scope_limitations_accepted: true,
+      storage_policy_accepted: true, no_aql_certification_accepted: true,
+    },
+  });
+  assert.equal(payment.commercial_snapshot.groups[0].purchased_base_inspection_qty, 50);
+  assert.equal(payment.commercial_snapshot.groups[0].subtotal_cents, 25000);
+  assert.deepEqual(payment.commercial_snapshot.groups[0].variants, variants);
+  await customer.fetch(`/checkout/demo/${payment.attempt_id}`, {});
+
+  const sendPath = `/orders/${payment.order_id}/send-items`;
+  await other.fetch(sendPath, undefined, "GET", 404);
+  const { body: send } = await customer.fetch(sendPath);
+  assert.deepEqual(send.service_groups[0].variants.map((row: any) => [
+    row.sku_code, row.supplier_alias, row.purchase_order_ref, row.quantity,
+  ]), variants.map(row => [row.sku_code, row.supplier_alias, row.purchase_order_ref, row.inspection_qty]));
+
+  const { rows: expected } = await pool.query<{
+    id: string; order_line_id: string; declared_fields: Record<string, unknown>;
+  }>(
+    `SELECT e.id, e.order_line_id, e.declared_fields
+       FROM expected_items e JOIN order_lines l ON l.id = e.order_line_id
+       WHERE l.order_id = $1 ORDER BY e.position`,
+    [payment.order_id],
+  );
+  assert.equal(expected.length, 50);
+  for (const variant of variants) {
+    const positions = expected.filter(row => row.declared_fields.declared_variant_id === variant.variant_id);
+    assert.equal(positions.length, variant.inspection_qty);
+    assert(positions.every(row => row.declared_fields.sku_code === variant.sku_code &&
+      row.declared_fields.purchase_order_ref === variant.purchase_order_ref && row.declared_fields.size_label === variant.size));
+  }
+
+  const itemId = await insertWarehouseItem(customerA.orgId, customerA.userId, `S-${randomUUID().slice(0, 6)}`);
+  const { rows: [parcel] } = await pool.query(
+    "SELECT p.id, p.revision FROM packages p JOIN warehouse_items w ON w.package_id = p.id WHERE w.id = $1", [itemId],
+  );
+  const sixth = variants[5]!;
+  const identify = {
+    revision: Number(parcel.revision), mode: "same_scope_batch", item_ids: [itemId],
+    order_line_id: expected[0]!.order_line_id, auto_create_print_job: false, require_label_readback: false,
+  };
+  const path = `/staff/packages/${parcel.id}/identify`;
+  const wrong = await receiver.fetch(path, { ...identify, observed_attributes: {
+    sku_code: sixth.sku_code, color: sixth.color, size: "OTHER",
+  } }, "POST", 409);
+  assert.equal(wrong.body.error.code, "EXPECTED_VARIANT_MISMATCH");
+  await receiver.fetch(path, { ...identify, observed_attributes: { sku_code: sixth.sku_code, color: sixth.color, size: sixth.size } },
+    "POST", 200);
+  const { rows: links } = await pool.query(
+    "SELECT expected_item_id FROM order_line_item_links WHERE item_id = $1 AND unlinked_at IS NULL", [itemId],
+  );
+  assert.equal(links[0].expected_item_id, expected.find(row => row.declared_fields.sku_code === sixth.sku_code)!.id);
+});

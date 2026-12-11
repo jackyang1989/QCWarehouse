@@ -370,6 +370,13 @@ export function CustomerSendItemsPanel({
             <div className="cell-stack" key={g.id + "-name"}>
               <span>{g.group_label}</span>
               <small className="muted">{zh ? g.catalog_name_zh : g.catalog_name_en}</small>
+              {Array.isArray(g.variants) && g.variants.map((variant: Row) => (
+                <small className="muted" key={variant.id}>
+                  {[variant.sku_code, variant.color_declared, variant.size_label, variant.supplier_alias, variant.purchase_order_ref]
+                    .filter(Boolean).join(" · ")}
+                  {" · "}{copy(`${variant.quantity} 件拟检`, `${variant.quantity} to inspect`)}
+                </small>
+              ))}
             </div>,
             <Tag key={g.id + "-svc"}>{copy(...(SERVICE_NAMES[g.service_type] ?? ["服务待确认", "Service unconfirmed"]))}</Tag>,
             <span key={g.id + "-qty"}>

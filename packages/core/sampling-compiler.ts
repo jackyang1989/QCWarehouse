@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { type DB } from "../db";
 import { audit, code, event, guard, one, organization, role, uuid, type Actor } from "./common";
+import { hasDeclaredVariant, matchesDeclaredVariant } from "./commerce-variants";
 import { assertBenchmarkCallableForMatching, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { businessDeadline, parseDateList } from "./orders";
@@ -1355,14 +1356,14 @@ export async function replaceSamplingPlanItem(
     }
     if (!newExpectedItemId) {
       const freeExp = (
-        await db.query<{ id: string }>(
-          `SELECT e.id FROM expected_items e
+        await db.query<{ id: string; declared_fields: Record<string, unknown> }>(
+          `SELECT e.id, e.declared_fields FROM expected_items e
            WHERE e.order_line_id = $1 AND e.in_scope
              AND NOT EXISTS (SELECT 1 FROM order_line_item_links a WHERE a.expected_item_id = e.id AND a.unlinked_at IS NULL)
-           ORDER BY e.position ASC LIMIT 1 FOR UPDATE`,
+           ORDER BY e.position ASC FOR UPDATE`,
           [plan.order_line_id],
         )
-      ).rows[0];
+      ).rows.find(exp => matchesDeclaredVariant(exp.declared_fields, repItem.attrs));
       newExpectedItemId = freeExp?.id ?? null;
     }
     guard(newExpectedItemId, "VALIDATION_FAILED", "No expected slot available to transfer for replacement.", 409);
@@ -1385,6 +1386,11 @@ export async function replaceSamplingPlanItem(
           409,
         );
       }
+      const replacementPosition = await one<{ declared_fields: Record<string, unknown> }>(
+        db, "SELECT declared_fields FROM expected_items WHERE id = $1 FOR UPDATE", [newExpectedItemId],
+      );
+      guard(matchesDeclaredVariant(replacementPosition.declared_fields, repItem.attrs),
+        "EXPECTED_VARIANT_MISMATCH", "A replacement must match the declared variant for this position.", 409);
       const insertedLink = await one<{ id: string }>(
         db,
         `INSERT INTO order_line_item_links (org_id, order_line_id, expected_item_id, item_id, linked_at)
@@ -1703,7 +1709,7 @@ export async function compileSamplingPlanBatch(
 
   const selectedPlanItems = (
     await db.query<Record<string, any>>(
-      `SELECT spi.*, wi.identity_state, wi.custody_state,
+      `SELECT spi.*, wi.actual_attributes, wi.identity_state, wi.custody_state,
               COALESCE(wi.label_readback_required, false) AS label_readback_required,
               wi.label_readback_verified_at
        FROM sampling_plan_items spi
@@ -1958,15 +1964,16 @@ export async function compileSamplingPlanBatch(
 
   // Ensure every selected item has an active order_line_item_links row
   const freeExpectedRows = (
-    await db.query<{ id: string }>(
-      `SELECT e.id FROM expected_items e
+    await db.query<{ id: string; declared_fields: Record<string, unknown> }>(
+      `SELECT e.id, e.declared_fields FROM expected_items e
        WHERE e.order_line_id = $1 AND e.in_scope
          AND NOT EXISTS (SELECT 1 FROM order_line_item_links a WHERE a.expected_item_id = e.id AND a.unlinked_at IS NULL)
        ORDER BY e.position ASC FOR UPDATE`,
       [plan.order_line_id],
     )
   ).rows;
-  let freeIdx = 0;
+  const remainingExpected = new Map(freeExpectedRows.map(exp => [exp.id, exp]));
+  const scopedVariants = freeExpectedRows.some(exp => hasDeclaredVariant(exp.declared_fields));
   const boundAssignmentIds: string[] = [];
 
   for (const sit of selectedPlanItems) {
@@ -1990,8 +1997,13 @@ export async function compileSamplingPlanBatch(
         assignId = existingItemLink.id;
         expId = existingItemLink.expected_item_id;
       } else {
-        const nextExp = freeExpectedRows[freeIdx++];
+        const nextExp = scopedVariants
+          ? [...remainingExpected.values()].find(exp => matchesDeclaredVariant(exp.declared_fields, sit.actual_attributes))
+          : remainingExpected.values().next().value;
+        if (scopedVariants) guard(nextExp, "EXPECTED_VARIANT_MISMATCH",
+          "The selected physical item has no remaining expected position for its observed variant.", 409);
         guard(nextExp, "SAMPLING_EXCEEDS_PURCHASED_SCOPE", "No remaining declared expected position on order line.", 409);
+        remainingExpected.delete(nextExp.id);
         const insertedLink = await one<{ id: string }>(
           db,
           `INSERT INTO order_line_item_links (org_id, order_line_id, expected_item_id, item_id, linked_at)

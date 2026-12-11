@@ -6,10 +6,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { formatCurrencyFact, localizeErrorCode } from "../packages/core/i18n/messages";
 import type { EnabledLocale } from "../packages/core/locale-contract";
 import { CustomerSizeChartPanel } from "./customer-size-chart-panel";
+import { CustomerVariantEditor } from "./customer-variant-editor";
 import { useLocale } from "./i18n-client";
 import { request, RequestError, Tag } from "./ui";
 import { StructureQuestions } from "./structure-questions";
 import type { StructureQuestion, StructureQuoteStatus } from "../packages/core/pricing-engine";
+import type { CommerceVariant } from "../packages/core/commerce-variants";
 
 type CatalogCategory = {
   slug: string;
@@ -211,6 +213,7 @@ type RepriceSummary = {
     purchased_base_inspection_qty: number;
     subtotal_cents: number | null;
     structure_quote_status?: StructureQuoteStatus | null;
+    variants?: CommerceVariant[];
     line_items: Array<{
       code: string;
       label_zh: string;
@@ -374,6 +377,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   // Step 1 catalog filter & new-group quick controls
   const [search, setSearch] = useState("");
   const [structureInputs, setStructureInputs] = useState<Record<string, Record<string, unknown>>>({});
+  const [variantEdits, setVariantEdits] = useState<Record<string, boolean>>({});
   const [groupFilter, setGroupFilter] = useState<string>("all");
   const [newServiceType, setNewServiceType] = useState<"inspection" | "compare" | "reference_match">("inspection");
   const serviceEdited = useRef(false);
@@ -383,6 +387,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   const [newInboundQty, setNewInboundQty] = useState(20);
   const [selectedRefId, setSelectedRefId] = useState("");
   const [showHistoryPicker, setShowHistoryPicker] = useState(false);
+  const hasVariantEdits = bundle.service_groups.some(group => variantEdits[group.id]);
 
   // Step 2 per-group UI state
   const [expandedCoverageGroups, setExpandedCoverageGroups] = useState<Record<string, boolean>>({});
@@ -1046,6 +1051,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
               purchased_base_inspection_qty: g.purchased_base_inspection_qty,
               subtotal_cents: g.quoted_total_cents,
               manual_quote_required: g.manual_quote_required,
+              variants: undefined,
               line_items: [],
             }))).map((g) => (
               <div key={g.group_id} className="card flat" style={{ padding: "10px 12px" }}>
@@ -1056,6 +1062,13 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                 <div className="muted small">
                   {g.service_type} · {zh ? `委托检 ${g.purchased_base_inspection_qty} / 入仓 ${g.expected_inbound_qty}` : `${g.purchased_base_inspection_qty} inspected / ${g.expected_inbound_qty} inbound`}
                 </div>
+                {!!g.variants?.length && <ul className="small muted">
+                  {g.variants.map(variant => <li key={variant.variant_id}>
+                    {[variant.sku_code, variant.color, variant.size, variant.supplier_alias, variant.purchase_order_ref]
+                      .filter(Boolean).join(" · ")}
+                    {" × "}{variant.inspection_qty}
+                  </li>)}
+                </ul>}
                 {g.line_items?.map((li) => (
                   <div
                     key={li.code}
@@ -1158,7 +1171,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
               role="tab"
               aria-selected={step === idx}
               className={`button sm ${step === idx ? "primary" : "ghost"}`}
-              disabled={busy || (idx !== 0 && bundle.service_groups.length === 0)}
+              disabled={busy || (idx !== 0 && (hasVariantEdits || bundle.service_groups.length === 0))}
               onClick={() => {
                 if (idx === 2) void reviewQuote();
                 else setStep(idx as 0 | 1);
@@ -1646,12 +1659,15 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                 <div className="panel stack-sm">
                   <div className="card-head">
                     <h2>{zh ? `当前购物车分组 (${bundle.service_groups.length})` : `Cart Service Groups (${bundle.service_groups.length})`}</h2>
-                    <button type="button" className="button primary sm" onClick={() => setStep(1)}>
+                    <button type="button" className="button primary sm" disabled={hasVariantEdits || busy} onClick={() => setStep(1)}>
                       {zh ? "下一步：配置质检模块 →" : "Next: Configure Inspection →"}
                     </button>
                   </div>
+                  {hasVariantEdits && <p className="small" role="status">{zh ? "请先保存或取消变体更改。" : "Save or discard variant changes to continue."}</p>}
                   {bundle.service_groups.map((grp) => {
                     const questions = catalog?.product_types.find(pt => pt.id === grp.catalog_product_type_id)?.conditional_questions ?? [];
+                    const variants = (grp.optional_variant_matrix ?? []).filter((row): row is CommerceVariant =>
+                      typeof row.variant_id === "string" && typeof row.inspection_qty === "number");
                     return (
                     <div key={grp.id} className="card flat stack-xs" style={{ padding: 12 }}>
                       <div className="row" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
@@ -1673,8 +1689,10 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                           <span className="small muted">{zh ? "委托检测件数" : "Inspected Qty"}</span>
                           <input
                             type="number"
+                            key={grp.purchased_base_inspection_qty}
                             min={grp.service_type === "compare" ? 2 : 1}
                             max={grp.expected_inbound_qty}
+                            disabled={variants.length > 0 || Boolean(variantEdits[grp.id])}
                             defaultValue={grp.purchased_base_inspection_qty}
                             onBlur={(e) => {
                               const nextPurchased = Math.max(1, Number(e.target.value || grp.purchased_base_inspection_qty));
@@ -1691,6 +1709,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                           <span className="small muted">{zh ? "预计总到仓件数" : "Expected Inbound Qty"}</span>
                           <input
                             type="number"
+                            key={grp.expected_inbound_qty}
                             min={grp.purchased_base_inspection_qty}
                             defaultValue={grp.expected_inbound_qty}
                             onBlur={(e) => {
@@ -1707,6 +1726,20 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                       </div>
                       {questions.length > 0 && <StructureQuestions questions={questions} answers={grp.structure_answers ?? {}}
                         disabled={busy} onChange={structure_answers => void patchGroup(grp.id, { structure_answers })} />}
+                      {(grp.service_type === "inspection" || variants.length > 0) && <CustomerVariantEditor
+                        value={variants} quantity={grp.purchased_base_inspection_qty} busy={busy} zh={zh}
+                        onDirty={dirty => setVariantEdits(current => ({ ...current, [grp.id]: dirty }))}
+                        onSave={rows => {
+                          const inspectionQty = rows.reduce((sum, row) => sum + row.inspection_qty, 0) || grp.purchased_base_inspection_qty;
+                          const inboundQty = grp.is_full_batch_inbound ? Math.max(grp.expected_inbound_qty, inspectionQty) : inspectionQty;
+                          return patchGroup(grp.id, {
+                            optional_variant_matrix: rows,
+                            purchased_base_inspection_qty: inspectionQty,
+                            expected_inbound_qty: inboundQty,
+                            is_full_batch_inbound: inboundQty > inspectionQty,
+                          });
+                        }}
+                      />}
                       <details className="small">
                         <summary>{zh ? "选填补充信息（SKU / 供应商别名 / 采购单 / 对比尺码确认）" : "Optional Info (SKU / Supplier Alias / PO / Compare Size Confirmation)"}</summary>
                         <div className="row" style={{ gap: 8, flexWrap: "wrap", marginTop: 8 }}>

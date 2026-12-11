@@ -506,12 +506,24 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
   const printJobs: Row[] = detail?.print_jobs ?? [];
 
   const allOrders: Row[] = intakeContext?.orders ?? [];
-  const orderLineChoices = allOrders.flatMap((ord) =>
-    (ord.expected_lines_summary?.lines_breakdown ?? []).map((ln: Row) => ({
-      id: String(ln.order_line_id),
-      label: `${ord.public_no} · ${ln.product_name || ln.sku_code || "标准委托行"} (申报 ${ln.expected_qty} / 已核身 ${ln.identified_qty})`,
-    })),
-  );
+  const orderLineChoices = allOrders.flatMap((ord) => {
+    const byOrderLine = new Map<string, Row[]>();
+    for (const line of ord.expected_lines_summary?.lines_breakdown ?? []) {
+      const id = String(line.order_line_id);
+      const lines = byOrderLine.get(id) ?? [];
+      lines.push(line);
+      byOrderLine.set(id, lines);
+    }
+    return [...byOrderLine].map(([id, lines]) => {
+      const first = lines[0]!;
+      const expected = lines.reduce((sum, line) => sum + Number(line.expected_qty), 0);
+      const identified = lines.reduce((sum, line) => sum + Number(line.identified_qty), 0);
+      return {
+        id, lines,
+        label: `${ord.public_no} · ${first.product_name || first.sku_code || "标准委托行"}（申报 ${expected} / 已核身 ${identified}）`,
+      };
+    });
+  });
 
   function toggleItem(itemId: string) {
     setSelectedItemIds((prev) =>
@@ -736,6 +748,10 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
                       const orderLineId = text(f, "order_line_id");
                       const serviceGroupId = text(f, "service_group_id");
                       const note = text(f, "note").trim();
+                      const observed = Object.fromEntries(["sku_code", "color", "size"].flatMap(key => {
+                        const value = text(f, key).trim();
+                        return value ? [[key, value]] : [];
+                      }));
                       const photoFile = f.get("label_photo");
                       const mediaIds: string[] = [];
                       if (photoFile instanceof File && photoFile.size > 0) {
@@ -748,6 +764,7 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
                           item_ids: selectedItemIds,
                           ...(orderLineId ? { order_line_id: orderLineId } : {}),
                           ...(serviceGroupId ? { service_group_id: serviceGroupId } : {}),
+                          ...(Object.keys(observed).length ? { observed_attributes: observed } : {}),
                           ...(note ? { note } : {}),
                           ...(mediaIds.length > 0 ? { evidence_media_ids: mediaIds } : {}),
                           require_label_readback: true,
@@ -783,6 +800,18 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
                       choices={orderLineChoices}
                       required={false}
                     />
+                    {orderLineChoices.some(choice => choice.lines.length > 1) && <details className="small">
+                      <summary>查看各委托行的变体与申报数量</summary>
+                      {orderLineChoices.filter(choice => choice.lines.length > 1).map(choice => <div key={choice.id}>
+                        <strong>{choice.label}</strong>
+                        <ul>
+                          {choice.lines.map(line => <li key={line.expected_line_id}>
+                            {[line.sku_code, line.color_declared, line.size_label, line.supplier_alias, line.purchase_order_ref]
+                              .filter(Boolean).join(" · ")}{" × "}{line.expected_qty}
+                          </li>)}
+                        </ul>
+                      </div>)}
+                    </details>}
                     <Select
                       name="service_group_id"
                       label="关联服务组（选填）"
@@ -793,6 +822,12 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
                       required={false}
                     />
                     <Field name="note" label="核身说明 / 错货与多收异常描述" required={false} />
+                    <fieldset className="fields">
+                      <legend>本批实物观察值（不同变体请分批核身）</legend>
+                      <Field name="sku_code" label="实际商品 SKU" required={false} />
+                      <Field name="color" label="实际颜色" required={false} />
+                      <Field name="size" label="实际尺码" required={false} />
+                    </fieldset>
                     <label>
                       共用标签/实物核对照（选填，不强制逐件拍主图）
                       <FileInput name="label_photo" accept="image/jpeg,image/png,image/webp" />

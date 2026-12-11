@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { pool, type DB } from "../db";
+import { hasDeclaredVariant, matchesDeclaredVariant } from "./commerce-variants";
 import {
   audit,
   code,
@@ -1746,9 +1747,10 @@ export async function batchIdentifyPackageItems(
     409,
   );
 
-  const effectiveServiceGroupId =
-    input.service_group_id ??
-    (typeof line.options?.service_group_id === "string" ? line.options.service_group_id : null);
+  const lineGroupId = typeof line.options?.service_group_id === "string" ? line.options.service_group_id : null;
+  guard(!input.service_group_id || !lineGroupId || input.service_group_id === lineGroupId,
+    "SERVICE_GROUP_NOT_IN_ORDER", "The selected service group does not match the order line.", 409);
+  const effectiveServiceGroupId = lineGroupId ?? input.service_group_id ?? null;
   let groupRow: {
     id: string;
     org_id: string;
@@ -1816,7 +1818,11 @@ export async function batchIdentifyPackageItems(
       422,
     );
     const availMap = new Map(availableExpected.map((e) => [e.id, e]));
-    chosenExpected = input.expected_item_ids.map((eid) => {
+    const expectedByItem = new Map(input.item_ids.map((itemId, index) => [itemId, input.expected_item_ids![index]!]));
+    guard(new Set(input.expected_item_ids).size === input.expected_item_ids.length,
+      "VALIDATION_FAILED", "Each physical item needs a distinct expected position.", 422);
+    chosenExpected = sortedItemIds.map((itemId) => {
+      const eid = expectedByItem.get(itemId)!;
       const hit = availMap.get(eid);
       guard(hit, "OVERAGE_EXCEEDS_DECLARED_QTY", "One or more expected positions are already bound or out of scope.", 409);
       return hit;
@@ -1828,8 +1834,25 @@ export async function batchIdentifyPackageItems(
       `Received batch (${sortedItemIds.length}) exceeds remaining unlinked declared positions (${availableExpected.length}). Route extra items via uncommissioned_extra.`,
       409,
     );
-    chosenExpected = availableExpected.slice(0, sortedItemIds.length);
+    if (availableExpected.some(exp => hasDeclaredVariant(exp.declared_fields))) {
+      const remaining = new Map(availableExpected.map(exp => [exp.id, exp]));
+      chosenExpected = itemRows.map(it => {
+        const observed = { ...it.actual_attributes, ...input.observed_attributes };
+        const matches = [...remaining.values()].filter(exp => matchesDeclaredVariant(exp.declared_fields, observed));
+        const variantIds = new Set(matches.map(exp => exp.declared_fields?.declared_variant_id));
+        guard(variantIds.size === 1, "EXPECTED_VARIANT_MISMATCH",
+          "Enter the observed SKU, color or size to identify a single declared variant.", 409);
+        const match = matches[0]!;
+        remaining.delete(match.id);
+        return match;
+      });
+    } else {
+      chosenExpected = availableExpected.slice(0, sortedItemIds.length);
+    }
   }
+  guard(chosenExpected.every((exp, index) => matchesDeclaredVariant(exp.declared_fields, {
+    ...itemRows[index]?.actual_attributes, ...input.observed_attributes,
+  })), "EXPECTED_VARIANT_MISMATCH", "The observed item does not match the declared variant.", 409);
 
   // Tracking consistency check across chosen positions
   const pkgTrackRow = (

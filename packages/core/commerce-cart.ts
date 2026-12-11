@@ -23,6 +23,8 @@ import {
   type StructureQuoteStatus,
 } from "./pricing-engine";
 
+import { validateCommerceVariants, type CommerceVariant } from "./commerce-variants";
+
 export const CART_SUPPORTED_LOCALES = ["en-US", "zh-CN"] as const;
 export type CartCommerceLocale = (typeof CART_SUPPORTED_LOCALES)[number];
 
@@ -182,6 +184,7 @@ export type ValidatedServiceGroupResult = {
   manual_quote_reasons: string[];
   structure_quote_status: StructureQuoteStatus | null;
   priced_structure?: Array<{ key: string; label_zh: string; label_en: string; answer: boolean }>;
+  variants?: CommerceVariant[];
   locked_benchmark_version: number | null;
   line_items: PricingLineItem[];
   resolved_coverages: NormalizedModuleCoverage[];
@@ -586,6 +589,7 @@ export async function validateServiceGroupEligibility(
   }
 
   // T05: Differing sizes in compare service require explicit confirmation without mandating size matrix
+  const variants = validateCommerceVariants(input.optional_variant_matrix, input.purchased_base_inspection_qty);
   assertCompareSizeMismatchConfirmed(input.service_type, input.optional_variant_matrix, input.structure_answers);
 
   // Gate 5: Effective Published Pricing Book & Authoritative Quote Calculation (Zero L1-L5 leakage!)
@@ -893,6 +897,7 @@ export async function validateServiceGroupEligibility(
     manual_quote_required: manualQuoteRequired,
     manual_quote_reasons: manualQuoteReasons,
     structure_quote_status: structural.status,
+    ...(variants.length ? { variants } : {}),
     ...(structural.status === "eligible" ? {
       priced_structure: structural.questions.map(({ key, label_zh, label_en }) =>
         ({ key, label_zh, label_en, answer: structureAnswers[key] })),
@@ -2151,6 +2156,7 @@ export async function repriceCommerceCart(
     manual_quote_reasons: string[];
     structure_quote_status: StructureQuoteStatus | null;
     priced_structure?: ValidatedServiceGroupResult["priced_structure"];
+    variants?: CommerceVariant[];
     line_items: PricingLineItem[];
   }> = [];
 
@@ -2251,6 +2257,7 @@ export async function repriceCommerceCart(
       manual_quote_reasons: validated.manual_quote_reasons,
       structure_quote_status: validated.structure_quote_status,
       ...(validated.priced_structure ? { priced_structure: validated.priced_structure } : {}),
+      ...(validated.variants ? { variants: validated.variants } : {}),
       line_items: validated.structure_quote_status && validated.structure_quote_status !== "eligible" ? [] : validated.line_items,
     });
   }

@@ -1,6 +1,7 @@
 import type { DB } from "../db";
 import { audit, code, event, guard, hash, isDemo, lock, one, organization, packageCode, resolveReceivingProfile, revision, role, uuid, type Actor } from "./common";
 import { requireCustomerActive } from "./auth";
+import { matchesDeclaredVariant } from "./commerce-variants";
 import { demoWarehouseAddressZh, usableWarehouseAddressSql } from "./demo-fixtures";
 import { isPdfBytes, processImageBytes, validatePdfBytes } from "./media";
 import { orderAcceptsSampleAssignmentSql, readyOrder, summarizeExpectedLines } from "./orders";
@@ -456,6 +457,8 @@ export async function assign(db:DB,actor:Actor,itemId:string,input:{
     :undefined;
   const actualTrack=pkgTrackRow?.tracking_norm?waybill(pkgTrackRow.tracking_norm):"";
   const df=(exp.declared_fields??{}) as Record<string,unknown>;
+  guard(matchesDeclaredVariant(df,item.actual_attributes),"EXPECTED_VARIANT_MISMATCH",
+    "The observed item does not match the declared variant at this position.",409);
   const rawDeclaredTrack=String(df.declared_tracking_no??df.tracking_no??df.waybill??df.source_tracking_no??"").trim();
   const declaredTrack=rawDeclaredTrack?waybill(rawDeclaredTrack):"";
   const orderAdvisedTracks=(await db.query<{tracking_norm:string}>(
@@ -589,6 +592,8 @@ export async function identifyItem(
       :undefined;
     const actualTrack=pkgTrackRow?.tracking_norm?waybill(pkgTrackRow.tracking_norm):"";
     const expDf=(expRow.declared_fields??{}) as Record<string,unknown>;
+    guard(!input.matches_advice || matchesDeclaredVariant(expDf,{...item.actual_attributes,...input.actual_label_info}),
+      "EXPECTED_VARIANT_MISMATCH","The observed item does not match the declared variant.",409);
     const rawDeclared=String(expDf.declared_tracking_no??expDf.tracking_no??expDf.waybill??expDf.source_tracking_no??"").trim();
     const declaredTrack=rawDeclared?waybill(rawDeclared):"";
     const orderAdvised=(await db.query<{tracking_norm:string}>(
@@ -617,6 +622,8 @@ export async function identifyItem(
     "select id,position,declared_fields from expected_items where id=$1 for update",
     [link.expected_item_id]
   );
+  guard(!input.matches_advice || matchesDeclaredVariant(expected.declared_fields,{...item.actual_attributes,...input.actual_label_info}),
+    "EXPECTED_VARIANT_MISMATCH","The observed item does not match the declared variant.",409);
   const order=await one(db,"select * from orders where id=$1 for update",[line.order_id]);
   const startedTasks=await db.query(
     "select 1 from inspection_tasks it join order_lines ol on ol.id=it.order_line_id where ol.order_id=$1 and it.state in ('IN_PROGRESS','SUBMITTED','QA_APPROVED') limit 1",

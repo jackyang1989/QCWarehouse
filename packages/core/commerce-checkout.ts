@@ -12,6 +12,7 @@ import {
   updateCommerceCart,
   type CartCommerceLocale,
 } from "./commerce-cart";
+import { validateCommerceVariants } from "./commerce-variants";
 import { assertBenchmarkCallableForMatching } from "./golden-sample-contract";
 import { assertSiteAcceptingOrders } from "./global-config-inventory";
 import { stripeSettingsFromDb } from "./integrations";
@@ -584,13 +585,32 @@ function buildOrderLinePayload(
   totalAmountCents: number,
 ) {
   const qty = Number(grp.purchased_base_inspection_qty);
-  const items = Array.from({ length: qty }, (_, idx) => ({
+  const variants = validateCommerceVariants(grp.optional_variant_matrix, qty);
+  const expectedLines = variants.map(variant => ({
+    id: variant.variant_id,
+    declared_variant_id: variant.variant_id,
+    product_name: String(grp.group_label),
+    quantity: variant.inspection_qty,
+    sku_code: variant.sku_code || undefined,
+    color_declared: variant.color || undefined,
+    size_label: variant.size || undefined,
+    supplier_alias: variant.supplier_alias || grp.optional_supplier_alias || undefined,
+    purchase_order_ref: variant.purchase_order_ref || grp.optional_po_ref || undefined,
+  }));
+  const declaredPositions = expectedLines.length
+    ? expectedLines.flatMap(({ id, quantity, ...fields }) =>
+      Array.from({ length: quantity }, () => ({ ...fields, expected_line_id: id })))
+    : Array.from({ length: qty }, () => ({
+      sku_code: grp.optional_sku_ref || undefined,
+      supplier_alias: grp.optional_supplier_alias || undefined,
+      purchase_order_ref: grp.optional_po_ref || undefined,
+    }));
+  const items = declaredPositions.map((fields, idx) => ({
+    ...fields,
     position: idx + 1,
     sample_code: `G${groupIndex + 1}-P${String(idx + 1).padStart(2, "0")}`,
     service_group_id: String(grp.id),
     name: String(grp.group_label),
-    ...(grp.optional_sku_ref ? { sku_code: String(grp.optional_sku_ref) } : {}),
-    ...(grp.optional_supplier_alias ? { supplier_alias: String(grp.optional_supplier_alias) } : {}),
   }));
   const options = {
     service_group_id: String(grp.id),
@@ -607,6 +627,7 @@ function buildOrderLinePayload(
     is_full_batch_inbound: Boolean(grp.is_full_batch_inbound),
     sampling_strategy: String(grp.sampling_strategy ?? "full"),
     sampling_plan: grp.sampling_plan ?? {},
+    ...(expectedLines.length ? { expected_lines: expectedLines } : {}),
     module_coverages: (grp.module_coverages as any[]).map((mc) => ({
       module_code: mc.module_code,
       coverage_qty: Number(mc.coverage_qty),
