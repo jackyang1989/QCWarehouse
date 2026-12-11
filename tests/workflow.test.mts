@@ -5556,8 +5556,10 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
 
   // T34: Stripe dashboard direct refund (no pre-existing local refund row) creates provider_dashboard refund + reconciliation ticket
   const extRefundId="re_dashboard_"+randomUUID().slice(0,8);
+  const refundedAtSec=Math.floor(Date.now()/1000);
   const refWebhookRes=await sendStripeWebhook({
     id:"evt_ref_"+randomUUID(),
+    created:refundedAtSec,
     object:"event",
     livemode:false,
     type:"refund.created",
@@ -5571,10 +5573,11 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
     }},
   });
   assert.equal(refWebhookRes.status,200);
-  const dashRefRow=await pool.query<{source:string;state:string}>("select source,state from refunds where provider_ref=$1",[extRefundId]);
+  const dashRefRow=await pool.query<{source:string;state:string;succeeded_at:Date}>("select source,state,succeeded_at from refunds where provider_ref=$1",[extRefundId]);
   assert.equal(dashRefRow.rowCount,1);
   assert.equal(dashRefRow.rows[0].source,"provider_dashboard");
   assert.equal(dashRefRow.rows[0].state,"succeeded");
+  assert.equal(dashRefRow.rows[0].succeeded_at.valueOf(),refundedAtSec*1000);
   async function refundUpdate(ref:string,status:string,type="refund.updated",eventId="evt_ref_"+randomUUID()) {
     const response=await sendStripeWebhook({id:eventId,object:"event",livemode:false,type,
       data:{object:{id:ref,payment_intent:oBeforePayRow.provider_payment_intent_id,amount:100,currency:"usd",status}}});

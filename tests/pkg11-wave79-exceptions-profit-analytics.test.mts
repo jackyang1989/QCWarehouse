@@ -623,6 +623,117 @@ test("T79-3: multi-currency profit analytics, test-order exclusion (T56), honest
   assert.equal(ordB.payment_fee_usd_cents, 60);  // 60 prorated (2/3 of 90)
 });
 
+test("T79-6: cash follows confirmation dates and receivables use the closing balance across periods", async () => {
+  const owner = await createCustomer("period79");
+  const { orgId } = owner;
+  const [orderId, quoteId, chargeId, paymentId, entityId, merchantId, obligationId, statementId, intentId, refundId] =
+    Array.from({ length: 10 }, () => randomUUID());
+  await pool.query(
+    `INSERT INTO orders (id, org_id, created_by, public_no, state, price_cents, is_test, created_at)
+     VALUES ($1,$2,$3,'QW79PERIOD','report_ready',5000,false,'2026-01-05T12:00:00Z')`, [orderId, orgId, owner.id],
+  );
+  await pool.query(
+    `INSERT INTO inspection_quotes (id, order_id, revision, line_snapshot, terms_snapshot, amount_cents, currency, expires_at)
+     VALUES ($1,$2,1,'[]','{}',5000,'USD','2026-04-01T00:00:00Z')`, [quoteId, orderId],
+  );
+  await pool.query(
+    `INSERT INTO charge_items (id, org_id, purpose, inspection_quote_id, amount_cents, currency, snapshot)
+     VALUES ($1,$2,'inspection',$3,5000,'USD','{}')`, [chargeId, orgId, quoteId],
+  );
+  await pool.query(
+    `INSERT INTO payments (id, charge_item_id, provider, amount_cents, state, idempotency_key, created_at, funds_received_at)
+     VALUES ($1,$2,'stripe',5000,'partially_refunded','w79-period-pay','2026-01-20T00:00:00Z','2026-02-28T23:59:59.999999Z'),
+            ($3,$2,'stripe',200,'succeeded','w79-period-undated','2026-02-05T00:00:00Z',NULL)`,
+    [paymentId, chargeId, randomUUID()],
+  );
+  await pool.query(
+    `INSERT INTO refunds (id,payment_id,source,amount_cents,reason,state,created_at,succeeded_at,requested_by)
+     VALUES ($1,$2,'platform',1000,'success recorded in March','succeeded','2026-02-28T12:00:00Z','2026-03-01T00:00:00Z',$4),
+            ($3,$2,'platform',300,'not confirmed','approved','2026-02-28T12:00:00Z',NULL,$4)`,
+    [randomUUID(), paymentId, randomUUID(), superAdmin.id],
+  );
+
+  await pool.query(
+    `INSERT INTO legal_entities (id,entity_code,entity_type,public_trade_name,legal_name,jurisdiction,contact_email,service_address,status)
+     VALUES ($1,'W79-PERIOD','company','Period Fixture','Period Fixture Ltd','HK','period@qcw.test','Fixture address','active')`, [entityId],
+  );
+  await pool.query(
+    `INSERT INTO merchant_instances (id,instance_code,provider,environment,legal_entity_id,external_account_id,settlement_account_masked,status)
+     VALUES ($1,'W79-PERIOD','stripe','sandbox',$2,'acct_w79_period','****79','accepting_new')`, [merchantId, entityId],
+  );
+  await pool.query(
+    `INSERT INTO receivable_obligations (id,obligation_no,org_id,purpose,state,currency,amount_cents,paid_cents,refunded_cents,
+          waived_cents,voided_at,free_authorization,order_id,source_ref_type,source_ref_id,description_en,description_zh,created_at)
+     VALUES ($1,'W79-RMB',$2,'packing_handling','partially_refunded','CNY',4000,4000,500,0,NULL,NULL,$3,'w79_period','rmb','Packing charge','包材费','2026-01-04'),
+            ($4,'W79-OPEN',$2,'inspection','open','USD',1000,0,0,0,NULL,NULL,$3,'w79_period','open','Old balance','历史应收','2026-01-03'),
+            ($5,'W79-VOID',$2,'inspection','cancelled','USD',700,0,0,0,'2026-02-10T00:00:00Z',NULL,$3,'w79_period','void','Cancelled charge','作废应收','2026-01-04'),
+            ($6,'W79-WAIVE',$2,'inspection','paid','USD',600,0,0,600,NULL,'{"authorized_at":"2026-03-04T00:00:00Z"}',$3,'w79_period','waive','Waived charge','授权减免','2026-01-05'),
+            ($7,'W79-UNDATED',$2,'inspection','paid','USD',900,900,0,0,NULL,NULL,$3,'w79_period','no-date','Historical payment','缺时点应收','2026-01-07'),
+            ($8,'W79-LATER',$2,'inspection','open','USD',400,0,0,0,NULL,NULL,$3,'w79_period','next','Next period charge','次期应收','2026-03-15')`,
+    [obligationId, orgId, orderId, randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()],
+  );
+  await pool.query(
+    `INSERT INTO billing_statements (id,statement_no,org_id,currency,legal_entity_id,merchant_instance_id,total_cents,expires_at,created_at)
+     VALUES ($1,'ST-W79-PERIOD',$2,'CNY',$3,$4,4000,'2026-03-01T00:00:00Z','2026-01-10')`,
+    [statementId, orgId, entityId, merchantId],
+  );
+  await pool.query(
+    `INSERT INTO billing_statement_items (statement_id,obligation_id,org_id,amount_cents) VALUES ($1,$2,$3,4000)`,
+    [statementId, obligationId, orgId],
+  );
+  await pool.query(
+    `INSERT INTO billing_payment_intents (id,statement_id,org_id,provider,merchant_instance_id,legal_entity_id,currency,amount_cents,
+                                          state,confirmed_by_server,idempotency_key,created_at,confirmed_at)
+     VALUES ($1,$2,$3,'stripe',$4,$5,'CNY',4000,'partially_refunded',true,'w79-billing-receipt','2026-01-12','2026-02-01T00:00:00Z')`,
+    [intentId, statementId, orgId, merchantId, entityId],
+  );
+  await pool.query(
+    `INSERT INTO billing_payment_allocations (payment_intent_id,statement_id,obligation_id,org_id,merchant_instance_id,
+                                             legal_entity_id,currency,allocated_cents,created_at)
+     VALUES ($1,$2,$3,$4,$5,$6,'CNY',4000,'2026-03-02')`, [intentId, statementId, obligationId, orgId, merchantId, entityId],
+  );
+  await pool.query(
+    `INSERT INTO billing_refunds (id,payment_intent_id,statement_id,org_id,merchant_instance_id,legal_entity_id,provider,
+                                 currency,amount_cents,state,reason,created_at,succeeded_at)
+     VALUES ($1,$2,$3,$4,$5,$6,'stripe','CNY',500,'succeeded','cross-period','2026-02-22','2026-03-03T00:00:00Z')`,
+    [refundId, intentId, statementId, orgId, merchantId, entityId],
+  );
+  await pool.query(
+    `INSERT INTO billing_refund_allocations (refund_id,obligation_id,org_id,allocated_cents)
+     VALUES ($1,$2,$3,500)`, [refundId, obligationId, orgId],
+  );
+
+  const month = (range: string) => financeStaff.client.fetch(`/staff/admin/profit-analytics?org_id=${orgId}&${range}`);
+  const jan = (await month("from=2026-01-01&to=2026-01-31")).body;
+  assert.deepEqual(jan.revenue.gross_by_currency, {});
+  assert.deepEqual(jan.revenue.refunds_by_currency, {});
+  assert.deepEqual(jan.receivables.outstanding_by_currency, { USD: 2300, CNY: 4000 });
+  assert.equal(jan.receivables.unknown_obligation_count, 1);
+  const febRange = "from=2026-02-01&to=2026-02-28";
+  const feb = (await month(febRange)).body;
+  assert.deepEqual(feb.revenue.gross_by_currency, { USD: 5000, CNY: 4000 });
+  assert.deepEqual(feb.revenue.refunds_by_currency, {});
+  assert.equal(feb.revenue.by_purpose.packing_handling.CNY, 4000);
+  assert.equal(feb.revenue.undated_event_count, 2);
+  assert.equal(feb.profitability.contribution_margin_usd_cents, null);
+  assert.deepEqual(feb.receivables.outstanding_by_currency, { USD: 1600, CNY: 0 });
+  assert.equal(feb.receivables.as_of_exclusive, "2026-03-01T00:00:00.000Z");
+  const marRange = "from=2026-03-01&to=2026-03-31";
+  const mar = (await month(marRange)).body;
+  assert.deepEqual(mar.revenue.gross_by_currency, {});
+  assert.deepEqual(mar.revenue.refunds_by_currency, { USD: 1000, CNY: 500 });
+  assert.deepEqual(mar.revenue.waived_by_currency, { USD: 600 });
+  assert.deepEqual(mar.receivables.outstanding_by_currency, { USD: 1400, CNY: 0 });
+  const { body: febOrders } = await financeStaff.client.fetch(`/staff/admin/finance/orders?org_id=${orgId}&${febRange}`);
+  assert.deepEqual(febOrders.orders.map((o: { public_no: string; gross_usd_cents: number; gross_cny_cents: number }) =>
+    [o.public_no, o.gross_usd_cents, o.gross_cny_cents]), [["QW79PERIOD", 5000, 4000]]);
+  const { body: marOrders } = await financeStaff.client.fetch(`/staff/admin/finance/orders?org_id=${orgId}&${marRange}`);
+  assert.equal(marOrders.orders[0].refunded_usd_cents, 1000);
+  assert.equal(marOrders.orders[0].refunded_cny_cents, 500);
+  const csv = await financeStaff.client.fetch(`/staff/admin/finance/orders.csv?org_id=${orgId}&${marRange}`);
+  assert(csv.body.includes("QW79PERIOD"));
+});
+
 test("T79-4: RUX10 pre-publication tariff preflight catches duplicate addons, negative margin, partial uninspected billing, and 55000 immutability", async () => {
   // 1. Duplicate addon module code -> BLOCK_DUPLICATE_CHARGE
   const dupRes = await financeStaff.client.fetch(

@@ -1,3 +1,4 @@
+import { FINANCE_PERIOD_CTES, financePeriodBounds, getPeriodFinanceFacts, inFinancePeriod } from "./finance-period";
 import { z } from "zod";
 import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
@@ -76,7 +77,6 @@ const WAREHOUSE_ADMIN_DOMAINS = new Set<ExceptionSourceDomain>([
 
 const CLOSED_DISPUTE_STATES = ["won", "lost", "closed", "warning_closed", "prevented", "resolved_by_staff"] as const;
 const ACTIVE_RECON_STATES = ["open", "acknowledged", "compensating", "pending_reverification"] as const;
-const PAID_PAYMENT_STATES = ["succeeded", "partially_refunded", "refunded"] as const;
 
 const listExceptionsQuerySchema = z.object({
   domain: z.enum(EXCEPTION_SOURCE_DOMAINS).optional(),
@@ -1319,28 +1319,6 @@ async function assertFinanceProfitAccess(db: DB, actor: Actor) {
   return eff;
 }
 
-/** Shared SQL fragment checking whether a legacy charge_item links to ANY test order. */
-const LEGACY_CHARGE_HAS_TEST_ORDER_SQL = `(
-  EXISTS (SELECT 1 FROM inspection_quotes iq JOIN orders o ON o.id = iq.order_id WHERE iq.id = ci.inspection_quote_id AND o.is_test = true)
-  OR EXISTS (SELECT 1 FROM charge_allocations ca JOIN orders o ON o.id = ca.order_id WHERE ca.charge_id = ci.id AND o.is_test = true)
-  OR EXISTS (
-    SELECT 1 FROM dispatch_quote_versions dqv
-    JOIN dispatch_batch_items dbi ON dbi.batch_id = dqv.batch_id
-    JOIN order_line_item_links l ON l.item_id = dbi.item_id
-    JOIN order_lines ol ON ol.id = l.order_line_id
-    JOIN orders o ON o.id = ol.order_id
-    WHERE dqv.id = ci.dispatch_quote_id AND o.is_test = true
-  )
-  OR EXISTS (
-    SELECT 1 FROM storage_quotes sqv
-    JOIN disposition_requests dr ON dr.id = sqv.disposition_id
-    JOIN order_line_item_links l ON l.item_id = dr.item_id
-    JOIN order_lines ol ON ol.id = l.order_line_id
-    JOIN orders o ON o.id = ol.order_id
-    WHERE sqv.id = ci.storage_quote_id AND o.is_test = true
-  )
-)`;
-
 /** Helper converting a currency-keyed cents map into USD cents using explicit fx_cny_per_usd; flags unsupported/missing FX! */
 function convertCurrencyMapToUsd(
   map: Record<string, number>,
@@ -1388,8 +1366,7 @@ function convertSingleAmountToUsd(
 export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unknown = {}) {
   await assertFinanceProfitAccess(db, actor);
   const q = analyticsQuerySchema.parse(rawQuery ?? {});
-  const fromTs = q.from ? `${q.from}T00:00:00.000Z` : null;
-  const toTs = q.to ? `${q.to}T23:59:59.999Z` : null;
+  const [fromTs, toTs] = financePeriodBounds(q.from, q.to);
 
   const testCount = (
     await db.query<{ cnt: number }>(
@@ -1397,143 +1374,29 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
        WHERE is_test = true
          AND ($1::uuid IS NULL OR org_id = $1)
          AND ($2::timestamptz IS NULL OR created_at >= $2)
-         AND ($3::timestamptz IS NULL OR created_at <= $3)`,
+         AND ($3::timestamptz IS NULL OR created_at < $3)`,
       [q.org_id ?? null, fromTs, toTs],
     )
   ).rows[0]?.cnt ?? 0;
 
-  // 1. Legacy payments (includes succeeded, partially_refunded, refunded; lateral settlement prevents row multiplication;
-  //    Stripe fees known ONLY via payment_settlements with FX conversion if needed — never fake $0 from DEFAULT 0!)
-  const legacyPay = (
-    await db.query<{
-      currency: string;
-      gross_cents: string;
-      actual_fee_cents: string;
-      unknown_fee_count: number;
-      payment_count: number;
-    }>(
-      `WITH settled AS (
-         SELECT
-           p.id,
-           upper(p.currency) AS currency,
-           coalesce(p.received_amount_cents, p.amount_cents) AS gross_cents,
-           CASE
-             WHEN ps.fee_minor IS NOT NULL AND upper(ps.currency) = upper(p.currency) THEN ps.fee_minor::bigint
-             WHEN ps.fee_minor IS NOT NULL AND ps.exchange_rate IS NOT NULL AND ps.exchange_rate > 0 THEN round(ps.fee_minor / ps.exchange_rate)::bigint
-             WHEN p.provider = 'paypal_manual' AND p.verified_at IS NOT NULL AND p.fee_amount_cents IS NOT NULL THEN p.fee_amount_cents::bigint
-             WHEN p.provider = 'demo' THEN 0::bigint
-             ELSE NULL
-           END AS resolved_fee_cents
-         FROM payments p
-         JOIN charge_items ci ON ci.id = p.charge_item_id
-         LEFT JOIN LATERAL (
-           SELECT ps0.fee_minor, ps0.currency, ps0.exchange_rate
-           FROM payment_settlements ps0
-           WHERE ps0.payment_id = p.id
-           ORDER BY ps0.settled_at DESC NULLS LAST
-           LIMIT 1
-         ) ps ON true
-         WHERE p.state = ANY($1::text[])
-           AND ($2::boolean OR NOT ${LEGACY_CHARGE_HAS_TEST_ORDER_SQL})
-           AND ($3::uuid IS NULL OR ci.org_id = $3)
-           AND ($4::timestamptz IS NULL OR p.created_at >= $4)
-           AND ($5::timestamptz IS NULL OR p.created_at <= $5)
-       )
-       SELECT
-         currency,
-         coalesce(sum(gross_cents), 0)::text AS gross_cents,
-         coalesce(sum(resolved_fee_cents), 0)::text AS actual_fee_cents,
-         count(*) FILTER (WHERE resolved_fee_cents IS NULL)::int AS unknown_fee_count,
-         count(*)::int AS payment_count
-       FROM settled
-       GROUP BY currency`,
-      [PAID_PAYMENT_STATES, q.include_test, q.org_id ?? null, fromTs, toTs],
-    )
-  ).rows;
-
-  const legacyRef = (
-    await db.query<{ currency: string; refunded_cents: string }>(
-      `SELECT upper(p.currency) AS currency, coalesce(sum(r.amount_cents), 0)::text AS refunded_cents
-       FROM refunds r
-       JOIN payments p ON p.id = r.payment_id
-       JOIN charge_items ci ON ci.id = p.charge_item_id
-       WHERE r.state = 'succeeded'
-         AND ($1::boolean OR NOT ${LEGACY_CHARGE_HAS_TEST_ORDER_SQL})
-         AND ($2::uuid IS NULL OR ci.org_id = $2)
-         AND ($3::timestamptz IS NULL OR r.created_at >= $3)
-         AND ($4::timestamptz IS NULL OR r.created_at <= $4)
-       GROUP BY upper(p.currency)`,
-      [q.include_test, q.org_id ?? null, fromTs, toTs],
-    )
-  ).rows;
-
-  // 2. Unified receivable_obligations (independent subquery, grouped by currency & purpose)
-  const unifiedRev = (
-    await db.query<{
-      currency: string;
-      purpose: string;
-      paid_cents: string;
-      refunded_cents: string;
-      waived_cents: string;
-    }>(
-      `SELECT upper(ro.currency) AS currency, ro.purpose,
-              coalesce(sum(ro.paid_cents), 0)::text AS paid_cents,
-              coalesce(sum(ro.refunded_cents), 0)::text AS refunded_cents,
-              coalesce(sum(ro.waived_cents), 0)::text AS waived_cents
-       FROM receivable_obligations ro
-       LEFT JOIN orders o ON o.id = ro.order_id
-       WHERE ro.voided_at IS NULL
-         AND ro.state NOT IN ('cancelled', 'superseded')
-         AND ($1::boolean OR coalesce(o.is_test, false) = false)
-         AND ($2::uuid IS NULL OR ro.org_id = $2)
-         AND ($3::timestamptz IS NULL OR ro.created_at >= $3)
-         AND ($4::timestamptz IS NULL OR ro.created_at <= $4)
-       GROUP BY upper(ro.currency), ro.purpose`,
-      [q.include_test, q.org_id ?? null, fromTs, toTs],
-    )
-  ).rows;
-
-  // Secondary billing intents (includes partially_refunded/refunded, excludes test-order statements!)
-  const secondaryFeeRow = (
-    await db.query<{ unknown_fee_intents: number }>(
-      `SELECT count(*)::int AS unknown_fee_intents
-       FROM billing_payment_intents bpi
-       WHERE bpi.state = ANY($1::text[])
-         AND ($2::boolean OR NOT EXISTS (
-           SELECT 1 FROM billing_statement_items bsi
-           JOIN receivable_obligations ro ON ro.id = bsi.obligation_id
-           JOIN orders o ON o.id = ro.order_id
-           WHERE bsi.statement_id = bpi.statement_id AND o.is_test = true
-         ))
-         AND ($3::uuid IS NULL OR bpi.org_id = $3)
-         AND ($4::timestamptz IS NULL OR bpi.created_at >= $4)
-         AND ($5::timestamptz IS NULL OR bpi.created_at <= $5)`,
-      [PAID_PAYMENT_STATES, q.include_test, q.org_id ?? null, fromTs, toTs],
-    )
-  ).rows[0]!;
-
+  const facts = await getPeriodFinanceFacts(db, [q.include_test, q.org_id ?? null, fromTs, toTs]);
   const grossByCurrency: Record<string, number> = {};
   const refundedByCurrency: Record<string, number> = {};
   const waivedByCurrency: Record<string, number> = {};
   const paymentFeesByCurrency: Record<string, number> = {};
   const revenueByPurpose: Record<string, Record<string, number>> = {};
-  let unknownFeeCount = secondaryFeeRow.unknown_fee_intents;
-
-  for (const r of legacyPay) {
-    grossByCurrency[r.currency] = (grossByCurrency[r.currency] ?? 0) + Number(r.gross_cents);
-    paymentFeesByCurrency[r.currency] = (paymentFeesByCurrency[r.currency] ?? 0) + Number(r.actual_fee_cents);
-    unknownFeeCount += r.unknown_fee_count;
+  let unknownFeeCount = 0;
+  for (const row of facts.cash) {
+    const { kind, currency, cents, fees, unknown_fees } = row;
+    if (kind === "receipt" || kind === "legacy_receipt") grossByCurrency[currency] = (grossByCurrency[currency] ?? 0) + cents;
+    if (kind === "refund") refundedByCurrency[currency] = cents;
+    if (kind === "waiver") waivedByCurrency[currency] = cents;
+    if (kind === "receipt") {
+      paymentFeesByCurrency[currency] = fees;
+      unknownFeeCount += unknown_fees;
+    }
   }
-  for (const r of legacyRef) {
-    refundedByCurrency[r.currency] = (refundedByCurrency[r.currency] ?? 0) + Number(r.refunded_cents);
-  }
-  for (const r of unifiedRev) {
-    grossByCurrency[r.currency] = (grossByCurrency[r.currency] ?? 0) + Number(r.paid_cents);
-    refundedByCurrency[r.currency] = (refundedByCurrency[r.currency] ?? 0) + Number(r.refunded_cents);
-    waivedByCurrency[r.currency] = (waivedByCurrency[r.currency] ?? 0) + Number(r.waived_cents);
-    revenueByPurpose[r.purpose] = revenueByPurpose[r.purpose] ?? {};
-    revenueByPurpose[r.purpose][r.currency] = (revenueByPurpose[r.purpose][r.currency] ?? 0) + Number(r.paid_cents);
-  }
+  for (const row of facts.purposes) (revenueByPurpose[row.purpose] ??= {})[row.currency] = row.cents;
 
   const netByCurrency: Record<string, number> = {};
   for (const cur of new Set([...Object.keys(grossByCurrency), ...Object.keys(refundedByCurrency)])) {
@@ -1559,7 +1422,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
          ))
          AND ($2::uuid IS NULL OR d.org_id = $2)
          AND ($3::timestamptz IS NULL OR d.created_at >= $3)
-         AND ($4::timestamptz IS NULL OR d.created_at <= $4)`,
+         AND ($4::timestamptz IS NULL OR d.created_at < $4)`,
       [q.include_test, q.org_id ?? null, fromTs, toTs],
     )
   ).rows[0]!;
@@ -1592,7 +1455,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
            ))
            AND ($2::uuid IS NULL OR c.org_id = $2)
            AND ($3::timestamptz IS NULL OR c.created_at >= $3)
-           AND ($4::timestamptz IS NULL OR c.created_at <= $4)
+           AND ($4::timestamptz IS NULL OR c.created_at < $4)
        ),
        ledger_pack AS (
          SELECT coalesce(sum(fce.cost_cents), 0)::bigint AS ledger_cny_cents
@@ -1612,7 +1475,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
            ))
            AND ($2::uuid IS NULL OR fce.org_id = $2)
            AND ($3::timestamptz IS NULL OR fce.created_at >= $3)
-           AND ($4::timestamptz IS NULL OR fce.created_at <= $4)
+           AND ($4::timestamptz IS NULL OR fce.created_at < $4)
        )
        SELECT
          (coalesce((SELECT sum(resolved_cost_cny_cents) FROM cartons), 0) + (SELECT ledger_cny_cents FROM ledger_pack))::text AS actual_cny_cents,
@@ -1635,7 +1498,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
          AND ($1::boolean OR coalesce(o.is_test, false) = false)
          AND ($2::uuid IS NULL OR o.org_id = $2)
          AND ($3::timestamptz IS NULL OR l.started_at >= $3)
-         AND ($4::timestamptz IS NULL OR l.started_at <= $4)`,
+         AND ($4::timestamptz IS NULL OR l.started_at < $4)`,
       [q.include_test, q.org_id ?? null, fromTs, toTs],
     )
   ).rows[0]!;
@@ -1656,7 +1519,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
            OR EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = ai.actor_user_id AND m.org_id = $2)
          ))
          AND ($3::timestamptz IS NULL OR ai.created_at >= $3)
-         AND ($4::timestamptz IS NULL OR ai.created_at <= $4)
+         AND ($4::timestamptz IS NULL OR ai.created_at < $4)
        GROUP BY upper(coalesce(ai.currency, 'USD'))`,
       [q.include_test, q.org_id ?? null, fromTs, toTs],
     )
@@ -1683,7 +1546,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
            SELECT 1 FROM memberships m WHERE m.user_id = ncd.recipient_user_id AND m.org_id = $2
          ))
          AND ($3::timestamptz IS NULL OR nccl.recorded_at >= $3)
-         AND ($4::timestamptz IS NULL OR nccl.recorded_at <= $4)
+         AND ($4::timestamptz IS NULL OR nccl.recorded_at < $4)
        GROUP BY upper(nccl.currency)`,
       [q.include_test, q.org_id ?? null, fromTs, toTs],
     )
@@ -1737,7 +1600,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
          AND state <> 'cancelled'
          AND ($2::uuid IS NULL OR org_id = $2)
          AND ($3::timestamptz IS NULL OR created_at >= $3)
-         AND ($4::timestamptz IS NULL OR created_at <= $4)`,
+         AND ($4::timestamptz IS NULL OR created_at < $4)`,
       [q.include_test, q.org_id ?? null, fromTs, toTs],
     )
   ).rows[0]?.cnt ?? 0;
@@ -1783,6 +1646,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
     fixedConv.missingFx ||
     storageConv.missingFx;
 
+  const hasUnassignedCash = Boolean((fromTs || toTs) && facts.undated_cash > 0);
   const hasUnknownCosts =
     unknownFeeCount > 0 ||
     shipRow.unknown_count > 0 ||
@@ -1795,7 +1659,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
 
   let consolidatedContributionUsdCents: number | null = null;
   let consolidatedOperatingProfitUsdCents: number | null = null;
-  if (!hasUnknownCosts) {
+  if (!hasUnknownCosts && !hasUnassignedCash) {
     const directVarUsd =
       feeConv.usdCents +
       (shipConv.usdCents ?? 0) +
@@ -1811,7 +1675,12 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
   }
 
   return {
-    period: { from: q.from ?? null, to: q.to ?? null, include_test: q.include_test },
+    period: { from: q.from ?? null, to: q.to ?? null, include_test: q.include_test, timezone: "UTC" },
+    receivables: {
+      as_of_exclusive: facts.cutoff.toISOString(),
+      outstanding_by_currency: Object.fromEntries(facts.balances.map(row => [row.currency, row.cents])),
+      unknown_obligation_count: facts.balances.reduce((sum, row) => sum + row.unknown_count, 0),
+    },
     test_orders_excluded_count: q.include_test ? 0 : testCount,
     active_orders_count: activeOrderCount,
     fx: {
@@ -1826,6 +1695,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
       waived_by_currency: waivedByCurrency,
       net_by_currency: netByCurrency,
       by_purpose: revenueByPurpose,
+      undated_event_count: facts.undated_cash,
     },
     direct_variable_costs: {
       payment_fees: {
@@ -1878,7 +1748,8 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
       allocated_usd_cents: fixedConv.usdCents,
     },
     profitability: {
-      status: hasUnknownCosts
+      has_unassigned_cash: hasUnassignedCash,
+      status: hasUnassignedCash ? "incomplete_undated_cash" : hasUnknownCosts
         ? "incomplete_unknown_costs"
         : costModel?.data_source === "field_calibrated"
           ? "verified_complete"
@@ -1895,8 +1766,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
 export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unknown = {}) {
   await assertFinanceProfitAccess(db, actor);
   const q = analyticsQuerySchema.parse(rawQuery ?? {});
-  const fromTs = q.from ? `${q.from}T00:00:00.000Z` : null;
-  const toTs = q.to ? `${q.to}T23:59:59.999Z` : null;
+  const [fromTs, toTs] = financePeriodBounds(q.from, q.to);
 
   const costModel = (
     await db.query<{ currency: string; labor_hourly_rate_cents: number; fx_cny_per_usd: string; fx_source: string; code: string }>(
@@ -1914,17 +1784,13 @@ export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unkn
       is_test: boolean;
       org_id: string;
       created_at: Date;
-      legacy_paid_usd: string;
-      legacy_paid_cny: string;
-      legacy_refunded_usd: string;
-      legacy_refunded_cny: string;
-      legacy_fee_usd: string;
-      legacy_unknown_fee: number;
-      unified_paid_usd: string;
-      unified_paid_cny: string;
-      unified_refunded_usd: string;
-      unified_refunded_cny: string;
-      secondary_unknown_fee: number;
+      paid_usd: string;
+      paid_cny: string;
+      refunded_usd: string;
+      refunded_cny: string;
+      fee_usd: string;
+      unknown_fees: number;
+      undated_cash: number;
       labor_seconds: string;
       actual_shipping_cny: string;
       unknown_shipping_count: number;
@@ -1934,150 +1800,56 @@ export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unkn
       ai_cost_cny: string;
       ai_unknown: number;
     }>(
-      `SELECT
+      `WITH ${FINANCE_PERIOD_CTES},
+       order_charges AS (
+         SELECT c.id, q.order_id, 1::numeric AS share_ratio
+         FROM eligible_charges c JOIN inspection_quotes q ON q.id = c.inspection_quote_id
+         UNION ALL
+         SELECT c.id, ca.order_id, least(1::numeric, sum(ca.amount_cents)::numeric / nullif(c.amount_cents, 0))
+         FROM eligible_charges c JOIN charge_allocations ca ON ca.charge_id = c.id
+         WHERE NOT EXISTS (
+           SELECT 1 FROM inspection_quotes q WHERE q.id = c.inspection_quote_id AND q.order_id = ca.order_id
+         )
+         GROUP BY c.id, c.amount_cents, ca.order_id
+       ),
+       order_events AS (
+         SELECT oc.order_id, e.kind, e.event_at, e.currency, round(e.cents * oc.share_ratio) AS cents,
+           round(e.fee_cents * oc.share_ratio) AS fee_cents
+         FROM order_charges oc JOIN legacy_events e ON e.charge_id = oc.id
+         UNION ALL
+         SELECT ob.order_id, l.kind, l.event_at, ob.currency, l.cents, NULL
+         FROM (
+           SELECT * FROM secondary_legs UNION ALL SELECT * FROM historical_legs
+         ) l JOIN obligations ob ON ob.id = l.obligation_id WHERE ob.order_id IS NOT NULL
+       ),
+       order_cash AS (
+         SELECT order_id,
+           sum(cents) FILTER (WHERE kind IN ('receipt', 'legacy_receipt') AND currency = 'USD') AS paid_usd,
+           sum(cents) FILTER (WHERE kind IN ('receipt', 'legacy_receipt') AND currency = 'CNY') AS paid_cny,
+           sum(cents) FILTER (WHERE kind = 'refund' AND currency = 'USD') AS refunded_usd,
+           sum(cents) FILTER (WHERE kind = 'refund' AND currency = 'CNY') AS refunded_cny,
+           sum(fee_cents) FILTER (WHERE kind = 'receipt' AND currency = 'USD') AS fee_usd,
+           count(*) FILTER (WHERE kind = 'receipt' AND fee_cents IS NULL)::int AS unknown_fees
+         FROM order_events WHERE ${inFinancePeriod("event_at")} GROUP BY order_id
+       ),
+       undated_order_cash AS (
+         SELECT order_id, count(*)::int AS count FROM order_events
+         WHERE event_at IS NULL GROUP BY order_id
+       )
+       SELECT
          o.id AS order_id, o.public_no, o.state, o.is_test, o.org_id, o.created_at,
-         coalesce((
-           SELECT sum(round(coalesce(p.received_amount_cents, p.amount_cents) * oc.share_ratio))::bigint
-           FROM (
-             SELECT ci.id,
-                    CASE
-                      WHEN iq.order_id = o.id THEN 1.0::numeric
-                      ELSE least(1.0::numeric, coalesce(ca.alloc_sum, 0)::numeric / nullif(ci.amount_cents, 0))
-                    END AS share_ratio
-             FROM charge_items ci
-             LEFT JOIN inspection_quotes iq ON iq.id = ci.inspection_quote_id AND iq.order_id = o.id
-             LEFT JOIN (
-               SELECT charge_id, sum(amount_cents) AS alloc_sum FROM charge_allocations WHERE order_id = o.id GROUP BY charge_id
-             ) ca ON ca.charge_id = ci.id
-             WHERE iq.order_id = o.id OR ca.charge_id IS NOT NULL
-           ) oc
-           JOIN payments p ON p.charge_item_id = oc.id AND p.state = ANY($6::text[]) AND upper(p.currency) = 'USD'
-         ), 0)::text AS legacy_paid_usd,
-         coalesce((
-           SELECT sum(round(coalesce(p.received_amount_cents, p.amount_cents) * oc.share_ratio))::bigint
-           FROM (
-             SELECT ci.id,
-                    CASE
-                      WHEN iq.order_id = o.id THEN 1.0::numeric
-                      ELSE least(1.0::numeric, coalesce(ca.alloc_sum, 0)::numeric / nullif(ci.amount_cents, 0))
-                    END AS share_ratio
-             FROM charge_items ci
-             LEFT JOIN inspection_quotes iq ON iq.id = ci.inspection_quote_id AND iq.order_id = o.id
-             LEFT JOIN (
-               SELECT charge_id, sum(amount_cents) AS alloc_sum FROM charge_allocations WHERE order_id = o.id GROUP BY charge_id
-             ) ca ON ca.charge_id = ci.id
-             WHERE iq.order_id = o.id OR ca.charge_id IS NOT NULL
-           ) oc
-           JOIN payments p ON p.charge_item_id = oc.id AND p.state = ANY($6::text[]) AND upper(p.currency) = 'CNY'
-         ), 0)::text AS legacy_paid_cny,
-         coalesce((
-           SELECT sum(round(r.amount_cents * oc.share_ratio))::bigint
-           FROM (
-             SELECT ci.id,
-                    CASE
-                      WHEN iq.order_id = o.id THEN 1.0::numeric
-                      ELSE least(1.0::numeric, coalesce(ca.alloc_sum, 0)::numeric / nullif(ci.amount_cents, 0))
-                    END AS share_ratio
-             FROM charge_items ci
-             LEFT JOIN inspection_quotes iq ON iq.id = ci.inspection_quote_id AND iq.order_id = o.id
-             LEFT JOIN (
-               SELECT charge_id, sum(amount_cents) AS alloc_sum FROM charge_allocations WHERE order_id = o.id GROUP BY charge_id
-             ) ca ON ca.charge_id = ci.id
-             WHERE iq.order_id = o.id OR ca.charge_id IS NOT NULL
-           ) oc
-           JOIN payments p ON p.charge_item_id = oc.id AND upper(p.currency) = 'USD'
-           JOIN refunds r ON r.payment_id = p.id AND r.state = 'succeeded'
-         ), 0)::text AS legacy_refunded_usd,
-         coalesce((
-           SELECT sum(round(r.amount_cents * oc.share_ratio))::bigint
-           FROM (
-             SELECT ci.id,
-                    CASE
-                      WHEN iq.order_id = o.id THEN 1.0::numeric
-                      ELSE least(1.0::numeric, coalesce(ca.alloc_sum, 0)::numeric / nullif(ci.amount_cents, 0))
-                    END AS share_ratio
-             FROM charge_items ci
-             LEFT JOIN inspection_quotes iq ON iq.id = ci.inspection_quote_id AND iq.order_id = o.id
-             LEFT JOIN (
-               SELECT charge_id, sum(amount_cents) AS alloc_sum FROM charge_allocations WHERE order_id = o.id GROUP BY charge_id
-             ) ca ON ca.charge_id = ci.id
-             WHERE iq.order_id = o.id OR ca.charge_id IS NOT NULL
-           ) oc
-           JOIN payments p ON p.charge_item_id = oc.id AND upper(p.currency) = 'CNY'
-           JOIN refunds r ON r.payment_id = p.id AND r.state = 'succeeded'
-         ), 0)::text AS legacy_refunded_cny,
-         coalesce((
-           SELECT sum(round(
-             CASE
-               WHEN ps.fee_minor IS NOT NULL AND upper(ps.currency) = 'USD' THEN ps.fee_minor::numeric
-               WHEN ps.fee_minor IS NOT NULL AND ps.exchange_rate IS NOT NULL AND ps.exchange_rate > 0 AND upper(p.currency) = 'USD' THEN (ps.fee_minor / ps.exchange_rate)::numeric
-               WHEN p.provider = 'paypal_manual' AND p.verified_at IS NOT NULL AND upper(p.currency) = 'USD' THEN p.fee_amount_cents::numeric
-               ELSE 0::numeric
-             END * oc.share_ratio
-           ))::bigint
-           FROM (
-             SELECT ci.id,
-                    CASE
-                      WHEN iq.order_id = o.id THEN 1.0::numeric
-                      ELSE least(1.0::numeric, coalesce(ca.alloc_sum, 0)::numeric / nullif(ci.amount_cents, 0))
-                    END AS share_ratio
-             FROM charge_items ci
-             LEFT JOIN inspection_quotes iq ON iq.id = ci.inspection_quote_id AND iq.order_id = o.id
-             LEFT JOIN (
-               SELECT charge_id, sum(amount_cents) AS alloc_sum FROM charge_allocations WHERE order_id = o.id GROUP BY charge_id
-             ) ca ON ca.charge_id = ci.id
-             WHERE iq.order_id = o.id OR ca.charge_id IS NOT NULL
-           ) oc
-           JOIN payments p ON p.charge_item_id = oc.id AND p.state = ANY($6::text[])
-           LEFT JOIN LATERAL (
-             SELECT ps0.fee_minor, ps0.currency, ps0.exchange_rate FROM payment_settlements ps0 WHERE ps0.payment_id = p.id ORDER BY ps0.settled_at DESC NULLS LAST LIMIT 1
-           ) ps ON true
-         ), 0)::text AS legacy_fee_usd,
-         coalesce((
-           SELECT count(*)::int
-           FROM (
-             SELECT DISTINCT ci.id FROM charge_items ci
-             LEFT JOIN inspection_quotes iq ON iq.id = ci.inspection_quote_id
-             LEFT JOIN charge_allocations ca ON ca.charge_id = ci.id
-             WHERE iq.order_id = o.id OR ca.order_id = o.id
-           ) oc
-           JOIN payments p ON p.charge_item_id = oc.id AND p.state = ANY($6::text[])
-           LEFT JOIN LATERAL (
-             SELECT ps0.fee_minor, ps0.currency, ps0.exchange_rate FROM payment_settlements ps0 WHERE ps0.payment_id = p.id ORDER BY ps0.settled_at DESC NULLS LAST LIMIT 1
-           ) ps ON true
-           WHERE NOT (
-             (ps.fee_minor IS NOT NULL AND (upper(ps.currency) = upper(p.currency) OR (ps.exchange_rate IS NOT NULL AND ps.exchange_rate > 0)))
-             OR (p.provider = 'paypal_manual' AND p.verified_at IS NOT NULL AND p.fee_amount_cents IS NOT NULL)
-             OR p.provider = 'demo'
-           )
-         ), 0) AS legacy_unknown_fee,
-         coalesce((
-           SELECT sum(ro.paid_cents) FROM receivable_obligations ro
-           WHERE ro.order_id = o.id AND ro.voided_at IS NULL AND upper(ro.currency) = 'USD' AND ro.state NOT IN ('cancelled','superseded')
-         ), 0)::text AS unified_paid_usd,
-         coalesce((
-           SELECT sum(ro.paid_cents) FROM receivable_obligations ro
-           WHERE ro.order_id = o.id AND ro.voided_at IS NULL AND upper(ro.currency) = 'CNY' AND ro.state NOT IN ('cancelled','superseded')
-         ), 0)::text AS unified_paid_cny,
-         coalesce((
-           SELECT sum(ro.refunded_cents) FROM receivable_obligations ro
-           WHERE ro.order_id = o.id AND ro.voided_at IS NULL AND upper(ro.currency) = 'USD' AND ro.state NOT IN ('cancelled','superseded')
-         ), 0)::text AS unified_refunded_usd,
-         coalesce((
-           SELECT sum(ro.refunded_cents) FROM receivable_obligations ro
-           WHERE ro.order_id = o.id AND ro.voided_at IS NULL AND upper(ro.currency) = 'CNY' AND ro.state NOT IN ('cancelled','superseded')
-         ), 0)::text AS unified_refunded_cny,
-         coalesce((
-           SELECT count(DISTINCT bpi.id)::int
-           FROM billing_payment_allocations bpa
-           JOIN receivable_obligations ro ON ro.id = bpa.obligation_id
-           JOIN billing_payment_intents bpi ON bpi.id = bpa.payment_intent_id
-           WHERE ro.order_id = o.id AND bpi.state = ANY($6::text[])
-         ), 0) AS secondary_unknown_fee,
+         coalesce(oc.paid_usd, 0)::text AS paid_usd,
+         coalesce(oc.paid_cny, 0)::text AS paid_cny,
+         coalesce(oc.refunded_usd, 0)::text AS refunded_usd,
+         coalesce(oc.refunded_cny, 0)::text AS refunded_cny,
+         coalesce(oc.fee_usd, 0)::text AS fee_usd,
+         coalesce(oc.unknown_fees, 0) AS unknown_fees,
+         coalesce(uoc.count, 0) AS undated_cash,
          coalesce((
            SELECT sum(coalesce(l.effective_seconds, l.raw_elapsed_seconds, 0))
            FROM labor_time_events l
            WHERE l.order_id = o.id AND l.status IN ('completed','corrected') AND l.data_provenance <> 'estimated_baseline'
+             AND ${inFinancePeriod("l.started_at")}
          ), 0)::text AS labor_seconds,
          coalesce((
            SELECT sum(round(d.actual_shipping_cost_cny_cents * ob.batch_share))::bigint
@@ -2099,6 +1871,7 @@ export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unkn
            ) ob
            JOIN outbound_carton_dispatches d ON d.batch_id = ob.batch_id
            WHERE d.dispatch_state IN ('handed_over','in_transit','delivered','return_received')
+             AND ${inFinancePeriod("d.created_at")}
              AND d.actual_shipping_cost_cny_cents IS NOT NULL
          ), 0)::text AS actual_shipping_cny,
          coalesce((
@@ -2112,6 +1885,7 @@ export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unkn
            ) ob
            JOIN outbound_carton_dispatches d ON d.batch_id = ob.batch_id
            WHERE d.dispatch_state IN ('handed_over','in_transit','delivered','return_received')
+             AND ${inFinancePeriod("d.created_at")}
              AND d.actual_shipping_cost_cny_cents IS NULL
          ), 0) AS unknown_shipping_count,
          coalesce((
@@ -2134,6 +1908,7 @@ export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unkn
            ) ob
            JOIN outbound_pick_pack_cartons c ON c.batch_id = ob.batch_id
            WHERE c.status IN ('sealed','handed_over','dispatched')
+             AND ${inFinancePeriod("c.created_at")}
              AND c.packing_material_cost_cny_cents > 0
          ), 0)::text AS actual_packing_cny,
          coalesce((
@@ -2147,12 +1922,14 @@ export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unkn
            ) ob
            JOIN outbound_pick_pack_cartons c ON c.batch_id = ob.batch_id
            WHERE c.status IN ('sealed','handed_over','dispatched')
+             AND ${inFinancePeriod("c.created_at")}
              AND c.packing_material_cost_cny_cents <= 0
          ), 0) AS unknown_packing_count,
          coalesce((
            SELECT sum(ai.cost_cents) FROM ai_invocations ai
            WHERE ai.entity_type = 'order' AND ai.entity_id::text = o.id::text
              AND ($1::boolean OR ai.environment = 'production')
+             AND ${inFinancePeriod("ai.created_at")}
              AND upper(coalesce(ai.currency, 'USD')) = 'USD'
              AND ai.cost_cents IS NOT NULL AND ai.cost_status <> 'unknown_pending'
          ), 0)::text AS ai_cost_usd,
@@ -2160,6 +1937,7 @@ export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unkn
            SELECT sum(ai.cost_cents) FROM ai_invocations ai
            WHERE ai.entity_type = 'order' AND ai.entity_id::text = o.id::text
              AND ($1::boolean OR ai.environment = 'production')
+             AND ${inFinancePeriod("ai.created_at")}
              AND upper(coalesce(ai.currency, 'USD')) = 'CNY'
              AND ai.cost_cents IS NOT NULL AND ai.cost_status <> 'unknown_pending'
          ), 0)::text AS ai_cost_cny,
@@ -2167,32 +1945,34 @@ export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unkn
            SELECT count(*)::int FROM ai_invocations ai
            WHERE ai.entity_type = 'order' AND ai.entity_id::text = o.id::text
              AND ($1::boolean OR ai.environment = 'production')
+             AND ${inFinancePeriod("ai.created_at")}
              AND (ai.cost_cents IS NULL OR ai.cost_status = 'unknown_pending' OR upper(coalesce(ai.currency, 'USD')) NOT IN ('USD', 'CNY'))
          ), 0) AS ai_unknown
        FROM orders o
+       LEFT JOIN order_cash oc ON oc.order_id = o.id
+       LEFT JOIN undated_order_cash uoc ON uoc.order_id = o.id
        WHERE ($1::boolean OR o.is_test = false)
          AND ($2::uuid IS NULL OR o.org_id = $2)
-         AND ($3::timestamptz IS NULL OR o.created_at >= $3)
-         AND ($4::timestamptz IS NULL OR o.created_at <= $4)
-       ORDER BY o.created_at DESC
+         AND (oc.order_id IS NOT NULL OR (${inFinancePeriod("o.created_at")}))
+       ORDER BY o.created_at DESC, o.id
        LIMIT $5`,
-      [q.include_test, q.org_id ?? null, fromTs, toTs, q.limit, PAID_PAYMENT_STATES],
+      [q.include_test, q.org_id ?? null, fromTs, toTs, q.limit],
     )
   ).rows;
 
   const orders = rows.map((r) => {
-    const grossUsd = Number(r.legacy_paid_usd) + Number(r.unified_paid_usd);
-    const refundedUsd = Number(r.legacy_refunded_usd) + Number(r.unified_refunded_usd);
+    const grossUsd = Number(r.paid_usd);
+    const refundedUsd = Number(r.refunded_usd);
     const netUsd = grossUsd - refundedUsd;
-    const grossCny = Number(r.legacy_paid_cny) + Number(r.unified_paid_cny);
-    const refundedCny = Number(r.legacy_refunded_cny) + Number(r.unified_refunded_cny);
+    const grossCny = Number(r.paid_cny);
+    const refundedCny = Number(r.refunded_cny);
     const netCny = grossCny - refundedCny;
 
     const laborSec = Number(r.labor_seconds);
     const rawLaborCents = costModel ? Math.round((laborSec / 3600) * costModel.labor_hourly_rate_cents) : null;
     const laborConv = convertSingleAmountToUsd(rawLaborCents, costModel?.currency ?? null, fx);
 
-    const feeUsd = r.legacy_unknown_fee > 0 || r.secondary_unknown_fee > 0 ? null : Number(r.legacy_fee_usd);
+    const feeUsd = r.unknown_fees > 0 ? null : Number(r.fee_usd);
     const shipCny = r.unknown_shipping_count > 0 ? null : Number(r.actual_shipping_cny);
     const packCny = r.unknown_packing_count > 0 ? null : Number(r.actual_packing_cny);
     const aiCnyConv = convertSingleAmountToUsd(Number(r.ai_cost_cny), "CNY", fx);
@@ -2203,6 +1983,7 @@ export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unkn
       r.ai_unknown > 0 || aiCnyConv.missingFx ? null : Number(r.ai_cost_usd) + (aiCnyConv.usdCents ?? 0);
 
     const hasUnknown =
+      Boolean((fromTs || toTs) && r.undated_cash > 0) ||
       (laborSec > 0 && laborConv.usdCents === null) ||
       laborConv.missingFx ||
       feeUsd === null ||
@@ -2229,6 +2010,7 @@ export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unkn
       state: r.state,
       is_test: r.is_test,
       created_at: r.created_at.toISOString(),
+      undated_cash_event_count: r.undated_cash,
       gross_usd_cents: grossUsd,
       refunded_usd_cents: refundedUsd,
       net_usd_cents: netUsd,
@@ -2252,6 +2034,7 @@ export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unkn
     fx_source: costModel?.fx_source ?? "unknown",
     cost_model_code: costModel?.code ?? null,
     include_test: q.include_test,
+    period: { from: q.from ?? null, to: q.to ?? null, timezone: "UTC" },
   };
 }
 
@@ -2294,6 +2077,9 @@ export async function exportAdminFinanceOrdersCsv(
     "ai_cost_usd_cents",
     "cost_completeness",
     "contribution_usd_cents",
+    "gross_cny_cents",
+    "refunded_cny_cents",
+    "undated_cash_event_count",
   ];
   const lines = [
     header.join(","),
@@ -2315,6 +2101,9 @@ export async function exportAdminFinanceOrdersCsv(
         o.ai_cost_usd_cents ?? "UNKNOWN",
         o.cost_completeness,
         o.contribution_usd_cents ?? "UNKNOWN",
+        o.gross_cny_cents,
+        o.refunded_cny_cents,
+        o.undated_cash_event_count,
       ]
         .map(csvSafeCell)
         .join(","),
@@ -2324,6 +2113,7 @@ export async function exportAdminFinanceOrdersCsv(
   await audit(db, actor, "export_admin_finance_orders_csv", "finance_orders_export", uuid(), {
     row_count: data.orders.length,
     include_test: data.include_test,
+    period: data.period,
   });
 
   return lines.join("\n") + "\n";

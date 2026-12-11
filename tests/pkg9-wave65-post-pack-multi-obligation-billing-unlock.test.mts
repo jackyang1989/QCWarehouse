@@ -988,6 +988,10 @@ test("T65-4: Partial handover flags dispute/refund manual risk review, blocks al
     },
   } as unknown as Parameters<typeof reconcileStripeSecondaryBillingWebhook>[1];
   await transaction((db) => reconcileStripeSecondaryBillingWebhook(db, refundWebhook, primaryMerchantId));
+  const refundDate = (await pool.query<{ succeeded_at: Date }>(
+    "SELECT succeeded_at FROM billing_refunds WHERE id=$1", [refReq.body.refund.id],
+  )).rows[0]!;
+  assert.equal(refundDate.succeeded_at.valueOf(), refundWebhook.created * 1000);
 
   const afterRefundWebhook = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 409);
   assert.equal(afterRefundWebhook.body.error.code, "REFUNDED_OBLIGATION_BLOCKS_DISPATCH");

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { ErrorBlock, Form, Panel, request, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
+import { ErrorBlock, Field, Form, Panel, request, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
 
 function fmtMoneyMap(map: Record<string, number> | undefined | null) {
   if (!map || Object.keys(map).length === 0) return "0";
@@ -28,6 +28,7 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
   const [domainFilter, setDomainFilter] = useState("");
   const [severityFilter, setSeverityFilter] = useState("");
   const [includeClosed, setIncludeClosed] = useState(false);
+  const [financeQuery, setFinanceQuery] = useState("");
 
   const excParams = new URLSearchParams();
   if (domainFilter) excParams.set("domain", domainFilter);
@@ -37,7 +38,7 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
 
   const excLoad = useLoad(excUrl);
   const storageLoad = useLoad(canStorage ? "/staff/admin/storage-accounting" : null);
-  const profitLoad = useLoad(canProfit ? "/staff/admin/profit-analytics" : null);
+  const profitLoad = useLoad(canProfit ? `/staff/admin/profit-analytics${financeQuery}` : null);
 
   const [notice, setNotice] = useState<string>();
   const [err, setErr] = useState<string>();
@@ -263,6 +264,23 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
         </Panel>
       )}
 
+      {canProfit && (
+        <Panel title="财务期间（UTC）">
+          <Form label="应用期间" run={async (fields) => {
+            const params = new URLSearchParams();
+            const from = text(fields, "from");
+            const to = text(fields, "to");
+            if (from && to && from > to) throw new Error("结束日期不能早于开始日期。");
+            if (from) params.set("from", from);
+            if (to) params.set("to", to);
+            setFinanceQuery(params.size ? `?${params}` : "");
+          }}>
+            <Field name="from" label="开始日期" type="date" required={false} />
+            <Field name="to" label="结束日期" type="date" required={false} />
+          </Form>
+        </Panel>
+      )}
+
       {canProfit && profit && (
         <>
           <Panel title="真实经营利润分析（默认剔除测试单 · 多币种分离 · 估算/真实/未知明确）">
@@ -270,7 +288,12 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
               <div className="metric">
                 <span>净收入（分币种）</span>
                 <strong>{fmtMoneyMap(profit.revenue?.net_by_currency)}</strong>
-                <small>已剔除测试单：{profit.test_orders_excluded_count ?? 0} 单</small>
+                <small>已剔除测试单：{profit.test_orders_excluded_count ?? 0} 单 · 日期未知资金及减免记录：{profit.revenue?.undated_event_count ?? 0}</small>
+              </div>
+              <div className="metric">
+                <span>期末应收（分币种）</span>
+                <strong>{fmtMoneyMap(profit.receivables?.outstanding_by_currency)}</strong>
+                <small>缺历史依据：{profit.receivables?.unknown_obligation_count ?? 0} 笔</small>
               </div>
               <div className="metric">
                 <span>实付运费 / 包材（CNY）</span>
@@ -286,7 +309,7 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
               <div className="metric">
                 <span>利润核算完整度</span>
                 <strong>
-                  <Tag tone={profit.profitability?.has_unknown_costs ? "red" : "green"}>
+                  <Tag tone={profit.profitability?.has_unknown_costs || profit.profitability?.has_unassigned_cash ? "red" : "green"}>
                     {profit.profitability?.status}
                   </Tag>
                 </strong>
@@ -296,11 +319,11 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                 <span>贡献利润（USD）</span>
                 <strong>
                   {profit.profitability?.contribution_margin_usd_cents === null
-                    ? "待补齐未知成本"
+                    ? "待补齐核算证据"
                     : `$${(profit.profitability.contribution_margin_usd_cents / 100).toFixed(2)}`}
                 </strong>
                 <small>
-                  <a href="/api/v1/staff/admin/finance/orders.csv" className="link">导出订单明细 CSV（需 MFA）</a>
+                  <a href={`/api/v1/staff/admin/finance/orders.csv${financeQuery}`} className="link">导出订单明细 CSV（需 MFA）</a>
                 </small>
               </div>
             </div>

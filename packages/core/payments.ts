@@ -486,7 +486,10 @@ export async function applyPayment(db:DB,pid:string,providerRef:string,details:o
     left join dispatch_quote_versions d on d.id=c.dispatch_quote_id left join storage_quotes s on s.id=c.storage_quote_id
     where c.id=$1 for update of c`,[payment.charge_item_id]);
   if(["succeeded","partially_refunded","refunded"].includes(payment.state)) return;
-  await db.query("update payments set state='succeeded',provider_ref=$2,provider_data=provider_data||$3::jsonb,updated_at=now() where id=$1",[pid,providerRef,{...details,confirmed_at:confirmedAt}]);
+  await db.query(`update payments set state='succeeded',provider_ref=$2,provider_data=provider_data||$3::jsonb,
+    funds_received_at=coalesce($4::timestamptz,to_timestamp($5)),updated_at=now() where id=$1`,
+    [pid,providerRef,{...details,confirmed_at:confirmedAt},exactReceiptTime??null,
+      Number.isSafeInteger(confirmedAt)&&confirmedAt>0?confirmedAt:null]);
   const expiresAt=new Date(charge.quote_expires_at).valueOf();
   const paidWithinQuote=Number.isSafeInteger(confirmedAt)&&confirmedAt>0&&charge.quote_expires_at&&
     (exactReceiptTime?exactReceiptTime.valueOf()<expiresAt:confirmedAt<Math.floor(expiresAt/1000));
@@ -717,7 +720,7 @@ function stripeRefundState(status:Stripe.Refund["status"]) {
   }
 }
 
-async function reconcileStripeRefund(db:DB,refund:Stripe.Refund,live:boolean,merchantInstanceId?:string|null) {
+async function reconcileStripeRefund(db:DB,refund:Stripe.Refund,live:boolean,merchantInstanceId:string|null, eventTime:number) {
   const intent=typeof refund.payment_intent==="string"?refund.payment_intent:refund.payment_intent?.id;
   const state=stripeRefundState(refund.status);
   if(!intent||!state)return {mismatch:false as const};
@@ -746,16 +749,21 @@ async function reconcileStripeRefund(db:DB,refund:Stripe.Refund,live:boolean,mer
       (!current.provider_ref||current.provider_ref===refund.id),
       "REFUND_MISMATCH","The refund does not match the approved refund record.",409);
     // Pending snapshots can arrive after a terminal result. A returned refund is terminal for this provider reference.
+    if(current.state==="succeeded" && state==="succeeded" && current.provider_ref) {
+      await db.query("update refunds set succeeded_at=least(succeeded_at,to_timestamp($2)) where id=$1 and $2::double precision>0",
+        [current.id,eventTime??null]);
+      return {mismatch:false as const};
+    }
     if(current.state==="failed"||current.state==="succeeded"&&state==="approved"||
       current.state===state&&current.provider_ref)return {mismatch:false as const};
-    await db.query("update refunds set provider_ref=$2,state=$3,merchant_instance_id=coalesce(merchant_instance_id,$4),revision=revision+1 where id=$1",
-      [current.id,refund.id,state,p.merchant_instance_id??merchantInstanceId??null]);
+    await db.query("update refunds set provider_ref=$2,state=$3,merchant_instance_id=coalesce(merchant_instance_id,$4),revision=revision+1,succeeded_at=coalesce(succeeded_at,case when $3='succeeded' then to_timestamp($5) end) where id=$1",
+      [current.id,refund.id,state,p.merchant_instance_id??merchantInstanceId??null,eventTime]);
     await recordRefundOutcome(db,current.id,p.id,state);
     return {mismatch:false as const};
   }
-  const added=(await db.query<{id:string}>(`insert into refunds(id,payment_id,merchant_instance_id,source,amount_cents,reason,state,provider_ref)
-    values($1,$2,$3,'provider_dashboard',$4,'Stripe dashboard',$5,$6) on conflict do nothing returning id`,
-  [uuid(),p.id,p.merchant_instance_id??merchantInstanceId??null,refund.amount,state,refund.id])).rows[0];
+  const added=(await db.query<{id:string}>(`insert into refunds(id,payment_id,merchant_instance_id,source,amount_cents,reason,state,provider_ref,succeeded_at)
+    values($1,$2,$3,'provider_dashboard',$4,'Stripe dashboard',$5,$6,case when $5='succeeded' then to_timestamp($7) end) on conflict do nothing returning id`,
+  [uuid(),p.id,p.merchant_instance_id??merchantInstanceId??null,refund.amount,state,refund.id,eventTime])).rows[0];
   if(!added)return {mismatch:false as const};
   await db.query(`insert into tickets(id,public_no,org_id,order_id,category,subject,details)
     values($1,$2,$3,$4,'payment_refund','Reconcile Stripe dashboard refund',$5)`,
@@ -944,7 +952,7 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
       }
     }
   } else if(e.type==="refund.created"||e.type==="refund.updated"||e.type==="refund.failed") {
-    const refRes=await reconcileStripeRefund(db,e.data.object,e.livemode,ctx?.merchantInstanceId);
+    const refRes=await reconcileStripeRefund(db,e.data.object,e.livemode,ctx?.merchantInstanceId??null,e.created);
     if(refRes.mismatch) {
       await audit(db,null,"webhook_merchant_mismatch","payments",refRes.paymentId,{
         event_id:e.id,expected_merchant_id:refRes.expectedMerchantId,received_merchant_id:ctx?.merchantInstanceId??null,
@@ -1135,7 +1143,7 @@ export async function executeRefund(db:DB,id:string) {
   if(r.state!=="approved" || r.provider_ref || r.manual_followup_required) return;
   const boundMerchantId=r.merchant_instance_id??r.payment_merchant_instance_id??null;
   if(isDemo() && r.provider_data.demo) {
-    await db.query("update refunds set state='succeeded',provider_ref=$2,merchant_instance_id=coalesce(merchant_instance_id,$3),revision=revision+1 where id=$1",[id,"demo_refund_"+id,boundMerchantId]);
+    await db.query("update refunds set state='succeeded',succeeded_at=now(),provider_ref=$2,merchant_instance_id=coalesce(merchant_instance_id,$3),revision=revision+1 where id=$1",[id,"demo_refund_"+id,boundMerchantId]);
     await recordRefundOutcome(db,id,r.payment_id,"succeeded");
     await audit(db,null,"refund_executed","refunds",id,{payment_id:r.payment_id,amount_cents:r.amount_cents,provider_ref:"demo_refund_"+id,merchant_instance_id:boundMerchantId});
     return;
@@ -1178,7 +1186,7 @@ export async function executeRefund(db:DB,id:string) {
   guard(result.id&&nextState&&result.amount===r.amount_cents&&result.currency===r.currency.toLowerCase()&&
     (typeof result.payment_intent==="string"?result.payment_intent:result.payment_intent?.id)===intent,
     "REFUND_MISMATCH","The provider response does not match the approved refund.",409);
-  await db.query("update refunds set provider_ref=$2,state=$3,merchant_instance_id=coalesce(merchant_instance_id,$4),revision=revision+1 where id=$1",[id,result.id,nextState,boundMerchantId]);
+  await db.query("update refunds set provider_ref=$2,state=$3,merchant_instance_id=coalesce(merchant_instance_id,$4),revision=revision+1,succeeded_at=case when $3='succeeded' then now() end where id=$1",[id,result.id,nextState,boundMerchantId]);
   await recordRefundOutcome(db,id,r.payment_id,nextState);
   if(nextState==="succeeded") {
     await audit(db,null,"refund_executed","refunds",id,{payment_id:r.payment_id,amount_cents:r.amount_cents,provider_ref:result.id,merchant_instance_id:boundMerchantId});

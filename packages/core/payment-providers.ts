@@ -977,6 +977,7 @@ export async function executeManualRefund(
   await db.query(
     `update refunds
      set state = 'succeeded',
+         succeeded_at = now(),
          channel = $2,
          provider_ref = $3,
          manual_refund_ref = $3,

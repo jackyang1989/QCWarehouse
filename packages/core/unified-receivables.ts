@@ -72,6 +72,7 @@ export const recordPaypalReceiptSchema = z.object({
   external_transaction_id: z.string().trim().min(3).max(128),
   payer_email: z.string().trim().email().optional(),
   received_amount_cents: z.number().int().min(1).max(50_000_000),
+  received_at: z.iso.datetime({ offset: true }).optional(),
   notes: z.string().trim().min(2).max(500),
 });
 
@@ -1519,6 +1520,9 @@ export async function recordSecondaryPaypalManualReceipt(
   guard(intent.provider === "paypal_manual", "INVALID_REQUEST", "Receipt recording applies only to PayPal Manual invoices.", 422);
   guard(intent.state === "requires_payment", "STATEMENT_NOT_PAYABLE", "PayPal attempt is not awaiting receipt recording.", 409);
 
+  const receivedAt = input.received_at ? new Date(input.received_at) : null;
+  guard(!receivedAt || receivedAt.getTime() <= Date.now(), "INVALID_REQUEST", "Receipt time cannot be in the future.", 422);
+
   const manualState =
     input.received_amount_cents < intent.amount_cents
       ? "underpaid"
@@ -1547,13 +1551,14 @@ export async function recordSecondaryPaypalManualReceipt(
       input.payer_email ?? null,
       input.received_amount_cents,
       actor.id,
-      canonicalJson({ receipt_notes: input.notes }),
+      canonicalJson({ receipt_notes: input.notes, paypal_received_at: receivedAt?.toISOString() ?? null }),
     ],
   );
   await audit(db, actor, "record_secondary_paypal_receipt", "billing_payment_intent", intent.id, {
     external_transaction_id: input.external_transaction_id,
     received_amount_cents: input.received_amount_cents,
     manual_state: manualState,
+    received_at: receivedAt?.toISOString() ?? null,
   });
   return updated;
 }
@@ -1579,6 +1584,7 @@ export async function verifySecondaryPaypalManualPayment(
       received_amount_cents: number | null;
       recorded_by: string | null;
       external_transaction_id: string | null;
+      provider_data: { paypal_received_at?: string | null };
     }>(`SELECT * FROM billing_payment_intents WHERE id = $1 FOR UPDATE`, [intentId])
   ).rows[0];
   guard(intent, "NOT_FOUND", `Billing payment intent '${intentId}' not found.`, 404);
@@ -1624,7 +1630,11 @@ export async function verifySecondaryPaypalManualPayment(
     confirmedByServerWebhookOrFinance: true,
     confirmedAtSec: Math.floor(Date.now() / 1000),
     verifiedBy: actor.id,
-    details: { verified_by: actor.id, verification_notes: input.notes },
+    details: {
+      verified_by: actor.id,
+      verification_notes: input.notes,
+      verified_received_at: intent.provider_data.paypal_received_at ?? null,
+    },
   });
 }
 
@@ -1903,13 +1913,15 @@ async function applySecondaryRefundOutcome(
   providerRef: string | null,
   merchantInstanceId: string,
   amountCents: number,
+  providerEventTime?: number,
 ) {
   const updated = await one(
     db,
     `UPDATE billing_refunds
-     SET state = $2, provider_ref = COALESCE($3, provider_ref), revision = revision + 1, updated_at = now()
+     SET state = $2, provider_ref = COALESCE($3, provider_ref), revision = revision + 1, updated_at = now(),
+         succeeded_at = coalesce(succeeded_at, case when $2 = 'succeeded' then coalesce(to_timestamp($4), now()) end)
      WHERE id = $1 RETURNING *`,
-    [refundId, nextState, providerRef],
+    [refundId, nextState, providerRef, providerEventTime ?? null],
   );
 
   if (nextState !== "succeeded") {
@@ -2447,6 +2459,11 @@ export async function reconcileStripeSecondaryBillingWebhook(
       )
     ).rows[0];
     if (existingRef) {
+      if (existingRef.state === "succeeded" && nextState === "succeeded" && existingRef.provider_ref === refund.id &&
+          refund.amount === existingRef.amount_cents && refund.currency?.toUpperCase() === bIntent.currency) {
+        await db.query("UPDATE billing_refunds SET succeeded_at = least(succeeded_at, to_timestamp($2)) WHERE id = $1 AND $2::double precision > 0",
+          [existingRef.id, e.created ?? null]);
+      }
       if (existingRef.state === "succeeded" || existingRef.state === "failed" || existingRef.state === nextState) {
         return { handled: true, result: { refund_id: existingRef.id, state: existingRef.state } };
       }
@@ -2459,6 +2476,7 @@ export async function reconcileStripeSecondaryBillingWebhook(
         refund.id,
         bIntent.merchant_instance_id,
         existingRef.amount_cents,
+        e.created,
       );
       return { handled: true, result: outcome };
     }

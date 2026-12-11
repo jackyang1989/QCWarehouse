@@ -836,10 +836,12 @@ test("T58-3 (E535–E536 · Original-Merchant Refunds After Primary Switch, Hand
   });
   const ppIntentId = ppCo.body.intent.id;
 
+  const receivedAt = new Date(Date.now() - 60_000).toISOString();
   await financeStaff.client.fetch(`/staff/billing/intents/${ppIntentId}/paypal-record`, {
     external_invoice_no: "INV2-W58-001",
     external_transaction_id: "PP-TXN-W58-001",
     received_amount_cents: 800,
+    received_at: receivedAt,
     notes: "Customer sent PayPal wire",
   });
   // Cannot cancel/switch provider while manual receipt is recorded and awaiting verification (409 MANUAL_RECEIPT_PENDING)
@@ -861,6 +863,10 @@ test("T58-3 (E535–E536 · Original-Merchant Refunds After Primary Switch, Hand
   });
   const ppOb = (await pool.query<{ state: string }>(`SELECT state FROM receivable_obligations WHERE id = $1`, [obMerchantBId])).rows[0]!;
   assert.equal(ppOb.state, "paid");
+  const receipt = (await pool.query<{ received_at: string }>(
+    "SELECT provider_data->>'verified_received_at' AS received_at FROM billing_payment_intents WHERE id=$1", [ppIntentId],
+  )).rows[0]!;
+  assert.equal(receipt.received_at, receivedAt);
 
   // 3. Dispute freezes linked order & obligation, then finance MFA resolves after closed state
   const dispWh = await sendSignedWebhook(
