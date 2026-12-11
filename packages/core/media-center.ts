@@ -2145,6 +2145,10 @@ export async function listRevocationTombstones(db: DB, actor: Actor) {
 export async function replayRevocationTombstones(db: DB, actor: Actor, sessionHash: string) {
   role(actor, "super_admin");
   await requireStaffMfa(db, actor, sessionHash, 15);
+  return applyRecoveryRevocationTombstones(db, actor);
+}
+
+export async function applyRecoveryRevocationTombstones(db: DB, actor: Actor | null) {
   const rows = (
     await db.query<{
       id: string;
@@ -2204,7 +2208,7 @@ export async function replayRevocationTombstones(db: DB, actor: Actor, sessionHa
              revoked_by = coalesce(revoked_by, $2),
              revoke_reason = coalesce(revoke_reason, $3)
          where id = $1 and revoked_at is null`,
-        [t.entity_id, actor.id, t.reason.slice(0, 300)],
+        [t.entity_id, actor?.id ?? null, t.reason.slice(0, 300)],
       );
       sharesRevoked += (rsRes.rowCount ?? 0) + (brsRes.rowCount ?? 0);
     } else if (t.entity_type === "media_controlled_delete") {
@@ -2253,7 +2257,7 @@ export async function replayRevocationTombstones(db: DB, actor: Actor, sessionHa
         `update privacy_export_bundles
          set status = 'revoked', revoked_at = coalesce(revoked_at, now()), revoked_by = coalesce(revoked_by, $2), updated_at = now()
          where user_id = $1 and status in ('queued', 'generating', 'ready')`,
-        [t.entity_id, actor.id],
+        [t.entity_id, actor?.id ?? null],
       );
       customerClosuresEnforced += uRes.rowCount ?? 0;
       customerSessionsRevoked += sRes.rowCount ?? 0;
@@ -2280,7 +2284,7 @@ export async function replayRevocationTombstones(db: DB, actor: Actor, sessionHa
              revoke_reason = coalesce(revoke_reason, $3),
              updated_at = now()
          where id = $1 and state = 'active'`,
-        [t.entity_id, actor.id, t.reason],
+        [t.entity_id, actor?.id ?? null, t.reason],
       );
       paymentLinksRevoked += plRes.rowCount ?? 0;
     } else if (t.entity_type === "whatsapp_consent_revocation") {
@@ -2318,7 +2322,7 @@ export async function replayRevocationTombstones(db: DB, actor: Actor, sessionHa
              detail_address = 'REDACTED', raw_input_text = null, status = 'archived',
              archived_at = coalesce(archived_at, now()), updated_by = $2, updated_at = now()
          where org_id in (select org_id from memberships where user_id = $1) and status <> 'archived'`,
-        [t.entity_id, actor.id],
+        [t.entity_id, actor?.id ?? null],
       );
       await db.query(
         "update customer_receiving_code_history set status = 'revoked', retired_at = coalesce(retired_at, now()) where user_id = $1 and status = 'active'",
@@ -2342,6 +2346,6 @@ export async function replayRevocationTombstones(db: DB, actor: Actor, sessionHa
     ai_caches_purged: aiCachesPurged,
     privacy_deidentifications_enforced: privacyDeidentificationsEnforced,
   };
-  await audit(db, actor, "recovery_revocation_tombstones_replayed", "recovery_revocation_tombstones", actor.id, summary);
+  await audit(db, actor, "recovery_revocation_tombstones_replayed", "recovery_revocation_tombstones", actor?.id ?? null, summary);
   return summary;
 }

@@ -582,6 +582,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.RECOVERY_OUTBOUND_SIDE_EFFECTS_FORBIDDEN", "Isolated restore verification requires outbound payment, email, SMS, and webhook side effects to be disabled.", "隔离恢复核验必须在禁用真实支付、邮件、短信及 Webhook 外发副作用的前提下执行。"),
   entry("error.BACKUP_INTEGRITY_MISMATCH", "Backup dump or manifest SHA-256 checksum failed integrity verification.", "备份转储包或清单元数据 SHA-256 校验失败，已拒绝损坏或被篡改的备份。"),
   entry("error.BACKUP_NOT_RESTORE_VERIFIED", "Only backup runs that passed isolated restore verification can be submitted for production restore approval.", "仅已完成干净隔离恢复验证并实测通过的备份批次，方能申请正式恢复审批。"),
+  entry("error.BACKUP_EVIDENCE_REQUIRED", "The operations runner has not produced verified evidence for this independent backup.", "受控运维执行器尚未提交此独立备份的已核验证据。"),
   entry("error.BACKUP_RESTORE_SOD_REQUIRED", "Production restore Runbook approval requires a second active super_admin distinct from the requester.", "正式环境恢复 Runbook 审批须由与申请人不同的第二名在岗超级管理员完成双人复核（SoD）。"),
   entry("error.BACKUP_RUN_NOT_FOUND", "Requested backup run record could not be found.", "未找到指定的系统备份批次记录。"),
   entry("error.BACKUP_TARGET_SAME_AS_PRIMARY", "Independent backup storage target cannot share the same instance or bucket as primary media storage.", "独立备份副本存储目标不得与主媒体对象存储共用同一实例或存储桶。"),

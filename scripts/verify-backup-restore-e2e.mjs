@@ -11,6 +11,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
+import { tsImport } from "tsx/esm/api";
 
 const sourceUrlStr = process.env.SOURCE_DATABASE_URL ?? process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
 if (!sourceUrlStr) {
@@ -144,16 +145,29 @@ async function run() {
       env: { ...process.env, QCW_DISABLE_OUTBOUND: "1" },
     });
     const dstSnap = await collectE2EWatermarkCheck(restoreUrl.toString());
-    const tRestoreDone = Date.now();
 
     assert.equal(dstSnap.dbName, restoreDbName);
     assert.deepEqual(dstSnap.migrations, srcSnap.migrations, "Migration history parity failed after restore");
     assert.equal(dstSnap.triggers, srcSnap.triggers, "Immutable trigger count mismatch after restore");
     assert.deepEqual(dstSnap.watermarks, srcSnap.watermarks, "7-domain watermark parity failed after restore");
-    for (const [k, v] of Object.entries(dstSnap.zombies)) {
+    const { applyRecoveryRevocationTombstones } = await tsImport("../packages/core/media-center.ts", import.meta.url);
+    const isolatedPool = new pg.Pool({ connectionString: restoreUrl.toString(), max: 1 });
+    try {
+      const restoredDb = await isolatedPool.connect();
+      try {
+        await applyRecoveryRevocationTombstones(restoredDb, null);
+      } finally {
+        restoredDb.release();
+      }
+    } finally {
+      await isolatedPool.end();
+    }
+    const { zombies } = await collectE2EWatermarkCheck(restoreUrl.toString());
+    for (const [k, v] of Object.entries(zombies)) {
       assert.equal(v, 0, `Tombstone resurrection violation detected in restored DB (${k}=${v})`);
     }
 
+    const tRestoreDone = Date.now();
     const rpoSeconds = Math.max(0, Math.round((tDumpDone - t0) / 1000));
     const rtoMs = Math.max(1, tRestoreDone - tRestoreStart);
 
@@ -171,7 +185,7 @@ async function run() {
           immutable_triggers: dstSnap.triggers,
           corrupt_backup_rejected: corruptRejected,
           watermarks: dstSnap.watermarks,
-          zombies: dstSnap.zombies,
+          zombies,
           rpo_seconds: rpoSeconds,
           rto_ms: rtoMs,
         },
@@ -193,7 +207,16 @@ async function run() {
   }
 }
 
-run().catch((err) => {
-  console.error("E2E backup/restore verification failed:", err);
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.length === 0) return run();
+  assert(args.length === 2 && args[0] === "--backup-run", "Expected --backup-run <id>");
+  const { verifyControlledBackup } = await tsImport("./verify-controlled-backup.ts", import.meta.url);
+  console.log(JSON.stringify(await verifyControlledBackup(args[1], process.env.RECOVERY_EXPECTED_MANIFEST_SHA256)));
+}
+
+main().catch((err) => {
+  const reason = err instanceof Error && /^[A-Z0-9_]{2,80}$/.test(err.message) ? err.message : "See the isolated runner configuration and backup run status.";
+  console.error("E2E backup/restore verification failed:", reason);
   process.exit(1);
 });

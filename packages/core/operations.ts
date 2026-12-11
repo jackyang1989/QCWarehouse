@@ -1450,13 +1450,11 @@ export async function systemHealthAndBackupCheck(db:DB,actor:Actor) {
     reconciliation:Record<string,unknown>;
     approved_by:string;
   }>(
-    "select id,restored_to,started_at,finished_at,reconciliation,approved_by from recovery_runs order by started_at desc limit 10"
+    "select id,restored_to,started_at,finished_at,reconciliation,approved_by from effective_recovery_runs order by started_at desc limit 10"
   )).rows;
-  const latestRealRestore=recoveryRuns.find(r=>
-    r.reconciliation?.evidence_mode==="real_isolated_restore" &&
-    r.reconciliation?.isolated_environment===true &&
-    r.reconciliation?.production_verified===true
-  );
+  const latestRealRestore=(await db.query<{finished_at:Date|null;started_at:Date;reconciliation:Record<string,unknown>}>(
+    "select finished_at,started_at,reconciliation from trusted_reviewed_recoveries order by started_at desc limit 1"
+  )).rows[0];
   const manualRegistrationsCount=recoveryRuns.filter(r=>r.reconciliation?.evidence_mode==="manual_registration_unverified").length;
   const checks={
     database:{
@@ -1592,11 +1590,7 @@ export async function recordRecoveryDrill(
     );
   }
   const isTestOrDemo=process.env.NODE_ENV==="test" || isDemo();
-  const evidenceMode=hasManifestProof
-    ?"real_isolated_restore" as const
-    :isTestOrDemo
-      ?"isolated_test_drill" as const
-      :"manual_registration_unverified" as const;
+  const evidenceMode=isTestOrDemo ? "isolated_test_drill" as const : "manual_registration_unverified" as const;
 
   // T105: Replay post-restore revocation / deletion / suppression only inside isolated test/demo environments; never mutate live production state from drill registration (§68.1).
   let replayedSessions=0;
@@ -1669,7 +1663,6 @@ export async function recordRecoveryDrill(
     emails_suppressed:replayedSuppressedEmails,
   };
 
-  const productionVerified=evidenceMode==="real_isolated_restore" && health.healthy && paymentHandoverReconciled;
   const verified=evidenceMode!=="manual_registration_unverified" && health.healthy && paymentHandoverReconciled;
 
   const reconciliation={
@@ -1684,7 +1677,7 @@ export async function recordRecoveryDrill(
     immutable_triggers:health.immutable_triggers,
     isolated_environment:evidenceMode!=="manual_registration_unverified",
     production_side_effect_blocked:!isTestOrDemo && evidenceMode==="manual_registration_unverified",
-    production_verified:productionVerified,
+    production_verified:false,
     rpo_seconds:rpoSeconds,
     rto_seconds:rtoSeconds,
     replayed,
@@ -1872,7 +1865,7 @@ async function launchReadiness(db:DB) {
          join categories c on c.id=ot.category_id
          where o.enabled and c.status<>'ACTIVE') unadmitted_enabled_offers,
        (select count(*)::int from categories where status='ACTIVE') active_categories_count,
-       (select count(*)::int from recovery_runs where reconciliation->'verified'='true'::jsonb) recovery_drills_count,
+       (select count(*)::int from trusted_reviewed_recoveries) recovery_drills_count,
        (select count(*)::int from orders where state not in ('draft','closed','cancelled')) in_flight_orders,
        (select count(*)::int from dispatch_batches where state not in ('draft','closed','cancelled')) in_flight_batches,
        (select count(*)::int from warehouse_items where custody_state in ('received','stored','packed')) stored_items,

@@ -135,16 +135,15 @@ export function AdminBackupsDesk() {
               </Form>
             </Panel>
 
-            <Panel title="受控备份生成与 10 类防复活墓碑水位（§68.3）">
+            <Panel title="备份登记与防复活墓碑水位（§68.3）">
               <Form
-                label="立即执行带无密钥清单与水位校验的逻辑备份"
+                label="登记待核验备份"
                 run={async (f) => {
                   setErr(undefined);
                   await request("/staff/admin/backups/runs", "POST", {
                     trigger_kind: text(f, "trigger_kind") || "manual",
-                    missing_objects_count: Number(text(f, "missing_objects_count") || 0),
                   });
-                  setNotice("已生成不可变备份清单与校验批次。");
+                  setNotice("备份已登记。等待受控运维执行器验证独立副本与隔离恢复。");
                   overview.reload();
                 }}
               >
@@ -154,7 +153,6 @@ export function AdminBackupsDesk() {
                     <option value="pre_migration">迁移前备份</option>
                     <option value="pre_release">发布前备份</option>
                   </select></label>
-                  <label>缺失对象预检数（大于0自动失败）<input name="missing_objects_count" type="number" defaultValue="0" min={0} required /></label>
                 </div>
               </Form>
 
@@ -175,7 +173,7 @@ export function AdminBackupsDesk() {
             {(d.backup_runs ?? []).map((b: Row) => (
               <details className="card" key={b.id}>
                 <summary>
-                  <span className="code">{b.run_code}</span> · <Tag tone={BACKUP_STATUS_TONE(b.status)}>{b.status}</Tag> · 独立副本 {b.independent_copy_verified ? "已核验" : "未独立配置"} · 迁移 #{b.migrations_count} · {stamp(b.created_at)}
+                  <span className="code">{b.run_code}</span> · <Tag tone={BACKUP_STATUS_TONE(b.status)}>{b.status}</Tag> · 独立副本 {b.independent_copy_verified ? "已核验" : "待核验"} · 迁移 #{b.migrations_count} · {stamp(b.created_at)}
                 </summary>
                 <Table
                   headers={["Manifest SHA-256", "Dump SHA-256", "对象清单 / 缺失", "Git SHA / 迁移版本", "错误摘要"]}
@@ -187,45 +185,18 @@ export function AdminBackupsDesk() {
                     b.error_code ? `${b.error_code}: ${b.error_summary ?? ""}` : "—",
                   ]]}
                 />
-                {b.status !== "failed" && b.status !== "expired" && (
+                {b.status === "queued" && (
+                  <p>请在隔离运维执行器验证此批次。批次 ID <code>{b.id}</code></p>
+                )}
+                {b.independent_copy_verified && (
                   <Form
-                    label="在干净隔离库执行防复活与 7 域水位恢复核验（禁外发副作用）"
-                    run={async (f) => {
-                      await request(`/staff/admin/backups/runs/${b.id}/verify-restore`, "POST", {
-                        environment_kind: text(f, "environment_kind") || "isolated_empty_db",
-                        target_db_fingerprint: text(f, "target_db_fingerprint"),
-                        outbound_side_effects_disabled: f.get("outbound_side_effects_disabled") === "on",
-                        ...(text(f, "observed_dump_sha256").trim()
-                          ? { observed_dump_sha256: text(f, "observed_dump_sha256").trim() }
-                          : {}),
-                        ...(text(f, "observed_manifest_sha256").trim()
-                          ? { observed_manifest_sha256: text(f, "observed_manifest_sha256").trim() }
-                          : {}),
-                        ...(text(f, "restore_command_ref").trim()
-                          ? { restore_command_ref: text(f, "restore_command_ref").trim() }
-                          : {}),
-                      });
-                      setNotice(`备份 ${b.run_code} 已完成干净隔离恢复、防复活校验与 RPO/RTO 实测。`);
+                    label="签收已验证的隔离恢复证据"
+                    run={async () => {
+                      await request(`/staff/admin/backups/runs/${b.id}/verify-restore`, "POST", {});
+                      setNotice(`备份 ${b.run_code} 的隔离恢复证据已签收。`);
                       overview.reload();
                     }}
-                  >
-                    <div className="grid two">
-                      <label>隔离目标库指纹（不可与当前库相同）<input name="target_db_fingerprint" defaultValue="qcw_dr_isolated_verify" required /></label>
-                      <label>演练环境类型<select name="environment_kind" defaultValue="isolated_empty_db">
-                        <option value="isolated_empty_db">isolated_empty_db（空库全量恢复）</option>
-                        <option value="staging_clone">staging_clone（预发布隔离克隆）</option>
-                        <option value="dr_rehearsal">dr_rehearsal（灾备重演）</option>
-                      </select></label>
-                    </div>
-                    <div className="grid two">
-                      <label>实测 Dump SHA-256（正式环境必填，不匹配立即拒收）<input name="observed_dump_sha256" placeholder="粘贴64位 Dump SHA-256" /></label>
-                      <label>实测 Manifest SHA-256（正式环境必填）<input name="observed_manifest_sha256" placeholder="粘贴64位 Manifest SHA-256" /></label>
-                    </div>
-                    <div className="grid two">
-                      <label>隔离演练命令/工单引用（正式环境必填）<input name="restore_command_ref" placeholder="例如 scripts/verify-backup-restore-e2e.mjs#run-01" /></label>
-                      <label><input type="checkbox" name="outbound_side_effects_disabled" defaultChecked /> 确认隔离环境已禁用真实支付、邮件与物流外发</label>
-                    </div>
-                  </Form>
+                  >{null}</Form>
                 )}
               </details>
             ))}

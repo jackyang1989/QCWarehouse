@@ -6583,7 +6583,7 @@ test("Week 29 & Week 30 rehearsal archiving, Hong Kong legal entity configuratio
     assert.equal(run.passed,true);
   }
 
-  // Ensure a verified recovery drill is present for §23 gate
+  // A registered test drill cannot satisfy the §23 recovery evidence gate.
   await admin.fetch("/staff/admin/recovery-runs",{
     environment:"staging-prelaunch",
     backup_reference:"pg-dump-launch-gate",
@@ -6596,7 +6596,7 @@ test("Week 29 & Week 30 rehearsal archiving, Hong Kong legal entity configuratio
   const updatedReadiness=await admin.fetch("/staff/admin/launch-readiness");
   assert.equal(updatedReadiness.gates.legal_entity_configured,true);
   assert.equal(updatedReadiness.gates.rehearsal_sets_completed,true);
-  assert.equal(updatedReadiness.gates.recovery_drill_verified,true);
+  assert.equal(updatedReadiness.gates.recovery_drill_verified,false);
   assert.equal(updatedReadiness.rehearsal_coverage.completed_scenarios.length,5);
   assert.equal(updatedReadiness.rehearsal_coverage.reverified_count,5);
   const recordFirstScenario=(environment:"staging"|"real_warehouse",passed:boolean,reverified:boolean)=>
@@ -8941,7 +8941,7 @@ test("TASK-177: layered health check rejects exhausted outbox jobs and separates
     restore_command_ref:"npm run ops:backup-verify",
     notes:"Verified pg_dump/pg_restore manifest parity",
   },"POST",201);
-  assert.equal(realDrill.reconciliation.evidence_mode,"real_isolated_restore");
+  assert.equal(realDrill.reconciliation.evidence_mode,"isolated_test_drill");
   assert.equal(realDrill.reconciliation.payment_handover_reconciliation.reconciled,false);
   assert.equal(realDrill.reconciliation.production_verified,false,"Real restore proof must still withhold production_verified when payments lack provider_ref");
 

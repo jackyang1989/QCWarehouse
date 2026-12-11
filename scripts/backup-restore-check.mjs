@@ -33,19 +33,16 @@ async function main() {
     `);
     const runsRes = await client.query(`
       select id, restored_to, started_at, finished_at, reconciliation
-      from recovery_runs
+      from effective_recovery_runs
       order by started_at desc
       limit 10
     `);
     const counts = countsRes.rows[0];
     const migrations = migrationsRes.rows.map((r) => r.name);
     const triggers = triggersRes.rows.map((r) => r.tgname);
-    const latestRealRestore = runsRes.rows.find(
-      (r) =>
-        r.reconciliation?.evidence_mode === "real_isolated_restore" &&
-        r.reconciliation?.isolated_environment === true &&
-        r.reconciliation?.production_verified === true
-    );
+    const latestRealRestore = (await client.query(
+      "select finished_at, started_at, reconciliation from trusted_reviewed_recoveries order by started_at desc limit 1",
+    )).rows[0];
     const checks = {
       database: { status: "operational", latency_ms: dbLatencyMs, database_name: dbMetaRes.rows[0]?.database_name ?? null },
       migrations: {

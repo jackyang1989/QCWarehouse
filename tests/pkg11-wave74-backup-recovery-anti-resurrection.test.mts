@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
@@ -27,9 +29,12 @@ const { handle } = await import("../packages/core/http");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
 const { resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
 const { ADMIN_DIRECT_ROUTE_ROLES } = await import("../packages/core/authz-contract");
-const { countResurrectedTombstoneZombies } = await import("../packages/core/backup-recovery-center");
+const { verifyControlledBackup } = await import("../scripts/verify-controlled-backup");
+const { registerTestAllowedStorageEndpointOrigin } = await import("../packages/core/storage-hub");
+const { seal } = await import("../packages/core/crypto");
+const { collectDomainWatermarkSnapshot, countResurrectedTombstoneZombies } = await import("../packages/core/backup-recovery-center");
 
-function sha256(v: string) {
+function sha256(v: string | Buffer) {
   return createHash("sha256").update(v).digest("hex");
 }
 
@@ -162,6 +167,9 @@ after(async () => {
   await pool.end();
 });
 
+let corruptBackupRunId: string;
+let untrustedManifestRunId: string;
+let missingMirrorBackupRunId: string;
 let verifiedBackupRunId: string;
 let verifiedRestoreRunId: string;
 let failedBackupRunId: string;
@@ -228,106 +236,35 @@ test("T74-1 (OPS-01 / §68.2–68.3): Backup policy guard, distinct copy check, 
   assert.equal(failedBkp.body.backup_run.status, "failed");
   assert.equal(failedBkp.body.backup_run.independent_copy_verified, false);
 
-  // Healthy backup with distinct copy succeeds as 'awaiting_restore_drill' without leaking any secrets
-  const okBkp = await superAdmin1.client.fetch(
-    "/staff/admin/backups/runs",
-    { trigger_kind: "pre_release", git_sha: "test-w74-sha" },
-    "POST",
-    201,
-  );
+  const register = (body: unknown = {}) => superAdmin1.client.fetch("/staff/admin/backups/runs", body, "POST", 201);
+  corruptBackupRunId = (await register()).body.backup_run.id;
+  untrustedManifestRunId = (await register()).body.backup_run.id;
+  missingMirrorBackupRunId = (await register()).body.backup_run.id;
+  const okBkp = await register({ trigger_kind: "pre_release", db_dump_sha256: sha256("claimed dump"), db_dump_bytes: 900 });
   verifiedBackupRunId = okBkp.body.backup_run.id;
-  assert.equal(okBkp.body.backup_run.status, "awaiting_restore_drill");
-  assert.equal(okBkp.body.backup_run.independent_copy_verified, true);
-  assert(okBkp.body.backup_run.manifest_sha256 && okBkp.body.backup_run.db_dump_sha256);
-  const manifestText = JSON.stringify(okBkp.body.backup_run.manifest_json);
-  assert(manifestText.includes("excluded_secret_tables"));
-  assert(!manifestText.includes("encrypted_value"));
+  assert.equal(okBkp.body.backup_run.status, "queued");
+  assert.equal(okBkp.body.backup_run.independent_copy_verified, false);
+  assert.equal(okBkp.body.backup_run.db_dump_sha256, null);
+  assert.equal(okBkp.body.backup_run.manifest_sha256, null);
 
   // 55000 blocks DELETE and tampering on verified backup_runs
   await assert.rejects(
     () => pool.query(`DELETE FROM backup_runs WHERE id = $1`, [verifiedBackupRunId]),
     (e: { code?: string }) => e.code === "55000",
   );
-  await assert.rejects(
-    () => pool.query(`UPDATE backup_runs SET db_dump_sha256 = $2 WHERE id = $1`, [verifiedBackupRunId, sha256("tampered")]),
-    (e: { code?: string }) => e.code === "55000",
-  );
 });
 
 test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isolated guard & 10-class tombstone anti-resurrection", async () => {
-  // Outbound side effects enabled -> 422 RECOVERY_OUTBOUND_SIDE_EFFECTS_FORBIDDEN
-  const outb = await superAdmin1.client.fetch(
+  const forged = await superAdmin1.client.fetch(
     `/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`,
-    { target_db_fingerprint: "qcw_dr_isolated_74", outbound_side_effects_disabled: false },
-    "POST",
-    422,
+    { target_db_fingerprint: "qcw_dr_fake", outbound_side_effects_disabled: true, observed_dump_sha256: sha256("forged"),
+      observed_manifest_sha256: sha256("fake-manifest"), restore_command_ref: "claimed invocation",
+      corrupt_backup_rejected: true, isolated_zombie_counts: {} },
+    "POST", 422,
   );
-  assert.equal(outb.body.error.code, "RECOVERY_OUTBOUND_SIDE_EFFECTS_FORBIDDEN");
-
-  // Non-isolated target DB matching active database -> 409 RECOVERY_NOT_ISOLATED
-  const sameDb = await superAdmin1.client.fetch(
-    `/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`,
-    { target_db_fingerprint: databaseName, outbound_side_effects_disabled: true },
-    "POST",
-    409,
-  );
-  assert.equal(sameDb.body.error.code, "RECOVERY_NOT_ISOLATED");
-
-  // Tampered checksum -> 422 BACKUP_INTEGRITY_MISMATCH + durable failed verification run persisted!
-  const corruptRes = await superAdmin1.client.fetch(
-    `/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`,
-    {
-      target_db_fingerprint: "qcw_dr_isolated_corrupt_74",
-      outbound_side_effects_disabled: true,
-      observed_dump_sha256: sha256("corrupted-bytes"),
-    },
-    "POST",
-    422,
-  );
-  assert.equal(corruptRes.body.error.code, "BACKUP_INTEGRITY_MISMATCH");
-  const failedPersist = await pool.query<{ status: string; corrupt_backup_rejected: boolean }>(
-    `SELECT status, corrupt_backup_rejected FROM restore_verification_runs WHERE backup_run_id = $1 AND status = 'failed'`,
-    [verifiedBackupRunId],
-  );
-  assert.equal(failedPersist.rows[0]?.corrupt_backup_rejected, true);
-
-  // Non-test/production verify-restore without full CLI digest/corrupt/zombie proofs must be rejected (422 VALIDATION_FAILED)
-  const prevNodeEnv = process.env.NODE_ENV;
-  const prevDemo = process.env.QCW_DEMO;
-  try {
-    process.env.NODE_ENV = "production";
-    process.env.QCW_DEMO = "0";
-    await superAdmin1.client.fetch(
-      `/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`,
-      { target_db_fingerprint: "qcw_prod_unverified_claim_74", outbound_side_effects_disabled: true },
-      "POST",
-      422,
-    );
-  } finally {
-    process.env.NODE_ENV = prevNodeEnv;
-    if (prevDemo === undefined) delete process.env.QCW_DEMO;
-    else process.env.QCW_DEMO = prevDemo;
-  }
-
-  // Negative zombie test: if any zombie count is non-zero, MUST persist 'failed' verification, return 422 TOMBSTONE_RESURRECTION_DETECTED, and NOT mark backup_runs 'restore_verified'
-  const zombieFailRes = await superAdmin1.client.fetch(
-    `/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`,
-    {
-      target_db_fingerprint: "qcw_dr_zombie_detected_74",
-      outbound_side_effects_disabled: true,
-      isolated_zombie_counts: { closed_sessions: 1 },
-    },
-    "POST",
-    422,
-  );
-  assert.equal(zombieFailRes.body.error.code, "TOMBSTONE_RESURRECTION_DETECTED");
-  const zombiePersist = await pool.query<{ status: string; failure_reason: string }>(
-    `SELECT status, failure_reason FROM restore_verification_runs WHERE backup_run_id = $1 AND failure_reason = 'TOMBSTONE_RESURRECTION_DETECTED'`,
-    [verifiedBackupRunId],
-  );
-  assert.equal(zombiePersist.rows[0]?.status, "failed");
-  const stillAwaiting = await pool.query<{ status: string }>(`SELECT status FROM backup_runs WHERE id = $1`, [verifiedBackupRunId]);
-  assert.equal(stillAwaiting.rows[0]?.status, "awaiting_restore_drill");
+  assert.equal(forged.status, 422);
+  const missing = await superAdmin1.client.fetch(`/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`, {}, "POST", 409);
+  assert.equal(missing.body.error.code, "BACKUP_EVIDENCE_REQUIRED");
 
   // Seed closed customer + zombie active session + revoked staff session + withdrawn WhatsApp contact + AI cache purge tombstone
   const closedCust = await createCustomer("tomb-closed-74");
@@ -359,27 +296,92 @@ test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isola
   assert(beforeZombies.zombie_staff_sessions > 0);
   assert(beforeZombies.zombie_withdrawn_whatsapp > 0);
 
-  // Execute isolated restore verification -> replays tombstones, checks 0 zombies across all 10 classes, transitions backup -> restore_verified!
-  const verOk = await superAdmin1.client.fetch(
-    `/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`,
-    {
-      environment_kind: "isolated_empty_db",
-      target_db_fingerprint: `qcw_dr_isolated_pass_${Date.now()}`,
-      outbound_side_effects_disabled: true,
-    },
-    "POST",
-    201,
+  const media = Buffer.from("independent media fixture");
+  const mediaId = randomUUID();
+  await pool.query(
+    `INSERT INTO storage_objects(id, storage_instance_id, storage_provider_key, bucket, object_key, purpose, visibility,
+         declared_mime, size_bytes, expected_sha256, verified_sha256, status, is_immutable, variant_kind, created_by)
+       VALUES ($1,$2,'pri-w74','qcw-media-primary-74',$3,'report_render_candidate','private',
+         'application/pdf',$4,$5,$5,'ready',true,'report_pdf',$6)`,
+    [mediaId, primaryStorageId, `original/${mediaId}.pdf`, media.length, sha256(media), superAdmin1.userId],
   );
-  verifiedRestoreRunId = verOk.body.restore_verification_run.id;
+
+  const store = new Map<string, Buffer>();
+  const s3 = createServer((req, res) => {
+    const data = store.get(decodeURIComponent(req.url?.split("?")[0] ?? ""));
+    if (req.method !== "GET" || !req.headers.authorization || !data) return res.writeHead(404).end();
+    res.writeHead(200, { "content-length": data.length, "x-amz-version-id": "verified-fixture-version" }).end(data);
+  });
+  s3.listen(0, "127.0.0.1");
+  await once(s3, "listening");
+  const address = s3.address() as { port: number };
+  const localOrigin = `http://127.0.0.1:${address.port}`;
+  registerTestAllowedStorageEndpointOrigin(localOrigin);
+  const previousSource = process.env.SOURCE_DATABASE_URL;
+  const previousAdmin = process.env.RECOVERY_ISOLATED_ADMIN_URL;
+  process.env.SOURCE_DATABASE_URL = target;
+  const admin = new URL(target);
+  admin.pathname = "/postgres";
+  process.env.RECOVERY_ISOLATED_ADMIN_URL = admin.href;
+  try {
+    await pool.query(
+      `UPDATE storage_instances SET endpoint_url = $2, addressing_style = 'path', allow_reads = true WHERE id = $1`,
+      [distinctBackupStorageId, localOrigin],
+    );
+    for (const [key, value] of [["access_key_id", "fixture-key"], ["secret_access_key", "fixture-secret"]]) {
+      await pool.query(
+        `INSERT INTO storage_instance_secrets(instance_id, secret_name, ciphertext, masked_hint) VALUES ($1,$2,$3,'fixture')`,
+        [distinctBackupStorageId, key, seal(value)],
+      );
+    }
+    const dump = execFileSync("pg_dump", ["--format=custom", "--no-owner", "--no-privileges", target], { maxBuffer: 32 * 1024 * 1024 });
+    const watermarks = await collectDomainWatermarkSnapshot(pool);
+    const manifestDigests = new Map<string, string>();
+    for (const runId of [corruptBackupRunId, untrustedManifestRunId, missingMirrorBackupRunId, verifiedBackupRunId]) {
+      const prefix = `/qcw-dr-offsite-74/backups/${runId}`;
+      const run = (await pool.query("SELECT encryption_key_version FROM backup_runs WHERE id = $1", [runId])).rows[0];
+      const manifest = Buffer.from(JSON.stringify({
+        format: 1, backup_run_id: runId, archived_at: new Date().toISOString(), git_sha: "a".repeat(40),
+        dump_sha256: sha256(dump), dump_bytes: dump.length, encryption_key_version: run.encryption_key_version, watermarks,
+      }));
+      store.set(`${prefix}/manifest.json`, manifest);
+      manifestDigests.set(runId, sha256(manifest));
+      const bytes = Buffer.from(dump);
+      if (runId === corruptBackupRunId) bytes[0] ^= 0xff;
+      store.set(`${prefix}/database.dump`, bytes);
+      if (runId === verifiedBackupRunId) store.set(`${prefix}/objects/${mediaId}`, media);
+    }
+
+    await assert.rejects(() => verifyControlledBackup(untrustedManifestRunId, sha256("different manifest")), /BACKUP_INTEGRITY_MISMATCH/);
+    await assert.rejects(() => verifyControlledBackup(corruptBackupRunId, manifestDigests.get(corruptBackupRunId)), /BACKUP_INTEGRITY_MISMATCH/);
+    await assert.rejects(() => verifyControlledBackup(missingMirrorBackupRunId, manifestDigests.get(missingMirrorBackupRunId)), /STORAGE_GET_FAILED/);
+    const verification = await verifyControlledBackup(verifiedBackupRunId, manifestDigests.get(verifiedBackupRunId));
+    verifiedRestoreRunId = verification.restore_verification_run_id;
+  } finally {
+    registerTestAllowedStorageEndpointOrigin(null);
+    if (previousSource === undefined) delete process.env.SOURCE_DATABASE_URL;
+    else process.env.SOURCE_DATABASE_URL = previousSource;
+    if (previousAdmin === undefined) delete process.env.RECOVERY_ISOLATED_ADMIN_URL;
+    else process.env.RECOVERY_ISOLATED_ADMIN_URL = previousAdmin;
+    s3.close();
+    await once(s3, "close");
+  }
+
+  const verOk = await superAdmin1.client.fetch(
+    `/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`, {}, "POST", 201,
+  );
+  assert.equal(verOk.body.restore_verification_run.id, verifiedRestoreRunId);
   assert.equal(verOk.body.restore_verification_run.status, "passed");
   assert.equal(verOk.body.domain_integrity_checks.cap28_zero_resurrection, true);
   assert(verOk.body.tombstone_summary.replayed_tombstones >= 4);
-
-  // Confirm zero zombies remain across all 10 tombstone classes AFTER replay
-  const afterZombies = await countResurrectedTombstoneZombies(pool);
-  for (const [k, v] of Object.entries(afterZombies)) {
-    assert.equal(v, 0, `Expected 0 zombies after replay for ${k}`);
-  }
+  assert.deepEqual(await countResurrectedTombstoneZombies(pool), beforeZombies, "CLI replay changed the source database");
+  await superAdmin1.client.fetch(`/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`, {}, "POST", 201);
+  const receipts = await pool.query("SELECT id FROM trusted_reviewed_recoveries WHERE restore_verification_run_id = $1", [verifiedRestoreRunId]);
+  assert.equal(receipts.rowCount, 1);
+  await assert.rejects(
+    () => pool.query("UPDATE backup_runs SET db_dump_sha256 = $2 WHERE id = $1", [verifiedBackupRunId, sha256("tampered")]),
+    (e: { code?: string }) => e.code === "55000",
+  );
 
   // Assert backward status transition from restore_verified is blocked by 55000
   await assert.rejects(
@@ -503,6 +505,24 @@ test("T74-4 (OPS-04 / §68.4–68.5): Controlled production restore approval req
   assert.equal(rejRes.body.approval.status, "rejected");
   assert.equal(rejRes.body.approval.rejection_reason, "Cutover window postponed pending carrier check");
 
+  const priorToStorageChange = await superAdmin1.client.fetch("/staff/admin/backups/restore-approvals", {
+    backup_run_id: verifiedBackupRunId, restore_verification_run_id: verifiedRestoreRunId,
+    target_environment: "staging-canary", maintenance_mode_confirmed: true,
+    rollback_plan: "Return to the independently stored pre-cutover snapshot", external_watermark_plan: "Compare provider settlement records before cutover",
+  }, "POST", 201);
+  await pool.query("UPDATE storage_instances SET allow_reads = false WHERE id = $1", [distinctBackupStorageId]);
+  try {
+    const blocked = await superAdmin2.client.fetch(
+      `/staff/admin/backups/restore-approvals/${priorToStorageChange.body.approval.id}/decide`,
+      { decision: "approved_for_ops_runbook" }, "POST", 409,
+    );
+    assert.equal(blocked.body.error.code, "BACKUP_NOT_RESTORE_VERIFIED");
+    const health = await superAdmin1.client.fetch("/staff/admin/system-health");
+    assert.equal(health.body.checks.backup_restore.status, "unknown");
+  } finally {
+    await pool.query("UPDATE storage_instances SET allow_reads = true WHERE id = $1", [distinctBackupStorageId]);
+  }
+
   // 55000 blocks UPDATE or DELETE on terminal approval record
   await assert.rejects(
     () => pool.query(`UPDATE production_restore_approvals SET status = 'rejected' WHERE id = $1`, [approvalId]),
@@ -550,6 +570,7 @@ test("T74-5 (PAGE-M28 / RBAC / Real pg_dump+pg_restore E2E CLI): CLI drill, rout
   for (const errCode of [
     "RECOVERY_OUTBOUND_SIDE_EFFECTS_FORBIDDEN",
     "BACKUP_INTEGRITY_MISMATCH",
+    "BACKUP_EVIDENCE_REQUIRED",
     "BACKUP_NOT_RESTORE_VERIFIED",
     "BACKUP_RESTORE_SOD_REQUIRED",
     "BACKUP_RUN_NOT_FOUND",

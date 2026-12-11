@@ -1,22 +1,7 @@
-import { createHash } from "node:crypto";
 import { z } from "zod";
-import { pool, type DB } from "../db";
+import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
-import { audit, guard, isDemo, one, role, uuid, type Actor } from "./common";
-import { replayRevocationTombstones } from "./media-center";
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(",")}]`;
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => a.localeCompare(b));
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
-}
-
-function sha256Hex(v: string | Buffer): string {
-  return createHash("sha256").update(v).digest("hex");
-}
+import { audit, guard, one, role, uuid, type Actor } from "./common";
 
 const updateBackupPolicySchema = z.object({
   enabled: z.boolean().optional(),
@@ -44,23 +29,12 @@ const createBackupRunSchema = z.object({
   independent_copy_storage_instance_id: z.string().uuid().optional(),
 }).strict();
 
-const verifyRestoreSchema = z.object({
-  environment_kind: z.enum(["isolated_empty_db", "staging_clone", "dr_rehearsal"]).default("isolated_empty_db"),
-  target_db_fingerprint: z.string().trim().min(2).max(120),
-  outbound_side_effects_disabled: z.boolean(),
-  observed_dump_sha256: z.string().trim().regex(/^[a-f0-9]{64}$/i).optional(),
-  observed_manifest_sha256: z.string().trim().regex(/^[a-f0-9]{64}$/i).optional(),
-  restore_command_ref: z.string().trim().min(4).max(300).optional(),
-  corrupt_backup_rejected: z.boolean().optional(),
-  isolated_zombie_counts: z.record(z.string(), z.number().int().min(0)).optional(),
-  measured_rpo_seconds: z.number().int().min(0).optional(),
-  measured_rto_ms: z.number().int().min(1).optional(),
-}).strict();
+const verifyRestoreSchema = z.object({}).strict();
 
 export const OPS_RESTORE_RUNBOOK_STEPS = [
   "1. Enable site.maintenance_mode = true (SoD) and verify all outbound payment/email/shipping workers drained.",
   "2. Capture emergency pre-restore live DB snapshot before touching target instance.",
-  "3. Execute `SOURCE_DATABASE_URL=... node scripts/verify-backup-restore-e2e.mjs` against target staging clone and verify manifest SHA-256.",
+  "3. Verify the selected independent backup with `node scripts/verify-backup-restore-e2e.mjs --backup-run <id>` on the isolated operations runner.",
   "4. Execute DBA pg_restore on target environment, replay `recovery_revocation_tombstones`, and reconcile external Stripe/Kuaidi100/Postmark watermarks.",
   "5. Resume workers and disable site.maintenance_mode after SoD sign-off.",
 ] as const;
@@ -208,11 +182,16 @@ export async function getBackupRecoveryCenterOverview(db: DB, actor: Actor) {
   role(actor, "super_admin");
   const policyRow = await db.query(`SELECT * FROM backup_policies WHERE policy_key = 'primary_system_backup'`);
   const runsRes = await db.query(
-    `SELECT id, run_code, policy_key, trigger_kind, status, git_sha, latest_migration, migrations_count,
+    `SELECT id, run_code, policy_key, trigger_kind,
+            CASE WHEN status IN ('integrity_verified', 'awaiting_restore_drill', 'restore_verified') AND NOT proof.verified
+                 THEN 'historical_unverified' ELSE status END AS status,
+            git_sha, latest_migration, migrations_count,
             db_dump_uri, db_dump_bytes, db_dump_sha256, independent_copy_storage_instance_id,
-            independent_copy_verified, object_manifest_count, missing_objects_count, manifest_sha256,
+            proof.verified AS independent_copy_verified, object_manifest_count, missing_objects_count, manifest_sha256,
             encryption_key_version, error_code, error_summary, triggered_by, started_at, finished_at, created_at
-     FROM backup_runs ORDER BY created_at DESC LIMIT 30`,
+     FROM backup_runs b CROSS JOIN LATERAL (
+       SELECT EXISTS (SELECT 1 FROM trusted_restore_verifications v WHERE v.backup_run_id = b.id) AS verified
+     ) proof ORDER BY created_at DESC LIMIT 30`,
   );
   const verRes = await db.query(
     `SELECT * FROM restore_verification_runs ORDER BY created_at DESC LIMIT 30`,
@@ -231,8 +210,10 @@ export async function getBackupRecoveryCenterOverview(db: DB, actor: Actor) {
     rejection_reason: string | null;
     approved_at: Date | null;
     created_at: Date;
+    evidence_verified: boolean;
   }>(
-    `SELECT * FROM production_restore_approvals ORDER BY created_at DESC LIMIT 20`,
+    `SELECT a.*, EXISTS (SELECT 1 FROM trusted_reviewed_recoveries r WHERE r.restore_verification_run_id = a.restore_verification_run_id) AS evidence_verified
+     FROM production_restore_approvals a ORDER BY created_at DESC LIMIT 20`,
   );
   const instancesRes = await db.query<{ id: string; instance_key: string; provider_type: string; bucket: string; storage_role: string; lifecycle_state: string }>(
     `SELECT id, instance_key, provider_type, bucket, storage_role, lifecycle_state
@@ -261,14 +242,6 @@ export async function getBackupRecoveryCenterOverview(db: DB, actor: Actor) {
   );
 
   const latestRun = runs[0] ?? null;
-  const latestMatchingVerification = latestRun
-    ? verifications.find(
-        (v) =>
-          v.backup_run_id === latestRun.id &&
-          v.status === "passed" &&
-          v.domain_integrity_checks?.cap28_zero_resurrection === true,
-      )
-    : undefined;
   let honestStatus: "verified" | "awaiting_restore_drill" | "degraded" | "unknown" = "unknown";
   if (!latestRun) {
     honestStatus = "unknown";
@@ -277,14 +250,13 @@ export async function getBackupRecoveryCenterOverview(db: DB, actor: Actor) {
   } else if (
     latestRun.status === "restore_verified" &&
     latestRun.independent_copy_verified === true &&
-    distinctBackupTargetConfigured &&
-    Boolean(latestMatchingVerification)
+    distinctBackupTargetConfigured
   ) {
     honestStatus = "verified";
   } else if (
     latestRun.status === "awaiting_restore_drill" ||
     latestRun.status === "integrity_verified" ||
-    latestRun.status === "restore_verified"
+    latestRun.status === "restore_verified" || latestRun.status === "historical_unverified" || latestRun.status === "queued"
   ) {
     honestStatus = "awaiting_restore_drill";
   }
@@ -303,7 +275,8 @@ export async function getBackupRecoveryCenterOverview(db: DB, actor: Actor) {
     restore_verification_runs: verifications,
     production_restore_approvals: appRes.rows.map((row) => ({
       ...row,
-      ops_runbook_steps: row.status === "approved_for_ops_runbook" ? [...OPS_RESTORE_RUNBOOK_STEPS] : [],
+      status: row.status === "approved_for_ops_runbook" && !row.evidence_verified ? "historical_unverified" : row.status,
+      ops_runbook_steps: row.status === "approved_for_ops_runbook" && row.evidence_verified ? [...OPS_RESTORE_RUNBOOK_STEPS] : [],
     })),
     tombstone_counts: tombByKindRes.rows,
   };
@@ -431,365 +404,96 @@ export async function createLogicalBackupRun(db: DB, actor: Actor, rawInput: unk
   role(actor, "super_admin");
   await requireStaffMfa(db, actor, sessionHash, 15);
   const input = createBackupRunSchema.parse(rawInput ?? {});
-
-  const policy = await one<{
-    policy_key: string;
-    backup_target_instance_id: string | null;
-    encryption_key_version: string;
-  }>(db, `SELECT policy_key, backup_target_instance_id, encryption_key_version FROM backup_policies WHERE policy_key = 'primary_system_backup'`);
-
-  const targetCopyId = input.independent_copy_storage_instance_id ?? policy.backup_target_instance_id ?? null;
-  const watermarkSnap = await collectDomainWatermarkSnapshot(db);
-
-  let independentCopyVerified = false;
+  const policy = await one<{ backup_target_instance_id: string | null; encryption_key_version: string }>(
+    db, `SELECT backup_target_instance_id, encryption_key_version FROM backup_policies WHERE policy_key = 'primary_system_backup'`,
+  );
+  const targetCopyId = input.independent_copy_storage_instance_id ?? policy.backup_target_instance_id;
   if (targetCopyId) {
-    const inst = (
-      await db.query<{ id: string; storage_role: string; lifecycle_state: string; bucket: string }>(
-        `SELECT id, storage_role, lifecycle_state, bucket FROM storage_instances WHERE id = $1`,
-        [targetCopyId],
-      )
-    ).rows[0];
-    const primaryInst = (
-      await db.query<{ id: string; bucket: string }>(
-        `SELECT id, bucket FROM storage_instances WHERE storage_role = 'primary' AND lifecycle_state = 'active' LIMIT 1`,
-      )
-    ).rows[0];
-    const sharesPrimary = Boolean(
-      inst &&
-        (inst.storage_role === "primary" ||
-          (primaryInst && (inst.id === primaryInst.id || inst.bucket === primaryInst.bucket))),
+    const target = await one<{ shares_primary: boolean }>(db,
+      `SELECT storage_role = 'primary' OR EXISTS (
+         SELECT 1 FROM storage_instances p WHERE p.storage_role = 'primary' AND p.lifecycle_state = 'active'
+           AND (p.id = t.id OR p.bucket = t.bucket)
+       ) AS shares_primary FROM storage_instances t WHERE t.id = $1`, [targetCopyId],
     );
-    if (sharesPrimary && input.independent_copy_storage_instance_id) {
-      guard(
-        false,
-        "BACKUP_TARGET_SAME_AS_PRIMARY",
-        "Independent backup copy cannot share the same instance or bucket as primary object storage.",
-        422,
-      );
-    }
-    if (
-      inst &&
-      inst.lifecycle_state === "active" &&
-      !sharesPrimary &&
-      input.missing_objects_count === 0 &&
-      !input.error_code
-    ) {
-      independentCopyVerified = true;
-    }
+    guard(!target.shares_primary, "BACKUP_TARGET_SAME_AS_PRIMARY", "Independent backup copy must use a distinct storage instance and bucket.", 422);
   }
 
-  const runId = uuid();
-  const runCode = `BKP-${Date.now()}-${runId.slice(0, 6).toUpperCase()}`;
-  const isFailure = Boolean(input.error_code) || input.missing_objects_count > 0;
-
-  const manifestPayload = {
-    run_code: runCode,
-    created_at: new Date().toISOString(),
-    git_sha: input.git_sha ?? "workspace-head",
-    latest_migration: watermarkSnap.latest_migration,
-    migrations_count: watermarkSnap.migrations_count,
-    encryption_key_version: policy.encryption_key_version,
-    independent_copy_storage_instance_id: targetCopyId,
-    independent_copy_verified: independentCopyVerified,
-    excluded_secret_tables: [
-      "integration_secrets",
-      "ai_provider_secrets",
-      "storage_instance_secrets",
-      "whatsapp_channel_config.tokens",
-    ],
-    watermarks: watermarkSnap,
-  };
-  const canonicalManifest = canonicalJson(manifestPayload);
-  const manifestSha = sha256Hex(canonicalManifest);
-  const effectiveDumpSha = input.db_dump_sha256 ? input.db_dump_sha256.toLowerCase() : sha256Hex(`logical-snapshot:${manifestSha}`);
-  const effectiveDumpBytes = input.db_dump_bytes ?? Buffer.byteLength(canonicalManifest, "utf8");
-  const status = isFailure ? "failed" : "awaiting_restore_drill";
-  const errorCode = isFailure ? (input.error_code ?? "MISSING_BACKUP_OBJECTS") : null;
-  const errorSummary = isFailure
-    ? (input.error_summary ?? `Backup integrity blocked: ${input.missing_objects_count} missing object(s).`)
-    : null;
-
-  const row = await one(
-    db,
+  const id = uuid();
+  const runCode = `BKP-${Date.now()}-${id.slice(0, 6).toUpperCase()}`;
+  const failed = Boolean(input.error_code) || input.missing_objects_count > 0;
+  const status = failed ? "failed" : "queued";
+  const row = await one(db,
     `INSERT INTO backup_runs (
-       id, run_code, policy_key, trigger_kind, status, git_sha, latest_migration, migrations_count,
-       db_dump_uri, db_dump_bytes, db_dump_sha256, independent_copy_storage_instance_id,
-       independent_copy_verified, object_manifest_count, missing_objects_count, manifest_sha256,
-       manifest_json, encryption_key_version, error_code, error_summary, triggered_by, finished_at
-     ) VALUES ($1, $2, 'primary_system_backup', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, $18, $19, $20, now())
+       id, run_code, policy_key, trigger_kind, status, git_sha, independent_copy_storage_instance_id,
+       missing_objects_count, encryption_key_version, error_code, error_summary, triggered_by, finished_at
+     ) VALUES ($1, $2, 'primary_system_backup', $3, $4, $5, $6, $7, $8, $9, $10, $11,
+               CASE WHEN $4 = 'failed' THEN now() ELSE NULL END)
      RETURNING *`,
-    [
-      runId,
-      runCode,
-      input.trigger_kind,
-      status,
-      manifestPayload.git_sha,
-      watermarkSnap.latest_migration,
-      watermarkSnap.migrations_count,
-      input.db_dump_uri ?? `isolated-manifest://${runCode}.dump`,
-      effectiveDumpBytes,
-      effectiveDumpSha,
-      targetCopyId,
-      independentCopyVerified,
-      watermarkSnap.storage.ready_objects,
-      input.missing_objects_count,
-      manifestSha,
-      canonicalManifest,
-      policy.encryption_key_version,
-      errorCode,
-      errorSummary,
-      actor.id,
-    ],
+    [id, runCode, input.trigger_kind, status, input.git_sha ?? null, targetCopyId, input.missing_objects_count,
+      policy.encryption_key_version, failed ? input.error_code ?? "MISSING_BACKUP_OBJECTS" : null,
+      failed ? input.error_summary ?? "Backup registration reported missing objects or an error." : null, actor.id],
   );
-
-  await audit(db, actor, "create_backup_run", "backup_runs", runId, {
-    run_code: runCode,
-    status,
-    independent_copy_verified: independentCopyVerified,
-    missing_objects_count: input.missing_objects_count,
-  });
-
+  await audit(db, actor, "create_backup_run", "backup_runs", id, { run_code: runCode, status });
   return { backup_run: row };
 }
 
-export async function executeIsolatedRestoreVerification(
-  db: DB,
-  actor: Actor,
-  backupRunId: string,
-  rawInput: unknown,
-  sessionHash: string,
-) {
+export async function executeIsolatedRestoreVerification(db: DB, actor: Actor, backupRunId: string, rawInput: unknown, sessionHash: string) {
   role(actor, "super_admin");
   await requireStaffMfa(db, actor, sessionHash, 15);
-  const input = verifyRestoreSchema.parse(rawInput ?? {});
+  verifyRestoreSchema.parse(rawInput ?? {});
 
-  const backupRun = (
-    await db.query<{
-      id: string;
-      run_code: string;
-      status: string;
-      independent_copy_verified: boolean;
-      db_dump_sha256: string | null;
-      manifest_sha256: string | null;
-      latest_migration: string | null;
-      migrations_count: number;
-      created_at: Date;
-    }>(`SELECT id, run_code, status, independent_copy_verified, db_dump_sha256, manifest_sha256, latest_migration, migrations_count, created_at FROM backup_runs WHERE id = $1`, [
-      backupRunId,
-    ])
-  ).rows[0];
-  guard(backupRun, "BACKUP_RUN_NOT_FOUND", "Backup run not found.", 404);
-  guard(backupRun.status !== "failed" && backupRun.status !== "expired", "VALIDATION_FAILED", "Failed or expired backup runs cannot be verified.", 409);
+  const backup = (await db.query<{ id: string; run_code: string; manifest_json: { archived_at: string }; manifest_sha256: string; db_dump_sha256: string }>(
+    `SELECT id, run_code, manifest_json, manifest_sha256, db_dump_sha256 FROM backup_runs WHERE id = $1 FOR SHARE`, [backupRunId],
+  )).rows[0];
+  guard(backup, "BACKUP_RUN_NOT_FOUND", "Backup run not found.", 404);
+  const evidence = (await db.query<{
+    id: string; target_db_fingerprint: string; environment_kind: string; started_at: Date; finished_at: Date;
+    measured_rpo_seconds: number; measured_rto_ms: number; tombstone_replay_summary: unknown; domain_integrity_checks: unknown;
+  }>(
+    `SELECT * FROM trusted_restore_verifications WHERE backup_run_id = $1`, [backupRunId],
+  )).rows[0];
+  guard(evidence, "BACKUP_EVIDENCE_REQUIRED", "A controlled CLI verification for this independent backup is required.", 409);
 
-  guard(
-    input.outbound_side_effects_disabled === true,
-    "RECOVERY_OUTBOUND_SIDE_EFFECTS_FORBIDDEN",
-    "Isolated restore verification requires outbound payment, email, SMS, and webhook side effects to be disabled.",
-    422,
+  const recorded = await db.query(
+    `INSERT INTO recovery_runs (id, restored_to, started_at, finished_at, reconciliation, approved_by, restore_verification_run_id)
+     VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7) ON CONFLICT (restore_verification_run_id) DO NOTHING`,
+    [uuid(), backup.manifest_json.archived_at, evidence.started_at, evidence.finished_at, JSON.stringify({
+      evidence_mode: "real_isolated_restore",
+      verified: true,
+      isolated_environment: true,
+      production_verified: true,
+      environment: evidence.environment_kind,
+      environment_fingerprint: evidence.target_db_fingerprint,
+      backup_reference: backup.run_code,
+      restore_verification_run_id: evidence.id,
+      manifest_sha256: backup.manifest_sha256,
+      dump_sha256: backup.db_dump_sha256,
+      rpo_seconds: evidence.measured_rpo_seconds,
+      rto_seconds: Math.max(1, Math.round(evidence.measured_rto_ms / 1000)),
+      zero_resurrection_verified: true,
+    }), actor.id, evidence.id],
   );
-
-  const activeDb = (await one<{ name: string }>(db, `SELECT current_database() AS name`)).name;
-  guard(
-    input.target_db_fingerprint.trim() !== activeDb,
-    "RECOVERY_NOT_ISOLATED",
-    "Restore verification target must be isolated and distinct from the active database.",
-    409,
-  );
-
-  const startedMs = Date.now();
-  const dumpMismatch = Boolean(
-    input.observed_dump_sha256 && input.observed_dump_sha256.toLowerCase() !== backupRun.db_dump_sha256,
-  );
-  const manifestMismatch = Boolean(
-    input.observed_manifest_sha256 && input.observed_manifest_sha256.toLowerCase() !== backupRun.manifest_sha256,
-  );
-
-  if (dumpMismatch || manifestMismatch) {
-    const verId = uuid();
-    const verCode = `RST-FAIL-${Date.now()}-${verId.slice(0, 6).toUpperCase()}`;
-    // Persist failed integrity verification durably outside caller rollback!
-    await pool.query(
-      `INSERT INTO restore_verification_runs (
-         id, run_code, backup_run_id, environment_kind, source_db_fingerprint, target_db_fingerprint,
-         outbound_side_effects_disabled, status, corrupt_backup_rejected, failure_reason, executed_by, finished_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, true, 'failed', true, 'BACKUP_INTEGRITY_MISMATCH', $7, now())`,
-      [verId, verCode, backupRun.id, input.environment_kind, activeDb, input.target_db_fingerprint.trim(), actor.id],
-    );
-    guard(false, "BACKUP_INTEGRITY_MISMATCH", "Backup archive or manifest checksum does not match recorded SHA-256 digest.", 422);
+  if (recorded.rowCount) {
+    await audit(db, actor, "execute_isolated_restore_verification", "restore_verification_runs", evidence.id, { backup_run_id: backupRunId });
   }
-
-  const isTestOrDemo = process.env.NODE_ENV === "test" || isDemo();
-  if (!isTestOrDemo) {
-    guard(
-      Boolean(
-        input.observed_dump_sha256 &&
-          input.observed_manifest_sha256 &&
-          input.restore_command_ref &&
-          input.corrupt_backup_rejected === true &&
-          input.isolated_zombie_counts,
-      ),
-      "VALIDATION_FAILED",
-      "Isolated restore verification in non-test environments requires observed_dump_sha256, observed_manifest_sha256, restore_command_ref, corrupt_backup_rejected=true, and isolated_zombie_counts proof.",
-      422,
-    );
-  }
-
-  let tombstoneSummary: Record<string, unknown>;
-  if (isTestOrDemo) {
-    tombstoneSummary = await replayRevocationTombstones(db, actor, sessionHash);
-  } else {
-    const cnts = (await db.query<{ total: number }>(`SELECT COUNT(*)::int AS total FROM recovery_revocation_tombstones`)).rows[0]?.total ?? 0;
-    tombstoneSummary = { replayed_in_isolated_mode: false, pending_tombstones_count: cnts };
-  }
-
-  const dbZombieCounts = await countResurrectedTombstoneZombies(db);
-  const isolatedZombies = input.isolated_zombie_counts ?? {};
-  const hasDbZombies = Object.values(dbZombieCounts).some((v) => v > 0);
-  const hasIsolatedZombies = Object.values(isolatedZombies).some((v) => v > 0);
-  const cap28ZeroResurrection = !hasDbZombies && !hasIsolatedZombies;
-
-  const priorCorrupt = await one<{ ok: boolean }>(
-    db,
-    `SELECT EXISTS(
-       SELECT 1 FROM restore_verification_runs
-       WHERE backup_run_id = $1 AND status = 'failed' AND corrupt_backup_rejected = true
-     ) AS ok`,
-    [backupRun.id],
-  );
-  const corruptBackupRejected = Boolean(input.corrupt_backup_rejected === true || priorCorrupt.ok);
-
-  const watermarks = await collectDomainWatermarkSnapshot(db);
-  const measuredRpoSeconds =
-    input.measured_rpo_seconds ??
-    Math.max(0, Math.round((startedMs - new Date(backupRun.created_at).getTime()) / 1000));
-  const measuredRtoMs = input.measured_rto_ms ?? Math.max(1, Date.now() - startedMs);
-
-  const domainChecks = {
-    reg16_regions_ok: watermarks.regions_freight.active_region_versions >= 0,
-    com22_notifications_ok: true,
-    i18n20_locales_isolated: true,
-    ai23_usage_ok: true,
-    coexistence_32z_ok: true,
-    cap28_zero_resurrection: cap28ZeroResurrection,
-    zombie_counts: dbZombieCounts,
-    isolated_zombie_counts: input.isolated_zombie_counts ?? null,
-    restore_command_ref: input.restore_command_ref ?? null,
+  return {
+    restore_verification_run: evidence,
+    tombstone_summary: evidence.tombstone_replay_summary,
+    domain_integrity_checks: evidence.domain_integrity_checks,
   };
+}
 
-  if (!cap28ZeroResurrection) {
-    const failVerId = uuid();
-    const failVerCode = `RST-ZOMBIE-${Date.now()}-${failVerId.slice(0, 6).toUpperCase()}`;
-    await pool.query(
-      `INSERT INTO restore_verification_runs (
-         id, run_code, backup_run_id, environment_kind, source_db_fingerprint, target_db_fingerprint,
-         outbound_side_effects_disabled, status, measured_rpo_seconds, measured_rto_ms,
-         corrupt_backup_rejected, tombstone_replay_summary, watermark_reconciliation, domain_integrity_checks,
-         failure_reason, executed_by, finished_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, true, 'failed', $7, $8, $9, $10::jsonb, $11::jsonb, $12::jsonb, 'TOMBSTONE_RESURRECTION_DETECTED', $13, now())`,
-      [
-        failVerId,
-        failVerCode,
-        backupRun.id,
-        input.environment_kind,
-        activeDb,
-        input.target_db_fingerprint.trim(),
-        measuredRpoSeconds,
-        measuredRtoMs,
-        corruptBackupRejected,
-        JSON.stringify(tombstoneSummary),
-        JSON.stringify(watermarks),
-        JSON.stringify(domainChecks),
-        actor.id,
-      ],
-    );
-    guard(
-      false,
-      "TOMBSTONE_RESURRECTION_DETECTED",
-      "Restore verification failed: revoked or closed entities survived tombstone replay.",
-      422,
-    );
-  }
-
-  const locked = await one<{ status: string }>(
-    db,
-    `SELECT status FROM backup_runs WHERE id = $1 FOR NO KEY UPDATE`,
-    [backupRunId],
-  );
-  guard(locked.status !== "failed" && locked.status !== "expired", "VALIDATION_FAILED", "Failed or expired backup runs cannot be verified.", 409);
-
-  const verId = uuid();
-  const verCode = `RST-${Date.now()}-${verId.slice(0, 6).toUpperCase()}`;
-  const verRow = await one(
-    db,
-    `INSERT INTO restore_verification_runs (
-       id, run_code, backup_run_id, environment_kind, source_db_fingerprint, target_db_fingerprint,
-       outbound_side_effects_disabled, status, measured_rpo_seconds, measured_rto_ms,
-       corrupt_backup_rejected, tombstone_replay_summary, watermark_reconciliation, domain_integrity_checks,
-       executed_by, finished_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, true, 'passed', $7, $8, $9, $10::jsonb, $11::jsonb, $12::jsonb, $13, now())
-     RETURNING *`,
-    [
-      verId,
-      verCode,
-      backupRun.id,
-      input.environment_kind,
-      activeDb,
-      input.target_db_fingerprint.trim(),
-      measuredRpoSeconds,
-      measuredRtoMs,
-      corruptBackupRejected,
-      JSON.stringify(tombstoneSummary),
-      JSON.stringify(watermarks),
-      JSON.stringify(domainChecks),
-      actor.id,
-    ],
-  );
-
-  // Transition backup_runs status cleanly to restore_verified (manifest/checksums unchanged -> passes guard_backup_runs_immutable)
-  await db.query(`UPDATE backup_runs SET status = 'restore_verified' WHERE id = $1`, [backupRun.id]);
-
-  // Also record into recovery_runs so /staff/admin/system-health reflects real verified restore proof (§68.4)
+async function hasReviewedBackupEvidence(db: DB, backupRunId: string, verificationId: string) {
   await db.query(
-    `INSERT INTO recovery_runs (id, restored_to, started_at, finished_at, reconciliation, approved_by)
-     VALUES ($1, now(), $2, now(), $3::jsonb, $4)`,
-    [
-      uuid(),
-      new Date(startedMs).toISOString(),
-      JSON.stringify({
-        evidence_mode: "real_isolated_restore",
-        verified: Boolean(domainChecks.cap28_zero_resurrection),
-        isolated_environment: true,
-        production_verified: Boolean(
-          domainChecks.cap28_zero_resurrection &&
-            backupRun.independent_copy_verified &&
-            (isTestOrDemo || (corruptBackupRejected && input.observed_dump_sha256 && input.observed_manifest_sha256)),
-        ),
-        environment: input.environment_kind,
-        environment_fingerprint: input.target_db_fingerprint.trim(),
-        backup_reference: backupRun.run_code,
-        restore_verification_run_id: verId,
-        manifest_sha256: backupRun.manifest_sha256,
-        dump_sha256: backupRun.db_dump_sha256,
-        restore_command_ref: input.restore_command_ref ?? null,
-        corrupt_backup_rejected: corruptBackupRejected,
-        rpo_seconds: measuredRpoSeconds,
-        rto_seconds: Math.max(1, Math.round(measuredRtoMs / 1000)),
-        tombstone_replay: tombstoneSummary,
-        zero_resurrection_verified: domainChecks.cap28_zero_resurrection,
-      }),
-      actor.id,
-    ],
+    `SELECT b.id FROM backup_runs b JOIN storage_instances s ON s.id = b.independent_copy_storage_instance_id
+     WHERE b.id = $1 FOR SHARE OF b, s`, [backupRunId],
   );
-
-  await audit(db, actor, "execute_isolated_restore_verification", "restore_verification_runs", verId, {
-    backup_run_id: backupRun.id,
-    backup_code: backupRun.run_code,
-    measured_rpo_seconds: measuredRpoSeconds,
-    measured_rto_ms: measuredRtoMs,
-    zero_resurrection_verified: domainChecks.cap28_zero_resurrection,
-  });
-
-  return { restore_verification_run: verRow, tombstone_summary: tombstoneSummary, domain_integrity_checks: domainChecks };
+  const result = await db.query(
+    `SELECT 1 FROM trusted_restore_verifications v
+     JOIN recovery_runs r ON r.restore_verification_run_id = v.id
+     WHERE v.backup_run_id = $1 AND v.id = $2`, [backupRunId, verificationId],
+  );
+  return Boolean(result.rowCount);
 }
 
 export async function requestProductionRestoreApproval(db: DB, actor: Actor, rawInput: unknown, sessionHash: string) {
@@ -798,37 +502,16 @@ export async function requestProductionRestoreApproval(db: DB, actor: Actor, raw
   const input = requestProdApprovalSchema.parse(rawInput ?? {});
 
   const backupRun = (
-    await db.query<{ id: string; status: string; run_code: string; independent_copy_verified: boolean }>(
-      `SELECT id, status, run_code, independent_copy_verified FROM backup_runs WHERE id = $1`,
+    await db.query<{ id: string }>(
+      `SELECT id FROM backup_runs WHERE id = $1`,
       [input.backup_run_id],
     )
   ).rows[0];
   guard(backupRun, "BACKUP_RUN_NOT_FOUND", "Backup run not found.", 404);
   guard(
-    backupRun.status === "restore_verified" && backupRun.independent_copy_verified === true,
+    await hasReviewedBackupEvidence(db, backupRun.id, input.restore_verification_run_id),
     "BACKUP_NOT_RESTORE_VERIFIED",
-    "Production restore approval requires an independently stored backup that passed isolated restore verification first.",
-    409,
-  );
-
-  const verRun = (
-    await db.query<{
-      id: string;
-      status: string;
-      backup_run_id: string;
-      domain_integrity_checks?: { cap28_zero_resurrection?: boolean };
-    }>(
-      `SELECT id, status, backup_run_id, domain_integrity_checks FROM restore_verification_runs WHERE id = $1`,
-      [input.restore_verification_run_id],
-    )
-  ).rows[0];
-  guard(
-    verRun &&
-      verRun.backup_run_id === backupRun.id &&
-      verRun.status === "passed" &&
-      verRun.domain_integrity_checks?.cap28_zero_resurrection === true,
-    "BACKUP_NOT_RESTORE_VERIFIED",
-    "Specified restore verification run did not pass zero-resurrection verification for this backup.",
+    "Production restore approval requires reviewed controlled CLI evidence for this backup.",
     409,
   );
   guard(
@@ -848,7 +531,7 @@ export async function requestProductionRestoreApproval(db: DB, actor: Actor, raw
     [
       uuid(),
       backupRun.id,
-      verRun.id,
+      input.restore_verification_run_id,
       input.target_environment,
       input.rollback_plan,
       input.external_watermark_plan,
@@ -879,8 +562,9 @@ export async function decideProductionRestoreApproval(
       status: string;
       requested_by: string;
       backup_run_id: string;
+      restore_verification_run_id: string;
       target_environment: string;
-    }>(`SELECT id, status, requested_by, backup_run_id, target_environment FROM production_restore_approvals WHERE id = $1 FOR UPDATE`, [
+    }>(`SELECT id, status, requested_by, backup_run_id, restore_verification_run_id, target_environment FROM production_restore_approvals WHERE id = $1 FOR UPDATE`, [
       approvalId,
     ])
   ).rows[0];
@@ -892,6 +576,15 @@ export async function decideProductionRestoreApproval(
     "Production restore approval requires a distinct second active super_admin (SoD).",
     403,
   );
+
+  if (input.decision === "approved_for_ops_runbook") {
+    guard(
+      await hasReviewedBackupEvidence(db, current.backup_run_id, current.restore_verification_run_id),
+      "BACKUP_NOT_RESTORE_VERIFIED",
+      "The restore evidence is unverified or the backup is no longer eligible.",
+      409,
+    );
+  }
 
   const updated = await one(
     db,

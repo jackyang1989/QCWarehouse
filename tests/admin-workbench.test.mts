@@ -452,7 +452,7 @@ test("admin workbench: payment refund state sync (partially_refunded -> refunded
   assert(deskAfterBind.termsVersions.some((t: { consent_count?: number }) => Number(t.consent_count ?? 0) >= 1));
   assert(Array.isArray(deskAfterBind.templates) && deskAfterBind.templates.some((t: { order_count?: number }) => typeof t.order_count === "number"));
 
-  // Verify TASK-177 real isolated restore proof transitions backup_restore health from unknown -> operational when reconciliation is clean
+  // Manually supplied hashes must not make backup health operational.
   const healthBefore = await admin.fetch("/staff/admin/system-health");
   assert.equal(healthBefore.healthy, true);
   assert.equal(healthBefore.checks.backup_restore.status, "unknown");
@@ -472,9 +472,9 @@ test("admin workbench: payment refund state sync (partially_refunded -> refunded
     "POST",
     201
   );
-  assert.equal(realDrill.reconciliation.evidence_mode, "real_isolated_restore");
-  assert.equal(realDrill.reconciliation.production_verified, true);
+  assert.equal(realDrill.reconciliation.evidence_mode, "isolated_test_drill");
+  assert.equal(realDrill.reconciliation.production_verified, false);
   const healthAfter = await admin.fetch("/staff/admin/system-health");
-  assert.equal(healthAfter.checks.backup_restore.status, "operational");
-  assert.equal(healthAfter.checks.backup_restore.last_backup_reference, "pgdump-admin-workbench-verified");
+  assert.equal(healthAfter.checks.backup_restore.status, "unknown");
+  assert.equal(healthAfter.checks.backup_restore.last_backup_reference, null);
 });

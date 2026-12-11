@@ -694,12 +694,10 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
     `SELECT
        (SELECT id FROM backup_runs ORDER BY created_at DESC LIMIT 1) AS latest_id,
        (SELECT status FROM backup_runs ORDER BY created_at DESC LIMIT 1) AS latest_status,
-       (SELECT independent_copy_verified FROM backup_runs ORDER BY created_at DESC LIMIT 1) AS independent_copy_verified,
+       EXISTS (SELECT 1 FROM trusted_restore_verifications WHERE backup_run_id = (SELECT id FROM backup_runs ORDER BY created_at DESC LIMIT 1)) AS independent_copy_verified,
        (SELECT created_at FROM backup_runs ORDER BY created_at DESC LIMIT 1) AS latest_created_at,
-       (SELECT COUNT(*)::int FROM restore_verification_runs v
-        WHERE v.backup_run_id = (SELECT id FROM backup_runs ORDER BY created_at DESC LIMIT 1)
-          AND v.status = 'passed'
-          AND COALESCE((v.domain_integrity_checks->>'cap28_zero_resurrection')::boolean, false) = true) AS passed_ver_cnt`,
+       (SELECT COUNT(*)::int FROM trusted_restore_verifications v
+        WHERE v.backup_run_id = (SELECT id FROM backup_runs ORDER BY created_at DESC LIMIT 1)) AS passed_ver_cnt`,
   );
   const r = res.rows[0];
   const latency = Math.max(1, Date.now() - t0);
