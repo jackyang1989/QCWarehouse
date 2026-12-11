@@ -24,6 +24,7 @@ import {
 } from "./pricing-engine";
 
 import { validateCommerceVariants, validateVariantAllocations, type CommerceVariant, type VariantAllocations } from "./commerce-variants";
+import { resolvePurchasedMeasurement, type PurchasedMeasurement } from "./measurement-execution";
 
 export const CART_SUPPORTED_LOCALES = ["en-US", "zh-CN"] as const;
 export type CartCommerceLocale = (typeof CART_SUPPORTED_LOCALES)[number];
@@ -185,6 +186,7 @@ export type ValidatedServiceGroupResult = {
   structure_quote_status: StructureQuoteStatus | null;
   priced_structure?: Array<{ key: string; label_zh: string; label_en: string; answer: boolean }>;
   variants?: CommerceVariant[];
+  measurement_execution?: PurchasedMeasurement;
   variant_module_coverages?: Array<{ module_code: string; option_code: string; allocations: VariantAllocations }>;
   locked_benchmark_version: number | null;
   line_items: PricingLineItem[];
@@ -625,6 +627,7 @@ export async function validateServiceGroupEligibility(
   const scopedCoverages: NonNullable<ValidatedServiceGroupResult["variant_module_coverages"]> = [];
   const dedicatedByVariant = new Map<string, number>();
   let dedicatedCount = 0;
+  let measurementExecution: PurchasedMeasurement | undefined;
   for (const cov of rawCoverages) {
     const modDef = modDefs[cov.module_code];
     const reqOpt = typeof cov.pricing_snapshot?.option_code === "string" ? cov.pricing_snapshot.option_code : modDef?.default_option;
@@ -636,6 +639,12 @@ export async function validateServiceGroupEligibility(
         Boolean(perUnit && reqOpt && cov.module_code !== "M01" && input.service_type === "inspection" &&
           cov.pricing_snapshot.coverage_mode !== "percentage" && !input.pricing_quote_id));
       scopedCoverages.push({ module_code: cov.module_code, option_code: reqOpt!, allocations });
+      if (cov.module_code === "M02") {
+        const extra = cov.pricing_snapshot.extra_points ?? 0;
+        guard(typeof extra === "number" && Number.isInteger(extra) && extra >= 0 && extra <= 50, "MEASUREMENT_SCOPE_UNAVAILABLE",
+          "Enter a valid number of extra measurement points.", 422);
+        measurementExecution = await resolvePurchasedMeasurement(db, ptRow.code, reqOpt!, extra);
+      }
       if (cov.overlap_mode === "dedicated_sample") {
         for (const [id, qty] of Object.entries(allocations)) {
           dedicatedByVariant.set(id, (dedicatedByVariant.get(id) ?? 0) + qty);
@@ -888,6 +897,9 @@ export async function validateServiceGroupEligibility(
             option_code: li.option_code,
             source_rule: li.source_rule,
             server_amount_cents: li.amount_cents,
+            ...(cov.module_code === "M02" && measurementExecution ? {
+              measurement_template_version_id: measurementExecution.template_version_id,
+            } : {}),
           },
         });
       } else {
@@ -920,6 +932,7 @@ export async function validateServiceGroupEligibility(
     manual_quote_reasons: manualQuoteReasons,
     structure_quote_status: structural.status,
     ...(variants.length ? { variants } : {}),
+    ...(measurementExecution ? { measurement_execution: measurementExecution } : {}),
     ...(scopedCoverages.length ? { variant_module_coverages: scopedCoverages } : {}),
     ...(structural.status === "eligible" ? {
       priced_structure: structural.questions.map(({ key, label_zh, label_en }) =>
@@ -2176,6 +2189,7 @@ export async function repriceCommerceCart(
   let totalExpectedInbound = 0;
   let totalPurchasedBase = 0;
   let anyManualQuote = false;
+  let measurementScopeChanged = false;
   const manualReasons: string[] = [];
   const groupBreakdowns: Array<{
     group_id: string;
@@ -2191,6 +2205,7 @@ export async function repriceCommerceCart(
     structure_quote_status: StructureQuoteStatus | null;
     priced_structure?: ValidatedServiceGroupResult["priced_structure"];
     variants?: CommerceVariant[];
+    measurement_execution?: PurchasedMeasurement;
     variant_module_coverages?: ValidatedServiceGroupResult["variant_module_coverages"];
     line_items: PricingLineItem[];
   }> = [];
@@ -2221,6 +2236,11 @@ export async function repriceCommerceCart(
       archive_new_golden_samples: Number(grp.archive_new_golden_samples ?? 0),
       module_coverages: covs,
     });
+    const previousMeasurement = covs.find(cov => cov.module_code === "M02")?.pricing_snapshot.measurement_template_version_id;
+    if (validated.measurement_execution && typeof previousMeasurement === "string" &&
+      previousMeasurement !== validated.measurement_execution.template_version_id) {
+      measurementScopeChanged = true;
+    }
 
     const prevGroupTotal = grp.quoted_total_cents !== null && grp.quoted_total_cents !== undefined
       ? Number(grp.quoted_total_cents)
@@ -2293,6 +2313,7 @@ export async function repriceCommerceCart(
       structure_quote_status: validated.structure_quote_status,
       ...(validated.priced_structure ? { priced_structure: validated.priced_structure } : {}),
       ...(validated.variants ? { variants: validated.variants } : {}),
+      ...(validated.measurement_execution ? { measurement_execution: validated.measurement_execution } : {}),
       ...(validated.variant_module_coverages ? { variant_module_coverages: validated.variant_module_coverages } : {}),
       line_items: validated.structure_quote_status && validated.structure_quote_status !== "eligible" ? [] : validated.line_items,
     });
@@ -2326,12 +2347,12 @@ export async function repriceCommerceCart(
   );
   const totalDrifted = prevTotalCents !== null && totalCents !== null && prevTotalCents !== totalCents;
   const bookChanged = prevBookVersionId !== null && prevBookVersionId !== effectiveVer.version_id;
-  const priceChanged = groupDrifted || totalDrifted || bookChanged;
+  const priceChanged = groupDrifted || totalDrifted || bookChanged || measurementScopeChanged;
 
   if (input.require_acks && priceChanged && !input.confirm_price_change) {
     throw new Problem(
       "PRICE_CHANGED_RECONFIRM_REQUIRED",
-      "Cart pricing or published price book version updated since last preview; review updated total and confirm.",
+      "The price or approved measurement template has changed. Review the updated quote and scope, then confirm.",
       409,
     );
   }

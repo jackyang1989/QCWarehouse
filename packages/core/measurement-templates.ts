@@ -846,11 +846,12 @@ export async function resolvePublishedMeasurementForProductType(
   db: DB,
   productTypeCode: string,
   frozenVersionId?: string | null,
+  applyDynamicTranslations = true,
 ) {
   if (frozenVersionId) {
     return resolveEffectiveMeasurementTemplate(db, frozenVersionId, {
       versionId: frozenVersionId,
-      applyDynamicTranslations: true,
+      applyDynamicTranslations,
     });
   }
   const tpl = (
@@ -869,6 +870,6 @@ export async function resolvePublishedMeasurementForProductType(
   if (!tpl) return null;
   return resolveEffectiveMeasurementTemplate(db, tpl.id, {
     versionId: tpl.latest_published_version_id,
-    applyDynamicTranslations: true,
+    applyDynamicTranslations,
   });
 }

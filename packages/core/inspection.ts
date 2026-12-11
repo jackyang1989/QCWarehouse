@@ -13,6 +13,8 @@ import { checkSchema, templateSchema } from "./orders";
 import { compileKnowledgeTaskBlueprint } from "./knowledge-base";
 import { assertWarehouseAccess } from "./label-templates";
 import { resolvePublishedMeasurementForProductType } from "./measurement-templates";
+import { purchasedMeasurement } from "./measurement-execution";
+import { convertMeasurementUnit } from "./measurement-units";
 import { staffAccess } from "./staff-access";
 import { sampleCodePattern } from "./portal-routes";
 import { assertItemsOutsideQuarantine } from "./storage";
@@ -171,13 +173,34 @@ function checkThreshold(
 async function lockedTask(db:DB,id:string) {
   const initial=await one(db,`select l.org_id from inspection_tasks t join order_lines l on l.id=t.order_line_id where t.id=$1`,[id]);
   await lock(db,"org:"+initial.org_id);
-  return one(db,`select t.*,l.org_id,l.order_id,l.options line_options,l.attributes line_attributes,v.content,o.state order_state,
+  return one(db,`select t.*,l.org_id,l.order_id,l.options line_options,l.attributes line_attributes,v.content,o.state order_state,o.commerce_cart_id,
     e.declared_fields,a.item_id task_item_id
     from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id
     join template_versions v on v.id=t.template_version_id
     left join order_line_item_links a on a.id=t.assignment_id
     left join expected_items e on e.id=a.expected_item_id
     where t.id=$1 for update of t,o`,[id]);
+}
+
+function executionTemplate(task: {
+  content?: unknown; commerce_cart_id?: unknown; line_attributes?: unknown; compiled_modules?: unknown;
+}) {
+  const template = templateSchema.parse(task.content);
+  const purchase = task.commerce_cart_id ? purchasedMeasurement(task.line_attributes) : undefined;
+  if (!purchase) return template;
+  const checks = template.checks.filter(check => check.type !== "number" || !["cm", "in", "inch", "mm"].includes(check.unit ?? ""));
+  const hasMeasurement = Array.isArray(task.compiled_modules) && task.compiled_modules.includes("M02");
+  if (hasMeasurement) {
+    for (const point of purchase.points) {
+      checks.push({
+        key: point.point_id, label: point.name_en, zh: point.name_zh,
+        type: "number", kind: "measurement", unit: point.unit, precision: 10 ** -point.precision_decimals,
+        required: true, evidence: point.requires_photo, method: point.method_en,
+        retry_threshold: point.retest_threshold,
+      });
+    }
+  }
+  return { ...template, checks };
 }
 
 async function components(db:DB,t:{group_id?:string|null;content?:unknown}) {
@@ -238,7 +261,8 @@ export async function evaluateCompleteness(
   db:DB,
   t:{id?:string;group_id?:string|null;content?:unknown;line_attributes?:unknown;declared_fields?:unknown}&Record<string,any>
 ):Promise<{ok:boolean;missing:MissingCompletenessItem[]}> {
-  const template=templateSchema.parse(t.content);
+  const template=executionTemplate(t);
+  const fixedPointIds = new Set(t.commerce_cart_id ? purchasedMeasurement(t.line_attributes)?.points.map(point => point.point_id) : []);
   const members=await components(db,t);
   const attrs:Record<string,unknown>={
     ...(typeof t.line_attributes==="object"&&t.line_attributes?t.line_attributes as Record<string,unknown>:{}),
@@ -279,7 +303,7 @@ export async function evaluateCompleteness(
       const finalResult=attempts.find(r=>r.is_final);
       const itemKind=c.type==="number"?"measurement":"observation";
 
-      if(c.required && (!finalResult || finalResult.status==="BLOCKED")) {
+      if(c.required && (!finalResult || finalResult.status==="BLOCKED" || (fixedPointIds.has(c.key) && finalResult.status !== "RECORDED"))) {
         missing.push({
           sample_id:member.code,
           component:member.id,
@@ -479,11 +503,11 @@ export async function evaluateCompleteness(
 
 export async function checkTaskCompleteness(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
-  const t=await one(db,`select t.id,t.revision,t.group_id,t.template_version_id,v.content,
+  const t=await one(db,`select t.id,t.revision,t.group_id,t.template_version_id,t.compiled_modules,v.content,o.commerce_cart_id,
     l.attributes line_attributes,e.declared_fields,
     coalesce(sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=l.order_id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id
     from inspection_tasks t join template_versions v on v.id=t.template_version_id
-    join order_lines l on l.id=t.order_line_id
+    join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id
     left join order_line_item_links a on a.id=t.assignment_id
     left join warehouse_items w on w.id=a.item_id
     left join packages pkg on pkg.id=w.package_id
@@ -532,7 +556,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     t.instruction_generation,t.applied_measurement_spec_version_id,t.active_instruction_ids,t.compiled_modules,
     t.active_camera_preset_code,t.workbench_autosave_at,t.last_sync_client_seq,v.content,
     v.version template_version,parsed_key.key template_key,
-    o.org_id,o.public_no,o.id order_id,o.revision order_revision,o.state order_state,o.sla_due_at,o.samples_ready_at,o.customer_notes,
+    o.org_id,o.public_no,o.id order_id,o.revision order_revision,o.state order_state,o.sla_due_at,o.samples_ready_at,o.customer_notes,o.commerce_cart_id,
     crp.receiving_code,l.options line_options,l.attributes line_attributes,e.id expected_item_id,e.declared_fields,e.position expected_position,
     w.id item_id,w.code item_code,w.service_group_id item_service_group_id,w.actual_attributes,sl.code location_code,pkg.code package_code,
     coalesce(sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=o.id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id,
@@ -584,7 +608,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
   const laborTimeEvents=(await db.query(`select id,activity_code,time_bucket,operator_id,source_kind,started_at,ended_at,effective_seconds,status
     from labor_time_events where inspection_task_id=$1 order by started_at desc,id desc limit 50`,[id])).rows;
   const completeness=await evaluateCompleteness(db,t);
-  const parsedTpl=templateSchema.parse(t.content);
+  const parsedTpl=executionTemplate(t);
   const attrs:Record<string,unknown>={
     ...(typeof t.line_attributes==="object"&&t.line_attributes?t.line_attributes as Record<string,unknown>:{}),
     ...(typeof t.declared_fields==="object"&&t.declared_fields?t.declared_fields as Record<string,unknown>:{}),
@@ -697,13 +721,20 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
       knowledgeBlueprint=null;
     }
   }
-  const frozenMeasVersionId=typeof t.measurement_template_version_id==="string"&&t.measurement_template_version_id.trim()
+  const measurementScope = t.commerce_cart_id ? purchasedMeasurement(t.line_attributes) : undefined;
+  const assignedMeasurement = !measurementScope || taskCompiledModules.includes("M02");
+  const frozenMeasVersionId=measurementScope?.template_version_id ?? (typeof t.measurement_template_version_id==="string"&&t.measurement_template_version_id.trim()
     ? t.measurement_template_version_id.trim()
-    : null;
+    : null);
   let measurementDiagram:Record<string,unknown>|null=null;
-  if(ptCode || frozenMeasVersionId) {
+  if(assignedMeasurement && (ptCode || frozenMeasVersionId)) {
     const resolved=await resolvePublishedMeasurementForProductType(db,ptCode ?? "",frozenMeasVersionId);
-    measurementDiagram=resolved?(resolved as Record<string,unknown>):null;
+    const selectedIds = new Set(measurementScope?.points.map(point => point.point_id));
+    measurementDiagram=resolved ? {
+      ...resolved,
+      ...(measurementScope ? { points: resolved.points.filter(point => selectedIds.has(point.point_id))
+        .map(point => ({ ...point, check_item_code: point.point_id })) } : {}),
+    } : null;
   }
   const specCandidateIds=[
     typeof t.applied_measurement_spec_version_id==="string"?t.applied_measurement_spec_version_id.trim():"",
@@ -806,33 +837,39 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     const checkKey=typeof pt.check_item_code==="string"&&pt.check_item_code.trim()?pt.check_item_code.trim():pointId;
     const specMatch=fromSpec ?? specByPoint.get(pointId) ?? specByPoint.get(checkKey);
     const legacyTol=tolerances.find(tl=>tl.point_code===checkKey || tl.point_code===pointId);
+    const recordUnit = String(pt.unit ?? "cm");
+    const specUnit = String(specMatch?.unit ?? resolvedSpec?.unit ?? recordUnit);
+    const convertSpec = (value: number, fromUnit = specUnit) => measurementScope
+      ? convertMeasurementUnit(value, fromUnit, recordUnit) : value;
+    const legacyMin = legacyTol?.min === undefined ? undefined : convertSpec(legacyTol.min, legacyTol.unit ?? recordUnit);
+    const legacyMax = legacyTol?.max === undefined ? undefined : convertSpec(legacyTol.max, legacyTol.unit ?? recordUnit);
     const targetValue=specEvaluationMode==="record_actual_only"
       ? null
       : typeof specMatch?.target_value==="number"
-        ? Number(specMatch.target_value)
-        : legacyTol?.min!==undefined&&legacyTol?.max!==undefined
-          ? roundMetric((legacyTol.min+legacyTol.max)/2)
+        ? convertSpec(specMatch.target_value)
+        : legacyMin!==undefined&&legacyMax!==undefined
+          ? roundMetric((legacyMin+legacyMax)/2)
           : null;
     const tolPlus=specEvaluationMode==="record_actual_only"
       ? null
       : typeof specMatch?.tolerance_plus==="number"
-        ? Number(specMatch.tolerance_plus)
-        : legacyTol?.max!==undefined&&targetValue!==null
-          ? roundMetric(legacyTol.max-targetValue)
+        ? convertSpec(specMatch.tolerance_plus)
+        : legacyMax!==undefined&&targetValue!==null
+          ? roundMetric(legacyMax-targetValue)
           : typeof pt.default_tolerance_plus==="number"&&targetValue!==null
             ? Number(pt.default_tolerance_plus)
             : null;
     const tolMinus=specEvaluationMode==="record_actual_only"
       ? null
       : typeof specMatch?.tolerance_minus==="number"
-        ? Number(specMatch.tolerance_minus)
-        : legacyTol?.min!==undefined&&targetValue!==null
-          ? roundMetric(targetValue-legacyTol.min)
+        ? convertSpec(specMatch.tolerance_minus)
+        : legacyMin!==undefined&&targetValue!==null
+          ? roundMetric(targetValue-legacyMin)
           : typeof pt.default_tolerance_minus==="number"&&targetValue!==null
             ? Number(pt.default_tolerance_minus)
             : null;
-    const minVal=targetValue!==null&&tolMinus!==null?roundMetric(targetValue-tolMinus):legacyTol?.min??null;
-    const maxVal=targetValue!==null&&tolPlus!==null?roundMetric(targetValue+tolPlus):legacyTol?.max??null;
+    const minVal=targetValue!==null&&tolMinus!==null?roundMetric(targetValue-tolMinus):legacyMin??null;
+    const maxVal=targetValue!==null&&tolPlus!==null?roundMetric(targetValue+tolPlus):legacyMax??null;
     const resRow=latestResultsByCompAndKey.get(`${primaryComponent}::${checkKey}`)
       ?? latestResultsByCompAndKey.get(`${primaryComponent}::${pointId}`)
       ?? latestResultsByCompAndKey.get(`${primaryComponent}::meas_${pointId}`);
@@ -868,7 +905,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
       name_zh:String(pt.name_zh??specMatch?.point_label??pointId),
       name_en:String(pt.name_en??specMatch?.point_label??pointId),
       camera_preset_code:typeof pt.camera_preset_code==="string"?pt.camera_preset_code:null,
-      unit:String(specMatch?.unit??resolvedSpec?.unit??pt.unit??"cm"),
+      unit:measurementScope?recordUnit:specUnit,
       circumference_mode:String(specMatch?.circumference_mode??(pt.value_type==="derived_circumference"?"full_circumference":"linear")),
       stretch_state:String(specMatch?.stretch_state??resolvedSpec?.stretch_state??"natural_relaxed"),
       evaluation_mode:specEvaluationMode,
@@ -892,7 +929,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     });
   };
   for(const pt of rawDiagramPoints) buildPointState(pt);
-  for(const sr of specRowsList) buildPointState({},sr);
+  if (!measurementScope) for(const sr of specRowsList) buildPointState({},sr);
   const resultTranslations=(await db.query<Record<string,unknown>>(
     `select * from inspection_result_translations where task_id=$1 and is_current=true order by updated_at desc,id desc`,
     [id],
@@ -988,8 +1025,11 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
     : typeof lineOptObj.product_type_code==="string"&&lineOptObj.product_type_code.trim()
       ? lineOptObj.product_type_code.trim()
       : null;
-  let frozenMeasurementVersionId:string|null=typeof t.measurement_template_version_id==="string"?t.measurement_template_version_id:null;
-  if(!frozenMeasurementVersionId && ptCode) {
+  const scope = t.commerce_cart_id ? purchasedMeasurement(t.line_attributes) : undefined;
+  let frozenMeasurementVersionId:string|null= scope
+    ? (t.compiled_modules?.includes("M02") ? scope.template_version_id : null)
+    : typeof t.measurement_template_version_id==="string" ? t.measurement_template_version_id : null;
+  if(!scope && !frozenMeasurementVersionId && ptCode) {
     const resolvedMeas=await resolvePublishedMeasurementForProductType(db,ptCode);
     if(resolvedMeas && typeof (resolvedMeas as Record<string,unknown>).measurement_template_version_id==="string") {
       frozenMeasurementVersionId=String((resolvedMeas as Record<string,unknown>).measurement_template_version_id);
@@ -998,7 +1038,7 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
   const updated=await one<{id:string;state:string;revision:number;template_version_id:string;measurement_template_version_id:string|null}>(db,`update inspection_tasks
     set state='IN_PROGRESS',assignee_id=$2,revision=revision+1,measurement_template_version_id=coalesce(measurement_template_version_id,$3::uuid) where id=$1 returning *`,[id,actor.id,frozenMeasurementVersionId]);
   await db.query("update orders set state='inspecting',revision=revision+1 where id=$1 and state='queued'",[t.order_id]);
-  const template=templateSchema.parse(t.content);
+  const template=executionTemplate(t);
   const members=await components(db,t);
   for(const member of members) {
     for(const c of template.checks) {
@@ -1029,7 +1069,7 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
   revision(t.revision,rev);
   guard(!t.paused_at,"TASK_PAUSED","This task is currently paused or undergoing handover.");
   guard(t.state==="IN_PROGRESS" && t.assignee_id===actor.id && t.order_state==="inspecting","TASK_UNAVAILABLE","This task is not assigned to you.");
-  const template=templateSchema.parse(t.content),members=await components(db,t);
+  const template=executionTemplate(t),members=await components(db,t);
   guard(results.length<=300,"RESULT_LIMIT","Save fewer results at once.",422);
   const touchedKeys=new Set<string>();
   for(const value of results) {
@@ -1342,15 +1382,15 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
     [id]
   )).rowCount;
   guard(!unlinkedExpected,"REPORT_INCOMPLETE","All in-scope items must be linked and inspected before report submission.");
-  const tasks=(await db.query(`select t.*,st.code service,so.title,v.content,l.options line_options,l.attributes line_attributes,
+  const tasks=(await db.query(`select t.*,st.code service,so.title,v.content,l.options line_options,l.attributes line_attributes,o.commerce_cart_id,
     (select count(*)::int from expected_items e where e.order_line_id=l.id and e.in_scope) expected_count
-    from inspection_tasks t join order_lines l on l.id=t.order_line_id join template_versions v on v.id=t.template_version_id
+    from inspection_tasks t join order_lines l on l.id=t.order_line_id join template_versions v on v.id=t.template_version_id join orders o on o.id=l.order_id
     join service_offers so on so.id=l.offer_id join service_types st on st.id=so.service_type_id where l.order_id=$1 and t.state<>'VOID' order by t.id`,[id])).rows;
   guard(tasks.length===new Set(ids).size && tasks.every(t=>t.state==="SUBMITTED" && ids.includes(t.id)) &&
     tasks.some(t=>t.assignee_id===actor.id),"REPORT_INCOMPLETE","All commissioned tasks must be submitted before review.");
   const sections=[];
   for(const t of tasks) {
-    const template=templateSchema.parse(t.content);
+    const template=executionTemplate(t);
     const tolerances=extractTolerances(t.line_options,t.line_attributes);
     const rows=(await db.query(`select r.item_key,r.component,r.attempt,r.status,r.typed_value,r.unit,r.method,r.reason,r.details,
       r.recorded_by,u.display_name recorded_by_name,r.recorded_at,

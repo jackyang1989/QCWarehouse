@@ -1219,7 +1219,7 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
   const allocations = { [first.variant_id]: 1, [sixth.variant_id]: 1 };
   const scopedModule = {
     module_code: "M02", coverage_qty: 2, overlap_mode: "allow_overlap",
-    pricing_snapshot: { option_code: "points_3", variant_allocations: allocations },
+    pricing_snapshot: { option_code: "points_5", variant_allocations: allocations },
   };
   const invalidAllocations = [
     { ...scopedModule, coverage_qty: 1 },
@@ -1230,25 +1230,62 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
     const rejected = await customer.fetch(editPath, { module_coverages: [invalid] }, "PATCH", 422);
     assert.equal(rejected.body.error.code, "INVALID_VARIANT_ALLOCATION");
   }
+  const unavailable = await customer.fetch(editPath, { module_coverages: [{
+    ...scopedModule, pricing_snapshot: { ...scopedModule.pricing_snapshot, option_code: "points_8", extra_points: 1 },
+  }] }, "PATCH", 422);
+  assert.equal(unavailable.body.error.code, "MEASUREMENT_SCOPE_UNAVAILABLE");
   const { body: scoped } = await customer.fetch(editPath, { module_coverages: [scopedModule] }, "PATCH");
   const pricedModule = scoped.service_groups[0].module_coverages[0];
   assert.equal(pricedModule.coverage_qty, 2);
   assert.equal(pricedModule.subtotal_cents, 2 * pricedModule.unit_cents);
   assert(pricedModule.subtotal_cents > 0);
 
-  const { body: payment } = await customer.fetch(`/cart/${cart.id}/pay`, {
-    channel: "stripe", confirm_price_change: true,
+  const { body: { spec } } = await customer.fetch("/me/size-charts", {
+    service_group_id: group.id,
+    title: "Variant measurements in inches",
+    source_kind: "manual",
+    evaluation_mode: "spec_with_tolerance",
+    unit: "inch",
+    rows: [{
+      sku_ref: sixth.sku_code,
+      size_label: sixth.size,
+      point_code: "pom_shoulder_width",
+      point_label: "Shoulder Width",
+      circumference_mode: "linear",
+      unit: "inch",
+      target_value: 16,
+      tolerance_plus: 0.5,
+      tolerance_minus: 0.5,
+    }],
+  }, "POST", 201);
+  const { body: confirmedSpec } = await customer.fetch(`/me/size-charts/${spec.id}/confirm`, {});
+  assert.equal(confirmedSpec.spec.status, "confirmed");
+
+  const paymentRequest = {
+    channel: "stripe",
     acknowledgements: {
       terms_accepted: true, scope_limitations_accepted: true,
       storage_policy_accepted: true, no_aql_certification_accepted: true,
     },
-  });
+  };
+  await pool.query(
+    `UPDATE commerce_group_module_coverages
+       SET pricing_snapshot = pricing_snapshot || jsonb_build_object('measurement_template_version_id', $2::text)
+       WHERE service_group_id = $1 AND module_code = 'M02'`,
+    [group.id, randomUUID()],
+  );
+  const drift = await customer.fetch(`/cart/${cart.id}/pay`, paymentRequest, "POST", 409);
+  assert.equal(drift.body.error.code, "PRICE_CHANGED_RECONFIRM_REQUIRED");
+  const { body: payment } = await customer.fetch(`/cart/${cart.id}/pay`, { ...paymentRequest, confirm_price_change: true });
   assert.equal(payment.commercial_snapshot.groups[0].purchased_base_inspection_qty, 50);
   assert.equal(payment.commercial_snapshot.groups[0].subtotal_cents, 25000 + pricedModule.subtotal_cents);
   assert.deepEqual(payment.commercial_snapshot.groups[0].variants, variants);
   assert.deepEqual(payment.commercial_snapshot.groups[0].variant_module_coverages, [
-    { module_code: "M02", option_code: "points_3", allocations },
+    { module_code: "M02", option_code: "points_5", allocations },
   ]);
+  const purchase = payment.commercial_snapshot.groups[0].measurement_execution;
+  assert.equal(purchase.points.length, 5);
+  assert(purchase.template_version_id);
   await customer.fetch(`/checkout/demo/${payment.attempt_id}`, {});
 
   const sendPath = `/orders/${payment.order_id}/send-items`;
@@ -1325,4 +1362,122 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
     { sku: variants[1]!.sku_code, compiled_modules: ["base_inspection"] },
     { sku: sixth.sku_code, compiled_modules: ["base_inspection"] },
   ]);
+
+  const inspector = new Client();
+  await inspector.loginWithMfa("inspector@qcw.test");
+  const { rows: [baseTask] } = await pool.query(
+    `SELECT t.id
+       FROM inspection_tasks t JOIN order_line_item_links link ON link.id = t.assignment_id
+       JOIN expected_items e ON e.id = link.expected_item_id
+       WHERE t.sampling_plan_version_id = $1 AND e.declared_fields->>'sku_code' = $2`,
+    [nextBatch.plan.id, variants[1]!.sku_code],
+  );
+  const taskPath = `/staff/inspection-tasks/${firstCompiled.tasks[0].id}`;
+  const basePath = `/staff/inspection-tasks/${baseTask.id}`;
+  const { body: measured } = await inspector.fetch(taskPath);
+  const { body: base } = await inspector.fetch(basePath);
+  const cmChecks = (detail: any) => detail.content.checks.filter((check: any) => check.unit === "cm").map((check: any) => check.key);
+  const boughtIds = purchase.points.map((point: any) => point.point_id);
+  assert.deepEqual(cmChecks(measured), boughtIds);
+  assert.deepEqual(measured.measurement_diagram_state.points_state.map((point: any) => point.check_key), boughtIds);
+  const shoulder = measured.measurement_diagram_state.points_state.find((point: any) => point.check_key === "pom_shoulder_width");
+  assert.equal(shoulder.unit, "cm");
+  assert.equal(shoulder.target_value, 40.64);
+  assert.equal(shoulder.tolerance_plus, 1.27);
+  assert.equal(shoulder.tolerance_minus, 1.27);
+  assert.deepEqual(cmChecks(base), []);
+  assert.deepEqual(base.measurement_diagram_state.points_state, []);
+  assert.equal(measured.measurement_diagram.measurement_template_version_id, purchase.template_version_id);
+
+  const { body: baseStarted } = await inspector.fetch(`${basePath}/start`, { revision: base.revision });
+  const point = purchase.points[0];
+  const reading = {
+    item_key: point.point_id, component: "main", attempt: 1,
+    status: "RECORDED", typed_value: 41, unit: point.unit, method: point.method_en, is_final: true,
+  };
+  const invalid = await inspector.fetch(`${basePath}/autosave`, {
+    revision: baseStarted.revision, client_seq: 1, results: [reading],
+  }, "POST", 422);
+  assert.equal(invalid.body.error.code, "RESULT_INVALID");
+
+  const { body: started } = await inspector.fetch(`${taskPath}/start`, { revision: measured.revision });
+  const { body: savedReading } = await inspector.fetch(`${taskPath}/autosave`, {
+    revision: started.revision, client_seq: 1, results: [reading],
+  });
+  const { body: incomplete } = await inspector.fetch(`${taskPath}/completeness`);
+  assert(boughtIds.slice(1).every((id: string) => incomplete.missing.some((entry: any) => entry.code === id)));
+  assert(incomplete.missing.some((entry: any) => entry.code === point.point_id && entry.kind === "photo"));
+  await inspector.fetch(`${taskPath}/submit`, { revision: savedReading.task.revision }, "POST", 409);
+  const rejectedReport = await inspector.fetch("/staff/reports/business/freeze", {
+    order_line_id: planScope.order_line_id, compiled_batch_id: firstCompiled.compiled_batch.id,
+    report_kind: "product_inspection",
+  }, "POST", 422);
+  assert.equal(rejectedReport.body.error.code, "REPORT_FACTS_INCOMPLETE");
+
+  const { rows: [fixtureActor] } = await pool.query(
+    "SELECT user_id FROM user_emails WHERE normalized_email = 'inspector@qcw.test'",
+  );
+  async function addEvidenceFixture(component: string, shotCode?: string) {
+    const media = randomUUID();
+    await pool.query(
+      `INSERT INTO media_assets
+         (id, org_id, order_id, item_id, task_id, kind, object_key, mime, size_bytes, sha256, status, uploaded_by, component, shot_code)
+       VALUES ($1, $2, $3, $4, $5, 'shot', $6, 'image/jpeg', 1024, $7, 'ready', $8, $9, $10)`,
+      [media, customerA.orgId, payment.order_id, itemId, measured.id, `test-scope/${media}.jpg`,
+        sha256(media), fixtureActor.user_id, component, shotCode ?? null],
+    );
+    return media;
+  }
+  const allReadings = [];
+  for (const check of measured.content.checks) {
+    const component = check.component ?? "main";
+    const evidence = check.evidence ? await addEvidenceFixture(component) : undefined;
+    const attempts = check.type === "number" ? (measured.content.measurement_policy?.attempts ?? 1) : 1;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      allReadings.push({
+        item_key: check.key, component, attempt, status: "RECORDED", method: check.method,
+        typed_value: check.type === "number" ? 41 : check.type === "boolean" ? true : "Fixture observation",
+        ...(check.unit ? { unit: check.unit } : {}),
+        ...(evidence && attempt === 1 ? { evidence_ids: [evidence] } : {}),
+        is_final: attempt === attempts,
+      });
+    }
+  }
+  for (const shot of measured.content.shots) {
+    if (shot.required) await addEvidenceFixture(shot.component ?? "main", shot.code);
+  }
+  const { body: saved } = await inspector.fetch(`${taskPath}/autosave`, {
+    revision: savedReading.task.revision, client_seq: 2, results: allReadings,
+  });
+  const { body: complete } = await inspector.fetch(`${taskPath}/completeness`);
+  assert(complete.ok, JSON.stringify(complete.missing));
+  await inspector.fetch(`${taskPath}/submit`, { revision: saved.task.revision });
+  const { body: frozen } = await inspector.fetch("/staff/reports/business/freeze", {
+    order_line_id: planScope.order_line_id, compiled_batch_id: firstCompiled.compiled_batch.id,
+    report_kind: "product_inspection",
+  }, "POST", 201);
+  const reportFacts = frozen.fact_version.facts;
+  assert.deepEqual(reportFacts.tasks[0].measurement_scope.point_ids, boughtIds);
+  assert.equal(reportFacts.tasks[0].measurement_scope.template_version_id, purchase.template_version_id);
+  const measurements = reportFacts.inspection_results.filter((result: any) => boughtIds.includes(result.item_key));
+  assert.equal(measurements.length, 5);
+  assert(measurements.every((result: any) => result.typed_value === 41 && result.status === "RECORDED" && result.point_label_zh));
+  const { getDefaultReportTemplateSpecs } = await import("../packages/core/report-templates");
+  const { buildCanonicalRenderDocument, renderReportHtml, renderReportPdf } = await import("../packages/core/report-renderer");
+  const template = getDefaultReportTemplateSpecs().find(spec => spec.template_kind === "product_inspection")!;
+  for (const locale of ["zh-CN", "en-US"] as const) {
+    const { document, source_document_hash } = buildCanonicalRenderDocument({
+      template: { ...template, version_id: randomUUID(), version_no: 1,
+        semantic_version: "isolated-variant-measurement", config_hash: sha256("isolated-variant-measurement") },
+      locale, facts: reportFacts, factVersionId: frozen.fact_version.id, factVersion: 1,
+      factHash: frozen.fact_version.fact_hash, isTestSample: true,
+    });
+    const label = locale === "zh-CN" ? "肩宽" : "Shoulder Width";
+    assert(renderReportHtml(document, source_document_hash).html.includes(label));
+    const { bytes } = await renderReportPdf(document, source_document_hash);
+    const pdfText = execFileSync("python3", ["-c",
+      "from io import BytesIO; import sys; from pypdf import PdfReader; print(' '.join(p.extract_text() for p in PdfReader(BytesIO(sys.stdin.buffer.read())).pages))",
+    ], { input: bytes, encoding: "utf8" });
+    assert(pdfText.includes(label));
+  }
 });

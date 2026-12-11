@@ -2,13 +2,17 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { type DB } from "../db";
 import { audit, guard, lock, one, uuid, type Actor } from "./common";
-import { assertAllowedWording } from "./inspection";
+import { assertAllowedWording, evaluateCompleteness } from "./inspection";
+import { purchasedMeasurement } from "./measurement-execution";
+import { convertMeasurementUnit } from "./measurement-units";
 import { getStudioLightDescription } from "./global-config-inventory";
 import { resolveTaskWarehouseId } from "./inspection-workbench";
 import { assertWarehouseAccess } from "./label-templates";
 import { requireStaffPermission } from "./rbac-admin";
 import { claimReportRenderLease, hasCurrentReportRenderLease } from "./report-render-leases";
 import { isGlobalMaintenancePaused } from "./worker-runtime";
+
+export { convertMeasurementUnit } from "./measurement-units";
 
 export const REPORT_KINDS = [
   "product_inspection",
@@ -167,59 +171,6 @@ function containsCjk(text: string): boolean {
 
 function roundMetricValue(v: number): number {
   return Math.round(v * 10000) / 10000;
-}
-
-function normalizeMeasurementUnit(unit: string | null | undefined): {
-  group: "length" | "mass" | "count" | "percent";
-  factorToBase: number;
-  canonical: string;
-} | null {
-  if (!unit) return null;
-  const u = unit.trim().toLowerCase();
-  if (u === "mm" || u === "millimeter" || u === "millimeters") return { group: "length", factorToBase: 0.1, canonical: "mm" };
-  if (u === "cm" || u === "centimeter" || u === "centimeters") return { group: "length", factorToBase: 1, canonical: "cm" };
-  if (u === "m" || u === "meter" || u === "meters") return { group: "length", factorToBase: 100, canonical: "m" };
-  if (u === "in" || u === "inch" || u === "inches" || u === "\"") return { group: "length", factorToBase: 2.54, canonical: "in" };
-  if (u === "g" || u === "gram" || u === "grams") return { group: "mass", factorToBase: 1, canonical: "g" };
-  if (u === "kg" || u === "kilogram" || u === "kilograms") return { group: "mass", factorToBase: 1000, canonical: "kg" };
-  if (u === "oz" || u === "ounce" || u === "ounces") return { group: "mass", factorToBase: 28.349523125, canonical: "oz" };
-  if (u === "lb" || u === "lbs" || u === "pound" || u === "pounds") return { group: "mass", factorToBase: 453.59237, canonical: "lb" };
-  if (u === "%" || u === "pct" || u === "percent") return { group: "percent", factorToBase: 1, canonical: "%" };
-  if (u === "pcs" || u === "pc" || u === "piece" || u === "pieces" || u === "count") return { group: "count", factorToBase: 1, canonical: "pcs" };
-  return null;
-}
-
-export function convertMeasurementUnit(
-  value: number,
-  fromUnit: string | null | undefined,
-  toUnit: string | null | undefined,
-): number {
-  const fromClean = fromUnit?.trim() || null;
-  const toClean = toUnit?.trim() || null;
-  if (!fromClean || !toClean) {
-    if (fromClean !== toClean) {
-      guard(
-        false,
-        "REPORT_MEASUREMENT_UNIT_MISMATCH",
-        `Recorded unit '${fromClean ?? "missing"}' is incompatible with target unit '${toClean ?? "missing"}'.`,
-        422,
-      );
-    }
-    return value;
-  }
-  if (fromClean.toLowerCase() === toClean.toLowerCase()) return value;
-  const fromNorm = normalizeMeasurementUnit(fromClean);
-  const toNorm = normalizeMeasurementUnit(toClean);
-  if (fromNorm && toNorm && fromNorm.group === toNorm.group) {
-    return roundMetricValue((value * fromNorm.factorToBase) / toNorm.factorToBase);
-  }
-  guard(
-    false,
-    "REPORT_MEASUREMENT_UNIT_MISMATCH",
-    `Measurement unit '${fromClean}' cannot be converted to '${toClean}'.`,
-    422,
-  );
-  throw new Error("unreachable");
 }
 
 function parseNumericTypedValue(typedValue: unknown): number | null {
@@ -471,6 +422,7 @@ async function resolveOrderLineScope(
       public_no: string;
       order_state: string;
       commercial_snapshot: Record<string, unknown> | null;
+      commerce_cart_id: string | null;
       category_slug: string;
       category_labels: Record<string, unknown>;
       offer_sku_code: string;
@@ -481,7 +433,7 @@ async function resolveOrderLineScope(
     }>(
       `SELECT l.id, l.order_id, l.org_id, l.offer_id, l.category_id, l.template_version_id,
               l.quantity, l.options, l.attributes,
-              o.public_no, o.state AS order_state, o.commercial_snapshot,
+              o.public_no, o.state AS order_state, o.commercial_snapshot, o.commerce_cart_id,
               c.slug AS category_slug, c.labels AS category_labels,
               so.sku_code AS offer_sku_code, so.title AS offer_title,
               tv.template_key, tv.version AS template_version, tv.content AS template_content
@@ -946,6 +898,18 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     "No active inspection tasks exist in the requested order line / batch scope.",
     422,
   );
+  const scopedMeasurement = line.commerce_cart_id ? purchasedMeasurement(line.attributes) : undefined;
+  if (scopedMeasurement) {
+    for (const task of tasks) {
+      guard(["SUBMITTED", "QA_APPROVED"].includes(task.state), "REPORT_FACTS_INCOMPLETE",
+        "Submit each inspection task before freezing the report for this measurement scope.", 422);
+      const completion = await evaluateCompleteness(db, {
+        ...task, content: line.template_content, line_attributes: line.attributes, commerce_cart_id: line.commerce_cart_id,
+      });
+      guard(completion.ok, "REPORT_FACTS_INCOMPLETE",
+        completion.missing[0]?.hint ?? "Complete all purchased measurement results before freezing the report.", 422);
+    }
+  }
 
   const taskIds = tasks.map((t) => t.id);
 
@@ -992,6 +956,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
 
     const customerTol = suppliedTolerances[r.item_key] ?? null;
     const numericVal = parseNumericTypedValue(r.typed_value);
+    const point = scopedMeasurement?.points.find(entry => entry.point_id === r.item_key);
     let toleranceEvaluation: Record<string, unknown> | null = null;
     if (customerTol && numericVal !== null && r.status === "RECORDED") {
       const convertedVal = convertMeasurementUnit(numericVal, r.unit, customerTol.unit);
@@ -1013,6 +978,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       id: r.id,
       task_id: r.task_id,
       item_key: r.item_key,
+      ...(point ? { point_label_en: point.name_en, point_label_zh: point.name_zh } : {}),
       component: r.component,
       attempt: r.attempt,
       status: r.status,
@@ -1681,6 +1647,13 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       item_code: t.item_code,
       group_id: t.group_id,
       compiled_modules: [...(t.compiled_modules ?? [])].sort(),
+      ...(scopedMeasurement && t.compiled_modules?.includes("M02") ? {
+        measurement_scope: {
+          option_code: scopedMeasurement.option_code,
+          point_ids: scopedMeasurement.points.map(point => point.point_id),
+          template_version_id: scopedMeasurement.template_version_id,
+        },
+      } : {}),
       ...(typeof t.declared_fields?.declared_variant_id === "string" ? {
         declared_variant: {
           id: t.declared_fields.declared_variant_id,

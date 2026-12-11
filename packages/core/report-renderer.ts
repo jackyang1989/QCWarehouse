@@ -691,10 +691,11 @@ export function buildCanonicalRenderDocument(params: {
 
     const rawReason = typeof r.reason === "string" && r.reason.trim() ? r.reason.trim() : null;
     const reason = trMap.get(`${baseKey}:reason`) ?? rawReason;
+    const pointLabel = locale === "zh-CN" ? r.point_label_zh : r.point_label_en;
 
     const row: CanonicalMeasurementRow = {
       sample_code: taskCodeById.get(taskId) ?? (taskId.slice(0, 8) || "—"),
-      point_key: itemKey,
+      point_key: typeof pointLabel === "string" && pointLabel ? pointLabel : itemKey,
       component,
       status,
       actual_display: actualDisplay,

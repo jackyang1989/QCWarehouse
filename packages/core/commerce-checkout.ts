@@ -13,6 +13,7 @@ import {
   type CartCommerceLocale,
 } from "./commerce-cart";
 import { validateCommerceVariants, type VariantAllocations } from "./commerce-variants";
+import type { PurchasedMeasurement } from "./measurement-execution";
 import { assertBenchmarkCallableForMatching } from "./golden-sample-contract";
 import { assertSiteAcceptingOrders } from "./global-config-inventory";
 import { stripeSettingsFromDb } from "./integrations";
@@ -139,6 +140,7 @@ function computeCommercialFingerprint(
   serviceGroups: Record<string, any>[],
   termsVersionIds: string[],
   customerNotes: string | null,
+  groups: FrozenGroupQuote[],
 ): string {
   const normalizedGroups = serviceGroups
     .map((g) => ({
@@ -180,6 +182,10 @@ function computeCommercialFingerprint(
       terms_version_ids: [...termsVersionIds].sort(),
       customer_notes: customerNotes,
       groups: normalizedGroups,
+      ...(groups.some(group => group.measurement_execution) ? {
+        measurement_execution: groups.filter(group => group.measurement_execution)
+          .map(group => ({ group_id: group.group_id, scope: group.measurement_execution })),
+      } : {}),
     }),
   );
 }
@@ -585,6 +591,7 @@ type FrozenGroupQuote = {
   group_id: string;
   subtotal_cents: number | null;
   priced_structure?: unknown[];
+  measurement_execution?: PurchasedMeasurement;
   variant_module_coverages?: Array<{ module_code: string; option_code: string; allocations: VariantAllocations }>;
 };
 
@@ -592,7 +599,7 @@ function buildOrderLinePayload(
   grp: Record<string, any>,
   tpl: ResolvedOfferTemplate,
   groupIndex: number,
-  summaryGroup: Pick<FrozenGroupQuote, "subtotal_cents" | "priced_structure" | "variant_module_coverages">,
+  summaryGroup: Omit<FrozenGroupQuote, "group_id">,
   totalAmountCents: number,
 ) {
   const qty = Number(grp.purchased_base_inspection_qty);
@@ -655,6 +662,7 @@ function buildOrderLinePayload(
     ...(grp.optional_supplier_alias ? { optional_supplier_alias: grp.optional_supplier_alias } : {}),
     ...(grp.optional_po_ref ? { optional_po_ref: grp.optional_po_ref } : {}),
     ...(summaryGroup.priced_structure?.length ? { priced_structure: summaryGroup.priced_structure } : {}),
+    ...(summaryGroup.measurement_execution ? { measurement_execution: summaryGroup.measurement_execution } : {}),
   };
   const snapshotLine = {
     category_id: tpl.category_id,
@@ -1024,6 +1032,7 @@ export async function executeCartPayment(
           bundle.service_groups,
           termsInfo.termsVersionIds,
           effectiveCustomerNotes,
+          summary.groups,
         );
 
         const activeChannelMatch = activeCharge
@@ -1336,6 +1345,7 @@ export async function executeCartPayment(
               bundle.service_groups,
               termsInfo.termsVersionIds,
               input.customer_notes ?? null,
+              summary.groups,
             ),
             order_id: createdOrder.id,
             commerce_cart_id: cartId,
@@ -2082,6 +2092,7 @@ export async function executeRenewCartOrderQuote(
                 bundle.service_groups,
                 termsInfo.termsVersionIds,
                 order.customer_notes ?? null,
+                summary.groups,
               ),
               order_id: order.id,
               commerce_cart_id: cart.id,

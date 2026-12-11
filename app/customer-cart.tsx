@@ -12,6 +12,7 @@ import { request, RequestError, Tag } from "./ui";
 import { StructureQuestions } from "./structure-questions";
 import type { StructureQuestion, StructureQuoteStatus } from "../packages/core/pricing-engine";
 import type { CommerceVariant, VariantAllocations } from "../packages/core/commerce-variants";
+import type { PurchasedMeasurement } from "../packages/core/measurement-execution";
 
 type CatalogCategory = {
   slug: string;
@@ -215,6 +216,7 @@ type RepriceSummary = {
     structure_quote_status?: StructureQuoteStatus | null;
     variants?: CommerceVariant[];
     variant_module_coverages?: Array<{ module_code: string; option_code: string; allocations: VariantAllocations }>;
+    measurement_execution?: PurchasedMeasurement;
     line_items: Array<{
       code: string;
       module_code?: string;
@@ -1078,6 +1080,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
               manual_quote_required: g.manual_quote_required,
               variants: undefined,
               variant_module_coverages: undefined,
+              measurement_execution: undefined,
               line_items: [],
             }))).map((g) => (
               <div key={g.group_id} className="card flat" style={{ padding: "10px 12px" }}>
@@ -1102,6 +1105,10 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                     })}
                   </li>)}
                 </ul>}
+                {!!g.measurement_execution?.points.length && <p className="small muted">
+                  {zh ? "测量点位" : "Measurement points"}{" · "}
+                  {g.measurement_execution.points.map(point => zh ? point.name_zh : point.name_en).join(zh ? "、" : ", ")}
+                </p>}
                 {g.line_items?.map((li) => (
                   <div
                     key={li.code}
@@ -2007,7 +2014,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
 
               {summary?.price_changed && (
                 <div className="card flat stack-xs" style={{ padding: 12, borderColor: "#f59e0b" }}>
-                  <strong>{zh ? "价格或价目版本已更新" : "Pricing updated since last preview"}</strong>
+                  <strong>{zh ? "价格或检测范围已更新" : "Price or inspection scope updated"}</strong>
                   <label className="row small" style={{ gap: 6 }}>
                     <input
                       type="checkbox"
@@ -2016,8 +2023,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                     />
                     <span>
                       {zh
-                        ? `本人确认最新合计金额 ${fmtUsd(summary.total_cents, locale)}`
-                        : `I confirm the updated checkout total ${fmtUsd(summary.total_cents, locale)}`}
+                        ? `我已核对检测范围和最新合计 ${fmtUsd(summary.total_cents, locale)}`
+                        : `I confirm the inspection scope and updated total ${fmtUsd(summary.total_cents, locale)}`}
                     </span>
                   </label>
                 </div>
