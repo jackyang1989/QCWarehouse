@@ -55,6 +55,7 @@ export const moduleOptionSchema = z.object({
   label_en: z.string().trim().min(1).max(160),
   unit_cents: z.number().int().min(0).max(500_000),
   billing_unit: billingUnitSchema.optional(),
+  functional_test_minimum_cycles: z.number().int().min(3).optional(),
   requires_destructive_auth: z.boolean().optional(),
   manual_quote: z.boolean().optional().default(false),
 });
@@ -520,6 +521,9 @@ export function calculateUnifiedQuote(
 
     const effectiveBillingUnit = (optDef.billing_unit ?? modDef.billing_unit) as BillingUnit;
     const boundedByBaseQty = effectiveBillingUnit === "per_piece" || effectiveBillingUnit === "per_set";
+    if (sel.module_code === "M06" && effectiveBillingUnit === "per_test_group") {
+      guard(sel.coverage_mode !== "percentage", "INVALID_COVERAGE", "Enter the number of functional test groups directly.", 422);
+    }
 
     let resolvedQty: number;
     let covDisclosure: string | undefined;

@@ -867,13 +867,14 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       state: string;
       compiled_batch_id: string | null;
       compiled_modules: string[];
+      functional_test_groups: number[];
       warehouse_item_id: string | null;
       item_code: string | null;
       declared_fields: Record<string, unknown> | null;
     }>(
       batch
         ? `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.state,
-                  t.compiled_batch_id, t.compiled_modules,
+                  t.compiled_batch_id, t.compiled_modules, t.functional_test_groups,
                   a.item_id AS warehouse_item_id, wi.code AS item_code, e.declared_fields
            FROM inspection_tasks t
            LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
@@ -882,7 +883,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
            WHERE t.order_line_id = $1 AND t.compiled_batch_id = $2 AND t.state <> 'VOID'
            ORDER BY wi.code ASC NULLS LAST, t.id ASC`
         : `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.state,
-                  t.compiled_batch_id, t.compiled_modules,
+                  t.compiled_batch_id, t.compiled_modules, t.functional_test_groups,
                   a.item_id AS warehouse_item_id, wi.code AS item_code, e.declared_fields
            FROM inspection_tasks t
            LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
@@ -903,6 +904,12 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   const scopedMeasurement = line.commerce_cart_id ? purchasedMeasurement(line.attributes) : undefined;
   const scopedWeighing = line.commerce_cart_id ? purchasedWeighing(line.attributes) : undefined;
   const scopedVisual = line.commerce_cart_id ? purchasedVisualInspections(line.attributes) : [];
+  const purchasedGroups = scopedVisual.find(scope => scope.billing_unit === "per_test_group")?.purchased_quantity;
+  if (purchasedGroups !== undefined) {
+    const groups = tasks.flatMap(task => task.functional_test_groups);
+    guard(groups.length === new Set(groups).size && groups.every(group => group > 0 && group <= purchasedGroups) &&
+      (batch || groups.length === purchasedGroups), "REPORT_FACTS_INCOMPLETE", "The report scope lacks a unique allocation for the purchased functional test groups.", 422);
+  }
   if (scopedMeasurement || scopedWeighing || scopedVisual.length) {
     for (const task of tasks) {
       guard(["SUBMITTED", "QA_APPROVED"].includes(task.state) && ((!scopedWeighing && !scopedVisual.length) || task.compiled_batch_id), "REPORT_FACTS_INCOMPLETE",
@@ -955,7 +962,10 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     result_id: row.id, task_id: row.task_id, component: row.component, module_code: scope.module_code,
     check_key: check.key, label_en: check.label, label_zh: check.zh,
     method_en: check.method, method_zh: check.method_zh, limit_en: check.limit_en, limit_zh: check.limit_zh,
+    ...(check.additional_method ? { additional_method: check.additional_method } : {}),
     knowledge_check_version: check.knowledge_check_version, observed: row.typed_value,
+    ...(scope.billing_unit ? { billing_unit: scope.billing_unit, purchased_quantity: scope.purchased_quantity, option_code: scope.option_code } : {}),
+    ...(check.functional_test_group ? { functional_test_group: check.functional_test_group, minimum_cycles: check.minimum_cycles } : {}),
     ...(check.visual_input ? { [check.visual_input]: row.details?.[check.visual_input] } : {}),
     ...(scope.studio_light_description ? { studio_light_description: scope.studio_light_description } : {}),
     photos: visualPhotos.filter(photo => photo.result_id === row.id).map(({ evidence_id, original_sha256 }) => ({ evidence_id, original_sha256 })),
@@ -1672,6 +1682,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       item_code: t.item_code,
       group_id: t.group_id,
       compiled_modules: [...(t.compiled_modules ?? [])].sort(),
+      ...(t.functional_test_groups.length ? { functional_test_groups: t.functional_test_groups } : {}),
       ...(scopedMeasurement && t.compiled_modules?.includes("M02") ? {
         measurement_scope: {
           option_code: scopedMeasurement.option_code,

@@ -666,6 +666,8 @@ function buildOrderLinePayload(
       unit_cents: Number(mc.unit_cents ?? 0),
       subtotal_cents: Number(mc.subtotal_cents ?? 0),
       ...(typeof mc.pricing_snapshot?.option_code === "string" ? { option_code: mc.pricing_snapshot.option_code } : {}),
+      ...(summaryGroup.visual_inspections?.find(scope => scope.module_code === mc.module_code)?.billing_unit === "per_test_group"
+        ? { billing_unit: "per_test_group" } : {}),
       ...(scopedCoverages.has(mc.module_code) ? {
         option_code: scopedCoverages.get(mc.module_code)!.option_code,
         variant_allocations: scopedCoverages.get(mc.module_code)!.allocations,

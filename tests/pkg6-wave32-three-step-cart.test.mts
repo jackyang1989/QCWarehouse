@@ -173,7 +173,7 @@ before(async () => {
   await reviewerClient.loginWithMfa("reviewer@qcw.test", true);
   await reviewerClient.fetch(`/staff/admin/capabilities/${measurementCapId}/approve`, {}, "POST", 200);
 
-  for (const module of ["M03", "M04"]) {
+  for (const module of ["M03", "M04", "M06", "M07"]) {
     const { body: checks } = await adminClient.fetch(`/staff/admin/knowledge/entities/check_item?module_code=${module}`);
     await reviewerClient.fetch("/staff/admin/knowledge/entities/check_item/batch-publish", {
       ids: checks.items.map((item: { id: string }) => item.id), note: "Isolated visual check procedures",
@@ -1665,5 +1665,158 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
     const label = locale === "zh-CN" ? "面料克重（GSM）" : "Fabric mass per unit area (GSM)";
     const page = renderReportHtml(document, source_document_hash).html;
     assert(page.includes(label) && page.includes("g/m²"));
+  }
+});
+
+test("M06 and M07 enforce purchased test groups, per-item options and original evidence", async () => {
+  // The preceding case uses the same disposable staff and customer fixtures.
+  await pool.query("DELETE FROM verification_challenges WHERE target_email::text = ANY($1::text[])", [
+    [customerA.email, "receiving@qcw.test", "inspector@qcw.test"],
+  ]);
+  const customer = new Client();
+  const receiver = new Client();
+  const inspector = new Client();
+  await customer.loginWithMfa(customerA.email);
+  await receiver.loginWithMfa("receiving@qcw.test");
+  await inspector.loginWithMfa("inspector@qcw.test");
+  const { rows: [polo] } = await pool.query("SELECT id FROM catalog_product_types WHERE code = 'polo_shirt'");
+  const { body: { cart } } = await customer.fetch("/me/commerce/carts", {}, "POST", 201);
+  function coverage(module_code: string, option_code: string, coverage_qty: number) {
+    return { module_code, coverage_qty, overlap_mode: "allow_overlap", pricing_snapshot: { option_code } };
+  }
+  const grouped = coverage("M06", "standard", 3);
+  const invalidPercentage = await customer.fetch(`/me/commerce/carts/${cart.id}/service-groups`, {
+    service_type: "inspection", catalog_product_type_id: polo.id, preset: "custom", structure_answers: { has_buttons: true },
+    purchased_base_inspection_qty: 2, expected_inbound_qty: 2,
+    module_coverages: [{ ...grouped, pricing_snapshot: { ...grouped.pricing_snapshot, coverage_mode: "percentage", coverage_pct: 50 } }],
+  }, "POST", 422);
+  assert.equal(invalidPercentage.body.error.code, "INVALID_COVERAGE");
+  for (const modules of [[grouped, coverage("M07", "label_verification", 1)],
+    [coverage("M06", "trim_item", 1), coverage("M07", "print_embroidery", 1)]]) {
+    await customer.fetch(`/me/commerce/carts/${cart.id}/service-groups`, {
+      service_type: "inspection", catalog_product_type_id: polo.id, preset: "custom",
+      structure_answers: { has_buttons: true }, purchased_base_inspection_qty: 2, expected_inbound_qty: 2,
+      module_coverages: modules,
+    }, "POST", 201);
+  }
+  const { body: payment } = await customer.fetch(`/cart/${cart.id}/pay`, {
+    channel: "stripe", acknowledgements: {
+      terms_accepted: true, scope_limitations_accepted: true, storage_policy_accepted: true, no_aql_certification_accepted: true,
+    },
+  });
+  const groupQuote = payment.commercial_snapshot.groups.find((group: any) =>
+    group.visual_inspections.some((scope: any) => scope.billing_unit === "per_test_group"));
+  assert.equal(groupQuote.visual_inspections.find((scope: any) => scope.module_code === "M06").purchased_quantity, 3);
+  assert.equal(groupQuote.line_items.find((row: any) => row.module_code === "M06").billing_unit, "per_test_group");
+  assert.equal(groupQuote.line_items.find((row: any) => row.module_code === "M06").amount_cents, 1500);
+  await customer.fetch(`/checkout/demo/${payment.attempt_id}`, {});
+  const { rows: lines } = await pool.query("SELECT id, attributes FROM order_lines WHERE order_id=$1", [payment.order_id]);
+  assert.equal(lines.length, 2);
+  const groupLine = lines.find(line => line.attributes.service_group_id === groupQuote.group_id);
+  const pieceLine = lines.find(line => line.id !== groupLine.id);
+
+  async function receiveAndCompile(lineId: string) {
+    const item = await insertWarehouseItem(customerA.orgId, customerA.userId, `S-${randomUUID().slice(0, 6)}`);
+    const { rows: [parcel] } = await pool.query(
+      "SELECT p.id, p.revision FROM packages p JOIN warehouse_items w ON w.package_id=p.id WHERE w.id=$1", [item]);
+    await receiver.fetch(`/staff/packages/${parcel.id}/identify`, {
+      revision: Number(parcel.revision), mode: "same_scope_batch", item_ids: [item], order_line_id: lineId,
+      auto_create_print_job: false, require_label_readback: false,
+    });
+    const { body: locked } = await receiver.fetch("/staff/sampling-plans/lock", {
+      order_id: payment.order_id, order_line_id: lineId, selection_method: "full", allow_partial_batch: true,
+    }, "POST", 201);
+    const { body: compiled } = await receiver.fetch(`/staff/sampling-plans/${locked.plan.id}/compile`, {});
+    assert.equal(compiled.tasks.length, 1);
+    const path = `/staff/inspection-tasks/${compiled.tasks[0].id}`;
+    const { body: detail } = await inspector.fetch(path);
+    return { lineId, item, path, detail, batch: compiled.compiled_batch.id };
+  }
+
+  const representative = await receiveAndCompile(groupLine.id);
+  assert.deepEqual(representative.detail.functional_test_groups, [1, 2, 3]);
+  const groupChecks = representative.detail.content.checks.filter((check: any) => check.visual_input === "functional_test");
+  assert.deepEqual(groupChecks.map((check: any) => check.functional_test_group), [1, 2, 3]);
+  assert(representative.detail.content.checks.some((check: any) => check.key === "CHK_M07_ALL_LABELS_BARCODES"));
+  const later = await receiveAndCompile(groupLine.id);
+  assert.deepEqual(later.detail.compiled_modules, ["base_inspection"]);
+  assert(!later.detail.content.checks.some((check: any) => check.limit_en));
+  const perPiece = await receiveAndCompile(pieceLine.id);
+  assert.deepEqual(perPiece.detail.functional_test_groups, []);
+  assert.deepEqual(perPiece.detail.content.checks.filter((check: any) => check.limit_en).map((check: any) => check.key),
+    ["CHK_M06_TRIM_PER_PIECE", "CHK_M07_PRINT_EMBROIDERY_SPEC"]);
+
+  const { body: started } = await inspector.fetch(`${representative.path}/start`, { revision: representative.detail.revision });
+  const first = groupChecks[0];
+  const observation = { item_key: first.key, component: "main", attempt: 1, status: "RECORDED", is_final: true,
+    method: first.method, typed_value: "The placket buttons opened and closed across the observed cycles." };
+  const short = await inspector.fetch(`${representative.path}/autosave`, { revision: started.revision, client_seq: 1,
+    results: [{ ...observation, details: { functional_test: { tested_components: "Placket buttons", cycles: first.minimum_cycles - 1 } } }],
+  }, "POST", 422);
+  assert.equal(short.body.error.code, "RESULT_INVALID");
+  const { body: savedOne } = await inspector.fetch(`${representative.path}/autosave`, { revision: started.revision, client_seq: 1,
+    results: [{ ...observation, details: { functional_test: { tested_components: "Placket buttons", cycles: first.minimum_cycles } } }],
+  });
+  const { body: incomplete } = await inspector.fetch(`${representative.path}/completeness`);
+  assert(incomplete.missing.some((entry: any) => entry.kind === "photo" && entry.code === first.key));
+  assert(incomplete.missing.some((entry: any) => entry.kind === "observation" && entry.code === groupChecks[1].key));
+  await inspector.fetch(`${representative.path}/submit`, { revision: savedOne.task.revision }, "POST", 409);
+  await inspector.fetch("/staff/reports/business/freeze", {
+    order_line_id: representative.lineId, compiled_batch_id: representative.batch, report_kind: "product_inspection",
+  }, "POST", 422);
+
+  const { rows: [u] } = await pool.query("SELECT user_id FROM user_emails WHERE normalized_email='inspector@qcw.test'");
+  async function finish(scope: typeof representative, revision: number, seq: number) {
+    async function photo(component: string, shot?: string) {
+      const id = randomUUID();
+      await pool.query(`INSERT INTO media_assets (id,org_id,order_id,item_id,task_id,kind,object_key,mime,size_bytes,sha256,status,uploaded_by,component,shot_code)
+        VALUES ($1,$2,$3,$4,$5,'shot',$6,'image/jpeg',1024,$7,'ready',$8,$9,$10)`,
+      [id, customerA.orgId, payment.order_id, scope.item, scope.detail.id, `m06-m07-test/${id}.jpg`, sha256(id), u.user_id, component, shot ?? null]);
+      return id;
+    }
+    const results = [];
+    for (const check of scope.detail.content.checks) {
+      const component = check.component ?? "main";
+      results.push({ item_key: check.key, component, attempt: 1, status: "RECORDED", method: check.method,
+        typed_value: check.type === "boolean" ? true : "Details observed on the test item.", is_final: true,
+        ...(check.evidence ? { evidence_ids: [await photo(component)] } : {}),
+        ...(check.visual_input === "functional_test" ? { details: { functional_test: { tested_components: "Placket buttons", cycles: check.minimum_cycles } } } : {}),
+        ...(check.visual_input === "label_transcription" ? { details: { label_transcription: { status: "readable", text: "Care label and barcode 123456" } } } : {}),
+      });
+    }
+    for (const shot of scope.detail.content.shots) {
+      if (shot.required) await photo(shot.component ?? "main", shot.code);
+    }
+    const { body: saved } = await inspector.fetch(`${scope.path}/autosave`, { revision, client_seq: seq, results });
+    await inspector.fetch(`${scope.path}/submit`, { revision: saved.task.revision });
+    const { body: frozen } = await inspector.fetch("/staff/reports/business/freeze", {
+      order_line_id: scope.lineId, compiled_batch_id: scope.batch, report_kind: "product_inspection",
+    }, "POST", 201);
+    return frozen.fact_version.facts;
+  }
+  const facts = await finish(representative, savedOne.task.revision, 2);
+  assert.deepEqual(facts.visual_observations.filter((row: any) => row.module_code === "M06").map((row: any) => row.functional_test_group), [1, 2, 3]);
+  assert(facts.visual_observations.every((row: any) => row.photos.length === 1 && row.photos[0].original_sha256 === sha256(row.photos[0].evidence_id)));
+  assert.equal(facts.visual_observations.find((row: any) => row.module_code === "M07").label_transcription.text, "Care label and barcode 123456");
+  const { body: openedPiece } = await inspector.fetch(`${perPiece.path}/start`, { revision: perPiece.detail.revision });
+  const pieceFacts = await finish(perPiece, openedPiece.revision, 1);
+  assert.deepEqual(pieceFacts.visual_observations.map((row: any) => [row.option_code, row.billing_unit]),
+    [["trim_item", "per_piece"], ["print_embroidery", "per_piece"]]);
+  const { getDefaultReportTemplateSpecs } = await import("../packages/core/report-templates");
+  const { buildCanonicalRenderDocument, renderReportHtml, renderReportPdf } = await import("../packages/core/report-renderer");
+  const template = getDefaultReportTemplateSpecs().find(spec => spec.template_kind === "product_inspection")!;
+  for (const locale of ["zh-CN", "en-US"] as const) {
+    const canonical = buildCanonicalRenderDocument({
+      template: { ...template, version_id: randomUUID(), version_no: 1,
+        semantic_version: "isolated-functional-groups", config_hash: sha256("isolated-functional-groups") },
+      locale, facts, factVersionId: randomUUID(), factVersion: 1, factHash: sha256(JSON.stringify(facts)), isTestSample: true,
+    });
+    const groupText = locale === "zh-CN" ? "测试组 2／3" : "Test group 2/3";
+    assert(renderReportHtml(canonical.document, canonical.source_document_hash).html.includes(groupText));
+    const { bytes } = await renderReportPdf(canonical.document, canonical.source_document_hash);
+    const pdfText = execFileSync("python3", ["-c",
+      "from io import BytesIO; import sys; from pypdf import PdfReader; print(' '.join(p.extract_text() for p in PdfReader(BytesIO(sys.stdin.buffer.read())).pages))",
+    ], { input: bytes, encoding: "utf8" });
+    assert(pdfText.includes(groupText));
   }
 });

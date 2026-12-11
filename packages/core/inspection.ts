@@ -184,7 +184,7 @@ async function lockedTask(db:DB,id:string) {
     where t.id=$1 for update of t,o`,[id]);
 }
 
-type TaskModuleScope = { commerce_cart_id?: unknown; line_attributes?: unknown; compiled_modules?: unknown };
+type TaskModuleScope = { commerce_cart_id?: unknown; line_attributes?: unknown; compiled_modules?: unknown; functional_test_groups?: number[] };
 
 function taskHasDimensionalChecks(task: TaskModuleScope) {
   if (!task.commerce_cart_id || (purchasedWeighing(task.line_attributes) === undefined && !purchasedMeasurement(task.line_attributes))) return true;
@@ -530,7 +530,7 @@ export async function evaluateCompleteness(
 
 export async function checkTaskCompleteness(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
-  const t=await one(db,`select t.id,t.revision,t.group_id,t.template_version_id,t.compiled_modules,v.content,o.commerce_cart_id,
+  const t=await one(db,`select t.id,t.revision,t.group_id,t.template_version_id,t.compiled_modules,t.functional_test_groups,v.content,o.commerce_cart_id,
     l.attributes line_attributes,e.declared_fields,
     coalesce(sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=l.order_id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id
     from inspection_tasks t join template_versions v on v.id=t.template_version_id
@@ -580,7 +580,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
   const t=await one(db,`select t.id,t.state,t.revision,t.order_line_id,t.assignee_id,u.display_name assignee_name,t.group_id,t.template_version_id,t.measurement_template_version_id,
     t.warehouse_id,t.workstation_id,
-    t.instruction_generation,t.applied_measurement_spec_version_id,t.active_instruction_ids,t.compiled_modules,
+    t.instruction_generation,t.applied_measurement_spec_version_id,t.active_instruction_ids,t.compiled_modules,t.functional_test_groups,
     t.active_camera_preset_code,t.workbench_autosave_at,t.last_sync_client_seq,v.content,
     v.version template_version,parsed_key.key template_key,
     o.org_id,o.public_no,o.id order_id,o.revision order_revision,o.state order_state,o.sla_due_at,o.samples_ready_at,o.customer_notes,o.commerce_cart_id,
@@ -1040,6 +1040,9 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
   guard(t.state==="READY" && ["queued","inspecting"].includes(t.order_state) && !blocked,"TASK_UNAVAILABLE","The task is already claimed or blocked.");
   if (t.commerce_cart_id && purchasedVisualInspections(t.line_attributes).length) {
     guard(t.compiled_batch_id && t.task_item_id, "VISUAL_SCOPE_UNAVAILABLE", "Compile the purchased visual checks for the received item before starting.", 409);
+    const scopedGroups = assignedVisualInspections(t).find(scope => scope.billing_unit === "per_test_group");
+    guard(!scopedGroups || scopedGroups.checks.length,
+      "VISUAL_SCOPE_UNAVAILABLE", "Assign a purchased functional test group to this representative item before starting.", 409);
   }
   const weighing = t.commerce_cart_id ? purchasedWeighing(t.line_attributes) : undefined;
   if (weighing) {
@@ -1128,8 +1131,10 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
       if (visualCheck) {
         guard(typeof value.typed_value === "string" && value.typed_value.trim(), "RESULT_INVALID", "Describe the actual visual observation.", 422);
         const visual = visualResultDetails(visualCheck, value.details ?? {});
-        guard(visual.success, "RESULT_INVALID", "Record the required lighting conditions or the printed fiber label observation.", 422);
-        if (visualCheck.visual_input === "color_conditions" && visual.data) assertAllowedWording(...Object.values(visual.data));
+        guard(visual.success, "RESULT_INVALID", "Record the required checkpoint details, including any purchased functional test cycles.", 422);
+        if ((visualCheck.visual_input === "color_conditions" || visualCheck.visual_input === "functional_test") && visual.data) {
+          assertAllowedWording(...Object.values(visual.data).filter((value): value is string => typeof value === "string"));
+        }
       }
     }
     if(["NOT_TESTED","NOT_APPLICABLE","BLOCKED"].includes(value.status)) {

@@ -625,7 +625,7 @@ export async function validateServiceGroupEligibility(
   };
   const modDefs = (perGroupBook.module_rates ?? {}) as Record<
     string,
-    { default_option?: string; billing_unit?: string; options?: Record<string, { billing_unit?: string }> }
+    { default_option?: string; billing_unit?: string; options?: Record<string, { billing_unit?: string; functional_test_minimum_cycles?: number }> }
   >;
 
   const scopedCoverages: NonNullable<ValidatedServiceGroupResult["variant_module_coverages"]> = [];
@@ -638,6 +638,10 @@ export async function validateServiceGroupEligibility(
     const optUnit = reqOpt ? modDef?.options?.[reqOpt]?.billing_unit : undefined;
     const effUnit = optUnit ?? modDef?.billing_unit ?? "per_piece";
     const perUnit = effUnit === "per_piece" || effUnit === "per_set";
+    if (cov.module_code === "M06" && effUnit === "per_test_group") {
+      guard(cov.pricing_snapshot?.coverage_mode !== "percentage" && cov.overlap_mode === "allow_overlap",
+        "INVALID_COVERAGE", "Functional test groups use an exact group count and may share an inspected item.", 422);
+    }
     if (cov.pricing_snapshot?.variant_allocations !== undefined) {
       const allocations = validateVariantAllocations(cov.pricing_snapshot.variant_allocations, variants, cov.coverage_qty,
         Boolean(perUnit && reqOpt && cov.module_code !== "M01" && input.service_type === "inspection" &&
@@ -932,10 +936,19 @@ export async function validateServiceGroupEligibility(
     if (!manualQuoteRequired && resolvedTotalCents !== null) {
       for (const coverage of resolvedCoverages) {
         if (!isVisualModule(coverage.module_code)) continue;
-        const procedure = await resolvePurchasedVisualInspection(db, coverage.module_code, coverage.pricing_snapshot.option_code, ptRow.group_code);
+        const option = coverage.pricing_snapshot.option_code;
+        const priced = lineItems.find(item => item.module_code === coverage.module_code && item.option_code === option);
+        guard(priced, "VISUAL_SCOPE_UNAVAILABLE", "The purchased procedure has no corresponding approved pricing line.", 422);
+        const procedure = await resolvePurchasedVisualInspection(db, coverage.module_code, option, ptRow.group_code, {
+          unit: priced.billing_unit, quantity: priced.quantity,
+          minimumCycles: modDefs[coverage.module_code]?.options?.[String(option)]?.functional_test_minimum_cycles,
+        });
         visualInspections.push(procedure);
-        coverage.pricing_snapshot.visual_check_versions = procedure.checks.map(check => check.knowledge_check_version);
+        coverage.pricing_snapshot.visual_check_versions = procedure.checks.flatMap(check =>
+          check.additional_method ? [check.knowledge_check_version, check.additional_method.knowledge_check_version] : [check.knowledge_check_version]);
         if (procedure.studio_light_description) coverage.pricing_snapshot.studio_light_description = procedure.studio_light_description;
+        if (procedure.billing_unit) coverage.pricing_snapshot.procedure_billing_unit = procedure.billing_unit;
+        if (procedure.billing_unit === "per_test_group") coverage.pricing_snapshot.functional_test_minimum_cycles = procedure.checks[0]?.minimum_cycles;
       }
     }
   }
@@ -2278,8 +2291,11 @@ export async function repriceCommerceCart(
     for (const procedure of validated.visual_inspections ?? []) {
       const previous = covs.find(cov => cov.module_code === procedure.module_code)?.pricing_snapshot;
       if (Array.isArray(previous?.visual_check_versions) && (
-        JSON.stringify(previous.visual_check_versions) !== JSON.stringify(procedure.checks.map(check => check.knowledge_check_version)) ||
-        previous.studio_light_description !== procedure.studio_light_description
+        JSON.stringify(previous.visual_check_versions) !== JSON.stringify(procedure.checks.flatMap(check =>
+          check.additional_method ? [check.knowledge_check_version, check.additional_method.knowledge_check_version] : [check.knowledge_check_version])) ||
+        previous.studio_light_description !== procedure.studio_light_description ||
+        previous.procedure_billing_unit !== procedure.billing_unit ||
+        previous.functional_test_minimum_cycles !== procedure.checks[0]?.minimum_cycles
       )) executionScopeChanged = true;
     }
 

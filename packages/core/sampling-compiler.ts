@@ -107,6 +107,7 @@ interface ModuleCoverageDef {
   unit_cents: number;
   subtotal_cents: number;
   variant_allocations?: VariantAllocations;
+  billing_unit?: string;
 }
 
 function identifySamplingVariant(
@@ -436,6 +437,7 @@ function buildSelectionAndModules(params: {
   purchasedBaseQty: number;
   moduleCoverages: ModuleCoverageDef[];
   remainingVariants: Map<string, number>;
+  remainingFunctionalTestGroups: number[];
   serviceType: "inspection" | "compare" | "reference_match";
   allowPartialBatch: boolean;
 }) {
@@ -451,6 +453,7 @@ function buildSelectionAndModules(params: {
     purchasedBaseQty,
     moduleCoverages,
     remainingVariants,
+    remainingFunctionalTestGroups,
     serviceType,
     allowPartialBatch,
   } = params;
@@ -671,11 +674,20 @@ function buildSelectionAndModules(params: {
 
   const selectedIdSet = new Set(selectedItems.map((s) => s.id));
   const unselectedItems = eligibleCandidates.filter((c) => !selectedIdSet.has(c.id));
+  const functionalTestAllocations = new Map<string, number[]>();
+  for (const [index, group] of remainingFunctionalTestGroups.entries()) {
+    const item = selectedItems[index % selectedItems.length]!;
+    const allocatedGroups = functionalTestAllocations.get(item.id) ?? [];
+    if (!allocatedGroups.length) moduleAssignments.get(item.id)!.push("M06");
+    allocatedGroups.push(group);
+    functionalTestAllocations.set(item.id, allocatedGroups);
+  }
 
   return {
     selectedItems,
     unselectedItems,
     moduleAssignments,
+    functionalTestAllocations,
   };
 }
 
@@ -688,9 +700,10 @@ async function resolveRemainingModuleCoverages(
 ) {
   const usedRows = (
     await db.query<{
-      assigned_modules: string[]; declared_fields: Record<string, unknown> | null; actual_attributes: Record<string, unknown>;
+      assigned_modules: string[]; functional_test_groups: number[];
+      declared_fields: Record<string, unknown> | null; actual_attributes: Record<string, unknown>;
     }>(
-      `SELECT spi.assigned_modules, e.declared_fields, w.actual_attributes
+      `SELECT spi.assigned_modules, spi.functional_test_groups, e.declared_fields, w.actual_attributes
        FROM sampling_plan_items spi
        JOIN sampling_plan_versions spv ON spv.id = spi.plan_version_id
        JOIN warehouse_items w ON w.id = spi.warehouse_item_id
@@ -719,9 +732,15 @@ async function resolveRemainingModuleCoverages(
     }
   }
   const out: ModuleCoverageDef[] = [];
+  let remainingFunctionalTestGroups: number[] = [];
   for (const cov of moduleCoverages) {
     if (cov.module_code === "base_inspection") {
       out.push(cov);
+      continue;
+    }
+    if (cov.module_code === "M06" && cov.billing_unit === "per_test_group") {
+      const usedGroups = new Set(usedRows.flatMap(row => row.functional_test_groups));
+      remainingFunctionalTestGroups = Array.from({ length: cov.coverage_qty }, (_, index) => index + 1).filter(group => !usedGroups.has(group));
       continue;
     }
     guard(
@@ -743,7 +762,7 @@ async function resolveRemainingModuleCoverages(
       out.push({ ...cov, coverage_qty: remaining, ...(allocations ? { variant_allocations: allocations } : {}) });
     }
   }
-  return { modules: out, remainingVariants };
+  return { modules: out, remainingVariants, remainingFunctionalTestGroups };
 }
 
 export async function getSamplingContext(db: DB, actor: Actor, rawQuery: unknown) {
@@ -923,6 +942,7 @@ export async function previewSamplingPlan(db: DB, actor: Actor, rawInput: unknow
     purchasedBaseQty: ctx.purchasedBaseQty,
     moduleCoverages: remainingModules.modules,
     remainingVariants: remainingModules.remainingVariants,
+    remainingFunctionalTestGroups: remainingModules.remainingFunctionalTestGroups,
     serviceType: ctx.line.service_code,
     allowPartialBatch: input.allow_partial_batch,
   });
@@ -948,6 +968,7 @@ export async function previewSamplingPlan(db: DB, actor: Actor, rawInput: unknow
       code: s.code,
       sku_key: s.sku_key,
       assigned_modules: computed.moduleAssignments.get(s.id) ?? ["base_inspection"],
+      functional_test_groups: computed.functionalTestAllocations.get(s.id) ?? [],
     })),
     uninspected_items: computed.unselectedItems.map((u) => ({
       id: u.id,
@@ -1053,6 +1074,7 @@ export async function lockSamplingPlan(db: DB, actor: Actor, rawInput: unknown) 
     purchasedBaseQty: ctx.purchasedBaseQty,
     moduleCoverages: remainingModules.modules,
     remainingVariants: remainingModules.remainingVariants,
+    remainingFunctionalTestGroups: remainingModules.remainingFunctionalTestGroups,
     serviceType: ctx.line.service_code,
     allowPartialBatch: input.allow_partial_batch,
   });
@@ -1132,8 +1154,8 @@ export async function lockSamplingPlan(db: DB, actor: Actor, rawInput: unknown) 
     await db.query(
       `INSERT INTO sampling_plan_items (
          plan_version_id, org_id, warehouse_item_id, order_line_id, expected_item_id, assignment_id,
-         selection_role, assigned_modules, sku_key, selection_rank, selection_reason
-       ) VALUES ($1, $2, $3, $4, $5, $6, 'selected_for_inspection', $7::text[], $8, $9, $10)`,
+         selection_role, assigned_modules, sku_key, selection_rank, selection_reason, functional_test_groups
+       ) VALUES ($1, $2, $3, $4, $5, $6, 'selected_for_inspection', $7::text[], $8, $9, $10, $11::integer[])`,
       [
         plan.id,
         ctx.order.org_id,
@@ -1145,6 +1167,7 @@ export async function lockSamplingPlan(db: DB, actor: Actor, rawInput: unknown) 
         sel.sku_key,
         idx + 1,
         `Locked by ${input.selection_method}${input.selection_seed ? ` (seed:${input.selection_seed})` : ""}`,
+        computed.functionalTestAllocations.get(sel.id) ?? [],
       ],
     );
     await db.query(
@@ -1516,8 +1539,8 @@ export async function replaceSamplingPlanItem(
         `INSERT INTO inspection_tasks (
            order_line_id, template_version_id, assignment_id, state,
            warehouse_id, required_skill_code, sampling_plan_version_id, compiled_batch_id,
-           compiled_modules, required_device_roles, calibration_verified, batch_sla_due_at
-         ) VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8::text[], $9::text[], $10, $11)
+           compiled_modules, required_device_roles, calibration_verified, batch_sla_due_at, functional_test_groups
+         ) VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8::text[], $9::text[], $10, $11, $12::integer[])
          RETURNING id`,
         [
           plan.order_line_id,
@@ -1531,6 +1554,7 @@ export async function replaceSamplingPlanItem(
           batch.required_device_roles ?? ["scanner", "camera"],
           Boolean(batch.calibration_ready),
           batch.batch_sla_due_at,
+          origPlanItem.functional_test_groups ?? [],
         ],
       );
       replacementTaskId = insertedTask.id;
@@ -1590,6 +1614,7 @@ export async function replaceSamplingPlanItem(
            assigned_modules = $4::text[],
            selection_rank = $5,
            selection_reason = $6,
+           functional_test_groups = $7::integer[],
            updated_at = now()
        WHERE id = $1`,
       [
@@ -1599,14 +1624,15 @@ export async function replaceSamplingPlanItem(
         origPlanItem.assigned_modules ?? ["base_inspection"],
         origPlanItem.selection_rank,
         `Replacement for ${input.original_item_id}: ${input.reason_note}`,
+        origPlanItem.functional_test_groups ?? [],
       ],
     );
   } else {
     await db.query(
       `INSERT INTO sampling_plan_items (
          plan_version_id, org_id, warehouse_item_id, order_line_id, expected_item_id, assignment_id,
-         selection_role, assigned_modules, sku_key, selection_rank, selection_reason
-       ) VALUES ($1, $2, $3, $4, $5, $6, 'replacement_in', $7::text[], $8, $9, $10)`,
+         selection_role, assigned_modules, sku_key, selection_rank, selection_reason, functional_test_groups
+       ) VALUES ($1, $2, $3, $4, $5, $6, 'replacement_in', $7::text[], $8, $9, $10, $11::integer[])`,
       [
         planId,
         plan.org_id,
@@ -1618,6 +1644,7 @@ export async function replaceSamplingPlanItem(
         deriveSkuKey(repItem.attrs, null),
         origPlanItem.selection_rank,
         `Replacement for ${input.original_item_id}: ${input.reason_note}`,
+        origPlanItem.functional_test_groups ?? [],
       ],
     );
   }
@@ -2162,6 +2189,7 @@ export async function compileSamplingPlanBatch(
                required_device_roles = $7::text[],
                calibration_verified = $8,
                batch_sla_due_at = $9,
+               functional_test_groups = $10::integer[],
                revision = revision + 1
            WHERE id = $1`,
           [
@@ -2174,6 +2202,7 @@ export async function compileSamplingPlanBatch(
             taskDeviceRoles,
             calibrationReady,
             batchSlaDueAt,
+            sit.functional_test_groups ?? [],
           ],
         );
         taskRowId = existingTask.id;
@@ -2183,8 +2212,8 @@ export async function compileSamplingPlanBatch(
           `INSERT INTO inspection_tasks (
              order_line_id, template_version_id, assignment_id, state,
              warehouse_id, required_skill_code, sampling_plan_version_id, compiled_batch_id,
-             compiled_modules, required_device_roles, calibration_verified, batch_sla_due_at
-           ) VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8::text[], $9::text[], $10, $11)
+             compiled_modules, required_device_roles, calibration_verified, batch_sla_due_at, functional_test_groups
+           ) VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8::text[], $9::text[], $10, $11, $12::integer[])
            RETURNING id`,
           [
             plan.order_line_id,
@@ -2198,6 +2227,7 @@ export async function compileSamplingPlanBatch(
             taskDeviceRoles,
             calibrationReady,
             batchSlaDueAt,
+            sit.functional_test_groups ?? [],
           ],
         );
         taskRowId = taskRow.id;
@@ -2408,7 +2438,7 @@ export async function getOrderScopeReconciliation(db: DB, actor: Actor, orderId:
   const tasks = (
     await db.query<Record<string, any>>(
       `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.state, t.compiled_batch_id,
-              t.compiled_modules, olil.item_id, wi.code AS item_code, wi.sampling_disposition
+              t.compiled_modules, t.functional_test_groups, olil.item_id, wi.code AS item_code, wi.sampling_disposition
        FROM inspection_tasks t
        JOIN order_lines ol ON ol.id = t.order_line_id
        LEFT JOIN order_line_item_links olil ON olil.id = t.assignment_id
@@ -2506,7 +2536,7 @@ export async function listStaffQueue(db: DB, actor: Actor, rawQuery: unknown) {
   const tasks = (
     await db.query<Record<string, any>>(
       `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.assignee_id, t.state, t.revision,
-              t.warehouse_id, t.required_skill_code, t.compiled_batch_id, t.compiled_modules,
+              t.warehouse_id, t.required_skill_code, t.compiled_batch_id, t.compiled_modules, t.functional_test_groups,
               t.required_device_roles, t.calibration_verified, t.batch_sla_due_at,
               o.id AS order_id, o.public_no AS order_public_no, o.state AS order_state,
               st.code AS service_type, c.slug AS category_code, wi.code AS item_code, p.code AS package_code

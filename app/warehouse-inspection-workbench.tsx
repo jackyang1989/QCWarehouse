@@ -335,6 +335,12 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         const labelStatus = visual.label_status ?? last?.status ?? "readable";
         details.label_transcription = labelStatus === "readable" ? { status: labelStatus, text: visual.label_text ?? last?.text } : { status: labelStatus };
       }
+      if (status === "RECORDED" && chk.visual_input === "functional_test") {
+        const last = previous?.details?.functional_test;
+        const cycles = visual.cycles ?? last?.cycles;
+        details.functional_test = { tested_components: visual.tested_components ?? last?.tested_components,
+          cycles: cycles === undefined ? undefined : Number(cycles) };
+      }
 
       const itemPayload: Record<string, unknown> = {
         item_key: chk.key,
@@ -903,12 +909,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                           <div>
                             <strong>{c.method_zh && locale === "en-US" ? c.label : c.zh ?? c.label}</strong>{" "}
+                            {c.functional_test_group && <span className="small muted">{locale === "zh-CN" ? `测试组 ${c.functional_test_group}` : `Test group ${c.functional_test_group}`}</span>}
                             <span className="small muted code">{c.method_zh ? c.unit : `(${c.key}${c.unit ? `, ${c.unit}` : ""})`}</span>
                           </div>
                           <Tag tone={TOLERANCE_TAGS[tolStatus] ?? "gray"}>{tolStatus}</Tag>
                         </div>
 
                         {c.method_zh && <p className="small muted">{locale === "zh-CN" ? c.method_zh : c.method}</p>}
+                        {c.additional_method && <p className="small muted">{locale === "zh-CN" ? c.additional_method.zh : c.additional_method.en}</p>}
                         {c.visual_input === "color_conditions" && colorLighting && <p className="small muted">{colorLighting}</p>}
                         {visualCheck && <p className="small muted">{locale === "zh-CN" ? c.limit_zh : c.limit_en} · {locale === "zh-CN" ? "必须附实物原件照片" : "Original item photo required"}</p>}
                         {pointState && (
@@ -973,7 +981,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                 </label>)}
                             </div>}
                             {currentStatus === "RECORDED" && c.visual_input === "label_transcription" && <div className="form grid">
-                              <label>{locale === "zh-CN" ? "成分标签状态" : "Fiber label condition"}
+                              <label>{c.key === "CHK_M07_ALL_LABELS_BARCODES"
+                                ? (locale === "zh-CN" ? "标签状态" : "Label condition")
+                                : (locale === "zh-CN" ? "成分标签状态" : "Fiber label condition")}
                                 <select value={visualDraft.label_status ?? latestResult?.details?.label_transcription?.status ?? "readable"}
                                   onChange={e => updateVisual("label_status", e.target.value)}>
                                   <option value="readable">{locale === "zh-CN" ? "清晰可读" : "Readable"}</option>
@@ -982,10 +992,23 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                 </select>
                               </label>
                               {(visualDraft.label_status ?? latestResult?.details?.label_transcription?.status ?? "readable") === "readable" &&
-                                <label>{locale === "zh-CN" ? "标签成分原文" : "Printed fiber text"}
+                                <label>{c.key === "CHK_M07_ALL_LABELS_BARCODES"
+                                  ? (locale === "zh-CN" ? "标签和条码原文" : "Printed labels and barcode text")
+                                  : (locale === "zh-CN" ? "标签成分原文" : "Printed fiber text")}
                                   <input value={visualDraft.label_text ?? latestResult?.details?.label_transcription?.text ?? ""} maxLength={240}
                                     onChange={e => updateVisual("label_text", e.target.value)} />
                                 </label>}
+                            </div>}
+                            {currentStatus === "RECORDED" && c.visual_input === "functional_test" && <div className="form grid">
+                              <label>{locale === "zh-CN" ? "实际测试的辅料" : "Components tested"}
+                                <input value={visualDraft.tested_components ?? latestResult?.details?.functional_test?.tested_components ?? ""} maxLength={240}
+                                  onChange={e => updateVisual("tested_components", e.target.value)} />
+                              </label>
+                              <label>{locale === "zh-CN" ? `实际操作次数（至少 ${c.minimum_cycles} 次）` : `Cycles performed (minimum ${c.minimum_cycles})`}
+                                <input type="number" min={c.minimum_cycles} step="1"
+                                  value={visualDraft.cycles ?? latestResult?.details?.functional_test?.cycles ?? ""}
+                                  onChange={e => updateVisual("cycles", e.target.value)} />
+                              </label>
                             </div>}
                             {currentStatus === "OBSERVED_ISSUE" && (
                               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>

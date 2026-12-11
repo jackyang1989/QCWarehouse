@@ -677,11 +677,19 @@ export function buildCanonicalRenderDocument(params: {
         : label.status === "absent" ? (zh ? "未见成分标签" : "Label absent") : (zh ? "无法辨认" : "Unreadable");
       context.push(zh ? `标签印字｜${printed}` : `Printed label only | ${printed}`);
     }
+    if (row.functional_test) {
+      const { tested_components, cycles } = row.functional_test;
+      context.push(zh
+        ? `测试组 ${row.functional_test_group}／${row.purchased_quantity} · 部件 ${tested_components} · 实做 ${cycles} 次（要求至少 ${row.minimum_cycles} 次）`
+        : `Test group ${row.functional_test_group}/${row.purchased_quantity} · Components ${tested_components} · ${cycles} cycles (minimum ${row.minimum_cycles})`);
+    } else if (row.billing_unit === "per_piece") {
+      context.push(zh ? `按件检查 · 已购 ${row.purchased_quantity} 件` : `Per-item check · ${row.purchased_quantity} purchased`);
+    }
     return {
       sample_code: taskCodeById.get(String(row.task_id)) ?? "—", module_code: String(row.module_code),
       title: formatMissing(zh ? row.label_zh : row.label_en),
       observation: trMap.get(`result:${row.task_id}:${row.component}:${row.check_key}:typed_value`) ?? formatMissing(row.observed),
-      method: formatMissing(zh ? row.method_zh : row.method_en),
+      method: [formatMissing(zh ? row.method_zh : row.method_en), zh ? row.additional_method?.zh : row.additional_method?.en].filter(Boolean).join(" "),
       limit: formatMissing(zh ? row.limit_zh : row.limit_en),
       context, photos: row.photos,
     };
@@ -928,9 +936,11 @@ export function buildCanonicalRenderDocument(params: {
     });
   }
   if (visualObservations.length) {
+    const includesTrimsOrLabels = visualObservations.some(row => row.module_code === "M06" || row.module_code === "M07");
     includedKeys.push("purchased_visual_observations");
     includedSections.push({ key: "purchased_visual_observations", display_condition: "always",
-      title: locale === "zh-CN" ? "颜色与面料专项检查" : "Purchased Color & Fabric Checks" });
+      title: includesTrimsOrLabels ? (locale === "zh-CN" ? "加购专项检查" : "Purchased Add-on Checks")
+        : locale === "zh-CN" ? "颜色与面料专项检查" : "Purchased Color & Fabric Checks" });
   }
 
   const inspectedCodes = Array.isArray(samplingRaw.inspected_item_codes)

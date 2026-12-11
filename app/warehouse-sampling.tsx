@@ -234,7 +234,7 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
 
           {previewData && (
             <StatusBanner tone="info" title="选样预览结果（未落库锁样）">
-              拟检实物：{previewData.selected_items?.map((i: Row) => `${i.code}[${i.assigned_modules?.join("+")}]`).join("，")}
+              拟检实物：{previewData.selected_items?.map((i: Row) => `${i.code}[${i.assigned_modules?.join("+")}]${i.functional_test_groups?.length ? `（功能测试组 ${i.functional_test_groups.join("、")}）` : ""}`).join("，")}
             </StatusBanner>
           )}
 
