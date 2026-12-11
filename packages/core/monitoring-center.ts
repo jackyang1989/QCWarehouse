@@ -1,9 +1,9 @@
 import { statfsSync } from "node:fs";
 import os from "node:os";
 import { z } from "zod";
-import type { DB } from "../db";
+import { pool, transaction, type DB } from "../db";
 import { requireStaffMfa } from "./auth";
-import { audit, guard, isDemo, one, role, uuid, type Actor } from "./common";
+import { audit, guard, isDemo, lock, one, role, uuid, type Actor } from "./common";
 import { seal, unseal } from "./crypto";
 import { assertSafeStorageEndpoint, assertSafeStorageEndpointDns } from "./object-storage";
 
@@ -52,6 +52,13 @@ const updateChannelSchema = z.object({
 const periodicCheckSchema = z.object({
   cadence: z.string().trim().min(2).max(24),
 }).strict();
+
+const inspectionPeriods = { daily: "day", weekly: "week", monthly: "month" } as const;
+type InspectionCadence = keyof typeof inspectionPeriods;
+const monitoringTimeZone = "Asia/Shanghai";
+const maxAlertDispatchAttempts = 3;
+const alertDispatchTimeoutMs = 5000;
+const abandonDispatchAfterSeconds = 300;
 
 function assertValidDomainKeys(keys: string[] | undefined): MonitoringDomainKey[] {
   if (!keys || keys.length === 0) return MONITORING_DOMAINS.map((d) => d.key);
@@ -745,7 +752,15 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
 export async function runMonitoringProbeSweep(db: DB, actor: Actor, rawInput: unknown, sessionHash: string) {
   role(actor, "super_admin");
   await requireStaffMfa(db, actor, sessionHash, 15);
-  const input = probeSweepSchema.parse(rawInput ?? {});
+  return probeMonitoringDomains(db, actor, probeSweepSchema.parse(rawInput ?? {}));
+}
+
+export async function runScheduledMonitoringSweep() {
+  return transaction((db) => probeMonitoringDomains(db, null, probeSweepSchema.parse({})));
+}
+
+async function probeMonitoringDomains(db: DB, actor: Actor | null, input: z.output<typeof probeSweepSchema>) {
+  await lock(db, "monitoring:probe_sweep");
   const domainKeys = assertValidDomainKeys(input.domains);
 
   const channelsRes = await db.query<{ channel_key: string; enabled: boolean; min_severity: string; has_target: boolean }>(
@@ -775,7 +790,7 @@ export async function runMonitoringProbeSweep(db: DB, actor: Actor, rawInput: un
         res.summary_zh,
         res.error_code,
         JSON.stringify(res.metrics),
-        actor.id,
+        actor?.id ?? null,
       ],
     );
     insertedSnapshots.push(snap);
@@ -799,10 +814,14 @@ export async function runMonitoringProbeSweep(db: DB, actor: Actor, rawInput: un
                occurrence_count = occurrence_count + 1,
                severity = $2,
                summary = $3,
-               external_channel_status = $4,
+               external_channel_status = CASE
+                 WHEN external_channel_status IN ('dispatching', 'delivered', 'unknown')
+                   OR external_dispatch_attempts >= $5
+                   OR (external_channel_status = 'failed' AND external_dispatch_attempts = 0)
+                 THEN external_channel_status ELSE $4 END,
                updated_at = now()
-           WHERE id = $1`,
-          [existing.id, res.alert_severity, res.summary_en, extStatus],
+           WHERE id = $1 AND status IN ('open', 'acknowledged')`,
+          [existing.id, res.alert_severity, res.summary_en, extStatus, maxAlertDispatchAttempts],
         );
       } else {
         await db.query(
@@ -837,7 +856,7 @@ export async function runMonitoringProbeSweep(db: DB, actor: Actor, rawInput: un
     }
   }
 
-  await audit(db, actor, "run_monitoring_probe_sweep", "monitoring_probe_snapshots", actor.id, {
+  await audit(db, actor, "run_monitoring_probe_sweep", "monitoring_probe_snapshots", actor?.id ?? null, {
     domains_probed: domainKeys.length,
     freshness_ttl_seconds: input.freshness_ttl_seconds,
   });
@@ -847,7 +866,10 @@ export async function runMonitoringProbeSweep(db: DB, actor: Actor, rawInput: un
 
 export async function getMonitoringOverview(db: DB, actor: Actor) {
   role(actor, "super_admin");
+  return readMonitoringOverview(db);
+}
 
+async function readMonitoringOverview(db: DB) {
   const snapRows = (
     await db.query<{
       id: string;
@@ -1145,72 +1167,81 @@ export async function updateMonitoringAlertChannel(
   return { channel: updated };
 }
 
-export async function dispatchQueuedMonitoringAlerts(
-  db: DB,
-  actor: Actor,
-  sessionHash: string,
-  options?: { fetchImpl?: typeof fetch; skipDnsForTest?: boolean },
-) {
-  role(actor, "super_admin");
-  await requireStaffMfa(db, actor, sessionHash, 15);
+type AlertDispatchOptions = { fetchImpl?: typeof fetch; skipDnsForTest?: boolean };
 
-  const queuedAlerts = (
-    await db.query<{
+export async function dispatchQueuedMonitoringAlerts(actor: Actor, sessionHash: string, options?: AlertDispatchOptions) {
+  role(actor, "super_admin");
+  await transaction((db) => requireStaffMfa(db, actor, sessionHash, 15));
+  return dispatchMonitoringAlerts(actor, options);
+}
+
+export async function runScheduledMonitoringDispatch() {
+  return dispatchMonitoringAlerts(null);
+}
+
+async function dispatchMonitoringAlerts(actor: Actor | null, options?: AlertDispatchOptions) {
+  const fetchFn = options?.fetchImpl ?? fetch;
+  const skipDns = process.env.NODE_ENV === "test" && options?.skipDnsForTest;
+  const counts = { queued_count: 0, delivered_count: 0, failed_count: 0, unknown_count: 0 };
+
+  const abandoned = await pool.query(
+    `UPDATE monitoring_alerts SET external_channel_status = 'unknown', updated_at = now()
+     WHERE status IN ('open', 'acknowledged') AND external_channel_status = 'dispatching'
+       AND external_dispatch_started_at <= now() - make_interval(secs => $1)`,
+    [abandonDispatchAfterSeconds],
+  );
+  const abandonedCount = abandoned.rowCount ?? 0;
+  counts.unknown_count += abandonedCount;
+
+  for (let i = 0; i < 20; i += 1) {
+    const alert = (await pool.query<{
       id: string;
       domain_key: string;
       severity: string;
       alert_code: string;
       title_en: string;
       summary: string;
+      external_dispatch_attempts: number;
     }>(
-      `SELECT id, domain_key, severity, alert_code, title_en, summary
-       FROM monitoring_alerts
-       WHERE status IN ('open', 'acknowledged') AND external_channel_status = 'queued'
-       ORDER BY last_seen_at DESC LIMIT 20`,
-    )
-  ).rows;
+      `WITH next_alert AS (
+         SELECT id FROM monitoring_alerts
+         WHERE status IN ('open', 'acknowledged') AND external_channel_status = 'queued'
+           AND external_dispatch_attempts < $1
+         ORDER BY last_seen_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+       )
+       UPDATE monitoring_alerts AS a
+       SET external_channel_status = 'dispatching', external_dispatch_started_at = now(),
+           external_dispatch_attempts = external_dispatch_attempts + 1, updated_at = now()
+       FROM next_alert WHERE a.id = next_alert.id
+       RETURNING a.id, a.domain_key, a.severity, a.alert_code, a.title_en, a.summary, a.external_dispatch_attempts`,
+      [maxAlertDispatchAttempts],
+    )).rows[0];
+    if (!alert) break;
+    counts.queued_count += 1;
 
-  const activeChannels = (
-    await db.query<{
-      channel_key: string;
-      channel_type: string;
-      min_severity: string;
-      endpoint_ciphertext: Buffer | null;
-    }>(
-      `SELECT channel_key, channel_type, min_severity, endpoint_ciphertext
-       FROM monitoring_alert_channels
-       WHERE enabled = true AND channel_type = 'webhook' AND endpoint_ciphertext IS NOT NULL`,
-    )
-  ).rows;
+    const targets = (await pool.query<{ channel_key: string; min_severity: string; endpoint_ciphertext: Buffer }>(
+      `SELECT channel_key, min_severity, endpoint_ciphertext FROM monitoring_alert_channels
+       WHERE enabled AND channel_type = 'webhook' AND endpoint_ciphertext IS NOT NULL ORDER BY channel_key`,
+    )).rows.filter((ch) => severityMeetsMinimum(alert.severity, ch.min_severity));
 
-  const fetchFn = options?.fetchImpl ?? fetch;
-  let deliveredCount = 0;
-  let failedCount = 0;
-
-  for (const alert of queuedAlerts) {
-    const targets = activeChannels.filter((ch) => severityMeetsMinimum(alert.severity, ch.min_severity));
-    if (targets.length === 0) {
-      await db.query(
-        `UPDATE monitoring_alerts SET external_channel_status = 'not_configured', updated_at = now() WHERE id = $1`,
-        [alert.id],
-      );
-      continue;
-    }
-
-    let anyDelivered = false;
-    let lastErrorCode: string | null = null;
-    for (const ch of targets) {
-      let targetUrl = "";
+    let delivered = false;
+    let uncertain = false;
+    for (const channel of targets) {
+      let errorCode: string | null = null;
+      let requestStarted = false;
       try {
-        targetUrl = unseal(ch.endpoint_ciphertext!);
-        if (!options?.skipDnsForTest) {
-          await assertSafeStorageEndpointDns(targetUrl, { allowInsecureLoopbackForTest: false });
-        } else {
-          validateAndMaskExternalWebhookUrl(targetUrl);
-        }
-        const res = await fetchFn(targetUrl, {
+        const targetUrl = unseal(channel.endpoint_ciphertext);
+        if (skipDns) validateAndMaskExternalWebhookUrl(targetUrl);
+        else await assertSafeStorageEndpointDns(targetUrl, { allowInsecureLoopbackForTest: false });
+        requestStarted = true;
+        const response = await fetchFn(targetUrl, {
           method: "POST",
-          headers: { "content-type": "application/json", "user-agent": "QC-Warehouse-Monitoring/1.0" },
+          redirect: "manual",
+          headers: {
+            "content-type": "application/json",
+            "user-agent": "QC-Warehouse-Monitoring/1.0",
+            "idempotency-key": `${alert.id}:${channel.channel_key}`,
+          },
           body: JSON.stringify({
             alert_id: alert.id,
             domain_key: alert.domain_key,
@@ -1219,62 +1250,43 @@ export async function dispatchQueuedMonitoringAlerts(
             title: alert.title_en,
             summary: alert.summary,
           }),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(alertDispatchTimeoutMs),
         });
-        if (res.ok) {
-          anyDelivered = true;
-          await db.query(
-            `UPDATE monitoring_alert_channels
-             SET last_delivery_status = 'delivered', last_delivery_at = now(), last_error_code = null, updated_at = now()
-             WHERE channel_key = $1`,
-            [ch.channel_key],
-          );
-        } else {
-          lastErrorCode = `HTTP_${res.status}`;
-          await db.query(
-            `UPDATE monitoring_alert_channels
-             SET last_delivery_status = 'failed', last_delivery_at = now(), last_error_code = $2, updated_at = now()
-             WHERE channel_key = $1`,
-            [ch.channel_key, lastErrorCode],
-          );
+        if (response.ok) delivered = true;
+        else {
+          errorCode = `HTTP_${response.status}`;
+          uncertain ||= response.status >= 500 || response.status === 408;
         }
-      } catch (err) {
-        lastErrorCode = err instanceof Error ? err.name || "WEBHOOK_DELIVERY_ERROR" : "WEBHOOK_DELIVERY_ERROR";
-        await db.query(
-          `UPDATE monitoring_alert_channels
-           SET last_delivery_status = 'failed', last_delivery_at = now(), last_error_code = $2, updated_at = now()
-           WHERE channel_key = $1`,
-          [ch.channel_key, lastErrorCode.slice(0, 80)],
-        );
+      } catch (error) {
+        uncertain ||= requestStarted;
+        errorCode = error instanceof Error ? error.name : "WEBHOOK_DELIVERY_ERROR";
       }
+      await pool.query(
+        `UPDATE monitoring_alert_channels
+         SET last_delivery_status = $2, last_delivery_at = now(), last_error_code = $3, updated_at = now()
+         WHERE channel_key = $1`,
+        [channel.channel_key, errorCode === null ? "delivered" : "failed", errorCode?.slice(0, 80) ?? null],
+      );
     }
 
-    if (anyDelivered) {
-      deliveredCount += 1;
-      await db.query(
-        `UPDATE monitoring_alerts
-         SET external_channel_status = 'delivered', external_notified_at = now(), updated_at = now()
-         WHERE id = $1`,
-        [alert.id],
-      );
-    } else {
-      failedCount += 1;
-      await db.query(
-        `UPDATE monitoring_alerts
-         SET external_channel_status = 'failed', updated_at = now()
-         WHERE id = $1`,
-        [alert.id],
-      );
-    }
+    const status = delivered ? "delivered" : uncertain ? "unknown" : targets.length > 0 ? "failed" : "not_configured";
+    if (status === "delivered") counts.delivered_count += 1;
+    if (status === "unknown") counts.unknown_count += 1;
+    if (status === "failed") counts.failed_count += 1;
+    await pool.query(
+      `UPDATE monitoring_alerts SET external_channel_status = $3,
+          external_notified_at = CASE WHEN $3 = 'delivered' THEN now() ELSE external_notified_at END,
+          updated_at = now()
+       WHERE id = $1 AND external_dispatch_attempts = $2
+         AND status IN ('open', 'acknowledged') AND external_channel_status = 'dispatching'`,
+      [alert.id, alert.external_dispatch_attempts, status],
+    );
   }
 
-  await audit(db, actor, "dispatch_queued_monitoring_alerts", "monitoring_alerts", actor.id, {
-    queued_count: queuedAlerts.length,
-    delivered_count: deliveredCount,
-    failed_count: failedCount,
-  });
-
-  return { queued_count: queuedAlerts.length, delivered_count: deliveredCount, failed_count: failedCount };
+  if (actor || counts.queued_count || counts.unknown_count) {
+    await audit(pool, actor, "dispatch_queued_monitoring_alerts", "monitoring_alerts", actor?.id ?? null, counts);
+  }
+  return { ...counts, abandoned_count: abandonedCount };
 }
 
 export async function runPeriodicOpsCheck(db: DB, actor: Actor, rawInput: unknown, sessionHash: string) {
@@ -1287,11 +1299,33 @@ export async function runPeriodicOpsCheck(db: DB, actor: Actor, rawInput: unknow
     "Periodic check cadence must be one of: daily, weekly, monthly.",
     422,
   );
-  const cadence = input.cadence as "daily" | "weekly" | "monthly";
+  return recordPeriodicOpsCheck(db, actor, input.cadence);
+}
+
+export async function runScheduledPeriodicOpsCheck(cadence: InspectionCadence) {
+  return transaction(async (db) => {
+    const period = await one<{ period_start: string; next_due_at: Date }>(db,
+      `WITH boundary AS (SELECT date_trunc($1, now() AT TIME ZONE $2) AS local_start)
+       SELECT local_start::date::text AS period_start,
+              (local_start + ('1 ' || $1)::interval) AT TIME ZONE $2 AS next_due_at FROM boundary`,
+      [inspectionPeriods[cadence], monitoringTimeZone],
+    );
+    await lock(db, `monitoring:inspection:${cadence}:${period.period_start}`);
+    const existing = await db.query(
+      `SELECT id FROM ops_periodic_check_runs WHERE cadence = $1 AND scheduled_period_start = $2`,
+      [cadence, period.period_start],
+    );
+    if (existing.rowCount) return { affected: 0, nextDueAt: period.next_due_at };
+    await recordPeriodicOpsCheck(db, null, cadence, period.period_start);
+    return { affected: 1, nextDueAt: period.next_due_at };
+  });
+}
+
+async function recordPeriodicOpsCheck(db: DB, actor: Actor | null, cadence: InspectionCadence, periodStart?: string) {
   const startedAt = new Date().toISOString();
 
-  await runMonitoringProbeSweep(db, actor, {}, sessionHash);
-  const ov = await getMonitoringOverview(db, actor);
+  await probeMonitoringDomains(db, actor, probeSweepSchema.parse({}));
+  const ov = await readMonitoringOverview(db);
 
   const extraRow = await one<{
     open_recon_discrepancies: number;
@@ -1321,8 +1355,9 @@ export async function runPeriodicOpsCheck(db: DB, actor: Actor, rawInput: unknow
   const runRow = await one(
     db,
     `INSERT INTO ops_periodic_check_runs (
-       id, run_code, cadence, status, open_critical_alerts, stale_domains_count, checks_json, executed_by, started_at, finished_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, now())
+       id, run_code, cadence, status, open_critical_alerts, stale_domains_count, checks_json, executed_by, started_at, finished_at,
+       scheduled_period_start
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, now(), $10)
      RETURNING *`,
     [
       runId,
@@ -1339,8 +1374,9 @@ export async function runPeriodicOpsCheck(db: DB, actor: Actor, rawInput: unknow
         is_demo: isDemo(),
         reconciliation_and_governance: extraRow,
       }),
-      actor.id,
+      actor?.id ?? null,
       startedAt,
+      periodStart ?? null,
     ],
   );
   await audit(db, actor, "run_periodic_ops_check", "ops_periodic_check_runs", runId, {

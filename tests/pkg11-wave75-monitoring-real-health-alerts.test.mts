@@ -21,7 +21,7 @@ process.env.DATABASE_URL = target;
 process.env.QCW_DEMO = "1";
 process.env.NODE_ENV = "test";
 
-const { pool, transaction } = await import("../packages/db");
+const { pool } = await import("../packages/db");
 const { appOrigin } = await import("../packages/core/auth");
 const { handle } = await import("../packages/core/http");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
@@ -29,6 +29,8 @@ const { resolvePortalRoute, staffTabs } = await import("../packages/core/portal-
 const { ADMIN_DIRECT_ROUTE_ROLES } = await import("../packages/core/authz-contract");
 const { GET: nextHealthRoute } = await import("../app/api/health/[probe]/route");
 const { dispatchQueuedMonitoringAlerts, getPublicReadiness } = await import("../packages/core/monitoring-center");
+const { buildScheduledHandlers } = await import("../packages/core/worker");
+const { runScheduledJobCheckpoints } = await import("../packages/core/worker-runtime");
 
 function sha256(v: string) {
   return createHash("sha256").update(v).digest("hex");
@@ -404,35 +406,33 @@ test("T75-4 (§69.2 / §70): External alert channel SSRF guard, Daily/Weekly/Mon
   assert.equal(critAlert?.external_channel_status, "queued", "Must stay 'queued' until real HTTP delivery completes");
 
   const sessionToken = superAdmin.client.jar.get("session")!;
-  const actorObj = { id: superAdmin.userId, roles: ["super_admin"], email: superAdmin.email, kind: "staff" as const, locale: "zh-CN" as const };
-  // Dispatch failure (HTTP 502) -> marks both alert and channel 'failed'
-  const failDisp = await transaction((db) =>
-    dispatchQueuedMonitoringAlerts(db, actorObj, sha256(sessionToken), {
-      skipDnsForTest: true,
-      fetchImpl: async () => new Response("Bad Gateway", { status: 502 }),
-    }),
-  );
+  const actorObj = { id: superAdmin.userId, roles: ["super_admin"], org: null, kind: "staff" as const };
+  // An explicit refusal can be retried on a later probe, subject to the attempt limit.
+  const failDisp = await dispatchQueuedMonitoringAlerts(actorObj, sha256(sessionToken), {
+    skipDnsForTest: true,
+    fetchImpl: async () => new Response("Too Many Requests", { status: 429 }),
+  });
   assert.equal(failDisp.failed_count, 1);
   const ovFailDisp = await superAdmin.client.fetch("/staff/admin/monitoring/overview");
   assert.equal(ovFailDisp.body.channels[0].last_delivery_status, "failed");
-  assert.equal(ovFailDisp.body.channels[0].last_error_code, "HTTP_502");
+  assert.equal(ovFailDisp.body.channels[0].last_error_code, "HTTP_429");
 
   // Re-probe to queue again & dispatch HTTP 200 -> verifies full sealed URL (with ?token=supersecret123) and marks 'delivered'
   await superAdmin.client.fetch("/staff/admin/monitoring/probe", { domains: ["worker_pools"] }, "POST", 201);
   let calledUrl = "";
-  const okDisp = await transaction((db) =>
-    dispatchQueuedMonitoringAlerts(db, actorObj, sha256(sessionToken), {
-      skipDnsForTest: true,
-      fetchImpl: async (url) => {
-        calledUrl = String(url);
-        return new Response("ok", { status: 200 });
-      },
-    }),
-  );
+  const okDisp = await dispatchQueuedMonitoringAlerts(actorObj, sha256(sessionToken), {
+    skipDnsForTest: true,
+    fetchImpl: async (url) => {
+      calledUrl = String(url);
+      return new Response("ok", { status: 200 });
+    },
+  });
   assert.equal(okDisp.delivered_count, 1);
   assert.equal(calledUrl, "https://alerts.qcw-ops.example.com/webhooks/ops?token=supersecret123");
   const ovOkDisp = await superAdmin.client.fetch("/staff/admin/monitoring/overview");
   assert.equal(ovOkDisp.body.channels[0].last_delivery_status, "delivered");
+  await superAdmin.client.fetch("/staff/admin/monitoring/probe", { domains: ["worker_pools"] }, "POST", 201);
+  assert.equal((await pool.query(`SELECT external_channel_status FROM monitoring_alerts WHERE id = $1`, [critAlert.id])).rows[0].external_channel_status, "delivered");
 
   // Disable webhook channel again & restore healthy worker heartbeat before periodic checks test
   await superAdmin.client.fetch(
@@ -502,6 +502,8 @@ test("T75-5 (PAGE-M29 / RBAC / Wave 73 parity / Bilingual errors): Strict RBAC, 
   await whAdmin.client.fetch("/staff/admin/monitoring/overview", undefined, "GET", 403);
   const noMfa = await noMfaSuperAdmin.client.fetch("/staff/admin/monitoring/probe", {}, "POST", 403);
   assert.equal(noMfa.body.error.code, "STAFF_REAUTH_REQUIRED");
+  const dispatchNoMfa = await noMfaSuperAdmin.client.fetch("/staff/admin/monitoring/alerts/dispatch", {}, "POST", 403);
+  assert.equal(dispatchNoMfa.body.error.code, "STAFF_REAUTH_REQUIRED");
 
   // PAGE-M29 route parity & preserved staffTabs
   const r = resolvePortalRoute("/admin/monitoring");
@@ -512,9 +514,11 @@ test("T75-5 (PAGE-M29 / RBAC / Wave 73 parity / Bilingual errors): Strict RBAC, 
   assert.deepEqual(staffTabs("admin", ["support"]).map(([p]) => p), ["/admin", "/admin/orders", "/admin/tickets", "/admin/logistics"]);
   assert.deepEqual(staffTabs("admin", ["template_admin"]).map(([p]) => p), ["/admin", "/admin/settings", "/admin/translations"]);
 
-  // Preserve Wave 73 T73-5 invariant: scheduled_job_checkpoints stays 10 rows
-  const sj = await pool.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM scheduled_job_checkpoints`);
-  assert.equal(sj.rows[0].cnt, 10);
+  const scheduledJobs = await pool.query<{ job_key: string; timezone: string }>(
+    `SELECT job_key, timezone FROM scheduled_job_checkpoints WHERE job_key LIKE 'monitoring_%' ORDER BY job_key`,
+  );
+  assert.deepEqual(scheduledJobs.rows, ["alert_dispatch", "daily_check", "monthly_check", "probe_sweep", "weekly_check"]
+    .map((key) => ({ job_key: `monitoring_${key}`, timezone: "Asia/Shanghai" })));
 
   // 5 new bilingual error codes complete
   for (const errCode of [
@@ -530,4 +534,90 @@ test("T75-5 (PAGE-M29 / RBAC / Wave 73 parity / Bilingual errors): Strict RBAC, 
     assert(zh && zh !== errCode && zh !== localizeErrorCode("SERVER_ERROR", "zh-CN"), `Missing zh-CN for ${errCode}`);
     assert.notEqual(en, zh);
   }
+});
+
+test("OPS-03: registered scheduler runs probes and records one system inspection per warehouse calendar period", async () => {
+  const handlers = buildScheduledHandlers();
+  const invoke = (onlyJobKey: string) => runScheduledJobCheckpoints("monitoring-scheduler", handlers, { onlyJobKey, forceDue: true });
+  const sweepKey = "monitoring_probe_sweep";
+  assert.deepEqual((await invoke(sweepKey)).executed, [sweepKey]);
+  const scheduledProbeCount = (await pool.query<{ count: number }>(
+    `SELECT COUNT(DISTINCT domain_key)::int AS count FROM monitoring_probe_snapshots WHERE triggered_by IS NULL`,
+  )).rows[0].count;
+  assert.equal(scheduledProbeCount, 13);
+
+  for (const [cadence, period] of Object.entries({ daily: "day", weekly: "week", monthly: "month" })) {
+    const jobKey = `monitoring_${cadence}_check`;
+    assert.deepEqual((await invoke(jobKey)).executed, [jobKey]);
+    assert.deepEqual((await invoke(jobKey)).executed, [jobKey]);
+    const result = (await pool.query(
+      `WITH boundary AS (SELECT date_trunc($2, now() AT TIME ZONE 'Asia/Shanghai') AS local_start)
+       SELECT (SELECT COUNT(*)::int FROM ops_periodic_check_runs
+               WHERE cadence = $1 AND scheduled_period_start = local_start::date AND executed_by IS NULL) AS system_runs,
+              (SELECT next_due_at = ((local_start + ('1 ' || $2)::interval) AT TIME ZONE 'Asia/Shanghai')
+               FROM scheduled_job_checkpoints WHERE job_key = $3) AS next_due_matches,
+              (SELECT last_affected_count FROM scheduled_job_checkpoints WHERE job_key = $3) AS replay_affected
+       FROM boundary`, [cadence, period, jobKey],
+    )).rows[0];
+    assert.deepEqual(result, { system_runs: 1, next_due_matches: true, replay_affected: 0 });
+  }
+});
+
+test("OPS-03: manual dispatch and Worker share claims, and ambiguous external outcomes are never auto-replayed", async (t) => {
+  await superAdmin.client.fetch("/staff/admin/monitoring/channels/primary_ops_webhook", {
+    enabled: true, endpoint_url: "https://203.0.113.9/ops", min_severity: "critical",
+  }, "PUT", 200);
+  const ambiguousId = randomUUID();
+  const deliveredId = randomUUID();
+  const abandonedId = randomUUID();
+  for (const [id, status, age, attempts] of [
+    [ambiguousId, "queued", 30, 0], [deliveredId, "queued", 20, 0], [abandonedId, "dispatching", 600, 1],
+  ]) {
+    await pool.query(
+      `INSERT INTO monitoring_alerts (id, dedup_key, domain_key, severity, status, alert_code, title_en, title_zh,
+         summary, runbook_hint, external_channel_status, last_seen_at, external_dispatch_started_at, external_dispatch_attempts)
+       VALUES ($1, $1::uuid::text, 'worker_pools', 'critical', 'open', 'OPS-TEST', 'Ops test', '巡检测试', 'Fixture fault', 'Test runbook',
+               $2, now() - make_interval(secs => $3), now() - make_interval(secs => $3), $4)`,
+      [id, status, age, attempts],
+    );
+  }
+
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url, opts) => {
+    const body = JSON.parse(String(opts?.body));
+    requests.push(body.alert_id);
+    assert.equal(opts.redirect, "manual");
+    if (body.alert_id === ambiguousId) {
+      entered.resolve();
+      await resume.promise;
+      return new Response(null, { status: 502 });
+    }
+    assert.equal(body.alert_id, deliveredId);
+    return new Response(null, { status: 200 });
+  });
+
+  const registry = buildScheduledHandlers();
+  const jobKey = "monitoring_alert_dispatch";
+  const invoke = () => runScheduledJobCheckpoints("monitoring-scheduler", registry, { onlyJobKey: jobKey, forceDue: true });
+  const dispatch = invoke();
+  try {
+    await Promise.race([entered.promise, dispatch.then(() => assert.fail("Scheduled dispatcher ended before the webhook"))]);
+    const manual = await superAdmin.client.fetch("/staff/admin/monitoring/alerts/dispatch", {}, "POST", 200);
+    assert.equal(manual.body.delivered_count, 1);
+  } finally {
+    resume.resolve();
+    await dispatch;
+  }
+  assert.deepEqual((await dispatch).executed, [jobKey]);
+  assert.deepEqual((await invoke()).executed, [jobKey]);
+  assert.deepEqual(requests, [ambiguousId, deliveredId]);
+  const states = (await pool.query(
+    `SELECT id, external_channel_status, external_dispatch_attempts FROM monitoring_alerts WHERE id = ANY($1)`,
+    [[ambiguousId, deliveredId, abandonedId]],
+  )).rows;
+  assert.deepEqual(Object.fromEntries(states.map((row) => [row.id, [row.external_channel_status, row.external_dispatch_attempts]])), {
+    [ambiguousId]: ["unknown", 1], [deliveredId]: ["delivered", 1], [abandonedId]: ["unknown", 1],
+  });
 });

@@ -5952,8 +5952,9 @@ async function handleWave75MonitoringRoutes(req:Request,path:string,_url:URL,act
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>runPeriodicOpsCheck(db,a,b,hash(getCookie(req,"session"))),201);
   }
   if(method==="POST" && path==="/staff/admin/monitoring/alerts/dispatch") {
-    return extraWrite(req,path,actor,z.object({}).optional(),
-      (db,a)=>dispatchQueuedMonitoringAlerts(db,a,hash(getCookie(req,"session"))));
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=z.object({}).optional().parse(await input(req));
+    return json(await runIdempotentExternal(a.id+":"+path,key,data,()=>dispatchQueuedMonitoringAlerts(a,hash(getCookie(req,"session")))));
   }
   const ackRoute=path.match(/^\/staff\/admin\/monitoring\/alerts\/([a-f0-9-]{36})\/ack$/i);
   if(ackRoute && method==="POST") {

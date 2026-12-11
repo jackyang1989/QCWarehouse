@@ -22,6 +22,7 @@ import { executeBillingPaymentReminderOutbox } from "./payment-links";
 import { processDueScheduledCampaigns } from "./notifications-center";
 import { dispatchNextQueuedWhatsAppForWorker } from "./whatsapp-cloud";
 import { workNextPrivacyExportFromPool } from "./privacy-closure";
+import { runScheduledMonitoringDispatch, runScheduledMonitoringSweep, runScheduledPeriodicOpsCheck } from "./monitoring-center";
 import {
   ALL_MANAGED_OUTBOX_EVENTS,
   claimNextOutboxJobForPool,
@@ -582,6 +583,11 @@ export function buildScheduledHandlers(onWork?: () => void): Record<string, Sche
     if (worked) onWork?.();
     return { affected: worked ? 1 : 0 };
   };
+  const inspect = async (cadence: Parameters<typeof runScheduledPeriodicOpsCheck>[0]) => {
+    const result = await runScheduledPeriodicOpsCheck(cadence);
+    if (result.affected) onWork?.();
+    return result;
+  };
   return {
     checkout_expiration: async () => mark(await scheduleCheckoutExpirations()),
     stripe_settlement: async () => mark(await scheduleStripeSettlements()),
@@ -618,6 +624,20 @@ export function buildScheduledHandlers(onWork?: () => void): Record<string, Sche
       const count = await transaction(processDueScheduledCampaigns);
       if (count > 0) onWork?.();
       return { affected: count };
+    },
+    monitoring_probe_sweep: async () => {
+      const { probed_count } = await runScheduledMonitoringSweep();
+      if (probed_count > 0) onWork?.();
+      return { affected: probed_count };
+    },
+    monitoring_daily_check: () => inspect("daily"),
+    monitoring_weekly_check: () => inspect("weekly"),
+    monitoring_monthly_check: () => inspect("monthly"),
+    monitoring_alert_dispatch: async () => {
+      const { queued_count, abandoned_count } = await runScheduledMonitoringDispatch();
+      const affected = queued_count + abandoned_count;
+      if (affected > 0) onWork?.();
+      return { affected };
     },
   };
 }

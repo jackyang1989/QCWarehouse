@@ -538,7 +538,7 @@ export async function recordWorkerHeartbeat(
   );
 }
 
-export type ScheduledJobHandler = () => Promise<{ affected: number }>;
+export type ScheduledJobHandler = () => Promise<{ affected: number; nextDueAt?: Date }>;
 
 const scheduledLeaseSeconds = 120;
 
@@ -657,11 +657,11 @@ export async function runScheduledJobCheckpoints(
                last_affected_count = $4,
                missed_runs_detected = missed_runs_detected + $5,
                consecutive_failures = 0,
-               next_due_at = now() + make_interval(secs => $6),
+               next_due_at = coalesce($7::timestamptz, now() + make_interval(secs => $6)),
                updated_at = now()
            WHERE job_key = $1 AND lease_token = $2 AND lease_expires_at > clock_timestamp()
            RETURNING job_key`,
-          [jobKey, claimToken, durationMs, Math.max(0, result.affected ?? 0), claim.missedRuns, claim.intervalSeconds],
+          [jobKey, claimToken, durationMs, Math.max(0, result.affected ?? 0), claim.missedRuns, claim.intervalSeconds, result.nextDueAt ?? null],
         );
         if (res.rowCount) {
           await db.query(
