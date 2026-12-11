@@ -578,6 +578,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.SCHEDULE_JOB_PAUSED", "This scheduled job is currently paused; resume it before manual execution.", "当前定时任务处于暂停状态，请先恢复调度后再手动触发。"),
   entry("error.SCHEDULE_JOB_NOT_FOUND", "The requested scheduled job key does not exist.", "未找到指定的定时调度任务标识。"),
   entry("error.STALE_QUEUE_LEASE", "Worker lease expired or was reclaimed before completion commit.", "Worker 执行租约已过期或已被其他健康节点接管，本次陈旧提交已安全回滚。"),
+  entry("error.WORKER_MAINTENANCE_PAUSED", "New worker tasks are paused during maintenance.", "维护期间暂停领取新的后台任务。"),
   entry("error.RECOVERY_OUTBOUND_SIDE_EFFECTS_FORBIDDEN", "Isolated restore verification requires outbound payment, email, SMS, and webhook side effects to be disabled.", "隔离恢复核验必须在禁用真实支付、邮件、短信及 Webhook 外发副作用的前提下执行。"),
   entry("error.BACKUP_INTEGRITY_MISMATCH", "Backup dump or manifest SHA-256 checksum failed integrity verification.", "备份转储包或清单元数据 SHA-256 校验失败，已拒绝损坏或被篡改的备份。"),
   entry("error.BACKUP_NOT_RESTORE_VERIFIED", "Only backup runs that passed isolated restore verification can be submitted for production restore approval.", "仅已完成干净隔离恢复验证并实测通过的备份批次，方能申请正式恢复审批。"),

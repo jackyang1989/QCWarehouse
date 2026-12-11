@@ -792,12 +792,12 @@ export const GOVERNED_APP_CONFIG_DEFS: Record<string, GovernedConfigDef> = {
   "site.maintenance_mode": {
     key: "site.maintenance_mode",
     domain_id: "entity_brand",
-    name_zh: "全站定时任务维护暂停总闸（需双人复核）",
-    name_en: "Site Scheduled Worker Maintenance Pause Switch (SoD)",
+    name_zh: "全站后台任务维护暂停总闸（需双人复核）",
+    name_en: "Site Worker Maintenance Pause Switch (SoD)",
     requires_sod: true,
     default_value: false,
     schema: z.boolean(),
-    real_consumers: ["workerRuntime.runScheduledJobCheckpoints", "operationsDesk"],
+    real_consumers: ["worker.workPoolOnce", "workerRuntime.runScheduledJobCheckpoints", "reportRenderer", "operationsDesk"],
   },
   "storage.free_days": {
     key: "storage.free_days",

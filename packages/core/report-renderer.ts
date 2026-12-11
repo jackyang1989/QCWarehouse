@@ -6,7 +6,11 @@ import fontkit from "@pdf-lib/fontkit";
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
 import { z } from "zod";
 import { pool, transaction, type DB } from "../db";
-import { audit, guard, one, uuid, type Actor } from "./common";
+import { audit, guard, lock, one, uuid, type Actor } from "./common";
+import { QUEUE_EXECUTION_POOLS } from "./queue-contract";
+import { claimReportRenderLease, hasCurrentReportRenderLease, renewReportRenderLease } from "./report-render-leases";
+import { startWorkerLeaseHeartbeat } from "./worker-lease";
+import { isGlobalMaintenancePaused } from "./worker-runtime";
 import { appOrigin } from "./auth";
 import { encodeQrMatrix, renderQrSvg } from "./qr-code";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
@@ -1876,26 +1880,40 @@ function variantKindForArtifact(artifactKind: ReportArtifactKind): "report_pdf" 
 }
 
 export async function executeReportRenderJobIsolated(
-  jobId: string,
+  jobId: string | null,
   opts?: { workerId?: string; actor?: Actor; simulateFailureStage?: "build_document" | "render" | "upload" | "verify" },
 ) {
   const workerId = opts?.workerId ?? "worker:report-render-pool";
+  const { defaultLeaseSeconds, maxConcurrency, maxAttempts } = QUEUE_EXECUTION_POOLS.report_render;
 
   // Phase 1 (short TX): validate RBAC/warehouse scope, lock & claim job, load immutable inputs, release locks immediately.
   const prep = await transaction(async (db) => {
-    const job = await one<{
+    type RenderJob = {
       id: string;
       variant_id: string;
-      org_id: string;
       input_template_version: string;
       status: string;
-      worker_id: string | null;
-    }>(
-      db,
-      `select id, variant_id, org_id, input_template_version, status, worker_id
-       from report_render_jobs where id = $1 for update`,
-      [jobId],
-    );
+    };
+    if (jobId === null) {
+      await lock(db, "pool-claim:report_render");
+      if (await isGlobalMaintenancePaused(db)) return null;
+      const active = await one<{ count: number }>(db,
+        `select count(*)::int as count from report_render_jobs
+         where status = 'claimed' and lease_expires_at > clock_timestamp()`,
+      );
+      if (active.count >= maxConcurrency) return null;
+    }
+    const job = jobId === null
+      ? (await db.query<RenderJob>(
+        `select id, variant_id, input_template_version, status from report_render_jobs
+         where (status = 'queued' or (status = 'claimed' and lease_expires_at <= clock_timestamp()))
+           and attempt_no <= $1
+         order by created_at, id limit 1 for update skip locked`, [maxAttempts],
+      )).rows[0]
+      : await one<RenderJob>(db,
+        `select id, variant_id, input_template_version, status from report_render_jobs where id = $1 for update`, [jobId],
+      );
+    if (!job) return null;
 
     guard(
       job.status !== "failed",
@@ -1932,6 +1950,8 @@ export async function executeReportRenderJobIsolated(
       return { action: "skip" as const, status: job.status, job, variant };
     }
 
+    guard(!await isGlobalMaintenancePaused(db), "WORKER_MAINTENANCE_PAUSED", "Report rendering is paused during maintenance.", 409);
+    const { token } = await claimReportRenderLease(db, job.id, workerId, defaultLeaseSeconds);
     if (variant.render_status === "superseded" || Boolean(variant.published_at)) {
       const cancelled = await one<Record<string, unknown>>(
         db,
@@ -1943,20 +1963,11 @@ export async function executeReportRenderJobIsolated(
       return { action: "skip" as const, status: "cancelled", job: cancelled, variant };
     }
 
-    if (job.status === "queued" || job.status === "claimed") {
-      await db.query(
-        `update report_render_jobs
-         set status = 'claimed', worker_id = $2, claimed_at = coalesce(claimed_at, now()),
-             lease_expires_at = now() + interval '120 seconds', updated_at = now()
-         where id = $1`,
-        [job.id, workerId],
-      );
-      await db.query(
-        `update report_language_variants set render_status = 'rendering', updated_at = now()
-         where id = $1 and render_status <> 'rendering'`,
-        [variant.id],
-      );
-    }
+    await db.query(
+      `update report_language_variants set render_status = 'rendering', updated_at = now()
+       where id = $1 and render_status <> 'rendering'`,
+      [variant.id],
+    );
 
     const factRow = await one<{
       id: string;
@@ -1983,6 +1994,7 @@ export async function executeReportRenderJobIsolated(
 
     return {
       action: "execute" as const,
+      token,
       job,
       variant,
       factRow,
@@ -1991,6 +2003,7 @@ export async function executeReportRenderJobIsolated(
     };
   });
 
+  if (!prep) return null;
   if (prep.action === "skip") {
     return { skipped: true, status: prep.status, job: prep.job };
   }
@@ -2003,6 +2016,8 @@ export async function executeReportRenderJobIsolated(
   const objectKey = `reports/${prep.variant.org_id}/${prep.variant.id}/${prep.variant.artifact_kind}/${storageObjectId}.${ext}`;
   let uploadedExternalKey: string | null = null;
   const externalProvider = prep.writeStorage.provider;
+  const stopHeartbeat = startWorkerLeaseHeartbeat(defaultLeaseSeconds,
+    () => renewReportRenderLease(prep.job.id, prep.token, defaultLeaseSeconds));
 
   try {
     if (opts?.simulateFailureStage === "build_document") {
@@ -2058,6 +2073,7 @@ export async function executeReportRenderJobIsolated(
 
     let objectVersionId: string | null = null;
     if (externalProvider) {
+      guard(await hasCurrentReportRenderLease(prep.job.id, prep.token), "STALE_QUEUE_LEASE", "The render lease expired before upload.", 409);
       const putRes = await externalProvider.putObject(objectKey, new Uint8Array(bytes), mime);
       uploadedExternalKey = objectKey;
       objectVersionId = putRes.versionId;
@@ -2072,6 +2088,7 @@ export async function executeReportRenderJobIsolated(
 
     // Phase 3 (short TX): record storage_objects (+ local_private fallback if unconfigured in test/dev), artifact, job & variant completion.
     const committed = await transaction(async (db) => {
+      guard(await hasCurrentReportRenderLease(prep.job.id, prep.token, db), "STALE_QUEUE_LEASE", "The render lease expired before completion.", 409);
       const lockedVar = await one<{ id: string; render_status: string; published_at: string | null }>(
         db,
         `select id, render_status, published_at from report_language_variants where id = $1 for update`,
@@ -2211,13 +2228,9 @@ export async function executeReportRenderJobIsolated(
     const errMsg = (err instanceof Error ? err.message : "Report render failed").slice(0, 800);
 
     const failedResult = await transaction(async (db) => {
-      const currentJob = await one<{ status: string }>(
-        db,
-        `select status from report_render_jobs where id = $1 for update`,
-        [prep.job.id],
-      );
-      if (["succeeded", "failed", "cancelled"].includes(currentJob.status)) {
-        return { skipped: true as const, status: currentJob.status, job: currentJob, variant: null };
+      if (!await hasCurrentReportRenderLease(prep.job.id, prep.token, db)) {
+        if (opts?.actor) guard(false, "STALE_QUEUE_LEASE", "The render lease expired or was reclaimed.", 409);
+        return { skipped: true as const, status: "lease_lost" as const, job: prep.job, variant: null };
       }
 
       const failedJob = await one<Record<string, unknown>>(
@@ -2257,6 +2270,8 @@ export async function executeReportRenderJobIsolated(
     });
 
     return failedResult;
+  } finally {
+    await stopHeartbeat();
   }
 }
 

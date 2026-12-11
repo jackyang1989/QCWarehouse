@@ -27,6 +27,7 @@ import {
   claimNextOutboxJobForPool,
   deferOutboxJobFenced,
   failOutboxJobFenced,
+  isGlobalMaintenancePaused,
   POOL_PRIORITY_ORDER,
   recordWorkerHeartbeat,
   resolveOutboxPool,
@@ -530,7 +531,9 @@ export async function workPoolOnce(
   opts?: { workerId?: string; leaseSecondsOverride?: number },
 ): Promise<boolean> {
   const workerId = opts?.workerId ?? `worker:${poolName}`;
-  await recordWorkerHeartbeat(poolName, workerId, { status: "running", activeJobs: 0 });
+  const paused = await isGlobalMaintenancePaused(pool);
+  await recordWorkerHeartbeat(poolName, workerId, { status: paused ? "draining" : "running", activeJobs: 0 });
+  if (paused) return false;
 
   const claimed = await claimNextOutboxJobForPool(poolName, workerId, {
     isDemoMode: isDemo(),
@@ -542,13 +545,20 @@ export async function workPoolOnce(
 
   // Secondary pool-scoped queues (non-outbox or pool-isolated async sweeps)
   if (poolName === "delivery_notification") {
-    if (await transaction(consumeEmailWebhook)) return true;
-    if (await deliverEmailOnce()) return true;
-    if (await transaction(processDueScheduledCampaigns)) return true;
-    if (await workOneQueuedWhatsApp()) return true;
-    if (await transaction(consumeTrackingCallback)) return true;
+    const consumers = [
+      () => transaction(consumeEmailWebhook),
+      deliverEmailOnce,
+      () => transaction(processDueScheduledCampaigns),
+      workOneQueuedWhatsApp,
+      () => transaction(consumeTrackingCallback),
+    ];
+    for (const consume of consumers) {
+      if (await isGlobalMaintenancePaused(pool)) return false;
+      if (await consume()) return true;
+    }
   } else if (poolName === "report_render") {
-    if (await workOneReportVariantRender()) return true;
+    if (await executeReportRenderJobIsolated(null, { workerId })) return true;
+    if (await isGlobalMaintenancePaused(pool)) return false;
     if (await workNextPrivacyExportFromPool()) return true;
   }
   return false;
@@ -565,48 +575,6 @@ export async function workOnce(): Promise<boolean> {
 
 async function workOneQueuedWhatsApp(): Promise<boolean> {
   return dispatchNextQueuedWhatsAppForWorker(QUEUE_EXECUTION_POOLS.delivery_notification.maxAttempts);
-}
-
-async function workOneReportVariantRender(): Promise<boolean> {
-  const poolCfg = QUEUE_EXECUTION_POOLS.report_render;
-  const claimedId = await transaction(async (db) => {
-    await lock(db, "pool-claim:report_render");
-    const active =
-      (
-        await db.query<{ count: number }>(
-          `select count(*)::int as count from report_render_jobs
-           where status = 'claimed' and (lease_expires_at is null or lease_expires_at > now())`,
-        )
-      ).rows[0]?.count ?? 0;
-    if (active >= poolCfg.maxConcurrency) return null;
-
-    const job = (
-      await db.query<{ id: string }>(
-        `select id from report_render_jobs
-         where (status = 'queued' or (status = 'claimed' and lease_expires_at is not null and lease_expires_at <= now()))
-           and attempt_no <= $1
-         order by created_at asc, id asc
-         limit 1 for update skip locked`,
-        [poolCfg.maxAttempts],
-      )
-    ).rows[0];
-    if (!job) return null;
-
-    await db.query(
-      `update report_render_jobs
-       set status = 'claimed',
-           worker_id = 'worker:report-render-pool',
-           claimed_at = now(),
-           lease_expires_at = now() + make_interval(secs => $2),
-           updated_at = now()
-       where id = $1`,
-      [job.id, poolCfg.defaultLeaseSeconds],
-    );
-    return job.id;
-  });
-  if (!claimedId) return false;
-  await executeReportRenderJobIsolated(claimedId, { workerId: "worker:report-render-pool" });
-  return true;
 }
 
 export function buildScheduledHandlers(onWork?: () => void): Record<string, ScheduledJobHandler> {
@@ -683,7 +651,6 @@ export async function triggerScheduledJobNow(
   const res = await runScheduledJobCheckpoints(`manual:${actor.id.slice(0, 8)}`, handlers, {
     onlyJobKey: jobKey,
     forceDue: true,
-    bypassMaintenance: false,
   });
   await transaction((db) =>
     audit(db, actor, "run_scheduled_job_now", "scheduled_job_checkpoints", null, {

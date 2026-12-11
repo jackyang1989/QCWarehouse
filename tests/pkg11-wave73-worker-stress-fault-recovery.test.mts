@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
 const target = process.env.TEST_DATABASE_URL;
@@ -442,6 +443,15 @@ test("T73-4 (§70): Scheduled job single-instance lease, missed-run catchup, pau
   );
   const pausedTick = await trackingTick();
   assert.equal(pausedTick, false, "Maintenance mode must skip scheduled side effects without executing jobs");
+  const heldJob = (await pool.query<{ id: string }>(
+    `INSERT INTO outbox_events (type, payload, next_attempt_at) VALUES ('order.held', '{}'::jsonb, now() - interval '1 day') RETURNING id`,
+  )).rows[0];
+  assert.equal(await workPoolOnce("delivery_notification", { workerId: "maintenance-delivery" }), false);
+  assert.equal(await claimNextOutboxJobForPool("delivery_notification", "maintenance-claim"), null);
+  const held = (await pool.query(
+    `SELECT processed_at, lease_token, attempts FROM outbox_events WHERE id = $1`, [heldJob.id],
+  )).rows[0];
+  assert.deepEqual(held, { processed_at: null, lease_token: null, attempts: 0 });
 
   const maintOff = await superAdmin.client.fetch(
     "/staff/admin/config/site.maintenance_mode",
@@ -458,6 +468,44 @@ test("T73-4 (§70): Scheduled job single-instance lease, missed-run catchup, pau
 
   const liveTick = await trackingTick();
   assert.equal(typeof liveTick, "boolean");
+  const resumed = await claimNextOutboxJobForPool("delivery_notification", "maintenance-claim");
+  assert.equal(resumed?.id, String(heldJob.id));
+  assert.deepEqual(await completeOutboxJobFenced(heldJob.id, resumed!.lease_token, "delivery_notification", "maintenance-claim", 0), { committed: true });
+});
+
+test("JOB-02: a running scheduled job renews its lease and a stale result cannot move its checkpoint", async () => {
+  const onlyJobKey = "checkout_expiration";
+  const options = { onlyJobKey, forceDue: true, leaseSecondsOverride: 2 };
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const handlers = { checkout_expiration: async () => {
+    entered.resolve();
+    await finish.promise;
+    return { affected: 10 };
+  } };
+  const run = runScheduledJobCheckpoints("renewing-scheduler", handlers, options);
+  try {
+    await Promise.race([entered.promise, run.then(() => assert.fail("First scheduler did not claim"))]);
+    await sleep(2200);
+    const duplicate = await runScheduledJobCheckpoints("competing-scheduler", {
+      checkout_expiration: async () => assert.fail("Second scheduler ran despite a renewed lease"),
+    }, options);
+    assert.deepEqual(duplicate.executed, []);
+    assert.deepEqual(duplicate.failed, []);
+
+    await pool.query(`UPDATE scheduled_job_checkpoints SET lease_expires_at = now() - interval '1 second' WHERE job_key = $1`, [onlyJobKey]);
+    const replacement = await runScheduledJobCheckpoints("replacement-scheduler", {
+      checkout_expiration: async () => ({ affected: 3 }),
+    }, options);
+    assert.deepEqual(replacement.executed, [onlyJobKey]);
+  } finally {
+    finish.resolve();
+  }
+  const stale = await run;
+  assert.deepEqual(stale.executed, []);
+  assert.deepEqual(stale.failed, [{ job_key: onlyJobKey, error: "STALE_QUEUE_LEASE" }]);
+  const checkpoint = (await pool.query(`SELECT last_status, last_affected_count FROM scheduled_job_checkpoints WHERE job_key = $1`, [onlyJobKey])).rows[0];
+  assert.deepEqual(checkpoint, { last_status: "ok", last_affected_count: 3 });
 });
 
 test("T73-5 (AI17 / PAGE-M15): AI translation fault isolation, secret/PII redaction, RBAC/MFA & bilingual errors", async () => {

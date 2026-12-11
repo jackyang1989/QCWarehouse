@@ -7,6 +7,8 @@ import { getStudioLightDescription } from "./global-config-inventory";
 import { resolveTaskWarehouseId } from "./inspection-workbench";
 import { assertWarehouseAccess } from "./label-templates";
 import { requireStaffPermission } from "./rbac-admin";
+import { claimReportRenderLease, hasCurrentReportRenderLease } from "./report-render-leases";
+import { isGlobalMaintenancePaused } from "./worker-runtime";
 
 export const REPORT_KINDS = [
   "product_inspection",
@@ -87,6 +89,7 @@ export const claimRenderJobSchema = z.object({
 
 export const completeRenderJobSchema = z.object({
   worker_id: z.string().trim().min(2).max(120),
+  lease_token: z.string().uuid(),
   storage_object_id: z.string().uuid(),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
   page_count: z.number().int().min(1).max(5000).nullable().optional(),
@@ -94,6 +97,7 @@ export const completeRenderJobSchema = z.object({
 
 export const failRenderJobSchema = z.object({
   worker_id: z.string().trim().min(2).max(120),
+  lease_token: z.string().uuid(),
   failure_stage: z.enum(RENDER_FAILURE_STAGES),
   error_code: z.string().trim().min(2).max(80),
   error_message: z.string().trim().min(1).max(1000),
@@ -2555,9 +2559,7 @@ export async function claimReportRenderJob(
       id: string;
       variant_id: string;
       status: string;
-      worker_id: string | null;
-      lease_expires_at: string | null;
-    }>(`SELECT * FROM report_render_jobs WHERE id = $1 FOR UPDATE`, [jobId])
+    }>(`SELECT id, variant_id, status FROM report_render_jobs WHERE id = $1 FOR UPDATE`, [jobId])
   ).rows[0];
   guard(job, "NOT_FOUND", `Render job '${jobId}' not found.`, 404);
 
@@ -2570,30 +2572,9 @@ export async function claimReportRenderJob(
     `Render job in terminal status '${job.status}' cannot be claimed.`,
     409,
   );
-  if (job.status === "claimed" && job.worker_id !== input.worker_id) {
-    const stillValid = job.lease_expires_at && new Date(job.lease_expires_at).getTime() > Date.now();
-    guard(
-      !stillValid,
-      "REPORT_RENDER_JOB_ACTIVE",
-      `Render job is currently leased by worker '${job.worker_id}'.`,
-      409,
-    );
-  }
-
-  const updated = await one(
-    db,
-    `UPDATE report_render_jobs
-     SET status = 'claimed',
-         worker_id = $2,
-         claimed_at = now(),
-         lease_expires_at = now() + ($3 || ' seconds')::interval,
-         updated_at = now()
-     WHERE id = $1
-     RETURNING *`,
-    [job.id, input.worker_id, String(input.lease_seconds)],
-  );
-
-  return updated;
+  guard(!await isGlobalMaintenancePaused(db), "WORKER_MAINTENANCE_PAUSED", "Report rendering is paused during maintenance.", 409);
+  const lease = await claimReportRenderLease(db, job.id, input.worker_id, input.lease_seconds);
+  return { ...lease.job, lease_token: lease.token };
 }
 
 export async function completeReportRenderJob(
@@ -2626,9 +2607,9 @@ export async function completeReportRenderJob(
     409,
   );
   guard(
-    job.status === "claimed" && job.worker_id === input.worker_id,
-    "REPORT_RENDER_JOB_ACTIVE",
-    "Render job must be claimed by the completing worker before completion.",
+    job.worker_id === input.worker_id && await hasCurrentReportRenderLease(job.id, input.lease_token, db),
+    "STALE_QUEUE_LEASE",
+    "Render completion requires the current, unexpired lease.",
     409,
   );
   if (variant.artifact_kind === "pdf") {
@@ -2720,9 +2701,9 @@ export async function failReportRenderJob(
     409,
   );
   guard(
-    job.status === "claimed" && job.worker_id === input.worker_id,
-    "REPORT_RENDER_JOB_ACTIVE",
-    "Render job must be claimed by the reporting worker before recording failure.",
+    job.worker_id === input.worker_id && await hasCurrentReportRenderLease(job.id, input.lease_token, db),
+    "STALE_QUEUE_LEASE",
+    "Render failure requires the current, unexpired lease.",
     409,
   );
 

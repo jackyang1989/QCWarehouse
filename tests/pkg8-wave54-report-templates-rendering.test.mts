@@ -53,6 +53,7 @@ const SECRET_KEY = "qcw-w54-report-secret-0123456789abcdef";
 const REGION = "auto";
 const BUCKET = "qcw-w54-reports";
 const s3Store = new Map<string, { body: Buffer; contentType: string; etag: string; versionId: string }>();
+let holdReportHead: { variantId: string; reached: (key: string) => void; release: Promise<void> } | undefined;
 
 function verifySigV4W54(req: IncomingMessage, fullUrl: URL, payload: Buffer): boolean {
   const auth = req.headers.authorization;
@@ -117,6 +118,12 @@ const s3Server = createServer(async (req: IncomingMessage, res: ServerResponse) 
       res.writeHead(404);
       res.end();
       return;
+    }
+    if (holdReportHead && key.includes(`/${holdReportHead.variantId}/`)) {
+      const barrier = holdReportHead;
+      holdReportHead = undefined;
+      barrier.reached(key);
+      await barrier.release;
     }
     res.writeHead(200, {
       "content-length": String(obj.body.length),
@@ -933,12 +940,37 @@ test("T54-5 (Out-of-TX Worker Pool, Unified S3 Object Storage, Terminal Job 409 
 
   const enqZh2 = await inspectorA.client.fetch(`/staff/reports/variants/${zhPdfVar.id}/render-jobs`, {}, "POST", 201);
   assert.equal(enqZh2.body.job.attempt_no, 2);
-  const execZh2 = await reviewerA.client.fetch(`/staff/reports/render-jobs/${enqZh2.body.job.id}/execute`, {}, "POST", 200);
-  assert.equal(execZh2.body.status, "succeeded");
-
+  const jobId = enqZh2.body.job.id;
+  const executePath = `/staff/reports/render-jobs/${jobId}/execute`;
+  const reached = Promise.withResolvers<string>();
+  const release = Promise.withResolvers<void>();
+  holdReportHead = { variantId: zhPdfVar.id, reached: reached.resolve, release: release.promise };
+  const firstRun = reviewerA.client.fetch(executePath, { worker_id: "same-worker-name" }, "POST", 409);
+  let renderedArtifactId: string;
+  try {
+    const staleObjectKey = await Promise.race([
+      reached.promise,
+      firstRun.then(() => assert.fail("First render returned before uploading")),
+    ]);
+    const duplicate = await reviewerA.client.fetch(executePath, { worker_id: "same-worker-name" }, "POST", 409);
+    assert.equal(duplicate.body.error.code, "REPORT_RENDER_JOB_ACTIVE");
+    await pool.query(`UPDATE report_render_jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1`, [jobId]);
+    const execZh2 = await reviewerA.client.fetch(executePath, { worker_id: "same-worker-name" }, "POST", 200);
+    assert.equal(execZh2.body.status, "succeeded");
+    renderedArtifactId = execZh2.body.artifact.id;
+    release.resolve();
+    assert.equal((await firstRun).body.error.code, "STALE_QUEUE_LEASE");
+    const artifacts = await pool.query(`SELECT id FROM report_render_artifacts WHERE render_job_id = $1`, [jobId]);
+    assert.deepEqual(artifacts.rows, [{ id: renderedArtifactId }]);
+    assert.equal(s3Store.has(staleObjectKey), false);
+  } finally {
+    holdReportHead = undefined;
+    release.resolve();
+    await firstRun.catch(() => undefined);
+  }
   // Download generated zh-CN PDF from S3 and verify real CJK text extraction via pypdf
   const dlZhPdf = await reviewerA.client.fetchRaw(
-    `/staff/reports/render-artifacts/${execZh2.body.artifact.id}/download`,
+    `/staff/reports/render-artifacts/${renderedArtifactId}/download`,
     undefined,
     "GET",
     200,

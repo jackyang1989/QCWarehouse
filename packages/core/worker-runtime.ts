@@ -2,6 +2,7 @@ import { pool, transaction, type DB } from "../db";
 import { requireStaffMfa } from "./auth";
 import { audit, guard, lock, one, role, uuid, type Actor } from "./common";
 import { QUEUE_EXECUTION_POOLS, resolveUnknownOutcomeJob, type QueuePoolName, type ReliableQueueJob } from "./queue-contract";
+import { startWorkerLeaseHeartbeat } from "./worker-lease";
 
 export const POOL_PRIORITY_ORDER: readonly QueuePoolName[] = [
   "payment_settlement",
@@ -176,6 +177,7 @@ export async function claimNextOutboxJobForPool(
 
   return transaction(async (db) => {
     await lock(db, `pool-claim:${poolName}`);
+    if (await isGlobalMaintenancePaused(db)) return null;
 
     let activeCount =
       (
@@ -538,7 +540,9 @@ export async function recordWorkerHeartbeat(
 
 export type ScheduledJobHandler = () => Promise<{ affected: number }>;
 
-async function isGlobalMaintenancePaused(db: Pick<DB, "query">): Promise<boolean> {
+const scheduledLeaseSeconds = 120;
+
+export async function isGlobalMaintenancePaused(db: Pick<DB, "query">): Promise<boolean> {
   const row = (await db.query<{ value: unknown }>(`SELECT value FROM app_config WHERE key = 'site.maintenance_mode'`)).rows[0];
   return row?.value === true;
 }
@@ -546,33 +550,21 @@ async function isGlobalMaintenancePaused(db: Pick<DB, "query">): Promise<boolean
 export async function runScheduledJobCheckpoints(
   workerId: string,
   handlers: Record<string, ScheduledJobHandler>,
-  opts?: { onlyJobKey?: string; forceDue?: boolean; bypassMaintenance?: boolean },
+  opts?: { onlyJobKey?: string; forceDue?: boolean; leaseSecondsOverride?: number },
 ): Promise<{ executed: string[]; skipped_paused: string[]; failed: Array<{ job_key: string; error: string }> }> {
   const executed: string[] = [];
   const skippedPaused: string[] = [];
   const failed: Array<{ job_key: string; error: string }> = [];
 
   const keysToCheck = opts?.onlyJobKey ? [opts.onlyJobKey] : Object.keys(handlers);
-  const maintenancePaused = opts?.bypassMaintenance
-    ? false
-    : await transaction((db) => isGlobalMaintenancePaused(db));
+  const leaseSeconds = opts?.leaseSecondsOverride ?? scheduledLeaseSeconds;
+  const maintenancePaused = await isGlobalMaintenancePaused(pool);
 
   await recordWorkerHeartbeat("scheduler", workerId, { status: maintenancePaused ? "draining" : "running", activeJobs: 0 });
 
   for (const jobKey of keysToCheck) {
     const handler = handlers[jobKey];
     if (!handler) continue;
-
-    if (maintenancePaused) {
-      await pool.query(
-        `UPDATE scheduled_job_checkpoints
-         SET last_status = 'skipped_paused', updated_at = now()
-         WHERE job_key = $1`,
-        [jobKey],
-      );
-      skippedPaused.push(jobKey);
-      continue;
-    }
 
     const claimToken = uuid();
     const claim = await transaction(async (db) => {
@@ -582,10 +574,12 @@ export async function runScheduledJobCheckpoints(
           pool: string;
           interval_seconds: number;
           paused: boolean;
+          active_lease: boolean;
           next_due_at: Date;
           consecutive_failures: number;
         }>(
-          `SELECT job_key, pool, interval_seconds, paused, next_due_at, consecutive_failures
+          `SELECT job_key, pool, interval_seconds, paused, next_due_at, consecutive_failures,
+                  coalesce(lease_token IS NOT NULL AND lease_expires_at > clock_timestamp(), false) AS active_lease
            FROM scheduled_job_checkpoints
            WHERE job_key = $1
            FOR UPDATE SKIP LOCKED`,
@@ -593,25 +587,14 @@ export async function runScheduledJobCheckpoints(
         )
       ).rows[0];
       if (!row) return { state: "locked_elsewhere" as const };
-      if (row.paused) {
+      if (row.active_lease) return { state: "locked_elsewhere" as const };
+      if (row.paused || await isGlobalMaintenancePaused(db)) {
         await db.query(
           `UPDATE scheduled_job_checkpoints SET last_status = 'skipped_paused', updated_at = now() WHERE job_key = $1`,
           [jobKey],
         );
         return { state: "paused" as const };
       }
-      // Single-instance active lease guard (even when forceDue is true, two concurrent ticks must NEVER double-run simultaneously!)
-      const activeLease = (
-        await db.query<{ id_check: number }>(
-          `SELECT 1 AS id_check FROM scheduled_job_checkpoints
-           WHERE job_key = $1 AND lease_token IS NOT NULL AND lease_expires_at > now()`,
-          [jobKey],
-        )
-      ).rowCount ?? 0;
-      if (activeLease > 0) {
-        return { state: "locked_elsewhere" as const };
-      }
-
       const nowMs = Date.now();
       const dueMs = row.next_due_at ? new Date(row.next_due_at).getTime() : nowMs;
       if (!opts?.forceDue && dueMs > nowMs) {
@@ -625,12 +608,12 @@ export async function runScheduledJobCheckpoints(
         `UPDATE scheduled_job_checkpoints
          SET lease_owner = $2,
              lease_token = $3,
-             lease_expires_at = now() + interval '120 seconds',
+             lease_expires_at = clock_timestamp() + make_interval(secs => $4),
              last_status = 'running',
              last_run_started_at = now(),
              updated_at = now()
          WHERE job_key = $1`,
-        [jobKey, workerId, claimToken],
+        [jobKey, workerId, claimToken, leaseSeconds],
       );
 
       return {
@@ -651,11 +634,17 @@ export async function runScheduledJobCheckpoints(
     }
 
     const startedMs = Date.now();
-    await recordWorkerHeartbeat("scheduler", workerId, { status: "running", activeJobs: 1, lastJobId: jobKey });
+    const stopHeartbeat = startWorkerLeaseHeartbeat(leaseSeconds, async () => Boolean((await pool.query(
+      `UPDATE scheduled_job_checkpoints
+       SET lease_expires_at = clock_timestamp() + make_interval(secs => $3), updated_at = now()
+       WHERE job_key = $1 AND lease_token = $2 AND lease_expires_at > clock_timestamp()`,
+      [jobKey, claimToken, leaseSeconds],
+    )).rowCount));
     try {
+      await recordWorkerHeartbeat("scheduler", workerId, { status: "running", activeJobs: 1, lastJobId: jobKey });
       const result = await handler();
       const durationMs = Math.max(0, Date.now() - startedMs);
-      await transaction(async (db) => {
+      const completed = await transaction(async (db) => {
         const res = await db.query(
           `UPDATE scheduled_job_checkpoints
            SET lease_owner = NULL,
@@ -670,7 +659,7 @@ export async function runScheduledJobCheckpoints(
                consecutive_failures = 0,
                next_due_at = now() + make_interval(secs => $6),
                updated_at = now()
-           WHERE job_key = $1 AND lease_token = $2
+           WHERE job_key = $1 AND lease_token = $2 AND lease_expires_at > clock_timestamp()
            RETURNING job_key`,
           [jobKey, claimToken, durationMs, Math.max(0, result.affected ?? 0), claim.missedRuns, claim.intervalSeconds],
         );
@@ -690,13 +679,15 @@ export async function runScheduledJobCheckpoints(
             ],
           );
         }
+        return Boolean(res.rowCount);
       });
-      executed.push(jobKey);
+      if (completed) executed.push(jobKey);
+      else failed.push({ job_key: jobKey, error: "STALE_QUEUE_LEASE" });
     } catch (error) {
       const durationMs = Math.max(0, Date.now() - startedMs);
       const errCode = error instanceof Error && "code" in error ? String((error as { code?: unknown }).code) : error instanceof Error ? error.message.slice(0, 120) : "SCHEDULE_FAILED";
       const nextRetryDelay = Math.min(900, 15 * (claim.consecutiveFailures + 1));
-      await pool.query(
+      const recorded = await pool.query(
         `UPDATE scheduled_job_checkpoints
          SET lease_owner = NULL,
              lease_token = NULL,
@@ -708,11 +699,12 @@ export async function runScheduledJobCheckpoints(
              consecutive_failures = consecutive_failures + 1,
              next_due_at = now() + make_interval(secs => $5),
              updated_at = now()
-         WHERE job_key = $1 AND lease_token = $2`,
+         WHERE job_key = $1 AND lease_token = $2 AND lease_expires_at > clock_timestamp()`,
         [jobKey, claimToken, errCode, durationMs, nextRetryDelay],
       );
-      failed.push({ job_key: jobKey, error: errCode });
+      failed.push({ job_key: jobKey, error: recorded.rowCount ? errCode : "STALE_QUEUE_LEASE" });
     } finally {
+      await stopHeartbeat();
       await recordWorkerHeartbeat("scheduler", workerId, { status: "running", activeJobs: 0, lastJobId: jobKey });
     }
   }

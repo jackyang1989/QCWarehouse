@@ -730,8 +730,19 @@ test("T53-4 (Idempotent Render Jobs, Lease, Failure Stage Retry & QA/Publish SoD
   assert.equal(enqReplay.body.replayed, true);
   assert.equal(enqReplay.body.job.id, renderJob1Id);
 
+  // An existing pre-086 claim remains protected and can be reacquired when it expires.
+  await pool.query(
+    `UPDATE report_render_jobs SET status = 'claimed', worker_id = 'legacy-renderer', claimed_at = now(),
+       lease_expires_at = now() + interval '5 minutes' WHERE id = $1`, [renderJob1Id],
+  );
+  const legacyStillActive = await inspectorA.client.fetch(
+    `/staff/reports/render-jobs/${renderJob1Id}/claim`, { worker_id: "legacy-renderer" }, "POST", 409,
+  );
+  assert.equal(legacyStillActive.body.error.code, "REPORT_RENDER_JOB_ACTIVE");
+  await pool.query(`UPDATE report_render_jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1`, [renderJob1Id]);
+
   // Claim & record render failure at stage 'render'
-  await inspectorA.client.fetch(
+  const firstClaim = await inspectorA.client.fetch(
     `/staff/reports/render-jobs/${renderJob1Id}/claim`,
     { worker_id: "pdf-worker-1", lease_seconds: 120 },
     "POST",
@@ -741,6 +752,7 @@ test("T53-4 (Idempotent Render Jobs, Lease, Failure Stage Retry & QA/Publish SoD
     `/staff/reports/render-jobs/${renderJob1Id}/fail`,
     {
       worker_id: "pdf-worker-1",
+      lease_token: firstClaim.body.lease_token,
       failure_stage: "render",
       error_code: "CHROMIUM_TIMEOUT",
       error_message: "Headless PDF render timed out after 30s",
@@ -771,17 +783,29 @@ test("T53-4 (Idempotent Render Jobs, Lease, Failure Stage Retry & QA/Publish SoD
   renderJob2Id = enq2.body.job.id;
   assert.equal(enq2.body.job.attempt_no, 2);
 
-  await inspectorA.client.fetch(
+  const expiredClaim = await inspectorA.client.fetch(
     `/staff/reports/render-jobs/${renderJob2Id}/claim`,
     { worker_id: "pdf-worker-2" },
     "POST",
     200,
   );
+  await pool.query(`UPDATE report_render_jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1`, [renderJob2Id]);
+  const currentClaim = await inspectorA.client.fetch(
+    `/staff/reports/render-jobs/${renderJob2Id}/claim`, { worker_id: "pdf-worker-2" }, "POST", 200,
+  );
+  assert.notEqual(currentClaim.body.lease_token, expiredClaim.body.lease_token);
   const pdfSha = sha256("rendered-en-us-pdf-v1");
+  const staleCompletion = await inspectorA.client.fetch(
+    `/staff/reports/render-jobs/${renderJob2Id}/complete`,
+    { worker_id: "pdf-worker-2", lease_token: expiredClaim.body.lease_token, storage_object_id: piStorageObjId, sha256: pdfSha, page_count: 6 },
+    "POST", 409,
+  );
+  assert.equal(staleCompletion.body.error.code, "STALE_QUEUE_LEASE");
   const compRes = await inspectorA.client.fetch(
     `/staff/reports/render-jobs/${renderJob2Id}/complete`,
     {
       worker_id: "pdf-worker-2",
+      lease_token: currentClaim.body.lease_token,
       storage_object_id: piStorageObjId,
       sha256: pdfSha,
       page_count: 6,
@@ -929,7 +953,7 @@ test("T53-6 (RBAC, Warehouse Scope Isolation, Overview Read & Bilingual Error Co
   // Supplemental-locale SoD (P1-5): inspectorA cannot QA-approve supportA's supplemental zh-CN variant!
   await supportA.client.fetch(`/staff/reports/variants/${piZhPdfVariantId}/render-jobs`, {}, "POST", 403);
   const zhEnqInsp = await inspectorA.client.fetch(`/staff/reports/variants/${piZhPdfVariantId}/render-jobs`, {}, "POST", 201);
-  await inspectorA.client.fetch(
+  const zhClaim = await inspectorA.client.fetch(
     `/staff/reports/render-jobs/${zhEnqInsp.body.job.id}/claim`,
     { worker_id: "pdf-worker-sod" },
     "POST",
@@ -943,7 +967,7 @@ test("T53-6 (RBAC, Warehouse Scope Isolation, Overview Read & Bilingual Error Co
   );
   await inspectorA.client.fetch(
     `/staff/reports/render-jobs/${zhEnqInsp.body.job.id}/complete`,
-    { worker_id: "pdf-worker-sod", storage_object_id: zhStorageObjId, sha256: sha256("zh-cand"), page_count: 3 },
+    { worker_id: "pdf-worker-sod", lease_token: zhClaim.body.lease_token, storage_object_id: zhStorageObjId, sha256: sha256("zh-cand"), page_count: 3 },
     "POST",
     200,
   );
