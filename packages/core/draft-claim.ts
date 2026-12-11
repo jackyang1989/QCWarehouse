@@ -521,7 +521,7 @@ export async function evaluateDraftAgainstLiveCatalog(
     }
 
     const applicableCodes = Array.isArray(ptRow!.applicable_module_codes) ? ptRow!.applicable_module_codes : [];
-    const requestedModules = resolvePresetModules(grp, applicableCodes);
+    const requestedModules = resolvePresetModules(grp, bookSnap, ptRow!.category_slug, applicableCodes);
     const validModules: typeof requestedModules = [];
     const discontinuedModules: DiscontinuedModuleDetail[] = [];
 

@@ -526,13 +526,36 @@ test("3. Anonymous draft lifecycle: HttpOnly session binding, hash storage, v2 p
     ...book.complexity_rates,
     L1: { ...book.complexity_rates.L1, unit_cents: 650 },
   };
+  const presetInput = {
+    mode: "quick",
+    locale: "en-US",
+    service_groups: [{ group_id: "standard", service_type: "inspection", product_type_code: "t_shirt", base_qty: 3, preset: "standard" }],
+  };
+  const { body: beforePreset } = await visitorA.fetch("/public/estimate", presetInput, "POST", 200);
+  assert.equal(beforePreset.total_cents, 3900);
+  const nextServiceRules = {
+    ...book.service_rules,
+    checkout_sampling_threshold: 12,
+    standard_preset_by_category: { apparel: [
+      { module_code: "M02", option_code: "points_5" },
+      { module_code: "M04", option_code: "standard" },
+    ] },
+  };
   await admin.fetch("/staff/admin/pricing/books", {
     ...book,
     complexity_rates: nextComplexities,
+    service_rules: nextServiceRules,
     note: "v2 L1 price update",
   }, "POST", 200);
+  const { body: duringReview } = await visitorA.fetch("/public/estimate", presetInput, "POST", 200);
+  assert.equal(duringReview.total_cents, beforePreset.total_cents);
   await admin.fetch(`/staff/admin/pricing/books/${book.id}/submit`, { note: "v2" }, "POST", 200);
   await reviewer.fetch(`/staff/admin/pricing/books/${book.id}/publish`, { note: "Approve v2 pricing" }, "POST", 200);
+  const { body: afterPreset } = await visitorA.fetch("/public/estimate", presetInput, "POST", 200);
+  assert.equal(afterPreset.total_cents, 7650);
+  assert.deepEqual(afterPreset.groups[0].line_items.filter((line: { module_code: string }) => ["M02", "M04"].includes(line.module_code))
+    .map((line: { module_code: string; option_code: string; quantity: number }) => [line.module_code, line.option_code, line.quantity]),
+    [["M02", "points_5", 3], ["M04", "standard", 3]]);
 
   const { body: readAfterV2 } = await visitorA.fetch(`/public/estimate-drafts/${created.draft_token}`);
   assert.equal(readAfterV2.price_changed, true);

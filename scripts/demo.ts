@@ -112,4 +112,10 @@ async function seed() {
   });
   console.log("Demo fixtures ready.");
 }
-seed().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>pool.end());
+async function main() {
+  const checkout = process.argv.includes("--checkout") ? await import("./demo-checkout-fixtures") : null;
+  checkout?.assertDemoCheckoutEnvironment();
+  await seed();
+  await checkout?.seedDemoCheckout();
+}
+main().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>pool.end());

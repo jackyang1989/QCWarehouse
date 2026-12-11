@@ -38,6 +38,7 @@ type CatalogProductType = {
   unit_base_cents: number | null;
   manual_quote_required: boolean;
   applicable_module_codes: string[];
+  standard_preset: Array<{ module_code: string; option_code: string; billing_unit: string }>;
   measurement_template_ready: boolean;
   available_services: Array<"inspection" | "compare" | "reference_match">;
   reference_match_available: boolean;
@@ -77,6 +78,7 @@ type CommerceCatalogPayload = {
     order_fixed_fee_cents: number;
     minimum_order_cents: number;
     max_online_quantity: number;
+    business_approved: boolean;
   } | null;
   sampling_threshold: number;
   categories: CatalogCategory[];
@@ -231,6 +233,93 @@ function fmtUsd(
   return formatCurrencyFact(cents, "USD", locale);
 }
 
+type CheckoutChannel = "stripe" | "paypal_manual";
+type ModuleCoverage = CartServiceGroup["module_coverages"][number];
+
+function ModuleCoverageForm({ module, coverage, maxPieces, canAuthorize, busy, locale, onSave, onCancel }: {
+  module: CatalogModule;
+  coverage: ModuleCoverage;
+  maxPieces: number;
+  canAuthorize: boolean;
+  busy: boolean;
+  locale: EnabledLocale;
+  onSave: (coverage: ModuleCoverage) => void;
+  onCancel: () => void;
+}) {
+  const zh = locale === "zh-CN";
+  const snapshot = coverage.pricing_snapshot ?? {};
+  const [optionCode, setOptionCode] = useState(String(snapshot.option_code ?? module.default_option));
+  const [mode, setMode] = useState(snapshot.coverage_mode === "percentage" ? "percentage" : "exact_count");
+  const [quantity, setQuantity] = useState(String(snapshot.coverage_mode === "percentage" ? snapshot.coverage_pct : coverage.coverage_qty));
+  const [overlap, setOverlap] = useState(coverage.overlap_mode);
+  const option = module.options[optionCode];
+  const unit = option?.billing_unit ?? module.billing_unit;
+  const perItem = unit === "per_piece" || unit === "per_set";
+  const percentage = perItem && mode === "percentage";
+
+  return <form className="form card flat" onSubmit={(event) => {
+    event.preventDefault();
+    if (busy || !option || (option.requires_destructive_auth && !canAuthorize)) return;
+    const { coverage_pct: _previousPercentage, ...pricingSnapshot } = snapshot;
+    onSave({
+      ...coverage,
+      overlap_mode: overlap,
+      coverage_qty: percentage ? Math.min(maxPieces, coverage.coverage_qty) : Number(quantity),
+      pricing_snapshot: {
+        ...pricingSnapshot,
+        option_code: optionCode,
+        coverage_mode: percentage ? "percentage" : "exact_count",
+        ...(percentage ? { coverage_pct: Number(quantity) } : {}),
+      },
+    });
+  }}>
+    <div className="fields">
+      <label>{zh ? "检测选项" : "Inspection option"}
+        <select value={optionCode} disabled={busy} onChange={event => {
+          const code = event.target.value;
+          const nextUnit = module.options[code]?.billing_unit ?? module.billing_unit;
+          if (nextUnit !== unit) {
+            setMode("exact_count");
+            setQuantity(String(nextUnit === "per_piece" || nextUnit === "per_set" ? maxPieces : 1));
+          }
+          setOptionCode(code);
+        }}>
+          {Object.entries(module.options).map(([code, entry]) => (
+            <option key={code} value={code} disabled={entry.requires_destructive_auth && !canAuthorize}>
+              {zh ? entry.label_zh : entry.label_en} · {fmtUsd(entry.unit_cents, locale, entry.manual_quote)}
+            </option>
+          ))}
+        </select>
+      </label>
+      {perItem && <label>{zh ? "覆盖方式" : "Coverage"}
+        <select value={mode} disabled={busy} onChange={event => {
+          setMode(event.target.value);
+          setQuantity(String(event.target.value === "percentage" ? 100 : Math.min(maxPieces, coverage.coverage_qty)));
+        }}>
+          <option value="exact_count">{zh ? "指定数量" : "Exact count"}</option>
+          <option value="percentage">{zh ? "按比例选样" : "Percentage of items"}</option>
+        </select>
+      </label>}
+      <label>{percentage ? (zh ? "覆盖比例 (%)" : "Coverage (%)")
+        : perItem ? (zh ? "覆盖数量" : "Items covered") : (zh ? "计费数量" : "Billable quantity")}
+        <input type="number" min={percentage ? 0.1 : 1} step={percentage ? 0.1 : 1}
+          max={percentage ? 100 : perItem ? maxPieces : 10000}
+          value={quantity} required disabled={busy} onChange={event => setQuantity(event.target.value)} />
+      </label>
+      {perItem && <label>{zh ? "选样方式" : "Sampling method"}
+        <select value={overlap} disabled={busy} onChange={event => setOverlap(event.target.value as ModuleCoverage["overlap_mode"])}>
+          <option value="allow_overlap">{zh ? "允许与其他项目共用样品" : "Allow shared samples"}</option>
+          <option value="dedicated_sample">{zh ? "使用独立样品" : "Use dedicated samples"}</option>
+        </select>
+      </label>}
+    </div>
+    <div className="actions">
+      <button type="submit" className="button sm primary" disabled={busy || !option}>{zh ? "保存检测设置" : "Save inspection settings"}</button>
+      <button type="button" className="button sm" disabled={busy} onClick={onCancel}>{zh ? "取消" : "Cancel"}</button>
+    </div>
+  </form>;
+}
+
 const ANON_ESTIMATE_STORAGE_KEY = "qcw_anon_estimate_v1";
 
 export function CustomerInspectionCart({ customerId: _customerId }: { customerId: string }) {
@@ -243,6 +332,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   const [step, setStep] = useState<0 | 1 | 2>(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [editingModule, setEditingModule] = useState<string | null>(null);
   const [err, setErr] = useState("");
   const [notice, setNotice] = useState("");
   const [mobileSummaryOpen, setMobileSummaryOpen] = useState(false);
@@ -258,9 +348,13 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
     provider_key: string;
     label: string;
     available: boolean;
-    badge: string;
-    unavailable_reason: string | null;
+    environment: string;
   }>>([]);
+
+  const [paymentChannel, setPaymentChannel] = useState<CheckoutChannel>();
+  const [paymentLoadFailed, setPaymentLoadFailed] = useState(false);
+  const [catalogLoadFailed, setCatalogLoadFailed] = useState(false);
+  const checkoutInFlight = useRef(false);
 
   // Anonymous draft claim & conflict resolution state (TASK-201B)
   const [claimToken, setClaimToken] = useState<string | null>(null);
@@ -368,25 +462,29 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
     if (!silent) {
       setLoading(true);
       setErr("");
+      setCatalogLoadFailed(false);
       setSummary(null);
       setCheckoutResult(null);
     }
+    let loaded = false;
     try {
       const targetCartQuery = overrideCartId ?? requestedCartId;
       const cartEndpoint = targetCartQuery ? `/cart?cart_id=${encodeURIComponent(targetCartQuery)}` : "/cart";
       const [catRes, gsRes, cartRes, cartsListRes, histRes, chRes] = await Promise.all([
         request("/me/commerce/catalog"),
-        request("/me/commerce/golden-samples"),
+        request("/me/commerce/golden-samples").catch(() => null),
         request(cartEndpoint),
         request("/me/commerce/carts").catch(() => ({ carts: [] })),
         request("/me/product-history").catch(() => ({ items: [] })),
-        request("/me/payment-channels").catch(() => ({ channels: [] })),
+        request("/me/payment-channels").catch(() => null),
       ]);
       if (seq !== refreshSeqRef.current) return;
+      loaded = true;
       setCatalog(catRes);
       setGoldenSamples(gsRes);
       setBundle(cartRes);
       setPaymentChannels(Array.isArray(chRes?.channels) ? chRes.channels : []);
+      setPaymentLoadFailed(chRes === null);
       const liveCarts = Array.isArray(cartsListRes?.carts)
         ? cartsListRes.carts.filter((c: { status: string }) => c.status === "draft" || c.status === "quoted")
         : [];
@@ -404,6 +502,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
       await inspectPendingAnonDraft();
     } catch (e) {
       if (seq !== refreshSeqRef.current) return;
+      if (!loaded) setCatalogLoadFailed(true);
       setErr(
         e instanceof RequestError
           ? localizeErrorCode(e.code, locale, e.message)
@@ -423,6 +522,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
       no_aql_certification_accepted: false,
     });
     setConfirmPriceChange(false);
+    setPaymentChannel(undefined);
+    setEditingModule(null);
     setBatchSourceGroupId(null);
     setBatchPreview(null);
     void refreshAll(false);
@@ -518,10 +619,31 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   }
 
   async function runReprice(cartId: string) {
-    const rep = await request(`/me/commerce/carts/${cartId}/reprice`, "POST", {});
-    setSummary(rep.summary);
-    setBundle(rep.bundle);
-    return rep;
+    setSummary(null);
+    try {
+      const rep = await request(`/me/commerce/carts/${cartId}/reprice`, "POST", {});
+      setSummary(rep.summary);
+      setBundle(rep.bundle);
+      return rep;
+    } catch (error) {
+      const saved = await request(`/cart?cart_id=${encodeURIComponent(cartId)}`).catch(() => null);
+      if (saved) setBundle(saved);
+      throw error;
+    }
+  }
+
+  async function reviewQuote() {
+    if (!bundle.cart?.id || busy) return;
+    setBusy(true);
+    setErr("");
+    setStep(2);
+    try {
+      await runReprice(bundle.cart.id);
+    } catch (error) {
+      setErr(error instanceof RequestError ? localizeErrorCode(error.code, locale, error.message) : String(error));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function addCatalogProductToCart(pt: CatalogProductType) {
@@ -596,18 +718,20 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   }
 
   async function patchGroup(groupId: string, payload: Record<string, unknown>) {
-    if (!bundle.cart?.id) return;
+    if (!bundle.cart?.id) return false;
     setBusy(true);
     setErr("");
     try {
       await request(`/me/commerce/carts/${bundle.cart.id}/service-groups/${groupId}`, "PATCH", payload);
       await runReprice(bundle.cart.id);
+      return true;
     } catch (e) {
       setErr(
         e instanceof RequestError
           ? localizeErrorCode(e.code, locale, e.message)
           : String(e),
       );
+      return false;
     } finally {
       setBusy(false);
     }
@@ -655,7 +779,6 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   }
 
   function buildCoveragesPayload(
-    grp: CartServiceGroup,
     mods: Array<{
       module_code: string;
       coverage_qty: number;
@@ -665,7 +788,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   ) {
     return mods.map((m) => ({
       module_code: m.module_code,
-      coverage_qty: Math.max(1, Math.min(grp.purchased_base_inspection_qty, m.coverage_qty)),
+      coverage_qty: m.coverage_qty,
       overlap_mode: m.overlap_mode,
       unit_cents: 0,
       subtotal_cents: 0,
@@ -673,30 +796,21 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
     }));
   }
 
-  async function applyPreset(grp: CartServiceGroup, preset: "basic" | "standard" | "custom") {
-    if (preset === "basic") {
-      await patchGroup(grp.id, { preset: "basic", module_coverages: [] });
-      return;
-    }
-    if (preset === "standard") {
-      const pt = catalog?.product_types.find((p) => p.id === grp.catalog_product_type_id);
-      const canM02 = pt?.applicable_module_codes.includes("M02");
-      const mods = canM02
-        ? [
-            {
-              module_code: "M02",
-              coverage_qty: grp.purchased_base_inspection_qty,
-              overlap_mode: "allow_overlap" as const,
-              pricing_snapshot: { option_code: "points_3", coverage_mode: "exact_count" },
-            },
-          ]
-        : [];
-      await patchGroup(grp.id, { preset: "standard", module_coverages: buildCoveragesPayload(grp, mods) });
-    }
+  async function applyPreset(grp: CartServiceGroup, preset: "basic" | "standard") {
+    const product = catalog?.product_types.find((pt) => pt.id === grp.catalog_product_type_id);
+    const selected = preset === "standard" ? product?.standard_preset ?? [] : [];
+    const modules = selected.map(({ module_code, option_code, billing_unit }) => ({
+      module_code,
+      coverage_qty: billing_unit === "per_piece" || billing_unit === "per_set" ? grp.purchased_base_inspection_qty : 1,
+      overlap_mode: "allow_overlap" as const,
+      pricing_snapshot: { option_code, coverage_mode: "exact_count" },
+    }));
+    await patchGroup(grp.id, { preset, module_coverages: buildCoveragesPayload(modules) });
   }
 
   async function toggleGroupModule(grp: CartServiceGroup, mod: CatalogModule) {
     if (mod.code === "M01") return;
+    const billingUnit = mod.options[mod.default_option]?.billing_unit ?? mod.billing_unit;
     const exists = grp.module_coverages.some((c) => c.module_code === mod.code);
     const nextList = exists
       ? grp.module_coverages.filter((c) => c.module_code !== mod.code)
@@ -704,12 +818,12 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
           ...grp.module_coverages,
           {
             module_code: mod.code,
-            coverage_qty: grp.purchased_base_inspection_qty,
+            coverage_qty: billingUnit === "per_piece" || billingUnit === "per_set" ? grp.purchased_base_inspection_qty : 1,
             overlap_mode: "allow_overlap" as const,
             pricing_snapshot: { option_code: mod.default_option, coverage_mode: "exact_count" },
           },
         ];
-    await patchGroup(grp.id, { preset: "custom", module_coverages: buildCoveragesPayload(grp, nextList) });
+    await patchGroup(grp.id, { preset: "custom", module_coverages: buildCoveragesPayload(nextList) });
   }
 
   async function previewBatchApply(sourceGrp: CartServiceGroup) {
@@ -722,7 +836,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
       const res = await request(`/me/commerce/carts/${bundle.cart.id}/apply-modules-batch`, "POST", {
         source_group_id: sourceGrp.id,
         target_group_ids: otherIds,
-        modules: buildCoveragesPayload(sourceGrp, sourceGrp.module_coverages),
+        modules: buildCoveragesPayload(sourceGrp.module_coverages),
         dry_run: true,
       });
       setBatchSourceGroupId(sourceGrp.id);
@@ -749,7 +863,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
       await request(`/me/commerce/carts/${bundle.cart.id}/apply-modules-batch`, "POST", {
         source_group_id: src.id,
         target_group_ids: otherIds,
-        modules: buildCoveragesPayload(src, src.module_coverages),
+        modules: buildCoveragesPayload(src.module_coverages),
         dry_run: false,
       });
       setBatchSourceGroupId(null);
@@ -794,13 +908,14 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   }
 
   async function handleCheckoutSubmit() {
-    if (!bundle.cart?.id) return;
+    if (!bundle.cart?.id || !canCheckout || !selectedPaymentChannel || checkoutInFlight.current) return;
+    checkoutInFlight.current = true;
     setBusy(true);
     setErr("");
     try {
       const termsRow = catalog?.terms.find((tm) => tm.kind === "terms");
       const res = await request(`/cart/${bundle.cart.id}/pay`, "POST", {
-        channel: "stripe",
+        channel: selectedPaymentChannel,
         terms_version_id: termsRow?.id ?? null,
         terms_version_ids: catalog?.terms?.map((tm) => tm.id) ?? [],
         report_locale_set: bundle.cart.report_locale_set,
@@ -816,6 +931,10 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
             : `Order ${res.order_public_no} quote frozen; redirecting to Stripe Checkout…`,
         );
         window.location.assign(res.checkout_url);
+        return;
+      }
+      if (selectedPaymentChannel === "paypal_manual" && res.state === "requires_payment" && res.payment_page_path) {
+        window.location.assign(res.payment_page_path);
         return;
       }
       setNotice(
@@ -841,6 +960,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
           : String(e),
       );
     } finally {
+      checkoutInFlight.current = false;
       setBusy(false);
     }
   }
@@ -863,6 +983,19 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
     () => (catalog?.categories ?? []).filter((c) => !c.sellable),
     [catalog],
   );
+
+  const offeredChannels = (["stripe", "paypal_manual"] as const).filter(provider =>
+    paymentChannels.some(channel => channel.provider_key === provider && channel.available &&
+      (channel.environment !== "live" || catalog?.pricing_book?.business_approved === true)));
+  const selectedPaymentChannel = paymentChannel && offeredChannels.includes(paymentChannel)
+    ? paymentChannel : offeredChannels[0];
+  const requiredTerms = ["terms", "privacy", "restricted_items", "report_notice"];
+  const termsReady = requiredTerms.every(kind => catalog?.terms.some(term => term.kind === kind));
+  const acknowledged = Object.values(acks).every(Boolean);
+  const canCheckout = Boolean(!busy && !catalogLoadFailed && summary && !summary.manual_quote_required &&
+    summary.total_cents !== null && bundle.service_groups.length && termsReady && acknowledged &&
+    (!summary.price_changed || confirmPriceChange));
+  const inquiryPath = zh ? "/zh/contact" : "/contact";
 
   const reportLocaleChoice: "en" | "zh" | "both" = useMemo(() => {
     const set = bundle.cart?.report_locale_set ?? ["en-US"];
@@ -1017,12 +1150,10 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
               role="tab"
               aria-selected={step === idx}
               className={`button sm ${step === idx ? "primary" : "ghost"}`}
-              disabled={(idx === 1 || idx === 2) && bundle.service_groups.length === 0}
-              onClick={async () => {
-                setStep(idx as 0 | 1 | 2);
-                if (idx === 2 && bundle.cart?.id && bundle.service_groups.length > 0) {
-                  await runReprice(bundle.cart.id).catch(() => {});
-                }
+              disabled={busy || (idx !== 0 && bundle.service_groups.length === 0)}
+              onClick={() => {
+                if (idx === 2) void reviewQuote();
+                else setStep(idx as 0 | 1);
               }}
             >
               {label}
@@ -1033,7 +1164,10 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
 
       {err && (
         <div className="panel" role="alert" style={{ borderColor: "#d9534f" }}>
-          <strong>{zh ? "操作未能通过校验：" : "Validation Error:"}</strong> {err}
+          <strong>{zh ? "暂时无法完成此操作。" : "We couldn’t complete that action."}</strong> {err}
+          {catalogLoadFailed && <div className="actions"><button type="button" className="button" onClick={() => void refreshAll()}>
+            {zh ? "重新载入目录和购物车" : "Reload catalog and cart"}
+          </button></div>}
         </div>
       )}
 
@@ -1276,11 +1410,11 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
 
       <div className="cart-two-col-layout" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.65fr) minmax(290px, 1fr)", gap: 16, alignItems: "start" }}>
         <div className="stack">
-          {step === 0 && (
+          {step === 0 && !catalogLoadFailed && (
             <>
               <div className="panel stack-sm">
                 <div className="card-head">
-                  <h2>{zh ? "Step 1 · 从标准商品目录选择" : "Step 1 · Select Standard Products"}</h2>
+                  <h2>{zh ? "从标准商品目录选择" : "Select standard products"}</h2>
                   <button
                     type="button"
                     className="button sm"
@@ -1290,6 +1424,14 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                   </button>
                 </div>
 
+                {!catalog?.pricing_available ? <div className="notice" role="status">
+                  <p>{zh ? "在线报价暂未开放。您可以提交质检需求，由我们核对服务范围和费用。" :
+                    "Online quotes are currently unavailable. Send your inspection requirements to request a quote."}</p>
+                  <Link className="button primary" href={inquiryPath}>{zh ? "提交质检需求" : "Request a quote"}</Link>
+                </div> : !catalog.product_types.length ? <div className="notice" role="status">
+                  <p>{zh ? "目前没有可在线选择的商品类型。" : "No product types are currently available to order online."}</p>
+                  <Link className="button primary" href={inquiryPath}>{zh ? "提交质检需求" : "Request a quote"}</Link>
+                </div> : <>
                 {showHistoryPicker && (
                   <div className="card flat stack-xs" style={{ padding: 12 }}>
                     <strong>{zh ? "历史商品（重新按现价计算）" : "Product History (repriced live)"}</strong>
@@ -1379,7 +1521,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                 </button>}
                 {newServiceType === "reference_match" && (
                   <div className="card flat stack-xs" style={{ padding: 12 }}>
-                    <strong>{zh ? "选择有效确认样基准 (228A 契约门禁)" : "Select Callable Golden Sample Benchmark"}</strong>
+                    <strong>{zh ? "选择有效的确认样基准" : "Select an eligible golden sample"}</strong>
                     {!goldenSamples?.reference_match_capability_ready ? (
                       <p className="muted small">
                         {zh
@@ -1415,7 +1557,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                 <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                   <input
                     type="search"
-                    placeholder={zh ? "搜索目录品类（如 T恤 / T-Shirt）…" : "Search catalog (e.g. T-Shirt, Hoodie)…"}
+                    aria-label={zh ? "搜索标准商品" : "Search standard products"}
+                    placeholder={zh ? "搜索商品，例如 T 恤、卫衣" : "Search products, e.g. T-shirt or hoodie"}
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                     style={{ flex: "1 1 220px" }}
@@ -1476,12 +1619,14 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                   })}
                 </div>
 
+                {filteredProducts.length === 0 && <p role="status">{zh ? "没有匹配的商品，请调整搜索或分类。" : "No products match. Change the search or category filter."}</p>}
                 {inactiveCategories.length > 0 && (
-                  <div className="small muted">
-                    {zh ? "暂未开放自助下单的类目：" : "Categories not yet active for checkout:"}{" "}
-                    {inactiveCategories.map((c) => `${c.labels?.[locale] ?? c.slug} (${c.status})`).join(" · ")}
-                  </div>
+                  <p className="small muted">
+                    {zh ? "暂未开放自助下单：" : "Online ordering is unavailable for: "}
+                    {inactiveCategories.map((c) => c.labels?.[locale] ?? c.labels?.en ?? c.slug).join(zh ? "、" : ", ")}
+                  </p>
                 )}
+                </> }
               </div>
 
               {bundle.service_groups.length > 0 && (
@@ -1595,18 +1740,16 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
           {step === 1 && (
             <div className="panel stack-sm">
               <div className="card-head">
-                <h2>{zh ? "Step 2 · 逐组配置质检模块与覆盖数量" : "Step 2 · Configure Modules & Coverage"}</h2>
+                <h2>{zh ? "配置质检模块和覆盖数量" : "Configure inspection modules and coverage"}</h2>
                 <div className="actions">
-                  <button type="button" className="button sm ghost" onClick={() => setStep(0)}>
+                  <button type="button" className="button sm ghost" disabled={busy || editingModule !== null} onClick={() => setStep(0)}>
                     ← {zh ? "返回选品" : "Back"}
                   </button>
                   <button
                     type="button"
                     className="button sm primary"
-                    onClick={async () => {
-                      setStep(2);
-                      if (bundle.cart?.id) await runReprice(bundle.cart.id).catch(() => {});
-                    }}
+                    disabled={busy || editingModule !== null}
+                    onClick={() => void reviewQuote()}
                   >
                     {zh ? "下一步：核对报价 →" : "Next: Review & Pay →"}
                   </button>
@@ -1631,23 +1774,23 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                         <span className="muted small"> · {fmtUsd(grp.quoted_total_cents, locale, grp.manual_quote_required)}</span>
                       </div>
                       <div className="actions">
-                        {(["basic", "standard"] as const).map((pKey) => (
+                        {(["basic", "standard"] as const).filter(pKey => pKey === "basic" || Boolean(ptMeta?.standard_preset?.length)).map((pKey) => (
                           <button
                             key={pKey}
                             type="button"
                             className={`button sm ${grp.preset === pKey ? "primary" : "ghost"}`}
-                            disabled={busy}
+                            disabled={busy || editingModule !== null}
                             onClick={() => void applyPreset(grp, pKey)}
                           >
-                            {pKey === "basic" ? (zh ? "Basic 基础" : "Basic") : zh ? "Standard 标准" : "Standard"}
+                            {pKey === "basic" ? (zh ? "基础" : "Basic") : zh ? "标准" : "Standard"}
                           </button>
                         ))}
-                        <Tag tone="outline">{grp.preset.toUpperCase()}</Tag>
+                        <Tag tone="outline">{grp.preset === "custom" ? (zh ? "自定义" : "Custom") : (grp.preset === "basic" ? (zh ? "基础" : "Basic") : (zh ? "标准" : "Standard"))}</Tag>
                         {bundle.service_groups.length > 1 && (
                           <button
                             type="button"
                             className="button sm ghost"
-                            disabled={busy}
+                            disabled={busy || editingModule !== null}
                             onClick={() => void previewBatchApply(grp)}
                           >
                             {zh ? "应用至其他分组" : "Apply to All"}
@@ -1661,6 +1804,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                         <button
                           type="button"
                           className="button sm ghost"
+                          disabled={editingModule !== null}
                           onClick={() =>
                             setExpandedCoverageGroups((prev) => ({ ...prev, [grp.id]: !prev[grp.id] }))
                           }
@@ -1679,64 +1823,36 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                     <div className="stack-xs">
                       {eligibleGroupMods.map((mod) => {
                         const activeCov = grp.module_coverages.find((c) => c.module_code === mod.code);
+                        const key = grp.id + ":" + mod.code;
+                        const option = mod.options[String(activeCov?.pricing_snapshot?.option_code ?? mod.default_option)];
                         return (
-                          <div key={mod.code} className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", padding: "6px 0", borderBottom: "1px dashed #e2e8f0" }}>
-                            <label className="row" style={{ gap: 8, alignItems: "center" }}>
-                              <input
-                                type="checkbox"
-                                checked={Boolean(activeCov)}
-                                disabled={busy}
-                                onChange={() => void toggleGroupModule(grp, mod)}
-                              />
-                              <span>
-                                <strong>{zh ? mod.name_zh : mod.name_en}</strong>
-                                <span className="muted small"> ({mod.code})</span>
-                              </span>
-                            </label>
-                            {activeCov && covVisible && (
-                              <div className="row small" style={{ gap: 8, alignItems: "center" }}>
-                                <label className="row" style={{ gap: 4 }}>
-                                  <span className="muted">{zh ? "覆盖件数" : "Qty"}</span>
-                                  <input
-                                    type="number"
-                                    min={1}
-                                    max={grp.purchased_base_inspection_qty}
-                                    defaultValue={activeCov.coverage_qty}
-                                    style={{ width: 72 }}
-                                    onBlur={(e) => {
-                                      const nextQty = Math.max(
-                                        1,
-                                        Math.min(grp.purchased_base_inspection_qty, Number(e.target.value || activeCov.coverage_qty)),
-                                      );
-                                      if (nextQty === activeCov.coverage_qty) return;
-                                      const updated = grp.module_coverages.map((c) =>
-                                        c.module_code === mod.code ? { ...c, coverage_qty: nextQty } : c,
-                                      );
-                                      void patchGroup(grp.id, {
-                                        preset: "custom",
-                                        module_coverages: buildCoveragesPayload(grp, updated),
-                                      });
-                                    }}
-                                  />
-                                </label>
-                                <select
-                                  value={activeCov.overlap_mode}
-                                  onChange={(e) => {
-                                    const mode = e.target.value as "allow_overlap" | "dedicated_sample";
-                                    const updated = grp.module_coverages.map((c) =>
-                                      c.module_code === mod.code ? { ...c, overlap_mode: mode } : c,
-                                    );
-                                    void patchGroup(grp.id, {
-                                      preset: "custom",
-                                      module_coverages: buildCoveragesPayload(grp, updated),
-                                    });
-                                  }}
-                                >
-                                  <option value="allow_overlap">{zh ? "允许同件重叠" : "Allow sample overlap"}</option>
-                                  <option value="dedicated_sample">{zh ? "独立专样检测" : "Dedicated sample"}</option>
-                                </select>
-                              </div>
-                            )}
+                          <div key={mod.code} className="stack-xs" style={{ padding: "6px 0", borderBottom: "1px dashed #e2e8f0" }}>
+                            <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                              <label className="row" style={{ gap: 8, alignItems: "center" }}>
+                                <input type="checkbox" checked={Boolean(activeCov)}
+                                  disabled={busy || editingModule !== null}
+                                  onChange={() => void toggleGroupModule(grp, mod)} />
+                                <span>
+                                  <strong>{zh ? mod.name_zh : mod.name_en}</strong>
+                                  {mod.description_zh && <span className="muted small"> · {zh ? mod.description_zh : mod.description_en}</span>}
+                                </span>
+                              </label>
+                              {activeCov && <div className="row small">
+                                {option && <span>{zh ? option.label_zh : option.label_en} × {activeCov.coverage_qty} · {fmtUsd(activeCov.subtotal_cents, locale, option.manual_quote)}</span>}
+                                {covVisible && editingModule !== key && <button type="button" className="button sm"
+                                  disabled={busy || editingModule !== null} onClick={() => setEditingModule(key)}>
+                                  {zh ? "调整检测设置" : "Edit inspection settings"}
+                                </button>}
+                              </div>}
+                            </div>
+                            {activeCov && editingModule === key && <ModuleCoverageForm module={mod} coverage={activeCov}
+                              maxPieces={grp.purchased_base_inspection_qty} canAuthorize={grp.customer_authorized_destructive}
+                              busy={busy} locale={locale} onCancel={() => setEditingModule(null)}
+                              onSave={async (updated) => {
+                                const coverages = grp.module_coverages.map((c) => c.module_code === mod.code ? updated : c);
+                                const saved = await patchGroup(grp.id, { preset: "custom", module_coverages: buildCoveragesPayload(coverages) });
+                                if (saved) setEditingModule(null);
+                              }} />}
                           </div>
                         );
                       })}
@@ -1796,7 +1912,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
           {step === 2 && (
             <div className="panel stack-sm">
               <div className="card-head">
-                <h2>{zh ? "Step 3 · 核对交付语言、条款与确认" : "Step 3 · Review & Pay"}</h2>
+                <h2>{zh ? "核对报价与付款" : "Review and pay"}</h2>
                 <button type="button" className="button sm ghost" onClick={() => setStep(1)}>
                   ← {zh ? "返回配置" : "Back"}
                 </button>
@@ -1871,42 +1987,52 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                 </div>
               ) : (
                 <div className="stack-xs">
-                  {paymentChannels.length > 0 && (
-                    <div className="card flat stack-xs" style={{ padding: 10 }}>
-                      <strong className="small">{zh ? "当前收单渠道状态" : "Live Payment Channel Readiness"}</strong>
-                      <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-                        {paymentChannels
-                          .filter((ch) => ch.provider_key === "stripe" || ch.available)
-                          .map((ch) => (
-                            <Tag key={ch.provider_key} tone={ch.available ? "green" : "yellow"}>
-                              {ch.label} · {ch.badge}
-                            </Tag>
-                          ))}
+                  {!summary && <div className="notice" role="status">
+                    {zh ? "需要最新报价才能付款。" : "Refresh the quote before paying."}
+                    <div className="actions"><button type="button" className="button" disabled={busy} onClick={() => void reviewQuote()}>
+                      {zh ? "重新核价" : "Refresh quote"}
+                    </button></div>
+                  </div>}
+                  {!termsReady && <p className="notice" role="status">{zh ? "当前服务条款尚不可用，暂时无法确认付款。" : "The current service policies are unavailable. Payment is temporarily blocked."}</p>}
+                  {!!summary && (paymentLoadFailed || offeredChannels.length === 0) && (
+                    <div className="notice" role="status">
+                      <p>{paymentLoadFailed
+                        ? (zh ? "暂时无法读取付款方式。" : "Payment methods could not be loaded.")
+                        : (zh ? "当前没有可用的付款方式，购物车已保存。" : "No payment method is currently available. Your cart is saved.")}</p>
+                      <div className="actions">
+                        <button type="button" className="button" onClick={async () => {
+                          const result = await request("/me/payment-channels").catch(() => null);
+                          setPaymentChannels(result?.channels ?? []);
+                          setPaymentLoadFailed(result === null);
+                        }}>{zh ? "重新检查付款方式" : "Check payment methods again"}</button>
+                        <Link className="button" href={inquiryPath}>{zh ? "联系支持" : "Contact support"}</Link>
                       </div>
-                      {paymentChannels.some((ch) => ch.provider_key === "stripe" && !ch.available && ch.unavailable_reason) && (
-                        <p className="small muted">
-                          {paymentChannels.find((ch) => ch.provider_key === "stripe")?.unavailable_reason}
-                        </p>
-                      )}
                     </div>
                   )}
-                  <div className="actions">
-                    <button
-                      type="button"
-                      className="button primary lg"
-                      disabled={
-                        busy ||
-                        bundle.service_groups.length === 0 ||
-                        (paymentChannels.length > 0 &&
-                          !paymentChannels.some((ch) => ch.provider_key === "stripe" && ch.available))
-                      }
-                      onClick={() => void handleCheckoutSubmit()}
-                    >
-                      {zh
-                        ? "确认报价并前往 Stripe 支付"
-                        : `Confirm & Pay ${summary?.total_cents != null ? fmtUsd(summary.total_cents, locale) : ""} via Stripe`}
+                  {!!summary && offeredChannels.length > 0 && (
+                    <fieldset className="form">
+                      <legend>{zh ? "付款方式" : "Payment method"}</legend>
+                      {offeredChannels.map(channel => (
+                        <label className="checkrow" key={channel}>
+                          <input type="radio" name="cart_payment_method" value={channel} disabled={busy}
+                            checked={selectedPaymentChannel === channel} onChange={() => setPaymentChannel(channel)} />
+                          {channel === "stripe"
+                            ? (zh ? "银行卡或电子钱包（Stripe）" : "Card or digital wallet (Stripe)")
+                            : (zh ? "PayPal 账单（财务核验）" : "PayPal invoice (verified by finance)")}
+                        </label>
+                      ))}
+                    </fieldset>
+                  )}
+                  {!!summary && offeredChannels.length > 0 && !acknowledged &&
+                    <p className="small muted">{zh ? "请确认以上条款后继续付款。" : "Confirm the acknowledgements above to continue."}</p>}
+                  {!!summary && offeredChannels.length > 0 && <div className="actions">
+                    <button type="button" className="button primary lg" disabled={!canCheckout || !selectedPaymentChannel}
+                      onClick={() => void handleCheckoutSubmit()}>
+                      {selectedPaymentChannel === "paypal_manual"
+                        ? (zh ? "确认报价并前往 PayPal 账单页" : "Confirm quote and continue to PayPal invoice")
+                        : (zh ? "确认报价并前往 Stripe 支付" : "Confirm quote and continue to Stripe")}
                     </button>
-                  </div>
+                  </div>}
                 </div>
               )}
 
@@ -1931,7 +2057,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                       )}
                       {checkoutResult.state === "paid" && checkoutResult.order_public_no && (
                         <Link className="button sm" href={`/orders/${checkoutResult.order_public_no}/send-items`}>
-                          {zh ? "前往寄送样品 (Send Your Items)" : "Go to Send Your Items"}
+                          {zh ? "前往寄送样品" : "Go to Send Your Items"}
                         </Link>
                       )}
                     </div>

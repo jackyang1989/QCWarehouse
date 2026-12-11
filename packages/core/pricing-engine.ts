@@ -71,6 +71,12 @@ export const moduleRateSchema = z.object({
   options: z.record(z.string().trim().min(1), moduleOptionSchema),
 });
 
+const standardPresetSelectionSchema = z.object({
+  module_code: z.string().regex(/^M(?!01)[0-9]{2}$/),
+  option_code: z.string().trim().min(1).max(80),
+});
+const defaultStandardPreset = [{ module_code: "M02", option_code: "points_3" }];
+
 export const serviceRulesSchema = z.object({
   compare_2_items_cents: z.number().int().min(0).max(500_000),
   compare_3_items_cents: z.number().int().min(0).max(500_000),
@@ -85,6 +91,11 @@ export const serviceRulesSchema = z.object({
   deduplicate_base_m01: z.boolean().default(true),
   prevent_duplicate_compare_photo_fee: z.boolean().default(true),
   charge_golden_call_once_per_batch: z.boolean().default(true),
+  checkout_sampling_threshold: z.number().int().min(1).max(5000).optional(),
+  standard_preset_by_category: z.record(
+    z.string().regex(/^[a-z0-9_-]{1,80}$/),
+    z.array(standardPresetSelectionSchema).max(20),
+  ).optional(),
 });
 
 export const discountRuleSchema = z
@@ -152,7 +163,37 @@ export const savePricingBookSchema = z.object({
   commercial_policy_matrix: z.record(z.string(), z.unknown()).default({}),
   effective_from: z.string().datetime().nullable().optional(),
   note: z.string().trim().max(500).optional(),
+}).superRefine((book, ctx) => {
+  for (const [category, selections] of Object.entries(book.service_rules.standard_preset_by_category ?? {})) {
+    const seen = new Set<string>();
+    for (const { module_code, option_code } of selections) {
+      const option = book.module_rates[module_code]?.options[option_code];
+      if (seen.has(module_code) || !option || option.manual_quote || option.requires_destructive_auth) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["service_rules", "standard_preset_by_category", category],
+          message: "Choose one available online option per module, without destructive testing.",
+        });
+      }
+      seen.add(module_code);
+    }
+  }
 });
+
+export function getStandardInspectionPreset(
+  book: Record<string, any>,
+  categorySlug: string,
+  applicableCodes: readonly string[],
+) {
+  const configured = book.service_rules?.standard_preset_by_category?.[categorySlug];
+  const selections: z.infer<typeof standardPresetSelectionSchema>[] = configured ?? defaultStandardPreset;
+  return selections.flatMap(({ module_code, option_code }) => {
+    const module = book.module_rates?.[module_code];
+    const option = module?.options?.[option_code];
+    if (!applicableCodes.includes(module_code) || !option || option.manual_quote || option.requires_destructive_auth) return [];
+    return [{ module_code, option_code, billing_unit: String(option.billing_unit ?? module.billing_unit) }];
+  });
+}
 
 export const moduleSelectionSchema = z.object({
   module_code: z.string().trim().regex(/^M[0-9]{2}$/),
@@ -1017,10 +1058,13 @@ export async function getPricingOverview(db: DB, actor: Actor) {
   const versionsCount = (await db.query<{ n: number }>("select count(*)::int n from pricing_book_versions")).rows[0]!.n;
   const openQuotesCount = (await db.query<{ n: number }>("select count(*)::int n from pricing_quotes where status in ('open','locked')")).rows[0]!.n;
   const seedRuns = (await db.query("select * from pricing_seed_runs order by ran_at desc limit 10")).rows;
+  const categories = (await db.query("select slug, labels from categories order by slug")).rows;
   return {
     summary: { ...summary, versions_total: versionsCount, quotes_total: openQuotesCount },
     billing_units: BILLING_UNITS,
     seed_runs: seedRuns,
+    categories,
+    default_standard_preset: defaultStandardPreset,
   };
 }
 

@@ -14,6 +14,7 @@ import {
 import {
   calculateUnifiedQuote,
   getPublicPublishedPricingProjection,
+  getStandardInspectionPreset,
   loadCatalogPricingContext,
   quoteRequestSchema,
   resolveCurrentEffectiveVersion,
@@ -1095,6 +1096,7 @@ export async function getCustomerCommerceCatalog(db: DB, actor: Actor) {
       unit_base_cents: unitBaseCents,
       manual_quote_required: manualQuoteRequired,
       applicable_module_codes: filteredModules,
+      standard_preset: getStandardInspectionPreset(rawSnap, pt.category_slug, filteredModules),
       measurement_template_ready: hasMeasurementTemplate,
       available_services: Array.from(services),
       reference_match_available: services.has("reference_match"),
@@ -1120,7 +1122,7 @@ export async function getCustomerCommerceCatalog(db: DB, actor: Actor) {
   return {
     pricing_available: Boolean(pricingProjection),
     pricing_book: pricingProjection,
-    sampling_threshold: 20,
+    sampling_threshold: rawSnap.service_rules?.checkout_sampling_threshold ?? 20,
     categories: categories.map((c) => {
       const catServices = approvedServicesByCategory.get(c.id) ?? new Set<CartServiceType>();
       return {

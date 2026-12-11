@@ -5,6 +5,7 @@ import { guard, hash, one, Problem } from "./common";
 import {
   applyPricingBookTranslations,
   calculateUnifiedQuote,
+  getStandardInspectionPreset,
   loadCatalogPricingContext,
   resolveCurrentEffectiveVersion,
   type BillingUnit,
@@ -190,23 +191,20 @@ export type PublicMultiGroupEstimateResult = {
 
 export function resolvePresetModules(
   group: EstimatorServiceGroupInput,
+  book: Record<string, any>,
+  categorySlug: string,
   applicableModuleCodes: string[],
 ): z.infer<typeof estimatorModuleSelectionSchema>[] {
   if (group.preset === "basic") {
     return [];
   }
   if (group.preset === "standard") {
-    if (applicableModuleCodes.length === 0 || applicableModuleCodes.includes("M02")) {
-      return [
-        {
-          module_code: "M02",
-          option_code: "points_3",
-          coverage_mode: "exact_count",
-          coverage_qty: group.base_qty,
-        },
-      ];
-    }
-    return [];
+    return getStandardInspectionPreset(book, categorySlug, applicableModuleCodes).map(selection => ({
+      module_code: selection.module_code,
+      option_code: selection.option_code,
+      coverage_mode: "exact_count",
+      coverage_qty: selection.billing_unit === "per_piece" || selection.billing_unit === "per_set" ? group.base_qty : 1,
+    }));
   }
   return group.modules;
 }
@@ -326,7 +324,7 @@ export async function calculatePublicMultiGroupEstimate(
       throw err;
     }
 
-    const effectiveModules = resolvePresetModules(grp, catalogCtx.applicable_module_codes);
+    const effectiveModules = resolvePresetModules(grp, bookSnap, catalogCtx.category_slug, catalogCtx.applicable_module_codes);
     const anonRefIds =
       grp.service_type === "reference_match"
         ? Array.from({ length: Math.max(1, grp.golden_reference_count) }, (_, i) => `anon_ref_${i + 1}`)

@@ -5682,13 +5682,15 @@ async function goCheckout(id:string,revision:number,fallback="/account/billing")
   else location.assign(fallback);
 }
 export function DemoCheckout({id}:{id:string}) {
+  const {locale}=useLocale();
+  const zh=locale==="zh-CN";
   const {data,error,reload}=useLoad("/auth/providers");
-  return <div className="narrow panel"><h1>Demo / Sandbox Test Checkout</h1>
+  return <div className="narrow panel"><h1>{zh?"演示付款":"Sandbox checkout"}</h1>
     {data?.demo?<>
       <div className="demo-address-alert" role="note" style={{marginBottom:14}}>
-        <strong>Local / Sandbox Test Payment Mode — No Real Card Charged</strong>
+        <strong>{zh?"演示付款不会产生真实扣款":"This sandbox checkout does not charge a card."}</strong>
         <p className="small" style={{margin:"4px 0 0"}}>
-          Confirming below runs the server-side sandbox payment settlement for attempt <span className="mono">{id.slice(0,8)}</span> and advances your order.
+          {zh?"确认后，测试订单会进入下一步。":"Confirm to advance your test order."}
         </p>
       </div>
       <div className="actions">
@@ -5696,10 +5698,10 @@ export function DemoCheckout({id}:{id:string}) {
           const result=await request("/checkout/demo/"+id,"POST",{},key);
           location.assign(result.order_number&&result.scope_revision_id?inspectionScopePath(result.order_number,result.scope_revision_id):
             result.order_number?"/orders/"+result.order_number:"/account/billing");
-        }}>Confirm test payment</Action>
-        <Link className="button" href="/account/billing">Back to Billing</Link>
+        }}>{zh?"确认测试付款":"Confirm test payment"}</Action>
+        <Link className="button" href="/account/billing">{zh?"返回账单":"Back to billing"}</Link>
       </div>
-    </>:error?<><ErrorBlock error={error}/><button type="button" onClick={reload}>Retry checkout</button></>:data?<Empty>Checkout is unavailable.</Empty>:<p role="status">Loading checkout…</p>}
+    </>:error?<><ErrorBlock error={error}/><button type="button" onClick={reload}>{zh?"重新载入付款页":"Reload checkout"}</button></>:data?<Empty>{zh?"付款暂不可用。":"Checkout is unavailable."}</Empty>:<p role="status">{zh?"正在载入付款页…":"Loading checkout…"}</p>}
   </div>;
 }
 export function ReportView({number,version}:{number:string;version?:number}) {

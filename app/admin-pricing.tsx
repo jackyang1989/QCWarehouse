@@ -4,6 +4,7 @@ import { useState } from "react";
 import { AdminCapacitySlaPanel } from "./admin-capacity-sla";
 import { AdminCostMarginPanel } from "./admin-cost-margin";
 import { BilingualEntityPanel } from "./bilingual-editor";
+import { useLocale } from "./i18n-client";
 import { Action, ErrorBlock, Field, Form, Panel, request, Select, Table, Tag, text, useLoad } from "./ui";
 import type { Actor } from "../packages/core/common";
 
@@ -42,6 +43,8 @@ function toDatetimeLocalValue(iso?: string | null): string {
 }
 
 export function AdminPricingDesk({ actor }: { actor: Actor }) {
+  const { locale } = useLocale();
+  const zh = locale === "zh-CN";
   const [deskTab, setDeskTab] = useState<"pricing" | "cost_margin" | "capacity_sla">("pricing");
   const [statusFilter, setStatusFilter] = useState("");
   const [search, setSearch] = useState("");
@@ -52,6 +55,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
   const [draftComplexity, setDraftComplexity] = useState<Record<string, any> | null>(null);
   const [draftModules, setDraftModules] = useState<Record<string, any> | null>(null);
   const [draftServiceRules, setDraftServiceRules] = useState<Record<string, any> | null>(null);
+  const [presetCategory, setPresetCategory] = useState("");
   const [draftOrderRules, setDraftOrderRules] = useState<Record<string, any> | null>(null);
   const [draftPtOverrides, setDraftPtOverrides] = useState<Record<string, any> | null>(null);
   const [draftDiscountRules, setDraftDiscountRules] = useState<Row[] | null>(null);
@@ -90,6 +94,10 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
   const activeComplexity = draftComplexity ?? (book?.complexity_rates as Record<string, any> | undefined) ?? {};
   const activeModules = draftModules ?? (book?.module_rates as Record<string, any> | undefined) ?? {};
   const activeServiceRules = draftServiceRules ?? (book?.service_rules as Record<string, any> | undefined) ?? {};
+  const categories: Array<{ slug: string; labels: Record<string, string> }> = overview?.categories ?? [];
+  const currentPresetCategory = presetCategory || categories[0]?.slug || "";
+  const categoryPresets: Record<string, Array<{ module_code: string; option_code: string }>> = activeServiceRules.standard_preset_by_category ?? {};
+  const standardPreset = categoryPresets[currentPresetCategory] ?? overview?.default_standard_preset ?? [];
   const activePtOverrides = draftPtOverrides ?? (book?.product_type_overrides as Record<string, any> | undefined) ?? {};
   const activeDiscountRules = draftDiscountRules ?? ((book?.discount_rules as Row[] | undefined) ?? []);
   const activeVolumeTiers = draftVolumeTiers ?? ((book?.volume_discount_tiers as Row[] | undefined) ?? []);
@@ -734,6 +742,44 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
               />
             </div>
 
+            <div className="card-soft" style={{ marginBottom: 14 }}>
+              <fieldset className="form" disabled={!canEdit}>
+                <legend>{zh ? "客户下单的标准质检预设" : "Standard inspection preset for checkout"}</legend>
+                <div className="fields">
+                  <label>{zh ? "商品品类" : "Product category"}
+                    <select value={currentPresetCategory} onChange={e => setPresetCategory(e.target.value)}>
+                      {categories.map(category => <option key={category.slug} value={category.slug}>
+                        {category.labels[locale] ?? category.labels[zh ? "zh" : "en"] ?? category.slug}
+                      </option>)}
+                    </select>
+                  </label>
+                  <label>{zh ? "直接显示抽检设置的起始件数" : "Show sampling settings at this quantity"}
+                    <input type="number" min={1} max={5000} value={activeServiceRules.checkout_sampling_threshold ?? 20}
+                      onChange={e => setDraftServiceRules({ ...activeServiceRules, checkout_sampling_threshold: Number(e.target.value) })} />
+                  </label>
+                  {currentPresetCategory && Object.entries(activeModules).filter(([code]) => code !== "M01").map(([code, module]) => {
+                    const options = Object.entries(module.options ?? {}).filter(([, option]: [string, any]) =>
+                      !option.manual_quote && !option.requires_destructive_auth);
+                    if (!options.length) return null;
+                    return <label key={code}>{zh ? module.name_zh : module.name_en}
+                      <select value={standardPreset.find((entry: { module_code: string }) => entry.module_code === code)?.option_code ?? ""}
+                        onChange={e => {
+                          const entries = standardPreset.filter((entry: { module_code: string }) => entry.module_code !== code);
+                          if (e.target.value) entries.push({ module_code: code, option_code: e.target.value });
+                          setDraftServiceRules({
+                            ...activeServiceRules,
+                            standard_preset_by_category: { ...categoryPresets, [currentPresetCategory]: entries },
+                          });
+                        }}>
+                        <option value="">{zh ? "不包含此项目" : "Exclude this module"}</option>
+                        {options.map(([value, option]: [string, any]) =>
+                          <option key={value} value={value}>{zh ? option.label_zh : option.label_en}</option>)}
+                      </select>
+                    </label>;
+                  })}
+                </div>
+              </fieldset>
+            </div>
             <div className="card-soft" style={{ marginBottom: 14 }}>
               <strong>3. 样品比较、确认样匹配、自动数量折扣政策与订单/风险阈值（§07–§08 / §43.2）</strong>
               <div className="inline-form" style={{ marginTop: 8 }}>

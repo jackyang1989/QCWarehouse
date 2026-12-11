@@ -849,7 +849,8 @@ details.card > :last-child,
 
 /* Forms & Inputs */
 .form { display: grid; gap: 13px; margin: 12px 0; }
-.form label, .panel > label, .field label, .field-label {
+.form label, .panel > label, .field label, .field-label,
+:where(.workspace-main label:has(> input:not([type="hidden"], [type="checkbox"], [type="radio"]), > select, > textarea)) {
   display: grid;
   gap: 6px;
   min-width: 0;
@@ -865,7 +866,8 @@ details.card > :last-child,
   color: var(--ink);
   cursor: pointer;
 }
-.form input, .form select, .form textarea, .panel > label > select, .input, .field input, .field select, .field textarea, input[type="search"] {
+.form input, .form select, .form textarea, .panel > label > select, .input, .field input, .field select, .field textarea, input[type="search"],
+:where(.workspace-main) :where(input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="button"], [type="reset"], [type="submit"]), select, textarea) {
   width: 100%;
   min-width: 0;
   height: 40px;
@@ -878,16 +880,18 @@ details.card > :last-child,
   font-size: 13px;
   box-sizing: border-box;
 }
-.form input[type="file"], .field input[type="file"] {
+.form input[type="file"], .field input[type="file"], :where(.workspace-main input[type="file"]) {
   height: auto;
   min-height: 40px;
   padding: 6px 10px;
 }
-.form input:focus, .form select:focus, .form textarea:focus, .input:focus {
+.form input:focus, .form select:focus, .form textarea:focus, .input:focus,
+:where(.workspace-main) :where(input:not([type="hidden"]), select, textarea):focus-visible {
   border-color: #5b89e2;
   outline: 3px solid #dce7ff;
 }
-.form input[type="checkbox"], .checkrow input[type="checkbox"], .actions input[type="checkbox"] {
+.form input[type="checkbox"], .form input[type="radio"], .checkrow input[type="checkbox"], .actions input[type="checkbox"],
+:where(.workspace-main input:is([type="checkbox"], [type="radio"])) {
   width: 16px;
   min-height: 0;
   height: 16px;
@@ -896,7 +900,7 @@ details.card > :last-child,
   margin: 0;
   accent-color: var(--blue);
 }
-.form textarea, .field textarea { height: auto; min-height: 92px; padding: 9px 12px; resize: vertical; }
+.form textarea, .field textarea, :where(.workspace-main textarea) { height: auto; min-height: 92px; padding: 9px 12px; resize: vertical; }
 .form button { justify-self: start; }
 .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
