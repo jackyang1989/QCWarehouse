@@ -5,6 +5,7 @@ import { ScopeReview } from "./scope-review";
 import { ReportShares } from "./report-sharing";
 import { RecentUpdates } from "./notifications";
 import { useLocale } from "./i18n-client";
+import { formatCurrencyFact, localizeErrorCode, t } from "../packages/core/i18n/messages";
 import { ParcelOwnershipReviews } from "./ticket-desk";
 import { categoryIconName, PlatformIcon } from "./chrome";
 import { ApparelIllustration } from "./report-guide";
@@ -4892,6 +4893,14 @@ function CustomerBatchDrawer({
 }
 
 export function OrderView({number,section,demo=false}:{number:string;section?:OrderSection;demo?:boolean}) {
+  const {locale}=useLocale();
+  const zh=locale==="zh-CN";
+  const copy=(chinese:string,english:string)=>zh?chinese:english;
+  const orderStateLabel=(state:string)=>{
+    const key="state."+state;
+    const translated=t(locale,key);
+    return translated===key?label(state):translated;
+  };
   const stamp=useWorkspaceStamp();
   const returnedFromCheckout=useSearchParams().get("checkout")==="returned";
   const lookup=useLoad("/orders/by-number/"+number);
@@ -4904,7 +4913,9 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const carriers=useLoad(section==="parcels"?"/carriers":null);
   const desk=useLoad(section==="parcels"?"/me/desk":null);
   const base="/orders/"+number;
-  const sectionLinks:[string,string][]=[[base,"Overview"],...Object.entries(orderSections).map(([key,title]):[string,string]=>[base+"/"+key,title])];
+  const zhSections:Record<OrderSection,string>={payment:"付款","send-items":"寄送样品",parcels:"包裹",dispositions:"处置指令",storage:"保管"};
+  const sectionLinks:[string,string][]=[[base,copy("概况","Overview")],
+    ...Object.entries(orderSections).map(([key,title]):[string,string]=>[base+"/"+key,zh?zhSections[key as OrderSection]:title])];
   const [calculatedQuote,setQuote]=useState<Row>();
   const [checkoutNotice,setCheckoutNotice]=useState<{text:string;error?:boolean;expired?:boolean}>();
   const [renewPriceConfirm,setRenewPriceConfirm]=useState(false);
@@ -4961,7 +4972,8 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
       if(result.checkout_url) location.assign(result.checkout_url);
       else if(result.state==="processing") setCheckoutNotice({text:"Payment is processing. Refresh this order for the confirmed status."});
     } catch(error) {
-      setCheckoutNotice({text:error instanceof Error?error.message:"Checkout could not start.",error:true,
+      const fallback=copy("无法打开付款页，请重试。","Checkout could not start. Try again.");
+      setCheckoutNotice({text:error instanceof RequestError?localizeErrorCode(error.code,locale,zh?fallback:error.message):fallback,error:true,
         expired:error instanceof RequestError&&error.code==="QUOTE_EXPIRED"});
     } finally {
       refreshPayment();
@@ -4985,15 +4997,15 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const safeUnitPage=Math.min(unitPage,unitTotalPages);
   const unitSlice=filteredUnits.slice((safeUnitPage-1)*UNIT_PER_PAGE,safeUnitPage*UNIT_PER_PAGE);
 
-  return <><div className="page-head row"><div><Link href="/orders">← Inspection orders</Link><h1 className="order-number">{number}</h1></div>
+  return <><div className="page-head row"><div><Link href="/orders">{copy("返回质检委托", "← Inspection orders")}</Link><h1 className="order-number">{number}</h1></div>
     <div className="actions">
-      {o?.state==="draft"&&<Link className="button sm" href={"/orders/new?draft="+encodeURIComponent(number)}>Continue in wizard →</Link>}
-      {o&&<Tag>{label(o.state)}</Tag>}
+      {o?.state==="draft"&&<Link className="button sm" href={"/orders/new?draft="+encodeURIComponent(number)}>{copy("编辑历史草稿", "Continue in wizard →")}</Link>}
+      {o&&<Tag>{orderStateLabel(o.state)}</Tag>}
     </div>
   </div>
     {(lookup.error||detail.error)&&<><ErrorBlock error={lookup.error||detail.error}/>
-      <button type="button" onClick={()=>{lookup.reload();detail.reload();}}>Retry order</button></>}
-    {!o&&!lookup.error&&!detail.error&&<p role="status">Loading inspection order…</p>}
+      <button type="button" onClick={()=>{lookup.reload();detail.reload();}}>{copy("重新载入订单", "Retry order")}</button></>}
+    {!o&&!lookup.error&&!detail.error&&<p role="status">{copy("正在载入质检委托…", "Loading inspection order…")}</p>}
     {o&&<>
       <Tabs path={section?base+"/"+section:base} links={sectionLinks}/>
       {o.state==="on_hold"&&<div className="notice" role="status"><strong>This order is currently on hold</strong>{o.hold_reason?`: ${o.hold_reason}`:""}.{paymentState==="paid"?" Your payment is recorded and will be applied when the hold is lifted.":""}</div>}
@@ -5067,19 +5079,21 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
         onOpenBatch={setBatchTarget}
       />}
       {!section&&scopePaymentHref&&<div className="order-next">
-        <div><strong>Next Step</strong><p>{scopePayment.state==="processing"?"We're waiting for confirmation of your supplemental payment.":
+        <div><strong>{copy("下一步", "Next Step")}</strong><p>{scopePayment.state==="processing"?"We're waiting for confirmation of your supplemental payment.":
           scopePayment.state==="expired"?"Renew the supplemental quote for your accepted scope change.":"Complete the supplemental payment before the scope change takes effect."}</p></div>
         <div className="actions"><Link className="button primary sm" href={scopePaymentHref}>Review scope charge</Link></div>
       </div>}
-      {!section&&!scopePayment&&orderNext[o.state]&&<div className="order-next"><div><strong>Next Step</strong><p>
-        {o.state==="awaiting_samples"&&o.parcel_registration_due&&"Register the seller’s tracking for this order. "}{orderNext[o.state]}
+      {!section&&!scopePayment&&orderNext[o.state]&&<div className="order-next"><div><strong>{copy("下一步", "Next Step")}</strong><p>
+        {o.state==="awaiting_samples"
+          ? copy("请将样品寄往仓库，运单可稍后补充。","Send the samples to the warehouse. You can add tracking later.")
+          : o.state==="awaiting_payment" ? copy("查看报价与付款状态，或继续付款。",orderNext[o.state]) : orderNext[o.state]}
       </p></div>
         <div className="actions">
-          {o.state==="awaiting_payment"&&<Link className="button primary sm" href={base+"/payment"}>Review payment</Link>}
+          {o.state==="awaiting_payment"&&<Link className="button primary sm" href={base+"/payment"}>{copy("查看付款", "Review payment")}</Link>}
           {o.state==="draft"&&<Link className="button primary sm" href={"/orders/new?draft="+encodeURIComponent(number)}>Edit in step-by-step wizard</Link>}
           {o.state==="awaiting_samples"&&<>
-            <Link className="button primary sm" href={base+"/send-items"}>{o.parcel_registration_due?"Send Your Items & register tracking":"Send Your Items"}</Link>
-            <Link className="button sm" href={base+"/parcels"}>Track inbound parcels</Link>
+            <Link className="button primary sm" href={base+"/send-items"}>{copy("寄送样品", "Send Your Items")}</Link>
+            <Link className="button sm" href={base+"/parcels"}>{copy("跟踪入仓包裹", "Track inbound parcels")}</Link>
           </>}
           {["report_ready","action_pending","cancelled"].includes(o.state)&&<Link className="button primary sm" href={base+"/dispositions"}>Open item instructions</Link>}
         </div>
@@ -5143,10 +5157,10 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
         </Panel>
       </>}
 
-      {(section==="payment"||!section&&o.state==="awaiting_payment")&&<Panel title="Inspection payment">
-        {payment.error?<><ErrorBlock error={payment.error}/><button type="button" onClick={payment.reload}>Retry payment status</button></>:!payment.data?<p role="status">Loading the current charge…</p>:<>
-          {payment.data.charge&&<p><strong>{usd(payment.data.charge.amount_cents)}</strong> · Quote {payment.data.charge.quote_revision}</p>}
-          {paymentState==="open"&&<p className="small muted">Valid until {stamp(payment.data.charge?.expires_at)}.<br/>
+      {(section==="payment"||!section&&o.state==="awaiting_payment")&&<Panel title={copy("质检付款", "Inspection payment")}>
+        {payment.error?<><ErrorBlock error={payment.error}/><button type="button" onClick={payment.reload}>{copy("重新载入付款状态", "Retry payment status")}</button></>:!payment.data?<p role="status">{copy("正在载入付款金额…", "Loading the current charge…")}</p>:<>
+          {payment.data.charge&&<p><strong>{formatCurrencyFact(payment.data.charge.amount_cents,"USD",locale)}</strong> · {copy("报价版本", "Quote")} {payment.data.charge.quote_revision}</p>}
+          {paymentState==="open"&&<p className="small muted">{copy("报价有效期至", "Valid until")} {stamp(payment.data.charge?.expires_at)}.<br/>
             <QuoteCountdown expiresAt={payment.data.charge?.expires_at}/></p>}
           {(paymentState==="open"||paymentState==="reconciliation"||paymentState==="processing")&&!checkoutNotice?.expired&&payment.data?.charge&&(
             <CustomerMultiChannelPaymentPanel
@@ -5159,14 +5173,14 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
               onUpdated={refreshPayment}
             />
           )}
-          {paymentState==="reconciliation"&&!checkoutNotice?.expired&&<p>The quote has expired. Check the previous checkout before requesting a new quote.</p>}
+          {paymentState==="reconciliation"&&!checkoutNotice?.expired&&<p>{copy("报价已过期。获取新报价前，请先核对上一笔付款。", "The quote has expired. Check the previous checkout before requesting a new quote.")}</p>}
           {paymentState==="processing"&&<p role="status">{payment.data.reconciliation_required?
-            <>Payment was received and needs review before your inspection can start. <Link href="/support">View support cases</Link>.</>:
-            "Payment is processing. We will update the order after confirmation."}</p>}
+            <>{copy("已收到付款记录，核验通过后安排质检。","Payment was received and needs review before inspection can start.")} <Link href="/support">{copy("查看客服工单", "View support cases")}</Link>.</>:
+            copy("付款处理中，核实到账后会更新订单。", "Payment is processing. We will update the order after confirmation.")}</p>}
           {(paymentState==="expired"||checkoutNotice?.expired)&&<>
-            <p>The quote has expired. Review a new quote for this order.</p>
+            <p>{copy("报价已过期，请查看新报价。", "The quote has expired. Review a new quote for this order.")}</p>
             {renewNotice&&<p className="notice" role="status">{renewNotice}</p>}
-            {paymentContext.data?.commercial_snapshot?.source==="structured_manual_quote"?<Link className="button primary sm" href="/quotes">Request refreshed manual quote →</Link>:paymentContext.data?.order?.commerce_cart_id?<Action primary run={async()=>{
+            {paymentContext.data?.commercial_snapshot?.source==="structured_manual_quote"?<Link className="button primary sm" href="/quotes">{copy("重新申请人工报价", "Request refreshed manual quote →")}</Link>:paymentContext.data?.order?.commerce_cart_id?<Action primary run={async()=>{
               setRenewNotice("");
               try {
                 await request("/orders/"+id+"/payment/renew-cart-quote","POST",{confirm_price_change:renewPriceConfirm});
@@ -5176,55 +5190,59 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
               } catch (e) {
                 if (e instanceof RequestError && e.code==="PRICE_CHANGED_RECONFIRM_REQUIRED") {
                   setRenewPriceConfirm(true);
-                  setRenewNotice("Price has changed since the previous quote. Click again to confirm the updated price and renew the quote.");
+                  setRenewNotice(copy("价格已变更。请确认更新后重新核价。","The price has changed. Confirm the updated price to renew the quote."));
                   return;
                 }
                 throw e;
               }
-            }}>{renewPriceConfirm?"Confirm updated price & renew cart quote":"Renew cart quote & continue payment"}</Action>:!manualRenewal&&<Action primary run={async()=>{
+            }}>{renewPriceConfirm?copy("确认新价格并续期","Confirm updated price and renew quote"):copy("重新核价并继续付款","Renew quote and continue payment")}</Action>:!manualRenewal&&<Action primary run={async()=>{
               setQuote(await request("/orders/"+id+"/quotes","POST",{revision:o.revision}));
-            }}>Review a new quote</Action>}
+            }}>{copy("查看新报价", "Review a new quote")}</Action>}
           </>}
-          {returnedFromCheckout&&paymentState==="open"&&<p role="status">Waiting for payment confirmation.</p>}
-          {paymentState==="paid"&&<div className="actions"><Tag>Payment confirmed</Tag>
-            {o.state==="awaiting_samples"&&<Link className="button primary" href={base+"/send-items"}>Send Your Items &amp; seller tracking</Link>}
-            {o.state==="awaiting_samples"&&<Link className="button" href={base+"/parcels"}>Inbound parcels</Link>}
+          {returnedFromCheckout&&paymentState==="open"&&<p role="status">{copy("正在等待付款确认。", "Waiting for payment confirmation.")}</p>}
+          {paymentState==="paid"&&<div className="actions"><Tag>{copy("已核验到账", "Payment confirmed")}</Tag>
+            {o.state==="awaiting_samples"&&<Link className="button primary" href={base+"/send-items"}>{copy("寄送样品", "Send Your Items & seller tracking")}</Link>}
+            {o.state==="awaiting_samples"&&<Link className="button" href={base+"/parcels"}>{copy("入仓包裹", "Inbound parcels")}</Link>}
             {payment.data?.charge?.id&&paymentContext.data?.attempts?.some((a:Row)=>a.receipt_available)&&<Action run={async()=>{
               const cid=payment.data?.charge?.id;
               if(!cid)return;
               const r=await request(`/charges/${cid}/receipt`);
               if(r.receipt_url) window.open(r.receipt_url,"_blank","noopener,noreferrer");
-            }}>View Stripe receipt</Action>}
+            }}>{copy("查看 Stripe 收据", "View Stripe receipt")}</Action>}
           </div>}
-          {paymentState==="not_due"&&<p>{o.state==="draft"?"Calculate and accept a quote to create the inspection charge.":"There is no payable inspection charge for this order."}</p>}
+          {paymentState==="not_due"&&<p>{o.state==="draft"?copy("请先确认报价，再支付质检费用。","Accept a quote before starting payment."):copy("此订单暂无待付款项。","This order has no payable charge.")}</p>}
           {paymentContext.data&&<div className="card flat stack-xs" style={{padding:12,marginTop:10}}>
-            <strong>Frozen Commercial Snapshot &amp; Allocations</strong>
+            <strong>{copy("订单付款明细","Order payment details")}</strong>
             {paymentContext.data.commercial_snapshot?.source==="structured_manual_quote"&&<div className="small">
-              <Tag tone="blue">Manual Quote {paymentContext.data.commercial_snapshot.manual_quote_no} v{paymentContext.data.commercial_snapshot.manual_quote_version}</Tag>{" · "}
-              Inquiry <span className="code">{paymentContext.data.commercial_snapshot.inquiry_public_no}</span>
+              <Tag tone="blue">{copy("人工报价","Manual quote")} {paymentContext.data.commercial_snapshot.manual_quote_no} v{paymentContext.data.commercial_snapshot.manual_quote_version}</Tag>{" · "}
+              {copy("咨询单","Inquiry")} <span className="code">{paymentContext.data.commercial_snapshot.inquiry_public_no}</span>
             </div>}
             <div className="small muted">
-              Merchant: {paymentContext.data.merchant_binding?.instance_code??"legacy_global"}
-              {paymentContext.data.merchant_binding?.legal_name?` (${paymentContext.data.merchant_binding.legal_name})`:""}
-              {" · "}Report languages: {(paymentContext.data.report_delivery?.report_locale_set??["en-US"]).join(", ")} (primary {paymentContext.data.report_delivery?.primary_report_locale??"en-US"})
+              {paymentContext.data.merchant_binding?.legal_name && <>{copy("收款商户","Merchant")} {paymentContext.data.merchant_binding.legal_name} · </>}
+              {copy("报告交付语言", "Report languages")}{" "}
+              {(paymentContext.data.report_delivery?.report_locale_set??["en-US"]).map((language:string)=>
+                language==="zh-CN"?copy("简体中文","Simplified Chinese"):copy("英文","English")).join(copy("、",", "))}
             </div>
             {paymentContext.data.storage_policy_snapshot&&<div className="small muted">
-              Storage policy: {paymentContext.data.storage_policy_snapshot.free_days??15} free days post-report
+              {copy(`报告发布后免费保管 ${paymentContext.data.storage_policy_snapshot.free_days??15} 天`,
+                `${paymentContext.data.storage_policy_snapshot.free_days??15} days of free storage after report publication`)}
             </div>}
             {Array.isArray(paymentContext.data.allocations)&&paymentContext.data.allocations.length>0&&<ul className="small" style={{margin:0,paddingLeft:18}}>
               {paymentContext.data.allocations.map((al:Row)=><li key={al.id}>
-                {al.allocation_key}: {usd(al.allocated_cents)} ({al.allocation_kind})
+                {al.allocation_kind==="minimum_topup" ? copy("最低消费差额","Minimum order top-up") :
+                  al.allocation_kind==="order_fixed_fee" ? copy("受理费","Preparation fee") : copy("质检委托费用","Inspection service")} ·
+                {" "}{formatCurrencyFact(al.allocated_cents,al.currency??"USD",locale)}
               </li>)}
             </ul>}
           </div>}
         </>}
         {checkoutNotice&&(checkoutNotice.error?<ErrorBlock error={checkoutNotice.text}/>:<p role="status">{checkoutNotice.text}</p>)}
-        <div className="actions"><button type="button" onClick={refreshPayment}>Refresh payment status</button>
-          <Link href={payment.data?.charge?billingChargePath(payment.data.charge.id):"/account/billing"}>Open billing</Link></div>
+        <div className="actions"><button type="button" onClick={refreshPayment}>{copy("刷新付款状态", "Refresh payment status")}</button>
+          <Link href={payment.data?.charge?billingChargePath(payment.data.charge.id):"/account/billing"}>{copy("查看账单", "Open billing")}</Link></div>
       </Panel>}
 
       {/* LAYERS 2, 3, 4, 5, 6: Issues/Reconciliation -> SKU Summary -> Parcel Summary -> Tasks Summary -> Individual Units */}
-      {(!section||section==="payment")&&<Panel title="2–6. Intake Reconciliation, SKU Summary, Parcels, Tasks &amp; Individual Units">
+      {!section&&<Panel title="2–6. Intake Reconciliation, SKU Summary, Parcels, Tasks &amp; Individual Units">
       {o.customer_notes&&<div className="line-note" style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}><strong>Inspection instructions for this order</strong><p>{o.customer_notes}</p></div>}
       {o.sla_due_at&&<p className="muted small">Inspection SLA target · {stamp(o.sla_due_at)}</p>}
       {!section&&o.parcels.length>0&&<div className="actions" style={{marginBottom:10}}>

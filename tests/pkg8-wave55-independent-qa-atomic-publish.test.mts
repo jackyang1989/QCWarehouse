@@ -878,6 +878,14 @@ test("T55-3 (E510 · Independent SoD, Per-Locale Independence & Post-Approval Dr
   assert.notEqual(ordAfterPartial.rows[0].state, "report_ready");
   assert.equal(ordAfterPartial.rows[0].report_published_at, null);
 
+  await pool.query("UPDATE inspection_tasks SET state = 'QA_APPROVED' WHERE id = $1", [piTask1Id]);
+  try {
+    const receiving = await custA.client.fetch(`/orders/${piOrderId}/send-items`);
+    assert.equal(receiving.body.order.send_items_status, "in_inspection");
+  } finally {
+    await pool.query("UPDATE inspection_tasks SET state = 'SUBMITTED' WHERE id = $1", [piTask1Id]);
+  }
+
   const itemsAfterPartial = await pool.query(`SELECT storage_until FROM warehouse_items WHERE id = $1`, [piOrdinaryItemId]);
   assert.equal(itemsAfterPartial.rows[0].storage_until, null);
 
@@ -1026,6 +1034,8 @@ test("T55-4 (E512 · Out-of-TX Storage Verify Failure Recovery, Atomic Same-Hash
   );
   assert.equal(ordReady.rows[0].state, "report_ready");
   assert(ordReady.rows[0].report_published_at);
+  const orderAfterPublication = await custA.client.fetch(`/orders/${piOrderId}/send-items`);
+  assert.equal(orderAfterPublication.body.order.send_items_status, "report_ready");
 
   const ordItem = await pool.query<{ storage_until: Date | null }>(
     `SELECT storage_until FROM warehouse_items WHERE id = $1`,

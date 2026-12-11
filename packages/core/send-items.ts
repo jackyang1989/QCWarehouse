@@ -369,17 +369,28 @@ export async function ensureOrderSendItemsInitialized(
   return { order, config, currentReceiving: rcv };
 }
 
-async function computeSendItemsStatus(db: DB, order: { id: string; org_id: string; state: string; paid_at: string | null }) {
+async function computeSendItemsStatus(db: DB, order: {
+  id: string;
+  org_id: string;
+  state: string;
+  paid_at: string | null;
+  report_published_at: string | null;
+}) {
   if (!order.paid_at || order.state === "awaiting_payment" || order.state === "draft") {
     return "awaiting_payment";
   }
-  const repRow = (
-    await db.query<{ published_version: number | null }>(
-      `SELECT published_version FROM reports WHERE order_id = $1 LIMIT 1`,
-      [order.id],
+  const delivery = (
+    await db.query<{ legacy_published: boolean; has_release: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM reports WHERE order_id = $1 AND published_version IS NOT NULL
+       ) AS legacy_published, EXISTS (
+         SELECT 1 FROM report_publish_releases WHERE order_id = $1 AND org_id = $2
+           AND release_kind = 'initial_delivery'
+       ) AS has_release`,
+      [order.id, order.org_id],
     )
   ).rows[0];
-  if (repRow?.published_version != null) {
+  if (delivery?.legacy_published || (delivery?.has_release && order.report_published_at)) {
     return "report_ready";
   }
   const pendingActionCount = Number(
@@ -400,20 +411,10 @@ async function computeSendItemsStatus(db: DB, order: { id: string; org_id: strin
   if (order.state === "closed") {
     return "closed";
   }
+  if (delivery?.has_release) {
+    return "partial_report_ready";
+  }
   if (["inspecting", "qa_review", "queued", "samples_ready"].includes(order.state)) {
-    const taskStats = (
-      await db.query<{ total: number; approved: number }>(
-        `SELECT count(*)::int AS total,
-                count(*) FILTER (WHERE it.state = 'QA_APPROVED')::int AS approved
-         FROM inspection_tasks it
-         JOIN order_lines ol ON ol.id = it.order_line_id
-         WHERE ol.order_id = $1 AND it.state <> 'VOID'`,
-        [order.id],
-      )
-    ).rows[0];
-    if ((taskStats?.approved ?? 0) > 0 && (taskStats?.approved ?? 0) < (taskStats?.total ?? 0)) {
-      return "partial_report_ready";
-    }
     return "in_inspection";
   }
   const pkgStats = (
@@ -655,18 +656,19 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
       org_id: string;
       state: string;
       paid_at: string | null;
+      report_published_at: string | null;
       commerce_cart_id: string | null;
       customer_notes: string | null;
       created_at: string;
     }>(
-      `SELECT id, public_no, org_id, state, paid_at, commerce_cart_id, customer_notes, created_at
+      `SELECT id, public_no, org_id, state, paid_at, report_published_at, commerce_cart_id, customer_notes, created_at
        FROM orders WHERE id = $1 AND org_id = $2`,
       [orderId, orgId],
     )
   ).rows[0];
   guard(order, "NOT_FOUND", "Order not found.", 404);
 
-  if (!order.paid_at) {
+  if (!order.paid_at || order.state === "awaiting_payment" || order.state === "draft") {
     const rcv = await resolveAuthoritativeReceivingContext(db, orgId, actor.id);
     return {
       unlocked: false,
@@ -877,7 +879,9 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
       paid_at: order.paid_at,
       send_items_status: sendItemsStatus,
       next_step_cta:
-        sendItemsStatus === "report_ready"
+        sendItemsStatus === "partial_report_ready"
+          ? "View available reports while remaining items are processed"
+          : sendItemsStatus === "report_ready"
           ? "View report & arrange disposition"
           : sendItemsStatus === "action_required"
             ? "Resolve pending action items"
