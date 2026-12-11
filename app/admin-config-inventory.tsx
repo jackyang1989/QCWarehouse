@@ -313,6 +313,7 @@ export function GlobalConfigInventoryDesk({ onSaved }: { onSaved?: () => void })
                 </Tag>
               </strong>
               <small>配置/能力指纹：{String(comm.data.live_fingerprint ?? "").slice(0, 12)}…</small>
+              <small>指定业务负责人：{comm.data.business_owner_user_id ?? "待双人审批指定"}</small>
             </div>
             <div className="metric">
               <span>缺失前置项</span>
@@ -353,15 +354,20 @@ export function GlobalConfigInventoryDesk({ onSaved }: { onSaved?: () => void })
           >
             <div className="grid two">
               <Field name="package_code" label="候选审批包编号" required />
-              <Field name="shift_trial_evidence_ref" label="TASK-240 实仓班次实证编号（获批必填）" />
+              <Select name="shift_trial_evidence_ref" label="已复核 TASK-240 班次（批准前绑定）" required={false}
+                choices={(comm.data.verified_shift_choices ?? []).map((shift: Row) => ({
+                  id: shift.id, label: `${stamp(shift.reviewed_at)} · ${String(shift.candidate_git_sha).slice(0, 8)} · ${shift.id}`,
+                }))} />
             </div>
-            <Field name="decision_note" label="准备说明（可选）" />
+            <Field name="decision_note" label="准备说明（可选）" required={false} />
           </Form>
           <Table
             headers={["候选包编号", "审批态", "生产态", "指纹前缀", "缺失前置", "时间", "业务负责人独立审批（需 MFA + SoD）"]}
             rows={(comm.data.packages ?? []).map((p: Row) => [
               <span key={p.id} className="code">{p.package_code}</span>,
-              <Tag key="ds" tone={p.decision_state === "BUSINESS_APPROVED" ? "green" : p.decision_state === "REJECTED" ? "red" : "yellow"}>{p.decision_state}</Tag>,
+              <Tag key="ds" tone={p.decision_state === "BUSINESS_APPROVED" && !comm.data?.config_drift_detected ? "green" : p.decision_state === "REJECTED" ? "red" : "yellow"}>
+                {p.decision_state === "BUSINESS_APPROVED" && comm.data?.config_drift_detected ? "需重新审批" : p.decision_state}
+              </Tag>,
               <Tag key="ps" tone="gray">{p.production_release_state}</Tag>,
               <span key="fp" className="code">{String(p.config_capability_fingerprint ?? "").slice(0, 10)}</span>,
               `${Array.isArray(p.missing_prerequisites_json) ? p.missing_prerequisites_json.length : 0} 项`,
@@ -387,10 +393,8 @@ export function GlobalConfigInventoryDesk({ onSaved }: { onSaved?: () => void })
               run={async (f) => {
                 const decision = text(f, "decision") === "reject" ? "reject" : "approve";
                 const payload: Record<string, unknown> = { decision };
-                const shiftRef = text(f, "shift_trial_evidence_ref").trim();
                 const att = text(f, "business_owner_attestation").trim();
                 const note = text(f, "decision_note").trim();
-                if (shiftRef) payload.shift_trial_evidence_ref = shiftRef;
                 if (att) payload.business_owner_attestation = att;
                 if (note) payload.decision_note = note;
                 const out = await request(
@@ -413,19 +417,20 @@ export function GlobalConfigInventoryDesk({ onSaved }: { onSaved?: () => void })
                     { id: "reject", label: "驳回（REJECTED，须填写说明）" },
                   ]}
                 />
-                <Field
-                  name="shift_trial_evidence_ref"
-                  label="TASK-240 实仓班次实证编号"
-                  value={String(selectedCommPkg.shift_trial_evidence_ref ?? "")}
-                />
+                <div>
+                  <div>TASK-240 班次证据：{selectedCommPkg.task240_shift_verification_id ?? "未绑定"}</div>
+                  <div>R06 快照：{selectedCommPkg.r06_snapshot_id ?? "未绑定"}</div>
+                </div>
               </div>
               <Field
                 name="business_owner_attestation"
                 label="业务负责人确认声明（批准必填，>= 12 字符）"
+                required={false}
               />
               <Field
                 name="decision_note"
                 label="审批/驳回说明（驳回必填，>= 5 字符）"
+                required={false}
               />
             </Form>
           )}

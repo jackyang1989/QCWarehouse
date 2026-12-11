@@ -1002,7 +1002,7 @@ export async function runFreightQuoteEngine(
                 t.carrier_code, t.carrier_name_zh, t.carrier_name_en, t.public_visible
          from freight_rate_template_versions v
          join freight_rate_templates t on t.id = v.template_id
-         where v.id = $1 and v.status = 'published' and coalesce(v.effective_at, v.published_at) <= now() and t.status = 'active'`,
+         where v.id = $1 and ${EFFECTIVE_FREIGHT_VERSION_SQL} and t.status = 'active'`,
         [input.template_version_id],
       )
     ).rows[0];
@@ -1015,7 +1015,7 @@ export async function runFreightQuoteEngine(
                 t.carrier_code, t.carrier_name_zh, t.carrier_name_en, t.public_visible
          from freight_rate_template_versions v
          join freight_rate_templates t on t.id = v.template_id
-         where ${filterSql} and v.status = 'published' and coalesce(v.effective_at, v.published_at) <= now() and t.status = 'active'
+         where ${filterSql} and ${EFFECTIVE_FREIGHT_VERSION_SQL} and t.status = 'active'
          order by v.version desc limit 1`,
         filterParams,
       )
@@ -1517,6 +1517,8 @@ export async function runFreightQuoteEngine(
 
   return stripSensitiveFreightCostFields(payload, opts.include_cost);
 }
+
+export const EFFECTIVE_FREIGHT_VERSION_SQL = "v.status = 'published' and coalesce(v.effective_at, v.published_at) <= now()";
 
 export async function listPublicFreightTemplates(db: Pick<DB, "query">, includePrivateOrCost = false) {
   const { rows } = await db.query(

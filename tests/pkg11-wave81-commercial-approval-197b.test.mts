@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
@@ -21,7 +21,8 @@ process.env.DATABASE_URL = target;
 process.env.QCW_DEMO = "1";
 process.env.NODE_ENV = "test";
 
-const { pool } = await import("../packages/db");
+const { pool, transaction } = await import("../packages/db");
+const { importVerifiedTask240Shift } = await import("../packages/core/task240-shift-evidence");
 const { appOrigin } = await import("../packages/core/auth");
 const { handle } = await import("../packages/core/http");
 const { FIXED_I18N_RESOURCES } = await import("../packages/core/i18n/messages");
@@ -108,6 +109,7 @@ async function createStaff(roles: string[], prefix: string, withMfa = true) {
 
 let ownerA: Awaited<ReturnType<typeof createStaff>>;
 let ownerB: Awaited<ReturnType<typeof createStaff>>;
+let otherAdmin: Awaited<ReturnType<typeof createStaff>>;
 let ownerNoMfa: Awaited<ReturnType<typeof createStaff>>;
 let financeStaff: Awaited<ReturnType<typeof createStaff>>;
 let reviewerStaff: Awaited<ReturnType<typeof createStaff>>;
@@ -115,6 +117,8 @@ let inspectorStaff: Awaited<ReturnType<typeof createStaff>>;
 let whId = "";
 let r06CampId = "";
 let rux10RunId = "";
+let r06SnapshotId = "";
+let verifiedShiftId = "";
 
 before(async () => {
   await resetTestPublicSchema(pool);
@@ -127,6 +131,7 @@ before(async () => {
 
   ownerA = await createStaff(["super_admin"], "own81a", true);
   ownerB = await createStaff(["super_admin"], "own81b", true);
+  otherAdmin = await createStaff(["super_admin"], "alt81", true);
   ownerNoMfa = await createStaff(["super_admin"], "own81nomfa", false);
   financeStaff = await createStaff(["finance"], "fin81", true);
   reviewerStaff = await createStaff(["reviewer"], "rev81", true);
@@ -152,6 +157,8 @@ test("T81-1: incomplete prerequisites honestly report PENDING_BUSINESS_OWNER_APP
   assert.equal(ov.body.all_prerequisites_met, false);
   const codes = ov.body.missing_prerequisites.map((m: { code: string }) => m.code);
   assert(codes.includes("MISSING_REAL_R06_PHYSICAL_TRIAL"));
+  assert(codes.includes("MISSING_DESIGNATED_BUSINESS_OWNER"));
+  assert(codes.includes("MISSING_VERIFIED_TASK240_SHIFT"));
   assert(codes.includes("MISSING_PASSING_RUX10_PREFLIGHT"));
 
   // Preparing a DRAFT_CANDIDATE works even before real trials (does not block isolated prep!)
@@ -169,7 +176,7 @@ test("T81-1: incomplete prerequisites honestly report PENDING_BUSINESS_OWNER_APP
     `/staff/admin/commercial-approval/packages/${draft.body.package.id}/decide`,
     {
       decision: "approve",
-      shift_trial_evidence_ref: "SHIFT-240-PILOT-01",
+      shift_trial_evidence_ref: randomUUID(),
       business_owner_attestation: "Business owner reviewed all real warehouse figures.",
     },
     "POST",
@@ -248,12 +255,27 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
     [randomUUID(), sha256("gold-w81"), ownerA.id, ownerB.id],
   );
 
-  // Active domestic freight template
+  // A running template and a future version alone must not count as effective freight.
+  const freightTemplateId = randomUUID();
   await pool.query(
     `INSERT INTO freight_rate_templates (id, code, name_zh, name_en, carrier_code, carrier_name_zh, carrier_name_en, service_tier, billing_mode, parcel_scope, status, created_by, updated_by)
      VALUES ($1, 'frt_w81_sf', 'W81顺丰模板', 'W81 SF Template', 'shunfeng', '顺丰', 'SF Express', 'standard_express', 'actual_weight_kg', 'per_parcel', 'active', $2, $2)
      ON CONFLICT (code) DO NOTHING`,
-    [randomUUID(), ownerA.id],
+    [freightTemplateId, ownerA.id],
+  );
+  const futureFreightId = randomUUID();
+  await pool.query(
+    `INSERT INTO freight_rate_template_versions (id, template_id, version, status, billing_mode, effective_at, created_by, published_by, published_at)
+     VALUES ($1, $2, 2, 'published', 'actual_weight_kg', now() + interval '2 days', $3, $4, now())`,
+    [futureFreightId, freightTemplateId, ownerA.id, ownerB.id],
+  );
+  const freightBlocked = await ownerA.client.fetch("/staff/admin/commercial-approval/overview");
+  assert(freightBlocked.body.missing_prerequisites.some((m: { code: string }) => m.code === "MISSING_EFFECTIVE_FREIGHT_VERSION"));
+  const currentFreightId = randomUUID();
+  await pool.query(
+    `INSERT INTO freight_rate_template_versions (id, template_id, version, status, billing_mode, effective_at, created_by, published_by, published_at)
+     VALUES ($1, $2, 1, 'published', 'actual_weight_kg', now() - interval '1 day', $3, $4, now())`,
+    [currentFreightId, freightTemplateId, ownerA.id, ownerB.id],
   );
 
   // Published report template version
@@ -288,6 +310,21 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
     [randomUUID()],
   );
 
+  await pool.query(
+    `INSERT INTO terms_versions (id, kind, version, effective_at, content_md, content_hash)
+     VALUES ($1, 'terms', 'zz-draft', NULL, 'Unpublished draft', $3),
+            ($2, 'privacy', 'zz-future', now() + interval '1 day', 'Future policy', $4)`,
+    [randomUUID(), randomUUID(), sha256("draft-81"), sha256("future-81")],
+  );
+  const configKey = "commercial.business_owner_user_id";
+  const ownerDraft = await ownerA.client.fetch(`/staff/admin/config/${configKey}`, {
+    value: ownerB.id, change_reason: "Designate the independent business owner for the warehouse rollout",
+  }, "PUT", 200);
+  assert.equal(ownerDraft.body.published_immediately, false);
+  const ownerApprovalPath = `/staff/admin/config/${configKey}/versions/${ownerDraft.body.version.id}/approve`;
+  await ownerA.client.fetch(ownerApprovalPath, {}, "POST", 403);
+  await otherAdmin.client.fetch(ownerApprovalPath, { note: "Verify designated owner identity" }, "POST", 200);
+
   // Real R06 physical trial campaign (READY_FOR_197B_BUSINESS_REVIEW) + Passing RUX10 preflight
   r06CampId = randomUUID();
   await pool.query(
@@ -298,6 +335,68 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
                10, 3, 'running', 'READY_FOR_197B_BUSINESS_REVIEW', 'TASK-197B', $3)`,
     [r06CampId, whId, ownerA.id],
   );
+  const beforeSnapshot = await ownerA.client.fetch("/staff/admin/commercial-approval/overview");
+  assert(beforeSnapshot.body.missing_prerequisites.some((m: { code: string }) => m.code === "MISSING_REAL_R06_PHYSICAL_TRIAL"));
+  assert.deepEqual(beforeSnapshot.body.domain_summary.privacy_and_legal_terms.terms_versions.map((p: { version: string }) => p.version), ["99", "99"]);
+  assert.deepEqual(beforeSnapshot.body.domain_summary.freight_and_warehouses.freight_rate_template_versions.map((p: { id: string }) => p.id), [currentFreightId]);
+
+  // Synthetic fixture in the isolated test DB exercises the real evidence constraints and signature verifier.
+  const shiftId = randomUUID();
+  const stationId = randomUUID();
+  const startedAt = new Date(Date.now() - 9 * 3600_000).toISOString();
+  const endedAt = new Date(Date.now() - 3600_000).toISOString();
+  const reviewedAt = new Date(Date.now() - 10_000).toISOString();
+  await pool.query(
+    `INSERT INTO workstations (id, warehouse_id, station_code, station_type, name_zh, name_en, status)
+     VALUES ($1,$2,'W81-TEST','B_inspection_shoot','隔离夹具工位','Isolated Test Station','active')`,
+    [stationId, whId],
+  );
+  await pool.query(
+    `INSERT INTO staff_work_shifts (id, warehouse_id, user_id, workstation_id, shift_date, shift_code,
+       start_time, end_time, available_minutes, status)
+     VALUES ($1,$2,$3,$4,($5::timestamptz AT TIME ZONE 'Asia/Shanghai')::date,'W81-FIXTURE','08:00','16:00',480,'completed')`,
+    [shiftId, whId, inspectorStaff.id, stationId, startedAt],
+  );
+  await pool.query(
+    `INSERT INTO labor_verification_observations (campaign_id, warehouse_id, workstation_id, operator_id, recorded_by,
+       activity_code, provenance, physical_sample_ref, active_labor_seconds, total_lead_seconds, observed_at, created_at)
+     VALUES ($1,$2,$3,$4,$5,'photo_capture','measured_field','W81-ISOLATED-FIXTURE',120,120,$6,$6)`,
+    [r06CampId, whId, stationId, inspectorStaff.id, ownerA.id, startedAt],
+  );
+  r06SnapshotId = randomUUID();
+  await pool.query(
+    `INSERT INTO labor_verification_snapshots (id,campaign_id,warehouse_id,snapshot_seq,total_observations,field_observations,readiness_verdict,computed_by,computed_at)
+     VALUES ($1,$2,$3,1,1,1,'READY_FOR_197B_BUSINESS_REVIEW',$4,$5)`,
+    [r06SnapshotId, r06CampId, whId, ownerA.id, reviewedAt],
+  );
+  const signer = generateKeyPairSync("ed25519");
+  const manifest = {
+    task: "TASK-240", verdict: "verified_real_shift", shift_id: shiftId, r06_snapshot_id: r06SnapshotId,
+    reviewer_user_id: reviewerStaff.id, trial_report_sha256: sha256("isolated W81 fixture"),
+    candidate_git_sha: "a".repeat(40), started_at: startedAt, ended_at: endedAt, reviewed_at: reviewedAt,
+  };
+  const bytes = Buffer.from(JSON.stringify(manifest));
+  const originalKey = process.env.TASK240_REVIEW_PUBLIC_KEY;
+  const originalReviewer = process.env.TASK240_INDEPENDENT_REVIEWER_ID;
+  process.env.TASK240_REVIEW_PUBLIC_KEY = signer.publicKey.export({ type: "spki", format: "pem" }).toString();
+  process.env.TASK240_INDEPENDENT_REVIEWER_ID = reviewerStaff.id;
+  try {
+    const detached = sign(null, bytes, signer.privateKey).toString("base64url");
+    await assert.rejects(() => transaction((db) => importVerifiedTask240Shift(db,
+      Buffer.from(JSON.stringify({ ...manifest, candidate_git_sha: "b".repeat(40) })), detached)),
+      (e: { code?: string }) => e.code === "TASK240_EVIDENCE_INVALID");
+    const wrongShift = Buffer.from(JSON.stringify({ ...manifest, shift_id: randomUUID() }));
+    await assert.rejects(() => transaction((db) => importVerifiedTask240Shift(db, wrongShift,
+      sign(null, wrongShift, signer.privateKey).toString("base64url"))), (e: { code?: string }) => e.code === "TASK240_EVIDENCE_INVALID");
+    const record = await transaction((db) => importVerifiedTask240Shift(db, bytes, detached));
+    verifiedShiftId = record.id;
+    assert.equal((await transaction((db) => importVerifiedTask240Shift(db, bytes, detached))).id, verifiedShiftId);
+  } finally {
+    if (originalKey === undefined) delete process.env.TASK240_REVIEW_PUBLIC_KEY;
+    else process.env.TASK240_REVIEW_PUBLIC_KEY = originalKey;
+    if (originalReviewer === undefined) delete process.env.TASK240_INDEPENDENT_REVIEWER_ID;
+    else process.env.TASK240_INDEPENDENT_REVIEWER_ID = originalReviewer;
+  }
   const preRes = await financeStaff.client.fetch(
     "/staff/admin/profit-analytics/preflight-rux10",
     {
@@ -329,7 +428,7 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
       package_code: "COMM_CAND_W81_ISO",
       r06_campaign_id: isoCampId,
       rux10_preflight_id: rux10RunId,
-      shift_trial_evidence_ref: "TASK-240-SHIFT-8H-SZ-ISO",
+      shift_trial_evidence_ref: verifiedShiftId,
     },
     "POST",
     201,
@@ -356,7 +455,7 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
       package_code: "COMM_CAND_W81_V1",
       r06_campaign_id: r06CampId,
       rux10_preflight_id: rux10RunId,
-      shift_trial_evidence_ref: "TASK-240-SHIFT-8H-SZ-01",
+      shift_trial_evidence_ref: verifiedShiftId,
     },
     "POST",
     201,
@@ -387,6 +486,14 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
     403,
   );
 
+  const wrongOwner = await otherAdmin.client.fetch(`/staff/admin/commercial-approval/packages/${pkgId}/decide`, {
+    decision: "approve", business_owner_attestation: "An unrelated super administrator cannot approve.",
+  }, "POST", 403);
+  assert.equal(wrongOwner.body.error.code, "COMMERCIAL_APPROVAL_DESIGNATED_OWNER_REQUIRED");
+  const swapped = await ownerB.client.fetch(`/staff/admin/commercial-approval/packages/${pkgId}/decide`, {
+    decision: "approve", shift_trial_evidence_ref: randomUUID(), business_owner_attestation: "Evidence cannot be swapped on this package.",
+  }, "POST", 409);
+  assert.equal(swapped.body.error.code, "COMMERCIAL_APPROVAL_PREREQUISITES_INCOMPLETE");
   // Distinct Owner (ownerB) with fresh MFA approves -> BUSINESS_APPROVED, production remains PRODUCTION_NOT_READY!
   const appRes = await ownerB.client.fetch(
     `/staff/admin/commercial-approval/packages/${pkgId}/decide`,
@@ -405,6 +512,19 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
   const ovAfter = await ownerA.client.fetch("/staff/admin/commercial-approval/overview");
   assert.equal(ovAfter.body.effective_commercial_status, "BUSINESS_APPROVED_READY_FOR_OFFICIAL_CONFIG");
   assert.equal(ovAfter.body.config_drift_detected, false);
+  assert.equal(ovAfter.body.active_approved_package.business_owner_user_id, ownerB.id);
+  assert.equal(ovAfter.body.active_approved_package.r06_snapshot_id, r06SnapshotId);
+  assert.equal(ovAfter.body.active_approved_package.task240_shift_verification_id, verifiedShiftId);
+  await pool.query(
+    `INSERT INTO commercial_approval_packages(package_code, config_capability_fingerprint, domain_snapshots_json, prepared_by, created_at)
+     SELECT 'HISTORY_DRAFT_' || seq, repeat('a',64), '{}'::jsonb, $1, now() + make_interval(secs => seq)
+     FROM generate_series(1, 26) seq`, [ownerA.id],
+  );
+  const afterHistory = await ownerA.client.fetch("/staff/admin/commercial-approval/overview");
+  assert.equal(afterHistory.body.packages.length, 25);
+  assert(!afterHistory.body.packages.some((p: { id: string }) => p.id === pkgId));
+  assert.equal(afterHistory.body.active_approved_package.id, pkgId);
+  assert.equal(afterHistory.body.effective_commercial_status, "BUSINESS_APPROVED_READY_FOR_OFFICIAL_CONFIG");
 
   const readiness = await ownerB.client.fetch("/staff/admin/launch-readiness");
   assert.equal(readiness.body.effective_mode, "staging_only");
@@ -434,7 +554,7 @@ test("T81-3: config or capability change automatically invalidates BUSINESS_APPR
       package_code: "COMM_CAND_W81_STALE",
       r06_campaign_id: r06CampId,
       rux10_preflight_id: rux10RunId,
-      shift_trial_evidence_ref: "TASK-240-SHIFT-8H-SZ-02",
+      shift_trial_evidence_ref: verifiedShiftId,
     },
     "POST",
     201,
@@ -459,6 +579,22 @@ test("T81-3: config or capability change automatically invalidates BUSINESS_APPR
     409,
   );
   assert.equal(driftReject.body.error.code, "COMMERCIAL_CONFIG_DRIFT_DETECTED");
+  await pool.query(`UPDATE warehouses SET allow_dispatch = true WHERE id = $1`, [whId]);
+  const overviewRestored = await ownerA.client.fetch("/staff/admin/commercial-approval/overview");
+  assert.equal(overviewRestored.body.effective_commercial_status, "BUSINESS_APPROVED_READY_FOR_OFFICIAL_CONFIG");
+  await pool.query(
+    `INSERT INTO labor_verification_snapshots (campaign_id, warehouse_id, snapshot_seq, total_observations, field_observations, readiness_verdict, computed_by)
+     SELECT campaign_id, warehouse_id, 2, total_observations, field_observations, readiness_verdict, computed_by
+     FROM labor_verification_snapshots WHERE id = $1`, [r06SnapshotId],
+  );
+  const recomputed = await ownerA.client.fetch("/staff/admin/commercial-approval/overview");
+  assert.equal(recomputed.body.active_approved_package.r06_snapshot_id, r06SnapshotId);
+  assert.equal(recomputed.body.effective_commercial_status, "REAPPROVAL_REQUIRED_CONFIG_DRIFT");
+  assert(recomputed.body.missing_prerequisites.some((m: { code: string }) => m.code === "MISSING_VERIFIED_TASK240_SHIFT"));
+  const staleSnapshot = await ownerB.client.fetch(`/staff/admin/commercial-approval/packages/${staleDraft.body.package.id}/decide`, {
+    decision: "approve", business_owner_attestation: "The candidate cannot use a superseded snapshot.",
+  }, "POST", 409);
+  assert.equal(staleSnapshot.body.error.code, "COMMERCIAL_CONFIG_DRIFT_DETECTED");
 });
 
 test("T81-4: DB invariants block fake PRODUCTION_APPROVED, self-approval, and immutable mutations (55000)", async () => {
@@ -475,13 +611,18 @@ test("T81-4: DB invariants block fake PRODUCTION_APPROVED, self-approval, and im
   for (const sql of [
     `UPDATE commercial_approval_packages SET business_owner_attestation = 'tampered attestation text' WHERE id = $1`,
     `UPDATE commercial_approval_packages SET decision_state = 'SUPERSEDED', decision_note = 'tampered note' WHERE id = $1`,
+    `UPDATE commercial_approval_packages SET r06_snapshot_id = NULL WHERE id = $1`,
     `DELETE FROM commercial_approval_packages WHERE id = $1`,
   ]) {
     await assert.rejects(pool.query(sql, [activePkg.id]), (e: { code?: string }) => e.code === "55000");
   }
+  await assert.rejects(
+    pool.query(`UPDATE task240_shift_verifications SET trial_report_sha256 = repeat('1', 64) WHERE id = $1`, [verifiedShiftId]),
+    (e: { code?: string }) => e.code === "55000",
+  );
 });
 
-test("T81-5: RBAC boundaries, bilingual error codes (506 fixed keys), and protected admin tabs", async () => {
+test("T81-5: RBAC boundaries, bilingual approval errors, and protected admin tabs", async () => {
   // finance & reviewer can read overview, cannot prepare or decide
   const finOv = await financeStaff.client.fetch("/staff/admin/commercial-approval/overview");
   assert.equal(finOv.body.production_release_state, "PRODUCTION_NOT_READY");

@@ -55,7 +55,7 @@ export const GLOBAL_CONFIG_INVENTORY_DOMAINS: readonly ConfigDomainDefinition[] 
     admin_page_code: "PAGE-M31",
     admin_route: "/admin/legal",
     authoritative_tables: ["legal_entities", "terms_versions", "app_config"],
-    app_config_keys: ["site.accepting_orders", "site.maintenance_notice", "site.maintenance_mode", "legal.entity"],
+    app_config_keys: ["site.accepting_orders", "site.maintenance_notice", "site.maintenance_mode", "legal.entity", "commercial.business_owner_user_id"],
     visible_roles: ["super_admin", "finance", "support"],
     editable_roles: ["super_admin"],
     contains_secrets: false,
@@ -67,6 +67,7 @@ export const GLOBAL_CONFIG_INVENTORY_DOMAINS: readonly ConfigDomainDefinition[] 
       { field_id: "site.accepting_orders", name_zh: "全站开放新单提交开关", name_en: "Site Accepting New Orders", type: "boolean", scope: "global", default_source: "default=true", is_secret: false, validation: "boolean; SoD dual super_admin" },
       { field_id: "site.maintenance_notice", name_zh: "全站维护公告配置", name_en: "Site Maintenance Notice", type: "json", scope: "global", default_source: "default disabled", is_secret: false, validation: "{ enabled, message_en, message_zh }" },
       { field_id: "legal_entities.status", name_zh: "运营法定主体状态", name_en: "Legal Entity Status", type: "enum", scope: "global", default_source: "seed 014", is_secret: false, validation: "draft|active|suspended|archived" },
+      { field_id: "commercial.business_owner_user_id", name_zh: "商业批准指定业务负责人", name_en: "Designated Business Approval Owner", type: "relation", scope: "global", default_source: "unassigned", is_secret: false, validation: "active super_admin user UUID or null; dual approval" },
     ],
   },
   {
@@ -721,6 +722,16 @@ export interface GovernedConfigDef {
 }
 
 export const GOVERNED_APP_CONFIG_DEFS: Record<string, GovernedConfigDef> = {
+  "commercial.business_owner_user_id": {
+    key: "commercial.business_owner_user_id",
+    domain_id: "entity_brand",
+    name_zh: "商业批准指定业务负责人",
+    name_en: "Designated Business Approval Owner",
+    requires_sod: true,
+    default_value: null,
+    schema: z.uuid().nullable(),
+    real_consumers: ["commercialApproval.prepareCommercialApprovalPackage", "commercialApproval.decideCommercialApprovalPackage"],
+  },
   "quotes.validity": {
     key: "quotes.validity",
     domain_id: "customer_quotes",
