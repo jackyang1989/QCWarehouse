@@ -15,6 +15,7 @@ import { assertWarehouseAccess } from "./label-templates";
 import { resolvePublishedMeasurementForProductType } from "./measurement-templates";
 import { purchasedMeasurement } from "./measurement-execution";
 import { convertMeasurementUnit } from "./measurement-units";
+import { assertWeighingEquipment, purchasedWeighing } from "./weighing-execution";
 import { staffAccess } from "./staff-access";
 import { sampleCodePattern } from "./portal-routes";
 import { assertItemsOutsideQuarantine } from "./storage";
@@ -182,15 +183,25 @@ async function lockedTask(db:DB,id:string) {
     where t.id=$1 for update of t,o`,[id]);
 }
 
-function executionTemplate(task: {
-  content?: unknown; commerce_cart_id?: unknown; line_attributes?: unknown; compiled_modules?: unknown;
-}) {
+type TaskModuleScope = { commerce_cart_id?: unknown; line_attributes?: unknown; compiled_modules?: unknown };
+
+function taskHasDimensionalChecks(task: TaskModuleScope) {
+  if (!task.commerce_cart_id || (purchasedWeighing(task.line_attributes) === undefined && !purchasedMeasurement(task.line_attributes))) return true;
+  return Array.isArray(task.compiled_modules) && task.compiled_modules.includes("M02");
+}
+
+function executionTemplate(task: TaskModuleScope & { content?: unknown }) {
   const template = templateSchema.parse(task.content);
   const purchase = task.commerce_cart_id ? purchasedMeasurement(task.line_attributes) : undefined;
-  if (!purchase) return template;
-  const checks = template.checks.filter(check => check.type !== "number" || !["cm", "in", "inch", "mm"].includes(check.unit ?? ""));
-  const hasMeasurement = Array.isArray(task.compiled_modules) && task.compiled_modules.includes("M02");
-  if (hasMeasurement) {
+  const weighing = task.commerce_cart_id ? purchasedWeighing(task.line_attributes) : undefined;
+  if (!purchase && weighing === undefined) return template;
+  const dimensional = taskHasDimensionalChecks(task);
+  const checks = template.checks.filter(check =>
+    (weighing === undefined || check.key !== "unit_weight_g") &&
+    ((!purchase && dimensional) || check.type !== "number" || !["cm", "in", "inch", "mm"].includes(check.unit ?? "")),
+  );
+  const modules = Array.isArray(task.compiled_modules) ? task.compiled_modules : [];
+  if (purchase && modules.includes("M02")) {
     for (const point of purchase.points) {
       checks.push({
         key: point.point_id, label: point.name_en, zh: point.name_zh,
@@ -200,6 +211,7 @@ function executionTemplate(task: {
       });
     }
   }
+  if (weighing && modules.includes("M05")) checks.push(weighing.check);
   return { ...template, checks };
 }
 
@@ -263,6 +275,8 @@ export async function evaluateCompleteness(
 ):Promise<{ok:boolean;missing:MissingCompletenessItem[]}> {
   const template=executionTemplate(t);
   const fixedPointIds = new Set(t.commerce_cart_id ? purchasedMeasurement(t.line_attributes)?.points.map(point => point.point_id) : []);
+  const weighing = t.commerce_cart_id ? purchasedWeighing(t.line_attributes) : undefined;
+  if (weighing) fixedPointIds.add(weighing.check.key);
   const members=await components(db,t);
   const attrs:Record<string,unknown>={
     ...(typeof t.line_attributes==="object"&&t.line_attributes?t.line_attributes as Record<string,unknown>:{}),
@@ -722,7 +736,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     }
   }
   const measurementScope = t.commerce_cart_id ? purchasedMeasurement(t.line_attributes) : undefined;
-  const assignedMeasurement = !measurementScope || taskCompiledModules.includes("M02");
+  const assignedMeasurement = taskHasDimensionalChecks(t);
   const frozenMeasVersionId=measurementScope?.template_version_id ?? (typeof t.measurement_template_version_id==="string"&&t.measurement_template_version_id.trim()
     ? t.measurement_template_version_id.trim()
     : null);
@@ -1011,6 +1025,11 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
   }
   const blocked=(await db.query("select 1 from order_blocks where order_id=$1 and resolved_at is null limit 1",[t.order_id])).rowCount;
   guard(t.state==="READY" && ["queued","inspecting"].includes(t.order_state) && !blocked,"TASK_UNAVAILABLE","The task is already claimed or blocked.");
+  const weighing = t.commerce_cart_id ? purchasedWeighing(t.line_attributes) : undefined;
+  if (weighing) {
+    guard(t.compiled_batch_id, "WEIGHING_SCOPE_UNAVAILABLE", "Compile the purchased weighing allocation before beginning this order line.", 409);
+    if (t.compiled_modules?.includes("M05")) await assertWeighingEquipment(db, t.warehouse_id ?? null, weighing);
+  }
   await assertTaskItemsOutsideQuarantine(db,t);
   const ref=(await db.query(`select r.id from inspection_groups g join reference_samples r on r.id=g.reference_id
     where g.id=$1 and (r.state<>'active' or r.expires_at<=now())`,[t.group_id])).rowCount;
@@ -1029,7 +1048,7 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
   let frozenMeasurementVersionId:string|null= scope
     ? (t.compiled_modules?.includes("M02") ? scope.template_version_id : null)
     : typeof t.measurement_template_version_id==="string" ? t.measurement_template_version_id : null;
-  if(!scope && !frozenMeasurementVersionId && ptCode) {
+  if(!scope && !frozenMeasurementVersionId && ptCode && taskHasDimensionalChecks(t)) {
     const resolvedMeas=await resolvePublishedMeasurementForProductType(db,ptCode);
     if(resolvedMeas && typeof (resolvedMeas as Record<string,unknown>).measurement_template_version_id==="string") {
       frozenMeasurementVersionId=String((resolvedMeas as Record<string,unknown>).measurement_template_version_id);
@@ -1070,6 +1089,11 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
   guard(!t.paused_at,"TASK_PAUSED","This task is currently paused or undergoing handover.");
   guard(t.state==="IN_PROGRESS" && t.assignee_id===actor.id && t.order_state==="inspecting","TASK_UNAVAILABLE","This task is not assigned to you.");
   const template=executionTemplate(t),members=await components(db,t);
+  const weighing = t.commerce_cart_id ? purchasedWeighing(t.line_attributes) : undefined;
+  if (weighing && t.compiled_modules?.includes("M05") &&
+    results.some(value => value.item_key === weighing.check.key && value.status === "RECORDED")) {
+    await assertWeighingEquipment(db, t.warehouse_id ?? null, weighing);
+  }
   guard(results.length<=300,"RESULT_LIMIT","Save fewer results at once.",422);
   const touchedKeys=new Set<string>();
   for(const value of results) {
@@ -1079,6 +1103,10 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
     if(value.status==="RECORDED") {
       const expectedJsType=check.type==="text"?"string":check.type;
       guard(typeof value.typed_value===expectedJsType && (check.unit??undefined)===(value.unit??undefined),"RESULT_INVALID","Enter the configured value type and unit.",422);
+      if (weighing?.check.key === check.key) {
+        guard(typeof value.typed_value === "number" && Number.isFinite(value.typed_value) && value.typed_value > 0,
+          "RESULT_INVALID", "Enter a positive measured mass in the configured unit.", 422);
+      }
     }
     if(["NOT_TESTED","NOT_APPLICABLE","BLOCKED"].includes(value.status)) {
       guard(value.typed_value==null && Boolean(value.reason?.trim()),"RESULT_INVALID","Provide a reason when a check is not tested, not applicable, or blocked.",422);

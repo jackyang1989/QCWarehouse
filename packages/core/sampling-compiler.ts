@@ -6,6 +6,7 @@ import { hasDeclaredVariant, matchesDeclaredVariant, type VariantAllocations } f
 import { assertBenchmarkCallableForMatching, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { businessDeadline, parseDateList } from "./orders";
+import { purchasedWeighing } from "./weighing-execution";
 
 export const SAMPLING_METHODS = [
   "full",
@@ -252,7 +253,7 @@ async function loadLineScopeContext(
   const declaredVariants: Record<string, unknown>[] = usesVariantAllocation
     ? (line.attributes?.expected_lines ?? []).filter(hasDeclaredVariant)
     : [];
-  if (usesVariantAllocation) {
+  if (Array.isArray(frozenCoverages) && (usesVariantAllocation || purchasedWeighing(line.attributes) !== undefined)) {
     moduleCoverages = frozenCoverages;
   } else if (effectiveGroupId) {
     const covRows = (
@@ -1936,7 +1937,7 @@ export async function compileSamplingPlanBatch(
     for (const mod of sit.assigned_modules ?? []) allModules.add(String(mod));
   }
   const hasMeasurement = [...allModules].some((m) => /measure|dimension|weight/i.test(m));
-  const requiredDeviceRoles = hasMeasurement ? ["scanner", "camera", "scale"] : ["scanner", "camera"];
+  const requiredDeviceRoles = hasMeasurement || allModules.has("M05") ? ["scanner", "camera", "scale"] : ["scanner", "camera"];
   const requiredSkillCode = `${plan.category_code}:${plan.service_type}`;
 
   // Skill & Calibration Readiness Evaluation
@@ -2135,6 +2136,8 @@ export async function compileSamplingPlanBatch(
     boundAssignmentIds.push(assignId);
 
     if (plan.service_type === "inspection") {
+      const taskDeviceRoles = hasMeasurement || sit.assigned_modules?.includes("M05")
+        ? requiredDeviceRoles : ["scanner", "camera"];
       const existingTask = (
         await db.query<{ id: string; state: string }>(
           `SELECT id, state FROM inspection_tasks WHERE assignment_id = $1 AND state <> 'VOID' FOR UPDATE`,
@@ -2168,7 +2171,7 @@ export async function compileSamplingPlanBatch(
             plan.id,
             compiledBatch.id,
             sit.assigned_modules ?? ["base_inspection"],
-            requiredDeviceRoles,
+            taskDeviceRoles,
             calibrationReady,
             batchSlaDueAt,
           ],
@@ -2192,7 +2195,7 @@ export async function compileSamplingPlanBatch(
             plan.id,
             compiledBatch.id,
             sit.assigned_modules ?? ["base_inspection"],
-            requiredDeviceRoles,
+            taskDeviceRoles,
             calibrationReady,
             batchSlaDueAt,
           ],

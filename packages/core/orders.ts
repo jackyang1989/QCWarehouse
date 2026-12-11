@@ -13,7 +13,7 @@ import { assertSiteAcceptingOrders } from "./global-config-inventory";
 
 export const checkSchema = z.object({
   key:z.string().min(1).max(80), label:z.string().min(1).max(120), zh:z.string().min(1).max(120),
-  type:z.enum(["boolean","number","text"]), unit:z.string().optional(), method:z.string().min(1),
+  type:z.enum(["boolean","number","text"]), unit:z.string().optional(), method:z.string().min(1), method_zh:z.string().min(1).optional(),
   required:z.boolean().default(true), evidence:z.boolean().default(false),
   kind:z.enum(["measurement","observation","shot","order_shot"]).optional(),
   component:z.string().min(1).max(40).optional(),

@@ -652,6 +652,7 @@ export function buildCanonicalRenderDocument(params: {
   const rawResults = Array.isArray(facts.inspection_results)
     ? (facts.inspection_results as Array<Record<string, unknown>>)
     : [];
+  const includesWeighing = rawResults.some(result => result.weighing === true);
 
   const measurements: CanonicalMeasurementRow[] = [];
   const packagingItems: CanonicalMeasurementRow[] = [];
@@ -855,7 +856,7 @@ export function buildCanonicalRenderDocument(params: {
   const uninspectedQty = Number(samplingRaw.uninspected_custody_only_qty ?? 0);
   const hasPackagingModule =
     packagingItems.length > 0 ||
-    [...allModules].some((m) => m.includes("packag") || m.includes("label"));
+    [...allModules].some((m) => m === "m08" || m.includes("packag") || m.includes("label"));
 
   const flags: Record<SectionDisplayCondition, boolean> = {
     always: true,
@@ -884,7 +885,9 @@ export function buildCanonicalRenderDocument(params: {
     includedKeys.push(sec.key);
     includedSections.push({
       key: sec.key,
-      title: locale === "zh-CN" ? sec.title_zh : sec.title_en,
+      title: locale === "zh-CN" ? sec.title_zh
+        : includesWeighing && sec.key === "item_measurements" && sec.title_en === "Dimensional Measurements"
+          ? "Physical Measurements" : sec.title_en,
       display_condition: sec.display_condition,
       columns: sec.columns,
       photo_layout: sec.photo_layout,
@@ -1133,7 +1136,7 @@ export function renderReportHtml(
             `<tr><td>${escapeHtml(p.sample_code)}</td><td>${escapeHtml(p.point_key)}</td><td>${escapeHtml(p.actual_display)}</td></tr>`
           ).join("") +
           `</tbody></table>`
-        : `<p>${isZh ? "已按委托范围完成包装与标识核查。" : "Packaging and labeling verification completed per commissioned scope."}</p>`;
+        : `<p>${isZh ? "本报告无已记录的包装核查结果。" : "No packaging check results are recorded in this report."}</p>`;
     } else if (sec.key === "photo_evidence") {
       body = `<div class="photo-grid cols-${doc.page_config.photo_columns}">` +
         doc.photos.map((p) =>
@@ -1687,8 +1690,8 @@ export async function renderReportPdf(
       if (doc.packaging_items.length === 0) {
         drawTextLines(
           isZh
-            ? "已按委托范围完成包装与标识核查。"
-            : "Packaging and labeling module verified per commissioned scope.",
+            ? "本报告无已记录的包装核查结果。"
+            : "No packaging check results are recorded in this report.",
         );
       }
     } else if (sec.key === "photo_evidence") {

@@ -6,6 +6,7 @@ import { sanitizeSvgPure } from "../packages/core/svg-sanitizer-pure";
 import { EvidencePhotoEditorModal } from "./evidence-photo-editor";
 import { OperationNotes } from "./operation-notes";
 import { PcCaptureConsole } from "./pc-capture-console";
+import { useLocale } from "./locale-context";
 import {
   Action,
   DefectAnnotator,
@@ -92,6 +93,7 @@ function formatStateLabel(state: string): string {
 }
 
 export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; actor: Row }) {
+  const { locale } = useLocale();
   const { data, error, reload } = useLoad(`/staff/inspection-tasks/${id}`);
   const storageKey = `qcw_wb_queue_${actor?.id ?? "staff"}_${id}`;
 
@@ -879,12 +881,13 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                           <div>
-                            <strong>{c.zh ?? c.label}</strong>{" "}
-                            <span className="small muted code">({c.key}{c.unit ? `, ${c.unit}` : ""})</span>
+                            <strong>{c.method_zh && locale === "en-US" ? c.label : c.zh ?? c.label}</strong>{" "}
+                            <span className="small muted code">{c.method_zh ? c.unit : `(${c.key}${c.unit ? `, ${c.unit}` : ""})`}</span>
                           </div>
                           <Tag tone={TOLERANCE_TAGS[tolStatus] ?? "gray"}>{tolStatus}</Tag>
                         </div>
 
+                        {c.method_zh && <p className="small muted">{locale === "zh-CN" ? c.method_zh : c.method}</p>}
                         {pointState && (
                           <div className="small muted" style={{ marginTop: 4 }}>
                             目标：{pointState.target_value ?? "仅记录实测"} · 范围：[{pointState.min ?? "—"} ~ {pointState.max ?? "—"}] ·{" "}

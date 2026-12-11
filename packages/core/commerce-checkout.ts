@@ -14,6 +14,7 @@ import {
 } from "./commerce-cart";
 import { validateCommerceVariants, type VariantAllocations } from "./commerce-variants";
 import type { PurchasedMeasurement } from "./measurement-execution";
+import type { PurchasedWeighing } from "./weighing-execution";
 import { assertBenchmarkCallableForMatching } from "./golden-sample-contract";
 import { assertSiteAcceptingOrders } from "./global-config-inventory";
 import { stripeSettingsFromDb } from "./integrations";
@@ -185,6 +186,10 @@ function computeCommercialFingerprint(
       ...(groups.some(group => group.measurement_execution) ? {
         measurement_execution: groups.filter(group => group.measurement_execution)
           .map(group => ({ group_id: group.group_id, scope: group.measurement_execution })),
+      } : {}),
+      ...(groups.some(group => group.weighing_execution) ? {
+        weighing_execution: groups.filter(group => group.weighing_execution)
+          .map(group => ({ group_id: group.group_id, scope: group.weighing_execution })),
       } : {}),
     }),
   );
@@ -592,6 +597,7 @@ type FrozenGroupQuote = {
   subtotal_cents: number | null;
   priced_structure?: unknown[];
   measurement_execution?: PurchasedMeasurement;
+  weighing_execution?: PurchasedWeighing | null;
   variant_module_coverages?: Array<{ module_code: string; option_code: string; allocations: VariantAllocations }>;
 };
 
@@ -653,6 +659,7 @@ function buildOrderLinePayload(
       overlap_mode: mc.overlap_mode,
       unit_cents: Number(mc.unit_cents ?? 0),
       subtotal_cents: Number(mc.subtotal_cents ?? 0),
+      ...(typeof mc.pricing_snapshot?.option_code === "string" ? { option_code: mc.pricing_snapshot.option_code } : {}),
       ...(scopedCoverages.has(mc.module_code) ? {
         option_code: scopedCoverages.get(mc.module_code)!.option_code,
         variant_allocations: scopedCoverages.get(mc.module_code)!.allocations,
@@ -663,6 +670,7 @@ function buildOrderLinePayload(
     ...(grp.optional_po_ref ? { optional_po_ref: grp.optional_po_ref } : {}),
     ...(summaryGroup.priced_structure?.length ? { priced_structure: summaryGroup.priced_structure } : {}),
     ...(summaryGroup.measurement_execution ? { measurement_execution: summaryGroup.measurement_execution } : {}),
+    ...(summaryGroup.weighing_execution !== undefined ? { weighing_execution: summaryGroup.weighing_execution } : {}),
   };
   const snapshotLine = {
     category_id: tpl.category_id,

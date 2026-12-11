@@ -5,6 +5,7 @@ import { audit, guard, lock, one, uuid, type Actor } from "./common";
 import { assertAllowedWording, evaluateCompleteness } from "./inspection";
 import { purchasedMeasurement } from "./measurement-execution";
 import { convertMeasurementUnit } from "./measurement-units";
+import { purchasedWeighing } from "./weighing-execution";
 import { getStudioLightDescription } from "./global-config-inventory";
 import { resolveTaskWarehouseId } from "./inspection-workbench";
 import { assertWarehouseAccess } from "./label-templates";
@@ -899,9 +900,10 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     422,
   );
   const scopedMeasurement = line.commerce_cart_id ? purchasedMeasurement(line.attributes) : undefined;
-  if (scopedMeasurement) {
+  const scopedWeighing = line.commerce_cart_id ? purchasedWeighing(line.attributes) : undefined;
+  if (scopedMeasurement || scopedWeighing) {
     for (const task of tasks) {
-      guard(["SUBMITTED", "QA_APPROVED"].includes(task.state), "REPORT_FACTS_INCOMPLETE",
+      guard(["SUBMITTED", "QA_APPROVED"].includes(task.state) && (!scopedWeighing || task.compiled_batch_id), "REPORT_FACTS_INCOMPLETE",
         "Submit each inspection task before freezing the report for this measurement scope.", 422);
       const completion = await evaluateCompleteness(db, {
         ...task, content: line.template_content, line_attributes: line.attributes, commerce_cart_id: line.commerce_cart_id,
@@ -957,6 +959,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     const customerTol = suppliedTolerances[r.item_key] ?? null;
     const numericVal = parseNumericTypedValue(r.typed_value);
     const point = scopedMeasurement?.points.find(entry => entry.point_id === r.item_key);
+    const weighing = scopedWeighing?.check.key === r.item_key ? scopedWeighing.check : undefined;
     let toleranceEvaluation: Record<string, unknown> | null = null;
     if (customerTol && numericVal !== null && r.status === "RECORDED") {
       const convertedVal = convertMeasurementUnit(numericVal, r.unit, customerTol.unit);
@@ -979,6 +982,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       task_id: r.task_id,
       item_key: r.item_key,
       ...(point ? { point_label_en: point.name_en, point_label_zh: point.name_zh } : {}),
+      ...(weighing ? { point_label_en: weighing.label, point_label_zh: weighing.zh, weighing: true } : {}),
       component: r.component,
       attempt: r.attempt,
       status: r.status,
@@ -1652,6 +1656,14 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
           option_code: scopedMeasurement.option_code,
           point_ids: scopedMeasurement.points.map(point => point.point_id),
           template_version_id: scopedMeasurement.template_version_id,
+        },
+      } : {}),
+      ...(scopedWeighing && t.compiled_modules?.includes("M05") ? {
+        weighing_execution: {
+          option_code: scopedWeighing.option_code,
+          check_key: scopedWeighing.check.key,
+          unit: scopedWeighing.check.unit,
+          knowledge_check_version: scopedWeighing.knowledge_check_version,
         },
       } : {}),
       ...(typeof t.declared_fields?.declared_variant_id === "string" ? {

@@ -1234,7 +1234,32 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
     ...scopedModule, pricing_snapshot: { ...scopedModule.pricing_snapshot, option_code: "points_8", extra_points: 1 },
   }] }, "PATCH", 422);
   assert.equal(unavailable.body.error.code, "MEASUREMENT_SCOPE_UNAVAILABLE");
-  const { body: scoped } = await customer.fetch(editPath, { module_coverages: [scopedModule] }, "PATCH");
+  const { body: scaleCapability } = await adminClient.fetch("/staff/admin/capabilities", {
+    code: "calibrated_scale", method: "Isolated scale capability fixture",
+  }, "POST", 200);
+  await reviewerClient.fetch(`/staff/admin/capabilities/${scaleCapability.id}/approve`, {}, "POST", 200);
+  const { body: knowledge } = await adminClient.fetch("/staff/admin/knowledge/entities/check_item?module_code=M05");
+  const weighingChecks = knowledge.items.filter((check: any) => [
+    "CHK_M05_GARMENT_GROSS_WEIGHT", "CHK_M05_DESTRUCTIVE_GSM_CUT",
+  ].includes(check.code));
+  assert.equal(weighingChecks.length, 2);
+  const weightModule = {
+    module_code: "M05", coverage_qty: 1, overlap_mode: "allow_overlap",
+    pricing_snapshot: { option_code: "garment_weight", variant_allocations: { [sixth.variant_id]: 1 } },
+  };
+  const unpublished = await customer.fetch(editPath, { module_coverages: [scopedModule, weightModule] }, "PATCH", 422);
+  assert.equal(unpublished.body.error.code, "WEIGHING_SCOPE_UNAVAILABLE");
+  await reviewerClient.fetch("/staff/admin/knowledge/entities/check_item/batch-publish", {
+    ids: weighingChecks.map((check: any) => check.id), note: "Isolated M05 test procedures",
+  }, "POST", 200);
+  const gsmModule = { ...weightModule, pricing_snapshot: { ...weightModule.pricing_snapshot, option_code: "fabric_gsm_destructive" } };
+  const unauthorized = await customer.fetch(editPath, { module_coverages: [gsmModule] }, "PATCH", 422);
+  assert.equal(unauthorized.body.error.code, "DESTRUCTIVE_AUTHORIZATION_REQUIRED");
+  const missingCutter = await customer.fetch(editPath, {
+    module_coverages: [gsmModule], customer_authorized_destructive: true,
+  }, "PATCH", 422);
+  assert.equal(missingCutter.body.error.code, "CAPABILITY_NOT_READY");
+  const { body: scoped } = await customer.fetch(editPath, { module_coverages: [scopedModule, weightModule] }, "PATCH");
   const pricedModule = scoped.service_groups[0].module_coverages[0];
   assert.equal(pricedModule.coverage_qty, 2);
   assert.equal(pricedModule.subtotal_cents, 2 * pricedModule.unit_cents);
@@ -1278,12 +1303,17 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
   assert.equal(drift.body.error.code, "PRICE_CHANGED_RECONFIRM_REQUIRED");
   const { body: payment } = await customer.fetch(`/cart/${cart.id}/pay`, { ...paymentRequest, confirm_price_change: true });
   assert.equal(payment.commercial_snapshot.groups[0].purchased_base_inspection_qty, 50);
-  assert.equal(payment.commercial_snapshot.groups[0].subtotal_cents, 25000 + pricedModule.subtotal_cents);
+  assert.equal(payment.commercial_snapshot.groups[0].subtotal_cents, 25200 + pricedModule.subtotal_cents);
   assert.deepEqual(payment.commercial_snapshot.groups[0].variants, variants);
   assert.deepEqual(payment.commercial_snapshot.groups[0].variant_module_coverages, [
     { module_code: "M02", option_code: "points_5", allocations },
+    { module_code: "M05", option_code: "garment_weight", allocations: { [sixth.variant_id]: 1 } },
   ]);
   const purchase = payment.commercial_snapshot.groups[0].measurement_execution;
+  const weight = payment.commercial_snapshot.groups[0].weighing_execution;
+  assert.equal(weight.check.key, "finished_garment_weight");
+  assert.equal(weight.check.unit, "g");
+  assert.equal(weight.customer_authorized_destructive, false);
   assert.equal(purchase.points.length, 5);
   assert(purchase.template_version_id);
   await customer.fetch(`/checkout/demo/${payment.attempt_id}`, {});
@@ -1334,10 +1364,15 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
   const planScope = {
     order_id: payment.order_id, order_line_id: expected[0]!.order_line_id, allow_partial_batch: true, selection_method: "full",
   };
+  const { rows: [warehouse] } = await pool.query(
+    `INSERT INTO warehouses (warehouse_code,name_zh,name_en,status,allow_fulfillment)
+     VALUES ('TEST-M05','称重测试仓','Weighing test warehouse','active',true) RETURNING id`,
+  );
+  await pool.query("UPDATE packages SET warehouse_id = $2 WHERE id = $1", [parcel.id, warehouse.id]);
   await receiver.fetch("/staff/sampling-plans/preview", { ...planScope, allow_partial_batch: false }, "POST", 409);
   const { body: firstBatch } = await receiver.fetch("/staff/sampling-plans/lock", planScope, "POST", 201);
-  const { body: firstCompiled } = await receiver.fetch(`/staff/sampling-plans/${firstBatch.plan.id}/compile`, {});
-  assert.deepEqual(firstCompiled.tasks.map((task: any) => task.compiled_modules), [["base_inspection", "M02"]]);
+  const { body: firstCompiled } = await receiver.fetch(`/staff/sampling-plans/${firstBatch.plan.id}/compile`, { warehouse_id: warehouse.id });
+  assert.deepEqual(firstCompiled.tasks.map((task: any) => task.compiled_modules), [["base_inspection", "M02", "M05"]]);
   for (const variant of [sixth, variants[1]!, first]) {
     const id = await insertWarehouseItem(customerA.orgId, customerA.userId, `S-${randomUUID().slice(0, 6)}`);
     const { rows: [nextParcel] } = await pool.query(
@@ -1386,6 +1421,8 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
   assert.equal(shoulder.tolerance_plus, 1.27);
   assert.equal(shoulder.tolerance_minus, 1.27);
   assert.deepEqual(cmChecks(base), []);
+  assert(!base.content.checks.some((check: any) => ["g", "g/m²"].includes(check.unit)));
+  assert.deepEqual(measured.content.checks.filter((check: any) => ["g", "g/m²"].includes(check.unit)), [weight.check]);
   assert.deepEqual(base.measurement_diagram_state.points_state, []);
   assert.equal(measured.measurement_diagram.measurement_template_version_id, purchase.template_version_id);
 
@@ -1400,7 +1437,19 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
   }, "POST", 422);
   assert.equal(invalid.body.error.code, "RESULT_INVALID");
 
+  const noScale = await inspector.fetch(`${taskPath}/start`, { revision: measured.revision }, "POST", 409);
+  assert.equal(noScale.body.error.code, "CALIBRATION_EXPIRED_OR_MISSING");
+  // Represents a registered and calibrated device in the disposable test warehouse only.
+  await pool.query(`INSERT INTO warehouse_devices
+      (device_code, warehouse_id, device_role, ownership_type, hardware_fingerprint_hash,
+       approval_status, calibration_due_at)
+    VALUES ($1, $2, 'scale', 'warehouse_owned', $3, 'approved', now() + interval '1 day')`,
+    [`TEST-M05-${randomUUID()}`, warehouse.id, sha256(randomUUID())]);
   const { body: started } = await inspector.fetch(`${taskPath}/start`, { revision: measured.revision });
+  const badUnit = await inspector.fetch(`${taskPath}/autosave`, { revision: started.revision, client_seq: 1,
+    results: [{ ...reading, item_key: weight.check.key, method: weight.check.method, unit: "g/m²" }],
+  }, "POST", 422);
+  assert.equal(badUnit.body.error.code, "RESULT_INVALID");
   const { body: savedReading } = await inspector.fetch(`${taskPath}/autosave`, {
     revision: started.revision, client_seq: 1, results: [reading],
   });
@@ -1417,13 +1466,16 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
   const { rows: [fixtureActor] } = await pool.query(
     "SELECT user_id FROM user_emails WHERE normalized_email = 'inspector@qcw.test'",
   );
-  async function addEvidenceFixture(component: string, shotCode?: string) {
+  async function addEvidenceFixture(
+    component: string, shotCode?: string,
+    scope = { order: payment.order_id, item: itemId, task: measured.id },
+  ) {
     const media = randomUUID();
     await pool.query(
       `INSERT INTO media_assets
          (id, org_id, order_id, item_id, task_id, kind, object_key, mime, size_bytes, sha256, status, uploaded_by, component, shot_code)
        VALUES ($1, $2, $3, $4, $5, 'shot', $6, 'image/jpeg', 1024, $7, 'ready', $8, $9, $10)`,
-      [media, customerA.orgId, payment.order_id, itemId, measured.id, `test-scope/${media}.jpg`,
+      [media, customerA.orgId, scope.order, scope.item, scope.task, `test-scope/${media}.jpg`,
         sha256(media), fixtureActor.user_id, component, shotCode ?? null],
     );
     return media;
@@ -1457,6 +1509,8 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
     report_kind: "product_inspection",
   }, "POST", 201);
   const reportFacts = frozen.fact_version.facts;
+  assert.equal(reportFacts.tasks[0].weighing_execution.unit, "g");
+  assert.equal(reportFacts.inspection_results.find((result: any) => result.item_key === weight.check.key).point_label_zh, "整件重量");
   assert.deepEqual(reportFacts.tasks[0].measurement_scope.point_ids, boughtIds);
   assert.equal(reportFacts.tasks[0].measurement_scope.template_version_id, purchase.template_version_id);
   const measurements = reportFacts.inspection_results.filter((result: any) => boughtIds.includes(result.item_key));
@@ -1465,19 +1519,112 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
   const { getDefaultReportTemplateSpecs } = await import("../packages/core/report-templates");
   const { buildCanonicalRenderDocument, renderReportHtml, renderReportPdf } = await import("../packages/core/report-renderer");
   const template = getDefaultReportTemplateSpecs().find(spec => spec.template_kind === "product_inspection")!;
+  const format = { ...template, version_id: randomUUID(), version_no: 1,
+    semantic_version: "isolated-variant-measurement", config_hash: sha256("isolated-variant-measurement") };
   for (const locale of ["zh-CN", "en-US"] as const) {
     const { document, source_document_hash } = buildCanonicalRenderDocument({
-      template: { ...template, version_id: randomUUID(), version_no: 1,
-        semantic_version: "isolated-variant-measurement", config_hash: sha256("isolated-variant-measurement") },
+      template: format,
       locale, facts: reportFacts, factVersionId: frozen.fact_version.id, factVersion: 1,
       factHash: frozen.fact_version.fact_hash, isTestSample: true,
     });
     const label = locale === "zh-CN" ? "肩宽" : "Shoulder Width";
-    assert(renderReportHtml(document, source_document_hash).html.includes(label));
+    const weightLabel = locale === "zh-CN" ? "整件重量" : "Finished garment weight";
+    const rendered = renderReportHtml(document, source_document_hash).html;
+    assert(rendered.includes(label));
+    assert(rendered.includes(weightLabel));
     const { bytes } = await renderReportPdf(document, source_document_hash);
     const pdfText = execFileSync("python3", ["-c",
       "from io import BytesIO; import sys; from pypdf import PdfReader; print(' '.join(p.extract_text() for p in PdfReader(BytesIO(sys.stdin.buffer.read())).pages))",
     ], { input: bytes, encoding: "utf8" });
     assert(pdfText.includes(label));
+    assert(pdfText.includes(weightLabel));
+  }
+  const assignedPackaging = structuredClone(reportFacts);
+  assignedPackaging.tasks[0].compiled_modules.push("M08");
+  const packagingReport = buildCanonicalRenderDocument({
+    template: format, locale: "en-US", facts: assignedPackaging,
+    factVersionId: frozen.fact_version.id, factVersion: 1,
+    factHash: sha256(JSON.stringify(assignedPackaging)), isTestSample: true,
+  });
+  const packagingHtml = renderReportHtml(packagingReport.document, packagingReport.source_document_hash).html;
+  assert(packagingHtml.includes("No packaging check results are recorded in this report."));
+  assert(!packagingHtml.includes("verification completed per commissioned scope"));
+
+  const { body: cutter } = await adminClient.fetch("/staff/admin/capabilities", {
+    code: "fabric_gsm_cutter", method: "Isolated cutter capability fixture",
+  }, "POST", 200);
+  await reviewerClient.fetch(`/staff/admin/capabilities/${cutter.id}/approve`, {}, "POST", 200);
+  const { body: { cart: fabricCart } } = await customer.fetch("/me/commerce/carts", {}, "POST", 201);
+  await customer.fetch(`/me/commerce/carts/${fabricCart.id}/service-groups`, {
+    service_type: "inspection", catalog_product_type_id: tShirtId, preset: "custom",
+    purchased_base_inspection_qty: 1, expected_inbound_qty: 1, customer_authorized_destructive: true,
+    module_coverages: [{ ...gsmModule, pricing_snapshot: { option_code: "fabric_gsm_destructive" } }],
+  }, "POST", 201);
+  const { body: fabricPayment } = await customer.fetch(`/cart/${fabricCart.id}/pay`, paymentRequest);
+  const fabricScope = fabricPayment.commercial_snapshot.groups[0].weighing_execution;
+  assert.equal(fabricScope.check.key, "fabric_gsm");
+  assert.equal(fabricScope.check.unit, "g/m²");
+  assert.equal(fabricScope.customer_authorized_destructive, true);
+  await customer.fetch(`/checkout/demo/${fabricPayment.attempt_id}`, {});
+  const { rows: [fabricLine] } = await pool.query("SELECT id FROM order_lines WHERE order_id=$1", [fabricPayment.order_id]);
+  const fabricItem = await insertWarehouseItem(customerA.orgId, customerA.userId, `S-${randomUUID().slice(0, 6)}`);
+  const { rows: [fabricParcel] } = await pool.query(`UPDATE packages SET warehouse_id=$2
+    WHERE id=(SELECT package_id FROM warehouse_items WHERE id=$1) RETURNING id, revision`, [fabricItem, warehouse.id]);
+  await receiver.fetch(`/staff/packages/${fabricParcel.id}/identify`, {
+    ...identify, revision: Number(fabricParcel.revision), item_ids: [fabricItem], order_line_id: fabricLine.id,
+  });
+  const { body: fabricBatch } = await receiver.fetch("/staff/sampling-plans/lock", {
+    ...planScope, order_id: fabricPayment.order_id, order_line_id: fabricLine.id,
+  }, "POST", 201);
+  const { body: fabricTasks } = await receiver.fetch(`/staff/sampling-plans/${fabricBatch.plan.id}/compile`, { warehouse_id: warehouse.id });
+  const fabricTask = fabricTasks.tasks[0];
+  const fabricPath = `/staff/inspection-tasks/${fabricTask.id}`;
+  const { body: fabricDetail } = await inspector.fetch(fabricPath);
+  assert.deepEqual(fabricDetail.content.checks.filter((check: any) => check.type === "number"), [fabricScope.check]);
+  const noFabricEquipment = await inspector.fetch(`${fabricPath}/start`, { revision: fabricDetail.revision }, "POST", 409);
+  assert.equal(noFabricEquipment.body.error.code, "CALIBRATION_EXPIRED_OR_MISSING");
+  // The approved test station represents the scale paired with a cutter, without physically cutting inventory.
+  await pool.query("UPDATE warehouse_devices SET capability_tags = array['fabric_gsm_cutter'] WHERE warehouse_id=$1", [warehouse.id]);
+  const { body: openedFabricTask } = await inspector.fetch(`${fabricPath}/start`, { revision: fabricDetail.revision });
+  const fixtureReadings = [];
+  const evidenceScope = { order: fabricPayment.order_id, item: fabricItem, task: fabricTask.id };
+  for (const check of fabricDetail.content.checks) {
+    const component = check.component ?? "main";
+    const evidence = check.evidence ? await addEvidenceFixture(component, undefined, evidenceScope) : undefined;
+    const attempts = check.type === "number" ? (fabricDetail.content.measurement_policy?.attempts ?? 1) : 1;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      fixtureReadings.push({
+        item_key: check.key, component, attempt, status: "RECORDED", method: check.method,
+        typed_value: check.type === "number" ? 180 : check.type === "boolean" ? true : "Fixture observation",
+        ...(check.unit ? { unit: check.unit } : {}),
+        ...(evidence && attempt === 1 ? { evidence_ids: [evidence] } : {}),
+        is_final: attempt === attempts,
+      });
+    }
+  }
+  for (const shot of fabricDetail.content.shots) {
+    if (shot.required) await addEvidenceFixture(shot.component ?? "main", shot.code, evidenceScope);
+  }
+  const { body: savedFabric } = await inspector.fetch(`${fabricPath}/autosave`, {
+    revision: openedFabricTask.revision, client_seq: 1, results: fixtureReadings,
+  });
+  await inspector.fetch(`${fabricPath}/submit`, { revision: savedFabric.task.revision });
+  const { body: frozenFabric } = await inspector.fetch("/staff/reports/business/freeze", {
+    order_line_id: fabricLine.id, compiled_batch_id: fabricTasks.compiled_batch.id, report_kind: "product_inspection",
+  }, "POST", 201);
+  const fabricFacts = frozenFabric.fact_version.facts;
+  assert.equal(fabricFacts.tasks[0].weighing_execution.option_code, "fabric_gsm_destructive");
+  const unitResults = fabricFacts.inspection_results.filter((result: any) => result.weighing);
+  assert.deepEqual(unitResults.map((result: any) => [result.item_key, result.unit, result.typed_value, result.point_label_zh]), [
+    ["fabric_gsm", "g/m²", 180, "面料克重（GSM）"],
+  ]);
+  for (const locale of ["zh-CN", "en-US"] as const) {
+    const { document, source_document_hash } = buildCanonicalRenderDocument({
+      template: format, locale, facts: fabricFacts, factVersionId: frozenFabric.fact_version.id, factVersion: 1,
+      factHash: frozenFabric.fact_version.fact_hash, isTestSample: true,
+    });
+    const label = locale === "zh-CN" ? "面料克重（GSM）" : "Fabric mass per unit area (GSM)";
+    const page = renderReportHtml(document, source_document_hash).html;
+    assert(page.includes(label) && page.includes("g/m²"));
   }
 });
