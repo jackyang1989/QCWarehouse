@@ -12,6 +12,7 @@ import {
   type GoldenBenchmarkState,
 } from "./golden-sample-contract";
 import {
+  assessStructureQuote,
   calculateUnifiedQuote,
   getPublicPublishedPricingProjection,
   getStandardInspectionPreset,
@@ -19,6 +20,7 @@ import {
   quoteRequestSchema,
   resolveCurrentEffectiveVersion,
   type PricingLineItem,
+  type StructureQuoteStatus,
 } from "./pricing-engine";
 
 export const CART_SUPPORTED_LOCALES = ["en-US", "zh-CN"] as const;
@@ -178,6 +180,8 @@ export type ValidatedServiceGroupResult = {
   resolved_total_cents: number | null;
   manual_quote_required: boolean;
   manual_quote_reasons: string[];
+  structure_quote_status: StructureQuoteStatus | null;
+  priced_structure?: Array<{ key: string; label_zh: string; label_en: string; answer: boolean }>;
   locked_benchmark_version: number | null;
   line_items: PricingLineItem[];
   resolved_coverages: NormalizedModuleCoverage[];
@@ -594,6 +598,13 @@ export async function validateServiceGroupEligibility(
   );
   const catalogCtx = await loadCatalogPricingContext(db, ptRow.code);
   const rawSnap = (effectiveVer.effective_snapshot ?? {}) as Record<string, any>;
+  const structural = assessStructureQuote(rawSnap, {
+    code: catalogCtx.product_type_code, quote_mode: catalogCtx.quote_mode, structural_options: catalogCtx.structural_options,
+  }, input.structure_answers);
+  const structureAnswers = Object.fromEntries(structural.questions.flatMap(({ key }) => {
+    const answer = input.structure_answers?.[key];
+    return typeof answer === "boolean" ? [[key, answer]] : [];
+  }));
   // Per-group subtotal uses order_fixed_fee_cents=0 & minimum_order_cents=0 so fixed/min fees apply ONCE at checkout!
   const perGroupBook: Record<string, any> = {
     ...rawSnap,
@@ -630,6 +641,8 @@ export async function validateServiceGroupEligibility(
   const resolvedCoverages: NormalizedModuleCoverage[] = [];
 
   if (input.pricing_quote_id) {
+    guard(!structural.status || structural.status === "eligible", "MANUAL_QUOTE_REQUIRED",
+      "The product construction must qualify for online pricing.", 422);
     const pqRow = firstRow(
       await db.query<{
         id: string;
@@ -682,12 +695,14 @@ export async function validateServiceGroupEligibility(
       422,
     );
     const rp = (pqRow.request_payload ?? {}) as Record<string, unknown>;
+    const quotedStructure = rp.structure_answers as Record<string, unknown> | undefined;
     guard(
       pqRow.service_type === input.service_type &&
         rp.product_type_code === ptRow.code &&
         Number(rp.base_qty) === input.purchased_base_inspection_qty &&
         Number(rp.archive_new_golden_samples ?? 0) === Number(input.archive_new_golden_samples ?? 0) &&
-        Boolean(rp.customer_authorized_destructive ?? false) === Boolean(input.customer_authorized_destructive ?? false),
+        Boolean(rp.customer_authorized_destructive ?? false) === Boolean(input.customer_authorized_destructive ?? false) &&
+        structural.questions.every(({ key }) => quotedStructure?.[key] === structureAnswers[key]),
       "QUOTE_SCOPE_MISMATCH",
       "Referenced pricing quote scope, quantity, archival count, or destructive authorization does not match this service group.",
       409,
@@ -793,6 +808,7 @@ export async function validateServiceGroupEligibility(
         service_type: input.service_type,
         product_type_code: ptRow.code,
         base_qty: input.purchased_base_inspection_qty,
+        structure_answers: structureAnswers,
         org_id: orgId,
         modules: calcModules,
         golden_sample_ids: input.reference_sample_id ? [input.reference_sample_id] : [],
@@ -876,6 +892,11 @@ export async function validateServiceGroupEligibility(
     resolved_total_cents: resolvedTotalCents,
     manual_quote_required: manualQuoteRequired,
     manual_quote_reasons: manualQuoteReasons,
+    structure_quote_status: structural.status,
+    ...(structural.status === "eligible" ? {
+      priced_structure: structural.questions.map(({ key, label_zh, label_en }) =>
+        ({ key, label_zh, label_en, answer: structureAnswers[key] })),
+    } : {}),
     locked_benchmark_version: lockedBenchmarkVersion,
     line_items: lineItems,
     resolved_coverages: resolvedCoverages,
@@ -1045,10 +1066,11 @@ export async function getCustomerCommerceCatalog(db: DB, actor: Actor) {
       Boolean(effectiveVer);
     if (!activeSellable) continue;
 
+    const structural = assessStructureQuote(rawSnap, pt);
     // Derive unit base price cleanly WITHOUT exposing internal L1-L5 tier codes!
     let unitBaseCents: number | null = null;
-    let manualQuoteRequired = pt.quote_mode === "manual_quote";
-    if (effectiveVer && services.has("inspection")) {
+    let manualQuoteRequired = pt.quote_mode === "manual_quote" || structural.status === "manual";
+    if (!structural.status && effectiveVer && services.has("inspection")) {
       try {
         const ctx = await loadCatalogPricingContext(db, pt.code);
         const q = calculateUnifiedQuote(
@@ -1092,6 +1114,7 @@ export async function getCustomerCommerceCatalog(db: DB, actor: Actor) {
       billing_unit: pt.billing_unit,
       included_components: pt.included_components ?? [],
       structural_options: pt.structural_options ?? [],
+      conditional_questions: structural.questions,
       quote_mode: pt.quote_mode,
       unit_base_cents: unitBaseCents,
       manual_quote_required: manualQuoteRequired,
@@ -2126,6 +2149,8 @@ export async function repriceCommerceCart(
     subtotal_cents: number | null;
     manual_quote_required: boolean;
     manual_quote_reasons: string[];
+    structure_quote_status: StructureQuoteStatus | null;
+    priced_structure?: ValidatedServiceGroupResult["priced_structure"];
     line_items: PricingLineItem[];
   }> = [];
 
@@ -2224,7 +2249,9 @@ export async function repriceCommerceCart(
       subtotal_cents: validated.resolved_total_cents,
       manual_quote_required: validated.manual_quote_required,
       manual_quote_reasons: validated.manual_quote_reasons,
-      line_items: validated.line_items,
+      structure_quote_status: validated.structure_quote_status,
+      ...(validated.priced_structure ? { priced_structure: validated.priced_structure } : {}),
+      line_items: validated.structure_quote_status && validated.structure_quote_status !== "eligible" ? [] : validated.line_items,
     });
   }
 

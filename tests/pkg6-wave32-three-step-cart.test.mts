@@ -1085,3 +1085,96 @@ test("TASK-205 (4/4): PAGE-C29 Product History rejects unpaid drafts, prevents a
     409,
   );
 });
+
+test("TASK-205: published construction conditions govern estimates, restored carts and payment", async () => {
+  const productCode = "detachable_parts_jacket";
+  const condition = "detachable_liner_or_hood";
+  const visitor = new Client();
+  const clientB = new Client();
+  await clientB.loginWithMfa(customerB.email);
+  const group = { group_id: "conditional-jacket", product_type_code: productCode, base_qty: 3, preset: "basic" };
+  const requestEstimate = (answers?: Record<string, boolean>) => ({
+    service_groups: [{ ...group, ...(answers ? { structure_answers: answers } : {}) }],
+  });
+  const estimate = async (answers?: Record<string, boolean>) =>
+    (await visitor.fetch("/public/estimate", requestEstimate(answers))).body;
+
+  const unconfigured = await estimate();
+  assert.equal(unconfigured.groups[0].structure_quote_status, "manual");
+  assert.equal(unconfigured.total_cents, null);
+
+  const { body: { book } } = await adminClient.fetch(`/staff/admin/pricing/books/${pricingBookId}`);
+  const saveBook = (conditional_answers: Record<string, boolean>, status: number) => adminClient.fetch(
+    "/staff/admin/pricing/books", {
+      ...book,
+      product_type_overrides: {
+        ...book.product_type_overrides,
+        [productCode]: { unit_cents: 1900, conditional_answers },
+      },
+    }, "POST", status);
+  const invalid = await saveBook({ invented_question: false }, 422);
+  assert.equal(invalid.body.error.code, "INVALID_CONDITIONAL_PRICING");
+  await saveBook({ [condition]: false }, 200);
+  assert.equal((await estimate({ [condition]: false })).total_cents, null, "Draft rules cannot affect customer prices");
+  await adminClient.fetch(`/staff/admin/pricing/books/${pricingBookId}/submit`, {}, "POST", 200);
+  await reviewerClient.fetch(`/staff/admin/pricing/books/${pricingBookId}/publish`, {}, "POST", 200);
+
+  const missing = await estimate();
+  assert.equal(missing.groups[0].structure_quote_status, "needs_details");
+  assert.deepEqual(missing.groups[0].line_items, []);
+  assert.equal(missing.groups[0].subtotal_cents, null);
+  assert.equal(missing.total_cents, null);
+  assert.equal(missing.can_checkout_online, false);
+
+  const asConfigured = await estimate({ [condition]: false });
+  assert.equal(asConfigured.groups[0].structure_quote_status, "eligible");
+  assert.equal(asConfigured.groups[0].subtotal_cents, 5700);
+  assert.equal((await estimate({ [condition]: true })).groups[0].structure_quote_status, "manual");
+  const formalWithoutAnswers = await clientB.fetch("/pricing/quote", { product_type_code: productCode, base_qty: 3 }, "POST", 422);
+  assert.equal(formalWithoutAnswers.body.error.code, "MANUAL_QUOTE_REQUIRED");
+
+  const { body: catalog } = await clientB.fetch("/me/commerce/catalog");
+  const product = catalog.product_types.find((p: { code: string }) => p.code === productCode);
+  assert.deepEqual(product.conditional_questions.map((question: { key: string }) => question.key), [condition]);
+  assert.equal(product.unit_base_cents, null);
+  assert(!Object.hasOwn(product, "conditional_answers"));
+
+  const { body: draft } = await visitor.fetch("/public/estimate-drafts", requestEstimate({ [condition]: false }), "POST", 201);
+  await visitor.loginWithMfa(customerB.email);
+  const { body: claimed } = await visitor.fetch("/me/draft-claims", {
+    draft_token: draft.draft_token, strategy: "keep_separate", acknowledge_price_change: true,
+  }, "POST", 201);
+  const draftCart = await clientB.fetch(`/cart?cart_id=${claimed.target_cart_id}`);
+  const restored = draftCart.body.service_groups.find((row: { catalog_code: string }) => row.catalog_code === productCode);
+  assert.equal(restored.structure_answers[condition], false);
+  assert.equal(restored.quoted_total_cents, 5700);
+
+  const cartId = draftCart.body.cart.id;
+  const path = `/me/commerce/carts/${cartId}`;
+  await clientB.fetch(`${path}/service-groups/${restored.id}`, { structure_answers: { [condition]: true } }, "PATCH");
+  const manual = await clientB.fetch(`${path}/reprice`, {}, "POST");
+  assert.equal(manual.body.summary.groups[0].structure_quote_status, "manual");
+  assert.equal(manual.body.summary.total_cents, null);
+  const payment = {
+    channel: "stripe", confirm_price_change: true,
+    acknowledgements: {
+      terms_accepted: true, scope_limitations_accepted: true,
+      storage_policy_accepted: true, no_aql_certification_accepted: true,
+    },
+  };
+  const blocked = await clientB.fetch(`/cart/${cartId}/pay`, payment, "POST", 422);
+  assert.equal(blocked.body.error.code, "MANUAL_QUOTE_REQUIRED");
+  const orders = await pool.query("select id from orders where commerce_cart_id = $1", [cartId]);
+  assert.equal(orders.rowCount, 0);
+
+  await clientB.fetch(`${path}/service-groups/${restored.id}`, { structure_answers: { [condition]: false } }, "PATCH");
+  const pending = await clientB.fetch(`/cart/${cartId}/pay`, payment);
+  const approvedStructure = pending.body.commercial_snapshot.groups[0].priced_structure;
+  assert.equal(approvedStructure.length, 1);
+  assert.equal(approvedStructure[0].key, condition);
+  assert.equal(approvedStructure[0].answer, false);
+  const { rows: [orderLine] } = await pool.query(
+    "select attributes from order_lines where order_id = $1", [pending.body.order_id],
+  );
+  assert.deepEqual(orderLine.attributes.priced_structure, approvedStructure);
+});

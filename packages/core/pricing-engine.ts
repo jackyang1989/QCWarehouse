@@ -120,6 +120,63 @@ export const volumeDiscountTierSchema = z.object({
   percent_off: z.number().int().min(1).max(50),
 });
 
+export const structureAnswersSchema = z.record(z.string().regex(/^[a-z][a-z0-9_]{0,79}$/), z.boolean());
+
+export type StructureQuestion = { key: string; label_zh: string; label_en: string; type: "boolean" };
+export type StructureQuoteStatus = "needs_details" | "eligible" | "manual";
+
+function booleanStructureQuestions(options: unknown): StructureQuestion[] {
+  if (!Array.isArray(options)) return [];
+  return options.filter((option): option is StructureQuestion =>
+    option?.type === "boolean" && typeof option.key === "string" &&
+    typeof option.label_en === "string" && Boolean(option.label_en.trim()) &&
+    typeof option.label_zh === "string" && Boolean(option.label_zh.trim()));
+}
+
+async function conditionalProducts(db: DB, publishedOnly = true) {
+  return (await db.query<{
+    code: string; quote_mode: string; name_zh: string; name_en: string; structural_options: unknown;
+  }>(`select code, quote_mode, name_zh, name_en, structural_options
+       from catalog_product_types where quote_mode = 'conditional'
+       and (not $1::boolean or (status = 'published' and public_sellable))
+       order by sort_order, code`, [publishedOnly])).rows;
+}
+
+async function assertConditionalPricingConfiguration(db: DB, book: Record<string, any>) {
+  const configured = Object.entries(book.product_type_overrides ?? {}).filter(
+    ([, override]) => (override as { conditional_answers?: unknown }).conditional_answers !== undefined,
+  );
+  if (!configured.length) return;
+  const products = new Map((await conditionalProducts(db, false)).map(product => [product.code, product]));
+  for (const [code] of configured) {
+    const product = products.get(code);
+    guard(product && assessStructureQuote(book, product).status === "needs_details",
+      "INVALID_CONDITIONAL_PRICING", "Use existing construction questions and set an online rate for the conditional product.", 422);
+  }
+}
+
+export function assessStructureQuote(
+  book: Record<string, any>,
+  product: { code: string; quote_mode: string; structural_options?: unknown },
+  answers: Record<string, unknown> = {},
+): { status: StructureQuoteStatus | null; questions: StructureQuestion[] } {
+  if (product.quote_mode !== "conditional") return { status: null, questions: [] };
+  const override = book.product_type_overrides?.[product.code];
+  const configuration = structureAnswersSchema.safeParse(override?.conditional_answers);
+  if (!configuration.success || override.manual_quote ||
+      !Number.isInteger(override.unit_cents) || override.unit_cents < 0) return { status: "manual", questions: [] };
+
+  const keys = Object.keys(configuration.data);
+  const questions = booleanStructureQuestions(product.structural_options).filter(question => keys.includes(question.key));
+  if (!keys.length || questions.length !== keys.length || new Set(questions.map(question => question.key)).size !== keys.length) {
+    return { status: "manual", questions: [] };
+  }
+  if (keys.some(key => typeof answers[key] === "boolean" && answers[key] !== configuration.data[key])) {
+    return { status: "manual", questions };
+  }
+  return { status: keys.every(key => typeof answers[key] === "boolean") ? "eligible" : "needs_details", questions };
+}
+
 export const savePricingBookSchema = z.object({
   id: z.string().uuid().optional(),
   code: z.string().trim().regex(/^[a-z0-9_]{2,80}$/),
@@ -145,6 +202,7 @@ export const savePricingBookSchema = z.object({
       z.object({
         unit_cents: z.number().int().min(0).max(500_000),
         manual_quote: z.boolean().optional(),
+        conditional_answers: structureAnswersSchema.optional(),
         note: z.string().trim().max(300).optional(),
       }),
     )
@@ -208,6 +266,7 @@ export const quoteRequestSchema = z.object({
   service_type: z.enum(["inspection", "compare", "reference_match"]).default("inspection"),
   product_type_code: z.string().trim().regex(/^[a-z0-9_]{2,80}$/),
   base_qty: z.number().int().min(1).max(10_000),
+  structure_answers: structureAnswersSchema.optional(),
   modules: z.array(moduleSelectionSchema).default([]),
   golden_sample_ids: z.array(z.string().trim().min(1).max(80)).default([]),
   archive_new_golden_samples: z.number().int().min(0).max(100).default(0),
@@ -264,6 +323,7 @@ export type CatalogPricingContext = {
   public_sellable: boolean;
   capability_status: string;
   quote_mode: string;
+  structural_options?: unknown;
   default_complexity_code: "L1" | "L2" | "L3" | "L4" | "L5";
   billing_unit: string;
   included_components: string[];
@@ -286,6 +346,7 @@ export type UnifiedQuoteCalculation = {
   total_cents: number;
   manual_quote_required: boolean;
   manual_quote_reasons: string[];
+  structure_quote_status: StructureQuoteStatus | null;
   disclosures: string[];
 };
 
@@ -553,6 +614,16 @@ export function calculateUnifiedQuote(
 
   if (catalogCtx.quote_mode === "manual_quote") {
     manualReasons.push(`Product type '${catalogCtx.product_type_code}' requires manual quote mode.`);
+  }
+  const structural = assessStructureQuote(rawBook, {
+    code: catalogCtx.product_type_code,
+    quote_mode: catalogCtx.quote_mode,
+    structural_options: catalogCtx.structural_options,
+  }, req.structure_answers);
+  if (structural.status === "needs_details") {
+    manualReasons.push("Confirm the product construction before getting an online quote.");
+  } else if (structural.status === "manual") {
+    manualReasons.push("The product construction requires a staff quote.");
   }
 
   const maxOnlineQty = Number(rawBook.max_online_quantity ?? 300);
@@ -826,6 +897,7 @@ export function calculateUnifiedQuote(
     total_cents: totalCents,
     manual_quote_required: manualReasons.length > 0,
     manual_quote_reasons: manualReasons,
+    structure_quote_status: structural.status,
     disclosures,
   };
 }
@@ -932,6 +1004,7 @@ export async function loadCatalogPricingContext(db: DB, productTypeCode: string)
       public_sellable: boolean;
       capability_status: string;
       quote_mode: string;
+      structural_options: unknown;
       default_complexity_code: string;
       billing_unit: string;
       included_components: unknown;
@@ -942,7 +1015,7 @@ export async function loadCatalogPricingContext(db: DB, productTypeCode: string)
       `select
          pt.code, pt.category_slug, c.status as category_status,
          pt.status, pt.public_sellable, pt.capability_status, pt.quote_mode,
-         pt.default_complexity_code, pt.billing_unit, pt.included_components,
+         pt.default_complexity_code, pt.billing_unit, pt.included_components, pt.structural_options,
          pt.applicable_module_codes, pt.name_zh, pt.name_en
        from catalog_product_types pt
        join categories c on c.slug = pt.category_slug
@@ -959,6 +1032,7 @@ export async function loadCatalogPricingContext(db: DB, productTypeCode: string)
     public_sellable: row.public_sellable,
     capability_status: row.capability_status,
     quote_mode: row.quote_mode,
+    structural_options: row.structural_options,
     default_complexity_code: (row.default_complexity_code as CatalogPricingContext["default_complexity_code"]) || "L2",
     billing_unit: row.billing_unit || "piece",
     included_components: Array.isArray(row.included_components) ? row.included_components.map(String) : [],
@@ -1059,11 +1133,18 @@ export async function getPricingOverview(db: DB, actor: Actor) {
   const openQuotesCount = (await db.query<{ n: number }>("select count(*)::int n from pricing_quotes where status in ('open','locked')")).rows[0]!.n;
   const seedRuns = (await db.query("select * from pricing_seed_runs order by ran_at desc limit 10")).rows;
   const categories = (await db.query("select slug, labels from categories order by slug")).rows;
+  const conditional_products = (await conditionalProducts(db, false)).map(product => ({
+    code: product.code,
+    name_zh: product.name_zh,
+    name_en: product.name_en,
+    questions: booleanStructureQuestions(product.structural_options),
+  }));
   return {
     summary: { ...summary, versions_total: versionsCount, quotes_total: openQuotesCount },
     billing_units: BILLING_UNITS,
     seed_runs: seedRuns,
     categories,
+    conditional_products,
     default_standard_preset: defaultStandardPreset,
   };
 }
@@ -1119,6 +1200,7 @@ export async function savePricingBookDraft(db: DB, actor: Actor, rawInput: unkno
 
   const input = savePricingBookSchema.parse(rawInput);
   assertValidBookConfiguration(input);
+  await assertConditionalPricingConfiguration(db, input);
 
   const existing = input.id
     ? (await db.query<{ id: string; status: string }>("select id, status from pricing_books where id = $1::uuid for update", [input.id])).rows[0]
@@ -1425,6 +1507,7 @@ export async function submitPricingBook(db: DB, actor: Actor, id: string, note: 
   const cur = await one<Record<string, any>>(db, "select * from pricing_books where id = $1::uuid for update", [id]);
   guard(cur.status === "draft" || cur.status === "in_review", "INVALID_STATE", "Only draft or in-review pricing books can be submitted.", 422);
   assertValidBookConfiguration(cur as unknown as z.output<typeof savePricingBookSchema>);
+  await assertConditionalPricingConfiguration(db, cur);
 
   const row = await one<Record<string, unknown>>(
     db,
@@ -1455,6 +1538,7 @@ export async function publishPricingBook(
     403,
   );
   assertValidBookConfiguration(cur as unknown as z.output<typeof savePricingBookSchema>);
+  await assertConditionalPricingConfiguration(db, cur);
 
   const checksSummary = {
     billing_units_valid: true,
@@ -1715,6 +1799,8 @@ export async function getPublicPublishedPricingProjection(db: DB) {
   if (!row) return null;
 
   const snap = await applyPricingBookTranslations(db, row.book_id, row.effective_snapshot, { verifyFrozenSource: true });
+  const conditional_questions_by_product = Object.fromEntries((await conditionalProducts(db)).map(product =>
+    [product.code, assessStructureQuote(snap, product).questions]));
   const modulesPublic = Object.values((snap.module_rates ?? {}) as Record<string, any>).map((m) => ({
     code: m.code,
     name_zh: m.name_zh,
@@ -1744,6 +1830,7 @@ export async function getPublicPublishedPricingProjection(db: DB) {
     quote_validity_hours: Number(snap.quote_validity_hours ?? 72),
     publication_scope: row.publication_scope,
     business_approved: row.business_approved,
+    conditional_questions_by_product,
     published_at: row.published_at,
     effective_from: row.effective_from,
     modules: modulesPublic,
@@ -1810,6 +1897,7 @@ export async function createUnifiedQuote(db: DB, actor: Actor | null, rawInput: 
   const resolvedOrgId = actor?.kind === "customer" ? actor.org : callerIsStaff ? (req.org_id ?? null) : null;
   const effectiveReq = { ...req, org_id: resolvedOrgId ?? undefined };
   const calc = calculateUnifiedQuote(bookSnap, catalogCtx, effectiveReq, { callerIsStaff });
+  const unpricedStructure = calc.structure_quote_status !== null && calc.structure_quote_status !== "eligible";
 
   if (req.quote_kind === "simulation") {
     return {
@@ -1819,10 +1907,14 @@ export async function createUnifiedQuote(db: DB, actor: Actor | null, rawInput: 
       book_version_id: bookVersionId,
       book_version: bookVersionNum,
       ...calc,
+      ...(unpricedStructure ? {
+        line_items: [], subtotal_cents: null, discount_cents: 0, minimum_topup_cents: 0, total_cents: null,
+      } : {}),
     };
   }
 
   // Persist formal / supplement quote pinned to exact book_version_id
+  guard(!unpricedStructure, "MANUAL_QUOTE_REQUIRED", "Confirm eligible product construction before creating a formal quote.", 422);
   guard(bookVersionId, "PRICING_UNAVAILABLE", "Formal quotes require an approved pricing_book_version.", 422);
   const validityHours = Number(bookSnap.quote_validity_hours ?? 72);
   const expiresAt = new Date(Date.now() + validityHours * 3600_000);
@@ -1925,8 +2017,8 @@ export async function verifyAndLockUnifiedQuote(db: DB, actor: Actor, quoteId: s
 
   // Compare against the currently effective published version of this book (respecting future effective_from!)
   const activeBookVer = (
-    await db.query<{ id: string }>(
-      `select v.id
+    await db.query<{ id: string; effective_snapshot: Record<string, any> }>(
+      `select v.id, v.effective_snapshot
        from pricing_books b
        join pricing_book_versions v on v.book_id = b.id
        where b.id = $1::uuid
@@ -1951,6 +2043,14 @@ export async function verifyAndLockUnifiedQuote(db: DB, actor: Actor, quoteId: s
       errorCode: "PRICE_CHANGED",
       message: "Published pricing has changed since this quote was created; request a fresh quote.",
     };
+  }
+
+  const catalog = await loadCatalogPricingContext(db, q.request_payload.product_type_code);
+  const structural = assessStructureQuote(activeBookVer.effective_snapshot, {
+    code: catalog.product_type_code, quote_mode: catalog.quote_mode, structural_options: catalog.structural_options,
+  }, q.request_payload.structure_answers);
+  if (structural.status && structural.status !== "eligible") {
+    return { ok: false, status: 422, errorCode: "MANUAL_QUOTE_REQUIRED", message: "Confirm eligible product construction before locking this quote." };
   }
 
   const locked = await one<Record<string, unknown>>(

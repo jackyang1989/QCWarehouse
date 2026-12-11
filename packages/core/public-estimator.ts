@@ -8,8 +8,10 @@ import {
   getStandardInspectionPreset,
   loadCatalogPricingContext,
   resolveCurrentEffectiveVersion,
+  structureAnswersSchema,
   type BillingUnit,
   type PricingLineItem,
+  type StructureQuoteStatus,
   type discountRuleSchema,
 } from "./pricing-engine";
 
@@ -41,6 +43,7 @@ export const estimatorServiceGroupSchema = z
     service_type: z.enum(["inspection", "compare", "reference_match"]).default("inspection"),
     product_type_code: z.string().trim().regex(/^[a-z0-9_]{2,80}$/),
     base_qty: z.number().int().min(1).max(10_000),
+    structure_answers: structureAnswersSchema.optional(),
     preset: z.enum(["basic", "standard", "custom"]).default("custom"),
     modules: z.array(estimatorModuleSelectionSchema).max(12).default([]),
     has_existing_golden_sample: z.boolean().default(false),
@@ -137,9 +140,10 @@ export type PublicEstimateGroupResult = {
   base_cents: number;
   service_fees_cents: number;
   addons_cents: number;
-  subtotal_cents: number;
+  subtotal_cents: number | null;
   manual_quote_required: boolean;
   manual_quote_reasons: string[];
+  structure_quote_status?: StructureQuoteStatus | null;
   disclosures: string[];
   conditional_disclosures: string[];
 };
@@ -339,6 +343,7 @@ export async function calculatePublicMultiGroupEstimate(
           service_type: grp.service_type,
           product_type_code: grp.product_type_code,
           base_qty: grp.base_qty,
+          structure_answers: grp.structure_answers,
           modules: effectiveModules,
           golden_sample_ids: anonRefIds,
           archive_new_golden_samples: grp.archive_new_golden_samples,
@@ -395,7 +400,9 @@ export async function calculatePublicMultiGroupEstimate(
     let baseCents = 0;
     let serviceFeesCents = 0;
     let addonsCents = 0;
-    for (const li of calc.line_items) {
+    const unpricedStructure = calc.structure_quote_status !== null && calc.structure_quote_status !== "eligible";
+    const estimateLines = unpricedStructure ? [] : calc.line_items;
+    for (const li of estimateLines) {
       if (li.module_code === "M01") {
         baseCents += li.amount_cents;
       } else if (li.module_code) {
@@ -420,13 +427,14 @@ export async function calculatePublicMultiGroupEstimate(
       status: calc.manual_quote_required ? "manual_quote_required" : "priced",
       unavailable_reason_zh: null,
       unavailable_reason_en: null,
-      line_items: calc.line_items,
+      line_items: estimateLines,
       base_cents: baseCents,
       service_fees_cents: serviceFeesCents,
       addons_cents: addonsCents,
-      subtotal_cents: calc.subtotal_cents,
+      subtotal_cents: unpricedStructure ? null : calc.subtotal_cents,
       manual_quote_required: calc.manual_quote_required,
       manual_quote_reasons: calc.manual_quote_reasons,
+      structure_quote_status: calc.structure_quote_status,
       disclosures: calc.disclosures,
       conditional_disclosures: condDisclosures,
     });
@@ -576,6 +584,8 @@ export async function calculatePublicMultiGroupEstimate(
   }
 
   const manualQuoteRequired = allManualReasons.length > 0;
+  const unpricedStructure = groupResults.some(group => group.structure_quote_status === "needs_details" ||
+    group.structure_quote_status === "manual");
   const status: PublicMultiGroupEstimateResult["status"] = manualQuoteRequired
     ? "manual_quote_required"
     : !pubRow.business_approved || pubRow.publication_scope !== "production"
@@ -595,16 +605,16 @@ export async function calculatePublicMultiGroupEstimate(
     rounding_mode: roundingMode,
     can_checkout_online: !manualQuoteRequired && pubRow.business_approved && pubRow.publication_scope === "production",
     total_base_qty: totalBaseQty,
-    base_subtotal_cents: baseSubtotalCents,
-    service_fees_subtotal_cents: serviceFeesSubtotalCents,
-    addons_subtotal_cents: addonsSubtotalCents,
-    order_fixed_fee_cents: fixedFeeCents,
-    subtotal_cents: subtotalCents,
-    discount_cents: discountCents,
-    minimum_topup_cents: minimumTopupCents,
-    total_cents: totalCents,
+    base_subtotal_cents: unpricedStructure ? null : baseSubtotalCents,
+    service_fees_subtotal_cents: unpricedStructure ? null : serviceFeesSubtotalCents,
+    addons_subtotal_cents: unpricedStructure ? null : addonsSubtotalCents,
+    order_fixed_fee_cents: unpricedStructure ? 0 : fixedFeeCents,
+    subtotal_cents: unpricedStructure ? null : subtotalCents,
+    discount_cents: unpricedStructure ? 0 : discountCents,
+    minimum_topup_cents: unpricedStructure ? 0 : minimumTopupCents,
+    total_cents: unpricedStructure ? null : totalCents,
     groups: groupResults,
-    order_adjustments: orderAdjustments,
+    order_adjustments: unpricedStructure ? [] : orderAdjustments,
     manual_quote_required: manualQuoteRequired,
     manual_quote_reasons: allManualReasons,
     disclosures: [...allDisclosures],

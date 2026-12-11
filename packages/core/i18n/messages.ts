@@ -183,6 +183,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.COMPARE_SIZE_MISMATCH_UNCONFIRMED", "Confirm size comparability before comparing differing sizes.", "横向对比不同尺码样品前须先确认可比性。"),
   entry("error.ORDER_NOT_VERIFIED_FOR_HISTORY", "Draft, unpaid, or cancelled orders cannot enter Product History.", "草稿、未付款或已取消订单不能沉淀为已核实商品历史。"),
   entry("error.MANUAL_QUOTE_REQUIRED", "This configuration requires structured manual review before payment.", "当前配置需要人工评估报价，暂不支持直接自助结账。"),
+  entry("error.INVALID_CONDITIONAL_PRICING", "Choose questions from the product catalog and set an online unit rate.", "请使用商品目录中的结构问题，并填写可在线计价的单价。"),
   entry("error.DRAFT_NOT_FOUND", "No saved anonymous estimate draft matches this browser session.", "当前浏览器会话未匹配到已保存的匿名估价草稿。"),
   entry("error.DRAFT_REVOKED", "This anonymous estimate draft has been deleted or revoked.", "该匿名估价草稿已被删除或撤销。"),
   entry("error.DRAFT_CLAIMED_BY_OTHER_ACCOUNT", "This anonymous estimate draft was already claimed by another account.", "该匿名估价草稿已被其他账号认领。"),

@@ -133,6 +133,7 @@ export type EvaluatedDraftGroup = {
   product_type_name_zh: string | null;
   product_type_name_en: string | null;
   base_qty: number;
+  structure_answers?: Record<string, boolean>;
   preset: CartPreset;
   customer_authorized_destructive: boolean;
   archive_new_golden_samples: number;
@@ -679,6 +680,7 @@ export async function evaluateDraftAgainstLiveCatalog(
         product_type_code: grp.product_type_code,
         base_qty: grp.base_qty,
         org_id: orgId,
+        structure_answers: grp.structure_answers,
         modules: validModules.map((m) => ({
           module_code: m.module_code,
           option_code: m.option_code,
@@ -702,7 +704,9 @@ export async function evaluateDraftAgainstLiveCatalog(
       { callerIsStaff: false },
     );
 
-    const changedModules = buildModuleDiffs(savedLineItems, calc.line_items);
+    const unpricedStructure = calc.structure_quote_status !== null && calc.structure_quote_status !== "eligible";
+    const liveLines = unpricedStructure ? [] : calc.line_items;
+    const changedModules = buildModuleDiffs(savedLineItems, liveLines);
     const discModuleSet = new Set(discontinuedModules.map((d) => d.module_code));
     const survivingModuleRateChanged = changedModules.some(
       (cm) => !cm.module_code || !discModuleSet.has(cm.module_code),
@@ -715,7 +719,7 @@ export async function evaluateDraftAgainstLiveCatalog(
     }
 
     if (!groupBenchmarkBlocked) {
-      indicativeSubtotalCents += calc.subtotal_cents;
+      if (!unpricedStructure) indicativeSubtotalCents += calc.subtotal_cents;
       if (calc.manual_quote_required) {
         anyManualQuote = true;
         allManualReasons.push(...calc.manual_quote_reasons.map((r) => `[${grp.group_id}] ${r}`));
@@ -754,10 +758,11 @@ export async function evaluateDraftAgainstLiveCatalog(
         savedSubtotal !== null && !calc.manual_quote_required ? calc.subtotal_cents - savedSubtotal : null,
       manual_quote_required: calc.manual_quote_required,
       manual_quote_reasons: calc.manual_quote_reasons,
+      structure_answers: grp.structure_answers,
       discontinued_modules: discontinuedModules,
       changed_modules: changedModules,
       valid_modules: validModules,
-      valid_line_items: calc.line_items,
+      valid_line_items: liveLines,
       bound_reference_sample_id: boundRefId,
       callable_benchmarks: callableBenchmarks,
     });
@@ -1285,7 +1290,7 @@ export async function claimAnonymousEstimateDraft(
       customer_authorized_destructive: grp.customer_authorized_destructive,
       archive_new_golden_samples: grp.archive_new_golden_samples,
       module_coverages: coverages,
-      structure_answers: { claimed_from_anonymous_draft_id: draftRow.id, source_group_id: grp.group_id },
+      structure_answers: { ...grp.structure_answers, claimed_from_anonymous_draft_id: draftRow.id, source_group_id: grp.group_id },
     });
   }
 

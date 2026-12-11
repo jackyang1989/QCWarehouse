@@ -1,5 +1,8 @@
 "use client";
 
+import { StructureQuestions } from "./structure-questions";
+import type { StructureQuestion, StructureQuoteStatus } from "../packages/core/pricing-engine";
+
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -87,6 +90,7 @@ export type PublicEstimatorPricingCatalog = {
   publication_scope: string;
   modules: PricingModule[];
   service_rules?: Record<string, unknown>;
+  conditional_questions_by_product?: Record<string, StructureQuestion[]>;
 } | null;
 
 type EstimatorModuleSelection = {
@@ -103,6 +107,7 @@ type EstimatorGroupDraft = {
   service_type: "inspection" | "compare" | "reference_match";
   product_type_code: string;
   base_qty: number;
+  structure_answers?: Record<string, boolean>;
   preset: "basic" | "standard" | "custom";
   modules: EstimatorModuleSelection[];
   has_existing_golden_sample: boolean;
@@ -136,8 +141,9 @@ type EstimateGroupOut = {
   unavailable_reason_zh: string | null;
   unavailable_reason_en: string | null;
   line_items: LineItemOut[];
-  subtotal_cents: number;
+  subtotal_cents: number | null;
   manual_quote_reasons: string[];
+  structure_quote_status?: StructureQuoteStatus | null;
   conditional_disclosures: string[];
 };
 
@@ -845,7 +851,7 @@ export function PublicModularEstimator({
                     <select
                       id={`pt-${grp.group_id}`}
                       value={grp.product_type_code}
-                      onChange={(e) => updateGroup(idx, { product_type_code: e.target.value })}
+                      onChange={(e) => updateGroup(idx, { product_type_code: e.target.value, structure_answers: undefined })}
                     >
                       {productTypes.length === 0 ? (
                         <option value={grp.product_type_code}>{grp.product_type_code}</option>
@@ -860,6 +866,12 @@ export function PublicModularEstimator({
                   </div>
                 </div>
 
+                {pt?.quote_mode === "conditional" && (() => {
+                  const questions = pricingCatalog?.conditional_questions_by_product?.[pt.code] ?? [];
+                  return questions.length ? <StructureQuestions questions={questions} answers={grp.structure_answers ?? {}}
+                    onChange={answers => updateGroup(idx, { structure_answers: answers as Record<string, boolean> })} />
+                    : <p className="small muted">{isZh ? "此商品需人工报价。" : "This product requires a staff quote."}</p>;
+                })()}
                 <div className="grid cols2" style={{ gap: 12, marginTop: 10 }}>
                   <div className="field">
                     <label htmlFor={`qty-${grp.group_id}`}>
@@ -1199,7 +1211,9 @@ export function PublicModularEstimator({
                         #{idx + 1} {isZh ? (grp.product_type_name_zh ?? grp.product_type_code) : (grp.product_type_name_en ?? grp.product_type_code)} ({grp.base_qty})
                       </span>
                       <strong>
-                        {grp.status === "unavailable"
+                        {grp.structure_quote_status === "needs_details" ? (isZh ? "待确认商品结构" : "Construction details needed")
+                          : grp.structure_quote_status === "manual" ? (isZh ? "需人工报价" : "Staff quote required")
+                          : grp.status === "unavailable"
                           ? (isZh ? "不可开放" : "Unavailable")
                           : fmtCurrency(grp.subtotal_cents, estimate.currency)}
                       </strong>
@@ -1239,7 +1253,8 @@ export function PublicModularEstimator({
                 {isZh ? estimate.turnaround_note_zh : estimate.turnaround_note_en}
               </p>
 
-              {estimate.manual_quote_reasons.length > 0 && (
+              {estimate.manual_quote_reasons.length > 0 && !estimate.groups.some(g =>
+                g.structure_quote_status === "needs_details" || g.structure_quote_status === "manual") && (
                 <div className="line-note warning" style={{ margin: 0, fontSize: 12 }}>
                   <strong>{isZh ? "需转人工排期/核价：" : "Manual review required:"}</strong>{" "}
                   {estimate.manual_quote_reasons.join(" · ")}

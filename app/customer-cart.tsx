@@ -8,6 +8,8 @@ import type { EnabledLocale } from "../packages/core/locale-contract";
 import { CustomerSizeChartPanel } from "./customer-size-chart-panel";
 import { useLocale } from "./i18n-client";
 import { request, RequestError, Tag } from "./ui";
+import { StructureQuestions } from "./structure-questions";
+import type { StructureQuestion, StructureQuoteStatus } from "../packages/core/pricing-engine";
 
 type CatalogCategory = {
   slug: string;
@@ -35,6 +37,7 @@ type CatalogProductType = {
   name_en: string;
   billing_unit: string;
   quote_mode: string;
+  conditional_questions: StructureQuestion[];
   unit_base_cents: number | null;
   manual_quote_required: boolean;
   applicable_module_codes: string[];
@@ -207,6 +210,7 @@ type RepriceSummary = {
     expected_inbound_qty: number;
     purchased_base_inspection_qty: number;
     subtotal_cents: number | null;
+    structure_quote_status?: StructureQuoteStatus | null;
     line_items: Array<{
       code: string;
       label_zh: string;
@@ -369,6 +373,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
 
   // Step 1 catalog filter & new-group quick controls
   const [search, setSearch] = useState("");
+  const [structureInputs, setStructureInputs] = useState<Record<string, Record<string, unknown>>>({});
   const [groupFilter, setGroupFilter] = useState<string>("all");
   const [newServiceType, setNewServiceType] = useState<"inspection" | "compare" | "reference_match">("inspection");
   const serviceEdited = useRef(false);
@@ -660,6 +665,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
         expected_inbound_qty: effectiveInbound,
         purchased_base_inspection_qty: effectiveQty,
         is_full_batch_inbound: effectiveInbound > effectiveQty,
+        ...(pt.conditional_questions?.length ? { structure_answers: structureInputs[pt.id] ?? {} } : {}),
         ...(newServiceType === "reference_match" ? { reference_sample_id: selectedRefId || undefined } : {}),
         preset: "basic",
         module_coverages: [],
@@ -1006,6 +1012,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
 
   const displayManualQuote =
     summary?.manual_quote_required ?? bundle.service_groups.some((g) => g.manual_quote_required);
+  const missingStructure = summary?.groups.some(group => group.structure_quote_status === "needs_details") ?? false;
+  const manualStructure = summary?.groups.some(group => group.structure_quote_status === "manual") ?? false;
   const displayTotalCents = useMemo(() => {
     if (summary) return summary.total_cents;
     if (bundle.service_groups.length === 0) return null;
@@ -1599,8 +1607,13 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                             <strong>{zh ? pt.name_zh : pt.name_en}</strong>
                             <div className="small muted">{zh ? pt.group_name_zh : pt.group_name_en}</div>
                           </div>
-                          <strong>{fmtUsd(pt.unit_base_cents, locale, pt.manual_quote_required)}</strong>
+                          <strong>{pt.conditional_questions?.length
+                            ? (zh ? "按结构核价" : "Price depends on construction")
+                            : fmtUsd(pt.unit_base_cents, locale, pt.manual_quote_required)}</strong>
                         </div>
+                        {pt.conditional_questions?.length > 0 && <StructureQuestions questions={pt.conditional_questions}
+                          answers={structureInputs[pt.id] ?? {}} disabled={busy}
+                          onChange={answers => setStructureInputs(current => ({ ...current, [pt.id]: answers }))} />}
                         <div className="row" style={{ justifyContent: "space-between", alignItems: "center", marginTop: 10 }}>
                           <span className="small muted">
                             {pt.billing_unit === "set" ? (zh ? "按套计价" : "per set") : zh ? "按件计价" : "per piece"}
@@ -1637,7 +1650,9 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                       {zh ? "下一步：配置质检模块 →" : "Next: Configure Inspection →"}
                     </button>
                   </div>
-                  {bundle.service_groups.map((grp) => (
+                  {bundle.service_groups.map((grp) => {
+                    const questions = catalog?.product_types.find(pt => pt.id === grp.catalog_product_type_id)?.conditional_questions ?? [];
+                    return (
                     <div key={grp.id} className="card flat stack-xs" style={{ padding: 12 }}>
                       <div className="row" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
                         <div>
@@ -1690,6 +1705,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                           />
                         </label>
                       </div>
+                      {questions.length > 0 && <StructureQuestions questions={questions} answers={grp.structure_answers ?? {}}
+                        disabled={busy} onChange={structure_answers => void patchGroup(grp.id, { structure_answers })} />}
                       <details className="small">
                         <summary>{zh ? "选填补充信息（SKU / 供应商别名 / 采购单 / 对比尺码确认）" : "Optional Info (SKU / Supplier Alias / PO / Compare Size Confirmation)"}</summary>
                         <div className="row" style={{ gap: 8, flexWrap: "wrap", marginTop: 8 }}>
@@ -1731,7 +1748,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                         </div>
                       </details>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </>
@@ -1979,8 +1997,13 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
 
               {summary?.manual_quote_required ? (
                 <div className="card flat stack-xs" style={{ padding: 12, borderColor: "#d9534f" }}>
-                  <strong>{zh ? "需转人工结构化报价" : "Structured Manual Quote Required"}</strong>
-                  <p className="small muted">{summary.manual_quote_reasons.join(" · ")}</p>
+                  <strong>{missingStructure
+                    ? (zh ? "请确认商品结构后核价" : "Confirm product construction")
+                    : (zh ? "需要人工报价" : "Staff quote required")}</strong>
+                  {missingStructure && <button type="button" className="button sm" onClick={() => setStep(0)}>
+                    {zh ? "返回补充商品结构" : "Enter construction details"}
+                  </button>}
+                  {!missingStructure && !manualStructure && <p className="small muted">{summary.manual_quote_reasons.join(" · ")}</p>}
                   <Link className="button primary sm" href={zh ? "/zh/contact" : "/contact"}>
                     {zh ? "前往提交人工报价咨询" : "Request Structured Manual Quote"}
                   </Link>

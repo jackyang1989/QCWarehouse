@@ -7,6 +7,7 @@ import { BilingualEntityPanel } from "./bilingual-editor";
 import { useLocale } from "./i18n-client";
 import { Action, ErrorBlock, Field, Form, Panel, request, Select, Table, Tag, text, useLoad } from "./ui";
 import type { Actor } from "../packages/core/common";
+import type { StructureQuestion } from "../packages/core/pricing-engine";
 
 type Row = Record<string, any>;
 
@@ -56,6 +57,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
   const [draftModules, setDraftModules] = useState<Record<string, any> | null>(null);
   const [draftServiceRules, setDraftServiceRules] = useState<Record<string, any> | null>(null);
   const [presetCategory, setPresetCategory] = useState("");
+  const [conditionalProductCode, setConditionalProductCode] = useState("");
   const [draftOrderRules, setDraftOrderRules] = useState<Record<string, any> | null>(null);
   const [draftPtOverrides, setDraftPtOverrides] = useState<Record<string, any> | null>(null);
   const [draftDiscountRules, setDraftDiscountRules] = useState<Row[] | null>(null);
@@ -99,6 +101,9 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
   const categoryPresets: Record<string, Array<{ module_code: string; option_code: string }>> = activeServiceRules.standard_preset_by_category ?? {};
   const standardPreset = categoryPresets[currentPresetCategory] ?? overview?.default_standard_preset ?? [];
   const activePtOverrides = draftPtOverrides ?? (book?.product_type_overrides as Record<string, any> | undefined) ?? {};
+  const conditionalProducts: Array<{ code: string; name_zh: string; name_en: string; questions: StructureQuestion[] }> =
+    overview?.conditional_products ?? [];
+  const conditionalProduct = conditionalProducts.find(product => product.code === conditionalProductCode) ?? conditionalProducts[0];
   const activeDiscountRules = draftDiscountRules ?? ((book?.discount_rules as Row[] | undefined) ?? []);
   const activeVolumeTiers = draftVolumeTiers ?? ((book?.volume_discount_tiers as Row[] | undefined) ?? []);
   const activeEffectiveFrom =
@@ -923,6 +928,48 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
 
             <div className="card-soft" style={{ marginBottom: 14 }}>
               <strong>4. 品类特化覆盖价、优惠券/促销规则与批量效率阶梯</strong>
+              {conditionalProduct && canEdit && <div className="stack-sm">
+                <label className="field">
+                  {zh ? "条件报价商品" : "Product for conditional pricing"}
+                  <select value={conditionalProduct.code} onChange={event => setConditionalProductCode(event.target.value)}>
+                    {conditionalProducts.map(product => <option key={product.code} value={product.code}>
+                      {zh ? product.name_zh : product.name_en}
+                    </option>)}
+                  </select>
+                </label>
+                <Form key={conditionalProduct.code} label={zh ? "应用到价表草稿" : "Apply to pricing draft"} run={async data => {
+                  const allowed = Object.fromEntries(conditionalProduct.questions.flatMap(question => {
+                    const answer = text(data, question.key);
+                    return answer ? [[question.key, answer === "true"]] : [];
+                  }));
+                  if (!Object.keys(allowed).length) throw new Error(zh ? "请至少设置一道核价条件。" : "Choose at least one construction condition.");
+                  const cents = text(data, "conditional_unit_cents");
+                  if (!cents) throw new Error(zh ? "请填写获批准的单价。" : "Enter the approved unit rate.");
+                  setDraftPtOverrides({
+                    ...activePtOverrides,
+                    [conditionalProduct.code]: {
+                      ...activePtOverrides[conditionalProduct.code], unit_cents: Number(cents),
+                      manual_quote: false, conditional_answers: allowed,
+                    },
+                  });
+                }}>
+                  <div className="fields">
+                    <label>{zh ? "符合条件时的单价（最小货币单位）" : "Eligible unit rate (minor currency units)"}
+                      <input name="conditional_unit_cents" type="number" min={0} max={500000} step={1}
+                        defaultValue={activePtOverrides[conditionalProduct.code]?.unit_cents ?? ""} required />
+                    </label>
+                    {conditionalProduct.questions.map(question => <label key={question.key}>
+                      {zh ? question.label_zh : question.label_en}
+                      <select name={question.key}
+                        defaultValue={String(activePtOverrides[conditionalProduct.code]?.conditional_answers?.[question.key] ?? "")}>
+                        <option value="">{zh ? "不作为核价条件" : "Not used for pricing"}</option>
+                        <option value="true">{zh ? "有，允许在线报价" : "Yes qualifies for online pricing"}</option>
+                        <option value="false">{zh ? "没有，允许在线报价" : "No qualifies for online pricing"}</option>
+                      </select>
+                    </label>)}
+                  </div>
+                </Form>
+              </div>}
               <div style={{ marginTop: 8 }}>
                 <Table
                   headers={["品类编码 (product_type)", "覆盖单价 (cents)", "转人工核价", "备注", "操作"]}
@@ -939,7 +986,9 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                         setDraftPtOverrides(next);
                       }}
                     />,
-                    <Tag key="m" tone={cfg.manual_quote ? "yellow" : "green"}>{cfg.manual_quote ? "manual" : "auto"}</Tag>,
+                    <Tag key="m" tone={cfg.manual_quote ? "yellow" : "green"}>{cfg.manual_quote
+                      ? (zh ? "人工报价" : "Staff quote") : cfg.conditional_answers
+                      ? (zh ? "条件报价" : "Conditional") : (zh ? "在线报价" : "Online")}</Tag>,
                     <span key="n" className="small muted">{String(cfg.note ?? "—")}</span>,
                     canEdit ? (
                       <button
@@ -966,6 +1015,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                       if (!code) return;
                       const next = structuredClone(activePtOverrides);
                       next[code] = {
+                        ...next[code],
                         unit_cents: Number(text(f, "unit_cents") || 0),
                         manual_quote: text(f, "manual_quote") === "yes",
                         note: text(f, "note") || undefined,

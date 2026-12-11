@@ -580,7 +580,7 @@ function buildOrderLinePayload(
   grp: Record<string, any>,
   tpl: ResolvedOfferTemplate,
   groupIndex: number,
-  summaryGroup: { subtotal_cents: number | null; line_items: any[] },
+  summaryGroup: { subtotal_cents: number | null; priced_structure?: unknown[] },
   totalAmountCents: number,
 ) {
   const qty = Number(grp.purchased_base_inspection_qty);
@@ -617,6 +617,7 @@ function buildOrderLinePayload(
     ...(grp.optional_sku_ref ? { optional_sku_ref: grp.optional_sku_ref } : {}),
     ...(grp.optional_supplier_alias ? { optional_supplier_alias: grp.optional_supplier_alias } : {}),
     ...(grp.optional_po_ref ? { optional_po_ref: grp.optional_po_ref } : {}),
+    ...(summaryGroup.priced_structure?.length ? { priced_structure: summaryGroup.priced_structure } : {}),
   };
   const snapshotLine = {
     category_id: tpl.category_id,
@@ -635,7 +636,7 @@ async function insertFrozenOrderLines(
   orderId: string,
   orgId: string,
   serviceGroups: Record<string, any>[],
-  summary: { total_cents: number | null; groups: Array<{ group_id: string; subtotal_cents: number | null; line_items: any[] }> },
+  summary: { total_cents: number | null; groups: Array<{ group_id: string; subtotal_cents: number | null; priced_structure?: unknown[] }> },
 ) {
   const quoteLines: Array<Record<string, any>> = [];
   for (let i = 0; i < serviceGroups.length; i++) {
@@ -644,7 +645,6 @@ async function insertFrozenOrderLines(
     const sumGrp = summary.groups.find((g) => g.group_id === String(grp.id)) ?? {
       group_id: String(grp.id),
       subtotal_cents: Number(grp.quoted_total_cents ?? 0),
-      line_items: [],
     };
     const payload = buildOrderLinePayload(grp, tpl, i, sumGrp, Number(summary.total_cents ?? 0));
     const insertedLine = await one<{ id: string }>(
