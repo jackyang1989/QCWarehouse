@@ -184,6 +184,7 @@ export interface CanonicalRenderDocument {
     uninspected_custody_only_qty: number;
     inspected_item_codes: string[];
     uninspected_item_codes: string[];
+    variant_assignments?: Array<{ item_code: string; variant: string; addons: string[] }>;
   };
   measurements: CanonicalMeasurementRow[];
   tolerance_stats: {
@@ -626,6 +627,17 @@ export function buildCanonicalRenderDocument(params: {
     : {}) as Record<string, unknown>;
 
   const tasks = Array.isArray(facts.tasks) ? (facts.tasks as Array<Record<string, unknown>>) : [];
+  const variantAssignments = tasks.flatMap(task => {
+    if (!task.item_code || !task.declared_variant || typeof task.declared_variant !== "object") return [];
+    const variant = task.declared_variant as Record<string, unknown>;
+    return [{
+      item_code: String(task.item_code),
+      variant: [variant.sku_code, variant.color, variant.size].filter(Boolean).join(" / "),
+      addons: Array.isArray(task.compiled_modules)
+        ? task.compiled_modules.map(String).filter(code => !["base_inspection", "M01"].includes(code))
+        : [],
+    }];
+  });
   const taskCodeById = new Map<string, string>();
   const allModules = new Set<string>();
   for (const t of tasks) {
@@ -930,6 +942,7 @@ export function buildCanonicalRenderDocument(params: {
       uninspected_custody_only_qty: uninspectedQty,
       inspected_item_codes: inspectedCodes,
       uninspected_item_codes: uninspectedCodes,
+      ...(variantAssignments.length ? { variant_assignments: variantAssignments } : {}),
     },
     measurements,
     tolerance_stats: {
@@ -989,7 +1002,14 @@ export function renderReportHtml(
         <p>${isZh ? "收仓实物" : "Arrived"}: <strong>${doc.sampling.arrived_physical_qty}</strong> ·
            ${isZh ? "本次实检" : "Inspected"}: <strong>${doc.sampling.selected_for_inspection_qty}</strong> ·
            ${isZh ? "在库未检" : "Uninspected Custody"}: <strong>${doc.sampling.uninspected_custody_only_qty}</strong></p>
-        ${!doc.flags.has_tolerances ? `<p class="notice">${escapeHtml(doc.copy.no_tolerance_notice)}</p>` : ""}`;
+        ${!doc.flags.has_tolerances ? `<p class="notice">${escapeHtml(doc.copy.no_tolerance_notice)}</p>` : ""}
+        ${doc.sampling.variant_assignments?.length ? `<table><thead><tr>
+          ${(isZh ? ["实物编号", "变体", "加项分配"] : ["Item code", "Variant", "Assigned add-ons"])
+          .map(label => `<th>${escapeHtml(label)}</th>`).join("")}
+        </tr></thead><tbody>${doc.sampling.variant_assignments.map(row => `<tr>
+          ${[row.item_code, row.variant, row.addons.join(", ") || "—"]
+            .map(value => `<td>${escapeHtml(value)}</td>`).join("")}
+        </tr>`).join("")}</tbody></table>` : ""}`;
     } else if (sec.key === "scope_and_uninspected") {
       body = `<p class="notice">${escapeHtml(doc.copy.uninspected_notice)}</p>
         <p>${isZh ? "在库未检编号" : "Uninspected Item Codes"}: ${escapeHtml(doc.sampling.uninspected_item_codes.join(", ") || "—")}</p>`;
@@ -1530,6 +1550,13 @@ export async function renderReportPdf(
       );
       if (!doc.flags.has_tolerances) {
         drawTextLines(doc.copy.no_tolerance_notice, { color: primaryColor });
+      }
+      if (doc.sampling.variant_assignments?.length) {
+        drawTextLines(isZh ? "实物编号 / 变体 / 加项分配"
+          : "Item code / Variant / Assigned add-ons", { bold: true });
+        for (const row of doc.sampling.variant_assignments) {
+          drawTextLines([row.item_code, row.variant, row.addons.join(", ") || "—"].join(" | "));
+        }
       }
     } else if (sec.key === "scope_and_uninspected") {
       drawTextLines(doc.copy.uninspected_notice);

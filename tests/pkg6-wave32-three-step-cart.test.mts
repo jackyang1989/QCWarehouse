@@ -1214,6 +1214,27 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
   assert.equal(badVariant.body.error.code, "INVALID_VARIANT_MATRIX");
   const { body: { service_groups } } = await customer.fetch(editPath, { optional_variant_matrix: variants }, "PATCH");
   assert.deepEqual(service_groups[0].optional_variant_matrix, variants);
+  const first = variants[0]!;
+  const sixth = variants[5]!;
+  const allocations = { [first.variant_id]: 1, [sixth.variant_id]: 1 };
+  const scopedModule = {
+    module_code: "M02", coverage_qty: 2, overlap_mode: "allow_overlap",
+    pricing_snapshot: { option_code: "points_3", variant_allocations: allocations },
+  };
+  const invalidAllocations = [
+    { ...scopedModule, coverage_qty: 1 },
+    { ...scopedModule, pricing_snapshot: { ...scopedModule.pricing_snapshot, variant_allocations: { [randomUUID()]: 2 } } },
+    { ...scopedModule, pricing_snapshot: { ...scopedModule.pricing_snapshot, coverage_mode: "percentage", coverage_pct: 4 } },
+  ];
+  for (const invalid of invalidAllocations) {
+    const rejected = await customer.fetch(editPath, { module_coverages: [invalid] }, "PATCH", 422);
+    assert.equal(rejected.body.error.code, "INVALID_VARIANT_ALLOCATION");
+  }
+  const { body: scoped } = await customer.fetch(editPath, { module_coverages: [scopedModule] }, "PATCH");
+  const pricedModule = scoped.service_groups[0].module_coverages[0];
+  assert.equal(pricedModule.coverage_qty, 2);
+  assert.equal(pricedModule.subtotal_cents, 2 * pricedModule.unit_cents);
+  assert(pricedModule.subtotal_cents > 0);
 
   const { body: payment } = await customer.fetch(`/cart/${cart.id}/pay`, {
     channel: "stripe", confirm_price_change: true,
@@ -1223,8 +1244,11 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
     },
   });
   assert.equal(payment.commercial_snapshot.groups[0].purchased_base_inspection_qty, 50);
-  assert.equal(payment.commercial_snapshot.groups[0].subtotal_cents, 25000);
+  assert.equal(payment.commercial_snapshot.groups[0].subtotal_cents, 25000 + pricedModule.subtotal_cents);
   assert.deepEqual(payment.commercial_snapshot.groups[0].variants, variants);
+  assert.deepEqual(payment.commercial_snapshot.groups[0].variant_module_coverages, [
+    { module_code: "M02", option_code: "points_3", allocations },
+  ]);
   await customer.fetch(`/checkout/demo/${payment.attempt_id}`, {});
 
   const sendPath = `/orders/${payment.order_id}/send-items`;
@@ -1254,7 +1278,6 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
   const { rows: [parcel] } = await pool.query(
     "SELECT p.id, p.revision FROM packages p JOIN warehouse_items w ON w.package_id = p.id WHERE w.id = $1", [itemId],
   );
-  const sixth = variants[5]!;
   const identify = {
     revision: Number(parcel.revision), mode: "same_scope_batch", item_ids: [itemId],
     order_line_id: expected[0]!.order_line_id, auto_create_print_job: false, require_label_readback: false,
@@ -1270,4 +1293,36 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
     "SELECT expected_item_id FROM order_line_item_links WHERE item_id = $1 AND unlinked_at IS NULL", [itemId],
   );
   assert.equal(links[0].expected_item_id, expected.find(row => row.declared_fields.sku_code === sixth.sku_code)!.id);
+
+  const planScope = {
+    order_id: payment.order_id, order_line_id: expected[0]!.order_line_id, allow_partial_batch: true, selection_method: "full",
+  };
+  await receiver.fetch("/staff/sampling-plans/preview", { ...planScope, allow_partial_batch: false }, "POST", 409);
+  const { body: firstBatch } = await receiver.fetch("/staff/sampling-plans/lock", planScope, "POST", 201);
+  const { body: firstCompiled } = await receiver.fetch(`/staff/sampling-plans/${firstBatch.plan.id}/compile`, {});
+  assert.deepEqual(firstCompiled.tasks.map((task: any) => task.compiled_modules), [["base_inspection", "M02"]]);
+  for (const variant of [sixth, variants[1]!, first]) {
+    const id = await insertWarehouseItem(customerA.orgId, customerA.userId, `S-${randomUUID().slice(0, 6)}`);
+    const { rows: [nextParcel] } = await pool.query(
+      "SELECT p.id, p.revision FROM packages p JOIN warehouse_items w ON w.package_id = p.id WHERE w.id = $1", [id],
+    );
+    await receiver.fetch(`/staff/packages/${nextParcel.id}/identify`, {
+      ...identify, revision: Number(nextParcel.revision), item_ids: [id],
+      observed_attributes: { sku_code: variant.sku_code, color: variant.color, size: variant.size },
+    });
+  }
+  const { body: nextBatch } = await receiver.fetch("/staff/sampling-plans/lock", planScope, "POST", 201);
+  await receiver.fetch(`/staff/sampling-plans/${nextBatch.plan.id}/compile`, {});
+  const { rows: assignments } = await pool.query(
+    `SELECT e.declared_fields->>'sku_code' AS sku, t.compiled_modules
+       FROM inspection_tasks t JOIN order_line_item_links link ON link.id = t.assignment_id
+       JOIN expected_items e ON e.id = link.expected_item_id
+       WHERE t.compiled_batch_id IS NOT NULL AND t.sampling_plan_version_id = $1 ORDER BY sku`,
+    [nextBatch.plan.id],
+  );
+  assert.deepEqual(assignments, [
+    { sku: first.sku_code, compiled_modules: ["base_inspection", "M02"] },
+    { sku: variants[1]!.sku_code, compiled_modules: ["base_inspection"] },
+    { sku: sixth.sku_code, compiled_modules: ["base_inspection"] },
+  ]);
 });

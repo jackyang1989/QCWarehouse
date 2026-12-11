@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { type DB } from "../db";
 import { audit, code, event, guard, one, organization, role, uuid, type Actor } from "./common";
-import { hasDeclaredVariant, matchesDeclaredVariant } from "./commerce-variants";
+import { hasDeclaredVariant, matchesDeclaredVariant, type VariantAllocations } from "./commerce-variants";
 import { assertBenchmarkCallableForMatching, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { businessDeadline, parseDateList } from "./orders";
@@ -96,6 +96,7 @@ interface CandidateItemRow {
   linked_declared_fields: Record<string, any> | null;
   active_plan_role: string | null;
   sku_key: string;
+  declared_variant_id?: string;
 }
 
 interface ModuleCoverageDef {
@@ -104,6 +105,19 @@ interface ModuleCoverageDef {
   overlap_mode: "allow_overlap" | "dedicated_sample";
   unit_cents: number;
   subtotal_cents: number;
+  variant_allocations?: VariantAllocations;
+}
+
+function identifySamplingVariant(
+  variants: Record<string, unknown>[],
+  observed: Record<string, unknown>,
+  linked: Record<string, unknown> | null,
+): string | undefined {
+  const match = linked?.declared_variant_id
+    ? variants.find(row => row.declared_variant_id === linked.declared_variant_id)
+    : variants.find(row => matchesDeclaredVariant(row, observed));
+  return typeof match?.declared_variant_id === "string" && matchesDeclaredVariant(match, observed)
+    ? match.declared_variant_id : undefined;
 }
 
 function deriveSkuKey(
@@ -212,9 +226,10 @@ async function loadLineScopeContext(
     [input.order_line_id, order.id],
   );
 
-  const effectiveGroupId =
-    input.service_group_id ??
-    (typeof line.options?.service_group_id === "string" ? line.options.service_group_id : null);
+  const declaredGroupId = typeof line.options?.service_group_id === "string" ? line.options.service_group_id : null;
+  guard(!input.service_group_id || !declaredGroupId || input.service_group_id === declaredGroupId,
+    "SERVICE_GROUP_NOT_IN_ORDER", "The selected service group does not match the order line.", 409);
+  const effectiveGroupId = declaredGroupId ?? input.service_group_id ?? null;
 
   let serviceGroup: Record<string, any> | null = null;
   if (effectiveGroupId) {
@@ -232,7 +247,14 @@ async function loadLineScopeContext(
   }
 
   let moduleCoverages: ModuleCoverageDef[] = [];
-  if (effectiveGroupId) {
+  const frozenCoverages = line.attributes?.module_coverages as ModuleCoverageDef[] | undefined;
+  const usesVariantAllocation = Array.isArray(frozenCoverages) && frozenCoverages.some(coverage => coverage.variant_allocations);
+  const declaredVariants: Record<string, unknown>[] = usesVariantAllocation
+    ? (line.attributes?.expected_lines ?? []).filter(hasDeclaredVariant)
+    : [];
+  if (usesVariantAllocation) {
+    moduleCoverages = frozenCoverages;
+  } else if (effectiveGroupId) {
     const covRows = (
       await db.query<Record<string, any>>(
         `SELECT module_code, coverage_qty, overlap_mode, unit_cents, subtotal_cents
@@ -309,6 +331,7 @@ async function loadLineScopeContext(
   const allItems: CandidateItemRow[] = rawItems.map((r) => ({
     ...r,
     sku_key: deriveSkuKey(r.actual_attributes, r.linked_declared_fields),
+    declared_variant_id: identifySamplingVariant(declaredVariants, r.actual_attributes, r.linked_declared_fields),
   }));
 
   const whQueryRows = (
@@ -359,6 +382,7 @@ async function loadLineScopeContext(
   const eligibleCandidates = allItems.filter(
     (it) =>
       it.identity_state === "identified" &&
+      (!usesVariantAllocation || Boolean(it.declared_variant_id)) &&
       (!it.label_readback_required || Boolean(it.label_readback_verified_at)) &&
       it.sampling_disposition !== "selected_for_inspection" &&
       it.sampling_disposition !== "replaced_out" &&
@@ -388,6 +412,7 @@ async function loadLineScopeContext(
     serviceGroup,
     effectiveGroupId,
     moduleCoverages,
+    declaredVariants,
     allItems,
     eligibleCandidates,
     unidentifiedPending,
@@ -409,6 +434,7 @@ function buildSelectionAndModules(params: {
   remainingQuota: number;
   purchasedBaseQty: number;
   moduleCoverages: ModuleCoverageDef[];
+  remainingVariants: Map<string, number>;
   serviceType: "inspection" | "compare" | "reference_match";
   allowPartialBatch: boolean;
 }) {
@@ -423,6 +449,7 @@ function buildSelectionAndModules(params: {
     remainingQuota,
     purchasedBaseQty,
     moduleCoverages,
+    remainingVariants,
     serviceType,
     allowPartialBatch,
   } = params;
@@ -444,6 +471,17 @@ function buildSelectionAndModules(params: {
   }
 
   let selectedItems: CandidateItemRow[] = [];
+  const availableByVariant = (candidates: CandidateItemRow[]) => {
+    if (!remainingVariants.size) return candidates;
+    const available = new Map(remainingVariants);
+    return candidates.filter(candidate => {
+      const id = candidate.declared_variant_id ?? "";
+      const qty = available.get(id) ?? 0;
+      if (!qty) return false;
+      available.set(id, qty - 1);
+      return true;
+    });
+  };
 
   if (method === "designated_samples") {
     const ids = designatedItemIds ?? [];
@@ -513,8 +551,11 @@ function buildSelectionAndModules(params: {
     const ranked = sortedCanonical
       .map((item) => ({ item, digest: deterministicSeedDigest(effectiveSeed, item.id) }))
       .sort((a, b) => a.digest.localeCompare(b.digest));
-    selectedItems = ranked.slice(0, desired).map((r) => r.item);
+    selectedItems = availableByVariant(ranked.map(row => row.item)).slice(0, desired);
+    guard(selectedItems.length === desired, "SAMPLING_TARGET_MISSING",
+      "The ready variants cannot satisfy the requested random sample count.", 409);
   } else if (method === "percentage") {
+    const available = availableByVariant(eligibleCandidates);
     const pct = percentage ?? 100;
     const computed = Math.max(1, Math.ceil((eligibleCandidates.length * pct) / 100));
     const desired = targetQty ?? Math.min(computed, remainingQuota);
@@ -525,15 +566,16 @@ function buildSelectionAndModules(params: {
       422,
     );
     guard(
-      eligibleCandidates.length >= desired,
+      available.length >= desired,
       "SAMPLING_CANDIDATES_INSUFFICIENT",
       `Percentage sampling requires ${desired} identified candidates, but only ${eligibleCandidates.length} are ready.`,
       409,
     );
-    selectedItems = eligibleCandidates.slice(0, desired);
+    selectedItems = available.slice(0, desired);
   } else {
     // 'full' method
-    const desired = targetQty ?? Math.min(remainingQuota, eligibleCandidates.length);
+    const available = availableByVariant(eligibleCandidates);
+    const desired = targetQty ?? Math.min(remainingQuota, available.length);
     guard(
       desired <= remainingQuota,
       "SAMPLING_EXCEEDS_PURCHASED_SCOPE",
@@ -541,7 +583,7 @@ function buildSelectionAndModules(params: {
       422,
     );
     guard(
-      eligibleCandidates.length >= desired,
+      available.length >= desired,
       "SAMPLING_CANDIDATES_INSUFFICIENT",
       `Full selection requires ${desired} identified candidates, but only ${eligibleCandidates.length} are ready.`,
       409,
@@ -554,9 +596,15 @@ function buildSelectionAndModules(params: {
         409,
       );
     }
-    selectedItems = eligibleCandidates.slice(0, desired);
+    selectedItems = available.slice(0, desired);
   }
 
+  guard(availableByVariant(selectedItems).length === selectedItems.length, "SAMPLING_TARGET_MISSING",
+    "Selected items exceed the remaining quantity of a declared variant.", 409);
+  if (remainingVariants.size && !allowPartialBatch) {
+    guard(selectedItems.length === remainingQuota, "SAMPLING_TARGET_MISSING",
+      "Wait until the remaining declared variants are available, or choose a partial batch.", 409);
+  }
   guard(
     selectedItems.length > 0,
     "SAMPLING_CANDIDATES_INSUFFICIENT",
@@ -584,44 +632,38 @@ function buildSelectionAndModules(params: {
       const aDed = a.overlap_mode === "dedicated_sample" ? 0 : 1;
       const bDed = b.overlap_mode === "dedicated_sample" ? 0 : 1;
       if (aDed !== bDed) return aDed - bDed;
+      if (Boolean(a.variant_allocations) !== Boolean(b.variant_allocations)) return a.variant_allocations ? -1 : 1;
       return a.module_code.localeCompare(b.module_code);
     });
 
-  for (const cov of secondaryCoverage) {
-    const desiredModQty = Math.min(cov.coverage_qty, selectedItems.length);
+  for (const coverage of secondaryCoverage) {
     guard(
-      cov.coverage_qty <= purchasedBaseQty,
+      coverage.coverage_qty <= purchasedBaseQty,
       "SAMPLING_EXCEEDS_PURCHASED_SCOPE",
-      `Module '${cov.module_code}' coverage (${cov.coverage_qty}) cannot exceed purchased base quantity (${purchasedBaseQty}).`,
+      `Module '${coverage.module_code}' coverage (${coverage.coverage_qty}) cannot exceed purchased base quantity (${purchasedBaseQty}).`,
       422,
     );
-    if (cov.overlap_mode === "allow_overlap") {
-      // Allow overlap with base_inspection and other allow_overlap modules while preserving
-      // dedicated_sample slots whenever sufficient non-dedicated units exist.
-      const nonDedicatedPool = selectedItems.filter((it) => !dedicatedUsedIds.has(it.id));
-      const fallbackPool = selectedItems.filter((it) => dedicatedUsedIds.has(it.id));
-      for (const it of [...nonDedicatedPool, ...fallbackPool].slice(0, desiredModQty)) {
-        moduleAssignments.get(it.id)!.push(cov.module_code);
+    const scopes = coverage.variant_allocations
+      ? Object.entries(coverage.variant_allocations).map(([id, qty]) => ({
+        qty, items: selectedItems.filter(item => item.declared_variant_id === id),
+      }))
+      : [{ qty: coverage.coverage_qty, items: selectedItems }];
+    for (const { qty, items } of scopes) {
+      const dedicated = coverage.overlap_mode === "dedicated_sample";
+      const available = items.filter(item => !dedicatedUsedIds.has(item.id));
+      const desired = Math.min(qty, items.length);
+      if (dedicated && !remainingVariants.size) {
+        guard(available.length >= desired, "SAMPLING_CANDIDATES_INSUFFICIENT",
+          `Not enough distinct units for dedicated module '${coverage.module_code}'.`, 409);
       }
-    } else {
-      // dedicated_sample: pick items not already carrying ANY secondary module if possible,
-      // and strictly never sharing with another dedicated_sample module.
-      const cleanPool = selectedItems.filter(
-        (it) => !dedicatedUsedIds.has(it.id) && moduleAssignments.get(it.id)!.length === 1,
-      );
-      const fallbackNonDedicated = selectedItems.filter(
-        (it) => !dedicatedUsedIds.has(it.id) && moduleAssignments.get(it.id)!.length > 1,
-      );
-      const pool = [...cleanPool, ...fallbackNonDedicated];
-      guard(
-        pool.length >= desiredModQty,
-        "SAMPLING_CANDIDATES_INSUFFICIENT",
-        `Dedicated-sample module '${cov.module_code}' requires ${desiredModQty} disjoint unit(s), but only ${pool.length} disjoint unit(s) remain among selected samples.`,
-        409,
-      );
-      for (const it of pool.slice(0, desiredModQty)) {
-        dedicatedUsedIds.add(it.id);
-        moduleAssignments.get(it.id)!.push(cov.module_code);
+      const pool = dedicated ? available : [...available, ...items.filter(item => dedicatedUsedIds.has(item.id))];
+      if (remainingVariants.size && selectedItems.length === remainingQuota) {
+        guard(pool.length >= qty, "SAMPLING_TARGET_MISSING",
+          `The final batch lacks the required units for module '${coverage.module_code}'.`, 409);
+      }
+      for (const item of pool.slice(0, desired)) {
+        if (dedicated) dedicatedUsedIds.add(item.id);
+        moduleAssignments.get(item.id)!.push(coverage.module_code);
       }
     }
   }
@@ -641,20 +683,40 @@ async function resolveRemainingModuleCoverages(
   orderLineId: string,
   moduleCoverages: ModuleCoverageDef[],
   purchasedBaseQty: number,
-): Promise<ModuleCoverageDef[]> {
+  declaredVariants: Record<string, unknown>[],
+) {
   const usedRows = (
-    await db.query<{ mod: string; cnt: number }>(
-      `SELECT unnest(spi.assigned_modules) AS mod, count(*)::int AS cnt
+    await db.query<{
+      assigned_modules: string[]; declared_fields: Record<string, unknown> | null; actual_attributes: Record<string, unknown>;
+    }>(
+      `SELECT spi.assigned_modules, e.declared_fields, w.actual_attributes
        FROM sampling_plan_items spi
        JOIN sampling_plan_versions spv ON spv.id = spi.plan_version_id
+       JOIN warehouse_items w ON w.id = spi.warehouse_item_id
+       LEFT JOIN expected_items e ON e.id = spi.expected_item_id
        WHERE spv.order_line_id = $1
          AND spv.status IN ('locked', 'compiled')
-         AND spi.selection_role IN ('selected_for_inspection', 'replacement_in')
-       GROUP BY 1`,
+         AND spi.selection_role IN ('selected_for_inspection', 'replacement_in')`,
       [orderLineId],
     )
   ).rows;
-  const usedMap = new Map(usedRows.map((r) => [r.mod, Number(r.cnt)]));
+  const usedMap = new Map<string, number>();
+  const usedByVariant = new Map<string, Map<string, number>>();
+  const remainingVariants = new Map(declaredVariants.map(row => [String(row.declared_variant_id), Number(row.quantity)]));
+  for (const row of usedRows) {
+    const variant = typeof row.declared_fields?.declared_variant_id === "string"
+      ? row.declared_fields.declared_variant_id
+      : identifySamplingVariant(declaredVariants, row.actual_attributes, null);
+    const variantCounts = variant && remainingVariants.has(variant) ? usedByVariant.get(variant) ?? new Map<string, number>() : null;
+    if (variant && variantCounts) {
+      remainingVariants.set(variant, Math.max(0, remainingVariants.get(variant)! - 1));
+      usedByVariant.set(variant, variantCounts);
+    }
+    for (const module of row.assigned_modules) {
+      usedMap.set(module, (usedMap.get(module) ?? 0) + 1);
+      if (variantCounts) variantCounts.set(module, (variantCounts.get(module) ?? 0) + 1);
+    }
+  }
   const out: ModuleCoverageDef[] = [];
   for (const cov of moduleCoverages) {
     if (cov.module_code === "base_inspection") {
@@ -667,12 +729,20 @@ async function resolveRemainingModuleCoverages(
       `Module '${cov.module_code}' coverage (${cov.coverage_qty}) cannot exceed purchased base quantity (${purchasedBaseQty}).`,
       422,
     );
-    const remaining = Math.max(0, cov.coverage_qty - (usedMap.get(cov.module_code) ?? 0));
+    const allocations = cov.variant_allocations && Object.fromEntries(
+      Object.entries(cov.variant_allocations).flatMap(([id, qty]) => {
+        const remaining = qty - (usedByVariant.get(id)?.get(cov.module_code) ?? 0);
+        return remaining > 0 ? [[id, remaining]] : [];
+      }),
+    );
+    const remaining = allocations
+      ? Object.values(allocations).reduce((sum, qty) => sum + qty, 0)
+      : Math.max(0, cov.coverage_qty - (usedMap.get(cov.module_code) ?? 0));
     if (remaining > 0) {
-      out.push({ ...cov, coverage_qty: remaining });
+      out.push({ ...cov, coverage_qty: remaining, ...(allocations ? { variant_allocations: allocations } : {}) });
     }
   }
-  return out;
+  return { modules: out, remainingVariants };
 }
 
 export async function getSamplingContext(db: DB, actor: Actor, rawQuery: unknown) {
@@ -838,6 +908,7 @@ export async function previewSamplingPlan(db: DB, actor: Actor, rawInput: unknow
     ctx.line.id,
     ctx.moduleCoverages,
     ctx.purchasedBaseQty,
+    ctx.declaredVariants,
   );
   const computed = buildSelectionAndModules({
     method: input.selection_method,
@@ -849,7 +920,8 @@ export async function previewSamplingPlan(db: DB, actor: Actor, rawInput: unknow
     eligibleCandidates: ctx.eligibleCandidates,
     remainingQuota,
     purchasedBaseQty: ctx.purchasedBaseQty,
-    moduleCoverages: remainingModules,
+    moduleCoverages: remainingModules.modules,
+    remainingVariants: remainingModules.remainingVariants,
     serviceType: ctx.line.service_code,
     allowPartialBatch: input.allow_partial_batch,
   });
@@ -887,6 +959,7 @@ export async function previewSamplingPlan(db: DB, actor: Actor, rawInput: unknow
 export async function lockSamplingPlan(db: DB, actor: Actor, rawInput: unknown) {
   role(actor, "receiver", "warehouse_admin", "super_admin");
   const input = lockSamplingPlanSchema.parse(rawInput);
+  await db.query("SELECT id FROM orders WHERE id = $1 FOR UPDATE", [input.order_id]);
   const ctx = await loadLineScopeContext(db, actor, {
     order_id: input.order_id,
     order_line_id: input.order_line_id,
@@ -965,6 +1038,7 @@ export async function lockSamplingPlan(db: DB, actor: Actor, rawInput: unknown) 
     ctx.line.id,
     ctx.moduleCoverages,
     ctx.purchasedBaseQty,
+    ctx.declaredVariants,
   );
   const computed = buildSelectionAndModules({
     method: input.selection_method,
@@ -976,7 +1050,8 @@ export async function lockSamplingPlan(db: DB, actor: Actor, rawInput: unknown) 
     eligibleCandidates: ctx.eligibleCandidates,
     remainingQuota,
     purchasedBaseQty: ctx.purchasedBaseQty,
-    moduleCoverages: remainingModules,
+    moduleCoverages: remainingModules.modules,
+    remainingVariants: remainingModules.remainingVariants,
     serviceType: ctx.line.service_code,
     allowPartialBatch: input.allow_partial_batch,
   });
@@ -984,6 +1059,27 @@ export async function lockSamplingPlan(db: DB, actor: Actor, rawInput: unknown) 
   const nextPlanVersion = (existingPlans[0]?.plan_version ?? 0) + 1;
   const nextBatchNo = (activePlans[0]?.batch_no ?? 0) + 1;
   const candidateIdsSorted = ctx.eligibleCandidates.map((c) => c.id).sort();
+  const reservedPositions = new Map<string, string[]>();
+  if (ctx.declaredVariants.length) {
+    const { rows } = await db.query<{ id: string; variant_id: string }>(
+      `SELECT e.id, e.declared_fields->>'declared_variant_id' AS variant_id
+         FROM expected_items e
+        WHERE e.order_line_id = $1 AND e.in_scope
+          AND NOT EXISTS (SELECT 1 FROM order_line_item_links l WHERE l.expected_item_id = e.id AND l.unlinked_at IS NULL)
+          AND NOT EXISTS (
+            SELECT 1 FROM sampling_plan_items i JOIN sampling_plan_versions p ON p.id = i.plan_version_id
+             WHERE i.expected_item_id = e.id AND p.status IN ('locked', 'compiled')
+               AND i.selection_role IN ('selected_for_inspection', 'replacement_in')
+          )
+        ORDER BY e.position FOR UPDATE OF e`,
+      [ctx.line.id],
+    );
+    for (const row of rows) {
+      const positions = reservedPositions.get(row.variant_id) ?? [];
+      positions.push(row.id);
+      reservedPositions.set(row.variant_id, positions);
+    }
+  }
 
   const plan = await one<Record<string, any>>(
     db,
@@ -1028,6 +1124,10 @@ export async function lockSamplingPlan(db: DB, actor: Actor, rawInput: unknown) 
   for (let idx = 0; idx < computed.selectedItems.length; idx++) {
     const sel = computed.selectedItems[idx]!;
     const mods = computed.moduleAssignments.get(sel.id) ?? ["base_inspection"];
+    const expectedId = sel.linked_expected_item_id ??
+      (sel.declared_variant_id ? reservedPositions.get(sel.declared_variant_id)?.shift() : null);
+    if (ctx.declaredVariants.length) guard(expectedId, "EXPECTED_VARIANT_MISMATCH",
+      "The selected item has no free expected position for its declared variant.", 409);
     await db.query(
       `INSERT INTO sampling_plan_items (
          plan_version_id, org_id, warehouse_item_id, order_line_id, expected_item_id, assignment_id,
@@ -1038,7 +1138,7 @@ export async function lockSamplingPlan(db: DB, actor: Actor, rawInput: unknown) 
         ctx.order.org_id,
         sel.id,
         ctx.line.id,
-        sel.linked_expected_item_id ?? null,
+        expectedId ?? null,
         sel.linked_assignment_id ?? null,
         mods,
         sel.sku_key,
@@ -1177,7 +1277,7 @@ export async function replaceSamplingPlanItem(
 
   const plan = await one<Record<string, any>>(
     db,
-    `SELECT spv.*, ol.template_version_id, st.code AS service_type
+    `SELECT spv.*, ol.template_version_id, ol.attributes AS line_attributes, st.code AS service_type
      FROM sampling_plan_versions spv
      JOIN order_lines ol ON ol.id = spv.order_line_id
      JOIN service_offers so ON so.id = ol.offer_id
@@ -1204,8 +1304,10 @@ export async function replaceSamplingPlanItem(
 
   const origPlanItem = await one<Record<string, any>>(
     db,
-    `SELECT * FROM sampling_plan_items
-     WHERE plan_version_id = $1 AND warehouse_item_id = $2 FOR UPDATE`,
+    `SELECT spi.*, w.actual_attributes, e.declared_fields FROM sampling_plan_items spi
+     JOIN warehouse_items w ON w.id = spi.warehouse_item_id
+     LEFT JOIN expected_items e ON e.id = spi.expected_item_id
+     WHERE spi.plan_version_id = $1 AND spi.warehouse_item_id = $2 FOR UPDATE OF spi`,
     [planId, input.original_item_id],
   );
   guard(
@@ -1314,6 +1416,13 @@ export async function replaceSamplingPlanItem(
     }
   }
 
+  if ((plan.module_coverages_snapshot as ModuleCoverageDef[] | undefined)?.some(coverage => coverage.variant_allocations)) {
+    const variants = (plan.line_attributes?.expected_lines ?? []).filter(hasDeclaredVariant);
+    const origVariant = identifySamplingVariant(variants, origPlanItem.actual_attributes, origPlanItem.declared_fields);
+    const replacementVariant = identifySamplingVariant(variants, repItem.attrs, null);
+    guard(origVariant && replacementVariant === origVariant, "EXPECTED_VARIANT_MISMATCH",
+      "Replacing an allocated item requires the same declared variant.", 409);
+  }
   const origSku = String(origPlanItem.sku_key ?? "").trim().toUpperCase();
   const repSku = deriveSkuKey(repItem.attrs, null).trim().toUpperCase();
   const skuChanged = Boolean(origSku && repSku && origSku !== "DEFAULT" && repSku !== "DEFAULT" && origSku !== repSku);
@@ -1709,11 +1818,12 @@ export async function compileSamplingPlanBatch(
 
   const selectedPlanItems = (
     await db.query<Record<string, any>>(
-      `SELECT spi.*, wi.actual_attributes, wi.identity_state, wi.custody_state,
+      `SELECT spi.*, ei.declared_fields, wi.actual_attributes, wi.identity_state, wi.custody_state,
               COALESCE(wi.label_readback_required, false) AS label_readback_required,
               wi.label_readback_verified_at
        FROM sampling_plan_items spi
        JOIN warehouse_items wi ON wi.id = spi.warehouse_item_id
+       LEFT JOIN expected_items ei ON ei.id = spi.expected_item_id
        WHERE spi.plan_version_id = $1
          AND spi.selection_role IN ('selected_for_inspection', 'replacement_in')
        ORDER BY spi.selection_rank ASC NULLS LAST FOR UPDATE OF spi, wi`,
@@ -1723,6 +1833,8 @@ export async function compileSamplingPlanBatch(
   guard(selectedPlanItems.length > 0, "SAMPLING_CANDIDATES_INSUFFICIENT", "No selected items in sampling plan.", 409);
 
   for (const sit of selectedPlanItems) {
+    guard(matchesDeclaredVariant(sit.declared_fields, sit.actual_attributes), "EXPECTED_VARIANT_MISMATCH",
+      "The observed variant no longer matches the locked sample. Review the physical item before compilation.", 409);
     guard(
       sit.identity_state === "identified" &&
         ["received", "stored"].includes(sit.custody_state) &&
@@ -1994,10 +2106,12 @@ export async function compileSamplingPlanBatch(
           "Selected item is already linked to a different order line.",
           409,
         );
+        guard(!hasDeclaredVariant(sit.declared_fields) || existingItemLink.expected_item_id === expId,
+          "EXPECTED_VARIANT_MISMATCH", "The linked position differs from the locked declared variant position.", 409);
         assignId = existingItemLink.id;
         expId = existingItemLink.expected_item_id;
       } else {
-        const nextExp = scopedVariants
+        const nextExp = hasDeclaredVariant(sit.declared_fields) && expId ? remainingExpected.get(expId) : scopedVariants
           ? [...remainingExpected.values()].find(exp => matchesDeclaredVariant(exp.declared_fields, sit.actual_attributes))
           : remainingExpected.values().next().value;
         if (scopedVariants) guard(nextExp, "EXPECTED_VARIANT_MISMATCH",

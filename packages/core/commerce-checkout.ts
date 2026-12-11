@@ -12,7 +12,7 @@ import {
   updateCommerceCart,
   type CartCommerceLocale,
 } from "./commerce-cart";
-import { validateCommerceVariants } from "./commerce-variants";
+import { validateCommerceVariants, type VariantAllocations } from "./commerce-variants";
 import { assertBenchmarkCallableForMatching } from "./golden-sample-contract";
 import { assertSiteAcceptingOrders } from "./global-config-inventory";
 import { stripeSettingsFromDb } from "./integrations";
@@ -167,6 +167,10 @@ function computeCommercialFingerprint(
           module_code: String(mc.module_code),
           coverage_qty: Number(mc.coverage_qty),
           overlap_mode: String(mc.overlap_mode),
+          ...(mc.pricing_snapshot?.variant_allocations ? {
+            variant_allocations: canonicalizeJson(mc.pricing_snapshot.variant_allocations),
+            option_code: mc.pricing_snapshot.option_code,
+          } : {}),
         }))
         .sort((a, b) => a.module_code.localeCompare(b.module_code)),
     }))
@@ -577,11 +581,18 @@ export async function validateAndResolveCheckoutTerms(
   };
 }
 
+type FrozenGroupQuote = {
+  group_id: string;
+  subtotal_cents: number | null;
+  priced_structure?: unknown[];
+  variant_module_coverages?: Array<{ module_code: string; option_code: string; allocations: VariantAllocations }>;
+};
+
 function buildOrderLinePayload(
   grp: Record<string, any>,
   tpl: ResolvedOfferTemplate,
   groupIndex: number,
-  summaryGroup: { subtotal_cents: number | null; priced_structure?: unknown[] },
+  summaryGroup: Pick<FrozenGroupQuote, "subtotal_cents" | "priced_structure" | "variant_module_coverages">,
   totalAmountCents: number,
 ) {
   const qty = Number(grp.purchased_base_inspection_qty);
@@ -619,6 +630,7 @@ function buildOrderLinePayload(
       ? { measurement_spec_version_id: String(grp.active_measurement_spec_version_id) }
       : {}),
   };
+  const scopedCoverages = new Map(summaryGroup.variant_module_coverages?.map(coverage => [coverage.module_code, coverage]));
   const attributes = {
     service_group_id: String(grp.id),
     group_label: String(grp.group_label),
@@ -634,6 +646,10 @@ function buildOrderLinePayload(
       overlap_mode: mc.overlap_mode,
       unit_cents: Number(mc.unit_cents ?? 0),
       subtotal_cents: Number(mc.subtotal_cents ?? 0),
+      ...(scopedCoverages.has(mc.module_code) ? {
+        option_code: scopedCoverages.get(mc.module_code)!.option_code,
+        variant_allocations: scopedCoverages.get(mc.module_code)!.allocations,
+      } : {}),
     })),
     ...(grp.optional_sku_ref ? { optional_sku_ref: grp.optional_sku_ref } : {}),
     ...(grp.optional_supplier_alias ? { optional_supplier_alias: grp.optional_supplier_alias } : {}),
@@ -657,7 +673,7 @@ async function insertFrozenOrderLines(
   orderId: string,
   orgId: string,
   serviceGroups: Record<string, any>[],
-  summary: { total_cents: number | null; groups: Array<{ group_id: string; subtotal_cents: number | null; priced_structure?: unknown[] }> },
+  summary: { total_cents: number | null; groups: FrozenGroupQuote[] },
 ) {
   const quoteLines: Array<Record<string, any>> = [];
   for (let i = 0; i < serviceGroups.length; i++) {

@@ -185,6 +185,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.MANUAL_QUOTE_REQUIRED", "This configuration requires structured manual review before payment.", "当前配置需要人工评估报价，暂不支持直接自助结账。"),
   entry("error.INVALID_CONDITIONAL_PRICING", "Choose questions from the product catalog and set an online unit rate.", "请使用商品目录中的结构问题，并填写可在线计价的单价。"),
   entry("error.INVALID_VARIANT_MATRIX", "Enter distinct variants with a SKU or both color and size.", "请填写可区分的变体。每行需要商品 SKU，或同时填写颜色和尺码。"),
+  entry("error.INVALID_VARIANT_ALLOCATION", "Check the selected variants, inspection quantities, and dedicated sample counts.", "请核对加项对应的变体、检测件数及独立样品数量。"),
   entry("error.VARIANT_QUANTITY_MISMATCH", "The variant quantities must add up to the inspection quantity.", "各变体拟检件数之和须等于本组拟检件数。"),
   entry("error.EXPECTED_VARIANT_MISMATCH", "The observed product details do not match an available expected variant.", "实物观察值与可用的预计变体不符。请核对 SKU、颜色和尺码。"),
   entry("error.DRAFT_NOT_FOUND", "No saved anonymous estimate draft matches this browser session.", "当前浏览器会话未匹配到已保存的匿名估价草稿。"),

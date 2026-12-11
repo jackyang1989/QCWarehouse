@@ -23,7 +23,7 @@ import {
   type StructureQuoteStatus,
 } from "./pricing-engine";
 
-import { validateCommerceVariants, type CommerceVariant } from "./commerce-variants";
+import { validateCommerceVariants, validateVariantAllocations, type CommerceVariant, type VariantAllocations } from "./commerce-variants";
 
 export const CART_SUPPORTED_LOCALES = ["en-US", "zh-CN"] as const;
 export type CartCommerceLocale = (typeof CART_SUPPORTED_LOCALES)[number];
@@ -185,6 +185,7 @@ export type ValidatedServiceGroupResult = {
   structure_quote_status: StructureQuoteStatus | null;
   priced_structure?: Array<{ key: string; label_zh: string; label_en: string; answer: boolean }>;
   variants?: CommerceVariant[];
+  variant_module_coverages?: Array<{ module_code: string; option_code: string; allocations: VariantAllocations }>;
   locked_benchmark_version: number | null;
   line_items: PricingLineItem[];
   resolved_coverages: NormalizedModuleCoverage[];
@@ -621,20 +622,41 @@ export async function validateServiceGroupEligibility(
     { default_option?: string; billing_unit?: string; options?: Record<string, { billing_unit?: string }> }
   >;
 
+  const scopedCoverages: NonNullable<ValidatedServiceGroupResult["variant_module_coverages"]> = [];
+  const dedicatedByVariant = new Map<string, number>();
+  let dedicatedCount = 0;
   for (const cov of rawCoverages) {
-    if (cov.module_code === "M01") continue;
     const modDef = modDefs[cov.module_code];
     const reqOpt = typeof cov.pricing_snapshot?.option_code === "string" ? cov.pricing_snapshot.option_code : modDef?.default_option;
     const optUnit = reqOpt ? modDef?.options?.[reqOpt]?.billing_unit : undefined;
     const effUnit = optUnit ?? modDef?.billing_unit ?? "per_piece";
-    if (effUnit === "per_piece" || effUnit === "per_set") {
+    const perUnit = effUnit === "per_piece" || effUnit === "per_set";
+    if (cov.pricing_snapshot?.variant_allocations !== undefined) {
+      const allocations = validateVariantAllocations(cov.pricing_snapshot.variant_allocations, variants, cov.coverage_qty,
+        Boolean(perUnit && reqOpt && cov.module_code !== "M01" && input.service_type === "inspection" &&
+          cov.pricing_snapshot.coverage_mode !== "percentage" && !input.pricing_quote_id));
+      scopedCoverages.push({ module_code: cov.module_code, option_code: reqOpt!, allocations });
+      if (cov.overlap_mode === "dedicated_sample") {
+        for (const [id, qty] of Object.entries(allocations)) {
+          dedicatedByVariant.set(id, (dedicatedByVariant.get(id) ?? 0) + qty);
+        }
+      }
+    }
+    if (cov.module_code === "M01") continue;
+    if (perUnit) {
       guard(
         cov.coverage_qty <= input.expected_inbound_qty,
         "MODULE_COVERAGE_EXCEEDS_INBOUND",
         `Module ${cov.module_code} coverage_qty (${cov.coverage_qty}) cannot exceed expected_inbound_qty (${input.expected_inbound_qty}).`,
         422,
       );
+      if (cov.overlap_mode === "dedicated_sample") dedicatedCount += cov.coverage_qty;
     }
+  }
+  if (scopedCoverages.length) {
+    guard(dedicatedCount <= input.purchased_base_inspection_qty &&
+      variants.every(variant => (dedicatedByVariant.get(variant.variant_id) ?? 0) <= variant.inspection_qty),
+    "INVALID_VARIANT_ALLOCATION", "There are too few distinct units for the dedicated add-ons.", 422);
   }
 
   let resolvedBookVersionId = effectiveVer.version_id;
@@ -898,6 +920,7 @@ export async function validateServiceGroupEligibility(
     manual_quote_reasons: manualQuoteReasons,
     structure_quote_status: structural.status,
     ...(variants.length ? { variants } : {}),
+    ...(scopedCoverages.length ? { variant_module_coverages: scopedCoverages } : {}),
     ...(structural.status === "eligible" ? {
       priced_structure: structural.questions.map(({ key, label_zh, label_en }) =>
         ({ key, label_zh, label_en, answer: structureAnswers[key] })),
@@ -1971,6 +1994,10 @@ export async function applyCartModulesBatch(
     const skipped: Array<{ module_code: string; reason: string }> = [];
 
     for (const reqMod of input.modules) {
+      if (reqMod.pricing_snapshot?.variant_allocations !== undefined) {
+        skipped.push({ module_code: reqMod.module_code, reason: "Variant allocation belongs to the original group." });
+        continue;
+      }
       if (reqMod.module_code !== "M01" && !allowedSet.has(reqMod.module_code)) {
         skipped.push({
           module_code: reqMod.module_code,
@@ -1987,6 +2014,13 @@ export async function applyCartModulesBatch(
         subtotal_cents: 0,
         pricing_snapshot: reqMod.pricing_snapshot,
       });
+    }
+    if (!compatibleCoverages.length && skipped.some(item =>
+      input.modules.some(module => module.module_code === item.module_code && module.pricing_snapshot?.variant_allocations !== undefined))) {
+      const total = grp.quoted_total_cents as number | null;
+      previews.push({ group_id: targetGroupId, group_label: String(grp.group_label),
+        applied_module_codes: [], skipped_modules: skipped, previous_total_cents: total, next_total_cents: total, delta_cents: 0 });
+      continue;
     }
 
     const validated = await validateServiceGroupEligibility(db, orgId, {
@@ -2157,6 +2191,7 @@ export async function repriceCommerceCart(
     structure_quote_status: StructureQuoteStatus | null;
     priced_structure?: ValidatedServiceGroupResult["priced_structure"];
     variants?: CommerceVariant[];
+    variant_module_coverages?: ValidatedServiceGroupResult["variant_module_coverages"];
     line_items: PricingLineItem[];
   }> = [];
 
@@ -2258,6 +2293,7 @@ export async function repriceCommerceCart(
       structure_quote_status: validated.structure_quote_status,
       ...(validated.priced_structure ? { priced_structure: validated.priced_structure } : {}),
       ...(validated.variants ? { variants: validated.variants } : {}),
+      ...(validated.variant_module_coverages ? { variant_module_coverages: validated.variant_module_coverages } : {}),
       line_items: validated.structure_quote_status && validated.structure_quote_status !== "eligible" ? [] : validated.line_items,
     });
   }

@@ -466,6 +466,7 @@ export async function readyOrder(db:DB,id:string) {
     where l.order_id=$1
       and (coalesce(g.is_full_batch_inbound,false)
         or (g.id is not null and g.sampling_strategy<>'full')
+        or l.attributes->'module_coverages' @> '[{"variant_allocations":{}}]'::jsonb
         or exists(select 1 from sampling_plan_versions spv where spv.order_line_id=l.id and spv.status in ('locked','compiled')))`,[id]);
   if(samplingControlled.n>0) return;
   const counts=await orderItemReadiness(db,id);

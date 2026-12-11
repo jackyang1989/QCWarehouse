@@ -401,8 +401,11 @@ before(async () => {
   );
   await pool.query(
     `INSERT INTO expected_items (id, order_line_id, position, declared_fields, in_scope)
-     VALUES ($1, $2, 1, '{"name":"Jacket-W54"}'::jsonb, true)`,
-    [expId, piLineId],
+     VALUES ($1, $2, 1, $3::jsonb, true)`,
+    [expId, piLineId, {
+      name: "Jacket-W54", declared_variant_id: randomUUID(), sku_code: "JACKET-BLUE-M",
+      color_declared: "Blue", size_label: "M", supplier_alias: "Fixture supplier", purchase_order_ref: "PO-W54",
+    }],
   );
   await pool.query(
     `INSERT INTO packages (id, code, org_id, warehouse_id, location_id, received_by, received_at, state, outer_condition, unpack_status)
@@ -867,6 +870,9 @@ test("T54-5 (Out-of-TX Worker Pool, Unified S3 Object Storage, Terminal Job 409 
   );
   piBusinessReportId = freezeRes.body.business_report.id;
   piFactVersionId = freezeRes.body.fact_version.id;
+  const [taskFact] = freezeRes.body.fact_version.facts.tasks;
+  assert.equal(taskFact.declared_variant.sku_code, "JACKET-BLUE-M");
+  assert.equal(taskFact.declared_variant.purchase_order_ref, undefined);
   const enPdfVar = freezeRes.body.variants.find((v: any) => v.locale === "en-US" && v.artifact_kind === "pdf");
   const enHtmlVar = freezeRes.body.variants.find((v: any) => v.locale === "en-US" && v.artifact_kind === "online_document");
   const zhPdfVar = freezeRes.body.variants.find((v: any) => v.locale === "zh-CN" && v.artifact_kind === "pdf");
@@ -916,6 +922,13 @@ test("T54-5 (Out-of-TX Worker Pool, Unified S3 Object Storage, Terminal Job 409 
   const dlPdf = await reviewerA.client.fetchRaw(`/staff/reports/render-artifacts/${pdfArt.id}/download`, undefined, "GET", 200);
   assert.equal(dlPdf.buffer.subarray(0, 5).toString("ascii"), "%PDF-");
   assert.equal(sha256(dlPdf.buffer), pdfArt.output_sha256);
+  const dlHtml = await reviewerA.client.fetchRaw(`/staff/reports/render-artifacts/${htmlArt.id}/download`, undefined, "GET", 200);
+  for (const artifact of [dlHtml.buffer.toString("utf8"), extractPdfTextWithPypdf(dlPdf.buffer)]) {
+    assert(artifact.includes("JACKET-BLUE-M"));
+    assert(artifact.includes("Assigned add-ons"));
+    assert(!artifact.includes("PO-W54"));
+    assert(!artifact.includes("Fixture supplier"));
+  }
 
   // QA approve & publish en-US PDF variant
   await reviewerA.client.fetch(`/staff/reports/variants/${enPdfVar.id}/qa-review`, { decision: "approve" }, "POST", 200);

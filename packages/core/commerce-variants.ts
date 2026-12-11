@@ -12,6 +12,26 @@ const variantInput = z.object({
 }).strict();
 
 export type CommerceVariant = z.infer<typeof variantInput>;
+export type VariantAllocations = Record<string, number>;
+
+const variantAllocations = z.record(z.string().uuid(), z.number().int().min(1).max(100_000));
+
+export function validateVariantAllocations(
+  value: unknown,
+  variants: readonly CommerceVariant[],
+  count: number,
+  allowed: boolean,
+): VariantAllocations {
+  const parsed = variantAllocations.safeParse(value);
+  guard(allowed && parsed.success, "INVALID_VARIANT_ALLOCATION",
+    "Variant allocation applies to exact counts for per-item add-ons in an inspection group.", 422);
+  const rows = Object.entries(parsed.data);
+  const caps = new Map(variants.map(variant => [variant.variant_id, variant.inspection_qty]));
+  guard(rows.length > 0 && rows.every(([id, qty]) => qty <= (caps.get(id) ?? 0)) &&
+    rows.reduce((sum, [, qty]) => sum + qty, 0) === count, "INVALID_VARIANT_ALLOCATION",
+    "Use variants from this group and allocate exactly the purchased module quantity.", 422);
+  return parsed.data;
+}
 
 export function isScopedVariant(row: unknown): row is CommerceVariant {
   return Boolean(row && typeof row === "object" && ("variant_id" in row || "inspection_qty" in row));

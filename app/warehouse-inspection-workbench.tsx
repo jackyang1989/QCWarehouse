@@ -355,6 +355,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
     pending: 0,
     retry_required: 0,
   };
+  const declared = data.declared_fields;
+  const scopedModules: Row[] = Array.isArray(data.line_attributes?.module_coverages)
+    ? data.line_attributes.module_coverages.filter((module: Row) => module.variant_allocations) : [];
+  const assignedAddons = scopedModules.filter(module => data.compiled_modules?.includes(module.module_code));
 
   return (
     <section className="workbench-shell" style={{ display: "grid", gap: 12 }}>
@@ -369,6 +373,12 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
             已自动保存 seq <span className="code">#{data.last_sync_client_seq ?? 0}</span>
             {data.workbench_autosave_at ? ` (${String(data.workbench_autosave_at).slice(0, 19)})` : ""}
           </div>
+          {declared?.declared_variant_id && scopedModules.length > 0 && <div className="small" style={{ marginTop: 4 }}>
+            {[declared.sku_code, declared.color_declared, declared.size_label].filter(Boolean).join(" · ")}
+            {" · "}{assignedAddons.length > 0
+              ? `本件加项：${assignedAddons.map(module => module.module_code).join("、")}`
+              : "本件无按变体分配的加项"}
+          </div>}
         </div>
         <div className="actions" style={{ alignItems: "center" }}>
           <Tag tone={data.state === "IN_PROGRESS" ? "blue" : data.state === "SUBMITTED" ? "green" : "yellow"}>

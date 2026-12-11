@@ -11,7 +11,7 @@ import { useLocale } from "./i18n-client";
 import { request, RequestError, Tag } from "./ui";
 import { StructureQuestions } from "./structure-questions";
 import type { StructureQuestion, StructureQuoteStatus } from "../packages/core/pricing-engine";
-import type { CommerceVariant } from "../packages/core/commerce-variants";
+import type { CommerceVariant, VariantAllocations } from "../packages/core/commerce-variants";
 
 type CatalogCategory = {
   slug: string;
@@ -214,8 +214,11 @@ type RepriceSummary = {
     subtotal_cents: number | null;
     structure_quote_status?: StructureQuoteStatus | null;
     variants?: CommerceVariant[];
+    variant_module_coverages?: Array<{ module_code: string; option_code: string; allocations: VariantAllocations }>;
     line_items: Array<{
       code: string;
+      module_code?: string;
+      option_code?: string;
       label_zh: string;
       label_en: string;
       quantity: number;
@@ -243,10 +246,11 @@ function fmtUsd(
 type CheckoutChannel = "stripe" | "paypal_manual";
 type ModuleCoverage = CartServiceGroup["module_coverages"][number];
 
-function ModuleCoverageForm({ module, coverage, maxPieces, canAuthorize, busy, locale, onSave, onCancel }: {
+function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthorize, busy, locale, onSave, onCancel }: {
   module: CatalogModule;
   coverage: ModuleCoverage;
   maxPieces: number;
+  variants: CommerceVariant[];
   canAuthorize: boolean;
   busy: boolean;
   locale: EnabledLocale;
@@ -256,27 +260,36 @@ function ModuleCoverageForm({ module, coverage, maxPieces, canAuthorize, busy, l
   const zh = locale === "zh-CN";
   const snapshot = coverage.pricing_snapshot ?? {};
   const [optionCode, setOptionCode] = useState(String(snapshot.option_code ?? module.default_option));
-  const [mode, setMode] = useState(snapshot.coverage_mode === "percentage" ? "percentage" : "exact_count");
+  const [mode, setMode] = useState(snapshot.variant_allocations ? "variants"
+    : snapshot.coverage_mode === "percentage" ? "percentage" : "exact_count");
+  const [allocation, setAllocation] = useState<VariantAllocations>((snapshot.variant_allocations ?? {}) as VariantAllocations);
   const [quantity, setQuantity] = useState(String(snapshot.coverage_mode === "percentage" ? snapshot.coverage_pct : coverage.coverage_qty));
   const [overlap, setOverlap] = useState(coverage.overlap_mode);
   const option = module.options[optionCode];
   const unit = option?.billing_unit ?? module.billing_unit;
   const perItem = unit === "per_piece" || unit === "per_set";
   const percentage = perItem && mode === "percentage";
+  const byVariant = perItem && mode === "variants";
+  const selectedVariants = Object.fromEntries(variants.flatMap(variant => {
+    const qty = allocation[variant.variant_id] ?? 0;
+    return qty > 0 ? [[variant.variant_id, qty]] : [];
+  }));
+  const variantTotal = Object.values(selectedVariants).reduce((sum, qty) => sum + qty, 0);
 
   return <form className="form card flat" onSubmit={(event) => {
     event.preventDefault();
-    if (busy || !option || (option.requires_destructive_auth && !canAuthorize)) return;
-    const { coverage_pct: _previousPercentage, ...pricingSnapshot } = snapshot;
+    if (busy || !option || (byVariant && !variantTotal) || (option.requires_destructive_auth && !canAuthorize)) return;
+    const { coverage_pct: _previousPercentage, variant_allocations: _previousAllocation, ...pricingSnapshot } = snapshot;
     onSave({
       ...coverage,
       overlap_mode: overlap,
-      coverage_qty: percentage ? Math.min(maxPieces, coverage.coverage_qty) : Number(quantity),
+      coverage_qty: byVariant ? variantTotal : percentage ? Math.min(maxPieces, coverage.coverage_qty) : Number(quantity),
       pricing_snapshot: {
         ...pricingSnapshot,
         option_code: optionCode,
         coverage_mode: percentage ? "percentage" : "exact_count",
         ...(percentage ? { coverage_pct: Number(quantity) } : {}),
+        ...(byVariant ? { variant_allocations: selectedVariants } : {}),
       },
     });
   }}>
@@ -305,14 +318,15 @@ function ModuleCoverageForm({ module, coverage, maxPieces, canAuthorize, busy, l
         }}>
           <option value="exact_count">{zh ? "指定数量" : "Exact count"}</option>
           <option value="percentage">{zh ? "按比例选样" : "Percentage of items"}</option>
+          {variants.length > 0 && <option value="variants">{zh ? "按变体分配" : "Allocate by variant"}</option>}
         </select>
       </label>}
-      <label>{percentage ? (zh ? "覆盖比例 (%)" : "Coverage (%)")
+      {!byVariant && <label>{percentage ? (zh ? "覆盖比例 (%)" : "Coverage (%)")
         : perItem ? (zh ? "覆盖数量" : "Items covered") : (zh ? "计费数量" : "Billable quantity")}
         <input type="number" min={percentage ? 0.1 : 1} step={percentage ? 0.1 : 1}
           max={percentage ? 100 : perItem ? maxPieces : 10000}
           value={quantity} required disabled={busy} onChange={event => setQuantity(event.target.value)} />
-      </label>
+      </label>}
       {perItem && <label>{zh ? "选样方式" : "Sampling method"}
         <select value={overlap} disabled={busy} onChange={event => setOverlap(event.target.value as ModuleCoverage["overlap_mode"])}>
           <option value="allow_overlap">{zh ? "允许与其他项目共用样品" : "Allow shared samples"}</option>
@@ -320,8 +334,19 @@ function ModuleCoverageForm({ module, coverage, maxPieces, canAuthorize, busy, l
         </select>
       </label>}
     </div>
+    {byVariant && <fieldset className="field">
+      <legend>{zh ? "各变体检测件数" : "Inspection quantity by variant"} · {variantTotal}</legend>
+      <div className="fields">{variants.map(variant => <label key={variant.variant_id}>
+        {[variant.sku_code, variant.color, variant.size].filter(Boolean).join(" · ")}
+        <input type="number" min={0} max={variant.inspection_qty} step={1} disabled={busy}
+          value={allocation[variant.variant_id] || ""} placeholder="0" onChange={event => {
+            const qty = Number(event.target.value);
+            setAllocation(current => ({ ...current, [variant.variant_id]: qty }));
+          }} />
+      </label>)}</div>
+    </fieldset>}
     <div className="actions">
-      <button type="submit" className="button sm primary" disabled={busy || !option}>{zh ? "保存检测设置" : "Save inspection settings"}</button>
+      <button type="submit" className="button sm primary" disabled={busy || !option || (byVariant && !variantTotal)}>{zh ? "保存检测设置" : "Save inspection settings"}</button>
       <button type="button" className="button sm" disabled={busy} onClick={onCancel}>{zh ? "取消" : "Cancel"}</button>
     </div>
   </form>;
@@ -1052,6 +1077,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
               subtotal_cents: g.quoted_total_cents,
               manual_quote_required: g.manual_quote_required,
               variants: undefined,
+              variant_module_coverages: undefined,
               line_items: [],
             }))).map((g) => (
               <div key={g.group_id} className="card flat" style={{ padding: "10px 12px" }}>
@@ -1067,6 +1093,13 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                     {[variant.sku_code, variant.color, variant.size, variant.supplier_alias, variant.purchase_order_ref]
                       .filter(Boolean).join(" · ")}
                     {" × "}{variant.inspection_qty}
+                    {g.variant_module_coverages?.flatMap(coverage => {
+                      const qty = coverage.allocations[variant.variant_id];
+                      const label = g.line_items.find(line => line.module_code === coverage.module_code && line.option_code === coverage.option_code);
+                      const module = catalog?.modules.find(module => module.code === coverage.module_code);
+                      const name = label ? (zh ? label.label_zh : label.label_en) : (zh ? module?.name_zh : module?.name_en);
+                      return qty && name ? [<span key={coverage.module_code}> · {name} × {qty}</span>] : [];
+                    })}
                   </li>)}
                 </ul>}
                 {g.line_items?.map((li) => (
@@ -1898,6 +1931,9 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                             </div>
                             {activeCov && editingModule === key && <ModuleCoverageForm module={mod} coverage={activeCov}
                               maxPieces={grp.purchased_base_inspection_qty} canAuthorize={grp.customer_authorized_destructive}
+                              variants={grp.service_type === "inspection" ? (grp.optional_variant_matrix ?? []).filter(
+                                (row): row is CommerceVariant => typeof row.variant_id === "string" && typeof row.inspection_qty === "number",
+                              ) : []}
                               busy={busy} locale={locale} onCancel={() => setEditingModule(null)}
                               onSave={async (updated) => {
                                 const coverages = grp.module_coverages.map((c) => c.module_code === mod.code ? updated : c);

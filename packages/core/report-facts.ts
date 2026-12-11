@@ -915,21 +915,24 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       compiled_modules: string[];
       warehouse_item_id: string | null;
       item_code: string | null;
+      declared_fields: Record<string, unknown> | null;
     }>(
       batch
         ? `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.state,
                   t.compiled_batch_id, t.compiled_modules,
-                  a.item_id AS warehouse_item_id, wi.code AS item_code
+                  a.item_id AS warehouse_item_id, wi.code AS item_code, e.declared_fields
            FROM inspection_tasks t
            LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
+           LEFT JOIN expected_items e ON e.id = a.expected_item_id
            LEFT JOIN warehouse_items wi ON wi.id = a.item_id
            WHERE t.order_line_id = $1 AND t.compiled_batch_id = $2 AND t.state <> 'VOID'
            ORDER BY wi.code ASC NULLS LAST, t.id ASC`
         : `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.state,
                   t.compiled_batch_id, t.compiled_modules,
-                  a.item_id AS warehouse_item_id, wi.code AS item_code
+                  a.item_id AS warehouse_item_id, wi.code AS item_code, e.declared_fields
            FROM inspection_tasks t
            LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
+           LEFT JOIN expected_items e ON e.id = a.expected_item_id
            LEFT JOIN warehouse_items wi ON wi.id = a.item_id
            WHERE t.order_line_id = $1 AND t.state <> 'VOID'
            ORDER BY wi.code ASC NULLS LAST, t.id ASC`,
@@ -1678,6 +1681,14 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       item_code: t.item_code,
       group_id: t.group_id,
       compiled_modules: [...(t.compiled_modules ?? [])].sort(),
+      ...(typeof t.declared_fields?.declared_variant_id === "string" ? {
+        declared_variant: {
+          id: t.declared_fields.declared_variant_id,
+          sku_code: t.declared_fields.sku_code ?? null,
+          color: t.declared_fields.color_declared ?? null,
+          size: t.declared_fields.size_label ?? null,
+        },
+      } : {}),
     })),
     inspection_results: inspectionResults,
     defects,
