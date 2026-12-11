@@ -9,6 +9,8 @@ import {
   DEFAULT_STAGE_WEIGHTS,
 } from "./capacity-sla-seed";
 
+import { publishProductionCommerce, resolveProductionCommerce } from "./production-commerce";
+
 export const CAPACITY_READ_ROLES = [
   "super_admin",
   "warehouse_admin",
@@ -568,7 +570,7 @@ export async function listCapacitySlaPolicies(db: DB, actor: Actor) {
      left join warehouses w on w.id = p.warehouse_id
      order by p.is_seed_default desc, p.updated_at desc`,
   );
-  return { policies: rows.map(normalizePolicyRow) };
+  return { policies: rows.map(normalizePolicyRow), production_publication: await resolveProductionCommerce(db) };
 }
 
 export async function getCapacityPolicyDetail(db: DB, actor: Actor, policyId: string) {
@@ -784,14 +786,12 @@ export async function publishCapacityPolicy(
 ) {
   role(actor, ...CAPACITY_REVIEW_ROLES);
   await requireStaffMfa(db, actor, sessionHash, 15);
+  if (inputData?.publication_scope === "production") return publishProductionCommerce(db, actor, { policyId });
   await lock(db, `capacity_policy_id:${policyId}`);
   const cur = await one<Record<string, any>>(db, "select * from capacity_sla_policies where id=$1 for update", [policyId]);
   guard(cur.status === "in_review", "INVALID_STATE", "Only in-review capacity policies can be published.");
   guard(cur.created_by !== actor.id, "SOD_VIOLATION", "Policy author cannot approve/publish their own policy version.", 403);
   guard(!cur.submitted_by || cur.submitted_by !== actor.id, "SOD_VIOLATION", "Submitter cannot approve/publish the same submission.", 403);
-
-  const scope = inputData?.publication_scope === "production" ? "production" : "sandbox_acceptance";
-  guard(scope === "sandbox_acceptance", "PRODUCTION_APPROVAL_REQUIRED", "Production promotion requires formal business calibration & sign-off.", 403);
 
   const snapshot = buildPolicySnapshot(cur);
   const contentHash = hash(JSON.stringify(snapshot));
@@ -823,7 +823,7 @@ export async function publishCapacityPolicy(
   await audit(db, actor, "capacity_policy_published", "capacity_sla_policies", policyId, {
     version: versionRow.version,
     content_hash: contentHash,
-    publication_scope: scope,
+    publication_scope: "sandbox_acceptance",
   });
   return { policy: normalizePolicyRow(updated), published_version: versionRow };
 }
@@ -921,7 +921,15 @@ export async function calculateWorkloadAndSla(db: DB, actor: Actor, rawInput: un
     await requireStaffMfa(db, actor, sessionHash, 15);
   }
 
-  const policy = await resolvePolicyForCalculation(db, input.policy_id, input.warehouse_id, {
+  const frozen = input.order_id ? (await db.query<{ policy_id: string; id: string; version: number; snapshot: Record<string, unknown> }>(
+    `select v.policy_id, v.id, v.version, v.snapshot
+     from orders o join capacity_sla_policy_versions v on v.id::text = o.commercial_snapshot->>'sla_version_id'
+     where o.id = $1`, [input.order_id],
+  )).rows[0] : null;
+  const policy = frozen ? normalizePolicyRow({
+    ...frozen.snapshot, id: frozen.policy_id, status: "published",
+    current_version: frozen.version, latest_published_version_id: frozen.id,
+  }) : await resolvePolicyForCalculation(db, input.policy_id, input.warehouse_id, {
     preferPublishedSnapshot: Boolean(input.persist_commitment),
   });
   const whSnapshot = await loadWarehouseResourceSnapshot(db, input.warehouse_id ?? policy.warehouse_id, policy, 7);

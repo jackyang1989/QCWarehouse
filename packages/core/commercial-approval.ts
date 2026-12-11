@@ -94,10 +94,10 @@ export async function evaluateCommercialReadinessSnapshot(
   // 2. Pricing Books & Published Cost Models (§43 / TASK-197)
   const pricingBooks = (
     await db.query<{ id: string; book_code: string; version: number; content_hash: string; publication_scope: string }>(
-      `SELECT id, book_code, version, content_hash, publication_scope
-       FROM pricing_book_versions
-       WHERE state = 'PUBLISHED'
-       ORDER BY book_code ASC, version DESC`,
+      `SELECT DISTINCT ON (v.book_id) v.id, v.book_code, v.version, v.content_hash, v.publication_scope
+       FROM pricing_book_versions v JOIN pricing_books b ON b.id = v.book_id AND b.status <> 'retired'
+       WHERE v.state = 'PUBLISHED' AND v.effective_from <= now()
+       ORDER BY v.book_id, v.effective_from DESC, v.version DESC`,
     )
   ).rows;
   const costModels = (
@@ -117,15 +117,15 @@ export async function evaluateCommercialReadinessSnapshot(
 
   // 3. Capacity & Dynamic SLA Policies (§11 / TASK-199)
   const slaPolicies = (
-    await db.query<{ id: string; policy_code: string; current_version: number; model_provenance: string; default_daily_inspector_minutes: number }>(
-      `SELECT id, policy_code, current_version, model_provenance, default_daily_inspector_minutes
-       FROM capacity_sla_policies
-       WHERE status = 'published'
-       ORDER BY policy_code ASC`,
+    await db.query<{ id: string; policy_code: string; version: number; content_hash: string }>(
+      `SELECT DISTINCT ON (v.policy_id) v.id, v.policy_code, v.version, v.content_hash
+       FROM capacity_sla_policy_versions v JOIN capacity_sla_policies p ON p.id = v.policy_id
+       WHERE v.state = 'PUBLISHED' AND p.status <> 'retired'
+       ORDER BY v.policy_id, v.version DESC`,
     )
   ).rows;
   if (slaPolicies.length === 0) {
-    missing.push({ domain: "capacity_sla", code: "MISSING_PUBLISHED_CAPACITY_SLA", detail: "Published capacity_sla_policies entry is required." });
+    missing.push({ domain: "capacity_sla", code: "MISSING_PUBLISHED_CAPACITY_SLA", detail: "An immutable published capacity SLA policy version is required." });
   }
 
   // 4. Ordinary & Golden Sample Storage Policies (§08 / TASK-227 / TASK-228)
@@ -343,46 +343,39 @@ export async function evaluateCommercialReadinessSnapshot(
   };
 }
 
-export async function getCommercialApprovalOverview(db: DB, actor: Actor) {
-  role(actor, "super_admin", "finance", "reviewer");
-  const packages = (
-    await db.query<Record<string, unknown>>(
-      `SELECT * FROM commercial_approval_packages ORDER BY created_at DESC LIMIT 25`,
-    )
-  ).rows;
-  const activeApproved = (await db.query<{
+export async function getEffectiveCommercialApproval(db: DB) {
+  const approved = (await db.query<{
     id: string; config_capability_fingerprint: string; r06_campaign_id: string | null;
-    rux10_preflight_id: string | null; business_owner_user_id: string | null;
+    rux10_preflight_id: string | null; business_owner_user_id: string | null; prepared_by: string;
     approved_by: string; r06_snapshot_id: string | null; task240_shift_verification_id: string | null;
   }>(`SELECT * FROM commercial_approval_packages WHERE decision_state = 'BUSINESS_APPROVED'`)).rows[0] ?? null;
-  const shifts = await verifiedShifts(db);
+  if (!approved) return null;
   const live = await evaluateCommercialReadinessSnapshot(db, {
-    r06_campaign_id: activeApproved?.r06_campaign_id,
-    rux10_preflight_id: activeApproved?.rux10_preflight_id,
-    shift_verification_id: activeApproved ? activeApproved.task240_shift_verification_id : shifts[0]?.id,
+    r06_campaign_id: approved.r06_campaign_id,
+    rux10_preflight_id: approved.rux10_preflight_id,
+    shift_verification_id: approved.task240_shift_verification_id,
   });
+  const valid = live.all_prerequisites_met &&
+    approved.config_capability_fingerprint === live.config_capability_fingerprint &&
+    approved.approved_by === live.business_owner_user_id &&
+    approved.business_owner_user_id === live.business_owner_user_id &&
+    approved.r06_snapshot_id === live.resolved_r06_snapshot_id &&
+    approved.task240_shift_verification_id === live.task240_shift_verification_id;
+  return { approved, live, valid };
+}
 
-  let effectiveStatus:
-    | "PENDING_BUSINESS_OWNER_APPROVAL"
-    | "BUSINESS_APPROVED_READY_FOR_OFFICIAL_CONFIG"
-    | "REAPPROVAL_REQUIRED_CONFIG_DRIFT" = "PENDING_BUSINESS_OWNER_APPROVAL";
-  let driftDetected = false;
-
-  if (activeApproved) {
-    if (
-      activeApproved.config_capability_fingerprint !== live.config_capability_fingerprint ||
-      activeApproved.approved_by !== live.business_owner_user_id ||
-      activeApproved.business_owner_user_id !== live.business_owner_user_id ||
-      activeApproved.r06_snapshot_id !== live.resolved_r06_snapshot_id ||
-      activeApproved.task240_shift_verification_id !== live.task240_shift_verification_id ||
-      !live.all_prerequisites_met
-    ) {
-      effectiveStatus = "REAPPROVAL_REQUIRED_CONFIG_DRIFT";
-      driftDetected = true;
-    } else {
-      effectiveStatus = "BUSINESS_APPROVED_READY_FOR_OFFICIAL_CONFIG";
-    }
-  }
+export async function getCommercialApprovalOverview(db: DB, actor: Actor) {
+  role(actor, "super_admin", "finance", "reviewer");
+  const packages = (await db.query(
+    `SELECT * FROM commercial_approval_packages ORDER BY created_at DESC LIMIT 25`,
+  )).rows;
+  const approval = await getEffectiveCommercialApproval(db);
+  const activeApproved = approval?.approved ?? null;
+  const shifts = await verifiedShifts(db);
+  const live = approval?.live ?? await evaluateCommercialReadinessSnapshot(db, { shift_verification_id: shifts[0]?.id });
+  const driftDetected = approval?.valid === false;
+  const effectiveStatus = !approval ? "PENDING_BUSINESS_OWNER_APPROVAL"
+    : driftDetected ? "REAPPROVAL_REQUIRED_CONFIG_DRIFT" : "BUSINESS_APPROVED_READY_FOR_OFFICIAL_CONFIG";
 
   return {
     effective_commercial_status: effectiveStatus,

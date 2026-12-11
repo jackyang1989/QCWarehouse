@@ -626,10 +626,14 @@ export async function calculatePublicMultiGroupEstimate(
     },
     turnaround_note_zh: manualQuoteRequired
       ? "当前估价含需人工工位确认项或超在线上限，最终交付周期以人工报价单批复为准；计费工期均自全部实物到仓点收齐备起算。"
-      : "通常于全部委托货物到仓扫码点收并确认基准样齐备后的 2–4 个工作日完成初检与 QA 审核；最终交期以结账时仓内排期为准。",
+      : pubRow.business_approved
+        ? "交期按已启用的产能策略和实际仓内排期确认，从委托货物与所需基准样点收齐备起算。"
+        : "当前仅提供估价试算，正式交期尚未开放。",
     turnaround_note_en: manualQuoteRequired
       ? "Manual bench/capacity review required for one or more lines; turnaround starts only after physical intake of all commissioned items and reference availability."
-      : "Typical inspection & QA review runs 2–4 business days after physical arrival check-in of all items and required reference samples; exact commitment confirms at checkout.",
+      : pubRow.business_approved
+        ? "Turnaround follows the released capacity policy and warehouse schedule after check-in of all commissioned items and required references."
+        : "No production turnaround is available for this estimate.",
     normalized_input: input,
   };
 }

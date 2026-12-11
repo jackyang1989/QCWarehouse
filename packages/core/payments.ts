@@ -9,6 +9,7 @@ import { applyScopePositionsAndAdditions, computeOrderRefundStage, type ScopeAdd
 import { resolveMerchantStripeCredentials, createStripeClient, listActiveCheckoutModesWithCredentials, listWebhookVerificationCandidates, resolvePrimaryActiveMerchant, type WebhookVerificationCandidate } from "./payment-merchants";
 import { recordPostClosureEventInternal } from "./post-closure-events";
 import { inspectionScopePath } from "./portal-routes";
+import { requireProductionCommerce } from "./production-commerce";
 const refundApprovalMfaMinutes=15;
 const stripeCheckoutMinSeconds=30*60;
 const stripeCheckoutMaxSeconds=24*3600;
@@ -379,6 +380,9 @@ async function prepareCheckout(db:DB,fee:Record<string,any>,org:string):Promise<
   }
   if(!open.provider_ref)requireCurrentQuote(fee.quote_valid);
   const mode=creds.mode;
+  if(mode==="live" && fee.snapshot?.commerce_cart_id && !fee.snapshot.structured_manual_quote_id) {
+    await requireProductionCommerce(db,fee.snapshot.book_version_id);
+  }
   guard(open.provider_ref?open.provider_ref.startsWith(`cs_${mode}_`):!open.provider_data?.checkout_params||open.provider_data.checkout_mode===mode,
     "PAYMENT_MODE_MISMATCH","This payment attempt belongs to a different payment environment.",409);
   if(open.provider_ref||open.provider_data?.checkout_params)

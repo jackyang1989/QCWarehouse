@@ -3,6 +3,7 @@ import type { DB } from "../db";
 import { currentTerms } from "./auth";
 import { audit, guard, organization, Problem, type Actor } from "./common";
 import { stripeSettingsFromDb } from "./integrations";
+import { requireProductionCommerce } from "./production-commerce";
 import { resolvePrimaryActiveMerchant } from "./payment-merchants";
 import {
   assertBenchmarkCallableForMatching,
@@ -2499,6 +2500,7 @@ export async function prepareCartCheckout(
   const [latestTerms] = await currentTerms(db, ["terms"]);
   const resolvedTermsId = input.terms_version_id ?? latestTerms?.id ?? null;
   const globalCfg = await stripeSettingsFromDb(db);
+  if (globalCfg.environment === "live") await requireProductionCommerce(db, summary.book_version_id);
   const primaryMerchant = await resolvePrimaryActiveMerchant(db, "stripe", globalCfg.environment);
 
   const frozenSnapshot = {

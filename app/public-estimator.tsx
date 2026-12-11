@@ -1265,7 +1265,9 @@ export function PublicModularEstimator({
             >
               {draftBusy
                 ? isZh ? "正在保存草稿并跳转…" : "Saving draft & continuing…"
-                : isZh ? "保存当前配置并在购物车认领 / 登录下单 →" : "Continue to Cart & Claim Draft →"}
+                : estimate?.can_checkout_online
+                  ? isZh ? "保存当前配置并继续到购物车 →" : "Continue to Cart & Claim Draft →"
+                  : isZh ? "保存估价草稿 →" : "Save Estimate Draft →"}
             </button>
             <Link
               className="button full"

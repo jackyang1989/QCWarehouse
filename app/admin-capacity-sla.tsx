@@ -42,6 +42,7 @@ export function AdminCapacitySlaPanel({ actor }: { actor: Actor }) {
 
   const dashboard = dashboardLoad.data as Row | undefined;
   const policies = ((policiesLoad.data as Row | undefined)?.policies as Row[] | undefined) ?? [];
+  const livePolicyId = policiesLoad.data?.production_publication?.policy_id;
   const policyDetail = detailLoad.data as Row | undefined;
   const activePolicy = (policyDetail?.policy as Row | undefined) ?? policies[0] ?? null;
   const versions = (policyDetail?.versions as Row[] | undefined) ?? [];
@@ -171,7 +172,7 @@ export function AdminCapacitySlaPanel({ actor }: { actor: Actor }) {
 
       <Panel
         title="1. 产能与 SLA 策略版本治理（SoD 双人审批）"
-        subtitle="作者编制/编辑与提交人不可自批发布；正式发布仅写入沙盘验收（sandbox_acceptance）并保留不可变快照与 content_hash。"
+        subtitle="独立审核先冻结策略版本。正式启用同时要求有效商业批准和 TASK-243 对价表与 SLA 的独立签收。"
       >
         <Table
           headers={["策略编码", "名称", "数据口径", "审批状态", "预警/复核/重单阈值", "操作"]}
@@ -183,7 +184,7 @@ export function AdminCapacitySlaPanel({ actor }: { actor: Actor }) {
               <strong key="n" className="small">{String(r.name_zh)}</strong>,
               <Tag key="p" tone={r.model_provenance === "estimated_baseline" ? "yellow" : "green"}>{String(r.model_provenance)}</Tag>,
               <Tag key="s" tone={r.status === "published" ? "green" : r.status === "in_review" ? "blue" : "yellow"}>
-                {`${String(r.status)} · v${String(r.current_version)}`}
+                {livePolicyId === r.id ? "正式 SLA 已启用" : `${String(r.status)} · v${String(r.current_version)}`}
               </Tag>,
               <span key="t" className="small">
                 {`${Math.round(Number(r.warn_utilization_pct) * 100)}% / ${Math.round(Number(r.review_utilization_pct) * 100)}% / ${Math.round(Number(r.pause_heavy_intake_pct) * 100)}%`}
@@ -217,6 +218,12 @@ export function AdminCapacitySlaPanel({ actor }: { actor: Actor }) {
                   >
                     审批发布（沙盘）
                   </Action>
+                )}
+                {actor.roles.includes("super_admin") && r.latest_published_version_id && (
+                  <Action sm run={async () => {
+                    await request(`/staff/admin/capacity/policies/${r.id}/publish`, "POST", { publication_scope: "production" });
+                    reloadAll();
+                  }}>启用已签收的价表与 SLA</Action>
                 )}
               </div>,
             ];

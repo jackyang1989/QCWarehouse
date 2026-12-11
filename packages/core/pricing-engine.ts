@@ -3,6 +3,8 @@ import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
 import { audit, guard, hash, lock, one, role, type Actor } from "./common";
 
+import { publishProductionCommerce, resolveProductionCommerce } from "./production-commerce";
+
 export const PRICING_READ_ROLES = ["super_admin", "finance", "reviewer", "template_admin", "support"] as const;
 export const PRICING_EDIT_ROLES = ["super_admin", "finance"] as const;
 export const PRICING_REVIEW_ROLES = ["super_admin", "reviewer"] as const;
@@ -971,7 +973,8 @@ export async function applyPricingBookTranslations(
 }
 
 export async function resolveCurrentEffectiveVersion(db: DB) {
-  return (
+  const release = await resolveProductionCommerce(db);
+  const version = (
     await db.query<{
       book_id: string;
       version_id: string;
@@ -989,10 +992,13 @@ export async function resolveCurrentEffectiveVersion(db: DB) {
        where b.status <> 'retired'
          and v.state = 'PUBLISHED'
          and v.effective_from <= now()
+         and ($1::uuid is null or v.id = $1)
        order by v.effective_from desc, v.version desc, b.code asc
-       limit 1`,
+       limit 1`, [release?.pricing_version_id ?? null],
     )
-  ).rows[0] ?? null;
+  ).rows[0];
+  if (!version) return null;
+  return { ...version, publication_scope: release ? "production" : version.publication_scope, business_approved: Boolean(release) };
 }
 
 export async function getPricingOverview(db: DB, actor: Actor) {
@@ -1041,7 +1047,8 @@ export async function listPricingBooks(db: DB, actor: Actor, filters: { status?:
       params,
     )
   ).rows;
-  return { books: rows };
+  const release = await resolveProductionCommerce(db);
+  return { books: rows, production_publication: release };
 }
 
 export async function getPricingBookDetail(db: DB, actor: Actor, id: string) {
@@ -1390,9 +1397,11 @@ export async function publishPricingBook(
   id: string,
   note: string | undefined,
   sessionHash: string,
+  scope?: "sandbox_acceptance" | "production_pending_197b" | "production",
 ) {
   role(actor, ...PRICING_REVIEW_ROLES);
   await requireStaffMfa(db, actor, sessionHash, 15);
+  if (scope === "production") return publishProductionCommerce(db, actor, { bookId: id });
   const cur = await one<Record<string, any>>(db, "select * from pricing_books where id = $1::uuid for update", [id]);
   guard(cur.status === "draft" || cur.status === "in_review", "INVALID_STATE", "Only draft or in-review pricing books can be published.", 422);
   guard(
@@ -1443,7 +1452,7 @@ export async function publishPricingBook(
   };
   const contentHash = hash(JSON.stringify(snapshot));
 
-  // Draft acceptance publication strictly preserves business_approved = false until TASK-197B
+  const candidateScope = scope ?? cur.publication_scope;
   const versionRow = await one<Record<string, unknown>>(
     db,
     `insert into pricing_book_versions (
@@ -1459,7 +1468,7 @@ export async function publishPricingBook(
       id,
       String(cur.code),
       nextVerRow.n,
-      String(cur.publication_scope ?? "sandbox_acceptance"),
+      candidateScope,
       JSON.stringify(snapshot),
       contentHash,
       JSON.stringify(checksSummary),
@@ -1474,17 +1483,17 @@ export async function publishPricingBook(
   const updated = await one<Record<string, unknown>>(
     db,
     `update pricing_books set
-      status = 'published', approved_by = $2::uuid, latest_published_version_id = $3::uuid,
+      status = 'published', approved_by = $2::uuid, latest_published_version_id = $3::uuid, publication_scope = $4,
       published_at = now(), updated_at = now()
      where id = $1::uuid returning *`,
-    [id, actor.id, versionRow.id],
+    [id, actor.id, versionRow.id, candidateScope],
   );
 
   await audit(db, actor, "pricing_book_publish", "pricing_book_versions", String(versionRow.id), {
     book_id: id,
     code: cur.code,
     version: nextVerRow.n,
-    publication_scope: cur.publication_scope,
+    publication_scope: candidateScope,
     business_approved: false,
     content_hash: contentHash,
   });
@@ -1706,7 +1715,7 @@ export async function getPublicPublishedPricingProjection(db: DB) {
     },
     disclosures: [
       "Sampling inspection covers only commissioned samples and does not certify factory batch quality or AQL compliance.",
-      "Commercial rates in sandbox verification scope await formal commercial signoff before production sales open.",
+      ...(!row.business_approved ? ["Commercial rates in sandbox verification scope await formal commercial signoff before production sales open."] : []),
     ],
   };
 }

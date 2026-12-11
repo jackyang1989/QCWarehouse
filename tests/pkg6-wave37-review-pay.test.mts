@@ -1150,6 +1150,19 @@ test("PKG-6 Wave 37 (TASK-207 · E442–E444): Review & Pay, Commercial Snapshot
         preset: "basic",
         module_coverages: [],
       }, "POST", 201);
+      await pool.query("UPDATE integration_providers SET environment = 'live' WHERE provider_key = 'stripe'");
+      try {
+        const beforeSessions = mockSessions.size;
+        const prepBlocked = await clientA.fetch("/cart/checkout", { cart_id: cEnvId, acknowledgements: fullAcks }, "POST", 409);
+        assert.equal(prepBlocked.body.error.code, "PRODUCTION_APPROVAL_REQUIRED");
+        const payBlocked = await clientA.fetch(`/cart/${cEnvId}/pay`, { channel: "stripe", acknowledgements: fullAcks }, "POST", 409);
+        assert.equal(payBlocked.body.error.code, "PRODUCTION_APPROVAL_REQUIRED");
+        assert.equal(mockSessions.size, beforeSessions);
+        const state = (await pool.query("SELECT status, converted_order_id FROM commerce_carts WHERE id = $1", [cEnvId])).rows[0];
+        assert.deepEqual(state, { status: "draft", converted_order_id: null });
+      } finally {
+        await pool.query("UPDATE integration_providers SET environment = 'sandbox' WHERE provider_key = 'stripe'");
+      }
       await clientA.fetch("/cart/checkout", { cart_id: cEnvId, acknowledgements: fullAcks }, "POST", 200);
       const envCart = (await pool.query<{ selected_merchant_instance_id: string }>("select selected_merchant_instance_id from commerce_carts where id = $1", [cEnvId])).rows[0]!;
       assert.equal(envCart.selected_merchant_instance_id, merchantBId);

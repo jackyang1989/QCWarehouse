@@ -24,6 +24,8 @@ process.env.NODE_ENV = "test";
 const { pool, transaction } = await import("../packages/db");
 const { importVerifiedTask240Shift } = await import("../packages/core/task240-shift-evidence");
 const { appOrigin } = await import("../packages/core/auth");
+const { calculatePublicMultiGroupEstimate } = await import("../packages/core/public-estimator");
+const { requireProductionCommerce } = await import("../packages/core/production-commerce");
 const { handle } = await import("../packages/core/http");
 const { FIXED_I18N_RESOURCES } = await import("../packages/core/i18n/messages");
 const { staffTabs } = await import("../packages/core/portal-routes");
@@ -119,6 +121,10 @@ let r06CampId = "";
 let rux10RunId = "";
 let r06SnapshotId = "";
 let verifiedShiftId = "";
+let releaseBookId = "";
+let releasePricingVersionId = "";
+let releasePolicyId = "";
+let releaseSlaVersionId = "";
 
 before(async () => {
   await resetTestPublicSchema(pool);
@@ -211,21 +217,22 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
     [randomUUID(), activeLeId, ownerA.id],
   );
 
-  // Pricing book version (PUBLISHED) + Cost model (published)
-  const bookId = randomUUID();
-  await pool.query(
-    `INSERT INTO pricing_books (id, code, name_zh, name_en, currency, complexity_rates, module_rates, service_rules, status, created_by, approved_by)
-     VALUES ($1, 'book_w81_main', 'W81主价表', 'W81 Main Pricing', 'USD', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 'published', $2, $3)
-     ON CONFLICT (code) DO NOTHING`,
-    [bookId, ownerA.id, ownerB.id],
-  );
-  const realBookId = (await pool.query<{ id: string }>(`SELECT id FROM pricing_books WHERE code = 'book_w81_main'`)).rows[0]!.id;
-  await pool.query(
-    `INSERT INTO pricing_book_versions (id, book_id, book_code, version, state, publication_scope, effective_snapshot, content_hash, author_id, reviewer_id, published_at)
-     VALUES ($1, $2, 'book_w81_main', 1, 'PUBLISHED', 'production_pending_197b', '{}'::jsonb, $3, $4, $5, now())
-     ON CONFLICT (book_id, version) DO NOTHING`,
-    [randomUUID(), realBookId, sha256("book_w81_main:1"), ownerA.id, ownerB.id],
-  );
+  await ownerA.client.fetch("/staff/admin/knowledge/seed-init", {});
+  await ownerA.client.fetch("/staff/admin/pricing/seed-init", {});
+  const ptList = await ownerA.client.fetch("/staff/admin/knowledge/entities/product_type");
+  const apparelIds = ptList.body.items.filter((p: { category_slug: string; status: string }) =>
+    p.category_slug === "apparel" && p.status !== "published").map((p: { id: string }) => p.id);
+  if (apparelIds.length) await reviewerStaff.client.fetch("/staff/admin/knowledge/entities/product_type/batch-publish", {
+    ids: apparelIds, public_sellable: true, note: "Isolated estimator catalog",
+  });
+  const { body: books } = await ownerA.client.fetch("/staff/admin/pricing/books");
+  releaseBookId = books.books.find((book: { code: string }) => book.code === "apparel_modular_usd").id;
+  await ownerA.client.fetch(`/staff/admin/pricing/books/${releaseBookId}/submit`, {});
+  const price = await reviewerStaff.client.fetch(`/staff/admin/pricing/books/${releaseBookId}/publish`, {
+    publication_scope: "production_pending_197b",
+  });
+  releasePricingVersionId = price.body.version.id;
+  assert.equal(price.body.version.business_approved, false);
   await pool.query(
     `INSERT INTO cost_models (code, name_zh, name_en, currency, labor_hourly_rate_cents, qa_hourly_rate_cents, status, published_at, created_by)
      VALUES ('cost_w81_pub', 'W81成本模型', 'W81 Cost Model', 'USD', 1800, 2400, 'published', now(), $1)
@@ -233,14 +240,22 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
     [ownerA.id],
   );
 
-  // Capacity SLA policy (published)
+  releasePolicyId = randomUUID();
+  releaseSlaVersionId = randomUUID();
   await pool.query(
-    `INSERT INTO capacity_sla_policies (policy_code, name_zh, name_en, warehouse_id, status, created_by, published_at)
-     VALUES ('CAP-W81-MAIN', 'W81产能SLA', 'W81 Capacity SLA', $1, 'published', $2, now())
-     ON CONFLICT (policy_code) DO UPDATE SET status = 'published'`,
-    [whId, ownerA.id],
+    `INSERT INTO capacity_sla_policies (id, policy_code, name_zh, name_en, status, model_provenance, created_by, published_at)
+     VALUES ($1, 'CAP-W81-MAIN', 'W81产能SLA', 'W81 Capacity SLA', 'published', 'field_calibrated', $2, now())`,
+    [releasePolicyId, ownerA.id],
   );
-
+  await pool.query(
+    `INSERT INTO capacity_sla_policy_versions
+       (id, policy_id, policy_code, version, snapshot, content_hash, author_id, reviewer_id)
+     VALUES ($1,$2,'CAP-W81-MAIN',1,$3,$4,$5,$6)`,
+    [releaseSlaVersionId, releasePolicyId, JSON.stringify({ warehouse_id: null, model_provenance: "field_calibrated" }),
+      sha256("w81-sla"), ownerA.id, reviewerStaff.id],
+  );
+  await pool.query("UPDATE capacity_sla_policies SET latest_published_version_id = $1 WHERE id = $2",
+    [releaseSlaVersionId, releasePolicyId]);
   // Ordinary & Golden storage policies (published)
   await pool.query(
     `INSERT INTO storage_policy_versions (id, policy_code, version_no, semantic_version, status, rate_schedule, reminder_schedule, config_hash, created_by, published_by, published_at)
@@ -544,6 +559,98 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
     (await ownerB.client.fetch("/staff/admin/launch-readiness")).body.signoff,
     readiness.body.signoff,
   );
+});
+
+test("T81-6: production publication and checkout require matching TASK-197B and TASK-243 evidence", async () => {
+  const approval = (await ownerA.client.fetch("/staff/admin/commercial-approval/overview")).body.active_approved_package;
+  const pricePath = `/staff/admin/pricing/books/${releaseBookId}/publish`;
+  const slaPath = `/staff/admin/capacity/policies/${releasePolicyId}/publish`;
+  const request = { publication_scope: "production" };
+  const estimate = () => transaction(db => calculatePublicMultiGroupEstimate(db, {
+    service_groups: [{ group_id: "test", service_type: "inspection", product_type_code: "t_shirt", base_qty: 1, preset: "basic", modules: [] }],
+  }));
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const candidate = sha256("isolated-release-candidate").slice(0, 40);
+  const signedResponse = {
+    task: "TASK-243", verdict: "PRODUCTION_APPROVED", candidate_git_sha: candidate,
+    commercial_approval_id: approval.id, pricing_version_id: releasePricingVersionId, sla_version_id: releaseSlaVersionId,
+    reviewer_user_id: reviewerStaff.id, reviewed_at: new Date().toISOString(), report_sha256: sha256("isolated report"),
+  };
+  const envKeys = ["QCW_RELEASE_GIT_SHA", "TASK243_ACCEPTANCE_BASE64URL", "TASK243_ACCEPTANCE_SIGNATURE", "TASK243_REVIEWER_USER_ID", "TASK243_REVIEW_PUBLIC_KEY"] as const;
+  const saved = envKeys.map(key => process.env[key]);
+  const setAcceptance = (overrides: Partial<typeof signedResponse> = {}) => {
+    const bytes = Buffer.from(JSON.stringify({ ...signedResponse, ...overrides }));
+    process.env.TASK243_ACCEPTANCE_BASE64URL = bytes.toString("base64url");
+    process.env.TASK243_ACCEPTANCE_SIGNATURE = sign(null, bytes, privateKey).toString("base64url");
+  };
+  try {
+    for (const key of envKeys) delete process.env[key];
+    for (const path of [pricePath, slaPath]) {
+      const result = await ownerA.client.fetch(path, request, "POST", 403);
+      assert.equal(result.body.error.code, "PRODUCTION_APPROVAL_REQUIRED");
+    }
+    const pendingEstimate = await estimate();
+    assert.equal(pendingEstimate.can_checkout_online, false);
+    assert.match(pendingEstimate.turnaround_note_en, /No production turnaround/);
+
+    process.env.QCW_RELEASE_GIT_SHA = candidate;
+    process.env.TASK243_REVIEWER_USER_ID = reviewerStaff.id;
+    process.env.TASK243_REVIEW_PUBLIC_KEY = String(publicKey.export({ type: "spki", format: "pem" }));
+    for (const overrides of [
+      { commercial_approval_id: randomUUID() },
+      { sla_version_id: randomUUID() },
+      { candidate_git_sha: "f".repeat(40) },
+      { reviewer_user_id: ownerB.id },
+      { reviewed_at: "2020-01-01T00:00:00Z" },
+    ]) {
+      setAcceptance(overrides);
+      const result = await ownerA.client.fetch(pricePath, request, "POST", 403);
+      assert.equal(result.body.error.code, "PRODUCTION_APPROVAL_REQUIRED");
+    }
+    setAcceptance();
+    const signature = process.env.TASK243_ACCEPTANCE_SIGNATURE;
+    process.env.TASK243_ACCEPTANCE_SIGNATURE = Buffer.alloc(64).toString("base64url");
+    await ownerA.client.fetch(slaPath, request, "POST", 403);
+    process.env.TASK243_ACCEPTANCE_SIGNATURE = signature;
+    await ownerNoMfa.client.fetch(pricePath, request, "POST", 403);
+    await reviewerStaff.client.fetch(slaPath, request, "POST", 403);
+    assert.equal((await estimate()).can_checkout_online, false, "Signed but not released must stay closed");
+    await assert.rejects(transaction(db => requireProductionCommerce(db, releasePricingVersionId)),
+      (error: { code?: string }) => error.code === "PRODUCTION_APPROVAL_REQUIRED");
+
+    const published = await ownerA.client.fetch(slaPath, request);
+    const replay = await ownerA.client.fetch(pricePath, request);
+    assert.equal(replay.body.publication_id, published.body.publication_id);
+    assert.equal(published.body.pricing_version_id, releasePricingVersionId);
+    assert.equal(published.body.sla_version_id, releaseSlaVersionId);
+    assert.equal(published.body.publication_scope, "production");
+    const online = await estimate();
+    assert.equal(online.status, "priced");
+    assert.equal(online.can_checkout_online, true);
+    assert.equal(online.book_version_id, releasePricingVersionId);
+    assert.match(online.turnaround_note_en, /released capacity policy/);
+    const release = await transaction(db => requireProductionCommerce(db, releasePricingVersionId));
+    assert.equal(release.sla_version_id, releaseSlaVersionId);
+    await assert.rejects(transaction(db => requireProductionCommerce(db, randomUUID())),
+      (error: { code?: string }) => error.code === "PRODUCTION_APPROVAL_REQUIRED");
+    await assert.rejects(pool.query("UPDATE production_commercial_publications SET published_at = now() WHERE id = $1",
+      [published.body.publication_id]), (error: { code?: string }) => error.code === "55000");
+
+    await pool.query("UPDATE warehouses SET allow_dispatch = false WHERE id = $1", [whId]);
+    try {
+      assert.equal((await estimate()).can_checkout_online, false);
+      await ownerA.client.fetch(pricePath, request, "POST", 403);
+    } finally {
+      await pool.query("UPDATE warehouses SET allow_dispatch = true WHERE id = $1", [whId]);
+    }
+    process.env.QCW_RELEASE_GIT_SHA = "e".repeat(40);
+    assert.equal((await estimate()).can_checkout_online, false);
+  } finally {
+    for (const [index, key] of envKeys.entries()) {
+      if (saved[index] === undefined) delete process.env[key];
+      else process.env[key] = saved[index];
+    }
+  }
 });
 
 test("T81-3: config or capability change automatically invalidates BUSINESS_APPROVED into REAPPROVAL_REQUIRED_CONFIG_DRIFT & blocks stale candidate approval", async () => {

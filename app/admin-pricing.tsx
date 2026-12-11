@@ -80,6 +80,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
 
   const overview = overviewLoad.data as Row | undefined;
   const books = ((listLoad.data as Row | undefined)?.books as Row[] | undefined) ?? [];
+  const liveBookId = listLoad.data?.production_publication?.book_id;
   const detail = detailLoad.data as Row | undefined;
   const book = detail?.book as Row | undefined;
   const versions = (detail?.versions as Row[] | undefined) ?? [];
@@ -436,7 +437,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
               <span key="c" className="code">{String(b.code)}</span>,
               <div key="n" className="cell-stack">
                 <strong>{String(b.name_zh)}</strong>
-                <small className="muted">作用域：{String(b.publication_scope)} · 商业终批：{b.business_approved ? "是" : "否（仅测试验收）"}</small>
+                <small className="muted">{liveBookId === b.id ? "正式价表已启用" : `候选范围：${String(b.publication_scope)}`}</small>
               </div>,
               <div key="cur" className="cell-stack small">
                 <span>{cur} · 最低消费 {fmtMoney(Number(b.minimum_order_cents ?? 0), cur)}</span>
@@ -492,7 +493,7 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                     sm
                     primary
                     run={async () => {
-                      await request(`/staff/admin/pricing/books/${b.id}/publish`, "POST", { note: "Independent review publish (sandbox)" });
+                      await request(`/staff/admin/pricing/books/${b.id}/publish`, "POST", { publication_scope: "sandbox_acceptance", note: "Independent review publish (sandbox)" });
                       resetDrafts();
                       setBanner(`已独立审核并冻结发布价格簿 ${String(b.code)}`);
                       reloadAll();
@@ -500,6 +501,21 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
                   >
                     独立发布
                   </Action>
+                )}
+                {canReview && (b.status === "draft" || b.status === "in_review") && !isAuthor && (
+                  <Action sm run={async () => {
+                    await request(`/staff/admin/pricing/books/${b.id}/publish`, "POST", { publication_scope: "production_pending_197b" });
+                    resetDrafts();
+                    setBanner("已冻结正式候选价表，待商业批准与 TASK-243 签收");
+                    reloadAll();
+                  }}>冻结正式候选</Action>
+                )}
+                {actor.roles.includes("super_admin") && b.publication_scope === "production_pending_197b" && b.latest_published_version_id && (
+                  <Action sm run={async () => {
+                    await request(`/staff/admin/pricing/books/${b.id}/publish`, "POST", { publication_scope: "production" });
+                    setBanner("已启用签收对应的正式价表与 SLA");
+                    reloadAll();
+                  }}>启用已签收的价表与 SLA</Action>
                 )}
                 {canEdit && b.status === "published" && (
                   <Action

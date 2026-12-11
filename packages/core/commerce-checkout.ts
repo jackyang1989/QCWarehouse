@@ -19,6 +19,7 @@ import { listCustomerPaymentChannels } from "./payment-providers";
 import { resolveMerchantStripeCredentials, resolvePrimaryActiveMerchant } from "./payment-merchants";
 import { buildLockedOrderStoragePolicySnapshot } from "./ordinary-storage";
 import { checkout, closeSupersededStripeAttempt } from "./payments";
+import { requireProductionCommerce } from "./production-commerce";
 import { newQuoteValidity } from "./quote-policy";
 import { ensureOrderSendItemsInitialized } from "./send-items";
 
@@ -808,6 +809,10 @@ export async function executeCartPayment(
       await lockAndVerifyCartBenchmarks(db, orgId, bundle.service_groups, priorBenchmarks);
 
       // Verify customer payment channel readiness & enforce R12 (PayPal disabled by default)
+      const binding = await resolveFrozenMerchantBinding(db, input.channel);
+      const productionRelease = binding.environment === "live" && !isDemo()
+        ? await requireProductionCommerce(db, summary.book_version_id)
+        : null;
       const channels = await listCustomerPaymentChannels(db);
       const chosenChannel = channels.find((c) => c.provider_key === input.channel);
       guard(
@@ -817,7 +822,6 @@ export async function executeCartPayment(
         409,
       );
 
-      const binding = await resolveFrozenMerchantBinding(db, input.channel);
       if (!isDemo() && input.channel === "stripe") {
         const creds = await resolveMerchantStripeCredentials(db, { forNewCheckout: true });
         guard(
@@ -852,6 +856,10 @@ export async function executeCartPayment(
         book_id: summary.book_id,
         book_version_id: summary.book_version_id,
         book_version: summary.book_version,
+        ...(productionRelease ? {
+          production_publication_id: productionRelease.publication_id,
+          sla_version_id: productionRelease.sla_version_id,
+        } : {}),
         currency: "USD",
         total_cents: totalCents,
         groups_subtotal_cents: summary.groups_subtotal_cents,
@@ -1904,11 +1912,14 @@ export async function executeRenewCartOrderQuote(
       });
       await lockAndVerifyCartBenchmarks(db, orgId, bundle.service_groups, priorBenchmarks);
 
+      const binding = await resolveFrozenMerchantBinding(db, "stripe");
+      const productionRelease = binding.environment === "live" && !isDemo()
+        ? await requireProductionCommerce(db, summary.book_version_id)
+        : null;
       const channels = await listCustomerPaymentChannels(db);
       const stripeCh = channels.find((c) => c.provider_key === "stripe");
       guard(stripeCh && stripeCh.available, "CHANNEL_DISABLED", stripeCh?.unavailable_reason ?? "Stripe channel is unavailable.", 409);
 
-      const binding = await resolveFrozenMerchantBinding(db, "stripe");
       if (!isDemo()) {
         guard(
           binding.source !== "unavailable",
@@ -1933,6 +1944,10 @@ export async function executeRenewCartOrderQuote(
         book_id: summary.book_id,
         book_version_id: summary.book_version_id,
         book_version: summary.book_version,
+        ...(productionRelease ? {
+          production_publication_id: productionRelease.publication_id,
+          sla_version_id: productionRelease.sla_version_id,
+        } : {}),
         currency: "USD",
         total_cents: totalCents,
         groups_subtotal_cents: summary.groups_subtotal_cents,

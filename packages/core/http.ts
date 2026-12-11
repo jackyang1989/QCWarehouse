@@ -3916,7 +3916,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       return extraWrite(req,path,actor,z.object({note:z.string().optional()}),(db,a,b)=>submitPricingBook(db,a,id,b.note,staffSessionHash));
     }
     if(act==="publish") {
-      return extraWrite(req,path,actor,z.object({note:z.string().optional()}),(db,a,b)=>publishPricingBook(db,a,id,b.note,staffSessionHash));
+      return extraWrite(req,path,actor,z.object({note:z.string().optional(),publication_scope:z.enum(["sandbox_acceptance","production_pending_197b","production"]).optional()}),(db,a,b)=>publishPricingBook(db,a,id,b.note,staffSessionHash,b.publication_scope));
     }
     if(act==="retire") {
       return extraWrite(req,path,actor,z.object({note:z.string().optional()}),(db,a,b)=>retirePricingBook(db,a,id,b.note,staffSessionHash));
