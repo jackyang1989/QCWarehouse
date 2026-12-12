@@ -1,0 +1,7 @@
+.columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; align-items:start; }
+.columns section { min-width:0; overflow-wrap:anywhere; }
+.columns h3 { margin:0; }
+.list { display:grid; gap:.45rem; padding:0; margin:.4rem 0 .8rem; list-style:none; }
+.line { display:grid; min-width:0; padding:.45rem .65rem; border:1px solid var(--line,#e0e5ea); border-radius:.4rem; }
+.columns small { display:inline-block; }
+@media (max-width:700px) { .columns { grid-template-columns:minmax(0,1fr); gap:.8rem; } }
