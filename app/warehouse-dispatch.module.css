@@ -14,7 +14,7 @@
 .row {display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .card summary {cursor:pointer;color:#1452b7;font-weight:600;line-height:1.8}
 .card details[open] > summary {margin-bottom:12px}
-.ticket {padding:12px;text-align:left;display:grid;gap:5px;cursor:pointer;background:#fff;border:1px solid #d6e0ef;border-radius:8px;color:inherit;overflow-wrap:anywhere;font:inherit;font-size:14px}
+.ticket {padding:12px;text-align:left;display:grid;gap:5px;height:auto;min-width:0;grid-template-columns:minmax(0,1fr);white-space:normal;cursor:pointer;background:#fff;border:1px solid #d6e0ef;border-radius:8px;color:inherit;overflow-wrap:anywhere;font:inherit;font-size:14px;line-height:1.45}
 .ticket:hover {background:#f5f8ff}
 .ticket[aria-pressed=true] {border-color:#2a65da;box-shadow:inset 3px 0 #2a65da;background:#edf4ff}
 .ok,.warning {border-left:4px solid #ce830c;background:#fffaef;color:#754708;border-radius:8px;padding:12px;line-height:1.6;font-size:14px}
