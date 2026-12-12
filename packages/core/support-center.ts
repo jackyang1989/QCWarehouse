@@ -566,12 +566,14 @@ export async function customerConfirmOrReopenCase(
     subject: string;
     category: string;
     taxonomy_code: string | null;
+    support_team: string;
+    priority: string;
     context: Record<string,unknown>;
     warehouse_id: string | null;
     order_id: string | null;
   }>(
     db,
-    `SELECT id, public_no, state, revision, assignee_id, merged_into_ticket_id, subject, category, taxonomy_code, order_id, warehouse_id,
+    `SELECT id, public_no, state, revision, assignee_id, merged_into_ticket_id, subject, category, taxonomy_code, order_id, warehouse_id, support_team, priority,
             jsonb_strip_nulls(jsonb_build_object('parcel_advice_id',details->>'parcel_advice_id',
               'warehouse_item_id',details->>'warehouse_item_id','shipment_id',details->>'shipment_id',
               'business_report_id',details->>'business_report_id','statement_id',details->>'statement_id',
@@ -626,11 +628,21 @@ export async function customerConfirmOrReopenCase(
     // historical consent. Never rebuild scope from today's warehouse stock.
     const followId = uuid();
     const followNo = code("C-");
+    // A linked case is new work. Only the original exact, enabled category
+    // may route it; several unrelated categories share a legacy key. Without
+    // that match keep the prior team/priority and the existing follow-up SLA.
+    const policy = row.taxonomy_code ? (await db.query<{
+      default_team: string; default_priority: string; response_sla_minutes: number;
+    }>(
+      "SELECT default_team, default_priority, response_sla_minutes FROM support_categories WHERE code=$1 AND legacy_category=$2 AND enabled FOR SHARE",
+      [row.taxonomy_code, row.category],
+    )).rows[0] : undefined;
     await db.query(
       `INSERT INTO tickets (
-         id, public_no, org_id, order_id, category, taxonomy_code, state, priority,
+         id, public_no, org_id, order_id, category, taxonomy_code, state, priority, support_team,
          subject, details, next_action_at, original_locale, source_channel, external_contact_channel, warehouse_id
-       ) VALUES ($1, $2, $3, $4, $5, $6, 'waiting_internal', 'high', $7, $8::jsonb, now() + interval '12 hours', $9, 'portal', 'portal', $10)`,
+       ) VALUES ($1, $2, $3, $4, $5, $6, 'waiting_internal', $7, $8, $9, $10::jsonb,
+                 now() + make_interval(mins => $11), $12, 'portal', 'portal', $13)`,
       [
         followId,
         followNo,
@@ -638,8 +650,11 @@ export async function customerConfirmOrReopenCase(
         row.order_id,
         row.category,
         row.taxonomy_code,
+        policy?.default_priority ?? row.priority,
+        policy?.default_team ?? row.support_team,
         `Follow-up: ${row.subject}`.slice(0, 150),
         JSON.stringify({ ...row.context, follow_up_of_ticket_id: row.id, follow_up_of_public_no: row.public_no }),
+        policy?.response_sla_minutes ?? 12 * 60,
         origLocale,
         row.warehouse_id,
       ],

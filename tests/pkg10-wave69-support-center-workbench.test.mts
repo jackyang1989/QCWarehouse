@@ -1069,6 +1069,72 @@ async function followClosedCase(ticket:{id:string;revision:number},overrides:Rec
   return child;
 }
 
+test("QC-AUD-030.05: new follow-ups use the enabled exact category, not a sibling or a hardcoded queue", async () => {
+  const c=custA.client, operator=support1.client, categories="/staff/support/categories";
+  const first={code:"followup_fit",legacy_category:"measurement_dispute",name_en:"Fit question",name_zh:"尺码咨询",
+    default_team:"warehouse_ops",default_priority:"normal",response_sla_minutes:95,enabled:true};
+  const current={...first,default_team:"qc_qa",default_priority:"urgent",response_sla_minutes:37};
+  const issue={taxonomy_code:first.code,subject:"Confirm jacket size",message:"Which size was recorded?"};
+  const staffView=async(id:string)=>(await operator.fetch("/staff/support/tickets/"+id)).body;
+  const customerView=async(id:string)=>(await c.fetch("/cases/"+id)).body;
+  const verify=async(id:string,team:string,priority:string,sla:number,label:string,zh:string)=>{
+    const record=await staffView(id);
+    assert.equal(record.support_team,team);
+    assert.equal(record.priority,priority);
+    assert.equal(record.taxonomy_code,first.code);
+    assert.equal(record.category,first.legacy_category);
+    assert.equal(Math.round((Date.parse(record.next_action_at)-Date.parse(record.created_at))/60000),sla);
+    const customer=await customerView(id);
+    assert.equal(customer.handling_team,label);
+    assert.equal(customer.handling_team_zh,zh);
+    assert.equal(customer.next_action_at,record.next_action_at);
+    assert(!("support_team" in customer));
+    const list=(await c.fetch("/me/support/overview?q="+record.public_no)).body;
+    assert.equal(list.rows.find((r:{id:string})=>r.id===id).handling_team,label);
+    return record;
+  };
+
+  await receiverStaff.client.fetch(categories,first,"POST",403);
+  await c.fetch(categories,first,"POST",403);
+  await operator.fetch(categories,first,"POST",201);
+  const original=(await c.fetch("/me/support/cases",issue,"POST",201)).body;
+  await verify(original.id,"warehouse_ops","normal",95,"Warehouse operations","仓储运营");
+  await operator.fetch(categories,current,"POST",201);
+
+  // Reopening the same resolved ticket is not creating a new case.
+  const fixed=(await superAdmin.client.fetch("/staff/tickets/"+original.id+"/events",{
+    kind:"resolve",revision:original.revision,body:"The size was M.",
+  })).body;
+  const same=(await c.fetch("/cases/"+original.id+"/confirm-or-reopen",{
+    action:"reopen",revision:fixed.revision,reason:"Could you check the original label?",
+  })).body;
+  assert.equal(same.id,original.id);
+  const retained=await staffView(same.id);
+  assert.equal(retained.support_team,first.default_team);
+  assert.equal(retained.priority,first.default_priority);
+  assert.equal(retained.reopen_count,1);
+
+  const child=await followClosedCase(same,{support_team:"finance",priority:"low",taxonomy_code:"inspection_retest"});
+  const routed=await verify(child.id,"qc_qa","urgent",37,"Quality team","质检与复核");
+  assert.equal(routed.state,"waiting_internal");
+  const parent=await staffView(original.id);
+  assert.equal(parent.state,"closed");
+  assert.equal(parent.support_team,first.default_team);
+  assert.equal(parent.priority,first.default_priority);
+  await c.fetch("/staff/support/tickets/"+child.id,undefined,"GET",403);
+
+  // While disabled, original history remains actionable. Other live
+  // measurement_dispute categories and the disabled defaults cannot take over.
+  await operator.fetch(categories,{...first,enabled:false},"POST",201);
+  await c.fetch("/me/support/cases",issue,"POST",404);
+  const historical=await followClosedCase(routed,{});
+  await verify(historical.id,"qc_qa","urgent",720,"Quality team","质检与复核");
+  await operator.fetch(categories,{...first,legacy_category:"payment_refund"},"POST",201);
+  const changed=await followClosedCase(await staffView(historical.id),{});
+  await verify(changed.id,"qc_qa","urgent",720,"Quality team","质检与复核");
+  await operator.fetch(categories,{...first,enabled:false},"POST",201);
+});
+
 test("QC-AUD-030.05: an item can link its own selected release, not a sibling line or an inferred amendment",async()=>{
   const pair=await seedOrderWithReport(custA.orgId,custA.userId,"stored","amended");
   const sibling=await seedOrderWithReport(custA.orgId,custA.userId,"stored","single",false,pair);
@@ -1185,6 +1251,11 @@ test("QC-AUD-030.05: shipment support only follows an owned handover and its act
   assert.deepEqual((await c.fetch("/cases/"+next.id)).body.source,customerSource);
   assert.deepEqual(followContext.source,customerSource);
   assert.equal(followContext.follow_up_requires_reinspection_approval,true);
+  assert.equal(followContext.taxonomy_code,"report_revision");
+  assert.equal(followContext.support_team,"qc_qa");
+  assert.equal(followContext.priority,"high");
+  assert.equal((Date.parse(followContext.next_action_at)-Date.parse(followContext.created_at))/60000,480);
+  assert.equal((await c.fetch("/cases/"+next.id)).body.handling_team,"Quality team");
   assert.deepEqual(followContext.eligible_reports.map((r:{affected_release_id:string})=>r.affected_release_id),[shipped.releaseId]);
   const actions="/staff/support/tickets/"+ticket.id+"/collaborations";
   const collab={collab_type:"report_correction",title:"Check sleeve",instructions:"Review the existing photos only."};
