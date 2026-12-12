@@ -527,12 +527,24 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
           {say("QA 已定向退回。仅重测标记退回的点位并附本次原图，其他点位保留。", "QA requested specific rechecks. Repeat only the returned points with new original photos. Other readings are retained.")}
         </p> : <p>{say("仅复测以下原始测点，每次实测须附新照片。旧结果和原件保持不变。",
           "Only the points below are in scope. Each new reading needs a new photo. Previous readings and files are preserved.")}</p>}
-        {data.reinspection.points.map((p:Row)=><div key={p.key}>
-          {data.content?.checks?.find((c:Row)=>c.key===p.key)?.[locale==="zh-CN"?"zh":"label"]??p.key}
-          {" · "}{say("原读数","Original")} {p.value} {p.unit}
-          {data.reinspection.returns?.some((entry:Row)=>entry.key===p.key) &&
-            <strong>{" · "}{say("QA 退回","Returned by QA")}</strong>}
-        </div>)}
+        {data.reinspection.points.map((p:Row)=>{
+          const check=allChecks.find(c=>c.key===p.key);
+          const name=check?.[zh?"zh":"label"]??p.key;
+          const returned=data.reinspection.returns?.some((entry:Row)=>entry.key===p.key);
+          const pending=returned && check && !(data.results??[]).some((r:Row)=>
+            r.item_key===p.key && r.component===check.component && r.current_round===true);
+          return <div key={p.key} style={{overflowWrap:"anywhere"}}>
+            {name} · {say("原读数","Original")} {p.value} {p.unit}
+            {returned&&<strong>{" · "}{pending?say("QA 退回","Returned by QA"):say("已补录","New reading saved")}</strong>}
+            {pending&&writable&&<button type="button" className="button sm" style={{margin:"4px 6px"}}
+              aria-label={say(`重测 ${name} 并补拍原图`,`Repeat ${name} and attach its new original photo`)}
+              onClick={()=>{
+                // Reopen the target if the operator was filtering recorded work.
+                setCheckFilter("issue");
+                requestAnimationFrame(()=>focusRightCheck(p.key,p.key));
+              }}>{say("定位到实测与照片","Go to reading and photo")}</button>}
+          </div>;
+        })}
       </div>}
       {!writable&&!canStart&&<div className="notice" role="status">
         {locale==="zh-CN"?"检查结果只读":"Inspection results are read-only"}
