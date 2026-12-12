@@ -174,6 +174,7 @@ async function recordLifecycleHistory(
 
 export const customerSupportOverviewQuerySchema = z.object({
   q: z.string().trim().max(80).default(""),
+  include_sources: z.literal("1").optional(),
   state: z.enum(["open", "waiting_customer", "waiting_internal", "resolved", "closed"]).optional(),
   category: z.string().trim().max(48).optional(),
   page: z.coerce.number().int().min(1).max(1000).default(1),
@@ -210,14 +211,21 @@ export async function getCustomerSupportOverview(db: DB, actor: Actor, rawQuery:
               k.source_channel, k.created_at, k.resolved_at, k.closed_at, k.next_action_at, k.reopen_count,
               (k.assignee_id IS NOT NULL) AS assigned,
               o.public_no AS order_no,
-              (SELECT e.body FROM ticket_events e WHERE e.ticket_id = k.id AND e.kind = 'message' AND e.visibility = 'public' ORDER BY e.created_at DESC LIMIT 1) AS latest_message
+              k.support_team,
+              GREATEST(k.created_at, k.resolved_at, k.closed_at, latest.created_at) AS updated_at,
+              latest.body AS latest_message
        FROM tickets k
        LEFT JOIN orders o ON o.id = k.order_id AND o.org_id = k.org_id
+       LEFT JOIN LATERAL (
+         SELECT coalesce(e.delivered_body_snapshot, e.body) AS body, e.created_at
+         FROM ticket_events e WHERE e.ticket_id = k.id AND e.kind = 'message' AND e.visibility = 'public'
+         ORDER BY e.created_at DESC, e.id DESC LIMIT 1
+       ) latest ON true
        WHERE k.org_id = $1
          AND ($2::text IS NULL OR k.state = $2)
          AND ($3::text IS NULL OR k.category = $3 OR k.taxonomy_code = $3)
          AND ($4::text = '' OR k.public_no ILIKE '%' || $4 || '%' OR coalesce(o.public_no, '') ILIKE '%' || $4 || '%' OR k.subject ILIKE '%' || $4 || '%')
-       ORDER BY k.created_at DESC, k.id DESC
+       ORDER BY updated_at DESC, k.id DESC
        LIMIT $5 OFFSET $6`,
       [orgId, query.state ?? null, query.category ?? null, query.q, pageSize + 1, (query.page - 1) * pageSize],
     )
@@ -229,7 +237,24 @@ export async function getCustomerSupportOverview(db: DB, actor: Actor, rawQuery:
     )
   ).rows;
 
+  // Offer only public references owned by the signed-in customer. Do not expose drafts,
+  // report evidence or merchant details just to prefill a question.
+  const sources = query.include_sources ? {
+    reports: (await db.query(
+      `SELECT r.id, r.report_code, r.order_id, o.public_no AS order_no
+       FROM report_business_reports r JOIN orders o ON o.id = r.order_id AND o.org_id = r.org_id
+       WHERE r.org_id = $1 AND EXISTS (
+         SELECT 1 FROM report_publish_releases p
+         WHERE p.business_report_id = r.id AND p.org_id = r.org_id AND p.order_id = r.order_id
+       ) ORDER BY r.created_at DESC, r.id DESC LIMIT 200`, [orgId],
+    )).rows,
+    statements: (await db.query(
+      `SELECT id, statement_no FROM billing_statements WHERE org_id = $1
+       ORDER BY created_at DESC, id DESC LIMIT 200`, [orgId],
+    )).rows,
+  } : undefined;
   return {
+    ...(sources ? { sources } : {}),
     counts,
     rows: rows.slice(0, pageSize),
     page: query.page,
@@ -263,11 +288,40 @@ export async function createCustomerSupportCase(
   let resolvedWarehouseId: string | null = null;
   let orderPublicNo: string | null = null;
 
-  if (input.order_id) {
+  // Every supplied source must point to a common owned order. A multi-order parcel
+  // or bill alone stays unbound rather than arbitrarily picking its first order.
+  const scopes: string[][] = [];
+  if (input.parcel_id) {
+    const parcel = await one<{order_ids:string[]}>(db,
+      `SELECT ARRAY(SELECT ao.order_id FROM advice_orders ao
+                    WHERE ao.advice_id = a.id AND ao.org_id = a.org_id) AS order_ids
+       FROM package_advices a WHERE a.id = $1 AND a.org_id = $2`, [input.parcel_id, orgId]);
+    scopes.push(parcel.order_ids);
+  }
+  if (input.report_id) {
+    const report = await one<{order_id:string}>(db,
+      `SELECT r.order_id FROM report_business_reports r
+       WHERE r.id = $1 AND r.org_id = $2 AND EXISTS (
+         SELECT 1 FROM report_publish_releases p
+         WHERE p.business_report_id = r.id AND p.org_id = r.org_id AND p.order_id = r.order_id
+       )`, [input.report_id, orgId]);
+    scopes.push([report.order_id]);
+  }
+  if (input.statement_id) {
+    const bill = await one<{order_ids:string[]}>(db,
+      `SELECT ARRAY(SELECT DISTINCT r.order_id FROM billing_statement_items i
+                    JOIN receivable_obligations r ON r.id = i.obligation_id AND r.org_id = i.org_id
+                    WHERE i.statement_id = b.id AND i.org_id = b.org_id AND r.order_id IS NOT NULL) AS order_ids
+       FROM billing_statements b WHERE b.id = $1 AND b.org_id = $2`, [input.statement_id, orgId]);
+    scopes.push(bill.order_ids);
+  }
+  const common = (scopes[0] ?? []).filter(id => scopes.every(scope => scope.includes(id)));
+  if (!resolvedOrderId && common.length === 1) resolvedOrderId = common[0];
+  if (resolvedOrderId) {
     const ord = (
       await db.query<{ id: string; public_no: string }>(
         `SELECT id, public_no FROM orders WHERE id = $1 AND org_id = $2`,
-        [input.order_id, orgId],
+        [resolvedOrderId, orgId],
       )
     ).rows[0];
     guard(ord, "NOT_FOUND", "Referenced order was not found in your account.", 404);
@@ -283,44 +337,19 @@ export async function createCustomerSupportCase(
            LEFT JOIN packages p ON p.id = w.package_id
            WHERE ol.order_id = $1 AND l.unlinked_at IS NULL
            ORDER BY l.linked_at DESC LIMIT 1`,
-          [input.order_id],
+          [resolvedOrderId],
         )
       ).rows[0]?.warehouse_id ?? null;
   }
 
-  if (input.parcel_id) {
-    const parcel = (
-      await db.query<{ id: string; order_id: string | null }>(
-        `SELECT id, order_id FROM package_advices WHERE id = $1 AND org_id = $2`,
-        [input.parcel_id, orgId],
-      )
-    ).rows[0];
-    guard(parcel, "NOT_FOUND", "Referenced parcel was not found in your account.", 404);
-    if (!resolvedOrderId && parcel.order_id) resolvedOrderId = parcel.order_id;
-  }
-
-  if (input.report_id) {
-    const rpt = (
-      await db.query<{ id: string; order_id: string }>(
-        `SELECT id, order_id FROM report_business_reports WHERE id = $1 AND org_id = $2`,
-        [input.report_id, orgId],
-      )
-    ).rows[0];
-    guard(rpt, "NOT_FOUND", "Referenced report was not found in your account.", 404);
-    if (!resolvedOrderId) resolvedOrderId = rpt.order_id;
-  }
-
-  if (input.statement_id) {
-    const stmt = (
-      await db.query<{ id: string }>(`SELECT id FROM billing_statements WHERE id = $1 AND org_id = $2`, [
-        input.statement_id,
-        orgId,
-      ])
-    ).rows[0];
-    guard(stmt, "NOT_FOUND", "Referenced billing statement was not found in your account.", 404);
+  if (scopes.length && (input.order_id || scopes.length > 1)) {
+    guard(resolvedOrderId ? common.includes(resolvedOrderId) : common.length > 0,
+      "SUPPORT_CONTEXT_MISMATCH", "Choose references that belong to the same order.", 409);
   }
 
   const catMeta = await resolveSupportCategoryMeta(db, input.taxonomy_code, input.category ?? "non_standard_quote");
+  guard(!input.category || input.category === catMeta.legacy_category,
+    "SUPPORT_CONTEXT_MISMATCH", "Choose one matching issue category.", 409);
   const mediaIds: string[] = [];
   for (const bytes of photos) {
     mediaIds.push((await savePhoto(db, actor, bytes, "attachment")).id);
@@ -428,10 +457,13 @@ export async function customerConfirmOrReopenCase(
     subject: string;
     category: string;
     taxonomy_code: string | null;
+    context: Record<string,string>;
     order_id: string | null;
   }>(
     db,
-    `SELECT id, public_no, state, revision, assignee_id, merged_into_ticket_id, subject, category, taxonomy_code, order_id
+    `SELECT id, public_no, state, revision, assignee_id, merged_into_ticket_id, subject, category, taxonomy_code, order_id,
+            jsonb_strip_nulls(jsonb_build_object('parcel_advice_id',details->>'parcel_advice_id',
+              'business_report_id',details->>'business_report_id','statement_id',details->>'statement_id')) AS context
      FROM tickets WHERE id = $1 AND org_id = $2 FOR UPDATE`,
     [ticketId, orgId],
   );
@@ -487,7 +519,7 @@ export async function customerConfirmOrReopenCase(
         row.category,
         row.taxonomy_code,
         `Follow-up: ${row.subject}`.slice(0, 150),
-        JSON.stringify({ follow_up_of_ticket_id: row.id, follow_up_of_public_no: row.public_no }),
+        JSON.stringify({ ...row.context, follow_up_of_ticket_id: row.id, follow_up_of_public_no: row.public_no }),
         origLocale,
       ],
     );
@@ -771,6 +803,7 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
       id: string;
       ticket_event_id: string;
       direction: string;
+      source_text_snapshot: string;
       source_locale: string;
       target_locale: string;
       machine_translation: string | null;
@@ -786,7 +819,7 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
       frozen_sent_snapshot: string | null;
       frozen_at: Date | null;
     }>(
-      `SELECT id, ticket_event_id, direction, source_locale, target_locale,
+      `SELECT id, ticket_event_id, direction, source_locale, target_locale, source_text_snapshot,
               machine_translation, human_revised_translation, effective_translation,
               translation_status, high_risk_flags, requires_human_confirmation,
               reviewed_by, reviewed_at, usage_cost_cents, cost_basis, frozen_sent_snapshot, frozen_at
@@ -872,8 +905,19 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
 
   const collaborations = (
     await db.query(
-      `SELECT c.*, u.display_name AS assigned_user_name, cu.display_name AS creator_name
+      `SELECT c.*, u.display_name AS assigned_user_name, cu.display_name AS creator_name,
+              coalesce(rc.case_code, bs.statement_no, rs.statement_no) AS linked_code,
+              coalesce(rc.status, bs.state, rf.state) AS linked_state,
+              coalesce(bs.total_cents,rf.amount_cents) AS linked_amount_cents,
+              coalesce(bs.currency,rf.currency) AS linked_currency
        FROM ticket_collaborations c
+       LEFT JOIN report_correction_cases rc ON c.linked_entity_type = 'report_correction_cases'
+            AND rc.id::text = c.linked_entity_id AND rc.org_id = c.org_id
+       LEFT JOIN billing_statements bs ON c.linked_entity_type = 'billing_statements'
+            AND bs.id::text = c.linked_entity_id AND bs.org_id = c.org_id
+       LEFT JOIN billing_refunds rf ON c.linked_entity_type = 'billing_refunds'
+            AND rf.id::text = c.linked_entity_id AND rf.org_id = c.org_id
+       LEFT JOIN billing_statements rs ON rs.id = rf.statement_id AND rs.org_id = rf.org_id
        LEFT JOIN users u ON u.id = c.assigned_user_id
        LEFT JOIN users cu ON cu.id = c.created_by
        WHERE c.ticket_id = $1
@@ -882,6 +926,23 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
     )
   ).rows;
 
+  const eligibleReports = meta.org_id ? (await db.query(
+    `SELECT r.id, r.report_code, r.current_fact_version, o.public_no AS order_no
+     FROM report_business_reports r JOIN orders o ON o.id=r.order_id AND o.org_id=r.org_id
+     WHERE r.org_id=$1 AND ($2::uuid IS NULL OR r.order_id=$2)
+       AND EXISTS (SELECT 1 FROM report_publish_releases rel WHERE rel.business_report_id=r.id)
+     ORDER BY r.created_at DESC LIMIT 100`, [meta.org_id,meta.order_id],
+  )).rows : [];
+  const eligibleRefunds = meta.org_id ? (await db.query(
+    `SELECT p.id, p.currency, p.created_at, s.statement_no,
+       p.amount_cents - COALESCE((SELECT sum(r.amount_cents) FROM billing_refunds r
+         WHERE r.payment_intent_id=p.id AND r.state IN ('requested','approved','succeeded')),0)::integer AS available_cents
+     FROM billing_payment_intents p JOIN billing_statements s ON s.id=p.statement_id AND s.org_id=p.org_id
+     WHERE p.org_id=$1 AND p.state IN ('succeeded','partially_refunded')
+       AND EXISTS (SELECT 1 FROM billing_payment_allocations a JOIN receivable_obligations ro ON ro.id=a.obligation_id
+         WHERE a.payment_intent_id=p.id AND ro.org_id=$1 AND ($2::uuid IS NULL OR ro.order_id=$2))
+     ORDER BY p.created_at DESC LIMIT 100`, [meta.org_id,meta.order_id],
+  )).rows.filter(r=>r.available_cents>0) : [];
   const lifecycleHistory = (
     await db.query(
       `SELECT h.*, u.display_name AS actor_name
@@ -906,9 +967,15 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
   const categories = (
     await db.query(`SELECT * FROM support_categories WHERE enabled = true ORDER BY sort_order ASC`)
   ).rows;
-  const quickReplies = (
-    await db.query(`SELECT * FROM support_quick_replies WHERE enabled = true ORDER BY code ASC, version DESC`)
-  ).rows;
+  const quickReplies = (await db.query(
+    `SELECT * FROM (SELECT DISTINCT ON (code) * FROM support_quick_replies
+      ORDER BY code, version DESC) newest WHERE enabled ORDER BY code`,
+  )).rows;
+  const duplicateCandidates = meta.org_id ? (await db.query(
+    `SELECT id,public_no,subject FROM tickets WHERE org_id=$1 AND id<>$2 AND merged_into_ticket_id IS NULL
+       AND state NOT IN ('closed','resolved') ORDER BY created_at DESC LIMIT 100`,
+    [meta.org_id,ticketId],
+  )).rows : [];
 
   return {
     ...base,
@@ -916,6 +983,9 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
     events: enrichedEvents,
     draft,
     customer_360: customer360,
+    duplicate_candidates: duplicateCandidates,
+    eligible_reports: eligibleReports,
+    eligible_refunds: eligibleRefunds,
     collaborations,
     lifecycle_history: lifecycleHistory,
     merged_children: mergedChildren,
@@ -939,6 +1009,7 @@ export const proactiveCreateStaffTicketSchema = z.object({
   subject: z.string().trim().min(2).max(150),
   body: z.string().trim().min(2).max(2000),
   send_initial_public_reply: z.boolean().default(false),
+  confirm_high_risk: z.boolean().default(false),
   external_reference: z.string().trim().max(160).optional(),
   actual_communicated_at: z.string().datetime().optional(),
   actual_communicated_at_unknown: z.boolean().default(false),
@@ -975,6 +1046,12 @@ export async function proactiveCreateStaffTicket(db: DB, actor: Actor, rawInput:
     guard(prof, "NOT_FOUND", "Organization customer profile not found.", 404);
     customerUserId = prof.user_id;
   }
+
+  if (orgId && customerUserId) {
+    const match=await db.query("SELECT 1 FROM customer_receiving_profiles WHERE user_id=$1 AND org_id=$2",[customerUserId,orgId]);
+    guard(match.rowCount,"CROSS_TENANT_FORBIDDEN","Customer and organization do not match.",403);
+  }
+  if (input.order_id) guard(orgId,"CASE_CONTACT_REQUIRED","Choose a verified account before linking its order.",409);
 
   // Must explicitly target either an identified customer/org OR a verified visitor email (never guess owner from unverified external number).
   guard(
@@ -1037,6 +1114,9 @@ export async function proactiveCreateStaffTicket(db: DB, actor: Actor, rawInput:
   const catMeta = await resolveSupportCategoryMeta(db, input.taxonomy_code, input.category ?? "non_standard_quote");
   const priority = input.priority ?? catMeta.default_priority;
   const origLocale = inferSupportLocale(input.body);
+  const risk = input.send_initial_public_reply ? detectSupportHighRiskFlags(input.body,catMeta.legacy_category) : [];
+  guard(!risk.length || input.confirm_high_risk,"HIGH_RISK_REPLY_CONFIRMATION_REQUIRED",
+    "Review and explicitly confirm the initial public reply.",409);
   const ticketId = uuid();
   const publicNo = code("C-");
   const isManualExternal = input.source_channel === "email_manual" || input.source_channel === "whatsapp_manual";
@@ -1091,8 +1171,8 @@ export async function proactiveCreateStaffTicket(db: DB, actor: Actor, rawInput:
     `INSERT INTO ticket_events (
        id, ticket_id, actor_type, actor_id, kind, visibility, source_channel,
        actual_communicated_at, actual_communicated_at_unknown, external_reference,
-       body, original_locale, delivered_locale, delivered_body_snapshot
-     ) VALUES ($1, $2, 'staff', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+       body, original_locale, delivered_locale, delivered_body_snapshot, high_risk_flags, translation_confirmed_by, translation_confirmed_at
+     ) VALUES ($1, $2, 'staff', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::text[], $15, CASE WHEN $15::uuid IS NULL THEN NULL ELSE now() END)`,
     [
       evId,
       ticketId,
@@ -1107,6 +1187,7 @@ export async function proactiveCreateStaffTicket(db: DB, actor: Actor, rawInput:
       origLocale,
       input.send_initial_public_reply ? origLocale : null,
       input.send_initial_public_reply ? input.body : null,
+      risk, input.send_initial_public_reply && input.confirm_high_risk ? actor.id : null,
     ],
   );
 
@@ -1155,8 +1236,12 @@ export const saveDraftSchema = z.object({
 export async function saveStaffTicketDraft(db: DB, actor: Actor, ticketId: string, rawInput: unknown) {
   role(actor, ...staffAccess.orders);
   const input = saveDraftSchema.parse(rawInput ?? {});
-  const t = (await db.query(`SELECT id FROM tickets WHERE id = $1`, [ticketId])).rows[0];
+  const t = (await db.query(`SELECT id,state,assignee_id FROM tickets WHERE id = $1 FOR UPDATE`, [ticketId])).rows[0];
   guard(t, "NOT_FOUND", "Ticket not found.", 404);
+  guard(!["resolved","closed"].includes(t.state), "CASE_CLOSED", "This case is closed.",409);
+  guard(t.assignee_id===actor.id || actor.roles.includes("super_admin"), "CASE_ASSIGNED", "Claim this case before saving.",409);
+  guard(input.mode!=="internal_note" || (!input.translated_preview && !input.target_locale),
+    "INTERNAL_NOTE_TRANSLATION_FORBIDDEN","Internal notes cannot have a translation or target language.",409);
   const row = await one(
     db,
     `INSERT INTO ticket_drafts (ticket_id, staff_user_id, mode, body, target_locale, translated_preview, updated_at)
@@ -1710,6 +1795,7 @@ export const translatedStaffReplySchema = z.object({
   confirm_high_risk: z.boolean().default(false),
   reply_by: z.iso.datetime().optional(),
   quick_reply_code: z.string().trim().max(48).optional(),
+  quick_reply_version: z.number().int().positive().optional(),
 });
 
 export async function sendTranslatedStaffPublicReply(
@@ -1717,6 +1803,7 @@ export async function sendTranslatedStaffPublicReply(
   actor: Actor,
   ticketId: string,
   rawInput: unknown,
+  photos: Buffer[] = [],
 ) {
   role(actor, ...staffAccess.orders);
   const input = translatedStaffReplySchema.parse(rawInput ?? {});
@@ -1761,6 +1848,14 @@ export async function sendTranslatedStaffPublicReply(
     k.category,
   );
 
+  if(input.quick_reply_code) {
+    const {rows:[template]}=await db.query(
+      "SELECT version,enabled,high_risk FROM support_quick_replies WHERE code=$1 ORDER BY version DESC LIMIT 1",
+      [input.quick_reply_code]);
+    guard(template?.enabled && (!input.quick_reply_version || input.quick_reply_version===template.version),
+      "VERSION_CONFLICT","The selected reply template changed. Review the latest version.",409);
+    if(template.high_risk) riskFlags.push("high_risk_template");
+  }
   if (riskFlags.length > 0) {
     guard(
       input.confirm_high_risk && (srcLocale === tgtLocale || Boolean(input.translated_body?.trim())),
@@ -1778,13 +1873,15 @@ export async function sendTranslatedStaffPublicReply(
   }
 
   const deliveredText = srcLocale === tgtLocale ? input.source_body : input.translated_body!.trim();
+  const mediaIds:string[] = [];
+  for (const bytes of photos) mediaIds.push((await savePhoto(db,actor,bytes,"attachment")).id);
   const evId = uuid();
   await db.query(
     `INSERT INTO ticket_events (
        id, ticket_id, actor_type, actor_id, kind, visibility, source_channel, body,
        original_locale, delivered_locale, delivered_body_snapshot, high_risk_flags,
-       translation_confirmed_by, translation_confirmed_at
-     ) VALUES ($1, $2, 'staff', $3, 'message', 'public', 'staff_portal', $4, $5, $6, $7, $8::text[], $9, now())`,
+       translation_confirmed_by, translation_confirmed_at, media_ids
+     ) VALUES ($1, $2, 'staff', $3, 'message', 'public', 'staff_portal', $4, $5, $6, $7, $8::text[], $9, now(), $10::uuid[])`,
     [
       evId,
       k.id,
@@ -1795,6 +1892,7 @@ export async function sendTranslatedStaffPublicReply(
       deliveredText,
       riskFlags,
       actor.id,
+      mediaIds,
     ],
   );
 
@@ -1832,7 +1930,7 @@ export async function sendTranslatedStaffPublicReply(
      WHERE id = $1`,
     [k.id, nextState, nextDue],
   );
-  await db.query(`DELETE FROM ticket_drafts WHERE ticket_id = $1 AND staff_user_id = $2`, [k.id, actor.id]);
+  await db.query(`DELETE FROM ticket_drafts WHERE ticket_id = $1 AND staff_user_id = $2 AND mode='public_reply'`, [k.id, actor.id]);
 
   await recordLifecycleHistory(db, {
     ticketId: k.id,
@@ -1962,7 +2060,8 @@ export async function createTicketCollaborationAction(
       )
     ).rows[0];
     guard(rptRow, "NOT_FOUND", "Business report not found.", 404);
-    guard(!t.org_id || rptRow.org_id === t.org_id, "CROSS_TENANT_FORBIDDEN", "Report belongs to another customer.", 403);
+    guard(t.org_id && rptRow.org_id === t.org_id && (!t.order_id || rptRow.order_id === t.order_id),
+      "CROSS_TENANT_FORBIDDEN", "Report does not belong to this customer and order.", 403);
 
     const caseCreated = await openReportCorrectionCase(db, actor, {
       business_report_id: rptRow.id,
@@ -2026,6 +2125,12 @@ export async function createTicketCollaborationAction(
     ).rows[0];
     guard(piRow, "NOT_FOUND", "Payment intent not found.", 404);
     guard(piRow.org_id === t.org_id, "CROSS_TENANT_FORBIDDEN", "Payment intent belongs to another customer.", 403);
+    if(t.order_id) {
+      const linked = await db.query(
+        `SELECT 1 FROM billing_payment_allocations a JOIN receivable_obligations o ON o.id=a.obligation_id
+         WHERE a.payment_intent_id=$1 AND o.org_id=$2 AND o.order_id=$3 LIMIT 1`,[piRow.id,t.org_id,t.order_id]);
+      guard(linked.rowCount,"CROSS_TENANT_FORBIDDEN","Payment does not belong to this order.",403);
+    }
     const refund = await requestSecondaryBillingRefund(db, actor, piRow.id, {
       amount_cents: input.refund_amount_cents,
       reason: `[${t.public_no}] ${input.instructions}`,
@@ -2117,14 +2222,14 @@ export async function completeTicketCollaboration(
     [collabId, ticketId],
   );
   guard(
-    !cur.assigned_user_id ||
-      cur.assigned_user_id === actor.id ||
-      actor.roles.includes("super_admin") ||
-      actor.roles.includes("support"),
+    actor.roles.includes("super_admin") || (cur.assigned_user_id
+      ? cur.assigned_user_id === actor.id
+      : cur.assigned_role ? actor.roles.some(r=>r===cur.assigned_role) : actor.roles.includes("support")),
     "FORBIDDEN",
     "Collaboration task is assigned to another staff member.",
     403,
   );
+  guard(!["completed","cancelled"].includes(cur.status),"INVALID_STATE","This collaboration has already ended.",409);
   const tRow = await one<{ warehouse_id: string | null }>(db, `SELECT warehouse_id FROM tickets WHERE id = $1`, [ticketId]);
   if (tRow.warehouse_id && !actor.roles.includes("super_admin") && !actor.roles.includes("support")) {
     await assertWarehouseAccess(db, actor, tRow.warehouse_id);
@@ -2162,7 +2267,14 @@ export async function listSupportCategoriesAndTemplates(db: Pick<DB, "query">, a
   const quickReplies = (
     await db.query(`SELECT * FROM support_quick_replies ORDER BY code ASC, version DESC`)
   ).rows;
-  return { categories, quick_replies: quickReplies };
+  const assignees=(await db.query(
+    `SELECT DISTINCT u.id, u.display_name FROM users u JOIN staff_roles r ON r.user_id=u.id
+     LEFT JOIN staff_profiles p ON p.user_id=u.id
+     WHERE r.role IN ('support','super_admin') AND u.status='active'
+       AND (p.user_id IS NULL OR (p.employment_status='active' AND p.account_security_status='active'))
+     ORDER BY u.display_name,u.id`,
+  )).rows;
+  return { categories, quick_replies: quickReplies, assignees };
 }
 
 export const upsertSupportCategorySchema = z.object({
@@ -2233,6 +2345,7 @@ export const upsertQuickReplySchema = z.object({
 export async function upsertSupportQuickReply(db: DB, actor: Actor, rawInput: unknown) {
   role(actor, "super_admin", "support");
   const parsed = upsertQuickReplySchema.parse(rawInput ?? {});
+  await lock(db, "support-reply-template:"+parsed.code);
   const nextVer =
     (
       await one<{ v: number }>(

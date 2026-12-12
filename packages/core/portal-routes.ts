@@ -114,7 +114,7 @@ export function canOpenStaffPage(path:string,route:PortalRoute,roles:readonly st
   if(route.view==="admin-tracking-detail") return hasStaffAccess(roles,staffAccess.tracking);
   if(route.view==="dispatch-batch") return hasStaffAccess(roles,staffAccess.dispatch);
   if(route.view==="staff-report") return hasStaffAccess(roles,[...staffAccess.reportEditing,"support","inspector"]);
-  if(route.view==="staff-ticket"||route.view==="staff-order") return hasStaffAccess(roles,staffAccess.orders);
+  if(route.view==="staff-tickets"||route.view==="staff-ticket"||route.view==="staff-order") return hasStaffAccess(roles,staffAccess.orders);
   if(route.view==="admin-payment"||route.view==="admin-refund") return hasStaffAccess(roles,staffAccess.finance);
   if(route.view==="admin-customer"||route.view==="admin-customers") return hasStaffAccess(roles,["super_admin","support","finance"]);
   if(route.view==="admin-inspections"||route.view==="admin-inspection-task") return hasStaffAccess(roles,["super_admin","support","inspector","reviewer","warehouse_admin"]);
@@ -185,7 +185,7 @@ for(const [paths,route] of [
   [["/admin/customers"],{area:"admin",view:"admin-customers"}],
   [["/admin/inspections"],{area:"admin",view:"admin-inspections"}],
   [["/admin/media"],{area:"admin",view:"admin-media"}],
-  [["/admin/tickets"],{area:"admin",view:"staff-tickets"}],
+  [["/admin/tickets","/admin/support"],{area:"admin",view:"staff-tickets"}],
   [["/admin/operations"],{area:"admin",view:"operations"}],
   [["/admin/setup","/admin/catalog","/admin/categories","/admin/templates","/admin/dispositions","/admin/refunds","/admin/payments","/admin/incidents","/admin/config","/admin/legal","/admin/users","/admin/invitations","/admin/roles","/admin/settings/regions","/admin/warehouses","/admin/workstations","/admin/devices"],{area:"admin",view:"admin"}],
   [["/admin/golden-samples"],{area:"admin",view:"admin"}],
@@ -241,7 +241,7 @@ const details:{pattern:RegExp;area:Area;view:DetailView}[]=[
   {pattern:new RegExp("^/orders/"+publicNo+"/quotes/"+uuid+"$"),area:"customer",view:"order-quote"},
   {pattern:new RegExp("^/orders/"+publicNo+"/shipments/"+uuid+"$"),area:"customer",view:"order-shipment"},
   {pattern:new RegExp("^/support/cases/"+uuid+"$"),area:"customer",view:"customer-case"},
-  {pattern:new RegExp("^/admin/tickets/"+uuid+"$"),area:"admin",view:"staff-ticket"},
+  {pattern:new RegExp("^/admin/(?:tickets|support)/"+uuid+"$"),area:"admin",view:"staff-ticket"},
   {pattern:new RegExp("^/admin/templates/"+uuid+"$"),area:"admin",view:"admin-inspection-template"},
   {pattern:new RegExp("^/admin/logistics/"+uuid+"$"),area:"admin",view:"admin-tracking-detail"},
   {pattern:new RegExp("^/admin/orders/"+publicNo+"$"),area:"admin",view:"staff-order"},

@@ -710,7 +710,12 @@ export async function reportIssue(
   const org=organization(actor);
   guard(!category||orderId,"ORDER_REQUIRED","Select an order for this type of support case.",422);
   if(orderId) await one(db,"select id from orders where id=$1 and org_id=$2",[orderId,org]);
-  if(parcelId) await one(db,"select id from package_advices where id=$1 and org_id=$2",[parcelId,org]);
+  if(parcelId) {
+    const parcel=await one<{matches_order:boolean}>(db,`select exists(
+      select 1 from advice_orders ao where ao.advice_id=a.id and ao.org_id=a.org_id and ao.order_id=$3
+    ) matches_order from package_advices a where a.id=$1 and a.org_id=$2`,[parcelId,org,orderId??null]);
+    guard(!orderId||parcel.matches_order,"SUPPORT_CONTEXT_MISMATCH","Choose a parcel linked to this order.",409);
+  }
   const id=uuid();
   const details:Record<string,unknown>={
     ...(parcelId?{parcel_advice_id:parcelId}:{}),

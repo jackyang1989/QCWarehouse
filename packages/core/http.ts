@@ -1332,6 +1332,42 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="PUT"&&supportTicketDraft) {
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>saveStaffTicketDraft(db,a,idSchema.parse(supportTicketDraft[1]),b));
   }
+  const supportFiles=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})\/(reply-translated|internal-note)$/i);
+  if(method==="POST"&&supportFiles&&req.headers.get("content-type")?.startsWith("multipart/form-data")) {
+    csrf(req);
+    const staff=actorRequired(actor);
+    role(staff,...staffAccess.orders);
+    const id=idSchema.parse(supportFiles[1]),key=idSchema.parse(req.headers.get("idempotency-key"));
+    const internal=supportFiles[2]==="internal-note";
+    const max=25_000_000;
+    guard(req.body && Number(req.headers.get("content-length") || 0)<=max,"BODY_TOO_LARGE","Attachments exceed 25 MB.",413);
+    const reader=req.body.getReader();
+    const chunks:Buffer[]=[];
+    let size=0;
+    try {
+      for (;;) {
+        const {done,value}=await reader.read();
+        if(done) break;
+        size+=value.byteLength;
+        if(size>max) {
+          await reader.cancel();
+          throw new Problem("BODY_TOO_LARGE","Attachments exceed 25 MB.",413);
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } finally {reader.releaseLock();}
+    const bounded=new Request(req.url,{method:"POST",headers:{"content-type":req.headers.get("content-type")!},body:Buffer.concat(chunks)});
+    const {form,photos}=await supportPhotosForm(bounded);
+    const payload=internal ? {kind:"internal_note",revision:Number(form.get("revision")),body:form.get("body")} : {
+      revision:Number(form.get("revision")),source_body:form.get("source_body"),target_locale:form.get("target_locale"),
+      translated_body:form.get("translated_body")||undefined,confirm_high_risk:form.get("confirm_high_risk")==="true",
+      reply_by:form.get("reply_by")||undefined,quick_reply_code:form.get("quick_reply_code")||undefined,
+      quick_reply_version:form.get("quick_reply_version") ? Number(form.get("quick_reply_version")) : undefined,
+    };
+    return json(await transaction(db=>idempotent(db,staff.id+":"+path,key,{payload,photos:photos.map(bytes=>hash(bytes))},
+      async()=>internal ? writeStaffTicket(db,staff,id,staffTicketEvent.parse(payload),photos)
+        : sendTranslatedStaffPublicReply(db,staff,id,payload,photos))),internal ? 200 : 201);
+  }
   const supportTicketReply=path.match(/^\/staff\/support\/tickets\/([a-f0-9-]{36})\/reply-translated$/i);
   if(method==="POST"&&supportTicketReply) {
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>sendTranslatedStaffPublicReply(db,a,idSchema.parse(supportTicketReply[1]),b),201);

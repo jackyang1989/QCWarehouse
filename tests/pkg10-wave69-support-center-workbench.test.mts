@@ -722,6 +722,91 @@ test("T69-4 (COM20 / F01): Real retest collaboration, outbound limitation honest
   await workOnce();
 });
 
+test("QC-AUD-030.12: operator desk, verified parties, private drafts, versioned replies and staff photo boundaries", async () => {
+  const {resolvePortalRoute,canOpenStaffPage}=await import("../packages/core/portal-routes");
+  const origin=await seedOrderWithReport(custA.orgId,custA.userId,"stored");
+  const other=await seedOrderWithReport(custA.orgId,custA.userId,"stored");
+  const staff=support1.client;
+  const entry="/staff/support/tickets";
+  const initial={source_channel:"email_manual",subject:"Synthetic operator case",body:"Private email intake",order_id:origin.orderId};
+  await staff.fetch(entry,{...initial,contact_email:"visitor@example.invalid"},"POST",409);
+  await staff.fetch(entry,{...initial,org_id:custA.orgId,customer_user_id:custB.userId},"POST",403);
+  await staff.fetch(entry,{...initial,org_id:custA.orgId,source_channel:"staff_proactive",body:"We will refund USD 110.00.",send_initial_public_reply:true},"POST",409);
+  const created=(await staff.fetch(entry,{...initial,org_id:custA.orgId},"POST",201)).body;
+  for(const suffix of ["","/"+created.id]){
+    const path="/admin/support"+suffix;
+    const page=resolvePortalRoute(path)!;
+    assert.deepEqual(page,resolvePortalRoute("/admin/tickets"+suffix));
+    assert.equal(canOpenStaffPage(path,page,["support"]),true);
+    assert.equal(canOpenStaffPage(path,page,["receiver"]),false);
+  }
+  const path=entry+"/"+created.id;
+  const record=async()=> (await staff.fetch(path)).body;
+  const detail=await record();
+  assert.deepEqual(detail.eligible_reports.map((r:{id:string})=>r.id),[origin.reportId]);
+  await staff.fetch(path+"/collaborations",{collab_type:"report_correction",title:"Check evidence",instructions:"Check report association",
+    business_report_id:other.reportId},"POST",403);
+  const note={mode:"internal_note",body:"Never publish this note"};
+  await support2.client.fetch(path+"/draft",note,"PUT",409);
+  await staff.fetch(path+"/draft",{...note,translated_preview:"Wrong channel"},"PUT",409);
+  await staff.fetch(path+"/draft",note,"PUT");
+  assert.equal((await record()).draft.body,note.body);
+  assert.equal((await support2.client.fetch(path)).body.draft,null);
+  const {default:sharp}=await import("sharp");
+  const image=async(background:string)=>sharp({create:{height:33,width:47,channels:3,background}}).png().toBuffer();
+  async function send(route:string,payload:Record<string,unknown>,expectStatus:number,key=randomUUID(),client=staff){
+    const form=new FormData();
+    for(const [name,value] of Object.entries(payload))form.set(name,String(value));
+    form.set("photo",new Blob([new Uint8Array(await image(route==="/internal-note"?"#335577":"#115500"))],{type:"image/png"}),"photo.png");
+    const result=await handle(new Request(appOrigin+"/api/v1"+path+route,{method:"POST",body:form,
+      headers:{origin:appOrigin,cookie:[...client.jar].map(([k,v])=>k+"="+v).join("; "),
+        "x-csrf-token":client.jar.get("qcw_csrf")!,"idempotency-key":key}}),path+route);
+    const ret=await result.json();
+    assert.equal(result.status,expectStatus,JSON.stringify(ret));
+    return ret;
+  }
+  const key=randomUUID(), memo={revision:detail.revision,body:note.body};
+  await send("/internal-note",memo,403,randomUUID(),receiverStaff.client);
+  const first=await send("/internal-note",memo,200,key);
+  assert.deepEqual(await send("/internal-note",memo,200,key),first);
+  const edited=await record();
+  assert.equal(edited.draft,null);
+  const onlyStaff=edited.events.at(-1);
+  assert.equal(onlyStaff.body,note.body);
+  assert.equal(onlyStaff.media_ids.length,1);
+  const privateURL="/media/"+onlyStaff.media_ids[0];
+  await staff.fetchRaw(privateURL);
+  await custA.client.fetchRaw(privateURL,undefined,"GET",404);
+  const draft={mode:"public_reply",body:"人工核实退款金额 USD 110",translated_preview:"Verified refund amount: USD 110",target_locale:"en-US"};
+  await staff.fetch(path+"/draft",draft,"PUT");
+  const reply={revision:edited.revision,source_body:draft.body,translated_body:draft.translated_preview,target_locale:draft.target_locale};
+  await send("/reply-translated",reply,409);
+  assert.equal((await record()).draft.body,draft.body);
+  const quick={code:"QR.OPERATIONS.REVIEW",body_en:"We are checking this.",body_zh:"我们正在核对。",title_en:"Review",title_zh:"核对中",high_risk:true};
+  await staff.fetch("/staff/support/quick-replies",quick,"POST",201);
+  const versioned={revision:edited.revision,source_body:quick.body_en,target_locale:"en-US",quick_reply_code:quick.code,quick_reply_version:1};
+  await staff.fetch(path+"/reply-translated",versioned,"POST",409);
+  await staff.fetch("/staff/support/quick-replies",{...quick,enabled:false},"POST",201);
+  await staff.fetch(path+"/reply-translated",{...versioned,confirm_high_risk:true},"POST",409);
+  assert.equal((await record()).quick_replies.some((q:{code:string})=>q.code===quick.code),false);
+  const confirmed={...reply,confirm_high_risk:true};
+  const publicKey=randomUUID();
+  const sent=await send("/reply-translated",confirmed,201,publicKey);
+  assert.deepEqual(await send("/reply-translated",confirmed,201,publicKey),sent);
+  const final=await record();
+  assert.equal(final.draft,null);
+  assert.equal(final.events.at(-1).translations[0].source_text_snapshot,draft.body);
+  assert.equal(final.events.at(-1).translations[0].frozen_sent_snapshot,draft.translated_preview);
+  const visible=(await custA.client.fetch("/cases/"+created.id)).body;
+  assert.equal(visible.events.length,1);
+  assert.equal(visible.events[0].body,draft.translated_preview);
+  assert(!JSON.stringify(visible).includes(note.body));
+  assert(!JSON.stringify(visible).includes(draft.body));
+  const customerURL="/media/"+visible.events[0].media_ids[0];
+  assert.equal((await sharp((await custA.client.fetchRaw(customerURL)).buffer).metadata()).width,47);
+  await custB.client.fetchRaw(customerURL,undefined,"GET",404);
+});
+
 test("T69-5 (COM21): Same-org merge, cross-org merge block, controlled reopen, config governance, 55000 triggers & i18n keys", async () => {
   const a1 = await custA.client.fetch("/me/support/cases", { subject: "Primary Case", message: "Main ticket body" }, "POST", 201);
   const a2 = await custA.client.fetch("/me/support/cases", { subject: "Duplicate Case", message: "Duplicate ticket body" }, "POST", 201);
@@ -802,4 +887,89 @@ test("T69-5 (COM21): Same-org merge, cross-org merge block, controlled reopen, c
     assert(zh && zh !== errCode && zh !== localizeErrorCode("SERVER_ERROR", "zh-CN"), `Missing zh-CN for ${errCode}`);
     assert.notEqual(en, zh, `en-US and zh-CN must differ for ${errCode}`);
   }
+});
+
+test("QC-AUD-030.05: verified context, real evidence, delivered text, customer confirmation and linked follow-up", async () => {
+  const own = await seedOrderWithReport(custA.orgId, custA.userId, "stored");
+  const unrelated = await seedOrderWithReport(custA.orgId, custA.userId, "stored");
+  const other = await seedOrderWithReport(custB.orgId, custB.userId, "stored");
+  const c = custA.client, staff = support1.client;
+  const content = { subject:"Workspace report question", message:"请确认这份报告所附照片。", taxonomy_code:"report_revision" };
+  const entry = "/me/support/cases";
+  const choices = (await c.fetch("/me/support/overview?include_sources=1")).body.sources;
+  const ownReport = choices.reports.find((r:{id:string})=>r.id===own.reportId);
+  assert.equal(ownReport.order_no, own.publicNo);
+  assert(!choices.reports.some((r:{id:string})=>r.id===other.reportId));
+  await c.fetch(entry,{...content,report_id:other.reportId},"POST",404);
+  await c.fetch(entry,{...content,order_id:unrelated.orderId,report_id:own.reportId},"POST",409);
+  await c.fetch(entry,{...content,order_id:own.orderId,category:"receipt_mismatch"},"POST",409);
+
+  const {default:sharp} = await import("sharp");
+  const png = await sharp({create:{height:37,width:43,channels:3,background:"#215696"}}).png().toBuffer();
+  const key = randomUUID();
+  async function submitPhoto() {
+    const form = new FormData();
+    for(const [k,v] of Object.entries({...content,report_id:own.reportId}))form.set(k,v);
+    form.set("photo",new Blob([new Uint8Array(png)],{type:"image/png"}),"inspection.png");
+    const res=await handle(new Request(appOrigin+"/api/v1"+entry,{
+      method:"POST",body:form,
+      headers:{origin:appOrigin,cookie:[...c.jar].map(([k,v])=>k+"="+v).join("; "),
+        "x-csrf-token":c.jar.get("qcw_csrf")!,"idempotency-key":key},
+    }),entry);
+    assert.equal(res.status,201);
+    return res.json();
+  }
+  const created=await submitPhoto();
+  assert.deepEqual(await submitPhoto(),created);
+  const api="/cases/"+created.id;
+  const events="/staff/tickets/"+created.id+"/events";
+  const detail=(await c.fetch(api+"?order="+own.publicNo)).body;
+  assert.equal(detail.order_number,own.publicNo);
+  assert.equal(detail.source.report_code,ownReport.report_code);
+  assert.equal(detail.events.length,1);
+  assert.equal(detail.events[0].original_locale,"zh-CN");
+  assert.equal(detail.events[0].body,content.message);
+  const photo="/media/"+detail.events[0].media_ids[0];
+  const proof=await c.fetchRaw(photo);
+  assert.equal((await sharp(proof.buffer).metadata()).width,43);
+  await custB.client.fetchRaw(photo,undefined,"GET",404);
+  await custB.client.fetch(api,undefined,"GET",404);
+  await c.fetch(api+"?order="+unrelated.publicNo,undefined,"GET",404);
+  const claimed=(await staff.fetch(events,{kind:"claim",revision:detail.revision})).body;
+  const note=(await staff.fetch(events,{kind:"internal_note",revision:claimed.revision,body:"Staff-only fixture note."})).body;
+  const delivered="请回复确认相关照片编号。";
+  await staff.fetch("/staff/support/tickets/"+created.id+"/reply-translated",{
+    revision:note.revision,source_body:"Private English rendering source only.",source_locale:"en-US",
+    translated_body:delivered,target_locale:"zh-CN",confirm_high_risk:true,
+  },"POST",201);
+  const incoming=(await c.fetch(api)).body;
+  assert.equal(incoming.state,"waiting_customer");
+  assert.equal(incoming.events.at(-1).body,delivered);
+  assert.equal(incoming.events.at(-1).delivered_locale,"zh-CN");
+  const list=(await c.fetch("/me/support/overview?state=waiting_customer&q="+created.public_no)).body;
+  assert.equal(list.rows[0].latest_message,delivered);
+  assert.doesNotMatch(JSON.stringify([list,incoming]),/Staff-only fixture|Private English rendering|source_text_snapshot|translation_confirmed_by/);
+  const replied=(await c.fetch(api+"/messages",{revision:incoming.revision,body:"Photo A, please."})).body;
+  assert.equal(replied.state,"waiting_internal");
+  const resolved=(await staff.fetch(events,{kind:"resolve",revision:replied.revision,body:"Internal case conclusion."})).body;
+  const confirm=api+"/confirm-or-reopen";
+  await custB.client.fetch(confirm,{action:"reopen",revision:resolved.revision,reason:"Wrong organization"},"POST",404);
+  const reopened=(await c.fetch(confirm,{action:"reopen",revision:resolved.revision,reason:"请再看一下第一张照片。"})).body;
+  assert.equal(reopened.id,created.id);
+  assert.equal(reopened.state,"waiting_internal");
+  await c.fetch(confirm,{action:"confirm_resolved",revision:resolved.revision},"POST",409);
+  const reviewed=(await staff.fetch(events,{kind:"resolve",revision:reopened.revision,body:"Private second review."})).body;
+  const closed=(await c.fetch(confirm,{action:"confirm_resolved",revision:reviewed.revision})).body;
+  const again={action:"reopen",revision:closed.revision,reason:"New question about a second photograph."};
+  const followKey=randomUUID();
+  const next=(await c.fetch(confirm,again,"POST",200,followKey)).body;
+  assert.deepEqual((await c.fetch(confirm,again,"POST",200,followKey)).body,next);
+  assert.notEqual(next.id,created.id);
+  const parent=(await c.fetch(api)).body,child=(await c.fetch("/cases/"+next.id)).body;
+  assert.equal(parent.state,"closed");
+  assert.equal(parent.related_cases.filter((row:{id:string})=>row.id===next.id).length,1);
+  assert.equal(child.related_cases[0].id,created.id);
+  assert.equal(child.source.report_code,ownReport.report_code);
+  assert.equal(child.events[0].body,again.reason);
+  await custB.client.fetch("/cases/"+next.id,undefined,"GET",404);
 });

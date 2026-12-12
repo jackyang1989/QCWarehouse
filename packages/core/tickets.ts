@@ -122,6 +122,17 @@ export async function caseDetail(db:DB,actor:Actor,id:string,orderNumber:string|
   const parcel=k.details.parcel_advice_id?(await db.query(`select a.id,t.tracking_norm from package_advices a
     left join tracking_records t on t.advice_id=a.id and t.closed_at is null
     where a.id::text=$1 and a.org_id=$2`,[k.details.parcel_advice_id,k.org_id])).rows[0]??null:null;
+  const related=actor.kind==="customer"?(await db.query(`select id,public_no,state,
+    case when id::text=$3 then 'parent' when id::text=$4 then 'primary' else 'follow_up' end relation
+    from tickets where org_id=$1 and id<>$2::uuid and (
+      id::text=$3 or id::text=$4 or details->>'follow_up_of_ticket_id'=$2::uuid::text
+    ) order by created_at desc,id desc limit 50`,
+    [k.org_id,k.id,k.details.follow_up_of_ticket_id??null,k.merged_into_ticket_id??null])).rows:undefined;
+  const source=actor.kind==="customer"&&(k.details.business_report_id||k.details.statement_id)?(await db.query(`select
+    (select r.report_code from report_business_reports r where r.id::text=$2 and r.org_id=$1 and r.order_id=$4
+      and exists(select 1 from report_publish_releases p where p.business_report_id=r.id and p.org_id=r.org_id and p.order_id=r.order_id)) report_code,
+    (select b.statement_no from billing_statements b where b.id::text=$3 and b.org_id=$1) statement_no`,
+    [k.org_id,k.details.business_report_id??null,k.details.statement_id??null,k.order_id])).rows[0]:undefined;
   const ownershipReview=k.category==="identity_unclear"&&k.details.proof_id?{
     tracking_no:k.details.tracking_no,
     decision:k.details.decision??null,
@@ -129,7 +140,7 @@ export async function caseDetail(db:DB,actor:Actor,id:string,orderNumber:string|
     advice_id:k.details.decision==="approve"?(await one(db,`select ${approvedIntakeAdviceSql} advice_id from tickets k where id=$1`,[id])).advice_id:null,
   }:null;
   const {rows:events}=await db.query(`select e.id,e.actor_type,e.kind,coalesce(case when $2::boolean then e.body else coalesce(e.delivered_body_snapshot,e.body) end,e.body) as body,
-    e.original_locale,e.media_ids,e.created_at,
+    e.original_locale,e.delivered_locale,e.media_ids,e.created_at,
     case when $2::boolean then u.display_name else null end actor_name
     from ticket_events e left join users u on u.id=e.actor_id
     where e.ticket_id=$1 and ($2::boolean or (e.kind='message' and e.visibility='public')) order by e.created_at,e.id`,[id,actor.kind==="staff"]);
@@ -187,6 +198,7 @@ export async function caseDetail(db:DB,actor:Actor,id:string,orderNumber:string|
     ...(linkedInstruction?{linked_instruction:linkedInstruction}:{}),
     discrepancy_resolution:typeof k.details?.discrepancy_resolution==="string"?k.details.discrepancy_resolution:null,
     ...(actor.kind==="staff"?{order_state:k.order_state,customer,linked_payment_id:linkedPaymentId,linked_charge_item_id:linkedChargeItemId}:{}),
+    ...(related?.length?{related_cases:related}:{}),...(source?{source}:{}),
     incident,...(parcel?{parcel}:{}),
     ...(ownershipReview?{ownership_review:ownershipReview}:{}),
     ...(actor.kind==="staff"?{assignee_id:k.assignee_id,assignee:k.assignee,account_recovery:recovery,staff_candidates:staffCandidates,
@@ -289,7 +301,7 @@ export async function replyToCase(db:DB,actor:Actor,id:string,input:z.infer<type
   }
   return {id,state:"waiting_internal",revision:k.revision+1};
 }
-export async function writeStaffTicket(db:DB,actor:Actor,id:string,input:z.infer<typeof staffTicketEvent>) {
+export async function writeStaffTicket(db:DB,actor:Actor,id:string,input:z.infer<typeof staffTicketEvent>, photos:Buffer[]=[]) {
   role(actor,...staffAccess.orders);
   if(input.kind==="decide_order_instruction") {
     const pre=(await db.query<{org_id:string|null;instr_id:string|null}>(
@@ -405,7 +417,10 @@ export async function writeStaffTicket(db:DB,actor:Actor,id:string,input:z.infer
       state="resolved";due=null;
       await append(db,actor,id,"internal_note",input.body);
     } else if(input.kind==="internal_note") {
-      await append(db,actor,id,"internal_note",input.body);
+      const ids:string[]=[];
+      for(const bytes of photos) ids.push((await savePhoto(db,actor,bytes,"attachment")).id);
+      await append(db,actor,id,"internal_note",input.body,ids);
+      await db.query("delete from ticket_drafts where ticket_id=$1 and staff_user_id=$2 and mode='internal_note'",[id,actor.id]);
     } else {
       guard(!k.details.public_inquiry||k.org_id,"CASE_CONTACT_REQUIRED","Contact the guest using the inquiry email and record the follow-up internally.");
       guard(!input.reply_by||new Date(input.reply_by)>new Date(),"INVALID_DEADLINE","Choose a future reply deadline.",422);

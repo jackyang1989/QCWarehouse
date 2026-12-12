@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { CustomerSupport } from "./customer-support";
 import { ScopeReview } from "./scope-review";
 import { ReportShares } from "./report-sharing";
 import { RecentUpdates } from "./notifications";
@@ -649,7 +650,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
           )}
           {paymentState==="reconciliation"&&!checkoutNotice?.expired&&<p>{copy("报价已过期。获取新报价前，请先核对上一笔付款。", "The quote has expired. Check the previous checkout before requesting a new quote.")}</p>}
           {paymentState==="processing"&&<p role="status">{payment.data.reconciliation_required?
-            <>{copy("已收到付款记录，核验通过后安排质检。","Payment was received and needs review before inspection can start.")} <Link href="/support">{copy("查看客服工单", "View support cases")}</Link>.</>:
+            <>{copy("已收到付款记录，核验通过后安排质检。","Payment was received and needs review before inspection can start.")} <Link href={"/support?order="+encodeURIComponent(number)+"&category=payment_refund"}>{copy("查看客服工单", "View support cases")}</Link>.</>:
             copy("付款处理中，核实到账后会更新订单。", "Payment is processing. We will update the order after confirmation.")}</p>}
           {(paymentState==="expired"||checkoutNotice?.expired)&&<>
             <p>{copy("报价已过期，请查看新报价。", "The quote has expired. Review a new quote for this order.")}</p>
@@ -1599,20 +1600,6 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
     if(value) orderParams.set(key,value);
   }
   const orderList=useLoad(path==="/orders"?"/me/orders?"+orderParams:null);
-  const caseParams=new URLSearchParams();
-  for(const key of ["q","state","page"]) {
-    const value=search.get(key);
-    if(value)caseParams.set(key,value);
-  }
-  const caseList=useLoad(path==="/support"?"/me/cases?"+caseParams:null);
-  function supportPage(page:number) {
-    const params=new URLSearchParams(caseParams);
-    if(page>1)params.set("page",String(page));
-    else params.delete("page");
-    const parcel=search.get("parcel");
-    if(parcel)params.set("parcel",parcel);
-    return "/support"+(params.size?"?"+params:"");
-  }
   const isItems=path==="/items",isBills=path==="/account/billing";
   const itemFilter=search.get("filter")??"in_warehouse";
   const itemPage=Number(search.get("page")??1);
@@ -1643,8 +1630,6 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
     router.push("/parcels"+(params.size?"?"+params:""),{scroll:false});
   }
   const [addressCopied,setAddressCopied]=useState(false);
-  const [createdCase,setCreatedCase]=useState<Row>();
-  const [caseFormVersion,setCaseFormVersion]=useState(0);
   const requestedCharge=isBills?(search.get("charge")??legacyCharge)?.toLowerCase():undefined;
   const requestedQuote=isBills?search.get("quote")?.toLowerCase():undefined;
   const chargePage=Number(search.get("charge_page")??1);
@@ -2292,91 +2277,7 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
     </Panel></div>
     <CustomerUnifiedBillingObligationsPanel demo={demo} />
     </>}
-    {isHelp&&(()=>{
-      const qOrder=search.get("order")?.trim()??"";
-      const qCategory=search.get("category")?.trim()??"";
-      const qItem=search.get("item")?.trim()??"";
-      const qParcel=search.get("parcel")?.trim()??"";
-      const qSubject=search.get("subject")?.trim()??"";
-      const prefilledOrderId=qOrder?(orders.find((o:Row)=>o.id===qOrder||o.public_no===qOrder)?.id??undefined):undefined;
-      const prefilledSubject=qSubject||(qItem?`Question regarding warehouse item ${qItem}`:undefined);
-      const supportCategoryLabels:Record<string,string>={
-        receipt_mismatch:"Received items mismatch",
-        measurement_dispute:"Inspection results dispute",
-        return_info_incomplete:"Return / forwarding details",
-        damage_or_loss:"Item damage or loss",
-        payment_refund:"Payment or refund",
-        non_standard_quote:"General inquiry",
-        identity_unclear:"Parcel ownership review",
-      };
-      return <><div className="page-head"><h1>Support</h1><p className="muted">Open a case about an order, parcel, report or payment, and follow the warehouse team&apos;s replies.</p></div>
-      <Panel title="Open a support case">
-        <p className="small muted" style={{marginTop:0}}>
-          Note: Selecting a specific issue type (receipt mismatch, inspection results, return/forwarding, damage/loss, or payment/refund) requires choosing the related order below. Leave Issue type blank for a general account inquiry.
-        </p>
-        <Form key={[caseFormVersion,qParcel,qOrder,qCategory,qItem,qSubject].join(":")} label="Submit case" idempotent run={async (f,key)=>{
-          setCreatedCase(undefined);
-          const orderId=text(f,"order_id"),category=text(f,"category"),parcelId=text(f,"parcel_id");
-          if(category&&!orderId) throw new Error("Select the related order for this issue type.");
-          const photos=f.getAll("photo").filter((entry):entry is File=>entry instanceof File&&entry.size>0);
-          if(photos.length>4) throw new Error("Attach up to 4 evidence photos.");
-          try {
-            const result=await request("/me/cases","POST",photos.length?f:{
-              subject:text(f,"subject"),message:text(f,"message"),...(orderId?{order_id:orderId}:{}),
-              ...(category?{category}:{}),...(parcelId?{parcel_id:parcelId}:{}),
-            },key);
-            setCreatedCase(result);
-            setCaseFormVersion(version=>version+1);
-          } finally {caseList.reload();}
-        }}>
-          <Select name="category" label="Issue type (optional for general inquiry)" required={false} value={qCategory||undefined} choices={[
-            {id:"receipt_mismatch",label:"Received items do not match"},
-            {id:"measurement_dispute",label:"Question about inspection results"},
-            {id:"return_info_incomplete",label:"Return or forwarding information"},
-            {id:"damage_or_loss",label:"Item damage or loss"},
-            {id:"payment_refund",label:"Payment or refund"},
-          ]}/>
-          <Select name="order_id" label="Related order (required when an issue type is selected)" required={false} value={prefilledOrderId} choices={orders.map(o=>({id:o.id,label:`${o.public_no} · ${label(o.state)}`}))}/>
-          <Select name="parcel_id" label="Related inbound parcel (optional)" required={false} value={qParcel||undefined}
-            choices={data.advices.map((parcel:Row)=>({id:parcel.id,label:parcel.tracking_norm}))}/>
-          <Field name="subject" label="Subject" value={prefilledSubject}/><label>Message<textarea name="message" required maxLength={2000} defaultValue={qItem?`Item reference: ${qItem}\n`:""}/></label>
-          <label>Evidence photos (up to 4, optional)<FileInput name="photo" multiple/></label>
-        </Form>
-        {createdCase&&<p role="status">Case <Link href={"/support/cases/"+createdCase.id}>{createdCase.public_no}</Link> opened.</p>}
-      </Panel>
-      <Panel title="My support cases">
-        <form action="/support" method="get" className="form inline-form" key={caseParams.get("q")+":"+caseParams.get("state")}>
-          {qParcel&&<input type="hidden" name="parcel" value={qParcel}/>}
-          <Field name="q" label="Case or order number" required={false} value={caseParams.get("q")??""}/>
-          <label>Case status<select name="state" defaultValue={caseParams.get("state")??""}>
-            <option value="">All statuses</option><option value="open">Open</option>
-            <option value="waiting_customer">Awaiting your reply</option><option value="waiting_internal">With support</option>
-            <option value="resolved">Resolved</option><option value="closed">Closed</option>
-          </select></label>
-          <button type="submit" className="button">Find cases</button>
-        </form>
-        {caseList.error&&<><ErrorBlock error={caseList.error}/><button type="button" onClick={caseList.reload}>Retry</button></>}
-        {!caseList.error&&!caseList.data&&<p role="status">Loading support cases…</p>}
-        {!caseList.error&&caseList.data&&<Table headers={["Case","Subject & team","Issue type","Order","Status & response due","Last update"]} rows={caseList.data.rows.map((t:Row)=>[
-          <Link className="code" id={"case-"+t.id} href={"/support/cases/"+t.id}>{t.public_no}</Link>,
-          <div className="cell-stack"><span>{t.subject}</span>{t.handling_team&&<small className="muted">Team: {t.handling_team}</small>}</div>,
-          supportCategoryLabels[t.category]??(t.category?label(t.category):"General inquiry"),
-          t.order_no?<Link className="code-btn" href={"/orders/"+t.order_no}>{t.order_no}</Link>:"—",
-          <div className="cell-stack">
-            <Tag tone={t.state==="waiting_customer"?"yellow":t.state==="closed"||t.state==="resolved"?"gray":"blue"}>
-              {t.state==="waiting_customer"?"Awaiting your reply":t.state==="waiting_internal"?"With support":label(t.state)}
-            </Tag>
-            {t.next_action_at&&<small className="muted">Due {stamp(t.next_action_at)}</small>}
-          </div>,
-          stamp(t.updated_at??t.created_at),
-        ])} empty={caseParams.get("q")||caseParams.get("state")?"No support cases match these filters.":"No support cases yet."}/>}
-        {caseList.data&&(caseList.data.page>1||caseList.data.has_more)&&<nav className="actions" aria-label="Support case pages">
-          {caseList.data.page>1&&<Link className="button sm" href={supportPage(caseList.data.page-1)}>Previous</Link>}
-          <span>Page {caseList.data.page}</span>
-          {caseList.data.has_more&&<Link className="button sm" href={supportPage(caseList.data.page+1)}>Next</Link>}
-        </nav>}
-      </Panel></>;
-    })()}
+    {isHelp&&<CustomerSupport orders={orders} parcels={data.advices}/>}
     <CustomerTrackingDrawer target={trackTarget} onClose={()=>setTrackTarget(null)}/>
     <CustomerItemDrawer item={itemTarget} onClose={()=>{
       setItemTarget(null);
