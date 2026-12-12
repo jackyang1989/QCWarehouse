@@ -425,9 +425,11 @@ test("PKG-2 Wave 16 (TASK-188): Global Media Center, RBAC/Export, Deduplicated B
   // Create second super_admin + support account for SoD & RBAC matrix tests
   const admin2Id = randomUUID();
   const supportId = randomUUID();
+  const managerId = randomUUID();
   for (const [uid, email, roleName, name] of [
     [admin2Id, "admin2@qcw.test", "super_admin", "Second Super Admin"],
     [supportId, "support.media@qcw.test", "support", "Support Viewer"],
+    [managerId, "manager.media@qcw.test", "warehouse_admin", "Warehouse Media Lead"],
   ] as const) {
     await pool.query("insert into users(id, display_name, status) values($1, $2, 'active')", [uid, name]);
     const emailId = randomUUID();
@@ -560,6 +562,11 @@ test("PKG-2 Wave 16 (TASK-188): Global Media Center, RBAC/Export, Deduplicated B
     [devId, wh1Id, wsId, inspUserId, admin1UserId, dev2Id, wh2Id],
   );
 
+  await pool.query("update staff_profiles set default_warehouse_id=$2,allowed_warehouse_ids=array[$2]::text[] where user_id=$1",
+    [managerId,wh1Id]);
+  const manager=new Client();
+  await manager.login("manager.media@qcw.test");
+
   // Upload real evidence items via Wave 15 pipeline:
   // (1) inspector photo on wh1 + devId linked to multiple entities (order + item)
   // (2) admin2 photo in wh2 (via dev2Id, outside inspector scope) for deletion tests
@@ -682,6 +689,8 @@ test("PKG-2 Wave 16 (TASK-188): Global Media Center, RBAC/Export, Deduplicated B
     // Device history preserves snapshots & survives device revocation
     const devBefore = await admin1.fetch(`/staff/admin/media/devices/${devId}/history`);
     assert.equal(devBefore.device.device_code, "CAM-W16-A1");
+    assert.equal(devBefore.storage.cost_basis,"unknown");
+    assert.equal(devBefore.storage.actual_provider_bill_cents,null);
     assert(devBefore.media.items.some((i: { id: string }) => i.id === ev1.evidenceId));
 
     // Employee history includes disclaimer & survives offboarding
@@ -694,6 +703,36 @@ test("PKG-2 Wave 16 (TASK-188): Global Media Center, RBAC/Export, Deduplicated B
     assert.equal(detail.record.original_sha256, ev1.sha);
     assert(detail.variants.some((v: { variant_kind: string }) => v.variant_kind === "thumbnail"));
     assert(detail.links.some((l: { entity_type: string; deep_link: string | null }) => l.entity_type === "order" && l.deep_link?.startsWith("/admin/orders/")));
+  });
+
+  await t.test("030.21: assigned manager sees only authorized site history, counts, named evidence and staff", async()=>{
+    const root="/staff/admin/media";
+    const matching=await manager.fetch(root+"/devices/"+devId+"/history");
+    assert.equal(matching.device.warehouse_code,"WH-W16A");
+    assert(matching.device.approved_by_name);
+    assert(matching.device.registered_by_name);
+    assert.equal(matching.sync_counts.total_records,matching.media.total);
+    assert.equal(matching.sync_counts.total_records,1);
+    assert.equal(matching.storage.cost_basis,"restricted");
+    assert(!("rate_basis" in matching.storage));
+    assert(!("estimated_monthly_cost_cents" in matching.storage));
+    assert.equal(matching.media.items[0].id,ev1.evidenceId);
+    assert.equal(matching.media.items[0].detail_path,"/admin/media/"+ev1.evidenceId);
+    assert(!JSON.stringify(matching).includes("fp-hash-w16"));
+    const withTests=await manager.fetch(root+"/devices/"+devId+"/history?include_device_test=true");
+    assert(withTests.media.items.some((i:{id:string})=>i.id===evTest.evidenceId));
+    assert.equal(withTests.sync_counts.total_records,1);
+    const history=await manager.fetch(root+"/employees/"+inspUserId+"/history");
+    assert.equal(history.breakdown.direct_capture_count,1);
+    const unauthorized=await manager.fetch(root+"?warehouse_id="+wh2Id);
+    assert.equal(unauthorized.total,0);
+    assert.equal((await manager.fetch(root+"/stats")).counts.total_records,withTests.media.total);
+    await manager.fetch(root+"/devices/"+dev2Id+"/history",undefined,"GET",403);
+    await manager.fetch(root+"/employees/"+admin2Id+"/history",undefined,"GET",404);
+    await manager.fetch(root+"/"+evWh2Deletable.evidenceId,undefined,"GET",404);
+    assert.equal((await manager.fetchRaw(root+"/"+evWh2Deletable.evidenceId+"/stream?variant=original")).status,404);
+    await manager.fetch(root+"/"+evWh2Deletable.evidenceId+"/retention-requests",
+      {action_type:"quarantine",reason:"Not assigned to this warehouse"},"POST",404);
   });
 
   await t.test("M02: RBAC, Customer 403, Support Metadata-Only Projection, Inspector Scope & Private Export Manifest (CAP25, CAP27)", async () => {
@@ -793,6 +832,18 @@ test("PKG-2 Wave 16 (TASK-188): Global Media Center, RBAC/Export, Deduplicated B
     assert.equal(statsAfter.cost_accounting.cost_basis, "estimated_rate_card");
     assert.deepEqual(statsAfter.cost_accounting.rate_versions, ["r2-2026-v1"]);
     assert.equal(statsAfter.cost_accounting.shared_object_allocation_rule, "deduplicated_by_storage_object_id");
+    const deviceCost=(await admin1.fetch("/staff/admin/media/devices/"+devId+"/history")).storage;
+    assert.equal(deviceCost.cost_basis,"estimated_rate_card");
+    assert.equal(deviceCost.currency,"USD");
+    assert.equal(deviceCost.actual_provider_bill_cents,null);
+    assert(deviceCost.rate_basis[0].effective_from);
+    assert.equal(deviceCost.rate_basis[0].rate_version,"r2-2026-v1");
+    assert.equal(deviceCost.measured_bytes,deviceCost.rate_basis[0].bytes);
+    assert.equal(deviceCost.estimated_monthly_cost_cents,Number(deviceCost.measured_bytes)*1500/1024**3);
+    const limited=(await manager.fetch("/staff/admin/media/devices/"+devId+"/history")).storage;
+    assert.equal(limited.measured_bytes,deviceCost.measured_bytes);
+    assert.equal(limited.cost_basis,"restricted");
+    assert(!("rate_basis" in limited));
   });
 
   await t.test("M04: Published Report Citation Protection, SoD Controlled Delete & Failed Delete Honesty (CAP24, CAP27)", async () => {
@@ -824,6 +875,11 @@ test("PKG-2 Wave 16 (TASK-188): Global Media Center, RBAC/Export, Deduplicated B
       "POST",
       201,
     );
+    const scopedRequests=await manager.fetch("/staff/admin/media/retention-requests");
+    assert(scopedRequests.requests.some((r:{id:string})=>r.id===blockedReq.request.id));
+    assert(!scopedRequests.requests.some((r:{id:string})=>r.id===delReq.request.id));
+    await manager.fetch("/staff/admin/media/retention-requests/"+delReq.request.id+"/decide",
+      {decision:"reject",note:"Not this warehouse"},"POST",404);
     await admin1.fetch(
       `/staff/admin/media/retention-requests/${delReq.request.id}/decide`,
       { decision: "approve" },
@@ -1012,6 +1068,11 @@ test("PKG-2 Wave 16 (TASK-188): Global Media Center, RBAC/Export, Deduplicated B
     // Device & employee historical records remain auditable even after device revocation
     const devHistAfter = await admin1.fetch(`/staff/admin/media/devices/${devId}/history`);
     assert.equal(devHistAfter.device.approval_status, "revoked");
+    const scopedAfter=await manager.fetch("/staff/admin/media/devices/"+devId+"/history");
+    assert.equal(scopedAfter.device.approval_status,"revoked");
+    assert(scopedAfter.events.some((e:{event_source:string;operator_name:string;status:string})=>
+      e.event_source==="control_lease" && e.operator_name && e.status==="revoked"));
+    assert(scopedAfter.media.items.some((i:{id:string})=>i.id===ev1.evidenceId));
     assert(devHistAfter.media.items.some((i: { id: string }) => i.id === ev1.evidenceId));
   });
 });

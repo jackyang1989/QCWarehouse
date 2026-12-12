@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { Field, Form, Panel, Select, Table, Tag, text, useLoad, useWorkspaceStamp, type Row } from "./ui";
 import type { FacilityContext } from "./admin-facilities";
+import {DeviceHistory} from "./admin-device-history";
 
 type EquipmentProps = {
   ctx:FacilityContext; isDevicePage:boolean; editing:boolean; devices:Row[]; requests:Row[]; stations:Row[];
@@ -180,6 +181,7 @@ function EquipmentForm({ctx,stations,policy,candidates}:EquipmentProps) {
     <Table headers={[l("记录时间","When"),l("类型 · 结果","Type · result"),l("操作人","Operator"),l("说明","Notes")]}
       rows={(r.recent_logs || []).map((m:Row)=>[stamp(m.created_at),serviceLabel(ctx,m.log_type+":"+m.outcome),m.recorded_by_name,m.notes||"—"])}
       empty={l("暂无维护记录。","No service history.")}/>
+    <DeviceHistory ctx={ctx} deviceId={r.id} key={r.id}/>
   </>;
   if (op==="log") return <Form idempotent label={title} run={(f,key)=>{
     const [log_type,outcome] = log.split(":");

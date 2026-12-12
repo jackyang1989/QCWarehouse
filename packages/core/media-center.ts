@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { DB } from "../db";
 import { invalidateTenantTranslationCacheInternal } from "./ai-translation-service";
 import { requireStaffMfa } from "./auth";
+import { facilityScope } from "./facility-scope";
 import { EVIDENCE_PURPOSES, EVIDENCE_SOURCE_TYPES, TIME_SOURCES } from "./capture-evidence";
 import { audit, guard, one, role, uuid, type Actor } from "./common";
 import {
@@ -118,6 +119,8 @@ export const createCostRateCardSchema = z.object({
 
 type StaffMediaScope = {
   isGlobalReader: boolean;
+  siteRestricted: boolean;
+  canReviewStaffHistory: boolean;
   canDownloadOriginal: boolean;
   canExport: boolean;
   canExportOriginals: boolean;
@@ -144,11 +147,10 @@ function assertStaffScopeForEvidence(
     guard(false, "FORBIDDEN", "Access to device test media requires warehouse admin or super admin role.", 403);
   }
   if (!scope.isGlobalReader) {
-    const allowed =
-      (record.warehouse_id && scope.allowedWarehouseIds.includes(record.warehouse_id)) ||
-      record.capture_responsible_user_id === actor.id ||
-      record.command_issuer_user_id === actor.id ||
+    const own = record.capture_responsible_user_id === actor.id || record.command_issuer_user_id === actor.id ||
       record.uploader_user_id === actor.id;
+    const allowed = (record.warehouse_id && scope.allowedWarehouseIds.includes(record.warehouse_id)) ||
+      (!scope.siteRestricted && own);
     guard(allowed, "NOT_FOUND", "Evidence record not found in your warehouse scope.", 404);
   }
 }
@@ -181,9 +183,14 @@ async function resolveStaffMediaScope(db: DB, actor: Actor): Promise<StaffMediaS
     if (/^[0-9a-f-]{36}$/i.test(wid)) warehouseSet.add(wid);
   }
 
-  const isGlobalReader = isSuperAdmin || isWarehouseAdmin || isReviewer || isSupport || roles.includes("finance");
+  // A current warehouse assignment is a ceiling, including for former operators.
+  // An empty intersection is a restriction, not a legacy all-warehouses account.
+  const sites = await facilityScope(db, actor);
+  const canReviewStaffHistory = isSuperAdmin || isWarehouseAdmin || isReviewer || isSupport || roles.includes("finance");
   return {
-    isGlobalReader,
+    isGlobalReader: canReviewStaffHistory && sites === null,
+    canReviewStaffHistory,
+    siteRestricted: sites !== null,
     canDownloadOriginal: isSuperAdmin || isWarehouseAdmin || isReviewer || isInspector,
     canExport: isSuperAdmin || isSupport || isReviewer,
     canExportOriginals: isSuperAdmin,
@@ -191,7 +198,7 @@ async function resolveStaffMediaScope(db: DB, actor: Actor): Promise<StaffMediaS
     canControlledDelete: isSuperAdmin,
     canManageMigrations: isSuperAdmin,
     canViewDeviceTests: isSuperAdmin || isWarehouseAdmin,
-    allowedWarehouseIds: [...warehouseSet],
+    allowedWarehouseIds: sites ?? [...warehouseSet],
   };
 }
 
@@ -237,7 +244,9 @@ function buildScopedWhereClause(
     return `$${params.length}`;
   };
 
-  if (!scope.isGlobalReader) {
+  if (scope.siteRestricted) {
+    clauses.push(`r.warehouse_id::text = any(${add(scope.allowedWarehouseIds)}::text[])`);
+  } else if (!scope.isGlobalReader) {
     const uidP = add(actor.id);
     if (scope.allowedWarehouseIds.length > 0) {
       const whP = add(scope.allowedWarehouseIds);
@@ -666,8 +675,12 @@ export async function getDeviceMediaHistory(db: DB, actor: Actor, deviceId: stri
               d.workstation_id, ws.station_code, d.device_role, d.ownership_type,
               d.manufacturer, d.model, d.approval_status, d.online_status, d.auth_generation,
               d.capability_tags, d.calibration_due_at, d.last_calibrated_at,
-              d.approved_at, d.revoked_at, d.revocation_reason, d.created_at
+              d.approved_at, d.revoked_at, d.revocation_reason, d.created_at,
+              applicant.display_name as registered_by_name, approver.display_name as approved_by_name, revoker.display_name as revoked_by_name
        from warehouse_devices d
+       left join users applicant on applicant.id=d.registered_by
+       left join users approver on approver.id=d.approved_by
+       left join users revoker on revoker.id=d.revoked_by
        left join warehouses wh on wh.id = d.warehouse_id
        left join workstations ws on ws.id = d.workstation_id
        where d.id = $1`,
@@ -682,20 +695,26 @@ export async function getDeviceMediaHistory(db: DB, actor: Actor, deviceId: stri
   const list = await listAdminMediaCenter(db, actor, { ...rawQuery, device_id: deviceId });
   const events = (
     await db.query(
-      `select 'auth_request' as event_source, id, request_status as status, registration_mode as detail, created_at as at
-       from device_authorization_requests where device_id = $1
+      `select 'auth_request' as event_source, a.id, a.request_status as status, a.registration_mode as detail, a.created_at as at,
+              u.display_name as operator_name, v.display_name as approver_name, a.decision_at as ended_at, null::timestamptz as expires_at
+       from device_authorization_requests a left join users u on u.id=a.requested_by left join users v on v.id=a.decision_by
+       where a.device_id=$1 and ($2::text[] is null or a.warehouse_id::text=any($2))
        union all
-       select 'control_lease' as event_source, id, status, coalesce(end_reason, 'active') as detail, granted_at as at
-       from device_control_leases where device_id = $1
+       select 'control_lease', l.id, l.status, l.end_reason, l.granted_at, u.display_name, null, l.ended_at, l.expires_at
+       from device_control_leases l left join users u on u.id=l.holder_user_id
+       where l.device_id=$1 and (l.workstation_id is null or $2::text[] is null or exists
+         (select 1 from workstations w where w.id=l.workstation_id and w.warehouse_id::text=any($2)))
        union all
-       select 'calibration' as event_source, id, outcome as status, log_type as detail, created_at as at
-       from device_calibration_logs where device_id = $1
-       order by at desc
+       select 'calibration', c.id, c.outcome, c.log_type, c.created_at, u.display_name, null, null, null
+       from device_calibration_logs c left join users u on u.id=c.recorded_by where c.device_id=$1
+       order by at desc, id desc
        limit 40`,
-      [deviceId],
+      [deviceId, scope.isGlobalReader ? null : scope.allowedWarehouseIds],
     )
   ).rows;
 
+  const syncParams: unknown[] = [];
+  const syncWhere = buildScopedWhereClause(scope, actor, {device_id: deviceId}, syncParams);
   const syncCounts = await one<{
     total_records: number;
     ready_count: number;
@@ -709,12 +728,32 @@ export async function getDeviceMediaHistory(db: DB, actor: Actor, deviceId: stri
             count(*) filter (where processing_state = 'awaiting_upload')::int as awaiting_upload_count,
             count(*) filter (where processing_state = 'quarantined')::int as quarantined_count,
             count(*) filter (where processing_state = 'failed')::int as failed_count
-     from media_evidence_records
-     where device_id = $1 and source_type <> 'device_test'`,
-    [deviceId],
+     from media_evidence_records r ${syncWhere}`,
+    syncParams,
   );
 
-  return { device, sync_counts: syncCounts, events, media: list };
+  // This is a scoped storage estimate, not a shipping/transaction fee or provider bill.
+  // Do not expose a rate card to the facility operator. Pending objects are not measured storage.
+  const canViewRates=actor.roles.includes("super_admin") || actor.roles.includes("finance");
+  const usageParams:unknown[]=[];
+  const usageWhere=buildScopedWhereClause(scope,actor,{device_id:deviceId,include_device_test:scope.canViewDeviceTests},usageParams);
+  const usage=await measureMediaStorage(db,usageWhere,usageParams,canViewRates);
+  const complete=usage.byInstance.length>0 && usage.byInstance.length===usage.rateBasis.length &&
+      usage.rateBasis.every(r=>r.currency===usage.costCurrency);
+  const storage={
+    includes_device_tests: scope.canViewDeviceTests,
+    measured_bytes: !usage.unverified && usage.byInstance.length
+      ? usage.byInstance.reduce((sum,row)=>sum+BigInt(row.physical_bytes),0n).toString() : null,
+    unverified_objects:usage.unverified,
+    cost_basis: !canViewRates ? "restricted" : complete ? "estimated_rate_card" : "unknown",
+    actual_provider_bill_cents:null,
+    ...(canViewRates && complete ? {
+      currency:usage.costCurrency,
+      rate_basis:usage.rateBasis,
+      estimated_monthly_cost_cents:usage.rateBasis.reduce((sum,r)=>sum+Number(r.bytes)*Number(r.storage_gb_month_cents)/(1024**3),0),
+    } : {}),
+  };
+  return { device, sync_counts: syncCounts, events, media: list, storage };
 }
 
 export async function getEmployeeMediaHistory(db: DB, actor: Actor, userId: string, rawQuery: Record<string, unknown>) {
@@ -731,8 +770,15 @@ export async function getEmployeeMediaHistory(db: DB, actor: Actor, userId: stri
     )
   ).rows[0];
   guard(employee, "NOT_FOUND", "Employee not found.", 404);
-  if (!scope.isGlobalReader && userId !== actor.id) {
+  if (!scope.canReviewStaffHistory && userId !== actor.id) {
     guard(false, "FORBIDDEN", "Inspectors may only query their own employee photography history.", 403);
+  }
+  const params: unknown[] = [userId];
+  const where = buildScopedWhereClause(scope, actor, {include_device_test:scope.canViewDeviceTests}, params);
+  if (scope.siteRestricted && userId !== actor.id) {
+    const matches=await db.query(`select 1 from media_evidence_records r ${where}
+      and $1::uuid in (r.capture_responsible_user_id,r.command_issuer_user_id,r.uploader_user_id) limit 1`,params);
+    guard(matches.rowCount, "NOT_FOUND", "No employee history in your warehouse scope.", 404);
   }
 
   const list = await listAdminMediaCenter(db, actor, { ...rawQuery, employee_id: userId });
@@ -747,8 +793,8 @@ export async function getEmployeeMediaHistory(db: DB, actor: Actor, userId: stri
             count(*) filter (where command_issuer_user_id = $1 and is_business_evidence)::int as remote_command_count,
             count(*) filter (where uploader_user_id = $1 and is_business_evidence)::int as uploaded_count,
             count(*) filter (where (capture_responsible_user_id = $1 or uploader_user_id = $1) and (processing_state = 'quarantined' or retention_class = 'unselected_reshoot'))::int as quarantined_or_reshoot_count
-     from media_evidence_records`,
-    [userId],
+     from media_evidence_records r ${where}`,
+    params,
   );
 
   return {
@@ -757,6 +803,85 @@ export async function getEmployeeMediaHistory(db: DB, actor: Actor, userId: stri
     disclaimer: METRIC_DISCLAIMERS.employee_count,
     media: list,
   };
+}
+
+async function measureMediaStorage(db: DB, scopeWhere: string, params: unknown[], includeRates:boolean) {
+  const usage = (
+    await db.query<{
+      storage_instance_id: string | null;
+      instance_key: string;
+      object_count: number;
+      physical_bytes: string;
+      unverified: number;
+    }>(
+      `with scoped_objs as (
+         select distinct so.id, so.storage_instance_id, so.storage_provider_key, so.size_bytes, so.status, so.verified_sha256
+         from media_evidence_records r
+         join storage_objects so on so.id = r.original_object_id
+         ${scopeWhere ? `${scopeWhere} and so.status <> 'cancelled'` : "where so.status <> 'cancelled'"}
+         union
+         select distinct so.id, so.storage_instance_id, so.storage_provider_key, so.size_bytes, so.status, so.verified_sha256
+         from media_evidence_records r
+         join media_evidence_variants mv on mv.evidence_id = r.id
+         join storage_objects so on so.id = mv.storage_object_id
+         ${scopeWhere ? `${scopeWhere} and so.status <> 'cancelled'` : "where so.status <> 'cancelled'"}
+       )
+       select s.storage_instance_id,
+              coalesce(si.instance_key, s.storage_provider_key) as instance_key,
+              count(*)::int as object_count,
+              count(*) filter (where s.verified_sha256 is null or s.status not in ('ready','archived','quarantined'))::int as unverified,
+              coalesce(sum(s.size_bytes), 0)::text as physical_bytes
+       from scoped_objs s
+       left join storage_instances si on si.id = s.storage_instance_id
+       group by s.storage_instance_id, coalesce(si.instance_key, s.storage_provider_key)
+       order by physical_bytes desc`,
+      params,
+    )
+  ).rows;
+
+  const rateCards = includeRates ? (
+    await db.query<{
+      id: string;
+      storage_instance_id: string | null;
+      currency: string;
+      rate_version: string;
+      storage_gb_month_cents: string;
+      effective_from: Date;
+    }>(
+      `select distinct on (coalesce(storage_instance_id::text, '__default__'))
+              id, storage_instance_id, currency, rate_version, storage_gb_month_cents::text, effective_from
+       from storage_cost_rate_cards
+       where effective_from <= now()
+       order by coalesce(storage_instance_id::text, '__default__'), effective_from desc, created_at desc`,
+    )
+  ).rows : [];
+
+  const defaultRate = rateCards.find((c) => c.storage_instance_id === null) ?? null;
+  let estimatedMonthlyCostCents: number | null = null;
+  const usedRateVersions: string[] = [];
+  let costCurrency: string | null = null;
+  const byInstance = usage.map(({storage_instance_id, instance_key, object_count, physical_bytes}) =>
+    ({storage_instance_id, instance_key, object_count, physical_bytes}));
+  const rateBasis: {instance_key:string; bytes:string; currency:string; rate_version:string; effective_from:Date; storage_gb_month_cents:string}[]=[];
+  for (const instRow of usage) {
+    const matched =
+      rateCards.find((c) => c.storage_instance_id && c.storage_instance_id === instRow.storage_instance_id) ??
+      defaultRate;
+    if (!matched) continue;
+    if (!instRow.unverified) rateBasis.push({
+      instance_key:instRow.instance_key, bytes:instRow.physical_bytes, currency:matched.currency,
+      rate_version:matched.rate_version, effective_from:matched.effective_from,
+      storage_gb_month_cents:matched.storage_gb_month_cents,
+    });
+    const gb = Number(instRow.physical_bytes) / (1024 * 1024 * 1024);
+    const cents = Math.round(gb * Number(matched.storage_gb_month_cents) * 100) / 100;
+    estimatedMonthlyCostCents = Math.round(((estimatedMonthlyCostCents ?? 0) + cents) * 100) / 100;
+    usedRateVersions.push(matched.rate_version);
+    costCurrency = costCurrency ?? matched.currency;
+  }
+
+  return {byInstance,usedRateVersions,costCurrency,estimatedMonthlyCostCents,rateBasis,
+    unverified:usage.reduce((n,r)=>n+r.unverified,0)};
 }
 
 export async function getAdminMediaStats(db: DB, actor: Actor) {
@@ -859,69 +984,8 @@ export async function getAdminMediaStats(db: DB, actor: Actor) {
       )
     : { legacy_private_files_bytes: "0", legacy_private_files_count: 0 };
 
-  const byInstance = (
-    await db.query<{
-      storage_instance_id: string | null;
-      instance_key: string;
-      object_count: number;
-      physical_bytes: string;
-    }>(
-      `with scoped_objs as (
-         select distinct so.id, so.storage_instance_id, so.storage_provider_key, so.size_bytes, so.status
-         from media_evidence_records r
-         join storage_objects so on so.id = r.original_object_id
-         ${scopeWhere ? `${scopeWhere} and so.status <> 'cancelled'` : "where so.status <> 'cancelled'"}
-         union
-         select distinct so.id, so.storage_instance_id, so.storage_provider_key, so.size_bytes, so.status
-         from media_evidence_records r
-         join media_evidence_variants mv on mv.evidence_id = r.id
-         join storage_objects so on so.id = mv.storage_object_id
-         ${scopeWhere ? `${scopeWhere} and so.status <> 'cancelled'` : "where so.status <> 'cancelled'"}
-       )
-       select s.storage_instance_id,
-              coalesce(si.instance_key, s.storage_provider_key) as instance_key,
-              count(*)::int as object_count,
-              coalesce(sum(s.size_bytes), 0)::text as physical_bytes
-       from scoped_objs s
-       left join storage_instances si on si.id = s.storage_instance_id
-       group by s.storage_instance_id, coalesce(si.instance_key, s.storage_provider_key)
-       order by physical_bytes desc`,
-      params,
-    )
-  ).rows;
-
-  const rateCards = (
-    await db.query<{
-      id: string;
-      storage_instance_id: string | null;
-      currency: string;
-      rate_version: string;
-      storage_gb_month_cents: string;
-      effective_from: Date;
-    }>(
-      `select distinct on (coalesce(storage_instance_id::text, '__default__'))
-              id, storage_instance_id, currency, rate_version, storage_gb_month_cents::text, effective_from
-       from storage_cost_rate_cards
-       where effective_from <= now()
-       order by coalesce(storage_instance_id::text, '__default__'), effective_from desc, created_at desc`,
-    )
-  ).rows;
-
-  const defaultRate = rateCards.find((c) => c.storage_instance_id === null) ?? null;
-  let estimatedMonthlyCostCents: number | null = null;
-  const usedRateVersions: string[] = [];
-  let costCurrency: string | null = null;
-  for (const instRow of byInstance) {
-    const matched =
-      rateCards.find((c) => c.storage_instance_id && c.storage_instance_id === instRow.storage_instance_id) ??
-      defaultRate;
-    if (!matched) continue;
-    const gb = Number(instRow.physical_bytes) / (1024 * 1024 * 1024);
-    const cents = Math.round(gb * Number(matched.storage_gb_month_cents) * 100) / 100;
-    estimatedMonthlyCostCents = Math.round(((estimatedMonthlyCostCents ?? 0) + cents) * 100) / 100;
-    usedRateVersions.push(matched.rate_version);
-    costCurrency = costCurrency ?? matched.currency;
-  }
+  const {byInstance,usedRateVersions,costCurrency,estimatedMonthlyCostCents} =
+    await measureMediaStorage(db,scopeWhere,params,true);
 
   return {
     counts: {
@@ -1171,6 +1235,9 @@ export async function cancelMediaExportJob(db: DB, actor: Actor, jobId: string) 
 
 export async function listMediaRetentionRequests(db: DB, actor: Actor) {
   role(actor, ...MEDIA_RETENTION_OPERATORS, "reviewer");
+  const scope = await resolveStaffMediaScope(db,actor);
+  const params:unknown[]=[];
+  const where=buildScopedWhereClause(scope,actor,{include_device_test:scope.canViewDeviceTests},params);
   const rows = (
     await db.query(
       `select rr.*, r.capture_key, r.processing_state, r.legal_hold,
@@ -1179,8 +1246,10 @@ export async function listMediaRetentionRequests(db: DB, actor: Actor) {
        join media_evidence_records r on r.id = rr.evidence_id
        left join users req_u on req_u.id = rr.requested_by
        left join users app_u on app_u.id = rr.approved_by
+       ${where}
        order by rr.created_at desc
        limit 50`,
+      params,
     )
   ).rows;
   return { requests: rows };
@@ -1272,6 +1341,9 @@ export async function decideMediaRetentionRequest(
 ) {
   role(actor, ...MEDIA_RETENTION_OPERATORS);
   const input = decideRetentionRequestSchema.parse(rawBody);
+  const scope=await resolveStaffMediaScope(db,actor);
+  const params:unknown[]=[requestId];
+  const where=buildScopedWhereClause(scope,actor,{include_device_test:scope.canViewDeviceTests},params);
   const reqRow = await one<{
     id: string;
     evidence_id: string;
@@ -1281,8 +1353,9 @@ export async function decideMediaRetentionRequest(
     status: string;
   }>(
     db,
-    "select id, evidence_id, action_type, reason, requested_by, status from media_retention_requests where id = $1 for update",
-    [requestId],
+    `select rr.id, rr.evidence_id, rr.action_type, rr.reason, rr.requested_by, rr.status from media_retention_requests rr
+     join media_evidence_records r on r.id=rr.evidence_id ${where} ${where?"and":"where"} rr.id=$1 for update of rr`,
+    params,
   );
   guard(reqRow.status === "pending", "INVALID_RETENTION_STATE", `Request is already in status '${reqRow.status}'.`, 409);
 
