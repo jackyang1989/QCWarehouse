@@ -418,6 +418,51 @@ test("2. Draft optimistic lock, XSS/CTA sanitization, live stability during in_r
   await admin.fetch(`/staff/admin/website/pages/${pricingPage.id}/archive`, { reason: "Attempt linked page archive" }, "POST", 409);
 });
 
+test("CMS saves an incomplete bilingual draft, accepts approved source-matched copy, and protects the public version", async () => {
+  const author = new Client();
+  await author.loginWithMfa("inspector@qcw.test");
+  const reviewer = new Client();
+  await reviewer.loginWithMfa("admin@qcw.test");
+  const glossaryReviewer = new Client();
+  await glossaryReviewer.loginWithMfa("reviewer@qcw.test");
+  const visitor = new Client();
+  const { body: listing } = await author.fetch("/staff/admin/website/pages");
+  const id = listing.pages.find((page:{slug:string}) => page.slug==="/how-it-works").id;
+  const endpoint=`/staff/admin/website/pages/${id}`;
+  const {body:detail}=await author.fetch(endpoint);
+  const draft = {
+    expected_revision:Number(detail.page.draft_revision), indexable:detail.page.indexable,
+    nav_group:detail.page.nav_group,nav_order:detail.page.nav_order,
+    nav_label_zh:"验证仓库流程",nav_label_en:"",
+    seo_title_zh:detail.page.seo_title_zh,seo_title_en:detail.page.seo_title_en,
+    seo_description_zh:detail.page.seo_description_zh,seo_description_en:detail.page.seo_description_en,
+    blocks:detail.page.draft_blocks,structured_refs:detail.page.structured_refs,
+  };
+  const {body: initialPublic}=await visitor.fetch("/public/cms/page?path=/how-it-works&locale=en-US");
+  const {body:saved}=await author.fetch(endpoint+"/draft",draft,"PUT",200);
+  assert.equal(saved.page.nav_label_en,"");
+  await author.fetch(endpoint+"/submit",{},"POST",422);
+  await author.fetch(endpoint+"/translate",{mode:"auto_missing",expected_revision:draft.expected_revision},"POST",409);
+  const {body:unrouted}=await author.fetch(endpoint+"/translate",{mode:"auto_missing",expected_revision:saved.page.draft_revision},"POST",200);
+  assert.equal(unrouted.manual_fallback,true);
+  assert(unrouted.eligible >= 1);
+  // Use the actual reviewed glossary path, with zero provider calls.
+  const {body: glossary}=await reviewer.fetch("/staff/admin/ai/glossary",{
+    domain:"apparel_qc",term_key:"cms_handoff_nav",source_locale:"zh-CN",
+    source_term:draft.nav_label_zh,target_locale:"en-US",target_term:"Verify warehouse workflow",
+  },"POST",201);
+  await glossaryReviewer.fetch(`/staff/admin/ai/glossary/${glossary.term.id}/approve`,{},"POST",200);
+  await author.fetch(endpoint+"/translate",{mode:"auto_missing",expected_revision:saved.page.draft_revision},"POST",200);
+  const {body:applied}=await author.fetch(endpoint+"/draft",{
+    ...draft,expected_revision:saved.page.draft_revision,apply_approved_translations:true,
+  },"PUT",200);
+  assert.equal(applied.approved_translations_applied,1);
+  assert.equal(applied.page.nav_label_en,"Verify warehouse workflow");
+  const {body: publicAfter}=await visitor.fetch("/public/cms/page?path=/how-it-works&locale=en-US");
+  assert.equal(publicAfter.page.nav_label,initialPublic.page.nav_label);
+  assert.equal(publicAfter.page.version,initialPublic.page.version);
+});
+
 test("3. Bilingual translation integration (CMS_TEMPLATE_TRANSLATION_DRAFT), public media isolation/revocation, SEO & privacy-safe funnel", async () => {
   const admin = new Client();
   await admin.loginWithMfa("admin@qcw.test");

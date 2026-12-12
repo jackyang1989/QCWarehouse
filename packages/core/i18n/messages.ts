@@ -107,6 +107,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("workspace.demoSwitchWarehouse", "Switch to the demo warehouse account", "切换至演示仓库账号"),
   entry("workspace.demoSwitchAdmin", "Switch to the demo administrator account", "切换至演示管理账号"),
   entry("error.AI_BUDGET_SCOPE_INVALID", "Choose an existing provider instance or a supported budget scope.", "请选择存在的供应商实例或系统支持的预算作用域。"),
+  entry("error.CMS_TRANSLATION_REQUIRED", "Add the required copy before submitting this page.", "请补齐必要文案后再提交此页面。"),
   entry("workspace.demoNoteTitle", "Demo environment", "演示环境"),
   entry("workspace.demoNote", "Demo data is isolated from external payments, shipping and email.", "演示数据与正式收付款、物流和邮件隔离。"),
   entry("tab.customer.shipments", "Shipments", "出库发运"),

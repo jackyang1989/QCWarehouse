@@ -8,6 +8,7 @@ import type { EnabledLocale } from "./locale-contract";
 import { resolvePortalRoute } from "./portal-routes";
 import { getPublicContactConfig } from "./public-website";
 import { requestFieldOrFormTranslation } from "./translation-workflow";
+import { partitionTranslationFields } from "./translation-fields";
 import { ensureWebsiteCmsSeeded, type CmsStructuredBlock, type CmsStructuredRefs } from "./website-cms-seed";
 
 export const CMS_EDITOR_ROLES = ["super_admin", "template_admin", "reviewer"] as const;
@@ -89,12 +90,12 @@ const blockSchema = z
     sort_order: z.number().int().min(0).max(9999),
     eyebrow_zh: z.string().trim().max(120).nullable().optional(),
     eyebrow_en: z.string().trim().max(120).nullable().optional(),
-    heading_zh: z.string().trim().min(1).max(240),
-    heading_en: z.string().trim().min(1).max(240),
-    body_zh: z.string().trim().min(1).max(3000),
-    body_en: z.string().trim().min(1).max(3000),
-    bullets_zh: z.array(z.string().trim().min(1).max(240)).max(12).optional(),
-    bullets_en: z.array(z.string().trim().min(1).max(240)).max(12).optional(),
+    heading_zh: z.string().trim().max(240),
+    heading_en: z.string().trim().max(240),
+    body_zh: z.string().trim().max(3000),
+    body_en: z.string().trim().max(3000),
+    bullets_zh: z.array(z.string().trim().max(240)).max(12).optional(),
+    bullets_en: z.array(z.string().trim().max(240)).max(12).optional(),
     cta_label_zh: z.string().trim().max(80).nullable().optional(),
     cta_label_en: z.string().trim().max(80).nullable().optional(),
     cta_href: z.string().trim().max(240).nullable().optional(),
@@ -122,15 +123,16 @@ export const updateCmsPageDraftSchema = z
     indexable: z.boolean().optional(),
     nav_group: z.enum(["header", "footer_services", "footer_company", "footer_legal", "none"]),
     nav_order: z.number().int().min(0).max(9999),
-    nav_label_zh: z.string().trim().min(1).max(80),
-    nav_label_en: z.string().trim().min(1).max(80),
-    seo_title_zh: z.string().trim().min(2).max(180),
-    seo_title_en: z.string().trim().min(2).max(180),
-    seo_description_zh: z.string().trim().min(4).max(400),
-    seo_description_en: z.string().trim().min(4).max(400),
+    nav_label_zh: z.string().trim().max(80),
+    nav_label_en: z.string().trim().max(80),
+    seo_title_zh: z.string().trim().max(180),
+    seo_title_en: z.string().trim().max(180),
+    seo_description_zh: z.string().trim().max(400),
+    seo_description_en: z.string().trim().max(400),
     og_image_asset_id: z.string().uuid().nullable().optional(),
     blocks: z.array(blockSchema).min(1).max(24),
     structured_refs: structuredRefsSchema.optional(),
+    apply_approved_translations: z.boolean().optional(),
   })
   .strict();
 
@@ -170,7 +172,8 @@ export const cmsPreviewTokenSchema = z
 
 export const cmsTranslateRequestSchema = z
   .object({
-    mode: z.enum(["single_field", "whole_form", "force_retranslate"]).default("whole_form"),
+    mode: z.enum(["single_field", "whole_form", "force_retranslate", "auto_missing"]).default("whole_form"),
+    expected_revision: z.number().int().min(1).optional(),
     source_locale: z.enum(["zh-CN", "en-US"]).default("zh-CN"),
     target_locale: z.enum(["zh-CN", "en-US"]).default("en-US"),
     fields: z
@@ -299,7 +302,17 @@ function validatePageTextsAndBlocks(input: {
   seo_description_zh: string;
   seo_description_en: string;
   blocks: CmsStructuredBlock[];
-}) {
+}, allowMissingTranslation = false) {
+  const needPair = (zh: string, en: string, name: string, min = 1) => {
+    const lengths = [zh, en].map(value => [...value.trim()].length);
+    guard(allowMissingTranslation
+      ? lengths.every(length => length === 0 || length >= min) && lengths.some(length => length >= min)
+      : lengths.every(length => length >= min),
+      "CMS_TRANSLATION_REQUIRED", `Required copy is missing for ${name}.`, 422);
+  };
+  needPair(input.nav_label_zh, input.nav_label_en, "Navigation label");
+  needPair(input.seo_title_zh, input.seo_title_en, "SEO title", 2);
+  needPair(input.seo_description_zh, input.seo_description_en, "SEO description", 4);
   assertSafePlainText(input.nav_label_zh, "nav_label_zh");
   assertSafePlainText(input.nav_label_en, "nav_label_en");
   assertSafePlainText(input.seo_title_zh, "seo_title_zh");
@@ -311,6 +324,10 @@ function validatePageTextsAndBlocks(input: {
   for (const b of input.blocks) {
     guard(!seenBlockIds.has(b.block_id), "DUPLICATE_BLOCK_ID", `Duplicate block_id '${b.block_id}'.`, 422);
     seenBlockIds.add(b.block_id);
+    needPair(b.heading_zh, b.heading_en, `${b.block_id} heading`);
+    needPair(b.body_zh, b.body_en, `${b.block_id} body`);
+    const bulletCount = Math.max(b.bullets_zh?.length ?? 0, b.bullets_en?.length ?? 0);
+    for (let i=0; i<bulletCount; i++) needPair(b.bullets_zh?.[i]??"",b.bullets_en?.[i]??"", `${b.block_id} bullet ${i+1}`);
     if (b.eyebrow_zh) assertSafePlainText(b.eyebrow_zh, `${b.block_id}.eyebrow_zh`);
     if (b.eyebrow_en) assertSafePlainText(b.eyebrow_en, `${b.block_id}.eyebrow_en`);
     assertSafePlainText(b.heading_zh, `${b.block_id}.heading_zh`);
@@ -326,6 +343,67 @@ function validatePageTextsAndBlocks(input: {
     if (b.secondary_cta_label_en) assertSafePlainText(b.secondary_cta_label_en, `${b.block_id}.secondary_cta_label_en`);
     validateSafeCtaHref(b.secondary_cta_href, `${b.block_id}.secondary_cta_href`);
   }
+}
+
+type CmsDraft = z.infer<typeof updateCmsPageDraftSchema>;
+type CmsTranslationField = {
+  key: string; source: EnabledLocale; target: EnabledLocale; value: string; limit: number;
+  apply: (copy: string) => void;
+};
+
+function missingCmsTranslations(draft: CmsDraft): CmsTranslationField[] {
+  const fields: CmsTranslationField[] = [];
+  const pair = (key: string, zh: unknown, en: unknown, limit: number, set: (side:"zh"|"en", copy:string)=>void) => {
+    const z = typeof zh === "string" ? zh.trim() : "";
+    const e = typeof en === "string" ? en.trim() : "";
+    if (z && !e) fields.push({key,source:"zh-CN",target:"en-US",value:z,limit,apply:copy=>set("en",copy)});
+    if (e && !z) fields.push({key,source:"en-US",target:"zh-CN",value:e,limit,apply:copy=>set("zh",copy)});
+  };
+  for (const [key, max] of [["nav_label",80],["seo_title",180],["seo_description",400]] as const) {
+    pair(key,draft[`${key}_zh`],draft[`${key}_en`],max,(side,copy)=>{draft[`${key}_${side}`]=copy;});
+  }
+  for (const block of draft.blocks) {
+    if (!block.enabled) continue;
+    const prefix = `block_${hash(block.block_id).slice(0,20)}_`;
+    for (const [key,max] of [["eyebrow",120],["heading",240],["body",3000],["cta_label",80],["secondary_cta_label",80]] as const) {
+      pair(prefix+key,block[`${key}_zh`],block[`${key}_en`],max,(side,copy)=>{block[`${key}_${side}`]=copy;});
+    }
+    for (let i=0;i<Math.max(block.bullets_zh?.length??0,block.bullets_en?.length??0);i++) {
+      pair(prefix+`bullet_${i+1}`,block.bullets_zh?.[i],block.bullets_en?.[i],240,(side,copy)=>{
+        const key=`bullets_${side}` as const;
+        const list=block[key]??[];
+        while(list.length<=i) list.push("");
+        list[i]=copy;
+        block[key]=list;
+      });
+    }
+  }
+  return fields;
+}
+
+async function applyApprovedCmsTranslations(db: DB, pageId: string, revision:number, draft:CmsDraft) {
+  const open = missingCmsTranslations(draft);
+  if (!open.length) return 0;
+  const rows = (await db.query<{
+    field_key:string; locale:EnabledLocale; source_locale:EnabledLocale; source_hash:string;
+    source_revision:number; status:string; translated_text:string|null;
+  }>(`select distinct on (field_key, locale) field_key, locale, source_locale, source_hash,
+       source_revision, status, translated_text from i18n_dynamic_translations
+       where entity_type = 'cms_page' and entity_id = $1 and field_key = any($2)
+       order by field_key, locale, revision desc`,[pageId,open.map(field=>field.key)])).rows;
+  const byField = new Map(rows.map(row=>[`${row.field_key}:${row.locale}`,row]));
+  let applied=0;
+  for(const field of open) {
+    const row=byField.get(`${field.key}:${field.target}`);
+    const copy=row?.translated_text?.trim();
+    if (!copy || !row || !["approved","published"].includes(row.status) || row.source_locale!==field.source ||
+        Number(row.source_revision)>revision || row.source_hash!==hash(field.value) ||
+        [...copy].length>field.limit) continue;
+    assertSafePlainText(copy,field.key);
+    field.apply(copy);
+    applied++;
+  }
+  return applied;
 }
 
 async function assertReferencesValidForPublish(
@@ -679,6 +757,8 @@ export async function getCmsPageDetail(db: DB, actor: Actor, pageId: string) {
 export async function saveCmsPageDraft(db: DB, actor: Actor, pageId: string, rawBody: unknown) {
   role(actor, ...CMS_EDITOR_ROLES);
   const input = updateCmsPageDraftSchema.parse(rawBody);
+  guard(!input.apply_approved_translations || input.expected_revision!==undefined,"VERSION_CONFLICT",
+    "Reload the current draft before applying approved translations.",409);
   const existing = await one<Record<string, any>>(db, "select * from cms_pages where id = $1 for update", [pageId]);
   if (input.expected_revision !== undefined) {
     guard(
@@ -688,6 +768,8 @@ export async function saveCmsPageDraft(db: DB, actor: Actor, pageId: string, raw
       409,
     );
   }
+  const appliedTranslations = input.apply_approved_translations
+    ? await applyApprovedCmsTranslations(db,pageId,Number(existing.draft_revision),input) : 0;
   validatePageTextsAndBlocks({
     nav_label_zh: input.nav_label_zh,
     nav_label_en: input.nav_label_en,
@@ -696,7 +778,7 @@ export async function saveCmsPageDraft(db: DB, actor: Actor, pageId: string, raw
     seo_description_zh: input.seo_description_zh,
     seo_description_en: input.seo_description_en,
     blocks: input.blocks,
-  });
+  }, true);
 
   if (input.og_image_asset_id) {
     const media = (
@@ -758,15 +840,43 @@ export async function saveCmsPageDraft(db: DB, actor: Actor, pageId: string, raw
   await audit(db, actor, "cms.page.draft_saved", "cms_page", pageId, {
     slug: updated.slug,
     draft_revision: updated.draft_revision,
+    approved_translations_applied: appliedTranslations,
   });
-  return { page: updated };
+  return { page: updated, approved_translations_applied: appliedTranslations };
 }
 
 export async function requestCmsPageTranslation(db: DB, actor: Actor, pageId: string, rawBody: unknown) {
   role(actor, ...CMS_EDITOR_ROLES);
   const input = cmsTranslateRequestSchema.parse(rawBody);
   guard(input.source_locale !== input.target_locale, "INVALID_REQUEST", "Source and target locales must differ.", 422);
-  const page = await one<Record<string, any>>(db, "select * from cms_pages where id = $1", [pageId]);
+  const page = await one<Record<string, any>>(db, "select * from cms_pages where id = $1 for share", [pageId]);
+  if (input.expected_revision !== undefined) {
+    guard(Number(page.draft_revision)===input.expected_revision,"VERSION_CONFLICT",
+      "Page draft has changed; reload the current draft before requesting translations.",409);
+  }
+  if (input.mode === "auto_missing") {
+    guard(input.expected_revision!==undefined,"VERSION_CONFLICT","Supply the saved draft revision when checking missing translations.",409);
+    const draft = updateCmsPageDraftSchema.parse({
+      nav_group:page.nav_group,nav_order:page.nav_order,
+      nav_label_zh:page.nav_label_zh,nav_label_en:page.nav_label_en,
+      seo_title_zh:page.seo_title_zh,seo_title_en:page.seo_title_en,
+      seo_description_zh:page.seo_description_zh,seo_description_en:page.seo_description_en,
+      blocks:page.draft_blocks,
+    });
+    const missing = missingCmsTranslations(draft);
+    const results: Array<Awaited<ReturnType<typeof requestFieldOrFormTranslation>>> = [];
+    for(const source of ["zh-CN","en-US"] as const) {
+      for(const batch of partitionTranslationFields(missing.filter(field=>field.source===source))) {
+        results.push(await requestFieldOrFormTranslation(db,actor,{
+          mode:"auto_blur", purpose_code:"CMS_TEMPLATE_TRANSLATION_DRAFT", entity_type:"cms_page",entity_id:pageId,
+          source_locale:source,target_locale:source==="zh-CN"?"en-US":"zh-CN",
+          fields:batch.map(field=>({field_key:field.key,source_text:field.value,source_revision:Number(page.draft_revision)})),
+        }));
+      }
+    }
+    return {eligible:missing.length,queued:results.some(result=>result.queued),
+      manual_fallback:results.some(result=>result.manual_fallback)};
+  }
 
   const fields =
     input.fields ??

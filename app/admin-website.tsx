@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Action, ErrorBlock, Field, Form, Panel, request, Select, Table, Tag, text, useLoad } from "./ui";
 import type { Actor } from "../packages/core/common";
+import { useLocale } from "./i18n-client";
 
 type Row = Record<string, any>;
 
@@ -64,6 +65,8 @@ function SelectControl({
 }
 
 export function AdminWebsiteDesk({ actor }: { actor: Actor }) {
+  const { locale } = useLocale();
+  const copy = (en:string,zh:string) => locale==="zh-CN"?zh:en;
   const [tab, setTab] = useState<"pages" | "media" | "seo" | "funnel">("pages");
   const [statusFilter, setStatusFilter] = useState("");
   const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
@@ -137,10 +140,10 @@ export function AdminWebsiteDesk({ actor }: { actor: Actor }) {
     if (tab === "funnel") funnelLoad.reload();
   }
 
-  async function saveDraft(p: Row) {
+  async function saveDraft(p: Row, applyApproved = false) {
     setActionError("");
     const d = currentDraft(p);
-    await request(`/staff/admin/website/pages/${p.id}/draft`, "PUT", {
+    const saved = await request(`/staff/admin/website/pages/${p.id}/draft`, "PUT", {
       expected_revision: Number(p.draft_revision),
       indexable: Boolean(d.indexable),
       nav_group: d.nav_group,
@@ -154,10 +157,30 @@ export function AdminWebsiteDesk({ actor }: { actor: Actor }) {
       og_image_asset_id: d.og_image_asset_id || null,
       blocks: d.blocks,
       structured_refs: d.structured_refs,
-    });
+      apply_approved_translations:applyApproved,
+    }) as Row;
     setDraftState(null);
-    setBanner(`已保存 ${p.slug} 草稿修订。`);
+    const done = applyApproved
+      ? copy(`Draft saved. Applied ${saved.approved_translations_applied} approved translations.`,`草稿已保存，已使用 ${saved.approved_translations_applied} 项批准译文。`)
+      : copy("Draft saved.","草稿已保存。");
+    setBanner(done);
     refreshAll();
+    try {
+      const translation = await request(`/staff/admin/website/pages/${p.id}/translate`,"POST",{
+        mode:"auto_missing",expected_revision:Number(saved.page.draft_revision),
+      }) as Row;
+      if (translation.eligible>0) {
+        const info = translation.queued
+          ? copy("Missing translations were queued for review.","缺失译文已排队，生成后待复核。")
+          : translation.manual_fallback
+            ? copy("Automatic translation is unavailable; manual translation is still available.","自动翻译暂不可用，可继续手工填写。")
+            : copy("Check the translation workspace for ready or pending fields.","请在译文工作台查看已准备或待处理字段。");
+        setBanner(`${done} ${info}`);
+        detailLoad.reload();
+      }
+    } catch {
+      setBanner(`${done} ${copy("Translation could not be checked. Save again to retry without overwriting reviewed copy.","未能检查缺失译文。可再次保存重试，已复核译文不会被覆盖。")}`);
+    }
   }
 
   async function runPreview(p: Row, viewport: "desktop" | "mobile") {
@@ -439,7 +462,8 @@ export function AdminWebsiteDesk({ actor }: { actor: Actor }) {
                   ))}
 
                   <div className="row flexwrap" style={{ gap: 8 }}>
-                    {canEdit && <Action primary run={() => saveDraft(page)}>保存草稿</Action>}
+                    {canEdit && <Action primary run={() => saveDraft(page)}>{copy("Save draft","保存草稿")}</Action>}
+                    {canEdit && <Action run={() => saveDraft(page,true)}>{copy("Fill blank fields with approved translations","用批准译文补齐空白字段")}</Action>}
                     {canEdit && <Action run={() => requestTranslation(page)}>生成翻译建议 (ZH→EN)</Action>}
                     {canEdit && <Action run={() => runPreview(page, "desktop")}>桌面端草稿预览</Action>}
                     {canEdit && <Action run={() => runPreview(page, "mobile")}>移动端草稿预览</Action>}
