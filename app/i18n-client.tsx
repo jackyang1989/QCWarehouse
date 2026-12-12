@@ -5,6 +5,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { t } from "../packages/core/i18n/messages";
 import { localizePublicPath, type EnabledLocale } from "../packages/core/locale-contract";
 import { request } from "./ui";
+import { inquiryEntry } from "./public-inquiry-entry";
 
 import { LocaleContext, useLocale } from "./locale-context";
 export { useLocale } from "./locale-context";
@@ -55,7 +56,10 @@ export function LocaleProvider({
         if (target === pathname) router.refresh();
         else {
           window.dispatchEvent(new CustomEvent("qcw:public-language-switch", {detail: {locale: next}}));
-          router.push(`${target}${search}${hash}`);
+          const suffix = target === "/contact" || target === "/zh/contact"
+            ? inquiryEntry(new URLSearchParams(search)).search
+            : search + hash;
+          router.push(target + suffix);
         }
       }
     } catch {

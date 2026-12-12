@@ -7,6 +7,7 @@ import { localizePublicPath } from "../packages/core/locale-contract";
 import { legalPages, servicePages } from "../packages/core/portal-routes";
 import { useLocale } from "./i18n-client";
 import { PublicModularEstimator } from "./public-estimator";
+import { PLANNED_INQUIRY_ITEMS } from "./public-inquiry-entry";
 import { Empty, ErrorBlock, Panel, Tabs, useLoad } from "./ui";
 import { comparisonQuantity, estimateIntake, estimateLimitText, priceExampleText, publicEstimateHref } from "./public-pricing-display";
 import type { PriceExamples } from "../packages/core/public-commerce";
@@ -994,24 +995,21 @@ export function PublicServiceDetail({
    ========================================================================== */
 const PLANNED_AND_RESTRICTED = [
   {
-    name: "Footwear",
-    nameZh: "鞋靴",
+    ...PLANNED_INQUIRY_ITEMS.footwear,
     status: "Planned",
     tone: "yellow",
     note: "Awaiting outsole flexing, pair-symmetry gauge, and sizing-stick template sign-off. Not open for checkout yet.",
     noteZh: "正在定稿鞋底弯折测试、左右脚对称度及鞋楦尺码标尺模板，暂未开放正式下单。",
   },
   {
-    name: "Bags & Soft Accessories",
-    nameZh: "箱包与软质配饰",
+    ...PLANNED_INQUIRY_ITEMS.bags,
     status: "Planned",
     tone: "yellow",
     note: "Hardware zipper-cycle, strap stitching, and structured gusset measurement templates are in preparation.",
     noteZh: "拉链五金拉合检测、肩带车缝受力及立体箱体包深模板正在测试完善中。",
   },
   {
-    name: "Home & Textile Lifestyle",
-    nameZh: "家居纺织与软装",
+    ...PLANNED_INQUIRY_ITEMS.home,
     status: "Planned",
     tone: "yellow",
     note: "Flat soft-home goods will open after oversized bench surface and folding-return packaging SOPs are finalized.",

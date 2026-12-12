@@ -162,7 +162,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="public-shipping-calculator") content=<PublicShippingCalculator/>;
   else if(route.view==="how-it-works") content=<PublicHowItWorks/>;
   else if(route.view==="faq") content=<FAQ/>;
-  else if(route.view==="public-inquiry") content=<PublicInquiry/>;
+  else if(route.view==="public-inquiry") content=<PublicInquiry actorKind={a?.kind}/>;
   else if(route.view==="public-manual-quote") content=<PublicManualQuotePage token={route.id} locale={locale}/>;
   else if(route.view==="report-guide") content=<ReportGuide/>;
   else if(route.view==="legal") content=<PublicLegal path={canonicalPublicPath}/>;

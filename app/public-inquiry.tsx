@@ -5,6 +5,8 @@ import { useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { localizePublicPath } from "../packages/core/locale-contract";
 import { useLocale } from "./i18n-client";
+import { createEstimateHandoff } from "./public-estimate-entry";
+import { existingOrderSupportPath, INQUIRY_TOPICS, inquiryEntry } from "./public-inquiry-entry";
 import { Empty, ErrorBlock, Form, Panel, request, Tag, text, useLoad } from "./ui";
 
 type StructuredReceipt = {
@@ -31,26 +33,39 @@ type ContactConfig = {
   timezone: string;
 };
 
-const INQUIRY_TOPICS = [
-  { id: "general", inquiryType: "general", labelEn: "General Questions", labelZh: "常规咨询", tag: "GENERAL" },
-  { id: "scope", inquiryType: "complex_scope", labelEn: "Inspection Scope & Checkpoints", labelZh: "质检范围与查验要点", tag: "INSPECTION SCOPE" },
-  { id: "quote", inquiryType: "over_online_limit", labelEn: "Quantity / Custom Quotation (100+ Items)", labelZh: "大批量/定制报价（100+件）", tag: "CUSTOM QUOTATION" },
-  { id: "category", inquiryType: "pre_sales_custom", labelEn: "Category Availability", labelZh: "品类开放咨询", tag: "CATEGORY AVAILABILITY" },
-  { id: "existing", inquiryType: "after_sales", labelEn: "Existing Order Support", labelZh: "现有订单售后", tag: "EXISTING ORDER" },
-] as const;
+type InquiryFields = {
+  company?: string;
+  category?: string;
+  subject?: string;
+  description?: string;
+  quantity?: string;
+};
 
-export function PublicInquiry() {
+// Same-tab, one-hop language handoff only. Never put answers, verification codes,
+// identity, order references or draft credentials in history or browser storage.
+const inquiryHandoff = createEstimateHandoff<{
+  fields: InquiryFields;
+  email: string;
+  receipt?: StructuredReceipt;
+  challenge: string | null;
+  verified: string | null;
+}>();
+
+export function PublicInquiry({ actorKind }: { actorKind?: "staff" | "customer" }) {
   const { locale } = useLocale();
   const isZh = locale === "zh-CN";
   const hrefFor = (base: string) => localizePublicPath(base, locale);
   const searchParams = useSearchParams();
-  const { data, error, reload } = useLoad("/public/inquiry-categories");
+  const entry = inquiryEntry(searchParams);
+  const { topic: selectedTopicObj, item: requestedItem } = entry;
+  const topic = selectedTopicObj.id;
+  const supportPath = existingOrderSupportPath(actorKind);
+  const { data, error, reload } = useLoad(topic === "existing" ? null : "/public/inquiry-categories");
   const contactConfigLoad = useLoad("/public/contact-config");
   const contactConfig = contactConfigLoad.data as ContactConfig | undefined;
 
   const [receipt, setReceipt] = useState<StructuredReceipt>();
-  const [topic, setTopic] = useState<string>("general");
-  const [sampleCount, setSampleCount] = useState<string>("1");
+  const [fields, setFields] = useState<InquiryFields>({});
   const [emailInput, setEmailInput] = useState<string>("");
   const [verifyChallengeId, setVerifyChallengeId] = useState<string | null>(null);
   const [verifyCode, setVerifyCode] = useState<string>("");
@@ -60,21 +75,48 @@ export function PublicInquiry() {
   const [verifyMsg, setVerifyMsg] = useState<string | null>(null);
   const submission = useRef<{ payload: string; key: string }>(null);
 
+  const intentKey = (actorKind ?? "visitor") + ":" + entry.search;
+  const mounted = useRef(false);
   useEffect(() => {
-    const paramTopic = searchParams.get("topic");
-    if (paramTopic && INQUIRY_TOPICS.some((t) => t.id === paramTopic)) {
-      setTopic(paramTopic);
+    if (mounted.current) return;
+    mounted.current = true;
+    const saved = inquiryHandoff.take(locale, intentKey);
+    if (saved) {
+      setFields(saved.fields);
+      setEmailInput(saved.email);
+      setReceipt(saved.receipt);
+      setVerifyChallengeId(saved.challenge);
+      setVerifiedChallengeId(saved.verified);
     }
-    const paramQty = searchParams.get("qty");
-    if (paramQty && Number(paramQty) >= 1) {
-      setSampleCount(String(Math.floor(Number(paramQty))));
-    } else if (paramTopic === "quote") {
-      setSampleCount("120");
-    }
-  }, [searchParams]);
+  }, [intentKey, locale]);
 
-  const requestedItem = searchParams.get("item");
-  const selectedTopicObj = INQUIRY_TOPICS.find((t) => t.id === topic) ?? INQUIRY_TOPICS[0];
+  useEffect(() => {
+    const save = (event: Event) => {
+      const target = (event as CustomEvent).detail?.locale;
+      if (target !== "en-US" && target !== "zh-CN") return;
+      if (target === locale || topic === "existing") return;
+      inquiryHandoff.stage(target, intentKey, {
+        fields, email: emailInput, receipt, challenge: verifyChallengeId, verified: verifiedChallengeId,
+      });
+    };
+    window.addEventListener("qcw:public-language-switch", save);
+    return () => window.removeEventListener("qcw:public-language-switch", save);
+  }, [locale, topic, intentKey, fields, emailInput, receipt, verifyChallengeId, verifiedChallengeId]);
+
+  useEffect(() => {
+    const { pathname, search, hash } = window.location;
+    if ((pathname === "/contact" || pathname === "/zh/contact") && searchParams.toString() === new URLSearchParams(search).toString()
+      && (search !== entry.search || hash)) {
+      window.history.replaceState(null, "", pathname + entry.search);
+    }
+  }, [entry.search, searchParams]);
+
+  function chooseTopic(next: typeof topic) {
+    if (next === topic) return;
+    const target = inquiryEntry(searchParams, next);
+    window.history.pushState(null, "", hrefFor("/contact") + target.search);
+  }
+
   const supportEmail = contactConfig?.support_email ?? "support@qcwarehouse.com";
   const showWhatsApp = Boolean(
     contactConfig?.whatsapp_enabled &&
@@ -208,7 +250,8 @@ export function PublicInquiry() {
             key={item.id}
             type="button"
             className={`pub-filter-pill${topic === item.id ? " active" : ""}`}
-            onClick={() => setTopic(item.id)}
+            aria-pressed={topic === item.id}
+            onClick={() => chooseTopic(item.id)}
           >
             {isZh ? item.labelZh : item.labelEn}
           </button>
@@ -217,7 +260,22 @@ export function PublicInquiry() {
 
       <div className="detail-layout">
         <div>
-          {receipt ? (
+          {selectedTopicObj.id === "existing" ? (
+            <Panel title={isZh ? selectedTopicObj.labelZh : selectedTopicObj.labelEn}>
+              {supportPath ? <>
+                <p>{actorKind === "customer"
+                  ? (isZh ? "请在客服中心选择关联订单，提交问题或查看已有工单。" : "Select an order in your support center to open a case or follow up on an existing one.")
+                  : (isZh ? "请先登录下单时使用的客户账号，再选择对应订单。请勿在公开咨询中填写订单号或个人资料。" : "Sign in with the customer account you used to place the order, then select it in the support center. Keep order numbers and private details out of public inquiries.")}</p>
+                <Link className="button primary" href={supportPath} prefetch={false}>
+                  {actorKind === "customer"
+                    ? (isZh ? "进入我的客服中心" : "Open my support center")
+                    : (isZh ? "登录后联系订单客服" : "Sign in for order support")}
+                </Link>
+              </> : <p>{isZh
+                ? "当前是员工会话。请使用您的客户账号登录后查看自己的订单和工单。"
+                : "You are signed in as a staff member. Use your customer account to access your own orders and cases."}</p>}
+            </Panel>
+          ) : receipt ? (
             <Panel title={isZh ? "咨询已登记" : "Inquiry Recorded"}>
               <div className="row flexwrap" style={{ gap: 8, marginBottom: 10 }}>
                 <Tag tone="green">{receipt.public_no}</Tag>
@@ -236,6 +294,8 @@ export function PublicInquiry() {
                   className="button sm"
                   onClick={() => {
                     setReceipt(undefined);
+                    setFields({});
+                    setVerifyDemoCode(null);
                     setVerifyChallengeId(null);
                     setVerifiedChallengeId(null);
                     setVerifyCode("");
@@ -250,7 +310,7 @@ export function PublicInquiry() {
               </div>
             </Panel>
           ) : (
-            <Panel title={`${isZh ? "提交咨询" : "Submit Inquiry"} — ${isZh ? selectedTopicObj.labelZh : selectedTopicObj.labelEn}`}>
+            <Panel title={`${isZh ? "提交咨询" : "Submit Inquiry"} · ${isZh ? selectedTopicObj.labelZh : selectedTopicObj.labelEn}`}>
               {error && (
                 <>
                   <ErrorBlock error={error} />
@@ -264,7 +324,9 @@ export function PublicInquiry() {
                 !error &&
                 (data.categories.length ? (
                   <Form
-                    label={isZh ? "提交售前咨询并获取编号" : "Submit Commercial Inquiry"}
+                    label={topic === "general"
+                      ? (isZh ? "提交常规咨询并获取编号" : "Submit general inquiry")
+                      : (isZh ? "提交售前咨询并获取编号" : "Submit Commercial Inquiry")}
                     run={async (f) => {
                       const rawCompany = text(f, "company").trim();
                       const rawSubject = text(f, "subject").trim();
@@ -315,13 +377,18 @@ export function PublicInquiry() {
                           value={emailInput}
                           onChange={(e) => {
                             setEmailInput(e.target.value);
+                            setVerifyChallengeId(null);
                             setVerifiedChallengeId(null);
+                            setVerifyCode("");
+                            setVerifyDemoCode(null);
+                            setVerifyMsg(null);
                           }}
                         />
                       </label>
                       <label>
                         {isZh ? "相关商品类目" : "Closest product category"}
-                        <select name="category_id" required defaultValue={data.categories[0]?.id ?? ""}>
+                        <select name="category_id" required value={fields.category ?? data.categories[0]?.id ?? ""}
+                          onChange={(e) => setFields({ ...fields, category: e.target.value })}>
                           {data.categories.map((c: { id: string; label: string }) => (
                             <option key={c.id} value={c.id}>{c.label}</option>
                           ))}
@@ -336,14 +403,16 @@ export function PublicInquiry() {
                           max={100000}
                           step={1}
                           required
-                          value={sampleCount}
-                          onChange={(e) => setSampleCount(e.target.value)}
+                          value={fields.quantity ?? entry.quantity}
+                          onChange={(e) => setFields({ ...fields, quantity: e.target.value })}
                         />
                       </label>
                       <label>
                         {isZh ? "品牌 / 店铺名称（选填）" : "Brand / store name (optional)"}
                         <input
                           name="company"
+                          value={fields.company ?? ""}
+                          onChange={(e) => setFields({ ...fields, company: e.target.value })}
                           type="text"
                           maxLength={120}
                           placeholder={isZh ? "例如：独立品牌 / Shopify 店铺名" : "Your company or Shopify store"}
@@ -398,7 +467,8 @@ export function PublicInquiry() {
                         required
                         minLength={2}
                         maxLength={150}
-                        defaultValue={isZh ? `${selectedTopicObj.labelZh}` : `${selectedTopicObj.labelEn}`}
+                        value={fields.subject ?? (isZh ? selectedTopicObj.labelZh : selectedTopicObj.labelEn)}
+                        onChange={(e) => setFields({ ...fields, subject: e.target.value })}
                       />
                     </label>
 
@@ -409,11 +479,10 @@ export function PublicInquiry() {
                         required
                         minLength={4}
                         maxLength={2000}
-                        defaultValue={
-                          requestedItem
-                            ? (isZh ? `咨询品类开通状态与质检可行性：${requestedItem}。 ` : `Inquiring about category readiness and inspection feasibility for: ${requestedItem}. `)
-                            : ""
-                        }
+                        value={fields.description ?? (requestedItem
+                          ? (isZh ? `咨询品类开通状态与质检可行性：${requestedItem.nameZh}。 ` : `Inquiring about category readiness and inspection feasibility for: ${requestedItem.name}. `)
+                          : "")}
+                        onChange={(e) => setFields({ ...fields, description: e.target.value })}
                         placeholder={
                           isZh
                             ? "请说明商品品类、预计数量、重点核验尺寸/工艺及期望交付时间…"
