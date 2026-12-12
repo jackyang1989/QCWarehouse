@@ -61,36 +61,38 @@ export const FINANCE_PERIOD_CTES = `
       ))
   ),
   legacy_events AS (
-    SELECT 'receipt' AS kind, c.id AS charge_id, p.funds_received_at AS event_at, upper(p.currency) AS currency,
-      coalesce(p.received_amount_cents, p.amount_cents)::bigint AS cents,
-      CASE
-        WHEN s.fee_minor IS NOT NULL AND upper(s.currency) = upper(p.currency) THEN s.fee_minor::bigint
-        WHEN s.fee_minor IS NOT NULL AND s.exchange_rate > 0 THEN round(s.fee_minor / s.exchange_rate)::bigint
-        WHEN p.provider = 'paypal_manual' AND p.verified_at IS NOT NULL THEN p.fee_amount_cents::bigint
-        WHEN p.provider = 'demo' THEN 0::bigint
-      END AS fee_cents
-    FROM payments p JOIN eligible_charges c ON c.id = p.charge_item_id
-    LEFT JOIN LATERAL (
-      SELECT ps.fee_minor, ps.currency, ps.exchange_rate FROM payment_settlements ps
-      WHERE ps.payment_id = p.id ORDER BY ps.settled_at DESC NULLS LAST, ps.provider_transaction_id LIMIT 1
-    ) s ON true
-    WHERE p.state IN ('succeeded', 'partially_refunded', 'refunded')
-    UNION ALL
-    SELECT 'refund', c.id, r.succeeded_at, upper(p.currency), r.amount_cents, NULL
-    FROM refunds r JOIN payments p ON p.id = r.payment_id
-    JOIN eligible_charges c ON c.id = p.charge_item_id
-    WHERE r.state = 'succeeded'
+    SELECT CASE WHEN p.movement_cents < 0 THEN 'refund' ELSE 'receipt' END AS kind,
+      c.id AS charge_id, p.movement_at AS event_at, p.currency, abs(p.movement_cents)::bigint AS cents,
+      p.fee_cents, p.net_cents, p.provider_ref
+    FROM payment_cash_movements p JOIN eligible_charges c ON c.id = p.anchor_id
+    WHERE NOT p.secondary
   ),
-  secondary_refunds AS (
-    SELECT r.* FROM billing_refunds r JOIN secondary_intents p ON p.id = r.payment_intent_id
-    WHERE r.state = 'succeeded'
+  secondary_events AS (
+    SELECT m.* FROM payment_cash_movements m JOIN secondary_intents p ON p.id=m.id
+    WHERE m.secondary
+  ),
+  secondary_allocated AS (
+    SELECT m.source_kind, m.source_id, m.movement_at AS event_at, m.fee_cents, m.movement_cents,
+      m.provider_ref, a.obligation_id, a.allocated_cents AS cents
+    FROM secondary_events m
+    JOIN billing_payment_allocations a ON a.payment_intent_id=m.source_id AND m.source_kind='billing_payment_intent_id'
+    UNION ALL
+    SELECT m.source_kind, m.source_id, m.movement_at, m.fee_cents, m.movement_cents,
+      m.provider_ref, a.obligation_id, a.allocated_cents
+    FROM secondary_events m
+    JOIN billing_refund_allocations a ON a.refund_id=m.source_id AND m.source_kind='billing_refund_id'
   ),
   secondary_legs AS (
-    SELECT 'receipt' AS kind, a.obligation_id, p.received_at AS event_at, a.allocated_cents AS cents
-    FROM billing_payment_allocations a JOIN secondary_intents p ON p.id = a.payment_intent_id
-    UNION ALL
-    SELECT 'refund', a.obligation_id, r.succeeded_at, a.allocated_cents
-    FROM billing_refund_allocations a JOIN secondary_refunds r ON r.id = a.refund_id
+    -- Difference of rounded cumulative amounts conserves every fee cent even
+    -- across several orders and handles negative fee credits symmetrically.
+    SELECT CASE WHEN movement_cents < 0 THEN 'refund' ELSE 'receipt' END AS kind,
+      obligation_id, event_at, cents,
+      (round(running * fee_cents::numeric / abs(movement_cents))
+        - round((running-cents) * fee_cents::numeric / abs(movement_cents)))::bigint AS fee_cents, provider_ref
+    FROM (
+      SELECT a.*, sum(cents) OVER (PARTITION BY source_kind, source_id ORDER BY obligation_id) AS running
+      FROM secondary_allocated a
+    ) parts
   ),
   residuals AS (
     -- Old obligation totals without an allocation retain their lifetime amounts, with no invented event date.
@@ -115,23 +117,21 @@ export const FINANCE_PERIOD_CTES = `
     ) rf ON true
   ),
   historical_legs AS (
-    SELECT 'legacy_receipt' AS kind, obligation_id, NULL::timestamptz AS event_at, undated_paid AS cents
+    SELECT 'legacy_receipt' AS kind, obligation_id, NULL::timestamptz AS event_at, undated_paid AS cents, NULL::bigint AS fee_cents, NULL::text AS provider_ref
     FROM residuals WHERE undated_paid > 0
     UNION ALL
-    SELECT 'refund', obligation_id, NULL, undated_refunds FROM residuals WHERE undated_refunds > 0
+    SELECT 'refund', obligation_id, NULL, undated_refunds, NULL, NULL FROM residuals WHERE undated_refunds > 0
   ),
   cash_events AS (
-    SELECT kind, event_at, currency, cents, fee_cents FROM legacy_events
+    SELECT kind, event_at, currency, cents, fee_cents, net_cents, provider_ref FROM legacy_events
     UNION ALL
-    SELECT 'receipt', p.received_at, upper(p.currency), coalesce(p.received_amount_cents, p.amount_cents), NULL
-    FROM secondary_intents p
+    SELECT CASE WHEN movement_cents < 0 THEN 'refund' ELSE 'receipt' END,
+      movement_at, currency, abs(movement_cents), fee_cents, net_cents, provider_ref FROM secondary_events
     UNION ALL
-    SELECT 'refund', r.succeeded_at, upper(r.currency), r.amount_cents, NULL FROM secondary_refunds r
-    UNION ALL
-    SELECT h.kind, h.event_at, upper(ob.currency), h.cents, NULL
+    SELECT h.kind, h.event_at, upper(ob.currency), h.cents, NULL, NULL, NULL
     FROM historical_legs h JOIN obligations ob ON ob.id = h.obligation_id
     UNION ALL
-    SELECT 'waiver', ob.waived_at, upper(ob.currency), ob.waived_cents, NULL
+    SELECT 'waiver', ob.waived_at, upper(ob.currency), ob.waived_cents, NULL, NULL, NULL
     FROM obligations ob WHERE ob.waived_cents > 0
   )`;
 
@@ -142,7 +142,7 @@ export function inFinancePeriod(timestamp: string) {
 
 export async function getPeriodFinanceFacts(db: DB, args: readonly [boolean, string | null, string | null, string | null]) {
   const { rows: [facts] } = await db.query<{
-    cash: Array<{ kind: string; currency: string; cents: number; fees: number; unknown_fees: number }>;
+    cash: Array<{ kind: string; currency: string; cents: number; fees: number; unknown_fees: number; settled_net: number | null; pending_settlements: number }>;
     purposes: Array<{ purpose: string; currency: string; cents: number }>;
     balances: Array<{ currency: string; cents: number; unknown_count: number }>;
     undated_cash: number;
@@ -151,7 +151,10 @@ export async function getPeriodFinanceFacts(db: DB, args: readonly [boolean, str
     `WITH ${FINANCE_PERIOD_CTES},
     cash_summary AS (
       SELECT kind, currency, sum(cents) AS cents, coalesce(sum(fee_cents), 0) AS fees,
-        count(*) FILTER (WHERE kind = 'receipt' AND fee_cents IS NULL) AS unknown_fees
+        count(*) FILTER (WHERE (kind='receipt' OR kind='refund' AND provider_ref IS NOT NULL)
+          AND fee_cents IS NULL) AS unknown_fees,
+        sum(net_cents) AS settled_net,
+        count(*) FILTER (WHERE kind IN ('receipt','refund') AND net_cents IS NULL) AS pending_settlements
       FROM cash_events WHERE ${inFinancePeriod("event_at")} GROUP BY kind, currency
     ),
     purpose_summary AS (

@@ -279,11 +279,13 @@ async function consolidateAndPackCartons(args: {
 async function deliverStripeBillingWebhook(intentId: string, amountCents: number, merchantId = primaryMerchantId) {
   const stripeEvent = {
     id: `evt_w65_${randomUUID()}`,
+    livemode: false,
     created: Math.floor(Date.now() / 1000),
     type: "checkout.session.completed",
     data: {
       object: {
-        id: `cs_w65_${randomUUID()}`,
+        id: (await pool.query<{ provider_ref: string }>(
+          "SELECT provider_ref FROM billing_payment_intents WHERE id=$1", [intentId])).rows[0]!.provider_ref,
         payment_status: "paid",
         amount_total: amountCents,
         currency: "usd",
@@ -974,11 +976,14 @@ test("T65-4: Partial handover flags dispute/refund manual risk review, blocks al
   // Deliver Stripe refund.updated ('succeeded') webhook -> transitions obligation to 'partially_refunded' & keeps dispatch re-locked
   const refundWebhook = {
     id: `evt_ref_w65_${randomUUID()}`,
+    livemode: false,
     created: Math.floor(Date.now() / 1000),
     type: "refund.updated",
     data: {
       object: {
         id: `re_w65_${randomUUID()}`,
+        amount: Number(refReq.body.refund.amount_cents),
+        currency: String(refReq.body.refund.currency).toLowerCase(),
         status: "succeeded",
         payment_intent: (
           await pool.query<{ provider_payment_intent_id: string }>(`SELECT provider_payment_intent_id FROM billing_payment_intents WHERE id = $1`, [intentId])

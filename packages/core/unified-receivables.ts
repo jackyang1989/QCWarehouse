@@ -2,9 +2,9 @@ import Stripe from "stripe";
 import { z } from "zod";
 import type { DB } from "../db";
 import { appOrigin, requireCustomerActive, requireStaffMfa } from "./auth";
-import { audit, code, guard, isDemo, lock, one, organization, uuid, type Actor } from "./common";
-import { stripeSettingsFromDb } from "./integrations";
-import { isProviderDisputeClosed } from "./payments";
+import { Problem, audit, code, guard, isDemo, lock, one, organization, uuid, type Actor } from "./common";
+import { stripeCheckoutMode, stripeSettingsFromDb } from "./integrations";
+import { acceptStripeDisputeTransition, isProviderDisputeClosed } from "./payments";
 import {
   createStripeClient,
   resolveMerchantStripeCredentials,
@@ -965,6 +965,77 @@ export async function createSecondaryBillingStatement(
   return { statement, items: obs };
 }
 
+/** Expire reservations atomically with their links and reminders. Do not call Stripe
+ * while holding this multi-tenant sweep transaction; the outbox owns remote closure. */
+export async function expireDueSecondaryStatements(db: DB): Promise<boolean> {
+  const due = await db.query<{ id: string; org_id: string }>(
+    `SELECT id, org_id FROM billing_statements
+     WHERE state = 'open' AND expires_at <= clock_timestamp() ORDER BY expires_at, id LIMIT 100`,
+  );
+  let changed = false;
+  for (const st of due.rows) {
+    const held = await one<{ ok: boolean }>(db,
+      "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) ok", ["org:" + st.org_id]);
+    if (!held.ok) continue;
+    const closed = await db.query(
+      `UPDATE billing_statements SET state='expired', updated_at=now()
+       WHERE id=$1 AND state='open' AND expires_at <= clock_timestamp()`, [st.id]);
+    if (!closed.rowCount) continue;
+    changed = true;
+    await db.query("UPDATE billing_statement_items SET is_active=false WHERE statement_id=$1", [st.id]);
+    await invalidatePaymentLinksAndRemindersForStatement(db, st.id, "expired");
+    await audit(db, null, "secondary_statement_expired", "billing_statement", st.id);
+  }
+  // A Stripe session lasts at most 24h; the statement itself may remain valid longer.
+  const sessions = await db.query(
+    `UPDATE billing_payment_intents SET state='canceled', checkout_stop_reason='session_deadline', updated_at=now()
+     WHERE id IN (SELECT id FROM billing_payment_intents WHERE provider='stripe'
+       AND checkout_expires_at <= clock_timestamp() AND state='requires_payment'
+       ORDER BY checkout_expires_at, id LIMIT 100 FOR UPDATE SKIP LOCKED)`);
+  return changed || Boolean(sessions.rowCount);
+}
+
+export async function closeSecondaryStripeCheckout(db: DB, id: string) {
+  const row = await one(db, "SELECT * FROM billing_payment_intents WHERE id=$1", [id]);
+  if (row.state !== "canceled" || row.confirmed_by_server) return;
+  const mode = stripeCheckoutMode(row.provider_ref);
+  guard(!isDemo() && !row.provider_data.demo && row.provider === "stripe" &&
+    mode && (mode === "live") === (row.environment === "live"),
+    "PAYMENT_MODE_MISMATCH", "Checkout and original provider environment do not match.", 409);
+  const creds = await resolveMerchantStripeCredentials(db, {
+    merchantInstanceId: row.merchant_instance_id, mode, forNewCheckout: false,
+  });
+  guard(creds.available && creds.key && creds.mode === mode && creds.merchantInstanceId === row.merchant_instance_id,
+    "ORIGINAL_MERCHANT_UNAVAILABLE", "Original checkout merchant unavailable.", 503);
+  const stripe = createStripeClient(creds.key);
+  const session = await stripe.checkout.sessions.retrieve(row.provider_ref);
+  guard(session.id === row.provider_ref && session.livemode === (mode === "live") &&
+    session.metadata?.billing_intent_id === id && session.metadata.billing_statement_id === row.statement_id &&
+    session.metadata.merchant_instance_id === row.merchant_instance_id && session.metadata.org_id === row.org_id &&
+    (!session.metadata.legal_entity_id || session.metadata.legal_entity_id === row.legal_entity_id) &&
+    session.amount_total === row.amount_cents && session.currency?.toUpperCase() === row.currency,
+    "PAYMENT_MISMATCH", "The provider session does not match the original secondary payment.", 409);
+  if (session.status === "complete") {
+    // Never invent a receipt timestamp from the worker clock. A verified paid
+    // event (not a browser return or a completed-but-unpaid session) must decide.
+    await db.query(
+      `INSERT INTO tickets (id, public_no, org_id, category, subject, details)
+       SELECT $1,$2,$3,'payment_refund','Completed checkout awaiting provider confirmation',$4::jsonb
+       WHERE NOT EXISTS (SELECT 1 FROM billing_payment_intents WHERE id=$5 AND confirmed_by_server)`,
+      [uuid(), code("PAY-"), row.org_id, { payment_intent_id: id, statement_id: row.statement_id,
+        reason: "completed_pending_webhook" }, id]);
+    await audit(db, null, "secondary_checkout_pending_webhook", "billing_payment_intent", id);
+    return;
+  }
+  guard(session.status === "open" || session.status === "expired",
+    "CHECKOUT_EXPIRY_UNCONFIRMED", "Cannot verify the checkout status.", 503);
+  const closed = session.status === "expired" ? session :
+    await stripe.checkout.sessions.expire(session.id, {}, { idempotencyKey: "billing-checkout-expire:" + id });
+  guard(closed.id === session.id && closed.status === "expired",
+    "CHECKOUT_EXPIRY_UNCONFIRMED", "Provider checkout closure not confirmed.", 503);
+  await audit(db, null, "secondary_checkout_closed", "billing_payment_intent", id, { provider_ref: session.id });
+}
+
 export async function cancelOrExpireSecondaryStatement(
   db: DB,
   actor: Actor,
@@ -1109,6 +1180,10 @@ export async function initiateSecondaryStatementCheckout(
     );
   }
 
+  await db.query(
+    `UPDATE billing_payment_intents SET state='canceled', checkout_stop_reason='session_deadline', updated_at=now()
+     WHERE statement_id=$1 AND provider='stripe' AND state='requires_payment'
+       AND checkout_expires_at <= clock_timestamp()`, [st.id]);
   const existingOpen = (
     await db.query<Record<string, unknown>>(
       `SELECT * FROM billing_payment_intents WHERE statement_id = $1 AND state IN ('requires_payment', 'processing') LIMIT 1`,
@@ -1139,13 +1214,14 @@ export async function initiateSecondaryStatementCheckout(
       "A recorded PayPal manual receipt is awaiting finance verification for this statement.",
       409,
     );
-    await db.query(`UPDATE billing_payment_intents SET state = 'canceled', updated_at = now() WHERE id = $1`, [
+    await db.query(`UPDATE billing_payment_intents SET state = 'canceled', checkout_stop_reason = 'method_switched', updated_at = now() WHERE id = $1`, [
       existingOpen.id,
     ]);
   }
 
   const intentId = uuid();
   let checkoutUrl: string | null = null;
+  let checkoutExpirySec: number | null = null;
   let providerRef: string | null = null;
   let envLabel: "sandbox" | "live" = "sandbox";
   let providerData: Record<string, unknown> = {};
@@ -1153,6 +1229,7 @@ export async function initiateSecondaryStatementCheckout(
   if (input.provider === "stripe") {
     if (isDemo()) {
       checkoutUrl = options?.demoCheckoutUrl ?? `${appOrigin()}/checkout/demo-billing/${intentId}`;
+      providerRef = `demo_bill_${intentId}`;
       providerData = { demo: true, checkout_url: checkoutUrl };
     } else {
       const globalCfg = await stripeSettingsFromDb(db);
@@ -1174,11 +1251,15 @@ export async function initiateSecondaryStatementCheckout(
         503,
       );
       envLabel = creds.environment ?? "sandbox";
+      checkoutExpirySec = Math.min(Math.floor(st.expires_at.getTime() / 1000), Math.floor(Date.now() / 1000) + 86400);
+      guard(checkoutExpirySec >= Math.ceil(Date.now() / 1000) + 1830, "QUOTE_EXPIRED",
+        "Too little time remains for a Stripe checkout; request a fresh billing statement.", 409);
       const stripe = createStripeClient(creds.key, { timeout: 10_000, maxNetworkRetries: 1 });
       const sess = await stripe.checkout.sessions.create(
         {
           mode: "payment",
           client_reference_id: st.id,
+          expires_at: checkoutExpirySec,
           metadata: {
             billing_intent_id: intentId,
             billing_statement_id: st.id,
@@ -1192,6 +1273,7 @@ export async function initiateSecondaryStatementCheckout(
               billing_statement_id: st.id,
               org_id: st.org_id,
               merchant_instance_id: st.merchant_instance_id,
+              legal_entity_id: st.legal_entity_id,
             },
           },
           line_items: [
@@ -1219,8 +1301,8 @@ export async function initiateSecondaryStatementCheckout(
     db,
     `INSERT INTO billing_payment_intents (
        id, statement_id, org_id, provider, environment, merchant_instance_id, legal_entity_id,
-       currency, amount_cents, state, provider_ref, manual_state, payer_email, idempotency_key, provider_data
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'requires_payment',$10,$11,$12,$13,$14::jsonb)
+       currency, amount_cents, state, provider_ref, manual_state, payer_email, idempotency_key, provider_data, checkout_expires_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'requires_payment',$10,$11,$12,$13,$14::jsonb,to_timestamp($15))
      RETURNING *`,
     [
       intentId,
@@ -1237,6 +1319,7 @@ export async function initiateSecondaryStatementCheckout(
       input.payer_email ?? null,
       `${st.id}:${idempotencyKey}`,
       canonicalJson(providerData),
+      checkoutExpirySec,
     ],
   );
 
@@ -1279,11 +1362,19 @@ export async function settleSecondaryBillingIntent(
     currency: "USD" | "CNY";
     amount_cents: number;
     state: PaymentIntentContract["state"];
+    checkout_stop_reason: string | null;
+    checkout_expires_at: Date | null;
+    provider_ref: string | null;
+    provider_payment_intent_id: string | null;
+    reconciliation_reason: string | null;
     provider_data: Record<string, unknown>;
   }>(db, `SELECT * FROM billing_payment_intents WHERE id = $1 FOR UPDATE`, [params.paymentIntentId]);
 
   if (["succeeded", "partially_refunded", "refunded"].includes(intent.state)) {
-    return { idempotent: true, intent_id: intent.id, reconciled_only: false };
+    guard(intent.provider_ref === params.providerRef &&
+      (!params.providerPaymentIntentId || intent.provider_payment_intent_id === params.providerPaymentIntentId),
+      "PAYMENT_MISMATCH", "A different transaction cannot replace a confirmed receipt.", 409);
+    return { idempotent: true, intent_id: intent.id, reconciled_only: Boolean(intent.reconciliation_reason) };
   }
 
   guard(
@@ -1307,7 +1398,8 @@ export async function settleSecondaryBillingIntent(
 
   const siblingStates = (
     await db.query<{ state: PaymentIntentContract["state"] }>(
-      `SELECT state FROM billing_payment_intents WHERE statement_id = $1 AND id <> $2`,
+      `SELECT state FROM billing_payment_intents p WHERE statement_id = $1 AND id <> $2
+         AND EXISTS (SELECT 1 FROM billing_payment_allocations a WHERE a.payment_intent_id = p.id)`,
       [st.id, intent.id],
     )
   ).rows.map((r) => r.state);
@@ -1323,11 +1415,23 @@ export async function settleSecondaryBillingIntent(
     )
   ).rows;
 
-  const hasExpiredQuote = obs.some((o) => o.quote_expires_at && o.quote_expires_at.getTime() <= Date.now());
-  const isExpired = st.expires_at.getTime() <= Date.now() || hasExpiredQuote;
+  const receivedSec = params.confirmedAtSec ?? Math.floor(Date.now() / 1000);
+  guard(Number.isFinite(receivedSec) && receivedSec > 0, "PAYMENT_MISMATCH", "Invalid receipt time.", 409);
+  const receivedMs = receivedSec * 1000;
+  const isExpired = st.expires_at.getTime() <= receivedMs ||
+    (intent.checkout_expires_at && intent.checkout_expires_at.getTime() <= receivedMs) ||
+    obs.some((o) => o.quote_expires_at && o.quote_expires_at.getTime() <= receivedMs);
+  // A delayed webhook may follow the automatic expiry sweep. Recover only the
+  // exact original reservation, never a cancelled/replaced/voided obligation.
+  const recoverExpired = st.state === "expired" && st.expires_at.getTime() <= Date.now() && !isExpired &&
+    !(await db.query(`SELECT 1 FROM billing_statement_items
+      WHERE obligation_id=ANY($1::uuid[]) AND statement_id<>$2 AND is_active LIMIT 1`,
+      [obs.map((o) => o.id), st.id])).rowCount;
+  const canceledAttempt = intent.state === "canceled" &&
+    !["provider_expired", "session_deadline", "expired"].includes(intent.checkout_stop_reason ?? "");
   const competingSucceeded = siblingStates.some((s) => ["succeeded", "partially_refunded", "refunded"].includes(s));
   const anySettled = obs.some(
-    (o) => !o.item_is_active || Boolean(o.applied_payment_intent_id) || Boolean(o.free_authorization) || o.state !== "open",
+    (o) => (!o.item_is_active && !recoverExpired) || Boolean(o.applied_payment_intent_id) || Boolean(o.free_authorization) || Boolean(o.voided_at) || o.state !== "open",
   );
 
   await db.query(
@@ -1345,18 +1449,19 @@ export async function settleSecondaryBillingIntent(
       intent.id,
       params.providerRef,
       params.providerPaymentIntentId ?? null,
-      params.confirmedAtSec ?? null,
+      receivedSec,
       params.verifiedBy ?? null,
       canonicalJson(params.details ?? {}),
     ],
   );
 
-  if (st.state !== "open" || isExpired || competingSucceeded || anySettled) {
+  if ((st.state !== "open" && !recoverExpired) || canceledAttempt || isExpired || competingSucceeded || anySettled) {
     const reasonCode = isExpired
       ? "statement_expired_late_payment"
       : competingSucceeded || anySettled
         ? "concurrent_duplicate_payment"
-        : `statement_in_${st.state}_state`;
+        : canceledAttempt && st.state === "open" ? "canceled_attempt_paid" : `statement_in_${st.state}_state`;
+    await db.query("UPDATE billing_payment_intents SET reconciliation_reason=$2 WHERE id=$1", [intent.id, reasonCode]);
     await db.query(
       `INSERT INTO tickets (id, public_no, org_id, order_id, category, subject, details)
        VALUES ($1, $2, $3, $4, 'payment_refund', 'Reconcile late or competing secondary billing payment', $5::jsonb)`,
@@ -1382,6 +1487,10 @@ export async function settleSecondaryBillingIntent(
     return { idempotent: false, intent_id: intent.id, reconciled_only: true, reason: reasonCode };
   }
 
+  if (recoverExpired) {
+    await db.query("UPDATE billing_statement_items SET is_active=true WHERE statement_id=$1", [st.id]);
+    await audit(db, null, "secondary_ontime_payment_recovered", "billing_statement", st.id, { received_at: receivedSec });
+  }
   const intentContract: PaymentIntentContract = {
     id: intent.id,
     orgId: intent.org_id,
@@ -1432,9 +1541,9 @@ export async function settleSecondaryBillingIntent(
 
   await db.query(
     `UPDATE billing_statements
-     SET state = 'paid', applied_payment_intent_id = $2, paid_at = now(), updated_at = now()
+     SET state = 'paid', applied_payment_intent_id = $2, paid_at = to_timestamp($3), updated_at = now()
      WHERE id = $1`,
-    [st.id, intent.id],
+    [st.id, intent.id, receivedSec],
   );
   await db.query(
     `UPDATE billing_payment_intents SET state = 'canceled', updated_at = now()
@@ -1628,7 +1737,7 @@ export async function verifySecondaryPaypalManualPayment(
     paymentIntentId: intent.id,
     providerRef: intent.external_transaction_id ?? `pp_manual_${intent.id}`,
     confirmedByServerWebhookOrFinance: true,
-    confirmedAtSec: Math.floor(Date.now() / 1000),
+    confirmedAtSec: intent.provider_data.paypal_received_at ? Date.parse(intent.provider_data.paypal_received_at) / 1000 : Math.floor(Date.now() / 1000),
     verifiedBy: actor.id,
     details: {
       verified_by: actor.id,
@@ -1648,6 +1757,19 @@ export async function requestSecondaryBillingRefund(
 ) {
   await requireStaffPermission(db, actor, "finance.refund_request");
   const input = requestBillingRefundSchema.parse(rawInput ?? {});
+  return reserveSecondaryRefund(db, actor, paymentIntentId, input);
+}
+
+// Provider-originated refunds are already external facts. They reserve the same
+// cents, but never masquerade as a staff decision or enqueue a second refund.
+async function reserveSecondaryRefund(
+  db: DB,
+  actor: Actor | null,
+  paymentIntentId: string,
+  input: z.infer<typeof requestBillingRefundSchema>,
+  providerRef?: string,
+) {
+  guard(Boolean(actor) !== Boolean(providerRef), "REFUND_NOT_ALLOWED", "A single refund source is required.", 409);
 
   const pre = await one<{ org_id: string }>(db, `SELECT org_id FROM billing_payment_intents WHERE id = $1`, [paymentIntentId]);
   await lock(db, `org:${pre.org_id}`);
@@ -1727,7 +1849,19 @@ export async function requestSecondaryBillingRefund(
 
   // Resolve exact per-obligation refund allocations (never allocate more than paid - prior refunded/pending)
   const resolvedAllocations: Array<{ obligation_id: string; amount_cents: number }> = [];
-  if (input.allocations && input.allocations.length > 0) {
+  if (!allocs.length) {
+    // A late or competing receipt is a real cash liability, NOT payment of an
+    // obligation. Refunding it cannot create an allocation or touch the winner.
+    const unapplied = await db.query(
+      `SELECT 1 FROM billing_payment_intents p JOIN billing_statements s ON s.id=p.statement_id
+       WHERE p.id=$1 AND p.confirmed_by_server AND s.applied_payment_intent_id IS DISTINCT FROM p.id
+       AND NOT EXISTS (SELECT 1 FROM receivable_obligations o WHERE o.applied_payment_intent_id=p.id)`,
+      [intent.id]);
+    guard(unapplied.rowCount && !input.allocations?.length, "ALLOCATION_MISMATCH",
+      "An unapplied receipt cannot be refunded against an obligation.", 409);
+  } else if (input.allocations && input.allocations.length > 0) {
+    guard(new Set(input.allocations.map((a) => a.obligation_id)).size === input.allocations.length,
+      "ALLOCATION_MISMATCH", "Each obligation may appear only once in this refund.", 422);
     const sum = input.allocations.reduce((acc, a) => acc + a.amount_cents, 0);
     guard(sum === input.amount_cents, "ALLOCATION_MISMATCH", "Refund allocations must equal total refund amount.", 422);
     for (const reqAlloc of input.allocations) {
@@ -1756,8 +1890,10 @@ export async function requestSecondaryBillingRefund(
     `INSERT INTO billing_refunds (
        id, payment_intent_id, statement_id, org_id, merchant_instance_id, legal_entity_id,
        provider, currency, amount_cents, state, source, reason, requested_by,
-       physical_custody_already_handed_over, requires_manual_risk_review
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'requested','platform',$10,$11,$12,$13)
+       physical_custody_already_handed_over, requires_manual_risk_review, provider_ref
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,
+       CASE WHEN $14::text IS NULL THEN 'requested' ELSE 'approved' END,
+       CASE WHEN $14::text IS NULL THEN 'platform' ELSE 'provider_dashboard' END,$10,$11,$12,$13,$14)
      RETURNING *`,
     [
       refundId,
@@ -1770,9 +1906,10 @@ export async function requestSecondaryBillingRefund(
       intent.currency,
       input.amount_cents,
       input.reason,
-      actor.id,
+      actor?.id ?? null,
       physicalCustodyAlreadyHandedOver,
       checkRes.requiresManualRiskReview,
+      providerRef ?? null,
     ],
   );
 
@@ -1784,7 +1921,7 @@ export async function requestSecondaryBillingRefund(
     );
   }
 
-  await audit(db, actor, "request_secondary_billing_refund", "billing_refund", refundId, {
+  await audit(db, actor, providerRef ? "record_external_secondary_refund" : "request_secondary_billing_refund", "billing_refund", refundId, {
     payment_intent_id: intent.id,
     merchant_instance_id: intent.merchant_instance_id,
     amount_cents: input.amount_cents,
@@ -1828,6 +1965,7 @@ export async function executeSecondaryBillingRefund(db: DB, refundId: string) {
 
   let providerRef: string | null = null;
   let nextRefundState: "succeeded" | "failed" | "approved" = "succeeded";
+  let providerEventTime: number | undefined;
   if (r.provider !== "stripe") {
     await db.query(
       `UPDATE billing_refunds SET manual_followup_required = true,
@@ -1899,9 +2037,10 @@ export async function executeSecondaryBillingRefund(db: DB, refundId: string) {
     );
     providerRef = created.id;
     nextRefundState = mappedState;
+    if (mappedState === "succeeded" && Number.isSafeInteger(created.created) && created.created > 0) providerEventTime = created.created;
   }
 
-  return applySecondaryRefundOutcome(db, r.id, r.payment_intent_id, r.statement_id, nextRefundState, providerRef, r.merchant_instance_id, r.amount_cents);
+  return applySecondaryRefundOutcome(db, r.id, r.payment_intent_id, r.statement_id, nextRefundState, providerRef, r.merchant_instance_id, r.amount_cents, providerEventTime);
 }
 
 async function applySecondaryRefundOutcome(
@@ -1929,7 +2068,7 @@ async function applySecondaryRefundOutcome(
       merchant_instance_id: merchantInstanceId,
       provider_ref: providerRef,
     });
-    if (nextState === "failed") {
+    if (nextState === "failed" || nextState === "approved") {
       const failAllocs = (
         await db.query<{ obligation_id: string }>(
           `SELECT obligation_id FROM billing_refund_allocations WHERE refund_id = $1 ORDER BY obligation_id`,
@@ -1954,14 +2093,16 @@ async function applySecondaryRefundOutcome(
     )
   ).rows;
   for (const ra of refAllocs) {
-    await db.query(
+    const changed = await db.query(
       `UPDATE receivable_obligations
        SET refunded_cents = refunded_cents + $2,
-           state = CASE WHEN refunded_cents + $2 >= paid_cents THEN 'refunded' ELSE 'partially_refunded' END,
+           state = CASE WHEN state='disputed' THEN state
+             WHEN refunded_cents + $2 >= paid_cents THEN 'refunded' ELSE 'partially_refunded' END,
            updated_at = now()
-       WHERE id = $1`,
-      [ra.obligation_id, ra.allocated_cents],
+       WHERE id = $1 AND applied_payment_intent_id = $3 AND refunded_cents + $2 <= paid_cents`,
+      [ra.obligation_id, ra.allocated_cents, paymentIntentId],
     );
+    guard(changed.rowCount, "ALLOCATION_MISMATCH", "Refund cannot be applied to another receipt.", 409);
   }
 
   const intentSums = await one<{ amount_cents: number; refunded_total: number }>(
@@ -1976,10 +2117,9 @@ async function applySecondaryRefundOutcome(
     paymentIntentId,
     nextTermState,
   ]);
-  await db.query(`UPDATE billing_statements SET state = $2, updated_at = now() WHERE id = $1`, [
-    statementId,
-    nextTermState,
-  ]);
+  await db.query(`UPDATE billing_statements SET state = $2, updated_at = now()
+    WHERE id = $1 AND applied_payment_intent_id = $3 AND state <> 'disputed'`,
+    [statementId, nextTermState, paymentIntentId]);
   await audit(db, null, "execute_secondary_billing_refund", "billing_refund", refundId, {
     merchant_instance_id: merchantInstanceId,
     provider_ref: providerRef,
@@ -2093,6 +2233,7 @@ export async function openOrUpdateSecondaryBillingDispute(
   paymentIntentId: string,
   rawInput: unknown,
   merchantFromWebhook?: string | null,
+  providerEvent?: Stripe.Event,
 ) {
   if (actor) {
     await requireStaffPermission(db, actor, "finance.dispute");
@@ -2119,6 +2260,26 @@ export async function openOrUpdateSecondaryBillingDispute(
     );
   }
 
+  // Dispute IDs are provider-global in our ledger, not editable by a later
+  // event for another payment. Serialize even the first insert across tenants.
+  await lock(db, "secondary-dispute:" + input.provider_dispute_id);
+  const previous = (await db.query(
+    "SELECT * FROM billing_disputes WHERE provider_dispute_id=$1 FOR UPDATE", [input.provider_dispute_id])).rows[0];
+  guard(!previous || (previous.payment_intent_id === intent.id && previous.org_id === intent.org_id &&
+    previous.merchant_instance_id === intent.merchant_instance_id && previous.currency === intent.currency &&
+    (!input.amount_cents || input.amount_cents === previous.amount_cents)),
+    "PAYMENT_MISMATCH", "The dispute is already bound to another payment or amount.", 409);
+  if (providerEvent) {
+    const dispute = providerEvent.data.object as Stripe.Dispute;
+    const transition = await acceptStripeDisputeTransition(db, providerEvent, dispute,
+      previous ? { state: previous.state } : undefined);
+    if (previous && (!transition.accepted || (isProviderDisputeClosed(previous.state) &&
+      isProviderDisputeClosed(dispute.status) && previous.state !== dispute.status))) {
+      await audit(db, null, "secondary_dispute_superseded_event", "billing_dispute", previous.id,
+        { event_id: providerEvent.id, state: previous.state });
+      return previous;
+    }
+  }
   const linked = (
     await db.query<{ obligation_id: string; order_id: string | null; custody_state: string | null }>(
       `SELECT o.id AS obligation_id, o.order_id, w.custody_state
@@ -2162,8 +2323,9 @@ export async function openOrUpdateSecondaryBillingDispute(
     ],
   );
 
-  if (!["won", "warning_closed", "resolved_by_staff"].includes(input.state)) {
-    await db.query(`UPDATE billing_statements SET state = 'disputed', updated_at = now() WHERE id = $1`, [intent.statement_id]);
+  if (!["won", "warning_closed", "prevented", "resolved_by_staff"].includes(input.state)) {
+    await db.query(`UPDATE billing_statements SET state = 'disputed', updated_at = now()
+      WHERE id = $1 AND applied_payment_intent_id = $2`, [intent.statement_id, intent.id]);
     await db.query(
       `UPDATE receivable_obligations SET state = 'disputed', updated_at = now()
        WHERE id = ANY($1::uuid[])`,
@@ -2293,15 +2455,15 @@ export async function resolveSecondaryBillingDispute(
     await db.query(
       `UPDATE billing_statements s
        SET state = CASE
-             WHEN COALESCE((SELECT SUM(br.amount_cents) FROM billing_refunds br WHERE br.statement_id = s.id AND br.state = 'succeeded'), 0) >= s.total_cents
+             WHEN COALESCE((SELECT SUM(br.amount_cents) FROM billing_refunds br WHERE br.payment_intent_id = s.applied_payment_intent_id AND br.state = 'succeeded'), 0) >= s.total_cents
                THEN 'refunded'
-             WHEN COALESCE((SELECT SUM(br.amount_cents) FROM billing_refunds br WHERE br.statement_id = s.id AND br.state = 'succeeded'), 0) > 0
+             WHEN COALESCE((SELECT SUM(br.amount_cents) FROM billing_refunds br WHERE br.payment_intent_id = s.applied_payment_intent_id AND br.state = 'succeeded'), 0) > 0
                THEN 'partially_refunded'
              ELSE 'paid'
            END,
            updated_at = now()
-       WHERE s.id = $1 AND s.state = 'disputed'`,
-      [d.statement_id],
+       WHERE s.id = $1 AND s.state = 'disputed' AND s.applied_payment_intent_id = $2`,
+      [d.statement_id, d.payment_intent_id],
     );
     await db.query(
       `UPDATE receivable_obligations o
@@ -2356,7 +2518,13 @@ export async function reconcileStripeSecondaryBillingWebhook(
         merchant_instance_id: string;
         amount_cents: number;
         currency: string;
-      }>(`SELECT id, merchant_instance_id, amount_cents, currency FROM billing_payment_intents WHERE id = $1`, [
+        provider_ref: string;
+        environment: string;
+        org_id: string;
+        statement_id: string;
+        legal_entity_id: string;
+      }>(`SELECT id, merchant_instance_id, amount_cents, currency, provider_ref, environment, org_id, statement_id, legal_entity_id
+          FROM billing_payment_intents WHERE id = $1 AND provider='stripe'`, [
         billingIntentId,
       ])
     ).rows[0];
@@ -2364,11 +2532,17 @@ export async function reconcileStripeSecondaryBillingWebhook(
 
     if (
       (merchantInstanceId && row.merchant_instance_id !== merchantInstanceId) ||
-      (s.metadata?.merchant_instance_id && s.metadata.merchant_instance_id !== row.merchant_instance_id)
+      (s.metadata?.merchant_instance_id && s.metadata.merchant_instance_id !== row.merchant_instance_id) ||
+      (s.metadata?.legal_entity_id && s.metadata.legal_entity_id !== row.legal_entity_id)
     ) {
       throw new Error("MERCHANT_INSTANCE_MISMATCH_WEBHOOK");
     }
 
+    guard(row.provider_ref === s.id && (row.environment === "live") === e.livemode &&
+      (!s.client_reference_id || s.client_reference_id === row.statement_id) &&
+      (!s.metadata?.org_id || s.metadata.org_id === row.org_id) &&
+      (!s.metadata?.billing_statement_id || s.metadata.billing_statement_id === row.statement_id),
+      "PAYMENT_MISMATCH", "Stripe session does not match this statement.", 409);
     if ((e.type === "checkout.session.completed" || e.type === "checkout.session.async_payment_succeeded") && s.payment_status === "paid") {
       if (s.amount_total !== row.amount_cents || s.currency?.toUpperCase() !== row.currency) {
         const intentFull = await one<{ org_id: string; statement_id: string }>(
@@ -2401,6 +2575,8 @@ export async function reconcileStripeSecondaryBillingWebhook(
         return { handled: true, result: { mismatch: "amount" } };
       }
       const pi = typeof s.payment_intent === "string" ? s.payment_intent : s.payment_intent?.id ?? null;
+      guard(pi?.startsWith("pi_") && Number.isSafeInteger(e.created) && e.created > 0,
+        "PAYMENT_MISMATCH", "The provider receipt is missing its original transaction or event date.", 409);
       const res = await settleSecondaryBillingIntent(db, {
         paymentIntentId: row.id,
         providerRef: s.id,
@@ -2418,7 +2594,8 @@ export async function reconcileStripeSecondaryBillingWebhook(
           ? "failed"
           : "processing";
     await db.query(
-      `UPDATE billing_payment_intents SET state = $2, provider_ref = $3, updated_at = now()
+      `UPDATE billing_payment_intents SET state = $2, provider_ref = $3, updated_at = now(),
+         checkout_stop_reason=CASE WHEN $2='canceled' THEN 'provider_expired' ELSE checkout_stop_reason END
        WHERE id = $1 AND state IN ('requires_payment', 'processing')`,
       [row.id, nextState, s.id],
     );
@@ -2429,58 +2606,79 @@ export async function reconcileStripeSecondaryBillingWebhook(
     const refund = e.data.object as Stripe.Refund;
     const pi = typeof refund.payment_intent === "string" ? refund.payment_intent : refund.payment_intent?.id;
     if (!pi) return { handled: false };
-    const bIntent = (
-      await db.query<{
-        id: string;
-        statement_id: string;
-        org_id: string;
-        merchant_instance_id: string;
-        currency: string;
-        amount_cents: number;
-      }>(
-        `SELECT id, statement_id, org_id, merchant_instance_id, currency, amount_cents
-         FROM billing_payment_intents WHERE provider_payment_intent_id = $1`,
-        [pi],
-      )
-    ).rows[0];
-    if (!bIntent) return { handled: false };
-    if (merchantInstanceId && bIntent.merchant_instance_id !== merchantInstanceId) {
+    const intents = (await db.query<{
+      id: string; statement_id: string; org_id: string; merchant_instance_id: string;
+      currency: string; amount_cents: number; environment: string;
+    }>(`SELECT id, statement_id, org_id, merchant_instance_id, currency, amount_cents, environment
+        FROM billing_payment_intents WHERE provider='stripe' AND provider_payment_intent_id=$1`, [pi])).rows;
+    if (!intents.length) return { handled: false };
+    const bIntent = merchantInstanceId ? intents.find((i) => i.merchant_instance_id === merchantInstanceId) : intents[0];
+    if (!bIntent || (!merchantInstanceId && intents.length !== 1) ||
+        (refund.metadata?.merchant_instance_id && refund.metadata.merchant_instance_id !== bIntent.merchant_instance_id) ||
+        (bIntent.environment === "live") !== e.livemode) {
       throw new Error("MERCHANT_INSTANCE_MISMATCH_WEBHOOK");
     }
+    await lock(db, "org:" + bIntent.org_id);
+    const flag = async (reason: string) => {
+      await db.query(
+        `INSERT INTO tickets (id, public_no, org_id, category, subject, details)
+         SELECT $1,$2,$3,'payment_refund','Reconcile Stripe secondary refund',$4::jsonb
+         WHERE NOT EXISTS (SELECT 1 FROM tickets WHERE org_id=$3 AND category='payment_refund'
+           AND details->>'payment_intent_id'=$5 AND details->>'provider_ref'=$6 AND details->>'reason'=$7)`,
+        [uuid(), code("PAY-"), bIntent.org_id, {
+          reason, event_id: e.id, provider_ref: refund.id, payment_intent_id: bIntent.id,
+          statement_id: bIntent.statement_id, merchant_instance_id: bIntent.merchant_instance_id,
+          amount_cents: refund.amount, currency: refund.currency, status: refund.status,
+        }, bIntent.id, refund.id, reason]);
+      await audit(db, null, "secondary_refund_reconciliation", "billing_payment_intent", bIntent.id,
+        { reason, event_id: e.id, provider_ref: refund.id });
+      return { handled: true, result: { reconciliation: reason } };
+    };
     const nextState = stripeBillingRefundState(refund.status);
-    if (!nextState) return { handled: true };
-    const existingRef = (
-      await db.query<{ id: string; state: string; provider_ref: string | null; amount_cents: number }>(
-        `SELECT id, state, provider_ref, amount_cents
-         FROM billing_refunds
-         WHERE provider_ref = $1 OR (payment_intent_id = $2 AND id::text = $3)
-         ORDER BY (provider_ref = $1) DESC NULLS LAST LIMIT 1 FOR UPDATE`,
-        [refund.id, bIntent.id, refund.metadata?.billing_refund_id ?? ""],
-      )
-    ).rows[0];
-    if (existingRef) {
-      if (existingRef.state === "succeeded" && nextState === "succeeded" && existingRef.provider_ref === refund.id &&
-          refund.amount === existingRef.amount_cents && refund.currency?.toUpperCase() === bIntent.currency) {
-        await db.query("UPDATE billing_refunds SET succeeded_at = least(succeeded_at, to_timestamp($2)) WHERE id = $1 AND $2::double precision > 0",
-          [existingRef.id, e.created ?? null]);
+    if (!nextState || !refund.id || refund.currency?.toUpperCase() !== bIntent.currency ||
+      !Number.isSafeInteger(refund.amount) || refund.amount <= 0 || refund.amount > bIntent.amount_cents ||
+      !Number.isSafeInteger(e.created) || e.created <= 0) return flag("refund_contract_mismatch");
+    const platformId = refund.metadata?.billing_refund_id;
+    const existing = (await db.query<{
+      id: string; state: string; provider_ref: string | null; amount_cents: number; currency: string; payment_intent_id: string;
+    }>(
+      `SELECT id,state,provider_ref,amount_cents,currency,payment_intent_id FROM billing_refunds
+       WHERE merchant_instance_id=$1 AND provider='stripe' AND
+         (provider_ref=$2 OR (id::text=$3 AND source='platform'))
+       ORDER BY (provider_ref=$2) DESC NULLS LAST LIMIT 1 FOR UPDATE`,
+      [bIntent.merchant_instance_id, refund.id, platformId ?? ""])).rows[0];
+    let refundId: string;
+    if (existing) {
+      if (existing.payment_intent_id !== bIntent.id || existing.amount_cents !== refund.amount ||
+          existing.currency !== bIntent.currency || (existing.provider_ref && existing.provider_ref !== refund.id) ||
+          (platformId && existing.id !== platformId) || !["approved","succeeded","failed"].includes(existing.state)) {
+        return flag("refund_contract_mismatch");
       }
-      if (existingRef.state === "succeeded" || existingRef.state === "failed" || existingRef.state === nextState) {
-        return { handled: true, result: { refund_id: existingRef.id, state: existingRef.state } };
+      if (existing.state === "succeeded" && nextState === "succeeded") {
+        await db.query("UPDATE billing_refunds SET succeeded_at=least(succeeded_at,to_timestamp($2)) WHERE id=$1",
+          [existing.id, e.created]);
       }
-      const outcome = await applySecondaryRefundOutcome(
-        db,
-        existingRef.id,
-        bIntent.id,
-        bIntent.statement_id,
-        nextState,
-        refund.id,
-        bIntent.merchant_instance_id,
-        existingRef.amount_cents,
-        e.created,
-      );
-      return { handled: true, result: outcome };
+      if (existing.state !== "approved" && nextState !== "approved" && existing.state !== nextState)
+        return flag("refund_terminal_conflict");
+      if (existing.state !== "approved" || (nextState === "approved" && existing.provider_ref))
+        return { handled: true, result: { refund_id: existing.id, state: existing.state } };
+      refundId = existing.id;
+    } else {
+      if (platformId) return flag("refund_reference_mismatch");
+      try {
+        const external = await reserveSecondaryRefund(db, null, bIntent.id,
+          { amount_cents: refund.amount, reason: "Stripe dashboard refund" }, refund.id);
+        refundId = external.refund.id;
+      } catch (err) {
+        if (err instanceof Problem && ["REFUND_NOT_ALLOWED","REFUND_EXCEEDS_PAID","ALLOCATION_MISMATCH"].includes(err.code))
+          return flag("refund_balance_conflict");
+        throw err;
+      }
+      await flag("provider_dashboard");
     }
-    return { handled: true };
+    const outcome = await applySecondaryRefundOutcome(db, refundId, bIntent.id, bIntent.statement_id,
+      nextState, refund.id, bIntent.merchant_instance_id, refund.amount, e.created);
+    return { handled: true, result: outcome };
   }
 
   if (e.type === "charge.dispute.created" || e.type === "charge.dispute.updated" || e.type === "charge.dispute.closed") {
@@ -2488,9 +2686,17 @@ export async function reconcileStripeSecondaryBillingWebhook(
     const pi = typeof dispute.payment_intent === "string" ? dispute.payment_intent : dispute.payment_intent?.id;
     if (!pi) return { handled: false };
     const intent = (
-      await db.query<{ id: string }>(`SELECT id FROM billing_payment_intents WHERE provider_payment_intent_id = $1`, [pi])
+      await db.query(`SELECT id,environment,merchant_instance_id,legal_entity_id,currency,amount_cents FROM billing_payment_intents
+        WHERE provider='stripe' AND provider_payment_intent_id=$1 ORDER BY (merchant_instance_id=$2) DESC`, [pi,merchantInstanceId ?? null])
     ).rows[0];
     if (!intent) return { handled: false };
+    guard((!merchantInstanceId || merchantInstanceId === intent.merchant_instance_id) &&
+      (!dispute.metadata?.merchant_instance_id || dispute.metadata.merchant_instance_id === intent.merchant_instance_id) &&
+      (!dispute.metadata?.legal_entity_id || dispute.metadata.legal_entity_id === intent.legal_entity_id) &&
+      (intent.environment === "live") === e.livemode, "MERCHANT_INSTANCE_MISMATCH", "Dispute merchant mismatch.", 409);
+    guard(Number.isSafeInteger(e.created) && e.created > 0 && Number.isSafeInteger(dispute.amount) &&
+      dispute.amount > 0 && dispute.amount <= intent.amount_cents && dispute.currency?.toUpperCase() === intent.currency,
+      "PAYMENT_MISMATCH", "Dispute does not match the original currency, amount or date.", 409);
     const res = await openOrUpdateSecondaryBillingDispute(
       db,
       null,
@@ -2504,6 +2710,7 @@ export async function reconcileStripeSecondaryBillingWebhook(
           : undefined,
       },
       merchantInstanceId,
+      e,
     );
     return { handled: true, result: res };
   }
@@ -2727,14 +2934,38 @@ export async function listStaffObligationsAndStatements(db: DB, actor: Actor, or
 }
 
 export async function listStaffSecondaryRefundsAndDisputes(db: DB, actor: Actor) {
-  await requireStaffPermission(db, actor, "finance.read_receivables");
+  const access = await requireStaffPermission(db, actor, "finance.read_receivables");
+  const receipts = (await db.query(
+    `SELECT p.id, p.statement_id, s.statement_no, m.instance_code, p.merchant_instance_id,
+        org.name AS customer, p.provider, p.currency, p.amount_cents, p.confirmed_at, p.state,
+        coalesce(p.reconciliation_reason, CASE WHEN s.applied_payment_intent_id IS DISTINCT FROM p.id
+          THEN 'unapplied_receipt' END) AS reconciliation_reason,
+        (p.amount_cents - reserved.cents)::int AS refundable_cents,
+        cash.fee_cents, cash.net_cents, cash.settled_at,
+        cash.settlement_currency, cash.fee_minor, cash.net_minor, cash.provider_transaction_id
+     FROM billing_payment_intents p
+     JOIN billing_statements s ON s.id=p.statement_id
+     JOIN organizations org ON org.id=p.org_id
+     JOIN merchant_instances m ON m.id=p.merchant_instance_id
+     JOIN payment_cash_movements cash ON cash.source_kind='billing_payment_intent_id' AND cash.source_id=p.id
+     CROSS JOIN LATERAL (
+       SELECT coalesce(sum(amount_cents),0) AS cents FROM billing_refunds
+       WHERE payment_intent_id=p.id AND state IN ('requested','approved','succeeded')
+     ) reserved
+     ORDER BY (s.applied_payment_intent_id IS DISTINCT FROM p.id AND p.amount_cents>reserved.cents) DESC,
+       p.confirmed_at DESC NULLS LAST, p.id LIMIT 200`)).rows;
   const refunds = (
     await db.query(
-      `SELECT r.*, m.instance_code, s.statement_no
+      `SELECT r.*, m.instance_code, s.statement_no, org.name AS customer,
+              p.reconciliation_reason, cash.net_cents, cash.fee_cents, cash.settled_at,
+              (r.requested_by=$1) AS is_requester
        FROM billing_refunds r
+       JOIN billing_payment_intents p ON p.id=r.payment_intent_id
+       JOIN organizations org ON org.id=r.org_id
+       LEFT JOIN payment_cash_movements cash ON cash.source_kind='billing_refund_id' AND cash.source_id=r.id
        JOIN merchant_instances m ON m.id = r.merchant_instance_id
        JOIN billing_statements s ON s.id = r.statement_id
-       ORDER BY r.created_at DESC LIMIT 150`,
+       ORDER BY (r.state='requested') DESC, r.created_at DESC LIMIT 150`, [actor.id],
     )
   ).rows;
   const disputes = (
@@ -2746,7 +2977,11 @@ export async function listStaffSecondaryRefundsAndDisputes(db: DB, actor: Actor)
        ORDER BY d.created_at DESC LIMIT 100`,
     )
   ).rows;
-  return { refunds, disputes };
+  return {
+    receipts, refunds, disputes,
+    can_request_refund: access.permissions.includes("finance.refund_request"),
+    can_approve_refund: access.permissions.includes("finance.refund_approve"),
+  };
 }
 
 export async function getUnifiedFinanceReconciliation(db: DB, actor: Actor) {
@@ -2761,14 +2996,14 @@ export async function getUnifiedFinanceReconciliation(db: DB, actor: Actor) {
          GROUP BY merchant_instance_id, currency
        ),
        legacy_pay AS (
-         SELECT p.merchant_instance_id, p.currency,
-                COALESCE(SUM(p.amount_cents) FILTER (WHERE p.state IN ('succeeded','partially_refunded','refunded')), 0)::bigint AS legacy_gross_cents,
-                COALESCE(SUM(ps.fee_minor), 0)::bigint AS gateway_fee_cents,
-                COALESCE(SUM(ps.net_minor), 0)::bigint AS settled_net_cents
-         FROM payments p
-         LEFT JOIN payment_settlements ps ON ps.payment_id = p.id
-         WHERE p.merchant_instance_id IS NOT NULL
-         GROUP BY p.merchant_instance_id, p.currency
+         SELECT merchant_instance_id, currency,
+                SUM(movement_cents) FILTER (WHERE NOT secondary AND movement_cents>0) AS legacy_gross_cents,
+                SUM(-movement_cents) FILTER (WHERE NOT secondary AND movement_cents<0) AS legacy_refunded_cents,
+                SUM(fee_cents) AS gateway_fee_cents, SUM(net_cents) AS settled_net_cents,
+                COUNT(*) FILTER (WHERE settled_at IS NULL)::int AS pending_settlements
+         FROM payment_cash_movements
+         WHERE merchant_instance_id IS NOT NULL
+         GROUP BY merchant_instance_id, currency
        ),
        sec_ref AS (
          SELECT merchant_instance_id, currency,
@@ -2802,8 +3037,10 @@ export async function getUnifiedFinanceReconciliation(db: DB, actor: Actor) {
               COALESCE(lp.legacy_gross_cents, 0)::int AS legacy_gross_cents,
               COALESCE(sp.secondary_gross_cents, 0)::int AS secondary_gross_cents,
               (COALESCE(lp.legacy_gross_cents, 0) + COALESCE(sp.secondary_gross_cents, 0))::int AS total_gross_revenue_cents,
-              COALESCE(lp.gateway_fee_cents, 0)::int AS gateway_fee_cents,
-              COALESCE(lp.settled_net_cents, 0)::int AS settled_cash_net_cents,
+              lp.gateway_fee_cents::int AS gateway_fee_cents,
+              lp.settled_net_cents::int AS settled_cash_net_cents,
+              COALESCE(lp.pending_settlements, 0) AS pending_settlements,
+              COALESCE(lp.legacy_refunded_cents, 0)::int AS legacy_refunded_cents,
               COALESCE(sr.secondary_refunded_cents, 0)::int AS secondary_refunded_cents,
               COALESCE(sd.dispute_cents, 0)::int AS dispute_cents,
               COALESCE(sd.open_disputes, 0)::int AS open_disputes,

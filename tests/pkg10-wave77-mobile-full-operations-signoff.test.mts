@@ -259,11 +259,12 @@ async function payObligationsViaStripe(customer: Client, obligationIds: string[]
   const amountCents = Number(chk.body.intent.amount_cents);
   const stripeEvent = {
     id: `evt_w77_${randomUUID()}`,
+    livemode: false,
     created: Math.floor(Date.now() / 1000),
     type: "checkout.session.completed",
     data: {
       object: {
-        id: `cs_w77_${randomUUID()}`,
+        id: String(chk.body.intent.provider_ref),
         payment_status: "paid",
         amount_total: amountCents,
         currency: "usd",

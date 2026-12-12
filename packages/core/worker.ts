@@ -14,10 +14,10 @@ import { audit, guard, isDemo, lock, one, Problem, role, type Actor } from "./co
 import { requireStaffMfa } from "./auth";
 import { eligibleManualQuoteOrderSql } from "./orders";
 import { pendingDispatchQuote, pendingStorageQuote } from "./dispatch";
-import { importStripeSettlement, scheduleStripeSettlements, stripeSettlementJob } from "./stripe-settlements";
+import { importStripeSettlementJob, scheduleStripeSettlements, stripeSettlementJob } from "./stripe-settlements";
 import { runStorageAccrualAndReminderCycle } from "./ordinary-storage";
 import { runGoldenCustodyExpiryAndReminderSweep } from "./golden-custody";
-import { executeSecondaryBillingRefund } from "./unified-receivables";
+import { closeSecondaryStripeCheckout, executeSecondaryBillingRefund } from "./unified-receivables";
 import { executeBillingPaymentReminderOutbox } from "./payment-links";
 import { processDueScheduledCampaigns } from "./notifications-center";
 import { dispatchNextQueuedWhatsAppForWorker } from "./whatsapp-cloud";
@@ -231,9 +231,12 @@ async function runOutboxJobTransactionalBody(db: DB, j: ClaimedOutboxJob): Promi
   else if (j.type === "refund.approved") await executeRefund(db, j.payload.refund_id);
   else if (j.type === "billing.refund_execute") await executeSecondaryBillingRefund(db, j.payload.billing_refund_id);
   else if (j.type === "billing.payment_reminder") await executeBillingPaymentReminderOutbox(db, j.payload);
-  else if (j.type === "payment.checkout_expire") await expireCheckout(db, j.payload.payment_id);
+  else if (j.type === "payment.checkout_expire") {
+    if (j.payload.billing_intent_id) await closeSecondaryStripeCheckout(db, j.payload.billing_intent_id);
+    else await expireCheckout(db, j.payload.payment_id);
+  }
   else if (j.type === stripeSettlementJob) {
-    const retryAt = await importStripeSettlement(db, j.payload.payment_id, j.created_at);
+    const retryAt = await importStripeSettlementJob(db, j.payload, j.created_at);
     if (retryAt) {
       await db.query(
         `update outbox_events

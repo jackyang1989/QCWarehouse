@@ -1391,8 +1391,8 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
     if (kind === "receipt" || kind === "legacy_receipt") grossByCurrency[currency] = (grossByCurrency[currency] ?? 0) + cents;
     if (kind === "refund") refundedByCurrency[currency] = cents;
     if (kind === "waiver") waivedByCurrency[currency] = cents;
-    if (kind === "receipt") {
-      paymentFeesByCurrency[currency] = fees;
+    if (kind === "receipt" || kind === "refund") {
+      paymentFeesByCurrency[currency] = (paymentFeesByCurrency[currency] ?? 0) + fees;
       unknownFeeCount += unknown_fees;
     }
   }
@@ -1699,6 +1699,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
     },
     direct_variable_costs: {
       payment_fees: {
+        settlement_by_event: facts.cash.filter((r) => r.kind === "receipt" || r.kind === "refund").map(({ kind, currency, settled_net, pending_settlements }) => ({ kind, currency, settled_net_cents: settled_net, pending_settlements })),
         cost_basis: unknownFeeCount > 0 ? "partial_unknown" : "actual",
         known_by_currency: paymentFeesByCurrency,
         unknown_payment_count: unknownFeeCount,
@@ -1814,10 +1815,10 @@ export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unkn
        ),
        order_events AS (
          SELECT oc.order_id, e.kind, e.event_at, e.currency, round(e.cents * oc.share_ratio) AS cents,
-           round(e.fee_cents * oc.share_ratio) AS fee_cents
+           round(e.fee_cents * oc.share_ratio) AS fee_cents, e.provider_ref
          FROM order_charges oc JOIN legacy_events e ON e.charge_id = oc.id
          UNION ALL
-         SELECT ob.order_id, l.kind, l.event_at, ob.currency, l.cents, NULL
+         SELECT ob.order_id, l.kind, l.event_at, ob.currency, l.cents, l.fee_cents, l.provider_ref
          FROM (
            SELECT * FROM secondary_legs UNION ALL SELECT * FROM historical_legs
          ) l JOIN obligations ob ON ob.id = l.obligation_id WHERE ob.order_id IS NOT NULL
@@ -1828,8 +1829,9 @@ export async function getAdminFinanceOrders(db: DB, actor: Actor, rawQuery: unkn
            sum(cents) FILTER (WHERE kind IN ('receipt', 'legacy_receipt') AND currency = 'CNY') AS paid_cny,
            sum(cents) FILTER (WHERE kind = 'refund' AND currency = 'USD') AS refunded_usd,
            sum(cents) FILTER (WHERE kind = 'refund' AND currency = 'CNY') AS refunded_cny,
-           sum(fee_cents) FILTER (WHERE kind = 'receipt' AND currency = 'USD') AS fee_usd,
-           count(*) FILTER (WHERE kind = 'receipt' AND fee_cents IS NULL)::int AS unknown_fees
+           sum(fee_cents) FILTER (WHERE kind IN ('receipt','refund') AND currency = 'USD') AS fee_usd,
+           count(*) FILTER (WHERE (kind='receipt' OR kind='refund' AND provider_ref IS NOT NULL)
+             AND fee_cents IS NULL)::int AS unknown_fees
          FROM order_events WHERE ${inFinancePeriod("event_at")} GROUP BY order_id
        ),
        undated_order_cash AS (

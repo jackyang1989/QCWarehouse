@@ -2602,17 +2602,16 @@ export async function getMerchantCurrencyConservationSummary(
       secondary_gross_cents: number;
       secondary_allocated_cents: number;
       refunded_cents: number;
-      gateway_fee_cents: number;
-      settled_net_cents: number;
+      gateway_fee_cents: number | null;
+      settled_net_cents: number | null;
+      pending_settlements: number;
       open_receivable_cents: number;
       open_disputes: number;
     }>(
       `WITH pay_settle AS (
-         SELECT payment_id,
-                COALESCE(SUM(fee_minor), 0)::bigint AS fee_cents,
-                COALESCE(SUM(net_minor), 0)::bigint AS net_cents
-         FROM payment_settlements
-         GROUP BY payment_id
+         SELECT id AS payment_id, secondary, SUM(booked_fee_cents) AS fee_cents, SUM(booked_net_cents) AS net_cents,
+                COUNT(*) FILTER (WHERE settled_at IS NULL) AS pending
+         FROM payment_cash_movements GROUP BY id, secondary
        ),
        pay_ref AS (
          SELECT payment_id,
@@ -2623,22 +2622,25 @@ export async function getMerchantCurrencyConservationSummary(
        legacy_pay AS (
          SELECT p.merchant_instance_id, p.currency,
                 COALESCE(SUM(p.amount_cents) FILTER (WHERE p.state IN ('succeeded', 'partially_refunded', 'refunded')), 0)::int AS gross_cents,
-                COALESCE(SUM(ps.fee_cents), 0)::int AS fee_cents,
-                COALESCE(SUM(ps.net_cents), 0)::int AS net_cents,
+                SUM(ps.fee_cents)::int AS fee_cents, SUM(ps.net_cents)::int AS net_cents,
+                SUM(ps.pending)::int AS pending,
                 COALESCE(SUM(pr.refund_cents), 0)::int AS refund_cents
          FROM payments p
          JOIN charge_items ci ON ci.id = p.charge_item_id
          LEFT JOIN inspection_quotes iq ON iq.id = ci.inspection_quote_id
          LEFT JOIN orders o ON o.id = iq.order_id
-         LEFT JOIN pay_settle ps ON ps.payment_id = p.id
+         LEFT JOIN pay_settle ps ON ps.payment_id = p.id AND NOT ps.secondary
          LEFT JOIN pay_ref pr ON pr.payment_id = p.id
          WHERE p.merchant_instance_id IS NOT NULL AND (${legacyOrderFilter})
          GROUP BY p.merchant_instance_id, p.currency
        ),
        sec_pay AS (
          SELECT bpi.merchant_instance_id, bpi.currency,
+                SUM(ps.fee_cents)::int AS fee_cents, SUM(ps.net_cents)::int AS net_cents,
+                SUM(ps.pending)::int AS pending,
                 COALESCE(SUM(bpi.amount_cents) FILTER (WHERE bpi.state IN ('succeeded', 'partially_refunded', 'refunded')), 0)::int AS gross_cents
          FROM billing_payment_intents bpi
+         LEFT JOIN pay_settle ps ON ps.payment_id=bpi.id AND ps.secondary
          WHERE ${statementTestFilter("bpi.statement_id")}
          GROUP BY bpi.merchant_instance_id, bpi.currency
        ),
@@ -2684,8 +2686,11 @@ export async function getMerchantCurrencyConservationSummary(
               COALESCE(sp.gross_cents, 0) AS secondary_gross_cents,
               COALESCE(sa.alloc_cents, 0) AS secondary_allocated_cents,
               (COALESCE(lp.refund_cents, 0) + COALESCE(sr.refund_cents, 0))::int AS refunded_cents,
-              COALESCE(lp.fee_cents, 0) AS gateway_fee_cents,
-              COALESCE(lp.net_cents, 0) AS settled_net_cents,
+              CASE WHEN lp.fee_cents IS NOT NULL OR sp.fee_cents IS NOT NULL
+                THEN COALESCE(lp.fee_cents,0)+COALESCE(sp.fee_cents,0) END AS gateway_fee_cents,
+              CASE WHEN lp.net_cents IS NOT NULL OR sp.net_cents IS NOT NULL
+                THEN COALESCE(lp.net_cents,0)+COALESCE(sp.net_cents,0) END AS settled_net_cents,
+              COALESCE(lp.pending,0)+COALESCE(sp.pending,0) AS pending_settlements,
               COALESCE(oo.open_cents, 0) AS open_receivable_cents,
               COALESCE(sd.open_disputes, 0) AS open_disputes
        FROM merchant_instances m

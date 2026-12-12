@@ -51,11 +51,13 @@ function stripeFromSettings(settings: { key?: string; mode: string | null; webho
   return new Stripe(key, { timeout: 10000, maxNetworkRetries: 1 });
 }
 export async function scheduleCheckoutExpirations() {
-  if(isDemo())return false;
+  const { expireDueSecondaryStatements } = await import("./unified-receivables");
+  const expired = await transaction(expireDueSecondaryStatements);
+  if(isDemo())return expired;
   const activeCreds=await listActiveCheckoutModesWithCredentials(pool);
   const prefixes=[...new Set(activeCreds.map(c=>`cs_${c.mode}_%`))];
   const modes=[...new Set(activeCreds.map(c=>c.mode))];
-  if(!prefixes.length)return false;
+  if(!prefixes.length)return expired;
   return transaction(async db=>{
     await lock(db,checkoutExpirySchedulingLock);
     const result=await db.query(`insert into outbox_events(type,payload,next_attempt_at)
@@ -67,7 +69,7 @@ export async function scheduleCheckoutExpirations() {
         (p.provider_ref is null and p.provider_data ? 'checkout_params' and p.provider_data->>'checkout_mode'=any($2::text[])))
         and not exists(select 1 from outbox_events j where j.type='payment.checkout_expire' and j.payload->>'payment_id'=p.id::text)
       order by coalesce(i.expires_at,d.expires_at,s.expires_at),p.id limit 100`,[prefixes,modes]);
-    return Boolean(result.rowCount);
+    return expired || Boolean(result.rowCount);
   });
 }
 async function findPreparedStripeCheckout(api:Stripe,id:string,createdAt:Date,deadline:Date) {
@@ -194,12 +196,17 @@ export async function closeSupersededStripeAttempt(pid:string):Promise<"canceled
 }
 export function verifiedStripeCharge(intent:Stripe.PaymentIntent,expected:{
   intentId:string;paymentId:string;chargeId:string;orgId:string;currency:string;amountCents:number;mode:"test"|"live";
+  secondaryMerchantId?: string;
 }) {
   const charge=intent.latest_charge;
   const metadata=intent.metadata;
   return intent.id===expected.intentId&&intent.status==="succeeded"&&intent.livemode===(expected.mode==="live")&&
     intent.amount_received===expected.amountCents&&intent.currency===expected.currency.toLowerCase()&&
-    metadata?.payment_id===expected.paymentId&&metadata.charge_item_id===expected.chargeId&&metadata.org_id===expected.orgId&&
+    (expected.secondaryMerchantId
+      ? metadata?.billing_intent_id===expected.paymentId && metadata.billing_statement_id===expected.chargeId &&
+        metadata.merchant_instance_id===expected.secondaryMerchantId
+      : metadata?.payment_id===expected.paymentId && metadata.charge_item_id===expected.chargeId) &&
+    metadata.org_id===expected.orgId&&
     charge&&typeof charge==="object"&&charge.paid&&charge.livemode===intent.livemode&&
     charge.amount===intent.amount_received&&charge.currency===intent.currency&&charge.payment_intent===intent.id
     ?charge:null;
@@ -380,8 +387,10 @@ async function prepareCheckout(db:DB,fee:Record<string,any>,org:string):Promise<
   }
   if(!open.provider_ref)requireCurrentQuote(fee.quote_valid);
   const mode=creds.mode;
-  if(mode==="live" && fee.snapshot?.commerce_cart_id && !fee.snapshot.structured_manual_quote_id) {
-    await requireProductionCommerce(db,fee.snapshot.book_version_id);
+  // Reading an existing provider session is not a new charge. An expired
+  // session loops through this check again before any replacement is created.
+  if(mode==="live" && !open.provider_ref && fee.inspection_quote_id && !fee.scope_revision_id && !fee.instruction_id) {
+    await requireProductionCommerce(db,fee.snapshot?.book_version_id);
   }
   guard(open.provider_ref?open.provider_ref.startsWith(`cs_${mode}_`):!open.provider_data?.checkout_params||open.provider_data.checkout_mode===mode,
     "PAYMENT_MODE_MISMATCH","This payment attempt belongs to a different payment environment.",409);
@@ -613,6 +622,12 @@ async function acceptDisputeEvent(db:DB,event:Stripe.Event,dispute:Stripe.Disput
   const current=(await db.query<{state:string;payment_id:string}>(
     "select state,payment_id from payment_disputes where provider_id=$1 for update",[dispute.id])).rows[0];
   guard(!current||current.payment_id===paymentId,"PAYMENT_MISMATCH","The Stripe dispute does not belong to this payment.",409);
+  return acceptStripeDisputeTransition(db,event,dispute,current);
+}
+
+export async function acceptStripeDisputeTransition(
+  db: DB, event: Stripe.Event, dispute: Stripe.Dispute, current?: {state:string},
+) {
   if(!current)return {accepted:true,freeze:true};
   const previous=(await db.query<{created:number|null}>(`select max(case when jsonb_typeof(payload->'created')='number'
       then (payload->>'created')::double precision end) created
@@ -773,6 +788,28 @@ async function reconcileStripeRefund(db:DB,refund:Stripe.Refund,live:boolean,mer
   return {mismatch:false as const};
 }
 
+// The ordinary event journal is intentionally *not* a copy of the webhook.
+// Keep the reference, date and status paths needed by dispute ordering, the
+// finance timeline and the staff payment detail; never ingest expanded objects.
+export function stripeEventSummary(e: Pick<Stripe.Event, "created" | "data">) {
+  const obj = e.data?.object as unknown as Record<string, unknown> | undefined;
+  const metadata = obj?.metadata as Record<string, unknown> | undefined;
+  const pi = obj?.payment_intent;
+  const identifier = (val: unknown) => typeof val === "string" && /^[A-Za-z0-9_-]{1,160}$/.test(val) ? val : undefined;
+  const status = (val: unknown) => typeof val === "string" && /^[a-z_]{1,64}$/.test(val) ? val : undefined;
+  return {
+    summary_version: 1,
+    created: Number.isSafeInteger(e.created) ? e.created : undefined,
+    data: { object: {
+      id: identifier(obj?.id),
+      status: status(obj?.status),
+      payment_status: status(obj?.payment_status),
+      payment_intent: identifier(typeof pi === "object" && pi ? (pi as {id?:string}).id : pi),
+      metadata: { payment_id: identifier(metadata?.payment_id), billing_intent_id: identifier(metadata?.billing_intent_id) },
+    } },
+  };
+}
+
 export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStripeWebhookContext>) {
   const rawEncrypted=encryptSecret(ctx?.raw??JSON.stringify(e));
   const envLabel=ctx?.environment??(e.livemode?"live":"sandbox");
@@ -780,7 +817,7 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
     `insert into payment_events(id,provider,event_id,type,payload,merchant_instance_id,environment,external_account_id,encrypted_raw_payload,raw_payload_expires_at,matched_via_grace_secret)
      values($1,'stripe',$2,$3,$4,$5,$6,$7,$8,now()+interval '30 days',$9)
      on conflict(provider,event_id) do nothing`,
-    [uuid(),e.id,e.type,e,ctx?.merchantInstanceId??null,envLabel,ctx?.externalAccountId??e.account??null,rawEncrypted,Boolean(ctx?.matchedViaGraceSecret)],
+    [uuid(),e.id,e.type,stripeEventSummary(e),ctx?.merchantInstanceId??null,envLabel,ctx?.externalAccountId??e.account??null,rawEncrypted,Boolean(ctx?.matchedViaGraceSecret)],
   );
   if(!inserted.rowCount) {
     const rejectedAmount=await db.query(`select 1 from audit_events where action='payment_amount_mismatch'
@@ -804,7 +841,12 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
     if(!pid && s.metadata?.billing_intent_id) {
       const {reconcileStripeSecondaryBillingWebhook}=await import("./unified-receivables");
       try {
-        await reconcileStripeSecondaryBillingWebhook(db,e,ctx?.merchantInstanceId??null);
+        const secondary = await reconcileStripeSecondaryBillingWebhook(db,e,ctx?.merchantInstanceId??null);
+        guard(secondary.handled,"PAYMENT_MISMATCH","The secondary checkout could not be matched to a payment attempt.",409);
+        if ((secondary.result as {mismatch?:string})?.mismatch==="amount") {
+          await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
+          return rejectedPaymentAmount();
+        }
       } catch(err) {
         if(err instanceof Error && err.message==="MERCHANT_INSTANCE_MISMATCH_WEBHOOK") {
           await audit(db,null,"webhook_merchant_mismatch","payments",s.metadata.billing_intent_id,{
@@ -866,7 +908,7 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
         await reconcileStripeSecondaryBillingWebhook(db,e,ctx?.merchantInstanceId??null);
       } catch(err) {
         if(err instanceof Problem && err.code==="MERCHANT_INSTANCE_MISMATCH") {
-          await audit(db,null,"webhook_merchant_mismatch","payments",dispute.id,{
+          await audit(db,null,"webhook_merchant_mismatch","payments",null,{
             event_id:e.id,dispute_id:dispute.id,received_merchant_id:ctx?.merchantInstanceId??null,
           });
           await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
@@ -965,8 +1007,8 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
       await reconcileStripeSecondaryBillingWebhook(db,e,ctx?.merchantInstanceId??null);
     } catch(err) {
       if(err instanceof Error && err.message==="MERCHANT_INSTANCE_MISMATCH_WEBHOOK") {
-        await audit(db,null,"webhook_merchant_mismatch","payments",(e.data.object as {id?:string}).id??null,{
-          event_id:e.id,received_merchant_id:ctx?.merchantInstanceId??null,
+        await audit(db,null,"webhook_merchant_mismatch","payments",null,{
+          event_id:e.id,provider_ref:e.data.object.id,received_merchant_id:ctx?.merchantInstanceId??null,
         });
         await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
         return rejectedMerchantMismatch();

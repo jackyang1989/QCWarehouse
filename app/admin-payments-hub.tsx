@@ -304,11 +304,13 @@ export function AdminPaymentsMerchantsHub({ actor }: { actor: Actor }) {
             <span key="pe" className="small">{r.provider} · {r.environment}</span>,
             r.currency,
             `${r.payment_count} (待 ${r.pending_count})`,
-            `$${(Number(r.gross_collected_cents) / 100).toFixed(2)}`,
-            `$${(Number(r.refunded_cents) / 100).toFixed(2)}`,
-            `$${(Number(r.net_collected_cents) / 100).toFixed(2)}`,
+            `${r.currency} ${(Number(r.gross_collected_cents) / 100).toFixed(2)}`,
+            `${r.currency} ${(Number(r.refunded_cents) / 100).toFixed(2)}`,
+            `${r.currency} ${(Number(r.net_collected_cents) / 100).toFixed(2)}`,
             <span key="fee" className="small">
-              费 ${(Number(r.provider_fees_cents) / 100).toFixed(2)} / 结 ${(Number(r.settled_net_cents) / 100).toFixed(2)}
+              费 {r.provider_fees_cents == null ? "待核" : (Number(r.provider_fees_cents) / 100).toFixed(2)}
+              {" / "}结 {r.settled_net_cents == null ? "待核" : (Number(r.settled_net_cents) / 100).toFixed(2)}
+              {r.pending_settlements > 0 && <small> · {r.pending_settlements} 笔待核</small>}
             </span>,
             <span key="d" className="small">
               兜底 {r.manual_followup_refunds} / 争议 {r.open_disputes}

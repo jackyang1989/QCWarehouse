@@ -11,6 +11,7 @@ import {
   type ProviderRow,
 } from "./integrations-admin";
 import { applyPayment, recordRefundOutcome } from "./payments";
+import { requireProductionCommerce } from "./production-commerce";
 import { createStripeClient, resolveMerchantStripeCredentials, resolvePrimaryActiveMerchant } from "./payment-merchants";
 import type { DB } from "../db";
 
@@ -204,6 +205,9 @@ export async function requestPaypalManualInvoice(
     applied_payment_id: string | null;
     free_authorization: object | null;
     inspection_quote_id: string | null;
+    scope_revision_id: string | null;
+    instruction_id: string | null;
+    snapshot: { book_version_id?: string } | null;
     dispatch_quote_id: string | null;
     storage_quote_id: string | null;
     iq_expires_at: string | null;
@@ -215,7 +219,7 @@ export async function requestPaypalManualInvoice(
   }>(
     db,
     `select c.id, c.org_id, c.purpose, c.amount_cents, c.currency, c.voided_at, c.applied_payment_id, c.free_authorization,
-            c.inspection_quote_id, c.dispatch_quote_id, c.storage_quote_id,
+            c.inspection_quote_id, c.scope_revision_id, c.instruction_id, c.snapshot, c.dispatch_quote_id, c.storage_quote_id,
             iq.expires_at iq_expires_at, iq.order_id,
             dq.expires_at dq_expires_at, dq.batch_id,
             sq.expires_at sq_expires_at, sq.disposition_id
@@ -293,6 +297,12 @@ export async function requestPaypalManualInvoice(
     };
   }
 
+  // Existing invoices remain accessible. Only a newly issued first-order
+  // instrument needs production approval; demo receipts never bind live funds.
+  const environment = isDemo() ? "sandbox" : provider.environment;
+  if (environment === "live" && charge.inspection_quote_id && !charge.scope_revision_id && !charge.instruction_id) {
+    await requireProductionCommerce(db, charge.snapshot?.book_version_id);
+  }
   let resolvedEmail = payerEmail?.trim() || null;
   if (!resolvedEmail) {
     resolvedEmail =
@@ -304,7 +314,7 @@ export async function requestPaypalManualInvoice(
       ).rows[0]?.original_email ?? null;
   }
 
-  const primaryPpMerchant = await resolvePrimaryActiveMerchant(db, "paypal_manual", provider.environment);
+  const primaryPpMerchant = await resolvePrimaryActiveMerchant(db, "paypal_manual", environment);
   const paymentId = uuid();
   await db.query(
     `insert into payments (
@@ -314,7 +324,7 @@ export async function requestPaypalManualInvoice(
     [
       paymentId,
       chargeItemId,
-      provider.environment,
+      environment,
       primaryPpMerchant?.id ?? null,
       primaryPpMerchant?.legal_entity_id ?? null,
       charge.amount_cents,
@@ -338,7 +348,7 @@ export async function requestPaypalManualInvoice(
   });
   await recordIntegrationEvent(db, {
     provider_key: "paypal_manual",
-    environment: provider.environment,
+    environment,
     event_kind: "payment_sync",
     status: "ok",
     summary: `Customer requested manual PayPal invoice for charge ${chargeItemId} ($${(charge.amount_cents / 100).toFixed(2)}).`,

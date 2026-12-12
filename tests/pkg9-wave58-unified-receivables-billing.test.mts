@@ -53,8 +53,17 @@ const mockSessions = new Map<
     currency: string;
     metadata: Record<string, string>;
     key: string;
+    livemode: boolean;
+    status: string;
+    expires_at?: number;
   }
 >();
+const issuedRefunds = new Map<string, { key: string; pi: string; amount: number }>();
+function mockBalance(source: string, amount: number) {
+  const fee = amount < 0 ? -2 : 17;
+  return { id: "txn_" + source, source, amount, fee, net: amount - fee, currency: "usd",
+    type: amount < 0 ? "refund" : "charge", status: "available", available_on: Math.floor(Date.now() / 1000) };
+}
 const stripeCallLog: Array<{ apiKey: string; op: string; ref?: string; metadata?: Record<string, string> }> = [];
 
 registerStripeClientFactory((apiKey) => {
@@ -82,10 +91,17 @@ registerStripeClientFactory((apiKey) => {
             amount_total: amount,
             currency: String(params.line_items?.[0]?.price_data?.currency ?? "usd"),
             metadata: (params.metadata ?? {}) as Record<string, string>,
-            key: apiKey,
+            key: apiKey, livemode: false, status: "open", expires_at: params.expires_at,
           };
           mockSessions.set(id, sess);
           stripeCallLog.push({ apiKey, op: "checkout.sessions.create", ref: id, metadata: sess.metadata });
+          return sess;
+        },
+        async expire(id: string) {
+          const sess = mockSessions.get(id);
+          assert(sess && sess.key === apiKey && sess.status === "open");
+          stripeCallLog.push({ apiKey, op: "checkout.sessions.expire", ref: id });
+          sess.status = "expired";
           return sess;
         },
         async retrieve(id: string) {
@@ -95,9 +111,27 @@ registerStripeClientFactory((apiKey) => {
         },
       },
     },
+    paymentIntents: {
+      async retrieve(id: string) {
+        const sess = [...mockSessions.values()].find((s) => s.payment_intent === id);
+        assert(sess && sess.key === apiKey, "A settlement must use the original merchant");
+        const ch = "ch_" + id;
+        return { id, livemode: false, status: "succeeded", amount_received: sess.amount_total,
+          currency: sess.currency, metadata: sess.metadata,
+          latest_charge: { id: ch, amount: sess.amount_total, currency: sess.currency, paid: true,
+            livemode: false, payment_intent: id, balance_transaction: mockBalance(ch, sess.amount_total) } };
+      },
+    },
     refunds: {
+      async retrieve(id: string) {
+        const refund = issuedRefunds.get(id);
+        assert(refund && refund.key === apiKey, "Refund settlement must use the original merchant");
+        return { id, status: "succeeded", payment_intent: refund.pi, amount: refund.amount, currency: "usd",
+          balance_transaction: mockBalance(id, -refund.amount) };
+      },
       async create(params: Stripe.RefundCreateParams) {
         const refId = `re_test_w58_${seq++}`;
+        issuedRefunds.set(refId, { key: apiKey, pi: String(params.payment_intent), amount: Number(params.amount) });
         stripeCallLog.push({
           apiKey,
           op: "refunds.create",
@@ -880,7 +914,7 @@ test("T58-3 (E535–E536 · Original-Merchant Refunds After Primary Switch, Hand
         object: {
           id: "dp_test_w58_001",
           payment_intent: stripePiId,
-          amount: 500,
+          amount: 500, currency: "usd",
           status: "needs_response",
           evidence_details: { due_by: Math.floor(Date.now() / 1000) + 7 * 86400 },
         },
@@ -915,7 +949,7 @@ test("T58-3 (E535–E536 · Original-Merchant Refunds After Primary Switch, Hand
         object: {
           id: "dp_test_w58_001",
           payment_intent: stripePiId,
-          amount: 500,
+          amount: 500, currency: "usd",
           status: "won",
         },
       },
@@ -1138,4 +1172,227 @@ test("T58-5 (PAGE-C22 / PAGE-M06 / PAGE-M07 · Tenant Isolation, RBAC, adminTabs
     assert.notEqual(zh, localizeErrorCode("SERVER_ERROR", "zh-CN"));
     assert.notEqual(en, zh);
   }
+});
+
+async function openBillingCheckout(amount: number, existing?: string) {
+  const obligation = existing ?? (await financeStaff.client.fetch("/staff/billing/obligations", {
+    org_id: custA.orgId, purpose: "packing_handling", amount_cents: amount,
+    merchant_instance_id: merchantBId, legal_entity_id: leBId,
+    description_en: "Isolated secondary cash lifecycle", description_zh: "独立核对包装收费",
+  }, "POST", 201)).body.id;
+  const { statement } = (await custA.client.fetch("/me/billing/statements", {
+    obligation_ids: [obligation], expires_in_hours: 2,
+  }, "POST", 201)).body;
+  const checkoutPath = `/me/billing/statements/${statement.id}/checkout`;
+  const { intent } = (await custA.client.fetch(checkoutPath, { provider: "stripe" })).body;
+  const session = mockSessions.get(intent.provider_ref)!;
+  assert.equal(session.key, KEY_B);
+  assert.equal(session.expires_at, Math.floor(Date.parse(statement.expires_at) / 1000));
+  return { obligation, statement, session, intent, checkoutPath };
+}
+
+function sendBillingCash(item: Awaited<ReturnType<typeof openBillingCheckout>>, created: number,
+  id = "evt_" + randomUUID(), patch: Record<string, unknown> = {}) {
+  const { session } = item;
+  return sendSignedWebhook({
+    id, type: "checkout.session.completed", account: ACCT_B, livemode: false, created,
+    data: { object: { id: session.id, amount_total: session.amount_total, currency: session.currency,
+      payment_status: "paid", payment_intent: session.payment_intent, metadata: session.metadata,
+      customer_details: { email: "private-raw-should-not-leak@example.test" }, ...patch } },
+  }, WHSEC_B);
+}
+
+async function drainBillingWorkers() {
+  for (let i = 0; i < 60 && await workOnce(); i++) { /* bounded worker drain */ }
+}
+
+test("T58-6 QC-AUD-003: original checkout closes, competing receipt refunded under SoD without contaminating winner", async () => {
+  const old = await openBillingCheckout(827);
+  const t = Math.floor(Date.now() / 1000);
+  await custB.client.fetch(old.checkoutPath, { provider: "stripe" }, "POST", 404);
+  const foreign = await sendBillingCash(old, t, undefined, { id: "cs_test_another_session" });
+  assert.notEqual(foreign.status, 200);
+  const wrongEntity = await sendBillingCash(old, t, undefined, {
+    metadata: { ...old.session.metadata, legal_entity_id: leAId },
+  });
+  assert.equal(wrongEntity.status, 409);
+  assert.equal(wrongEntity.body.error.code, "MERCHANT_INSTANCE_MISMATCH");
+  assert.equal((await pool.query("SELECT 1 FROM billing_payment_allocations WHERE payment_intent_id=$1",
+    [old.intent.id])).rowCount, 0);
+  await financeStaff.client.fetch(`/staff/billing/statements/${old.statement.id}/cancel`, {
+    reason: "Customer requested a replacement statement",
+  });
+  await drainBillingWorkers();
+  assert.equal(old.session.status, "expired");
+  assert.equal(stripeCallLog.filter((c) => c.op === "checkout.sessions.expire" && c.ref === old.session.id).length, 1);
+  const fresh = await openBillingCheckout(827, old.obligation);
+  const eventId = "evt_paid_" + randomUUID();
+  const arrivals = await Promise.all([
+    sendBillingCash(fresh, t, eventId), sendBillingCash(fresh, t, eventId),
+    sendBillingCash(old, t), sendBillingCash(old, t),
+  ]);
+  for (const result of arrivals) assert.equal(result.status, 200, JSON.stringify(result.body));
+  const account = await financeStaff.client.fetch("/staff/billing/refunds");
+  const cash = account.body.receipts.find((r: {id:string}) => r.id === old.intent.id);
+  assert(cash.reconciliation_reason && cash.refundable_cents === 827);
+  assert.equal(cash.net_cents, null, "Settlement unknown is not zero");
+  const path = `/staff/billing/intents/${old.intent.id}/refunds`;
+  await custB.client.fetch(path, { amount_cents: 827, reason: "Denied" }, "POST", 403);
+  const refunds = await Promise.all([1,2].map(() => financeStaff.client.fetchRaw(path, {
+    amount_cents: 827, reason: "Customer already settled the replacement; return the surplus",
+  })));
+  assert.deepEqual(refunds.map((r) => r.status).sort(), [201,409]);
+  const accepted = refunds.find((r) => r.status === 201)!.body;
+  assert.deepEqual(accepted.allocations, []);
+  const decide = `/staff/billing/refunds/${accepted.refund.id}/decision`;
+  const approval = { decision: "approve", revision: 1, reason: "Verified actual provider receipt" };
+  await noMfaSuperAdmin.client.fetch(decide, approval, "POST", 403);
+  await superAdmin.client.fetch(decide, approval);
+  await drainBillingWorkers();
+  assert.equal((await sendBillingCash(old, t)).status, 200);
+  const balances = (await pool.query(`
+    SELECT p.state, s.state AS statement_state, o.applied_payment_intent_id, o.refunded_cents,
+      (SELECT count(*)::int FROM billing_payment_allocations WHERE obligation_id=o.id) AS allocations
+    FROM billing_payment_intents p JOIN billing_statements s ON s.id=p.statement_id
+    JOIN receivable_obligations o ON o.id=$2 WHERE p.id=$1`, [old.intent.id, old.obligation])).rows[0];
+  assert.deepEqual(balances, { state: "refunded", statement_state: "cancelled",
+    applied_payment_intent_id: fresh.intent.id, refunded_cents: 0, allocations: 1 });
+  assert.equal((await pool.query("select 1 from tickets where details->>'payment_intent_id'=$1", [old.intent.id])).rowCount, 1);
+});
+
+test("T58-7 QC-AUD-003: on-time receipt delayed past sweep recovers once; genuinely late cash never allocates", async () => {
+  const { expireDueSecondaryStatements } = await import("../packages/core/unified-receivables");
+  const ontime = await openBillingCheckout(521);
+  const late = await openBillingCheckout(522);
+  const deadline = Math.floor(Date.now() / 1000) - 3;
+  // Shorten the isolated fixture clock; neither the money nor the reservation state is set by SQL.
+  await pool.query("UPDATE billing_statements SET expires_at=to_timestamp($1) WHERE id=ANY($2::uuid[])",
+    [deadline, [ontime.statement.id, late.statement.id]]);
+  assert(await transaction(expireDueSecondaryStatements));
+  assert.equal((await sendBillingCash(ontime, deadline - 1)).status, 200);
+  assert.equal((await sendBillingCash(late, deadline)).status, 200);
+  const rows = (await pool.query("SELECT state,paid_at FROM billing_statements WHERE id=ANY($1::uuid[]) ORDER BY total_cents",
+    [[ontime.statement.id,late.statement.id]])).rows;
+  assert.equal(rows[0].state, "paid");
+  assert.equal(rows[0].paid_at.getTime(), (deadline - 1) * 1000);
+  assert.equal(rows[1].state, "expired");
+  assert.equal(rows[1].paid_at, null);
+});
+
+test("T58-8 QC-AUD-004/005: verified external refunds reserve once, mismatch is visible, signed settlement legs by actual movement day", async () => {
+  const { scheduleStripeSettlements, importStripeSettlement } = await import("../packages/core/stripe-settlements");
+  const { getPeriodFinanceFacts } = await import("../packages/core/finance-period");
+  const purchase = await openBillingCheckout(641);
+  const t = Math.floor(Date.now()/1000);
+  assert.equal((await sendBillingCash(purchase, t)).status, 200);
+  const ref = "re_dashboard_" + randomUUID();
+  const send = (status: string, amount = 137, currency = "usd", eventTime = t, id = "evt_" + randomUUID()) =>
+    sendSignedWebhook({ id, type: "refund.updated", created: eventTime, livemode: false, account: ACCT_B,
+      data: { object: { id: ref, payment_intent: purchase.session.payment_intent, status, amount, currency } } }, WHSEC_B);
+  const result = async () => (await pool.query("SELECT * FROM billing_refunds WHERE provider_ref=$1", [ref])).rows;
+  await send("pending");
+  const [pending] = await result();
+  assert.equal(pending.state, "approved");
+  assert.equal(pending.source, "provider_dashboard");
+  assert.equal(pending.approved_by, null);
+  assert.equal((await pool.query("SELECT 1 FROM outbox_events WHERE payload->>'billing_refund_id'=$1", [pending.id])).rowCount, 0);
+  await send("succeeded", 136);
+  await send("succeeded", 137, "cny");
+  assert.equal((await result())[0].state, "approved");
+  const alerts = await pool.query(`SELECT 1 FROM tickets WHERE details->>'reason'='refund_contract_mismatch'
+    AND details->>'provider_ref'=$1`,[ref]);
+  assert.equal(alerts.rowCount, 1);
+  const evt = "evt_external_" + randomUUID();
+  await Promise.all([send("succeeded",137,"usd",t,evt),send("succeeded",137,"usd",t,evt)]);
+  await send("pending");
+  const success = await result();
+  assert.equal(success.length, 1);
+  assert.equal(success[0].state, "succeeded");
+  assert.equal(success[0].succeeded_at.valueOf(), t * 1000);
+  assert.equal((await pool.query("SELECT refunded_cents FROM receivable_obligations WHERE id=$1",
+    [purchase.obligation])).rows[0].refunded_cents, 137);
+  issuedRefunds.set(ref, { key: KEY_B, pi: purchase.session.payment_intent, amount: 137 });
+  await Promise.all([scheduleStripeSettlements(),scheduleStripeSettlements()]);
+  await drainBillingWorkers();
+  const legs = (await pool.query(`SELECT movement_cents,fee_cents::int,net_cents::int,merchant_instance_id,settled_at
+    FROM payment_cash_movements WHERE secondary AND id=$1 ORDER BY movement_cents DESC`, [purchase.intent.id])).rows;
+  assert.deepEqual(legs.map((l) => [l.movement_cents,l.fee_cents,l.net_cents]), [[641,17,624],[-137,-2,-135]]);
+  assert(legs.every((l) => l.merchant_instance_id === merchantBId && l.settled_at));
+  await transaction((db) => importStripeSettlement(db,pending.id,new Date(),"billing_refund_id"));
+  assert.equal((await pool.query("SELECT 1 FROM payment_settlements WHERE billing_refund_id=$1",[pending.id])).rowCount, 1);
+  const facts = await transaction((db) => getPeriodFinanceFacts(db,
+    [true,custA.orgId,new Date(t*1000).toISOString(),new Date((t+1)*1000).toISOString()]));
+  const refund = facts.cash.find((r) => r.kind === "refund" && r.currency === "USD")!;
+  assert(refund.cents >= 137 && refund.fees <= -2 && Number(refund.settled_net) <= -135);
+  const summary = (await financeStaff.client.fetch(
+    "/staff/admin/payments/reconciliation-by-merchant?merchant_instance_id=" + merchantBId)).body;
+  const group = summary.rows.find((r: {currency:string;provider:string}) => r.currency === "USD" && r.provider === "stripe");
+  assert(group.refunded_cents >= 137 && group.gross_collected_cents >= 641);
+  assert(group.settled_net_cents != null && group.provider_fees_cents != null);
+  const sameMerchant = (await financeStaff.client.fetch("/staff/billing/refunds")).body;
+  assert.equal(Number(sameMerchant.refunds.find((r: {id:string}) => r.id === pending.id).net_cents), -135);
+});
+
+test("T58-9 QC-AUD-006: summaries preserve linkage, disputed original retained only under controlled encryption and legal hold", async () => {
+  const sample = await openBillingCheckout(332);
+  const created = Math.floor(Date.now()/1000);
+  const eventId = "evt_summary_" + randomUUID();
+  await sendBillingCash(sample, created, eventId);
+  await sendBillingCash(sample, created, eventId);
+  const dispute = "dp_" + randomUUID();
+  const disputed = "evt_dispute_" + randomUUID();
+  const callback = await sendSignedWebhook({
+    id: disputed, type: "charge.dispute.created", account: ACCT_B, livemode: false, created,
+    data: { object: { id: dispute, payment_intent: sample.session.payment_intent,
+      amount: 332, currency: "usd", status: "needs_response", evidence: { customer_name: "Private dispute record" } } },
+  },WHSEC_B);
+  assert.equal(callback.status, 200);
+  const events = async () => (await pool.query(`SELECT id, event_id, payload, encrypted_raw_payload
+    FROM payment_events WHERE event_id=ANY($1::text[])`,[[eventId,disputed]])).rows;
+  const original = await events();
+  assert.equal(original.length,2);
+  for (const item of original) {
+    assert.equal(item.payload.created,created);
+    assert(item.encrypted_raw_payload instanceof Buffer);
+    assert(!/Private dispute record|private-raw|customer_details|evidence/.test(JSON.stringify(item.payload)));
+  }
+  assert.equal(original.find((r) => r.event_id === disputed)!.payload.data.object.id,dispute);
+  await pool.query(`UPDATE payment_events SET legal_hold=(event_id=$2), raw_payload_expires_at=now()-interval '1 minute'
+    WHERE event_id=ANY($1::text[])`,[[eventId,disputed],disputed]);
+  await superAdmin.client.fetch("/staff/admin/payments/webhooks/purge-expired",{});
+  await assert.rejects(pool.query(
+    "UPDATE payment_events SET encrypted_raw_payload=null,legal_hold=false WHERE event_id=$1", [disputed]),
+    { code: "55000" });
+  const kept = await events();
+  assert.equal(kept.find((r) => r.event_id === eventId)!.encrypted_raw_payload,null);
+  assert.deepEqual(kept.find((r) => r.event_id === disputed)!.encrypted_raw_payload,
+    original.find((r) => r.event_id === disputed)!.encrypted_raw_payload);
+  await pool.query("UPDATE payment_events SET legal_hold=false WHERE event_id=$1",[disputed]);
+  await superAdmin.client.fetch("/staff/admin/payments/webhooks/purge-expired",{});
+  assert((await events()).every((r) => r.encrypted_raw_payload === null));
+  assert.equal((await pool.query(`SELECT 1 FROM audit_events WHERE action='webhook_legal_hold_transition'
+    AND entity_id=$1`,[original.find((e) => e.event_id === disputed)!.id])).rowCount,2);
+  assert.equal((await pool.query(`SELECT 1 FROM audit_events WHERE action='expired_webhook_raw_purged'
+    AND entity_id=ANY($1::uuid[])`,[original.map((r) => r.id)])).rowCount,2);
+});
+
+test("T58-10: late dispute notifications cannot regress a later close or change the bound merchant, payment or currency", async () => {
+  const first = await openBillingCheckout(389);
+  const second = await openBillingCheckout(389);
+  const t = Math.floor(Date.now()/1000);
+  assert.equal((await sendBillingCash(first, t)).status, 200);
+  assert.equal((await sendBillingCash(second, t)).status, 200);
+  const ref = "dp_w58_" + randomUUID();
+  const deliver = (item: typeof first, type: string, status: string, created: number, currency = "usd") =>
+    sendSignedWebhook({ id: "evt_" + randomUUID(), type, created, livemode: false, account: ACCT_B,
+      data: { object: { id: ref, payment_intent: item.session.payment_intent, amount: 389, currency, status } } }, WHSEC_B);
+  assert.equal((await deliver(first,"charge.dispute.closed","won",t+2)).status, 200);
+  assert.equal((await deliver(first,"charge.dispute.created","needs_response",t+1)).status, 200);
+  assert.equal((await deliver(first,"charge.dispute.updated","needs_response",t+3)).status, 200);
+  assert.equal((await deliver(second,"charge.dispute.updated","needs_response",t+4)).status, 409);
+  assert.equal((await deliver(first,"charge.dispute.updated","needs_response",t+5,"cny")).status, 409);
+  const original = (await pool.query("SELECT payment_intent_id,state FROM billing_disputes WHERE provider_dispute_id=$1",[ref])).rows;
+  assert.deepEqual(original,[{ payment_intent_id: first.intent.id,state: "won" }]);
+  assert.equal((await pool.query("SELECT 1 FROM billing_statements WHERE id=ANY($1::uuid[]) AND state='paid'",
+    [[first.statement.id,second.statement.id]])).rowCount,2);
 });

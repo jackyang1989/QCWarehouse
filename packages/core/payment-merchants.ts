@@ -1,7 +1,7 @@
 import Stripe from "stripe";
 import { z } from "zod";
 import type { DB } from "../db";
-import { audit, guard, lock, one, paymentGrossCents, role, uuid, type Actor } from "./common";
+import { audit, guard, lock, one, role, uuid, type Actor } from "./common";
 import { requireStaffMfa } from "./auth";
 import { emitActiveSuperAdminEvent } from "./communications";
 import { decryptSecret, encryptSecret } from "./crypto";
@@ -595,12 +595,25 @@ export async function computeImpactCounts(db: Pick<DB, "query">, instanceId: str
     ),
   ]);
 
-  const pendingCheckouts = payCounts.rows[0]?.pending_checkouts ?? 0;
-  const unsettledPayments = payCounts.rows[0]?.unsettled_succeeded ?? 0;
-  const pendingRefunds = refCounts.rows[0]?.open_refunds ?? 0;
-  const openDisputes = dispCount.rows[0]?.open_disputes ?? 0;
+  const secondary = (await db.query(
+    `SELECT
+      (SELECT count(*)::int FROM billing_payment_intents p WHERE p.merchant_instance_id=$1 AND
+        (p.state IN ('requires_payment','processing') OR EXISTS (
+          SELECT 1 FROM outbox_events j WHERE j.type='payment.checkout_expire'
+          AND j.payload->>'billing_intent_id'=p.id::text AND j.processed_at IS NULL AND j.cancelled_at IS NULL))) AS checkouts,
+      (SELECT count(*)::int FROM payment_cash_movements WHERE merchant_instance_id=$1 AND provider='stripe'
+        AND settled_at IS NULL AND (secondary OR source_kind='refund_id')) AS outstanding,
+      (SELECT count(*)::int FROM billing_refunds WHERE merchant_instance_id=$1 AND
+        (state IN ('requested','approved') OR manual_followup_required)) AS refunds,
+      (SELECT count(*)::int FROM billing_disputes WHERE merchant_instance_id=$1 AND
+        state NOT IN ('won','lost','warning_closed','prevented','resolved_by_staff')) AS disputes`, [instanceId])).rows[0];
+  const pendingCheckouts = (payCounts.rows[0]?.pending_checkouts ?? 0) + secondary.checkouts;
+  const unsettledPayments = (payCounts.rows[0]?.unsettled_succeeded ?? 0) + secondary.outstanding;
+  const pendingRefunds = (refCounts.rows[0]?.open_refunds ?? 0) + secondary.refunds;
+  const openDisputes = (dispCount.rows[0]?.open_disputes ?? 0) + secondary.disputes;
   const unprocessedEvents = evtCount.rows[0]?.unprocessed_events ?? 0;
   const blockingReasons: string[] = [];
+  if (unprocessedEvents > 0) blockingReasons.push(`${unprocessedEvents} unprocessed webhook(s)`);
   if (pendingCheckouts > 0) blockingReasons.push(`${pendingCheckouts} pending checkout(s)`);
   if (pendingRefunds > 0) blockingReasons.push(`${pendingRefunds} pending/manual-followup refund(s)`);
   if (openDisputes > 0) blockingReasons.push(`${openDisputes} open dispute(s)`);
@@ -1175,56 +1188,57 @@ export async function reconcileByMerchant(
   }
   if (filter.from_date) {
     params.push(filter.from_date);
-    conds.push(`p.created_at >= ($${params.length}::date)::timestamptz`);
+    conds.push(`p.event_at >= ($${params.length}::date::timestamp AT TIME ZONE 'UTC')`);
   }
   if (filter.to_date) {
     params.push(filter.to_date);
-    conds.push(`p.created_at < (($${params.length}::date + 1))::timestamptz`);
+    conds.push(`p.event_at < (($${params.length}::date + 1)::timestamp AT TIME ZONE 'UTC')`);
   }
   const whereSql = conds.length ? `where ${conds.join(" and ")}` : "";
 
   const rows = (
     await db.query(
-      `select
+      `WITH attempts AS (
+         SELECT false AS secondary, id, merchant_instance_id, legal_entity_id, currency, environment, provider, state, created_at
+         FROM payments UNION ALL
+         SELECT true, id, merchant_instance_id, legal_entity_id, currency, environment, provider, state, created_at
+         FROM billing_payment_intents
+       ), movements AS (
+         SELECT a.*, c.movement_cents, c.fee_cents, c.net_cents, c.settled_at,
+           CASE WHEN c.source_id IS NOT NULL THEN c.movement_at ELSE a.created_at END AS event_at,
+           c.movement_cents IS NULL OR c.movement_cents>0 AS is_attempt
+         FROM attempts a LEFT JOIN payment_cash_movements c ON c.id=a.id AND c.secondary=a.secondary
+       ), followups AS (
+         SELECT false AS secondary,payment_id,count(*)::int AS n FROM refunds WHERE manual_followup_required GROUP BY payment_id
+         UNION ALL SELECT true,payment_intent_id,count(*)::int FROM billing_refunds WHERE manual_followup_required GROUP BY payment_intent_id
+       ), disputes AS (
+         SELECT false AS secondary,payment_id,count(*)::int AS n FROM payment_disputes
+           WHERE state NOT IN ('won','lost','warning_closed','prevented','resolved_by_staff') GROUP BY payment_id
+         UNION ALL SELECT true,payment_intent_id,count(*)::int FROM billing_disputes
+           WHERE state NOT IN ('won','lost','warning_closed','prevented','resolved_by_staff') GROUP BY payment_intent_id
+       )
+       SELECT
          p.merchant_instance_id,
          coalesce(m.instance_code, 'legacy_unassigned') as instance_code,
          coalesce(p.legal_entity_id, m.legal_entity_id) as legal_entity_id,
          coalesce(le.entity_code, 'LEGACY') as entity_code,
          coalesce(le.legal_name, 'Legacy Single-Merchant Environment') as legal_name,
-         p.provider,
-         p.environment,
-         upper(p.currency) as currency,
-         count(*)::int as payment_count,
-         count(*) filter (where p.state in ('requires_payment', 'processing'))::int as pending_count,
-         count(*) filter (where p.state in ('succeeded', 'partially_refunded', 'refunded'))::int as settled_payment_count,
-         coalesce(sum(case when p.state in ('succeeded', 'partially_refunded', 'refunded') then ${paymentGrossCents} else 0 end), 0)::bigint as gross_collected_cents,
-         coalesce(sum(coalesce(ref_agg.refunded_cents, 0)), 0)::bigint as refunded_cents,
-         coalesce(sum(coalesce(ref_agg.manual_followup_count, 0)), 0)::int as manual_followup_refunds,
-         coalesce(sum(coalesce(ps.fee_minor, 0)), 0)::bigint as provider_fees_cents,
-         coalesce(sum(coalesce(ps.net_minor, 0)), 0)::bigint as settled_net_cents,
-         coalesce(sum(coalesce(disp_agg.open_disputes, 0)), 0)::int as open_disputes
-       from payments p
+         p.provider, p.environment, upper(p.currency) as currency,
+         count(*) filter (where p.is_attempt)::int as payment_count,
+         count(*) filter (where p.state in ('requires_payment','processing'))::int as pending_count,
+         count(*) filter (where p.movement_cents>0)::int as settled_payment_count,
+         coalesce(sum(p.movement_cents) filter (where p.movement_cents>0),0) as gross_collected_cents,
+         coalesce(sum(-p.movement_cents) filter (where p.movement_cents<0),0) as refunded_cents,
+         coalesce(sum(f.n),0)::int as manual_followup_refunds,
+         sum(p.fee_cents)::bigint as provider_fees_cents,
+         sum(p.net_cents)::bigint as settled_net_cents,
+         count(*) filter (where p.movement_cents is not null and p.settled_at is null)::int as pending_settlements,
+         coalesce(sum(d.n),0)::int as open_disputes
+       from movements p
        left join merchant_instances m on m.id = p.merchant_instance_id
        left join legal_entities le on le.id = coalesce(p.legal_entity_id, m.legal_entity_id)
-       left join lateral (
-         select
-           coalesce(sum(case when r.state = 'succeeded' then r.amount_cents else 0 end), 0)::bigint as refunded_cents,
-           count(*) filter (where r.manual_followup_required = true)::int as manual_followup_count
-         from refunds r
-         where r.payment_id = p.id
-       ) ref_agg on true
-       left join lateral (
-         select ps1.fee_minor, ps1.net_minor
-         from payment_settlements ps1
-         where ps1.payment_id = p.id and ps1.settled_at is not null
-         order by ps1.settled_at desc
-         limit 1
-       ) ps on true
-       left join lateral (
-         select count(*)::int as open_disputes
-         from payment_disputes d
-         where d.payment_id = p.id and d.state not in ('won', 'lost', 'warning_closed', 'prevented', 'resolved_by_staff')
-       ) disp_agg on true
+       left join followups f on f.payment_id=p.id and f.secondary=p.secondary and p.is_attempt
+       left join disputes d on d.payment_id=p.id and d.secondary=p.secondary and p.is_attempt
        ${whereSql}
        group by
          p.merchant_instance_id, coalesce(m.instance_code, 'legacy_unassigned'),
@@ -1243,8 +1257,8 @@ export async function reconcileByMerchant(
       gross_collected_cents: gross,
       refunded_cents: refunded,
       net_collected_cents: gross - refunded,
-      provider_fees_cents: Number(r.provider_fees_cents ?? 0),
-      settled_net_cents: Number(r.settled_net_cents ?? 0),
+      provider_fees_cents: r.provider_fees_cents == null ? null : Number(r.provider_fees_cents),
+      settled_net_cents: r.settled_net_cents == null ? null : Number(r.settled_net_cents),
     };
   });
 
@@ -1282,6 +1296,7 @@ export async function reconcileByMerchantCsv(
     "net_collected_cents",
     "provider_fees_cents",
     "settled_net_cents",
+    "pending_settlements",
     "manual_followup_refunds",
     "open_disputes",
   ];
@@ -1303,9 +1318,10 @@ export async function purgeExpiredRawWebhookPayloads(db: DB, actor?: Actor, sess
   const res = await db.query(
     `update payment_events
      set encrypted_raw_payload = null
-     where encrypted_raw_payload is not null
+     where encrypted_raw_payload is not null AND NOT legal_hold
        and raw_payload_expires_at is not null
-       and raw_payload_expires_at <= clock_timestamp()`,
+       and raw_payload_expires_at <= clock_timestamp() RETURNING id`,
   );
+  for (const { id } of res.rows) await audit(db, actor ?? null, "expired_webhook_raw_purged", "payment_events", id);
   return { purged: res.rowCount ?? 0 };
 }
