@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import {useLocale} from "./locale-context";
 import { Action, Form, Panel, RequestError, Table, Tag, request, stamp, text, useLoad, type Row } from "./ui";
 import { StatusBanner } from "./admin-labels";
 import { AdminCaptureVerificationPanel } from "./admin-capture-verification";
@@ -528,7 +529,33 @@ export function AdminMediaCenterDesk({ actor }: { actor: Actor }) {
   );
 }
 
+function useEvidenceWords() {
+  const {locale}=useLocale();
+  return (zh:string,en:string)=>locale==="zh-CN"?zh:en;
+}
+
+function EvidencePreview({id,variant,video=false,refresh}:{id:string;variant:"original"|"annotated"|"thumbnail"|"video_poster";video?:boolean;refresh:()=>void}) {
+  const l=useEvidenceWords();
+  const [attempt,retry]=useState(0);
+  const [state,change]=useState<"pending"|"loaded"|"error">("pending");
+  const src="/api/v1/staff/admin/media/"+id+"/stream?variant="+variant+(attempt?"&retry="+attempt:"");
+  const label=variant==="original"?l("原件","Original"):variant==="annotated"?l("标注图","Annotation"):variant==="video_poster"?l("视频封面","Poster"):l("缩略图","Thumbnail");
+  if(state==="error")return <div className="notice warning" role="alert">
+    <p>{label}{l("读取失败，未能核实内容。请确认网络、访问权限和存储状态。"," could not be verified. Check the connection, permissions and storage status.")}</p>
+    <button type="button" className="button sm" onClick={()=>{refresh();change("pending");retry(n=>n+1);}}>{l("重新读取","Retry: ")}{label}</button>
+  </div>;
+  return <>
+    {video ? <video controls preload="metadata" style={{width:"100%",maxHeight:320}} src={src}
+      onLoadedData={()=>change("loaded")} onError={()=>change("error")}/> :
+      <img src={src} alt={label} style={{maxWidth:"100%",borderRadius:6}}
+        onLoad={()=>change("loaded")} onError={()=>change("error")}/>}
+    <p role="status" className="small muted">{state==="loaded" ? (video?l("视频首帧已载入","First frame loaded"):label+l("已载入"," loaded")) :
+      (video?l("播放后核实视频内容","Play to verify the video"):l("正在读取","Loading ")+label+"…")}</p>
+  </>;
+}
+
 export function AdminMediaDetailDesk({ id, actor }: { id: string; actor: Actor }) {
+  const l=useEvidenceWords();
   const detailLoad = useLoad(`/staff/admin/media/${id}`);
   const [actionError, setActionError] = useState<string>();
   const [notice, setNotice] = useState<{ tone: "info" | "warning" | "error" | "success"; text: string }>();
@@ -537,12 +564,13 @@ export function AdminMediaDetailDesk({ id, actor }: { id: string; actor: Actor }
   const record = data?.record;
   const variants: Row[] = data?.variants ?? [];
   const annotatedVariant = variants.find((v) => v.variant_kind === "annotated");
+  const preview=variants.find((v)=>v.variant_kind==="thumbnail"||v.variant_kind==="video_poster");
 
   if (detailLoad.error) {
-    return <StatusBanner tone="error" title="无法读取媒体详情">{detailLoad.error}</StatusBanner>;
+    return <StatusBanner tone="error" title={l("无法读取媒体详情","Unable to open evidence")}>{detailLoad.error}</StatusBanner>;
   }
   if (!record) {
-    return <Panel title="媒体证据详情">正在加载证据档案…</Panel>;
+    return <Panel title={l("媒体证据详情","Evidence details")}>{l("正在加载证据档案…","Loading evidence…")}</Panel>;
   }
 
   return (
@@ -551,81 +579,80 @@ export function AdminMediaDetailDesk({ id, actor }: { id: string; actor: Actor }
       {actionError && <StatusBanner tone="error" title="操作受阻">{actionError}</StatusBanner>}
 
       <Panel
-        title={`媒体证据详情 · ${record.capture_key}`}
-        subtitle={`原件 SHA-256: ${record.original_sha256}`}
+        title={<span style={{overflowWrap:"anywhere"}}>{l("媒体证据详情 · ","Evidence details · ")}{record.capture_key}</span>}
+        subtitle={<span style={{overflowWrap:"anywhere"}}>{l("原件 SHA-256: ","Original SHA-256: ")}{record.original_sha256}</span>}
       >
         <div className="actions" style={{ marginBottom: 12 }}>
-          <Link className="button small" href="/admin/media">返回媒体中心</Link>
-          <Tag tone={record.deleted ? "red" : record.playable ? "green" : "yellow"}>
-            {record.deleted ? "已受控删除/作废" : record.playable ? "原件可安全访问" : record.processing_state}
+          <Link className="button small" href="/admin/media">{l("返回媒体中心","Back to media")}</Link>
+          <Tag tone={record.deleted ? "red" : STATE_TONE[record.processing_state]?.tone ?? "gray"}>
+            {record.deleted ? l("已受控删除/作废","Deleted or voided") : l(STATE_TONE[record.processing_state]?.label ?? record.processing_state,record.processing_state.replaceAll("_"," "))}
           </Tag>
-          {record.legal_hold && <Tag tone="red">争议法律保全锁定</Tag>}
+          {record.legal_hold && <Tag tone="red">{l("争议法律保全锁定","Legal hold")}</Tag>}
         </div>
 
         <div className="split-grid" style={{ marginBottom: 14 }}>
           <div className="panel" style={{ padding: 12 }}>
-            <strong>不可变原始证据对照</strong>
-            {record.deleted ? (
-              <StatusBanner tone="warning" title="原件已受控删除">
-                该媒体已执行受控删除/作废（{record.quarantine_reason ?? "archived"}），系统严禁伪造可播放状态。
-              </StatusBanner>
+            <strong>{l("不可变原始证据对照","Original evidence and derivatives")}</strong>
+            {record.deleted || record.processing_state==="cancelled" ? (
+              <StatusBanner tone="warning" title={l("原件已归档或作废","Archived or voided")}>{l("该记录不再提供原件预览。","This record no longer provides the original.")}</StatusBanner>
+            ) : !data?.view_capabilities?.can_download_original ? (
+              <>
+                <p className="notice">{l("当前岗位无原件访问权限。这里只显示已授权的摘要或预览。","Your role may view only authorized metadata and previews, not the original.")}</p>
+                {preview && <EvidencePreview key={id+preview.id} id={id} variant={preview.variant_kind} refresh={detailLoad.reload}/>}
+              </>
+            ) : !record.original_ready || record.storage_object_status!=="ready" ? (
+              <div className="notice warning">{l("原件尚未就绪，当前不能核实原件内容。","The original is not ready for verification.")}
+                <button className="button sm" type="button" onClick={detailLoad.reload}>{l("重新核实状态","Refresh status")}</button>
+              </div>
             ) : record.media_kind === "video" ? (
-              <video controls style={{ width: "100%", maxHeight: 320 }} src={`/api/v1/staff/admin/media/${record.id}/stream?variant=original`} />
+              <EvidencePreview key={id} id={id} video variant="original" refresh={detailLoad.reload}/>
             ) : record.media_kind === "photo" ? (
               <div className="split-grid">
                 <div>
-                  <p className="small muted">原始件（未裁切/未标注）</p>
-                  <img
-                    src={`/api/v1/staff/admin/media/${record.id}/stream?variant=original`}
-                    alt="Original evidence"
-                    style={{ maxWidth: "100%", borderRadius: 6 }}
-                  />
+                  <p className="small muted">{l("原始件（未裁切/未标注）","Original (no crop or annotation)")}</p>
+                  <EvidencePreview key={id} id={id} variant="original" refresh={detailLoad.reload}/>
                 </div>
                 {annotatedVariant && (
                   <div>
-                    <p className="small muted">派生标注图 v{annotatedVariant.variant_version}</p>
-                    <img
-                      src={`/api/v1/staff/admin/media/${record.id}/stream?variant=annotated`}
-                      alt="Annotated derivative"
-                      style={{ maxWidth: "100%", borderRadius: 6 }}
-                    />
+                    <p className="small muted">{l("派生标注图 v","Annotation v")}{annotatedVariant.variant_version}</p>
+                    <EvidencePreview key={id+annotatedVariant.id} id={id} variant="annotated" refresh={detailLoad.reload}/>
                   </div>
                 )}
               </div>
             ) : (
-              <p className="small muted">文档原件 · {record.original_mime} · {formatBytes(record.original_size_bytes)}</p>
+              <p className="small muted">{l("文档原件 · ","Original document · ")}{record.original_mime} · {formatBytes(record.original_size_bytes)}{l("（未载入内容）"," (contents not loaded)")}</p>
             )}
           </div>
 
           <div className="panel" style={{ padding: 12 }}>
-            <strong>溯源、时间真实性与责任快照</strong>
-            <p className="small">来源类型：{record.source_type}（可信度：{record.source_trust_level}）</p>
-            <p className="small">实际采集时间：{record.actual_captured_at ? stamp(record.actual_captured_at) : `未知 (${record.time_unknown_reason ?? "-"})`}</p>
-            <p className="small">时间来源：{record.time_source} · 时钟偏差告警：{record.clock_skew_flagged ? "是" : "否"}</p>
-            <p className="small">服务端接收：{stamp(record.server_received_at)} · 校验完成：{record.server_verified_at ? stamp(record.server_verified_at) : "-"}</p>
-            <p className="small">设备：{record.device_code ?? "未知"}（当前状态 {record.device_approval_status ?? "-"} / 授权世代 {record.device_auth_generation ?? "-"}）</p>
-            <p className="small">采集责任员工：{record.capture_author_name ?? "未知"} · 上传员：{record.uploader_name ?? record.uploader_user_id}</p>
-            <p className="small">存储实例：{record.storage_instance_key ?? record.storage_provider_key} · 对象状态：{record.storage_object_status}</p>
+            <strong>{l("溯源、时间真实性与责任快照","Provenance, timing and responsibility")}</strong>
+            <p className="small">{l("来源类型：","Source: ")}{record.source_type}{l("（可信度："," (trust: ")}{record.source_trust_level}{l("）",")")}</p>
+            <p className="small">{l("实际采集时间：","Captured: ")}{record.actual_captured_at ? stamp(record.actual_captured_at) : l(l("未知","Unknown"),"Unknown")+" ("+(record.time_unknown_reason??"-")+")"}</p>
+            <p className="small">{l("时间来源：","Time source: ")}{record.time_source}{l(" · 时钟偏差告警："," · Clock alert: ")}{record.clock_skew_flagged ? l("是","Yes") : l("否","No")}</p>
+            <p className="small">{l("服务端接收：","Received: ")}{stamp(record.server_received_at)}{l(" · 校验完成："," · Verified: ")}{record.server_verified_at ? stamp(record.server_verified_at) : "-"}</p>
+            <p className="small">{l("设备：","Device: ")}{record.device_code ?? l("未知","Unknown")}{l("（当前状态 "," (current status ")}{record.device_approval_status ?? "-"}{l(" / 授权世代 "," / access generation ")}{record.device_auth_generation ?? "-"}{l("）",")")}</p>
+            <p className="small">{l("采集责任员工：","Photographer: ")}{record.capture_author_name ?? l("未知","Unknown")}{l(" · 上传员："," · Uploaded by: ")}{record.uploader_name ?? record.uploader_user_id}</p>
+            <p className="small">{l("存储实例：","Storage: ")}{record.storage_instance_key ?? record.storage_provider_key}{l(" · 对象状态："," · Object status: ")}{record.storage_object_status}</p>
           </div>
         </div>
 
-        <Panel title="业务关联与深链接">
+        <Panel title={l("业务关联与深链接","Related business records")}>
           <Table
-            headers={["对象类型", "业务编号/ID", "角色", "组织", "深链接"]}
-            rows={(data.links ?? []).map((l: Row) => [
-              <Tag key="t" tone="blue">{l.entity_type}</Tag>,
-              <code key="c" className="code">{l.order_no ?? l.item_code ?? l.package_code ?? l.entity_id}</code>,
-              <span key="r">{l.link_role} ({l.status})</span>,
-              <span key="o">{l.org_name ?? l.org_id ?? "-"}</span>,
-              l.deep_link ? <Link key="go" className="button small" href={l.deep_link}>跳转</Link> : <span key="n">-</span>,
+            headers={[l("对象类型","Type"), l("业务编号/ID","Reference"), l("角色","Role"), l("组织","Organization"), l("深链接","Link")]}
+            rows={(data.links ?? []).map((link: Row) => [
+              <Tag key="t" tone="blue">{link.entity_type}</Tag>,
+              <code key="c" className="code">{link.order_no ?? link.item_code ?? link.package_code ?? link.entity_id}</code>,
+              <span key="r">{link.link_role} ({link.status})</span>,
+              <span key="o">{link.org_name ?? link.org_id ?? "-"}</span>,
+              link.deep_link ? <Link key="go" className="button small" href={link.deep_link}>{l("跳转","Open")}</Link> : <span key="n">-</span>,
             ])}
           />
         </Panel>
 
         {actor.roles.some((r) => ["inspector", "reviewer", "warehouse_admin", "super_admin"].includes(r)) && (
-          <Panel title="保留策略、冻结、隔离与受控删除申请">
+          <Panel title={l("保留策略、冻结、隔离与受控删除申请","Retention, hold, quarantine and deletion requests")}>
             <Form
-              label="提交媒体生命周期处置申请"
+              label={l("提交媒体生命周期处置申请","Submit request")}
               run={async (f) => {
                 setActionError(undefined);
                 try {
@@ -633,29 +660,29 @@ export function AdminMediaDetailDesk({ id, actor }: { id: string; actor: Actor }
                     action_type: text(f, "action_type"),
                     reason: text(f, "reason"),
                   });
-                  setNotice({ tone: "success", text: "已创建生命周期审批请求，高风险删除与解冻需另一名超管复核。" });
+                  setNotice({ tone: "success", text: l("已创建生命周期审批请求，高风险删除与解冻需另一名超管复核。","Request created. Deletion and releasing a legal hold require independent administrator review.") });
                   detailLoad.reload();
                 } catch (e) {
-                  setActionError(e instanceof RequestError || e instanceof Error ? e.message : "提交失败");
+                  setActionError(e instanceof RequestError || e instanceof Error ? e.message : l("提交失败","Request failed"));
                 }
               }}
             >
               <div className="filters-grid">
                 <label>
-                  动作类型
+                  {l("动作类型","Action")}
                   <select name="action_type" defaultValue="set_legal_hold">
-                    <option value="quarantine">quarantine（隔离）</option>
-                    <option value="release_quarantine">release_quarantine（解除隔离）</option>
-                    <option value="set_legal_hold">set_legal_hold（争议冻结）</option>
-                    <option value="release_legal_hold">release_legal_hold（解冻 - SoD）</option>
-                    <option value="archive">archive（归档）</option>
-                    <option value="restore_archived">restore_archived（从归档恢复）</option>
-                    <option value="controlled_delete">controlled_delete（受控删除 - SoD）</option>
+                    <option value="quarantine">{l("quarantine（隔离）","Quarantine")}</option>
+                    <option value="release_quarantine">{l("release_quarantine（解除隔离）","Release quarantine")}</option>
+                    <option value="set_legal_hold">{l("set_legal_hold（争议冻结）","Apply legal hold")}</option>
+                    <option value="release_legal_hold">{l("release_legal_hold（解冻 - SoD）","Release legal hold (independent review)")}</option>
+                    <option value="archive">{l("archive（归档）","Archive")}</option>
+                    <option value="restore_archived">{l("restore_archived（从归档恢复）","Restore archive")}</option>
+                    <option value="controlled_delete">{l("controlled_delete（受控删除 - SoD）","Controlled deletion (independent review)")}</option>
                   </select>
                 </label>
                 <label>
-                  依据与审批理由（必填）
-                  <input type="text" name="reason" required minLength={4} placeholder="说明合法原因或工单号" />
+                  {l("依据与审批理由（必填）","Reason and evidence (required)")}
+                  <input type="text" name="reason" required minLength={4} placeholder={l("说明合法原因或工单号","Grounds or case number")} />
                 </label>
               </div>
             </Form>

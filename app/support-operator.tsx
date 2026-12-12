@@ -275,14 +275,14 @@ export function StaffTicket({id,actor}:{id:string;actor:Row}) {
         <EventHistory {...ctx}/>
         {canWork ? <Composer key={id} {...ctx}/> : open && <p role="status">{data.assignee ?
           l("当前由以下员工跟进，转派后可继续：","Assigned to: ")+data.assignee : l("请先领取工单。","Claim this case to reply.")}</p>}
-        {data.account_recovery&&<Panel title="账号恢复与双人审批">
+        {data.account_recovery&&<Panel title={l("账号恢复与双人审批","Account recovery and independent approval")}>
           <dl className="location-facts">
-            <div><dt>恢复状态</dt><dd><Tag>{data.account_recovery.state}</Tag></dd></div>
-            <div><dt>专属收件码</dt><dd className="code">{data.account_recovery.receiving_code??"—"}</dd></div>
-            <div><dt>账号状态</dt><dd>{data.account_recovery.user_status??"—"}</dd></div>
-            <div><dt>可最终执行时间</dt><dd>{stamp(data.account_recovery.executable_after)}</dd></div>
+            <div><dt>{l("恢复状态","Recovery status")}</dt><dd><Tag>{data.account_recovery.state}</Tag></dd></div>
+            <div><dt>{l("专属收件码","Receiving code")}</dt><dd className="code">{data.account_recovery.receiving_code??"—"}</dd></div>
+            <div><dt>{l("账号状态","Account status")}</dt><dd>{data.account_recovery.user_status??"—"}</dd></div>
+            <div><dt>{l("可最终执行时间","Earliest execution")}</dt><dd>{stamp(data.account_recovery.executable_after)}</dd></div>
           </dl>
-          {(data.account_recovery.state==="pending_review" || (actor.roles.includes("super_admin")&&data.account_recovery.state==="awaiting_approval"))&&<Form label={data.account_recovery.state==="pending_review"?"客服初审通过并提交超管审批":"超管独立复核批准"} run={async f=>{
+          {(data.account_recovery.state==="pending_review" || (actor.roles.includes("super_admin")&&data.account_recovery.state==="awaiting_approval"))&&<Form label={data.account_recovery.state==="pending_review"?l("客服初审通过并提交超管审批","Submit support review"):l("超管独立复核批准","Submit administrator review")} run={async f=>{
             const decision=text(f,"decision");
             await request("/staff/account-recoveries/"+data.account_recovery.id+"/"+decision,"POST",{
               reason:text(f,"reason"),
@@ -290,13 +290,13 @@ export function StaffTicket({id,actor}:{id:string;actor:Row}) {
             });
             refresh();
           }}>
-            <label>审批结论<select name="decision" defaultValue="approve"><option value="approve">通过</option><option value="reject">驳回</option></select></label>
-            <Field name="reason" label="核验依据与审批说明"/>
+            <label>{l("审批结论","Decision")}<select name="decision" defaultValue="approve"><option value="approve">{l("通过","Approve")}</option><option value="reject">{l("驳回","Reject")}</option></select></label>
+            <Field name="reason" label={l("核验依据与审批说明","Review evidence and grounds")}/>
             {actor.roles.includes("super_admin")&&data.account_recovery.state==="awaiting_approval"&&
-              <label className="check"><input type="checkbox" name="emergency"/> 紧急跳过 24 小时冷静期（仅超管经核实后勾选）</label>}
+              <label className="check"><input type="checkbox" name="emergency"/> {l("紧急跳过 24 小时冷静期（仅超管经核实后勾选）","Emergency only: bypass the 24-hour waiting period after administrator verification")}</label>}
           </Form>}
           {data.account_recovery.state==="approved"&&actor.roles.includes("super_admin")&&
-            <Action primary run={async()=>{await request("/staff/account-recoveries/"+data.account_recovery.id+"/execute","POST",{});refresh();}}>执行账号恢复换绑并撤销旧会话</Action>}
+            <Action primary run={async()=>{await request("/staff/account-recoveries/"+data.account_recovery.id+"/execute","POST",{});refresh();}}>{l("执行账号恢复换绑并撤销旧会话","Recover account and revoke old sessions")}</Action>}
         </Panel>}
       </section>
       <aside style={{flex:"1.3 1 255px",minWidth:0}}>
