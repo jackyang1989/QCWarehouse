@@ -6,6 +6,7 @@ import { hasDeclaredVariant, matchesDeclaredVariant, type VariantAllocations } f
 import { assertBenchmarkCallableForMatching, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { businessDeadline, parseDateList } from "./orders";
+import { applyPaidScope } from "./paid-scope-recovery";
 import { requireVideoTaskRoute } from "./commercial-video";
 import { purchasedWeighing } from "./weighing-execution";
 
@@ -1478,7 +1479,9 @@ export async function replaceSamplingPlanItem(
       [planId],
     );
     if (origPlanItem.assigned_modules?.includes("M10")) {
-      await requireVideoTaskRoute(db, plan.line_attributes, batch.warehouse_id, [repItem.id], plan.order_line_id);
+      const original = await one<Record<string,any>>(db,"SELECT commercial_snapshot FROM orders WHERE id=$1",[plan.order_id]);
+      const attrs = await applyPaidScope(db,plan.order_line_id,plan.line_attributes,original.commercial_snapshot);
+      await requireVideoTaskRoute(db, attrs, batch.warehouse_id, [repItem.id], plan.order_line_id);
     }
     // Transfer the expected slot & void old READY task atomically
     if (origPlanItem.assignment_id) {
@@ -1975,7 +1978,9 @@ export async function compileSamplingPlanBatch(
   }
   if (allModules.has("M10")) {
     const itemIds = selectedPlanItems.filter(sit => sit.assigned_modules?.includes("M10")).map(sit => String(sit.warehouse_item_id));
-    await requireVideoTaskRoute(db, plan.line_attributes, warehouseId, itemIds, plan.order_line_id);
+    const original = await one<Record<string,any>>(db,"SELECT commercial_snapshot FROM orders WHERE id=$1",[plan.order_id]);
+    const attrs = await applyPaidScope(db,plan.order_line_id,plan.line_attributes,original.commercial_snapshot);
+    await requireVideoTaskRoute(db, attrs, warehouseId, itemIds, plan.order_line_id);
   }
   const hasMeasurement = [...allModules].some((m) => /measure|dimension|weight/i.test(m));
   const requiredDeviceRoles = hasMeasurement || allModules.has("M05") ? ["scanner", "camera", "scale"] : ["scanner", "camera"];

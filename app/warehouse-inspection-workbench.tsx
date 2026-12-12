@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toLegacyDbLocale } from "../packages/core/locale-contract";
 import { sanitizeSvgPure } from "../packages/core/svg-sanitizer-pure";
 import { EvidencePhotoEditorModal } from "./evidence-photo-editor";
+import { PaidScopeRecovery } from "./warehouse-paid-scope-recovery";
 import { OperationNotes } from "./operation-notes";
 import { PcCaptureConsole } from "./pc-capture-console";
 import { useLocale } from "./locale-context";
@@ -402,6 +403,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
     pending: 0,
     retry_required: 0,
   };
+  const paidScopeBlocked = data.line_attributes?.paid_scope_blocked?.some((code:string) => data.compiled_modules?.includes(code));
+  const canReviewScope = actor?.roles?.some((role:string) => ["warehouse_admin","reviewer","super_admin"].includes(role));
   const declared = data.declared_fields;
   const scopedModules: Row[] = Array.isArray(data.line_attributes?.module_coverages)
     ? data.line_attributes.module_coverages.filter((module: Row) => module.variant_allocations) : [];
@@ -441,7 +444,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
           {!data.carton_package_id && <Tag tone={summary.fail > 0 ? "red" : summary.warning > 0 ? "yellow" : "green"}>
             量测点 {summary.recorded}/{summary.total} · 通过 {summary.pass} · 预警 {summary.warning} · 超差 {summary.fail}
           </Tag>}
-          {canStart && (
+          {canStart && !paidScopeBlocked && (
             <Action
               primary
               run={async () => {
@@ -458,6 +461,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         </div>
       </div>
 
+      {paidScopeBlocked && <p role="alert" className="notice warning">{locale === "zh-CN"
+        ? "已付范围缺少原始凭证，暂停质检。请仓管核查原单，由另一位复核人审批。"
+        : "Original paid scope is missing. Warehouse and independent review are required before inspection."}</p>}
       {statusMessage && <div className="notice">{statusMessage}</div>}
       {saveError && <div className="panel" style={{ borderColor: "#dc2626", color: "#991b1b" }}>{saveError}</div>}
 
@@ -1254,6 +1260,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
             })}
           </Panel>
 
+          {canReviewScope && (paidScopeBlocked || Boolean(data.line_attributes?.paid_scope_proofs?.length)) &&
+            <PaidScopeRecovery key={id} taskId={id} refresh={reload}/>}
           {/* WK-02 Workbench Exception Drawer */}
           <Panel title="WK-02 质检异常上报与阻断追踪" subtitle="无法检测、量具校验异常或破损阻塞需登记并解决后方可提交复核。">
             {(data.task_exceptions ?? []).map((ex: Row) => (

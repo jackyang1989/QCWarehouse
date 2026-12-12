@@ -1,3 +1,4 @@
+import { applyPaidScope, assertOriginalPaidScopeValid, hydratePaidTask } from "./paid-scope-recovery";
 import { assignedCommercialVideos, commercialVideoDeliveries, loadCommercialVideoEvidence, purchasedCommercialVideos } from "./commercial-video";
 import { specialInspectionChecks } from "./special-inspection";
 import { assignedCommercialPhotos, commercialPhotoEvidence, loadCommercialPhotos, purchasedCommercialPhotos } from "./commercial-photo";
@@ -178,7 +179,7 @@ function checkThreshold(
 async function lockedTask(db:DB,id:string) {
   const initial=await one(db,`select l.org_id from inspection_tasks t join order_lines l on l.id=t.order_line_id where t.id=$1`,[id]);
   await lock(db,"org:"+initial.org_id);
-  return one(db,`select t.*,l.org_id,l.order_id,l.options line_options,l.attributes line_attributes,v.content,o.state order_state,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
+  const task = await one(db,`select t.*,l.org_id,l.order_id,l.options line_options,l.attributes line_attributes,v.content,o.state order_state,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
     e.declared_fields,a.item_id task_item_id,carton.code carton_code
     from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id
     join template_versions v on v.id=t.template_version_id
@@ -186,11 +187,14 @@ async function lockedTask(db:DB,id:string) {
     left join expected_items e on e.id=a.expected_item_id
     left join packages carton on carton.id=t.carton_package_id
     where t.id=$1 for update of t,o`,[id]);
+  await hydratePaidTask(db,task,true);
+  return task;
 }
 
 type TaskModuleScope = { commerce_cart_id?: unknown; line_attributes?: unknown; commercial_snapshot?: unknown; compiled_modules?: unknown; functional_test_groups?: number[]; carton_package_id?: string | null };
 
 function taskHasDimensionalChecks(task: TaskModuleScope) {
+  if ((task.line_attributes as Record<string, any> | null)?.paid_scope_blocked?.includes("M02")) return false;
   if (task.carton_package_id) return false;
   if (!task.commerce_cart_id || (purchasedWeighing(task.line_attributes) === undefined && !purchasedMeasurement(task.line_attributes,task.commercial_snapshot))) return true;
   return Array.isArray(task.compiled_modules) && task.compiled_modules.includes("M02");
@@ -599,7 +603,7 @@ export async function evaluateCompleteness(
 
 export async function checkTaskCompleteness(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
-  const t=await one(db,`select t.id,t.revision,t.group_id,t.template_version_id,t.compiled_modules,t.functional_test_groups,t.carton_package_id,carton.code carton_code,v.content,t.sampling_plan_version_id,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
+  const t=await one(db,`select t.id,t.order_line_id,t.revision,t.group_id,t.template_version_id,t.compiled_modules,t.functional_test_groups,t.carton_package_id,carton.code carton_code,v.content,t.sampling_plan_version_id,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
     l.attributes line_attributes,e.declared_fields,
     coalesce(case when t.carton_package_id is not null then t.warehouse_id end,sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=l.order_id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id
     from inspection_tasks t join template_versions v on v.id=t.template_version_id
@@ -613,6 +617,7 @@ export async function checkTaskCompleteness(db:DB,actor:Actor,id:string) {
     left join expected_items e on e.id=a.expected_item_id
     where t.id=$1`,[id]);
   await assertWarehouseAccess(db,actor,(t.task_warehouse_id as string|null|undefined)??null);
+  await hydratePaidTask(db,t);
   const res=await evaluateCompleteness(db,t);
   return {task_id:t.id,revision:t.revision,...res};
 }
@@ -681,6 +686,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     left join storage_locations sl on sl.id=w.location_id
     where t.id=$1`,[id]);
   await assertWarehouseAccess(db,actor,(t.task_warehouse_id as string|null|undefined)??null);
+  await hydratePaidTask(db,t);
   const siblingTasks=(await db.query(`select t2.id,t2.state,t2.revision,t2.assignee_id,u2.display_name assignee_name,t2.group_id,l2.id order_line_id,
     so2.title service_title,w2.id item_id,coalesce(w2.code,carton2.code) item_code,w2.actual_attributes,sl2.code location_code,coalesce(pkg2.code,carton2.code) package_code,
     e2.position,e2.declared_fields,
@@ -1589,6 +1595,12 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
   if (o.commerce_cart_id) {
     const reportLines = (await db.query("SELECT id,attributes FROM order_lines WHERE order_id=$1", [id])).rows;
     for (const line of reportLines) {
+      if (o.paid_at) {
+        line.attributes = await applyPaidScope(db,line.id,line.attributes,o.commercial_snapshot);
+        guard(!line.attributes?.paid_scope_blocked?.length, "PAID_SCOPE_EVIDENCE_REQUIRED",
+          "Recover the original paid scope before submitting this order.",409);
+        for (const task of tasks) if (task.order_line_id === line.id) task.line_attributes=line.attributes;
+      }
       const photoSlots = purchasedCommercialPhotos(line.attributes);
       if (photoSlots.length) {
         const photoTasks = tasks.filter(task => task.order_line_id === line.id && assignedCommercialPhotos(task).length);
@@ -2482,6 +2494,7 @@ export async function publishReport(db:DB,id:string) {
   else if(v.order_state==="cancelled"||v.snapshot.quote_id!==v.submission_snapshot?.quote_id)return;
   guard((amendment||v.order_state==="qa_review") && !(await db.query("select 1 from order_blocks where order_id=$1 and resolved_at is null",[v.order_id])).rowCount,
     "REPORT_BLOCKED","Report is temporarily blocked.");
+  await assertOriginalPaidScopeValid(db,v.order_id,{version_id:id});
   const c=await legacyCandidate(db,v,v.revision-1);
   if(!c && !v.pdf_sha256) {
     // Pre-migration approvals had no reviewable PDF. Return only an affected

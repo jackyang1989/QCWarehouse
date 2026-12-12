@@ -1,3 +1,4 @@
+import { hydratePaidTask } from "./paid-scope-recovery";
 import { evaluateBenchmarkMeasurement, purchasedMeasurement, type BenchmarkComparison } from "./measurement-execution";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -200,7 +201,7 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
   const t = await one<Record<string, any>>(
     db,
     `SELECT t.id, t.state, t.revision, t.order_line_id, t.assignee_id, t.group_id,t.compiled_modules,
-            l.attributes line_attributes,o.commerce_cart_id,o.commercial_snapshot,
+            l.attributes line_attributes,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
             l.quantity AS line_quantity,
             (SELECT count(*)::int FROM expected_items ei WHERE ei.order_line_id = l.id AND ei.in_scope) AS in_scope_expected_count,
             v.content, o.id AS order_id, o.public_no, o.org_id, o.state AS order_state,
@@ -362,6 +363,7 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
     else if (Boolean(r.is_final) === Boolean(prev.is_final) && Number(r.attempt) >= Number(prev.attempt)) latestByCompKey.set(k, r);
   }
 
+  await hydratePaidTask(db,t);
   const purchase = t.commerce_cart_id ? purchasedMeasurement(t.line_attributes,t.commercial_snapshot) : undefined;
   const checks = purchase ? executionTemplate(t).checks :
     Array.isArray(t.content?.checks) ? (t.content.checks as Array<Record<string, any>>) : [];

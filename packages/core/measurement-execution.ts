@@ -82,6 +82,7 @@ export async function resolvePurchasedMeasurement(
 
 export function purchasedMeasurement(attributes: unknown, paidSnapshot?: unknown): PurchasedMeasurement | undefined {
   if (!attributes || typeof attributes !== "object") return undefined;
+  if ("paid_scope_blocked" in attributes && Array.isArray(attributes.paid_scope_blocked) && attributes.paid_scope_blocked.includes("M02")) return undefined;
   if ("measurement_execution" in attributes && attributes.measurement_execution) {
     return attributes.measurement_execution as PurchasedMeasurement;
   }

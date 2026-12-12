@@ -1,4 +1,5 @@
 import { resolveEffectiveMeasurementTemplate } from "./measurement-templates";
+import { applyPaidScope } from "./paid-scope-recovery";
 import { assignedCommercialVideos, commercialVideoDeliveries, loadCommercialVideoEvidence, purchasedCommercialVideos } from "./commercial-video";
 import { specialInspectionChecks } from "./special-inspection";
 import { assignedCommercialPhotos, commercialPhotoEvidence, loadCommercialPhotos, purchasedCommercialPhotos } from "./commercial-photo";
@@ -903,6 +904,11 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     "No active inspection tasks exist in the requested order line / batch scope.",
     422,
   );
+  if (line.paid_at && line.commerce_cart_id) {
+    line.attributes = await applyPaidScope(db,line.id,line.attributes,line.commercial_snapshot);
+    guard(!(line.attributes.paid_scope_blocked as string[] | undefined)?.length, "REPORT_FACTS_INCOMPLETE",
+      "Recover the original paid scope before freezing this report.",422);
+  }
   const scopedMeasurement = line.commerce_cart_id ? purchasedMeasurement(line.attributes,line.commercial_snapshot) : undefined;
   const measurementQuantity = line.commerce_cart_id ? frozenModuleCoverage(line.attributes,"M02") : undefined;
   if (line.paid_at && measurementQuantity) {

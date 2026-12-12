@@ -1,3 +1,4 @@
+import { hydratePaidTask } from "./paid-scope-recovery";
 import { assignedCommercialVideos, commercialVideoCode, verifyVideoCaptureStation, type CommercialVideoSlot } from "./commercial-video";
 import { measureVideoOriginal } from "./video-original-probe";
 import { createHash } from "node:crypto";
@@ -512,7 +513,7 @@ export async function issueCaptureCommand(
       commerce_cart_id: string; compiled_modules: string[]; line_attributes: Record<string, unknown>; group_code: string;
       warehouse_id: string; workstation_id: string | null; execution_generation: number;
     }>(db, `select t.assignee_id,t.state,t.compiled_modules,t.warehouse_id,t.workstation_id,t.execution_generation,
-        l.attributes line_attributes,o.commerce_cart_id,o.state order_state,o.paid_at,a.item_id assignment_item_id,p.group_code
+        t.order_line_id,l.attributes line_attributes,o.commerce_cart_id,o.commercial_snapshot,o.state order_state,o.paid_at,a.item_id assignment_item_id,p.group_code
       from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id
       join order_line_item_links a on a.id=t.assignment_id and a.unlinked_at is null
       join warehouse_items wi on wi.id=a.item_id and wi.org_id=l.org_id
@@ -522,6 +523,7 @@ export async function issueCaptureCommand(
       join catalog_product_types p on p.id=g.catalog_product_type_id
       where t.id=$1 and coalesce(sl.warehouse_id,pkg.warehouse_id)=t.warehouse_id
         and (pkg.warehouse_id is null or pkg.warehouse_id=t.warehouse_id) for share of t,a,wi,pkg`, [biz.inspectionTaskId]);
+    await hydratePaidTask(db,task,true);
     const slot = assignedCommercialVideos(task).find(candidate => candidate.code === input.checkpoint_code);
     guard(slot && task.assignee_id === actor.id && task.state === "IN_PROGRESS" && task.paid_at &&
       ["queued", "inspecting"].includes(task.order_state) && task.warehouse_id === warehouseId &&

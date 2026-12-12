@@ -1,3 +1,4 @@
+import { hydratePaidTask } from "./paid-scope-recovery";
 import { assignedCommercialVideos, commercialVideoCode, commercialVideoDeliveries, loadCommercialVideoEvidence } from "./commercial-video";
 import { z } from "zod";
 import type { DB } from "../db";
@@ -514,9 +515,10 @@ export async function getPcCaptureConsoleContext(
       ).rows
     : [];
 
-  const videoTask = query.inspection_task_id ? (await db.query(`select t.compiled_modules,t.assignee_id,l.attributes line_attributes,o.commerce_cart_id
+  const videoTask = query.inspection_task_id ? (await db.query(`select t.compiled_modules,t.assignee_id,t.order_line_id,l.attributes line_attributes,o.commerce_cart_id,o.commercial_snapshot,o.paid_at
     from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id where t.id=$1`,
   [query.inspection_task_id])).rows[0] : undefined;
+  if (videoTask?.assignee_id === actor.id) await hydratePaidTask(db,videoTask);
   const videoSlots = videoTask && videoTask.assignee_id === actor.id ? assignedCommercialVideos(videoTask) : [];
   const deliveredVideo = videoSlots.length && query.inspection_task_id
     ? commercialVideoDeliveries(videoSlots,await loadCommercialVideoEvidence(db,[query.inspection_task_id])) : [];

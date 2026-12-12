@@ -2342,3 +2342,11 @@ test("QC-AUD-011: selected non-prefix and all published M02 points survive prici
     assert(readings.every((r: any) => r.typed_value === 41 && r.method === scope.points.find((pt: any) => pt.point_id === r.item_key).method_en));
   }
 });
+
+test("QC-AUD-029: archived paid scope, independent recovery, revocation, immutable report and unresolved after-sales", async () => {
+  const { exercisePaidScopeHistory } = await import("./_helpers/paid-scope-history");
+  const archiveOwner = await createIsolatedCustomer(`archive-${randomUUID().slice(0,8)}@qcw.test`, "Archived customer",
+    "QCW-ARCH-" + randomUUID().slice(0, 6).toUpperCase());
+  await exercisePaidScopeHistory({ newClient: () => new Client(), customerB: archiveOwner, tShirtId, admin: adminClient,
+    reviewer: reviewerClient, insertWarehouseItem });
+});

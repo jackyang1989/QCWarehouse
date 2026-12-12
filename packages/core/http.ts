@@ -1,3 +1,4 @@
+import { getPaidScopeRecovery, paidScopeRecoverySchema, writePaidScopeRecovery } from "./paid-scope-recovery";
 import { createCartonInspection, createCartonInspectionSchema } from "./carton-inspection";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -1556,6 +1557,10 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="GET" && orderInspectIndex) return json(await transaction(db=>getOrderInspectionWorkbenchIndex(db,actorRequired(actor),orderInspectIndex[1])));
   const task=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})$/i);
   if(method==="GET" && task) return json(await transaction(db=>taskDetail(db,actorRequired(actor),idSchema.parse(task[1]))));
+  const scopeRecovery=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/paid-scope-recovery$/i);
+  if(method==="GET" && scopeRecovery) return json(await transaction(db=>getPaidScopeRecovery(db,actorRequired(actor),idSchema.parse(scopeRecovery[1]))));
+  if(method==="POST" && scopeRecovery) return extraWrite(req,path,actor,paidScopeRecoverySchema,
+    (db,a,b)=>writePaidScopeRecovery(db,a,idSchema.parse(scopeRecovery[1]),b,hash(getCookie(req,"session"))),201);
   const taskAutosave=path.match(/^\/staff\/inspection-tasks\/([a-f0-9-]{36})\/autosave$/i);
   if(method==="POST" && taskAutosave) return extraWrite(req,path,actor,autosaveWorkbenchSchema,
     (db,a,b)=>autosaveWorkbenchMeasurements(db,a,idSchema.parse(taskAutosave[1]),b));

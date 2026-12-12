@@ -112,6 +112,8 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.CMS_TRANSLATION_REQUIRED", "Add the required copy before submitting this page.", "请补齐必要文案后再提交此页面。"),
   entry("error.COMMERCIAL_VIDEO_STATION_REQUIRED", "This service requires a verified video station at the receiving warehouse.", "这项服务需要收件仓具备已验证的录像工位。"),
   entry("error.COMMERCIAL_VIDEO_SCOPE_INVALID", "The warehouse or video setup no longer matches the approved order. Ask operations to review the original arrangement.", "仓库或录像配置与已批准订单不一致，请运营人员核对原安排。"),
+  entry("error.PAID_SCOPE_EVIDENCE_REQUIRED", "The original paid scope is incomplete or has changed. Recheck the original records.", "原始已付范围证据不完整或已变更，请复核原单后重试。"),
+  entry("error.PAID_SCOPE_REVIEW_CONFLICT", "This request has already been handled or needs another reviewer.", "申请已处理，或复核人必须是另一位员工。"),
   entry("workspace.demoNoteTitle", "Demo environment", "演示环境"),
   entry("workspace.demoNote", "Demo data is isolated from external payments, shipping and email.", "演示数据与正式收付款、物流和邮件隔离。"),
   entry("tab.customer.shipments", "Shipments", "出库发运"),

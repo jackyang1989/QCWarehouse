@@ -1,3 +1,4 @@
+import { assertOriginalPaidScopeValid } from "./paid-scope-recovery";
 import { reportMediaSource } from "./report-evidence";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -2034,6 +2035,9 @@ export async function publishBusinessReportReleaseIsolated(
         };
       }
 
+      await assertOriginalPaidScopeValid(db,lockedOrder.id,{
+        order_line_id:prep.businessReport.order_line_id, fact_version_id:prep.currentFact.id,
+      });
       const activeBlocks = (
         await db.query<{ id: string }>(
           `SELECT id
