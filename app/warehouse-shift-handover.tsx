@@ -21,6 +21,24 @@ const words:Record<string,[string,string]>={
   acknowledged:["已响应","Acknowledged"],uploading:["上传中","Uploading"],upload_failed:["上传失败","Upload failed"],
   upload_paused:["暂停上传","Paused"],upload_authorized:["已获上传许可","Upload authorized"],
   local_persisted:["仅本机保存","Local only"],server_verifying:["服务端核验中","Server verifying"],
+  LATE_AFTER_HANDOVER:["交接后送达","Received after handover"],
+  LATE_AFTER_REVOCATION:["执行权限撤销后送达","Received after access was revoked"],
+  LATE_WHILE_PAUSED:["任务暂停期间送达","Received during a pause"],
+  LATE_AFTER_LEASE_EXPIRY:["执行租约过期后送达","Received after the task lease expired"],
+  STALE_EXECUTION_GENERATION:["已非当前执行版本","Superseded execution generation"],
+  LATE_SUBMISSION_AT_AUTHORIZATION:["申请上传时已迟交","Already late at upload authorization"],
+  EXECUTION_GENERATION_DRIFT:["任务执行版本已变化","Task generation changed"],
+  STAFF_REVOKED:["员工授权已失效","Operator no longer authorized"],
+  DEVICE_LEASE_REVOKED:["设备控制租约已撤销","Device lease revoked"],
+  COMMAND_CANCELLED:["拍摄指令已取消","Capture cancelled"],
+  COMMAND_EXPIRED:["拍摄指令已过期","Capture command expired"],
+  DEVICE_REVOKED_OR_UNAPPROVED:["设备未获批准或已撤销","Device unapproved or revoked"],
+  DEVICE_GENERATION_MISMATCH:["设备授权版本已变化","Device authorization changed"],
+  WORK_ITEM_MISSING:["原派工记录缺失","Original work item missing"],
+  INTEGRITY_FAILED:["文件完整性核验失败","File integrity check failed"],
+  SIZE_MISMATCH:["文件大小不符","File size mismatch"],
+  SHA256_MISMATCH:["文件摘要不符","SHA-256 mismatch"],
+  MIME_MAGIC_MISMATCH:["文件类型不符","File type mismatch"],
   quarantined:["已隔离","Quarantined"],processing:["原件处理中","Processing"],ready:["原件已备妥","Ready"],
   photo:["照片","Photo"],video:["录像","Video"],failed:["失败","Failed"],awaiting_upload:["待上传","Awaiting upload"],
 };
@@ -323,8 +341,15 @@ function Recovery({rows,done,change}:{rows:Row;done:Done;change:Change}) {
     {!rows.rows.length&&<p>{t("当前范围没有待复核记录。","No quarantined items in this scope.")}</p>}
     {rows.rows.map((r:Row)=><div key={r.kind+r.id} className={styles.record}>
       <strong>{r.kind==="media"?t("媒体原件","Original media"):t("晚到记录 · 非原件","Late record, not an original")} · {r.author??t("作者待核","Unknown operator")} · {stamp(r.created_at)}</strong>
+      {r.inspection_task_id&&r.public_no
+        ?<p><Link className="button sm" href={"/wh/task/"+r.inspection_task_id}>{t("核对原质检任务","Check original inspection")} · {r.public_no}</Link></p>
+        :<p>{t("没有可核验的质检任务链接，请对照原始业务记录。","No verified inspection link. Check the original business record.")}</p>}
       <p>{[r.item_code,r.device_code,r.command_key,r.checkpoint_code,r.evidence_purpose,r.capture_key].filter(Boolean).join(" · ")}</p>
-      <small>{r.generation!=null?t("原执行版本 ","Original generation ")+r.generation+" · ":""}{state(r.quarantine_reason)}</small>
+      <small>{r.generation!=null?t("原执行版本 ","Original generation ")+r.generation+" · ":""}
+        {(r.quarantine_reason??"").split(";").filter(Boolean).map((reason:string)=>{
+          const value=reason.trim(),code=value.split("(")[0];
+          return state(code)+value.slice(code.length);
+        }).join(t("；","; "))}</small>
       <small>SHA-256 · {r.digest}</small>
       {!r.can_accept&&<div className={styles.hold}>{t("完整性或原始上下文未核实，不能采纳。","Integrity or source context unverified. Acceptance blocked.")}</div>}
       <details>

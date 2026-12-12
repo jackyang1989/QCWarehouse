@@ -184,26 +184,51 @@ export async function shiftHandover(db:DB,actor:Actor,query:URLSearchParams) {
        and e.processing_state is distinct from 'cancelled'
      order by (d.approval_status<>'approved' or u.status<>'active') desc,q.created_at,q.id
      limit ${size+1} offset $4`,[...args,(f.uploads_page-1)*size])).rows;
+  // Keep unresolved records in the review queue. Resolve links only for this page,
+  // from the original command/dispatch and current, non-conflicting inspection scope.
   const recovery=supervisor?(await db.query(
-    `select *,count(*) over()::int total from (
+    `select r.kind,r.id,r.capture_key,r.digest,r.quarantine_reason,r.created_at,r.author,
+       r.device_code,r.command_key,r.generation,coalesce(r.item_code,link.assigned_code) item_code,
+       r.checkpoint_code,r.evidence_purpose,r.status,r.can_accept,r.total,
+       link.inspection_task_id,link.public_no
+     from (select *,count(*) over()::int total from (
        select 'media' kind,e.id,e.capture_key,e.original_sha256 digest,e.quarantine_reason,
          e.created_at,u.display_name author,d.device_code,c.command_key,c.execution_generation generation,
          i.code item_code,c.checkpoint_code,e.evidence_purpose,e.processing_state status,
+         case when c.capture_responsible_user_id=e.capture_responsible_user_id
+           and (c.work_item_id is null or (source.warehouse_id=e.warehouse_id
+             and source.inspection_task_id=c.inspection_task_id))
+           then c.inspection_task_id end source_task,
+         c.order_id source_order,c.org_id source_org,c.warehouse_item_id source_item,
          (e.original_ready and e.server_verified_at is not null and s.status='ready'
            and s.verified_sha256=e.original_sha256 and s.size_bytes=e.original_size_bytes
            and (e.command_id is null or (c.id is not null and c.capture_responsible_user_id=e.capture_responsible_user_id))) can_accept
        from media_evidence_records e left join users u on u.id=e.capture_responsible_user_id
        left join capture_commands c on c.id=e.command_id and c.warehouse_id=e.warehouse_id
+       left join dispatch_work_items source on source.id=c.work_item_id
        left join warehouse_items i on i.id=c.warehouse_item_id and i.org_id=c.org_id
        left join warehouse_devices d on d.id=e.device_id left join storage_objects s on s.id=e.original_object_id
        where e.warehouse_id=$1 and e.processing_state='quarantined'
        union all
        select 'late' kind,q.id,null,q.evidence_sha256,q.quarantine_reason,q.created_at,u.display_name,
-         d.device_code,null,q.submitted_generation,null,q.item_key,q.component,q.resolution_status,true
+         d.device_code,null,q.submitted_generation,null,q.item_key,q.component,q.resolution_status,
+         case when w.inspection_task_id=q.inspection_task_id then w.inspection_task_id end,null,null,null,true
        from late_evidence_quarantine q join dispatch_work_items w on w.id=q.work_item_id
        left join warehouse_devices d on d.id=q.device_id left join users u on u.id=q.captured_by
        where w.warehouse_id=$1 and q.resolution_status='quarantined' and q.payload->>'evidence_id' is null
-     ) r order by created_at,id limit ${size+1} offset $2`,[wh,(f.recovery_page-1)*size])).rows:[];
+     ) pending order by created_at,id limit ${size+1} offset $2) r
+     left join lateral (
+       select t.id inspection_task_id,o.public_no,i.code assigned_code
+       from inspection_tasks t ${inspectionWarehouseJoin()}
+       join order_lines l on l.id=t.order_line_id
+       join orders o on o.id=l.order_id and o.org_id=l.org_id
+       left join order_line_item_links a on a.id=t.assignment_id and a.order_line_id=l.id and a.unlinked_at is null
+       left join warehouse_items i on i.id=a.item_id and i.org_id=o.org_id
+       where t.id=r.source_task and task_scope.warehouse_id=$1 and not task_scope.conflicting
+         and (r.source_order is null or o.id=r.source_order)
+         and (r.source_org is null or o.org_id=r.source_org)
+         and (r.source_item is null or i.id=r.source_item)
+     ) link on true order by r.created_at,r.id`,[wh,(f.recovery_page-1)*size])).rows:[];
   const offline=await one(db,`select count(*)::int pending from mobile_offline_drafts
     where warehouse_id=$1 and ($3 or user_id=$2) and status in ('conflict_needs_pc','rejected_permission')`,args);
   return {supervisor,warehouses,warehouse,shifts,devices,summary,history,offline,

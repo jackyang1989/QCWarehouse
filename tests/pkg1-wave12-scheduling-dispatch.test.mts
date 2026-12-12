@@ -634,7 +634,13 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   assert.equal(lateSub.accepted, false);
   assert.equal(lateSub.quarantined, true);
   assert.equal(lateSub.quarantine_reason, "LATE_AFTER_HANDOVER");
-  assert((await admin.fetch(desk)).recovery.rows.some((q:{id:string})=>q.id===lateSub.quarantine_id));
+  const quarantined = (await admin.fetch(desk)).recovery.rows.find((q:{id:string})=>q.id===lateSub.quarantine_id);
+  assert.ok(quarantined);
+  assert.equal(quarantined.inspection_task_id, taskId);
+  assert.equal(quarantined.public_no, pre.detail.public_no);
+  assert.equal(quarantined.item_code, pre.detail.preflight.objects.find((obj:{kind:string})=>obj.kind==="item").code);
+  assert.equal(quarantined.quarantine_reason, "LATE_AFTER_HANDOVER");
+  assert.ok(!("payload" in quarantined) && !("source_org" in quarantined) && !("source_task" in quarantined));
   assert.equal((await inspector1.fetch(desk)).recovery.rows.length,0);
   assert.equal(lateSub.record.captured_by, inspector1Id);
 
