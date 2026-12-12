@@ -334,7 +334,8 @@ export async function createCustomerSupportCase(
 
   if(input.report_review_intent||input.affected_release_id) {
     guard(input.order_id && input.report_id && input.affected_release_id && input.item_id
-      && input.report_review_intent && input.taxonomy_code==="report_revision",
+      && input.report_review_intent && input.taxonomy_code===(input.report_review_intent==="reinspection_request"
+        ?"inspection_retest":"report_revision"),
       "SUPPORT_CONTEXT_MISMATCH","Choose a report version and one sample to review.",409);
   }
   let resolvedOrderId: string | null = input.order_id ?? null;

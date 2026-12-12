@@ -42,12 +42,44 @@ export async function repeatGroupVisit(pool:Pool, people:People, source:Source) 
     "select * from inspection_results where id=any($1::uuid[]) or task_id=$2 order by id",
     [previous.map(p=>p.id),rootId])).rows;
   const immutable=await measurements();
-  const ticket=(await customer.fetch("/me/support/cases",{
-    order_id:orderId,item_id:itemId,report_id:reportId,taxonomy_code:"inspection_retest",
+  const reportPath="/me/business-reports/"+reportId;
+  const customerReport=(await customer.fetch(reportPath)).body;
+  assert.equal(customerReport.order_id,orderId);
+  assert.equal(customerReport.business_report_id,reportId);
+  const release=customerReport.review_release;
+  assert.equal(release?.release_id,releaseId,"customer must see the selected preceding physical release");
+  const sample=customerReport.review_items.find((row:{item_id:string})=>row.item_id===itemId);
+  assert.equal(sample?.code,source.members.find(m=>m.id===itemId)?.code);
+  assert.equal(sample?.can_request_reinspection,true);
+  const request={
+    order_id:customerReport.order_id,item_id:sample.item_id,report_id:customerReport.business_report_id,
     subject:"Recheck this sample",message:"Only this member appears to have an incorrect measurement.",
-  },"POST",201)).body;
+  };
+  const customerPath="/me/support/cases";
+  const scope={...request,taxonomy_code:"inspection_retest",report_review_intent:"reinspection_request",
+    affected_release_id:release.release_id};
+  if(before.facts.reinspection) {
+    const earlier=before.facts.reinspection.source_release_id;
+    assert(earlier && earlier!==releaseId);
+    // A legacy link with no release is ambiguous; a superseded release is not an alternative.
+    const tickets=async()=>(await pool.query("select id from tickets where order_id=$1 order by id",[orderId])).rows;
+    const initialTickets=await tickets();
+    for(const stale of [{...request,taxonomy_code:"inspection_retest"},{...scope,affected_release_id:earlier}]) {
+      const rejected=await customer.fetch(customerPath,stale,"POST",409);
+      assert.equal(rejected.body.error.code,"SUPPORT_CONTEXT_MISMATCH");
+    }
+    assert.deepEqual(await tickets(),initialTickets);
+  }
+  const mixed=await customer.fetch(customerPath,{...scope,taxonomy_code:"report_revision"},"POST",409);
+  assert.equal(mixed.body.error.code,"SUPPORT_CONTEXT_MISMATCH");
+  const ticket=(await customer.fetch(customerPath,scope,"POST",201)).body;
+  const expected={release_code:release.release_code,fact_version:release.fact_version,intent:scope.report_review_intent};
+  assert.deepEqual((await customer.fetch("/cases/"+ticket.id)).body.source.report_release,expected);
   const path="/staff/support/tickets/"+ticket.id;
-  const eligible=(await support.fetch(path)).body.eligible_reports;
+  const staffView=(await support.fetch(path)).body;
+  assert.deepEqual(staffView.source.report_release,expected);
+  const eligible=staffView.eligible_reports;
+  assert.equal(eligible.length,1);
   assert(eligible.some((r:any)=>r.id===reportId && r.affected_release_id===releaseId));
   const requested=(await support.fetch(path+"/collaborations",{
     collab_type:"reinspection_retest",business_report_id:reportId,affected_release_id:releaseId,

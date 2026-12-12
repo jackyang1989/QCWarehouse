@@ -1052,7 +1052,7 @@ test("QC-AUD-030.05: shipment support only follows an owned handover and its act
   const review={subject:"Check evidence",message:"Please explain this report from the existing photos.",
     order_id:shipped.orderId,report_id:shipped.reportId,affected_release_id:shipped.releaseId,
     item_id:shipped.itemId,taxonomy_code:"report_revision",report_review_intent:"evidence_only"};
-  await c.fetch(path,{...review,report_review_intent:"reinspection_request"},"POST",409);
+  await c.fetch(path,{...review,report_review_intent:"reinspection_request",taxonomy_code:"inspection_retest"},"POST",409);
   const ticket=(await c.fetch(path,review,"POST",201)).body;
   const staff=superAdmin.client;
   const media=await photoPost(staff,"/staff/media",{kind:"intake_open"});
@@ -1204,12 +1204,13 @@ test("Report center: a published sample, order and release travel together; open
   const body={
     subject:"Check sleeve measurement",message:"Review the sleeve evidence for this sample only.",
     order_id:detail.order_id,report_id:detail.business_report_id,affected_release_id:detail.review_release.release_id,
-    item_id:item.item_id,taxonomy_code:"report_revision",report_review_intent:"reinspection_request",
+    item_id:item.item_id,taxonomy_code:"inspection_retest",report_review_intent:"reinspection_request",
   };
   await custB.client.fetch(path,body,"POST",404);
   for(const invalid of [
     {item_id:adjacent.itemId},{affected_release_id:adjacent.releaseId},{affected_release_id:foreign.releaseId},
     {item_id:undefined},{affected_release_id:undefined},{report_id:undefined},{report_review_intent:undefined},
+    {taxonomy_code:"report_revision"},{report_review_intent:"evidence_only"},
     {order_id:closed.orderId,item_id:closed.itemId,report_id:closed.reportId,affected_release_id:closed.releaseId},
     {item_id:adjacent.itemId,affected_release_id:undefined,report_review_intent:undefined},
   ])await c.fetch(path,{...body,...invalid},"POST",409);

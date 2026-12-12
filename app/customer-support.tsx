@@ -32,6 +32,11 @@ const option=(rows:Row[],value:string,field:string)=>rows.find(row=>row.id===val
 const readable=(name:string)=>name.replaceAll("_"," ");
 
 async function submitSupportCase(form:FormData,key:string|undefined,zh:boolean) {
+  const intent=form.get("report_review_intent");
+  if(intent) {
+    form.delete("category");
+    form.set("taxonomy_code",intent==="reinspection_request"?"inspection_retest":"report_revision");
+  }
   const photos=form.getAll("photo").filter((file):file is File=>file instanceof File&&file.size>0);
   if(photos.length>4)throw new Error(zh?"每条消息最多可附四张照片。":"Attach up to four photos per message.");
   try {
@@ -76,7 +81,6 @@ export function ReportSampleSupport({report,reload}:{report:Row;reload:()=>void}
       const result=await submitSupportCase(f,key,zh);
       markCreated({...result,item_code:sample.code});
     }}>
-      <input type="hidden" name="taxonomy_code" value="report_revision"/>
       <input type="hidden" name="order_id" value={report.order_id}/>
       <input type="hidden" name="report_id" value={report.business_report_id}/>
       <input type="hidden" name="affected_release_id" value={release.release_id}/>

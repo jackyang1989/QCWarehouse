@@ -557,7 +557,7 @@ test("T56-1 (E517 · Customer Report Center Isolation, Draft Hiding, Exact Downl
     can_request_reinspection:["report_ready","action_pending"].includes(detail.body.order_state),
   }]);
   await custA.client.fetch("/me/support/cases",{
-    subject:"Invalid review source",message:"This inspection is not published.",taxonomy_code:"report_revision",
+    subject:"Invalid review source",message:"This inspection is not published.",taxonomy_code:"inspection_retest",
     order_id:enOrderId,report_id:draftReportId,affected_release_id:enV1ReleaseId,item_id:membership[0].id,
     report_review_intent:"reinspection_request",
   },"POST",404);
@@ -843,7 +843,7 @@ test("T56-4 (E517 · Supplemental Locale Request -> Auto-Fulfilled On Publish ->
   assert.equal(selected.can_request_reinspection,true);
   const review={
     subject:"Review the sleeve",message:"Please check the sample listed on my amended report.",
-    taxonomy_code:"report_revision",order_id:enOrderId,report_id:enReportId,
+    taxonomy_code:"inspection_retest",order_id:enOrderId,report_id:enReportId,
     affected_release_id:physicalRelease.release_id,item_id:selected.item_id,report_review_intent:"reinspection_request",
   };
   const supportPath="/me/support/cases";
