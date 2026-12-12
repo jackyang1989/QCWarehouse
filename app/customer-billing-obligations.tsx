@@ -116,7 +116,10 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
                 const payable = ob.state === "open" && !ob.free_authorization && !ob.active_statement_id;
                 const isRework=ob.rework_zero_fee===true;
                 const isFree = Boolean(ob.free_authorization) || isRework;
-                const purpose=isRework?l("平台承担的复检或报告重出","Platform-funded reinspection or report reissue"):label(purposes,ob.purpose);
+                const purpose=isRework?l("平台承担的复检或报告重出","Platform-funded reinspection or report reissue"):
+                  ob.purpose==="customer_reinspection"&&ob.source_ref_type==="support_ticket"
+                    ?l("客服工单补充服务","Supplemental support service")
+                    :label(purposes,ob.purpose);
                 return [
                   <input
                     key="sel"
