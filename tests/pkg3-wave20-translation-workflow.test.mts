@@ -1401,6 +1401,82 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     assert.equal(pending.rowCount,0);
   });
 
+  await suite.test("T09c: direct receipt owns the job before its draft; concurrent managers cannot cancel or retry the sent attempt",async()=>{
+    const before=aiCallCount;
+    const draft=await tplAdmin.fetch(names,categoryInput("catalog-receipt-race","户外保暖帽"));
+    const row=(await labelsFor(draft.id))[0];
+    const jobId=row.ai_job_id;
+    assert.equal(row.status,"queued"); assert.ok(jobId);
+    const barrier=await pool.connect();
+    // Observe only this fixture's lock wait chain. Never inspect query text,
+    // use sleeps as ordering evidence, or write an artificial business state.
+    const pid=(await barrier.query("select pg_backend_pid() pid")).rows[0].pid;
+    const waitFor=async (targetCount:number)=>{
+      const until=Date.now()+5000;
+      do {
+        assert.ifError(callbackError);
+        const count=await pool.query(`with recursive scoped as materialized (
+          select pid from pg_stat_activity where datname=current_database() and usename=current_user and wait_event_type='Lock'
+        ), waiting(pid) as (
+          select $1::int union select s.pid from scoped s join waiting w on w.pid=any(pg_blocking_pids(s.pid))
+        ) select (count(*)-1)::int n from waiting`,[pid]);
+        if(count.rows[0].n>=targetCount) return;
+      } while(Date.now()<until);
+      assert.fail(`Did not observe ${targetCount} dependent lock waiters within 5s`);
+    };
+
+    // Only take the stand-in editor lock after the loopback has received
+    // the request. The real reply then waits for the draft; both independent
+    // role sessions must queue behind its job, not acquire it in reverse.
+    duringCatalogCall=async()=>{
+      await barrier.query("begin");
+      const locked=await barrier.query("select id from category_label_drafts where id=$1 for update",[draft.id]);
+      assert.equal(locked.rowCount,1);
+    };
+    const worker=workOnce();
+    let managers:Promise<PromiseSettledResult<unknown>[]>|undefined;
+    try {
+      await waitFor(1);
+      assert.equal(aiCallCount,before+1);
+      assert.equal((await jobReceipt(jobId)).status,"running");
+      const path=`/staff/admin/ai/jobs/${jobId}`;
+      managers=Promise.allSettled([
+        tplAdmin.fetch(path+"/cancel",{},"POST",409),
+        admin2.fetch(path+"/retry",{},"POST",409),
+      ]);
+      await waitFor(3);
+    } finally {
+      duringCatalogCall=undefined;
+      await barrier.query("rollback");
+      barrier.release();
+      await worker;
+      for(const result of await (managers??[])) if(result.status==="rejected") throw result.reason;
+    }
+    assert.ifError(callbackError);
+    while(await workOnce()) {}
+    assert.equal(aiCallCount,before+1);
+    const finished=await jobReceipt(jobId);
+    assert.equal(finished.status,"succeeded"); assert.equal(finished.item_status,"succeeded");
+    assert.equal(finished.provider_calls,1); assert.equal(finished.calls,1); assert.equal(finished.pending_funds,0);
+    const invoice=await pool.query(`select i.status,i.usage_source,i.input_tokens,i.output_tokens,i.cost_cents,
+        b.status settlement,b.settled_cents
+      from ai_invocations i join ai_budget_reservations b on b.id=i.reservation_id
+      where i.logical_task_id=$1`,[jobId]);
+    assert.equal(invoice.rowCount,1);
+    const cost=invoice.rows[0];
+    assert.equal(cost.status,"succeeded"); assert.equal(cost.usage_source,"provider_reported");
+    assert.equal(cost.input_tokens,70); assert.equal(cost.output_tokens,30);
+    assert.equal(cost.settlement,"settled"); assert.equal(cost.settled_cents,cost.cost_cents);
+    const namesAfter=await labelsFor(draft.id);
+    assert.equal(namesAfter.length,1); assert.equal(namesAfter[0].id,row.id);
+    assert.equal(namesAfter[0].translated_text,"Translated 户外保暖帽");
+    assert.equal(namesAfter[0].candidate_status,"applied");
+    const queued=await pool.query(`select processed_at,last_error from outbox_events
+      where type='ai.translate' and payload->>'job_id'=$1`,[jobId]);
+    assert.equal(queued.rowCount,1); assert.ok(queued.rows[0].processed_at);
+    assert.equal(queued.rows[0].last_error,null);
+  });
+
   await suite.test("T10: glossary approval is not self-approval or permission to replace protected category names", async()=>{
     const calls=aiCallCount;
     const term=await admin2.fetch("/staff/admin/ai/glossary",{

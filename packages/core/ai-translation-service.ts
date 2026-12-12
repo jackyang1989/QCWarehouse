@@ -1212,11 +1212,42 @@ async function lockCategoryBatch(db:DB, jobId:string) {
     [jobId,categoryLabelEntity]);
 }
 
+// This is a settlement, not authorization for another call. Serialize with
+// cancel/retry in the same order for both batched and standalone drafts.
+// A detached execution owns its invocation and cost, never a newer job state.
+async function lockCatalogReceipt(db:DB,job:Record<string,any>,attempt:number,owner:string,token:string,
+                                  items:Record<string,any>[]) {
+  await lockCategoryBatch(db,job.id);
+  const current=(await db.query(`select *,lease_expires_at>clock_timestamp() as lease_live
+    from ai_translation_jobs where id=$1 for update`,[job.id])).rows[0];
+  if(current?.status!=="running" || current.entity_type!==categoryLabelEntity ||
+     current.attempts!==attempt || current.lease_token!==token || current.lease_owner!==owner)
+    return {detached:true,blocked:null};
+  if(!current.lease_live) return {detached:false,blocked:"AI_LEASE_EXPIRED"};
+
+  const changed=current.entity_id!==job.entity_id || current.created_by!==job.created_by ||
+    current.route_version_id!==job.route_version_id || current.prompt_version_id!==job.prompt_version_id ||
+    current.source_locale!==job.source_locale || current.target_locale!==job.target_locale;
+  const blocked=changed ? "CATEGORY_SOURCE_CHANGED" : await categoryDispatchBlock(db,current,items);
+  // Recheck the clock after acquiring the draft: a lock wait must not extend
+  // the lease. The job row itself cannot be taken over until we commit.
+  const live=await db.query("select 1 from ai_translation_jobs where id=$1 and lease_expires_at>clock_timestamp()",[job.id]);
+  return {detached:false,blocked:live.rowCount?blocked:"AI_LEASE_EXPIRED"};
+}
+
+async function recordDetachedReceipt(db:DB,jobId:string,invocationId:string,attempt:number) {
+  await audit(db,null,"category_superseded_execution_receipt","ai_translation_jobs",jobId,
+    {invocation_id:invocationId,attempt});
+  return {skip:true as const,receipt_only:true,invocation_id:invocationId};
+}
+
 async function failTranslationExecutionOnException(params: {
   err: unknown;
   job: Record<string, any>;
   attemptNum: number;
   stage: "primary" | "fallback";
+  leaseToken: string;
+  workerOwner: string;
   usedFallback: boolean;
   providerCalls: number;
   cacheHits: number;
@@ -1231,7 +1262,9 @@ async function failTranslationExecutionOnException(params: {
   const errSummary = (params.err instanceof Error ? params.err.message : String(params.err)).slice(0, 400);
 
   return transaction(async (db) => {
-    if(params.job.entity_type===categoryLabelEntity) await lockCategoryBatch(db,params.job.id);
+    const receipt=params.job.entity_type===categoryLabelEntity
+      ? await lockCatalogReceipt(db,params.job,params.attemptNum,params.workerOwner,params.leaseToken,params.uncachedItems)
+      : null;
     if (params.reservationId) {
       await db.query(
         "update ai_budget_reservations set status = 'released', settled_cents = 0, settled_at = now() where id = $1 and status = 'reserved'",
@@ -1271,6 +1304,7 @@ async function failTranslationExecutionOnException(params: {
       ],
     );
 
+    if(receipt?.detached) return recordDetachedReceipt(db,params.job.id,inv.id,params.attemptNum);
     for (const it of params.uncachedItems) {
       await db.query(
         `update ai_translation_job_items
@@ -1757,6 +1791,8 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
       job,
       attemptNum,
       stage: "primary",
+      leaseToken: prep.leaseToken,
+      workerOwner,
       usedFallback: false,
       providerCalls: attemptedProviderCalls,
       cacheHits,
@@ -1869,6 +1905,8 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
         job,
         attemptNum,
         stage: "fallback",
+        leaseToken: prep.leaseToken,
+        workerOwner,
         usedFallback: true,
         providerCalls: attemptedProviderCalls,
         cacheHits,
@@ -1883,7 +1921,9 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
   }
 
   return transaction(async (db) => {
-    if(job.entity_type===categoryLabelEntity) await lockCategoryBatch(db,job.id);
+    const receipt=job.entity_type===categoryLabelEntity
+      ? await lockCatalogReceipt(db,job,attemptNum,workerOwner,prep.leaseToken,uncachedItems)
+      : null;
     const isTimeoutUnknown = callResult.status === "timeout_unknown";
     const costInfo = isTimeoutUnknown
       ? { costCents: null, costStatus: "unknown_pending" as const, currency: usedEndpoint.rate?.currency ?? "USD" }
@@ -1962,8 +2002,9 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     // The request really went out: preserve invocation, usage and settlement,
     // even if the source or employee changed while the provider was running.
     // Do not feed a late result into either the shared cache or a newer draft.
-    if(job.entity_type===categoryLabelEntity && callResult.ok) {
-      const blocked=await categoryDispatchBlock(db,job,uncachedItems);
+    if(receipt?.detached) return recordDetachedReceipt(db,job.id,inv.id,attemptNum);
+    if(receipt && callResult.ok) {
+      const blocked=receipt.blocked;
       if(blocked && blocked!=="BATCH_PAUSED") {
         await db.query(`update ai_translation_job_items set status='stale',invocation_id=$2,
           updated_at=now() where job_id=$1 and status in ('queued','failed')`,[job.id,inv.id]);
