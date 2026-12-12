@@ -5,6 +5,22 @@ import { Action, ErrorBlock, Panel, request, Tag, useLoad, type Row } from "./ui
 import { PcBrowserPreview } from "./capture-browser-preview";
 import { useLocale } from "./locale-context";
 
+const captureLabels:Record<string,[string,string]>={
+  A_overhead:["A 俯拍","A Overhead"], B_detail_macro:["B 微距","B Macro"], C_mobile_handheld:["C 手持","C Handheld"],
+  connected:["已连接","Connected"], degraded:["连接不稳","Unstable"], disconnected:["已断开","Disconnected"],
+  idle:["空闲","Idle"], negotiating:["连接中","Connecting"], lan_direct:["局域网直连","Direct LAN"], turn_relay:["中继连接","Relay"],
+  granted:["已允许","Granted"], denied:["已拒绝","Denied"], revoked:["已撤销","Revoked"], unknown:["未知","Unknown"],
+  paused:["已暂停","Paused"], storage_low:["空间不足","Low storage"], blocked:["已阻断","Blocked"],
+  photo:["照片","Photo"], burst:["连拍","Burst"], video:["视频","Video"], import:["导入","Import"], device_test:["设备测试","Device test"],
+  local_persisted:["本地已存","Saved locally"], upload_authorized:["已授权上传","Upload authorized"],
+  uploading:["上传中","Uploading"], upload_paused:["上传暂停","Upload paused"], upload_failed:["上传失败","Upload failed"],
+  server_verifying:["服务端核验中","Verifying"], ready_verified:["已核验","Verified"], quarantined:["已隔离","Quarantined"],
+  cleanup_eligible:["可清理本地副本","Eligible for cleanup"], cleaned_on_device:["本地副本已清理","Local copy removed"],
+  awaiting_upload:["待上传","Awaiting upload"], uploaded_unverified:["已上传待核验","Awaiting verification"],
+  scanning:["扫描中","Scanning"], processing:["处理中","Processing"], ready:["已就绪","Ready"],
+  failed:["失败","Failed"], cancelled:["已取消","Cancelled"],
+};
+
 type ConsoleLayoutMode = "collapsed" | "docked" | "enlarged";
 
 export function PcCaptureConsole({
@@ -23,6 +39,8 @@ export function PcCaptureConsole({
   onOpenEditor?: (evidenceId: string, readyMediaList: Row[]) => void;
 }) {
   const zh = useLocale().locale === "zh-CN";
+  const say=(cn:string,en:string)=>zh?cn:en;
+  const labelFor=(key:string)=>captureLabels[key]?.[zh?0:1]??key;
   const qs = new URLSearchParams({ inspection_task_id: inspectionTaskId });
   if (workstationId) qs.set("workstation_id", workstationId);
   if (presetCode) qs.set("preset_code", presetCode);
@@ -85,9 +103,9 @@ export function PcCaptureConsole({
     setBanner(null);
     try {
       await request(`/staff/capture/console/sessions/${activeSession.id}/camera-controls`, "POST", payload);
-      setBanner(`已向 ${activeSession.camera_role} 下发相机控制：${label}`);
+      setBanner(say(`已向 ${labelFor(activeSession.camera_role)} 下发相机控制：${label}`, `Sent to ${labelFor(activeSession.camera_role)}: ${label}`));
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Failed to adjust camera control");
+      setErr(e instanceof Error ? e.message : say("相机控制失败", "Failed to adjust camera control"));
     }
   }
 
@@ -121,45 +139,51 @@ export function PcCaptureConsole({
       {/* Compact Top Status Bar — always preserves online / recording / pending counts */}
       <div className="panel" style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
         <div className="actions" style={{ alignItems: "center" }}>
-          <strong>PC 摄影控制台</strong>
-          <Tag tone={sessions.length > 0 ? "green" : "gray"}>在线机位 {sessions.length}</Tag>
-          {activeRecordings.length > 0 && <Tag tone="red">正在录像 ({activeRecordings.length} 台)</Tag>}
-          <Tag tone={failedUploadCount > 0 ? "red" : pendingUploadCount > 0 ? "yellow" : "green"}>
-            待传 {pendingUploadCount} · 失败 {failedUploadCount}
-          </Tag>
+          <strong>{say("PC 摄影控制台", "Camera console")}</strong>
+          {d ? <Tag tone={sessions.length > 0 && !ctxLoad.error ? "green" : "gray"}>{ctxLoad.error ? say("上次在线机位","Last known online") : say("在线机位","Online cameras")} {sessions.length}</Tag>
+            : <Tag tone="gray">{ctxLoad.error ? say("机位状态未知","Camera status unknown") : say("正在读取机位…","Loading cameras…")}</Tag>}
+          {activeRecordings.length > 0 && <Tag tone="red">{say("正在录像","Recording")} ({activeRecordings.length})</Tag>}
+          {d && !ctxLoad.error && <Tag tone={failedUploadCount > 0 ? "red" : pendingUploadCount > 0 ? "yellow" : "green"}>
+            {say("待传","Pending")} {pendingUploadCount} · {say("失败","Failed")} {failedUploadCount}
+          </Tag>}
         </div>
         <div className="actions">
           <Action sm run={async () => persistLayout("collapsed")}>
-            {layoutMode === "collapsed" ? "● 收起" : "收起"}
+            {layoutMode === "collapsed" && "● "}{say("收起","Collapse")}
           </Action>
           <Action sm run={async () => persistLayout("docked")}>
-            {layoutMode === "docked" ? "● 停靠展开" : "停靠展开"}
+            {layoutMode === "docked" && "● "}{say("停靠展开","Dock")}
           </Action>
           <Action sm run={async () => persistLayout("enlarged")}>
-            {layoutMode === "enlarged" ? "● 放大取景" : "放大取景"}
+            {layoutMode === "enlarged" && "● "}{say("放大取景","Enlarge")}
           </Action>
         </div>
       </div>
 
+      {ctxLoad.error && <div role="alert">
+        <ErrorBlock error={ctxLoad.error} />
+        <p>{say("相机状态未能更新，请先重新核对设备状态。","Camera status could not be refreshed. Check the device again before use.")}</p>
+        <Action sm run={async () => ctxLoad.reload()}>{say("重新读取机位","Refresh cameras")}</Action>
+      </div>}
       {err && <ErrorBlock error={err} />}
       {banner && <div className="notice">{banner}</div>}
 
       {/* Always surface active video recordings on OTHER cameras so switching views never hides live recordings */}
       {activeRecordings.length > 0 && (
         <div className="notice" style={{ borderColor: "#dc2626" }}>
-          <strong>进行中录像提醒（切换机位不隐藏）：</strong>{" "}
-          {activeRecordings.map((rec) => `${rec.camera_role ?? "camera"} (${rec.command_key})`).join(" · ")}
+          <strong>{say("正在录像的机位：", "Recording on: ")}</strong>{" "}
+          {activeRecordings.map((rec) => `${rec.camera_role ? labelFor(rec.camera_role) : say("机位","Camera")} (${rec.command_key})`).join(" · ")}
         </div>
       )}
 
       {layoutMode !== "collapsed" && (
         <Panel
-          title={`嵌入式多机位控制${layoutMode === "enlarged" ? "（放大精细对焦视图）" : `（侧边停靠 ${dockedWidthPx}px）`}`}
-          subtitle="仅控制当前有权工位已绑定设备；网格与旋转仅为预览辅助，绝不写入原图。"
+          title={say(`嵌入式多机位控制${layoutMode === "enlarged" ? "（放大精细对焦视图）" : `（侧边停靠 ${dockedWidthPx}px）`}`, `Camera controls${layoutMode === "enlarged" ? " (enlarged)" : ` (docked, ${dockedWidthPx}px)`}`)}
+          subtitle={say("仅控制当前有权工位已绑定设备；网格与旋转仅为预览辅助，绝不写入原图。", "Only paired devices on your authorized station can be controlled. Grid and rotation affect the preview, not the original.")}
         >
           {layoutMode === "docked" && (
             <label className="small" style={{ display: "block", marginBottom: 8 }}>
-              控制台宽度调节 ({dockedWidthPx}px)
+              {say("控制台宽度","Console width")} ({dockedWidthPx}px)
               <input
                 type="range"
                 min={320}
@@ -173,8 +197,10 @@ export function PcCaptureConsole({
 
           {presetRec && (
             <div className="notice" style={{ marginBottom: 8 }}>
-              <strong>检查点推荐机位 ({presetRec.preset.code})：</strong>
-              {presetRec.reason}
+              <strong>{say("检查点推荐机位","Recommended camera")} ({presetRec.preset.code}): </strong>
+              {labelFor(presetRec.recommended_camera_role)} · {presetRec.recommended_camera_available
+                ? <>{say("匹配在线设备","Matched device")} {sessions.find(s=>s.id===presetRec.recommended_session_id)?.device_code}</>
+                : say("当前没有匹配的在线设备，请重新连接或选择其他可用机位。","No matching camera is connected. Reconnect or choose another available camera.")}
             </div>
           )}
 
@@ -187,7 +213,7 @@ export function PcCaptureConsole({
                 primary={activeSession?.id === s.id}
                 run={async () => setSelectedSessionId(s.id)}
               >
-                {s.camera_role} · {s.device_code} ({s.preview_channel_state})
+                {labelFor(s.camera_role)} · {s.device_code} ({labelFor(s.preview_channel_state)})
               </Action>
             ))}
           </div>
@@ -209,10 +235,10 @@ export function PcCaptureConsole({
                 }}
               >
                 <div className="actions" style={{ justifyContent: "space-between" }}>
-                  <span>目标机位：{activeSession.camera_role} · {activeSession.device_code}</span>
+                  <span>{say("目标机位","Selected camera")}: {labelFor(activeSession.camera_role)} · {activeSession.device_code}</span>
                 </div>
                 <p className="small" style={{ marginTop: 6, color: "#cbd5e1" }}>
-                  权限：{activeSession.camera_permission_state} · 控制：{activeSession.control_channel_state} · 上传：{activeSession.upload_channel_state}
+                  {say("权限","Permission")}: {labelFor(activeSession.camera_permission_state)} · {say("控制","Control")}: {labelFor(activeSession.control_channel_state)} · {say("上传","Upload")}: {labelFor(activeSession.upload_channel_state)}
                 </p>
                 <PcBrowserPreview key={activeSession.id} sessionId={activeSession.id} />
               </div>
@@ -238,14 +264,14 @@ export function PcCaptureConsole({
                           checkpoint_code: checkpointCode ?? null,
                           preset_code: presetCode ?? null,
                         });
-                        setBanner(`已向 ${activeSession.camera_role} 发送 ${sec}s 鼠标快门指令 (${res.command.id})。`);
+                        setBanner(say(`已向 ${labelFor(activeSession.camera_role)} 发送 ${sec} 秒快门指令 (${res.command.id})。`, `Shutter request sent to ${labelFor(activeSession.camera_role)}, delay ${sec}s (${res.command.id}).`));
                         ctxLoad.reload();
                       } catch (e) {
-                        setErr(e instanceof Error ? e.message : "Failed to trigger shutter");
+                        setErr(e instanceof Error ? e.message : say("快门指令失败", "Failed to trigger shutter"));
                       }
                     }}
                   >
-                    {sec === 0 ? "立即拍照" : `延时 ${sec}s`}
+                    {sec === 0 ? say("立即拍照", "Take photo") : say(`延时 ${sec}s`, `After ${sec}s`)}
                   </Action>
                 ))}
                 <Action
@@ -264,14 +290,14 @@ export function PcCaptureConsole({
                         inspection_task_id: inspectionTaskId,
                         checkpoint_code: checkpointCode ?? null,
                       });
-                      setBanner(`已启动有限连拍批次 (${res.burst_batch?.target_count} 张)。`);
+                      setBanner(say(`已启动有限连拍批次 (${res.burst_batch?.target_count} 张)。`, `Burst requested (${res.burst_batch?.target_count} photos).`));
                       ctxLoad.reload();
                     } catch (e) {
-                      setErr(e instanceof Error ? e.message : "Failed to start burst");
+                      setErr(e instanceof Error ? e.message : say("无法启动连拍", "Failed to start burst"));
                     }
                   }}
                 >
-                  有限连拍 ({burstCount}张)
+                  {say(`有限连拍 (${burstCount}张)`, `Burst (${burstCount} photos)`)}
                 </Action>
                 <Action
                   disabled={videoSlots.length > 0 && !videoSlot && !videoProbe}
@@ -293,7 +319,7 @@ export function PcCaptureConsole({
                       setBanner(zh ? `已下发开始录像指令（上限 ${effectiveVideoLimit} 秒）。` : `Recording requested. Limit ${effectiveVideoLimit}s.`);
                       ctxLoad.reload();
                     } catch (e) {
-                      setErr(e instanceof Error ? e.message : "Failed to start video");
+                      setErr(e instanceof Error ? e.message : say("无法启动录像", "Failed to start video"));
                     }
                   }}
                 >
@@ -324,31 +350,31 @@ export function PcCaptureConsole({
                         inspection_task_id: inspectionTaskId,
                         checkpoint_code: checkpointCode ?? null,
                       });
-                      setBanner(`已请求手机人工授权选择相册文件 (${res.import_request?.id})，严禁无授权浏览相册。`);
+                      setBanner(say(`已请求手机人工授权选择相册文件 (${res.import_request?.id})，严禁无授权浏览相册。`, `Import requested (${res.import_request?.id}). Choose files on the phone; no gallery access is granted.`));
                       ctxLoad.reload();
                     } catch (e) {
-                      setErr(e instanceof Error ? e.message : "Failed to request gallery import");
+                      setErr(e instanceof Error ? e.message : say("相册导入请求失败", "Failed to request gallery import"));
                     }
                   }}
                 >
-                  请手机授权选图导入
+                  {say("请手机授权选图导入", "Request gallery import on phone")}
                 </Action>
               </div>
 
               <div className="actions" style={{ marginBottom: 8 }}>
                 <label className="check">
                   <input type="checkbox" checked={previewGrid} onChange={(e) => setPreviewGrid(e.target.checked)} />
-                  <span>预览九宫格辅助（不改原图）</span>
+                  <span>{say("预览九宫格辅助（不改原图）", "Preview grid (original unchanged)")}</span>
                 </label>
                 <Action sm run={async () => setPreviewRotationDeg((((previewRotationDeg + 90) % 360) as 0 | 90 | 180 | 270))}>
-                  预览旋转 {previewRotationDeg}°
+                  {say("预览旋转","Rotate preview")} {previewRotationDeg}°
                 </Action>
                 <label className="check">
                   <input type="checkbox" checked={soundEnabled} onChange={(e) => setSoundEnabled(e.target.checked)} />
-                  <span>提示音反馈</span>
+                  <span>{say("提示音反馈", "Sound feedback")}</span>
                 </label>
                 <label className="small">
-                  连拍张数 <input type="number" min={2} max={10} value={burstCount} onChange={(e) => setBurstCount(e.target.value)} style={{ width: 56 }} />
+                  {say("连拍张数","Burst size")} <input type="number" min={2} max={10} value={burstCount} onChange={(e) => setBurstCount(e.target.value)} style={{ width: 56 }} />
                 </label>
                 <label className="small">
                   {zh ? "录像上限（秒）" : "Recording limit (seconds)"} <input type="number" min={5} max={600} disabled={Boolean(videoSlot && !videoProbe)}
@@ -362,53 +388,53 @@ export function PcCaptureConsole({
                 <Action
                   sm
                   disabled={!activeCaps.supports_tap_focus}
-                  run={async () => adjustCameraControl({ control_type: "tap_focus", focus_x: 0.5, focus_y: 0.5 }, "中心点按对焦")}
+                  run={async () => adjustCameraControl({ control_type: "tap_focus", focus_x: 0.5, focus_y: 0.5 }, say("中心点按对焦", "Focus at center"))}
                 >
-                  {activeCaps.supports_tap_focus ? "点按对焦" : "点按对焦(设备不支持)"}
+                  {activeCaps.supports_tap_focus ? say("点按对焦", "Tap to focus") : say("点按对焦(设备不支持)", "Tap focus unavailable")}
                 </Action>
-                <Action sm run={async () => adjustCameraControl({ control_type: "autofocus_reset" }, "重置自动对焦")}>
-                  重置对焦
+                <Action sm run={async () => adjustCameraControl({ control_type: "autofocus_reset" }, say("重置自动对焦", "Reset autofocus"))}>
+                  {say("重置对焦", "Reset focus")}
                 </Action>
                 <Action
                   sm
                   disabled={!activeCaps.supports_torch}
-                  run={async () => adjustCameraControl({ control_type: "torch_toggle", torch_enabled: true }, "开启补光灯")}
+                  run={async () => adjustCameraControl({ control_type: "torch_toggle", torch_enabled: true }, say("开启补光灯","Turn on torch"))}
                 >
-                  {activeCaps.supports_torch ? "开启补光灯" : "补光灯(设备不支持)"}
+                  {activeCaps.supports_torch ? say("开启补光灯","Turn on torch") : say("补光灯(设备不支持)", "Torch unavailable")}
                 </Action>
                 <Action
                   sm
                   disabled={!activeCaps.supports_exposure_comp}
-                  run={async () => adjustCameraControl({ control_type: "exposure_bias", exposure_ev: 0.5 }, "曝光 +0.5 EV")}
+                  run={async () => adjustCameraControl({ control_type: "exposure_bias", exposure_ev: 0.5 }, say("曝光 +0.5 EV", "Exposure +0.5 EV"))}
                 >
-                  {activeCaps.supports_exposure_comp ? "曝光 +0.5EV" : "曝光(设备不支持)"}
+                  {activeCaps.supports_exposure_comp ? say("曝光 +0.5EV", "Exposure +0.5 EV") : say("曝光(设备不支持)", "Exposure control unavailable")}
                 </Action>
                 {availableLenses.map((lens) => (
                   <Action
                     key={lens}
                     sm
-                    run={async () => adjustCameraControl({ control_type: "select_lens", lens_code: lens }, `切换镜头 ${lens}`)}
+                    run={async () => adjustCameraControl({ control_type: "select_lens", lens_code: lens }, say(`切换镜头 ${lens}`, `Switch lens: ${lens}`))}
                   >
-                    镜头 {lens}
+                    {say("镜头","Lens")} {lens}
                   </Action>
                 ))}
                 <Action
                   sm
                   disabled={!activeCaps.supports_optical_zoom}
-                  run={async () => adjustCameraControl({ control_type: "zoom_ratio", zoom_factor: 2, optical_zoom_claimed: true }, "光学 2x")}
+                  run={async () => adjustCameraControl({ control_type: "zoom_ratio", zoom_factor: 2, optical_zoom_claimed: true }, say("光学 2x", "2× optical"))}
                 >
-                  {activeCaps.supports_optical_zoom ? "光学 2x 变焦" : "无光学变焦(仅预览辅助)"}
+                  {activeCaps.supports_optical_zoom ? say("光学 2x 变焦", "2× optical zoom") : say("无光学变焦(仅预览辅助)", "No optical zoom (preview only)")}
                 </Action>
               </div>
             </>
           ) : (
-            <div className="notice">当前工位暂无已配对在线相机，请先在「媒体与证据 → 无线三通道协议 (189)」配对连接。</div>
+            d && !ctxLoad.error && <div className="notice">{say("当前工位没有在线相机。请在「媒体与证据」的无线配对页签签发配对码，使用已批准的手机扫码后在电脑上确认。", "No camera is online at this workstation. Use wireless pairing under Media and evidence, scan the code on an approved phone and confirm on the computer.")}</div>
           )}
 
           {pendingCommands.map((cmd) => (
             <div key={cmd.id} className="actions" style={{ marginBottom: 6 }}>
               <Tag tone="yellow">
-                待拍倒计时 · {cmd.camera_role} · {cmd.capture_mode}
+                {say("待拍倒计时","Countdown")} · {labelFor(cmd.camera_role)} · {labelFor(cmd.capture_mode)}
                 {cmd.countdown_remaining_ms != null ? ` (${Math.ceil(Number(cmd.countdown_remaining_ms) / 1000)}s)` : ""}
               </Tag>
               <Action
@@ -419,21 +445,21 @@ export function PcCaptureConsole({
                     await request(`/staff/capture/commands/${cmd.id}/cancel`, "POST", {
                       reason: "operator_cancelled_countdown",
                     });
-                    setBanner(`已取消待拍指令 (${cmd.command_key})。`);
+                    setBanner(say(`已取消待拍指令 (${cmd.command_key})。`, `Capture cancelled (${cmd.command_key}).`));
                     ctxLoad.reload();
                   } catch (e) {
-                    setErr(e instanceof Error ? e.message : "Failed to cancel command");
+                    setErr(e instanceof Error ? e.message : say("取消拍摄指令失败", "Failed to cancel command"));
                   }
                 }}
               >
-                取消待拍/倒计时
+                {say("取消待拍/倒计时", "Cancel countdown")}
               </Action>
             </div>
           ))}
 
           {activeBursts.map((b) => (
             <div key={b.id} className="actions" style={{ marginBottom: 6 }}>
-              <Tag tone="blue">连拍中 {b.completed_count}/{b.target_count}</Tag>
+              <Tag tone="blue">{say("连拍中","Burst in progress")} {b.completed_count}/{b.target_count}</Tag>
               <Action
                 sm
                 run={async () => {
@@ -441,14 +467,14 @@ export function PcCaptureConsole({
                   ctxLoad.reload();
                 }}
               >
-                停止连拍
+                {say("停止连拍", "Stop burst")}
               </Action>
             </div>
           ))}
 
           {activeRecordings.map((r) => (
             <div key={r.command_id} className="actions" style={{ marginBottom: 6 }}>
-              <Tag tone="red">录像进行中：{r.camera_role} · {r.command_key}</Tag>
+              <Tag tone="red">{say("录像进行中","Recording")}: {labelFor(r.camera_role)} · {r.command_key}</Tag>
               {(r.session_id || activeSession?.id) && (
                 <Action
                   sm
@@ -459,36 +485,36 @@ export function PcCaptureConsole({
                     ctxLoad.reload();
                   }}
                 >
-                  停止录像并保存原件
+                  {say("停止录像并保存原件", "Stop recording and save original")}
                 </Action>
               )}
             </div>
           ))}
 
           {pendingImports.length > 0 && (
-            <p className="small muted">待手机系统选择器确认导入请求：{pendingImports.length} 条</p>
+            <p className="small muted">{say("等待手机选图确认","Waiting for confirmation on phone")}: {pendingImports.length}</p>
           )}
 
           <div className="grid two" style={{ marginTop: 8 }}>
             <div>
-              <strong className="small">本机待传 / 本地已保存队列（不冒充云端 READY）</strong>
+              <strong className="small">{say("本机上传队列（本地保存不代表服务端已核验）", "Device upload queue (local saves still require verification)")}</strong>
               {localQueue.slice(0, 5).map((q) => (
                 <div key={q.id} className="small muted">
-                  <code>{q.capture_key}</code> · {q.queue_state} ({q.uploaded_chunks}/{q.chunk_count})
+                  <code>{q.capture_key}</code> · {labelFor(q.queue_state)} ({q.uploaded_chunks}/{q.chunk_count})
                 </div>
               ))}
             </div>
             <div>
-              <strong className="small">已核验服务端原件（可直接关联测量/缺陷）</strong>
+              <strong className="small">{say("任务原件与核验状态", "Task originals and verification status")}</strong>
               {readyMedia.slice(0, 5).map((m) => (
                 <div key={m.id} className="small actions">
                   <code>{m.capture_key}</code>
-                  <Tag tone={m.processing_state === "ready" ? "green" : "yellow"}>{m.processing_state}</Tag>
+                  <Tag tone={m.processing_state === "ready" ? "green" : "yellow"}>{labelFor(m.processing_state)}</Tag>
                   {onSelectEvidence && m.processing_state === "ready" && (
-                    <Action sm run={async () => onSelectEvidence(m.id)}>选用证据</Action>
+                    <Action sm run={async () => onSelectEvidence(m.id)}>{say("选用证据", "Use as evidence")}</Action>
                   )}
                   {onOpenEditor && m.media_kind === "photo" && m.original_ready && (
-                    <Action sm run={async () => onOpenEditor(m.id, readyMedia)}>标注编辑</Action>
+                    <Action sm run={async () => onOpenEditor(m.id, readyMedia)}>{say("标注编辑", "Annotate photo")}</Action>
                   )}
                 </div>
               ))}
