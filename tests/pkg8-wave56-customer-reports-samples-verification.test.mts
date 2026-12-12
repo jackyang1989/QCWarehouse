@@ -834,6 +834,30 @@ test("T56-4 (E517 · Supplemental Locale Request -> Auto-Fulfilled On Publish ->
   );
   assert.equal(fulfilled?.status, "fulfilled");
   assert.equal(fulfilled?.fulfilled_release_id, supPub.body.release.id);
+  // Supplemental delivery stays readable but is not a new physical source.
+  const physicalRelease=afterDetail.body.review_release;
+  assert.equal(physicalRelease.release_id,beforeDetail.body.releases[0].release_id);
+  assert.equal(physicalRelease.fact_version,2);
+  assert.notEqual(physicalRelease.release_id,supPub.body.release.id);
+  const selected=afterDetail.body.review_items[0];
+  assert.equal(selected.can_request_reinspection,true);
+  const review={
+    subject:"Review the sleeve",message:"Please check the sample listed on my amended report.",
+    taxonomy_code:"report_revision",order_id:enOrderId,report_id:enReportId,
+    affected_release_id:physicalRelease.release_id,item_id:selected.item_id,report_review_intent:"reinspection_request",
+  };
+  const supportPath="/me/support/cases";
+  for(const wrong of [supPub.body.release.id,enV1ReleaseId]) {
+    const denied=await custA.client.fetch(supportPath,{...review,affected_release_id:wrong},"POST",409);
+    assert.equal(denied.body.error.code,"SUPPORT_CONTEXT_MISMATCH");
+  }
+  const opened=(await custA.client.fetch(supportPath,review,"POST",201)).body;
+  const original={release_code:physicalRelease.release_code,fact_version:2,intent:"reinspection_request"};
+  assert.deepEqual((await custA.client.fetch("/cases/"+opened.id)).body.source.report_release,original);
+  const staffDesk=(await superAdmin.client.fetch("/staff/support/tickets/"+opened.id)).body;
+  assert.deepEqual(staffDesk.source.report_release,original);
+  assert.deepEqual(staffDesk.eligible_reports.map((row:{affected_release_id:string})=>row.affected_release_id),
+    [physicalRelease.release_id]);
   const freeUntilAfter = afterDetail.body.releases.find((r: { release_kind: string }) => r.release_kind === "initial_delivery")?.free_storage_until;
   assert.equal(freeUntilAfter, freeUntilBefore);
 

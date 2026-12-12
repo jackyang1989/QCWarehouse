@@ -746,6 +746,12 @@ export async function getCustomerBusinessReportDetail(db: DB, actor: Actor, busi
     )
   ).rows[0] ?? null;
   const latestRelOv = ovMap.get(releases[0].id)?.status;
+  // A translation is an additional rendering, not a new inspection. Preserve
+  // all delivered languages, but pin the physical request to this exact fact's
+  // primary publication (never the primary of an older inspection).
+  const primary = releases.filter(r=>r.fact_version_id===releases[0].fact_version_id &&
+    (r.release_kind==="initial_delivery" || r.release_kind==="amendment"));
+  const reviewRelease = primary.length===1 ? primary[0] : undefined;
   const clipList = (latestRelOv === undefined || latestRelOv === null) && Array.isArray(latestFactRow.facts.commercial_videos)
     ? latestFactRow.facts.commercial_videos : [];
   const verificationUrl = `${appOrigin()}/verify/report/${header.report_code}`;
@@ -800,7 +806,12 @@ export async function getCustomerBusinessReportDetail(db: DB, actor: Actor, busi
     verification_url: verificationUrl,
     verification_qr_svg: renderQrSvg(verificationUrl, { pxSize: 120, label: header.report_code }),
     csv_export_url: `/api/v1/me/business-reports/${header.id}/export.csv`,
-    review_items: (await customerReportReviewScope(db, actor, header.order_id, header.id, releases[0].id))?.items ?? [],
+    review_release: reviewRelease ? {
+      release_id:reviewRelease.id,release_code:reviewRelease.release_code,fact_version:reviewRelease.fact_version,
+    } : null,
+    review_items: reviewRelease
+      ? (await customerReportReviewScope(db, actor, header.order_id, header.id, reviewRelease.id))?.items ?? []
+      : [],
     downstream_actions: buildDownstreamActions(header.order_public_no, header.order_state),
   };
 }

@@ -1064,6 +1064,12 @@ test("QC-AUD-030.05: shipment support only follows an owned handover and its act
   assert.equal(afterReturn.item_id,shipped.itemId);
   assert.equal(afterReturn.custody,"in_warehouse");
   assert.equal(afterReturn.can_request_reinspection,true);
+  const customerSource=(await c.fetch("/cases/"+ticket.id)).body.source;
+  const employeeSource=(await staff.fetch("/staff/support/tickets/"+ticket.id)).body.source;
+  assert.equal(customerSource.report_release.intent,"evidence_only");
+  assert.equal(customerSource.report_release.release_code,(await c.fetch(report)).body.review_release.release_code);
+  assert.deepEqual(employeeSource.report_release,customerSource.report_release);
+  assert.doesNotMatch(JSON.stringify(customerSource.report_release),new RegExp(shipped.releaseId+"|"+shipped.itemId));
   const actions="/staff/support/tickets/"+ticket.id+"/collaborations";
   const collab={collab_type:"report_correction",title:"Check sleeve",instructions:"Review the existing photos only."};
   for(const escalation of [{collab_type:"reinspection_retest"},{correction_kind:"reinspection_required"}]) {
@@ -1197,7 +1203,7 @@ test("Report center: a published sample, order and release travel together; open
   await custB.client.fetch(report(first.reportId),undefined,"GET",404);
   const body={
     subject:"Check sleeve measurement",message:"Review the sleeve evidence for this sample only.",
-    order_id:detail.order_id,report_id:detail.business_report_id,affected_release_id:detail.releases[0].release_id,
+    order_id:detail.order_id,report_id:detail.business_report_id,affected_release_id:detail.review_release.release_id,
     item_id:item.item_id,taxonomy_code:"report_revision",report_review_intent:"reinspection_request",
   };
   await custB.client.fetch(path,body,"POST",404);

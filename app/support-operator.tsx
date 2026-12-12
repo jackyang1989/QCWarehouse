@@ -208,6 +208,11 @@ function CustomerContext({data,l}:{data:Row;l:Language}) {
     {data.source?.item_code && <p>{l("关联实物","Linked item")} · {data.source.item_code}</p>}
     {data.source?.shipment && <p>{l("关联发运","Linked shipment")} · {data.source.shipment.tracking_norm??stamp(data.source.shipment.shipped_at)}</p>}
     {data.source?.report_code && <p>{l("关联报告","Linked report")} · {data.source.report_code}</p>}
+    {data.source?.report_release && <p>{l("原发布版","Original release")} · v{data.source.report_release.fact_version} · {data.source.report_release.release_code}</p>}
+    {data.source?.report_release?.intent==="evidence_only" && <p className="notice">
+      {l("仅复核已有证据。即使实物重新入库，也不得将本申请升级为实物复测。","Evidence only. Returning the item to stock does not authorize a physical retest on this case.")}
+    </p>}
+    {data.source?.report_release?.intent==="reinspection_request" && <p>{l("客户申请单件复检，须单独审核。","One-sample reinspection requested. Independent approval is required.")}</p>}
     {data.source?.statement_no && <p>{l("关联账单","Linked bill")} · {data.source.statement_no}</p>}
     {data.incident?.id && <p><Link href={"/admin/incidents/"+data.incident.id}>{l("库存事故","Incident")} · {data.incident.item_code}</Link> · {data.incident.status}</p>}
     {data.order_instruction && <p><Link href="/admin/instructions">{l("追加指令与授权","Additional instructions")} · {data.linked_instruction?.public_no}</Link> {data.linked_instruction?.status}</p>}

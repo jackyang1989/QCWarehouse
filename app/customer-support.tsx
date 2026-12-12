@@ -57,7 +57,7 @@ export function ReportSampleSupport({report,reload}:{report:Row;reload:()=>void}
   const [selected,choose]=useState<string>(items.length===1?items[0].item_id:"");
   const [created,markCreated]=useState<Row>();
   const sample=items.find(row=>row.item_id===selected);
-  const release=report.releases?.[0];
+  const release=report.review_release;
   if(created)return <p className="notice" role="status">{say("Case submitted","工单已提交")} · {created.public_no} · {created.item_code}{" "}
     <Link href="/support">{say("View my support cases","查看我的工单")}</Link></p>;
   if(!items.length||!release)return <div className="notice">

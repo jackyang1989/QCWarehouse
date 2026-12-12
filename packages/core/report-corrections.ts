@@ -711,7 +711,7 @@ export async function customerReportReviewScope(
       join orders o on o.id=br.order_id and o.org_id=br.org_id
       join report_publish_releases r on r.business_report_id=br.id and r.order_id=br.order_id and r.org_id=br.org_id
       where br.org_id=$1 and br.order_id=$2 and br.id=$3
-        and (case when $4::uuid is null then r.release_kind<>'supplemental_locale' else r.id=$4 end)
+        and r.release_kind in ('initial_delivery','amendment') and ($4::uuid is null or r.id=$4)
       limit 2 for share of br,o`,[orgId,orderId,reportId,releaseId??null],
   )).rows;
   if(source.length!==1)return null;
@@ -733,7 +733,14 @@ export async function customerReportReviewScope(
     try {
       await requireCurrentVisitSource(db,reportId,release.id);
       // A pending review is not approval to queue another re-test.
-      const holds=await db.query("select 1 from report_release_status_overrides where release_id=$1 limit 1",[release.id]);
+      const holds=await db.query(
+        `select 1 from report_publish_releases primary_release
+         join report_publish_releases related on related.business_report_id=primary_release.business_report_id
+           and related.org_id=primary_release.org_id and related.order_id=primary_release.order_id
+           and related.fact_version_id=primary_release.fact_version_id
+         join report_release_status_overrides ov on ov.release_id=related.id
+         where primary_release.id=$1 limit 1`,[release.id],
+      );
       reviewable=!holds.rowCount;
     } catch(error) {
       if(!(error instanceof Problem && error.code==="INVALID_CORRECTION_TARGET"))throw error;

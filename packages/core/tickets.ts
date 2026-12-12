@@ -144,13 +144,19 @@ export async function caseDetail(db:DB,actor:Actor,id:string,orderNumber:string|
   const source=k.org_id&&(k.details.business_report_id||k.details.statement_id||k.details.warehouse_item_id||k.details.shipment_id)?(await db.query(`select
     (select r.report_code from report_business_reports r where r.id::text=$2 and r.org_id=$1 and r.order_id=$4
       and exists(select 1 from report_publish_releases p where p.business_report_id=r.id and p.org_id=r.org_id and p.order_id=r.order_id)) report_code,
+    (select jsonb_build_object('release_code',p.release_code,'fact_version',f.fact_version,
+       'intent',case when $8::text in ('reinspection_request','evidence_only') then $8::text end)
+       from report_publish_releases p join report_fact_versions f on f.id=p.fact_version_id
+         and f.org_id=p.org_id and f.business_report_id=p.business_report_id and f.fact_hash=p.fact_hash
+       where p.id::text=$7 and p.org_id=$1 and p.order_id=$4 and p.business_report_id::text=$2) report_release,
     (select b.statement_no from billing_statements b where b.id::text=$3 and b.org_id=$1) statement_no,
     (select w.code from warehouse_items w where w.id::text=$5 and w.org_id=$1 and w.parent_item_id is null) item_code,
     (select jsonb_build_object('id',s.id,'tracking_norm',s.tracking_norm,'shipped_at',s.shipped_at)
        from shipments s join dispatch_batches b on b.id=s.batch_id
        where s.id::text=$6 and b.org_id=$1 and s.shipped_at is not null) shipment`,
     [k.org_id,k.details.business_report_id??null,k.details.statement_id??null,k.order_id,
-      k.details.warehouse_item_id??null,k.details.shipment_id??null])).rows[0]:undefined;
+      k.details.warehouse_item_id??null,k.details.shipment_id??null,
+      k.details.affected_release_id??null,k.details.report_review_intent??null])).rows[0]:undefined;
   const ownershipReview=k.category==="identity_unclear"&&k.details.proof_id?{
     tracking_no:k.details.tracking_no,
     decision:k.details.decision??null,

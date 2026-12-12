@@ -246,16 +246,17 @@ export function Collaboration({data,actor,l,refresh,canWork}:Context & {canWork:
     ["published","修订版已发布，待核实处理结果","Amendment published, awaiting closure"],
     ["superseded","已修订结案","Correction complete"],["revoked","已撤销","Revoked"],
   ];
+  const evidenceOnly=data.source?.report_release?.intent==="evidence_only";
   const published=(data.eligible_reports as Row[]).filter(r=>r.affected_release_id && r.release_status!=="revoked");
   const releaseStates:Pair[]=[["published","已发布","Published"],["under_revision","修订中","Under revision"],
     ["superseded_by_revision","已替代","Superseded"],["revoked","已撤销","Revoked"]];
-  const disabled=(report&&!published.length) || (refund&&!pi) || ((charge || refund || report)&&!data.org_id);
+  const disabled=(evidenceOnly&&kind==="reinspection_retest") || (report&&!published.length) || (refund&&!pi) || ((charge || refund || report)&&!data.org_id);
   const join=(op:string)=>staff+data.id+"/collaborations"+op;
   return <Panel title={l("跨部门协作","Cross-team work")} subtitle={l("协作进展与实际业务状态分别记录。备注不会执行退款或放行实物。","Coordination is distinct from actual business status. Notes cannot refund or release items.")}>
     {canWork && <details>
       <summary>{l("发起协作","Request action")}</summary>
       <label className="form">{l("业务操作","Business action")}<select value={kind} name="collab_type" onChange={e=>{setKind(e.target.value);select("");chooseRelease("");show("");}}>
-        {options(l,kinds.filter(([id])=>id!=="outbound_limitation_review")).map(o=><option key={o.id} value={o.id}>{o.label}</option>)}
+        {options(l,kinds.filter(([id])=>id!=="outbound_limitation_review"&&(!evidenceOnly||id!=="reinspection_retest"))).map(o=><option key={o.id} value={o.id}>{o.label}</option>)}
       </select></label>
       <Form key={kind+data.revision} label={charge?l("生成补款账单","Issue bill"):refund?l("提交退款申请","Request refund"):l("提交协作","Create request")}
         idempotent submitDisabled={disabled} run={async(f,key)=>{

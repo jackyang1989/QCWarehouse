@@ -141,6 +141,9 @@ export function CustomerCase({id,order}:{id:string;order?:string}) {
         {data.source?.shipment&&<Link className="code-btn" href={"/shipments/"+data.source.shipment.id}>
           {say("Shipment: ","发运：")}{data.source.shipment.tracking_norm??stamp(data.source.shipment.shipped_at)}</Link>}
         {data.source?.report_code&&<Tag>{say("Report: ","报告：")}{data.source.report_code}</Tag>}
+        {data.source?.report_release&&<Tag>{say("Original release: ","原发布版：")}v{data.source.report_release.fact_version} · {data.source.report_release.release_code}</Tag>}
+        {data.source?.report_release?.intent==="evidence_only"&&<Tag>{say("Existing evidence only","仅复核已有证据")}</Tag>}
+        {data.source?.report_release?.intent==="reinspection_request"&&<Tag>{say("Single-item reinspection request","单件复检申请")}</Tag>}
         {data.source?.statement_no&&<Link href="/account/billing" className="code-btn">{say("Bill: ","账单：")}{data.source.statement_no}</Link>}
       </div>}</div>
     {data&&data.related_cases?.length>0&&<nav className="actions" aria-label={say("Related cases","关联工单")}>
