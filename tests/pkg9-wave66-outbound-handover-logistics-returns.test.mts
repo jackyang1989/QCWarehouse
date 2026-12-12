@@ -1012,6 +1012,10 @@ test("T66-2 (SHP-03 / UX-W10): Per-carton scan handover, partial batch handover,
   const custJob = custView.body.items.find((x: { job: { id: string } }) => x.job.id === packed.jobId);
   assert(custJob);
   assert.equal(custJob.shipments.length, 2);
+  const sourceOrder=(await pool.query("select public_no from orders where id=$1",[o1.orderId])).rows[0].public_no;
+  assert.deepEqual(custJob.job.order_public_numbers,[sourceOrder],"The original order stays linked after both cartons leave the warehouse");
+  const otherCustomer=await custB.client.fetch("/me/outbound-shipments");
+  assert(!JSON.stringify(otherCustomer.body).includes(sourceOrder));
   for (const d of custJob.dispatches) {
     assert.equal("actual_shipping_cost_cny_cents" in d, false);
     assert.equal("cost_ledger_entry_id" in d, false);
