@@ -357,7 +357,8 @@ function SharedInspectionSummary({facts}:{facts:Row}) {
   ] as const;
   const validCount=(v:unknown):v is number=>typeof v==="number"&&Number.isSafeInteger(v)&&v>=0;
   const seeReport=say("See full report","详见完整报告");
-  return <Panel title={say("Inspection records and sampling","检测记录与抽样说明")}
+  // Reuse the customer report table's stacked cells on narrow public views.
+  return <div className="workspace-customer"><Panel title={say("Inspection records and sampling","检测记录与抽样说明")}
     subtitle={say("Results apply only to the inspected items. Open the published report for item-by-item details.",
       "检测记录仅适用于实际受检的物件。请打开已发布的在线报告查看逐件详情。")}>
     {counts.some(([,v])=>validCount(v)&&v>0)
@@ -371,7 +372,7 @@ function SharedInspectionSummary({facts}:{facts:Row}) {
         typeof m.typed_value==="boolean"?(m.typed_value?say("Yes","是"):say("No","否")):String(m.typed_value??"—"),
         String(m.unit??"—"),
       ])} empty={say("No measurement rows recorded.","没有已记录的测量项。")}/>
-  </Panel>;
+  </Panel></div>;
 }
 
 export function SharedBusinessReport({token}:{token:string}) {
