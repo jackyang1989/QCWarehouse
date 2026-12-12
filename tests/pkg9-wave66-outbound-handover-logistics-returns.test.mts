@@ -575,6 +575,11 @@ test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, b
     assert.equal(staffTabs("warehouse", [role]).some(([url]) => url === page), authorized);
   }
 
+  const auditRoute=`/staff/admin/dispositions/${packed.dispatchBatchId}`;
+  const pendingMoney=await supportStaff.client.fetch(auditRoute);
+  assert.equal(pendingMoney.body.batch.freight_status,"awaiting_payment");
+  assert.deepEqual(pendingMoney.body.batch.funding_lines,[]);
+  assert.equal(pendingMoney.body.batch.amount_cents,null);
   // 1. Payment and release block the carrier payload without hiding task progress.
   const locked = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/cainiao-sheet`);
   assert.equal(locked.body.release_eligibility.eligible, false);
@@ -629,6 +634,14 @@ test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, b
 
   // 3. Settle actual Stripe payment via webhook -> unlock job
   await payObligationsViaStripe(custA.client, packed.receivableIds);
+  const paidMoney=await superAdmin.client.fetch(auditRoute);
+  assert.equal(paidMoney.body.batch.freight_status,"settled");
+  assert.equal(paidMoney.body.batch.funding_lines.length,packed.receivableIds.length);
+  assert(paidMoney.body.batch.funding_lines.every((x:{state:string})=>x.state==="paid"));
+  const monitor=(await supportStaff.client.fetch("/staff/admin/dispositions-overview")).body.batches
+    .find((r:{id:string})=>r.id===packed.dispatchBatchId);
+  assert.equal(monitor.freight_status,"settled");
+
 
   const sheet = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/cainiao-sheet`);
   assert.match(sheet.headers.get("cache-control")!, /private, no-store/);

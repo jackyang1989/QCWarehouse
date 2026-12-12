@@ -724,7 +724,6 @@ export function AdminInspectionTaskDetail({ id, actor }: { id: string; actor: Ro
 }
 
 export function AdminDispositionsWorkbench({
-  deskData,
   reloadDesk,
   actor,
 }: {
@@ -742,7 +741,7 @@ export function AdminDispositionsWorkbench({
 
   const batches: Row[] = overview.data?.batches ?? [];
   const storageReqs: Row[] = overview.data?.storage_requests ?? [];
-  const manualQuotes: Row[] = overview.data?.manual_quotes ?? deskData?.manualQuotes ?? [];
+  const manualQuotes: Row[] = overview.data?.manual_quotes ?? [];
   const d = disposals.data;
   const prodEnabled = Boolean(d?.production_execution_switch?.enabled);
   const canOpenDispatch = Boolean(actor?.roles?.some((r: string) => ["warehouse_admin", "super_admin"].includes(r)));
@@ -798,7 +797,7 @@ export function AdminDispositionsWorkbench({
                     : (
                       <div key="f" className="cell-stack">
                         <span>{b.amount_cents != null ? <Money cents={b.amount_cents} align="left" /> : "待称重计价"}</span>
-                        <small>{b.paid ? "已付款" : b.quote_id ? `截止 ${stamp(b.expires_at, true)}` : "尚未报价"}</small>
+                        <small>{b.freight_status==="review_required"?"需财务核对":b.paid ? "运费已结清" : b.quote_id ? `截止 ${stamp(b.expires_at, true)}` : "尚未报价"}</small>
                       </div>
                     ),
                   <BizTag key="st" dict={BATCH_STATE_ZH} value={b.state} />,
@@ -824,7 +823,7 @@ export function AdminDispositionsWorkbench({
                 <span key="c" className="code">{sr.receiving_code ?? "—"}</span>,
                 <Tag key="st">{sr.state}</Tag>,
                 sr.return_info?.days ? `${sr.return_info.days} 天` : "—",
-                sr.amount_cents != null ? <Money key="a" cents={sr.amount_cents} /> : "待报价",
+                sr.financial_restricted ? "金额受限" : sr.amount_cents != null ? <Money key="a" cents={sr.amount_cents} /> : "待报价",
                 sr.paid ? <Tag key="p" tone="green">已付款延展</Tag> : <Tag key="p" tone="yellow">待确认/付款</Tag>,
                 stamp(sr.storage_until, true),
               ])}
@@ -1003,6 +1002,10 @@ export function AdminDispositionReview({id,actor}:{id:string;actor?:Row}) {
   if(data.kind==="special_case")return <AdminDisposalDetail id={data.id} actor={actor}/>;
   const b=data.batch;
   if(!b)return null;
+  const fundingLabel = b.freight_status==="settled"
+    ? l("运费已结清或获免单授权；交接以仓库状态为准","Freight settled or free authorization recorded; see warehouse status for handover")
+    : b.freight_status==="review_required" ? l("退款或争议，需财务核对","Refund or dispute; finance review required")
+      : b.freight_status==="unquoted" ? l("有效报价未签发","No active quote") : l("运费或打包应收尚未齐清","Freight or packing receivables are not fully settled");
   const canRelease=hasStaffAccess(actor?.roles??[],staffAccess.dispatch);
   return <>
     <div className="page-head row">
@@ -1016,7 +1019,10 @@ export function AdminDispositionReview({id,actor}:{id:string;actor?:Row}) {
     </div>
     <Panel title={l("报价与付款授权","Quote and payment authorization")}>
       <p>{b.quote_id?l(`报价版本 v${b.quote_revision}`,`Quote version v${b.quote_revision}`):l("尚未签发运费报价","No freight quote issued")}</p>
-      <p>{b.freight_payment_recorded?l("已结清或获免单授权；交接本身以仓库状态为准","Payment settled or free authorization recorded; see shipment status for handover"):l("未确认付款或免单授权","Payment or free authorization not confirmed")}</p>
+      <p>{fundingLabel}</p>
+      {!b.financial_restricted&&b.funding_lines?.length>0&&<Table
+        headers={[l("应收用途","Receivable"),l("状态","State"),l("金额","Amount")]}
+        rows={b.funding_lines.map((f:Row)=>[f.purpose,f.state,`${f.currency} ${(Number(f.amount_cents)/100).toFixed(2)}`])}/>}
       <p>{b.financial_restricted?l("金额仅财务与授权主管可见","Amounts are restricted to finance and the owner"):b.amount_cents==null?"—":<Money cents={b.amount_cents}/>}</p>
     </Panel>
     <Panel title={l("关联的实物和委托","Items and source orders")}>

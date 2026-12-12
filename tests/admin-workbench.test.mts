@@ -405,6 +405,13 @@ test("admin workbench: payment refund state sync (partially_refunded -> refunded
   assert(!JSON.stringify(batchRead).includes("PRIVATE-NEVER-RETURN"));
   assert(!JSON.stringify(await support.fetch("/staff/admin/dispositions-overview")).includes("PRIVATE-NEVER-RETURN"));
   await finance.fetch(`/staff/admin/dispositions/${batch.id}`,undefined,"GET",403);
+  const scopedSupport=await createStaffWithRoles(["support"]);
+  await pool.query(`insert into staff_profiles(user_id,employee_no,work_email,employment_status,account_security_status,allowed_warehouse_ids)
+    values($1,$2,$3,'active','active',$4::text[])`,[scopedSupport.userId,"M05-"+scopedSupport.userId,scopedSupport.email,[randomUUID()]]);
+  const scopedQueue=await scopedSupport.client.fetch("/staff/admin/dispositions-overview");
+  assert(!scopedQueue.batches.some((row:{id:string})=>row.id===batch.id));
+  await scopedSupport.client.fetch(`/staff/admin/dispositions/${batch.id}`,undefined,"GET",404);
+
 
 
   // 6. Verify Round 2 inspection task supervision endpoint across roles (super_admin, support, reviewer, inspector)

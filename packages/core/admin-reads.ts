@@ -1207,30 +1207,56 @@ export async function adminInspectionTaskDetail(db: DB, actor: Actor, id: string
 }
 
 // A scoped account must be able to establish all recorded item's warehouse, not just one matching item.
+const dispositionBatchScopeSql=(slot:"$1"|"$2")=>`(${slot}::uuid[] is null or (
+  exists(select 1 from dispatch_batch_items bi where bi.batch_id=b.id and bi.org_id=b.org_id)
+  and not exists(
+    select 1 from dispatch_batch_items bi join warehouse_items w on w.id=bi.item_id
+     join packages p on p.id=w.package_id left join storage_locations l on l.id=w.location_id
+    where bi.batch_id=b.id and bi.org_id=b.org_id and
+          (coalesce(l.warehouse_id,p.warehouse_id)=any(${slot})) is not true)))`;
 const disposalWarehouseScopeSql=`($2::uuid[] is null or (
   exists(select 1 from disposal_items di where di.case_id=dc.id)
   and not exists(
     select 1 from disposal_items di join warehouse_items w on w.id=di.item_id
      join packages p on p.id=w.package_id left join storage_locations l on l.id=w.location_id
     where di.case_id=dc.id and (coalesce(l.warehouse_id,p.warehouse_id)=any($2)) is not true)))`;
+// Modern pack quotes settle through active receivables, not the legacy charge_item.
+const dispositionFundingJoinSql=`
+  left join outbound_pick_pack_jobs job on job.dispatch_batch_id=b.id and job.org_id=b.org_id
+    and job.status not in ('cancelled','superseded')
+  left join lateral (
+     select count(*)::int n,
+       count(*) filter(where x.voided_at is null and x.state='paid'
+         and (x.applied_payment_intent_id is not null or x.free_authorization is not null))::int settled,
+       count(*) filter(where x.state in ('disputed','refunding','partially_refunded','refunded'))::int disputed,
+       jsonb_agg(jsonb_build_object('purpose',x.purpose,'state',x.state,'currency',x.currency,'amount_cents',x.amount_cents)
+         order by x.purpose,x.id) fees
+       from receivable_obligations x
+      where x.id=any(job.active_receivable_ids) and x.org_id=b.org_id and x.dispatch_batch_id=b.id
+        and x.quote_version_id=q.id
+  ) ro on job.id is not null`;
+const dispositionFreightStatusSql=`case
+  when job.id is null then case when c.applied_payment_id is not null or c.free_authorization is not null then 'settled'
+    when q.id is null then 'unquoted' else 'awaiting_payment' end
+  when job.active_quote_version_id is null or job.active_quote_version_id is distinct from q.id then 'unquoted'
+  when ro.disputed>0 then 'review_required'
+  when cardinality(job.active_receivable_ids)>0 and ro.n=cardinality(job.active_receivable_ids) and ro.settled=ro.n then 'settled'
+  when cardinality(job.active_receivable_ids)=0 and q.amount_cents=0 and job.prepaid_label_info->'verified'='true'::jsonb then 'settled'
+  else 'awaiting_payment'
+end`;
 export async function adminDispositionReview(db:DB,actor:Actor,id:string) {
   role(actor,...staffAccess.orders);
   const scope=await resolveScopedWarehouses(db,actor);
   const result=(await db.query(
     `select b.id,b.action,b.state,b.revision,crp.receiving_code,
        q.id quote_id,q.revision quote_revision,q.amount_cents,q.expires_at,q.accepted_at,
-       (c.applied_payment_id is not null or c.free_authorization is not null) freight_payment_recorded
+       ${dispositionFreightStatusSql} freight_status,coalesce(ro.fees,'[]'::jsonb) funding_lines
      from dispatch_batches b
      left join customer_receiving_profiles crp on crp.org_id=b.org_id
      left join lateral (select * from dispatch_quote_versions x where x.batch_id=b.id order by x.revision desc limit 1) q on true
      left join charge_items c on c.dispatch_quote_id=q.id
-     where b.id=$1 and ($2::uuid[] is null or (
-       exists(select 1 from dispatch_batch_items bi where bi.batch_id=b.id and bi.org_id=b.org_id)
-       and not exists(
-         select 1 from dispatch_batch_items bi join warehouse_items w on w.id=bi.item_id
-          join packages p on p.id=w.package_id left join storage_locations l on l.id=w.location_id
-         where bi.batch_id=b.id and bi.org_id=b.org_id and
-               (coalesce(l.warehouse_id,p.warehouse_id)=any($2)) is not true)))`,[id,scope]
+     ${dispositionFundingJoinSql}
+     where b.id=$1 and ${dispositionBatchScopeSql("$2")}`,[id,scope]
   )).rows[0];
   if (!result) {
     const disposal=(await db.query(
@@ -1252,18 +1278,21 @@ export async function adminDispositionReview(db:DB,actor:Actor,id:string) {
     `select id,tracking_norm,state,carrier_code,shipped_at from shipments where batch_id=$1 order by shipped_at nulls first,id`,[id]
   )).rows;
   const canSeeMoney=canSeeFinanceAmounts(actor);
-  return {kind:"shipment_batch",batch:{...result,amount_cents:canSeeMoney&&result.amount_cents!==null?Number(result.amount_cents):null,financial_restricted:!canSeeMoney},items,shipments};
+  return {kind:"shipment_batch",batch:{...result,freight_payment_recorded:result.freight_status==="settled",
+    funding_lines:canSeeMoney?result.funding_lines:[],amount_cents:canSeeMoney&&result.amount_cents!==null?Number(result.amount_cents):null,
+    financial_restricted:!canSeeMoney},items,shipments};
 }
 
 export async function adminDispositionsOverview(db: DB, actor: Actor) {
   role(actor, "support", "warehouse_admin", "finance", "super_admin");
   const canSeeMoney = canSeeFinanceAmounts(actor);
+  const scope=await resolveScopedWarehouses(db,actor);
 
   const batches = (await db.query(
     `select b.id, b.org_id, b.action, b.state, b.revision,
             crp.receiving_code, crp.user_id customer_user_id,
             q.id quote_id, q.revision quote_revision, q.amount_cents, q.expires_at, q.accepted_at,
-            c.id charge_id, c.applied_payment_id is not null or c.free_authorization is not null paid,
+            c.id charge_id, ${dispositionFreightStatusSql} freight_status,
             coalesce((select jsonb_agg(jsonb_build_object('id', w.id, 'code', w.code, 'order_no', o.public_no) order by w.code)
               from dispatch_batch_items bi
               join warehouse_items w on w.id = bi.item_id
@@ -1280,9 +1309,12 @@ export async function adminDispositionsOverview(db: DB, actor: Actor) {
        select * from dispatch_quote_versions dqv where dqv.batch_id = b.id order by dqv.revision desc limit 1
      ) q on true
      left join charge_items c on c.dispatch_quote_id = q.id
-     order by b.state in ('confirmed','quoted','paid') desc, b.id desc limit 100`
+     ${dispositionFundingJoinSql}
+     where ${dispositionBatchScopeSql("$1")}
+     order by b.state in ('confirmed','quoted','paid') desc, b.id desc limit 100`,[scope]
   )).rows.map(b => ({
     ...b,
+    paid:b.freight_status==="settled",
     amount_cents: canSeeMoney && b.amount_cents !== null ? Number(b.amount_cents) : null,
     financial_restricted: !canSeeMoney,
   }));
@@ -1294,12 +1326,14 @@ export async function adminDispositionsOverview(db: DB, actor: Actor) {
             (c.applied_payment_id is not null or c.free_authorization is not null) paid
      from disposition_requests d
      join warehouse_items w on w.id = d.item_id
+     join packages p on p.id=w.package_id
+     left join storage_locations sl on sl.id=w.location_id
      left join customer_receiving_profiles crp on crp.org_id = d.org_id
      left join lateral (select * from storage_quotes q where q.disposition_id = d.id order by q.revision desc limit 1) sq on true
      left join charge_items c on c.storage_quote_id = sq.id
-     where d.action = 'retain'
-     order by d.state = 'requested' desc, d.id desc limit 80`
-  )).rows.map(r=>({...r,amount_cents:canSeeMoney?r.amount_cents:null}));
+     where d.action = 'retain' and ($1::uuid[] is null or coalesce(sl.warehouse_id,p.warehouse_id)=any($1))
+     order by d.state = 'requested' desc, d.id desc limit 80`,[scope]
+  )).rows.map(r=>({...r,amount_cents:canSeeMoney?r.amount_cents:null,financial_restricted:!canSeeMoney}));
 
   const manualQuotes = (await db.query(
     `select r.id, r.order_id, r.revision, r.state, r.assignee_id, u.display_name assignee_name, r.due_at, r.reason,
@@ -1318,11 +1352,13 @@ export async function adminDispositionsOverview(db: DB, actor: Actor) {
      left join users cu on cu.id = crp.user_id
      left join user_emails ue on ue.user_id = cu.id and ue.is_primary
      left join inspection_quotes iq on iq.id = r.accepted_quote_id
-     where r.state in ('requested','offered')
-     order by r.state = 'requested' desc, r.due_at asc limit 100`
+     where r.state in ('requested','offered') AND ($1::uuid[] is null or r.assignee_id=$2)
+     order by r.state = 'requested' desc, r.due_at asc limit 100`,[scope,actor.id]
   )).rows.map(m => ({
     ...m,
     customer_email: maskEmailForStaff(actor, m.customer_email, m.customer_email),
+    offered_amount_cents:canSeeMoney?m.offered_amount_cents:null,
+    financial_restricted:!canSeeMoney,
   }));
 
   return {
