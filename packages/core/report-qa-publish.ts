@@ -841,11 +841,15 @@ export async function getBusinessReportQaWorkbench(
   const artifacts = liveVariants.length
     ? (
         await db.query<Record<string, unknown>>(
-          `SELECT DISTINCT ON (variant_id) *
-           FROM report_render_artifacts
-           WHERE variant_id = ANY($1::uuid[])
-           ORDER BY variant_id, created_at DESC`,
-          [liveVariants.map((v) => v.id)],
+          `SELECT DISTINCT ON (a.variant_id) a.*, EXISTS (
+             SELECT 1 FROM report_review_artifact_reads seen
+              WHERE seen.render_artifact_id = a.id AND seen.output_sha256 = a.output_sha256
+                AND seen.reviewer_id = $2
+           ) AS opened_by_me
+           FROM report_render_artifacts a
+           WHERE a.variant_id = ANY($1::uuid[])
+           ORDER BY a.variant_id, a.created_at DESC`,
+          [liveVariants.map((v) => v.id), actor.id],
         )
       ).rows
     : [];
@@ -1911,7 +1915,7 @@ export async function publishBusinessReportReleaseIsolated(
       const plans=await transaction(async db=>{
         const reference={evidence_id:ref.evidence_id,original_sha256:ref.original_sha256,
           media_kind:ref.media_kind,annotated_sha256:ref.latest_rendered_sha256,edit_version_id:ref.latest_edit_version_id};
-        const sources=await Promise.all((ref.latest_rendered_sha256?["display","download"] as const:["display"] as const)
+        const sources=await Promise.all((ref.latest_rendered_sha256?["display","verify_original"] as const:["display"] as const)
           .map(purpose=>reportMediaSource(db,prep.businessReport.org_id,prep.order.id,reference,purpose)));
         const checks:Array<{plan:Awaited<ReturnType<typeof prepareStorageObjectReadPlan>>;sha:string}>=[];
         for(const item of sources) {

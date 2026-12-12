@@ -1187,12 +1187,15 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       latest_rendered_sha256: string | null;
       checkpoint_code: string | null;
     }>(
-      `SELECT m.id AS evidence_id,
+      `SELECT DISTINCT ON (l.entity_id, m.id) m.id AS evidence_id,
               l.entity_id AS task_id,
               m.capture_key,
               m.media_kind,
               m.evidence_purpose,
               m.original_sha256, c.checkpoint_code,
+              to_char(m.actual_captured_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI "UTC"') AS captured_at,
+              (m.actual_captured_at IS NOT NULL AND NOT m.clock_skew_flagged AND
+                m.source_trust_level IN ('system_captured', 'offline_synced')) AS captured_time_trusted,
               (SELECT epv.id FROM evidence_photo_edit_versions epv
                WHERE epv.evidence_id = m.id AND epv.status IN ('ready', 'frozen')
                ORDER BY epv.edit_version DESC LIMIT 1) AS latest_edit_version_id,
@@ -1203,12 +1206,16 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
        JOIN media_evidence_records m ON m.id = l.evidence_id
        LEFT JOIN capture_commands c ON c.id=m.command_id
        WHERE l.entity_type = 'inspection_task'
-         AND l.entity_id = ANY($1::uuid[])
-         AND l.status = 'active'
-         AND m.is_business_evidence = true
+         AND l.entity_id = ANY($1::uuid[]) AND l.org_id = $2
+         AND l.status = 'active' AND l.link_role <> 'audit_reference'
+         AND m.is_business_evidence AND m.source_type <> 'customer_attachment'
+         AND m.evidence_purpose IN ('inspection_shot', 'inspection_measurement', 'inspection_defect', 'comparison_group')
+         AND m.retention_class NOT IN ('unselected_reshoot', 'quarantined_mistake', 'device_test', 'customer_attachment')
+         AND (m.media_kind = 'photo' OR (m.media_kind = 'video'
+              AND (m.id = ANY($3::uuid[]) OR l.link_role IN ('qa_selected', 'report_citation'))))
          AND m.processing_state NOT IN ('quarantined', 'cancelled')
        ORDER BY l.entity_id ASC, m.id ASC`,
-      [taskIds],
+      [taskIds, line.org_id, [...commercialVideoIds]],
     )
   ).rows.filter(row => !/^m10_[0-9]+$/i.test(row.checkpoint_code ?? "") || commercialVideoIds.has(row.evidence_id))
     .map(({checkpoint_code:_,...row}) => row);
@@ -1221,7 +1228,9 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   }>(`select m.id evidence_id,m.task_id,coalesce(m.shot_code,m.point_code,r.item_key) capture_key,
         'photo' media_kind,case when m.kind='commercial_photo' then 'commercial_photo'
           when m.point_code is not null then 'measurement_photo' else 'inspection_shot' end evidence_purpose,
-        m.sha256 original_sha256
+        m.sha256 original_sha256,
+        to_char(m.captured_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI "UTC"') AS captured_at,
+        false AS captured_time_trusted
       from media_assets m left join inspection_results r on r.id=m.result_id and r.task_id=m.task_id
       where m.task_id=any($1::uuid[]) and m.org_id=$2 and (m.order_id=$3 or m.order_id is null) and m.status='ready' and m.mime like 'image/%'
         and (m.id=any($4::uuid[]) or (m.kind='shot' and (

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Action, ErrorBlock, Panel, request, Table, Tag, useLoad, type Row } from "./ui";
 
 const kindLabels: Record<string, string> = {
@@ -68,7 +68,16 @@ function BusinessReportQaDetail({
       ? perms.some((p) => effectivePerms.includes(p))
       : Boolean(actor?.roles?.some((r: string) => fallbackRoles.includes(r)));
 
-  const canReview = hasPermOrRole(["qc.qa_approve", "qc.qa_reject", "qc.report_publish"], ["reviewer", "super_admin"]);
+  const canApprove = hasPermOrRole(["qc.qa_approve"], ["reviewer", "super_admin"]);
+  const canReturn = hasPermOrRole(["qc.qa_reject"], ["reviewer", "super_admin"]);
+  const canPublish = hasPermOrRole(["qc.report_publish"], ["reviewer", "super_admin"]);
+  const awaitingRead = canApprove && (data?.variants ?? []).some((v: Row) =>
+    v.render_status === "rendered" && v.qa_status === "pending_qa" && v.latest_artifact && !v.latest_artifact.opened_by_me);
+  useEffect(() => {
+    if (!awaitingRead) return;
+    window.addEventListener("focus", reload);
+    return () => window.removeEventListener("focus", reload);
+  }, [awaitingRead, reload]);
   const canResolve = hasPermOrRole(["qc.execute", "report.facts_freeze"], ["inspector", "reviewer", "warehouse_admin", "super_admin"]);
 
   const [selectedVariantId, setSelectedVariantId] = useState("");
@@ -156,6 +165,12 @@ function BusinessReportQaDetail({
         />
       )}
 
+      {awaitingRead && (
+        <div className="row between flexwrap" role="status">
+          <span>请逐项打开候选全文，核对实测、译文和证据。下载记录仅验证版本，不代表批准。</span>
+          <button type="button" className="button sm" onClick={reload}>刷新查阅状态</button>
+        </div>
+      )}
       <Table
         headers={["语种 / 产物", "修订版", "候选 SHA-256 / 漂移", "QA 状态", "独立复核操作"]}
         rows={variants.map((v: Row) => [
@@ -171,7 +186,8 @@ function BusinessReportQaDetail({
                 target="_blank"
                 rel="noreferrer"
               >
-                {String(v.candidate_sha256 ?? "").slice(0, 14)}…（下载候选）
+                {v.artifact_kind === "pdf" ? "查阅 PDF（" + v.latest_artifact.page_count + " 页）" : "查阅在线报告"}
+                <br />{String(v.candidate_sha256 ?? "").slice(0, 14)}…
               </a>
             ) : (
               <span className="muted small">尚无已渲染候选文件</span>
@@ -190,7 +206,8 @@ function BusinessReportQaDetail({
             {String(v.qa_status)}
           </Tag>,
           <div key="op" className="actions" style={{ gap: 6, flexWrap: "wrap" }}>
-            {canReview && v.render_status === "rendered" && v.latest_artifact && !v.drift_detected && !v.published_at && (
+            {canApprove && v.qa_status === "pending_qa" && v.render_status === "rendered" && v.latest_artifact && !v.drift_detected && !v.published_at && (
+              !v.latest_artifact.opened_by_me ? <Tag tone="yellow">请先查阅本版本</Tag> :
               <Action
                 sm
                 primary
@@ -215,7 +232,7 @@ function BusinessReportQaDetail({
         ])}
       />
 
-      {canReview && variants.length > 0 && (
+      {canReturn && variants.some(v => !v.published_at) && (
         <div className="card stack" style={{ gap: 8 }}>
           <strong>定向退回具体检查项 / 实测点 / 缺陷 / 照片 / 译文（不清空已验证项）</strong>
           <div className="row flexwrap" style={{ gap: 8 }}>
@@ -351,7 +368,7 @@ function BusinessReportQaDetail({
                   标记已补正
                 </Action>
               )}
-              {canReview && ri.status === "resolved" && (
+              {canApprove && ri.status === "resolved" && (
                 <Action
                   sm
                   primary
@@ -381,10 +398,11 @@ function BusinessReportQaDetail({
         />
       )}
 
-      {canReview && (
+      {canPublish && variants.some(v => !v.published_at) && (
         <div className="actions" style={{ gap: 10, alignItems: "center" }}>
           <Action
             primary
+            disabled={variants.some(v => !v.published_at && !localeReadiness[v.locale]?.ready_for_publish)}
             run={async () => {
               const res = await request(
                 `/staff/reports/business/${businessReportId}/publish-release`,
@@ -400,7 +418,7 @@ function BusinessReportQaDetail({
               onChanged();
             }}
           >
-            原子校验并正式发布（含全语种/存储/15天仓储锚点）
+            核验全部候选并发布（按订单锁定的保管条款执行）
           </Action>
         </div>
       )}
@@ -449,7 +467,7 @@ export function ReportFactsPanel({ orderId, actor }: { orderId?: string | null; 
   return (
     <Panel
       title="冻结报告事实、独立 QA 工作台与多语种原子发布（Wave 53–55）"
-      subtitle="同一冻结事实版本（fact_hash）由所有语言变体共享；先渲染真实候选再逐语种独立 QA，全语种就绪后原子发布并触发一次性 15 天免费仓储。"
+      subtitle="每个语种均须独立核对 PDF 与在线候选。全部通过后一次发布；保管期按原订单承诺执行，缺少有效依据的订单待核对。"
     >
       <div className="actions" style={{ marginBottom: 8 }}>
         <button type="button" className="button sm" onClick={reload}>

@@ -1,3 +1,4 @@
+import sharp from "sharp";
 import { inspectPdf } from "./_helpers/pdf-inspection";
 import { reportPhoto } from "./_helpers/report-photo";
 import { inspectCandidate } from "./_helpers/review-rendered-candidate";
@@ -122,13 +123,18 @@ const s3Server = createServer(async (req: IncomingMessage, res: ServerResponse) 
       res.end();
       return;
     }
-    res.writeHead(200, {
-      "content-length": String(obj.body.length),
+    const range = req.headers.range?.match(/^bytes=(\d+)-(\d+)$/);
+    const start = range ? Number(range[1]) : 0;
+    const end = range ? Math.min(Number(range[2]), obj.body.length-1) : obj.body.length-1;
+    const bytes = obj.body.subarray(start,end+1);
+    res.writeHead(range ? 206 : 200, {
+      ...(range ? {"content-range": `bytes ${start}-${end}/${obj.body.length}`} : {}),
+      "content-length": String(bytes.length),
       "content-type": obj.contentType,
       etag: obj.etag,
       "x-amz-version-id": obj.versionId,
     });
-    res.end(obj.body);
+    res.end(bytes);
     return;
   }
   if (req.method === "DELETE") {
@@ -153,12 +159,14 @@ class Client {
     method = body === undefined ? "GET" : "POST",
     expected = 200,
     key = randomUUID(),
+    range?:string,
   ) {
     const csrf = this.jar.get("qcw_csrf");
     const req = new Request(`${appOrigin}/api/v1${reqPath}`, {
       method,
       headers: {
         ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(range ? {range} : {}),
         ...(this.jar.size ? { cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ") } : {}),
         ...(method === "GET" || !csrf ? {} : { "x-csrf-token": csrf }),
         ...(method === "GET" ? {} : { "idempotency-key": key }),
@@ -271,7 +279,9 @@ async function createCustomer(prefix: string) {
   return { client, userId, orgId };
 }
 
-let reviewedPhotoId:string,reviewedOriginal:Buffer,reviewedPhotoKey:string;
+let reviewedPhotoId:string,reviewedOriginal:Buffer,reviewedPhotoKey:string,reviewedAnnotation:Buffer;
+const selectedVideos: Array<{id:string; bytes:Buffer; key:string}> = [];
+let excludedVideoId:string;
 let superAdmin: Awaited<ReturnType<typeof createStaff>>;
 let tplAdmin: Awaited<ReturnType<typeof createStaff>>;
 let reviewerA: Awaited<ReturnType<typeof createStaff>>;
@@ -488,6 +498,33 @@ before(async () => {
      VALUES ($1,$2,'inspection_task',$3,'primary_capture',$4,$5)`,
     [randomUUID(), evId, piTask1Id, custA.orgId, inspectorA.userId],
   );
+  // Two QA-selected inspection clips, plus an unselected capture that must
+  // stay internal. These local, silent clips are not M10 hardware evidence.
+  for (const [i,color] of ["blue","green","red"].entries()) {
+    const bytes = execFileSync("ffmpeg",["-v","error","-f","lavfi","-i",`color=c=${color}:s=320x240:r=8`,
+      "-t","1.5","-an","-map_metadata","-1","-c:v","libx264","-movflags","frag_keyframe+empty_moov","-f","mp4","pipe:1"]);
+    const id=randomUUID(), storageId=randomUUID(), key=`w55/${id}.mp4`, digest=sha256(bytes);
+    s3Store.set(`${BUCKET}/${key}`,{
+      body:bytes, contentType:"video/mp4", etag:'"'+createHash("md5").update(bytes).digest("hex")+'"',versionId:randomUUID(),
+    });
+    await pool.query(`insert into storage_objects
+      (id,storage_provider_key,bucket,object_key,org_id,owner_user_id,purpose,visibility,declared_mime,detected_mime,
+       size_bytes,expected_sha256,verified_sha256,status,is_immutable,created_by,verified_at)
+      values ($1,'w55-test-s3',$2,$3,$4,$5,'inspection_shot','private','video/mp4','video/mp4',$6,$7,$7,'ready',true,$5,now())`,
+      [storageId,BUCKET,key,custA.orgId,inspectorA.userId,bytes.length,digest]);
+    await pool.query(`insert into media_evidence_records
+      (id,capture_key,original_object_id,source_type,source_trust_level,evidence_purpose,media_kind,
+       warehouse_id,uploader_user_id,actual_captured_at,time_source,original_mime,original_size_bytes,
+       original_sha256,processing_state,original_ready,is_business_evidence)
+      values($1,$2,$3,'pc_remote_mobile','system_captured','inspection_shot','video',$4,$5,now(),
+        'device_monotonic_calibrated','video/mp4',$6,$7,'ready',true,true)`,
+      [id,`SEAM-DEMO-${i+1}`,storageId,whId,inspectorA.userId,bytes.length,digest]);
+    await pool.query(`insert into media_evidence_links(evidence_id,entity_type,entity_id,link_role,org_id,linked_by)
+      values ($1,'inspection_task',$2,$3,$4,$5)`,
+      [id,piTask1Id,["qa_selected","report_citation","primary_capture"][i],custA.orgId,reviewerA.userId]);
+    if(i<2) selectedVideos.push({id,bytes,key});
+    else excludedVideoId=id;
+  }
   const defectId = randomUUID();
   await pool.query(
     `INSERT INTO inspection_defect_findings (
@@ -501,7 +538,11 @@ before(async () => {
      VALUES ($1,$2,$3,'closeup_annotated',$4,$5)`,
     [randomUUID(), defectId, evId, custA.orgId, inspectorA.userId],
   );
-  const {bytes:marked,digest:markSha}=await reportPhoto("Seam measurement",{annotated:true});
+  const card=await reportPhoto("Seam measurement",{annotated:true});
+  const marked=await sharp(card.bytes).withExif({IFD0:{Artist:"PRIVATE-STAFF-FIXTURE"}}).jpeg().toBuffer();
+  assert((await sharp(marked).metadata()).exif);
+  reviewedAnnotation=marked;
+  const markSha=sha256(marked);
   const markKey=evKey+".marked.jpg",markStorage=randomUUID(),markVariant=randomUUID();
   await pool.query("INSERT INTO private_files(key,data,mime) VALUES($1,$2,'image/jpeg')",[markKey,marked]);
   await pool.query(`INSERT INTO storage_objects
@@ -619,6 +660,16 @@ test("T55-1 (E508 · One-Click Submit, Completeness Gate, Idempotency & Pre-QA R
   }
   const wbAfterRender = await reviewerA.client.fetch(`/staff/reports/business/${piBusinessReportId}/qa-workbench`, undefined, "GET", 200);
   assert.equal(wbAfterRender.body.stage, "pending_qa");
+  assert.equal(wbAfterRender.body.variants.every((v:any) => v.latest_artifact?.opened_by_me===false),true);
+  const ref = await inspectCandidate(reviewerA.client,piEnPdfVarId);
+  const workbenchPath = `/staff/reports/business/${piBusinessReportId}/qa-workbench`;
+  const withRead = await reviewerA.client.fetch(workbenchPath);
+  assert.deepEqual(withRead.body.variants.filter((v:any) => v.latest_artifact.opened_by_me).map((v:any)=>v.id), [piEnPdfVarId]);
+  const reviewerB = await createStaff(["reviewer"],"independent-w55",[whId]);
+  const other = await reviewerB.client.fetch(workbenchPath);
+  assert.equal(other.body.variants.some((v:any)=>v.latest_artifact.opened_by_me),false);
+  const noRead=await reviewerB.client.fetch(`/staff/reports/variants/${piEnPdfVarId}/qa-review`, {...ref,decision:"approve"},"POST",409);
+  assert.equal(noRead.body.error.code,"REPORT_LOCALE_QA_INCOMPLETE");
   assert.equal(wbAfterRender.body.variants.every((v: any) => v.render_status === "rendered" && Boolean(v.latest_artifact)), true);
 });
 
@@ -991,6 +1042,15 @@ test("T55-3 (E510 · Independent SoD, Per-Locale Independence & Post-Approval Dr
 test("T55-4 (E512 · Out-of-TX Storage Verify Failure Recovery, Atomic Same-Hash Release, 15d Storage & Idempotency · RP-01/RP-03)", async () => {
   const mediaPath=`/me/report-facts/${piFactVersion1Id}/evidence/${reviewedPhotoId}`;
   await custA.client.fetch(mediaPath,undefined,"GET",404);
+  const clipPath = (id:string) => `/me/report-facts/${piFactVersion1Id}/evidence/${id}`;
+  for(const clip of selectedVideos) await custA.client.fetch(clipPath(clip.id),undefined,"GET",404);
+  const firstKey=`${BUCKET}/${selectedVideos[0].key}`, clipOriginal=s3Store.get(firstKey)!;
+  s3Store.set(firstKey,{...clipOriginal,body:Buffer.from("corrupt fixture")});
+  try {
+    const err=await reviewerA.client.fetch(`/staff/reports/business/${piBusinessReportId}/publish-release`,{},"POST",502);
+    assert.equal(err.body.error.code,"REPORT_PUBLISH_STORAGE_VERIFY_FAILED");
+    assert.equal((await pool.query("select count(*)::int n from report_publish_releases")).rows[0].n,0);
+  } finally { s3Store.set(firstKey,clipOriginal); }
   await pool.query("update private_files set data=$2 where key=$1",[reviewedPhotoKey,Buffer.from("damaged fixture")]);
   try {
     const err=await reviewerA.client.fetch(`/staff/reports/business/${piBusinessReportId}/publish-release`,{},"POST",502);
@@ -1059,9 +1119,25 @@ test("T55-4 (E512 · Out-of-TX Storage Verify Failure Recovery, Atomic Same-Hash
   }
 
   const full=await custA.client.fetchRaw(mediaPath);
-  assert.deepEqual(full.buffer,reviewedOriginal);
+  assert.deepEqual((await pool.query("select data from private_files where key=$1",[reviewedPhotoKey])).rows[0].data,reviewedOriginal);
+  assert.notDeepEqual(full.buffer,reviewedOriginal);
+  assert.deepEqual(full.buffer,await sharp(reviewedAnnotation).rotate().flatten({background:"#fff"}).jpeg({quality:96,chromaSubsampling:"4:4:4"}).toBuffer());
+  assert.equal((await sharp(full.buffer).metadata()).exif,undefined);
+  assert.equal(full.buffer.includes("PRIVATE-STAFF-FIXTURE"),false);
   const other=await createCustomer("other-219");
   await other.client.fetch(mediaPath,undefined,"GET",404);
+  await custA.client.fetch(clipPath(excludedVideoId),undefined,"GET",404);
+  for(const clip of selectedVideos) {
+    const url=clipPath(clip.id);
+    await other.client.fetch(url,undefined,"GET",404);
+    const video=await custA.client.fetchRaw(url);
+    assert.deepEqual(video.buffer,clip.bytes);
+    assert.equal(video.headers.get("content-type"),"video/mp4");
+    assert.match(video.headers.get("cache-control")??"",/no-store/);
+    const part=await custA.client.fetchRaw(url,undefined,"GET",206,undefined,"bytes=16-115");
+    assert.equal(part.headers.get("content-range"),`bytes 16-115/${clip.bytes.length}`);
+    assert.deepEqual(part.buffer,clip.bytes.subarray(16,116));
+  }
   await custA.client.fetch(`/me/report-facts/${piFactVersion1Id}/evidence/${randomUUID()}`,undefined,"GET",404);
   for(const item of pubRes.body.release.published_variants_manifest) {
     const download=await reviewerA.client.fetchRaw(`/staff/reports/render-artifacts/${item.render_artifact_id}/download`);
@@ -1073,12 +1149,14 @@ import io,pypdf,sys
 doc=pypdf.PdfReader(io.BytesIO(sys.stdin.buffer.read()))
 assert any(im.image.size==(750,430) for p in doc.pages for im in p.images)
 links=[a.get_object()["/A"]["/URI"] for p in doc.pages for a in p.get("/Annots",[])]
-assert any(sys.argv[1] in url for url in links)
+assert all(any(path in url for url in links) for path in sys.argv[1:])
 assert any("/verify/report/" in url for url in links)
-`,mediaPath);
+`,mediaPath,...selectedVideos.map(v=>clipPath(v.id)));
     }else {
       assert(download.buffer.toString("utf8").includes("data:image/jpeg;base64,"));
       assert(download.buffer.toString("utf8").includes(mediaPath));
+      assert(selectedVideos.every(v=>download.buffer.includes(clipPath(v.id))));
+      assert(!download.buffer.includes(excludedVideoId));
     }
     if(process.env.QCW_CAPTURE_REPORT_FIXTURES==="1"){
       const {mkdirSync,writeFileSync}=await import("node:fs");

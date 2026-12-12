@@ -39,7 +39,7 @@ import {
 import { resolveConfiguredWriteProvider, type StorageInstanceRow } from "./storage-hub";
 import { getRuntimeObjectStorageProvider, resolveObjectStorageProviderForRead } from "./storage-service";
 
-export const REPORT_RENDERER_VERSION = "qcw-a4-same-source/1.2.0";
+export const REPORT_RENDERER_VERSION = "qcw-a4-same-source/1.2.1";
 
 const nodeRequire = createRequire(import.meta.url);
 let cachedCjkFontBytes: { regular: Buffer; bold: Buffer } | null = null;
@@ -105,6 +105,8 @@ export interface CanonicalDefectRow {
   quantity: number;
   description: string;
   note: string | null;
+  sample_code?: string;
+  part?: string;
   evidence_count: number;
   original_hashes: string[];
 }
@@ -119,6 +121,8 @@ export interface CanonicalEvidenceRow {
   edit_version_id?: string | null;
   sample_code?: string;
   defect_nos?:string[];
+  capture_time?:string;
+  point_label?:string;
   clip?: { item_code:string; demonstration:string; duration_ms:number; max_duration_sec:number };
 
 }
@@ -204,6 +208,7 @@ export interface CanonicalRenderDocument {
     variant_assignments?: Array<{ item_code: string; variant: string; addons: string[] }>;
   };
   measurements: CanonicalMeasurementRow[];
+  visual_checks?: CanonicalMeasurementRow[];
   visual_observations?: CanonicalVisualObservation[];
   commercial_photos?: Array<{ item_code:string; title:string; detail?:string; evidence_id:string; original_sha256:string }>;
 
@@ -732,6 +737,14 @@ export function buildCanonicalRenderDocument(params: {
   }));
 
   const measurements: CanonicalMeasurementRow[] = [];
+  const visualChecks: CanonicalMeasurementRow[] = [];
+  const pointNames = new Map<string,string>();
+  const labels:Record<string,[string,string]> = {
+    appearance:["外观","Appearance"], label:["标签","Label"], body_length:["衣长","Body length"],
+    chest_width:["胸宽","Chest width"], shoulder_width:["肩宽","Shoulder width"],
+    outer_diameter:["外径","Outer diameter"], barcode_scannable:["条码识读","Barcode scan"],
+  };
+  const canShowVisual = template.sections_config.some(sec=>sec.key==="visual_workmanship" && sec.enabled && sec.display_condition==="always");
   const packagingItems: CanonicalMeasurementRow[] = [];
   let tolEvaluated = 0;
   let tolWithin = 0;
@@ -750,7 +763,8 @@ export function buildCanonicalRenderDocument(params: {
     const actualDisplay =
       status !== "RECORDED"
         ? status
-        : translatedVal ?? (typeof rawVal === "object" && rawVal !== null ? JSON.stringify(rawVal) : formatMissing(rawVal));
+        : translatedVal ?? (typeof rawVal === "boolean" ? (locale==="zh-CN" ? rawVal ? "是":"否" : rawVal ? "Yes":"No")
+          : typeof rawVal === "object" && rawVal !== null ? JSON.stringify(rawVal) : formatMissing(rawVal));
 
     const tol = r.tolerance && typeof r.tolerance === "object" ? (r.tolerance as Record<string, unknown>) : null;
     let specDisplay = "—";
@@ -761,8 +775,9 @@ export function buildCanonicalRenderDocument(params: {
       const target = tol.target ?? "—";
       const plus = tol.plus ?? 0;
       const minus = tol.minus ?? 0;
-      specDisplay = `${target} (+${plus}/-${minus})`;
-      deviationDisplay = tol.deviation !== undefined && tol.deviation !== null ? `${Number(tol.deviation) >= 0 ? "+" : ""}${tol.deviation}` : "—";
+      const specUnit=typeof tol.unit==="string" && tol.unit!==unit ? " "+tol.unit : "";
+      specDisplay = `${target} (+${plus}/-${minus})${specUnit}`;
+      deviationDisplay = tol.deviation !== undefined && tol.deviation !== null ? `${Number(tol.deviation) >= 0 ? "+" : ""}${tol.deviation}${specUnit}` : "—";
       withinTolerance = tol.within_customer_tolerance === true;
       if (withinTolerance) tolWithin++;
       else tolOut++;
@@ -774,7 +789,7 @@ export function buildCanonicalRenderDocument(params: {
 
     const row: CanonicalMeasurementRow = {
       sample_code: taskCodeById.get(taskId) ?? (taskId.slice(0, 8) || "—"),
-      point_key: typeof pointLabel === "string" && pointLabel ? pointLabel : itemKey,
+      point_key: typeof pointLabel === "string" && pointLabel ? pointLabel : labels[itemKey]?.[locale==="zh-CN"?0:1] ?? itemKey,
       component,
       status,
       actual_display: actualDisplay,
@@ -785,7 +800,10 @@ export function buildCanonicalRenderDocument(params: {
       reason,
     };
 
-    if (component.toLowerCase().includes("packag") || itemKey.toLowerCase().includes("packag")) {
+    pointNames.set(taskId+":"+itemKey,row.point_key);
+    if (canShowVisual && (component==="visual" || ["appearance","label"].includes(itemKey))) {
+      visualChecks.push(row);
+    } else if (component.toLowerCase().includes("packag") || itemKey.toLowerCase().includes("packag")) {
       packagingItems.push(row);
     } else {
       measurements.push(row);
@@ -803,8 +821,10 @@ export function buildCanonicalRenderDocument(params: {
         : (typeof d.note_en === "string" ? d.note_en : typeof d.note_zh === "string" ? d.note_zh : null));
     return {
       defect_no: defectNo,
+      sample_code:taskCodeById.get(String(d.inspection_task_id ?? "")),
+      part:typeof d.part_code==="string" ? d.part_code : undefined,
       title: locale === "zh-CN" ? formatMissing(d.title_zh ?? d.title_en) : formatMissing(d.title_en ?? d.title_zh),
-      severity: formatMissing(d.severity),
+      severity: locale==="zh-CN" ? ({minor:"轻微",major:"主要",critical:"严重"} as Record<string,string>)[String(d.severity)] ?? formatMissing(d.severity) : formatMissing(d.severity),
       quantity: Number(d.quantity ?? 1),
       description:
         locale === "zh-CN"
@@ -834,7 +854,12 @@ export function buildCanonicalRenderDocument(params: {
       purpose: formatMissing(e.evidence_purpose),
       original_sha256: formatMissing(e.original_sha256),
       sample_code: taskCodeById.get(String(e.task_id ?? "")),
-      defect_nos: defects.filter(d=>d.original_hashes.includes(String(e.original_sha256))).map(d=>d.defect_no),
+      point_label:pointNames.get(String(e.task_id)+":"+String(e.capture_key)),
+      capture_time: typeof e.captured_at==="string" ? e.captured_at +
+        (e.captured_time_trusted ? "" : (locale==="zh-CN" ? "（时间未核实）":" (unverified)"))
+        : factVersionId ? (locale==="zh-CN" ? "拍摄时间未知":"Capture time unknown") : undefined,
+      defect_nos: rawDefects.flatMap((d,i) => Array.isArray(d.evidence_links) &&
+        d.evidence_links.some(link=>link.evidence_id===e.evidence_id) ? [defects[i].defect_no] : []),
       edit_version_id: typeof e.latest_edit_version_id === "string" ? e.latest_edit_version_id : null,
       annotated_sha256: typeof e.latest_rendered_sha256 === "string" ? e.latest_rendered_sha256 : null,
     };
@@ -845,6 +870,9 @@ export function buildCanonicalRenderDocument(params: {
     else photos.push(row);
   }
 
+  const clipOrder = Array.from(purchasedClips.keys());
+  videos.sort((a,b) => (a.clip?clipOrder.indexOf(a.evidence_id):clipOrder.length) -
+    (b.clip?clipOrder.indexOf(b.evidence_id):clipOrder.length));
   const compRaw = facts.comparison && typeof facts.comparison === "object"
     ? (facts.comparison as Record<string, unknown>)
     : null;
@@ -930,13 +958,23 @@ export function buildCanonicalRenderDocument(params: {
   const rawBenchmarkDeltas = goldenRaw && Array.isArray(goldenRaw.benchmark_deltas)
     ? (goldenRaw.benchmark_deltas as Array<Record<string, unknown>>)
     : [];
+  const reviewReasons:Record<string,string[]> = {
+    measurement_missing: ["测量值缺失","Missing measurement"],
+    method_unverified: ["方法未证实一致","Methods not verified"],
+    unit_unverified: ["单位不可比","Incompatible units"],
+    tolerance_unverified: ["公差未核实","Tolerance unverified"],
+  };
+  const quantityText = (value:unknown,unit:unknown) =>
+    value == null ? "—" : [value,unit].filter(v=>v!==""&&v!=null).join(" ");
   const benchmarkDeltas = rawBenchmarkDeltas.map((d) => ({
     benchmark_code: formatMissing(d.benchmark_code),
     item_code: formatMissing(d.item_code),
     metric_key: formatMissing(d.metric_key),
-    baseline_display: d.baseline_value === null || d.baseline_value === undefined ? "—" : String(d.baseline_value),
-    actual_display: d.actual_value === null || d.actual_value === undefined ? "—" : String(d.actual_value),
-    delta_display: d.comparison_status==="review_required" ? (locale==="zh-CN"?"需复核":"Review required") :
+    baseline_display: d.baseline_value == null ? quantityText(d.original_baseline_value,d.baseline_unit) : quantityText(d.baseline_value,d.unit),
+    actual_display: quantityText(d.actual_value,d.unit),
+    delta_display: d.comparison_status==="review_required"
+      ? [locale==="zh-CN"?"需复核":"Review required",reviewReasons[String(d.review_reason)]?.[locale==="zh-CN"?0:1]].filter(Boolean).join(" · ")
+      :
       [formatMissing(d.display_delta ?? d.delta),
         d.comparison_status==="within_tolerance"?(locale==="zh-CN"?"在公差内":"Within tolerance"):
         d.comparison_status==="outside_tolerance"?(locale==="zh-CN"?"超出公差":"Outside tolerance"):null,
@@ -1007,6 +1045,13 @@ export function buildCanonicalRenderDocument(params: {
       title:locale === "zh-CN" ? "加购专项照片" : "Purchased Photography" });
   }
 
+  // Keep the signed limitations last and group purchased checks with the
+  // observations they explain. Preserve configured order within each group.
+  const trailing = new Set(["photo_evidence","video_links","exclusions_and_signoff"]);
+  const order = (key:string) => key==="exclusions_and_signoff" ? 2 : trailing.has(key) ? 1 : 0;
+  includedSections.sort((a,b)=>order(a.key)-order(b.key));
+  includedKeys.splice(0, includedKeys.length, ...includedSections.map(s=>s.key));
+
   const inspectedCodes = Array.isArray(samplingRaw.inspected_item_codes)
     ? samplingRaw.inspected_item_codes.map((x) => String(x))
     : [];
@@ -1072,6 +1117,7 @@ export function buildCanonicalRenderDocument(params: {
       ...(variantAssignments.length ? { variant_assignments: variantAssignments } : {}),
     },
     measurements,
+    ...(visualChecks.length ? { visual_checks:visualChecks } : {}),
     ...(visualObservations.length ? { visual_observations: visualObservations } : {}),
     ...(commercialPhotos.length ? { commercial_photos: commercialPhotos } : {}),
     tolerance_stats: {
@@ -1116,13 +1162,28 @@ function evidenceCaption(doc:CanonicalRenderDocument,photo:CanonicalEvidenceRow)
   const detail=doc.commercial_photos?.find(p=>p.evidence_id===photo.evidence_id);
   const obs=doc.visual_observations?.find(r=>r.photos.some(p=>p.evidence_id===photo.evidence_id));
   const labels:Record<string,string[]> = {
-    comparison:["同框对比","Side by side"], measurement_photo:["测量留证","Measurement"],
+    comparison:["同框对比","Side by side"], comparison_group:["同框对比","Side by side"],
+    inspection_measurement:["测量留证","Measurement"], measurement_photo:["测量留证","Measurement"],
     inspection_defect:["缺陷","Defect"],inspection_shot:["实拍","Inspection"],
     unboxing_video:["开箱录像","Unboxing"], commercial_photo:["专项照片","Purchased photo"],
   };
+  const capture = photo.point_label ?? (!z.string().uuid().safeParse(photo.capture_key).success ? photo.capture_key : null);
   return [detail?.item_code??obs?.sample_code??photo.sample_code,...(photo.defect_nos??[]),
-    detail?.title??obs?.title??labels[photo.purpose]?.[zh?0:1]??photo.purpose,photo.capture_key,
-    photo.annotated_sha256 ? (zh?"已标注":"Annotated"):null].filter(Boolean).join(" · ");
+    detail?.title??obs?.title??labels[photo.purpose]?.[zh?0:1]??photo.purpose,
+    detail||obs ? null:capture,photo.annotated_sha256 ? (zh?"已标注":"Annotated"):null,photo.capture_time].filter(Boolean).join(" · ");
+}
+function defectSummary(doc:CanonicalRenderDocument) {
+  const identified=doc.defects.every(d=>d.sample_code);
+  const items=new Set(doc.defects.map(d=>d.sample_code)).size;
+  return doc.locale==="zh-CN"
+    ? "缺陷记录："+doc.defects.length+(identified?" · 涉及实物："+items:"")
+    : "Recorded defects: "+doc.defects.length+(identified?" · Affected samples: "+items:"");
+}
+function defectDescription(row:CanonicalDefectRow) {
+  return [row.sample_code,row.part,row.description,row.note].filter(Boolean).join(" · ");
+}
+function visualText(row:CanonicalMeasurementRow) {
+  return row.sample_code+" · "+row.point_key+": "+[row.actual_display,row.reason].filter(Boolean).join(" · ");
 }
 export async function prepareReportIllustrations(doc: CanonicalRenderDocument,facts:Record<string,unknown>) {
   const images:ReportIllustrations = new Map();
@@ -1237,7 +1298,7 @@ export function renderReportHtml(
         <th>${isZh ? "客户标准" : "Spec"}</th><th>${isZh ? "偏差" : "Dev"}</th>
       </tr></thead><tbody>` +
         doc.measurements.map((r) =>
-          `<tr><td>${escapeHtml(r.sample_code)}</td><td>${escapeHtml(r.point_key)}</td><td>${escapeHtml(r.actual_display)}</td><td>${escapeHtml(r.unit)}</td><td>${escapeHtml(r.spec_display)}</td><td>${escapeHtml(r.deviation_display)}</td></tr>`
+          `<tr><td>${escapeHtml(r.sample_code)}</td><td>${escapeHtml(r.point_key)}</td><td>${escapeHtml([r.actual_display,r.reason].filter(Boolean).join(" · "))}</td><td>${escapeHtml(r.unit)}</td><td>${escapeHtml(r.spec_display)}</td><td>${escapeHtml(r.deviation_display)}</td></tr>`
         ).join("") +
         `</tbody></table>`;
     } else if (sec.key === "comparison_matrix") {
@@ -1299,11 +1360,12 @@ export function renderReportHtml(
         (${isZh ? "符合" : "Within"}: ${doc.tolerance_stats.within_count}, ${isZh ? "超差" : "Outside"}: ${doc.tolerance_stats.out_of_tolerance_count})</p>`;
     } else if (sec.key === "visual_workmanship") {
       body = `<p>${isZh ? "已检样品编号" : "Inspected Samples"}: ${escapeHtml(doc.sampling.inspected_item_codes.join(", ") || "—")}</p>
-        <p>${isZh ? "已登记缺陷条目数" : "Recorded Defects"}: <strong>${doc.defects.length}</strong></p>`;
+        ${(doc.visual_checks??[]).map(row=>`<p>${escapeHtml(visualText(row))}</p>`).join("")}
+        <p><strong>${escapeHtml(defectSummary(doc))}</strong></p>`;
     } else if (sec.key === "defects_d01") {
       body = `<table><thead><tr><th>${isZh ? "编号" : "No."}</th><th>${isZh ? "缺陷名称" : "Defect"}</th><th>${isZh ? "等级" : "Severity"}</th><th>${isZh ? "数量" : "Qty"}</th><th>${isZh ? "客观描述" : "Observation"}</th></tr></thead><tbody>` +
         doc.defects.map((d) =>
-          `<tr><td>${escapeHtml(d.defect_no)}</td><td>${escapeHtml(d.title)}</td><td>${escapeHtml(d.severity)}</td><td>${d.quantity}</td><td>${escapeHtml(d.description)}</td></tr>`
+          `<tr><td>${escapeHtml(d.defect_no)}</td><td>${escapeHtml(d.title)}</td><td>${escapeHtml(d.severity)}</td><td>${d.quantity}</td><td>${escapeHtml(defectDescription(d))}</td></tr>`
         ).join("") +
         `</tbody></table>`;
     } else if (sec.key === "packaging_check") {
@@ -1319,11 +1381,11 @@ export function renderReportHtml(
         <h3>${escapeHtml(`${row.sample_code} · ${row.title}`)}</h3>
         <p>${escapeHtml(row.observation)}</p><p>${escapeHtml(row.method)}</p><p>${escapeHtml(row.limit)}</p>
         ${row.context.map(value => `<p>${escapeHtml(value)}</p>`).join("")}
-        <ul>${row.photos.map(photo => `<li>${evidenceAnchor(photo.evidence_id,isZh?"原件照片":"Original photo")} · SHA-256 <code>${escapeHtml(photo.original_sha256)}</code></li>`).join("")}</ul>
+        <ul>${row.photos.map(photo => `<li>${evidenceAnchor(photo.evidence_id,isZh?"高清证据":"Full-resolution evidence")} · SHA-256 <code>${escapeHtml(photo.original_sha256)}</code></li>`).join("")}</ul>
       </article>`).join("");
     } else if (sec.key === "commercial_photos") {
       body = `<ul>${(doc.commercial_photos ?? []).map(photo => `<li><strong>${escapeHtml(photo.item_code + " · " + photo.title)}</strong>
-        ${photo.detail ? `<p>${escapeHtml(photo.detail)}</p>` : ""}<p>${evidenceAnchor(photo.evidence_id,isZh ? "打开原件照片" : "Open original photo")}
+        ${photo.detail ? `<p>${escapeHtml(photo.detail)}</p>` : ""}<p>${evidenceAnchor(photo.evidence_id,isZh ? "打开高清证据" : "Open full-resolution evidence")}
         · SHA-256 <code>${escapeHtml(photo.original_sha256)}</code></p></li>`).join("")}</ul>`;
     } else if (sec.key === "photo_evidence") {
       body = `<div class="photo-grid cols-${doc.page_config.photo_columns}">` +
@@ -1338,7 +1400,7 @@ export function renderReportHtml(
     } else if (sec.key === "video_links") {
       body = `<ul>` +
         doc.videos.map((v) =>
-          `<li>${evidenceAnchor(v.evidence_id,isZh?"查看视频":"View video")} <strong>${escapeHtml(v.capture_key)}</strong> (${escapeHtml(v.purpose)})${v.clip ?
+          `<li>${evidenceAnchor(v.evidence_id,isZh?"查看视频":"View video")} <strong>${escapeHtml(evidenceCaption(doc,v))}</strong>${v.clip ?
             ` · ${escapeHtml(v.clip.item_code)} · ${escapeHtml(v.clip.demonstration)} · ${v.clip.duration_ms / 1000}s / ${v.clip.max_duration_sec}s` : ""} · SHA-256: <code>${escapeHtml(v.original_sha256.slice(0, 16))}</code></li>`
         ).join("") +
         `</ul>`;
@@ -1378,18 +1440,29 @@ export function renderReportHtml(
       }<div><strong>${isZh ? "官方验真链接" : "Official Verification"}</strong><br><a href="${escapeHtml(verifyUrl)}">${escapeHtml(verifyUrl)}</a></div></div>`
     : "";
 
+  const brand = doc.page_config.show_wordmark
+    ? `<img style="max-width:148px;display:block;margin-bottom:6px" alt="QC Warehouse" src="data:image/png;base64,${readFileSync(path.join(process.cwd(),"public",BRAND_ASSETS.wordmark)).toString("base64")}">`
+    : "";
   const html = [
     `<!DOCTYPE html>`,
     `<html lang="${escapeHtml(doc.locale)}">`,
-    `<head><meta charset="utf-8"><title>${escapeHtml(doc.copy.report_title)} - ${escapeHtml(doc.report_code)}</title>`,
+    `<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(doc.copy.report_title)} - ${escapeHtml(doc.report_code)}</title>`,
     `<style>`,
     `@page { size: A4 ${doc.page_config.orientation}; margin: ${m.top}pt ${m.right}pt ${m.bottom}pt ${m.left}pt; }`,
     `body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; color: #1e293b; font-size: 11px; line-height: 1.45; margin: 0; padding: 24px; }`,
+    `body {overflow-wrap:anywhere;} .verify-box>div {min-width:0;} .verify-box svg {flex:none;}
+    @media screen { body {max-width:1050px;margin:auto;font-size:14px;} table {font-size:13px;} section h2 {font-size:17px;} }
+    @media screen and (max-width:640px) {
+      body {padding:14px;} section {overflow-x:auto;} table {min-width:480px;}
+      .meta-table {min-width:0;} .meta-table tr {display:grid;grid-template-columns:7em minmax(0,1fr);}
+      .meta-table th,.meta-table td {white-space:normal;overflow-wrap:anywhere;}
+      .photo-grid[class] {grid-template-columns:1fr;} .photo-card img {width:auto;max-width:100%;}
+    }`,
     `header.doc-header { border-bottom: 2px solid ${doc.page_config.brand_primary_hex}; padding-bottom: 8px; margin-bottom: 14px; }`,
     `header.doc-header h1 { color: ${doc.page_config.brand_primary_hex}; margin: 4px 0; font-size: 18px; }`,
     `section { margin-bottom: 14px; page-break-inside: avoid; }`,
-    `section h2 { color: ${doc.page_config.brand_accent_hex}; font-size: 13px; border-bottom: 1px solid #cbd5e1; padding-bottom: 3px; }`,
-    `table { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 10px; }`,
+    `section h2 { color: ${doc.page_config.brand_accent_hex}; font-size: 1.2em; border-bottom: 1px solid #cbd5e1; padding-bottom: 3px; }`,
+    `table { width: 100%; border-collapse: collapse; margin-top: 6px; } @media print { table {font-size:10px;} }`,
     `thead { display: table-header-group; }`,
     `th, td { border: 1px solid #cbd5e1; padding: 4px 6px; text-align: left; }`,
     `th { background: #f1f5f9; }`,
@@ -1402,7 +1475,7 @@ export function renderReportHtml(
     `</style></head>`,
     `<body data-source-document-hash="${escapeHtml(sourceDocumentHash)}" data-template-version="${escapeHtml(doc.template_semantic_version)}" data-locale="${escapeHtml(doc.locale)}">`,
     watermarkHtml,
-    `<header class="doc-header"><div>${escapeHtml(headerText)}</div><h1>${escapeHtml(doc.copy.report_title)}</h1><div>${escapeHtml(doc.copy.subtitle)}</div>${sampleBannerHtml}</header>`,
+    `<header class="doc-header">${brand}<div>${escapeHtml(brand ? headerText.replace(/^QC Warehouse[ ·|]*/i,"") : headerText)}</div><h1>${escapeHtml(doc.copy.report_title)}</h1><div>${escapeHtml(doc.copy.subtitle)}</div>${sampleBannerHtml}</header>`,
     `<main>${sectionHtmlParts.join("")}</main>`,
     `<footer class="doc-footer"><div>${escapeHtml(footerText)} · Source Hash: ${escapeHtml(sourceDocumentHash)}</div>${verifyFooterHtml}</footer>`,
     `</body></html>`,
@@ -1416,7 +1489,7 @@ export function renderReportHtml(
 }
 
 function normalizeGlyphChar(rawChar: string): string {
-  if (rawChar === "\n" || rawChar === "\r" || rawChar === "\t") return " ";
+  if (/^\s$/u.test(rawChar)) return " ";
   if (rawChar === "✓" || rawChar === "✔") return "√";
   if (rawChar === "✗" || rawChar === "✘") return "×";
   if (rawChar === "\u200b" || rawChar === "\ufeff") return "";
@@ -1655,7 +1728,9 @@ export async function renderReportPdf(
     for (const [i,row] of body.entries()) {
       let cursor=0;
       const length=Math.max(...row.map(c=>c.length));
-      if(y-heightOf(row)<m.bottom+20 && heightOf(row)<pageHeight-m.top-m.bottom-headerHeight-40) {
+      const keepLastPair = i>0 && i===body.length-2 && heightOf(row)+heightOf(body[i+1])<180;
+      const required = heightOf(row)+(keepLastPair?heightOf(body[i+1]):0);
+      if(y-required<m.bottom+20 && heightOf(row)<pageHeight-m.top-m.bottom-headerHeight-40) {
         openPage();paint(header,-1);
       }
       while(cursor<length) {
@@ -1679,11 +1754,25 @@ export async function renderReportPdf(
   const drawPhotoGrid=async()=>{
     const cols=doc.page_config.photo_columns;
     const gap=10, width=(contentWidth-gap*(cols-1))/cols;
-    const height=Math.min(doc.page_config.evidence_density==="detailed"?215:155,width*.7);
+    const ideal = doc.page_config.evidence_density==="detailed" ? 215 : doc.page_config.evidence_density==="compact" ? 106 : 155;
+    const maxHeight = Math.min(ideal,width*.7);
     for(let i=0;i<doc.photos.length;i+=cols) {
       const row=doc.photos.slice(i,i+cols);
       const captions=row.map(photo=>wrapLineToWidth(evidenceCaption(doc,photo),8,width-10,true));
       const maxLines=Math.max(...captions.map(c=>c.length));
+      if(!row.some(photo=>images.has(photo.evidence_id)) && (!doc.fact_version_id || doc.is_test_sample)) {
+        for(const photo of row) {
+          drawTextLines((isZh?"示例，未附客户照片":"Preview · no customer image")+" | "+
+            evidenceCaption(doc,photo)+" | SHA-256 "+photo.original_sha256.slice(0,16),{size:8});
+        }
+        continue;
+      }
+      const lastRow=i+cols>=doc.photos.length;
+      const reserve = lastRow && doc.sections.at(-1)?.key==="exclusions_and_signoff" ? 114 : 0;
+      const available = y-m.bottom-20-maxLines*10-31-gap-reserve;
+      const height = row.some(photo=>images.has(photo.evidence_id))
+        ? available>=94 ? Math.min(maxHeight,available) : maxHeight
+        : 48;
       const h=height+maxLines*10+31;
       if(y-h<m.bottom+20){
         openPage();
@@ -1792,16 +1881,26 @@ export async function renderReportPdf(
   y -= 6;
 
   for (const [index,sec] of doc.sections.entries()) {
-    ensureSpace(65);
+    const heading=wrapLineToWidth(sec.title,11,contentWidth-30,true);
+    // Keep a small final gallery/video group with the limitations. Do not
+    // leave a near-empty signoff sheet or shrink full-size evidence to fit.
+    const signoff = 54+doc.copy.not_inspected_items.length*13;
+    const videoLines = doc.videos.reduce((n,v)=>n+(v.clip?56:42),0);
+    const shortGallery = doc.photos.length <= doc.page_config.photo_columns;
+    const galleryHeight = images.size ? 249 : 101;
+    const tail = doc.videos.length ? videoLines+24 : 0;
+    const reserve = sec.key==="photo_evidence" ? galleryHeight+
+      (shortGallery && images.size && galleryHeight+tail+signoff<pageHeight-m.top-m.bottom-52 ? tail+signoff : 0) :
+      sec.key==="exclusions_and_signoff" ? signoff-20 :
+      sec.key==="video_links" ? Math.min(videoLines+signoff,190) :
+      sec.key==="item_measurements" && doc.diagrams?.length ? 223 : 55;
+    ensureSpace(reserve+heading.length*14);
     page.drawRectangle({x:m.left, y:y-4, width:3, height:14,color:accentColor});
-    drawTextRunLine(page, `  ${String(index+1).padStart(2,"0")}   ${sec.title}`, {
-      x: m.left,
-      y,
-      size: 11,
-      isBold: true,
-      color: accentColor,
-    });
-    y -= 15;
+    drawTextRunLine(page, String(index+1).padStart(2,"0"),{x:m.left+7,y,size:10,isBold:true,color:accentColor});
+    for(const line of heading){
+      drawTextRunLine(page,line,{x:m.left+26, y,size:11,isBold:true,color:accentColor});
+      y-=15;
+    }
 
     if (sec.key === "identification") {
       drawTextLines(
@@ -1865,7 +1964,7 @@ export async function renderReportPdf(
       }
       if ((doc.benchmark_deltas ?? []).length > 0) {
         drawTable(isZh?["确认样编号","来货样品","测量项","基准","实测","差值"]:["Benchmark","Sample","Metric","Baseline","Actual","Delta"],
-          [20,17,24,14,13,12],(doc.benchmark_deltas??[]).map(d=>[d.benchmark_code,d.item_code,d.metric_key,d.baseline_display,d.actual_display,d.delta_display]));
+          [18,16,18,13,12,23],(doc.benchmark_deltas??[]).map(d=>[d.benchmark_code,d.item_code,d.metric_key,d.baseline_display,d.actual_display,d.delta_display]));
       }
     } else if (sec.key === "item_measurements") {
       for(const [i,diagram] of (doc.diagrams??[]).entries()) {
@@ -1922,12 +2021,11 @@ export async function renderReportPdf(
           ? `已检样品编号：${doc.sampling.inspected_item_codes.join("、") || "—"}`
           : `Inspected Samples: ${doc.sampling.inspected_item_codes.join(", ") || "—"}`,
       );
-      drawTextLines(
-        isZh ? `已登记缺陷条目数：${doc.defects.length}` : `Recorded Defects Count: ${doc.defects.length}`,
-      );
+      for(const check of doc.visual_checks??[]) drawTextLines(visualText(check));
+      drawTextLines(defectSummary(doc));
     } else if (sec.key === "defects_d01") {
       drawTable(isZh?["缺陷编号","标题","等级","数量","客观描述"]:["Defect","Title","Severity","Qty","Observation"],
-        [15,21,13,8,43],doc.defects.map(d=>[d.defect_no,d.title,d.severity,String(d.quantity),[d.description,d.note].filter(Boolean).join(" · ")]));
+        [15,21,13,8,43],doc.defects.map(d=>[d.defect_no,d.title,d.severity,String(d.quantity),defectDescription(d)]));
     } else if (sec.key === "packaging_check") {
       for (const p of doc.packaging_items) {
         drawTextLines(`${p.sample_code} | ${p.point_key}: ${p.actual_display}`);
@@ -1941,6 +2039,7 @@ export async function renderReportPdf(
       }
     } else if (sec.key === "purchased_visual_observations") {
       for (const row of doc.visual_observations ?? []) {
+        ensureSpace(80);
         drawTextLines(`${row.sample_code} | ${row.title}`, { bold: true });
         for (const line of [row.observation, row.method, row.limit, ...row.context]) drawTextLines(line, { size: 8.2 });
         for (const photo of row.photos) {
@@ -1950,18 +2049,18 @@ export async function renderReportPdf(
       }
     } else if (sec.key === "commercial_photos") {
       for (const photo of doc.commercial_photos ?? []) {
+        ensureSpace(46);
         drawTextLines(`${photo.item_code} | ${photo.title}`, { bold:true });
         if (photo.detail) drawTextLines(photo.detail, { size:8.2 });
-        drawTextLines(`${isZh ? "原件照片" : "Original photo"} ${photo.evidence_id} | SHA-256 ${photo.original_sha256}`, { size:8 });
+        drawEvidenceLink(photo.evidence_id,isZh?"打开高清证据":"Open full-resolution evidence");
+        drawTextLines(`SHA-256 ${photo.original_sha256}`, { size:8 });
       }
     } else if (sec.key === "photo_evidence") {
       await drawPhotoGrid();
     } else if (sec.key === "video_links") {
       for (const v of doc.videos) {
         drawTextLines(
-          isZh
-            ? `视频 ${v.capture_key}（${v.purpose}）｜ 原件=${v.original_sha256.slice(0, 16)}`
-            : `VIDEO ${v.capture_key} (${v.purpose}) | orig=${v.original_sha256.slice(0, 16)}`,
+          (isZh?"视频 ":"VIDEO ")+evidenceCaption(doc,v)+" · SHA-256 "+v.original_sha256.slice(0,16),
         );
         drawEvidenceLink(v.evidence_id,isZh?"登录查看视频":"Sign in to view video");
         if (v.clip) drawTextLines(`${v.clip.item_code} · ${v.clip.demonstration} · ${v.clip.duration_ms / 1000}s / ${v.clip.max_duration_sec}s`);

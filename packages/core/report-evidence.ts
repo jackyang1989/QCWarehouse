@@ -15,14 +15,14 @@ export type ReportMediaSource = {
 };
 
 export async function reportMediaSource(
-  db:DB, orgId:string, orderId:string, ref:FrozenMedia, purpose:"display"|"download",
+  db:DB, orgId:string, orderId:string, ref:FrozenMedia, purpose:"display"|"download"|"verify_original",
 ):Promise<ReportMediaSource> {
   const notFound = "Frozen report evidence is unavailable.";
   const media=(await db.query<{
     original_object_id:string; original_mime:string; rendered_sha256:string|null;
-    derived_id:string|null; mime:string|null; masked:boolean;
+    derived_id:string|null; mime:string|null;
   }>(`select m.original_object_id,m.original_mime,ep.rendered_sha256,ds.id derived_id,
-       ds.declared_mime mime, jsonb_array_length(ep.privacy_masks)>0 masked
+       ds.declared_mime mime
       from media_evidence_records m
       join storage_objects s on s.id=m.original_object_id and s.org_id=$2 and s.status='ready'
        and s.verified_sha256=$3 and s.visibility='private'
@@ -33,19 +33,33 @@ export async function reportMediaSource(
       left join storage_objects ds on ds.id=mv.storage_object_id and ds.org_id=$2 and ds.status='ready'
        and ds.verified_sha256=mv.sha256 and ds.visibility='private'
       where m.id=$1 and m.original_sha256=$3 and m.media_kind=$4 and m.original_ready and m.is_business_evidence
-        and m.processing_state='ready'
+        and m.processing_state='ready' and m.source_type<>'customer_attachment'
+        and m.evidence_purpose in ('inspection_shot','inspection_measurement','inspection_defect','comparison_group')
+        and m.retention_class not in ('unselected_reshoot','quarantined_mistake','device_test','customer_attachment')
+        and (
+          exists(select 1 from media_evidence_links l
+            join inspection_tasks t on t.id=l.entity_id
+            join order_lines line on line.id=t.order_line_id
+            where l.evidence_id=m.id and l.entity_type='inspection_task'
+              and l.org_id=$2 and l.status='active' and l.link_role<>'audit_reference'
+              and line.org_id=$2 and line.order_id=$6)
+          or exists(select 1 from defect_evidence_links dl
+            join inspection_defect_findings d on d.id=dl.defect_id
+            where dl.evidence_id=m.id and dl.org_id=$2 and d.org_id=$2 and d.order_id=$6)
+        )
         and not exists(select 1 from media_evidence_links link where link.evidence_id=m.id
           and link.org_id=$2 and link.status='revoked')
         and not exists(select 1 from evidence_photo_edit_versions mask where mask.evidence_id=m.id
           and mask.status in ('ready','frozen') and jsonb_array_length(mask.privacy_masks)>0
           and mask.edit_version>coalesce(ep.edit_version,0))`,
-    [ref.evidence_id,orgId,ref.original_sha256,ref.media_kind,ref.edit_version_id??null])).rows[0];
+    [ref.evidence_id,orgId,ref.original_sha256,ref.media_kind,ref.edit_version_id??null,orderId])).rows[0];
   if(media) {
     if(ref.annotated_sha256 || ref.edit_version_id) {
       guard(media.derived_id && media.mime && media.rendered_sha256===ref.annotated_sha256,
         "NOT_FOUND",notFound,404);
-      // A privacy-masked image never provides a way back to unmasked pixels.
-      if(purpose==="display" || media.masked) {
+      // Deliver only the exact reviewed annotation. Original byte verification
+      // is internal to atomic publication and never a customer option.
+      if(purpose!=="verify_original") {
         return {objectId:media.derived_id,local:null,sha256:media.rendered_sha256!,mime:media.mime};
       }
     }

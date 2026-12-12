@@ -1,3 +1,4 @@
+import sharp from "sharp";
 import { reportMediaSource } from "./report-evidence";
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
@@ -554,9 +555,15 @@ export async function getPublishedReportEvidence(db:DB,actor:Actor,factId:string
 
 export async function readPublishedReportEvidence(actor:Actor,factId:string,evidenceId:string) {
   const source=await transaction(db=>getPublishedReportEvidence(db,actor,factId,evidenceId));
-  if(!source.plan)return source;
-  const {data}=await fetchAndVerifyStorageObjectBytesOutOfTx(source.plan,{expectedSha256:source.sha256});
-  return {...source,objectId:null,local:data};
+  if(!source.plan && !source.local)return source;
+  const data=source.plan
+    ? (await fetchAndVerifyStorageObjectBytesOutOfTx(source.plan,{expectedSha256:source.sha256})).data
+    : source.local!;
+  // Re-encode the verified delivery pixels at full resolution. Never expose
+  // EXIF/GPS, camera/owner metadata or an embedded, potentially unmasked preview.
+  const clean=await sharp(data,{limitInputPixels:60_000_000}).rotate().flatten({background:"#fff"})
+    .jpeg({quality:96,chromaSubsampling:"4:4:4"}).toBuffer();
+  return {objectId:null,local:clean,mime:"image/jpeg",sha256:hash(clean)};
 }
 
 export async function getPublishedReportVideo(db: DB, actor: Actor, businessReportId: string, evidenceId: string) {
