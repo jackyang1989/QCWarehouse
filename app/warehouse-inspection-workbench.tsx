@@ -9,6 +9,7 @@ import { PaidScopeRecovery } from "./warehouse-paid-scope-recovery";
 import { OperationNotes } from "./operation-notes";
 import { PcCaptureConsole } from "./pc-capture-console";
 import { useLocale } from "./locale-context";
+import layout from "./warehouse-inspection.module.css";
 import {
   Action,
   DefectAnnotator,
@@ -410,7 +411,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
     : (locale === "zh-CN" ? "专业三栏质检台" : "Inspection workbench");
 
   return (
-    <section className="workbench-shell" style={{ display: "grid", gap: 12 }}>
+    <section className={`workbench-shell ${layout.shell}`}>
       <div className="panel" style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <div>
           <h1 style={{ margin: 0 }}>
@@ -512,17 +513,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         />
       )}
 
-      <div
-        className="workbench-three-col"
-        style={{
-          display: "grid",
-          gridTemplateColumns: "minmax(250px, 1fr) minmax(360px, 1.45fr) minmax(360px, 1.35fr)",
-          gap: 12,
-          alignItems: "start",
-        }}
-      >
+      <nav className={layout.jumps} aria-label={locale === "zh-CN" ? "质检工作区" : "Inspection sections"}>
+        <a className="button sm" href="#inspection-samples">{locale === "zh-CN" ? "样品与扫码" : "Samples"}</a>
+        <a className="button sm" href="#inspection-reference">{locale === "zh-CN" ? "点位与参考" : "Reference"}</a>
+        <a className="button sm" href="#inspection-results">{locale === "zh-CN" ? "实测与证据" : "Results"}</a>
+      </nav>
+      <div className={`workbench-three-col ${layout.columns}`}>
         {/* LEFT COLUMN: Navigation, Scan-Switch, Sibling Samples & Instructions */}
-        <div className="wb-left-col" style={{ display: "grid", gap: 12 }}>
+        <div id="inspection-samples" className="wb-left-col" style={{ display: "grid", gap: 12 }}>
           <Panel title="1. 同单样品与扫码切换" subtitle="支持扫码实时切换同单其他件号 / 尺码任务。">
             <Form
               inline
@@ -623,10 +621,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
 
         {/* CENTER COLUMN: Interactive SVG Garment Diagram + Size-Chart Spec + Reference + Camera Presets */}
         {/* IMPORTANT INVARIANT: ZERO numeric measurement <input> elements in this center column; right column is the single authoritative numeric input. */}
-        <div className="wb-center-col" style={{ display: "grid", gap: 12 }}>
+        <div id="inspection-reference" className="wb-center-col" style={{ display: "grid", gap: 12 }}>
           <Panel
             title="2. 交互式标准测量点位图与参考区"
-            subtitle="点击图示量测点位将高亮并定位右栏对应唯一实测录入框（本栏不设重复输入）。"
+            subtitle="点击图示量测点位，跳转并高亮第 3 区对应的实测录入框。"
           >
             <div className="actions" style={{ marginBottom: 10 }}>
               {(
@@ -755,7 +753,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                     </svg>
                   </div>
                 ) : (
-                  <Empty>该品类暂未绑定多视图 SVG 测量模板；请从右侧栏直接录入实测项或查看尺码规格基准。</Empty>
+                  <Empty>该品类暂未绑定多视图 SVG 测量模板；请在第 3 区录入实测项或查看尺码规格基准。</Empty>
                 )}
 
                 {pointsState.length > 0 && (
@@ -843,7 +841,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                   当前已选推荐机位：<strong className="code">{data.active_camera_preset_code ?? "未指定"}</strong>。多手机机位实时推流与扫码联动控制将在 TASK-213 接入。
                 </div>
                 {cameraPresets.length === 0 ? (
-                  <Empty>该模板暂无配置机位预设，可在右侧拍照或按必拍视角执行拍摄。</Empty>
+                  <Empty>该模板暂无配置机位预设，可在第 3 区附证据照片或按必拍视角执行拍摄。</Empty>
                 ) : (
                   cameraPresets.map((cp: Row) => (
                     <div key={String(cp.code)} className="card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
@@ -869,7 +867,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         </div>
 
         {/* RIGHT COLUMN: Single Authoritative Inspection Input, Offline Autosave Queue, I18N10 Translation & Exceptions */}
-        <div className="wb-right-col" style={{ display: "grid", gap: 12 }}>
+        <div id="inspection-results" className="wb-right-col" style={{ display: "grid", gap: 12 }}>
           <Panel title="3. 实测录入、复测与双语发现台（唯一数据录入区）" subtitle="回车保存当前检查项并自动聚焦下一待录项。">
             <div className="actions" style={{ justifyContent: "space-between", marginBottom: 8 }}>
               <div className="actions">

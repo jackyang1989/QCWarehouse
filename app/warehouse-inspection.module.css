@@ -1,0 +1,36 @@
+.shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  container: inspection / inline-size;
+}
+.columns {
+  display: grid;
+  grid-template-columns: minmax(250px, 1fr) minmax(360px, 1.45fr) minmax(360px, 1.35fr);
+  align-items: start;
+  gap: 12px;
+}
+.shell > *, .columns > *, .columns > * > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.columns > * { grid-template-columns: minmax(0, 1fr); }
+
+.jumps { display: none; }
+
+@container inspection (width < 994px) {
+  .columns { grid-template-columns: minmax(230px, 1fr) minmax(320px, 1.45fr) minmax(320px, 1.35fr); }
+}
+
+@container inspection (width < 894px) {
+  .jumps { display: flex; flex-wrap: wrap; gap: 8px; }
+  .columns { grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); }
+  .columns > :last-child { grid-column: 1 / -1; }
+}
+
+@container inspection (width < 640px) {
+  .columns { grid-template-columns: minmax(0, 1fr); }
+  .shell :is(input, textarea, select, button, label) { max-width: 100%; min-width: 0; }
+  .shell :is(button, label, a) { white-space: normal; }
+}
