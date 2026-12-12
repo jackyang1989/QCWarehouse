@@ -2195,25 +2195,30 @@ export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:b
 }
 
 function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:boolean}) {
-  const {data,error,reload}=useLoad("/staff/admin/desk"),terms=useLoad("/public/terms");
+  const templateId = path.match(/^\/admin\/templates\/([a-f0-9-]{36})$/i)?.[1]?.toLowerCase();
+  const templateReview = useLoad(templateId?`/staff/admin/templates/${templateId}`:null);
+  const {data:deskData,error,reload}=useLoad(templateId?null:"/staff/admin/desk"),terms=useLoad(templateId?null:"/public/terms");
   const [configTab,setConfigTab]=useState<"addresses"|"quote_policy"|"calendar"|"inventory">("addresses");
   const [catalogTab,setCatalogTab]=useState<"categories"|"offers">("categories");
   const [previewLegal,setPreviewLegal]=useState<Row|null>(null);
-  const [previewTemplate,setPreviewTemplate]=useState<Row|null>(null);
+  const [localPreview,setPreviewTemplate]=useState<Row|null>(null);
+  const previewTemplate = templateId ? (templateReview.error?null:templateReview.data?.template??null) : localPreview;
   const [compareTemplateId,setCompareTemplateId]=useState<string>("");
   const [admittingCategory,setAdmittingCategory]=useState<Row|null>(null);
   const [translatingCategory,setTranslatingCategory]=useState<Row|null>(null);
   const [drawer,setDrawer]=useState<StaffObjectTarget|null>(null);
 
-  if(error)return <ErrorBlock error={error}/>;
-  if(!data)return <p role="status">正在加载 Admin 工作台…</p>;
+  if(templateId&&templateReview.error)return <section className="panel"><ErrorBlock error={templateReview.error}/><Link href="/admin/settings">返回模板工作台 · Back to templates</Link></section>;
+  if(!templateId&&error)return <ErrorBlock error={error}/>;
+  if(templateId ? !templateReview.data : !deskData)return <p role="status">正在加载 · Loading…</p>;
+  const data:Row=deskData??{};
   const rawPage=path.split("/")[2]??"overview";
   const page=rawPage==="categories"?"catalog":rawPage;
   const superAdmin=actor.roles.includes("super_admin");
   const canReviewTemplate=actor.roles.some((r:string)=>["reviewer","super_admin"].includes(r));
   const canAuthorTemplate=actor.roles.some((r:string)=>["template_admin","super_admin"].includes(r));
 
-  const alertBanner = superAdmin&&data.warehouseAddressAlert ? (
+  const alertBanner = !templateId&&superAdmin&&data?.warehouseAddressAlert ? (
     <StatusBanner tone="warning" title="待发布默认公共收件仓址">
       客户注册已开始领码，请尽快核对并启用默认收件仓址。<Link className="button sm" href="/admin/config">前往仓库地址配置 →</Link>
     </StatusBanner>
@@ -2240,7 +2245,8 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
   const defaultAddr=(data.addresses??[]).find((a:Row)=>a.is_default&&a.active);
   const looksLikeDemoAddr=Boolean(defaultAddr && /演示|test|demo/i.test(`${defaultAddr.address_zh??""} ${defaultAddr.address_en??""}`));
   const activeDemoTerms=(data.termsVersions??[]).filter((t:Row)=>t.is_current_active && (t.is_demo_fixture || /Development fixture/i.test(t.content_md??"")));
-  const sameKeyTemplates=previewTemplate?(data.templates??[]).filter((t:Row)=>t.template_key===previewTemplate.template_key && t.id!==previewTemplate.id):[];
+  const sameKeyTemplates=previewTemplate?(templateId ? templateReview.data?.versions??[] : (data?.templates??[]).filter((t:Row)=>t.template_key===previewTemplate.template_key && t.id!==previewTemplate.id)):[];
+  const supportsLinkedReview = Boolean(templateId);
   const compareTarget=sameKeyTemplates.find((t:Row)=>t.id===compareTemplateId)??sameKeyTemplates[0]??null;
 
   return <>
@@ -2604,7 +2610,7 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
           id="template-detail-workbench"
           title={`检查模板全宽审阅与版本对比工作台 · ${previewTemplate.template_key} v${previewTemplate.version}`}
           subtitle={`适用类目：${previewTemplate.category_label??"—"} · 服务类型：${previewTemplate.service_label??"—"} · 绑定检验能力：${(previewTemplate.capability_codes??[]).join("、")||"无"} · 已关联订单：${previewTemplate.order_count??0} 单`}
-          badge={<button type="button" className="button sm" onClick={()=>setPreviewTemplate(null)}>收起模板审阅 ✕</button>}
+          badge={supportsLinkedReview?<Link className="button sm" href={superAdmin?"/admin/templates":"/admin/settings"}>返回版本仓库 · Back to versions</Link>:<button type="button" className="button sm" onClick={()=>setPreviewTemplate(null)}>收起模板审阅 ✕</button>}
         >
           <div className="row between flexwrap" style={{marginBottom:12,gap:10}}>
             <div className="actions">
@@ -2613,8 +2619,7 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
               <CopyId value={previewTemplate.id}/>
               {previewTemplate.state==="IN_REVIEW"&&canReviewTemplate&&previewTemplate.author_id!==actor.id&&<Action sm primary run={async()=>{
                 await request("/staff/admin/templates/"+previewTemplate.id+"/publish","POST",{});
-                setPreviewTemplate(null);
-                reload();
+                if(templateId) templateReview.reload(); else {setPreviewTemplate(null);reload();}
               }}>确认全部字段无误并独立发布</Action>}
             </div>
             {sameKeyTemplates.length>0&&(
@@ -2713,6 +2718,7 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
         </Panel>
       )}
 
+      {!supportsLinkedReview&&<>
       <Panel title="检验能力准入与独立审批" subtitle="检查模板必须绑定已获独立批准的检验能力；能力创建人与审批人不得为同一人。" badge={<div className="actions"><Link className="button sm" href="/admin/knowledge">服装专业知识库 (PAGE-M47) →</Link><Link className="button sm" href="/admin/measurement-templates">动态测量 SVG 模板 (PAGE-M23) →</Link></div>}>
         <Table headers={["能力编码","标准检验方法与工器具","审批状态","操作"]} rows={(data.allCapabilities??data.capabilities).map((cap:Row)=>[
           <span key="c" className="code">{cap.code}</span>,
@@ -2746,6 +2752,7 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
               <button type="button" className={`button sm nowrap${isSelected?"":" primary"}`} onClick={()=>setPreviewTemplate(isSelected?null:t)}>
                 {isSelected?"收起审阅":"全宽审阅与对比"}
               </button>
+              <Link className="button sm" href={`/admin/templates/${t.id}`}>版本直达 · Open version</Link>
               {t.state==="IN_REVIEW"&&canReviewTemplate&&t.author_id!==actor.id&&
                 <Action sm primary run={async()=>{await request("/staff/admin/templates/"+t.id+"/publish","POST",{});reload();}}>独立审核发布</Action>}
               {t.state==="IN_REVIEW"&&t.author_id===actor.id&&<small className="muted">须非作者独立复核</small>}
@@ -2759,6 +2766,7 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
           onSave={reload}
         />}
       </Panel>
+      </>}
     </>}
 
     {page==="shipping-rates"&&superAdmin&&<ShippingRateConfigPanel rates={data.shippingRates??[]} onSave={reload}/>}

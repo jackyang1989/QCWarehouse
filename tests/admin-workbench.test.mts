@@ -455,6 +455,24 @@ test("admin workbench: payment refund state sync (partially_refunded -> refunded
   assert(deskAfterBind.termsVersions.some((t: { consent_count?: number }) => Number(t.consent_count ?? 0) >= 1));
   assert(Array.isArray(deskAfterBind.templates) && deskAfterBind.templates.some((t: { order_count?: number }) => typeof t.order_count === "number"));
 
+  // PAGE-M18: the exact version remains reachable outside the latest 100 list rows.
+  const pickedTemplate = deskAfterBind.templates.find((row: { state: string }) => row.state==="PUBLISHED");
+  assert(pickedTemplate);
+  await pool.query(`insert into template_versions(template_key,category_id,service_type_id,version,content,content_hash,state,author_id)
+    select case when g=101 then tv.template_key else 'qcw-fixture-page-m18-'||g::text end,
+           tv.category_id,tv.service_type_id,500+g,tv.content,tv.content_hash,'DRAFT',tv.author_id
+      from template_versions tv cross join generate_series(1,101) g where tv.id=$1`,[pickedTemplate.id]);
+  const crowded = await admin.fetch("/staff/admin/desk");
+  assert(!crowded.templates.some((row: { id:string })=>row.id===pickedTemplate.id));
+  const specific = await admin.fetch(`/staff/admin/templates/${pickedTemplate.id.toUpperCase()}`);
+  assert.equal(specific.template.id,pickedTemplate.id);
+  assert.equal(specific.template.content_hash,pickedTemplate.content_hash);
+  assert(specific.versions.some((row: { version:number })=>row.version===601));
+  assert(specific.versions.every((row: { template_key:string;id:string })=>row.id!==pickedTemplate.id&&row.template_key===pickedTemplate.template_key));
+  await finance.fetch(`/staff/admin/templates/${pickedTemplate.id}`,undefined,"GET",403);
+  await c.fetch(`/staff/admin/templates/${pickedTemplate.id}`,undefined,"GET",403);
+  await admin.fetch(`/staff/admin/templates/${randomUUID()}`,undefined,"GET",404);
+
   // Manually supplied hashes must not make backup health operational.
   const healthBefore = await admin.fetch("/staff/admin/system-health");
   assert.equal(healthBefore.healthy, true);

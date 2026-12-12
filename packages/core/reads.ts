@@ -1142,6 +1142,29 @@ export async function warehouseDesk(db:DB,actor:Actor) {
     order by delivered_at desc nulls last,t.id desc limit 10`)).rows:[];
   return {metrics,packages,items,locations,tasks,reports,batches,shipments,rates,retain,delivered_unreceived};
 }
+async function inspectionTemplateRows(db:DB,id?:string) {
+  return (await db.query(`select t.id,t.template_key,t.category_id,t.service_type_id,t.version,t.state,t.content,
+      t.content_hash,t.author_id,t.reviewer_id,t.published_at,
+      au.display_name author_name,ru.display_name reviewer_name,
+      cat.labels->>'zh-CN' category_label,st.labels->>'zh-CN' service_label,
+      (select count(distinct l.order_id)::int from order_lines l where l.template_version_id=t.id) order_count,
+      array(select c.code from template_capabilities tc join capabilities c on c.id=tc.capability_id
+        where tc.template_version_id=t.id order by c.code) capability_codes
+      from template_versions t
+      left join users au on au.id=t.author_id
+      left join users ru on ru.id=t.reviewer_id
+      left join categories cat on cat.id=t.category_id
+      left join service_types st on st.id=t.service_type_id
+      where $1::uuid is null or t.template_key=(select selected.template_key from template_versions selected where selected.id=$1)
+      order by (t.id=$1) desc nulls last,t.published_at desc nulls first,t.template_key,t.version desc limit 100`,[id??null])).rows;
+}
+export async function inspectionTemplateReview(db:DB,actor:Actor,versionId:string) {
+  role(actor,...staffAccess.templates);
+  const rows=await inspectionTemplateRows(db,versionId);
+  guard(rows[0]?.id===versionId.toLowerCase(),"NOT_FOUND","This template version is unavailable.",404);
+  return {template:rows[0],versions:rows.slice(1)};
+}
+
 export async function adminDesk(db:DB,actor:Actor) {
   role(actor,...staffAccess.administration);
   const finance=hasStaffAccess(actor.roles,staffAccess.finance);
@@ -1325,19 +1348,7 @@ export async function adminDesk(db:DB,actor:Actor) {
       order_count:r.order_count,
       stored_item_count:r.stored_item_count,
     })):[],
-    templates:templates?(await db.query(`select t.id,t.template_key,t.category_id,t.service_type_id,t.version,t.state,t.content,
-      t.content_hash,t.author_id,t.reviewer_id,t.published_at,
-      au.display_name author_name,ru.display_name reviewer_name,
-      cat.labels->>'zh-CN' category_label,st.labels->>'zh-CN' service_label,
-      (select count(distinct l.order_id)::int from order_lines l where l.template_version_id=t.id) order_count,
-      array(select c.code from template_capabilities tc join capabilities c on c.id=tc.capability_id
-        where tc.template_version_id=t.id order by c.code) capability_codes
-      from template_versions t
-      left join users au on au.id=t.author_id
-      left join users ru on ru.id=t.reviewer_id
-      left join categories cat on cat.id=t.category_id
-      left join service_types st on st.id=t.service_type_id
-      order by t.published_at desc nulls first,t.template_key,t.version desc limit 100`)).rows:[],
+    templates:templates?await inspectionTemplateRows(db):[],
     categories:templates?(await db.query("select id,slug,labels,status,revision,admission_snapshot from categories order by slug")).rows:[],
     services:templates?(await db.query("select id,code,labels from service_types order by code")).rows:[],
     capabilities:templates?(await db.query("select id,code,method from capabilities where approved_by is not null and revoked_at is null order by code")).rows:[],

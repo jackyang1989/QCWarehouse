@@ -214,7 +214,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(path==="/admin/audit") content=<AuditDesk/>;
   else if(route.view==="storage-move") content=<StorageMove path={path} actor={a}/>;
   else if(route.view==="storage-locations") content=<StorageLocations warehouseLinks={warehouseLinks}/>;
-  else if(route.view==="admin") content=<AdminDesk path={path} actor={a} demo={demo}/>;
+  else if(route.view==="admin"||route.view==="admin-inspection-template") content=<AdminDesk key={path} path={path} actor={a} demo={demo}/>;
   else if(route.view==="admin-customers") content=<AdminCustomersDirectory actor={a}/>;
   else if(route.view==="admin-customer") content=<AdminCustomerDetail key={route.id} id={route.id} actor={a}/>;
   else if(route.view==="admin-payment") content=<AdminPaymentDetail key={route.id} id={route.id} demo={demo}/>;

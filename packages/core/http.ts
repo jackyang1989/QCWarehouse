@@ -216,7 +216,7 @@ import {
   resolveOrderPostClosureEvent,
   updateOrderClosurePolicy,
 } from "./order-closure";
-import { adminDesk, bills, customerActions, customerDesk, customerInventory, customerNotifications, customerParcelTab, dispatchQueueStates, items, listCustomerOrders, listCustomerParcels, markAllNotificationsRead, markNotificationRead, notificationCategory, orderLedger, orderLedgerCsv, readOrderByPublicNumber, readStaffObjectSummary, reconcileFinance, referenceSamples, searchStaffOrders, staffOrderDetail, staffOrderFilters, warehouseDesk, warehouseDispatchBatch, warehouseDispatchQueue, warehouseItem, warehousePackage } from "./reads";
+import { adminDesk, inspectionTemplateReview, bills, customerActions, customerDesk, customerInventory, customerNotifications, customerParcelTab, dispatchQueueStates, items, listCustomerOrders, listCustomerParcels, markAllNotificationsRead, markNotificationRead, notificationCategory, orderLedger, orderLedgerCsv, readOrderByPublicNumber, readStaffObjectSummary, reconcileFinance, referenceSamples, searchStaffOrders, staffOrderDetail, staffOrderFilters, warehouseDesk, warehouseDispatchBatch, warehouseDispatchQueue, warehouseItem, warehousePackage } from "./reads";
 import { staffAccess } from "./staff-access";
 import { customerDestination, sampleCodePattern, withDestination } from "./portal-routes";
 import { customerFulfillmentQuote, customerShipment, orderFulfillmentRecord } from "./fulfillment-reads";
@@ -1464,6 +1464,9 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="GET" && packageDetail) return json(await transaction(db=>warehousePackage(db,actorRequired(actor),idSchema.parse(packageDetail[1]))));
   const packageCode=path.match(/^\/staff\/packages\/by-code\/(P(?:\d{5,8}|-[A-Z0-9-]{1,64}))$/);
   if(method==="GET"&&packageCode) return json(await transaction(db=>warehousePackage(db,actorRequired(actor),packageCode[1],true)));
+  const inspectionTplReview=path.match(/^\/staff\/admin\/templates\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && inspectionTplReview)
+    return privateJson(await transaction(db=>inspectionTemplateReview(db,actorRequired(actor),idSchema.parse(inspectionTplReview[1]))));
   if(method==="GET" && path==="/staff/admin/desk") return json(await transaction(db=>adminDesk(db,actorRequired(actor))));
   if(method==="GET" && path==="/staff/admin/system-health") return json(await transaction(db=>systemHealthAndBackupCheck(db,actorRequired(actor))));
   if(method==="POST" && path==="/staff/admin/recovery-runs")
