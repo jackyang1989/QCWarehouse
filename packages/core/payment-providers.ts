@@ -1028,15 +1028,42 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
   role(actor, "finance", "super_admin");
   await requireStaffMfa(db, actor, sessionHash, 15);
   const settings = await stripeSettingsFromDb(db);
+  // Keep separate bounded windows: unresolved sessions must not crowd out the
+  // other payment family, or the same fifty sessions starve older receipts.
   const pending = (await db.query<{
     id:string; provider_ref:string; amount_cents:number; currency:string; charge_item_id:string; org_id:string; merchant_instance_id:string|null;
+    secondary:boolean; legal_entity_id:string|null; environment:string|null; lookup_key:string; total:number;
   }>(`
-    select p.id,p.provider_ref,p.amount_cents,p.currency,p.charge_item_id,c.org_id,p.merchant_instance_id
-    from payments p join charge_items c on c.id=p.charge_item_id
-    where p.provider='stripe' and p.state in ('requires_payment','processing') and p.provider_ref ~ '^cs_(test|live)_'
-    order by p.updated_at desc limit 50
+    with last_check as (
+      select after from audit_events where action='stripe_active_reconcile' and entity_type='integration_providers'
+      order by at desc,id desc limit 1
+    ), awaiting as (
+      select distinct org_id, details->>'payment_intent_id' as intent
+      from tickets where category='payment_refund' and details->>'reason'='completed_pending_webhook'
+        and state not in ('closed','resolved')
+    ), candidates as (
+      select p.id,p.provider_ref,p.amount_cents,p.currency,p.charge_item_id,c.org_id,p.merchant_instance_id,
+             false secondary,null::uuid legal_entity_id,null::text environment,p.id::text lookup_key
+      from payments p join charge_items c on c.id=p.charge_item_id
+      where p.provider='stripe' and p.state in ('requires_payment','processing') and p.provider_ref ~ '^cs_(test|live)_'
+      union all
+      select b.id,b.provider_ref,b.amount_cents,b.currency,b.statement_id,b.org_id,b.merchant_instance_id,
+             true,b.legal_entity_id,b.environment,(case when q.intent is null then '1:' else '0:' end)||b.id::text
+      from billing_payment_intents b left join awaiting q on q.org_id=b.org_id and q.intent=b.id::text
+      where b.provider='stripe' and not b.confirmed_by_server and b.provider_ref ~ '^cs_(test|live)_'
+        and (b.state in ('requires_payment','processing') or q.intent is not null)
+    ), ranked as (
+      select c.*,count(*) over()::int as total,row_number() over(partition by secondary order by
+        lookup_key <= coalesce(l.after->>(case when secondary then 'secondary_cursor' else 'primary_cursor' end),''),
+        lookup_key) as position_in_batch
+      from candidates c left join last_check l on true
+    )
+    select * from ranked where position_in_batch<=50 order by secondary,position_in_batch
   `)).rows;
-  const eventsByRow=new Map<string,Stripe.Event>();
+  const totalPending = pending[0]?.total ?? 0;
+  const primaryCursor = pending.filter(r => !r.secondary).at(-1)?.lookup_key;
+  const secondaryCursor = pending.filter(r => r.secondary).at(-1)?.lookup_key;
+  const eventsByRow=new Map<(typeof pending)[number],Stripe.Event>();
   const errors:string[]=[];
   let configured=false;
   let reconciled=0;
@@ -1047,6 +1074,10 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
     for(const row of pending) {
       const m=stripeCheckoutMode(row.provider_ref);
       if(!m) continue;
+      if(row.secondary && (!row.merchant_instance_id || (row.environment==="live")!==(m==="live"))) {
+        errors.push(`${row.id}: original merchant or environment does not match the checkout`);
+        continue;
+      }
       const gk=`${row.merchant_instance_id??"legacy"}:${m}`;
       const existing=groups.get(gk)??{merchantInstanceId:row.merchant_instance_id,mode:m,rows:[]};
       existing.rows.push(row);
@@ -1068,7 +1099,8 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
         mode: grp.mode,
         forNewCheckout: false,
       });
-      if (!creds.available || !creds.key) {
+      if (!creds.available || !creds.key || creds.mode!==grp.mode ||
+          (grp.merchantInstanceId && creds.merchantInstanceId!==grp.merchantInstanceId)) {
         errors.push(`Credentials unavailable for ${grp.merchantInstanceId ?? grp.mode} (${creds.reason ?? "unconfigured"}).`);
         continue;
       }
@@ -1096,10 +1128,12 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
               Number.isSafeInteger(evt.created) &&
               evt.created > 0
             ) {
-              const matchedRow = grp.rows.find((r) => r.provider_ref === session.id);
+              const matchedRow = grp.rows.find((r) => r.provider_ref === session.id &&
+                (!r.secondary || (r.legal_entity_id === creds.legalEntityId && (!evt.account || evt.account===creds.externalAccountId) &&
+                  r.id === session.metadata?.billing_intent_id)));
               if (matchedRow) {
-                const previous = eventsByRow.get(matchedRow.id);
-                if (!previous || evt.created < previous.created) eventsByRow.set(matchedRow.id, evt);
+                const previous = eventsByRow.get(matchedRow);
+                if (!previous || evt.created < previous.created) eventsByRow.set(matchedRow, evt);
               }
             }
           }
@@ -1113,9 +1147,37 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
   }
 
   for(const row of pending.sort((a,b)=>a.org_id.localeCompare(b.org_id)||a.id.localeCompare(b.id))) {
-    const evt=eventsByRow.get(row.id);
+    const evt=eventsByRow.get(row);
     if(!evt)continue; // No verified completion time. Leave the signed webhook able to settle the payment.
     const session=evt.data.object as Stripe.Checkout.Session;
+    if (row.secondary) {
+      const meta = session.metadata;
+      const pi = typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id;
+      if (!evt.id || !pi?.startsWith("pi_") || session.amount_total !== row.amount_cents ||
+          session.currency?.toUpperCase() !== row.currency || meta?.payment_id ||
+          meta?.billing_intent_id !== row.id || meta.billing_statement_id !== row.charge_item_id ||
+          meta.org_id !== row.org_id || meta.merchant_instance_id !== row.merchant_instance_id ||
+          (meta.legal_entity_id && meta.legal_entity_id !== row.legal_entity_id) ||
+          (session.client_reference_id && session.client_reference_id !== row.charge_item_id)) {
+        errors.push(`${row.id}: Stripe payment event does not match the billing statement`);
+        continue;
+      }
+      // This is an authenticated provider read, not proof of webhook delivery or signing-key health.
+      // Share receipt rules, not the signed webhook journal or merchant verification flag.
+      const { reconcileStripeSecondaryBillingWebhook } = await import("./unified-receivables");
+      const receipt = await reconcileStripeSecondaryBillingWebhook(db, evt, row.merchant_instance_id);
+      const facts = receipt.result as { intent_id?:string; idempotent?:boolean; reconciled_only?:boolean } | undefined;
+      if (!receipt.handled || facts?.intent_id !== row.id) {
+        errors.push(`${row.id}: no matching secondary receipt confirmed`);
+        continue;
+      }
+      await audit(db, actor, "secondary_active_reconcile", "billing_payment_intent", row.id, {
+        event_id: evt.id, merchant_instance_id: row.merchant_instance_id, statement_id: row.charge_item_id,
+        received_at: evt.created, unallocated: Boolean(facts.reconciled_only), already_recorded: Boolean(facts.idempotent),
+      });
+      reconciled++;
+      continue;
+    }
     if(session.amount_total!==row.amount_cents||session.currency?.toLowerCase()!==row.currency.toLowerCase()||
       session.metadata?.payment_id!==row.id||session.metadata?.charge_item_id!==row.charge_item_id||session.metadata?.org_id!==row.org_id) {
       errors.push(`${row.id}: Stripe payment event does not match the charge`);
@@ -1141,6 +1203,7 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
   await audit(db, actor, "stripe_active_reconcile", "integration_providers", null, {
     environment: settings.environment,
     checked: pending.length,
+    total_pending: totalPending, primary_cursor: primaryCursor, secondary_cursor: secondaryCursor,
     instances_checked: instancesChecked,
     reconciled,
     error_count: errors.length,
@@ -1152,7 +1215,7 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
     environment: settings.environment,
     checked: pending.length,
     reconciled,
-    still_pending: Math.max(0, pending.length - reconciled),
+    still_pending: Math.max(0, totalPending - reconciled),
     errors,
   };
 }

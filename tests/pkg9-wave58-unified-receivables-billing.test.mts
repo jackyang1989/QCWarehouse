@@ -58,17 +58,26 @@ const mockSessions = new Map<
     expires_at?: number;
   }
 >();
+let additionalProviderRefundCents = 0;
+let timeoutAfterAcceptance: string | undefined;
 const issuedRefunds = new Map<string, { key: string; pi: string; amount: number }>();
 function mockBalance(source: string, amount: number) {
   const fee = amount < 0 ? -2 : 17;
   return { id: "txn_" + source, source, amount, fee, net: amount - fee, currency: "usd",
     type: amount < 0 ? "refund" : "charge", status: "available", available_on: Math.floor(Date.now() / 1000) };
 }
+const providerEvents = new Map<string, Record<string, unknown>[]>();
 const stripeCallLog: Array<{ apiKey: string; op: string; ref?: string; metadata?: Record<string, string> }> = [];
 
 registerStripeClientFactory((apiKey) => {
-  const acctId = apiKey === KEY_A ? ACCT_A : KEY_B;
+  const acctId = apiKey === KEY_A ? ACCT_A : ACCT_B;
   return {
+    events: {
+      async list() {
+        stripeCallLog.push({ apiKey, op: "events.list" });
+        return { data: providerEvents.get(apiKey) ?? [], has_more: false };
+      },
+    },
     accounts: {
       async retrieve() {
         stripeCallLog.push({ apiKey, op: "accounts.retrieve", ref: acctId });
@@ -116,9 +125,11 @@ registerStripeClientFactory((apiKey) => {
         const sess = [...mockSessions.values()].find((s) => s.payment_intent === id);
         assert(sess && sess.key === apiKey, "A settlement must use the original merchant");
         const ch = "ch_" + id;
+        const refunded = [...issuedRefunds.values()].filter(r => r.pi === id).reduce((sum, r) => sum + r.amount, 0);
         return { id, livemode: false, status: "succeeded", amount_received: sess.amount_total,
           currency: sess.currency, metadata: sess.metadata,
           latest_charge: { id: ch, amount: sess.amount_total, currency: sess.currency, paid: true,
+            amount_refunded: refunded + additionalProviderRefundCents, disputed: false,
             livemode: false, payment_intent: id, balance_transaction: mockBalance(ch, sess.amount_total) } };
       },
     },
@@ -138,6 +149,9 @@ registerStripeClientFactory((apiKey) => {
           ref: refId,
           metadata: (params.metadata ?? {}) as Record<string, string>,
         });
+        if (timeoutAfterAcceptance && params.metadata?.billing_refund_id === timeoutAfterAcceptance) {
+          throw Object.assign(new Error("Isolated timeout after acceptance"), { type: "StripeConnectionError" });
+        }
         return {
           id: refId,
           status: "succeeded",
@@ -1395,4 +1409,161 @@ test("T58-10: late dispute notifications cannot regress a later close or change 
   assert.deepEqual(original,[{ payment_intent_id: first.intent.id,state: "won" }]);
   assert.equal((await pool.query("SELECT 1 FROM billing_statements WHERE id=ANY($1::uuid[]) AND state='paid'",
     [[first.statement.id,second.statement.id]])).rowCount,2);
+});
+
+test("T58-11: finance recovers missed confirmation only from original merchant; canceled funds stay unallocated", async () => {
+  const orphan = await openBillingCheckout(915);
+  const current = await openBillingCheckout(142);
+  orphan.session.status = "complete";
+  const created = Math.floor(Date.now() / 1000);
+  const event = (item: typeof orphan) => ({
+    id: "evt_w58_lookup_" + randomUUID(), type: "checkout.session.completed", created, account: ACCT_B,
+    livemode: false, data: { object: { id: item.session.id, currency: item.session.currency,
+      amount_total: item.session.amount_total, metadata: item.session.metadata, payment_status: "paid",
+      livemode: false, payment_intent: item.session.payment_intent, status: "complete" } },
+  });
+  const paid = event(orphan);
+  const normal = event(current);
+  await financeStaff.client.fetch(`/staff/billing/statements/${orphan.statement.id}/cancel`, {
+    reason: "Replace package; checkout already completed on provider side",
+  });
+  await drainBillingWorkers();
+  const tickets = async () => (await pool.query(`SELECT details->>'reason' AS reason,state FROM tickets
+    WHERE category='payment_refund' AND details->>'payment_intent_id'=$1 ORDER BY created_at`, [orphan.intent.id])).rows;
+  assert.deepEqual(await tickets(), [{ reason: "completed_pending_webhook", state: "open" }]);
+  const pending = async () => (await financeStaff.client.fetch("/staff/billing/refunds")).body.pending;
+  assert((await pending()).some((p: any) => p.statement_no === orphan.statement.statement_no && p.amount_cents === 915));
+  const reconcile = "/staff/finance/stripe/reconcile";
+  await noMfaSuperAdmin.client.fetch(reconcile, {}, "POST", 403);
+  providerEvents.set(KEY_B, [{ ...paid, account: ACCT_A },
+    { ...normal, data: { object: { ...normal.data.object, metadata: { ...normal.data.object.metadata, legal_entity_id: leAId } } } }]);
+  const mismatch = await financeStaff.client.fetch(reconcile, {});
+  assert.equal(mismatch.body.reconciled, 0);
+  assert.equal((await tickets())[0]?.state, "open");
+  providerEvents.set(KEY_B, [paid, normal]);
+  const recovered = await financeStaff.client.fetch(reconcile, {});
+  assert.equal(recovered.body.reconciled, 2, JSON.stringify(recovered.body));
+  assert(!(await pending()).some((p: any) => p.statement_no === orphan.statement.statement_no));
+  assert.equal((await financeStaff.client.fetch(reconcile, {})).body.reconciled, 0);
+  assert((await pool.query("SELECT 1 FROM payment_events WHERE event_id=$1", [paid.id])).rowCount === 0,
+    "Active lookup must not claim signed webhook receipt");
+  assert.equal((await sendBillingCash(orphan, created, paid.id)).status, 200);
+  assert.equal((await sendBillingCash(current, created, normal.id)).status, 200);
+  const states = (await pool.query(`SELECT p.amount_cents,s.state,p.confirmed_by_server,
+    extract(epoch from p.confirmed_at)::int AS ts, count(a.id)::int AS allocations
+    FROM billing_payment_intents p JOIN billing_statements s ON s.id=p.statement_id
+    LEFT JOIN billing_payment_allocations a ON a.payment_intent_id=p.id
+    WHERE p.id=ANY($1::uuid[]) GROUP BY p.id,s.state ORDER BY p.amount_cents`,
+    [[orphan.intent.id, current.intent.id]])).rows;
+  assert.deepEqual(states, [
+    { amount_cents: 142, state: "paid", confirmed_by_server: true, ts: created, allocations: 1 },
+    { amount_cents: 915, state: "cancelled", confirmed_by_server: true, ts: created, allocations: 0 },
+  ]);
+  const cases = await tickets();
+  assert.equal(cases.length, 2);
+  assert.deepEqual(cases[0], { reason: "completed_pending_webhook", state: "resolved" });
+  assert.equal(cases[1].state, "open");
+  assert.equal((await pool.query(`SELECT 1 FROM audit_events WHERE action='secondary_active_reconcile'
+    AND after->>'event_id'=$1 AND (after->>'unallocated')::boolean`, [paid.id])).rowCount, 1);
+  providerEvents.clear();
+});
+
+test("T58-12: only proven non-submission resumes under MFA with original merchant and exact remote balance", async () => {
+  const read = async () => (await superAdmin.client.fetch("/staff/billing/refunds")).body.refunds as any[];
+  const row = (await read()).find(r => r.payment_intent_id === stripeIntentId && r.manual_followup_required);
+  assert(row?.can_retry_original, "Original merchant's absence must leave a traceable non-submission");
+  const request = { revision: row.revision, decision: "retry_original", reason: "Merchant A key restored; verify original balance" };
+  const path = `/staff/billing/refunds/${row.id}/decision`;
+  const jobs = async () => (await pool.query(
+    "SELECT 1 FROM outbox_events WHERE type='billing.refund_execute' AND payload->>'billing_refund_id'=$1", [row.id])).rowCount;
+  await noMfaSuperAdmin.client.fetch(path, request, "POST", 403);
+  await supportStaff.client.fetch(path, request, "POST", 403);
+  const missing = await superAdmin.client.fetch(path, request, "POST", 409);
+  assert.equal(missing.body.error.code, "ORIGINAL_MERCHANT_UNAVAILABLE");
+  assert.equal(await jobs(), 1);
+  await superAdmin.client.fetch(`/staff/admin/payments/merchants/${merchantAId}/secrets`,
+    { secret_name: "secret_key", secret_value: KEY_A });
+  stripeCallLog.length = 0;
+  additionalProviderRefundCents = 1;
+  const mismatch = await superAdmin.client.fetch(path, request, "POST", 409);
+  assert.equal(mismatch.body.error.code, "REFUND_NOT_ALLOWED");
+  assert.equal(await jobs(), 1);
+  additionalProviderRefundCents = 0;
+  const attempts = await Promise.all([superAdmin.client.fetchRaw(path, request), superAdmin.client.fetchRaw(path, request)]);
+  assert.deepEqual(attempts.map(r => r.status).sort(), [200,409]);
+  assert.equal(await jobs(), 2);
+  await drainBillingWorkers();
+  const settled = (await read()).find(r => r.id === row.id);
+  assert.equal(settled.state, "succeeded");
+  assert.equal(settled.approved_by, row.approved_by);
+  assert.equal(settled.manual_followup_required, false);
+  assert.equal(settled.can_retry_original, false);
+  await superAdmin.client.fetch(path, { ...request, revision: settled.revision }, "POST", 409);
+  const refundCalls = stripeCallLog.filter(c => c.op === "refunds.create" && c.metadata?.billing_refund_id === row.id);
+  assert.deepEqual(refundCalls.map(c => c.apiKey), [KEY_A]);
+  assert.deepEqual(issuedRefunds.get(settled.provider_ref), { key: KEY_A, pi: stripePiId, amount: 50 });
+  assert.equal((await pool.query(`SELECT 1 FROM tickets t JOIN ticket_lifecycle_history h ON h.ticket_id=t.id
+    WHERE t.details->>'billing_refund_id'=$1 AND t.state='resolved' AND h.event_type='confirmed_by_original_merchant'`,
+    [row.id])).rowCount, 1);
+});
+
+test("T58-13: ambiguous Stripe refund is held until provider confirmation; no reissue after timeout", async () => {
+  const item = await openBillingCheckout(268);
+  const t = Math.floor(Date.now()/1000);
+  assert.equal((await sendBillingCash(item, t)).status, 200);
+  const { refund } = (await supportStaff.client.fetch(`/staff/billing/intents/${item.intent.id}/refunds`,
+    { amount_cents: 68, reason: "Customer approved partial service adjustment" }, "POST", 201)).body;
+  const path = `/staff/billing/refunds/${refund.id}/decision`;
+  await superAdmin.client.fetch(path, { revision: refund.revision, decision: "approve", reason: "Verified adjustment" });
+  timeoutAfterAcceptance = refund.id;
+  await assert.rejects(drainBillingWorkers(), /Isolated timeout after acceptance/);
+  timeoutAfterAcceptance = undefined;
+  const read = async () => (await financeStaff.client.fetch("/staff/billing/refunds")).body.refunds.find((r: any) => r.id === refund.id);
+  const unknown = await read();
+  assert.equal(unknown.awaiting_provider_reconciliation, true);
+  assert.equal(unknown.can_retry_original, false);
+  await superAdmin.client.fetch(path, { revision: unknown.revision, decision: "retry_original", reason: "Reject unconfirmed retry" }, "POST", 409);
+  await drainBillingWorkers();
+  const calls = () => stripeCallLog.filter(c => c.op === "refunds.create" && c.metadata?.billing_refund_id === refund.id);
+  assert.equal(calls().length, 1);
+  const confirmed = {
+    id: "evt_w58_late_refund_" + randomUUID(), type: "refund.updated", account: ACCT_B, livemode: false, created: t,
+    data: { object: { id: calls()[0]!.ref, metadata: calls()[0]!.metadata, payment_intent: item.session.payment_intent,
+      status: "succeeded", amount: 68, currency: "usd" } },
+  };
+  assert.equal((await sendSignedWebhook(confirmed, WHSEC_B)).status, 200);
+  assert.equal((await sendSignedWebhook(confirmed, WHSEC_B)).status, 200);
+  const result = await read();
+  assert.equal(result.state, "succeeded");
+  assert.equal(result.provider_ref, calls()[0]!.ref);
+  assert.equal(result.awaiting_provider_reconciliation, false);
+  await drainBillingWorkers();
+  assert.equal(calls().length, 1);
+  assert.equal((await pool.query("SELECT refunded_cents FROM receivable_obligations WHERE id=$1", [item.obligation])).rows[0].refunded_cents, 68);
+});
+
+test("T58-14: pending receipts rotate through bounded finance checks instead of starving older sessions", async () => {
+  const batch: Awaited<ReturnType<typeof openBillingCheckout>>[] = [];
+  for (let i=0; i<51; i++) batch.push(await openBillingCheckout(450 + i));
+  const lookup = () => financeStaff.client.fetch("/staff/finance/stripe/reconcile", {});
+  const untouched = await lookup();
+  assert.equal(untouched.body.checked, 50);
+  assert.equal(untouched.body.still_pending, 51);
+  const last = (await pool.query(`SELECT after->>'secondary_cursor' AS cursor FROM audit_events
+    WHERE action='stripe_active_reconcile' ORDER BY at DESC,id DESC LIMIT 1`)).rows[0].cursor;
+  const ordered = batch.sort((x,y) => x.intent.id.localeCompare(y.intent.id));
+  const skipped = ordered[(ordered.findIndex(i => "1:" + i.intent.id === last) + 1) % batch.length]!;
+  const s = skipped.session;
+  providerEvents.set(KEY_B, [{
+    id: "evt_paged_" + randomUUID(), type: "checkout.session.completed", account: ACCT_B, livemode: false,
+    created: Math.floor(Date.now()/1000), data: { object: { id: s.id, amount_total: s.amount_total, currency: s.currency,
+      payment_intent: s.payment_intent, payment_status: "paid", livemode: false, metadata: s.metadata } },
+  }]);
+  const next = await lookup();
+  assert.equal(next.body.checked, 50);
+  assert.equal(next.body.reconciled, 1);
+  assert.equal(next.body.still_pending, 50);
+  assert.equal((await pool.query("SELECT 1 FROM billing_payment_allocations WHERE payment_intent_id=$1",
+    [skipped.intent.id])).rowCount, 1);
+  providerEvents.clear();
 });

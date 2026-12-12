@@ -25,6 +25,7 @@ export function AdminUnifiedReceivablesPanel() {
   const aging = recLoad.data?.receivables_aging ?? {};
   const receipts: Row[] = rfLoad.data?.receipts ?? [];
   const refunds: Row[] = rfLoad.data?.refunds ?? [];
+  const pending: Row[] = rfLoad.data?.pending ?? [];
   const disputes: Row[] = rfLoad.data?.disputes ?? [];
   const fmtCur = (cur: string | undefined, cents: unknown) => cents == null ? label("待核", "Pending") :
     `${cur ?? "USD"} ${(Number(cents) / 100).toFixed(2)}`;
@@ -208,6 +209,29 @@ export function AdminUnifiedReceivablesPanel() {
           </div>
         )}
 
+        {pending.length > 0 && <section style={{ marginTop: 14 }}>
+          <h4>{label("收银台已完成，待原商户确认到账", "Checkout complete, awaiting merchant confirmation")}</h4>
+          <p className="muted">{label("未按到账入账。核对只读取原商户的付款事件，不会扣款。已撤销、过期或重复的到账需另行处理。",
+            "Not booked as receipts. Checking reads the original merchant’s payment events without charging. Canceled, late or duplicate receipts require separate review.")}</p>
+          <Table headers={[label("客户 / 账单", "Customer / statement"), label("原商户", "Merchant"), label("待核金额", "Pending amount"), label("跟进工单", "Case")]}
+            rows={pending.map((p) => [
+              <div key={p.ticket_no}><strong>{p.statement_no}</strong><br/>{p.customer}</div>,
+              p.instance_code, fmtCur(p.currency, p.amount_cents), p.ticket_no,
+            ])} />
+          {rfLoad.data?.can_reconcile && <Action sm run={async () => {
+            setErr("");
+            setNotice("");
+            try {
+              const result = await request("/staff/finance/stripe/reconcile", "POST", {});
+              setNotice(label(`本次共核查 ${result.checked} 笔，确认 ${result.reconciled} 笔，仍待核 ${result.still_pending} 笔。未确认的款项请保留工单。`,
+                `Checked ${result.checked}, confirmed ${result.reconciled}, still pending ${result.still_pending}. Keep unresolved cases open.`));
+              reloadAll();
+            } catch (error) {
+              setErr(error instanceof Error ? error.message : label("主动核对未成功", "Could not reconcile"));
+            }
+          }}>{label("核对 Stripe 待确认收款（需 MFA）", "Check pending Stripe payments (MFA)")}</Action>}
+        </section>}
+
         {(refunds.length > 0 || disputes.length > 0) && (
           <div style={{ marginTop: 14 }}>
             <h4>二次账单原商户退款（{refunds.length}）与争议（{disputes.length}）</h4>
@@ -239,7 +263,23 @@ export function AdminUnifiedReceivablesPanel() {
                         <label>{label("复核依据", "Decision reason")}<textarea name="reason" minLength={3} maxLength={500} required /></label>
                       </Form>
                     </details> : r.state === "requested" ? label("待他人复核", "Awaiting review") :
-                      r.manual_followup_required ? label("需财务跟进", "Finance follow-up") :
+                      r.awaiting_provider_reconciliation ? <Tag key="pending" tone="red">{label("渠道结果未知，须对账，不可重发", "Unknown outcome. Reconcile, do not resend.")}</Tag> :
+                      r.can_retry_original && rfLoad.data?.can_approve_refund && !r.is_requester ?
+                        <details key={r.id}>
+                          <summary>{label("原商户未提交，核对后恢复", "Not sent to merchant · review and resume")}</summary>
+                          <p>{label("此前未取得原商户密钥，退款尚未提交。请先确认密钥恢复，且渠道没有其他在途退款。系统将复查原款余额，仅向原商户提交这笔已批准退款。",
+                            "No original merchant key was available. Confirm access is restored and there is no pending refund at the provider. We’ll check the balance and submit the approved refund only to the original merchant.")}</p>
+                          <Form idempotent label={label("核对并提交原退款（需 MFA）", "Verify and submit original refund (MFA)")} run={async (data, key) => {
+                            await request(`/staff/billing/refunds/${r.id}/decision`, "POST", {
+                              decision: "retry_original", revision: r.revision, reason: String(data.get("reason")).trim(),
+                            }, key);
+                            setNotice(label("退款已排队，仍待原商户确认。", "Refund queued, awaiting original merchant confirmation."));
+                            reloadAll();
+                          }}>
+                            <label>{label("恢复依据", "Reason for resuming")}<textarea name="reason" minLength={3} maxLength={500} required /></label>
+                          </Form>
+                        </details> :
+                      r.manual_followup_required ? label("需财务核对原商户，不可重复提交", "Finance review needed. Do not resubmit.") :
                       r.state === "succeeded" ? fmtCur(r.currency, r.net_cents) : "—",
                 ]),
                 ...disputes.slice(0, 10).map((d) => [

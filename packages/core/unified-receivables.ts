@@ -97,7 +97,7 @@ export const requestBillingRefundSchema = z.object({
 });
 
 export const decideBillingRefundSchema = z.object({
-  decision: z.enum(["approve", "reject"]),
+  decision: z.enum(["approve", "reject", "retry_original"]),
   revision: z.number().int().min(1),
   reason: z.string().trim().min(3).max(500),
 });
@@ -995,6 +995,26 @@ export async function expireDueSecondaryStatements(db: DB): Promise<boolean> {
   return changed || Boolean(sessions.rowCount);
 }
 
+// Resolve only untouched system confirmations. An assigned or edited case belongs to
+// support, and a separate late/duplicate cash case must survive this transition.
+async function resolveProviderConfirmation(db: DB, org: string, evidence:
+    { payment_intent_id: string; reason: "completed_pending_webhook" } |
+    { billing_refund_id: string; reason: "ORIGINAL_MERCHANT_SECRET_MISSING" }, providerRef: string) {
+  const resolved = await db.query<{id: string}>(
+    `UPDATE tickets SET state='resolved', resolved_at=now(), next_action_at=null, revision=revision+1
+     WHERE org_id=$1 AND category='payment_refund' AND assignee_id IS NULL AND state='open' AND revision=1
+       AND merged_into_ticket_id IS NULL AND details @> $2::jsonb
+       AND NOT EXISTS (SELECT 1 FROM ticket_events WHERE ticket_id=tickets.id)
+     RETURNING id`, [org, evidence]);
+  for (const item of resolved.rows) {
+    const proof = { ...evidence, provider_ref: providerRef };
+    await db.query(
+      `INSERT INTO ticket_lifecycle_history(ticket_id,event_type,from_state,to_state,details)
+       VALUES ($1,'confirmed_by_original_merchant','open','resolved',$2::jsonb)`, [item.id, proof]);
+    await audit(db, null, "secondary_provider_confirmation", "tickets", item.id, proof);
+  }
+}
+
 export async function closeSecondaryStripeCheckout(db: DB, id: string) {
   const row = await one(db, "SELECT * FROM billing_payment_intents WHERE id=$1", [id]);
   if (row.state !== "canceled" || row.confirmed_by_server) return;
@@ -1018,13 +1038,17 @@ export async function closeSecondaryStripeCheckout(db: DB, id: string) {
   if (session.status === "complete") {
     // Never invent a receipt timestamp from the worker clock. A verified paid
     // event (not a browser return or a completed-but-unpaid session) must decide.
-    await db.query(
+    await lock(db, "org:" + row.org_id);
+    const pending = await db.query(
       `INSERT INTO tickets (id, public_no, org_id, category, subject, details)
        SELECT $1,$2,$3,'payment_refund','Completed checkout awaiting provider confirmation',$4::jsonb
-       WHERE NOT EXISTS (SELECT 1 FROM billing_payment_intents WHERE id=$5 AND confirmed_by_server)`,
+       WHERE NOT EXISTS (SELECT 1 FROM billing_payment_intents WHERE id=$5 AND confirmed_by_server)
+         AND NOT EXISTS (SELECT 1 FROM tickets WHERE org_id=$3 AND category='payment_refund'
+           AND details->>'reason'='completed_pending_webhook' AND details->>'payment_intent_id'=$5::uuid::text)`,
       [uuid(), code("PAY-"), row.org_id, { payment_intent_id: id, statement_id: row.statement_id,
+        merchant_instance_id: row.merchant_instance_id, amount_cents: row.amount_cents, currency: row.currency,
         reason: "completed_pending_webhook" }, id]);
-    await audit(db, null, "secondary_checkout_pending_webhook", "billing_payment_intent", id);
+    if (pending.rowCount) await audit(db, null, "secondary_checkout_pending_webhook", "billing_payment_intent", id);
     return;
   }
   guard(session.status === "open" || session.status === "expired",
@@ -1455,6 +1479,10 @@ export async function settleSecondaryBillingIntent(
     ],
   );
 
+  if (intent.provider === "stripe") {
+    await resolveProviderConfirmation(db, intent.org_id,
+      { payment_intent_id: intent.id, reason: "completed_pending_webhook" }, params.providerRef);
+  }
   if ((st.state !== "open" && !recoverExpired) || canceledAttempt || isExpired || competingSucceeded || anySettled) {
     const reasonCode = isExpired
       ? "statement_expired_late_payment"
@@ -1931,6 +1959,54 @@ async function reserveSecondaryRefund(
   return { refund: refundRow, allocations: resolvedAllocations };
 }
 
+// There is no automatic replay. Only a proven pre-submission credential outage
+// may be recovered. A timeout, reclaimed lease or an existing provider reference
+// must instead go through external reconciliation, even if a queue was reset.
+const canResumeOriginalRefund = `(
+  r.state='approved' AND r.source='platform' AND r.provider='stripe'
+  AND r.manual_followup_required AND r.manual_followup_reason='ORIGINAL_MERCHANT_SECRET_MISSING'
+  AND r.provider_ref IS NULL AND r.approved_by IS NOT NULL AND r.requested_by<>r.approved_by
+  AND p.confirmed_by_server AND p.state IN ('succeeded','partially_refunded')
+  AND p.provider='stripe' AND p.provider_payment_intent_id LIKE 'pi\\_%' AND p.statement_id=r.statement_id
+  AND p.merchant_instance_id=r.merchant_instance_id AND p.legal_entity_id=r.legal_entity_id
+  AND p.org_id=r.org_id AND p.currency=r.currency
+  AND NOT EXISTS (SELECT 1 FROM billing_refunds br WHERE br.payment_intent_id=p.id AND br.id<>r.id
+    AND br.state='approved')
+  AND NOT EXISTS (SELECT 1 FROM billing_statements bs WHERE bs.id=p.statement_id AND bs.state='disputed')
+  AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.org_id=r.org_id AND t.category='payment_refund'
+    AND t.details->>'payment_intent_id'=p.id::text AND t.details->>'reason' LIKE 'refund_%'
+    AND t.state NOT IN ('closed','resolved'))
+  AND EXISTS (SELECT 1 FROM audit_events a WHERE a.action='billing_refund_manual_followup'
+    AND a.entity_type='billing_refund' AND a.entity_id=r.id AND a.after->>'submission'='not_attempted'
+    AND a.after->>'revision'=r.revision::text AND a.after->>'merchant_instance_id'=r.merchant_instance_id::text)
+  AND (SELECT bool_and(o.processed_at IS NOT NULL AND o.cancelled_at IS NULL AND o.outcome_state='normal'
+    AND o.attempts=0 AND coalesce(o.payload->>'merchant_instance_id','')=r.merchant_instance_id::text
+    AND NOT EXISTS (SELECT 1 FROM worker_execution_audit_logs l WHERE l.outbox_event_id=o.id
+      AND l.event_type NOT IN ('leased','completed')))
+    FROM outbox_events o WHERE o.type='billing.refund_execute' AND o.payload->>'billing_refund_id'=r.id::text)
+)`;
+
+async function verifyRefundRecoveryBalance(db: DB, refundId: string, stripe: Stripe, mode: "test" | "live") {
+  const row = await one(db, `SELECT p.*, r.amount_cents AS requested,
+    (SELECT coalesce(sum(f.amount_cents),0)::int FROM billing_refunds f
+      WHERE f.payment_intent_id=p.id AND f.state='succeeded') AS already_refunded,
+    EXISTS (SELECT 1 FROM billing_refunds f WHERE f.payment_intent_id=p.id AND f.id<>r.id AND f.state='approved')
+      AS other_in_flight
+    FROM billing_refunds r JOIN billing_payment_intents p ON p.id=r.payment_intent_id WHERE r.id=$1`, [refundId]);
+  const pi = await stripe.paymentIntents.retrieve(row.provider_payment_intent_id, { expand: ["latest_charge"] });
+  const charge = typeof pi.latest_charge === "object" ? pi.latest_charge : null;
+  guard(!row.other_in_flight && pi.id === row.provider_payment_intent_id && pi.status === "succeeded" &&
+    pi.livemode === (mode === "live") && pi.amount_received === row.amount_cents &&
+    pi.currency?.toUpperCase() === row.currency && pi.metadata?.billing_intent_id === row.id &&
+    pi.metadata.merchant_instance_id === row.merchant_instance_id && pi.metadata.org_id === row.org_id &&
+    pi.metadata.legal_entity_id === row.legal_entity_id && pi.metadata.billing_statement_id === row.statement_id &&
+    charge?.paid && !charge.disputed && charge.livemode === pi.livemode &&
+    charge.amount === row.amount_cents && charge.currency.toUpperCase() === row.currency &&
+    (typeof charge.payment_intent === "string" ? charge.payment_intent : charge.payment_intent?.id) === pi.id &&
+    charge.amount_refunded === row.already_refunded && row.already_refunded + row.requested <= row.amount_cents,
+    "REFUND_NOT_ALLOWED", "Verify the original payment, disputes and provider refund balance before retrying.", 409);
+}
+
 export async function executeSecondaryBillingRefund(db: DB, refundId: string) {
   const pre = await one<{ org_id: string }>(db, `SELECT org_id FROM billing_refunds WHERE id = $1`, [refundId]);
   await lock(db, `org:${pre.org_id}`);
@@ -1950,9 +2026,16 @@ export async function executeSecondaryBillingRefund(db: DB, refundId: string) {
     intent_provider_pi: string | null;
     intent_provider_ref: string | null;
     intent_provider_data: Record<string, unknown>;
+    legal_entity_id: string;
+    intent_environment: string;
+    revision: number;
+    resumed: boolean;
   }>(
     db,
-    `SELECT r.*, bpi.provider_payment_intent_id AS intent_provider_pi,
+    `SELECT r.*, bpi.environment AS intent_environment,
+            EXISTS (SELECT 1 FROM audit_events a WHERE a.entity_type='billing_refund' AND a.entity_id=r.id
+              AND a.action='resume_secondary_billing_refund' AND a.after->>'revision'=r.revision::text) AS resumed,
+            bpi.provider_payment_intent_id AS intent_provider_pi,
             bpi.provider_ref AS intent_provider_ref, bpi.provider_data AS intent_provider_data
      FROM billing_refunds r
      JOIN billing_payment_intents bpi ON bpi.id = r.payment_intent_id
@@ -2008,13 +2091,17 @@ export async function executeSecondaryBillingRefund(db: DB, refundId: string) {
       );
       await audit(db, null, "billing_refund_manual_followup", "billing_refund", r.id, {
         merchant_instance_id: r.merchant_instance_id,
-        reason: reasonText,
+        reason: reasonText, submission: "not_attempted", revision: r.revision + 1,
       });
       return one(db, `SELECT * FROM billing_refunds WHERE id = $1`, [r.id]);
     }
+    guard(creds.merchantInstanceId === r.merchant_instance_id && creds.legalEntityId === r.legal_entity_id &&
+      creds.mode && creds.mode === stripeCheckoutMode(r.intent_provider_ref) && creds.environment === r.intent_environment,
+      "ORIGINAL_MERCHANT_UNAVAILABLE", "Original merchant or payment environment no longer matches.", 409);
     const pi = r.intent_provider_pi;
     guard(typeof pi === "string" && pi.startsWith("pi_"), "PAYMENT_REFERENCE_MISSING", "Missing original Stripe payment_intent.", 409);
     const stripe = createStripeClient(creds.key, { timeout: 10_000, maxNetworkRetries: 1 });
+    if (r.resumed) await verifyRefundRecoveryBalance(db, r.id, stripe, creds.mode);
     const created = await stripe.refunds.create(
       {
         payment_intent: pi,
@@ -2086,6 +2173,10 @@ async function applySecondaryRefundOutcome(
     return updated;
   }
 
+  if (providerRef) {
+    await resolveProviderConfirmation(db, updated.org_id,
+      { billing_refund_id: refundId, reason: "ORIGINAL_MERCHANT_SECRET_MISSING" }, providerRef);
+  }
   const refAllocs = (
     await db.query<{ obligation_id: string; allocated_cents: number }>(
       `SELECT obligation_id, allocated_cents FROM billing_refund_allocations WHERE refund_id = $1 ORDER BY obligation_id`,
@@ -2156,9 +2247,18 @@ export async function approveOrRejectSecondaryBillingRefund(
     state: string;
     requested_by: string | null;
     revision: number;
-  }>(db, `SELECT * FROM billing_refunds WHERE id = $1 FOR UPDATE`, [refundId]);
+    can_retry_original: boolean;
+    legal_entity_id: string;
+    intent_environment: string;
+    intent_session: string;
+  }>(db, `SELECT r.*, p.environment AS intent_environment, p.provider_ref AS intent_session,
+           ${canResumeOriginalRefund} AS can_retry_original
+    FROM billing_refunds r JOIN billing_payment_intents p ON p.id=r.payment_intent_id
+    WHERE r.id=$1 FOR UPDATE OF r`, [refundId]);
 
-  guard(r.state === "requested", "REFUND_NOT_ALLOWED", `Refund in state '${r.state}' cannot be reviewed.`, 409);
+  const resume = input.decision === "retry_original";
+  guard(resume ? r.can_retry_original : r.state === "requested", "REFUND_NOT_ALLOWED",
+    `Refund in state '${r.state}' cannot be reviewed or resumed.`, 409);
   guard(r.revision === input.revision, "VERSION_CONFLICT", "Refund record changed; reload and retry.", 409);
   guard(
     r.requested_by !== actor.id,
@@ -2197,7 +2297,20 @@ export async function approveOrRejectSecondaryBillingRefund(
     409,
   );
 
-  const approved = await one(
+  if (resume) {
+    const creds = await resolveMerchantStripeCredentials(db, {
+      merchantInstanceId: r.merchant_instance_id, forNewCheckout: false,
+    });
+    guard(!isDemo() && creds.available && creds.key && creds.mode && creds.merchantInstanceId === r.merchant_instance_id &&
+      creds.legalEntityId === r.legal_entity_id && creds.mode === stripeCheckoutMode(r.intent_session) &&
+      creds.environment === r.intent_environment,
+      "ORIGINAL_MERCHANT_UNAVAILABLE", "Restore original merchant access before resuming the refund.", 409);
+    await verifyRefundRecoveryBalance(db, r.id,
+      createStripeClient(creds.key, { timeout: 10_000, maxNetworkRetries: 1 }), creds.mode);
+  }
+  const approved = resume ? await one(db,
+    `UPDATE billing_refunds SET manual_followup_required=false,manual_followup_reason=null,
+       revision=revision+1,updated_at=now() WHERE id=$1 RETURNING *`, [r.id]) : await one(
     db,
     `UPDATE billing_refunds SET state = 'approved', approved_by = $2, revision = revision + 1, updated_at = now()
      WHERE id = $1 RETURNING *`,
@@ -2207,9 +2320,9 @@ export async function approveOrRejectSecondaryBillingRefund(
     `INSERT INTO outbox_events (type, payload) VALUES ('billing.refund_execute', $1::jsonb)`,
     [canonicalJson({ billing_refund_id: r.id, merchant_instance_id: r.merchant_instance_id })],
   );
-  await audit(db, actor, "approve_secondary_billing_refund", "billing_refund", r.id, {
+  await audit(db, actor, resume ? "resume_secondary_billing_refund" : "approve_secondary_billing_refund", "billing_refund", r.id, {
     merchant_instance_id: r.merchant_instance_id,
-    reason: input.reason,
+    reason: input.reason, revision: approved.revision,
   });
   const allocObs = (
     await db.query<{ obligation_id: string }>(
@@ -2958,14 +3071,20 @@ export async function listStaffSecondaryRefundsAndDisputes(db: DB, actor: Actor)
     await db.query(
       `SELECT r.*, m.instance_code, s.statement_no, org.name AS customer,
               p.reconciliation_reason, cash.net_cents, cash.fee_cents, cash.settled_at,
-              (r.requested_by=$1) AS is_requester
+              (r.requested_by=$1) AS is_requester,
+              coalesce(${canResumeOriginalRefund}, false) AS can_retry_original,
+              r.state='approved' AND r.provider_ref IS NULL AND EXISTS (
+                SELECT 1 FROM outbox_events job WHERE job.type='billing.refund_execute'
+                  AND job.payload->>'billing_refund_id'=r.id::text AND job.outcome_state='unknown_outcome'
+              ) AS awaiting_provider_reconciliation
        FROM billing_refunds r
        JOIN billing_payment_intents p ON p.id=r.payment_intent_id
        JOIN organizations org ON org.id=r.org_id
        LEFT JOIN payment_cash_movements cash ON cash.source_kind='billing_refund_id' AND cash.source_id=r.id
        JOIN merchant_instances m ON m.id = r.merchant_instance_id
        JOIN billing_statements s ON s.id = r.statement_id
-       ORDER BY (r.state='requested') DESC, r.created_at DESC LIMIT 150`, [actor.id],
+       ORDER BY awaiting_provider_reconciliation DESC,
+         (r.state='requested' OR r.manual_followup_required) DESC, r.created_at DESC LIMIT 150`, [actor.id],
     )
   ).rows;
   const disputes = (
@@ -2977,8 +3096,18 @@ export async function listStaffSecondaryRefundsAndDisputes(db: DB, actor: Actor)
        ORDER BY d.created_at DESC LIMIT 100`,
     )
   ).rows;
+  const pending = (await db.query(
+    `SELECT s.statement_no,m.instance_code,org.name AS customer,p.currency,p.amount_cents,
+            t.public_no AS ticket_no,t.created_at
+     FROM tickets t JOIN billing_payment_intents p ON t.details->>'payment_intent_id'=p.id::text AND t.org_id=p.org_id
+     JOIN billing_statements s ON s.id=p.statement_id JOIN merchant_instances m ON m.id=p.merchant_instance_id
+     JOIN organizations org ON org.id=p.org_id
+     WHERE t.category='payment_refund' AND t.details->>'reason'='completed_pending_webhook'
+       AND t.state NOT IN ('resolved','closed') AND NOT p.confirmed_by_server
+     ORDER BY t.created_at DESC LIMIT 50`)).rows;
   return {
-    receipts, refunds, disputes,
+    receipts, refunds, disputes, pending,
+    can_reconcile: actor.roles.some(role => role === "finance" || role === "super_admin"),
     can_request_refund: access.permissions.includes("finance.refund_request"),
     can_approve_refund: access.permissions.includes("finance.refund_approve"),
   };
