@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { resolvePortalRoute } from "./packages/core/portal-routes";
+import { knownLegacyEntry } from "./app/legacy-entry";
 
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
@@ -9,6 +10,7 @@ export async function proxy(request: NextRequest) {
     pathname === "/" ||
     pathname === "/estimate" ||
     pathname === "/zh/estimate" ||
+    knownLegacyEntry(pathname) ||
     pathname === "/gone" ||
     pathname === "/robots.txt" ||
     pathname === "/sitemap.xml" ||
