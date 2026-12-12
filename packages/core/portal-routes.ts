@@ -190,7 +190,7 @@ for(const [paths,route] of [
   [["/admin/media"],{area:"admin",view:"admin-media"}],
   [["/admin/tickets","/admin/support"],{area:"admin",view:"staff-tickets"}],
   [["/admin/operations"],{area:"admin",view:"operations"}],
-  [["/admin/setup","/admin/catalog","/admin/categories","/admin/templates","/admin/dispositions","/admin/refunds","/admin/payments","/admin/incidents","/admin/config","/admin/legal","/admin/users","/admin/invitations","/admin/roles","/admin/settings/regions","/admin/warehouses","/admin/workstations","/admin/devices"],{area:"admin",view:"admin"}],
+  [["/admin/setup","/admin/catalog","/admin/categories","/admin/templates","/admin/settings/templates","/admin/dispositions","/admin/refunds","/admin/payments","/admin/incidents","/admin/config","/admin/legal","/admin/users","/admin/invitations","/admin/roles","/admin/settings/regions","/admin/warehouses","/admin/workstations","/admin/devices"],{area:"admin",view:"admin"}],
   [["/admin/golden-samples"],{area:"admin",view:"admin"}],
   [["/admin/shipping-rates"],{area:"admin",view:"admin-shipping-rates"}],
   [["/admin/storage-policy"],{area:"admin",view:"admin-storage-policy"}],

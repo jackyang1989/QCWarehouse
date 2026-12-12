@@ -65,6 +65,17 @@ test("TASK-180A: ordinary roles cannot bypass direct admin routes or LIF-004 pri
   }
   const settingsRoute = resolvePortalRoute("/admin/settings")!;
   assert.equal(canOpenStaffPage("/admin/settings", settingsRoute, ["template_admin"]), true);
+  const inspectionReview=resolvePortalRoute("/admin/templates")!;
+  const authorWorkspace=resolvePortalRoute("/admin/settings/templates")!;
+  const specificTemplatePath="/admin/templates/11111111-1111-4111-8111-111111111111";
+  const specificTemplate=resolvePortalRoute(specificTemplatePath)!;
+  assert.equal(canOpenStaffPage("/admin/templates",inspectionReview,["reviewer"]),true);
+  assert.equal(canOpenStaffPage("/admin/settings/templates",authorWorkspace,["template_admin"]),true);
+  assert.equal(canOpenStaffPage("/admin/settings/templates",authorWorkspace,["receiver"]),false);
+  assert.equal(canOpenStaffPage(specificTemplatePath,specificTemplate,["template_admin"]),true);
+  assert.equal(canOpenStaffPage(specificTemplatePath,specificTemplate,["reviewer"]),true);
+  assert.equal(canOpenStaffPage(specificTemplatePath,specificTemplate,["finance"]),false);
+
 
   // Align ADMIN_DIRECT_ROUTE_ROLES parity on /admin/customers and /admin/inspections
   const customersRoute = resolvePortalRoute("/admin/customers")!;
