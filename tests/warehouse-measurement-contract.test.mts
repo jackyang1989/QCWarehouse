@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { inspectionFocusTarget } from "../app/warehouse-inspection-focus";
 import { evaluateBenchmarkMeasurement, parseMeasurementSelection } from "../packages/core/measurement-execution";
 
 test("QC-AUD-010: archived methods and asymmetric limits determine the signed deviation in the actual unit", () => {
@@ -42,4 +43,35 @@ test("QC-AUD-011: disallow ambiguous selection, customer-supplied method, empty 
   for (const invalid of [null, { ...s, mode: "prefix" }, { ...s, point_ids: [] }, { ...s, point_ids: ["a1", "a1", "a3"] },
     { ...s, method_en: "custom" }, { ...s, template_version_id: undefined },
   ]) assert.throws(() => parseMeasurementSelection(invalid), { code: "MEASUREMENT_SCOPE_UNAVAILABLE" });
+});
+
+test("H08: navigation uses the exact sample and check, including distinct SVG IDs and reinspection keys", () => {
+  const groups = ["main", "measurement", "sample-b"].map(id => ({
+    member: { id }, checks: [{ key: "chest_width" }, { key: "sleeve_width" }],
+  }));
+  for (const [component, point_id] of [["main", "P01"], ["measurement", "chest_width"], ["sample-b", "P02"]]) {
+    const point = { component, point_id, check_key: "chest_width" };
+    assert.deepEqual(inspectionFocusTarget(true, point, groups),
+      { pointId: point_id, rowKey: component + ":chest_width" });
+  }
+});
+
+test("H08: a read-only, unavailable or ambiguous binding cannot redirect to a sibling reading", () => {
+  const target = { point_id: "front", component: "sample-b", check_key: "width" };
+  const sample = { member: { id: "sample-b" }, checks: [{ key: "width" }] };
+  const other = { member: { id: "sample-a" }, checks: [{ key: "width" }] };
+  assert.equal(inspectionFocusTarget(false, target, [sample, other]), null);
+  assert.equal(inspectionFocusTarget(true, undefined, [sample]), null);
+  assert.equal(inspectionFocusTarget(true, { ...target, component: "" }, [sample]), null);
+  assert.equal(inspectionFocusTarget(true, { ...target, component: "sample-b:top" }, [
+    { ...sample, checks: [{ key: "top:width" }] },
+    { ...sample, member: { id: "sample-b:top" } },
+  ]), null);
+  for (const groups of [
+    [other], [sample, sample],
+    [other, { ...sample, checks: [{ key: "front" }] }],
+    [other, { ...sample, checks: [{ key: "width" }, { key: "width" }] }],
+    [other, { ...sample, member: { ...sample.member, is_reference: true } }],
+    [other, { ...sample, checks: [{ key: "width", limit_en: "visual check" }] }],
+  ]) assert.equal(inspectionFocusTarget(true, target, groups), null);
 });

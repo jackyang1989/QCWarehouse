@@ -1,11 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { normalizeLocaleTag, toLegacyDbLocale } from "../packages/core/locale-contract";
 import { sanitizeSvgPure } from "../packages/core/svg-sanitizer-pure";
 import { EvidencePhotoEditorModal } from "./evidence-photo-editor";
 import { PaidScopeRecovery } from "./warehouse-paid-scope-recovery";
+import { inspectionFocusTarget } from "./warehouse-inspection-focus";
 import { OperationNotes } from "./operation-notes";
 import { PcCaptureConsole } from "./pc-capture-console";
 import { useLocale } from "./locale-context";
@@ -172,7 +173,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   const { data, error, reload } = useLoad(`/staff/inspection-tasks/${id}`);
   const storageKey = `qcw_wb_queue_${actor?.id ?? "staff"}_${id}`;
 
-  const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
+  const [selectedPoint, setSelectedPoint] = useState<{ taskId: string; pointId: string; rowKey: string } | null>(null);
+  const selectedPointId = selectedPoint?.taskId === id ? selectedPoint.pointId : null;
+  const [focusRequest, setFocusRequest] = useState<typeof selectedPoint>(null);
   const [editingEvidenceId, setEditingEvidenceId] = useState<string | null>(null);
   const [editorMediaList, setEditorMediaList] = useState<Row[]>([]);
   const [activeViewKey, setActiveViewKey] = useState<string | null>(null);
@@ -198,7 +201,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [offlineStore, setOfflineStore] = useState<OfflineQueueStore>(() => readOfflineQueue(storageKey));
 
-  const rightInputRefs = useRef<Record<string, HTMLInputElement | HTMLSelectElement | null>>({});
+  const rightInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   useEffect(() => {
     setOfflineStore(readOfflineQueue(storageKey));
@@ -231,30 +234,19 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   const writable = Boolean(data?.can_resume && !paidScopeBlocked && actor.roles?.includes("inspector"));
   const canStart = Boolean(data?.can_claim && actor.roles?.includes("inspector"));
 
-  const focusRightCheck = useCallback((pointId: string, checkKey?: string | null) => {
-    setSelectedPointId(pointId);
-    const keyCandidates = [
-      checkKey ? `main:${checkKey}` : "",
-      `main:${pointId}`,
-      checkKey ?? "",
-      pointId,
-    ].filter(Boolean);
-    for (const k of keyCandidates) {
-      const el = rightInputRefs.current[k];
-      if (el) {
-        el.focus();
-        el.scrollIntoView({ block: "center", behavior: "smooth" });
-        return;
-      }
-    }
-    const matchingKey = Object.keys(rightInputRefs.current).find((k) =>
-      k.endsWith(`:${checkKey ?? pointId}`) || k.endsWith(`:${pointId}`),
-    );
-    if (matchingKey && rightInputRefs.current[matchingKey]) {
-      rightInputRefs.current[matchingKey]?.focus();
-      rightInputRefs.current[matchingKey]?.scrollIntoView({ block: "center", behavior: "smooth" });
-    }
-  }, []);
+  // A filter change mounts the input in the same commit. Never leave a
+  // deferred jump armed across a task switch, read-only view or later edit.
+  useLayoutEffect(() => {
+    if (!focusRequest) return;
+    setFocusRequest(null);
+    if (!writable || focusRequest.taskId !== id || data?.id !== id) return;
+    const input = rightInputRefs.current[focusRequest.rowKey];
+    if (!input?.isConnected || input.disabled || input.readOnly) return;
+    input.focus({ preventScroll: true });
+    if (document.activeElement !== input) return;
+    setSelectedPoint(focusRequest);
+    input.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [focusRequest, id, data?.id, writable]);
 
   const persistAutosavePayload = useCallback(
     async (resultsPayload: Array<Record<string, unknown>>, cameraPresetOverride?: string | null) => {
@@ -331,6 +323,21 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   if (!data) return <div className="panel">{say("正在加载专业三栏质检台…", "Loading inspection workbench…")}</div>;
 
   const allChecks: Row[] = Array.isArray(data.content?.checks) ? data.content.checks : [];
+  const checkGroups: { member: Row; checks: Row[] }[] = (data.components ?? []).map((member: Row) => ({
+    member,
+    checks: allChecks.filter(c => {
+      const scopedModule = data.grouped_check_modules?.[c.key];
+      if (data.group_id) return !scopedModule || (!member.is_reference && member.assigned_modules?.includes(scopedModule));
+      return !c.component || c.component === member.id;
+    }),
+  }));
+  function focusRightCheck(point: Row | undefined, qaReturn = false) {
+    const target = inspectionFocusTarget(writable && data?.id === id, point, checkGroups);
+    if (!target) return;
+    if (qaReturn) setCheckFilter("issue");
+    else if (!rightInputRefs.current[target.rowKey]) setCheckFilter("all");
+    setFocusRequest({ taskId: id, ...target });
+  }
   const translationsByResult = new Map<string, Row>();
   for (const tr of Array.isArray(data.result_translations) ? data.result_translations : []) {
     translationsByResult.set(String(tr.result_id), tr);
@@ -551,11 +558,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
             {returned&&<strong>{" · "}{pending?say("QA 退回","Returned by QA"):say("已补录","New reading saved")}</strong>}
             {pending&&writable&&<button type="button" className="button sm" style={{margin:"4px 6px"}}
               aria-label={say(`重测 ${name} 并补拍原图`,`Repeat ${name} and attach its new original photo`)}
-              onClick={()=>{
-                // Reopen the target if the operator was filtering recorded work.
-                setCheckFilter("issue");
-                requestAnimationFrame(()=>focusRightCheck(p.key,p.key));
-              }}>{say("定位到实测与照片","Go to reading and photo")}</button>}
+              onClick={() => focusRightCheck(pointsState.find(ps =>
+                ps.check_key === p.key && ps.component === check.component), true)}
+            >{say("定位到实测与照片","Go to reading and photo")}</button>}
           </div>;
         })}
       </div>}
@@ -809,7 +814,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                       )}
 
                       {viewPoints.map((pt: Row) => {
-                        const stateRow = pointsStateMap.get(String(pt.point_id));
+                        const stateRow = pointsState.find(ps => ps.point_id === pt.point_id &&
+                          (!pt.check_item_code || ps.check_key === pt.check_item_code));
                         const statusKey = String(stateRow?.tolerance_status ?? "pending");
                         const strokeColor = TOLERANCE_COLORS[statusKey] ?? "#64748b";
                         const isSelected = selectedPointId === pt.point_id;
@@ -821,7 +827,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                           <g
                             key={String(pt.point_id)}
                             style={{ cursor: "pointer" }}
-                            onClick={() => focusRightCheck(String(pt.point_id), pt.check_item_code)}
+                            onClick={() => focusRightCheck(stateRow)}
                           >
                             <title>{pt.point_id} · {pointLabel}{reading}</title>
                             <line
@@ -880,7 +886,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                         type="button"
                         className={selectedPointId === ps.point_id ? "button sm primary" : "button sm"}
                         style={{ display: "flex", justifyContent: "space-between", textAlign: "left" }}
-                        onClick={() => focusRightCheck(String(ps.point_id), ps.check_key)}
+                        onClick={() => focusRightCheck(ps)}
                       >
                         <span>
                           {data.reinspection && !currentView && !diagramPoints.length && ps.point_id===ps.check_key
@@ -1014,12 +1020,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
               )}
             </div>
 
-            {(data.components ?? []).map((m: Row) => {
-              const compChecks = allChecks.filter(c => {
-                const scopedModule = data.grouped_check_modules?.[c.key];
-                if (data.group_id) return !scopedModule || (!m.is_reference && m.assigned_modules?.includes(scopedModule));
-                return !c.component || c.component === m.id;
-              });
+            {checkGroups.map(({ member: m, checks: compChecks }) => {
               return (
                 <div key={String(m.id)} style={{ marginBottom: 14 }}>
                   <h3 style={{ margin: "4px 0 8px" }}>{m.id === "main" || data.reinspection&&m.id==="measurement" ? data.item_code ?? (data.reinspection?say("实物身份待核实","Item identity not verified"):say("实物主体", "Main sample"))
@@ -1069,7 +1070,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                         style={{
                           marginBottom: 10,
                           borderLeft: `4px solid ${TOLERANCE_COLORS[tolStatus] ?? "#94a3b8"}`,
-                          background: selectedPointId === pointState?.point_id ? "#eff6ff" : undefined,
+                          background: selectedPoint?.taskId === id && selectedPoint.rowKey === rowKey ? "#eff6ff" : undefined,
                         }}
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
