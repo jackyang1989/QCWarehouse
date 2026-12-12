@@ -139,6 +139,30 @@ function parseExifDate(exifBuffer?: Buffer): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
+type EvidenceImageGeometry={width:number;height:number;exif_orientation:number|null;
+  display_width:number;display_height:number;thumbnail_width:number;thumbnail_height:number};
+
+function sourceGeometry(width:number,height:number,orientation:number|null,thumbWidth:number,thumbHeight:number):EvidenceImageGeometry {
+  const swap=orientation!==null && orientation>=5 && orientation<=8;
+  return {width,height,exif_orientation:orientation,display_width:swap?height:width,display_height:swap?width:height,
+    thumbnail_width:thumbWidth,thumbnail_height:thumbHeight};
+}
+
+// Keep the original coordinate frame and its display/thumbnail sizes separate.
+// Use the immutable completion receipt for the actual derivative dimensions;
+// no assumptions or retroactive metadata about old media.
+async function storedSourceGeometry(db:DB,m:{id:string;kind:string;task_id:string|null;storage_object_id:string|null;
+  sha256:string;width:number|null;height:number|null;exif_orientation:number|null}) {
+  if(!m.task_id || m.kind!=="shot" || !m.storage_object_id || !m.width || !m.height) return {};
+  const receipt=(await db.query<{w:number;h:number}>(`select (a.after->>'thumbnail_width')::int w,
+      (a.after->>'thumbnail_height')::int h from audit_events a
+      where a.entity_id=$1 and a.entity_type='media_assets' and a.action='complete_media_upload'
+        and a.after->>'sha256'=$2 and a.after ? 'thumbnail_width' and a.after ? 'thumbnail_height'
+      order by a.at desc,a.id desc limit 1`,[m.id,m.sha256])).rows[0];
+  if(!receipt) return {};
+  return sourceGeometry(m.width,m.height,m.exif_orientation,receipt.w,receipt.h);
+}
+
 export async function processImageBytes(bytes: Buffer) {
   let fullData: Buffer;
   let thumbData: Buffer;
@@ -146,6 +170,7 @@ export async function processImageBytes(bytes: Buffer) {
   let height: number | null = null;
   let capturedAt: Date | null = null;
   let sourceFormat: string | undefined;
+  let native:EvidenceImageGeometry;
   try {
     const base = sharp(bytes, { limitInputPixels: 30_000_000 });
     const meta = await base.metadata();
@@ -159,14 +184,18 @@ export async function processImageBytes(bytes: Buffer) {
     fullData = fullResult.data;
     width = fullResult.info.width ?? meta.width ?? null;
     height = fullResult.info.height ?? meta.height ?? null;
-    thumbData = await sharp(fullData, { limitInputPixels: 30_000_000 })
+    const preview = await sharp(fullData, { limitInputPixels: 30_000_000 })
       .resize({ width: 800, height: 800, fit: "inside", withoutEnlargement: true })
       .jpeg({ quality: 82 })
-      .toBuffer();
+      .toBuffer({resolveWithObject:true});
+    thumbData=preview.data;
+    const orientation=meta.orientation;
+    native=sourceGeometry(meta.width,meta.height,
+      orientation && orientation>=1 && orientation<=8 ? orientation : null,preview.info.width,preview.info.height);
   } catch {
     throw new Problem("FILE_INVALID", "Upload a valid raster image.", 422);
   }
-  return { fullData, thumbData, width, height, capturedAt, sourceFormat };
+  return { fullData, thumbData, width, height, capturedAt, sourceFormat, native };
 }
 
 const repeatPurpose="report_reinspection_photo";
@@ -426,7 +455,7 @@ export async function putMediaStaging(
 
 export async function completeMediaUpload(db: DB, actor: Actor, mediaId: string) {
   const m = await one<{
-    org_id:string|null; reinspection:boolean;
+    org_id:string|null; reinspection:boolean; exif_orientation:number|null;
     task_id:string|null; item_id:string|null; order_id:string|null; component:string|null;
     point_code:string|null; shot_code:string|null; result_id:string|null; package_id:string|null;
     id: string;
@@ -460,6 +489,7 @@ export async function completeMediaUpload(db: DB, actor: Actor, mediaId: string)
       height: m.height,
       thumb_key: m.thumb_key,
       captured_at: m.captured_at,
+      ...await storedSourceGeometry(db,m),
     };
   }
   guard(m.status === "pending", "MEDIA_REJECTED", "This media upload was rejected.", 422);
@@ -552,6 +582,7 @@ export async function completeMediaUpload(db: DB, actor: Actor, mediaId: string)
   }
   await db.query("delete from private_files where key=$1", [stagingKey]);
 
+  const geometry=m.reinspection?processed.native:{width:processed.width,height:processed.height};
   const updated = await one<{
     id: string;
     status: string;
@@ -563,17 +594,17 @@ export async function completeMediaUpload(db: DB, actor: Actor, mediaId: string)
   }>(
     db,
     `update media_assets
-     set status='ready', mime=$7, size_bytes=$2, width=$3, height=$4, thumb_key=$5, captured_at=coalesce($6,captured_at)
+     set status='ready', mime=$7, size_bytes=$2, width=$3, height=$4, thumb_key=$5, captured_at=coalesce($6,captured_at), exif_orientation=$8
      where id=$1
      returning id, status, sha256, width, height, thumb_key, captured_at`,
-    [mediaId, storedBytes.length, processed.width, processed.height, thumbKey, processed.capturedAt, storedMime]
+    [mediaId, storedBytes.length, geometry.width, geometry.height, thumbKey, processed.capturedAt, storedMime,
+      m.reinspection?processed.native.exif_orientation:null]
   );
   await audit(db, actor, "complete_media_upload", "media_assets", mediaId, {
     sha256: m.sha256,
-    width: processed.width,
-    height: processed.height,
+    ...geometry,
   });
-  return updated;
+  return {...updated,...geometry};
 }
 
 export async function cleanupStaleMediaUploads(db: DB) {
@@ -600,6 +631,7 @@ export async function authorizeMediaRead(db: DB, actor: Actor, id: string) {
     org_id: string | null;
     package_id: string | null;
     shipment_id: string | null;
+    exif_orientation:number|null;
     task_id: string | null;
     result_id: string | null;
     shot_code: string | null;
@@ -878,6 +910,7 @@ export async function createMediaReadUrl(db: DB, actor: Actor, id: string) {
     width: m.width,
     height: m.height,
     captured_at: m.captured_at,
+    ...await storedSourceGeometry(db,m),
   };
 }
 

@@ -908,9 +908,9 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   await operator.client.fetch("/staff/reports/business/one-click-submit",{
     order_line_id:revOrd.lineId, report_kind:"product_inspection",reinspection_case_id:caseId,force_refreeze:true,
   },"POST",409);
-  const bytes = await sharp({create:{width:1200,height:900,channels:3,background:"#d4e4e7"}})
+  const bytes = await sharp({create:{width:3200,height:2000,channels:3,background:"#d4e4e7"}})
     .composite([{input:Buffer.from('<svg width="950" height="220"><text x="35" y="90" font-size="30">Synthetic W60 | chest width | 54.8 cm</text></svg>')}])
-    .jpeg().toBuffer();
+    .withMetadata({orientation:6}).jpeg().toBuffer();
   const digest=createHash("sha256").update(bytes).digest("hex");
   const evidenceInput={kind:"shot",mime:"image/jpeg",size_bytes:bytes.length,sha256:digest,task_id:jobId,component:"measurement",point_code:"chest_width"};
   await approver.client.fetch("/media/upload-url",evidenceInput,"POST",403);
@@ -932,6 +932,7 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   // staging input or lose the stable identity needed to retry this same ticket.
   const binding=async()=>(await pool.query(`select m.status,m.storage_object_id,m.thumb_storage_object_id,
     so.status original,thumb.status thumbnail,so.object_key,so.verified_sha256,so.org_id,so.visibility,
+    thumb.object_key thumb_object_key,thumb.verified_sha256 thumb_sha,m.width,m.height,m.exif_orientation,
     exists(select 1 from private_files f where f.key='staging/media/'||m.id::text) staged,
     exists(select 1 from private_files f where f.key in(m.object_key,m.thumb_key)) permanent_local
     from media_assets m join storage_objects so on so.id=m.storage_object_id
@@ -959,7 +960,12 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   assert.equal(verified.original,"ready");assert.equal(verified.thumbnail,"ready");
   assert.equal(verified.visibility,"private");assert.equal(verified.org_id,custA.orgId);
   assert.equal(verified.verified_sha256,digest);assert.equal(verified.staged,false);assert.equal(verified.permanent_local,false);
-  assert.equal((await operator.client.fetch(mediaCompletion,{})).body.id,upload.media_id);
+  const replay=(await operator.client.fetch(mediaCompletion,{})).body;
+  assert.equal(replay.id,upload.media_id);
+  const receipts=await pool.query(`select after from audit_events where entity_type='media_assets'
+    and entity_id=$1 and action='complete_media_upload'`,[upload.media_id]);
+  assert.equal(receipts.rows.length,1);
+  assert.deepEqual([verified.width,verified.height,verified.exif_orientation],[3200,2000,6]);
   assert.deepEqual(await binding(),verified);assert.equal(s3Store.get(originalKey)!.versionId,remote.versionId);
   for(const id of [verified.storage_object_id,verified.thumb_storage_object_id]) {
     for(const access of ["stream","access"]) {
@@ -969,8 +975,35 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   assert.equal(original.status,"ready");
   const photo="/media/"+upload.media_id;
   for(const denied of [support,otherInspector.client,custA.client]) await denied.fetch(photo+"/url",undefined,"GET",404);
-  const readUrl=new URL((await reviewerA.client.fetch(photo+"/url")).body.url);
+  const signedPhoto=(await reviewerA.client.fetch(photo+"/url")).body;
+  for (const receipt of [original,replay,signedPhoto,receipts.rows[0].after]) {
+    assert.equal(receipt.sha256,digest);
+    assert.deepEqual([receipt.width,receipt.height,receipt.exif_orientation,receipt.display_width,receipt.display_height,
+      receipt.thumbnail_width,receipt.thumbnail_height],[3200,2000,6,2000,3200,500,800]);
+  }
+  const readUrl=new URL(signedPhoto.url);
+  const thumbUrl=new URL(signedPhoto.thumb_url);
+  const originalRead=(await reviewerA.client.fetchRaw(photo+readUrl.search)).buffer;
+  assert.deepEqual(originalRead,bytes);
+  const rawMeta=await sharp(originalRead).metadata();
+  assert.deepEqual([rawMeta.width,rawMeta.height,rawMeta.orientation],[3200,2000,6]);
+  assert.equal(createHash("sha256").update(originalRead).digest("hex"),digest);
+  const thumbRead=(await reviewerA.client.fetchRaw(photo+thumbUrl.search)).buffer;
+  const thumbMeta=await sharp(thumbRead).metadata();
+  assert.deepEqual([thumbMeta.width,thumbMeta.height,thumbMeta.orientation],[500,800,undefined]);
+  assert.equal(createHash("sha256").update(thumbRead).digest("hex"),verified.thumb_sha);
+  assert.notEqual(verified.thumb_sha,digest);
+  const thumbRemoteKey=BUCKET+"/"+verified.thumb_object_key;
+  const thumbRemote=s3Store.get(thumbRemoteKey)!;
+  assert.deepEqual(thumbRead,thumbRemote.body);
+  s3Store.delete(thumbRemoteKey);
+  await reviewerA.client.fetchRaw(photo+thumbUrl.search,undefined,"GET",404);
+  const wrongThumb=Buffer.from(thumbRead);wrongThumb[wrongThumb.length-1]^=1;
+  s3Store.set(thumbRemoteKey,{...thumbRemote,body:wrongThumb});
+  await reviewerA.client.fetchRaw(photo+thumbUrl.search,undefined,"GET",502);
   assert.deepEqual((await reviewerA.client.fetchRaw(photo+readUrl.search)).buffer,bytes);
+  s3Store.set(thumbRemoteKey,thumbRemote);
+  assert.deepEqual((await reviewerA.client.fetchRaw(photo+thumbUrl.search)).buffer,thumbRead);
   s3Store.delete(originalKey);
   await reviewerA.client.fetchRaw(photo+readUrl.search,undefined,"GET",404);
   s3Store.set(originalKey,{...remote,body:damaged});
@@ -978,9 +1011,12 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   s3Store.set(originalKey,remote);
   assert.deepEqual((await reviewerA.client.fetchRaw(photo+readUrl.search)).buffer,bytes);
   const moved=await createStaff(["reviewer"],"transferred-60",[wh1Id],true);
-  const oldUrl=new URL((await moved.client.fetch(photo+"/url")).body.url);
+  const oldSigned=(await moved.client.fetch(photo+"/url")).body;
+  const oldUrl=new URL(oldSigned.url);
+  const oldThumb=new URL(oldSigned.thumb_url);
   await pool.query("update staff_profiles set allowed_warehouse_ids=$1::text[] where user_id=$2",[[wh2Id],moved.userId]);
   await moved.client.fetchRaw(photo+oldUrl.search,undefined,"GET",404);
+  await moved.client.fetchRaw(photo+oldThumb.search,undefined,"GET",404);
   await operator.client.fetch("/media/upload-url",evidenceInput,"POST",422);
   const result={item_key:"chest_width",method:"calibrated_tape",unit:"cm",component:"measurement",
     attempt:1,status:"RECORDED",typed_value:54.8,is_final:true};
@@ -1498,13 +1534,18 @@ test("T60-8: targeted return requires a new reading and its own original before 
     let photo:string|undefined;
     if(attach){
       const label='<svg width="900" height="180"><text x="24" y="96" font-size="28">Synthetic W60, attempt '+attempt+' measured '+value+' cm</text></svg>';
-      const bytes=await sharp({create:{width:1200,height:900,channels:3,background:"#e9f2ef"}})
-        .composite([{input:Buffer.from(label)}]).jpeg().toBuffer();
+      const raster=sharp({create:{width:1200,height:900,channels:3,background:"#e9f2ef"}})
+        .composite([{input:Buffer.from(label)}]);
+      const explicit=key==="sleeve_width";
+      const bytes=await (explicit?raster.withMetadata({orientation:1}):raster).jpeg().toBuffer();
       const ticket=(await worker.fetch("/media/upload-url",{kind:"shot",mime:"image/jpeg",size_bytes:bytes.length,
         task_id:job.id,point_code:key,component:"measurement",sha256:createHash("sha256").update(bytes).digest("hex")},"POST",201)).body;
       const put=new URL(ticket.upload_url);
       await worker.fetchRaw(put.pathname.slice("/api/v1".length)+put.search,bytes,"PUT");
-      await worker.fetch("/media/"+ticket.media_id+"/complete",{});
+      const shot=(await worker.fetch("/media/"+ticket.media_id+"/complete",{})).body;
+      assert.equal(shot.sha256,createHash("sha256").update(bytes).digest("hex"));
+      assert.deepEqual([shot.width,shot.height,shot.exif_orientation,shot.display_width,shot.display_height,
+        shot.thumbnail_width,shot.thumbnail_height],[1200,900,explicit?1:null,1200,900,800,600]);
       photo=ticket.media_id;
     }
     const response=await worker.fetch(path+"/autosave",{revision:(await current()).revision,client_seq:++seq,
