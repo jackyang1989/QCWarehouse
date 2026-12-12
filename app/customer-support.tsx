@@ -117,7 +117,9 @@ function ReviewIntent({sample,setBlocked}:{sample:Row;setBlocked:(next:boolean)=
 
 // Opened only inside an authenticated business report. No customer, item,
 // order or release identifier needs to travel in the browser's navigation URL.
-export function ReportSampleSupport({report,reload}:{report:Row;reload:()=>void}) {
+export function ReportSampleSupport({report,reload,checking=false,interrupted=false}:{
+  report:Row;reload:()=>void;checking?:boolean;interrupted?:boolean;
+}) {
   const zh=useLocale().locale==="zh-CN";
   const say=(en:string,cn:string)=>zh?cn:en;
   // Reloading a delivery in another language must not discard a draft. If
@@ -151,11 +153,16 @@ export function ReportSampleSupport({report,reload}:{report:Row;reload:()=>void}
     item.can_request_reinspection?say("In warehouse","在库"):say("In warehouse · evidence only","在库 · 仅复核证据");
   return <div className="stack" style={{marginTop:10}}>
     <div className="row between flexwrap"><strong style={{overflowWrap:"anywhere"}}>{report.order_public_no} · {report.report_code} · v{release.fact_version} · {release.release_code}</strong>
-      <button type="button" className="button sm" onClick={reload}>{say("Refresh availability","刷新在库状态")}</button>
+      <button type="button" className="button sm" disabled={checking} onClick={reload}>{say("Refresh availability","刷新在库状态")}</button>
     </div>
-    {transition}
-    <Form key={release.release_id+":"+selected} disabled={changed} label={say("Submit support case","提交客服工单")} idempotent submitDisabled={!sample||blocked} run={async(f,key)=>{
-      if(!sample||changed)return;
+    {checking?<p role="status">{say("Checking this release and sample…","正在核对发布版和实物…")}</p>
+      :interrupted&&<p role="alert" className="notice">{say(
+        "Your draft is still here. Refresh availability before submitting.",
+        "已保留本页草稿，请刷新在库状态后再提交。",
+      )}</p>}
+    {!checking&&!interrupted&&transition}
+    <Form key={release.release_id+":"+selected} disabled={checking||interrupted||changed} label={say("Submit support case","提交客服工单")} idempotent submitDisabled={!sample||blocked} run={async(f,key)=>{
+      if(!sample||changed||checking||interrupted)return;
       const result=await submitSupportCase(f,key,zh);
       markCreated({...result,item_code:sample.code});
     }}>
@@ -187,8 +194,8 @@ export function ReportSampleSupport({report,reload}:{report:Row;reload:()=>void}
 // The original item inquiry remains usable without a report. Linking a report
 // requires an explicit selection from this customer's published record. The
 // server repeats that same scope check under lock when the case is opened.
-function ItemReportLink({item,reports,initial,children,setBlocked}:{
-  item:Row;reports:Row[];initial?:Row;children:ReactNode;setBlocked:(next:boolean)=>void;
+function ItemReportLink({item,reports,initial,children,setBlocked,onDenied}:{
+  item:Row;reports:Row[];initial?:Row;children:ReactNode;setBlocked:(next:boolean)=>void;onDenied:(itemId:string)=>void;
 }) {
   const zh=useLocale().locale==="zh-CN";
   const say=(en:string,cn:string)=>zh?cn:en;
@@ -199,7 +206,15 @@ function ItemReportLink({item,reports,initial,children,setBlocked}:{
   const verified=report&&report.business_report_id===reportId&&report.order_id===item.order_id;
   const release=verified?report.review_release:null;
   const sample=verified?(report.review_items as Row[])?.find(row=>row.item_id===item.item_id):null;
-  const active=release&&sample&&!detail.error;
+  const [intentBlocked,setIntentBlocked]=useState(false);
+  const active=release&&sample&&(!detail.error||detail.interrupted);
+  const verifying=detail.refreshing||detail.interrupted;
+  const paused=!!reportId&&(!active||verifying||releaseId!==release.release_id||intentBlocked);
+  useEffect(()=>{
+    if(detail.denied)onDenied(item.item_id);
+    setBlocked(paused);
+    return ()=>setBlocked(false);
+  },[detail.denied,item.item_id,onDenied,paused,setBlocked]);
   return <>
     <label>{say("Published report for this item","该实物的已发布报告")}
       <select name="report_id" value={reportId} onChange={event=>{
@@ -220,6 +235,12 @@ function ItemReportLink({item,reports,initial,children,setBlocked}:{
         {say("A new version is available. Your earlier selection cannot be sent. Confirm this item's new version and request type.",
           "已有新的发布版。原选择不能提交，请重新确认本件的发布版和申请类型。")}
       </p>}
+      {detail.refreshing?<p role="status">{say("Checking this release and sample…","正在核对发布版和实物…")}</p>
+        :detail.interrupted&&<p role="alert" className="notice">{say(
+          "Connection interrupted. Your draft is still here. Check availability again before submitting.",
+          "网络中断，已保留本页草稿，请重新核实本件在库状态后再提交。",
+        )}</p>}
+      <fieldset disabled={verifying} style={{display:"contents"}}>
       <label>{say("Confirm the report version","确认报告发布版")}
         <select required name="affected_release_id" value={releaseId===release.release_id?releaseId:""}
           onChange={event=>{
@@ -234,8 +255,9 @@ function ItemReportLink({item,reports,initial,children,setBlocked}:{
         </select>
       </label>
       <p className="small" style={{overflowWrap:"anywhere"}}>{report.report_code} · v{release.fact_version} · {release.release_code}</p>
-      {releaseId===release.release_id&&<ReviewIntent key={releaseId} sample={sample} setBlocked={setBlocked}/>}
-      <button type="button" className="button sm" onClick={detail.reload}>{say("Check current version and availability","刷新发布版和在库状态")}</button>
+      {releaseId===release.release_id&&<ReviewIntent key={releaseId} sample={sample} setBlocked={setIntentBlocked}/>}
+      </fieldset>
+      <button type="button" className="button sm" disabled={detail.refreshing} onClick={detail.reload}>{say("Check current version and availability","刷新发布版和在库状态")}</button>
     </div>:<div className="notice" role="status">
       {!report&&!detail.error?say("Checking this sample against the report…","正在核对报告与实物…"):
         say("We cannot verify this version for this item. Try again or unlink the report to ask about the item.",
@@ -264,6 +286,7 @@ export function CustomerSupport({orders:recentOrders,parcels:recentParcels}:{ord
   const {data,error,reload}=useLoad("/me/support/overview?include_sources=1&"+filters);
   const [created,setCreated]=useState<Row>();
   const [blocked,setBlocked]=useState(false);
+  const [deniedItem,setDeniedItem]=useState<string>();
   const href=(to:string,page=1)=>{
     const p=new URLSearchParams(search);
     if(to)p.set("state",to);else p.delete("state");
@@ -278,6 +301,11 @@ export function CustomerSupport({orders:recentOrders,parcels:recentParcels}:{ord
   const taxonomy:Row[]=data.categories;
   const reports:Row[]=data.sources?.reports??[],statements:Row[]=data.sources?.statements??[];
   const {item,shipment,order:draftOrder,parcel}=data.sources??{};
+  if(deniedItem&&item?.item_id===deniedItem)return <>
+    <ErrorBlock error={say("We can no longer verify this report for your account. Reopen the item to check access.",
+      "无法继续确认当前账户的报告权限，请重新打开实物核实。")}/>
+    <a href="/items">{say("Return to warehouse items","返回在库实物")}</a>
+  </>;
   const report=option(reports,source("report"),"report_code");
   const orders=recentOrders.slice(),parcels=recentParcels.slice();
   if(parcel&&!parcels.some(row=>row.id===parcel.id))parcels.unshift(parcel);
@@ -347,7 +375,7 @@ export function CustomerSupport({orders:recentOrders,parcels:recentParcels}:{ord
           {shipment&&<><input type="hidden" name="shipment_id" value={shipment.id}/>{say("Shipment: ","发运：")}{tracking} </>}
           <Link href="/support">{say("Clear linked records","清除关联")}</Link>
         </div>}
-        {item&&reports.length>0?<ItemReportLink item={item} reports={reports} initial={report} setBlocked={setBlocked}>{issueSelect}</ItemReportLink>:issueSelect}
+        {item&&reports.length>0?<ItemReportLink item={item} reports={reports} initial={report} setBlocked={setBlocked} onDenied={setDeniedItem}>{issueSelect}</ItemReportLink>:issueSelect}
         <div className="grid cols2">
           <label>{say("Related order","关联订单")}<select name="order_id" defaultValue={orderId??""}>
             <option value="">{noSource}</option>{orders.map(row=><option key={row.id} value={row.id}>{row.public_no}</option>)}

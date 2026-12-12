@@ -338,19 +338,30 @@ export function FileInput({name="photo",accept="image/jpeg,image/png,image/webp,
   </span>;
 }
 export function useLoad(path:string|null) {
-  const [result,setResult]=useState<{path:string;data?:Row;error:string}>();
+  const [result,setResult]=useState<{
+    path:string;version:number;data?:Row;error:string;interrupted?:boolean;denied?:boolean;
+  }>();
   const [version,tick]=useState(0);
   useEffect(()=>{
     if(!path)return;
     let active=true;
-    request(path).then(data=>{if(active)setResult({path,data,error:""});}).catch(e=>{
-      if(active)setResult(previous=>({path,data:previous?.path===path?previous.data:undefined,error:e.message}));
+    request(path).then(data=>{if(active)setResult({path,version,data,error:""});}).catch(e=>{
+      if(active)setResult(previous=>{
+        const prior=previous?.path===path?previous:undefined;
+        // A transport interruption can retain a verified draft, never a
+        // denial or an HTTP response carrying a similarly named error code.
+        const interrupted=e instanceof RequestError&&e.status===undefined&&e.code==="NETWORK_ERROR"
+          &&!!prior?.data&&(!prior.error||prior.interrupted===true);
+        const denied=e instanceof RequestError&&[401,403,404].includes(e.status??0);
+        return {path,version,data:prior?.data,error:e.message,interrupted,denied};
+      });
     });
     return ()=>{active=false;};
   },[path,version]);
   const reload=useCallback(()=>tick(x=>x+1),[]);
   const current=result?.path===path?result:undefined;
-  return {data:current?.data,error:current?.error??"",reload};
+  return {data:current?.data,error:current?.error??"",reload,refreshing:!!path&&current?.version!==version,
+    interrupted:current?.interrupted===true,denied:current?.denied===true};
 }
 export function Action({children,run,primary=false,disabled=false,sm=false,idempotent=false,onSettled}:{children:ReactNode;run:(key?:string)=>Promise<unknown>;primary?:boolean;disabled?:boolean;sm?:boolean;idempotent?:boolean;onSettled?:()=>void}) {
   const [busy,set]=useState(false),[error,err]=useState("");

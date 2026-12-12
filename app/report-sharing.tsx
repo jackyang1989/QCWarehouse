@@ -37,7 +37,7 @@ export function OrderReportReview({orderId}:{orderId:string}) {
   const detail=useLoad(chosen?"/me/business-reports/"+chosen.business_report_id:null);
   const report=detail.data;
   return <Panel title={say("Review a published report","复核已发布报告")}>
-    {list.error||detail.error?<><ErrorBlock error={list.error||detail.error}/>
+    {list.error||detail.error&&!detail.interrupted?<><ErrorBlock error={list.error||detail.error}/>
       <button type="button" onClick={()=>{list.reload();detail.reload();}}>{say("Try again","重试")}</button></>:
       !list.data?<p role="status">{say("Loading reports…","正在读取报告…")}</p>:
       !reports.length?<p>{say("No published report is available for this order.","本单尚无正式发布的报告。")}</p>:<>
@@ -49,12 +49,13 @@ export function OrderReportReview({orderId}:{orderId:string}) {
         </label>}
         {chosen&&!report&&<p role="status">{say("Checking sample availability…","正在核对实物状态…")}</p>}
         {report&&report.order_id===orderId&&report.business_report_id===chosen?.business_report_id&&
-          <ReportSampleSupport key={report.business_report_id} report={report} reload={detail.reload}/>}
+          <ReportSampleSupport key={report.business_report_id} report={report} reload={detail.reload}
+            checking={list.refreshing||detail.refreshing} interrupted={detail.interrupted}/>}
       </>}
   </Panel>;
 }
 
-function ControlledShares({report,reload}:{report:Row;reload:()=>void}) {
+function ControlledShares({report,reload,checking}:{report:Row;reload:()=>void;checking:boolean}) {
   const {zh,say}=useReportCopy();
   const stamp=useWorkspaceStamp();
   const [issued,setIssued]=useState<{id:string;url:string}|null>(null);
@@ -74,10 +75,10 @@ function ControlledShares({report,reload}:{report:Row;reload:()=>void}) {
     return ()=>{window.removeEventListener("focus",onFocus);window.clearTimeout(timer);};
   },[shares,now,reload]);
   const active=(s:Row)=>!s.revoked_at && !revoked.includes(s.id) && Date.parse(s.expires_at)>now;
-  const current=available && issued && shares.some(s=>s.id===issued.id&&active(s)) ? issued : null;
+  const current=!checking && available && issued && shares.some(s=>s.id===issued.id&&active(s)) ? issued : null;
   return <div className="stack" style={{gap:12,marginTop:14,minWidth:0}}>
     <h3>{say("Controlled sharing","受控分享")}</h3>
-    {available && locales.length>0 ? <Form idempotent label={say("Create read-only link","创建只读链接")} run={async (f,key)=>{
+    {available && locales.length>0 ? <Form disabled={checking} idempotent label={say("Create read-only link","创建只读链接")} run={async (f,key)=>{
       const selected=f.getAll("allowed_locales").map(String);
       if (!selected.length) throw new Error(say("Select at least one delivered language.","请至少选择一个已交付语种。"));
       if (!checked(f,"consent")) throw new Error(say("Confirm who can view the report.","请确认分享范围。"));
@@ -120,7 +121,7 @@ function ControlledShares({report,reload}:{report:Row;reload:()=>void}) {
         stamp(s.expires_at),String(s.access_count??0),
         <Tag tone={wasRevoked?"red":active(s)?"green":"gray"} key="st">
           {wasRevoked?say("Revoked","已撤销"):active(s)?say("Active","有效"):say("Expired","已失效")}</Tag>,
-        active(s)&&<Action key="rev" sm run={async()=>{
+        active(s)&&<Action key="rev" sm disabled={checking} run={async()=>{
           if(!window.confirm(say("Revoke this link for everyone? Saved copies cannot be recalled.","撤销所有人对此链接的访问？已保存的副本无法收回。")))return;
           await request("/me/business-report-shares/"+s.id+"/revoke","POST",{reason:"revoked_in_portal"},crypto.randomUUID());
           setRevoked(prev=>[...prev,s.id]);
@@ -166,7 +167,13 @@ export function PublishedReports() {
   };
   const {data:bizData,error:bizError,reload:reloadBiz}=useLoad("/me/business-reports");
   const [selectedBizId,setSelectedBizId]=useState<string|null>(null);
-  const {data:bizDetail,error:detailError,reload:reloadBizDetail}=useLoad(selectedBizId?"/me/business-reports/"+selectedBizId:null);
+  const detail=useLoad(selectedBizId?"/me/business-reports/"+selectedBizId:null);
+  const {data:bizDetail,error:detailError,reload:reloadBizDetail}=detail;
+  const checking=detail.refreshing||detail.interrupted;
+  if(detail.denied)return <Panel title={say("Reports","质检报告")}>
+    <ErrorBlock error={say("This report is no longer available to this account.","当前账户已无法读取此份报告。")}/>
+    <a href="/reports">{say("Reload reports","重新读取报告")}</a>
+  </Panel>;
   const items:Row[]=bizData?.items??[];
   const services:Record<string,string>={
     product_inspection:say("Product inspection","商品质检"),sample_comparison:say("Sample comparison","样品对比"),
@@ -226,32 +233,36 @@ export function PublishedReports() {
           </div>,
         ];
       })} empty={reference?say("No matching reports.","没有匹配的报告。"):say("Your reports will appear here after publication.","报告发布后将在此显示。")}/>}
-      {detailError&&<><ErrorBlock error={detailError}/><button type="button" onClick={reloadBizDetail}>{say("Try again","重试")}</button></>}
+      {detailError&&<><ErrorBlock error={detail.interrupted?say("Connection interrupted. Check availability before continuing.",
+        "网络中断，请重新核实报告与实物状态后继续。"):detailError}/>
+        <button type="button" disabled={detail.refreshing} onClick={reloadBizDetail}>{say("Try again","重试")}</button></>}
       {selectedBizId&&!bizDetail&&!detailError&&<p role="status">{say("Loading report details…","正在读取报告详情…")}</p>}
-      {bizDetail&&!detailError&&bizItems.some(r=>r.business_report_id===selectedBizId)&&<div className="panel" style={{marginTop:12}}>
-        <div className="row between flexwrap" style={{gap:12}}>
+      {bizDetail&&bizDetail.business_report_id===selectedBizId&&!bizError&&(!detailError||detail.interrupted)
+        &&bizItems.some(r=>r.business_report_id===selectedBizId)&&<div className="panel" style={{marginTop:12}}>
+        {!detailError&&<div className="row between flexwrap" style={{gap:12}}>
           <div><strong>{bizDetail.report_code}</strong> · {say("Order","委托单号")} {bizDetail.order_public_no} · {say("Inspection","检查版本")} v{bizDetail.current_fact_version}</div>
           <div className="actions">
             <ContactSupport kind="report" reference={bizDetail.report_code}/>
             {(bizDetail.downstream_actions??[]).filter((da:Row)=>da.action!=="request_reinspection").map((da:Row)=><Link key={da.action} className="button sm" href={da.href}>{say(da.label_en,da.label_zh)}</Link>)}
           </div>
-        </div>
+        </div>}
         {(bizDetail.downstream_actions??[]).some((da:Row)=>da.action==="request_reinspection")&&
           <details key={bizDetail.business_report_id} style={{marginTop:12}}>
             <summary className="button sm">{bizDetail.review_items?.some((row:Row)=>row.can_request_reinspection)
               ?say("Request reinspection or review","申请复检或复核")
               :say("Review existing report evidence","复核已有报告证据")}</summary>
-            <ReportSampleSupport report={bizDetail} reload={reloadBizDetail}/>
+            <ReportSampleSupport report={bizDetail} reload={reloadBizDetail} checking={detail.refreshing} interrupted={detail.interrupted}/>
           </details>}
-        {bizDetail.correction_summary && <p className="notice" role="status">
+        {!detailError&&bizDetail.correction_summary && <p className="notice" role="status">
           {bizDetail.correction_summary.case_code} · {say(bizDetail.correction_summary.reason,bizDetail.correction_summary.reason_zh)}
         </p>}
-        {Boolean(bizDetail.purchased_video_clips?.length) && <ul className="stack-xs">
+        {!detailError&&Boolean(bizDetail.purchased_video_clips?.length) && <ul className="stack-xs">
           {(bizDetail.purchased_video_clips as Row[]).map(clip => <li key={clip.evidence_id}>
             <a href={clip.url} target="_blank" rel="noreferrer">{clip.item_code} · {clip.duration_ms / 1000}s · {say("Customer request as submitted","客户要求原文")}: {clip.demonstration}</a>
           </li>)}
         </ul>}
-        <ControlledShares key={bizDetail.business_report_id+":"+bizDetail.releases?.[0]?.release_id} report={bizDetail} reload={reloadBizDetail}/>
+        {!detailError&&<ControlledShares key={bizDetail.business_report_id+":"+bizDetail.releases?.[0]?.release_id}
+          report={bizDetail} reload={reloadBizDetail} checking={checking}/>}
       </div>}
     </Panel>
     {inProgress.length>0&&<Panel title={say("Inspections in progress","进行中的质检")+" ("+inProgress.length+")"} subtitle={say("Reports are released only after inspection and independent QA.","完成检测并通过独立 QA 后方可发布报告。")}>

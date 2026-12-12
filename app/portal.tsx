@@ -261,13 +261,13 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="order-exception"&&route.recordId) content=<CustomerOrderExceptionDetail key={route.recordId} orderRef={route.id} exceptionId={route.recordId}/>;
   else if((route.view==="order-quote"||route.view==="order-shipment")&&route.recordId) content=<OrderFulfillment key={route.recordId} order={route.id} id={route.recordId} kind={route.view==="order-quote"?"quotes":"shipments"}/>;
   else if(route.view==="report") content=<ReportView key={route.id} number={route.id} version={route.version}/>;
-  else if(path==="/reports") content=<PublishedReports/>;
+  else if(path==="/reports") content=<PublishedReports key={a.id+":"+a.org}/>;
   else if(path==="/account/notifications"||path==="/notifications") content=<NotificationInbox/>;
-  else if(route.view==="order") content=<OrderView key={route.id} number={route.id} section={route.section} demo={demo}/>;
+  else if(route.view==="order") content=<OrderView key={a.id+":"+a.org+":"+route.id} number={route.id} section={route.section} demo={demo}/>;
   else if(route.view==="demo") content=<DemoCheckout id={route.id}/>;
   else if(route.view==="parcel") content=<TrackView kind="parcels" id={route.id}/>;
   else if(route.view==="shipment") content=<OrderFulfillment key={route.id} id={route.id} kind="shipments"/>;
-  else content=<CustomerDesk path={path==="/billing"?"/account/billing":path} demo={demo}/>;
+  else content=<CustomerDesk key={path==="/support"?a.id+":"+a.org:undefined} path={path==="/billing"?"/account/billing":path} demo={demo}/>;
   const signOut=a?<Action run={async()=>{await request("/auth/logout","POST",{});try{window.localStorage.removeItem("qcw_anon_estimate_v1");}catch{}if(a.kind==="customer") clearCustomerDraftRecovery(a.id);else{try{for(const k of Object.keys(window.localStorage)){if(k.startsWith("qcw_task_draft_"))window.localStorage.removeItem(k);}}catch{}}location.assign(a.kind==="staff"?"/staff/login":"/login");}}>{a.kind==="staff"?t(locale,"workspace.signOutStaff"):t(locale,"workspace.signOutCustomer")}</Action>:undefined;
   const homeLink=a?.kind==="customer"?"/account":undefined;
   if(publicPage||!a||links.length===0) {
