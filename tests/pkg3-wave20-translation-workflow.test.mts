@@ -1401,6 +1401,22 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     assert.equal(pending.rowCount,0);
   });
 
+  // Observe only this fixture's lock wait chain. Never inspect query text,
+  // use sleeps as ordering evidence, or write an artificial business state.
+  const waitFor=async (pid:number,targetCount:number)=>{
+    const until=Date.now()+5000;
+    do {
+      assert.ifError(callbackError);
+      const count=await pool.query(`with recursive scoped as materialized (
+        select pid from pg_stat_activity where datname=current_database() and usename=current_user and wait_event_type='Lock'
+      ), waiting(pid) as (
+        select $1::int union select s.pid from scoped s join waiting w on w.pid=any(pg_blocking_pids(s.pid))
+      ) select (count(*)-1)::int n from waiting`,[pid]);
+      if(count.rows[0].n>=targetCount) return;
+    } while(Date.now()<until);
+    assert.fail(`Did not observe ${targetCount} dependent lock waiters within 5s`);
+  };
+
   await suite.test("T09c: direct receipt owns the job before its draft; concurrent managers cannot cancel or retry the sent attempt",async()=>{
     const before=aiCallCount;
     const draft=await tplAdmin.fetch(names,categoryInput("catalog-receipt-race","户外保暖帽"));
@@ -1408,23 +1424,7 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     const jobId=row.ai_job_id;
     assert.equal(row.status,"queued"); assert.ok(jobId);
     const barrier=await pool.connect();
-    // Observe only this fixture's lock wait chain. Never inspect query text,
-    // use sleeps as ordering evidence, or write an artificial business state.
     const pid=(await barrier.query("select pg_backend_pid() pid")).rows[0].pid;
-    const waitFor=async (targetCount:number)=>{
-      const until=Date.now()+5000;
-      do {
-        assert.ifError(callbackError);
-        const count=await pool.query(`with recursive scoped as materialized (
-          select pid from pg_stat_activity where datname=current_database() and usename=current_user and wait_event_type='Lock'
-        ), waiting(pid) as (
-          select $1::int union select s.pid from scoped s join waiting w on w.pid=any(pg_blocking_pids(s.pid))
-        ) select (count(*)-1)::int n from waiting`,[pid]);
-        if(count.rows[0].n>=targetCount) return;
-      } while(Date.now()<until);
-      assert.fail(`Did not observe ${targetCount} dependent lock waiters within 5s`);
-    };
-
     // Only take the stand-in editor lock after the loopback has received
     // the request. The real reply then waits for the draft; both independent
     // role sessions must queue behind its job, not acquire it in reverse.
@@ -1436,7 +1436,7 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     const worker=workOnce();
     let managers:Promise<PromiseSettledResult<unknown>[]>|undefined;
     try {
-      await waitFor(1);
+      await waitFor(pid,1);
       assert.equal(aiCallCount,before+1);
       assert.equal((await jobReceipt(jobId)).status,"running");
       const path=`/staff/admin/ai/jobs/${jobId}`;
@@ -1444,7 +1444,7 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
         tplAdmin.fetch(path+"/cancel",{},"POST",409),
         admin2.fetch(path+"/retry",{},"POST",409),
       ]);
-      await waitFor(3);
+      await waitFor(pid,3);
     } finally {
       duringCatalogCall=undefined;
       await barrier.query("rollback");
@@ -1593,6 +1593,39 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
       await expectStop(prior.ai_job_id,"CATEGORY_SOURCE_CHANGED",1);
       const valid=await tplAdmin.fetch(names,categoryInput("catalog-allowed-fallback","翻领运动套头衫"));
       const request=(await labelsFor(valid.id))[0];
+      // The real primary has responded with a 500. A fallback reservation is
+      // not permission to send while the source is locked. Keep the real 120s
+      // lease; exercise a bounded wait, not an artificial clock or expiry.
+      const barrier=await pool.connect();
+      const pid=(await barrier.query("select pg_backend_pid() pid")).rows[0].pid;
+      duringCatalogCall=async()=>{
+        await barrier.query("begin");
+        const locked=await barrier.query("select id from category_label_drafts where id=$1 for update",[valid.id]);
+        assert.equal(locked.rowCount,1);
+      };
+      const worker=workOnce();
+      let verifiedLease=false;
+      try {
+        await waitFor(pid,1);
+        const held=await jobReceipt(request.ai_job_id);
+        assert.equal(held.status,"running"); assert.equal(held.calls,1); assert.equal(held.pending_funds,1);
+        assert.equal(aiCallCount,before+2); assert.equal(fallbackCalls,beforeFallback);
+        const running=await pool.query(`select attempts,lease_owner,lease_token from ai_translation_jobs
+          where id=$1 and status='running' and lease_expires_at>clock_timestamp()`,[request.ai_job_id]);
+        assert.equal(running.rowCount,1);
+        const original=running.rows[0];
+        duringCatalogCall=async()=>{
+          const same=await pool.query(`select 1 from ai_translation_jobs
+            where id=$1 and status='running' and attempts=$2 and lease_owner=$3 and lease_token=$4
+            and lease_expires_at>clock_timestamp()`,[request.ai_job_id,original.attempts,original.lease_owner,original.lease_token]);
+          verifiedLease=same.rowCount===1;
+        };
+      } finally {
+        await barrier.query("rollback");
+        barrier.release();
+        await worker;
+      }
+      assert.ifError(callbackError); assert.equal(verifiedLease,true);
       while(await workOnce()) {}
       assert.equal(aiCallCount,before+3); assert.equal(fallbackCalls,beforeFallback+1);
       const receipt=await jobReceipt(request.ai_job_id);
