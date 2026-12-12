@@ -652,16 +652,11 @@ export async function updateCategoryStatus(db:DB,actor:Actor,id:string,input:{
   await audit(db,actor,"update_category_status","categories",id,{code:cat.slug,active:input.status==="ACTIVE"});
   return updated;
 }
-export async function publishSkuPrice(db:DB,actor:Actor,skuCode:string,input:{rules:z.infer<typeof priceSchema>}) {
+// Keep the historical URL so an exact, previously successful request can be
+// replayed. Do not issue any more prices from the fixed SKU schedule.
+export async function retireSkuPriceWrite(_db:DB,actor:Actor):Promise<never> {
   role(actor,"super_admin");
-  const rules=priceSchema.parse(input.rules);
-  const offer=await one<{id:string;sku_code:string}>(db,"select id,sku_code from service_offers where sku_code=$1 for update",[skuCode]);
-  const next=await one<{n:number}>(db,"select coalesce(max(version),0)::int+1 n from sku_prices where offer_id=$1",[offer.id]);
-  await db.query("update sku_prices set effective_to=now() where offer_id=$1 and (effective_to is null or effective_to>now())",[offer.id]);
-  const price=await one<{id:string;version:number;effective_from:Date}>(db,`insert into sku_prices(id,offer_id,version,currency,rules,effective_from)
-    values($1,$2,$3,'USD',$4,now()) returning id,version,effective_from`,[uuid(),offer.id,next.n,rules]);
-  await audit(db,actor,"publish_sku_price","service_offers",offer.id,{code:offer.sku_code,version:price.version});
-  return {id:price.id,offer_id:offer.id,sku_code:offer.sku_code,version:price.version,effective_from:price.effective_from,rules};
+  guard(false,"LEGACY_SKU_PRICING_RETIRED","Manage commercial rates in the versioned pricing book.",410);
 }
 export async function setOfferEnabled(db:DB,actor:Actor,skuCode:string,input:{enabled:boolean}) {
   role(actor,"super_admin");
@@ -675,22 +670,23 @@ export async function setOfferEnabled(db:DB,actor:Actor,skuCode:string,input:{en
 }
 export async function upsertOffer(db:DB,actor:Actor,input:{
   sku_code:string;category_id:string;service_type_id:string;template_version_id:string;
-  title:{en:string;"zh-CN":string};enabled?:boolean;rules:z.infer<typeof priceSchema>;
+  title:{en:string;"zh-CN":string};enabled?:boolean;rules?:z.infer<typeof priceSchema>;
 }) {
   role(actor,"super_admin");
   const tpl=await one(db,"select * from template_versions where id=$1 and category_id=$2 and service_type_id=$3",
     [input.template_version_id,input.category_id,input.service_type_id]);
-  guard(tpl.state==="PUBLISHED","TEMPLATE_NOT_PUBLISHED","Only published templates can be bound to a purchasable offer.");
+  guard(tpl.state==="PUBLISHED","TEMPLATE_NOT_PUBLISHED","Only published templates can be bound to a service.");
+  if (input.rules) return retireSkuPriceWrite(db,actor);
   const offer=await one<{id:string;sku_code:string;enabled:boolean}>(db,`
     insert into service_offers(id,sku_code,service_type_id,title,enabled)
     values($1,$2,$3,$4,$5)
     on conflict(sku_code) do update set title=excluded.title,enabled=excluded.enabled
+    where service_offers.service_type_id=excluded.service_type_id
     returning id,sku_code,enabled`,[uuid(),input.sku_code,input.service_type_id,input.title,input.enabled??true]);
   await db.query(`insert into offer_templates(offer_id,category_id,service_type_id,template_version_id)
     values($1,$2,$3,$4) on conflict do nothing`,[offer.id,input.category_id,input.service_type_id,input.template_version_id]);
-  const price=await publishSkuPrice(db,actor,offer.sku_code,{rules:input.rules});
-  await audit(db,actor,"publish_offer","service_offers",offer.id,{code:offer.sku_code,version:price.version});
-  return {...offer,price_version:price.id,version:price.version};
+  await audit(db,actor,"publish_offer","service_offers",offer.id,{code:offer.sku_code,template_version_id:tpl.id});
+  return {...offer,template_version_id:tpl.id,price_version:null,version:tpl.version};
 }
 export const orderCaseCategory=z.enum(["receipt_mismatch","measurement_dispute","return_info_incomplete","damage_or_loss","payment_refund"]);
 export const discrepancyResolutionKind=z.enum(["proceed_with_received","wait_remaining","replace_or_dispute"]);
@@ -2072,7 +2068,7 @@ export const staffSchemas={
   offer:z.object({sku_code:z.string().regex(/^[a-z0-9][a-z0-9_-]{1,80}$/),category_id:z.string().uuid(),
     service_type_id:z.string().uuid(),template_version_id:z.string().uuid(),
     title:z.object({en:z.string().trim().min(1).max(120),"zh-CN":z.string().trim().min(1).max(100)}),
-    enabled:z.boolean().optional(),rules:priceSchema}),
+    enabled:z.boolean().optional(),rules:priceSchema.optional()}).strict(),
   referenceRelease:z.object({terms_version_id:z.string().uuid(),reason:z.string().trim().max(300).optional()}),
   rehearsalRun:z.object({
     scenario:z.enum(REHEARSAL_SCENARIOS),

@@ -47,7 +47,10 @@ before(async () => {
 
 after(() => pool.end());
 
+const { archivedOrderScenario, historicalTemplateRates } = await import("./_helpers/archived-orders");
+
 class Client {
+  readonly replayHistoricalOrder = archivedOrderScenario(() => this.jar.get("session"), this.fetch.bind(this));
   private jar = new Map<string, string>();
   sessionHash() {
     const secret = this.jar.get("session");
@@ -141,7 +144,7 @@ test("admin workbench: payment refund state sync (partially_refunded -> refunded
   const { c, registration, terms, email } = await signCustomer();
   const customerId = (await c.fetch("/me")).actor.id as string;
 
-  const catalog = await c.fetch("/catalog");
+  const catalog = await historicalTemplateRates(await c.fetch("/catalog"));
   const offer = catalog.offers.find(
     (o: { sku_code?: string; service?: string; category_id: string; offer_id: string; rules?: { unit_cents?: number; maximum?: number } }) =>
       o.sku_code === "apparel-inspection-1" || (o.service === "inspection" && o.rules?.unit_cents != null && (o.rules.maximum ?? 1) >= 2)
@@ -149,10 +152,10 @@ test("admin workbench: payment refund state sync (partially_refunded -> refunded
   assert(offer, "Expected unit-priced apparel inspection offer");
 
   // Create & pay a 2-unit order ($58 total for 2 * unit_cents)
-  const draft = await c.fetch("/orders", { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 2 }] }, "POST", 201);
-  const quote = await c.fetch(`/orders/${draft.id}/quotes`, { revision: draft.revision }, "POST", 201);
+  const draft = await c.replayHistoricalOrder("/orders", { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 2 }] }, "POST", 201);
+  const quote = await c.replayHistoricalOrder(`/orders/${draft.id}/quotes`, { revision: draft.revision }, "POST", 201);
   const ack = { scope_notice: true, samples_not_batch: true, seller_refund_is_mine: true, no_certification: true, restricted_items: true };
-  const sub = await c.fetch(
+  const sub = await c.replayHistoricalOrder(
     `/orders/${draft.id}/submit`,
     { revision: draft.revision, quote_id: quote.id, terms_version_ids: terms.map((t: { id: string }) => t.id), acknowledgements: ack },
     "POST",
@@ -392,9 +395,9 @@ test("admin workbench: payment refund state sync (partially_refunded -> refunded
 
   // 6. Verify Round 2 inspection task supervision endpoint across roles (super_admin, support, reviewer, inspector)
   // Create a 1-unit order, check in parcel, intake 1 item, assign & identify to generate a real inspection task
-  const draftTaskOrd = await c.fetch("/orders", { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 1 }] }, "POST", 201);
-  const qTaskOrd = await c.fetch(`/orders/${draftTaskOrd.id}/quotes`, { revision: draftTaskOrd.revision }, "POST", 201);
-  const subTaskOrd = await c.fetch(
+  const draftTaskOrd = await c.replayHistoricalOrder("/orders", { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 1 }] }, "POST", 201);
+  const qTaskOrd = await c.replayHistoricalOrder(`/orders/${draftTaskOrd.id}/quotes`, { revision: draftTaskOrd.revision }, "POST", 201);
+  const subTaskOrd = await c.replayHistoricalOrder(
     `/orders/${draftTaskOrd.id}/submit`,
     { revision: draftTaskOrd.revision, quote_id: qTaskOrd.id, terms_version_ids: terms.map((t: { id: string }) => t.id), acknowledgements: ack },
     "POST",

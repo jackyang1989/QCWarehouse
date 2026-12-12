@@ -296,7 +296,10 @@ const s3Server = createServer(async (req: IncomingMessage, res: ServerResponse) 
   res.end();
 });
 
+const { archivedOrderScenario } = await import("./_helpers/archived-orders");
+
 class Client {
+  readonly replayHistoricalOrder = archivedOrderScenario(() => this.jar.get("session"), this.fetch.bind(this));
   private jar = new Map<string, string>();
   async fetch(path: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
     const csrf = this.jar.get("qcw_csrf");
@@ -485,9 +488,9 @@ test("PKG-2 Wave 16 (TASK-188): Global Media Center, RBAC/Export, Deduplicated B
   // Create order + parcel + item + published report (for citation protection & legacy PDF migration)
   const { terms } = await customer.fetch("/public/terms");
   const offer = (await customer.fetch("/catalog")).offers.find((o: { sku_code: string }) => o.sku_code === "apparel-inspection-1");
-  const draft = await customer.fetch("/orders", { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 1 }] }, "POST", 201);
-  const quote = await customer.fetch(`/orders/${draft.id}/quotes`, { revision: draft.revision }, "POST", 201);
-  const submitted = await customer.fetch(`/orders/${draft.id}/submit`, {
+  const draft = await customer.replayHistoricalOrder("/orders", { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 1 }] }, "POST", 201);
+  const quote = await customer.replayHistoricalOrder(`/orders/${draft.id}/quotes`, { revision: draft.revision }, "POST", 201);
+  const submitted = await customer.replayHistoricalOrder(`/orders/${draft.id}/submit`, {
     revision: draft.revision,
     quote_id: quote.id,
     terms_version_ids: terms.map((tm: { id: string }) => tm.id),

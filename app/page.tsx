@@ -1,11 +1,14 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { cookies } from "next/headers";
-import { transaction } from "../packages/db";
+import { cookies, headers } from "next/headers";
+import { cache } from "react";
+import { pool, transaction } from "../packages/db";
 import { actorForSession } from "../packages/core/auth";
 import { isDemo } from "../packages/core/common";
-import { localizePublicPath, type EnabledLocale } from "../packages/core/locale-contract";
-import { catalog } from "../packages/core/orders";
+import { localizePublicPath, resolveAccountLocalePreferences, type EnabledLocale } from "../packages/core/locale-contract";
+import { homepagePriceExamples } from "../packages/core/public-commerce";
+import { getLocalePreferencesForActor } from "../packages/core/i18n-service";
+import { priceExampleText, publicEstimateHref } from "./public-pricing-display";
 import { getPublicCmsPage } from "../packages/core/website-cms";
 import { PlatformIcon, PublicFooter, PublicHeader } from "./chrome";
 import { LocaleProvider } from "./i18n-client";
@@ -13,10 +16,23 @@ import { PublicContactWidget } from "./public-contact-widget";
 import { homeJsonLd, metadataForPath } from "./public-seo";
 import { SampleReportPreview } from "./report-guide";
 
+const homeActor = cache(async () => actorForSession((await cookies()).get("session")?.value));
+const homeLocale = cache(async () => {
+  const actor = await homeActor();
+  const prefs = actor ? await getLocalePreferencesForActor(pool, actor) : null;
+  return resolveAccountLocalePreferences({
+    surface:"public",
+    manualPreference:(await cookies()).get("qcw_locale")?.value,
+    accountUiLocale:prefs?.account_saved.ui_locale,
+    acceptLanguageHeader:(await headers()).get("accept-language"),
+  }).uiLocale;
+});
+
 export async function generateMetadata(): Promise<Metadata> {
-  const cms = await transaction((db) => getPublicCmsPage(db, "/", "en-US")).catch(() => null);
+  const locale = await homeLocale();
+  const cms = await transaction((db) => getPublicCmsPage(db, "/", locale)).catch(() => null);
   return metadataForPath(
-    "/",
+    localizePublicPath("/",locale),
     true,
     undefined,
     undefined,
@@ -29,37 +45,6 @@ export async function generateMetadata(): Promise<Metadata> {
         }
       : null,
   );
-}
-
-type LiveOffer = {
-  offer_id: string;
-  sku_code: string;
-  service: string;
-  title: { en: string };
-  category: { en: string };
-  content?: { subcategory?: string };
-  rules: {
-    minimum: number;
-    maximum: number;
-    unit_cents?: number;
-    package_cents?: number;
-    business_days: number;
-    demo?: boolean;
-  };
-};
-
-function formatUsd(cents: number): string {
-  return `$${(cents / 100).toFixed(2)}`;
-}
-
-function summarizeRate(pool: LiveOffer[], unitSuffix: string): string {
-  const amounts = pool
-    .map((o) => Number(o.rules.unit_cents ?? o.rules.package_cents ?? 0))
-    .filter((n) => n > 0);
-  if (!amounts.length) return "See live quote";
-  const lo = Math.min(...amounts);
-  const hi = Math.max(...amounts);
-  return lo === hi ? `${formatUsd(lo)} ${unitSuffix}` : `${formatUsd(lo)}–${formatUsd(hi)} ${unitSuffix}`;
 }
 
 const TRUST_CAPABILITIES = [
@@ -167,24 +152,16 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
     }
     return hrefFor(raw);
   };
-  const actor = await actorForSession((await cookies()).get("session")?.value);
+  const actor = await homeActor();
   const accountHref = actor?.kind === "customer" ? "/account" : undefined;
-  const offers = (await transaction(catalog).catch(() => [])) as LiveOffer[];
+  const rates = await transaction(homepagePriceExamples).catch(() => null);
   const cmsHome = await transaction((db) => getPublicCmsPage(db, "/", locale)).catch(() => null);
   const cmsHero = cmsHome?.page.blocks.find((b) => b.block_id === "home_hero" || b.block_type === "hero");
 
-  const inspOffers = offers.filter((o) => o.service === "inspection");
-  const compOffers = offers.filter((o) => o.service === "compare");
-  const refOffers = offers.filter((o) => o.service === "reference_match");
-  const hasDemoRates = offers.some((o) => o.rules?.demo === true);
-
-  const primaryInspOffer = inspOffers.find((o) => !o.content?.subcategory) ?? inspOffers[0];
-  const primaryCompOffer = compOffers.find((o) => !o.content?.subcategory) ?? compOffers[0];
-  const primaryRefOffer = refOffers[0];
-
-  const inspRate = summarizeRate(inspOffers, isZh ? "/ 件" : "/ item");
-  const compRate = summarizeRate(compOffers, isZh ? "/ 组" : "/ group");
-  const refRate = summarizeRate(refOffers, isZh ? "/ 次比对" : "/ match");
+  const hasDemoRates = rates?.inspection.status === "sandbox_priced";
+  const inspRate = priceExampleText(rates?.inspection ?? null, isZh);
+  const compRate = priceExampleText(rates?.compare ?? null, isZh);
+  const refRate = priceExampleText(rates?.reference_match ?? null, isZh);
 
   const coreServices = [
     {
@@ -192,7 +169,7 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
       title: isZh ? "单件与中小批量实物检验" : "Product Inspection",
       rate: inspRate,
       href: hrefFor("/services/inspection"),
-      orderHref: primaryInspOffer ? `/orders/new?offer=${primaryInspOffer.offer_id}` : "/orders/new",
+      orderHref: publicEstimateHref(locale,"inspection",rates?.inspection),
       positioning: isZh
         ? "在中国工作台对研发样衣（1–3 件）及中小批量备货（10–100+ 件）逐件拆包查验。"
         : "Piece-by-piece verification for prototype samples (1–3 pcs) and small-batch inventory (10–100+ pcs) at our China studio.",
@@ -213,7 +190,7 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
       title: isZh ? "2–3 家供应商样品横向对比" : "Sample Comparison",
       rate: compRate,
       href: hrefFor("/services/compare"),
-      orderHref: primaryCompOffer ? `/orders/new?offer=${primaryCompOffer.offer_id}` : "/orders/new",
+      orderHref: publicEstimateHref(locale,"compare",rates?.compare),
       positioning: isZh
         ? "在统一灯光与测量基准下，将 2–3 家候选工厂同款样品同框对照评测。"
         : "Side-by-side evaluation of 2 or 3 comparable candidate samples from different suppliers under identical lighting.",
@@ -234,7 +211,7 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
       title: isZh ? "确认样封存与补货比对" : "Golden Sample Matching",
       rate: refRate,
       href: hrefFor("/services/reference"),
-      orderHref: primaryRefOffer ? `/orders/new?offer=${primaryRefOffer.offer_id}` : "/orders/new",
+      orderHref: publicEstimateHref(locale,"reference_match",rates?.reference_match),
       positioning: isZh
         ? "将已批准的标杆确认样封存在中国样品库，后续新打样或复购大货来料逐项对比查验。"
         : "Physical benchmark verification of a new pre-production or restock piece against your sealed Golden Sample.",
@@ -755,5 +732,5 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
 }
 
 export default async function Home() {
-  return <PublicHomePage locale="en-US" />;
+  return <PublicHomePage locale={await homeLocale()} />;
 }

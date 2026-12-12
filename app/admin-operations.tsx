@@ -717,7 +717,6 @@ export function AdminDispositionsWorkbench({
   deskData,
   reloadDesk,
   actor,
-  terms,
 }: {
   deskData?: Row;
   reloadDesk: () => void;
@@ -727,13 +726,9 @@ export function AdminDispositionsWorkbench({
   const [tab, setTab] = useState<"dispatch" | "manual_quotes" | "disposals">("dispatch");
   const overview = useLoad("/staff/admin/dispositions-overview");
   const disposals = useLoad("/staff/disposals");
-  const termsRes = useLoad(!terms ? "/public/terms" : null);
-  const resolvedTerms: Row[] = terms ?? termsRes.data?.terms ?? [];
-  const defaultExpiry = new Date(Date.now() + 48 * 3600_000 - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [switchOpen, setSwitchOpen] = useState(false);
   const [drawer, setDrawer] = useState<StaffObjectTarget | null>(null);
-  const [quoteNotice, setQuoteNotice] = useState("");
 
   const batches: Row[] = overview.data?.batches ?? [];
   const storageReqs: Row[] = overview.data?.storage_requests ?? [];
@@ -766,7 +761,7 @@ export function AdminDispositionsWorkbench({
         onChange={next => setTab(next as "dispatch" | "manual_quotes" | "disposals")}
         tabs={[
           { id: "dispatch", label: "正常发运与保管处置监控", count: batches.length + storageReqs.length },
-          { id: "manual_quotes", label: "非标人工询价与报价", count: manualQuotes.length },
+          { id: "manual_quotes", label: "历史人工询价", count: manualQuotes.length },
           { id: "disposals", label: "逾期/违禁双人审批处置", count: (d?.cases ?? []).length },
         ]}
       />
@@ -830,10 +825,11 @@ export function AdminDispositionsWorkbench({
       )}
 
       {tab === "manual_quotes" && (
-        <Panel title={`待核定与已发出人工报价 (${manualQuotes.length})`} subtitle="人工审核客户提交的超规/多件非标委托，下发版本化锁定报价供客户确认付款（历史已确认报价不受后续改价影响）。">
-          {quoteNotice && <StatusBanner tone="success" title="报价已下发">{quoteNotice}</StatusBanner>}
+        <Panel title={`历史人工询价 (${manualQuotes.length})`} subtitle="仅供核对原委托、已报金额和历史范围。新询价必须独立审批，原单不重复收费。">
+          {actor?.roles?.some((role:string)=>["super_admin","reviewer"].includes(role)) &&
+            <Link className="button primary sm" href="/admin/inquiries">进入咨询与结构化报价</Link>}
           {manualQuotes.length === 0 ? (
-            <EmptyState title="当前没有待处理的人工询价" description="当客户提交超常规数量或非标类目询价单时，请求会自动进入本队列。" />
+            <EmptyState title="没有历史询价" description="新询价、审批及转单进度请在咨询与报价工作台查看。" />
           ) : (
             manualQuotes.map(q => (
               <div className="card" key={q.id} style={{ marginBottom: 14 }}>
@@ -841,7 +837,7 @@ export function AdminDispositionsWorkbench({
                   <div className="actions">
                     <Link className="code" href={`/admin/orders/${q.public_no}`}><strong>{q.public_no}</strong></Link>
                     {q.receiving_code && <Link className="code" href={`/admin/customers/${q.customer_user_id}`}>{q.receiving_code}</Link>}
-                    <Tag tone={q.state === "offered" ? "blue" : "yellow"}>{q.state === "offered" ? "已发出报价待客户付款" : "待运营核价"}</Tag>
+                    <Tag tone={q.state === "offered" ? "blue" : "yellow"}>{q.state === "offered" ? "历史已报价" : "历史询价"}</Tag>
                     <small className="muted">客户：{q.customer_email ?? "—"} · 截止：{stamp(q.due_at, true)}</small>
                   </div>
                   <Link className="button sm" href={`/admin/orders/${q.public_no}`}>打开订单完整信息 →</Link>
@@ -852,50 +848,10 @@ export function AdminDispositionsWorkbench({
                     <Tag key={line.id} tone="outline">{line.title} × {line.quantity} 件 ({line.sku_count} SKU 组)</Tag>
                   ))}
                   {q.offered_amount_cents != null && (
-                    <Tag tone="green">当前已报 <Money cents={q.offered_amount_cents} align="left" /> · 有效至 {stamp(q.offered_expires_at, true)}</Tag>
+                    <Tag tone="green">原报价 <Money cents={q.offered_amount_cents} align="left" /> · 有效至 {stamp(q.offered_expires_at, true)}</Tag>
                   )}
                 </div>
-                {(!q.assignee_id || !actor?.id || q.assignee_id === actor.id) ? (
-                  <Form
-                    label={q.state === "offered" ? "更新人工报价版本" : "下发正式人工报价"}
-                    run={async fields => {
-                      if (!resolvedTerms.length) throw new Error("尚未读取到有效条款版本，请刷新页面后重试。");
-                      const lines = (q.lines ?? []).map((line: Row) => {
-                        const val = Number(text(fields, `${line.id}_amount`));
-                        const days = Number(text(fields, `${line.id}_days`));
-                        if (!Number.isFinite(val) || val < 0) throw new Error("请输入合法的美元金额。");
-                        if (!Number.isInteger(days) || days < 1) throw new Error("承诺工作日须为至少 1 天的整数。");
-                        return { order_line_id: line.id, amount_cents: Math.round(val * 100), business_days: days };
-                      });
-                      const expiryRaw = text(fields, "expiry");
-                      const res = await request(`/staff/orders/${q.order_id}/quotes`, "POST", {
-                        revision: Number(q.revision ?? 1),
-                        lines,
-                        reason: text(fields, "reason"),
-                        expires_at: new Date(expiryRaw).toISOString(),
-                        terms_version_ids: resolvedTerms.map((t: Row) => t.id),
-                      });
-                      setQuoteNotice(`已为订单 ${q.public_no} 生成报价版本 v${res.revision ?? ""}（有效期内锁定，不可静默覆盖）。`);
-                      overview.reload();
-                      reloadDesk();
-                    }}
-                  >
-                    {(q.lines ?? []).map((line: Row) => (
-                      <div key={line.id} className="inline-form">
-                        <Field name={`${line.id}_amount`} label={`${line.title} (${line.quantity}件) 合计 USD`} type="number" step="0.01" min={0} />
-                        <Field name={`${line.id}_days`} label="承诺工作日" type="number" min={1} max={180} value={5} />
-                      </div>
-                    ))}
-                    <div className="inline-form">
-                      <Field name="expiry" label="报价到期时间" type="datetime-local" value={defaultExpiry} />
-                      <Field name="reason" label="报价构成说明与 SLA 备注" />
-                    </div>
-                  </Form>
-                ) : (
-                  <StatusBanner tone="info" title="当前询价已分配给其他处理人">
-                    负责人：{q.assignee_name ?? q.assignee_id}，避免并发重复报价。
-                  </StatusBanner>
-                )}
+                {q.assignee_name && <p className="small muted">原经办人：{q.assignee_name}</p>}
               </div>
             ))
           )}

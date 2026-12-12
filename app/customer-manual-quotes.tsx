@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useLocale } from "./i18n-client";
 import { useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { Action, Empty, ErrorBlock, Panel, request, Tag, useLoad, useWorkspaceStamp, type Row } from "./ui";
@@ -12,6 +13,8 @@ function fmtMoney(cents: number | null | undefined, currency = "USD") {
 }
 
 export function CustomerManualQuotesDesk() {
+  const { locale } = useLocale();
+  const zh = locale === "zh-CN";
   const stamp = useWorkspaceStamp();
   const search = useSearchParams();
   const initialToken = search.get("token") ?? "";
@@ -233,6 +236,16 @@ export function CustomerManualQuotesDesk() {
                   <Link href={existingClaim.send_items_path}>Open Send Your Items →</Link>
                 </>
               )}
+            </div>
+          )}
+
+          {activeQuote.acceptance_block && (
+            <div className="notice warning" role="status">
+              {activeQuote.acceptance_block === "SITE_NOT_ACCEPTING_ORDERS"
+                ? (zh ? "暂时停止接收新委托。已有订单不受影响，请稍后重试。" : "New orders are paused. Existing orders are unaffected. Please try again later.")
+                : activeQuote.acceptance_block === "ACCOUNT_SERVICE_RESTRICTED"
+                  ? (zh ? "当前账户暂不能创建新委托。请联系支持团队。" : "This account cannot place new orders. Contact support for help.")
+                  : (zh ? "此报价缺少可核验的定价版本，请联系支持团队重新报价。" : "The pricing version could not be verified. Ask support for a new quote.")}
             </div>
           )}
 

@@ -49,7 +49,10 @@ function totpForHex(secretHex: string, now = Date.now()): string {
   return String(code).padStart(6, "0");
 }
 
+const { archivedOrderScenario } = await import("./_helpers/archived-orders");
+
 class Client {
+  readonly replayHistoricalOrder = archivedOrderScenario(() => this.jar.get("session"), this.fetch.bind(this));
   private jar = new Map<string, string>();
   async fetch(
     path: string,
@@ -441,7 +444,7 @@ test("T38 dedupe, multi-recipient read_at isolation, Action Required non-closure
   // Create a draft order for customer 1 so /actions has a real open Action Required todo
   const offer = (await c1.fetch("/catalog")).offers.find((o: { sku_code: string }) => o.sku_code === "apparel-inspection-1");
   assert(offer);
-  const draft = await c1.fetch(
+  const draft = await c1.replayHistoricalOrder(
     "/orders",
     { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 1 }] },
     "POST",
@@ -540,21 +543,21 @@ test("T39 test-order inbox isolation, T99 delivered != read + bounce partial_fai
 
   const offer = (await c1.fetch("/catalog")).offers.find((o: { sku_code: string }) => o.sku_code === "apparel-inspection-1");
   assert(offer);
-  const testOrder = await c1.fetch(
+  const testOrder = await c1.replayHistoricalOrder(
     "/orders",
     { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 1 }] },
     "POST",
     201,
   );
   await pool.query("update orders set is_test = true where id = $1", [testOrder.id]);
-  const prodOrderT99 = await c1.fetch(
+  const prodOrderT99 = await c1.replayHistoricalOrder(
     "/orders",
     { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 1 }] },
     "POST",
     201,
   );
   await pool.query("update orders set is_test = false where id = $1", [prodOrderT99.id]);
-  const prodOrder = await c1.fetch(
+  const prodOrder = await c1.replayHistoricalOrder(
     "/orders",
     { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 1 }] },
     "POST",
@@ -808,7 +811,7 @@ test("T125 legacy reconciliation idempotency (zero replay) and basic ticket loca
   // 2. Basic ticket foundation: Chinese message preserves original_locale, emits ticket.created & ticket.customer_replied, isolates internal_note
   const offer = (await c1.fetch("/catalog")).offers.find((o: { sku_code: string }) => o.sku_code === "apparel-inspection-1");
   assert(offer);
-  const ord = await c1.fetch(
+  const ord = await c1.replayHistoricalOrder(
     "/orders",
     { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 1 }] },
     "POST",

@@ -9,7 +9,7 @@ import type { EnabledLocale } from "../packages/core/locale-contract";
 import { CustomerSizeChartPanel } from "./customer-size-chart-panel";
 import { CustomerVariantEditor } from "./customer-variant-editor";
 import { useLocale } from "./i18n-client";
-import { request, RequestError, Tag } from "./ui";
+import { request, RequestError, Tag, useLoad } from "./ui";
 import { StructureQuestions } from "./structure-questions";
 import type { StructureQuestion, StructureQuoteStatus } from "../packages/core/pricing-engine";
 import type { CommerceVariant, VariantAllocations } from "../packages/core/commerce-variants";
@@ -437,6 +437,16 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   const searchParams = useSearchParams();
   const requestedCartId = searchParams.get("cart_id");
   const requestedOffer = searchParams.get("offer");
+  // Only the server-owned order can supply old inputs. A deep link cannot
+  // carry prices, an organization, an active reference, terms or payment data.
+  const draftNumber = searchParams.get("draft")?.trim().toUpperCase();
+  const validDraftNumber = draftNumber && /^QW-?[A-Z0-9]{4,16}$/.test(draftNumber);
+  const archivedLookup = useLoad(validDraftNumber ? "/orders/by-number/" + draftNumber : null);
+  const original = archivedLookup.data;
+  const archivedDetail = useLoad(original?.state==="draft" && !archivedLookup.error ? "/orders/"+original.id : null);
+  const archivedDraft = !archivedDetail.error && archivedDetail.data?.state==="draft" &&
+    archivedDetail.data.public_no===draftNumber ? archivedDetail.data : undefined;
+  const servicePicker = useRef<HTMLSelectElement>(null);
 
   const [step, setStep] = useState<0 | 1 | 2>(0);
   const [loading, setLoading] = useState(true);
@@ -506,7 +516,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
   const [confirmPriceChange, setConfirmPriceChange] = useState(false);
 
   useEffect(() => {
-    if (!requestedOffer) return;
+    if (!requestedOffer || draftNumber) return;
     const controller = new AbortController();
     void request("/catalog", "GET", undefined, undefined, controller.signal).then(result => {
       if (controller.signal.aborted || serviceEdited.current) return;
@@ -518,7 +528,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
       }
     }).catch(() => {});
     return () => controller.abort();
-  }, [requestedOffer]);
+  }, [requestedOffer,draftNumber]);
 
   async function inspectPendingAnonDraft(bindingsOverride?: Record<string, string>) {
     try {
@@ -1311,6 +1321,43 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
         </div>
       )}
 
+      {draftNumber && <section className="panel stack-sm" aria-labelledby="archived-draft-title">
+        <h2 id="archived-draft-title">{zh ? "核对历史草稿" : "Review a previous draft"}</h2>
+        {!validDraftNumber || archivedLookup.error || archivedDetail.error ? (
+          <p role="alert">{zh ? "暂时无法读取此草稿。请检查当前账户或从委托记录重新打开。" : "This draft could not be opened. Check your account or reopen it from your orders."}{" "}
+            <Link href="/orders">{zh ? "查看委托记录" : "View orders"}</Link></p>
+        ) : archivedDraft ? (<>
+          <p>{zh ? "选择一行带入服务和件数，再选择当前可用的商品、规格和附加项。旧草稿不变，不复制价格、确认样、付款或历史授权。" :
+            "Choose a line to reuse its service and quantity. Select the current product, variants and extras below. The original stays intact. Prices, references, payments and authorizations do not carry over."}</p>
+          {(archivedDraft.lines ?? []).map((line:{id:string;service:string;quantity:number;title?:Record<string,string>},i:number)=>{
+            const service = line.service;
+            const supported = service==="inspection" || service==="compare" || service==="reference_match";
+            return <div key={line.id} className="row between flexwrap">
+              <strong>{i+1}. {line.title?.[locale] || line.title?.en || (zh ? "历史检验" : "Previous inspection")} × {line.quantity}</strong>
+              <button type="button" className="button sm" disabled={!supported || busy || !catalog} onClick={()=>{
+                if (!supported) return;
+                serviceEdited.current = true;
+                setStep(0);
+                setNewServiceType(service);
+                setNewQty(line.quantity);
+                setNewFullBatch(false);
+                setNewInboundQty(line.quantity);
+                setSelectedRefId("");
+                setGroupFilter("all");
+                setRequestedCategory(undefined);
+                setSearch("");
+                setNotice(zh ? "已填入服务和件数。请选择对应商品，确认后才会加入购物车。" : "Service and quantity filled in. Choose the correct product to add this line to your cart.");
+                requestAnimationFrame(()=>servicePicker.current?.focus());
+              }}>{supported ? (zh ? "带入服务和件数" : "Use service & quantity") : (zh ? "服务已停用" : "Service retired")}</button>
+            </div>;
+          })}
+          <Link href={"/orders/"+draftNumber}>{zh ? "查看原草稿详情与备注" : "View original details and notes"}</Link>
+        </>) : original && (original.state!=="draft" || archivedDetail.data) ? (
+          <p>{zh ? "该记录已不再是草稿，未创建重复委托。" : "This order is no longer a draft. No duplicate was created."}{" "}
+            <Link href={"/orders/"+draftNumber}>{zh ? "查看原委托" : "View order"}</Link></p>
+        ) : <p role="status">{zh ? "正在读取草稿…" : "Opening draft…"}</p>}
+      </section>}
+
       {activeCarts.length > 1 && (
         <div className="panel row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
           <span className="small muted">
@@ -1610,6 +1657,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                   <label className="stack-xs">
                     <span className="small muted">{zh ? "服务类型" : "Service"}</span>
                     <select
+                      ref={servicePicker}
                       value={newServiceType}
                       onChange={(e) => {
                         serviceEdited.current = true;

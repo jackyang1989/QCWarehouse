@@ -55,7 +55,10 @@ before(async () => {
 
 after(() => pool.end());
 
+const { archivedOrderScenario } = await import("./_helpers/archived-orders");
+
 class Client {
+  readonly replayHistoricalOrder = archivedOrderScenario(() => this.jar.get("session"), this.fetch.bind(this));
   private jar = new Map<string, string>();
   async fetch(path: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
     const multipart = body instanceof FormData;
@@ -165,7 +168,7 @@ async function createSubmittedOpenOrder(cust: Client, tag: string, validForSecon
     (o: any) => o.sku_code === "apparel-inspection-1" || (o.service === "inspection" && o.rules?.unit_cents != null && (o.rules.maximum ?? 1) >= 2),
   );
   assert(offer, "Expected apparel inspection offer");
-  const draft = await cust.fetch(
+  const draft = await cust.replayHistoricalOrder(
     "/orders",
     {
       lines: [
@@ -179,12 +182,12 @@ async function createSubmittedOpenOrder(cust: Client, tag: string, validForSecon
     "POST",
     201,
   );
-  const quote = await cust.fetch(`/orders/${draft.id}/quotes`, { revision: draft.revision }, "POST", 201);
+  const quote = await cust.replayHistoricalOrder(`/orders/${draft.id}/quotes`, { revision: draft.revision }, "POST", 201);
   if(validForSeconds)await pool.query(
     "update inspection_quotes set expires_at=date_trunc('second',clock_timestamp())+make_interval(secs=>$2) where id=$1",
     [quote.id,validForSeconds]);
   const { terms } = await cust.fetch("/public/terms");
-  const sub = await cust.fetch(`/orders/${draft.id}/submit`, {
+  const sub = await cust.replayHistoricalOrder(`/orders/${draft.id}/submit`, {
     revision: draft.revision,
     quote_id: quote.id,
     terms_version_ids: terms.map((t: any) => t.id),
@@ -705,9 +708,9 @@ test("Round 5 Integrations, Vault Secrets & Multi-Channel Payments (20 Scenarios
     });
     assert.equal((await customer.fetch(`/orders/${late.orderId}/payment`)).state,"expired");
     const lateOrder=await customer.fetch("/orders/"+late.orderId);
-    const newQuote=await customer.fetch(`/orders/${late.orderId}/quotes`,{revision:lateOrder.revision},"POST",201);
+    const newQuote=await customer.replayHistoricalOrder(`/orders/${late.orderId}/quotes`,{revision:lateOrder.revision},"POST",201);
     const {terms}=await customer.fetch("/public/terms");
-    const renewed=await customer.fetch(`/orders/${late.orderId}/submit`,{
+    const renewed=await customer.replayHistoricalOrder(`/orders/${late.orderId}/submit`,{
       revision:lateOrder.revision,quote_id:newQuote.id,terms_version_ids:terms.map((term:{id:string})=>term.id),
       acknowledgements:{scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true},
     });

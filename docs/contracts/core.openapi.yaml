@@ -53,7 +53,9 @@ paths:
   /orders:
     post:
       operationId: createDraft
-      summary: 创建多项目草稿
+      deprecated: true
+      description: 旧固定 SKU 写入已停用。仅允许已存幂等结果回放；新委托请使用检验购物车或结构化人工报价。
+      summary: 已停用：创建多项目草稿
       security:
       - cookieSession: []
       parameters:
@@ -65,11 +67,17 @@ paths:
           format: uuid
       responses:
         '201':
-          description: Success
+          description: Existing idempotent response only
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Order'
+        '410':
+          description: LEGACY_ORDER_ENTRY_RETIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         default:
           description: See stable HTTP error codes in §7.2
           content:
@@ -100,7 +108,9 @@ paths:
   /orders/{id}:
     patch:
       operationId: editDraft
-      summary: 校验草稿版本及所有权
+      deprecated: true
+      description: 旧固定 SKU 写入已停用。仅允许已存幂等结果回放；新委托请使用检验购物车或结构化人工报价。
+      summary: 已停用：校验草稿版本及所有权
       security:
       - cookieSession: []
       parameters:
@@ -118,11 +128,17 @@ paths:
           format: uuid
       responses:
         '200':
-          description: Success
+          description: Existing idempotent response only
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Order'
+        '410':
+          description: LEGACY_ORDER_ENTRY_RETIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         default:
           description: See stable HTTP error codes in §7.2
           content:
@@ -215,7 +231,9 @@ paths:
   /orders/{id}/quotes:
     post:
       operationId: quoteOrder
-      summary: 核验逐行能力、数量档、附加项及交期后锁定价格
+      deprecated: true
+      description: 旧固定 SKU 写入已停用。仅允许已存幂等结果回放；新委托请使用检验购物车或结构化人工报价。
+      summary: 已停用：核验逐行能力、数量档、附加项及交期后锁定价格
       security:
       - cookieSession: []
       parameters:
@@ -233,11 +251,17 @@ paths:
           format: uuid
       responses:
         '201':
-          description: Success
+          description: Existing idempotent response only
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Quote'
+        '410':
+          description: LEGACY_ORDER_ENTRY_RETIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         default:
           description: See stable HTTP error codes in §7.2
           content:
@@ -262,7 +286,9 @@ paths:
   /orders/{id}/submit:
     post:
       operationId: submitOrder
-      summary: 接受尚有效的报价并创建收费项
+      deprecated: true
+      description: 旧固定 SKU 写入已停用。仅允许已存幂等结果回放；新委托请使用检验购物车或结构化人工报价。
+      summary: 已停用：接受尚有效的报价并创建收费项
       security:
       - cookieSession: []
       parameters:
@@ -280,7 +306,7 @@ paths:
           format: uuid
       responses:
         '200':
-          description: Success
+          description: Existing idempotent response only
           content:
             application/json:
               schema:
@@ -294,6 +320,12 @@ paths:
                   charge:
                     $ref: '#/components/schemas/Charge'
                 additionalProperties: false
+        '410':
+          description: LEGACY_ORDER_ENTRY_RETIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         default:
           description: See stable HTTP error codes in §7.2
           content:
@@ -2656,8 +2688,9 @@ paths:
   /staff/orders/{id}/quotes:
     post:
       operationId: issueManualQuote
-      summary: 对本人负责的人工询价，锁定逐行金额、交期和到期时间后发客户确认
-      description: 可为当前草稿出价，也可处理同一订单上过期且尚未付款的人工报价续询。新报价需客户重新接受。
+      deprecated: true
+      description: 旧固定 SKU 写入已停用。仅允许已存幂等结果回放；新委托请使用检验购物车或结构化人工报价。
+      summary: 已停用：对本人负责的人工询价，锁定逐行金额、交期和到期时间后发客户确认
       security:
       - cookieSession: []
       parameters:
@@ -2675,11 +2708,17 @@ paths:
           format: uuid
       responses:
         '201':
-          description: Success
+          description: Existing idempotent response only
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Quote'
+        '410':
+          description: LEGACY_ORDER_ENTRY_RETIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         default:
           description: See stable HTTP error codes in §7.2
           content:

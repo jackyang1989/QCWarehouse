@@ -6,6 +6,7 @@ import { parse } from "yaml";
 
 type Operation = {
   operationId: string;
+  deprecated?: boolean;
   responses: Record<string, { content: { "application/json": { schema: object } } }>;
 };
 
@@ -31,6 +32,7 @@ const operations = Object.entries(contract.paths).flatMap(([path, methods]) =>
       method: method.toUpperCase(),
       path: new RegExp("^" + path.replace(/\{[^}]+\}/g, "[^/]+") + "$"),
       id: op.operationId,
+      retired: op.deprecated === true,
       status: Number(status),
       success: compile(op.responses[status].content["application/json"].schema),
       error: compile(op.responses.default.content["application/json"].schema),
@@ -39,12 +41,18 @@ const operations = Object.entries(contract.paths).flatMap(([path, methods]) =>
 );
 
 const covered = new Set<string>();
+const retirementChecked = new Set<string>();
+const retiredEntryIds = ["createDraft", "editDraft", "issueManualQuote", "quoteOrder", "submitOrder"];
 
 export function assertCoreResponse(method: string, path: string, status: number, body: unknown) {
   const operation = operations.find(op => op.method === method && op.path.test(path.split("?")[0]));
   if (!operation) return;
   if (status >= 400) {
     assert(operation.error(body), operation.id + " error DTO " + ajv.errorsText(operation.error.errors));
+    if (operation.retired && status === 410) {
+      assert.equal((body as {error:{code:string}}).error.code,"LEGACY_ORDER_ENTRY_RETIRED");
+      retirementChecked.add(operation.id);
+    }
     return;
   }
   assert.equal(status, operation.status, operation.id);
@@ -53,6 +61,10 @@ export function assertCoreResponse(method: string, path: string, status: number,
 }
 
 export function assertCoreCoverage() {
+  // A cached historical replay must not count as retirement coverage. Both
+  // a validated replay and a fresh 410 are mandatory for the five old writes.
+  assert.deepEqual(operations.filter(op=>op.retired).map(op=>op.id).sort(),retiredEntryIds);
+  assert.deepEqual([...retirementChecked].sort(),retiredEntryIds);
   const missing = operations.filter(op => !covered.has(op.id)).map(op => op.id);
   assert.deepEqual(missing, [], "Core operations without a successful fixture response");
 }

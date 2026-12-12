@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CustomerActions, CustomerDesk, DemoCheckout, NewOrder, OrderFulfillment, OrderView, ReportView, TrackView } from "./customer";
+import { CustomerActions, CustomerDesk, DemoCheckout, OrderFulfillment, OrderView, ReportView, TrackView } from "./customer";
 import { CustomerOrderExceptionDetail } from "./customer-order-exception";
 import { CustomerInspectionCart } from "./customer-cart";
 import { CustomerManualQuotesDesk } from "./customer-manual-quotes";
@@ -249,12 +249,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="customer-addresses") content=<CustomerAddressBookPage key={a.id} customerId={a.id}/>;
   else if(route.view==="customer-shipments") content=<CustomerShipmentsDesk key={a.id}/>;
   else if(route.view==="customer-golden-samples") content=<CustomerGoldenSamplesDesk key={a.id}/>;
-  else if(route.view==="new-order") {
-    const legacyMode=/[?&](?:draft|legacy)=/.test(target);
-    content=legacyMode
-      ? <NewOrder key={a.id+target} customerId={a.id} demo={demo}/>
-      : <CustomerInspectionCart key={a.id+target} customerId={a.id}/>;
-  }
+  else if(route.view==="new-order") content=<CustomerInspectionCart key={a.id+target} customerId={a.id}/>;
   else if(route.view==="customer-actions") content=<CustomerActions/>;
   else if(route.view==="customer-case") content=<CustomerCase key={route.recordId??route.id} id={route.recordId??route.id} order={route.recordId?route.id:undefined}/>;
   else if(route.view==="order-exception"&&route.recordId) content=<CustomerOrderExceptionDetail key={route.recordId} orderRef={route.id} exceptionId={route.recordId}/>;

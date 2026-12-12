@@ -7,7 +7,9 @@ import { localizePublicPath } from "../packages/core/locale-contract";
 import { legalPages, servicePages } from "../packages/core/portal-routes";
 import { useLocale } from "./i18n-client";
 import { PublicModularEstimator } from "./public-estimator";
-import { Empty, ErrorBlock, Panel, Tabs, usd, useLoad } from "./ui";
+import { Empty, ErrorBlock, Panel, Tabs, useLoad } from "./ui";
+import { priceExampleText, publicEstimateHref } from "./public-pricing-display";
+import type { PriceExamples } from "../packages/core/public-commerce";
 
 export type CatalogCheck = {
   key: string;
@@ -33,14 +35,6 @@ export type CatalogOffer = {
     checks: CatalogCheck[];
     parts?: Array<string | { code: string; label: string }>;
   };
-  rules: {
-    minimum: number;
-    maximum: number;
-    unit_cents?: number;
-    package_cents?: number;
-    business_days: number;
-    demo?: boolean;
-  };
 };
 
 const SUBCATEGORY_LABELS: Record<string, { en: string; zh: string }> = {
@@ -56,97 +50,31 @@ function subcategoryLabel(sub: string | undefined, isZh: boolean): string {
   return isZh ? entry.zh : entry.en;
 }
 
-function summarizeRate(pool: CatalogOffer[], suffix: string, fallback = "Quote on request"): string {
-  const vals = pool
-    .map((o) => Number(o.rules.unit_cents ?? o.rules.package_cents ?? 0))
-    .filter((n) => n > 0);
-  if (!vals.length) return fallback;
-  const lo = Math.min(...vals);
-  const hi = Math.max(...vals);
-  return lo === hi ? `${usd(lo)} ${suffix}` : `${usd(lo)}–${usd(hi)} ${suffix}`;
-}
-
-function packageSummary(offer: CatalogOffer, isZh: boolean): { coreScope: string; capacityBadge: string } {
-  const sub = offer.content?.subcategory ?? "general";
-  const checkCount = offer.content?.checks?.length ?? 0;
-  if (offer.service === "compare") {
-    const n = offer.rules.minimum;
-    return isZh
-      ? {
-          coreScope: `同框组图、${checkCount} 项尺寸差值对照表与工艺做工横向对比`,
-          capacityBadge: `${n} 件对比组 · ${offer.rules.business_days} 个工作日`,
-        }
-      : {
-          coreScope: `Synchronized group photo, ${checkCount}-point measurement delta table & workmanship comparison`,
-          capacityBadge: `${n}-item comparison set · ${offer.rules.business_days} business days`,
-        };
-  }
-  if (offer.service === "reference_match") {
-    return isZh
-      ? {
-          coreScope: `封存确认样 vs 来料双件对照实拍、${checkCount} 项尺寸偏差与色差/工艺核验`,
-          capacityBadge: `1 件来料比对 · ${offer.rules.business_days} 个工作日`,
-        }
-      : {
-          coreScope: `Paired Reference-vs-Incoming photos, ${checkCount}-point dimensional & shade drift check`,
-          capacityBadge: `1 incoming match · ${offer.rules.business_days} business days`,
-        };
-  }
-  const scopeBySub: Record<string, { en: string; zh: string }> = {
-    general: {
-      en: `${checkCount} checkpoints · Flat width, garment weight, label check, zone workmanship & mandatory angle photos`,
-      zh: `${checkCount} 项检查点 · 平铺尺宽、整件称重、洗水标核对、分区工艺检查及必拍角度实图`,
-    },
-    tops: {
-      en: `${checkCount} checkpoints · HPS length, 1/2 chest, shoulder, sleeve, collar rib, weight & seam scan`,
-      zh: `${checkCount} 项检查点 · HPS 衣长、1/2 胸围、肩宽、袖长、领口罗纹、整件克重及车线核查`,
-    },
-    bottoms: {
-      en: `${checkCount} checkpoints · Waist, hip, front/back rise, inseam, outseam, leg opening & gusset scan`,
-      zh: `${checkCount} 项检查点 · 腰围、臀围、前后浪、内长、外长、脚口及裆部三角片核查`,
-    },
-    sports_bra: {
-      en: `${checkCount} checkpoints · Underband, bust width, strap symmetry, lining/pad & stretch seam scan`,
-      zh: `${checkCount} 项检查点 · 下胸围织带、胸宽、肩带对称度、胸垫/里布及弹性车缝核查`,
-    },
-  };
-  const entry = scopeBySub[sub];
-  return {
-    coreScope: entry
-      ? (isZh ? entry.zh : entry.en)
-      : (isZh ? `${checkCount} 项模板检查点 + 必拍工位实图` : `${checkCount} template checkpoints + mandatory studio photos`),
-    capacityBadge: isZh
-      ? `线上支持 1–${offer.rules.maximum} 件 · ${offer.rules.business_days} 个工作日`
-      : `1–${offer.rules.maximum} items online · ${offer.rules.business_days} business days`,
-  };
+function withRateExamples(data:Record<string,any>|undefined,error:string,locale:"en-US"|"zh-CN") {
+  const examples:PriceExamples|undefined = data?.pricing_examples;
+  const rate = (service:keyof PriceExamples) => priceExampleText(error ? null : examples?.[service],locale==="zh-CN");
+  const estimate = (service:keyof PriceExamples) => publicEstimateHref(locale,service,examples?.[service]);
+  return {rate, estimate, hasDemoRates:data?.pricing_catalog?.business_approved===false};
 }
 
 function PackageCard({ offer }: { offer: CatalogOffer }) {
   const { locale } = useLocale();
   const isZh = locale === "zh-CN";
-  const isUnit = offer.rules.unit_cents != null;
-  const cents = offer.rules.unit_cents ?? offer.rules.package_cents ?? 0;
+
   const checks = offer.content?.checks ?? [];
-  const { coreScope, capacityBadge } = packageSummary(offer, isZh);
+  const product = offer.content?.subcategory === "tops" ? "t_shirt"
+    : offer.content?.subcategory === "bottoms" ? "leggings"
+    : offer.content?.subcategory === "sports_bra" ? "sports_bra" : undefined;
 
   return (
     <article className="pub-package-card">
       <div>
         <div className="row flexwrap" style={{ gap: 8, marginBottom: 6 }}>
           <span className="tag blue">{subcategoryLabel(offer.content?.subcategory, isZh)}</span>
-          <span className="tag">{capacityBadge}</span>
-          <span className="pub-sku-ref" title={isZh ? "目录 SKU 编码" : "Catalog SKU code"}>SKU: {offer.sku_code}</span>
-          {offer.rules.demo && (
-            <span
-              className="tag yellow"
-              title={isZh ? "当前启用预发布 / 演示参考价目表" : "Active pre-launch / demo catalog schedule"}
-            >
-              {isZh ? "预发布 / 演示参考价" : "Pre-launch / Demo Rate"}
-            </span>
-          )}
+          <span className="tag">{isZh ? "检查模板" : "Checklist preview"}</span>
         </div>
         <h3>{isZh ? (offer.title["zh-CN"] || offer.title.en) : offer.title.en}</h3>
-        <p className="pub-package-scope">{coreScope}</p>
+        <p className="pub-package-scope">{isZh ? "按商品类型、数量及所选模块核价，提交前可确认计费明细。" : "Choose product type, quantity and modules to see an itemized estimate before you submit."}</p>
         {checks.length > 0 && (
           <details className="pub-package-checks">
             <summary>{isZh ? `查看全部 ${checks.length} 项模板检查点` : `Inspect ${checks.length} template checkpoints`}</summary>
@@ -161,18 +89,8 @@ function PackageCard({ offer }: { offer: CatalogOffer }) {
         )}
       </div>
       <div className="pub-package-right">
-        <div className="pub-package-price">
-          <strong>{usd(cents)}</strong>
-          <small>
-            {isUnit
-              ? (isZh ? "每件实物" : "per physical item")
-              : offer.service === "reference_match"
-                ? (isZh ? "每次来料比对" : "per incoming item match")
-                : (isZh ? "每对比组" : "per comparison set")}
-          </small>
-        </div>
-        <Link className="button primary" href={`/orders/new?offer=${offer.offer_id}`}>
-          {isZh ? "选择此套餐 →" : "Select Package →"}
+        <Link className="button primary" href={publicEstimateHref(locale,offer.service,undefined,product)}>
+          {isZh ? "配置并估价 →" : "Configure & estimate →"}
         </Link>
       </div>
     </article>
@@ -199,20 +117,17 @@ export function PublicServicesOverview() {
   const { locale } = useLocale();
   const isZh = locale === "zh-CN";
   const hrefFor = (base: string) => localizePublicPath(base, locale);
-  const { data, error, reload } = useLoad("/catalog");
+  const { data, error, reload } = useLoad("/catalog?examples=1");
   const offers: CatalogOffer[] = data?.offers ?? [];
   const { data: cmsCatalogData } = useLoad(`/public/cms/page?path=${encodeURIComponent("/catalog")}&locale=${encodeURIComponent(locale)}`);
   const cmsIntro = (cmsCatalogData?.page?.blocks as Array<Record<string, any>> | undefined)?.[0];
   const inspOffers = offers.filter((o) => o.service === "inspection");
   const compOffers = offers.filter((o) => o.service === "compare");
   const refOffers = offers.filter((o) => o.service === "reference_match");
-  const hasDemoRates = offers.some((o) => o.rules?.demo === true);
-  const primaryInspOffer = inspOffers.find((o) => !o.content?.subcategory) ?? inspOffers[0];
-  const primaryCompOffer = compOffers.find((o) => !o.content?.subcategory) ?? compOffers[0];
-  const primaryRefOffer = refOffers[0];
-  const inspHref = primaryInspOffer ? `/orders/new?offer=${primaryInspOffer.offer_id}` : "/orders/new";
-  const compHref = primaryCompOffer ? `/orders/new?offer=${primaryCompOffer.offer_id}` : "/orders/new";
-  const refHref = primaryRefOffer ? `/orders/new?offer=${primaryRefOffer.offer_id}` : "/orders/new";
+  const { rate, estimate, hasDemoRates } = withRateExamples(data,error,locale);
+  const inspHref = estimate("inspection");
+  const compHref = estimate("compare");
+  const refHref = estimate("reference_match");
 
   return (
     <>
@@ -304,9 +219,9 @@ export function PublicServicesOverview() {
               </tr>
               <tr>
                 <td><strong>{isZh ? "计费方式" : "Billing Basis"}</strong></td>
-                <td>{isZh ? `按件计费 (${summarizeRate(inspOffers, "/ 件", "按选定方案报价")})` : `Per physical item (${summarizeRate(inspOffers, "/ item")})`}</td>
-                <td>{isZh ? `按 2–3 件组计费 (${summarizeRate(compOffers, "/ 组", "按选定方案报价")})` : `Per 2- or 3-item group (${summarizeRate(compOffers, "/ group")})`}</td>
-                <td>{isZh ? `按来料比对次计费 (${summarizeRate(refOffers, "/ 次", "按选定方案报价")})` : `Per incoming match (${summarizeRate(refOffers, "/ match")})`}</td>
+                <td>{rate("inspection")}</td>
+                <td>{rate("compare")}</td>
+                <td>{rate("reference_match")}</td>
               </tr>
               <tr>
                 <td><strong>{isZh ? "核心交付证据" : "Core Evidence"}</strong></td>
@@ -321,7 +236,7 @@ export function PublicServicesOverview() {
           <article className="pub-compare-mcard">
             <div className="pub-compare-mcard-head">
               <h3>{isZh ? "实物商品质检" : "Product Inspection"}</h3>
-              <span className="pub-price-chip">{summarizeRate(inspOffers, isZh ? "/ 件" : "/ item", isZh ? "按需报价" : "Quote on request")}</span>
+              <span className="pub-price-chip">{rate("inspection")}</span>
             </div>
             <dl>
               <div>
@@ -346,7 +261,7 @@ export function PublicServicesOverview() {
           <article className="pub-compare-mcard">
             <div className="pub-compare-mcard-head">
               <h3>{isZh ? "供应商样品对比" : "Sample Comparison"}</h3>
-              <span className="pub-price-chip">{summarizeRate(compOffers, isZh ? "/ 组" : "/ group", isZh ? "按需报价" : "Quote on request")}</span>
+              <span className="pub-price-chip">{rate("compare")}</span>
             </div>
             <dl>
               <div>
@@ -371,7 +286,7 @@ export function PublicServicesOverview() {
           <article className="pub-compare-mcard">
             <div className="pub-compare-mcard-head">
               <h3>{isZh ? "标杆确认样比对" : "Golden Sample Matching"}</h3>
-              <span className="pub-price-chip">{summarizeRate(refOffers, isZh ? "/ 次" : "/ match", isZh ? "按需报价" : "Quote on request")}</span>
+              <span className="pub-price-chip">{rate("reference_match")}</span>
             </div>
             <dl>
               <div>
@@ -691,7 +606,7 @@ export function PublicServicesOverview() {
           </div>
         )}
         {!data && !error && <p role="status" className="muted">{isZh ? "正在加载开放服务套餐…" : "Loading published service packages…"}</p>}
-        {data && offers.length === 0 && <Empty>{isZh ? "当前暂无可线上直购套餐，请联系客服咨询定制。" : "No published packages are currently open for checkout. Contact support for custom scope."}</Empty>}
+        {data && offers.length === 0 && <Empty>{isZh ? "当前没有可预览的检验模板。可在估价器中查看已开放的商品与模块。" : "No template previews are available. Check the estimator for listed product types and modules."}</Empty>}
 
         {inspOffers.length > 0 && (
           <div className="pub-package-group">
@@ -835,7 +750,7 @@ export function PublicServiceDetail({
   const { locale } = useLocale();
   const isZh = locale === "zh-CN";
   const hrefFor = (base: string) => localizePublicPath(base, locale);
-  const { data, error, reload } = useLoad("/catalog");
+  const { data, error, reload } = useLoad("/catalog?examples=1");
   const allOffers: CatalogOffer[] = data?.offers ?? [];
   const offers = allOffers.filter((o) => o.service === serviceCode);
   const cfg = SERVICE_HERO_CONFIG[serviceCode];
@@ -908,7 +823,7 @@ export function PublicServiceDetail({
             <div className="row flexwrap" style={{ gap: 10 }}>
               <Link
                 className="button primary"
-                href={previewOffer ? `/orders/new?offer=${previewOffer.offer_id}` : "/orders/new"}
+                href={publicEstimateHref(locale,serviceCode,data?.pricing_examples?.[serviceCode])}
               >
                 {isZh ? "创建该类服务订单 →" : "Start This Service →"}
               </Link>
@@ -1043,8 +958,8 @@ export function PublicServiceDetail({
       {/* Filtered Live Packages */}
       <section className="pub-block" aria-labelledby="detail-packages-title">
         <div className="pub-package-group-head">
-          <h2 id="detail-packages-title">{isZh ? "该服务当前开放预约的套餐" : "Available Packages for This Service"}</h2>
-          <span className="small muted">{isZh ? "服务端实时定价与承诺时效" : "Server-verified pricing & turnaround"}</span>
+          <span className="small muted">{priceExampleText(error ? null : data?.pricing_examples?.[serviceCode],isZh)}</span>
+          <h2 id="detail-packages-title">{isZh ? "检查模板与费用示例" : "Checklist previews and sample pricing"}</h2>
         </div>
         {error && (
           <div className="card">
@@ -1161,9 +1076,8 @@ export function PublicCategories() {
   const { locale } = useLocale();
   const isZh = locale === "zh-CN";
   const hrefFor = (base: string) => localizePublicPath(base, locale);
-  const { data, error, reload } = useLoad("/catalog");
-  const offers: CatalogOffer[] = data?.offers ?? [];
-  const inspOffers = offers.filter((o) => o.service === "inspection");
+  const { data, error, reload } = useLoad("/catalog?examples=1");
+  const products: Array<{code:string}> = data?.knowledge_catalog?.product_types ?? [];
   const [activeDiagram, setActiveDiagram] = useState<DiagramTrack | null>(null);
 
   useEffect(() => {
@@ -1175,13 +1089,11 @@ export function PublicCategories() {
     return () => window.removeEventListener("keydown", onKey);
   }, [activeDiagram]);
 
-  const findSubOffer = (sub?: string) =>
-    inspOffers.find((o) => (o.content?.subcategory ?? "general") === (sub ?? "general")) ?? inspOffers[0];
-
-  const topsOffer = findSubOffer("tops");
-  const bottomsOffer = findSubOffer("bottoms");
-  const braOffer = findSubOffer("sports_bra");
-  const generalOffer = findSubOffer("general");
+  const findProduct = (code:string) => products.find(p=>p.code===code)?.code;
+  const topsOffer = findProduct("t_shirt");
+  const bottomsOffer = findProduct("leggings");
+  const braOffer = findProduct("sports_bra");
+  const generalOffer = undefined;
 
   const apparelSubtracks = [
     {
@@ -1289,8 +1201,8 @@ export function PublicCategories() {
         <div className="pub-apparel-spotlight-head">
           <div>
             <div className="row flexwrap" style={{ gap: 8, marginBottom: 10 }}>
-              <span className="tag green">{isZh ? "当前正式开放下单" : "OPEN FOR ORDERS TODAY"}</span>
-              <span className="tag blue">{isZh ? `${offers.length || 9} 套活跃服装方案` : `${offers.length || 9} Active Apparel Packages`}</span>
+              <span className="tag blue">{isZh ? "检验模板与适用品类" : "Inspection templates & scope"}</span>
+              {data && <span className="tag">{isZh ? `${products.length} 种已发布商品` : `${products.length} published product types`}</span>}
             </div>
             <h2 id="apparel-live-heading" className="pub-h2">
               {isZh ? "成衣、针织与运动健身服" : <>Apparel, Knitwear &amp; Activewear</>}
@@ -1303,7 +1215,7 @@ export function PublicCategories() {
             <div className="row flexwrap" style={{ gap: 10 }}>
               <Link
                 className="button primary"
-                href={generalOffer ? `/orders/new?offer=${generalOffer.offer_id}` : "/orders/new"}
+                href={publicEstimateHref(locale,"inspection")}
               >
                 {isZh ? "开始服装委托 →" : "Start Apparel Inspection →"}
               </Link>
@@ -1323,7 +1235,7 @@ export function PublicCategories() {
 
         <div className="pub-subcat-grid">
           {apparelSubtracks.map((track) => {
-            const cents = track.offer?.rules.unit_cents;
+
             const diagramObj = track.diagramId
               ? MEASUREMENT_DIAGRAMS.find((d) => d.id === track.diagramId) ?? null
               : null;
@@ -1340,9 +1252,7 @@ export function PublicCategories() {
                 </div>
                 <div className="row between flexwrap" style={{ gap: 8 }}>
                   <h3>{track.title}</h3>
-                  {cents != null && (
-                    <span className="pub-price-chip">{usd(cents)} {isZh ? "/ 件" : "/ item"}</span>
-                  )}
+
                 </div>
                 <p className="small" style={{ margin: 0, color: "#263b54" }}>
                   <strong>{isZh ? "常见款式：" : "Typical items:"}</strong> {track.examples}
@@ -1353,7 +1263,7 @@ export function PublicCategories() {
                 <div className="row flexwrap" style={{ gap: 8, marginTop: "auto", paddingTop: 6 }}>
                   <Link
                     className="button primary sm"
-                    href={track.offer ? `/orders/new?offer=${track.offer.offer_id}` : "/orders/new"}
+                    href={publicEstimateHref(locale,"inspection",undefined,track.offer)}
                   >
                     {isZh ? "预约此成衣模板 →" : "Inspect This Garment Type →"}
                   </Link>
@@ -1930,12 +1840,8 @@ export function PublicPricing() {
   const { locale } = useLocale();
   const isZh = locale === "zh-CN";
   const hrefFor = (base: string) => localizePublicPath(base, locale);
-  const { data, error, reload } = useLoad("/catalog");
-  const offers: CatalogOffer[] = data?.offers ?? [];
-  const inspOffers = offers.filter((o) => o.service === "inspection");
-  const compOffers = offers.filter((o) => o.service === "compare");
-  const refOffers = offers.filter((o) => o.service === "reference_match");
-  const hasDemoRates = offers.some((o) => o.rules?.demo === true);
+  const { data, error, reload } = useLoad("/catalog?examples=1");
+  const { rate, estimate, hasDemoRates } = withRateExamples(data,error,locale);
 
   return (
     <>
@@ -1970,19 +1876,21 @@ export function PublicPricing() {
           <div className="pub-meta-grid" style={{ margin: 0 }}>
             <div className="pub-meta-cell">
               <span>{isZh ? "实物商品质检" : "Product Inspection"}</span>
-              <strong>{summarizeRate(inspOffers, isZh ? "/ 件" : "/ item", isZh ? "按需报价" : "Quote on request")}</strong>
+              <strong>{rate("inspection")}</strong>
             </div>
             <div className="pub-meta-cell">
               <span>{isZh ? "供应商样品对比" : "Sample Comparison"}</span>
-              <strong>{summarizeRate(compOffers, isZh ? "/ 组" : "/ group", isZh ? "按需报价" : "Quote on request")}</strong>
+              <strong>{rate("compare")}</strong>
             </div>
             <div className="pub-meta-cell">
               <span>{isZh ? "标杆确认样比对" : "Golden Sample Match"}</span>
-              <strong>{summarizeRate(refOffers, isZh ? "/ 次" : "/ match", isZh ? "按需报价" : "Quote on request")}</strong>
+              <strong>{rate("reference_match")}</strong>
             </div>
             <div className="pub-meta-cell">
               <span>{isZh ? "线上自助下单支持" : "Online Self-Service"}</span>
-              <strong>{isZh ? "1–100 件实时核价" : "1–100 Units Instant Quote"}</strong>
+              <strong>{data?.pricing_catalog?.max_online_quantity != null
+                ? (isZh ? `最多 ${data.pricing_catalog.max_online_quantity} 件，视品类而定` : `Up to ${data.pricing_catalog.max_online_quantity} items, by product type`)
+                : (isZh ? "以实时估价为准" : "Check the estimator")}</strong>
             </div>
           </div>
         </div>
@@ -2011,24 +1919,20 @@ export function PublicPricing() {
             <span className="pub-eyebrow" style={{ marginBottom: 0 }}>{isZh ? "按每件实物计费" : "BILLED PER PHYSICAL ITEM"}</span>
             <div className="pub-pillar-top">
               <h3>{isZh ? "实物商品质检" : "Product Inspection"}</h3>
-              <span className="pub-price-chip">{summarizeRate(inspOffers, isZh ? "/ 件" : "/ item", isZh ? "按需报价" : "Quote on request")}</span>
+              <span className="pub-price-chip">{rate("inspection")}</span>
             </div>
             <p className="small" style={{ margin: 0, color: "#42566e", lineHeight: 1.55 }}>
               {isZh ? (
-                <>按实际寄达件数委单：线上支持 1 至 100 件（101–300 件转人工核价）。通用服装为 {inspOffers.find((o) => !o.content?.subcategory) ? usd(inspOffers.find((o) => !o.content?.subcategory)!.rules.unit_cents!) : "按模板报价"}/件；上衣、下装与运动内衣专项模板为 {inspOffers.find((o) => o.content?.subcategory === "tops") ? usd(inspOffers.find((o) => o.content?.subcategory === "tops")!.rules.unit_cents!) : "按模板报价"}/件。</>
+                <>按委托检验的件数、商品类型和选购模块计费。费用明细含适用的整单费用、最低收费及优惠。</>
               ) : (
-                <>Commission the exact number of items you want checked—from 1 sample to 100 units online (101–300 via manual quote). General Apparel is {inspOffers.find((o) => !o.content?.subcategory) ? usd(inspOffers.find((o) => !o.content?.subcategory)!.rules.unit_cents!) : "quoted"}/item; dedicated Tops, Bottoms &amp; Sports Bra templates are {inspOffers.find((o) => o.content?.subcategory === "tops") ? usd(inspOffers.find((o) => o.content?.subcategory === "tops")!.rules.unit_cents!) : "quoted"}/item.</>
+                <>Choose the items to inspect and the modules to include. Estimates include applicable order fees, minimums and discounts.</>
               )}
             </p>
             <div className="pub-pillar-foot">
               <Link className="button sm" href={hrefFor("/services/inspection")}>{isZh ? "服务范围 →" : "Service scope →"}</Link>
               <Link
                 className="button primary sm"
-                href={
-                  (inspOffers.find((o) => !o.content?.subcategory) ?? inspOffers[0])
-                    ? `/orders/new?offer=${(inspOffers.find((o) => !o.content?.subcategory) ?? inspOffers[0]).offer_id}`
-                    : "/orders/new"
-                }
+                href={estimate("inspection")}
               >
                 {isZh ? "立即配置" : "Configure"}
               </Link>
@@ -2041,22 +1945,18 @@ export function PublicPricing() {
             <span className="pub-eyebrow" style={{ marginBottom: 0 }}>{isZh ? "按对比组固定计费" : "BILLED PER COMPARISON SET"}</span>
             <div className="pub-pillar-top">
               <h3>{isZh ? "供应商样品对比" : "Sample Comparison"}</h3>
-              <span className="pub-price-chip">{summarizeRate(compOffers, isZh ? "/ 组" : "/ group", isZh ? "按需报价" : "Quote on request")}</span>
+              <span className="pub-price-chip">{rate("compare")}</span>
             </div>
             <p className="small" style={{ margin: 0, color: "#42566e", lineHeight: 1.55 }}>
               {isZh
-                ? "固定整组费用覆盖 2 件或 3 件同台样品。涵盖统一工位俯拍组图、平铺尺寸差值矩阵表及各样品单项做工细查。"
-                : "Fixed group fee covering 2 or 3 comparable items evaluated together on the same bench. Includes synchronized group photography, flat measurement delta table, and individual defect checks."}
+                ? "对比费用按同组样品件数和选定项目计算。可查看统一对照图与尺寸差值。"
+                : "The group fee depends on the number of samples and selected checks. Compare photos and measurements side by side."}
             </p>
             <div className="pub-pillar-foot">
               <Link className="button sm" href={hrefFor("/services/compare")}>{isZh ? "服务范围 →" : "Service scope →"}</Link>
               <Link
                 className="button primary sm"
-                href={
-                  (compOffers.find((o) => !o.content?.subcategory) ?? compOffers[0])
-                    ? `/orders/new?offer=${(compOffers.find((o) => !o.content?.subcategory) ?? compOffers[0]).offer_id}`
-                    : "/orders/new"
-                }
+                href={estimate("compare")}
               >
                 {isZh ? "立即配置" : "Configure"}
               </Link>
@@ -2069,7 +1969,7 @@ export function PublicPricing() {
             <span className="pub-eyebrow" style={{ marginBottom: 0 }}>{isZh ? "按每次来料比对计费" : "BILLED PER INCOMING MATCH"}</span>
             <div className="pub-pillar-top">
               <h3>{isZh ? "标杆确认样比对" : "Golden Sample Matching"}</h3>
-              <span className="pub-price-chip">{summarizeRate(refOffers, isZh ? "/ 次" : "/ match", isZh ? "按需报价" : "Quote on request")}</span>
+              <span className="pub-price-chip">{rate("reference_match")}</span>
             </div>
             <p className="small" style={{ margin: 0, color: "#42566e", lineHeight: 1.55 }}>
               {isZh
@@ -2080,7 +1980,7 @@ export function PublicPricing() {
               <Link className="button sm" href={hrefFor("/services/reference")}>{isZh ? "服务范围 →" : "Service scope →"}</Link>
               <Link
                 className="button primary sm"
-                href={refOffers[0] ? `/orders/new?offer=${refOffers[0].offer_id}` : "/orders/new"}
+                href={estimate("reference_match")}
               >
                 {isZh ? "立即配置" : "Configure"}
               </Link>
@@ -2314,71 +2214,18 @@ export function PublicPricing() {
         );
       })()}
 
-      {/* 5. Detailed Active Packages (Complete Template Schedule) */}
-      <details className="card pub-block pub-schedule-drawer" id="full-schedule">
-        <summary className="pub-schedule-summary">
-          <div>
-            <span className="pub-eyebrow" style={{ marginBottom: 2 }}>{isZh ? "完整模板收费明细表" : "COMPLETE TEMPLATE SCHEDULE"}</span>
-            <strong>{isZh ? `已发布套餐与模板价格总览（当前活跃 ${offers.length} 项）` : <>Published Package &amp; Template Rate Directory ({offers.length} active offers)</>}</strong>
+      <section className="card pub-block" id="full-schedule" aria-labelledby="price-examples">
+        <h2 id="price-examples">{isZh ? "基础方案费用示例" : "Basic inspection examples"}</h2>
+        <p>{isZh ? "示例按指定实物数量估算整单费用，并非单价。更改商品、数量和服务后请重新估价。标杆比对需要有效确认样。"
+          : "Each example estimates the entire order shown, not a unit price. Recalculate if the product, quantity or scope changes. Matching requires a valid reference sample."}</p>
+        {(["inspection","compare","reference_match"] as const).map((service,i)=>(
+          <div className="row between flexwrap" key={service} style={{paddingBlock:12,gap:10}}>
+            <strong>{(isZh ? ["实物检验","同组对比","确认样比对"] : ["Inspection","Comparison","Reference match"])[i]}</strong>
+            <span>{rate(service)}</span>
+            <Link className="button sm" href={estimate(service)}>{isZh ? "查看试算明细" : "See breakdown"}</Link>
           </div>
-          <span className="button sm">{isZh ? "展开 / 收起费率表" : "Toggle Rate Schedule"}</span>
-        </summary>
-        <div className="tablewrap" style={{ marginTop: 14 }}>
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th>{isZh ? "套餐名称" : "Package Name"}</th>
-                <th>{isZh ? "服务类别" : "Service Type"}</th>
-                <th>{isZh ? "适用模板" : "Template Track"}</th>
-                <th>{isZh ? "在线件数上限" : "Online Quantity"}</th>
-                <th>{isZh ? "交付工期" : "Turnaround"}</th>
-                <th>{isZh ? "活跃报价 (USD)" : "Active Rate (USD)"}</th>
-                <th>{isZh ? "操作" : "Action"}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {offers.map((o) => {
-                const cents = o.rules.unit_cents ?? o.rules.package_cents ?? 0;
-                const unit = o.rules.unit_cents != null
-                  ? (isZh ? "/ 件" : "/ item")
-                  : o.service === "reference_match"
-                    ? (isZh ? "/ 次" : "/ match")
-                    : (isZh ? "/ 组" : "/ set");
-                const qtyRange =
-                  o.rules.minimum === o.rules.maximum
-                    ? `${o.rules.minimum}`
-                    : `${o.rules.minimum}–${o.rules.maximum}`;
-                return (
-                  <tr key={o.offer_id}>
-                    <td>
-                      <strong>{isZh ? (o.title["zh-CN"] || o.title.en) : o.title.en}</strong>
-                      <div className="small muted mono">{o.sku_code}</div>
-                    </td>
-                    <td>
-                      {o.service === "inspection"
-                        ? (isZh ? "实物商品质检" : "Product Inspection")
-                        : o.service === "compare"
-                        ? (isZh ? "供应商样品对比" : "Sample Comparison")
-                        : (isZh ? "标杆确认样比对" : "Golden Sample Match")}
-                    </td>
-                    <td>{subcategoryLabel(o.content?.subcategory, isZh)}</td>
-                    <td className="mono">{qtyRange}</td>
-                    <td>{o.rules.business_days} {isZh ? "个工作日" : "bus. days"}</td>
-                    <td className="mono">
-                      <strong>{usd(cents)}</strong> <span className="small muted">{unit}</span>
-                    </td>
-                    <td>
-                      <Link className="button sm primary" href={`/orders/new?offer=${o.offer_id}`}>
-                        {isZh ? "下单" : "Order"}
-                      </Link>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </details>
+        ))}
+      </section>
 
       {/* 6. Pricing & Billing FAQ */}
       <section className="card pub-block" aria-labelledby="pricing-faq-heading">
@@ -2402,9 +2249,9 @@ export function PublicPricing() {
             <summary>{isZh ? "1–3 件首样查验与 10–100 件小批量库存全检如何计价？" : "How does pricing work for 1–3 prototype samples vs. 10–100 small-batch stock items?"}</summary>
             <p>
               {isZh ? (
-                <>当前活跃服务目录中，<strong>实物商品质检</strong>在线 1 至 100 件均采用同一标准清单模板按实物单件计费（{summarizeRate(inspOffers, "/ 件", "按选定方案报价")}）。若需将 2 或 3 家不同工厂样品放入同框对照矩阵，请选<strong>供应商样品对比</strong>（{summarizeRate(compOffers, "/ 组", "按选定方案报价")}）。30–100+ 件小批如需要特别自定义检验项，可联系团队定制报价。</>
+                <>以当前生效的价目表、您选择的商品及模块为准。选择抽检时仅计入委托检验的范围。未能自动核价时，系统会说明原因及下一步。</>
               ) : (
-                <>Under the current active catalog, <strong>Product Inspection</strong> bills per physical item from 1 to 100 units online ({summarizeRate(inspOffers, "/ item")}) using the same approved template checklist. If you are comparing 2 or 3 candidate supplier prototypes side by side in one unified matrix, choose <strong>Sample Comparison</strong> ({summarizeRate(compOffers, "/ group")}). For 30–100+ unit stock batches requiring customized screening checkpoints, contact our team for a tailored batch scope.</>
+                <>Your product and selected modules determine the estimate. Only commissioned samples are covered. If instant pricing is unavailable, the estimator explains what to do next.</>
               )}
             </p>
           </details>

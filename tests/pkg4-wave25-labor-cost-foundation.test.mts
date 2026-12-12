@@ -30,7 +30,10 @@ function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+const { archivedOrderScenario } = await import("./_helpers/archived-orders");
+
 class Client {
+  readonly replayHistoricalOrder = archivedOrderScenario(() => this.jar.get("session"), this.fetch.bind(this));
   private jar = new Map<string, string>();
   async fetch(
     path: string,
@@ -244,11 +247,11 @@ test("2. Fixed-60s bug eliminated, real-clock auto-hooks (start/pause/resume/han
   const terms = (await cust.fetch("/public/terms")).terms.map((t: Record<string, any>) => t.id);
   const addr = (await cust.fetch("/me/receiving-address")).warehouse_address.id as string;
 
-  const draft = await cust.fetch("/orders", {
+  const draft = await cust.replayHistoricalOrder("/orders", {
     lines: [{ category_id: stdOffer.category_id, offer_id: stdOffer.offer_id, quantity: 1, attributes: { name: "Cost Lab Tee" } }],
   }, "POST", 201);
-  const quote = await cust.fetch(`/orders/${draft.id}/quotes`, { revision: draft.revision }, "POST", 201);
-  const sub = await cust.fetch(`/orders/${draft.id}/submit`, {
+  const quote = await cust.replayHistoricalOrder(`/orders/${draft.id}/quotes`, { revision: draft.revision }, "POST", 201);
+  const sub = await cust.replayHistoricalOrder(`/orders/${draft.id}/submit`, {
     revision: draft.revision,
     quote_id: quote.id,
     terms_version_ids: terms,

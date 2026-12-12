@@ -2200,7 +2200,7 @@ export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:b
   if(page==="finance") return <>{alertBanner}<AdminFinanceAnalytics demo={demo}/></>;
 
   const heading:Record<string,[string,string]>={
-    catalog:["品类与可售套餐目录","分类准入、服务类型与可售报价 SKU 版本价格分离管控；生产目录只发布完成 SOP 与能力审批的品类。"],
+    catalog:["品类与检验模板","管理品类准入、服务类型与已批准模板；商业费率由版本化价目表管理。"],
     templates:["品类检验能力与检查模板","所有检验能力与模板版本须经作者提交 + 独立审核人双人发布；已绑定历史订单保留原模板版本快照。"],
     "shipping-rates":["国内运费阶梯费率与试算","严格分离「运费费率版本发布管理」与「独立多包裹运费试算器」，所有已确认发运报价沿用签发时费率版本。"],
     config:["业务参数、收货公仓与工作日历","配置多版本公仓地址、报价有效期及 SLA 节假日/调休规则，禁止在前端写死业务参数。"],
@@ -2410,7 +2410,7 @@ export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:b
           onChange={next=>setCatalogTab(next as typeof catalogTab)}
           tabs={[
             {id:"categories",label:"类目运营准入",count:(data.categories??[]).length},
-            ...(superAdmin?[{id:"offers",label:"可售套餐 SKU 与版本定价",count:(data.offers??[]).length}]:[]),
+            ...(superAdmin?[{id:"offers",label:"服务模板与历史费率",count:(data.offers??[]).length}]:[]),
           ]}
         />
         <Link className="button sm" href="/admin/knowledge">服装知识库与模块目录 (PAGE-M47) →</Link>
@@ -2512,9 +2512,10 @@ export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:b
         )}
       </>}
 
-      {catalogTab==="offers"&&superAdmin&&<Panel title="可售套餐 SKU 与版本价格" subtitle="调价将签发新价格版本；客户已创建/已确认订单永久保留下单当时的价格快照。">
+      {catalogTab==="offers"&&superAdmin&&<Panel title="服务模板与历史费率" subtitle="此处仅管理履约模板关联。旧费率为历史参考，不用于新单报价。">
+        <Link href="/admin/pricing" className="button primary sm">管理版本化价目表</Link>
         <Table
-          headers={["SKU 编码","套餐名称","价格版本","当前单价 / 整包价","数量区间与交期","生效时间","状态","操作"]}
+          headers={["模板编码","模板名称","历史价格版本","原费率","原数量区间与交期","原生效时间","模板状态","操作"]}
           rows={(data.offers??[]).map((o:Row)=>[
             <strong key="s" className="code">{o.sku_code}</strong>,
             <div key="t" className="cell-stack">
@@ -2525,39 +2526,21 @@ export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:b
             o.rules?<div key="pr" className="cell-stack"><Money cents={o.rules.package_cents??o.rules.unit_cents} align="left"/><small className="muted">{o.rules.package_cents!=null?"整包一口价":"按件单价"}</small></div>:"—",
             o.rules?<span key="rg" className="nowrap">{o.rules.minimum}–{o.rules.maximum} 件 · {o.rules.business_days} 工作日</span>:"—",
             o.effective_from?stamp(o.effective_from,true):"—",
-            <Tag key="en" tone={o.enabled?"green":"gray"}>{o.enabled?"可售":"已停用"}</Tag>,
+            <Tag key="en" tone={o.enabled?"green":"gray"}>{o.enabled?"已启用":"已停用"}</Tag>,
             <Action key="op" sm run={async()=>{
               await request("/staff/admin/skus/"+o.sku_code+"/status","POST",{enabled:!o.enabled});
               reload();
-            }}>{o.enabled?"停用可售":"恢复可售"}</Action>,
+            }}>{o.enabled?"停用模板关联":"恢复模板关联"}</Action>,
           ])}
-          empty="暂无可售套餐。"
+          empty="暂无已关联模板。"
         />
-        {!!(data.offers??[]).length&&<>
-          <hr className="divider"/>
-          <Form inline label="签发新价格版本" run={async f=>{
-            const sku=text(f,"sku"),offer=(data.offers??[]).find((o:Row)=>o.sku_code===sku);
-            const cents=Math.round(Number(text(f,"price"))*100),days=Number(text(f,"days"));
-            const isPackage=offer?.rules?.package_cents!=null;
-            await request("/staff/admin/skus/"+sku+"/prices","POST",{rules:{
-              minimum:offer?.rules?.minimum??1,maximum:offer?.rules?.maximum??100,
-              ...(isPackage?{package_cents:cents}:{unit_cents:cents}),business_days:days,
-            }});reload();
-          }}>
-            <Select name="sku" label="套餐 SKU" choices={(data.offers??[]).map((o:Row)=>({id:o.sku_code,label:o.sku_code}))}/>
-            <Field name="price" label="新价格（USD）" type="number" min={.01} step=".01"/>
-            <Field name="days" label="承诺工作日" type="number" min={1} max={180} value={3}/>
-          </Form>
-        </>}
         {(data.templates??[]).some((t:Row)=>t.state==="PUBLISHED")&&<details className="card" style={{marginTop:14}}>
-          <summary>新建或绑定可售套餐 SKU（关联已发布模板）</summary>
-          <p className="small muted">新准入品类完成能力审批与模板发布后，可在此直接创建可售套餐并生效上架，无需改动通用业务代码。</p>
-          <Form label="创建并发布套餐 SKU" run={async f=>{
+          <summary>关联已发布的服务模板</summary>
+          <p className="small muted">新准入品类完成能力审批与模板发布后，可在此建立履约关联。绑定模板不发布费率。</p>
+          <Form label="保存模板关联" run={async f=>{
             const tplId=text(f,"template_version_id");
             const tpl=(data.templates??[]).find((t:Row)=>t.id===tplId);
             if(!tpl) throw new Error("请选择已发布的检验模板版本。");
-            const cents=Math.round(Number(text(f,"price"))*100);
-            const isPkg=text(f,"pricing_mode")==="package";
             await request("/staff/admin/offers","POST",{
               sku_code:text(f,"sku_code").toLowerCase(),
               category_id:tpl.category_id,
@@ -2565,12 +2548,6 @@ export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:b
               template_version_id:tpl.id,
               title:{en:text(f,"title_en"),"zh-CN":text(f,"title_zh")},
               enabled:true,
-              rules:{
-                minimum:Number(text(f,"minimum")),
-                maximum:Number(text(f,"maximum")),
-                ...(isPkg?{package_cents:cents}:{unit_cents:cents}),
-                business_days:Number(text(f,"days")),
-              },
             });
             reload();
           }}>
@@ -2580,16 +2557,9 @@ export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:b
               return {id:t.id,label:`${cat?.labels?.["zh-CN"]??cat?.slug??"类目"} · ${svc?.labels?.["zh-CN"]??svc?.code??"服务"} · ${t.template_key} v${t.version}`};
             })}/>
             <div className="inline-form">
-              <Field name="sku_code" label="SKU 编码（小写字母/数字/连字符）"/>
-              <Field name="title_zh" label="套餐中文名称"/>
-              <Field name="title_en" label="套餐英文名称"/>
-            </div>
-            <div className="inline-form">
-              <Select name="pricing_mode" label="计价方式" choices={[{id:"unit",label:"按件计价 (unit_cents)"},{id:"package",label:"整包一口价 (package_cents)"}]}/>
-              <Field name="minimum" label="最少件数" type="number" min={1} max={100} value={1}/>
-              <Field name="maximum" label="最多件数" type="number" min={1} max={100} value={50}/>
-              <Field name="price" label="单价 / 包价（USD）" type="number" min={.01} step=".01" value={15}/>
-              <Field name="days" label="承诺工作日" type="number" min={1} max={180} value={3}/>
+              <Field name="sku_code" label="履约编码（小写字母/数字/连字符）"/>
+              <Field name="title_zh" label="模板中文名称"/>
+              <Field name="title_en" label="模板英文名称"/>
             </div>
           </Form>
         </details>}

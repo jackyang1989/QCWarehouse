@@ -16,7 +16,9 @@ import {
   uuid,
   type Actor,
 } from "./common";
-import { CART_SUPPORTED_LOCALES, cartAcknowledgementsSchema } from "./commerce-cart";
+import { assertOrgCommerceActive, CART_SUPPORTED_LOCALES, cartAcknowledgementsSchema } from "./commerce-cart";
+import { assertSiteAcceptingOrders } from "./global-config-inventory";
+import { requireProductionCommerce } from "./production-commerce";
 import {
   resolveFrozenMerchantBinding,
   resolveOfferTemplateForGroup,
@@ -352,6 +354,23 @@ export async function listMyManualQuotes(db: DB, actor: Actor) {
   return { quotes: rows };
 }
 
+// A sent manual offer has a separately approved amount. Resolve its own
+// immutable source, never re-price it against a newer book or attach one later.
+async function newClaimSource(db: DB, ctx: Awaited<ReturnType<typeof loadAuthorizedQuoteContext>>) {
+  await assertSiteAcceptingOrders(db);
+  await assertOrgCommerceActive(db, ctx.orgId);
+  const snap = ctx.versionRow?.snapshot;
+  const source = ctx.quote.pricing_book_id && ctx.quote.pricing_book_version && snap?.pricing_source_hash
+    ? (await db.query<{id:string; book_id:string; version:number}>(
+        "SELECT id, book_id, version FROM pricing_book_versions WHERE book_id=$1 AND version=$2",
+        [ctx.quote.pricing_book_id, ctx.quote.pricing_book_version],
+      )).rows[0] : null;
+  guard(source && source.version === snap?.pricing_book_version
+    && hash(source.book_id + ":" + source.id) === snap.pricing_source_hash,
+    "QUOTE_SOURCE_UNVERIFIED", "Ask support to reissue this quote with a verified price book.");
+  return source;
+}
+
 export async function getMyManualQuotePreview(
   db: DB,
   actor: Actor,
@@ -387,6 +406,15 @@ export async function getMyManualQuotePreview(
     )
   ).rows[0] ?? null;
 
+  let acceptanceBlock: string | null = null;
+  if (effStatus === "sent" && !existingClaim) {
+    try {
+      await newClaimSource(db, ctx);
+    } catch (e) {
+      if (!(e instanceof Problem) || !["SITE_NOT_ACCEPTING_ORDERS","ACCOUNT_SERVICE_RESTRICTED","QUOTE_SOURCE_UNVERIFIED"].includes(e.code)) throw e;
+      acceptanceBlock = e.code;
+    }
+  }
   const channels = await listCustomerPaymentChannels(db);
   let primaryTerms: { primaryTermsId: string | null; termsVersionIds: string[]; snapshot: Array<{ id: string; doc_type: string; version: string }> } | null = null;
   try {
@@ -405,7 +433,8 @@ export async function getMyManualQuotePreview(
       version: ctx.quote.current_version,
       stored_status: ctx.quote.status,
       status: effStatus,
-      can_accept: effStatus === "sent" && !existingClaim,
+      can_accept: effStatus === "sent" && !existingClaim && !acceptanceBlock,
+      acceptance_block: acceptanceBlock,
       can_decline: effStatus === "sent" && !existingClaim,
       currency: String(snap.currency ?? ctx.quote.currency),
       locale: String(snap.locale ?? ctx.quote.locale),
@@ -588,6 +617,9 @@ export async function executeAcceptManualQuote(
       409,
     );
 
+    // Existing-claim replay above is read-only. Gate every NEW conversion before
+    // the existing-cart decision can abandon a draft or create any obligation.
+    const pricing = await newClaimSource(db, ctx);
     const snap = ctx.versionRow.snapshot;
     const currency = String(snap.currency ?? ctx.quote.currency).toUpperCase();
     guard(
@@ -639,6 +671,14 @@ export async function executeAcceptManualQuote(
     );
 
     const binding = await resolveFrozenMerchantBinding(db, input.channel);
+    const publication = binding.environment === "live" && !isDemo()
+      ? await requireProductionCommerce(db, pricing.id) : null;
+    const pricingSource = {
+      book_id: pricing.book_id,
+      book_version_id: pricing.id,
+      book_version: pricing.version,
+      ...(publication ? { production_publication_id: publication.publication_id, sla_version_id: publication.sla_version_id } : {}),
+    };
     if (!isDemo() && input.channel === "stripe") {
       const creds = await resolveMerchantStripeCredentials(db, { forNewCheckout: true });
       guard(
@@ -756,7 +796,7 @@ export async function executeAcceptManualQuote(
            structure_answers, expected_inbound_qty, purchased_base_inspection_qty,
            is_full_batch_inbound, pricing_book_version_id, quoted_total_cents, currency,
            preset, manual_quote_required, manual_quote_reasons, measurement_spec_mode
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $8, false, NULL, $9, 'USD', 'custom', true, $10::jsonb, 'record_actual_only')`,
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $8, false, $11, $9, 'USD', 'custom', true, $10::jsonb, 'record_actual_only')`,
         [
           grpId,
           cartId,
@@ -776,6 +816,7 @@ export async function executeAcceptManualQuote(
           qty,
           allocatedPerGroup[i],
           JSON.stringify([`Structured Manual Quote ${ctx.quote.quote_no} v${ctx.quote.current_version}`]),
+          pricing.id,
         ],
       );
       createdGroups.push({
@@ -803,6 +844,7 @@ export async function executeAcceptManualQuote(
 
     const commercialSnapshot = {
       source: "structured_manual_quote" as const,
+      ...pricingSource,
       manual_quote_id: ctx.quote.id,
       manual_quote_no: ctx.quote.quote_no,
       manual_quote_version: ctx.quote.current_version,
@@ -940,6 +982,7 @@ export async function executeAcceptManualQuote(
         JSON.stringify({
           terms: termsInfo.termsVersionIds,
           commerce_cart_id: cartId,
+          ...pricingSource,
           structured_manual_quote_id: ctx.quote.id,
           structured_manual_quote_version: ctx.quote.current_version,
         }),
@@ -972,6 +1015,7 @@ export async function executeAcceptManualQuote(
           source: "structured_manual_quote",
           order_id: createdOrder.id,
           commerce_cart_id: cartId,
+          ...pricingSource,
           structured_manual_quote_id: ctx.quote.id,
           structured_manual_quote_version: ctx.quote.current_version,
           quote_revision: insQuote.revision,

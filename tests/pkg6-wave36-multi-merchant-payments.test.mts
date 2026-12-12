@@ -57,6 +57,7 @@ interface MockSession {
 const stripeCallLog: Array<{ apiKey: string; op: string; ref?: string }> = [];
 const mockSessions = new Map<string, MockSession>();
 const mockEventsByKey = new Map<string, Stripe.Event[]>();
+const mockRefunds = new Map<string, { apiKey: string; pi: string; amount: number }>();
 let seqCounter = 1;
 
 function makeBalanceTx(chargeId: string, amount: number, txId: string) {
@@ -151,12 +152,22 @@ registerStripeClientFactory((apiKey) => {
       },
     },
     refunds: {
+      async retrieve(id: string) {
+        const recorded = mockRefunds.get(id);
+        assert(recorded && recorded.apiKey === apiKey, "Only the originating merchant may read the refund");
+        stripeCallLog.push({ apiKey, op: "refunds.retrieve", ref: id });
+        return { id, status: "succeeded", amount: recorded.amount, currency: "usd", payment_intent: recorded.pi,
+          balance_transaction: { ...makeBalanceTx(id, -recorded.amount, "txn_" + id), type: "refund",
+            fee: 0, net: -recorded.amount } };
+      },
       async create(params: { payment_intent: string; amount: number; metadata?: Record<string, string> }) {
         stripeCallLog.push({ apiKey, op: "refunds.create", ref: params.payment_intent });
         const sess = [...mockSessions.values()].find((s) => s.payment_intent === params.payment_intent);
         assert(sess && sess.key === apiKey, `Cross-merchant refund attempted: ${params.payment_intent} with key ${apiKey}`);
+        const id = `re_${apiKey === KEY_A ? "ma" : "mb"}_${seqCounter++}`;
+        mockRefunds.set(id, { apiKey, amount: params.amount, pi: params.payment_intent });
         return {
-          id: `re_${apiKey === KEY_A ? "ma" : "mb"}_${seqCounter++}`,
+          id,
           status: "succeeded",
           amount: params.amount,
           currency: "usd",
@@ -174,7 +185,10 @@ registerStripeClientFactory((apiKey) => {
   } as unknown as Stripe;
 });
 
+const { archivedOrderScenario } = await import("./_helpers/archived-orders");
+
 class Client {
+  readonly replayHistoricalOrder = archivedOrderScenario(() => this.jar.get("session"), this.fetch.bind(this));
   private jar = new Map<string, string>();
   async fetch(path: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
     const currentOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
@@ -286,15 +300,15 @@ async function createSubmittedOpenOrder(cust: Client, qty = 2) {
     (o: any) => o.sku_code === "apparel-inspection-1" || (o.service === "inspection" && o.rules?.unit_cents != null && (o.rules.maximum ?? 1) >= qty),
   );
   assert(offer, "Expected apparel inspection offer");
-  const draft = await cust.fetch(
+  const draft = await cust.replayHistoricalOrder(
     "/orders",
     { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: qty }] },
     "POST",
     201,
   );
-  const quote = await cust.fetch(`/orders/${draft.id}/quotes`, { revision: draft.revision }, "POST", 201);
+  const quote = await cust.replayHistoricalOrder(`/orders/${draft.id}/quotes`, { revision: draft.revision }, "POST", 201);
   const { terms } = await cust.fetch("/public/terms");
-  const sub = await cust.fetch(`/orders/${draft.id}/submit`, {
+  const sub = await cust.replayHistoricalOrder(`/orders/${draft.id}/submit`, {
     revision: draft.revision,
     quote_id: quote.id,
     terms_version_ids: terms.map((t: any) => t.id),
@@ -685,6 +699,11 @@ test("PKG-6 Wave 36 (TASK-207A · E313–E318): Multi-Merchant Stripe Governance
       )).rows[0];
       assert.equal(ps1.merchant_instance_id, merchantA.id);
       assert.equal(ps1.legal_entity_id, leA.id);
+      const refundBalance = (await pool.query(
+        "select merchant_instance_id,legal_entity_id,net_minor from payment_settlements where refund_id=$1", [reqRef.refund_id])).rows[0];
+      assert.equal(refundBalance.merchant_instance_id, merchantA.id);
+      assert.equal(refundBalance.legal_entity_id, leA.id);
+      assert.equal(Number(refundBalance.net_minor), -200);
 
       // Charge receipt on Order 1 calls KEY_A cleanly while Merchant B is primary
       const rcpt = await customer.fetch(`/charges/${order1Info.chargeId}/receipt`);

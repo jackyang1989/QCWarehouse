@@ -113,7 +113,10 @@ after(async () => {
   await pool.end();
 });
 
+const { archivedOrderScenario } = await import("./_helpers/archived-orders");
+
 class Client {
+  readonly replayHistoricalOrder = archivedOrderScenario(() => this.jar.get("session"), this.fetch.bind(this));
   private jar = new Map<string, string>();
   async fetch(path: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
     const multipart = body instanceof FormData;
@@ -424,7 +427,7 @@ test("PKG-6 Wave 34 (TASK-206A): OCR Governance, Vault Secrets, SSRF, Dynamic RB
           o.sku_code === "apparel-inspection-1" || (o.service === "inspection" && o.rules?.unit_cents != null && (o.rules.maximum ?? 1) >= 2),
       );
       assert(offer, "Expected active catalog offer for manual ordering without OCR");
-      const manualOrder = await customer.fetch("/orders", {
+      const manualOrder = await customer.replayHistoricalOrder("/orders", {
         lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 2 }],
       }, "POST", 201);
       assert.equal(manualOrder.state, "draft");

@@ -1,15 +1,13 @@
 import { z } from "zod";
 import type { DB } from "../db";
-import { currentTerms, requireCustomerActive, requireTerms } from "./auth";
+import { requireCustomerActive } from "./auth";
 import { assertOrgCommerceActive } from "./commerce-cart";
-import { audit, code, event, guard, isDemo, lock, one, orderCode, organization, revision, role, unresolvedQuotePayment, uuid, type Actor } from "./common";
+import { assertSiteAcceptingOrders } from "./global-config-inventory";
+import { event, guard, isDemo, lock, one, organization, Problem, unresolvedQuotePayment, uuid, type Actor } from "./common";
 import { inboundParcelOrders, inboundShortageConfirmed, orderAttributedParcelItems, orderInboundRegistration, orderQuotes, orderShipments } from "./fulfillment-reads";
 import { scopeSupplementForOrder } from "./scope-payment";
 import { customerItemHandlingHoldSql } from "./storage";
-import { newQuoteValidity } from "./quote-policy";
 import { itemInspectionStageSql } from "./inspection-stage";
-import { skuNoteLimit } from "./order-note-limits";
-import { assertSiteAcceptingOrders } from "./global-config-inventory";
 
 export const checkSchema = z.object({
   key:z.string().min(1).max(80), label:z.string().min(1).max(120), zh:z.string().min(1).max(120),
@@ -59,63 +57,22 @@ export const priceSchema=z.object({
   minimum:z.number().int().positive(),maximum:z.number().int().positive(),unit_cents:z.number().int().positive().optional(),
   package_cents:z.number().int().positive().optional(),business_days:z.number().int().positive(),demo:z.boolean().optional()
 }).refine(p=>p.maximum>=p.minimum && Number(!!p.unit_cents)+Number(!!p.package_cents)===1);
-export type LineInput={category_id:string; offer_id:string; template_version_id?:string; quantity:number; options?:object; attributes?:object; items?:object[]};
-async function validateLineSamples(db:DB,org:string,line:{category_id:string;quantity?:number;options?:unknown;attributes?:unknown;items?:unknown[];draft_items?:unknown[]},service:string) {
-  const items=(Array.isArray(line.items)?line.items:Array.isArray(line.draft_items)?line.draft_items:[]) as {category_id?:string;size_label?:string;size?:string;attachment_ids?:unknown}[];
-  const attrs=(line.attributes??{}) as {attachment_ids?:unknown;purchase_evidences?:unknown;expected_lines?:unknown};
-  const expectedLines=Array.isArray(attrs.expected_lines)?(attrs.expected_lines as {quantity?:unknown}[]):[];
-  if(expectedLines.length>0 && typeof line.quantity==="number") {
-    const expectedSum=expectedLines.reduce((sum,entry)=>sum+Math.max(0,Math.floor(Number(entry?.quantity)||0)),0);
-    guard(
-      expectedSum===line.quantity,
-      "VALIDATION_FAILED",
-      `Expected product lines total (${expectedSum}) must equal commissioned quantity (${line.quantity}).`,
-      422
-    );
+// The compatibility URLs exist only to let old clients recover safely. Retain
+// reads and obligations, never translate an obsolete SKU into a new charge.
+export async function retiredOrderEntry(db: DB, actor: Actor, op: string): Promise<never> {
+  // Existing client security/maintenance errors retain precedence. A permitted
+  // account still cannot make a fresh legacy write, including in demo mode.
+  if (op === "submitOrder") {
+    await requireCustomerActive(db, actor);
+    await assertSiteAcceptingOrders(db);
   }
-  const lineAttachments=Array.isArray(attrs.attachment_ids)?attrs.attachment_ids:[];
-  const evidences=Array.isArray(attrs.purchase_evidences)
-    ?(attrs.purchase_evidences as {media_id?:unknown;extraction_status?:unknown;candidates?:unknown}[])
-    :[];
-  const hasBlockingEvidence=evidences.some(ev=>
-    ev?.extraction_status==="pending_reassociation"
-  );
-  guard(
-    !hasBlockingEvidence,
-    "VALIDATION_FAILED",
-    "Confirm or remove retained purchase evidence from the previous service before saving or requesting a quote.",
-    422
-  );
-  const evidenceMediaIds=evidences.map(e=>e?.media_id).filter(Boolean);
-  const itemAttachments=items.flatMap(item=>Array.isArray(item?.attachment_ids)?item.attachment_ids:[]);
-  const allAttachments=[...new Set([...lineAttachments,...evidenceMediaIds,...itemAttachments])];
-  for(const rawId of allAttachments) {
-    const mediaId=z.string().uuid().parse(rawId);
-    const media=(await db.query("select 1 from media_assets where id=$1 and org_id=$2 and kind='attachment' and status='ready'",[mediaId,org])).rowCount;
-    guard(media,"EVIDENCE_MISMATCH","Attachment does not belong to this account.",422);
+  if (op === "createDraft" || op === "submitOrder") {
+    await assertOrgCommerceActive(db, organization(actor));
   }
-  if(service==="compare") {
-    const mismatch=items.some(item=>typeof item?.category_id==="string" && item.category_id!==line.category_id);
-    const optCategories=(line.options as {item_categories?:unknown})?.item_categories;
-    const optMismatch=Array.isArray(optCategories) && optCategories.some(cat=>typeof cat==="string" && cat!==line.category_id);
-    guard(!mismatch && !optMismatch,"INCOMPATIBLE_SAMPLES","Direct comparison requires items from the same product category.",422);
-    const sizes=items.map(item=>String(item?.size_label??item?.size??"").trim()).filter(Boolean);
-    const sizeMismatchConfirmed=(line.options as {size_mismatch_confirmed?:unknown})?.size_mismatch_confirmed===true ||
-      (line.attributes as {size_mismatch_confirmed?:unknown})?.size_mismatch_confirmed===true;
-    guard(new Set(sizes).size<=1 || sizeMismatchConfirmed,"VALIDATION_FAILED","Confirm size mismatch before comparing items of different sizes.",422);
-  }
-  if(service==="reference_match") {
-    const ref=z.object({reference_id:z.string().uuid()}).parse(line.options);
-    const sample=(await db.query<{id:string;state:string;not_expired:boolean;category_id:string|null}>(`
-      select r.id,r.state,r.expires_at>now() not_expired,
-        ${referenceCategorySql} category_id
-      from reference_samples r where r.id=$1 and r.org_id=$2`,[ref.reference_id,org])).rows[0];
-    guard(sample,"NOT_FOUND","Record not found.",404);
-    const sampleCat=sample.category_id;
-    guard(!sampleCat || sampleCat===line.category_id,"INCOMPATIBLE_SAMPLES","The reference sample belongs to a different product category.",422);
-    guard(sample.state==="active" && sample.not_expired,"REFERENCE_UNAVAILABLE","The selected reference sample is expired or unavailable.");
-  }
+  throw new Problem("LEGACY_ORDER_ENTRY_RETIRED",
+    "This order form has retired. Your previous data is unchanged. Review the details in your order history and use the inspection cart for new work.", 410);
 }
+
 export const referenceCategorySql=`coalesce(
   (select l.category_id::text from order_line_item_links a join order_lines l on l.id=a.order_line_id
    where a.item_id=r.item_id order by a.linked_at desc limit 1),
@@ -128,7 +85,7 @@ const offersSql=`
   from service_offers o join service_types st on st.id=o.service_type_id
   join offer_templates ot on ot.offer_id=o.id join categories c on c.id=ot.category_id
   join template_versions t on t.id=ot.template_version_id
-  join lateral(select * from sku_prices sp where sp.offer_id=o.id and effective_from<=now()
+  left join lateral(select * from sku_prices sp where sp.offer_id=o.id and effective_from<=now()
     and (effective_to is null or effective_to>now()) order by effective_from desc,version desc limit 1) p on true
   where o.enabled and c.status='ACTIVE' and c.admission_snapshot is not null and t.state='PUBLISHED'
     and exists(select 1 from template_capabilities tc where tc.template_version_id=t.id)
@@ -143,147 +100,14 @@ export async function catalog(db:DB,includeDemo=isDemo()) {
     .filter(row=>allowOfferRow(row,includeDemo))
     .map(({admission_snapshot: _admission, ...rest}) => rest);
 }
-async function eligible(db: DB, line: LineInput,manual=false) {
-  const offer=(await db.query(offersSql+" and o.id=$1 and c.id=$2 order by t.version desc limit 1",[line.offer_id,line.category_id])).rows[0];
-  guard(offer && allowOfferRow(offer),"OFFER_UNAVAILABLE","This offer is not available.");
-  const p=priceSchema.parse(offer.rules);
-  guard(line.quantity>=p.minimum && (!line.items || line.items.length<=line.quantity) &&
-    (offer.service!=="compare" || [2,3].includes(line.quantity)), "QUANTITY_UNAVAILABLE","Choose a valid quantity for this service.",422);
-  guard(line.quantity<=p.maximum || manual && offer.service==="inspection","MANUAL_QUOTE_REQUIRED","Request a staff quote for this quantity.",422);
-  return {offer,p};
-}
 export async function ownOrder(db:DB,actor:Actor,id:string,write=false) {
   const org=organization(actor);
   if(write) await lock(db,"org:"+org);
   return one(db,"select * from orders where id=$1 and org_id=$2"+(write?" for update":""),[id,org]);
 }
-export async function saveOrder(db:DB,actor:Actor,input:{lines:LineInput[];customer_notes?:string;revision?:number},id?:string) {
-  const org=organization(actor);
-  await lock(db,"org:"+org);
-  guard(input.lines.length<=20 && input.lines.reduce((n,l)=>n+l.quantity,0)<=300,"QUANTITY_UNAVAILABLE","This request needs a custom quote.",422);
-  let order;
-  if(id) {
-    order=await ownOrder(db,actor,id,true);
-    revision(order.revision,input.revision!);
-    guard(order.state==="draft","ORDER_NOT_EDITABLE","Only draft orders can be edited.");
-    await db.query("delete from order_lines where order_id=$1",[id]);
-    order=await one(db,"update orders set customer_notes=coalesce($2,customer_notes),revision=revision+1,updated_at=now() where id=$1 returning *",[id,input.customer_notes??null]);
-  } else {
-    await assertOrgCommerceActive(db, org);
-    let createdOrder = null;
-    for (let attempt = 0; attempt < 10; attempt++) {
-      const inserted = await db.query(
-        `insert into orders(id,public_no,org_id,created_by,customer_notes,is_test)
-         values($1,$2,$3,$4,$5,$6)
-         on conflict (public_no) do nothing
-         returning *`,
-        [uuid(), orderCode(attempt >= 5 ? 1 : 0), org, actor.id, input.customer_notes ?? null, isDemo()],
-      );
-      if (inserted.rows[0]) {
-        createdOrder = inserted.rows[0];
-        break;
-      }
-    }
-    guard(createdOrder, "ORDER_CODE_EXHAUSTED", "Could not allocate a unique order number. Try again.", 503);
-    order = createdOrder;
-  }
-  for(const [lineIndex,line] of input.lines.entries()) {
-    const {offer}=await eligible(db,line,true);
-    guard(!line.template_version_id||line.template_version_id===offer.template_version_id,
-      "TEMPLATE_CHANGED","The checklist changed. Reload the service and review the current checklist.");
-    if(offer.category_slug==="apparel"&&offer.content.subcategory) {
-      const declarations=[line.attributes,...(line.items??[])] as ({garment_type?:unknown}|undefined)[];
-      guard(declarations.every(fields=>!fields?.garment_type||fields.garment_type===offer.content.subcategory),
-        "INCOMPATIBLE_SAMPLES","Choose the checklist that matches the declared garment type.",422);
-    }
-    await validateLineSamples(db,org,line,offer.service);
-    const rawExpected=Array.isArray((line.attributes as Record<string,unknown>|undefined)?.expected_lines)
-      ?((line.attributes as Record<string,unknown>).expected_lines as Record<string,unknown>[])
-      :[];
-    const skuNotes=new Map<string,string>();
-    for(const [index,el] of rawExpected.entries()) {
-      const note=el?.inspection_note;
-      if(note===undefined||note===null) continue;
-      guard(typeof note==="string"&&Array.from(note.trim()).length<=skuNoteLimit,
-        "SKU_NOTE_TOO_LONG",`Keep each SKU note within ${skuNoteLimit} characters.`,422);
-      if(note.trim()) skuNotes.set(String(el.id??`EL-${index+1}`),note.trim());
-    }
-    const expandedFromExpected:Record<string,unknown>[]=[];
-    if(!line.items?.length && rawExpected.length>0) {
-      for(let elIdx=0;elIdx<rawExpected.length;elIdx++) {
-        const el=rawExpected[elIdx]??{};
-        const count=Math.max(0,Math.floor(Number(el.quantity??0)||0));
-        for(let q=0;q<count&&expandedFromExpected.length<line.quantity;q++) {
-          expandedFromExpected.push({
-            expected_line_id:String(el.id??`EL-${elIdx+1}`),
-            sku_code:typeof el.sku_code==="string"?el.sku_code.trim():undefined,
-            name:typeof el.product_name==="string"&&el.product_name.trim()?el.product_name.trim():((line.attributes as Record<string,unknown>|undefined)?.name??undefined),
-            color_declared:typeof el.color_declared==="string"?el.color_declared.trim():undefined,
-            size_label:typeof el.size_label==="string"?el.size_label.trim():undefined,
-            supplier_alias:typeof el.supplier_alias==="string"?el.supplier_alias.trim():undefined,
-            declared_tracking_no:typeof el.tracking_no==="string"?el.tracking_no.trim():undefined,
-            garment_type:(line.attributes as Record<string,unknown>|undefined)?.garment_type,
-          });
-        }
-      }
-    }
-    const normalizedItems=Array.from({length:line.quantity},(_,idx)=>{
-      const raw=(line.items?.[idx]??expandedFromExpected[idx]??{}) as Record<string,unknown>;
-      const note=skuNotes.get(String(raw.expected_line_id??""));
-      const defaultCode=`L${lineIndex+1}-P${String(idx+1).padStart(2,"0")}`;
-      return {
-        position:idx+1,
-        sample_code:typeof raw.sample_code==="string"&&raw.sample_code.trim()?raw.sample_code.trim():defaultCode,
-        ...raw,
-        ...(note&&raw.notes===undefined?{notes:note}:{}),
-      };
-    });
-    await db.query(`insert into order_lines(order_id,org_id,offer_id,category_id,template_version_id,quantity,options,attributes,draft_items)
-      values($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-      [order.id,org,line.offer_id,line.category_id,offer.template_version_id,line.quantity,line.options??{},line.attributes??{},JSON.stringify(normalizedItems)]);
-  }
-  await audit(db,actor,id?"edit_draft":"create_draft","orders",order.id);
-  return orderDTO(order as Parameters<typeof orderDTO>[0]);
-}
 export function orderDTO(o:{id:string;public_no:string;state:string;revision:number}) {
   return {id:o.id,public_no:o.public_no,state:o.state,revision:o.revision};
 }
-const orderTerms=["terms","privacy","restricted_items","report_notice"];
-async function pricedLines(db:DB,id:string,manual=false) {
-  const lines=(await db.query("select * from order_lines where order_id=$1 order by id",[id])).rows;
-  guard(lines.length,"ORDER_EMPTY","Add at least one service.");
-  const snapshot=[];
-  for(const line of lines) {
-    const {offer,p}=await eligible(db,line,manual);
-    guard(offer.template_version_id===line.template_version_id,"TEMPLATE_CHANGED","Review the latest inspection template.");
-    const pendingEvidence=(Array.isArray(line.attributes?.purchase_evidences)?line.attributes.purchase_evidences:[])
-      .some((ev:{extraction_status?:unknown;candidates?:unknown})=>
-        ev?.extraction_status==="needs_confirmation" && Array.isArray(ev?.candidates) && ev.candidates.length>0);
-    guard(!pendingEvidence,"VALIDATION_FAILED","Confirm or discard pending extracted purchase rows before requesting an official quote.",422);
-    await validateLineSamples(db,line.org_id,line,offer.service);
-    snapshot.push({order_line_id:line.id,category_id:line.category_id,offer_id:line.offer_id,template_version_id:line.template_version_id,
-      quantity:line.quantity,price_version:offer.price_version,amount_cents:p.package_cents??p.unit_cents!*line.quantity,
-      business_days:p.business_days,options:line.options});
-  }
-  return snapshot;
-}
-export async function quoteOrder(db:DB,actor:Actor,id:string,rev:number) {
-  const order=await ownOrder(db,actor,id,true);
-  revision(order.revision,rev);
-  guard(order.state==="draft" || order.state==="awaiting_payment","ORDER_NOT_EDITABLE","Order is already in fulfillment.");
-  const snapshot=await pricedLines(db,id),terms=await currentTerms(db,orderTerms);
-  guard(terms.length===4,"TERMS_UNAVAILABLE","Ordering is unavailable until current terms are published.");
-  const validity=await newQuoteValidity(db,"inspection");
-  return storeQuote(db,id,snapshot,{terms:terms.map(t=>t.id),order_revision:rev,quote_validity:validity.snapshot},validity.expires_at);
-}
-async function storeQuote(db:DB,id:string,snapshot:Awaited<ReturnType<typeof pricedLines>>,terms:object,expires:Date) {
-  const previous=await one<{n:number}>(db,"select coalesce(max(revision),0) n from inspection_quotes where order_id=$1",[id]);
-  return one(db,`insert into inspection_quotes(order_id,revision,line_snapshot,terms_snapshot,amount_cents,currency,expires_at)
-    values($1,$2,$3,$4,$5,'USD',$6)
-    returning id,order_id,revision,line_snapshot,amount_cents,currency,expires_at`,
-    [id,previous.n+1,JSON.stringify(snapshot),terms,snapshot.reduce((n,l)=>n+l.amount_cents,0),expires]);
-}
-
 export const expiredManualInspectionPaymentSql=`o.state='awaiting_payment' and exists(
   select 1 from inspection_quotes q join charge_items c on c.inspection_quote_id=q.id and c.org_id=o.org_id
   where q.order_id=o.id and q.id::text=o.submission_snapshot->>'quote_id'
@@ -296,101 +120,6 @@ export const eligibleManualQuoteOrderSql=`(o.state='draft' or (${expiredManualIn
 async function canRenewManualInspection(db:DB,id:string,state:string) {
   if(state!=="awaiting_payment") return false;
   return (await one<{renewable:boolean}>(db,`select (${expiredManualInspectionPaymentSql}) renewable from orders o where o.id=$1`,[id])).renewable;
-}
-
-export async function requestManualQuote(db:DB,actor:Actor,id:string,rev:number,reason:string) {
-  const order=await ownOrder(db,actor,id,true);
-  revision(order.revision,rev);
-  guard(order.state==="draft"||await canRenewManualInspection(db,id,order.state),"ORDER_NOT_EDITABLE",
-    "An updated manual quote is available after the current quote expires and pending payments are resolved.");
-  await pricedLines(db,id,true);
-  const current=(await db.query(`select r.id,r.state from manual_quote_requests r
-    left join inspection_quotes q on q.id=r.accepted_quote_id
-    where r.order_id=$1 and r.revision=$2
-      and (r.state='requested' or (r.state='offered' and q.expires_at>now() and q.accepted_at is null))`,[id,rev])).rows[0];
-  if(current) return current;
-  const req=await one(db,`insert into manual_quote_requests(id,org_id,order_id,revision,state,due_at,reason)
-    values($1,$2,$3,$4,'requested',now()+interval '2 days',$5)
-    on conflict(order_id,revision) do update set state='requested',reason=excluded.reason,
-      due_at=excluded.due_at,assignee_id=null,accepted_quote_id=null
-    returning id,state`,[uuid(),order.org_id,id,rev,reason]);
-  await audit(db,actor,"request_manual_quote","manual_quote_requests",req.id);
-  return req;
-}
-type ManualQuote={revision:number;reason:string;expires_at:string;terms_version_ids:string[];
-  lines:{order_line_id:string;amount_cents:number;business_days:number}[]};
-export async function issueManualQuote(db:DB,actor:Actor,id:string,input:ManualQuote) {
-  role(actor,"support","super_admin");
-  const initial=await one(db,"select org_id from orders where id=$1",[id]);
-  await lock(db,"org:"+initial.org_id);
-  const order=await one(db,"select * from orders where id=$1 for update",[id]);
-  revision(order.revision,input.revision);
-  guard(order.state==="draft"||await canRenewManualInspection(db,id,order.state),"ORDER_NOT_EDITABLE",
-    "This order is no longer eligible for a manual quote.");
-  const request=await one(db,`select * from manual_quote_requests where order_id=$1 and revision=$2
-    and state in ('requested','offered') for update`,[id,input.revision]);
-  guard(!request.assignee_id || request.assignee_id===actor.id,"QUOTE_ASSIGNEE_REQUIRED","Another staff member owns this request.",403);
-  const expires=new Date(input.expires_at),now=Date.now();
-  guard(expires.valueOf()>now && expires.valueOf()<=now+30*86400_000,"QUOTE_EXPIRY_INVALID","Set a future expiry within 30 days.",422);
-  const terms=await currentTerms(db,orderTerms);
-  requireTerms(terms,input.terms_version_ids,4);
-  const scoped=await pricedLines(db,id,true);
-  const byLine=new Map(input.lines.map(line=>[line.order_line_id,line]));
-  guard(byLine.size===input.lines.length && byLine.size===scoped.length &&
-    scoped.every(line=>byLine.has(line.order_line_id)) && input.lines.every(line=>line.amount_cents<=10_000_000 && line.business_days<=180),
-    "QUOTE_LINES_INVALID","Enter a valid amount and lead time for each current order line.",422);
-  const snapshot=scoped.map(line=>({...line,...byLine.get(line.order_line_id)!}));
-  if(snapshot.every(line=>line.amount_cents===0)) role(actor,"super_admin");
-  const quote=await storeQuote(db,id,snapshot,{
-    terms:terms.map(t=>t.id),order_revision:input.revision,manual_request_id:request.id,issued_by:actor.id
-  },expires);
-  await db.query("update manual_quote_requests set assignee_id=$2,state='offered',accepted_quote_id=$3 where id=$1",[request.id,actor.id,quote.id]);
-  await audit(db,actor,"issue_manual_quote","manual_quote_requests",request.id,{quote_id:quote.id,reason:input.reason});
-  await event(db,"quote.offered",{order_id:id,quote_id:quote.id});
-  return quote;
-}
-export async function submitOrder(db:DB,actor:Actor,id:string,input:{revision:number;quote_id:string;terms_version_ids:string[];acknowledgements:object}) {
-  await requireCustomerActive(db,actor);
-  const order=await ownOrder(db,actor,id,true);
-  revision(order.revision,input.revision);
-  guard(order.state==="draft" || order.state==="awaiting_payment","ORDER_NOT_EDITABLE","Order is already in fulfillment.");
-  if(order.state==="draft") {
-    await assertSiteAcceptingOrders(db);
-    await assertOrgCommerceActive(db,order.org_id);
-  }
-  const q=await one(db,`select *,expires_at>now() valid from inspection_quotes where id=$1 and order_id=$2 for update`,[input.quote_id,id]);
-  const terms=await currentTerms(db,orderTerms);
-  requireTerms(terms,input.terms_version_ids,4);
-  const manualId=q.terms_snapshot.manual_request_id as string|undefined;
-  const current=await pricedLines(db,id,!!manualId);
-  if(manualId) await one(db,`select id from manual_quote_requests where id=$1 and order_id=$2
-    and state='offered' and accepted_quote_id=$3 for update`,[manualId,id,q.id]);
-  guard(q.valid && !q.accepted_at && q.terms_snapshot.order_revision===order.revision &&
-    terms.every(t=>q.terms_snapshot.terms.includes(t.id)) &&
-    current.every((l,i)=>q.line_snapshot[i]?.price_version===l.price_version && (manualId || q.line_snapshot[i]?.amount_cents===l.amount_cents)) &&
-    current.length===q.line_snapshot.length,
-    "QUOTE_STALE","Request a new quote before paying.");
-  const existing=(await db.query(`select c.id from charge_items c join inspection_quotes q on q.id=c.inspection_quote_id
-    where q.order_id=$1 and c.org_id=$2 and c.instruction_id is null and c.scope_revision_id is null and c.voided_at is null and ${unresolvedQuotePayment}`,[id,order.org_id])).rowCount;
-  guard(!existing,"PAYMENT_PROCESSING","Wait for the existing payment to resolve.");
-  await db.query(`update charge_items c set voided_at=now() from inspection_quotes q
-    where q.id=c.inspection_quote_id and q.order_id=$1 and c.instruction_id is null and c.scope_revision_id is null and c.applied_payment_id is null and c.voided_at is null`,[id]);
-  await db.query("update inspection_quotes set accepted_at=now() where id=$1",[q.id]);
-  if(manualId) await db.query("update manual_quote_requests set state='accepted' where id=$1",[manualId]);
-  await db.query("insert into consents(id,order_id,user_id,terms_version_ids,acknowledgements) values($1,$2,$3,$4,$5)",[uuid(),id,actor.id,input.terms_version_ids,input.acknowledgements]);
-  const charge=await one(db,`insert into charge_items(org_id,purpose,inspection_quote_id,amount_cents,currency,snapshot)
-    values($1,'inspection',$2,$3,'USD',$4) returning id as charge_item_id,amount_cents,currency`,
-    [order.org_id,q.id,q.amount_cents,{order_id:id,quote_revision:q.revision}]);
-  const updated=await one(db,`update orders set state='awaiting_payment',price_cents=$2,submission_snapshot=$3,revision=revision+1
-    where id=$1 returning *`,[id,q.amount_cents,{quote_id:q.id,lines:q.line_snapshot,terms:input.terms_version_ids}]);
-  if(q.amount_cents===0) {
-    guard(manualId && q.terms_snapshot.issued_by,"FREE_AUTHORIZATION_REQUIRED","A zero-price inspection requires staff authorization.");
-    await db.query("update charge_items set free_authorization=$2 where id=$1",[charge.charge_item_id,{quote_id:q.id,authorized_by:q.terms_snapshot.issued_by}]);
-    await activatePaidOrder(db,id);
-  }
-  await audit(db,actor,"submit_order","orders",id);
-  const result=q.amount_cents===0?await ownOrder(db,actor,id):updated;
-  return {order:orderDTO(result as Parameters<typeof orderDTO>[0]),charge};
 }
 
 export async function activatePaidOrder(db:DB,orderId:string) {

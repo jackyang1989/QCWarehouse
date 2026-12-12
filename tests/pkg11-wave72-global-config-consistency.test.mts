@@ -35,7 +35,10 @@ function sha256(val: string | Buffer): string {
   return createHash("sha256").update(val).digest("hex");
 }
 
+const { archivedOrderScenario } = await import("./_helpers/archived-orders");
+
 class Client {
+  readonly replayHistoricalOrder = archivedOrderScenario(() => this.jar.get("session"), this.fetch.bind(this));
   jar = new Map<string, string>();
   async fetch(reqPath: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
     const csrf = this.jar.get("qcw_csrf");
@@ -295,11 +298,11 @@ test("T72-2 (§90.1 / §90.2 / G07): Safety baseline 403, key governance, SoD si
 
   // Sensitive SoD key: site.accepting_orders = false -> draft does NOT affect consumer until 2nd super_admin approves!
   const cust = await createCustomer("site-pause-72");
-  const existingOrd = await cust.client.fetch("/orders", {
+  const existingOrd = await cust.client.replayHistoricalOrder("/orders", {
     lines: [{ category_id: offerRef.category_id, offer_id: offerRef.offer_id, quantity: 1 }],
   }, "POST", 201);
-  const existingQ = await cust.client.fetch(`/orders/${existingOrd.body.id}/quotes`, { revision: existingOrd.body.revision }, "POST", 201);
-  await cust.client.fetch(`/orders/${existingOrd.body.id}/submit`, {
+  const existingQ = await cust.client.replayHistoricalOrder(`/orders/${existingOrd.body.id}/quotes`, { revision: existingOrd.body.revision }, "POST", 201);
+  await cust.client.replayHistoricalOrder(`/orders/${existingOrd.body.id}/submit`, {
     revision: existingOrd.body.revision,
     quote_id: existingQ.body.id,
     terms_version_ids: termsVersionIds,
@@ -363,10 +366,10 @@ test("T72-2 (§90.1 / §90.2 / G07): Safety baseline 403, key governance, SoD si
     200,
   );
 
-  const pausedDraftOrd = await cust.client.fetch("/orders", {
+  const pausedDraftOrd = await cust.client.replayHistoricalOrder("/orders", {
     lines: [{ category_id: offerRef.category_id, offer_id: offerRef.offer_id, quantity: 1 }],
   }, "POST", 201);
-  const pausedQ = await cust.client.fetch(`/orders/${pausedDraftOrd.body.id}/quotes`, { revision: pausedDraftOrd.body.revision }, "POST", 201);
+  const pausedQ = await cust.client.replayHistoricalOrder(`/orders/${pausedDraftOrd.body.id}/quotes`, { revision: pausedDraftOrd.body.revision }, "POST", 201);
   const blockedSubmit = await cust.client.fetch(`/orders/${pausedDraftOrd.body.id}/submit`, {
     revision: pausedDraftOrd.body.revision,
     quote_id: pausedQ.body.id,
@@ -401,7 +404,7 @@ test("T72-2 (§90.1 / §90.2 / G07): Safety baseline 403, key governance, SoD si
     "POST",
     200,
   );
-  await cust.client.fetch(`/orders/${pausedDraftOrd.body.id}/submit`, {
+  await cust.client.replayHistoricalOrder(`/orders/${pausedDraftOrd.body.id}/submit`, {
     revision: pausedDraftOrd.body.revision,
     quote_id: pausedQ.body.id,
     terms_version_ids: termsVersionIds,
@@ -511,10 +514,10 @@ test("T72-3 (PAGE-M11 / §90): Warehouse-address region_id validation, calendar.
 
   // quotes.validity update affects NEW quotes without rewriting historical quote expires_at
   const cust = await createCustomer("qpol-72");
-  const ordOld = await cust.client.fetch("/orders", {
+  const ordOld = await cust.client.replayHistoricalOrder("/orders", {
     lines: [{ category_id: offerRef.category_id, offer_id: offerRef.offer_id, quantity: 1 }],
   }, "POST", 201);
-  const quoteOld = await cust.client.fetch(`/orders/${ordOld.body.id}/quotes`, { revision: ordOld.body.revision }, "POST", 201);
+  const quoteOld = await cust.client.replayHistoricalOrder(`/orders/${ordOld.body.id}/quotes`, { revision: ordOld.body.revision }, "POST", 201);
   const oldDbBefore = (await pool.query<{ expires_at: Date }>(`SELECT expires_at FROM inspection_quotes WHERE id = $1`, [quoteOld.body.id])).rows[0].expires_at.toISOString();
 
   await superAdmin1.client.fetch(
@@ -523,10 +526,10 @@ test("T72-3 (PAGE-M11 / §90): Warehouse-address region_id validation, calendar.
     "PUT",
     200,
   );
-  const ordNew = await cust.client.fetch("/orders", {
+  const ordNew = await cust.client.replayHistoricalOrder("/orders", {
     lines: [{ category_id: offerRef.category_id, offer_id: offerRef.offer_id, quantity: 1 }],
   }, "POST", 201);
-  const quoteNew = await cust.client.fetch(`/orders/${ordNew.body.id}/quotes`, { revision: ordNew.body.revision }, "POST", 201);
+  const quoteNew = await cust.client.replayHistoricalOrder(`/orders/${ordNew.body.id}/quotes`, { revision: ordNew.body.revision }, "POST", 201);
   const newDurationMs = Date.parse(quoteNew.body.expires_at) - Date.now();
   assert(newDurationMs > 20 * 3600_000, "New quote must reflect 1440-min updated validity");
   const oldDbAfter = (await pool.query<{ expires_at: Date }>(`SELECT expires_at FROM inspection_quotes WHERE id = $1`, [quoteOld.body.id])).rows[0].expires_at.toISOString();

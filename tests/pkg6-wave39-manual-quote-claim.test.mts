@@ -24,6 +24,7 @@ process.env.NODE_ENV = "test";
 const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
 
 const { handle } = await import("../packages/core/http");
+const { workOnce } = await import("../packages/core/worker");
 const { pool } = await import("../packages/db");
 const { registerStripeClientFactory } = await import("../packages/core/payment-merchants");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
@@ -900,6 +901,19 @@ test("T39-3 (PUB-12): Superseded v1, wrong version, expired, declined, withdrawn
 });
 
 test("T39-4: Existing draft cart merge/separate prompt, terms/channel guards, M49 traceability, portal routes & i18n", async () => {
+  // Settle an independent order through the isolated checkout before either
+  // pause. Pausing new intake must not freeze paid work or customer credits.
+  const paidInquiry = await createVerifiedGuestInquiry(customerA.email, "T39-4 Existing paid work");
+  const paidQuote = await issueStructuredManualQuote(paidInquiry.inquiryId);
+  const { body: paid } = await clientA.fetch("/me/manual-quotes/accept", {
+    token: paidQuote.guest_view_token, expected_version: 1, acknowledgements: fullAcks, channel: "stripe",
+  });
+  await clientA.fetch(`/checkout/demo/${paid.attempt_id}`, {});
+  const paidPath = "/orders/" + paid.order_id;
+  const initialPaid = (await clientA.fetch(paidPath + "/payment-context")).body;
+  assert(initialPaid.order.paid_at);
+  const initialTotal = initialPaid.allocations.reduce((sum:number, line:{allocated_cents:number}) => sum + line.allocated_cents, 0);
+  let refunded = 0;
   const inq = await createVerifiedGuestInquiry(customerA.email, "T39-4 Cart Choice & Guards");
   const sent = await issueStructuredManualQuote(inq.inquiryId);
 
@@ -920,6 +934,71 @@ test("T39-4: Existing draft cart merge/separate prompt, terms/channel guards, M4
     "POST",
     201,
   );
+
+  // Independent config reviewer is an isolated fixture, not a production role change.
+  const reviewerId = randomUUID();
+  const emailId = randomUUID();
+  const email = `intake-${reviewerId.slice(0, 8)}@qcw.test`;
+  await pool.query("INSERT INTO users (id, display_name, locale, status) VALUES ($1,'Intake reviewer','en','active')", [reviewerId]);
+  await pool.query(`INSERT INTO user_emails (id,user_id,original_email,normalized_email,is_primary,login_enabled,verified_at)
+    VALUES ($1,$2,$3::text,$3::citext,true,true,now())`, [emailId,reviewerId,email]);
+  await pool.query(`INSERT INTO auth_identities (id,user_id,email_id,provider,issuer,subject,status,linked_at)
+    VALUES ($1,$2,$3,'email_otp','qcwarehouse',$4,'active',now())`, [randomUUID(),reviewerId,emailId,emailId]);
+  await pool.query("INSERT INTO staff_roles (user_id, role) VALUES ($1,'super_admin')", [reviewerId]);
+  const intakeReviewer = new Client();
+  await intakeReviewer.loginWithMfa(email);
+  async function setIntake(value:boolean) {
+    const draft = await adminClient.fetch("/staff/admin/config/site.accepting_orders", {
+      value, change_reason: value ? "Resume order intake" : "Temporary intake pause",
+    }, "PUT");
+    await intakeReviewer.fetch(`/staff/admin/config/site.accepting_orders/versions/${draft.body.version.id}/approve`, {});
+  }
+  const payload = { quote_id: sent.quote.id, expected_version: 1, acknowledgements: fullAcks,
+    existing_cart_choice: "clear_existing_draft", initiate_payment: false };
+  async function assertPaused(code: string, status: number) {
+    const obligations = async () => (await pool.query(`select (select count(*) from orders) orders,
+      (select count(*) from inspection_quotes) quotes, (select count(*) from charge_items) charges,
+      (select count(*) from payments) payments`)).rows[0];
+    const before = await obligations();
+    const preview = await clientA.fetch("/me/manual-quotes/preview?quote_id=" + sent.quote.id);
+    assert.equal(preview.body.quote.can_accept, false);
+    assert.equal(preview.body.quote.acceptance_block, code);
+    assert.equal(preview.body.quote.can_decline, true);
+    const denied = await clientA.fetch("/me/manual-quotes/accept", payload, "POST", status);
+    assert.equal(denied.body.error.code, code);
+    const deniedCart = await clientA.fetch(`/cart/${draftCartId}/pay`, {
+      channel: "stripe", acknowledgements: fullAcks, confirm_price_change: true,
+    }, "POST", status);
+    assert.equal(deniedCart.body.error.code, code);
+    assert.deepEqual(await obligations(), before);
+    assert.equal((await pool.query("select status from commerce_carts where id=$1", [draftCartId])).rows[0].status, "draft");
+    assert.equal((await pool.query("select 1 from structured_manual_quote_claims where quote_id=$1", [sent.quote.id])).rowCount, 0);
+    assert.equal((await pool.query("select 1 from commerce_carts where source_manual_quote_id=$1", [sent.quote.id])).rowCount, 0);
+    assert.equal((await clientA.fetch(paidPath)).body.public_no, paid.order_public_no);
+    assert.equal((await clientA.fetch(paidPath + "/payment-context")).body.order.paid_at, initialPaid.order.paid_at);
+    assert.equal((await clientA.fetch(paidPath + "/send-items")).body.service_groups.length, 2);
+    const {body: request} = await adminClient.fetch("/staff" + paidPath + "/refunds", {
+      payment_id: paid.attempt_id, amount_cents: 100, reason: "Customer credit for prior paid service: " + code,
+    }, "POST", 201);
+    const refundPath = "/staff/admin/refunds/" + request.refund_id;
+    await intakeReviewer.fetch(refundPath + "/approve", {revision: 1, note: "Independent adjustment review"}, "POST", 202);
+    for (let n = 0; n < 75 && (await workOnce()); n++) { /* process the approved local demo refund */ }
+    const {body: result} = await adminClient.fetch(refundPath);
+    refunded += 100;
+    assert.equal(result.refund.state, "succeeded");
+    assert.equal(result.funds_check.remaining_refundable_cents, initialTotal - refunded);
+    assert.equal(result.linked_orders[0].public_no, paid.order_public_no);
+    assert.deepEqual(await obligations(), before);
+  }
+  await setIntake(false);
+  await assertPaused("SITE_NOT_ACCEPTING_ORDERS", 503);
+  const pausedPrices = (await clientA.fetch("/catalog?examples=1")).body.pricing_examples;
+  assert(Object.values(pausedPrices).every((p:any)=>p.status==="paused" && p.amount_cents===null));
+  await setIntake(true);
+  const restrictionPath = `/staff/admin/customers/${customerA.orgId}/restriction`;
+  await adminClient.fetch(restrictionPath, { service_restriction_status: "restricted", reason: "Review this account" }, "PATCH");
+  await assertPaused("ACCOUNT_SERVICE_RESTRICTED", 403);
+  await adminClient.fetch(restrictionPath, { service_restriction_status: "active", reason: "Review cleared" }, "PATCH");
 
   // Omitting existing_cart_choice -> 409 EXISTING_CART_CHOICE_REQUIRED
   const choiceReq = await clientA.fetch(
@@ -967,6 +1046,18 @@ test("T39-4: Existing draft cart merge/separate prompt, terms/channel guards, M4
     initiate_payment: false,
   });
   assert(okKeep.body.order_public_no);
+  const source = (await pool.query(`SELECT p.id, o.commercial_snapshot->>'book_version_id' order_source,
+      c.snapshot->>'book_version_id' charge_source, g.pricing_book_version_id group_source
+    FROM structured_manual_quotes m JOIN pricing_book_versions p ON p.book_id=m.pricing_book_id AND p.version=m.pricing_book_version
+    JOIN structured_manual_quote_claims l ON l.quote_id=m.id JOIN orders o ON o.id=l.converted_order_id
+    JOIN charge_items c ON c.id=l.initial_charge_item_id JOIN commerce_service_groups g ON g.cart_id=l.converted_cart_id
+    WHERE m.id=$1`, [sent.quote.id])).rows;
+  assert(source.length > 0 && source.every(r => r.id===r.charge_source && r.id===r.order_source && r.id===r.group_source));
+  await setIntake(false);
+  const existing = await clientA.fetch("/me/manual-quotes/accept",payload);
+  assert.equal(existing.body.already_claimed, true);
+  assert.equal(existing.body.order_public_no, okKeep.body.order_public_no);
+  await setIntake(true);
   const cartRow = (await pool.query<{ status: string }>(`SELECT status FROM commerce_carts WHERE id = $1`, [draftCartId])).rows[0]!;
   assert.equal(cartRow.status, "draft");
 
@@ -1135,4 +1226,70 @@ test("T39-4: Existing draft cart merge/separate prompt, terms/channel guards, M4
     const zhMsg = localizeErrorCode(code, "zh-CN");
     assert(enMsg && zhMsg && enMsg !== zhMsg, `Missing bilingual localization for ${code}`);
   }
+});
+
+test("QC-AUD-001: retired SKU writes never create orders, quotes or payment obligations, including demo mode", async () => {
+  const id = randomUUID();
+  const lines = [{ offer_id:randomUUID(), category_id:randomUUID(), quantity:1 }];
+  const totals = async () => (await pool.query(`select (select count(*) from orders) orders,
+    (select count(*) from inspection_quotes) quotes,(select count(*) from charge_items) charges,
+    (select count(*) from manual_quote_requests) requests`)).rows[0];
+  const before = await totals();
+  const obligations = { scope_notice:true, samples_not_batch:true, seller_refund_is_mine:true, no_certification:true, restricted_items:true };
+  const calls: Array<[Client,string,object,string]> = [
+    [clientA,"/orders",{lines},"POST"],
+    [clientA,"/orders/"+id,{lines,revision:1},"PATCH"],
+    [clientA,`/orders/${id}/quotes`,{revision:1},"POST"],
+    [clientA,`/orders/${id}/manual-quote-request`,{revision:1,reason:"Review my scope"},"POST"],
+    [clientA,`/orders/${id}/submit`,{revision:1,quote_id:randomUUID(),terms_version_ids:[randomUUID()],acknowledgements:obligations},"POST"],
+    [adminClient,`/staff/orders/${id}/quotes`,{revision:1,reason:"Legacy quote",expires_at:new Date(Date.now()+60000).toISOString(),
+      terms_version_ids:[randomUUID()],lines:[{order_line_id:randomUUID(),amount_cents:123,business_days:1}]},"POST"],
+  ];
+  for(const [client,path,body,method] of calls){
+    const rejected = await client.fetch(path,body,method,410);
+    assert.equal(rejected.body.error.code,"LEGACY_ORDER_ENTRY_RETIRED");
+  }
+  assert.deepEqual(await totals(),before);
+});
+
+test("QC-AUD-001: reproducible public examples, estimator, cart, submitted charge and locked order agree", async () => {
+  const visitor = new Client();
+  const { body: catalog } = await visitor.fetch("/catalog?examples=1");
+  assert(catalog.offers.length>0);
+  assert(catalog.offers.every((o:Record<string,unknown>)=>!("rules" in o) && !("price_version" in o)));
+  for (const service of ["inspection","compare","reference_match"] as const) {
+    const shown = catalog.pricing_examples[service];
+    assert.equal(shown.status,"sandbox_priced");
+    assert(shown.amount_cents>0);
+    const { body: estimate } = await visitor.fetch("/public/estimate",{
+      service_groups:[{group_id:"example",service_type:service,product_type_code:shown.product,base_qty:shown.quantity,preset:"basic"}],
+    });
+    assert.equal(estimate.total_cents,shown.amount_cents);
+    assert.equal(estimate.book_version_id,catalog.pricing_catalog.book_version_id);
+    assert.equal(estimate.book_version,shown.version);
+  }
+  const sample = catalog.pricing_examples.inspection;
+  const type = catalog.knowledge_catalog.product_types.find((p:{code:string})=>p.code===sample.product);
+  const { body:{ cart } } = await clientB.fetch("/me/commerce/carts", {ui_locale_at_creation:"en-US"},"POST",201);
+  const path = "/me/commerce/carts/"+cart.id;
+  await clientB.fetch(path+"/service-groups",{
+    service_type:sample.service,catalog_product_type_id:type.id,expected_inbound_qty:sample.quantity,
+    purchased_base_inspection_qty:sample.quantity,preset:"basic",is_full_batch_inbound:false,module_coverages:[],
+  },"POST",201);
+  const { body:{ summary } } = await clientB.fetch(path+"/reprice",{});
+  assert.equal(summary.book_version_id,catalog.pricing_catalog.book_version_id);
+  assert.equal(summary.total_cents,sample.amount_cents);
+  const { body: payment } = await clientB.fetch(`/cart/${cart.id}/pay`, {
+    channel:"stripe",acknowledgements:fullAcks,confirm_price_change:true,
+  });
+  assert.equal(payment.state,"requires_payment");
+  const rows = (await pool.query(`select o.price_cents,c.amount_cents,c.snapshot->>'book_version_id' charge_source,
+    o.commercial_snapshot->>'book_version_id' order_source
+    from orders o join inspection_quotes q on q.order_id=o.id join charge_items c on c.inspection_quote_id=q.id
+    where o.commerce_cart_id=$1 and c.voided_at is null`,[cart.id])).rows;
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].amount_cents,sample.amount_cents);
+  assert.equal(rows[0].price_cents,sample.amount_cents);
+  assert.equal(rows[0].order_source,summary.book_version_id);
+  assert.equal(rows[0].charge_source,summary.book_version_id);
 });

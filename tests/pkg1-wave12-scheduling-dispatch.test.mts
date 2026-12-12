@@ -63,13 +63,16 @@ before(async () => {
 
 after(() => pool.end());
 
+const { archivedOrderScenario } = await import("./_helpers/archived-orders");
+
 class Client {
+  readonly replayHistoricalOrder = archivedOrderScenario(() => this.jar.get("session"), this.fetch.bind(this));
   jar = new Map<string, string>();
-  async fetch(path: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200) {
+  async fetch(path: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
     const headers: Record<string, string> = { origin };
     if (this.jar.size) headers.cookie = [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ");
     if (body !== undefined) {
-      headers["idempotency-key"] = randomUUID();
+      headers["idempotency-key"] = key;
       if (!(body instanceof FormData)) headers["content-type"] = "application/json";
       const csrf = this.jar.get("qcw_csrf");
       if (csrf) headers["x-csrf-token"] = csrf;
@@ -107,10 +110,10 @@ class Client {
 async function createReadyInspectionTask(customer: Client, receiver: Client) {
   const { terms } = await customer.fetch("/public/terms");
   const offer = (await customer.fetch("/catalog")).offers.find((o: { sku_code: string }) => o.sku_code === "apparel-inspection-1");
-  const draft = await customer.fetch("/orders", { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 1 }] }, "POST", 201);
-  const quote = await customer.fetch(`/orders/${draft.id}/quotes`, { revision: draft.revision }, "POST", 201);
+  const draft = await customer.replayHistoricalOrder("/orders", { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 1 }] }, "POST", 201);
+  const quote = await customer.replayHistoricalOrder(`/orders/${draft.id}/quotes`, { revision: draft.revision }, "POST", 201);
   const ack = { scope_notice: true, samples_not_batch: true, seller_refund_is_mine: true, no_certification: true, restricted_items: true };
-  const submitted = await customer.fetch(`/orders/${draft.id}/submit`, {
+  const submitted = await customer.replayHistoricalOrder(`/orders/${draft.id}/submit`, {
     revision: draft.revision,
     quote_id: quote.id,
     terms_version_ids: terms.map((t: { id: string }) => t.id),

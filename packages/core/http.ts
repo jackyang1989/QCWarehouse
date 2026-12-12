@@ -44,6 +44,7 @@ import { initializeUnifiedPricing } from "./pricing-seed";
 import { initializeLaborAndCostDefaults } from "./labor-cost-seed";
 import { deletePublicRetiredRoute, getAdminPublicContactConfig, getPublicContactConfig, listPublicRetiredRoutes, resolvePublicRetiredRoute, routeStatusQuerySchema, updatePublicContactConfig, upsertPublicRetiredRoute } from "./public-website";
 import { archiveCmsPage, assertPublicFunnelRateLimit, createCmsPreviewToken, createPublicMediaAsset, diffCmsPageVersions, getAdminWebsiteFunnelSummary, getAdminWebsiteOverview, getAdminWebsiteSeoAudit, getCmsPageDetail, getCmsPreviewByToken, getPublicCmsNavigation, getPublicCmsPage, listCmsPages, listPublicMediaAssets, publishCmsPage, recordPublicFunnelEvent, requestCmsPageTranslation, revokePublicMediaAsset, rollbackCmsPageVersion, saveCmsPageDraft, seedWebsiteCms, submitCmsPageForReview, updatePublicMediaAsset } from "./website-cms";
+import { publicPriceExamples } from "./public-commerce";
 import { assertPublicEstimateRateLimit, calculatePublicMultiGroupEstimate, createAnonymousEstimateDraft, deleteAnonymousEstimateDraft, getAnonymousEstimateDraft, updateAnonymousEstimateDraft } from "./public-estimator";
 import { claimAnonymousEstimateDraft, listCustomerDraftClaims, previewAnonymousDraftClaim } from "./draft-claim";
 import { normalizeLocaleTag } from "./locale-contract";
@@ -82,7 +83,7 @@ import {
   publishFreightVersion,
   submitFreightVersionDraft,
 } from "./freight-engine";
-import { catalog, issueManualQuote, orderDetail, quoteOrder, requestManualQuote, saveOrder, submitOrder } from "./orders";
+import { catalog, orderDetail, retiredOrderEntry } from "./orders";
 import { advise, assign, attachPackageOpenPhotos, bindUnmatchedPackageOwner, checkIn, customerIntakeClaims, decideIntakeClaim, getIntakeContext, identifyItem, intakeItems, linkParcelToOrder, lookup, quarantineItem, quarantinePackage, reportPackageQuantityDiscrepancy, requestIntakeClaim, reviewLateComparisonParcel, savePhoto, unassignItem, waybill } from "./intake";
 import {
   acknowledgeReconciliationDiscrepancy,
@@ -241,7 +242,7 @@ import {
   upsertSupportQuickReply,
 } from "./support-center";
 import { approveDisposalCase, approveIncidentResolution, approveStocktake, createDisposalCase, createIncident, createLocations, createStocktake, customerReadIncident, customerRespondIncident, executeDisposalCase, listIncidents, listOverdueAndRestrictedQueue, listStocktakes, locationBatchSchema, locationMaster, proposeIncidentResolution, resolveIncidentCompensation, scanStocktakeItem, setLocationActive, storageMovementDesk, submitStocktake } from "./storage";
-import { acceptScope, approveCapability, cancelOrder, computeOrderRefundStage, configureLegalEntity, convertOrderToTwo, createCapability, createCategory, createTermsVersion, discrepancyResolutionKind, evaluateLaunchReadiness, exportCustomerPrivacyData, extendOrderArrival, holdOrder, moveItem, newTemplate, orderCaseCategory, publishSkuPrice, publishTemplate, publishTermsVersion, recordLaunchSignoff, recordRecoveryDrill, recordRehearsalRun, reportIssue, requestCustomerPrivacyAction, requestOrderAfterSales, respondOrderMismatch, resumeOrder, revokeCapability, scopeProposal, scopeReview, setAddress, setDisposalExecutionSwitch, setOfferEnabled, staffSchemas, systemHealthAndBackupCheck, updateBusinessCalendar, updateCategoryStatus, updateWarehouseAddress, upsertOffer } from "./operations";
+import { acceptScope, approveCapability, cancelOrder, computeOrderRefundStage, configureLegalEntity, convertOrderToTwo, createCapability, createCategory, createTermsVersion, discrepancyResolutionKind, evaluateLaunchReadiness, exportCustomerPrivacyData, extendOrderArrival, holdOrder, moveItem, newTemplate, orderCaseCategory, retireSkuPriceWrite, publishTemplate, publishTermsVersion, recordLaunchSignoff, recordRecoveryDrill, recordRehearsalRun, reportIssue, requestCustomerPrivacyAction, requestOrderAfterSales, respondOrderMismatch, resumeOrder, revokeCapability, scopeProposal, scopeReview, setAddress, setDisposalExecutionSwitch, setOfferEnabled, staffSchemas, systemHealthAndBackupCheck, updateBusinessCalendar, updateCategoryStatus, updateWarehouseAddress, upsertOffer } from "./operations";
 import {
   approvePrivacyRequest,
   completeManualPrivacyTask,
@@ -775,11 +776,19 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return json({status:"ok"});
   }
   if(method==="GET" && path==="/catalog") {
-    return json(await transaction(async db=>({
-      offers:await catalog(db),
-      knowledge_catalog:await getPublicCatalogKnowledge(db),
-      pricing_catalog:await getPublicPublishedPricingProjection(db),
-    })));
+    return json(await transaction(async db=>{
+      const knowledge = await getPublicCatalogKnowledge(db);
+      const pricing = await getPublicPublishedPricingProjection(db);
+      return {
+        // Keep historical template identifiers and checklists, never expose SKU
+        // tariffs as prices the customer can buy through the current cart.
+        offers:(await catalog(db)).map(({ rules: _retiredRules, price_version: _retiredVersion, ...template })=>template),
+        knowledge_catalog:knowledge,
+        pricing_catalog:pricing,
+        ...(url.searchParams.get("examples")==="1"
+          ? {pricing_examples:await publicPriceExamples(db,knowledge.product_types,pricing)} : {}),
+      };
+    }));
   }
   if(method==="GET" && path==="/catalog/form-schema") {
     const offerId=url.searchParams.get("offer_id");
@@ -1966,7 +1975,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return extraWrite(req,path,actor,staffSchemas.launchSignoff,recordLaunchSignoff);
   const manual=path.match(/^\/orders\/([a-f0-9-]{36})\/manual-quote-request$/i);
   if(method==="POST" && manual) return extraWrite(req,path,actor,z.object({revision:revSchema,reason:z.string().trim().min(4).max(1200)}),
-    (db,a,b)=>requestManualQuote(db,a,idSchema.parse(manual[1]),b.revision,b.reason));
+    (db,a)=>{ organization(a); idSchema.parse(manual[1]); return retiredOrderEntry(db,a,"requestManualQuote"); });
   const orderInstruction=path.match(/^\/orders\/([a-f0-9-]{36})\/inspection-instructions$/i);
   if(method==="GET"&&orderInstruction) {
     return json(await transaction(db=>listOrderInstructionsForCustomer(db,actorRequired(actor),idSchema.parse(orderInstruction[1]))));
@@ -2035,7 +2044,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="POST" && path==="/staff/admin/offers")
     return extraWrite(req,path,actor,staffSchemas.offer,upsertOffer);
   const skuPrice=path.match(/^\/staff\/admin\/skus\/([a-z0-9_-]{2,80})\/prices$/i);
-  if(method==="POST" && skuPrice) return extraWrite(req,path,actor,staffSchemas.skuPrice,(db,a,b)=>publishSkuPrice(db,a,skuPrice[1].toLowerCase(),b));
+  if(method==="POST" && skuPrice) return extraWrite(req,path,actor,staffSchemas.skuPrice,retireSkuPriceWrite);
   const skuStatus=path.match(/^\/staff\/admin\/skus\/([a-z0-9_-]{2,80})\/status$/i);
   if(method==="POST" && skuStatus) return extraWrite(req,path,actor,z.object({enabled:z.boolean()}),(db,a,b)=>setOfferEnabled(db,a,skuStatus[1].toLowerCase(),b));
   const refRelease=path.match(/^\/me\/reference-samples\/([a-f0-9-]{36})\/release$/i);
@@ -6310,11 +6319,13 @@ async function dispatch(db:DB,actor:Actor,id:string,op:string,b:Record<string,an
       const page=z.coerce.number().int().min(1).max(10000).parse(new URL(req.url).searchParams.get("page")??1);
       return customerIntakeClaims(db,actor,page);
     }
-    case "createDraft": return saveOrder(db,actor,b as Parameters<typeof saveOrder>[2]);
-    case "editDraft": return saveOrder(db,actor,b as Parameters<typeof saveOrder>[2],id);
-    case "quoteOrder": return quoteOrder(db,actor,id,b.revision);
-    case "issueManualQuote": return issueManualQuote(db,actor,id,b as Parameters<typeof issueManualQuote>[3]);
-    case "submitOrder": return submitOrder(db,actor,id,b as Parameters<typeof submitOrder>[3]);
+    // Authorization, schema and exact idempotent replays are handled before dispatch.
+    // A fresh request must never create or re-price a fixed-SKU order.
+    case "createDraft":
+    case "editDraft":
+    case "quoteOrder":
+    case "issueManualQuote":
+    case "submitOrder": return retiredOrderEntry(db,actor,op);
     case "orderPayment": return orderPayment(db,actor,id);
     case "adviseParcel": return advise(db,actor,b as Parameters<typeof advise>[2]);
     case "lookupParcel": return lookup(db,actor,b as Parameters<typeof lookup>[2]);

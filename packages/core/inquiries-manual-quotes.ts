@@ -23,6 +23,7 @@ import { pepper } from "./crypto";
 import { maskEmail } from "./email";
 import { submitEmail } from "./email-transport";
 import { emailSettings } from "./integrations";
+import { resolveCurrentEffectiveVersion } from "./pricing-engine";
 
 const INQUIRY_VERIFY_TTL_MINUTES = 15;
 const INQUIRY_RATE_LIMIT_PER_HOUR = 5;
@@ -1378,6 +1379,14 @@ export async function approveAndSendStructuredManualQuote(
   const rawToken = makeHighEntropyToken();
   const tokenHash = hash(rawToken);
 
+  // Pin the pricing source at independent approval, never at customer checkout.
+  // A consultation can still be sent without an active book, but cannot create
+  // a receivable without a newly approved, version-bound quote.
+  const pricing = await resolveCurrentEffectiveVersion(db);
+  guard((cur.pricing_book_id == null || cur.pricing_book_id === pricing?.book_id)
+    && (cur.pricing_book_version == null || cur.pricing_book_version === pricing?.version),
+    "QUOTE_STALE", "The draft pricing source has changed. Review the current price book before sending.");
+
   // Sanitized guest-safe snapshot (NEVER includes internal_cost_note or staff emails)
   const guestSafeSnapshot = {
     quote_no: cur.quote_no,
@@ -1385,7 +1394,8 @@ export async function approveAndSendStructuredManualQuote(
     version: cur.current_version,
     currency: cur.currency,
     locale: cur.locale,
-    pricing_book_version: cur.pricing_book_version,
+    pricing_book_version: pricing?.version ?? null,
+    pricing_source_hash: pricing ? hash(pricing.book_id + ":" + pricing.version_id) : null,
     line_items: cur.line_items.map((li) => ({
       code: li.code,
       group_id: li.group_id ?? null,
@@ -1437,6 +1447,8 @@ export async function approveAndSendStructuredManualQuote(
     db,
     `update structured_manual_quotes set
        status = 'sent',
+       pricing_book_id = $5,
+       pricing_book_version = $6,
        access_token_hash = $2,
        access_token_issued_at = now(),
        approved_by = $3,
@@ -1446,7 +1458,7 @@ export async function approveAndSendStructuredManualQuote(
        updated_at = now()
      where id = $1
      returning *`,
-    [cur.id, tokenHash, actor.id, versionRow.sent_at.toISOString()],
+    [cur.id, tokenHash, actor.id, versionRow.sent_at.toISOString(), pricing?.book_id ?? null, pricing?.version ?? null],
   );
 
   await db.query(
