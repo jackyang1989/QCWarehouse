@@ -124,7 +124,7 @@ export function CustomerCase({id,order}:{id:string;order?:string}) {
     <div className="page-head"><Link href={order?"/orders/"+order:claim?"/parcels?tab=attention":"/support"}>{order?say("← Inspection order","← 返回订单"):claim?say("← Parcel ownership reviews","← 返回包裹认领"):say("← Support","← 返回客服中心")}</Link>
       <h1>{data?.subject??say("Support case","客服工单")}</h1>
       {data&&<div className="actions"><span className="code">{data.public_no}</span><Tag>{claim?(zh?(claim.decision==="approve"?"已确认归属":claim.decision==="reject"?"未确认归属":status[data.state]?.[1]):claimStatus(claim,data.state)):incident?.decision_required?say("Decision required","等待您确认"):status[data.state]?.[zh?1:0]}</Tag>
-        {data.handling_team&&<Tag tone="outline">{zh?(data.handling_team==="Warehouse & Ops"?"仓储运营":data.handling_team==="Logistics & Billing"?"物流与结算":"客户支持"):data.handling_team}{data.assigned?say(" · Assigned"," · 已分配"):say(" · Queued"," · 待分配")}</Tag>}
+        {data.handling_team&&<Tag tone="outline">{say(data.handling_team,data.handling_team_zh)}{data.assigned?say(" · Assigned"," · 已分配"):say(" · Queued"," · 待分配")}</Tag>}
         {data.order_instruction&&<Tag tone="blue">{data.order_instruction.decision==="confirmed"?"Instructions shared with the warehouse":data.order_instruction.decision==="declined"?"Instructions could not be applied":"Instructions awaiting review"}</Tag>}
         {data.next_action_at&&<Tag tone="gray">{say("Target ","处理期限 ")}{stamp(data.next_action_at)}</Tag>}
         {data.discrepancy_resolution&&<Tag tone="blue">Instruction: {({

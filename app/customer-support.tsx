@@ -10,11 +10,6 @@ const statusNames:Record<string,[string,string]>={
   open:["Open","待处理"],waiting_customer:["Awaiting your reply","待您回复"],
   waiting_internal:["With support","处理中"],resolved:["Resolved","已解决"],closed:["Closed","已关闭"],
 };
-const teams:Record<string,[string,string]>={
-  customer_support:["Customer support","客户支持"],warehouse_ops:["Warehouse operations","仓储运营"],
-  qc_qa:["Quality team","质检与复核"],logistics_billing:["Logistics and billing","物流与结算"],
-  finance:["Finance","财务"],super_admin:["Operations","运营管理"],
-};
 const orderIssues:Record<string,[string,string]>={
   receipt_mismatch:["Received items do not match","实收不符"],measurement_dispute:["Inspection results","质检异议"],
   return_info_incomplete:["Return or forwarding information","退货或转寄资料"],
@@ -153,7 +148,7 @@ export function CustomerSupport({orders,parcels}:{orders:Row[];parcels:Row[]}) {
         rows={data.rows.map((row:Row)=>[
           <Link key="case" className="code" id={"case-"+row.id} href={"/support/cases/"+row.id}>{row.public_no}</Link>,
           <div key="subject" className="cell-stack"><span>{row.subject}</span>
-            <small className="muted">{teams[row.support_team]?.[index]??say("Support","客服")}</small>
+            <small className="muted">{say(row.handling_team,row.handling_team_zh)}</small>
             {row.latest_message&&<small>{row.latest_message.slice(0,120)}</small>}
           </div>,issueName(row),
           row.order_no?<Link key="order" className="code-btn" href={"/orders/"+row.order_no}>{row.order_no}</Link>:"—",

@@ -12,7 +12,7 @@ import {
   openReportCorrectionCase,
 } from "./report-corrections";
 import { staffAccess } from "./staff-access";
-import { caseDetail } from "./tickets";
+import { caseDetail, customerTeamLabels } from "./tickets";
 import {
   createReceivableObligation,
   createSecondaryBillingStatement,
@@ -256,7 +256,7 @@ export async function getCustomerSupportOverview(db: DB, actor: Actor, rawQuery:
   return {
     ...(sources ? { sources } : {}),
     counts,
-    rows: rows.slice(0, pageSize),
+    rows: rows.slice(0, pageSize).map(({ support_team, ...row }) => ({ ...row, ...customerTeamLabels(support_team) })),
     page: query.page,
     has_more: rows.length > pageSize,
     categories,

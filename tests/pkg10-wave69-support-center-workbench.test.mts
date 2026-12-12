@@ -936,7 +936,24 @@ test("QC-AUD-030.05: verified context, real evidence, delivered text, customer c
   await custB.client.fetch(api,undefined,"GET",404);
   await c.fetch(api+"?order="+unrelated.publicNo,undefined,"GET",404);
   const claimed=(await staff.fetch(events,{kind:"claim",revision:detail.revision})).body;
-  const note=(await staff.fetch(events,{kind:"internal_note",revision:claimed.revision,body:"Staff-only fixture note."})).body;
+  async function assertPublishedTeam(en:string,zh:string) {
+    const [current,overview,history]=await Promise.all([
+      c.fetch(api),c.fetch("/me/support/overview?q="+created.public_no),c.fetch("/me/cases?q="+created.public_no),
+    ]);
+    for(const row of [current.body,overview.body.rows[0],history.body.rows[0]]) {
+      assert.equal(row.id,created.id);
+      assert.equal(row.handling_team,en);assert.equal(row.handling_team_zh,zh);
+      assert.equal(row.support_team,undefined);assert.equal(row.assignee_id,undefined);
+      assert.doesNotMatch(JSON.stringify(row),/qc_qa|super_admin|sup1-232/);
+    }
+  }
+  await assertPublishedTeam("Quality team","质检与复核");
+  const routed=(await staff.fetch("/staff/support/tickets/"+created.id+"/metadata",{
+    revision:claimed.revision,support_team:"super_admin",
+  },"PATCH")).body;
+  assert.equal(routed.support_team,"super_admin");
+  await assertPublishedTeam("Operations","运营管理");
+  const note=(await staff.fetch(events,{kind:"internal_note",revision:routed.revision,body:"Staff-only fixture note."})).body;
   const delivered="请回复确认相关照片编号。";
   await staff.fetch("/staff/support/tickets/"+created.id+"/reply-translated",{
     revision:note.revision,source_body:"Private English rendering source only.",source_locale:"en-US",

@@ -108,11 +108,24 @@ export async function createPublicInquiry(db:DB,actor:Actor|null,browser:string,
   return {public_no,...(org?{case_id:id}:{})};
 }
 
+// Routing is editable independently of issue category. Only publish approved
+// customer-facing names; unknown historical routes do not imply a support team.
+const customerTeams:Record<string,[string,string]>={
+  customer_support:["Customer support","客户支持"],warehouse_ops:["Warehouse operations","仓储运营"],
+  qc_qa:["Quality team","质检与复核"],logistics_billing:["Logistics and billing","物流与结算"],
+  finance:["Finance","财务"],super_admin:["Operations","运营管理"],
+};
+export function customerTeamLabels(team:unknown) {
+  const [handling_team,handling_team_zh]=typeof team==="string"&&Object.hasOwn(customerTeams,team)
+    ?customerTeams[team]:["Team unavailable","处理团队未知"];
+  return {handling_team,handling_team_zh};
+}
+
 async function ticket(db:DB,actor:Actor,id:string,orderNumber:string|null,write=false) {
   const org=actor.kind==="customer"?organization(actor):null;
   if(org===null)role(actor,...staffAccess.orders);
   return one(db,`select k.id,k.org_id,k.order_id,k.public_no,k.subject,k.category,k.state,k.revision,k.created_at,k.resolved_at,k.next_action_at,k.assignee_id,
-    k.original_locale,k.source_channel,k.merged_into_ticket_id,u.display_name assignee,o.public_no order_number,o.state order_state,k.details
+    k.original_locale,k.source_channel,k.support_team,k.merged_into_ticket_id,u.display_name assignee,o.public_no order_number,o.state order_state,k.details
     from tickets k left join orders o on o.id=k.order_id and o.org_id=k.org_id left join users u on u.id=k.assignee_id
     where k.id=$1 and ($2::uuid is null or k.org_id=$2) and ($3::text is null or o.public_no=$3)${write?" for update of k":""}`,
     [id,org,orderNumber]);
@@ -187,12 +200,11 @@ export async function caseDetail(db:DB,actor:Actor,id:string,orderNumber:string|
       [id],
     )
   ).rows[0]??null:null;
-  const teamOf=(cat:string)=>["receipt_mismatch","damage_or_loss","identity_unclear"].includes(cat)?"Warehouse & Ops":cat==="return_info_incomplete"?"Logistics & Billing":"Customer Support";
   return {id:k.id,public_no:k.public_no,subject:k.subject,category:k.category,state:k.state,revision:k.revision,
     original_locale:k.original_locale,source_channel:k.source_channel,merged_into_ticket_id:k.merged_into_ticket_id,
     created_at:k.created_at,resolved_at:k.resolved_at,
     next_action_at:k.next_action_at,order_number:k.order_number,
-    handling_team:teamOf(k.category),assigned:Boolean(k.assignee_id),
+    ...customerTeamLabels(k.support_team),assigned:Boolean(k.assignee_id),
     ...(k.details.order_instruction?{order_instruction:{decision:k.details.order_instruction_decision??null,
       ...(actor.kind==="staff"?{can_confirm:await orderAcceptsAdditionalInstructions(db,k.order_id,k.org_id)}:{})}}:{}),
     ...(linkedInstruction?{linked_instruction:linkedInstruction}:{}),
@@ -218,9 +230,7 @@ export async function customerCaseHistory(db:DB,actor:Actor,{q,state,page}:z.inf
   const pageSize=20;
   const {rows}=await db.query(`select k.id,k.public_no,k.subject,k.category,k.state,k.created_at,k.next_action_at,
       (k.assignee_id is not null) assigned,
-      case when k.category in ('receipt_mismatch','damage_or_loss','identity_unclear') then 'Warehouse & Ops'
-           when k.category='return_info_incomplete' then 'Logistics & Billing'
-           else 'Customer Support' end handling_team,
+      k.support_team,
       o.public_no order_no,
       greatest(k.created_at,k.resolved_at,(select max(e.created_at) from ticket_events e
         where e.ticket_id=k.id and e.kind='message')) updated_at
@@ -228,7 +238,8 @@ export async function customerCaseHistory(db:DB,actor:Actor,{q,state,page}:z.inf
     where k.org_id=$1 and ($2::text is null or k.state=$2)
       and ($3='' or strpos(upper(k.public_no),upper($3))>0 or strpos(upper(o.public_no),upper($3))>0)
     order by updated_at desc,k.id desc limit $4 offset $5`,[organization(actor),state??null,q,pageSize+1,(page-1)*pageSize]);
-  return {rows:rows.slice(0,pageSize),page,has_more:rows.length>pageSize};
+  return {rows:rows.slice(0,pageSize).map(({support_team,...row})=>({...row,...customerTeamLabels(support_team)})),
+    page,has_more:rows.length>pageSize};
 }
 export async function staffTicketQueue(
   db:DB,
