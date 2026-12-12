@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import {useState} from "react";
-import {Action, ErrorBlock, Field, FileInput, Form, MediaButton, Panel, Select, Tag, checked, request, text, useLoad, useWorkspaceStamp, type Row} from "./ui";
+import {Action, ErrorBlock, Field, FileInput, Form, MediaButton, Panel, Select, request, text, useLoad, useWorkspaceStamp, type Row} from "./ui";
 
 export type Language=(cn:string,en:string)=>string;
 type Context={l:Language; data:Row; actor:Row; refresh:()=>void};
@@ -97,7 +97,7 @@ export function EventHistory({l,data,refresh}:Context) {
           e.actor_type==="customer"?l("客户","Customer"):l("公开回复","Public reply")} {e.actor_name}</strong><small>{stamp(e.created_at)}</small></div>
         <p style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{e.body}</p>
         {e.external_reference && <small>{e.external_reference} · {e.actual_communicated_at_unknown?l("沟通时间未知","Time unknown"):stamp(e.actual_communicated_at)}</small>}
-        {e.media_ids.length>0 && <MediaButton ids={e.media_ids} label={l("查看附件","View attachments")+" ("+e.media_ids.length+")"}/>}
+        {e.media_ids?.length>0 && <MediaButton ids={e.media_ids} label={l("查看附件","View attachments")+" ("+e.media_ids.length+")"}/>}
         {!internal && e.translations.map((t:Row)=><div className="cell-stack" key={t.id}>
           {t.direction==="outbound_staff" && t.source_text_snapshot!==e.body && <p>{l("员工原文","Staff original")} · {t.source_text_snapshot}</p>}
           <small>{t.target_locale} · {titles(l,states,t.translation_status)} {t.frozen_at && l("（已锁定）","(locked)")}</small>
@@ -145,9 +145,9 @@ export function Composer({l,data,refresh}:Context) {
     <div className="actions">
       {!localOnly && <button type="button" className={"button sm"+(!internal?" primary":"")} onClick={()=>switchTo(false)}>{l("公开回复","Reply")}</button>}
       <button type="button" className={"button sm"+(internal?" primary":"")} onClick={()=>switchTo(true)}>{l("内部备注","Internal note")}</button>
-      <Action idempotent run={async key=>{
+      <Action run={async()=>{
         const saved=await request(staff+data.id+"/draft","PUT",internal ? {mode,body:note} :
-          {mode,body:source,target_locale:target,translated_preview:cross?translation:null},key);
+          {mode,body:source,target_locale:target,translated_preview:cross?translation:null});
         if(saved.mode!==mode) throw new Error(l("未能核实草稿。","Draft not verified."));
         notify(internal?l("已保存私人备注草稿。","Private draft saved."):l("已保存回复草稿。","Reply draft saved."));refresh();
       }}>{l("保存草稿","Save draft")}</Action>
@@ -180,11 +180,11 @@ export function Composer({l,data,refresh}:Context) {
         <textarea required name="note" maxLength={2000} minLength={2} value={note} onChange={e=>{writeNote(e.target.value);notify("");}}/></label> :
         <>
           <label>{l("客户目标语言","Customer language")}<select name="target" value={target} onChange={e=>{
-            changeTarget(e.target.value);confirm(false);translate("");choose(undefined);
+            changeTarget(e.target.value);confirm(false);translate("");choose(undefined);notify("");
           }}>{options(l,languages).map(r=><option key={r.id} value={r.id}>{r.label}</option>)}</select></label>
           <label>{l("快捷回复","Quick reply")}<select name="template" value={template?.code || ""} onChange={e=>{
             const selected=data.quick_replies.find((r:Row)=>r.code===e.target.value);
-            choose(selected);confirm(false);
+            choose(selected);confirm(false);notify("");
             if(selected){write(fill(selected.body_zh,data));translate(fill(selected.body_en,data));}
           }}><option value="">{l("手工输入","Write manually")}</option>
             {data.quick_replies.map((r:Row)=><option key={r.id} value={r.code}>{l(r.title_zh,r.title_en)} · v{r.version}</option>)}
@@ -194,7 +194,7 @@ export function Composer({l,data,refresh}:Context) {
               write(e.target.value);confirm(false);translate("");notify("");
             }}/></label>
           {cross && <label>{l("拟发送译文（修改原文后须重新核实）","Final translation (review again if the source changes)")}
-            <textarea name="translation" minLength={2} maxLength={2000} value={translation} required onChange={e=>{translate(e.target.value);confirm(false);}}/></label>}
+            <textarea name="translation" minLength={2} maxLength={2000} value={translation} required onChange={e=>{translate(e.target.value);confirm(false);notify("");}}/></label>}
           <label>{l("客户回复截止时间（本机时区，可选）","Reply deadline (local time, optional)")}
             <input type="datetime-local" name="deadline" onChange={()=>confirm(false)}/></label>
         </>}
