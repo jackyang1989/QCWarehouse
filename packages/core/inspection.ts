@@ -15,7 +15,7 @@ import { audit, code, event, guard, hash, lock, one, organization, reportCode, r
 import { attachEvidence } from "./intake";
 import { checkSchema, templateSchema } from "./orders";
 import { requireReinspectionDispatch } from "./scheduling-dispatch";
-import { hydrateReinspection, checkReinspectionEvidence, reinspectionAttemptCurrent } from "./report-reinspection";
+import { hydrateReinspection, checkReinspectionEvidence, reinspectionAttemptCurrent, unverifiedReinspectionItem } from "./report-reinspection";
 import { compileKnowledgeTaskBlueprint } from "./knowledge-base";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { inspectionTaskWarehouse, inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueDeadlineSql, queueStateSql } from "./inspection-queue";
@@ -405,6 +405,7 @@ export async function evaluateCompleteness(
   }
 
   for(const member of members) {
+    const sampleZh=t.reinspection && member.code===unverifiedReinspectionItem ? "待核实实物" : member.code;
     for(const c of template.checks) {
       if (t.group_id && !groupCheckApplies(groupedChecks.get(c.key),member)) continue;
       if(!t.group_id && c.component && c.component!==member.id) continue;
@@ -428,8 +429,8 @@ export async function evaluateCompleteness(
           code:c.key,
           label:c.label,
           label_zh, hint_zh:finalResult?.status==="BLOCKED"
-            ?`须先解决 ${member.code} 的受阻检查项再提交。`
-            :`请完成 ${member.code} 的这项检查。`,
+            ?`须先解决 ${sampleZh} 的受阻检查项再提交。`
+            :`请完成 ${sampleZh} 的这项检查。`,
           hint:finalResult?.status==="BLOCKED"
             ?`Blocked check ${c.label} (${member.code}) must be resolved before submission.`
             :`Complete ${c.label} for ${member.code}.`,
@@ -446,7 +447,7 @@ export async function evaluateCompleteness(
             kind:"measurement",
             code:c.key,
             label:c.label,
-            label_zh, hint_zh:`${member.code} 须使用 ${c.unit} 记录。`,
+            label_zh, hint_zh:`${sampleZh} 须使用 ${c.unit} 记录。`,
             hint:`Unit for ${c.label} (${member.code}) must be ${c.unit}.`,
           });
         }
@@ -459,7 +460,7 @@ export async function evaluateCompleteness(
             kind:"measurement",
             code:c.key,
             label:c.label,
-            label_zh, hint_zh:`${member.code} 须至少记录 ${template.measurement_policy.attempts} 次实测。`,
+            label_zh, hint_zh:`${sampleZh} 须至少记录 ${template.measurement_policy.attempts} 次实测。`,
             hint:`Record at least ${template.measurement_policy.attempts} measurement attempts for ${c.label} (${member.code}).`,
           });
         } else if(threshold!==undefined && recordedAttempts.length===2) {
@@ -471,7 +472,7 @@ export async function evaluateCompleteness(
               kind:"measurement",
               code:c.key,
               label:c.label,
-              label_zh, hint_zh:`${member.code} 两次实测相差 ${diff}${c.unit??""}，超过阈值 ${threshold}${c.unit??""}，须进行第三次实测。`,
+              label_zh, hint_zh:`${sampleZh} 两次实测相差 ${diff}${c.unit??""}，超过阈值 ${threshold}${c.unit??""}，须进行第三次实测。`,
               hint:`Two attempts for ${c.label} (${member.code}) differ by ${diff}${c.unit??""} (> ${threshold}${c.unit??""}); a 3rd attempt is required.`,
             });
           }
@@ -489,7 +490,7 @@ export async function evaluateCompleteness(
               kind:"measurement",
               code:c.key,
               label:c.label,
-              label_zh, hint_zh:`${member.code} 三次实测两两相差均超过 ${threshold}${c.unit??""}，须说明测量存疑原因。`,
+              label_zh, hint_zh:`${sampleZh} 三次实测两两相差均超过 ${threshold}${c.unit??""}，须说明测量存疑原因。`,
               hint:`All 3 attempts for ${c.label} (${member.code}) exceed threshold ${threshold}${c.unit??""}; an uncertain measurement note is required.`,
             });
           }
@@ -504,7 +505,7 @@ export async function evaluateCompleteness(
             kind:"photo",
             code:c.key,
             label:c.label,
-            label_zh, hint_zh:`请附上 ${member.code} 的异常实拍证据。`,
+            label_zh, hint_zh:`请附上 ${sampleZh} 的异常实拍证据。`,
             hint:`Attach evidence photo for observed issue on ${c.label} (${member.code}).`,
           });
         }
@@ -516,7 +517,7 @@ export async function evaluateCompleteness(
             kind:"observation",
             code:c.key,
             label:c.label,
-            label_zh, hint_zh:`请描述在 ${member.code} 上观察到的异常。`,
+            label_zh, hint_zh:`请描述在 ${sampleZh} 上观察到的异常。`,
             hint:`Describe the observed issue for ${c.label} (${member.code}).`,
           });
         }
@@ -528,7 +529,7 @@ export async function evaluateCompleteness(
           kind:"photo",
           code:c.key,
           label:c.label,
-          label_zh, hint_zh:`请附上 ${member.code} 的必需证据照片。`,
+          label_zh, hint_zh:`请附上 ${sampleZh} 的必需证据照片。`,
           hint:`Attach required evidence photo for ${c.label} (${member.code}).`,
         });
       }
@@ -546,7 +547,7 @@ export async function evaluateCompleteness(
           kind:"photo",
           code:shot.code,
           label:shot.name,
-          label_zh:shot.zh||shot.name,hint_zh:`请补拍 ${member.code} 的必拍视角 ${shot.code}。`,
+          label_zh:shot.zh||shot.name,hint_zh:`请补拍 ${sampleZh} 的必拍视角 ${shot.code}。`,
           hint:`Missing required shot ${shot.name} (${shot.code}) for ${member.code}.`,
         });
       }

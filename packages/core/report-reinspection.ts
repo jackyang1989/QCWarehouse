@@ -59,6 +59,15 @@ export const activeReinspectionSql = `exists (select 1 from report_reinspection_
       where r.business_report_id=c.business_report_id and r.release_kind='amendment' and f.fact_version>src.fact_version)
 )`;
 
+// "measurement" and "main" are legacy input keys, not sample labels.
+// A physical UUID is a separate identity claim and must match the same unit.
+export const unverifiedReinspectionItem="Item identity not verified";
+export function reinspectionComponent(id:string,itemId:string,itemCode:string|null) {
+  const placeholder=id==="measurement" || id==="main";
+  if(!placeholder && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) return id;
+  return {id,code:(placeholder || id===itemId) && itemCode?.trim() ? itemCode : unverifiedReinspectionItem};
+}
+
 // Never pass the customer's prose, staff investigation or ticket attachments to
 // a warehouse operator. The original point readings and instructions are enough.
 export async function hydrateReinspection(db:DB,t:Record<string,any>,actor?:Actor) {
@@ -83,7 +92,9 @@ export async function hydrateReinspection(db:DB,t:Record<string,any>,actor?:Acto
     verified(info.active);
     await requireReinspectionOperator(db,t.id,actor.id);
   }
-  if("item_code" in t && (t.item_id!==info.item_id || t.item_code!==info.item_code)) t.item_code=null;
+  const confirmedCode="item_code" in t && (t.item_id!==info.item_id || t.item_code!==info.item_code)
+    ? null : info.item_code;
+  if("item_code" in t) t.item_code=confirmedCode;
   const checks=info.points.map(p=>{
     const original=t.content.checks.find((x:{key:string})=>x.key===p.item_key);
     const name=p.item_key.replace(/_/g," ");
@@ -98,10 +109,8 @@ export async function hydrateReinspection(db:DB,t:Record<string,any>,actor?:Acto
   });
   // Keep the source component as the immutable result key. Resolve its
   // operator-facing identity before either completeness or task detail uses it.
-  const components=[...new Set(info.points.map(p=>p.component))].map(id=>{
-    if(!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) return id;
-    return {id,code:id===info.item_id && info.item_code ? info.item_code : "Unverified item"};
-  });
+  const components=[...new Set(info.points.map(p=>p.component))].map(id=>
+    reinspectionComponent(id,info.item_id,confirmedCode));
   t.content={...t.content,checks,shots:[],order_shots:[],components};
   t.reinspection={...t.reinspection,case_code:info.case_code,active:info.active,
     points:info.points.map(p=>({key:p.item_key,value:p.typed_value,unit:p.unit}))};

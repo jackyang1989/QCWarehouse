@@ -1634,6 +1634,38 @@ test("T60-8: targeted return requires a new reading and its own original before 
   const path="/staff/inspection-tasks/"+job.id;
   const current=async()=>(await worker.fetch(path)).body;
   await worker.fetch(path+"/start",{revision:(await current()).revision});
+  const itemCode=(await pool.query("select code from warehouse_items where id=$1",[ord.itemId])).rows[0].code;
+  const originSnapshot=async()=>(await pool.query(`select rt.points,ir.id,ir.component,ir.typed_value,f.fact_hash
+    from report_reinspection_tasks rt join inspection_results ir on ir.task_id=rt.source_task_id
+    join report_correction_cases c on c.id=rt.correction_case_id
+    join report_fact_versions f on f.id=c.affected_fact_version_id
+    where rt.task_id=$1 order by ir.id`,[job.id])).rows;
+  const frozenOrigin=await originSnapshot();
+  assert.equal(frozenOrigin.length,2);
+  const checkSample=async(view:any,required:string[])=>{
+    assert.equal(view.item_code,itemCode);
+    assert.deepEqual(view.components,[{id:"measurement",code:itemCode}]);
+    const direct=(await worker.fetch(path+"/completeness")).body;
+    for(const read of [view.completeness,direct]){
+      const missing=read.missing.filter((m:any)=>m.kind==="measurement");
+      assert.deepEqual(missing.map((m:any)=>m.code).sort(),required);
+      for(const m of missing){
+        assert.equal(m.sample_id,itemCode);
+        assert.equal(m.component,"measurement");
+        assert.ok(m.hint_zh.includes(itemCode)&&m.hint.includes(itemCode));
+        assert.doesNotMatch(m.hint_zh,/measurement/);
+      }
+    }
+  };
+  const {reinspectionComponent}=await import("../packages/core/report-reinspection");
+  for(const key of ["main","measurement"]){
+    assert.deepEqual(reinspectionComponent(key,ord.itemId,itemCode),{id:key,code:itemCode});
+    assert.deepEqual(reinspectionComponent(key,ord.itemId,null),{id:key,code:"Item identity not verified"});
+  }
+  const other=randomUUID();
+  assert.deepEqual(reinspectionComponent(other,ord.itemId,itemCode),{id:other,code:"Item identity not verified"});
+  assert.equal(reinspectionComponent("top",ord.itemId,itemCode),"top");
+  await checkSample(await current(),["chest_width","sleeve_width"]);
   let seq=0;
   const reading=async(attempt:number,value:number,attach:boolean,key="chest_width")=>{
     let photo:string|undefined;
@@ -1682,6 +1714,7 @@ test("T60-8: targeted return requires a new reading and its own original before 
   assert.match(returnedDesk.returned_reason,/tape origin/);
   assert.equal(detail.returned_reason,returnedDesk.returned_reason);
   assert.deepEqual(detail.reinspection.returns.map((r:any)=>r.key),["chest_width"]);
+  await checkSample(detail,["chest_width"]);
   const status=detail.measurement_diagram_state;
   assert.equal(status.summary.total,2);assert.equal(status.summary.recorded,1);assert.equal(status.summary.pending,1);
   const chest=status.points_state.find((p:any)=>p.check_key==="chest_width");
@@ -1769,4 +1802,5 @@ test("T60-8: targeted return requires a new reading and its own original before 
   const published=(await reviewerA.client.fetch("/staff/reports/business/"+ord.reportId+"/publish-release",{
     expected_fact_version_id:v3.fact_version.id,release_kind:"amendment"})).body;
   assert.equal(published.release.fact_version_id,v3.fact_version.id);
+  assert.deepEqual(await originSnapshot(),frozenOrigin);
 });

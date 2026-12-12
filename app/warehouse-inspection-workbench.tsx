@@ -883,7 +883,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                         onClick={() => focusRightCheck(String(ps.point_id), ps.check_key)}
                       >
                         <span>
-                          <strong className="code">{ps.point_id}</strong> {zh ? ps.name_zh ?? ps.name_en : ps.name_en ?? ps.name_zh}
+                          {data.reinspection && !currentView && !diagramPoints.length && ps.point_id===ps.check_key
+                            ? <strong>{zh ? ps.name_zh ?? ps.name_en : ps.name_en ?? ps.name_zh}</strong>
+                            : <><strong className="code">{ps.point_id}</strong> {zh ? ps.name_zh ?? ps.name_en : ps.name_en ?? ps.name_zh}</>}
                         </span>
                         <span>
                           {say("目标", "Target")} {ps.target_value ?? say("仅实测", "Record only")} {ps.actual_value != null ? `→ ${say("实测", "Measured")} ${ps.actual_value}${ps.unit}` : say("· 待测", "· Pending")}
@@ -1109,9 +1111,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                               <select
                                 value={currentStatus}
                                 onChange={(e) => setDraftStatuses((prev) => ({ ...prev, [rowKey]: e.target.value }))}
-                                aria-label={data.reinspection?say(`状态 ${c.zh ?? c.label}`, `Status ${c.label ?? c.zh}`):say(`状态 ${c.key}`, `Status ${c.key}`)}
+                                aria-label={data.reinspection?say(`录入方式 ${c.zh ?? c.label}`, `Entry mode for ${c.label ?? c.zh}`):say(`状态 ${c.key}`, `Status ${c.key}`)}
                               >
-                                <option value="RECORDED">{say("已测记录", "Measured / recorded")}</option>
+                                <option value="RECORDED">{data.reinspection?say("录入实测值", "Enter measurement"):say("已测记录", "Measured / recorded")}</option>
                                 {!visualCheck && !data.reinspection && <>
                                   <option value="OBSERVED_ISSUE">{say("观察到瑕疵", "Defect observed")}</option>
                                   <option value="NOT_OBSERVED">{say("未发现异常", "No issue observed")}</option>
