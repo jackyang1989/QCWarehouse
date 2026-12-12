@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { PublicReportDesk } from "./public-report-desk";
 import { Action, ErrorBlock, Field, Form, Panel, request, Select, Table, Tag, text, useLoad } from "./ui";
 import type { Actor } from "../packages/core/common";
 import { useLocale } from "./i18n-client";
@@ -67,7 +68,7 @@ function SelectControl({
 export function AdminWebsiteDesk({ actor }: { actor: Actor }) {
   const { locale } = useLocale();
   const copy = (en:string,zh:string) => locale==="zh-CN"?zh:en;
-  const [tab, setTab] = useState<"pages" | "media" | "seo" | "funnel">("pages");
+  const [tab, setTab] = useState<"pages" | "media" | "seo" | "funnel" | "examples">("pages");
   const [statusFilter, setStatusFilter] = useState("");
   const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
   const [draftState, setDraftState] = useState<Row | null>(null);
@@ -252,7 +253,10 @@ export function AdminWebsiteDesk({ actor }: { actor: Actor }) {
             页面内容与发布流
           </button>
           <button type="button" className={`button${tab === "media" ? " primary" : ""}`} onClick={() => setTab("media")}>
-            公开媒体库与样例授权
+            {copy("Public media rights","公开媒体与图片授权")}
+          </button>
+          <button type="button" className={`button${tab === "examples" ? " primary" : ""}`} onClick={() => setTab("examples")}>
+            {copy("Report examples","示例报告与撤销")}
           </button>
           <button type="button" className={`button${tab === "seo" ? " primary" : ""}`} onClick={() => setTab("seo")}>
             SEO 与索引健康检查
@@ -620,10 +624,12 @@ export function AdminWebsiteDesk({ actor }: { actor: Actor }) {
         </div>
       )}
 
+      {tab === "examples" && <PublicReportDesk/>}
+
       {tab === "media" && (
         <div className="grid two">
           <Panel
-            title="公开媒体与示例报告授权台账"
+            title="公开媒体与示例图片授权台账"
             subtitle="严格隔离私有订单证据；授权撤销后立即摘除公开映射并提示历史下载不可回收"
           >
             {mediaLoad.error && <ErrorBlock error={mediaLoad.error} />}

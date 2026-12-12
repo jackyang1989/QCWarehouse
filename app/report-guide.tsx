@@ -398,7 +398,17 @@ export function ReportGuide() {
   const hrefFor = (base: string) => localizePublicPath(base, locale);
   const [showAnnotations, setShowAnnotations] = useState(true);
   const [lightbox, setLightbox] = useState<LightboxItem | null>(null);
+  const [availability,setAvailability]=useState<"loading"|"error"|"ready">("loading");
+  const [service,setService]=useState("");
+  const [attempt,retry]=useState(0);
+  const examples=[
+    {id:"product_inspection",name:isZh?"商品质检":"Item inspection",route:"/services/inspection"},
+    {id:"sample_comparison",name:isZh?"样品对比":"Sample comparison",route:"/services/compare"},
+    {id:"golden_sample_matching",name:isZh?"确认样比对":"Golden sample matching",route:"/services/reference"},
+  ];
   const [liveSamples, setLiveSamples] = useState<Array<{
+    revision?: number;
+    template_version_ref: string;
     sample_code: string;
     service_kind: string;
     locale: string;
@@ -410,15 +420,26 @@ export function ReportGuide() {
   }>>([]);
 
   useEffect(() => {
-    fetch("/api/v1/public/sample-reports", { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((payload) => {
-        if (payload && Array.isArray(payload.items)) {
-          setLiveSamples(payload.items);
-        }
-      })
-      .catch(() => undefined);
-  }, []);
+    let controller:AbortController|undefined;
+    async function refresh(){
+      controller?.abort();
+      const request=controller=new AbortController();
+      try {
+        const res=await fetch("/api/v1/public/sample-reports",{cache:"no-store",signal:request.signal});
+        const payload=res.ok?await res.json():null;
+        if(request.signal.aborted)return;
+        if(!Array.isArray(payload?.items))throw new Error();
+        setLiveSamples(payload.items);
+        setAvailability("ready");
+      }catch{
+        if(!request.signal.aborted){setLiveSamples([]);setAvailability("error");}
+      }
+    }
+    void refresh();
+    window.addEventListener("focus",refresh);
+    window.addEventListener("pageshow",refresh);
+    return ()=>{controller?.abort();window.removeEventListener("focus",refresh);window.removeEventListener("pageshow",refresh);};
+  }, [attempt]);
 
   useEffect(() => {
     if (!lightbox) return;
@@ -461,6 +482,7 @@ export function ReportGuide() {
               >
                 {isZh ? "打印 / 保存演示 PDF" : "Print / Save Sample PDF Preview"}
               </button>
+              <a className="button" href="#live-bilingual-samples">{isZh?"查看双语示例文件":"View bilingual examples"}</a>
               <Link className="button" href={hrefFor("/catalog")}>
                 {isZh ? "对比核心服务" : "Compare Services"}
               </Link>
@@ -1068,40 +1090,40 @@ export function ReportGuide() {
             </div>
           </div>
 
-          <div id="live-bilingual-samples" style={{ marginTop: 18 }}>
-            <h4 style={{ margin: "0 0 8px", color: "#102038" }}>
-              {isZh
-                ? "三类服务双语公开示例文件（测试演示数据 · TEST SAMPLE）"
-                : "Live Bilingual Sample Deliverables Across All 3 Services (TEST SAMPLE FIXTURES)"}
-            </h4>
-            <p className="small muted" style={{ marginTop: 0 }}>
-              {isZh
-                ? "以下公开示例直接由系统 A4 HTML/PDF 同源渲染引擎生成并明确标记“测试样例”，仅供演示字段与排版。"
-                : "Generated directly by QC Warehouse's same-source A4 HTML/PDF engine and explicitly marked as non-commercial test samples."}
-            </p>
-            {liveSamples.length > 0 ? (
-              <div className="grid cols3" style={{ gap: 12 }}>
-                {liveSamples.map((smp) => (
-                  <div key={smp.sample_code} className="def" style={{ padding: 12 }}>
-                    <div><span className="tag yellow">{isZh ? smp.sample_badge_zh : smp.sample_badge_en}</span></div>
-                    <strong style={{ display: "block", marginTop: 6 }}>{smp.service_kind} · {smp.locale}</strong>
-                    <span className="small muted">{smp.sample_code} · {smp.pdf_page_count}p PDF</span>
-                    <div className="row flexwrap" style={{ gap: 8, marginTop: 8 }}>
-                      <a className="button sm" href={smp.online_html_url} target="_blank" rel="noreferrer">
-                        {isZh ? "在线 HTML 示例" : "Online HTML"}
-                      </a>
-                      <a className="button sm" href={smp.pdf_url} target="_blank" rel="noreferrer">
-                        {isZh ? "下载 A4 PDF" : "Download A4 PDF"}
-                      </a>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <p className="small muted" style={{ margin: 0 }}>
-                {isZh ? "三类服务（Standard / Comparison / Golden Sample）双语 PDF 示例可通过后台种子初始化后实时提供下载。" : "Live bilingual HTML/PDF downloads for all three services appear here once initialized."}
-              </p>
-            )}
+          <div id="live-bilingual-samples" style={{marginTop:18,scrollMarginTop:100}}>
+            <h4>{isZh?"双语报告示例":"Bilingual report examples"}</h4>
+            <p className="small muted">{isZh
+              ?"示例按来源标明合成演示或授权摘录，不是客户报告。每个版本的在线文件与 PDF 由同一报告模板生成。"
+              :"Each example is labeled as synthetic or an authorized excerpt. The online and PDF files use the same report template. These are not customer reports."}</p>
+            {availability==="loading"?<p role="status">{isZh?"正在读取已公布版本…":"Loading published versions…"}</p>
+              :availability==="error"?<p role="alert">{isZh?"暂时无法核实当前版本。":"Unable to verify current examples."}
+                <button className="button sm" type="button" onClick={()=>retry(x=>x+1)}>{isZh?"重试":"Try again"}</button></p>
+              :!liveSamples.length?<p>{isZh?"暂无可供下载的已公布示例。上方仍可浏览演示结构。":"No examples are published for download. The illustrated guide above is still available."}</p>
+              :<>
+                <div className="actions" style={{marginBottom:12}}>
+                  {[{id:"",name:isZh?"全部服务":"All services"},...examples].map(({id,name})=>
+                    <button key={id} type="button" className={"button sm"+(service===id?" primary":"")}
+                      aria-pressed={service===id} onClick={()=>setService(id)}>{name}</button>)}
+                </div>
+                {service&&!liveSamples.some(s=>s.service_kind===service)&&<p>{isZh?"此服务当前没有已公布的文件。":"No files are currently published for this service."}</p>}
+                <div className="grid cols3" style={{gap:12}}>
+                  {liveSamples.filter(s=>!service||s.service_kind===service).map(smp=>{
+                    const item=examples.find(x=>x.id===smp.service_kind);
+                    if(!item)return null;
+                    return <div key={smp.sample_code} className="def" style={{padding:12,overflowWrap:"anywhere"}}>
+                      <span className="tag yellow" style={{whiteSpace:"normal"}}>{isZh?smp.sample_badge_zh:smp.sample_badge_en}</span>
+                      <strong style={{display:"block",marginTop:6}}>{item.name} · {smp.locale==="zh-CN"?"中文":"English"}</strong>
+                      <span className="small muted">{smp.revision?"v"+smp.revision+" · ":""}{smp.pdf_page_count} {isZh?"页 PDF":"page PDF"}</span>
+                      <div className="row flexwrap" style={{gap:8,marginBlock:8}}>
+                        <a className="button sm" href={smp.online_html_url} target="_blank" rel="noreferrer">{isZh?"在线查看":"Online HTML"}</a>
+                        <a className="button sm" href={smp.pdf_url} target="_blank" rel="noreferrer">{isZh?"打开 A4 PDF":"Open A4 PDF"}</a>
+                      </div>
+                      <Link href={hrefFor(item.route)}>{isZh?"了解对应服务":"Explore this service"} →</Link>
+                      <details className="small muted"><summary>{isZh?"文件版本":"File version"}</summary>{smp.sample_code}<br/>{smp.template_version_ref}</details>
+                    </div>;
+                  })}
+                </div>
+              </>}
           </div>
         </section>
       </article>

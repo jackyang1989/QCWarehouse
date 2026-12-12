@@ -1,0 +1,267 @@
+openapi: 3.1.0
+info:
+  title: QC Warehouse · PAGE-M37 / W05 report examples
+  version: 1.0.0
+  description: |
+    TASK-203/220. A derivative is created by the server, never by accepting a customer
+    artifact, order, URL, uploaded file or arbitrary facts. Only isolated, explicitly
+    enabled loopback acceptance with a dedicated qcw_test database currently supports
+    managed examples. Production storage, proven cache withdrawal and the intake of
+    genuine company grants are not enabled. Legacy test examples remain labeled and
+    can be withdrawn; seed is a test fixture, not an operational API.
+servers:
+  - url: /api/v1
+security:
+  - cookieSession: []
+paths:
+  /staff/admin/public-sample-reports:
+    get:
+      operationId: listReportExampleDesk
+      description: Report template management permission; opened is specific to the current reader and exact file hash.
+      x-roles: [super_admin, template_admin, reviewer]
+      responses:
+        '200':
+          description: Candidates, rights, read receipts and retained historical test catalog. Private, no-store.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grants, candidates, historical, can_publish, controlled_origin]
+                properties:
+                  grants: { type: array, items: { type: object } }
+                  historical: { type: array, items: { type: object } }
+                  can_publish: { type: boolean }
+                  controlled_origin: { type: boolean }
+                  candidates:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, code, kind, source_kind, manifest_sha256, state, files]
+                      properties:
+                        id: { type: string, format: uuid }
+                        code: { type: string }
+                        kind: { $ref: '#/components/schemas/Kind' }
+                        source_kind: { enum: [synthetic, owned] }
+                        manifest_sha256: { $ref: '#/components/schemas/Hash' }
+                        state: { enum: [in_review, published, returned, withdrawn, blocked, superseded] }
+                        files:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              locale: { enum: [en-US, zh-CN] }
+                              format: { enum: [pdf, html] }
+                              sha256: { $ref: '#/components/schemas/Hash' }
+                              opened: { type: boolean }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: prepareReportExample
+      x-roles: [super_admin, template_admin, reviewer]
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [source_kind, kind, note]
+                  properties:
+                    source_kind: { const: synthetic }
+                    kind: { $ref: '#/components/schemas/Kind' }
+                    note: { $ref: '#/components/schemas/Note' }
+                - type: object
+                  additionalProperties: false
+                  required: [source_kind, kind, grant_id, note]
+                  properties:
+                    source_kind: { const: owned }
+                    kind: { const: product_inspection }
+                    grant_id: { type: string, format: uuid }
+                    note: { $ref: '#/components/schemas/Note' }
+      responses:
+        '201':
+          description: Four immutable derivatives under one manifest. No change to public visibility.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, code, revision, manifest_sha256, state]
+                properties:
+                  id: { type: string, format: uuid }
+                  code: { type: string }
+                  revision: { type: integer }
+                  manifest_sha256: { $ref: '#/components/schemas/Hash' }
+                  state: { const: in_review }
+        default: { $ref: '#/components/responses/Error' }
+  /staff/admin/public-sample-reports/{id}/{locale}/{format}:
+    get:
+      operationId: inspectReportExample
+      x-roles: [super_admin, template_admin, reviewer]
+      description: Read the exact candidate; records a per-user receipt for these bytes, not an approval.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - { name: locale, in: path, required: true, schema: { enum: [en-US, zh-CN] } }
+        - { name: format, in: path, required: true, schema: { enum: [html, pdf] } }
+      responses:
+        '200': { $ref: '#/components/responses/Artifact' }
+        default: { $ref: '#/components/responses/Error' }
+  /staff/admin/public-sample-reports/{id}/decision:
+    post:
+      operationId: decideReportExample
+      x-roles: [super_admin, reviewer]
+      description: |
+        Publishing permission and fresh MFA required. Return and publish require a person
+        other than the author. Publish also requires four exact reads by this reviewer,
+        five attestations, current source, matching template and unchanged predecessor.
+        Replacement is atomic. Withdrawal cannot recall previously saved files.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action, manifest_sha256, reason]
+              properties:
+                action: { enum: [publish, return, withdraw] }
+                manifest_sha256: { $ref: '#/components/schemas/Hash' }
+                reason: { $ref: '#/components/schemas/Note' }
+                acknowledge_saved_copies: { const: true }
+                checks:
+                  type: object
+                  additionalProperties: false
+                  required: [rights, privacy, metadata, links, content]
+                  properties:
+                    rights: { const: true }
+                    privacy: { const: true }
+                    metadata: { const: true }
+                    links: { const: true }
+                    content: { const: true }
+              oneOf:
+                - properties: { action: { const: publish } }
+                  required: [checks]
+                  not: { required: [acknowledge_saved_copies] }
+                - properties: { action: { const: return } }
+                  not: { anyOf: [{ required: [checks] }, { required: [acknowledge_saved_copies] }] }
+                - properties: { action: { const: withdraw } }
+                  required: [acknowledge_saved_copies]
+                  not: { required: [checks] }
+      responses:
+        '200': { $ref: '#/components/responses/Decision' }
+        default: { $ref: '#/components/responses/Error' }
+  /staff/admin/public-sample-reports/{id}/retire-legacy:
+    post:
+      operationId: retireHistoricalReportExample
+      x-roles: [super_admin, reviewer]
+      description: Publishing permission and fresh MFA. Withdraw one historical locale and both of its formats.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason, acknowledge_saved_copies]
+              properties:
+                reason: { $ref: '#/components/schemas/Note' }
+                acknowledge_saved_copies: { const: true }
+      responses:
+        '200': { $ref: '#/components/responses/Decision' }
+        default: { $ref: '#/components/responses/Error' }
+  /public/sample-reports:
+    get:
+      security: []
+      operationId: listReportExamples
+      responses:
+        '200':
+          description: Active labeled versions only. No grants, internal reasons, original object IDs or presigned URLs.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, is_test_samples, disclaimer_en, disclaimer_zh]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [sample_code, locale, service_kind, pdf_url, online_html_url, pdf_sha256, online_html_sha256, is_test_sample]
+                      properties:
+                        sample_code: { type: string }
+                        locale: { enum: [en-US, zh-CN] }
+                        service_kind: { $ref: '#/components/schemas/Kind' }
+                        pdf_url: { type: string, format: uri-reference }
+                        online_html_url: { type: string, format: uri-reference }
+                        pdf_sha256: { $ref: '#/components/schemas/Hash' }
+                        online_html_sha256: { $ref: '#/components/schemas/Hash' }
+                        is_test_sample: { type: boolean }
+                  is_test_samples: { type: boolean }
+                  disclaimer_en: { type: string }
+                  disclaimer_zh: { type: string }
+        default: { $ref: '#/components/responses/Error' }
+  /public/sample-reports/{code}/file:
+    get:
+      security: []
+      operationId: downloadReportExample
+      parameters:
+        - { name: code, in: path, required: true, schema: { type: string } }
+        - { name: format, in: query, schema: { enum: [html, pdf], default: pdf } }
+      responses:
+        '200': { $ref: '#/components/responses/Artifact' }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    cookieSession: { type: apiKey, in: cookie, name: session }
+  parameters:
+    Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    Idempotency: { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+    Csrf: { name: X-CSRF-Token, in: header, required: true, schema: { type: string } }
+  schemas:
+    Kind: { enum: [product_inspection, sample_comparison, golden_sample_matching] }
+    Hash: { type: string, pattern: '^[0-9a-f]{64}$' }
+    Note: { type: string, minLength: 4, maxLength: 500 }
+  responses:
+    Artifact:
+      description: Current, verified artifact. Never a redirect to object storage.
+      headers:
+        X-Report-SHA256: { schema: { $ref: '#/components/schemas/Hash' } }
+        Cache-Control: { schema: { type: string, pattern: no-store } }
+      content:
+        application/pdf: { schema: { type: string, format: binary } }
+        text/html: { schema: { type: string } }
+    Decision:
+      description: Confirmed change to this exact generation.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [state]
+            properties:
+              id: { type: string, format: uuid }
+              state: { enum: [published, withdrawn, returned] }
+    Error:
+      description: |
+        401/403 authentication, role, CSRF, MFA or separation failure; 404 unavailable;
+        409 source, digest, read or generation conflict; 410 retired or blocked;
+        422 invalid input; 503 controlled origin not verified.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [code, message]
+                properties: { code: { type: string }, message: { type: string } }

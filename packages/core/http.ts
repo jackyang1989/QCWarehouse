@@ -516,6 +516,10 @@ import {
   verifyPublicBusinessReport,
 } from "./customer-reports";
 import {
+  decideExample, exampleAction, legacyWithdrawal, listExampleDesk, listReleasedExamples,
+  prepareExample, prepareReportExample, retireLegacyExample, viewReportExample,
+} from "./public-report-catalog";
+import {
   approveReportReleaseRevocation,
   closeCorrectionWithOutboundLimitation,
   completeReportCorrectionWithRevision,
@@ -5416,12 +5420,38 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       userAgent:req.headers.get("user-agent"),
     })));
   }
+  const exampleRoot="/staff/admin/public-sample-reports";
+  if (path===exampleRoot&&method==="GET") {
+    return privateJson(await transaction(db=>listExampleDesk(db,actorRequired(actor))));
+  }
+  if (path===exampleRoot&&method==="POST") {
+    return extraWrite(req,path,actor,prepareExample,prepareReportExample,201);
+  }
+  const exampleDecision=path.match(/^\/staff\/admin\/public-sample-reports\/([^/]+)\/(decision|retire-legacy)$/);
+  if(exampleDecision&&method==="POST"){
+    const id=idSchema.parse(exampleDecision[1]),sessionHash=hash(getCookie(req,"session"));
+    return exampleDecision[2]==="retire-legacy"
+      ?extraWrite(req,path,actor,legacyWithdrawal,(db,a,data)=>retireLegacyExample(db,a,id,data,sessionHash))
+      :extraWrite(req,path,actor,exampleAction,(db,a,data)=>decideExample(db,a,id,data,sessionHash));
+  }
+  const examplePreview=path.match(/^\/staff\/admin\/public-sample-reports\/([^/]+)\/(zh-CN|en-US)\/(html|pdf)$/);
+  if(examplePreview&&method==="GET"){
+    const id=idSchema.parse(examplePreview[1]);
+    const file=await transaction(db=>viewReportExample(db,actorRequired(actor),id,
+      examplePreview[2]==="zh-CN"?"zh-CN":"en-US",examplePreview[3]==="pdf"?"pdf":"html"));
+    return privateShareResponse(new Response(new Uint8Array(file.bytes),{headers:{
+      "content-type":file.content_type,"x-report-sha256":file.sha256,"x-content-type-options":"nosniff",
+      "content-disposition":`inline; filename="PREVIEW-${file.filename}"`,
+      "content-security-policy":"default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'",
+    }}));
+  }
   if(path==="/public/sample-reports" && method==="GET") {
+    const items=await transaction(async db=>[...await listPublicSampleReports(db),...await listReleasedExamples(db)]);
     return json({
-      is_test_samples:true,
-      disclaimer_en:"All public sample reports below use explicitly marked test fixture data for layout and scope demonstration only.",
-      disclaimer_zh:"以下公开示例报告均使用明确标注的测试演示数据，仅供查看服务范围与报告版式。",
-      items:await transaction(db=>listPublicSampleReports(db)),
+      is_test_samples:items.every(i=>i.is_test_sample),
+      disclaimer_en:"Examples are labeled by source and are for demonstration only, not customer reports.",
+      disclaimer_zh:"示例按来源明确标识，仅供演示，不是客户报告。",
+      items,
     });
   }
   const pubSampleFileRoute=path.match(/^\/public\/sample-reports\/([^/]+)\/file$/);
@@ -5429,17 +5459,24 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     let sampleCode:string;
     try { sampleCode=decodeURIComponent(pubSampleFileRoute[1]); }
     catch { throw new Problem("INVALID_REQUEST","Malformed public sample code.",400); }
-    const res=await downloadPublicSampleReportFileIsolated(sampleCode,url.searchParams.get("format"));
+    const managed=sampleCode.match(/^(SAMPLE-DEMO-[A-Z0-9]{12})-(EN|ZH)$/);
+    const format=url.searchParams.get("format")??"pdf";
+    if(managed)guard(["html","pdf"].includes(format),"INVALID_REQUEST","Expected html or pdf.",422);
+    const res=managed?await transaction(db=>viewReportExample(db,null,managed[1],
+      managed[2]==="ZH"?"zh-CN":"en-US",format==="pdf"?"pdf":"html"))
+      :await downloadPublicSampleReportFileIsolated(sampleCode,format);
     return new Response(new Uint8Array(res.bytes),{headers:{
       "content-type":res.content_type,
       "content-disposition":`inline; filename="${res.filename}"`,
-      "cache-control":"public, max-age=300",
+      "cache-control":"private, no-store, max-age=0, must-revalidate",
+      "referrer-policy":"no-referrer","x-robots-tag":"noindex, nofollow",
       "x-content-type-options":"nosniff",
       "x-report-sha256":res.sha256,
       ...(res.content_type.startsWith("text/html")?{"content-security-policy":"default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'"}:{}),
     }});
   }
   if(path==="/staff/admin/public-sample-reports/seed" && method==="POST") {
+    guard(process.env.NODE_ENV==="test"&&isDemo(),"FORBIDDEN","Only available in the isolated test harness.",403);
     csrf(req);
     const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key"));
     return json(await runIdempotentExternal(a.id+":"+path,key,{seed:true},()=>seedAndRenderPublicSampleReportsIsolated(a)),201);

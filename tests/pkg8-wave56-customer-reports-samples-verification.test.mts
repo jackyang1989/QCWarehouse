@@ -955,3 +955,134 @@ test("T56-5 (E519 · Three Services × Two Locales Public Samples Clearly Badged
     assert.notEqual(localizeErrorCode(key, "zh-CN"), key);
   }
 });
+
+test("T56-6 (M37 / W05 · controlled bilingual publication, independent read receipts, lineage and withdrawal)", async (t) => {
+  const { isolatedReportOrigin } = await import("../packages/core/public-report-catalog");
+  const local = { NODE_ENV: "production", QCW_LOCAL_REPORT_EXAMPLES: "1", APP_URL: "http://127.0.0.1:3000",
+    DATABASE_URL: "postgresql://127.0.0.1/qcw_test-acceptance" };
+  assert(isolatedReportOrigin(local));
+  for (const override of [{ APP_URL: "https://website.invalid" }, { QCW_LOCAL_REPORT_EXAMPLES: "" },
+    { DATABASE_URL: "postgresql://127.0.0.1/real" }, { DATABASE_URL: "postgresql://remote.invalid/qcw_test" },
+    { DATABASE_URL: "postgresql://127.0.0.1/qcw_test?host=remote.invalid" }]) {
+    assert(!isolatedReportOrigin({ ...local, ...override }));
+  }
+  const oldMode = process.env.QCW_LOCAL_REPORT_EXAMPLES, oldApp = process.env.APP_URL;
+  t.after(() => {
+    if (oldMode === undefined) delete process.env.QCW_LOCAL_REPORT_EXAMPLES;
+    else process.env.QCW_LOCAL_REPORT_EXAMPLES = oldMode;
+    if (oldApp === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = oldApp;
+  });
+  const root = "/staff/admin/public-sample-reports", catalog = "/public/sample-reports";
+  const author = superAdmin.client, reviewer = reviewerA.client, browser = new Client();
+  const base = { source_kind: "synthetic", kind: "product_inspection", note: "Private review note: QA-SYNTHETIC-56" };
+  const checks = { rights: true, privacy: true, metadata: true, links: true, content: true };
+  const actorNote = "Read both language versions; no customer identifiers.";
+  const decision = (id: string) => root + "/" + id + "/decision";
+  type Candidate = { id: string; code: string; manifest_sha256: string; revision: number };
+  type Artifact = { locale: string; format: string; sha256: string; opened: boolean };
+  const proposal = (c: Candidate) => ({ action: "publish", checks, reason: actorNote, manifest_sha256: c.manifest_sha256 });
+  const url = (c: Candidate, suffix = "EN", format = "html") => catalog + "/" + c.code + "-" + suffix + "/file?format=" + format;
+  const pending = async (c: Candidate) => (await reviewer.fetch(root)).body.candidates.find((x: Candidate) => x.id === c.id);
+  async function inspect(c: Candidate) {
+    const files: Artifact[] = (await pending(c)).files;
+    assert.equal(files.length, 4);
+    assert(files.every(f => !f.opened));
+    for (const [i, f] of files.entries()) {
+      const p = root + "/" + c.id + "/" + f.locale + "/" + f.format;
+      if (i === 0) await inspectorA.client.fetch(p, undefined, "GET", 403);
+      const preview = await reviewer.fetchRaw(p);
+      assert.equal(sha256(preview.buffer), f.sha256);
+      assert.match(preview.headers.get("cache-control") ?? "", /no-store/);
+      if (i === 2) {
+        const denied = await reviewer.fetch(decision(c.id), proposal(c), "POST", 409);
+        assert.equal(denied.body.error.code, "SAMPLE_REVIEW_REQUIRED");
+      }
+    }
+    assert((await pending(c)).files.every((f: Artifact) => f.opened));
+    return files;
+  }
+  async function publicCopy(c: Candidate, files: Artifact[]) {
+    const visible = await browser.fetch(catalog);
+    assert.match(visible.headers.get("cache-control") ?? "", /no-store/);
+    assert(!JSON.stringify(visible.body).includes("QA-SYNTHETIC-56"));
+    assert(!JSON.stringify(visible.body).includes(c.id));
+    assert.equal(visible.body.items.filter((x: { sample_code: string }) => x.sample_code.startsWith(c.code)).length, 2);
+    for (const f of files) {
+      const copy = await browser.fetchRaw(url(c, f.locale === "zh-CN" ? "ZH" : "EN", f.format));
+      assert.equal(sha256(copy.buffer), f.sha256);
+      assert.equal(copy.headers.get("x-report-sha256"), f.sha256);
+      assert.match(copy.headers.get("cache-control") ?? "", /no-store/);
+      if (f.format === "html") {
+        const html = copy.buffer.toString("utf8");
+        assert(html.includes(f.locale === "zh-CN" ? "测试样例" : "TEST SAMPLE"));
+        assert(!/QA-SYNTHETIC-56|controlled-report-examples|\/api\/v1\/media\/|\/verify\//.test(html));
+      } else assert.equal(copy.buffer.subarray(0, 5).toString("ascii"), "%PDF-");
+    }
+  }
+  process.env.APP_URL = appOrigin;
+  process.env.QCW_LOCAL_REPORT_EXAMPLES = "0";
+  await author.fetch(root, base, "POST", 503);
+  process.env.QCW_LOCAL_REPORT_EXAMPLES = "1";
+  await custA.client.fetch(root, undefined, "GET", 403);
+  await inspectorA.client.fetch(root, base, "POST", 403);
+  await author.fetch(root, { ...base, object_key: "unapproved-customer-file" }, "POST", 422);
+  const missing = await author.fetch(root, { ...base, kind: "product_inspection", source_kind: "owned", grant_id: randomUUID() }, "POST", 409);
+  assert.equal(missing.body.error.code, "SAMPLE_SOURCE_UNVERIFIED");
+  const old = (await reviewer.fetch(root)).body.historical.find((h: { service_kind: string }) => h.service_kind === base.kind);
+  assert(old, "The previous bilingual test edition must still be accessible before replacement.");
+  await browser.fetchRaw(catalog + "/" + old.sample_code + "/file?format=pdf");
+  // Object IDs are learned only through the test harness, never from the public DTO.
+  const generic = async (id: string) => browser.fetch("/public/assets/" + id + "/stream", undefined, "GET", 404);
+  const legacy = (await pool.query("SELECT pdf_object_id FROM public_sample_report_catalog WHERE id=$1", [old.id])).rows[0];
+  await generic(legacy.pdf_object_id);
+  const key = randomUUID();
+  const first: Candidate = (await author.fetch(root, base, "POST", 201, key)).body;
+  assert.deepEqual((await author.fetch(root, base, "POST", 201, key)).body, first);
+  await browser.fetch(url(first), undefined, "GET", 404);
+  const self = await author.fetch(decision(first.id), proposal(first), "POST", 403);
+  assert.equal(self.body.error.code, "SOD_VIOLATION");
+  const unread = await reviewer.fetch(decision(first.id), proposal(first), "POST", 409);
+  assert.equal(unread.body.error.code, "SAMPLE_REVIEW_REQUIRED");
+  const f1 = await inspect(first);
+  const object = (await pool.query("SELECT storage_object_id FROM public_report_files WHERE candidate_id=$1 LIMIT 1", [first.id])).rows[0];
+  await generic(object.storage_object_id);
+  for (const channel of ["stream", "access"]) {
+    await author.fetch("/storage/objects/" + object.storage_object_id + "/" + channel, undefined, "GET", 404);
+  }
+  await reviewer.fetch(decision(first.id), { ...proposal(first), checks: { ...checks, privacy: false } }, "POST", 422);
+  await reviewer.fetch(decision(first.id), { ...proposal(first), manifest_sha256: "0".repeat(64) }, "POST", 409);
+  await reviewer.fetch(decision(first.id), proposal(first));
+  await publicCopy(first, f1);
+  await generic(object.storage_object_id);
+  await browser.fetch(catalog + "/" + old.sample_code + "/file?format=pdf", undefined, "GET", 404);
+  await generic(legacy.pdf_object_id);
+  const returned: Candidate = (await author.fetch(root, base, "POST", 201)).body;
+  await reviewer.fetch(decision(returned.id), { action: "return", manifest_sha256: returned.manifest_sha256, reason: "Needs revision." });
+  await reviewer.fetch(decision(returned.id), proposal(returned), "POST", 409);
+  await publicCopy(first, f1);
+  const second: Candidate = (await author.fetch(root, base, "POST", 201)).body;
+  assert(second.revision > first.revision);
+  const f2 = await inspect(second);
+  await reviewer.fetch(decision(second.id), proposal(second));
+  await publicCopy(second, f2);
+  assert.equal((await pending(first)).state, "superseded");
+  await browser.fetch(url(first), undefined, "GET", 410);
+  await browser.fetch(url(first, "ZH", "pdf"), undefined, "GET", 410);
+  const withdrawal = { action: "withdraw", manifest_sha256: second.manifest_sha256, reason: "End of synthetic campaign" };
+  await reviewer.fetch(decision(second.id), withdrawal, "POST", 422);
+  await reviewer.fetch(decision(second.id), { ...withdrawal, acknowledge_saved_copies: true });
+  assert.equal((await pending(second)).state, "withdrawn");
+  for (const lang of ["EN", "ZH"]) for (const format of ["html", "pdf"]) {
+    await browser.fetch(url(second, lang, format), undefined, "GET", 410);
+  }
+  await generic(object.storage_object_id);
+  const historical = (await reviewer.fetch(root)).body.historical.find((h: { service_kind: string }) => h.service_kind === "golden_sample_matching");
+  assert(historical);
+  const legacyUrl = catalog + "/" + historical.sample_code + "/file?format=html";
+  await browser.fetchRaw(legacyUrl);
+  await reviewer.fetch(root + "/" + historical.id + "/retire-legacy", { reason: "Retire old fixture", acknowledge_saved_copies: true });
+  await browser.fetch(legacyUrl, undefined, "GET", 404);
+  const finalCatalog = JSON.stringify((await browser.fetch(catalog)).body);
+  for (const c of [first, returned, second]) assert(!finalCatalog.includes(c.code));
+});

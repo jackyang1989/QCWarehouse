@@ -4,7 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { transaction, type DB } from "../db";
 import { appOrigin } from "./auth";
-import { audit, guard, hash, idempotent, one, organization, Problem, uuid, type Actor } from "./common";
+import { audit, guard, hash, idempotent, lock, one, organization, Problem, uuid, type Actor } from "./common";
 import { renderQrSvg } from "./qr-code";
 import { requireStaffPermission } from "./rbac-admin";
 import {
@@ -1686,7 +1686,7 @@ export async function verifyPublicBusinessReport(
 
 // ---------- 4. Explicitly Test-Badged Bilingual Public Samples (E519 · §51) ----------
 
-function buildSampleFactsForKind(kind: ServiceSampleKind): {
+export function buildSampleFactsForKind(kind: ServiceSampleKind): {
   sampleBaseCode: string;
   facts: Record<string, unknown>;
 } {
@@ -1848,7 +1848,8 @@ function buildSampleFactsForKind(kind: ServiceSampleKind): {
               min: 392,
               max: 425,
               max_minus_min: 33,
-              display_diff: "33 g/m2 (392 - 425)",
+              values_by_member: {"SUP-A":418,"SUP-B":392,"SUP-C":425},
+              display_diff: "33 g/m2 (425 - 392)",
             },
           ],
         },
@@ -2007,6 +2008,8 @@ async function resolveTemplateSnapshotForSample(
 }
 
 export async function seedAndRenderPublicSampleReportsIsolated(actor: Actor) {
+  guard(process.env.NODE_ENV==="test"&&process.env.QCW_DEMO==="1","FORBIDDEN",
+    "Direct test fixtures are available only to the isolated test harness.",403);
   const prep = await transaction(async (db) => {
     await requireStaffPermission(db, actor, "report.templates_publish");
     const templates = new Map<ServiceSampleKind, TemplateRenderSnapshot>();
@@ -2157,6 +2160,10 @@ export async function seedAndRenderPublicSampleReportsIsolated(actor: Actor) {
     }
 
     const saved = await transaction(async (db) => {
+      for(const kind of SERVICE_SAMPLE_KINDS)await lock(db,"public-sample:"+kind);
+      guard(!(await db.query(`SELECT 1 FROM public_report_candidates
+        UNION ALL SELECT 1 FROM public_sample_report_catalog WHERE status<>'active' LIMIT 1`)).rowCount,
+        "SAMPLE_CHANGED","Managed examples cannot be replaced by test fixtures.",409);
       for (const item of preparedItems) {
         if (!item.changed) continue;
 
@@ -2341,7 +2348,7 @@ export async function downloadPublicSampleReportFileIsolated(
       }>(
         `SELECT sample_code, online_html_object_id, online_html_sha256, pdf_object_id, pdf_sha256
          FROM public_sample_report_catalog
-         WHERE sample_code = $1`,
+         WHERE sample_code = $1 AND status='active' AND is_test_sample`,
         [code],
       )
     ).rows[0];
@@ -2358,6 +2365,14 @@ export async function downloadPublicSampleReportFileIsolated(
     artifactKind,
   });
 
+  // A withdrawal or replacement can occur during the external object read.
+  await transaction(async db=>{
+    const valid=await db.query(`SELECT 1 FROM public_sample_report_catalog WHERE sample_code=$1
+        AND status='active' AND is_test_sample
+        AND CASE WHEN $2='pdf' THEN pdf_sha256 ELSE online_html_sha256 END=$3`,
+      [code,artifactKind,fetched.sha256]);
+    guard(valid.rowCount,"NOT_FOUND","Public sample report not found.",404);
+  });
   const ext = artifactKind === "pdf" ? "pdf" : "html";
   return {
     bytes: fetched.data,
