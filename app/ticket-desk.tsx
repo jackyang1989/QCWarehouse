@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { sampleCodePattern } from "../packages/core/portal-routes";
 import { useLocale } from "./locale-context";
 import { useEffect, useRef, useState } from "react";
 import { Action, Empty, ErrorBlock, Field, FileInput, Form, MediaButton, Panel, Photo, request, Select, stamp, useWorkspaceStamp, Table, Tag, text, usd, useLoad, type Row } from "./ui";
@@ -134,6 +135,11 @@ export function CustomerCase({id,order}:{id:string;order?:string}) {
         } as Record<string,string>)[data.discrepancy_resolution]??data.discrepancy_resolution}</Tag>}
         {data.order_number&&<Link className="code-btn" href={"/orders/"+data.order_number}>{data.order_number}</Link>}
         {data.parcel&&<Link className="code-btn" href={"/parcels/"+data.parcel.id}>{say("Parcel ","包裹 ")}{data.parcel.tracking_norm??say("details","详情")}</Link>}
+        {data.source?.item_code&&(sampleCodePattern.test(data.source.item_code)?
+          <Link className="code-btn" href={"/items?item="+encodeURIComponent(data.source.item_code)}>{say("Item: ","实物：")}{data.source.item_code}</Link>:
+          <Tag>{say("Item: ","实物：")}{data.source.item_code}</Tag>)}
+        {data.source?.shipment&&<Link className="code-btn" href={"/shipments/"+data.source.shipment.id}>
+          {say("Shipment: ","发运：")}{data.source.shipment.tracking_norm??stamp(data.source.shipment.shipped_at)}</Link>}
         {data.source?.report_code&&<Tag>{say("Report: ","报告：")}{data.source.report_code}</Tag>}
         {data.source?.statement_no&&<Link href="/account/billing" className="code-btn">{say("Bill: ","账单：")}{data.source.statement_no}</Link>}
       </div>}</div>

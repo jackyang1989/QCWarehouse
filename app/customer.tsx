@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { CustomerSupport } from "./customer-support";
+import { ContactSupport, CustomerSupport } from "./customer-support";
 import { ScopeReview } from "./scope-review";
 import { ReportShares } from "./report-sharing";
 import { RecentUpdates } from "./notifications";
@@ -210,6 +210,7 @@ function CustomerItemDrawer({
     title={`Warehouse Item · ${item.code??"Pending"}`}
     subtitle="Custody status, linked parcels, storage window and active handling instructions"
     footer={<div className="actions">
+      {item.code&&<ContactSupport kind="item" reference={item.code} order={item.order_no}/>}
       <Link className="button sm" href="/items" onClick={onClose}>Open Warehouse Items →</Link>
       {item.order_no&&<Link className="button sm" href={`/orders/${item.order_no}/dispositions`} onClick={onClose}>Order item instructions →</Link>}
     </div>}
@@ -475,6 +476,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   return <><div className="page-head row"><div><Link href="/orders">{copy("返回质检委托", "← Inspection orders")}</Link><h1 className="order-number">{number}</h1></div>
     <div className="actions">
       {o?.state==="draft"&&<Link className="button sm" href={"/orders/new?draft="+encodeURIComponent(number)}>{copy("带入购物车核对", "Review in cart →")}</Link>}
+      {o&&!section&&<ContactSupport kind="order" reference={number}/>}
       {o&&<Tag>{orderStateLabel(o.state)}</Tag>}
     </div>
   </div>
@@ -1436,7 +1438,7 @@ export function TrackView({kind,id,embedded=false}:{kind:"parcels"|"shipments";i
       <Panel title={`1. Carrier Delivery Status · ${data.carrier??"Carrier pending"}`}>
         <p className="code">{data.tracking_no}</p>
         <div className="actions"><Tag>{label(data.transport_state)}</Tag><Tag>{label(data.sync_state)}</Tag>
-        {kind==="parcels"&&<Link className="button sm" href={"/support?parcel="+encodeURIComponent(id)}>Get help with this parcel</Link>}
+        {kind==="parcels"&&<ContactSupport kind="parcel" reference={id}/>}
         <button type="button" onClick={()=>{reload();if(kind==="parcels")parcelCtx.reload();}}>Reload tracking status</button>
         {manualRefresh&&<Action disabled={!!nextQueryAt&&Date.parse(nextQueryAt)>Date.now()} run={async()=>{
           const result=await request(path+id+"/tracking/refresh","POST",{});
@@ -3116,6 +3118,7 @@ export function OrderFulfillment({order,id,kind}:{order?:string;id:string;kind:"
     {data&&kind==="quotes"&&<FulfillmentQuote quote={data} onUpdate={record.reload}/>}
     {data&&kind==="shipments"&&<>
       <Panel title="Warehouse handover">
+        <ContactSupport kind="shipment" reference={id} order={order}/>
         <dl className="location-facts">
           <div><dt>Handling</dt><dd>{label(data.action)}</dd></div>
           <div><dt>Tracking number</dt><dd className="code">{data.tracking_norm}</dd></div>

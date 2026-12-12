@@ -900,6 +900,8 @@ test("QC-AUD-030.05: verified context, real evidence, delivered text, customer c
   const ownReport = choices.reports.find((r:{id:string})=>r.id===own.reportId);
   assert.equal(ownReport.order_no, own.publicNo);
   assert(!choices.reports.some((r:{id:string})=>r.id===other.reportId));
+  await c.fetch(entry,{...content,item_id:other.itemId},"POST",404);
+  await c.fetch(entry,{...content,order_id:unrelated.orderId,item_id:own.itemId},"POST",409);
   await c.fetch(entry,{...content,report_id:other.reportId},"POST",404);
   await c.fetch(entry,{...content,order_id:unrelated.orderId,report_id:own.reportId},"POST",409);
   await c.fetch(entry,{...content,order_id:own.orderId,category:"receipt_mismatch"},"POST",409);
@@ -909,7 +911,7 @@ test("QC-AUD-030.05: verified context, real evidence, delivered text, customer c
   const key = randomUUID();
   async function submitPhoto() {
     const form = new FormData();
-    for(const [k,v] of Object.entries({...content,report_id:own.reportId}))form.set(k,v);
+    for(const [k,v] of Object.entries({...content,report_id:own.reportId,item_id:own.itemId}))form.set(k,v);
     form.set("photo",new Blob([new Uint8Array(png)],{type:"image/png"}),"inspection.png");
     const res=await handle(new Request(appOrigin+"/api/v1"+entry,{
       method:"POST",body:form,
@@ -926,6 +928,17 @@ test("QC-AUD-030.05: verified context, real evidence, delivered text, customer c
   const detail=(await c.fetch(api+"?order="+own.publicNo)).body;
   assert.equal(detail.order_number,own.publicNo);
   assert.equal(detail.source.report_code,ownReport.report_code);
+  const code=(await pool.query("select code from warehouse_items where id=$1",[own.itemId])).rows[0].code;
+  assert.equal(detail.source.item_code,code);
+  const focus="/me/support/overview?include_sources=1&source_item="+code+"&source_order="+own.publicNo+"&source_report="+own.reportId;
+  const prefilled=(await c.fetch(focus)).body.sources;
+  assert.equal(prefilled.order.id,own.orderId);
+  assert.equal(prefilled.item.item_id,own.itemId);
+  assert.equal(prefilled.reports[0].id,own.reportId);
+  assert.doesNotMatch(JSON.stringify((await custB.client.fetch(focus)).body.sources),new RegExp(code+"|"+own.publicNo));
+  assert.equal((await staff.fetch("/staff/support/tickets/"+created.id)).body.source.item_code,code);
+  assert.equal((await c.fetch("/me/support/overview?q="+created.public_no+"&category=report_revision")).body.rows[0].id,created.id);
+  assert.deepEqual((await c.fetch("/me/support/overview?q="+created.public_no+"&category=logistics_shipping")).body.rows,[]);
   assert.equal(detail.events.length,1);
   assert.equal(detail.events[0].original_locale,"zh-CN");
   assert.equal(detail.events[0].body,content.message);
@@ -987,6 +1000,41 @@ test("QC-AUD-030.05: verified context, real evidence, delivered text, customer c
   assert.equal(parent.related_cases.filter((row:{id:string})=>row.id===next.id).length,1);
   assert.equal(child.related_cases[0].id,created.id);
   assert.equal(child.source.report_code,ownReport.report_code);
+  assert.equal(child.source.item_code,code);
   assert.equal(child.events[0].body,again.reason);
   await custB.client.fetch("/cases/"+next.id,undefined,"GET",404);
+});
+
+test("QC-AUD-030.05: shipment support only follows an owned handover and its actual items",async()=>{
+  // Historical shipping fixtures only. Ticket creation, authorization and reads use normal handlers.
+  const shipped=await seedOrderWithReport(custA.orgId,custA.userId,"outbound");
+  const other=await seedOrderWithReport(custA.orgId,custA.userId,"stored");
+  const batch=randomUUID(),shipment=randomUUID(),pending=randomUUID();
+  const tracking="SFW69"+shipment.slice(0,8).toUpperCase();
+  await pool.query(`INSERT INTO dispatch_batches(id,org_id,destination_snapshot,action,revision,state)
+    VALUES ($1,$2,'{"recipient":"Private recipient 69"}','to_forwarder',1,'shipped')`,[batch,custA.orgId]);
+  await pool.query(`INSERT INTO dispatch_batch_items(batch_id,item_id,org_id) VALUES ($1,$2,$3)`,
+    [batch,shipped.itemId,custA.orgId]);
+  await pool.query(`INSERT INTO shipments(id,batch_id,weight_g,state,packed_media_ids,handed_by,carrier_code,tracking_norm,shipped_at)
+    VALUES ($1,$2,800,'shipped','{}',$3,'sf',$4,now()),($5,$2,300,'packed','{}',null,null,null,null)`,
+    [shipment,batch,superAdmin.userId,tracking,pending]);
+  await pool.query("INSERT INTO shipment_items(shipment_id,batch_id,item_id) VALUES ($1,$2,$3)",[shipment,batch,shipped.itemId]);
+  const c=custA.client, path="/me/support/cases";
+  const query="/me/support/overview?include_sources=1&source_shipment=";
+  const context=(await c.fetch(query+shipment)).body.sources;
+  assert.equal(context.shipment.tracking_norm,tracking);
+  assert.equal((await c.fetch(query+pending)).body.sources.shipment,undefined);
+  assert.equal((await custB.client.fetch(query+shipment)).body.sources.shipment,undefined);
+  const input={subject:"Where is my shipment?",message:"Please check the carrier handover.",taxonomy_code:"logistics_shipping",shipment_id:shipment};
+  await custB.client.fetch(path,input,"POST",404);
+  await c.fetch(path,{...input,shipment_id:pending},"POST",404);
+  await c.fetch(path,{...input,item_id:other.itemId},"POST",409);
+  await c.fetch(path,{...input,order_id:other.orderId},"POST",409);
+  const created=(await c.fetch(path,{...input,item_id:shipped.itemId},"POST",201)).body;
+  const record=(await c.fetch("/cases/"+created.id)).body;
+  assert.equal(record.order_number,shipped.publicNo);
+  assert.equal(record.source.shipment.id,shipment);
+  assert.equal(record.source.shipment.tracking_norm,tracking);
+  assert.equal((await support1.client.fetch("/staff/support/tickets/"+created.id)).body.source.shipment.id,shipment);
+  assert.doesNotMatch(JSON.stringify([context,record]),/Private recipient 69|destination_snapshot|handed_by/);
 });

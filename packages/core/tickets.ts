@@ -141,11 +141,16 @@ export async function caseDetail(db:DB,actor:Actor,id:string,orderNumber:string|
       id::text=$3 or id::text=$4 or details->>'follow_up_of_ticket_id'=$2::uuid::text
     ) order by created_at desc,id desc limit 50`,
     [k.org_id,k.id,k.details.follow_up_of_ticket_id??null,k.merged_into_ticket_id??null])).rows:undefined;
-  const source=actor.kind==="customer"&&(k.details.business_report_id||k.details.statement_id)?(await db.query(`select
+  const source=k.org_id&&(k.details.business_report_id||k.details.statement_id||k.details.warehouse_item_id||k.details.shipment_id)?(await db.query(`select
     (select r.report_code from report_business_reports r where r.id::text=$2 and r.org_id=$1 and r.order_id=$4
       and exists(select 1 from report_publish_releases p where p.business_report_id=r.id and p.org_id=r.org_id and p.order_id=r.order_id)) report_code,
-    (select b.statement_no from billing_statements b where b.id::text=$3 and b.org_id=$1) statement_no`,
-    [k.org_id,k.details.business_report_id??null,k.details.statement_id??null,k.order_id])).rows[0]:undefined;
+    (select b.statement_no from billing_statements b where b.id::text=$3 and b.org_id=$1) statement_no,
+    (select w.code from warehouse_items w where w.id::text=$5 and w.org_id=$1 and w.parent_item_id is null) item_code,
+    (select jsonb_build_object('id',s.id,'tracking_norm',s.tracking_norm,'shipped_at',s.shipped_at)
+       from shipments s join dispatch_batches b on b.id=s.batch_id
+       where s.id::text=$6 and b.org_id=$1 and s.shipped_at is not null) shipment`,
+    [k.org_id,k.details.business_report_id??null,k.details.statement_id??null,k.order_id,
+      k.details.warehouse_item_id??null,k.details.shipment_id??null])).rows[0]:undefined;
   const ownershipReview=k.category==="identity_unclear"&&k.details.proof_id?{
     tracking_no:k.details.tracking_no,
     decision:k.details.decision??null,

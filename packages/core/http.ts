@@ -1287,6 +1287,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
         category:form.get("category")||undefined,
         order_id:form.get("order_id")||undefined,
         parcel_id:form.get("parcel_id")||undefined,
+        item_id:form.get("item_id")||undefined,
+        shipment_id:form.get("shipment_id")||undefined,
         report_id:form.get("report_id")||undefined,
         statement_id:form.get("statement_id")||undefined,
       };

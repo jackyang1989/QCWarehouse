@@ -2,6 +2,7 @@
 
 import { Fragment, useRef, useState } from "react";
 import Link from "next/link";
+import { ContactSupport } from "./customer-support";
 import { useSearchParams } from "next/navigation";
 import { Action, checked, Empty, ErrorBlock, Form, Panel, request, Select, stamp, useWorkspaceStamp, Table, Tag, text, useLoad, type Row } from "./ui";
 
@@ -73,6 +74,7 @@ export function PublishedReports() {
         <div className="row between flexwrap" style={{gap:12}}>
           <div><strong>{bizDetail.report_code}</strong> · Order {bizDetail.order_public_no} · Fact v{bizDetail.current_fact_version}</div>
           <div className="actions">
+            <ContactSupport kind="report" reference={bizDetail.business_report_id} order={bizDetail.order_public_no}/>
             {(bizDetail.downstream_actions??[]).map((da:Row)=><Link key={da.action} className="button sm" href={da.href}>{da.label_en}</Link>)}
             <Action sm run={async()=>{
               const res=await request("/me/business-reports/"+bizDetail.business_report_id+"/shares","POST",{

@@ -15,11 +15,23 @@ const orderIssues:Record<string,[string,string]>={
   return_info_incomplete:["Return or forwarding information","退货或转寄资料"],
   damage_or_loss:["Item damage or loss","物品丢损"],payment_refund:["Payment or refund","付款或退款"],
 };
-const sourceKeys=["order","parcel","report","statement","item","subject","category"] as const;
+const recordKeys=["order","parcel","report","statement","item","shipment"] as const;
+const sourceKeys=[...recordKeys,"subject","category"] as const;
+const helpLabels:Record<typeof recordKeys[number],[string,string]>={
+  order:["Get help with this order","咨询此订单"],parcel:["Get help with this parcel","咨询此包裹"],
+  report:["Ask about this report","咨询此报告"],statement:["Ask about this bill","咨询此账单"],
+  item:["Ask about this item","咨询此实物"],shipment:["Get help with this shipment","咨询此发运"],
+};
+export function ContactSupport({kind,reference,order}:{kind:typeof recordKeys[number];reference:string;order?:string}) {
+  const {locale}=useLocale();
+  const query=new URLSearchParams({[kind]:reference});
+  if(order)query.set("order",order);
+  return <Link className="button sm" href={"/support?"+query}>{helpLabels[kind][locale==="zh-CN"?1:0]}</Link>;
+}
 const option=(rows:Row[],value:string,field:string)=>rows.find(row=>row.id===value||row[field]===value);
 const readable=(name:string)=>name.replaceAll("_"," ");
 
-export function CustomerSupport({orders,parcels}:{orders:Row[];parcels:Row[]}) {
+export function CustomerSupport({orders:recentOrders,parcels:recentParcels}:{orders:Row[];parcels:Row[]}) {
   const {locale}=useLocale();
   const zh=locale==="zh-CN",index=zh?1:0;
   const say=(en:string,cn:string)=>zh?cn:en;
@@ -27,15 +39,16 @@ export function CustomerSupport({orders,parcels}:{orders:Row[];parcels:Row[]}) {
   const search=useSearchParams();
   const state=search.get("state")??"";
   const query=search.get("q")?.trim()??"";
+  const topic=search.get("topic")??"";
+  const source=(key:typeof sourceKeys[number])=>search.get(key)?.trim()??"";
   const filters=new URLSearchParams();
+  if(topic)filters.set("category",topic);
+  for(const key of recordKeys)if(source(key))filters.set("source_"+key,source(key));
   if(query)filters.set("q",query);
   if(state)filters.set("state",state);
   if(search.get("page"))filters.set("page",search.get("page")!);
   const {data,error,reload}=useLoad("/me/support/overview?include_sources=1&"+filters);
   const [created,setCreated]=useState<Row>();
-  const source=(key:typeof sourceKeys[number])=>search.get(key)?.trim()??"";
-  const itemLookup=useLoad(source("item")?"/me/inventory?code="+encodeURIComponent(source("item")):null);
-  const item=itemLookup.data?.rows?.[0];
   const href=(to:string,page=1)=>{
     const p=new URLSearchParams(search);
     if(to)p.set("state",to);else p.delete("state");
@@ -45,27 +58,38 @@ export function CustomerSupport({orders,parcels}:{orders:Row[];parcels:Row[]}) {
   if(error)return <><ErrorBlock error={say("Support cases could not be loaded. Check your filters or try again.","客服工单暂时无法加载，请检查筛选条件或重试。")}/>
     <div className="actions"><button type="button" onClick={reload}>{say("Retry","重试")}</button>
       <Link href="/support">{say("Clear filters","清除筛选")}</Link></div></>;
-  if(!data||source("item")&&!item&&!itemLookup.error)return <p role="status">{say("Loading your support cases…","正在加载客服工单…")}</p>;
+  if(!data)return <p role="status">{say("Loading your support cases…","正在加载客服工单…")}</p>;
 
   const taxonomy:Row[]=data.categories;
   const reports:Row[]=data.sources?.reports??[],statements:Row[]=data.sources?.statements??[];
-  const draftOrder=option(orders,source("order"),"public_no");
-  const parcel=option(parcels,source("parcel"),"tracking_norm");
+  const {item,shipment,order:draftOrder,parcel}=data.sources??{};
   const report=option(reports,source("report"),"report_code");
+  const orders=recentOrders.slice(),parcels=recentParcels.slice();
+  if(parcel&&!parcels.some(row=>row.id===parcel.id))parcels.unshift(parcel);
+  for(const record of [draftOrder,...(parcel?.orders??[]),...([report,item].filter(row=>row?.order_id)
+    .map(row=>({id:row.order_id,public_no:row.order_no})))])
+    if(record&&!orders.some(row=>row.id===record.id))orders.unshift(record);
   const statement=option(statements,source("statement"),"statement_no");
   const requestedCategory=source("category");
-  const issue=taxonomy.find(row=>row.code===requestedCategory);
+  const suggestion=shipment?"logistics_shipping":report?"report_revision":statement?"billing_refund":null;
+  const issue=taxonomy.find(row=>row.code===(requestedCategory||suggestion));
   const issueValue=issue?.code??(Object.hasOwn(orderIssues,requestedCategory)?requestedCategory:"");
   const orderId=draftOrder?.id??item?.order_id??report?.order_id??(parcel?.order_ids?.length===1?parcel.order_ids[0]:undefined);
   const unknown=sourceKeys.some(key=>search.getAll(key).length>1||search.has(key)&&!source(key))
     ||source("order")&&!draftOrder||source("parcel")&&!parcel||source("report")&&!report||source("statement")&&!statement
-    ||requestedCategory&&!issueValue||source("item")&&(!item||itemLookup.error)
+    ||requestedCategory&&!issueValue||source("item")&&!item||source("shipment")&&!shipment
     ||orderId&&!orders.some(row=>row.id===orderId)||item?.order_id&&item.order_id!==orderId
     ||report&&report.order_id!==orderId||orderId&&parcel&&!parcel.order_ids?.includes(orderId)||source("subject").length>150;
-  const subject=source("subject")||(item?say("Question about item ","实物咨询：")+item.code:"");
+  const tracking=shipment?.tracking_norm??stamp(shipment?.shipped_at);
+  const subject=source("subject")||(
+    item?say("Question about item ","实物咨询：")+item.code:
+    shipment?say("Question about shipment ","发运咨询：")+tracking:
+    report?say("Question about report ","报告咨询：")+report.report_code:
+    statement?say("Question about bill ","账单咨询：")+statement.statement_no:
+    draftOrder?say("Question about order ","订单咨询：")+draftOrder.public_no:"");
   const categoryName=(row:Row)=>zh?row.name_zh:row.name_en;
   const issueName=(row:Row)=>{
-    const cat=taxonomy.find(t=>t.code===row.taxonomy_code);
+    const cat=(data.history_categories??taxonomy).find((t:Row)=>t.code===row.taxonomy_code);
     return cat?categoryName(cat):orderIssues[row.category]?.[index]??say("General inquiry","一般咨询");
   };
   const noSource=say("Not linked","不关联");
@@ -106,6 +130,11 @@ export function CustomerSupport({orders,parcels}:{orders:Row[];parcels:Row[]}) {
           throw new Error(e instanceof RequestError&&e.code==="NETWORK_ERROR"?"连接中断，请保留已填内容并重试同一请求。":"提交失败，请核对关联资料和附件后重试。");
         }
       }}>
+        {(item||shipment)&&<div className="notice">
+          {item&&<><input type="hidden" name="item_id" value={item.item_id}/>{say("Item: ","实物：")}{item.code} </>}
+          {shipment&&<><input type="hidden" name="shipment_id" value={shipment.id}/>{say("Shipment: ","发运：")}{tracking} </>}
+          <Link href="/support">{say("Clear linked records","清除关联")}</Link>
+        </div>}
         <label>{say("Issue type","问题类型")}<select name="issue" defaultValue={issueValue}>
           <option value="">{say("General inquiry","一般咨询")}</option>
           {taxonomy.map(row=><option key={row.code} value={row.code}>{categoryName(row)}</option>)}
@@ -127,8 +156,7 @@ export function CustomerSupport({orders,parcels}:{orders:Row[];parcels:Row[]}) {
           </select></label>}
         </div>
         <label>{say("Subject","主题")}<input name="subject" required minLength={2} maxLength={150} defaultValue={subject}/></label>
-        <label>{say("Message","说明")}<textarea name="message" required minLength={2} maxLength={2000}
-          defaultValue={item?say("Item reference: ","实物编号：")+item.code+"\n":""}/></label>
+        <label>{say("Message","说明")}<textarea name="message" required minLength={2} maxLength={2000}/></label>
         <label>{say("Evidence photos (up to 4, optional)","照片证据（选填，最多四张）")}<FileInput name="photo" multiple/></label>
       </Form>}
       {created&&<p className="notice" role="status">{say("Case submitted. View ","工单已提交，查看 ")}
@@ -138,6 +166,10 @@ export function CustomerSupport({orders,parcels}:{orders:Row[];parcels:Row[]}) {
       <form action="/support" method="get" className="form inline-form" key={filters.toString()}>
         {sourceKeys.map(key=>source(key)&&<input key={key} type="hidden" name={key} value={source(key)}/>)}
         <label>{say("Case, order number or subject","工单号、订单号或主题")}<input name="q" defaultValue={query} maxLength={80}/></label>
+        <label>{say("Case category","工单类别")}<select name="topic" defaultValue={topic}>
+          <option value="">{say("All categories","全部类别")}</option>
+          {(data.history_categories??taxonomy).map((row:Row)=><option key={row.code} value={row.code}>{categoryName(row)}</option>)}
+        </select></label>
         <label>{say("Case status","工单状态")}<select name="state" defaultValue={state}>
           <option value="">{say("All statuses","全部状态")}</option>
           {Object.entries(statusNames).map(([key,names])=><option key={key} value={key}>{names[index]}</option>)}
@@ -156,7 +188,7 @@ export function CustomerSupport({orders,parcels}:{orders:Row[];parcels:Row[]}) {
             {statusNames[row.state]?.[index]??readable(row.state)}</Tag>
             {row.next_action_at&&<small>{say("Due ","期限 ")}{stamp(row.next_action_at)}</small>}</div>,
           stamp(row.updated_at??row.created_at),
-        ])} empty={query||state?say("No cases match these filters.","没有符合筛选条件的工单。"):say("No support cases yet.","暂无客服工单。")}/>
+        ])} empty={query||state||topic?say("No cases match these filters.","没有符合筛选条件的工单。"):say("No support cases yet.","暂无客服工单。")}/>
       {(data.page>1||data.has_more)&&<nav className="actions" aria-label={say("Support case pages","工单分页")}>
         {data.page>1&&<Link className="button sm" href={href(state,data.page-1)}>{say("Previous","上一页")}</Link>}
         <span>{say("Page ","页码 ")}{data.page}</span>

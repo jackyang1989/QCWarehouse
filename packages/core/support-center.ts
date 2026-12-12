@@ -175,6 +175,12 @@ async function recordLifecycleHistory(
 export const customerSupportOverviewQuerySchema = z.object({
   q: z.string().trim().max(80).default(""),
   include_sources: z.literal("1").optional(),
+  source_order: z.string().max(128).optional(),
+  source_parcel: z.string().max(128).optional(),
+  source_item: z.string().max(128).optional(),
+  source_shipment: z.string().max(128).optional(),
+  source_report: z.string().max(128).optional(),
+  source_statement: z.string().max(128).optional(),
   state: z.enum(["open", "waiting_customer", "waiting_internal", "resolved", "closed"]).optional(),
   category: z.string().trim().max(48).optional(),
   page: z.coerce.number().int().min(1).max(1000).default(1),
@@ -233,24 +239,56 @@ export async function getCustomerSupportOverview(db: DB, actor: Actor, rawQuery:
 
   const categories = (
     await db.query(
-      `SELECT code, legacy_category, name_en, name_zh FROM support_categories WHERE enabled = true ORDER BY sort_order ASC`,
+      `SELECT code,legacy_category,name_en,name_zh,enabled FROM support_categories c
+       WHERE enabled OR EXISTS (SELECT 1 FROM tickets k WHERE k.org_id=$1 AND k.taxonomy_code=c.code)
+       ORDER BY sort_order ASC`, [orgId],
     )
   ).rows;
 
   // Offer only public references owned by the signed-in customer. Do not expose drafts,
   // report evidence or merchant details just to prefill a question.
   const sources = query.include_sources ? {
+    // Resolve deep links within the same customer scope, including records older
+    // than the latest 200 suggestions in the account desk.
+    order: query.source_order ? (await db.query(
+      `SELECT id,public_no FROM orders WHERE org_id=$1 AND (id::text=$2 OR public_no=$2)`,
+      [orgId,query.source_order],
+    )).rows[0] : undefined,
+    parcel: query.source_parcel ? (await db.query(
+      `SELECT a.id,a.created_at,t.tracking_norm,
+             (SELECT jsonb_agg(jsonb_build_object('id',o.id,'public_no',o.public_no)) FROM advice_orders ao
+              JOIN orders o ON o.id=ao.order_id AND o.org_id=a.org_id WHERE ao.advice_id=a.id AND ao.org_id=a.org_id) AS orders,
+             ARRAY(SELECT ao.order_id FROM advice_orders ao WHERE ao.org_id=a.org_id AND ao.advice_id=a.id) order_ids
+       FROM package_advices a LEFT JOIN tracking_records t ON t.advice_id=a.id AND t.org_id=a.org_id AND t.closed_at IS NULL
+       WHERE a.org_id=$1 AND (a.id::text=$2 OR t.tracking_norm=$2)`,
+      [orgId,query.source_parcel],
+    )).rows[0] : undefined,
+    item: query.source_item ? (await db.query(
+      `SELECT w.id AS item_id,w.code,o.id AS order_id,o.public_no AS order_no
+       FROM warehouse_items w
+       LEFT JOIN order_line_item_links a ON a.item_id=w.id AND a.org_id=w.org_id AND a.unlinked_at IS NULL
+       LEFT JOIN order_lines l ON l.id=a.order_line_id AND l.org_id=w.org_id
+       LEFT JOIN orders o ON o.id=l.order_id AND o.org_id=w.org_id
+       WHERE w.org_id=$1 AND w.parent_item_id IS NULL AND w.code=$2`,
+      [orgId,query.source_item],
+    )).rows[0] : undefined,
+    shipment: query.source_shipment ? (await db.query(
+      `SELECT s.id,s.tracking_norm,s.shipped_at FROM shipments s JOIN dispatch_batches b ON b.id=s.batch_id
+       WHERE b.org_id=$1 AND s.id::text=$2 AND s.shipped_at IS NOT NULL`,
+      [orgId,query.source_shipment],
+    )).rows[0] : undefined,
     reports: (await db.query(
       `SELECT r.id, r.report_code, r.order_id, o.public_no AS order_no
        FROM report_business_reports r JOIN orders o ON o.id = r.order_id AND o.org_id = r.org_id
        WHERE r.org_id = $1 AND EXISTS (
          SELECT 1 FROM report_publish_releases p
          WHERE p.business_report_id = r.id AND p.org_id = r.org_id AND p.order_id = r.order_id
-       ) ORDER BY r.created_at DESC, r.id DESC LIMIT 200`, [orgId],
+       ) ORDER BY (r.id::text=$2 OR r.report_code=$2) DESC NULLS LAST,r.created_at DESC,r.id DESC LIMIT 200`, [orgId,query.source_report??null],
     )).rows,
     statements: (await db.query(
       `SELECT id, statement_no FROM billing_statements WHERE org_id = $1
-       ORDER BY created_at DESC, id DESC LIMIT 200`, [orgId],
+       ORDER BY (id::text=$2 OR statement_no=$2) DESC NULLS LAST,created_at DESC,id DESC LIMIT 200`,
+      [orgId,query.source_statement??null],
     )).rows,
   } : undefined;
   return {
@@ -259,7 +297,8 @@ export async function getCustomerSupportOverview(db: DB, actor: Actor, rawQuery:
     rows: rows.slice(0, pageSize).map(({ support_team, ...row }) => ({ ...row, ...customerTeamLabels(support_team) })),
     page: query.page,
     has_more: rows.length > pageSize,
-    categories,
+    categories: categories.filter(row=>row.enabled),
+    history_categories: categories,
   };
 }
 
@@ -270,6 +309,8 @@ export const createCustomerSupportCaseSchema = z.object({
   category: z.enum(LEGACY_CATEGORIES).optional(),
   order_id: z.uuid().optional(),
   parcel_id: z.uuid().optional(),
+  item_id: z.uuid().optional(),
+  shipment_id: z.uuid().optional(),
   report_id: z.uuid().optional(),
   statement_id: z.uuid().optional(),
 });
@@ -291,6 +332,37 @@ export async function createCustomerSupportCase(
   // Every supplied source must point to a common owned order. A multi-order parcel
   // or bill alone stays unbound rather than arbitrarily picking its first order.
   const scopes: string[][] = [];
+  if (input.item_id) {
+    const item = await one<{order_ids:string[];advice_id:string|null}>(db,
+      `SELECT p.advice_id, ARRAY(SELECT l.order_id FROM order_line_item_links a
+             JOIN order_lines l ON l.id=a.order_line_id AND l.org_id=w.org_id
+             WHERE a.item_id=w.id AND a.org_id=w.org_id AND a.unlinked_at IS NULL) AS order_ids
+       FROM warehouse_items w JOIN packages p ON p.id=w.package_id AND p.org_id=w.org_id
+       WHERE w.org_id=$1 AND w.id=$2 AND w.parent_item_id IS NULL`, [orgId,input.item_id]);
+    guard(!input.parcel_id || item.advice_id===input.parcel_id,
+      "SUPPORT_CONTEXT_MISMATCH","That item is not part of the selected parcel.",409);
+    scopes.push(item.order_ids);
+  }
+  if (input.shipment_id) {
+    // A shipment may contain several orders. Use links effective at handover,
+    // not a later reassignment of a returned item.
+    const shipment = await one<{order_ids:string[];matches:boolean}>(db,
+      `SELECT ARRAY(SELECT DISTINCT l.order_id FROM shipment_items si
+                       JOIN order_line_item_links a ON a.item_id=si.item_id AND a.org_id=b.org_id
+                       JOIN order_lines l ON l.id=a.order_line_id AND l.org_id=b.org_id
+                       WHERE si.shipment_id=s.id AND a.linked_at<=s.shipped_at
+                         AND (a.unlinked_at IS NULL OR a.unlinked_at>s.shipped_at)) AS order_ids,
+              EXISTS(SELECT 1 FROM shipment_items si JOIN warehouse_items w ON w.id=si.item_id AND w.org_id=b.org_id
+                     JOIN packages p ON p.id=w.package_id AND p.org_id=b.org_id
+                     WHERE si.shipment_id=s.id AND ($3::uuid IS NULL OR w.id=$3)
+                       AND ($4::uuid IS NULL OR p.advice_id=$4)) AS matches
+       FROM shipments s JOIN dispatch_batches b ON b.id=s.batch_id
+       WHERE b.org_id=$1 AND s.id=$2 AND s.shipped_at IS NOT NULL`,
+      [orgId,input.shipment_id,input.item_id??null,input.parcel_id??null]);
+    guard(!(input.item_id||input.parcel_id)||shipment.matches,
+      "SUPPORT_CONTEXT_MISMATCH","That item or parcel is not in the selected shipment.",409);
+    scopes.push(shipment.order_ids);
+  }
   if (input.parcel_id) {
     const parcel = await one<{order_ids:string[]}>(db,
       `SELECT ARRAY(SELECT ao.order_id FROM advice_orders ao
@@ -342,7 +414,8 @@ export async function createCustomerSupportCase(
       ).rows[0]?.warehouse_id ?? null;
   }
 
-  if (scopes.length && (input.order_id || scopes.length > 1)) {
+  const uncommissioned = !input.order_id && !input.report_id && !input.statement_id && scopes.every(ids=>!ids.length);
+  if (!uncommissioned && scopes.length && (input.order_id || scopes.length > 1)) {
     guard(resolvedOrderId ? common.includes(resolvedOrderId) : common.length > 0,
       "SUPPORT_CONTEXT_MISMATCH", "Choose references that belong to the same order.", 409);
   }
@@ -378,6 +451,8 @@ export async function createCustomerSupportCase(
       input.subject,
       JSON.stringify({
         ...(input.parcel_id ? { parcel_advice_id: input.parcel_id } : {}),
+        ...(input.item_id ? { warehouse_item_id: input.item_id } : {}),
+        ...(input.shipment_id ? { shipment_id: input.shipment_id } : {}),
         ...(input.report_id ? { business_report_id: input.report_id } : {}),
         ...(input.statement_id ? { statement_id: input.statement_id } : {}),
       }),
@@ -463,6 +538,7 @@ export async function customerConfirmOrReopenCase(
     db,
     `SELECT id, public_no, state, revision, assignee_id, merged_into_ticket_id, subject, category, taxonomy_code, order_id,
             jsonb_strip_nulls(jsonb_build_object('parcel_advice_id',details->>'parcel_advice_id',
+              'warehouse_item_id',details->>'warehouse_item_id','shipment_id',details->>'shipment_id',
               'business_report_id',details->>'business_report_id','statement_id',details->>'statement_id')) AS context
      FROM tickets WHERE id = $1 AND org_id = $2 FOR UPDATE`,
     [ticketId, orgId],

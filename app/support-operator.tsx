@@ -197,12 +197,18 @@ function Governance({data:d,l,refresh}:{data:Row;l:Language;refresh:()=>void}) {
 }
 
 function CustomerContext({data,l}:{data:Row;l:Language}) {
+  const stamp=useWorkspaceStamp();
   const ctx=data.customer_360;
   return <Panel title={l("客户与关联业务","Customer and related work")}>
     {data.customer?.user_id ? <Link href={"/admin/customers/"+data.customer.user_id}>
       {data.customer.receiving_code} · {data.customer.display_name||data.customer.email}</Link> :
       <p>{l("访客","Guest")} · {data.inquiry?.contact_email || l("尚未绑定客户账户","No customer account")}</p>}
     {data.order_number && <p><Link href={"/admin/orders/"+data.order_number}>{l("本单","Linked order")} · {data.order_number}</Link> · {data.order_state}</p>}
+    {data.parcel?.tracking_norm && <p>{l("关联包裹","Linked parcel")} · {data.parcel.tracking_norm}</p>}
+    {data.source?.item_code && <p>{l("关联实物","Linked item")} · {data.source.item_code}</p>}
+    {data.source?.shipment && <p>{l("关联发运","Linked shipment")} · {data.source.shipment.tracking_norm??stamp(data.source.shipment.shipped_at)}</p>}
+    {data.source?.report_code && <p>{l("关联报告","Linked report")} · {data.source.report_code}</p>}
+    {data.source?.statement_no && <p>{l("关联账单","Linked bill")} · {data.source.statement_no}</p>}
     {data.incident?.id && <p><Link href={"/admin/incidents/"+data.incident.id}>{l("库存事故","Incident")} · {data.incident.item_code}</Link> · {data.incident.status}</p>}
     {data.order_instruction && <p><Link href="/admin/instructions">{l("追加指令与授权","Additional instructions")} · {data.linked_instruction?.public_no}</Link> {data.linked_instruction?.status}</p>}
     {data.inquiry && <p><Link href="/admin/inquiries">{l("咨询与报价","Inquiries and quotes")}</Link></p>}
