@@ -759,6 +759,61 @@ test("T51-2 (CAP03 & CAP04 Single-Target Mouse Shutter 0/3/5/10/15s, Bounded Bur
   assert.equal(stopVid.body.command.command_status, "captured");
 });
 
+test("Browser video stop awaits the phone and the worker measures the actual MP4", async () => {
+  const body = { command_key:`BROWSER-VIDEO-${randomUUID()}`,session_id:sessionAndId,action_mode:"video_start",
+    evidence_purpose:"device_test",countdown_sec:0,max_duration_sec:30,browser_video:true };
+  const reserved = await inspectorA.client.fetch("/staff/capture/console/shutter",
+    {...body,command_key:`INVALID-VIDEO-${randomUUID()}`,checkpoint_code:"m10_1"},"POST",422);
+  assert.equal(reserved.body.error.code,"COMMERCIAL_VIDEO_STATION_REQUIRED");
+  const {body:{command}} = await inspectorA.client.fetch("/staff/capture/console/shutter",body,"POST",201);
+  const target = `/staff/capture/sessions/${sessionAndId}/browser-photo`;
+  const other = `/staff/capture/sessions/${sessionIosId}/browser-photo`;
+  assert.notEqual((await inspectorA.client.fetch(target)).body.command_id,command.id);
+  assert.equal((await inspectorA.client.fetch(target+"?kind=video")).body.command_id,command.id);
+  await inspectorA.client.fetch(other,{command_id:command.id,kind:"video"},"POST",409);
+  await inspectorA.client.fetch(target,{command_id:command.id,kind:"video"},"POST",200);
+  await inspectorA.client.fetch(target,{command_id:command.id,kind:"video"},"POST",409);
+
+  const events = `/staff/capture/commands/${command.id}/events`;
+  await inspectorA.client.fetch(events,{session_id:sessionAndId,event_type:"recording_started"},"POST",201);
+  const stop = await inspectorA.client.fetch(`/staff/capture/console/videos/${command.id}/stop`,
+    {session_id:sessionAndId,actual_duration_ms:1});
+  assert.equal(stop.body.stop_requested,true);
+  assert.equal(stop.body.command.command_status,"acknowledged");
+  const status = await inspectorA.client.fetch(target+"?recording="+command.id);
+  assert.equal(status.body.stop_requested,true);
+  await inspectorA.client.fetch(events,{session_id:sessionAndId,event_type:"recording_stopped"},"POST",201);
+
+  const video = execFileSync("ffmpeg",["-v","error","-f","lavfi","-i","color=c=blue:s=320x240:r=8",
+    "-t","1.5","-c:v","mpeg4","-movflags","frag_keyframe+empty_moov","-f","mp4","pipe:1"]);
+  const digest = createHash("sha256").update(video).digest("hex");
+  const {body:auth} = await inspectorA.client.fetch("/evidence/uploads/authorize",{
+    capture_key:command.id,command_id:command.id,source_type:"device_test",evidence_purpose:"device_test",
+    media_kind:"video",declared_mime:"video/mp4",size_bytes:video.length,expected_sha256:digest,
+    actual_captured_at:new Date().toISOString(),actual_duration_ms:1,time_source:"device_wall_clock",
+  },"POST",201);
+  const put = await fetch(auth.storage.upload.url,{method:"PUT",headers:auth.storage.upload.headers,body:new Uint8Array(video)});
+  assert.equal(put.status,200);
+  await inspectorA.client.fetch(`/evidence/${auth.evidence.id}/complete`,{},"POST",200);
+  while (await workOnce()) {}
+  const {rows:[probe]} = await pool.query(`select j.result_meta,m.actual_duration_ms,m.processing_state
+    from media_evidence_records m join media_processing_jobs j on j.evidence_id=m.id where m.id=$1`,[auth.evidence.id]);
+  assert.equal(probe.processing_state,"ready");
+  assert.equal(probe.actual_duration_ms,1);
+  assert.equal(probe.result_meta.measured_video_duration_ms,1500);
+  assert.equal(probe.result_meta.width,320);
+  assert.equal(probe.result_meta.height,240);
+
+  const { measureVideoOriginal } = await import("../packages/core/video-original-probe");
+  const spec = {max_duration_sec:30,min_width:1280,min_height:720,max_size_bytes:1_000_000,max_clips:1,mime:"video/mp4" as const};
+  await assert.rejects(measureVideoOriginal(new Blob([new Uint8Array(video)]).stream(),digest,spec),{code:"VIDEO_RESOLUTION_TOO_LOW"});
+  const longClip = execFileSync("ffmpeg",["-v","error","-f","lavfi","-i","color=c=blue:s=320x240:r=8",
+    "-t","6","-c:v","mpeg4","-movflags","frag_keyframe+empty_moov","-f","mp4","pipe:1"]);
+  await assert.rejects(measureVideoOriginal(new Blob([new Uint8Array(longClip)]).stream(),
+    createHash("sha256").update(longClip).digest("hex"),{...spec,max_duration_sec:5,min_width:320,min_height:240}),
+  {code:"VIDEO_DURATION_EXCEEDED"});
+});
+
 test("T51-3 (CAP05 Camera Capability Degradation & Anti-Digital-Zoom Forgery): rejects unsupported torch and optical zoom claims honestly", async () => {
   // Supported tap_focus on iPhone Role A -> 200 and delivers camera_control_events onto session event stream
   const focusRes = await inspectorA.client.fetch(

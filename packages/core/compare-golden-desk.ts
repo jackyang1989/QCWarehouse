@@ -1,3 +1,4 @@
+import { purchasedMeasurement } from "./measurement-execution";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { DB } from "../db";
@@ -5,7 +6,7 @@ import type { StaffScopeContext } from "./authz-contract";
 import { audit, guard, one, Problem, role, uuid, type Actor } from "./common";
 import { approveCandidateBenchmark, assertBenchmarkCallableForMatching, sealApprovedBenchmark, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { syncReferenceSampleFromBenchmark } from "./golden-custody";
-import { assertAllowedWording, roundMetric } from "./inspection";
+import { assertAllowedWording, executionTemplate, roundMetric } from "./inspection";
 import { resolveTaskWarehouseId } from "./inspection-workbench";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { requireStaffPermission } from "./rbac-admin";
@@ -198,7 +199,8 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
   role(actor, "inspector", "reviewer", "warehouse_admin", "super_admin");
   const t = await one<Record<string, any>>(
     db,
-    `SELECT t.id, t.state, t.revision, t.order_line_id, t.assignee_id, t.group_id,
+    `SELECT t.id, t.state, t.revision, t.order_line_id, t.assignee_id, t.group_id,t.compiled_modules,
+            l.attributes line_attributes,o.commerce_cart_id,o.commercial_snapshot,
             l.quantity AS line_quantity,
             (SELECT count(*)::int FROM expected_items ei WHERE ei.order_line_id = l.id AND ei.in_scope) AS in_scope_expected_count,
             v.content, o.id AS order_id, o.public_no, o.org_id, o.state AS order_state,
@@ -360,7 +362,9 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
     else if (Boolean(r.is_final) === Boolean(prev.is_final) && Number(r.attempt) >= Number(prev.attempt)) latestByCompKey.set(k, r);
   }
 
-  const checks = Array.isArray(t.content?.checks) ? (t.content.checks as Array<Record<string, any>>) : [];
+  const purchase = t.commerce_cart_id ? purchasedMeasurement(t.line_attributes,t.commercial_snapshot) : undefined;
+  const checks = purchase ? executionTemplate(t).checks :
+    Array.isArray(t.content?.checks) ? (t.content.checks as Array<Record<string, any>>) : [];
   const diffMatrix = checks
     .filter((c) => c.type === "number")
     .map((c) => {
@@ -369,7 +373,9 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
       const numericVals: number[] = [];
       for (const m of allDisplayMembers) {
         const resRow = latestByCompKey.get(`${m.component_key}::${checkKey}`) ?? latestByCompKey.get(`${m.item_id ?? ""}::${checkKey}`);
-        const val = resRow && resRow.status === "RECORDED" && typeof resRow.typed_value === "number" ? Number(resRow.typed_value) : null;
+        const recorded = resRow && resRow.status === "RECORDED" && typeof resRow.typed_value === "number" ? Number(resRow.typed_value) : null;
+        const val = m.is_reference && purchase?.reference ? purchase.reference.values[checkKey] ?? null
+          : !purchase || resRow?.is_final ? recorded : null;
         valuesByMember[m.component_key] = val;
         if (val !== null) numericVals.push(val);
       }

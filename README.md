@@ -23,6 +23,8 @@ npm run dev
 
 在另一个终端运行 `npm run worker`。浏览器访问 `http://localhost:3000`，客户和员工分别从 `/login` 与 `/staff/login` 登录。本地演示数据仅用于开发验证。
 
+M10 视频工位的原片校验需要 Worker 能执行 FFmpeg 提供的 `ffprobe`。可用 `QCW_FFPROBE_PATH` 指定可执行文件位置。
+
 OCR 和完整集成测试需要 Python 3.11 或 3.12 及对应依赖：
 
 ```bash

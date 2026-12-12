@@ -215,9 +215,9 @@ export const SEED_PRICING_BOOK = {
       requires: ["M01"],
       mutually_exclusive_with: [],
       options: {
-        up_to_30s: { label_zh: "30秒以内实拍演示视频", label_en: "Video Clip up to 30s", unit_cents: 800, manual_quote: false },
-        up_to_60s: { label_zh: "60秒以内结构与操作视频", label_en: "Video Clip up to 60s", unit_cents: 1200, manual_quote: false },
-        up_to_120s: { label_zh: "120秒以内深度全流程视频", label_en: "Video Clip up to 120s", unit_cents: 2000, manual_quote: false },
+        up_to_30s: { label_zh: "30秒以内实拍演示视频", label_en: "Video Clip up to 30s", unit_cents: 800, manual_quote: false, video_spec: { max_duration_sec: 30, min_width: 1280, min_height: 720, max_size_bytes: 80_000_000, max_clips: 5, mime: "video/mp4" } },
+        up_to_60s: { label_zh: "60秒以内结构与操作视频", label_en: "Video Clip up to 60s", unit_cents: 1200, manual_quote: false, video_spec: { max_duration_sec: 60, min_width: 1280, min_height: 720, max_size_bytes: 80_000_000, max_clips: 5, mime: "video/mp4" } },
+        up_to_120s: { label_zh: "120秒以内深度全流程视频", label_en: "Video Clip up to 120s", unit_cents: 2000, manual_quote: false, video_spec: { max_duration_sec: 120, min_width: 1280, min_height: 720, max_size_bytes: 80_000_000, max_clips: 5, mime: "video/mp4" } },
       },
     },
     M11: {

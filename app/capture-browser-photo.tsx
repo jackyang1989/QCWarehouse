@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Action, ErrorBlock, request } from "./ui";
+import { useLocale } from "./locale-context";
 import {
   clearPendingBrowserPhoto, getPendingBrowserPhoto, persistOriginalCaptureLocally, readPersistedCapture,
   sha256HexOfBlob, type BrowserPhotoCommand, type BrowserPhotoState, type PersistedCaptureBlobMeta,
@@ -17,24 +18,90 @@ function event(session: string, command: string, eventType: string, details: Rec
   });
 }
 
+const BROWSER_VIDEO_MIME = "video/mp4";
+const VIDEO_STOP_POLL_MS = 500;
+
+async function recordOriginalVideo(track: MediaStreamTrack, command: BrowserPhotoCommand, endpoint: string,
+  session: string, signal: AbortSignal) {
+  if (signal.aborted || track.readyState !== "live") throw new Error("相机已停止。");
+  const recorder = new MediaRecorder(new MediaStream([track]), { mimeType: BROWSER_VIDEO_MIME });
+  const chunks: Blob[] = [];
+  const maxSec = Number(command.capture_params.max_duration_sec);
+  if (!Number.isInteger(maxSec) || maxSec < 5 || maxSec > 600) throw new Error("录像指令缺少有效时长。");
+
+  const maxBytes = command.commercial_video?.max_size_bytes ?? 120_000_000;
+  let bytes = 0;
+  let started = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  let failure: Error | undefined;
+  const stop = () => {
+    if (recorder.state !== "inactive") recorder.stop();
+  };
+  const abort = () => { failure = new Error("录像中断。"); stop(); };
+  try {
+    await event(session,command.id,"recording_started");
+    if (signal.aborted || track.readyState !== "live") throw new Error("相机已停止。");
+    const actualCapturedAt = new Date().toISOString();
+    const blob = await new Promise<Blob>((resolve,reject) => {
+      recorder.ondataavailable = ({ data }) => {
+        bytes += data.size;
+        if (bytes > maxBytes) { failure = new Error("录像超过文件体积上限。"); stop(); }
+        else if (data.size) chunks.push(data);
+      };
+      recorder.onerror = () => { failure = new Error("相机无法生成视频原件。"); stop(); reject(failure); };
+      recorder.onstop = () => {
+        if (failure || track.readyState !== "live") { reject(failure ?? new Error("录像因相机断开而中断。")); return; }
+        const video = new Blob(chunks, { type: BROWSER_VIDEO_MIME });
+        if (!video.size) { reject(new Error("没有生成可归档的视频原件。")); return; }
+        resolve(video);
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      async function pollStop() {
+        if (recorder.state === "inactive") return;
+        try {
+          const status = await request(`${endpoint}?recording=${command.id}`, "GET", undefined, undefined, signal);
+          if (status.cancelled) { abort(); return; }
+          if (status.stop_requested) { stop(); return; }
+        } catch {
+          // A temporary network interruption does not end the local recording.
+        }
+        if (recorder.state === "recording") pollTimer = setTimeout(pollStop, VIDEO_STOP_POLL_MS);
+      }
+      started = performance.now();
+      recorder.start(500);
+      timer = setTimeout(stop, maxSec * 1000);
+      pollTimer = setTimeout(pollStop, VIDEO_STOP_POLL_MS);
+    });
+    return { blob, actualCapturedAt, video: { endedAt:new Date().toISOString(),durationMs:Math.round(performance.now()-started) } };
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(pollTimer);
+    signal.removeEventListener("abort", abort);
+    stop();
+  }
+}
+
 async function archive(session: string, photo: SavedPhoto) {
-  const { command, meta, actualCapturedAt } = photo;
+  const { command, meta, actualCapturedAt, video } = photo;
+  const kind = video ? "video" : "photo";
   const blob = await readPersistedCapture(meta);
   if (blob.size !== meta.sizeBytes || await sha256HexOfBlob(blob) !== meta.sha256Hex) {
     throw new Error("本地原件完整性核对失败，已保留文件。");
   }
   const queued = await request("/staff/capture/local-queue", "POST", {
     capture_key: meta.captureKey, command_id: command.id, session_id: session,
-    local_storage_backend: meta.backend, capture_source_kind: "sensor_still_image_capture",
-    file_kind: "photo", mime_type: meta.mimeType, file_size_bytes: meta.sizeBytes,
+    local_storage_backend: meta.backend, capture_source_kind: video ? "sensor_video_recording" : "sensor_still_image_capture",
+    file_kind: kind, mime_type: meta.mimeType, file_size_bytes: meta.sizeBytes,
     expected_sha256: meta.sha256Hex, device_event_at: actualCapturedAt,
   });
   if (["ready_verified", "cleanup_eligible", "cleaned_on_device"].includes(queued.item.queue_state)) return true;
   const authorized = await request("/evidence/uploads/authorize", "POST", {
     capture_key: meta.captureKey, command_id: command.id, source_type: command.source_type,
-    evidence_purpose: command.evidence_purpose, media_kind: "photo", declared_mime: meta.mimeType,
+    evidence_purpose: command.evidence_purpose, media_kind: kind, declared_mime: meta.mimeType,
     size_bytes: meta.sizeBytes, expected_sha256: meta.sha256Hex, device_id: command.device_id,
     actual_captured_at: actualCapturedAt, time_source: "device_wall_clock",
+    ...(video ? { video_started_at:actualCapturedAt,video_ended_at:video.endedAt,actual_duration_ms:video.durationMs } : {}),
   });
   const evidenceId = authorized.evidence.id;
   if (authorized.storage) {
@@ -45,6 +112,9 @@ async function archive(session: string, photo: SavedPhoto) {
     if (!response.ok) throw new Error(`原件上传失败（HTTP ${response.status}）。`);
     await request(`/evidence/${evidenceId}/complete`, "POST", {});
   }
+  if (!authorized.storage && authorized.evidence.processing_state === "failed") {
+    throw new Error("服务端未能验证视频原件，请在证据中心核对处理结果。");
+  }
   const result = await request(`/staff/capture/local-queue/${queued.item.id}/verify-evidence`, "POST", { evidence_id: evidenceId });
   if (result.queue_state === "quarantined") throw new Error("服务端已隔离这份原件，请从证据中心核实。");
   return result.queue_state === "ready_verified";
@@ -53,6 +123,7 @@ async function archive(session: string, photo: SavedPhoto) {
 export function BrowserPhotoReceiver({ sessionId, deviceId, actorId, track }: {
   sessionId: string; deviceId: string; actorId: string; track: MediaStreamTrack;
 }) {
+  const zh = useLocale().locale === "zh-CN";
   const scope = `${actorId}:${deviceId}`;
   const [loaded, setLoaded] = useState(false);
   const [photo, setPhoto] = useState<SavedPhoto>();
@@ -96,14 +167,16 @@ export function BrowserPhotoReceiver({ sessionId, deviceId, actorId, track }: {
     const Controller = (window as Window & {
       ImageCapture?: new (videoTrack: MediaStreamTrack) => StillCamera;
     }).ImageCapture;
-    if (!Controller) {
-      setStatus("此浏览器无法直接获取相机原件，请使用支持相机原件的设备。");
+    const canRecord = typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(BROWSER_VIDEO_MIME);
+    if (!Controller && !canRecord) {
+      setStatus("此浏览器无法直接获取照片或 MP4 视频原件，请使用支持的设备。");
       return;
     }
     let stopped = false;
     let timer: number | undefined;
     const abort = new AbortController();
     const base = `/staff/capture/sessions/${sessionId}/browser-photo`;
+    const kind = canRecord ? (Controller ? "both" : "video") : "photo";
     async function poll() {
       let claimed: BrowserPhotoCommand | undefined;
       let localSaved = false;
@@ -115,26 +188,36 @@ export function BrowserPhotoReceiver({ sessionId, deviceId, actorId, track }: {
           setStatus("有本地原件待确认，可继续归档。");
           return;
         }
-        const { command_id } = await request(base, "GET", undefined, undefined, abort.signal);
+        const { command_id } = await request(`${base}?kind=${kind}`, "GET", undefined, undefined, abort.signal);
         if (!command_id || stopped) return;
-        claimed = await request(base, "POST", { command_id });
+        claimed = await request(base, "POST", { command_id,kind });
         if (!claimed || stopped) return;
         const countdown = Number(claimed.capture_params.countdown_sec ?? 0);
         const commandId = claimed.id;
-        setStatus(countdown ? `将在 ${countdown} 秒后拍照。` : "正在拍照…");
+        const recording = claimed.capture_mode === "video";
+        setStatus(recording ? (zh ? "准备录制视频…" : "Preparing to record…") : countdown ? `将在 ${countdown} 秒后拍照。` : "正在拍照…");
         await new Promise<void>(resolve => {
           const timeout = window.setTimeout(resolve, countdown * 1000);
           abort.signal.addEventListener("abort", () => { window.clearTimeout(timeout); resolve(); }, { once: true });
         });
         if (stopped) return;
-        await event(sessionId, commandId, "capturing");
-        if (stopped || track.readyState !== "live") throw new Error("相机已停止。");
-        const camera = new Controller!(track);
-        const blob = await camera.takePhoto();
-        const actualCapturedAt = new Date().toISOString();
-        const meta = await persistOriginalCaptureLocally(commandId, blob, { scope, command: claimed, actualCapturedAt });
+        let original: { blob:Blob; actualCapturedAt:string; video?: BrowserPhotoState["video"] };
+        if (recording) {
+          setStatus(zh ? "正在录制视频，电脑可提前停止。" : "Recording. Use the computer to stop early.");
+          original = await recordOriginalVideo(track,claimed,base,sessionId,abort.signal);
+        } else {
+          await event(sessionId, commandId, "capturing");
+          if (stopped || track.readyState !== "live" || !Controller) throw new Error("相机已停止。");
+          const camera = new Controller(track);
+          const blob = await camera.takePhoto();
+          original = { blob,actualCapturedAt:new Date().toISOString() };
+        }
+        const { blob, ...captureTime } = original;
+        const capture = { command:claimed,...captureTime };
+        const meta = await persistOriginalCaptureLocally(commandId, blob, { scope,...capture });
         localSaved = true;
-        const saved = { command: claimed, meta, actualCapturedAt };
+        if (recording) await event(sessionId, commandId, "recording_stopped").catch(() => {});
+        const saved = { ...capture,meta };
         if (!stopped) {
           setPhoto(saved);
           await submit(saved);
@@ -156,7 +239,7 @@ export function BrowserPhotoReceiver({ sessionId, deviceId, actorId, track }: {
       window.clearTimeout(timer);
     };
   // Restored captures are resubmitted explicitly and never trigger a second shutter.
-  }, [loaded, photo, scope, sessionId, track]);
+  }, [loaded, photo, scope, sessionId, track, zh]);
 
   return <div className="stack">
     {status && <p role="status">{status}</p>}

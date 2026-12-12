@@ -146,7 +146,10 @@ export async function loadVisualPhotos(db: DB, resultIds: string[]) {
      LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
      JOIN order_lines l ON l.id = t.order_line_id
      JOIN media_assets m ON m.result_id = r.id AND m.task_id = t.id AND (
-       (t.carton_package_id IS NULL AND m.item_id = a.item_id)
+       (t.carton_package_id IS NULL AND (m.item_id = a.item_id OR EXISTS (
+         SELECT 1 FROM group_members gm JOIN order_line_item_links ga ON ga.id=gm.assignment_id AND ga.unlinked_at IS NULL
+         WHERE gm.group_id=t.group_id AND ga.item_id=m.item_id AND ga.item_id::text=r.component
+       )))
        OR (m.package_id = t.carton_package_id AND m.item_id IS NULL)
      )
        AND m.org_id = l.org_id AND m.component = r.component AND m.point_code = r.item_key

@@ -1,3 +1,4 @@
+import { assignedCommercialVideos, commercialVideoDeliveries, loadCommercialVideoEvidence, purchasedCommercialVideos } from "./commercial-video";
 import { specialInspectionChecks } from "./special-inspection";
 import { assignedCommercialPhotos, commercialPhotoEvidence, loadCommercialPhotos, purchasedCommercialPhotos } from "./commercial-photo";
 import { createHash } from "node:crypto";
@@ -5,7 +6,7 @@ import { z } from "zod";
 import { type DB } from "../db";
 import { audit, guard, lock, one, uuid, type Actor } from "./common";
 import { assertAllowedWording, evaluateCompleteness } from "./inspection";
-import { purchasedMeasurement } from "./measurement-execution";
+import { frozenModuleCoverage, numericMeasurement, purchasedMeasurement } from "./measurement-execution";
 import { convertMeasurementUnit } from "./measurement-units";
 import { purchasedWeighing } from "./weighing-execution";
 import { assignedVisualInspections, loadVisualPhotos, purchasedCartonInspection, purchasedVisualInspections } from "./visual-inspection-execution";
@@ -175,23 +176,6 @@ function containsCjk(text: string): boolean {
 
 function roundMetricValue(v: number): number {
   return Math.round(v * 10000) / 10000;
-}
-
-function parseNumericTypedValue(typedValue: unknown): number | null {
-  if (typeof typedValue === "number" && Number.isFinite(typedValue)) return typedValue;
-  if (typeof typedValue === "string") {
-    const trimmed = typedValue.trim();
-    if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
-      const n = Number(trimmed);
-      return Number.isFinite(n) ? n : null;
-    }
-  }
-  if (typedValue && typeof typedValue === "object" && !Array.isArray(typedValue)) {
-    const obj = typedValue as Record<string, unknown>;
-    if (typeof obj.value === "number" && Number.isFinite(obj.value)) return obj.value;
-    if (typeof obj.measured === "number" && Number.isFinite(obj.measured)) return obj.measured;
-  }
-  return null;
 }
 
 type TranslatableSourceItem = {
@@ -426,6 +410,7 @@ async function resolveOrderLineScope(
       public_no: string;
       order_state: string;
       commercial_snapshot: Record<string, unknown> | null;
+      paid_at: string | null;
       commerce_cart_id: string | null;
       category_slug: string;
       category_labels: Record<string, unknown>;
@@ -437,7 +422,7 @@ async function resolveOrderLineScope(
     }>(
       `SELECT l.id, l.order_id, l.org_id, l.offer_id, l.category_id, l.template_version_id,
               l.quantity, l.options, l.attributes,
-              o.public_no, o.state AS order_state, o.commercial_snapshot, o.commerce_cart_id,
+              o.public_no, o.state AS order_state, o.commercial_snapshot,o.paid_at, o.commerce_cart_id,
               c.slug AS category_slug, c.labels AS category_labels,
               so.sku_code AS offer_sku_code, so.title AS offer_title,
               tv.template_key, tv.version AS template_version, tv.content AS template_content
@@ -874,6 +859,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       group_id: string | null;
       state: string;
       compiled_batch_id: string | null;
+      sampling_plan_version_id: string | null;
       compiled_modules: string[];
       functional_test_groups: number[];
       carton_package_id: string | null;
@@ -885,7 +871,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     }>(
       batch
         ? `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.state,
-                  t.compiled_batch_id, t.compiled_modules, t.functional_test_groups, t.carton_package_id, carton.code AS carton_code, t.warehouse_id,
+                  t.compiled_batch_id,t.sampling_plan_version_id, t.compiled_modules, t.functional_test_groups, t.carton_package_id, carton.code AS carton_code, t.warehouse_id,
                   a.item_id AS warehouse_item_id, wi.code AS item_code, e.declared_fields
            FROM inspection_tasks t
            LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
@@ -895,7 +881,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
            WHERE t.order_line_id = $1 AND t.compiled_batch_id = $2 AND t.state <> 'VOID'
            ORDER BY wi.code ASC NULLS LAST, t.id ASC`
         : `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.state,
-                  t.compiled_batch_id, t.compiled_modules, t.functional_test_groups, t.carton_package_id, carton.code AS carton_code, t.warehouse_id,
+                  t.compiled_batch_id,t.sampling_plan_version_id, t.compiled_modules, t.functional_test_groups, t.carton_package_id, carton.code AS carton_code, t.warehouse_id,
                   a.item_id AS warehouse_item_id, wi.code AS item_code, e.declared_fields
            FROM inspection_tasks t
            LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
@@ -914,9 +900,25 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     "No active inspection tasks exist in the requested order line / batch scope.",
     422,
   );
-  const scopedMeasurement = line.commerce_cart_id ? purchasedMeasurement(line.attributes) : undefined;
+  const scopedMeasurement = line.commerce_cart_id ? purchasedMeasurement(line.attributes,line.commercial_snapshot) : undefined;
+  const measurementQuantity = line.commerce_cart_id ? frozenModuleCoverage(line.attributes,"M02") : undefined;
+  if (line.paid_at && measurementQuantity) {
+    guard(scopedMeasurement, "REPORT_FACTS_INCOMPLETE", "Recover the purchased point list from the original paid order.",422);
+    if (!batch && !tasks.some(task => task.group_id)) {
+      guard(tasks.filter(task => task.compiled_modules?.includes("M02")).length === measurementQuantity,
+        "REPORT_FACTS_INCOMPLETE","Compile exactly the purchased number of measured items before freezing the report.",422);
+    }
+  }
   const scopedWeighing = line.commerce_cart_id ? purchasedWeighing(line.attributes) : undefined;
   const scopedVisual = line.commerce_cart_id ? purchasedVisualInspections(line.attributes) : [];
+  if (line.paid_at && line.commerce_cart_id) {
+    for (const module of ["M03","M04","M05","M06","M07","M08","M09"]) {
+      if (!frozenModuleCoverage(line.attributes,module)) continue;
+      const scope = module === "M05" ? scopedWeighing
+        : module === "M09" ? photoSlots.length : scopedVisual.find(purchase=>purchase.module_code===module);
+      guard(scope,"REPORT_FACTS_INCOMPLETE",`Recover the purchased ${module} procedure from the original paid order.`,422);
+    }
+  }
   const cartonCodesByTask = new Map(tasks.flatMap(task => task.carton_code ? [[task.id, task.carton_code] as const] : []));
   if (!batch && cartonQuantity !== undefined) {
     guard(cartonCodesByTask.size === cartonQuantity && tasks.some(task => !task.carton_package_id),
@@ -940,6 +942,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
         "Compile and submit each applicable inspection task before freezing its purchased checks.", 422);
       const completion = await evaluateCompleteness(db, {
         ...task, content: line.template_content, line_attributes: line.attributes, commerce_cart_id: line.commerce_cart_id,
+        commercial_snapshot:line.commercial_snapshot,paid_at:line.paid_at,
       });
       guard(completion.ok, "REPORT_FACTS_INCOMPLETE",
         completion.missing[0]?.hint ?? "Complete all purchased measurement results before freezing the report.", 422);
@@ -954,6 +957,20 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   guard(!photoSlots.length || (photoTaskIds.length === 1 && commercialPhotos.length === photoSlots.length),
     "REPORT_FACTS_INCOMPLETE", "Submit every purchased photography original before freezing the report.", 422);
 
+
+  const videoSlots = line.commerce_cart_id ? purchasedCommercialVideos(line.attributes) : [];
+  if (line.paid_at && line.commerce_cart_id && frozenModuleCoverage(line.attributes,"M10")) {
+    guard(videoSlots.length === frozenModuleCoverage(line.attributes,"M10"),
+      "REPORT_FACTS_INCOMPLETE","Recover the purchased clip list from the original paid order.",422);
+  }
+  const videoTaskIds = tasks.filter(task => assignedCommercialVideos({
+    ...task,line_attributes:line.attributes,commerce_cart_id:line.commerce_cart_id,
+  }).length && ["SUBMITTED","QA_APPROVED"].includes(task.state)).map(task => task.id);
+  const commercialVideos = commercialVideoDeliveries(videoSlots,await loadCommercialVideoEvidence(db,videoTaskIds));
+  guard((batch && !videoTaskIds.length) || !videoSlots.length ||
+    (videoTaskIds.length === 1 && commercialVideos.length === videoSlots.length),
+  "REPORT_FACTS_INCOMPLETE", "Submit a verified original for every purchased video clip before freezing the report.",422);
+  const commercialVideoIds = new Set(commercialVideos.map(clip => clip.evidence_id));
 
   // 4. Load final inspection results (preserve NOT_TESTED / NOT_APPLICABLE / BLOCKED, T23 tolerances only when customer supplied)
   const rawResults = (
@@ -989,9 +1006,16 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     return scope && check ? [{ row, scope, check }] : [];
   });
   const visualPhotos = await loadVisualPhotos(db, visualRows.map(({ row }) => row.id));
+  const groupedItems = (await db.query<{ id:string; code:string }>(
+    `select distinct w.id,w.code from inspection_tasks t join group_members gm on gm.group_id=t.group_id
+       join order_line_item_links a on a.id=gm.assignment_id join warehouse_items w on w.id=a.item_id
+       where t.id=any($1::uuid[])`,[tasks.filter(task=>task.group_id).map(task=>task.id)],
+  )).rows;
+  const groupedItemCode = new Map(groupedItems.map(item=>[item.id,item.code]));
   const visualObservations = visualRows.map(({ row, scope, check }) => ({
     result_id: row.id, task_id: row.task_id, component: row.component, module_code: scope.module_code,
     ...(scope.billing_unit === "per_carton" ? { carton_code: cartonCodesByTask.get(row.task_id) } : {}),
+    ...(groupedItemCode.has(row.component) ? { item_code:groupedItemCode.get(row.component) } : {}),
     check_key: check.key, label_en: check.label, label_zh: check.zh,
     method_en: check.method, method_zh: check.method_zh, limit_en: check.limit_en, limit_zh: check.limit_zh,
     ...(check.additional_method ? { additional_method: check.additional_method } : {}),
@@ -1033,7 +1057,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     if (typeof r.typed_value === "string") assertAllowedWording(r.typed_value);
 
     const customerTol = suppliedTolerances[r.item_key] ?? null;
-    const numericVal = parseNumericTypedValue(r.typed_value);
+    const numericVal = numericMeasurement(r.typed_value);
     const point = scopedMeasurement?.points.find(entry => entry.point_id === r.item_key);
     const weighing = scopedWeighing?.check.key === r.item_key ? scopedWeighing.check : undefined;
     let toleranceEvaluation: Record<string, unknown> | null = null;
@@ -1152,13 +1176,14 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       original_sha256: string;
       latest_edit_version_id: string | null;
       latest_rendered_sha256: string | null;
+      checkpoint_code: string | null;
     }>(
       `SELECT m.id AS evidence_id,
               l.entity_id AS task_id,
               m.capture_key,
               m.media_kind,
               m.evidence_purpose,
-              m.original_sha256,
+              m.original_sha256, c.checkpoint_code,
               (SELECT epv.id FROM evidence_photo_edit_versions epv
                WHERE epv.evidence_id = m.id AND epv.status IN ('ready', 'frozen')
                ORDER BY epv.edit_version DESC LIMIT 1) AS latest_edit_version_id,
@@ -1167,6 +1192,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
                ORDER BY epv.edit_version DESC LIMIT 1) AS latest_rendered_sha256
        FROM media_evidence_links l
        JOIN media_evidence_records m ON m.id = l.evidence_id
+       LEFT JOIN capture_commands c ON c.id=m.command_id
        WHERE l.entity_type = 'inspection_task'
          AND l.entity_id = ANY($1::uuid[])
          AND l.status = 'active'
@@ -1175,7 +1201,8 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
        ORDER BY l.entity_id ASC, m.id ASC`,
       [taskIds],
     )
-  ).rows;
+  ).rows.filter(row => !/^m10_[0-9]+$/i.test(row.checkpoint_code ?? "") || commercialVideoIds.has(row.evidence_id))
+    .map(({checkpoint_code:_,...row}) => row);
 
   // 7. Kind-specific facts aggregation
   let comparisonSection: Record<string, unknown> | null = null;
@@ -1393,7 +1420,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     for (const r of inspectionResults) {
       if (
         r.component === "measurement" ||
-        (r.status === "RECORDED" && parseNumericTypedValue(r.typed_value) !== null)
+        (r.status === "RECORDED" && numericMeasurement(r.typed_value) !== null)
       ) {
         numericCheckKeys.add(r.item_key);
       }
@@ -1417,7 +1444,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
         memberByItemId.get(r.component) ??
         taskItemCodeMap.get(r.task_id) ??
         null;
-      const num = r.status === "RECORDED" ? parseNumericTypedValue(r.typed_value) : null;
+      const num = r.status === "RECORDED" ? numericMeasurement(r.typed_value) : null;
       if (num === null) {
         bucket.missingCount += 1;
         if (memberCode && !(memberCode in bucket.byMember)) {
@@ -1522,6 +1549,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
                 measurement_snapshot, sealed_at, expires_at
          FROM golden_sample_benchmarks
          WHERE org_id = $1
+           AND ($4::uuid IS NULL OR id=$4)
            AND state NOT IN ('candidate', 'qa_approved')
            AND qa_approved_by IS NOT NULL
            AND sealed_at IS NOT NULL
@@ -1538,7 +1566,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
              OR (cardinality($3::uuid[]) > 0 AND reference_sample_id = ANY($3::uuid[]))
            )
          ORDER BY benchmark_code ASC, version DESC`,
-        [line.org_id, taskIds, referenceIds],
+        [line.org_id, taskIds, referenceIds,scopedMeasurement?.reference?.benchmark_id ?? null],
       )
     ).rows;
 
@@ -1606,14 +1634,18 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       unit: string | null;
       display_delta: string;
     }> = [];
+    if (scopedMeasurement?.reference) {
+      guard(benchmarks.length === 1 && benchmarks[0].archived_measurement_spec_hash === scopedMeasurement.reference.snapshot_hash,
+        "GOLDEN_BENCHMARK_REQUIRED","The archived benchmark must match the version frozen at purchase.",422);
+    }
     for (const b of benchmarks) {
-      const snap = b.measurement_snapshot ?? {};
+      const snap = scopedMeasurement?.reference?.values ?? b.measurement_snapshot ?? {};
       for (const [metricKey, rawBase] of Object.entries(snap)) {
-        const baseNum = parseNumericTypedValue(rawBase);
+        const baseNum = numericMeasurement(rawBase);
         if (baseNum === null) continue;
         for (const r of inspectionResults) {
           if (r.status !== "RECORDED" || r.item_key !== metricKey) continue;
-          const actualNum = parseNumericTypedValue(r.typed_value);
+          const actualNum = numericMeasurement(r.typed_value);
           if (actualNum === null) continue;
           const delta = roundMetricValue(actualNum - baseNum);
           const itemCode =
@@ -1759,6 +1791,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       ? { visual_observations:[...visualObservations,...specialObservations] } : {}),
     ...(commercialPhotos.length ? { commercial_photos: commercialPhotos } : {}),
     defects,
+    ...(commercialVideos.length ? { commercial_videos:commercialVideos } : {}),
     evidence_index: evidenceIndex,
     ...(comparisonSection ? { comparison: comparisonSection } : {}),
     ...(goldenSection ? { golden_benchmark: goldenSection } : {}),

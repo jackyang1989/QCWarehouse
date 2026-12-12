@@ -526,6 +526,18 @@ export async function listCustomerBusinessReports(db: DB, actor: Actor) {
   });
 }
 
+export async function getPublishedReportVideo(db: DB, actor: Actor, businessReportId: string, evidenceId: string) {
+  const report = await getCustomerBusinessReportDetail(db,actor,businessReportId);
+  guard(report.release_lifecycle_status === "valid" && report.purchased_video_clips.some(clip => clip.evidence_id === evidenceId),
+    "NOT_FOUND", "Published video not found for your account.",404);
+  const row = (await db.query<{original_object_id:string}>(`select m.original_object_id from media_evidence_records m
+    join storage_objects s on s.id=m.original_object_id and s.org_id=$2 and s.verified_sha256=m.original_sha256
+    where m.id=$1 and m.original_ready and m.processing_state='ready' and m.media_kind='video' and s.status='ready'`,
+  [evidenceId,requireCustomerOrgId(actor)])).rows[0];
+  guard(row,"NOT_FOUND","Published video original is unavailable.",404);
+  return row.original_object_id;
+}
+
 export async function getCustomerBusinessReportDetail(db: DB, actor: Actor, businessReportId: string) {
   const orgId = requireCustomerOrgId(actor);
   const header = (
@@ -622,6 +634,8 @@ export async function getCustomerBusinessReportDetail(db: DB, actor: Actor, busi
     )
   ).rows[0] ?? null;
   const latestRelOv = ovMap.get(releases[0].id)?.status;
+  const clipList = (latestRelOv === undefined || latestRelOv === null) && Array.isArray(latestFactRow.facts.commercial_videos)
+    ? latestFactRow.facts.commercial_videos : [];
   const verificationUrl = `${appOrigin()}/verify/report/${header.report_code}`;
 
   return {
@@ -665,6 +679,10 @@ export async function getCustomerBusinessReportDetail(db: DB, actor: Actor, busi
           a.artifact_kind === "pdf" ? "pdf" : "html"
         }&release_id=${encodeURIComponent(r.id)}`,
       })),
+    })),
+    purchased_video_clips: clipList.map(clip => ({
+      evidence_id:clip.evidence_id,item_code:clip.item_code,demonstration:clip.demonstration,duration_ms:clip.duration_ms,
+      url:`/api/v1/me/business-reports/${header.id}/videos/${clip.evidence_id}`,
     })),
     sanitized_facts: sanitizeFactsForExternalView(latestFactRow.facts),
     shares,

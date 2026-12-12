@@ -83,6 +83,11 @@ export function PublishedReports() {
             }}>Create Controlled Share Link</Action>
           </div>
         </div>
+        {Boolean(bizDetail.purchased_video_clips?.length) && <ul className="stack-xs">
+          {(bizDetail.purchased_video_clips as Row[]).map(clip => <li key={clip.evidence_id}>
+            <a href={clip.url} target="_blank" rel="noreferrer">{clip.item_code} · {clip.demonstration} · {clip.duration_ms / 1000}s</a>
+          </li>)}
+        </ul>}
         {createdBizShare&&<div className="notice" style={{marginTop:8}}>
           <label>One-time Share Link<input readOnly value={createdBizShare.url} onFocus={e=>e.currentTarget.select()}/></label>
         </div>}

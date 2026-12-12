@@ -1,3 +1,4 @@
+import { commercialVideoSpecSchema, freezeCommercialVideos, hasVerifiedVideoStation, type CommercialVideoSlot } from "./commercial-video";
 import { freezeCommercialPhotos } from "./commercial-photo";
 import { z } from "zod";
 import type { DB } from "../db";
@@ -25,7 +26,7 @@ import {
 } from "./pricing-engine";
 
 import { validateCommerceVariants, validateVariantAllocations, type CommerceVariant, type VariantAllocations } from "./commerce-variants";
-import { resolvePurchasedMeasurement, type PurchasedMeasurement } from "./measurement-execution";
+import { freezeMeasurementReference, isFixedMeasurementOption, resolvePurchasedMeasurement, type PurchasedMeasurement } from "./measurement-execution";
 import { resolvePurchasedWeighing, type PurchasedWeighing } from "./weighing-execution";
 import { isVisualModule, resolvePurchasedVisualInspection, type PurchasedVisualInspection } from "./visual-inspection-execution";
 
@@ -190,6 +191,7 @@ export type ValidatedServiceGroupResult = {
   priced_structure?: Array<{ key: string; label_zh: string; label_en: string; answer: boolean }>;
   variants?: CommerceVariant[];
   measurement_execution?: PurchasedMeasurement;
+  commercial_videos?: CommercialVideoSlot[];
   weighing_execution?: PurchasedWeighing | null;
   visual_inspections?: PurchasedVisualInspection[];
   variant_module_coverages?: Array<{ module_code: string; option_code: string; allocations: VariantAllocations }>;
@@ -626,8 +628,22 @@ export async function validateServiceGroupEligibility(
   };
   const modDefs = (perGroupBook.module_rates ?? {}) as Record<
     string,
-    { default_option?: string; billing_unit?: string; options?: Record<string, { billing_unit?: string; functional_test_minimum_cycles?: number }> }
+    { default_option?: string; billing_unit?: string; options?: Record<string, { billing_unit?: string; functional_test_minimum_cycles?: number; video_spec?: unknown }> }
   >;
+
+  let commercialVideos: CommercialVideoSlot[] | undefined;
+  const video = rawCoverages.find(coverage => coverage.module_code === "M10");
+  if (video) {
+    const videoOption = String(video.pricing_snapshot?.option_code ?? modDefs.M10?.default_option ?? "");
+    const spec = commercialVideoSpecSchema.safeParse(modDefs.M10?.options?.[videoOption]?.video_spec);
+    if (spec.success && input.service_type === "inspection" && !input.pricing_quote_id &&
+      await hasVerifiedVideoStation(db, ptRow.group_code)) {
+      guard(video.overlap_mode === "allow_overlap" && video.pricing_snapshot?.coverage_mode !== "percentage" &&
+        video.pricing_snapshot?.variant_allocations === undefined, "COMMERCIAL_VIDEO_SCOPE_INVALID",
+      "Buy video by clip count for a standard inspection.", 422);
+      commercialVideos = freezeCommercialVideos(spec.data, video.coverage_qty, video.pricing_snapshot?.video_requests);
+    }
+  }
 
   const scopedCoverages: NonNullable<ValidatedServiceGroupResult["variant_module_coverages"]> = [];
   const dedicatedByVariant = new Map<string, number>();
@@ -657,12 +673,6 @@ export async function validateServiceGroupEligibility(
         Boolean(perUnit && reqOpt && cov.module_code !== "M01" && input.service_type === "inspection" &&
           cov.pricing_snapshot.coverage_mode !== "percentage" && !input.pricing_quote_id));
       scopedCoverages.push({ module_code: cov.module_code, option_code: reqOpt!, allocations });
-      if (cov.module_code === "M02") {
-        const extra = cov.pricing_snapshot.extra_points ?? 0;
-        guard(typeof extra === "number" && Number.isInteger(extra) && extra >= 0 && extra <= 50, "MEASUREMENT_SCOPE_UNAVAILABLE",
-          "Enter a valid number of extra measurement points.", 422);
-        measurementExecution = await resolvePurchasedMeasurement(db, ptRow.code, reqOpt!, extra);
-      }
       if (cov.overlap_mode === "dedicated_sample") {
         for (const [id, qty] of Object.entries(allocations)) {
           dedicatedByVariant.set(id, (dedicatedByVariant.get(id) ?? 0) + qty);
@@ -871,7 +881,7 @@ export async function validateServiceGroupEligibility(
         allow_unpublished_catalog_in_sim: false,
         promo_codes: [],
       }),
-      { callerIsStaff: false },
+      { callerIsStaff: false, commercialVideoReady: Boolean(commercialVideos) },
     );
 
     lineItems = calc.line_items;
@@ -915,9 +925,6 @@ export async function validateServiceGroupEligibility(
             option_code: li.option_code,
             source_rule: li.source_rule,
             server_amount_cents: li.amount_cents,
-            ...(cov.module_code === "M02" && measurementExecution ? {
-              measurement_template_version_id: measurementExecution.template_version_id,
-            } : {}),
           },
         });
       } else {
@@ -933,6 +940,35 @@ export async function validateServiceGroupEligibility(
     }
   }
 
+  if (commercialVideos && !manualQuoteRequired && resolvedTotalCents !== null) {
+    const videoPrice = lineItems.find(item => item.module_code === "M10");
+    const coverage = resolvedCoverages.find(item => item.module_code === "M10");
+    guard(videoPrice?.billing_unit === "per_video_duration_tier" && videoPrice.quantity === commercialVideos.length && coverage,
+      "COMMERCIAL_VIDEO_SCOPE_INVALID", "The priced clip count does not match the approved capture scope.", 422);
+    coverage.pricing_snapshot.commercial_video_spec = commercialVideos.map(({ demonstration: _, ...spec }) => spec);
+  }
+
+  const measured = resolvedCoverages.find(coverage => coverage.module_code === "M02");
+  if (measured && !manualQuoteRequired && resolvedTotalCents !== null) {
+    const option = measured.pricing_snapshot.option_code;
+    const extra = measured.pricing_snapshot.extra_points ?? 0;
+    guard(isFixedMeasurementOption(option) && typeof extra === "number", "MEASUREMENT_SCOPE_UNAVAILABLE",
+      "Choose an executable fixed measurement tier and specify any extra points on that tier.", 422);
+    const priced = lineItems.find(item => item.module_code === "M02" && item.option_code === option);
+    const additional = lineItems.find(item => item.module_code === "M02" && item.option_code === "extra_point");
+    guard(priced?.quantity === measured.coverage_qty &&
+      (additional?.quantity ?? 0) === extra * measured.coverage_qty, "MEASUREMENT_SCOPE_UNAVAILABLE",
+      "The priced item count and extra measurement points must match the inspection scope.", 422);
+    guard(input.service_type === "inspection" || measured.coverage_qty === input.purchased_base_inspection_qty,
+      "MEASUREMENT_SCOPE_UNAVAILABLE", "Use the same measurement points for every new item in the comparison or reference match.", 422);
+    measurementExecution = await resolvePurchasedMeasurement(db, ptRow.code, option, extra);
+    measured.pricing_snapshot.measurement_template_version_id = measurementExecution.template_version_id;
+    if (input.service_type === "reference_match" && input.reference_sample_id) {
+      measurementExecution.reference = await freezeMeasurementReference(db,orgId,input.reference_sample_id,measurementExecution);
+      measured.pricing_snapshot.measurement_reference_id = measurementExecution.reference.benchmark_id;
+    }
+  }
+
   const photoCoverage = resolvedCoverages.find(coverage => coverage.module_code === "M09");
   if (photoCoverage?.pricing_snapshot.photo_requests !== undefined) {
     const price = lineItems.find(item => item.module_code === "M09");
@@ -941,31 +977,31 @@ export async function validateServiceGroupEligibility(
 
   let weighingExecution: PurchasedWeighing | null | undefined;
   const visualInspections: PurchasedVisualInspection[] = [];
-  if (input.service_type === "inspection") {
-    weighingExecution = null;
+  if (input.service_type === "inspection") weighingExecution = null;
+  if (!manualQuoteRequired && resolvedTotalCents !== null) {
     const purchased = resolvedCoverages.find(coverage => coverage.module_code === "M05");
-    if (purchased && !manualQuoteRequired && resolvedTotalCents !== null) {
+    if (purchased) {
       weighingExecution = await resolvePurchasedWeighing(db, String(purchased.pricing_snapshot.option_code ?? ""),
         ptRow.group_code, input.customer_authorized_destructive === true);
       purchased.pricing_snapshot.weighing_check_version = weighingExecution.knowledge_check_version;
     }
-    if (!manualQuoteRequired && resolvedTotalCents !== null) {
-      for (const coverage of resolvedCoverages) {
-        if (!isVisualModule(coverage.module_code)) continue;
-        const option = coverage.pricing_snapshot.option_code;
-        const priced = lineItems.find(item => item.module_code === coverage.module_code && item.option_code === option);
-        guard(priced, "VISUAL_SCOPE_UNAVAILABLE", "The purchased procedure has no corresponding approved pricing line.", 422);
-        const procedure = await resolvePurchasedVisualInspection(db, coverage.module_code, option, ptRow.group_code, {
-          unit: priced.billing_unit, quantity: priced.quantity,
-          minimumCycles: modDefs[coverage.module_code]?.options?.[String(option)]?.functional_test_minimum_cycles,
-        });
-        visualInspections.push(procedure);
-        coverage.pricing_snapshot.visual_check_versions = procedure.checks.flatMap(check =>
-          check.additional_method ? [check.knowledge_check_version, check.additional_method.knowledge_check_version] : [check.knowledge_check_version]);
-        if (procedure.studio_light_description) coverage.pricing_snapshot.studio_light_description = procedure.studio_light_description;
-        if (procedure.billing_unit) coverage.pricing_snapshot.procedure_billing_unit = procedure.billing_unit;
-        if (procedure.billing_unit === "per_test_group") coverage.pricing_snapshot.functional_test_minimum_cycles = procedure.checks[0]?.minimum_cycles;
-      }
+    for (const coverage of resolvedCoverages) {
+      if (!isVisualModule(coverage.module_code)) continue;
+      const option = coverage.pricing_snapshot.option_code;
+      const priced = lineItems.find(item => item.module_code === coverage.module_code && item.option_code === option);
+      guard(priced, "VISUAL_SCOPE_UNAVAILABLE", "The purchased procedure has no corresponding approved pricing line.", 422);
+      guard(input.service_type === "inspection" || !["per_test_group","per_carton"].includes(priced.billing_unit),
+        "MANUAL_QUOTE_REQUIRED", "Group or carton counts require a separate inspection scope for comparison and sample matching.",422);
+      const procedure = await resolvePurchasedVisualInspection(db, coverage.module_code, option, ptRow.group_code, {
+        unit: priced.billing_unit, quantity: priced.quantity,
+        minimumCycles: modDefs[coverage.module_code]?.options?.[String(option)]?.functional_test_minimum_cycles,
+      });
+      visualInspections.push(procedure);
+      coverage.pricing_snapshot.visual_check_versions = procedure.checks.flatMap(check =>
+        check.additional_method ? [check.knowledge_check_version, check.additional_method.knowledge_check_version] : [check.knowledge_check_version]);
+      if (procedure.studio_light_description) coverage.pricing_snapshot.studio_light_description = procedure.studio_light_description;
+      if (procedure.billing_unit) coverage.pricing_snapshot.procedure_billing_unit = procedure.billing_unit;
+      if (procedure.billing_unit === "per_test_group") coverage.pricing_snapshot.functional_test_minimum_cycles = procedure.checks[0]?.minimum_cycles;
     }
   }
 
@@ -987,6 +1023,7 @@ export async function validateServiceGroupEligibility(
     structure_quote_status: structural.status,
     ...(variants.length ? { variants } : {}),
     ...(measurementExecution ? { measurement_execution: measurementExecution } : {}),
+    ...(commercialVideos ? { commercial_videos: commercialVideos } : {}),
     ...(weighingExecution !== undefined ? { weighing_execution: weighingExecution } : {}),
     ...(visualInspections.length ? { visual_inspections: visualInspections } : {}),
     ...(scopedCoverages.length ? { variant_module_coverages: scopedCoverages } : {}),
@@ -1152,6 +1189,9 @@ export async function getCustomerCommerceCatalog(db: DB, actor: Actor) {
   ).rows;
 
   const productTypes = [];
+  const videoReadinessByGroup = new Map<string,boolean>();
+  const hasVideoPricing = Object.values(pricingModMap.get("M10")?.options ?? {})
+    .some(option => typeof option === "object" && option !== null && "video_spec" in option && commercialVideoSpecSchema.safeParse(option.video_spec).success);
   for (const pt of ptRows) {
     const services = approvedServicesByCategory.get(pt.category_id) ?? new Set<CartServiceType>();
     const activeSellable =
@@ -1194,8 +1234,12 @@ export async function getCustomerCommerceCatalog(db: DB, actor: Actor) {
       (mt) =>
         mt.applicable_product_type_codes.includes(pt.code) || mt.applicable_group_codes.includes(pt.group_code),
     );
+    if (eligibleModSet.has("M10") && hasVideoPricing && services.has("inspection") && !videoReadinessByGroup.has(pt.group_code)) {
+      videoReadinessByGroup.set(pt.group_code,await hasVerifiedVideoStation(db,pt.group_code));
+    }
     const filteredModules = (pt.applicable_module_codes ?? []).filter(
-      (code) => eligibleModSet.has(code) && (code !== "M02" || hasMeasurementTemplate),
+      (code) => eligibleModSet.has(code) && (code !== "M02" || hasMeasurementTemplate) &&
+        (code !== "M10" || videoReadinessByGroup.get(pt.group_code) === true),
     );
 
     productTypes.push({
@@ -2262,6 +2306,7 @@ export async function repriceCommerceCart(
     priced_structure?: ValidatedServiceGroupResult["priced_structure"];
     variants?: CommerceVariant[];
     measurement_execution?: PurchasedMeasurement;
+  commercial_videos?: CommercialVideoSlot[];
     weighing_execution?: PurchasedWeighing | null;
     visual_inspections?: PurchasedVisualInspection[];
     variant_module_coverages?: ValidatedServiceGroupResult["variant_module_coverages"];
@@ -2294,11 +2339,16 @@ export async function repriceCommerceCart(
       archive_new_golden_samples: Number(grp.archive_new_golden_samples ?? 0),
       module_coverages: covs,
     });
+    const previousVideo = covs.find(cov => cov.module_code === "M10")?.pricing_snapshot.commercial_video_spec;
+    const currentVideo = validated.resolved_coverages.find(cov => cov.module_code === "M10")?.pricing_snapshot.commercial_video_spec;
+    if (previousVideo && JSON.stringify(previousVideo) !== JSON.stringify(currentVideo)) executionScopeChanged = true;
     const previousMeasurement = covs.find(cov => cov.module_code === "M02")?.pricing_snapshot.measurement_template_version_id;
     if (validated.measurement_execution && typeof previousMeasurement === "string" &&
       previousMeasurement !== validated.measurement_execution.template_version_id) {
       executionScopeChanged = true;
     }
+    const previousReference = covs.find(cov => cov.module_code === "M02")?.pricing_snapshot.measurement_reference_id;
+    if (previousReference && previousReference !== validated.measurement_execution?.reference?.benchmark_id) executionScopeChanged = true;
     const previousWeighing = covs.find(cov => cov.module_code === "M05")?.pricing_snapshot.weighing_check_version;
     if (validated.weighing_execution && typeof previousWeighing === "number" &&
       previousWeighing !== validated.weighing_execution.knowledge_check_version) {
@@ -2386,6 +2436,7 @@ export async function repriceCommerceCart(
       structure_quote_status: validated.structure_quote_status,
       ...(validated.priced_structure ? { priced_structure: validated.priced_structure } : {}),
       ...(validated.variants ? { variants: validated.variants } : {}),
+      ...(validated.commercial_videos ? { commercial_videos: validated.commercial_videos } : {}),
       ...(validated.measurement_execution ? { measurement_execution: validated.measurement_execution } : {}),
       ...(validated.weighing_execution !== undefined ? { weighing_execution: validated.weighing_execution } : {}),
       ...(validated.visual_inspections?.length ? { visual_inspections: validated.visual_inspections } : {}),

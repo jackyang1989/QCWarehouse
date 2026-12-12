@@ -1,3 +1,4 @@
+import { assignedCommercialVideos, commercialVideoDeliveries, loadCommercialVideoEvidence, purchasedCommercialVideos } from "./commercial-video";
 import { specialInspectionChecks } from "./special-inspection";
 import { assignedCommercialPhotos, commercialPhotoEvidence, loadCommercialPhotos, purchasedCommercialPhotos } from "./commercial-photo";
 import fs from "node:fs";
@@ -15,7 +16,7 @@ import { checkSchema, templateSchema } from "./orders";
 import { compileKnowledgeTaskBlueprint } from "./knowledge-base";
 import { assertWarehouseAccess } from "./label-templates";
 import { resolvePublishedMeasurementForProductType } from "./measurement-templates";
-import { purchasedMeasurement } from "./measurement-execution";
+import { frozenModuleCoverage, purchasedMeasurement } from "./measurement-execution";
 import { convertMeasurementUnit } from "./measurement-units";
 import { assertWeighingEquipment, purchasedWeighing } from "./weighing-execution";
 import { assignedVisualInspections, loadVisualPhotos, purchasedCartonInspection, purchasedVisualInspections, visualResultDetails } from "./visual-inspection-execution";
@@ -177,7 +178,7 @@ function checkThreshold(
 async function lockedTask(db:DB,id:string) {
   const initial=await one(db,`select l.org_id from inspection_tasks t join order_lines l on l.id=t.order_line_id where t.id=$1`,[id]);
   await lock(db,"org:"+initial.org_id);
-  return one(db,`select t.*,l.org_id,l.order_id,l.options line_options,l.attributes line_attributes,v.content,o.state order_state,o.commerce_cart_id,
+  return one(db,`select t.*,l.org_id,l.order_id,l.options line_options,l.attributes line_attributes,v.content,o.state order_state,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
     e.declared_fields,a.item_id task_item_id,carton.code carton_code
     from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id
     join template_versions v on v.id=t.template_version_id
@@ -187,17 +188,17 @@ async function lockedTask(db:DB,id:string) {
     where t.id=$1 for update of t,o`,[id]);
 }
 
-type TaskModuleScope = { commerce_cart_id?: unknown; line_attributes?: unknown; compiled_modules?: unknown; functional_test_groups?: number[]; carton_package_id?: string | null };
+type TaskModuleScope = { commerce_cart_id?: unknown; line_attributes?: unknown; commercial_snapshot?: unknown; compiled_modules?: unknown; functional_test_groups?: number[]; carton_package_id?: string | null };
 
 function taskHasDimensionalChecks(task: TaskModuleScope) {
   if (task.carton_package_id) return false;
-  if (!task.commerce_cart_id || (purchasedWeighing(task.line_attributes) === undefined && !purchasedMeasurement(task.line_attributes))) return true;
+  if (!task.commerce_cart_id || (purchasedWeighing(task.line_attributes) === undefined && !purchasedMeasurement(task.line_attributes,task.commercial_snapshot))) return true;
   return Array.isArray(task.compiled_modules) && task.compiled_modules.includes("M02");
 }
 
-function executionTemplate(task: TaskModuleScope & { content?: unknown }): z.infer<typeof templateSchema> {
+export function executionTemplate(task: TaskModuleScope & { content?: unknown }): z.infer<typeof templateSchema> {
   const template = templateSchema.parse(task.content);
-  const purchase = task.commerce_cart_id ? purchasedMeasurement(task.line_attributes) : undefined;
+  const purchase = task.commerce_cart_id ? purchasedMeasurement(task.line_attributes,task.commercial_snapshot) : undefined;
   const weighing = task.commerce_cart_id ? purchasedWeighing(task.line_attributes) : undefined;
   const visual = assignedVisualInspections(task);
   if (task.carton_package_id) {
@@ -230,7 +231,23 @@ function executionTemplate(task: TaskModuleScope & { content?: unknown }): z.inf
   return { ...template, checks:[...checks,...specialChecks] };
 }
 
-async function components(db:DB,t:{group_id?:string|null;content?:unknown;carton_package_id?:string|null;carton_code?:string|null}) {
+function groupCheckModules(task: TaskModuleScope) {
+  const checks = new Map<string,string>();
+  if (!task.commerce_cart_id) return checks;
+  for (const point of purchasedMeasurement(task.line_attributes,task.commercial_snapshot)?.points ?? []) checks.set(point.point_id,"M02");
+  const weighing = purchasedWeighing(task.line_attributes);
+  if (weighing) checks.set(weighing.check.key,"M05");
+  for (const scope of assignedVisualInspections(task)) {
+    for (const check of scope.checks) checks.set(check.key,scope.module_code);
+  }
+  return checks;
+}
+
+function groupCheckApplies(checkModule: string | undefined, member: { id:string; is_reference?:boolean; assigned_modules?:string[] }) {
+  return !checkModule || (!member.is_reference && (member.assigned_modules?.includes(checkModule) ?? false));
+}
+
+async function components(db:DB,t:{group_id?:string|null;content?:unknown;carton_package_id?:string|null;carton_code?:string|null;sampling_plan_version_id?:string|null}) {
   if(t.carton_package_id) return [{id:"main",code:t.carton_code ?? t.carton_package_id}];
   if(!t.group_id) {
     const parsed=t.content?templateSchema.safeParse(t.content):null;
@@ -250,13 +267,15 @@ async function components(db:DB,t:{group_id?:string|null;content?:unknown;carton
     return [{id:"main",code:"Item"}];
   }
   const group=await one(db,"select * from inspection_groups where id=$1",[t.group_id]);
-  const members=(await db.query<{id:string;code:string;location_code:string|null;declared_fields:Record<string,unknown>|null;is_reference?:boolean;seal_code?:string|null}>(
-    `select w.id,w.code,sl.code location_code,e.declared_fields,false is_reference,null::text seal_code
+  const members=(await db.query<{id:string;code:string;location_code:string|null;declared_fields:Record<string,unknown>|null;is_reference?:boolean;seal_code?:string|null;assigned_modules?:string[]}>(
+    `select w.id,w.code,sl.code location_code,e.declared_fields,false is_reference,null::text seal_code,spi.assigned_modules
      from group_members m
      join order_line_item_links a on a.id=m.assignment_id join warehouse_items w on w.id=a.item_id
      left join expected_items e on e.id=a.expected_item_id
      left join storage_locations sl on sl.id=w.location_id
-     where m.group_id=$1 order by w.code`,[t.group_id])).rows;
+     left join sampling_plan_items spi on spi.plan_version_id=$2 and spi.warehouse_item_id=w.id and spi.assignment_id=a.id
+       and spi.selection_role in ('selected_for_inspection','replacement_in')
+     where m.group_id=$1 order by w.code`,[t.group_id,t.sampling_plan_version_id ?? null])).rows;
   if(group.reference_id) {
     const r=await one<{id:string;code:string;location_code:string|null;declared_fields:Record<string,unknown>|null;seal_code:string|null}>(
       db,
@@ -279,7 +298,7 @@ async function assertTaskItemsOutsideQuarantine(db:DB,t:{group_id?:string|null;t
 export type MissingCompletenessItem = {
   sample_id:string;
   component:string;
-  kind:"measurement"|"photo"|"observation"|"order_photo"|"instruction_ack"|"exception";
+  kind:"measurement"|"photo"|"video"|"observation"|"order_photo"|"instruction_ack"|"exception";
   code:string;
   label:string;
   hint:string;
@@ -290,7 +309,7 @@ export async function evaluateCompleteness(
   t:{id?:string;group_id?:string|null;content?:unknown;line_attributes?:unknown;declared_fields?:unknown}&Record<string,any>
 ):Promise<{ok:boolean;missing:MissingCompletenessItem[]}> {
   const template=executionTemplate(t);
-  const fixedPointIds = new Set(t.commerce_cart_id ? purchasedMeasurement(t.line_attributes)?.points.map(point => point.point_id) : []);
+  const fixedPointIds = new Set(t.commerce_cart_id ? purchasedMeasurement(t.line_attributes,t.commercial_snapshot)?.points.map(point => point.point_id) : []);
   const weighing = t.commerce_cart_id ? purchasedWeighing(t.line_attributes) : undefined;
   if (weighing) fixedPointIds.add(weighing.check.key);
   const visualChecks = new Map(assignedVisualInspections(t).flatMap(scope => scope.checks).map(check => [check.key, check]));
@@ -326,6 +345,17 @@ export async function evaluateCompleteness(
   const visualPhotoResultIds = new Set((await loadVisualPhotos(db, visualResultIds)).map(photo => photo.result_id));
 
   const missing:MissingCompletenessItem[]=[];
+  if (t.commerce_cart_id && t.paid_at) {
+    if (t.compiled_modules?.includes("M02") && frozenModuleCoverage(t.line_attributes,"M02") &&
+      !purchasedMeasurement(t.line_attributes,t.commercial_snapshot)) {
+      missing.push({sample_id:members[0]?.code ?? "main",component:"main",kind:"measurement",code:"M02",
+        label:"Paid measurement scope",hint:"Recover the purchased point list from the original order before submission."});
+    }
+    if (t.compiled_modules?.includes("M10") && frozenModuleCoverage(t.line_attributes,"M10") && !assignedCommercialVideos(t).length) {
+      missing.push({sample_id:members[0]?.code ?? "main",component:"main",kind:"video",code:"M10",
+        label:"Paid video scope",hint:"Recover the purchased clip instructions from the original order before submission."});
+    }
+  }
   const photoSlots = assignedCommercialPhotos(t);
   const deliveredPhotos = photoSlots.length && t.id ? commercialPhotoEvidence(await loadCommercialPhotos(db,[t.id]), photoSlots) : [];
   for (const slot of photoSlots.filter(slot => !deliveredPhotos.some(photo => photo.code === slot.code))) {
@@ -334,8 +364,28 @@ export async function evaluateCompleteness(
   }
 
 
+  const videoSlots = assignedCommercialVideos(t);
+  const deliveredVideo = videoSlots.length && t.id
+    ? commercialVideoDeliveries(videoSlots,await loadCommercialVideoEvidence(db,[t.id])) : [];
+  for (const slot of videoSlots.filter(slot => !deliveredVideo.some(clip => clip.code === slot.code))) {
+    missing.push({sample_id:members[0]?.code ?? "main",component:"main",kind:"video",code:slot.code,
+      label:slot.demonstration,hint:"Archive a verified original for this purchased video clip."});
+  }
+  const groupedChecks = groupCheckModules(t);
+  if (t.group_id) {
+    for (const module of new Set(groupedChecks.values())) {
+      const count = frozenModuleCoverage(t.line_attributes,module);
+      if (!count) continue;
+      if (members.filter(member=>groupCheckApplies(module,member)).length !== count) {
+        missing.push({sample_id:members[0]?.code ?? "main",component:"main",kind:"exception",code:module,
+          label:"Paid group allocation",hint:"The allocated physical samples must match this purchased module count."});
+      }
+    }
+  }
+
   for(const member of members) {
     for(const c of template.checks) {
+      if (t.group_id && !groupCheckApplies(groupedChecks.get(c.key),member)) continue;
       if(!t.group_id && c.component && c.component!==member.id) continue;
       const applicable=conditionMatches(c.applies_if,attrs) && conditionMatches(c.required_if,attrs);
       if(!applicable) continue;
@@ -549,7 +599,7 @@ export async function evaluateCompleteness(
 
 export async function checkTaskCompleteness(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
-  const t=await one(db,`select t.id,t.revision,t.group_id,t.template_version_id,t.compiled_modules,t.functional_test_groups,t.carton_package_id,carton.code carton_code,v.content,o.commerce_cart_id,
+  const t=await one(db,`select t.id,t.revision,t.group_id,t.template_version_id,t.compiled_modules,t.functional_test_groups,t.carton_package_id,carton.code carton_code,v.content,t.sampling_plan_version_id,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
     l.attributes line_attributes,e.declared_fields,
     coalesce(case when t.carton_package_id is not null then t.warehouse_id end,sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=l.order_id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id
     from inspection_tasks t join template_versions v on v.id=t.template_version_id
@@ -603,10 +653,10 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
   const t=await one(db,`select t.id,t.state,t.revision,t.order_line_id,t.assignee_id,u.display_name assignee_name,t.group_id,t.template_version_id,t.measurement_template_version_id,
     t.warehouse_id,t.workstation_id,
-    t.instruction_generation,t.applied_measurement_spec_version_id,t.active_instruction_ids,t.compiled_modules,t.functional_test_groups,
+    t.instruction_generation,t.applied_measurement_spec_version_id,t.active_instruction_ids,t.compiled_modules,t.functional_test_groups,t.sampling_plan_version_id,
     t.carton_package_id,carton.code carton_code,t.active_camera_preset_code,t.workbench_autosave_at,t.last_sync_client_seq,v.content,
     v.version template_version,parsed_key.key template_key,
-    o.org_id,o.public_no,o.id order_id,o.revision order_revision,o.state order_state,o.sla_due_at,o.samples_ready_at,o.customer_notes,o.commerce_cart_id,
+    o.org_id,o.public_no,o.id order_id,o.revision order_revision,o.state order_state,o.sla_due_at,o.samples_ready_at,o.customer_notes,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
     crp.receiving_code,l.options line_options,l.attributes line_attributes,e.id expected_item_id,e.declared_fields,e.position expected_position,
     w.id item_id,coalesce(w.code,carton.code) item_code,w.service_group_id item_service_group_id,w.actual_attributes,sl.code location_code,coalesce(pkg.code,carton.code) package_code,
     coalesce(case when t.carton_package_id is not null then t.warehouse_id end,sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=o.id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id,
@@ -773,7 +823,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
       knowledgeBlueprint=null;
     }
   }
-  const measurementScope = t.commerce_cart_id ? purchasedMeasurement(t.line_attributes) : undefined;
+  const measurementScope = t.commerce_cart_id ? purchasedMeasurement(t.line_attributes,t.commercial_snapshot) : undefined;
   const assignedMeasurement = taskHasDimensionalChecks(t);
   const frozenMeasVersionId=measurementScope?.template_version_id ?? (typeof t.measurement_template_version_id==="string"&&t.measurement_template_version_id.trim()
     ? t.measurement_template_version_id.trim()
@@ -1025,6 +1075,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     },
     active_camera_preset_code:effectivePresetCode,
     measurement_template_version_id:frozenMeasVersionId,
+    grouped_check_modules:t.group_id ? Object.fromEntries(groupCheckModules(t)) : {},
     attachment_ids:referenceAttachments.map(a=>a.id),
     reference_attachments:referenceAttachments,
     purchase_evidences:purchaseEvidences,
@@ -1033,6 +1084,9 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     components:taskComponents,
     sibling_tasks:siblingTasks,
     shots,
+    commercial_video_slots: assignedCommercialVideos(t),
+    commercial_video_evidence: commercialVideoDeliveries(
+      assignedCommercialVideos(t), await loadCommercialVideoEvidence(db,assignedCommercialVideos(t).length ? [id] : [])),
     commercial_photo_slots: assignedCommercialPhotos(t),
     commercial_photo_evidence: commercialPhotoEvidence(
       await loadCommercialPhotos(db, assignedCommercialPhotos(t).length ? [id] : []), assignedCommercialPhotos(t),
@@ -1106,7 +1160,7 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
     : typeof lineOptObj.product_type_code==="string"&&lineOptObj.product_type_code.trim()
       ? lineOptObj.product_type_code.trim()
       : null;
-  const scope = t.commerce_cart_id ? purchasedMeasurement(t.line_attributes) : undefined;
+  const scope = t.commerce_cart_id ? purchasedMeasurement(t.line_attributes,t.commercial_snapshot) : undefined;
   let frozenMeasurementVersionId:string|null= scope
     ? (t.compiled_modules?.includes("M02") ? scope.template_version_id : null)
     : typeof t.measurement_template_version_id==="string" ? t.measurement_template_version_id : null;
@@ -1121,8 +1175,10 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
   if (!t.carton_package_id) await db.query("update orders set state='inspecting',revision=revision+1 where id=$1 and state='queued'",[t.order_id]);
   const template=executionTemplate(t);
   const members=await components(db,t);
+  const groupedChecks = groupCheckModules(t);
   for(const member of members) {
     for(const c of template.checks) {
+      if (t.group_id && !groupCheckApplies(groupedChecks.get(c.key),member)) continue;
       if(!t.group_id && c.component && c.component!==member.id) continue;
       const applicable=conditionMatches(c.applies_if,attrs) && conditionMatches(c.required_if,attrs);
       if(!applicable) {
@@ -1161,11 +1217,13 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
     await assertWeighingEquipment(db, t.warehouse_id ?? null, weighing);
   }
   guard(results.length<=300,"RESULT_LIMIT","Save fewer results at once.",422);
+  const groupedChecks = groupCheckModules(t);
   const touchedKeys=new Set<string>();
   for(const value of results) {
     const check=template.checks.find(c=>c.key===value.item_key);
     const visualCheck = visualChecks.get(value.item_key);
-    const componentAllowed=members.some(m=>m.id===value.component) && (Boolean(t.group_id) || !check?.component || check.component===value.component);
+    const componentAllowed=members.some(m=>m.id===value.component &&
+      (!t.group_id || groupCheckApplies(groupedChecks.get(value.item_key),m))) && (Boolean(t.group_id) || !check?.component || check.component===value.component);
     guard(check && componentAllowed && check.method===value.method,"RESULT_INVALID","Check, item, and method must match the template.",422);
     if(value.status==="RECORDED") {
       const expectedJsType=check.type==="text"?"string":check.type;
@@ -1235,12 +1293,13 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
     if(value.evidence_ids?.length) {
       await attachEvidence(db,actor,value.evidence_ids,"shot",{org:t.org_id,task:id,package:t.carton_package_id??undefined});
       if (visualCheck || specialKeys.has(check.key)) {
+        const itemId = t.group_id ? value.component : t.task_item_id;
         const linked = await db.query(`UPDATE media_assets SET item_id=$2,point_code=$3
           WHERE id=ANY($1::uuid[]) AND (item_id IS NULL OR item_id=$2)
             AND ($4::uuid IS NULL OR package_id=$4)
             AND (point_code IS NULL OR point_code=$3) AND mime LIKE 'image/%' RETURNING id`,
-        [value.evidence_ids,t.task_item_id,value.item_key,t.carton_package_id]);
-        guard((t.task_item_id || t.carton_package_id) && linked.rows.length === value.evidence_ids.length, "EVIDENCE_MISMATCH",
+        [value.evidence_ids,itemId,value.item_key,t.carton_package_id]);
+        guard((itemId || t.carton_package_id) && linked.rows.length === value.evidence_ids.length, "EVIDENCE_MISMATCH",
           "Attach photos that belong to this item or carton and visual checkpoint.", 422);
       }
       const crossComp=(await db.query(
@@ -1520,7 +1579,7 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
     [id]
   )).rowCount;
   guard(!unlinkedExpected,"REPORT_INCOMPLETE","All in-scope items must be linked and inspected before report submission.");
-  const tasks=(await db.query(`select t.*,st.code service,so.title,v.content,l.options line_options,l.attributes line_attributes,o.commerce_cart_id,carton.code carton_code,
+  const tasks=(await db.query(`select t.*,st.code service,so.title,v.content,l.options line_options,l.attributes line_attributes,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,carton.code carton_code,
     (select count(*)::int from expected_items e where e.order_line_id=l.id and e.in_scope) expected_count
     from inspection_tasks t join order_lines l on l.id=t.order_line_id join template_versions v on v.id=t.template_version_id join orders o on o.id=l.order_id
     left join packages carton on carton.id=t.carton_package_id
@@ -1535,6 +1594,11 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
         const photoTasks = tasks.filter(task => task.order_line_id === line.id && assignedCommercialPhotos(task).length);
         guard(photoTasks.length === 1, "REPORT_INCOMPLETE", "Assign and submit the purchased photography on its physical item task.", 422);
       }
+      const videoSlots = purchasedCommercialVideos(line.attributes);
+      if (videoSlots.length) {
+        guard(tasks.filter(task => task.order_line_id === line.id && assignedCommercialVideos(task).length).length === 1,
+          "REPORT_INCOMPLETE", "Assign and submit the purchased video clips on their physical item task.", 422);
+      }
       const quantity = purchasedCartonInspection(line.attributes)?.purchased_quantity;
       if (quantity !== undefined) {
         guard(tasks.filter(task => task.order_line_id === line.id && task.carton_package_id).length === quantity,
@@ -1544,7 +1608,7 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
   }
   const sections=[];
   for(const t of tasks) {
-    if (t.carton_package_id || assignedCommercialPhotos(t).length || (t.commerce_cart_id && specialInspectionChecks(t.line_attributes).length)) {
+    if (t.carton_package_id || assignedCommercialPhotos(t).length || assignedCommercialVideos(t).length || (t.commerce_cart_id && specialInspectionChecks(t.line_attributes).length)) {
       await assertWarehouseAccess(db,actor,t.warehouse_id);
       const completion = await evaluateCompleteness(db,t);
       guard(completion.ok, "REPORT_INCOMPLETE", completion.missing[0]?.hint ?? "Complete the purchased carton inspection.", 422);
@@ -1679,6 +1743,8 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
         issue_count:issueCount,
       },
       ...(sectionShots.length?{shots:sectionShots}:{}),
+      ...(assignedCommercialVideos(t).length ? { commercial_videos:commercialVideoDeliveries(
+        assignedCommercialVideos(t), await loadCommercialVideoEvidence(db,[t.id])) } : {}),
       ...(commercialPhotos.length ? { commercial_photos:commercialPhotos } : {}),
       ...(comparison?{comparison}:{}),
       results:mappedResults,

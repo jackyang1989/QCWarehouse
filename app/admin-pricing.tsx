@@ -747,6 +747,37 @@ export function AdminPricingDesk({ actor }: { actor: Actor }) {
               />
             </div>
 
+            {activeModules.M10 && <div className="card-soft stack-sm">
+              <strong>{zh ? "M10 视频交付限制" : "M10 video delivery limits"}</strong>
+              {Object.entries(activeModules.M10.options ?? {}).map(([optionCode, value]) => {
+                const option = value as Row;
+                const spec = option.video_spec;
+                const update = (nextSpec: Row | undefined) => {
+                  const next = structuredClone(activeModules);
+                  if (nextSpec) next.M10.options[optionCode].video_spec = nextSpec;
+                  else delete next.M10.options[optionCode].video_spec;
+                  setDraftModules(next);
+                };
+                const limits = [
+                  ["max_duration_sec", zh ? "时长上限（秒）" : "Duration limit (seconds)", 5, 600],
+                  ["min_width", zh ? "最小像素宽度" : "Minimum width (px)", 1, 3840],
+                  ["min_height", zh ? "最小像素高度" : "Minimum height (px)", 1, 2160],
+                  ["max_size_bytes", zh ? "文件字节上限" : "File size limit (bytes)", 1, 120_000_000],
+                  ["max_clips", zh ? "每组最多段数" : "Maximum clips per group", 1, 20],
+                ] as const;
+                return <fieldset key={optionCode} className="fields" disabled={!canEdit}>
+                  <legend>{zh ? option.label_zh : option.label_en}</legend>
+                  <label><input type="checkbox" checked={Boolean(spec)} onChange={event => update(event.target.checked ? {
+                    max_duration_sec:Number(/^up_to_(\d+)s$/.exec(optionCode)?.[1] ?? 30),
+                    min_width:1280,min_height:720,max_size_bytes:80_000_000,max_clips:5,mime:"video/mp4",
+                  } : undefined)} />{zh ? "配置 MP4 原件的交付限制" : "Configure delivery limits for original MP4 files"}</label>
+                  {spec && limits.map(([key,label,min,max]) => <label key={key}>{label}
+                    <input type="number" step={1} min={min} max={max} value={spec[key]} onChange={event =>
+                      update({...spec,[key]:Number(event.target.value)})} />
+                  </label>)}
+                </fieldset>;
+              })}
+            </div>}
             <div className="card-soft" style={{ marginBottom: 14 }}>
               <fieldset className="form" disabled={!canEdit}>
                 <legend>{zh ? "客户下单的标准质检预设" : "Standard inspection preset for checkout"}</legend>

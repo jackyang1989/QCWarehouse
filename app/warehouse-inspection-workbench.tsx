@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toLegacyDbLocale } from "../packages/core/locale-contract";
 import { sanitizeSvgPure } from "../packages/core/svg-sanitizer-pure";
 import { EvidencePhotoEditorModal } from "./evidence-photo-editor";
 import { OperationNotes } from "./operation-notes";
@@ -407,12 +408,18 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   const assignedAddons = scopedModules.filter(module => data.compiled_modules?.includes(module.module_code));
   const colorLighting = (data.line_attributes?.visual_inspections ?? []).find((scope: Row) => scope.module_code === "M03")?.studio_light_description;
 
+  const serviceTitle = typeof data.service_title === "string" ? data.service_title :
+    data.service_title?.[locale] ?? data.service_title?.[toLegacyDbLocale(locale)] ?? data.service_title?.en;
+  const workbenchTitle = data.carton_package_id
+    ? (locale === "zh-CN" ? "入仓外箱检查" : "Received carton inspection")
+    : (locale === "zh-CN" ? "专业三栏质检台" : "Inspection workbench");
+
   return (
     <section className="workbench-shell" style={{ display: "grid", gap: 12 }}>
       <div className="panel" style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <div>
           <h1 style={{ margin: 0 }}>
-            {data.carton_package_id ? (locale === "zh-CN" ? "入仓外箱检查" : "Received carton inspection") : "专业三栏质检台"} · <span className="code">{data.public_no}</span> · {data.item_code ?? data.service_title}
+            {workbenchTitle} · <span className="code">{data.public_no}</span>{(data.item_code ?? serviceTitle) && <> · {data.item_code ?? serviceTitle}</>}
           </h1>
           <div className="small muted" style={{ marginTop: 4 }}>
             收件码 <span className="code">{data.receiving_code ?? "—"}</span> · 库位{" "}
@@ -882,7 +889,11 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
             </div>
 
             {(data.components ?? []).map((m: Row) => {
-              const compChecks = allChecks.filter((c) => Boolean(data.group_id) || !c.component || c.component === m.id);
+              const compChecks = allChecks.filter(c => {
+                const scopedModule = data.grouped_check_modules?.[c.key];
+                if (data.group_id) return !scopedModule || (!m.is_reference && m.assigned_modules?.includes(scopedModule));
+                return !c.component || c.component === m.id;
+              });
               return (
                 <div key={String(m.id)} style={{ marginBottom: 14 }}>
                   <h3 style={{ margin: "4px 0 8px" }}>{m.id === "main" ? data.item_code ?? "实物主体" : m.code}</h3>
@@ -1311,6 +1322,17 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
           </Panel>
 
           {/* Submission Gate Summary */}
+          {Boolean(data.commercial_video_slots?.length) && <Panel title={locale === "zh-CN" ? "加购视频" : "Purchased video clips"}
+            subtitle={locale === "zh-CN" ? "在上方相机控制台选段录制。每段都须归档并验证原件。" : "Select a clip in the camera console. Each clip requires a verified original."}>
+            {(data.commercial_video_slots as Row[]).map(slot => {
+              const clip = (data.commercial_video_evidence as Row[]).find(row => row.code === slot.code);
+              return <div className="row between" key={slot.code}>
+                <strong>{slot.demonstration}</strong>
+                <span>{clip ? `${clip.duration_ms / 1000}s / ${slot.max_duration_sec}s`
+                  : locale === "zh-CN" ? `待核验 · 上限 ${slot.max_duration_sec} 秒` : `Awaiting verification · Up to ${slot.max_duration_sec}s`}</span>
+              </div>;
+            })}
+          </Panel>}
           {Boolean(data.commercial_photo_slots?.length) && <Panel title={locale === "zh-CN" ? "加购专项照片" : "Purchased photography"}
             subtitle={locale === "zh-CN" ? `实物 ${data.item_code}` : `Item ${data.item_code}`}>
             {photoSlotError && <p className="notice error" role="alert">{photoSlotError}</p>}

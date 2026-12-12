@@ -1,3 +1,4 @@
+import { assignedCommercialVideos, commercialVideoCode, commercialVideoDeliveries, loadCommercialVideoEvidence } from "./commercial-video";
 import { z } from "zod";
 import type { DB } from "../db";
 import { audit, guard, lock, one, uuid, type Actor } from "./common";
@@ -47,6 +48,7 @@ export const triggerConsoleShutterSchema = z.object({
   burst_count: z.number().int().min(2).max(10).optional(),
   burst_interval_ms: z.number().int().min(300).max(10_000).optional(),
   max_duration_sec: z.number().int().min(5).max(600).optional(),
+  browser_video: z.boolean().optional(),
   orientation_hint: z.enum(["landscape", "portrait", "auto"]).default("landscape"),
   expires_in_seconds: z.number().int().min(30).max(3600).default(900),
 });
@@ -512,12 +514,20 @@ export async function getPcCaptureConsoleContext(
       ).rows
     : [];
 
+  const videoTask = query.inspection_task_id ? (await db.query(`select t.compiled_modules,t.assignee_id,l.attributes line_attributes,o.commerce_cart_id
+    from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id where t.id=$1`,
+  [query.inspection_task_id])).rows[0] : undefined;
+  const videoSlots = videoTask && videoTask.assignee_id === actor.id ? assignedCommercialVideos(videoTask) : [];
+  const deliveredVideo = videoSlots.length && query.inspection_task_id
+    ? commercialVideoDeliveries(videoSlots,await loadCommercialVideoEvidence(db,[query.inspection_task_id])) : [];
+
   return {
     preferences,
     workstation_id: effectiveWorkstationId,
     sessions,
     pending_commands: pendingCommands,
     active_recordings: activeRecordings,
+    commercial_video_slots: videoSlots.map(slot => ({ ...slot, delivered: deliveredVideo.find(clip => clip.code === slot.code) ?? null })),
     active_bursts: activeBursts,
     pending_gallery_imports: pendingGalleryImports,
     preset_recommendation: preset
@@ -596,6 +606,7 @@ export async function triggerPcConsoleShutter(
     guard(!activeVideo, "CAPTURE_VIDEO_ALREADY_RECORDING", "Stop the active video recording on this camera before starting another.", 409);
   }
 
+  const browserVideo = captureMode === "video" && (input.browser_video === true || commercialVideoCode.test(input.checkpoint_code ?? ""));
   const cmdRes = await issueCaptureCommand(db, actor, {
     command_key: input.command_key,
     source_type: input.evidence_purpose === "device_test" ? "device_test" : "pc_remote_mobile",
@@ -617,7 +628,7 @@ export async function triggerPcConsoleShutter(
       countdown_sec: input.countdown_sec,
       orientation_hint: input.orientation_hint,
       ...(input.action_mode === "burst" ? { burst_count: input.burst_count, burst_interval_ms: input.burst_interval_ms } : {}),
-      ...(input.action_mode === "video_start" ? { max_duration_sec: input.max_duration_sec } : {}),
+      ...(input.action_mode === "video_start" ? { max_duration_sec: input.max_duration_sec, browser_video: browserVideo } : {}),
     },
     expires_in_seconds: input.expires_in_seconds,
   });
@@ -752,8 +763,9 @@ export async function stopPcConsoleVideo(
   const sess = await assertSessionLiveAndAuthorized(db, actor, input.session_id, { requireControlLeaseOwner: true });
 
   const cmd = (
-    await db.query<{ id: string; capture_mode: string; device_id: string | null; command_status: string }>(
-      `select id, capture_mode, device_id, command_status from capture_commands where id = $1 for update`,
+    await db.query<{ id: string; capture_mode: string; device_id: string | null; command_status: string; control_lease_id: string | null; browser_video: boolean }>(
+      `select id, capture_mode, device_id, command_status, control_lease_id,
+        capture_params @> '{"browser_video":true}'::jsonb browser_video from capture_commands where id = $1 for update`,
       [commandId],
     )
   ).rows[0];
@@ -766,6 +778,16 @@ export async function stopPcConsoleVideo(
     `Video command cannot be stopped in status '${cmd.command_status}'.`,
     409,
   );
+
+  if (cmd.browser_video) {
+    guard(cmd.control_lease_id === sess.control_lease_id, "DEVICE_LEASE_INVALID",
+      "Only the current recording session can request a stop.", 403);
+    await db.query(`insert into capture_command_events (command_id,session_id,device_id,event_type,actor_user_id,details_json)
+      select $1,$2,$3,'recording_stop_requested',$4,$5::jsonb
+      where not exists (select 1 from capture_command_events where command_id=$1 and event_type='recording_stop_requested')`,
+    [cmd.id,sess.id,sess.device_id,actor.id,JSON.stringify({ reason: input.stop_reason ?? "operator_stop" })]);
+    return { command: cmd, stop_requested: true };
+  }
 
   await db.query(
     `insert into capture_command_events (command_id, session_id, device_id, event_type, actor_user_id, details_json)

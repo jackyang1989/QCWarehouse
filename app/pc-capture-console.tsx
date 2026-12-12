@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Action, ErrorBlock, Panel, request, Tag, useLoad, type Row } from "./ui";
 import { PcBrowserPreview } from "./capture-browser-preview";
+import { useLocale } from "./locale-context";
 
 type ConsoleLayoutMode = "collapsed" | "docked" | "enlarged";
 
@@ -21,6 +22,7 @@ export function PcCaptureConsole({
   onSelectEvidence?: (evidenceId: string) => void | Promise<void>;
   onOpenEditor?: (evidenceId: string, readyMediaList: Row[]) => void;
 }) {
+  const zh = useLocale().locale === "zh-CN";
   const qs = new URLSearchParams({ inspection_task_id: inspectionTaskId });
   if (workstationId) qs.set("workstation_id", workstationId);
   if (presetCode) qs.set("preset_code", presetCode);
@@ -37,6 +39,8 @@ export function PcCaptureConsole({
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [burstCount, setBurstCount] = useState("4");
   const [videoMaxSec, setVideoMaxSec] = useState("60");
+  const [videoSlotCode, setVideoSlotCode] = useState("");
+  const [videoProbe,setVideoProbe] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
 
@@ -44,6 +48,9 @@ export function PcCaptureConsole({
   const sessions: Row[] = d?.sessions ?? [];
   const pendingCommands: Row[] = d?.pending_commands ?? [];
   const activeRecordings: Row[] = d?.active_recordings ?? [];
+  const videoSlots: Row[] = d?.commercial_video_slots ?? [];
+  const videoSlot = videoSlots.find(slot => slot.code === videoSlotCode);
+  const effectiveVideoLimit = Number(videoSlot?.max_duration_sec ?? videoMaxSec);
   const activeBursts: Row[] = d?.active_bursts ?? [];
   const pendingImports: Row[] = d?.pending_gallery_imports ?? [];
   const localQueue: Row[] = d?.local_upload_queue ?? [];
@@ -267,6 +274,7 @@ export function PcCaptureConsole({
                   有限连拍 ({burstCount}张)
                 </Action>
                 <Action
+                  disabled={videoSlots.length > 0 && !videoSlot && !videoProbe}
                   run={async () => {
                     setErr(null);
                     setBanner(null);
@@ -276,20 +284,34 @@ export function PcCaptureConsole({
                         session_id: activeSession.id,
                         action_mode: "video_start",
                         countdown_sec: 0,
-                        max_duration_sec: Number(videoMaxSec || 60),
-                        evidence_purpose: "inspection_shot",
-                        inspection_task_id: inspectionTaskId,
-                        checkpoint_code: checkpointCode ?? null,
+                        max_duration_sec: effectiveVideoLimit,
+                        browser_video: true,
+                        evidence_purpose: videoProbe ? "device_test" : "inspection_shot",
+                        inspection_task_id: videoProbe ? null : inspectionTaskId,
+                        checkpoint_code: videoProbe ? null : videoSlot?.code ?? checkpointCode ?? null,
                       });
-                      setBanner(`已下发开始录像指令 (上限 ${videoMaxSec}s · ${res.command.id})。`);
+                      setBanner(zh ? `已下发开始录像指令（上限 ${effectiveVideoLimit} 秒）。` : `Recording requested. Limit ${effectiveVideoLimit}s.`);
                       ctxLoad.reload();
                     } catch (e) {
                       setErr(e instanceof Error ? e.message : "Failed to start video");
                     }
                   }}
                 >
-                  开始录像 ({videoMaxSec}s上限)
+                  {zh ? `开始录像（上限 ${effectiveVideoLimit} 秒）` : `Start recording (up to ${effectiveVideoLimit}s)`}
                 </Action>
+                <label><input type="checkbox" checked={videoProbe} onChange={event => {
+                  setVideoProbe(event.target.checked);
+                  setVideoSlotCode("");
+                }} /> {zh ? "设备录像验证" : "Device recording verification"}</label>
+                {videoSlots.length > 0 && !videoProbe && <label>{zh ? "加购视频段" : "Purchased clip"}
+                  <select value={videoSlotCode} onChange={event => setVideoSlotCode(event.target.value)}>
+                    <option value="">{zh ? "请选择拍摄要求" : "Choose a recording instruction"}</option>
+                    {videoSlots.map(slot => <option key={slot.code} value={slot.code}>
+                      {slot.demonstration} · {slot.delivered ? (zh ? "原件已验证" : "Original verified") : (zh ? "待录制" : "Recording required")}
+                    </option>)}
+                  </select>
+                </label>}
+
                 <Action
                   run={async () => {
                     setErr(null);
@@ -329,7 +351,9 @@ export function PcCaptureConsole({
                   连拍张数 <input type="number" min={2} max={10} value={burstCount} onChange={(e) => setBurstCount(e.target.value)} style={{ width: 56 }} />
                 </label>
                 <label className="small">
-                  录像上限(s) <input type="number" min={5} max={600} value={videoMaxSec} onChange={(e) => setVideoMaxSec(e.target.value)} style={{ width: 64 }} />
+                  {zh ? "录像上限（秒）" : "Recording limit (seconds)"} <input type="number" min={5} max={600} disabled={Boolean(videoSlot && !videoProbe)}
+                    value={videoSlot && !videoProbe ? videoSlot.max_duration_sec : videoMaxSec} onChange={(e) => setVideoMaxSec(e.target.value)} />
+
                 </label>
               </div>
 

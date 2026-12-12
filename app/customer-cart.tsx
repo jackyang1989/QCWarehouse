@@ -71,6 +71,7 @@ type CatalogModule = {
       billing_unit?: string;
       requires_destructive_auth?: boolean;
       manual_quote?: boolean;
+      video_spec?: { max_clips:number; max_duration_sec:number };
     }
   >;
 };
@@ -268,9 +269,16 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
   const [allocation, setAllocation] = useState<VariantAllocations>((snapshot.variant_allocations ?? {}) as VariantAllocations);
   const [quantity, setQuantity] = useState(String(snapshot.coverage_mode === "percentage" ? snapshot.coverage_pct : coverage.coverage_qty));
   const [overlap, setOverlap] = useState(coverage.overlap_mode);
+  const [extraPoints, setExtraPoints] = useState(String(snapshot.extra_points ?? 0));
   const [photoRequests, setPhotoRequests] = useState<Array<{subject?: CommercialPhotoSubject; detail?: string}>>(
     Array.isArray(snapshot.photo_requests) ? snapshot.photo_requests : [],
   );
+  const [videoRequests, setVideoRequests] = useState<string[]>(Array.isArray(snapshot.video_requests) ? snapshot.video_requests : []);
+  const isVideo = module.code === "M10";
+  const videoLimit = module.options[optionCode]?.video_spec?.max_clips ?? 0;
+  const videoCount = isVideo && Number.isInteger(Number(quantity)) ? Math.min(Number(quantity),videoLimit) : 0;
+  const videosReady = !isVideo || (videoCount > 0 && videoCount === Number(quantity) &&
+    Array.from({length:videoCount},(_,i) => videoRequests[i]?.trim().length >= 3).every(Boolean));
   const isPhoto = module.code === "M09";
   const photoPack = optionCode === "extra_5_photos";
   const photoCount = isPhoto && Number.isInteger(Number(quantity))
@@ -278,6 +286,7 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
   const photosReady = !isPhoto || (photoCount > 0 && Array.from({length:photoCount},(_,index) => photoRequests[index])
     .every(photo => photo?.subject && (photoPack || photo.detail?.trim())));
 
+  const fixedMeasurement = module.code === "M02" && ["points_3", "points_5", "points_8"].includes(optionCode);
   const option = module.options[optionCode];
   const unit = option?.billing_unit ?? module.billing_unit;
   const perItem = unit === "per_piece" || unit === "per_set";
@@ -291,8 +300,8 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
 
   return <form className="form card flat" onSubmit={(event) => {
     event.preventDefault();
-    if (busy || !option || !photosReady || (byVariant && !variantTotal) || (option.requires_destructive_auth && !canAuthorize)) return;
-    const { coverage_pct: _previousPercentage, variant_allocations: _previousAllocation, ...pricingSnapshot } = snapshot;
+    if (busy || !option || !photosReady || !videosReady || (byVariant && !variantTotal) || (option.requires_destructive_auth && !canAuthorize)) return;
+    const { coverage_pct: _previousPercentage, variant_allocations: _previousAllocation, extra_points: _previousExtraPoints, ...pricingSnapshot } = snapshot;
     onSave({
       ...coverage,
       overlap_mode: perItem ? overlap : "allow_overlap",
@@ -303,6 +312,8 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
         coverage_mode: percentage ? "percentage" : "exact_count",
         ...(percentage ? { coverage_pct: Number(quantity) } : {}),
         ...(byVariant ? { variant_allocations: selectedVariants } : {}),
+        ...(fixedMeasurement && Number(extraPoints) > 0 ? { extra_points: Number(extraPoints) } : {}),
+        ...(isVideo ? { video_requests:videoRequests.slice(0,videoCount).map(note => note.trim()) } : {}),
         ...(isPhoto ? { photo_requests: photoRequests.slice(0,photoCount).map(photo => ({
           subject:photo.subject, ...(photo.detail?.trim() ? { detail:photo.detail.trim() } : {}),
         })) } : {}),
@@ -322,7 +333,10 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
           }
           setOptionCode(code);
         }}>
-          {Object.entries(module.options).map(([code, entry]) => (
+          {Object.entries(module.options)
+            .filter(([code,entry]) => (module.code !== "M02" || ["points_3", "points_5", "points_8"].includes(code)) &&
+              (!isVideo || (entry.video_spec && !entry.manual_quote)))
+            .map(([code, entry]) => (
             <option key={code} value={code} disabled={entry.requires_destructive_auth && !canAuthorize}>
               {zh ? entry.label_zh : entry.label_en} · {fmtUsd(entry.unit_cents, locale, entry.manual_quote)}
             </option>
@@ -344,10 +358,14 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
           ? (zh ? "测试组数" : "Functional test groups") : unit === "per_carton"
             ? (zh ? "实际外箱数量" : "Outer cartons") : isPhoto
               ? (photoPack ? (zh ? "五张照片包数" : "Five-photo packs") : (zh ? "单张照片数" : "Individual photos"))
-              : (zh ? "计费数量" : "Billable quantity")}
+              : isVideo ? (zh ? "视频段数" : "Video clips") : (zh ? "计费数量" : "Billable quantity")}
         <input type="number" min={percentage ? 0.1 : 1} step={percentage ? 0.1 : 1}
-          max={percentage ? 100 : perItem ? maxPieces : isPhoto ? maximumCommercialPhotos / (photoPack ? commercialPhotoPackSize : 1) : 10000}
+          max={percentage ? 100 : perItem ? maxPieces : isVideo ? videoLimit : isPhoto ? maximumCommercialPhotos / (photoPack ? commercialPhotoPackSize : 1) : 10000}
           value={quantity} required disabled={busy} onChange={event => setQuantity(event.target.value)} />
+      </label>}
+      {fixedMeasurement && <label>{zh ? "每件追加测量点数" : "Extra measurement points per item"}
+        <input type="number" min={0} max={50} step={1} required value={extraPoints} disabled={busy}
+          onChange={event => setExtraPoints(event.target.value)} />
       </label>}
       {perItem && <label>{zh ? "选样方式" : "Sampling method"}
         <select value={overlap} disabled={busy} onChange={event => setOverlap(event.target.value as ModuleCoverage["overlap_mode"])}>
@@ -356,6 +374,16 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
         </select>
       </label>}
     </div>
+    {isVideo && <fieldset className="field stack-xs">
+      <legend>{zh ? "逐段拍摄要求" : "Recording instructions by clip"}</legend>
+      {Array.from({length:Math.max(0,videoCount)},(_,i) => <label key={i}>
+        {zh ? `第 ${i+1} 段展示内容` : `Demonstration for clip ${i+1}`}
+        <input value={videoRequests[i] ?? ""} required minLength={3} maxLength={160} onChange={event => {
+          const value=event.target.value;
+          setVideoRequests(current => Object.assign([...current],{[i]:value}));
+        }} />
+      </label>)}
+    </fieldset>}
     {isPhoto && <fieldset className="field stack-xs">
       <legend>{zh ? "加拍清单" : "Requested photographs"} · {photoCount}</legend>
       <p className="small muted">{zh ? "每张指定一个角度或细节。基础照、检测必要照片及缺陷照已含在检测服务内。"
@@ -897,7 +925,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
     if (mod.code === "M01") return;
     const billingUnit = mod.options[mod.default_option]?.billing_unit ?? mod.billing_unit;
     const exists = grp.module_coverages.some((c) => c.module_code === mod.code);
-    if (mod.code === "M09" && !exists) {
+    if (["M09","M10"].includes(mod.code) && !exists) {
       setEditingModule(grp.id + ":" + mod.code);
       return;
     }
@@ -1901,9 +1929,15 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
               {bundle.service_groups.map((grp) => {
                 const ptMeta = catalog?.product_types.find((p) => p.id === grp.catalog_product_type_id);
                 const applicableSet = new Set(ptMeta?.applicable_module_codes ?? []);
-                const eligibleGroupMods = (catalog?.modules ?? []).filter(
-                  (m) => m.code !== "M01" && applicableSet.has(m.code),
-                );
+                const eligibleGroupMods = (catalog?.modules ?? []).flatMap(module => {
+                  if (module.code === "M01" || !applicableSet.has(module.code)) return [];
+                  if (grp.service_type === "inspection") return [module];
+                  if (["M09","M10"].includes(module.code)) return [];
+                  const options = Object.fromEntries(Object.entries(module.options).filter(([,option]) =>
+                    !["per_test_group","per_carton"].includes(option.billing_unit ?? module.billing_unit)));
+                  const defaultOption = options[module.default_option] ? module.default_option : Object.keys(options)[0];
+                  return defaultOption ? [{...module,options,default_option:defaultOption}] : [];
+                });
                 const threshold = catalog?.sampling_threshold ?? 20;
                 const covVisible =
                   grp.purchased_base_inspection_qty >= threshold || Boolean(expandedCoverageGroups[grp.id]);
@@ -1981,7 +2015,10 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                               </label>
                               {activeCov && <div className="row small">
                                 {option && <span>{zh ? option.label_zh : option.label_en} × {activeCov.coverage_qty} · {fmtUsd(activeCov.subtotal_cents, locale, option.manual_quote)}</span>}
-                                {(covVisible || mod.code === "M09") && editingModule !== key && <button type="button" className="button sm"
+                                {mod.code === "M02" && Number(activeCov.pricing_snapshot?.extra_points) > 0 &&
+                                  <span>{zh ? `每件加测 ${activeCov.pricing_snapshot?.extra_points} 点` :
+                                    `${activeCov.pricing_snapshot?.extra_points} extra points per item`}</span>}
+                                {(covVisible || ["M02","M09","M10"].includes(mod.code)) && editingModule !== key && <button type="button" className="button sm"
                                   disabled={busy || editingModule !== null} onClick={() => setEditingModule(key)}>
                                   {zh ? "调整检测设置" : "Edit inspection settings"}
                                 </button>}

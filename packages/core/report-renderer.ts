@@ -110,6 +110,8 @@ export interface CanonicalEvidenceRow {
   purpose: string;
   original_sha256: string;
   annotated_sha256: string | null;
+  clip?: { item_code:string; demonstration:string; duration_ms:number; max_duration_sec:number };
+
 }
 
 export interface CanonicalComparisonSpread {
@@ -701,7 +703,7 @@ export function buildCanonicalRenderDocument(params: {
       context.push(zh ? `按件检查 · 已购 ${row.purchased_quantity} 件` : `Per-item check · ${row.purchased_quantity} purchased`);
     }
     return {
-      sample_code: row.carton_code ?? taskCodeById.get(String(row.task_id)) ?? "—", module_code: String(row.module_code),
+      sample_code: row.carton_code ?? row.item_code ?? taskCodeById.get(String(row.task_id)) ?? "—", module_code: String(row.module_code),
       title: formatMissing(zh ? row.label_zh : row.label_en),
       observation: [
         trMap.get(`result:${row.task_id}:${row.component}:${row.check_key}:typed_value`) ?? formatMissing(row.observed),
@@ -809,6 +811,9 @@ export function buildCanonicalRenderDocument(params: {
   const rawEvidence = Array.isArray(facts.evidence_index)
     ? (facts.evidence_index as Array<Record<string, unknown>>)
     : [];
+  const purchasedClips = new Map((Array.isArray(facts.commercial_videos) ? facts.commercial_videos : [])
+    .map(clip => [String(clip.evidence_id), {item_code:String(clip.item_code), demonstration:String(clip.demonstration),
+      duration_ms:Number(clip.duration_ms), max_duration_sec:Number(clip.max_duration_sec)}]));
   const photos: CanonicalEvidenceRow[] = [];
   const videos: CanonicalEvidenceRow[] = [];
   for (const e of rawEvidence) {
@@ -820,7 +825,10 @@ export function buildCanonicalRenderDocument(params: {
       original_sha256: formatMissing(e.original_sha256),
       annotated_sha256: typeof e.latest_rendered_sha256 === "string" ? e.latest_rendered_sha256 : null,
     };
-    if (row.media_kind === "video") videos.push(row);
+    if (row.media_kind === "video") {
+      row.clip = purchasedClips.get(row.evidence_id);
+      videos.push(row);
+    }
     else photos.push(row);
   }
 
@@ -1238,7 +1246,8 @@ export function renderReportHtml(
     } else if (sec.key === "video_links") {
       body = `<ul>` +
         doc.videos.map((v) =>
-          `<li><strong>${escapeHtml(v.capture_key)}</strong> (${escapeHtml(v.purpose)}) · SHA-256: <code>${escapeHtml(v.original_sha256.slice(0, 16))}</code></li>`
+          `<li><strong>${escapeHtml(v.capture_key)}</strong> (${escapeHtml(v.purpose)})${v.clip ?
+            ` · ${escapeHtml(v.clip.item_code)} · ${escapeHtml(v.clip.demonstration)} · ${v.clip.duration_ms / 1000}s / ${v.clip.max_duration_sec}s` : ""} · SHA-256: <code>${escapeHtml(v.original_sha256.slice(0, 16))}</code></li>`
         ).join("") +
         `</ul>`;
     } else if (sec.key === "exclusions_and_signoff") {
@@ -1815,6 +1824,7 @@ export async function renderReportPdf(
             ? `视频 ${v.capture_key}（${v.purpose}）｜ 原件=${v.original_sha256.slice(0, 16)}`
             : `VIDEO ${v.capture_key} (${v.purpose}) | orig=${v.original_sha256.slice(0, 16)}`,
         );
+        if (v.clip) drawTextLines(`${v.clip.item_code} · ${v.clip.demonstration} · ${v.clip.duration_ms / 1000}s / ${v.clip.max_duration_sec}s`);
       }
     } else if (sec.key === "exclusions_and_signoff") {
       for (const ex of doc.copy.not_inspected_items) {

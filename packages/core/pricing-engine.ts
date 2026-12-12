@@ -1,3 +1,4 @@
+import { commercialVideoSpecSchema } from "./commercial-video";
 import { z } from "zod";
 import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
@@ -55,6 +56,7 @@ export const moduleOptionSchema = z.object({
   label_en: z.string().trim().min(1).max(160),
   unit_cents: z.number().int().min(0).max(500_000),
   billing_unit: billingUnitSchema.optional(),
+  video_spec: commercialVideoSpecSchema.optional(),
   functional_test_minimum_cycles: z.number().int().min(3).optional(),
   requires_destructive_auth: z.boolean().optional(),
   manual_quote: z.boolean().optional().default(false),
@@ -435,7 +437,7 @@ export function calculateUnifiedQuote(
   rawBook: Record<string, any>,
   catalogCtx: CatalogPricingContext,
   req: z.infer<typeof quoteRequestSchema>,
-  opts: { callerIsStaff?: boolean } = {},
+  opts: { callerIsStaff?: boolean; commercialVideoReady?: boolean } = {},
 ): UnifiedQuoteCalculation {
   const callerIsStaff = Boolean(opts.callerIsStaff);
   const manualReasons: string[] = [];
@@ -551,7 +553,7 @@ export function calculateUnifiedQuote(
       }
     }
 
-    if (sel.module_code === "M10") {
+    if (sel.module_code === "M10" && !opts.commercialVideoReady) {
       manualReasons.push("Online video purchase is unavailable pending verified clip duration and workstation delivery.");
     } else if (optDef.manual_quote) {
       manualReasons.push(`Module ${sel.module_code}:${optCode} requires manual review quote.`);

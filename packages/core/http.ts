@@ -364,6 +364,7 @@ import {
   listBrowserCaptureDevices,
   listBrowserRtcSignals,
   nextBrowserPhoto,
+  browserRecordingStatus,
   claimBrowserPhoto,
   claimPairingChallengeSchema,
   confirmCapturePairingChallenge,
@@ -495,6 +496,7 @@ import {
   downloadPublicSampleReportFileIsolated,
   exportCustomerBusinessReportCsv,
   getCustomerBusinessReportDetail,
+  getPublishedReportVideo,
   listBusinessReportShares,
   listCustomerBusinessReports,
   listPublicSampleReports,
@@ -5128,6 +5130,12 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(custBizReportRoute && method==="GET") {
     return json(await transaction(db=>getCustomerBusinessReportDetail(db,actorRequired(actor),idSchema.parse(custBizReportRoute[1]))));
   }
+  const reportVideo=path.match(/^\/me\/business-reports\/([a-f0-9-]{36})\/videos\/([a-f0-9-]{36})$/i);
+  if(reportVideo && method==="GET") {
+    const a=actorRequired(actor);
+    const objectId=await transaction(db=>getPublishedReportVideo(db,a,idSchema.parse(reportVideo[1]),idSchema.parse(reportVideo[2])));
+    return streamPrivateObjectResponse(a,objectId,req.headers.get("range"));
+  }
   const custBizReportCorrectionsRoute=path.match(/^\/me\/business-reports\/([a-f0-9-]{36})\/corrections$/i);
   if(custBizReportCorrectionsRoute && method==="GET") {
     return json(await transaction(db=>getCustomerReportCorrections(db,actorRequired(actor),idSchema.parse(custBizReportCorrectionsRoute[1]))));
@@ -5713,11 +5721,17 @@ async function handleWirelessCaptureRoutes(req:Request,path:string,url:URL,actor
     return json(payload);
   }
   const capNextPhoto=path.match(/^\/staff\/capture\/sessions\/([a-f0-9-]{36})\/browser-photo$/i);
+  const browserCaptureKind=z.enum(["photo","video","both"]);
   if(method==="GET" && capNextPhoto) {
-    return json(await transaction(db=>nextBrowserPhoto(db,actorRequired(actor),idSchema.parse(capNextPhoto[1]))));
+    const session=idSchema.parse(capNextPhoto[1]);
+    const recording=url.searchParams.get("recording");
+    if(recording) return json(await transaction(db=>browserRecordingStatus(db,actorRequired(actor),session,idSchema.parse(recording))));
+    const kind=browserCaptureKind.parse(url.searchParams.get("kind") ?? "photo");
+    return json(await transaction(db=>nextBrowserPhoto(db,actorRequired(actor),session,kind)));
   }
   if(method==="POST" && capNextPhoto) {
-    return extraWrite(req,path,actor,z.object({command_id:idSchema}),(db,a,b)=>claimBrowserPhoto(db,a,idSchema.parse(capNextPhoto[1]),b.command_id));
+    return extraWrite(req,path,actor,z.object({command_id:idSchema,kind:browserCaptureKind.default("photo")}),
+      (db,a,b)=>claimBrowserPhoto(db,a,idSchema.parse(capNextPhoto[1]),b.command_id,b.kind));
   }
   const capSessionTelemetry=path.match(/^\/staff\/capture\/sessions\/([a-f0-9-]{36})\/telemetry$/i);
   if(method==="POST" && capSessionTelemetry) {

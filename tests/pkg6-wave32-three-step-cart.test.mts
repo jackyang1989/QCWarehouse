@@ -618,6 +618,38 @@ test("TASK-205 (2/4): TASK-228A Golden Sample benchmark matrix (candidate/sealed
   // $5*5 + $10 batch call + $8*5 match = 2500 + 1000 + 4000 = 7500 cents
   assert.equal(validMatch.body.service_group.quoted_total_cents, 7500);
 
+  const groupPath = `/me/commerce/carts/${cartId}/service-groups/${validMatch.body.service_group.id}`;
+  const measurementCoverage = { module_coverages: [
+    {module_code:"M02",coverage_qty:5,overlap_mode:"allow_overlap",unit_cents:0,subtotal_cents:0,
+      pricing_snapshot:{option_code:"points_3",extra_points:1}},
+  ] };
+  const missingBaseline = await clientA.fetch(groupPath,measurementCoverage,"PATCH",422);
+  assert.equal(missingBaseline.body.error.code,"MEASUREMENT_SCOPE_UNAVAILABLE");
+  const isolatedClient = await pool.connect();
+  let scope;
+  try {
+    const { resolvePurchasedMeasurement } = await import("../packages/core/measurement-execution");
+    scope = await resolvePurchasedMeasurement(isolatedClient,"t_shirt","points_3",1);
+  } finally {
+    isolatedClient.release();
+  }
+  const values = Object.fromEntries(scope.points.map((point,index)=>[point.point_id,40+index]));
+  const archiveId = randomUUID();
+  const snapshotHash = createHash("sha256").update(JSON.stringify(values)).digest("hex");
+  await pool.query(`insert into golden_sample_benchmarks (
+    id,benchmark_code,org_id,item_id,reference_sample_id,category_slug,state,seal_code,archived_measurement_spec_hash,
+    measurement_snapshot,proposed_by,qa_approved_by,qa_approved_at,sealed_by,sealed_at,custody_receivable_settled
+  ) select $1,$2,r.org_id,r.item_id,r.id,'apparel','active',$3,$4,$5::jsonb,
+    author.user_id,reviewer.user_id,now(),author.user_id,now(),true
+    from reference_samples r
+    join user_emails author on author.normalized_email='admin@qcw.test'
+    join user_emails reviewer on reviewer.normalized_email='reviewer@qcw.test' where r.id=$6`,
+  [archiveId,`GS-W32-${archiveId}`,`SEAL-W32-${archiveId}`,snapshotHash,JSON.stringify(values),refValidA]);
+  await clientA.fetch(groupPath,measurementCoverage,"PATCH",200);
+  const pricedWithBaseline = await clientA.fetch(`/me/commerce/carts/${cartId}/reprice`,{});
+  const pricedMatch = pricedWithBaseline.body.summary.groups.find((group:any)=>group.group_id===validMatch.body.service_group.id);
+  assert.deepEqual(pricedMatch.measurement_execution.reference,{benchmark_id:archiveId,snapshot_hash:snapshotHash,values});
+
   // Revoke reference_match template capability -> catalog projection & server cart BOTH block matching!
   const refCapRow = (
     await pool.query<{ id: string }>(
@@ -2141,4 +2173,36 @@ test("M09 purchases close only with distinct photo originals on the selected phy
     assert(photos.every((photo:any) => html.includes(`/api/v1/media/${photo.evidence_id}`) && html.includes(photo.original_sha256)));
   }
 
+});
+
+test("Fixed M02 freezes unscoped points and extra points, including full sample comparisons", async () => {
+  const customer = new Client();
+  await customer.loginWithMfa(customerA.email);
+  const { body:{cart} } = await customer.fetch("/me/commerce/carts",{},"POST",201);
+  const coverage = {module_code:"M02",coverage_qty:2,overlap_mode:"allow_overlap",unit_cents:0,subtotal_cents:0,
+    pricing_snapshot:{option_code:"points_3",extra_points:1}};
+  const group = {catalog_product_type_id:tShirtId,expected_inbound_qty:2,purchased_base_inspection_qty:2,
+    preset:"custom",module_coverages:[coverage]};
+  const groupPath = `/me/commerce/carts/${cart.id}/service-groups`;
+  const standard = await customer.fetch(groupPath,{...group,service_type:"inspection"},"POST",201);
+  const compare = await customer.fetch(groupPath,{...group,service_type:"compare"},"POST",201);
+  const invalid = await customer.fetch(groupPath,{...group,service_type:"compare",
+    module_coverages:[{...coverage,coverage_qty:1}]},"POST",422);
+  assert.equal(invalid.body.error.code,"MEASUREMENT_SCOPE_UNAVAILABLE");
+  const badExtra = await customer.fetch(groupPath,{...group,service_type:"inspection",
+    module_coverages:[{...coverage,pricing_snapshot:{option_code:"points_3",extra_points:50}}]},"POST",422);
+  assert.equal(badExtra.body.error.code,"MEASUREMENT_SCOPE_UNAVAILABLE");
+
+  const { body:pay } = await customer.fetch(`/cart/${cart.id}/pay`,{channel:"stripe",confirm_price_change:true,
+    acknowledgements:{terms_accepted:true,scope_limitations_accepted:true,storage_policy_accepted:true,no_aql_certification_accepted:true}});
+  for (const { body:{service_group} } of [standard,compare]) {
+    const frozen = pay.commercial_snapshot.groups.find((row:any) => row.group_id===service_group.id);
+    assert.equal(frozen.measurement_execution.points.length,4);
+    assert.equal(new Set(frozen.measurement_execution.points.map((point:any) => point.point_id)).size,4);
+    assert.equal(frozen.line_items.find((item:any) => item.option_code==="extra_point").quantity,2);
+  }
+  const { rows:lines } = await pool.query("select attributes from order_lines where order_id=$1",[pay.order_id]);
+  assert.equal(lines.length,2);
+  assert(lines.every(row => row.attributes.measurement_execution.points.length===4));
+  await customer.fetch(`/checkout/demo/${pay.attempt_id}`,{});
 });

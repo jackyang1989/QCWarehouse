@@ -1,8 +1,10 @@
+import { assignedCommercialVideos, commercialVideoCode, hasVerifiedVideoStation, type CommercialVideoSlot } from "./commercial-video";
+import { measureVideoOriginal } from "./video-original-probe";
 import { createHash } from "node:crypto";
 import sharp from "sharp";
 import { z } from "zod";
 import type { DB } from "../db";
-import { audit, guard, one, organization, Problem, role, uuid, type Actor } from "./common";
+import { audit, guard, lock, one, organization, Problem, role, uuid, type Actor } from "./common";
 import { assertWarehouseAccess } from "./label-templates";
 import { resolveConfiguredWriteProvider } from "./storage-hub";
 import {
@@ -413,6 +415,8 @@ export async function issueCaptureCommand(
   role(actor, ...STAFF_CAPTURE_ROLES);
   const input = issueCaptureCommandSchema.parse(rawInput);
 
+  const orderedVideo = commercialVideoCode.test(input.checkpoint_code ?? "");
+  if (orderedVideo) await lock(db, `commercial-video-command:${input.command_key}`);
   const existing = (
     await db.query(
       "select * from capture_commands where command_key = $1",
@@ -426,6 +430,12 @@ export async function issueCaptureCommand(
       "Command key already exists with a different source_type or evidence_purpose.",
       409,
     );
+    if (orderedVideo || commercialVideoCode.test(existing.checkpoint_code ?? "")) {
+      guard(existing.command_issuer_user_id === actor.id && existing.inspection_task_id === input.inspection_task_id &&
+        existing.checkpoint_code === input.checkpoint_code && existing.device_id === input.device_id &&
+        existing.control_lease_id === input.control_lease_id && existing.capture_mode === input.capture_mode,
+      "COMMAND_KEY_CONFLICT", "The command key belongs to a different clip, device, or operator.", 409);
+    }
     return { replayed: true, command: existing };
   }
 
@@ -489,6 +499,42 @@ export async function issueCaptureCommand(
     }
   } else {
     controlLeaseId = null;
+  }
+
+  if (orderedVideo) {
+    guard(input.source_type === "pc_remote_mobile" && input.capture_mode === "video" &&
+      input.evidence_purpose === "inspection_shot" && biz.inspectionTaskId &&
+      deviceAuthGeneration && controlLeaseId && warehouseId && workstationId,
+    "COMMERCIAL_VIDEO_STATION_REQUIRED", "Use the authorized camera session for this purchased clip.", 422);
+    await assertWarehouseAccess(db, actor, warehouseId);
+    const task = await one<{
+      assignment_item_id: string; assignee_id: string; state: string; order_state: string; paid_at: string | null;
+      commerce_cart_id: string; compiled_modules: string[]; line_attributes: Record<string, unknown>; group_code: string;
+      warehouse_id: string; workstation_id: string | null; execution_generation: number;
+    }>(db, `select t.assignee_id,t.state,t.compiled_modules,t.warehouse_id,t.workstation_id,t.execution_generation,
+        l.attributes line_attributes,o.commerce_cart_id,o.state order_state,o.paid_at,a.item_id assignment_item_id,p.group_code
+      from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id
+      join order_line_item_links a on a.id=t.assignment_id and a.unlinked_at is null
+      join commerce_service_groups g on g.id::text=l.attributes->>'service_group_id' and g.org_id=l.org_id
+      join catalog_product_types p on p.id=g.catalog_product_type_id
+      where t.id=$1 for share of t,a`, [biz.inspectionTaskId]);
+    const slot = assignedCommercialVideos(task).find(candidate => candidate.code === input.checkpoint_code);
+    guard(slot && task.assignee_id === actor.id && task.state === "IN_PROGRESS" && task.paid_at &&
+      ["queued", "inspecting"].includes(task.order_state) && task.warehouse_id === warehouseId &&
+      (!task.workstation_id || task.workstation_id === workstationId) &&
+      biz.executionGeneration === task.execution_generation &&
+      (!biz.warehouseItemId || biz.warehouseItemId === task.assignment_item_id) &&
+      input.capture_params?.max_duration_sec === slot.max_duration_sec,
+    "COMMERCIAL_VIDEO_SCOPE_INVALID", "The clip does not match an active, paid work assignment.", 409);
+    const live = (await db.query(`select id from capture_control_sessions
+      where device_id=$1 and workstation_id=$2 and warehouse_id=$3 and control_lease_id=$4
+        and operator_user_id=$5 and device_auth_generation=$6 and session_status='active'
+        and control_channel_state='connected' and camera_permission_state='granted'`,
+    [input.device_id,workstationId,warehouseId,controlLeaseId,actor.id,deviceAuthGeneration])).rows[0];
+    guard(live && input.device_id && await hasVerifiedVideoStation(db, task.group_code, workstationId, input.device_id),
+      "COMMERCIAL_VIDEO_STATION_REQUIRED", "The active workstation and camera must have approved video verification.", 409);
+    biz.warehouseItemId = task.assignment_item_id;
+    Object.assign(biz.snapshot, { warehouse_item_id: task.assignment_item_id, commercial_video: slot });
   }
 
   const commandId = uuid();
@@ -754,6 +800,9 @@ export async function authorizeEvidenceUpload(
         device_auth_generation: number | null;
         command_issuer_user_id: string;
         capture_responsible_user_id: string;
+        capture_mode: string;
+        capture_params: Record<string, unknown>;
+        frozen_business_snapshot: { commercial_video?: CommercialVideoSlot };
       }>(
         db,
         "select *, (expires_at is not null and expires_at <= now()) as expired from capture_commands where id = $1 for share",
@@ -768,6 +817,14 @@ export async function authorizeEvidenceUpload(
       "Evidence upload source_type or evidence_purpose does not match frozen capture command.",
       422,
     );
+  }
+
+  const commercialVideo = cmd?.frozen_business_snapshot?.commercial_video;
+  if (commercialVideo || cmd?.capture_params?.browser_video === true) {
+    guard(cmd?.capture_mode === "video" && input.media_kind === "video" && input.declared_mime === "video/mp4" &&
+      (!commercialVideo || input.size_bytes <= commercialVideo.max_size_bytes) &&
+      cmd.capture_responsible_user_id === actor.id,
+    "COMMERCIAL_VIDEO_SCOPE_INVALID", "Upload the original MP4 from the authorized recording command.", 422);
   }
 
   const biz = cmd
@@ -1312,9 +1369,14 @@ export async function processMediaJob(db: DB, jobId: string) {
     uploader_user_id: string;
     processing_state: string;
     original_ready: boolean;
+    commercial_video: CommercialVideoSlot | null;
+    browser_video: boolean | null;
   }>(
     db,
-    "select id, original_object_id, media_kind, evidence_purpose, original_sha256, uploader_user_id, processing_state, original_ready from media_evidence_records where id = $1 for update",
+    `select m.id,m.original_object_id,m.media_kind,m.evidence_purpose,m.original_sha256,m.uploader_user_id,
+      m.processing_state,m.original_ready,c.frozen_business_snapshot->'commercial_video' commercial_video,
+      c.capture_params @> '{"browser_video":true}'::jsonb browser_video
+      from media_evidence_records m left join capture_commands c on c.id=m.command_id where m.id=$1 for update of m`,
     [job.evidence_id],
   );
   guard(ev.original_ready, "EVIDENCE_ORIGINAL_NOT_READY", "Cannot generate derivatives before original upload completes.", 409);
@@ -1395,6 +1457,14 @@ export async function processMediaJob(db: DB, jobId: string) {
         [ev.id, meta.width ?? null, meta.height ?? null, meta.orientation ?? null],
       );
       resultMeta = { normalized_sha256: normVar.sha, thumbnail_sha256: thumbVar.sha, original_preserved: true };
+    } else if (ev.commercial_video || ev.browser_video) {
+      guard(ev.media_kind === "video" && origObj.declared_mime === "video/mp4",
+        "VIDEO_ORIGINAL_INVALID", "The original is not the required MP4 video.", 422);
+      resultMeta = await measureVideoOriginal(streamRes.body, ev.original_sha256, ev.commercial_video ?? undefined);
+      await db.query(`update media_evidence_records
+        set pixel_width=$2,pixel_height=$3,derivatives_ready=true,
+          processing_state=case when processing_state='quarantined' then 'quarantined' else 'ready' end,updated_at=now()
+        where id=$1`, [ev.id,resultMeta.width,resultMeta.height]);
     } else {
       // Bounded streaming hash + head inspection for large video files (zero full-file buffer in memory)
       const hasher = createHash("sha256");

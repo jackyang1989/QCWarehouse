@@ -660,6 +660,29 @@ test("PKG-6 Wave 37 (TASK-207 · E442–E444): Review & Pay, Commercial Snapshot
     }
   });
 
+  async function seedMeasurementArchive(referenceId: string) {
+    const { resolvePublishedMeasurementForProductType } = await import("../packages/core/measurement-templates");
+    const client = await pool.connect();
+    try {
+      const template = await resolvePublishedMeasurementForProductType(client,"t_shirt",null,false);
+      assert(template,"The reference-match fixture needs the published T-shirt measurement template.");
+      const values = Object.fromEntries(template.points
+        .filter(point => point.value_type==="numeric" && point.report_visible)
+        .map((point,index) => [point.point_id,40+index]));
+      assert(Object.keys(values).length>=5);
+      const label = `W37-BASELINE-${referenceId}`;
+      await client.query(`insert into golden_sample_benchmarks (
+        benchmark_code,org_id,item_id,reference_sample_id,category_slug,state,seal_code,archived_measurement_spec_hash,
+        measurement_snapshot,proposed_by,qa_approved_by,qa_approved_at,sealed_by,sealed_at,custody_receivable_settled
+      ) select $1,r.org_id,r.item_id,r.id,'apparel','active',$1,$2,$3::jsonb,
+        $4,reviewer.user_id,now(),$4,now(),true
+        from reference_samples r join user_emails reviewer on reviewer.normalized_email='reviewer@qcw.test' where r.id=$5`,
+      [label,createHash("sha256").update(JSON.stringify(values)).digest("hex"),JSON.stringify(values),receivingId,referenceId]);
+    } finally {
+      client.release();
+    }
+  }
+
   await t.test("T37-3: Atomic pre-payment revalidation blocks price drift, revoked capability, inactive category & invalid TASK-228A benchmark", async () => {
     // Seed an active Golden Sample benchmark on Customer A's item for apparel
     const refId = randomUUID();
@@ -671,6 +694,7 @@ test("PKG-6 Wave 37 (TASK-207 · E442–E444): Review & Pay, Commercial Snapshot
        ) VALUES ($1, $2, $3, 1, 'active', 'active', 'apparel', $4, $5, true, now() + interval '30 days', '{"spec_hash":"w37gs"}'::jsonb)`,
       [refId, customerA.orgId, itemId, receivingId, randomUUID()],
     );
+    await seedMeasurementArchive(refId);
 
     const cart2Res = await clientA.fetch("/me/commerce/carts", { ui_locale_at_creation: "zh-CN" }, "POST", 201);
     const cart2Id = cart2Res.body.cart.id;
@@ -1034,6 +1058,7 @@ test("PKG-6 Wave 37 (TASK-207 · E442–E444): Review & Pay, Commercial Snapshot
          ) VALUES ($1, $2, $3, 1, 'active', 'active', 'apparel', $4, $5, true, now() + interval '30 days', '{"spec_hash":"draft_gs"}'::jsonb)`,
         [refDraftId, customerA.orgId, draftItemId, receivingId, randomUUID()],
       );
+      await seedMeasurementArchive(refDraftId);
       const draftCartRes = await clientA.fetch("/me/commerce/carts", { ui_locale_at_creation: "en-US" }, "POST", 201);
       const draftCartId = draftCartRes.body.cart.id;
       await clientA.fetch(`/me/commerce/carts/${draftCartId}/service-groups`, {

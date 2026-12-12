@@ -1,3 +1,4 @@
+import type { CommercialVideoSlot } from "./commercial-video";
 import type { PricingLineItem } from "./pricing-engine";
 import { freezeCommercialPhotos } from "./commercial-photo";
 import { z } from "zod";
@@ -190,6 +191,10 @@ function computeCommercialFingerprint(
       terms_version_ids: [...termsVersionIds].sort(),
       customer_notes: customerNotes,
       groups: normalizedGroups,
+      ...(groups.some(group => group.commercial_videos?.length) ? {
+        commercial_videos: groups.filter(group => group.commercial_videos?.length)
+          .map(group => ({ group_id: group.group_id, scope: group.commercial_videos })),
+      } : {}),
       ...(groups.some(group => group.measurement_execution) ? {
         measurement_execution: groups.filter(group => group.measurement_execution)
           .map(group => ({ group_id: group.group_id, scope: group.measurement_execution })),
@@ -608,6 +613,7 @@ type FrozenGroupQuote = {
   subtotal_cents: number | null;
   priced_structure?: unknown[];
   measurement_execution?: PurchasedMeasurement;
+  commercial_videos?: CommercialVideoSlot[];
   weighing_execution?: PurchasedWeighing | null;
   visual_inspections?: PurchasedVisualInspection[];
   line_items?: PricingLineItem[];
@@ -684,6 +690,9 @@ function buildOrderLinePayload(
         ...(typeof mc.pricing_snapshot?.option_code === "string" ? { option_code: mc.pricing_snapshot.option_code } : {}),
         ...(billingUnit === "per_test_group" || billingUnit === "per_carton" ? { billing_unit: billingUnit } : {}),
         ...(mc.module_code === "M09" && photoPrice ? { billing_unit: photoPrice.billing_unit } : {}),
+        ...(mc.module_code === "M10" && summaryGroup.commercial_videos?.length ? { billing_unit: "per_video_duration_tier" } : {}),
+        ...(mc.module_code === "M02" && typeof mc.pricing_snapshot?.extra_points === "number" ?
+          { extra_points: mc.pricing_snapshot.extra_points } : {}),
         ...(scopedCoverages.has(mc.module_code) ? {
           option_code: scopedCoverages.get(mc.module_code)!.option_code,
           variant_allocations: scopedCoverages.get(mc.module_code)!.allocations,
@@ -698,6 +707,7 @@ function buildOrderLinePayload(
     ...(summaryGroup.weighing_execution !== undefined ? { weighing_execution: summaryGroup.weighing_execution } : {}),
     ...(summaryGroup.visual_inspections?.length ? { visual_inspections: summaryGroup.visual_inspections } : {}),
     ...(commercialPhotos.length ? { commercial_photos: commercialPhotos } : {}),
+    ...(summaryGroup.commercial_videos?.length ? { commercial_videos: summaryGroup.commercial_videos } : {}),
   };
   const snapshotLine = {
     category_id: tpl.category_id,

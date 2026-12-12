@@ -19,10 +19,16 @@ export type BrowserPhotoCommand = {
   device_id: string;
   source_type: string;
   evidence_purpose: string;
-  capture_params: { countdown_sec?: number };
+  capture_mode?: "photo" | "video";
+  capture_params: { countdown_sec?: number; max_duration_sec?: number };
+  commercial_video?: { max_size_bytes:number } | null;
 };
 
-export type BrowserPhotoState = { command: BrowserPhotoCommand; actualCapturedAt: string };
+export type BrowserPhotoState = {
+  command: BrowserPhotoCommand;
+  actualCapturedAt: string;
+  video?: { endedAt: string; durationMs: number };
+};
 type StoredBrowserPhoto = BrowserPhotoState & { scope: string };
 type IndexedCaptureRow = Omit<PersistedCaptureBlobMeta, "backend"> & {
   blob: Blob;

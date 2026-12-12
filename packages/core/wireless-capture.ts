@@ -1474,29 +1474,47 @@ export async function listBrowserRtcSignals(db: DB, actor: Actor, sessionId: str
   return { signals: result.rows };
 }
 
-export async function nextBrowserPhoto(db: DB, actor: Actor, sessionId: string) {
+type BrowserCaptureKind = "photo" | "video" | "both";
+
+export async function nextBrowserPhoto(db: DB, actor: Actor, sessionId: string, kind: BrowserCaptureKind = "photo") {
   await requireStaffPermission(db, actor, "capture_channel.control");
   const session = await assertSessionLiveAndAuthorized(db, actor, sessionId);
   const rows = (await db.query<{ id: string }>(
     `select id from capture_commands where device_id = $1 and control_lease_id = $2
-      and device_auth_generation = $3 and capture_mode = 'photo' and command_status = 'issued'
+      and device_auth_generation = $3 and command_status = 'issued'
+      and ((capture_mode='photo' and $4 in ('photo','both')) or
+        (capture_mode='video' and $4 in ('video','both') and capture_params @> '{"browser_video":true}'::jsonb))
       and (expires_at is null or expires_at > now()) order by server_issued_at, id limit 1`,
-    [session.device_id, session.control_lease_id, session.device_auth_generation])).rows;
+    [session.device_id, session.control_lease_id, session.device_auth_generation,kind])).rows;
   return { command_id: rows[0]?.id ?? null };
 }
 
-export async function claimBrowserPhoto(db: DB, actor: Actor, sessionId: string, commandId: string) {
+export async function claimBrowserPhoto(db: DB, actor: Actor, sessionId: string, commandId: string, kind: BrowserCaptureKind = "photo") {
   await requireStaffPermission(db, actor, "capture_channel.control");
   const session = await assertSessionLiveAndAuthorized(db, actor, sessionId);
   const result = await db.query<{ id: string; source_type: string; evidence_purpose: string; capture_params: unknown }>(
-    `select id, source_type, evidence_purpose, capture_params from capture_commands
-      where id = $1 and device_id = $2 and control_lease_id = $3 and device_auth_generation = $4
-        and capture_mode = 'photo' and command_status = 'issued' and (expires_at is null or expires_at > now())
-      for update`, [commandId, session.device_id, session.control_lease_id, session.device_auth_generation]);
+    `select id, source_type, evidence_purpose, capture_mode, capture_params,
+        frozen_business_snapshot->'commercial_video' commercial_video
+      from capture_commands where id = $1 and device_id = $2 and control_lease_id = $3 and device_auth_generation = $4
+        and ((capture_mode='photo' and $5 in ('photo','both')) or
+          (capture_mode='video' and $5 in ('video','both') and capture_params @> '{"browser_video":true}'::jsonb))
+        and command_status = 'issued' and (expires_at is null or expires_at > now())
+      for update`, [commandId, session.device_id, session.control_lease_id, session.device_auth_generation,kind]);
   const command = result.rows[0];
-  guard(command, "RECORD_CONFLICT", "This photo command is no longer available for capture.", 409);
+  guard(command, "RECORD_CONFLICT", "This capture command is no longer available.", 409);
   await recordCaptureCommandEvent(db, actor, commandId, { session_id: sessionId, event_type: "delivered", details: {} });
   return { ...command, device_id: session.device_id };
+}
+
+export async function browserRecordingStatus(db: DB, actor: Actor, sessionId: string, commandId: string) {
+  await requireStaffPermission(db,actor,"capture_channel.control");
+  const session = await assertSessionLiveAndAuthorized(db,actor,sessionId);
+  return one<{ stop_requested: boolean; cancelled: boolean }>(db,`select
+      exists(select 1 from capture_command_events e where e.command_id=c.id and e.event_type='recording_stop_requested') stop_requested,
+      (c.command_status in ('cancelled','failed','expired') or c.expires_at<=now()) cancelled
+    from capture_commands c where c.id=$1 and c.device_id=$2 and c.control_lease_id=$3 and c.device_auth_generation=$4
+      and c.capture_mode='video' and c.capture_params @> '{"browser_video":true}'::jsonb`,
+  [commandId,session.device_id,session.control_lease_id,session.device_auth_generation]);
 }
 
 export async function registerLocalPersistedCapture(
