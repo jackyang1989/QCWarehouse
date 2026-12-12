@@ -961,11 +961,46 @@ test("PKG-2 Wave 15 (TASK-187): Capture Commands, Truthful Time/Author, Async De
     const q=(await pool.query("select id from late_evidence_quarantine where payload->>'evidence_id'=$1",[recovered.evidence_id])).rows[0];
     await admin.fetch("/staff/dispatch/quarantined-evidence/"+q.id+"/resolve",
       {resolution:"accepted_preserving_author",note:"Must use original evidence review"},"POST",409);
+    // Historical setup: the former dispatcher stored an ordinary note at the
+    // JSON root, even when its subject was this same original. Neither row has
+    // a decision yet. Make both decisions through their authorized endpoints.
+    const oldNote = randomUUID();
+    await transaction(async db => {
+      await db.query(
+        `insert into late_evidence_quarantine(id,work_item_id,inspection_task_id,captured_by,device_id,
+           submitted_generation,current_generation_at_receipt,evidence_sha256,quarantine_reason,payload)
+         select $1,work_item_id,inspection_task_id,captured_by,device_id,submitted_generation,
+           current_generation_at_receipt,evidence_sha256,'LATE_AFTER_HANDOVER',payload
+         from late_evidence_quarantine where id=$2`,[oldNote,q.id]);
+      await db.query(
+        `insert into audit_events(actor_type,actor_id,action,entity_type,entity_id,after)
+         values('staff',$1,'late_evidence_quarantined','late_evidence_quarantine',$2,$3)`,
+        [inspUser.id,oldNote,{work_item_id:workItemId,reason:"LATE_AFTER_HANDOVER"}]);
+    });
+    const waiting=(await admin.fetch("/staff/dispatch/shift-handover?warehouse_id="+warehouseId)).recovery.rows;
+    const ordinary=waiting.find((r:{id:string})=>r.id===oldNote);
+    const original=waiting.find((r:{id:string})=>r.id===recovered.evidence_id);
+    assert.equal(ordinary.kind,"late");
+    assert.ok(!("payload" in ordinary));
+    assert.equal(original.kind,"media");
+    // This command records a separate supporting object, not the original
+    // inspection assignment. Never suggest the primary item's link or code.
+    assert.equal(original.inspection_task_id,null);
+    assert.equal(original.item_code,null);
+    assert.equal(original.can_accept,true);
     const review="/staff/evidence/"+recovered.evidence_id+"/resolve-quarantine";
     const decision={decision:"accept_preserving_author",note:"Verified isolated original command and SHA"};
     await reviewer.fetch(review,decision,"POST",403);
     const approved=await admin.fetch(review,decision);
     assert.equal(approved.evidence.capture_responsible_user_id,inspUser.id);
+    const disposition = async (id:string) => (await pool.query(
+      "select resolution_status from late_evidence_quarantine where id=$1",[id])).rows[0].resolution_status;
+    assert.equal(await disposition(q.id),"accepted_preserving_author");
+    assert.equal(await disposition(oldNote),"quarantined");
+    await admin.fetch("/staff/dispatch/quarantined-evidence/"+oldNote+"/resolve",
+      {resolution:"rejected_reshoot",note:"Separate note requires a new measurement"});
+    assert.equal(await disposition(oldNote),"rejected_reshoot");
+    assert.equal(await disposition(q.id),"accepted_preserving_author");
     await admin.fetch(review,decision,"POST",409);
     while(await workOnce()) {}
     assert.equal((await admin.fetch(verify,{evidence_id:recovered.evidence_id})).queue_state,"ready_verified");

@@ -644,6 +644,22 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   assert.equal((await inspector1.fetch(desk)).recovery.rows.length,0);
   assert.equal(lateSub.record.captured_by, inspector1Id);
 
+  // A caller's note may refer to a photo. A reference is not a media decision.
+  const note = { evidence_id: randomUUID(), capture_key: "handover-note" };
+  const withNote = await inspector1.fetch("/staff/dispatch/evidence-submit", {
+    work_item_id: wi.id, lease_token: lease1.lease_token, execution_generation: 1,
+    evidence_sha256: evidenceHash, item_key: "width", component: "main", payload: note,
+  }, "POST", 202);
+  const notePreview = (await admin.fetch(desk)).recovery.rows.find((q:{id:string})=>q.id===withNote.quarantine_id);
+  assert.equal(notePreview.kind,"late");
+  assert.equal(notePreview.can_accept,true);
+  assert.ok(!("payload" in notePreview));
+  assert.deepEqual((await pool.query("select payload from late_evidence_quarantine where id=$1",
+    [withNote.quarantine_id])).rows[0].payload, { submitted_note: note });
+  const sentBack = await admin.fetch(`/staff/dispatch/quarantined-evidence/${withNote.quarantine_id}/resolve`,
+    { resolution: "rejected_reshoot", note: "Note reviewed separately" });
+  assert.equal(sentBack.quarantined_evidence.resolution_status,"rejected_reshoot");
+
   // Admin inbox notified; resolve quarantine keeping captured_by immutable; DB trigger rejects captured_by mutation
   assert((await admin.fetch("/staff/me/notifications")).notifications.some((n: { template: string }) => n.template === "task.late_evidence_quarantined"));
   const resolved = (

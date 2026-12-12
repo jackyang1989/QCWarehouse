@@ -5,6 +5,7 @@ import { audit, event, guard, hash, lock, one, role, uuid, type Actor } from "./
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { handoverPreflight, requireHandoverScope, verifyHandoverObjects } from "./handover-preflight";
 import { inspectionTaskWarehouse } from "./inspection-queue";
+import { dispatchNoteSql } from "./quarantine-binding";
 import { assertItemsOutsideQuarantine } from "./storage";
 import {
   completeOpenTaskLaborEvents,
@@ -1576,7 +1577,8 @@ export async function submitEvidenceWithLease(
       input.evidence_sha256.toLowerCase(),
       input.item_key ?? null,
       input.component ?? null,
-      JSON.stringify(input.payload),
+      // User notes cannot declare a relationship to a quarantined original.
+      JSON.stringify({ submitted_note: input.payload }),
       reason,
     ],
   );
@@ -1638,15 +1640,18 @@ export async function resolveQuarantinedEvidence(
   input: z.infer<typeof quarantineResolveSchema>,
 ) {
   role(actor, ...ADMIN_ROLES);
-  const existing = await one<{ id:string;captured_by:string;resolution_status:string;work_item_id:string;warehouse_id:string;inspection_task_id:string|null;media:boolean }>(
+  const existing = await one<{ id:string;captured_by:string;resolution_status:string;work_item_id:string;warehouse_id:string;inspection_task_id:string|null;media:boolean;task_consistent:boolean }>(
     db,
     `select q.id,q.captured_by,q.resolution_status,q.work_item_id,w.warehouse_id,w.inspection_task_id,
-      (q.payload->>'evidence_id' is not null) media from late_evidence_quarantine q join dispatch_work_items w on w.id=q.work_item_id
+      q.inspection_task_id is not distinct from w.inspection_task_id task_consistent,
+      not ${dispatchNoteSql} media from late_evidence_quarantine q join dispatch_work_items w on w.id=q.work_item_id
       where q.id=$1 for update of q`,
     [quarantineId],
   );
   await requireHandoverScope(db,actor,{...existing,id:existing.work_item_id});
   guard(!existing.media,"MEDIA_REVIEW_REQUIRED","媒体原件必须通过证据隔离复核，不能只处理交接摘要。",409);
+  guard(existing.task_consistent || input.resolution === "rejected_reshoot",
+    "WORK_ITEM_TASK_MISMATCH", "原派工任务不一致，不能采纳。", 409);
   guard(existing.resolution_status === "quarantined", "ALREADY_RESOLVED", "Quarantined evidence was already resolved.", 409);
 
   // NOTE: captured_by is protected by trigger quarantine_author_immutable

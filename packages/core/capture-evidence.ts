@@ -8,6 +8,7 @@ import type { DB } from "../db";
 import { audit, guard, lock, one, organization, Problem, role, uuid, type Actor } from "./common";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { inspectionTaskWarehouse } from "./inspection-queue";
+import { originalMediaIntactSql, resolveMediaQuarantineMirror } from "./quarantine-binding";
 import { resolveConfiguredWriteProvider } from "./storage-hub";
 import {
   abortStorageUpload,
@@ -661,7 +662,7 @@ export async function cancelCaptureCommand(
 }
 
 // Transporting an original must not issue a new camera command or reassign its author.
-async function verifyCaptureScope(db:DB,actor:Actor,warehouseId:string|null,commandId:string|null) {
+async function verifyCaptureScope(db:DB,actor:Actor,warehouseId:string|null,commandId:string|null,accepting=false) {
   if(actor.kind!=="staff") return;
   if(warehouseId) await assertWarehouseAccess(db,actor,warehouseId);
   if(!commandId) return;
@@ -675,7 +676,12 @@ async function verifyCaptureScope(db:DB,actor:Actor,warehouseId:string|null,comm
   const taskId=context.inspection_task_id??context.work_task;
   if(taskId) {
     const actual=await inspectionTaskWarehouse(db,taskId,actor);
-    guard(!actual||actual===warehouseId,"WAREHOUSE_SCOPE_DENIED","任务与证据不在同一仓。",403);
+    if(accepting) {
+      guard(!context.work_item_id||context.work_task===context.inspection_task_id,
+        "WORK_ITEM_TASK_MISMATCH","原拍摄指令与派工任务不一致，不能采纳。",409);
+      guard(actual!==null,"WAREHOUSE_SCOPE_DENIED","未核实原任务所属仓，不能采纳。",403);
+    }
+    guard(actual===null||actual===warehouseId,"WAREHOUSE_SCOPE_DENIED","任务与证据不在同一仓。",403);
   }
 }
 
@@ -1187,6 +1193,7 @@ export async function completeEvidenceUpload(
        returning *`,
       [ev.id, qReasons.join("; ")],
     );
+    const mirrorId = cmd?.work_item_id ? uuid() : null;
     if (cmd?.work_item_id) {
       const wiCurr = (
         await db.query<{ execution_generation: number }>(
@@ -1201,7 +1208,7 @@ export async function completeEvidenceUpload(
            quarantine_reason, payload
          ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)`,
         [
-          uuid(),
+          mirrorId,
           cmd.work_item_id,
           cmd.inspection_task_id,
           ev.capture_responsible_user_id ?? ev.uploader_user_id,
@@ -1214,7 +1221,9 @@ export async function completeEvidenceUpload(
         ],
       );
     }
-    await audit(db, actor, "evidence_late_quarantined", "media_evidence_records", ev.id, { reasons: qReasons });
+    await audit(db, actor, "evidence_late_quarantined", "media_evidence_records", ev.id, {
+      reasons: qReasons, quarantine_id: mirrorId,
+    });
     return {
       quarantined: true,
       late_quarantined: true,
@@ -1789,7 +1798,7 @@ export async function resolveQuarantinedEvidenceRecord(
     "select id, capture_key, processing_state, original_ready, media_kind, warehouse_id, command_id, capture_responsible_user_id, quarantine_reason from media_evidence_records where id = $1 for update",
     [evidenceId],
   );
-  await verifyCaptureScope(db,actor,ev.warehouse_id,ev.command_id);
+  await verifyCaptureScope(db,actor,ev.warehouse_id,ev.command_id,input.decision==="accept_preserving_author");
   if(!ev.warehouse_id) guard(await resolveScopedWarehouses(db,actor)===null,"WAREHOUSE_SCOPE_DENIED","无法核实原件所属仓。",403);
   const recovered=(await db.query(
     `select 1 from capture_local_upload_queue_items q
@@ -1806,14 +1815,7 @@ export async function resolveQuarantinedEvidenceRecord(
       ev.original_ready && (await db.query(
         `select 1 from media_evidence_records e join storage_objects s on s.id=e.original_object_id
           left join capture_commands c on c.id=e.command_id
-          where e.id=$1 and e.server_verified_at is not null and s.status='ready'
-          and s.verified_sha256=e.original_sha256 and s.size_bytes=e.original_size_bytes
-          and (e.command_id is null or (c.capture_responsible_user_id=e.capture_responsible_user_id
-            and c.device_id is not distinct from e.device_id and c.warehouse_id is not distinct from e.warehouse_id))
-          and not exists(select 1 from capture_local_upload_queue_items q where q.capture_key=e.capture_key and
-            (q.expected_sha256<>e.original_sha256 or q.file_size_bytes<>e.original_size_bytes or q.warehouse_id is distinct from e.warehouse_id
-              or q.device_id is distinct from e.device_id or q.command_id is distinct from e.command_id
-              or q.created_by is distinct from e.capture_responsible_user_id))`,[ev.id])).rowCount,
+          where e.id=$1 and ${originalMediaIntactSql}`,[ev.id])).rowCount,
       "INTEGRITY_QUARANTINED_CANNOT_ACCEPT",
       "SHA-256 or magic-byte corrupted files cannot be accepted into production evidence.",
       409,
@@ -1832,12 +1834,7 @@ export async function resolveQuarantinedEvidenceRecord(
     if (ev.media_kind === "photo" || ev.media_kind === "video") {
       job = await enqueueMediaProcessingJob(db, ev.id, ev.media_kind === "photo" ? "image_derivatives" : "video_probe_poster");
     }
-    await db.query(
-      `update late_evidence_quarantine
-       set resolution_status = 'accepted_preserving_author', resolved_by = $2, resolved_at = now(), resolution_note = $3
-       where payload->>'evidence_id' = $1 and resolution_status = 'quarantined'`,
-      [ev.id, actor.id, input.note],
-    );
+    await resolveMediaQuarantineMirror(db, ev.id, actor.id, "accepted_preserving_author", input.note);
     // Acceptance is not device cleanup or proof that derivatives are ready.
     await db.query(`update capture_local_upload_queue_items set queue_state='server_verifying',updated_at=now()
       where evidence_id=$1 and queue_state='quarantined'`,[ev.id]);
@@ -1858,12 +1855,7 @@ export async function resolveQuarantinedEvidenceRecord(
      returning *`,
     [ev.id],
   );
-  await db.query(
-    `update late_evidence_quarantine
-     set resolution_status = 'rejected_reshoot', resolved_by = $2, resolved_at = now(), resolution_note = $3
-     where payload->>'evidence_id' = $1 and resolution_status = 'quarantined'`,
-    [ev.id, actor.id, input.note],
-  );
+  await resolveMediaQuarantineMirror(db, ev.id, actor.id, "rejected_reshoot", input.note);
   await audit(db, actor, "evidence_quarantine_rejected", "media_evidence_records", ev.id, { note: input.note });
   return { evidence: rejected, processing_job: null };
 }
