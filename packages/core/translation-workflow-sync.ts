@@ -1,6 +1,22 @@
 import type { DB } from "../db";
 import { uuid } from "./common";
-import { categoryLabelEntity, categoryLabelField } from "./category-label-source";
+import { categoryLabelEntity, categoryDispatchBlock } from "./category-label-source";
+
+// Only close the placeholder owned by this exact job. A newer manual draft,
+// an approved name and previously displayed candidates do not belong to it.
+export async function closeCategoryTranslationFields(db:DB, jobId:string, code:string) {
+  const stale=code==="CATEGORY_SOURCE_CHANGED";
+  await db.query(`update i18n_dynamic_translations set
+    status=case when $3::boolean then 'stale' else 'failed' end,
+    candidate_status=case when $3::boolean then 'stale_candidate' else candidate_status end,
+    updated_at=now() where entity_type=$1 and ai_job_id=$2 and translated_text is null
+      and status in ('queued','failed')`,[categoryLabelEntity,jobId,stale]);
+  const items=await db.query(`update translation_batch_run_items set
+     status=case when $2::boolean then 'stale_candidate' when $3='BATCH_CANCELLED' then 'cancelled' else 'failed' end,
+     error_code=$3,error_summary='Catalog translation was not applied.',updated_at=now()
+     where ai_job_id=$1 and status in ('queued','running','paused','failed') returning batch_id`,[jobId,stale,code]);
+  for(const {batch_id} of items.rows) await recomputeBatchRunStatus(db,batch_id);
+}
 
 /**
  * Synchronizes terminal/item outcomes of an executed `ai_translation_jobs` run back into:
@@ -28,7 +44,7 @@ export async function syncCompletedTranslationJobToDynamicFields(db: DB, jobId: 
       requires_human_confirmation: boolean;
     }>(
       `select j.id, j.tenant_scope_key, j.purpose_code, j.source_locale, j.target_locale,
-              j.entity_type, j.entity_id, j.status, j.created_by, j.created_at,
+              j.entity_type, j.entity_id, j.status, j.created_by, j.created_at, j.cost_center, j.route_version_id, j.prompt_version_id,
               j.last_error_code, j.last_error_summary, r.requires_human_confirmation
        from ai_translation_jobs j
        join ai_purpose_routes r on r.id = j.route_version_id
@@ -42,6 +58,13 @@ export async function syncCompletedTranslationJobToDynamicFields(db: DB, jobId: 
   if (job.tenant_scope_key !== "internal:staff") return;
   if (job.purpose_code === "SUPPORT_INBOUND_TRANSLATE" || job.purpose_code === "SUPPORT_OUTBOUND_TRANSLATE") return;
 
+  if(job.entity_type===categoryLabelEntity) {
+    const blocked=await categoryDispatchBlock(db,job);
+    if(blocked && blocked!=="BATCH_PAUSED") {
+      await closeCategoryTranslationFields(db,job.id,blocked);
+      return;
+    }
+  }
   const batchItemsExist =
     (
       await db.query<{ yes: boolean }>(
@@ -96,26 +119,6 @@ export async function syncCompletedTranslationJobToDynamicFields(db: DB, jobId: 
       )
     ).rows[0];
     if (batchItem) impactedBatchIds.add(batchItem.batch_id);
-
-    if (job.entity_type===categoryLabelEntity) {
-      const open = await db.query(
-        `select id from category_label_drafts where id=$1 and state='draft'
-           and source_locale=$2 and source_revision=$3 and source_text=$4 and source_hash=$5 for update`,
-        [job.entity_id,job.source_locale,ji.source_revision,ji.source_text,ji.source_hash]);
-      if(!open.rowCount || ji.field_id!==categoryLabelField ||
-          job.target_locale!==(job.source_locale==="zh-CN"?"en-US":"zh-CN")) {
-        // Keep the job receipt, never its late candidate text, on the old draft.
-        // A separately approved human translation or a published name is immutable here.
-        await db.query(`update i18n_dynamic_translations set status='stale',candidate_status='stale_candidate',
-            updated_at=now() where entity_type=$1 and entity_id=$2 and ai_job_item_id=$3
-            and status='queued' and translated_text is null`,[job.entity_type,job.entity_id,ji.id]);
-        if(batchItem && batchItem.batch_status!=="cancelled") {
-          await db.query(`update translation_batch_run_items set status='stale_candidate',updated_at=now()
-            where id=$1 and status in ('queued','running','paused')`,[batchItem.id]);
-        }
-        continue;
-      }
-    }
 
     const latestDyn = (
       await db.query<{

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { DB } from "../db";
-import { canReadCategoryLabels, categoryLabelEntity, checkCategoryLabelSource, checkCategoryLabelTarget } from "./category-label-source";
+import { canReadCategoryLabels, categoryLabelEntity, categoryTranslationCovered,
+  checkCategoryLabelSource, checkCategoryLabelTarget, independentGlossaryReviewer } from "./category-label-source";
 import { AI_PURPOSE_CODES, type AiPurposeCode } from "./ai-contract";
 import { estimateCallMaxCents, type AiInstanceRow, type AiRateRow } from "./ai-service";
 import { enqueueTranslationJob } from "./ai-translation-service";
@@ -151,11 +152,12 @@ export async function requestFieldOrFormTranslation(
 ) {
   role(actor, ...WORKFLOW_TRANSLATOR_ROLES);
   const input = requestTranslationSchema.parse(rawBody);
+  let categoryAuthor:string|undefined;
   if(input.entity_type===categoryLabelEntity) {
     guard(input.purpose_code==="KNOWLEDGE_TRANSLATION_DRAFT" && input.cost_center==="operating_expense"
       && !input.fields.some(f=>f.placeholders.length),
       "INVALID_REQUEST","Category names require a catalog translation without placeholders.",422);
-    await checkCategoryLabelSource(db,actor,input.entity_id,input.source_locale,input.target_locale,input.fields);
+    categoryAuthor=(await checkCategoryLabelSource(db,actor,input.entity_id,input.source_locale,input.target_locale,input.fields)).author;
   }
   const srcLoc = assertEnabledLocale(input.source_locale);
   const tgtLoc = assertEnabledLocale(input.target_locale);
@@ -225,6 +227,11 @@ export async function requestFieldOrFormTranslation(
       ["human_draft", "pending_review", "approved", "published"].includes(String(latest!.status));
     const isProtectedForAutoOverwrite = isHumanLocked || sameSourceHumanProtected;
 
+    if(categoryAuthor && (input.mode==="auto_blur" || input.mode==="whole_form") &&
+        await categoryTranslationCovered(db,input.entity_id,tgtLoc,srcHash)) {
+      skippedProtected.push({field_key:f.field_key, reason:"existing_or_queued",status:latest?.status});
+      continue;
+    }
     if (input.mode === "auto_blur" && latest) {
       if (
         isProtectedForAutoOverwrite ||
@@ -251,7 +258,9 @@ export async function requestFieldOrFormTranslation(
              source_locale, source_revision, source_hash, source_text, translated_text,
              status, translator_kind, human_locked, purpose_code, glossary_matched,
              created_by, approved_by, approved_at, updated_by
-           ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'approved','human',false,$12,$13::jsonb,$14,$15,now(),$14)
+           ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
+             case when $15::uuid is null then 'pending_review' else 'approved' end,'human',false,$12,$13::jsonb,$14,$15,
+             case when $15::uuid is not null then now() end,$14)
            returning *`,
           [
             uuid(),
@@ -268,7 +277,7 @@ export async function requestFieldOrFormTranslation(
             input.purpose_code,
             JSON.stringify(matched),
             actor.id,
-            exact.approved_by ?? actor.id,
+            independentGlossaryReviewer(exact.approved_by,categoryAuthor,actor.id),
           ],
         );
         glossaryApplied.push({ field_key: f.field_key, translation_id: inserted.id, term_key: exact.term_key });
@@ -556,6 +565,13 @@ export async function applyTranslationCandidate(
   }
 
   const nextText = input.edited_text ?? target.candidate_text;
+  if(target.entity_type===categoryLabelEntity) {
+    guard(input.expected_revision===target.revision && target.candidate_status==="pending_apply" &&
+      target.candidate_source_hash===target.source_hash && target.candidate_source_revision===target.source_revision,
+      "STALE_TRANSLATION_CANDIDATE","Use the candidate on the current category version.",409);
+    guard(typeof nextText==="string" && nextText.trim().length>0 && nextText.trim().length<=100 && !/[<>\r\n]/.test(nextText),
+      "INVALID_REQUEST","Enter a valid category name of 100 characters or fewer.",422);
+  }
   guard(Boolean(nextText && String(nextText).trim()), "INVALID_REQUEST", "No candidate or edited text available to apply.", 422);
 
   if (!input.edited_text) {
@@ -589,7 +605,8 @@ export async function applyTranslationCandidate(
     : isHumanEdit
       ? "human_draft"
       : "machine_draft";
-  const nextHumanLocked = input.lock_human ?? (isHumanEdit ? true : Boolean(latest.human_locked));
+  const nextHumanLocked = target.entity_type===categoryLabelEntity && latest.human_locked
+    ? true : input.lock_human ?? (isHumanEdit ? true : Boolean(latest.human_locked));
 
   const newRow = await one(
     db,
@@ -793,6 +810,7 @@ type BatchCandidateItem = {
   source_text: string;
   expected_target_revision: number | null;
   glossary_match: GlossaryRow | null;
+  category_author?: string;
 };
 
 async function collectBatchCandidates(
@@ -863,9 +881,11 @@ async function collectBatchCandidates(
 
   // Lock category drafts in a stable order before accepting any explicit or
   // inferred batch payload. Other domains retain their own selection logic.
+  const categoryAuthors=new Map<string,string>();
+  const seenCategories=new Set<string>();
   for(const row of rawItems.filter(r=>r.entity_type===categoryLabelEntity).sort((a,b)=>a.entity_id.localeCompare(b.entity_id))) {
     guard(input.purpose_code==="KNOWLEDGE_TRANSLATION_DRAFT","INVALID_REQUEST","Wrong category translation purpose.",422);
-    await checkCategoryLabelSource(db,actor,row.entity_id,srcLoc,tgtLoc,[row]);
+    categoryAuthors.set(row.entity_id,(await checkCategoryLabelSource(db,actor,row.entity_id,srcLoc,tgtLoc,[row])).author);
   }
   const queuedItems: BatchCandidateItem[] = [];
   let skippedProtected = 0;
@@ -874,6 +894,13 @@ async function collectBatchCandidates(
 
   for (const it of rawItems) {
     const srcHash = hash(it.source_text);
+    if(it.entity_type===categoryLabelEntity) {
+      if(seenCategories.has(it.entity_id) || await categoryTranslationCovered(db,it.entity_id,tgtLoc,srcHash)) {
+        skippedProtected++;
+        continue;
+      }
+      seenCategories.add(it.entity_id);
+    }
     const latest = (
       await db.query<{
         revision: number;
@@ -914,6 +941,7 @@ async function collectBatchCandidates(
       source_hash: srcHash,
       expected_target_revision: latest ? latest.revision : null,
       glossary_match: exact,
+      category_author:it.entity_type===categoryLabelEntity?categoryAuthors.get(it.entity_id):undefined,
     });
   }
 
@@ -1025,8 +1053,11 @@ async function enqueueBatchItemChunks(params: {
       chunkIndex += 1;
       const chunk = list.slice(i, i + 10);
       const first = chunk[0]!;
-      if(first.entity_type===categoryLabelEntity && params.mode==="retry_update")
+      if(first.entity_type===categoryLabelEntity && params.mode==="retry_update") {
         await checkCategoryLabelSource(params.db,params.actor,first.entity_id,params.srcLoc,params.tgtLoc,chunk);
+        guard(!await categoryTranslationCovered(params.db,first.entity_id,params.tgtLoc,first.source_hash),
+          "VERSION_CONFLICT","A translation or another job already covers this category.",409);
+      }
       const enq = await enqueueTranslationJob(params.db, params.actor, {
         idempotency_key: `${params.keyPrefix}:chunk-${chunkIndex}`,
         purpose_code: params.purposeCode,
@@ -1177,7 +1208,9 @@ export async function createTranslationBatch(db: DB, actor: Actor, rawBody: Reco
          id, entity_type, entity_id, field_key, locale, revision,
          source_locale, source_revision, source_hash, source_text, translated_text,
          status, translator_kind, human_locked, purpose_code, created_by, approved_by, approved_at, updated_by
-       ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'approved','human',false,$12,$13,$14,now(),$13)`,
+       ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
+         case when $14::uuid is null then 'pending_review' else 'approved' end,'human',false,$12,$13,$14,
+         case when $14::uuid is not null then now() end,$13)`,
       [
         appliedId,
         gItem.entity_type,
@@ -1192,7 +1225,7 @@ export async function createTranslationBatch(db: DB, actor: Actor, rawBody: Reco
         gItem.glossary_match!.target_term,
         input.purpose_code,
         actor.id,
-        gItem.glossary_match!.approved_by ?? actor.id,
+        independentGlossaryReviewer(gItem.glossary_match!.approved_by,gItem.category_author,actor.id),
       ],
     );
     await db.query(

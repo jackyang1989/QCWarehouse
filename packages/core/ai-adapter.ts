@@ -188,6 +188,7 @@ async function safeAiFetch(
   init: RequestInit,
   timeoutMs: number,
   bodyObject?: Record<string, unknown>,
+  beforeSend?: () => Promise<boolean>,
 ): Promise<Response> {
   const parsedBase = await assertSafeAiBaseUrlDns(baseUrl, adapterType);
   const normalizedBase = parsedBase.toString().replace(/\/+$/, "");
@@ -196,6 +197,15 @@ async function safeAiFetch(
 
   if (bodyObject) {
     assertNoBusinessToolsInPayload(bodyObject);
+  }
+
+  // DNS and payload validation may yield. Check scoped, asynchronous work
+  // at the last controllable point, before starting the provider timeout.
+  if (beforeSend) {
+    let allowed: boolean;
+    try { allowed = await beforeSend(); }
+    catch { throw new Problem("AI_DISPATCH_CHECK_FAILED", "Could not confirm permission to send this request.",503); }
+    if (!allowed) throw new Problem("AI_DISPATCH_STOPPED", "The queued request is no longer authorized.",409);
   }
 
   const ctrl = new AbortController();
@@ -428,6 +438,7 @@ export async function executeStructuredTranslationCall(
     supportsStructuredOutput: boolean;
     supportsJsonObject: boolean;
     systemPrompt?: string;
+    beforeSend?: () => Promise<boolean>;
   },
 ): Promise<StructuredTranslationCallResult> {
   for (const item of params.items) {
@@ -507,6 +518,7 @@ export async function executeStructuredTranslationCall(
       },
       cfg.timeoutMs,
       bodyObj,
+      params.beforeSend,
     );
     const durationMs = Date.now() - started;
     const reqId = res.headers.get("x-request-id");
@@ -711,7 +723,7 @@ export async function executeStructuredTranslationCall(
   } catch (err) {
     const durationMs = Date.now() - started;
     if (err instanceof Problem) {
-      if (["AI_ENDPOINT_UNSAFE", "AI_REDIRECT_FORBIDDEN", "AI_BUSINESS_TOOL_FORBIDDEN"].includes(err.code)) {
+      if (["AI_ENDPOINT_UNSAFE", "AI_REDIRECT_FORBIDDEN", "AI_BUSINESS_TOOL_FORBIDDEN", "AI_DISPATCH_STOPPED", "AI_DISPATCH_CHECK_FAILED"].includes(err.code)) {
         throw err;
       }
       if (err.code === "AI_TIMEOUT_UNKNOWN") {

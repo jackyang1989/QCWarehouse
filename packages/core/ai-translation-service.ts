@@ -27,8 +27,8 @@ import {
 import { requireStaffMfa } from "./auth";
 import { audit, guard, hash, one, Problem, role, uuid, type Actor } from "./common";
 import { assertEnabledLocale } from "./locale-contract";
-import { syncCompletedTranslationJobToDynamicFields } from "./translation-workflow-sync";
-import { categoryLabelEntity, canReadCategoryLabels, checkCategoryLabelSource } from "./category-label-source";
+import { closeCategoryTranslationFields, syncCompletedTranslationJobToDynamicFields } from "./translation-workflow-sync";
+import { categoryDispatchBlock, categoryLabelEntity, categoryTranslationCovered, canReadCategoryLabels, checkCategoryLabelSource } from "./category-label-source";
 
 export const createPromptDraftSchema = z.object({
   purpose_code: z.enum(AI_PURPOSE_CODES),
@@ -1297,6 +1297,20 @@ async function failTranslationExecutionOnException(params: {
   });
 }
 
+async function stopCatalogJob(db:DB, jobId:string, code:string, sent:number) {
+  const state=code==="PERMISSION_REVOKED" || code==="BATCH_CANCELLED" ? "cancelled"
+    : code==="CATEGORY_SOURCE_CHANGED" ? "stale" : "failed";
+  await db.query(`update ai_translation_jobs set status=$2,last_error_code=$3,
+    last_error_summary='Catalog translation stopped before dispatch.',
+    provider_calls=provider_calls+$4,lease_token=null,lease_owner=null,lease_expires_at=null,
+    completed_at=now(),updated_at=now() where id=$1 and entity_type=$5`,[jobId,state,code,sent,categoryLabelEntity]);
+  await db.query(`update ai_translation_job_items set status=$2,updated_at=now()
+    where job_id=$1 and status in ('queued','failed')`,[jobId,state]);
+  await closeCategoryTranslationFields(db,jobId,code);
+  await audit(db,null,"category_translation_dispatch_stopped","ai_translation_jobs",jobId,{code,sent});
+  return {skip:true as const,status:state,error_code:code};
+}
+
 export async function processTranslationJob(jobId: string, workerOwner = "worker-main") {
   const prep = await transaction(async (db) => {
     const job = (
@@ -1347,6 +1361,14 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
       return { skip: true as const, cancelled: true };
     }
 
+    // Before touching the cache or reserving budget, validate the creator,
+    // approved route and one immutable source of this particular category.
+    if(job.entity_type===categoryLabelEntity && parentBatchStatus!=="paused") {
+      const code=await categoryDispatchBlock(db,job);
+      if(code) return stopCatalogJob(db,job.id,code,0);
+      if(Number(job.attempts)>=Number(job.max_attempts))
+        return stopCatalogJob(db,job.id,"AI_JOB_MAX_ATTEMPTS_EXCEEDED",0);
+    }
     if (parentBatchStatus === "paused") {
       await db.query(
         "update ai_translation_jobs set status = 'retry_wait', updated_at = now() where id = $1",
@@ -1637,6 +1659,41 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     primaryReservationId,
   } = prep;
 
+  // The adapter invokes this after URL/credential-safety checks and before fetch.
+  // Commit the short authorization transaction first; never hold it over I/O.
+  // A fallback has exactly one actual call already accounted for in ai_invocations.
+  const checkDispatch = (reservationId:string, sent:number, unavailable=false) =>
+    transaction(async db=>{
+      const current=(await db.query(`select *,lease_expires_at>now() as lease_live from ai_translation_jobs
+        where id=$1 and entity_type=$2 and status='running' and lease_token=$3 for update`,
+        [job.id,categoryLabelEntity,prep.leaseToken])).rows[0];
+      const blocked=!current?.lease_live ? "AI_LEASE_EXPIRED"
+        : unavailable ? "AI_DISPATCH_CHECK_FAILED"
+        : current.entity_id!==job.entity_id || current.created_by!==job.created_by ||
+          current.route_version_id!==job.route_version_id || current.prompt_version_id!==job.prompt_version_id ||
+          current.target_locale!==job.target_locale || current.source_locale!==job.source_locale
+          ? "CATEGORY_SOURCE_CHANGED" : await categoryDispatchBlock(db,current,uncachedItems);
+      if(!blocked) return true;
+      await db.query(`update ai_budget_reservations set status='released',settled_cents=0,settled_at=now()
+        where id=$1 and status='reserved'`,[reservationId]);
+      if(current) {
+        if(blocked==="BATCH_PAUSED") {
+          await db.query(`update ai_translation_jobs set status='retry_wait',lease_token=null,lease_owner=null,
+            lease_expires_at=null,provider_calls=provider_calls+$2,updated_at=now() where id=$1`,[job.id,sent]);
+        } else await stopCatalogJob(db,job.id,blocked,sent);
+      }
+      return false;
+    });
+  const dispatchGuard = (reservationId:string,sent:number) => job.entity_type===categoryLabelEntity
+    ? () => checkDispatch(reservationId,sent) : undefined;
+  const notDispatched = async (err:unknown,reservationId:string,sent:number)=>{
+    if(job.entity_type!==categoryLabelEntity || !(err instanceof Problem)) return false;
+    if(err.code==="AI_DISPATCH_STOPPED") return true;
+    if(err.code!=="AI_DISPATCH_CHECK_FAILED") return false;
+    await checkDispatch(reservationId,sent,true);
+    return true;
+  };
+
   const callInputItems = uncachedItems.map((it) => ({
     field_id: String(it.field_id),
     source_text: String(it.source_text),
@@ -1651,6 +1708,7 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
 
   try {
     callResult = await executeStructuredTranslationCall(primaryEndpoint.cfg, {
+      beforeSend: dispatchGuard(primaryReservationId,0),
       requestedModelId: primaryEndpoint.model.requested_model_id,
       sourceLocale: job.source_locale,
       targetLocale: job.target_locale,
@@ -1662,6 +1720,7 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
       systemPrompt,
     });
   } catch (err) {
+    if(await notDispatched(err,primaryReservationId,0)) return {skip:true as const};
     return failTranslationExecutionOnException({
       err,
       job,
@@ -1759,6 +1818,7 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
       usedFallback = true;
       attemptedProviderCalls = 2;
       callResult = await executeStructuredTranslationCall(usedEndpoint.cfg, {
+        beforeSend: dispatchGuard(usedReservationId,1),
         requestedModelId: usedEndpoint.model.requested_model_id,
         sourceLocale: job.source_locale,
         targetLocale: job.target_locale,
@@ -1770,6 +1830,7 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
         systemPrompt,
       });
     } catch (err) {
+      if(fbReservationId && await notDispatched(err,fbReservationId,1)) return {skip:true as const};
       return failTranslationExecutionOnException({
         err,
         job,
@@ -1863,6 +1924,23 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
         callResult.durationMs,
       ],
     );
+
+    // The request really went out: preserve invocation, usage and settlement,
+    // even if the source or employee changed while the provider was running.
+    // Do not feed a late result into either the shared cache or a newer draft.
+    if(job.entity_type===categoryLabelEntity && callResult.ok) {
+      const blocked=await categoryDispatchBlock(db,job,uncachedItems);
+      if(blocked && blocked!=="BATCH_PAUSED") {
+        await db.query(`update ai_translation_job_items set status='stale',invocation_id=$2,
+          updated_at=now() where job_id=$1 and status in ('queued','failed')`,[job.id,inv.id]);
+        await db.query(`update ai_translation_jobs set status='stale',used_fallback_route=$2,
+          provider_calls=provider_calls+$3,last_error_code=$4,last_error_summary='Late category translation not applied.',
+          lease_token=null,lease_owner=null,lease_expires_at=null,completed_at=now(),updated_at=now() where id=$1`,
+          [job.id,usedFallback,attemptedProviderCalls,blocked]);
+        await closeCategoryTranslationFields(db,job.id,blocked);
+        return {skip:false,status:"stale",invocation_id:inv.id};
+      }
+    }
 
     let rejectedCount = 0;
     let needsReviewCount = cachedNeedsReviewCount;
@@ -2088,6 +2166,15 @@ export async function retryTranslationJob(
   role(actor, "super_admin", "support", "template_admin", "reviewer");
   const input = retryTranslationJobSchema.parse(rawBody);
   await guardCatalogJob(db,actor,jobId,true);
+  const catalogJob=(await db.query("select * from ai_translation_jobs where id=$1 and entity_type=$2",
+    [jobId,categoryLabelEntity])).rows[0];
+  if(catalogJob) {
+    guard(!await categoryDispatchBlock(db,catalogJob),"VERSION_CONFLICT",
+      "The original catalog job is no longer eligible for retry.",409);
+    const item=await one<{source_hash:string}>(db,"select source_hash from ai_translation_job_items where job_id=$1",[jobId]);
+    guard(!await categoryTranslationCovered(db,catalogJob.entity_id,catalogJob.target_locale,item.source_hash,jobId),
+      "VERSION_CONFLICT","A translation or another job already covers this category.",409);
+  }
   const job = await one<{ id: string; status: string; purpose_code: string; attempts: number; max_attempts: number }>(
     db,
     "select id, status, purpose_code, attempts, max_attempts from ai_translation_jobs where id = $1 for update",

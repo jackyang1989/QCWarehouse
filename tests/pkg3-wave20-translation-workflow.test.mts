@@ -36,6 +36,12 @@ function sha256(value: string): string {
 
 let aiCallCount = 0;
 let failFields = new Set<string>();
+let failPrimary = false;
+let fallbackCalls = 0;
+// One-shot actions after the isolated adapter has actually received a request.
+// The HTTP request itself, not a database status edit, marks the in-flight boundary.
+let duringCatalogCall: (()=>Promise<void>) | undefined;
+let callbackError: unknown;
 
 const aiServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -54,7 +60,14 @@ const aiServer = createServer(async (req: IncomingMessage, res: ServerResponse) 
   const srcItems = Array.isArray(userJson.untrusted_items) ? userJson.untrusted_items : [];
   const tgtLoc = String(userJson.target_locale ?? "en-US");
 
-  const shouldFailAll = srcItems.some((it: any) => failFields.has(String(it.field_id)));
+  const fallback=url.pathname.startsWith("/fallback/");
+  if(fallback) fallbackCalls++;
+  if(duringCatalogCall && srcItems.some((it:any)=>it.field_id==="display_name")) {
+    const edit=duringCatalogCall;
+    duringCatalogCall=undefined;
+    try { await edit(); } catch(error) { callbackError=error; }
+  }
+  const shouldFailAll = (failPrimary && !fallback) || srcItems.some((it: any) => failFields.has(String(it.field_id)));
   if (shouldFailAll) {
     res.writeHead(500, { "content-type": "application/json", "x-request-id": "req_w20_500" });
     res.end(JSON.stringify({ error: { message: "Simulated provider failure for retry test" } }));
@@ -1115,6 +1128,37 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     assert.equal(history[2].en,first.label); assert.equal(history[2].zh,first.label_zh);
   });
 
+  const categoryInput=(slug:string,source_text:string,auto_fill=true)=>({
+    slug,base_revision:0,source_locale:"zh-CN",source_text,auto_fill,
+  });
+  const categoryItem=(id:string,source_text:string)=>({
+    entity_type:entity,entity_id:id,field_key:"display_name",source_revision:1,source_text,
+  });
+  const categoryBatch=(client:Client,id:string,text:string,extra={})=>
+    client.fetch(actions+"/batches",{idempotency_key:randomUUID(),items:[categoryItem(id,text)],...extra},"POST",201);
+  const expectSkip=async (id:string,text:string,extra={})=>{
+    const preview=await tplAdmin.fetch(actions+"/batches/preview",{items:[categoryItem(id,text)],...extra});
+    assert.equal(preview.total_to_process,0);
+    assert.equal(preview.skipped_protected_items,1);
+    const duplicate=await categoryBatch(tplAdmin,id,text,extra);
+    assert.equal(duplicate.batch.skipped_protected_items,1);
+    assert.equal(duplicate.items.length,0);
+  };
+  const jobReceipt=async (id:string)=>(await pool.query(`select j.status,j.last_error_code,j.created_by,
+      j.provider_calls,j.used_fallback_route,i.status item_status,i.candidate_text,
+      (select count(*)::int from ai_invocations v where v.logical_task_id=j.id) as calls,
+      (select count(*)::int from ai_budget_reservations b where b.reservation_key like 'job:'||j.id::text||':%'
+        and b.status='reserved') as pending_funds
+      from ai_translation_jobs j join ai_translation_job_items i on i.job_id=j.id where j.id=$1`,[id])).rows[0];
+  const expectStop=async (jobId:string,reason:string,calls=0)=>{
+    const receipt=await jobReceipt(jobId);
+    const status=reason==="CATEGORY_SOURCE_CHANGED"?"stale":reason==="PERMISSION_REVOKED"?"cancelled":"failed";
+    assert.equal(receipt.last_error_code,reason);
+    assert.equal(receipt.status,status); assert.equal(receipt.item_status,status);
+    assert.equal(receipt.provider_calls,calls); assert.equal(receipt.calls,calls);
+    assert.equal(receipt.pending_funds,0); assert.equal(receipt.candidate_text,null);
+  };
+
   await suite.test("T07: the category translation worker respects source rollover, manual edits and closure", async()=>{
     const payload={slug:"catalog-job-w20",base_revision:0,source_text:"长袖抓绒上衣",source_locale:"zh-CN"};
     const draft=await tplAdmin.fetch(names,payload);
@@ -1135,12 +1179,16 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     const dup=await tplAdmin.fetch(actions+"/request",{...input,mode:"auto_blur"});
     assert.equal(dup.queued,false);
     assert.equal((await labelsFor(draft.id)).length,1);
+    await expectSkip(draft.id,payload.source_text);
+    const beforeRollover=aiCallCount;
     const next=await tplAdmin.fetch(names,{...payload,draft_id:draft.id,source_text:"抓绒夹克",translated_text:"Fleece jackets"});
     await reviewer.fetch(oldJob,undefined,"GET",409);
     await tplAdmin.fetch(actions+"/request",{...input,mode:"single_field"},"POST",409);
     await tplAdmin.fetch(actions+"/batches/preview",{
       items:[{entity_type:entity,entity_id:draft.id,...field}]},"POST",409);
     while(await workOnce()) {}
+    assert.equal(aiCallCount,beforeRollover);
+    await expectStop(tr.ai_job_id,"CATEGORY_SOURCE_CHANGED");
     const late=(await labelsFor(draft.id))[0];
     assert.equal(late.candidate_status,"stale_candidate");
     assert.equal(late.translated_text,null); assert.equal(late.candidate_text,null);
@@ -1176,6 +1224,7 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     assert.equal(autoTarget.translated_text,"Translated 轻便运动背心");
     assert.equal(autoTarget.translator_kind,"ai");
     assert(["pending_review","machine_draft"].includes(autoTarget.status));
+    await expectSkip(auto.id,"轻便运动背心");
     await publish(auto.id,autoTarget.id,409);
     await approve(autoTarget.id);
     const autoPublished=await publish(auto.id,autoTarget.id);
@@ -1188,8 +1237,12 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     const batchPath=`${actions}/batches/${batch.batch.id}`;
     assert.equal((await reviewer.fetch(batchPath)).items[0].source_text,"越野跑外套");
     assert.deepEqual((await support.fetch(batchPath)).items,[]);
+    const beforeWithdraw=aiCallCount;
+    await expectSkip(batchDraft.id,"越野跑外套");
     await tplAdmin.fetch(`${names}/${batchDraft.id}/withdraw`,{});
     while(await workOnce()) {}
+    assert.equal(aiCallCount,beforeWithdraw);
+    await expectStop(batch.items[0].ai_job_id,"CATEGORY_SOURCE_CHANGED");
     assert.equal((await reviewer.fetch(batchPath)).items[0].status,"stale_candidate");
     assert.equal((await labelsFor(batchDraft.id))[0].translated_text,null);
   });
@@ -1222,5 +1275,208 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     const both={...input,slug:"catalog-concurrent-drafts"};
     await race(tplAdmin.fetch(names,both),admin1.fetch(names,{...both,source_text:"天蓝色棉服",translated_text:"Blue jackets"}));
     assert.equal((await reviewer.fetch(names)).versions.filter((v:{slug:string})=>v.slug===both.slug).length,1);
+  });
+
+  await suite.test("T09: exact active category provenance, batch concurrency, real in-flight withdrawal and retry", async()=>{
+    const inferred=()=>tplAdmin.fetch(actions+"/batches/preview",{entity_types:[entity]});
+    const beforeSave=await inferred();
+    const auto=categoryInput("catalog-stop-before","休闲衬衣");
+    const unopened=await tplAdmin.fetch(names,auto);
+    const old=(await labelsFor(unopened.id))[0];
+    const afterSave=await inferred();
+    assert.equal(afterSave.total_to_process,beforeSave.total_to_process);
+    assert.equal(afterSave.skipped_protected_items,beforeSave.skipped_protected_items+1);
+    const count=aiCallCount;
+    await tplAdmin.fetch(`${names}/${unopened.id}/withdraw`,{});
+    while(await workOnce()) {}
+    assert.equal(aiCallCount,count);
+    await expectStop(old.ai_job_id,"CATEGORY_SOURCE_CHANGED");
+    const queued=categoryInput("catalog-only-once","百褶半身裙",false);
+    const fresh=await tplAdmin.fetch(names,queued);
+    assert.equal((await inferred()).total_to_process,beforeSave.total_to_process+1);
+    const item=categoryItem(fresh.id,queued.source_text);
+    const preview=await tplAdmin.fetch(actions+"/batches/preview",{items:[item,item]});
+    assert.equal(preview.total_to_process,1);
+    assert.equal(preview.skipped_protected_items,1);
+    const competing=await Promise.all([categoryBatch(tplAdmin,fresh.id,item.source_text),categoryBatch(tplAdmin,fresh.id,item.source_text)]);
+    assert.deepEqual(competing.map(b=>b.items.length).sort(),[0,1]);
+    assert.equal((await inferred()).total_to_process,beforeSave.total_to_process);
+    await expectSkip(fresh.id,item.source_text);
+    while(await workOnce()) {}
+    assert.equal(aiCallCount,count+1);
+    assert.equal((await labelsFor(fresh.id))[0].translated_text,"Translated 百褶半身裙");
+    assert.equal((await inferred()).total_to_process,beforeSave.total_to_process);
+    await expectSkip(fresh.id,item.source_text);
+
+    const late=await tplAdmin.fetch(names,categoryInput("catalog-sent-before","圆领开衫"));
+    const lateTarget=(await labelsFor(late.id))[0];
+    duringCatalogCall=async()=>{await tplAdmin.fetch(`${names}/${late.id}/withdraw`,{})};
+    while(await workOnce()) {}
+    assert.ifError(callbackError); assert.equal(duringCatalogCall,undefined);
+    assert.equal(aiCallCount,count+2);
+    await expectStop(lateTarget.ai_job_id,"CATEGORY_SOURCE_CHANGED",1);
+    const discarded=(await labelsFor(late.id))[0];
+    assert.equal(discarded.candidate_status,"stale_candidate");
+    assert.equal(discarded.translated_text,null); assert.equal(discarded.candidate_text,null);
+    // The earlier response cannot prime a cache for a newly authorized request.
+    const replacement=await tplAdmin.fetch(names,categoryInput("catalog-reissued","圆领开衫"));
+    while(await workOnce()) {}
+    assert.equal(aiCallCount,count+3);
+    assert.equal((await labelsFor(replacement.id))[0].translated_text,"Translated 圆领开衫");
+
+    const retry=await tplAdmin.fetch(names,categoryInput("catalog-retry-withdraw","低腰短裤"));
+    const doneByHand=await tplAdmin.fetch(names,categoryInput("catalog-retry-manual","长袖亚麻衫"));
+    failFields.add("display_name");
+    try { while(await workOnce()) {} } finally {failFields.clear();}
+    const failed=(await labelsFor(retry.id))[0], other=(await labelsFor(doneByHand.id))[0];
+    assert.equal(failed.status,"failed"); assert.equal(other.status,"failed");
+    const afterFailures=aiCallCount;
+    await tplAdmin.fetch(editor,manual(doneByHand.id,1,"长袖亚麻衫","Linen shirts"),"POST",201);
+    await tplAdmin.fetch(`/staff/admin/ai/jobs/${other.ai_job_id}/retry`,{},"POST",409);
+    await tplAdmin.fetch(`/staff/admin/ai/jobs/${failed.ai_job_id}/retry`,{});
+    await tplAdmin.fetch(`${names}/${retry.id}/withdraw`,{});
+    while(await workOnce()) {}
+    assert.equal(aiCallCount,afterFailures);
+    await expectStop(failed.ai_job_id,"CATEGORY_SOURCE_CHANGED",1);
+    assert.equal((await labelsFor(doneByHand.id))[0].translated_text,"Linen shirts");
+  });
+
+  await suite.test("T10: glossary approval is not self-approval or permission to replace protected category names", async()=>{
+    const calls=aiCallCount;
+    const term=await admin2.fetch("/staff/admin/ai/glossary",{
+      domain:"apparel_qc",term_key:"catalog_w20_linen",source_locale:"zh-CN",target_locale:"en-US",
+      source_term:"轻薄亚麻短袖",target_term:"Light linen shirts",
+    },"POST",201);
+    await admin1.fetch(`/staff/admin/ai/glossary/${term.term.id}/approve`,{});
+    for(const isBatch of [false,true]) {
+      const draft=await admin1.fetch(names,categoryInput(isBatch?"catalog-conflict-batch":"catalog-conflict-one","轻薄亚麻短袖",!isBatch));
+      if(isBatch) await categoryBatch(admin1,draft.id,"轻薄亚麻短袖");
+      const translated=(await labelsFor(draft.id))[0];
+      assert.equal(translated.translated_text,"Light linen shirts");
+      assert.equal(translated.status,"pending_review"); assert.equal(translated.approved_by,null);
+      await publish(draft.id,translated.id,409);
+      await admin1.fetch(`${editor}/${translated.id}/decide`,{decision:"approve"},"POST",403);
+      await approve(translated.id);
+      await publish(draft.id,translated.id);
+    }
+    const separate=await tplAdmin.fetch(names,categoryInput("catalog-glossary-independent","轻薄亚麻短袖"));
+    assert.equal((await labelsFor(separate.id))[0].status,"approved");
+
+    const input=categoryInput("catalog-glossary-human","平铺半胸宽",false);
+    const d=await tplAdmin.fetch(names,{...input,translated_text:"Approved dimensional checks"});
+    const human=(await labelsFor(d.id))[0];
+    const forced={only_missing_or_stale:false,protect_human_locked:false};
+    await expectSkip(d.id,input.source_text,forced);
+    await reviewer.fetch(`${editor}/${human.id}/decide`,{decision:"lock_human"});
+    await approve(human.id);
+    await expectSkip(d.id,input.source_text,forced);
+    await tplAdmin.fetch(actions+"/request",{mode:"single_field",entity_type:entity,entity_id:d.id,
+      fields:[{field_key:"display_name",source_text:input.source_text}]});
+    const prior=(await labelsFor(d.id))[0];
+    assert.equal(prior.id,human.id); assert.equal(prior.status,"approved");
+    assert.equal(prior.translated_text,"Approved dimensional checks");
+    assert.equal(prior.candidate_status,"pending_apply"); assert.equal(prior.candidate_text,"1/2 Flat Chest Width");
+    const apply=`${actions}/${human.id}/apply-candidate`;
+    await tplAdmin.fetch(apply,{confirm_overwrite_human_lock:true},"POST",409);
+    await tplAdmin.fetch(apply,{expected_revision:prior.revision},"POST",409);
+    await tplAdmin.fetch(apply,{expected_revision:prior.revision,lock_human:false,confirm_overwrite_human_lock:true});
+    const applied=(await labelsFor(d.id))[0];
+    assert.notEqual(applied.id,human.id); assert.equal(applied.human_locked,true);
+    assert.equal(applied.status,"pending_review"); assert.equal(applied.approved_by,null);
+    await publish(d.id,applied.id,409);
+    await approve(applied.id);
+    await publish(d.id,applied.id);
+    await tplAdmin.fetch(apply,{expected_revision:prior.revision,confirm_overwrite_human_lock:true},"POST",409);
+    assert.equal(aiCallCount,calls);
+  });
+
+  const purpose="KNOWLEDGE_TRANSLATION_DRAFT";
+  const blockedPair=async (client:Client,tag:string,text:string)=>{
+    const auto=await client.fetch(names,categoryInput(`catalog-${tag}-one`,text));
+    const direct=(await labelsFor(auto.id))[0];
+    assert.equal(direct.status,"queued");
+    const input=categoryInput(`catalog-${tag}-batch`,text+"套装",false);
+    const fresh=await client.fetch(names,input);
+    const batch=await categoryBatch(client,fresh.id,input.source_text);
+    assert.equal(batch.items.length,1);
+    return {auto,direct,batch};
+  };
+  const verifyBlockedPair=async (pair:Awaited<ReturnType<typeof blockedPair>>,reason:string)=>{
+    const count=aiCallCount;
+    while(await workOnce()) {}
+    assert.equal(aiCallCount,count);
+    await expectStop(pair.direct.ai_job_id,reason);
+    const target=(await labelsFor(pair.auto.id))[0];
+    assert.equal(target.id,pair.direct.id); assert.equal(target.status,"failed");
+    assert.equal(target.translated_text,null); assert.equal(target.candidate_text,null);
+    await expectStop(pair.batch.items[0].ai_job_id,reason);
+    const detail=await reviewer.fetch(`${actions}/batches/${pair.batch.batch.id}`);
+    assert.equal(detail.batch.status,"failed"); assert.equal(detail.items[0].status,"failed");
+    assert.equal(detail.items[0].error_code,reason);
+  };
+  await suite.test("T11: retiring a route stops unsent jobs; a real primary failure cannot authorize fallback after withdrawal",async()=>{
+    const retired=await blockedPair(tplAdmin,"route","针织休闲裤");
+    const old=(await pool.query(`select primary_instance_id,primary_model_id,prompt_version_id from ai_purpose_routes
+      where status='published' and purpose_code=$1`,[purpose])).rows[0];
+    const instance=(await admin1.fetch("/staff/admin/ai/instances",{
+      instance_key:"w20-fallback",display_name:"W20 local backup",adapter_type:"openai_compatible",
+      api_protocol:"openai_chat_completions",environment:"production",base_url:`${aiOrigin}/fallback/v1`,
+      data_region_policy:"US-ZDR",allowed_purposes:[purpose],
+    },"POST",201)).instance;
+    const instanceApi=`/staff/admin/ai/instances/${instance.id}`;
+    await admin1.fetch(instanceApi+"/secrets",{secret_name:"api_key",secret_value:"sk-w20-test-fallback"},"POST",201);
+    await admin1.fetch(instanceApi+"/probe",{});
+    await admin2.fetch(instanceApi+"/approve",{});
+    const model=(await admin1.fetch(instanceApi+"/models",{
+      requested_model_id:"gpt-4o-mini",supports_structured_output:true,
+    },"POST",201)).model;
+    const modelApi=`/staff/admin/ai/models/${model.id}`;
+    await admin1.fetch(modelApi+"/rates",{currency:"USD",input_micros_per_1k_tokens:150,
+      output_micros_per_1k_tokens:600,rate_source:"official_schedule"},"POST",201);
+    await admin1.fetch(modelApi+"/test",{target_locale:"en-US"});
+    await admin2.fetch(modelApi+"/approve",{});
+    const route=(await admin1.fetch("/staff/admin/ai/routes",{...old,purpose_code:purpose,
+      fallback_instance_id:instance.id,fallback_model_id:model.id},"POST",201)).route;
+    const review=(await admin1.fetch("/staff/admin/ai/evals/run",{
+      purpose_code:purpose,route_version_id:route.id,candidates_by_case_code:{
+        "EVAL-POM-HALF-CHEST":"Flat 1/2 chest width measured 2.5 cm below armhole, tolerance -0.5 cm to +0.5 cm.",
+      }},"POST",201)).eval_run;
+    await reviewer.fetch(`/staff/admin/ai/evals/${review.id}/review`,{decision:"approved",notes:"Local test only"});
+    await admin2.fetch(`/staff/admin/ai/routes/${route.id}/publish`,{});
+    await verifyBlockedPair(retired,"AI_ROUTE_OR_PROMPT_INACTIVE");
+
+    const active=await tplAdmin.fetch(names,categoryInput("catalog-stopped-fallback","透气运动短裤"));
+    const prior=(await labelsFor(active.id))[0];
+    const before=aiCallCount, beforeFallback=fallbackCalls;
+    duringCatalogCall=async()=>{await tplAdmin.fetch(`${names}/${active.id}/withdraw`,{})};
+    failPrimary=true;
+    try {
+      while(await workOnce()) {}
+      assert.ifError(callbackError); assert.equal(duringCatalogCall,undefined);
+      assert.equal(aiCallCount,before+1); assert.equal(fallbackCalls,beforeFallback);
+      await expectStop(prior.ai_job_id,"CATEGORY_SOURCE_CHANGED",1);
+      const valid=await tplAdmin.fetch(names,categoryInput("catalog-allowed-fallback","翻领运动套头衫"));
+      const request=(await labelsFor(valid.id))[0];
+      while(await workOnce()) {}
+      assert.equal(aiCallCount,before+3); assert.equal(fallbackCalls,beforeFallback+1);
+      const receipt=await jobReceipt(request.ai_job_id);
+      assert.equal(receipt.used_fallback_route,true);
+      assert.equal(receipt.provider_calls,2); assert.equal(receipt.calls,2);
+      assert.equal(receipt.pending_funds,0);
+      assert.equal((await labelsFor(valid.id))[0].translated_text,"Translated 翻领运动套头衫");
+    } finally {failPrimary=false;duringCatalogCall=undefined;}
+  });
+
+  await suite.test("T12: retaining general translation access after catalog role loss and retiring the prompt both fail closed",async()=>{
+    const revoked=await blockedPair(tplAdmin,"revoked","防风棉服");
+    const owner=(await jobReceipt(revoked.direct.ai_job_id)).created_by;
+    await admin1.fetch(`/staff/users/${owner}/roles`,{roles:["support"],reason:"Reassign catalog author to customer support"});
+    await verifyBlockedPair(revoked,"PERMISSION_REVOKED");
+    await admin1.fetch(`/staff/admin/ai/jobs/${revoked.direct.ai_job_id}/retry`,{},"POST",409);
+    const retired=await blockedPair(admin1,"prompt","高领针织衫");
+    const replacement=(await admin1.fetch("/staff/admin/ai/prompts",{purpose_code:purpose,
+      title:"Knowledge translation v2",semantic_guidance:"Translate garment terms exactly, without editorial changes."},"POST",201)).prompt;
+    await admin2.fetch(`/staff/admin/ai/prompts/${replacement.id}/publish`,{});
+    await verifyBlockedPair(retired,"AI_ROUTE_OR_PROMPT_INACTIVE");
   });
 });
