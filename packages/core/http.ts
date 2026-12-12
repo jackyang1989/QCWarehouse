@@ -1374,6 +1374,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const payload=internal ? {kind:"internal_note",revision:Number(form.get("revision")),body:form.get("body")} : {
       revision:Number(form.get("revision")),source_body:form.get("source_body"),target_locale:form.get("target_locale"),
       translated_body:form.get("translated_body")||undefined,confirm_high_risk:form.get("confirm_high_risk")==="true",
+      review_result:form.get("review_result")==="true",
       reply_by:form.get("reply_by")||undefined,quick_reply_code:form.get("quick_reply_code")||undefined,
       quick_reply_version:form.get("quick_reply_version") ? Number(form.get("quick_reply_version")) : undefined,
     };

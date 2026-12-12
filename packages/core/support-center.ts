@@ -18,7 +18,7 @@ import {
 import { staffAccess } from "./staff-access";
 import { reinspectionSummarySql } from "./report-reinspection";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
-import { caseDetail, customerTeamLabels } from "./tickets";
+import { caseDetail, currentPublicReviewResult, customerTeamLabels, needsPublicReviewResult } from "./tickets";
 import {
   createReceivableObligation,
   createSecondaryBillingStatement,
@@ -597,6 +597,10 @@ export async function customerConfirmOrReopenCase(
 
   if (input.action === "confirm_resolved") {
     guard(row.state === "resolved", "INVALID_STATE", "Only resolved support cases can be confirmed closed.", 409);
+    const reviewRequired = needsPublicReviewResult(row.context);
+    const resultId = reviewRequired ? await currentPublicReviewResult(db, row.id, orgId) : null;
+    guard(!reviewRequired || resultId, "INVALID_STATE",
+      "No public result is available for this review. Reopen the case to request one.", 409);
     const updated = await one(
       db,
       `UPDATE tickets
@@ -611,6 +615,7 @@ export async function customerConfirmOrReopenCase(
     await recordLifecycleHistory(db, {
       ticketId: row.id,
       eventType: "customer_confirmed_closed",
+      details: resultId ? { review_result_event_id: resultId } : {},
       actorId: actor.id,
       fromState: row.state,
       toState: "closed",
@@ -1950,6 +1955,7 @@ export const translatedStaffReplySchema = z.object({
   translated_body: z.string().trim().min(2).max(2000).optional(),
   confirm_high_risk: z.boolean().default(false),
   reply_by: z.iso.datetime().optional(),
+  review_result: z.boolean().default(false),
   quick_reply_code: z.string().trim().max(48).optional(),
   quick_reply_version: z.number().int().positive().optional(),
 });
@@ -1974,10 +1980,11 @@ export async function sendTranslatedStaffPublicReply(
     assignee_id: string | null;
     original_locale: string;
     first_human_reply_at: Date | null;
+    reopen_count: number;
     details: Record<string, unknown>;
   }>(
     db,
-    `SELECT id, public_no, org_id, order_id, category, state, revision, assignee_id, original_locale, first_human_reply_at, details
+    `SELECT id, public_no, org_id, order_id, category, state, revision, assignee_id, original_locale, first_human_reply_at, reopen_count, details
      FROM tickets WHERE id = $1 FOR UPDATE`,
     [ticketId],
   );
@@ -2003,6 +2010,12 @@ export async function sendTranslatedStaffPublicReply(
     `${input.source_body}\n${input.translated_body ?? ""}`,
     k.category,
   );
+
+  if (input.review_result) {
+    guard(needsPublicReviewResult(k.details) && !input.reply_by, "INVALID_STATE",
+      "Only a review conclusion without a request for a customer reply can be marked as a result.", 409);
+    if (!riskFlags.includes("measurement_spec_or_verdict")) riskFlags.push("measurement_spec_or_verdict");
+  }
 
   if(input.quick_reply_code) {
     const {rows:[template]}=await db.query(
@@ -2074,7 +2087,9 @@ export async function sendTranslatedStaffPublicReply(
   );
 
   guard(!input.reply_by || new Date(input.reply_by) > new Date(), "INVALID_DEADLINE", "Choose a future reply deadline.", 422);
-  const nextState = input.reply_by || tgtLocale ? "waiting_customer" : "waiting_internal";
+  // A public result is no longer asking the customer for more information.
+  // Staff must still record their separate internal resolution.
+  const nextState = input.review_result ? "waiting_internal" : "waiting_customer";
   const nextDue = input.reply_by ?? new Date(Date.now() + 24 * 3600_000).toISOString();
 
   await db.query(
@@ -2088,16 +2103,24 @@ export async function sendTranslatedStaffPublicReply(
   );
   await db.query(`DELETE FROM ticket_drafts WHERE ticket_id = $1 AND staff_user_id = $2 AND mode='public_reply'`, [k.id, actor.id]);
 
+  const resultProof = input.review_result ? {
+    review_result_event_id: evId,
+    review_round: k.reopen_count,
+    public_message_count: (await one<{count:string}>(db,
+      "SELECT count(*)::text FROM ticket_events WHERE ticket_id=$1 AND kind='message' AND visibility='public'", [k.id])).count,
+  } : {};
   await recordLifecycleHistory(db, {
     ticketId: k.id,
     eventType: "translated_public_reply",
     actorId: actor.id,
     fromState: k.state,
     toState: nextState,
-    details: { source_locale: srcLocale, target_locale: tgtLocale, high_risk_flags: riskFlags, quick_reply_code: input.quick_reply_code ?? null },
+    details: { source_locale: srcLocale, target_locale: tgtLocale, high_risk_flags: riskFlags,
+      quick_reply_code: input.quick_reply_code ?? null, ...resultProof },
   });
   await audit(db, actor, "ticket_translated_reply", "tickets", k.id, {
     event_id: evId,
+    ...resultProof,
     target_locale: tgtLocale,
     high_risk_flags: riskFlags,
   });
@@ -2105,6 +2128,8 @@ export async function sendTranslatedStaffPublicReply(
   const customerRow = (
     await db.query<{ user_id: string }>(`SELECT user_id FROM customer_receiving_profiles WHERE org_id = $1 LIMIT 1`, [k.org_id])
   ).rows[0];
+  guard(!input.review_result || customerRow, "CASE_CONTACT_REQUIRED",
+    "A verified customer is required to deliver this review result.", 409);
   if (customerRow) {
     await emitCommunicationEvent(db, {
       sourceKind: "auto_event",

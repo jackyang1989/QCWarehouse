@@ -121,6 +121,37 @@ export function customerTeamLabels(team:unknown) {
   return {handling_team,handling_team_zh};
 }
 
+// This gate follows a verified review source, not a mutable category, title or
+// customer-supplied flag. Ordinary inquiries and dedicated decisions stay separate.
+export function needsPublicReviewResult(details:Record<string,unknown>) {
+  return details.after_sales_kind==="re_inspect" ||
+    Boolean(details.business_report_id && details.warehouse_item_id && details.affected_release_id);
+}
+
+// All conversation writers first lock the ticket. The public-message count
+// invalidates an earlier result on *any* further message, even with tied dates.
+// The reopen count also covers staff reopenings that add only a private note.
+export async function currentPublicReviewResult(db:DB,id:string,orgId:string) {
+  const {rows:[result]}=await db.query<{id:string}>(`
+    SELECT e.id
+    FROM tickets k
+    JOIN ticket_lifecycle_history h ON h.ticket_id=k.id AND h.event_type='translated_public_reply'
+    JOIN ticket_events e ON e.ticket_id=k.id AND e.id::text=h.details->>'review_result_event_id'
+    JOIN ticket_message_translations m ON m.ticket_event_id=e.id AND m.ticket_id=k.id AND m.org_id=k.org_id
+    WHERE k.id=$1 AND k.org_id=$2 AND k.state<>'waiting_customer'
+      AND h.details->>'review_round'=k.reopen_count::text
+      AND h.details->>'public_message_count'=(
+        SELECT count(*)::text FROM ticket_events p
+        WHERE p.ticket_id=k.id AND p.kind='message' AND p.visibility='public')
+      AND e.kind='message' AND e.visibility='public' AND e.source_channel='staff_portal'
+      AND e.actor_type='staff' AND e.actor_id=h.actor_id AND e.translation_confirmed_by=e.actor_id
+      AND m.direction='outbound_staff' AND m.translation_status='human_confirmed' AND m.reviewed_by=e.actor_id
+      AND m.target_locale=e.delivered_locale AND m.frozen_at IS NOT NULL
+      AND m.frozen_sent_snapshot=e.delivered_body_snapshot AND length(btrim(m.frozen_sent_snapshot))>=2
+    LIMIT 1`,[id,orgId]);
+  return result?.id??null;
+}
+
 async function ticket(db:DB,actor:Actor,id:string,orderNumber:string|null,write=false) {
   const org=actor.kind==="customer"?organization(actor):null;
   if(org===null)role(actor,...staffAccess.orders);
@@ -211,7 +242,10 @@ export async function caseDetail(db:DB,actor:Actor,id:string,orderNumber:string|
       [id],
     )
   ).rows[0]??null:null;
+  const reviewRequired=needsPublicReviewResult(k.details);
+  const reviewEventId=reviewRequired ? await currentPublicReviewResult(db,k.id,k.org_id) : null;
   return {id:k.id,public_no:k.public_no,subject:k.subject,category:k.category,state:k.state,revision:k.revision,
+    ...(reviewRequired?{review_result_required:true,review_result_event_id:events.some(e=>e.id===reviewEventId)?reviewEventId:null}:{}),
     original_locale:k.original_locale,source_channel:k.source_channel,merged_into_ticket_id:k.merged_into_ticket_id,
     created_at:k.created_at,resolved_at:k.resolved_at,
     next_action_at:k.next_action_at,order_number:k.order_number,
@@ -337,6 +371,7 @@ export async function writeStaffTicket(db:DB,actor:Actor,id:string,input:z.infer
   revision(k.revision,input.revision);
   ensureOpen(k.state);
   let state=k.state,assignee=k.assignee_id,due=k.next_action_at;
+  let resultId:string|null=null;
   if(input.kind==="claim") {
     guard(!assignee||assignee===actor.id,"CASE_ASSIGNED","This case is already assigned to another employee.");
     if(assignee===actor.id)return {id,state,revision:k.revision};
@@ -436,6 +471,10 @@ export async function writeStaffTicket(db:DB,actor:Actor,id:string,input:z.infer
       guard(k.category!=="identity_unclear","CLAIM_DECISION_REQUIRED","Use the separate parcel ownership decision.");
       guard(!k.details.late_comparison_parcel||k.details.warehouse_verified_at,"WAREHOUSE_REVIEW_REQUIRED","The warehouse must complete verification of this late parcel first.");
       guard(!k.details.order_instruction,"INSTRUCTION_DECISION_REQUIRED","Record the instruction decision and reply to the customer.");
+      if(needsPublicReviewResult(k.details)) {
+        resultId=await currentPublicReviewResult(db,k.id,k.org_id);
+        guard(resultId,"INVALID_STATE","Send a confirmed public review result for this round before resolving.",409);
+      }
       state="resolved";due=null;
       await append(db,actor,id,"internal_note",input.body);
     } else if(input.kind==="internal_note") {
@@ -458,7 +497,7 @@ export async function writeStaffTicket(db:DB,actor:Actor,id:string,input:z.infer
   await db.query(
     `insert into ticket_lifecycle_history(ticket_id,event_type,actor_id,from_state,to_state,from_assignee_id,to_assignee_id,details)
      values($1,$2,$3,$4,$5,$6,$7,$8::jsonb)`,
-    [id,"staff_"+input.kind,actor.id,k.state,state,k.assignee_id,assignee,JSON.stringify({})],
+    [id,"staff_"+input.kind,actor.id,k.state,state,k.assignee_id,assignee,JSON.stringify(resultId?{review_result_event_id:resultId}:{})],
   );
   return {id,state,revision:k.revision+1};
 }

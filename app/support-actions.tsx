@@ -94,7 +94,7 @@ export function EventHistory({l,data,refresh}:Context) {
       const target=e.original_locale==="en-US"?"zh-CN":"en-US";
       return <li key={e.id}>
         <div className="row"><strong>{e.kind==="state_change"?l("状态变更","Status change"):internal?l("内部备注 · 客户不可见","Internal · private"):
-          e.actor_type==="customer"?l("客户","Customer"):l("公开回复","Public reply")} {e.actor_name}</strong><small>{stamp(e.created_at)}</small></div>
+          e.actor_type==="customer"?l("客户","Customer"):e.id===data.review_result_event_id?l("本轮公开处理结论","Public review result"):l("公开回复","Public reply")} {e.actor_name}</strong><small>{stamp(e.created_at)}</small></div>
         <p style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{e.body}</p>
         {e.external_reference && <small>{e.external_reference} · {e.actual_communicated_at_unknown?l("沟通时间未知","Time unknown"):stamp(e.actual_communicated_at)}</small>}
         {e.media_ids?.length>0 && <MediaButton ids={e.media_ids} label={l("查看附件","View attachments")+" ("+e.media_ids.length+")"}/>}
@@ -132,14 +132,17 @@ export function Composer({l,data,refresh}:Context) {
   const [translation,translate]=useState<string>(pub?.translated_preview || "");
   const [target,changeTarget]=useState<string>(pub?.target_locale || (data.original_locale==="zh-CN"?"zh-CN":"en-US"));
   const [template,choose]=useState<Row>();
-  const [confirmed,confirm]=useState(false), [revision,clearFiles]=useState(0);
+  const [confirmedRevision,approve]=useState<number|null>(null), [revision,clearFiles]=useState(0);
+  const [reviewResult,markResult]=useState(false);
+  const confirmed=confirmedRevision===data.revision;
+  const confirm=(value:boolean)=>approve(value?data.revision:null);
   const [notice,notify]=useState("");
   const [attachments,setFiles]=useState<string[]>([]);
   const sourceLanguage=/[\u4e00-\u9fff]/.test(source)?"zh-CN":"en-US";
   const cross=sourceLanguage!==target;
   const outgoing=(cross ? translation : source).trim();
   const mode=internal?"internal_note":"public_reply";
-  const clear=()=>{confirm(false);setFiles([]);clearFiles(n=>n+1);};
+  const clear=()=>{confirm(false);markResult(false);setFiles([]);clearFiles(n=>n+1);};
   const switchTo=(toNote:boolean)=>{if(toNote!==internal){selectMode(toNote);clear();notify("");}};
   return <Panel title={internal ? l("内部备注","Internal note") : l("公开回复客户","Public reply")}>
     <div className="actions">
@@ -155,7 +158,8 @@ export function Composer({l,data,refresh}:Context) {
     <p className="muted">{l("每位员工每单仅保留一份文字草稿，附件不会暂存或随模式切换。","One text draft per staff member on this case. Attachments are not saved or transferred between modes.")}</p>
     {localOnly && <p>{l("访客没有客户账户，只能记录已发生的沟通。","Guests have no portal account. Log past correspondence only.")}</p>}
     {notice && <p role="status" className="notice">{notice}</p>}
-    <Form key={mode+revision} idempotent label={internal?l("保存内部备注","Record internal note"):l("确认并发出公开回复","Send public reply")}
+    <Form key={mode+revision} idempotent label={internal?l("保存内部备注","Record internal note"):
+      reviewResult?l("发送本轮公开处理结论","Send public review result"):l("确认并发出公开回复","Send public reply")}
       submitDisabled={internal ? note.trim().length<2 : !confirmed || outgoing.length<2 || source.trim().length<2 || /\{[\w_]+\}/.test(outgoing)}
       run={async(f,key)=>{
         const files=f.getAll("photo").filter((x):x is File=>x instanceof File && x.size>0);
@@ -163,7 +167,8 @@ export function Composer({l,data,refresh}:Context) {
           throw new Error(l("最多 4 张照片，单张不超过 8 MB，合计不超过 24.9 MB。","Attach up to 4 photos, 8 MB each and 24.9 MB combined."));
         const payload:Row=internal ? {kind:"internal_note",revision:data.revision,body:note} :
           {revision:data.revision,source_body:source,target_locale:target,translated_body:cross ? translation:undefined,
-            confirm_high_risk:confirmed,reply_by:date(f,"deadline"),quick_reply_code:template?.code,quick_reply_version:template?.version};
+            confirm_high_risk:confirmed,reply_by:date(f,"deadline"),...(reviewResult?{review_result:true}:{}),
+            quick_reply_code:template?.code,quick_reply_version:template?.version};
         if(files.length){
           const form=new FormData();
           for(const [name,value] of Object.entries(payload)) if(value!==undefined) form.set(name,String(value));
@@ -195,8 +200,13 @@ export function Composer({l,data,refresh}:Context) {
             }}/></label>
           {cross && <label>{l("拟发送译文（修改原文后须重新核实）","Final translation (review again if the source changes)")}
             <textarea name="translation" minLength={2} maxLength={2000} value={translation} required onChange={e=>{translate(e.target.value);confirm(false);notify("");}}/></label>}
-          <label>{l("客户回复截止时间（本机时区，可选）","Reply deadline (local time, optional)")}
-            <input type="datetime-local" name="deadline" onChange={()=>confirm(false)}/></label>
+          {data.review_result_required&&<label className="check">
+            <input type="checkbox" name="review_result" checked={reviewResult} onChange={e=>{markResult(e.target.checked);confirm(false);}}/>
+            {l("作为本轮公开处理结论发送。请说明所核实的依据、结果、无法复测的限制及可行后续。普通询问或进度更新请勿勾选。",
+              "Send as this round’s review result. Explain the evidence, outcome, any retest limits and next steps. Leave unchecked for questions and updates.")}
+          </label>}
+          {!reviewResult&&<label>{l("客户回复截止时间（本机时区，可选）","Reply deadline (local time, optional)")}
+            <input type="datetime-local" name="deadline" onChange={()=>confirm(false)}/></label>}
         </>}
       <label>{internal?l("内部附件","Private photos"):l("公开附件","Public photos")}
         <span onChange={e=>{
@@ -205,7 +215,7 @@ export function Composer({l,data,refresh}:Context) {
       </label>
       {!internal && <>
         <div className="notice">
-          <strong>{l("发给","To")} {data.customer?.receiving_code || data.public_no} · {target}</strong>
+          <strong>{reviewResult&&l("本轮处理结论 · ","Review result · ")}{l("发给","To")} {data.customer?.receiving_code || data.public_no} · {target}</strong>
           <p style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{outgoing}</p>
           {attachments.length>0 && <p>{attachments.join(" · ")}</p>}
         </div>

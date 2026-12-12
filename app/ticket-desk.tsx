@@ -103,6 +103,7 @@ export function CustomerCase({id,order}:{id:string;order?:string}) {
   const data=error?undefined:loaded;
   const incident=data?.incident;
   const claim=data?.ownership_review;
+  const missingResult=data?.state==="resolved"&&data.review_result_required&&!data.review_result_event_id;
   const [sent,setSent]=useState<number>();
   async function send(path:string,payload:unknown,key?:string) {
     try {
@@ -124,10 +125,10 @@ export function CustomerCase({id,order}:{id:string;order?:string}) {
   return <>
     <div className="page-head"><Link href={order?"/orders/"+order:claim?"/parcels?tab=attention":"/support"}>{order?say("← Inspection order","← 返回订单"):claim?say("← Parcel ownership reviews","← 返回包裹认领"):say("← Support","← 返回客服中心")}</Link>
       <h1>{data?.subject??say("Support case","客服工单")}</h1>
-      {data&&<div className="actions"><span className="code">{data.public_no}</span><Tag>{claim?(zh?(claim.decision==="approve"?"已确认归属":claim.decision==="reject"?"未确认归属":status[data.state]?.[1]):claimStatus(claim,data.state)):incident?.decision_required?say("Decision required","等待您确认"):status[data.state]?.[zh?1:0]}</Tag>
-        {data.handling_team&&<Tag tone="outline">{say(data.handling_team,data.handling_team_zh)}{data.assigned?say(" · Assigned"," · 已分配"):say(" · Queued"," · 待分配")}</Tag>}
+      {data&&<div className="actions"><span className="code">{data.public_no}</span><Tag>{claim?(zh?(claim.decision==="approve"?"已确认归属":claim.decision==="reject"?"未确认归属":status[data.state]?.[1]):claimStatus(claim,data.state)):incident?.decision_required?say("Decision required","等待您确认"):missingResult?say("Review result unavailable","缺少公开处理结论"):status[data.state]?.[zh?1:0]}</Tag>
+        {data.handling_team&&<Tag tone="outline">{say(data.handling_team,data.handling_team_zh)}{isOpen(data.state)&&(data.assigned?say(" · Assigned"," · 已分配"):say(" · Queued"," · 待分配"))}</Tag>}
         {data.order_instruction&&<Tag tone="blue">{data.order_instruction.decision==="confirmed"?"Instructions shared with the warehouse":data.order_instruction.decision==="declined"?"Instructions could not be applied":"Instructions awaiting review"}</Tag>}
-        {data.next_action_at&&<Tag tone="gray">{say("Target ","处理期限 ")}{stamp(data.next_action_at)}</Tag>}
+        {isOpen(data.state)&&data.next_action_at&&<Tag tone="gray">{say("Target ","处理期限 ")}{stamp(data.next_action_at)}</Tag>}
         {data.discrepancy_resolution&&<Tag tone="blue">Instruction: {({
           proceed_with_received:"Proceed with received items",
           wait_remaining:"Wait for remaining delivery",
@@ -168,6 +169,7 @@ export function CustomerCase({id,order}:{id:string;order?:string}) {
             return <li key={entry.id}>
               <div className="row"><strong>{entry.actor_type==="customer"?say("You","您"):"QC Warehouse"}</strong>
                 <small>{language&&<>{language} · </>}{stamp(entry.created_at)}</small></div>
+              {entry.id===data.review_result_event_id&&<strong>{say("Review result","本轮处理结论")}</strong>}
               <p lang={delivered??undefined} style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{entry.body}</p>
               {entry.media_ids?.length>0&&<MediaButton ids={entry.media_ids} label={say("View attached photos","查看附件照片")+" ("+entry.media_ids.length+")"}/>}
             </li>;
@@ -213,13 +215,15 @@ export function CustomerCase({id,order}:{id:string;order?:string}) {
           </Form>
           {sent&&<p role="status">{say("Your reply was sent.","回复已发送。")}</p>}
         </Panel>}
-        {data.state==="resolved"&&!data.merged_into_ticket_id&&<Panel title={say("Confirm resolution or reopen","确认解决或重新打开")}>
+        {data.state==="resolved"&&!data.merged_into_ticket_id&&<Panel title={missingResult?say("Request a review result","请求处理结论"):say("Confirm resolution or reopen","确认解决或重新打开")}>
+          {missingResult ? <p role="status">{say("There is no public result for this review. Reopen the case to request one before confirming.",
+            "本轮尚无可核实的公开处理结论。可重新打开工单，请客服提供结论后再确认。")}</p> :
           <div className="actions" style={{marginBottom:10}}>
             <Action primary idempotent run={async key=>{
               await send("/confirm-or-reopen",{action:"confirm_resolved",revision:data.revision},key);
               reload();
             }}>{say("Confirm Resolved & Close Case","确认已解决并关闭工单")}</Action>
-          </div>
+          </div>}
           <Form label={say("Reopen case with follow-up","提交说明并重新打开工单")} idempotent run={async(fields,key)=>{
             await send("/confirm-or-reopen",{action:"reopen",revision:data.revision,reason:text(fields,"reason")},key);
             reload();

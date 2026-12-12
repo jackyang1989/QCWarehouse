@@ -1014,14 +1014,27 @@ test("QC-AUD-030.05: verified context, real evidence, delivered text, customer c
   assert.doesNotMatch(JSON.stringify([list,incoming]),/Staff-only fixture|Private English rendering|source_text_snapshot|translation_confirmed_by/);
   const replied=(await c.fetch(api+"/messages",{revision:incoming.revision,body:"Photo A, please."})).body;
   assert.equal(replied.state,"waiting_internal");
-  const resolved=(await staff.fetch(events,{kind:"resolve",revision:replied.revision,body:"Internal case conclusion."})).body;
+  assert.equal(incoming.review_result_required,true);
+  assert.equal(incoming.review_result_event_id,null);
+  await staff.fetch(events,{kind:"resolve",revision:replied.revision,body:"Internal only."},"POST",409);
+  const resultRoute="/staff/support/tickets/"+created.id+"/reply-translated";
+  const firstResult=(await staff.fetch(resultRoute,{
+    revision:replied.revision,source_body:"Photo A shows the label from the original inspection.",source_locale:"en-US",
+    translated_body:"原检验照片 A 显示了所附标签。",target_locale:"zh-CN",confirm_high_risk:true,review_result:true,
+  },"POST",201)).body;
+  const resolved=(await staff.fetch(events,{kind:"resolve",revision:firstResult.revision,body:"Internal case conclusion."})).body;
   const confirm=api+"/confirm-or-reopen";
   await custB.client.fetch(confirm,{action:"reopen",revision:resolved.revision,reason:"Wrong organization"},"POST",404);
   const reopened=(await c.fetch(confirm,{action:"reopen",revision:resolved.revision,reason:"请再看一下第一张照片。"})).body;
   assert.equal(reopened.id,created.id);
   assert.equal(reopened.state,"waiting_internal");
   await c.fetch(confirm,{action:"confirm_resolved",revision:resolved.revision},"POST",409);
-  const reviewed=(await staff.fetch(events,{kind:"resolve",revision:reopened.revision,body:"Private second review."})).body;
+  await staff.fetch(events,{kind:"resolve",revision:reopened.revision,body:"Previous reply only."},"POST",409);
+  const secondResult=(await staff.fetch(resultRoute,{
+    revision:reopened.revision,source_body:"The label on photo A confirms size M. No retest was performed.",source_locale:"en-US",
+    translated_body:"复核照片 A，标签尺码为 M。本次只核对原图，未进行实物复测。",target_locale:"zh-CN",confirm_high_risk:true,review_result:true,
+  },"POST",201)).body;
+  const reviewed=(await staff.fetch(events,{kind:"resolve",revision:secondResult.revision,body:"Private second review."})).body;
   const closed=(await c.fetch(confirm,{action:"confirm_resolved",revision:reviewed.revision})).body;
   const again={action:"reopen",revision:closed.revision,reason:"New question about a second photograph."};
   const followKey=randomUUID();
@@ -1030,6 +1043,10 @@ test("QC-AUD-030.05: verified context, real evidence, delivered text, customer c
   assert.notEqual(next.id,created.id);
   const parent=(await c.fetch(api)).body,child=(await c.fetch("/cases/"+next.id)).body;
   assert.equal(parent.state,"closed");
+  assert.equal(parent.review_result_event_id,secondResult.event_id);
+  assert.equal(parent.events.at(-1).body,secondResult.delivered_body_snapshot);
+  assert.doesNotMatch(JSON.stringify(parent),/Private second review|Internal case conclusion|The label on photo A/);
+  assert.equal(child.review_result_event_id,null);
   assert.equal(parent.related_cases.filter((row:{id:string})=>row.id===next.id).length,1);
   assert.equal(child.related_cases[0].id,created.id);
   assert.equal(child.source.report_code,ownReport.report_code);
@@ -1051,10 +1068,21 @@ test("QC-AUD-030.05: verified context, real evidence, delivered text, customer c
   await custB.client.fetch("/cases/"+next.id,undefined,"GET",404);
 });
 
-async function followClosedCase(ticket:{id:string;revision:number},overrides:Record<string,unknown>) {
+async function followClosedCase(ticket:{id:string;revision:number},overrides:Record<string,unknown>,result?:string) {
   const c=custA.client;
+  let revision=ticket.revision;
+  if(result) {
+    const path="/staff/support/tickets/"+ticket.id+"/reply-translated";
+    const delivered=(await superAdmin.client.fetch(path,{
+      revision,source_body:result,source_locale:"en-US",target_locale:"en-US",confirm_high_risk:true,review_result:true,
+    },"POST",201)).body;
+    revision=delivered.revision;
+    const visible=(await c.fetch("/cases/"+ticket.id)).body;
+    assert.equal(visible.review_result_event_id,delivered.event_id);
+    assert.equal(visible.events.at(-1).body,result);
+  }
   const resolve=(await superAdmin.client.fetch("/staff/tickets/"+ticket.id+"/events",{
-    kind:"resolve",revision:ticket.revision,body:"Review is complete.",
+    kind:"resolve",revision,body:"Review is complete.",
   })).body;
   const confirm="/cases/"+ticket.id+"/confirm-or-reopen";
   const closed=(await c.fetch(confirm,{action:"confirm_resolved",revision:resolve.revision})).body;
@@ -1195,6 +1223,104 @@ test("QC-AUD-030.05: new follow-ups use the enabled exact category, not a siblin
   await admin.fetch(api,{revision:reclassified.revision,taxonomy_code:first.code},"PATCH",404);
 });
 
+test("QC-AUD-030.05: only a delivered public result in this review round permits confirmation",async()=>{
+  const own=await seedOrderWithReport(custA.orgId,custA.userId,"outbound");
+  const c=custA.client,staff=support1.client;
+  const report=(await c.fetch("/me/business-reports/"+own.reportId)).body;
+  const request={subject:"Review a report photo",message:"Please check the original photo of the label.",
+    taxonomy_code:"report_revision",order_id:own.orderId,report_id:own.reportId,item_id:own.itemId,
+    report_review_intent:"evidence_only",affected_release_id:report.review_release.release_id};
+  const ticket=(await c.fetch("/me/support/cases",request,"POST",201)).body;
+  const other=(await c.fetch("/me/support/cases",request,"POST",201)).body;
+  const api="/cases/"+ticket.id,events="/staff/tickets/"+ticket.id+"/events";
+  const work="/staff/support/tickets/"+ticket.id,post=work+"/reply-translated",confirm=api+"/confirm-or-reopen";
+  const read=async()=>(await c.fetch(api)).body;
+  const noticeCount=async()=>Number((await pool.query(
+    "SELECT count(*) FROM notification_masters WHERE event_type='ticket.reply' AND entity_id=$1",[ticket.id])).rows[0].count);
+  const resolve={kind:"resolve",body:"Internal review note, not customer-facing."};
+  const result={review_result:true,confirm_high_risk:true,source_locale:"zh-CN",target_locale:"en-US",
+    source_body:"核对原图，标签显示 M。实物已出库，无法复测。",translated_body:"The photo shows size M. The sample has shipped and cannot be retested."};
+  const plain=(await c.fetch("/me/support/cases",{subject:request.subject,message:request.message,taxonomy_code:request.taxonomy_code},"POST",201)).body;
+  assert.equal((await c.fetch("/cases/"+plain.id)).body.review_result_required,undefined);
+  await superAdmin.client.fetch("/staff/support/tickets/"+plain.id+"/reply-translated",{...result,revision:plain.revision},"POST",409);
+  const claimed=(await staff.fetch(events,{kind:"claim",revision:ticket.revision})).body;
+  const privateNote=(await staff.fetch(events,{kind:"internal_note",body:resolve.body,revision:claimed.revision})).body;
+  const message={...result,revision:privateNote.revision};
+  await c.fetch(post,message,"POST",403);
+  await receiverStaff.client.fetch(post,message,"POST",403);
+  await support2.client.fetch(post,message,"POST",409);
+  await staff.fetch(post,{...message,confirm_high_risk:false},"POST",409);
+  await staff.fetch(post,{...message,reply_by:"2031-01-01T00:00:00Z"},"POST",409);
+  await staff.fetch(events,{...resolve,revision:privateNote.revision,review_result:true},"POST",409);
+  await c.fetch(confirm,{action:"confirm_resolved",revision:privateNote.revision},"POST",409);
+  assert.equal((await read()).events.length,1);
+  assert.equal(await noticeCount(),0);
+
+  const key=randomUUID();
+  const send=async()=>(await staff.fetch(post,message,"POST",201,key)).body;
+  const [first,replay]=await Promise.all([send(),send()]);
+  assert.deepEqual(first,replay);
+  const visible=await read();
+  assert.equal(visible.review_result_event_id,first.event_id);
+  assert.equal(visible.events.length,2);
+  assert.equal(visible.events.at(-1).body,result.translated_body);
+  assert.equal(await noticeCount(),1);
+  assert.doesNotMatch(JSON.stringify(visible),/核对原图|Internal review note|source_text_snapshot/);
+  await custB.client.fetch(api,undefined,"GET",404);
+  await superAdmin.client.fetch("/staff/tickets/"+other.id+"/events",{
+    ...resolve,revision:other.revision,review_result_event_id:first.event_id,
+  },"POST",409);
+
+  // A customer addition, an ordinary staff question and a staff reopen
+  // without a new customer message must each invalidate the earlier result.
+  const more=(await c.fetch(api+"/messages",{revision:first.revision,body:"Which side of the label?"})).body;
+  assert.equal((await read()).review_result_event_id,null);
+  await staff.fetch(events,{...resolve,revision:first.revision},"POST",409);
+  await staff.fetch(events,{...resolve,revision:more.revision},"POST",409);
+  const next=(await staff.fetch(post,{...result,revision:more.revision},"POST",201)).body;
+  const query=(await staff.fetch(post,{revision:next.revision,source_body:"Which image do you mean?",
+    source_locale:"en-US",target_locale:"en-US",confirm_high_risk:true},"POST",201)).body;
+  assert.equal((await read()).review_result_event_id,null);
+  await staff.fetch(events,{...resolve,revision:query.revision},"POST",409);
+  const reply=(await staff.fetch(post,{...result,revision:query.revision},"POST",201)).body;
+  const solved=(await staff.fetch(events,{...resolve,revision:reply.revision})).body;
+  const reopened=(await staff.fetch(work+"/reopen",{reason:"Double-check the item number."})).body;
+  assert.equal((await read()).review_result_event_id,null);
+  await staff.fetch(events,{...resolve,revision:reopened.revision},"POST",409);
+  await c.fetch(confirm,{action:"confirm_resolved",revision:solved.revision},"POST",409);
+
+  const form=new FormData();
+  for(const [key,value] of Object.entries({...result,revision:reopened.revision}))form.set(key,String(value));
+  const {default:sharp}=await import("sharp");
+  const image=await sharp({create:{height:41,width:49,channels:3,background:"#427963"}}).png().toBuffer();
+  form.append("photo",new Blob([new Uint8Array(image)],{type:"image/png"}),"photo.png");
+  const res=await handle(new Request(appOrigin+"/api/v1"+post,{method:"POST",body:form,headers:{
+    origin:appOrigin,cookie:[...staff.jar].map(([k,v])=>k+"="+v).join("; "),
+    "x-csrf-token":staff.jar.get("qcw_csrf")!,"idempotency-key":randomUUID(),
+  }}),post);
+  assert.equal(res.status,201);
+  const final=await res.json();
+  assert.notEqual(final.event_id,reply.event_id);
+  const prepared=await read();
+  assert.equal(prepared.review_result_event_id,final.event_id);
+  assert.equal(prepared.events.at(-1).media_ids.length,1);
+  const finalResolved=(await staff.fetch(events,{...resolve,revision:final.revision})).body;
+  const close={action:"confirm_resolved",revision:finalResolved.revision};
+  await custB.client.fetch(confirm,close,"POST",404);
+  const confirmKey=randomUUID();
+  const complete=async()=>(await c.fetch(confirm,close,"POST",200,confirmKey)).body;
+  const [closed,again]=await Promise.all([complete(),complete()]);
+  assert.deepEqual(closed,again);
+  assert.equal(closed.state,"closed");
+  assert.equal((await read()).review_result_event_id,final.event_id);
+  const history=(await staff.fetch(work)).body.lifecycle_history;
+  for(const action of ["staff_resolve","customer_confirmed_closed"]){
+    const events=history.filter((h:{event_type:string})=>h.event_type===action);
+    assert.equal(events.at(-1).details.review_result_event_id,final.event_id);
+    if(action==="customer_confirmed_closed")assert.equal(events.length,1);
+  }
+});
+
 test("QC-AUD-030.05: an item can link its own selected release, not a sibling line or an inferred amendment",async()=>{
   const pair=await seedOrderWithReport(custA.orgId,custA.userId,"stored","amended");
   const sibling=await seedOrderWithReport(custA.orgId,custA.userId,"stored","single",false,pair);
@@ -1223,7 +1349,7 @@ test("QC-AUD-030.05: an item can link its own selected release, not a sibling li
   await pool.query(`INSERT INTO warehouses (id,warehouse_code,name_zh,name_en,status,timezone)
     VALUES ($1,'BJ69','北京69测试仓','Beijing 69 Test Hub','active','Asia/Shanghai')`,[otherWarehouse]);
   const next=await followClosedCase(original,{report_review_intent:"evidence_only",affected_release_id:pair.releaseId,
-    item_id:sibling.itemId,warehouse_id:otherWarehouse});
+    item_id:sibling.itemId,warehouse_id:otherWarehouse},"Version 2 covers this sample. No new physical work was authorized.");
   const preserved=(await c.fetch("/cases/"+next.id)).body.source;
   assert.equal(preserved.item_code,code);
   assert.deepEqual(preserved.report_release,{fact_version:2,release_code:detail.review_release.release_code,intent:"reinspection_request"});
@@ -1290,7 +1416,8 @@ test("QC-AUD-030.05: shipment support only follows an owned handover and its act
   const ticket=(await c.fetch(path,review,"POST",201)).body;
   const prior=(await c.fetch(path,review,"POST",201)).body;
   const next=await followClosedCase(prior,{report_review_intent:"reinspection_request",
-    affected_release_id:other.releaseId,report_id:other.reportId,item_id:other.itemId});
+    affected_release_id:other.releaseId,report_id:other.reportId,item_id:other.itemId},
+    "The carrier received this item. Only the published photos can be reviewed; physical retesting is unavailable.");
   const staff=superAdmin.client;
   const media=await photoPost(staff,"/staff/media",{kind:"intake_open"});
   await staff.fetch("/staff/shipments/"+shipment+"/return-received",{
@@ -1418,7 +1545,8 @@ test("QC-AUD-030.04: physical re-inspection requires the customer's active sampl
   assert.equal(customerCase.events[0].body,request.reason);
   assert(!JSON.stringify([stage,result,customerCase]).includes(storedId));
   await custB.client.fetch("/cases/"+result.ticket_id,undefined,"GET",404);
-  const child=await followClosedCase(customerCase,{reinspection_item_ids:[shippedId]});
+  const child=await followClosedCase(customerCase,{reinspection_item_ids:[shippedId]},
+    "We confirmed the request applies only to the sample still in custody. No physical work was authorized.");
   const inherited=(await pool.query("select details from tickets where id=$1",[child.id])).rows[0].details;
   assert.equal(inherited.after_sales_kind,"re_inspect");
   assert.deepEqual(inherited.reinspection_item_ids,[storedId]);

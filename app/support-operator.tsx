@@ -96,8 +96,8 @@ export function StaffTicketQueue() {
               {r.order_number && <Link href={"/admin/orders/"+r.order_number}>{r.order_number}</Link>}</div>,
             <div className="cell-stack" key="cat">{titles(l,categories,r.category)}<small>{titles(l,teams,r.support_team)}</small></div>,
             <div key="status" className="cell-stack">{priority(l,r.priority)}{status(l,r.state)}</div>,
-            r.assignee||l("待认领","Unassigned"),<div key="due" className="cell-stack">{r.is_overdue&&<Tag tone="red">{l("已超时","Overdue")}</Tag>}
-              <small>{stamp(r.next_action_at || r.created_at)}</small><Link href={link(r.id)}>{l("处理工单","Open case")}</Link></div>
+            r.assignee||(isOpen(r.state)?l("待认领","Unassigned"):"—"),<div key="due" className="cell-stack">{r.is_overdue&&<Tag tone="red">{l("已超时","Overdue")}</Tag>}
+              <small>{isOpen(r.state)?stamp(r.next_action_at):"—"}</small><Link href={link(r.id)}>{isOpen(r.state)?l("处理工单","Open case"):l("查看工单","View case")}</Link></div>
           ])} empty={l("当前筛选条件下暂无工单。","No matching cases.")}/>
         <div className="actions">{filters.page>1&&<button className="button" onClick={()=>change({page:filters.page-1})}>{l("上一页","Previous")}</button>}
           {list.data.has_more&&<button className="button" onClick={()=>change({page:filters.page+1})}>{l("下一页","Next")}</button>}</div>
@@ -264,6 +264,7 @@ export function StaffTicket({id,actor}:{id:string;actor:Row}) {
   if(!data || data.id!==id) return <p role="status">{l("正在读取工单…","Opening case…")}</p>;
   const open=isOpen(data.state), canWork=open&&(data.assignee_id===actor.id || actor.roles.includes("super_admin"));
   const ctx={l,data,actor,refresh};
+  const publishedResult=data.events.find((e:Row)=>e.id===data.review_result_event_id)?.delivered_body_snapshot;
   const update=async(body:Row,key?:string)=>{
     await request("/staff/tickets/"+id+"/events","POST",{revision:data.revision,...body},key);
     refresh();
@@ -295,7 +296,7 @@ export function StaffTicket({id,actor}:{id:string;actor:Row}) {
               aria-current={id===r.id?"page":undefined} className={id===r.id?"notice":"card"} style={{padding:8}}>
               <strong>{r.public_no}</strong>
               <div>{r.subject}</div>
-              <small>{r.assignee || l("待分配","Unassigned")} · {titles(l,states,r.state)}</small>
+              <small>{isOpen(r.state)&&(r.assignee || l("待分配","Unassigned"))+" · "}{titles(l,states,r.state)}</small>
             </Link>)}
           </div>
         </Panel>
@@ -331,7 +332,7 @@ export function StaffTicket({id,actor}:{id:string;actor:Row}) {
       <aside style={{flex:"1.3 1 255px",minWidth:0}}>
         <CustomerContext data={data} l={l}/>
         <Panel title={l("跟进安排","Ownership and follow-up")}>
-          <p>{data.assignee || l("待领取","Unassigned")} · {titles(l,teams,data.support_team)}</p>
+          <p>{data.assignee||(open?l("待领取","Unassigned"):titles(l,states,data.state))} · {titles(l,teams,data.support_team)}</p>
           {open&&!data.assignee_id && <Action primary idempotent run={key=>update({kind:"claim"},key)}>{l("领取工单","Claim case")}</Action>}
           {open&&data.staff_candidates.length>0 && <details><summary>{l("转派或释放","Reassign or release")}</summary>
             <Form key={data.revision} idempotent label={l("保存交接","Save handoff")} run={(f,key)=>
@@ -343,8 +344,8 @@ export function StaffTicket({id,actor}:{id:string;actor:Row}) {
               <Field name="reason" label={l("交接说明","Reason for reassignment")}/>
             </Form>
           </details>}
-          <p>{l("下一次跟进","Next follow-up")} · {stamp(data.next_follow_up_at)}<br/>{l("响应截止","Due")} · {stamp(data.next_action_at)}</p>
-          {data.waiting_reason && <p>{data.waiting_reason}</p>}
+          {open&&<p>{l("下一次跟进","Next follow-up")} · {stamp(data.next_follow_up_at)}<br/>{l("响应截止","Due")} · {stamp(data.next_action_at)}</p>}
+          {open&&data.waiting_reason && <p>{data.waiting_reason}</p>}
           {canWork && <Governance data={data} l={l} refresh={refresh}/>}
           {data.merged_into_ticket_id && <p><Link href={link(data.merged_into_ticket_id)}>{l("已合并至主工单","Merged into primary case")}</Link></p>}
           {data.merged_children.map((c:Row)=><p key={c.id}><Link href={link(c.id)}>{c.public_no}</Link> · {c.reason}</p>)}
@@ -354,10 +355,18 @@ export function StaffTicket({id,actor}:{id:string;actor:Row}) {
         </Panel>
         <Collaboration {...ctx} canWork={canWork}/>
         {canWork && data.category!=="identity_unclear" && !data.order_instruction && <Panel title={l("结案","Resolution")}>
-          <Form label={l("解决工单","Resolve case")} idempotent run={(f,key)=>update({kind:"resolve",body:text(f,"reason")},key)}>
-            <label>{l("内部解决说明，请先单独向客户发送公开结论","Internal summary. Send the customer a public reply first.")}
-              <textarea name="reason" required minLength={2} maxLength={2000}/></label>
-          </Form>
+          {data.review_result_required&&!publishedResult ?
+            <p role="status">{l("请先通过公开回复发送本轮处理结论。内部备注、普通询问和上轮答复不能作为解决依据。",
+              "Send this round’s result in a public reply before resolving. Private notes, questions and previous replies do not count.")}</p> :
+            <>
+              {publishedResult&&<div className="notice"><strong>{l("客户已可查看的本轮结论","Result visible to the customer")}</strong>
+                <p style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{publishedResult}</p></div>}
+              <Form label={l("解决工单","Resolve case")} idempotent run={(f,key)=>update({kind:"resolve",body:text(f,"reason")},key)}>
+                <label>{publishedResult?l("内部解决说明（不会发送给客户）","Internal summary (not shared with the customer)"):
+                  l("内部解决说明，请先单独向客户发送公开结论","Internal summary. Send the customer a public reply first.")}
+                  <textarea name="reason" required minLength={2} maxLength={2000}/></label>
+              </Form>
+            </>}
         </Panel>}
         {!open && !data.merged_into_ticket_id && <Panel title={l("重开工单","Reopen")}>
           <Form label={l("重开并继续跟进","Reopen for follow-up")} idempotent run={async(f,key)=>{
