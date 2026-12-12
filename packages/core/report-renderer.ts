@@ -664,12 +664,13 @@ export function buildCanonicalRenderDocument(params: {
         : [],
     }];
   });
+  const groupReport = !!factVersionId && !params.isTestSample && facts.report_kind === "sample_comparison";
   const taskCodeById = new Map<string, string>();
   const allModules = new Set<string>();
   for (const t of tasks) {
     const id = String(t.id ?? "");
-    const code = String(t.item_code ?? id.slice(0, 8));
-    if (id) taskCodeById.set(id, code);
+    const code = String(t.item_code ?? (groupReport ? "" : id.slice(0, 8)));
+    if (id && (!groupReport || (code && !z.string().uuid().safeParse(code).success))) taskCodeById.set(id, code);
     if (Array.isArray(t.compiled_modules)) {
       for (const m of t.compiled_modules) allModules.add(String(m).toLowerCase());
     }
@@ -741,8 +742,67 @@ export function buildCanonicalRenderDocument(params: {
   const pointNames = new Map<string,string>();
   const labels:Record<string,[string,string]> = {
     appearance:["外观","Appearance"], label:["标签","Label"], body_length:["衣长","Body length"],
-    chest_width:["胸宽","Chest width"], shoulder_width:["肩宽","Shoulder width"],
+    chest_width:["胸宽","Chest width"], shoulder_width:["肩宽","Shoulder width"], sleeve_width:["袖宽","Sleeve width"],
     outer_diameter:["外径","Outer diameter"], barcode_scannable:["条码识读","Barcode scan"],
+  };
+  const compRaw = facts.comparison && typeof facts.comparison === "object"
+    ? (facts.comparison as Record<string, unknown>)
+    : null;
+  const rawCompMembers = compRaw && Array.isArray(compRaw.members)
+    ? (compRaw.members as Array<Record<string, unknown>>)
+    : [];
+  const rawCompEvidence = compRaw && Array.isArray(compRaw.side_by_side_evidence)
+    ? (compRaw.side_by_side_evidence as Array<Record<string, unknown>>)
+    : [];
+  // A comparison task is a group, not a physical sample. Use only the
+  // frozen member and evidence links; amendments keep the original image.
+  const comparisonTask = new Map(tasks.map(t => [t.id, t.group_id]));
+  const memberCode = (id: unknown, allowCode = false) => {
+    if (!groupReport || typeof id !== "string" || !id) return undefined;
+    const matches = rawCompMembers.filter(m => m.item_id === id || (allowCode && m.item_code === id));
+    const code = matches.length === 1 ? matches[0].item_code : null;
+    return typeof code === "string" && code.trim() && !z.string().uuid().safeParse(code).success &&
+      rawCompMembers.filter(m => m.item_code === code).length === 1 ? code : undefined;
+  };
+  const pointLabels = new Map<string, Set<string>>();
+  if (groupReport) {
+    for (const r of rawResults) {
+      const name = locale === "zh-CN" ? r.point_label_zh : r.point_label_en;
+      if (typeof r.item_key !== "string" || typeof name !== "string" || !name.trim() ||
+          name === r.item_key || z.string().uuid().safeParse(name).success) continue;
+      const known = pointLabels.get(r.item_key) ?? new Set<string>();
+      known.add(name.trim());
+      pointLabels.set(r.item_key, known);
+    }
+  }
+  const pointName = (key: unknown): string => {
+    if (!groupReport) return formatMissing(key);
+    const code = String(key ?? "");
+    const known = pointLabels.get(code);
+    const unverified = locale === "zh-CN" ? "测量项待核实" : "Measurement name unverified";
+    if (known) return known.size === 1 ? [...known][0] : unverified;
+    return Object.hasOwn(labels, code) ? labels[code][locale === "zh-CN" ? 0 : 1] : unverified;
+  };
+  const comparisonCaption = (e: Record<string, unknown>) => {
+    if (!groupReport) return undefined;
+    const linked = rawCompEvidence.filter(ev => ev.media_asset_id === e.evidence_id);
+    if (!linked.length && e.evidence_purpose !== "comparison" && e.evidence_purpose !== "comparison_group") return undefined;
+    const ev = linked.length === 1 ? linked[0] : undefined;
+    const unknown = { sample_code: locale === "zh-CN" ? "同框样品待核实" : "Samples in frame unverified", point_label: "" };
+    if (!ev || !e.evidence_id || !e.task_id || ev.task_id !== e.task_id ||
+        !ev.group_id || comparisonTask.get(e.task_id) !== ev.group_id ||
+        !Array.isArray(compRaw?.group_ids) || !compRaw.group_ids.includes(ev.group_id) ||
+        typeof e.original_sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(e.original_sha256) ||
+        ev.original_sha256 !== e.original_sha256 ||
+        !Array.isArray(ev.member_item_ids)) return unknown;
+    const codes = ev.member_item_ids.map(id => memberCode(id));
+    if (codes.length < 2 || codes.some(c => !c) || new Set(codes).size !== codes.length) return unknown;
+    return {
+      sample_code: codes.join(" / "),
+      point_label: [ev.check_key ? pointName(ev.check_key) : null,
+        ev.before_reinspection ? (locale === "zh-CN" ? "复测前原图" : "Before reinspection") : null]
+        .filter(Boolean).join(" · "),
+    };
   };
   const canShowVisual = template.sections_config.some(sec=>sec.key==="visual_workmanship" && sec.enabled && sec.display_condition==="always");
   const packagingItems: CanonicalMeasurementRow[] = [];
@@ -788,8 +848,10 @@ export function buildCanonicalRenderDocument(params: {
     const pointLabel = locale === "zh-CN" ? r.point_label_zh : r.point_label_en;
 
     const row: CanonicalMeasurementRow = {
-      sample_code: taskCodeById.get(taskId) ?? (taskId.slice(0, 8) || "—"),
-      point_key: typeof pointLabel === "string" && pointLabel ? pointLabel : labels[itemKey]?.[locale==="zh-CN"?0:1] ?? itemKey,
+      sample_code: groupReport ? memberCode(r.component,true) ?? taskCodeById.get(taskId) ?? "—"
+        : taskCodeById.get(taskId) ?? (taskId.slice(0, 8) || "—"),
+      point_key: groupReport ? pointName(itemKey) : typeof pointLabel === "string" && pointLabel
+        ? pointLabel : labels[itemKey]?.[locale==="zh-CN"?0:1] ?? itemKey,
       component,
       status,
       actual_display: actualDisplay,
@@ -855,6 +917,7 @@ export function buildCanonicalRenderDocument(params: {
       original_sha256: formatMissing(e.original_sha256),
       sample_code: taskCodeById.get(String(e.task_id ?? "")),
       point_label:pointNames.get(String(e.task_id)+":"+String(e.capture_key)),
+      ...comparisonCaption(e),
       capture_time: typeof e.captured_at==="string" ? e.captured_at +
         (e.captured_time_trusted ? "" : (locale==="zh-CN" ? "（时间未核实）":" (unverified)"))
         : factVersionId ? (locale==="zh-CN" ? "拍摄时间未知":"Capture time unknown") : undefined,
@@ -873,14 +936,11 @@ export function buildCanonicalRenderDocument(params: {
   const clipOrder = Array.from(purchasedClips.keys());
   videos.sort((a,b) => (a.clip?clipOrder.indexOf(a.evidence_id):clipOrder.length) -
     (b.clip?clipOrder.indexOf(b.evidence_id):clipOrder.length));
-  const compRaw = facts.comparison && typeof facts.comparison === "object"
-    ? (facts.comparison as Record<string, unknown>)
-    : null;
   const rawSpreads = compRaw && Array.isArray(compRaw.metric_spreads)
     ? (compRaw.metric_spreads as Array<Record<string, unknown>>)
     : [];
   const comparisonSpreads: CanonicalComparisonSpread[] = rawSpreads.map((s) => ({
-    item_key: formatMissing(s.item_key),
+    item_key: pointName(s.item_key),
     unit: formatMissing(s.unit),
     sample_count_recorded: Number(s.sample_count_recorded ?? 0),
     expected_member_count: Number(s.expected_member_count ?? 0),
@@ -891,9 +951,6 @@ export function buildCanonicalRenderDocument(params: {
     max_display: s.max === null || s.max === undefined ? "—" : String(s.max),
     diff_display: formatMissing(s.display_diff),
   }));
-  const rawCompMembers = compRaw && Array.isArray(compRaw.members)
-    ? (compRaw.members as Array<Record<string, unknown>>)
-    : [];
   const comparisonMembers: CanonicalComparisonMember[] = rawCompMembers.map((m) => ({
     item_code: formatMissing(m.item_code),
     supplier_alias: typeof m.supplier_alias === "string" && m.supplier_alias ? m.supplier_alias : null,
@@ -902,19 +959,22 @@ export function buildCanonicalRenderDocument(params: {
     color_label: typeof m.color_label === "string" && m.color_label ? m.color_label : null,
     size_label: typeof m.size_label === "string" && m.size_label ? m.size_label : null,
   }));
-  const rawCompEvidence = compRaw && Array.isArray(compRaw.side_by_side_evidence)
-    ? (compRaw.side_by_side_evidence as Array<Record<string, unknown>>)
-    : [];
+  const issueNames = new Map([
+    ["attention", locale === "zh-CN" ? "一般差异关注" : "Needs attention"],
+    ["material_issue", locale === "zh-CN" ? "显著实质差异" : "Material difference"],
+    ["uncertain", locale === "zh-CN" ? "存疑待复核" : "Review required"],
+  ]);
   const comparisonSideBySide: CanonicalComparisonSideBySide[] = rawCompEvidence.map((ev) => {
     const trText = ev.id ? trMap.get(`comparison_evidence:${String(ev.id)}:diff_summary`) : undefined;
     return {
-      check_key: typeof ev.check_key === "string" ? ev.check_key : null,
+      check_key: typeof ev.check_key === "string" && ev.check_key ? pointName(ev.check_key) : null,
       member_count: Array.isArray(ev.member_item_ids) ? ev.member_item_ids.length : 0,
       diff_summary:
         locale === "zh-CN"
           ? formatMissing(trText ?? ev.diff_summary_zh ?? ev.diff_summary_en)
           : formatMissing(trText ?? ev.diff_summary_en ?? ev.diff_summary_zh),
-      severity: formatMissing(ev.severity),
+      severity: groupReport ? issueNames.get(String(ev.severity)) ?? (locale === "zh-CN" ? "等级待核实" : "Severity unverified")
+        : formatMissing(ev.severity),
     };
   });
   const comparisonSizeVarianceNote =

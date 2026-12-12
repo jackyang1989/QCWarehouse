@@ -685,6 +685,30 @@ test("T62-1 (32-F): Complete 3-sample compare E2E lifecycle -> delivery -> QR ve
   const pdfText = await extractPdfText(pdfBin.buffer);
   assert(pdfText.includes("Sup-Alpha"), "Published comparison PDF must display supplier identities");
   assert(pdfText.includes("1.5 cm"), "Published comparison PDF must display spread diff");
+  const readPublished = async (kind: string) => {
+    const variant = pubRes.body.release.published_variants_manifest.find(
+      (m: { locale: string; artifact_kind: string }) => m.locale === "zh-CN" && m.artifact_kind === kind,
+    );
+    const downloaded = await inspectorA.client.fetchRaw(
+      `/staff/reports/render-artifacts/${variant.render_artifact_id}/download`, undefined, "GET", 200,
+    );
+    return downloaded.buffer;
+  };
+  const zhHtml = (await readPublished("online_document")).toString("utf8");
+  const zhPdf = await extractPdfText(await readPublished("pdf"));
+  for (const [html, pdf, point, sideBySide, issue] of [
+    [htmlText, pdfText, "Chest width", "Side by side", "Needs attention"],
+    [zhHtml, zhPdf, "胸宽", "同框对比", "一般差异关注"],
+  ]) {
+    const caption = html.match(/<figcaption><strong>([^<]+)<\/strong>/)?.[1];
+    assert(caption && caption.includes(allItemCodes.join(" / ")), "Only the photographed member identities belong on the comparison photo");
+    assert(caption.includes(sideBySide) && caption.includes(point));
+    for (const text of [html.replace(/<[^>]+>/g, " "), pdf]) {
+      assert(text.includes(point) && text.includes(issue) && text.includes("1.5 cm"));
+      assert(text.replace(/\s+/g, "").includes(allItemCodes.join("/")));
+      assert(!text.includes("chest_width") && !text.includes(taskId.slice(0, 8) + " · "));
+    }
+  }
 
   // Customer sees report in Customer Report Center & public QR verifies release code
   const custReports = await custA.client.fetch("/me/business-reports");
