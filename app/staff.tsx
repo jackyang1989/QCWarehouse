@@ -25,6 +25,8 @@ import { AdminDispositionsWorkbench, AdminIncidentsWorkbench, AdminOverviewDashb
 import { BilingualEntityPanel } from "./bilingual-editor";
 import { OperationNoteList, OperationNotes } from "./operation-notes";
 import { operationNoteLimit } from "../packages/core/order-note-limits";
+import { FacilityAdministration } from "./admin-facilities";
+import { RegionAdministration, RegionPicker } from "./admin-region-desk";
 import { StaffAdministration } from "./admin-staff-desk";
 import { GlobalConfigInventoryDesk } from "./admin-config-inventory";
 
@@ -2168,6 +2170,10 @@ const LEGAL_KIND_ZH: Record<string, string> = {
 };
 
 export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:boolean}) {
+  if (path === "/admin/settings/regions") return <RegionAdministration actor={actor}/>;
+  if (["/admin/warehouses","/admin/workstations","/admin/devices"].includes(path)) {
+    return <FacilityAdministration key={path} actor={actor} path={path}/>;
+  }
   if (path === "/admin/invitations" || path === "/admin/roles") {
     return <StaffAdministration key={path} actor={actor} rolesPage={path === "/admin/roles"}/>;
   }
@@ -2301,7 +2307,7 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
           }}>
             <Field name="address_zh" label="中文地址（含专属码占位提示）"/><Field name="address_en" label="英文参考地址"/>
             <Field name="contact_name" label="仓库收件人"/><Field name="contact_phone" label="仓库电话"/>
-            <Field name="region_id" label="绑定有效行政区划 Region UUID（可选，校验激活区划）"/>
+            <RegionPicker/>
             <Select name="is_default" label="生效策略" choices={[{id:"true",label:"立即设为唯一默认公仓"},{id:"false",label:"先作为候选地址保存"}]}/>
           </Form>
         </Panel>

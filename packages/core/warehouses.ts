@@ -1,3 +1,4 @@
+import { facilityScope, requireFacilities } from "./facility-scope";
 import { z } from "zod";
 import type { DB } from "../db";
 import { audit, event, guard, lock, numericCode, one, role, shanghaiYYMMDD, uuid, type Actor } from "./common";
@@ -181,6 +182,7 @@ async function recalculateWarehouseCapacity(db: DB, warehouseId: string) {
 
 export async function listWarehouses(db: Pick<DB, "query">, actor: Actor) {
   role(actor, "super_admin", "warehouse_admin", "receiver", "inspector", "reviewer", "support", "finance");
+  const scope = await facilityScope(db, actor);
   const { rows } = await db.query(
     `select w.id, w.warehouse_code, w.name_zh, w.name_en, w.status, w.timezone,
             w.accept_new_orders, w.accept_inbound_transit, w.allow_fulfillment, w.allow_dispatch,
@@ -193,13 +195,16 @@ export async function listWarehouses(db: Pick<DB, "query">, actor: Actor) {
              join storage_locations sl on sl.id = wi.location_id
              where sl.warehouse_id = w.id and wi.custody_state in ('received', 'stored')) as occupied_units
      from warehouses w
+     where $1::text[] is null or w.id::text = any($1)
      order by w.created_at asc`,
+    [scope],
   );
-  return { warehouses: rows };
+  return { warehouses: rows, can_create: actor.roles.includes("super_admin") && scope === null };
 }
 
 export async function getWarehouseDetail(db: Pick<DB, "query">, actor: Actor, warehouseId: string) {
   role(actor, "super_admin", "warehouse_admin", "receiver", "inspector", "reviewer", "support", "finance");
+  const scope = await requireFacilities(db, actor, warehouseId);
   const warehouse = await one(
     db,
     `select w.*,
@@ -227,7 +232,29 @@ export async function getWarehouseDetail(db: Pick<DB, "query">, actor: Actor, wa
   const containers = (
     await db.query("select * from warehouse_containers where warehouse_id = $1 order by created_at desc limit 200", [warehouseId])
   ).rows;
-  return { warehouse, zones, bins, containers };
+  const transfers = actor.roles.some(r => r === "warehouse_admin" || r === "super_admin") ? (
+    await db.query(
+      `select t.id, t.transfer_no, t.item_count, t.status, t.dispatched_at, t.received_at,
+              t.to_warehouse_id = $1 as inbound,
+              case when $2::text[] is null or other.id::text = any($2) then other.warehouse_code end as partner_code,
+              c.container_code
+       from warehouse_transfer_orders t
+       join warehouses other on other.id = case when t.to_warehouse_id = $1 then t.from_warehouse_id else t.to_warehouse_id end
+       left join warehouse_containers c on c.id = t.container_id
+       where t.from_warehouse_id = $1 or t.to_warehouse_id = $1
+       order by (t.status in ('in_transit','dispatched')) desc, t.dispatched_at desc`,
+      [warehouseId, scope],
+    )
+  ).rows : [];
+  const reservations = actor.roles.some(r => r === "warehouse_admin" || r === "super_admin" || r === "receiver") ? (
+    await db.query(
+      `select r.id, r.reference_type, r.reference_id, r.quantity, r.expires_at, r.created_at, l.code
+       from location_reservations r join storage_locations l on l.id = r.location_id and l.warehouse_id = r.warehouse_id
+       where r.warehouse_id = $1 and r.status = 'active' order by r.created_at asc`,
+      [warehouseId],
+    )
+  ).rows : [];
+  return { warehouse, zones, bins, containers, transfers, reservations };
 }
 
 export async function createWarehouse(
@@ -237,6 +264,7 @@ export async function createWarehouse(
   sessionHash: string,
 ) {
   role(actor, "super_admin");
+  await requireFacilities(db, actor);
   await requireStaffMfa(db, actor, sessionHash, 15);
   await lock(db, `warehouse:code:${input.warehouse_code}`);
   if (input.receiving_address_snapshot_id) await assertValidWarehouseSnapshot(db, input.receiving_address_snapshot_id);
@@ -281,6 +309,7 @@ export async function updateWarehouseControls(
   sessionHash: string,
 ) {
   role(actor, "super_admin");
+  await requireFacilities(db, actor, warehouseId);
   await requireStaffMfa(db, actor, sessionHash, 15);
   const current = await one<{
     id: string;
@@ -370,6 +399,7 @@ export async function updateWarehouseControls(
 
 export async function previewWarehouseDeactivationImpact(db: Pick<DB, "query">, actor: Actor, warehouseId: string) {
   role(actor, "super_admin", "warehouse_admin");
+  await requireFacilities(db, actor, warehouseId);
   await one(db, "select id from warehouses where id = $1", [warehouseId]);
   const counts = await one<{
     occupied_items: number;
@@ -406,6 +436,7 @@ export async function archiveWarehouse(
   sessionHash: string,
 ) {
   role(actor, "super_admin");
+  await requireFacilities(db, actor, warehouseId);
   await requireStaffMfa(db, actor, sessionHash, 15);
   const wh = await one<{ id: string; status: string; warehouse_code: string }>(
     db,
@@ -441,6 +472,7 @@ export async function createWarehouseZone(
   input: z.infer<typeof warehouseZoneCreateSchema>,
 ) {
   role(actor, "super_admin", "warehouse_admin");
+  await requireFacilities(db, actor, warehouseId);
   const wh = await one<{ id: string; status: string }>(
     db,
     "select id, status from warehouses where id = $1 for update",
@@ -467,6 +499,7 @@ export async function batchCreateWarehouseBins(
   input: z.infer<typeof warehouseBinBatchSchema>,
 ) {
   role(actor, "super_admin", "warehouse_admin");
+  await requireFacilities(db, actor, warehouseId);
   const wh = await one<{ id: string; warehouse_code: string; status: string }>(
     db,
     "select id, warehouse_code, status from warehouses where id = $1 for update",
@@ -540,6 +573,7 @@ export async function updateBinGovernance(
     notes: string | null;
   }>(db, "select id, code, warehouse_id, capacity, reserved_units, active, frozen, notes from storage_locations where id = $1 for update", [locationId]);
 
+  await requireFacilities(db, actor, loc.warehouse_id);
   const occupied = Number(
     (
       await db.query<{ n: string }>(
@@ -602,6 +636,7 @@ export async function reserveLocationSpace(
     "select id, code, warehouse_id, capacity, reserved_units, active, frozen from storage_locations where id = $1 for update",
     [input.location_id],
   );
+  await requireFacilities(db, actor, loc.warehouse_id);
   guard(loc.warehouse_id, "BIN_WAREHOUSE_UNASSIGNED", "Location must belong to a configured warehouse to reserve capacity.", 409);
   const wh = await one<{ status: string }>(db, "select status from warehouses where id = $1 for share", [loc.warehouse_id]);
   guard(wh.status === "active" || wh.status === "paused", "WAREHOUSE_NOT_OPERATIONAL", "Cannot reserve bins in a draft or archived warehouse.", 409);
@@ -642,11 +677,12 @@ export async function reserveLocationSpace(
 
 export async function releaseLocationReservation(db: DB, actor: Actor, reservationId: string) {
   role(actor, "super_admin", "warehouse_admin", "receiver");
-  const res = await one<{ id: string; location_id: string; quantity: number; status: string }>(
+  const res = await one<{ id: string; location_id: string; warehouse_id: string; quantity: number; status: string }>(
     db,
-    "select id, location_id, quantity, status from location_reservations where id = $1 for update",
+    "select id, location_id, warehouse_id, quantity, status from location_reservations where id = $1 for update",
     [reservationId],
   );
+  await requireFacilities(db, actor, res.warehouse_id);
   guard(res.status === "active", "RESERVATION_NOT_ACTIVE", `Reservation '${reservationId}' is already '${res.status}'.`, 409);
   await db.query("select id from storage_locations where id = $1 for update", [res.location_id]);
   await db.query("update storage_locations set reserved_units = greatest(0, reserved_units - $2) where id = $1", [
@@ -669,6 +705,7 @@ export async function recommendEmptyLocations(
   query: z.infer<typeof recommendLocationsQuerySchema>,
 ) {
   role(actor, "super_admin", "warehouse_admin", "receiver", "inspector");
+  await requireFacilities(db, actor, warehouseId);
   const params: unknown[] = [warehouseId, query.min_free_units];
   const zoneFilter = query.zone_type ? (params.push(query.zone_type), `and wz.zone_type = $${params.length}`) : "";
   params.push(query.limit);
@@ -711,6 +748,7 @@ export async function createWarehouseContainer(
   input: z.infer<typeof containerCreateSchema>,
 ) {
   role(actor, "super_admin", "warehouse_admin", "receiver");
+  await requireFacilities(db, actor, warehouseId);
   const wh = await one<{ id: string; status: string }>(
     db,
     "select id, status from warehouses where id = $1 for update",
@@ -757,6 +795,7 @@ export async function moveOrNestContainer(
     "select id, warehouse_id, status, location_id, parent_container_id from warehouse_containers where id = $1 for update",
     [containerId],
   );
+  await requireFacilities(db, actor, cur.warehouse_id);
   guard(cur.status === "active", "CONTAINER_NOT_ACTIVE", `Cannot move container while status is '${cur.status}'.`, 409);
   await lock(db, `warehouse_containers:${cur.warehouse_id}`);
 
@@ -806,6 +845,7 @@ export async function createAndDispatchTransfer(
   input: z.infer<typeof transferDispatchSchema>,
 ) {
   role(actor, "super_admin", "warehouse_admin");
+  await requireFacilities(db, actor, input.from_warehouse_id, input.to_warehouse_id);
   guard(input.from_warehouse_id !== input.to_warehouse_id, "INVALID_TRANSFER_ROUTE", "Source and destination warehouses must differ.", 422);
 
   const fromWh = await one<{ id: string; status: string }>(
@@ -883,6 +923,7 @@ export async function receiveWarehouseTransfer(
     "select id, to_warehouse_id, container_id, item_count, status from warehouse_transfer_orders where id = $1 for update",
     [transferId],
   );
+  await requireFacilities(db, actor, tr.to_warehouse_id);
   guard(tr.status === "in_transit" || tr.status === "dispatched", "TRANSFER_NOT_RECEIVABLE", `Transfer '${transferId}' cannot be received in status '${tr.status}'.`, 409);
 
   if (input.destination_location_id) {
@@ -914,11 +955,22 @@ export async function receiveWarehouseTransfer(
 
 export async function listPackagingConsumables(db: Pick<DB, "query">, actor: Actor, warehouseId: string) {
   role(actor, "super_admin", "warehouse_admin", "receiver", "finance");
+  await requireFacilities(db, actor, warehouseId);
   const { rows } = await db.query(
     "select * from packaging_consumables where warehouse_id = $1 order by sku_code asc",
     [warehouseId],
   );
-  return { warehouse_id: warehouseId, consumables: rows };
+  const movements = actor.roles.some(r => r === "warehouse_admin" || r === "super_admin" || r === "finance") ? (
+    await db.query(
+      `select c.sku_code, m.delta_qty, m.balance_after, m.reason_code, m.reference_id, m.created_at,
+              u.display_name as actor_name
+       from consumable_stock_ledger m join packaging_consumables c on c.id = m.consumable_id
+       left join users u on u.id = m.actor_id
+       where c.warehouse_id = $1 order by m.created_at desc limit 100`,
+      [warehouseId],
+    )
+  ).rows : [];
+  return { warehouse_id: warehouseId, consumables: rows, movements };
 }
 
 export async function createPackagingConsumable(
@@ -928,6 +980,7 @@ export async function createPackagingConsumable(
   input: z.infer<typeof consumableCreateSchema>,
 ) {
   role(actor, "super_admin", "warehouse_admin");
+  await requireFacilities(db, actor, warehouseId);
   const wh = await one<{ status: string }>(db, "select status from warehouses where id = $1 for share", [warehouseId]);
   guard(wh.status !== "archived", "WAREHOUSE_ARCHIVED", "Cannot add consumables to an archived warehouse.", 409);
 
@@ -954,6 +1007,7 @@ export async function adjustConsumableStock(
     "select id, warehouse_id, sku_code, on_hand_qty, status from packaging_consumables where id = $1 for update",
     [consumableId],
   );
+  await requireFacilities(db, actor, cur.warehouse_id);
   guard(cur.status === "active", "CONSUMABLE_DISABLED", "Disabled consumable SKU cannot be adjusted.", 409);
   const nextQty = cur.on_hand_qty + input.delta_qty;
   guard(nextQty >= 0, "INSUFFICIENT_CONSUMABLE_STOCK", `Consumable '${cur.sku_code}' has ${cur.on_hand_qty} on hand; cannot apply delta ${input.delta_qty}.`, 409);

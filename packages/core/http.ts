@@ -2953,7 +2953,11 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const devReqDecide=path.match(/^\/staff\/device-requests\/([a-f0-9-]{36})\/decide$/i);
   if(method==="POST" && devReqDecide) {
-    return extraWrite(req,path,actor,deviceDecisionSchema,(db,a,b)=>decideDeviceAuthorization(db,a,idSchema.parse(devReqDecide[1]),b));
+    csrf(req);
+    const a=actorRequired(actor), key=idSchema.parse(req.headers.get("idempotency-key"));
+    const decision=deviceDecisionSchema.parse(await input(req)), requestId=idSchema.parse(devReqDecide[1]);
+    // Device bootstrap material is delivered once and must never enter extraWrite's cached JSON.
+    return json(await transaction(db=>decideDeviceAuthorization(db,a,requestId,decision,hash(getCookie(req,"session")),key)));
   }
   const devRevoke=path.match(/^\/staff\/devices\/([a-f0-9-]{36})\/revoke$/i);
   if(method==="POST" && devRevoke) {

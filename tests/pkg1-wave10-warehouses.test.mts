@@ -23,6 +23,7 @@ process.env.NODE_ENV = "test";
 const origin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
 const { handle } = await import("../packages/core/http");
 const { pool, transaction } = await import("../packages/db");
+const { canOpenStaffPage, resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
 const { seedAuthoritativeChinaRegions } = await import("../packages/core/regions-seed");
 
 before(async () => {
@@ -384,4 +385,48 @@ test("TASK-182: self-operated warehouse creation, address snapshots, batch bins,
     { status: "paused", accept_new_orders: false, accept_inbound_transit: true, allow_fulfillment: false, allow_dispatch: false, reason: "Holiday pause keeping transit open" },
     "PATCH",
   );
+
+  // A warehouse supervisor can govern assigned locations but not another site or the global controls.
+  await pool.query(
+    `insert into staff_profiles (user_id, employee_no, work_email, employment_status, account_security_status, allowed_warehouse_ids)
+     select user_id, 'WH-LOCAL-1', 'receiving@qcw.test', 'active', 'active', array[$1::text]
+     from staff_roles where role = 'warehouse_admin' limit 1`, [szWh.id],
+  );
+  const local = await receiver.fetch("/staff/warehouses");
+  assert.deepEqual(local.warehouses.map((w: {id: string}) => w.id), [szWh.id]);
+  assert.equal(local.can_create, false);
+  const scoped = await receiver.fetch(`/staff/warehouses/${szWh.id}`);
+  assert.equal(scoped.transfers.find((t: {id: string}) => t.id === tr.id).partner_code, null);
+  assert.equal(detail.transfers.find((t: {id: string}) => t.id === tr.id).partner_code, ywWh.warehouse_code);
+  await receiver.fetch(`/staff/warehouse-bins/${bin2Id}`, { frozen: true }, "PATCH");
+  await receiver.fetch(`/staff/warehouses/${szWh.id}/controls`, { status: "active" }, "PATCH", 403);
+  for (const suffix of ["", "/consumables", "/archive-impact"]) {
+    await receiver.fetch(`/staff/warehouses/${ywWh.id}${suffix}`, undefined, "GET", 403);
+  }
+  await receiver.fetch(`/staff/warehouse-bins/${ywBins.added[0].id}`, { frozen: true }, "PATCH", 403);
+  await receiver.fetch(`/staff/warehouses/${ywWh.id}/zones`, {
+    zone_code: "UNASSIGNED", name_zh: "未授权", name_en: "Unassigned", zone_type: "receiving",
+  }, "POST", 403);
+  await receiver.fetch("/staff/warehouse-transfers", {
+    from_warehouse_id: szWh.id, to_warehouse_id: ywWh.id, item_count: 1,
+  }, "POST", 403);
+  const remote = await admin.fetch(`/staff/warehouses/${ywWh.id}`);
+  assert.equal(remote.bins.find((b: {id: string}) => b.id === ywBins.added[0].id).frozen, false);
+  assert.equal(remote.zones.some((z: {zone_code: string}) => z.zone_code === "UNASSIGNED"), false);
+});
+
+test("TASK-181/182/183: facility route access matches navigation, no global region grants for supervisors", () => {
+  const sites = ["/admin/warehouses", "/admin/workstations", "/admin/devices"];
+  for (const url of [...sites, "/admin/settings/regions"]) {
+    const route = resolvePortalRoute(url);
+    assert.ok(route);
+    assert.equal(route.view, "admin");
+    for (const role of ["super_admin", "warehouse_admin", "receiver", "inspector", "reviewer", "finance", "support", "template_admin"]) {
+      const allowed = role === "super_admin" || (role === "warehouse_admin" && sites.includes(url));
+      assert.equal(canOpenStaffPage(url, route, [role]), allowed, role + " / direct / " + url);
+      for (const lang of ["zh-CN", "en-US"] as const) {
+        assert.equal(staffTabs("admin", [role], undefined, lang).some(([p])=>p===url), allowed, role + " / " + lang + " / " + url);
+      }
+    }
+  }
 });

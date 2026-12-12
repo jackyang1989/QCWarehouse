@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, privateDecrypt, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
@@ -45,12 +45,12 @@ after(() => pool.end());
 
 class Client {
   jar = new Map<string, string>();
-  async fetch(path: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200) {
+  async fetch(path: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
     const headers: Record<string, string> = { origin };
     if (this.jar.size) headers.cookie = [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ");
     if (body !== undefined) {
       headers["content-type"] = "application/json";
-      headers["idempotency-key"] = randomUUID();
+      headers["idempotency-key"] = key;
       const csrf = this.jar.get("qcw_csrf");
       if (csrf) headers["x-csrf-token"] = csrf;
     }
@@ -68,7 +68,7 @@ class Client {
       if (m) this.jar.set(m[1], m[2]);
     }
     const data = await res.json();
-    assert.equal(res.status, expected, path + " " + JSON.stringify(data));
+    assert.equal(res.status, expected, path + " " + (data?.error?.code || ""));
     return data;
   }
   async loginOtp(email: string) {
@@ -284,11 +284,28 @@ test("TASK-183: workstations A/B/C, device auth policy & approval, anti-self-app
   assert.equal(selfRejected.approval_status, "rejected");
 
   // Admin approves inspector's camera request -> approved !== online until real device heartbeat with issued device_secret
-  const approvedCam = await admin.fetch(
+  const approvalKey = randomUUID();
+  const decide = () => admin.fetch(
     `/staff/device-requests/${reqCam.request.id}/decide`,
     { decision: "approve", note: "Approved for Station B1" },
-    "POST",
+    "POST", 200, approvalKey,
   );
+  const receipts = await Promise.all([decide(), decide()]);
+  assert.equal(receipts.filter(r => Boolean(r.device_secret)).length, 1);
+  const approvedCam = receipts.find(r => r.device_secret);
+  assert.equal(receipts.every(r=>r.approval_status==="approved" && r.device_id===approvedCam.device_id), true);
+  const repeated = await decide();
+  assert.equal("device_secret" in repeated, false);
+  const cached = (await pool.query("select response from idempotency_keys where key=$1", [approvalKey])).rows;
+  assert.equal(cached.length, 1);
+  assert.equal("device_secret" in cached[0].response, false);
+  const protectedRows = await pool.query(
+    `select exists (select 1 from audit_events where position($1 in after::text)>0)
+       or exists (select 1 from outbox_events where position($1 in payload::text)>0)
+       or exists (select 1 from idempotency_keys where position($1 in response::text)>0) as exposed`,
+    [approvedCam.device_secret],
+  );
+  assert.equal(protectedRows.rows[0].exposed, false);
   assert.equal(approvedCam.approval_status, "approved");
   assert.equal(approvedCam.online_status, "offline");
   assert(approvedCam.device_secret);
@@ -514,6 +531,36 @@ test("TASK-183: workstations A/B/C, device auth policy & approval, anti-self-app
   await admin.fetch(`/staff/devices/${pendingCam2.device_id}/revoke`, { reason: "Revoked before decision" }, "POST");
   await admin.fetch(`/staff/device-requests/${pendingCam2.request.id}/decide`, { decision: "approve" }, "POST", 409);
 
+  // Browser approvals use a verified device public key. Invalid input must leave the ticket pending;
+  // the valid envelope works only for the intended client and never enters the replay receipt.
+  const handoffRequest = await inspector.fetch("/staff/device-requests", {
+    warehouse_id: wh.id, workstation_id: wsB.id, device_code:"LOCAL-CAMERA-03", device_role:"camera",
+    ownership_type:"warehouse_owned", hardware_fingerprint:"isolated-device-instance-03",
+  }, "POST", 201);
+  const path = "/staff/device-requests/"+handoffRequest.request.id+"/decide";
+  await admin.fetch(path, {decision:"approve",handoff_public_key:"invalid"}, "POST", 422);
+  const pendingRows = (await admin.fetch("/staff/device-requests")).requests;
+  assert.equal(pendingRows.find((request:{id:string})=>request.id===handoffRequest.request.id).request_status,"pending");
+  const pair = generateKeyPairSync("rsa", {modulusLength:2048});
+  const publicKey = pair.publicKey.export({type:"spki",format:"pem"});
+  const sealKey = randomUUID();
+  const seal = () => admin.fetch(path,{decision:"approve",handoff_public_key:publicKey},"POST",200,sealKey);
+  const sealed = await seal();
+  assert.equal("device_secret" in sealed,false);
+  const replay = await seal();
+  assert.equal("device_secret" in replay || "sealed_handoff" in replay,false);
+  const unwrapped = privateDecrypt({key:pair.privateKey,oaepHash:"sha256"}, Buffer.from(sealed.sealed_handoff,"base64")).toString("utf8");
+  const online = await standaloneDevice.fetch("/devices/heartbeat",{
+    device_code:"LOCAL-CAMERA-03",hardware_fingerprint:"isolated-device-instance-03",device_secret:unwrapped,
+  });
+  assert.equal(online.online_status,"online");
+  await admin.fetch("/staff/devices/"+handoffRequest.device_id+"/revoke",{reason:"End fixture session"});
+  const replayAfterRevocation = await seal();
+  assert.equal("sealed_handoff" in replayAfterRevocation || "device_secret" in replayAfterRevocation,false);
+  await standaloneDevice.fetch("/devices/heartbeat",{
+    device_code:"LOCAL-CAMERA-03",hardware_fingerprint:"isolated-device-instance-03",device_secret:unwrapped,
+  },"POST",403); // Revoked credential is explicitly denied (not a fingerprint mismatch).
+
   // Finding 2 regression: preregistered_only blocks mismatched fingerprint, revoked fingerprint & spoofed ownership_type
   await admin.fetch(
     "/staff/device-access-policies",
@@ -578,4 +625,37 @@ test("TASK-183: workstations A/B/C, device auth policy & approval, anti-self-app
     `/staff/workstations/sellability-check?warehouse_id=${wh.id}&required_device_roles=scale&required_skill_code=apparel_macro`,
   );
   assert.equal(sellScaleAfterMaint.sellable, false);
+
+  // A second site is outside this supervisor's scope; list, lookup and transitions use the same restriction.
+  const second = await admin.fetch("/staff/warehouses", {
+    warehouse_code: "SZ-WS-02", name_zh: "隔离测试仓", name_en: "Second facility",
+    receiving_address_snapshot_id: snap.id,
+  }, "POST", 201);
+  await pool.query(
+    `insert into staff_profiles (user_id, employee_no, work_email, employment_status, account_security_status, allowed_warehouse_ids)
+     select user_id, 'WH-LOCAL-2', 'receiving@qcw.test', 'active', 'active', array[$1::text]
+     from staff_roles where role = 'warehouse_admin' limit 1`, [second.id],
+  );
+  const localStation = (await receiver.fetch("/staff/workstations", {
+    warehouse_id: second.id, station_code: "LOCAL-PACK", station_type: "C_pack_handover", name_zh: "本仓打包", name_en: "Local packing",
+  }, "POST", 201)).workstation;
+  await receiver.fetch(`/staff/workstations/${localStation.id}/status`, { status: "maintenance" }, "PATCH");
+  assert.deepEqual((await receiver.fetch("/staff/workstations")).workstations.map((w: {id: string}) => w.id), [localStation.id]);
+  assert.equal((await receiver.fetch("/staff/device-access-policies?warehouse_id=" + second.id)).policy.mode, "manual_first_approval");
+  assert.deepEqual((await receiver.fetch("/staff/devices")).devices, []);
+  assert.deepEqual((await receiver.fetch("/staff/device-requests")).requests, []);
+  assert.deepEqual((await receiver.fetch("/staff/inspector-skills")).skills, []);
+  for (const path of ["workstations", "devices", "device-requests", "device-access-policies", "workstations/sellability-check"]) {
+    await receiver.fetch(`/staff/${path}?warehouse_id=${wh.id}`, undefined, "GET", 403);
+  }
+  await receiver.fetch(`/staff/workstations/${wsB.id}/status`, { status: "active" }, "PATCH", 403);
+  await receiver.fetch(`/staff/devices/${preScale.id}/revoke`, { reason: "Out of scope" }, "POST", 403);
+  await receiver.fetch(`/staff/devices/${preScale.id}/calibration`, { log_type: "fault_report", outcome: "open" }, "POST", 403);
+  await receiver.fetch(`/staff/device-requests/${reqCam.request.id}/decide`, { decision: "approve" }, "POST", 403);
+  await receiver.fetch("/staff/inspector-skills", { user_id: inspectorUserId, skill_code: "apparel_macro" }, "PUT", 403);
+  const stationRows = (await admin.fetch("/staff/workstations")).workstations;
+  assert.equal(stationRows.find((w: {id: string}) => w.id === wsB.id).status, "maintenance");
+  const scaleState = (await admin.fetch("/staff/devices")).devices.find((d: {id: string}) => d.id === preScale.id);
+  assert.equal(scaleState.approval_status, "approved");
+  assert.equal("device_secret" in scaleState || "hardware_fingerprint_hash" in scaleState, false);
 });

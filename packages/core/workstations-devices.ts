@@ -1,7 +1,9 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { facilityFilter, facilityScope, requireCertificationScope, requireFacilities } from "./facility-scope";
+import { createPublicKey, publicEncrypt, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { DB } from "../db";
-import { audit, event, guard, hash, lock, one, role, uuid, type Actor } from "./common";
+import { requireStaffMfa } from "./auth";
+import { audit, event, guard, hash, idempotent, lock, one, role, uuid, type Actor } from "./common";
 import { listStaffInbox, markStaffInboxRead } from "./communications";
 import { recordRevocationTombstone } from "./media-center";
 
@@ -61,6 +63,7 @@ export const deviceRequestSchema = z.object({
 
 export const deviceDecisionSchema = z.object({
   decision: z.enum(["approve", "reject"]),
+  handoff_public_key: z.string().trim().max(8192).optional(),
   note: z.string().trim().max(500).nullable().optional(),
   confirm_owner_owned: z.boolean().default(false),
   calibration_due_at: z.string().datetime().nullable().optional(),
@@ -124,7 +127,7 @@ function safeHexEqual(a: string, b: string): boolean {
   return ab.length === bb.length && timingSafeEqual(ab, bb);
 }
 
-async function resolveAdminUserIds(db: Pick<DB, "query">, roles: readonly string[] = ADMIN_ROLES): Promise<string[]> {
+async function resolveAdminUserIds(db: Pick<DB, "query">, warehouseId: string): Promise<string[]> {
   const { rows } = await db.query<{ id: string }>(
     `select distinct u.id
      from users u
@@ -132,9 +135,13 @@ async function resolveAdminUserIds(db: Pick<DB, "query">, roles: readonly string
      left join staff_profiles sp on sp.user_id = u.id
      where u.status = 'active'
        and sr.role = any($1::text[])
+       and (sp.user_id is null or cardinality(sp.allowed_warehouse_ids) = 0 or $2 = any(sp.allowed_warehouse_ids))
+       and not exists (select 1 from staff_custom_role_assignments a
+                       join rbac_roles r on r.id = a.role_id and r.status = 'active'
+                       where a.user_id = u.id and cardinality(a.warehouse_scope) > 0 and not ($2 = any(a.warehouse_scope)))
        and (sp.user_id is null or (sp.employment_status = 'active' and sp.account_security_status = 'active'))
      order by u.id`,
-    [roles],
+    [ADMIN_ROLES, warehouseId],
   );
   return rows.map((r) => r.id);
 }
@@ -193,12 +200,8 @@ async function getEffectiveAccessPolicy(db: Pick<DB, "query">, warehouseId: stri
 
 export async function listWorkstations(db: Pick<DB, "query">, actor: Actor, warehouseId?: string) {
   role(actor, ...READ_ROLES);
-  const params: unknown[] = [];
-  let where = "";
-  if (warehouseId) {
-    params.push(z.uuid().parse(warehouseId));
-    where = "where w.warehouse_id = $1";
-  }
+  const params = [await facilityFilter(db, actor, warehouseId && z.uuid().parse(warehouseId))];
+  const where = "where $1::text[] is null or w.warehouse_id::text = any($1)";
   const { rows } = await db.query(
     `select w.id, w.warehouse_id, w.station_code, w.station_type, w.name_zh, w.name_en,
             w.zone_id, w.status, w.required_device_roles, w.created_at, w.updated_at
@@ -216,6 +219,7 @@ export async function createWorkstation(
   input: z.infer<typeof workstationCreateSchema>,
 ) {
   role(actor, ...ADMIN_ROLES);
+  await requireFacilities(db, actor, input.warehouse_id);
   const wh = await one<{ id: string; status: string }>(
     db,
     "select id, status from warehouses where id = $1 for share",
@@ -278,6 +282,7 @@ export async function updateWorkstationStatus(
     "select id, status, warehouse_id from workstations where id = $1 for update",
     [stationId],
   );
+  await requireFacilities(db, actor, existing.warehouse_id);
   const updated = await one(
     db,
     `update workstations set status = $2, updated_at = now()
@@ -295,10 +300,12 @@ export async function updateWorkstationStatus(
 export async function getDeviceAccessPolicy(db: Pick<DB, "query">, actor: Actor, warehouseId?: string) {
   role(actor, ...READ_ROLES);
   if (warehouseId && warehouseId !== "*") {
+    await requireFacilities(db, actor, warehouseId);
     return { policy: await getEffectiveAccessPolicy(db, z.uuid().parse(warehouseId)) };
   }
   const { rows } = await db.query(
-    "select warehouse_id, mode, allow_owner_self_confirm, max_lease_minutes, updated_at from device_access_policies order by warehouse_id",
+    "select warehouse_id, mode, allow_owner_self_confirm, max_lease_minutes, updated_at from device_access_policies where $1::text[] is null or warehouse_id = any($1) order by warehouse_id",
+    [await facilityScope(db, actor)],
   );
   return { policies: rows };
 }
@@ -309,6 +316,7 @@ export async function setDeviceAccessPolicy(
   input: z.infer<typeof deviceAccessPolicySchema>,
 ) {
   role(actor, "super_admin");
+  await requireFacilities(db, actor, ...(input.warehouse_id === "*" ? [] : [input.warehouse_id]));
   if (input.warehouse_id !== "*") {
     await one(db, "select id from warehouses where id = $1 for share", [input.warehouse_id]);
   }
@@ -331,18 +339,19 @@ export async function setDeviceAccessPolicy(
 
 export async function listDevices(db: Pick<DB, "query">, actor: Actor, warehouseId?: string) {
   role(actor, ...READ_ROLES);
-  const params: unknown[] = [];
-  let where = "";
-  if (warehouseId) {
-    params.push(z.uuid().parse(warehouseId));
-    where = "where d.warehouse_id = $1";
-  }
+  const params = [await facilityFilter(db, actor, warehouseId && z.uuid().parse(warehouseId))];
+  const where = "where $1::text[] is null or d.warehouse_id::text = any($1)";
   const { rows } = await db.query(
     `select d.id, d.device_code, d.warehouse_id, d.workstation_id, d.device_role, d.ownership_type,
             d.manufacturer, d.model, d.serial_number, d.approval_status, d.online_status,
             d.auth_generation, d.capability_tags, d.spec_meta, d.calibration_due_at,
             d.last_calibrated_at, d.registered_by, d.approved_by, d.approved_at,
-            d.revoked_by, d.revoked_at, d.revocation_reason, d.created_at
+            d.revoked_by, d.revoked_at, d.revocation_reason, d.created_at,
+            (select jsonb_agg(recent order by recent.created_at desc) from
+               (select l.log_type, l.outcome, l.measured_params, l.notes, l.next_due_at, l.created_at,
+                       u.display_name as recorded_by_name
+                from device_calibration_logs l left join users u on u.id = l.recorded_by
+                where l.device_id = d.id order by l.created_at desc limit 10) recent) as recent_logs
      from warehouse_devices d
      ${where}
      order by d.created_at desc`,
@@ -353,16 +362,14 @@ export async function listDevices(db: Pick<DB, "query">, actor: Actor, warehouse
 
 export async function listDeviceAuthRequests(db: Pick<DB, "query">, actor: Actor, warehouseId?: string) {
   role(actor, ...READ_ROLES);
-  const params: unknown[] = [];
-  let where = "";
-  if (warehouseId) {
-    params.push(z.uuid().parse(warehouseId));
-    where = "where r.warehouse_id = $1";
-  }
+  const params = [await facilityFilter(db, actor, warehouseId && z.uuid().parse(warehouseId))];
+  const where = "where $1::text[] is null or r.warehouse_id::text = any($1)";
   const { rows } = await db.query(
     `select r.id, r.warehouse_id, r.workstation_id, r.device_id, r.device_code, r.device_role,
             r.ownership_type, r.requested_by, r.registration_mode, r.request_status,
-            r.decision_by, r.decision_at, r.decision_note, r.created_at
+            r.decision_by, r.decision_at, r.decision_note, r.created_at,
+            (select display_name from users where id = r.requested_by) as applicant,
+            (select display_name from users where id = r.decision_by) as approver
      from device_authorization_requests r
      ${where}
      order by r.created_at desc`,
@@ -387,6 +394,7 @@ export async function preregisterDevice(
   input: z.infer<typeof devicePreregisterSchema>,
 ) {
   role(actor, ...ADMIN_ROLES);
+  await requireFacilities(db, actor, input.warehouse_id);
   const wh = await one<{ id: string; status: string }>(
     db,
     "select id, status from warehouses where id = $1 for share",
@@ -440,6 +448,7 @@ export async function requestDeviceAuthorization(
   input: z.infer<typeof deviceRequestSchema>,
 ) {
   role(actor, ...READ_ROLES);
+  await requireFacilities(db, actor, input.warehouse_id);
   const wh = await one<{ id: string; status: string }>(
     db,
     "select id, status from warehouses where id = $1 for share",
@@ -564,7 +573,7 @@ export async function requestDeviceAuthorization(
     ],
   );
 
-  const adminIds = await resolveAdminUserIds(db, ADMIN_ROLES);
+  const adminIds = await resolveAdminUserIds(db, input.warehouse_id);
   await emitInboxNotification(db, {
     template: "device.auth_requested",
     recipientUserIds: adminIds,
@@ -590,16 +599,52 @@ export async function decideDeviceAuthorization(
   actor: Actor,
   requestId: string,
   input: z.infer<typeof deviceDecisionSchema>,
+  sessionHash: string,
+  key: string,
 ) {
   role(actor, ...ADMIN_ROLES);
-  const reqSnap = await one<{
-    id: string;
-    device_id: string;
-  }>(
+  await requireStaffMfa(db, actor, sessionHash, 15);
+  const ticket = await one<{ device_id: string; warehouse_id: string }>(
     db,
-    "select id, device_id from device_authorization_requests where id = $1",
+    "select device_id, warehouse_id from device_authorization_requests where id = $1",
     [requestId],
   );
+  await requireFacilities(db, actor, ticket.warehouse_id);
+  let bootstrap: string | undefined;
+  let sealed: string | undefined;
+  const saved = await idempotent<Record<string,unknown>>(db, actor.id + ":/staff/device-requests/" + requestId + "/decide", key, input, async () => {
+    const decision = await commitDeviceDecision(db, actor, requestId, input, ticket);
+    const {device_secret, ...receipt} = decision;
+    if (input.handoff_public_key && device_secret) {
+      // A managed client may provide an RSA SPKI public key. Never accept private material,
+      // expose a plaintext credential to the admin UI, or cache even the sealed handoff.
+      try {
+        if (!/^-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----$/.test(input.handoff_public_key)) throw new Error();
+        const key = createPublicKey(input.handoff_public_key);
+        if (key.asymmetricKeyType !== "rsa" || (key.asymmetricKeyDetails?.modulusLength ?? 0) < 2048) throw new Error();
+        sealed = publicEncrypt({key,oaepHash:"sha256"},Buffer.from(device_secret)).toString("base64");
+      } catch {
+        guard(false, "INVALID_DEVICE_HANDOFF_KEY", "Use a valid device RSA public key (at least 2048 bits). Approval was not applied.", 422);
+      }
+    } else {
+      bootstrap = device_secret;
+    }
+    return receipt;
+  });
+  // Also discard any legacy plaintext response that predates redacted receipts.
+  const receipt = {...saved};
+  delete receipt.device_secret;
+  if (sealed) return {...receipt, sealed_handoff:sealed};
+  return bootstrap ? {...receipt, device_secret:bootstrap} : receipt;
+}
+
+async function commitDeviceDecision(
+  db: DB,
+  actor: Actor,
+  requestId: string,
+  input: z.infer<typeof deviceDecisionSchema>,
+  reqSnap: { device_id:string; warehouse_id:string },
+) {
   await lock(db, `device:${reqSnap.device_id}`);
 
   const device = await one<{
@@ -626,6 +671,8 @@ export async function decideDeviceAuthorization(
      from device_authorization_requests where id = $1 for update`,
     [requestId],
   );
+  guard(reqRow.warehouse_id === reqSnap.warehouse_id && reqRow.device_id === reqSnap.device_id,
+    "DEVICE_REQUEST_CHANGED", "Device assignment changed. Review the current request.", 409);
   guard(reqRow.request_status === "pending", "REQUEST_NOT_PENDING", "Authorization request has already been decided.", 409);
   guard(
     device.approval_status === "pending_approval",
@@ -821,6 +868,7 @@ export async function revokeDevice(
      from warehouse_devices where id = $1 for update`,
     [deviceId],
   );
+  await requireFacilities(db, actor, device.warehouse_id);
   guard(device.approval_status !== "revoked", "ALREADY_REVOKED", "Device is already revoked.", 409);
 
   const nextGeneration = device.auth_generation + 1;
@@ -887,7 +935,7 @@ export async function revokeDevice(
     [device.id, actor.id, `Device revoked: ${input.reason}`],
   );
 
-  const adminIds = await resolveAdminUserIds(db, ADMIN_ROLES);
+  const adminIds = await resolveAdminUserIds(db, device.warehouse_id);
   const recipients = [
     ...killedLeases.map((l) => l.holder_user_id),
     ...(device.registered_by ? [device.registered_by] : []),
@@ -950,6 +998,7 @@ export async function claimDeviceLease(
      from warehouse_devices where id = $1 for update`,
     [deviceId],
   );
+  await requireFacilities(db, actor, device.warehouse_id);
   guard(device.approval_status === "approved", "DEVICE_NOT_APPROVED", "Only approved devices can issue control leases.", 409);
   guard(device.online_status !== "fault", "DEVICE_IN_FAULT", "Faulty device cannot issue control leases.", 409);
   guard(
@@ -1007,11 +1056,13 @@ export async function claimDeviceLease(
 
 export async function releaseDeviceLease(db: DB, actor: Actor, leaseId: string) {
   role(actor, ...READ_ROLES);
-  const lease = await one<{ id: string; holder_user_id: string; status: string }>(
+  const lease = await one<{ id: string; holder_user_id: string; status: string; warehouse_id: string }>(
     db,
-    "select id, holder_user_id, status from device_control_leases where id = $1 for update",
+    `select l.id, l.holder_user_id, l.status, d.warehouse_id from device_control_leases l
+     join warehouse_devices d on d.id = l.device_id where l.id = $1 for update of l`,
     [leaseId],
   );
+  await requireFacilities(db, actor, lease.warehouse_id);
   guard(lease.status === "active", "LEASE_NOT_ACTIVE", "Control lease is not active.", 409);
   const isAdmin = ADMIN_ROLES.some((r) => actor.roles.includes(r));
   guard(lease.holder_user_id === actor.id || isAdmin, "FORBIDDEN", "Only the lease holder or warehouse admin can release this lease.", 403);
@@ -1040,6 +1091,7 @@ export async function recordDeviceCalibrationOrFault(
     [deviceId],
   );
 
+  await requireFacilities(db, actor, device.warehouse_id);
   const validOutcomesByType: Record<z.infer<typeof deviceCalibrationOrFaultSchema>["log_type"], string[]> = {
     calibration: ["passed", "failed"],
     maintenance: ["passed", "open", "resolved"],
@@ -1096,7 +1148,7 @@ export async function recordDeviceCalibrationOrFault(
       "update device_control_leases set status = 'revoked', ended_at = now(), end_reason = 'device_fault' where device_id = $1 and status = 'active'",
       [device.id],
     );
-    const adminIds = await resolveAdminUserIds(db, ADMIN_ROLES);
+    const adminIds = await resolveAdminUserIds(db, device.warehouse_id);
     await emitInboxNotification(db, {
       template: "device.fault_reported",
       recipientUserIds: adminIds,
@@ -1137,7 +1189,7 @@ export async function recordDeviceCalibrationOrFault(
          where id = $1`,
         [device.id],
       );
-      const adminIds = await resolveAdminUserIds(db, ADMIN_ROLES);
+      const adminIds = await resolveAdminUserIds(db, device.warehouse_id);
       await emitInboxNotification(db, {
         template: "device.calibration_failed",
         recipientUserIds: adminIds,
@@ -1158,21 +1210,34 @@ export async function recordDeviceCalibrationOrFault(
 
 export async function listInspectorSkills(db: Pick<DB, "query">, actor: Actor, userId?: string) {
   role(actor, ...READ_ROLES);
-  const params: unknown[] = [];
-  let where = "";
-  if (userId) {
-    params.push(z.uuid().parse(userId));
-    where = "where g.user_id = $1";
-  }
+  const scope = await facilityScope(db, actor);
+  const subject = userId ? z.uuid().parse(userId) : null;
+  if (subject && subject !== actor.id) await requireCertificationScope(db, actor, subject);
   const { rows } = await db.query(
     `select g.id, g.user_id, g.skill_code, g.category_code, g.service_code,
-            g.status, g.certified_by, g.valid_until, g.evidence_note, g.created_at, g.updated_at
+            g.status, g.certified_by, g.valid_until, g.evidence_note, g.created_at, g.updated_at, u.display_name
      from inspector_skill_grants g
-     ${where}
+     join users u on u.id = g.user_id
+     left join staff_profiles sp on sp.user_id = g.user_id
+     where ($1::uuid is null or g.user_id = $1) and ($2::text[] is null or g.user_id = $3
+       or (cardinality(sp.allowed_warehouse_ids) > 0 and sp.allowed_warehouse_ids <@ $2))
      order by g.updated_at desc`,
-    params,
+    [subject, scope, actor.id],
   );
-  return { skills: rows };
+  const candidates = !subject && SKILL_ADMIN_ROLES.some(r => actor.roles.includes(r)) ? (
+    await db.query(
+      `select u.id, u.display_name, sp.employee_no
+       from users u
+       join staff_roles sr on sr.user_id = u.id and sr.role = 'inspector'
+       left join staff_profiles sp on sp.user_id = u.id
+       where u.id <> $1 and u.status = 'active'
+         and (sp.user_id is null or (sp.employment_status = 'active' and sp.account_security_status = 'active'))
+         and ($2::text[] is null or (cardinality(sp.allowed_warehouse_ids) > 0 and sp.allowed_warehouse_ids <@ $2))
+       order by u.display_name`,
+      [actor.id, scope],
+    )
+  ).rows : [];
+  return { skills: rows, candidates };
 }
 
 export async function grantOrUpdateSkill(
@@ -1188,6 +1253,7 @@ export async function grantOrUpdateSkill(
     403,
   );
 
+  await requireCertificationScope(db, actor, input.user_id);
   const staff = await one<{ id: string; status: string; employment_status: string | null }>(
     db,
     `select u.id, u.status, sp.employment_status
@@ -1259,6 +1325,7 @@ export async function revokeSkillGrant(
     "select id, user_id, skill_code from inspector_skill_grants where id = $1 for update",
     [grantId],
   );
+  await requireCertificationScope(db, actor, existing.user_id);
   const updated = await one(
     db,
     `update inspector_skill_grants
@@ -1290,6 +1357,7 @@ export async function evaluateServiceSellability(
   query: z.infer<typeof sellabilityQuerySchema>,
 ) {
   role(actor, ...READ_ROLES);
+  await requireFacilities(db, actor, query.warehouse_id);
   const wh = await one<{ id: string; status: string; allow_fulfillment: boolean }>(
     db,
     "select id, status, allow_fulfillment from warehouses where id = $1",
@@ -1349,7 +1417,10 @@ export async function evaluateServiceSellability(
            and u.status = 'active'
            and exists (select 1 from staff_roles sr where sr.user_id = g.user_id)
            and (sp.user_id is null or (sp.employment_status = 'active' and sp.account_security_status = 'active'))
-           and (sp.user_id is null or cardinality(sp.allowed_warehouse_ids) = 0 or $2 = any(sp.allowed_warehouse_ids))`,
+           and (sp.user_id is null or cardinality(sp.allowed_warehouse_ids) = 0 or $2 = any(sp.allowed_warehouse_ids))
+           and not exists (select 1 from staff_custom_role_assignments a
+                           join rbac_roles r on r.id = a.role_id and r.status = 'active'
+                           where a.user_id = u.id and cardinality(a.warehouse_scope) > 0 and not ($2 = any(a.warehouse_scope)))`,
         [query.required_skill_code, wh.id],
       )
     ).rows;
