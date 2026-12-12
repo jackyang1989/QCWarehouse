@@ -47,6 +47,7 @@ type CatalogProductType = {
   applicable_module_codes: string[];
   standard_preset: Array<{ module_code: string; option_code: string; billing_unit: string }>;
   measurement_template_ready: boolean;
+  video_option_codes?: string[];
   measurement_template_version_id?: string;
   measurement_point_options?: Array<{
     point_id: string; marker_code: string; name_en: string; name_zh: string; method_zh: string; method_en: string; unit: string;
@@ -2049,6 +2050,11 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                 const applicableSet = new Set(ptMeta?.applicable_module_codes ?? []);
                 const eligibleGroupMods = (catalog?.modules ?? []).flatMap(module => {
                   if (module.code === "M01" || !applicableSet.has(module.code)) return [];
+                  if (grp.service_type === "inspection" && module.code === "M10") {
+                    const options = Object.fromEntries(Object.entries(module.options).filter(([code]) => ptMeta?.video_option_codes?.includes(code)));
+                    const defaultOption = options[module.default_option] ? module.default_option : Object.keys(options)[0];
+                    return defaultOption ? [{ ...module, options, default_option: defaultOption }] : [];
+                  }
                   if (grp.service_type === "inspection") return [module];
                   if (["M09","M10"].includes(module.code)) return [];
                   const options = Object.fromEntries(Object.entries(module.options).filter(([,option]) =>

@@ -1,4 +1,5 @@
-import { commercialVideoSpecSchema, freezeCommercialVideos, hasVerifiedVideoStation, type CommercialVideoSlot } from "./commercial-video";
+import { isDeepStrictEqual } from "node:util";
+import { commercialVideoSpecSchema, freezeCommercialVideos, qualifyVideoRoute, resolveVideoReceivingRoute, verifiedVideoStations, type CommercialVideoSlot } from "./commercial-video";
 import { freezeCommercialPhotos } from "./commercial-photo";
 import { z } from "zod";
 import type { DB } from "../db";
@@ -157,6 +158,7 @@ export type NormalizedModuleCoverage = {
 };
 
 export type EligibilityValidationInput = {
+  cart_id?: string;
   service_type: CartServiceType;
   catalog_product_type_id: string;
   reference_sample_id?: string | null;
@@ -637,12 +639,15 @@ export async function validateServiceGroupEligibility(
   if (video) {
     const videoOption = String(video.pricing_snapshot?.option_code ?? modDefs.M10?.default_option ?? "");
     const spec = commercialVideoSpecSchema.safeParse(modDefs.M10?.options?.[videoOption]?.video_spec);
-    if (spec.success && input.service_type === "inspection" && !input.pricing_quote_id &&
-      await hasVerifiedVideoStation(db, ptRow.group_code)) {
+    const receiving = spec.success && input.cart_id && input.service_type === "inspection" && !input.pricing_quote_id
+      ? await resolveVideoReceivingRoute(db, input.cart_id, orgId) : null;
+    const route = receiving && spec.success ? qualifyVideoRoute(receiving, ptRow.group_code, spec.data,
+      await verifiedVideoStations(db, ptRow.group_code, receiving.warehouse_id)) : null;
+    if (spec.success && route) {
       guard(video.overlap_mode === "allow_overlap" && video.pricing_snapshot?.coverage_mode !== "percentage" &&
         video.pricing_snapshot?.variant_allocations === undefined, "COMMERCIAL_VIDEO_SCOPE_INVALID",
       "Buy video by clip count for a standard inspection.", 422);
-      commercialVideos = freezeCommercialVideos(spec.data, video.coverage_qty, video.pricing_snapshot?.video_requests);
+      commercialVideos = freezeCommercialVideos(spec.data, video.coverage_qty, video.pricing_snapshot?.video_requests, route);
     }
   }
 
@@ -946,6 +951,8 @@ export async function validateServiceGroupEligibility(
     }
   }
 
+  guard(!video || commercialVideos || manualQuoteRequired, "COMMERCIAL_VIDEO_STATION_REQUIRED",
+    "The requested video tier requires a verified camera in the receiving warehouse.", 422);
   if (commercialVideos && !manualQuoteRequired && resolvedTotalCents !== null) {
     const videoPrice = lineItems.find(item => item.module_code === "M10");
     const coverage = resolvedCoverages.find(item => item.module_code === "M10");
@@ -1203,9 +1210,13 @@ export async function getCustomerCommerceCatalog(db: DB, actor: Actor) {
   ).rows;
 
   const productTypes = [];
-  const videoReadinessByGroup = new Map<string,boolean>();
-  const hasVideoPricing = Object.values(pricingModMap.get("M10")?.options ?? {})
-    .some(option => typeof option === "object" && option !== null && "video_spec" in option && commercialVideoSpecSchema.safeParse(option.video_spec).success);
+  const videoReadinessByGroup = new Map<string,string[]>();
+  const videoOptions = Object.entries(pricingModMap.get("M10")?.options ?? {}).flatMap(([code, option]) => {
+    if (!option || typeof option !== "object" || !("video_spec" in option) || ("manual_quote" in option && option.manual_quote)) return [];
+    const spec = commercialVideoSpecSchema.safeParse(option.video_spec);
+    return spec.success ? [{code, spec:spec.data}] : [];
+  });
+  const videoReceiving = videoOptions.length && eligibleModSet.has("M10") ? await resolveVideoReceivingRoute(db) : null;
   for (const pt of ptRows) {
     const services = approvedServicesByCategory.get(pt.category_id) ?? new Set<CartServiceType>();
     const activeSellable =
@@ -1248,12 +1259,15 @@ export async function getCustomerCommerceCatalog(db: DB, actor: Actor) {
     const measurementTemplate = publishedMt.find(mt => mt.product_codes?.includes(pt.code));
     const measurementPoints = eligibleMeasurementPoints(measurementTemplate?.points ?? []);
     const hasMeasurementTemplate = measurementPoints.length >= 3;
-    if (eligibleModSet.has("M10") && hasVideoPricing && services.has("inspection") && !videoReadinessByGroup.has(pt.group_code)) {
-      videoReadinessByGroup.set(pt.group_code,await hasVerifiedVideoStation(db,pt.group_code));
+    if (videoReceiving && pt.applicable_module_codes?.includes("M10") && services.has("inspection") && !videoReadinessByGroup.has(pt.group_code)) {
+      const proofs = await verifiedVideoStations(db,pt.group_code,videoReceiving.warehouse_id);
+      videoReadinessByGroup.set(pt.group_code,videoOptions.filter(({spec}) =>
+        qualifyVideoRoute(videoReceiving, pt.group_code, spec, proofs)).map(({code}) => code));
     }
+    const videoTiers = services.has("inspection") ? videoReadinessByGroup.get(pt.group_code) ?? [] : [];
     const filteredModules = (pt.applicable_module_codes ?? []).filter(
       (code) => eligibleModSet.has(code) && (code !== "M02" || hasMeasurementTemplate) &&
-        (code !== "M10" || videoReadinessByGroup.get(pt.group_code) === true),
+        (code !== "M10" || videoTiers.length > 0),
     );
 
     productTypes.push({
@@ -1276,6 +1290,7 @@ export async function getCustomerCommerceCatalog(db: DB, actor: Actor) {
       applicable_module_codes: filteredModules,
       standard_preset: getStandardInspectionPreset(rawSnap, pt.category_slug, filteredModules),
       measurement_template_ready: hasMeasurementTemplate,
+      ...(filteredModules.includes("M10") ? { video_option_codes: videoTiers } : {}),
       ...(measurementTemplate && filteredModules.includes("M02") ? {
         measurement_template_version_id: measurementTemplate.template_version_id,
         measurement_point_options: measurementPoints.map(({ point_id, name_zh, name_en, method_zh, method_en, marker_code, unit }) => ({
@@ -1839,6 +1854,7 @@ export async function updateCartServiceGroup(
   const targetCovs = input.module_coverages ?? existingCovs;
 
   const validated = await validateServiceGroupEligibility(db, orgId, {
+    cart_id: cartId,
     service_type: serviceType,
     catalog_product_type_id: String(existing.catalog_product_type_id),
     reference_sample_id: refSampleId,
@@ -1995,6 +2011,7 @@ export async function duplicateCartServiceGroup(db: DB, actor: Actor, cartId: st
   }));
 
   const validated = await validateServiceGroupEligibility(db, orgId, {
+    cart_id: cartId,
     service_type: src.service_type as CartServiceType,
     catalog_product_type_id: String(src.catalog_product_type_id),
     reference_sample_id: src.reference_sample_id ? String(src.reference_sample_id) : null,
@@ -2157,6 +2174,7 @@ export async function applyCartModulesBatch(
     }
 
     const validated = await validateServiceGroupEligibility(db, orgId, {
+      cart_id: cartId,
       service_type: grp.service_type as CartServiceType,
       catalog_product_type_id: String(grp.catalog_product_type_id),
       reference_sample_id: grp.reference_sample_id ? String(grp.reference_sample_id) : null,
@@ -2346,6 +2364,7 @@ export async function repriceCommerceCart(
     }));
 
     const validated = await validateServiceGroupEligibility(db, orgId, {
+      cart_id: cartId,
       service_type: grp.service_type as CartServiceType,
       catalog_product_type_id: String(grp.catalog_product_type_id),
       reference_sample_id: grp.reference_sample_id ? String(grp.reference_sample_id) : null,
@@ -2361,7 +2380,7 @@ export async function repriceCommerceCart(
     });
     const previousVideo = covs.find(cov => cov.module_code === "M10")?.pricing_snapshot.commercial_video_spec;
     const currentVideo = validated.resolved_coverages.find(cov => cov.module_code === "M10")?.pricing_snapshot.commercial_video_spec;
-    if (previousVideo && JSON.stringify(previousVideo) !== JSON.stringify(currentVideo)) executionScopeChanged = true;
+    if (previousVideo && !isDeepStrictEqual(previousVideo, currentVideo)) executionScopeChanged = true;
     const previousMeasurement = covs.find(cov => cov.module_code === "M02")?.pricing_snapshot.measurement_template_version_id;
     if (validated.measurement_execution && typeof previousMeasurement === "string" &&
       previousMeasurement !== validated.measurement_execution.template_version_id) {
@@ -2624,6 +2643,7 @@ export async function addCartFromProductHistory(
       : null;
 
   const validated = await validateServiceGroupEligibility(db, orgId, {
+    cart_id: targetCartId,
     service_type: input.service_type,
     catalog_product_type_id: String(hist.catalog_product_type_id),
     reference_sample_id: refSampleId,

@@ -243,6 +243,9 @@ export function CustomerSendItemsPanel({
     : [];
   const recv = data.receiving ?? {};
   const currentAddr = recv.current_default_address;
+  const videoPaused = recv.video_route_unavailable === true;
+  const shippingPause = copy("请暂停寄样，联系客户支持核对已购买视频服务的收件仓。请勿改寄其他仓。",
+    "Pause shipment. Ask support to verify the receiving warehouse for your purchased video service. Do not ship to another warehouse.");
   const frozenAddr = recv.order_frozen_snapshot;
   const orderStatus = SEND_ITEMS_STATUS[data.order?.send_items_status] ?? ["状态待确认", "Status unconfirmed"];
   const reportsAvailable = ["partial_report_ready", "report_ready"].includes(data.order?.send_items_status);
@@ -257,7 +260,7 @@ export function CustomerSendItemsPanel({
 
       <Panel
         title={copy("寄送样品", "Send your items")}
-        subtitle={reportsAvailable ? copy("可以查看此委托已发布的报告。", "View the published reports for this inspection.")
+        subtitle={videoPaused ? shippingPause : reportsAvailable ? copy("可以查看此委托已发布的报告。", "View the published reports for this inspection.")
           : copy("将收件地址发给卖家，运单可稍后补充。", "Send the receiving address to your supplier. You can add tracking later.")}
         badge={<Tag tone={sendItemsStatusTone(data.order?.send_items_status)}>{copy(...orderStatus)}</Tag>}
       >
@@ -286,10 +289,10 @@ export function CustomerSendItemsPanel({
 
       <Panel
         title={copy("仓库地址与寄样说明", "1. Chinese Warehouse Address & Supplier Copy Templates")}
-        subtitle={copy("把包含永久收件码的中文地址发给卖家即可寄样。", "Suppliers only need your Chinese shipping address with your permanent receiving code. No special QC label or SKU barcoding is required.")}
-        badge={recv.address_rotated ? <Tag tone="yellow">{copy("仓库地址已更新", "Address rotated")}</Tag> : <Tag tone="green">{copy("当前收件地址", "Active address")}</Tag>}
+        subtitle={videoPaused ? shippingPause : copy("把包含永久收件码的中文地址发给卖家即可寄样。", "Suppliers only need your Chinese shipping address with your permanent receiving code. No special QC label or SKU barcoding is required.")}
+        badge={!currentAddr ? <Tag tone="yellow">{copy("收件地址待确认", "Address pending")}</Tag> : recv.address_rotated ? <Tag tone="yellow">{copy("仓库地址已更新", "Address rotated")}</Tag> : <Tag tone="green">{copy("当前收件地址", "Active address")}</Tag>}
       >
-        <div className="receiving-code" style={{ marginBottom: 10 }}>
+        {!videoPaused && <div className="receiving-code" style={{ marginBottom: 10 }}>
           <span className="small muted">{copy("永久收件码", "Permanent Receiving Code")}</span>
           <strong className="code">{recv.receiving_code}</strong>
           <Action
@@ -300,7 +303,7 @@ export function CustomerSendItemsPanel({
           >
             {copiedKey === "code" ? copy("已复制", "Copied Code") : copy("复制收件码", "Copy Receiving Code")}
           </Action>
-        </div>
+        </div>}
 
         {recv.address_rotated && (
           <div className="notice warning" role="status" style={{ marginBottom: 12 }}>
@@ -317,7 +320,7 @@ export function CustomerSendItemsPanel({
           </dl>
         )}
 
-        {frozenAddr && (
+        {!videoPaused && frozenAddr?.address_zh && (
           <dl className="def" style={{ marginBottom: 12 }}>
             <dt>{copy("付款时的收件地址", "Address at payment")} {(frozenAddr.snapshot_at ?? frozenAddr.captured_at) && stamp(frozenAddr.snapshot_at ?? frozenAddr.captured_at)}</dt>
             <dd className="small muted">
@@ -326,7 +329,7 @@ export function CustomerSendItemsPanel({
           </dl>
         )}
 
-        <div className="fields" style={{ gap: 12 }}>
+        {!videoPaused && <div className="fields" style={{ gap: 12 }}>
           <div className="card" style={{ padding: 12 }}>
             <div className="row between" style={{ marginBottom: 6 }}>
               <strong className="small">{copy("中文寄样说明", "Chinese Supplier Message (1688 / Taobao / WeChat)")}</strong>
@@ -356,7 +359,7 @@ export function CustomerSendItemsPanel({
             </div>
             <pre style={{ whiteSpace: "pre-wrap", fontSize: 12, margin: 0 }}>{recv.supplier_instructions_en}</pre>
           </div>
-        </div>
+        </div>}
       </Panel>
 
       <Panel
@@ -581,7 +584,7 @@ export function CustomerSendItemsPanel({
           <Empty>{copy("此委托尚未登记运单。", "No seller tracking numbers registered on this order yet.")}</Empty>
         )}
 
-        {unlinkedParcels.length > 0 && (
+        {!videoPaused && unlinkedParcels.length > 0 && (
           <div className="card" style={{ padding: 12, marginBottom: 16 }}>
             <h3 style={{ fontSize: 15, marginBottom: 6 }}>{copy("关联未委托包裹", "Link uncommissioned parcels")} ({unlinkedParcels.length})</h3>
             <div className="form">
@@ -648,6 +651,7 @@ export function CustomerSendItemsPanel({
           </div>
         )}
 
+        {videoPaused ? <p className="notice warning" role="status">{shippingPause}</p> :
         <div className="card" style={{ padding: 12 }}>
           <h3 style={{ fontSize: 15, marginBottom: 6 }}>{copy("登记卖家运单", "Register Seller Tracking Number(s)")}</h3>
           <div className="form">
@@ -823,7 +827,7 @@ export function CustomerSendItemsPanel({
               </Action>
             </div>
           </div>
-        </div>
+        </div>}
       </Panel>
 
       {pendingAttributions.length > 0 && (

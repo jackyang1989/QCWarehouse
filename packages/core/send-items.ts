@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { DB } from "../db";
+import { frozenVideoReceivingRoute, type VideoReceivingRoute } from "./commercial-video";
 import { requireCustomerActive } from "./auth";
 import { audit, code, event, guard, isDemo, lock, one, organization, Problem, role, uuid, type Actor } from "./common";
 import { demoWarehouseAddressZh, usableWarehouseAddressSql } from "./demo-fixtures";
@@ -203,6 +204,7 @@ async function resolveAuthoritativeReceivingContext(
   db: DB,
   orgId: string,
   preferredUserId?: string | null,
+  route?: VideoReceivingRoute | null,
 ): Promise<ResolvedReceivingContext> {
   const profile = (
     await db.query<{ receiving_code: string }>(
@@ -238,12 +240,15 @@ async function resolveAuthoritativeReceivingContext(
          SELECT w2.id, w2.warehouse_code
          FROM warehouses w2
          WHERE w2.legacy_warehouse_address_id = wa.id AND w2.status = 'active'
+           AND ($3::text IS NULL OR (w2.id::text=$3 AND w2.allow_fulfillment AND w2.accept_inbound_transit))
          ORDER BY w2.created_at DESC
          LIMIT 1
        ) w ON true
-       WHERE wa.is_default AND wa.active AND ${usableWarehouseAddressSql("$1", "$2")}
+       WHERE wa.active AND ${usableWarehouseAddressSql("$1", "$2")}
+         AND (($3::text IS NULL AND wa.is_default) OR
+           (wa.id::text=$4 AND w.id::text=$3 AND (wa.warehouse_id IS NULL OR wa.warehouse_id=w.id)))
        LIMIT 1`,
-      [isDemo(), demoWarehouseAddressZh],
+      [isDemo(), demoWarehouseAddressZh, route?.warehouse_id ?? null, route?.warehouse_address_id ?? null],
     )
   ).rows[0] ?? null;
 
@@ -343,7 +348,8 @@ export async function ensureOrderSendItemsInitialized(
     )
   ).rows[0];
 
-  const rcv = await resolveAuthoritativeReceivingContext(db, orgId, actorUserId ?? order.created_by);
+  const videoRoute = await frozenVideoReceivingRoute(db, orderId, orgId);
+  const rcv = await resolveAuthoritativeReceivingContext(db, orgId, actorUserId ?? order.created_by, videoRoute);
   if (!existingCfg) {
     await db.query(
       `INSERT INTO order_send_items_configs (
@@ -366,7 +372,7 @@ export async function ensureOrderSendItemsInitialized(
     `SELECT * FROM order_send_items_configs WHERE order_id = $1 AND org_id = $2`,
     [orderId, orgId],
   );
-  return { order, config, currentReceiving: rcv };
+  return { order, config, currentReceiving: rcv, videoRoute };
 }
 
 async function computeSendItemsStatus(db: DB, order: {
@@ -695,9 +701,10 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
     };
   }
 
-  const { config, currentReceiving } = await ensureOrderSendItemsInitialized(db, order.id, orgId, actor.id);
+  const { config, currentReceiving, videoRoute } = await ensureOrderSendItemsInitialized(db, order.id, orgId, actor.id);
   const frozenAddr = config.receiving_address_snapshot as Record<string, any>;
   const currentDefaultId = currentReceiving.warehouse_address_id;
+  const videoRouteUnavailable = Boolean(videoRoute && !currentDefaultId);
   const addressRotated = Boolean(
     frozenAddr?.address_id && currentDefaultId && String(frozenAddr.address_id) !== String(currentDefaultId),
   );
@@ -829,9 +836,10 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
        LEFT JOIN packages p ON p.advice_id = a.id AND p.org_id = a.org_id
        WHERE a.org_id = $1
          AND NOT EXISTS (SELECT 1 FROM advice_orders ao WHERE ao.advice_id = a.id AND ao.order_id = $2)
+         AND ($3::text IS NULL OR (a.address_id=$4 AND (p.id IS NULL OR p.warehouse_id::text=$3)))
        ORDER BY a.created_at DESC
        LIMIT 50`,
-      [orgId, order.id],
+      [orgId, order.id, videoRoute?.warehouse_id ?? null, currentDefaultId],
     )
   ).rows.map((row) => ({
     ...row,
@@ -861,7 +869,10 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
   ).rows;
 
   const sendItemsStatus = await computeSendItemsStatus(db, order);
-  const instructions = buildSupplierInstructions({
+  const instructions = videoRouteUnavailable ? {
+    zh: "请暂停寄样，联系客户支持核对已购买视频服务的收件仓。请勿改寄其他仓。",
+    en: "Pause shipment. Ask support to verify the receiving warehouse for your purchased video service. Do not ship to another warehouse.",
+  } : buildSupplierInstructions({
     receivingCode: currentReceiving.receiving_code,
     address: currentReceiving.warehouse_address ?? frozenAddr,
     orderNo: order.public_no,
@@ -879,7 +890,7 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
       state: order.state,
       paid_at: order.paid_at,
       send_items_status: sendItemsStatus,
-      next_step_cta:
+      next_step_cta: videoRouteUnavailable ? "Contact support before shipping" :
         sendItemsStatus === "partial_report_ready"
           ? "View available reports while remaining items are processed"
           : sendItemsStatus === "report_ready"
@@ -893,6 +904,7 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
     receiving: {
       receiving_code: currentReceiving.receiving_code,
       warehouse_address_status: currentReceiving.warehouse_address_status,
+      video_route_unavailable: videoRouteUnavailable,
       current_default_address: currentReceiving.warehouse_address,
       order_frozen_snapshot: frozenAddr,
       address_rotated: addressRotated,
@@ -946,7 +958,7 @@ export async function registerOrderParcels(db: DB, actor: Actor, orderId: string
   const orgId = organization(actor);
   await lock(db, `org:${orgId}`);
 
-  const { order, currentReceiving } = await ensureOrderSendItemsInitialized(db, orderId, orgId, actor.id);
+  const { order, currentReceiving, videoRoute } = await ensureOrderSendItemsInitialized(db, orderId, orgId, actor.id);
   guard(
     ["awaiting_samples", "on_hold", "queued", "inspecting"].includes(order.state),
     "ORDER_NOT_ACCEPTING_PARCELS",
@@ -958,6 +970,8 @@ export async function registerOrderParcels(db: DB, actor: Actor, orderId: string
   const registered: Array<{ advice_id: string; tracking_no: string; state: string; group_ids: string[] }> = [];
   for (const item of items) {
     const addrId = item.address_id ?? defaultAddressId;
+    guard(!videoRoute || (defaultAddressId && addrId === defaultAddressId), "COMMERCIAL_VIDEO_SCOPE_INVALID",
+      "Use the receiving warehouse confirmed for this video order.", 409);
     guard(addrId, "WAREHOUSE_ADDRESS_UNAVAILABLE", "No active warehouse receiving address is currently configured.", 503);
     const refs = await validateBindingReferences(db, orgId, order.id, {
       service_group_ids: item.service_group_ids,

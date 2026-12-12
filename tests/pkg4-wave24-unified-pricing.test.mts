@@ -922,3 +922,67 @@ test("5. Scheduled future effective_from, revoke version, persistent 409 QUOTE_E
   const catFallback = await anon.fetch("/catalog");
   assert.equal(catFallback.pricing_catalog.name_en, "Apparel Unified Policy Book");
 });
+
+test("QC-AUD-009: only the commissioned intake warehouse is eligible; rotation cannot redirect the original order", async () => {
+  const { resolveVideoReceivingRoute, verifiedVideoStations, loadCommercialVideoEvidence, frozenVideoReceivingRoute,
+    assertVideoParcelRoute, requireVideoTaskRoute } = await import("../packages/core/commercial-video");
+  const { getOrderSendItemsContext } = await import("../packages/core/send-items");
+  const { advise, linkParcelToOrder } = await import("../packages/core/intake");
+  const db = await pool.connect();
+  try {
+    await db.query("BEGIN");
+    const profile = (await db.query("SELECT user_id,org_id FROM customer_receiving_profiles LIMIT 1")).rows[0];
+    const actor = { id: profile.user_id, org: profile.org_id, kind: "customer" as const, roles: [] };
+    const addr = (await db.query("SELECT id FROM warehouse_addresses WHERE active AND is_default")).rows[0].id;
+    const remote = randomUUID();
+    await db.query(`INSERT INTO warehouse_addresses(id,address_zh,address_en,contact_name,contact_phone)
+      VALUES($1,'测试仓乙','Fixture B','Test','00000000')`, [remote]);
+    const { rows: [wh, other] } = await db.query(`INSERT INTO warehouses
+      (warehouse_code,name_zh,name_en,status,allow_fulfillment,accept_new_orders,accept_inbound_transit,legacy_warehouse_address_id)
+      VALUES('T009A','测试仓甲','Fixture A','active',true,true,true,$1),
+            ('T009B','测试仓乙','Fixture B','active',true,true,true,$2) RETURNING id`, [addr,remote]);
+    const { rows: [cart] } = await db.query(`INSERT INTO commerce_carts(org_id,created_by,selected_warehouse_id)
+      VALUES($1,$2,$3) RETURNING id`,[actor.org,actor.id,other.id]);
+    assert.equal(await resolveVideoReceivingRoute(db,cart.id,actor.org),null,"the customer's location hint cannot redirect the actual warehouse");
+    await db.query("UPDATE commerce_carts SET selected_warehouse_id=$2 WHERE id=$1",[cart.id,wh.id]);
+    assert.equal(await resolveVideoReceivingRoute(db,cart.id,randomUUID()),null);
+    const route = { warehouse_id:wh.id,warehouse_address_id:addr };
+    assert.deepEqual(await resolveVideoReceivingRoute(db,cart.id,actor.org),route);
+    assert.deepEqual(await verifiedVideoStations(db,"apparel",wh.id),[],"no real hardware signoff in demo");
+    assert.deepEqual(await loadCommercialVideoEvidence(db,[randomUUID()]),[]);
+    const orderId = randomUUID();
+    // Pre-existing shipping fixture only. No signed hardware, payment, command or delivery is fabricated.
+    await db.query(`INSERT INTO orders(id,public_no,org_id,created_by,state,is_test,paid_at,commercial_snapshot)
+      VALUES($1,'QW-TEST-009',$2,$3,'awaiting_samples',true,now(),$4)`,
+      [orderId,actor.org,actor.id,{ groups: [{ commercial_videos: [{ code:"m10_1",route }] }] }]);
+    await assert.rejects(requireVideoTaskRoute(db,{ commercial_videos: [{route}] },wh.id,[randomUUID()],randomUUID()),
+      {code:"COMMERCIAL_VIDEO_SCOPE_INVALID"});
+    assert.deepEqual(await frozenVideoReceivingRoute(db,orderId,actor.org),route);
+    assert.equal(await frozenVideoReceivingRoute(db,orderId,randomUUID()),null);
+    await db.query("UPDATE warehouse_addresses SET is_default=false WHERE id=$1",[addr]);
+    await db.query("UPDATE warehouse_addresses SET is_default=true WHERE id=$1",[remote]);
+    assert.equal((await resolveVideoReceivingRoute(db))?.warehouse_id,other.id);
+    const ctx = await getOrderSendItemsContext(db,actor,orderId);
+    assert.equal(ctx.receiving?.current_default_address?.id,addr);
+    assert.equal(ctx.receiving?.video_route_unavailable,false);
+    const parcel = await advise(db,actor,{ tracking_no:"FIX009B",address_id:remote });
+    await assert.rejects(advise(db,actor,{tracking_no:"FIX009B",address_id:addr,order_ids:[orderId]}),
+      {code:"COMMERCIAL_VIDEO_SCOPE_INVALID"},"reused tracking cannot redirect a paid video shipment");
+    await assert.rejects(linkParcelToOrder(db,actor,parcel.id,{order_id:orderId}),{code:"COMMERCIAL_VIDEO_SCOPE_INVALID"});
+    await assert.rejects(advise(db,actor,{tracking_no:"FIX009A",address_id:remote,order_ids:[orderId]}),
+      {code:"COMMERCIAL_VIDEO_SCOPE_INVALID"});
+    const correct = await advise(db,actor,{tracking_no:"FIX009A",address_id:addr,order_ids:[orderId]});
+    assert.ok(correct.id);
+    await db.query("UPDATE warehouses SET accept_inbound_transit=false WHERE id=$1",[wh.id]);
+    const paused = await getOrderSendItemsContext(db,actor,orderId);
+    assert.equal(paused.receiving?.video_route_unavailable,true);
+    assert.equal(paused.receiving?.current_default_address,null);
+    assert.match(paused.receiving?.supplier_instructions_zh ?? "",/暂停寄样/);
+    assert.match(paused.receiving?.supplier_instructions_en ?? "",/Pause shipment/);
+    await assert.rejects(assertVideoParcelRoute(db,orderId,actor.org,addr),{code:"COMMERCIAL_VIDEO_SCOPE_INVALID"});
+    assert.deepEqual(await frozenVideoReceivingRoute(db,orderId,actor.org),route);
+  } finally {
+    await db.query("ROLLBACK");
+    db.release();
+  }
+});

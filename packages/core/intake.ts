@@ -1,6 +1,7 @@
 import type { DB } from "../db";
 import { audit, code, event, guard, hash, isDemo, lock, one, organization, packageCode, resolveReceivingProfile, revision, role, uuid, type Actor } from "./common";
 import { requireCustomerActive } from "./auth";
+import { assertVideoParcelRoute } from "./commercial-video";
 import { matchesDeclaredVariant } from "./commerce-variants";
 import { demoWarehouseAddressZh, usableWarehouseAddressSql } from "./demo-fixtures";
 import { isPdfBytes, processImageBytes, validatePdfBytes } from "./media";
@@ -29,7 +30,10 @@ export async function advise(db:DB,actor:Actor,input:{tracking_no:string;address
     "TRACKING_REVIEW_REQUIRED","This tracking number requires staff verification.");
   const prev=match?{id:match.advice_id,revision:match.advice_revision}:undefined;
   const orders=[...new Set(input.order_ids??[])];
-  for(const order of orders) await one(db,"select id from orders where id=$1 and org_id=$2",[order,org]);
+  for(const order of orders) {
+    await one(db,"select id from orders where id=$1 and org_id=$2",[order,org]);
+    await assertVideoParcelRoute(db,order,org,input.address_id,prev?.id);
+  }
   let lateScope:{id:string}|null=null;
   if(input.late_comparison_order_id) {
     guard(orders.length===1&&orders[0]===input.late_comparison_order_id,"LATE_SAMPLE_ORDER_REQUIRED","Select the original comparison order for the late sample.",422);
@@ -57,7 +61,7 @@ export async function linkParcelToOrder(db:DB,actor:Actor,adviceId:string,input:
   await requireCustomerActive(db,actor);
   const org=organization(actor);
   await lock(db,"org:"+org);
-  await one(db,"select id from package_advices where id=$1 and org_id=$2",[adviceId,org]);
+  const parcel=await one<{address_id:string}>(db,"select address_id from package_advices where id=$1 and org_id=$2",[adviceId,org]);
   const order=await one<{id:string;public_no:string;state:string}>(
     db,
     "select id,public_no,state from orders where id=$1 and org_id=$2",
@@ -68,6 +72,7 @@ export async function linkParcelToOrder(db:DB,actor:Actor,adviceId:string,input:
     "ORDER_NOT_ACCEPTING_PARCELS",
     "Parcels can only be linked to draft or awaiting orders."
   );
+  await assertVideoParcelRoute(db,order.id,org,parcel.address_id,adviceId);
   await db.query(
     "insert into advice_orders(advice_id,order_id,org_id) values($1,$2,$3) on conflict do nothing",
     [adviceId,order.id,org]

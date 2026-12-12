@@ -110,6 +110,8 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.RETURN_STORAGE_REVIEW_REQUIRED", "Confirm responsibility, a published storage policy and the applicable tier before starting storage charges.", "请先核实退件责任、适用的已发布保管政策与计费档位，再开始计费。"),
   entry("error.AI_BUDGET_SCOPE_INVALID", "Choose an existing provider instance or a supported budget scope.", "请选择存在的供应商实例或系统支持的预算作用域。"),
   entry("error.CMS_TRANSLATION_REQUIRED", "Add the required copy before submitting this page.", "请补齐必要文案后再提交此页面。"),
+  entry("error.COMMERCIAL_VIDEO_STATION_REQUIRED", "This service requires a verified video station at the receiving warehouse.", "这项服务需要收件仓具备已验证的录像工位。"),
+  entry("error.COMMERCIAL_VIDEO_SCOPE_INVALID", "The warehouse or video setup no longer matches the approved order. Ask operations to review the original arrangement.", "仓库或录像配置与已批准订单不一致，请运营人员核对原安排。"),
   entry("workspace.demoNoteTitle", "Demo environment", "演示环境"),
   entry("workspace.demoNote", "Demo data is isolated from external payments, shipping and email.", "演示数据与正式收付款、物流和邮件隔离。"),
   entry("tab.customer.shipments", "Shipments", "出库发运"),

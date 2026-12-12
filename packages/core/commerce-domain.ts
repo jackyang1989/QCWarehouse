@@ -1176,6 +1176,7 @@ export async function addCartServiceGroup(
 
   // Single authoritative eligibility, TASK-228A benchmark & pricing gate
   const validated = await validateServiceGroupEligibility(db, orgId, {
+    cart_id: cartId,
     service_type: input.service_type,
     catalog_product_type_id: input.catalog_product_type_id,
     reference_sample_id: input.reference_sample_id ?? null,
@@ -1336,6 +1337,7 @@ export async function freezeCommerceQuoteReceivableLink(
   let targetGroupSumCents = 0;
   for (const g of targetGroups) {
     await validateServiceGroupEligibility(db, orgId, {
+      cart_id: cartId,
       service_type: g.service_type,
       catalog_product_type_id: String(g.catalog_product_type_id),
       reference_sample_id: g.reference_sample_id ? String(g.reference_sample_id) : null,

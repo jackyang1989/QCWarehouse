@@ -1,4 +1,4 @@
-import { assignedCommercialVideos, commercialVideoCode, hasVerifiedVideoStation, type CommercialVideoSlot } from "./commercial-video";
+import { assignedCommercialVideos, commercialVideoCode, verifyVideoCaptureStation, type CommercialVideoSlot } from "./commercial-video";
 import { measureVideoOriginal } from "./video-original-probe";
 import { createHash } from "node:crypto";
 import sharp from "sharp";
@@ -515,9 +515,13 @@ export async function issueCaptureCommand(
         l.attributes line_attributes,o.commerce_cart_id,o.state order_state,o.paid_at,a.item_id assignment_item_id,p.group_code
       from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id
       join order_line_item_links a on a.id=t.assignment_id and a.unlinked_at is null
+      join warehouse_items wi on wi.id=a.item_id and wi.org_id=l.org_id
+      join packages pkg on pkg.id=wi.package_id
+      left join storage_locations sl on sl.id=wi.location_id
       join commerce_service_groups g on g.id::text=l.attributes->>'service_group_id' and g.org_id=l.org_id
       join catalog_product_types p on p.id=g.catalog_product_type_id
-      where t.id=$1 for share of t,a`, [biz.inspectionTaskId]);
+      where t.id=$1 and coalesce(sl.warehouse_id,pkg.warehouse_id)=t.warehouse_id
+        and (pkg.warehouse_id is null or pkg.warehouse_id=t.warehouse_id) for share of t,a,wi,pkg`, [biz.inspectionTaskId]);
     const slot = assignedCommercialVideos(task).find(candidate => candidate.code === input.checkpoint_code);
     guard(slot && task.assignee_id === actor.id && task.state === "IN_PROGRESS" && task.paid_at &&
       ["queued", "inspecting"].includes(task.order_state) && task.warehouse_id === warehouseId &&
@@ -531,10 +535,13 @@ export async function issueCaptureCommand(
         and operator_user_id=$5 and device_auth_generation=$6 and session_status='active'
         and control_channel_state='connected' and camera_permission_state='granted'`,
     [input.device_id,workstationId,warehouseId,controlLeaseId,actor.id,deviceAuthGeneration])).rows[0];
-    guard(live && input.device_id && await hasVerifiedVideoStation(db, task.group_code, workstationId, input.device_id),
-      "COMMERCIAL_VIDEO_STATION_REQUIRED", "The active workstation and camera must have approved video verification.", 409);
+    const qualification = live && input.device_id ? await verifyVideoCaptureStation(
+      db, task.group_code, slot, warehouseId, workstationId, input.device_id, deviceAuthGeneration,
+    ) : null;
+    guard(qualification, "COMMERCIAL_VIDEO_STATION_REQUIRED",
+      "The active workstation and camera must have verified this purchased tier in the assigned warehouse.", 409);
     biz.warehouseItemId = task.assignment_item_id;
-    Object.assign(biz.snapshot, { warehouse_item_id: task.assignment_item_id, commercial_video: slot });
+    Object.assign(biz.snapshot, { warehouse_item_id: task.assignment_item_id, commercial_video: slot, video_qualification: qualification });
   }
 
   const commandId = uuid();
@@ -1457,7 +1464,8 @@ export async function processMediaJob(db: DB, jobId: string) {
         [ev.id, meta.width ?? null, meta.height ?? null, meta.orientation ?? null],
       );
       resultMeta = { normalized_sha256: normVar.sha, thumbnail_sha256: thumbVar.sha, original_preserved: true };
-    } else if (ev.commercial_video || ev.browser_video) {
+    } else if (ev.commercial_video || ev.browser_video ||
+        (ev.evidence_purpose === "device_test" && ev.media_kind === "video" && origObj.declared_mime === "video/mp4")) {
       guard(ev.media_kind === "video" && origObj.declared_mime === "video/mp4",
         "VIDEO_ORIGINAL_INVALID", "The original is not the required MP4 video.", 422);
       resultMeta = await measureVideoOriginal(streamRes.body, ev.original_sha256, ev.commercial_video ?? undefined);

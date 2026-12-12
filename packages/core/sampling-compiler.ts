@@ -6,6 +6,7 @@ import { hasDeclaredVariant, matchesDeclaredVariant, type VariantAllocations } f
 import { assertBenchmarkCallableForMatching, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { businessDeadline, parseDateList } from "./orders";
+import { requireVideoTaskRoute } from "./commercial-video";
 import { purchasedWeighing } from "./weighing-execution";
 
 export const SAMPLING_METHODS = [
@@ -1476,6 +1477,9 @@ export async function replaceSamplingPlanItem(
       `SELECT * FROM compiled_task_batches WHERE plan_version_id = $1 FOR UPDATE`,
       [planId],
     );
+    if (origPlanItem.assigned_modules?.includes("M10")) {
+      await requireVideoTaskRoute(db, plan.line_attributes, batch.warehouse_id, [repItem.id], plan.order_line_id);
+    }
     // Transfer the expected slot & void old READY task atomically
     if (origPlanItem.assignment_id) {
       if (existingTask && !existingTask.group_id) {
@@ -1825,7 +1829,7 @@ export async function compileSamplingPlanBatch(
   const plan = await one<Record<string, any>>(
     db,
     `SELECT spv.*, o.state AS order_state, o.submission_snapshot,
-            ol.template_version_id, ol.options AS line_options,
+            ol.template_version_id, ol.options AS line_options, ol.attributes AS line_attributes,
             st.code AS service_type, c.slug AS category_code
      FROM sampling_plan_versions spv
      JOIN orders o ON o.id = spv.order_id
@@ -1968,6 +1972,10 @@ export async function compileSamplingPlanBatch(
   const allModules = new Set<string>();
   for (const sit of selectedPlanItems) {
     for (const mod of sit.assigned_modules ?? []) allModules.add(String(mod));
+  }
+  if (allModules.has("M10")) {
+    const itemIds = selectedPlanItems.filter(sit => sit.assigned_modules?.includes("M10")).map(sit => String(sit.warehouse_item_id));
+    await requireVideoTaskRoute(db, plan.line_attributes, warehouseId, itemIds, plan.order_line_id);
   }
   const hasMeasurement = [...allModules].some((m) => /measure|dimension|weight/i.test(m));
   const requiredDeviceRoles = hasMeasurement || allModules.has("M05") ? ["scanner", "camera", "scale"] : ["scanner", "camera"];
