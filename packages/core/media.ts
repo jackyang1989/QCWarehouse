@@ -506,12 +506,27 @@ export async function authorizeMediaRead(db: DB, actor: Actor, id: string) {
       // The normal media rules remain in force for evidence reused elsewhere.
     }
   }
+  // Handover and return receipts keep their existing organizational customer
+  // visibility; staff must also remain authorized for every linked warehouse.
+  if (actor.kind==="staff" && m.shipment_id) {
+    const receipts = (await db.query<{ warehouse_id:string; org_id:string }>(
+      `SELECT d.warehouse_id,d.org_id FROM outbound_carton_dispatches d
+         JOIN shipments s ON s.id=d.shipment_id
+         WHERE d.shipment_id=$2 AND ($1=ANY(d.handover_evidence_media_ids) OR $1=ANY(s.packed_media_ids))
+       UNION SELECT r.warehouse_id,r.org_id FROM outbound_shipment_return_receipts r
+         WHERE r.shipment_id=$2 AND $1=ANY(r.evidence_media_ids)`,[id,m.shipment_id])).rows;
+    if(receipts.length) {
+      const scope=await resolveScopedWarehouses(db,actor);
+      guard(receipts.every(r=>r.org_id===m.org_id && (!scope||scope.includes(r.warehouse_id))),
+        "NOT_FOUND","Photo not found.",404);
+    }
+  }
   if (m.org_id && ["label_photo", "attachment", "dispatch"].includes(m.kind)) {
     const links = (await db.query<{ warehouse_id:string; org_id:string; job_id:string; voucher:boolean; shipped:boolean }>(
-      `SELECT warehouse_id, org_id, job_id, $1=ANY(cost_voucher_media_ids) voucher,
-        dispatch_state IN ('handed_over','return_received') shipped
-       FROM outbound_carton_dispatches
-       WHERE $1=ANY(external_label_media_ids) OR $1=ANY(cost_voucher_media_ids)`, [id])).rows;
+      `SELECT h.warehouse_id,h.org_id,h.job_id,h.purpose='voucher' voucher,
+        d.dispatch_state IN ('handed_over','return_received') shipped
+       FROM outbound_attachment_scopes h JOIN outbound_carton_dispatches d ON d.id=h.dispatch_id
+       WHERE h.media_id=$1`, [id])).rows;
     if (links.length) {
       guard(actor.kind==="staff","NOT_FOUND","Photo not found.",404);
       const permitted = new Set((await computeEffectiveStaffPermissions(db, actor)).permissions);

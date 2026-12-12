@@ -7,7 +7,7 @@ import {
 } from "./label-templates";
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
-import { Problem, audit, event, guard, one, revision, role, type Actor } from "./common";
+import { Problem, audit, event, guard, idempotent, one, revision, role, type Actor } from "./common";
 import { validCarrier, waybill } from "./intake";
 import { correctStaffTracking } from "./logistics";
 import { approvedReturnRate, lockReturnStorageTerms, openReviewedReturnSegment } from "./ordinary-storage";
@@ -569,6 +569,38 @@ export async function getManualCaiNiaoDispatchSheet(db: DB, actor: Actor, jobId:
     cartons: cartonCopyRows,
     enabled_carriers: enabledCarriers,
   };
+}
+
+export const shippingCopyFieldSchema=z.object({
+  carton_id:z.uuid(),
+  field:z.enum(["copy_blocks.recipient_copy_text","copy_blocks.sender_copy_text",
+    "recipient.recipient_name","recipient.phone","recipient.address","recipient.identification_code",
+    "recipient.note","sender.contact_name","sender.contact_phone","sender.address_zh"]),
+}).strict();
+
+export async function copyShippingField(db:DB,actor:Actor,jobId:string,
+  input:z.infer<typeof shippingCopyFieldSchema>,key:string) {
+  await requireStaffPermission(db,actor,"address.copy_shipping_text");
+  const sheet=await getManualCaiNiaoDispatchSheet(db,actor,jobId);
+  const box=(sheet.cartons as Record<string,unknown>[]).find(c=>c.carton_id===input.carton_id);
+  guard(box,"NOT_FOUND","该箱不属于当前寄件任务。",404);
+  guard(sheet.release_eligibility.eligible && sheet.release_eligibility.remaining_item_count>0 &&
+    !["handed_over","return_received"].includes(String(box.dispatch_state)),
+    "OUTBOUND_RELEASE_BLOCKED","寄件未放行，或本箱已经交接。",409);
+  const [group,field]=input.field.split(".");
+  const values=sheet[group as "recipient"|"sender"|"copy_blocks"] as Record<string,string|null>|null;
+  const value=values?.[field];
+  guard(value,"MISSING_SHIPPING_FIELD","所选寄件资料不完整，请重新核对。",409);
+  // Recheck each attempt. Only deduplicate the audit, never persist a clipboard
+  // payload or replay a stale authorization from the idempotency store.
+  await idempotent(db,actor.id+":shipping-copy:"+jobId,key,input,async()=>{
+    await audit(db,actor,"shipping_copy_authorized","outbound_pick_pack_jobs",jobId,{
+      batch_id:sheet.job.dispatch_batch_id,warehouse_id:sheet.job.warehouse_id,
+      carton_id:input.carton_id,field:input.field,
+    });
+    return {audited:true};
+  });
+  return {value};
 }
 
 type RegisterOutcome =

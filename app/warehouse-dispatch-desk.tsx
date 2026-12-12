@@ -173,10 +173,8 @@ function CartonActions({sheet,carton,reload,notify}:{sheet:Row;carton:Row;reload
   async function copy(group:string,field:string) {
     copied("");
     try {
-      const fresh=await request(base+"/cainiao-sheet");
-      const value=fresh[group]?.[field];
-      if(!fresh.release_eligibility.eligible || !value || value!==sheet[group]?.[field] ||
-         !fresh.cartons.some((c:Row)=>c.carton_id===carton.carton_id&&!ends(c))) {
+      const {value}=await request(base+"/copy-shipping-field","POST",{carton_id:carton.carton_id,field:group+"."+field});
+      if(!value || value!==sheet[group]?.[field]) {
         copied("资格或资料已变更，请重新核对。"); reload(); return;
       }
       await navigator.clipboard.writeText(value); copied("已复制，请在寄件平台核对。");

@@ -197,7 +197,7 @@ import { approveTrackingTranslation, correctCustomerParcelTracking, correctStaff
 import {
   cancelExternalCartonBooking,
   correctOutboundShipmentWaybill,
-  getManualCaiNiaoDispatchSheet,
+  copyShippingField, shippingCopyFieldSchema, getManualCaiNiaoDispatchSheet,
   handoverCartonByScanIsolated,
   previewAndImportBatchWaybills,
   receiveRejectedShipmentReturn,
@@ -4668,7 +4668,10 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const staffCopyAddrSnapMatch=path.match(/^\/staff\/addresses\/snapshots\/([a-f0-9-]{36})\/copy$/i);
   if(method==="POST" && staffCopyAddrSnapMatch) {
-    return extraWrite(req,path,actor,staffCopyAddressSchema,(db,a,b)=>staffCopyAddressSnapshot(db,a,idSchema.parse(staffCopyAddrSnapMatch[1]),b));
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key"));
+    const data=staffCopyAddressSchema.parse(await input(req));
+    return privateJson(await transaction(db=>staffCopyAddressSnapshot(db,a,idSchema.parse(staffCopyAddrSnapMatch[1]),data,key)));
   }
   const staffOrgAddressesMatch=path.match(/^\/staff\/orgs\/([a-f0-9-]{36})\/addresses$/i);
   if(method==="GET" && staffOrgAddressesMatch) {
@@ -5652,6 +5655,13 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
 
   // PKG-9 Wave 66 (TASK-225 · E563–E568) Manual CaiNiao Dispatch, Per-Carton Scan Handover, Costs & Returns
+  const shippingCopyRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/copy-shipping-field$/i);
+  if(method==="POST" && shippingCopyRoute) {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key"));
+    const data=shippingCopyFieldSchema.parse(await input(req));
+    return privateJson(await transaction(db=>copyShippingField(db,a,idSchema.parse(shippingCopyRoute[1]),data,key)));
+  }
   const packCaiNiaoSheetRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/cainiao-sheet$/i);
   if(packCaiNiaoSheetRoute && method==="GET") {
     return privateJson(await transaction(db=>getManualCaiNiaoDispatchSheet(db,actorRequired(actor),idSchema.parse(packCaiNiaoSheetRoute[1]))));

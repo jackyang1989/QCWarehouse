@@ -586,6 +586,12 @@ test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, b
   assert.equal(locked.body.recipient, null);
   assert.equal(locked.body.sender, null);
   assert.equal(locked.body.copy_blocks, null);
+  const copyPath=`/staff/packing/jobs/${packed.jobId}/copy-shipping-field`;
+  const copyField={carton_id:packed.cartons[0]!.id, field:"copy_blocks.recipient_copy_text"};
+  await whAdmin1.client.fetch(copyPath,copyField,"POST",409);
+  await whAdmin2.client.fetch(copyPath,copyField,"POST",403);
+  await inspectorStaff.client.fetch(copyPath,copyField,"POST",403);
+  await custA.client.fetch(copyPath,copyField,"POST",403);
   assert.equal(locked.body.cartons[0].cainiao_paste_text, null);
   const beforePayment = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}`);
   const queue = await whAdmin1.client.fetch(`/staff/packing/jobs?reference=${packed.cartons[0]!.carton_no}`);
@@ -652,6 +658,18 @@ test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, b
   assert.equal(sheet.body.manual_mode.auto_waybill_api, false);
   assert(String(sheet.body.copy_blocks.recipient_copy_text).includes("集运识别码FWD-W66"));
   assert(String(sheet.body.copy_blocks.sender_copy_text).length > 5);
+  const copyKey=randomUUID();
+  const copied=await whAdmin1.client.fetch(copyPath,copyField,"POST",200,copyKey);
+  assert.equal(copied.body.value,sheet.body.copy_blocks.recipient_copy_text);
+  await whAdmin1.client.fetch(copyPath,copyField,"POST",200,copyKey);
+  await whAdmin1.client.fetch(copyPath,{...copyField,carton_id:randomUUID()},"POST",404);
+  await whAdmin1.client.fetch(copyPath,{...copyField,field:"job.org_id"},"POST",422);
+  const copyAudit=(await pool.query("select after from audit_events where entity_id=$1 and action='shipping_copy_authorized'",[packed.jobId])).rows;
+  assert.equal(copyAudit.length,1);
+  assert.equal(copyAudit[0].after.field,copyField.field);
+  const cachedCopy=(await pool.query("select response from idempotency_keys where key=$1",[copyKey])).rows;
+  assert.deepEqual(cachedCopy[0].response,{audited:true});
+  assert(!JSON.stringify(copyAudit).includes(sheet.body.recipient.phone));
   assert.equal(sheet.body.release_eligibility.eligible, true);
   assert.equal("actual_shipping_cost_cny_cents" in sheet.body.cartons[0], false, "warehouse_admin without cost_read must not see CNY cost fields");
 
@@ -725,6 +743,12 @@ test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, b
   const { rows: liveClocks } = await pool.query(`SELECT status FROM storage_custody_clocks WHERE warehouse_item_id = ANY($1::uuid[])`, [o1.itemIds]);
   assert(liveClocks.every((c) => c.status === "free_active"));
 
+  // Add a real label, then verify cancellation never widens access to its historical original.
+  const oldLabel=await createReadyMedia("label_photo",whAdmin1.userId);
+  await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[1]!.id}/waybill`,{
+    external_channel:"cainiao_merchant",external_order_ref:"CN-ORDER-6602",carrier_code:"yto",
+    tracking_no:wb2,external_label_media_ids:[oldLabel],
+  },"POST",200);
   // 5. Cancel external booking on Carton 1: clears local ref and explicitly warns external platform is NOT auto-cancelled
   const cancelRes = await whAdmin1.client.fetch(
     `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[1]!.id}/cancel-booking`,
@@ -735,6 +759,10 @@ test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, b
   assert.equal(cancelRes.body.external_cancelled_automatically, false);
   assert.equal(cancelRes.body.dispatch_state, "ready_to_book");
   assert(String(cancelRes.body.notice).includes("NOT automatically cancelled"));
+  await whAdmin2.client.fetch(`/media/${oldLabel}/url`,undefined,"GET",404);
+  await custA.client.fetch(`/media/${oldLabel}/url`,undefined,"GET",404);
+  assert.equal((await pool.query("select 1 from outbound_attachment_scopes where media_id=$1 and purpose='label'",[oldLabel])).rowCount,1);
+  await assert.rejects(pool.query("delete from outbound_attachment_scopes where media_id=$1",[oldLabel]),{code:"55000"});
 
   const cost = {actual_shipping_cost_cny_cents: 1245, external_ref: "QCW-W66-BILL-TEST", voucher_note: "隔离测试运费回执"};
   const costPath = `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/actual-cost`;
@@ -831,6 +859,11 @@ test("T66-2 (SHP-03 / UX-W10): Per-carton scan handover, partial batch handover,
   assert.equal(ho1.body.partial_handover, true);
   assert.equal(ho1.body.batch_state, "paid");
   assert.equal(ho1.body.remaining_unreleased_count, 1);
+  await whAdmin1.client.fetch(`/media/${hoEvidence1}/url`);
+  await custA.client.fetch(`/media/${hoEvidence1}/url`);
+  await whAdmin2.client.fetch(`/media/${hoEvidence1}/url`,undefined,"GET",404);
+  await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/copy-shipping-field`,
+    {carton_id:packed.cartons[0]!.id,field:"recipient.phone"},"POST",409);
 
   // Check Carton 1 items outbound + clocks stopped, Carton 2 item STILL stored + clock STILL active!
   const { rows: itemsAfterHo1 } = await pool.query(
@@ -952,6 +985,10 @@ test("T66-2 (SHP-03 / UX-W10): Per-carton scan handover, partial batch handover,
   );
   assert.equal(costRes.body.currency, "CNY");
   assert.equal(costRes.body.dispatch.actual_shipping_cost_cny_cents, 1850);
+  await financeStaff.client.fetch(`/media/${voucherId}/url`);
+  await whAdmin1.client.fetch(`/media/${voucherId}/url`,undefined,"GET",404);
+  await whAdmin2.client.fetch(`/media/${voucherId}/url`,undefined,"GET",404);
+  await custA.client.fetch(`/media/${voucherId}/url`,undefined,"GET",404);
 
   // Duplicate actual cost entry on same carton rejected 409
   await financeStaff.client.fetch(
@@ -1337,6 +1374,8 @@ test("T66-4 (SHP-03 / Z22 / C04): Rejected parcel re-intake with independent ret
   );
   assert.equal(retRes1.body.return_status, "partial");
   assert.equal(retRes1.body.return_tracking_no, retWb1);
+  await whAdmin1.client.fetch(`/media/${retEvidence}/url`);
+  await whAdmin2.client.fetch(`/media/${retEvidence}/url`,undefined,"GET",404);
   assert.equal(retRes1.body.reintake_clock_ids.length, 1);
 
   // Receive remaining item (item 1) with independent carrier_return waybill #2 (supersedes first return tracker cleanly without 23505)

@@ -660,6 +660,11 @@ test("T47-3 (ADR-02/REG12): immutable dispatch/quote snapshots on address edit, 
     201,
   );
   const batch = await custA.client.fetch("/dispatch-batches", { disposition_ids: [disp.body.id] }, "POST", 201);
+  // Triggering staff copy against an open shipment must not bypass the warehouse release contract.
+  const shipmentCopy=`/staff/addresses/snapshots/${addr1.body.latest_snapshot_id}/copy`;
+  await whStaff.client.fetch(shipmentCopy,{},"POST",409);
+  await whStaff.client.fetch(shipmentCopy,{batch_id:batch.body.batch_id},"POST",409);
+  await whStaff.client.fetch(`/staff/addresses/snapshots/${addr2.body.latest_snapshot_id}/copy`,{batch_id:batch.body.batch_id},"POST",403);
   const confirmed = await custA.client.fetch(`/dispatch-batches/${batch.body.batch_id}/confirm`, {
     revision: batch.body.revision,
   });

@@ -1,7 +1,8 @@
 import { z } from "zod";
 import type { DB } from "../db";
 import { requireCustomerActive } from "./auth";
-import { audit, guard, lock, one, organization, revision, role, uuid, type Actor } from "./common";
+import { assertWarehouseAccess } from "./label-templates";
+import { audit, guard, idempotent, lock, one, organization, revision, role, uuid, type Actor } from "./common";
 import { requireStaffPermission } from "./rbac-admin";
 import {
   createAddressSnapshot,
@@ -829,6 +830,7 @@ export async function staffCopyAddressSnapshot(
   actor: Actor,
   snapshotId: string,
   rawBody: Record<string, unknown>,
+  key:string,
 ) {
   await requireStaffPermission(db, actor, "address.copy_shipping_text");
   const input = staffCopyAddressSchema.parse(rawBody ?? {});
@@ -841,21 +843,42 @@ export async function staffCopyAddressSnapshot(
   let legacyMemberCode: string | null = null;
   if (input.batch_id) {
     const batchRow = (
-      await db.query<{ org_id: string; destination_snapshot: Record<string, any> | null }>(
-        `SELECT org_id, destination_snapshot FROM dispatch_batches WHERE id = $1`,
+      await db.query<{ org_id: string; address_snapshot_id:string|null; destination_snapshot: Record<string, any> | null }>(
+        `SELECT org_id, address_snapshot_id, destination_snapshot FROM dispatch_batches WHERE id = $1`,
         [input.batch_id],
       )
     ).rows[0];
     guard(batchRow, "NOT_FOUND", "Dispatch batch not found.", 404);
     guard(
-      !snap.org_id || batchRow.org_id === snap.org_id,
+      batchRow.org_id === snap.org_id && batchRow.address_snapshot_id === snapshotId,
       "FORBIDDEN",
-      "Dispatch batch belongs to a different organization than this address snapshot.",
+      "Dispatch batch does not match this address snapshot.",
       403,
     );
+    const jobs=(await db.query<{id:string;warehouse_id:string}>(
+      `select j.id,j.warehouse_id from outbound_pick_pack_jobs j
+       join dispatch_batches b on b.id=j.dispatch_batch_id and b.org_id=j.org_id
+       where j.dispatch_batch_id=$1 and j.org_id=$2 and j.address_snapshot_id=$3 and b.address_snapshot_id=$3
+         and j.status not in ('cancelled','superseded')`,[input.batch_id,snap.org_id,snapshotId])).rows;
+    guard(jobs.length===1,"OUTBOUND_RELEASE_BLOCKED","请先在寄件任务核对批次、收件快照及出库条件。",409);
+    await assertWarehouseAccess(db,actor,jobs[0].warehouse_id);
+    const {evaluateOutboundJobReleaseEligibility}=await import("./outbound-packing");
+    const eligibility=await evaluateOutboundJobReleaseEligibility(db,jobs[0].id,{lockRows:true});
+    guard(eligibility.eligible&&eligibility.remaining_item_count>0,"OUTBOUND_RELEASE_BLOCKED","该批次没有已放行的待寄件实物。",409);
     if (batchRow.destination_snapshot?.member_code) {
       legacyMemberCode = String(batchRow.destination_snapshot.member_code);
     }
+  } else {
+    const activeBook=await db.query(
+      "select 1 from customer_address_book where org_id=$1 and latest_snapshot_id=$2 and status='active'",
+      [snap.org_id,snapshotId]);
+    guard(activeBook.rowCount,"NOT_FOUND","非当前有效地址簿记录。",404);
+    const pending=await db.query(
+      `select 1 from dispatch_batches b join dispatch_batch_items i on i.batch_id=b.id
+       where b.org_id=$1 and b.address_snapshot_id=$2 and b.state not in ('cancelled','shipped','completed')
+       and i.released_at is null and not exists(select 1 from shipment_items si where si.item_id=i.item_id and si.batch_id=b.id)
+       limit 1`,[snap.org_id,snapshotId]);
+    guard(!pending.rowCount,"DISPATCH_BATCH_REQUIRED","该收件快照存在待寄件实物，请从对应寄件任务复制。",409);
   }
 
   const fullChineseAddress = `${(Array.isArray(snap.region_path_names_zh) ? snap.region_path_names_zh : []).join("")}${snap.detail_address}`.trim();
@@ -871,39 +894,43 @@ export async function staffCopyAddressSnapshot(
     legacyMemberCode,
   );
 
-  if (snap.org_id) {
-    const bookRow = (
-      await db.query<{ id: string }>(
-        `SELECT id FROM customer_address_book WHERE latest_snapshot_id = $1 AND org_id = $2 LIMIT 1`,
-        [snapshotId, snap.org_id],
-      )
-    ).rows[0];
-    await db.query(
-      `INSERT INTO customer_address_usage_log (
-         org_id, address_book_id, address_snapshot_id, entity_type, entity_id, actor_id, note
-       ) VALUES ($1, $2, $3, 'staff_copy', $4, $5, $6)`,
-      [
-        snap.org_id,
-        bookRow?.id ?? null,
-        snapshotId,
-        input.batch_id ?? snapshotId,
-        actor.id,
-        input.purpose_note ?? "staff_manual_dispatch_copy",
-      ],
-    );
-  }
+  // Never cache a plaintext response, even for replay. Recheck permissions and dispatch eligibility first.
+  await idempotent(db,actor.id+":address-copy:"+snapshotId,key,input,async()=>{
+    if (snap.org_id) {
+      const bookRow = (
+        await db.query<{ id: string }>(
+          `SELECT id FROM customer_address_book WHERE latest_snapshot_id = $1 AND org_id = $2 LIMIT 1`,
+          [snapshotId, snap.org_id],
+        )
+      ).rows[0];
+      await db.query(
+        `INSERT INTO customer_address_usage_log (
+           org_id, address_book_id, address_snapshot_id, entity_type, entity_id, actor_id, note
+         ) VALUES ($1, $2, $3, 'staff_copy', $4, $5, $6)`,
+        [
+          snap.org_id,
+          bookRow?.id ?? null,
+          snapshotId,
+          input.batch_id ?? snapshotId,
+          actor.id,
+          input.batch_id ? "dispatch_batch_copy" : "address_book_copy",
+        ],
+      );
+    }
 
-  // Privacy guard (SEC-01): NEVER write full plaintext recipient, phone, or street address into audit_logs
-  await audit(db, actor, "copy_shipping_address_text", "address_snapshots", snapshotId, {
-    batch_id: input.batch_id ?? null,
-    org_id: snap.org_id ?? null,
-    phone_masked: maskPhone(String(snap.contact_phone_raw)),
-    address_summary: maskAddressSummary({
-      region_path_names_zh: snap.region_path_names_zh,
-      detail_address: String(snap.detail_address),
-    }),
+    // Privacy guard (SEC-01): NEVER write full plaintext recipient, phone, or street address into audit_logs
+    await audit(db, actor, "copy_shipping_address_text", "address_snapshots", snapshotId, {
+      batch_id: input.batch_id ?? null,
+      org_id: snap.org_id ?? null,
+      phone_masked: maskPhone(String(snap.contact_phone_raw)),
+      address_summary: maskAddressSummary({
+        region_path_names_zh: snap.region_path_names_zh,
+        detail_address: String(snap.detail_address),
+      }),
+    });
+
+    return {audited:true};
   });
-
   return {
     snapshot_id: String(snap.id),
     recipient_name: String(snap.recipient_name),
