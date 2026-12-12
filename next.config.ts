@@ -1,4 +1,7 @@
+import { migrationCatalog } from "./packages/db/migration-catalog.js";
 import type { NextConfig } from "next";
+import { PHASE_PRODUCTION_BUILD } from "next/constants";
+import { execFileSync } from "node:child_process";
 
 const config:NextConfig={
   devIndicators:false,
@@ -15,4 +18,14 @@ const config:NextConfig={
   ]}},
 };
 
-export default config;
+export default function nextConfig(phase: string): NextConfig {
+  const candidate = phase === PHASE_PRODUCTION_BUILD
+    ? execFileSync(process.execPath, ["scripts/release-candidate.mjs"], { encoding: "utf8" })
+    : "";
+  return {
+    ...config,
+    // A compile-time server constant, not another mutable runtime env var.
+    compiler: { defineServer: { QCW_BUILT_RELEASE_SHA: candidate, QCW_BUILT_MIGRATIONS: JSON.stringify(migrationCatalog()) } },
+    generateBuildId: async () => candidate || null,
+  };
+}

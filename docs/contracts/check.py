@@ -1,6 +1,11 @@
 """Check the schedule, K01/L03/K03/K04/L04 DAG closure, and shared transaction schemas. Requires PyYAML and jsonschema."""
 from pathlib import Path
+import hashlib
+import json
+import os
 import re
+import subprocess
+import sys
 import yaml
 from jsonschema import Draft202012Validator
 
@@ -29,19 +34,26 @@ def extract_strict_tasks(text, context):
 
 
 def section_slice(text, start_heading, end_heading=None):
-    start = text.find(start_heading)
+    # Never treat headings cited in historical/evidence cells as real sections.
+    start = text.find("\n" + start_heading + "｜")
     require(start != -1, f"Missing section {start_heading}")
+    start += 1
     if end_heading is None:
         return text[start:]
-    end = text.find(end_heading, start + len(start_heading))
+    end = text.find("\n" + end_heading + "｜", start + len(start_heading))
     require(end != -1, f"Missing section {end_heading}")
-    return text[start:end]
+    return text[start:end + 1]
 
 
 # 1. Parse all board tasks (L02 historical 174 + L03 active 90) with strict TASK-[0-9]{3}[A-Z]?
 tasks = {}
 l02_tasks = {}
 l03_tasks = {}
+l03_rows = {}
+historical_owner = {
+    **dict.fromkeys(("TASK-194", "TASK-195", "TASK-196", "TASK-198", "TASK-200", "TASK-201"), "原负责人待核"),
+    **dict.fromkeys(("TASK-202", "TASK-203", "TASK-204"), "Gemini / codex-antigravity"),
+}
 in_section = None
 for row in board.splitlines():
     if row.startswith("## L02"):
@@ -64,6 +76,15 @@ for row in board.splitlines():
     if in_section == "L02":
         l02_tasks[task] = entry
     elif in_section == "L03":
+        require(len(cells) == 6, f"Invalid L03 column count at {task}")
+        owner, status, result = cells[3:]
+        require(status in {"待领取", "进行中", "阻塞", "待联调", "待验收", "已完成"}, f"Invalid L03 state at {task}")
+        if status != "待领取":
+            legacy = owner == historical_owner.get(task) and status == "待验收"
+            named = owner not in {"", "-", "—", "待领取", "待登记", "待核", "原负责人待核"}
+            require(legacy or (named and not re.search(r"[/、，,;；]", owner)), f"Invalid L03 owner at {task}")
+            require(result not in {"", "-", "—", "待登记", "待补"}, f"Missing L03 evidence at {task}")
+        l03_rows[task] = cells
         l03_tasks[task] = entry
 
 require(len(l02_tasks) == 174, f"Expected 174 historical L02 tasks, found {len(l02_tasks)}")
@@ -182,27 +203,60 @@ require(
 # 4. Validate K03 67 production gates transitive closure + L04/K04 parity
 k03_text = section_slice(matrix, "## K03", "## K04")
 k03_gates = {}
+k03_requirements = {}
+case_rows = [row for row in section_slice(spec, "## S13", "## S14").splitlines()
+             if row.startswith("| ") and not row.startswith(("| ---", "| 原始ID"))]
+require(len(case_rows) == 368, "Invalid S13 registration count")
+case_rows += [row for row in spec.splitlines() if re.match(r"^\| T\d+ \|", row)]
+case_rows += [row for row in prd.splitlines() if re.match(r"^\| AT-\d+ \|", row)]
+case_ids = [row.split("|")[1].strip() for row in case_rows]
+case_tasks = {}
+for case_id, row in zip(case_ids, case_rows):
+    cells = row.split("|")
+    owner_cell = cells[-2] if re.fullmatch(r"T\d+", case_id) else cells[-3]
+    owners = extract_strict_tasks(owner_cell.split("冻结复验")[0], f"Implementation at {case_id}")
+    require(owners and set(owners).issubset(k01_tasks), f"Missing or invalid case owner: {case_id}")
+    case_tasks[case_id] = list(dict.fromkeys(owners))
+require(tests == {f"T{i:02}" for i in range(1, 148)} and gates == {f"AT-{i:02}" for i in range(1, 83)},
+        "Invalid S14 or P08 registration")
+require(len(set(case_ids)) == len(case_ids) == 597, "Invalid original acceptance scope")
 for row in k03_text.splitlines():
     if not row.startswith("| ") or row.startswith("| ---") or row.startswith("| 门禁"):
         continue
     cells = [cell.strip() for cell in row.strip("|").split("|")]
     gate_name = cells[0]
+    require(len(cells) == 5, f"Invalid K03 column count at {gate_name}")
     require(GATE_TOKEN_RE.fullmatch(gate_name) and gate_name not in k03_gates, f"Invalid or duplicate K03 gate: {gate_name}")
+    assertions = [token.strip() for token in cells[2].split(",")]
+    require(len(assertions) == len(set(assertions)) and set(assertions).issubset(case_ids),
+            f"Invalid K03 original assertion at {gate_name}")
     evidence_tasks = extract_strict_tasks(cells[3], f"K03 {gate_name} evidence")
     signoff_tokens = extract_strict_tasks(cells[4], f"K03 {gate_name} signoff")
     require(len(signoff_tokens) == 1 and signoff_tokens[0] in k01_tasks, f"Invalid K03 signoff task at {gate_name}")
     signoff = signoff_tokens[0]
     require(evidence_tasks and all(t in k01_tasks for t in evidence_tasks), f"Unknown K03 evidence task at {gate_name}")
+    needed = {task for token in assertions for task in case_tasks[token]}
+    require(needed.issubset(evidence_tasks), f"Missing case prerequisites in K03 {gate_name}: {needed - set(evidence_tasks)}")
     closure = k01_anc[signoff] | {signoff}
     missing = [t for t in evidence_tasks if t not in closure]
     require(not missing, f"Premature K03 gate {gate_name} at {signoff}: evidence {missing} not in DAG closure")
     k03_gates[gate_name] = signoff
+    k03_requirements[gate_name] = {"owner": signoff, "tasks": evidence_tasks, "cases": assertions}
 
 require(len(k03_gates) == 67, f"Expected 67 K03 production gates, found {len(k03_gates)}")
 
 l04_text = section_slice(board, "## L04", "## L05")
 l04_gates = {}
+l04_rows = {}
+packages = {f"PKG-{i}" for i in range(12)}
 for row in l04_text.splitlines():
+    if row.startswith("| ") and not row.startswith(("| ---", "| 工作包 |", "| 原始用例 |", "| AT/T |", "| 正式门禁 |")):
+        cells = [cell.strip() for cell in row.strip("|").split("|")]
+        name = cells[0]
+        require(name not in l04_rows and name in (set(case_ids) | packages | set(k03_gates)),
+                f"Unknown or duplicate L04 entry: {name}")
+        require(len(cells) == (4 if name in k03_gates else 3), f"Invalid L04 column count at {name}")
+        l04_rows[name] = cells
     m = re.match(r"^\|\s*([A-Z][A-Z0-9_]+_(?:VERIFIED|APPROVED|COMPLETED))\s*\|\s*([^|]+)\s*\|", row)
     if not m:
         continue
@@ -210,6 +264,7 @@ for row in l04_text.splitlines():
     owner_tokens = extract_strict_tasks(m.group(2), f"L04 {gate_name}")
     require(len(owner_tokens) == 1 and gate_name not in l04_gates, f"Invalid or duplicate L04 gate: {gate_name}")
     l04_gates[gate_name] = owner_tokens[0]
+    require(m.group(2).strip() == owner_tokens[0], f"Invalid L04 gate owner: {gate_name}")
 
 require(
     l04_gates == k03_gates,
@@ -233,13 +288,97 @@ require(
     f"K03 vs K04 gate owner drift: {[(g, k03_gates.get(g), k04_gate_owners.get(g)) for g in sorted(set(k03_gates) | set(k04_gate_owners)) if k03_gates.get(g) != k04_gate_owners.get(g)]}",
 )
 
+# The index is generated from the authoritative rows, not from the current
+# check-off status. Content drift (even a substitution by another real ID)
+# requires a deliberate source/index review, never a run-time auto-update.
+obligations = dict(zip(case_ids, case_rows))
+for row in k03_text.splitlines():
+    if row.startswith("| ") and row.split("|")[1].strip() in k03_gates:
+        obligations[row.split("|")[1].strip()] = row
+for body in re.split(r"(?m)^### (?=PKG-)", k01_text)[1:]:
+    pkg = body.splitlines()[0].strip()
+    rows = [row for row in body.splitlines() if row.startswith("| TASK-")]
+    require(pkg in packages and rows, f"Invalid K01 package: {pkg}")
+    obligations[pkg] = "\n".join([pkg, *rows])
+    for row in rows:
+        obligations[row.split("|")[1].strip()] = row
+require(set(obligations) == packages | set(case_ids) | set(k03_gates) | set(k01_tasks), "Incomplete release assertions")
+assertion_hashes = {key: hashlib.sha256(value.encode()).hexdigest() for key, value in obligations.items()}
+scope_text = "\n".join(f"{key}:{value}" for key, value in assertion_hashes.items())
+scope = {
+    "scope_sha256": hashlib.sha256(scope_text.encode()).hexdigest(),
+    "assertions": assertion_hashes,
+    "cases": case_tasks,
+    "tasks": k01_graph,
+    "gates": k03_requirements,
+}
+if sys.argv[1:] == ["--print-release-scope"]:
+    # Keep one obligation per line for a reviewable diff.
+    print("{")
+    print('  "scope_sha256": ' + json.dumps(scope["scope_sha256"]) + ",")
+    for part in ("assertions", "cases", "tasks", "gates"):
+        print('  "' + part + '": {')
+        print(",\n".join("    " + json.dumps(key) + ": " + json.dumps(value) for key, value in scope[part].items()))
+        print("  }" + ("" if part == "gates" else ","))
+    print("}")
+    sys.exit(0)
+require(scope == json.loads((DOCS / "contracts/release-scope.json").read_text()),
+        "Production acceptance scope drift: check S13/S14/P08/K01/K03 and rebuild the release index")
+require(set(l04_rows) == packages | set(case_ids) | set(k03_gates), "Incomplete L04 coverage")
+receipt = re.compile(r"TASK243:([0-9a-f]{40}):([a-f0-9-]{36}):([a-f0-9-]{36}):[0-9a-f]{64}$")
+signed = set()
+candidates = set()
+for name, cells in l04_rows.items():
+    status, proof = cells[-2:]
+    waiting, accepted = (("未验收", "已验收") if name in k03_gates else
+                         ("待准出", "已准出") if name in packages else ("待实际执行", "已通过"))
+    if status == waiting:
+        require(proof == "待登记", f"Inconsistent pending L04 evidence: {name}")
+        continue
+    if status in {"已执行待复核", "未通过", "待复验"}:
+        require(proof not in {"", "待登记", "-", "—"} and "TASK243:" not in proof, f"Missing L04 result: {name}")
+        continue
+    require(status == accepted or (name == "WHATSAPP_CHANNEL_LIVE_VERIFIED" and status == "PENDING_EXTERNAL_VALIDATION"),
+            f"Invalid L04 state: {name}")
+    match = receipt.fullmatch(proof)
+    require(match and match[2] != match[3], f"Invalid L04 acceptance receipt: {name}")
+    signed.add(name)
+    candidates.add(match[1])
+for name, cells in l03_rows.items():
+    if cells[4] == "已完成":
+        require(all(l03_rows[dep][4] == "已完成" for dep in k01_graph[name]), f"Premature L03 completion: {name}")
+        require(cells[5] not in {"待验收", "未执行", "待验证"}, f"Missing L03 completion evidence: {name}")
+        if name in {"TASK-241", "TASK-242", "TASK-243"}:
+            require(all(g in signed for g, owner in k03_gates.items() if owner == name),
+                    f"Missing independent acceptance for {name}")
+if signed:
+    require(signed == set(l04_rows) and len(candidates) == 1, "Incomplete or mixed-candidate L04 acceptance")
+    require(all(row[4] == "已完成" for row in l03_rows.values()), "Incomplete L03 prerequisites")
+    # The post-freeze commit may contain receipts, never changed executable
+    # sources. The signature and embedded ledger must also match this checkout.
+    candidate = candidates.pop()
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=DOCS.parent, capture_output=True, check=True).stdout
+    git("merge-base", "--is-ancestor", candidate, "HEAD")
+    git("diff", "--quiet", candidate, "--", ".", ":(exclude)docs/开发排期与任务台账.md")
+    require(not git("ls-files", "--others", "--exclude-standard"), "Untracked files on signed candidate")
+    subprocess.run(["node", "--import", "tsx", "scripts/verify-release-acceptance.mts", candidate],
+                   cwd=DOCS.parent, input=section_slice(board, "## L03", "## L05"), text=True, check=True)
+
 # 5. Relative link integrity across docs/*.md and AGENTS.md
 for file in [*DOCS.glob("*.md"), DOCS.parent / "AGENTS.md"]:
+    historical = file.name == "My-Workspace整改报告.md"
+    if historical:
+        archive = "\n".join(re.findall(r"\]\((/[^ )]+)\)", file.read_text()))
+        require(hashlib.sha256(archive.encode()).hexdigest() ==
+                "e16342cb2d34b0dc7f3226dc34aad0f9bde8a6d75e1b80f5915d76fc46065f07",
+                "Changed historical local visualization links")
     for target in re.findall(r"\]\(([^ )]+)\)", file.read_text()):
-        # Historical visual evidence lives in the author's local Codex workspace.
-        if re.match(r"^/Users/[^/]+/\.codex/visualizations/", target):
+        if historical and target.startswith("/Users/"):
             continue
         if not target.startswith(("https://", "http://", "#")):
+            require(not Path(target).is_absolute() and Path(os.path.abspath(file.parent / target.split("#")[0])).is_relative_to(DOCS.parent),
+                    f"Non-portable evidence link: {target}")
             require((file.parent / target.split("#")[0]).exists(), f"Broken link: {target}")
 
 # 6. OpenAPI schema & transaction invariants

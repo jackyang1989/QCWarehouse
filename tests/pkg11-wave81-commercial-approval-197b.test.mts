@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { after, before, test } from "node:test";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { acceptanceReceipt } from "../packages/core/production-acceptance";
+import { isolatedReleaseReport } from "./_helpers/isolated-release-report";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
 const target = process.env.TEST_DATABASE_URL;
@@ -125,12 +130,13 @@ let releaseBookId = "";
 let releasePricingVersionId = "";
 let releasePolicyId = "";
 let releaseSlaVersionId = "";
+let trialReport = "";
 
 before(async () => {
   await resetTestPublicSchema(pool);
   for (const args of [
-    ["--env-file-if-exists=.env", "scripts/migrate.mjs"],
-    ["--env-file-if-exists=.env", "--import", "tsx", "scripts/demo.ts"],
+    ["scripts/migrate.mjs"],
+    ["--import", "tsx", "scripts/demo.ts"],
   ]) {
     execFileSync(process.execPath, args, { env: { ...process.env, DATABASE_URL: target }, stdio: "pipe" });
   }
@@ -384,10 +390,11 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
      VALUES ($1,$2,$3,1,1,1,'READY_FOR_197B_BUSINESS_REVIEW',$4,$5)`,
     [r06SnapshotId, r06CampId, whId, ownerA.id, reviewedAt],
   );
+  trialReport = JSON.stringify({ isolated: true, shiftId, r06SnapshotId, startedAt, endedAt, reviewedAt });
   const signer = generateKeyPairSync("ed25519");
   const manifest = {
     task: "TASK-240", verdict: "verified_real_shift", shift_id: shiftId, r06_snapshot_id: r06SnapshotId,
-    reviewer_user_id: reviewerStaff.id, trial_report_sha256: sha256("isolated W81 fixture"),
+    reviewer_user_id: reviewerStaff.id, trial_report_sha256: sha256(trialReport),
     candidate_git_sha: "a".repeat(40), started_at: startedAt, ended_at: endedAt, reviewed_at: reviewedAt,
   };
   const bytes = Buffer.from(JSON.stringify(manifest));
@@ -571,12 +578,26 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
   }));
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const candidate = sha256("isolated-release-candidate").slice(0, 40);
-  const signedResponse = {
-    task: "TASK-243", verdict: "PRODUCTION_APPROVED", candidate_git_sha: candidate,
-    commercial_approval_id: approval.id, pricing_version_id: releasePricingVersionId, sla_version_id: releaseSlaVersionId,
-    reviewer_user_id: reviewerStaff.id, reviewed_at: new Date().toISOString(), report_sha256: sha256("isolated report"),
+  const identity = {
+    candidate_git_sha: candidate, commercial_approval_id: approval.id,
+    pricing_version_id: releasePricingVersionId, sla_version_id: releaseSlaVersionId,
+    reviewer_user_id: reviewerStaff.id, reviewed_at: new Date().toISOString(),
   };
-  const envKeys = ["QCW_RELEASE_GIT_SHA", "TASK243_ACCEPTANCE_BASE64URL", "TASK243_ACCEPTANCE_SIGNATURE", "TASK243_REVIEWER_USER_ID", "TASK243_REVIEW_PUBLIC_KEY"] as const;
+  const report = isolatedReleaseReport(identity, ownerB.id, inspectorStaff.id, verifiedShiftId, trialReport);
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), "qcw-acceptance-test-"));
+  const storeReport = (value: typeof report) => {
+    const raw = JSON.stringify(value);
+    const digest = sha256(raw);
+    writeFileSync(join(directory, digest + ".json"), raw, { mode: 0o600 });
+    return digest;
+  };
+  const signedResponse = {
+    task: "TASK-243", verdict: "PRODUCTION_APPROVED", ...identity, report_sha256: storeReport(report),
+  };
+  const envKeys = ["QCW_RELEASE_GIT_SHA", "TASK243_ACCEPTANCE_BASE64URL", "TASK243_ACCEPTANCE_SIGNATURE",
+    "TASK243_REVIEWER_USER_ID", "TASK243_REVIEW_PUBLIC_KEY", "TASK243_EVIDENCE_DIR"] as const;
+  const runtime = globalThis as typeof globalThis & { QCW_BUILT_RELEASE_SHA?: string };
+  const priorBuild = runtime.QCW_BUILT_RELEASE_SHA;
   const saved = envKeys.map(key => process.env[key]);
   const setAcceptance = (overrides: Partial<typeof signedResponse> = {}) => {
     const bytes = Buffer.from(JSON.stringify({ ...signedResponse, ...overrides }));
@@ -596,7 +617,49 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     process.env.QCW_RELEASE_GIT_SHA = candidate;
     process.env.TASK243_REVIEWER_USER_ID = reviewerStaff.id;
     process.env.TASK243_REVIEW_PUBLIC_KEY = String(publicKey.export({ type: "spki", format: "pem" }));
+    process.env.TASK243_EVIDENCE_DIR = directory;
+    setAcceptance();
+    // A runtime SHA + signature alone must not confer release eligibility.
+    await ownerA.client.fetch(pricePath, request, "POST", 403);
+    runtime.QCW_BUILT_RELEASE_SHA = candidate;
+    for (const mutate of [
+      (r: typeof report) => { r.records = r.records.filter(row => row.id !== "32-A"); },
+      (r: typeof report) => { r.records = r.records.filter(row => row.id !== "PRODUCTION_APPROVED"); },
+      (r: typeof report) => { r.records[0].id = r.records[1].id; },
+      (r: typeof report) => {
+        const [first, second] = r.records;
+        const original = acceptanceReceipt(first, r);
+        first.assertion_sha256 = second.assertion_sha256;
+        r.ledger = r.ledger.replace(original, acceptanceReceipt(first, r));
+      },
+      (r: typeof report) => { Object.values(r.objects)[0].covered_ids = ["AT-82"]; },
+      (r: typeof report) => { r.scope_sha256 = "c".repeat(64); },
+      (r: typeof report) => { r.candidate_git_sha = "d".repeat(40); },
+      (r: typeof report) => { r.ledger = r.ledger.replace("| 已验收 |", "| 未验收 |"); },
+      (r: typeof report) => { r.task240.trial_report_utf8 += " mismatched physical record"; },
+      (r: typeof report) => { Object.values(r.objects)[0].output_utf8 += " tampered"; },
+      (r: typeof report) => { Object.values(r.objects)[0].executor_user_id = reviewerStaff.id; },
+      (r: typeof report) => { r.records[0].attempts[0].result = "FAIL"; },
+      (r: typeof report) => {
+        const live = r.records.find(row => row.id === "AI_TRANSLATION_LIVE_VERIFIED")!;
+        r.objects[live.attempts[0].evidence_sha256].source = "command";
+      },
+      (r: typeof report) => { r.records[0].attempts[0].result = "PENDING_EXTERNAL_VALIDATION"; },
+      (r: typeof report) => { r.records[0].reviewed_at = "2020-01-01T00:00:00Z"; },
+      (r: typeof report) => {
+        const business = r.records.find(row => row.id === "BUSINESS_APPROVED")!;
+        r.objects[business.attempts[0].evidence_sha256].observed_at = "2020-01-01T00:00:00Z";
+      },
+    ]) {
+      const invalid = structuredClone(report);
+      mutate(invalid);
+      setAcceptance({ report_sha256: storeReport(invalid) });
+      const rejected = await ownerA.client.fetch(pricePath, request, "POST", 403);
+      assert.equal(rejected.body.error.code, "PRODUCTION_APPROVAL_REQUIRED");
+    }
+    assert.equal((await pool.query("SELECT count(*)::int AS total FROM production_commercial_publications")).rows[0].total, 0);
     for (const overrides of [
+      { report_sha256: sha256("isolated report") },
       { commercial_approval_id: randomUUID() },
       { sla_version_id: randomUUID() },
       { candidate_git_sha: "f".repeat(40) },
@@ -608,6 +671,11 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
       assert.equal(result.body.error.code, "PRODUCTION_APPROVAL_REQUIRED");
     }
     setAcceptance();
+    const checkLedger = (input: string) => execFileSync(process.execPath,
+      ["--import", "tsx", "scripts/verify-release-acceptance.mts", candidate],
+      { input, stdio: "pipe", env: { ...process.env } }).toString();
+    assert.match(checkLedger(report.ledger), /Signed ledger matches/);
+    assert.throws(() => checkLedger(report.ledger.replace("| 已通过 |", "| 未通过 |")), /does not match/);
     const signature = process.env.TASK243_ACCEPTANCE_SIGNATURE;
     process.env.TASK243_ACCEPTANCE_SIGNATURE = Buffer.alloc(64).toString("base64url");
     await ownerA.client.fetch(slaPath, request, "POST", 403);
@@ -636,6 +704,23 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     await assert.rejects(pool.query("UPDATE production_commercial_publications SET published_at = now() WHERE id = $1",
       [published.body.publication_id]), (error: { code?: string }) => error.code === "55000");
 
+    // A valid publication is not a perpetual grant: revoked evidence,
+    // disabled reviewers and mismatched deployments close all new reads.
+    const path = join(directory, signedResponse.report_sha256 + ".json");
+    writeFileSync(path, JSON.stringify({ changed: true }));
+    assert.equal((await estimate()).can_checkout_online, false);
+    unlinkSync(path);
+    await assert.rejects(transaction(db => requireProductionCommerce(db, releasePricingVersionId)),
+      (error: { code?: string }) => error.code === "PRODUCTION_APPROVAL_REQUIRED");
+    await ownerA.client.fetch(pricePath, request, "POST", 403);
+    assert.equal(storeReport(report), signedResponse.report_sha256);
+    await pool.query("UPDATE staff_profiles SET account_security_status = 'disabled' WHERE user_id = $1", [reviewerStaff.id]);
+    try {
+      assert.equal((await estimate()).can_checkout_online, false);
+    } finally {
+      await pool.query("UPDATE staff_profiles SET account_security_status = 'active' WHERE user_id = $1", [reviewerStaff.id]);
+    }
+    assert.equal((await estimate()).can_checkout_online, true);
     await pool.query("UPDATE warehouses SET allow_dispatch = false WHERE id = $1", [whId]);
     try {
       assert.equal((await estimate()).can_checkout_online, false);
@@ -646,6 +731,9 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     process.env.QCW_RELEASE_GIT_SHA = "e".repeat(40);
     assert.equal((await estimate()).can_checkout_online, false);
   } finally {
+    if (priorBuild === undefined) delete runtime.QCW_BUILT_RELEASE_SHA;
+    else runtime.QCW_BUILT_RELEASE_SHA = priorBuild;
+    rmSync(directory, { recursive: true, force: true });
     for (const [index, key] of envKeys.entries()) {
       if (saved[index] === undefined) delete process.env[key];
       else process.env[key] = saved[index];

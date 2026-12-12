@@ -107,8 +107,12 @@ jobs:
           package-manager-cache: false
       - name: Install Node dependencies
         run: npm ci
-      - name: Run production Next.js build
-        run: bash scripts/gate.sh build
+      - name: Verify source and bind build to the checked-out CI candidate
+        run: |
+          node scripts/release-candidate.mjs --require-ci
+          bash scripts/gate.sh build
+          test "$(cat .next/BUILD_ID)" = "$GITHUB_SHA"
+          node scripts/release-candidate.mjs --require-ci
 
   integration:
     name: integration

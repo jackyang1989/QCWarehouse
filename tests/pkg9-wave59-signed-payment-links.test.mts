@@ -820,7 +820,9 @@ test("T59-4 (E544–E546 · Expired/Revoked/Superseded/Expired-Quote Links, Tamp
 
 test("T59-5 (PAGE-C27 · Hygiene Config, staffTabs Parity & Wave 59 Bilingual Error Codes)", async () => {
   const { default: robots } = await import("../app/robots");
-  const { default: nextConfig } = await import("../next.config");
+  const { default: loadConfig } = await import("../next.config");
+  const { PHASE_PRODUCTION_BUILD } = await import("next/constants.js");
+  const nextConfig = loadConfig(PHASE_PRODUCTION_BUILD);
   const rob = robots();
   const disallowList = Array.isArray(rob.rules) ? rob.rules[0]?.disallow : rob.rules.disallow;
   assert(Array.isArray(disallowList) && disallowList.includes("/pay/"), "robots.ts must disallow /pay/");

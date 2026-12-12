@@ -3,6 +3,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import re
 import tempfile
 import unittest
 
@@ -225,6 +226,57 @@ class ContractCheckerRegressionTest(unittest.TestCase):
             lambda s: s.replace("                  required:\n                  - return_info", "                  required: []"),
             "Return without customer confirmation accepted",
         )
+
+    def test_16_rejects_unknown_original_in_gate(self):
+        self.assert_rejected("docs/生产级统一重构分包排期与需求追踪矩阵.md",
+                             lambda s: s.replace("| REG02, REG03, REG04,", "| INVALID-CASE, REG03, REG04,", 1),
+                             "Invalid K03 original assertion")
+
+    def test_17_rejects_pending_evidence_marked_accepted(self):
+        self.assert_rejected("docs/开发排期与任务台账.md",
+                             lambda s: s.replace("| 未验收 | 待登记 |", "| 已验收 | 待登记 |", 1),
+                             "Invalid L04 acceptance receipt")
+
+    def test_18_rejects_missing_active_owner(self):
+        self.assert_rejected("docs/开发排期与任务台账.md",
+                             lambda s: re.sub(r"(?m)^(\| TASK-176 [^|]*\|[^|]*\|[^|]*\|)[^|]*\|", r"\1  |", s, count=1),
+                             "Invalid L03 owner")
+
+    def test_19_rejects_invalid_task_state_and_owner(self):
+        self.assert_rejected("docs/开发排期与任务台账.md",
+                             lambda s: re.sub(r"(?m)^(\| TASK-176 [^|]*\|[^|]*\|[^|]*\|)[^|]*\|[^|]*\|",
+                                              r"\1  | SUCCESS |", s, count=1), "Invalid L03 state")
+
+    def test_20_rejects_original_case_substitution(self):
+        self.assert_rejected("docs/开发排期与任务台账.md",
+                             lambda s: s.replace("| 32-A | 待实际执行 |", "| 32-B | 待实际执行 |", 1),
+                             "Unknown or duplicate L04 entry")
+
+    def test_21_rejects_swapping_a_valid_assertion_for_another(self):
+        self.assert_rejected("docs/生产级统一重构分包排期与需求追踪矩阵.md",
+                             lambda s: s.replace("| REG02, REG03, REG04,", "| REG01, REG03, REG04,", 1),
+                             "Production acceptance scope drift")
+
+    def test_22_rejects_summary_instead_of_original_assertions(self):
+        self.assert_rejected("docs/生产级统一重构分包排期与需求追踪矩阵.md",
+                             lambda s: s.replace("| T147, AT-82, OPS-04, R06 |", "| 按权威原门禁定义及关联AT/T/实际证据 |", 1),
+                             "Invalid K03 original assertion")
+
+    def test_23_rejects_local_only_link_outside_historical_archive(self):
+        self.assert_rejected("docs/开发排期与任务台账.md",
+                             lambda s: s + "\n[invalid](/Users/test/.codex/visualizations/missing.html)\n",
+                             "Non-portable evidence link")
+
+    def test_24_rejects_premature_final_task(self):
+        self.assert_rejected("docs/开发排期与任务台账.md",
+                             lambda s: re.sub(r"(?m)^(\| TASK-243 [^|]*\|[^|]*\|[^|]*\|[^|]*\|)[^|]*\|",
+                                              r"\1 已完成 |", s, count=1), "Premature L03 completion")
+
+    def test_25_rejects_incomplete_signed_scope(self):
+        receipt = "TASK243:" + "a" * 40 + ":" + "b" * 36 + ":" + "c" * 36 + ":" + "d" * 64
+        self.assert_rejected("docs/开发排期与任务台账.md",
+                             lambda s: s.replace("| 32-A | 待实际执行 | 待登记 |", f"| 32-A | 已通过 | {receipt} |", 1),
+                             "Incomplete or mixed-candidate L04 acceptance")
 
 
 if __name__ == "__main__":
