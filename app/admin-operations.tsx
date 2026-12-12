@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useLocale } from "./i18n-client";
 import { useState } from "react";
 import {
   Action,
@@ -72,6 +73,10 @@ export function AdminOverviewDashboard({
   const isOrders = hasStaffAccess(actor.roles ?? [], staffAccess.orders);
   const isTracking = hasStaffAccess(actor.roles ?? [], staffAccess.tracking);
   const isSuper = (actor.roles ?? []).includes("super_admin");
+  const opening = useLoad(isSuper ? "/staff/admin/setup" : null);
+  const pending = opening.error ? undefined : opening.data?.commercial?.missing?.length;
+  const { locale } = useLocale();
+  const setupLabel = locale === "en-US" ? "Opening checklist" : "开业准备清单";
   const isTemplates = hasStaffAccess(actor.roles ?? [], staffAccess.templates);
 
   const awaitingSamplesCount = scope === "all" ? Number(m?.awaiting_samples_all ?? m?.awaiting_samples ?? 0) : Number(m?.awaiting_samples ?? 0);
@@ -197,7 +202,12 @@ export function AdminOverviewDashboard({
           {deskData&&<Tag tone={deskData.effectiveLaunchMode === "production" ? "green" : "yellow"}>
             {deskData.effectiveLaunchMode === "production" ? "正式生产运行模式" : "预发布隔离模式 (staging_only)"}
           </Tag>}
-          <button type="button" className="button sm" onClick={reload}>刷新全景状态</button>
+          {isSuper && <Link href="/admin/setup" className="button sm">
+            {setupLabel} · {pending == null
+              ? (locale === "en-US" ? "Check status" : "核对进度")
+              : (locale === "en-US" ? pending + " business prerequisites open" : "商业前置待处理 " + pending + " 项")}
+          </Link>}
+          <button type="button" className="button sm" onClick={() => { reload(); if (isSuper) opening.reload(); }}>刷新全景状态</button>
         </div>
       </div>
 
