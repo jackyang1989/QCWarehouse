@@ -115,6 +115,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.PAID_SCOPE_EVIDENCE_REQUIRED", "The original paid scope is incomplete or has changed. Recheck the original records.", "原始已付范围证据不完整或已变更，请复核原单后重试。"),
   entry("error.PAID_SCOPE_REVIEW_CONFLICT", "This request has already been handled or needs another reviewer.", "申请已处理，或复核人必须是另一位员工。"),
   entry("workspace.demoNoteTitle", "Demo environment", "演示环境"),
+  entry("workspace.controlledEnvironment", "Controlled staff workspace", "受控员工工作环境"),
   entry("workspace.demoNote", "Demo data is isolated from external payments, shipping and email.", "演示数据与正式收付款、物流和邮件隔离。"),
   entry("tab.customer.shipments", "Shipments", "出库发运"),
   entry("tab.customer.goldenSamples", "Golden Samples", "确认样"),

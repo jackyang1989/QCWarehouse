@@ -318,7 +318,7 @@ export function InternalWorkspaceFooter({area,demo=false,timeZone="Asia/Shanghai
       {t(locale, "workspace.internalFooter", { brand: BRAND_NAME, area: areaLabel, timeZone })}
     </div>
     <div className="muted small">
-      {demo ? "当前为本地演示隔离环境 (QCW_DEMO=1)" : "受控生产/预发布环境"}
+      {t(locale,demo?"workspace.demoNote":"workspace.controlledEnvironment")}
     </div>
   </footer>;
 }
