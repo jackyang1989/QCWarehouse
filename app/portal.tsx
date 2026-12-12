@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CustomerActions, CustomerDesk, DemoCheckout, NewOrder, OrderFulfillment, OrderView, ReportView, TrackView } from "./customer";
 import { CustomerOrderExceptionDetail } from "./customer-order-exception";
 import { CustomerInspectionCart } from "./customer-cart";
@@ -43,6 +43,7 @@ import { AdminMediaCenterDesk, AdminMediaDetailDesk } from "./admin-media";
 import { AdminOrderDetailWorkbench } from "./admin-orders";
 import { Action, request, Tag, useLoad, WorkspaceTimeZone } from "./ui";
 import { Brand, InternalWorkspaceFooter, PublicFooter, PublicHeader, QuickSwitch, SiteFooter, switchDemoPortal, WorkspaceNavigation } from "./chrome";
+import { useMobileNavigation } from "./mobile-navigation";
 import { FAQ } from "./faq";
 import { PublicContactWidget } from "./public-contact-widget";
 import { PublicInquiry } from "./public-inquiry";
@@ -56,7 +57,6 @@ import { OperationsDesk } from "./operations-desk";
 import { PublishedReports } from "./report-sharing";
 import { clearCustomerDraftRecovery } from "./draft-recovery";
 import { AuditDesk } from "./audit-desk";
-import { staffLoginCopy } from "./staff-login-copy";
 import { NotificationInbox, StaffNotificationInbox, WorkspaceNotificationBell } from "./notifications";
 import { LocaleProvider, useLocale, WorkspaceLanguageSwitcher } from "./i18n-client";
 import { t } from "../packages/core/i18n/messages";
@@ -82,6 +82,12 @@ const CUSTOMER_TAB_KEYS: Record<string, string> = {
   "/support": "tab.customer.support",
   "/actions": "tab.customer.actions",
   "/account/notifications": "tab.customer.notifications",
+};
+
+const STAFF_ROLE_EN: Record<string, string> = {
+  super_admin:"Super administrator", finance:"Finance", support:"Support and operations",
+  template_admin:"Templates and catalog", warehouse_admin:"Warehouse administrator",
+  receiver:"Receiving and inventory", inspector:"Inspector", reviewer:"Independent QA reviewer",
 };
 
 type PortalProps = {
@@ -111,6 +117,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const menuToggle=useRef<HTMLButtonElement>(null);
+  const mobileNavigation=useRef<HTMLElement>(null);
   useEffect(() => {
     try {
       if (window.localStorage.getItem("qcw_sidebar_collapsed") === "1") {
@@ -131,20 +138,9 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
       return next;
     });
   }
-  function closeMobileNavigation() {
-    setMobileNavOpen(false);
-    menuToggle.current?.focus();
-  }
+  const closeMobileNavigation=useCallback(() => setMobileNavOpen(false), []);
   useEffect(() => { setMobileNavOpen(false); }, [path]);
-  useEffect(()=>{
-    if(!mobileNavOpen) return;
-    const onKeyDown=(event:KeyboardEvent)=>{
-      if(event.key==="Escape") closeMobileNavigation();
-    };
-    document.getElementById("workspace-sidebar-nav")?.querySelector<HTMLButtonElement>("button")?.focus();
-    document.addEventListener("keydown",onKeyDown);
-    return ()=>document.removeEventListener("keydown",onKeyDown);
-  },[mobileNavOpen]);
+  useMobileNavigation(mobileNavOpen, "(max-width: 1023px)", mobileNavigation, menuToggle, closeMobileNavigation);
   const isStaff=route.area==="warehouse"||route.area==="admin";
   const publicPage=route.area==="public";
   const canonicalPublicPath=publicPage&&(path==="/zh"||path.startsWith("/zh/"))?(path.slice(3)||"/"):path;
@@ -157,6 +153,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
     CUSTOMER_TAB_KEYS[href]?t(locale,CUSTOMER_TAB_KEYS[href]):label,
   ]);
   const links=route.area==="warehouse"?warehouseLinks:route.area==="admin"?adminLinks:a?.kind==="customer"?localizedCustomerTabs:[];
+  const staffRoleLabel = (role: string) => (locale === "zh-CN" ? ROLE_ZH : STAFF_ROLE_EN)[role] ?? role;
   const waitingOcrRbacCheck=isStaff&&a?.kind==="staff"&&path==="/admin/integrations/ocr"&&!staffPermsLoad.data&&!staffPermsLoad.error;
   let content;
   if(route.view==="catalog") content=<PublicCatalogRouter path={canonicalPublicPath}/>;
@@ -168,19 +165,19 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="report-guide") content=<ReportGuide/>;
   else if(route.view==="legal") content=<PublicLegal path={canonicalPublicPath}/>;
   else if(!a || waitingOcrRbacCheck) content=null;
-  else if(isStaff && a.kind!=="staff") content=<section className="panel narrow"><h1>需要工作区权限</h1>
-    <p>当前登录的是客户账号。请使用有权访问{route.area==="warehouse"?"仓库工作台":"管理后台"}的账号登录。</p>
+  else if(isStaff && a.kind!=="staff") content=<section className="panel narrow"><h1>{t(locale,"workspace.staffAccessRequired")}</h1>
+    <p>{t(locale,"workspace.staffAccessAccount",{workspace:t(locale,route.area==="warehouse"?"workspace.warehouseTitle":"workspace.adminTitle")})}</p>
     <div className="actions">
-      <Link className="button primary" href={withDestination("/staff/login",target)}>前往{staffLoginCopy(target).title}</Link>
-      <Link className="button" href="/orders">返回客户工作台</Link>
+      <Link className="button primary" href={withDestination("/staff/login",target)}>{t(locale,"workspace.staffSignIn")}</Link>
+      <Link className="button" href="/orders">{t(locale,"workspace.returnCustomer")}</Link>
     </div></section>;
-  else if(isStaff&&!canOpenStaffPage(path,route,a.roles,effectivePermissions)) content=<section className="panel"><h1>当前账号角色无权访问该页面</h1>
-    <p>您当前登录的员工账号已分配角色：<strong>{a.roles.map(r=>ROLE_ZH[r]??r).join("、")||"未分配角色"}</strong>。按职责分离（SoD）与最小权限原则，该岗位未开放当前路径（<code className="code">{path}</code>）的访问权限。</p>
-    <p className="muted">{demo?"如需在本地演示环境体验其他岗位流程，可点击下方切换为全权限演示管理员，或返回当前岗位工作区。":"如需开通该模块权限，请联系超级管理员在「员工权限」中提交岗位授权变更。"}</p>
+  else if(isStaff&&!canOpenStaffPage(path,route,a.roles,effectivePermissions)) content=<section className="panel"><h1>{t(locale,"workspace.staffPermissionDenied")}</h1>
+    <p>{t(locale,"workspace.assignedRoles",{roles:a.roles.map(staffRoleLabel).join(locale==="zh-CN"?"、":", ")||t(locale,"workspace.noRoles")})}</p>
+    <p className="muted">{t(locale,"workspace.staffPermissionAdvice")}</p>
     <div className="actions">
-      {staffHome(a.roles)&&<Link className="button primary" href={staffHome(a.roles)!}>返回当前岗位工作区</Link>}
+      {staffHome(a.roles)&&<Link className="button primary" href={staffHome(a.roles)!}>{t(locale,"workspace.returnStaff")}</Link>}
       {demo&&<button type="button" className="button" onClick={()=>void switchDemoPortal(target,"admin@qcw.test")}>
-        切换为全权限演示员工账号
+        {t(locale,"workspace.demoSwitchAdmin")}
       </button>}
     </div></section>;
   else if(route.view==="logistics") content=<LogisticsDesk actor={a}/>;
@@ -289,7 +286,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
     links.filter(([href])=>href!=="/wh"&&href!=="/admin"&&normPath.startsWith(href+"/")).sort(([left],[right])=>right.length-left.length)[0]
     ?? (normPath.startsWith("/admin/disposals/") ? links.find(([href])=>href==="/admin/dispositions") : normPath.startsWith("/admin/inspections/") ? links.find(([href])=>href==="/admin/inspections") : undefined);
   const staffRoleSummary = a?.kind==="staff"
-    ? a.roles.slice(0,2).map(r=>ROLE_ZH[r]??r).join(" / ") + (a.roles.length>2?` +${a.roles.length-2}`:"")
+    ? a.roles.slice(0,2).map(staffRoleLabel).join(" / ") + (a.roles.length>2?` +${a.roles.length-2}`:"")
     : "";
 
   return <div className={`workspace workspace-${route.area}`} lang={locale}>
@@ -301,6 +298,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
           ref={menuToggle}
           className="workspace-menu-toggle"
           aria-expanded={mobileNavOpen}
+          aria-haspopup="dialog"
           aria-controls="workspace-sidebar-nav"
           aria-label={mobileNavOpen?t(locale,"a11y.closeMenu"):t(locale,"a11y.openMenu")}
           onClick={()=>setMobileNavOpen(v=>!v)}
@@ -326,7 +324,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
         {signOut}
       </div>
     </header>
-    {mobileNavOpen && <div className="workspace-drawer-backdrop" onClick={closeMobileNavigation} aria-hidden="true"/>}
+    {mobileNavOpen && <div className="workspace-drawer-backdrop" data-mobile-navigation-backdrop onClick={closeMobileNavigation} aria-hidden="true"/>}
     <div className={`workspace-layout${sidebarCollapsed?" sidebar-collapsed":""}`}>
       <WorkspaceNavigation
         area={route.area as "admin"|"warehouse"|"customer"}
@@ -335,6 +333,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
         path={normPath}
         demo={demo}
         mobileOpen={mobileNavOpen}
+        panelRef={mobileNavigation}
         onCloseMobile={closeMobileNavigation}
         collapsed={sidebarCollapsed}
         onToggleCollapse={toggleSidebarCollapsed}

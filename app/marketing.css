@@ -169,7 +169,11 @@ html:has(.public-top) {
   background: #ffffff;
   padding: 14px clamp(16px, 4vw, 28px) 20px;
   box-shadow: 0 16px 32px rgba(15, 30, 52, 0.1);
+  max-height: calc(100dvh - 63px);
+  overflow-y: auto;
 }
+.public-drawer-backdrop { position: fixed; inset: 0; z-index: 39; background: rgb(22 36 58 / 40%); }
+.public-drawer-close { margin-inline-start: auto; margin-bottom: 8px; }
 .public-mobile-drawer nav {
   display: grid;
   gap: 4px;
@@ -2315,6 +2319,7 @@ html:has(.public-top) {
   .public-top .brand-wordmark-img {
     width: clamp(114px, 34vw, 158px);
   }
+  .public-top .workspace-context { display: none; }
   .public-top .public-header-actions {
     gap: 8px;
   }
@@ -2327,6 +2332,11 @@ html:has(.public-top) {
     padding: 7px 12px;
     font-size: 12.5px;
   }
+}
+
+@media (max-width: 479px) {
+  .public-top .public-header-actions .public-cta-btn { display: none; }
+  .public-top .public-header-actions .locale-select select { max-width: 120px; }
 }
 
 @media (max-width: 640px) {

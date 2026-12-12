@@ -1,11 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { BRAND_ASSETS, BRAND_NAME, BRAND_TAGLINE } from "../packages/core/brand";
 import { t } from "../packages/core/i18n/messages";
 import { localizePublicPath, type EnabledLocale } from "../packages/core/locale-contract";
 import { PublicLanguageSwitcher, useLocale } from "./i18n-client";
+import { useMobileNavigation } from "./mobile-navigation";
 import { request } from "./ui";
 import type { Actor } from "../packages/core/common";
 
@@ -62,13 +63,13 @@ export function QuickSwitch({active,actor,demo=false,locale:explicitLocale}:{act
   const canWarehouse = actor?.kind==="staff" && actor.roles.some(r=>["receiver","warehouse_admin","inspector","reviewer","super_admin"].includes(r));
   const canAdmin = actor?.kind==="staff" && actor.roles.some(r=>["super_admin","finance","support","template_admin"].includes(r));
 
-  return <div className="quick-switch" role="navigation" aria-label="工作区切换">
+  return <div className="quick-switch" role="navigation" aria-label={t(locale,"workspace.switchNavigation")}>
     <Link href={localizePublicPath("/", locale)} className={active==="public"?"on":""}>{t(locale, "workspace.switchHome")}</Link>
     {(canCustomer || demo) && (
       <Link
         href="/orders"
         className={active==="customer"?"on":""}
-        title={canCustomer?t(locale, "workspace.customerTitle"):"切换至演示客户账号"}
+        title={t(locale, canCustomer?"workspace.customerTitle":"workspace.demoSwitchCustomer")}
         onClick={canCustomer?undefined:(e=>{e.preventDefault();void switchDemoPortal("/orders","customer@qcw.test");})}
       >{t(locale, "workspace.switchCustomer")}</Link>
     )}
@@ -76,7 +77,7 @@ export function QuickSwitch({active,actor,demo=false,locale:explicitLocale}:{act
       <Link
         href="/wh"
         className={active==="warehouse"?"on":""}
-        title={canWarehouse?t(locale, "workspace.warehouseTitle"):"切换至演示仓库账号"}
+        title={t(locale, canWarehouse?"workspace.warehouseTitle":"workspace.demoSwitchWarehouse")}
         onClick={canWarehouse?undefined:(e=>{e.preventDefault();void switchDemoPortal("/wh","admin@qcw.test");})}
       >{t(locale, "workspace.switchWarehouse")}</Link>
     )}
@@ -84,7 +85,7 @@ export function QuickSwitch({active,actor,demo=false,locale:explicitLocale}:{act
       <Link
         href="/admin"
         className={active==="admin"?"on":""}
-        title={canAdmin?t(locale, "workspace.adminTitle"):"切换至演示管理账号"}
+        title={t(locale, canAdmin?"workspace.adminTitle":"workspace.demoSwitchAdmin")}
         onClick={canAdmin?undefined:(e=>{e.preventDefault();void switchDemoPortal("/admin","admin@qcw.test");})}
       >{t(locale, "workspace.switchAdmin")}</Link>
     )}
@@ -105,6 +106,9 @@ export function PublicHeader({accountHref,staff,path="/",actor,locale:explicitLo
   accountHref?:string;accountAction?:ReactNode;staff?:boolean;path?:string;actor?:Actor|null;demo?:boolean;locale?:EnabledLocale;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const menu = useRef<HTMLDivElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const closeMenu = useCallback(() => setMenuOpen(false), []);
   const { locale: ctxLocale } = useLocale();
   const locale: EnabledLocale = explicitLocale ?? (path === "/zh" || path.startsWith("/zh/") ? "zh-CN" : ctxLocale);
   const canonicalPath = path === "/zh" ? "/" : path.startsWith("/zh/") ? (path.slice(3) || "/") : path;
@@ -114,14 +118,7 @@ export function PublicHeader({accountHref,staff,path="/",actor,locale:explicitLo
     setMenuOpen(false);
   }, [path]);
 
-  useEffect(() => {
-    if (!menuOpen) return;
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") setMenuOpen(false);
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [menuOpen]);
+  useMobileNavigation(menuOpen, "(max-width: 767px)", menu, toggle, closeMenu);
 
   const isActive = (href: string) =>
     canonicalPath === href || (href === "/catalog" && canonicalPath.startsWith("/services/"));
@@ -167,8 +164,10 @@ export function PublicHeader({accountHref,staff,path="/",actor,locale:explicitLo
           </Link>
           <button
             type="button"
+            ref={toggle}
             className="public-menu-toggle"
             aria-expanded={menuOpen}
+            aria-haspopup="dialog"
             aria-controls="public-mobile-drawer"
             aria-label={menuOpen ? t(locale, "a11y.closeMenu") : t(locale, "a11y.openMenu")}
             onClick={() => setMenuOpen(v => !v)}
@@ -180,7 +179,10 @@ export function PublicHeader({accountHref,staff,path="/",actor,locale:explicitLo
         </div>
       </div>
       {menuOpen && (
-        <div className="public-mobile-drawer" id="public-mobile-drawer">
+        <div className="public-mobile-drawer" id="public-mobile-drawer" ref={menu}
+          role="dialog" aria-modal="true" aria-label={t(locale, "a11y.mobileNav")} tabIndex={-1}>
+          <button type="button" className="public-menu-toggle public-drawer-close" onClick={closeMenu}
+            aria-label={t(locale, "a11y.closeMenu")} data-mobile-navigation-close>✕</button>
           <nav aria-label={t(locale, "a11y.mobileNav")}>
             {publicNavLinks.map(([href,key])=>(
               <Link
@@ -214,6 +216,7 @@ export function PublicHeader({accountHref,staff,path="/",actor,locale:explicitLo
         </div>
       )}
     </header>
+    {menuOpen && <div className="public-drawer-backdrop" data-mobile-navigation-backdrop onClick={closeMenu} aria-hidden="true"/>}
   </>;
 }
 
@@ -415,9 +418,9 @@ const navigationSections = {
 } satisfies Record<string,[string,string[]][]>;
 
 export function WorkspaceNavigation({
-  area,title,links,path,demo=false,mobileOpen=false,onCloseMobile,collapsed=false,onToggleCollapse,
+  area,title,links,path,demo=false,mobileOpen=false,onCloseMobile,collapsed=false,onToggleCollapse,panelRef,
 }:{
-  area:keyof typeof navigationSections;title:string;links:[string,string][];path:string;demo?:boolean;mobileOpen?:boolean;onCloseMobile?:()=>void;collapsed?:boolean;onToggleCollapse?:()=>void;
+  area:keyof typeof navigationSections;title:string;links:[string,string][];path:string;demo?:boolean;mobileOpen?:boolean;onCloseMobile?:()=>void;collapsed?:boolean;onToggleCollapse?:()=>void;panelRef?:RefObject<HTMLElement|null>;
 }) {
   const { locale } = useLocale();
   const normPath = path==="/billing"?"/account/billing":path==="/notifications"?"/account/notifications":path;
@@ -435,7 +438,8 @@ export function WorkspaceNavigation({
     : [...grouped,["workspace.groupMore",otherLinks] as const];
   const isStaff = area==="warehouse" || area==="admin";
   const toggleLabel = t(locale, collapsed ? "workspace.expandSidebar" : "workspace.collapseSidebar");
-  const asideRef = useRef<HTMLElement | null>(null);
+  const localRef = useRef<HTMLElement | null>(null);
+  const asideRef = panelRef ?? localRef;
 
   useEffect(() => {
     const aside = asideRef.current;
@@ -451,12 +455,16 @@ export function WorkspaceNavigation({
     } else if (bottom > viewBottom - 16) {
       aside.scrollTop = Math.max(0, bottom - aside.clientHeight + 24);
     }
-  }, [current]);
+  }, [current, asideRef]);
 
   return <aside
     className={`workspace-sidebar${mobileOpen?" mobile-open":""}${collapsed?" collapsed":""}`}
     id="workspace-sidebar-nav"
     data-collapsed={collapsed?"true":"false"}
+    role={mobileOpen ? "dialog" : undefined}
+    aria-modal={mobileOpen ? true : undefined}
+    aria-label={mobileOpen ? title : undefined}
+    tabIndex={mobileOpen ? -1 : undefined}
     ref={asideRef}
   >
     <div className="workspace-sidebar-title">
@@ -492,6 +500,7 @@ export function WorkspaceNavigation({
             type="button"
             className="workspace-drawer-close"
             aria-label={t(locale,"workspace.closeNavigation")}
+            data-mobile-navigation-close
             onClick={onCloseMobile}
           >
             ✕

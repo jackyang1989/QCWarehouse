@@ -48,9 +48,12 @@ export function LocaleProvider({
       }
       setLocale(next);
       if (options?.publicRoutePath) {
+        const { pathname, search, hash } = window.location;
         const target = localizePublicPath(options.publicRoutePath, next);
-        router.push(target);
-        router.refresh();
+        // Preserve the active estimator/deep-link context without sending it
+        // through the preference API or deriving the navigation origin from it.
+        if (target === pathname) router.refresh();
+        else router.push(`${target}${search}${hash}`);
       }
     } catch {
       setSwitchError(true);
