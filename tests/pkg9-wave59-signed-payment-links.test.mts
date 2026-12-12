@@ -36,6 +36,7 @@ const WHSEC_A = "whsec_test_w59_secret_a_123456";
 const ACCT_A = "acct_w59_alpha";
 
 let seq = 1;
+let afterAcceptedCheckout: ((id:string) => Promise<void>) | undefined;
 const mockSessions = new Map<
   string,
   {
@@ -69,6 +70,8 @@ registerStripeClientFactory(() => {
           const sess = {
             id,
             url: `https://checkout.stripe.com/c/pay/${id}`,
+            client_reference_id: params.client_reference_id, expires_at: params.expires_at,
+            livemode: false, status: "open",
             success_url: String(params.success_url ?? ""),
             cancel_url: String(params.cancel_url ?? ""),
             payment_intent: pi,
@@ -78,6 +81,9 @@ registerStripeClientFactory(() => {
           };
           mockSessions.set(id, sess);
           stripeCallLog.push({ op: "checkout.sessions.create", ref: id, metadata: sess.metadata });
+          const action = afterAcceptedCheckout;
+          afterAcceptedCheckout = undefined;
+          if (action) await action(id);
           return sess;
         },
         async retrieve(id: string) {
@@ -520,6 +526,8 @@ test("T59-3 (E545–E546 · Explicit POST Checkout, Double-Click Reuse, Server-O
   });
   assert.equal(click1.status, 200);
   assert.equal(click1.body.reused, false);
+  assert.deepEqual(Object.keys(click1.body).sort(), ["checkout_url","intent_state","ok","provider","reused"]);
+  assert.doesNotMatch(JSON.stringify(click1.body), /provider_data|checkout_(?:request_enc|lease_until|link_id|submitted_at)/);
   assert.equal(stripeCallLog.filter((c) => c.op === "checkout.sessions.create").length, 1);
 
   const sess = [...mockSessions.values()].find((s) => s.url === click1.body.checkout_url)!;
@@ -906,4 +914,56 @@ test("T59-5 (PAGE-C27 · Hygiene Config, staffTabs Parity & Wave 59 Bilingual Er
     assert.notEqual(zh, localizeErrorCode("SERVER_ERROR", "zh-CN"));
     assert.notEqual(en, zh);
   }
+});
+
+test("T59-6: revoked during creation stores the merchant fact but never returns an old link or creates a second checkout",async()=>{
+  const ob=(await financeStaff.client.fetch("/staff/billing/obligations",{
+    org_id:custA.orgId, purpose:"packing_handling", amount_cents:496,merchant_instance_id:merchantAId,
+    legal_entity_id:leAId,description_en:"Isolated checkout interrupted by customer",description_zh:"用户撤销支付链接",
+  },"POST",201)).body;
+  const {statement}=(await custA.client.fetch("/me/billing/statements",{obligation_ids:[ob.id]},"POST",201)).body;
+  const issued=(await custA.client.fetch(`/me/billing/statements/${statement.id}/payment-links`,{purpose:"statement_checkout"},"POST",201)).body;
+  const token=String(issued.payment_url).split("/pay/")[1]!;
+  const path=`/public/pay/${token}`, accountPath=`/me/billing/statements/${statement.id}/checkout`;
+  const ip="198.51.100.161";
+  const opts={method:"POST" as const,body:{provider:"stripe"},ip,idempotencyKey:randomUUID()};
+  const before=mockSessions.size;
+  let bound="";
+  const read=async()=> (await pool.query("SELECT id,provider_data,provider_ref FROM billing_payment_intents WHERE statement_id=$1",[statement.id])).rows;
+  afterAcceptedCheckout=async(id)=>{
+    const [row]=await read();
+    assert(row && row.provider_data.checkout_link_id===issued.link.id && !row.provider_ref);
+    assert(!JSON.stringify(row).includes(token));
+    const {unseal}=await import("../packages/core/crypto");
+    const template=unseal(Buffer.from(row.provider_data.checkout_request_enc,"base64url"));
+    assert(!template.includes(token));
+    assert.equal(mockSessions.get(id)?.success_url,appOrigin+path.replace("/public","")+"?checkout=success");
+    const overlap=await custA.client.fetchRaw(accountPath,{provider:"stripe"});
+    assert.equal(overlap.status,409);
+    assert(!overlap.body.checkout_url);
+    await custA.client.fetch(`/me/billing/payment-links/${issued.link.id}/revoke`,{reason:"Return to customer account instead"});
+    bound=id;
+  };
+  const response=await publicRequest(path+"/checkout",opts);
+  assert(bound);
+  assert.equal(response.status,409);
+  assert.equal(response.body.error.code,"PAYMENT_LINK_REVOKED");
+  assert(!response.body.checkout_url);
+  const rows=await read();
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].provider_ref,bound);
+  assert(!rows[0].provider_data.checkout_request_enc && !JSON.stringify(rows).includes(token));
+  for(const key of [opts.idempotencyKey,randomUUID()]) {
+    const again=await publicRequest(path+"/checkout",{...opts,idempotencyKey:key});
+    assert.equal(again.status,409);
+    assert.equal(again.body.error.code,"PAYMENT_LINK_REVOKED");
+    assert(!again.body.checkout_url);
+    assert.doesNotMatch(JSON.stringify(again.body),/provider_data|checkout_(?:request_enc|lease_until|link_id|submitted_at)/);
+  }
+  const view=await publicRequest(path,{ip});
+  assert.equal(view.body.status,"revoked");
+  assert(!view.body.checkout_url);
+  assert(!JSON.stringify(view.body).includes(token));
+  assert.equal(mockSessions.size,before+1);
+  assert.equal((await pool.query("SELECT 1 FROM idempotency_keys WHERE scope=$1 AND response::text LIKE $2",["secondary-checkout:"+statement.id,"%"+token+"%"])).rowCount,0);
 });

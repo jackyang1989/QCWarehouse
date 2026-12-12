@@ -1,8 +1,9 @@
 import Stripe from "stripe";
 import { z } from "zod";
-import type { DB } from "../db";
+import { transaction, type DB } from "../db";
 import { appOrigin, requireCustomerActive, requireStaffMfa } from "./auth";
-import { Problem, audit, code, guard, isDemo, lock, one, organization, uuid, type Actor } from "./common";
+import { Problem, audit, code, event, guard, idempotent, isDemo, lock, one, organization, uuid, type Actor } from "./common";
+import { seal, unseal } from "./crypto";
 import { stripeCheckoutMode, stripeSettingsFromDb } from "./integrations";
 import { acceptStripeDisputeTransition, isProviderDisputeClosed } from "./payments";
 import {
@@ -986,6 +987,23 @@ export async function expireDueSecondaryStatements(db: DB): Promise<boolean> {
     await invalidatePaymentLinksAndRemindersForStatement(db, st.id, "expired");
     await audit(db, null, "secondary_statement_expired", "billing_statement", st.id);
   }
+  // A worker crash may leave an external submission without a response.
+  // Sweep only abandoned leases; no session is reissued on a timer.
+  const abandoned = await db.query<{id:string;org_id:string}>(`
+    SELECT id,org_id FROM billing_payment_intents WHERE provider='stripe' AND provider_ref IS NULL
+      AND provider_data ? 'checkout_submitted_at' AND provider_data ? 'checkout_lease_until'
+      AND (provider_data->>'checkout_lease_until')::bigint<=extract(epoch FROM clock_timestamp())*1000
+      ORDER BY created_at,id LIMIT 100`);
+  for (const item of abandoned.rows) {
+    const held = await one<{ok:boolean}>(db,
+      "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) ok", ["org:" + item.org_id]);
+    if (!held.ok) continue;
+    const row = await reservedIntent(db,item.id,item.org_id);
+    if (!row.provider_ref && row.provider_data.checkout_lease_until && row.provider_data.checkout_lease_until <= Date.now()) {
+      await noteUnknownCheckout(db,row);
+      changed = true;
+    }
+  }
   // A Stripe session lasts at most 24h; the statement itself may remain valid longer.
   const sessions = await db.query(
     `UPDATE billing_payment_intents SET state='canceled', checkout_stop_reason='session_deadline', updated_at=now()
@@ -998,7 +1016,7 @@ export async function expireDueSecondaryStatements(db: DB): Promise<boolean> {
 // Resolve only untouched system confirmations. An assigned or edited case belongs to
 // support, and a separate late/duplicate cash case must survive this transition.
 async function resolveProviderConfirmation(db: DB, org: string, evidence:
-    { payment_intent_id: string; reason: "completed_pending_webhook" } |
+    { payment_intent_id: string; reason: "completed_pending_webhook" | "checkout_creation_unknown" } |
     { billing_refund_id: string; reason: "ORIGINAL_MERCHANT_SECRET_MISSING" }, providerRef: string) {
   const resolved = await db.query<{id: string}>(
     `UPDATE tickets SET state='resolved', resolved_at=now(), next_action_at=null, revision=revision+1
@@ -1112,6 +1130,8 @@ export async function initiateSecondaryStatementCheckout(
     returnUrls?: { successUrl: string; cancelUrl: string };
     demoCheckoutUrl?: string;
     bypassCustomerSessionCheck?: boolean;
+    sourceLinkId?: string;
+    expectedIntentId?: string;
   },
 ) {
   if (!options?.bypassCustomerSessionCheck) {
@@ -1208,19 +1228,56 @@ export async function initiateSecondaryStatementCheckout(
     `UPDATE billing_payment_intents SET state='canceled', checkout_stop_reason='session_deadline', updated_at=now()
      WHERE statement_id=$1 AND provider='stripe' AND state='requires_payment'
        AND checkout_expires_at <= clock_timestamp()`, [st.id]);
+  // A local deadline or canceled statement is not a provider rejection. Do
+  // not replace an uncertain charge on this obligation, including re-packing
+  // that issues a fresh version of the same outbound freight/handling bill.
+  const unknown = await db.query(`
+    SELECT 1 FROM billing_payment_intents p
+    WHERE p.org_id=$2 AND p.provider='stripe' AND p.provider_ref IS NULL
+      AND p.provider_data ? 'checkout_submitted_at'
+      AND NOT (p.statement_id=$1 AND p.state='requires_payment' AND p.checkout_expires_at>clock_timestamp())
+      AND (p.statement_id=$1 OR EXISTS (
+        SELECT 1 FROM billing_statement_items prev
+        JOIN receivable_obligations o ON o.id=prev.obligation_id
+        JOIN billing_statement_items cur ON cur.statement_id=$1 AND cur.is_active
+        JOIN receivable_obligations n ON n.id=cur.obligation_id
+        WHERE prev.statement_id=p.statement_id AND (n.id=o.id OR
+          (o.dispatch_batch_id=n.dispatch_batch_id AND o.source_ref_type=n.source_ref_type
+            AND n.source_ref_type IN ('dispatch_pack_freight','dispatch_pack_material_handling')))
+      )) LIMIT 1`,[st.id,orgId]);
+  guard(!unknown.rowCount,"CHECKOUT_UNAVAILABLE","Confirm the previous checkout with the original merchant before paying.",409);
   const existingOpen = (
     await db.query<Record<string, unknown>>(
-      `SELECT * FROM billing_payment_intents WHERE statement_id = $1 AND state IN ('requires_payment', 'processing') LIMIT 1`,
+      `SELECT * FROM billing_payment_intents WHERE statement_id = $1 AND state IN ('requires_payment', 'processing') LIMIT 1 FOR UPDATE`,
       [st.id],
     )
   ).rows[0];
+  // Never turn a stale request, a switched channel or a final read into
+  // authorization for a replacement. An idempotency receipt stores no URL.
+  const boundKey = st.id + ":" + idempotencyKey;
+  const prior = (await db.query<{id:string;provider:string}>(
+    "SELECT id,provider FROM billing_payment_intents WHERE idempotency_key=$1", [boundKey])).rows[0];
+  guard(!prior || (prior.id === existingOpen?.id && prior.provider === input.provider),
+    "IDEMPOTENCY_CONFLICT", "This checkout attempt is no longer current.", 409);
+  guard(!options?.expectedIntentId || (options.expectedIntentId === existingOpen?.id && existingOpen.provider === input.provider),
+    "STATEMENT_NOT_PAYABLE", "The original checkout is no longer available.", 409);
+  const bind = async (intentId: string) => {
+    const receipt = await idempotent(db, "secondary-checkout:" + st.id, idempotencyKey,
+      { input, link: options?.sourceLinkId ?? null, actor: actor.id }, async () => ({ intentId }));
+    guard(receipt.intentId === intentId,"IDEMPOTENCY_CONFLICT","Checkout already belongs to a different attempt.",409);
+  };
   if (existingOpen && existingOpen.provider === input.provider) {
+    const saved = existingOpen.provider_data as Record<string, unknown>;
+    await bind(String(existingOpen.id));
+    if (input.provider === "stripe") {
+      guard(existingOpen.state === "requires_payment", "STATEMENT_NOT_PAYABLE", "Payment confirmation is pending.", 409);
+      guard(!saved.checkout_link_id || saved.checkout_link_id === options?.sourceLinkId || existingOpen.provider_ref,
+        "CHECKOUT_UNAVAILABLE","Confirm the original signed checkout before continuing.",409);
+      guard(!existingOpen.provider_ref || saved.checkout_url, "CHECKOUT_UNAVAILABLE", "Checkout is awaiting confirmation.", 409);
+    }
     return {
       intent: existingOpen,
-      checkout_url:
-        input.provider === "stripe"
-          ? String((existingOpen.provider_data as Record<string, unknown>)?.checkout_url ?? `/checkout/demo-billing/${existingOpen.id}`)
-          : null,
+      checkout_url: input.provider === "stripe" && saved.checkout_url ? String(saved.checkout_url) : null,
     };
   }
   guard(
@@ -1230,6 +1287,9 @@ export async function initiateSecondaryStatementCheckout(
     409,
   );
   if (existingOpen) {
+    guard(existingOpen.provider !== "stripe" || existingOpen.provider_ref ||
+      !(existingOpen.provider_data as Record<string, unknown>).checkout_submitted_at,
+      "CONCURRENT_DOUBLE_PAYMENT_DETECTED", "Confirm the original checkout before switching payment channels.",409);
     guard(
       existingOpen.provider !== "paypal_manual" ||
         (!existingOpen.external_transaction_id &&
@@ -1278,9 +1338,7 @@ export async function initiateSecondaryStatementCheckout(
       checkoutExpirySec = Math.min(Math.floor(st.expires_at.getTime() / 1000), Math.floor(Date.now() / 1000) + 86400);
       guard(checkoutExpirySec >= Math.ceil(Date.now() / 1000) + 1830, "QUOTE_EXPIRED",
         "Too little time remains for a Stripe checkout; request a fresh billing statement.", 409);
-      const stripe = createStripeClient(creds.key, { timeout: 10_000, maxNetworkRetries: 1 });
-      const sess = await stripe.checkout.sessions.create(
-        {
+      const params: Stripe.Checkout.SessionCreateParams = {
           mode: "payment",
           client_reference_id: st.id,
           expires_at: checkoutExpirySec,
@@ -1312,12 +1370,13 @@ export async function initiateSecondaryStatementCheckout(
           ],
           success_url: options?.returnUrls?.successUrl ?? `${appOrigin()}/account/billing?statement=${st.id}&checkout=returned`,
           cancel_url: options?.returnUrls?.cancelUrl ?? `${appOrigin()}/account/billing?statement=${st.id}`,
-        },
-        { idempotencyKey: intentId },
-      );
-      providerRef = sess.id;
-      checkoutUrl = sess.url ?? null;
-      providerData = { checkout_url: checkoutUrl, checkout_mode: creds.mode };
+      };
+      // Encrypt the exact request template. Bearer links contain a placeholder,
+      // never the token itself (not even inside the ciphertext).
+      providerData = {
+        checkout_mode: creds.mode, checkout_request_enc: seal(canonicalJson(params)).toString("base64url"),
+        ...(options?.sourceLinkId ? { checkout_link_id: options.sourceLinkId } : {}),
+      };
     }
   }
 
@@ -1341,12 +1400,13 @@ export async function initiateSecondaryStatementCheckout(
       providerRef,
       input.provider === "paypal_manual" ? "invoice_requested" : null,
       input.payer_email ?? null,
-      `${st.id}:${idempotencyKey}`,
+      boundKey,
       canonicalJson(providerData),
       checkoutExpirySec,
     ],
   );
 
+  await bind(intentId);
   await audit(db, actor, "initiate_secondary_statement_checkout", "billing_payment_intent", intentId, {
     statement_id: st.id,
     provider: input.provider,
@@ -1355,6 +1415,133 @@ export async function initiateSecondaryStatementCheckout(
   });
 
   return { intent, checkout_url: checkoutUrl };
+}
+
+type SecondaryStripeReservation = {
+  id: string; statement_id: string; org_id: string; provider_ref: string|null;
+  merchant_instance_id: string; legal_entity_id: string; amount_cents: number;
+  currency: string; environment: string; state: string; checkout_expires_at: Date;
+  provider_data: { checkout_request_enc?:string; checkout_submitted_at?:string; checkout_mode?:string;
+    checkout_lease_until?:number; checkout_link_id?:string };
+};
+
+// All recovery paths, including a signed webhook delivered before the POST
+// response, must identify the very same reservation and the original account.
+function verifyCreatedCheckout(row:SecondaryStripeReservation, session:Stripe.Checkout.Session) {
+  const meta = session.metadata;
+  const live = row.environment === "live";
+  guard(row.provider_data.checkout_submitted_at && stripeCheckoutMode(session.id) === (live ? "live" : "test") &&
+    session.livemode === live && session.expires_at === Math.floor(row.checkout_expires_at.getTime()/1000) &&
+    session.amount_total === row.amount_cents && session.currency?.toUpperCase() === row.currency &&
+    session.client_reference_id === row.statement_id && meta?.billing_intent_id === row.id &&
+    meta.billing_statement_id === row.statement_id && meta.org_id === row.org_id &&
+    meta.merchant_instance_id === row.merchant_instance_id && meta.legal_entity_id === row.legal_entity_id,
+    "PAYMENT_MISMATCH","The original merchant checkout does not match this reservation.",409);
+}
+
+async function reservedIntent(db:DB,id:string,org:string) {
+  await lock(db,"org:"+org);
+  return one<SecondaryStripeReservation>(db,
+    "SELECT * FROM billing_payment_intents WHERE id=$1 AND org_id=$2 AND provider='stripe' FOR UPDATE",[id,org]);
+}
+
+async function bindCreatedCheckout(db:DB,row:SecondaryStripeReservation,s:Stripe.Checkout.Session,fromWebhook=false) {
+  if(row.provider_ref) {
+    guard(row.provider_ref===s.id,"PAYMENT_MISMATCH","Conflicting confirmation for this checkout.",409);
+    return;
+  }
+  verifyCreatedCheckout(row,s);
+  const canPresent=!fromWebhook && row.state==="requires_payment" && s.status==="open" &&
+    row.checkout_expires_at.getTime()>Date.now();
+  await db.query(`UPDATE billing_payment_intents SET provider_ref=$2,
+      provider_data=(provider_data-'checkout_request_enc'-'checkout_lease_until') || $3::jsonb, updated_at=now()
+    WHERE id=$1`,[row.id,s.id,canPresent&&s.url?{checkout_url:s.url}:{}]);
+  // 097 queues closure on a state change *with* a known session. If a
+  // supersession won the race before the response, close this session now.
+  if(row.state==="canceled" && !fromWebhook && s.status!=="expired") {
+    await event(db,"payment.checkout_expire",{billing_intent_id:row.id});
+  }
+  await resolveProviderConfirmation(db,row.org_id,{payment_intent_id:row.id,reason:"checkout_creation_unknown"},s.id);
+  await audit(db,null,"secondary_checkout_bound","billing_payment_intent",row.id,
+    {statement_id:row.statement_id,provider_ref:s.id,from_webhook:fromWebhook});
+}
+
+async function noteUnknownCheckout(db:DB,row:SecondaryStripeReservation) {
+  if(row.provider_ref||!row.provider_data.checkout_submitted_at)return;
+  const recorded=await db.query(`INSERT INTO tickets(id,public_no,org_id,category,subject,details)
+      SELECT $1,$2,$3,'payment_refund','Confirm checkout creation with original merchant',$4::jsonb
+      WHERE NOT EXISTS (SELECT 1 FROM tickets WHERE org_id=$3 AND category='payment_refund'
+        AND details->>'reason'='checkout_creation_unknown' AND details->>'payment_intent_id'=$5::uuid::text)`,
+    [uuid(),code("PAY-"),row.org_id,{reason:"checkout_creation_unknown",payment_intent_id:row.id,
+      statement_id:row.statement_id,merchant_instance_id:row.merchant_instance_id,
+      amount_cents:row.amount_cents,currency:row.currency},row.id]);
+  await db.query(`UPDATE billing_payment_intents SET provider_data=provider_data-'checkout_lease_until',
+    updated_at=now() WHERE id=$1`,[row.id]);
+  if(recorded.rowCount)await audit(db,null,"secondary_checkout_awaiting_confirmation","billing_payment_intent",row.id);
+}
+
+// The caller supplies a complete authorization, not merely an intent ID. The
+// public entry verifies its own signed link and scope again before dispatch and
+// before delivery. Neither locks nor a DB transaction span the network call.
+export async function runSecondaryCheckout<T extends {intent:Record<string,unknown>;checkout_url:string|null}>(
+  authorize:(db:DB,expectedIntentId?:string)=>Promise<T>, signedToken?:string
+):Promise<T> {
+  const first=await transaction(db=>authorize(db));
+  if(first.intent.provider!=="stripe"||first.intent.provider_ref)return first;
+  const id=String(first.intent.id),org=String(first.intent.org_id);
+  const prepared=await transaction(async db=>{
+    const current=await authorize(db,id);
+    guard(current.intent.org_id===org && current.intent.id===id,"PAYMENT_MISMATCH","Checkout ownership changed.",409);
+    const row=await reservedIntent(db,id,org);
+    if(row.provider_ref)return null;
+    const saved=row.provider_data;
+    guard(!isDemo() && row.state==="requires_payment" && saved.checkout_request_enc && row.checkout_expires_at.getTime()>Date.now(),
+      "CHECKOUT_UNAVAILABLE","The original checkout requires review.",409);
+    guard(!saved.checkout_lease_until || saved.checkout_lease_until<=Date.now(),
+      "CONCURRENT_DOUBLE_PAYMENT_DETECTED","The original checkout is being confirmed.",409);
+    const mode=row.environment==="live"?"live":"test";
+    const globalCfg=await stripeSettingsFromDb(db);
+    const creds=await resolveMerchantStripeCredentials(db,{merchantInstanceId:row.merchant_instance_id,mode,forNewCheckout:false});
+    guard(globalCfg.enabled!==false && (mode!=="live"||globalCfg.liveEnabled) && creds.available&&creds.key &&
+      creds.mode===mode && saved.checkout_mode===mode && creds.legalEntityId===row.legal_entity_id &&
+      creds.merchantInstanceId===row.merchant_instance_id,
+      "ORIGINAL_MERCHANT_UNAVAILABLE","The original merchant cannot currently confirm checkout.",503);
+    const params:Stripe.Checkout.SessionCreateParams=JSON.parse(unseal(Buffer.from(saved.checkout_request_enc,"base64url")));
+    if (saved.checkout_link_id) {
+      guard(signedToken && params.success_url && params.cancel_url &&
+        params.success_url.endsWith("/pay/__qcw_payment_link__?checkout=success") &&
+        params.cancel_url.endsWith("/pay/__qcw_payment_link__?checkout=cancelled"),
+        "CHECKOUT_UNAVAILABLE","The original signed payment link is required.",409);
+      params.success_url=params.success_url.replace("__qcw_payment_link__",signedToken);
+      params.cancel_url=params.cancel_url.replace("__qcw_payment_link__",signedToken);
+    }
+    const meta=params.metadata;
+    const price=params.line_items?.[0]?.price_data;
+    guard(params.client_reference_id===row.statement_id && meta?.billing_intent_id===id &&
+      meta.billing_statement_id===row.statement_id && meta.merchant_instance_id===row.merchant_instance_id &&
+      meta.legal_entity_id===row.legal_entity_id && meta.org_id===org &&
+      price?.unit_amount===row.amount_cents && price.currency.toUpperCase()===row.currency &&
+      params.expires_at===Math.floor(row.checkout_expires_at.getTime()/1000),
+      "PAYMENT_MISMATCH","Frozen checkout request no longer matches this statement.",409);
+    await db.query(`UPDATE billing_payment_intents SET provider_data=provider_data||$2::jsonb,updated_at=now()
+      WHERE id=$1`,[id,{checkout_submitted_at:saved.checkout_submitted_at??new Date().toISOString(),checkout_lease_until:Date.now()+45000}]);
+    return {params,key:creds.key};
+  });
+  if(prepared) {
+    try {
+      const stripe=createStripeClient(prepared.key,{timeout:10000,maxNetworkRetries:1});
+      const session=await stripe.checkout.sessions.create(prepared.params,{idempotencyKey:id});
+      await transaction(async db=>bindCreatedCheckout(db,await reservedIntent(db,id,org),session));
+    } catch(err) {
+      await transaction(async db=>noteUnknownCheckout(db,await reservedIntent(db,id,org)));
+      if(err instanceof Problem)throw err;
+      throw new Problem("CHECKOUT_UNAVAILABLE","The original checkout is pending confirmation. Retry this statement only.",503);
+    }
+  }
+  const fresh=await transaction(db=>authorize(db,id));
+  guard(fresh.intent.id===id && fresh.intent.org_id===org && fresh.intent.provider_ref && fresh.checkout_url,
+    "CHECKOUT_UNAVAILABLE","This checkout cannot currently be displayed.",409);
+  return {...first,intent:fresh.intent,checkout_url:fresh.checkout_url};
 }
 
 export async function settleSecondaryBillingIntent(
@@ -2651,6 +2838,12 @@ export async function reconcileStripeSecondaryBillingWebhook(
       throw new Error("MERCHANT_INSTANCE_MISMATCH_WEBHOOK");
     }
 
+    if(!row.provider_ref) {
+      guard(merchantInstanceId===row.merchant_instance_id && e.livemode===(row.environment==="live"),
+        "PAYMENT_MISMATCH","Checkout confirmation must come from the original merchant.",409);
+      await bindCreatedCheckout(db,await reservedIntent(db,row.id,row.org_id),s,true);
+      row.provider_ref=s.id;
+    }
     guard(row.provider_ref === s.id && (row.environment === "live") === e.livemode &&
       (!s.client_reference_id || s.client_reference_id === row.statement_id) &&
       (!s.metadata?.org_id || s.metadata.org_id === row.org_id) &&
@@ -3098,11 +3291,11 @@ export async function listStaffSecondaryRefundsAndDisputes(db: DB, actor: Actor)
   ).rows;
   const pending = (await db.query(
     `SELECT s.statement_no,m.instance_code,org.name AS customer,p.currency,p.amount_cents,
-            t.public_no AS ticket_no,t.created_at
+            t.public_no AS ticket_no,t.created_at,t.details->>'reason' AS reason
      FROM tickets t JOIN billing_payment_intents p ON t.details->>'payment_intent_id'=p.id::text AND t.org_id=p.org_id
      JOIN billing_statements s ON s.id=p.statement_id JOIN merchant_instances m ON m.id=p.merchant_instance_id
      JOIN organizations org ON org.id=p.org_id
-     WHERE t.category='payment_refund' AND t.details->>'reason'='completed_pending_webhook'
+     WHERE t.category='payment_refund' AND t.details->>'reason' IN ('completed_pending_webhook','checkout_creation_unknown')
        AND t.state NOT IN ('resolved','closed') AND NOT p.confirmed_by_server
      ORDER BY t.created_at DESC LIMIT 50`)).rows;
   return {

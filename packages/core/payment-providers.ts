@@ -1031,7 +1031,8 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
   // Keep separate bounded windows: unresolved sessions must not crowd out the
   // other payment family, or the same fifty sessions starve older receipts.
   const pending = (await db.query<{
-    id:string; provider_ref:string; amount_cents:number; currency:string; charge_item_id:string; org_id:string; merchant_instance_id:string|null;
+    id:string; provider_ref:string|null; amount_cents:number; currency:string; charge_item_id:string; org_id:string; merchant_instance_id:string|null;
+    checkout_expires_at:Date|null;
     secondary:boolean; legal_entity_id:string|null; environment:string|null; lookup_key:string; total:number;
   }>(`
     with last_check as (
@@ -1039,18 +1040,20 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
       order by at desc,id desc limit 1
     ), awaiting as (
       select distinct org_id, details->>'payment_intent_id' as intent
-      from tickets where category='payment_refund' and details->>'reason'='completed_pending_webhook'
+      from tickets where category='payment_refund' and details->>'reason' in ('completed_pending_webhook','checkout_creation_unknown')
         and state not in ('closed','resolved')
     ), candidates as (
       select p.id,p.provider_ref,p.amount_cents,p.currency,p.charge_item_id,c.org_id,p.merchant_instance_id,
-             false secondary,null::uuid legal_entity_id,null::text environment,p.id::text lookup_key
+             false secondary,null::uuid legal_entity_id,null::text environment,p.id::text lookup_key,null::timestamptz checkout_expires_at
       from payments p join charge_items c on c.id=p.charge_item_id
       where p.provider='stripe' and p.state in ('requires_payment','processing') and p.provider_ref ~ '^cs_(test|live)_'
       union all
       select b.id,b.provider_ref,b.amount_cents,b.currency,b.statement_id,b.org_id,b.merchant_instance_id,
-             true,b.legal_entity_id,b.environment,(case when q.intent is null then '1:' else '0:' end)||b.id::text
+             true,b.legal_entity_id,b.environment,(case when q.intent is null then '1:' else '0:' end)||b.id::text,b.checkout_expires_at
       from billing_payment_intents b left join awaiting q on q.org_id=b.org_id and q.intent=b.id::text
-      where b.provider='stripe' and not b.confirmed_by_server and b.provider_ref ~ '^cs_(test|live)_'
+      where b.provider='stripe' and not b.confirmed_by_server
+        and (b.provider_ref ~ '^cs_(test|live)_' or
+          (b.provider_ref is null and q.intent is not null and b.provider_data ? 'checkout_submitted_at'))
         and (b.state in ('requires_payment','processing') or q.intent is not null)
     ), ranked as (
       select c.*,count(*) over()::int as total,row_number() over(partition by secondary order by
@@ -1072,7 +1075,7 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
   if (!isDemo()) {
     const groups=new Map<string,{merchantInstanceId:string|null;mode:"test"|"live";rows:typeof pending}>();
     for(const row of pending) {
-      const m=stripeCheckoutMode(row.provider_ref);
+      const m=row.secondary && !row.provider_ref ? (row.environment==="live" ? "live" : "test") : stripeCheckoutMode(row.provider_ref);
       if(!m) continue;
       if(row.secondary && (!row.merchant_instance_id || (row.environment==="live")!==(m==="live"))) {
         errors.push(`${row.id}: original merchant or environment does not match the checkout`);
@@ -1106,7 +1109,10 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
       }
       configured = true;
       instancesChecked++;
-      const references = new Set(grp.rows.map((r) => r.provider_ref));
+      // Never repeat an uncertain creation here. Only the same merchant's
+      // authenticated payment events can identify a missing session reference.
+      const unknown = new Map(grp.rows.filter(r=>r.secondary && !r.provider_ref).map(r=>[r.id,r]));
+      const references = new Set(grp.rows.map((r) => r.provider_ref).filter(Boolean));
       const client = createStripeClient(creds.key, { timeout: 10000, maxNetworkRetries: 1 });
       let cursor: string | undefined;
       try {
@@ -1124,13 +1130,19 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
               evt.livemode === (grp.mode === "live") &&
               session.livemode === evt.livemode &&
               session.payment_status === "paid" &&
-              references.has(session.id) &&
+              (references.has(session.id) || unknown.has(session.metadata?.billing_intent_id ?? "")) &&
               Number.isSafeInteger(evt.created) &&
               evt.created > 0
             ) {
-              const matchedRow = grp.rows.find((r) => r.provider_ref === session.id &&
-                (!r.secondary || (r.legal_entity_id === creds.legalEntityId && (!evt.account || evt.account===creds.externalAccountId) &&
-                  r.id === session.metadata?.billing_intent_id)));
+              const candidate = unknown.get(session.metadata?.billing_intent_id ?? "");
+              const matchedRow = candidate && candidate.legal_entity_id === creds.legalEntityId &&
+                candidate.legal_entity_id === session.metadata?.legal_entity_id &&
+                candidate.charge_item_id === session.client_reference_id &&
+                candidate.checkout_expires_at && Math.floor(candidate.checkout_expires_at.getTime()/1000) === session.expires_at &&
+                stripeCheckoutMode(session.id) === grp.mode && (!evt.account || evt.account===creds.externalAccountId)
+                  ? candidate : grp.rows.find((r) => r.provider_ref === session.id &&
+                    (!r.secondary || (r.legal_entity_id === creds.legalEntityId && (!evt.account || evt.account===creds.externalAccountId) &&
+                      r.id === session.metadata?.billing_intent_id)));
               if (matchedRow) {
                 const previous = eventsByRow.get(matchedRow);
                 if (!previous || evt.created < previous.created) eventsByRow.set(matchedRow, evt);

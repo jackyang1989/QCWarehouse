@@ -210,12 +210,15 @@ export function AdminUnifiedReceivablesPanel() {
         )}
 
         {pending.length > 0 && <section style={{ marginTop: 14 }}>
-          <h4>{label("收银台已完成，待原商户确认到账", "Checkout complete, awaiting merchant confirmation")}</h4>
+          <h4>{label("待原商户确认的收银台", "Checkouts awaiting original merchant confirmation")}</h4>
           <p className="muted">{label("未按到账入账。核对只读取原商户的付款事件，不会扣款。已撤销、过期或重复的到账需另行处理。",
             "Not booked as receipts. Checking reads the original merchant’s payment events without charging. Canceled, late or duplicate receipts require separate review.")}</p>
           <Table headers={[label("客户 / 账单", "Customer / statement"), label("原商户", "Merchant"), label("待核金额", "Pending amount"), label("跟进工单", "Case")]}
             rows={pending.map((p) => [
-              <div key={p.ticket_no}><strong>{p.statement_no}</strong><br/>{p.customer}</div>,
+              <div key={p.ticket_no}><strong>{p.statement_no}</strong><br/>{p.customer}<br/>
+                <small>{p.reason === "checkout_creation_unknown"
+                  ? label("创建结果待核，请勿重复收款", "Creation unconfirmed. Do not charge again.")
+                  : label("收银台已完成，待确认到账", "Checkout completed. Payment not yet confirmed.")}</small></div>,
               p.instance_code, fmtCur(p.currency, p.amount_cents), p.ticket_no,
             ])} />
           {rfLoad.data?.can_reconcile && <Action sm run={async () => {

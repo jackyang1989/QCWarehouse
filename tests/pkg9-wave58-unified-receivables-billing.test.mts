@@ -56,8 +56,11 @@ const mockSessions = new Map<
     livemode: boolean;
     status: string;
     expires_at?: number;
+    client_reference_id?: string;
   }
 >();
+let afterAcceptedCheckout: ((id: string) => Promise<void>) | undefined;
+const checkoutReservations = new Map<string, { id: string; hash: string }>();
 let additionalProviderRefundCents = 0;
 let timeoutAfterAcceptance: string | undefined;
 const issuedRefunds = new Map<string, { key: string; pi: string; amount: number }>();
@@ -86,7 +89,17 @@ registerStripeClientFactory((apiKey) => {
     },
     checkout: {
       sessions: {
-        async create(params: Stripe.Checkout.SessionCreateParams) {
+        async create(params: Stripe.Checkout.SessionCreateParams, options?: Stripe.RequestOptions) {
+          const key = apiKey + ":" + options?.idempotencyKey;
+          const hash = sha256(JSON.stringify(params));
+          if (params.metadata?.billing_intent_id) {
+            assert.equal(options?.idempotencyKey, params.metadata.billing_intent_id);
+            const stored = checkoutReservations.get(key);
+            if (stored) {
+              assert.equal(stored.hash, hash, "Recovery must use the exact frozen Stripe parameters");
+              return mockSessions.get(stored.id)!;
+            }
+          }
           const n = seq++;
           const id = `cs_test_w58_${apiKey === KEY_A ? "a" : "b"}_${n}`;
           const pi = `pi_w58_${apiKey === KEY_A ? "a" : "b"}_${n}`;
@@ -101,9 +114,16 @@ registerStripeClientFactory((apiKey) => {
             currency: String(params.line_items?.[0]?.price_data?.currency ?? "usd"),
             metadata: (params.metadata ?? {}) as Record<string, string>,
             key: apiKey, livemode: false, status: "open", expires_at: params.expires_at,
+            client_reference_id: params.client_reference_id,
           };
           mockSessions.set(id, sess);
           stripeCallLog.push({ apiKey, op: "checkout.sessions.create", ref: id, metadata: sess.metadata });
+          if (params.metadata?.billing_intent_id) {
+            checkoutReservations.set(key, {id, hash});
+            const action = afterAcceptedCheckout;
+            afterAcceptedCheckout = undefined;
+            if (action) await action(id);
+          }
           return sess;
         },
         async expire(id: string) {
@@ -1188,16 +1208,21 @@ test("T58-5 (PAGE-C22 / PAGE-M06 / PAGE-M07 · Tenant Isolation, RBAC, adminTabs
   }
 });
 
-async function openBillingCheckout(amount: number, existing?: string) {
+async function prepareBillingCheckout(amount: number, existing?: string, hours = 2) {
   const obligation = existing ?? (await financeStaff.client.fetch("/staff/billing/obligations", {
     org_id: custA.orgId, purpose: "packing_handling", amount_cents: amount,
     merchant_instance_id: merchantBId, legal_entity_id: leBId,
     description_en: "Isolated secondary cash lifecycle", description_zh: "独立核对包装收费",
   }, "POST", 201)).body.id;
   const { statement } = (await custA.client.fetch("/me/billing/statements", {
-    obligation_ids: [obligation], expires_in_hours: 2,
+    obligation_ids: [obligation], expires_in_hours: hours,
   }, "POST", 201)).body;
   const checkoutPath = `/me/billing/statements/${statement.id}/checkout`;
+  return { obligation, statement, checkoutPath };
+}
+
+async function openBillingCheckout(amount: number, existing?: string) {
+  const { obligation, statement, checkoutPath } = await prepareBillingCheckout(amount,existing);
   const { intent } = (await custA.client.fetch(checkoutPath, { provider: "stripe" })).body;
   const session = mockSessions.get(intent.provider_ref)!;
   assert.equal(session.key, KEY_B);
@@ -1566,4 +1591,169 @@ test("T58-14: pending receipts rotate through bounded finance checks instead of 
   assert.equal((await pool.query("SELECT 1 FROM billing_payment_allocations WHERE payment_intent_id=$1",
     [skipped.intent.id])).rowCount, 1);
   providerEvents.clear();
+});
+
+function providerPaymentEvent(sessionId: string) {
+  const s = mockSessions.get(sessionId)!;
+  return {
+    id:"evt_secondary_" + randomUUID(), type:"checkout.session.completed", account: ACCT_B,
+    created: Math.floor(Date.now()/1000), livemode:false, data:{object:{
+      id: s.id, livemode:false, amount_total:s.amount_total, currency:s.currency,
+      metadata:s.metadata, expires_at:s.expires_at, client_reference_id:s.client_reference_id,
+      payment_intent:s.payment_intent, payment_status:"paid",
+    }},
+  };
+}
+
+const requestStripe = {provider:"stripe"};
+async function statementIntents(statementId:string) {
+  return (await pool.query(`SELECT id,provider_data,provider_ref,merchant_instance_id,legal_entity_id,state,
+    amount_cents,checkout_expires_at,confirmed_by_server,reconciliation_reason
+    FROM billing_payment_intents WHERE statement_id=$1`,[statementId])).rows;
+}
+
+test("T58-15: accepted but lost response, retry after a customer double click uses one original merchant reservation",async()=>{
+  const {statement,checkoutPath} = await prepareBillingCheckout(954);
+  const key=randomUUID();
+  const originalCount=mockSessions.size;
+  let observed=false;
+  afterAcceptedCheckout=async(id)=>{
+    const s=mockSessions.get(id)!;
+    const [row]=await statementIntents(statement.id); // Independent connection; preparation must already be committed.
+    assert(row && row.provider_data.checkout_request_enc && row.provider_data.checkout_submitted_at);
+    assert.equal(row.id,s.metadata.billing_intent_id);
+    assert.equal(row.merchant_instance_id,merchantBId);
+    assert.equal(row.legal_entity_id,leBId);
+    assert.equal(row.amount_cents,954);
+    assert.equal(row.checkout_expires_at.getTime(),s.expires_at!*1000);
+    assert.equal(row.provider_ref,null);
+    assert.equal(s.key,KEY_B);
+    observed=true;
+    throw Object.assign(new Error("Synthetic acceptance timeout"),{type:"StripeConnectionError"});
+  };
+  const failed=await custA.client.fetchRaw(checkoutPath,requestStripe,"POST",key);
+  assert(observed);
+  assert.equal(failed.status,503,JSON.stringify(failed.body));
+  assert.equal(failed.body.error.code,"CHECKOUT_UNAVAILABLE");
+  const [pending]=await statementIntents(statement.id);
+  const tickets=async()=> (await pool.query("SELECT state FROM tickets WHERE details->>'payment_intent_id'=$1 AND details->>'reason'='checkout_creation_unknown'",[pending.id])).rows;
+  assert.deepEqual(await tickets(),[{state:"open"}]);
+  assert((await financeStaff.client.fetch("/staff/billing/refunds")).body.pending.some((p:any)=>
+    p.statement_no===statement.statement_no && p.reason==="checkout_creation_unknown"));
+  await custB.client.fetch(checkoutPath,requestStripe,"POST",404);
+  const recovered=await custA.client.fetchRaw(checkoutPath,requestStripe,"POST",key);
+  assert.equal(recovered.status,200,JSON.stringify(recovered.body));
+  assert.equal(recovered.body.intent.id,pending.id);
+  assert.equal(recovered.body.checkout_url,mockSessions.get(recovered.body.intent.provider_ref)!.url);
+  const repeat=await custA.client.fetch(checkoutPath,requestStripe);
+  assert.deepEqual(repeat.body,recovered.body);
+  assert.doesNotMatch(JSON.stringify(repeat.body),/provider_data|idempotency_key|checkout_(?:request_enc|link_id|submitted_at|lease_until)/);
+  assert.equal(mockSessions.size,originalCount+1);
+  assert.deepEqual(await tickets(),[{state:"resolved"}]);
+  const rows=await statementIntents(statement.id);
+  assert.equal(rows.length,1);
+  assert(!rows[0].provider_data.checkout_request_enc && !rows[0].provider_data.checkout_lease_until);
+  const event=providerPaymentEvent(rows[0].provider_ref);
+  assert.equal((await sendSignedWebhook(event,WHSEC_B)).status,200);
+  const stale=await custA.client.fetchRaw(checkoutPath,requestStripe,"POST",key);
+  assert.equal(stale.status,409);
+  assert(!stale.body.checkout_url);
+  assert.equal(mockSessions.size,originalCount+1);
+});
+
+test("T58-16: concurrent checkout and finance cancellation between submission and response preserve the late session without redirect", async()=>{
+  const first=await prepareBillingCheckout(965);
+  const before=mockSessions.size;
+  let heldSession="";
+  afterAcceptedCheckout=async(id)=>{
+    const another=await custA.client.fetchRaw(first.checkoutPath,requestStripe);
+    assert.equal(another.status,409);
+    assert.equal(another.body.error.code,"CONCURRENT_DOUBLE_PAYMENT_DETECTED");
+    await financeStaff.client.fetch(`/staff/billing/statements/${first.statement.id}/cancel`,{
+      reason:"Customer changed shipment while checkout was being created",
+    });
+    heldSession=id;
+  };
+  const response=await custA.client.fetchRaw(first.checkoutPath,requestStripe);
+  assert(heldSession);
+  assert.equal(response.status,409);
+  assert(!response.body.checkout_url);
+  const [old]=await statementIntents(first.statement.id);
+  assert.equal(old.state,"canceled");
+  assert.equal(old.provider_ref,heldSession);
+  assert(!old.provider_data.checkout_url);
+  assert.equal(mockSessions.size,before+1);
+  assert.equal((await pool.query("SELECT 1 FROM outbox_events WHERE type='payment.checkout_expire' AND payload->>'billing_intent_id'=$1",[old.id])).rowCount,1);
+  await drainBillingWorkers();
+  assert.equal(mockSessions.get(heldSession)?.status,"expired");
+  const replacement=await openBillingCheckout(965,first.obligation);
+  assert.equal((await sendSignedWebhook(providerPaymentEvent(heldSession),WHSEC_B)).status,200);
+  assert.equal((await sendBillingCash(replacement,Math.floor(Date.now()/1000))).status,200);
+  assert((await statementIntents(first.statement.id))[0].reconciliation_reason);
+  const allocations=await pool.query(`SELECT payment_intent_id FROM billing_payment_allocations
+    WHERE payment_intent_id=ANY($1::uuid[])`,[[old.id,replacement.intent.id]]);
+  assert.deepEqual(allocations.rows,[{payment_intent_id:replacement.intent.id}]);
+});
+
+test("T58-17: a signed early receipt binds only the exact frozen merchant session and allocates once",async()=>{
+  const bill=await prepareBillingCheckout(977);
+  let observed=false;
+  afterAcceptedCheckout=async(id)=>{
+    const event=providerPaymentEvent(id);
+    const wrong=structuredClone(event);
+    wrong.id="evt_mismatch_"+randomUUID();
+    wrong.data.object.client_reference_id=randomUUID();
+    assert.equal((await sendSignedWebhook(wrong,WHSEC_B)).status,409);
+    assert.equal((await statementIntents(bill.statement.id))[0].provider_ref,null);
+    assert.equal((await sendSignedWebhook(event,WHSEC_B)).status,200);
+    assert.equal((await sendSignedWebhook(event,WHSEC_B)).status,200);
+    observed=true;
+  };
+  const response=await custA.client.fetchRaw(bill.checkoutPath,requestStripe);
+  assert(observed);
+  assert.equal(response.status,409);
+  assert(!response.body.checkout_url);
+  const [row]=await statementIntents(bill.statement.id);
+  assert.equal(row.state,"succeeded");
+  assert.equal(row.confirmed_by_server,true);
+  assert.equal((await pool.query("SELECT 1 FROM billing_payment_allocations WHERE payment_intent_id=$1",[row.id])).rowCount,1);
+});
+
+test("T58-18: an unknown creation past Stripe deadline blocks both same-bill and revised attempts; original merchant can reconcile",async()=>{
+  const bill=await prepareBillingCheckout(988,undefined,72);
+  const before=mockSessions.size;
+  let lost="";
+  afterAcceptedCheckout=async(id)=>{lost=id;throw new Error("Synthetic missing response")};
+  await custA.client.fetch(bill.checkoutPath,requestStripe,"POST",503);
+  assert(lost);
+  const [attempt]=await statementIntents(bill.statement.id);
+  const event=providerPaymentEvent(lost);
+  const originalDateNow=Date.now;
+  try {
+    // Advance the application clock past a 24h checkout, not the 72h bill. No ledger edits.
+    Date.now=()=>attempt.checkout_expires_at.getTime()+1000;
+    const stale=await custA.client.fetchRaw(bill.checkoutPath,requestStripe);
+    assert.equal(stale.status,409,JSON.stringify(stale.body));
+    assert.equal(stale.body.error.code,"CHECKOUT_UNAVAILABLE");
+  } finally { Date.now=originalDateNow; }
+  await financeStaff.client.fetch(`/staff/billing/statements/${bill.statement.id}/cancel`,{
+    reason:"Replace bill while the original merchant still needs confirmation",
+  });
+  const replacement=await prepareBillingCheckout(988,bill.obligation);
+  const hold=await custA.client.fetch(replacement.checkoutPath,requestStripe,"POST",409);
+  assert.equal(hold.body.error.code,"CHECKOUT_UNAVAILABLE");
+  assert.equal(mockSessions.size,before+1);
+  assert.equal((await statementIntents(replacement.statement.id)).length,0);
+  const reconcile=async()=>financeStaff.client.fetch("/staff/finance/stripe/reconcile",{});
+  providerEvents.set(KEY_B,[{...event,account:ACCT_A}]);
+  assert.equal((await reconcile()).body.reconciled,0);
+  assert.equal((await statementIntents(bill.statement.id))[0].provider_ref,null);
+  providerEvents.set(KEY_B,[event]);
+  for (let k=0;k<3 && !(await statementIntents(bill.statement.id))[0].confirmed_by_server;k++) await reconcile();
+  providerEvents.clear();
+  const [late]=await statementIntents(bill.statement.id);
+  assert.equal(late.provider_ref,lost);
+  assert(late.confirmed_by_server && late.reconciliation_reason);
+  assert.equal((await pool.query("SELECT 1 FROM billing_payment_allocations WHERE payment_intent_id=$1",[late.id])).rowCount,0);
+  assert.equal(mockSessions.size,before+1);
 });

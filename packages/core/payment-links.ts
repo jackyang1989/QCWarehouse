@@ -679,9 +679,11 @@ export async function handlePublicPaymentLinkCheckout(
 ) {
   const pendingLogRef: { entry: PublicAccessLogEntry | null } = { entry: null };
   try {
-    return await transaction((db) =>
-      initiatePublicPaymentLinkCheckout(db, rawToken, rawInput, idempotencyKey, clientKeyHash, pendingLogRef),
-    );
+    const { runSecondaryCheckout } = await import("./unified-receivables");
+    const result = await runSecondaryCheckout((db, expectedIntentId) =>
+      initiatePublicPaymentLinkCheckout(db, rawToken, rawInput, idempotencyKey, clientKeyHash, pendingLogRef, expectedIntentId), rawToken);
+    return {ok:result.ok, reused:result.reused, provider:result.provider,
+      intent_state:result.intent.state, checkout_url:result.checkout_url};
   } catch (err) {
     await flushPendingPublicAccessLog(pendingLogRef.entry);
     throw err;
@@ -700,10 +702,11 @@ export async function initiatePublicPaymentLinkCheckout(
   idempotencyKey: string,
   clientKeyHash: string,
   pendingLogRef?: { entry: PublicAccessLogEntry | null },
+  expectedIntentId?: string,
 ) {
   const input = publicCheckoutSchema.parse(rawInput ?? {});
   const tokenPrefix = PAYMENT_LINK_TOKEN_PATTERN.test(rawToken) ? hash(rawToken).slice(0, 8) : "invalid";
-  await enforcePublicPaymentLinkRateLimit(db, clientKeyHash, "checkout", tokenPrefix, null, pendingLogRef);
+  if (!expectedIntentId) await enforcePublicPaymentLinkRateLimit(db, clientKeyHash, "checkout", tokenPrefix, null, pendingLogRef);
 
   if (!PAYMENT_LINK_TOKEN_PATTERN.test(rawToken)) {
     setPendingPublicAccessLog(pendingLogRef, tokenPrefix, null, clientKeyHash, "checkout", "malformed_token");
@@ -825,15 +828,20 @@ export async function initiatePublicPaymentLinkCheckout(
     idempotencyKey,
     {
       returnUrls: {
-        successUrl: `${appOrigin()}/pay/${rawToken}?checkout=success`,
-        cancelUrl: `${appOrigin()}/pay/${rawToken}?checkout=cancelled`,
+        // Persist a token-free template; the bearer is only supplied in
+        // memory after the original signed link passes dispatch authorization.
+        successUrl: `${appOrigin()}/pay/__qcw_payment_link__?checkout=success`,
+        cancelUrl: `${appOrigin()}/pay/__qcw_payment_link__?checkout=cancelled`,
       },
       demoCheckoutUrl: `${appOrigin()}/pay/${lockedLink.link_code}?checkout=demo`,
       bypassCustomerSessionCheck: true,
+      sourceLinkId: lockedLink.id,
+      expectedIntentId,
     },
   );
 
   const reused = Boolean(beforeIntentId && (co.intent as { id: string }).id === beforeIntentId);
+  if (expectedIntentId) return { ok:true, reused, provider:input.provider, ...co };
   await db.query(
     `INSERT INTO public_payment_link_access_log (token_hash_prefix, payment_link_id, client_key_hash, action, outcome)
      VALUES ($1, $2, $3, 'checkout', $4)`,
@@ -852,8 +860,7 @@ export async function initiatePublicPaymentLinkCheckout(
     ok: true,
     reused,
     provider: input.provider,
-    intent_state: (co.intent as { state: string }).state,
-    checkout_url: co.checkout_url,
+    ...co,
   };
 }
 

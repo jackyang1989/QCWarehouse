@@ -563,7 +563,7 @@ import {
   getUnifiedFinanceReconciliation,
   grantReceivableFreeAuthorization,
   importCarrierCostBatch,
-  initiateSecondaryStatementCheckout,
+  initiateSecondaryStatementCheckout, runSecondaryCheckout,
   listStaffObligationsAndStatements,
   listStaffSecondaryRefundsAndDisputes,
   manualAdjustmentSchema,
@@ -5563,7 +5563,14 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const billStmtCheckoutRoute=path.match(/^\/me\/billing\/statements\/([a-f0-9-]{36})\/checkout$/i);
   if(billStmtCheckoutRoute && method==="POST") {
-    return extraWrite(req,path,actor,statementCheckoutSchema,(db,a,b)=>initiateSecondaryStatementCheckout(db,a,idSchema.parse(billStmtCheckoutRoute[1]),b,idSchema.parse(req.headers.get("idempotency-key"))));
+    csrf(req);
+    const a=actorRequired(actor), key=idSchema.parse(req.headers.get("idempotency-key"));
+    const statementId=idSchema.parse(billStmtCheckoutRoute[1]), data=statementCheckoutSchema.parse(await input(req));
+    const {intent,checkout_url}=await runSecondaryCheckout((db,expectedIntentId)=>
+      initiateSecondaryStatementCheckout(db,a,statementId,data,key,{expectedIntentId}));
+    // Never expose encrypted requests, leases, link IDs or other processor internals.
+    const {id,statement_id,state,provider,provider_ref,manual_state,currency,amount_cents,checkout_expires_at}=intent;
+    return privateJson({intent:{id,statement_id,state,provider,provider_ref,manual_state,currency,amount_cents,checkout_expires_at},checkout_url});
   }
   const billIntentDemoPayRoute=path.match(/^\/me\/billing\/intents\/([a-f0-9-]{36})\/demo-pay$/i);
   if(billIntentDemoPayRoute && method==="POST") {
