@@ -661,7 +661,27 @@ test("T55-1 (E508 · One-Click Submit, Completeness Gate, Idempotency & Pre-QA R
   const wbAfterRender = await reviewerA.client.fetch(`/staff/reports/business/${piBusinessReportId}/qa-workbench`, undefined, "GET", 200);
   assert.equal(wbAfterRender.body.stage, "pending_qa");
   assert.equal(wbAfterRender.body.variants.every((v:any) => v.latest_artifact?.opened_by_me===false),true);
+  const {resolvePortalRoute,canOpenStaffPage}=await import("../packages/core/portal-routes");
+  const route="/wh/qa/"+piFactVersion1Id;
+  const page=resolvePortalRoute(route)!;
+  assert.deepEqual(page,{area:"warehouse",view:"report-qa-target",id:piFactVersion1Id});
+  assert.equal(canOpenStaffPage(route,page,["reviewer"]),true);
+  assert.equal(canOpenStaffPage(route,page,["inspector"]),false);
+  assert.equal(resolvePortalRoute("/wh/qa/not-a-report"),undefined);
   const ref = await inspectCandidate(reviewerA.client,piEnPdfVarId);
+  const target="/staff/reports/qa-target/";
+  for(const id of [piBusinessReportId,piFactVersion1Id,piEnPdfVarId,ref.render_artifact_id]){
+    const {body:pin}=await reviewerA.client.fetch(target+id);
+    assert.equal(pin.business_report_id,piBusinessReportId);
+    assert.equal(pin.fact_id,piFactVersion1Id);
+    assert.equal(pin.variant_id,[piEnPdfVarId,ref.render_artifact_id].includes(id)?piEnPdfVarId:null);
+    if(id===ref.render_artifact_id){
+      assert.equal(pin.artifact_id,id);assert.equal(pin.locale,"en-US");assert.equal(pin.artifact_kind,"pdf");
+    }
+  }
+  await reviewerA.client.fetch(target+piOrderId,undefined,"GET",404);
+  await reviewerOtherWh.client.fetch(target+ref.render_artifact_id,undefined,"GET",403);
+  await inspectorA.client.fetch(target+piFactVersion1Id,undefined,"GET",403);
   const workbenchPath = `/staff/reports/business/${piBusinessReportId}/qa-workbench`;
   const withRead = await reviewerA.client.fetch(workbenchPath);
   assert.deepEqual(withRead.body.variants.filter((v:any) => v.latest_artifact.opened_by_me).map((v:any)=>v.id), [piEnPdfVarId]);
@@ -762,7 +782,11 @@ test("T55-2 (E509 & E511 · 9-Category QA Workbench, Translation-Only vs Fact-Le
   );
   assert.equal(updPdf.body.regenerated, true);
   assert.equal(updPdf.body.variant.generation_revision, 2);
+  const stalePdfId=piEnPdfVarId;
+  const staleArtifact=wbMid.body.variants.find((v:any)=>v.id===piEnPdfVarId).latest_artifact.id;
   piEnPdfVarId = updPdf.body.variant.id;
+  await reviewerA.client.fetch("/staff/reports/qa-target/"+stalePdfId,undefined,"GET",404);
+  await reviewerA.client.fetch("/staff/reports/qa-target/"+staleArtifact,undefined,"GET",404);
 
   const updOnline = await inspectorA.client.fetch(
     `/staff/reports/variants/${piEnOnlineVarId}/translations`,
@@ -889,6 +913,7 @@ test("T55-2 (E509 & E511 · 9-Category QA Workbench, Translation-Only vs Fact-Le
   );
   assert.equal(resubmit.body.reused_facts, false);
   assert.equal(resubmit.body.fact_version.fact_version, 2);
+  await reviewerA.client.fetch("/staff/reports/qa-target/"+piFactVersion1Id,undefined,"GET",404);
   piFactVersion1Id = resubmit.body.fact_version.id;
   piEnPdfVarId = resubmit.body.variants.find((v: any) => v.locale === "en-US" && v.artifact_kind === "pdf").id;
   piEnOnlineVarId = resubmit.body.variants.find((v: any) => v.locale === "en-US" && v.artifact_kind === "online_document").id;
@@ -1455,7 +1480,12 @@ test("T55-7: correcting both representations of a supplemental locale is atomic 
   const ready=await workbench();
   assert.equal(ready.locale_readiness["zh-CN"].ready_for_publish,true);
   assert.equal(ready.stage,"qa_approved");
-  const {body:publication}=await independent.client.fetch(path+"/publish-release",{});
+  const pins=ready.variants.filter((v:any)=>!v.published_at).map((v:any)=>({variant_id:v.id,sha256:v.candidate_sha256}));
+  const stale=await independent.client.fetch(path+"/publish-release",{expected_fact_version_id:randomUUID()},"POST",409);
+  assert.equal(stale.body.error.code,"REPORT_FACT_VERSION_STALE");
+  const drift=await independent.client.fetch(path+"/publish-release",{expected_candidates:[pins[0]]},"POST",409);
+  assert.equal(drift.body.error.code,"REPORT_QA_DRIFT_DETECTED");
+  const {body:publication}=await independent.client.fetch(path+"/publish-release",{expected_fact_version_id:ready.current_fact.id,expected_candidates:pins});
   assert.equal(publication.release.release_kind,"supplemental_locale");
   assert.equal((await workbench()).stage,"published");
   assert.deepEqual((await workbench()).variants.filter((v:any)=>v.locale==="en-US").map((v:any)=>v.published_sha256),

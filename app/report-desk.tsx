@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { Action, checked, CodeButton, Empty, ErrorBlock, Field, Form, MediaButton, Panel, request, Select, StaffObjectDrawer, type StaffObjectTarget, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
-import { BusinessReportQueue, ReportFactsPanel } from "./report-facts-panel";
+import { BusinessReportQaDetail, BusinessReportQueue, ReportFactsPanel } from "./report-facts-panel";
 
 const states:Record<string,string>={draft:"修订草稿",submitted:"待独立复核",qa_approved:"已审核，待发布",published:"已发布",superseded:"历史版本"};
 export function ReportDesk({actor}:{actor?:Row}={}) {
@@ -95,7 +95,22 @@ type DraftTranslationEntry={
   reason_en:string;
   annotations_en:string[];
 };
-export function StaffReport({id,actor}:{id:string;actor:Row}) {
+export function ReportQaTarget({id,actor}:{id:string;actor:Row}) {
+  const {data:pin,error}=useLoad("/staff/reports/qa-target/"+id);
+  if(error)return <><Link href="/wh/review">← 报告队列</Link><ErrorBlock error={error}/></>;
+  if(!pin)return <p role="status">正在核对报告版本及仓库权限…</p>;
+  if(pin.kind==="legacy")return <StaffReport key={pin.version_id} id={pin.version_id} actor={actor} pin={pin}/>;
+  return <>
+    <div className="page-head"><Link href="/wh/review">← 报告队列</Link>
+      <h1>独立报告复核</h1><p>{pin.order_public_no} · {pin.report_code}</p>
+    </div>
+    <Panel title={pin.variant_id?"指定候选 · "+pin.locale+" · "+(pin.artifact_kind==="pdf"?"PDF":"在线报告"):"核对冻结事实与各语种候选"}>
+      {pin.variant_id&&<p><Link href={"/wh/qa/"+pin.fact_id}>查看同一检查版本全部语种与发布条件</Link></p>}
+      <BusinessReportQaDetail businessReportId={pin.business_report_id} actor={actor} pin={pin} onChanged={()=>{}}/>
+    </Panel>
+  </>;
+}
+export function StaffReport({id,actor,pin}:{id:string;actor:Row;pin?:Row}) {
   const {data,error,reload}=useLoad("/staff/reports/"+id);
   const [drawer,setDrawer]=useState<StaffObjectTarget|null>(null);
   const [drafts,setDrafts]=useState<Record<string,DraftTranslationEntry>>({});
@@ -161,6 +176,8 @@ export function StaffReport({id,actor}:{id:string;actor:Row}) {
     });
   }
 
+  if(pin?.candidate_id&&data&&(pin.revision!==data.revision||pin.candidate_id!==data.candidate?.id))
+    return <p className="notice">指定候选已不再有效。<Link href="/wh/review">返回报告队列</Link></p>;
   return <>
     <div className="page-head"><Link href="/wh/review">← 报告队列</Link><p className="eyebrow report-eyebrow">WAREHOUSE / REPORT VERSION</p>
       <h1>{data?.public_no??"报告版本"}</h1>{data&&<p>版本 {data.version} · <Tag>{states[data.state]}</Tag></p>}</div>

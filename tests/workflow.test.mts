@@ -106,6 +106,14 @@ async function reviewCandidate(reviewer:Client,path:string,revision:number) {
   const base=["reviewed_en","evidence_checked"];
   await reviewer.fetch(path+"/approve",{revision,checklist:base},"POST",409);
   const candidate=await reviewer.fetch(path+"/prepare-candidate",{revision},"POST",200);
+  const versionId=path.split("/").at(-1)!;
+  const versionTarget=await reviewer.fetch("/staff/reports/qa-target/"+versionId);
+  assert.equal(versionTarget.kind,"legacy");
+  assert.equal(versionTarget.version_id,versionId);
+  const pinned=await reviewer.fetch("/staff/reports/qa-target/"+candidate.id);
+  assert.equal(pinned.version_id,versionId);
+  assert.equal(pinned.revision,revision);
+  assert.equal(pinned.candidate_id,candidate.id);
   const checklist=[...base,"pdf_sha256:"+candidate.pdf_sha256,"pages_reviewed:"+candidate.page_count];
   // Knowing the hash is not a substitute for opening the candidate as the reviewer.
   await reviewer.fetch(path+"/approve",{revision,checklist},"POST",409);

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Action, ErrorBlock, Panel, request, stamp, Table, Tag, useLoad, type Row } from "./ui";
 
@@ -135,7 +136,7 @@ export function BusinessReportQueue({query,actor}:{query:string;actor?:Row}) {
       const missing=new Set(variants.flatMap(v=>(v.blockers??[]).map((b:Row)=>v.locale+":"+b.source_key)));
       const errors=variants.filter(v=>v.render_status==="render_failed").length;
       return [
-        <div className="cell-stack" key="id"><strong>{row.order_public_no}</strong><small className="code">{row.report_code}</small></div>,
+        <div className="cell-stack" key="id"><strong>{row.order_public_no}</strong><Link className="code small" href={"/wh/qa/"+(row.current_fact?.id??row.id)}>{row.report_code}</Link></div>,
         <div className="cell-stack" key="label">{kindLabels[row.report_kind]??row.report_kind}<small>检查记录 v{row.current_fact?.fact_version??"—"}</small></div>,
         <Tag key="stage" tone={row.stage==="published"?"green":errors||row.open_return_count?"red":"yellow"}>{stageLabels[row.stage]??row.stage}</Tag>,
         <div className="cell-stack" key="locales">{[...new Set(variants.map(v=>v.locale))].map(locale=>{
@@ -151,7 +152,8 @@ export function BusinessReportQueue({query,actor}:{query:string;actor?:Row}) {
         <strong>{active.order_public_no} · {kindLabels[active.report_kind]} · {active.report_code}</strong>
         <button className="button sm" type="button" onClick={()=>{setSelected(null);reload();}}>返回业务报告队列</button>
       </div>
-      <BusinessReportQaDetail key={active.id} businessReportId={active.id} actor={actor} onChanged={reload}/>
+      {selected?.current_fact?.id&&<Link href={"/wh/qa/"+selected.current_fact.id}>打开此检查版本的独立复核页</Link>}
+      <BusinessReportQaDetail key={active.id} businessReportId={active.id} actor={actor} pin={{fact_id:selected?.current_fact?.id}} onChanged={reload}/>
     </div>}
   </Panel>;
 }
@@ -234,12 +236,14 @@ function ResolveIssue({item,onChanged}:{item:Row;onChanged:()=>void}) {
   </div>;
 }
 
-function BusinessReportQaDetail({
+export function BusinessReportQaDetail({
   businessReportId,
+  pin,
   actor,
   onChanged,
 }: {
   businessReportId: string;
+  pin?: Row;
   actor?: Row;
   onChanged: () => void;
 }) {
@@ -262,7 +266,7 @@ function BusinessReportQaDetail({
 
   const canApprove = hasPermOrRole(["qc.qa_approve"], ["reviewer", "super_admin"]);
   const canReturn = hasPermOrRole(["qc.qa_reject"], ["reviewer", "super_admin"]);
-  const canPublish = hasPermOrRole(["qc.report_publish"], ["reviewer", "super_admin"]);
+  const canPublish = !pin?.variant_id && hasPermOrRole(["qc.report_publish"], ["reviewer", "super_admin"]);
   useRenderRefresh((data?.variants??[]).some((v:Row)=>v.render_status==="rendering"),reload);
   const awaitingRead = canApprove && (data?.variants ?? []).some((v: Row) =>
     v.render_status === "rendered" && v.qa_status === "pending_qa" && v.latest_artifact && !v.latest_artifact.opened_by_me);
@@ -271,17 +275,22 @@ function BusinessReportQaDetail({
     window.addEventListener("focus", reload);
     return () => window.removeEventListener("focus", reload);
   }, [awaitingRead, reload]);
-  const canResolve = hasPermOrRole(["qc.execute", "report.facts_freeze"], ["inspector", "reviewer", "warehouse_admin", "super_admin"]);
+  const canResolve = !pin?.variant_id && hasPermOrRole(["qc.execute", "report.facts_freeze"], ["inspector", "reviewer", "warehouse_admin", "super_admin"]);
 
   const [selectedVariantId, setSelectedVariantId] = useState("");
   const canRender=hasPermOrRole(["report.render_enqueue"],["inspector","reviewer","super_admin"]);
-  const canTranslate=canRender&&hasPermOrRole(["report.facts_freeze"],["inspector","reviewer","super_admin"]);
+  const canTranslate=!pin?.variant_id&&canRender&&hasPermOrRole(["report.facts_freeze"],["inspector","reviewer","super_admin"]);
 
   if (error) return <ErrorBlock error={error} />;
   if (!data) return <p role="status">正在加载独立 QA 复核台…</p>;
 
-  const variants: Row[] = data.variants ?? [];
-  const returnItems: Row[] = data.return_items ?? [];
+  const allVariants:Row[]=data.variants??[];
+  const variants=allVariants.filter(v=>!pin?.variant_id||v.id===pin.variant_id);
+  if((pin?.fact_id&&pin.fact_id!==data.current_fact?.id)||(pin?.variant_id&&
+      (variants.length!==1||variants[0].locale!==pin.locale||variants[0].artifact_kind!==pin.artifact_kind||
+      (pin.artifact_id&&pin.artifact_id!==variants[0].latest_artifact?.id))))
+    return <p className="notice">指定的检查版本或候选已失效，未切换到其他版本。<Link href="/wh/review">返回报告队列</Link></p>;
+  const returnItems: Row[] = (data.return_items??[]).filter((ri:Row)=>!pin?.variant_id||!ri.variant_id||ri.variant_id===pin.variant_id);
   const releases: Row[] = data.releases ?? [];
   const localeReadiness: Record<string, { ready_for_publish: boolean; blockers: string[] }> =
     data.locale_readiness ?? {};
@@ -354,7 +363,7 @@ function BusinessReportQaDetail({
         <div className="actions">
           {Object.entries(localeReadiness).map(([loc, info]) => (
             <Tag key={loc} tone={info.ready_for_publish ? "green" : "yellow"}>
-              {loc} · {variants.filter(v=>v.locale===loc).every(v=>v.published_at)?"已交付":info.ready_for_publish?"可发布":readinessStatus(info.blockers)}
+              {loc} · {allVariants.filter(v=>v.locale===loc).every(v=>v.published_at)?"已交付":info.ready_for_publish?"可发布":readinessStatus(info.blockers)}
             </Tag>
           ))}
         </div>
@@ -393,6 +402,25 @@ function BusinessReportQaDetail({
             it.target!=null?"目标 "+it.target+(it.unit??"")+" · 偏差 "+it.deviation+(it.unit??""):""].filter(Boolean).join(" · ")||"检查原始记录"])}
         empty="当前筛选分类下暂无问题项。"
       />}
+      {sources.length>0&&<details>
+        <summary>对照源文与候选译文（{sources.length} 项）</summary>
+        <Table headers={["对象 / 原始记录","中文候选","英文候选","校对提示"]} rows={sources.map(source=>{
+          const entriesFor=(locale:string)=>allVariants.filter(v=>v.locale===locale)
+            .map(v=>(v.translation_snapshot??[]).find((item:Row)=>item.source_key===source.source_key));
+          const texts=(locale:string)=>[...new Set(entriesFor(locale).map(item=>item?.translated_text??"待补译"))];
+          const zh=texts("zh-CN"),en=texts("en-US");
+          const requested=[...zh,...en];
+          const tokenNumbers=(value:string)=>[...String(value).matchAll(/\d+(?:\.\d+)?/g)].map(m=>m[0]).sort().join(",");
+          const sourceNumbers=tokenNumbers(source.text_zh??source.text_en);
+          const warning=zh.length>1||en.length>1?"本语种各版本译文不一致":requested.includes("待补译")?"缺少译文":
+            requested.some(value=>tokenNumbers(value)!==sourceNumbers)?"数值有变化，请核对上下文":
+            en.some(value=>/\p{Script=Han}/u.test(value))?"英文候选仍含中文":"请核对语义及单位";
+          const glossary=[...new Set(["zh-CN","en-US"].flatMap(locale=>entriesFor(locale).filter(t=>t?.source_kind==="glossary").map(()=>locale)))];
+          return [<div key="src" className="cell-stack"><strong>{display(source.field)}</strong>{source.text_zh??source.text_en}</div>,
+            zh.join(" / ")||"未要求",en.join(" / ")||"未要求",<div key="warning" className="cell-stack">{warning}
+              <small>{glossary.length?"术语表命中："+glossary.join("、"):"无术语命中记录"}</small></div>];
+        })}/>
+      </details>}
       {canTranslate&&[...editGroups.values()].map(group=><TranslationRepair
         key={group.map(v=>v.id).join(":")} variants={group} sources={sources} returns={returnItems}
         onChanged={()=>{setNotice("已提交译文，本语种各份报告已重新排队。请核实生成结果并记录退回项补正依据。");reload();onChanged();}}/>)}
@@ -423,6 +451,8 @@ function BusinessReportQaDetail({
             ) : (
               <span className="muted small">{display(v.render_status)}</span>
             )}
+            {v.latest_artifact&&!pin?.variant_id&&actor?.roles?.some((r:string)=>["warehouse_admin","reviewer","super_admin"].includes(r))&&
+              <Link className="small" href={"/wh/qa/"+v.latest_artifact.id}>仅核对此候选</Link>}
             {v.drift_detected && <Tag tone="red">批准后内容有变化，须重新生成</Tag>}
           </div>,
           <Tag
@@ -620,7 +650,8 @@ function BusinessReportQaDetail({
               const res = await request(
                 `/staff/reports/business/${businessReportId}/publish-release`,
                 "POST",
-                {},
+                {expected_fact_version_id:data.current_fact.id,
+                  expected_candidates:variants.filter(v=>!v.published_at).map(v=>({variant_id:v.id,sha256:v.candidate_sha256}))},
               );
               setNotice(
                 res?.already_published

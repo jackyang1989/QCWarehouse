@@ -3,7 +3,8 @@ import { reportMediaSource } from "./report-evidence";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { pool, transaction, type DB } from "../db";
-import { audit, guard, lock, one, Problem, uuid, type Actor } from "./common";
+import { audit, guard, lock, one, Problem, role, uuid, type Actor } from "./common";
+import { staffAccess } from "./staff-access";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { qaReturnPhotoEditVersion } from "./photo-editor";
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
@@ -21,6 +22,7 @@ import {
   freezeReportFacts,
   REPORT_LOCALES,
   resolveBusinessReportScope,
+  resolveOrderWarehouseScope,
   resolveVariantWithScope,
   sha256Canonical,
   type ReportArtifactKind,
@@ -131,6 +133,8 @@ export const verifyQaReturnItemSchema = z.object({
 });
 
 export const publishBusinessReleaseSchema = z.object({
+  expected_fact_version_id:z.string().uuid().optional(),
+  expected_candidates:z.array(z.object({variant_id:z.string().uuid(),sha256:z.string().regex(/^[a-f0-9]{64}$/)})).min(1).max(4).optional(),
   release_kind: z.enum(["initial_delivery", "supplemental_locale", "amendment"]).optional(),
   target_locales: z.array(z.enum(REPORT_LOCALES)).min(1).max(2).optional(),
   notes: z.string().trim().max(1200).optional(),
@@ -678,6 +682,58 @@ export async function oneClickGenerateBusinessReportForQa(
     variants: freezeResult.variants,
     render_jobs: renderJobs,
   };
+}
+
+
+// PAGE-H19 accepts an exact report identity, never a free search or an order ID.
+// A stale fact, superseded variant or mismatched artifact is not a link to the
+// newest generation. Resolve one identity only and recheck warehouse ownership.
+export async function resolveReportQaTarget(db:DB,actor:Actor,id:string) {
+  role(actor,...staffAccess.reportEditing);
+  await requireStaffPermission(db,actor,"report.facts_read");
+  const deny="This report version is unavailable. Open its authorized queue entry.";
+  const hits=(await db.query<{kind:string}>(`
+    SELECT 'legacy' kind FROM report_versions WHERE id=$1
+    UNION ALL SELECT 'legacy_candidate' FROM legacy_report_candidates WHERE id=$1
+    UNION ALL SELECT 'business' FROM report_business_reports WHERE id=$1
+    UNION ALL SELECT 'fact' FROM report_fact_versions WHERE id=$1
+    UNION ALL SELECT 'variant' FROM report_language_variants WHERE id=$1
+    UNION ALL SELECT 'artifact' FROM report_render_artifacts WHERE id=$1`,[id])).rows;
+  guard(hits.length===1,"NOT_FOUND",deny,404);
+  const kind=hits[0].kind;
+  if(kind==="legacy"||kind==="legacy_candidate"){
+    const row=(await db.query<{version_id:string;revision:number;candidate_id:string|null;order_id:string}>(
+      `SELECT v.id version_id,v.revision,r.order_id,c.id candidate_id
+       FROM report_versions v JOIN reports r ON r.id=v.report_id
+       LEFT JOIN legacy_report_candidates c ON c.version_id=v.id AND c.revision=v.revision AND v.state='submitted'
+       WHERE CASE WHEN $2='legacy' THEN v.id=$1 ELSE c.id=$1 END`,[id,kind])).rows[0];
+    guard(row,"NOT_FOUND",deny,404);
+    await assertWarehouseAccess(db,actor,await resolveOrderWarehouseScope(db,row.order_id));
+    return {kind:"legacy",version_id:row.version_id,revision:row.revision,
+      candidate_id:kind==="legacy_candidate"?row.candidate_id:null};
+  }
+  const row=(await db.query<{
+    business_report_id:string;report_code:string;order_public_no:string;fact_id:string;
+    variant_id:string|null;artifact_id:string|null;locale:string|null;artifact_kind:string|null;
+  }>(`SELECT b.id business_report_id,b.report_code,o.public_no order_public_no,f.id fact_id,
+            v.id variant_id,a.id artifact_id,v.locale,v.artifact_kind
+       FROM report_business_reports b JOIN orders o ON o.id=b.order_id AND o.org_id=b.org_id
+       JOIN report_fact_versions f ON f.business_report_id=b.id AND f.org_id=b.org_id
+          AND f.fact_version=b.current_fact_version AND f.status='frozen'
+       LEFT JOIN report_language_variants v ON $2 IN ('variant','artifact')
+          AND v.business_report_id=b.id AND v.fact_version_id=f.id AND v.org_id=b.org_id AND v.render_status<>'superseded'
+       LEFT JOIN LATERAL (
+          SELECT ra.id FROM report_render_artifacts ra WHERE ra.variant_id=v.id AND ra.fact_version_id=f.id
+            AND ra.business_report_id=b.id AND ra.output_sha256=v.candidate_sha256
+            AND ra.storage_object_id=v.candidate_storage_object_id AND ra.locale=v.locale AND ra.artifact_kind=v.artifact_kind
+            ORDER BY ra.created_at DESC,ra.id DESC LIMIT 1
+       ) a ON $2='artifact'
+       WHERE CASE $2 WHEN 'business' THEN b.id=$1 WHEN 'fact' THEN f.id=$1 WHEN 'variant' THEN v.id=$1 ELSE a.id=$1 END`,
+    [id,kind])).rows;
+  guard(row.length===1,"NOT_FOUND",deny,404);
+  const {warehouseId}=await resolveBusinessReportScope(db,row[0].business_report_id);
+  await assertWarehouseAccess(db,actor,warehouseId);
+  return {kind:"business",...row[0]};
 }
 
 export async function listBusinessReportQaQueue(
@@ -1566,6 +1622,15 @@ export async function publishBusinessReportReleaseIsolated(
       targetLocales = unpublishedLocales.length > 0 ? unpublishedLocales : ([...currentFact.report_locale_set].sort() as ReportLocale[]);
     }
     const deliveredLocaleKey = targetLocales.join(",");
+    if(input.expected_fact_version_id)guard(input.expected_fact_version_id===currentFact.id,
+      "REPORT_FACT_VERSION_STALE","The selected inspection version changed. Reopen the queue.",409);
+    if(input.expected_candidates) {
+      const expected=new Map(input.expected_candidates.map(c=>[c.variant_id,c.sha256]));
+      const selected=liveVariants.filter(v=>targetLocales.includes(v.locale));
+      guard(selected.length===expected.size && selected.length===input.expected_candidates.length &&
+        selected.every(v=>expected.get(v.id)===v.candidate_sha256),"REPORT_QA_DRIFT_DETECTED",
+        "The selected report candidates changed. Review their exact versions again.",409);
+    }
 
     // Exact idempotency check BEFORE state-machine transition guards
     const existingRelease = priorReleases.find(

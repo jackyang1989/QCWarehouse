@@ -53,7 +53,7 @@ import { PublicCatalogRouter, PublicHowItWorks, PublicLegal } from "./public-sit
 import { ReportGuide } from "./report-guide";
 import { StorageLocations, StorageMove } from "./storage-desk";
 import { CustomerCase, StaffTicket, StaffTicketQueue } from "./ticket-desk";
-import { ReportDesk, StaffReport } from "./report-desk";
+import { ReportDesk, ReportQaTarget, StaffReport } from "./report-desk";
 import { OperationsDesk } from "./operations-desk";
 import { PublishedReports } from "./report-sharing";
 import { clearCustomerDraftRecovery } from "./draft-recovery";
@@ -210,6 +210,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="warehouse-package") content=<WarehousePackageView code={route.id} actor={a}/>;
   else if(route.view==="dispatch-batch") content=<WarehouseDispatchBatch key={route.id} id={route.id} actor={a}/>;
   else if(route.view==="report-desk") content=<ReportDesk actor={a}/>;
+  else if(route.view==="report-qa-target") content=<ReportQaTarget key={route.id} id={route.id} actor={a}/>;
   else if(route.view==="staff-report") content=<StaffReport key={route.id} id={route.id} actor={a}/>;
   else if(route.view==="operations") content=<OperationsDesk/>;
   else if(path==="/admin/audit") content=<AuditDesk/>;

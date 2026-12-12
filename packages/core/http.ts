@@ -481,6 +481,7 @@ import {
   createReportQaTargetedReturn,
   getBusinessReportQaWorkbench,
   listBusinessReportQaQueue,
+  resolveReportQaTarget,
   oneClickGenerateBusinessReportForQa,
   oneClickGenerateSchema,
   publishBusinessReportReleaseIsolated,
@@ -5212,6 +5213,10 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
 
   // ---------- TASK-219 (Wave 55): Independent QA Workbench & Atomic Multi-Locale Report Publish ----------
+  const qaTarget=path.match(/^\/staff\/reports\/qa-target\/([a-f0-9-]{36})$/i);
+  if(qaTarget&&method==="GET") {
+    return json(await transaction(db=>resolveReportQaTarget(db,actorRequired(actor),idSchema.parse(qaTarget[1]))));
+  }
   if(path==="/staff/reports/qa-queue" && method==="GET") {
     return json(await transaction(db=>listBusinessReportQaQueue(db,actorRequired(actor),{
       search:url.searchParams.get("search"),
