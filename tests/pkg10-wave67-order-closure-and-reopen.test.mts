@@ -198,9 +198,10 @@ async function payObligationsViaStripe(customer: Client, obligationIds: string[]
     id: `evt_w67_${randomUUID()}`,
     created: Math.floor(Date.now() / 1000),
     type: "checkout.session.completed",
+    livemode: false,
     data: {
       object: {
-        id: `cs_w67_${randomUUID()}`,
+        id: String(chk.body.intent.provider_ref),
         payment_status: "paid",
         amount_total: amountCents,
         currency: "usd",

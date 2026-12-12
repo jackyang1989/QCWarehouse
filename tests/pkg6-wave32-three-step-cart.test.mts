@@ -1,6 +1,7 @@
+import { extractPdfText } from "./_helpers/pdf-inspection";
 import { reportPhoto } from "./_helpers/report-photo";
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
@@ -28,16 +29,6 @@ const { pool } = await import("../packages/db");
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
-}
-
-// Photo-rich PDFs may exceed the synchronous child-process stdin pipe on macOS.
-function readPdfText(bytes: Uint8Array): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader=execFile("python3", ["-c",
-      "from io import BytesIO; import sys; from pypdf import PdfReader; print(' '.join(p.extract_text() for p in PdfReader(BytesIO(sys.stdin.buffer.read())).pages))",
-    ], {encoding:"utf8",timeout:30000}, (err, stdout) => err ? reject(err) : resolve(stdout));
-    reader.stdin!.on("error",reject).end(bytes);
-  });
 }
 
 class Client {
@@ -1627,7 +1618,7 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
       writeFileSync(`.next/qc-report-review/measurement-${locale}.pdf`,bytes);
       writeFileSync(`.next/qc-report-review/measurement-${locale}.html`,rendered);
     }
-    const pdfText = await readPdfText(bytes);
+    const pdfText = await extractPdfText(bytes, " ");
     assert(pdfText.includes(label));
     assert(pdfText.includes(weightLabel));
     assert(pdfText.includes("100% cotton"));
@@ -1868,7 +1859,7 @@ test("M06 and M07 enforce purchased test groups, per-item options and original e
     const groupText = locale === "zh-CN" ? "测试组 2／3" : "Test group 2/3";
     assert(renderReportHtml(canonical.document, canonical.source_document_hash).html.includes(groupText));
     const { bytes } = await renderReportPdf(canonical.document, canonical.source_document_hash);
-    const pdfText = await readPdfText(bytes);
+    const pdfText = await extractPdfText(bytes, " ");
     assert(pdfText.includes(groupText));
   }
 });
@@ -2238,4 +2229,116 @@ test("Fixed M02 freezes unscoped points and extra points, including full sample 
   assert.equal(lines.length,2);
   assert(lines.every(row => row.attributes.measurement_execution.points.length===4));
   await customer.fetch(`/checkout/demo/${pay.attempt_id}`,{});
+});
+
+test("QC-AUD-011: selected non-prefix and all published M02 points survive pricing, purchase, receiving, execution and report freeze", async () => {
+  const customer = new Client(), receiver = new Client(), inspector = new Client();
+  await customer.loginWithMfa(customerB.email);
+  await receiver.loginWithMfa("receiving@qcw.test");
+  await inspector.loginWithMfa("inspector@qcw.test");
+  const { body: catalog } = await customer.fetch("/me/commerce/catalog");
+  const shirt = catalog.product_types.find((p: any) => p.id === tShirtId);
+  const pointIds: string[] = shirt.measurement_point_options.map((p: any) => p.point_id);
+  assert.equal(pointIds.length, 8);
+  const { rows: [operator] } = await pool.query("SELECT user_id FROM user_emails WHERE normalized_email='inspector@qcw.test'");
+  for (const mode of ["specified", "all"]) {
+    const selected = mode === "all" ? pointIds : pointIds.slice(-4);
+    const selection = { mode, point_ids: selected, template_version_id: shirt.measurement_template_version_id };
+    const pricing = mode === "all" ? { option_code: "points_8" } : { option_code: "points_3", extra_points: 1 };
+    const quote = (pick: unknown, status: number) => customer.fetch("/pricing/quote", {
+      service_type: "inspection", product_type_code: "t_shirt", base_qty: 1, quote_kind: "formal",
+      modules: [{ module_code: "M02", coverage_qty: 1, ...pricing, measurement_selection: pick }],
+    }, "POST", status);
+    const { body: quoted } = await quote(selection, 201);
+    assert.deepEqual(quoted.compiled_task_plan.measurement_execution.points.map((point: any) => point.point_id), selected);
+    const cost = mode === "specified" ? 1100 : 1800;
+    assert.equal(quoted.line_items.filter((li: any) => li.module_code === "M02").reduce((sum: number, li: any) => sum + li.amount_cents, 0), cost);
+    const { body: { cart } } = await customer.fetch("/me/commerce/carts", {}, "POST", 201);
+    const add = (pick: unknown, status: number, attach = false) => customer.fetch(`/me/commerce/carts/${cart.id}/service-groups`, {
+      catalog_product_type_id: tShirtId, service_type: "inspection", preset: "custom", purchased_base_inspection_qty: 1, expected_inbound_qty: 1,
+      ...(attach ? { pricing_quote_id: quoted.quote_id } : {}),
+      module_coverages: [{ module_code: "M02", coverage_qty: 1, overlap_mode: "allow_overlap",
+        pricing_snapshot: { ...pricing, measurement_selection: pick } }],
+    }, "POST", status);
+    if (mode === "specified") {
+      const replaced = { ...selection, point_ids: pointIds.slice(0, 4) };
+      assert.equal((await add(replaced, 409, true)).body.error.code, "QUOTE_SCOPE_MISMATCH");
+      for (const bad of [
+        { ...selection, template_version_id: randomUUID() }, { ...selection, mode: "all" },
+        { ...selection, point_ids: ["invalid_point", ...selected.slice(1)] }, { ...selection, point_ids: selected.slice(1) },
+        { ...selection, point_ids: [selected[1], ...selected.slice(1)] },
+      ]) {
+        assert.equal((await quote(bad, 422)).body.error.code, "MEASUREMENT_SCOPE_UNAVAILABLE");
+        assert.equal((await add(bad, 422)).body.error.code, "MEASUREMENT_SCOPE_UNAVAILABLE");
+      }
+    }
+    await add(selection, 201, true);
+    const { body: payment } = await customer.fetch(`/cart/${cart.id}/pay`, { channel: "stripe", confirm_price_change: true,
+      acknowledgements: { terms_accepted: true, scope_limitations_accepted: true, storage_policy_accepted: true, no_aql_certification_accepted: true } });
+    const scope = payment.commercial_snapshot.groups[0].measurement_execution;
+    assert.deepEqual(scope, quoted.compiled_task_plan.measurement_execution);
+    assert.equal(scope.selection_mode, mode);
+    await customer.fetch(`/checkout/demo/${payment.attempt_id}`, {});
+    const { rows: [line] } = await pool.query("SELECT id,attributes FROM order_lines WHERE order_id=$1", [payment.order_id]);
+    assert.deepEqual(line.attributes.measurement_execution, scope);
+    assert.equal(line.attributes.module_coverages.find((m: any) => m.module_code === "M02").subtotal_cents, cost);
+
+    const item = await insertWarehouseItem(customerB.orgId, customerB.userId, `S-${randomUUID().slice(0, 6).toUpperCase()}`);
+    const { rows: [parcel] } = await pool.query("SELECT p.* FROM packages p JOIN warehouse_items w ON w.package_id=p.id WHERE w.id=$1", [item]);
+    await receiver.fetch(`/staff/packages/${parcel.id}/identify`, {
+      revision: parcel.revision, mode: "same_scope_batch", item_ids: [item], order_line_id: line.id, auto_create_print_job: false, require_label_readback: false,
+    });
+    const { body: { plan } } = await receiver.fetch("/staff/sampling-plans/lock", {
+      order_id: payment.order_id, order_line_id: line.id, selection_method: "designated_samples", designated_item_ids: [item], allow_partial_batch: true,
+    }, "POST", 201);
+    const { body: compiled } = await receiver.fetch(`/staff/sampling-plans/${plan.id}/compile`, {});
+    const path = `/staff/inspection-tasks/${compiled.tasks[0].id}`;
+    const { body: task } = await inspector.fetch(path);
+    assert.deepEqual(task.content.checks.filter((c: any) => c.unit === "cm").map((c: any) => c.key), selected);
+    assert.deepEqual(task.measurement_diagram_state.points_state.map((pt: any) => pt.check_key), selected);
+    const { body: start } = await inspector.fetch(path + "/start", { revision: task.revision });
+    const { body: incomplete } = await inspector.fetch(path + "/completeness");
+    assert(selected.every(code => incomplete.missing.some((row: any) => row.code === code)));
+    await inspector.fetch(path + "/submit", { revision: start.revision }, "POST", 409);
+    if (mode === "specified") {
+      const foreign = shirt.measurement_point_options[0];
+      const rejection = await inspector.fetch(path + "/autosave", { revision: start.revision, client_seq: 1, results: [{
+        item_key: foreign.point_id, component: "main", attempt: 1, typed_value: 33, status: "RECORDED", unit: foreign.unit,
+        method: foreign.method_en, is_final: true,
+      }] }, "POST", 422);
+      assert.equal(rejection.body.error.code, "RESULT_INVALID");
+    }
+    const fixturePhoto = async (component: string, shot?: string) => {
+      const id = randomUUID(), objectKey = `measurement-test/${id}.jpg`;
+      const fixture = await reportPhoto(id);
+      await pool.query("INSERT INTO private_files(key,data,mime) VALUES($1,$2,'image/jpeg')", [objectKey, fixture.bytes]);
+      await pool.query(
+        `INSERT INTO media_assets(id,org_id,order_id,item_id,task_id,kind,object_key,mime,size_bytes,sha256,status,uploaded_by,component,shot_code)
+         VALUES ($1,$2,$3,$4,$5,'shot',$6,'image/jpeg',$7,$8,'ready',$9,$10,$11)`,
+        [id, customerB.orgId, payment.order_id, item, task.id, objectKey, fixture.bytes.length, fixture.digest, operator.user_id, component, shot ?? null]);
+      return id;
+    };
+    for (const shot of task.content.shots) if (shot.required) await fixturePhoto(shot.component ?? "main", shot.code);
+    const results = [];
+    for (const check of task.content.checks) {
+      const component = check.component ?? "main";
+      const attempts = check.type === "number" ? task.content.measurement_policy?.attempts ?? 1 : 1;
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        results.push({ item_key: check.key, component, attempt, status: "RECORDED", method: check.method,
+          typed_value: check.type === "number" ? 41 : check.type === "boolean" ? true : "Fixture observation",
+          ...(check.unit ? { unit: check.unit } : {}), is_final: attempt === attempts,
+          ...(check.evidence && attempt === 1 ? { evidence_ids: [await fixturePhoto(component)] } : {}) });
+      }
+    }
+    const { body: saved } = await inspector.fetch(path + "/autosave", { revision: start.revision, client_seq: 1, results });
+    await inspector.fetch(path + "/submit", { revision: saved.task.revision });
+    const { body: frozen } = await inspector.fetch("/staff/reports/business/freeze",
+      { order_line_id: line.id, report_kind: "product_inspection" }, "POST", 201);
+    const facts = frozen.fact_version.facts;
+    assert.deepEqual(facts.tasks[0].measurement_scope.point_ids, selected);
+    assert.equal(facts.tasks[0].measurement_scope.template_version_id, selection.template_version_id);
+    const readings = facts.inspection_results.filter((r: any) => r.unit === "cm");
+    assert.deepEqual(readings.map((r: any) => r.item_key).sort(), [...selected].sort());
+    assert(readings.every((r: any) => r.typed_value === 41 && r.method === scope.points.find((pt: any) => pt.point_id === r.item_key).method_en));
+  }
 });

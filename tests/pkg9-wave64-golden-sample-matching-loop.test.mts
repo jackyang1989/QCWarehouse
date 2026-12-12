@@ -1,8 +1,8 @@
+import { extractPdfText } from "./_helpers/pdf-inspection";
 import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import http from "node:http";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
@@ -32,17 +32,6 @@ const { registerRuntimeObjectStorageProvider } = await import("../packages/core/
 const { registerTestAllowedStorageEndpointOrigin } = await import("../packages/core/storage-hub");
 const { settleSecondaryBillingIntent } = await import("../packages/core/unified-receivables");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
-
-function extractPdfText(pdfBytes: Buffer): string {
-  const pyBin = existsSync(".venv/bin/python3") ? ".venv/bin/python3" : "python3";
-  const pyScript = [
-    "import sys, io",
-    "from pypdf import PdfReader",
-    "r = PdfReader(io.BytesIO(sys.stdin.buffer.read()))",
-    "print('\\n'.join((p.extract_text() or '') for p in r.pages))",
-  ].join("; ");
-  return execFileSync(pyBin, ["-c", pyScript], { input: pdfBytes, encoding: "utf8" });
-}
 
 function sha256(val: string | Buffer): string {
   return createHash("sha256").update(val).digest("hex");
@@ -687,7 +676,10 @@ test("T64-1 (32-H / W06 / Z16): Active paid benchmark -> $10+$8x5 match order ->
   const b1 = await createActivePaidBenchmark(custA, {
     withParentOrder: true,
     codePrefix: "G64B1",
-    measurementSnapshot: { chest_width: 54.0, body_length: 70.0 },
+    measurementSnapshot: {
+      chest_width: { value: 540, unit: "mm", method: "calibrated_laser_tape", tolerance_plus: 10, tolerance_minus: 5 },
+      body_length: { value: 70, unit: "cm", method: "unstretched_tape_from_neckline" },
+    },
   });
 
   // 1. Place 5-sample reference_match order: 5*$5 base (2500) + $10 batch callout (1000) + 5*$8 match fee (4000) = 7500 cents
@@ -766,6 +758,18 @@ test("T64-1 (32-H / W06 / Z16): Active paid benchmark -> $10+$8x5 match order ->
   assert(goldenFacts.benchmark_deltas.some((d: { item_code: string; metric_key: string; delta: number }) =>
     d.item_code === recv5.itemCodes[2] && d.metric_key === "chest_width" && d.delta === 1.5,
   ));
+  const outside = goldenFacts.benchmark_deltas.find((d: { item_code: string; metric_key: string }) =>
+    d.item_code === recv5.itemCodes[2] && d.metric_key === "chest_width");
+  assert.deepEqual([outside.original_baseline_value, outside.baseline_unit, outside.baseline_value, outside.unit,
+    outside.tolerance_plus, outside.tolerance_minus, outside.comparison_status], [540, "mm", 54, "cm", 1, 0.5, "outside_tolerance"]);
+  const unverified = goldenFacts.benchmark_deltas.filter((d: { metric_key: string }) => d.metric_key === "body_length");
+  assert.equal(unverified.length, 5);
+  for (const row of unverified) {
+    assert.equal(row.comparison_status, "review_required");
+    assert.equal(row.review_reason, "method_unverified");
+    assert.equal(row.delta, null);
+    assert.equal(row.baseline_value, null);
+  }
   assert(goldenFacts.callout_events.some((ev: { task_id: string }) => ev.task_id === taskId));
 
   // 5. Render EN & ZH HTML + PDF -> SoD QA approve -> Atomic Publish
@@ -799,8 +803,8 @@ test("T64-1 (32-H / W06 / Z16): Active paid benchmark -> $10+$8x5 match order ->
 
   const enPdfBytes = (await inspectorA.client.fetchRaw(`/staff/reports/render-artifacts/${enPdfArtId}/download`, undefined, "GET", 200)).buffer;
   const zhPdfBytes = (await inspectorA.client.fetchRaw(`/staff/reports/render-artifacts/${zhPdfArtId}/download`, undefined, "GET", 200)).buffer;
-  const enPdfText = extractPdfText(enPdfBytes);
-  const zhPdfText = extractPdfText(zhPdfBytes);
+  const enPdfText = await extractPdfText(enPdfBytes);
+  const zhPdfText = await extractPdfText(zhPdfBytes);
   assert(enPdfText.includes(b1.benchmarkCode) && enPdfText.includes(recv5.itemCodes[2]) && enPdfText.includes("+1.5 cm"));
   assert(zhPdfText.includes(b1.benchmarkCode) && zhPdfText.includes(recv5.itemCodes[3]) && zhPdfText.includes("-1 cm"));
 

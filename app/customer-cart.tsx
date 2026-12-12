@@ -13,7 +13,7 @@ import { request, RequestError, Tag, useLoad } from "./ui";
 import { StructureQuestions } from "./structure-questions";
 import type { StructureQuestion, StructureQuoteStatus } from "../packages/core/pricing-engine";
 import type { CommerceVariant, VariantAllocations } from "../packages/core/commerce-variants";
-import type { PurchasedMeasurement } from "../packages/core/measurement-execution";
+import type { MeasurementSelection, PurchasedMeasurement } from "../packages/core/measurement-execution";
 
 type CatalogCategory = {
   slug: string;
@@ -47,6 +47,10 @@ type CatalogProductType = {
   applicable_module_codes: string[];
   standard_preset: Array<{ module_code: string; option_code: string; billing_unit: string }>;
   measurement_template_ready: boolean;
+  measurement_template_version_id?: string;
+  measurement_point_options?: Array<{
+    point_id: string; marker_code: string; name_en: string; name_zh: string; method_zh: string; method_en: string; unit: string;
+  }>;
   available_services: Array<"inspection" | "compare" | "reference_match">;
   reference_match_available: boolean;
 };
@@ -250,7 +254,8 @@ function fmtUsd(
 type CheckoutChannel = "stripe" | "paypal_manual";
 type ModuleCoverage = CartServiceGroup["module_coverages"][number];
 
-function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthorize, busy, locale, onSave, onCancel }: {
+function ModuleCoverageForm({ module, product, coverage, maxPieces, variants, canAuthorize, busy, locale, onSave, onCancel }: {
+  product?: CatalogProductType;
   module: CatalogModule;
   coverage: ModuleCoverage;
   maxPieces: number;
@@ -270,6 +275,26 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
   const [quantity, setQuantity] = useState(String(snapshot.coverage_mode === "percentage" ? snapshot.coverage_pct : coverage.coverage_qty));
   const [overlap, setOverlap] = useState(coverage.overlap_mode);
   const [extraPoints, setExtraPoints] = useState(String(snapshot.extra_points ?? 0));
+  const initialSelection = snapshot.measurement_selection as MeasurementSelection | undefined;
+  const [pointMode, setPointMode] = useState<"preset" | "specified" | "all">(initialSelection?.mode ?? "preset");
+  const [pointIds, setPointIds] = useState<string[]>(initialSelection?.point_ids ?? []);
+  const availablePoints = product?.measurement_point_options ?? [];
+  const measuring = module.code === "M02";
+  const named = measuring && pointMode !== "preset";
+  const selectedPoints = availablePoints.filter(point => pointMode === "all" || pointIds.includes(point.point_id));
+  const pack = [8, 5, 3].find(size => {
+    const rate = module.options[`points_${size}`];
+    return selectedPoints.length >= size && !!rate && !rate.manual_quote && Number.isSafeInteger(rate.unit_cents);
+  });
+  const selectedTier = named && pack ? `points_${pack}` : optionCode;
+  const additionalPoints = named ? selectedPoints.length - (pack ?? 0) : Number(extraPoints);
+  const extraRate = module.options.extra_point;
+  const extraPriceReady = !additionalPoints || (extraRate && !extraRate.manual_quote && Number.isSafeInteger(extraRate.unit_cents));
+  const pricePerItem = (module.options[selectedTier]?.unit_cents ?? 0) + additionalPoints * (extraRate?.unit_cents ?? 0);
+  const presetSize = Number(optionCode.replace("points_", ""));
+  const measurementReady = !measuring || Boolean(product?.measurement_template_version_id && extraPriceReady &&
+    Number.isInteger(additionalPoints) && additionalPoints >= 0 && additionalPoints <= 50 &&
+    (named ? pack : [3, 5, 8].includes(presetSize) && presetSize + additionalPoints <= availablePoints.length));
   const [photoRequests, setPhotoRequests] = useState<Array<{subject?: CommercialPhotoSubject; detail?: string}>>(
     Array.isArray(snapshot.photo_requests) ? snapshot.photo_requests : [],
   );
@@ -286,8 +311,8 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
   const photosReady = !isPhoto || (photoCount > 0 && Array.from({length:photoCount},(_,index) => photoRequests[index])
     .every(photo => photo?.subject && (photoPack || photo.detail?.trim())));
 
-  const fixedMeasurement = module.code === "M02" && ["points_3", "points_5", "points_8"].includes(optionCode);
-  const option = module.options[optionCode];
+  const fixedMeasurement = measuring && !named && ["points_3", "points_5", "points_8"].includes(optionCode);
+  const option = module.options[selectedTier];
   const unit = option?.billing_unit ?? module.billing_unit;
   const perItem = unit === "per_piece" || unit === "per_set";
   const percentage = perItem && mode === "percentage";
@@ -300,19 +325,23 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
 
   return <form className="form card flat" onSubmit={(event) => {
     event.preventDefault();
-    if (busy || !option || !photosReady || !videosReady || (byVariant && !variantTotal) || (option.requires_destructive_auth && !canAuthorize)) return;
-    const { coverage_pct: _previousPercentage, variant_allocations: _previousAllocation, extra_points: _previousExtraPoints, ...pricingSnapshot } = snapshot;
+    if (busy || !option || !photosReady || !videosReady || !measurementReady || (byVariant && !variantTotal) || (option.requires_destructive_auth && !canAuthorize)) return;
+    const { coverage_pct: _previousPercentage, variant_allocations: _previousAllocation, extra_points: _previousExtraPoints,
+      measurement_selection: _previousSelection, ...pricingSnapshot } = snapshot;
     onSave({
       ...coverage,
       overlap_mode: perItem ? overlap : "allow_overlap",
       coverage_qty: byVariant ? variantTotal : percentage ? Math.min(maxPieces, coverage.coverage_qty) : Number(quantity),
       pricing_snapshot: {
         ...pricingSnapshot,
-        option_code: optionCode,
+        option_code: selectedTier,
         coverage_mode: percentage ? "percentage" : "exact_count",
         ...(percentage ? { coverage_pct: Number(quantity) } : {}),
         ...(byVariant ? { variant_allocations: selectedVariants } : {}),
-        ...(fixedMeasurement && Number(extraPoints) > 0 ? { extra_points: Number(extraPoints) } : {}),
+        ...(measuring && additionalPoints > 0 ? { extra_points: additionalPoints } : {}),
+        ...(named ? { measurement_selection: {
+          mode: pointMode, point_ids: selectedPoints.map(point => point.point_id), template_version_id: product?.measurement_template_version_id,
+        } } : {}),
         ...(isVideo ? { video_requests:videoRequests.slice(0,videoCount).map(note => note.trim()) } : {}),
         ...(isPhoto ? { photo_requests: photoRequests.slice(0,photoCount).map(photo => ({
           subject:photo.subject, ...(photo.detail?.trim() ? { detail:photo.detail.trim() } : {}),
@@ -322,7 +351,14 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
     });
   }}>
     <div className="fields">
-      <label>{zh ? "检测选项" : "Inspection option"}
+      {measuring && <label>{zh ? "选择测量点位" : "Measurement scope"}
+        <select value={pointMode} disabled={busy} onChange={event => setPointMode(event.target.value as typeof pointMode)}>
+          <option value="preset">{zh ? "按标准组合" : "Standard package"}</option>
+          <option value="specified">{zh ? "自行指定点位" : "Choose specific points"}</option>
+          <option value="all">{zh ? `全部适用点位（${availablePoints.length} 点）` : `All applicable points (${availablePoints.length})`}</option>
+        </select>
+      </label>}
+      {!named && <label>{zh ? "检测选项" : "Inspection option"}
         <select value={optionCode} disabled={busy} onChange={event => {
           const code = event.target.value;
           const nextUnit = module.options[code]?.billing_unit ?? module.billing_unit;
@@ -334,7 +370,8 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
           setOptionCode(code);
         }}>
           {Object.entries(module.options)
-            .filter(([code,entry]) => (module.code !== "M02" || ["points_3", "points_5", "points_8"].includes(code)) &&
+            .filter(([code,entry]) => (!measuring || (["points_3", "points_5", "points_8"].includes(code) &&
+              !entry.manual_quote && Number(code.slice(7)) <= availablePoints.length)) &&
               (!isVideo || (entry.video_spec && !entry.manual_quote)))
             .map(([code, entry]) => (
             <option key={code} value={code} disabled={entry.requires_destructive_auth && !canAuthorize}>
@@ -342,7 +379,7 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
             </option>
           ))}
         </select>
-      </label>
+      </label>}
       {perItem && <label>{zh ? "覆盖方式" : "Coverage"}
         <select value={mode} disabled={busy} onChange={event => {
           setMode(event.target.value);
@@ -364,7 +401,7 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
           value={quantity} required disabled={busy} onChange={event => setQuantity(event.target.value)} />
       </label>}
       {fixedMeasurement && <label>{zh ? "每件追加测量点数" : "Extra measurement points per item"}
-        <input type="number" min={0} max={50} step={1} required value={extraPoints} disabled={busy}
+        <input type="number" min={0} max={Math.min(50, Math.max(0, availablePoints.length - presetSize))} step={1} required value={extraPoints} disabled={busy}
           onChange={event => setExtraPoints(event.target.value)} />
       </label>}
       {perItem && <label>{zh ? "选样方式" : "Sampling method"}
@@ -374,6 +411,37 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
         </select>
       </label>}
     </div>
+    {measuring && <fieldset className="field stack-xs">
+      <legend>{zh ? "逐件测量范围" : "Measurements per item"}</legend>
+      {named && <div className="fields">
+        {availablePoints.map(point => <label key={point.point_id} className="row" style={{ alignItems: "flex-start" }}>
+          {pointMode === "specified" && <input type="checkbox" checked={pointIds.includes(point.point_id)} disabled={busy}
+            onChange={event => {
+              const checked = event.target.checked;
+              setPointIds(current => checked ? [...current, point.point_id] : current.filter(id => id !== point.point_id));
+            }} />}
+          <span className="stack-xs">
+            <strong>{point.marker_code} · {zh ? point.name_zh : point.name_en} ({point.unit})</strong>
+            <small className="muted">{zh ? point.method_zh : point.method_en}</small>
+          </span>
+        </label>)}
+      </div>}
+      {!named && <p>{availablePoints.slice(0, presetSize + additionalPoints).map(point =>
+        zh ? point.name_zh : point.name_en).join(zh ? "、" : ", ")}</p>}
+      <p role="status" className="small">
+        {measurementReady ? <>
+          <strong>{zh ? `每件 ${named ? selectedPoints.length : presetSize + additionalPoints} 点` :
+            `${named ? selectedPoints.length : presetSize + additionalPoints} points per item`}</strong>
+          {" · "}{zh ? option.label_zh : option.label_en}
+          {additionalPoints > 0 && (zh ? ` + 另测 ${additionalPoints} 点 × ${fmtUsd(extraRate.unit_cents, locale)}`
+            : ` + ${additionalPoints} extra × ${fmtUsd(extraRate.unit_cents, locale)}`)}
+          {" · "}<strong>{fmtUsd(pricePerItem, locale)}{zh ? " / 件" : " per item"}</strong>
+        </> : named && selectedPoints.length < 3
+          ? (zh ? `已选 ${selectedPoints.length} 点。请选择至少 3 点，少于 3 点需人工核价。` :
+            `${selectedPoints.length} selected. Select at least 3 points or request a manual quote for fewer.`)
+          : (zh ? "当前点位组合无适用线上报价，请更换组合或申请人工核价。" : "No online rate for this selection. Choose another package or request a manual quote.")}
+      </p>
+    </fieldset>}
     {isVideo && <fieldset className="field stack-xs">
       <legend>{zh ? "逐段拍摄要求" : "Recording instructions by clip"}</legend>
       {Array.from({length:Math.max(0,videoCount)},(_,i) => <label key={i}>
@@ -423,7 +491,7 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
       </label>)}</div>
     </fieldset>}
     <div className="actions">
-      <button type="submit" className="button sm primary" disabled={busy || !option || !photosReady || (byVariant && !variantTotal)}>{zh ? "保存检测设置" : "Save inspection settings"}</button>
+      <button type="submit" className="button sm primary" disabled={busy || !option || !photosReady || !videosReady || !measurementReady || (byVariant && !variantTotal)}>{zh ? "保存检测设置" : "Save inspection settings"}</button>
       <button type="button" className="button sm" disabled={busy} onClick={onCancel}>{zh ? "取消" : "Cancel"}</button>
     </div>
   </form>;
@@ -935,7 +1003,7 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
     if (mod.code === "M01") return;
     const billingUnit = mod.options[mod.default_option]?.billing_unit ?? mod.billing_unit;
     const exists = grp.module_coverages.some((c) => c.module_code === mod.code);
-    if (["M09","M10"].includes(mod.code) && !exists) {
+    if (["M02","M09","M10"].includes(mod.code) && !exists) {
       setEditingModule(grp.id + ":" + mod.code);
       return;
     }
@@ -1195,7 +1263,9 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                   </li>)}
                 </ul>}
                 {!!g.measurement_execution?.points.length && <p className="small muted">
-                  {zh ? "测量点位" : "Measurement points"}{" · "}
+                  {g.measurement_execution.selection_mode === "specified" ? (zh ? "指定点位" : "Selected points")
+                    : g.measurement_execution.selection_mode === "all" ? (zh ? "全部适用点位" : "All applicable points")
+                      : (zh ? "测量点位" : "Measurement points")} ({g.measurement_execution.points.length}){" · "}
                   {g.measurement_execution.points.map(point => zh ? point.name_zh : point.name_en).join(zh ? "、" : ", ")}
                 </p>}
                 {g.line_items?.map((li) => (
@@ -2072,8 +2142,8 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                                 </button>}
                               </div>}
                             </div>
-                            {editingModule === key && <ModuleCoverageForm module={mod} coverage={activeCov ?? {
-                              module_code:mod.code, coverage_qty:1, overlap_mode:"allow_overlap", unit_cents:0, subtotal_cents:0,
+                            {editingModule === key && <ModuleCoverageForm module={mod} product={ptMeta} coverage={activeCov ?? {
+                              module_code:mod.code, coverage_qty:mod.code === "M02" ? grp.purchased_base_inspection_qty : 1, overlap_mode:"allow_overlap", unit_cents:0, subtotal_cents:0,
                               pricing_snapshot:{option_code:mod.default_option},
                             }}
                               maxPieces={grp.purchased_base_inspection_qty} canAuthorize={grp.customer_authorized_destructive}

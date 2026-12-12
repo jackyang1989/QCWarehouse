@@ -1,9 +1,9 @@
+import { extractPdfText } from "./_helpers/pdf-inspection";
 import { reportPhoto } from "./_helpers/report-photo";
 import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import http from "node:http";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
@@ -33,17 +33,6 @@ const { registerRuntimeObjectStorageProvider } = await import("../packages/core/
 const { registerTestAllowedStorageEndpointOrigin } = await import("../packages/core/storage-hub");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
 const { resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
-
-function extractPdfText(pdfBytes: Buffer): string {
-  const pyBin = existsSync(".venv/bin/python3") ? ".venv/bin/python3" : "python3";
-  const pyScript = [
-    "import sys, io",
-    "from pypdf import PdfReader",
-    "r = PdfReader(io.BytesIO(sys.stdin.buffer.read()))",
-    "print('\\n'.join((p.extract_text() or '') for p in r.pages))",
-  ].join("; ");
-  return execFileSync(pyBin, ["-c", pyScript], { input: pdfBytes, encoding: "utf8" });
-}
 
 function sha256(val: string | Buffer): string {
   return createHash("sha256").update(val).digest("hex");
@@ -690,7 +679,7 @@ test("T62-1 (32-F): Complete 3-sample compare E2E lifecycle -> delivery -> QR ve
   assert(htmlText.includes(`${allItemCodes[0]}: 51`), "Online HTML comparison matrix must render per-member value breakdown (P2 parity)");
   assert(htmlText.includes(`${allItemCodes[2]}: 52.5`), "Online HTML comparison matrix must render all members");
   const pdfBin = await inspectorA.client.fetchRaw(`/staff/reports/render-artifacts/${enPdfArt.render_artifact_id}/download`, undefined, "GET", 200);
-  const pdfText = extractPdfText(pdfBin.buffer);
+  const pdfText = await extractPdfText(pdfBin.buffer);
   assert(pdfText.includes("Sup-Alpha"), "Published comparison PDF must display supplier identities");
   assert(pdfText.includes("1.5 cm"), "Published comparison PDF must display spread diff");
 
@@ -857,7 +846,7 @@ test("T62-3 (T47/T48): Commerce-cart 3-to-2 exception conversion & independent R
   const enHtmlText2 = (
     await inspectorA.client.fetchRaw(`/staff/reports/render-artifacts/${enHtml2.render_artifact_id}/download`, undefined, "GET", 200)
   ).buffer.toString("utf8");
-  const enPdfText2 = extractPdfText(
+  const enPdfText2 = await extractPdfText(
     (await inspectorA.client.fetchRaw(`/staff/reports/render-artifacts/${enPdf2.render_artifact_id}/download`, undefined, "GET", 200)).buffer,
   );
   assert(enHtmlText2.includes("Translated Two-Sample Placket Alignment Verified"), "Translated side-by-side summary must appear in en-US HTML");
@@ -1024,7 +1013,7 @@ test("T62-4 (§07/T05/Z15 Guards): Cross-category block, missing-member block, m
     (m: { locale: string; artifact_kind: string }) => m.locale === "en-US" && m.artifact_kind === "pdf",
   );
   const szPdf = await inspectorA.client.fetchRaw(`/staff/reports/render-artifacts/${enSizeArt.render_artifact_id}/download`);
-  const szText = extractPdfText(szPdf.buffer);
+  const szText = await extractPdfText(szPdf.buffer);
   assert(szText.includes("natural size grading"), "Natural size variance disclaimer must render in EN comparison PDF");
   assert.equal(fWithEv.body.fact_version.facts.defects.length, 0, "Natural size grading must not be auto-recorded as defects");
 

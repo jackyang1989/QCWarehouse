@@ -106,6 +106,8 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("workspace.demoSwitchCustomer", "Switch to the demo customer account", "切换至演示客户账号"),
   entry("workspace.demoSwitchWarehouse", "Switch to the demo warehouse account", "切换至演示仓库账号"),
   entry("workspace.demoSwitchAdmin", "Switch to the demo administrator account", "切换至演示管理账号"),
+  entry("error.RETURN_RECEIPT_TIME_INVALID", "The return receipt time must be between physical handover and the current time.", "退件实收时间不能早于实物交接，也不能晚于当前时间。"),
+  entry("error.RETURN_STORAGE_REVIEW_REQUIRED", "Confirm responsibility, a published storage policy and the applicable tier before starting storage charges.", "请先核实退件责任、适用的已发布保管政策与计费档位，再开始计费。"),
   entry("error.AI_BUDGET_SCOPE_INVALID", "Choose an existing provider instance or a supported budget scope.", "请选择存在的供应商实例或系统支持的预算作用域。"),
   entry("error.CMS_TRANSLATION_REQUIRED", "Add the required copy before submitting this page.", "请补齐必要文案后再提交此页面。"),
   entry("workspace.demoNoteTitle", "Demo environment", "演示环境"),

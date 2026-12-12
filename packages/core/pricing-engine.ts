@@ -1,3 +1,4 @@
+import { measurementSelectionSchema, parseMeasurementSelection, resolvePurchasedMeasurement, type PurchasedMeasurement } from "./measurement-execution";
 import { commercialVideoSpecSchema } from "./commercial-video";
 import { z } from "zod";
 import type { DB } from "../db";
@@ -263,6 +264,7 @@ export const moduleSelectionSchema = z.object({
   coverage_qty: z.number().int().min(1).max(10_000).optional(),
   coverage_pct: z.number().min(0.1).max(100).optional(),
   extra_points: z.number().int().min(1).max(50).optional(),
+  measurement_selection: measurementSelectionSchema.optional(),
 });
 
 export const quoteRequestSchema = z.object({
@@ -315,6 +317,7 @@ export type CompiledTaskPlan = {
   golden_sample_call_batches: number;
   golden_sample_match_count: number;
   golden_sample_archive_count: number;
+  measurement_execution?: PurchasedMeasurement;
   module_coverages: { module_code: string; option_code: string; task_count: number; billing_unit: string }[];
 };
 
@@ -476,6 +479,12 @@ export function calculateUnifiedQuote(
   const seenPrimaryModuleCodes = new Set<string>();
   const seenExactOptionKeys = new Set<string>();
 
+  const measurementRequests = req.modules.filter(m => m.measurement_selection !== undefined);
+  if (measurementRequests.length) {
+    guard(measurementRequests.length === 1 && measurementRequests[0].module_code === "M02" &&
+      req.modules.filter(m => m.module_code === "M02").length === 1, "MEASUREMENT_SCOPE_UNAVAILABLE",
+      "Choose one measurement tier and include all additional points on that same line.", 422);
+  }
   for (const sel of req.modules) {
     if (sel.module_code === "M01") {
       // §06/§43: M01 is bundled into base unit inspection rate; deduplicate cleanly without double-charging
@@ -495,6 +504,18 @@ export function calculateUnifiedQuote(
     const optCode = sel.option_code ?? modDef.default_option;
     const optDef = modDef.options[optCode];
     guard(optDef, "INVALID_MODULE_OPTION", `Option '${optCode}' not found on module '${sel.module_code}'.`, 422);
+
+    if (sel.measurement_selection) {
+      const selection = parseMeasurementSelection(sel.measurement_selection)!;
+      const count = selection.point_ids.length;
+      const extras = sel.extra_points ?? 0;
+      const extraOption = modDef.options.extra_point;
+      guard(["points_3", "points_5", "points_8"].includes(optCode) && count === Number(optCode.slice(7)) + extras &&
+        !optDef.manual_quote && Number.isSafeInteger(optDef.unit_cents) && ["per_piece", "per_set"].includes(optDef.billing_unit ?? modDef.billing_unit) &&
+        (!extras || (extraOption && !extraOption.manual_quote && Number.isSafeInteger(extraOption.unit_cents) &&
+          (extraOption.billing_unit ?? "per_measurement_point") === "per_measurement_point")),
+        "MEASUREMENT_SCOPE_UNAVAILABLE", "The approved tier and priced extras must cover exactly the selected points.", 422);
+    }
 
     const exactKey = `${sel.module_code}:${optCode}`;
     guard(!seenExactOptionKeys.has(exactKey), "MODULE_CONFLICT", `Duplicate module option '${exactKey}'.`, 422);
@@ -1910,6 +1931,15 @@ export async function createUnifiedQuote(db: DB, actor: Actor | null, rawInput: 
   const resolvedOrgId = actor?.kind === "customer" ? actor.org : callerIsStaff ? (req.org_id ?? null) : null;
   const effectiveReq = { ...req, org_id: resolvedOrgId ?? undefined };
   const calc = calculateUnifiedQuote(bookSnap, catalogCtx, effectiveReq, { callerIsStaff });
+  const namedPoints = effectiveReq.modules.find(module => module.measurement_selection);
+  if (namedPoints) {
+    const tier = calc.line_items.find(item => item.module_code === "M02" && item.option_code !== "extra_point");
+    guard(tier?.option_code && (req.service_type === "inspection" || tier.quantity === req.base_qty),
+      "MEASUREMENT_SCOPE_UNAVAILABLE", "A comparison requires identical measurements on every new sample.", 422);
+    calc.compiled_task_plan.measurement_execution = await resolvePurchasedMeasurement(
+      db, req.product_type_code, tier.option_code, namedPoints.extra_points ?? 0, namedPoints.measurement_selection,
+    );
+  }
   const unpricedStructure = calc.structure_quote_status !== null && calc.structure_quote_status !== "eligible";
   const unpricedVideo = effectiveReq.modules.some(module => module.module_code === "M10");
 

@@ -7,10 +7,10 @@ import {
 } from "./label-templates";
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
-import { Problem, audit, event, guard, one, revision, role, uuid, type Actor } from "./common";
+import { Problem, audit, event, guard, one, revision, role, type Actor } from "./common";
 import { validCarrier, waybill } from "./intake";
 import { correctStaffTracking } from "./logistics";
-import { resolveActivePublishedPolicySnapshot } from "./ordinary-storage";
+import { approvedReturnRate, lockReturnStorageTerms, openReviewedReturnSegment } from "./ordinary-storage";
 import { evaluateOutboundJobReleaseEligibility } from "./outbound-packing";
 import { recordPostClosureEventInternal } from "./post-closure-events";
 import { assertZonePurpose, requireSpace } from "./storage";
@@ -114,7 +114,7 @@ export const receiveShipmentReturnSchema = z.object({
   item_ids: z.array(z.string().uuid()).min(1).max(200),
   evidence_ids: z.array(z.string().uuid()).min(1).max(20),
   location_id: z.string().uuid(),
-  received_at: z.string().datetime().optional(),
+  received_at: z.string().datetime({ offset: true }).refine((v) => Number.isFinite(Date.parse(v))).optional(),
   return_carrier_code: z.string().trim().min(1).max(40).optional(),
   return_tracking_no: z.string().trim().min(5).max(80).optional(),
   responsibility: z.enum(RETURN_RESPONSIBILITIES).default("pending_review"),
@@ -150,20 +150,6 @@ function sanitizeDispatchForRole(row: Record<string, unknown>, includeCost: bool
   delete copy.cost_ledger_entry_id;
   delete copy.cost_voucher_media_ids;
   return copy;
-}
-
-async function resolveCustomerNotificationUserId(db: DB, orgId: string, fallbackUserId?: string | null): Promise<string | null> {
-  const member = (
-    await db.query<{ user_id: string }>(
-      `SELECT user_id
-       FROM memberships
-       WHERE org_id = $1
-       ORDER BY (role = 'owner') DESC, user_id ASC
-       LIMIT 1`,
-      [orgId],
-    )
-  ).rows[0];
-  return member?.user_id ?? fallbackUserId ?? null;
 }
 
 async function validateAndBindMediaAssets(
@@ -1809,32 +1795,15 @@ async function executeHandoverCartonByScan(
     job_id: jobId,
     carton_id: cartonId,
     batch_completed: allBatchItemsHandedOver,
+    job_code: job.job_code,
+    carton_no: carton.carton_no,
+    carrier_code: carrierCode,
+    tracking_no: trackingNorm,
+    item_count: cartonItems.length,
+    partial_handover: !allBatchItemsHandedOver,
   });
 
-  const notifyUserId = await resolveCustomerNotificationUserId(db, job.org_id);
-  if (notifyUserId) {
-    await db.query(
-      `INSERT INTO notifications (id, user_id, template, locale, payload, dedupe_key)
-       VALUES ($1, $2, 'shipment.handed_over', 'en', $3::jsonb, $4)
-       ON CONFLICT (dedupe_key) DO NOTHING`,
-      [
-        uuid(),
-        notifyUserId,
-        canonicalJson({
-          shipment_id: shipment.id,
-          job_id: jobId,
-          job_code: job.job_code,
-          carton_no: carton.carton_no,
-          carrier_code: carrierCode,
-          tracking_no: trackingNorm,
-          item_count: cartonItems.length,
-          partial_handover: !allBatchItemsHandedOver,
-        }),
-        `shipment_handed_over:${shipment.id}`,
-      ],
-    );
-  }
-
+  // Only the transactional outbox delivers notifications (including recipient locale and retry deduplication).
   const canCost = await resolveCanReadCost(db, actor);
   return {
     ok: true,
@@ -2047,6 +2016,7 @@ export async function receiveRejectedShipmentReturn(
 ) {
   await requireStaffPermission(db, actor, "logistics.handover");
   const parsed = receiveShipmentReturnSchema.parse(rawInput ?? {});
+  if (parsed.responsibility === "customer") await requireStaffPermission(db, actor, "storage.clock_manage");
   guard(
     (!parsed.return_carrier_code && !parsed.return_tracking_no) ||
       (Boolean(parsed.return_carrier_code) && Boolean(parsed.return_tracking_no)),
@@ -2055,7 +2025,6 @@ export async function receiveRejectedShipmentReturn(
     422,
   );
 
-  const receivedAtIso = parsed.received_at ?? new Date().toISOString();
   const shMeta = (
     await db.query<{
       batch_id: string;
@@ -2066,7 +2035,10 @@ export async function receiveRejectedShipmentReturn(
       tracking_norm: string | null;
     }>(
       `SELECT s.batch_id, b.org_id,
-              COALESCE(d.warehouse_id, j.warehouse_id) AS warehouse_id,
+              COALESCE(d.warehouse_id, j.warehouse_id, (
+                SELECT p.warehouse_id FROM shipment_items si JOIN warehouse_items w ON w.id = si.item_id
+                JOIN packages p ON p.id = w.package_id WHERE si.shipment_id = s.id LIMIT 1
+              )) AS warehouse_id,
               COALESCE(d.job_id, j.id) AS job_id,
               d.carton_id,
               s.tracking_norm
@@ -2138,10 +2110,10 @@ export async function receiveRejectedShipmentReturn(
       await db.query<{ id: string; return_tracker_id: string | null; return_tracking_norm: string | null; reintake_clock_ids: string[] }>(
         `SELECT id, return_tracker_id, return_tracking_norm, reintake_clock_ids
          FROM outbound_shipment_return_receipts
-         WHERE shipment_id = $1
-         ORDER BY created_at DESC
+         WHERE shipment_id = $1 AND returned_item_ids && $2::uuid[]
+         ORDER BY created_at DESC, id DESC
          LIMIT 1`,
-        [shipmentId],
+        [shipmentId, parsed.item_ids],
       )
     ).rows[0];
     return {
@@ -2157,14 +2129,30 @@ export async function receiveRejectedShipmentReturn(
     };
   }
 
+  // Check actual intakes only; a replay must return the original immutable fact.
+  // PostgreSQL compares instants, including offsets and sub-millisecond handovers.
+  const receiptTime = await one<{ received_at: string; handed_at: string; is_valid: boolean }>(db,
+    `WITH times AS MATERIALIZED (
+       SELECT clock_timestamp() AS recorded_at, GREATEST(s.shipped_at, d.handed_over_at) AS handed_at
+       FROM shipments s LEFT JOIN outbound_carton_dispatches d ON d.shipment_id = s.id WHERE s.id = $1
+     )
+     SELECT COALESCE($2::timestamptz, recorded_at)::text AS received_at, handed_at::text,
+            COALESCE($2::timestamptz, recorded_at) BETWEEN handed_at AND recorded_at AS is_valid FROM times`,
+    [shipmentId, parsed.received_at ?? null]);
+  guard(receiptTime.is_valid, "RETURN_RECEIPT_TIME_INVALID",
+    "The return receipt time must be between physical handover and the current time.", 422);
+  const receivedAtIso = receiptTime.received_at;
   const targetLoc = (
-    await db.query<{ id: string; warehouse_id: string }>(
-      `SELECT id, warehouse_id FROM storage_locations WHERE id = $1 FOR UPDATE`,
+    await db.query<{ id: string; warehouse_id: string | null; frozen: boolean }>(
+      `SELECT id, warehouse_id, frozen FROM storage_locations WHERE id = $1 FOR UPDATE`,
       [parsed.location_id],
     )
   ).rows[0];
   guard(targetLoc, "NOT_FOUND", `Storage location '${parsed.location_id}' not found.`, 404);
   await assertWarehouseAccess(db, actor, targetLoc.warehouse_id);
+  guard(!targetLoc.frozen, "LOCATION_INACTIVE", "The return location is frozen.", 409);
+  guard(targetLoc.warehouse_id || (!shMeta.job_id && parsed.responsibility === "pending_review"),
+    "LOCATION_WAREHOUSE_MISMATCH", "A warehouse is required before confirming return responsibility.", 409);
   if (shMeta.warehouse_id) {
     guard(
       targetLoc.warehouse_id === shMeta.warehouse_id,
@@ -2208,8 +2196,9 @@ export async function receiveRejectedShipmentReturn(
     await lockKey(db, `waybill:${returnTrackingNorm}`);
     const dupTracker = (
       await db.query(
-        `SELECT 1 FROM tracking_records WHERE closed_at IS NULL AND carrier_code = $1 AND tracking_norm = $2`,
-        [returnCarrierCode, returnTrackingNorm],
+        `SELECT 1 FROM tracking_records WHERE closed_at IS NULL AND carrier_code = $1 AND tracking_norm = $2
+           AND NOT (shipment_id IS NOT DISTINCT FROM $3 AND direction = 'carrier_return')`,
+        [returnCarrierCode, returnTrackingNorm, shipmentId],
       )
     ).rowCount;
     const dupCartonDispatch = (
@@ -2287,9 +2276,6 @@ export async function receiveRejectedShipmentReturn(
     }
   }
 
-  const activePolicy = await resolveActivePublishedPolicySnapshot(db, "ORDINARY-DEFAULT");
-  const freeDays = Number(activePolicy.ordinary_free_days ?? 15);
-  const reintakeClockStatus = parsed.responsibility === "platform" ? "paused_platform" : "free_active";
   const reintakeClockIds: string[] = [];
 
   for (const item of fresh) {
@@ -2299,13 +2285,30 @@ export async function receiveRejectedShipmentReturn(
       [shipmentId, item.item_id, receivedAtIso, actor.id, parsed.location_id, evidenceIds],
     );
 
-    const freeUntilTs = (
-      await one<{ until_at: string }>(
-        db,
-        `SELECT ($1::timestamptz + make_interval(days => $2))::text AS until_at`,
-        [receivedAtIso, freeDays],
-      )
-    ).until_at;
+    // Legacy handovers did not always close their live storage clock. Seal that
+    // interval at the recorded handover, never at the later return or by editing a stopped clock.
+    const stale = (await db.query<{ id: string; status: string; valid: boolean }>(
+      `SELECT id, status, free_started_at <= $2::timestamptz AS valid FROM storage_custody_clocks
+       WHERE warehouse_item_id = $1 AND status NOT IN ('dispatched_stopped', 'cancelled_stopped') FOR UPDATE`,
+      [item.item_id, receiptTime.handed_at])).rows[0];
+    if (stale) {
+      guard(stale.valid && !shMeta.carton_id, "STORAGE_CLOCK_INVALID_STATE", "Conflicting custody interval.", 409);
+      await db.query(`UPDATE storage_billing_segments SET effective_to = GREATEST(effective_from, $2::timestamptz)
+        WHERE clock_id = $1 AND effective_to IS NULL`, [stale.id, receiptTime.handed_at]);
+      await db.query(`UPDATE storage_custody_clocks SET status = 'dispatched_stopped', stopped_at = $2,
+        stop_reason = 'legacy_handover_verified_at_return', paused_started_at = NULL, paused_responsibility = NULL, updated_at = now()
+        WHERE id = $1`, [stale.id, receiptTime.handed_at]);
+      await db.query(`INSERT INTO storage_clock_events (clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
+          responsibility, effective_at, actor_id, reason, metadata)
+        VALUES ($1,$2,$3,'stop_dispatched',$4,'dispatched_stopped','system',$5,$6,'Verified previous handover at return',$7::jsonb)`,
+        [stale.id, shMeta.org_id, item.item_id, stale.status, receiptTime.handed_at, actor.id, canonicalJson({ shipment_id: shipmentId })]);
+    }
+    const terms = await lockReturnStorageTerms(db, item.item_id, item.order_line_id, receivedAtIso);
+    const rate = parsed.responsibility === "customer" ? approvedReturnRate(terms) : null;
+    const status = rate ? "free_active" : parsed.responsibility === "platform" ? "paused_platform" : "paused_manual_quote";
+    const freeUntilTs = (await one<{ until_at: string }>(db,
+      `SELECT ((($1::timestamptz AT TIME ZONE $3) + make_interval(days => $2)) AT TIME ZONE $3)::text AS until_at`,
+      [receivedAtIso, terms.free_days, terms.timezone])).until_at;
 
     await db.query(
       `UPDATE warehouse_items
@@ -2314,7 +2317,7 @@ export async function receiveRejectedShipmentReturn(
            storage_until = $3::timestamptz,
            revision = revision + 1
        WHERE id = $1`,
-      [item.item_id, parsed.location_id, freeUntilTs],
+      [item.item_id, parsed.location_id, rate ? freeUntilTs : null],
     );
     await db.query(
       `INSERT INTO storage_events (item_id, to_location_id, action, operator_id)
@@ -2322,94 +2325,39 @@ export async function receiveRejectedShipmentReturn(
       [item.item_id, parsed.location_id, actor.id],
     );
 
-    // Ensure no live clock exists (historical dispatched_stopped clock remains untouched!)
-    const liveExisting = (
-      await db.query<{ id: string }>(
-        `SELECT id FROM storage_custody_clocks
-         WHERE warehouse_item_id = $1 AND status NOT IN ('dispatched_stopped', 'cancelled_stopped')
-         LIMIT 1`,
-        [item.item_id],
-      )
-    ).rows[0];
-    if (!liveExisting) {
-      const rateSchedule = activePolicy.rate_schedule;
-      const unitRateCents = Number(rateSchedule?.standard_apparel_cents ?? 50);
-      const currency = rateSchedule?.currency === "CNY" ? "CNY" : "USD";
-      const clock = await one<{ id: string }>(
-        db,
-        `INSERT INTO storage_custody_clocks (
-           org_id, warehouse_item_id, order_id, order_line_id, clock_kind, status,
-           policy_version_id, locked_policy_snapshot, policy_timezone, free_window_days,
-           free_started_at, free_until_at, paused_started_at, paused_responsibility
-         ) VALUES (
-           $1, $2, $3, $4, 'return_reintake', $5,
-           $6, $7::jsonb, $8, $9,
-           $10::timestamptz, $11::timestamptz, $12::timestamptz, $13
-         )
-         RETURNING id`,
-        [
-          shMeta.org_id,
-          item.item_id,
-          item.order_id,
-          item.order_line_id,
-          reintakeClockStatus,
-          activePolicy.policy_version_id ?? null,
-          canonicalJson({
-            policy_version_id: activePolicy.policy_version_id,
-            policy_version: activePolicy.semantic_version,
-            free_days: freeDays,
-            bulk_free_days: activePolicy.bulk_free_days,
-            waiting_default_days: activePolicy.waiting_default_days,
-            statement_cycle_days: activePolicy.statement_cycle_days,
-            timezone: activePolicy.timezone,
-            rate_schedule: activePolicy.rate_schedule,
-            reminder_schedule: activePolicy.reminder_schedule,
-          }),
-          activePolicy.timezone ?? "Asia/Shanghai",
-          freeDays,
-          receivedAtIso,
-          freeUntilTs,
-          parsed.responsibility === "platform" ? receivedAtIso : null,
-          parsed.responsibility === "platform" ? "platform" : null,
-        ],
-      );
-      await db.query(
-        `INSERT INTO storage_billing_segments (
-           clock_id, org_id, warehouse_item_id, billing_mode, tier_code,
-           unit_rate_cents, quantity_units, currency, effective_from, change_reason, created_by
-         ) VALUES ($1,$2,$3,'per_item','standard_apparel',$4,1,$5,$6::timestamptz,'return_reintake_initial',$7)`,
-        [clock.id, shMeta.org_id, item.item_id, unitRateCents, currency, receivedAtIso, actor.id],
-      );
-      await db.query(
-        `INSERT INTO storage_clock_events (
-           clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
-           responsibility, effective_at, free_until_after, actor_id, reason
-         ) VALUES (
-           $1,$2,$3,'return_reintake_started',NULL,$4,$5,$6::timestamptz,$7::timestamptz,$8,$9
-         )`,
-        [
-          clock.id,
-          shMeta.org_id,
-          item.item_id,
-          reintakeClockStatus,
-          parsed.responsibility === "platform" ? "platform" : parsed.responsibility === "customer" ? "customer" : "system",
-          receivedAtIso,
-          freeUntilTs,
-          actor.id,
-          parsed.return_reason,
-        ],
-      );
-      reintakeClockIds.push(clock.id);
-    }
+    const clock = await one<{ id: string; org_id: string; warehouse_item_id: string }>(db,
+      `INSERT INTO storage_custody_clocks (
+         org_id, warehouse_item_id, order_id, order_line_id, clock_kind, status,
+         policy_version_id, locked_policy_snapshot, policy_timezone, free_window_days,
+         free_started_at, free_until_at, paused_started_at, paused_responsibility
+       ) VALUES (
+         $1, $2, $3, $4, 'return_reintake', $5, $6, $7::jsonb, $8, $9,
+         $10::timestamptz, $11::timestamptz, $12::timestamptz, $13
+       ) RETURNING id, org_id, warehouse_item_id`,
+      [shMeta.org_id, item.item_id, item.order_id, item.order_line_id, status,
+       terms.policy_version_id, canonicalJson({ ...terms, responsibility: parsed.responsibility }), terms.timezone, terms.free_days,
+       receivedAtIso, freeUntilTs, rate ? null : receivedAtIso, parsed.responsibility === "platform" ? "platform" : null]);
+    if (rate) await openReviewedReturnSegment(db, clock, rate, receivedAtIso, actor.id);
+    await db.query(
+      `INSERT INTO storage_clock_events (
+         clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
+         responsibility, effective_at, free_until_after, actor_id, reason, metadata
+       ) VALUES ($1,$2,$3,$4,NULL,$5,$6,$7::timestamptz,$8::timestamptz,$9,left($10,500),$11::jsonb)`,
+      [clock.id, shMeta.org_id, item.item_id, rate ? "return_reintake_started" : "return_reintake_held", status,
+       parsed.responsibility === "platform" ? "platform" : parsed.responsibility === "customer" ? "customer" : "system",
+       receivedAtIso, rate ? freeUntilTs : null, actor.id, parsed.return_reason,
+       canonicalJson({ shipment_id: shipmentId, responsibility: parsed.responsibility, policy_version_id: terms.policy_version_id,
+         tier_code: terms.tier_code, customer_billing_eligible: Boolean(rate) })]);
+    reintakeClockIds.push(clock.id);
   }
 
   await db.query(
     `UPDATE shipments
      SET revision = revision + 1,
          state = CASE WHEN $2 THEN 'returned' ELSE state END,
-         returned_at = CASE WHEN $2 THEN $3::timestamptz ELSE returned_at END
+         returned_at = CASE WHEN $2 THEN (SELECT max(received_at) FROM shipment_return_items WHERE shipment_id = $1) ELSE returned_at END
      WHERE id = $1`,
-    [shipmentId, complete, receivedAtIso],
+    [shipmentId, complete],
   );
 
   if (complete && shMeta.carton_id) {
@@ -2423,8 +2371,11 @@ export async function receiveRejectedShipmentReturn(
     );
   }
 
-  const whId = shMeta.warehouse_id ?? (await one<{ warehouse_id: string }>(db, `SELECT warehouse_id FROM storage_locations WHERE id = $1`, [parsed.location_id])).warehouse_id;
-  const receipt = await one<{ id: string }>(
+  // Legacy parcels can predate the warehouse master entirely. Never invent a
+  // warehouse for those records: shipment_return_items remains the receipt and
+  // the review stays non-billable until warehouse ownership can be proven.
+  const whId = shMeta.warehouse_id ?? targetLoc.warehouse_id;
+  const receipt = whId ? await one<{ id: string }>(
     db,
     `INSERT INTO outbound_shipment_return_receipts (
        shipment_id, carton_id, job_id, batch_id, org_id, warehouse_id,
@@ -2457,9 +2408,9 @@ export async function receiveRejectedShipmentReturn(
       receivedAtIso,
       actor.id,
     ],
-  );
+  ) : { id: null };
 
-  if (shMeta.job_id) {
+  if (shMeta.job_id && whId) {
     await insertHandoverScanLog(db, {
       jobId: shMeta.job_id,
       batchId: sh.batch_id,
@@ -2476,6 +2427,10 @@ export async function receiveRejectedShipmentReturn(
 
   await audit(db, actor, "receive_return", "shipments", shipmentId, {
     receipt_id: receipt.id,
+    received_at: receivedAtIso,
+    original_handover_at: receiptTime.handed_at,
+    time_source: parsed.received_at ? "staff_recorded" : "server_clock",
+    reason: parsed.return_reason,
     count: fresh.length,
     return_carrier_code: returnCarrierCode,
     return_tracking_norm: returnTrackingNorm,
@@ -2498,8 +2453,8 @@ export async function receiveRejectedShipmentReturn(
         orgId: shMeta.org_id,
         eventKind: "shipment_return_reintake",
         affectedDimensions: ["physical_custody", "shipment", "after_sales"],
-        sourceEntityType: "outbound_shipment_return_receipt",
-        sourceEntityId: receipt.id,
+        sourceEntityType: receipt.id ? "outbound_shipment_return_receipt" : "shipment_return",
+        sourceEntityId: receipt.id ?? shipmentId,
         reopenedScope: "disposition_only",
         summary: `Rejected outbound shipment (${sh.tracking_norm ?? shipmentId}) returned to warehouse custody (${parsed.return_reason}).`,
         actorId: actor.id,
@@ -2512,31 +2467,11 @@ export async function receiveRejectedShipmentReturn(
     item_ids: fresh.map((f) => f.item_id),
     return_tracker_id: returnTrackerId,
     responsibility: parsed.responsibility,
+    outbound_tracking_no: sh.tracking_norm,
+    return_carrier_code: returnCarrierCode,
+    return_tracking_no: returnTrackingNorm,
+    returned_item_count: fresh.length,
   });
-
-  const notifyUserId = await resolveCustomerNotificationUserId(db, shMeta.org_id);
-  if (notifyUserId) {
-    await db.query(
-      `INSERT INTO notifications (id, user_id, template, locale, payload, dedupe_key)
-       VALUES ($1, $2, 'shipment.return_received', 'en', $3::jsonb, $4)
-       ON CONFLICT (dedupe_key) DO NOTHING`,
-      [
-        uuid(),
-        notifyUserId,
-        canonicalJson({
-          shipment_id: shipmentId,
-          receipt_id: receipt.id,
-          outbound_tracking_no: sh.tracking_norm,
-          return_carrier_code: returnCarrierCode,
-          return_tracking_no: returnTrackingNorm,
-          returned_item_count: fresh.length,
-          responsibility: parsed.responsibility,
-          reason: parsed.return_reason,
-        }),
-        `shipment_return_received:${receipt.id}`,
-      ],
-    );
-  }
 
   return {
     shipment_id: shipmentId,

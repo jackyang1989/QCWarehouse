@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
@@ -27,6 +28,7 @@ const { pool, transaction } = await import("../packages/db");
 const { seedAuthoritativeChinaRegions } = await import("../packages/core/regions-seed");
 const { reconcileStripeSecondaryBillingWebhook } = await import("../packages/core/unified-receivables");
 const { consumeTrackingCallback } = await import("../packages/core/logistics");
+const { runStorageAccrualAndReminderCycle } = await import("../packages/core/ordinary-storage");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
 const { encryptSecret } = await import("../packages/core/auth");
 
@@ -191,19 +193,25 @@ async function createOrderWithItems(args: {
   orderState: "report_ready" | "action_pending";
   tag: string;
   startLiveStorageClocks?: boolean;
+  storageSnapshot?: Record<string, unknown>;
+  categorySlug?: string;
 }) {
   const orderId = randomUUID();
   const lineId = randomUUID();
   const pkgId = randomUUID();
   await pool.query(
-    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at)
-     VALUES ($1, $2, $3, $4, $5, 1, 8800, 'USD', now())`,
-    [orderId, args.orgId, args.userId, `QW66${args.tag}${randomUUID().replace(/-/g, "").slice(0, 5).toUpperCase()}`, args.orderState],
+    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, commercial_snapshot)
+     VALUES ($1, $2, $3, $4, $5, 1, 8800, 'USD', now(), $6::jsonb)`,
+    [orderId, args.orgId, args.userId, `QW66${args.tag}${randomUUID().replace(/-/g, "").slice(0, 5).toUpperCase()}`, args.orderState, JSON.stringify({ storage_policy_snapshot: args.storageSnapshot })],
   );
+  const template = args.categorySlug ? (await pool.query(
+    `SELECT ot.offer_id, ot.category_id, ot.template_version_id FROM offer_templates ot
+     JOIN categories c ON c.id = ot.category_id JOIN template_versions t ON t.id = ot.template_version_id
+     WHERE c.slug = $1 AND t.template_key = $1 || '-shadow'`, [args.categorySlug])).rows[0] : tplRef;
   await pool.query(
     `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
      VALUES ($1, $2, $3, $4, $5, $6, $7, '{}'::jsonb, '{}'::jsonb)`,
-    [lineId, args.orgId, orderId, tplRef.offer_id, tplRef.category_id, tplRef.template_version_id, args.count],
+    [lineId, args.orgId, orderId, template.offer_id, template.category_id, template.template_version_id, args.count],
   );
   await pool.query(
     `INSERT INTO packages (id, code, org_id, warehouse_id, location_id, received_by, received_at, state, outer_condition, unpack_status)
@@ -330,9 +338,10 @@ async function payObligationsViaStripe(customer: Client, obligationIds: string[]
     id: `evt_w66_${randomUUID()}`,
     created: Math.floor(Date.now() / 1000),
     type: "checkout.session.completed",
+    livemode: false,
     data: {
       object: {
-        id: `cs_w66_${randomUUID()}`,
+        id: String(chk.body.intent.provider_ref),
         payment_status: "paid",
         amount_total: amountCents,
         currency: "usd",
@@ -1369,4 +1378,214 @@ test("T66-5 (RBAC / SHP-04 / DB-55000): Unauthorized role/warehouse blocks, disa
     () => pool.query(`DELETE FROM outbound_shipment_return_receipts WHERE shipment_id = $1`, [ho.body.shipment_id]),
     (e: { code?: string }) => e.code === "55000",
   );
+});
+
+async function shipReturnFixture(tag: string, count = 1, storageSnapshot?: Record<string, unknown>, categorySlug?: string) {
+  const order = await createOrderWithItems({
+    orgId: custA.orgId, userId: custA.userId, count, orderState: "report_ready",
+    tag, startLiveStorageClocks: true, storageSnapshot, categorySlug,
+  });
+  const packed = await consolidateAndPackCartons({ customer: custA, itemGroups: [order.itemIds], itemCodes: order.itemCodes });
+  await payObligationsViaStripe(custA.client, packed.receivableIds);
+  const carton = packed.cartons[0]!;
+  const ho = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/cartons/${carton.id}/handover`, {
+    scanned_carton_code: carton.internal_label_code, carrier_code: "zto", tracking_no: `ZTO66OUT${tag}`,
+    evidence_ids: [await createReadyMedia("dispatch", whAdmin1.userId)],
+  });
+  const shipmentId = String(ho.body.shipment_id);
+  const path = `/staff/shipments/${shipmentId}/return-received`;
+  const shipment = (await pool.query("SELECT shipped_at, revision FROM shipments WHERE id = $1", [shipmentId])).rows[0];
+  const payload = {
+    revision: shipment.revision, item_ids: order.itemIds, location_id: locReturnId,
+    return_reason: "Return label and dock receipt confirmed", evidence_ids: [await createReadyMedia("dispatch", whAdmin1.userId)],
+  };
+  return { ...order, path, shipmentId, jobId: packed.jobId, payload, shippedAt: shipment.shipped_at as Date };
+}
+
+test("T66-6 QC-AUD-024: reject impossible receipt instants atomically, allow zoned backfill, preserve the correct partial receipt on replay", async () => {
+  const f = await shipReturnFixture("TS06", 2);
+  const first = { ...f.payload, item_ids: [f.itemIds[0]], return_carrier_code: "zto", return_tracking_no: "ZTO66RETTS06" };
+  const invalid = [new Date(f.shippedAt.getTime() - 1000).toISOString(), new Date(Date.now() + 86_400_000).toISOString()];
+  for (const received_at of invalid) {
+    const res = await whAdmin1.client.fetch(f.path, { ...first, received_at }, "POST", 422);
+    assert.equal(res.body.error.code, "RETURN_RECEIPT_TIME_INVALID");
+    const legacy = await whAdmin1.client.fetch(f.path.replace("return-received", "receive-return"), {
+      ...f.payload, received_at, return_reason: undefined,
+    }, "POST", 422);
+    assert.equal(legacy.body.error.code, "RETURN_RECEIPT_TIME_INVALID");
+  }
+  await whAdmin2.client.fetch(f.path, first, "POST", 403);
+  await inspectorStaff.client.fetch(f.path, first, "POST", 403);
+  await whAdmin1.client.fetch(f.path, { ...first, return_reason: " " }, "POST", 422);
+  const before = (await pool.query(
+    `SELECT s.revision, s.state, s.returned_at, m.shipment_id,
+       (SELECT count(*)::int FROM shipment_return_items WHERE shipment_id = s.id) AS item_count,
+       (SELECT count(*)::int FROM tracking_records WHERE shipment_id = s.id AND direction = 'carrier_return') AS trackers,
+       (SELECT count(*)::int FROM outbound_shipment_return_receipts WHERE shipment_id = s.id) AS receipts,
+       (SELECT count(*)::int FROM audit_events WHERE action = 'receive_return' AND entity_id = s.id) AS audits
+     FROM shipments s JOIN media_assets m ON m.id = $2 WHERE s.id = $1`, [f.shipmentId, first.evidence_ids[0]])).rows[0];
+  assert.deepEqual(before, { revision: 1, state: "shipped", returned_at: null, shipment_id: null, item_count: 0, trackers: 0, receipts: 0, audits: 0 });
+  const late = new Date(Date.now());
+  const asOffset = (date: Date) => new Date(date.getTime() + 8 * 3600_000).toISOString().replace("Z", "+08:00");
+  const input = { ...first, received_at: asOffset(late), responsibility: "carrier" };
+  const received = (await whAdmin1.client.fetch(f.path, input)).body;
+  assert.equal(received.return_status, "partial");
+  const rows = (await whAdmin1.client.fetch("/staff/packing/jobs")).body.items;
+  const queue = rows.find((j: { id: string }) => j.id === f.jobId);
+  assert.deepEqual([queue.item_count, queue.handed_count, queue.returned_count], [0, 2, 1]);
+  const foreign = (await whAdmin2.client.fetch("/staff/packing/jobs")).body.items;
+  assert.equal(foreign.some((j: { id: string }) => j.id === f.jobId), false);
+  const second = (await whAdmin1.client.fetch(f.path, {
+    ...first, revision: received.revision, received_at: asOffset(f.shippedAt), item_ids: [f.itemIds[1]],
+    evidence_ids: [await createReadyMedia("dispatch", whAdmin1.userId)], responsibility: "seller",
+  })).body;
+  assert.equal(second.return_status, "complete");
+  assert.equal(received.return_tracker_id, second.return_tracker_id);
+  const replay = (await whAdmin1.client.fetch(f.path, input)).body;
+  assert.equal(replay.idempotent_replay, true);
+  assert.equal(replay.receipt_id, received.receipt_id);
+  assert.deepEqual(replay.reintake_clock_ids, received.reintake_clock_ids);
+  const evidence = (await pool.query(
+    `SELECT s.returned_at, r.received_at, a.after->>'reason' AS reason, a.after->>'time_source' AS source, a.actor_id
+     FROM shipments s JOIN outbound_shipment_return_receipts r ON r.shipment_id = s.id
+     JOIN audit_events a ON a.entity_id = s.id AND a.action = 'receive_return' AND a.after->>'receipt_id' = r.id::text
+     WHERE r.id = $1`, [received.receipt_id])).rows[0];
+  assert.deepEqual(evidence, { returned_at: late, received_at: late, reason: input.return_reason, source: "staff_recorded", actor_id: whAdmin1.userId });
+  const ids = [...received.reintake_clock_ids, ...second.reintake_clock_ids];
+  const future = await transaction((db) => runStorageAccrualAndReminderCycle(db, { clockIds: ids, asOf: new Date(Date.now() + 90 * 86400_000) }));
+  assert.equal(future.accrued_total_cents, 0);
+  assert.equal(future.reminders_queued, 0);
+  assert.equal((await pool.query("SELECT 1 FROM storage_billing_segments WHERE clock_id = ANY($1::uuid[])", [ids])).rowCount, 0);
+});
+
+test("T66-7 QC-AUD-008: hold pending responsibility, reject generic resume, then start prospectively at the previously locked SoD rate", async () => {
+  const p = (await pool.query("SELECT * FROM storage_policy_versions WHERE status='published' AND policy_code='ORDINARY-DEFAULT'")).rows[0];
+  const f = await shipReturnFixture("RV07", 1, { policy_version_id: p.id, policy_version: p.semantic_version, free_days: 30, rate_schedule: p.rate_schedule });
+  const historical = (await pool.query("SELECT * FROM storage_custody_clocks WHERE warehouse_item_id=$1 AND status='dispatched_stopped'", [f.itemIds[0]])).rows[0];
+  const draft = await superAdmin.client.fetch("/staff/admin/storage-policy", {
+    policy_code: "ORDINARY-DEFAULT", ordinary_free_days: 7, rate_schedule: { standard_apparel_cents: 91 },
+  }, "POST", 201);
+  await superAdmin.client.fetch(`/staff/admin/storage-policy/versions/${draft.body.id}/submit`, {});
+  await reviewerAdmin.client.fetch(`/staff/admin/storage-policy/versions/${draft.body.id}/publish`, {});
+  const receipt = (await whAdmin1.client.fetch(f.path, f.payload)).body;
+  const id = receipt.reintake_clock_ids[0];
+  const base = `/staff/storage/clocks/${id}`;
+  const desk = (await whAdmin1.client.fetch(`/staff/packing/jobs/${f.jobId}`)).body;
+  assert.deepEqual(desk.shipments[0].return_items, [{ id: f.itemIds[0], code: f.itemCodes[0] }]);
+  assert.equal(desk.return_receipts[0].storage_reviews[0].can_review, true);
+  assert.equal(desk.return_receipts[0].storage_reviews[0].responsibility, "pending_review");
+  assert.equal((await pool.query("SELECT storage_until FROM warehouse_items WHERE id = $1", [f.itemIds[0]])).rows[0].storage_until, null);
+  const held = await transaction((db) => runStorageAccrualAndReminderCycle(db, { clockIds: [id], asOf: new Date(Date.now() + 60 * 86400_000) }));
+  assert.equal(held.accrued_entries_created, 0);
+  assert.equal(held.reminders_queued, 0);
+  for (const action of ["resume_from_platform_pause", "customer_cancel_or_awaiting_payment"]) {
+    const denied = await whAdmin1.client.fetch(base + "/transition", { action, reason: "Not a responsibility review" }, "POST", 409);
+    assert.equal(denied.body.error.code, "RETURN_STORAGE_REVIEW_REQUIRED");
+  }
+  await whAdmin1.client.fetch(base + "/segment", { tier_code: "standard_apparel", reason: "Attempt premature repricing" }, "POST", 409);
+  const decision = { action: "resolve_return_responsibility", return_responsibility: "customer", reason: "Signed refusal record matched to recipient" };
+  await whAdmin2.client.fetch(base + "/transition", decision, "POST", 403);
+  await whAdmin1.client.fetch(base + "/transition", { ...decision, effective_at: f.shippedAt.toISOString() }, "POST", 422);
+  await whAdmin1.client.fetch(base + "/transition", decision);
+  await whAdmin1.client.fetch(base + "/transition", decision, "POST", 409);
+  const reviewed = (await pool.query(
+    `SELECT c.*, s.tier_code, s.unit_rate_cents, r.responsibility AS original, e.effective_at AS confirmed_at
+     FROM storage_custody_clocks c JOIN storage_billing_segments s ON s.clock_id = c.id
+     JOIN outbound_shipment_return_receipts r ON c.id = ANY(r.reintake_clock_ids)
+     JOIN storage_clock_events e ON e.clock_id = c.id AND e.event_type = 'return_responsibility_confirmed' WHERE c.id = $1`, [id])).rows[0];
+  assert.equal(reviewed.original, "pending_review");
+  assert.equal(reviewed.status, "free_active");
+  assert.equal(reviewed.policy_version_id, p.id);
+  assert.equal(reviewed.free_window_days, 30);
+  assert.equal(reviewed.unit_rate_cents, p.rate_schedule.standard_apparel_cents);
+  assert.deepEqual(reviewed.free_started_at, reviewed.confirmed_at);
+  await whAdmin1.client.fetch(base + "/segment", { tier_code: "special_manual_quote", reason: "Check the measured tier before charging" });
+  await whAdmin1.client.fetch(base + "/transition", { action: "resume_from_platform_pause", reason: "Not priced yet" }, "POST", 409);
+  const paused = await transaction((db) => runStorageAccrualAndReminderCycle(db, { clockIds: [id], asOf: new Date(Date.now() + 50 * 86400_000) }));
+  assert.equal(paused.accrued_total_cents, 0);
+  await whAdmin1.client.fetch(base + "/segment", { tier_code: "standard_apparel", reason: "Approved original tier on remeasurement" });
+  const resumed = (await whAdmin1.client.fetch(base + "/transition", { action: "resume_from_platform_pause", reason: "Confirmed original signed policy" })).body;
+  assert.equal(resumed.status, "free_active");
+  const cycle = { clockIds: [id], asOf: new Date(Date.parse(resumed.free_until_at) + 60_000) };
+  const first = await transaction((db) => runStorageAccrualAndReminderCycle(db, cycle));
+  const repeat = await transaction((db) => runStorageAccrualAndReminderCycle(db, cycle));
+  assert.equal(first.accrued_total_cents, p.rate_schedule.standard_apparel_cents);
+  assert.equal(repeat.accrued_total_cents, 0);
+  assert.deepEqual((await pool.query("SELECT * FROM storage_custody_clocks WHERE id = $1", [historical.id])).rows[0], historical);
+});
+
+test("T66-8 QC-AUD-008: unsigned historical terms and non-apparel units never inherit a draft or standard garment rate", async () => {
+  const unsigned = await shipReturnFixture("NR08", 1, { policy_version_id: null, policy_version: "ORDINARY-DEFAULT@draft-default", free_days: 30 });
+  await pool.query(readFileSync(new URL("./shadow-categories.sql", import.meta.url), "utf8"));
+  const bags = await shipReturnFixture("BG08", 1, undefined, "bags");
+  for (const f of [unsigned, bags]) {
+    const received = (await whAdmin1.client.fetch(f.path, { ...f.payload, responsibility: "customer" })).body;
+    const id = received.reintake_clock_ids[0];
+    const clock = (await pool.query("SELECT * FROM storage_custody_clocks WHERE id = $1", [id])).rows[0];
+    assert.equal(clock.status, "paused_manual_quote");
+    assert.equal((await pool.query("SELECT 1 FROM storage_billing_segments WHERE clock_id = $1", [id])).rowCount, 0);
+    const action = { action: "resolve_return_responsibility", return_responsibility: "customer", reason: "Match the measured item to an approved tier" };
+    const path = `/staff/storage/clocks/${id}/transition`;
+    await whAdmin1.client.fetch(path, { ...action, return_tier: "standard_apparel" }, "POST", 409);
+    if (f === unsigned) {
+      assert.equal(clock.policy_version_id, null);
+      assert.equal(clock.locked_policy_snapshot.rate_schedule, null);
+      await whAdmin1.client.fetch(path, { ...action, return_tier: "light_item" }, "POST", 409);
+    } else {
+      assert.equal(clock.locked_policy_snapshot.category, "bags");
+      await whAdmin1.client.fetch(path, { ...action, return_tier: "light_item" });
+      const s = (await pool.query("SELECT * FROM storage_billing_segments WHERE clock_id=$1", [id])).rows[0];
+      assert.equal(s.tier_code, "light_item");
+      assert.equal(s.unit_rate_cents, clock.locked_policy_snapshot.rate_schedule.light_item_cents);
+    }
+  }
+});
+
+test("T66-9 QC-AUD-021: one localized handover and one notification per distinct receipt, even after redelivery", async () => {
+  const { workPoolOnce } = await import("../packages/core/worker");
+  const { event } = await import("../packages/core/common");
+  const f = await shipReturnFixture("NOT09", 2);
+  const first = (await whAdmin1.client.fetch(f.path, { ...f.payload, item_ids: [f.itemIds[0]] })).body;
+  const second = (await whAdmin1.client.fetch(f.path, { ...f.payload, revision: first.revision,
+    item_ids: [f.itemIds[1]], evidence_ids: [await createReadyMedia("dispatch", whAdmin1.userId)] })).body;
+  const affected = [f.shipmentId];
+  const jobs = await pool.query(
+    "SELECT id, type, pool, payload FROM outbox_events WHERE payload->>'shipment_id'=$1 AND type IN ('shipment.handed_over','shipment.return_received')",
+    affected,
+  );
+  assert.equal(jobs.rowCount, 3);
+  assert.equal((await pool.query("SELECT 1 FROM notifications WHERE payload->>'shipment_id'=$1", affected)).rowCount, 0);
+  // Configure a different notification language and enqueue independently redelivered events.
+  await pool.query("UPDATE users SET notification_locale='zh-CN' WHERE id=$1", [custA.userId]);
+  await transaction(async (db) => {
+    for (const job of jobs.rows) await event(db, job.type, job.payload);
+  });
+  for (let n = 0; n < 300; n++) {
+    const next = (await pool.query(
+      "SELECT pool FROM outbox_events WHERE payload->>'shipment_id'=$1 AND processed_at IS NULL AND type IN ('shipment.handed_over','shipment.return_received') LIMIT 1",
+      affected,
+    )).rows[0];
+    if (!next) break;
+    assert.equal(await workPoolOnce(next.pool), true);
+  }
+  assert.equal((await pool.query(
+    "SELECT 1 FROM outbox_events WHERE payload->>'shipment_id'=$1 AND processed_at IS NOT NULL AND type IN ('shipment.handed_over','shipment.return_received')",
+    affected,
+  )).rowCount, 6);
+  const messages = (await pool.query(
+    `SELECT n.user_id,n.locale,n.dedupe_key,n.payload,r.recipient_user_id,r.title_snapshot,r.cta_path
+       FROM notifications n LEFT JOIN notification_recipients r ON r.legacy_notification_id=n.id
+       WHERE n.payload->>'shipment_id'=$1`, affected)).rows;
+  assert.equal(messages.length, 3);
+  assert.deepEqual(messages.map(m => m.dedupe_key).sort(), [
+    `shipment.handed_over:${f.shipmentId}`, `shipment.return_received:${first.receipt_id}`, `shipment.return_received:${second.receipt_id}`,
+  ].sort());
+  for (const m of messages) {
+    assert.equal(m.user_id, custA.userId);
+    assert.equal(m.recipient_user_id, custA.userId);
+    assert.equal(m.locale, "zh-CN");
+    assert.match(m.title_snapshot, m.payload.receipt_id ? /退回包裹/ : /交寄/);
+    assert.equal(m.cta_path, `/shipments/${f.shipmentId}`);
+    assert.equal(m.payload.receipt_id ? m.payload.returned_item_count : m.payload.item_count, m.payload.receipt_id ? 1 : 2);
+  }
 });

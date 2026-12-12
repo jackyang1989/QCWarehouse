@@ -1,4 +1,4 @@
-import { purchasedMeasurement } from "./measurement-execution";
+import { evaluateBenchmarkMeasurement, purchasedMeasurement, type BenchmarkComparison } from "./measurement-execution";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { DB } from "../db";
@@ -371,17 +371,35 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
       const checkKey = String(c.key);
       const valuesByMember: Record<string, number | null> = {};
       const numericVals: number[] = [];
+      const deviationsFromBaseline: Record<string, number | null> = {};
+      const comparisons: Record<string, BenchmarkComparison> = {};
+      const reference = purchase?.reference && purchase.points.some(point => point.point_id === checkKey)
+        ? purchase.reference : undefined;
+      const baseline = reference?.points?.[checkKey] ?? reference?.values[checkKey];
+      const converted = reference ? evaluateBenchmarkMeasurement({
+        baseline, actual: null, actualUnit: c.unit, actualMethod: c.method,
+      }) : null;
       for (const m of allDisplayMembers) {
         const resRow = latestByCompKey.get(`${m.component_key}::${checkKey}`) ?? latestByCompKey.get(`${m.item_id ?? ""}::${checkKey}`);
         const recorded = resRow && resRow.status === "RECORDED" && typeof resRow.typed_value === "number" ? Number(resRow.typed_value) : null;
-        const val = m.is_reference && purchase?.reference ? purchase.reference.values[checkKey] ?? null
-          : !purchase || resRow?.is_final ? recorded : null;
+        const val = m.is_reference && converted ? converted.baseline_value : !purchase || resRow?.is_final ? recorded : null;
+        if (!m.is_reference && reference && val !== null) {
+          const comparison = evaluateBenchmarkMeasurement({
+            baseline, actual: val, actualUnit: resRow?.unit, actualMethod: resRow?.method,
+          });
+          comparisons[m.component_key] = comparison;
+          deviationsFromBaseline[m.component_key] = comparison.delta;
+          // A row with an incompatible method must not influence a numerical spread either.
+          if (comparison.comparison_status === "review_required" || comparison.unit !== c.unit) {
+            valuesByMember[m.component_key] = null;
+            continue;
+          }
+        }
         valuesByMember[m.component_key] = val;
         if (val !== null) numericVals.push(val);
       }
       const baselineValue = refMember ? valuesByMember[refMember.component_key] ?? null : null;
-      const deviationsFromBaseline: Record<string, number | null> = {};
-      if (baselineValue !== null) {
+      if (baselineValue !== null && !reference) {
         for (const m of members) {
           const mv = valuesByMember[m.component_key];
           deviationsFromBaseline[m.component_key] = mv !== null && mv !== undefined ? roundMetric(mv - baselineValue) : null;
@@ -401,6 +419,17 @@ export async function getComparisonDesk(db: DB, actor: Actor, taskId: string) {
         spread,
         baseline_value: baselineValue,
         deviations_from_baseline: deviationsFromBaseline,
+        ...(converted ? {
+          original_baseline_value: converted.original_baseline_value,
+          baseline_unit: converted.baseline_unit,
+          baseline_method: converted.baseline_method,
+          tolerance_plus: converted.tolerance_plus,
+          tolerance_minus: converted.tolerance_minus,
+          baseline_review_reason: converted.baseline_value === null ? converted.review_reason : null,
+          comparisons_by_member: comparisons,
+          requires_review: converted.baseline_value === null ||
+            Object.values(comparisons).some(item => item.comparison_status === "review_required"),
+        } : {}),
         natural_size_variance: crossSizeDetected,
       };
     });
@@ -496,6 +525,8 @@ export async function saveComparisonAssessment(
 
   const desk = await getComparisonDesk(db, actor, taskId);
   if (input.comparability_status !== "incomparable_blocked") {
+    guard(!desk.diff_matrix.some(point => point.requires_review), "MEASUREMENT_SCOPE_UNAVAILABLE",
+      "Resolve the archived measurement units, methods or tolerances before confirming comparability.", 422);
     guard(
       !desk.cross_category_detected && input.same_category_verified,
       "CROSS_CATEGORY_COMPARISON_FORBIDDEN",

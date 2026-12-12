@@ -7,7 +7,7 @@ import { z } from "zod";
 import { type DB } from "../db";
 import { audit, guard, lock, one, uuid, type Actor } from "./common";
 import { assertAllowedWording, evaluateCompleteness } from "./inspection";
-import { frozenModuleCoverage, numericMeasurement, purchasedMeasurement } from "./measurement-execution";
+import { evaluateBenchmarkMeasurement, frozenModuleCoverage, numericMeasurement, purchasedMeasurement, type BenchmarkComparison } from "./measurement-execution";
 import { convertMeasurementUnit } from "./measurement-units";
 import { purchasedWeighing } from "./weighing-execution";
 import { assignedVisualInspections, loadVisualPhotos, purchasedCartonInspection, purchasedVisualInspections } from "./visual-inspection-execution";
@@ -1675,30 +1675,30 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     for (const t of tasks) {
       if (t.item_code) taskItemCodeById.set(t.id, t.item_code);
     }
-    const benchmarkDeltas: Array<{
+    const benchmarkDeltas: Array<BenchmarkComparison & {
       benchmark_code: string;
       item_code: string;
       metric_key: string;
-      baseline_value: number;
-      actual_value: number;
-      delta: number;
-      unit: string | null;
       display_delta: string;
     }> = [];
     if (scopedMeasurement?.reference) {
-      guard(benchmarks.length === 1 && benchmarks[0].archived_measurement_spec_hash === scopedMeasurement.reference.snapshot_hash,
+      guard(benchmarks.length === 1 && benchmarks[0].id === scopedMeasurement.reference.benchmark_id &&
+        benchmarks[0].archived_measurement_spec_hash === scopedMeasurement.reference.snapshot_hash,
         "GOLDEN_BENCHMARK_REQUIRED","The archived benchmark must match the version frozen at purchase.",422);
     }
     for (const b of benchmarks) {
       const snap = scopedMeasurement?.reference?.values ?? b.measurement_snapshot ?? {};
       for (const [metricKey, rawBase] of Object.entries(snap)) {
-        const baseNum = numericMeasurement(rawBase);
-        if (baseNum === null) continue;
+        if (numericMeasurement(rawBase) === null) continue;
+        const baseline = scopedMeasurement?.reference?.points?.[metricKey] ?? rawBase;
         for (const r of inspectionResults) {
           if (r.status !== "RECORDED" || r.item_key !== metricKey) continue;
           const actualNum = numericMeasurement(r.typed_value);
           if (actualNum === null) continue;
-          const delta = roundMetricValue(actualNum - baseNum);
+          const comparison = evaluateBenchmarkMeasurement({
+            baseline, actual: actualNum, actualUnit: r.unit, actualMethod: r.method,
+          });
+          const delta = comparison.delta;
           const itemCode =
             itemCodeById.get(r.component) ??
             (itemCodeSet.has(r.component) ? r.component : null) ??
@@ -1710,11 +1710,8 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
             benchmark_code: b.benchmark_code,
             item_code: itemCode,
             metric_key: metricKey,
-            baseline_value: baseNum,
-            actual_value: actualNum,
-            delta,
-            unit: r.unit ?? null,
-            display_delta: `${delta > 0 ? `+${delta}` : String(delta)}${r.unit ? ` ${r.unit}` : ""}`,
+            ...comparison,
+            display_delta: delta === null ? "Review required" : `${delta > 0 ? "+" : ""}${delta} ${comparison.unit}`,
           });
         }
       }

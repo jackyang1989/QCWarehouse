@@ -1,3 +1,4 @@
+import { extractPdfText } from "./_helpers/pdf-inspection";
 import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -265,16 +266,6 @@ async function createCustomer(prefix: string) {
   const client = new Client();
   await client.loginEmail(email, false);
   return { client, userId, orgId };
-}
-
-function extractPdfText(pdfBytes: Buffer): string {
-  const pyScript = [
-    "import sys, io",
-    "from pypdf import PdfReader",
-    "r = PdfReader(io.BytesIO(sys.stdin.buffer.read()))",
-    "print('\\n'.join((p.extract_text() or '') for p in r.pages))",
-  ].join("; ");
-  return execFileSync("python3", ["-c", pyScript], { input: pdfBytes, encoding: "utf8" });
 }
 
 let tplAdmin: Awaited<ReturnType<typeof createStaff>>;
@@ -558,7 +549,7 @@ test("T56-1 (E517 · Customer Report Center Isolation, Draft Hiding, Exact Downl
   assert.equal(pdfDl.buffer.subarray(0, 5).toString("ascii"), "%PDF-");
   assert.equal(sha256(pdfDl.buffer), enV1PdfSha256);
   assert.equal(pdfDl.headers.get("x-report-sha256"), enV1PdfSha256);
-  const extractedPdfText = extractPdfText(pdfDl.buffer);
+  const extractedPdfText = await extractPdfText(pdfDl.buffer);
   assert(extractedPdfText.includes(`/verify/report/${enReportCode}`), "PDF must embed own-domain verification path");
   assert(!extractedPdfText.includes(enV1PdfSha256), "PDF must NOT contain its own self-referential SHA-256");
 
@@ -815,7 +806,7 @@ test("T56-4 (E517 · Supplemental Locale Request -> Auto-Fulfilled On Publish ->
   assert.equal(freeUntilAfter, freeUntilBefore);
 
   const zhPdfDl = await custA.client.fetchRaw(`/me/business-reports/${enReportId}/file?locale=zh-CN&format=pdf`, undefined, "GET", 200);
-  const zhText = extractPdfText(zhPdfDl.buffer);
+  const zhText = await extractPdfText(zhPdfDl.buffer);
   assert(zhText.includes("官方扫码/网址验真") || zhText.includes("标准质检报告"), "zh-CN supplemental PDF must contain Chinese typography");
 
   // 5. Terminal customer_report_locale_requests 55000 immutability guard
@@ -869,7 +860,7 @@ test("T56-5 (E519 · Three Services × Two Locales Public Samples Clearly Badged
     const pdfRes = await anon.fetchRaw(`/public/sample-reports/${encodeURIComponent(item.sample_code)}/file?format=pdf`, undefined, "GET", 200);
     assert.equal(pdfRes.buffer.subarray(0, 5).toString("ascii"), "%PDF-");
     assert.equal(sha256(pdfRes.buffer), item.pdf_sha256);
-    const extracted = extractPdfText(pdfRes.buffer);
+    const extracted = await extractPdfText(pdfRes.buffer);
     assert(!extracted.includes(item.pdf_sha256), "Sample PDF must not embed its own self-referential SHA-256");
     if (item.locale === "zh-CN") {
       assert(extracted.includes("测试样例"), "zh-CN sample PDF must visibly state test sample badge");

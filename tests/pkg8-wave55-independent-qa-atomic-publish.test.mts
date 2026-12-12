@@ -1,3 +1,4 @@
+import { inspectPdf } from "./_helpers/pdf-inspection";
 import { reportPhoto } from "./_helpers/report-photo";
 import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
@@ -1067,14 +1068,14 @@ test("T55-4 (E512 · Out-of-TX Storage Verify Failure Recovery, Atomic Same-Hash
     assert.equal(sha256(download.buffer),item.sha256);
     const pdf=item.artifact_kind==="pdf";
     if(pdf) {
-      execFileSync("python3",["-c",`
+      await inspectPdf(download.buffer, `
 import io,pypdf,sys
 doc=pypdf.PdfReader(io.BytesIO(sys.stdin.buffer.read()))
 assert any(im.image.size==(750,430) for p in doc.pages for im in p.images)
 links=[a.get_object()["/A"]["/URI"] for p in doc.pages for a in p.get("/Annots",[])]
 assert any(sys.argv[1] in url for url in links)
 assert any("/verify/report/" in url for url in links)
-`,mediaPath],{input:download.buffer});
+`,mediaPath);
     }else {
       assert(download.buffer.toString("utf8").includes("data:image/jpeg;base64,"));
       assert(download.buffer.toString("utf8").includes(mediaPath));

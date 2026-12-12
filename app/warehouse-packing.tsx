@@ -1,7 +1,20 @@
 "use client";
 
 import { useState } from "react";
-import { ErrorBlock, Panel, Table, Tag, request, stamp, useLoad, type Row } from "./ui";
+import { ErrorBlock, Panel, Table, Tag, request, stamp, upload, useLoad, type Row } from "./ui";
+
+const channelLabels: Record<string, string> = {
+  to_forwarder: "寄往集运仓", to_domestic_address: "寄往国内地址", return_to_seller: "退回商家",
+  customer_self_pickup: "客户自提", customer_courier_pickup: "客户安排取件", forwarder_pickup: "集运商取件",
+};
+function packingProgress(job: Row) {
+  if (job.returned_count > 0) return job.returned_count === job.handed_count && !job.item_count ? "已全部退回" : "部分退回";
+  if (job.handed_count > 0) return job.item_count ? "部分交接" : "已交接";
+  if (job.batch_state === "paid") return "待交接";
+  const states: Record<string, string> = { pick_queued: "待拣货", picking: "拣货中", packing: "打包中", quoted_pending_payment: "待付款",
+    repack_required: "待重新打包", cancelled: "已取消", superseded: "已替换" };
+  return states[job.status] ?? job.status;
+}
 
 export function WarehousePackingDesk({ actor }: { actor?: Row }) {
   const { data, error, reload } = useLoad("/staff/packing/jobs");
@@ -10,12 +23,11 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
   const detail = useLoad(selectedId ? `/staff/packing/jobs/${selectedId}` : null);
   const [scanCode, setScanCode] = useState("");
   const [cartonTemplateId, setCartonTemplateId] = useState("");
-  const [cartonItemIdsText, setCartonItemIdsText] = useState("");
-  const [actualWeightG, setActualWeightG] = useState("1200");
+  const [actualWeightG, setActualWeightG] = useState("");
   const [lengthCm, setLengthCm] = useState("40");
   const [widthCm, setWidthCm] = useState("30");
   const [heightCm, setHeightCm] = useState("20");
-  const [weighSource, setWeighSource] = useState<"electronic_scale" | "manual_verified">("electronic_scale");
+  const [weighSource, setWeighSource] = useState<"electronic_scale" | "manual_verified">("manual_verified");
   const [verifyNote, setVerifyNote] = useState("");
   const [repackReason, setRepackReason] = useState("");
   const [actionError, setActionError] = useState<string>("");
@@ -32,6 +44,9 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
   const dispatches: Row[] = jobDetail?.dispatches ?? [];
   const shipments: Row[] = jobDetail?.shipments ?? [];
   const returnReceipts: Row[] = jobDetail?.return_receipts ?? [];
+  const selectedJob = jobs.find((j) => j.id === selectedId);
+  const handoverCartons = cartons.filter((c) => c.status === "sealed" &&
+    !dispatches.some((d) => d.carton_id === c.id && ["handed_over", "return_received"].includes(d.dispatch_state)));
   const receivables: Row[] = jobDetail?.receivables ?? [];
   const activeQuote: Row | null = jobDetail?.active_quote ?? null;
   const cainiaoSheet = useLoad(selectedId ? `/staff/packing/jobs/${selectedId}/cainiao-sheet` : null);
@@ -41,14 +56,7 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
   const [scannedCartonCode, setScannedCartonCode] = useState("");
   const [actualCostCnyYuan, setActualCostCnyYuan] = useState("");
   const [externalOrderRef, setExternalOrderRef] = useState("");
-  const [handoverMediaId, setHandoverMediaId] = useState("");
-  const [returnShipmentId, setReturnShipmentId] = useState("");
-  const [returnLocationId, setReturnLocationId] = useState("");
-  const [returnCarrierCode, setReturnCarrierCode] = useState("zto");
-  const [returnTrackingNo, setReturnTrackingNo] = useState("");
-  const [returnReason, setReturnReason] = useState("");
-  const [returnResponsibility, setReturnResponsibility] = useState("carrier");
-
+  const [handoverPhoto, setHandoverPhoto] = useState<File | null>(null);
   const packedItemIds = new Set(
     cartons
       .filter((c: Row) => c.status !== "voided")
@@ -93,12 +101,12 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
           headers={["任务编号", "出库渠道 / 报告前原因", "件数", "状态", "版本号", "创建时间", "操作"]}
           rows={jobs.map((j: Row) => [
             <span key="c" className="code">{j.job_code}</span>,
-            `${j.exit_channel}${j.pre_report_exit_reason ? ` · ${j.pre_report_exit_reason}` : ""}`,
-            String(j.item_count ?? 0),
-            <Tag key="st" tone={j.status === "quoted_pending_payment" ? "green" : j.status === "repack_required" ? "red" : "yellow"}>{j.status}</Tag>,
+            `${channelLabels[j.exit_channel] ?? j.exit_channel}${j.pre_report_exit_reason ? ` · ${j.pre_report_exit_reason}` : ""}`,
+            <span key="qty">共 {j.item_count + j.handed_count} 件 · 待交接 {j.item_count} · 已交接 {j.handed_count} · 已退回 {j.returned_count}</span>,
+            <Tag key="st" tone={j.returned_count || j.status === "repack_required" ? "red" : j.handed_count ? "green" : "yellow"}>{packingProgress(j)}</Tag>,
             `v${j.revision}`,
             stamp(j.created_at),
-            <button key="op" type="button" className="button sm" onClick={() => setSelectedId(String(j.id))}>查看详情</button>,
+            <button key="op" type="button" className="button sm" onClick={() => { setSelectedId(String(j.id)); setDispatchCartonId(""); setHandoverPhoto(null); setActualWeightG(""); }}>查看详情</button>,
           ])}
           empty="当前暂无待处理的拣货合箱任务。"
         />
@@ -106,8 +114,8 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
       {selectedId && activeJob && (
         <Panel title={`任务详情 · ${activeJob.job_code}`}>
           <div className="row flexwrap" style={{ gap: 8, marginBottom: 12 }}>
-            <Tag tone="outline">{activeJob.status}</Tag>
-            <Tag tone="outline">{activeJob.exit_channel}</Tag>
+            <Tag tone="outline">{packingProgress(selectedJob ?? activeJob)}</Tag>
+            <Tag tone="outline">{channelLabels[activeJob.exit_channel] ?? activeJob.exit_channel}</Tag>
             <span className="small muted">目的仓/地址快照：{activeJob.destination_snapshot?.recipient} · {activeJob.destination_snapshot?.address}</span>
           </div>
 
@@ -182,7 +190,7 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
               it.location_code ?? "—",
               <Tag key="pk" tone={it.picked ? "green" : "yellow"}>{it.picked ? "已扫码核对" : "待拣货"}</Tag>,
             ])}
-            empty="暂无拣货条目。"
+            empty={shipments.length ? "本批实物均已交接，退件请在下方按原码确认实收。" : "暂无拣货条目。"}
           />
 
           <div style={{ marginTop: 16 }}>
@@ -224,11 +232,8 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
               style={{ marginTop: 12 }}
               onSubmit={(e) => {
                 e.preventDefault();
-                const targetIds = cartonItemIdsText
-                  .split(",")
-                  .map((s) => s.trim())
-                  .filter(Boolean);
-                const resolvedItemIds = targetIds.length > 0 ? targetIds : unpackedItemIds;
+                const resolvedItemIds = new FormData(e.currentTarget).getAll("carton_items").map(String);
+                if (!resolvedItemIds.length) { setActionError("请勾选本箱实际已拣货的实物。"); return; }
                 runAction(async () => {
                   await request(`/staff/packing/jobs/${selectedId}/cartons`, "POST", {
                     ...(cartonTemplateId ? { carton_template_id: cartonTemplateId } : {}),
@@ -239,7 +244,7 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
                     height_cm: Number(heightCm),
                     weigh_source: weighSource,
                   });
-                  setCartonItemIdsText("");
+                  setActualWeightG("");
                 }, "已录入纸箱与实测重量尺寸。");
               }}
             >
@@ -253,14 +258,14 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
                     ))}
                   </select>
                 </label>
-                <label>
-                  箱内样品 ID（留空则自动全选未装箱 {unpackedItemIds.length} 件）
-                  <input
-                    value={cartonItemIdsText}
-                    onChange={(e) => setCartonItemIdsText(e.target.value)}
-                    placeholder={unpackedItemIds.slice(0, 2).join(",") || "全部已分配"}
-                  />
-                </label>
+                <fieldset key={activeJob.id}>
+                  <legend>按实物码选择本箱内容（剩余 {unpackedItemIds.length} 件）</legend>
+                  {pickList.filter((it) => unpackedItemIds.includes(it.item_id)).map((it) =>
+                    <label className="check code" key={it.item_id}>
+                      <input type="checkbox" name="carton_items" value={it.item_id} disabled={!it.picked} />
+                      {it.item_code} · {it.picked ? "已拣货" : "请先扫码拣货"}
+                    </label>)}
+                </fieldset>
                 <label>
                   实测重量 (g)
                   <input type="number" min="1" value={actualWeightG} onChange={(e) => setActualWeightG(e.target.value)} required />
@@ -286,7 +291,7 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
                 </label>
               </div>
               <div className="row flexwrap" style={{ gap: 8 }}>
-                <button type="submit" className="button sm" disabled={unpackedItemIds.length === 0 && !cartonItemIdsText.trim()}>
+                <button type="submit" className="button sm" disabled={unpackedItemIds.length === 0}>
                   创建 / 更新纸箱并录入重尺
                 </button>
                 {["weighed_ready_for_quote", "packing"].includes(String(activeJob.status)) && (
@@ -325,7 +330,7 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
 
           <div style={{ marginTop: 16 }}>
             <h3>人工菜鸟寄件资料、逐箱扫码交接与拒收退件</h3>
-            {cainiaoSheet.data?.copy_blocks && (
+            {handoverCartons.length > 0 && cainiaoSheet.data?.copy_blocks && (
               <div className="panel" style={{ padding: 12, marginBottom: 12 }}>
                 <p className="small">
                   <strong>人工寄件模式（未接国内自动下单/电子面单 API）：</strong>
@@ -374,7 +379,7 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
                   return [
                     <span key="cl" className="code">{c.carton_no} / {c.internal_label_code}</span>,
                     <Tag key="ds" tone={disp?.dispatch_state === "handed_over" ? "green" : disp?.dispatch_state === "return_received" ? "red" : "yellow"}>
-                      {disp?.dispatch_state ?? "ready_to_book"}
+                      {disp?.dispatch_state === "handed_over" ? "已交接" : disp?.dispatch_state === "return_received" ? "退回已实收" : disp?.dispatch_state ?? "待登记"}
                     </Tag>,
                     disp?.tracking_norm ? `${disp.carrier_code} · ${disp.tracking_norm}` : "待登记运单",
                     disp?.actual_shipping_cost_cny_cents != null
@@ -386,16 +391,14 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
               empty="暂无已封箱纸箱。"
             />
 
-            {canOperate && cartons.some((c: Row) => c.status === "sealed") && (
+            {canOperate && handoverCartons.length > 0 && (
               <div className="form stack" style={{ marginTop: 12 }}>
                 <div className="row flexwrap" style={{ gap: 8 }}>
                   <label>
                     选择封箱纸箱
-                    <select value={dispatchCartonId} onChange={(e) => setDispatchCartonId(e.target.value)}>
+                    <select value={dispatchCartonId} onChange={(e) => { setDispatchCartonId(e.target.value); setHandoverPhoto(null); }}>
                       <option value="">请选择纸箱</option>
-                      {cartons
-                        .filter((c: Row) => c.status === "sealed")
-                        .map((c: Row) => (
+                      {handoverCartons.map((c: Row) => (
                           <option key={c.id} value={c.id}>{c.carton_no} ({c.internal_label_code})</option>
                         ))}
                     </select>
@@ -421,8 +424,8 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
                     <input value={scannedCartonCode} onChange={(e) => setScannedCartonCode(e.target.value)} placeholder="扫描内部箱贴编码" />
                   </label>
                   <label>
-                    交接留证媒体 ID（物理交接必填）
-                    <input value={handoverMediaId} onChange={(e) => setHandoverMediaId(e.target.value)} placeholder="已上传 dispatch/label_photo UUID" />
+                    交接实物照片（必填）
+                    <input key={dispatchCartonId} type="file" accept="image/*" onChange={(e) => setHandoverPhoto(e.target.files?.[0] ?? null)} />
                   </label>
                 </div>
                 <div className="row flexwrap" style={{ gap: 8 }}>
@@ -450,15 +453,15 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
                   <button
                     type="button"
                     className="button sm primary"
-                    disabled={!dispatchCartonId || !scannedCartonCode.trim() || !handoverMediaId.trim()}
+                    disabled={!dispatchCartonId || !scannedCartonCode.trim() || !handoverPhoto}
                     onClick={() =>
                       runAction(
-                        () =>
+                        async () =>
                           request(`/staff/packing/jobs/${selectedId}/cartons/${dispatchCartonId}/handover`, "POST", {
                             scanned_carton_code: scannedCartonCode.trim(),
                             ...(carrierCode.trim() ? { carrier_code: carrierCode.trim() } : {}),
                             ...(trackingNo.trim() ? { tracking_no: trackingNo.trim() } : {}),
-                            evidence_ids: [handoverMediaId.trim()],
+                            evidence_ids: [await upload(handoverPhoto, "dispatch")],
                             ...(actualCostCnyYuan.trim()
                               ? { actual_shipping_cost_cny_cents: Math.round(Number(actualCostCnyYuan) * 100) }
                               : {}),
@@ -474,81 +477,12 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
             )}
 
             {canOperate && shipments.length > 0 && (
-              <div className="form stack" style={{ marginTop: 12 }}>
-                <h4 className="small">拒收退件回库登记（独立退回运单，保留原发运与账务记录）</h4>
-                <div className="row flexwrap" style={{ gap: 8 }}>
-                  <label>
-                    已发运包裹
-                    <select value={returnShipmentId} onChange={(e) => setReturnShipmentId(e.target.value)}>
-                      <option value="">选择发运包裹</option>
-                      {shipments.map((s: Row) => (
-                        <option key={s.id} value={s.id}>{s.carrier_code}:{s.tracking_norm} ({s.state})</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>
-                    回库货位 ID
-                    <input value={returnLocationId} onChange={(e) => setReturnLocationId(e.target.value)} placeholder="storage_location UUID" />
-                  </label>
-                  <label>
-                    独立退回承运商 / 单号
-                    <input value={returnCarrierCode} onChange={(e) => setReturnCarrierCode(e.target.value)} placeholder="zto" />
-                  </label>
-                  <label>
-                    独立退回运单号
-                    <input value={returnTrackingNo} onChange={(e) => setReturnTrackingNo(e.target.value)} placeholder="RET-..." />
-                  </label>
-                  <label>
-                    责任归属
-                    <select value={returnResponsibility} onChange={(e) => setReturnResponsibility(e.target.value)}>
-                      <option value="carrier">carrier</option>
-                      <option value="customer">customer</option>
-                      <option value="platform">platform</option>
-                      <option value="seller">seller</option>
-                    </select>
-                  </label>
-                  <label>
-                    退回原因
-                    <input value={returnReason} onChange={(e) => setReturnReason(e.target.value)} placeholder="收件人拒收/地址退回" />
-                  </label>
-                </div>
-                <button
-                  type="button"
-                  className="button sm"
-                  disabled={!returnShipmentId || !returnLocationId.trim() || !handoverMediaId.trim() || !returnReason.trim()}
-                  onClick={() => {
-                    const targetShipment = shipments.find((s: Row) => s.id === returnShipmentId);
-                    if (!targetShipment) return;
-                    runAction(
-                      () =>
-                        request(`/staff/shipments/${returnShipmentId}/return-received`, "POST", {
-                          revision: Number(targetShipment.revision ?? 1),
-                          item_ids: targetShipment.item_ids ?? [],
-                          evidence_ids: [handoverMediaId.trim()],
-                          location_id: returnLocationId.trim(),
-                          ...(returnCarrierCode.trim() && returnTrackingNo.trim()
-                            ? { return_carrier_code: returnCarrierCode.trim(), return_tracking_no: returnTrackingNo.trim() }
-                            : {}),
-                          responsibility: returnResponsibility,
-                          return_reason: returnReason.trim(),
-                        }),
-                      "已登记拒收退件回库与独立退回运单。",
-                    );
-                  }}
-                >
-                  登记拒收退件回库
-                </button>
-              </div>
-            )}
-
-            {returnReceipts.length > 0 && (
-              <p className="small muted" style={{ marginTop: 8 }}>
-                已登记退回：{returnReceipts.map((r: Row) => `${r.return_carrier_code ?? ""}:${r.return_tracking_norm ?? "无退单号"} (${r.responsibility})`).join(" · ")}
-              </p>
+              <ReturnIntake key={activeJob.id} warehouseId={activeJob.warehouse_id} shipments={shipments}
+                receipts={returnReceipts} runAction={runAction} />
             )}
           </div>
 
-          {canOperate && !["cancelled", "superseded"].includes(String(activeJob.status)) && (
+          {canOperate && !shipments.length && !["cancelled", "superseded"].includes(String(activeJob.status)) && (
             <form
               className="form inline-form"
               style={{ marginTop: 12 }}
@@ -576,4 +510,127 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
       )}
     </>
   );
+}
+
+const responsibilityNames: Record<string, string> = {
+  pending_review: "待核实", customer: "客户", carrier: "承运商", seller: "商家", platform: "平台",
+};
+
+function ReturnIntake({ warehouseId, shipments, receipts, runAction }: {
+  warehouseId: string; shipments: Row[]; receipts: Row[];
+  runAction: (fn: () => Promise<void>, success: string) => Promise<void>;
+}) {
+  const [shipmentId, setShipmentId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const available = shipments.filter((s) => ["shipped", "delivered"].includes(s.state));
+  const shipment = available.find((s) => s.id === shipmentId);
+  const locations = useLoad(shipment ? `/staff/storage/putaway/context?warehouse_id=${warehouseId}` : null);
+  const putaway: Row[] = (locations.data?.locations ?? []).filter((l: Row) =>
+    l.active && !l.frozen && !["quarantine", "unmatched", "reference"].includes(l.zone) &&
+    (l.capacity == null || l.capacity > l.occupied_units + l.reserved_units));
+  async function submit(fn: () => Promise<void>, success: string) {
+    if (busy) return;
+    setBusy(true);
+    try { await runAction(fn, success); } finally { setBusy(false); }
+  }
+
+  return <section className="stack" aria-labelledby="return-heading">
+    <h3 id="return-heading">拒收退件回库</h3>
+    {available.length > 0 && <>
+      <p className="small muted">只勾选已核对原码的实收件。责任待核、非客户责任或无适用正式费率时，不启动客户计费。</p>
+      <label>原发运包裹
+        <select value={shipmentId} disabled={busy} onChange={(e) => setShipmentId(e.target.value)}>
+          <option value="">选择已交接包裹</option>
+          {available.map((s) => <option key={s.id} value={s.id}>{s.carrier_code} · {s.tracking_norm} · {stamp(s.shipped_at)}</option>)}
+        </select>
+      </label>
+      {locations.error && <ErrorBlock error={locations.error} />}
+      {shipment && <form key={shipment.id} className="form stack" onSubmit={(event) => {
+        event.preventDefault();
+        const form = new FormData(event.currentTarget);
+        void submit(async () => {
+          const ids = form.getAll("items").map(String);
+          if (!ids.length) throw new Error("请勾选本次实际收到的原实物。");
+          const carrier = String(form.get("carrier") ?? "").trim();
+          const tracking = String(form.get("tracking") ?? "").trim();
+          if (Boolean(carrier) !== Boolean(tracking)) throw new Error("请同时填写退回承运商及独立运单号，或将两项都留空。");
+          const received = String(form.get("received") ?? "");
+          if (received && (Date.parse(received) > Date.now() || Date.parse(received) < Date.parse(shipment.shipped_at))) {
+            throw new Error("退件实收时间不能早于交接，也不能晚于当前时间。");
+          }
+          const reason = String(form.get("reason") ?? "").trim();
+          if (reason.length < 2) throw new Error("请填写退回原因及补录依据。");
+          const photo = await upload(form.get("photo"), "dispatch");
+          await request(`/staff/shipments/${shipmentId}/return-received`, "POST", {
+            revision: shipment.revision, item_ids: ids, evidence_ids: [photo], location_id: form.get("location"),
+            ...(carrier ? { return_carrier_code: carrier, return_tracking_no: tracking } : {}),
+            ...(received ? { received_at: new Date(received).toISOString() } : {}),
+            responsibility: form.get("responsibility"), return_reason: reason,
+          });
+          setShipmentId("");
+        }, "已按实收原码回库。核责结果及保管状态见本批退件记录。");
+      }}>
+        <fieldset disabled={busy}>
+          <legend>本次实收件</legend>
+          {(shipment.return_items ?? []).filter((it: Row) => !shipment.returned_item_ids.includes(it.id)).map((it: Row) =>
+            <label key={it.id} className="check code"><input type="checkbox" name="items" value={it.id} />{it.code}</label>)}
+        </fieldset>
+        <div className="row flexwrap" style={{ gap: 8 }}>
+          <label>回库货位
+            <select name="location" required defaultValue="">
+              <option value="">选择本仓可用货位</option>
+              {putaway.map((l) => <option key={l.id} value={l.id}>{l.code} · {l.warehouse_name_zh}</option>)}
+            </select>
+          </label>
+          <label>退件实物照片<input type="file" name="photo" accept="image/*" required /></label>
+          <label>实际收货时间（本机时区，现场登记可留空）<input type="datetime-local" name="received" step="1" /></label>
+          <label>退回承运商编码（选填）<input name="carrier" maxLength={40} placeholder="如 zto" /></label>
+          <label>独立退回运单（选填）<input name="tracking" minLength={5} maxLength={64} /></label>
+          <label>责任归属
+            <select name="responsibility" defaultValue="pending_review">
+              {Object.entries(responsibilityNames).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+          </label>
+        </div>
+        <label>退回原因及补录依据<textarea name="reason" required minLength={2} maxLength={500} /></label>
+        <button type="submit" className="button primary" disabled={busy}>{busy ? "正在登记…" : "确认本次实收并回库"}</button>
+      </form>}
+    </>}
+    {receipts.map((r) => <div key={r.id} className="stack">
+      <strong>{stamp(r.received_at)} · {r.return_tracking_norm ?? "无独立退回单号"} · {r.returned_item_ids.length} 件</strong>
+      <span>{r.return_reason}</span>
+      {(r.storage_reviews ?? []).map((item: Row) => <div key={item.clock_id} className="cell-stack">
+        <span><strong className="code">{item.code}</strong> · {responsibilityNames[item.responsibility]}
+          {item.reviewed_at ? `（${stamp(item.reviewed_at)} 已核实）` : ""} · {item.policy_version ?? "无适用已发布保管政策"}</span>
+        <span>{item.status.endsWith("_stopped") ? "本次保管已结束" :
+          item.free_until ? `免费保管至 ${stamp(item.free_until)}` : "未启动客户仓储计费"}</span>
+        {item.can_review && item.responsibility === "customer" && !item.policy_version && <span>暂不计费。无适用的原政策，不能套用新价格。</span>}
+        {item.can_review && (item.responsibility !== "customer" || item.policy_version) && <form className="form inline-form" onSubmit={(e) => {
+          e.preventDefault();
+          const fields = new FormData(e.currentTarget);
+          const decision = String(fields.get("decision"));
+          void submit(async () => {
+            await request(`/staff/storage/clocks/${item.clock_id}/transition`, "POST", {
+              action: "resolve_return_responsibility", return_responsibility: decision,
+              reason: fields.get("reason"), ...(decision === "customer" && fields.get("tier") ? { return_tier: fields.get("tier") } : {}),
+            });
+          }, "核责已留档。待核期间不追溯计费。");
+        }}>
+          <label>核责结果<select name="decision" required defaultValue="">
+            <option value="">请选择核责结果</option>
+            {Object.entries(responsibilityNames).filter(([key]) => key !== "pending_review" &&
+              (key !== "customer" || item.policy_version) && (item.responsibility !== "customer" || key === "customer"))
+              .map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select></label>
+          {item.policy_version && <label>客户责任档位<select name="tier" defaultValue="">
+            <option value="">按已核实原档位</option>
+            <option value="light_item">轻小件</option>
+            {item.category === "apparel" && <><option value="standard_apparel">标准服装</option><option value="heavy_apparel">重型服装</option></>}
+          </select></label>}
+          <label>核责依据<input name="reason" required minLength={2} maxLength={400} /></label>
+          <button type="submit" className="button sm" disabled={busy}>确认核责</button>
+        </form>}
+      </div>)}
+    </div>)}
+  </section>;
 }

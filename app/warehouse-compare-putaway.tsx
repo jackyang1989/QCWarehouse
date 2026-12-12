@@ -19,6 +19,13 @@ import {
   type Row,
 } from "./ui";
 
+function comparisonReviewReason(reason: string) {
+  if (reason === "unit_unverified") return "单位缺失或不可换算";
+  if (reason === "method_unverified") return "测量方法缺失或不一致";
+  if (reason === "tolerance_unverified") return "封存公差不完整";
+  return "缺少可信测量数据";
+}
+
 const BENCHMARK_TONES: Record<string, "green" | "yellow" | "blue" | "red" | "gray"> = {
   candidate: "yellow",
   qa_approved: "blue",
@@ -126,14 +133,16 @@ export function WarehouseCompareDesk({ taskId, actor }: { taskId?: string; actor
             />
           </Panel>
 
-          <Panel title="并排测量差异矩阵 (Authoritative is_final)">
+          <Panel title="并排测量差异矩阵 · 已确认实测值">
+            {(desk.data.diff_matrix ?? []).some((row: Row) => row.requires_review) &&
+              <p role="alert">部分封存基准或实测方法待核对。请核实原始记录，未核实前只能登记不可比原因，不能确认可比或合格。</p>}
             {(desk.data.diff_matrix ?? []).length === 0 ? (
               <Empty>暂无数值测量差异数据，请先在质检工作台录入各样本实测数值。</Empty>
             ) : (
               <Table
                 headers={[
                   "量测点",
-                  ...(desk.data.members ?? []).map((m: Row) => String(m.item_code ?? m.component_key)),
+                  ...(desk.data.members ?? []).map((m: Row) => (m.is_reference ? "封存基准 · " : "") + String(m.item_code ?? m.component_key)),
                   "最小 / 最大",
                   "极差 (Spread)",
                 ]}
@@ -144,10 +153,23 @@ export function WarehouseCompareDesk({ taskId, actor }: { taskId?: string; actor
                   ...(desk.data?.members ?? []).map((m: Row) => {
                     const v = row.values_by_member?.[m.component_key];
                     const delta = row.deviations_from_baseline?.[m.component_key];
+                    const comparison = row.comparisons_by_member?.[m.component_key];
+                    if (m.is_reference && row.original_baseline_value != null) return (
+                      <span className="stack-xs" key={String(m.component_key)}>
+                        <strong>{row.original_baseline_value} {row.baseline_unit || "单位待核"}</strong>
+                        {row.baseline_method && <small>{row.baseline_method}</small>}
+                        {row.baseline_review_reason ? <Tag tone="yellow">{comparisonReviewReason(row.baseline_review_reason)}</Tag>
+                          : <small>换算基准 {row.baseline_value} {row.unit} · {row.tolerance_plus != null && row.tolerance_minus != null
+                            ? `公差 +${row.tolerance_plus} / −${row.tolerance_minus} ${row.unit}` : "无封存公差，只显示差值"}</small>}
+                      </span>
+                    );
                     return (
                       <span key={String(m.component_key)} className="code">
-                        {v !== null && v !== undefined ? `${v} ${row.unit}` : "待测"}
-                        {delta !== null && delta !== undefined ? ` (Δ${delta > 0 ? `+${delta}` : delta})` : ""}
+                        {comparison ? `${comparison.actual_value} ${comparison.unit ?? "单位待核"}` : v != null ? `${v} ${row.unit}` : "待测"}
+                        {delta != null ? ` (Δ${delta > 0 ? "+" : ""}${delta})` : ""}
+                        {comparison?.comparison_status === "review_required" && <Tag tone="yellow">待裁决：{comparisonReviewReason(comparison.review_reason)}</Tag>}
+                        {comparison?.comparison_status === "outside_tolerance" && <Tag tone="red">超出封存公差</Tag>}
+                        {comparison?.comparison_status === "within_tolerance" && <Tag tone="green">封存公差内</Tag>}
                       </span>
                     );
                   }),

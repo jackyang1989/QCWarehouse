@@ -1,8 +1,8 @@
+import { extractPdfText, inspectPdf } from "./_helpers/pdf-inspection";
 import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
@@ -34,20 +34,6 @@ const { registerTestAllowedStorageEndpointOrigin } = await import("../packages/c
 const { executeReportRenderJobIsolated } = await import("../packages/core/report-renderer");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
 const { canOpenStaffPage, resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
-
-const pythonExe = existsSync(".venv/bin/python3") ? ".venv/bin/python3" : "python3";
-
-function extractPdfTextWithPypdf(pdfBytes: Buffer): string {
-  const b64 = pdfBytes.toString("base64");
-  return execFileSync(
-    pythonExe,
-    [
-      "-c",
-      "import sys,base64,io,pypdf; r=pypdf.PdfReader(io.BytesIO(base64.b64decode(sys.stdin.read()))); print('\\n'.join((p.extract_text() or '') for p in r.pages))",
-    ],
-    { input: b64, encoding: "utf8", maxBuffer: 10 * 1024 * 1024 },
-  );
-}
 
 const ACCESS_KEY = "QCWW54TESTKEY";
 const SECRET_KEY = "qcw-w54-report-secret-0123456789abcdef";
@@ -789,7 +775,7 @@ test("T54-3 (Real Embedded CJK & Special-Symbol PDF Verification + Conditional R
   assert(tvHtml.body.html.includes("50.0% (1/2)"));
 
   const zhPdfBytes = Buffer.from(tvPdf.body.pdf_base64, "base64");
-  const zhExtracted = extractPdfTextWithPypdf(zhPdfBytes);
+  const zhExtracted = await extractPdfText(zhPdfBytes);
   assert(!zhExtracted.includes("[U+"), "zh-CN PDF must NEVER emit [U+XXXX] hex escapes");
   assert(zhExtracted.includes("标准商品质检报告"), `Expected Chinese report title in PDF text, got: ${zhExtracted.slice(0, 300)}`);
   assert(zhExtracted.includes("客户公差符合率"), "Expected localized Chinese tolerance summary in PDF");
@@ -813,7 +799,7 @@ test("T54-3 (Real Embedded CJK & Special-Symbol PDF Verification + Conditional R
   assert(!spHtml.body.html.includes("<script>alert"), "HTML preview must escape script tags");
   assert(spHtml.body.html.includes("—"), "Missing comparison diff must render as em-dash '—'");
 
-  const spExtracted = extractPdfTextWithPypdf(Buffer.from(spPdf.body.pdf_base64, "base64"));
+  const spExtracted = await extractPdfText(Buffer.from(spPdf.body.pdf_base64, "base64"));
   assert(!spExtracted.includes("[U+"), "Special chars PDF must NEVER emit [U+XXXX] escapes");
   assert(spExtracted.includes("Ø") && spExtracted.includes("±0.2") && spExtracted.includes("—"), `Expected Ø, ±0.2, — in PDF text, got: ${spExtracted}`);
 });
@@ -829,7 +815,7 @@ test("T54-4 (Large-Batch Multi-Page A4 Pagination & Golden Sample Matching Callo
   assert(batchPdf.body.page_count >= 3, `Expected multi-page A4 PDF (>= 3 pages), got ${batchPdf.body.page_count}`);
   assert(batchPdf.body.conditional_sections_included.includes("scope_and_uninspected"));
   const batchBytes = Buffer.from(batchPdf.body.pdf_base64,"base64");
-  const batchTxt = extractPdfTextWithPypdf(batchBytes);
+  const batchTxt = await extractPdfText(batchBytes);
   if (process.env.QCW_CAPTURE_REPORT_FIXTURES==="1") {
     const {mkdirSync,writeFileSync}=await import("node:fs");
     mkdirSync(".next/qc-report-review",{recursive:true});
@@ -859,7 +845,7 @@ test("T54-4 (Large-Batch Multi-Page A4 Pagination & Golden Sample Matching Callo
   );
   assert.equal(gsHtml.body.source_document_hash, gsPdf.body.source_document_hash);
   assert(gsHtml.body.html.includes("callout_checked_out") && gsHtml.body.html.includes("chest_width_cm"));
-  const gsTxt = extractPdfTextWithPypdf(Buffer.from(gsPdf.body.pdf_base64, "base64"));
+  const gsTxt = await extractPdfText(Buffer.from(gsPdf.body.pdf_base64, "base64"));
   assert(gsTxt.includes("callout_checked_out") && gsTxt.includes("chest_width_cm"));
 });
 
@@ -930,7 +916,7 @@ test("T54-5 (Out-of-TX Worker Pool, Unified S3 Object Storage, Terminal Job 409 
   assert.equal(dlPdf.buffer.subarray(0, 5).toString("ascii"), "%PDF-");
   assert.equal(sha256(dlPdf.buffer), pdfArt.output_sha256);
   const dlHtml = await reviewerA.client.fetchRaw(`/staff/reports/render-artifacts/${htmlArt.id}/download`, undefined, "GET", 200);
-  for (const artifact of [dlHtml.buffer.toString("utf8"), extractPdfTextWithPypdf(dlPdf.buffer)]) {
+  for (const artifact of [dlHtml.buffer.toString("utf8"), await extractPdfText(dlPdf.buffer)]) {
     assert(artifact.includes("JACKET-BLUE-M"));
     assert(artifact.includes("Assigned add-ons"));
     assert(!artifact.includes("PO-W54"));
@@ -1000,7 +986,7 @@ test("T54-5 (Out-of-TX Worker Pool, Unified S3 Object Storage, Terminal Job 409 
     "GET",
     200,
   );
-  const workerZhTxt = extractPdfTextWithPypdf(dlZhPdf.buffer);
+  const workerZhTxt = await extractPdfText(dlZhPdf.buffer);
   assert(!workerZhTxt.includes("[U+"));
   assert(workerZhTxt.includes("标准商品质检报告") && workerZhTxt.includes("54.2"));
 
@@ -1161,7 +1147,7 @@ test("T54-7: both locales of all five template types render legible, inspectable
       assert.ok(bytes.length < 1_000_000, "Small template preview must not contain two whole CJK fonts");
       // Real rasterization (not text extraction): even if ToUnicode survives, each
       // glyph must paint ink. Check every non-whitespace character on every page.
-      execFileSync(pythonExe, ["-c", `
+      await inspectPdf(bytes, `
 import sys, pypdfium2 as pdfium
 doc = pdfium.PdfDocument(sys.stdin.buffer.read())
 assert len(doc) == int(sys.argv[1])
@@ -1180,7 +1166,7 @@ for i,page in enumerate(doc):
         assert ink, ("blank glyph",i,j,c,(x0,y0,x1,y1))
         visible+=1
     assert visible>5
-`, String(pdf.page_count)], {input:bytes, stdio:["pipe","pipe","pipe"]});
+`, String(pdf.page_count));
       if (process.env.QCW_CAPTURE_REPORT_FIXTURES === "1") {
         const { mkdirSync, writeFileSync } = await import("node:fs");
         mkdirSync(".next/qc-report-review", {recursive:true});

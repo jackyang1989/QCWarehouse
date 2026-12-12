@@ -3,10 +3,9 @@ import { pool, type DB } from "../db";
 import { currentTerms, requireCustomerActive } from "./auth";
 import { audit, code, event, guard, lock, one, organization, revision, role, unresolvedQuotePayment, uuid, type Actor } from "./common";
 import { validCarrier, waybill } from "./intake";
-import { assertItemNotFrozen, assertItemsOutsideQuarantine, assertZonePurpose, requireSpace } from "./storage";
+import { assertItemNotFrozen, assertItemsOutsideQuarantine } from "./storage";
 import { recordAddressUsage, resolveAddressForDispatch } from "./address-book";
 import { newQuoteValidity } from "./quote-policy";
-import { recordPostClosureEventInternal } from "./post-closure-events";
 
 type Destination={recipient:string;phone:string;address:string;member_code?:string;address_book_id?:string|null;address_snapshot_id?:string|null};
 type InstructionInput={action:string;item_id?:string;destination?:Destination;address_book_id?:string;address_snapshot_id?:string;return_info?:Record<string,unknown>;terms_version_id:string;condition_note?:string;days?:number};
@@ -799,55 +798,15 @@ export async function closeCompletedOrder(db:DB,actor:Actor,orderId:string,input
 }
 export async function receiveReturn(db:DB,actor:Actor,id:string,input:{revision:number;item_ids:string[];evidence_ids:string[];location_id:string;received_at:string}) {
   role(actor,"warehouse_admin","super_admin");
-  const first=await one(db,"select batch_id from shipments where id=$1",[id]);
-  const b=await lockBatch(db,first.batch_id);
-  const sh=await one(db,"select * from shipments where id=$1 for update",[id]);
-  guard(["shipped","delivered","returned"].includes(sh.state),"SHIPMENT_UNAVAILABLE","Only handed-over shipments can be received back.");
-  const members=(await db.query(`select si.item_id,w.custody_state,r.received_at from shipment_items si join warehouse_items w on w.id=si.item_id
-    left join shipment_return_items r on r.shipment_id=si.shipment_id and r.item_id=si.item_id where si.shipment_id=$1 for update of w`,[id])).rows;
-  guard(input.item_ids.every(i=>members.some(m=>m.item_id===i)),"PACK_MISMATCH","Only items in the original parcel can be returned.");
-  const fresh=members.filter(m=>input.item_ids.includes(m.item_id) && !m.received_at);
-  if(fresh.length) {
-    revision(sh.revision,input.revision);
-    guard(fresh.every(r=>r.custody_state==="outbound"),"ITEM_UNAVAILABLE","An item already has a different custody record.");
-    await assertZonePurpose(db,input.location_id,{hasOwner:Boolean(b.org_id),quarantined:false,allowReferenceZone:false});
-    await requireSpace(db,input.location_id,fresh.length);
-    await shipEvidence(db,actor,id,b.org_id,input.evidence_ids);
-    for(const item of fresh) {
-      await db.query("insert into shipment_return_items values($1,$2,$3,$4,$5,$6)",[id,item.item_id,input.received_at,actor.id,input.location_id,input.evidence_ids]);
-      await db.query("update warehouse_items set custody_state='stored',location_id=$2,revision=revision+1 where id=$1",[item.item_id,input.location_id]);
-      await db.query("insert into storage_events(item_id,to_location_id,action,operator_id) values($1,$2,'receive_return',$3)",[item.item_id,input.location_id,actor.id]);
-    }
-    await audit(db,actor,"receive_return","shipments",id,{count:fresh.length});
-    await event(db,"shipment.return_received",{shipment_id:id,item_ids:fresh.map(m=>m.item_id)});
+  // Keep the legacy endpoint's stricter uploader/dispatch-photo requirements.
+  // No legacy request may assert a billing decision, even with extra body fields.
+  for (const mediaId of new Set(input.evidence_ids)) {
+    await one(db, "SELECT id FROM media_assets WHERE id=$1 AND uploaded_by=$2 AND kind='dispatch' AND status='ready'", [mediaId,actor.id]);
   }
-  const all=members.filter(m=>m.received_at || fresh.includes(m)).map(m=>m.item_id);
-  const done=all.length===members.length;
-  if(fresh.length) {
-    await db.query("update shipments set revision=revision+1,state=case when $2 then 'returned' else state end,returned_at=case when $2 then now() else returned_at end where id=$1",[id,done]);
-    const returnedOrderRows=(await db.query<{id:string;org_id:string}>(
-      `select distinct o.id, o.org_id
-       from order_line_item_links l
-       join order_lines ol on ol.id = l.order_line_id
-       join orders o on o.id = ol.order_id
-       where l.item_id = any($1::uuid[])
-         and l.unlinked_at is null
-         and o.state = 'closed'`,
-      [fresh.map((f)=>f.item_id)],
-    )).rows;
-    for(const ord of returnedOrderRows) {
-      await recordPostClosureEventInternal(db,{
-        orderId: ord.id,
-        orgId: ord.org_id,
-        eventKind: "shipment_return_reintake",
-        affectedDimensions: ["physical_custody", "shipment", "after_sales"],
-        sourceEntityType: "shipment_return",
-        sourceEntityId: id,
-        reopenedScope: "disposition_only",
-        summary: `Returned shipment '${id}' re-entered warehouse custody after order closure.`,
-        actorId: actor.id,
-      });
-    }
-  }
-  return {shipment_id:id,revision:sh.revision+Number(fresh.length>0),received_item_ids:all,return_status:done?"complete":"partial"};
+  const { receiveRejectedShipmentReturn } = await import("./outbound-handover");
+  const result = await receiveRejectedShipmentReturn(db, actor, id, {
+    ...input, responsibility: "pending_review", return_reason: "Legacy physical receipt; responsibility pending review.",
+  });
+  const { shipment_id, revision, received_item_ids, return_status } = result;
+  return { shipment_id, revision, received_item_ids, return_status };
 }

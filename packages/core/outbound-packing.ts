@@ -993,7 +993,7 @@ function sanitizeCostRow<T extends Record<string, unknown>>(row: T, includeCost:
   return copy;
 }
 
-async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includeCost: boolean) {
+async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includeCost: boolean, includeReview = false) {
   const jobId = String(jobRow.id);
   const batchId = String(jobRow.dispatch_batch_id);
 
@@ -1105,6 +1105,8 @@ async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includ
               s.shipped_at::text, s.returned_at::text, s.revision,
               ARRAY(SELECT si.item_id FROM shipment_items si WHERE si.shipment_id = s.id ORDER BY si.item_id) AS item_ids,
               ARRAY(SELECT sr.item_id FROM shipment_return_items sr WHERE sr.shipment_id = s.id ORDER BY sr.item_id) AS returned_item_ids,
+              (SELECT jsonb_agg(jsonb_build_object('id', w.id, 'code', w.code) ORDER BY w.code)
+               FROM shipment_items si JOIN warehouse_items w ON w.id = si.item_id WHERE si.shipment_id = s.id) AS return_items,
               (SELECT tr.transport_state FROM tracking_records tr
                WHERE tr.shipment_id = s.id AND tr.direction <> 'carrier_return' AND tr.closed_at IS NULL
                ORDER BY tr.generation DESC LIMIT 1) AS transport_state,
@@ -1129,11 +1131,26 @@ async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includ
     await db.query<Record<string, unknown>>(
       `SELECT id, shipment_id, carton_id, return_carrier_code, return_tracking_norm, return_tracker_id,
               returned_item_ids, location_id, responsibility, return_reason, reintake_clock_ids,
-              received_at::text, created_at::text
-       FROM outbound_shipment_return_receipts
+              received_at::text, created_at::text,
+              CASE WHEN $2 THEN (SELECT jsonb_agg(jsonb_build_object(
+                 'clock_id', c.id, 'code', w.code, 'status', c.status,
+                 'responsibility', COALESCE(e.metadata->>'responsibility', r.responsibility),
+                 'reviewed_at', e.effective_at, 'category', c.locked_policy_snapshot->>'category',
+                 'policy_version', c.locked_policy_snapshot->>'policy_version',
+                 'tier_code', COALESCE(s.tier_code, c.locked_policy_snapshot->>'tier_code'),
+                 'free_until', CASE WHEN s.id IS NOT NULL THEN c.free_until_at END,
+                 'can_review', e.id IS NULL AND c.status = 'paused_manual_quote'
+                   AND c.locked_policy_snapshot->>'source' = 'return_reintake'
+                   AND r.responsibility IN ('pending_review','customer')
+               ) ORDER BY w.code) FROM storage_custody_clocks c JOIN warehouse_items w ON w.id = c.warehouse_item_id
+               LEFT JOIN storage_clock_events e ON e.clock_id = c.id AND e.event_type = 'return_responsibility_confirmed'
+               LEFT JOIN storage_billing_segments s ON s.clock_id = c.id AND s.effective_to IS NULL
+               WHERE c.id = ANY(r.reintake_clock_ids) AND c.org_id = r.org_id AND w.id = ANY(r.returned_item_ids)
+              ) END AS storage_reviews
+       FROM outbound_shipment_return_receipts r
        WHERE job_id = $1
        ORDER BY created_at DESC`,
-      [jobId],
+      [jobId, includeReview],
     )
   ).rows;
 
@@ -1164,22 +1181,22 @@ export async function listStaffPickPackJobs(db: DB, actor: Actor, rawQuery: unkn
   const rows = (
     await db.query<Record<string, unknown>>(
       `SELECT j.*, db.state AS batch_state, db.action AS batch_action,
-              (SELECT count(*)::int FROM dispatch_batch_items dbi WHERE dbi.batch_id = j.dispatch_batch_id AND dbi.released_at IS NULL) AS item_count
+              (SELECT count(*)::int FROM dispatch_batch_items dbi WHERE dbi.batch_id = j.dispatch_batch_id AND dbi.released_at IS NULL) AS item_count,
+              (SELECT count(*)::int FROM shipment_items si JOIN shipments s ON s.id = si.shipment_id
+                WHERE s.batch_id = j.dispatch_batch_id AND s.shipped_at IS NOT NULL) AS handed_count,
+              (SELECT count(*)::int FROM shipment_return_items r JOIN shipments s ON s.id = r.shipment_id
+                WHERE s.batch_id = j.dispatch_batch_id) AS returned_count
        FROM outbound_pick_pack_jobs j
        JOIN dispatch_batches db ON db.id = j.dispatch_batch_id
        WHERE ($1::text IS NULL OR j.status = $1)
          AND ($2::uuid IS NULL OR j.warehouse_id = $2)
+         AND ($3::text[] IS NULL OR j.warehouse_id::text = ANY($3::text[]))
        ORDER BY j.created_at DESC
        LIMIT 100`,
-      [q.status ?? null, q.warehouse_id ?? null],
+      [q.status ?? null, q.warehouse_id ?? null, scoped],
     )
   ).rows;
-  return {
-    items:
-      scoped === null
-        ? rows
-        : rows.filter((r) => scoped.includes(String(r.warehouse_id))),
-  };
+  return { items: rows };
 }
 
 export async function getPickPackJobDetail(db: DB, actor: Actor, jobId: string) {
@@ -1190,7 +1207,7 @@ export async function getPickPackJobDetail(db: DB, actor: Actor, jobId: string) 
   guard(job, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
   await assertWarehouseAccess(db, actor, String(job.warehouse_id));
   const canCost = await resolveCanReadCost(db, actor);
-  return loadJobFullDetail(db, job, canCost);
+  return loadJobFullDetail(db, job, canCost, true);
 }
 
 export async function recordPickScan(db: DB, actor: Actor, jobId: string, rawInput: unknown) {

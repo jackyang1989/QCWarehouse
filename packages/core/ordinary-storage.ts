@@ -80,6 +80,7 @@ export const startWaitingClockSchema = z.object({
 
 export const transitionClockSchema = z.object({
   action: z.enum([
+    "resolve_return_responsibility",
     "pause_platform_outbound",
     "pause_platform_delay",
     "pause_manual_quote",
@@ -88,6 +89,8 @@ export const transitionClockSchema = z.object({
     "stop_dispatched",
     "stop_cancelled",
   ]),
+  return_responsibility: z.enum(["customer", "platform", "carrier", "seller"]).optional(),
+  return_tier: z.enum(["light_item", "standard_apparel", "heavy_apparel"]).optional(),
   effective_at: z.string().datetime().optional(),
   reason: z.string().trim().min(2).max(400),
 });
@@ -821,6 +824,152 @@ export async function startCustomerWaitingClock(
   return clock;
 }
 
+// A return is a new custody fact, not permission to restart the dispatched clock.
+// Never use the draft/default rate helpers for this path, including late receipts.
+export async function lockReturnStorageTerms(
+  db: DB, itemId: string, orderLineId: string | null, receivedAt: string,
+) {
+  const facts = await one<{
+    category: string | null; tier: string | null; previous_version: string | null;
+    order_terms: Record<string, unknown> | null; benchmark: boolean;
+  }>(db, `SELECT cat.slug AS category, prev.tier_code AS tier, prev.policy_version_id AS previous_version,
+              o.commercial_snapshot->'storage_policy_snapshot' AS order_terms,
+              EXISTS (SELECT 1 FROM golden_sample_benchmarks g WHERE g.item_id = w.id
+                      AND g.state IN ('qa_approved','sealed','contract_pending_payment','active','frozen','expired')) AS benchmark
+       FROM warehouse_items w
+       LEFT JOIN order_lines l ON l.id = $2 AND l.org_id = w.org_id
+       LEFT JOIN orders o ON o.id = l.order_id
+       LEFT JOIN categories cat ON cat.id = l.category_id
+       LEFT JOIN LATERAL (
+         SELECT c.policy_version_id, s.tier_code
+         FROM storage_custody_clocks c
+         LEFT JOIN storage_billing_segments s ON s.clock_id = c.id AND s.effective_from <= c.stopped_at
+         WHERE c.warehouse_item_id = w.id AND c.status = 'dispatched_stopped'
+           AND c.order_line_id IS NOT DISTINCT FROM l.id AND c.stopped_at <= $3::timestamptz
+         ORDER BY c.stopped_at DESC, s.effective_from DESC LIMIT 1
+       ) prev ON true WHERE w.id = $1`, [itemId, orderLineId, receivedAt]);
+  const orderTerms = facts.order_terms;
+  const version = orderTerms?.policy_version_id ?? facts.previous_version;
+  // Explicitly unsigned legacy terms cannot be upgraded to a current price by accident.
+  const unsigned = orderTerms && !orderTerms.policy_version_id &&
+    ("policy_version_id" in orderTerms || "policy_version" in orderTerms || "rate_schedule" in orderTerms);
+  const policy = facts.benchmark || unsigned ? undefined : (await db.query<{
+    id: string; semantic_version: string; timezone: string; ordinary_free_days: number;
+    statement_cycle_days: number; rate_schedule: RateSchedule; reminder_schedule: ReminderSchedule;
+  }>(`SELECT id, semantic_version, timezone, ordinary_free_days, statement_cycle_days, rate_schedule, reminder_schedule
+      FROM storage_policy_versions
+      WHERE policy_code = 'ORDINARY-DEFAULT' AND status IN ('published','superseded')
+        AND published_at <= $1::timestamptz
+        AND CASE WHEN $2::text IS NULL THEN superseded_at IS NULL OR superseded_at > $1::timestamptz
+                 ELSE id::text = $2 END
+      ORDER BY published_at DESC LIMIT 1`, [receivedAt, version ?? null])).rows[0];
+  const promised = orderTerms?.free_days;
+  const freeDays = typeof promised === "number" && Number.isInteger(promised) && promised >= 0 && promised <= 365
+    ? promised : policy?.ordinary_free_days ?? 0;
+  // A former carton, bulk or manual quote is not a new per-item approval.
+  const tier = facts.tier ?? (facts.category === "apparel" ? "standard_apparel" : null);
+  return {
+    source: "return_reintake",
+    category: facts.category, tier_code: tier, policy_version_id: policy?.id ?? null,
+    policy_version: policy?.semantic_version ?? null, free_days: freeDays,
+    timezone: policy?.timezone ?? "Asia/Shanghai", rate_schedule: policy?.rate_schedule ?? null,
+    statement_cycle_days: policy?.statement_cycle_days ?? null, reminder_schedule: policy?.reminder_schedule ?? null,
+  };
+}
+
+export function approvedReturnRate(snapshot: Record<string, unknown>, tier: unknown = snapshot.tier_code) {
+  if (!snapshot.policy_version_id || !snapshot.category ||
+      (tier !== "light_item" && !(snapshot.category === "apparel" && (tier === "standard_apparel" || tier === "heavy_apparel")))) return null;
+  const rates = snapshot.rate_schedule as Record<string, unknown> | null;
+  const rate = rates?.[`${tier}_cents`];
+  if (!rates || (rates.currency !== "USD" && rates.currency !== "CNY") ||
+      typeof rate !== "number" || !Number.isSafeInteger(rate) || rate <= 0) return null;
+  return { tier, rate, currency: rates.currency };
+}
+
+export async function openReviewedReturnSegment(
+  db: DB, clock: { id: string; org_id: string; warehouse_item_id: string },
+  rate: NonNullable<ReturnType<typeof approvedReturnRate>>, effectiveAt: string, actorId: string,
+) {
+  await db.query(
+    `INSERT INTO storage_billing_segments (
+       clock_id, org_id, warehouse_item_id, billing_mode, tier_code,
+       unit_rate_cents, quantity_units, currency, effective_from, change_reason, created_by
+     ) VALUES ($1,$2,$3,'per_item',$4,$5,1,$6,$7::timestamptz,'return_reintake_confirmed',$8)`,
+    [clock.id, clock.org_id, clock.warehouse_item_id, rate.tier, rate.rate, rate.currency, effectiveAt, actorId],
+  );
+}
+
+// The immutable receipt remains the source of original responsibility. A later
+// decision is append-only and takes effect now, never in a backdated fee cycle.
+async function resolveReturnResponsibility(
+  db: DB, actor: Actor,
+  clock: { id: string; org_id: string; warehouse_item_id: string; status: string; clock_kind: string;
+    locked_policy_snapshot: Record<string, unknown>; free_until_at: string },
+  input: z.infer<typeof transitionClockSchema>,
+) {
+  await requireStaffPermission(db, actor, "logistics.handover");
+  const decision = input.return_responsibility;
+  guard(decision && !input.effective_at, "INVALID_REQUEST", "A return decision must use the current time.", 422);
+  const snapshot = clock.locked_policy_snapshot;
+  guard(clock.clock_kind === "return_reintake" && clock.status === "paused_manual_quote" &&
+        snapshot.source === "return_reintake" && (snapshot.responsibility === "pending_review" ||
+        (snapshot.responsibility === "customer" && decision === "customer")),
+        "STORAGE_CLOCK_INVALID_STATE", "This return is not pending a decision.", 409);
+  const receipt = (await db.query<{ id: string; decision_at: string }>(
+    `SELECT r.id, clock_timestamp()::text AS decision_at FROM outbound_shipment_return_receipts r
+      JOIN warehouse_items w ON w.id = $2 AND w.org_id = r.org_id AND w.custody_state = 'stored'
+      WHERE $1 = ANY(r.reintake_clock_ids) AND w.id = ANY(r.returned_item_ids)
+        AND NOT EXISTS (SELECT 1 FROM storage_clock_events e WHERE e.clock_id = $1 AND e.event_type = 'return_responsibility_confirmed')`,
+    [clock.id, clock.warehouse_item_id])).rows[0];
+  guard(receipt, "STORAGE_CLOCK_INVALID_STATE", "Receipt already reviewed or no longer in custody.", 409);
+  const customer = decision === "customer";
+  const rate = approvedReturnRate(snapshot, input.return_tier ?? snapshot.tier_code);
+  guard(!customer || rate, "RETURN_STORAGE_REVIEW_REQUIRED", "No applicable published rate for this return.", 409);
+  if (customer && rate) await openReviewedReturnSegment(db, clock, rate, receipt.decision_at, actor.id);
+  const status = customer ? "free_active" : decision === "platform" ? "paused_platform" : "paused_manual_quote";
+  const updated = await one(db,
+    `UPDATE storage_custody_clocks SET status = $2,
+       paused_started_at = CASE WHEN $3 THEN NULL ELSE paused_started_at END,
+       paused_responsibility = CASE WHEN $2 = 'paused_platform' THEN 'platform' ELSE NULL END,
+       free_started_at = CASE WHEN $3 THEN $4::timestamptz ELSE free_started_at END,
+       free_until_at = CASE WHEN $3 THEN (($4::timestamptz AT TIME ZONE policy_timezone) + make_interval(days => free_window_days)) AT TIME ZONE policy_timezone ELSE free_until_at END,
+       updated_at = now() WHERE id = $1 RETURNING *`, [clock.id, status, customer, receipt.decision_at]);
+  await db.query("UPDATE warehouse_items SET storage_until = $2 WHERE id = $1",
+    [clock.warehouse_item_id, customer ? updated.free_until_at : null]);
+  const detail = { receipt_id: receipt.id, responsibility: decision, tier_code: customer ? rate?.tier : null,
+    policy_version_id: snapshot.policy_version_id, confirmed_at: receipt.decision_at };
+  await db.query(
+    `INSERT INTO storage_clock_events (clock_id, org_id, warehouse_item_id, event_type, previous_status, new_status,
+       responsibility, effective_at, free_until_before, free_until_after, actor_id, reason, metadata)
+     VALUES ($1,$2,$3,'return_responsibility_confirmed',$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)`,
+    [clock.id, clock.org_id, clock.warehouse_item_id, clock.status, status,
+     decision === "carrier" || decision === "seller" ? "system" : decision, receipt.decision_at,
+     clock.free_until_at, updated.free_until_at, actor.id, input.reason, canonicalJson(detail)]);
+  await audit(db, actor, "return_responsibility_confirmed", "storage_custody_clock", clock.id, { ...detail, reason: input.reason });
+  return updated;
+}
+
+// Also close the worker path for old pending receipts which were incorrectly
+// marked free_active. Never recalculate, remove or rewrite past charges here.
+async function returnCanAccrue(db: DB, clockId: string, replacingManualQuote = false) {
+  return Boolean((await db.query(
+    `SELECT 1 FROM storage_custody_clocks c
+     JOIN storage_policy_versions p ON p.id = c.policy_version_id AND p.status IN ('published','superseded')
+     JOIN outbound_shipment_return_receipts r ON c.id = ANY(r.reintake_clock_ids)
+       AND c.warehouse_item_id = ANY(r.returned_item_ids) AND r.org_id = c.org_id
+     LEFT JOIN order_lines l ON l.id = c.order_line_id LEFT JOIN categories cat ON cat.id = l.category_id
+     WHERE c.id = $1 AND p.published_at <= r.received_at
+       AND c.locked_policy_snapshot->'rate_schedule' = p.rate_schedule
+       AND (r.responsibility = 'customer' OR EXISTS (SELECT 1 FROM storage_clock_events e
+         WHERE e.clock_id = c.id AND e.event_type = 'return_responsibility_confirmed' AND e.responsibility = 'customer'))
+       AND (c.locked_policy_snapshot->>'source' = 'return_reintake' OR cat.slug = 'apparel')
+       AND EXISTS (SELECT 1 FROM storage_billing_segments s WHERE s.clock_id = c.id AND s.effective_to IS NULL
+         AND (($2 AND c.status = 'paused_manual_quote' AND s.tier_code = 'special_manual_quote')
+           OR (s.unit_rate_cents > 0 AND to_jsonb(s.unit_rate_cents) = p.rate_schedule->(s.tier_code || '_cents')
+               AND s.currency = p.rate_schedule->>'currency')))`, [clockId, replacingManualQuote])).rowCount);
+}
+
 export async function transitionStorageClockState(
   db: DB,
   actor: Actor,
@@ -835,6 +984,7 @@ export async function transitionStorageClockState(
       org_id: string;
       warehouse_item_id: string;
       clock_kind: string;
+      locked_policy_snapshot: Record<string, unknown>;
       status: string;
       free_until_at: string;
       paused_started_at: string | null;
@@ -851,6 +1001,10 @@ export async function transitionStorageClockState(
     409,
   );
 
+  if (input.action === "resolve_return_responsibility") return resolveReturnResponsibility(db, actor, clock, input);
+  if (clock.clock_kind === "return_reintake" && !["stop_dispatched", "stop_cancelled"].includes(input.action)) {
+    guard(await returnCanAccrue(db, clock.id), "RETURN_STORAGE_REVIEW_REQUIRED", "This return cannot resume customer billing.", 409);
+  }
   const effectiveAt = input.effective_at ?? new Date().toISOString();
   const effectiveDate = new Date(effectiveAt);
   let nextStatus = clock.status;
@@ -1161,8 +1315,9 @@ export async function changeStorageBillingSegment(
       org_id: string;
       warehouse_item_id: string;
       status: string;
+      clock_kind: string;
       locked_policy_snapshot: Record<string, unknown>;
-    }>(`SELECT id, org_id, warehouse_item_id, status, locked_policy_snapshot FROM storage_custody_clocks WHERE id = $1 FOR UPDATE`, [clockId])
+    }>(`SELECT id, org_id, warehouse_item_id, clock_kind, status, locked_policy_snapshot FROM storage_custody_clocks WHERE id = $1 FOR UPDATE`, [clockId])
   ).rows[0];
   guard(clock, "NOT_FOUND", `Storage clock '${clockId}' not found.`, 404);
   await assertWarehouseAccess(db, actor, await resolveWarehouseIdForItem(db, clock.warehouse_item_id));
@@ -1173,6 +1328,14 @@ export async function changeStorageBillingSegment(
     409,
   );
 
+  if (clock.clock_kind === "return_reintake") {
+    guard(await returnCanAccrue(db, clock.id, true), "RETURN_STORAGE_REVIEW_REQUIRED", "Return storage has not been approved.", 409);
+    const rates = clock.locked_policy_snapshot.rate_schedule as Record<string, unknown>;
+    guard(input.tier_code === "special_manual_quote" ||
+      (Number.isSafeInteger(rates?.[`${input.tier_code}_cents`]) &&
+       (!input.tier_code.endsWith("_apparel") || clock.locked_policy_snapshot.category === "apparel")),
+      "RETURN_STORAGE_REVIEW_REQUIRED", "No approved rate for this tier.", 409);
+  }
   const effectiveFrom = input.effective_from ?? new Date().toISOString();
   const effectiveFromMs = new Date(effectiveFrom).getTime();
   const activeSeg = (
@@ -1277,6 +1440,7 @@ export async function runStorageAccrualAndReminderCycle(
       warehouse_item_id: string;
       order_id: string | null;
       status: string;
+      clock_kind: string;
       locked_policy_snapshot: Record<string, unknown>;
       free_until_at: Date;
       accrued_cycles: number;
@@ -1284,12 +1448,12 @@ export async function runStorageAccrualAndReminderCycle(
       disposal_review_flagged_at: Date | null;
     }>(
       opts?.clockIds?.length
-        ? `SELECT id, org_id, warehouse_item_id, order_id, status, locked_policy_snapshot,
+        ? `SELECT id, org_id, warehouse_item_id, order_id, clock_kind, status, locked_policy_snapshot,
                   free_until_at, accrued_cycles, accrued_gross_cents, disposal_review_flagged_at
            FROM storage_custody_clocks
            WHERE id = ANY($1::uuid[]) AND status NOT IN ('dispatched_stopped', 'cancelled_stopped')
            ORDER BY id FOR UPDATE`
-        : `SELECT id, org_id, warehouse_item_id, order_id, status, locked_policy_snapshot,
+        : `SELECT id, org_id, warehouse_item_id, order_id, clock_kind, status, locked_policy_snapshot,
                   free_until_at, accrued_cycles, accrued_gross_cents, disposal_review_flagged_at
            FROM storage_custody_clocks
            WHERE status NOT IN ('dispatched_stopped', 'cancelled_stopped', 'paused_platform', 'paused_manual_quote')
@@ -1306,6 +1470,7 @@ export async function runStorageAccrualAndReminderCycle(
   const accruedItemIds: string[] = [];
 
   for (const clock of clocks) {
+    if (clock.clock_kind === "return_reintake" && !(await returnCanAccrue(db, clock.id))) continue;
     clocksProcessed++;
     const freeUntilMs = clock.free_until_at.getTime();
     const remindersCfgRaw = clock.locked_policy_snapshot.reminder_schedule as Partial<ReminderSchedule> | undefined;

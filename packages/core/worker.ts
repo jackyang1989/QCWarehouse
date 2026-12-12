@@ -103,6 +103,8 @@ function eventDedupeKey(j: { id: string; type: string; payload: Record<string, u
       return j.payload?.case_id ? `${j.type}:${j.payload.case_id}` : `outbox:${j.id}`;
     case "shipment.handed_over":
       return j.payload?.shipment_id ? `shipment.handed_over:${j.payload.shipment_id}` : `outbox:${j.id}`;
+    case "shipment.return_received":
+      return j.payload?.receipt_id ? `shipment.return_received:${j.payload.receipt_id}` : `outbox:${j.id}`;
     case "tracking.exception_opened":
       return j.payload?.tracker_id
         ? `tracking.exception_opened:${j.payload.tracker_id}:${j.payload.kind ?? "exception"}:${j.payload.episode ?? 1}`

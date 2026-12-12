@@ -26,7 +26,8 @@ import {
 } from "./pricing-engine";
 
 import { validateCommerceVariants, validateVariantAllocations, type CommerceVariant, type VariantAllocations } from "./commerce-variants";
-import { freezeMeasurementReference, isFixedMeasurementOption, resolvePurchasedMeasurement, type PurchasedMeasurement } from "./measurement-execution";
+import type { MeasurementPoint } from "./measurement-templates";
+import { eligibleMeasurementPoints, freezeMeasurementReference, isFixedMeasurementOption, parseMeasurementSelection, resolvePurchasedMeasurement, type PurchasedMeasurement } from "./measurement-execution";
 import { resolvePurchasedWeighing, type PurchasedWeighing } from "./weighing-execution";
 import { isVisualModule, resolvePurchasedVisualInspection, type PurchasedVisualInspection } from "./visual-inspection-execution";
 
@@ -782,6 +783,10 @@ export async function validateServiceGroupEligibility(
     const quoteLines = Array.isArray(pqRow.line_items) ? (pqRow.line_items as PricingLineItem[]) : [];
     const quoteModMap = new Map<string, number>();
     const rawMods = Array.isArray(rp.modules) ? (rp.modules as Array<Record<string, unknown>>) : [];
+    const quotedPoints = parseMeasurementSelection(rawMods.find(mod => mod.module_code === "M02")?.measurement_selection);
+    const requestedPoints = parseMeasurementSelection(rawCoverages.find(mod => mod.module_code === "M02")?.pricing_snapshot?.measurement_selection);
+    guard(JSON.stringify(quotedPoints) === JSON.stringify(requestedPoints), "QUOTE_SCOPE_MISMATCH",
+      "The selected measurement points or version differ from the original quote.", 409);
     for (const rm of rawMods) {
       const code = String(rm.module_code ?? "");
       if (!code || code === "M01") continue;
@@ -861,6 +866,7 @@ export async function validateServiceGroupEligibility(
         coverage_mode: covMode,
         ...(covMode === "percentage" ? { coverage_pct: covPct } : { coverage_qty: cov.coverage_qty }),
         ...(extraPoints ? { extra_points: extraPoints } : {}),
+        ...(snap.measurement_selection !== undefined ? { measurement_selection: parseMeasurementSelection(snap.measurement_selection) } : {}),
       };
     });
 
@@ -961,8 +967,14 @@ export async function validateServiceGroupEligibility(
       "The priced item count and extra measurement points must match the inspection scope.", 422);
     guard(input.service_type === "inspection" || measured.coverage_qty === input.purchased_base_inspection_qty,
       "MEASUREMENT_SCOPE_UNAVAILABLE", "Use the same measurement points for every new item in the comparison or reference match.", 422);
-    measurementExecution = await resolvePurchasedMeasurement(db, ptRow.code, option, extra);
+    measurementExecution = await resolvePurchasedMeasurement(db, ptRow.code, option, extra, measured.pricing_snapshot.measurement_selection);
     measured.pricing_snapshot.measurement_template_version_id = measurementExecution.template_version_id;
+    // Unit and subtotal are per physical item. Preserve both official price lines, without losing extra-point charges.
+    if (additional) {
+      measured.unit_cents = priced.unit_cents + extra * additional.unit_cents;
+      measured.subtotal_cents = priced.amount_cents + additional.amount_cents;
+      measured.pricing_snapshot.server_amount_cents = measured.subtotal_cents;
+    }
     if (input.service_type === "reference_match" && input.reference_sample_id) {
       measurementExecution.reference = await freezeMeasurementReference(db,orgId,input.reference_sample_id,measurementExecution);
       measured.pricing_snapshot.measurement_reference_id = measurementExecution.reference.benchmark_id;
@@ -1094,10 +1106,12 @@ export async function getCustomerCommerceCatalog(db: DB, actor: Actor) {
   );
 
   const publishedMt = (
-    await db.query<{ applicable_product_type_codes: string[]; applicable_group_codes: string[] }>(
-      `SELECT applicable_product_type_codes, applicable_group_codes
-       FROM measurement_templates
-       WHERE status = 'published' AND latest_published_version_id IS NOT NULL`,
+    await db.query<{ template_version_id: string; product_codes: string[]; points: MeasurementPoint[] }>(
+      `SELECT v.id AS template_version_id, v.effective_snapshot->'applicable_product_type_codes' AS product_codes,
+              v.effective_snapshot->'points' AS points
+         FROM measurement_templates t JOIN measurement_template_versions v ON v.id=t.latest_published_version_id
+        WHERE t.status='published' AND v.state='PUBLISHED'
+        ORDER BY (t.parent_template_id IS NOT NULL) DESC, v.published_at DESC, t.code ASC`,
     )
   ).rows;
 
@@ -1230,10 +1244,10 @@ export async function getCustomerCommerceCatalog(db: DB, actor: Actor) {
       }
     }
 
-    const hasMeasurementTemplate = publishedMt.some(
-      (mt) =>
-        mt.applicable_product_type_codes.includes(pt.code) || mt.applicable_group_codes.includes(pt.group_code),
-    );
+    // Match the exact published product mapping used by the task compiler, not a broad garment family.
+    const measurementTemplate = publishedMt.find(mt => mt.product_codes?.includes(pt.code));
+    const measurementPoints = eligibleMeasurementPoints(measurementTemplate?.points ?? []);
+    const hasMeasurementTemplate = measurementPoints.length >= 3;
     if (eligibleModSet.has("M10") && hasVideoPricing && services.has("inspection") && !videoReadinessByGroup.has(pt.group_code)) {
       videoReadinessByGroup.set(pt.group_code,await hasVerifiedVideoStation(db,pt.group_code));
     }
@@ -1262,6 +1276,12 @@ export async function getCustomerCommerceCatalog(db: DB, actor: Actor) {
       applicable_module_codes: filteredModules,
       standard_preset: getStandardInspectionPreset(rawSnap, pt.category_slug, filteredModules),
       measurement_template_ready: hasMeasurementTemplate,
+      ...(measurementTemplate && filteredModules.includes("M02") ? {
+        measurement_template_version_id: measurementTemplate.template_version_id,
+        measurement_point_options: measurementPoints.map(({ point_id, name_zh, name_en, method_zh, method_en, marker_code, unit }) => ({
+          point_id, name_zh, name_en, method_zh, method_en, marker_code, unit,
+        })),
+      } : {}),
       available_services: Array.from(services),
       reference_match_available: services.has("reference_match"),
     });
