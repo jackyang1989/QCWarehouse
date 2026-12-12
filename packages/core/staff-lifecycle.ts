@@ -340,7 +340,7 @@ export async function startStaffInvitationMfa(db: DB, token: string) {
   };
 }
 
-function verifyTotpHex(secretHex: string, otp: string): number | null {
+export function verifyTotpHex(secretHex: string, otp: string): number | null {
   const counter = Math.floor(Date.now() / 30000);
   for (const offset of [-1, 0, 1]) {
     const bytes = Buffer.alloc(8);

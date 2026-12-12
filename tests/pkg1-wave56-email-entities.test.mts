@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHmac, randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
@@ -68,7 +71,7 @@ class Client {
       if (m) this.jar.set(m[1], m[2]);
     }
     const data = await res.json();
-    assert.equal(res.status, expected, path + " " + JSON.stringify(data));
+    assert.equal(res.status, expected, path + " " + (path === "/staff/admin/bootstrap" ? data?.error?.code : JSON.stringify(data)));
     return data;
   }
   async login(email: string) {
@@ -184,6 +187,9 @@ test("TASK-178: legal entities, merchant instances (accepting_new vs legacy_only
   await receiver.fetch("/staff/admin/legal-entities", undefined, "GET", 403);
   await receiver.fetch("/staff/admin/merchant-instances", undefined, "GET", 403);
   await receiver.fetch("/staff/admin/opening-readiness", undefined, "GET", 403);
+  await receiver.fetch("/staff/admin/setup", undefined, "GET", 403);
+  await receiver.fetch("/staff/admin/bootstrap", {}, "POST", 403);
+  await admin.fetch("/staff/admin/bootstrap", {}, "POST", 403);
   const inspector = new Client();
   await inspector.login("inspector@qcw.test");
   await inspector.fetch("/staff/admin/opening-readiness", undefined, "GET", 403);
@@ -301,4 +307,122 @@ test("TASK-178: legal entities, merchant instances (accepting_new vs legacy_only
   assert.equal(readiness.capabilities.paypal_manual.default_off, true);
   assert.equal(readiness.capabilities.ocr_paddle.blocks_manual_workflow, false);
   assert.equal(readiness.opening_approved, false);
+});
+
+test("TASK-178 / 180A · first Owner: installation-only grant, expiry, target, MFA, atomic completion and restart", async () => {
+  const { ownerEntry } = await import("../packages/core/owner-bootstrap");
+  const { resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
+  const { assertLastOwnerPreserved } = await import("../packages/core/authz-contract");
+  const { hash } = await import("../packages/core/common");
+  assert.equal(resolvePortalRoute("/admin/setup")?.area, "admin");
+  assert(!resolvePortalRoute("/admin/setup/anything"));
+  assert(staffTabs("admin", ["super_admin"]).some(([path]) => path === "/admin/setup"));
+  assert(!staffTabs("admin", ["receiver"]).some(([path]) => path === "/admin/setup"));
+  const directory = mkdtempSync(join(tmpdir(), "qcw-first-owner-"));
+  const email = "verified-owner@qcw.test";
+  const path = "/staff/admin/bootstrap";
+  const priorDemo = process.env.QCW_DEMO;
+  const priorApp = process.env.APP_URL;
+  process.env.QCW_DEMO = "0";
+  process.env.APP_URL = origin;
+  const issue = (ttl = 900, extra: Record<string,string> = {}) => {
+    const file = join(directory, randomUUID());
+    const log = execFileSync(process.execPath, ["--import","tsx","scripts/provision-first-owner.mts","--issue"], {
+      env: { ...process.env, QCW_OWNER_TARGET_ORIGIN: origin, QCW_OWNER_TARGET_DATABASE: databaseName,
+        QCW_OWNER_VERIFIED_EMAIL: email, QCW_OWNER_BOOTSTRAP_FILE: file, QCW_OWNER_TTL_SECONDS: String(ttl), ...extra },
+      encoding: "utf8", stdio: "pipe",
+    });
+    const credential = readFileSync(file, "utf8");
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert(!log.includes(credential) && !log.includes(email));
+    return { action: "begin", email, credential };
+  };
+  const state = (client: Client) => transaction(db => ownerEntry(db, client.jar.get("qcw_owner_setup") ?? ""));
+  function otp(secret: string, delta = 0) {
+    const bytes = Buffer.alloc(8);
+    bytes.writeBigUInt64BE(BigInt(Math.floor(Date.now()/30000)+delta));
+    const digest = createHmac("sha1",Buffer.from(secret, "hex")).update(bytes).digest();
+    return String((digest.readUInt32BE(digest[19] & 15) & 0x7fffffff) % 1000000).padStart(6,"0");
+  }
+  try {
+    const first = new Client();
+    assert.equal(await state(first), null);
+    assert.throws(() => issue(), "An existing organization cannot be bootstrapped");
+    await resetTestPublicSchema(pool);
+    execFileSync(process.execPath, ["scripts/migrate.mjs"], {env: process.env, stdio: "pipe"});
+    assert.equal(await state(first), null);
+    await first.fetch("/staff/admin/setup", undefined, "GET", 401);
+    assert.throws(() => issue(600,{QCW_OWNER_TARGET_DATABASE:"qcw_test-wrong"}));
+    assert.throws(() => issue(600,{QCW_OWNER_TARGET_ORIGIN:"https://different.example.invalid"}));
+    const expired = issue(1);
+    await new Promise(resolve => setTimeout(resolve,1100));
+    await first.fetch(path, expired, "POST", 403);
+    const replaced = issue();
+    const grant = issue();
+    assert.equal((await state(first))?.stage,"begin");
+    await first.fetch(path, replaced, "POST", 403);
+    await first.fetch(path, {...grant,email:"other@qcw.test"}, "POST", 403);
+    await first.fetch(path, {...grant,credential:randomBytes(32).toString("base64url")}, "POST", 403);
+    const challenge = await first.fetch(path, grant);
+    assert.equal((await state(first))?.stage,"complete");
+    assert.equal(await state(new Client()),null);
+    await new Client().fetch(path,grant,"POST",403);
+    const secret = challenge.totp_secret_hex;
+    const password = randomBytes(25).toString("hex") + "Az9";
+    const completion = {
+      action:"complete", display_name:"Isolated test Owner", password, locale:"zh-CN", confirm_identity:true,
+      entity:{ entity_code:"TEST-ONLY", entity_type:"individual_operator", contact_email:email, legal_name:"Isolated test individual",
+        public_trade_name:"Test only warehouse", jurisdiction:"Test region", service_address:"Test only, no live business" },
+    };
+    await new Client().fetch(path,{...completion,totp_code:otp(secret)},"POST",403);
+    await first.fetch(path,{...completion,password:"weak",totp_code:otp(secret)},"POST",422);
+    const deniedCode = Array.from({length:12},(_,n)=>String(n).padStart(6,"0"))
+      .find(code=>![-1,0,1,2].some(d=>otp(secret,d)===code))!;
+    await first.fetch(path,{...completion,totp_code:deniedCode},"POST",422);
+    await first.fetch(path,{...completion,entity:{...completion.entity,entity_type:"company"},totp_code:otp(secret)},"POST",422);
+    assert.equal((await pool.query("SELECT id FROM users")).rowCount,0, "No partial Owner or session after draft failure");
+    const rival = new Client();
+    rival.jar = new Map(first.jar);
+    const finish = {...completion,totp_code:otp(secret)};
+    const concurrent = await Promise.all([first,rival].map(async client => {
+      const res = await handle(new Request(origin + "/api/v1" + path, {method:"POST", headers:{
+        origin, "content-type":"application/json", cookie:[...client.jar].map(([k,v])=>k+"="+v).join("; "),
+        "x-csrf-token":client.jar.get("qcw_csrf")!,
+      },body:JSON.stringify(finish)}),path);
+      if(res.status===201) for (const line of res.headers.getSetCookie()) {
+        const part = line.match(/^([^=]+)=([^;]*)/);
+        if (part) client.jar.set(part[1],part[2]);
+      }
+      return { status:res.status,client,body:await res.json() };
+    }));
+    assert.deepEqual(concurrent.map(r=>r.status).sort(),[201,403]);
+    const winner = concurrent.find(r=>r.status===201)!;
+    assert.equal(winner.body.recovery_codes.length,8);
+    const owner = winner.client;
+    const onboarded = await owner.fetch("/staff/admin/setup");
+    assert.equal(onboarded.entities[0].status,"draft");
+    assert.equal(onboarded.entities[0].registration_no,null);
+    assert.equal(onboarded.readiness.opening_approved,false);
+    assert.equal(onboarded.commercial.production,"PRODUCTION_NOT_READY");
+    assert.equal(onboarded.counts.other_admins,0);
+    assert.equal((await pool.query("SELECT id FROM sessions WHERE kind='staff' AND mfa_at IS NOT NULL")).rowCount,1);
+    const receipts = await pool.query("SELECT * FROM owner_bootstrap_audit");
+    assert.equal(receipts.rowCount,1);
+    await assert.rejects(transaction(db=>assertLastOwnerPreserved(db,receipts.rows[0].bootstrapped_user_id)),/last remaining active/);
+    const closed = await pool.query("SELECT state,grant_digest,browser_digest,pending_mfa FROM owner_setup_grants WHERE state='consumed'");
+    assert.deepEqual(closed.rows,[{ state:"consumed",grant_digest:null,browser_digest:null,pending_mfa:null }]);
+    const log = JSON.stringify((await pool.query("SELECT * FROM audit_events")).rows);
+    assert([grant.credential,secret,password,winner.body.recovery_codes[0]].every(v=>!log.includes(v)));
+    assert.equal((await pool.query("SELECT id FROM sessions WHERE token_hash=$1", [hash(owner.jar.get("session")!)])).rowCount,1);
+    assert.equal(await state(new Client()),null);
+    assert.throws(()=>issue());
+    await new Client().fetch(path,grant,"POST",403);
+    const resumed = new Client();
+    await resumed.fetch("/staff/auth/login",{ email, password, otp:otp(secret,1) });
+    assert.equal((await resumed.fetch("/staff/admin/setup")).entities[0].id,onboarded.entities[0].id);
+  } finally {
+    if(priorDemo===undefined) delete process.env.QCW_DEMO; else process.env.QCW_DEMO=priorDemo;
+    if(priorApp===undefined) delete process.env.APP_URL; else process.env.APP_URL=priorApp;
+    rmSync(directory,{recursive:true,force:true});
+  }
 });

@@ -15,6 +15,8 @@ import { cancelOutboxJob, getWorkerOperationsOverview, pauseScheduledJob, reconc
 import { quotePolicy, quotePolicyInput, saveQuotePolicy } from "./quote-policy";
 import { customerEmailDeliveryStatus, createNotificationTemplateDraft, emailChannelReadiness, listNotificationTemplates, publishNotificationTemplate, receivePostmarkWebhook, receiveResendWebhook, retryEmailDelivery, staffEmailDeliveries } from "./email";
 import { adminCommunicationHistoryQuerySchema, getAdminCommunicationDetail, getCustomerNotificationDetail, getStaffNotificationDetail, listAdminCommunicationHistory, listStaffInbox, markAllStaffInboxRead, markStaffInboxRead, runLegacyReconciliation, staffNotificationQuerySchema } from "./communications";
+import { completeOwnerSetup, finishOwnerSchema, startOwnerSchema, startOwnerSetup } from "./owner-bootstrap";
+import { openingSetup } from "./opening-setup";
 import { activateLegalEntity, createLegalEntityDraft, createMerchantInstance, evaluateOpeningReadinessMatrix, legalEntityCreateSchema, listLegalEntities, listMerchantInstances, merchantInstanceCreateSchema, merchantInstanceStatusSchema, retireLegalEntity, transitionMerchantInstanceStatus } from "./legal-merchants";
 import { acceptStaffInvitation, createAndInviteStaff, getStaffDetail, listStaffDirectory, offboardStaffAccount, previewStaffInvitation, resendStaffInvitation, revokeAllStaffSessions, revokeStaffInvitation, staffAcceptInviteSchema, staffInviteSchema, staffOffboardSchema, startStaffInvitationMfa } from "./staff-lifecycle";
 import { archiveRbacRole, assignCustomRoleToStaff, computeEffectiveStaffPermissions, createCustomRbacRoleDraft, listRbacRoles, previewRbacRoleImpact, publishRbacRole, rbacAssignmentSchema, rbacRoleDraftSchema, removeCustomRoleFromStaff } from "./rbac-admin";
@@ -635,7 +637,7 @@ const emailSchema=z.email().max(254).transform(v=>v.toLowerCase());
 const photoKinds=z.enum(["intake_outer","intake_open","label_photo","shot","defect","dispatch","attachment"]);
 const publicShareRoute=new RegExp("^/public/report-shares/("+shareTokenPattern+")(?:/photos/(\\d{1,6})/(\\d{1,6})/(\\d{1,6}))?$");
 function isPrivatePublicRoute(path:string) {
-  return path.startsWith("/public/report-shares/")||path.startsWith("/public/business-report-shares/")||path.startsWith("/public/reports/verify/")||path.startsWith("/public/manual-quotes/")||path.startsWith("/public/pay/");
+  return path==="/staff/admin/bootstrap"||path==="/staff/admin/setup"||path.startsWith("/public/report-shares/")||path.startsWith("/public/business-report-shares/")||path.startsWith("/public/reports/verify/")||path.startsWith("/public/manual-quotes/")||path.startsWith("/public/pay/");
 }
 function privateShareResponse(response:Response) {
   response.headers.set("cache-control","private, no-store");
@@ -2674,6 +2676,30 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const merchantStatus=path.match(/^\/staff\/admin\/merchant-instances\/([a-f0-9-]{36})\/status$/i);
   if(method==="POST" && merchantStatus) {
     return extraWrite(req,path,actor,merchantInstanceStatusSchema,(db,a,b)=>transitionMerchantInstanceStatus(db,a,idSchema.parse(merchantStatus[1]),b,hash(getCookie(req,"session"))));
+  }
+  if(method==="GET" && path==="/staff/admin/setup") {
+    return privateJson(await transaction(db=>openingSetup(db,actorRequired(actor))));
+  }
+  if(method==="POST" && path==="/staff/admin/bootstrap") {
+    csrf(req,"origin_only");
+    guard(!actor && !url.search, "FORBIDDEN", "Owner setup requires a dedicated installation session.",403);
+    guard(req.headers.get("content-type")?.split(";")[0]==="application/json","INVALID_REQUEST","Use JSON.",422);
+    const body=z.discriminatedUnion("action",[startOwnerSchema,finishOwnerSchema]).parse(await input(req));
+    if(body.action==="begin") {
+      const result=await transaction(db=>startOwnerSetup(db,body));
+      const ttl=Math.max(1,Math.min(900,Math.ceil((Date.parse(result.expires)-Date.now())/1000)));
+      return privateJson({expires:result.expires,totp_secret_hex:result.secret},200,[
+        cookie("qcw_owner_setup",result.browser,ttl),csrfCookie(csrfTokenFor(result.browser),ttl)]);
+    }
+    const browser=getCookie(req,"qcw_owner_setup");
+    guard(browser && verifyCsrfToken(browser,req.headers.get("x-csrf-token")??""),"CSRF_INVALID","Return to the authorized browser.",403);
+    const result=await transaction(db=>completeOwnerSetup(db,browser,body));
+    if(result.state==="denied") {
+      return privateJson({error:{code:result.revoked?"OWNER_BOOTSTRAP_CLOSED":"INVALID_TOTP_CODE",message:"Authenticator verification failed."}},
+        result.revoked?403:422,result.revoked?[cookie("qcw_owner_setup","",0),csrfCookie("",0)]:[]);
+    }
+    return privateJson({state:result.state,recovery_codes:result.recovery_codes},201,
+      [...authResult(result),cookie("qcw_owner_setup","",0)]);
   }
   if(method==="GET" && path==="/staff/admin/opening-readiness") {
     return json(await transaction(db=>evaluateOpeningReadinessMatrix(db,actorRequired(actor))));

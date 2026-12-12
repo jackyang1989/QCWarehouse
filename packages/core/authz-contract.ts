@@ -365,6 +365,7 @@ export const ADMIN_DIRECT_ROUTE_ROLES: Record<string, readonly StaffRole[]> = {
   "/admin/workstations": ["super_admin","warehouse_admin"],
   "/admin/devices": ["super_admin","warehouse_admin"],
   "/admin/users": ["super_admin"],
+  "/admin/setup": ["super_admin"],
   "/admin/invitations": ["super_admin"],
   "/admin/roles": ["super_admin"],
   "/admin/audit": ["super_admin"],
@@ -558,7 +559,7 @@ export function redactFieldsForActor<T extends Record<string, unknown>>(
  * Permitted ONLY while zero active super_admin accounts exist and valid bootstrap credential matches.
  * Permanently closed once an Owner exists so ordinary roles or replay requests cannot invoke it.
  */
-const OWNER_LIFECYCLE_LOCK_KEY = "owner:super_admin:lifecycle";
+export const OWNER_LIFECYCLE_LOCK_KEY = "owner:super_admin:lifecycle";
 
 export async function authorizeOwnerBootstrap(
   db: Pick<DB, "query">,

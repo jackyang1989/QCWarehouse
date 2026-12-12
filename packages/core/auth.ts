@@ -81,7 +81,7 @@ export async function requireStaffMfa(db:DB,actor:Actor,sessionHash:string,maxAg
     and s.mfa_at>now()-make_interval(mins=>$3)`,[sessionHash,actor.id,maxAgeMinutes])).rowCount;
   guard(verified,"STAFF_REAUTH_REQUIRED","Sign in with your staff second factor again before continuing.",403);
 }
-async function session(db: DB, userId: string, kind: Actor["kind"], mfa = false) {
+export async function session(db: DB, userId: string, kind: Actor["kind"], mfa = false) {
   const secret = token();
   const interval = kind === "customer" ? "30 days" : "12 hours";
   await db.query(`insert into sessions(id,user_id,kind,token_hash,auth_version,expires_at,mfa_at)

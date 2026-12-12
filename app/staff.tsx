@@ -25,6 +25,7 @@ import { AdminDispositionsWorkbench, AdminIncidentsWorkbench, AdminOverviewDashb
 import { BilingualEntityPanel } from "./bilingual-editor";
 import { OperationNoteList, OperationNotes } from "./operation-notes";
 import { operationNoteLimit } from "../packages/core/order-note-limits";
+import { OpeningDesk } from "./admin/setup/desk";
 import { FacilityAdministration } from "./admin-facilities";
 import { RegionAdministration, RegionPicker } from "./admin-region-desk";
 import { StaffAdministration } from "./admin-staff-desk";
@@ -2171,6 +2172,7 @@ const LEGAL_KIND_ZH: Record<string, string> = {
 };
 
 export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:boolean}) {
+  if (path === "/admin/setup" && actor.roles.includes("super_admin")) return <OpeningDesk/>;
   if (path === "/admin/privacy") return <AdminPrivacyDesk actor={actor}/>;
   if (path === "/admin/settings/regions") return <RegionAdministration actor={actor}/>;
   if (["/admin/warehouses","/admin/workstations","/admin/devices"].includes(path)) {
