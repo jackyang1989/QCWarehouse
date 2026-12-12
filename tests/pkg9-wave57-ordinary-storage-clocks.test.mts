@@ -406,7 +406,7 @@ test("T57-1 (STG-01 · Policy Snapshot SoD, Historical 30d Promise Lock, Golden 
   await pool.query(
     `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, commercial_snapshot)
      VALUES ($1, $2, $3, $4, 'inspecting', 1, 9000, 'USD', now(),
-             '{"report_locale_set":["en-US"],"primary_report_locale":"en-US","storage_policy_snapshot":{"free_days":30,"timezone":"Asia/Shanghai","policy_version":"LEGACY-30D-PROMISE","rate_schedule":{"currency":"USD","standard_apparel_cents":20}}}'::jsonb)`,
+             '{"report_locale_set":["en-US"],"primary_report_locale":"en-US","storage_policy_snapshot":{"free_days":30,"timezone":"Asia/Shanghai","policy_version":"LEGACY-30D-PROMISE","rate_schedule":{"currency":"USD","standard_apparel_cents":20,"carton_medium_cents":100}}}'::jsonb)`,
     [histOrderId, custA.orgId, custA.userId, histOrderNo],
   );
   await pool.query(
@@ -571,6 +571,7 @@ test("T57-2 (STG-02 · Unknown-Owner Guard, Waiting->PostReport Switch, Non-Refr
   assert.equal(unkErr.body.error.code, "STORAGE_UNKNOWN_OWNER_BILLING_FORBIDDEN");
 
   // 2. Customer waiting clock -> switches cleanly to post_report_free upon initial report release without double clocks
+  const waitStorageSnap = await transaction(db => buildLockedOrderStoragePolicySnapshot(db));
   const waitOrderId = randomUUID();
   const waitLineId = randomUUID();
   const waitExpId = randomUUID();
@@ -580,8 +581,8 @@ test("T57-2 (STG-02 · Unknown-Owner Guard, Waiting->PostReport Switch, Non-Refr
   await pool.query(
     `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, commercial_snapshot)
      VALUES ($1, $2, $3, $4, 'inspecting', 1, 7000, 'USD', now(),
-             '{"report_locale_set":["en-US"],"primary_report_locale":"en-US"}'::jsonb)`,
-    [waitOrderId, custA.orgId, custA.userId, `QW57W${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`],
+             '{"report_locale_set":["en-US"],"primary_report_locale":"en-US"}'::jsonb || jsonb_build_object('storage_policy_snapshot',$5::jsonb))`,
+    [waitOrderId, custA.orgId, custA.userId, `QW57W${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`,JSON.stringify(waitStorageSnap)],
   );
   await pool.query(
     `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
@@ -702,7 +703,7 @@ test("T57-3 (STG-03 · Mutual Exclusion, Volume Guard, Missed-Run Catch-Up, Waiv
   assert.equal(pass1.accrued_entries_created, 2);
   assert.equal(pass1.accrued_total_cents, 40);
 
-  // 3. Switch billing segment to per_carton (carton_medium, $1.00/day = 100 cents from snapshot fallback) right at Cycle 3 start (free_until + 48h)
+  // 3. Switch billing segment to per_carton (carton_medium, $1.00/day = 100 cents explicitly locked before acceptance) right at Cycle 3 start (free_until + 48h)
   await financeStaff.client.fetch(
     `/staff/storage/clocks/${histClockId}/segment`,
     { tier_code: "carton_medium", quantity_units: 1, effective_from: new Date(freeUntilMs + 2 * DAY).toISOString(), reason: "Repacked into medium carton" },
@@ -852,8 +853,8 @@ test("T57-5 (Audit Remediations · Overdue Waiting Switch, Uninspected Exclusion
   await pool.query(
     `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, commercial_snapshot)
      VALUES ($1, $2, $3, $4, 'inspecting', 1, 7000, 'USD', now(),
-             '{"report_locale_set":["en-US"],"primary_report_locale":"en-US"}'::jsonb)`,
-    [remOrderId, custA.orgId, custA.userId, `QW57R${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`],
+             '{"report_locale_set":["en-US"],"primary_report_locale":"en-US"}'::jsonb || jsonb_build_object('storage_policy_snapshot',$5::jsonb))`,
+    [remOrderId, custA.orgId, custA.userId, `QW57R${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`,JSON.stringify(lockedOrderSnap)],
   );
   await pool.query(
     `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)

@@ -1136,8 +1136,7 @@ assert any("/verify/report/" in url for url in links)
   );
 });
 
-test("T55-5 (E513 · Supplemental Locale Release Preserves Storage Clock + 063 DB 55000 Triggers + Bilingual Errors)", async () => {
-  // 1. Seed a single-locale (en-US) order -> publish initial_delivery -> request zh-CN supplemental -> publish supplemental without changing storage_until or report_published_at!
+async function publishSingleLocale(terms?:Record<string,unknown>,paidDays?:number) {
   const sOrderId = randomUUID();
   const sLineId = randomUUID();
   const sPkgId = randomUUID();
@@ -1149,9 +1148,24 @@ test("T55-5 (E513 · Supplemental Locale Release Preserves Storage Clock + 063 D
   await pool.query(
     `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, commercial_snapshot)
      VALUES ($1, $2, $3, $4, 'inspecting', 1, 8000, 'USD', now(),
-             '{"report_locale_set":["en-US"],"primary_report_locale":"en-US","storage_policy_snapshot":{"free_days":15,"timezone":"Asia/Shanghai"}}'::jsonb)`,
-    [sOrderId, custA.orgId, custA.userId, `QW55SUP${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`],
+             '{"report_locale_set":["en-US"],"primary_report_locale":"en-US"}'::jsonb || $5::jsonb)`,
+    [sOrderId, custA.orgId, custA.userId, `QW55SUP${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+     JSON.stringify(terms ? {storage_policy_snapshot:terms} : {})],
   );
+  if (paidDays !== undefined) {
+    // Archived contract inputs only. No customer-facing prices or live payment
+    // gateways are used to construct the isolated historical quote.
+    const cartId=randomUUID();
+    await pool.query(`insert into commerce_carts (id,org_id,created_by,status) values ($1,$2,$3,'converted')`,
+      [cartId,custA.orgId,custA.userId]);
+    const row=await pool.query(`insert into commerce_quote_receivable_links
+      (org_id,cart_id,order_id,legal_entity_id,merchant_instance_id,report_locale_set,primary_report_locale,
+       amount_cents,frozen_snapshot,status,created_by)
+      select $1,$2,$3,m.legal_entity_id,m.id,array['en-US'],'en-US',8000,$4::jsonb,'paid',$5
+        from merchant_instances m where m.instance_code='MI-W55-ARCHIVE' and m.environment='sandbox'`,
+      [custA.orgId,cartId,sOrderId,JSON.stringify({storage_policy_snapshot:{free_days:paidDays,timezone:"Asia/Shanghai"}}),custA.userId]);
+    assert.equal(row.rowCount,1,"Historical quote requires the isolated merchant fixture");
+  }
   await pool.query(
     `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
      VALUES ($1, $2, $3, $4, $5, $6, 1, '{}'::jsonb, '{}'::jsonb)`,
@@ -1201,8 +1215,14 @@ test("T55-5 (E513 · Supplemental Locale Release Preserves Storage Clock + 063 D
   for (const v of sub1.body.variants as Array<{ id: string }>) {
     await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve" }, "POST", 200);
   }
-  await reviewerA.client.fetch(`/staff/reports/business/${sBrId}/publish-release`, {}, "POST", 200);
+  const publication=await reviewerA.client.fetch(`/staff/reports/business/${sBrId}/publish-release`, {}, "POST", 200);
+  return {sOrderId,sBrId,sItemId,release:publication.body.release};
+}
 
+
+test("T55-5 (E513 · Supplemental Locale Release Preserves Storage Clock + 063 DB 55000 Triggers + Bilingual Errors)", async () => {
+  // 1. Seed a single-locale (en-US) order -> publish initial_delivery -> request zh-CN supplemental -> publish supplemental without changing storage_until or report_published_at!
+  const {sOrderId,sBrId,sItemId}=await publishSingleLocale({free_days:15,timezone:"Asia/Shanghai"});
   const initialDates = await pool.query<{ report_published_at: Date; storage_until: Date }>(
     `SELECT o.report_published_at, w.storage_until
      FROM orders o, warehouse_items w
@@ -1278,4 +1298,39 @@ test("T55-5 (E513 · Supplemental Locale Release Preserves Storage Clock + 063 D
     assert(localizeErrorCode(code, "en-US") !== localizeErrorCode("UNKNOWN_55", "en-US"), `Missing en-US for ${code}`);
     assert(localizeErrorCode(code, "zh-CN") !== localizeErrorCode("UNKNOWN_55", "zh-CN"), `Missing zh-CN for ${code}`);
   }
+});
+
+test("T55-6: Missing or conflicting storage commitments stay under review; a paid frozen quote restores its own period only", async () => {
+  await pool.query(`with legal as (insert into legal_entities
+    (entity_code,entity_type,public_trade_name,legal_name,jurisdiction,contact_email,service_address,status)
+    values ('LE-W55-ARCHIVE','company','Test','Test Archive Co','US','test@qcw.test','Test fixture','active') returning id)
+    insert into merchant_instances (instance_code,provider,environment,legal_entity_id,external_account_id,
+      supported_currencies,settlement_account_masked,status)
+    select 'MI-W55-ARCHIVE','stripe','sandbox',id,'acct_w55_fixture',array['USD'],'****0000','legacy_only' from legal`);
+  for(const [terms,paidDays] of [[undefined,undefined],[{free_days:""},undefined],[{free_days:15},30]] as const){
+    const {sOrderId,sBrId,sItemId,release}=await publishSingleLocale(terms,paidDays);
+    assert.equal(release.storage_policy_snapshot.policy_source,"review_required");
+    assert.equal(release.free_storage_started_at,null);
+    assert.equal(release.free_storage_until,null);
+    assert.deepEqual(release.free_storage_item_ids,[]);
+    const replay=await reviewerA.client.fetch(`/staff/reports/business/${sBrId}/publish-release`,{}, "POST",200);
+    assert.equal(replay.body.already_published,true);
+    const row=(await pool.query(`select w.storage_until,
+      (select count(*)::int from storage_custody_clocks c where c.warehouse_item_id=w.id) clocks,
+      (select count(*)::int from audit_events a where a.action='report_storage_review_required' and a.entity_id=w.id
+        and a.after->>'order_id'=$2::text) reviews from warehouse_items w where w.id=$1`,[sItemId,sOrderId])).rows[0];
+    assert.deepEqual(row,{storage_until:null,clocks:0,reviews:1});
+  }
+  const {sItemId,release}=await publishSingleLocale(undefined,90);
+  assert.equal(release.storage_policy_snapshot.policy_source,"paid_quote_snapshot");
+  const clock=(await pool.query(`select c.id,c.free_window_days,c.free_started_at,c.free_until_at,s.billing_mode,s.unit_rate_cents
+    from storage_custody_clocks c join storage_billing_segments s on s.clock_id=c.id
+    where c.warehouse_item_id=$1 and c.initial_release_id=$2`,[sItemId,release.id])).rows[0];
+  assert.equal(clock.free_window_days,90);
+  assert.equal(+clock.free_until_at-+clock.free_started_at,90*86400000);
+  assert.equal(clock.billing_mode,"special_manual_quote");
+  assert.equal(clock.unit_rate_cents,0);
+  const denied=await superAdmin.client.fetch(`/staff/storage/clocks/${clock.id}/segment`,
+    {tier_code:"standard_apparel",reason:"Unapproved unit rate must stay blocked."},"POST",409);
+  assert.equal(denied.body.error.code,"STORAGE_CLOCK_INVALID_STATE");
 });

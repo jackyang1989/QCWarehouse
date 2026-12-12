@@ -468,26 +468,19 @@ export async function publishStoragePolicyVersion(
 
 // ---------- 2. Post-Report & Customer-Waiting Clock Starts (STG-01 / STG-02) ----------
 
-// Legacy releases have no report_publish_releases row. Their binding is the
-// reviewed report version plus the order's terms, never a current price book.
-type LegacyStorage = {
-  versionId: string;
-  terms: Record<string, unknown> | null;
-  source: "order_commercial_snapshot" | "paid_quote_snapshot" | "review_required";
-  category: string;
-};
-
-export async function startLegacyReportStorage(
-  db: DB, params: { orgId: string; orderId: string; versionId: string; actorId: string },
+// Both report formats use the same authoritative commitment and custody scope.
+// A paid immutable quote may restore an absent order snapshot, never overrule
+// a conflicting one. No published-at-time global fallback is allowed (§64.1).
+export async function prepareReportStorage(
+  db: DB, params: { orgId: string; orderId: string; orderLineId?: string; compiledBatchId?: string | null },
 ) {
   const order = await one<{ terms: Record<string, unknown> | null; started_at: string }>(db,
-    `SELECT commercial_snapshot->'storage_policy_snapshot' AS terms, report_published_at::text AS started_at
-     FROM orders WHERE id=$1 AND org_id=$2 AND report_published_at IS NOT NULL FOR UPDATE`,
-    [params.orderId, params.orgId]);
+    `SELECT commercial_snapshot->'storage_policy_snapshot' AS terms, now()::text AS started_at
+     FROM orders WHERE id=$1 AND org_id=$2 FOR UPDATE`, [params.orderId, params.orgId]);
   const paid = (await db.query<{ terms: Record<string, unknown> }>(
     `SELECT frozen_snapshot->'storage_policy_snapshot' AS terms
      FROM commerce_quote_receivable_links WHERE order_id=$1 AND org_id=$2 AND status='paid'
-       AND frozen_snapshot ? 'storage_policy_snapshot' ORDER BY created_at,id`,
+       AND frozen_snapshot ? 'storage_policy_snapshot' ORDER BY created_at,id FOR SHARE`,
     [params.orderId, params.orgId])).rows;
   const supplied = [order.terms, ...paid.map(p => p.terms)]
     .filter((v): v is Record<string, unknown> => v != null && canonicalJson(v) !== "{}");
@@ -517,23 +510,34 @@ export async function startLegacyReportStorage(
      FROM order_lines l JOIN order_line_item_links a ON a.order_line_id=l.id AND a.unlinked_at IS NULL
      JOIN warehouse_items w ON w.id=a.item_id AND w.org_id=l.org_id
      JOIN categories c ON c.id=l.category_id
-     WHERE l.order_id=$1 AND l.org_id=$2 AND w.custody_state IN ('received','stored')
+     WHERE l.order_id=$1 AND l.org_id=$2 AND ($3::uuid IS NULL OR l.id=$3)
+       AND w.custody_state IN ('received','stored')
        AND w.storage_until IS NULL AND w.sampling_disposition NOT IN ('uninspected_custody_only','replaced_out')
        AND EXISTS (SELECT 1 FROM inspection_tasks t WHERE t.order_line_id=l.id AND t.state='QA_APPROVED'
+         AND ($4::uuid IS NULL OR t.compiled_batch_id=$4)
          AND (t.assignment_id=a.id OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id=t.group_id AND gm.assignment_id=a.id)))
-       AND NOT EXISTS (SELECT 1 FROM storage_custody_clocks c WHERE c.warehouse_item_id=w.id
-         AND c.clock_kind='return_reintake' AND c.status NOT IN ('dispatched_stopped','cancelled_stopped'))
-     ORDER BY l.id,w.id FOR UPDATE OF w`, [params.orderId, params.orgId])).rows;
-  for (const item of items) {
-    await startPostReportStorageClockForRelease(db, {
-      ...params, orderLineId: item.order_line_id, businessReportId: null, releaseId: null,
-      startedAt: order.started_at, itemIds: [item.id], commercialSnapshot: null,
-      legacy: { versionId: params.versionId, terms, source, category: item.category },
-    });
-  }
+       AND NOT EXISTS (SELECT 1 FROM storage_custody_clocks c WHERE c.warehouse_item_id=w.id AND
+         ((c.clock_kind='return_reintake' AND c.status NOT IN ('dispatched_stopped','cancelled_stopped')) OR
+          (c.clock_kind='post_report_free' AND c.status <> 'cancelled_stopped')))
+       AND NOT EXISTS (SELECT 1 FROM golden_sample_benchmarks g WHERE g.item_id = w.id
+         AND g.state IN ('qa_approved','sealed','contract_pending_payment','active','frozen','expired'))
+     ORDER BY l.id,w.id FOR UPDATE OF w`,
+    [params.orderId, params.orgId, params.orderLineId ?? null, params.compiledBatchId ?? null])).rows;
+  const until = terms && items.length ? (await one<{ until_at: string }>(db,
+    `SELECT (((now() AT TIME ZONE $1) + make_interval(days => $2)) AT TIME ZONE $1)::text AS until_at`,
+    [terms.timezone, terms.free_days])).until_at : null;
+  return { ...params, items, source, terms, startedAt: order.started_at, until };
 }
 
-async function listPendingLegacyStorageReviews(
+export async function startLegacyReportStorage(
+  db: DB, params: { orgId: string; orderId: string; versionId: string; actorId: string },
+) {
+  await startPostReportStorageClockForRelease(db, await prepareReportStorage(db, params), {
+    legacyVersionId: params.versionId, businessReportId: null, releaseId: null, actorId: params.actorId,
+  });
+}
+
+async function listPendingStorageReviews(
   db: DB, orgId: string | null, orderId: string | null, warehouses: string[] | null,
 ) {
   return (await db.query<{ item_code:string; order_public_no:string; reason:string }>(
@@ -552,58 +556,22 @@ async function listPendingLegacyStorageReviews(
      ORDER BY a.at DESC,w.code LIMIT 200`, [orgId, orderId, warehouses])).rows;
 }
 
-async function modernReleaseTerms(db: DB, commercialSnapshot: Record<string, unknown> | null) {
-  const activePolicy = await resolveActivePublishedPolicySnapshot(db, "ORDINARY-DEFAULT");
-  const snapRaw =
-    commercialSnapshot?.storage_policy_snapshot &&
-    typeof commercialSnapshot.storage_policy_snapshot === "object"
-      ? (commercialSnapshot.storage_policy_snapshot as Record<string, unknown>)
-      : {};
-
-  // Honor historical/order-locked commitments (e.g. legacy 30d/90d free days & locked rates)
-  const lockedFreeDays = Number(snapRaw.free_days ?? activePolicy.ordinary_free_days);
-  const effectiveDays = Number.isFinite(lockedFreeDays) && lockedFreeDays >= 0 ? Math.min(365, Math.floor(lockedFreeDays)) : 15;
-  const timezone = typeof snapRaw.timezone === "string" ? snapRaw.timezone : activePolicy.timezone;
-  return {
-    source: Object.keys(snapRaw).length > 0 ? "order_commercial_snapshot" : "active_storage_policy",
-    policy_version_id: snapRaw.policy_version_id ?? activePolicy.policy_version_id,
-    policy_version: snapRaw.policy_version ?? activePolicy.semantic_version,
-    free_days: effectiveDays,
-    timezone,
-    rate_schedule:
-      snapRaw.rate_schedule && typeof snapRaw.rate_schedule === "object"
-        ? snapRaw.rate_schedule
-        : activePolicy.rate_schedule,
-    reminder_schedule: activePolicy.reminder_schedule,
-    statement_cycle_days: Number(snapRaw.statement_cycle_days ?? activePolicy.statement_cycle_days),
-  };
-}
-
 export async function startPostReportStorageClockForRelease(
   db: DB,
-  params: {
-    orgId: string;
-    orderId: string;
-    orderLineId: string;
-    businessReportId: string | null;
-    releaseId: string | null;
-    legacy?: LegacyStorage;
-    itemIds: string[];
-    startedAt: string;
-    commercialSnapshot: Record<string, unknown> | null;
-    actorId: string;
-  },
+  plan: Awaited<ReturnType<typeof prepareReportStorage>>,
+  identity: { actorId: string } & (
+    { businessReportId: string; releaseId: string; legacyVersionId?: never } |
+    { businessReportId: null; releaseId: null; legacyVersionId: string }
+  ),
 ) {
-  if (params.itemIds.length === 0) return { started_clocks: [] };
-
-  const { legacy } = params;
-  const lockedSnapshot = legacy ? {
-    ...legacy.terms, source: legacy.source, category: legacy.category, legacy_report_version_id: legacy.versionId,
-    free_days: legacy.terms?.free_days, timezone: legacy.terms?.timezone, policy_version_id: legacy.terms?.policy_version_id,
-  } : await modernReleaseTerms(db, params.commercialSnapshot);
-
+  const params = { ...plan, ...identity };
   const startedClocks: Array<Record<string, unknown>> = [];
-  for (const itemId of params.itemIds) {
+  for (const {id: itemId, order_line_id: orderLineId, category} of plan.items) {
+    const lockedSnapshot = {
+      ...plan.terms, source: plan.source, category,
+      ...(identity.legacyVersionId ? { legacy_report_version_id: identity.legacyVersionId } : { report_release_id: identity.releaseId }),
+      free_days: plan.terms?.free_days, timezone: plan.terms?.timezone, policy_version_id: plan.terms?.policy_version_id,
+    };
     // §64.5 Mutual exclusion: Golden Sample benchmark items NEVER auto-enter ordinary storage billing clocks
     const goldenLock = (
       await db.query<{ id: string }>(
@@ -671,30 +639,22 @@ export async function startPostReportStorageClockForRelease(
       );
     }
 
-    const rates = legacy?.terms?.rate_schedule as Record<string, unknown> | undefined;
+    const rates = plan.terms?.rate_schedule as Record<string, unknown> | undefined;
     const cents = rates?.standard_apparel_cents;
-    const manualRate = Boolean(legacy && !(legacy.category === "apparel" &&
-      typeof cents === "number" && Number.isSafeInteger(cents) && cents > 0 && cents <= 100000 &&
-      (rates?.currency === "USD" || rates?.currency === "CNY")));
-    if (legacy && (!legacy.terms || manualRate)) {
+    const manualRate = category !== "apparel" || plan.terms?.policy_version === "ORDINARY-DEFAULT@draft-default" ||
+      typeof cents !== "number" || !Number.isSafeInteger(cents) || cents <= 0 || cents > 100000 ||
+      (rates?.currency !== "USD" && rates?.currency !== "CNY");
+    if (!plan.terms || manualRate) {
       await audit(db, null, "report_storage_review_required", "warehouse_items", itemId, {
-        order_id: params.orderId, report_version_id: legacy.versionId,
-        reason: legacy.terms ? "rate_unverified" : "terms_unverified",
+        order_id: params.orderId, report_version_id: identity.legacyVersionId, release_id: identity.releaseId,
+        reason: plan.terms ? "rate_unverified" : "terms_unverified",
       });
-      // No fabricated expiry, free-day reminder, billing segment or debt.
-      if (!legacy.terms) continue;
+      // Never fabricate an expiry, billing segment or reminder.
+      if (!plan.terms) continue;
     }
     const effectiveDays = Number(lockedSnapshot.free_days);
     const timezone = String(lockedSnapshot.timezone);
-    const freeUntilTs = (
-      await one<{ until_at: string }>(
-        db,
-        legacy
-          ? `SELECT ((($1::timestamptz AT TIME ZONE $3) + make_interval(days => $2)) AT TIME ZONE $3)::text AS until_at`
-          : `SELECT ($1::timestamptz + make_interval(days => $2))::text AS until_at`,
-        legacy ? [params.startedAt, effectiveDays, timezone] : [params.startedAt, effectiveDays],
-      )
-    ).until_at;
+    const freeUntilTs = plan.until!;
     await db.query(
       `UPDATE warehouse_items SET storage_until = $2::timestamptz WHERE id = $1`,
       [itemId, freeUntilTs],
@@ -716,7 +676,7 @@ export async function startPostReportStorageClockForRelease(
         params.orgId,
         itemId,
         params.orderId,
-        params.orderLineId,
+        orderLineId,
         params.businessReportId,
         params.releaseId,
         typeof lockedSnapshot.policy_version_id === "string" ? lockedSnapshot.policy_version_id : null,
@@ -1447,10 +1407,12 @@ export async function changeStorageBillingSegment(
        (!input.tier_code.endsWith("_apparel") || clock.locked_policy_snapshot.category === "apparel")),
       "RETURN_STORAGE_REVIEW_REQUIRED", "No approved rate for this tier.", 409);
   }
-  if (clock.locked_policy_snapshot.legacy_report_version_id && input.tier_code !== "special_manual_quote") {
+  if ((clock.locked_policy_snapshot.legacy_report_version_id || clock.locked_policy_snapshot.report_release_id) &&
+      input.tier_code !== "special_manual_quote") {
     const rates = clock.locked_policy_snapshot.rate_schedule as Record<string, unknown> | undefined;
     const cents = rates?.[`${input.tier_code}_cents`];
-    guard(typeof cents === "number" && Number.isSafeInteger(cents) && cents > 0 && cents <= (mode === "per_volume_cbm" ? 500000 : 100000) &&
+    guard(clock.locked_policy_snapshot.policy_version !== "ORDINARY-DEFAULT@draft-default" &&
+      typeof cents === "number" && Number.isSafeInteger(cents) && cents > 0 && cents <= (mode === "per_volume_cbm" ? 500000 : 100000) &&
       (rates?.currency === "USD" || rates?.currency === "CNY") &&
       (!input.tier_code.endsWith("_apparel") || clock.locked_policy_snapshot.category === "apparel"),
       "STORAGE_CLOCK_INVALID_STATE", "Verify the historical agreement before applying this storage rate.", 409);
@@ -1977,7 +1939,7 @@ export async function getOrderStorageSummaryForCustomer(
     order_state: ord.state,
     report_published_at: ord.report_published_at,
     total_outstanding_cents: totalOutstandingCents,
-    pending_reviews: await listPendingLegacyStorageReviews(db, orgId, ord.id, null),
+    pending_reviews: await listPendingStorageReviews(db, orgId, ord.id, null),
     policy_summary: publicPolicy,
     items: clocks.map((c) => {
       const remainingMs = new Date(c.free_until_at).getTime() - nowMs;
@@ -2035,5 +1997,5 @@ export async function listStaffStorageClocks(
       [opts?.status ?? null, opts?.orgId ?? null, scopedWarehouses],
     )
   ).rows;
-  return { items: clocks, pending_reviews: await listPendingLegacyStorageReviews(db, opts?.orgId ?? null, null, scopedWarehouses) };
+  return { items: clocks, pending_reviews: await listPendingStorageReviews(db, opts?.orgId ?? null, null, scopedWarehouses) };
 }

@@ -7,7 +7,7 @@ import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-template
 import { qaReturnPhotoEditVersion } from "./photo-editor";
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
 import {
-  resolveActivePublishedPolicySnapshot,
+  prepareReportStorage,
   startPostReportStorageClockForRelease,
 } from "./ordinary-storage";
 import {
@@ -136,40 +136,6 @@ export const publishBusinessReleaseSchema = z.object({
 
 function releaseCode(prefix = "REL"): string {
   return `${prefix}-${uuid().slice(0, 8).toUpperCase()}`;
-}
-
-function parseFreeStorageDaysFromSnapshot(snapshot: unknown): {
-  free_days: number;
-  timezone: string;
-  policy_source: string;
-  raw_snapshot: Record<string, unknown>;
-} {
-  const raw =
-    snapshot && typeof snapshot === "object"
-      ? (snapshot as Record<string, unknown>)
-      : {};
-  const candidates = [
-    raw.free_days,
-    raw.free_storage_days,
-    raw.free_storage_days_default,
-  ];
-  let days = 15;
-  let source = "platform_default_15d";
-  for (const cand of candidates) {
-    const num = typeof cand === "number" ? cand : typeof cand === "string" ? Number(cand) : NaN;
-    if (Number.isInteger(num) && num >= 0 && num <= 365) {
-      days = num;
-      source = "order_commercial_snapshot";
-      break;
-    }
-  }
-  const tz = typeof raw.timezone === "string" && raw.timezone.trim() ? raw.timezone.trim() : "Asia/Shanghai";
-  return {
-    free_days: days,
-    timezone: tz,
-    policy_source: source,
-    raw_snapshot: raw,
-  };
 }
 
 function extractIssueBucketsFromFacts(
@@ -2159,19 +2125,6 @@ export async function publishBusinessReportReleaseIsolated(
         throw new Error("Simulated atomic DB commit failure");
       }
 
-      const policyInfo = parseFreeStorageDaysFromSnapshot(lockedOrder.commercial_snapshot?.storage_policy_snapshot);
-      if (policyInfo.policy_source !== "order_commercial_snapshot") {
-        const activePolicy = await resolveActivePublishedPolicySnapshot(db, "ORDINARY-DEFAULT");
-        policyInfo.free_days = activePolicy.ordinary_free_days;
-        policyInfo.timezone = activePolicy.timezone;
-        if (activePolicy.policy_version_id) {
-          policyInfo.policy_source = "active_storage_policy";
-        }
-      }
-      let freeStorageItems: Array<{ id: string; storage_until: string }> = [];
-      let freeStorageStartedAt: string | null = null;
-      let freeStorageUntil: string | null = null;
-
       if (prep.releaseKind === "initial_delivery") {
         // Move SUBMITTED inspection tasks on this order line (or batch) to QA_APPROVED & release reference reservations.
         if (prep.businessReport.compiled_batch_id) {
@@ -2197,56 +2150,21 @@ export async function publishBusinessReportReleaseIsolated(
           [prep.businessReport.order_line_id],
         );
 
-        // Start post-report free storage ONLY for inspected custody items matching this report's line/batch
-        // (never uninspected sampling units or active/sealed Golden Samples).
-        if (policyInfo.free_days >= 0) {
-          const tsRow = await one<{ started_at: string; until_at: string }>(
-            db,
-            `SELECT now()::text AS started_at, (now() + make_interval(days => $1))::text AS until_at`,
-            [policyInfo.free_days],
-          );
-          freeStorageStartedAt = tsRow.started_at;
-          freeStorageUntil = tsRow.until_at;
-          freeStorageItems = (
-            await db.query<{ id: string; storage_until: string }>(
-              `UPDATE warehouse_items w
-               SET storage_until = now() + make_interval(days => $2)
-               FROM order_line_item_links l
-               WHERE w.id = l.item_id
-                 AND l.order_line_id = $1
-                 AND l.unlinked_at IS NULL
-                 AND w.custody_state IN ('received', 'stored')
-                 AND w.sampling_disposition <> 'uninspected_custody_only'
-                 AND EXISTS (
-                   SELECT 1 FROM inspection_tasks t
-                   WHERE t.order_line_id = $1
-                     AND (
-                       t.assignment_id = l.id
-                       OR EXISTS (
-                         SELECT 1 FROM group_members gm
-                         WHERE gm.group_id = t.group_id AND gm.assignment_id = l.id
-                       )
-                     )
-                     AND ($3::uuid IS NULL OR t.compiled_batch_id = $3)
-                     AND t.state IN ('SUBMITTED', 'QA_APPROVED')
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM storage_custody_clocks scc
-                   WHERE scc.warehouse_item_id = w.id
-                     AND scc.clock_kind = 'post_report_free'
-                     AND scc.status <> 'cancelled_stopped'
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM golden_sample_benchmarks gsb
-                   WHERE gsb.item_id = w.id
-                     AND gsb.state IN ('qa_approved', 'sealed', 'contract_pending_payment', 'active', 'frozen', 'expired')
-                 )
-               RETURNING w.id, w.storage_until::text AS storage_until`,
-              [prep.businessReport.order_line_id, policyInfo.free_days, prep.businessReport.compiled_batch_id ?? null],
-            )
-          ).rows;
-        }
       }
+      const storage = prep.releaseKind === "initial_delivery"
+        ? await prepareReportStorage(db, { orgId: prep.order.org_id, orderId: lockedOrder.id,
+            orderLineId: prep.businessReport.order_line_id, compiledBatchId: prep.businessReport.compiled_batch_id })
+        : null;
+      const policyInfo = {
+        free_days: storage?.terms?.free_days ?? null,
+        timezone: storage?.terms?.timezone ?? null,
+        policy_source: storage?.source ?? "unchanged",
+        raw_snapshot: storage?.terms ?? {},
+      };
+      const freeStorageUntil = storage?.until ?? null;
+      const freeStorageStartedAt = storage?.until ? storage.startedAt : null;
+      const freeStorageItems = storage && freeStorageUntil
+        ? storage.items.map(item => ({id: item.id, storage_until: freeStorageUntil})) : [];
 
       const releaseId = uuid();
       const relCode = releaseCode("REL");
@@ -2327,17 +2245,9 @@ export async function publishBusinessReportReleaseIsolated(
         [prep.businessReport.id, prep.targetLocales, releaseId, actor.id],
       );
 
-      if (prep.releaseKind === "initial_delivery" && freeStorageItems.length > 0 && freeStorageStartedAt) {
-        await startPostReportStorageClockForRelease(db, {
-          orgId: prep.order.org_id,
-          orderId: lockedOrder.id,
-          orderLineId: prep.businessReport.order_line_id,
-          businessReportId: prep.businessReport.id,
-          releaseId,
-          itemIds: freeStorageItems.map((i) => i.id),
-          startedAt: freeStorageStartedAt,
-          commercialSnapshot: lockedOrder.commercial_snapshot,
-          actorId: actor.id,
+      if (storage) {
+        await startPostReportStorageClockForRelease(db, storage, {
+          businessReportId: prep.businessReport.id, releaseId, actorId: actor.id,
         });
       }
 
