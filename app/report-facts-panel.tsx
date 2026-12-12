@@ -97,6 +97,7 @@ const renderStatusTone = (status: string): "green" | "yellow" | "red" | "outline
 export function InspectionReportActions({tasks,actor,reload}:{tasks:Row[];actor:Row;reload:()=>void}) {
   const {zh,say,kindLabels}=useQaLabels();
   const [opened,setOpened]=useState("");
+  const [pinned,setPinned]=useState<string|null>(null);
   const [message,setMessage]=useState("");
   const [showList,setShowList]=useState(false);
   const kinds:Record<string,string>={inspection:"product_inspection",compare:"sample_comparison",reference_match:"golden_sample_matching"};
@@ -117,6 +118,13 @@ export function InspectionReportActions({tasks,actor,reload}:{tasks:Row[];actor:
       const mine=rows.some(t=>t.assignee_id===actor.id);
       const paidScopeBlocked=rows.some(t=>t.paid_scope_blocked);
       if(!mine)return null;
+      const review=first.reinspection?.review;
+      if(review&&!unsubmitted.length&&!paidScopeBlocked&&!blocks.length) return <div key={key} className="row between flexwrap">
+        <small>{first.reinspection.case_code} · {say("Amendment submitted for review","复测修订已提交复核")} · v{review.version}</small>
+        <button className="button sm" type="button" onClick={()=>{
+          setShowList(false);setMessage("");setPinned(review.fact_id);setOpened(review.report_id);
+        }}>{say("View this amendment","查看本次修订进度")}</button>
+      </div>;
       return <div key={key} className="row between flexwrap" style={{gap:10}}>
         <div className="cell-stack">
           <strong>{first.title?.[zh?"zh-CN":"en-US"]??kindLabels[kind]} · {scopeBatch?first.batch_code:say("Full service","整项服务")}</strong>
@@ -139,7 +147,7 @@ export function InspectionReportActions({tasks,actor,reload}:{tasks:Row[];actor:
             setMessage(br.report_code+" · "+(result.reused_facts?say("Reused","已沿用"):say("Frozen","已冻结"))+say(" inspection v","第 ")+result.fact_version.fact_version+say(". "," 版检查记录。")+
               (result.render_jobs.length?result.render_jobs.length+say(" candidates queued. "," 份候选已排队生成。"):"")+
               (missing?say("Complete the missing translations below.","请在下方补齐缺失译文。"):say("Track progress in the report queue.","可在报告复核台查看进度。")));
-            setShowList(false);setOpened(br.id);reload();
+            setShowList(false);setPinned(first.reinspection?result.fact_version.id:null);setOpened(br.id);reload();
           }}>{first.reinspection?say("Submit reinspection amendment for review","提交复测修订版复核"):say("Generate and submit for QA","生成报告并提交复核")}</Action>
       </div>;
     })}
@@ -147,7 +155,7 @@ export function InspectionReportActions({tasks,actor,reload}:{tasks:Row[];actor:
       <button className="button sm" onClick={()=>{setOpened("");setShowList(!showList);}} type="button">{showList?say("Hide reports","收起订单报告"):say("View progress and QA returns","查阅报告进度与退回意见")}</button>
     </div>}
     {message&&<p className="notice" role="status">{message}</p>}
-    {opened&&<BusinessReportQaDetail key={opened} businessReportId={opened} actor={actor} onChanged={reload}/>}
+    {opened&&<BusinessReportQaDetail key={pinned??opened} businessReportId={opened} pin={pinned?{fact_id:pinned}:undefined} actor={actor} onChanged={reload}/>}
     {showList&&<ReportFactsPanel orderId={tasks[0]?.order_id} actor={actor}/>}
   </div>;
 }

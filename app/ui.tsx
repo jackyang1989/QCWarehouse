@@ -71,12 +71,15 @@ async function withUploadRetry<T>(fn:()=>Promise<T>,attempts=3):Promise<T> {
   }
   throw lastError;
 }
-export async function upload(file:FormDataEntryValue|null,kind:string,scope?:Record<string,string>):Promise<string> {
+export async function upload(file:FormDataEntryValue|null,kind:string,scope?:Record<string,string>,originalFor?:"reinspection"):Promise<string> {
   if(!(file instanceof File) || !file.size) {
     const zh=browserUsesChinese();
     throw new Error(zh?"请选择照片。":"Please choose a photo.");
   }
-  const {bytes,mime}=kind==="commercial_photo"
+  // Preserve the selected image before calculating the signed upload hash.
+  // This client option grants no commission; the service verifies every point.
+  const reinspectionOriginal=originalFor==="reinspection"&&kind==="shot"&&scope?.task_id&&scope.component&&scope.point_code;
+  const {bytes,mime}=kind==="commercial_photo"||reinspectionOriginal
     ? {bytes:await file.arrayBuffer(),mime:file.type}
     : await compressImageClient(file);
   const sha256=await sha256Hex(bytes);

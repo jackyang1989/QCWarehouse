@@ -1934,6 +1934,27 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     )
   ).rows[0];
 
+  // The report lock serializes two different idempotency keys. A reinspection
+  // reuses a frozen fact only after live authorization and original SHA checks.
+  // The fact includes the exact case, source release and task revisions, so
+  // a QA return followed by another submission still produces a new edition.
+  if(priorFrozen && revised && input.reinspection_case_id) {
+    const same=(await db.query<{
+      id:string;business_report_id:string;fact_version:number;fact_hash:string;
+      report_locale_set:ReportLocale[];primary_report_locale:ReportLocale;locale_set_source:string;status:string;
+    }>(`select f.* from report_fact_versions f where f.id=$1 and f.business_report_id=$2
+          and f.status='frozen' and f.fact_version=$3 and f.fact_hash=$4 and f.facts=$5::jsonb
+          and f.facts#>>'{reinspection,case_id}'=$6 and f.facts#>>'{reinspection,source_release_id}'=$7`,
+      [priorFrozen.id,br.id,br.current_fact_version,factHash,canonicalJson(factsPayload),
+       input.reinspection_case_id,revised.affected_release_id])).rows[0];
+    if(same) {
+      const variants=(await db.query<Record<string,unknown>>(
+        `select * from report_language_variants where fact_version_id=$1 and render_status<>'superseded'
+           order by locale,artifact_kind`,[same.id])).rows;
+      return {business_report:br,fact_version:same,variants,reused_reinspection:true};
+    }
+  }
+
   if (priorFrozen) {
     // Cancel active render jobs on soon-to-be-superseded variants first so workers never spin on immutable variants
     await db.query(

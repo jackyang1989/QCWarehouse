@@ -15,7 +15,7 @@ import { audit, code, event, guard, hash, lock, one, organization, reportCode, r
 import { attachEvidence } from "./intake";
 import { checkSchema, templateSchema } from "./orders";
 import { requireReinspectionDispatch } from "./scheduling-dispatch";
-import { hydrateReinspection, checkReinspectionEvidence } from "./report-reinspection";
+import { hydrateReinspection, checkReinspectionEvidence, reinspectionAttemptCurrent } from "./report-reinspection";
 import { compileKnowledgeTaskBlueprint } from "./knowledge-base";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { inspectionTaskWarehouse, inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueDeadlineSql, queueStateSql } from "./inspection-queue";
@@ -337,7 +337,10 @@ export async function evaluateCompleteness(
   }>(`select r.*,
     exists(
       select 1 from media_assets m
-      where m.status='ready' and (
+      where m.status='ready'
+        ${t.reinspection?`and m.task_id=r.task_id and m.result_id=r.id and m.uploaded_by=r.recorded_by
+          and m.kind='shot' and m.component=r.component and m.point_code=r.item_key and ${reinspectionAttemptCurrent(true)}`:""}
+        and (
         m.result_id=r.id
         or (m.task_id=r.task_id and coalesce(m.component,r.component)=r.component and m.point_code=r.item_key)
         or m.result_id in (
@@ -346,7 +349,8 @@ export async function evaluateCompleteness(
         )
       )
     ) has_evidence
-    from inspection_results r where r.task_id=$1 order by r.component,r.item_key,r.attempt`,[t.id])).rows;
+    from inspection_results r where r.task_id=$1 ${t.reinspection?"and "+reinspectionAttemptCurrent():""}
+    order by r.component,r.item_key,r.attempt`,[t.id])).rows;
 
   const readyShots=(await db.query<{id:string;component:string|null;shot_code:string|null}>(
     `select id,component,shot_code from media_assets where task_id=$1 and status='ready' and kind<>'commercial_photo' and shot_code is not null`,
@@ -1287,6 +1291,7 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
     if(t.reinspection) guard(value.status==="RECORDED" && typeof value.typed_value==="number" && Number.isFinite(value.typed_value),
       "RESULT_INVALID","A reinspection requires a new reading using the original unit and method.",422);
     guard(check && componentAllowed && check.method===value.method,"RESULT_INVALID","Check, item, and method must match the template.",422);
+    if(t.reinspection) guard(value.evidence_ids?.length,"EVIDENCE_REQUIRED","Attach the original photo for this reading.",422);
     if(value.status==="RECORDED") {
       const expectedJsType=check.type==="text"?"string":check.type;
       guard(typeof value.typed_value===expectedJsType && (check.unit??undefined)===(value.unit??undefined),"RESULT_INVALID","Enter the configured value type and unit.",422);
@@ -1340,7 +1345,7 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
       [id,value.item_key,value.component,value.attempt],
     )).rows[0];
     guard(
-      !existingAuthor?.recorded_by || existingAuthor.recorded_by===actor.id,
+      !existingAuthor?.recorded_by || (!t.reinspection && existingAuthor.recorded_by===actor.id),
       "HISTORICAL_AUTHOR_IMMUTABLE",
       "Cannot overwrite a historical inspection result authored by another inspector; record a new attempt instead.",
       409,
@@ -1401,8 +1406,9 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
     const attempts=(await db.query<{
       id:string;attempt:number;status:string;typed_value:unknown;reason:string|null;details:Record<string,unknown>|null;is_final:boolean;
     }>(`select id,attempt,status,typed_value,reason,details,is_final
-      from inspection_results
+      from inspection_results r
       where task_id=$1 and item_key=$2 and component=$3 and status='RECORDED'
+        ${t.reinspection?"and "+reinspectionAttemptCurrent():""}
       order by attempt asc`,[id,itemKey,comp])).rows.filter(a=>typeof a.typed_value==="number");
 
     if(attempts.length===2) {
@@ -1411,7 +1417,7 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
       if(diff<=threshold) {
         await db.query("update inspection_results set is_final=false where task_id=$1 and item_key=$2 and component=$3 and is_final",[id,itemKey,comp]);
         await db.query("update inspection_results set is_final=true where id=$1",[a1.id]);
-        await db.query(`update media_assets set result_id=$1 where result_id=$2 and not exists(select 1 from media_assets m2 where m2.result_id=$1)`,[a1.id,a2.id]);
+        if(!t.reinspection) await db.query(`update media_assets set result_id=$1 where result_id=$2 and not exists(select 1 from media_assets m2 where m2.result_id=$1)`,[a1.id,a2.id]);
       } else {
         const nextDetails={...(a2.details??{}),retry_required:true,diff,threshold};
         await db.query("update inspection_results set details=$2 where id=$1",[a2.id,nextDetails]);
@@ -1440,7 +1446,7 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
       };
       await db.query("update inspection_results set is_final=false where task_id=$1 and item_key=$2 and component=$3",[id,itemKey,comp]);
       await db.query("update inspection_results set is_final=true,reason=$2,details=$3 where id=$1",[winner.id,fallbackReason,mergedDetails]);
-      await db.query(
+      if(!t.reinspection) await db.query(
         `update media_assets set result_id=$1
          where result_id in ($2,$3,$4)
            and not exists(select 1 from media_assets m2 where m2.result_id=$1)`,

@@ -54,6 +54,15 @@ export const queueStateSql=`t.paused_at,coalesce(t.pause_reason,dwi.pause_reason
   coalesce(${queueDeadlineSql}<=now() and ctb.batch_sla_paused_at is null,false) sla_overdue,
   ceil(extract(epoch from (${queueDeadlineSql}-now()))/60)::int sla_remaining_minutes,
   (select jsonb_build_object('case_id',c.id,'case_code',c.case_code,'report_batch_id',br.compiled_batch_id,
+      'review',(select jsonb_build_object('report_id',br.id,'fact_id',fv.id,'version',fv.fact_version)
+        from report_fact_versions fv where c.status='awaiting_qa_revision' and fv.business_report_id=br.id
+          and fv.status='frozen' and fv.fact_version=br.current_fact_version
+          and fv.facts#>>'{reinspection,case_id}'=c.id::text
+          and fv.facts#>>'{reinspection,source_release_id}'=c.affected_release_id::text
+          and not exists(select 1 from report_reinspection_tasks member join inspection_tasks job on job.id=member.task_id
+            where member.correction_case_id=c.id and (job.state<>'SUBMITTED'
+              or not coalesce(fv.facts#>'{reinspection,tasks}' @> jsonb_build_array(
+                jsonb_build_object('id',job.id,'revision',job.revision)),false)))),
       '_requesters',jsonb_build_array(c.opened_by,rw.authorized_by),'active',${activeReinspectionSql}) from report_reinspection_tasks rw
      join report_correction_cases c on c.id=rw.correction_case_id
      join report_business_reports br on br.id=c.business_report_id where rw.task_id=t.id) reinspection,

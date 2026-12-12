@@ -208,6 +208,21 @@ export async function requireIndependentReinspectionQa(db:DB,actor:Actor,facts:R
   await requireSeparatePeople(db,actor,people.rows.map(p=>p.id).filter(Boolean));
 }
 
+// r is an actual result. A targeted QA return starts a new attempt window
+// only for the named task and point; old readings remain visible in history.
+// The compiler rejects duplicate point keys on distinct components.
+export function reinspectionAttemptCurrent(withPhoto=false) {
+  return `not exists(select 1 from report_qa_return_items qa
+    join report_reinspection_tasks origin on origin.task_id=r.task_id
+    join report_correction_cases cc on cc.id=origin.correction_case_id
+      and qa.business_report_id=cc.business_report_id and qa.org_id=cc.org_id
+    where coalesce(qa.task_id::text,qa.before_snapshot->>'task_id')=r.task_id::text
+      and qa.target_type<>'translation_item'
+      and (qa.target_ref=r.item_key or qa.before_snapshot#>>'{evidence,capture_key}'=r.item_key
+        or qa.target_type='customer_requirement')
+      and (r.recorded_at<=qa.created_at${withPhoto?" or m.created_at<=qa.created_at":""}))`;
+}
+
 export async function checkReinspectionEvidence(db:DB,taskId:string) {
   const rows=(await db.query<{
     id:string;task_id:string;item_key:string;component:string;attempt:number;typed_value:number;unit:string;method:string;
@@ -224,16 +239,15 @@ export async function checkReinspectionEvidence(db:DB,taskId:string) {
         and r.method=p->>'method' and r.unit=p->>'unit' and r.is_final and r.status='RECORDED'
         and r.component=p->>'component' and jsonb_typeof(r.typed_value)='number'
       join lateral (select m.id,m.sha256 from media_assets m
-        join inspection_results attempt on attempt.id=m.result_id and attempt.task_id=rt.task_id
-          and attempt.item_key=r.item_key and attempt.component=r.component and attempt.status='RECORDED'
-        where m.task_id=rt.task_id and m.org_id=c.org_id and (m.order_id is null or m.order_id=c.order_id)
+        where m.task_id=rt.task_id and m.org_id=c.org_id and m.order_id=c.order_id and m.result_id=r.id
           and m.item_id=w.id and m.point_code=r.item_key and m.component=r.component
           and m.kind='shot' and m.status='ready' and m.created_at>=rt.authorized_at
-          and m.mime like 'image/%' and m.uploaded_by=attempt.recorded_by
+          and m.mime like 'image/%' and m.uploaded_by=r.recorded_by
+          and ${reinspectionAttemptCurrent(true)}
           and not exists(select 1 from media_assets old where old.task_id=rt.source_task_id and old.sha256=m.sha256)
           and not exists(select 1 from report_fact_versions fv, lateral jsonb_array_elements(fv.facts->'evidence_index') e
             where fv.id=c.affected_fact_version_id and e->>'original_sha256'=m.sha256)
-        order by attempt.is_final desc,attempt.attempt desc,m.created_at desc,m.id limit 1
+        order by m.created_at desc,m.id limit 1
       ) photo on true
       where rt.task_id=$1 order by r.item_key`,[taskId])).rows;
   const expected=(await one<{n:number}>(db,"select jsonb_array_length(points) n from report_reinspection_tasks where task_id=$1",[taskId])).n;

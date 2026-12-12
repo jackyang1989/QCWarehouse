@@ -658,12 +658,16 @@ export async function oneClickGenerateBusinessReportForQa(
     }
   }
 
+  let reusedReinspection=false;
   if (!freezeResult) {
-    freezeResult = await freezeReportFacts(db, actor, input);
+    const receipt = await freezeReportFacts(db, actor, input);
+    reusedReinspection=receipt.reused_reinspection===true;
+    if(reusedReinspection) reusedFacts=true;
+    freezeResult=receipt;
   }
 
   const renderJobs: Array<Record<string, unknown>> = [];
-  for (const variant of freezeResult.variants) {
+  for (const variant of reusedReinspection?[]:freezeResult.variants) {
     if (variant.render_status === "ready_to_render") {
       const enq = await enqueueReportRenderJob(db, actor, String(variant.id), {
         ...(input.render_template_version ? { render_template_version: input.render_template_version } : {}),

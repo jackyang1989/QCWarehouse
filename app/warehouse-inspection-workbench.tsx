@@ -166,6 +166,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   const [centerTab, setCenterTab] = useState<"diagram" | "spec" | "reference" | "camera">("diagram");
   const [checkFilter, setCheckFilter] = useState<"all" | "pending" | "issue" | "done">("all");
   const [draftValues, setDraftValues] = useState<Record<string, string>>({});
+  const [proofError,setProofError]=useState<{key:string;message:string}|null>(null);
+  const [pendingProof,setPendingProof]=useState<string|null>(null);
   const [photoSlotError,setPhotoSlotError]=useState("");
   const [uploadingPhotoSlot,setUploadingPhotoSlot]=useState<string|null>(null);
   const [draftVisual, setDraftVisual] = useState<Record<string, Record<string, string>>>({});
@@ -345,6 +347,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
     nextFocusKey: string | null,
   ) => {
     const rowKey = `${compId}:${chk.key}`;
+    if(pendingProof===rowKey || proofError?.key===rowKey) return;
     setSavingKey(rowKey);
     try {
       const status = draftStatuses[rowKey] ?? "RECORDED";
@@ -356,6 +359,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
       const uncertain = Boolean(draftUncertain[rowKey]);
       const annotations = annotationsByKey[rowKey];
       const evidenceIds = draftEvidenceIds[rowKey] ?? [];
+      if(data.reinspection&&!evidenceIds.length){
+        setProofError({key:rowKey,message:say("读数已保留在输入框。请附上本次实测的新原图，再保存。","Your reading is still in the field. Attach this attempt’s original photo before saving.")});
+        return;
+      }
       const visual = draftVisual[rowKey] ?? {};
       const previous = chk.limit_en !== undefined
         ? (data.results ?? []).find((row: Row) => row.item_key === chk.key && row.component === compId && row.is_final)
@@ -427,6 +434,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
       };
 
       await persistAutosavePayload([itemPayload]);
+      // This proof belongs to the just-saved attempt (or its queued draft),
+      // never to a subsequent reading, including after a targeted QA return.
+      if(data.reinspection) setDraftEvidenceIds(prev=>({...prev,[rowKey]:[]}));
       if (nextFocusKey && rightInputRefs.current[nextFocusKey]) {
         rightInputRefs.current[nextFocusKey]?.focus();
       }
@@ -1043,13 +1053,13 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                 aria-label={say(`状态 ${c.key}`, `Status ${c.key}`)}
                               >
                                 <option value="RECORDED">{say("已测记录", "Measured / recorded")}</option>
-                                {!visualCheck && <>
+                                {!visualCheck && !data.reinspection && <>
                                   <option value="OBSERVED_ISSUE">{say("观察到瑕疵", "Defect observed")}</option>
                                   <option value="NOT_OBSERVED">{say("未发现异常", "No issue observed")}</option>
                                   <option value="NOT_TESTED">{say("未检测", "Not tested")}</option>
                                   <option value="NOT_APPLICABLE">{say("不适用", "Not applicable")}</option>
                                 </>}
-                                <option value="BLOCKED">{say("受阻", "Blocked")}</option>
+                                {!data.reinspection&&<option value="BLOCKED">{say("受阻", "Blocked")}</option>}
                               </select>
 
                               {currentStatus === "RECORDED" && visualCheck && <textarea
@@ -1200,34 +1210,45 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
 
                             <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                               <label className="button sm" style={{ cursor: "pointer" }}>
-                                {say("附证据照片", "Attach evidence photo")}{(draftEvidenceIds[rowKey]?.length ?? 0) > 0 ? ` (${draftEvidenceIds[rowKey]!.length})` : ""}
+                                {pendingProof===rowKey?say("正在上传原件","Uploading original"):say("附证据照片", "Attach evidence photo")}{(draftEvidenceIds[rowKey]?.length ?? 0) > 0 ? ` (${draftEvidenceIds[rowKey]!.length})` : ""}
                                 <input
                                   type="file"
                                   accept="image/jpeg,image/png,image/webp,image/heic"
                                   capture="environment"
                                   style={{ display: "none" }}
+                                  disabled={pendingProof!==null}
                                   onChange={async (e) => {
-                                    const file = e.target.files?.[0];
+                                    const input=e.currentTarget;
+                                    const file = input.files?.[0];
                                     if (!file) return;
-                                    const uploadedId = await upload(
-                                      file,
-                                      currentStatus === "OBSERVED_ISSUE" ? "defect" : "shot",
-                                      {
-                                        task_id: id,
-                                        component: String(m.id),
-                                        point_code: String(c.key),
-                                      },
-                                    );
-                                    setDraftEvidenceIds((prev) => ({
-                                      ...prev,
-                                      [rowKey]: [...(prev[rowKey] ?? []), uploadedId],
-                                    }));
+                                    if(data.reinspection){setProofError(null);setPendingProof(rowKey);}
+                                    try {
+                                      const uploadedId = await upload(
+                                        file,
+                                        currentStatus === "OBSERVED_ISSUE" ? "defect" : "shot",
+                                        { task_id:id,component:String(m.id),point_code:String(c.key) },
+                                        data.reinspection?"reinspection":undefined,
+                                      );
+                                      setDraftEvidenceIds((prev) => ({
+                                        ...prev,
+                                        [rowKey]: [...(prev[rowKey] ?? []), uploadedId],
+                                      }));
+                                    } catch(error) {
+                                      if(!data.reinspection) throw error;
+                                      const blocked=error instanceof RequestError && error.code==="PRODUCTION_OBJECT_STORAGE_REQUIRED";
+                                      setProofError({key:rowKey,message:blocked
+                                        ?say("未配置已验证的私有存储。原件未归档，暂不能提交复测。请联系仓库主管。","Verified private storage is unavailable. The original was not saved. Contact the warehouse supervisor before submitting.")
+                                        :say("复测原件未上传，请核对照片后重试。","The reinspection original was not uploaded. Check the photo and retry.")});
+                                    } finally {
+                                      if(data.reinspection){setPendingProof(null);input.value="";}
+                                    }
                                   }}
                                 />
                               </label>
+                              {proofError?.key===rowKey&&<span role="alert" className="bad small">{proofError.message}</span>}
                               <Action
                                 primary
-                                disabled={savingKey === rowKey}
+                                disabled={savingKey === rowKey||pendingProof===rowKey||proofError?.key===rowKey}
                                 run={() => saveSingleCheck(String(m.id), c, attempts.length, nextFocusKey)}
                               >
                                 {savingKey === rowKey ? say("保存中…", "Saving…") : say("保存实测 (Enter)", "Save result (Enter)")}
@@ -1455,7 +1476,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
             )}
             <Action
               primary
-              disabled={!writable || !completeness.ok || openExceptions.length > 0 || offlineStore.pending.length > 0}
+              disabled={!writable || !completeness.ok || openExceptions.length > 0 || offlineStore.pending.length > 0 || pendingProof!==null || Boolean(proofError)}
               run={async () => {
                 await request(`/staff/inspection-tasks/${id}/submit`, "POST", { revision: Number(data.revision) });
                 reload();

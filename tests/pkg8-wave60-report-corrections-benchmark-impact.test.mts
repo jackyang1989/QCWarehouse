@@ -260,6 +260,7 @@ async function createAndPublishOrderReport(args: {
   custodyState: "stored" | "outbound";
   tag: string;
   attachTo?: string;
+  secondPoint?: boolean;
 }) {
   const orderId = args.attachTo ?? randomUUID();
   const lineId = randomUUID();
@@ -312,6 +313,10 @@ async function createAndPublishOrderReport(args: {
     [resultId, taskId, inspectorA.userId],
   );
 
+  if(args.secondPoint) await pool.query(
+    `INSERT INTO inspection_results (id, task_id, item_key, component, attempt, status, typed_value, unit, method, reason, is_final, recorded_by)
+     VALUES ($1,$2,'sleeve_width','measurement',1,'RECORDED','22.5'::jsonb,'cm','calibrated_tape','Second original point',true,$3)`,
+    [randomUUID(),taskId,inspectorA.userId]);
   // Use stored status temporarily so publish_release gate sees item in storage if outbound fixture requested later
   if (args.custodyState === "outbound") {
     await pool.query(`UPDATE warehouse_items SET custody_state = 'stored', location_id = $2 WHERE id = $1`, [itemId, loc1Id]);
@@ -946,6 +951,21 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
     "POST",
     201,
   );
+  const repeat=async()=>{
+    const res=(await operator.client.fetch("/staff/reports/business/one-click-submit",{
+      order_line_id:revOrd.lineId,report_kind:"product_inspection",force_refreeze:true,reinspection_case_id:caseId,
+    },"POST",201)).body;
+    assert.equal(res.reused_facts,true);
+    assert.equal(res.fact_version.id,submitV2.body.fact_version.id);
+    assert.equal(res.fact_version.fact_hash,submitV2.body.fact_version.fact_hash);
+    assert.equal(res.render_jobs.length,0);
+    return res;
+  };
+  const pinned=(await deskJob(operator.client)).reinspection.review;
+  assert.equal(pinned.report_id,revOrd.reportId);
+  assert.equal(pinned.fact_id,submitV2.body.fact_version.id);
+  assert.deepEqual((await queueJob()).reinspection.review,pinned);
+  await Promise.all([repeat(),repeat()]);
   for (const rj of submitV2.body.render_jobs as Array<{ job: { id: string } }>) {
     await executeReportRenderJobIsolated(rj.job.id, { workerId: "worker:w60-rev2" });
   }
@@ -978,6 +998,9 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
       await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve", comment: "QA approved v2" }, "POST", 200);
     }
   }
+  const accepted=await repeat();
+  assert(accepted.variants.every((v:{qa_status:string})=>v.qa_status==="qa_approved"));
+  assert.equal((await pool.query("select count(*)::int n from report_fact_versions where business_report_id=$1",[revOrd.reportId])).rows[0].n,2);
   const pubV2 = await reviewerA.client.fetch(
     `/staff/reports/business/${revOrd.reportId}/publish-release`,
     { release_kind: "amendment", notes: "Publish amended v2 release", expected_fact_version_id:v2FactVersionId,
@@ -1381,4 +1404,93 @@ test("T60-7: ordinary support records the outbound limit; unsigned extras and ot
   assert.equal((await pool.query("select state from inspection_tasks where id=$1",[blocked.ord.taskId])).rows[0].state,"QA_APPROVED");
   assert.equal((await pool.query("select count(*)::int n from order_blocks where object_key=$1 and resolved_at is null",[unrelated.id])).rows[0].n,1);
   await authorizer.fetch(blocked.path+"/reinspection/start",{authorize:true},"POST",409);
+});
+
+test("T60-8: targeted return requires a new reading and its own original before replacing the review candidate",async()=>{
+  const ord=await createAndPublishOrderReport({orgId:custA.orgId,userId:custA.userId,custodyState:"stored",tag:"NEW",secondPoint:true});
+  const support=(await createStaff(["support"],"source-60",[wh1Id],true)).client;
+  const risk=(await createStaff(["reviewer"],"approval-60",[wh1Id],true)).client;
+  const worker=(await createStaff(["inspector"],"repeat-60",[wh1Id],true)).client;
+  const correction=(await support.fetch("/staff/reports/corrections",{
+    business_report_id:ord.reportId,affected_release_id:ord.v1ReleaseId,
+    correction_kind:"reinspection_required",severity:"major",responsibility:"platform_error",
+    reason:"Original tape position needs review.",scope_summary:"Verify the original chest measurement.",
+  },"POST",201)).body.case;
+  const approval="/staff/reports/corrections/"+correction.id+"/reinspection/start";
+  await support.fetch(approval,{note:"Confirm the correct supplied sample."});
+  const job=(await risk.fetch(approval,{authorize:true})).body.reinspection.jobs[0];
+  const path="/staff/inspection-tasks/"+job.id;
+  const current=async()=>(await worker.fetch(path)).body;
+  await worker.fetch(path+"/start",{revision:(await current()).revision});
+  let seq=0;
+  const reading=async(attempt:number,value:number,attach:boolean,key="chest_width")=>{
+    let photo:string|undefined;
+    if(attach){
+      const label='<svg width="900" height="180"><text x="24" y="96" font-size="28">Synthetic W60, attempt '+attempt+' measured '+value+' cm</text></svg>';
+      const bytes=await sharp({create:{width:1200,height:900,channels:3,background:"#e9f2ef"}})
+        .composite([{input:Buffer.from(label)}]).jpeg().toBuffer();
+      const ticket=(await worker.fetch("/media/upload-url",{kind:"shot",mime:"image/jpeg",size_bytes:bytes.length,
+        task_id:job.id,point_code:key,component:"measurement",sha256:createHash("sha256").update(bytes).digest("hex")},"POST",201)).body;
+      const put=new URL(ticket.upload_url);
+      await worker.fetchRaw(put.pathname.slice("/api/v1".length)+put.search,bytes,"PUT");
+      await worker.fetch("/media/"+ticket.media_id+"/complete",{});
+      photo=ticket.media_id;
+    }
+    const response=await worker.fetch(path+"/autosave",{revision:(await current()).revision,client_seq:++seq,
+      results:[{item_key:key,method:"calibrated_tape",unit:"cm",component:"measurement",attempt,
+        status:"RECORDED",typed_value:value,is_final:true,...(photo?{evidence_ids:[photo]}:{})}]},"POST",attach?200:422);
+    if(!attach)assert.equal(response.body.error.code,"EVIDENCE_REQUIRED");
+    return photo;
+  };
+  const submit=async(status=200)=>worker.fetch(path+"/submit",{revision:(await current()).revision},"POST",status);
+  const refreeze=async()=>(await worker.fetch("/staff/reports/business/one-click-submit",{
+    order_line_id:ord.lineId,report_kind:"product_inspection",reinspection_case_id:correction.id,force_refreeze:true,
+  },"POST",201)).body;
+  const first=await reading(1,54.5,true);
+  const sleeve=await reading(1,22.6,true,"sleeve_width");
+  await submit();
+  const v2=await refreeze();
+  for(const r of v2.render_jobs)await executeReportRenderJobIsolated(r.job.id,{workerId:"worker:w60-returned"});
+  const firstVariant=v2.variants[0].id;
+  await inspectCandidate(reviewerA.client,firstVariant);
+  const returned=(await reviewerA.client.fetch("/staff/reports/variants/"+firstVariant+"/qa-return",{
+    reason:"Confirm the tape starts at zero.",
+    items:[{target_type:"measurement_point",target_ref:"chest_width",task_id:job.id,issue_category:"RETEST_PENDING",
+      owner_role:"inspector",reason:"Repeat chest width with a new photo that includes the tape origin."}],
+  },"POST",201)).body;
+  assert.deepEqual(returned.reopened_task_ids,[job.id]);
+  assert.equal((await current()).reinspection.review,null);
+  await submit(409); // The rejected final attempt still exists; it cannot authorize a blank resubmission.
+  await reading(2,54.6,false);
+  await submit(409); // No borrowing the image attached to attempt 1.
+  const second=await reading(2,54.7,true);
+  const third=await reading(3,54.8,true);
+  await submit();
+  const bound=(await pool.query(`select r.attempt,r.is_final,m.id from inspection_results r join media_assets m on m.result_id=r.id
+    where r.task_id=$1 and r.item_key='chest_width' order by r.attempt`,[job.id])).rows;
+  assert.deepEqual(bound,[{attempt:1,id:first,is_final:false},{attempt:2,id:second,is_final:true},{attempt:3,id:third,is_final:false}]);
+  const resolution="/staff/reports/qa-returns/"+returned.return_items[0].id;
+  await worker.fetch(resolution+"/resolve",{resolution_note:"New reading and photo include the zero mark.",after_snapshot:{typed_value:54.7}});
+  await reviewerA.client.fetch(resolution+"/verify",{});
+  const v3=await refreeze();
+  assert.equal(v3.reused_facts,false);
+  assert.equal(v3.fact_version.fact_version,3);
+  assert.notEqual(v2.fact_version.fact_hash,v3.fact_version.fact_hash);
+  const lookup=(v:any,key:string)=>v.fact_version.facts.inspection_results.find((t:{item_key:string})=>t.item_key===key);
+  assert.equal(lookup(v3,"chest_width").typed_value,54.7);
+  assert.equal(lookup(v3,"chest_width").attempt,2);
+  assert.deepEqual(lookup(v3,"sleeve_width"),lookup(v2,"sleeve_width"));
+  assert(v3.fact_version.facts.evidence_index.some((e:{evidence_id:string})=>e.evidence_id===sleeve));
+  assert(v3.fact_version.facts.evidence_index.some((e:{evidence_id:string})=>e.evidence_id===second));
+  assert(!v3.fact_version.facts.evidence_index.some((e:{evidence_id:string})=>e.evidence_id===first));
+  const old=(await pool.query("select facts,fact_hash from report_fact_versions where id=$1",[v2.fact_version.id])).rows[0];
+  assert.equal(old.fact_hash,v2.fact_version.fact_hash);
+  assert.equal(old.facts.inspection_results.find((p:{item_key:string})=>p.item_key==="chest_width").typed_value,54.5);
+  assert(old.facts.evidence_index.some((e:{evidence_id:string})=>e.evidence_id===first));
+  for(const r of v3.render_jobs)await executeReportRenderJobIsolated(r.job.id,{workerId:"worker:w60-second"});
+  for(const variant of v3.variants)await reviewerA.client.fetch("/staff/reports/variants/"+variant.id+"/qa-review",{
+    ...await inspectCandidate(reviewerA.client,variant.id),decision:"approve",comment:"Original and replacement checked independently."});
+  const published=(await reviewerA.client.fetch("/staff/reports/business/"+ord.reportId+"/publish-release",{
+    expected_fact_version_id:v3.fact_version.id,release_kind:"amendment"})).body;
+  assert.equal(published.release.fact_version_id,v3.fact_version.id);
 });
