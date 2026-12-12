@@ -144,6 +144,13 @@ export function PublishedReports() {
     product_inspection:say("Product inspection","商品质检"),sample_comparison:say("Sample comparison","样品对比"),
     golden_sample_matching:say("Golden sample matching","确认样比对"),
   };
+  // The legacy report list exposes only the English offer title. Use exact
+  // catalog pairs here, not ad-hoc translations of customer or supplier text.
+  const legacyServices=new Map([
+    ["Item inspection","逐件检查"],["Side-by-side comparison","横向对比"],["Reference comparison","确认样对照"],
+  ]);
+  const serviceTitle=(value:string|null)=>!value?say("Inspection","质检")
+    :zh?legacyServices.get(value)??"服务详情见委托单":value;
   const reference=(params.get("reference")??"").toLowerCase();
   const bizItems=items.filter(r=>[r.report_code,r.order_public_no].some(code=>String(code).toLowerCase().includes(reference)));
   return <>
@@ -217,7 +224,7 @@ export function PublishedReports() {
         const st=progressLabels[o.state]??{label:String(o.state).replace(/_/g," "),tone:"gray" as const};
         return [
           <Link key="o" className="code" href={"/orders/"+o.order_number}>{o.order_number}</Link>,
-          o.service_title??say("Inspection","质检"),
+          serviceTitle(o.service_title),
           <Tag tone={st.tone}>{st.label}</Tag>,
           o.unit_count+say(" unit(s)"," 件"),
           o.eta_at?stamp(o.eta_at):<span className="small muted">{say("Starts after receipt and check-in","到仓核实后起算")}</span>,
@@ -238,7 +245,7 @@ export function PublishedReports() {
       {data&&!error&&<Table headers={zh?["报告","订单","服务","实物 / 问题","版本","发布时间",""]:["Report","Order","Service","Units / Issues","Version","Published",""]} rows={data.rows.map((row:Row)=>[
         <Link className="code" href={"/orders/"+row.order_number+"/report/versions/"+row.version}>{row.report_number}</Link>,
         <Link href={"/orders/"+row.order_number}>{row.order_number}</Link>,
-        row.service_title??say("Inspection","质检"),
+        serviceTitle(row.service_title),
         (row.unit_count??1)+say(" unit(s)"," 件")+(Number(row.issue_count??0)>0?" · "+row.issue_count+say(" issue(s)"," 项问题"):""),
         <><span>v{row.version} </span><Tag>{row.is_current?say("Current","当前版本"):say("Historical","历史版本")}</Tag></>,
         stamp(row.published_at),<div className="actions">
@@ -322,6 +329,51 @@ export function SharedReport({token}:{token:string}) {
   </main>;
 }
 
+function SharedInspectionSummary({facts}:{facts:Row}) {
+  const {zh,say}=useReportCopy();
+  // Only labels are localized. Text values come from the server's approved,
+  // release-pinned projection, never an alternative locale or a raw fact.
+  const points=new Map([
+    ["appearance",say("Appearance","外观")],["label",say("Label","标签")],
+    ["body_length",say("Body length","衣长")],["chest_width",say("Chest width","胸宽")],
+    ["shoulder_width",say("Shoulder width","肩宽")],["outer_diameter",say("Outer diameter","外径")],
+    ["barcode_scannable",say("Barcode scan","条码识读")],["fabric_gsm",say("Fabric weight","面料克重")],
+  ]);
+  const parts=new Map([
+    ["main",say("Whole item","整件")],["visual",say("Visual check","外观检查")],
+    ["measurement",say("Measurement","测量")],
+  ]);
+  const states=new Map([
+    ["RECORDED",say("Recorded","已记录")],["NOT_OBSERVED",say("Not observed","未观察到")],
+    ["NOT_TESTED",say("Not tested","未检测")],["NOT_APPLICABLE",say("Not applicable","不适用")],
+    ["OBSERVED_ISSUE",say("Issue observed","发现问题")],["BLOCKED",say("Blocked","受阻")],
+  ]);
+  const scope=facts.sampling_disclosure;
+  const counts=[
+    [say("Declared","申报数量"),scope?.declared_qty],
+    [say("Received","到仓实物"),scope?.arrived_physical_qty],
+    [say("Selected for inspection","本次选检"),scope?.selected_for_inspection_qty],
+    [say("In custody only · not inspected","仅保管，未检"),scope?.uninspected_custody_only_qty],
+  ] as const;
+  const validCount=(v:unknown):v is number=>typeof v==="number"&&Number.isSafeInteger(v)&&v>=0;
+  const seeReport=say("See full report","详见完整报告");
+  return <Panel title={say("Inspection records and sampling","检测记录与抽样说明")}
+    subtitle={say("Results apply only to the inspected items. Open the published report for item-by-item details.",
+      "检测记录仅适用于实际受检的物件。请打开已发布的在线报告查看逐件详情。")}>
+    {counts.some(([,v])=>validCount(v)&&v>0)
+      ? <div className="metric-strip">{counts.map(([label,n])=><div className="metric" key={label}>
+        <span>{label}</span><strong>{validCount(n)?n:"—"}</strong>
+      </div>)}</div>
+      : <p className="muted">{say("See the published report for sampling details.","抽样范围请查看已发布的报告。")}</p>}
+    <Table headers={zh?["检查项","部位 / 类型","状态","记录值","单位"]:["Check","Component / type","Status","Recorded value","Unit"]}
+      rows={(facts.measurements??[]).map((m:Row)=>[
+        points.get(m.item_key)??seeReport,parts.get(m.component)??seeReport,states.get(m.status)??seeReport,
+        typeof m.typed_value==="boolean"?(m.typed_value?say("Yes","是"):say("No","否")):String(m.typed_value??"—"),
+        String(m.unit??"—"),
+      ])} empty={say("No measurement rows recorded.","没有已记录的测量项。")}/>
+  </Panel>;
+}
+
 export function SharedBusinessReport({token}:{token:string}) {
   const {zh,say}=useReportCopy();
   const path="/public/business-report-shares/"+token;
@@ -343,11 +395,7 @@ export function SharedBusinessReport({token}:{token:string}) {
           <a className="button sm" href={data.verification_url} target="_blank" rel="noreferrer">{say("Verify Authenticity (QR)","报告验真")}</a>
         </div>
       </Panel>
-      {data.sanitized_facts&&<Panel title={say("Inspection Measurements & Sampling Disclosure","检测记录与抽样说明")}>
-        <Table headers={zh?["测量点","部位","状态","实测值","单位"]:["Point","Component","Status","Actual","Unit"]} rows={(data.sanitized_facts.measurements??[]).map((m:Row,i:number)=>[
-          <span key={"k"+i} className="code">{m.item_key}</span>,m.component,({RECORDED:say("Recorded","已记录"),NOT_OBSERVED:say("Not observed","未观察到"),NOT_TESTED:say("Not tested","未检测"),NOT_APPLICABLE:say("Not applicable","不适用"),OBSERVED_ISSUE:say("Issue observed","发现问题"),BLOCKED:say("Blocked","受阻")} as Row)[m.status]??m.status,String(m.typed_value??"—"),String(m.unit??"—"),
-        ])} empty={say("No measurement rows recorded.","没有已记录的测量项。")}/>
-      </Panel>}
+      {data.sanitized_facts&&<SharedInspectionSummary facts={data.sanitized_facts}/>}
     </>}
   </main>;
 }
