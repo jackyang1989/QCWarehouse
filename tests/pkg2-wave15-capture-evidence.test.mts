@@ -924,4 +924,54 @@ test("PKG-2 Wave 15 (TASK-187): Capture Commands, Truthful Time/Author, Async De
     assert.ok(queue.items.some((r: { id: string }) => r.id === mainEvidenceId));
     assert.equal((await inspector.fetch(`/evidence/${mainEvidenceId}`)).evidence.original_ready, true);
   });
+  await t.test("H24: revoked camera original stays isolated until a scoped supervisor verifies its frozen owner and digest",async()=>{
+    // Existing isolated camera/lease only. The real queue, revoke, storage PUT, acceptance
+    // and verification paths below perform every business state transition.
+    const session=(await pool.query(
+      `with p as (
+         insert into capture_device_pairings(warehouse_id,workstation_id,device_id,camera_role,device_auth_generation,paired_by)
+         values($1,$2,$3,'B_detail_macro',1,$4) returning id
+       ) insert into capture_control_sessions(pairing_id,warehouse_id,workstation_id,device_id,camera_role,control_lease_id,operator_user_id,device_auth_generation)
+       select id,$1,$2,$3,'B_detail_macro',$5,$4,1 from p returning id`,[warehouseId,workstationId,deviceId,inspUser.id,leaseId])).rows[0];
+    const cmd=await inspector.fetch("/staff/capture/commands",{
+      command_key:"cmd-w15-supervised-original",source_type:"pc_remote_mobile",capture_mode:"photo",evidence_purpose:"inspection_shot",
+      work_item_id:workItemId,warehouse_item_id:itemAId,device_id:deviceId,control_lease_id:leaseId,
+    },"POST",201);
+    const queued=await inspector.fetch("/staff/capture/local-queue",{
+      session_id:session.id,command_id:cmd.command.id,capture_key:"cap-w15-supervised-original",local_storage_backend:"indexeddb",
+      capture_source_kind:"sensor_still_image_capture",file_kind:"photo",mime_type:"image/jpeg",file_size_bytes:photoBytes.length,expected_sha256:photoSha,
+    },"POST",201);
+    const url="/staff/dispatch/shift-handover/uploads/"+queued.item.id+"/recover";
+    const body={reason:"Isolated warehouse shift recovery",size_bytes:photoBytes.length,sha256:photoSha};
+    await admin.fetch(url,body,"POST",409);
+    await admin.fetch("/staff/devices/"+deviceId+"/revoke",{reason:"H24 isolated device retired"});
+    await inspector.fetch(url,body,"POST",403);
+    await admin.fetch(url,{...body,sha256:"0".repeat(64)},"POST",409);
+    const recovered=await admin.fetch(url,body,"POST",201);
+    const put=await fetch(recovered.upload.url,{method:"PUT",headers:{"content-type":"image/jpeg"},body:new Uint8Array(photoBytes)});
+    assert.equal(put.ok,true);
+    const record=await admin.fetch("/evidence/"+recovered.evidence_id+"/complete",{},"POST",202);
+    assert.equal(record.evidence.processing_state,"quarantined");
+    assert.equal(record.evidence.capture_responsible_user_id,inspUser.id);
+    assert.equal(record.evidence.original_sha256,photoSha);
+    assert.equal(record.evidence.device_id,deviceId);
+    assert.notEqual(record.evidence.uploader_user_id,inspUser.id);
+    const verify="/staff/capture/local-queue/"+queued.item.id+"/verify-evidence";
+    assert.equal((await admin.fetch(verify,{evidence_id:recovered.evidence_id})).queue_state,"quarantined");
+    const q=(await pool.query("select id from late_evidence_quarantine where payload->>'evidence_id'=$1",[recovered.evidence_id])).rows[0];
+    await admin.fetch("/staff/dispatch/quarantined-evidence/"+q.id+"/resolve",
+      {resolution:"accepted_preserving_author",note:"Must use original evidence review"},"POST",409);
+    const review="/staff/evidence/"+recovered.evidence_id+"/resolve-quarantine";
+    const decision={decision:"accept_preserving_author",note:"Verified isolated original command and SHA"};
+    await reviewer.fetch(review,decision,"POST",403);
+    const approved=await admin.fetch(review,decision);
+    assert.equal(approved.evidence.capture_responsible_user_id,inspUser.id);
+    await admin.fetch(review,decision,"POST",409);
+    while(await workOnce()) {}
+    assert.equal((await admin.fetch(verify,{evidence_id:recovered.evidence_id})).queue_state,"ready_verified");
+    const dashboard=await admin.fetch("/staff/dispatch/shift-handover?warehouse_id="+warehouseId);
+    assert.equal(dashboard.uploads.rows.some((r:{id:string})=>r.id===queued.item.id),false);
+    assert.equal(dashboard.recovery.rows.some((r:{id:string})=>r.id===recovered.evidence_id),false);
+    assert.equal((await pool.query("select approval_status from warehouse_devices where id=$1",[deviceId])).rows[0].approval_status,"revoked");
+  });
 });

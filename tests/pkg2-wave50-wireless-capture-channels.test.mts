@@ -681,6 +681,18 @@ test("T50-5 (CAP10 Emergency Revocation & Preservation of Captured Evidence): re
   assert.equal(cmdRow.command_status, "cancelled");
   const qRows = (await pool.query(`SELECT id FROM capture_local_upload_queue_items WHERE device_id = $1`, [iphoneDevId])).rows;
   assert.equal(qRows.length >= 1, true);
+  const h24="/staff/dispatch/shift-handover?warehouse_id="+whId;
+  const readback=(await whAdmin.client.fetch(h24)).body;
+  const lost=readback.uploads.rows.find((q:{capture_key:string})=>q.capture_key.startsWith("CAP50-KEEP-"));
+  assert.equal(lost.approval_status,"revoked");
+  assert.equal(lost.matched_command,false);
+  assert.equal(lost.evidence_id,null);
+  const recoverPath="/staff/dispatch/shift-handover/uploads/"+lost.id+"/recover";
+  const request={sha256:iosSha,size_bytes:2048,reason:"Isolated W50 verification"};
+  await inspectorA.client.fetch(recoverPath,request,"POST",403);
+  const refused=await whAdmin.client.fetch(recoverPath,request,"POST",409);
+  assert.equal(refused.body.error.code,"RECOVERY_CONTEXT_MISMATCH");
+  assert.equal((await whAdmin.client.fetch(h24)).body.uploads.rows.find((q:{id:string})=>q.id===lost.id).queue_state,lost.queue_state);
 });
 
 test("T50-6 (Native Capture Release Governance, RBAC, i18n & Immutability): unsigned/privacy rejections, MFA+SoD rollback & SQLSTATE 55000", async () => {

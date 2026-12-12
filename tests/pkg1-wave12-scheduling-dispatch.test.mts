@@ -408,6 +408,27 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
     "PUT",
   );
 
+  const {resolvePortalRoute,canOpenStaffPage,staffTabs}=await import("../packages/core/portal-routes");
+  const h24="/wh/shift-handover";
+  const route=resolvePortalRoute(h24)!;
+  assert.equal(route.view,"warehouse-shift-handover");
+  for(const role of ["warehouse_admin","inspector","receiver","reviewer","super_admin","support","finance"]) {
+    const allowed=!["support","finance"].includes(role);
+    assert.equal(canOpenStaffPage(h24,route,[role]),allowed);
+    assert.equal(staffTabs("warehouse",[role]).some(([url])=>url===h24),allowed);
+  }
+  const desk="/staff/dispatch/shift-handover?warehouse_id="+wh.id;
+  await customer.fetch(desk,undefined,"GET",403);
+  await admin.fetch("/staff/dispatch/shift-handover?warehouse_id="+randomUUID(),undefined,"GET",404);
+  const pre=await inspector1.fetch(desk);
+  assert.equal(pre.detail.id,wi.id);
+  assert.equal(pre.detail.preflight.active_leases,1);
+  assert.ok(pre.detail.preflight.attempts.length);
+  assert.equal(pre.detail.staff.some((s:{id:string})=>s.id===inspector2Id),true);
+  assert.equal((await inspector2.fetch(desk)).tasks.rows.length,0);
+  await inspector2.fetch(desk+"&work_item_id="+wi.id,undefined,"GET",404);
+  await admin.fetch(`/staff/dispatch/work-items/${wi.id}/handovers`,
+    {to_user_id:inspector2Id,expected_generation:99,reason:"stale preflight"},"POST",409);
   // Supervisor initiates relay handover from inspector1 -> inspector2
   const ho = (
     await admin.fetch(
@@ -445,9 +466,22 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
 
   // Wrong operator cannot accept handover; inspector2 accepts & claims generation-2 lease
   await inspector1.fetch(`/staff/dispatch/handovers/${ho.id}/accept`, {}, "POST", 403);
-  await inspector2.fetch(`/staff/dispatch/handovers/${ho.id}/accept`, { notes: "Accepted station B2 relay" });
+  const incoming=await inspector2.fetch(desk);
+  assert.equal(incoming.detail.can_accept,true);
+  assert.equal(incoming.detail.target_station,wsB2.station_code);
+  assert.equal(incoming.detail.preflight.active_leases,0);
+  const scannedCodes=ho.preflight_snapshot.objects.map((o:{code:string})=>o.code);
+  assert.ok(scannedCodes.length);
+  await inspector2.fetch(`/staff/dispatch/handovers/${ho.id}/accept`, {}, "POST",409);
+  await inspector2.fetch(`/staff/dispatch/handovers/${ho.id}/accept`, {scanned_codes:["OTHER-BOX"]}, "POST",409);
+  await inspector2.fetch(`/staff/dispatch/handovers/${ho.id}/accept`, { notes: "Accepted station B2 relay", scanned_codes:scannedCodes });
+  await inspector2.fetch(`/staff/dispatch/handovers/${ho.id}/accept`, {scanned_codes:scannedCodes}, "POST",409);
   const lease2 = await inspector2.fetch(`/staff/dispatch/work-items/${wi.id}/leases`, { duration_minutes: 120 }, "POST", 201);
   assert.equal(lease2.execution_generation, 2);
+  assert.equal((await inspector1.fetch(desk)).tasks.rows.length,0);
+  const updatedShift=await inspector2.fetch(desk);
+  assert.equal(updatedShift.history[0].status,"accepted");
+  assert.equal(updatedShift.detail.current_assignee_id,inspector2Id);
 
   // Both from/to operators received handover notification
   assert((await inspector2.fetch("/staff/me/notifications")).notifications.some((n: { template: string }) => n.template === "task.handed_over"));
@@ -557,6 +591,8 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   assert.equal(lateSub.accepted, false);
   assert.equal(lateSub.quarantined, true);
   assert.equal(lateSub.quarantine_reason, "LATE_AFTER_HANDOVER");
+  assert((await admin.fetch(desk)).recovery.rows.some((q:{id:string})=>q.id===lateSub.quarantine_id));
+  assert.equal((await inspector1.fetch(desk)).recovery.rows.length,0);
   assert.equal(lateSub.record.captured_by, inspector1Id);
 
   // Admin inbox notified; resolve quarantine keeping captured_by immutable; DB trigger rejects captured_by mutation
@@ -569,6 +605,7 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   ).quarantined_evidence;
   assert.equal(resolved.captured_by, inspector1Id);
   assert.equal(resolved.resolution_status, "accepted_preserving_author");
+  assert.equal((await admin.fetch(desk)).recovery.rows.some((q:{id:string})=>q.id===lateSub.quarantine_id),false);
   await assert.rejects(
     pool.query("update late_evidence_quarantine set captured_by = $2 where id = $1", [lateSub.quarantine_id, inspector2Id]),
     /HISTORICAL_AUTHOR_IMMUTABLE/,

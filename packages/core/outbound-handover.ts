@@ -536,6 +536,7 @@ export async function getManualCaiNiaoDispatchSheet(db: DB, actor: Actor, jobId:
 
   return {
     permissions: {
+      copy: permSet.has("address.copy_shipping_text"),
       register: permSet.has("logistics.dispatch"),
       handover: permSet.has("logistics.handover"),
       record_cost: permSet.has("logistics.dispatch") || permSet.has("logistics.handover") || permSet.has("finance.read_receivables"),

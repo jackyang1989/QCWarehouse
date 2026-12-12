@@ -326,7 +326,9 @@ test("2. Fixed-60s bug eliminated, real-clock auto-hooks (start/pause/resume/han
 
   await warehouseAdmin.fetch(`/staff/dispatch/work-items/${wiId}/resume`, {});
   const ho = await inspector.fetch(`/staff/dispatch/work-items/${wiId}/handovers`, { to_user_id: insp2Id, handover_type: "relay", reason: "Shift relay" }, "POST", 201);
-  await insp2.fetch(`/staff/dispatch/handovers/${ho.handover.id}/accept`, {});
+  const scans=ho.handover.preflight_snapshot.objects.map((o:{code:string})=>o.code);
+  await insp2.fetch(`/staff/dispatch/handovers/${ho.handover.id}/accept`,{scanned_codes:["WRONG-OBJECT"]},"POST",409);
+  await insp2.fetch(`/staff/dispatch/handovers/${ho.handover.id}/accept`, {scanned_codes:scans});
 
   const taskEvents = (await finance.fetch(`/staff/labor/events?inspection_task_id=${sampleTaskId}`)).events;
   // Original inspector's completed/corrected event preserves outgoing operator_id; incoming insp2 has an active event!

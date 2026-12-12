@@ -6,7 +6,8 @@ import sharp from "sharp";
 import { z } from "zod";
 import type { DB } from "../db";
 import { audit, guard, lock, one, organization, Problem, role, uuid, type Actor } from "./common";
-import { assertWarehouseAccess } from "./label-templates";
+import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
+import { inspectionTaskWarehouse } from "./inspection-queue";
 import { resolveConfiguredWriteProvider } from "./storage-hub";
 import {
   abortStorageUpload,
@@ -659,6 +660,25 @@ export async function cancelCaptureCommand(
   return { command: updated };
 }
 
+// Transporting an original must not issue a new camera command or reassign its author.
+async function verifyCaptureScope(db:DB,actor:Actor,warehouseId:string|null,commandId:string|null) {
+  if(actor.kind!=="staff") return;
+  if(warehouseId) await assertWarehouseAccess(db,actor,warehouseId);
+  if(!commandId) return;
+  const context=await one(db,`select c.warehouse_id,c.inspection_task_id,c.work_item_id,c.capture_responsible_user_id,
+      w.warehouse_id work_warehouse,w.inspection_task_id work_task,d.warehouse_id device_warehouse
+    from capture_commands c left join dispatch_work_items w on w.id=c.work_item_id
+    left join warehouse_devices d on d.id=c.device_id where c.id=$1`,[commandId]);
+  guard(warehouseId===context.warehouse_id && (!context.work_item_id||context.work_warehouse===warehouseId) &&
+    (!context.device_warehouse||context.device_warehouse===warehouseId),
+    "WAREHOUSE_SCOPE_DENIED","原指令、任务或设备的仓库不一致。",403);
+  const taskId=context.inspection_task_id??context.work_task;
+  if(taskId) {
+    const actual=await inspectionTaskWarehouse(db,taskId,actor);
+    guard(!actual||actual===warehouseId,"WAREHOUSE_SCOPE_DENIED","任务与证据不在同一仓。",403);
+  }
+}
+
 async function detectLateCondition(
   db: DB,
   cmd: {
@@ -675,6 +695,16 @@ async function detectLateCondition(
 ): Promise<{ isLate: boolean; reasons: string[] }> {
   const reasons: string[] = [];
   if (cmd) {
+    const origin=await one(db,`select u.status,p.employment_status,p.account_security_status,
+        l.status lease_status,c.capture_responsible_user_id,c.warehouse_id,
+        not exists(select 1 from staff_roles sr where sr.user_id=c.capture_responsible_user_id
+          and sr.role in ('warehouse_admin','super_admin','inspector','receiver','reviewer','support','template_admin')) role_removed
+      from capture_commands c join users u on u.id=c.capture_responsible_user_id
+      left join staff_profiles p on p.user_id=u.id left join device_control_leases l on l.id=c.control_lease_id
+      where c.id=$1`,[cmd.id]);
+    if(origin.status!=="active" || (origin.employment_status && origin.employment_status!=="active") ||
+       (origin.account_security_status && origin.account_security_status!=="active") || origin.role_removed) reasons.push("STAFF_REVOKED");
+    if(origin.lease_status==="revoked") reasons.push("DEVICE_LEASE_REVOKED");
     if (cmd.command_status === "cancelled") reasons.push("COMMAND_CANCELLED");
     if (cmd.command_status === "expired" || cmd.expired) reasons.push("COMMAND_EXPIRED");
   }
@@ -745,8 +775,10 @@ export async function authorizeEvidenceUpload(
       uploader_user_id: string;
       original_sha256: string;
       original_size_bytes: string;
+      warehouse_id:string|null;
+      command_id:string|null;
     }>(
-      `select id, capture_key, original_object_id, processing_state, uploader_user_id,
+      `select id, capture_key, original_object_id, processing_state, uploader_user_id,warehouse_id,command_id,
               original_sha256, original_size_bytes::text as original_size_bytes
        from media_evidence_records where capture_key = $1 for update`,
       [input.capture_key],
@@ -766,6 +798,7 @@ export async function authorizeEvidenceUpload(
       "Cannot reuse capture_key for a different file digest or byte size.",
       409,
     );
+    await verifyCaptureScope(db,actor,existing.warehouse_id,existing.command_id);
     if (existing.processing_state === "awaiting_upload") {
       const reissued = await reissueStorageUploadSession(
         db,
@@ -820,6 +853,9 @@ export async function authorizeEvidenceUpload(
     : null;
 
   if (cmd) {
+    await verifyCaptureScope(db,actor,cmd.warehouse_id,cmd.id);
+    guard(cmd.capture_responsible_user_id===actor.id||actor.roles.some(r=>r==="warehouse_admin"||r==="super_admin"),
+      "FORBIDDEN","无权替该指令的拍摄人提交证据。",403);
     guard(
       cmd.source_type === input.source_type && cmd.evidence_purpose === input.evidence_purpose,
       "COMMAND_CONTEXT_MISMATCH",
@@ -1064,6 +1100,7 @@ export async function completeEvidenceUpload(
     processing_state: string;
     original_ready: boolean;
     late_submission_flag: boolean;
+    warehouse_id:string|null;
   }>(
     db,
     "select * from media_evidence_records where id = $1 for update",
@@ -1079,6 +1116,7 @@ export async function completeEvidenceUpload(
     "Not authorized to complete this evidence upload.",
     403,
   );
+  await verifyCaptureScope(db,actor,ev.warehouse_id,ev.command_id);
   if (ev.original_ready) {
     return { quarantined: ev.processing_state === "quarantined", evidence: ev, storage: null };
   }
@@ -1744,16 +1782,38 @@ export async function resolveQuarantinedEvidenceRecord(
     media_kind: string;
     capture_responsible_user_id: string | null;
     quarantine_reason: string | null;
+    warehouse_id:string|null;
+    command_id:string|null;
   }>(
     db,
-    "select id, capture_key, processing_state, original_ready, media_kind, capture_responsible_user_id, quarantine_reason from media_evidence_records where id = $1 for update",
+    "select id, capture_key, processing_state, original_ready, media_kind, warehouse_id, command_id, capture_responsible_user_id, quarantine_reason from media_evidence_records where id = $1 for update",
     [evidenceId],
   );
+  await verifyCaptureScope(db,actor,ev.warehouse_id,ev.command_id);
+  if(!ev.warehouse_id) guard(await resolveScopedWarehouses(db,actor)===null,"WAREHOUSE_SCOPE_DENIED","无法核实原件所属仓。",403);
+  const recovered=(await db.query(
+    `select 1 from capture_local_upload_queue_items q
+     where q.capture_key=$1 and exists(select 1 from audit_events a
+       where a.action='shift_recovery_upload_authorized' and a.entity_id=q.id and a.after->>'evidence_id'=$2)`,
+    [ev.capture_key,ev.id])).rowCount;
+  if(recovered||/STAFF_REVOKED|DEVICE_REVOKED|DEVICE_LEASE_REVOKED|DEVICE_GENERATION_MISMATCH/.test(ev.quarantine_reason??"")) {
+    role(actor,"super_admin","warehouse_admin");
+  }
   guard(ev.processing_state === "quarantined", "NOT_QUARANTINED", "Evidence record is not currently quarantined.", 409);
 
   if (input.decision === "accept_preserving_author") {
     guard(
-      ev.original_ready,
+      ev.original_ready && (await db.query(
+        `select 1 from media_evidence_records e join storage_objects s on s.id=e.original_object_id
+          left join capture_commands c on c.id=e.command_id
+          where e.id=$1 and e.server_verified_at is not null and s.status='ready'
+          and s.verified_sha256=e.original_sha256 and s.size_bytes=e.original_size_bytes
+          and (e.command_id is null or (c.capture_responsible_user_id=e.capture_responsible_user_id
+            and c.device_id is not distinct from e.device_id and c.warehouse_id is not distinct from e.warehouse_id))
+          and not exists(select 1 from capture_local_upload_queue_items q where q.capture_key=e.capture_key and
+            (q.expected_sha256<>e.original_sha256 or q.file_size_bytes<>e.original_size_bytes or q.warehouse_id is distinct from e.warehouse_id
+              or q.device_id is distinct from e.device_id or q.command_id is distinct from e.command_id
+              or q.created_by is distinct from e.capture_responsible_user_id))`,[ev.id])).rowCount,
       "INTEGRITY_QUARANTINED_CANNOT_ACCEPT",
       "SHA-256 or magic-byte corrupted files cannot be accepted into production evidence.",
       409,
@@ -1778,6 +1838,9 @@ export async function resolveQuarantinedEvidenceRecord(
        where payload->>'evidence_id' = $1 and resolution_status = 'quarantined'`,
       [ev.id, actor.id, input.note],
     );
+    // Acceptance is not device cleanup or proof that derivatives are ready.
+    await db.query(`update capture_local_upload_queue_items set queue_state='server_verifying',updated_at=now()
+      where evidence_id=$1 and queue_state='quarantined'`,[ev.id]);
     await audit(db, actor, "evidence_quarantine_accepted", "media_evidence_records", ev.id, {
       preserved_author: ev.capture_responsible_user_id,
       note: input.note,

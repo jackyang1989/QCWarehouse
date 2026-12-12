@@ -187,16 +187,16 @@ function CartonActions({sheet,carton,reload,notify}:{sheet:Row;carton:Row;reload
     <h2>{carton.carton_no}</h2>
     {released&&<>
       <h3>寄件资料</h3>
-      <div className={styles.row}>
+      {can.copy?<div className={styles.row}>
         <button className="button sm" type="button" disabled={!sheet.copy_blocks?.recipient_copy_text} onClick={()=>copy("copy_blocks","recipient_copy_text")}>复制完整收件资料</button>
         <button className="button sm" type="button" disabled={!sheet.copy_blocks?.sender_copy_text} onClick={()=>copy("copy_blocks","sender_copy_text")}>复制寄件资料</button>
-      </div>
-      {!sheet.copy_blocks?.sender_copy_text&&<p className={styles.warning}>本仓寄件信息不完整，请联系仓库主管核实。不可借用其他仓地址。</p>}
+      </div>:<p>当前岗位没有寄件资料复制权限，请联系有权限的寄件员。</p>}
+      {can.copy&&!sheet.copy_blocks?.sender_copy_text&&<p className={styles.warning}>本仓寄件信息不完整，请联系仓库主管核实。不可借用其他仓地址。</p>}
       {copyState&&<p role="status">{copyState}</p>}
       <dl>{[["收件人","recipient","recipient_name"],["联系电话","recipient","phone"],["详细地址","recipient","address"],
         ["集运识别","recipient","identification_code"],["客户备注","recipient","note"],["寄件人","sender","contact_name"],
         ["寄件电话","sender","contact_phone"],["寄出地址","sender","address_zh"]].map(([title,g,k])=>sheet[g]?.[k]?
-          <div key={title}><dt>{title}</dt><dd>{sheet[g][k]}<button className="button sm" type="button" aria-label={"复制"+title} onClick={()=>copy(g,k)}>复制</button></dd></div>:null)}</dl>
+          <div key={title}><dt>{title}</dt><dd>{sheet[g][k]}{can.copy&&<button className="button sm" type="button" aria-label={"复制"+title} onClick={()=>copy(g,k)}>复制</button>}</dd></div>:null)}</dl>
     </>}
     {carton.external_label_media_ids?.length>0 && (released||ends(carton)) && carton.external_label_media_ids.map((id:string,index:number)=>
       <a key={id} target="_blank" rel="noreferrer" href={"/api/v1/media/"+id}>查看或打印承运商原始面单 {index+1} ↗</a>)}

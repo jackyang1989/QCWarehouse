@@ -1,0 +1,34 @@
+.desk {display:grid;gap:16px;color:#172c44;overflow-wrap:anywhere}
+.desk :is(h1,h2,h3,p,dl,dd,ul) {margin:0}
+.desk h2 {font-size:18px}
+.desk h3 {font-size:15px}
+.desk :is(small,dt) {color:#48627a;font-size:13px}
+.desk button {white-space:normal;height:auto;line-height:1.4;padding-block:7px}
+.desk label {display:grid;gap:6px}
+.desk :is(input,select,textarea) {width:100%;min-width:0;max-width:100%}
+.desk :is(input[type=checkbox],input[type=radio]) {width:auto;flex:none}
+.desk .check {display:flex;align-items:baseline;gap:8px;line-height:1.5}
+.desk details {min-width:0}
+.desk summary {color:#1552a4;font-weight:650;cursor:pointer}
+.desk details[open] > summary {margin-bottom:12px}
+.desk form {min-width:0;grid-template-columns:minmax(0,1fr)}
+.row {display:flex;align-items:center;flex-wrap:wrap;gap:9px}
+.row.between {justify-content:space-between}
+.panel {border:1px solid #d2dfec;border-radius:12px;background:#fff;padding:18px}
+.panel,.stack,.record {display:grid;gap:12px;align-content:start;min-width:0;grid-template-columns:minmax(0,1fr)}
+.record {gap:6px;border-top:1px solid #e5ebf4;padding-top:12px}
+.stack .record:first-child {border-top:none;padding-top:0}
+.board {display:grid;grid-template-columns:minmax(200px,.85fr) minmax(0,1.65fr);align-items:start;gap:14px}
+.counts {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.counts > div {background:#f3f7fd;padding:10px 12px;border-radius:8px}
+.counts dd {font-size:20px;font-weight:700;margin-top:4px}
+.menu {display:flex;gap:7px;flex-wrap:wrap}
+.desk .choice {border:1px solid #d3dfec;background:#fff;color:inherit;border-radius:9px}
+.desk .choice[aria-pressed=true]{background:#ecf5ff;color:#113f7a;border-color:#6196df;box-shadow:inset 0 -2px #2465c4}
+.desk .choice:hover {border-color:#4085dc}
+.desk .task {display:grid;gap:5px;grid-template-columns:minmax(0,1fr);min-width:0;justify-content:stretch;text-align:left;padding:11px;font-size:14px;line-height:1.55}
+.hold,.ok {background:#fff8e8;border-left:4px solid #d58819;border-radius:7px;color:#744710;line-height:1.65;padding:11px 13px;font-size:14px}
+.ok {background:#eaf8f2;border-color:#118461;color:#065d43}
+.alert {color:#98410a}
+.info {padding-left:20px;line-height:1.7}
+@media(max-width:840px){.board{grid-template-columns:minmax(0,1fr)}.panel{padding:13px}.counts{grid-template-columns:repeat(2,minmax(0,1fr))}.queue{max-height:310px;overflow-y:auto;padding-bottom:6px}}

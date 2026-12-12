@@ -23,6 +23,8 @@ import { archiveRbacRole, assignCustomRoleToStaff, computeEffectiveStaffPermissi
 import { createAddressSnapshot, createAddressSnapshotSchema, createRegionAlias, getActiveRegionOverview, getAddressSnapshot, getRegionDetail, importRegionDatasetDraft, listRegionChildren, listRegionDatasetVersions, parseChineseAddress, parseChineseAddressSchema, publishRegionDatasetVersion, regionAliasCreateSchema, regionChildrenQuerySchema, admitRegionImport, readRegionImport, regionPathValidateSchema, regionSearchQuerySchema, revokeRegionAlias, rollbackRegionDatasetVersion, searchRegions, validateRegionPath } from "./regions";
 import { adjustConsumableStock, archiveWarehouse, batchCreateWarehouseBins, binGovernanceSchema, consumableAdjustSchema, consumableCreateSchema, containerCreateSchema, containerMoveSchema, createAndDispatchTransfer, createPackagingConsumable, createWarehouse, createWarehouseContainer, createWarehouseZone, getWarehouseDetail, listPackagingConsumables, listWarehouses, locationReserveSchema, moveOrNestContainer, previewWarehouseDeactivationImpact, receiveWarehouseTransfer, recommendEmptyLocations, recommendLocationsQuerySchema, releaseLocationReservation, reserveLocationSpace, transferDispatchSchema, transferReceiveSchema, updateBinGovernance, updateWarehouseControls, warehouseBinBatchSchema, warehouseControlsSchema, warehouseCreateSchema, warehouseZoneCreateSchema } from "./warehouses";
 import { claimDeviceLease, createWorkstation, decideDeviceAuthorization, deviceAccessPolicySchema, deviceCalibrationOrFaultSchema, deviceDecisionSchema, deviceHeartbeat, deviceHeartbeatSchema, deviceLeaseClaimSchema, devicePreregisterSchema, deviceRequestSchema, deviceRevokeSchema, evaluateServiceSellability, getDeviceAccessPolicy, grantOrUpdateSkill, listDeviceAuthRequests, listDevices, listInspectorSkills, listStaffOwnNotifications, listWorkstations, markStaffNotificationRead, preregisterDevice, recordDeviceCalibrationOrFault, releaseDeviceLease, requestDeviceAuthorization, revokeDevice, revokeSkillGrant, sellabilityQuerySchema, setDeviceAccessPolicy, skillGrantSchema, skillRevokeSchema, updateWorkstationStatus, workstationCreateSchema, workstationStatusSchema } from "./workstations-devices";
+import { shiftHandover } from "./shift-handover";
+import { authorizeShiftRecovery,recoveryUploadSchema } from "./shift-recovery";
 import { acceptTaskHandover, assignWorkItem, cancelTaskHandover, claimTaskLease, evidenceSubmitWithLeaseSchema, handoverAcceptSchema, handoverCancelSchema, handoverInitiateSchema, initiateTaskHandover, listDispatchWorkItems, listQuarantinedEvidence, listStaffShifts, pauseWorkItem, quarantineResolveSchema, registerDispatchWorkItem, resolveQuarantinedEvidence, resumeWorkItem, revokeStaffActiveLeases, staffShiftStatusSchema, staffShiftUpsertSchema, submitEvidenceWithLease, taskLeaseClaimSchema, updateStaffShiftStatus, upsertStaffShift, workItemAssignSchema, workItemPauseSchema, workItemRegisterSchema } from "./scheduling-dispatch";
 import {
   getCaptureTechVerificationOverview,
@@ -3181,6 +3183,18 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
 
   // ---------- TASK-184 Scheduling, Dispatch, Task Leases, Handovers & Late-Evidence Quarantine ----------
+  if(method==="GET" && path==="/staff/dispatch/shift-handover") {
+    const a=actorRequired(actor),params=new URL(req.url).searchParams;
+    return privateJson(await transaction(db=>shiftHandover(db,a,params)));
+  }
+  const recoverUpload=path.match(/^\/staff\/dispatch\/shift-handover\/uploads\/([a-f0-9-]{36})\/recover$/i);
+  if(method==="POST" && recoverUpload) {
+    csrf(req);
+    const a=actorRequired(actor),id=idSchema.parse(recoverUpload[1]),data=recoveryUploadSchema.parse(await input(req));
+    idSchema.parse(req.headers.get("idempotency-key"));
+    // The frozen queue key identifies the file. Never cache a signed upload URL.
+    return privateJson(await transaction(db=>authorizeShiftRecovery(db,a,id,data)),201);
+  }
   if(method==="GET" && path==="/staff/shifts") {
     const a=actorRequired(actor);
     role(a,"receiver","inspector","reviewer","warehouse_admin","super_admin");

@@ -28,6 +28,7 @@ const warehouseTabs=[
   ["/wh/review","报告复核",staffAccess.reportEditing, "Report Review"],
   ["/wh/dispatch","出库待办",staffAccess.dispatch, "Dispatch Queue"],
   ["/wh/packing","拣货合箱与打包",staffAccess.dispatch, "Pick and Pack"],
+  ["/wh/shift-handover","班次交接",warehouseOverview, "Shift Handover"],
   ["/wh/dispatch-desk","寄件与逐箱交接",staffAccess.dispatch, "Shipping and Handover"],
   ["/wh/putaway","上架移库与盘点",staffAccess.intake, "Putaway and Stocktakes"],
   ["/wh/stocktakes","库存盘点",staffAccess.intake, "Stocktakes"],
@@ -148,7 +149,7 @@ export const legalPages = {
 } as const;
 
 type Area = "public" | "customer" | "warehouse" | "admin";
-type StaticView = "public-home" | "catalog" | "public-shipping-calculator" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "staff-mfa" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-addresses" | "customer-actions" | "customer-shipments" | "customer-golden-samples" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-report-templates" | "admin-pricing" | "admin-shipping-rates" | "admin-storage-policy" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "admin-reconciliation" | "admin-backups" | "admin-monitoring" | "admin-dispatch" | "admin-exceptions" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-mobile" | "warehouse-camera" | "warehouse-receiving" | "warehouse-identify" | "warehouse-compare" | "warehouse-putaway" | "warehouse-packing" | "warehouse-dispatch-desk" | "report-desk" | "operations";
+type StaticView = "public-home" | "catalog" | "public-shipping-calculator" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "staff-mfa" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-addresses" | "customer-actions" | "customer-shipments" | "customer-golden-samples" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-report-templates" | "admin-pricing" | "admin-shipping-rates" | "admin-storage-policy" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "admin-reconciliation" | "admin-backups" | "admin-monitoring" | "admin-dispatch" | "admin-exceptions" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-mobile" | "warehouse-camera" | "warehouse-receiving" | "warehouse-identify" | "warehouse-compare" | "warehouse-putaway" | "warehouse-packing" | "warehouse-shift-handover" | "warehouse-dispatch-desk" | "report-desk" | "operations";
 type DetailView = "storage-move" | "order" | "report" | "parcel" | "shipment" | "task" | "order-inspect" | "warehouse-compare-task" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "order-exception" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-disposition-review" | "admin-inspection-task" | "admin-media-detail" | "admin-tracking-detail" | "admin-inspection-template" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "report-qa-target" | "public-manual-quote";
 export const orderSections={
   payment:"Payment","send-items":"Send Your Items",parcels:"Parcels",dispositions:"Item instructions",storage:"Storage","after-sales":"After-sales",
@@ -206,6 +207,7 @@ for(const [paths,route] of [
   [["/wh/compare"],{area:"warehouse",view:"warehouse-compare"}],
   [["/wh/putaway"],{area:"warehouse",view:"warehouse-putaway"}],
   [["/wh/packing"],{area:"warehouse",view:"warehouse-packing"}],
+  [["/wh/shift-handover"],{area:"warehouse",view:"warehouse-shift-handover"}],
   [["/wh/dispatch-desk"],{area:"warehouse",view:"warehouse-dispatch-desk"}],
   [["/shipments"],{area:"customer",view:"customer-shipments"}],
   [["/golden-samples"],{area:"customer",view:"customer-golden-samples"}],

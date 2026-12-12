@@ -2,6 +2,8 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { DB } from "../db";
 import { audit, event, guard, hash, lock, one, role, uuid, type Actor } from "./common";
+import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
+import { handoverPreflight, requireHandoverScope, verifyHandoverObjects } from "./handover-preflight";
 import { assertItemsOutsideQuarantine } from "./storage";
 import {
   completeOpenTaskLaborEvents,
@@ -61,6 +63,7 @@ export const workItemPauseSchema = z.object({
 });
 
 export const handoverInitiateSchema = z.object({
+  expected_generation: z.number().int().positive().optional(),
   to_user_id: z.uuid(),
   to_workstation_id: z.uuid().nullable().optional(),
   handover_type: z.enum(["relay", "reassign", "emergency_takeover", "qa_return_reassign"]).default("relay"),
@@ -68,6 +71,7 @@ export const handoverInitiateSchema = z.object({
 });
 
 export const handoverAcceptSchema = z.object({
+  scanned_codes: z.array(z.string().trim().min(1).max(128)).max(2000).default([]),
   notes: z.string().trim().max(500).nullable().optional(),
 });
 
@@ -144,7 +148,7 @@ async function emitDispatchInboxNotification(
   });
 }
 
-const ALLOWED_STATION_TYPES_BY_DOMAIN: Record<(typeof TASK_DOMAINS)[number], readonly string[] | null> = {
+export const ALLOWED_STATION_TYPES_BY_DOMAIN: Record<(typeof TASK_DOMAINS)[number], readonly string[] | null> = {
   receiving: ["A_receiving"],
   inspection: ["B_inspection_shoot"],
   qa_review: ["B_inspection_shoot"],
@@ -179,7 +183,7 @@ async function assertWorkstationActiveInWarehouse(
 }
 
 async function assertAssigneeEligible(
-  db: Pick<DB, "query">,
+  db: DB,
   params: {
     userId: string;
     warehouseId: string;
@@ -232,6 +236,8 @@ async function assertAssigneeEligible(
   );
   guard(hasRole.rowCount === 1, "ROLE_MISMATCH", `Assignee lacks required role '${params.requiredRole}'.`, 403);
 
+  await assertWarehouseAccess(db, {id:params.userId,kind:"staff",org:null,roles:[params.requiredRole]}, params.warehouseId);
+
   const shiftsToday = (
     await db.query<{ status: string; role_scope: string[] }>(
       `select status, role_scope from staff_work_shifts
@@ -276,13 +282,13 @@ async function assertAssigneeEligible(
 }
 
 export async function listStaffShifts(
-  db: Pick<DB, "query">,
+  db: DB,
   actor: Actor,
   filters: { warehouse_id?: string; shift_date?: string; user_id?: string },
 ) {
   role(actor, ...READ_ROLES);
-  const conds: string[] = [];
-  const params: unknown[] = [];
+  const conds = ["($1::uuid[] is null or warehouse_id=any($1::uuid[]))"];
+  const params: unknown[] = [await resolveScopedWarehouses(db,actor)];
   if (filters.warehouse_id) {
     params.push(z.uuid().parse(filters.warehouse_id));
     conds.push(`warehouse_id = $${params.length}`);
@@ -313,6 +319,7 @@ export async function upsertStaffShift(
   input: z.infer<typeof staffShiftUpsertSchema>,
 ) {
   role(actor, ...ADMIN_ROLES);
+  await assertWarehouseAccess(db,actor,input.warehouse_id);
   const wh = await one<{ id: string; status: string }>(
     db,
     "select id, status from warehouses where id = $1 for share",
@@ -402,11 +409,12 @@ export async function updateStaffShiftStatus(
   input: z.infer<typeof staffShiftStatusSchema>,
 ) {
   role(actor, ...ADMIN_ROLES);
-  const existing = await one<{ id: string; status: string }>(
+  const existing = await one<{ id: string; status: string; warehouse_id:string }>(
     db,
-    "select id, status from staff_work_shifts where id = $1 for update",
+    "select id, status, warehouse_id from staff_work_shifts where id = $1 for update",
     [shiftId],
   );
+  await assertWarehouseAccess(db,actor,existing.warehouse_id);
   const updated = await one(
     db,
     `update staff_work_shifts set status = $2, notes = coalesce($3, notes), updated_at = now()
@@ -496,6 +504,7 @@ export async function registerDispatchWorkItem(
   input: z.infer<typeof workItemRegisterSchema>,
 ) {
   role(actor, ...ADMIN_ROLES);
+  await assertWarehouseAccess(db,actor,input.warehouse_id);
   let resolvedTaskId: string | null = input.inspection_task_id ?? null;
   if (input.task_domain === "inspection") {
     const parsedSource = z.uuid().parse(input.source_entity_id);
@@ -553,13 +562,13 @@ export async function registerDispatchWorkItem(
 }
 
 export async function listDispatchWorkItems(
-  db: Pick<DB, "query">,
+  db: DB,
   actor: Actor,
   filters: { warehouse_id?: string; task_domain?: string; dispatch_status?: string; assignee_id?: string },
 ) {
   role(actor, ...READ_ROLES);
-  const conds: string[] = [];
-  const params: unknown[] = [];
+  const conds = ["($1::uuid[] is null or warehouse_id=any($1::uuid[]))"];
+  const params: unknown[] = [await resolveScopedWarehouses(db,actor)];
   if (filters.warehouse_id) {
     params.push(z.uuid().parse(filters.warehouse_id));
     conds.push(`warehouse_id = $${params.length}`);
@@ -661,6 +670,7 @@ export async function assignWorkItem(
      from dispatch_work_items where id = $1 for update`,
     [workItemId],
   );
+  await requireHandoverScope(db,actor,wi);
   guard(
     !["completed", "cancelled", "handover_pending"].includes(wi.dispatch_status),
     "WORK_ITEM_NOT_ASSIGNABLE",
@@ -782,6 +792,7 @@ export async function claimTaskLease(
      from dispatch_work_items where id = $1 for update`,
     [workItemId],
   );
+  await requireHandoverScope(db,actor,wi);
   guard(
     !["paused", "handover_pending", "completed", "cancelled"].includes(wi.dispatch_status),
     "WORK_ITEM_NOT_CLAIMABLE",
@@ -877,6 +888,7 @@ export async function pauseWorkItem(
      from dispatch_work_items where id = $1 for update`,
     [workItemId],
   );
+  await requireHandoverScope(db,actor,wi);
   const isAdmin = ADMIN_ROLES.some((r) => actor.roles.includes(r));
   guard(isAdmin || wi.current_assignee_id === actor.id, "FORBIDDEN", "Only supervisor or assignee can pause this work item.", 403);
   guard(!["paused", "completed", "cancelled"].includes(wi.dispatch_status), "WORK_ITEM_NOT_PAUSABLE", "Work item is already paused or terminal.", 409);
@@ -937,6 +949,7 @@ export async function resumeWorkItem(db: DB, actor: Actor, workItemId: string) {
      from dispatch_work_items where id = $1 for update`,
     [workItemId],
   );
+  await requireHandoverScope(db,actor,wi);
   const isAdmin = ADMIN_ROLES.some((r) => actor.roles.includes(r));
   guard(isAdmin || wi.current_assignee_id === actor.id, "FORBIDDEN", "Only supervisor or assignee can resume this work item.", 403);
   guard(wi.dispatch_status === "paused", "WORK_ITEM_NOT_PAUSED", "Work item is not paused.", 409);
@@ -983,6 +996,7 @@ export async function initiateTaskHandover(
   const wi = await one<{
     id: string;
     warehouse_id: string;
+    task_domain: (typeof TASK_DOMAINS)[number];
     inspection_task_id: string | null;
     required_role: string;
     required_skill_code: string | null;
@@ -992,11 +1006,12 @@ export async function initiateTaskHandover(
     execution_generation: number;
   }>(
     db,
-    `select id, warehouse_id, inspection_task_id, required_role, required_skill_code,
+    `select id, warehouse_id, task_domain, inspection_task_id, required_role, required_skill_code,
             dispatch_status, current_assignee_id, workstation_id, execution_generation
      from dispatch_work_items where id = $1 for update`,
     [workItemId],
   );
+  await requireHandoverScope(db,actor,wi);
   const isAdmin = ADMIN_ROLES.some((r) => actor.roles.includes(r));
   guard(
     isAdmin || (input.handover_type === "relay" && wi.current_assignee_id === actor.id),
@@ -1012,7 +1027,9 @@ export async function initiateTaskHandover(
   );
   guard(input.to_user_id !== wi.current_assignee_id, "HANDOVER_SAME_USER", "Handover target must differ from current assignee.", 422);
 
-  await assertWorkstationActiveInWarehouse(db, input.to_workstation_id, wi.warehouse_id);
+  guard(input.expected_generation===undefined||wi.execution_generation===input.expected_generation,
+    "HANDOVER_SNAPSHOT_STALE","交接前任务已变化，请刷新后重新核对。",409);
+  await assertWorkstationActiveInWarehouse(db, input.to_workstation_id ?? wi.workstation_id, wi.warehouse_id, wi.task_domain);
   await assertAssigneeEligible(db, {
     userId: input.to_user_id,
     warehouseId: wi.warehouse_id,
@@ -1020,15 +1037,7 @@ export async function initiateTaskHandover(
     requiredSkillCode: wi.required_skill_code,
   });
 
-  const savedResultsCount = wi.inspection_task_id
-    ? (
-        await db.query<{ count: string }>(
-          "select count(*)::text count from inspection_results where task_id = $1",
-          [wi.inspection_task_id],
-        )
-      ).rows[0]?.count ?? "0"
-    : "0";
-
+  const preflight = await handoverPreflight(db,wi);
   const nextGeneration = wi.execution_generation + 1;
   const endedLeases = (
     await db.query<{ id: string; holder_user_id: string }>(
@@ -1044,7 +1053,8 @@ export async function initiateTaskHandover(
     previous_assignee_id: wi.current_assignee_id,
     previous_workstation_id: wi.workstation_id,
     previous_generation: wi.execution_generation,
-    saved_inspection_results_count: Number(savedResultsCount),
+    ...preflight,
+    saved_inspection_results_count: preflight.result_count,
     ended_active_lease_ids: endedLeases.map((l) => l.id),
   };
 
@@ -1132,6 +1142,7 @@ export async function acceptTaskHandover(
   const wi = await one<{
     id: string;
     warehouse_id: string;
+    task_domain: (typeof TASK_DOMAINS)[number];
     inspection_task_id: string | null;
     required_role: string;
     required_skill_code: string | null;
@@ -1140,11 +1151,12 @@ export async function acceptTaskHandover(
     execution_generation: number;
   }>(
     db,
-    `select id, warehouse_id, inspection_task_id, required_role, required_skill_code,
+    `select id, warehouse_id, task_domain, inspection_task_id, required_role, required_skill_code,
             dispatch_status, workstation_id, execution_generation
      from dispatch_work_items where id = $1 for update`,
     [snap.work_item_id],
   );
+  await requireHandoverScope(db,actor,wi);
   const ho = await one<{
     id: string;
     from_user_id: string | null;
@@ -1152,9 +1164,11 @@ export async function acceptTaskHandover(
     to_workstation_id: string | null;
     handover_type: string;
     status: string;
+    to_generation: number;
+    preflight_snapshot: {objects?:{code:string;kind:string}[]};
   }>(
     db,
-    "select id, from_user_id, to_user_id, to_workstation_id, handover_type, status from task_handovers where id = $1 for update",
+    "select id, from_user_id, to_user_id, to_workstation_id, handover_type, status, to_generation, preflight_snapshot from task_handovers where id = $1 for update",
     [handoverId],
   );
   guard(ho.status === "pending_acceptance" && wi.dispatch_status === "handover_pending", "HANDOVER_NOT_PENDING", "Handover is not awaiting acceptance.", 409);
@@ -1168,7 +1182,9 @@ export async function acceptTaskHandover(
   );
 
   await assertDispatchGatesOpen(db, wi.warehouse_id, wi.inspection_task_id);
-  await assertWorkstationActiveInWarehouse(db, ho.to_workstation_id, wi.warehouse_id);
+  guard(ho.to_generation===wi.execution_generation,"HANDOVER_SNAPSHOT_STALE","执行版本有变，请主管核对任务。",409);
+  await assertWorkstationActiveInWarehouse(db, ho.to_workstation_id, wi.warehouse_id, wi.task_domain);
+  verifyHandoverObjects(ho.preflight_snapshot,await handoverPreflight(db,wi),input.scanned_codes);
   await assertAssigneeEligible(db, {
     userId: ho.to_user_id,
     warehouseId: wi.warehouse_id,
@@ -1239,6 +1255,8 @@ export async function acceptTaskHandover(
     },
   });
   await audit(db, actor, "task_handover_accepted", "task_handovers", ho.id, {
+    scanned_codes: input.scanned_codes,
+    notes: input.notes ?? null,
     work_item_id: wi.id,
     to_user_id: ho.to_user_id,
     execution_generation: wi.execution_generation,
@@ -1276,6 +1294,7 @@ export async function cancelTaskHandover(
      from dispatch_work_items where id = $1 for update`,
     [snap.work_item_id],
   );
+  await requireHandoverScope(db,actor,wi);
   const ho = await one<{
     id: string;
     from_user_id: string | null;
@@ -1465,6 +1484,7 @@ export async function submitEvidenceWithLease(
      from dispatch_work_items where id = $1 for update`,
     [input.work_item_id],
   );
+  await requireHandoverScope(db,actor,wi);
 
   if (input.device_id) {
     const dev = await one<{ id: string; warehouse_id: string }>(
@@ -1574,16 +1594,16 @@ export async function submitEvidenceWithLease(
 }
 
 export async function listQuarantinedEvidence(
-  db: Pick<DB, "query">,
+  db: DB,
   actor: Actor,
   workItemId?: string,
 ) {
   role(actor, "warehouse_admin", "super_admin", "reviewer");
-  const params: unknown[] = [];
-  let where = "";
+  const params: unknown[] = [await resolveScopedWarehouses(db,actor)];
+  let where = "where exists(select 1 from dispatch_work_items w where w.id=work_item_id and ($1::uuid[] is null or w.warehouse_id=any($1::uuid[])))";
   if (workItemId) {
     params.push(z.uuid().parse(workItemId));
-    where = "where work_item_id = $1";
+    where += " and work_item_id = $2";
   }
   const { rows } = await db.query(
     `select id, work_item_id, inspection_task_id, captured_by, device_id,
@@ -1604,11 +1624,15 @@ export async function resolveQuarantinedEvidence(
   input: z.infer<typeof quarantineResolveSchema>,
 ) {
   role(actor, ...ADMIN_ROLES);
-  const existing = await one<{ id: string; captured_by: string; resolution_status: string; work_item_id: string }>(
+  const existing = await one<{ id:string;captured_by:string;resolution_status:string;work_item_id:string;warehouse_id:string;inspection_task_id:string|null;media:boolean }>(
     db,
-    "select id, captured_by, resolution_status, work_item_id from late_evidence_quarantine where id = $1 for update",
+    `select q.id,q.captured_by,q.resolution_status,q.work_item_id,w.warehouse_id,w.inspection_task_id,
+      (q.payload->>'evidence_id' is not null) media from late_evidence_quarantine q join dispatch_work_items w on w.id=q.work_item_id
+      where q.id=$1 for update of q`,
     [quarantineId],
   );
+  await requireHandoverScope(db,actor,{...existing,id:existing.work_item_id});
+  guard(!existing.media,"MEDIA_REVIEW_REQUIRED","媒体原件必须通过证据隔离复核，不能只处理交接摘要。",409);
   guard(existing.resolution_status === "quarantined", "ALREADY_RESOLVED", "Quarantined evidence was already resolved.", 409);
 
   // NOTE: captured_by is protected by trigger quarantine_author_immutable
