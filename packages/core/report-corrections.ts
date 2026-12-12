@@ -1382,6 +1382,26 @@ export async function getReportCorrectionCaseDetail(db: DB, actor: Actor, caseId
   return loadCaseChildren(db, caseRow);
 }
 
+// Staff reasons, revocation decisions and reinspection notes are not approved
+// customer copy. Project the same factual status for the list and detail views;
+// staff retain the original evidence through the warehouse-scoped case endpoint.
+export function customerCorrectionNotice(status: string) {
+  switch (status) {
+    case "revoked":
+      return { en: "This report release has been revoked. Do not use this version.",
+        zh: "该版报告已撤销，请勿继续使用。" };
+    case "closed_with_limitations":
+      return { en: "The affected samples are out of warehouse custody. The review closed without a physical reinspection.",
+        zh: "相关样品已不在仓内，无法进行实物复检。本次纠偏已受限结案。" };
+    case "superseded":
+      return { en: "A revised report has replaced this version. Use the latest approved release.",
+        zh: "修订版已替代此版本，请使用最新批准的报告。" };
+    default:
+      return { en: "A post-publication correction review is in progress.",
+        zh: "报告发布后进入纠偏复核，尚未结案。" };
+  }
+}
+
 export async function getCustomerReportCorrections(
   db: DB,
   actor: Actor,
@@ -1409,21 +1429,16 @@ export async function getCustomerReportCorrections(
       severity: CorrectionSeverity;
       responsibility: CorrectionResponsibility;
       status: CorrectionStatus;
-      reason: string;
-      scope_summary: string;
       physical_custody_at_open: string;
-      reinspection_blocked_reason: string | null;
       affected_release_id: string;
       new_release_id: string | null;
-      resolution_note: string | null;
       revoked_at: string | null;
       closed_at: string | null;
       created_at: string;
     }>(
       `SELECT id, case_code, correction_kind, severity, responsibility, status,
-              reason, scope_summary, physical_custody_at_open,
-              reinspection_blocked_reason, affected_release_id, new_release_id,
-              resolution_note, revoked_at::text, closed_at::text, created_at::text
+              physical_custody_at_open, affected_release_id, new_release_id,
+              revoked_at::text, closed_at::text, created_at::text
        FROM report_correction_cases
        WHERE business_report_id = $1 AND org_id = $2
        ORDER BY created_at DESC`,
@@ -1436,6 +1451,14 @@ export async function getCustomerReportCorrections(
     report_code: reportRow.report_code,
     external_recall_disclaimer_en: EXTERNAL_RECALL_DISCLAIMER_EN,
     external_recall_disclaimer_zh: EXTERNAL_RECALL_DISCLAIMER_ZH,
-    items: cases,
+    items: cases.map(row => {
+      const notice = customerCorrectionNotice(row.status);
+      return {
+        ...row, reason: notice.en, reason_zh: notice.zh,
+        scope_summary: row.correction_kind,
+        reinspection_blocked_reason: row.status === "closed_with_limitations" ? notice.en : null,
+        resolution_note: row.closed_at ? notice.en : null,
+      };
+    }),
   };
 }

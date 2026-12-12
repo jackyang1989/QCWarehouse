@@ -476,8 +476,8 @@ test("T60-1: Open platform-error correction case, SoD/MFA revocation, share & do
       correction_kind: "major_factual_error",
       severity: "critical",
       responsibility: "platform_error",
-      reason: "Measured chest width unit misread during report compilation",
-      scope_summary: "Impacts chest_width row only; sample physically held in warehouse",
+      reason: "Measured chest width unit misread during report compilation. Internal: fixture-opener@example.invalid",
+      scope_summary: "Impacts chest_width row only; sample physically held in warehouse. Contact fixture-scope@example.invalid",
     },
     "POST",
     201,
@@ -489,6 +489,21 @@ test("T60-1: Open platform-error correction case, SoD/MFA revocation, share & do
   assert(cCase.rework_obligation_id, "Platform error correction must create $0 rework obligation");
   assert.deepEqual(cCase.frozen_item_ids, [ordA.itemId]);
   assert(cCase.paused_clock_ids.includes(clockBefore.id), "Expected active storage clock to be paused");
+
+  const guest = new Client();
+  const verifyPath = `/public/reports/verify/${encodeURIComponent(ordA.reportCode)}?channel=public_qr`;
+  const publicReview = (await guest.fetch(verifyPath)).body;
+  assert.equal(publicReview.revision_in_progress, true);
+  assert.match(publicReview.correction_notice_en, /review is in progress/i);
+  assert.match(publicReview.correction_notice_zh, /复核/);
+  const summary = (await custA.client.fetch(`/me/business-reports/${ordA.reportId}`)).body.correction_summary;
+  const history = (await custA.client.fetch(`/me/business-reports/${ordA.reportId}/corrections`)).body.items;
+  assert.equal(summary.case_code, cCase.case_code);
+  assert.equal(history[0].correction_kind, "major_factual_error");
+  assert.doesNotMatch(JSON.stringify([publicReview, summary, history]), /@example\.invalid/);
+  const staffView = (await reviewerA.client.fetch(`/staff/reports/corrections/${caseId}`)).body;
+  assert.equal(staffView.case.reason, cCase.reason);
+  assert.match(staffView.case.scope_summary, /fixture-scope@example\.invalid/);
 
   // Verify $0 rework obligation row
   const oblRow = (
@@ -540,7 +555,7 @@ test("T60-1: Open platform-error correction case, SoD/MFA revocation, share & do
   // Independent reviewerA (with MFA) approves revocation
   const revoked = await reviewerA.client.fetch(
     `/staff/reports/corrections/${caseId}/revoke`,
-    { reason: "Independent QA confirmed measurement error; release v1 revoked" },
+    { reason: "Independent QA confirmed measurement error; release v1 revoked. From fixture-reviewer@example.invalid" },
     "POST",
     200,
   );
@@ -560,6 +575,12 @@ test("T60-1: Open platform-error correction case, SoD/MFA revocation, share & do
   const verifyRes = await custA.client.fetch(`/public/reports/verify/${encodeURIComponent(ordA.reportCode)}?channel=public_qr`, undefined, "GET", 200);
   assert.equal(verifyRes.body.status, "revoked");
   assert(verifyRes.body.external_recall_disclaimer_en.includes("cannot be recalled remotely"));
+
+  const guestRevoked = (await guest.fetch(verifyPath)).body;
+  assert.equal(guestRevoked.status, "revoked");
+  assert.match(guestRevoked.correction_notice_zh, /撤销/);
+  assert.doesNotMatch(JSON.stringify([verifyRes.body,guestRevoked]), /@example\.invalid/);
+  assert(revoked.body.overrides.some((r: {reason:string})=>r.reason.includes("fixture-reviewer@example.invalid")));
 
   // Share endpoint & customer artifact download must reject revoked release with 409 REPORT_RELEASE_REVOKED
   const shareReadBlocked = await custA.client.fetch(`/public/business-report-shares/${encodeURIComponent(shareToken)}`, undefined, "GET", 409);
@@ -916,8 +937,8 @@ test("T60-4: Outbound physical custody blocks reinspection (REINSPECTION_BLOCKED
   const closed = await reviewerA.client.fetch(
     `/staff/reports/corrections/${caseId}/close-limitation`,
     {
-      limitation_reason: "Samples already handed over to carrier and out of warehouse custody; physical re-check impossible.",
-      resolution_note: "Documented limitation and issued advisory notice to customer.",
+      limitation_reason: "Samples already handed over to carrier and out of warehouse custody; physical re-check impossible. Contact fixture-carrier@example.invalid.",
+      resolution_note: "Documented limitation and issued advisory notice to customer. By fixture-resolution@example.invalid.",
     },
     "POST",
     200,
@@ -935,6 +956,18 @@ test("T60-4: Outbound physical custody blocks reinspection (REINSPECTION_BLOCKED
   assert.equal(custView.body.items.length, 1);
   assert.equal(custView.body.items[0].status, "closed_with_limitations");
   assert(custView.body.items[0].reinspection_blocked_reason.includes("out of warehouse custody"));
+  const publicClose = (await new Client().fetch(`/public/reports/verify/${encodeURIComponent(outOrd.reportCode)}`)).body;
+  assert.equal(publicClose.revision_in_progress, false);
+  assert.equal(publicClose.closed_with_limitations, true);
+  assert.match(publicClose.correction_notice_zh, /无法进行实物复检/);
+  const limitedDetail = (await custA.client.fetch(`/me/business-reports/${outOrd.reportId}`)).body;
+  assert.equal(limitedDetail.release_lifecycle_status, "closed_with_limitations");
+  assert.doesNotMatch(JSON.stringify(limitedDetail.correction_summary), /@example\.invalid/);
+  const stillBlocked = await custA.client.fetch(`/me/business-reports/${outOrd.reportId}/shares`,
+    {allowed_locales:["en-US"]}, "POST", 409);
+  assert.equal(stillBlocked.body.error.code, "REPORT_RELEASE_UNDER_REVISION");
+  assert.doesNotMatch(JSON.stringify([publicClose,custView.body]), /@example\.invalid/);
+  assert.match(closed.body.case.reinspection_blocked_reason, /fixture-carrier@example\.invalid/);
   assert.equal(custView.body.items[0].opened_by, undefined);
   assert.equal(custView.body.items[0].revoked_approved_by, undefined);
 });

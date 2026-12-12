@@ -8,6 +8,7 @@ import { audit, guard, hash, idempotent, one, organization, Problem, uuid, type 
 import { renderQrSvg } from "./qr-code";
 import { requireStaffPermission } from "./rbac-admin";
 import {
+  customerCorrectionNotice,
   EXTERNAL_RECALL_DISCLAIMER_EN,
   EXTERNAL_RECALL_DISCLAIMER_ZH,
 } from "./report-corrections";
@@ -45,8 +46,19 @@ type ReleaseOverrideEntry = {
   release_id: string;
   status: string;
   replacement_release_id: string | null;
-  reason: string;
+  open_review: boolean;
+  closed_with_limitations: boolean;
 };
+
+// A custody limitation closes the case, not the append-only release hold.
+// Derive display state without loosening any artifact, share or revocation gate.
+function displayLifecycle(entry?: ReleaseOverrideEntry) {
+  if (entry?.status === "revoked") return "revoked";
+  if (entry?.status === "superseded_by_revision") return "superseded";
+  if (entry?.open_review) return "under_revision";
+  if (entry?.closed_with_limitations) return "closed_with_limitations";
+  return entry?.status === "under_revision" ? "under_revision" : "valid";
+}
 
 async function loadReleaseOverrideMap(
   db: DB,
@@ -56,10 +68,15 @@ async function loadReleaseOverrideMap(
   if (releaseIds.length === 0) return map;
   const rows = (
     await db.query<ReleaseOverrideEntry>(
-      `SELECT release_id, status, replacement_release_id, reason
-       FROM report_release_status_overrides
-       WHERE release_id = ANY($1::uuid[])
-       ORDER BY created_at DESC, id DESC`,
+      `SELECT o.release_id, o.status, o.replacement_release_id,
+              bool_or(c.status IN ('open','investigating','reinspection_in_progress','awaiting_qa_revision'))
+                OVER (PARTITION BY o.release_id) AS open_review,
+              bool_or(c.status='closed_with_limitations') OVER (PARTITION BY o.release_id) AS closed_with_limitations
+       FROM report_release_status_overrides o
+       LEFT JOIN report_correction_cases c ON c.id=o.correction_case_id AND c.org_id=o.org_id
+         AND c.business_report_id=o.business_report_id
+       WHERE o.release_id = ANY($1::uuid[])
+       ORDER BY o.created_at DESC, o.id DESC`,
       [releaseIds],
     )
   ).rows;
@@ -490,15 +507,7 @@ export async function listCustomerBusinessReports(db: DB, actor: Actor) {
     const delivered = Array.isArray(r.delivered_locales) ? r.delivered_locales : [];
     const availableAdditional = REQUESTABLE_LOCALES.filter((loc) => !delivered.includes(loc));
     const pendingRequests = openReqRows.filter((req) => req.business_report_id === r.business_report_id);
-    const ovStatus = overrideMap.get(r.latest_release_id)?.status;
-    const lifecycleStatus =
-      ovStatus === "revoked"
-        ? "revoked"
-        : ovStatus === "under_revision"
-          ? "under_revision"
-          : ovStatus === "superseded_by_revision"
-            ? "superseded"
-            : "valid";
+    const lifecycleStatus = displayLifecycle(overrideMap.get(r.latest_release_id));
     return {
       business_report_id: r.business_report_id,
       report_code: r.report_code,
@@ -656,15 +665,12 @@ export async function getCustomerBusinessReportDetail(db: DB, actor: Actor, busi
       status: string;
       correction_kind: string;
       responsibility: string;
-      reason: string;
       physical_custody_at_open: string;
-      reinspection_blocked_reason: string | null;
       revoked_at: string | null;
       closed_at: string | null;
       created_at: string;
     }>(
-      `SELECT case_code, status, correction_kind, responsibility, reason,
-              physical_custody_at_open, reinspection_blocked_reason,
+      `SELECT case_code, status, correction_kind, responsibility, physical_custody_at_open,
               revoked_at::text, closed_at::text, created_at::text
        FROM report_correction_cases
        WHERE business_report_id = $1
@@ -687,15 +693,14 @@ export async function getCustomerBusinessReportDetail(db: DB, actor: Actor, busi
     order_state: header.order_state,
     current_fact_version: latestFactRow.fact_version,
     current_fact_hash: latestFactRow.fact_hash,
-    release_lifecycle_status:
-      latestRelOv === "revoked"
-        ? "revoked"
-        : latestRelOv === "under_revision"
-          ? "under_revision"
-          : latestRelOv === "superseded_by_revision"
-            ? "superseded"
-            : "valid",
-    correction_summary: latestCorrectionCase,
+    release_lifecycle_status: displayLifecycle(ovMap.get(releases[0].id)),
+    correction_summary: latestCorrectionCase && {
+      ...latestCorrectionCase,
+      reason: customerCorrectionNotice(latestCorrectionCase.status).en,
+      reason_zh: customerCorrectionNotice(latestCorrectionCase.status).zh,
+      reinspection_blocked_reason: latestCorrectionCase.status === "closed_with_limitations"
+        ? customerCorrectionNotice(latestCorrectionCase.status).en : null,
+    },
     delivered_locales: deliveredLocales,
     available_additional_locales: availableAdditionalLocales,
     locale_requests: localeRequests,
@@ -1506,23 +1511,6 @@ export async function verifyPublicBusinessReport(
     releases.map((r) => r.id),
   );
 
-  const latestCase = (
-    await db.query<{
-      status: string;
-      reason: string;
-      responsibility: string;
-      physical_custody_at_open: string;
-      reinspection_blocked_reason: string | null;
-    }>(
-      `SELECT status, reason, responsibility, physical_custody_at_open, reinspection_blocked_reason
-       FROM report_correction_cases
-       WHERE business_report_id = $1
-       ORDER BY created_at DESC
-       LIMIT 1`,
-      [br.id],
-    )
-  ).rows[0] ?? null;
-
   let resultStatus: "valid_current" | "valid_superseded" | "revoked" | "hash_mismatch" = "valid_current";
   let matchedRelease = currentReleases[0];
 
@@ -1593,10 +1581,13 @@ export async function verifyPublicBusinessReport(
       ? releases.find((r) => r.id === matchedOverride.replacement_release_id)?.release_code ?? currentReleases[0].release_code
       : currentReleases[0].release_code;
 
-  const revisionInProgress =
-    matchedOverride?.status === "under_revision" ||
-    Boolean(latestCase && ["open", "investigating", "reinspection_in_progress", "awaiting_qa_revision"].includes(latestCase.status));
-
+  const revisionInProgress = Boolean(matchedOverride?.open_review);
+  const closedWithLimitations = Boolean(matchedOverride?.closed_with_limitations);
+  // Public QR verification must never echo free-form correction/identity notes.
+  const notice = resultStatus === "revoked" ? customerCorrectionNotice("revoked")
+    : revisionInProgress ? customerCorrectionNotice("open")
+    : closedWithLimitations ? customerCorrectionNotice("closed_with_limitations")
+    : resultStatus === "valid_superseded" ? customerCorrectionNotice("superseded") : null;
   return {
     status: resultStatus,
     report_code: br.report_code,
@@ -1617,24 +1608,11 @@ export async function verifyPublicBusinessReport(
         : null,
     current_pdf_sha256_by_locale: currentPdfHashes,
     revision_in_progress: revisionInProgress,
-    correction_notice_en:
-      resultStatus === "revoked"
-        ? `This report release has been revoked pending correction (${matchedOverride?.reason ?? latestCase?.reason ?? "quality correction"}).`
-        : revisionInProgress
-          ? `A post-publish correction review is currently underway (${latestCase?.reason ?? "under revision"}).`
-          : latestCase?.status === "closed_with_limitations"
-            ? `Correction note: closed with physical custody limitation (${latestCase.reinspection_blocked_reason ?? "items outbound"}).`
-            : null,
-    correction_notice_zh:
-      resultStatus === "revoked"
-        ? `该版报告已因质量纠偏被撤销作废（${matchedOverride?.reason ?? latestCase?.reason ?? "纠偏撤销"}）。`
-        : revisionInProgress
-          ? `本报告当前处于发布后纠偏复核中（${latestCase?.reason ?? "修订核查中"}）。`
-          : latestCase?.status === "closed_with_limitations"
-            ? `纠偏受限结案说明：${latestCase.reinspection_blocked_reason ?? "样品已出库无法物理复检"}。`
-            : null,
-    external_recall_disclaimer_en: resultStatus === "revoked" || latestCase ? EXTERNAL_RECALL_DISCLAIMER_EN : null,
-    external_recall_disclaimer_zh: resultStatus === "revoked" || latestCase ? EXTERNAL_RECALL_DISCLAIMER_ZH : null,
+    closed_with_limitations: closedWithLimitations,
+    correction_notice_en: notice?.en ?? null,
+    correction_notice_zh: notice?.zh ?? null,
+    external_recall_disclaimer_en: overrideByReleaseId.size ? EXTERNAL_RECALL_DISCLAIMER_EN : null,
+    external_recall_disclaimer_zh: overrideByReleaseId.size ? EXTERNAL_RECALL_DISCLAIMER_ZH : null,
     verified_at: new Date().toISOString(),
   };
 }
