@@ -57,7 +57,7 @@ const adminTabs=[
   ["/admin/measurement-templates","动态测量模板",["super_admin","reviewer"], "Measurement Templates"],
   ["/admin/report-templates","报告模板管理",["super_admin","reviewer"], "Report Templates"],
   ["/admin/website","官网内容与SEO",["super_admin","reviewer"], "Website and SEO"],
-  ["/admin/templates","检查模板",staffAccess.inspectionTemplates, "Inspection Templates"],
+  ["/admin/templates","检查模板",["super_admin","reviewer"], "Inspection Templates"],
   ["/admin/label-templates","标签模板与打印",["super_admin","warehouse_admin"], "Labels and Printing"],
   ["/admin/settings","仓址及模板",staffAccess.templates, "Warehouse Addresses and Templates"],
   ["/admin/storage/locations","库位管理",staffAccess.locations, "Storage Locations"],
@@ -120,6 +120,7 @@ export function canOpenStaffPage(path:string,route:PortalRoute,roles:readonly st
   if(route.view==="admin-inspections"||route.view==="admin-inspection-task") return hasStaffAccess(roles,["super_admin","support","inspector","reviewer","warehouse_admin"]);
   if(route.view==="admin-media"||route.view==="admin-media-detail") return hasStaffAccess(roles,["super_admin","warehouse_admin","reviewer","inspector","support","finance"]);
   if(route.view==="admin-incident") return hasStaffAccess(roles,["receiver","warehouse_admin","support","finance","super_admin"]);
+  if(route.view==="admin-disposition-review") return hasStaffAccess(roles,staffAccess.orders);
   if(route.view==="admin-disposal") return hasStaffAccess(roles,["receiver","warehouse_admin","support","super_admin"]);
   if(route.view==="warehouse-camera") return hasStaffAccess(roles,warehouseInspectionQueue)||Boolean(permissions?.includes("capture_channel.control"));
   if(route.view==="warehouse-mobile") return hasStaffAccess(roles,["receiver","inspector","reviewer","warehouse_admin","support","finance","template_admin","super_admin"])||Boolean(permissions?.length);
@@ -146,7 +147,7 @@ export const legalPages = {
 
 type Area = "public" | "customer" | "warehouse" | "admin";
 type StaticView = "public-home" | "catalog" | "public-shipping-calculator" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "staff-mfa" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-addresses" | "customer-actions" | "customer-shipments" | "customer-golden-samples" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-report-templates" | "admin-pricing" | "admin-shipping-rates" | "admin-storage-policy" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "admin-reconciliation" | "admin-backups" | "admin-monitoring" | "admin-dispatch" | "admin-exceptions" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-mobile" | "warehouse-camera" | "warehouse-receiving" | "warehouse-identify" | "warehouse-compare" | "warehouse-putaway" | "warehouse-packing" | "warehouse-dispatch-desk" | "report-desk" | "operations";
-type DetailView = "storage-move" | "order" | "report" | "parcel" | "shipment" | "task" | "order-inspect" | "warehouse-compare-task" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "order-exception" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-inspection-task" | "admin-media-detail" | "admin-tracking-detail" | "admin-inspection-template" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
+type DetailView = "storage-move" | "order" | "report" | "parcel" | "shipment" | "task" | "order-inspect" | "warehouse-compare-task" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "order-exception" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-disposition-review" | "admin-inspection-task" | "admin-media-detail" | "admin-tracking-detail" | "admin-inspection-template" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
 export const orderSections={
   payment:"Payment","send-items":"Send Your Items",parcels:"Parcels",dispositions:"Item instructions",storage:"Storage","after-sales":"After-sales",
 } as const;
@@ -248,6 +249,7 @@ const details:{pattern:RegExp;area:Area;view:DetailView}[]=[
   {pattern:new RegExp("^/admin/payments/"+uuid+"$"),area:"admin",view:"admin-payment"},
   {pattern:new RegExp("^/admin/refunds/"+uuid+"$"),area:"admin",view:"admin-refund"},
   {pattern:new RegExp("^/admin/incidents/"+uuid+"$"),area:"admin",view:"admin-incident"},
+  {pattern:new RegExp("^/admin/dispositions/"+uuid+"$"),area:"admin",view:"admin-disposition-review"},
   {pattern:new RegExp("^/admin/disposals/"+uuid+"$"),area:"admin",view:"admin-disposal"},
   {pattern:new RegExp("^/admin/inspections/tasks/"+uuid+"$"),area:"admin",view:"admin-inspection-task"},
   {pattern:new RegExp("^/admin/media/"+uuid+"$"),area:"admin",view:"admin-media-detail"},

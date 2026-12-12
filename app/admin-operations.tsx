@@ -786,7 +786,7 @@ export function AdminDispositionsWorkbench({
                 const items: Row[] = b.items ?? [];
                 const ships: Row[] = b.shipments ?? [];
                 return [
-                  <strong key="id" className="code nowrap">#{String(b.id).slice(0, 8)}</strong>,
+                  <Link key="id" className="code nowrap" href={`/admin/dispositions/${b.id}`}>出库批次 #{String(b.id).slice(0, 8)}</Link>,
                   <span key="c" className="code nowrap">{b.receiving_code ?? "—"}</span>,
                   DISPOSITION_ACTION_ZH[b.action] ?? b.action,
                   <div key="it" className="cell-stack">
@@ -992,6 +992,44 @@ export function AdminDispositionsWorkbench({
       <StaffObjectDrawer target={drawer} actor={actor} onClose={() => setDrawer(null)} />
     </>
   );
+}
+
+export function AdminDispositionReview({id,actor}:{id:string;actor?:Row}) {
+  const {locale}=useLocale();
+  const l=(zh:string,en:string)=>locale==="zh-CN"?zh:en;
+  const {data,error,reload}=useLoad(`/staff/admin/dispositions/${id}`);
+  if(error)return <section className="panel"><ErrorBlock error={error}/><Link href="/admin/dispositions">{l("返回处置监控","Back to dispositions")}</Link></section>;
+  if(!data)return <p role="status">{l("正在读取指定处置记录…","Loading this disposition…")}</p>;
+  if(data.kind==="special_case")return <AdminDisposalDetail id={data.id} actor={actor}/>;
+  const b=data.batch;
+  if(!b)return null;
+  const canRelease=hasStaffAccess(actor?.roles??[],staffAccess.dispatch);
+  return <>
+    <div className="page-head row">
+      <div><Link href="/admin/dispositions">{l("返回处置监控","Back to dispositions")}</Link>
+        <h1>{l("发运处置详情","Shipment disposition")} · {b.receiving_code??l("无关联收件码","No receiving code")}</h1>
+        <p>{locale==="zh-CN"?DISPOSITION_ACTION_ZH[b.action]??b.action:b.action.replaceAll("_"," ")} · {locale==="zh-CN"?BATCH_STATE_ZH[b.state]?.label??b.state:b.state.replaceAll("_"," ")}</p>
+      </div>
+      <div className="actions"><button type="button" className="button sm" onClick={reload}>{l("刷新结果","Refresh")}</button>
+        {canRelease&&<Link className="button sm" href={`/wh/dispatch/${b.id}`}>{l("打开授权仓库操作","Open warehouse operations")}</Link>}
+      </div>
+    </div>
+    <Panel title={l("报价与付款授权","Quote and payment authorization")}>
+      <p>{b.quote_id?l(`报价版本 v${b.quote_revision}`,`Quote version v${b.quote_revision}`):l("尚未签发运费报价","No freight quote issued")}</p>
+      <p>{b.freight_payment_recorded?l("已结清或获免单授权；交接本身以仓库状态为准","Payment settled or free authorization recorded; see shipment status for handover"):l("未确认付款或免单授权","Payment or free authorization not confirmed")}</p>
+      <p>{b.financial_restricted?l("金额仅财务与授权主管可见","Amounts are restricted to finance and the owner"):b.amount_cents==null?"—":<Money cents={b.amount_cents}/>}</p>
+    </Panel>
+    <Panel title={l("关联的实物和委托","Items and source orders")}>
+      <Table headers={[l("样品","Sample"),l("原委托","Order"),l("处置状态","Disposition"),l("离开本批次","Released from batch")]} rows={(data.items??[]).map((i:Row)=>[
+        i.code,i.public_no?<Link href={`/admin/orders/${i.public_no}`}>{i.public_no}</Link>:"—",i.state,i.released_at?stamp(i.released_at):"—",
+      ])} empty={l("没有可读的关联实物","No related items")}/>
+    </Panel>
+    <Panel title={l("交接结果","Carrier handover")}>
+      <Table headers={[l("承运商","Carrier"),l("运单","Waybill"),l("状态","State"),l("交接时间","Handover time")]} rows={(data.shipments??[]).map((sh:Row)=>[
+        sh.carrier_code??"—",sh.tracking_norm??"—",sh.state,sh.shipped_at?stamp(sh.shipped_at):"—",
+      ])} empty={l("尚未生成发运记录","No shipment recorded")}/>
+    </Panel>
+  </>;
 }
 
 export function AdminDisposalDetail({ id, actor }: { id: string; actor?: Row }) {

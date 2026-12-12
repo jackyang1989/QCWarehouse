@@ -392,6 +392,20 @@ test("admin workbench: payment refund state sync (partially_refunded -> refunded
   assert.equal(dispDetail.case.id, dispCreated.id);
   assert.equal(dispDetail.items.length, 1);
   assert.equal(dispDetail.items[0].code, incItem.code);
+  assert.deepEqual(await support.fetch(`/staff/admin/dispositions/${dispCreated.id}`),{kind:"special_case",id:dispCreated.id});
+  await c.fetch(`/staff/admin/dispositions/${dispCreated.id}`,undefined,"GET",403);
+  await support.fetch(`/staff/admin/dispositions/${randomUUID()}`,undefined,"GET",404);
+  const batch=(await pool.query(`insert into dispatch_batches(org_id,destination_snapshot,action,revision,state)
+    select org_id,'{"mobile":"PRIVATE-NEVER-RETURN"}'::jsonb,'to_forwarder',1,'draft' from orders where id=$1 returning id`,[draft.id])).rows[0];
+  const batchRead=await support.fetch(`/staff/admin/dispositions/${batch.id}`);
+  assert.equal(batchRead.kind,"shipment_batch");
+  assert.equal(batchRead.batch.id,batch.id);
+  assert.equal(batchRead.batch.freight_payment_recorded,false);
+  assert.equal(batchRead.batch.financial_restricted,true);
+  assert(!JSON.stringify(batchRead).includes("PRIVATE-NEVER-RETURN"));
+  assert(!JSON.stringify(await support.fetch("/staff/admin/dispositions-overview")).includes("PRIVATE-NEVER-RETURN"));
+  await finance.fetch(`/staff/admin/dispositions/${batch.id}`,undefined,"GET",403);
+
 
   // 6. Verify Round 2 inspection task supervision endpoint across roles (super_admin, support, reviewer, inspector)
   // Create a 1-unit order, check in parcel, intake 1 item, assign & identify to generate a real inspection task

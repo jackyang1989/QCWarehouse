@@ -39,7 +39,7 @@ import { AdminMonitoringDesk } from "./admin-monitoring";
 import { AdminDispatchVerificationDesk } from "./admin-dispatch";
 import { AdminExceptionsProfitDesk } from "./admin-exceptions";
 import { ROLE_ZH } from "./admin-labels";
-import { AdminDisposalDetail, AdminIncidentDetail, AdminInspectionsWorkbench, AdminInspectionTaskDetail } from "./admin-operations";
+import { AdminDispositionReview, AdminDisposalDetail, AdminIncidentDetail, AdminInspectionsWorkbench, AdminInspectionTaskDetail } from "./admin-operations";
 import { AdminMediaCenterDesk, AdminMediaDetailDesk } from "./admin-media";
 import { AdminOrderDetailWorkbench } from "./admin-orders";
 import { Action, request, Tag, useLoad, WorkspaceTimeZone } from "./ui";
@@ -225,6 +225,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="admin-media") content=<AdminMediaCenterDesk actor={a}/>;
   else if(route.view==="admin-media-detail") content=<AdminMediaDetailDesk key={route.id} id={route.id} actor={a}/>;
   else if(route.view==="admin-incident") content=<AdminIncidentDetail key={route.id} id={route.id} actor={a}/>;
+  else if(route.view==="admin-disposition-review") content=<AdminDispositionReview key={route.id} id={route.id.toLowerCase()} actor={a}/>;
   else if(route.view==="admin-disposal") content=<AdminDisposalDetail key={route.id} id={route.id} actor={a}/>;
   else if(route.view==="staff-tickets") content=<StaffTicketQueue/>;
   else if(route.view==="staff-ticket") content=<StaffTicket key={route.id} id={route.id} actor={a}/>;

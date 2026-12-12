@@ -2588,6 +2588,7 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
     </>}
 
     {(page==="templates"||page==="settings")&&<>
+      {page==="settings"&&<div className="actions"><Link className="button sm" href="/admin/templates">检查模板工作台 · Inspection templates</Link></div>}
       {previewTemplate&&(
         <Panel
           id="template-detail-workbench"

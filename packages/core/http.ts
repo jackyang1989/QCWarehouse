@@ -192,7 +192,7 @@ import { acceptQuote, amendDispatchBatch, calculateShippingPreview, cancelDispos
 import { archiveCustomerAddress, archiveCustomerAddressSchema, createCustomerAddress, getCustomerAddressDetail, listCustomerAddresses, listStaffOrgAddressSnapshots, parseCustomerAddress, setDefaultForwarderAddress, setDefaultForwarderSchema, staffCopyAddressSchema, staffCopyAddressSnapshot, updateCustomerAddress } from "./address-book";
 import { chargeReceipt, checkout, demoPay, orderPayment, orderRefundPayments, refundApprove, refundReject, refundRequest, resolvePaymentDispute, stripeEvent, verifyStripeWithContext } from "./payments";
 import { getMerchantInstanceImpact, listMerchantInstanceObligations, listPaymentMerchantInstances, purgeExpiredRawWebhookPayloads, reconcileByMerchant, reconcileByMerchantCsv, reconcileByMerchantFilterSchema, revokeMerchantInstanceSecret, revokeMerchantSecretSchema, saveMerchantInstanceSecret, saveMerchantSecretSchema, switchPrimaryMerchantInstance, switchPrimaryMerchantSchema, testMerchantInstanceConnection, transitionPaymentMerchantSchema, transitionPaymentMerchantStatus } from "./payment-merchants";
-import { adminCustomerDetail, adminCustomerFilters, adminCustomersList, adminDisposalDetail, adminDispositionsOverview, adminIncidentDetail, adminInspectionTaskDetail, adminInspectionsOverview, adminPaymentDetail, adminPaymentListFilters, adminPaymentsList, adminRefundDetail, adminRefundListFilters, adminRefundsList, adminStorageLocationDetail } from "./admin-reads";
+import { adminCustomerDetail, adminCustomerFilters, adminCustomersList, adminDisposalDetail, adminDispositionReview, adminDispositionsOverview, adminIncidentDetail, adminInspectionTaskDetail, adminInspectionsOverview, adminPaymentDetail, adminPaymentListFilters, adminPaymentsList, adminRefundDetail, adminRefundListFilters, adminRefundsList, adminStorageLocationDetail } from "./admin-reads";
 import { approveTrackingTranslation, correctCustomerParcelTracking, correctStaffTracking, reviewWaybillCorrection, customerParcelContext, providerCallback, refreshTracking, submitTrackingTranslation, tracking, trackingAdmin, trackingMonitor, updateTrackingAlert, verificationState, verifyTracking } from "./logistics";
 import {
   cancelExternalCartonBooking,
@@ -1454,6 +1454,9 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const adminIncidentRoute=path.match(/^\/staff\/admin\/incidents\/([a-f0-9-]{36})$/i);
   if(method==="GET"&&adminIncidentRoute) return json(await transaction(db=>adminIncidentDetail(db,actorRequired(actor),idSchema.parse(adminIncidentRoute[1]))));
+  const adminDispositionReviewRoute=path.match(/^\/staff\/admin\/dispositions\/([a-f0-9-]{36})$/i);
+  if(method==="GET"&&adminDispositionReviewRoute)
+    return privateJson(await transaction(db=>adminDispositionReview(db,actorRequired(actor),idSchema.parse(adminDispositionReviewRoute[1]))));
   const adminDisposalRoute=path.match(/^\/staff\/admin\/disposals\/([a-f0-9-]{36})$/i);
   if(method==="GET"&&adminDisposalRoute) return json(await transaction(db=>adminDisposalDetail(db,actorRequired(actor),idSchema.parse(adminDisposalRoute[1]))));
   if(method==="GET" && path==="/staff/items/by-code") {

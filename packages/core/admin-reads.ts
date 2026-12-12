@@ -5,6 +5,7 @@ import { taskDetail } from "./inspection";
 import { computeOrderRefundStage } from "./operations";
 import { hasStaffAccess, staffAccess } from "./staff-access";
 import { incidentAwaitingCustomer } from "./storage";
+import { resolveScopedWarehouses } from "./label-templates";
 import { stripeSettlementJob } from "./stripe-settlements";
 
 function maskEmailForStaff(actor: Actor, originalEmail: string | null, normalizedEmail: string | null) {
@@ -1205,12 +1206,61 @@ export async function adminInspectionTaskDetail(db: DB, actor: Actor, id: string
   };
 }
 
+// A scoped account must be able to establish all recorded item's warehouse, not just one matching item.
+const disposalWarehouseScopeSql=`($2::uuid[] is null or (
+  exists(select 1 from disposal_items di where di.case_id=dc.id)
+  and not exists(
+    select 1 from disposal_items di join warehouse_items w on w.id=di.item_id
+     join packages p on p.id=w.package_id left join storage_locations l on l.id=w.location_id
+    where di.case_id=dc.id and (coalesce(l.warehouse_id,p.warehouse_id)=any($2)) is not true)))`;
+export async function adminDispositionReview(db:DB,actor:Actor,id:string) {
+  role(actor,...staffAccess.orders);
+  const scope=await resolveScopedWarehouses(db,actor);
+  const result=(await db.query(
+    `select b.id,b.action,b.state,b.revision,crp.receiving_code,
+       q.id quote_id,q.revision quote_revision,q.amount_cents,q.expires_at,q.accepted_at,
+       (c.applied_payment_id is not null or c.free_authorization is not null) freight_payment_recorded
+     from dispatch_batches b
+     left join customer_receiving_profiles crp on crp.org_id=b.org_id
+     left join lateral (select * from dispatch_quote_versions x where x.batch_id=b.id order by x.revision desc limit 1) q on true
+     left join charge_items c on c.dispatch_quote_id=q.id
+     where b.id=$1 and ($2::uuid[] is null or (
+       exists(select 1 from dispatch_batch_items bi where bi.batch_id=b.id and bi.org_id=b.org_id)
+       and not exists(
+         select 1 from dispatch_batch_items bi join warehouse_items w on w.id=bi.item_id
+          join packages p on p.id=w.package_id left join storage_locations l on l.id=w.location_id
+         where bi.batch_id=b.id and bi.org_id=b.org_id and
+               (coalesce(l.warehouse_id,p.warehouse_id)=any($2)) is not true)))`,[id,scope]
+  )).rows[0];
+  if (!result) {
+    const disposal=(await db.query(
+      `select dc.id from disposal_cases dc where dc.id=$1 and ${disposalWarehouseScopeSql}`,[id,scope]
+    )).rows[0];
+    guard(disposal,"NOT_FOUND","Disposition is unavailable.",404);
+    return {kind:"special_case",id:disposal.id};
+  }
+  const items=(await db.query(
+    `select w.code,d.action,d.state,bi.released_at,o.public_no
+       from dispatch_batch_items bi join warehouse_items w on w.id=bi.item_id
+       join disposition_requests d on d.id=bi.disposition_id and d.org_id=bi.org_id and d.item_id=bi.item_id
+       left join order_line_item_links ll on ll.item_id=w.id and ll.unlinked_at is null
+       left join order_lines ol on ol.id=ll.order_line_id
+       left join orders o on o.id=ol.order_id
+      where bi.batch_id=$1 order by w.code`,[id]
+  )).rows;
+  const shipments=(await db.query(
+    `select id,tracking_norm,state,carrier_code,shipped_at from shipments where batch_id=$1 order by shipped_at nulls first,id`,[id]
+  )).rows;
+  const canSeeMoney=canSeeFinanceAmounts(actor);
+  return {kind:"shipment_batch",batch:{...result,amount_cents:canSeeMoney&&result.amount_cents!==null?Number(result.amount_cents):null,financial_restricted:!canSeeMoney},items,shipments};
+}
+
 export async function adminDispositionsOverview(db: DB, actor: Actor) {
   role(actor, "support", "warehouse_admin", "finance", "super_admin");
   const canSeeMoney = canSeeFinanceAmounts(actor);
 
   const batches = (await db.query(
-    `select b.id, b.org_id, b.action, b.state, b.revision, b.destination_snapshot,
+    `select b.id, b.org_id, b.action, b.state, b.revision,
             crp.receiving_code, crp.user_id customer_user_id,
             q.id quote_id, q.revision quote_revision, q.amount_cents, q.expires_at, q.accepted_at,
             c.id charge_id, c.applied_payment_id is not null or c.free_authorization is not null paid,
@@ -1238,7 +1288,7 @@ export async function adminDispositionsOverview(db: DB, actor: Actor) {
   }));
 
   const storageRequests = (await db.query(
-    `select d.id, d.org_id, d.state, d.action, d.return_info, w.code item_code, w.storage_until,
+    `select d.id, d.org_id, d.state, d.action, jsonb_build_object('days', d.return_info->'days') return_info, w.code item_code, w.storage_until,
             crp.receiving_code, crp.user_id customer_user_id,
             sq.id quote_id, sq.amount_cents, sq.expires_at, sq.accepted_at,
             (c.applied_payment_id is not null or c.free_authorization is not null) paid
@@ -1249,7 +1299,7 @@ export async function adminDispositionsOverview(db: DB, actor: Actor) {
      left join charge_items c on c.storage_quote_id = sq.id
      where d.action = 'retain'
      order by d.state = 'requested' desc, d.id desc limit 80`
-  )).rows;
+  )).rows.map(r=>({...r,amount_cents:canSeeMoney?r.amount_cents:null}));
 
   const manualQuotes = (await db.query(
     `select r.id, r.order_id, r.revision, r.state, r.assignee_id, u.display_name assignee_name, r.due_at, r.reason,
@@ -1423,8 +1473,8 @@ export async function adminDisposalDetail(db: DB, actor: Actor, id: string) {
      left join customer_receiving_profiles crp on crp.org_id = dc.org_id
      left join users cu on cu.id = crp.user_id
      left join user_emails ce on ce.user_id = cu.id and ce.is_primary
-     where dc.id = $1`,
-    [id]
+     where dc.id = $1 and ${disposalWarehouseScopeSql}`,
+    [id,await resolveScopedWarehouses(db,actor)]
   );
 
   const items = (await db.query(
