@@ -676,7 +676,15 @@ test("T55-1 (E508 · One-Click Submit, Completeness Gate, Idempotency & Pre-QA R
 test("T55-2 (E509 & E511 · 9-Category QA Workbench, Translation-Only vs Fact-Level Return & Diff · RP-03)", async () => {
   // 1. Verify queue and workbench issue filtering
   const qRes = await reviewerA.client.fetch("/staff/reports/qa-queue?issue_category=SIZE_OUT_OF_TOLERANCE", undefined, "GET", 200);
-  assert(qRes.body.queue.some((q: any) => q.id === piBusinessReportId));
+  const scopedReport=qRes.body.queue.find((q:any)=>q.id===piBusinessReportId);
+  assert(scopedReport);
+  assert.deepEqual((await reviewerOtherWh.client.fetch("/staff/reports/qa-queue?search="+scopedReport.report_code)).body.queue,[]);
+  const mismatched=await reviewerA.client.fetch(`/staff/reports/variants/${piEnPdfVarId}/qa-return`,{
+    reason:"Cannot target a different task",items:[{target_type:"measurement_point",target_ref:"chest_width",
+      task_id:piTask2Id,issue_category:"RETEST_PENDING",owner_role:"inspector",reason:"Unrelated task"}],
+  },"POST",422);
+  assert.equal(mismatched.body.error.code,"REPORT_QA_TARGET_MISMATCH");
+  assert.equal((await pool.query("SELECT state FROM inspection_tasks WHERE id=$1",[piTask2Id])).rows[0].state,"SUBMITTED");
   const wbTol = await reviewerA.client.fetch(
     `/staff/reports/business/${piBusinessReportId}/qa-workbench?issue_category=SIZE_OUT_OF_TOLERANCE`,
     undefined,
@@ -1214,7 +1222,7 @@ assert any("/verify/report/" in url for url in links)
   );
 });
 
-async function publishSingleLocale(terms?:Record<string,unknown>,paidDays?:number) {
+async function publishSingleLocale(terms?:Record<string,unknown>,paidDays?:number,reason?:string) {
   const sOrderId = randomUUID();
   const sLineId = randomUUID();
   const sPkgId = randomUUID();
@@ -1276,8 +1284,8 @@ async function publishSingleLocale(terms?:Record<string,unknown>,paidDays?:numbe
   );
   await pool.query(
     `INSERT INTO inspection_results (id, task_id, item_key, component, attempt, status, typed_value, unit, method, reason, is_final, recorded_by)
-     VALUES ($1, $2, 'body_length', 'measurement', 1, 'RECORDED', '70.0'::jsonb, 'cm', 'calibrated_tape', NULL, true, $3)`,
-    [randomUUID(), sTaskId, inspectorA.userId],
+     VALUES ($1, $2, 'body_length', 'measurement', 1, 'RECORDED', '70.0'::jsonb, 'cm', 'calibrated_tape', $4, true, $3)`,
+    [randomUUID(), sTaskId, inspectorA.userId,reason??null],
   );
 
   const sub1 = await inspectorA.client.fetch(
@@ -1411,4 +1419,45 @@ test("T55-6: Missing or conflicting storage commitments stay under review; a pai
   const denied=await superAdmin.client.fetch(`/staff/storage/clocks/${clock.id}/segment`,
     {tier_code:"standard_apparel",reason:"Unapproved unit rate must stay blocked."},"POST",409);
   assert.equal(denied.body.error.code,"STORAGE_CLOCK_INVALID_STATE");
+});
+
+test("T55-7: correcting both representations of a supplemental locale is atomic and independently reviewed",async()=>{
+  const {sBrId}=await publishSingleLocale({free_days:15,timezone:"Asia/Shanghai"},undefined,"From top seam to hem.");
+  const path="/staff/reports/business/"+sBrId;
+  const workbench=async()=>(await reviewerA.client.fetch(path+"/qa-workbench")).body;
+  await superAdmin.client.fetch(path+"/supplement-locale",{locale:"zh-CN"},"POST",201);
+  const before=await workbench();
+  assert.equal(before.stage,"waiting");
+  const en=before.variants.filter((v:any)=>v.locale==="en-US");
+  const zh=before.variants.filter((v:any)=>v.locale==="zh-CN");
+  assert.equal(zh.length,2);
+  assert(zh.every((v:any)=>v.render_status==="pending_translation"));
+  const correction="/staff/reports/variants/"+zh[0].id+"/translations";
+  const payload={sync_locale:true,expected_translation_hash:zh[0].translation_snapshot_hash,
+    translations:[{source_key:before.translation_sources[0].source_key,translated_text:"从顶缝量至下摆。"}]};
+  await reviewerA.client.fetch(correction,{...payload,expected_translation_hash:"0".repeat(64)},"POST",409);
+  await reviewerA.client.fetch(correction,{...payload,translations:[]},"POST",422);
+  assert.deepEqual((await workbench()).variants.map((v:any)=>v.id),before.variants.map((v:any)=>v.id));
+  const {body:changed}=await reviewerA.client.fetch(correction,payload);
+  assert.equal(changed.variants.length,2);
+  assert.equal(new Set(changed.variants.map((v:any)=>v.translation_snapshot_hash)).size,1);
+  assert.equal(changed.render_jobs.length,2);
+  const independent=await createStaff(["reviewer"],"translation-independent-w55",[whId]);
+  for(const job of changed.render_jobs)await executeReportRenderJobIsolated(job.job.id);
+  for(const v of changed.variants){
+    assert.equal(v.locale,"zh-CN");
+    assert.equal(v.requested_by,reviewerA.userId);
+    const route="/staff/reports/variants/"+v.id+"/qa-review";
+    const self=await reviewerA.client.fetch(route,{decision:"approve",...await inspectCandidate(reviewerA.client,v.id)},"POST",403);
+    assert.equal(self.body.error.code,"REPORT_VARIANT_QA_SOD_VIOLATION");
+    await independent.client.fetch(route,{decision:"approve",...await inspectCandidate(independent.client,v.id)});
+  }
+  const ready=await workbench();
+  assert.equal(ready.locale_readiness["zh-CN"].ready_for_publish,true);
+  assert.equal(ready.stage,"qa_approved");
+  const {body:publication}=await independent.client.fetch(path+"/publish-release",{});
+  assert.equal(publication.release.release_kind,"supplemental_locale");
+  assert.equal((await workbench()).stage,"published");
+  assert.deepEqual((await workbench()).variants.filter((v:any)=>v.locale==="en-US").map((v:any)=>v.published_sha256),
+    en.map((v:any)=>v.published_sha256));
 });

@@ -84,6 +84,8 @@ export const supplementReportLocaleSchema = z.object({
 });
 
 export const refreshVariantTranslationsSchema = z.object({
+  sync_locale: z.boolean().optional(),
+  expected_translation_hash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   translations: z.array(translationEntrySchema).min(0).max(500),
   terminology_versions: z.record(z.string(), z.string().trim().min(1).max(60)).optional(),
   render_template_version: z.string().trim().min(1).max(120).optional(),
@@ -308,7 +310,7 @@ function buildLocaleTranslationState(
   };
 }
 
-function extractTranslatableItemsFromFacts(facts: Record<string, unknown>): TranslatableSourceItem[] {
+export function extractTranslatableItemsFromFacts(facts: Record<string, unknown>): TranslatableSourceItem[] {
   const items: TranslatableSourceItem[] = [];
   const results = Array.isArray(facts.inspection_results)
     ? (facts.inspection_results as Array<Record<string, unknown>>)
@@ -419,6 +421,7 @@ async function resolveOrderLineScope(
       category_slug: string;
       category_labels: Record<string, unknown>;
       offer_sku_code: string;
+      service_type: string;
       offer_title: Record<string, unknown>;
       template_key: string;
       template_version: number;
@@ -428,12 +431,13 @@ async function resolveOrderLineScope(
               l.quantity, l.options, l.attributes,
               o.public_no, o.state AS order_state, o.commercial_snapshot,o.paid_at, o.commerce_cart_id,
               c.slug AS category_slug, c.labels AS category_labels,
-              so.sku_code AS offer_sku_code, so.title AS offer_title,
+              so.sku_code AS offer_sku_code, so.title AS offer_title, st.code AS service_type,
               tv.template_key, tv.version AS template_version, tv.content AS template_content
        FROM order_lines l
        JOIN orders o ON o.id = l.order_id
        JOIN categories c ON c.id = l.category_id
        JOIN service_offers so ON so.id = l.offer_id
+       JOIN service_types st ON st.id = so.service_type_id
        JOIN template_versions tv ON tv.id = l.template_version_id
        WHERE l.id = $1`,
       [orderLineId],
@@ -724,6 +728,11 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   );
   await assertWarehouseAccess(db, actor, warehouseId);
 
+  if (line.commerce_cart_id) {
+    const expectedKind = {inspection:"product_inspection",compare:"sample_comparison",reference_match:"golden_sample_matching"}[line.service_type];
+    guard(line.paid_at && expectedKind && input.report_kind === expectedKind,
+      "REPORT_FACTS_INCOMPLETE", "Generate the report matching the original paid service only.",422);
+  }
   const cartonQuantity = line.commerce_cart_id ? purchasedCartonInspection(line.attributes)?.purchased_quantity : undefined;
   const photoSlots = line.commerce_cart_id ? purchasedCommercialPhotos(line.attributes) : [];
   guard(!photoSlots.length || !batch, "REPORT_FACTS_INCOMPLETE",
@@ -905,6 +914,9 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     422,
   );
   if (line.paid_at && line.commerce_cart_id) {
+    guard(tasks.every(t=>t.state==="SUBMITTED" || t.state==="QA_APPROVED"),"REPORT_FACTS_INCOMPLETE",
+      "Submit every active task in the selected paid report scope before freezing.",422);
+    for(const warehouse of new Set(tasks.map(t=>t.warehouse_id))) await assertWarehouseAccess(db,actor,warehouse);
     line.attributes = await applyPaidScope(db,line.id,line.attributes,line.commercial_snapshot);
     guard(!(line.attributes.paid_scope_blocked as string[] | undefined)?.length, "REPORT_FACTS_INCOMPLETE",
       "Recover the original paid scope before freezing this report.",422);
@@ -2445,7 +2457,35 @@ export async function refreshVariantTranslations(
 ) {
   await requireStaffPermission(db, actor, "report.facts_freeze");
   const input = refreshVariantTranslationsSchema.parse(rawInput);
+  if (!input.sync_locale) return refreshSingleTranslation(db,actor,variantId,input);
 
+  // A single human correction must either update every requested representation
+  // of this locale or none. Other locales, published files and past revisions stay immutable.
+  await requireStaffPermission(db,actor,"report.render_enqueue");
+  const {variant,warehouseId,factVersion}=await resolveVariantWithScope(db,variantId);
+  await assertWarehouseAccess(db,actor,warehouseId);
+  guard(factVersion.status==="frozen","REPORT_FACT_VERSION_STALE","Refresh the active report before editing.",409);
+  const siblings=(await db.query<{id:string;translation_snapshot_hash:string}>(
+    `SELECT id,translation_snapshot_hash FROM report_language_variants
+      WHERE fact_version_id=$1 AND locale=$2 AND origin=$3 AND org_id=$4 AND business_report_id=$5
+        AND render_status<>'superseded' AND published_at IS NULL ORDER BY id FOR UPDATE`,
+    [variant.fact_version_id,variant.locale,variant.origin,variant.org_id,variant.business_report_id])).rows;
+  guard(siblings.some(s=>s.id===variantId) && (!input.expected_translation_hash ||
+    siblings.find(s=>s.id===variantId)?.translation_snapshot_hash===input.expected_translation_hash),
+    "REPORT_VARIANT_IMMUTABLE","Translation changed or was published. Refresh the report.",409);
+  const updates=[];
+  for(const sibling of siblings) {
+    const result=await refreshSingleTranslation(db,actor,sibling.id,input);
+    guard(result.variant.render_status==="ready_to_render","REPORT_VARIANT_TRANSLATION_BLOCKED",
+      "Complete the remaining translations before regenerating this language.",422);
+    updates.push(result);
+  }
+  const jobs=[];
+  for(const update of updates) jobs.push(await enqueueReportRenderJob(db,actor,String(update.variant.id)));
+  return {...updates[siblings.findIndex(s=>s.id===variantId)],variants:updates.map(r=>r.variant),render_jobs:jobs};
+}
+
+async function refreshSingleTranslation(db:DB,actor:Actor,variantId:string,input:z.output<typeof refreshVariantTranslationsSchema>) {
   const { variant, factVersion, warehouseId } = await resolveVariantWithScope(db, variantId);
   await assertWarehouseAccess(db, actor, warehouseId);
 
@@ -2474,7 +2514,9 @@ export async function refreshVariantTranslations(
 
   // If a candidate artifact already exists, DB trigger freezes inputs on this row:
   // supersede it and allocate generation_revision + 1 on the SAME fact_version_id!
-  if (variant.candidate_sha256) {
+  // requested_by is immutable. A different translator needs a new revision even
+  // before the first render, otherwise they could later approve their own text.
+  if (variant.candidate_sha256 || variant.requested_by!==actor.id) {
     await db.query(
       `UPDATE report_render_jobs
        SET status = 'cancelled', completed_at = now(), updated_at = now()

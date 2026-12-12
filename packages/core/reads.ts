@@ -1089,6 +1089,11 @@ export async function warehouseDesk(db:DB,actor:Actor) {
     where w.custody_state in ('received','stored') order by w.received_at desc limit 400`)).rows:[];
   const locations=canReceive?(await db.query(activeLocations)).rows:[];
   const tasks=canInspect?(await db.query(`select t.id,t.state,t.revision,t.assignee_id,au.display_name assignee_name,l.order_id,o.public_no,o.state order_state,o.sla_due_at,o.samples_ready_at,
+    l.id order_line_id, o.commerce_cart_id,t.compiled_batch_id,ctb.is_partial_batch,ctb.batch_code,
+    (l.attributes ? 'commercial_photos' OR EXISTS(
+      SELECT 1 FROM inspection_tasks other WHERE other.order_line_id=l.id AND other.state<>'VOID' AND other.carton_package_id IS NOT NULL
+    )) requires_whole_line,
+    EXISTS(SELECT 1 FROM report_business_reports br WHERE br.order_line_id=l.id AND br.org_id=o.org_id) has_report,
     o.customer_notes,
     (o.sla_due_at is not null and o.sla_due_at<=now()) sla_overdue,
     so.title,st.code service,c.labels category_labels,w.id item_id,w.code item_code,sl.code location_code,p.code package_code,e.declared_fields,
@@ -1103,6 +1108,7 @@ export async function warehouseDesk(db:DB,actor:Actor) {
     ) end returned_reason
     from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id
     left join users au on au.id=t.assignee_id
+    left join compiled_task_batches ctb on ctb.id=t.compiled_batch_id and ctb.org_id=o.org_id
     join service_offers so on so.id=l.offer_id join service_types st on st.id=so.service_type_id
     join categories c on c.id=l.category_id
     left join order_line_item_links a on a.id=t.assignment_id left join expected_items e on e.id=a.expected_item_id

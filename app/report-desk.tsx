@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { Action, checked, CodeButton, Empty, ErrorBlock, Field, Form, MediaButton, Panel, request, Select, StaffObjectDrawer, type StaffObjectTarget, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
-import { ReportFactsPanel } from "./report-facts-panel";
+import { BusinessReportQueue, ReportFactsPanel } from "./report-facts-panel";
 
 const states:Record<string,string>={draft:"修订草稿",submitted:"待独立复核",qa_approved:"已审核，待发布",published:"已发布",superseded:"历史版本"};
 export function ReportDesk({actor}:{actor?:Row}={}) {
@@ -25,6 +25,7 @@ export function ReportDesk({actor}:{actor?:Row}={}) {
       </div>
     </div>
     {actor&&!canReviewRole&&<div className="notice" style={{marginBottom:12}}><strong>只读监督视图：</strong>当前账号角色仅可查阅报告版本与复核进度；批准或退回重检仅限独立复核员（reviewer）。</div>}
+    <BusinessReportQueue key={query} actor={actor} query={query}/>
     {correctionRows.length>0&&(
       <Panel title="发布后纠偏、撤销与标杆冻结工单">
         <Table

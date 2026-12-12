@@ -17,6 +17,7 @@ import {
   assertSampleComparisonPublishable,
   canonicalJson,
   enqueueReportRenderJob,
+  extractTranslatableItemsFromFacts,
   freezeReportFacts,
   REPORT_LOCALES,
   resolveBusinessReportScope,
@@ -303,7 +304,7 @@ function computeLifecycleStage(
   attempts: Array<Record<string, unknown>>,
 ): string {
   const hasPublishedRelease = releases.some((r) => r.release_kind === "initial_delivery");
-  if (hasPublishedRelease) return "published";
+  if (hasPublishedRelease && variants.every(v=>v.published_at)) return "published";
   const latestAttempt = attempts[0] ?? null;
   if (
     latestAttempt &&
@@ -480,9 +481,11 @@ export async function oneClickGenerateBusinessReportForQa(
       org_id: string;
       order_id: string;
       order_state: string;
+      commerce_cart_id: string | null;
+      service_type: string;
       order_warehouse_id: string | null;
     }>(
-      `SELECT ol.id, ol.org_id, ol.order_id, o.state AS order_state,
+      `SELECT ol.id, ol.org_id, ol.order_id, o.state AS order_state,o.commerce_cart_id,st.code AS service_type,
               COALESCE(
                 (SELECT t.warehouse_id FROM inspection_tasks t
                  WHERE t.order_line_id = ol.id AND t.state <> 'VOID'
@@ -495,7 +498,9 @@ export async function oneClickGenerateBusinessReportForQa(
                  ORDER BY l.linked_at DESC LIMIT 1)
               ) AS order_warehouse_id
        FROM order_lines ol
-       JOIN orders o ON o.id = ol.order_id
+       JOIN orders o ON o.id = ol.order_id AND o.org_id=ol.org_id
+       JOIN service_offers so ON so.id=ol.offer_id
+       JOIN service_types st ON st.id=so.service_type_id
        WHERE ol.id = $1`,
       [input.order_line_id],
     )
@@ -527,6 +532,16 @@ export async function oneClickGenerateBusinessReportForQa(
   const taskFilterParams = input.compiled_batch_id
     ? [line.id, input.compiled_batch_id]
     : [line.id];
+
+  if(line.commerce_cart_id) {
+    const expectedKind = {inspection:"product_inspection",compare:"sample_comparison",reference_match:"golden_sample_matching"}[line.service_type];
+    guard(expectedKind===input.report_kind,"REPORT_FACTS_INCOMPLETE","Select the report for the purchased service.",422);
+    const scope=(await db.query<{state:string;warehouse_id:string|null}>(
+      `SELECT state,warehouse_id FROM inspection_tasks WHERE ${taskFilterSql}`, taskFilterParams)).rows;
+    guard(scope.length && scope.every(t=>t.state==="SUBMITTED"||t.state==="QA_APPROVED"),"REPORT_FACTS_INCOMPLETE",
+      "Submit all inspection tasks in this report scope first.",422);
+    for(const warehouse of new Set(scope.map(t=>t.warehouse_id))) await assertWarehouseAccess(db,actor,warehouse);
+  }
 
   const openExceptions = (
     await db.query<{ id: string; task_id: string; exception_type: string; check_key: string | null }>(
@@ -607,6 +622,7 @@ export async function oneClickGenerateBusinessReportForQa(
           )
         ).rows[0]?.count ?? 0;
       if (anyFactReturns === 0 && nonTerminals === 0 && mutatedAfterFreeze === 0) {
+        await assertOriginalPaidScopeValid(db,line.order_id,{order_line_id:line.id,fact_version_id:currentFact.id});
         reusedFacts = true;
         const brRow = await one<Record<string, unknown>>(
           db,
@@ -667,14 +683,14 @@ export async function oneClickGenerateBusinessReportForQa(
 export async function listBusinessReportQaQueue(
   db: DB,
   actor: Actor,
-  filters?: { issue_category?: string | null; status?: string | null },
+  filters?: { issue_category?: string | null; status?: string | null; search?: string | null },
 ) {
   await requireStaffPermission(db, actor, "report.facts_read");
   const whScope = await resolveScopedWarehouses(db, actor);
 
   const reports = (
     await db.query<Record<string, unknown>>(
-      `SELECT br.*, o.public_no AS order_public_no, o.state AS order_state,
+      `WITH scoped AS (SELECT br.*, o.public_no AS order_public_no, o.state AS order_state,
               (SELECT COUNT(*)::int FROM report_qa_return_items ri
                JOIN report_fact_versions fv ON fv.id = ri.fact_version_id
                WHERE fv.business_report_id = br.id AND fv.status = 'frozen' AND ri.status = 'open') AS open_return_count,
@@ -690,9 +706,13 @@ export async function listBusinessReportQaQueue(
                  ORDER BY l.linked_at DESC LIMIT 1)
               )) AS warehouse_id
        FROM report_business_reports br
-       JOIN orders o ON o.id = br.order_id
-       ORDER BY br.updated_at DESC
+       JOIN orders o ON o.id = br.order_id AND o.org_id = br.org_id)
+       SELECT * FROM scoped
+       WHERE ($1::text[] IS NULL OR warehouse_id::text=ANY($1::text[]))
+         AND ($2::text='' OR strpos(upper(order_public_no),upper($2))>0 OR strpos(upper(report_code),upper($2))>0)
+       ORDER BY updated_at DESC, id DESC
        LIMIT 100`,
+      [whScope,(filters?.search??"").trim().slice(0,90)],
     )
   ).rows;
 
@@ -932,7 +952,7 @@ export async function getBusinessReportQaWorkbench(
 
   const localeReadiness: Record<string, { ready_for_publish: boolean; blockers: string[] }> = {};
   if (currentFact) {
-    for (const locale of currentFact.report_locale_set) {
+    for (const locale of new Set([...currentFact.report_locale_set, ...liveVariants.map(v=>String(v.locale))])) {
       const locVariants = enrichedVariants.filter((v) => v.locale === locale);
       const locBlockers: string[] = [];
       if (!locVariants.some((v) => v.artifact_kind === "pdf")) {
@@ -992,6 +1012,7 @@ export async function getBusinessReportQaWorkbench(
     warehouse_id: warehouseId,
     stage: computeLifecycleStage(liveVariants, releases, attempts),
     current_fact: currentFact,
+    translation_sources: currentFact ? extractTranslatableItemsFromFacts(currentFact.facts) : [],
     previous_fact_version: previousFact?.fact_version ?? null,
     variants: enrichedVariants,
     locale_readiness: localeReadiness,
@@ -1148,6 +1169,19 @@ export async function createReportQaTargetedReturn(
       translation_snapshot: variant.translation_snapshot,
     });
 
+    const linked = (beforeSnap.evidence ?? beforeSnap.defect ?? beforeSnap.result) as Record<string,unknown>|null;
+    const linkedTask = linked?.task_id ?? linked?.inspection_task_id;
+    const frozenTasks = Array.isArray(factVersion.facts.tasks)
+      ? factVersion.facts.tasks as Array<{id:string}> : [];
+    const translation = item.target_type==="translation_item";
+    const validTarget = translation
+      ? Boolean(beforeSnap.translation_entry || variant.blockers.some(b=>b.source_key===item.target_ref))
+      : item.target_type==="customer_requirement" ? Boolean(item.task_id) : Boolean(linked);
+    guard(validTarget && (!item.task_id || (frozenTasks.some(t=>t.id===item.task_id) &&
+      (!linkedTask || linkedTask===item.task_id))) &&
+      (item.target_type!=="photo_edit_version" || Boolean(item.photo_edit_version_id &&
+        linked?.latest_edit_version_id===item.photo_edit_version_id)),
+      "REPORT_QA_TARGET_MISMATCH","Choose an item and task from this frozen report.",422);
     if (item.target_type === "photo_edit_version" && item.photo_edit_version_id) {
       await qaReturnPhotoEditVersion(db, actor, item.photo_edit_version_id, {
         reason: item.reason,
@@ -2134,6 +2168,16 @@ export async function publishBusinessReportReleaseIsolated(
       }
 
       if (prep.releaseKind === "initial_delivery") {
+        // A newly compiled or reopened task may not inherit a prior candidate's approval.
+        const frozenTasks = Array.isArray(prep.currentFact.facts.tasks)
+          ? (prep.currentFact.facts.tasks as Array<{id:string}>).map(t=>t.id) : [];
+        const actualTasks = (await db.query<{id:string;state:string}>(`SELECT id,state FROM inspection_tasks
+          WHERE order_line_id=$1 AND ($2::uuid IS NULL OR compiled_batch_id=$2) AND state<>'VOID'
+          ORDER BY id FOR UPDATE`, [prep.businessReport.order_line_id, prep.businessReport.compiled_batch_id])).rows;
+        const reviewed = new Set(frozenTasks);
+        guard(actualTasks.length>0 && actualTasks.length===reviewed.size &&
+          actualTasks.every(t=>reviewed.has(t.id) && (t.state==="SUBMITTED"||t.state==="QA_APPROVED")),
+          "REPORT_SCOPE_CHANGED","Inspection scope changed. Refresh the facts and review the new candidate.",409);
         // Move SUBMITTED inspection tasks on this order line (or batch) to QA_APPROVED & release reference reservations.
         if (prep.businessReport.compiled_batch_id) {
           await db.query(
@@ -2286,7 +2330,14 @@ export async function publishBusinessReportReleaseIsolated(
                     AND NOT EXISTS (
                       SELECT 1 FROM report_business_reports br
                       JOIN report_publish_releases rel ON rel.business_report_id = br.id AND rel.release_kind = 'initial_delivery'
-                      WHERE br.compiled_batch_id = ctb.id
+                      JOIN report_fact_versions fv ON fv.id=rel.fact_version_id AND fv.business_report_id=br.id
+                      WHERE br.order_line_id=ctb.order_line_id AND br.org_id=ctb.org_id AND
+                        (br.compiled_batch_id=ctb.id OR (br.compiled_batch_id IS NULL
+                          AND EXISTS (SELECT 1 FROM inspection_tasks t WHERE t.compiled_batch_id=ctb.id AND t.state<>'VOID')
+                          AND NOT EXISTS (
+                            SELECT 1 FROM inspection_tasks t WHERE t.compiled_batch_id=ctb.id AND t.state<>'VOID'
+                              AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(fv.facts->'tasks') snap WHERE snap->>'id'=t.id::text)
+                          )))
                     ))
                  +
                  (SELECT count(*) FROM inspection_tasks t

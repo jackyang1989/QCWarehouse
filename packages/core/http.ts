@@ -5169,6 +5169,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   // ---------- TASK-219 (Wave 55): Independent QA Workbench & Atomic Multi-Locale Report Publish ----------
   if(path==="/staff/reports/qa-queue" && method==="GET") {
     return json(await transaction(db=>listBusinessReportQaQueue(db,actorRequired(actor),{
+      search:url.searchParams.get("search"),
       issue_category:url.searchParams.get("issue_category"),
       status:url.searchParams.get("status"),
     })));

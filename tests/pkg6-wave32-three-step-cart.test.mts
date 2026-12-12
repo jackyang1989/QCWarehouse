@@ -67,6 +67,14 @@ class Client {
     return { status: res.status, body: parsed };
   }
 
+  async fetchRaw(path: string) {
+    const res = await handle(new Request(appOrigin+"/api/v1"+path,{
+      headers:{cookie:[...this.jar].map(([k,v])=>k+"="+v).join("; "),origin:appOrigin},
+    }),path.split("?")[0]);
+    assert.equal(res.status,200,path);
+    return {buffer:Buffer.from(await res.arrayBuffer())};
+  }
+
   async loginWithMfa(email: string, freshMfa = true) {
     const { body: otp } = await this.fetch("/auth/otp/request", { email }, "POST", 202);
     const { body: out } = await this.fetch(
@@ -2157,6 +2165,9 @@ test("M09 purchases close only with distinct photo originals on the selected phy
   const freeze = (status:number) => inspector.fetch("/staff/reports/business/freeze",
     {order_line_id:line.id,report_kind:"product_inspection"},"POST",status);
   await freeze(422);
+  const submitReport=(kind="product_inspection",status=201)=>inspector.fetch("/staff/reports/business/one-click-submit",
+    {order_line_id:line.id,report_kind:kind},"POST",status);
+  await submitReport("product_inspection",422);
   const expectedOriginals = [];
   for (const slot of task.commercial_photo_slots) {
     const {bytes,digest:sha}=await reportPhoto(slot.code,{png:true});
@@ -2166,7 +2177,17 @@ test("M09 purchases close only with distinct photo originals on the selected phy
     expectedOriginals.push([mediaId,sha]);
   }
   await inspector.fetch(`${path}/submit`,{revision:rev});
-  const {body:frozen} = await freeze(201);
+  const seeded=await adminClient.fetch("/staff/admin/report-templates/seed",{},"POST",201);
+  for (const t of seeded.body.templates) {
+    await adminClient.fetch(`/staff/admin/report-templates/versions/${t.version_id}/submit`,{});
+    await reviewerClient.fetch(`/staff/admin/report-templates/versions/${t.version_id}/publish`,{});
+  }
+  await submitReport("sample_comparison",422);
+  const {body:frozen} = await submitReport();
+  assert.equal(frozen.reused_facts,false);
+  assert.equal(frozen.business_report.compiled_batch_id,null);
+  assert(frozen.render_jobs.length>=2);
+  assert.deepEqual(frozen.fact_version.facts.tasks.map((t:any)=>t.id),[task.id]);
   const photos = frozen.fact_version.facts.commercial_photos;
   assert.deepEqual(photos.map((photo:any) => [photo.evidence_id,photo.original_sha256]),expectedOriginals);
   assert(photos.every((photo:any) => photo.item_code === task.item_code));
@@ -2197,6 +2218,31 @@ test("M09 purchases close only with distinct photo originals on the selected phy
     assert(photos.every((photo:any) => html.includes(`/api/v1/me/report-facts/${frozen.fact_version.id}/evidence/${photo.evidence_id}`) && html.includes(photo.original_sha256)));
   }
 
+  const {inspectCandidate}=await import("./_helpers/review-rendered-candidate");
+  const {executeReportRenderJobIsolated}=await import("../packages/core/report-renderer");
+  const reportId=frozen.business_report.id;
+  const query="/staff/reports/qa-queue?search="+encodeURIComponent(frozen.business_report.report_code);
+  const queue = async()=> (await reviewerClient.fetch(query)).body.queue;
+  assert.deepEqual((await reviewerClient.fetch(query+"-not-found")).body.queue,[]);
+  assert.deepEqual((await queue()).map((r:any)=>r.id),[reportId]);
+  for (const job of frozen.render_jobs) await executeReportRenderJobIsolated(job.job.id);
+  const [pending] = await queue();
+  assert.equal(pending.stage,"pending_qa");
+  assert.deepEqual(new Set(pending.variants.map((v:any)=>v.artifact_kind)),new Set(["pdf","online_document"]));
+  for(const variant of pending.variants) {
+    const candidate=await inspectCandidate(reviewerClient,variant.id);
+    assert.equal(candidate.candidate_sha256,variant.candidate_sha256);
+    await reviewerClient.fetch(`/staff/reports/variants/${variant.id}/qa-review`,{decision:"approve",...candidate});
+  }
+  assert.equal((await queue())[0].stage,"qa_approved");
+  const {body:release}=await reviewerClient.fetch(`/staff/reports/business/${reportId}/publish-release`,{});
+  assert.equal(release.release.fact_version_id,frozen.fact_version.id);
+  assert.equal((await queue())[0].stage,"published");
+  assert.equal((await pool.query("SELECT state FROM orders WHERE id=$1",[payment.order_id])).rows[0].state,"report_ready");
+  assert.equal((await pool.query("SELECT state FROM inspection_tasks WHERE id=$1",[task.id])).rows[0].state,"QA_APPROVED");
+  await customer.fetch("/me/business-reports/"+reportId);
+  const original = await customer.fetchRaw(`/me/report-facts/${frozen.fact_version.id}/evidence/${photos[0].evidence_id}`);
+  assert(original.buffer.length>1000);
 });
 
 test("Fixed M02 freezes unscoped points and extra points, including full sample comparisons", async () => {

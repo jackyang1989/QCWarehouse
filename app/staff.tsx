@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Action, checked, CodeButton, DateInput, DefectAnnotator, type DefectAnnotation, Empty, ErrorBlock, Field, FileInput, Form, MediaButton, ModalDrawer, Panel, Photo, request, RequestError, Select, StaffObjectDrawer, type StaffObjectTarget, stamp, Table, Tag, text, upload, useLoad, usd, type Row } from "./ui";
 import { switchDemoPortal } from "./chrome";
+import { InspectionReportActions } from "./report-facts-panel";
 import { useLocale } from "./i18n-client";
 import { staffAccess } from "../packages/core/staff-access";
 import { staffTabs } from "../packages/core/portal-routes";
@@ -807,7 +808,8 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
             t.returned_reason?<small className="bad">{t.returned_reason}</small>:(t.order_blocks?.length?<small className="bad">{t.order_blocks.join("；")}</small>:<span className="muted">—</span>),
             <Link className={"button sm"+(canInspect?" primary":"")} href={"/wh/task/"+t.id}>{canInspect?(t.state==="READY"?"领取并检查":"进入工作台"):"只读查看"}</Link>
           ])}/>
-          {canInspect&&ts[0].order_state!=="qa_review"&&ts.every(t=>t.state==="SUBMITTED")&&ts.some(t=>t.assignee_id===actor.id)&&<Action primary run={async()=>{
+          {canInspect&&ts[0].commerce_cart_id&&<InspectionReportActions tasks={data.tasks.filter((t:Row)=>t.order_id===ts[0].order_id)} actor={actor} reload={reload}/>}
+          {canInspect&&!ts[0].commerce_cart_id&&ts[0].order_state!=="qa_review"&&ts.every(t=>t.state==="SUBMITTED")&&ts.some(t=>t.assignee_id===actor.id)&&<Action primary run={async()=>{
             const res=await request("/staff/inspection-tasks/"+ts[0].id);
             await request("/staff/orders/"+ts[0].order_id+"/report/submit","POST",{revision:res.order_revision,task_ids:ts.map(t=>t.id)});reload();
           }}>汇总并提交报告</Action>}
