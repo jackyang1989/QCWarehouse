@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { useLocale } from "./locale-context";
 import { inverseRotateNormPoint, rotateNormPoint } from "../packages/core/photo-transform-pure";
 import { Action, ErrorBlock, Panel, request, Tag, useLoad, type Row } from "./ui";
 
@@ -58,6 +59,17 @@ export function EvidencePhotoEditorModal({
   onSelectEvidenceId?: (nextId: string) => void;
   onClose: () => void;
 }) {
+  const zh = useLocale().locale === "zh-CN";
+  const say = (cn:string,en:string) => zh ? cn : en;
+  const toolLabels:Record<ToolMode,string> = {
+    select:say("选择/拖动","Select / move"), rect:say("框选","Rectangle"), ellipse:say("椭圆","Ellipse"),
+    arrow:say("箭头","Arrow"), polyline:say("折线","Polyline"), text:say("文字","Text"),
+    defect_badge:say("缺陷角标","Defect badge"), crop:say("自由裁剪","Crop"), privacy_mask:say("隐私遮挡","Privacy mask"),
+  };
+  const versions:Record<string,string> = {
+    draft:say("草稿","Draft"), rendering:say("渲染中","Rendering"), ready:say("已生成","Ready"),
+    failed:say("渲染失败","Failed"), qa_returned:say("复核退回","Returned"), frozen:say("已冻结","Frozen"),
+  };
   const ctxLoad = useLoad(`/staff/evidence/${evidenceId}/editor`);
   const storageKey = `qcw_photo_edit_${evidenceId}`;
 
@@ -74,7 +86,9 @@ export function EvidencePhotoEditorModal({
   const [clientDraftSeq, setClientDraftSeq] = useState<number>(1);
   const [showAnnotatedPreview, setShowAnnotatedPreview] = useState<boolean>(false);
   const [dirty, setDirty] = useState<boolean>(false);
-  const [labelText, setLabelText] = useState<string>("Open seam");
+  const [labelText, setLabelText] = useState("");
+  const [needsLabel, setNeedsLabel] = useState(false);
+  const labelInput = useRef<HTMLInputElement>(null);
   const [selectedDefectId, setSelectedDefectId] = useState<string>("");
   const [livePolyline, setLivePolyline] = useState<Array<{ x: number; y: number }> | null>(null);
 
@@ -116,6 +130,9 @@ export function EvidencePhotoEditorModal({
     setUndoStack([]);
     setRedoStack([]);
     setSelectedAnnId(null);
+    setLabelText("");
+    setSelectedDefectId("");
+    setNeedsLabel(false);
     setActiveEditVersionId(null);
     setShowAnnotatedPreview(false);
     setLivePolyline(null);
@@ -144,7 +161,7 @@ export function EvidencePhotoEditorModal({
           setPrivacyMasks(Array.isArray(parsed.privacyMasks) ? parsed.privacyMasks : []);
           setClientDraftSeq(Math.max(minNextSeq, Number(parsed.clientDraftSeq ?? 1)));
           setDirty(true);
-          setStatusMsg("已恢复本地离线草稿，保存前不会丢失。");
+          setStatusMsg(say("已恢复本地离线草稿，请保存到服务端。", "Local draft restored. Save it to the server."));
           return;
         }
       }
@@ -208,7 +225,7 @@ export function EvidencePhotoEditorModal({
   }
 
   function safeClose() {
-    if (dirty && !window.confirm("仍有未保存的离线草稿（已暂存本地），确定关闭编辑器吗？")) {
+    if (dirty && !window.confirm(say("草稿尚未提交到服务端，确定关闭编辑器吗？", "This draft is not saved on the server. Close the editor?"))) {
       return;
     }
     onClose();
@@ -231,7 +248,7 @@ export function EvidencePhotoEditorModal({
         client_draft_seq: nextSeq,
       });
       if (saved.stale_ignored) {
-        setErrMsg("服务端存在更高序列号的草稿，本次旧序列草稿未覆盖服务端记录（本地草稿仍保留）。");
+        setErrMsg(say("服务端存在更高序列号的草稿，本次旧序列草稿未覆盖服务端记录（本地草稿仍保留）。", "A newer server draft exists. Your older draft did not overwrite it and remains local."));
         return;
       }
 
@@ -245,14 +262,14 @@ export function EvidencePhotoEditorModal({
         setActiveEditVersionId(null);
         setShowAnnotatedPreview(true);
         setStatusMsg(
-          `非破坏性派生版 v${rendered.variant_version} 渲染成功（原件 SHA-256 保持不变：${String(rendered.original_sha256_preserved).slice(0, 12)}…）。`,
+          say(`非破坏性派生版 v${rendered.variant_version} 渲染成功（原件 SHA-256 保持不变：${String(rendered.original_sha256_preserved).slice(0, 12)}…）。`, `Rendered copy v${rendered.variant_version}. Original SHA-256 unchanged: ${String(rendered.original_sha256_preserved).slice(0, 12)}…`),
         );
       } else {
-        setStatusMsg(`标注草稿版本 #${saved.edit_version?.edit_version} 已保存至服务端。`);
+        setStatusMsg(say(`标注草稿版本 #${saved.edit_version?.edit_version} 已保存至服务端。`, `Draft #${saved.edit_version?.edit_version} saved to server.`));
       }
       ctxLoad.reload();
     } catch (e) {
-      setErrMsg(e instanceof Error ? e.message : "Failed to save or render edit version");
+      setErrMsg(e instanceof Error ? e.message : say("保存或渲染标注失败", "Could not save or render the edit"));
     }
   }
 
@@ -364,6 +381,12 @@ export function EvidencePhotoEditorModal({
     const id = `ann_${Date.now().toString(36)}`;
     const activeDefect = taskDefects.find((df) => df.id === selectedDefectId);
 
+    const withLabel = tool === "text" || tool === "defect_badge";
+    if (withLabel && !labelText.trim() && !activeDefect?.defect_no) {
+      setNeedsLabel(true);
+      labelInput.current?.focus();
+      return;
+    }
     if (tool === "crop") {
       const r1 = rotateNormPoint(start, rotationDeg);
       const r2 = rotateNormPoint(end, rotationDeg);
@@ -443,7 +466,7 @@ export function EvidencePhotoEditorModal({
         y,
         w: Math.min(1 - x, w),
         h: Math.min(1 - y, h),
-        label: tool === "text" || tool === "defect_badge" ? labelText : undefined,
+        label: withLabel ? labelText.trim() || undefined : undefined,
         defect_id: activeDefect?.id ?? null,
         defect_no: activeDefect?.defect_no ?? null,
         non_color_symbol: "▲",
@@ -474,17 +497,19 @@ export function EvidencePhotoEditorModal({
   return (
     <div
       role="dialog"
-      aria-label="非破坏性证据照片编辑器"
+      className="qcw-photo-editor"
+      aria-label={say("非破坏性证据照片编辑器", "Non-destructive evidence editor")}
       style={{
         position: "fixed",
-        inset: 16,
+        inset: "clamp(6px,1.4vw,16px)",
         zIndex: 90,
         background: "#ffffff",
         border: "2px solid #0f172a",
         borderRadius: 10,
         boxShadow: "0 20px 50px rgba(0,0,0,0.35)",
         display: "grid",
-        gridTemplateRows: "auto 1fr",
+        gridTemplateRows: "auto minmax(0,1fr)",
+        gridTemplateColumns: "minmax(0, 1fr)",
         overflow: "hidden",
       }}
     >
@@ -502,63 +527,47 @@ export function EvidencePhotoEditorModal({
         }}
       >
         <div className="actions" style={{ alignItems: "center", flexWrap: "wrap" }}>
-          <strong>非破坏性照片编辑器 (§67)</strong>
-          {ev && <Tag tone="blue">原件 SHA: {String(ev.original_sha256).slice(0, 12)}…</Tag>}
-          {dirty && <Tag tone="yellow">未保存本地草稿</Tag>}
+          <strong>{say("证据照片标注", "Annotate evidence")}</strong>
+          {ev && <Tag tone="blue">{say("原件摘要","Original SHA")}: {String(ev.original_sha256).slice(0, 12)}…</Tag>}
+          {dirty && <Tag tone="yellow">{say("未保存本地草稿", "Unsaved draft")}</Tag>}
           {(["select", "rect", "ellipse", "arrow", "polyline", "text", "defect_badge", "crop", "privacy_mask"] as const).map((t) => (
             <Action key={t} sm primary={tool === t} run={async () => setTool(t)}>
-              {t === "select"
-                ? "选择/拖动"
-                : t === "rect"
-                  ? "框选"
-                  : t === "ellipse"
-                    ? "椭圆"
-                    : t === "arrow"
-                      ? "箭头"
-                      : t === "polyline"
-                        ? "折线"
-                        : t === "text"
-                          ? "文字"
-                          : t === "defect_badge"
-                            ? "缺陷角标"
-                            : t === "crop"
-                              ? "自由裁剪"
-                              : "PII遮挡"}
+              {toolLabels[t]}
             </Action>
           ))}
           <Action sm run={async () => { setRotationDeg((((rotationDeg + 90) % 360) as 0 | 90 | 180 | 270)); setDirty(true); }}>
-            旋转 {rotationDeg}°
+            {say("旋转", "Rotate")} {rotationDeg}°
           </Action>
           {cropNorm && (
-            <Action sm run={async () => { setCropNorm(null); setDirty(true); }}>恢复裁剪</Action>
+            <Action sm run={async () => { setCropNorm(null); setDirty(true); }}>{say("恢复裁剪", "Reset crop")}</Action>
           )}
           <Action sm run={async () => setZoomScale((s) => (s === 1 ? 1.5 : 1))}>
-            {zoomScale === 1 ? "150% 放大" : "适应窗口"}
+            {zoomScale === 1 ? say("150% 放大", "Zoom to 150%") : say("适应窗口", "Fit to window")}
           </Action>
-          <Action sm disabled={undoStack.length === 0} run={async () => handleUndo()}>撤销</Action>
-          <Action sm disabled={redoStack.length === 0} run={async () => handleRedo()}>重做</Action>
+          <Action sm disabled={undoStack.length === 0} run={async () => handleUndo()}>{say("撤销", "Undo")}</Action>
+          <Action sm disabled={redoStack.length === 0} run={async () => handleRedo()}>{say("重做", "Redo")}</Action>
           {selectedAnnId && (
             <Action sm run={async () => { pushAnnotations(annotations.filter((a) => a.id !== selectedAnnId)); setSelectedAnnId(null); }}>
-              删除选中
+              {say("删除选中", "Delete selected")}
             </Action>
           )}
           <Action sm primary={showAnnotatedPreview} disabled={!latestReadyVariant} run={async () => setShowAnnotatedPreview((v) => !v)}>
-            {showAnnotatedPreview ? "查看原图" : "查看标注图"}
+            {showAnnotatedPreview ? say("查看原图", "View original") : say("查看标注图", "View annotations")}
           </Action>
         </div>
 
         <div className="actions">
-          <Action sm run={async () => saveDraftAndMaybeRender(false)}>保存草稿</Action>
-          <Action sm primary run={async () => saveDraftAndMaybeRender(true)}>保存并渲染派生版</Action>
-          <Action sm run={async () => safeClose()}>关闭 (Esc)</Action>
+          <Action sm run={async () => saveDraftAndMaybeRender(false)}>{say("保存草稿", "Save draft")}</Action>
+          <Action sm primary run={async () => saveDraftAndMaybeRender(true)}>{say("保存并渲染派生版", "Save and render copy")}</Action>
+          <Action sm run={async () => safeClose()}>{say("关闭 (Esc)", "Close (Esc)")}</Action>
         </div>
       </div>
 
       {/* Main 3-Column Body */}
-      <div style={{ display: "grid", gridTemplateColumns: "220px 1fr 330px", gap: 12, padding: 12, overflow: "auto" }}>
+      <div className="qcw-photo-editor-body">
         {/* Left Rail */}
         <div style={{ display: "grid", gap: 8, alignContent: "start" }}>
-          <strong className="small">同任务证据列表</strong>
+          <strong className="small">{say("同任务证据列表", "Task evidence")}</strong>
           {(evidenceList ?? []).map((item) => (
             <Action
               key={item.id}
@@ -566,14 +575,14 @@ export function EvidencePhotoEditorModal({
               primary={item.id === evidenceId}
               run={async () => {
                 if (item.id === evidenceId) return;
-                if (dirty && !window.confirm("当前图片有未提交草稿，切换照片前草稿已暂存本地，确认切换吗？")) return;
+                if (dirty && !window.confirm(say("本图的草稿尚未提交到服务端，确认切换吗？", "This photo has an unsaved draft. Switch photos?"))) return;
                 onSelectEvidenceId?.(item.id);
               }}
             >
               {item.capture_key}
             </Action>
           ))}
-          <strong className="small" style={{ marginTop: 8 }}>当前图片标注列表 ({annotations.length})</strong>
+          <strong className="small" style={{ marginTop: 8 }}>{say("当前图片标注","Photo annotations")} ({annotations.length})</strong>
           {annotations.map((ann) => (
             <div key={ann.id} className="actions small">
               <button
@@ -581,13 +590,13 @@ export function EvidencePhotoEditorModal({
                 className={selectedAnnId === ann.id ? "button sm primary" : "button sm"}
                 onClick={() => setSelectedAnnId(ann.id)}
               >
-                {ann.defect_no ?? ann.kind} {ann.label ?? ""}
+                {ann.defect_no ?? toolLabels[ann.kind] ?? ann.kind} {ann.label ?? ""}
               </button>
             </div>
           ))}
           {selectedAnn && (
             <label className="small" style={{ marginTop: 6 }}>
-              修改选中标注文字：
+              {say("修改选中标注文字：", "Edit selected label: ")}
               <input
                 type="text"
                 value={selectedAnn.label ?? ""}
@@ -607,7 +616,7 @@ export function EvidencePhotoEditorModal({
           {statusMsg && <div className="notice">{statusMsg}</div>}
           {ctxLoad.error && <ErrorBlock error={ctxLoad.error} />}
           {!d || d.evidence?.id !== evidenceId ? (
-            <div className="panel">正在加载原图与版本历史…</div>
+            <div className="panel">{say("正在加载原图与版本历史…", "Loading original and versions…")}</div>
           ) : (
             <div
               style={{
@@ -615,7 +624,8 @@ export function EvidencePhotoEditorModal({
                 background: "#0f172a",
                 borderRadius: 8,
                 overflow: "auto",
-                minHeight: 440,
+                minHeight: "clamp(180px,50vh,440px)",
+                gridTemplateColumns: "minmax(0, 1fr)",
                 display: "grid",
                 placeItems: "center",
                 padding: 12,
@@ -751,52 +761,55 @@ export function EvidencePhotoEditorModal({
 
           <div className="actions small">
             <label>
-              标注文字：<input type="text" value={labelText} onChange={(e) => setLabelText(e.target.value)} style={{ width: 150 }} />
+              {say("标注文字：","Label text: ")}
+              <input ref={labelInput} type="text" value={labelText} maxLength={120} placeholder={say("例如：开线","e.g. Open seam")}
+                aria-invalid={needsLabel} onChange={(e) => { setLabelText(e.target.value); setNeedsLabel(false); }} style={{ width: 150 }} />
             </label>
             <label>
-              绑定缺陷号：
-              <select value={selectedDefectId} onChange={(e) => setSelectedDefectId(e.target.value)}>
-                <option value="">（可选绑定 D01+）</option>
+              {say("绑定缺陷号：", "Link a defect: ")}
+              <select value={selectedDefectId} onChange={(e) => { setSelectedDefectId(e.target.value); setNeedsLabel(false); }}>
+                <option value="">{say("可选关联缺陷号", "Optional defect reference")}</option>
                 {taskDefects.map((df) => (
-                  <option key={df.id} value={df.id}>{df.defect_no} · {df.title_zh}</option>
+                  <option key={df.id} value={df.id}>{df.defect_no} · {zh ? df.title_zh ?? df.title_en : df.title_en ?? df.title_zh}</option>
                 ))}
               </select>
             </label>
+            {needsLabel && <p role="alert" className="notice error">{say("请先输入实际观察到的文字或选择已登记的缺陷号，再在照片上标注。", "Enter an observation or select a recorded defect before marking the photo.")}</p>}
           </div>
         </div>
 
         {/* Right Rail: D01 Defect Creation & Version History */}
         <div style={{ display: "grid", gap: 10, alignContent: "start" }}>
-          <Panel title="新增客观缺陷实体 (D01+)" subtitle="缺客户分级标准时默认「未分级」，严禁自动套美颜/去污。">
+          <Panel title={say("新增缺陷记录", "Record a defect")} subtitle={say("没有客户分级标准时保留「未分级」。不得美化原件或去除污渍。", "Leave ungraded unless the customer supplied a grading standard. Do not retouch or remove stains.")}>
             <div style={{ display: "grid", gap: 6 }}>
-              <select value={newDefectType} onChange={(e) => setNewDefectType(e.target.value)}>
-                <option value="">选择缺陷词库...</option>
+              <select aria-label={say("缺陷类型","Defect type")} value={newDefectType} onChange={(e) => setNewDefectType(e.target.value)}>
+                <option value="">{say("选择缺陷类型", "Choose defect type")}</option>
                 {defectTypes.map((dt) => (
-                  <option key={dt.code} value={dt.code}>{dt.name_zh} / {dt.name_en}</option>
+                  <option key={dt.code} value={dt.code}>{zh ? dt.name_zh ?? dt.name_en : dt.name_en ?? dt.name_zh}</option>
                 ))}
               </select>
-              <select value={newPartCode} onChange={(e) => setNewPartCode(e.target.value)}>
-                <option value="">选择部位字典...</option>
+              <select aria-label={say("缺陷部位","Defect location")} value={newPartCode} onChange={(e) => setNewPartCode(e.target.value)}>
+                <option value="">{say("选择部位", "Choose location")}</option>
                 {garmentParts.map((p) => (
-                  <option key={p.code} value={p.code}>{p.name_zh} / {p.name_en}</option>
+                  <option key={p.code} value={p.code}>{zh ? p.name_zh ?? p.name_en : p.name_en ?? p.name_zh}</option>
                 ))}
               </select>
               <div className="actions">
-                <input type="number" min={1} max={999} value={newQty} onChange={(e) => setNewQty(e.target.value)} style={{ width: 64 }} />
-                <select value={newSeverity} onChange={(e) => setNewSeverity(e.target.value as any)}>
-                  <option value="ungraded">未分级 (默认)</option>
-                  <option value="minor">Minor</option>
-                  <option value="major">Major</option>
-                  <option value="critical">Critical</option>
+                <input aria-label={say("缺陷数量","Defect quantity")} type="number" min={1} max={999} value={newQty} onChange={(e) => setNewQty(e.target.value)} style={{ width: 64 }} />
+                <select aria-label={say("缺陷级别","Defect severity")} value={newSeverity} onChange={(e) => setNewSeverity(e.target.value as any)}>
+                  <option value="ungraded">{say("未分级 (默认)", "Ungraded (default)")}</option>
+                  <option value="minor">{say("轻微","Minor")}</option>
+                  <option value="major">{say("主要","Major")}</option>
+                  <option value="critical">{say("严重","Critical")}</option>
                 </select>
-                <select value={newRole} onChange={(e) => setNewRole(e.target.value as any)}>
-                  <option value="closeup_annotated">局部标注图</option>
-                  <option value="overall_position">整体位置图</option>
-                  <option value="ruler_scale">带尺特写图</option>
-                  <option value="color_original">颜色原图</option>
+                <select aria-label={say("证据用途","Photo purpose")} value={newRole} onChange={(e) => setNewRole(e.target.value as any)}>
+                  <option value="closeup_annotated">{say("局部标注图", "Annotated detail")}</option>
+                  <option value="overall_position">{say("整体位置图", "Overall location")}</option>
+                  <option value="ruler_scale">{say("带尺特写图", "Close-up with ruler")}</option>
+                  <option value="color_original">{say("颜色原图", "Original color photo")}</option>
                 </select>
               </div>
-              <input type="text" placeholder="中文客观备注（如：左侧缝处约2cm开线）" value={newNoteZh} onChange={(e) => setNewNoteZh(e.target.value)} />
+              <input type="text" placeholder={say("中文客观备注（如：左侧缝处约2cm开线）", "On-site notes in Chinese")} value={newNoteZh} onChange={(e) => setNewNoteZh(e.target.value)} />
               <Action
                 sm
                 primary
@@ -814,25 +827,25 @@ export function EvidencePhotoEditorModal({
                       evidence_role: newRole,
                     });
                     setSelectedDefectId(created.id);
-                    setStatusMsg(`已生成缺陷编号 ${created.defect_no} 并关联当前证据。`);
+                    setStatusMsg(say(`已生成缺陷编号 ${created.defect_no} 并关联当前证据。`, `Defect ${created.defect_no} created and linked to this photo.`));
                     ctxLoad.reload();
                   } catch (e) {
-                    setErrMsg(e instanceof Error ? e.message : "Failed to create defect");
+                    setErrMsg(e instanceof Error ? e.message : say("登记缺陷失败", "Could not record defect"));
                   }
                 }}
               >
-                登记缺陷并关联照片
+                {say("登记缺陷并关联照片", "Record defect and link photo")}
               </Action>
             </div>
           </Panel>
 
-          <Panel title={`版本历史 (${editVersions.length})`}>
+          <Panel title={say(`版本历史 (${editVersions.length})`, `Version history (${editVersions.length})`)}>
             {editVersions.map((ver) => (
               <div key={ver.id} className="small" style={{ borderBottom: "1px solid #e2e8f0", paddingBottom: 6, marginBottom: 6 }}>
                 <div className="actions">
                   <strong>v{ver.edit_version}</strong>
                   <Tag tone={ver.status === "ready" || ver.status === "frozen" ? "green" : ver.status === "failed" || ver.status === "qa_returned" ? "red" : "yellow"}>
-                    {ver.status}
+                    {versions[ver.status] ?? ver.status}
                   </Tag>
                   {(ver.status === "draft" || ver.status === "failed") && (
                     <Action
@@ -842,18 +855,37 @@ export function EvidencePhotoEditorModal({
                         ctxLoad.reload();
                       }}
                     >
-                      {ver.status === "failed" ? "重试渲染" : "渲染合成"}
+                      {ver.status === "failed" ? say("重试渲染", "Retry render") : say("渲染合成", "Render copy")}
                     </Action>
                   )}
                 </div>
-                {ver.rendered_sha256 && <div className="muted">派生 SHA: {String(ver.rendered_sha256).slice(0, 12)}…</div>}
-                {ver.qa_return_reason && <div style={{ color: "#b91c1c" }}>QA退回原因: {ver.qa_return_reason}</div>}
-                {ver.render_error && <div style={{ color: "#b91c1c" }}>渲染失败(原图完好): {ver.render_error}</div>}
+                {ver.rendered_sha256 && <div className="muted">{say("派生摘要","Copy SHA")}: {String(ver.rendered_sha256).slice(0, 12)}…</div>}
+                {ver.qa_return_reason && <div style={{ color: "#b91c1c" }}>{say("复核退回原因：", "Reviewer comments: ")}{ver.qa_return_reason}</div>}
+                {ver.render_error && <div style={{ color: "#b91c1c" }}>{say("渲染失败：", "Render failed: ")}{ver.render_error}</div>}
               </div>
             ))}
           </Panel>
         </div>
       </div>
+      <style>{`
+        .qcw-photo-editor .actions { margin-block: 0; gap: 6px; }
+        .qcw-photo-editor .button { white-space: normal; overflow-wrap: anywhere; }
+        .qcw-photo-editor :is(.actions, .action-wrap, .button, select, input, label, .panel) { min-width: 0; max-width: 100%; }
+        .qcw-photo-editor-body { display: grid; grid-template-columns: 220px minmax(0,1fr) 330px; gap: 12px; padding: 12px; overflow: auto; }
+        .qcw-photo-editor-body > * { min-width: 0; grid-template-columns: minmax(0,1fr); overflow-wrap: anywhere; }
+        @media (max-width: 998px) {
+          .qcw-photo-editor-body { grid-template-columns: minmax(0,1fr) minmax(190px,30%); }
+          .qcw-photo-editor-body > :nth-child(2) { grid-area: 1/1; }
+          .qcw-photo-editor-body > :nth-child(3) { grid-column: 1/-1; }
+        }
+        @media (max-width: 680px) {
+          .qcw-photo-editor-body { grid-template-columns: minmax(0,1fr); padding: 8px; }
+          .qcw-photo-editor .button.sm { padding: 6px 8px; }
+        }
+        @media (max-height: 640px), (max-width: 680px) {
+          .qcw-photo-editor > :first-child { max-height: 44dvh; overflow-y: auto; }
+        }
+      `}</style>
     </div>
   );
 }

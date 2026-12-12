@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { useLocale } from "./locale-context";
 import { ErrorBlock, request } from "./ui";
 import { BrowserPhotoReceiver } from "./capture-browser-photo";
 
@@ -17,8 +18,13 @@ type BrowserSignal = {
   payload_json: { negotiation_id?: string; description?: RTCSessionDescriptionInit };
 };
 
+// Keep both messages with the failure: switching language should never
+// restart an active stream, request new camera access or send a signal.
+class PreviewError extends Error {
+  constructor(readonly cn: string, en: string) { super(en); }
+}
 function message(error: unknown) {
-  return error instanceof Error ? error.message : "无线预览失败，请重试。";
+  return error instanceof Error ? error : new PreviewError("无线预览失败，请重试。", "Preview failed. Try again.");
 }
 
 function sessionPath(id: string) {
@@ -51,7 +57,7 @@ function collectCandidates(peer: RTCPeerConnection) {
 
 async function createPeer(sessionId: string) {
   if (!window.isSecureContext || typeof RTCPeerConnection !== "function") {
-    throw new Error("请使用支持 WebRTC 的浏览器打开 HTTPS 测试站。");
+    throw new PreviewError("请通过 HTTPS 在支持 WebRTC 的浏览器中打开本页。", "Open this page over HTTPS in a browser that supports WebRTC.");
   }
   const { ice_servers } = await request(`${sessionPath(sessionId)}/rtc-credentials`, "POST", {});
   return new RTCPeerConnection({ iceServers: ice_servers });
@@ -85,9 +91,11 @@ function pollSignals(sessionId: string, sender: PeerSide, handle: (signals: Brow
 }
 
 export function PcBrowserPreview({ sessionId }: { sessionId: string }) {
+  const zh = useLocale().locale === "zh-CN";
+  const say = (cn:string,en:string) => zh ? cn : en;
   const [open, setOpen] = useState(false);
   const [playing, setPlaying] = useState(false);
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<Error>();
   const video = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     if (!open) return;
@@ -103,8 +111,9 @@ export function PcBrowserPreview({ sessionId }: { sessionId: string }) {
       setPlaying(false);
       setOpen(false);
     }
-    const timer = window.setTimeout(() => fail(new Error(
-      "未收到手机画面。请确认手机已开启相机、测试页保持前台，且双方网络互通。"
+    const timer = window.setTimeout(() => fail(new PreviewError(
+      "未收到手机画面。请确认相机已开启、页面保持前台，且两台设备网络互通。",
+      "No video received. Keep this page open on the phone, check camera access and verify connectivity between both devices."
     )), PREVIEW_TIMEOUT_MS);
     if (player) player.onplaying = () => {
       window.clearTimeout(timer);
@@ -125,7 +134,7 @@ export function PcBrowserPreview({ sessionId }: { sessionId: string }) {
       };
       connection.onconnectionstatechange = () => {
         if (["failed", "disconnected"].includes(connection.connectionState)) {
-          fail(new Error("预览连接已断开，请确认手机在线后重新打开。"));
+          fail(new PreviewError("预览连接已断开，请确认手机在线后重新打开。", "Preview disconnected. Check the phone is online and reopen the preview."));
         }
       };
       connection.addTransceiver("video", { direction: "recvonly" });
@@ -143,7 +152,7 @@ export function PcBrowserPreview({ sessionId }: { sessionId: string }) {
           const { negotiation_id, description } = signal.payload_json;
           if (negotiation_id !== negotiationId) continue;
           if (signal.signal_type === "bye") {
-            fail(new Error("手机已关闭相机。"));
+            fail(new PreviewError("手机已关闭相机。", "The phone camera is off."));
             return;
           }
           if (signal.signal_type === "answer" && description?.type === "answer" &&
@@ -172,21 +181,23 @@ export function PcBrowserPreview({ sessionId }: { sessionId: string }) {
       setError(undefined);
       setPlaying(false);
       setOpen(!open);
-    }}>{open ? "关闭实时预览" : "打开实时预览"}</button>
-    {error && <ErrorBlock error={error} />}
+    }}>{open ? say("关闭实时预览", "Close live preview") : say("打开实时预览", "Open live preview")}</button>
+    {error && <ErrorBlock error={zh && error instanceof PreviewError ? error.cn : error.message} />}
     {open && <>
-      <p role="status">{playing ? "实时预览已连接" : "正在等待手机画面…"}</p>
-      <video ref={video} aria-label="手机实时预览" autoPlay playsInline muted
+      <p role="status">{playing ? say("实时预览已连接", "Live preview connected") : say("正在等待手机画面…", "Waiting for video from the phone…")}</p>
+      <video ref={video} aria-label={say("手机实时预览", "Live phone preview")} autoPlay playsInline muted
         style={{ display: "block", width: "100%", maxHeight: "50vh", background: "#111827" }} />
     </>}
   </div>;
 }
 
 export function MobileBrowserCamera({ sessionId, deviceId, actorId }: { sessionId: string; deviceId: string; actorId: string }) {
+  const zh = useLocale().locale === "zh-CN";
+  const say = (cn:string,en:string) => zh ? cn : en;
   const [open, setOpen] = useState(false);
   const [live, setLive] = useState(false);
   const [captureTrack, setCaptureTrack] = useState<MediaStreamTrack>();
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<Error>();
   const video = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     if (!open) return;
@@ -218,7 +229,7 @@ export function MobileBrowserCamera({ sessionId, deviceId, actorId }: { sessionI
     }
     async function start() {
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-        throw new Error("相机需要可信的 HTTPS 连接，请检查测试站证书。");
+        throw new PreviewError("相机需要可信的 HTTPS 连接，请核对网站证书和浏览器支持情况。", "Camera access requires a trusted HTTPS connection and a supported browser.");
       }
       const camera = await navigator.mediaDevices.getUserMedia({
         audio: false, video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
@@ -229,7 +240,7 @@ export function MobileBrowserCamera({ sessionId, deviceId, actorId }: { sessionI
       }
       stream = camera;
       for (const track of camera.getVideoTracks()) {
-        track.onended = () => fail(new Error("相机已停用，请检查权限后重新开启。"));
+        track.onended = () => fail(new PreviewError("相机已停用，请检查权限后重新开启。", "Camera stopped. Check permissions before reopening."));
       }
       if (player) player.srcObject = camera;
       announced = true;
@@ -292,11 +303,11 @@ export function MobileBrowserCamera({ sessionId, deviceId, actorId }: { sessionI
       setLive(false);
       setCaptureTrack(undefined);
       setOpen(!open);
-    }}>{open ? "关闭相机" : "开启相机供电脑取景"}</button>
-    {error && <ErrorBlock error={error} />}
+    }}>{open ? say("关闭相机", "Turn off camera") : say("开启相机供电脑取景", "Enable camera for desktop preview")}</button>
+    {error && <ErrorBlock error={zh && error instanceof PreviewError ? error.cn : error.message} />}
     {open && <>
-      <p role="status">{live ? "相机已开启，请在电脑打开实时预览。" : "正在等待相机权限…"}</p>
-      <video ref={video} aria-label="本机相机预览" autoPlay playsInline muted
+      <p role="status">{live ? say("相机已开启，请在电脑打开实时预览。", "Camera is on. Open the live preview on the computer.") : say("正在等待相机权限…", "Waiting for camera permission…")}</p>
+      <video ref={video} aria-label={say("本机相机预览", "Local camera preview")} autoPlay playsInline muted
         style={{ display: "block", width: "100%", maxHeight: "40vh", background: "#111827" }} />
       {live && captureTrack && <BrowserPhotoReceiver sessionId={sessionId} deviceId={deviceId} actorId={actorId} track={captureTrack} />}
     </>}
