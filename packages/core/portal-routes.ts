@@ -1,4 +1,4 @@
-import { ADMIN_DIRECT_ROUTE_ROLES } from "./authz-contract";
+import { ADMIN_DIRECT_ROUTE_ROLES } from "./staff-page-roles";
 import { hasStaffAccess, staffAccess } from "./staff-access";
 
 const sampleCodeBody="(?:S[A-Z0-9]{5,8}|S-[A-Z0-9-]{1,64}|DSP-?[A-Z0-9-]{1,64})";
