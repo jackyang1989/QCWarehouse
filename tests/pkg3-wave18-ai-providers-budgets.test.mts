@@ -730,6 +730,32 @@ test("PKG-3 Wave 18 (TASK-191): AI providers, encrypted secrets, capability prob
     assert.equal(totalReserved, existingUsed + 20);
   });
 
+  await suite.test("A04b: policy edits preserve omitted protections, reject dead scopes, and expose the same ledger warning", async () => {
+    const endpoint = "/staff/admin/ai/budget-policies";
+    const scope = {scope_type:"instance",scope_key:compatInstId,period_type:"daily",hard_limit_cents:100};
+    const created = await admin1.fetch(endpoint, {...scope,warn_threshold_pct:1,max_single_call_cents:2}, "POST", 200);
+    assert.equal(created.policy.max_single_call_cents, 2);
+    const edited = await admin1.fetch(endpoint, {...scope,hard_limit_cents:120}, "POST", 200);
+    assert.equal(edited.policy.warn_threshold_pct, 1);
+    assert.equal(edited.policy.max_single_call_cents, 2);
+    for (const [scope_type,scope_key] of [["global","wrong"],["instance",randomUUID()],["purpose","NOT_A_PURPOSE"]]) {
+      const invalid = await admin1.fetch(endpoint, {...scope,scope_type,scope_key}, "POST", 422);
+      assert.equal(invalid.error.code, "AI_BUDGET_SCOPE_INVALID");
+    }
+    const overview = await finance.fetch("/staff/admin/ai/overview", undefined, "GET", 200);
+    const policy = overview.budget_policies.find((row: {id:string}) => row.id === edited.policy.id);
+    assert(Number(policy.used_cents) >= 20);
+    assert.equal(policy.warning_active, true);
+    const account = (await pool.query<{user_id:string}>("select user_id from user_emails where normalized_email = 'admin@qcw.test'")).rows[0]!;
+    await assert.rejects(transaction(db => reserveAiBudgetAtomic(db, {
+      reservationKey:`scoped-cap-${randomUUID()}`,instanceId:compatInstId,modelId:compatModelId,rateVersionId:null,
+      purposeCode:"KNOWLEDGE_TRANSLATION_DRAFT",estimatedCents:3,actorUserId:account.user_id,
+    })), (error: unknown) => (error as {code?:string}).code === "AI_BUDGET_EXCEEDED" && String((error as Error).message).includes("max_single_call"));
+    const cleared = await admin1.fetch(endpoint, {...scope,max_single_call_cents:null,approved:false}, "POST", 200);
+    assert.equal(cleared.policy.max_single_call_cents,null);
+    assert.equal(cleared.policy.warn_threshold_pct,1);
+  });
+
   await suite.test("A05: RBAC matrix, read-only finance/reviewer separation, reconciliation & cost integrity", async () => {
     // Customer & warehouse receiver forbidden even from read-only overview
     for (const deniedClient of [customer, receiving]) {

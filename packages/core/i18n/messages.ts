@@ -93,6 +93,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("workspace.expandSidebar", "Expand sidebar", "展开侧栏菜单"),
   entry("workspace.collapseSidebar", "Collapse sidebar", "收起侧栏菜单"),
   entry("workspace.closeNavigation", "Close workspace navigation", "关闭工作区导航"),
+  entry("error.AI_BUDGET_SCOPE_INVALID", "Choose an existing provider instance or a supported budget scope.", "请选择存在的供应商实例或系统支持的预算作用域。"),
   entry("workspace.demoNoteTitle", "Demo environment", "演示环境"),
   entry("workspace.demoNote", "Demo data is isolated from external payments, shipping and email.", "演示数据与正式收付款、物流和邮件隔离。"),
   entry("tab.customer.shipments", "Shipments", "出库发运"),

@@ -90,7 +90,7 @@ export const upsertBudgetPolicySchema = z.object({
   scope_key: z.string().trim().min(1).max(120),
   period_type: z.enum(["daily", "monthly"]),
   hard_limit_cents: z.number().int().min(0).max(1000000000),
-  warn_threshold_pct: z.number().int().min(1).max(100).default(80),
+  warn_threshold_pct: z.number().int().min(1).max(100).optional(),
   max_single_call_cents: z.number().int().min(0).max(10000000).nullable().optional(),
   approved: z.boolean().default(true),
 });
@@ -988,16 +988,26 @@ export async function upsertAiBudgetPolicy(
   role(actor, ...AI_CONFIG_ROLES);
   await requireStaffMfa(db, actor, sessionHash, 15);
   const input = upsertBudgetPolicySchema.parse(rawBody);
+  let scopeKey = input.scope_key;
+  if (input.scope_type === "instance") {
+    guard(z.uuid().safeParse(scopeKey).success, "AI_BUDGET_SCOPE_INVALID", "Choose an existing AI provider instance.", 422);
+    const instance = (await db.query<{ id: string }>("select id from ai_provider_instances where id = $1 for share", [scopeKey])).rows[0];
+    guard(instance, "AI_BUDGET_SCOPE_INVALID", "Choose an existing AI provider instance.", 422);
+    scopeKey = instance.id;
+  } else {
+    guard(input.scope_type === "global" ? scopeKey === "global" : (AI_PURPOSE_CODES as readonly string[]).includes(scopeKey),
+      "AI_BUDGET_SCOPE_INVALID", "Choose a supported budget scope.", 422);
+  }
   const policy = await one(
     db,
     `insert into ai_budget_policies (
        id, scope_type, scope_key, period_type, hard_limit_cents,
        warn_threshold_pct, max_single_call_cents, approved, approved_by, updated_by, updated_at
-     ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now())
+     ) values ($1,$2,$3,$4,$5,coalesce($6,80),$7,$8,$9,$10,now())
      on conflict (scope_type, scope_key, period_type) do update
        set hard_limit_cents = excluded.hard_limit_cents,
-           warn_threshold_pct = excluded.warn_threshold_pct,
-           max_single_call_cents = excluded.max_single_call_cents,
+           warn_threshold_pct = coalesce($6, ai_budget_policies.warn_threshold_pct),
+           max_single_call_cents = case when $11 then excluded.max_single_call_cents else ai_budget_policies.max_single_call_cents end,
            approved = excluded.approved,
            approved_by = excluded.approved_by,
            updated_by = excluded.updated_by,
@@ -1006,19 +1016,20 @@ export async function upsertAiBudgetPolicy(
     [
       uuid(),
       input.scope_type,
-      input.scope_key,
+      scopeKey,
       input.period_type,
       input.hard_limit_cents,
-      input.warn_threshold_pct,
+      input.warn_threshold_pct ?? null,
       input.max_single_call_cents ?? null,
       input.approved,
       input.approved ? actor.id : null,
       actor.id,
+      input.max_single_call_cents !== undefined,
     ],
   );
   await audit(db, actor, "ai_budget_policy_upserted", "ai_budget_policies", policy.id, {
     scope_type: input.scope_type,
-    scope_key: input.scope_key,
+    scope_key: scopeKey,
     period_type: input.period_type,
     hard_limit_cents: input.hard_limit_cents,
   });
@@ -1492,7 +1503,20 @@ export async function getAdminAiOverview(db: DB, actor: Actor) {
   ).rows;
 
   const policies = (
-    await db.query("select * from ai_budget_policies order by scope_type, scope_key, period_type")
+    await db.query(`select p.*, u.used_cents,
+       (p.approved and p.hard_limit_cents > 0 and u.used_cents * 100 >= p.hard_limit_cents::bigint * p.warn_threshold_pct) as warning_active
+       from ai_budget_policies p
+       cross join lateral (
+         select coalesce(sum(case when r.status = 'settled' then coalesce(r.settled_cents, 0)
+                                  when r.status in ('reserved', 'unknown_pending') then r.reserved_cents else 0 end), 0) as used_cents
+         from ai_budget_reservations r
+         where ((p.scope_type = 'global' and p.scope_key = 'global')
+            or (p.scope_type = 'instance' and r.instance_id::text = p.scope_key)
+            or (p.scope_type = 'purpose' and r.purpose_code = p.scope_key))
+            and ((p.period_type = 'daily' and r.period_day = CURRENT_DATE)
+              or (p.period_type = 'monthly' and r.period_month = to_char(CURRENT_DATE, 'YYYY-MM')))
+       ) u
+       order by p.scope_type, p.scope_key, p.period_type`)
   ).rows;
 
   const metrics = (

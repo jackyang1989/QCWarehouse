@@ -45,6 +45,9 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
   const [evaluationPurpose, setEvaluationPurpose] = useState<string>("REPORT_TEXT_LOCALIZE");
   const [banner, setBanner] = useState<string | null>(null);
   const [secretFormVersion, setSecretFormVersion] = useState(0);
+  const [budgetScope, setBudgetScope] = useState("global");
+  const [budgetTarget, setBudgetTarget] = useState("");
+  const [budgetPeriod, setBudgetPeriod] = useState("daily");
 
   const d = overview.data as Record<string, any> | undefined;
   const instances = (d?.instances ?? []) as Row[];
@@ -69,6 +72,16 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
   const instanceName = (id: string) => String(instances.find(r => r.id === id)?.display_name ?? "—");
   const modelChoices = models.map(r => ({ id: String(r.id), label: `${r.requested_model_id} · ${instanceName(r.instance_id)}` }));
   const purposeLabel = (code: string) => translationPurposeLabel(code, locale);
+  const budgetScopes: Record<string, string> = {
+    global:copy("Global","全局"), instance:copy("Provider instance","供应商实例"), purpose:copy("Use case","业务用途"),
+  };
+  const budgetPeriods: Record<string, string> = {daily:copy("Daily","日"),monthly:copy("Monthly","月")};
+  const budgetScopeKey = budgetScope === "global" ? "global" : budgetTarget;
+  const currentBudget = policies.find(row => row.scope_type === budgetScope &&
+    row.scope_key === budgetScopeKey && row.period_type === budgetPeriod);
+  const budgetTargetLabel = (scope: unknown, key: unknown) => scope === "global" && key === "global"
+    ? budgetScopes.global : scope === "instance" ? instanceName(String(key))
+      : scope === "purpose" ? purposeLabel(String(key)) : String(key);
   const statusLabels: Record<string, [string, string]> = {
     approved: ["Approved", "已审核"], tested: ["Tested", "已测试"], draft: ["Draft", "草稿"],
     disabled: ["Disabled", "已停用"], archived: ["Archived", "已归档"], published: ["Published", "已发布"],
@@ -78,6 +91,9 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
     verified: ["Verified", "已验证"], degraded: ["Degraded", "异常"],
     error: ["Failed", "失败"], unconfigured: ["Unconfigured", "待配置"], unknown: ["Unknown", "未知"],
     active: ["Active", "生效中"], superseded: ["Superseded", "已替换"], revoked: ["Revoked", "已撤销"],
+    succeeded: ["Succeeded", "已成功"], timeout_unknown: ["Timed out, outcome unknown", "超时待核"],
+    refused: ["Refused", "已拒绝"], truncated: ["Truncated", "结果截断"],
+    invalid_output: ["Invalid output", "输出无效"], budget_blocked: ["Blocked by budget", "预算拦截"],
   };
   const stateLabel = (value: unknown) => {
     const labels = statusLabels[String(value)];
@@ -143,20 +159,20 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
         <Panel title={copy("AI operations and spending", "AI 运行与资金健康总览")}>
           <div className="row flexwrap" style={{ gap: 10 }}>
             <Tag tone={d.configured_ready_production ? "green" : "yellow"}>
-              生产实例：{d.configured_ready_production ? "已批准就绪" : "未就绪（维持人工兜底）"}
+              {copy("Production provider:","生产实例：")} {d.configured_ready_production ? copy("Approved and ready","已批准就绪") : copy("Not ready (manual fallback)","未就绪（维持人工兜底）")}
             </Tag>
-            <Tag tone="blue">沙箱约束：{String(d.sandbox_rule)}</Tag>
-            <Tag tone="green">人工翻译兜底：{d.manual_fallback_available ? "始终可用" : "停用"}</Tag>
-            <Tag tone="gray">客户侧AI附加费：{d.no_customer_surcharge ? "禁止加收" : "异常"}</Tag>
+            <Tag tone="blue">{copy("Scope:","沙箱约束：")} {d.sandbox_rule==="language_translation_only" ? copy("Translation only","仅限翻译") : String(d.sandbox_rule??"—")}</Tag>
+            <Tag tone="green">{copy("Manual translation:","人工翻译兜底：")} {d.manual_fallback_available ? copy("Available","始终可用") : copy("Disabled","停用")}</Tag>
+            <Tag tone="gray">{copy("AI surcharge:","客户侧 AI 附加费：")} {d.no_customer_surcharge ? copy("Not permitted","禁止加收") : copy("Review required","异常")}</Tag>
           </div>
           {d.metrics && (
             <div className="row flexwrap" style={{ gap: 16, marginTop: 12 }}>
-              <div><strong>总调用：</strong>{d.metrics.total_calls}</div>
-              <div><strong>成功：</strong>{d.metrics.succeeded_calls}</div>
-              <div><strong>失败/拦截：</strong>{d.metrics.failed_calls}</div>
-              <div><strong>超时未知待核：</strong>{d.metrics.unknown_timeout_calls}</div>
-              <div><strong>累计估算成本(分)：</strong>{d.metrics.estimated_cost_cents}</div>
-              <div><strong>待核冻结预算(分)：</strong>{d.metrics.unknown_reserved_cents}</div>
+              <div><strong>{copy("Calls:","总调用：")} </strong>{d.metrics.total_calls}</div>
+              <div><strong>{copy("Succeeded:","成功：")} </strong>{d.metrics.succeeded_calls}</div>
+              <div><strong>{copy("Failed or blocked:","失败或拦截：")} </strong>{d.metrics.failed_calls}</div>
+              <div><strong>{copy("Timeouts awaiting reconciliation:","超时未知待核：")} </strong>{d.metrics.unknown_timeout_calls}</div>
+              <div><strong>{copy("Estimated cost (cents):","累计估算成本（分）：")} </strong>{d.metrics.estimated_cost_cents}</div>
+              <div><strong>{copy("Reserved pending reconciliation (cents):","待核冻结预算（分）：")} </strong>{d.metrics.unknown_reserved_cents}</div>
             </div>
           )}
         </Panel>
@@ -294,14 +310,15 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
         <>
           <Panel title={copy("Models and translation probes", "模型目录与合成句结构化实测")}>
             <Table
-              headers={["请求模型 ID", "实际快照", "来源", "测试", "审批", "操作"]}
+              headers={[copy("Requested model ID","请求模型 ID"),copy("Observed snapshot","实际快照"),copy("Discovery","来源"),copy("Test","测试"),copy("Approval","审批"),copy("Actions","操作")]}
               empty={copy("No models have been registered.", "暂无已注册模型")}
               rows={models.map((r) => [
                 <code key="rm">{String(r.requested_model_id)}</code>,
-                <code key="om">{String(r.observed_model_snapshot ?? "未知")}</code>,
-                String(r.source_discovery ?? ""),
-                <Tag key="ts" tone={r.last_test_status === "passed" ? "green" : r.last_test_status === "failed" ? "red" : "gray"}>{String(r.last_test_status)}</Tag>,
-                <Tag key="ap" tone={r.approved ? "green" : "yellow"}>{r.approved ? "已批准" : "未批准"}</Tag>,
+                <code key="om">{String(r.observed_model_snapshot ?? copy("Not observed","未知"))}</code>,
+                r.source_discovery==="manual" ? copy("Registered manually","手工登记") :
+                  r.source_discovery==="provider_list" ? copy("Provider listing","供应商模型目录") : String(r.source_discovery??"—"),
+                <Tag key="ts" tone={r.last_test_status === "passed" ? "green" : r.last_test_status === "failed" ? "red" : "gray"}>{stateLabel(r.last_test_status)}</Tag>,
+                <Tag key="ap" tone={r.approved ? "green" : "yellow"}>{r.approved ? copy("Approved","已批准") : copy("Not approved","未批准")}</Tag>,
                 <div key="act" className="row flexwrap" style={{ gap: 6 }}>
                   <button type="button" className="button sm" onClick={() => setSelectedModelId(String(r.id))}>{copy("Configure", "配置此实例")}</button>
                   {isSuperAdmin && (
@@ -702,46 +719,76 @@ export function AdminAiDesk({ actor }: { actor: Actor }) {
       {tab === "budgets" && (
         <Panel title={copy("Spending limits by scope", "全局 / 实例 / 用途硬预算策略")}>
           <Table
-            headers={["作用域", "范围键", "周期", "硬限额(分)", "单次上限(分)"]}
+            headers={[copy("Scope","作用域"), copy("Target","适用对象"), copy("Period","周期"),
+              copy("Hard limit (cents)","硬限额（分）"), copy("Per-call limit (cents)","单次上限（分）"),
+              copy("Warning threshold","预警阈值"), copy("Used or reserved (cents)","已使用或占用（分）"), copy("Status","状态")]}
             empty={copy("No custom policies. Instance limits continue to apply.", "暂无自定义全局/用途预算策略（仅受各实例自身日/月预算上限约束）")}
             rows={policies.map((r) => [
-              String(r.scope_type ?? ""),
-              <code key="sk">{String(r.scope_key)}</code>,
-              String(r.period_type ?? ""),
+              budgetScopes[String(r.scope_type)] ?? String(r.scope_type ?? ""),
+              budgetTargetLabel(r.scope_type, r.scope_key),
+              budgetPeriods[String(r.period_type)] ?? String(r.period_type ?? ""),
               String(r.hard_limit_cents ?? 0),
               String(r.max_single_call_cents ?? "-"),
+              `${r.warn_threshold_pct}%`,
+              String(r.used_cents ?? "—"),
+              <Tag key="budget-status" tone={r.warning_active ? "yellow" : r.approved ? "green" : "gray"}>
+                {r.warning_active ? copy("Threshold reached","已达预警阈值") : r.approved ? copy("Active","已生效") : copy("Inactive","未启用")}
+              </Tag>,
             ])}
           />
           {isSuperAdmin && (
             <Form
-              label="保存预算策略"
+              label={copy("Save spending policy","保存预算策略")}
+              submitDisabled={!budgetScopeKey}
               run={async (fd) => {
+                const singleCall = text(fd, "max_single_call_cents");
+                const warning = Number(text(fd, "warn_threshold_pct"));
                 await request("/staff/admin/ai/budget-policies", "POST", {
-                  scope_type: text(fd, "scope_type") || "global",
-                  scope_key: text(fd, "scope_key") || "global",
-                  period_type: text(fd, "period_type") || "daily",
-                  hard_limit_cents: Number(text(fd, "hard_limit_cents") || 1000),
-                  approved: true,
+                  scope_type: budgetScope,
+                  scope_key: budgetScopeKey,
+                  period_type: budgetPeriod,
+                  hard_limit_cents: Number(text(fd, "hard_limit_cents")),
+                  ...(currentBudget && warning === Number(currentBudget.warn_threshold_pct) ? {} : { warn_threshold_pct:warning }),
+                  ...(currentBudget && singleCall === String(currentBudget.max_single_call_cents ?? "") ? {} : {
+                    max_single_call_cents:singleCall === "" ? null : Number(singleCall),
+                  }),
+                  approved: text(fd,"approved") === "on",
                 });
-                setBanner("预算策略已生效");
+                setBanner(copy("Spending policy saved.","预算策略已保存。"));
                 reloadAll();
               }}
             >
               <label>{copy("Scope", "作用域")}
-                <select name="scope_type" defaultValue="global">
-                  <option value="global">global</option>
-                  <option value="instance">instance</option>
-                  <option value="purpose">purpose</option>
+                <select name="scope_type" value={budgetScope} onChange={event => {setBudgetScope(event.target.value);setBudgetTarget("");}}>
+                  {Object.entries(budgetScopes).map(([value,label]) => <option key={value} value={value}>{label}</option>)}
                 </select>
               </label>
-              <label>Scope Key <input name="scope_key" required defaultValue="global" /></label>
+              {budgetScope !== "global" && <label>{copy("Target","适用对象")}
+                <select name="scope_key" required value={budgetTarget} onChange={event => setBudgetTarget(event.target.value)}>
+                  <option value="">{copy("Select a target","选择适用对象")}</option>
+                  {(budgetScope === "instance" ? instanceChoices : AI_PURPOSE_CODES.map(id => ({id,label:purposeLabel(id)})))
+                    .map(({id,label}) => <option key={id} value={id}>{label}</option>)}
+                </select>
+              </label>}
               <label>{copy("Period", "周期")}
-                <select name="period_type" defaultValue="daily">
-                  <option value="daily">daily</option>
-                  <option value="monthly">monthly</option>
+                <select name="period_type" value={budgetPeriod} onChange={event => setBudgetPeriod(event.target.value)}>
+                  {Object.entries(budgetPeriods).map(([value,label]) => <option key={value} value={value}>{label}</option>)}
                 </select>
               </label>
-              <label>{copy("Hard spending limit in cents", "硬上限(分)")} <input name="hard_limit_cents" type="number" defaultValue={1000} /></label>
+              <div className="grid cols2" key={`${budgetScope}:${budgetScopeKey}:${budgetPeriod}:${currentBudget?.updated_at ?? "new"}`}>
+                <label>{copy("Hard spending limit in cents","硬上限（分）")}
+                  <input name="hard_limit_cents" type="number" min={0} max={1000000000} step={1} required defaultValue={String(currentBudget?.hard_limit_cents ?? "")} />
+                </label>
+                <label>{copy("Per-call limit in cents (blank means no per-call cap)","单次上限（分，留空表示不限制单次）")}
+                  <input name="max_single_call_cents" type="number" min={0} max={10000000} step={1} defaultValue={String(currentBudget?.max_single_call_cents ?? "")} />
+                </label>
+                <label>{copy("Warn at percentage of hard limit","预警阈值（硬上限百分比）")}
+                  <input name="warn_threshold_pct" type="number" min={1} max={100} step={1} required defaultValue={String(currentBudget?.warn_threshold_pct ?? 80)} />
+                </label>
+                <label><input name="approved" type="checkbox" defaultChecked={currentBudget ? Boolean(currentBudget.approved) : true} />
+                  {copy("Apply this spending policy","启用此预算策略")}
+                </label>
+              </div>
             </Form>
           )}
         </Panel>
