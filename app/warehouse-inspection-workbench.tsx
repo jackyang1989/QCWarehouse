@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { toLegacyDbLocale } from "../packages/core/locale-contract";
+import { normalizeLocaleTag, toLegacyDbLocale } from "../packages/core/locale-contract";
 import { sanitizeSvgPure } from "../packages/core/svg-sanitizer-pure";
 import { EvidencePhotoEditorModal } from "./evidence-photo-editor";
 import { PaidScopeRecovery } from "./warehouse-paid-scope-recovery";
@@ -82,17 +82,67 @@ function writeOfflineQueue(storageKey: string, store: OfflineQueueStore) {
   }
 }
 
-function formatStateLabel(state: string): string {
-  const map: Record<string, string> = {
-    PENDING: "待就绪",
-    READY: "待领取",
-    ASSIGNED: "已派单",
-    IN_PROGRESS: "检查中",
-    SUBMITTED: "已提交复核",
-    QA_APPROVED: "复核通过",
-    VOID: "已作废",
+const stateLabels: Record<string, [string, string]> = {
+  PENDING: ["待就绪", "Not ready"],
+  READY: ["待领取", "Ready to claim"],
+  ASSIGNED: ["已派单", "Assigned"],
+  IN_PROGRESS: ["检查中", "In progress"],
+  SUBMITTED: ["已提交复核", "Submitted for review"],
+  QA_APPROVED: ["复核通过", "Approved"],
+  VOID: ["已作废", "Voided"],
+  pending: ["待处理", "Pending"],
+  pass: ["通过", "Pass"],
+  warning: ["预警", "Warning"],
+  fail: ["超差", "Outside tolerance"],
+  recorded: ["已记录", "Recorded"],
+  open: ["待处理", "Open"],
+  escalated: ["已升级", "Escalated"],
+  resolved: ["已解决", "Resolved"],
+  confirmed: ["已确认", "Confirmed"],
+  failed: ["失败", "Failed"],
+  manual_required: ["需人工校对", "Manual review required"],
+  ai_draft: ["预译待核", "Draft awaiting review"],
+  translated: ["已翻译", "Translated"],
+  measurement: ["实测", "Measurement"],
+  photo: ["照片", "Photo"],
+  video: ["视频", "Video"],
+  observation: ["观察", "Observation"],
+  order_photo: ["合照", "Group photo"],
+  instruction_ack: ["指令", "Instruction"],
+  exception: ["异常", "Exception"],
+  uninspectable: ["无法检验", "Cannot inspect"],
+  missing_spec_or_tolerance: ["缺规格或公差", "Missing specification or tolerance"],
+  tool_calibration_issue: ["量具校准问题", "Tool calibration issue"],
+  late_evidence_conflict: ["到货凭证冲突", "Conflicting arrival records"],
+  sample_damage_discovered: ["发现样品破损", "Sample damage"],
+  destructive_test_blocked: ["破坏性测试受阻", "Destructive test blocked"],
+  other: ["其他", "Other"],
+};
+function useInspectionLabels() {
+  const { locale } = useLocale();
+  const say = useCallback((cn: string, en: string) => locale === "zh-CN" ? cn : en, [locale]);
+  const formatStateLabel = (state: string) => {
+    const pair = stateLabels[state];
+    return Array.isArray(pair) ? say(...pair) : state;
   };
-  return map[state] ?? state;
+  return { locale, say, formatStateLabel };
+}
+
+function InstructionText({ row }: { row: Row }) {
+  const { locale, say } = useInspectionLabels();
+  const source = row.original_text;
+  const translated = row.staff_translation_text;
+  const preferTranslation = translated && (
+    normalizeLocaleTag(row.staff_translation_locale) === locale ||
+    (normalizeLocaleTag(row.original_locale) !== locale && locale === "zh-CN" && !row.staff_translation_locale)
+  );
+  return <div className="small" style={{ margin: "6px 0", whiteSpace: "pre-wrap" }}>
+    {preferTranslation ? translated : source || translated}
+    {source && translated && translated !== source && <details>
+      <summary>{preferTranslation ? say("查看客户原文", "Customer’s original") : say("查看员工译文", "Staff translation")}</summary>
+      {preferTranslation ? source : translated}
+    </details>}
+  </div>;
 }
 
 const piecePackagingFields = [
@@ -104,7 +154,8 @@ const piecePackagingFields = [
 ] as const;
 
 export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; actor: Row }) {
-  const { locale } = useLocale();
+  const { locale, say, formatStateLabel } = useInspectionLabels();
+  const zh = locale === "zh-CN";
   const { data, error, reload } = useLoad(`/staff/inspection-tasks/${id}`);
   const storageKey = `qcw_wb_queue_${actor?.id ?? "staff"}_${id}`;
 
@@ -213,7 +264,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         const updatedStore: OfflineQueueStore = { next_seq: nextSeq + 1, pending: currentQueue.pending };
         writeOfflineQueue(storageKey, updatedStore);
         setOfflineStore(updatedStore);
-        setStatusMessage(`已自动保存 (seq #${res.last_sync_client_seq ?? nextSeq})`);
+        setStatusMessage(say(`已自动保存 (seq #${res.last_sync_client_seq ?? nextSeq})`, `Autosaved (#${res.last_sync_client_seq ?? nextSeq})`));
         reload();
       } catch (e) {
         if (e instanceof RequestError && typeof e.status === "number" && e.status >= 400 && e.status < 500) {
@@ -226,10 +277,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         };
         writeOfflineQueue(storageKey, queuedStore);
         setOfflineStore(queuedStore);
-        setSaveError("网络或服务端暂不可用，测量草稿已暂存本地队列，联网后点击同步即可按序幂等补传。");
+        setSaveError(say("网络或服务端暂不可用，测量草稿已暂存本地队列，联网后点击同步即可按序幂等补传。", "Connection unavailable. Sync the pending measurements in order when you are back online."));
       }
     },
-    [data, id, reload, storageKey, writable],
+    [data, id, reload, storageKey, writable, say],
   );
 
   const flushOfflineQueue = useCallback(async () => {
@@ -250,19 +301,19 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         if (res.task?.revision) currentRev = Number(res.task.revision);
       } catch (e) {
         remaining.push(entry, ...queue.pending.slice(i + 1));
-        setSaveError(e instanceof Error ? e.message : "离线队列同步中断，请刷新任务版本后重试。");
+        setSaveError(e instanceof Error ? e.message : say("离线队列同步中断，请刷新任务版本后重试。", "Sync interrupted. Refresh the task before retrying."));
         break;
       }
     }
     const nextStore: OfflineQueueStore = { next_seq: queue.next_seq, pending: remaining };
     writeOfflineQueue(storageKey, nextStore);
     setOfflineStore(nextStore);
-    if (remaining.length === 0) setStatusMessage("离线队列已全部幂等同步完成。");
+    if (remaining.length === 0) setStatusMessage(say("离线队列已全部幂等同步完成。", "All queued measurements have been synced."));
     reload();
-  }, [data, id, reload, storageKey, writable]);
+  }, [data, id, reload, storageKey, writable, say]);
 
   if (error) return <ErrorBlock error={error} />;
-  if (!data) return <div className="panel">正在加载专业三栏质检台…</div>;
+  if (!data) return <div className="panel">{say("正在加载专业三栏质检台…", "Loading inspection workbench…")}</div>;
 
   const allChecks: Row[] = Array.isArray(data.content?.checks) ? data.content.checks : [];
   const translationsByResult = new Map<string, Row>();
@@ -315,7 +366,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         if (chk.type === "number") {
           const parsed = Number(rawVal);
           if (rawVal === undefined || rawVal === "" || Number.isNaN(parsed)) {
-            setSaveError(`请先输入 ${chk.zh ?? chk.label} 的有效数值。`);
+            setSaveError(say(`请先输入 ${chk.zh ?? chk.label} 的有效数值。`, `Enter a valid number for ${chk.label ?? chk.key}.`));
             return;
           }
           typedValue = parsed;
@@ -418,16 +469,16 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
             {workbenchTitle} · <span className="code">{data.public_no}</span>{(data.item_code ?? serviceTitle) && <> · {data.item_code ?? serviceTitle}</>}
           </h1>
           <div className="small muted" style={{ marginTop: 4 }}>
-            收件码 <span className="code">{data.receiving_code ?? "—"}</span> · 库位{" "}
-            <span className="code">{data.location_code ?? "—"}</span> · 版本 <span className="code">v{data.revision}</span> ·
-            已自动保存 seq <span className="code">#{data.last_sync_client_seq ?? 0}</span>
+            {say("收件码", "Receiving code")} <span className="code">{data.receiving_code ?? "—"}</span> · {say("库位", "Location")}{" "}
+            <span className="code">{data.location_code ?? "—"}</span> · {say("版本", "Version")} <span className="code">v{data.revision}</span> ·
+            {say("自动保存序号", "Autosave")} <span className="code">#{data.last_sync_client_seq ?? 0}</span>
             {data.workbench_autosave_at ? ` (${String(data.workbench_autosave_at).slice(0, 19)})` : ""}
           </div>
           {declared?.declared_variant_id && scopedModules.length > 0 && <div className="small" style={{ marginTop: 4 }}>
             {[declared.sku_code, declared.color_declared, declared.size_label].filter(Boolean).join(" · ")}
             {" · "}{assignedAddons.length > 0
-              ? `本件加项：${assignedAddons.map(module => module.module_code).join("、")}`
-              : "本件无按变体分配的加项"}
+              ? say(`本件加项：${assignedAddons.map(module => module.module_code).join("、")}`, `Add-ons: ${assignedAddons.map(module => module.module_code).join(", ")}`)
+              : say("本件无按变体分配的加项", "No variant-specific add-ons for this item")}
           </div>}
         </div>
         <div className="actions" style={{ alignItems: "center" }}>
@@ -435,7 +486,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
             {formatStateLabel(String(data.state))}
           </Tag>
           {!data.carton_package_id && <Tag tone={summary.fail > 0 ? "red" : summary.warning > 0 ? "yellow" : "green"}>
-            量测点 {summary.recorded}/{summary.total} · 通过 {summary.pass} · 预警 {summary.warning} · 超差 {summary.fail}
+            {say("量测点", "Measurements")} {summary.recorded}/{summary.total} · {say("通过", "Pass")} {summary.pass} · {say("预警", "Warnings")} {summary.warning} · {say("超差", "Outside tolerance")} {summary.fail}
           </Tag>}
           {canStart && !paidScopeBlocked && (
             <Action
@@ -446,12 +497,12 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                 await request(`/staff/inspection-tasks/${id}/start`, "POST", { revision: Number(data.revision) }, key);
               }}
             >
-              领取并开始质检
+              {say("领取并开始质检", "Claim and start inspection")}
             </Action>
           )}
           <Link className="button" href="/wh/queue">{locale==="zh-CN"?"返回检查队列":"Inspection queue"}</Link>
           <Link className="button" href={`/wh/orders/${data.public_no}/inspect`}>
-            同单任务调度视图
+            {say("同单任务调度视图", "All tasks for this order")}
           </Link>
         </div>
       </div>
@@ -487,10 +538,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
               reason: selectedPointId ? `workbench_checkpoint:${selectedPointId}` : "workbench_selected",
             });
             setStatusMessage(
-              `已将服务端核验原件 ${evId} 通过媒体链路正式绑定到质检任务${selectedPointId ? ` (${selectedPointId})` : ""}。`,
+              say(`已将服务端核验原件 ${evId} 通过媒体链路正式绑定到质检任务${selectedPointId ? ` (${selectedPointId})` : ""}。`, `Linked verified original ${evId} to this task${selectedPointId ? ` (${selectedPointId})` : ""}.`),
             );
           } catch (err) {
-            setSaveError(err instanceof Error ? err.message : "Failed to link evidence to inspection task");
+            setSaveError(err instanceof Error ? err.message : say("无法将证据关联到本检查任务", "Failed to link evidence to inspection task"));
           }
         }}
         onOpenEditor={(evId, list) => {
@@ -521,10 +572,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
       <div className={`workbench-three-col ${layout.columns}`}>
         {/* LEFT COLUMN: Navigation, Scan-Switch, Sibling Samples & Instructions */}
         <div id="inspection-samples" className="wb-left-col" style={{ display: "grid", gap: 12 }}>
-          <Panel title="1. 同单样品与扫码切换" subtitle="支持扫码实时切换同单其他件号 / 尺码任务。">
+          <Panel title={say("1. 同单样品与扫码切换", "1. Scan and switch samples")} subtitle={say("支持扫码实时切换同单其他件号 / 尺码任务。", "Scan a sample on this order to open its inspection task.")}>
             <Form
               inline
-              label="扫码定位样品"
+              label={say("扫码定位样品", "Find sample")}
               run={async (f) => {
                 const hit = await request(
                   `/staff/inspection-tasks/lookup?${new URLSearchParams({
@@ -535,7 +586,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                 location.assign(`/wh/inspect/${hit.task_id}`);
               }}
             >
-              <Field name="item_scan" label="扫描实物条码 (如 S39204)" />
+              <Field name="item_scan" label={say("扫描实物条码 (如 S39204)", "Scan item barcode (e.g. S39204)")} />
             </Form>
             <div style={{ display: "grid", gap: 6, marginTop: 10 }}>
               {(Array.isArray(data.sibling_tasks) ? data.sibling_tasks : []).map((st: Row) => (
@@ -546,14 +597,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                   style={{ justifyContent: "space-between", display: "flex", textAlign: "left" }}
                 >
                   <span>
-                    {st.item_code ?? `位置 #${st.position ?? ""}`}
+                    {st.item_code ?? say(`位置 #${st.position ?? ""}`, `Position #${st.position ?? ""}`)}
                     {st.declared_fields?.size_label ? ` (${st.declared_fields.size_label})` : ""}
                     {st.location_code ? ` · ${st.location_code}` : ""}
                   </span>
                   <span>
-                    {st.done_count ?? 0}项
-                    {Number(st.issue_count ?? 0) > 0 ? ` · 异常${st.issue_count}` : ""}
-                    {Number(st.unack_instruction_count ?? 0) > 0 ? ` · 待确认指令${st.unack_instruction_count}` : ""}
+                    {st.done_count ?? 0}{say("项", " recorded")}
+                    {Number(st.issue_count ?? 0) > 0 ? say(` · 异常${st.issue_count}`, ` · Issues: ${st.issue_count}`) : ""}
+                    {Number(st.unack_instruction_count ?? 0) > 0 ? say(` · 待确认指令${st.unack_instruction_count}`, ` · Unread: ${st.unack_instruction_count}`) : ""}
                   </span>
                 </Link>
               ))}
@@ -561,16 +612,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
           </Panel>
 
           {((data.applied_instructions?.length ?? 0) > 0 || (data.pending_approved_instructions?.length ?? 0) > 0) && (
-            <Panel title="生效追加指令与必读确认" subtitle="未确认已读的追加指令将阻断提交复核。">
+            <Panel title={say("生效追加指令与必读确认", "Additional instructions")} subtitle={say("未确认已读的追加指令将阻断提交复核。", "Read and acknowledge all instructions before submitting for review.")}>
               {(data.applied_instructions ?? []).map((ai: Row) => (
                 <div key={String(ai.binding_id)} className="card" style={{ marginBottom: 8 }}>
                   <div className="row" style={{ justifyContent: "space-between" }}>
                     <strong className="code">{ai.instruction_public_no}</strong>
-                    <Tag tone={ai.acknowledged_at ? "green" : "red"}>{ai.acknowledged_at ? "已确认已读" : "待确认已读"}</Tag>
+                    <Tag tone={ai.acknowledged_at ? "green" : "red"}>{ai.acknowledged_at ? say("已确认已读", "Acknowledged") : say("待确认已读", "Acknowledgement required")}</Tag>
                   </div>
-                  <p className="small" style={{ margin: "6px 0" }}>
-                    {ai.staff_translation_text || ai.original_text}
-                  </p>
+                  <InstructionText row={ai}/>
                   {ai.spec_diff_summary && (
                     <div className="small muted">{JSON.stringify(ai.spec_diff_summary)}</div>
                   )}
@@ -586,22 +635,22 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                         reload();
                       }}
                     >
-                      确认已读该追加指令
+                      {say("确认已读该追加指令", "Acknowledge this instruction")}
                     </Action>
                   )}
                 </div>
               ))}
               {(data.pending_approved_instructions ?? []).map((pi: Row) => (
                 <div key={String(pi.id)} className="notice" style={{ marginTop: 6 }}>
-                  <strong>待应用指令 {pi.public_no}：</strong>
-                  <div className="small">{pi.staff_translation_text || pi.original_text}</div>
+                  <strong>{say("待应用指令", "Pending instruction")} {pi.public_no}</strong>
+                  <InstructionText row={pi}/>
                 </div>
               ))}
             </Panel>
           )}
 
           {data.customer_notes && (
-            <Panel title="客户订单备注">
+            <Panel title={say("客户订单备注", "Customer order notes")}>
               <p className="small" style={{ margin: 0 }}>{data.customer_notes}</p>
             </Panel>
           )}
@@ -623,16 +672,16 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         {/* IMPORTANT INVARIANT: ZERO numeric measurement <input> elements in this center column; right column is the single authoritative numeric input. */}
         <div id="inspection-reference" className="wb-center-col" style={{ display: "grid", gap: 12 }}>
           <Panel
-            title="2. 交互式标准测量点位图与参考区"
-            subtitle="点击图示量测点位，跳转并高亮第 3 区对应的实测录入框。"
+            title={say("2. 交互式标准测量点位图与参考区", "2. Measurement diagram and references")}
+            subtitle={say("点击图示量测点位，跳转并高亮第 3 区对应的实测录入框。", "Select a point to focus its input in section 3.")}
           >
             <div className="actions" style={{ marginBottom: 10 }}>
               {(
                 [
-                  ["diagram", "互动测量图 (SVG)"],
-                  ["spec", "尺码规格基准 (Spec)"],
-                  ["reference", "参考图/采购凭证"],
-                  ["camera", "机位预设与拍照提示"],
+                  ["diagram", say("互动测量图 (SVG)", "Measurement diagram")],
+                  ["spec", say("尺码规格基准 (Spec)", "Size specifications")],
+                  ["reference", say("参考图/采购凭证", "References / purchase records")],
+                  ["camera", say("机位预设与拍照提示", "Camera presets and tips")],
                 ] as const
               ).map(([tabKey, tabLabel]) => (
                 <button
@@ -657,7 +706,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                         className={activeViewKey === v.view_key ? "button sm primary" : "button sm"}
                         onClick={() => setActiveViewKey(String(v.view_key))}
                       >
-                        {v.label_zh ?? v.label_en ?? v.view_key}
+                        {(zh ? v.label_zh ?? v.label_en : v.label_en ?? v.label_zh) ?? v.view_key}
                       </button>
                     ))}
                   </div>
@@ -678,7 +727,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                       sanitizedView.ok ? (
                         <div className={layout.diagram} dangerouslySetInnerHTML={{ __html: sanitizedView.value.svg }} />
                       ) : (
-                        <div style={{ padding: 16, color: "#b91c1c" }}>SVG 视图安全校验失败：{sanitizedView.message}</div>
+                        <div style={{ padding: 16, color: "#b91c1c" }}>{say("SVG 视图安全校验失败：", "Diagram safety check failed: ")}{sanitizedView.message}</div>
                       )
                     ) : null}
                     <svg
@@ -691,7 +740,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                           : { width: "100%", maxHeight: 420, display: "block" }
                       }
                       role="img"
-                      aria-label={String(currentView.label_zh ?? "Interactive garment measurement SVG")}
+                      aria-label={String((zh ? currentView.label_zh : currentView.label_en) ?? say("互动测量图", "Interactive measurement diagram"))}
                     >
                       {!rawViewSvg && (
                         <rect x="20" y="20" width="360" height="460" rx="16" fill="#ffffff" stroke="#94a3b8" strokeDasharray="6 4" />
@@ -758,7 +807,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                     </svg>
                   </div>
                 ) : (
-                  <Empty>该品类暂未绑定多视图 SVG 测量模板；请在第 3 区录入实测项或查看尺码规格基准。</Empty>
+                  <Empty>{say("该品类暂未绑定多视图 SVG 测量模板；请在第 3 区录入实测项或查看尺码规格基准。", "No diagram is linked for this category. Enter results in section 3 or consult the size specifications.")}</Empty>
                 )}
 
                 {pointsState.length > 0 && (
@@ -772,11 +821,11 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                         onClick={() => focusRightCheck(String(ps.point_id), ps.check_key)}
                       >
                         <span>
-                          <strong className="code">{ps.point_id}</strong> {ps.name_zh} ({ps.name_en})
+                          <strong className="code">{ps.point_id}</strong> {zh ? ps.name_zh ?? ps.name_en : ps.name_en ?? ps.name_zh}
                         </span>
                         <span>
-                          目标 {ps.target_value ?? "仅实测"} {ps.actual_value != null ? `→ 实测 ${ps.actual_value}${ps.unit}` : "· 待测"}
-                          {ps.deviation != null ? ` (偏差 ${Number(ps.deviation) > 0 ? `+${ps.deviation}` : ps.deviation})` : ""}
+                          {say("目标", "Target")} {ps.target_value ?? say("仅实测", "Record only")} {ps.actual_value != null ? `→ ${say("实测", "Measured")} ${ps.actual_value}${ps.unit}` : say("· 待测", "· Pending")}
+                          {ps.deviation != null ? ` (${say("偏差", "Deviation")} ${Number(ps.deviation) > 0 ? `+${ps.deviation}` : ps.deviation})` : ""}
                         </span>
                       </button>
                     ))}
@@ -790,27 +839,27 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                 {data.resolved_spec ? (
                   <div>
                     <div className="small muted" style={{ marginBottom: 8 }}>
-                      规格版号 <strong className="code">{data.resolved_spec.spec_code} v{data.resolved_spec.version_no}</strong> · 模式{" "}
-                      <Tag tone="blue">{data.resolved_spec.evaluation_mode}</Tag> · 基准{" "}
-                      <span className="code">{data.resolved_spec.measurement_basis}</span> · 状态{" "}
+                      {say("规格版号", "Specification")} <strong className="code">{data.resolved_spec.spec_code} v{data.resolved_spec.version_no}</strong> · {say("模式", "Mode")}{" "}
+                      <Tag tone="blue">{data.resolved_spec.evaluation_mode}</Tag> · {say("基准", "Basis")}{" "}
+                      <span className="code">{data.resolved_spec.measurement_basis}</span> · {say("状态", "State")}{" "}
                       <span className="code">{data.resolved_spec.stretch_state}</span>
                     </div>
                     {data.resolved_spec.spec_mismatch_reason && (
                       <div className="notice" style={{ borderColor: "#d97706", color: "#92400e", marginBottom: 8 }}>
-                        尺码/SKU 规格未匹配：{String(data.resolved_spec.spec_mismatch_reason)}（样品尺码 {String(data.resolved_spec.item_size_label ?? "—")}），未做静默回退。
+                        {say("尺码或 SKU 规格未匹配，未套用其他规格", "No matching size or SKU; no substitute specification applied")}: {String(data.resolved_spec.spec_mismatch_reason)} · {say("样品尺码", "Sample size")} {String(data.resolved_spec.item_size_label ?? "—")}
                       </div>
                     )}
                     {(data.resolved_spec.rows ?? []).map((sr: Row, idx: number) => (
                       <div key={String(sr.row_id ?? idx)} className="card" style={{ marginBottom: 6 }}>
                         <strong>{sr.size_label} · {sr.point_code} ({sr.point_label})</strong>
                         <div className="small muted">
-                          方法：{sr.circumference_mode} · 目标：{sr.target_value ?? "仅记录实测"}{sr.unit ?? data.resolved_spec.unit} · 公差：+{sr.tolerance_plus ?? "—"} / -{sr.tolerance_minus ?? "—"}
+                          {say("方法", "Method")}: {sr.circumference_mode} · {say("目标", "Target")}: {sr.target_value ?? say("仅记录实测", "Record only")} {sr.unit ?? data.resolved_spec.unit} · {say("公差", "Tolerance")}: +{sr.tolerance_plus ?? "—"} / -{sr.tolerance_minus ?? "—"}
                         </div>
                       </div>
                     ))}
                   </div>
                 ) : (
-                  <Empty>未绑定结构化尺码规格版（当前按行项目公差配置或仅实测模式执行）。</Empty>
+                  <Empty>{say("未绑定结构化尺码规格版（当前按行项目公差配置或仅实测模式执行）。", "No size specification is linked. Use the line tolerances or record measurements only.")}</Empty>
                 )}
               </div>
             )}
@@ -819,12 +868,12 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
               <div style={{ display: "grid", gap: 8 }}>
                 {data.product_url && (
                   <div className="card">
-                    <strong>客户商品参考链接：</strong>
+                    <strong>{say("客户商品参考链接：", "Customer product link: ")}</strong>
                     <div className="small code">{String(data.product_url)}</div>
                   </div>
                 )}
                 {(data.reference_attachments ?? []).length === 0 ? (
-                  <Empty>该样品暂无客户附加参考图或尺码附件。</Empty>
+                  <Empty>{say("该样品暂无客户附加参考图或尺码附件。", "No customer reference images or size files for this sample.")}</Empty>
                 ) : (
                   (data.reference_attachments ?? []).map((ra: Row) => (
                     <div key={String(ra.id)} className="card">
@@ -843,16 +892,16 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
             {centerTab === "camera" && (
               <div style={{ display: "grid", gap: 8 }}>
                 <div className="notice small">
-                  当前已选推荐机位：<strong className="code">{data.active_camera_preset_code ?? "未指定"}</strong>。多手机机位实时推流与扫码联动控制将在 TASK-213 接入。
+                  {say("当前机位预设", "Camera preset")}: <strong className="code">{data.active_camera_preset_code ?? say("未指定", "Not selected")}</strong> · {say("请在上方拍摄控制台核对工位与在线设备。选择预设不会授予设备权限。", "Check the workstation and connected devices in the capture console above. Choosing a preset does not grant device access.")}
                 </div>
                 {cameraPresets.length === 0 ? (
-                  <Empty>该模板暂无配置机位预设，可在第 3 区附证据照片或按必拍视角执行拍摄。</Empty>
+                  <Empty>{say("该模板暂无配置机位预设，可在第 3 区附证据照片或按必拍视角执行拍摄。", "No camera presets for this template. Attach evidence in section 3 or capture the required angles.")}</Empty>
                 ) : (
                   cameraPresets.map((cp: Row) => (
                     <div key={String(cp.code)} className="card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                       <div>
-                        <strong>{cp.name_zh ?? cp.code}</strong> · <span className="code">{cp.code}</span>
-                        <div className="small muted">{cp.framing_notes_zh || cp.framing_notes_en || "按标准标尺平铺垂直拍摄"}</div>
+                        <strong>{(zh ? cp.name_zh : cp.name_en) ?? cp.code}</strong> · <span className="code">{cp.code}</span>
+                        <div className="small muted">{(zh ? cp.framing_notes_zh || cp.framing_notes_en : cp.framing_notes_en || cp.framing_notes_zh) || say("按标准标尺平铺垂直拍摄", "Lay the item flat against the standard ruler and photograph from above.")}</div>
                       </div>
                       <Action
                         primary={data.active_camera_preset_code === cp.code}
@@ -861,7 +910,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                           reload();
                         }}
                       >
-                        {data.active_camera_preset_code === cp.code ? "已激活" : "切换机位"}
+                        {data.active_camera_preset_code === cp.code ? say("已激活", "Active") : say("切换机位", "Switch preset")}
                       </Action>
                     </div>
                   ))
@@ -873,15 +922,15 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
 
         {/* RIGHT COLUMN: Single Authoritative Inspection Input, Offline Autosave Queue, I18N10 Translation & Exceptions */}
         <div id="inspection-results" className="wb-right-col" style={{ display: "grid", gap: 12 }}>
-          <Panel title="3. 实测录入、复测与双语发现台（唯一数据录入区）" subtitle="回车保存当前检查项并自动聚焦下一待录项。">
+          <Panel title={say("3. 实测录入、复测与双语发现台（唯一数据录入区）", "3. Results, rechecks and bilingual findings")} subtitle={say("回车保存当前检查项并自动聚焦下一待录项。", "Press Enter in a measurement field to save and move to the next open check.")}>
             <div className="actions" style={{ justifyContent: "space-between", marginBottom: 8 }}>
               <div className="actions">
                 {(
                   [
-                    ["all", "全部"],
-                    ["pending", "待测"],
-                    ["issue", "异常/复测"],
-                    ["done", "已录"],
+                    ["all", say("全部", "All")],
+                    ["pending", say("待测", "Pending")],
+                    ["issue", say("异常/复测", "Recheck")],
+                    ["done", say("已录", "Recorded")],
                   ] as const
                 ).map(([fk, fl]) => (
                   <button
@@ -896,7 +945,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
               </div>
               {offlineStore.pending.length > 0 && (
                 <Action primary run={flushOfflineQueue}>
-                  同步离线队列 ({offlineStore.pending.length})
+                  {say("同步离线队列", "Sync offline records")} ({offlineStore.pending.length})
                 </Action>
               )}
             </div>
@@ -909,7 +958,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
               });
               return (
                 <div key={String(m.id)} style={{ marginBottom: 14 }}>
-                  <h3 style={{ margin: "4px 0 8px" }}>{m.id === "main" ? data.item_code ?? "实物主体" : m.code}</h3>
+                  <h3 style={{ margin: "4px 0 8px" }}>{m.id === "main" ? data.item_code ?? say("实物主体", "Main sample") : m.code}</h3>
                   {compChecks.map((c: Row, idxInComp: number) => {
                     const rowKey = `${m.id}:${c.key}`;
                     const attempts = (data.results ?? []).filter((r: Row) => r.item_key === c.key && r.component === m.id);
@@ -955,11 +1004,11 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                           <div>
-                            <strong>{c.method_zh && locale === "en-US" ? c.label : c.zh ?? c.label}</strong>{" "}
+                            <strong>{zh ? c.zh ?? c.label : c.label ?? c.zh}</strong>{" "}
                             {c.functional_test_group && <span className="small muted">{locale === "zh-CN" ? `测试组 ${c.functional_test_group}` : `Test group ${c.functional_test_group}`}</span>}
                             <span className="small muted code">{c.method_zh ? c.unit : `(${c.key}${c.unit ? `, ${c.unit}` : ""})`}</span>
                           </div>
-                          <Tag tone={TOLERANCE_TAGS[tolStatus] ?? "gray"}>{tolStatus}</Tag>
+                          <Tag tone={TOLERANCE_TAGS[tolStatus] ?? "gray"}>{formatStateLabel(tolStatus)}</Tag>
                         </div>
 
                         {c.method_zh && <p className="small muted">{locale === "zh-CN" ? c.method_zh : c.method}</p>}
@@ -970,8 +1019,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                           : (locale === "zh-CN" ? "必须附实物原件照片" : "Original item photo required")}</p>}
                         {pointState && (
                           <div className="small muted" style={{ marginTop: 4 }}>
-                            目标：{pointState.target_value ?? "仅记录实测"} · 范围：[{pointState.min ?? "—"} ~ {pointState.max ?? "—"}] ·{" "}
-                            偏差：{pointState.deviation != null ? pointState.deviation : "—"} · 证据图：{pointState.evidence_count ?? 0} 张
+                            {say("目标", "Target")}: {pointState.target_value ?? say("仅记录实测", "Record only")} · {say("范围", "Range")}: [{pointState.min ?? "—"} ~ {pointState.max ?? "—"}] ·{" "}
+                            {say("偏差", "Deviation")}: {pointState.deviation != null ? pointState.deviation : "—"} · {say("证据图", "Evidence photos")}: {pointState.evidence_count ?? 0}
                           </div>
                         )}
 
@@ -981,16 +1030,16 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                               <select
                                 value={currentStatus}
                                 onChange={(e) => setDraftStatuses((prev) => ({ ...prev, [rowKey]: e.target.value }))}
-                                aria-label={`状态 ${c.key}`}
+                                aria-label={say(`状态 ${c.key}`, `Status ${c.key}`)}
                               >
-                                <option value="RECORDED">已测记录 (RECORDED)</option>
+                                <option value="RECORDED">{say("已测记录", "Measured / recorded")}</option>
                                 {!visualCheck && <>
-                                  <option value="OBSERVED_ISSUE">观察到瑕疵 (OBSERVED_ISSUE)</option>
-                                  <option value="NOT_OBSERVED">未发现异常 (NOT_OBSERVED)</option>
-                                  <option value="NOT_TESTED">未检测 (NOT_TESTED)</option>
-                                  <option value="NOT_APPLICABLE">不适用 (NOT_APPLICABLE)</option>
+                                  <option value="OBSERVED_ISSUE">{say("观察到瑕疵", "Defect observed")}</option>
+                                  <option value="NOT_OBSERVED">{say("未发现异常", "No issue observed")}</option>
+                                  <option value="NOT_TESTED">{say("未检测", "Not tested")}</option>
+                                  <option value="NOT_APPLICABLE">{say("不适用", "Not applicable")}</option>
                                 </>}
-                                <option value="BLOCKED">受阻 (BLOCKED)</option>
+                                <option value="BLOCKED">{say("受阻", "Blocked")}</option>
                               </select>
 
                               {currentStatus === "RECORDED" && visualCheck && <textarea
@@ -1007,7 +1056,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                   }}
                                   type={c.type === "number" ? "number" : "text"}
                                   step={c.type === "number" ? "0.1" : undefined}
-                                  placeholder={c.unit ? `输入实测值 (${c.unit})` : "输入结果"}
+                                  placeholder={c.unit ? say(`输入实测值 (${c.unit})`, `Measurement (${c.unit})`) : say("输入结果", "Enter result")}
                                   value={currentVal}
                                   onChange={(e) => setDraftValues((prev) => ({ ...prev, [rowKey]: e.target.value }))}
                                   onKeyDown={(e) => {
@@ -1094,15 +1143,15 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                   value={draftSeverities[rowKey] ?? "attention"}
                                   onChange={(e) => setDraftSeverities((prev) => ({ ...prev, [rowKey]: e.target.value }))}
                                 >
-                                  <option value="attention">一般关注 (attention)</option>
-                                  <option value="material_issue">实质缺陷 (material_issue)</option>
-                                  <option value="uncertain">存疑待复核 (uncertain)</option>
+                                  <option value="attention">{say("一般关注", "Needs attention")}</option>
+                                  <option value="material_issue">{say("实质缺陷", "Material defect")}</option>
+                                  <option value="uncertain">{say("存疑待复核", "Uncertain, review needed")}</option>
                                 </select>
                                 {Array.isArray(c.parts) && c.parts.length > 0 && (
                                   <select
                                     value={draftParts[rowKey] ?? String(c.parts[0])}
                                     onChange={(e) => setDraftParts((prev) => ({ ...prev, [rowKey]: e.target.value }))}
-                                    aria-label={`部位编码 ${c.key}`}
+                                    aria-label={say(`部位编码 ${c.key}`, `Part ${c.key}`)}
                                   >
                                     {c.parts.map((p: string) => (
                                       <option key={p} value={p}>{p}</option>
@@ -1115,7 +1164,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                             {["NOT_TESTED", "NOT_APPLICABLE", "BLOCKED"].includes(currentStatus) && (
                               <input
                                 type="text"
-                                placeholder="请说明未测/不适用/受阻客观原因"
+                                placeholder={say("请说明未测/不适用/受阻客观原因", "Explain why this check is unavailable or blocked")}
                                 value={draftReasons[rowKey] ?? ""}
                                 onChange={(e) => setDraftReasons((prev) => ({ ...prev, [rowKey]: e.target.value }))}
                               />
@@ -1124,7 +1173,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                             <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                               <input
                                 type="text"
-                                placeholder="中文现场客观备注 (I18N10 原文)"
+                                placeholder={say("现场客观备注（中文原文）", "On-site observations in Chinese")}
                                 value={draftNotesZh[rowKey] ?? String(latestResult?.details?.note_zh ?? "")}
                                 onChange={(e) => setDraftNotesZh((prev) => ({ ...prev, [rowKey]: e.target.value }))}
                                 style={{ flex: 1 }}
@@ -1135,13 +1184,13 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                   checked={Boolean(draftUncertain[rowKey])}
                                   onChange={(e) => setDraftUncertain((prev) => ({ ...prev, [rowKey]: e.target.checked }))}
                                 />
-                                存疑复测
+                                {say("存疑复测", "Recheck required")}
                               </label>
                             </div>
 
                             <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                               <label className="button sm" style={{ cursor: "pointer" }}>
-                                附证据照片{(draftEvidenceIds[rowKey]?.length ?? 0) > 0 ? ` (${draftEvidenceIds[rowKey]!.length})` : ""}
+                                {say("附证据照片", "Attach evidence photo")}{(draftEvidenceIds[rowKey]?.length ?? 0) > 0 ? ` (${draftEvidenceIds[rowKey]!.length})` : ""}
                                 <input
                                   type="file"
                                   accept="image/jpeg,image/png,image/webp,image/heic"
@@ -1171,7 +1220,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                 disabled={savingKey === rowKey}
                                 run={() => saveSingleCheck(String(m.id), c, attempts.length, nextFocusKey)}
                               >
-                                {savingKey === rowKey ? "保存中…" : "保存实测 (Enter)"}
+                                {savingKey === rowKey ? say("保存中…", "Saving…") : say("保存实测 (Enter)", "Save result (Enter)")}
                               </Action>
                             </div>
                           </div>
@@ -1193,23 +1242,23 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                         {latestResult && (
                           <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px dashed #cbd5e1" }}>
                             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                              <strong className="small">I18N10 英文报告预译对照</strong>
+                              <strong className="small">{say("英文报告译文核对", "English report translation")}</strong>
                               <Tag tone={activeTranslation?.status === "confirmed" ? "green" : activeTranslation?.status === "failed" ? "red" : "blue"}>
-                                {activeTranslation ? `${activeTranslation.status} · v${activeTranslation.version}` : "未翻译"}
+                                {activeTranslation ? `${formatStateLabel(activeTranslation.status)} · v${activeTranslation.version}` : say("未翻译", "Not translated")}
                               </Tag>
                             </div>
                             <div className="small muted" style={{ marginTop: 4 }}>
-                              已写入报告英文：{String(latestResult.details?.note_en ?? activeTranslation?.translated_text ?? "暂无")}
+                              {say("报告英文译文：", "Report wording: ")}{String(latestResult.details?.note_en ?? activeTranslation?.translated_text ?? say("暂无", "None yet"))}
                             </div>
                             {activeTranslation && !activeTranslation.fact_check_passed && (
                               <div className="small" style={{ color: "#b45309", marginTop: 2 }}>
-                                事实校验提醒：{JSON.stringify(activeTranslation.fact_check_issues)}
+                                {say("事实校验提醒：", "Check the following facts: ")}{JSON.stringify(activeTranslation.fact_check_issues)}
                               </div>
                             )}
                             <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
                               <input
                                 type="text"
-                                placeholder="编辑 / 校对客观英文描述"
+                                placeholder={say("编辑 / 校对客观英文描述", "Edit or proofread the English findings")}
                                 value={translationEdits[String(latestResult.id)] ?? String(activeTranslation?.translated_text ?? "")}
                                 onChange={(e) =>
                                   setTranslationEdits((prev) => ({ ...prev, [String(latestResult.id)]: e.target.value }))
@@ -1231,7 +1280,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                   reload();
                                 }}
                               >
-                                AI 预译
+                                {say("AI 预译", "Draft with AI")}
                               </Action>
                               <Action
                                 primary
@@ -1254,7 +1303,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                   reload();
                                 }}
                               >
-                                确认英文译文
+                                {say("确认英文译文", "Confirm translation")}
                               </Action>
                             </div>
                           </div>
@@ -1270,20 +1319,20 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
           {canReviewScope && (paidScopeBlocked || Boolean(data.line_attributes?.paid_scope_proofs?.length)) &&
             <PaidScopeRecovery key={id} taskId={id} refresh={reload}/>}
           {/* WK-02 Workbench Exception Drawer */}
-          <Panel title="WK-02 质检异常上报与阻断追踪" subtitle="无法检测、量具校验异常或破损阻塞需登记并解决后方可提交复核。">
+          <Panel title={say("质检异常上报与阻断追踪", "Inspection exceptions and holds")} subtitle={say("无法检测、量具校验异常或破损阻塞需登记并解决后方可提交复核。", "Log checks that cannot proceed, calibration issues or damage. Resolve open exceptions before review.")}>
             {(data.task_exceptions ?? []).map((ex: Row) => (
               <div key={String(ex.id)} className="card" style={{ marginBottom: 8 }}>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <strong className="code">{ex.exception_type}</strong>
+                  <strong>{formatStateLabel(ex.exception_type)}</strong>
                   <Tag tone={ex.status === "resolved" ? "green" : ex.status === "escalated" ? "yellow" : "red"}>
-                    {ex.status}
+                    {formatStateLabel(ex.status)}
                   </Tag>
                 </div>
                 <p className="small" style={{ margin: "4px 0" }}>{ex.note_zh}</p>
                 {ex.status !== "resolved" && (
                   <Form
                     inline
-                    label="解决异常"
+                    label={say("解决异常", "Resolve exception")}
                     run={async (f) => {
                       await request(`/staff/inspection-tasks/${id}/exceptions/${String(ex.id)}/resolve`, "POST", {
                         resolution_note: text(f, "resolution_note"),
@@ -1291,14 +1340,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                       reload();
                     }}
                   >
-                    <Field name="resolution_note" label="填写处理说明后关闭异常" />
+                    <Field name="resolution_note" label={say("填写处理说明后关闭异常", "Resolution notes")} />
                   </Form>
                 )}
               </div>
             ))}
 
             <Form
-              label="登记工作台异常"
+              label={say("登记工作台异常", "Report exception")}
               run={async (f) => {
                 await request(`/staff/inspection-tasks/${id}/exceptions`, "POST", {
                   exception_type: text(f, "exception_type"),
@@ -1311,26 +1360,26 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
             >
               <Select
                 name="exception_type"
-                label="异常分类"
+                label={say("异常分类", "Exception category")}
                 choices={[
-                  { id: "uninspectable", label: "无法检验 (uninspectable)" },
-                  { id: "missing_spec_or_tolerance", label: "缺规格/公差 (missing_spec_or_tolerance)" },
-                  { id: "tool_calibration_issue", label: "量具校准问题 (tool_calibration_issue)" },
-                  { id: "late_evidence_conflict", label: "到货凭证冲突 (late_evidence_conflict)" },
-                  { id: "sample_damage_discovered", label: "发现样品破损 (sample_damage_discovered)" },
-                  { id: "destructive_test_blocked", label: "破坏性测试受阻 (destructive_test_blocked)" },
-                  { id: "other", label: "其他 (other)" },
+                  { id: "uninspectable", label: formatStateLabel("uninspectable") },
+                  { id: "missing_spec_or_tolerance", label: formatStateLabel("missing_spec_or_tolerance") },
+                  { id: "tool_calibration_issue", label: formatStateLabel("tool_calibration_issue") },
+                  { id: "late_evidence_conflict", label: formatStateLabel("late_evidence_conflict") },
+                  { id: "sample_damage_discovered", label: formatStateLabel("sample_damage_discovered") },
+                  { id: "destructive_test_blocked", label: formatStateLabel("destructive_test_blocked") },
+                  { id: "other", label: formatStateLabel("other") },
                 ]}
               />
-              <Field name="check_key" label="关联检查项代码（选填）" required={false} />
-              <Field name="note_zh" label="异常客观情况描述" />
+              <Field name="check_key" label={say("关联检查项代码（选填）", "Related check code (optional)")} required={false} />
+              <Field name="note_zh" label={say("异常情况描述（中文原文）", "Describe the exception in Chinese")} />
               <Select
                 name="escalate_to_ticket"
-                label="是否同时升级客诉工单"
+                label={say("是否同时创建内部处理工单", "Open a support case?")}
                 value="no"
                 choices={[
-                  { id: "no", label: "仅任务内阻塞跟踪" },
-                  { id: "yes", label: "同步创建内部处理工单" },
+                  { id: "no", label: say("仅任务内阻塞跟踪", "Track within this task only") },
+                  { id: "yes", label: say("同步创建内部处理工单", "Also open a support case") },
                 ]}
               />
             </Form>
@@ -1353,7 +1402,6 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
             {photoSlotError && <p className="notice error" role="alert">{photoSlotError}</p>}
             {(data.commercial_photo_slots as Row[]).map((slot,index) => {
               const delivered = (data.commercial_photo_evidence as Row[]).some(photo => photo.code === slot.code);
-              const zh = locale === "zh-CN";
               return <div className="card flat stack-xs" key={slot.code}>
                 <strong>{index + 1}. {zh ? slot.zh : slot.en}</strong>
                 {slot.detail && <p>{slot.detail}</p>}
@@ -1381,14 +1429,16 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
               </div>;
             })}
           </Panel>}
-          <Panel title="提交复核完整度门禁">
-            {completeness.ok ? (
-              <div className="notice">所有必测项、证据图、追加指令已读确认与阻断异常均已齐备。</div>
+          <Panel title={say("提交复核前检查", "Ready for review?")}>
+            {offlineStore.pending.length > 0 && <p role="status">{say("离线记录尚未同步。请先联网同步，再提交复核。", "Sync offline records before submitting for review.")}</p>}
+            {openExceptions.length > 0 && <p role="status">{say("请先处理未关闭的异常", "Resolve open exceptions before submission")}: {openExceptions.length}</p>}
+            {completeness.ok && openExceptions.length === 0 && offlineStore.pending.length === 0 ? (
+              <div className="notice">{say("所有必测项、证据图、追加指令已读确认与阻断异常均已齐备。", "Required checks, photos and acknowledgements are complete. No blocking exceptions remain.")}</div>
             ) : (
               <div style={{ display: "grid", gap: 4, marginBottom: 8 }}>
                 {(completeness.missing ?? []).map((m: Row, i: number) => (
                   <div key={i} className="small" style={{ color: "#b91c1c" }}>
-                    • [{m.kind}] {m.label}: {m.hint}
+                    • [{formatStateLabel(m.kind)}] {zh ? m.label_zh ?? m.label : m.label}: {zh ? m.hint_zh ?? m.hint : m.hint}
                   </div>
                 ))}
               </div>
@@ -1401,7 +1451,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                 reload();
               }}
             >
-              提交至复核队列 (SUBMITTED)
+              {say("提交至复核队列", "Submit for review")}
             </Action>
           </Panel>
         </div>
@@ -1411,26 +1461,27 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
 }
 
 export function OrderInspectionRouter({ orderRef, actor }: { orderRef: string; actor: Row }) {
+  const { say, formatStateLabel } = useInspectionLabels();
   const { data, error, reload } = useLoad(`/staff/orders/${encodeURIComponent(orderRef)}/inspection`);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 
   if (error) return <ErrorBlock error={error} />;
-  if (!data) return <div className="panel">正在加载订单质检工作台调度…</div>;
+  if (!data) return <div className="panel">{say("正在加载订单质检工作台调度…", "Loading inspection tasks…")}</div>;
 
   const tasks: Row[] = Array.isArray(data.tasks) ? data.tasks : [];
   const activeTaskId = selectedTaskId ?? (data.recommended_task_id ? String(data.recommended_task_id) : tasks[0] ? String(tasks[0].id) : null);
 
   if (!activeTaskId) {
     return (
-      <Panel title={`订单 ${data.order?.public_no ?? orderRef} 质检调度`} subtitle="当前订单尚未编译有效质检任务。">
-        <Action run={async () => { reload(); }}>刷新状态</Action>
+      <Panel title={say(`订单 ${data.order?.public_no ?? orderRef} 质检调度`, `Inspections for order ${data.order?.public_no ?? orderRef}`)} subtitle={say("当前订单尚未编译有效质检任务。", "No inspection tasks have been generated for this order.")}>
+        <Action run={async () => { reload(); }}>{say("刷新状态", "Refresh")}</Action>
       </Panel>
     );
   }
 
   return (
     <div style={{ display: "grid", gap: 12 }}>
-      <Panel title={`订单 ${data.order?.public_no ?? orderRef} · 多任务切换索引 (${tasks.length} 项)`}>
+      <Panel title={say(`订单 ${data.order?.public_no ?? orderRef} · 多任务切换索引 (${tasks.length} 项)`, `Order ${data.order?.public_no ?? orderRef} · Inspection tasks (${tasks.length})`)}>
         <div className="actions" style={{ flexWrap: "wrap" }}>
           {tasks.map((t: Row) => (
             <button
@@ -1439,7 +1490,7 @@ export function OrderInspectionRouter({ orderRef, actor }: { orderRef: string; a
               className={String(t.id) === activeTaskId ? "button sm primary" : "button sm"}
               onClick={() => setSelectedTaskId(String(t.id))}
             >
-              {t.item_code ?? `位置 #${t.expected_position ?? ""}`} · {formatStateLabel(String(t.state))} · 已录 {t.done_count ?? 0}
+              {t.item_code ?? say(`位置 #${t.expected_position ?? ""}`, `Position #${t.expected_position ?? ""}`)} · {formatStateLabel(String(t.state))} · {say("已录", "Recorded")} {t.done_count ?? 0}
             </button>
           ))}
         </div>

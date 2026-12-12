@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
+import { useLocale } from "./locale-context";
 import { useEffect, useState } from "react";
-import { Action, checked, CodeButton, Empty, ErrorBlock, Field, Form, MediaButton, ModalDrawer, Panel, Photo, request, Select, StaffObjectDrawer, type StaffObjectTarget, stamp, Table, Tag, text, upload, useLoad, usd, type Row } from "./ui";
+import { Action, checked, CodeButton, Empty, ErrorBlock, Field, Form, MediaButton, ModalDrawer, Panel, Photo, request, Select, StaffObjectDrawer, type StaffObjectTarget, stamp, Table, Tag, text, upload, useLoad, useWorkspaceStamp, usd, type Row } from "./ui";
 import { StatusBanner, WarehouseItemLifecycleTags } from "./admin-labels";
 
 const zones:Record<string,string>={
@@ -537,6 +538,7 @@ export function StocktakeReviewAndIncidentPanel() {
 }
 
 export function StorageMove({path="/wh/storage",actor}:{path?:string;actor?:Row}) {
+  const zh=useLocale().locale==="zh-CN";
   const stocktakeId=path.startsWith("/wh/stocktakes/")?path.slice("/wh/stocktakes/".length).toLowerCase():null;
   const stocktakePath=path==="/wh/stocktakes"||stocktakeId!==null;
   const [filterItem,setFilterItem]=useState("");
@@ -575,11 +577,11 @@ export function StorageMove({path="/wh/storage",actor}:{path?:string;actor?:Row}
   if(stocktakePath) {
     return <>
       <div className="page-head row">
-        <div><h1>库存盘点与差异核销</h1>
-          <p className="muted">按仓区或全仓创建盘点快照，支持扫码实盘与主管独立复核；历史原始差异、批准调整及事故冻结永久留痕。</p></div>
+        <div><h1>{zh?"库存盘点与差异核销":"Stocktakes and reconciliation"}</h1>
+          <p className="muted">{zh?"按仓区或全仓创建盘点快照，支持扫码实盘与主管独立复核；历史原始差异、批准调整及事故冻结永久留痕。":"Count by zone or warehouse. Scan physical items and route discrepancies for independent review. The original count, adjustments and holds remain on record."}</p></div>
         <div className="head-actions">
-          {stocktakeId!==null&&<Link className="button" href="/wh/stocktakes">全部盘点任务</Link>}
-          <Link className="button" href="/wh/storage">库位移转</Link>
+          {stocktakeId!==null&&<Link className="button" href="/wh/stocktakes">{zh?"全部盘点任务":"All stocktakes"}</Link>}
+          <Link className="button" href="/wh/storage">{zh?"库位移转":"Move items"}</Link>
         </div>
       </div>
       <StocktakeWorkspace key={path} actor={actor} stocktakeId={stocktakeId}/>
@@ -741,19 +743,26 @@ export function StorageMove({path="/wh/storage",actor}:{path?:string;actor?:Row}
 }
 
 function StocktakeWorkspace({actor,stocktakeId}:{actor?:Row;stocktakeId:string|null}) {
+  const zh=useLocale().locale==="zh-CN";
+  const say=(cn:string,en:string)=>zh?cn:en;
+  const zoneLabels:Record<string,string>=zh?zones:{
+    receiving:"Receiving",queue:"Awaiting inspection",inspecting:"In inspection",post_inspection:"After inspection",
+    reference:"Reference samples",unmatched:"Unclaimed",quarantine:"Quarantine",
+  };
+  const displayTime=useWorkspaceStamp();
   const detail=stocktakeId!==null;
   const {data,error,reload}=useLoad(detail?"/staff/stocktakes?"+new URLSearchParams({id:stocktakeId}):"/staff/stocktakes");
   // useLoad retains the last successful body on a reload error. Never show that
   // body (or the most recent count) in place of an unavailable snapshot.
-  if(error) return <Panel title={detail?"无法打开此盘点任务":"暂时无法读取盘点任务"}>
+  if(error) return <Panel title={detail?say("无法打开此盘点任务","Cannot open this stocktake"):say("暂时无法读取盘点任务", "Unable to load stocktakes")}>
     <ErrorBlock error={error}/>
-    {detail&&<p>记录不存在或不在当前仓库权限内时，不会打开其他盘点单。</p>}
-    <Action run={async()=>reload()}>重新读取</Action>
+    {detail&&<p>{say("记录不存在或不在当前仓库权限内时，不会打开其他盘点单。", "If the record is missing or outside your warehouse access, no other stocktake will be opened.")}</p>}
+    <Action run={async()=>reload()}>{say("重新读取", "Retry")}</Action>
   </Panel>;
-  if(!data) return <Panel title="库存盘点"><p>正在读取盘点快照…</p></Panel>;
+  if(!data) return <Panel title={say("库存盘点", "Stocktake")}><p>{say("正在读取盘点快照…", "Loading stocktake snapshot…")}</p></Panel>;
   const rows:Row[]=data.rows??[];
   const active=detail&&rows.length===1&&rows[0].id===stocktakeId?rows[0]:null;
-  if(detail&&!active) return <Panel title="无法打开此盘点任务"><Empty>未找到与通知一致的盘点快照，请核对任务或仓库权限。</Empty></Panel>;
+  if(detail&&!active) return <Panel title={say("无法打开此盘点任务","Cannot open this stocktake")}><Empty>{say("未找到与通知一致的盘点快照，请核对任务或仓库权限。", "This snapshot does not match the notification. Check the task and warehouse access.")}</Empty></Panel>;
   const activeItems:Row[]=active?.items??[];
   const canCreateOrScan=Boolean(actor?.roles?.some((r:string)=>["receiver","warehouse_admin","super_admin"].includes(r)));
   const canApproveStocktake=Boolean(actor?.roles?.some((r:string)=>["warehouse_admin","super_admin"].includes(r)));
@@ -762,13 +771,13 @@ function StocktakeWorkspace({actor,stocktakeId}:{actor?:Row;stocktakeId:string|n
   const pending=activeItems.filter(needsScan).length;
   const investigating=activeItems.filter(i=>i.state==="investigating").length;
   const frozen=investigating+activeItems.filter(i=>i.state==="recount_required"&&i.adjustment_id&&!i.approved_by).length;
-  const statusLabel=(state:string)=>state==="in_progress"?"盘点中":state==="submitted"?"待主管复核":state==="approved"?"已完成归档":state;
-  const entryLabels:Record<string,string>={matched:"核对相符",missing:"实物缺失",relocated:"发现错位",found:"实物寻回",concurrent_movement_recount:"盘点期间发生移位，已触发重盘"};
-  if(!detail) return <Panel title="盘点任务列表与扫码作业">
-    <p className="muted">按仓区或权限内全部仓库创建快照。打开指定盘点单后扫码、提交或复核，历史通知可直接打开原单。</p>
+  const statusLabel=(state:string)=>state==="in_progress"?say("盘点中", "In progress"):state==="submitted"?say("待主管复核", "Awaiting supervisor review"):state==="approved"?say("已完成归档", "Closed and archived"):state;
+  const entryLabels:Record<string,string>={matched:say("核对相符", "Matched"),missing:say("实物缺失", "Missing"),relocated:say("发现错位", "Wrong location"),found:say("实物寻回", "Recovered"),concurrent_movement_recount:say("盘点期间发生移位，已触发重盘", "Moved during the count. Recount required.")};
+  if(!detail) return <Panel title={say("盘点任务列表与扫码作业", "Stocktakes and scanning")}>
+    <p className="muted">{say("按仓区或权限内全部仓库创建快照。打开指定盘点单后扫码、提交或复核，历史通知可直接打开原单。", "Start by zone or include all authorized warehouses. Open the exact snapshot from the list or its notification to scan, submit or review.")}</p>
     <div className="ops-columns">
       <div>
-        {canCreateOrScan?<Form label="创建盘点任务" run={async f=>{
+        {canCreateOrScan?<Form label={say("创建盘点任务", "Start a stocktake")} run={async f=>{
           const zoneVal=text(f,"zone");
           const res=await request("/staff/stocktakes","POST",{
             ...(zoneVal?{zone:zoneVal}:{}),
@@ -776,42 +785,42 @@ function StocktakeWorkspace({actor,stocktakeId}:{actor?:Row;stocktakeId:string|n
           });
           location.assign("/wh/stocktakes/"+encodeURIComponent(res.id));
         }}>
-          <Select label="仓区范围（留空为权限内全部在库实物）" name="zone" required={false} choices={zoneChoices}/>
-          <Field label="盘点备注" name="note" required={false}/>
-        </Form>:<Empty>当前角色无盘点创建权限。</Empty>}
+          <Select label={say("仓区范围（留空为权限内全部在库实物）", "Zone (leave blank for all items you can access)")} name="zone" required={false} choices={zoneChoices.map(({id})=>({id,label:zoneLabels[id]}))}/>
+          <Field label={say("盘点备注", "Stocktake notes")} name="note" required={false}/>
+        </Form>:<Empty>{say("当前角色无盘点创建权限。", "Your role cannot start a stocktake.")}</Empty>}
       </div>
       <div className="stack">
-        <strong>最近盘点任务</strong>
-        <Table headers={["盘点单 / 快照时间","范围 / 发起人","实物 / 差异","状态"]} rows={rows.map(st=>[
-          <div className="cell-stack" key="id"><Link href={"/wh/stocktakes/"+encodeURIComponent(st.id)}>盘点 #{st.id.slice(0,8)}</Link><small>{stamp(st.snapshot_at)}</small></div>,
-          <div className="cell-stack" key="scope"><span>{zones[st.scope?.zone]??"指定范围"} · {st.scope?.location_ids?.length??0} 个库位</span><small>{st.operator_name}</small>{st.scope?.note&&<small>{st.scope.note}</small>}</div>,
-          `${st.items.length} 件 / ${st.original_discrepancy_count} 件`,
+        <strong>{say("最近盘点任务", "Recent stocktakes")}</strong>
+        <Table headers={[say("盘点单 / 快照时间", "Stocktake / snapshot"),say("范围 / 发起人", "Scope / started by"),say("实物 / 差异", "Items / discrepancies"),say("状态", "Status")]} rows={rows.map(st=>[
+          <div className="cell-stack" key="id"><Link href={"/wh/stocktakes/"+encodeURIComponent(st.id)}>{say("盘点","Stocktake")} #{st.id.slice(0,8)}</Link><small>{displayTime(st.snapshot_at)}</small></div>,
+          <div className="cell-stack" key="scope"><span>{zoneLabels[st.scope?.zone]??say("指定范围","Selected scope")} · {st.scope?.location_ids?.length??0} {say("个库位","bins")}</span><small>{st.operator_name}</small>{st.scope?.note&&<small>{st.scope.note}</small>}</div>,
+          say(`${st.items.length} 件 / ${st.original_discrepancy_count} 件`, `${st.items.length} / ${st.original_discrepancy_count}`),
           <Tag key="state">{statusLabel(st.state)}</Tag>,
-        ])} empty="尚无盘点任务。"/>
+        ])} empty={say("尚无盘点任务。", "No stocktakes yet.")}/>
       </div>
     </div>
   </Panel>;
   if(!active) return null;
-  return <Panel title="盘点快照与扫码作业">
+  return <Panel title={say("盘点快照与扫码作业", "Stocktake snapshot and scans")}>
         <div className="stack">
           <div className="row" style={{justifyContent:"space-between"}}>
             <div>
-              <strong className="code">盘点 #{active.id.slice(0,8)}</strong> · <Tag>{statusLabel(active.state)}</Tag> · 发起人 {active.operator_name??"—"}{active.approved_by_name?` · 审批人 ${active.approved_by_name}`:""}
+              <strong className="code">{say("盘点","Stocktake")} #{active.id.slice(0,8)}</strong> · <Tag>{statusLabel(active.state)}</Tag> · {say("发起人","Started by")} {active.operator_name??"—"}{active.approved_by_name?say(` · 审批人 ${active.approved_by_name}`, ` · Approved by ${active.approved_by_name}`):""}
               <p className="muted">
-                快照时间：{stamp(active.snapshot_at)} · 总数 {activeItems.length}
-                {" / "}当前相符 {activeItems.filter(i=>i.state==="matched").length}
-                {" / "}原始发现差异 {active.original_discrepancy_count??activeItems.filter(i=>i.state==="investigating"||i.state==="adjusted"||Boolean(i.adjustment_id)).length}
-                {" / "}已批准调账 {active.approved_adjustment_count??activeItems.filter(i=>i.state==="adjusted"||Boolean(i.approved_by)).length}
-                {" / "}未决冻结 {frozen}
-                {active.state==="in_progress"&&` / 待扫码或重盘 ${pending}`}
+                {say("快照时间","Snapshot")}: {displayTime(active.snapshot_at)} · {say("总数","Total")} {activeItems.length}
+                {" / "}{say("当前相符","Matched")} {activeItems.filter(i=>i.state==="matched").length}
+                {" / "}{say("原始发现差异","Original discrepancies")} {active.original_discrepancy_count??activeItems.filter(i=>i.state==="investigating"||i.state==="adjusted"||Boolean(i.adjustment_id)).length}
+                {" / "}{say("已批准调账","Approved adjustments")} {active.approved_adjustment_count??activeItems.filter(i=>i.state==="adjusted"||Boolean(i.approved_by)).length}
+                {" / "}{say("未决冻结","On hold")} {frozen}
+                {active.state==="in_progress"&&say(` / 待扫码或重盘 ${pending}`, ` / To scan or recount: ${pending}`)}
               </p>
             </div>
-            <Action run={async()=>reload()}>刷新盘点快照</Action>
+            <Action run={async()=>reload()}>{say("刷新盘点快照", "Refresh snapshot")}</Action>
           </div>
-          <p>{zones[active.scope?.zone]??"指定范围"} · {active.scope?.location_ids?.length??0} 个库位{active.scope?.note&&` · ${active.scope.note}`}</p>
-          {active.recount_reason&&<div className="notice">上次退回原因：{active.recount_reason}</div>}
-          {active.approval_reason&&<p>复核结论：{active.approval_reason}</p>}
-          {(active.state==="in_progress"||(active.state==="submitted"&&investigating>0))&&canCreateOrScan&&<Form key={active.state} label={active.state==="submitted"?"登记寻回并保留复核":"录入盘点结果"} run={async f=>{
+          <p>{zoneLabels[active.scope?.zone]??say("指定范围","Selected scope")} · {active.scope?.location_ids?.length??0} {say("个库位","bins")}{active.scope?.note&&` · ${active.scope.note}`}</p>
+          {active.recount_reason&&<div className="notice">{say("上次退回原因：", "Last recount reason: ")}{active.recount_reason}</div>}
+          {active.approval_reason&&<p>{say("复核结论：", "Review decision: ")}{active.approval_reason}</p>}
+          {(active.state==="in_progress"||(active.state==="submitted"&&investigating>0))&&canCreateOrScan&&<Form key={active.state} label={active.state==="submitted"?say("登记寻回并保留复核", "Record recovery and keep review open"):say("录入盘点结果", "Record count")} run={async f=>{
             const raw=text(f,"item_code");
             const loc=text(f,"actual_location");
             await request(`/staff/stocktakes/${active.id}/scan`,"POST",{
@@ -823,49 +832,49 @@ function StocktakeWorkspace({actor,stocktakeId}:{actor?:Row;stocktakeId:string|n
             reload();
           }}>
             <div className="grid two">
-              <Field label="扫码或输入实物编号" name="item_code"/>
-              <Select label="盘点结果" name="status" choices={active.state==="submitted"?[{id:"found",label:"寻回解冻"}]:[
-                {id:"matched",label:"账实相符 (matched)"},
-                {id:"missing",label:"缺失冻结 (missing)"},
-                {id:"relocated",label:"错位 (relocated)"},
-                {id:"found",label:"寻回解冻 (found)"},
+              <Field label={say("扫码或输入实物编号", "Scan or enter an item code")} name="item_code"/>
+              <Select label={say("盘点结果", "Count result")} name="status" choices={active.state==="submitted"?[{id:"found",label:say("寻回解冻", "Recovered in original bin")}]:[
+                {id:"matched",label:say("账实相符", "Matched")},
+                {id:"missing",label:say("缺失冻结", "Missing: place on hold")},
+                {id:"relocated",label:say("错位", "Found in another bin")},
+                {id:"found",label:say("寻回解冻", "Recovered in original bin")},
               ]}/>
             </div>
             <div className="grid two">
-              <Field label="实盘库位码（错位、重盘核对或原位寻回时必填）" name="actual_location" required={active.state==="submitted"}/>
-              <Field label="差异说明" name="note" required={false}/>
+              <Field label={say("实盘库位码（错位、重盘核对或原位寻回时必填）", "Actual bin (required for relocation, recount or recovery)")} name="actual_location" required={active.state==="submitted"}/>
+              <Field label={say("差异说明", "Discrepancy notes")} name="note" required={false}/>
             </div>
           </Form>}
-          {active.state==="in_progress"&&canCreateOrScan&&<Form label="提交盘点结果（有差异自动转主管复核）" submitDisabled={pending>0} run={async f=>{
+          {active.state==="in_progress"&&canCreateOrScan&&<Form label={say("提交盘点结果（有差异自动转主管复核）", "Submit count for review if discrepancies remain")} submitDisabled={pending>0} run={async f=>{
             await request(`/staff/stocktakes/${active.id}/submit`,"POST",{reason:text(f,"reason")});
             reload();
           }}>
-            {pending>0?<div className="notice">仍有 {pending} 件待扫码或重盘，核对后方可提交。</div>:
-              investigating>0?<Field label="差异原因与复核依据" name="reason"/>:<p>无未决差异，提交后将归档。</p>}
+            {pending>0?<div className="notice">{say(`仍有 ${pending} 件待扫码或重盘，核对后方可提交。`,`Items to scan or recount before submission: ${pending}.`)}</div>:
+              investigating>0?<Field label={say("差异原因与复核依据", "Reason and supporting evidence")} name="reason"/>:<p>{say("无未决差异，提交后将归档。", "No discrepancies remain. Submitting will archive this count.")}</p>}
           </Form>}
           {active.state==="submitted"&&(
             canApproveStocktake?(
               isSelfOperator
-                ?<div className="notice">该盘点由当前账号发起/提交，按职责分离须由另一名仓库主管（warehouse_admin / super_admin）复核批准。</div>
+                ?<div className="notice">{say("你参与了发起、提交或差异申请，须由另一名有权限的主管独立复核。", "You started, submitted or requested an adjustment to this count. Another authorized supervisor must review it.")}</div>
                 :<div className="card">
-                  <strong>主管盘点差异独立复核（T102）</strong>
-                  <Form label="提交复核结论" run={async f=>{
+                  <strong>{say("主管独立复核差异", "Independent discrepancy review")}</strong>
+                  <Form label={say("提交复核结论", "Submit decision")} run={async f=>{
                     await request(`/staff/stocktakes/${active.id}/approve`,"POST",{
                       decision:text(f,"decision"),
                       reason:text(f,"reason"),
                     });
                     reload();
                   }}>
-                    <Select label="复核决定" name="decision" value="approve" choices={[
-                      {id:"approve",label:"批准库存位置/盘点调整"},
-                      {id:"recount",label:"退回重新复盘 (recount)"},
+                    <Select label={say("复核决定", "Review decision")} name="decision" value="approve" choices={[
+                      {id:"approve",label:say("批准库存位置/盘点调整", "Approve inventory adjustments")},
+                      {id:"recount",label:say("退回重盘", "Return for recount")},
                     ]}/>
-                    <Field label="复核结论与处理说明" name="reason"/>
+                    <Field label={say("复核结论与处理说明", "Decision and reasons")} name="reason"/>
                   </Form>
                 </div>
-            ):<div className="notice">盘点已提交，等待仓库主管独立复核批准。</div>
+            ):<div className="notice">{say("盘点已提交，等待仓库主管独立复核批准。", "Submitted. An independent supervisor must review this count.")}</div>
           )}
-          <Table headers={["实物编号","客户 / 订单","品名 / 款号","快照库位","实盘 / 调整库位","盘点与调账留痕","依据说明"]} rows={activeItems.map((it:Row)=>[
+          <Table headers={[say("实物编号", "Item code"),say("客户 / 订单", "Customer / order"),say("品名 / 款号", "Product / style"),say("快照库位", "Snapshot bin"),say("实盘 / 调整库位", "Counted / adjusted bin"),say("盘点与调账留痕", "Count and adjustments"),say("依据说明", "Supporting notes")]} rows={activeItems.map((it:Row)=>[
             <Link key="ic" className="code" href={`/wh/samples/${encodeURIComponent(it.item_code)}`}>{it.item_code}</Link>,
             <div key="co" className="cell-stack">
               <span className="code">{it.receiving_code??"—"}</span>
@@ -877,23 +886,23 @@ function StocktakeWorkspace({actor,stocktakeId}:{actor?:Row;stocktakeId:string|n
             </div>,
             <span key="ex" className="code">{it.expected_location_code??"—"}</span>,
             <div key="ac" className="cell-stack">
-              <span className="code">{it.actual_location_code??(it.state==="adjusted"?"确认缺失（未在库）":"—")}</span>
-              {it.live_location_code&&<small className="muted">现库位 {it.live_location_code}</small>}
+              <span className="code">{it.actual_location_code??(it.state==="adjusted"?say("确认缺失（未在库）", "Confirmed missing"):"—")}</span>
+              {it.live_location_code&&<small className="muted">{say("现库位","Current bin")} {it.live_location_code}</small>}
             </div>,
             <div key="st" className="cell-stack">
               <Tag tone={it.state==="investigating"?"red":it.state==="adjusted"||(active.state==="in_progress"&&needsScan(it))?"yellow":"green"}>
-                {it.state==="adjusted"?"已批准差异调账":it.state==="investigating"?"差异冻结调查中":it.state==="pending"?"待扫码":active.state==="in_progress"&&needsScan(it)?(it.adjustment_id?"冻结中，待重盘":"请按现库位重盘"):"账实相符"}
+                {it.state==="adjusted"?say("已批准差异调账", "Adjustment approved"):it.state==="investigating"?say("差异冻结调查中", "On hold for investigation"):it.state==="pending"?say("待扫码", "Awaiting scan"):active.state==="in_progress"&&needsScan(it)?(it.adjustment_id?say("冻结中，待重盘", "On hold for recount"):say("请按现库位重盘", "Recount at current bin")):say("账实相符","Matched")}
               </Tag>
-              {it.approved_by_name&&<small className="muted">审批：{it.approved_by_name}</small>}
+              {it.approved_by_name&&<small className="muted">{say("审批","Approved by")}: {it.approved_by_name}</small>}
             </div>,
             <div key="evidence" className="cell-stack">
               {it.adjustment_reason&&<span>{it.adjustment_reason}</span>}
               {Array.isArray(it.evidence)&&it.evidence.map((e:Row,n:number)=><small key={n}>
-                {stamp(e.at)} · {entryLabels[e.event??e.status]??"盘点记录"}{e.note&&` · ${e.note}`}
+                {displayTime(e.at)} · {entryLabels[e.event??e.status]??say("盘点记录", "Count record")}{e.note&&` · ${e.note}`}
               </small>)}
               {!it.adjustment_reason&&!it.evidence?.length&&"—"}
             </div>,
-          ])} empty="该盘点范围下无在库实物。"/>
+          ])} empty={say("该盘点范围下无在库实物。", "No items were in stock for this scope.")}/>
         </div>
   </Panel>;
 }

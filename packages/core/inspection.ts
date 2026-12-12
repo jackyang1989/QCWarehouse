@@ -308,6 +308,8 @@ export type MissingCompletenessItem = {
   code:string;
   label:string;
   hint:string;
+  label_zh?:string;
+  hint_zh?:string;
 };
 
 export async function evaluateCompleteness(
@@ -355,10 +357,12 @@ export async function evaluateCompleteness(
     if (t.compiled_modules?.includes("M02") && frozenModuleCoverage(t.line_attributes,"M02") &&
       !purchasedMeasurement(t.line_attributes,t.commercial_snapshot)) {
       missing.push({sample_id:members[0]?.code ?? "main",component:"main",kind:"measurement",code:"M02",
+        label_zh:"已付量测范围",hint_zh:"提交前须根据原订单恢复已购量测点位。",
         label:"Paid measurement scope",hint:"Recover the purchased point list from the original order before submission."});
     }
     if (t.compiled_modules?.includes("M10") && frozenModuleCoverage(t.line_attributes,"M10") && !assignedCommercialVideos(t).length) {
       missing.push({sample_id:members[0]?.code ?? "main",component:"main",kind:"video",code:"M10",
+        label_zh:"已付录像范围",hint_zh:"提交前须根据原订单恢复已购录像分段要求。",
         label:"Paid video scope",hint:"Recover the purchased clip instructions from the original order before submission."});
     }
   }
@@ -366,6 +370,7 @@ export async function evaluateCompleteness(
   const deliveredPhotos = photoSlots.length && t.id ? commercialPhotoEvidence(await loadCommercialPhotos(db,[t.id]), photoSlots) : [];
   for (const slot of photoSlots.filter(slot => !deliveredPhotos.some(photo => photo.code === slot.code))) {
     missing.push({ sample_id:members[0]?.code ?? "main", component:"main", kind:"photo", code:slot.code, label:slot.en,
+      label_zh:slot.zh,hint_zh:`须归档已购专项照片的原件：${slot.zh}。`,
       hint:`Missing purchased original photo: ${slot.en}.` });
   }
 
@@ -375,6 +380,7 @@ export async function evaluateCompleteness(
     ? commercialVideoDeliveries(videoSlots,await loadCommercialVideoEvidence(db,[t.id])) : [];
   for (const slot of videoSlots.filter(slot => !deliveredVideo.some(clip => clip.code === slot.code))) {
     missing.push({sample_id:members[0]?.code ?? "main",component:"main",kind:"video",code:slot.code,
+      label_zh:slot.demonstration,hint_zh:"须归档本段已核验的视频原件。",
       label:slot.demonstration,hint:"Archive a verified original for this purchased video clip."});
   }
   const groupedChecks = groupCheckModules(t);
@@ -384,6 +390,7 @@ export async function evaluateCompleteness(
       if (!count) continue;
       if (members.filter(member=>groupCheckApplies(module,member)).length !== count) {
         missing.push({sample_id:members[0]?.code ?? "main",component:"main",kind:"exception",code:module,
+          label_zh:"对比组加项分配",hint_zh:`实物分配数量须与已购 ${module} 数量一致。`,
           label:"Paid group allocation",hint:"The allocated physical samples must match this purchased module count."});
       }
     }
@@ -399,6 +406,7 @@ export async function evaluateCompleteness(
       const attempts=allResults.filter(r=>r.component===member.id && r.item_key===c.key);
       const finalResult=attempts.find(r=>r.is_final);
       const itemKind=c.type==="number"?"measurement":"observation";
+      const label_zh=c.zh||c.label;
       const visualCheck = visualChecks.get(c.key);
       const validVisualResult = !visualCheck || Boolean(finalResult?.status === "RECORDED" &&
         typeof finalResult.typed_value === "string" && finalResult.typed_value.trim() &&
@@ -411,6 +419,9 @@ export async function evaluateCompleteness(
           kind:itemKind,
           code:c.key,
           label:c.label,
+          label_zh, hint_zh:finalResult?.status==="BLOCKED"
+            ?`须先解决 ${member.code} 的受阻检查项再提交。`
+            :`请完成 ${member.code} 的这项检查。`,
           hint:finalResult?.status==="BLOCKED"
             ?`Blocked check ${c.label} (${member.code}) must be resolved before submission.`
             :`Complete ${c.label} for ${member.code}.`,
@@ -427,6 +438,7 @@ export async function evaluateCompleteness(
             kind:"measurement",
             code:c.key,
             label:c.label,
+            label_zh, hint_zh:`${member.code} 须使用 ${c.unit} 记录。`,
             hint:`Unit for ${c.label} (${member.code}) must be ${c.unit}.`,
           });
         }
@@ -439,6 +451,7 @@ export async function evaluateCompleteness(
             kind:"measurement",
             code:c.key,
             label:c.label,
+            label_zh, hint_zh:`${member.code} 须至少记录 ${template.measurement_policy.attempts} 次实测。`,
             hint:`Record at least ${template.measurement_policy.attempts} measurement attempts for ${c.label} (${member.code}).`,
           });
         } else if(threshold!==undefined && recordedAttempts.length===2) {
@@ -450,6 +463,7 @@ export async function evaluateCompleteness(
               kind:"measurement",
               code:c.key,
               label:c.label,
+              label_zh, hint_zh:`${member.code} 两次实测相差 ${diff}${c.unit??""}，超过阈值 ${threshold}${c.unit??""}，须进行第三次实测。`,
               hint:`Two attempts for ${c.label} (${member.code}) differ by ${diff}${c.unit??""} (> ${threshold}${c.unit??""}); a 3rd attempt is required.`,
             });
           }
@@ -467,6 +481,7 @@ export async function evaluateCompleteness(
               kind:"measurement",
               code:c.key,
               label:c.label,
+              label_zh, hint_zh:`${member.code} 三次实测两两相差均超过 ${threshold}${c.unit??""}，须说明测量存疑原因。`,
               hint:`All 3 attempts for ${c.label} (${member.code}) exceed threshold ${threshold}${c.unit??""}; an uncertain measurement note is required.`,
             });
           }
@@ -481,6 +496,7 @@ export async function evaluateCompleteness(
             kind:"photo",
             code:c.key,
             label:c.label,
+            label_zh, hint_zh:`请附上 ${member.code} 的异常实拍证据。`,
             hint:`Attach evidence photo for observed issue on ${c.label} (${member.code}).`,
           });
         }
@@ -492,6 +508,7 @@ export async function evaluateCompleteness(
             kind:"observation",
             code:c.key,
             label:c.label,
+            label_zh, hint_zh:`请描述在 ${member.code} 上观察到的异常。`,
             hint:`Describe the observed issue for ${c.label} (${member.code}).`,
           });
         }
@@ -503,6 +520,7 @@ export async function evaluateCompleteness(
           kind:"photo",
           code:c.key,
           label:c.label,
+          label_zh, hint_zh:`请附上 ${member.code} 的必需证据照片。`,
           hint:`Attach required evidence photo for ${c.label} (${member.code}).`,
         });
       }
@@ -520,6 +538,7 @@ export async function evaluateCompleteness(
           kind:"photo",
           code:shot.code,
           label:shot.name,
+          label_zh:shot.zh||shot.name,hint_zh:`请补拍 ${member.code} 的必拍视角 ${shot.code}。`,
           hint:`Missing required shot ${shot.name} (${shot.code}) for ${member.code}.`,
         });
       }
@@ -536,6 +555,7 @@ export async function evaluateCompleteness(
           kind:"order_photo",
           code,
           label:code,
+          label_zh:code,hint_zh:`请补拍对比组合照 ${code}。`,
           hint:`Missing comparison group shot ${code}.`,
         });
       }
@@ -558,6 +578,7 @@ export async function evaluateCompleteness(
         kind:"instruction_ack",
         code:ub.instruction_public_no,
         label:`Acknowledge ${ub.instruction_public_no}`,
+        label_zh:`追加指令 ${ub.instruction_public_no}`,hint_zh:"提交本任务前请确认已读。",
         hint:`Confirm you have read applied instruction ${ub.instruction_public_no} before submitting this task.`,
       });
     }
@@ -578,6 +599,7 @@ export async function evaluateCompleteness(
         kind:"exception",
         code:ex.exception_type,
         label:ex.exception_type,
+        label_zh:"阻断异常",hint_zh:`请先解决阻断异常：${ex.note_zh}`,
         hint:`Resolve blocking workbench exception (${ex.exception_type}): ${ex.note_zh}`,
       });
     }
@@ -594,6 +616,7 @@ export async function evaluateCompleteness(
           kind:"exception",
           code:"incomparable_blocked",
           label:"incomparable_blocked",
+          label_zh:"对比组不可比",hint_zh:compAssess.incomparability_reason||"当前对比组已标记为不可比，不能提交。",
           hint:compAssess.incomparability_reason||"Comparison group is marked incomparable and blocked from submission.",
         });
       }
