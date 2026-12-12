@@ -967,3 +967,67 @@ test("T59-6: revoked during creation stores the merchant fact but never returns 
   assert.equal(mockSessions.size,before+1);
   assert.equal((await pool.query("SELECT 1 FROM idempotency_keys WHERE scope=$1 AND response::text LIKE $2",["secondary-checkout:"+statement.id,"%"+token+"%"])).rowCount,0);
 });
+
+async function interruptedSignedCheckout() {
+  const ob=(await financeStaff.client.fetch("/staff/billing/obligations",{
+    org_id:custA.orgId,purpose:"packing_handling",amount_cents:497,merchant_instance_id:merchantAId,
+    legal_entity_id:leAId,description_en:"Isolated reservation recovery",description_zh:"未提交预留恢复",
+  },"POST",201)).body;
+  const {statement}=(await custA.client.fetch("/me/billing/statements",{obligation_ids:[ob.id]},"POST",201)).body;
+  const issue=async()=> {
+    const r=(await custA.client.fetch(`/me/billing/statements/${statement.id}/payment-links`,{purpose:"statement_checkout"},"POST",201)).body;
+    return {id:r.link.id,token:String(r.payment_url).split("/pay/")[1]!};
+  };
+  const first=await issue();
+  const revoke=()=>custA.client.fetch(`/me/billing/payment-links/${first.id}/revoke`,{reason:"Customer withdrew link"});
+  const pay=(token:string)=>publicRequest(`/public/pay/${token}/checkout`,{
+    method:"POST",body:{provider:"stripe"},ip:"198.51.100.169",
+  });
+  const account=()=>custA.client.fetchRaw(`/me/billing/statements/${statement.id}/checkout`,{provider:"stripe"});
+  const rows=async()=> (await pool.query(`SELECT id,state,provider_ref,checkout_stop_reason,
+    provider_data ? 'checkout_submitted_at' AS submitted FROM billing_payment_intents WHERE statement_id=$1 ORDER BY created_at`,[statement.id])).rows;
+  return {first,issue,revoke,pay,account,rows};
+}
+
+test("T59-7: only a never dispatched reservation on an inactive link can move to a valid link or its customer",async()=>{
+  const {transaction}=await import("../packages/db");
+  const {initiatePublicPaymentLinkCheckout}=await import("../packages/core/payment-links");
+  for(const source of ["customer","new_link"]) {
+    const f=await interruptedSignedCheckout();
+    const before=mockSessions.size,key=randomUUID();
+    const phase=(expected?:string)=>transaction(db=>initiatePublicPaymentLinkCheckout(db,f.first.token,
+      {provider:"stripe"},key,sha256("isolated signed flow"),undefined,expected));
+    const reserved=await phase(); // process stopped after the real authorization + reservation commit
+    assert.equal(mockSessions.size,before);
+    assert.equal((await f.account()).status,409,"Active original link is not abandoned");
+    const replacement=source==="customer"?null:await f.issue();
+    if(!replacement)await f.revoke();
+    const result=replacement?await f.pay(replacement.token):await f.account();
+    assert.equal(result.status,200,JSON.stringify(result.body));
+    const [old,current]=await f.rows();
+    assert.equal(old.id,reserved.intent.id);
+    assert.equal(old.checkout_stop_reason,"unsubmitted_link_inactive");
+    assert.equal(old.state,"canceled");
+    assert(!old.submitted && !old.provider_ref);
+    assert(current.provider_ref && current.submitted && old.id!==current.id);
+    await assert.rejects(()=>phase(old.id),(err: {code:string})=>err.code=== (replacement?"PAYMENT_LINK_SUPERSEDED":"PAYMENT_LINK_REVOKED"));
+    assert.equal((await f.pay(f.first.token)).status,409);
+    assert.equal(mockSessions.size,before+1);
+    assert.equal((await f.rows()).length,2);
+  }
+});
+
+test("T59-8: revocation after dispatch never releases an unknown creation to another link or the customer",async()=>{
+  const f=await interruptedSignedCheckout();
+  const before=mockSessions.size;
+  afterAcceptedCheckout=async()=>{throw new Error("Synthetic lost response")};
+  assert.equal((await f.pay(f.first.token)).status,503);
+  await f.revoke();
+  const replacement=await f.issue();
+  assert.equal((await f.pay(replacement.token)).status,409);
+  assert.equal((await f.account()).status,409);
+  const rows=await f.rows();
+  assert.equal(rows.length,1);
+  assert(rows[0].submitted && !rows[0].provider_ref && rows[0].state==="requires_payment");
+  assert.equal(mockSessions.size,before+1);
+});

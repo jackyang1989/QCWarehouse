@@ -1246,12 +1246,34 @@ export async function initiateSecondaryStatementCheckout(
             AND n.source_ref_type IN ('dispatch_pack_freight','dispatch_pack_material_handling')))
       )) LIMIT 1`,[st.id,orgId]);
   guard(!unknown.rowCount,"CHECKOUT_UNAVAILABLE","Confirm the previous checkout with the original merchant before paying.",409);
-  const existingOpen = (
+  let existingOpen: Record<string,unknown> | undefined = (
     await db.query<Record<string, unknown>>(
       `SELECT * FROM billing_payment_intents WHERE statement_id = $1 AND state IN ('requires_payment', 'processing') LIMIT 1 FOR UPDATE`,
       [st.id],
     )
   ).rows[0];
+  // Only a fresh, separately authorized request can release an abandoned
+  // *local* reservation. Dispatch commits its marker before leaving the same
+  // org/statement/intent locks. An unknown outcome is never a non-submission.
+  if (!options?.expectedIntentId && existingOpen?.provider === "stripe" && !existingOpen.provider_ref) {
+    const released = await db.query(`
+      UPDATE billing_payment_intents p SET state='canceled',checkout_stop_reason='unsubmitted_link_inactive',
+        provider_data=provider_data-'checkout_request_enc',updated_at=now()
+      WHERE p.id=$1 AND p.org_id=$2 AND p.statement_id=$3 AND p.provider='stripe'
+        AND p.state='requires_payment' AND p.provider_ref IS NULL AND p.provider_payment_intent_id IS NULL
+        AND NOT p.confirmed_by_server AND p.provider_data ? 'checkout_request_enc'
+        AND NOT (p.provider_data ?| ARRAY['checkout_submitted_at','checkout_lease_until','checkout_url'])
+        AND EXISTS (SELECT 1 FROM billing_payment_links l
+          WHERE l.id::text=p.provider_data->>'checkout_link_id' AND l.org_id=p.org_id
+            AND l.statement_id=p.statement_id AND l.id IS DISTINCT FROM $4::uuid
+            AND (l.state IN ('revoked','superseded','expired') OR (l.state='active' AND l.expires_at<=clock_timestamp()))
+          FOR UPDATE)`,[existingOpen.id,orgId,st.id,options?.sourceLinkId ?? null]);
+    if (released.rowCount) {
+      await audit(db,actor,"secondary_unsubmitted_link_released","billing_payment_intent",String(existingOpen.id),
+        {statement_id:st.id});
+      existingOpen=undefined;
+    }
+  }
   // Never turn a stale request, a switched channel or a final read into
   // authorization for a replacement. An idempotency receipt stores no URL.
   const boundKey = st.id + ":" + idempotencyKey;
