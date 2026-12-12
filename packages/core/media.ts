@@ -9,6 +9,9 @@ import { canReadCasePhoto } from "./tickets";
 import { pendingIntakeClaimSql } from "./intake";
 import { assertNoUnsafeLiveFallback } from "./storage-hub";
 import { readLegacyCompatibleBinary } from "./media-center";
+import { resolveScopedWarehouses } from "./label-templates";
+import { computeEffectiveStaffPermissions } from "./rbac-admin";
+import { evaluateOutboundJobReleaseEligibility } from "./outbound-packing";
 
 export const mediaKindSchema = z.enum([
   "intake_outer",
@@ -484,6 +487,49 @@ export async function authorizeMediaRead(db: DB, actor: Actor, id: string) {
     captured_at: Date | null;
     uploaded_by: string | null;
   }>(db, "select * from media_assets where id=$1 and status='ready'", [id]);
+
+  // An external shipping label is not an ordinary warehouse item label.
+  // Enforce its active warehouse and payment hold even on direct media reads.
+  if (m.shipment_id && ["label_photo", "dispatch"].includes(m.kind)) {
+    const corrections = (await db.query<{warehouse_id:string|null; org_id:string; shipment_id:string}>(
+      `SELECT d.warehouse_id, r.org_id, r.shipment_id FROM waybill_correction_requests r
+       LEFT JOIN outbound_carton_dispatches d ON d.id=r.dispatch_id
+         AND d.org_id=r.org_id AND d.shipment_id=r.shipment_id
+       WHERE r.shipment_id=$2 AND $1=ANY(r.evidence_ids)`, [id,m.shipment_id])).rows;
+    if (corrections.length) {
+      guard(actor.kind==="staff" && actor.roles.some(r=>r==="super_admin"||r==="warehouse_admin"),
+        "NOT_FOUND","Photo not found.",404);
+      const scope = await resolveScopedWarehouses(db,actor);
+      guard(corrections.every(r=>r.org_id===m.org_id && r.shipment_id===m.shipment_id &&
+        (actor.roles.includes("super_admin") || (r.warehouse_id && (!scope || scope.includes(r.warehouse_id))))),
+        "NOT_FOUND","Photo not found.",404);
+      // The normal media rules remain in force for evidence reused elsewhere.
+    }
+  }
+  if (m.org_id && ["label_photo", "attachment", "dispatch"].includes(m.kind)) {
+    const links = (await db.query<{ warehouse_id:string; org_id:string; job_id:string; voucher:boolean; shipped:boolean }>(
+      `SELECT warehouse_id, org_id, job_id, $1=ANY(cost_voucher_media_ids) voucher,
+        dispatch_state IN ('handed_over','return_received') shipped
+       FROM outbound_carton_dispatches
+       WHERE $1=ANY(external_label_media_ids) OR $1=ANY(cost_voucher_media_ids)`, [id])).rows;
+    if (links.length) {
+      guard(actor.kind==="staff","NOT_FOUND","Photo not found.",404);
+      const permitted = new Set((await computeEffectiveStaffPermissions(db, actor)).permissions);
+      const scope = await resolveScopedWarehouses(db, actor);
+      for (const link of links) {
+        const allowed = link.voucher
+          ? permitted.has("finance.read_cost_profit") || permitted.has("logistics.cost_read")
+          : permitted.has("logistics.dispatch") || permitted.has("logistics.handover");
+        guard(allowed && m.org_id===link.org_id && (!scope || scope.includes(link.warehouse_id)),
+          "NOT_FOUND", "Photo not found.", 404);
+        if (!link.voucher && !link.shipped) {
+          const eligibility = await evaluateOutboundJobReleaseEligibility(db, link.job_id);
+          guard(eligibility.eligible, "NOT_FOUND", "Photo not found.", 404);
+        }
+      }
+      return m;
+    }
+  }
 
   if (m.kind === "attachment" && (await canReadCasePhoto(db, actor, id))) {
     return m;

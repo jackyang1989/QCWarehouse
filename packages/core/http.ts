@@ -193,7 +193,7 @@ import { archiveCustomerAddress, archiveCustomerAddressSchema, createCustomerAdd
 import { chargeReceipt, checkout, demoPay, orderPayment, orderRefundPayments, refundApprove, refundReject, refundRequest, resolvePaymentDispute, stripeEvent, verifyStripeWithContext } from "./payments";
 import { getMerchantInstanceImpact, listMerchantInstanceObligations, listPaymentMerchantInstances, purgeExpiredRawWebhookPayloads, reconcileByMerchant, reconcileByMerchantCsv, reconcileByMerchantFilterSchema, revokeMerchantInstanceSecret, revokeMerchantSecretSchema, saveMerchantInstanceSecret, saveMerchantSecretSchema, switchPrimaryMerchantInstance, switchPrimaryMerchantSchema, testMerchantInstanceConnection, transitionPaymentMerchantSchema, transitionPaymentMerchantStatus } from "./payment-merchants";
 import { adminCustomerDetail, adminCustomerFilters, adminCustomersList, adminDisposalDetail, adminDispositionsOverview, adminIncidentDetail, adminInspectionTaskDetail, adminInspectionsOverview, adminPaymentDetail, adminPaymentListFilters, adminPaymentsList, adminRefundDetail, adminRefundListFilters, adminRefundsList, adminStorageLocationDetail } from "./admin-reads";
-import { approveTrackingTranslation, correctCustomerParcelTracking, correctStaffTracking, customerParcelContext, providerCallback, refreshTracking, submitTrackingTranslation, tracking, trackingAdmin, trackingMonitor, updateTrackingAlert, verificationState, verifyTracking } from "./logistics";
+import { approveTrackingTranslation, correctCustomerParcelTracking, correctStaffTracking, reviewWaybillCorrection, customerParcelContext, providerCallback, refreshTracking, submitTrackingTranslation, tracking, trackingAdmin, trackingMonitor, updateTrackingAlert, verificationState, verifyTracking } from "./logistics";
 import {
   cancelExternalCartonBooking,
   correctOutboundShipmentWaybill,
@@ -1960,6 +1960,10 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     revision:revSchema,carrier_code:z.string().min(1).max(40),tracking_no:z.string().min(5).max(80),
     reason:z.string().trim().min(4).max(1000),evidence_ids:z.array(idSchema).optional(),phone:z.string().max(30).optional()
   }),(db,a,b)=>correctStaffTracking(db,a,idSchema.parse(staffCorrect[1]),b,hash(getCookie(req,"session"))));
+  const correctionReview=path.match(/^\/staff\/tracking\/([a-f0-9-]{36})\/corrections\/([a-f0-9-]{36})\/review$/i);
+  if(correctionReview && method==="POST") return extraWrite(req,path,actor,z.object({
+    revision:revSchema,decision:z.enum(["approve","reject"]),note:z.string().trim().min(4).max(1000),confirmed:z.boolean().optional()
+  }),(db,a,b)=>reviewWaybillCorrection(db,a,idSchema.parse(correctionReview[1]),idSchema.parse(correctionReview[2]),b,hash(getCookie(req,"session"))));
   const staffTranslation=path.match(/^\/staff\/tracking\/([a-f0-9-]{36})\/translations$/i);
   if(staffTranslation && method==="POST") return extraWrite(req,path,actor,z.object({
     tracking_event_id:idSchema,source_hash:z.string().min(8).max(128),text_en:z.string().trim().min(2).max(2000)
@@ -5554,7 +5558,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return json(await transaction(db=>listCustomerOutboundShipments(db,actorRequired(actor))));
   }
   if(path==="/staff/packing/jobs" && method==="GET") {
-    return json(await transaction(db=>listStaffPickPackJobs(db,actorRequired(actor),{
+    return privateJson(await transaction(db=>listStaffPickPackJobs(db,actorRequired(actor),{
+      reference:url.searchParams.get("reference")||undefined,
       status:url.searchParams.get("status")||undefined,
       warehouse_id:url.searchParams.get("warehouse_id")||undefined,
     })));
@@ -5603,7 +5608,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   // PKG-9 Wave 66 (TASK-225 · E563–E568) Manual CaiNiao Dispatch, Per-Carton Scan Handover, Costs & Returns
   const packCaiNiaoSheetRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/cainiao-sheet$/i);
   if(packCaiNiaoSheetRoute && method==="GET") {
-    return json(await transaction(db=>getManualCaiNiaoDispatchSheet(db,actorRequired(actor),idSchema.parse(packCaiNiaoSheetRoute[1]))));
+    return privateJson(await transaction(db=>getManualCaiNiaoDispatchSheet(db,actorRequired(actor),idSchema.parse(packCaiNiaoSheetRoute[1]))));
   }
   const packCartonWaybillRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/cartons\/([a-f0-9-]{36})\/waybill$/i);
   if(packCartonWaybillRoute && method==="POST") {

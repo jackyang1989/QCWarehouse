@@ -188,6 +188,7 @@ export const reopenRepackSchema = z.object({
 export const listPickPackJobsSchema = z.object({
   status: z.string().trim().max(40).optional(),
   warehouse_id: z.string().uuid().optional(),
+  reference: z.string().trim().min(1).max(100).optional(),
 });
 
 function mapExitChannelToLegacyAction(
@@ -993,7 +994,15 @@ function sanitizeCostRow<T extends Record<string, unknown>>(row: T, includeCost:
   return copy;
 }
 
-async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includeCost: boolean, includeReview = false) {
+// Packing and the address release action have separate permissions. The
+// gated shipping sheet is the only source of paste-ready staff contact data.
+function packingSummary(job: Record<string, unknown>) {
+  const summary = { ...job };
+  delete summary.destination_snapshot;
+  return summary;
+}
+
+async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includeCost: boolean, includeReview = false, customer = false) {
   const jobId = String(jobRow.id);
   const batchId = String(jobRow.dispatch_batch_id);
 
@@ -1154,8 +1163,14 @@ async function loadJobFullDetail(db: DB, jobRow: Record<string, unknown>, includ
     )
   ).rows;
 
+  if (!customer && quote?.snapshot && typeof quote.snapshot === "object") {
+    const snapshot = { ...quote.snapshot } as Record<string, unknown>;
+    delete snapshot.destination;
+    delete snapshot.destination_snapshot;
+    quote.snapshot = snapshot;
+  }
   return {
-    job: jobRow,
+    job: customer ? jobRow : packingSummary(jobRow),
     pick_list: items.map((it, idx) => ({
       ...it,
       pick_sequence: idx + 1,
@@ -1181,6 +1196,10 @@ export async function listStaffPickPackJobs(db: DB, actor: Actor, rawQuery: unkn
   const rows = (
     await db.query<Record<string, unknown>>(
       `SELECT j.*, db.state AS batch_state, db.action AS batch_action,
+              (SELECT count(*)::int FROM outbound_carton_dispatches d WHERE d.job_id=j.id
+                AND d.dispatch_state='externally_booked') AS booked_count,
+              (SELECT count(*)::int FROM outbound_carton_dispatches d WHERE d.job_id=j.id
+                AND d.dispatch_state='awaiting_handover') AS awaiting_count,
               (SELECT count(*)::int FROM dispatch_batch_items dbi WHERE dbi.batch_id = j.dispatch_batch_id AND dbi.released_at IS NULL) AS item_count,
               (SELECT count(*)::int FROM shipment_items si JOIN shipments s ON s.id = si.shipment_id
                 WHERE s.batch_id = j.dispatch_batch_id AND s.shipped_at IS NOT NULL) AS handed_count,
@@ -1191,12 +1210,15 @@ export async function listStaffPickPackJobs(db: DB, actor: Actor, rawQuery: unkn
        WHERE ($1::text IS NULL OR j.status = $1)
          AND ($2::uuid IS NULL OR j.warehouse_id = $2)
          AND ($3::text[] IS NULL OR j.warehouse_id::text = ANY($3::text[]))
+         AND ($4::text IS NULL OR UPPER(j.job_code)=UPPER($4) OR EXISTS (
+           SELECT 1 FROM outbound_pick_pack_cartons c LEFT JOIN outbound_carton_dispatches d ON d.carton_id=c.id
+           WHERE c.job_id=j.id AND UPPER($4) IN (UPPER(c.carton_no),UPPER(c.internal_label_code),d.tracking_norm)))
        ORDER BY j.created_at DESC
        LIMIT 100`,
-      [q.status ?? null, q.warehouse_id ?? null, scoped],
+      [q.status ?? null, q.warehouse_id ?? null, scoped, q.reference ?? null],
     )
   ).rows;
-  return { items: rows };
+  return { items: rows.map(packingSummary) };
 }
 
 export async function getPickPackJobDetail(db: DB, actor: Actor, jobId: string) {
@@ -2061,7 +2083,7 @@ export async function issueActualPackFormalQuote(db: DB, actor: Actor, jobId: st
   });
 
   return {
-    job: updatedJob,
+    job: packingSummary(updatedJob),
     quote: quoteResponse,
     receivables: createdReceivables,
   };
@@ -2869,7 +2891,7 @@ export async function listCustomerOutboundShipments(db: DB, actor: Actor) {
 
   const items: Array<Record<string, unknown>> = [];
   for (const job of jobs) {
-    const detail = await loadJobFullDetail(db, job, false);
+    const detail = await loadJobFullDetail(db, job, false, false, true);
     items.push({
       job: detail.job,
       item_count: detail.pick_list.length,

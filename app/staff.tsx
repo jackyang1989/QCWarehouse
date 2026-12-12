@@ -33,6 +33,7 @@ import { FacilityAdministration } from "./admin-facilities";
 import { RegionAdministration, RegionPicker } from "./admin-region-desk";
 import { StaffAdministration } from "./admin-staff-desk";
 import { AdminPrivacyDesk } from "./admin-privacy-desk";
+import { WaybillCorrection } from "./waybill-correction";
 import { GlobalConfigInventoryDesk } from "./admin-config-inventory";
 
 function generateRandomSampleCode():string {
@@ -1785,7 +1786,7 @@ export function LogisticsDesk({actor,trackerId}:{actor?:Row;trackerId?:string}) 
   const canTranslate=Boolean(actor?.roles?.some((r:string)=>["receiver","support","reviewer","warehouse_admin","super_admin"].includes(r)));
   const canCorrectWaybill=Boolean(actor?.roles?.some((r:string)=>["warehouse_admin","super_admin"].includes(r)));
   const isSuperAdmin=Boolean(actor?.roles?.includes("super_admin"));
-  const carrierChoices=(carriers.data?.carriers??[]).map((c:Row)=>({id:c.code,label:c.labels["zh-CN"]??c.labels.en}));
+  const pendingCount=rows.filter(r=>r.waybill_correction?.review_state==="pending").length;
 
   const q=searchQ.trim().toLowerCase();
   const filteredRows=rows.filter((r:Row)=>{
@@ -1842,6 +1843,7 @@ export function LogisticsDesk({actor,trackerId}:{actor?:Row;trackerId?:string}) 
       <div className="stat"><span className="label">已签收待实收</span><strong className="value">{unreceivedList.length}</strong><small className="detail">承运商签收但未扫入仓库</small></div>
     </div>}
 
+    {!trackerId&&pendingCount>0&&<p className="notice">{pendingCount} 条已交接运单更正待独立复核，优先显示在台账顶部。 · Corrections awaiting review appear first.</p>}
     {trackerId?<div className="actions"><Link className="button sm" href="/admin/logistics">返回物流监控 · Back to tracking monitor</Link></div>:<AdminTabs
       active={tab}
       onChange={next=>setTab(next as typeof tab)}
@@ -1968,37 +1970,13 @@ export function LogisticsDesk({actor,trackerId}:{actor?:Row;trackerId?:string}) 
               :<Empty>暂无承运商中文轨迹（本地演示未接外部回调或尚无路由回传时保留真实空状态）。</Empty>}
           </div>
           <div>
-            <h3 style={{marginTop:0}}>受控运单号与承运商纠偏</h3>
-            {selectedTrack.closed_at?<Empty>历史记录不能再次更正。 · Archived records cannot be corrected.</Empty>:canCorrectWaybill&&carrierChoices.length>0?(
-              <div className="card" style={{margin:0}}>
-                <p className="small muted">原运单记录将归档为历史快照并保留关联；已交接出库运单修正必须上传面单照片凭证。</p>
-                <Form key={`corr-${selectedTrack.id}-${selectedTrack.revision}`} label="确认修正运单" run={async f=>{
-                  const file=f.get("photo");
-                  const evidenceIds:string[]=[];
-                  if(file instanceof File && file.size>0) {
-                    evidenceIds.push(await upload(file,"label_photo"));
-                  } else if(selectedTrack.shipment_id) {
-                    throw new Error("已出库运单修正必须上传面单照片凭证。");
-                  }
-                  const corrected=await request(`/staff/tracking/${selectedTrack.id}/correct`,"POST",{
-                    revision:selectedTrack.revision??1,
-                    carrier_code:text(f,"carrier_code"),
-                    tracking_no:text(f,"tracking_no"),
-                    reason:text(f,"reason"),
-                    ...(evidenceIds.length?{evidence_ids:evidenceIds}:{}),
-                  });
-                  if(trackerId&&corrected.tracking_id) router.replace(`/admin/logistics/${corrected.tracking_id}`);
-                  else {setSelectedId("");reload();monitor.reload();}
-                }}>
-                  <div className="fields">
-                    <Select name="carrier_code" label="更正后承运商" value={selectedTrack.carrier_code??carrierChoices[0]?.id} choices={carrierChoices}/>
-                    <Field name="tracking_no" label="更正后运单号" value={selectedTrack.tracking_norm}/>
-                  </div>
-                  <Field name="reason" label="更正原因（审计必填）"/>
-                  <label>面单照片凭证{selectedTrack.shipment_id?"（出库运单必填）":"（可选）"}<FileInput name="photo" accept="image/*" required={Boolean(selectedTrack.shipment_id)}/></label>
-                </Form>
-              </div>
-            ):<Empty>仅仓库主管与超级管理员可执行运单号纠偏。</Empty>}
+            {carriers.error && <ErrorBlock error={carriers.error}/>}
+            <WaybillCorrection key={selectedTrack.id+":"+(selectedTrack.waybill_correction?.id??"new")+":"+(selectedTrack.waybill_correction?.revision??0)}
+              waybill={selectedTrack} carriers={carriers.data?.carriers??[]} actorId={actor?.id} canManage={canCorrectWaybill}
+              onChanged={result=>{
+                if(trackerId&&result.tracking_id) router.replace("/admin/logistics/"+result.tracking_id);
+                else {if(result.tracking_id)setSelectedId(result.tracking_id);reload();monitor.reload();}
+              }}/>
           </div>
         </div>
 
@@ -2071,6 +2049,7 @@ export function LogisticsDesk({actor,trackerId}:{actor?:Row;trackerId?:string}) 
               <div key="tr" className="cell-stack">
                 {canOpenAdminTracking?<Link className="code" href={`/admin/logistics/${r.id}`}>{r.tracking_norm}</Link>:<CodeButton code={r.tracking_norm} onClick={()=>setSelectedId(prev=>prev===r.id?"":r.id)}/>}
                 <BizTag dict={DIRECTION_ZH} value={r.direction}/>
+                {r.waybill_correction?.review_state==="pending"&&<Tag tone="yellow">{r.waybill_correction.submitted_by===actor?.id?"待他人复核":"待独立复核"}</Tag>}
               </div>,
               <div key="ca" className="cell-stack">
                 <strong>{r.carrier_name_zh??r.carrier_code??"—"}</strong>

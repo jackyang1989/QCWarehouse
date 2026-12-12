@@ -158,19 +158,21 @@ async function validateAndBindMediaAssets(
   ids: string[],
   allowedKinds: string[],
   shipmentId?: string | null,
+  uploadedBy?: string,
 ) {
   const uniqueIds = [...new Set(ids)].sort();
   for (const mediaId of uniqueIds) {
     const asset = (
-      await db.query<{ id: string; org_id: string | null; shipment_id: string | null; kind: string; status: string }>(
-        `SELECT id, org_id, shipment_id, kind, status
+      await db.query<{ id: string; org_id: string | null; shipment_id: string | null; kind: string; status: string; uploaded_by:string|null }>(
+        `SELECT id, org_id, shipment_id, kind, status, uploaded_by
          FROM media_assets
          WHERE id = $1
          FOR UPDATE`,
         [mediaId],
       )
     ).rows[0];
-    guard(asset, "NOT_FOUND", `Media asset '${mediaId}' not found.`, 404);
+    guard(asset && (!uploadedBy || (asset.uploaded_by===uploadedBy && !asset.shipment_id)),
+      "NOT_FOUND", "The attached file is unavailable to this operator.", 404);
     guard(
       asset.status === "ready" && allowedKinds.includes(asset.kind),
       "EVIDENCE_INVALID",
@@ -429,35 +431,28 @@ export async function getManualCaiNiaoDispatchSheet(db: DB, actor: Actor, jobId:
               COALESCE(wa.contact_phone, ds.contact_phone_raw, '') AS contact_phone
        FROM warehouses w
        LEFT JOIN warehouse_addresses wa ON wa.id = w.legacy_warehouse_address_id
+         AND wa.active AND (wa.warehouse_id IS NULL OR wa.warehouse_id=w.id)
+         AND w.dispatch_address_snapshot_id IS NULL
        LEFT JOIN address_snapshots ds ON ds.id = w.dispatch_address_snapshot_id
        WHERE w.id = $1`,
       [job.warehouse_id],
     )
   ).rows[0];
 
-  const defaultWhAddr =
-    wh && wh.dispatch_address_zh
-      ? null
-      : (
-          await db.query<{ address_zh: string; address_en: string; contact_name: string; contact_phone: string }>(
-            `SELECT address_zh, address_en, contact_name, contact_phone
-             FROM warehouse_addresses
-             WHERE active = true
-             ORDER BY is_default DESC, created_at ASC
-             LIMIT 1`,
-          )
-        ).rows[0] ?? null;
-
+  // A global default may belong to an entirely different warehouse.
   const sender = {
     warehouse_id: job.warehouse_id,
-    warehouse_code: wh?.warehouse_code ?? "WH-DEFAULT",
-    name_zh: wh?.name_zh ?? "QC Warehouse",
-    name_en: wh?.name_en ?? "QC Warehouse",
-    contact_name: wh?.contact_name || defaultWhAddr?.contact_name || wh?.name_zh || "QC Warehouse",
-    contact_phone: wh?.contact_phone || defaultWhAddr?.contact_phone || "",
-    address_zh: wh?.dispatch_address_zh || defaultWhAddr?.address_zh || "",
-    address_en: wh?.dispatch_address_en || defaultWhAddr?.address_en || "",
+    warehouse_code: wh?.warehouse_code,
+    name_zh: wh?.name_zh,
+    name_en: wh?.name_en,
+    contact_name: wh?.contact_name ?? "",
+    contact_phone: wh?.contact_phone ?? "",
+    address_zh: wh?.dispatch_address_zh ?? "",
+    address_en: wh?.dispatch_address_en ?? "",
   };
+  const senderComplete = Boolean(sender.contact_name && sender.contact_phone && sender.address_zh);
+  const eligibility = await evaluateOutboundJobReleaseEligibility(db, jobId);
+  const released = eligibility.eligible && eligibility.remaining_item_count > 0;
 
   const dest = job.destination_snapshot ?? {};
   const recipientName = String(dest.recipient ?? dest.recipient_name ?? "");
@@ -524,7 +519,9 @@ export async function getManualCaiNiaoDispatchSheet(db: DB, actor: Actor, jobId:
       ...sanitized,
       items,
       weight_kg: Number((Number(c.actual_weight_g) / 1000).toFixed(3)),
-      cainiao_paste_text: `${recipientCopyBlock}\n箱号: ${c.carton_no} (${c.internal_label_code}) | ${(Number(c.actual_weight_g) / 1000).toFixed(2)}kg | ${c.length_cm}x${c.width_cm}x${c.height_cm}cm | ${ids.length}件`,
+      cost_recorded: Boolean(c.cost_ledger_entry_id),
+      cainiao_paste_text: !released || c.dispatch_state === "handed_over" || c.dispatch_state === "return_received"
+        ? null : `${recipientCopyBlock}\n箱号: ${c.carton_no} (${c.internal_label_code}) | ${(Number(c.actual_weight_g) / 1000).toFixed(2)}kg | ${c.length_cm}x${c.width_cm}x${c.height_cm}cm | ${ids.length}件`,
     };
   });
 
@@ -537,9 +534,13 @@ export async function getManualCaiNiaoDispatchSheet(db: DB, actor: Actor, jobId:
     )
   ).rows;
 
-  const eligibility = await evaluateOutboundJobReleaseEligibility(db, jobId);
-
   return {
+    permissions: {
+      register: permSet.has("logistics.dispatch"),
+      handover: permSet.has("logistics.handover"),
+      record_cost: permSet.has("logistics.dispatch") || permSet.has("logistics.handover") || permSet.has("finance.read_receivables"),
+      read_cost: canCost,
+    },
     job: {
       id: job.id,
       job_code: job.job_code,
@@ -552,19 +553,18 @@ export async function getManualCaiNiaoDispatchSheet(db: DB, actor: Actor, jobId:
       revision: job.revision,
     },
     manual_mode: MANUAL_DISPATCH_CAPABILITIES,
-    sender,
-    recipient: {
+    sender: released ? sender : null,
+    recipient: released ? {
       recipient_name: recipientName,
       phone: recipientPhone,
       address: recipientAddress,
       identification_code: identificationCode || null,
       note: customerNote || null,
-      raw_snapshot: dest,
-    },
-    copy_blocks: {
-      recipient_copy_text: recipientCopyBlock,
-      sender_copy_text: senderCopyBlock,
-    },
+    } : null,
+    copy_blocks: released ? {
+      recipient_copy_text: recipientName && recipientPhone && recipientAddress ? recipientCopyBlock : null,
+      sender_copy_text: senderComplete ? senderCopyBlock : null,
+    } : null,
     release_eligibility: eligibility,
     cartons: cartonCopyRows,
     enabled_carriers: enabledCarriers,
@@ -736,10 +736,10 @@ async function executeRegisterManualCartonWaybill(
   }
 
   const labelMediaIds = parsed.external_label_media_ids?.length
-    ? await validateAndBindMediaAssets(db, job.org_id, parsed.external_label_media_ids, ["label_photo", "dispatch", "attachment"])
+    ? await validateAndBindMediaAssets(db, job.org_id, parsed.external_label_media_ids, ["label_photo", "dispatch", "attachment"], null, actor.id)
     : [];
   const costVoucherIds = parsed.cost_voucher_media_ids?.length
-    ? await validateAndBindMediaAssets(db, job.org_id, parsed.cost_voucher_media_ids, ["label_photo", "dispatch", "attachment"])
+    ? await validateAndBindMediaAssets(db, job.org_id, parsed.cost_voucher_media_ids, ["label_photo", "dispatch", "attachment"], null, actor.id)
     : [];
 
   if (
@@ -1362,7 +1362,8 @@ async function executeHandoverCartonByScan(
   }
 
   const resolvedCarrierRaw = parsed.carrier_code ?? existingDispatch?.carrier_code ?? undefined;
-  const resolvedTrackingRaw = parsed.tracking_no ?? existingDispatch?.tracking_norm ?? undefined;
+  // A booking is not evidence that the carrier label on this carton was scanned.
+  const resolvedTrackingRaw = parsed.tracking_no;
   guard(
     Boolean(resolvedCarrierRaw && resolvedTrackingRaw),
     "WAYBILL_REQUIRED",
@@ -1692,7 +1693,7 @@ async function executeHandoverCartonByScan(
   const channel = parsed.external_channel ?? existingDispatch?.external_channel ?? "cainiao_merchant";
   const externalOrderRef = parsed.external_order_ref ?? existingDispatch?.external_order_ref ?? null;
   const costVoucherIds = parsed.cost_voucher_media_ids?.length
-    ? await validateAndBindMediaAssets(db, job.org_id, parsed.cost_voucher_media_ids, ["label_photo", "dispatch", "attachment"], shipment.id)
+    ? await validateAndBindMediaAssets(db, job.org_id, parsed.cost_voucher_media_ids, ["label_photo", "dispatch", "attachment"], shipment.id, actor.id)
     : existingDispatch?.cost_voucher_media_ids ?? [];
   let costLedgerEntryId = existingDispatch?.cost_ledger_entry_id ?? null;
   if (parsed.actual_shipping_cost_cny_cents !== undefined && parsed.actual_shipping_cost_cny_cents > 0 && !costLedgerEntryId) {
@@ -1873,9 +1874,7 @@ export async function recordCartonActualShippingCost(
     )
   ).rows[0];
   guard(pre, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
-  if (permSet.has("logistics.dispatch") || permSet.has("logistics.handover")) {
-    await assertWarehouseAccess(db, actor, pre.warehouse_id);
-  }
+  await assertWarehouseAccess(db, actor, pre.warehouse_id);
   await lockKey(db, `org:${pre.org_id}`);
 
   const carton = (
@@ -1888,7 +1887,7 @@ export async function recordCartonActualShippingCost(
   guard(carton.status === "sealed", "PACKING_INCOMPLETE", "Carton must be sealed before recording shipping cost.", 409);
 
   const voucherMediaIds = parsed.cost_voucher_media_ids?.length
-    ? await validateAndBindMediaAssets(db, pre.org_id, parsed.cost_voucher_media_ids, ["label_photo", "dispatch", "attachment"])
+    ? await validateAndBindMediaAssets(db, pre.org_id, parsed.cost_voucher_media_ids, ["label_photo", "dispatch", "attachment"], null, actor.id)
     : [];
 
   const existing = (

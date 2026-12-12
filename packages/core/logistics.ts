@@ -6,6 +6,7 @@ import { trackingSettings } from "./integrations";
 import { validCarrier, waybill } from "./intake";
 import { staffAccess } from "./staff-access";
 import { resolveScopedWarehouses } from "./label-templates";
+import { requireStaffPermission } from "./rbac-admin";
 import { Problem, audit, event, guard, hash, isDemo, lock, one, organization, revision, role, uuid, type Actor } from "./common";
 
 const md5=(s:string)=>createHash("md5").update(s).digest("hex").toUpperCase();
@@ -373,74 +374,178 @@ export async function correctCustomerParcelTracking(
   await audit(db,actor,"correct_parcel_tracking","tracking_records",next.id,{supersedes_id:t.id,tracking_norm:norm,carrier_code:carrierCode});
   return {tracking_id:next.id,generation:next.generation,revision:next.revision,tracking_no:norm,carrier_code:carrierCode,sync_state:"pending"};
 }
-export async function correctStaffTracking(
-  db:DB,actor:Actor,trackerId:string,input:{revision:number;carrier_code:string;tracking_no:string;reason:string;evidence_ids?:string[];phone?:string},sessionHash:string
-) {
-  role(actor,"warehouse_admin","support","super_admin");
-  await requireStaffMfa(db,actor,sessionHash,15);
-  const norm=waybill(input.tracking_no);
-  const carrierCode=await validCarrier(db,input.carrier_code);
-  const metaPre=(await db.query<{org_id:string|null}>("select org_id from tracking_records where id=$1 and closed_at is null",[trackerId])).rows[0];
-  if(metaPre?.org_id) {
-    await lock(db,"org:"+metaPre.org_id);
-  }
+type WaybillRevision = {
+  revision:number; carrier_code:string; tracking_no:string; reason:string; evidence_ids?:string[]; phone?:string;
+};
+
+async function lockWaybillContext(db:DB,actor:Actor,trackerId:string,norm:string) {
+  const meta=await one<{org_id:string|null}>(db,
+    "select org_id from tracking_records where id=$1 and closed_at is null",[trackerId]);
+  if(meta.org_id) await lock(db,"org:"+meta.org_id);
   await lock(db,"waybill:"+norm);
   const t=await one(db,"select * from tracking_records where id=$1 and closed_at is null for update",[trackerId]);
-  revision(t.revision,input.revision);
-  const linkedDispatch=t.shipment_id
-    ?(await db.query<{carton_id:string;warehouse_id:string;job_id:string}>(
-      `select carton_id,warehouse_id,job_id from outbound_carton_dispatches where shipment_id=$1 limit 1 for update`,
-      [t.shipment_id],
-    )).rows[0]??null
-    :null;
   await assertTrackingWarehouse(db,actor,trackerId);
-  const evidenceIds=[...new Set(input.evidence_ids??[])];
-  if(t.shipment_id) {
-    guard(evidenceIds.length>=1,"EVIDENCE_REQUIRED","Outbound waybill correction after handover requires label photo evidence.",422);
-    for(const mediaId of evidenceIds.sort()) {
-      const m=await one<{id:string;org_id:string|null;shipment_id:string|null}>(
-        db,
-        `select id,org_id,shipment_id from media_assets
-         where id=$1 and kind in ('dispatch','label_photo','attachment') and status='ready' for update`,
-        [mediaId],
-      );
-      guard((!m.org_id || m.org_id===t.org_id) && (!m.shipment_id || m.shipment_id===t.shipment_id),
-        "EVIDENCE_MISMATCH","Photo evidence belongs to a different organization or shipment.");
-      await db.query("update media_assets set org_id=coalesce(org_id,$2),shipment_id=coalesce(shipment_id,$3) where id=$1",[mediaId,t.org_id,t.shipment_id]);
-    }
+  const outbound=Boolean(t.shipment_id && t.direction!=="carrier_return");
+  let shipment: {id:string;revision:number;batch_id:string}|undefined;
+  if(outbound) {
+    role(actor,"warehouse_admin","super_admin");
+    await requireStaffPermission(db,actor,"logistics.tracking_correct");
+    shipment=await one(db,`select s.id,s.revision,s.batch_id from shipments s join dispatch_batches b on b.id=s.batch_id
+      where s.id=$1 and b.org_id=$2 and s.shipped_at is not null and ($3::uuid is null or s.batch_id=$3)
+        and s.tracking_norm=$4 and s.carrier_code is not distinct from $5 for update of s`,
+      [t.shipment_id,t.org_id,t.batch_id,t.tracking_norm,t.carrier_code]);
   }
+  const linkedDispatch=t.shipment_id
+    ?(await db.query<{id:string;carton_id:string;warehouse_id:string;job_id:string;org_id:string;revision:number;
+          outbound_tracker_id:string;handed_over_at:Date|null}>(
+      `select id,carton_id,warehouse_id,job_id,org_id,revision,outbound_tracker_id,handed_over_at
+       from outbound_carton_dispatches where shipment_id=$1 limit 1 for update`,[t.shipment_id])).rows[0]??null
+    :null;
+  if(outbound && linkedDispatch) {
+    guard(linkedDispatch.org_id===t.org_id && linkedDispatch.outbound_tracker_id===t.id && linkedDispatch.handed_over_at,
+      "VERSION_CONFLICT","The handover record has changed. Refresh before correcting the waybill.");
+  }
+  return {t,shipment,linkedDispatch};
+}
+
+type WaybillContext=Awaited<ReturnType<typeof lockWaybillContext>>;
+
+async function checkWaybillAvailability(db:DB,{t,linkedDispatch}:WaybillContext,carrierCode:string,norm:string) {
   const conflicts=await db.query(`select 1 from tracking_records where closed_at is null and tracking_norm=$1
     and (carrier_code is null or carrier_code=$2) and id<>$3`,[norm,carrierCode,t.id]);
   const cartonConflicts=await db.query(`select 1 from outbound_carton_dispatches
     where dispatch_state<>'booking_cancelled' and carrier_code=$1 and tracking_norm=$2
       and ($3::uuid is null or carton_id<>$3)`,[carrierCode,norm,linkedDispatch?.carton_id??null]);
   guard(!conflicts.rowCount && !cartonConflicts.rowCount,"TRACKING_REVIEW_REQUIRED","This tracking number conflicts with another active record.");
-  const nextPhoneCipher=input.phone!==undefined
-    ? await shippingLabelPhone(db,carrierCode,input.phone)
-    : t.source_phone_ciphertext;
+}
+
+async function verifyWaybillEvidence(db:DB,{t,shipment}:WaybillContext,evidenceIds:string[],submitter:string) {
+  const hashes:string[]=[];
+  if(!t.shipment_id) return hashes;
+  guard(evidenceIds.length>=1 && evidenceIds.length<=20,"EVIDENCE_REQUIRED","Outbound correction requires a label photo.",422);
+  for(const id of evidenceIds) {
+    const m=await one<{org_id:string|null;shipment_id:string|null;uploaded_by:string|null;sha256:string;kind:string;mime:string}>(
+      db,`select org_id,shipment_id,uploaded_by,sha256,kind,mime from media_assets
+         where id=$1 and kind in ('dispatch','label_photo','attachment') and status='ready' for update`,[id]);
+    guard((!m.org_id || m.org_id===t.org_id) && (!m.shipment_id || m.shipment_id===t.shipment_id),
+      "EVIDENCE_MISMATCH","Photo evidence belongs to a different organization or shipment.");
+    if(shipment) {
+      guard((m.shipment_id===t.shipment_id || m.uploaded_by===submitter) && m.kind!=="attachment" && m.mime.startsWith("image/"),
+        "EVIDENCE_MISMATCH","Use a label photo for this shipment or upload a new one.",422);
+    }
+    hashes.push(m.sha256);
+  }
+  return hashes;
+}
+
+async function bindWaybillEvidence(db:DB,{t}:WaybillContext,evidenceIds:string[]) {
+  if(t.shipment_id) {
+    await db.query(`update media_assets set org_id=coalesce(org_id,$2),shipment_id=coalesce(shipment_id,$3)
+     where id=any($1::uuid[])`,[evidenceIds,t.org_id,t.shipment_id]);
+  }
+}
+
+async function publishWaybill(db:DB, actor:Actor,ctx:WaybillContext,change:{
+  id:string; carrierCode:string; norm:string; nextPhoneCipher:Buffer|null; reason:string; evidenceIds:string[];
+}) {
+  const {t,shipment,linkedDispatch}=ctx;
+  const {carrierCode,norm,nextPhoneCipher,reason,evidenceIds}=change;
   await db.query("update tracking_records set closed_at=now(),sync_state='superseded',revision=revision+1 where id=$1",[t.id]);
   const next=await one<{id:string;generation:number;revision:number}>(db,`insert into tracking_records(
-    org_id,direction,advice_id,package_id,shipment_id,batch_id,carrier_code,tracking_norm,generation,supersedes_id,source_phone_ciphertext,transport_state,sync_state,next_query_at,revision,revision_reason
-  ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'unknown','pending',now(),1,$12) returning id,generation,revision`,
-  [t.org_id,t.direction,t.advice_id,t.package_id,t.shipment_id,t.batch_id,carrierCode,norm,t.generation+1,t.id,nextPhoneCipher,input.reason.trim().slice(0,500)]);
-  if(t.shipment_id && t.direction!=="carrier_return") {
+    org_id,direction,advice_id,package_id,shipment_id,batch_id,carrier_code,tracking_norm,generation,supersedes_id,source_phone_ciphertext,
+    transport_state,sync_state,next_query_at,revision,revision_reason,id,parent_tracker_id
+  ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'unknown','pending',now(),1,$12,$13,$14) returning id,generation,revision`,
+  [t.org_id,t.direction,t.advice_id,t.package_id,t.shipment_id,t.batch_id??shipment?.batch_id,carrierCode,norm,t.generation+1,t.id,
+    nextPhoneCipher,reason.slice(0,500),change.id,t.parent_tracker_id]);
+  if(shipment) {
     await db.query("update shipments set carrier_code=$2,tracking_norm=$3,revision=revision+1 where id=$1",[t.shipment_id,carrierCode,norm]);
     if(linkedDispatch) {
       await db.query(
         `update outbound_carton_dispatches set carrier_code=$2,tracking_norm=$3,outbound_tracker_id=$4,revision=revision+1,updated_at=now()
-         where carton_id=$1`,
-        [linkedDispatch.carton_id,carrierCode,norm,next.id],
-      );
+         where carton_id=$1`,[linkedDispatch.carton_id,carrierCode,norm,next.id]);
       await db.query(
         `insert into outbound_handover_scan_logs(job_id,batch_id,carton_id,org_id,warehouse_id,event_type,scanned_waybill,result_code,note,actor_id)
          values($1,$2,$3,$4,$5,'waybill_corrected',$6,'WAYBILL_CORRECTED',$7,$8)`,
-        [linkedDispatch.job_id,t.batch_id,linkedDispatch.carton_id,t.org_id,linkedDispatch.warehouse_id,norm,input.reason.trim().slice(0,600),actor.id],
-      );
+        [linkedDispatch.job_id,shipment.batch_id,linkedDispatch.carton_id,t.org_id,linkedDispatch.warehouse_id,norm,reason.slice(0,600),actor.id]);
     }
   }
-  await event(db,"tracking.corrected",{tracker_id:next.id,supersedes_id:t.id,reason:input.reason});
-  await audit(db,actor,"staff_correct_tracking","tracking_records",next.id,{supersedes_id:t.id,tracking_norm:norm,carrier_code:carrierCode,reason:input.reason,evidence_ids:evidenceIds});
+  await event(db,"tracking.corrected",{tracker_id:next.id,supersedes_id:t.id,reason});
+  await audit(db,actor,"staff_correct_tracking","tracking_records",next.id,{supersedes_id:t.id,tracking_norm:norm,carrier_code:carrierCode,reason,evidence_ids:evidenceIds});
   return {tracking_id:next.id,generation:next.generation,revision:next.revision,tracking_no:norm,carrier_code:carrierCode};
+}
+
+export async function correctStaffTracking(db:DB,actor:Actor,trackerId:string,input:WaybillRevision,sessionHash:string) {
+  role(actor,"warehouse_admin","support","super_admin");
+  await requireStaffMfa(db,actor,sessionHash,15);
+  const norm=waybill(input.tracking_no);
+  const carrierCode=await validCarrier(db,input.carrier_code);
+  const ctx=await lockWaybillContext(db,actor,trackerId,norm);
+  const {t,shipment,linkedDispatch}=ctx;
+  revision(t.revision,input.revision);
+  const evidenceIds=[...new Set(input.evidence_ids??[])].sort();
+  const proof=await verifyWaybillEvidence(db,ctx,evidenceIds,actor.id);
+  await checkWaybillAvailability(db,ctx,carrierCode,norm);
+  const reason=input.reason.trim();
+  const nextPhoneCipher=input.phone!==undefined || (shipment && carrierCode!==t.carrier_code)
+    ? await shippingLabelPhone(db,carrierCode,input.phone) : t.source_phone_ciphertext;
+  await bindWaybillEvidence(db,ctx,evidenceIds);
+  if(!shipment) return publishWaybill(db,actor,ctx,{id:uuid(),carrierCode,norm,nextPhoneCipher,reason,evidenceIds});
+
+  guard(norm!==t.tracking_norm || carrierCode!==t.carrier_code,"WAYBILL_UNCHANGED","The proposed waybill is unchanged.",422);
+  const request=await db.query<{id:string;revision:number}>(`
+    insert into waybill_correction_requests(tracker_id,source_revision,shipment_id,shipment_revision,org_id,dispatch_id,
+      dispatch_revision,carrier_code,tracking_norm,source_phone_ciphertext,reason,evidence_ids,evidence_sha256,submitted_by)
+    values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+    on conflict (tracker_id) where review_state='pending' do nothing returning id,revision`,
+    [t.id,t.revision,shipment.id,shipment.revision,t.org_id,linkedDispatch?.id,linkedDispatch?.revision,carrierCode,norm,
+      nextPhoneCipher,reason,evidenceIds,proof,actor.id]);
+  const pending=request.rows[0];
+  guard(pending,"WAYBILL_REVIEW_PENDING","Another correction awaits review. Refresh the waybill.");
+  await audit(db,actor,"propose_waybill_correction","waybill_correction_requests",pending.id,
+    {tracker_id:t.id,shipment_id:shipment.id,source_revision:t.revision,evidence_ids:evidenceIds});
+  return {review_state:"pending",correction_id:pending.id,revision:pending.revision,source_tracking_id:t.id};
+}
+
+export async function reviewWaybillCorrection(db:DB, actor:Actor, trackerId:string, requestId:string,
+  input:{revision:number;decision:"approve"|"reject";note:string;confirmed?:boolean},sessionHash:string) {
+  role(actor,"warehouse_admin","super_admin");
+  await requireStaffPermission(db,actor,"logistics.tracking_correct");
+  await requireStaffMfa(db,actor,sessionHash,15);
+  await assertTrackingWarehouse(db,actor,trackerId);
+  const r=await one(db,`select * from waybill_correction_requests where id=$1 and tracker_id=$2 for update`,[requestId,trackerId]);
+  guard(r.review_state==="pending","WAYBILL_ALREADY_REVIEWED","This correction has already been reviewed.");
+  revision(r.revision,input.revision);
+  guard(r.submitted_by!==actor.id,"SELF_REVIEW_FORBIDDEN","A different warehouse manager must review this correction.",403);
+  const approved=input.decision==="approve";
+  let result:Awaited<ReturnType<typeof publishWaybill>>|undefined;
+  if(approved) {
+    guard(input.confirmed,"EVIDENCE_REQUIRED","Check the label and handover evidence before approving.",422);
+    const ctx=await lockWaybillContext(db,actor,trackerId,r.tracking_norm);
+    const {t,shipment,linkedDispatch}=ctx;
+    revision(t.revision,r.source_revision);
+    guard(shipment && shipment.id===r.shipment_id && shipment.revision===r.shipment_revision && t.org_id===r.org_id &&
+      r.dispatch_id===(linkedDispatch?.id??null) && r.dispatch_revision===(linkedDispatch?.revision??null),
+      "VERSION_CONFLICT","The shipment changed. Reject the proposal and re-check the latest handover.");
+    const carrierCode=await validCarrier(db,r.carrier_code);
+    const proof=await verifyWaybillEvidence(db,ctx,r.evidence_ids,r.submitted_by);
+    guard(proof.every((h,i)=>h===r.evidence_sha256[i]),"EVIDENCE_MISMATCH","The label evidence changed. Reject and resubmit.");
+    await checkWaybillAvailability(db,ctx,carrierCode,r.tracking_norm);
+    const nextPhoneCipher=await shippingLabelPhone(db,carrierCode,
+      r.source_phone_ciphertext?decryptSecret(r.source_phone_ciphertext):undefined);
+    const id=uuid();
+    // Both the terminal decision and the replacement commit together. A failed
+    // publication leaves the original tracker active and the proposal undecided.
+    await db.query(`update waybill_correction_requests set review_state='approved',reviewed_by=$2,reviewed_at=now(),
+      review_note=$3,successor_id=$4,revision=revision+1 where id=$1`,[r.id,actor.id,input.note,id]);
+    result=await publishWaybill(db,actor,ctx,{id,carrierCode,norm:r.tracking_norm,nextPhoneCipher,reason:r.reason,evidenceIds:r.evidence_ids});
+  } else {
+    await db.query(`update waybill_correction_requests set review_state='rejected',reviewed_by=$2,reviewed_at=now(),
+      review_note=$3,revision=revision+1 where id=$1`,[r.id,actor.id,input.note]);
+  }
+  const review_state=approved?"approved":"rejected";
+  await audit(db,actor,"review_waybill_correction","waybill_correction_requests",requestId,
+    {tracker_id:trackerId,review_state,successor_id:result?.tracking_id,submitted_by:r.submitted_by});
+  return {review_state,correction_id:requestId,...result};
 }
 async function requireActiveTranslationTracker(db:DB,actor:Actor,id:string) {
   await assertTrackingWarehouse(db,actor,id);
@@ -592,7 +697,8 @@ export async function trackingAdmin(db:DB,actor:Actor,trackerId?:string) {
   const scope=await resolveScopedWarehouses(db,actor);
   const rows=(await db.query(`select t.id,t.direction,t.carrier_code,c.labels->>'zh-CN' carrier_name_zh,
     t.tracking_norm,t.revision,t.transport_state,t.sync_state,t.package_id,t.shipment_id,
-    t.last_success_at,t.latest_event_at,t.closed_at,
+    t.last_success_at,t.latest_event_at,t.closed_at,t.supersedes_id,
+    review.detail as waybill_correction,
     (select n.id from tracking_records n where n.supersedes_id=t.id order by n.generation desc limit 1) successor_id,
     coalesce((select jsonb_agg(jsonb_build_object('id',a.id,'kind',a.kind,'state',a.state,'due_at',a.due_at,'assignee_id',a.assignee_id,'assignee_name',u.display_name,'ticket_id',a.ticket_id) order by a.episode desc) from tracking_alerts a left join users u on u.id=a.assignee_id where a.tracker_id=t.id and $1::uuid is not null),'[]'::jsonb) alerts,
     crp.receiving_code,crp.user_id customer_user_id,
@@ -621,9 +727,25 @@ export async function trackingAdmin(db:DB,actor:Actor,trackerId?:string) {
     left join customer_receiving_profiles crp on crp.org_id=t.org_id
     left join packages p on p.id=t.package_id
     left join shipments sh on sh.id=t.shipment_id
+    left join lateral (
+      select r.review_state, r.submitted_at,
+        jsonb_build_object('id',r.id,'revision',r.revision,'review_state',r.review_state,
+          'submitted_by',r.submitted_by,'submitted_by_name',u.display_name,'submitted_at',r.submitted_at,
+          'proposed_carrier',r.carrier_code,'proposed_tracking',r.tracking_norm,'reason',r.reason,
+          'evidence_ids',r.evidence_ids,'handover_evidence_ids',d.handover_evidence_media_ids,
+          'reviewed_by_name',v.display_name,'reviewed_at',r.reviewed_at,'review_note',r.review_note) detail
+      from waybill_correction_requests r join users u on u.id=r.submitted_by
+      left join users v on v.id=r.reviewed_by
+      left join outbound_carton_dispatches d on d.id=r.dispatch_id
+      where r.tracker_id=t.id and $3::boolean
+      order by (r.review_state='pending') desc,r.submitted_at desc limit 1
+    ) review on true
     where (($1::uuid is null and t.closed_at is null) or t.id=$1)
       and ($2::uuid[] is null or ${trackingWarehouseSql}=any($2))
-    order by t.latest_event_at desc nulls last,t.next_query_at desc nulls last limit 150`,[trackerId??null,scope])).rows;
+    order by (review.review_state='pending') desc nulls last,
+      case when review.review_state='pending' then review.submitted_at end asc,
+      t.latest_event_at desc nulls last,t.next_query_at desc nulls last limit 150`,
+    [trackerId??null,scope,actor.roles.some(r=>r==="warehouse_admin"||r==="super_admin")])).rows;
   return rows.map((r:any)=>{
     const zh_events=(Array.isArray(r.raw_events)?r.raw_events:[]).map((ev:any)=>{
       const source_hash=hash(ev.text_zh??"");

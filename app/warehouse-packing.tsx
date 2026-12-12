@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import { ErrorBlock, Panel, Table, Tag, request, stamp, upload, useLoad, type Row } from "./ui";
 
@@ -41,22 +42,11 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
   const activeJob: Row | null = jobDetail?.job ?? null;
   const pickList: Row[] = jobDetail?.pick_list ?? [];
   const cartons: Row[] = jobDetail?.cartons ?? [];
-  const dispatches: Row[] = jobDetail?.dispatches ?? [];
   const shipments: Row[] = jobDetail?.shipments ?? [];
   const returnReceipts: Row[] = jobDetail?.return_receipts ?? [];
   const selectedJob = jobs.find((j) => j.id === selectedId);
-  const handoverCartons = cartons.filter((c) => c.status === "sealed" &&
-    !dispatches.some((d) => d.carton_id === c.id && ["handed_over", "return_received"].includes(d.dispatch_state)));
   const receivables: Row[] = jobDetail?.receivables ?? [];
   const activeQuote: Row | null = jobDetail?.active_quote ?? null;
-  const cainiaoSheet = useLoad(selectedId ? `/staff/packing/jobs/${selectedId}/cainiao-sheet` : null);
-  const [dispatchCartonId, setDispatchCartonId] = useState("");
-  const [carrierCode, setCarrierCode] = useState("zto");
-  const [trackingNo, setTrackingNo] = useState("");
-  const [scannedCartonCode, setScannedCartonCode] = useState("");
-  const [actualCostCnyYuan, setActualCostCnyYuan] = useState("");
-  const [externalOrderRef, setExternalOrderRef] = useState("");
-  const [handoverPhoto, setHandoverPhoto] = useState<File | null>(null);
   const packedItemIds = new Set(
     cartons
       .filter((c: Row) => c.status !== "voided")
@@ -73,7 +63,6 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
       await fn();
       setActionMsg(successMessage);
       detail.reload();
-      cainiaoSheet.reload();
       reload();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -106,7 +95,7 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
             <Tag key="st" tone={j.returned_count || j.status === "repack_required" ? "red" : j.handed_count ? "green" : "yellow"}>{packingProgress(j)}</Tag>,
             `v${j.revision}`,
             stamp(j.created_at),
-            <button key="op" type="button" className="button sm" onClick={() => { setSelectedId(String(j.id)); setDispatchCartonId(""); setHandoverPhoto(null); setActualWeightG(""); }}>查看详情</button>,
+            <button key="op" type="button" className="button sm" onClick={() => { setSelectedId(String(j.id)); setScanCode(""); setActualWeightG(""); setVerifyNote(""); setRepackReason(""); setActionMsg(""); setActionError(""); }}>查看详情</button>,
           ])}
           empty="当前暂无待处理的拣货合箱任务。"
         />
@@ -116,7 +105,7 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
           <div className="row flexwrap" style={{ gap: 8, marginBottom: 12 }}>
             <Tag tone="outline">{packingProgress(selectedJob ?? activeJob)}</Tag>
             <Tag tone="outline">{channelLabels[activeJob.exit_channel] ?? activeJob.exit_channel}</Tag>
-            <span className="small muted">目的仓/地址快照：{activeJob.destination_snapshot?.recipient} · {activeJob.destination_snapshot?.address}</span>
+            <Link className="button sm" href={"/wh/dispatch-desk?job="+encodeURIComponent(activeJob.job_code)}>核对放行、登记面单与逐箱交接 →</Link>
           </div>
 
           {activeJob.exit_channel === "return_to_seller" && activeJob.prepaid_label_info?.waybill_no && (
@@ -329,152 +318,11 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
           )}
 
           <div style={{ marginTop: 16 }}>
-            <h3>人工菜鸟寄件资料、逐箱扫码交接与拒收退件</h3>
-            {handoverCartons.length > 0 && cainiaoSheet.data?.copy_blocks && (
-              <div className="panel" style={{ padding: 12, marginBottom: 12 }}>
-                <p className="small">
-                  <strong>人工寄件模式（未接国内自动下单/电子面单 API）：</strong>
-                  <Tag tone={cainiaoSheet.data?.release_eligibility?.eligible ? "green" : "red"}>
-                    {cainiaoSheet.data?.release_eligibility?.eligible ? "已实付解锁可交接" : "未解锁/存在冻结拦截"}
-                  </Tag>
-                </p>
-                <div className="row flexwrap" style={{ gap: 8, marginTop: 8 }}>
-                  <button
-                    type="button"
-                    className="button sm"
-                    onClick={() => {
-                      if (typeof navigator !== "undefined" && navigator.clipboard) {
-                        void navigator.clipboard.writeText(String(cainiaoSheet.data?.copy_blocks?.recipient_copy_text ?? ""));
-                      }
-                      setActionMsg("已复制完整菜鸟收件人信息（含原集运识别文字）。");
-                    }}
-                  >
-                    一键复制菜鸟收件资料
-                  </button>
-                  <button
-                    type="button"
-                    className="button sm"
-                    onClick={() => {
-                      if (typeof navigator !== "undefined" && navigator.clipboard) {
-                        void navigator.clipboard.writeText(String(cainiaoSheet.data?.copy_blocks?.sender_copy_text ?? ""));
-                      }
-                      setActionMsg("已复制仓库寄件人信息。");
-                    }}
-                  >
-                    复制仓库寄件人信息
-                  </button>
-                </div>
-                <pre className="small" style={{ marginTop: 8, whiteSpace: "pre-wrap" }}>
-                  {String(cainiaoSheet.data.copy_blocks.recipient_copy_text ?? "")}
-                </pre>
-              </div>
-            )}
-
-            <Table
-              headers={["箱号 / 内部箱贴", "寄件状态", "承运商 / 运单号", "实付运费成本", "交接时间"]}
-              rows={cartons
-                .filter((c: Row) => c.status !== "voided")
-                .map((c: Row) => {
-                  const disp = dispatches.find((d: Row) => d.carton_id === c.id);
-                  return [
-                    <span key="cl" className="code">{c.carton_no} / {c.internal_label_code}</span>,
-                    <Tag key="ds" tone={disp?.dispatch_state === "handed_over" ? "green" : disp?.dispatch_state === "return_received" ? "red" : "yellow"}>
-                      {disp?.dispatch_state === "handed_over" ? "已交接" : disp?.dispatch_state === "return_received" ? "退回已实收" : disp?.dispatch_state ?? "待登记"}
-                    </Tag>,
-                    disp?.tracking_norm ? `${disp.carrier_code} · ${disp.tracking_norm}` : "待登记运单",
-                    disp?.actual_shipping_cost_cny_cents != null
-                      ? `¥${(Number(disp.actual_shipping_cost_cny_cents) / 100).toFixed(2)}`
-                      : "未录/无成本权限",
-                    disp?.handed_over_at ? stamp(disp.handed_over_at) : "未实际交接",
-                  ];
-                })}
-              empty="暂无已封箱纸箱。"
-            />
-
-            {canOperate && handoverCartons.length > 0 && (
-              <div className="form stack" style={{ marginTop: 12 }}>
-                <div className="row flexwrap" style={{ gap: 8 }}>
-                  <label>
-                    选择封箱纸箱
-                    <select value={dispatchCartonId} onChange={(e) => { setDispatchCartonId(e.target.value); setHandoverPhoto(null); }}>
-                      <option value="">请选择纸箱</option>
-                      {handoverCartons.map((c: Row) => (
-                          <option key={c.id} value={c.id}>{c.carton_no} ({c.internal_label_code})</option>
-                        ))}
-                    </select>
-                  </label>
-                  <label>
-                    承运商编码
-                    <input value={carrierCode} onChange={(e) => setCarrierCode(e.target.value)} placeholder="zto / sf / yto" />
-                  </label>
-                  <label>
-                    运单号
-                    <input value={trackingNo} onChange={(e) => setTrackingNo(e.target.value)} placeholder="扫码或粘贴菜鸟运单号" />
-                  </label>
-                  <label>
-                    外部菜鸟单号（可选）
-                    <input value={externalOrderRef} onChange={(e) => setExternalOrderRef(e.target.value)} placeholder="CN-..." />
-                  </label>
-                  <label>
-                    实际快递成本 (CNY 元，可选)
-                    <input value={actualCostCnyYuan} onChange={(e) => setActualCostCnyYuan(e.target.value)} placeholder="如 18.50" />
-                  </label>
-                  <label>
-                    扫码箱贴条码（物理交接必填）
-                    <input value={scannedCartonCode} onChange={(e) => setScannedCartonCode(e.target.value)} placeholder="扫描内部箱贴编码" />
-                  </label>
-                  <label>
-                    交接实物照片（必填）
-                    <input key={dispatchCartonId} type="file" accept="image/*" onChange={(e) => setHandoverPhoto(e.target.files?.[0] ?? null)} />
-                  </label>
-                </div>
-                <div className="row flexwrap" style={{ gap: 8 }}>
-                  <button
-                    type="button"
-                    className="button sm"
-                    disabled={!dispatchCartonId}
-                    onClick={() =>
-                      runAction(
-                        () =>
-                          request(`/staff/packing/jobs/${selectedId}/cartons/${dispatchCartonId}/waybill`, "POST", {
-                            external_channel: "cainiao_merchant",
-                            ...(externalOrderRef.trim() ? { external_order_ref: externalOrderRef.trim() } : {}),
-                            ...(carrierCode.trim() && trackingNo.trim() ? { carrier_code: carrierCode.trim(), tracking_no: trackingNo.trim() } : {}),
-                            ...(actualCostCnyYuan.trim()
-                              ? { actual_shipping_cost_cny_cents: Math.round(Number(actualCostCnyYuan) * 100) }
-                              : {}),
-                          }),
-                        "已登记人工菜鸟运单（未实际交接前不扣库存）。",
-                      )
-                    }
-                  >
-                    登记人工运单（不扣库存）
-                  </button>
-                  <button
-                    type="button"
-                    className="button sm primary"
-                    disabled={!dispatchCartonId || !scannedCartonCode.trim() || !handoverPhoto}
-                    onClick={() =>
-                      runAction(
-                        async () =>
-                          request(`/staff/packing/jobs/${selectedId}/cartons/${dispatchCartonId}/handover`, "POST", {
-                            scanned_carton_code: scannedCartonCode.trim(),
-                            ...(carrierCode.trim() ? { carrier_code: carrierCode.trim() } : {}),
-                            ...(trackingNo.trim() ? { tracking_no: trackingNo.trim() } : {}),
-                            evidence_ids: [await upload(handoverPhoto, "dispatch")],
-                            ...(actualCostCnyYuan.trim()
-                              ? { actual_shipping_cost_cny_cents: Math.round(Number(actualCostCnyYuan) * 100) }
-                              : {}),
-                          }),
-                        "已完成逐箱扫码物理交接并扣减对应箱内库存。",
-                      )
-                    }
-                  >
-                    逐箱扫码物理交接出库
-                  </button>
-                </div>
-              </div>
-            )}
+            <h3>寄件与交接</h3>
+            <p className="small muted">打包、报价和登记运单都不会扣库存。核验实收或有效豁免及出库资格后，再逐箱扫码交接。</p>
+            <Link className="button" href={"/wh/dispatch-desk?job="+encodeURIComponent(activeJob.job_code)}>
+              打开 {activeJob.job_code} 寄件工作台
+            </Link>
 
             {canOperate && shipments.length > 0 && (
               <ReturnIntake key={activeJob.id} warehouseId={activeJob.warehouse_id} shipments={shipments}
@@ -516,7 +364,7 @@ const responsibilityNames: Record<string, string> = {
   pending_review: "待核实", customer: "客户", carrier: "承运商", seller: "商家", platform: "平台",
 };
 
-function ReturnIntake({ warehouseId, shipments, receipts, runAction }: {
+export function ReturnIntake({ warehouseId, shipments, receipts, runAction }: {
   warehouseId: string; shipments: Row[]; receipts: Row[];
   runAction: (fn: () => Promise<void>, success: string) => Promise<void>;
 }) {

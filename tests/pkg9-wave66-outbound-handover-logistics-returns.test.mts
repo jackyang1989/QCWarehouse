@@ -392,11 +392,14 @@ before(async () => {
   locA1Id = randomUUID();
   locReturnId = randomUUID();
   locWh2Id = randomUUID();
+  const wh1Address = randomUUID();
+  await pool.query(`INSERT INTO warehouse_addresses(id,address_zh,address_en,contact_name,contact_phone)
+    VALUES ($1,'深圳隔离测试仓 W66','W66 isolated warehouse','测试发件人','13800138066')`,[wh1Address]);
   await pool.query(
-    `INSERT INTO warehouses (id, warehouse_code, name_zh, name_en, status, accept_new_orders, accept_inbound_transit, allow_fulfillment, allow_dispatch)
-     VALUES ($1, $2, '深圳66人工菜鸟交接仓', 'Shenzhen W66 Dispatch Hub', 'active', true, true, true, true),
-            ($3, $4, '杭州66隔离仓', 'Hangzhou W66 Isolated Hub', 'active', true, true, true, true)`,
-    [wh1Id, `WH66A-${wh1Id.slice(0, 4)}`, wh2Id, `WH66B-${wh2Id.slice(0, 4)}`],
+    `INSERT INTO warehouses (id, warehouse_code, name_zh, name_en, status, accept_new_orders, accept_inbound_transit, allow_fulfillment, allow_dispatch, legacy_warehouse_address_id)
+     VALUES ($1, $2, '深圳66人工菜鸟交接仓', 'Shenzhen W66 Dispatch Hub', 'active', true, true, true, true, $5),
+            ($3, $4, '杭州66隔离仓', 'Hangzhou W66 Isolated Hub', 'active', true, true, true, true, NULL)`,
+    [wh1Id, `WH66A-${wh1Id.slice(0, 4)}`, wh2Id, `WH66B-${wh2Id.slice(0, 4)}`,wh1Address],
   );
   await pool.query(
     `INSERT INTO storage_locations (id, code, zone, capacity, active, warehouse_id)
@@ -562,16 +565,30 @@ test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, b
     weightsG: [1100, 1200],
   });
 
-  // 1. CaiNiao manual sheet preserves verbatim forwarder identification text and has zero auto-order API
-  const sheet = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/cainiao-sheet`);
-  assert.equal(sheet.body.manual_mode.manual_cainiao_mode, true);
-  assert.equal(sheet.body.manual_mode.external_auto_order_api, false);
-  assert.equal(sheet.body.manual_mode.auto_waybill_api, false);
-  assert(String(sheet.body.copy_blocks.recipient_copy_text).includes("集运识别码FWD-W66"));
-  assert(String(sheet.body.copy_blocks.sender_copy_text).length > 5);
-  assert.equal(sheet.body.release_eligibility.eligible, false);
-  assert.equal("actual_shipping_cost_cny_cents" in sheet.body.cartons[0], false, "warehouse_admin without cost_read must not see CNY cost fields");
+  const { resolvePortalRoute, canOpenStaffPage, staffTabs } = await import("../packages/core/portal-routes");
+  const page = "/wh/dispatch-desk";
+  const route = resolvePortalRoute(page)!;
+  assert.equal(route.view, "warehouse-dispatch-desk");
+  for (const role of ["warehouse_admin", "super_admin", "inspector", "support", "receiver", "finance"]) {
+    const authorized = role === "warehouse_admin" || role === "super_admin";
+    assert.equal(canOpenStaffPage(page, route, [role]), authorized);
+    assert.equal(staffTabs("warehouse", [role]).some(([url]) => url === page), authorized);
+  }
 
+  // 1. Payment and release block the carrier payload without hiding task progress.
+  const locked = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/cainiao-sheet`);
+  assert.equal(locked.body.release_eligibility.eligible, false);
+  assert.equal(locked.body.recipient, null);
+  assert.equal(locked.body.sender, null);
+  assert.equal(locked.body.copy_blocks, null);
+  assert.equal(locked.body.cartons[0].cainiao_paste_text, null);
+  const beforePayment = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}`);
+  const queue = await whAdmin1.client.fetch(`/staff/packing/jobs?reference=${packed.cartons[0]!.carton_no}`);
+  assert.equal(queue.body.items.length, 1);
+  assert.equal(queue.body.items[0].id, packed.jobId);
+  assert(!JSON.stringify([locked.body, queue.body, beforePayment.body]).includes("集运识别码FWD-W66"));
+  const alienQueue = await whAdmin2.client.fetch(`/staff/packing/jobs?reference=${packed.cartons[0]!.carton_no}`);
+  assert.equal(alienQueue.body.items.length, 0);
   // 2. Unpaid job rejects BOTH manual waybill registration and physical handover, committing audit/scan rejection logs with zero inventory deduction
   const unpaidWaybillRes = await whAdmin1.client.fetch(
     `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/waybill`,
@@ -613,6 +630,18 @@ test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, b
   // 3. Settle actual Stripe payment via webhook -> unlock job
   await payObligationsViaStripe(custA.client, packed.receivableIds);
 
+  const sheet = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/cainiao-sheet`);
+  assert.match(sheet.headers.get("cache-control")!, /private, no-store/);
+  assert(sheet.body.copy_blocks.sender_copy_text.includes("深圳隔离测试仓 W66"));
+  assert(sheet.body.copy_blocks.recipient_copy_text.includes("陈集运(请贴外箱唛头W66-FWD)"));
+  assert.equal(sheet.body.manual_mode.manual_cainiao_mode, true);
+  assert.equal(sheet.body.manual_mode.external_auto_order_api, false);
+  assert.equal(sheet.body.manual_mode.auto_waybill_api, false);
+  assert(String(sheet.body.copy_blocks.recipient_copy_text).includes("集运识别码FWD-W66"));
+  assert(String(sheet.body.copy_blocks.sender_copy_text).length > 5);
+  assert.equal(sheet.body.release_eligibility.eligible, true);
+  assert.equal("actual_shipping_cost_cny_cents" in sheet.body.cartons[0], false, "warehouse_admin without cost_read must not see CNY cost fields");
+
   // 4. Register manual waybill on Carton 0 & test batch import dry_run/commit on Carton 1
   const labelPhoto = await createReadyMedia("label_photo", whAdmin1.userId);
   const wb1 = "ZTO66C100001";
@@ -631,6 +660,15 @@ test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, b
   assert.equal(regRes.body.inventory_deducted, false);
   assert.equal(regRes.body.dispatch.dispatch_state, "awaiting_handover");
   assert.equal(regRes.body.dispatch.tracking_norm, wb1);
+  await whAdmin1.client.fetch(`/media/${labelPhoto}/url`);
+  await financeStaff.client.fetch(`/media/${labelPhoto}/url`); // second authorized warehouse operator
+  await whAdmin2.client.fetch(`/media/${labelPhoto}/url`, undefined, "GET", 404);
+  await inspectorStaff.client.fetch(`/media/${labelPhoto}/url`, undefined, "GET", 404);
+  await custA.client.fetch(`/media/${labelPhoto}/url`, undefined, "GET", 404);
+  const noSecondScan = await whAdmin1.client.fetch(
+    `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/handover`,
+    { scanned_carton_code: packed.cartons[0]!.internal_label_code, evidence_ids: [hoPhoto] }, "POST", 422);
+  assert.equal(noSecondScan.body.error.code, "WAYBILL_REQUIRED");
 
   const wb2 = "YTO66C200002";
   const batchDryRun = await whAdmin1.client.fetch(
@@ -684,6 +722,22 @@ test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, b
   assert.equal(cancelRes.body.external_cancelled_automatically, false);
   assert.equal(cancelRes.body.dispatch_state, "ready_to_book");
   assert(String(cancelRes.body.notice).includes("NOT automatically cancelled"));
+
+  const cost = {actual_shipping_cost_cny_cents: 1245, external_ref: "QCW-W66-BILL-TEST", voucher_note: "隔离测试运费回执"};
+  const costPath = `/staff/packing/jobs/${packed.jobId}/cartons/${packed.cartons[0]!.id}/actual-cost`;
+  await whAdmin2.client.fetch(costPath, cost, "POST", 403);
+  await inspectorStaff.client.fetch(costPath, cost, "POST", 403);
+  const key = randomUUID();
+  await whAdmin1.client.fetch(costPath, cost, "POST", 201, key);
+  await whAdmin1.client.fetch(costPath, cost, "POST", 201, key);
+  const operatorSheet = (await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/cainiao-sheet`)).body;
+  assert.equal(operatorSheet.cartons[0].cost_recorded, true);
+  assert(!("actual_shipping_cost_cny_cents" in operatorSheet.cartons[0]));
+  const financeSheet = (await financeStaff.client.fetch(`/staff/packing/jobs/${packed.jobId}/cainiao-sheet`)).body;
+  assert.equal(financeSheet.cartons[0].actual_shipping_cost_cny_cents, 1245);
+  assert.equal(financeSheet.cartons[0].tracking_norm, wb1);
+  assert.deepEqual(financeSheet.cartons[0].external_label_media_ids, [labelPhoto]);
+  assert.equal((await pool.query("SELECT 1 FROM finance_cost_ledger_entries WHERE external_ref=$1",[cost.external_ref])).rowCount, 1);
 });
 
 // ============================================================================
@@ -1047,19 +1101,100 @@ test("T66-3 (§19 Logistics Protocol + MFA Waybill Correction): Kuaidi100 signat
     409,
   );
 
-  const corrected = await whAdmin1.client.fetch(
-    `/staff/shipments/${shipmentId1}/correct-waybill`,
-    {
-      revision: 1,
-      carrier_code: "sf",
-      tracking_no: "SF66CORR001",
-      reason: "Carrier swapped ZTO bag to SF label at pickup scan",
-      evidence_ids: [labelFixPhoto],
-      phone: "13800138066",
-    },
-    "POST",
-    200,
-  );
+  const secondary = await createStaff(["warehouse_admin"], "correction-peer", [wh1Id], true);
+  const proposalPath = `/staff/shipments/${shipmentId1}/correct-waybill`;
+  const directPath = `/staff/tracking/${trackerId1}/correct`;
+  const proposed = {
+    // A dedicated synthetic carrier proof must not be confused with the fixture's on-file receiving phone.
+    revision: 1, carrier_code:"sf", tracking_no:"SF66CORR001", phone:"13800006613",
+    reason:"Carrier swapped ZTO bag to SF label at pickup scan", evidence_ids:[labelFixPhoto],
+  };
+  const decision = {revision:1, decision:"approve" as const, note:"Checked the original scan and replacement label.", confirmed:true};
+  const customerWaybill = async () => {
+    const active=(await custA.client.fetch(`/shipments/${shipmentId1}/tracking?locale=en`)).body.tracking_no;
+    const list=(await custA.client.fetch("/me/outbound-shipments")).body;
+    const job=list.items.find((x:{job:{id:string}})=>x.job.id===packed.jobId);
+    assert(job);
+    assert(JSON.stringify(job).includes(active));
+    assert(!JSON.stringify(job).includes(proposed.phone));
+    assert(!JSON.stringify(job).includes(labelFixPhoto));
+    if(active===wb1) assert(!JSON.stringify(job).includes(proposed.tracking_no));
+    return active;
+  };
+  const reviewPath = (id:string, source=trackerId1)=>`/staff/tracking/${source}/corrections/${id}/review`;
+  const original = (await pool.query(`SELECT tracking_norm,carrier_code,handed_over_at,handed_over_by,
+    outbound_tracker_id,handover_evidence_media_ids,revision FROM outbound_carton_dispatches WHERE shipment_id=$1`,[shipmentId1])).rows[0];
+  await whAdmin1.client.fetch(directPath,{...proposed,evidence_ids:[]},"POST",422);
+  await whAdmin2.client.fetch(directPath,proposed,"POST",403);
+  await supportStaff.client.fetch(directPath,proposed,"POST",403);
+  await whAdmin1.client.fetch(directPath,{...proposed,evidence_ids:[await createReadyMedia("label_photo",whAdmin2.userId)]},"POST",422);
+  const rejectable=await whAdmin1.client.fetch(directPath,{...proposed,tracking_no:"SF66WRONG001"},"POST",200);
+  assert.equal(rejectable.body.review_state,"pending");
+  await secondary.client.fetch(reviewPath(rejectable.body.correction_id),
+    {decision:"reject",revision:1,note:"Incorrect replacement number on the carrier label."},"POST",200);
+  await secondary.client.fetch(reviewPath(rejectable.body.correction_id),decision,"POST",409);
+  assert.equal(await customerWaybill(),wb1);
+  const sameKey=randomUUID();
+  const pending=await whAdmin1.client.fetch(proposalPath,proposed,"POST",200,sameKey);
+  assert.equal(pending.body.review_state,"pending");
+  assert.equal(pending.body.tracking_id,undefined);
+  assert.equal((await whAdmin1.client.fetch(proposalPath,proposed,"POST",200,sameKey)).body.correction_id,pending.body.correction_id);
+  await whAdmin1.client.fetch(directPath,proposed,"POST",409);
+  const path=reviewPath(pending.body.correction_id);
+  const current=await secondary.client.fetch(`/staff/tracking/${trackerId1}`);
+  assert.equal(current.body.rows[0].tracking_norm,wb1);
+  assert.equal(current.body.rows[0].waybill_correction.proposed_tracking,proposed.tracking_no);
+  assert.deepEqual(current.body.rows[0].waybill_correction.evidence_ids,[labelFixPhoto]);
+  assert(!JSON.stringify(current.body).includes(proposed.phone));
+  const {createElement}=await import("react");
+  const {renderToStaticMarkup}=await import("react-dom/server");
+  const {WaybillCorrection}=await import("../app/waybill-correction");
+  const view=(id:string)=>renderToStaticMarkup(createElement(WaybillCorrection,{
+    waybill:current.body.rows[0],carriers:[],actorId:id,canManage:true,onChanged:()=>{},
+  }));
+  assert.match(view(whAdmin1.userId),/original remains active/);
+  assert.doesNotMatch(view(whAdmin1.userId),/Approve replacement/);
+  assert.match(view(secondary.userId),/View proposed label/);
+  assert.match(view(secondary.userId),/Approve replacement/);
+  assert(!view(secondary.userId).includes(proposed.phone));
+  const proofPath="/media/"+labelFixPhoto+"/url";
+  await secondary.client.fetch(proofPath,undefined,"GET",200);
+  await superAdmin.client.fetch(proofPath,undefined,"GET",200);
+  for(const denied of [whAdmin2,supportStaff,custA]) await denied.client.fetch(proofPath,undefined,"GET",404);
+  assert.equal((await supportStaff.client.fetch(`/staff/tracking/${trackerId1}`)).body.rows[0].waybill_correction,null);
+  await whAdmin1.client.fetch(path,decision,"POST",403);
+  await whAdmin2.client.fetch(path,decision,"POST",403);
+  await whNoMfa.client.fetch(path,decision,"POST",403);
+  await supportStaff.client.fetch(path,decision,"POST",403);
+  await secondary.client.fetch(path,{...decision,revision:2},"POST",409);
+  await secondary.client.fetch(path,{...decision,confirmed:false},"POST",422);
+  assert.equal(await customerWaybill(),wb1);
+  // A failure at the transaction boundary must undo approval, new tracker,
+  // dispatch synchronization and all related events, not just the HTTP result.
+  const {reviewWaybillCorrection}=await import("../packages/core/logistics");
+  await assert.rejects(transaction(async db=>{
+    const result=await reviewWaybillCorrection(db,{id:secondary.userId,kind:"staff",org:null,roles:["warehouse_admin"]},
+      trackerId1,pending.body.correction_id,decision,sha256(secondary.client.jar.get("session")!));
+    assert.equal(result.review_state,"approved");
+    throw new Error("isolated rollback after publication");
+  }),/isolated rollback after publication/);
+  assert.equal(await customerWaybill(),wb1);
+  const notPublished=(await pool.query(`SELECT tracking_norm,carrier_code,handed_over_at,handed_over_by,
+    outbound_tracker_id,handover_evidence_media_ids,revision FROM outbound_carton_dispatches WHERE shipment_id=$1`,[shipmentId1])).rows[0];
+  assert.deepEqual(notPublished,original);
+  assert.equal((await pool.query("SELECT id FROM tracking_records WHERE supersedes_id=$1",[trackerId1])).rowCount,0);
+  const reviewKey=randomUUID();
+  const [corrected,replay]=await Promise.all([
+    secondary.client.fetch(path,decision,"POST",200,reviewKey),
+    secondary.client.fetch(path,decision,"POST",200,reviewKey),
+  ]);
+  assert.equal(corrected.body.review_state,"approved");
+  assert.equal(replay.body.tracking_id,corrected.body.tracking_id);
+  await whAdmin2.client.fetch(proofPath,undefined,"GET",404);
+  await superAdmin.client.fetch(path,decision,"POST",409);
+  assert.equal((await pool.query("SELECT id FROM tracking_records WHERE supersedes_id=$1",[trackerId1])).rowCount,1);
+  assert.equal((await pool.query("SELECT id FROM outbox_events WHERE type='tracking.corrected' AND payload->>'supersedes_id'=$1",[trackerId1])).rowCount,1);
+  assert.equal(await customerWaybill(),proposed.tracking_no);
   assert.equal(corrected.body.tracking_no, "SF66CORR001");
   assert.equal(corrected.body.generation, 2);
 
@@ -1083,7 +1218,7 @@ test("T66-3 (§19 Logistics Protocol + MFA Waybill Correction): Kuaidi100 signat
   assert.deepEqual(dispAfterCorr.handover_evidence_media_ids, [hoEvidence1]);
 
   // Direct /staff/tracking/:id/correct also checks carton conflicts and keeps outbound_carton_dispatches synchronized
-  const directSync = await whAdmin1.client.fetch(
+  const directProposal = await whAdmin1.client.fetch(
     `/staff/tracking/${corrected.body.tracking_id}/correct`,
     {
       revision: corrected.body.revision,
@@ -1095,6 +1230,12 @@ test("T66-3 (§19 Logistics Protocol + MFA Waybill Correction): Kuaidi100 signat
     "POST",
     200,
   );
+  assert.equal(directProposal.body.review_state,"pending");
+  assert.equal(await customerWaybill(),proposed.tracking_no);
+  const directSync=await superAdmin.client.fetch(reviewPath(directProposal.body.correction_id,corrected.body.tracking_id),decision,"POST",200);
+  assert.equal(directSync.body.review_state,"approved");
+  assert.equal(await customerWaybill(),"ZTO66DIRSYNC1");
+  assert.equal(new Date(dispAfterCorr.handed_over_at).getTime(),new Date(original.handed_over_at).getTime());
   const { rows: [dispAfterDirect] } = await pool.query(
     `SELECT tracking_norm, carrier_code, outbound_tracker_id FROM outbound_carton_dispatches WHERE shipment_id = $1`,
     [shipmentId1],

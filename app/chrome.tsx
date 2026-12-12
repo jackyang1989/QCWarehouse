@@ -387,7 +387,7 @@ const navIcons:Record<string,string>={
   "/account/notifications":"notifications","/notifications":"notifications","/support":"support",
   "/wh":"overview","/wh/scan":"scan","/wh/intake":"intake","/wh/packages":"packages","/wh/samples":"items",
   "/wh/storage":"storage","/wh/inspection":"inspection","/wh/execute":"execute","/wh/sync":"sync",
-  "/wh/review":"review","/wh/dispatch":"dispatch","/wh/logistics":"logistics","/wh/stocktakes":"stocktakes","/wh/notifications":"notifications",
+  "/wh/review":"review","/wh/dispatch":"dispatch","/wh/packing":"storage","/wh/dispatch-desk":"dispatch","/wh/logistics":"logistics","/wh/stocktakes":"stocktakes","/wh/notifications":"notifications",
   "/admin":"overview","/admin/orders":"orders","/admin/customers":"users","/admin/tickets":"support","/admin/notifications":"notifications",
   "/admin/inspections":"inspection","/admin/media":"reports","/admin/golden-samples":"compare","/admin/dispositions":"compare",
   "/admin/refunds":"refunds","/admin/payments":"payments","/admin/finance":"analytics","/admin/logistics":"logistics",
@@ -409,7 +409,7 @@ const navigationSections = {
     ["workspace.groupAccount",["/account","/account/billing","/account/notifications","/support"]],
   ],
   warehouse: [
-    ["workspace.groupWarehouse",["/wh","/wh/scan","/wh/intake","/wh/packages","/wh/samples","/wh/storage","/wh/inspection","/wh/execute","/wh/sync","/wh/review","/wh/dispatch","/wh/logistics","/wh/stocktakes","/wh/notifications"]],
+    ["workspace.groupWarehouse",["/wh","/wh/scan","/wh/intake","/wh/packages","/wh/samples","/wh/storage","/wh/inspection","/wh/execute","/wh/sync","/wh/review","/wh/dispatch","/wh/packing","/wh/dispatch-desk","/wh/logistics","/wh/stocktakes","/wh/notifications"]],
   ],
   admin: [
     ["workspace.groupAdmin",["/admin","/admin/orders","/admin/customers","/admin/tickets","/admin/notifications","/admin/inspections","/admin/media","/admin/golden-samples","/admin/dispositions","/admin/refunds","/admin/payments","/admin/finance","/admin/logistics","/admin/incidents","/admin/privacy"]],

@@ -1,0 +1,26 @@
+.desk {display:grid;align-items:start;gap:14px;grid-template-columns:minmax(210px,0.85fr) minmax(0,1.14fr) minmax(0,1.35fr);color:#182c45}
+.desk > *, .body, .card, .block {min-width:0;overflow-wrap:anywhere}
+.block, .card {padding:16px;border-radius:12px;background:#fff;border:1px solid #d7e2ee}
+.block, .queue, .body, .stack, .card {display:grid;align-content:start;gap:12px}
+.block h2,.block h3,.card h3,.card h2,.block p,.card p,.desk dl,.desk dd,.desk ul {margin:0}
+.block h2,.card h2 {font-size:18px}
+.card h3,.block h3 {font-size:15px}
+.block small,.card small,.card dt {color:#4b637a;font-size:13px}
+.card dt {margin-top:6px}
+.card dd {display:flex;justify-content:space-between;gap:6px;align-items:start}
+.card dd button {flex:none}
+.card :is(select,input,textarea),.block :is(select,input,textarea) {width:100%;max-width:100%;min-width:0}
+.card :is(input[type=checkbox],input[type=radio]) {width:auto}
+.row {display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.card summary {cursor:pointer;color:#1452b7;font-weight:600;line-height:1.8}
+.card details[open] > summary {margin-bottom:12px}
+.ticket {padding:12px;text-align:left;display:grid;gap:5px;cursor:pointer;background:#fff;border:1px solid #d6e0ef;border-radius:8px;color:inherit;overflow-wrap:anywhere;font:inherit;font-size:14px}
+.ticket:hover {background:#f5f8ff}
+.ticket[aria-pressed=true] {border-color:#2a65da;box-shadow:inset 3px 0 #2a65da;background:#edf4ff}
+.ok,.warning {border-left:4px solid #ce830c;background:#fffaef;color:#754708;border-radius:8px;padding:12px;line-height:1.6;font-size:14px}
+.ok {border-color:#08835e;background:#edfaf5;color:#06583e}
+.queue {max-height:65vh;overflow:auto;overscroll-behavior:contain}
+.hold {position:sticky;top:84px;max-height:calc(100vh - 96px);overflow:auto}
+.list {padding-left:18px}
+@media(max-width:1260px){.desk{grid-template-columns:minmax(200px,0.9fr) minmax(0,1.2fr)}.hold{position:static;grid-column:1/-1;max-height:none}}
+@media(max-width:760px){.desk{grid-template-columns:minmax(0,1fr)}.queue{max-height:232px}.block,.card{padding:12px}}
