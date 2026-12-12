@@ -1,11 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Action, checked, CodeButton, DateInput, DefectAnnotator, type DefectAnnotation, Empty, ErrorBlock, Field, FileInput, Form, MediaButton, ModalDrawer, Panel, Photo, request, RequestError, Select, StaffObjectDrawer, type StaffObjectTarget, stamp, Table, Tag, text, upload, useLoad, usd, type Row } from "./ui";
 import { switchDemoPortal } from "./chrome";
 import { useLocale } from "./i18n-client";
+import { staffAccess } from "../packages/core/staff-access";
 import { staffTabs } from "../packages/core/portal-routes";
 import {
   AdminTabs,
@@ -1765,17 +1766,19 @@ const ALERT_STATE_ZH: Record<string, { label: string; tone: "red" | "yellow" | "
   resolved: { label: "已解除", tone: "green" },
 };
 
-export function LogisticsDesk({actor}:{actor?:Row}) {
-  const {data,error,reload}=useLoad("/staff/tracking");
-  const monitor=useLoad("/staff/tracking/monitor");
+export function LogisticsDesk({actor,trackerId}:{actor?:Row;trackerId?:string}) {
+  const router=useRouter();
+  const {data,error,reload}=useLoad(trackerId?`/staff/tracking/${trackerId}`:"/staff/tracking");
+  const monitor=useLoad(trackerId?null:"/staff/tracking/monitor");
   const carriers=useLoad("/carriers");
+  const canOpenAdminTracking=Boolean(trackerId||actor?.roles?.some((role:string)=>(staffAccess.tracking as readonly string[]).includes(role)));
   const [tab,setTab]=useState<"all"|"inbound"|"outbound"|"delivered_unreceived"|"alerts">("all");
   const [searchQ,setSearchQ]=useState("");
   const [transportFilter,setTransportFilter]=useState("");
   const [selectedId,setSelectedId]=useState<string>("");
   const [drawer,setDrawer]=useState<StaffObjectTarget|null>(null);
   const rows:Row[]=data?.rows??[];
-  const selectedTrack=rows.find(r=>r.id===selectedId);
+  const selectedTrack=trackerId&&error?undefined:rows.find(r=>r.id===(trackerId??selectedId));
   const canTranslate=Boolean(actor?.roles?.some((r:string)=>["receiver","support","reviewer","warehouse_admin","super_admin"].includes(r)));
   const canCorrectWaybill=Boolean(actor?.roles?.some((r:string)=>["warehouse_admin","super_admin"].includes(r)));
   const isSuperAdmin=Boolean(actor?.roles?.includes("super_admin"));
@@ -1830,13 +1833,13 @@ export function LogisticsDesk({actor}:{actor?:Row}) {
     {monitor.error&&<ErrorBlock error={monitor.error}/>}
 
     {monitor.data&&<div className="stats" aria-label="物流监控指标">
-      <div className="stat"><span className="label">24h 查询请求</span><strong className="value">{monitor.data.quota_summary.queries_24h}</strong><small className="detail">活跃订阅 {monitor.data.quota_summary.active_subscriptions} 条</small></div>
-      <div className="stat"><span className="label">限频 / 额度异常</span><strong className="value">{monitor.data.quota_summary.rate_limited_24h + monitor.data.quota_summary.quota_exhausted_24h}</strong><small className="detail">鉴权报错 {monitor.data.quota_summary.auth_errors_24h} 次</small></div>
+      <div className="stat"><span className="label">24h 查询请求</span><strong className="value">{monitor.data.quota_summary.provider_attempts_global?monitor.data.quota_summary.queries_24h:"—"}</strong><small className="detail">活跃订阅 {monitor.data.quota_summary.active_subscriptions} 条</small></div>
+      <div className="stat"><span className="label">限频 / 额度异常</span><strong className="value">{monitor.data.quota_summary.provider_attempts_global?monitor.data.quota_summary.rate_limited_24h + monitor.data.quota_summary.quota_exhausted_24h:"—"}</strong><small className="detail">{monitor.data.quota_summary.provider_attempts_global?`鉴权报错 ${monitor.data.quota_summary.auth_errors_24h} 次`:"供应商额度为全局指标 · Global provider quota"}</small></div>
       <div className="stat"><span className="label">异常运输告警</span><strong className="value">{pendingAlertsCount}</strong><small className="detail">超 SLA 未处置 {openAlerts.filter((a:Row)=>a.overdue).length} 起</small></div>
       <div className="stat"><span className="label">已签收待实收</span><strong className="value">{unreceivedList.length}</strong><small className="detail">承运商签收但未扫入仓库</small></div>
     </div>}
 
-    <AdminTabs
+    {trackerId?<div className="actions"><Link className="button sm" href="/admin/logistics">返回物流监控 · Back to tracking monitor</Link></div>:<AdminTabs
       active={tab}
       onChange={next=>setTab(next as typeof tab)}
       tabs={[
@@ -1846,7 +1849,7 @@ export function LogisticsDesk({actor}:{actor?:Row}) {
         {id:"delivered_unreceived",label:"签收未实收催办",count:unreceivedList.length},
         {id:"alerts",label:"异常告警与错误队列",count:pendingAlertsCount+errorQueue.length},
       ]}
-    />
+    />}
 
     {tab==="delivered_unreceived"&&(
       <Panel title="承运商已签收但仓库尚未登记实收" subtitle="此类包裹快递已显示妥投但仓库尚未扫码入库，须核查快递柜/门卫或发起异常处理。">
@@ -1873,7 +1876,7 @@ export function LogisticsDesk({actor}:{actor?:Row}) {
         <Table
           headers={["运单号","方向与承运商","所属客户与订单","异常类型","状态 / 超期","截止时间","跟进操作"]}
           rows={openAlerts.map((a:Row)=>[
-            <CodeButton key="tr" code={a.tracking_norm} onClick={()=>setDrawer({kind:"tracking",ref:a.tracking_norm})}/>,
+            <Link key="tr" className="code" href={`/admin/logistics/${a.tracker_id}`}>{a.tracking_norm}</Link>,
             <div key="dir" className="cell-stack">
               <BizTag dict={DIRECTION_ZH} value={a.direction}/>
               <small className="muted">{a.carrier_name_zh??a.carrier_code??"—"}</small>
@@ -1923,8 +1926,14 @@ export function LogisticsDesk({actor}:{actor?:Row}) {
         id="waybill-detail-workbench"
         title={`运单全宽详情与双语轨迹复核台 · ${selectedTrack.tracking_norm}`}
         subtitle={`${selectedTrack.carrier_name_zh??selectedTrack.carrier_code??""} · ${DIRECTION_ZH[selectedTrack.direction]?.label??selectedTrack.direction}`}
-        badge={<button type="button" className="button sm" onClick={()=>setSelectedId("")}>收起运单工作台 ✕</button>}
+        badge={trackerId?<Tag tone={selectedTrack.closed_at?"gray":"blue"}>{selectedTrack.closed_at?"历史 · Archived":"当前 · Current"}</Tag>:<button type="button" className="button sm" onClick={()=>setSelectedId("")}>收起运单工作台 ✕</button>}
       >
+        {selectedTrack.closed_at&&<div className="actions"><span>此运单已归档，只读保留原轨迹。 · Archived record, read only.</span>
+          {selectedTrack.successor_id&&<Link className="button sm" href={`/admin/logistics/${selectedTrack.successor_id}`}>查看更正后的运单 · View replacement</Link>}
+        </div>}
+        {Boolean(selectedTrack.alerts?.length)&&<Table headers={["异常 / Exception","状态 / State","负责人 / Assignee","期限 / Due"]} rows={selectedTrack.alerts.map((x:Row)=>[
+          TRACKING_ALERT_KIND_ZH[x.kind]??x.kind,x.state,x.assignee_name??"—",stamp(x.due_at),
+        ])}/>}
         <div className="metric-strip" style={{marginBottom:14}} aria-label="运单四阶段状态对照">
           <div className="metric">
             <span>① 承运商运输与签收</span>
@@ -1957,7 +1966,7 @@ export function LogisticsDesk({actor}:{actor?:Row}) {
           </div>
           <div>
             <h3 style={{marginTop:0}}>受控运单号与承运商纠偏</h3>
-            {canCorrectWaybill&&carrierChoices.length>0?(
+            {selectedTrack.closed_at?<Empty>历史记录不能再次更正。 · Archived records cannot be corrected.</Empty>:canCorrectWaybill&&carrierChoices.length>0?(
               <div className="card" style={{margin:0}}>
                 <p className="small muted">原运单记录将归档为历史快照并保留关联；已交接出库运单修正必须上传面单照片凭证。</p>
                 <Form key={`corr-${selectedTrack.id}-${selectedTrack.revision}`} label="确认修正运单" run={async f=>{
@@ -1968,16 +1977,15 @@ export function LogisticsDesk({actor}:{actor?:Row}) {
                   } else if(selectedTrack.shipment_id) {
                     throw new Error("已出库运单修正必须上传面单照片凭证。");
                   }
-                  await request(`/staff/tracking/${selectedTrack.id}/correct`,"POST",{
+                  const corrected=await request(`/staff/tracking/${selectedTrack.id}/correct`,"POST",{
                     revision:selectedTrack.revision??1,
                     carrier_code:text(f,"carrier_code"),
                     tracking_no:text(f,"tracking_no"),
                     reason:text(f,"reason"),
                     ...(evidenceIds.length?{evidence_ids:evidenceIds}:{}),
                   });
-                  setSelectedId("");
-                  reload();
-                  monitor.reload();
+                  if(trackerId&&corrected.tracking_id) router.replace(`/admin/logistics/${corrected.tracking_id}`);
+                  else {setSelectedId("");reload();monitor.reload();}
                 }}>
                   <div className="fields">
                     <Select name="carrier_code" label="更正后承运商" value={selectedTrack.carrier_code??carrierChoices[0]?.id} choices={carrierChoices}/>
@@ -1998,7 +2006,7 @@ export function LogisticsDesk({actor}:{actor?:Row}) {
             ev.text_zh??"—",
             ev.text_en??<span className="muted">尚未录入英文译稿</span>,
             <Tag key="st" tone={ev.reviewed_at?"green":ev.translation_id?"yellow":"gray"}>{ev.reviewed_at?"已独立复核发布":ev.translation_id?"译稿待第二人复核":"待翻译"}</Tag>,
-            canTranslate?<div key="act" className="stack" style={{gap:6}}>
+            canTranslate&&!selectedTrack.closed_at?<div key="act" className="stack" style={{gap:6}}>
               <Form inline key={`tr-${ev.id}-${ev.translation_id??"new"}`} label="保存译稿" run={async f=>{
                 await request(`/staff/tracking/${selectedTrack.id}/translations`,"POST",{
                   tracking_event_id:ev.id,
@@ -2023,7 +2031,7 @@ export function LogisticsDesk({actor}:{actor?:Row}) {
       </Panel>
     )}
 
-    {(tab==="all"||tab==="inbound"||tab==="outbound")&&<>
+    {!trackerId&&(tab==="all"||tab==="inbound"||tab==="outbound")&&<>
       <div className="admin-toolbar">
         <label>
           检索运单 / 客户码 / 订单号 / 包裹码
@@ -2058,7 +2066,7 @@ export function LogisticsDesk({actor}:{actor?:Row}) {
             headers={["运单号 / 方向","承运商","客户码与关联订单","承运商运输状态","仓库实收 / 称重 / 核身状态","同步状态","轨迹数","最近同步","全宽工作区"]}
             rows={filteredRows.map((r:Row)=>[
               <div key="tr" className="cell-stack">
-                <CodeButton code={r.tracking_norm} onClick={()=>setSelectedId(prev=>prev===r.id?"":r.id)}/>
+                {canOpenAdminTracking?<Link className="code" href={`/admin/logistics/${r.id}`}>{r.tracking_norm}</Link>:<CodeButton code={r.tracking_norm} onClick={()=>setSelectedId(prev=>prev===r.id?"":r.id)}/>}
                 <BizTag dict={DIRECTION_ZH} value={r.direction}/>
               </div>,
               <div key="ca" className="cell-stack">

@@ -5,12 +5,25 @@ import { encryptSecret, decryptSecret, requireStaffMfa } from "./auth";
 import { trackingSettings } from "./integrations";
 import { validCarrier, waybill } from "./intake";
 import { staffAccess } from "./staff-access";
-import { assertWarehouseAccess } from "./label-templates";
+import { resolveScopedWarehouses } from "./label-templates";
 import { Problem, audit, event, guard, hash, isDemo, lock, one, organization, revision, role, uuid, type Actor } from "./common";
 
 const md5=(s:string)=>createHash("md5").update(s).digest("hex").toUpperCase();
 const manualQueryCooldownMs=60*60_000;
 const blockedManualSyncStates=["stopped","superseded","needs_carrier","needs_verification","unsupported","delayed"];
+// t is the persisted tracking_record. An unassigned record is available only to unscoped staff.
+const trackingWarehouseSql=`coalesce(
+  (select d.warehouse_id from outbound_carton_dispatches d where d.shipment_id=t.shipment_id limit 1),
+  (select p.warehouse_id from packages p where p.id=t.package_id),
+  (select w.warehouse_id from package_advices a join warehouse_addresses w on w.id=a.address_id where a.id=t.advice_id)
+)`;
+async function assertTrackingWarehouse(db:DB, actor:Actor, trackerId:string) {
+  const scope=await resolveScopedWarehouses(db,actor);
+  if(scope===null) return;
+  const access=await db.query(`select 1 from tracking_records t where t.id=$1 and ${trackingWarehouseSql}=any($2::uuid[])`,[trackerId,scope]);
+  guard(access.rowCount,"WAREHOUSE_SCOPE_DENIED","This tracking record is outside your warehouse access.",403);
+}
+
 function trackingQueryEnabled() {
   const {key,customer}=trackingSettings();
   return !isDemo()&&Boolean(key&&customer);
@@ -380,9 +393,7 @@ export async function correctStaffTracking(
       [t.shipment_id],
     )).rows[0]??null
     :null;
-  if(linkedDispatch) {
-    await assertWarehouseAccess(db,actor,linkedDispatch.warehouse_id);
-  }
+  await assertTrackingWarehouse(db,actor,trackerId);
   const evidenceIds=[...new Set(input.evidence_ids??[])];
   if(t.shipment_id) {
     guard(evidenceIds.length>=1,"EVIDENCE_REQUIRED","Outbound waybill correction after handover requires label photo evidence.",422);
@@ -431,6 +442,11 @@ export async function correctStaffTracking(
   await audit(db,actor,"staff_correct_tracking","tracking_records",next.id,{supersedes_id:t.id,tracking_norm:norm,carrier_code:carrierCode,reason:input.reason,evidence_ids:evidenceIds});
   return {tracking_id:next.id,generation:next.generation,revision:next.revision,tracking_no:norm,carrier_code:carrierCode};
 }
+async function requireActiveTranslationTracker(db:DB,actor:Actor,id:string) {
+  await assertTrackingWarehouse(db,actor,id);
+  const {closed_at}=await one<{closed_at:string|null}>(db,"select closed_at from tracking_records where id=$1 for share",[id]);
+  guard(!closed_at,"TRACKING_ARCHIVED","Archived tracking records are read only.",409);
+}
 export async function submitTrackingTranslation(
   db:DB,actor:Actor,trackerId:string,input:{event_id?:string;tracking_event_id?:string;source_hash?:string;text?:string;text_en?:string}
 ) {
@@ -439,6 +455,7 @@ export async function submitTrackingTranslation(
   const textEn=input.text_en??input.text??"";
   guard(eventId && textEn.trim().length>=2,"INVALID_REQUEST","Provide tracking_event_id and translated English text.",422);
   const ev=await one<{id:string;tracker_id:string;text_zh:string|null}>(db,"select id,tracker_id,text_zh from tracking_events where id=$1 and tracker_id=$2",[eventId,trackerId]);
+  await requireActiveTranslationTracker(db,actor,trackerId);
   const expectedHash=hash(ev.text_zh??"");
   if(input.source_hash) {
     guard(input.source_hash===expectedHash,"SOURCE_HASH_MISMATCH","The Chinese source event text does not match the provided hash.");
@@ -458,7 +475,8 @@ export async function approveTrackingTranslation(db:DB,actor:Actor,translationId
   const tr=await one<{id:string;event_id:string;source_hash:string;locale:string;body:string;source:string;reviewer_id:string|null}>(db,
     "select * from tracking_translations where id=$1 for update",[translationId]);
   guard(tr.source!=="draft:"+actor.id,"SELF_REVIEW_FORBIDDEN","Translation drafts must be approved by a different staff member.",403);
-  const ev=await one<{id:string;text_zh:string|null}>(db,"select id,text_zh from tracking_events where id=$1",[tr.event_id]);
+  const ev=await one<{id:string;text_zh:string|null;tracker_id:string}>(db,"select id,text_zh,tracker_id from tracking_events where id=$1",[tr.event_id]);
+  await requireActiveTranslationTracker(db,actor,ev.tracker_id);
   guard(hash(ev.text_zh??"")===tr.source_hash,"TRANSLATION_STALE","Source event text changed after the translation was drafted.");
   await db.query("update tracking_translations set source='manual_reviewed',reviewer_id=$2,reviewed_at=now() where id=$1",[tr.id,actor.id]);
   await audit(db,actor,"approve_tracking_translation","tracking_translations",tr.id,{event_id:tr.event_id,source_hash:tr.source_hash});
@@ -569,11 +587,14 @@ export async function subscribeTrackingOnce() {
   }
   return true;
 }
-export async function trackingAdmin(db:DB,actor:Actor) {
+export async function trackingAdmin(db:DB,actor:Actor,trackerId?:string) {
   role(actor,...staffAccess.tracking);
+  const scope=await resolveScopedWarehouses(db,actor);
   const rows=(await db.query(`select t.id,t.direction,t.carrier_code,c.labels->>'zh-CN' carrier_name_zh,
     t.tracking_norm,t.revision,t.transport_state,t.sync_state,t.package_id,t.shipment_id,
-    t.last_success_at,t.latest_event_at,
+    t.last_success_at,t.latest_event_at,t.closed_at,
+    (select n.id from tracking_records n where n.supersedes_id=t.id order by n.generation desc limit 1) successor_id,
+    coalesce((select jsonb_agg(jsonb_build_object('id',a.id,'kind',a.kind,'state',a.state,'due_at',a.due_at,'assignee_id',a.assignee_id,'assignee_name',u.display_name,'ticket_id',a.ticket_id) order by a.episode desc) from tracking_alerts a left join users u on u.id=a.assignee_id where a.tracker_id=t.id and $1::uuid is not null),'[]'::jsonb) alerts,
     crp.receiving_code,crp.user_id customer_user_id,
     p.code package_code,p.state package_state,p.received_at package_received_at,p.weight_g package_weight_g,p.received_quantity package_received_quantity,
     (select count(*)::int from warehouse_items wi where wi.package_id=p.id and wi.parent_item_id is null) logged_item_count,
@@ -600,8 +621,9 @@ export async function trackingAdmin(db:DB,actor:Actor) {
     left join customer_receiving_profiles crp on crp.org_id=t.org_id
     left join packages p on p.id=t.package_id
     left join shipments sh on sh.id=t.shipment_id
-    where t.closed_at is null
-    order by t.latest_event_at desc nulls last,t.next_query_at desc nulls last limit 150`)).rows;
+    where (($1::uuid is null and t.closed_at is null) or t.id=$1)
+      and ($2::uuid[] is null or ${trackingWarehouseSql}=any($2))
+    order by t.latest_event_at desc nulls last,t.next_query_at desc nulls last limit 150`,[trackerId??null,scope])).rows;
   return rows.map((r:any)=>{
     const zh_events=(Array.isArray(r.raw_events)?r.raw_events:[]).map((ev:any)=>{
       const source_hash=hash(ev.text_zh??"");
@@ -615,6 +637,8 @@ export async function trackingAdmin(db:DB,actor:Actor) {
 export async function trackingMonitor(db:DB,actor:Actor) {
   role(actor,...staffAccess.tracking);
   const cfg=trackingSettings();
+  const scope=await resolveScopedWarehouses(db,actor);
+  const trackingFilter=`($1::uuid[] is null or ${trackingWarehouseSql}=any($1))`;
   const carriers=(await db.query(
     `select code,provider_code,labels,phone_rule,enabled,
             coalesce(labels->>'zh-CN',code) name_zh,
@@ -634,15 +658,19 @@ export async function trackingMonitor(db:DB,actor:Actor) {
     failed_subscriptions:number;
   }>(
     db,
-    `select
-       (select count(*)::int from tracking_query_attempts where reserved_at>now()-interval '24 hours') queries_24h,
-       (select count(*)::int from tracking_query_attempts where reserved_at>now()-interval '24 hours' and outcome='ok') ok_24h,
-       (select count(*)::int from tracking_query_attempts where reserved_at>now()-interval '24 hours' and outcome='rate_limited') rate_limited_24h,
-       (select count(*)::int from tracking_query_attempts where reserved_at>now()-interval '24 hours' and outcome='quota_exhausted') quota_exhausted_24h,
-       (select count(*)::int from tracking_query_attempts where reserved_at>now()-interval '24 hours' and outcome='auth_error') auth_errors_24h,
-       (select count(*)::int from tracking_query_attempts where reserved_at>now()-interval '24 hours' and outcome='provider_error') provider_errors_24h,
-       (select count(*)::int from tracking_subscriptions where status='active') active_subscriptions,
-       (select count(*)::int from tracking_subscriptions where status in ('failed','unknown')) failed_subscriptions`
+    `with global_attempts as (
+       select a.* from tracking_query_attempts a where $1::uuid[] is null
+     ), scoped_subscriptions as (
+       select s.* from tracking_subscriptions s join tracking_records t on t.id=s.tracker_id where ${trackingFilter}
+     ) select
+       (select count(*)::int from global_attempts where reserved_at>now()-interval '24 hours') queries_24h,
+       (select count(*)::int from global_attempts where reserved_at>now()-interval '24 hours' and outcome='ok') ok_24h,
+       (select count(*)::int from global_attempts where reserved_at>now()-interval '24 hours' and outcome='rate_limited') rate_limited_24h,
+       (select count(*)::int from global_attempts where reserved_at>now()-interval '24 hours' and outcome='quota_exhausted') quota_exhausted_24h,
+       (select count(*)::int from global_attempts where reserved_at>now()-interval '24 hours' and outcome='auth_error') auth_errors_24h,
+       (select count(*)::int from global_attempts where reserved_at>now()-interval '24 hours' and outcome='provider_error') provider_errors_24h,
+       (select count(*)::int from scoped_subscriptions where status='active') active_subscriptions,
+       (select count(*)::int from scoped_subscriptions where status in ('failed','unknown')) failed_subscriptions`,[scope]
   );
   const errorQueue=(await db.query(
     `select t.id,t.direction,t.carrier_code,c.labels->>'zh-CN' carrier_name_zh,
@@ -655,10 +683,10 @@ export async function trackingMonitor(db:DB,actor:Actor) {
      left join carriers c on c.code=t.carrier_code
      left join customer_receiving_profiles crp on crp.org_id=t.org_id
      left join packages p on p.id=t.package_id
-     where t.closed_at is null
+     where t.closed_at is null and ${trackingFilter}
        and (t.sync_state in ('provider_error','delayed','needs_verification','needs_carrier','stopped','unsupported','no_record')
             or t.transport_state in ('exception','returning','returned'))
-     order by t.next_query_at asc nulls first limit 100`
+     order by t.next_query_at asc nulls first limit 100`,[scope]
   )).rows;
   const alerts=(await db.query(
     `select a.id,a.tracker_id,a.kind,a.episode,a.state,a.assignee_id,a.due_at,a.ticket_id,a.last_notified_at,
@@ -671,7 +699,8 @@ export async function trackingMonitor(db:DB,actor:Actor) {
      join tracking_records t on t.id=a.tracker_id
      left join carriers c on c.code=t.carrier_code
      left join customer_receiving_profiles crp on crp.org_id=t.org_id
-     order by a.state in ('open','acknowledged') desc,a.due_at asc nulls last,a.episode desc limit 100`
+     where ${trackingFilter}
+     order by a.state in ('open','acknowledged') desc,a.due_at asc nulls last,a.episode desc limit 100`,[scope]
   )).rows;
   const deliveredUnreceived=(await db.query(
     `select t.id,t.id tracking_id,t.carrier_code,c.labels->>'zh-CN' carrier_name_zh,
@@ -683,11 +712,11 @@ export async function trackingMonitor(db:DB,actor:Actor) {
      from tracking_records t
      left join carriers c on c.code=t.carrier_code
      left join customer_receiving_profiles crp on crp.org_id=t.org_id
-     where t.closed_at is null
+     where t.closed_at is null and ${trackingFilter}
        and t.direction='inbound'
        and t.transport_state='delivered'
        and t.package_id is null
-     order by t.latest_event_at desc nulls last limit 100`
+     order by t.latest_event_at desc nulls last limit 100`,[scope]
   )).rows;
   return {
     provider_config:{
@@ -698,7 +727,7 @@ export async function trackingMonitor(db:DB,actor:Actor) {
       demo_mode:isDemo(),
     },
     carriers,
-    quota_summary:quota,
+    quota_summary:{...quota,provider_attempts_global:scope===null},
     error_queue:errorQueue,
     alerts,
     delivered_unreceived:deliveredUnreceived,
@@ -720,6 +749,7 @@ export async function updateTrackingAlert(
     state:string;
     ticket_id:string|null;
   }>(db,"select * from tracking_alerts where id=$1 for update",[alertId]);
+  await assertTrackingWarehouse(db,actor,a.tracker_id);
   const nextState=input.action==="resolve"?"resolved":"acknowledged";
   await db.query(
     "update tracking_alerts set state=$2,assignee_id=coalesce(assignee_id,$3) where id=$1",

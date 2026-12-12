@@ -3,6 +3,7 @@ import { requireStaffMfa } from "./auth";
 import { audit, guard, lock, one, role, uuid, type Actor } from "./common";
 import { QUEUE_EXECUTION_POOLS, resolveUnknownOutcomeJob, type QueuePoolName, type ReliableQueueJob } from "./queue-contract";
 import { startWorkerLeaseHeartbeat } from "./worker-lease";
+import { staffTrackingRecordPath } from "./tracking-path";
 
 export const POOL_PRIORITY_ORDER: readonly QueuePoolName[] = [
   "payment_settlement",
@@ -146,7 +147,7 @@ export function sanitizeJobPayloadSummary(
   } else if (typeof safe.ticket_id === "string") {
     businessLink = `/admin/tickets`;
   } else if (typeof safe.tracker_id === "string" || typeof safe.shipment_id === "string") {
-    businessLink = `/admin/logistics`;
+    businessLink = staffTrackingRecordPath(safe.tracker_id) ?? "/admin/logistics";
   } else if (typeof safe.version_id === "string" || eventType === "report.render") {
     businessLink = `/admin/inspections`;
   }

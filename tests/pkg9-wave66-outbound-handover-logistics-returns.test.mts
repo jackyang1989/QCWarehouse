@@ -28,6 +28,8 @@ const { pool, transaction } = await import("../packages/db");
 const { seedAuthoritativeChinaRegions } = await import("../packages/core/regions-seed");
 const { reconcileStripeSecondaryBillingWebhook } = await import("../packages/core/unified-receivables");
 const { consumeTrackingCallback } = await import("../packages/core/logistics");
+const { notificationActionPath } = await import("../packages/core/communications");
+const { sanitizeJobPayloadSummary } = await import("../packages/core/worker-runtime");
 const { runStorageAccrualAndReminderCycle } = await import("../packages/core/ordinary-storage");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
 const { encryptSecret } = await import("../packages/core/auth");
@@ -991,6 +993,28 @@ test("T66-3 (§19 Logistics Protocol + MFA Waybill Correction): Kuaidi100 signat
   assert.equal(alertRows.length, 1);
   assert.equal(alertRows[0]!.kind, "exception");
 
+  const route = `/admin/logistics/${trackerId1}`;
+  assert.equal(notificationActionPath("tracking.exception_opened",{tracker_id:trackerId1.toUpperCase()},null,"staff"),route);
+  assert.equal(notificationActionPath("tracking.exception_opened",{tracker_id:trackerId1},null,"customer"),"/account/notifications");
+  assert.equal(notificationActionPath("tracking.exception_opened",{tracker_id:"../finance"},null,"staff"),"/wh/notifications");
+  assert.equal(sanitizeJobPayloadSummary("tracking.exception_opened",{tracker_id:trackerId1}).business_link,route);
+  const exact = await whAdmin1.client.fetch(`/staff/tracking/${trackerId1}`);
+  assert.equal(exact.body.rows.length, 1);
+  assert.equal(exact.body.rows[0].id, trackerId1);
+  assert.equal(exact.body.rows[0].alerts[0].id, alertRows[0]!.id);
+  assert(!JSON.stringify(exact.body).includes("13800009999"));
+  assert.match(exact.headers.get("cache-control") ?? "", /no-store/);
+  await custA.client.fetch(`/staff/tracking/${trackerId1}`, undefined, "GET", 403);
+  await whAdmin2.client.fetch(`/staff/tracking/${trackerId1}`, undefined, "GET", 404);
+  const foreign = await whAdmin2.client.fetch("/staff/tracking");
+  assert(!foreign.body.rows.some((r: {id:string}) => r.id===trackerId1));
+  const foreignMon = await whAdmin2.client.fetch("/staff/tracking/monitor");
+  assert(!foreignMon.body.alerts.some((r: {tracker_id:string}) => r.tracker_id===trackerId1));
+  await whAdmin2.client.fetch(`/staff/tracking-alerts/${alertRows[0]!.id}`, {action:"acknowledge"}, "POST", 403);
+  await whAdmin2.client.fetch(`/staff/tracking/${trackerId1}/translations`,
+    { tracking_event_id:evRows[0]!.id, source_hash:sha256(evRows[0]!.text_zh), text_en:"Foreign warehouse" }, "POST",403);
+  await whAdmin1.client.fetch(`/staff/tracking/${randomUUID()}`, undefined, "GET", 404);
+
   // Bilingual translation SoD: self-approval rejected (403), peer support approval accepted -> visible in customer 'en' snapshot
   const trDraft = await whAdmin1.client.fetch(
     `/staff/tracking/${trackerId1}/translations`,
@@ -1042,6 +1066,13 @@ test("T66-3 (§19 Logistics Protocol + MFA Waybill Correction): Kuaidi100 signat
   const { rows: [oldTracker] } = await pool.query(`SELECT sync_state, closed_at FROM tracking_records WHERE id = $1`, [trackerId1]);
   assert.equal(oldTracker.sync_state, "superseded");
   assert(oldTracker.closed_at !== null);
+
+  const archived = await whAdmin1.client.fetch(`/staff/tracking/${trackerId1}`);
+  assert.equal(archived.body.rows[0].successor_id, corrected.body.tracking_id);
+  assert.equal(archived.body.rows[0].zh_events[0].text_en, trDraft.body.text);
+  const rejectedEdit = await whAdmin1.client.fetch(`/staff/tracking/${trackerId1}/translations`,
+    { tracking_event_id: evRows[0]!.id, source_hash: sha256(evRows[0]!.text_zh), text_en: "MUST NOT CHANGE HISTORY" }, "POST", 409);
+  assert.equal(rejectedEdit.body.error.code, "TRACKING_ARCHIVED");
 
   const { rows: [dispAfterCorr] } = await pool.query(
     `SELECT tracking_norm, carrier_code, handover_evidence_media_ids, handed_over_at FROM outbound_carton_dispatches WHERE shipment_id = $1`,

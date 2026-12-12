@@ -1535,6 +1535,12 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const refundOptions=path.match(/^\/staff\/orders\/by-number\/(QW-?[A-Z0-9]{4,16})\/refund-options$/);
   if(method==="GET"&&refundOptions) return json(await transaction(db=>orderRefundPayments(db,actorRequired(actor),refundOptions[1])));
   if(method==="GET" && path==="/staff/tracking") return json({rows:await transaction(db=>trackingAdmin(db,actorRequired(actor)))});
+  const staffTrackingDetail=path.match(/^\/staff\/tracking\/([a-f0-9-]{36})$/i);
+  if(method==="GET" && staffTrackingDetail) {
+    const rows=await transaction(db=>trackingAdmin(db,actorRequired(actor),idSchema.parse(staffTrackingDetail[1])));
+    guard(rows.length===1,"NOT_FOUND","Waybill record is unavailable.",404);
+    return privateJson({rows});
+  }
   if(method==="GET" && path==="/staff/tracking/monitor") return json(await transaction(db=>trackingMonitor(db,actorRequired(actor))));
   if(method==="GET" && path==="/staff/disposals") return json(await transaction(db=>listOverdueAndRestrictedQueue(db,actorRequired(actor))));
   const byNo=path.match(/^\/orders\/by-number\/(QW-?[A-Z0-9]{4,16})$/);

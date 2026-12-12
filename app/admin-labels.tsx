@@ -163,7 +163,7 @@ export const DISPOSITION_ACTION_ZH: Record<string, string> = {
 };
 
 export const TRANSPORT_STATE_ZH: Record<string, { label: string; tone: "green" | "yellow" | "blue" | "red" | "gray" }> = {
-  unknown: { label: "待承运商揽收", tone: "gray" },
+  unknown: { label: "尚无可确认的承运商状态", tone: "gray" },
   in_transit: { label: "运输在途", tone: "blue" },
   out_for_delivery: { label: "派送中", tone: "blue" },
   delivered: { label: "承运商已签收", tone: "green" },
@@ -182,9 +182,12 @@ export const SYNC_STATE_ZH: Record<string, { label: string; tone: "green" | "yel
   unsupported: { label: "暂不支持自动查询", tone: "gray" },
   no_record: { label: "暂无物流记录", tone: "gray" },
   stopped: { label: "已停止追踪", tone: "gray" },
+  superseded: { label: "已由更正运单替代", tone: "gray" },
 };
 
 export const TRACKING_ALERT_KIND_ZH: Record<string, string> = {
+  exception: "承运商报告异常",
+  stalled: "物流停滞",
   delivered_unreceived: "已签收但仓库未入库",
   stale_transit: "长时间在途无更新",
   delivery_exception: "派送失败/拦截异常",

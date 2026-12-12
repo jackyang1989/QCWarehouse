@@ -7,6 +7,7 @@ import { maskEmail, queueNotificationEmail, renderTransactionalEmailFromTemplate
 import { normalizeLocaleTag, type EnabledLocale } from "./locale-contract";
 import type { NotificationChannel } from "./messaging-contract";
 import { staffAccess } from "./staff-access";
+import { staffTrackingRecordPath } from "./tracking-path";
 
 export type NotificationCategory =
   | "orders"
@@ -165,6 +166,8 @@ export function notificationActionPath(
 ): string {
   const ticketId = typeof payload.ticket_id === "string" ? payload.ticket_id : null;
   if (recipientKind === "staff") {
+    const trackingPath = template === "tracking.exception_opened" ? staffTrackingRecordPath(payload.tracker_id) : null;
+    if (trackingPath) return trackingPath;
     if (ticketId) return `/admin/tickets/${ticketId}`;
     if (template.startsWith("owner.")) return "/admin/legal";
     if (template === "staff.offboarded") return "/admin/users";

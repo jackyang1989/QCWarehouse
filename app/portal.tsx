@@ -180,7 +180,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
         {t(locale,"workspace.demoSwitchAdmin")}
       </button>}
     </div></section>;
-  else if(route.view==="logistics") content=<LogisticsDesk actor={a}/>;
+  else if(route.view==="logistics"||route.view==="admin-tracking-detail") content=<LogisticsDesk key={path} actor={a} trackerId={route.view==="admin-tracking-detail"?route.id.toLowerCase():undefined}/>;
   else if(route.view==="logistics-configuration") content=<LogisticsConfiguration/>;
   else if(route.view==="admin-integrations") content=<AdminIntegrationsDesk path={path} actor={a} demo={demo}/>;
   else if(route.view==="admin-translations") content=<AdminTranslationsDesk actor={a}/>;
