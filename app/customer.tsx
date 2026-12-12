@@ -1119,7 +1119,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
     {section==="after-sales"&&<Panel title={copy("订单售后","Order after-sales")}>
       {o.state==="draft"
         ? <p className="muted">{copy("正式提交订单后才可提出售后请求。","Submit this order before opening an after-sales request.")}</p>
-        : <OrderAfterSalesAndRefundPanel orderId={id} orderState={o.state} onSaved={detail.reload}/>}
+        : <OrderAfterSalesAndRefundPanel orderId={id} orderNumber={number} orderState={o.state} onSaved={detail.reload}/>}
       <Table headers={[copy("工单","Case"),copy("主题","Subject"),copy("状态","Status")]}
         rows={o.cases.map((c:Row)=>[<Link className="code" href={base+"/cases/"+c.id}>{c.public_no}</Link>,c.subject,label(c.state)])}
         empty={copy("此订单还没有关联工单。","No support cases are linked to this order.")}/>
@@ -1136,7 +1136,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
     <CustomerBatchDrawer batchId={batchTarget} onClose={()=>setBatchTarget(null)} onOpenTracking={setTrackTarget} onSaved={detail.reload}/>
   </>;
 }
-function OrderAfterSalesAndRefundPanel({orderId,orderState,onSaved}:{orderId:string;orderState:string;onSaved:()=>void}) {
+function OrderAfterSalesAndRefundPanel({orderId,orderNumber,orderState,onSaved}:{orderId:string;orderNumber:string;orderState:string;onSaved:()=>void}) {
   const { locale }=useLocale();
   const copy=(zh:string,en:string)=>locale==="zh-CN"?zh:en;
   const preview=useLoad(!["draft","awaiting_payment"].includes(orderState)?`/orders/${orderId}/refund-preview`:null);
@@ -1144,7 +1144,24 @@ function OrderAfterSalesAndRefundPanel({orderId,orderState,onSaved}:{orderId:str
   // An unsuccessful refresh can retain old data in useLoad. Do not offer a stale entitlement.
   const stage=preview.error?undefined:preview.data?.stage;
   const canReinspect=stage?.can_request_reinspection===true;
+  const scope=stage?.reinspection_scope;
   const unavailable=copy("仅在报告已发布且订单仍处于可复检阶段时可申请复检。","Re-inspection requires a published report and an eligible order.");
+  const custodyNote=scope?.state==="fully_outbound"?copy(
+    "此订单的样品均已出库，无法实物复检。可联系客户服务复核现有照片和报告。",
+    "All samples have left the warehouse. Physical re-inspection is unavailable. Contact support to review the existing photos and report.",
+  ):orderState==="closed"&&scope?copy(
+    "此订单已结案，不能直接申请实物复检。仍可请客服核对样品和原报告，或提出售后异议。",
+    "This order is closed. You cannot request physical re-inspection directly, but support can still review the samples and report or help with a claim.",
+  ):scope?.state==="partial"?copy(
+    `关联样品中仅 ${scope.available} 件仍在库（共 ${scope.total} 件）。仅可申请复检在库样品，其他样品可请客服复核已有证据。`,
+    `Only ${scope.available} of ${scope.total} linked samples remain in the warehouse. Only those samples can be re-inspected. Ask support to review the existing evidence for the others.`,
+  ):scope?.state==="unavailable"?copy(
+    "此订单已没有可供复检的在库样品。可联系客户服务复核已有证据。",
+    "No samples remain available for physical re-inspection. Contact support to review existing evidence.",
+  ):scope?.state==="unknown"?copy(
+    "暂时无法确认原样品是否仍在库。请联系客户服务核对样品或复核已有证据。",
+    "We cannot confirm whether the original samples remain in the warehouse. Ask support to check the samples or review existing evidence.",
+  ):null;
   const stageZh:Record<string,string>={
     before_receipt:"尚未到仓", received_before_inspection:"已到仓、尚未开始质检",
     inspecting:"质检中", report_published:"已发布报告", restricted_item:"受限物品",
@@ -1155,7 +1172,10 @@ function OrderAfterSalesAndRefundPanel({orderId,orderState,onSaved}:{orderId:str
     {stage&&<p className="muted small">
       {copy("阶段：","Current stage: ")}<strong>{copy(stageZh[stage.stage]??"正在确认",label(stage.stage))}</strong> · {copy("标准退款比例：","Standard refund rate: ")}<strong>{stage.refund_rate_pct}%</strong> · {copy("已支付：","Paid: ")}{usd(stage.paid_cents)} · {copy("已退款：","Refunded: ")}{usd(stage.already_refunded_cents)} · {copy("标准可退估算：","Standard refundable estimate: ")}<strong>{usd(stage.recommended_refund_cents)}</strong>{locale==="zh-CN"?(stage.stage==="received_before_inspection"?"（出库运费另计）":""):` (${stage.policy_summary})`}
     </p>}
-    {!canReinspect&&(stage||orderState==="awaiting_payment")&&<p className="muted small">{unavailable}</p>}
+    {custodyNote?<div className="stack">
+      <p className="muted small">{custodyNote}</p>
+      <div><ContactSupport kind="order" reference={orderNumber}/></div>
+    </div>:!canReinspect&&(stage||orderState==="awaiting_payment")&&<p className="muted small">{unavailable}</p>}
     <p className="muted small">{copy("提交后将生成客服工单，不会自动退款。","Submitting opens a support case. It does not issue a refund.")}</p>
     <Form key={ticketNo} label={copy("提交售后请求","Submit after-sales request")} idempotent run={async (f,key)=>{
       const res=await request(`/orders/${orderId}/after-sales`,"POST",{
@@ -1165,7 +1185,7 @@ function OrderAfterSalesAndRefundPanel({orderId,orderState,onSaved}:{orderId:str
         if(error instanceof RequestError&&error.code==="REINSPECT_UNAVAILABLE") {
           preview.reload();
           onSaved();
-          throw new Error(unavailable);
+          throw new Error(copy("复检资格已变化，请核对最新阶段和在库样品。","Re-inspection availability changed. Check the latest stage and samples still in the warehouse."));
         }
         if(locale!=="zh-CN") throw error;
         if(error instanceof RequestError&&error.code==="NETWORK_ERROR") {
@@ -1178,7 +1198,9 @@ function OrderAfterSalesAndRefundPanel({orderId,orderState,onSaved}:{orderId:str
       onSaved();
     }}>
       <Select name="resolution_type" label={copy("希望的处理方式","Requested resolution")} choices={[
-        ...(canReinspect?[{id:"re_inspect",label:copy("复检实际样品","Request re-inspection of physical samples")}]:[]),
+        ...(canReinspect?[{id:"re_inspect",label:scope?.state==="partial"
+          ?copy("仅复检在库样品","Request re-inspection of samples still in storage")
+          :copy("复检实际样品","Request re-inspection of physical samples")}]:[]),
         {id:"service_refund",label:copy("申请退还质检服务费","Request inspection service fee refund")},
       ]}/>
       <label>{copy("原因和详情","Reason and details")}<input name="reason" required minLength={2} maxLength={1000}/></label>

@@ -206,47 +206,52 @@ after(async () => {
   await pool.end();
 });
 
-async function seedOrderWithReport(orgId: string, userId: string, custodyState: "stored" | "outbound") {
+async function seedOrderWithReport(orgId: string, userId: string, custodyState: "stored" | "outbound" | "disposed",
+  variant: "single" | "also_stored" | "historical_link" = "single",closed=false) {
   const orderId = randomUUID();
   const lineId = randomUUID();
   const pkgId = randomUUID();
   const itemId = randomUUID();
-  const expId = randomUUID();
+  const samples = [{id:itemId, custodyState}];
+  if(variant==="also_stored") samples.push({id:randomUUID(), custodyState:"stored"});
   const reportId = randomUUID();
   const factVerId = randomUUID();
   const releaseId = randomUUID();
   const publicNo = `QW69${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`;
 
   await pool.query(
-    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, report_published_at)
-     VALUES ($1, $2, $3, $4, 'report_ready', 1, 5000, 'USD', now(), now())`,
-    [orderId, orgId, userId, publicNo],
+    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, report_published_at,closed_at)
+     VALUES ($1, $2, $3, $4, case when $5 then 'closed' else 'report_ready' end, 1, 5000, 'USD', now(), now(),case when $5 then now() end)`,
+    [orderId, orgId, userId, publicNo,closed],
   );
   await pool.query(
     `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
-     VALUES ($1, $2, $3, $4, $5, $6, 1, '{}'::jsonb, '{}'::jsonb)`,
-    [lineId, orgId, orderId, offerRef.offer_id, offerRef.category_id, offerRef.template_version_id],
+     VALUES ($1, $2, $3, $4, $5, $6, $7, '{}'::jsonb, '{}'::jsonb)`,
+    [lineId, orgId, orderId, offerRef.offer_id, offerRef.category_id, offerRef.template_version_id, samples.length],
   );
   await pool.query(
     `INSERT INTO packages (id, code, org_id, warehouse_id, location_id, received_by, received_at, state, outer_condition, unpack_status)
      VALUES ($1, $2, $3, $4, $5, $6, now(), 'stored', 'intact', 'contents_mapped')`,
     [pkgId, `P69-${pkgId.slice(0, 6).toUpperCase()}`, orgId, warehouseId, locId, superAdmin.userId],
   );
-  await pool.query(
-    `INSERT INTO expected_items (id, order_line_id, position, declared_fields, in_scope)
-     VALUES ($1, $2, 1, $3::jsonb, true)`,
-    [expId, lineId, JSON.stringify({ name: "Shirt-69" })],
-  );
-  await pool.query(
-    `INSERT INTO warehouse_items (id, code, org_id, package_id, location_id, intake_batch_id, identity_state, condition_state, custody_state, received_at, item_kind, commission_state)
-     VALUES ($1, $2, $3, $4, $5, $6, 'identified', 'good', $7, now(), 'physical_unit', 'assigned_to_order')`,
-    [itemId, `ITM69-${itemId.slice(0, 6).toUpperCase()}`, orgId, pkgId, locId, randomUUID(), custodyState],
-  );
-  await pool.query(
-    `INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at)
-     VALUES ($1, $2, $3, $4, $5, now())`,
-    [randomUUID(), orgId, lineId, expId, itemId],
-  );
+  for(const [index,sample] of samples.entries()) {
+    const expId=randomUUID();
+    await pool.query(
+      `INSERT INTO expected_items (id, order_line_id, position, declared_fields, in_scope)
+       VALUES ($1, $2, $3, $4::jsonb, true)`,
+      [expId, lineId, index+1, JSON.stringify({ name: "Shirt-69" })],
+    );
+    await pool.query(
+      `INSERT INTO warehouse_items (id, code, org_id, package_id, location_id, intake_batch_id, identity_state, condition_state, custody_state, received_at, item_kind, commission_state)
+       VALUES ($1, $2, $3, $4, $5, $6, 'identified', 'good', $7, now(), 'physical_unit', 'assigned_to_order')`,
+      [sample.id, `ITM69-${sample.id.slice(0, 6).toUpperCase()}`, orgId, pkgId, locId, randomUUID(), sample.custodyState],
+    );
+    await pool.query(
+      `INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at, unlinked_at)
+       VALUES ($1, $2, $3, $4, $5, now(), case when $6 then now() end)`,
+      [randomUUID(), orgId, lineId, expId, sample.id, variant==="historical_link"],
+    );
+  }
   await pool.query(
     `INSERT INTO report_business_reports (id, org_id, order_id, order_line_id, report_kind, report_code, current_fact_version, created_by)
      VALUES ($1, $2, $3, $4, 'product_inspection', $5, 1, $6)`,
@@ -1037,4 +1042,94 @@ test("QC-AUD-030.05: shipment support only follows an owned handover and its act
   assert.equal(record.source.shipment.tracking_norm,tracking);
   assert.equal((await support1.client.fetch("/staff/support/tickets/"+created.id)).body.source.shipment.id,shipment);
   assert.doesNotMatch(JSON.stringify([context,record]),/Private recipient 69|destination_snapshot|handed_by/);
+});
+
+test("QC-AUD-030.04: physical re-inspection requires the customer's active sample custody, not just publication",async()=>{
+  const c=custA.client;
+  const preview=(id:string)=>`/orders/${id}/refund-preview`;
+  const sales=(id:string)=>`/orders/${id}/after-sales`;
+  const request={resolution_type:"re_inspect",reason:"Please check the sleeve on the sample still in storage."};
+  const ledger=async()=> (await pool.query(`select
+      (select count(*) from refunds) refunds,(select count(*) from payments) payments,
+      (select count(*) from receivable_obligations) charges`)).rows[0];
+  const initial=await ledger();
+  for(const [custody,variant,state,count] of [
+    ["outbound","single","fully_outbound",1],
+    ["stored","historical_link","unknown",0],
+    ["disposed","single","unavailable",1],
+  ] as const) {
+    const {orderId}=await seedOrderWithReport(custA.orgId,custA.userId,custody,variant);
+    const {stage}=(await c.fetch(preview(orderId))).body;
+    assert.equal(stage.stage,"report_published");
+    assert.equal(stage.refund_rate_pct,0);
+    assert.equal(stage.can_request_reinspection,false);
+    assert.deepEqual(stage.reinspection_scope,{state,available:0,total:count});
+    assert.doesNotMatch(stage.policy_summary,/re-inspection .*available/i);
+    const denied=await c.fetch(sales(orderId),request,"POST",409);
+    assert.equal(denied.body.error.code,"REINSPECT_UNAVAILABLE");
+    const legacy=await c.fetch(sales(orderId),{kind:"re_inspect",reason:request.reason},"POST",409);
+    assert.equal(legacy.body.error.code,"REINSPECT_UNAVAILABLE");
+    assert.equal((await pool.query("select id from tickets where order_id=$1",[orderId])).rowCount,0);
+  }
+  for(const [variant,state] of [["single","fully_outbound"],["also_stored","partial"]] as const) {
+    const closed=await seedOrderWithReport(custA.orgId,custA.userId,"outbound",variant,true);
+    const {stage}=(await c.fetch(preview(closed.orderId))).body;
+    assert.equal(stage.state,"closed");
+    assert.equal(stage.reinspection_scope.state,state);
+    assert.equal(stage.can_request_reinspection,false);
+    await c.fetch(sales(closed.orderId),request,"POST",409);
+  }
+  const {orderId,itemId:shippedId}=await seedOrderWithReport(custA.orgId,custA.userId,"outbound","also_stored");
+  await custB.client.fetch(preview(orderId),undefined,"GET",404);
+  await custB.client.fetch(sales(orderId),request,"POST",404);
+  const {stage}=(await c.fetch(preview(orderId))).body;
+  assert.equal(stage.can_request_reinspection,true);
+  assert.deepEqual(stage.reinspection_scope,{state:"partial",available:1,total:2});
+  const {rows:stored}=await pool.query<{id:string}>(`select w.id from warehouse_items w
+    join order_line_item_links a on a.item_id=w.id and a.unlinked_at is null
+    join order_lines l on a.order_line_id=l.id
+    where l.order_id=$1 and w.custody_state='stored'`,[orderId]);
+  assert.equal(stored.length,1);
+  const storedId=stored[0].id;
+
+  // Two real connections: a warehouse change and an unlink must conflict with the ticket's
+  // FOR SHARE through the samples view. Neither transaction changes stock for this check.
+  const {requestOrderAfterSales}=await import("../packages/core/operations");
+  const creator=await pool.connect(),warehouse=await pool.connect();
+  const review=()=>requestOrderAfterSales(creator,{id:custA.userId,kind:"customer",org:custA.orgId,roles:[]},
+    orderId,{kind:"re_inspect",reason:request.reason});
+  try {
+    await creator.query("begin");
+    await review();
+    for(const sql of [
+      "select id from warehouse_items where id=$1 for no key update nowait",
+      "select id from order_line_item_links where item_id=$1 and unlinked_at is null for no key update nowait",
+    ]) await assert.rejects(warehouse.query(sql,[storedId]),{code:"55P03"});
+    await creator.query("rollback");
+    await warehouse.query("begin");
+    await warehouse.query("select id from warehouse_items where id=$1 for no key update",[storedId]);
+    await creator.query("begin");
+    await creator.query("set local lock_timeout='300ms'");
+    await assert.rejects(review(),{code:"55P03"});
+  } finally {
+    await creator.query("rollback");
+    await warehouse.query("rollback");
+    creator.release();
+    warehouse.release();
+  }
+  assert.equal((await pool.query("select id from tickets where order_id=$1",[orderId])).rowCount,0);
+  const key=randomUUID();
+  const result=(await c.fetch(sales(orderId),request,"POST",201,key)).body;
+  const replay=(await c.fetch(sales(orderId),request,"POST",201,key)).body;
+  assert.equal(replay.ticket_id,result.ticket_id);
+  const rows=(await pool.query("select details from tickets where order_id=$1",[orderId])).rows;
+  assert.equal(rows.length,1);
+  assert.deepEqual(rows[0].details.reinspection_scope,stage.reinspection_scope);
+  assert.deepEqual(rows[0].details.reinspection_item_ids,[storedId]);
+  assert(!rows[0].details.reinspection_item_ids.includes(shippedId));
+  const customerCase=(await c.fetch("/cases/"+result.ticket_id)).body;
+  assert.equal(customerCase.events[0].body,request.reason);
+  assert(!JSON.stringify([stage,result,customerCase]).includes(storedId));
+  await custB.client.fetch("/cases/"+result.ticket_id,undefined,"GET",404);
+  assert.deepEqual(await ledger(),initial);
 });

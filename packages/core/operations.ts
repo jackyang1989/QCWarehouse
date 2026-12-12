@@ -15,18 +15,34 @@ import { newQuoteValidity } from "./quote-policy";
 import { invalidatePaymentLinksAndRemindersForStatement } from "./unified-receivables";
 import { buildCustomerPrivacyExport, createPrivacyRequestRecord } from "./privacy-closure";
 
-function canRequestOrderReinspection(state:string) {
-  return state==="report_ready"||state==="action_pending";
+// The samples view joins the current, non-detached order links to physical stock.
+// As in report corrections, only received/stored samples can be inspected again.
+// Missing links are not evidence that a shipment took place.
+async function orderReinspectionScope(db:DB,orderId:string,orgId:string,lockSamples:boolean) {
+  const {rows}=await db.query<{id:string;custody_state:string}>(
+    `select s.id,s.custody_state from samples s
+       join order_lines l on l.id=s.order_line_id and l.org_id=s.org_id
+       where l.order_id=$1 and s.org_id=$2 order by s.id${lockSamples?" for share of s,l":""}`,
+    [orderId,orgId],
+  );
+  const itemIds=rows.filter(r=>r.custody_state==="received"||r.custody_state==="stored").map(r=>r.id);
+  const available=itemIds.length;
+  const state=!rows.length?"unknown":available===rows.length?"in_warehouse":available?"partial":
+    rows.every(r=>r.custody_state==="outbound")?"fully_outbound":
+    rows.every(r=>r.custody_state==="disposed"||r.custody_state==="outbound")?"unavailable":"unknown";
+  return {scope:{state,available,total:rows.length},itemIds};
 }
 
-export async function computeOrderRefundStage(
-  db:DB,
-  orderId:string,
-  opts?:{platform_fault?:boolean;restricted_item?:boolean}
-) {
-  const o=await one<{id:string;state:string;paid_at:Date|null;price_cents:number|null}>(
+type RefundReviewOptions={platform_fault?:boolean;restricted_item?:boolean};
+
+export async function computeOrderRefundStage(db:DB,orderId:string,opts?:RefundReviewOptions) {
+  return (await resolveOrderRefundStage(db,orderId,opts)).preview;
+}
+
+async function resolveOrderRefundStage(db:DB,orderId:string,opts?:RefundReviewOptions,lockReinspection=false) {
+  const o=await one<{id:string;org_id:string;state:string}>(
     db,
-    "select id,state,paid_at,price_cents from orders where id=$1",
+    `select id,org_id,state from orders where id=$1${lockReinspection?" for share":""}`,
     [orderId]
   );
   const {assigned_count,received_pkg_count,started_task_count}=await one<{assigned_count:number;received_pkg_count:number;started_task_count:number}>(
@@ -48,6 +64,9 @@ export async function computeOrderRefundStage(
      where q.order_id=$1 and p.state in ('succeeded','partially_refunded')`,
     [orderId]
   );
+  const reviewable=o.state==="report_ready"||o.state==="action_pending";
+  const reinspection=!opts?.restricted_item&&(reviewable||o.state==="closed")
+    ?await orderReinspectionScope(db,orderId,o.org_id,lockReinspection):null;
   let stage:"before_receipt"|"received_before_inspection"|"inspecting"|"report_published"|"restricted_item";
   let refundableRatio:number;
   let policySummary:string;
@@ -60,7 +79,7 @@ export async function computeOrderRefundStage(
     refundableRatio=opts?.platform_fault?1:0;
     policySummary=opts?.platform_fault
       ?"Report published with verified platform error: 100% service fee refund"
-      :"Report published: 0% standard refund (re-inspection or platform-fault review available)";
+      :"Report published: 0% standard refund; you can request a review of possible platform errors";
   } else if(["inspecting","qa_review"].includes(o.state) || started_task_count>0) {
     stage="inspecting";
     refundableRatio=opts?.platform_fault?1:0.5;
@@ -77,10 +96,11 @@ export async function computeOrderRefundStage(
     policySummary="Before warehouse receipt: 100% service fee refund";
   }
   const recommendedRefundCents=Math.min(refundable_cents,Math.round(paid_cents*refundableRatio));
-  return {
+  const preview={
     order_id:o.id,
     state:o.state,
-    can_request_reinspection:canRequestOrderReinspection(o.state),
+    can_request_reinspection:reviewable&&(reinspection?.itemIds.length??0)>0,
+    reinspection_scope:reinspection?.scope??null,
     stage,
     refundable_ratio:refundableRatio,
     refund_rate_pct:Math.round(refundableRatio*100),
@@ -92,6 +112,7 @@ export async function computeOrderRefundStage(
     assigned_count,
     started_task_count,
   };
+  return {preview,eligibleItemIds:reinspection?.itemIds??[]};
 }
 
 export async function cancelOrder(
@@ -272,13 +293,15 @@ export async function requestOrderAfterSales(
     [orderId,org]
   );
   await lock(db,"org:"+o.org_id);
-  if(kind==="re_inspect") {
-    guard(canRequestOrderReinspection(o.state),"REINSPECT_UNAVAILABLE","Re-inspection is only available after a report has been published.");
-  }
-  const preview=await computeOrderRefundStage(db,orderId,{
+  // Recheck and hold the order, active links and original stock through ticket creation.
+  const {preview,eligibleItemIds}=await resolveOrderRefundStage(db,orderId,{
     platform_fault:input.platform_fault,
     restricted_item:input.restricted_item,
-  });
+  },kind==="re_inspect");
+  if(kind==="re_inspect") {
+    guard(preview.can_request_reinspection,"REINSPECT_UNAVAILABLE",
+      "Re-inspection requires an eligible published order and original samples still in warehouse custody.");
+  }
   const ticketId=uuid(),publicNo=code("TKT-");
   const category=kind==="re_inspect"?"measurement_dispute":"payment_refund";
   const subject=kind==="re_inspect"?"After-sales re-inspection request":"Stage-based service refund request";
@@ -294,6 +317,8 @@ export async function requestOrderAfterSales(
       subject,
       {
         after_sales_kind:kind,
+        // Staff review snapshot, not authority to run a retest. Corrections recheck live custody.
+        ...(kind==="re_inspect"?{reinspection_scope:preview.reinspection_scope,reinspection_item_ids:eligibleItemIds}:{}),
         reason:input.reason.trim(),
         platform_fault:Boolean(input.platform_fault),
         restricted_item:Boolean(input.restricted_item),
