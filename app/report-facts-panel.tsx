@@ -660,6 +660,9 @@ export function BusinessReportQaDetail({
               <option value="">{targets.length?say("Choose the affected record","请选择具体检查对象"):say("No item of this type","当前报告没有此类对象")}</option>
               {targets.map((entry,i)=><option key={optionKey(entry,i)} value={optionKey(entry,i)}>{entry.name}</option>)}
             </select>
+            {target?.result&&target.member&&<output aria-live="polite" style={{flexBasis:"100%",minWidth:0,whiteSpace:"normal",overflowWrap:"anywhere"}}>
+              {say("Selected reading: ","已选读数：")}<strong>{target.name}</strong>
+            </output>}
             {target?.historical&&<small className="muted">{say(
               "This flags an issued reading for review. Measuring that sample again requires separate authorization.",
               "此项只提交已交付读数供复核。重新测量该样品须另行核准。")}</small>}
