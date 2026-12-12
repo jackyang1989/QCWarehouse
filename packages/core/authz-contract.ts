@@ -361,6 +361,7 @@ export const ADMIN_DIRECT_ROUTE_ROLES: Record<string, readonly StaffRole[]> = {
   "/admin/config": ["super_admin"],
   "/admin/legal": ["super_admin"],
   "/admin/settings/regions": ["super_admin"],
+  "/admin/golden-samples": ["super_admin","warehouse_admin","reviewer","support"],
   "/admin/warehouses": ["super_admin","warehouse_admin"],
   "/admin/workstations": ["super_admin","warehouse_admin"],
   "/admin/devices": ["super_admin","warehouse_admin"],

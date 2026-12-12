@@ -6,10 +6,11 @@ import type { DB } from "../db";
 import type { StaffScopeContext } from "./authz-contract";
 import { audit, guard, one, Problem, role, uuid, type Actor } from "./common";
 import { approveCandidateBenchmark, assertBenchmarkCallableForMatching, sealApprovedBenchmark, type GoldenBenchmarkContract } from "./golden-sample-contract";
-import { syncReferenceSampleFromBenchmark } from "./golden-custody";
+import { goldenBenchmarkSiteSql, goldenItemSiteSql, resolveBenchmarkWarehouseId, syncReferenceSampleFromBenchmark } from "./golden-custody";
 import { assertAllowedWording, executionTemplate, roundMetric } from "./inspection";
 import { resolveTaskWarehouseId } from "./inspection-workbench";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
+import { facilityScope, requireFacilities } from "./facility-scope";
 import { requireStaffPermission } from "./rbac-admin";
 import { assertItemNotFrozen, assertItemsOutsideQuarantine, assertZonePurpose } from "./storage";
 
@@ -183,10 +184,10 @@ export async function listComparisonAndGoldenQueue(db: DB, actor: Actor) {
        LEFT JOIN users pu ON pu.id = b.proposed_by
        LEFT JOIN users qau ON qau.id = b.qa_approved_by
        LEFT JOIN users su ON su.id = b.sealed_by
-       WHERE ($1::uuid[] IS NULL OR b.warehouse_id IS NULL OR b.warehouse_id = ANY($1::uuid[]))
+       WHERE ($1::text[] IS NULL OR ${goldenBenchmarkSiteSql}::text = ANY($1))
        ORDER BY b.created_at DESC, b.version DESC
        LIMIT 100`,
-      [scopedWh],
+      [await facilityScope(db, actor)],
     )
   ).rows;
 
@@ -767,8 +768,10 @@ export async function proposeGoldenBenchmarkCandidate(
      FROM warehouse_items WHERE id = $1 FOR UPDATE`,
     [input.item_id],
   );
-  const warehouseId = await resolveItemWarehouseId(db, item.id);
-  await assertWarehouseAccess(db, actor, warehouseId);
+  const {warehouse_id: warehouseId} = await one<{warehouse_id:string | null}>(
+    db, `SELECT ${goldenItemSiteSql} AS warehouse_id FROM warehouse_items w WHERE w.id = $1`, [item.id],
+  );
+  await requireFacilities(db, actor, warehouseId);
   guard(item.org_id, "UNOWNED_ITEM", "Golden sample candidates must belong to a verified customer organization.", 422);
   guard(
     item.identity_state === "identified" && ["received", "stored"].includes(item.custody_state),
@@ -811,10 +814,10 @@ export async function proposeGoldenBenchmarkCandidate(
   const nextVersion = Number(mvRow?.mv ?? 0) + 1;
 
   const snapshot = {
+    ...(input.measurement_snapshot ?? {}),
     item_id: item.id,
     item_code: item.code,
     category_slug: categorySlug,
-    ...(input.measurement_snapshot ?? {}),
     ...(input.note ? { note: input.note } : {}),
   };
   const specHash = sha256Hex(canonicalJson(snapshot));
@@ -860,10 +863,10 @@ export async function approveGoldenBenchmarkCandidate(
   _rawBody: Record<string, unknown>,
 ) {
   const row = await one<Record<string, any>>(db, `SELECT * FROM golden_sample_benchmarks WHERE id = $1 FOR UPDATE`, [benchmarkId]);
-  const warehouseId = row.warehouse_id ? String(row.warehouse_id) : await resolveItemWarehouseId(db, String(row.item_id));
-  await assertWarehouseAccess(db, actor, warehouseId);
+  const warehouseId = await resolveBenchmarkWarehouseId(db, row);
+  await requireFacilities(db, actor, warehouseId);
 
-  const scoped = await resolveScopedWarehouses(db, actor);
+  const scoped = await facilityScope(db, actor);
   const scope: StaffScopeContext = {
     accountStatus: "active",
     allowedWarehouseIds: scoped === null ? "ALL" : scoped,
@@ -940,9 +943,8 @@ export async function sealGoldenBenchmarkToVault(
     [input.vault_location_id],
   );
 
-  const itemWh = (row.warehouse_id ? String(row.warehouse_id) : null) ?? (await resolveItemWarehouseId(db, item.id));
-  await assertWarehouseAccess(db, actor, itemWh);
-  await assertWarehouseAccess(db, actor, loc.warehouse_id);
+  const itemWh = await resolveBenchmarkWarehouseId(db, row);
+  await requireFacilities(db, actor, itemWh, loc.warehouse_id);
   guard(
     !itemWh || !loc.warehouse_id || itemWh === loc.warehouse_id,
     "CROSS_WAREHOUSE_MOVE_FORBIDDEN",
@@ -1052,8 +1054,8 @@ export async function calloutGoldenBenchmarkForTask(
     `SELECT * FROM golden_sample_benchmarks WHERE id = $1 FOR UPDATE`,
     [benchmarkId],
   );
-  const warehouseId = row.warehouse_id ? String(row.warehouse_id) : await resolveItemWarehouseId(db, String(row.item_id));
-  await assertWarehouseAccess(db, actor, warehouseId);
+  const warehouseId = await resolveBenchmarkWarehouseId(db, row);
+  await requireFacilities(db, actor, warehouseId);
 
   const taskRow = await one<{ id: string; state: string; org_id: string; category_slug: string }>(
     db,
@@ -1142,8 +1144,8 @@ export async function resealGoldenBenchmarkToVault(
     `SELECT * FROM golden_sample_benchmarks WHERE id = $1 FOR UPDATE`,
     [benchmarkId],
   );
-  const warehouseId = row.warehouse_id ? String(row.warehouse_id) : await resolveItemWarehouseId(db, String(row.item_id));
-  await assertWarehouseAccess(db, actor, warehouseId);
+  const warehouseId = await resolveBenchmarkWarehouseId(db, row);
+  await requireFacilities(db, actor, warehouseId);
   guard(row.active_callout_task_id, "BENCHMARK_NOT_CHECKED_OUT", "This benchmark is not currently checked out for callout.", 409);
   guard(
     input.reseal_code !== row.seal_code,
@@ -1307,10 +1309,11 @@ export async function getPutawayWorkbenchContext(db: DB, actor: Actor, warehouse
        FROM golden_sample_benchmarks b
        JOIN warehouse_items w ON w.id = b.item_id
        LEFT JOIN storage_locations sl ON sl.id = b.vault_location_id
-       WHERE ($1::uuid[] IS NULL OR b.warehouse_id IS NULL OR b.warehouse_id = ANY($1::uuid[]))
+       WHERE ($1::text[] IS NULL OR ${goldenBenchmarkSiteSql}::text = ANY($1))
+         AND ($2::uuid IS NULL OR ${goldenBenchmarkSiteSql} = $2)
        ORDER BY b.created_at DESC
        LIMIT 40`,
-      [scopedWh],
+      [await facilityScope(db, actor), warehouseId ?? null],
     )
   ).rows;
 

@@ -28,7 +28,7 @@ const { runGoldenCustodyExpiryAndReminderSweep } = await import("../packages/cor
 const { openOrUpdateSecondaryBillingDispute, resolveSecondaryBillingDispute, settleSecondaryBillingIntent } = await import("../packages/core/unified-receivables");
 const { workOnce } = await import("../packages/core/worker");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
-const { customerTabs, resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
+const { customerTabs, resolvePortalRoute, staffTabs, canOpenStaffPage } = await import("../packages/core/portal-routes");
 
 function sha256(val: string | Buffer): string {
   return createHash("sha256").update(val).digest("hex");
@@ -327,8 +327,10 @@ async function createAndPayOrder(
 
 async function createWarehouseItemFixture(
   customer: Awaited<ReturnType<typeof createCustomer>>,
-  opts: { withParentOrder?: boolean; archivePrepaidInOrder?: boolean; codePrefix?: string } = {},
+  opts: { withParentOrder?: boolean; archivePrepaidInOrder?: boolean; codePrefix?: string;
+          site?: {id: string | null; location: string | null}; category?: string } = {},
 ) {
+  const site = opts.site ?? {id: whAId, location: locPostId};
   let orderId: string | null = null;
   let orderLineId: string | null = null;
   if (opts.withParentOrder) {
@@ -341,7 +343,7 @@ async function createWarehouseItemFixture(
   await pool.query(
     `INSERT INTO packages (id, code, org_id, warehouse_id, location_id, received_by, received_at, state, outer_condition, unpack_status)
      VALUES ($1, $2, $3, $4, $5, $6, now(), 'stored', 'intact', 'contents_mapped')`,
-    [pkgId, `P63-${pkgId.slice(0, 6).toUpperCase()}`, customer.orgId, whAId, locPostId, whAdminA.userId],
+    [pkgId, `P63-${pkgId.slice(0, 6).toUpperCase()}`, customer.orgId, site.id, site.location, whAdminA.userId],
   );
 
   const itemId = randomUUID();
@@ -357,8 +359,8 @@ async function createWarehouseItemFixture(
       customer.orgId,
       pkgId,
       randomUUID(),
-      locPostId,
-      JSON.stringify({ category_slug: "apparel" }),
+      site.location,
+      JSON.stringify({ category_slug: opts.category ?? "apparel" }),
     ],
   );
   let linkId: string | null = null;
@@ -991,5 +993,99 @@ test("T63-5: Multi-tenant isolation, warehouse scope, RBAC, PAGE-C28 portal rout
     const zh = localizeErrorCode(code, "zh-CN");
     assert(en && en !== code, `Missing en-US localization for ${code}`);
     assert(zh && zh !== code, `Missing zh-CN localization for ${code}`);
+  }
+});
+
+test("T63-6 PAGE-M48: terms, protected quote, receivable, anomaly and custody termination read back to the customer", async () => {
+  const entry = "/admin/golden-samples";
+  assert.deepEqual(resolvePortalRoute(entry), {area:"admin",view:"admin"});
+  for (const role of ["support","warehouse_admin","super_admin","reviewer","receiver","inspector","finance"]) {
+    assert.equal(canOpenStaffPage(entry,resolvePortalRoute(entry)!,[role]), !["receiver","inspector","finance"].includes(role));
+    assert.equal(staffTabs("admin",[role]).some(([path])=>path===entry), ["warehouse_admin","super_admin","reviewer"].includes(role));
+  }
+  const b = await createAndSealBenchmark(custA,{codePrefix:"HIST"});
+  const path = "/staff/golden-samples/"+b.benchmarkId;
+  const support = (await supportA.client.fetch(path+"?replacement=")).body;
+  assert.equal(support.capabilities.lifecycle, false);
+  assert.equal(support.replacement_choices,null);
+  assert.equal(support.benchmark.resolved_warehouse_id,whAId);
+  assert.equal(support.terms.options.length,8);
+  assert.equal((await reviewerA.client.fetch(path)).body.terms,null);
+  await supportA.client.fetch(path+"/freeze",{reason:"No lifecycle grants"},"POST",403);
+  const quote = support.terms.options.find((o:{size_tier:string;term_days:number})=>o.size_tier==="large" && o.term_days===90);
+  const input = {term_days:90,size_tier:"large",contract_kind:"initial",auto_renew:false,
+    expected_policy_version:support.terms.policy_version,expected_total_fee_cents:quote.total_fee_cents,expected_pending_contract_id:null};
+  await reviewerA.client.fetch(path+"/contracts",input,"POST",403);
+  await supportA.client.fetch(path+"/contracts",{...input,expected_total_fee_cents:quote.total_fee_cents+1},"POST",409);
+  await supportA.client.fetch(path+"/contracts",{...input,expected_policy_version:"retired-version"},"POST",409);
+  assert.equal((await custA.client.fetch("/me/golden-samples/"+b.benchmarkId)).body.benchmark.contracts.length,0);
+  await supportA.client.fetch(path+"/contracts",input,"POST",201);
+  const cust = (await custA.client.fetch("/me/golden-samples/"+b.benchmarkId)).body.benchmark;
+  assert.equal(cust.callable_for_matching,false);
+  assert.equal(cust.pending_contract.total_fee_cents,quote.total_fee_cents);
+  assert(cust.pending_contract.obligation_no && cust.pending_contract.statement_no);
+  await whAdminA.client.fetch(path+"/contracts",input,"POST",409);
+  const lookup = (await whAdminA.client.fetch("/staff/golden-samples/benchmarks?q="+b.itemCode+"&state=contract_pending_payment")).body;
+  assert.equal(lookup.total,1);
+  assert.equal(lookup.items[0].pending_contract.id,cust.pending_contract.id);
+  assert.equal(lookup.items[0].contracts.length,1);
+  await settleStatementViaServerHook(custA,cust.pending_contract.billing_statement_id,quote.total_fee_cents);
+  const paid = (await whAdminA.client.fetch(path)).body;
+  assert.equal(paid.benchmark.callable_for_matching,true);
+  assert.equal(paid.terms.kind,"renewal");
+  assert(paid.terms.options.every((o:{archival_fee_cents:number})=>o.archival_fee_cents===0));
+  await whAdminA.client.fetch(path+"/freeze",{reason:"Verify seal integrity",condition_status:"under_review"});
+  const frozen = (await reviewerA.client.fetch(path)).body;
+  assert.equal(frozen.terms,null);
+  assert.equal(frozen.callout_events[0].event_type,"anomaly_frozen");
+  assert.equal(frozen.benchmark.frozen_by_name,frozen.callout_events[0].actor_name);
+  await reviewerA.client.fetch(path+"/unfreeze",{reason:"Seal inspection passed"});
+  await whAdminA.client.fetch(path+"/retire",{reason:"Customer retires this reference"});
+  const closed = (await custA.client.fetch("/me/golden-samples/"+b.benchmarkId)).body.benchmark;
+  assert.equal(closed.state,"retired");
+  assert.equal(closed.contracts[0].state,"terminated_retired");
+  assert.equal(closed.contracts[0].obligation_no,cust.pending_contract.obligation_no);
+  assert.equal(closed.callable_for_matching,false);
+});
+
+test("T63-7 PAGE-M48: physical replacement is revalidated by customer, category, site and state; unresolved custody stays restricted", async () => {
+  const start = await createAndSealBenchmark(custA,{codePrefix:"M48X"});
+  const path = "/staff/golden-samples/"+start.benchmarkId;
+  const outside = await createWarehouseItemFixture(custA,{site:{id:whBId,location:null},codePrefix:"M48B"});
+  const pending = await createWarehouseItemFixture(custA,{site:{id:null,location:null},codePrefix:"M48U"});
+  const other = await createWarehouseItemFixture(custB,{codePrefix:"M48C"});
+  const category = await createWarehouseItemFixture(custA,{category:"mismatched",codePrefix:"M48Y"});
+  const matched = await createWarehouseItemFixture(custA,{codePrefix:"M48A"});
+  const choices = (await whAdminA.client.fetch(path+"?replacement=M48")).body.replacement_choices.items;
+  assert.deepEqual(choices.map((r:{code:string})=>r.code),[matched.itemCode]);
+  const replace = (id:string)=>({new_item_id:id,reason:"Review next sample revision"});
+  for (const item of [outside,pending,other]) await whAdminA.client.fetch(path+"/replace",replace(item.itemId),"POST",403);
+  await whAdminA.client.fetch(path+"/replace",replace(category.itemId),"POST",409);
+  assert.equal((await whAdminA.client.fetch(path)).body.benchmark.state,"sealed");
+  const twoSites = (await superAdmin.client.fetch(path+"?replacement="+outside.itemCode)).body;
+  assert.equal(twoSites.replacement_choices.items[0].id,outside.itemId);
+  const result = (await superAdmin.client.fetch(path+"/replace",{...replace(outside.itemId),
+    measurement_snapshot:{item_id:start.itemId,item_code:"wrong",category_slug:"wrong",supersedes_benchmark_id:randomUUID(),chest_cm:53.7}},
+    "POST",201)).body.replacement_candidate;
+  assert.equal(result.warehouse_id,whBId);
+  assert.deepEqual(result.measurement_snapshot,{item_id:outside.itemId,item_code:outside.itemCode,
+    category_slug:"apparel",supersedes_benchmark_id:start.benchmarkId,chest_cm:53.7});
+  const newPath = "/staff/golden-samples/"+result.id;
+  await whAdminA.client.fetch(newPath,undefined,"GET",403);
+  assert.equal((await whAdminB.client.fetch(newPath)).body.benchmark.item_code,outside.itemCode);
+  assert.equal((await whAdminA.client.fetch(path)).body.lineage.length,0);
+  assert.equal((await superAdmin.client.fetch(path)).body.lineage[0].benchmark_code,result.benchmark_code);
+  const global = await createStaff(["super_admin"],"global-m48",[],true);
+  const candidate = "/staff/golden-samples/candidates";
+  await whAdminA.client.fetch(candidate,{item_id:pending.itemId},"POST",403);
+  const unassigned = (await global.client.fetch(candidate,{item_id:pending.itemId,category_slug:"apparel"},"POST",201)).body;
+  assert.equal(unassigned.warehouse_id,null);
+  assert.equal((await global.client.fetch("/staff/golden-samples/benchmarks?unassigned=1")).body.items[0].id,unassigned.id);
+  for (const clerk of [whAdminA,superAdmin]) {
+    assert.equal((await clerk.client.fetch("/staff/golden-samples/benchmarks?unassigned=1")).body.items.length,0);
+    assert(!(await clerk.client.fetch("/staff/compare/queue")).body.golden_benchmarks.some((r:{id:string})=>r.id===unassigned.id));
+    assert(!(await clerk.client.fetch("/staff/storage/putaway/context")).body.golden_benchmarks.some((r:{id:string})=>r.id===unassigned.id));
+    await clerk.client.fetch("/staff/golden-samples/"+unassigned.id,undefined,"GET",403);
+    await clerk.client.fetch("/staff/golden-samples/"+unassigned.id+"/qa-approve",{},"POST",403);
   }
 });

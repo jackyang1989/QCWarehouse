@@ -8,10 +8,10 @@ import {
   createSupersededBenchmarkVersion,
   type GoldenBenchmarkContract,
 } from "./golden-sample-contract";
-import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
-import { requireStaffPermission } from "./rbac-admin";
+import { requireFacilities } from "./facility-scope";
+import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
-import { assertItemNotFrozen, assertItemsOutsideQuarantine } from "./storage";
+import { assertItemNotFrozen, assertItemsOutsideQuarantine, customerItemHandlingHoldSql } from "./storage";
 import {
   createSecondaryBillingStatement,
   issueGoldenCustodyReceivableObligation,
@@ -66,6 +66,9 @@ export const selectGoldenContractSchema = z.object({
   contract_kind: z.enum(["initial", "renewal"]).optional(),
   auto_renew: z.boolean().optional().default(false),
   note: z.string().trim().max(400).optional(),
+  expected_policy_version: z.string().min(1).max(100).optional(),
+  expected_total_fee_cents: z.number().int().nonnegative().optional(),
+  expected_pending_contract_id: z.uuid().nullable().optional(),
 });
 
 export const freezeGoldenBenchmarkSchema = z.object({
@@ -131,20 +134,24 @@ function toContract(row: Record<string, any>): GoldenBenchmarkContract {
   };
 }
 
-async function resolveBenchmarkWarehouseId(db: DB, benchmark: Record<string, any>): Promise<string | null> {
+// Use the same provenance for the admin and warehouse queues and the locked mutation.
+// Legacy entries without a recorded site must have a provable vault, item or package site.
+export const goldenItemSiteSql = `COALESCE(
+  (SELECT warehouse_id FROM storage_locations WHERE id = w.location_id),
+  (SELECT COALESCE(pkg.warehouse_id, at_pkg.warehouse_id)
+   FROM packages pkg LEFT JOIN storage_locations at_pkg ON at_pkg.id = pkg.location_id WHERE pkg.id = w.package_id))`;
+export const goldenBenchmarkSiteSql = `COALESCE(b.warehouse_id,
+  (SELECT warehouse_id FROM storage_locations WHERE id = b.vault_location_id),
+  ${goldenItemSiteSql})`;
+
+export async function resolveBenchmarkWarehouseId(db: DB, benchmark: Record<string, any>): Promise<string | null> {
   if (benchmark.warehouse_id) return String(benchmark.warehouse_id);
-  const row = (
-    await db.query<{ warehouse_id: string | null }>(
-      `SELECT COALESCE(sl.warehouse_id, sl_pkg.warehouse_id) AS warehouse_id
-       FROM warehouse_items w
-       LEFT JOIN storage_locations sl ON sl.id = w.location_id
-       LEFT JOIN packages pkg ON pkg.id = w.package_id
-       LEFT JOIN storage_locations sl_pkg ON sl_pkg.id = pkg.location_id
-       WHERE w.id = $1`,
-      [benchmark.item_id],
-    )
-  ).rows[0];
-  return row?.warehouse_id ?? null;
+  const { rows } = await db.query<{ warehouse_id: string | null }>(
+    `SELECT ${goldenBenchmarkSiteSql} AS warehouse_id FROM golden_sample_benchmarks b
+     JOIN warehouse_items w ON w.id = b.item_id WHERE b.id = $1`,
+    [benchmark.id],
+  );
+  return rows[0]?.warehouse_id ?? null;
 }
 
 /**
@@ -719,6 +726,25 @@ async function detectArchivalFeeAlreadyPaid(db: DB, benchmark: Record<string, an
   return false;
 }
 
+function goldenCustodyFees(
+  policy: Record<string, any>, contractKind: "initial" | "renewal", archivalAlreadyPaid: boolean,
+  sizeTier: GoldenSizeTier, days: GoldenCustodyTermDays,
+) {
+  const termRates = (policy.term_rates ?? DEFAULT_TERM_RATES) as typeof DEFAULT_TERM_RATES;
+  const custodyFeeCents = Number(termRates[sizeTier][String(days) as "30" | "90" | "180" | "365"]);
+  const archivalFeeCents = archivalAlreadyPaid
+    ? 0
+    : sizeTier === "large"
+      ? Number(policy.archival_fee_large_cents ?? 2000)
+      : Number(policy.archival_fee_standard_cents ?? 1500);
+  const first30dCredit =
+    contractKind === "initial" && Boolean(policy.include_first_30d_in_archival_fee)
+      ? Math.min(Number(termRates[sizeTier]["30"]), custodyFeeCents)
+      : 0;
+  const totalFeeCents = Math.max(0, archivalFeeCents + custodyFeeCents - first30dCredit);
+  return { termRates, custodyFeeCents, archivalFeeCents, first30dCredit, totalFeeCents };
+}
+
 export async function createGoldenCustodyContract(
   db: DB,
   actor: Actor,
@@ -745,7 +771,7 @@ export async function createGoldenCustodyContract(
   } else {
     await requireStaffPermission(db, actor, "golden.contract_manage");
     const wh = await resolveBenchmarkWarehouseId(db, initialBench);
-    await assertWarehouseAccess(db, actor, wh);
+    await requireFacilities(db, actor, wh);
   }
 
   await lock(db, `org:${String(initialBench.org_id)}`);
@@ -755,6 +781,7 @@ export async function createGoldenCustodyContract(
     [benchmarkId],
   );
   const warehouseId = await resolveBenchmarkWarehouseId(db, benchmark);
+  if (actor.kind !== "customer") await requireFacilities(db, actor, warehouseId);
 
   guard(
     !String(benchmark.frozen_reason ?? "").startsWith("report_correction:"),
@@ -790,20 +817,10 @@ export async function createGoldenCustodyContract(
 
   const sizeTier: GoldenSizeTier = input.size_tier ?? (benchmark.size_tier === "large" ? "large" : "standard");
   const policy = await getActivePublishedGoldenPolicy(db);
-  const termRates = (policy.term_rates ?? DEFAULT_TERM_RATES) as typeof DEFAULT_TERM_RATES;
-  const custodyFeeCents = Number(termRates[sizeTier][String(input.term_days) as "30" | "90" | "180" | "365"]);
   const archivalAlreadyPaid =
     contractKind === "renewal" ? true : await detectArchivalFeeAlreadyPaid(db, benchmark);
-  const archivalFeeCents = archivalAlreadyPaid
-    ? 0
-    : sizeTier === "large"
-      ? Number(policy.archival_fee_large_cents ?? 2000)
-      : Number(policy.archival_fee_standard_cents ?? 1500);
-  const first30dCredit =
-    contractKind === "initial" && Boolean(policy.include_first_30d_in_archival_fee)
-      ? Math.min(Number(termRates[sizeTier]["30"]), custodyFeeCents)
-      : 0;
-  const totalFeeCents = Math.max(0, archivalFeeCents + custodyFeeCents - first30dCredit);
+  const {termRates, custodyFeeCents, archivalFeeCents, first30dCredit, totalFeeCents} =
+    goldenCustodyFees(policy, contractKind, archivalAlreadyPaid, sizeTier, input.term_days);
 
   // Replace any prior unpaid pending_payment contract cleanly
   const existingPending = (
@@ -814,6 +831,12 @@ export async function createGoldenCustodyContract(
       [benchmark.id],
     )
   ).rows[0];
+  guard(
+    (input.expected_policy_version === undefined || input.expected_policy_version === policy.semantic_version)
+      && (input.expected_total_fee_cents === undefined || input.expected_total_fee_cents === totalFeeCents)
+      && (input.expected_pending_contract_id === undefined || input.expected_pending_contract_id === (existingPending?.id ?? null)),
+    "VERSION_CONFLICT", "The published terms or open contract have changed. Review the latest quote.", 409,
+  );
   if (existingPending) {
     await cancelPendingGoldenContractAndReceivable(
       db,
@@ -1349,7 +1372,7 @@ async function authorizeCustomerOrStaffBenchmarkLifecycle(
   }
   await requireStaffPermission(db, actor, "golden.lifecycle_manage");
   const wh = await resolveBenchmarkWarehouseId(db, benchmark);
-  await assertWarehouseAccess(db, actor, wh);
+  await requireFacilities(db, actor, wh);
 }
 
 export async function freezeGoldenBenchmark(
@@ -1367,7 +1390,7 @@ export async function freezeGoldenBenchmark(
     [benchmarkId],
   );
   const warehouseId = await resolveBenchmarkWarehouseId(db, benchmark);
-  await assertWarehouseAccess(db, actor, warehouseId);
+  await requireFacilities(db, actor, warehouseId);
   guard(
     ["sealed", "contract_pending_payment", "active", "expired"].includes(String(benchmark.state)),
     "INVALID_BENCHMARK_STATE",
@@ -1478,7 +1501,7 @@ export async function unfreezeGoldenBenchmark(
     [benchmarkId],
   );
   const warehouseId = await resolveBenchmarkWarehouseId(db, benchmark);
-  await assertWarehouseAccess(db, actor, warehouseId);
+  await requireFacilities(db, actor, warehouseId);
   guard(
     benchmark.state === "frozen",
     "INVALID_BENCHMARK_STATE",
@@ -1674,6 +1697,32 @@ async function assertNoActiveReferenceReservation(
   }
 }
 
+async function guardCustodyTermination(db: DB, benchmark: Record<string, any>) {
+  guard(
+    !String(benchmark.frozen_reason ?? "").startsWith("report_correction:"),
+    "BENCHMARK_FROZEN_BY_CORRECTION",
+    "Benchmark is frozen under a report correction review; resolve via report correction first.",
+    409,
+  );
+
+  const busyObligation = (
+    await db.query<{ id: string }>(
+      `SELECT ro.id
+       FROM golden_sample_custody_contracts c
+       JOIN receivable_obligations ro ON ro.id = c.receivable_obligation_id
+       WHERE c.benchmark_id = $1 AND ro.state IN ('processing', 'disputed')
+       LIMIT 1`,
+      [benchmark.id],
+    )
+  ).rows[0];
+  guard(
+    !busyObligation,
+    "CONTRACT_PAYMENT_IN_PROGRESS",
+    "Cannot end custody while a custody contract receivable is processing or disputed.",
+    409,
+  );
+}
+
 export async function replaceGoldenBenchmark(
   db: DB,
   actor: Actor,
@@ -1695,6 +1744,7 @@ export async function replaceGoldenBenchmark(
     [benchmarkId],
   );
   const warehouseId = await resolveBenchmarkWarehouseId(db, prior);
+  if (actor.kind !== "customer") await requireFacilities(db, actor, warehouseId);
   guard(
     ["sealed", "contract_pending_payment", "active", "frozen", "expired"].includes(String(prior.state)),
     "INVALID_BENCHMARK_STATE",
@@ -1702,6 +1752,7 @@ export async function replaceGoldenBenchmark(
     409,
   );
   await assertNoActiveReferenceReservation(db, actor, prior, "replace");
+  await guardCustodyTermination(db, prior);
 
   const newItem = await one<{
     id: string;
@@ -1709,9 +1760,15 @@ export async function replaceGoldenBenchmark(
     org_id: string | null;
     identity_state: string;
     custody_state: string;
+    warehouse_id: string | null;
+    category_slug: string | null;
+    label_ready: boolean;
   }>(
     db,
-    `SELECT id, code, org_id, identity_state, custody_state FROM warehouse_items WHERE id = $1 FOR UPDATE`,
+    `SELECT w.id, w.code, w.org_id, w.identity_state, w.custody_state, ${goldenItemSiteSql} AS warehouse_id,
+      w.actual_attributes->>'category_slug' AS category_slug,
+      (NOT w.label_readback_required OR w.label_readback_verified_at IS NOT NULL) AS label_ready
+     FROM warehouse_items w WHERE w.id = $1 FOR UPDATE`,
     [input.new_item_id],
   );
   guard(
@@ -1726,6 +1783,10 @@ export async function replaceGoldenBenchmark(
     "Replacement sample item must be identified and currently in warehouse custody.",
     422,
   );
+  if (actor.kind !== "customer") await requireFacilities(db, actor, newItem.warehouse_id);
+  guard(!newItem.category_slug || newItem.category_slug === prior.category_slug, "BENCHMARK_CATEGORY_MISMATCH",
+    "Replacement sample category does not match the current benchmark.", 409);
+  guard(newItem.label_ready, "LABEL_READBACK_REQUIRED_BEFORE_INSPECTION", "Verify the replacement label before creating a candidate.", 409);
   await assertItemsOutsideQuarantine(db, [newItem.id], "ITEM_QUARANTINED");
   await assertItemNotFrozen(db, [newItem.id]);
 
@@ -1746,11 +1807,11 @@ export async function replaceGoldenBenchmark(
 
   const nextId = uuid();
   const nextSnapshot = {
+    ...(input.measurement_snapshot ?? {}),
     item_id: newItem.id,
     item_code: newItem.code,
     category_slug: prior.category_slug,
     supersedes_benchmark_id: prior.id,
-    ...(input.measurement_snapshot ?? {}),
     ...(input.note ? { note: input.note } : {}),
   };
   const nextSpecHash = sha256Hex(canonicalJson(nextSnapshot));
@@ -1786,7 +1847,7 @@ export async function replaceGoldenBenchmark(
       newItem.id,
       prior.order_id ?? null,
       prior.task_id ?? null,
-      warehouseId,
+      newItem.warehouse_id,
       prior.category_slug,
       itemVersion,
       nextSpecHash,
@@ -1886,30 +1947,9 @@ export async function retireGoldenBenchmark(
     `Benchmark in state '${benchmark.state}' cannot be retired.`,
     409,
   );
+  if (actor.kind !== "customer") await requireFacilities(db, actor, warehouseId);
   await assertNoActiveReferenceReservation(db, actor, benchmark, "retire");
-  guard(
-    !String(benchmark.frozen_reason ?? "").startsWith("report_correction:"),
-    "BENCHMARK_FROZEN_BY_CORRECTION",
-    "Benchmark is frozen under a report correction review; resolve via report correction first.",
-    409,
-  );
-
-  const busyObligation = (
-    await db.query<{ id: string }>(
-      `SELECT ro.id
-       FROM golden_sample_custody_contracts c
-       JOIN receivable_obligations ro ON ro.id = c.receivable_obligation_id
-       WHERE c.benchmark_id = $1 AND ro.state IN ('processing', 'disputed')
-       LIMIT 1`,
-      [benchmark.id],
-    )
-  ).rows[0];
-  guard(
-    !busyObligation,
-    "CONTRACT_PAYMENT_IN_PROGRESS",
-    "Cannot retire benchmark while a custody contract receivable is processing or disputed.",
-    409,
-  );
+  await guardCustodyTermination(db, benchmark);
 
   const pendingContract = (
     await db.query<Record<string, any>>(
@@ -2229,79 +2269,150 @@ export async function getCustomerGoldenSampleDetail(db: DB, actor: Actor, benchm
   };
 }
 
-export async function listStaffGoldenBenchmarks(
-  db: DB,
-  actor: Actor,
-  filters: { state?: string; org_id?: string; warehouse_id?: string } = {},
-) {
+async function goldenDeskScope(db: DB, actor: Actor) {
   role(actor, "receiver", "inspector", "reviewer", "warehouse_admin", "support", "super_admin");
-  const scopedWh = await resolveScopedWarehouses(db, actor);
-  if (filters.warehouse_id) {
-    await assertWarehouseAccess(db, actor, filters.warehouse_id);
-  }
-  const rows = (
-    await db.query<Record<string, any>>(
-      `SELECT b.*,
-              w.code AS item_code,
-              w.custody_state AS item_custody_state,
-              sl.code AS vault_location_code,
-              o.public_no AS order_public_no,
-              o.state AS parent_order_state
-       FROM golden_sample_benchmarks b
-       JOIN warehouse_items w ON w.id = b.item_id
-       LEFT JOIN storage_locations sl ON sl.id = b.vault_location_id
-       LEFT JOIN orders o ON o.id = b.order_id
-       WHERE ($1::uuid[] IS NULL OR b.warehouse_id IS NULL OR b.warehouse_id = ANY($1::uuid[]))
-         AND ($2::text IS NULL OR b.state = $2)
-         AND ($3::uuid IS NULL OR b.org_id = $3)
-         AND ($4::uuid IS NULL OR b.warehouse_id = $4)
-       ORDER BY b.created_at DESC
-       LIMIT 100`,
-      [scopedWh, filters.state ?? null, filters.org_id ?? null, filters.warehouse_id ?? null],
-    )
-  ).rows;
-
+  const effective = await computeEffectiveStaffPermissions(db, actor);
+  const can = (permission: string) => effective.permissions.includes(permission);
   return {
-    items: await hydrateBenchmarksWithDetails(db, rows),
+    scope: effective.warehouse_restricted ? effective.allowed_warehouse_ids : null,
+    capabilities: {
+      contract: can("golden.contract_manage"),
+      lifecycle: can("golden.lifecycle_manage"),
+      unfreeze: can("golden.lifecycle_unfreeze"),
+      policy: can("golden.policy_manage"),
+    },
   };
 }
 
-export async function getStaffGoldenBenchmarkDetail(db: DB, actor: Actor, benchmarkId: string) {
-  role(actor, "receiver", "inspector", "reviewer", "warehouse_admin", "support", "super_admin");
-  const bench = await one<Record<string, any>>(
-    db,
-    `SELECT b.*,
-            w.code AS item_code,
-            w.custody_state AS item_custody_state,
-            sl.code AS vault_location_code,
-            o.public_no AS order_public_no,
-            o.state AS parent_order_state
-     FROM golden_sample_benchmarks b
-     JOIN warehouse_items w ON w.id = b.item_id
-     LEFT JOIN storage_locations sl ON sl.id = b.vault_location_id
-     LEFT JOIN orders o ON o.id = b.order_id
-     WHERE b.id = $1`,
-    [benchmarkId],
+const deskProjection = `SELECT b.*, w.code AS item_code, w.custody_state AS item_custody_state,
+    sl.code AS vault_location_code, o.public_no AS order_public_no, o.state AS parent_order_state,
+    org.name AS organization_name, site.warehouse_code, site.id AS resolved_warehouse_id,
+    EXISTS (SELECT 1 FROM reference_reservations rr
+            WHERE rr.reference_id = b.reference_sample_id AND rr.released_at IS NULL) AS reserved,
+    creator.display_name AS proposed_by_name, qa.display_name AS qa_approved_by_name,
+    sealer.display_name AS sealed_by_name, freezer.display_name AS frozen_by_name
+  FROM golden_sample_benchmarks b
+  JOIN warehouse_items w ON w.id = b.item_id
+  JOIN organizations org ON org.id = b.org_id
+  LEFT JOIN storage_locations sl ON sl.id = b.vault_location_id
+  LEFT JOIN orders o ON o.id = b.order_id AND o.org_id = b.org_id
+  LEFT JOIN warehouses site ON site.id = ${goldenBenchmarkSiteSql}
+  LEFT JOIN users creator ON creator.id = b.proposed_by
+  LEFT JOIN users qa ON qa.id = b.qa_approved_by
+  LEFT JOIN users sealer ON sealer.id = b.sealed_by
+  LEFT JOIN users freezer ON freezer.id = b.frozen_by`;
+
+export async function listStaffGoldenBenchmarks(
+  db: DB,
+  actor: Actor,
+  filters: { state?: string; org_id?: string; warehouse_id?: string; q?: string; offset?: number; unassigned?: boolean } = {},
+) {
+  const {scope, capabilities} = await goldenDeskScope(db, actor);
+  if (filters.warehouse_id) await requireFacilities(db, actor, filters.warehouse_id);
+  const offset = filters.offset ?? 0;
+  const limit = 100;
+  const {rows} = await db.query<Record<string, any>>(
+    `SELECT d.*, count(*) OVER()::integer AS total_count FROM (${deskProjection}) d
+     WHERE ($1::text[] IS NULL OR d.resolved_warehouse_id::text = ANY($1))
+       AND ($2::text IS NULL OR d.state = $2)
+       AND ($3::uuid IS NULL OR d.org_id = $3)
+       AND ($4::uuid IS NULL OR d.resolved_warehouse_id = $4)
+       AND ($5::text IS NULL OR position(lower($5) in lower(concat_ws(' ', d.benchmark_code, d.seal_code, d.item_code,
+             d.order_public_no, d.organization_name, d.warehouse_code))) > 0)
+       AND (NOT $6::boolean OR d.resolved_warehouse_id IS NULL)
+     ORDER BY d.created_at DESC, d.id DESC LIMIT $7 OFFSET $8`,
+    [scope, filters.state ?? null, filters.org_id ?? null, filters.warehouse_id ?? null, filters.q || null,
+      Boolean(filters.unassigned), limit, offset],
   );
-  const warehouseId = await resolveBenchmarkWarehouseId(db, bench);
-  await assertWarehouseAccess(db, actor, warehouseId);
-  const hydrated = (await hydrateBenchmarksWithDetails(db, [bench]))[0];
-  const lifecycleEvents = (
-    await db.query<Record<string, any>>(
-      `SELECT * FROM golden_sample_lifecycle_events WHERE benchmark_id = $1 ORDER BY created_at DESC LIMIT 50`,
-      [benchmarkId],
-    )
-  ).rows;
-  const calloutEvents = (
-    await db.query<Record<string, any>>(
-      `SELECT * FROM golden_sample_callout_events WHERE benchmark_id = $1 ORDER BY created_at DESC LIMIT 30`,
-      [benchmarkId],
-    )
-  ).rows;
   return {
-    benchmark: hydrated,
-    lifecycle_events: lifecycleEvents,
-    callout_events: calloutEvents,
+    items: await hydrateBenchmarksWithDetails(db, rows), capabilities, offset, limit, total: rows[0]?.total_count ?? 0,
+    can_review_unassigned: scope === null,
+  };
+}
+
+async function goldenContractTerms(db: DB, benchmark: Record<string, any>) {
+  const kind = ["active","expired"].includes(benchmark.state) ? "renewal" : "initial";
+  const policy = await getActivePublishedGoldenPolicy(db);
+  const prepaid = kind === "renewal" || await detectArchivalFeeAlreadyPaid(db, benchmark);
+  return {
+    kind, currency: policy.currency, policy_version: policy.semantic_version, archival_prepaid: prepaid,
+    options: GOLDEN_SIZE_TIERS.flatMap(size_tier => GOLDEN_CUSTODY_TERMS.map(term_days => {
+      const fees = goldenCustodyFees(policy, kind, prepaid, size_tier, term_days);
+      return {
+        size_tier, term_days, archival_fee_cents: fees.archivalFeeCents, custody_fee_cents: fees.custodyFeeCents,
+        first_30d_included_credit_cents: fees.first30dCredit, total_fee_cents: fees.totalFeeCents,
+        available: fees.totalFeeCents > 0 || (prepaid && fees.first30dCredit >= fees.custodyFeeCents),
+      };
+    })),
+  };
+}
+
+// Selection is always server-side, not filtering a warehouse-wide directory after it reaches the browser.
+// On submission replaceGoldenBenchmark locks the selected item and rechecks each invariant.
+async function goldenReplacementChoices(db: DB, bench: Record<string, any>, scope: string[] | null, q: string) {
+  const {rows} = await db.query<Record<string, any>>(
+    `SELECT w.id, w.code, w.custody_state, w.received_at, site.warehouse_code, loc.code AS location_code,
+            w.actual_attributes->>'category_slug' AS category_slug
+     FROM warehouse_items w
+     LEFT JOIN storage_locations loc ON loc.id = w.location_id
+     LEFT JOIN warehouses site ON site.id = ${goldenItemSiteSql}
+     WHERE w.org_id = $1 AND w.id <> $2 AND w.identity_state = 'identified'
+       AND w.custody_state IN ('received','stored') AND ${customerItemHandlingHoldSql} IS NULL
+       AND (NOT w.label_readback_required OR w.label_readback_verified_at IS NOT NULL)
+       AND COALESCE(NULLIF(w.actual_attributes->>'category_slug',''), $3) = $3
+       AND ($4::text[] IS NULL OR site.id::text = ANY($4))
+       AND position(lower($5) in lower(w.code)) > 0
+       AND NOT EXISTS (SELECT 1 FROM golden_sample_benchmarks b WHERE b.item_id = w.id
+                       AND b.state NOT IN ('retired','retrieved'))
+     ORDER BY w.received_at DESC, w.code LIMIT 51`,
+    [bench.org_id, bench.item_id, bench.category_slug, scope, q],
+  );
+  return {items: rows.slice(0,50), more: rows.length > 50};
+}
+
+export async function getStaffGoldenBenchmarkDetail(db: DB, actor: Actor, benchmarkId: string, replacementQuery?: string) {
+  const {scope, capabilities} = await goldenDeskScope(db, actor);
+  const bench = await one<Record<string, any>>(db, `${deskProjection} WHERE b.id = $1`, [benchmarkId]);
+  await requireFacilities(db, actor, bench.resolved_warehouse_id);
+  const hydrated = (await hydrateBenchmarksWithDetails(db, [bench]))[0];
+  const lifecycleEvents = (await db.query(
+    `SELECT e.*, u.display_name AS actor_name FROM golden_sample_lifecycle_events e LEFT JOIN users u ON u.id = e.actor_id
+     WHERE e.benchmark_id = $1 ORDER BY e.created_at DESC LIMIT 50`, [benchmarkId],
+  )).rows;
+  const calloutEvents = (await db.query(
+    `SELECT e.*, u.display_name AS actor_name FROM golden_sample_callout_events e LEFT JOIN users u ON u.id = e.actor_id
+     WHERE e.benchmark_id = $1 ORDER BY e.created_at DESC LIMIT 30`, [benchmarkId],
+  )).rows;
+  const reminders = (await db.query(
+    `SELECT r.status, r.stage_code, r.updated_at, r.cancel_reason, c.contract_no
+     FROM golden_sample_reminder_deliveries r JOIN golden_sample_custody_contracts c ON c.id = r.contract_id
+     WHERE r.benchmark_id = $1 ORDER BY r.updated_at DESC LIMIT 30`, [benchmarkId],
+  )).rows;
+  const reservations = (await db.query(
+    `SELECT rr.reserved_at, rr.released_at, o.public_no
+     FROM reference_reservations rr JOIN inspection_groups g ON g.id = rr.group_id
+     JOIN order_lines ol ON ol.id = g.order_line_id JOIN orders o ON o.id = ol.order_id
+     WHERE rr.reference_id = $1 AND o.org_id = $2 ORDER BY rr.released_at NULLS FIRST, rr.reserved_at DESC LIMIT 30`,
+    [bench.reference_sample_id, bench.org_id],
+  )).rows;
+  const lineage = (await db.query(
+    `SELECT b.id, b.benchmark_code, b.state, b.version FROM golden_sample_benchmarks b
+     JOIN warehouse_items w ON w.id = b.item_id WHERE b.id IN ($1,$2) AND b.org_id = $3
+       AND ($4::text[] IS NULL OR ${goldenBenchmarkSiteSql}::text = ANY($4))`,
+    [bench.supersedes_benchmark_id, bench.superseded_by_benchmark_id, bench.org_id, scope],
+  )).rows;
+  const contractable = ["sealed","contract_pending_payment","active","expired"].includes(bench.state);
+  const billingHold = hydrated.contracts.some(c => ["processing","disputed"].includes(c.obligation_state));
+  const correction = String(bench.frozen_reason || "").startsWith("report_correction:");
+  const canReplace = capabilities.lifecycle && (contractable || bench.state === "frozen") && !billingHold
+    && !correction && !bench.active_callout_task_id && !bench.reserved;
+  return {
+    benchmark: hydrated, capabilities, lifecycle_events: lifecycleEvents, callout_events: calloutEvents,
+    reservations, reminders, lineage, payment_in_progress: billingHold, correction_hold: correction,
+    terms: capabilities.contract && contractable && !billingHold && !correction ? await goldenContractTerms(db, bench) : null,
+    can_replace: canReplace,
+    replacement_choices: canReplace && replacementQuery !== undefined ?
+      await goldenReplacementChoices(db, bench, scope, replacementQuery) : null,
   };
 }
 

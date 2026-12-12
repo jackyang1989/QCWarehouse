@@ -389,7 +389,7 @@ const navIcons:Record<string,string>={
   "/wh/storage":"storage","/wh/inspection":"inspection","/wh/execute":"execute","/wh/sync":"sync",
   "/wh/review":"review","/wh/dispatch":"dispatch","/wh/logistics":"logistics","/wh/stocktakes":"stocktakes","/wh/notifications":"notifications",
   "/admin":"overview","/admin/orders":"orders","/admin/customers":"users","/admin/tickets":"support","/admin/notifications":"notifications",
-  "/admin/inspections":"inspection","/admin/media":"reports","/admin/dispositions":"compare",
+  "/admin/inspections":"inspection","/admin/media":"reports","/admin/golden-samples":"compare","/admin/dispositions":"compare",
   "/admin/refunds":"refunds","/admin/payments":"payments","/admin/finance":"analytics","/admin/logistics":"logistics",
   "/admin/incidents":"incidents","/admin/catalog":"catalog","/admin/pricing":"payments","/admin/knowledge":"catalog","/admin/measurement-templates":"templates","/admin/website":"catalog","/admin/templates":"templates",
   "/admin/settings":"warehouse_address","/admin/storage/locations":"locations",
@@ -412,7 +412,7 @@ const navigationSections = {
     ["workspace.groupWarehouse",["/wh","/wh/scan","/wh/intake","/wh/packages","/wh/samples","/wh/storage","/wh/inspection","/wh/execute","/wh/sync","/wh/review","/wh/dispatch","/wh/logistics","/wh/stocktakes","/wh/notifications"]],
   ],
   admin: [
-    ["workspace.groupAdmin",["/admin","/admin/orders","/admin/customers","/admin/tickets","/admin/notifications","/admin/inspections","/admin/media","/admin/dispositions","/admin/refunds","/admin/payments","/admin/finance","/admin/logistics","/admin/incidents","/admin/privacy"]],
+    ["workspace.groupAdmin",["/admin","/admin/orders","/admin/customers","/admin/tickets","/admin/notifications","/admin/inspections","/admin/media","/admin/golden-samples","/admin/dispositions","/admin/refunds","/admin/payments","/admin/finance","/admin/logistics","/admin/incidents","/admin/privacy"]],
     ["workspace.groupConfiguration",["/admin/catalog","/admin/pricing","/admin/knowledge","/admin/measurement-templates","/admin/website","/admin/templates","/admin/storage/locations","/admin/warehouses","/admin/workstations","/admin/devices","/admin/settings/regions","/admin/shipping-rates","/admin/config","/admin/legal","/admin/users","/admin/invitations","/admin/roles","/admin/audit","/admin/operations","/admin/integrations","/admin/integrations/payments","/admin/integrations/ocr","/admin/integrations/logistics","/admin/integrations/email","/admin/integrations/storage"]],
   ],
 } satisfies Record<string,[string,string[]][]>;

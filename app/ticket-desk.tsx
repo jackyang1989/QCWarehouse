@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useLocale } from "./locale-context";
 import { useEffect, useRef, useState } from "react";
 import { Action, Empty, ErrorBlock, Field, FileInput, Form, MediaButton, Panel, Photo, request, Select, stamp, useWorkspaceStamp, Table, Tag, text, usd, useLoad, type Row } from "./ui";
 import {
@@ -202,6 +203,7 @@ const PRIORITY_ZH:Record<string,{label:string;tone:"red"|"yellow"|"gray"}>={
 };
 
 export function StaffTicketQueue() {
+  const {locale} = useLocale();
   const [tab,setTab]=useState("all");
   const [state,setState]=useState("");
   const [category,setCategory]=useState("");
@@ -228,6 +230,7 @@ export function StaffTicketQueue() {
       <div className="head-actions">
         <Link className="button sm" href="/admin/customers">客户 360 目录</Link>
         <Link className="button sm" href="/admin/privacy">隐私请求与关户</Link>
+        <Link className="button sm" href="/admin/golden-samples">{locale==="zh-CN"?"确认样与保管合同":"Golden samples and custody"}</Link>
         <Link className="button sm" href="/admin/notifications">通知中心</Link>
         <button type="button" className="button sm" onClick={()=>{reload();overview.reload();}}>刷新工作台</button>
       </div>

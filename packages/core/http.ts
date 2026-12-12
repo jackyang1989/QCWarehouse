@@ -1636,11 +1636,13 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       (db,a,b)=>publishGoldenStoragePolicy(db,a,idSchema.parse(goldenPolicyPublish[1]),b,hash(getCookie(req,"session"))));
   }
   if(method==="GET" && path==="/staff/golden-samples/benchmarks") {
-    return json(await transaction(db=>listStaffGoldenBenchmarks(db,actorRequired(actor),{
-      state:url.searchParams.get("state")?.trim()||undefined,
-      org_id:url.searchParams.get("org_id")?.trim()||undefined,
-      warehouse_id:url.searchParams.get("warehouse_id")?.trim()||undefined,
-    })));
+    const filters=z.object({
+      state:z.string().trim().max(40).optional(),
+      org_id:idSchema.optional(),warehouse_id:idSchema.optional(),
+      q:z.string().trim().max(120).optional(),offset:z.coerce.number().int().min(0).max(1000000).optional(),
+      unassigned:z.enum(["0","1"]).optional().transform(v=>v==="1"),
+    }).parse(Object.fromEntries(url.searchParams));
+    return json(await transaction(db=>listStaffGoldenBenchmarks(db,actorRequired(actor),filters)));
   }
   if(method==="POST" && path==="/staff/golden-samples/custody/run-sweep") {
     return extraWrite(req,path,actor,z.object({as_of:z.string().optional()}).passthrough(),
@@ -1648,7 +1650,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const staffGoldenDetail=path.match(/^\/staff\/golden-samples\/([a-f0-9-]{36})$/i);
   if(method==="GET" && staffGoldenDetail) {
-    return json(await transaction(db=>getStaffGoldenBenchmarkDetail(db,actorRequired(actor),idSchema.parse(staffGoldenDetail[1]))));
+    const replacement=z.string().trim().max(80).optional().parse(url.searchParams.get("replacement")??undefined);
+    return json(await transaction(db=>getStaffGoldenBenchmarkDetail(db,actorRequired(actor),idSchema.parse(staffGoldenDetail[1]),replacement)));
   }
   const goldenFreeze=path.match(/^\/staff\/golden-samples\/([a-f0-9-]{36})\/freeze$/i);
   if(method==="POST" && goldenFreeze) {
