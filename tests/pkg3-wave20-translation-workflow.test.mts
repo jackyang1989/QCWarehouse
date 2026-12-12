@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
+import { partitionTranslationFields, TRANSLATION_FIELDS_PER_REQUEST } from "../packages/core/translation-fields";
 
 const target = process.env.TEST_DATABASE_URL;
 assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
@@ -227,6 +228,22 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
   await customer.loginWithMfa("customer@qcw.test");
 
   const knowledgeEntityId = randomUUID();
+  await suite.test("T01a: large template forms retain every field and honor the request contract", async () => {
+    const fields = Array.from({length:TRANSLATION_FIELDS_PER_REQUEST+13},(_, index) => ({
+      field_key:`check_${index+1}`, source_text:`检查工作项 ${index+1}`, source_revision:3,
+    }));
+    const batches = partitionTranslationFields(fields);
+    assert.deepEqual(batches.map(batch=>batch.length),[TRANSLATION_FIELDS_PER_REQUEST,13]);
+    assert.deepEqual(batches.flat(),fields);
+    for (const batch of batches) {
+      const response = await tplAdmin.fetch("/staff/admin/translations/request",{
+        mode:"auto_blur",entity_type:"inspection_template",entity_id:knowledgeEntityId,
+        fields:batch,
+      },"POST",200);
+      assert.equal(response.manual_fallback,true);
+      assert.equal(response.queued,false);
+    }
+  });
 
   await suite.test("T01: manual fallback when unconfigured, glossary-first hit, non-translatable guard, and auto_blur/whole_form dedupe", async () => {
     // When no AI route is configured yet, auto_blur degrades honestly without blocking drafts, and explicit whole_form returns 409 AI_ROUTE_NOT_CONFIGURED

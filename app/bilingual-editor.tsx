@@ -6,6 +6,7 @@ import { useLocale } from "./i18n-client";
 import { TranslationComparison, translationStatusLabel } from "./translation-comparison";
 import type { AiPurposeCode } from "../packages/core/ai-contract";
 import type { Actor } from "../packages/core/common";
+import { partitionTranslationFields } from "../packages/core/translation-fields";
 
 export type BilingualFieldSpec = {
   field_key: string;
@@ -58,6 +59,7 @@ export function BilingualEntityPanel({
   const lastHashByKey = useRef<Record<string, string>>({});
   const loadSeq = useRef(0);
   const mounted = useRef(true);
+  const objectEpoch = useRef(0);
 
   function clearPendingTimers() {
     for (const timer of Object.values(debounceTimers.current)) {
@@ -100,6 +102,7 @@ export function BilingualEntityPanel({
 
   useEffect(() => {
     mounted.current = true;
+    ++objectEpoch.current;
     clearPendingTimers();
     setRows([]);
     lastHashByKey.current = {};
@@ -108,6 +111,7 @@ export function BilingualEntityPanel({
     void loadTranslations();
     return () => {
       mounted.current = false;
+      ++objectEpoch.current;
       clearPendingTimers();
     };
   }, [entityType, entityId, targetLocale]);
@@ -128,7 +132,7 @@ export function BilingualEntityPanel({
     const existingTimer = debounceTimers.current[f.field_key];
     if (existingTimer) clearTimeout(existingTimer);
 
-    const objectGeneration = loadSeq.current;
+    const objectGeneration = objectEpoch.current;
     const capturedEntityId = entityId;
     debounceTimers.current[f.field_key] = setTimeout(async () => {
       delete debounceTimers.current[f.field_key];
@@ -150,11 +154,11 @@ export function BilingualEntityPanel({
             },
           ],
         })) as { manual_fallback?: boolean; queued?: boolean; glossary_applied?: unknown[] };
-        if (!mounted.current || objectGeneration !== loadSeq.current) return;
+        if (!mounted.current || objectGeneration !== objectEpoch.current) return;
         setBanner(requestResult(res));
         await loadTranslations();
       } catch (e) {
-        if (mounted.current && objectGeneration === loadSeq.current) {
+        if (mounted.current && objectGeneration === objectEpoch.current) {
           delete lastHashByKey.current[f.field_key];
           setError(e);
         }
@@ -192,22 +196,36 @@ export function BilingualEntityPanel({
             setError(null);
             const nonEmpty = fields.filter((f) => f.source_text.trim() && !draftEdits[f.field_key]?.trim());
             if (!nonEmpty.length) return;
-            const res = (await request("/staff/admin/translations/request", "POST", {
-              mode: "whole_form",
-              purpose_code: purposeCode,
-              entity_type: entityType,
-              entity_id: entityId,
-              source_locale: sourceLocale,
-              target_locale: targetLocale,
-              fields: nonEmpty.map((f) => ({
-                field_key: f.field_key,
-                source_revision: f.source_revision ?? 1,
-                source_text: f.source_text,
-                placeholders: f.placeholders ?? [],
-              })),
-            })) as { queued?: boolean; glossary_applied?: unknown[]; skipped_protected?: unknown[] };
-            setBanner(requestResult(res));
-            await loadTranslations();
+            let accepted = 0;
+            const generation = objectEpoch.current;
+            const batches = partitionTranslationFields(nonEmpty);
+            try {
+              for (const batch of batches) {
+                if (!mounted.current || generation !== objectEpoch.current) break;
+                const res = (await request("/staff/admin/translations/request", "POST", {
+                  mode: "whole_form",
+                  purpose_code: purposeCode,
+                  entity_type: entityType,
+                  entity_id: entityId,
+                  source_locale: sourceLocale,
+                  target_locale: targetLocale,
+                  fields: batch.map((f) => ({
+                    field_key: f.field_key,
+                    source_revision: f.source_revision ?? 1,
+                    source_text: f.source_text,
+                    placeholders: f.placeholders ?? [],
+                  })),
+                })) as { queued?: boolean; manual_fallback?: boolean; glossary_applied?: unknown[]; deduplicated?: unknown[] };
+                accepted += batch.length;
+                if (mounted.current && generation === objectEpoch.current) {
+                  setBanner(batches.length > 1
+                    ? copy(`${accepted}/${nonEmpty.length} fields checked. ${requestResult(res)}`,`已处理 ${accepted}/${nonEmpty.length} 个字段。 ${requestResult(res)}`)
+                    : requestResult(res));
+                }
+              }
+            } finally {
+              if (mounted.current && generation === objectEpoch.current) await loadTranslations();
+            }
           }}
         >
           {copy("Translate eligible fields", "翻译表单待处理字段")}

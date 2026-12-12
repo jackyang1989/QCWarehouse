@@ -7,6 +7,7 @@ import { requireStaffMfa } from "./auth";
 import { audit, guard, hash, one, Problem, role, uuid, type Actor } from "./common";
 import { assertEnabledLocale, type EnabledLocale } from "./locale-contract";
 import { recomputeBatchRunStatus } from "./translation-workflow-sync";
+import { TRANSLATION_FIELDS_PER_REQUEST } from "./translation-fields";
 
 export const WORKFLOW_TRANSLATOR_ROLES = ["super_admin", "template_admin", "reviewer", "support"] as const;
 export const WORKFLOW_REVIEW_ROLES = ["super_admin", "template_admin", "reviewer", "support"] as const;
@@ -63,7 +64,7 @@ export const requestTranslationSchema = z.object({
       }),
     )
     .min(1)
-    .max(40),
+    .max(TRANSLATION_FIELDS_PER_REQUEST),
 });
 
 export const applyCandidateSchema = z.object({

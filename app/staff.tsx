@@ -2699,7 +2699,7 @@ export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:b
                   source_text: String(previewTemplate.content?.measure_conditions??""),
                   source_revision: Number(previewTemplate.version??1),
                 },
-                ...(previewTemplate.content?.checks??[]).slice(0,5).map((c:Row)=>({
+                ...(previewTemplate.content?.checks??[]).map((c:Row)=>({
                   field_key: `check_${String(c.key)}`,
                   label: `检查项：${String(c.zh??c.label??c.key)}`,
                   source_text: String(c.method??c.zh??""),
