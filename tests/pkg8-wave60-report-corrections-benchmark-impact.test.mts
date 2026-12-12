@@ -1582,7 +1582,20 @@ test("T60-8: targeted return requires a new reading and its own original before 
   assert.equal(pending.published_baseline_diff.measurement_and_fact_diffs.find(
     (d:any)=>d.item_key==="chest_width").before_value,54.2);
   const previousReturn=returned.return_items[0].id;
+  const checkPendingFilter=async(status:string|null)=>{
+    const filter="?issue_category=RETEST_PENDING";
+    const queue=(await reviewerA.client.fetch("/staff/reports/qa-queue"+filter)).body.queue;
+    const card=queue.find((r:any)=>r.id===ord.reportId);
+    assert.equal(!!card,!!status);
+    if(status) assert.equal(card.open_return_count,1);
+    const detail=(await reviewerA.client.fetch("/staff/reports/business/"+ord.reportId+"/qa-workbench"+filter)).body;
+    for(const bucket of [detail.filtered_issues,detail.issue_buckets.RETEST_PENDING]) {
+      assert.deepEqual(bucket.filter((it:any)=>it.source==="qa_return_item")
+        .map((it:any)=>[it.return_item_id,it.status]),status?[[previousReturn,status]]:[]);
+    }
+  };
   const cannotApprove=async(status:string)=>{
+    await checkPendingFilter(status);
     const detail=await workbench();
     assert(detail.return_items.some((r:any)=>r.id===previousReturn&&r.status===status&&r.pending_for_current));
     assert(Object.values(detail.locale_readiness).every((v:any)=>
@@ -1599,6 +1612,7 @@ test("T60-8: targeted return requires a new reading and its own original before 
   await worker.fetch(resolution+"/resolve",{resolution_note:"New reading and photo include the zero mark.",after_snapshot:{typed_value:54.7}});
   await cannotApprove("resolved");
   await reviewerA.client.fetch(resolution+"/verify",{});
+  await checkPendingFilter(null);
   assert(!(await workbench()).return_items.some((r:any)=>r.id===previousReturn&&r.pending_for_current));
   for(const variant of v3.variants)await reviewerA.client.fetch("/staff/reports/variants/"+variant.id+"/qa-review",{
     ...await inspectCandidate(reviewerA.client,variant.id),decision:"approve",comment:"Original and replacement checked independently."});

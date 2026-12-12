@@ -1132,7 +1132,8 @@ test("T62-6: exact comparison member by code, multiple amendments preserve prior
   const expected=[51,51.5,52.5];
   for (const [member,reading] of [[2,52],[2,52.2],[1,51.2]] as const) {
     const visit=await repeatGroupVisit(pool,people,{...issuedCompare,releaseId,
-      itemId:ids[member],component:codes[member],values:{chest_width:reading}});
+      itemId:ids[member],component:codes[member],values:{chest_width:reading},
+      members:ids.map((id,i)=>({id,code:codes[i]}))});
     expected[member]=reading;
     const matrix=visit.after.comparison.metric_spreads.find((m:any)=>m.item_key==="chest_width");
     assert.deepEqual(codes.map(code=>matrix.values_by_member[code]),expected);

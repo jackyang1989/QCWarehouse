@@ -1386,6 +1386,7 @@ test("T64-7: matching reinspection by UUID revises the measured member against t
     orderId:original.matchingOrderId,lineId:original.lineId,reportId:original.matchingBusinessReportId,
     releaseId:original.releaseId,rootId:original.rootId,itemId:member,component:member,
     values:{chest_width:55,body_length:71.2},
+    members:original.matchingItemIds.map((id,i)=>({id,code:original.itemCodes[i]})),
   });
   const old=visit.before.golden_benchmark;
   const now=visit.after.golden_benchmark;

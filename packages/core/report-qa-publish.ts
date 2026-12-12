@@ -113,6 +113,7 @@ export const targetedReturnSchema = z.object({
         target_type: z.enum(QA_RETURN_TARGET_TYPES),
         target_ref: z.string().trim().min(1).max(240),
         task_id: z.string().uuid().nullable().optional(),
+        result_id: z.uuid().optional(),
         item_code: z.string().trim().min(1).max(80).nullable().optional(),
         issue_category: z.enum(QA_ISSUE_CATEGORIES),
         owner_role: z.enum(QA_RETURN_OWNER_ROLES),
@@ -237,12 +238,14 @@ function extractIssueBucketsFromFacts(
   }
 
   for (const ri of returnItems) {
-    if (ri.status !== "open") continue;
+    if (!ri.pending_for_current) continue;
     const cat = String(ri.issue_category ?? "") as QaIssueCategory;
     if (cat in buckets) {
       buckets[cat].push({
         source: "qa_return_item",
         return_item_id: ri.id,
+        status: ri.status,
+        item_code: ri.item_code,
         target_type: ri.target_type,
         target_ref: ri.target_ref,
         reason: ri.reason,
@@ -252,6 +255,56 @@ function extractIssueBucketsFromFacts(
   }
 
   return buckets;
+}
+
+type PointIdentity = {
+  result_id:string; item_code:string; warehouse_item_id:string;
+  root_task_id:string; task_id:string; source_case_id:string|null;
+};
+
+// A single group task can own several results for the same checkpoint. Map
+// both supported component forms to the physical unit through the signed
+// task, commissioned group and selected plan. Do not infer it from row order.
+async function groupPointIdentities(db:DB, fact:{id:string;facts:Record<string,unknown>}) {
+  const result=new Map<string,PointIdentity>();
+  if (!["sample_comparison","golden_sample_matching"].includes(String(fact.facts.report_kind))) return result;
+  const identities=await db.query<PointIdentity>(`
+    select p->>'id' result_id, unit.code item_code, unit.id warehouse_item_id,
+           src.id root_task_id, t.id task_id, rt.correction_case_id source_case_id
+    from report_fact_versions f
+    join report_business_reports br on br.id=f.business_report_id and br.org_id=f.org_id
+    cross join lateral jsonb_array_elements(f.facts->'inspection_results') p
+    join inspection_tasks t on t.id::text=p->>'task_id' and t.order_line_id=br.order_line_id
+    left join report_reinspection_tasks rt on rt.task_id=t.id
+    join inspection_tasks src on src.id=coalesce(rt.source_task_id,t.id) and src.order_line_id=t.order_line_id
+      and src.id::text=coalesce(p->>'source_task_id',p->>'task_id')
+      and src.compiled_batch_id=t.compiled_batch_id and src.warehouse_id=t.warehouse_id
+    join inspection_groups g on g.id=src.group_id and g.order_line_id=br.order_line_id
+    join group_members gm on gm.group_id=g.id and gm.order_line_id=g.order_line_id
+    join order_line_item_links link on link.id=gm.assignment_id and link.org_id=f.org_id
+      and link.order_line_id=br.order_line_id and link.unlinked_at is null
+    join warehouse_items unit on unit.id=link.item_id and unit.org_id=f.org_id
+    join sampling_plan_items spi on spi.assignment_id=link.id and spi.warehouse_item_id=unit.id
+      and spi.plan_version_id=src.sampling_plan_version_id and spi.org_id=f.org_id
+      and spi.selection_role in ('selected_for_inspection','replacement_in')
+    where f.id=$1 and p->>'component' in (unit.id::text,unit.code)
+      and f.facts#>>'{sampling_disclosure,plan_version_id}'=spi.plan_version_id::text
+      and (f.facts#>'{sampling_disclosure,inspected_item_codes}') ? unit.code
+      and f.facts->'tasks' @> jsonb_build_array(jsonb_build_object('id',src.id,'group_id',g.id))
+      and (rt.task_id is null or (rt.source_assignment_id=link.id and rt.warehouse_item_id=unit.id
+        and rt.correction_case_id=t.reinspection_case_id and t.assignment_id=link.id
+        and rt.points @> jsonb_build_array(jsonb_build_object('id',p->>'source_result_id','component',p->>'component','item_key',p->>'item_key'))))
+      and ((g.purpose='compare' and br.report_kind='sample_comparison' and f.facts#>'{comparison,members}'
+        @> jsonb_build_array(jsonb_build_object('item_id',unit.id,'item_code',unit.code,'assignment_id',link.id)))
+        or (g.purpose='reference_match' and br.report_kind='golden_sample_matching'
+          and (f.facts#>'{golden_benchmark,reference_ids}') ? g.reference_id::text))`,[fact.id]);
+  const ambiguous=new Set<string>();
+  for (const row of identities.rows) {
+    if (result.has(row.result_id)) ambiguous.add(row.result_id);
+    result.set(row.result_id,row);
+  }
+  for(const id of ambiguous) result.delete(id);
+  return result;
 }
 
 function buildBeforeSnapshotForReturnItem(
@@ -292,12 +345,11 @@ function buildBeforeSnapshotForReturnItem(
     };
   }
   const results = Array.isArray(facts.inspection_results) ? (facts.inspection_results as Array<Record<string, unknown>>) : [];
-  const match =
-    results.find(
-      (r) =>
-        String(r.item_key ?? "") === item.target_ref &&
-        (!item.task_id || String(r.task_id ?? "") === item.task_id),
-    ) ?? null;
+  const candidates=results.filter(r=>r.item_key===item.target_ref &&
+    (!item.task_id || r.task_id===item.task_id) && (!item.result_id || r.id===item.result_id));
+  guard(candidates.length<=1,"REPORT_QA_TARGET_MISMATCH",
+    "Several samples share this checkpoint. Select the exact reading to return.",409);
+  const match=candidates[0]??null;
   return {
     target_ref: item.target_ref,
     task_id: item.task_id ?? match?.task_id ?? null,
@@ -836,7 +888,7 @@ export async function listBusinessReportQaQueue(
     const openReturnRows = fact
       ? (
           await db.query<Record<string, unknown>>(
-            `SELECT ri.* FROM report_qa_return_items ri WHERE ${pendingQaReturnSql("$1")}`,
+            `SELECT ri.*,true AS pending_for_current FROM report_qa_return_items ri WHERE ${pendingQaReturnSql("$1")}`,
             [fact.id],
           )
         ).rows
@@ -1089,6 +1141,7 @@ export async function getBusinessReportQaWorkbench(
       join lateral jsonb_array_elements(r.published_variants_manifest) m on m->>'variant_id'=v.id::text
       where v.fact_version_id=$2 and v.business_report_id=r.business_report_id and m->>'sha256'=v.published_sha256`,
       [sourceRelease.id,publishedFact.id])).rows:[];
+  const groupPoints=currentFact ? await groupPointIdentities(db,currentFact) : new Map<string,PointIdentity>();
   const carriedVerifiedKeys = Array.from(
     new Set(qaReviews.flatMap((r) => (Array.isArray(r.verified_item_keys) ? (r.verified_item_keys as string[]) : []))),
   );
@@ -1098,6 +1151,7 @@ export async function getBusinessReportQaWorkbench(
     warehouse_id: warehouseId,
     stage: computeLifecycleStage(liveVariants, releases, attempts),
     current_fact: currentFact,
+    group_point_members:[...groupPoints.values()].map(({result_id,item_code})=>({result_id,item_code})),
     translation_sources: currentFact ? extractTranslatableItemsFromFacts(currentFact.facts) : [],
     previous_fact_version: previousFact?.fact_version ?? null,
     variants: enrichedVariants,
@@ -1247,6 +1301,8 @@ export async function createReportQaTargetedReturn(
 
   const createdItems: Array<Record<string, unknown>> = [];
   const tasksToReopen = new Set<string>();
+  const trace=factVersion.facts.reinspection as {case_id:string;tasks:{id:string}[]}|undefined;
+  const members=await groupPointIdentities(db,factVersion);
 
   for (const item of input.items) {
     const scopeVariantId = item.target_type === "translation_item" ? variant.id : null;
@@ -1257,6 +1313,26 @@ export async function createReportQaTargetedReturn(
       translation_snapshot: variant.translation_snapshot,
     });
 
+    const point=item.target_type==="measurement_point" || item.target_type==="checkpoint_result";
+    guard(point || !item.result_id,"REPORT_QA_TARGET_MISMATCH","A reading belongs to a checkpoint.",422);
+    const selected=point ? beforeSnap.result as Record<string,unknown>|null : null;
+    const member=selected ? members.get(String(selected.id)) : undefined;
+    const selectedTask=selected && (factVersion.facts.tasks as Array<{id:string;item_code:string|null;warehouse_item_id:string|null}>)
+      .find(t=>t.id===selected.task_id);
+    const pointCode=member?.item_code??selectedTask?.item_code??null;
+    if (selected) {
+      const group=["sample_comparison","golden_sample_matching"].includes(String(factVersion.facts.report_kind));
+      guard(selectedTask && (!group || member?.task_id===selected.task_id) &&
+        (!item.item_code || item.item_code===pointCode),
+        "REPORT_QA_TARGET_MISMATCH","Choose the matching sample and reading from the current version.",422);
+      Object.assign(beforeSnap,{
+        result_id:selected.id, fact_version_id:factVersion.id,
+        item_code:pointCode,warehouse_item_id:member?.warehouse_item_id??selectedTask.warehouse_item_id,
+        root_task_id:member?.root_task_id??selected.source_task_id??selected.task_id,
+        review_case_id:trace?.case_id??null,source_case_id:member?.source_case_id??null,
+        history_only:Boolean(trace && !trace.tasks.some(t=>t.id===selected.task_id)),
+      });
+    }
     const linked = (beforeSnap.evidence ?? beforeSnap.defect ?? beforeSnap.result) as Record<string,unknown>|null;
     const linkedTask = linked?.task_id ?? linked?.inspection_task_id;
     const frozenTasks = Array.isArray(factVersion.facts.tasks)
@@ -1294,8 +1370,8 @@ export async function createReportQaTargetedReturn(
         scopeLocale,
         item.target_type,
         item.target_ref,
-        item.task_id ?? null,
-        item.item_code ?? null,
+        selected?.task_id ?? item.task_id ?? null,
+        point ? pointCode : item.item_code ?? null,
         item.issue_category,
         item.owner_role,
         item.assigned_to ?? null,
@@ -1309,7 +1385,10 @@ export async function createReportQaTargetedReturn(
 
     const taskIdToReopen =
       item.task_id ?? (typeof beforeSnap.task_id === "string" ? beforeSnap.task_id : null);
-    if (!allTranslationOnly && item.target_type !== "translation_item" && taskIdToReopen) {
+    // A return on a historical sibling is an exact QA flag, not authority
+    // to send that sample (or the active visit on a different member) back.
+    if (!allTranslationOnly && item.target_type !== "translation_item" && taskIdToReopen &&
+        (!trace || trace.tasks.some(t=>t.id===taskIdToReopen))) {
       tasksToReopen.add(taskIdToReopen);
     }
   }

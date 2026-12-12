@@ -12,6 +12,7 @@ type Client = {
 type Source = {
   orderId:string; lineId:string; rootId:string; itemId:string; component:string;
   reportId:string; releaseId:string; values:Record<string,number>;
+  members: {id:string;code:string}[];
 };
 
 type People = {
@@ -162,6 +163,57 @@ export async function repeatGroupVisit(pool:Pool, people:People, source:Source) 
   assert(variants.length>=2);
   const qa=(id:string)=>"/staff/reports/variants/"+id+"/qa-review";
   await authorizer.fetch(qa(variants[0].id),{...await inspectCandidate(authorizer,variants[0].id),decision:"approve"},"POST",403);
+  // Three comparison members (or five matching members) share one root
+  // and checkpoint. This amendment retests C, not B. A flag on issued B
+  // must carry B's exact original value without reopening either task.
+  if (!before.facts.reinspection) {
+    const selected=source.members[1]!;
+    const sibling=source.members[0]!;
+    const reading=(m:typeof selected)=>revised.inspection_results.find((r:Result)=>
+      r.item_key==="chest_width" && [m.id,m.code].includes(r.component));
+    const second=reading(selected);
+    assert.equal(second.task_id,rootId);
+    for(const m of source.members) {
+      const match=qaDetail.group_point_members.filter((p:any)=>p.result_id===reading(m).id);
+      assert.deepEqual(match,[{result_id:reading(m).id,item_code:m.code}]);
+    }
+    const chosen=variants[0].id;
+    await inspectCandidate(reviewer,chosen);
+    const flag=(identity:Record<string,string>,status:number)=>reviewer.fetch("/staff/reports/variants/"+chosen+"/qa-return",{
+      reason:"Confirm this exact member against its original record.",items:[{
+        target_type:"measurement_point",task_id:rootId,target_ref:"chest_width",
+        issue_category:"DATA_PHOTO_MISMATCH",owner_role:"inspector",reason:"Verify sample B, not its neighbor.",...identity,
+      }],
+    },"POST",status);
+    const taskStates=async()=>(await pool.query("select id,state,revision from inspection_tasks where id=any($1::uuid[]) order by id",
+      [[rootId,jobId]])).rows;
+    const states=await taskStates();
+    assert.equal(states.find(t=>t.id===rootId).state,"QA_APPROVED");
+    assert.equal(states.find(t=>t.id===jobId).state,"SUBMITTED");
+    const oldCount=qaDetail.return_items.length;
+    await flag({},409);
+    await flag({item_code:selected.code},409);
+    await flag({result_id:reading(sibling).id,item_code:selected.code},422);
+    await flag({result_id:second.id,item_code:selected.code,task_id:jobId},422);
+    await flag({result_id:previous.find(r=>r.item_key==="chest_width")!.id,item_code:selected.code},422);
+    assert.equal((await reviewer.fetch(report+"/qa-workbench")).body.return_items.length,oldCount);
+    const returned=(await flag({result_id:second.id,item_code:selected.code},201)).body;
+    assert.deepEqual(returned.reopened_task_ids,[]);
+    assert.deepEqual(await taskStates(),states);
+    const [only]=returned.return_items;
+    assert.equal(returned.return_items.length,1);
+    assert.equal(only.task_id,rootId);
+    assert.equal(only.item_code,selected.code);
+    assert.deepEqual(only.before_snapshot.result,second);
+    assert.equal(only.before_snapshot.warehouse_item_id,selected.id);
+    assert.equal(only.before_snapshot.fact_version_id,prepared.fact_version.id);
+    assert.equal(only.before_snapshot.review_case_id,caseId);
+    assert.equal(only.before_snapshot.history_only,true);
+    const resolution="/staff/reports/qa-returns/"+only.id;
+    await worker.fetch(resolution+"/resolve",{resolution_note:"Verified sample B's unchanged issued reading against the original, not a remeasurement."});
+    await reviewer.fetch(resolution+"/verify",{});
+    assert.deepEqual(await taskStates(),states);
+  }
   const candidates=[];
   for(const v of variants) {
     const candidate=await inspectCandidate(reviewer,v.id);

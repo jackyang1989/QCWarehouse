@@ -41,6 +41,8 @@ function reportLabels(zh:boolean) {
   ];
 
   const itemLabels:Record<string,string>={
+    "comparison_evidence.diff_summary":say("Comparison notes","样品差异说明"),
+    "comparison_assessment.notes":say("Comparability notes","可比性说明"),
     "result.reason":say("Inspection note","检查说明"),"result.typed_value":say("Inspection record","检查记录"),"defect.note":say("Defect note","缺陷说明"),
     translation_item:say("Translation","译文"),measurement_point:say("Measurement point","尺寸测量点"),checkpoint_result:say("Checkpoint","检查项"),defect_record:say("Defects","缺陷"),
     photo_evidence:say("Original photo","原始照片"),photo_edit_version:say("Annotated photo","标注照片"),customer_requirement:say("Customer request","客户要求"),
@@ -63,17 +65,24 @@ function reportLabels(zh:boolean) {
     ...Object.fromEntries(issueFilterOptions.map(i=>[i.key,i.label])),
   };
   const display=(value:string)=>Object.hasOwn(itemLabels,value)?itemLabels[value]:value;
-  function readinessStatus(blockers:string[]) {
+  function readinessStatus(blockers:string[],pending:Row[]) {
+    const needsFix=pending.some(r=>r.status==="open");
+    const needsReview=pending.some(r=>r.status==="resolved");
     const reasons:Record<string,string>={
       MISSING_PDF_VARIANT:say("PDF missing","缺少 PDF"),VARIANT_NOT_RENDERED:say("Queued","待生成"),QA_APPROVAL_MISSING:say("Review needed","待复核"),
       CANDIDATE_ARTIFACT_MISSING:say("Queued","待生成"),DRIFT_DETECTED:say("Candidate changed","候选有变化"),TRANSLATION_HASH_DIVERGENCE:say("Translations differ","译文不一致"),
-      OPEN_RETURN_ITEMS:say("Correction needed","待整改"),
+      OPEN_RETURN_ITEMS:needsReview
+        ? needsFix ? say("Corrections and verification pending","待整改及待核验") : say("Corrections awaiting verification","已整改，待核验")
+        : say("Correction needed","待整改"),
     };
     return [...new Set(blockers.map(b=>reasons[b.split(":")[0]]??say("Check required","待核对")))].join(" · ");
   }
   const formatName=(value:string)=>value==="pdf"?"PDF":say("Online report","在线报告");
   function translationLabel(item:Row) {
-    return display(item.field)+" · "+String(item.text_zh??item.text_en??"").slice(0,96);
+    const local=zh?item.text_zh:item.text_en;
+    const source=local || item.text_en || item.text_zh || "";
+    const name=Object.hasOwn(itemLabels,item.field)?display(item.field):say("Report text","报告文字");
+    return name+" · "+(local?"":say("Original: ","原文："))+String(source).slice(0,96);
   }
 
   const states:Record<string,string>={draft:say("Revision draft","修订草稿"),submitted:say("Awaiting independent review","待独立复核"),qa_approved:say("Approved · release pending","已审核，待发布"),published:say("Published","已发布"),superseded:say("Historical version","历史版本")};
@@ -349,7 +358,23 @@ export function BusinessReportQaDetail({
   const facts=data.current_fact?.facts??{};
   const sources:Row[]=data.translation_sources??[];
   const taskName=(id:string)=>{const task=factTasks.find(t=>t.id===id);return task?.item_code??task?.carton_code??say("Group inspection","组合检查");};
-  const targets:Array<{ref:string;name:string;task?:string;edit?:string}>=[];
+  const pointNames:Record<string,string>={
+    chest_width:say("Chest width","胸宽"), sleeve_width:say("Sleeve width","袖宽"),
+    sleeve_length:say("Sleeve length","袖长"), shoulder_width:say("Shoulder width","肩宽"),
+    body_length:say("Body length","衣长"), hem_width:say("Hem width","下摆宽"),
+  };
+  const diffName=(d:Row):string=>{
+    if (d.source_key) {
+      const field=sources.find(s=>s.source_key===d.source_key)?.field;
+      const title=field&&field!==display(field)?display(field):say("Report translation","报告译文");
+      return [title,d.locale,[...d.formats].map((f:any)=>formatName(f)).join(" / ")].join(" · ");
+    }
+    const label=(zh?d.point_label_zh:d.point_label_en) || pointNames[d.item_key] ||
+      d.point_label_en || d.point_label_zh || String(d.item_key??d.defect_no??"").replaceAll("_"," ");
+    return [d.item_code,label].filter(Boolean).join(" · ") || say("Report correction","报告修订");
+  };
+  const pointMembers=new Map<string,string>((data.group_point_members??[]).map((p:Row)=>[p.result_id,p.item_code]));
+  const targets:Array<{ref:string;name:string;task?:string;edit?:string;result?:string;member?:string;historical?:boolean}>=[];
   if(returnTargetType==="translation_item"){
     for(const item of sources)targets.push({ref:item.source_key,name:translationLabel(item)});
   }else if(returnTargetType==="defect_record"){
@@ -366,18 +391,31 @@ export function BusinessReportQaDetail({
   }else {
     for(const r of facts.inspection_results??[]){
       if(returnTargetType==="measurement_point" && !r.unit && !r.tolerance && r.component!=="measurement" && typeof r.typed_value!=="number")continue;
-      targets.push({ref:r.item_key,task:r.task_id,name:[taskName(r.task_id),(zh?r.label_zh:r.label_en)??r.label_zh??r.label_en??r.item_key,
-        typeof r.typed_value==="object"?r.status:String(r.typed_value??r.status??""),r.unit].filter(Boolean).join(" · ")});
+      const member=pointMembers.get(r.id)??factTasks.find(t=>t.id===r.task_id)?.item_code;
+      const historical=!!facts.reinspection&&!facts.reinspection.tasks.some((t:Row)=>t.id===r.task_id);
+      const value=typeof r.typed_value==="object"?r.status:String(r.typed_value??r.status??"");
+      targets.push({ref:r.item_key,task:r.task_id,result:r.id,member,historical,
+        name:[diffName({...r,item_code:member??taskName(r.task_id)}),[value,r.unit].filter(Boolean).join(" "),
+          historical?say("Issued reading","已交付读数"):""].filter(Boolean).join(" · ")});
     }
   }
-  const target=returnTargetRef===""?null:targets[Number(returnTargetRef)];
+  // An asynchronous refresh must not turn a selected point into its neighbor.
+  const optionKey=(entry:typeof targets[number],index:number)=>entry.result
+    ? data.current_fact.id+":"+entry.result : String(index);
+  const target=targets.find((entry,i)=>optionKey(entry,i)===returnTargetRef);
   const editGroups=new Map<string,Row[]>();
   for(const v of variants.filter(v=>!v.published_at)){
     const key=v.locale+":"+v.origin;
     if(!editGroups.has(key))editGroups.set(key,[]);
     editGroups.get(key)!.push(v);
   }
-  const issueName=(it:Row)=>{
+  const issueName=(it:Row):string=>{
+    if(it.return_item_id) it=returnItems.find(r=>r.id===it.return_item_id)??it;
+    if(it.before_snapshot?.result) {
+      const r=it.before_snapshot.result;
+      const value=typeof r.typed_value==="object"?r.status:String(r.typed_value??r.status??"");
+      return [diffName({...r,item_code:it.item_code??pointMembers.get(r.id)}),[value,r.unit].filter(Boolean).join(" ")].join(" · ");
+    }
     const source=sources.find(s=>s.source_key===(it.source_key??it.target_ref));
     if(source)return translationLabel(source);
     const ev=(facts.evidence_index??[]).find((e:Row)=>e.evidence_id===it.target_ref);
@@ -387,31 +425,36 @@ export function BusinessReportQaDetail({
   };
   const allIssues=Object.values(issueBuckets).flat();
 
-  const pointNames:Record<string,string>={
-    chest_width:say("Chest width","胸宽"), sleeve_width:say("Sleeve width","袖宽"),
-    sleeve_length:say("Sleeve length","袖长"), shoulder_width:say("Shoulder width","肩宽"),
-    body_length:say("Body length","衣长"), hem_width:say("Hem width","下摆宽"),
-  };
-  const diffName=(d:Row)=>{
-    if (d.source_key) return d.locale+" · "+issueName(d);
-    const label=(zh?d.point_label_zh:d.point_label_en) || pointNames[d.item_key] ||
-      d.point_label_en || d.point_label_zh || String(d.item_key??d.defect_no??"").replaceAll("_"," ");
-    return [d.item_code,label].filter(Boolean).join(" · ") || say("Report correction","报告修订");
-  };
   const diffValue=(d:Row,side:"before"|"after")=>{
     const value=d[side+"_value"]??d[side+"_translated_text"];
     if(value==null) return "—";
     if(typeof value==="object") return say("See the full record","见完整记录");
     return [String(value),d[side+"_unit"]].filter(Boolean).join(" ");
   };
+  // Merge identical PDF and online changes only within this pair of
+  // versions. Different locales, source entries or translations stay separate.
   const changeTable=(diff:Row,heading:string)=>{
-    const changes:Row[]=[...(diff.measurement_and_fact_diffs??[]),...(diff.defect_diffs??[]),...(diff.translation_diffs??[])];
+    const text=new Map<string,Row>();
+    for(const t of diff.translation_diffs??[]) {
+      const key=JSON.stringify([t.locale,t.source_key,t.before_translated_text,t.after_translated_text,
+        t.from_generation_revision,t.to_generation_revision]);
+      if(!text.has(key)) text.set(key,{...t,formats:new Set<string>()});
+      text.get(key)!.formats.add(t.artifact_kind);
+    }
+    const changes:Row[]=[...(diff.measurement_and_fact_diffs??[]),...(diff.defect_diffs??[]),...text.values()];
     if (!changes.length) return null;
     const versions=diff.compared_fact_versions;
-    return <section className="stack" style={{gap:6,minWidth:0}}>
+    return <section className="stack" style={{gap:8,minWidth:0}}>
       <strong>{heading}{versions && " · v"+versions[0]+" → v"+versions[1]}</strong>
-      <Table headers={[say("Sample and check","样品及检查项"),say("Before","修改前"),say("After","修改后")]}
-        rows={changes.map(d=>[diffName(d),diffValue(d,"before"),diffValue(d,"after")])}/>
+      {changes.map((d,i)=><div className="panel" key={i} style={{padding:12,minWidth:0,overflowWrap:"anywhere",wordBreak:"normal"}}>
+        <b>{diffName(d)}</b>
+        <div style={{display:"grid",gap:10,marginTop:8,gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,210px),1fr))"}}>
+          {(["before","after"] as const).map(side=><div key={side} className="cell-stack" style={{minWidth:0}}>
+            <small className="muted">{side==="before"?say("Before","修改前"):say("After","修改后")}</small>
+            <span lang={d.locale}>{diffValue(d,side)}</span>
+          </div>)}
+        </div>
+      </div>)}
     </section>;
   };
   const baseline:Row|undefined=data.published_baseline_diff;
@@ -429,7 +472,7 @@ export function BusinessReportQaDetail({
         <div className="actions">
           {Object.entries(localeReadiness).map(([loc, info]) => (
             <Tag key={loc} tone={info.ready_for_publish ? "green" : "yellow"}>
-              {loc} · {allVariants.filter(v=>v.locale===loc).every(v=>v.published_at)?say("Delivered","已交付"):info.ready_for_publish?say("Ready to publish","可发布"):readinessStatus(info.blockers)}
+              {loc} · {allVariants.filter(v=>v.locale===loc).every(v=>v.published_at)?say("Delivered","已交付"):info.ready_for_publish?say("Ready to publish","可发布"):readinessStatus(info.blockers,returnItems.filter(r=>r.pending_for_current&&(!r.locale||r.locale===loc)))}
             </Tag>
           ))}
         </div>
@@ -615,8 +658,11 @@ export function BusinessReportQaDetail({
             </select>
             <select aria-label={say("Specific item to return","退回具体检查对象")} value={returnTargetRef} onChange={e=>setReturnTargetRef(e.target.value)}>
               <option value="">{targets.length?say("Choose the affected record","请选择具体检查对象"):say("No item of this type","当前报告没有此类对象")}</option>
-              {targets.map((entry,i)=><option key={i} value={String(i)}>{entry.name}</option>)}
+              {targets.map((entry,i)=><option key={optionKey(entry,i)} value={optionKey(entry,i)}>{entry.name}</option>)}
             </select>
+            {target?.historical&&<small className="muted">{say(
+              "This flags an issued reading for review. Measuring that sample again requires separate authorization.",
+              "此项只提交已交付读数供复核。重新测量该样品须另行核准。")}</small>}
             <input
               value={returnReason}
               onChange={(e) => setReturnReason(e.target.value)}
@@ -637,6 +683,7 @@ export function BusinessReportQaDetail({
                       target_type: returnTargetType,
                       target_ref: target.ref,
                       ...(target.task ? { task_id: target.task } : {}),
+                      ...(target.result ? { result_id:target.result,item_code:target.member } : {}),
                       ...(returnTargetType === "photo_edit_version" && target.edit
                         ? { photo_edit_version_id: target.edit }
                         : {}),
@@ -659,24 +706,20 @@ export function BusinessReportQaDetail({
         </div>
       )}
 
-      {returnItems.length > 0 && (
-        <Table
-          headers={[say("Returned item","退回对象"), say("Category","问题分类"), say("Assigned role","责任岗位"), say("Reason","原因"), say("Status","状态"), say("Action","处理")]}
-          rows={returnItems.map((ri: Row) => [
-            <div className="cell-stack" key="item">{display(ri.target_type)+" · "+issueName(ri)}
-              {ri.pending_for_current&&ri.fact_version_id!==data.current_fact?.id&&
-                <small>{say("Still pending from an earlier draft of this correction","本次修订的前稿仍有待核事项")}</small>}
-            </div>,
-            display(ri.issue_category),
-            display(ri.owner_role),
-            <div key="reason" className="cell-stack">{ri.reason}{ri.resolution_note&&<small>{say("Correction: ","整改记录：")}{ri.resolution_note}</small>}</div>,
-            <Tag
-              key="st"
-              tone={ri.status === "verified_by_qa" ? "green" : ri.status === "resolved" ? "yellow" : "red"}
-            >
-              {display(ri.status)}
-            </Tag>,
-            <div key="ac" className="actions" style={{ gap: 6 }}>
+      {returnItems.map((ri:Row)=>
+        <section key={ri.id} className="panel stack" style={{gap:8,padding:14,minWidth:0,overflowWrap:"anywhere",wordBreak:"normal"}}>
+          <div className="row between flexwrap" style={{gap:8}}>
+            <strong>{display(ri.target_type)} · {issueName(ri)}</strong>
+            <Tag tone={ri.status==="verified_by_qa"?"green":ri.status==="resolved"?"yellow":"red"}>{display(ri.status)}</Tag>
+          </div>
+          <small className="muted">{display(ri.issue_category)} · {say("Assigned to ","责任岗位：")}{display(ri.owner_role)}</small>
+          {ri.pending_for_current&&ri.fact_version_id!==data.current_fact?.id&&
+            <small>{say("Still pending from an earlier draft of this correction","本次修订的前稿仍有待核事项")}</small>}
+          {ri.before_snapshot?.history_only&&
+            <small>{say("Issued reading for review only. No warehouse task was reopened.","已交付读数仅供复核，未重开仓内任务。")}</small>}
+          <div>{say("Reason: ","原因：")}{ri.reason}</div>
+          {ri.resolution_note&&<div>{say("Correction: ","整改记录：")}{ri.resolution_note}</div>}
+          <div className="actions" style={{gap:6,flexWrap:"wrap"}}>
               {canResolve && ri.status==="open" && <ResolveIssue key={ri.id} item={ri} onChanged={()=>{
                 setNotice(say("Correction submitted for independent review.","整改记录已提交，等待独立复核。"));reload();onChanged();
               }}/>}
@@ -686,7 +729,7 @@ export function BusinessReportQaDetail({
                   primary
                   run={async () => {
                     await request(`/staff/reports/qa-returns/${ri.id}/verify`, "POST", {});
-                    setNotice(say("QA verified the correction against the previous version.","QA 已核验确认补正差异（verified_by_qa）。"));
+                    setNotice(say("QA verified the correction against the previous version.","QA 已核验确认补正差异。"));
                     reload();
                     onChanged();
                   }}
@@ -694,9 +737,8 @@ export function BusinessReportQaDetail({
                   {say("Verify and close","QA 核验关闭")}
                 </Action>
               )}
-            </div>,
-          ])}
-        />
+          </div>
+        </section>
       )}
 
       {baseline && changeTable(baseline,say("Changes to the issued report","相对已交付报告的变更"))}
