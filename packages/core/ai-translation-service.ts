@@ -1202,6 +1202,16 @@ async function prepareExecutionEndpoint(
   };
 }
 
+// Batch administration already locks the parent before its items and jobs.
+// Take the same first lock for *every* transaction that can close or change
+// a catalog job. No lock is held across provider I/O. Direct jobs have no parent.
+async function lockCategoryBatch(db:DB, jobId:string) {
+  await db.query(`select b.id from translation_batch_runs b
+    join translation_batch_run_items i on i.batch_id=b.id
+    where i.ai_job_id=$1 and i.entity_type=$2 order by b.id for update of b`,
+    [jobId,categoryLabelEntity]);
+}
+
 async function failTranslationExecutionOnException(params: {
   err: unknown;
   job: Record<string, any>;
@@ -1221,6 +1231,7 @@ async function failTranslationExecutionOnException(params: {
   const errSummary = (params.err instanceof Error ? params.err.message : String(params.err)).slice(0, 400);
 
   return transaction(async (db) => {
+    if(params.job.entity_type===categoryLabelEntity) await lockCategoryBatch(db,params.job.id);
     if (params.reservationId) {
       await db.query(
         "update ai_budget_reservations set status = 'released', settled_cents = 0, settled_at = now() where id = $1 and status = 'reserved'",
@@ -1313,6 +1324,7 @@ async function stopCatalogJob(db:DB, jobId:string, code:string, sent:number) {
 
 export async function processTranslationJob(jobId: string, workerOwner = "worker-main") {
   const prep = await transaction(async (db) => {
+    await lockCategoryBatch(db,jobId);
     const job = (
       await db.query<Record<string, any>>(
         "select * from ai_translation_jobs where id = $1 for update",
@@ -1601,28 +1613,36 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
       glossaryTerms: matchedGlossary,
     });
 
-    const primaryEndpoint = await prepareExecutionEndpoint(
-      db,
-      route.primary_instance_id,
-      route.primary_model_id,
-      route.timeout_ms,
-      job.purpose_code as AiPurposeCode,
-    );
-    const primaryReserveCents = estimateCallMaxCents({
-      rate: primaryEndpoint.rate,
-      maxInputTokens: Math.min(primaryEndpoint.model.max_input_tokens, route.max_input_chars),
-      maxOutputTokens: Math.min(primaryEndpoint.model.max_output_tokens, route.max_output_tokens),
-      environment: primaryEndpoint.inst.environment,
-    });
-    const primaryReservation = await reserveAiBudgetAtomic(db, {
-      reservationKey: `job:${job.id}:a${attemptNum}:primary`,
-      instanceId: primaryEndpoint.inst.id,
-      modelId: primaryEndpoint.model.id,
-      rateVersionId: primaryEndpoint.rate?.id ?? null,
-      purposeCode: job.purpose_code,
-      estimatedCents: primaryReserveCents,
-      actorUserId: job.created_by,
-    });
+    let primaryEndpoint: Awaited<ReturnType<typeof prepareExecutionEndpoint>>;
+    let primaryReservation: Awaited<ReturnType<typeof reserveAiBudgetAtomic>>;
+    try {
+      primaryEndpoint = await prepareExecutionEndpoint(
+        db,
+        route.primary_instance_id,
+        route.primary_model_id,
+        route.timeout_ms,
+        job.purpose_code as AiPurposeCode,
+      );
+      const primaryReserveCents = estimateCallMaxCents({
+        rate: primaryEndpoint.rate,
+        maxInputTokens: Math.min(primaryEndpoint.model.max_input_tokens, route.max_input_chars),
+        maxOutputTokens: Math.min(primaryEndpoint.model.max_output_tokens, route.max_output_tokens),
+        environment: primaryEndpoint.inst.environment,
+      });
+      primaryReservation = await reserveAiBudgetAtomic(db, {
+        reservationKey: `job:${job.id}:a${attemptNum}:primary`,
+        instanceId: primaryEndpoint.inst.id,
+        modelId: primaryEndpoint.model.id,
+        rateVersionId: primaryEndpoint.rate?.id ?? null,
+        purposeCode: job.purpose_code,
+        estimatedCents: primaryReserveCents,
+        actorUserId: job.created_by,
+      });
+    } catch(error) {
+      if(job.entity_type!==categoryLabelEntity || !(error instanceof Problem)) throw error;
+      // No adapter call or successful reservation yet: this is a local refusal.
+      return stopCatalogJob(db,job.id,error.code,0);
+    }
 
     return {
       skip: false as const,
@@ -1662,19 +1682,20 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
   // The adapter invokes this after URL/credential-safety checks and before fetch.
   // Commit the short authorization transaction first; never hold it over I/O.
   // A fallback has exactly one actual call already accounted for in ai_invocations.
-  const checkDispatch = (reservationId:string, sent:number, unavailable=false) =>
+  const checkDispatch = (reservationId:string|null, sent:number, preflightError?:string) =>
     transaction(async db=>{
+      await lockCategoryBatch(db,job.id);
       const current=(await db.query(`select *,lease_expires_at>now() as lease_live from ai_translation_jobs
         where id=$1 and entity_type=$2 and status='running' and lease_token=$3 for update`,
         [job.id,categoryLabelEntity,prep.leaseToken])).rows[0];
       const blocked=!current?.lease_live ? "AI_LEASE_EXPIRED"
-        : unavailable ? "AI_DISPATCH_CHECK_FAILED"
+        : preflightError ? preflightError
         : current.entity_id!==job.entity_id || current.created_by!==job.created_by ||
           current.route_version_id!==job.route_version_id || current.prompt_version_id!==job.prompt_version_id ||
           current.target_locale!==job.target_locale || current.source_locale!==job.source_locale
           ? "CATEGORY_SOURCE_CHANGED" : await categoryDispatchBlock(db,current,uncachedItems);
       if(!blocked) return true;
-      await db.query(`update ai_budget_reservations set status='released',settled_cents=0,settled_at=now()
+      if(reservationId) await db.query(`update ai_budget_reservations set status='released',settled_cents=0,settled_at=now()
         where id=$1 and status='reserved'`,[reservationId]);
       if(current) {
         if(blocked==="BATCH_PAUSED") {
@@ -1684,13 +1705,21 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
       }
       return false;
     });
+  let catalogSends=0;
   const dispatchGuard = (reservationId:string,sent:number) => job.entity_type===categoryLabelEntity
-    ? () => checkDispatch(reservationId,sent) : undefined;
-  const notDispatched = async (err:unknown,reservationId:string,sent:number)=>{
-    if(job.entity_type!==categoryLabelEntity || !(err instanceof Problem)) return false;
-    if(err.code==="AI_DISPATCH_STOPPED") return true;
-    if(err.code!=="AI_DISPATCH_CHECK_FAILED") return false;
-    await checkDispatch(reservationId,sent,true);
+    ? async () => {
+        const allowed=await checkDispatch(reservationId,sent);
+        if(allowed) catalogSends=sent+1;
+        return allowed;
+      } : undefined;
+  // A policy or endpoint failure before fetch is a local refusal, not a second
+  // invocation. Once the adapter starts a send, keep the normal unknown-outcome
+  // and settlement rules even if it fails without a response.
+  const notDispatched = async (err:unknown,reservationId:string|null,priorCalls:number)=>{
+    if(job.entity_type!==categoryLabelEntity || catalogSends>priorCalls) return false;
+    if(err instanceof Problem && err.code==="AI_DISPATCH_STOPPED") return true;
+    await checkDispatch(reservationId,catalogSends,err instanceof Problem?err.code:"AI_DISPATCH_CHECK_FAILED");
+    if(!(err instanceof Problem)) throw err;
     return true;
   };
 
@@ -1719,6 +1748,8 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
       supportsJsonObject: primaryEndpoint.model.supports_json_object,
       systemPrompt,
     });
+    if(job.entity_type===categoryLabelEntity && catalogSends===0)
+      throw new Problem(callResult.errorCode??"AI_DISPATCH_CHECK_FAILED","Primary request not sent.",409);
   } catch (err) {
     if(await notDispatched(err,primaryReservationId,0)) return {skip:true as const};
     return failTranslationExecutionOnException({
@@ -1829,8 +1860,10 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
         supportsJsonObject: usedEndpoint.model.supports_json_object,
         systemPrompt,
       });
+      if(job.entity_type===categoryLabelEntity && catalogSends!==2)
+        throw new Problem(callResult.errorCode??"AI_DISPATCH_CHECK_FAILED","Fallback request not sent.",409);
     } catch (err) {
-      if(fbReservationId && await notDispatched(err,fbReservationId,1)) return {skip:true as const};
+      if(await notDispatched(err,fbReservationId,1)) return {skip:true as const};
       return failTranslationExecutionOnException({
         err,
         job,
@@ -1850,6 +1883,7 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
   }
 
   return transaction(async (db) => {
+    if(job.entity_type===categoryLabelEntity) await lockCategoryBatch(db,job.id);
     const isTimeoutUnknown = callResult.status === "timeout_unknown";
     const costInfo = isTimeoutUnknown
       ? { costCents: null, costStatus: "unknown_pending" as const, currency: usedEndpoint.rate?.currency ?? "USD" }
@@ -2106,6 +2140,7 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
 }
 
 async function guardCatalogJob(db:DB, actor:Actor, jobId:string, manage:boolean) {
+  if(manage) await lockCategoryBatch(db,jobId);
   const job=(await db.query(
     `select entity_id,created_by from ai_translation_jobs where id=$1 and entity_type=$2 ${manage?"for update":""}`,
     [jobId,categoryLabelEntity])).rows[0];
@@ -2153,6 +2188,8 @@ export async function cancelTranslationJob(db: DB, actor: Actor, jobId: string) 
     [job.id],
   );
   await db.query("update ai_translation_job_items set status = 'cancelled', updated_at = now() where job_id = $1 and status in ('queued','failed')", [job.id]);
+  if(updated.entity_type===categoryLabelEntity)
+    await closeCategoryTranslationFields(db,job.id,"CATEGORY_JOB_CANCELLED",actor.id);
   await audit(db, actor, "ai_translation_job_cancelled", "ai_translation_jobs", job.id, { previous_status: job.status });
   return { job: updated };
 }

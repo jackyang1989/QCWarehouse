@@ -1341,6 +1341,66 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     assert.equal((await labelsFor(doneByHand.id))[0].translated_text,"Linen shirts");
   });
 
+  await suite.test("T09b: individual cancellation releases exactly its slot and serializes with batch and worker decisions",async()=>{
+    const count=aiCallCount;
+    const cancel=(id:string)=>tplAdmin.fetch(`/staff/admin/ai/jobs/${id}/cancel`,{});
+    const readBatch=(id:string)=>reviewer.fetch(`${actions}/batches/${id}`);
+    const direct=await tplAdmin.fetch(names,categoryInput("catalog-direct-cancel","阔腿运动裤"));
+    const old=(await labelsFor(direct.id))[0];
+    await cancel(old.ai_job_id);
+    const released=(await labelsFor(direct.id))[0];
+    assert.equal(released.id,old.id); assert.equal(released.status,"untranslated");
+    assert.equal((await jobReceipt(old.ai_job_id)).item_status,"cancelled");
+    const requeue=()=>tplAdmin.fetch(actions+"/request",{mode:"auto_blur",entity_type:entity,
+      entity_id:direct.id,fields:[{field_key:"display_name",source_text:"阔腿运动裤"}]});
+    const retried=await Promise.all([requeue(),requeue()]);
+    assert.deepEqual(retried.map(item=>item.queued).sort(),[false,true]);
+    while(await workOnce()) {}
+    assert.equal(aiCallCount,count+1);
+    assert.equal((await jobReceipt(old.ai_job_id)).calls,0);
+    assert.equal((await labelsFor(direct.id))[0].translated_text,"Translated 阔腿运动裤");
+
+    const batchInput=categoryInput("catalog-item-cancel","针织背心裙",false);
+    const target=await tplAdmin.fetch(names,batchInput);
+    const batch=await categoryBatch(tplAdmin,target.id,batchInput.source_text);
+    const oldChild=batch.items[0].ai_job_id;
+    await cancel(oldChild);
+    const terminal=await readBatch(batch.batch.id);
+    assert.equal(terminal.batch.status,"cancelled"); assert.ok(terminal.batch.completed_at);
+    assert.equal(terminal.items[0].status,"cancelled");
+    assert.equal((await jobReceipt(oldChild)).status,"cancelled");
+    const created=await categoryBatch(tplAdmin,target.id,batchInput.source_text);
+    assert.equal(created.items.length,1); assert.notEqual(created.items[0].ai_job_id,oldChild);
+    await expectSkip(target.id,batchInput.source_text);
+    while(await workOnce()) {}
+    assert.equal(aiCallCount,count+2); assert.equal((await jobReceipt(oldChild)).calls,0);
+    assert.equal((await readBatch(created.batch.id)).items[0].status,"applied");
+
+    const open=await tplAdmin.fetch(names,categoryInput("catalog-both-cancel","连帽上衣",false));
+    const both=await categoryBatch(tplAdmin,open.id,"连帽上衣");
+    await race(cancel(both.items[0].ai_job_id),tplAdmin.fetch(`${actions}/batches/${both.batch.id}/cancel`,{}));
+    const cancelResult=await readBatch(both.batch.id);
+    assert.equal(cancelResult.batch.status,"cancelled"); assert.equal(cancelResult.items[0].status,"cancelled");
+    while(await workOnce()) {}
+    const closed=await tplAdmin.fetch(names,categoryInput("catalog-worker-race","厚底短袜",false));
+    const expiring=await categoryBatch(tplAdmin,closed.id,"厚底短袜");
+    await tplAdmin.fetch(`${names}/${closed.id}/withdraw`,{});
+    const [worker,pause]=await Promise.allSettled([workOnce(),
+      tplAdmin.fetch(`${actions}/batches/${expiring.batch.id}/pause`,{})]);
+    assert.equal(worker.status,"fulfilled");
+    if(pause.status==="fulfilled") await tplAdmin.fetch(`${actions}/batches/${expiring.batch.id}/resume`,{});
+    else assert.match(pause.reason.message,/expected 200, got 409:/);
+    while(await workOnce()) {}
+    const finished=await readBatch(expiring.batch.id);
+    assert.equal(finished.batch.status,"completed");
+    assert.equal(finished.items[0].status,"stale_candidate");
+    assert.equal(aiCallCount,count+2);
+    await expectStop(expiring.items[0].ai_job_id,"CATEGORY_SOURCE_CHANGED");
+    const pending=await pool.query(`select id from outbox_events where type='ai.translate'
+      and payload->>'job_id'=$1 and (processed_at is null or last_error is not null)`,[expiring.items[0].ai_job_id]);
+    assert.equal(pending.rowCount,0);
+  });
+
   await suite.test("T10: glossary approval is not self-approval or permission to replace protected category names", async()=>{
     const calls=aiCallCount;
     const term=await admin2.fetch("/staff/admin/ai/glossary",{
@@ -1464,6 +1524,27 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
       assert.equal(receipt.provider_calls,2); assert.equal(receipt.calls,2);
       assert.equal(receipt.pending_funds,0);
       assert.equal((await labelsFor(valid.id))[0].translated_text,"Translated 翻领运动套头衫");
+      // A real policy rejection in fallback preparation is not a provider
+      // invocation. Disable the test cap again through the same policy API.
+      const policy=(id:string,approved:boolean)=>admin1.fetch("/staff/admin/ai/budget-policies",{
+        scope_type:"instance",scope_key:id,period_type:"daily",hard_limit_cents:0,approved,
+      });
+      const blocked=await tplAdmin.fetch(names,categoryInput("catalog-fallback-budget","套头冲锋衣"));
+      const fallbackJob=(await labelsFor(blocked.id))[0].ai_job_id;
+      await policy(instance.id,true);
+      try { while(await workOnce()) {} } finally {await policy(instance.id,false);}
+      await expectStop(fallbackJob,"AI_BUDGET_EXCEEDED",1);
+      assert.equal((await jobReceipt(fallbackJob)).used_fallback_route,false);
+      assert.equal(aiCallCount,before+4); assert.equal(fallbackCalls,beforeFallback+1);
+      assert.equal((await labelsFor(blocked.id))[0].status,"failed");
+
+      const denied=await tplAdmin.fetch(names,categoryInput("catalog-primary-budget","束脚训练裤"));
+      const primaryJob=(await labelsFor(denied.id))[0].ai_job_id;
+      await policy(old.primary_instance_id,true);
+      try { while(await workOnce()) {} } finally {await policy(old.primary_instance_id,false);}
+      await expectStop(primaryJob,"AI_BUDGET_EXCEEDED");
+      assert.equal(aiCallCount,before+4); assert.equal(fallbackCalls,beforeFallback+1);
+      assert.equal((await labelsFor(denied.id))[0].status,"failed");
     } finally {failPrimary=false;duringCatalogCall=undefined;}
   });
 

@@ -1045,6 +1045,13 @@ async function enqueueBatchItemChunks(params: {
     byEntity.set(key, list);
   }
 
+  if(params.mode==="retry_update") {
+    // Match collectBatchCandidates' global ordering even when two old runs
+    // listed the same drafts in opposite order. Parent is already locked.
+    const ids=params.items.filter(i=>i.entity_type===categoryLabelEntity).map(i=>i.entity_id);
+    if(ids.length) await params.db.query(
+      "select id from category_label_drafts where id=any($1::uuid[]) order by id for update",[ids]);
+  }
   const jobs: Record<string, any>[] = [];
   let chunkIndex = 0;
 

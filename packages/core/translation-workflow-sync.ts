@@ -4,18 +4,27 @@ import { categoryLabelEntity, categoryDispatchBlock } from "./category-label-sou
 
 // Only close the placeholder owned by this exact job. A newer manual draft,
 // an approved name and previously displayed candidates do not belong to it.
-export async function closeCategoryTranslationFields(db:DB, jobId:string, code:string) {
+export async function closeCategoryTranslationFields(db:DB, jobId:string, code:string, cancelledBy?:string) {
   const stale=code==="CATEGORY_SOURCE_CHANGED";
+  const cancelled=code==="CATEGORY_JOB_CANCELLED" || code==="BATCH_CANCELLED";
   await db.query(`update i18n_dynamic_translations set
-    status=case when $3::boolean then 'stale' else 'failed' end,
-    candidate_status=case when $3::boolean then 'stale_candidate' else candidate_status end,
+    status=$3,candidate_status=case when $3='stale' then 'stale_candidate' else candidate_status end,
     updated_at=now() where entity_type=$1 and ai_job_id=$2 and translated_text is null
-      and status in ('queued','failed')`,[categoryLabelEntity,jobId,stale]);
+      and status in ('queued','failed')`,[categoryLabelEntity,jobId,stale?"stale":cancelled?"untranslated":"failed"]);
   const items=await db.query(`update translation_batch_run_items set
-     status=case when $2::boolean then 'stale_candidate' when $3='BATCH_CANCELLED' then 'cancelled' else 'failed' end,
-     error_code=$3,error_summary='Catalog translation was not applied.',updated_at=now()
-     where ai_job_id=$1 and status in ('queued','running','paused','failed') returning batch_id`,[jobId,stale,code]);
-  for(const {batch_id} of items.rows) await recomputeBatchRunStatus(db,batch_id);
+     status=$2,error_code=$3,error_summary='Catalog translation was not applied.',updated_at=now()
+     where ai_job_id=$1 and entity_type=$4 and status in ('queued','running','paused','failed') returning batch_id`,
+     [jobId,stale?"stale_candidate":cancelled?"cancelled":"failed",code,categoryLabelEntity]);
+  for(const {batch_id} of items.rows) {
+    if(cancelledBy) {
+      await db.query(`update translation_batch_runs set status='cancelled',cancelled_by=$2,
+        cancelled_at=now(),completed_at=now(),updated_at=now()
+        where id=$1 and status<>'cancelled' and not exists (
+          select 1 from translation_batch_run_items where batch_id=$1 and status<>'cancelled')`,
+        [batch_id,cancelledBy]);
+    }
+    await recomputeBatchRunStatus(db,batch_id);
+  }
 }
 
 /**
