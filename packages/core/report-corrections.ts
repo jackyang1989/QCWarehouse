@@ -3,6 +3,7 @@ import type { DB } from "../db";
 import { requireCustomerActive, requireStaffMfa } from "./auth";
 import { audit, guard, organization, Problem, uuid, type Actor } from "./common";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
+import { canRequestOrderReinspection } from "./operations";
 import { pauseOrResumeOrderStorageForPlatformRework } from "./ordinary-storage";
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
@@ -697,6 +698,59 @@ async function requireCurrentVisitSource(db:DB,reportId:string,releaseId:string)
   requireSource(current.rowCount===1);
 }
 
+// Read-only: customer requests are not a correction decision or a warehouse
+// authorization. Use the same frozen task/group membership as the later case.
+// On submission, retain the report, order, membership and item locks until the
+// support case is inserted. A legacy unversioned link must be unambiguous.
+export async function customerReportReviewScope(
+  db:DB, actor:Actor, orderId:string, reportId:string, releaseId?:string,
+) {
+  const orgId=organization(actor)!;
+  const source=(await db.query<{id:string;state:string}>(
+    `select r.id,o.state from report_business_reports br
+      join orders o on o.id=br.order_id and o.org_id=br.org_id
+      join report_publish_releases r on r.business_report_id=br.id and r.order_id=br.order_id and r.org_id=br.org_id
+      where br.org_id=$1 and br.order_id=$2 and br.id=$3
+        and (case when $4::uuid is null then r.release_kind<>'supplemental_locale' else r.id=$4 end)
+      limit 2 for share of br,o`,[orgId,orderId,reportId,releaseId??null],
+  )).rows;
+  if(source.length!==1)return null;
+  const release=source[0]!;
+  let custody;
+  try {
+    custody=await collectReportCustody(db,reportId,release.id);
+  } catch(error) {
+    if(error instanceof Problem && error.code==="INVALID_CORRECTION_TARGET")return null;
+    throw error;
+  }
+  const units=(await db.query<{item_id:string;code:string}>(
+    `select id item_id,code from warehouse_items
+     where org_id=$1 and parent_item_id is null and id=any($2::uuid[]) order by code,id`,
+    [orgId,custody.allItemIds],
+  )).rows;
+  let reviewable=canRequestOrderReinspection(release.state);
+  if(reviewable) {
+    try {
+      await requireCurrentVisitSource(db,reportId,release.id);
+      // A pending review is not approval to queue another re-test.
+      const holds=await db.query("select 1 from report_release_status_overrides where release_id=$1 limit 1",[release.id]);
+      reviewable=!holds.rowCount;
+    } catch(error) {
+      if(!(error instanceof Problem && error.code==="INVALID_CORRECTION_TARGET"))throw error;
+      reviewable=false;
+    }
+  }
+  const stored=new Set(custody.inWarehouseItemIds);
+  return {
+    release_id:release.id,
+    items:units.map(unit=>({
+      ...unit,
+      custody:stored.has(unit.item_id)?"in_warehouse":"outbound",
+      can_request_reinspection:reviewable&&stored.has(unit.item_id),
+    })),
+  };
+}
+
 export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: unknown, requested?: RequestedItems, physicalVisit=false) {
   await requireCorrectionStaffOpen(db, actor);
   const input = openReportCorrectionSchema.parse(rawInput ?? {});
@@ -1100,6 +1154,19 @@ export async function initiateReportReinspection(
     `Cannot initiate re-inspection for terminal correction case (${caseRow.status}).`,
     409,
   );
+
+  // A general correction can be opened for an evidence-only request. A later
+  // return to stock cannot upgrade that same request to a physical visit.
+  const evidenceOnly=await db.query(
+    `select 1 from audit_events a join tickets t on t.id::text=a.after->>'source_ticket_id'
+     where a.entity_type='report_correction_case' and a.entity_id=$1 and a.action='report_correction_opened'
+       and a.actor_type='staff' and a.actor_id=$2 and t.org_id=$3 and t.order_id=$4
+       and t.details->>'business_report_id'=$5 and t.details->>'affected_release_id'=$6
+       and a.after->>'business_report_id'=$5 and a.after->>'affected_release_id'=$6
+       and t.details->>'report_review_intent'='evidence_only' limit 1`,
+    [caseId,caseRow.opened_by,caseRow.org_id,caseRow.order_id,caseRow.business_report_id,caseRow.affected_release_id],
+  );
+  guard(!evidenceOnly.rowCount,"SUPPORT_CONTEXT_MISMATCH","This request is for existing evidence only. A physical visit requires separate authorization.",409);
 
   const custody = await caseCustody(db,caseRow);
   if (caseRow.physical_custody_at_open === "fully_outbound" || custody.inWarehouseItemIds.length === 0) {

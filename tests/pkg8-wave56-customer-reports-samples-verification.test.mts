@@ -547,6 +547,20 @@ test("T56-1 (E517 · Customer Report Center Isolation, Draft Hiding, Exact Downl
   const detail = await custA.client.fetch(`/me/business-reports/${enReportId}`);
   assert.equal(detail.body.report_code, enReportCode);
   assert.deepEqual(detail.body.available_additional_locales, ["zh-CN"]);
+  const membership=(await pool.query(
+    "select w.id,w.code from order_line_item_links l join warehouse_items w on w.id=l.item_id where l.order_line_id=$1",
+    [enLineId],
+  )).rows;
+  assert.equal(membership.length,1);
+  assert.deepEqual(detail.body.review_items,[{
+    item_id:membership[0].id,code:membership[0].code,custody:"in_warehouse",
+    can_request_reinspection:["report_ready","action_pending"].includes(detail.body.order_state),
+  }]);
+  await custA.client.fetch("/me/support/cases",{
+    subject:"Invalid review source",message:"This inspection is not published.",taxonomy_code:"report_revision",
+    order_id:enOrderId,report_id:draftReportId,affected_release_id:enV1ReleaseId,item_id:membership[0].id,
+    report_review_intent:"reinspection_request",
+  },"POST",404);
   assert(Array.isArray(detail.body.downstream_actions) && detail.body.downstream_actions.length === 4);
   for (const act of detail.body.downstream_actions as Array<{ href: string }>) {
     assert(act.href.startsWith(`/orders/${detail.body.order_public_no}?`), `Expected public_no href, got ${act.href}`);

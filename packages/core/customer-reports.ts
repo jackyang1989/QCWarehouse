@@ -9,6 +9,7 @@ import { renderQrSvg } from "./qr-code";
 import { requireStaffPermission } from "./rbac-admin";
 import {
   customerCorrectionNotice,
+  customerReportReviewScope,
   EXTERNAL_RECALL_DISCLAIMER_EN,
   EXTERNAL_RECALL_DISCLAIMER_ZH,
 } from "./report-corrections";
@@ -799,6 +800,7 @@ export async function getCustomerBusinessReportDetail(db: DB, actor: Actor, busi
     verification_url: verificationUrl,
     verification_qr_svg: renderQrSvg(verificationUrl, { pxSize: 120, label: header.report_code }),
     csv_export_url: `/api/v1/me/business-reports/${header.id}/export.csv`,
+    review_items: (await customerReportReviewScope(db, actor, header.order_id, header.id, releases[0].id))?.items ?? [],
     downstream_actions: buildDownstreamActions(header.order_public_no, header.order_state),
   };
 }

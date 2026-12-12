@@ -8,6 +8,7 @@ import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-template
 import { normalizeLocaleTag, type EnabledLocale } from "./locale-contract";
 import {
   closeCorrectionWithOutboundLimitation,
+  customerReportReviewScope,
   initiateReportReinspection,
   openReportCorrectionCase,
   frozenReportItemSql,
@@ -316,6 +317,8 @@ export const createCustomerSupportCaseSchema = z.object({
   item_id: z.uuid().optional(),
   shipment_id: z.uuid().optional(),
   report_id: z.uuid().optional(),
+  affected_release_id: z.uuid().optional(),
+  report_review_intent: z.enum(["reinspection_request","evidence_only"]).optional(),
   statement_id: z.uuid().optional(),
 });
 
@@ -329,7 +332,13 @@ export async function createCustomerSupportCase(
   const input = createCustomerSupportCaseSchema.parse(rawInput ?? {});
   guard(photos.length <= 4, "VALIDATION_FAILED", "Attach up to 4 evidence photos per message.", 422);
 
+  if(input.report_review_intent||input.affected_release_id) {
+    guard(input.order_id && input.report_id && input.affected_release_id && input.item_id
+      && input.report_review_intent && input.taxonomy_code==="report_revision",
+      "SUPPORT_CONTEXT_MISMATCH","Choose a report version and one sample to review.",409);
+  }
   let resolvedOrderId: string | null = input.order_id ?? null;
+  let affectedReleaseId: string | undefined;
   let resolvedWarehouseId: string | null = null;
   let orderPublicNo: string | null = null;
 
@@ -382,6 +391,13 @@ export async function createCustomerSupportCase(
          WHERE p.business_report_id = r.id AND p.org_id = r.org_id AND p.order_id = r.order_id
        )`, [input.report_id, orgId]);
     scopes.push([report.order_id]);
+    if(input.item_id) {
+      const source=await customerReportReviewScope(db,actor,report.order_id,input.report_id,input.affected_release_id);
+      const sample=source?.items.find(row=>row.item_id===input.item_id);
+      guard(source && sample && (input.report_review_intent!=="reinspection_request" || sample.can_request_reinspection),
+        "SUPPORT_CONTEXT_MISMATCH","Refresh the report and check the selected sample, version and current availability.",409);
+      affectedReleaseId=source.release_id;
+    }
   }
   if (input.statement_id) {
     const bill = await one<{order_ids:string[]}>(db,
@@ -412,8 +428,9 @@ export async function createCustomerSupportCase(
            LEFT JOIN storage_locations sl ON sl.id = w.location_id
            LEFT JOIN packages p ON p.id = w.package_id
            WHERE ol.order_id = $1 AND l.unlinked_at IS NULL
+             AND ol.org_id=$2 AND l.org_id=$2 AND w.org_id=$2 AND ($3::uuid IS NULL OR w.id=$3)
            ORDER BY l.linked_at DESC LIMIT 1`,
-          [resolvedOrderId],
+          [resolvedOrderId,orgId,input.item_id??null],
         )
       ).rows[0]?.warehouse_id ?? null;
   }
@@ -458,6 +475,8 @@ export async function createCustomerSupportCase(
         ...(input.item_id ? { warehouse_item_id: input.item_id } : {}),
         ...(input.shipment_id ? { shipment_id: input.shipment_id } : {}),
         ...(input.report_id ? { business_report_id: input.report_id } : {}),
+        ...(affectedReleaseId ? { affected_release_id: affectedReleaseId } : {}),
+        ...(input.report_review_intent ? { report_review_intent: input.report_review_intent } : {}),
         ...(input.statement_id ? { statement_id: input.statement_id } : {}),
       }),
       dueAt,
@@ -2140,6 +2159,9 @@ export async function createTicketCollaborationAction(
 
   if (input.collab_type === "reinspection_retest" || input.collab_type === "report_correction") {
     const linkedReport=typeof t.details?.business_report_id==="string"?t.details.business_report_id:undefined;
+    guard(t.details?.report_review_intent!=="evidence_only" ||
+      (input.collab_type!=="reinspection_retest" && input.correction_kind!=="reinspection_required"),
+      "SUPPORT_CONTEXT_MISMATCH","This customer requested existing evidence only. A physical visit requires separate authorization.",409);
     const pinnedRelease=typeof t.details?.affected_release_id==="string"?t.details.affected_release_id:undefined;
     guard(!input.business_report_id || !linkedReport || linkedReport===input.business_report_id,
       "SUPPORT_CONTEXT_MISMATCH","Select the report linked to the original customer request.",409);

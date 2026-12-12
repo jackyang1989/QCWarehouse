@@ -3,7 +3,7 @@
 import { Fragment, useRef, useState, useEffect } from "react";
 import { useLocale } from "./locale-context";
 import Link from "next/link";
-import { ContactSupport } from "./customer-support";
+import { ContactSupport, ReportSampleSupport } from "./customer-support";
 import { useSearchParams } from "next/navigation";
 import { Action, checked, Empty, ErrorBlock, Form, Panel, request, Select, stamp, useWorkspaceStamp, Table, Tag, text, useLoad, type Row } from "./ui";
 
@@ -24,6 +24,34 @@ function DeliveryState({status}:{status:string}) {
   return <Tag tone={status==="valid"?"green":status==="revoked"?"red":"yellow"}>
     {states[status]??say("Check status","请核实状态")}
   </Tag>;
+}
+
+// The historical order-level action does not identify a publication. Resolve
+// it explicitly within this customer's order, never by taking all its stock.
+export function OrderReportReview({orderId}:{orderId:string}) {
+  const {say}=useReportCopy();
+  const list=useLoad("/me/business-reports");
+  const [choice,choose]=useState("");
+  const reports:Row[]=list.data?.items?.filter((item:Row)=>item.order_id===orderId)??[];
+  const chosen=reports.length===1?reports[0]:reports.find(row=>row.business_report_id===choice);
+  const detail=useLoad(chosen?"/me/business-reports/"+chosen.business_report_id:null);
+  const report=detail.data;
+  return <Panel title={say("Review a published report","复核已发布报告")}>
+    {list.error||detail.error?<><ErrorBlock error={list.error||detail.error}/>
+      <button type="button" onClick={()=>{list.reload();detail.reload();}}>{say("Try again","重试")}</button></>:
+      !list.data?<p role="status">{say("Loading reports…","正在读取报告…")}</p>:
+      !reports.length?<p>{say("No published report is available for this order.","本单尚无正式发布的报告。")}</p>:<>
+        {reports.length>1&&<label>{say("Report for this order","本单报告")}
+          <select value={choice} onChange={event=>choose(event.target.value)}>
+            <option value="">{say("Choose a report","请选择报告")}</option>
+            {reports.map(row=><option key={row.business_report_id} value={row.business_report_id}>{row.report_code}</option>)}
+          </select>
+        </label>}
+        {chosen&&!report&&<p role="status">{say("Checking sample availability…","正在核对实物状态…")}</p>}
+        {report&&report.order_id===orderId&&report.business_report_id===chosen?.business_report_id&&
+          <ReportSampleSupport key={report.releases[0].release_id} report={report} reload={detail.reload}/>}
+      </>}
+  </Panel>;
 }
 
 function ControlledShares({report,reload}:{report:Row;reload:()=>void}) {
@@ -204,10 +232,17 @@ export function PublishedReports() {
         <div className="row between flexwrap" style={{gap:12}}>
           <div><strong>{bizDetail.report_code}</strong> · {say("Order","委托单号")} {bizDetail.order_public_no} · {say("Inspection","检查版本")} v{bizDetail.current_fact_version}</div>
           <div className="actions">
-            <ContactSupport kind="report" reference={bizDetail.business_report_id} order={bizDetail.order_public_no}/>
-            {(bizDetail.downstream_actions??[]).map((da:Row)=><Link key={da.action} className="button sm" href={da.href}>{say(da.label_en,da.label_zh)}</Link>)}
+            <ContactSupport kind="report" reference={bizDetail.report_code}/>
+            {(bizDetail.downstream_actions??[]).filter((da:Row)=>da.action!=="request_reinspection").map((da:Row)=><Link key={da.action} className="button sm" href={da.href}>{say(da.label_en,da.label_zh)}</Link>)}
           </div>
         </div>
+        {(bizDetail.downstream_actions??[]).some((da:Row)=>da.action==="request_reinspection")&&
+          <details key={bizDetail.releases[0].release_id} style={{marginTop:12}}>
+            <summary className="button sm">{bizDetail.review_items?.some((row:Row)=>row.can_request_reinspection)
+              ?say("Request reinspection or review","申请复检或复核")
+              :say("Review existing report evidence","复核已有报告证据")}</summary>
+            <ReportSampleSupport report={bizDetail} reload={reloadBizDetail}/>
+          </details>}
         {bizDetail.correction_summary && <p className="notice" role="status">
           {bizDetail.correction_summary.case_code} · {say(bizDetail.correction_summary.reason,bizDetail.correction_summary.reason_zh)}
         </p>}

@@ -31,6 +31,81 @@ export function ContactSupport({kind,reference,order}:{kind:typeof recordKeys[nu
 const option=(rows:Row[],value:string,field:string)=>rows.find(row=>row.id===value||row[field]===value);
 const readable=(name:string)=>name.replaceAll("_"," ");
 
+async function submitSupportCase(form:FormData,key:string|undefined,zh:boolean) {
+  const photos=form.getAll("photo").filter((file):file is File=>file instanceof File&&file.size>0);
+  if(photos.length>4)throw new Error(zh?"每条消息最多可附四张照片。":"Attach up to four photos per message.");
+  try {
+    const payload=photos.length?form:Object.fromEntries([...form].filter(([,value])=>typeof value==="string"&&value));
+    return await request("/me/support/cases","POST",payload,key);
+  } catch(e) {
+    if(e instanceof RequestError&&e.code==="SUPPORT_CONTEXT_MISMATCH") {
+      if(form.has("report_review_intent") || form.get("item_id")&&form.get("report_id"))
+        throw new Error(zh?"请刷新报告，核对所选实物、发布版本和当前在库状态。":"Refresh the report to check the selected sample, release and current availability.");
+      throw new Error(zh?"请选择属于同一订单的资料。":"Select records for the same order.");
+    }
+    if(!zh)throw e;
+    throw new Error(e instanceof RequestError&&e.code==="NETWORK_ERROR"?"连接中断，请保留已填内容并重试同一请求。":"提交失败，请核对关联资料和附件后重试。");
+  }
+}
+
+// Opened only inside an authenticated business report. No customer, item,
+// order or release identifier needs to travel in the browser's navigation URL.
+export function ReportSampleSupport({report,reload}:{report:Row;reload:()=>void}) {
+  const zh=useLocale().locale==="zh-CN";
+  const say=(en:string,cn:string)=>zh?cn:en;
+  const items:Row[]=report.review_items??[];
+  const [selected,choose]=useState<string>(items.length===1?items[0].item_id:"");
+  const [created,markCreated]=useState<Row>();
+  const sample=items.find(row=>row.item_id===selected);
+  const release=report.releases?.[0];
+  if(created)return <p className="notice" role="status">{say("Case submitted","工单已提交")} · {created.public_no} · {created.item_code}{" "}
+    <Link href="/support">{say("View my support cases","查看我的工单")}</Link></p>;
+  if(!items.length||!release)return <div className="notice">
+    {say("We cannot verify which samples are covered by this release. Ask support about the report before requesting a physical check.",
+      "暂时无法确认此发布版对应的实物，请先咨询客服核对报告，不能直接申请实物复检。")}{" "}
+    <ContactSupport kind="report" reference={report.report_code}/>
+  </div>;
+  const status=(item:Row)=>item.custody==="outbound"?say("Shipped · evidence only","已出库 · 仅复核证据"):
+    item.can_request_reinspection?say("In warehouse","在库"):say("In warehouse · evidence only","在库 · 仅复核证据");
+  return <div className="stack" style={{marginTop:10}}>
+    <div className="row between flexwrap"><strong>{report.order_public_no} · {report.report_code} · v{release.fact_version} · {release.release_code}</strong>
+      <button type="button" className="button sm" onClick={reload}>{say("Refresh availability","刷新在库状态")}</button>
+    </div>
+    <Form label={say("Submit support case","提交客服工单")} idempotent submitDisabled={!sample} run={async(f,key)=>{
+      if(!sample)return;
+      const result=await submitSupportCase(f,key,zh);
+      markCreated({...result,item_code:sample.code});
+    }}>
+      <input type="hidden" name="taxonomy_code" value="report_revision"/>
+      <input type="hidden" name="order_id" value={report.order_id}/>
+      <input type="hidden" name="report_id" value={report.business_report_id}/>
+      <input type="hidden" name="affected_release_id" value={release.release_id}/>
+      <label>{say("Sample in this report","本报告中的实物")}
+        <select required name="item_id" value={sample?.item_id??""} onChange={event=>choose(event.target.value)}>
+          <option value="">{say("Choose one sample","请选择一件实物")}</option>
+          {items.map(row=><option value={row.item_id} key={row.item_id}>{row.code} · {status(row)}</option>)}
+        </select>
+      </label>
+      {sample?.can_request_reinspection?<label>{say("How can we help?","需要客服协助的事项")}
+        <select key={selected} name="report_review_intent" defaultValue="reinspection_request">
+          <option value="reinspection_request">{say("Request a physical reinspection","申请实物复检")}</option>
+          <option value="evidence_only">{say("Review existing evidence only","仅复核已有证据")}</option>
+        </select>
+      </label>:sample&&<><input type="hidden" name="report_review_intent" value="evidence_only"/>
+        <p className="notice" role="status">{sample.custody==="outbound"
+          ?say("This sample has left the warehouse. Support can review existing evidence, not re-inspect the physical item.",
+            "该件已出库，客服只能复核已有证据，不能进行实物复检。")
+          :say("The current order or release is not eligible for physical reinspection. Only an evidence review is available.",
+            "当前订单或报告状态不可申请实物复检，仅可复核已有证据。")}</p></>}
+      {sample?.can_request_reinspection&&<p className="small muted">{say("This opens a case for one sample. It does not schedule work or confirm a charge or waiver.",
+        "这里只为所选单件提交申请，不会直接派工、收费或承诺免费。")}</p>}
+      <input type="hidden" name="subject" value={say("Report review: ","报告复核：")+report.report_code+" · "+(sample?.code??"")}/>
+      <label>{say("What should we check?","希望核查什么？")}<textarea name="message" required minLength={2} maxLength={2000}/></label>
+      <label>{say("Evidence photos (up to 4, optional)","照片证据（选填，最多四张）")}<FileInput name="photo" multiple/></label>
+    </Form>
+  </div>;
+}
+
 export function CustomerSupport({orders:recentOrders,parcels:recentParcels}:{orders:Row[];parcels:Row[]}) {
   const {locale}=useLocale();
   const zh=locale==="zh-CN",index=zh?1:0;
@@ -114,21 +189,10 @@ export function CustomerSupport({orders:recentOrders,parcels:recentParcels}:{ord
             (item?.order_id&&order!==item.order_id))throw new Error(say("Select records for the same order.","请核对关联资料是否属于同一订单。"));
         if(Object.hasOwn(orderIssues,type)&&!order&&!reportId&&attachedParcel?.order_ids?.length!==1)
           throw new Error(say("Select the order for this issue.","请为该问题选择关联订单。"));
-        const photos=f.getAll("photo").filter((file):file is File=>file instanceof File&&file.size>0);
-        if(photos.length>4)throw new Error(say("Attach up to four photos per message.","每条消息最多可附四张照片。"));
         f.delete("issue");
         if(type)f.set(Object.hasOwn(orderIssues,type)?"category":"taxonomy_code",type);
-        try {
-          const payload=photos.length?f:Object.fromEntries([...f].filter(([,value])=>typeof value==="string"&&value));
-          const result=await request("/me/support/cases","POST",payload,key);
-          setCreated(result);
-          reload();
-        }catch(e) {
-          if(e instanceof RequestError&&e.code==="SUPPORT_CONTEXT_MISMATCH")
-            throw new Error(say("Select records for the same order.","请选择属于同一订单的资料。"));
-          if(!zh)throw e;
-          throw new Error(e instanceof RequestError&&e.code==="NETWORK_ERROR"?"连接中断，请保留已填内容并重试同一请求。":"提交失败，请核对关联资料和附件后重试。");
-        }
+        setCreated(await submitSupportCase(f,key,zh));
+        reload();
       }}>
         {(item||shipment)&&<div className="notice">
           {item&&<><input type="hidden" name="item_id" value={item.item_id}/>{say("Item: ","实物：")}{item.code} </>}

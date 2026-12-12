@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { ContactSupport, CustomerSupport } from "./customer-support";
 import { ScopeReview } from "./scope-review";
-import { ReportShares } from "./report-sharing";
+import { OrderReportReview, ReportShares } from "./report-sharing";
 import { RecentUpdates } from "./notifications";
 import { useLocale } from "./i18n-client";
 import { formatCurrencyFact, localizeErrorCode, t } from "../packages/core/i18n/messages";
@@ -390,7 +390,9 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
     return translated===key?label(state):translated;
   };
   const stamp=useWorkspaceStamp();
-  const returnedFromCheckout=useSearchParams().get("checkout")==="returned";
+  const search=useSearchParams();
+  const returnedFromCheckout=search.get("checkout")==="returned";
+  const reportReview=search.getAll("disposition").length===1&&search.get("disposition")==="reinspect";
   const lookup=useLoad("/orders/by-number/"+number);
   const id=lookup.data?.id;
   const detail=useLoad(id?"/orders/"+id:null);
@@ -485,6 +487,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
     {!o&&!lookup.error&&!detail.error&&<p role="status">{copy("正在载入质检委托…", "Loading inspection order…")}</p>}
     {o&&<>
       <Tabs path={section?base+"/"+section:base} links={sectionLinks}/>
+      {!section&&reportReview&&<OrderReportReview key={o.id} orderId={o.id}/>}
       {o.state==="on_hold"&&<div className="notice" role="status"><strong>This order is currently on hold</strong>{o.hold_reason?`: ${o.hold_reason}`:""}.{paymentState==="paid"?" Your payment is recorded and will be applied when the hold is lifted.":""}</div>}
       {section==="send-items"&&id&&<CustomerSendItemsPanel orderId={id} orderPublicNo={number} onUpdated={()=>{detail.reload();desk.reload();}}/>}
       {section==="parcels"&&parcelLinkStates.includes(o.state)&&<>

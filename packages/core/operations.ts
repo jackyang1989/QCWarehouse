@@ -33,6 +33,10 @@ async function orderReinspectionScope(db:DB,orderId:string,orgId:string,lockSamp
   return {scope:{state,available,total:rows.length},itemIds};
 }
 
+export function canRequestOrderReinspection(state:string) {
+  return state==="report_ready"||state==="action_pending";
+}
+
 type RefundReviewOptions={platform_fault?:boolean;restricted_item?:boolean};
 
 export async function computeOrderRefundStage(db:DB,orderId:string,opts?:RefundReviewOptions) {
@@ -64,7 +68,7 @@ async function resolveOrderRefundStage(db:DB,orderId:string,opts?:RefundReviewOp
      where q.order_id=$1 and p.state in ('succeeded','partially_refunded')`,
     [orderId]
   );
-  const reviewable=o.state==="report_ready"||o.state==="action_pending";
+  const reviewable=canRequestOrderReinspection(o.state);
   const reinspection=!opts?.restricted_item&&(reviewable||o.state==="closed")
     ?await orderReinspectionScope(db,orderId,o.org_id,lockReinspection):null;
   let stage:"before_receipt"|"received_before_inspection"|"inspecting"|"report_published"|"restricted_item";

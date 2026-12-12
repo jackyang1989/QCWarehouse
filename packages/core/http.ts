@@ -1296,6 +1296,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
         item_id:form.get("item_id")||undefined,
         shipment_id:form.get("shipment_id")||undefined,
         report_id:form.get("report_id")||undefined,
+        affected_release_id:form.get("affected_release_id")||undefined,
+        report_review_intent:form.get("report_review_intent")||undefined,
         statement_id:form.get("statement_id")||undefined,
       };
       const parsed=createCustomerSupportCaseSchema.parse(rawBody);

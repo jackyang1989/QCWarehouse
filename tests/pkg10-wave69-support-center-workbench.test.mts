@@ -207,8 +207,8 @@ after(async () => {
 });
 
 async function seedOrderWithReport(orgId: string, userId: string, custodyState: "stored" | "outbound" | "disposed",
-  variant: "single" | "also_stored" | "historical_link" = "single",closed=false) {
-  const orderId = randomUUID();
+  variant: "single" | "also_stored" | "historical_link" = "single",closed=false,existing?:{orderId:string;publicNo:string}) {
+  const orderId = existing?.orderId??randomUUID();
   const lineId = randomUUID();
   const pkgId = randomUUID();
   const itemId = randomUUID();
@@ -217,9 +217,9 @@ async function seedOrderWithReport(orgId: string, userId: string, custodyState: 
   const reportId = randomUUID();
   const factVerId = randomUUID();
   const releaseId = randomUUID();
-  const publicNo = `QW69${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+  const publicNo = existing?.publicNo??`QW69${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`;
 
-  await pool.query(
+  if(!existing)await pool.query(
     `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, report_published_at,closed_at)
      VALUES ($1, $2, $3, $4, case when $5 then 'closed' else 'report_ready' end, 1, 5000, 'USD', now(), now(),case when $5 then now() end)`,
     [orderId, orgId, userId, publicNo,closed],
@@ -1042,6 +1042,38 @@ test("QC-AUD-030.05: shipment support only follows an owned handover and its act
   assert.equal(record.source.shipment.tracking_norm,tracking);
   assert.equal((await support1.client.fetch("/staff/support/tickets/"+created.id)).body.source.shipment.id,shipment);
   assert.doesNotMatch(JSON.stringify([context,record]),/Private recipient 69|destination_snapshot|handed_by/);
+
+  // Do not manufacture a custody change in SQL. Receive the very same carrier
+  // return with its own uploaded evidence, then retry both real staff paths.
+  const report="/me/business-reports/"+shipped.reportId;
+  const beforeReturn=(await c.fetch(report)).body.review_items[0];
+  assert.equal(beforeReturn.custody,"outbound");
+  assert.equal(beforeReturn.can_request_reinspection,false);
+  const review={subject:"Check evidence",message:"Please explain this report from the existing photos.",
+    order_id:shipped.orderId,report_id:shipped.reportId,affected_release_id:shipped.releaseId,
+    item_id:shipped.itemId,taxonomy_code:"report_revision",report_review_intent:"evidence_only"};
+  await c.fetch(path,{...review,report_review_intent:"reinspection_request"},"POST",409);
+  const ticket=(await c.fetch(path,review,"POST",201)).body;
+  const staff=superAdmin.client;
+  const media=await photoPost(staff,"/staff/media",{kind:"intake_open"});
+  await staff.fetch("/staff/shipments/"+shipment+"/return-received",{
+    revision:1,item_ids:[shipped.itemId],location_id:locId,evidence_ids:[media.id],
+    responsibility:"pending_review",return_reason:"Forwarder rejected the original carton.",
+  },"POST",200);
+  const afterReturn=(await c.fetch(report)).body.review_items[0];
+  assert.equal(afterReturn.item_id,shipped.itemId);
+  assert.equal(afterReturn.custody,"in_warehouse");
+  assert.equal(afterReturn.can_request_reinspection,true);
+  const actions="/staff/support/tickets/"+ticket.id+"/collaborations";
+  const collab={collab_type:"report_correction",title:"Check sleeve",instructions:"Review the existing photos only."};
+  for(const escalation of [{collab_type:"reinspection_retest"},{correction_kind:"reinspection_required"}]) {
+    const denied=await staff.fetch(actions,{...collab,...escalation},"POST",409);
+    assert.equal(denied.body.error.code,"SUPPORT_CONTEXT_MISMATCH");
+  }
+  const correction=(await staff.fetch(actions,{...collab,correction_kind:"editorial_errata"},"POST",201)).body;
+  const start="/staff/reports/corrections/"+correction.linked_entity_id+"/reinspection/start";
+  assert.equal((await staff.fetch(start,{},"POST",409)).body.error.code,"SUPPORT_CONTEXT_MISMATCH");
+  assert.equal((await pool.query("select status from report_correction_cases where id=$1",[correction.linked_entity_id])).rows[0].status,"open");
 });
 
 test("QC-AUD-030.04: physical re-inspection requires the customer's active sample custody, not just publication",async()=>{
@@ -1132,4 +1164,72 @@ test("QC-AUD-030.04: physical re-inspection requires the customer's active sampl
   assert(!JSON.stringify([stage,result,customerCase]).includes(storedId));
   await custB.client.fetch("/cases/"+result.ticket_id,undefined,"GET",404);
   assert.deepEqual(await ledger(),initial);
+});
+
+async function photoPost(c:Client,path:string,input:Record<string,string>,key=randomUUID()) {
+  const {default:sharp}=await import("sharp");
+  const png=await sharp({create:{height:35,width:48,channels:3,background:"#a07b51"}}).png().toBuffer();
+  const form=new FormData();
+  for(const [k,v] of Object.entries(input))form.set(k,v);
+  form.set("photo",new Blob([new Uint8Array(png)],{type:"image/png"}),"sleeve.png");
+  const res=await handle(new Request(appOrigin+"/api/v1"+path,{method:"POST",body:form,
+    headers:{origin:appOrigin,cookie:[...c.jar].map(([k,v])=>k+"="+v).join("; "),
+      "x-csrf-token":c.jar.get("qcw_csrf")!,"idempotency-key":key},
+  }),path);
+  assert.equal(res.status,201);
+  return res.json();
+}
+
+test("Report center: a published sample, order and release travel together; opening a case does not start work",async()=>{
+  const first=await seedOrderWithReport(custA.orgId,custA.userId,"stored");
+  const adjacent=await seedOrderWithReport(custA.orgId,custA.userId,"stored","single",false,first);
+  const foreign=await seedOrderWithReport(custB.orgId,custB.userId,"stored");
+  const ambiguous=await seedOrderWithReport(custA.orgId,custA.userId,"stored","also_stored");
+  const closed=await seedOrderWithReport(custA.orgId,custA.userId,"stored","single",true);
+  const c=custA.client,path="/me/support/cases",report=(id:string)=>"/me/business-reports/"+id;
+  const detail=(await c.fetch(report(first.reportId))).body;
+  const item=detail.review_items[0];
+  assert.equal(detail.review_items.length,1);
+  assert.equal(item.item_id,first.itemId);
+  assert.equal(item.can_request_reinspection,true);
+  assert.deepEqual((await c.fetch(report(ambiguous.reportId))).body.review_items,[]);
+  assert.equal((await c.fetch(report(closed.reportId))).body.review_items[0].can_request_reinspection,false);
+  await custB.client.fetch(report(first.reportId),undefined,"GET",404);
+  const body={
+    subject:"Check sleeve measurement",message:"Review the sleeve evidence for this sample only.",
+    order_id:detail.order_id,report_id:detail.business_report_id,affected_release_id:detail.releases[0].release_id,
+    item_id:item.item_id,taxonomy_code:"report_revision",report_review_intent:"reinspection_request",
+  };
+  await custB.client.fetch(path,body,"POST",404);
+  for(const invalid of [
+    {item_id:adjacent.itemId},{affected_release_id:adjacent.releaseId},{affected_release_id:foreign.releaseId},
+    {item_id:undefined},{affected_release_id:undefined},{report_id:undefined},{report_review_intent:undefined},
+    {order_id:closed.orderId,item_id:closed.itemId,report_id:closed.reportId,affected_release_id:closed.releaseId},
+    {item_id:adjacent.itemId,affected_release_id:undefined,report_review_intent:undefined},
+  ])await c.fetch(path,{...body,...invalid},"POST",409);
+  assert.equal((await pool.query("select id from tickets where order_id=$1",[first.orderId])).rowCount,0);
+  const key=randomUUID();
+  const submitted=await photoPost(c,path,body,key);
+  assert.deepEqual(await photoPost(c,path,body,key),submitted);
+  const cases=(await pool.query("select details from tickets where order_id=$1",[first.orderId])).rows;
+  assert.deepEqual(cases,[{details:{
+    warehouse_item_id:first.itemId,business_report_id:first.reportId,affected_release_id:first.releaseId,
+    report_review_intent:"reinspection_request",
+  }}]);
+  assert.equal((await pool.query("select id from report_correction_cases where order_id=$1",[first.orderId])).rowCount,0);
+  const received=(await c.fetch("/cases/"+submitted.id)).body;
+  assert.equal(received.source.item_code,item.code);
+  assert.equal(received.source.report_code,detail.report_code);
+  assert.equal(received.events[0].media_ids.length,1);
+  const staff=superAdmin.client;
+  const actions="/staff/support/tickets/"+submitted.id+"/collaborations";
+  const collaboration={collab_type:"reinspection_retest",title:"Check this sleeve",instructions:"Only the item linked by the customer."};
+  await staff.fetch(actions,{...collaboration,affected_release_id:adjacent.releaseId},"POST",409);
+  await staff.fetch(actions,{...collaboration,business_report_id:adjacent.reportId},"POST",409);
+  const opened=(await staff.fetch(actions,collaboration,"POST",201)).body;
+  assert.deepEqual((await pool.query(
+    "select affected_release_id,frozen_item_ids from report_correction_cases where id=$1",[opened.linked_entity_id],
+  )).rows,[{affected_release_id:first.releaseId,frozen_item_ids:[first.itemId]}]);
+  assert.equal((await c.fetch(report(first.reportId))).body.review_items[0].can_request_reinspection,false);
+  await c.fetch(path,body,"POST",409);
 });
