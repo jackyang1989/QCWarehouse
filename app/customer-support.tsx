@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useLocale } from "./locale-context";
 import { ErrorBlock, FileInput, Form, Panel, RequestError, Table, Tag, request, text, useLoad, useWorkspaceStamp, type Row } from "./ui";
 
@@ -33,6 +33,8 @@ const readable=(name:string)=>name.replaceAll("_"," ");
 
 async function submitSupportCase(form:FormData,key:string|undefined,zh:boolean) {
   const intent=form.get("report_review_intent");
+  if(form.get("affected_release_id")&&!intent)
+    throw new Error(zh?"请确认本件的申请类型。":"Confirm the request type for this sample.");
   if(intent) {
     form.delete("category");
     form.set("taxonomy_code",intent==="reinspection_request"?"inspection_retest":"report_revision");
@@ -62,22 +64,42 @@ function hasCaseDraft(form:HTMLFormElement) {
     subject instanceof HTMLInputElement && subject.type!=="hidden" && subject.value!==subject.defaultValue;
 }
 
-function ReviewIntent({sample}:{sample:Row}) {
+function ReviewIntent({sample,setBlocked}:{sample:Row;setBlocked:(next:boolean)=>void}) {
   const zh=useLocale().locale==="zh-CN";
   const say=(en:string,cn:string)=>zh?cn:en;
-  const [choice,choose]=useState("");
+  const available=sample.can_request_reinspection===true;
+  // An already outbound sample is evidence-only from the outset. A draft
+  // started while physical work was available must not silently change intent.
+  const [choice,choose]=useState(available?"":"evidence_only");
+  const mustConfirm=!available&&choice!=="evidence_only";
+  const expired=choice==="expired"||mustConfirm;
+  useEffect(()=>{
+    if(mustConfirm&&choice==="reinspection_request")choose("expired");
+    setBlocked(expired);
+    return ()=>setBlocked(false);
+  },[mustConfirm,expired,choice,setBlocked]);
   const physical=say("Request a physical reinspection","申请实物复检");
   const evidence=say("Review existing evidence only","仅复核已有证据");
-  const available=sample.can_request_reinspection===true;
   return <>
     <p className="small" role="status" style={{overflowWrap:"anywhere"}}>
       {sample.code} · {sample.custody==="in_warehouse"?say("In warehouse","在库"):say("Shipped","已出库")}
-      {available&&choice?" · "+(choice==="reinspection_request"?physical:evidence):null}
+      {!expired&&available&&choice?" · "+(choice==="reinspection_request"?physical:evidence):null}
     </p>
-    {available?<><label>{say("How can we help?","需要客服协助的事项")}
-      <select name="report_review_intent" required value={choice} onChange={event=>choose(event.target.value)}>
+    {expired&&<p className="notice" role="alert">{mustConfirm?say(
+      "Physical reinspection is no longer available. Your draft has not been sent. Confirm an evidence review to continue.",
+      "当前实物复检已不可用，草稿尚未发送。仅在您确认改为复核已有证据后才能继续。",
+    ):say("Availability changed. Select your request again.","实物状态已变化，请重新选择申请类型。")}</p>}
+    {available||mustConfirm?<><label>{say("How can we help?","需要客服协助的事项")}
+      <select name="report_review_intent" required value={expired?"":choice} onChange={event=>{
+        const next=event.target.value;
+        if(mustConfirm&&(next!=="evidence_only"||!window.confirm(say(
+          "Keep your message and photos and request only a review of existing evidence? This will not request a physical reinspection.",
+          "确认保留本件说明和照片，仅申请复核已有证据？本次不会申请实物复检。",
+        ))))return;
+        choose(next);
+      }}>
         <option value="" disabled>{say("Choose a request","请选择申请类型")}</option>
-        <option value="reinspection_request">{physical}</option>
+        {available&&<option value="reinspection_request">{physical}</option>}
         <option value="evidence_only">{evidence}</option>
       </select>
     </label>
@@ -105,6 +127,7 @@ export function ReportSampleSupport({report,reload}:{report:Row;reload:()=>void}
   const [bound,bind]=useState(current);
   const [selected,choose]=useState<string>(current.items.length===1?current.items[0].item_id:"");
   const [created,markCreated]=useState<Row>();
+  const [blocked,setBlocked]=useState(false);
   const changed=bound.release?.release_id!==current.release?.release_id ||
     !!selected&&!current.items.some(row=>row.item_id===selected);
   const {items,release}=changed?bound:current;
@@ -131,7 +154,7 @@ export function ReportSampleSupport({report,reload}:{report:Row;reload:()=>void}
       <button type="button" className="button sm" onClick={reload}>{say("Refresh availability","刷新在库状态")}</button>
     </div>
     {transition}
-    <Form key={release.release_id+":"+selected} disabled={changed} label={say("Submit support case","提交客服工单")} idempotent submitDisabled={!sample} run={async(f,key)=>{
+    <Form key={release.release_id+":"+selected} disabled={changed} label={say("Submit support case","提交客服工单")} idempotent submitDisabled={!sample||blocked} run={async(f,key)=>{
       if(!sample||changed)return;
       const result=await submitSupportCase(f,key,zh);
       markCreated({...result,item_code:sample.code});
@@ -153,7 +176,7 @@ export function ReportSampleSupport({report,reload}:{report:Row;reload:()=>void}
           {items.map(row=><option value={row.item_id} key={row.item_id}>{row.code} · {status(row)}</option>)}
         </select>
       </label>
-      {sample&&<ReviewIntent key={String(sample.can_request_reinspection)} sample={sample}/>}
+      {sample&&<ReviewIntent sample={sample} setBlocked={setBlocked}/>}
       <input type="hidden" name="subject" value={say("Report review: ","报告复核：")+report.report_code+" · "+(sample?.code??"")}/>
       <label>{say("What should we check?","希望核查什么？")}<textarea name="message" disabled={!sample} required minLength={2} maxLength={2000}/></label>
       {sample&&<label>{say("Evidence photos (up to 4, optional)","照片证据（选填，最多四张）")}<FileInput name="photo" multiple/></label>}
@@ -164,8 +187,8 @@ export function ReportSampleSupport({report,reload}:{report:Row;reload:()=>void}
 // The original item inquiry remains usable without a report. Linking a report
 // requires an explicit selection from this customer's published record. The
 // server repeats that same scope check under lock when the case is opened.
-function ItemReportLink({item,reports,initial,children}:{
-  item:Row;reports:Row[];initial?:Row;children:ReactNode;
+function ItemReportLink({item,reports,initial,children,setBlocked}:{
+  item:Row;reports:Row[];initial?:Row;children:ReactNode;setBlocked:(next:boolean)=>void;
 }) {
   const zh=useLocale().locale==="zh-CN";
   const say=(en:string,cn:string)=>zh?cn:en;
@@ -211,7 +234,7 @@ function ItemReportLink({item,reports,initial,children}:{
         </select>
       </label>
       <p className="small" style={{overflowWrap:"anywhere"}}>{report.report_code} · v{release.fact_version} · {release.release_code}</p>
-      {releaseId===release.release_id&&<ReviewIntent key={releaseId+":"+sample.can_request_reinspection} sample={sample}/>}
+      {releaseId===release.release_id&&<ReviewIntent key={releaseId} sample={sample} setBlocked={setBlocked}/>}
       <button type="button" className="button sm" onClick={detail.reload}>{say("Check current version and availability","刷新发布版和在库状态")}</button>
     </div>:<div className="notice" role="status">
       {!report&&!detail.error?say("Checking this sample against the report…","正在核对报告与实物…"):
@@ -240,6 +263,7 @@ export function CustomerSupport({orders:recentOrders,parcels:recentParcels}:{ord
   if(search.get("page"))filters.set("page",search.get("page")!);
   const {data,error,reload}=useLoad("/me/support/overview?include_sources=1&"+filters);
   const [created,setCreated]=useState<Row>();
+  const [blocked,setBlocked]=useState(false);
   const href=(to:string,page=1)=>{
     const p=new URLSearchParams(search);
     if(to)p.set("state",to);else p.delete("state");
@@ -303,7 +327,7 @@ export function CustomerSupport({orders:recentOrders,parcels:recentParcels}:{ord
       {unknown?<div className="notice error" role="alert">
         {say("We couldn’t verify the linked records for this account. Return to the original record or clear the link to select again.","无法确认链接中的资料或关联关系。请从原业务页面重新进入，或清除关联后重新选择。")}
         {" "}<Link href="/support">{say("Clear linked records","清除关联")}</Link>
-      </div>:<Form key={[created?.id,...sourceKeys.map(source)].join(":")} label={say("Submit case","提交工单")} idempotent run={async(f,key)=>{
+      </div>:<Form key={[created?.id,...sourceKeys.map(source)].join(":")} label={say("Submit case","提交工单")} idempotent submitDisabled={blocked} run={async(f,key)=>{
         const order=text(f,"order_id"),parcelId=text(f,"parcel_id"),reportId=text(f,"report_id"),type=text(f,"issue");
         if(item&&reportId&&(!text(f,"affected_release_id")||!text(f,"report_review_intent")))
           throw new Error(say("Choose a verified report version and request type for this item.","请为此件选择经核实的报告发布版和申请类型。"));
@@ -323,7 +347,7 @@ export function CustomerSupport({orders:recentOrders,parcels:recentParcels}:{ord
           {shipment&&<><input type="hidden" name="shipment_id" value={shipment.id}/>{say("Shipment: ","发运：")}{tracking} </>}
           <Link href="/support">{say("Clear linked records","清除关联")}</Link>
         </div>}
-        {item&&reports.length>0?<ItemReportLink item={item} reports={reports} initial={report}>{issueSelect}</ItemReportLink>:issueSelect}
+        {item&&reports.length>0?<ItemReportLink item={item} reports={reports} initial={report} setBlocked={setBlocked}>{issueSelect}</ItemReportLink>:issueSelect}
         <div className="grid cols2">
           <label>{say("Related order","关联订单")}<select name="order_id" defaultValue={orderId??""}>
             <option value="">{noSource}</option>{orders.map(row=><option key={row.id} value={row.id}>{row.public_no}</option>)}
