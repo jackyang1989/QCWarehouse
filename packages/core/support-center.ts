@@ -12,6 +12,7 @@ import {
   initiateReportReinspection,
   openReportCorrectionCase,
   frozenReportItemSql,
+  followUpNeedsReinspectionApproval,
   reportWarehouseSql,
 } from "./report-corrections";
 import { staffAccess } from "./staff-access";
@@ -283,12 +284,21 @@ export async function getCustomerSupportOverview(db: DB, actor: Actor, rawQuery:
       [orgId,query.source_shipment],
     )).rows[0] : undefined,
     reports: (await db.query(
-      `SELECT r.id, r.report_code, r.order_id, o.public_no AS order_no
-       FROM report_business_reports r JOIN orders o ON o.id = r.order_id AND o.org_id = r.org_id
-       WHERE r.org_id = $1 AND EXISTS (
+      `SELECT br.id,br.report_code,br.order_id,o.public_no AS order_no
+       FROM report_business_reports br JOIN orders o ON o.id=br.order_id AND o.org_id=br.org_id
+       WHERE br.org_id=$1 AND EXISTS (
          SELECT 1 FROM report_publish_releases p
-         WHERE p.business_report_id = r.id AND p.org_id = r.org_id AND p.order_id = r.order_id
-       ) ORDER BY (r.id::text=$2 OR r.report_code=$2) DESC NULLS LAST,r.created_at DESC,r.id DESC LIMIT 200`, [orgId,query.source_report??null],
+         WHERE p.business_report_id=br.id AND p.org_id=br.org_id AND p.order_id=br.order_id
+           AND ($3::text IS NULL OR (p.release_kind IN ('initial_delivery','amendment') AND EXISTS (
+             SELECT 1 FROM report_fact_versions f
+             JOIN order_line_item_links a ON a.org_id=f.org_id AND a.order_line_id=br.order_line_id
+             JOIN warehouse_items w ON w.id=a.item_id AND w.org_id=a.org_id
+             WHERE f.id=p.fact_version_id AND f.business_report_id=br.id AND f.org_id=br.org_id
+               AND f.fact_hash=p.fact_hash AND w.code=$3 AND w.parent_item_id IS NULL
+               AND a.unlinked_at IS NULL AND a.linked_at<=p.published_at AND ${frozenReportItemSql}
+           )))
+       ) ORDER BY (br.id::text=$2 OR br.report_code=$2) DESC NULLS LAST,br.created_at DESC,br.id DESC LIMIT 200`,
+      [orgId,query.source_report??null,query.source_item??null],
     )).rows,
     statements: (await db.query(
       `SELECT id, statement_no FROM billing_statements WHERE org_id = $1
@@ -556,14 +566,21 @@ export async function customerConfirmOrReopenCase(
     subject: string;
     category: string;
     taxonomy_code: string | null;
-    context: Record<string,string>;
+    context: Record<string,unknown>;
     order_id: string | null;
   }>(
     db,
     `SELECT id, public_no, state, revision, assignee_id, merged_into_ticket_id, subject, category, taxonomy_code, order_id,
             jsonb_strip_nulls(jsonb_build_object('parcel_advice_id',details->>'parcel_advice_id',
               'warehouse_item_id',details->>'warehouse_item_id','shipment_id',details->>'shipment_id',
-              'business_report_id',details->>'business_report_id','statement_id',details->>'statement_id')) AS context
+              'business_report_id',details->>'business_report_id','statement_id',details->>'statement_id',
+              'affected_release_id',details->>'affected_release_id',
+              'report_review_intent',CASE WHEN details->>'report_review_intent' IN ('evidence_only','reinspection_request')
+                THEN details->>'report_review_intent' END,
+              'after_sales_kind',CASE WHEN details->>'after_sales_kind'='re_inspect' THEN 're_inspect' END,
+              'reinspection_item_ids',CASE WHEN details->>'after_sales_kind'='re_inspect'
+                AND jsonb_typeof(details->'reinspection_item_ids')='array' THEN details->'reinspection_item_ids' END
+            )) AS context
      FROM tickets WHERE id = $1 AND org_id = $2 FOR UPDATE`,
     [ticketId, orgId],
   );
@@ -604,6 +621,8 @@ export async function customerConfirmOrReopenCase(
 
   // If closed, open a tracked linked follow-up case rather than mutating closed history or silently dropping input.
   if (row.state === "closed") {
+    // The locked ticket, not a client-supplied replacement, is the source of
+    // historical consent. Never rebuild scope from today's warehouse stock.
     const followId = uuid();
     const followNo = code("C-");
     await db.query(
@@ -845,8 +864,9 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
   role(actor, ...staffAccess.orders);
   const base = await caseDetail(db, actor, ticketId, null);
 
-  const meta = (
+  const {review_context,...meta} = (
     await db.query<{
+      review_context:Record<string,unknown>;
       org_id: string | null;
       order_id: string | null;
       priority: string;
@@ -866,7 +886,7 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
       actual_communicated_at: Date | null;
       actual_communicated_at_unknown: boolean;
     }>(
-      `SELECT org_id, order_id, priority, support_team, warehouse_id, taxonomy_code,
+      `SELECT details AS review_context, org_id, order_id, priority, support_team, warehouse_id, taxonomy_code,
               waiting_reason, next_follow_up_at, escalation_user_id, first_human_reply_at,
               reopen_count, closed_at, closed_reason, merged_into_ticket_id,
               external_contact_channel, external_reference, actual_communicated_at, actual_communicated_at_unknown
@@ -1099,6 +1119,7 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
   return {
     ...base,
     ...meta,
+    follow_up_requires_reinspection_approval:followUpNeedsReinspectionApproval(review_context),
     events: enrichedEvents,
     draft,
     customer_360: customer360,
@@ -2160,9 +2181,10 @@ export async function createTicketCollaborationAction(
 
   if (input.collab_type === "reinspection_retest" || input.collab_type === "report_correction") {
     const linkedReport=typeof t.details?.business_report_id==="string"?t.details.business_report_id:undefined;
-    guard(t.details?.report_review_intent!=="evidence_only" ||
+    const needsApproval=followUpNeedsReinspectionApproval(t.details);
+    guard((t.details?.report_review_intent!=="evidence_only" && !needsApproval) ||
       (input.collab_type!=="reinspection_retest" && input.correction_kind!=="reinspection_required"),
-      "SUPPORT_CONTEXT_MISMATCH","This customer requested existing evidence only. A physical visit requires separate authorization.",409);
+      "SUPPORT_CONTEXT_MISMATCH","A physical visit requires a separate, verified customer request.",409);
     const pinnedRelease=typeof t.details?.affected_release_id==="string"?t.details.affected_release_id:undefined;
     guard(!input.business_report_id || !linkedReport || linkedReport===input.business_report_id,
       "SUPPORT_CONTEXT_MISMATCH","Select the report linked to the original customer request.",409);
@@ -2207,7 +2229,8 @@ export async function createTicketCollaborationAction(
       reason: `[${t.public_no}] ${input.title}`,
       scope_summary: input.instructions,
       assigned_to: input.assigned_user_id,
-    }, itemIds ? {ticketId,itemIds} : undefined, input.collab_type === "reinspection_retest");
+    }, itemIds ? {ticketId,itemIds} : needsApproval ? {ticketId,reviewOnly:true} : undefined,
+    input.collab_type === "reinspection_retest");
 
     linkedEntityType = "report_correction_cases";
     linkedEntityId = String(caseCreated.case.id);

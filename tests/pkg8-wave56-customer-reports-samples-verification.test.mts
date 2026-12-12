@@ -847,6 +847,28 @@ test("T56-4 (E517 · Supplemental Locale Request -> Auto-Fulfilled On Publish ->
     affected_release_id:physicalRelease.release_id,item_id:selected.item_id,report_review_intent:"reinspection_request",
   };
   const supportPath="/me/support/cases";
+  const {createElement}=await import("react");
+  const {renderToStaticMarkup}=await import("react-dom/server");
+  const {ReportSampleSupport}=await import("../app/customer-support");
+  const {LocaleContext}=await import("../app/locale-context");
+  for(const locale of ["en-US","zh-CN"] as const) {
+    const markup=renderToStaticMarkup(createElement(LocaleContext.Provider,
+      {value:{locale,saving:false,switchLocale:async()=>{}}},
+      createElement(ReportSampleSupport,{report:afterDetail.body,reload:()=>{}})));
+    assert(markup.includes(physicalRelease.release_code));
+    assert(!markup.includes(supPub.body.release.id));
+    assert.match(markup,/<select[^>]*name="report_review_intent"[^>]*required/);
+    assert.match(markup,/<option value="" disabled="" selected="">/);
+    assert.doesNotMatch(markup,/<option value="reinspection_request"[^>]*selected/);
+    assert(markup.includes(locale==="zh-CN"?"请选择申请类型":"Choose a request"));
+  }
+  const sourcePath="/me/support/overview?include_sources=1&source_item="+encodeURIComponent(selected.code);
+  const byItem=(await custA.client.fetch(sourcePath)).body.sources;
+  assert.equal(byItem.item.item_id,selected.item_id);
+  assert(byItem.reports.some((row:{id:string})=>row.id===enReportId));
+  assert.deepEqual((await custB.client.fetch(sourcePath)).body.sources.reports,[]);
+  const ambiguous={...review,affected_release_id:undefined,report_review_intent:undefined};
+  assert.equal((await custA.client.fetch(supportPath,ambiguous,"POST",409)).body.error.code,"SUPPORT_CONTEXT_MISMATCH");
   for(const wrong of [supPub.body.release.id,enV1ReleaseId]) {
     const denied=await custA.client.fetch(supportPath,{...review,affected_release_id:wrong},"POST",409);
     assert.equal(denied.body.error.code,"SUPPORT_CONTEXT_MISMATCH");

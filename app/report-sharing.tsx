@@ -49,7 +49,7 @@ export function OrderReportReview({orderId}:{orderId:string}) {
         </label>}
         {chosen&&!report&&<p role="status">{say("Checking sample availability…","正在核对实物状态…")}</p>}
         {report&&report.order_id===orderId&&report.business_report_id===chosen?.business_report_id&&
-          <ReportSampleSupport key={report.releases[0].release_id} report={report} reload={detail.reload}/>}
+          <ReportSampleSupport key={report.business_report_id} report={report} reload={detail.reload}/>}
       </>}
   </Panel>;
 }
@@ -237,7 +237,7 @@ export function PublishedReports() {
           </div>
         </div>
         {(bizDetail.downstream_actions??[]).some((da:Row)=>da.action==="request_reinspection")&&
-          <details key={bizDetail.releases[0].release_id} style={{marginTop:12}}>
+          <details key={bizDetail.business_report_id} style={{marginTop:12}}>
             <summary className="button sm">{bizDetail.review_items?.some((row:Row)=>row.can_request_reinspection)
               ?say("Request reinspection or review","申请复检或复核")
               :say("Review existing report evidence","复核已有报告证据")}</summary>

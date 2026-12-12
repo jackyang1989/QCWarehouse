@@ -242,6 +242,17 @@ function requireSource(condition:unknown): asserts condition {
 
 type ReportTarget = {id:string;org_id:string;order_id:string;order_line_id:string;compiled_batch_id:string|null};
 type RequestedItems = {itemIds: string[]; ticketId: string};
+type TicketSource = RequestedItems | {ticketId:string; itemIds?:never; reviewOnly:true};
+
+// Following up on a closed case does not grant new physical work. Only the
+// original one-sample request or the bounded order-level request can carry it.
+export function followUpNeedsReinspectionApproval(details:Record<string,unknown>) {
+  if (!details.follow_up_of_ticket_id) return false;
+  if (details.after_sales_kind==="re_inspect")
+    return !z.array(z.uuid()).min(1).safeParse(details.reinspection_item_ids).success;
+  return !(details.report_review_intent==="reinspection_request" && details.affected_release_id
+    && details.business_report_id && details.warehouse_item_id);
+}
 const assignmentFacts = z.object({
   scope:z.object({org_id:z.uuid(),order_id:z.uuid(),order_line_id:z.uuid(),compiled_batch_id:z.uuid().nullable()}),
   tasks:z.array(z.object({id:z.uuid(),warehouse_item_id:z.uuid().nullable(),group_id:z.uuid().nullable()})).min(1),
@@ -758,9 +769,12 @@ export async function customerReportReviewScope(
   };
 }
 
-export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: unknown, requested?: RequestedItems, physicalVisit=false) {
+export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: unknown, requested?: TicketSource, physicalVisit=false) {
   await requireCorrectionStaffOpen(db, actor);
   const input = openReportCorrectionSchema.parse(rawInput ?? {});
+  if(requested&&"reviewOnly" in requested)
+    guard(!physicalVisit&&input.correction_kind!=="reinspection_required",
+      "SUPPORT_CONTEXT_MISMATCH","This inquiry requires a verified physical request.",409);
 
   const reportRow = (
     await db.query<{
@@ -826,7 +840,7 @@ export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: u
 
   const caseId = uuid();
   const caseCode = `RCOR-${uuid().slice(0, 10).toUpperCase()}`;
-  const custody = await collectReportCustody(db,reportRow.id,releaseRow.id,requested);
+  const custody = await collectReportCustody(db,reportRow.id,releaseRow.id,requested?.itemIds ? requested : undefined);
   const frozenItemIds = custody.physicalCustody === "fully_outbound" ? [] : custody.inWarehouseItemIds;
   if ((physicalVisit || input.correction_kind==="reinspection_required") && frozenItemIds.length) {
     await requireCurrentVisitSource(db,reportRow.id,releaseRow.id);
@@ -1164,16 +1178,17 @@ export async function initiateReportReinspection(
 
   // A general correction can be opened for an evidence-only request. A later
   // return to stock cannot upgrade that same request to a physical visit.
-  const evidenceOnly=await db.query(
-    `select 1 from audit_events a join tickets t on t.id::text=a.after->>'source_ticket_id'
+  const source=await db.query<{details:Record<string,unknown>}>(
+    `select t.details from audit_events a join tickets t on t.id::text=a.after->>'source_ticket_id'
      where a.entity_type='report_correction_case' and a.entity_id=$1 and a.action='report_correction_opened'
-       and a.actor_type='staff' and a.actor_id=$2 and t.org_id=$3 and t.order_id=$4
-       and t.details->>'business_report_id'=$5 and t.details->>'affected_release_id'=$6
+       and a.actor_type='staff' and a.actor_id=$2 and t.org_id=$3
        and a.after->>'business_report_id'=$5 and a.after->>'affected_release_id'=$6
-       and t.details->>'report_review_intent'='evidence_only' limit 1`,
+       and ((t.order_id=$4 and t.details->>'business_report_id'=$5 and t.details->>'affected_release_id'=$6)
+         or ((t.order_id=$4 or t.order_id is null) and t.details ? 'follow_up_of_ticket_id'))`,
     [caseId,caseRow.opened_by,caseRow.org_id,caseRow.order_id,caseRow.business_report_id,caseRow.affected_release_id],
   );
-  guard(!evidenceOnly.rowCount,"SUPPORT_CONTEXT_MISMATCH","This request is for existing evidence only. A physical visit requires separate authorization.",409);
+  guard(!source.rows.some(({details})=>details.report_review_intent==="evidence_only" || followUpNeedsReinspectionApproval(details)),
+    "SUPPORT_CONTEXT_MISMATCH","Physical work requires a separate, verified customer request.",409);
 
   const custody = await caseCustody(db,caseRow);
   if (caseRow.physical_custody_at_open === "fully_outbound" || custody.inWarehouseItemIds.length === 0) {
