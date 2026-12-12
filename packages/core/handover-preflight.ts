@@ -9,7 +9,7 @@ export async function requireHandoverScope(db:DB,actor:Actor,wi:ShiftWork) {
   await assertWarehouseAccess(db,actor,wi.warehouse_id);
   if(wi.inspection_task_id) {
     const actual=await inspectionTaskWarehouse(db,wi.inspection_task_id,actor);
-    guard(!actual||actual===wi.warehouse_id,"WAREHOUSE_SCOPE_DENIED","交接任务与实物所在仓不一致。",403);
+    guard(actual===wi.warehouse_id,"WAREHOUSE_SCOPE_DENIED","交接任务与实物所在仓不一致。",403);
   }
 }
 

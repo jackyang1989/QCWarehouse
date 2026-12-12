@@ -290,6 +290,23 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   );
   await pool.query("update order_blocks set resolved_at = now() where id = $1", [blockId]);
 
+  // This existing workflow receives into the legacy unbound R-01 location. A
+  // one-warehouse account may not turn "unknown" into its own authorization.
+  const { inspectionTaskWarehouse } = await import("../packages/core/inspection-queue");
+  const authority = () => transaction(db => inspectionTaskWarehouse(db, taskId));
+  assert.equal(await authority(), null);
+  await pool.query(
+    `insert into staff_profiles(user_id, employee_no, work_email, employment_status, account_security_status,
+       preferred_locale, allowed_warehouse_ids)
+     select user_id, 'W12-SCOPED', original_email, 'active', 'active', 'zh-CN', array[$1::text]
+     from user_emails where normalized_email='receiving@qcw.test'`, [wh.id],
+  );
+  const guarded = await receiver.fetch("/staff/dispatch/work-items", {
+    warehouse_id: wh.id, task_domain: "inspection", source_entity_id: taskId,
+    inspection_task_id: taskId, required_role: "inspector",
+  }, "POST", 403);
+  assert.equal(guarded.error.code, "WAREHOUSE_SCOPE_DENIED");
+  assert.equal(await authority(), null);
   const wi = (
     await admin.fetch(
       "/staff/dispatch/work-items",
@@ -306,6 +323,25 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
       201,
     )
   ).work_item;
+
+  assert.equal(await authority(), wh.id);
+  const other = await admin.fetch("/staff/warehouses", {
+    warehouse_code: "SZ-DISP-02", name_zh: "隔离异仓", name_en: "Separate dispatch hub", receiving_address_snapshot_id: snap.id,
+  }, "POST", 201);
+  await admin.fetch(`/staff/warehouses/${other.id}/zones`, {
+    zone_code: "OTHER", name_zh: "复核区", name_en: "Verification", zone_type: "in_progress",
+  }, "POST", 201);
+  await admin.fetch(`/staff/warehouses/${other.id}/controls`, { status: "active", allow_fulfillment: true }, "PATCH");
+  const mismatch = await admin.fetch("/staff/dispatch/work-items", {
+    warehouse_id: other.id, task_domain: "qa_review", source_entity_id: `qa:${taskId}`,
+    inspection_task_id: taskId, required_role: "reviewer", priority: 1,
+  }, "POST", 403);
+  assert.equal(mismatch.error.code, "WAREHOUSE_SCOPE_DENIED");
+  assert.equal(await authority(), wh.id);
+  assert.deepEqual((await pool.query("select warehouse_id, priority from inspection_tasks where id=$1", [taskId])).rows,
+    [{ warehouse_id: wh.id, priority: 10 }]);
+  assert.deepEqual((await pool.query("select id from dispatch_work_items where inspection_task_id=$1", [taskId])).rows,
+    [{ id: wi.id }]);
 
   // Assignment fails before skill certification (409 MISSING_REQUIRED_SKILL)
   await admin.fetch(
@@ -429,6 +465,12 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   await inspector2.fetch(desk+"&work_item_id="+wi.id,undefined,"GET",404);
   await admin.fetch(`/staff/dispatch/work-items/${wi.id}/handovers`,
     {to_user_id:inspector2Id,expected_generation:99,reason:"stale preflight"},"POST",409);
+  const savedResults = async () => (await pool.query(
+    "select * from inspection_results where task_id=$1 order by id", [taskId],
+  )).rows;
+  const beforeHandover = await savedResults();
+  assert.equal(beforeHandover.length, pre.detail.preflight.result_count);
+  assert.ok(beforeHandover.some(r => r.recorded_by === inspector1Id && r.item_key === "width"));
   // Supervisor initiates relay handover from inspector1 -> inspector2
   const ho = (
     await admin.fetch(
@@ -482,6 +524,7 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   const updatedShift=await inspector2.fetch(desk);
   assert.equal(updatedShift.history[0].status,"accepted");
   assert.equal(updatedShift.detail.current_assignee_id,inspector2Id);
+  assert.deepEqual(await savedResults(), beforeHandover, "Reception cannot rewrite any result, original author, value or attempt");
 
   // Both from/to operators received handover notification
   assert((await inspector2.fetch("/staff/me/notifications")).notifications.some((n: { template: string }) => n.template === "task.handed_over"));

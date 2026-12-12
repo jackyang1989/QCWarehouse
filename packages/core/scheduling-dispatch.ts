@@ -4,6 +4,7 @@ import type { DB } from "../db";
 import { audit, event, guard, hash, lock, one, role, uuid, type Actor } from "./common";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { handoverPreflight, requireHandoverScope, verifyHandoverObjects } from "./handover-preflight";
+import { inspectionTaskWarehouse } from "./inspection-queue";
 import { assertItemsOutsideQuarantine } from "./storage";
 import {
   completeOpenTaskLaborEvents,
@@ -429,7 +430,9 @@ export async function updateStaffShiftStatus(
   return { shift: updated };
 }
 
-async function assertInspectionTaskGatesOpen(db: DB, inspectionTaskId: string) {
+async function assertInspectionTaskGatesOpen(
+  db: DB, inspectionTaskId: string, registration?: { actor: Actor; warehouseId: string },
+) {
   const task = await one<{
     id: string;
     state: string;
@@ -446,6 +449,14 @@ async function assertInspectionTaskGatesOpen(db: DB, inspectionTaskId: string) {
      where t.id = $1 for update of t`,
     [inspectionTaskId],
   );
+  if (registration) {
+    // Resolve the pre-existing authority under the task lock, before the new dispatch
+    // can become a warehouse fact. Conflicts and unknown scoped tasks are rejected by
+    // inspectionTaskWarehouse; only an unrestricted manager may place unbound work.
+    const actual = await inspectionTaskWarehouse(db, task.id, registration.actor);
+    guard(actual === null || actual === registration.warehouseId,
+      "WAREHOUSE_SCOPE_DENIED", "派工仓与既有任务或实物归属不符。", 403);
+  }
   guard(
     ["READY", "IN_PROGRESS"].includes(task.state),
     "INSPECTION_TASK_UNAVAILABLE",
@@ -486,7 +497,9 @@ async function assertInspectionTaskGatesOpen(db: DB, inspectionTaskId: string) {
   return task;
 }
 
-async function assertDispatchGatesOpen(db: DB, warehouseId: string, inspectionTaskId: string | null) {
+async function assertDispatchGatesOpen(
+  db: DB, warehouseId: string, inspectionTaskId: string | null, registeringActor?: Actor,
+) {
   const wh = await one<{ id: string; status: string; allow_fulfillment: boolean }>(
     db,
     "select id, status, allow_fulfillment from warehouses where id = $1 for share",
@@ -494,7 +507,8 @@ async function assertDispatchGatesOpen(db: DB, warehouseId: string, inspectionTa
   );
   guard(wh.status === "active" && wh.allow_fulfillment, "WAREHOUSE_UNAVAILABLE", "Warehouse is not active for fulfillment dispatch.", 409);
   if (inspectionTaskId) {
-    await assertInspectionTaskGatesOpen(db, inspectionTaskId);
+    await assertInspectionTaskGatesOpen(db, inspectionTaskId,
+      registeringActor ? { actor: registeringActor, warehouseId } : undefined);
   }
 }
 
@@ -514,7 +528,7 @@ export async function registerDispatchWorkItem(
     resolvedTaskId = resolvedTaskId ?? parsedSource;
   }
 
-  await assertDispatchGatesOpen(db, input.warehouse_id, resolvedTaskId);
+  await assertDispatchGatesOpen(db, input.warehouse_id, resolvedTaskId, actor);
 
   if (resolvedTaskId) {
     await db.query(
