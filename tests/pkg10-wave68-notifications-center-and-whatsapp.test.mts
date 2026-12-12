@@ -247,6 +247,11 @@ test("T68-1: Customer WhatsApp E.164 contact isolation, verification gate & cons
 });
 
 test("T68-2: Meta WhatsApp Cloud API config/secret/template governance, 24h window guard, signed webhook, cost ledger & 55000 triggers", async () => {
+  const initial = await superAdmin1.client.fetch("/staff/admin/whatsapp/config");
+  assert.equal(initial.body.config.enabled, false);
+  assert.equal(initial.body.config.environment, "sandbox");
+  assert.equal(initial.body.config.public_support_contact_enabled, false);
+  assert.equal(initial.body.configured_secrets.length, 0);
   // Support staff cannot change WhatsApp config (403); super_admin cannot enable without verification & access_token
   await supportStaff.client.fetch("/staff/admin/whatsapp/config", { enabled: true }, "PUT", 403);
   await superAdmin1.client.fetch("/staff/admin/whatsapp/config", { enabled: true, verification_status: "unconfigured" }, "PUT", 409);
@@ -375,13 +380,14 @@ test("T68-2: Meta WhatsApp Cloud API config/secret/template governance, 24h wind
   assert(sent.provider_message_id?.startsWith("wamid.sandbox."));
 
   const costRow = (
-    await pool.query<{ cost_basis: string; amount_cents: number | null }>(
-      `SELECT cost_basis, amount_cents FROM notification_channel_cost_ledger WHERE channel_delivery_id = $1`,
+    await pool.query<{ cost_basis: string; amount_cents: number | null; is_test: boolean }>(
+      `SELECT cost_basis, amount_cents, is_test FROM notification_channel_cost_ledger WHERE channel_delivery_id = $1`,
       [waDelivId],
     )
   ).rows[0]!;
   assert.equal(costRow.cost_basis, "unknown");
   assert.equal(costRow.amount_cents, null);
+  assert.equal(costRow.is_test, true);
 
   // Free text blocked outside 24h inbound window
   const freeBlocked = await transaction((db) =>
@@ -802,4 +808,99 @@ test("T68-5: Staff inbox parity, cross-tenant/RBAC isolation & Wave 68 bilingual
     assert(zh && zh !== code && zh !== localizeErrorCode("SERVER_ERROR", "zh-CN"), `Missing zh-CN localization for ${code}`);
     assert.notEqual(en, zh, `en-US and zh-CN must differ for ${code}`);
   }
+});
+
+test("T68-6 PAGE-M44: signed inbound event time controls the window, not webhook arrival, reordering or replay", async () => {
+  const beforeA = (await custA.client.fetch("/me/whatsapp")).body.contact.last_inbound_message_at;
+  assert(beforeA);
+  await custB.client.fetch("/me/whatsapp", {phone_e164:"+447700900999",verification_proof_code:"SANDBOX-WA-OK"},"PUT",200);
+  await custB.client.fetch("/me/whatsapp/consent",{action:"grant",purpose:"support_follow_up"},"POST",200);
+  const now = Math.floor(Date.now()/1000);
+  const signedInbound = async (from:string, id:string, timestamp?:number) => {
+    const msg = {from,id,timestamp:timestamp===undefined ? undefined : String(timestamp)};
+    const raw = JSON.stringify({entry:[{changes:[{value:{messages:[msg]}}]}]});
+    const reply = await handle(new Request(appOrigin+"/api/v1/webhooks/whatsapp", {
+      method:"POST", body:raw,
+      headers:{"content-type":"application/json","x-hub-signature-256":"sha256="+createHmac("sha256",WA_APP_SECRET).update(raw).digest("hex")},
+    }),"/webhooks/whatsapp");
+    assert.equal(reply.status,200);
+    return reply.json();
+  };
+  for(const [id,stamp] of [["older",now-26*3600],["missing",undefined],["future",now+3600]] as const) {
+    const event=await signedInbound("14155550199","wamid.synthetic."+id,stamp);
+    assert.equal(event.inbound_windows_refreshed,0);
+  }
+  assert.equal((await custA.client.fetch("/me/whatsapp")).body.contact.last_inbound_message_at,beforeA);
+  const past = now-26*3600;
+  const delayed = await signedInbound("447700900999","wamid.synthetic.delayed",past);
+  assert.equal(delayed.inbound_windows_refreshed,1);
+  const delayedAt = (await custB.client.fetch("/me/whatsapp")).body.contact.last_inbound_message_at;
+  assert.equal(Date.parse(delayedAt),past*1000);
+  const eligibility = () => transaction(db=>evaluateWhatsAppSendEligibility(db,custB.userId,{allowFreeText:true}));
+  assert.equal((await eligibility()).reason_code,"WHATSAPP_24H_WINDOW_CLOSED");
+  assert.equal((await signedInbound("447700900999","wamid.synthetic.recent",now-3600)).inbound_windows_refreshed,1);
+  assert.equal((await signedInbound("447700900999","wamid.synthetic.recent",now-3600)).duplicate,true);
+  assert.equal((await eligibility()).send_mode,"customer_service_window_24h");
+  await custB.client.fetch("/me/whatsapp/consent",{action:"withdraw"},"POST",200);
+  assert.equal((await eligibility()).reason_code,"WHATSAPP_CONSENT_WITHDRAWN");
+});
+
+test("T68-7 PAGE-M44: real role and MFA checks, redacted local receipts, rotation, limits, stale edit and controlled disable",async()=>{
+  const {resolvePortalRoute,canOpenStaffPage,staffTabs} = await import("../packages/core/portal-routes");
+  const path="/admin/integrations/whatsapp";
+  const route=resolvePortalRoute(path);
+  assert(route && route.area==="admin" && route.view==="admin-integrations");
+  assert(canOpenStaffPage(path,route,["super_admin"]));
+  assert(staffTabs("admin",["super_admin"]).some(([p])=>p===path));
+  for(const role of ["support","receiver","finance","warehouse_admin"]) assert(!canOpenStaffPage(path,route,[role]));
+  const root="/staff/admin/whatsapp";
+  const snapshot=async()=>(await superAdmin1.client.fetch(root+"/config")).body;
+  for(const staff of [supportStaff,receiverStaff]) await staff.client.fetch(root+"/config",undefined,"GET",403);
+  const noMfa=await createStaff(["super_admin"],"nomfa-44",false);
+  const rotation={environment:"sandbox",secret_name:"access_token",secret_value:"synthetic-rotation-only-68"};
+  await noMfa.client.fetch(root+"/secrets",rotation,"POST",403);
+  await noMfa.client.fetch(root+"/config",{enabled:false},"PUT",403);
+  const data=await snapshot();
+  assert.equal(data.config.environment,"sandbox");
+  assert.equal(data.config.enabled,true);
+  assert.equal(data.audience.opted_in,1);
+  assert.equal(data.audience.in_window,1);
+  assert(data.events.processed>0);
+  assert(data.receipts.some((r:any)=>r.scope==="sandbox" && r.state==="read"));
+  assert(data.spend.length && data.spend.every((r:any)=>r.test_scope && r.pending>0 && r.actual_cents===null));
+  assert(data.templates.some((r:any)=>r.locale==="zh_CN" && r.meta_status==="APPROVED"));
+  const {createElement}=await import("react");
+  const {renderToStaticMarkup}=await import("react-dom/server");
+  const {WhatsAppFacts}=await import("../app/admin-whatsapp-desk");
+  const markup=renderToStaticMarkup(createElement(WhatsAppFacts,{data,l:(zh:string)=>zh}));
+  assert.match(markup,/合成/); assert.match(markup,/金额待核/); assert.match(markup,/已读/);
+  for(const value of [WA_ACCESS_TOKEN,WA_APP_SECRET,WA_VERIFY_TOKEN,"14155550199","447700900999","ciphertext","wamid."]) {
+    assert(!JSON.stringify(data).includes(value)); assert(!markup.includes(value));
+  }
+  await superAdmin1.client.fetch(root+"/secrets",rotation,"POST",201);
+  const fresh=await snapshot();
+  assert.equal(fresh.configured_secrets.length,3);
+  assert(!JSON.stringify(fresh).includes(rotation.secret_value));
+  const versions=await pool.query("SELECT status FROM integration_secrets WHERE provider_key='whatsapp_cloud' AND environment='sandbox' AND secret_name='access_token' ORDER BY status");
+  assert.deepEqual(versions.rows.map(r=>r.status),["active","rotated"]);
+  await superAdmin1.client.fetch(root+"/config",{phone_number_id:"new_identity_68"},"PUT",409);
+  await superAdmin1.client.fetch(root+"/config",{public_support_phone_masked:"+14155550199",public_support_contact_enabled:true},"PUT",422);
+  await superAdmin1.client.fetch(root+"/config",{
+    expected_updated_at:data.config.updated_at,monthly_budget_cents:500,rate_limit_per_minute:23,
+    public_support_contact_enabled:true,public_support_phone_masked:"+1****0182",
+  },"PUT",200);
+  const stale=await superAdmin2.client.fetch(root+"/config",{expected_updated_at:data.config.updated_at,monthly_budget_cents:0},"PUT",409);
+  assert.equal(stale.body.error.code,"VERSION_CONFLICT");
+  const saved=(await snapshot()).config;
+  assert.equal(saved.monthly_budget_cents,500);
+  assert.equal(saved.rate_limit_per_minute,23);
+  assert.equal(saved.public_support_contact_enabled,true);
+  await superAdmin1.client.fetch(root+"/config",{enabled:false,public_support_contact_enabled:false,expected_updated_at:saved.updated_at},"PUT",200);
+  const renamed=await superAdmin1.client.fetch(root+"/config",{phone_number_id:"new_identity_68"},"PUT",200);
+  assert.equal(renamed.body.verification_status,"pending_verification");
+  assert.equal(renamed.body.last_verified_at,null);
+  assert.equal(renamed.body.public_support_contact_enabled,false);
+  assert.equal(renamed.body.enabled,false);
+  assert.equal((await transaction(db=>evaluateWhatsAppSendEligibility(db,custA.userId,{allowFreeText:true}))).reason_code,"WHATSAPP_CHANNEL_DISABLED");
+  assert((await snapshot()).receipts.some((r:any)=>r.state==="read"));
 });

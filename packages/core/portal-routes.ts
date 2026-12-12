@@ -81,6 +81,7 @@ const adminTabs=[
   ["/admin/backups","备份与恢复",["super_admin"], "Backup and Recovery"],
   ["/admin/integrations","第三方集成",["super_admin"], "Integrations"],
   ["/admin/integrations/payments","支付渠道配置",["super_admin"], "Payment Providers"],
+  ["/admin/integrations/whatsapp","WhatsApp 通知",["super_admin"], "WhatsApp Notifications"],
   ["/admin/integrations/email","邮件服务配置",["super_admin"], "Email Configuration"],
   ["/admin/integrations/storage","对象存储配置",["super_admin"], "Object Storage"],
   ["/admin/integrations/ocr","OCR 文档识别",["super_admin"], "Document OCR"],
@@ -217,6 +218,7 @@ for(const [paths,route] of [
   [["/admin/monitoring"],{area:"admin",view:"admin-monitoring"}],
   [["/admin/dispatch"],{area:"admin",view:"admin-dispatch"}],
   [["/admin/exceptions"],{area:"admin",view:"admin-exceptions"}],
+  [["/admin/integrations/whatsapp"],{area:"admin",view:"admin-integrations"}],
   [["/admin/integrations/logistics"],{area:"admin",view:"logistics-configuration"}],
 ] satisfies [string[],PortalRoute][]) {
   for(const path of paths) fixed.set(path,route);

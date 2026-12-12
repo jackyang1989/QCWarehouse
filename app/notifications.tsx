@@ -793,7 +793,9 @@ export function StaffNotificationInbox({
           </Panel>
 
           {isSuperAdmin && waCfgLoad.data?.config && (
-            <Panel title="Meta WhatsApp Cloud API 渠道适配与模板核验" subtitle="未完成商业账户/号码认证与加密令牌配置时通道保持关闭，禁止伪造启用状态。">
+            <Panel title="Meta WhatsApp Cloud API 渠道适配与模板核验"
+              badge={<Link className="button sm" href="/admin/integrations/whatsapp">管理渠道与投递回执</Link>}
+              subtitle="未完成商业账户/号码认证与加密令牌配置时通道保持关闭，禁止伪造启用状态。">
               <div className="actions" style={{ marginBottom: 8 }}>
                 <Tag tone={waCfgLoad.data.config.enabled ? "green" : "yellow"}>
                   启用：{String(waCfgLoad.data.config.enabled)}

@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { transaction, type DB } from "../db";
 import { requireCustomerActive, requireStaffMfa } from "./auth";
-import { audit, guard, hash, isDemo, one, organization, role, uuid, type Actor } from "./common";
+import { audit, guard, hash, isDemo, lock, one, organization, role, uuid, type Actor } from "./common";
 import { seal, unseal } from "./crypto";
 import { requireStaffPermission } from "./rbac-admin";
 
@@ -38,6 +38,7 @@ export const customerWhatsAppConsentSchema = z.object({
 });
 
 export const adminWhatsAppConfigSchema = z.object({
+  expected_updated_at: z.string().min(1).max(64).optional(),
   enabled: z.boolean().optional(),
   environment: z.enum(["sandbox", "live"]).optional(),
   business_account_id: z.string().trim().min(3).max(80).nullable().optional(),
@@ -409,7 +410,7 @@ export async function getWhatsAppChannelConfig(db: DB, actor: Actor) {
 
   const secrets = (
     await db.query<{ secret_name: string; environment: string; masked_hint: string }>(
-      `SELECT secret_name, environment, masked_hint
+      `SELECT secret_name, environment, masked_hint, created_at
        FROM integration_secrets
        WHERE provider_key = 'whatsapp_cloud' AND status = 'active'`,
     )
@@ -418,11 +419,37 @@ export async function getWhatsAppChannelConfig(db: DB, actor: Actor) {
     await db.query(`SELECT * FROM whatsapp_approved_templates ORDER BY template_name ASC, locale ASC`)
   ).rows;
 
-  return {
-    config: cfg,
-    configured_secrets: secrets,
-    templates,
-  };
+  // The desk reports actual channel facts without reading event payloads,
+  // contact values, message bodies, secret material or provider tokens.
+  const audience = await one(db, `
+    SELECT count(*)::int AS registered,
+      count(*) FILTER (WHERE c.verification_status='verified')::int AS verified,
+      count(*) FILTER (WHERE c.verification_status='verified' AND c.consent_status='granted'
+        AND u.status='active')::int AS opted_in,
+      count(*) FILTER (WHERE c.verification_status='verified' AND c.consent_status='granted'
+        AND u.status='active' AND c.last_inbound_message_at BETWEEN now()-interval '24 hours' AND now())::int AS in_window
+    FROM customer_whatsapp_contacts c JOIN users u ON u.id=c.user_id`);
+  const events = await one(db, `
+    SELECT max(processed_at) AS last_processed_at, count(processed_at)::int AS processed,
+      (SELECT count(*)::int FROM notification_delivery_attempts WHERE provider='whatsapp_cloud'
+        AND state IN ('submitted','delivered','read','unknown')
+        AND created_at>=now()-interval '1 minute') AS attempts_in_minute
+    FROM whatsapp_webhook_events`);
+  const spend = (await db.query(`
+    SELECT c.currency,(c.is_test OR coalesce(d.provider_message_id LIKE 'wamid.sandbox.%',false)) AS test_scope,
+       count(*)::int AS records, count(*) FILTER (WHERE c.cost_basis='unknown')::int AS pending,
+       sum(c.amount_cents) FILTER (WHERE c.cost_basis='actual_provider_bill') AS actual_cents,
+       sum(c.amount_cents) FILTER (WHERE c.cost_basis='estimated_rate') AS estimate_cents
+    FROM notification_channel_cost_ledger c JOIN notification_channel_deliveries d ON d.id=c.channel_delivery_id
+    WHERE c.channel='whatsapp' AND c.recorded_at>=date_trunc('month',now())
+    GROUP BY 1,2 ORDER BY 2,1`)).rows;
+  const receipts = (await db.query(`
+    SELECT template_code,rendered_locale,state,error_code,submitted_at,delivered_at,read_at,updated_at,
+      CASE WHEN is_test OR provider_message_id LIKE 'wamid.sandbox.%' THEN 'sandbox'
+        WHEN provider_message_id IS NOT NULL THEN 'provider' ELSE 'unconfirmed' END AS scope
+    FROM notification_channel_deliveries WHERE channel='whatsapp'
+    ORDER BY updated_at DESC,id LIMIT 40`)).rows;
+  return { config: cfg, configured_secrets: secrets, templates, audience, events, spend, receipts };
 }
 
 export async function saveWhatsAppChannelSecret(
@@ -434,6 +461,7 @@ export async function saveWhatsAppChannelSecret(
   role(actor, "super_admin");
   await requireStaffMfa(db, actor, sessionHash, 15);
   const parsed = adminWhatsAppSecretSchema.parse(rawInput ?? {});
+  await lock(db, "wa-secret:" + parsed.environment + ":" + parsed.secret_name);
   const val = parsed.secret_value.trim();
   const maskedHint = val.length <= 8 ? "****" : `${val.slice(0, 4)}****${val.slice(-4)}`;
 
@@ -478,12 +506,21 @@ export async function updateWhatsAppChannelConfig(
     verification_status: string;
     public_support_contact_enabled: boolean;
     public_support_phone_masked: string | null;
-  }>(db, `SELECT * FROM whatsapp_channel_config WHERE config_code = 'WHATSAPP-CLOUD-DEFAULT' FOR UPDATE`);
+    updated_at: string;
+  }>(db, `SELECT *, updated_at::text FROM whatsapp_channel_config WHERE config_code = 'WHATSAPP-CLOUD-DEFAULT' FOR UPDATE`);
+  guard(!parsed.expected_updated_at || current.updated_at === parsed.expected_updated_at,
+    "VERSION_CONFLICT", "Channel settings have changed. Refresh before saving.", 409);
+  for (const masked of [parsed.display_phone_masked, parsed.public_support_phone_masked]) {
+    guard(!masked || (/[*•]{2,}/.test(masked) && !/\d{5}/.test(masked)), "WHATSAPP_CONFIG_INCOMPLETE",
+      "Only masked phone numbers can be displayed.", 422);
+  }
 
   const nextEnv = parsed.environment ?? current.environment;
   const nextWaba = parsed.business_account_id !== undefined ? parsed.business_account_id : current.business_account_id;
   const nextPhoneId = parsed.phone_number_id !== undefined ? parsed.phone_number_id : current.phone_number_id;
-  const nextVerStatus = parsed.verification_status ?? current.verification_status;
+  const identityChanged = current.environment !== nextEnv || current.business_account_id !== nextWaba ||
+    current.phone_number_id !== nextPhoneId;
+  const nextVerStatus = parsed.verification_status ?? (identityChanged ? "pending_verification" : current.verification_status);
   const nextEnabled = parsed.enabled !== undefined ? parsed.enabled : current.enabled;
   const nextPublicSupportEnabled =
     parsed.public_support_contact_enabled !== undefined
@@ -494,6 +531,8 @@ export async function updateWhatsAppChannelConfig(
       ? parsed.public_support_phone_masked
       : current.public_support_phone_masked;
 
+  guard(!identityChanged || !current.enabled || (!nextEnabled && !nextPublicSupportEnabled),
+    "WHATSAPP_CONFIG_INCOMPLETE", "Disable sending before changing the account, number or environment.", 409);
   if (nextPublicSupportEnabled) {
     guard(
       nextVerStatus === "verified" && Boolean(nextPublicSupportPhone?.trim()),
@@ -539,7 +578,8 @@ export async function updateWhatsAppChannelConfig(
          verification_status = $9,
          monthly_budget_cents = COALESCE($10, monthly_budget_cents),
          rate_limit_per_minute = COALESCE($11, rate_limit_per_minute),
-         last_verified_at = CASE WHEN $9 = 'verified' THEN COALESCE(last_verified_at, now()) ELSE last_verified_at END,
+         last_verified_at = CASE WHEN $9 <> 'verified' THEN NULL WHEN $13 THEN now()
+           ELSE COALESCE(last_verified_at, now()) END,
          updated_by = $12,
          updated_at = now()
      WHERE config_code = 'WHATSAPP-CLOUD-DEFAULT'
@@ -557,6 +597,7 @@ export async function updateWhatsAppChannelConfig(
       parsed.monthly_budget_cents ?? null,
       parsed.rate_limit_per_minute ?? null,
       actor.id,
+      identityChanged,
     ],
   );
 
@@ -804,9 +845,9 @@ export async function evaluateWhatsAppSendEligibility(
   }
 
   // Free-text fallback strictly requires an active <=24h verified Meta inbound customer-service window.
-  const within24h =
-    contact.last_inbound_message_at !== null &&
-    Date.now() - new Date(contact.last_inbound_message_at).getTime() <= 24 * 3600 * 1000;
+  const inboundAge = contact.last_inbound_message_at
+    ? Date.now() - new Date(contact.last_inbound_message_at).getTime() : Infinity;
+  const within24h = inboundAge >= 0 && inboundAge <= 24 * 3600 * 1000;
   if (!within24h) {
     return baseFail(
       "WHATSAPP_24H_WINDOW_CLOSED",
@@ -979,7 +1020,8 @@ async function claimOrResolveWhatsAppDeliveryInTx(
       `INSERT INTO notification_channel_cost_ledger (
          channel_delivery_id, channel, provider, currency, amount_cents, cost_basis, pricing_category, is_test
        ) VALUES ($1, 'whatsapp', 'whatsapp_cloud', 'USD', $2, $3, $4, $5)`,
-      [row.id, costAmount, costBasis, elig.send_mode, row.is_test],
+      // Local receipts never contribute to real provider spend, including demo deliveries.
+      [row.id, costAmount, costBasis, elig.send_mode, true],
     );
     await recomputeNotificationMasterAfterWhatsApp(db, row.notification_id);
     return {
@@ -1352,14 +1394,19 @@ export async function receiveMetaWhatsAppWebhook(
       }
 
       for (const msg of val?.messages ?? []) {
-        if (!msg.from) continue;
+        // Only a signed provider message's original UTC timestamp opens this
+        // window. A delayed batch must not buy another 24 hours on arrival.
+        if (!msg.from || !msg.id || !/^\d{1,11}$/.test(msg.timestamp ?? "")) continue;
+        const sentAt = Number(msg.timestamp);
+        if (!Number.isSafeInteger(sentAt) || sentAt <= 0) continue;
         const rawFrom = msg.from.startsWith("+") ? msg.from : `+${msg.from}`;
         const pHash = hash(`whatsapp-e164:${rawFrom}`);
         const res = await db.query(
           `UPDATE customer_whatsapp_contacts
-           SET last_inbound_message_at = now(), updated_at = now()
-           WHERE phone_hash = $1`,
-          [pHash],
+           SET last_inbound_message_at = to_timestamp($2), updated_at = now()
+           WHERE phone_hash = $1 AND to_timestamp($2) <= clock_timestamp()
+             AND (last_inbound_message_at IS NULL OR last_inbound_message_at < to_timestamp($2))`,
+          [pHash, sentAt],
         );
         inboundWindowsRefreshed += res.rowCount ?? 0;
       }

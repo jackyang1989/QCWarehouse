@@ -21,6 +21,7 @@ import { AdminAiDesk } from "./admin-ai";
 import { AdminOcrDesk } from "./admin-ocr";
 import { AdminPaymentsMerchantsHub } from "./admin-payments-hub";
 import { AdminStorageDesk } from "./admin-storage";
+import { AdminWhatsAppDesk } from "./admin-whatsapp-desk";
 import type { Actor } from "../packages/core/common";
 
 const DOMAIN_ZH: Record<string, string> = {
@@ -63,6 +64,7 @@ const COMPLIANCE_ZH: Record<string, string> = {
 const HIDDEN_UNINTEGRATED_PROVIDERS = new Set(["creem", "dodo_payments", "airwallex", "oceanpayment"]);
 
 export function AdminIntegrationsDesk({ path, actor, demo = false }: { path: string; actor: Actor; demo?: boolean }) {
+  if (path === "/admin/integrations/whatsapp") return <AdminWhatsAppDesk demo={demo}/>;
   if (path === "/admin/integrations/storage") {
     return <AdminStorageDesk actor={actor} />;
   }
@@ -72,6 +74,10 @@ export function AdminIntegrationsDesk({ path, actor, demo = false }: { path: str
   if (path === "/admin/integrations/ocr") {
     return <AdminOcrDesk actor={actor} />;
   }
+  return <SharedIntegrationDesk path={path} actor={actor} demo={demo} />;
+}
+
+function SharedIntegrationDesk({ path, actor, demo }: { path: string; actor: Actor; demo: boolean }) {
   const isPaymentsView = path === "/admin/integrations/payments";
   const isEmailView = path === "/admin/integrations/email";
   const initialDomain = isPaymentsView ? "payment" : isEmailView ? "email" : "all";
@@ -96,7 +102,9 @@ export function AdminIntegrationsDesk({ path, actor, demo = false }: { path: str
   const providers: Row[] = data?.providers ?? [];
   const visibleProviders = providers.filter((p) => !HIDDEN_UNINTEGRATED_PROVIDERS.has(p.provider_key));
   const events: Row[] = data?.events ?? [];
-  const selected: Row | undefined = visibleProviders.find((p) => p.provider_key === selectedKey) ?? visibleProviders[0];
+  // Official WhatsApp settings and receipts belong to the channel desk, not generic webhook controls.
+  const sharedProviders = visibleProviders.filter((p) => p.provider_key !== "whatsapp_cloud");
+  const selected: Row | undefined = sharedProviders.find((p) => p.provider_key === selectedKey) ?? sharedProviders[0];
   const resendSelected = selected?.provider_key === "resend";
   const resendSecretLabels: Record<string, string> = { api_key: "发信 API 密钥", webhook_secret: "Webhook 签名密钥" };
   const paypalManualRow = providers.find((p) => p.provider_key === "paypal_manual");
@@ -263,11 +271,13 @@ export function AdminIntegrationsDesk({ path, actor, demo = false }: { path: str
                   <Tag tone={hl.tone}>{hl.label}</Tag>
                   {p.last_checked_at && <small>{stamp(p.last_checked_at, true)}</small>}
                 </div>,
-                <div key="m" className="cell-stack small">
+                p.provider_key === "whatsapp_cloud" ? "授权、费用及回执见渠道页" : <div key="m" className="cell-stack small">
                   <span>{m.calls_24h ?? 0} 次 / {m.errors_24h ?? 0} 错</span>
                   <small className="muted">{m.avg_latency_ms ?? "—"}ms · ${Number(m.cost_30d_usd ?? 0).toFixed(4)}</small>
                 </div>,
-                <div key="act" className="actions" style={{ flexWrap: "wrap", gap: 6 }}>
+                p.provider_key === "whatsapp_cloud" ?
+                  <Link key="act" className="button sm" href="/admin/integrations/whatsapp">管理 WhatsApp 渠道</Link> :
+                  <div key="act" className="actions" style={{ flexWrap: "wrap", gap: 6 }}>
                   <button
                     type="button"
                     className={`button sm nowrap${selected?.provider_key === p.provider_key ? " primary" : ""}`}
