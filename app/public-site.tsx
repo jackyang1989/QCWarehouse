@@ -8,7 +8,7 @@ import { legalPages, servicePages } from "../packages/core/portal-routes";
 import { useLocale } from "./i18n-client";
 import { PublicModularEstimator } from "./public-estimator";
 import { Empty, ErrorBlock, Panel, Tabs, useLoad } from "./ui";
-import { priceExampleText, publicEstimateHref } from "./public-pricing-display";
+import { comparisonQuantity, estimateIntake, estimateLimitText, priceExampleText, publicEstimateHref } from "./public-pricing-display";
 import type { PriceExamples } from "../packages/core/public-commerce";
 
 export type CatalogCheck = {
@@ -51,10 +51,15 @@ function subcategoryLabel(sub: string | undefined, isZh: boolean): string {
 }
 
 function withRateExamples(data:Record<string,any>|undefined,error:string,locale:"en-US"|"zh-CN") {
-  const examples:PriceExamples|undefined = data?.pricing_examples;
+  const examples:PriceExamples|undefined = error ? undefined : data?.pricing_examples;
   const rate = (service:keyof PriceExamples) => priceExampleText(error ? null : examples?.[service],locale==="zh-CN");
   const estimate = (service:keyof PriceExamples) => publicEstimateHref(locale,service,examples?.[service]);
-  return {rate, estimate, hasDemoRates:data?.pricing_catalog?.business_approved===false};
+  const limit = estimateLimitText(examples, data?.pricing_catalog?.max_online_quantity, locale === "zh-CN");
+  const hasDemoRates = !!data?.pricing_catalog && (data.pricing_catalog.business_approved !== true ||
+    data.pricing_catalog.publication_scope !== "production");
+  const comparisonLimit = comparisonQuantity(estimateIntake(examples),
+    data?.pricing_catalog?.service_rules?.compare_max_online_items, locale === "zh-CN");
+  return {rate, estimate, limit, comparisonLimit, hasDemoRates};
 }
 
 function PackageCard({ offer }: { offer: CatalogOffer }) {
@@ -124,7 +129,7 @@ export function PublicServicesOverview() {
   const inspOffers = offers.filter((o) => o.service === "inspection");
   const compOffers = offers.filter((o) => o.service === "compare");
   const refOffers = offers.filter((o) => o.service === "reference_match");
-  const { rate, estimate, hasDemoRates } = withRateExamples(data,error,locale);
+  const { rate, estimate, limit, comparisonLimit, hasDemoRates } = withRateExamples(data,error,locale);
   const inspHref = estimate("inspection");
   const compHref = estimate("compare");
   const refHref = estimate("reference_match");
@@ -152,11 +157,11 @@ export function PublicServicesOverview() {
                   : "Ship supplier samples or small-batch inventory from any Chinese seller to QC Warehouse. Choose piece-by-piece inspection, 2–3 supplier sample comparison, or Golden Sample matching—then decide how each physical item should be routed.")}
             </p>
             <div className="row flexwrap" style={{ gap: 10 }}>
-              <Link className="button primary" href="/orders/new">
-                {isZh ? "创建质检委托 →" : "Start an Inspection →"}
+              <Link className="button primary" href={hrefFor("/pricing#pricing-calculator")}>
+                {isZh ? "选择服务并估价 →" : "Configure an estimate →"}
               </Link>
               <a className="button" href="#packages">
-                {isZh ? "查看开放服务套餐" : "Browse Active Packages"}
+                {isZh ? "预览检验模板" : "Preview Checklists"}
               </a>
               <Link className="button" href={hrefFor("/report-guide")}>
                 {isZh ? "查看样板报告" : "View Sample Report"}
@@ -213,8 +218,8 @@ export function PublicServicesOverview() {
               </tr>
               <tr>
                 <td><strong>{isZh ? "支持件数范围" : "Eligible Quantity"}</strong></td>
-                <td>{isZh ? <><strong>线上 1–100 件</strong>（101–300 件转人工核价）</> : <><strong>1–100 items</strong> online (101–300 via staff quote)</>}</td>
-                <td>{isZh ? <>每对比组 <strong>2 或 3 件同品类样品</strong></> : <><strong>2 or 3 comparable items</strong> per group</>}</td>
+                <td>{limit}</td>
+                <td>{comparisonLimit}</td>
                 <td>{isZh ? <>每条明细 <strong>1 件来料</strong> 对照 1 件封存标杆样</> : <><strong>1 incoming item</strong> per retained Golden Sample line</>}</td>
               </tr>
               <tr>
@@ -245,7 +250,7 @@ export function PublicServicesOverview() {
               </div>
               <div>
                 <dt>{isZh ? "支持件数范围" : "Eligible Quantity"}</dt>
-                <dd>{isZh ? <><strong>线上 1–100 件</strong>（101–300 件转人工核价）</> : <><strong>1–100 items</strong> online (101–300 via staff quote)</>}</dd>
+                <dd>{limit}</dd>
               </div>
               <div>
                 <dt>{isZh ? "核心交付证据" : "Core Evidence"}</dt>
@@ -270,7 +275,7 @@ export function PublicServicesOverview() {
               </div>
               <div>
                 <dt>{isZh ? "支持件数范围" : "Eligible Quantity"}</dt>
-                <dd>{isZh ? <>每对比组 <strong>2 或 3 件同品类样品</strong></> : <><strong>2 or 3 comparable items</strong> per group</>}</dd>
+                <dd>{comparisonLimit}</dd>
               </div>
               <div>
                 <dt>{isZh ? "核心交付证据" : "Core Evidence"}</dt>
@@ -346,7 +351,7 @@ export function PublicServicesOverview() {
             </div>
             <div className="pub-meta-cell">
               <span>{isZh ? "支持件数" : "Item Quantity"}</span>
-              <strong>{isZh ? "线上自助 1–100 件 · 101–300 件转人工工位排期报价" : "1–100 items online · 101–300 via manual bench capacity quote"}</strong>
+              <strong>{limit}</strong>
             </div>
             <div className="pub-meta-cell">
               <span>{isZh ? "仓内作业方式" : "Bench Method"}</span>
@@ -398,7 +403,7 @@ export function PublicServicesOverview() {
         </div>
         <div>
           <p className="pub-eyebrow">{isZh ? "03 · 核心服务 02 — 多供应商选厂对比" : <>03 · SERVICE 02 — SUPPLIER &amp; BATCH SELECTION</>}</p>
-          <h2 id="svc-compare-title" className="pub-h2">{isZh ? "供应商样品横向对比（2 或 3 件同品类）" : "Sample Comparison (2 or 3 Comparable Items)"}</h2>
+          <h2 id="svc-compare-title" className="pub-h2">{isZh ? "供应商样品横向对比" : "Sample Comparison"}</h2>
           <p className="pub-lead" style={{ fontSize: 14.5, marginBottom: 14 }}>
             {isZh ? "网图很难看出真实克重、领口罗纹回弹或版型偏差。将 2 至 3 家备选工厂的同类样品寄至我们摄影工位，在同一标准灯光下同框对比实测。" : "Marketplace photos rarely reveal true weight, rib recovery, or sizing drift. Send samples from 2 or 3 shortlisted sellers and evaluate them together on the same bench under identical lighting."}
           </p>
@@ -409,7 +414,7 @@ export function PublicServicesOverview() {
             </div>
             <div className="pub-meta-cell">
               <span>{isZh ? "支持件数" : "Item Quantity"}</span>
-              <strong>{isZh ? "每对比组固定 2 件或 3 件同品类样品" : "2 or 3 items of the same product category per comparison set"}</strong>
+              <strong>{comparisonLimit}</strong>
             </div>
             <div className="pub-meta-cell">
               <span>{isZh ? "仓内作业方式" : "Bench Method"}</span>
@@ -488,11 +493,11 @@ export function PublicServicesOverview() {
             <div className="pub-meta-grid" style={{ margin: 0 }}>
               <div className="pub-meta-cell">
                 <span>{isZh ? "初始留存周期" : "Golden Sample Retention"}</span>
-                <strong>{isZh ? "转入封存即享 90 天活跃参照留样期" : "90-day active sealed reference window upon conversion"}</strong>
+                <strong>{isZh ? "封存期限以确认样合同中的起止日期为准" : "Retention dates are set out in your Golden Sample agreement"}</strong>
               </div>
               <div className="pub-meta-cell">
                 <span>{isZh ? "超期续存费率" : "Extended Storage Rate"}</span>
-                <strong>{isZh ? "到期前按公开价目表逐件展示续费标准（当前演示价：$0.25/件/天）" : "Quoted per item before renewal (active demo schedule: $0.25 / item / day)"}</strong>
+                <strong>{isZh ? "续存前核对逐件费用和延长后的到期日" : "Review the per-item fee and new expiry date before renewal"}</strong>
               </div>
               <div className="pub-meta-cell">
                 <span>{isZh ? "保管链路审计" : "Chain of Custody"}</span>
@@ -582,7 +587,7 @@ export function PublicServicesOverview() {
         <div className="pub-section-head" style={{ marginBottom: 16 }}>
           <div>
             <p className="pub-eyebrow">{isZh ? "06 · 实时服装检验服务套餐" : "06 · ACTIVE APPAREL PACKAGES"}</p>
-            <h2 id="packages-heading">{isZh ? "当前开放预约的服务方案与模板目录" : <>Available Service Packages &amp; Templates</>}</h2>
+            <h2 id="packages-heading">{isZh ? "服务方案与检验模板预览" : <>Services &amp; Checklist Previews</>}</h2>
             <p className="pub-lead" style={{ fontSize: 14.5 }}>
               {isZh ? "实时读取服务端已核准发布的服务目录。按需选用通用服装全检套餐或专项精细量尺模板。" : "Pulled live from QC Warehouse’s published service catalog. Choose a general apparel package or a dedicated subcategory template with tailored measurement landmarks."}
             </p>
@@ -595,7 +600,7 @@ export function PublicServicesOverview() {
         {hasDemoRates && (
           <div className="line-note warning" style={{ marginBottom: 18 }}>
             <strong>{isZh ? "服务价目提示：" : "Active catalog notice:"}</strong>{" "}
-            {isZh ? "当前公开套餐仍带有预发布/演示参考价标记；您提交委托并确认报价后，价格将在 Stripe 支付前完成锁定。" : "Current packages carry pre-launch / demo pricing metadata from the active server schedule. Confirmed order quotes lock your exact rate before payment."}
+            {isZh ? "当前仅展示演练参考价，并非正式报价。请勿根据估价寄件。" : "Preview rates are illustrative, not a commercial quote. Do not ship based on an estimate."}
           </div>
         )}
 
@@ -612,7 +617,7 @@ export function PublicServicesOverview() {
           <div className="pub-package-group">
             <div className="pub-package-group-head">
               <h3>{isZh ? "逐件实物商品质检套餐" : "Piece-by-Piece Product Inspection Packages"}</h3>
-              <span className="small muted">{isZh ? "按件计费 · 线上支持 1–100 件自助委托" : "Priced per physical item · 1–100 items self-serve"}</span>
+              <span className="small muted">{limit}</span>
             </div>
             <div className="pub-package-list">
               {inspOffers.map((o) => <PackageCard key={o.offer_id} offer={o} />)}
@@ -623,8 +628,8 @@ export function PublicServicesOverview() {
         {compOffers.length > 0 && (
           <div className="pub-package-group">
             <div className="pub-package-group-head">
-              <h3>{isZh ? "同台供应商样品横向对比套餐" : "Side-by-Side Sample Comparison Packages"}</h3>
-              <span className="small muted">{isZh ? "按组固定计费 · 2 或 3 件同等品类样品" : "Priced per comparison group · 2 or 3 comparable items"}</span>
+              <h3>{isZh ? "供应商样品对比模板" : "Sample Comparison Checklists"}</h3>
+              <span className="small muted">{comparisonLimit}</span>
             </div>
             <div className="pub-package-list">
               {compOffers.map((o) => <PackageCard key={o.offer_id} offer={o} />)}
@@ -674,11 +679,11 @@ export function PublicServicesOverview() {
             </p>
           </details>
           <details className="faq-item">
-            <summary>{isZh ? "超过 100 件货品或非列表服装款式该如何委托？" : "What if I need to inspect more than 100 items or an unlisted garment type?"}</summary>
+            <summary>{isZh ? "大批量货品或未列出的款式如何询价？" : "How do I request a quote for large batches or unlisted garments?"}</summary>
             <p>
               {isZh
-                ? "101–300 件区间草稿单将自动转入人工工位排期核价，在确认工期与价格前不会扣款。更大批量或特殊自定义检查项，欢迎在寄件前通过在线联系页向运营团队确认可行性。"
-                : "Draft orders between 101 and 300 items automatically route to a manual staff quote so our receiving center can confirm bench turnaround before you pay. For larger volumes or custom checkpoints, contact our team before shipping parcels."}
+                ? "请先选择商品、件数和检验项目。若超出当前报价范围，请通过联系页提交询价，确认费用与工期后再安排寄件。"
+                : "Choose the garment, quantity and checks. If instant pricing is unavailable, request a quote on the contact page and confirm timing and cost before shipping."}
             </p>
           </details>
         </div>
@@ -690,7 +695,7 @@ export function PublicServicesOverview() {
           <p>{isZh ? "几分钟内配置检验清单并获取永久中国收件码；如有特殊批量或客制核查需求，也可以先与我们的服务团队确认。" : "Configure your scope in minutes, get your permanent China receiving code, or ask our team to confirm checkpoint feasibility before you order from your supplier."}</p>
         </div>
         <div className="pub-cta-actions">
-          <Link className="button primary" href="/orders/new">{isZh ? "发起质检委托 →" : "Start an Inspection →"}</Link>
+          <Link className="button primary" href={hrefFor("/pricing#pricing-calculator")}>{isZh ? "选择服务并估价 →" : "Configure an estimate →"}</Link>
           <Link className="button pub-btn-ghost" href={hrefFor("/contact?topic=scope")}>{isZh ? "咨询定制检验范围" : "Ask About Custom Scope"}</Link>
         </div>
       </div>
@@ -710,21 +715,21 @@ const SERVICE_HERO_CONFIG = {
     imageAlt: "QC Warehouse inspector wearing white cotton gloves measuring a slate-blue cotton sweatshirt with a yellow metric tape and sample card",
     ratioClass: "",
     idealFor: "Detailed sample checks (1–3 prototypes) and small-batch inventory screening (10–100+ pcs) before international shipping.",
-    quantities: "1–100 items self-serve online · 101–300 items via manual staff capacity quote.",
+    quantities: "Quantity and amount limits depend on the product and current price book.",
     method: "Individual item check-in, unstrained flat-lay metric tape measurements (0.1 cm precision + two-pass re-checks), digital garment weight, and zone-by-zone visual workmanship scan.",
     distinction: "Unlike Sample Comparison, each item is evaluated individually rather than grouped into a 2–3 supplier comparison matrix.",
   },
   compare: {
     eyebrow: "SERVICE DETAIL · SIDE-BY-SIDE EVALUATION",
-    title: "Supplier Sample Comparison Service (2–3 Items)",
+    title: "Supplier Sample Comparison Service",
     lead: "Evaluating multiple 1688, Alibaba, or direct factories? Ship 2 or 3 comparable apparel samples to our studio so we can measure, weigh, and photograph them together under identical conditions.",
     image: "/marketing/service-three-samples.webp",
     imageAlt: "Overhead studio photo comparing three candidate factory T-shirt samples laid flat under neutral studio lighting beside a caliper and metric tape",
     ratioClass: "",
     idealFor: "Founders and buyers choosing between 2–3 candidate manufacturers before placing bulk deposits or custom label runs.",
-    quantities: "2 or 3 comparable items from the same product category per comparison package.",
+    quantities: "Compare at least two samples in the same category. Use the estimator to check your group size.",
     method: "Synchronized overhead group photography, identical flat-lay tape placement across every sample, digital gram weight comparison, and collar/seam macro documentation.",
-    distinction: "Priced per 2- or 3-item comparison group with a unified delta table. We record objective physical differences; you make the commercial supplier selection.",
+    distinction: "The group fee depends on the number of samples and the selected checks. You receive a single comparison table. We record objective physical differences; you make the commercial supplier selection.",
   },
   reference_match: {
     eyebrow: "SERVICE DETAIL · BENCHMARK CONSISTENCY",
@@ -758,16 +763,16 @@ export function PublicServiceDetail({
     inspection: {
       eyebrow: "服务详情 · 单件首样与中小批量全检",
       idealFor: "1–3 件开发打样深度核验，以及 10–100+ 件海外发货前小批成衣全检。",
-      quantities: "线上支持 1–100 件自助下单 · 101–300 件转人工确认仓内产能与工期报价。",
+      quantities: "数量与金额限制取决于当前价目表及商品。",
       method: "单件贴码建档、无拉伸平铺米尺实测（精度 0.1 cm + 异常自动两遍复测）、整件称重及分区工艺检查。",
       distinction: "与多厂对比不同，按您的质检模板逐件核查到仓每一件实物，而非合并为 2–3 家比较表。",
     },
     compare: {
       eyebrow: "服务详情 · 同台横向对比选厂",
       idealFor: "在大货打款或定制主唛前，在 2–3 家 1688/阿里候选工厂间选型。",
-      quantities: "每组固定 2 件或 3 件同等品类可比样品。",
+      quantities: "每组至少 2 件可比样品，能否自助报价以本次估价为准。",
       method: "统一光源俯拍同框组图、完全一致的量尺基准点、电子天平整件克重与领口/车缝特写对比。",
-      distinction: "按 2 或 3 件对比组固定收费并输出一张差值矩阵；我们仅提供物理数据，由您作商业选厂决策。",
+      distinction: "根据同组样品件数和检验项目计费，提供一张差值对照表；我们仅提供物理数据，由您作商业选厂决策。",
     },
     reference_match: {
       eyebrow: "服务详情 · 复购一致性标杆对标",
@@ -779,13 +784,13 @@ export function PublicServiceDetail({
   }[serviceCode];
   const fallbackBreadcrumbTitle = {
     inspection: "中国仓实物逐件质检（1–100+ 件）",
-    compare: "供应商样品同台横向对比（2–3 件组）",
+    compare: "供应商样品同台横向对比",
     reference_match: "标杆确认样封存与复购来料比对",
   }[serviceCode];
   const zhMetaTitle = (code: typeof serviceCode) =>
     ({
       inspection: "中国仓实物逐件质检（1–100+ 件）",
-      compare: "供应商样品同台横向对比（2–3 件组）",
+      compare: "供应商样品同台横向对比",
       reference_match: "标杆确认样封存与复购来料比对",
     })[code];
   const zhMetaLead = (code: typeof serviceCode) =>
@@ -825,7 +830,7 @@ export function PublicServiceDetail({
                 className="button primary"
                 href={publicEstimateHref(locale,serviceCode,data?.pricing_examples?.[serviceCode])}
               >
-                {isZh ? "创建该类服务订单 →" : "Start This Service →"}
+                {isZh ? "选择服务并估价 →" : "Configure an estimate →"}
               </Link>
               <Link className="button" href={hrefFor("/report-guide")}>
                 {isZh ? "查看样板报告" : "View Sample Report"}
@@ -862,7 +867,9 @@ export function PublicServiceDetail({
             </div>
             <div className="pub-meta-cell">
               <span>{isZh ? "支持件数" : "Supported Quantity"}</span>
-              <strong>{isZh ? zhConfigSpec.quantities : cfg.quantities}</strong>
+              <strong>{serviceCode === "inspection" ? withRateExamples(data,error,locale).limit
+                : serviceCode === "compare" ? withRateExamples(data,error,locale).comparisonLimit
+                : isZh ? zhConfigSpec.quantities : cfg.quantities}</strong>
             </div>
             <div className="pub-meta-cell">
               <span>{isZh ? "工位检查方式" : "Bench Method"}</span>
@@ -893,8 +900,8 @@ export function PublicServiceDetail({
                 </figure>
                 <p className="small" style={{ margin: 0, color: "#42566e", lineHeight: 1.55 }}>
                   {isZh
-                    ? "批准封存的标杆确认样将装入带防拆封签与独立条码的保护袋，统一归档于专属恒温样品档案库（转入后默认含 90 天活跃留样期，到期前按公开价目表按件展示续期方案）。每次比对核验后均重新加封归位。"
-                    : "Approved Golden Samples stay sealed inside tamper-evident protective garment bags in our dedicated reference sample archive room (90-day active Golden Sample retention window upon conversion; extensions are quoted per item from the active storage schedule before renewal). After each comparison, the reference unit is resealed and logged back into the archive."}
+                    ? "批准封存的标杆确认样将装入带防拆封签与独立条码的保护袋，统一归档于专属恒温样品档案库（留样期限以确认样合同为准，续期前核对费用与新到期日）。每次比对核验后均重新加封归位。"
+                    : "Approved Golden Samples stay sealed inside tamper-evident protective garment bags in our dedicated reference sample archive room (see your agreement for retention dates and renewal terms). After each comparison, the reference unit is resealed and logged back into the archive."}
                 </p>
               </>
             ) : (
@@ -1146,22 +1153,22 @@ export function PublicCategories() {
       <section className="pub-page-hero">
         <div className="pub-page-hero-split">
           <div>
-            <p className="pub-eyebrow">{isZh ? "支持品类目录 · 当前正式开放服装类目" : "SUPPORTED MERCHANDISE · WHAT CAN YOU INSPECT TODAY?"}</p>
+            <p className="pub-eyebrow">{isZh ? "品类目录 · 服装检验模板" : "SUPPORTED MERCHANDISE · WHAT CAN YOU INSPECT TODAY?"}</p>
             <h1>{isZh ? "目前正式开放哪些品类的独立检验？" : "What Products Can You Inspect Today?"}</h1>
             <p style={{ marginBottom: 18 }}>
               {isZh ? (
                 <>
-                  <strong>服装（Apparel）为当前正式开放下单品类。</strong> 我们坚持只有专用检验模板、拍摄光源与平铺量尺基准经过验证并获批后才允许公开下单；尚未开放的类目严禁擅自寄仓且不可线上结账。
+                  <strong>以下为服装检验示例，具体款式和服务请在估价器内核对。</strong> 我们坚持只有专用检验模板、拍摄光源与平铺量尺基准经过验证并获批后才允许公开下单；尚未开放的类目严禁擅自寄仓且不可线上结账。
                 </>
               ) : (
                 <>
-                  <strong>Apparel is open for orders today.</strong> Rather than claiming generic checks on every category, QC Warehouse launches a category only after dedicated templates, lighting, and flat-lay measurement benchmarks are active on our bench.
+                  <strong>Check the estimator for currently listed garments and services.</strong> Rather than claiming generic checks on every category, QC Warehouse launches a category only after dedicated templates, lighting, and flat-lay measurement benchmarks are active on our bench.
                 </>
               )}
             </p>
             <div className="row flexwrap" style={{ gap: 10 }}>
-              <Link className="button primary" href="/orders/new">
-                {isZh ? "发起服装质检委托 →" : "Start Apparel Inspection →"}
+              <Link className="button primary" href={hrefFor("/pricing#pricing-calculator")}>
+                {isZh ? "选择服务并估价 →" : "Configure an estimate →"}
               </Link>
               <Link className="button" href={hrefFor("/report-guide")}>
                 {isZh ? "查看服装样板报告" : "View Sample Apparel Report"}
@@ -1170,16 +1177,17 @@ export function PublicCategories() {
           </div>
           <div className="pub-meta-grid" style={{ margin: 0 }}>
             <div className="pub-meta-cell">
-              <span>{isZh ? "已开放主力品类" : "Live Category"}</span>
-              <strong>{isZh ? "服装全系 · 4 大模板线" : "Apparel · 4 Template Tracks"}</strong>
+              <span>{isZh ? "公开商品目录" : "Public Catalog"}</span>
+              <strong>{!data || error ? (isZh ? "尚未确认" : "Not confirmed") :
+                (isZh ? `${products.length} 种已发布商品` : `${products.length} listed product types`)}</strong>
             </div>
             <div className="pub-meta-cell">
               <span>{isZh ? "实测计量标准" : "Measurement Standard"}</span>
               <strong>{isZh ? "校准平铺米尺 (0.1 cm)" : "Flat-Lay Metric Tape (0.1 cm)"}</strong>
             </div>
             <div className="pub-meta-cell">
-              <span>{isZh ? "支持服务数量" : "Inspection Scope"}</span>
-              <strong>{isZh ? "1–100+ 逐件 · 2–3 件对比" : "1–100+ Units · 2–3 Sample Compare"}</strong>
+              <span>{isZh ? "可比样品数量" : "Comparison Quantity"}</span>
+              <strong>{withRateExamples(data,error,locale).comparisonLimit}</strong>
             </div>
             <div className="pub-meta-cell">
               <span>{isZh ? "规划中待开放类目" : "Roadmap Categories"}</span>
@@ -1196,7 +1204,7 @@ export function PublicCategories() {
         </div>
       )}
 
-      {/* Primary Live Category: Apparel */}
+      {/* Primary Public Catalog: Apparel */}
       <section className="pub-apparel-spotlight" aria-labelledby="apparel-live-heading">
         <div className="pub-apparel-spotlight-head">
           <div>
@@ -1209,15 +1217,15 @@ export function PublicCategories() {
             </h2>
             <p className="pub-lead" style={{ fontSize: 14.5, marginBottom: 16 }}>
               {isZh
-                ? "全面覆盖逐件实物查验（1–100+ 件）、供应商样品同组对比（2–3 件）与标杆确认样比对。点击下方对应成衣分类即可预选专属量尺检查模板。"
-                : "Available across Product Inspection (1–100+ items), Sample Comparison (2–3 items), and Golden Sample Matching. Select your garment type below to pre-select the matching checklist template."}
+                ? "下方列出常见款式和对应量尺方法。选择已上架商品查看适用服务、可选检查及估价。"
+                : "Review typical garments and measurement methods below. Select a listed product to check available services, options and prices."}
             </p>
             <div className="row flexwrap" style={{ gap: 10 }}>
               <Link
                 className="button primary"
                 href={publicEstimateHref(locale,"inspection")}
               >
-                {isZh ? "开始服装委托 →" : "Start Apparel Inspection →"}
+                {isZh ? "选择服务并估价 →" : "Configure an estimate →"}
               </Link>
               <Link className="button" href={hrefFor("/catalog#packages")}>
                 {isZh ? "对比服装服务套餐" : "Compare Apparel Packages"}
@@ -1263,9 +1271,9 @@ export function PublicCategories() {
                 <div className="row flexwrap" style={{ gap: 8, marginTop: "auto", paddingTop: 6 }}>
                   <Link
                     className="button primary sm"
-                    href={publicEstimateHref(locale,"inspection",undefined,track.offer)}
+                    href={track.offer && !error ? publicEstimateHref(locale,"inspection",undefined,track.offer) : hrefFor("/contact?topic=quote")}
                   >
-                    {isZh ? "预约此成衣模板 →" : "Inspect This Garment Type →"}
+                    {track.offer && !error ? (isZh ? "选择此款估价 →" : "Estimate this style →") : (isZh ? "咨询适用范围 →" : "Ask about scope →")}
                   </Link>
                   {diagramObj && (
                     <button
@@ -1609,8 +1617,8 @@ export function PublicHowItWorks() {
             </p>
           </div>
           <div className="row flexwrap" style={{ gap: 10 }}>
-            <Link className="button primary" href="/orders/new">
-              {isZh ? "立即创建委托 →" : "Create an Inspection →"}
+            <Link className="button primary" href={hrefFor("/pricing#pricing-calculator")}>
+              {isZh ? "选择服务并估价 →" : "Configure an estimate →"}
             </Link>
             <Link className="button" href={hrefFor("/report-guide")}>
               {isZh ? "查看样板报告" : "See Sample Report"}
@@ -1825,7 +1833,7 @@ export function PublicHowItWorks() {
           <p>{isZh ? "两分钟内完成账号注册，立即获取仓址与专属码，仅在正式确认质检委托范围后才产生服务费用。" : "Sign up in under two minutes, view your dedicated warehouse address, and pay inspection fees only when you confirm an order scope."}</p>
         </div>
         <div className="pub-cta-actions">
-          <Link className="button primary" href="/orders/new">{isZh ? "立即开始 →" : "Create Account & Start →"}</Link>
+          <Link className="button primary" href={hrefFor("/pricing#pricing-calculator")}>{isZh ? "选择服务并估价 →" : "Configure an estimate →"}</Link>
           <Link className="button pub-btn-ghost" href={hrefFor("/faq")}>{isZh ? "阅读常见问题" : "Read Buyer FAQ"}</Link>
         </div>
       </div>
@@ -1841,7 +1849,7 @@ export function PublicPricing() {
   const isZh = locale === "zh-CN";
   const hrefFor = (base: string) => localizePublicPath(base, locale);
   const { data, error, reload } = useLoad("/catalog?examples=1");
-  const { rate, estimate, hasDemoRates } = withRateExamples(data,error,locale);
+  const { rate, estimate, limit, comparisonLimit, hasDemoRates } = withRateExamples(data,error,locale);
 
   return (
     <>
@@ -1862,8 +1870,8 @@ export function PublicPricing() {
                 : "QC Warehouse charges a clear, upfront fee for physical inspection or sample comparison—with zero subscription fees. Because we don't source or sell products, our findings stay independent from your suppliers. Post-inspection domestic courier shipping and extended storage are billed separately only when you request them."}
             </p>
             <div className="row flexwrap" style={{ gap: 10 }}>
-              <Link className="button primary" href="/orders/new">
-                {isZh ? "开始下单委托 →" : "Start an Inspection →"}
+              <Link className="button primary" href={hrefFor("/pricing#pricing-calculator")}>
+                {isZh ? "选择服务并估价 →" : "Configure an estimate →"}
               </Link>
               <a className="button" href="#pricing-calculator">
                 {isZh ? "在线费用试算" : "Estimate Order Cost"}
@@ -1888,9 +1896,7 @@ export function PublicPricing() {
             </div>
             <div className="pub-meta-cell">
               <span>{isZh ? "线上自助下单支持" : "Online Self-Service"}</span>
-              <strong>{data?.pricing_catalog?.max_online_quantity != null
-                ? (isZh ? `最多 ${data.pricing_catalog.max_online_quantity} 件，视品类而定` : `Up to ${data.pricing_catalog.max_online_quantity} items, by product type`)
-                : (isZh ? "以实时估价为准" : "Check the estimator")}</strong>
+              <strong>{limit}</strong>
             </div>
           </div>
         </div>
@@ -1942,7 +1948,7 @@ export function PublicPricing() {
 
         <section className="pub-pillar">
           <div className="pub-pillar-body">
-            <span className="pub-eyebrow" style={{ marginBottom: 0 }}>{isZh ? "按对比组固定计费" : "BILLED PER COMPARISON SET"}</span>
+            <span className="pub-eyebrow" style={{ marginBottom: 0 }}>{isZh ? "按对比组计费" : "BILLED PER COMPARISON SET"}</span>
             <div className="pub-pillar-top">
               <h3>{isZh ? "供应商样品对比" : "Sample Comparison"}</h3>
               <span className="pub-price-chip">{rate("compare")}</span>
@@ -1951,6 +1957,7 @@ export function PublicPricing() {
               {isZh
                 ? "对比费用按同组样品件数和选定项目计算。可查看统一对照图与尺寸差值。"
                 : "The group fee depends on the number of samples and selected checks. Compare photos and measurements side by side."}
+              <br />{comparisonLimit}
             </p>
             <div className="pub-pillar-foot">
               <Link className="button sm" href={hrefFor("/services/compare")}>{isZh ? "服务范围 →" : "Service scope →"}</Link>
@@ -1993,7 +2000,7 @@ export function PublicPricing() {
       <section className="pub-surface-box pub-block" id="pricing-calculator" aria-labelledby="calc-heading">
         <div>
           <p className="pub-eyebrow">{isZh ? "服务端同源统一计费引擎试算" : "SERVER-CONSISTENT UNIFIED FEE ESTIMATOR"}</p>
-          <h2 id="calc-heading" className="pub-h2">{isZh ? "免登录模块化质检费用实时估算" : "Estimate Your Exact Inspection Fee"}</h2>
+          <h2 id="calc-heading" className="pub-h2">{isZh ? "免登录模块化质检费用实时估算" : "Estimate Your Inspection Fee"}</h2>
           <p className="pub-lead" style={{ fontSize: 14 }}>
             {isZh
               ? "采用与后台试算、客户草稿及正式结算完全一致的统一价格内核、模块依赖与抽检覆盖规则；支持保存匿名草稿并在登录后认领。"
@@ -2001,10 +2008,13 @@ export function PublicPricing() {
           </p>
         </div>
 
-        <PublicModularEstimator
-          knowledgeCatalog={data?.knowledge_catalog}
-          pricingCatalog={data?.pricing_catalog ?? null}
-        />
+        {data ? <PublicModularEstimator
+          knowledgeCatalog={data.knowledge_catalog}
+          pricingCatalog={error ? null : data.pricing_catalog ?? null}
+          intake={estimateIntake(error ? null : data.pricing_examples)}
+        /> : error ? <button type="button" className="button" onClick={reload}>
+          {isZh ? "重新加载估价器" : "Retry loading estimator"}
+        </button> : <p role="status">{isZh ? "正在读取商品和价格…" : "Loading products and prices…"}</p>}
       </section>
 
       {/* Complete Included vs Extra Cost Breakdown */}
@@ -2030,7 +2040,7 @@ export function PublicPricing() {
               <tr>
                 <td><strong>{isZh ? "1. 质检 / 对比基础服务费" : "1. Inspection / Comparison Fee"}</strong></td>
                 <td>{isZh ? "确认委单时（仓内动工查验前）" : "At order confirmation (before bench work starts)"}</td>
-                <td>{isZh ? "按公开目录中的单件、对比组或来料比对次核收" : "Per item, per 2–3 item set, or per reference match from active catalog"}</td>
+                <td>{isZh ? "按公开目录中的单件、对比组或来料比对次核收" : "Per item, per comparison group or per reference match"}</td>
                 <td>{isZh ? "到仓点收、单件贴标、模板实测、量尺与瑕疵实图、QA 复核、在线定版报告及 PDF 与基础看护期" : <>Parcel check-in, barcode tagging, approved template checks, measurement &amp; defect photos, QA review, online report + PDF, and initial post-report custody window</>}</td>
               </tr>
               <tr>
@@ -2086,7 +2096,7 @@ export function PublicPricing() {
                 [
                   "1. Inspection / Comparison Fee",
                   "At order confirmation (before bench work starts)",
-                  "Per item, per 2–3 item set, or per reference match from active catalog",
+                  "Per item, per comparison group or per reference match",
                   "Parcel check-in, barcode tagging, approved template checks, measurement & defect photos, QA review, online report + PDF, and initial post-report custody window",
                 ],
                 [
@@ -2264,11 +2274,11 @@ export function PublicPricing() {
             </p>
           </details>
           <details className="faq-item">
-            <summary>{isZh ? "101–300 件范围订单怎样计费？" : "How are orders of 101–300 items billed?"}</summary>
+            <summary>{isZh ? "超出线上报价范围时如何处理？" : "What if my order exceeds the online quote limit?"}</summary>
             <p>
               {isZh
-                ? "101–300 件订单会先以草稿单提交并暂不扣款，由仓库运营核实当前工位空闲与工期排班后给出正式人工确认报价。"
-                : "Draft orders between 101 and 300 units save without payment first so our operations desk can confirm bench capacity and issue a manual quote before you pay."}
+                ? "估价器会提示需要人工报价。保存草稿不会自动提交询价，请通过联系页发送需求，等待团队确认价格和工期。"
+                : "The estimator flags requests that need manual pricing. Saving a draft does not submit an inquiry. Use the contact page to request a price and turnaround time."}
             </p>
           </details>
         </div>
@@ -2278,10 +2288,10 @@ export function PublicPricing() {
       <div className="pub-cta-banner">
         <div>
           <h2>{isZh ? "准备好锁定本次质检报价或咨询批量排期了吗？" : "Ready to Lock Your Inspection Quote or Estimate a Custom Batch?"}</h2>
-          <p>{isZh ? "在上方挑选适用方案立即在线配置委托，或针对多箱中小批量货物联系运营团队核定人工工期与报价。" : "Select any active package above to configure your order online, or message our operations team if you are planning a multi-carton small-batch shipment."}</p>
+          <p>{isZh ? "在上方选择商品和检测项目试算费用，或联系运营团队核定特殊范围和工期。" : "Select your product and checks above to estimate fees, or contact us for custom scope and timing."}</p>
         </div>
         <div className="pub-cta-actions">
-          <Link className="button primary" href="/orders/new">{isZh ? "开始质检委托 →" : "Start an Inspection →"}</Link>
+          <Link className="button primary" href={hrefFor("/pricing#pricing-calculator")}>{isZh ? "选择服务并估价 →" : "Configure an estimate →"}</Link>
           <Link className="button pub-btn-ghost" href={hrefFor("/contact?topic=quote")}>{isZh ? "申请人工大单报价" : "Request Custom Batch Quote"}</Link>
         </div>
       </div>
@@ -2386,8 +2396,8 @@ export function PublicLegal({ path }: { path: string }) {
                 : "Every customer order records the exact policy version accepted at checkout so historical terms and report scope notices remain auditable."}
             </p>
           </div>
-          <Link className="button sm" href="/orders/new">
-            {isZh ? "开始下单质检 →" : "Start an Inspection →"}
+          <Link className="button sm" href={hrefFor("/pricing#pricing-calculator")}>
+            {isZh ? "选择服务并估价 →" : "Configure an estimate →"}
           </Link>
         </div>
       </section>

@@ -8,6 +8,8 @@ import { useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { localizePublicPath } from "../packages/core/locale-contract";
 import { useLocale } from "./i18n-client";
+import { createEstimateHandoff, estimateEntry } from "./public-estimate-entry";
+import { canReviewEstimate, comparisonQuantity, type EstimateIntake } from "./public-pricing-display";
 
 function csrfHeaders(): Record<string, string> {
   if (typeof document === "undefined") return {};
@@ -148,6 +150,7 @@ type EstimateGroupOut = {
 };
 
 type EstimateResponse = {
+  book_version_id: string | null;
   status: "priced" | "sandbox_priced" | "manual_quote_required" | "unavailable" | "no_published_pricing";
   book_version: number | null;
   business_approved: boolean;
@@ -180,9 +183,45 @@ type StoredDraftPointer = {
   draft_token: string;
   draft_id: string;
   expires_at: string;
+  entry?: string;
 };
 
+type PriceChange = {
+  savedVersion: number | null; savedCents: number | null;
+  currentVersion: number | null; currentCents: number | null;
+};
+type RecoverableInput = {
+  mode: "quick" | "advanced"; groups: EstimatorGroupDraft[]; promo_codes: string[];
+};
+
+const transfer = createEstimateHandoff<{
+  expired: RecoverableInput | null;
+  priceChange: PriceChange | null;
+  groups: EstimatorGroupDraft[];
+  mode: "quick" | "advanced";
+  promoCodes: string[];
+  promoInput: string;
+  draftId?: string;
+  batchModuleCode: string;
+  undoTrash: { index: number; group: EstimatorGroupDraft } | null;
+}>();
+
 const STORAGE_KEY = "qcw_anon_estimate_v1";
+
+function savedPointer(): StoredDraftPointer | null {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const saved = JSON.parse(raw) as StoredDraftPointer;
+    return /^[A-Za-z0-9_-]{32,128}$/.test(saved?.draft_token) && typeof saved.draft_id === "string" ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function forgetPointer(pointer: StoredDraftPointer) {
+  if (savedPointer()?.draft_token === pointer.draft_token) window.localStorage.removeItem(STORAGE_KEY);
+}
 
 function newGroupId(): string {
   return `grp_${Math.random().toString(36).slice(2, 8)}`;
@@ -193,7 +232,7 @@ function makeDefaultGroup(productCode = "t_shirt", qty = 10, service: "inspectio
     group_id: newGroupId(),
     service_type: service,
     product_type_code: productCode,
-    base_qty: service === "compare" ? Math.max(2, Math.min(10, qty)) : qty,
+    base_qty: service === "compare" ? Math.max(2, qty) : qty,
     preset: "basic",
     modules: [],
     has_existing_golden_sample: false,
@@ -230,14 +269,16 @@ function billingUnitLabel(unit: string, isZh: boolean): string {
 export function PublicModularEstimator({
   knowledgeCatalog,
   pricingCatalog,
+  intake,
 }: {
+  intake: EstimateIntake;
   knowledgeCatalog?: PublicEstimatorKnowledgeCatalog;
   pricingCatalog?: PublicEstimatorPricingCatalog;
 }) {
   const { locale } = useLocale();
   const isZh = locale === "zh-CN";
   const hrefFor = (base: string) => localizePublicPath(base, locale);
-  const searchParams = useSearchParams();
+  const entry = estimateEntry(useSearchParams()).toString();
 
   const productTypes = useMemo(() => knowledgeCatalog?.product_types ?? [], [knowledgeCatalog]);
   const knowledgeModules = useMemo(() => knowledgeCatalog?.modules ?? [], [knowledgeCatalog]);
@@ -266,106 +307,122 @@ export function PublicModularEstimator({
   const [draftPointer, setDraftPointer] = useState<StoredDraftPointer | null>(null);
   const [draftBusy, setDraftBusy] = useState(false);
   const [draftNotice, setDraftNotice] = useState<string | null>(null);
-  const [priceChangedBanner, setPriceChangedBanner] = useState<{
-    savedVersion: number | null;
-    savedCents: number | null;
-    currentVersion: number | null;
-    currentCents: number | null;
-  } | null>(null);
-  const [expiredRecoverable, setExpiredRecoverable] = useState<{
-    mode: "quick" | "advanced";
-    groups: EstimatorGroupDraft[];
-    promo_codes: string[];
-  } | null>(null);
+  const [priceChangedBanner, setPriceChangedBanner] = useState<PriceChange | null>(null);
+  const [expiredRecoverable, setExpiredRecoverable] = useState<RecoverableInput | null>(null);
 
   const requestSeqRef = useRef(0);
-  const initializedRef = useRef(false);
+  const initializedRef = useRef<string | null>(null);
+  const editEpoch = useRef(0);
 
-  // Initial URL param entry context + localStorage draft recovery (run once)
+  // Transfer only to the matching locale navigation, without adding quote
+  // amounts, private keys or form details to the URL.
   useEffect(() => {
-    if (initializedRef.current) return;
-    initializedRef.current = true;
+    function capture(event: Event) {
+      const target = (event as CustomEvent).detail?.locale;
+      if (target !== "en-US" && target !== "zh-CN") return;
+      transfer.stage(target, entry, {
+        groups, mode, promoCodes, promoInput, batchModuleCode, undoTrash, draftId: draftPointer?.draft_id,
+        expired: expiredRecoverable, priceChange: priceChangedBanner,
+      });
+    }
+    window.addEventListener("qcw:public-language-switch", capture);
+    return () => window.removeEventListener("qcw:public-language-switch", capture);
+  }, [entry, groups, mode, promoCodes, promoInput, batchModuleCode, undoTrash, draftPointer, expiredRecoverable, priceChangedBanner]);
 
-    const urlService = searchParams.get("service");
-    const urlPt = searchParams.get("product_type");
-    const urlQtyRaw = Number(searchParams.get("qty"));
-    const urlMode = searchParams.get("mode");
-    const hasSafeQueryContext = Boolean(urlService || urlPt || (Number.isInteger(urlQtyRaw) && urlQtyRaw > 0) || urlMode);
-
-    if (hasSafeQueryContext) {
-      const safeSvc: "inspection" | "compare" | "reference_match" =
-        urlService === "compare" || urlService === "reference_match" ? urlService : "inspection";
-      const safeQty = Number.isInteger(urlQtyRaw) && urlQtyRaw >= 1 && urlQtyRaw <= 5000 ? urlQtyRaw : safeSvc === "compare" ? 3 : 10;
-      const safePt = urlPt && /^[a-z0-9_]{2,80}$/.test(urlPt) ? urlPt : defaultPtCode;
-      if (urlMode === "advanced") setMode("advanced");
-      setGroups([makeDefaultGroup(safePt, safeQty, safeSvc)]);
+  useEffect(() => {
+    if (initializedRef.current === entry) return;
+    initializedRef.current = entry;
+    const epoch = ++editEpoch.current;
+    const restored = transfer.take(locale, entry);
+    const saved = savedPointer();
+    setDraftNotice(null);
+    setPriceChangedBanner(null);
+    setExpiredRecoverable(null);
+    setEstimate(null);
+    setDraftPointer(null);
+    if (restored) {
+      setGroups(restored.groups);
+      setMode(restored.mode);
+      setBatchModuleCode(restored.batchModuleCode);
+      setPromoCodes(restored.promoCodes);
+      setPromoInput(restored.promoInput);
+      setUndoTrash(restored.undoTrash);
+      if (saved && saved.draft_id === restored.draftId) {
+        setDraftPointer(saved);
+        setExpiredRecoverable(restored.expired);
+        setPriceChangedBanner(restored.priceChange);
+      }
       return;
     }
 
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as StoredDraftPointer;
-      if (!parsed?.draft_token) return;
-      setDraftPointer(parsed);
-      void (async () => {
-        try {
-          const res = await fetch(`/api/v1/public/estimate-drafts/${encodeURIComponent(parsed.draft_token)}`, {
-            credentials: "same-origin",
-            cache: "no-store",
-          });
-          if (res.status === 404 || res.status === 410) {
-            window.localStorage.removeItem(STORAGE_KEY);
-            setDraftPointer(null);
-            setDraftNotice(
-              res.status === 410
-                ? isZh
-                  ? "此前保存的匿名估价草稿已删除。"
-                  : "Previously saved anonymous estimate draft was removed."
-                : null,
-            );
-            return;
-          }
-          if (!res.ok) return;
-          const body = await res.json();
-          if (body.status === "expired" && body.recoverable_input?.service_groups) {
-            setExpiredRecoverable({
-              mode: body.recoverable_input.mode === "advanced" ? "advanced" : "quick",
-              groups: body.recoverable_input.service_groups,
-              promo_codes: Array.isArray(body.recoverable_input.promo_codes) ? body.recoverable_input.promo_codes : [],
-            });
-            return;
-          }
-          if (body.status === "active" && body.draft_payload?.service_groups) {
-            setMode(body.draft_payload.mode === "advanced" ? "advanced" : "quick");
-            setGroups(body.draft_payload.service_groups);
-            setPromoCodes(Array.isArray(body.draft_payload.promo_codes) ? body.draft_payload.promo_codes : []);
-            if (body.estimate) setEstimate(body.estimate);
-            if (body.price_changed) {
-              setPriceChangedBanner({
-                savedVersion: body.saved_book_version ?? null,
-                savedCents: body.saved_total_cents ?? null,
-                currentVersion: body.estimate?.book_version ?? null,
-                currentCents: body.estimate?.total_cents ?? null,
-              });
-            }
-          }
-        } catch {
-          // Non-fatal: keep live estimator usable
+    const params = new URLSearchParams(entry);
+    const urlService = params.get("service");
+    const service = urlService === "compare" || urlService === "reference_match" ? urlService : "inspection";
+    const qty = Number(params.get("qty")) || (service === "compare" ? 3 : 10);
+    setMode(params.get("mode") === "advanced" ? "advanced" : "quick");
+    setGroups([makeDefaultGroup(params.get("product_type") ?? defaultPtCode, qty, service)]);
+    setPromoCodes([]);
+    setPromoInput("");
+    setUndoTrash(null);
+    // Refreshing the entry where a draft was explicitly saved should restore
+    // that draft. A different service/product deep link starts a new selection.
+    if (!saved || (entry && saved.entry !== entry)) return;
+    const parsed = saved;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/v1/public/estimate-drafts/${encodeURIComponent(parsed.draft_token)}`, {
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+        if (epoch !== editEpoch.current || savedPointer()?.draft_token !== parsed.draft_token) return;
+        if (res.status === 404 || res.status === 410) {
+          forgetPointer(parsed);
+          setDraftPointer(null);
+          setDraftNotice(
+            res.status === 410
+              ? isZh
+                ? "此前保存的匿名估价草稿已删除。"
+                : "Previously saved anonymous estimate draft was removed."
+              : null,
+          );
+          return;
         }
-      })();
-    } catch {
-      // Ignore malformed storage
-    }
-  }, [defaultPtCode, isZh, searchParams]);
-
-  // Keep default product type synced when catalog loads if still untouched placeholder
-  useEffect(() => {
-    if (!productTypes.length) return;
-    setGroups((prev) =>
-      prev.map((g) => (ptByCode.has(g.product_type_code) ? g : { ...g, product_type_code: defaultPtCode })),
-    );
-  }, [defaultPtCode, productTypes.length, ptByCode]);
+        if (!res.ok) throw new Error("Draft lookup unavailable");
+        const body = await res.json();
+        if (epoch !== editEpoch.current || savedPointer()?.draft_token !== parsed.draft_token) return;
+        if (body.status === "claimed") {
+          forgetPointer(parsed);
+          return;
+        }
+        setDraftPointer(parsed);
+        if (body.status === "expired" && body.recoverable_input?.service_groups) {
+          setExpiredRecoverable({
+            mode: body.recoverable_input.mode === "advanced" ? "advanced" : "quick",
+            groups: body.recoverable_input.service_groups,
+            promo_codes: Array.isArray(body.recoverable_input.promo_codes) ? body.recoverable_input.promo_codes : [],
+          });
+          return;
+        }
+        if (body.status === "active" && body.draft_payload?.service_groups) {
+          setMode(body.draft_payload.mode === "advanced" ? "advanced" : "quick");
+          setGroups(body.draft_payload.service_groups);
+          setPromoCodes(Array.isArray(body.draft_payload.promo_codes) ? body.draft_payload.promo_codes : []);
+          if (body.price_changed) {
+            setPriceChangedBanner({
+              savedVersion: body.saved_book_version ?? null,
+              savedCents: body.saved_total_cents ?? null,
+              currentVersion: body.estimate?.book_version ?? null,
+              currentCents: body.estimate?.total_cents ?? null,
+            });
+          }
+        }
+      } catch {
+        if (epoch === editEpoch.current) setDraftNotice(isZh
+          ? "暂时无法恢复草稿。请稍后刷新，已保存的草稿仍保留。"
+          : "Draft recovery is unavailable. Refresh to retry; your saved draft is unchanged.");
+      }
+    })();
+  }, [entry, defaultPtCode, isZh, locale]);
 
   // Debounced server-side unified estimate fetch with AbortController + sequence guard
   useEffect(() => {
@@ -373,6 +430,7 @@ export function PublicModularEstimator({
     const seq = ++requestSeqRef.current;
     const controller = new AbortController();
     setEstimating(true);
+    setEstimate(null);
     setEstimateError(null);
 
     const timer = window.setTimeout(async () => {
@@ -391,7 +449,7 @@ export function PublicModularEstimator({
           }),
         });
         const body = await res.json().catch(() => null);
-        if (seq !== requestSeqRef.current) return;
+        if (controller.signal.aborted || seq !== requestSeqRef.current) return;
         if (!res.ok) {
           const msg = body?.error?.message ?? (isZh ? "估价服务暂不可用，您的输入已保留。" : "Estimate calculation failed; your inputs are preserved.");
           setEstimateError(msg);
@@ -530,147 +588,99 @@ export function PublicModularEstimator({
     );
   }
 
-  async function handleContinueWithDraft() {
+  const cartReview = !estimating && !estimateError && canReviewEstimate(intake, estimate);
+
+  async function saveEstimate(continueToCart: boolean) {
+    if (draftBusy || priceChangedBanner || expiredRecoverable || (continueToCart && !cartReview)) return;
     setDraftBusy(true);
     setDraftNotice(null);
+    const epoch = editEpoch.current;
+    const previous = savedPointer();
     try {
-      const payload = {
-        mode,
-        locale,
-        source_route: hrefFor("/pricing"),
-        service_groups: groups,
-        promo_codes: promoCodes,
-      };
-      if (draftPointer?.draft_token) {
-        const res = await fetch(`/api/v1/public/estimate-drafts/${encodeURIComponent(draftPointer.draft_token)}`, {
-          method: "PUT",
-          credentials: "same-origin",
-          headers: { "content-type": "application/json", ...csrfHeaders() },
-          body: JSON.stringify(payload),
-        });
-        if (res.ok) {
-          const body = await res.json();
-          const nextPtr: StoredDraftPointer = {
-            draft_token: draftPointer.draft_token,
-            draft_id: body.draft_id,
-            expires_at: body.expires_at,
-          };
-          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextPtr));
-          window.location.assign("/cart?claim_draft=1");
-          return;
-        }
-      }
-      const res = await fetch("/api/v1/public/estimate-drafts", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "content-type": "application/json", ...csrfHeaders() },
-        body: JSON.stringify(payload),
-      });
-      const body = await res.json().catch(() => null);
-      if (!res.ok || !body?.draft_token) {
-        setDraftNotice(body?.error?.message ?? (isZh ? "保存匿名估价草稿失败，当前配置已保留，请重试。" : "Could not save draft before handoff; your current inputs remain preserved."));
-        setDraftBusy(false);
+      if (draftPointer && draftPointer.draft_token !== previous?.draft_token) {
+        setDraftNotice(isZh ? "另一标签页已切换草稿。请先核对当前草稿再继续。" : "Another tab changed the saved draft. Check that draft before continuing.");
         return;
       }
-      const nextPtr: StoredDraftPointer = {
-        draft_token: body.draft_token,
-        draft_id: body.draft_id,
-        expires_at: body.expires_at,
-      };
-      setDraftPointer(nextPtr);
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextPtr));
-      window.location.assign("/cart?claim_draft=1");
-    } catch {
-      setDraftNotice(isZh ? "网络异常，未能保存交接草稿；当前配置已保留，请重试。" : "Network error while saving draft; your configuration remains preserved.");
-      setDraftBusy(false);
-    }
-  }
-
-  async function handleSaveDraft() {
-    setDraftBusy(true);
-    setDraftNotice(null);
-    try {
-      const payload = {
-        mode,
-        locale,
-        source_route: hrefFor("/pricing"),
-        service_groups: groups,
-        promo_codes: promoCodes,
-      };
-      if (draftPointer?.draft_token) {
-        const res = await fetch(`/api/v1/public/estimate-drafts/${encodeURIComponent(draftPointer.draft_token)}`, {
-          method: "PUT",
-          credentials: "same-origin",
-          headers: { "content-type": "application/json", ...csrfHeaders() },
-          body: JSON.stringify(payload),
-        });
-        if (res.ok) {
-          const body = await res.json();
-          const nextPtr = {
-            draft_token: draftPointer.draft_token,
-            draft_id: body.draft_id,
-            expires_at: body.expires_at,
-          };
-          setDraftPointer(nextPtr);
-          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextPtr));
-          if (body.estimate) setEstimate(body.estimate);
-          setDraftNotice(isZh ? `匿名草稿已更新（第 ${body.revision} 版，有效期至 ${String(body.expires_at).slice(0, 10)}）。` : `Anonymous draft updated (rev ${body.revision}, valid until ${String(body.expires_at).slice(0, 10)}).`);
-          setDraftBusy(false);
-          return;
-        }
-        if (res.status !== 404 && res.status !== 409 && res.status !== 410) {
-          const errBody = await res.json().catch(() => null);
-          setDraftNotice(errBody?.error?.message ?? (isZh ? "更新匿名草稿失败，请重试。" : "Failed to update anonymous draft; please retry."));
-          setDraftBusy(false);
-          return;
-        }
-      }
-      const res = await fetch("/api/v1/public/estimate-drafts", {
-        method: "POST",
+      const url = "/api/v1/public/estimate-drafts" +
+        (draftPointer ? "/" + encodeURIComponent(draftPointer.draft_token) : "");
+      const res = await fetch(url, {
+        method: draftPointer ? "PUT" : "POST",
         credentials: "same-origin",
         headers: { "content-type": "application/json", ...csrfHeaders() },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({mode, locale, source_route: hrefFor("/pricing"), service_groups: groups, promo_codes: promoCodes}),
       });
-      const body = await res.json();
+      const body = await res.json().catch(() => null);
       if (!res.ok) {
-        setDraftNotice(body?.error?.message ?? (isZh ? "保存草稿失败" : "Failed to save anonymous draft."));
-      } else {
-        const nextPtr: StoredDraftPointer = {
-          draft_token: body.draft_token,
-          draft_id: body.draft_id,
-          expires_at: body.expires_at,
-        };
-        setDraftPointer(nextPtr);
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextPtr));
-        if (body.estimate) setEstimate(body.estimate);
-        setExpiredRecoverable(null);
-        setDraftNotice(isZh ? `已生成匿名草稿（有效期至 ${String(body.expires_at).slice(0, 10)}），刷新页面不丢失。` : `Anonymous draft saved (expires ${String(body.expires_at).slice(0, 10)}); safe across refreshes.`);
+        // Never create a second draft as a silent fallback for a failed PUT.
+        if (draftPointer && [404, 409, 410].includes(res.status) &&
+          ["NOT_FOUND", "DRAFT_REVOKED", "DRAFT_EXPIRED", "DRAFT_NOT_EDITABLE"].includes(body?.error?.code)) {
+          forgetPointer(draftPointer);
+          setDraftPointer(null);
+          setDraftNotice(isZh ? "原草稿不再可编辑。当前输入已保留，可重新保存为新草稿。" : "This draft is no longer editable. Your inputs are preserved. Save again to create a new draft.");
+        } else {
+          setDraftNotice(body?.error?.message ?? (isZh ? "草稿保存失败，当前输入已保留。" : "Could not save this draft. Your inputs are preserved."));
+        }
+        return;
       }
+      const token = draftPointer?.draft_token ?? body?.draft_token;
+      if (!body?.draft_id || !token || !/^[A-Za-z0-9_-]{32,128}$/.test(token) ||
+        (draftPointer && body.draft_id !== draftPointer.draft_id)) throw new Error("Invalid draft response");
+      if (epoch !== editEpoch.current || previous?.draft_token !== savedPointer()?.draft_token) {
+        setDraftNotice(isZh ? "页面或另一标签页已切换草稿，未替换恢复入口。请核对后继续。" : "The saved selection changed. Review it before continuing; the recovery pointer was not replaced.");
+        return;
+      }
+      const next: StoredDraftPointer = {
+        draft_token: token, draft_id: body.draft_id, expires_at: body.expires_at, entry,
+      };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      setDraftPointer(next);
+      setExpiredRecoverable(null);
+      setPriceChangedBanner(null);
+      if (body.estimate) setEstimate(body.estimate);
+      if (estimate && body.estimate && (estimate.book_version_id !== body.estimate.book_version_id ||
+          estimate.total_cents !== body.estimate.total_cents)) {
+        // Saving cannot silently confirm a different price at handoff.
+        setPriceChangedBanner({
+          savedVersion: estimate.book_version, savedCents: estimate.total_cents,
+          currentVersion: body.estimate.book_version, currentCents: body.estimate.total_cents,
+        });
+        return;
+      }
+      if (continueToCart && canReviewEstimate(intake, body.estimate)) {
+        // Keep the secret only in this browser. The customer route owns the
+        // login / onboarding destination and explicit claim/merge choice.
+        window.location.assign("/cart?claim_draft=1");
+        return;
+      }
+      const date = String(body.expires_at).slice(0, 10);
+      setDraftNotice(continueToCart
+        ? (isZh ? "草稿已保存，报价状态已变。请查看最新估价后继续。" : "Draft saved. Pricing changed; check the latest estimate before continuing.")
+        : (isZh ? `匿名草稿已保存（第 ${body.revision} 版，有效期至 ${date}）。` : `Draft saved (revision ${body.revision}, valid until ${date}).`));
     } catch {
-      setDraftNotice(isZh ? "保存匿名草稿时网络异常，当前输入已保留。" : "Network error while saving draft; your current inputs remain intact.");
+      setDraftNotice(isZh ? "未能确认草稿保存。请检查网络和浏览器存储权限，当前输入已保留。" : "Could not confirm the save. Check connectivity and browser storage; your inputs are preserved.");
     } finally {
       setDraftBusy(false);
     }
   }
 
   async function handleClearDraft() {
+    if (!draftPointer || draftBusy) return;
     setDraftBusy(true);
     setDraftNotice(null);
     try {
-      if (draftPointer?.draft_token) {
-        await fetch(`/api/v1/public/estimate-drafts/${encodeURIComponent(draftPointer.draft_token)}`, {
-          method: "DELETE",
-          credentials: "same-origin",
-          headers: { ...csrfHeaders() },
-        });
-      }
-    } finally {
-      window.localStorage.removeItem(STORAGE_KEY);
+      const response = await fetch(`/api/v1/public/estimate-drafts/${encodeURIComponent(draftPointer.draft_token)}`, {
+        method: "DELETE", credentials: "same-origin", headers: csrfHeaders(),
+      });
+      if (!response.ok && response.status !== 404 && response.status !== 410) throw new Error("Draft deletion failed");
+      forgetPointer(draftPointer);
       setDraftPointer(null);
       setPriceChangedBanner(null);
       setExpiredRecoverable(null);
+      setDraftNotice(isZh ? "已清除已保存的匿名草稿。" : "Saved anonymous draft cleared.");
+    } catch {
+      setDraftNotice(isZh ? "未能确认清除草稿，请重试。" : "Could not confirm draft removal. Try again.");
+    } finally {
       setDraftBusy(false);
-      setDraftNotice(isZh ? "已清除已保存的匿名草稿令牌。" : "Saved anonymous draft token cleared.");
     }
   }
 
@@ -680,7 +690,7 @@ export function PublicModularEstimator({
     setGroups(expiredRecoverable.groups);
     setPromoCodes(expiredRecoverable.promo_codes);
     setExpiredRecoverable(null);
-    window.localStorage.removeItem(STORAGE_KEY);
+    if (draftPointer) forgetPointer(draftPointer);
     setDraftPointer(null);
     setDraftNotice(isZh ? "已恢复过期草稿的商品配置与数量，并按当前最新规则重新试算。" : "Expired draft inputs restored and recalculated against current pricing rules.");
   }
@@ -690,7 +700,9 @@ export function PublicModularEstimator({
   const totalQtySummary = estimate?.total_base_qty ?? groups.reduce((s, g) => s + g.base_qty, 0);
 
   return (
-    <div className="pub-est-shell">
+    <div className="pub-est-shell" aria-busy={draftBusy} inert={draftBusy}
+      onChangeCapture={() => { editEpoch.current++; }}
+      onClickCapture={() => { editEpoch.current++; }}>
       {/* Mode Switcher & Draft Status Strip */}
       <div className="pub-est-topbar">
         <div className="pub-filter-pills" role="tablist" aria-label={isZh ? "估价模式切换" : "Estimator mode"}>
@@ -715,7 +727,7 @@ export function PublicModularEstimator({
         </div>
 
         <div className="row flexwrap" style={{ gap: 8 }}>
-          <button type="button" className="button sm" disabled={draftBusy} onClick={handleSaveDraft}>
+          <button type="button" className="button sm" disabled={draftBusy || !!priceChangedBanner || !!expiredRecoverable} onClick={() => void saveEstimate(false)}>
             {draftPointer
               ? (isZh ? "更新匿名草稿" : "Update Saved Draft")
               : (isZh ? "保存匿名草稿" : "Save Estimate Draft")}
@@ -727,6 +739,13 @@ export function PublicModularEstimator({
           )}
         </div>
       </div>
+
+      {mode === "quick" && groups.length > 1 && (
+        <p className="line-note" role="status">
+          {isZh ? `已保留 ${groups.length} 组。快速模式只编辑第一组，合计包含全部组；切换到高级模式可逐组修改。`
+            : `All ${groups.length} groups are included in the total. Quick edits the first group; switch to Advanced to edit the others.`}
+        </p>
+      )}
 
       {expiredRecoverable && (
         <div className="line-note warning" style={{ marginBottom: 14 }}>
@@ -746,6 +765,9 @@ export function PublicModularEstimator({
           {isZh
             ? `保存时为 v${priceChangedBanner.savedVersion ?? "?"} (${fmtCurrency(priceChangedBanner.savedCents, estimate?.currency ?? "USD")})，当前已按 v${priceChangedBanner.currentVersion ?? "?"} 重新核算为 ${fmtCurrency(priceChangedBanner.currentCents, estimate?.currency ?? "USD")}。`
             : `Saved under v${priceChangedBanner.savedVersion ?? "?"} (${fmtCurrency(priceChangedBanner.savedCents, estimate?.currency ?? "USD")}); recalculated under v${priceChangedBanner.currentVersion ?? "?"} as ${fmtCurrency(priceChangedBanner.currentCents, estimate?.currency ?? "USD")}.`}
+          <button type="button" className="button sm" onClick={() => setPriceChangedBanner(null)}>
+            {isZh ? "已核对变化，继续试算" : "Review complete, continue estimating"}
+          </button>
         </div>
       )}
 
@@ -840,8 +862,8 @@ export function PublicModularEstimator({
                         })
                       }
                     >
-                      <option value="inspection">{isZh ? "实物逐件质检（1 至 100+ 件）" : "Product Inspection (1–100+ pcs)"}</option>
-                      <option value="compare">{isZh ? "供应商样品横向对比（2–10 件同组）" : "Sample Comparison (2–10 items)"}</option>
+                      <option value="inspection">{isZh ? "实物逐件质检" : "Product Inspection"}</option>
+                      <option value="compare">{isZh ? "供应商样品横向对比" : "Sample Comparison"}</option>
                       <option value="reference_match">{isZh ? "标杆确认样对照（需已有基准样）" : "Golden Sample Matching (Conditional)"}</option>
                     </select>
                   </div>
@@ -853,15 +875,14 @@ export function PublicModularEstimator({
                       value={grp.product_type_code}
                       onChange={(e) => updateGroup(idx, { product_type_code: e.target.value, structure_answers: undefined })}
                     >
-                      {productTypes.length === 0 ? (
-                        <option value={grp.product_type_code}>{grp.product_type_code}</option>
-                      ) : (
-                        productTypes.map((p) => (
+                      {!pt && <option disabled value={grp.product_type_code}>
+                        {isZh ? "请重新选择已上架的商品" : "Choose a listed product"}
+                      </option>}
+                      {productTypes.map((p) => (
                           <option key={p.code} value={p.code}>
                             {isZh ? `${p.group_name_zh} · ${p.name_zh}` : `${p.group_name_en} · ${p.name_en}`}
                           </option>
-                        ))
-                      )}
+                        ))}
                     </select>
                   </div>
                 </div>
@@ -883,6 +904,9 @@ export function PublicModularEstimator({
                           ? "委托件数"
                           : "Quantity (Physical Units)"}
                     </label>
+                    {grp.service_type === "compare" && <small>
+                      {comparisonQuantity(intake, pricingCatalog?.service_rules?.compare_max_online_items, isZh)}
+                    </small>}
                     <input
                       id={`qty-${grp.group_id}`}
                       type="number"
@@ -1181,7 +1205,7 @@ export function PublicModularEstimator({
             </div>
             <div style={{ fontSize: 13, color: "#bfd4ef", fontWeight: 650 }}>
               {isZh ? `共 ${totalQtySummary} 件实物` : `${totalQtySummary} physical unit(s)`}
-              {estimate && !estimate.business_approved && estimate.total_cents !== null && (
+              {estimate && (estimate.status === "sandbox_priced" || !estimate.business_approved) && estimate.total_cents !== null && (
                 <span> · {isZh ? "沙盒参考价（待营业批准）" : "Sandbox rate (pre-launch)"}</span>
               )}
             </div>
@@ -1271,18 +1295,20 @@ export function PublicModularEstimator({
             </>
           )}
 
+          {intake === "paused" && <p role="status">{isZh ? "暂时停止接收新单。可保存配置，不会提交订单。" : "New orders are paused. You can save your selections without placing an order."}</p>}
+          {intake === "unknown" && <p role="status">{isZh ? "暂时无法确认接单状态，可先保存估价草稿。" : "Order availability is unconfirmed. Save your draft to continue later."}</p>}
           <div style={{ display: "grid", gap: 8 }}>
             <button
               type="button"
               className="button primary full"
-              disabled={draftBusy}
-              onClick={() => void handleContinueWithDraft()}
+              disabled={draftBusy || estimating || !!priceChangedBanner || !!expiredRecoverable}
+              onClick={() => void saveEstimate(cartReview)}
             >
               {draftBusy
-                ? isZh ? "正在保存草稿并跳转…" : "Saving draft & continuing…"
-                : estimate?.can_checkout_online
-                  ? isZh ? "保存当前配置并继续到购物车 →" : "Continue to Cart & Claim Draft →"
-                  : isZh ? "保存估价草稿 →" : "Save Estimate Draft →"}
+                ? isZh ? "正在保存草稿…" : "Saving draft…"
+                : !cartReview ? isZh ? "保存估价草稿 →" : "Save Estimate Draft →"
+                : intake === "preview" ? isZh ? "演练：保存并在购物车复核 →" : "Preview: review draft in cart →"
+                : isZh ? "保存当前配置并继续到购物车 →" : "Continue to Cart & Claim Draft →"}
             </button>
             <Link
               className="button full"

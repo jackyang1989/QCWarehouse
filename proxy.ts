@@ -7,6 +7,8 @@ export async function proxy(request: NextRequest) {
 
   if (
     pathname === "/" ||
+    pathname === "/estimate" ||
+    pathname === "/zh/estimate" ||
     pathname === "/gone" ||
     pathname === "/robots.txt" ||
     pathname === "/sitemap.xml" ||

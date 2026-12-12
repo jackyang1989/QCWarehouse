@@ -625,6 +625,116 @@ test("TASK-201B (3/4) PUB-06: Multi-tab concurrent claim race, cross-account 403
   assert.equal(revPrev.body.error.code, "DRAFT_REVOKED");
 });
 
+test("PAGE-W13: signed Google and Microsoft callback fixtures return to the same bilingual estimate without auto-claim", async t => {
+  resetPublicEstimateRateLimiter();
+  const {generateKeyPairSync, sign} = await import("node:crypto");
+  const {transaction} = await import("../packages/db");
+  const {attachExternalIdentity} = await import("../packages/core/auth");
+  const {privateKey,publicKey} = generateKeyPairSync("rsa",{modulusLength:2048});
+  const kid = "estimate-fixture";
+  const google = "https://accounts.google.com";
+  const microsoft = "https://login.microsoftonline.com";
+  const tenant = "9188040d-6c67-4c5b-b112-36a304b66dad";
+  const microsoftIssuer = microsoft + "/" + tenant + "/v2.0";
+  const tokens = new Map<string,string>();
+  t.mock.method(globalThis, "fetch", async (input:RequestInfo|URL, init?:RequestInit) => {
+    const url = new URL(String(input));
+    assert([google,microsoft].includes(url.origin), "Only the two local identity fixtures are allowed");
+    if (url.pathname.endsWith("/.well-known/openid-configuration")) return Response.json({
+      issuer: url.origin === google ? google : microsoftIssuer,
+      authorization_endpoint: url.origin + (url.origin === google ? "/o/oauth2/v2/auth" : "/consumers/oauth2/v2.0/authorize"),
+      token_endpoint: url.origin + "/token", jwks_uri: url.origin + "/keys", id_token_signing_alg_values_supported:["RS256"],
+    });
+    if (url.pathname === "/keys") return Response.json({keys:[{...publicKey.export({format:"jwk"}),kid,alg:"RS256",use:"sig"}]});
+    assert.equal(url.pathname, "/token");
+    const code = new URLSearchParams(String(init?.body)).get("code")!;
+    const id_token = tokens.get(code);
+    assert(id_token);
+    tokens.delete(code);
+    return Response.json({access_token:"fixture-only",token_type:"Bearer",id_token});
+  });
+
+  for (const provider of ["google","microsoft"] as const) {
+    const env = provider.toUpperCase();
+    const clientId = provider + "-fixture";
+    for (const [key,value] of Object.entries({
+      [env+"_CLIENT_ID"]: clientId, [env+"_CLIENT_SECRET"]:"local-fixture-only",
+      [env+"_CALLBACK_URL"]:appOrigin + "/api/v1/auth/" + provider + "/callback",
+    })) {
+      const original = process.env[key];
+      t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });
+      process.env[key] = value;
+    }
+    const email = "w13-" + randomUUID() + "@qcw.test";
+    const account = new Client();
+    const profile = await registerCustomerViaOnboarding(account,email,termsIds);
+    const subject = randomUUID();
+    const issuer = provider === "google" ? google : microsoftIssuer;
+    await transaction(db => attachExternalIdentity(db,profile.user_id,{provider,issuer,subject,email}));
+    const guest = new Client();
+    const input = {
+      mode:"advanced",locale:"en-US",source_route:"/pricing",
+      service_groups: [
+        {group_id:"inspection",service_type:"inspection",product_type_code:"t_shirt",base_qty:50,preset:"custom",
+          modules:[{module_code:"M02",option_code:"points_3",coverage_mode:"percentage",coverage_pct:20}]},
+        {group_id:"compare",service_type:"compare",product_type_code:"shirt_blouse",base_qty:3,preset:"basic"},
+      ],
+    };
+    const {body:draft} = await guest.fetch("/public/estimate-drafts",input,"POST",201);
+    const token = draft.draft_token;
+    const browser = guest.jar.get("qcw_browser");
+    const {body:updated} = await guest.fetch("/public/estimate-drafts/" + token, {
+      ...input,locale:"zh-CN",source_route:"/zh/pricing",
+    },"PUT");
+    assert.equal(updated.estimate.total_cents, draft.estimate.total_cents);
+    assert.equal(updated.revision,2);
+    assert.equal(guest.jar.get("qcw_locale"), "zh-CN");
+    const entry = "/auth/" + provider;
+    const destination = "/cart?claim_draft=1";
+    const begin = async () => {
+      const {headers} = await guest.fetch(entry+"/start?next="+encodeURIComponent(destination),undefined,"GET",303);
+      const redirect = new URL(headers.get("location")!);
+      assert.equal(redirect.origin,provider === "google" ? google : microsoft);
+      assert(!redirect.href.includes(token));
+      return redirect;
+    };
+    const cancelled = await begin();
+    const stop = await guest.fetch(entry+"/callback?"+new URLSearchParams({
+      error:"access_denied",state:cancelled.searchParams.get("state")!,
+    }),undefined,"GET",303);
+    assert.equal(new URL(stop.headers.get("location")!,appOrigin).searchParams.get("next"),destination);
+    assert.equal((await guest.fetch("/public/estimate-drafts/"+token)).body.revision,2);
+
+    const auth = await begin();
+    const encode = (payload:object) => Buffer.from(JSON.stringify(payload)).toString("base64url");
+    const now = Math.floor(Date.now()/1000);
+    const signed = encode({alg:"RS256",kid}) + "." + encode({
+      iss:issuer,aud:clientId,sub:subject,nonce:auth.searchParams.get("nonce"),email,iat:now,exp:now+600,
+      ...(provider === "google" ? {email_verified:true} : {tid:tenant}),
+    });
+    const code = randomUUID();
+    tokens.set(code,signed+"."+sign("sha256",Buffer.from(signed),privateKey).toString("base64url"));
+    const result = await guest.fetch(entry+"/callback?"+new URLSearchParams({
+      code,state:auth.searchParams.get("state")!,
+    }),undefined,"GET",303);
+    assert.equal(result.headers.get("location"),destination);
+    assert.equal(guest.jar.get("qcw_browser"),browser);
+    assert.equal(guest.jar.get("qcw_locale"),"zh-CN");
+    const {body:preview} = await guest.fetch("/me/draft-claims/preview",{draft_token:token});
+    assert.equal(preview.evaluation.price_changed,false);
+    assert.equal(preview.preserved_locale,"zh-CN");
+    assert.equal((await guest.fetch("/me/draft-claims")).body.claims.length,0);
+    const {body:claimed} = await guest.fetch("/me/draft-claims",{
+      draft_token:token,strategy:"claim_new",expected_draft_revision:updated.revision,
+    },"POST",201);
+    assert.equal(claimed.bundle.cart.source_estimate_draft_id,draft.draft_id);
+    assert.equal(claimed.bundle.service_groups.length,2);
+    const first = claimed.bundle.service_groups.find((g:{catalog_code:string}) => g.catalog_code === "t_shirt");
+    assert.equal(first.module_coverages.find((c:{module_code:string}) => c.module_code === "M02").coverage_qty,10);
+    assert.equal(claimed.reprice_summary.total_cents,draft.estimate.total_cents);
+  }
+});
+
 test("TASK-201B (4/4) PUB-07, PUB-08 & 228A: Price Book v2 diff, discontinued module handling, pricing outage 503 & Golden Sample blocker", async () => {
   const clientV = new Client();
   const v1Payload = {

@@ -349,3 +349,55 @@ test("2. Retired 301/410 route registry, /gone HTTP 410 response, XSS safety, ro
   assert(!serialized.includes("complexity_rates"));
   assert(!serialized.includes("labor_hourly_rate_cents"));
 });
+
+test("PAGE-W13: legacy estimator paths preserve only the public selection and share one canonical calculator per language", async () => {
+  const { GET: english } = await import("../app/estimate/route");
+  const { GET: chinese } = await import("../app/zh/estimate/route");
+  const { metadataForPath } = await import("../app/public-seo");
+  const listed = (await sitemap()).map(item => item.url);
+  for (const [handler, prefix] of [[english, ""], [chinese, "/zh"]] as const) {
+    const alias = appOrigin + prefix + "/estimate";
+    const pricing = prefix + "/pricing";
+    const selection = "service=compare&product_type=t_shirt&qty=3&mode=advanced";
+    const response = handler(new Request(alias + "?" + selection + "&next=%2Fadmin&price=1&draft_token=private&email=private"));
+    assert.equal(response.status, 308);
+    assert.equal(response.headers.get("location"), pricing + "?" + selection + "#pricing-calculator");
+    assert.equal(response.headers.get("x-robots-tag"), "noindex");
+    assert.equal(handler(new Request(alias + "?mode=bad&qty=2&qty=4&product_type=unauthorized%2Froute&service=other")).headers.get("location"),
+      pricing + "#pricing-calculator");
+    assert.equal(metadataForPath(pricing, true).alternates?.canonical, appOrigin + pricing);
+    assert(!listed.includes(alias));
+    assert.equal(listed.filter(url => url === appOrigin + pricing).length, 1);
+  }
+});
+
+test("PAGE-W13: language handoff is matched, single-use, and preview/unknown/paused offers are not production checkout", async () => {
+  const { createEstimateHandoff } = await import("../app/public-estimate-entry");
+  const { canReviewEstimate, comparisonQuantity, estimateLimitText, priceExampleText } = await import("../app/public-pricing-display");
+  const groups = [{service_type:"inspection", base_qty:50, modules:[{module_code:"M02",coverage_pct:20}]},
+    {service_type:"compare",base_qty:3,modules:[]}];
+  const selection = {mode:"advanced", groups};
+  const transfer = createEstimateHandoff<typeof selection>();
+  transfer.stage("zh-CN","service=inspection",selection);
+  assert.deepEqual(transfer.take("zh-CN","service=inspection"), selection);
+  assert.equal(transfer.take("zh-CN","service=inspection"), undefined);
+  transfer.stage("zh-CN","service=inspection",selection);
+  assert.equal(transfer.take("zh-CN","service=compare"), undefined);
+  transfer.stage("en-US","service=inspection",selection);
+  assert.equal(transfer.take("zh-CN","service=inspection"), undefined);
+  assert.equal(estimateLimitText(undefined,300,false),"Online quantity limit unavailable");
+  assert.match(comparisonQuantity("active",7,true), /2–7/);
+  assert.match(comparisonQuantity("preview",10,false), /Preview: 2–10/);
+  assert.equal(comparisonQuantity("paused",10,false), "New orders paused");
+  assert.match(comparisonQuantity("unknown",10,false), /limit unconfirmed/);
+  const priced = {status:"priced", total_cents:231, can_checkout_online:true};
+  assert.equal(canReviewEstimate("active",priced),true);
+  assert.equal(canReviewEstimate("unknown",priced),false);
+  assert.equal(canReviewEstimate("paused",priced),false);
+  assert.equal(canReviewEstimate("preview",priced),false);
+  assert.equal(canReviewEstimate("active",{...priced,can_checkout_online:false}),false);
+  assert.equal(canReviewEstimate("active",{...priced,total_cents:null}),false);
+  assert.equal(canReviewEstimate("preview",{status:"sandbox_priced",total_cents:231,can_checkout_online:false}),true);
+  assert.equal(priceExampleText({service:"inspection",product:"t_shirt",quantity:1,name_en:"T-shirt",name_zh:"T恤",
+    currency:"USD",amount_cents:null,version:1,status:"priced"},false),"Prices unavailable");
+});

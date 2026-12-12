@@ -53,7 +53,10 @@ export function LocaleProvider({
         // Preserve the active estimator/deep-link context without sending it
         // through the preference API or deriving the navigation origin from it.
         if (target === pathname) router.refresh();
-        else router.push(`${target}${search}${hash}`);
+        else {
+          window.dispatchEvent(new CustomEvent("qcw:public-language-switch", {detail: {locale: next}}));
+          router.push(`${target}${search}${hash}`);
+        }
       }
     } catch {
       setSwitchError(true);

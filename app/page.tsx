@@ -8,7 +8,7 @@ import { isDemo } from "../packages/core/common";
 import { localizePublicPath, resolveAccountLocalePreferences, type EnabledLocale } from "../packages/core/locale-contract";
 import { homepagePriceExamples } from "../packages/core/public-commerce";
 import { getLocalePreferencesForActor } from "../packages/core/i18n-service";
-import { priceExampleText, publicEstimateHref } from "./public-pricing-display";
+import { estimateIntake, priceExampleText, publicEstimateHref } from "./public-pricing-display";
 import { getPublicCmsPage } from "../packages/core/website-cms";
 import { PlatformIcon, PublicFooter, PublicHeader } from "./chrome";
 import { LocaleProvider } from "./i18n-client";
@@ -158,7 +158,11 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
   const cmsHome = await transaction((db) => getPublicCmsPage(db, "/", locale)).catch(() => null);
   const cmsHero = cmsHome?.page.blocks.find((b) => b.block_id === "home_hero" || b.block_type === "hero");
 
-  const hasDemoRates = rates?.inspection.status === "sandbox_priced";
+  const intake = estimateIntake(rates);
+  const hasDemoRates = intake === "preview";
+  const estimatorHref = hrefFor("/pricing#pricing-calculator");
+  const showCmsCta = !!cmsHero?.cta_href &&
+    (intake === "active" || !/^\/(?:orders|cart)(?:[/?#]|$)/.test(cmsHero.cta_href.trim()));
   const inspRate = priceExampleText(rates?.inspection ?? null, isZh);
   const compRate = priceExampleText(rates?.compare ?? null, isZh);
   const refRate = priceExampleText(rates?.reference_match ?? null, isZh);
@@ -187,7 +191,7 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
     },
     {
       icon: "compare",
-      title: isZh ? "2–3 家供应商样品横向对比" : "Sample Comparison",
+      title: isZh ? "供应商样品横向对比" : "Sample Comparison",
       rate: compRate,
       href: hrefFor("/services/compare"),
       orderHref: publicEstimateHref(locale,"compare",rates?.compare),
@@ -322,8 +326,8 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
                   : "Know what arrived, what was checked, and what to do next — before paying for international shipping. We inspect supplier samples, check small-batch orders item by item, and document quality issues with measurements and photos so you can decide which items to return, store, or forward.")}
             </p>
             <div className="pub-hero-actions">
-              <Link className="button primary" href={ctaHref(cmsHero?.cta_href, "/orders/new")}>
-                {cmsHero?.cta_label || (isZh ? "立即创建质检单 →" : "Start an Inspection →")}
+              <Link className="button primary" href={showCmsCta ? ctaHref(cmsHero?.cta_href, "/pricing#pricing-calculator") : estimatorHref}>
+                {(showCmsCta && cmsHero?.cta_label) || (isZh ? "选择服务并估价 →" : "Configure an estimate →")}
               </Link>
               <Link
                 className="button pub-btn-ghost"
@@ -447,7 +451,7 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
                         {isZh ? "服务详情 →" : "Service details →"}
                       </Link>
                       <Link className="button primary sm" href={svc.orderHref}>
-                        {isZh ? "下单检验" : "Start Order"}
+                        {isZh ? "试算费用" : "Estimate cost"}
                       </Link>
                     </div>
                   </div>
@@ -576,19 +580,19 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
           </div>
         </section>
 
-        {/* F. CATEGORY COVERAGE & LIVE PRICING PREVIEW */}
+        {/* F. GARMENT CHECKLIST EXAMPLES & LIVE PRICING PREVIEW */}
         <section className="pub-section alt-white" aria-labelledby="home-pricing-preview">
           <div className="pub-container">
             <div className="pub-split-2">
               {/* Category Focus */}
               <div className="pub-surface-box">
                 <div>
-                  <p className="pub-eyebrow">{isZh ? "当前支持类目" : "CATEGORY COVERAGE"}</p>
-                  <h2 className="pub-h2">{isZh ? "服装类目现已正式开放 — 依托细分子类模板执行" : "Apparel Is Live Today—Built Around Subcategory Checklists"}</h2>
+                  <p className="pub-eyebrow">{isZh ? "服装检验示例" : "GARMENT CHECKLIST EXAMPLES"}</p>
+                  <h2 className="pub-h2">{isZh ? "不同款式，重点检查哪些部位？" : "What do we check on different garments?"}</h2>
                   <p className="pub-lead" style={{ fontSize: 14 }}>
                     {isZh
-                      ? "每个商品类目须经量尺规范、棚拍布光与检验模板校验后方可上架开放。目前可下单检验服装全系列子类："
-                      : "We open categories only after measurement methods, studio lighting, and inspection templates are validated. Today we inspect apparel across dedicated templates:"}
+                      ? "以下是常见量尺项目。选择已上架的商品后，可在估价器中核对可选检查和费用。"
+                      : "These are typical measurement points. Select a listed product in the estimator to confirm available checks and fees."}
                   </p>
                 </div>
 
@@ -598,21 +602,21 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
                       <strong>{isZh ? "上衣、T 恤、卫衣与针织衫" : "Tops, T-Shirts, Hoodies & Knitwear"}</strong>
                       <small>{isZh ? "后中长/HPS衣长、胸围、肩宽、袖长、下摆、领口罗纹与缝线" : "HPS length, chest width, shoulder, sleeve, hem, collar rib & seams"}</small>
                     </div>
-                    <span className="tag green">{isZh ? "已开放" : "Active"}</span>
+                    <span className="tag">{isZh ? "示例" : "Example"}</span>
                   </div>
                   <div className="pub-rate-row">
                     <div>
                       <strong>{isZh ? "打底裤、长裤、短裤与下装" : "Leggings, Pants, Shorts & Bottoms"}</strong>
                       <small>{isZh ? "腰宽、臀围、前后浪、大腿围、内长、外长与三角裆工艺" : "Waistband, hip, front/back rise, thigh, inseam, outseam & gusset"}</small>
                     </div>
-                    <span className="tag green">{isZh ? "已开放" : "Active"}</span>
+                    <span className="tag">{isZh ? "示例" : "Example"}</span>
                   </div>
                   <div className="pub-rate-row">
                     <div>
                       <strong>{isZh ? "运动内衣与贴身健身服饰" : "Sports Bras & Intimate Activewear"}</strong>
                       <small>{isZh ? "下围松紧、胸围宽、肩带对称性、罩杯里衬与回弹目视检查" : "Underband, bust width, strap symmetry, cup lining & elastic recovery visual check"}</small>
                     </div>
-                    <span className="tag green">{isZh ? "已开放" : "Active"}</span>
+                    <span className="tag">{isZh ? "示例" : "Example"}</span>
                   </div>
                 </div>
 
@@ -657,21 +661,21 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
                   <div className="pub-rate-row">
                     <div>
                       <strong>{isZh ? "逐件实物检验" : "Piece-by-Piece Product Inspection"}</strong>
-                      <small>{isZh ? "1–100 件线上自助下单 · 含通用与细分服装检验模板" : "1–100 items online · General & subcategory apparel templates"}</small>
+                      <small>{isZh ? "按商品、件数与所选项目核价" : "Based on product, quantity and selected checks"}</small>
                     </div>
                     <div className="pub-rate-val">
                       <b>{inspRate}</b>
-                      <span>{isZh ? "101+ 件可申请人工报价" : "101+ items: manual quote"}</span>
+                      <span>{isZh ? "超出线上范围请提交询价" : "Request a quote for larger batches"}</span>
                     </div>
                   </div>
                   <div className="pub-rate-row">
                     <div>
                       <strong>{isZh ? "多供应商样品横向对比" : "Side-by-Side Sample Comparison"}</strong>
-                      <small>{isZh ? "2 件或 3 件同类商品同组同框对比评估" : "2 or 3 comparable items evaluated together as one group"}</small>
+                      <small>{isZh ? "同类商品在同一工位并排对比评估" : "Comparable items evaluated together as one group"}</small>
                     </div>
                     <div className="pub-rate-val">
                       <b>{compRate}</b>
-                      <span>{isZh ? "支持 2 件组与 3 件组" : "2-item & 3-item sets"}</span>
+                      <span>{isZh ? "每组至少 2 件，按所选项目估价" : "At least two samples per group"}</span>
                     </div>
                   </div>
                   <div className="pub-rate-row">
@@ -691,7 +695,7 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
                     {isZh ? "打开费用计算器与明细表 →" : "Open Fee Calculator & Rate Table →"}
                   </Link>
                   <Link className="button" href={hrefFor("/catalog#packages")}>
-                    {isZh ? "查看全部套餐方案" : "View All Packages"}
+                    {isZh ? "查看检验模板" : "Preview Checklists"}
                   </Link>
                 </div>
               </div>
@@ -708,13 +712,13 @@ export async function PublicHomePage({ locale = "en-US" }: { locale?: EnabledLoc
                 <h2>{isZh ? "支付国际运费前，先在中国仓内查清每一件实品。" : "Know What Arrived in China Before Paying International Freight."}</h2>
                 <p>
                   {isZh
-                    ? "免费注册 QC Warehouse 账号即可立即领取专属中国收货仓址与永久收件码，在线配置首笔样品对比或中小批量全检订单。"
-                    : "Create your free QC Warehouse account to get your dedicated China receiving address and permanent parcel code, configure your first sample comparison or small-batch inspection, and see documented measurements and photos before committing inventory overseas."}
+                    ? "无需登录即可估价。确认委托并完成付款后，请按订单内的收件地址和收件码寄样。"
+                    : "Estimate without signing in. After confirming and paying for your order, use the receiving address and parcel code shown in your shipping instructions."}
                 </p>
               </div>
               <div className="pub-cta-actions">
-                <Link className="button primary" href="/orders/new">
-                  {isZh ? "立即开始下单质检 →" : "Start an Inspection →"}
+                <Link className="button primary" href={estimatorHref}>
+                  {isZh ? "选择服务并估价 →" : "Configure an estimate →"}
                 </Link>
                 <Link className="button pub-btn-ghost" href={hrefFor("/contact")}>
                   {isZh ? "咨询定制检验范围" : "Ask About Custom Scope"}
