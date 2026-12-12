@@ -138,8 +138,13 @@ async function signCustomer() {
   assert.equal(registration.warehouse_address_status,"available");
   return {c,registration,terms,email};
 }
-async function createAndPay(c:Client,lines:object[],terms:{id:string}[]) {
+async function createAndPay(c:Client,lines:object[],terms:{id:string}[],storagePromise?:Record<string,unknown>) {
   const draft=await c.replayHistoricalOrder("/orders",{lines},"POST",201);
+  // An archived order may predate the current commercial checkout. Establish
+  // its original promise in the draft fixture, never after payment or release.
+  if(storagePromise) assert.equal((await pool.query(
+    "update orders set commercial_snapshot=$2 where id=$1 and state='draft'",
+    [draft.id,{storage_policy_snapshot:storagePromise}])).rowCount,1);
   assert.match(draft.public_no,/^QW\d{6}\d{3,4}$/);
   const quote=await c.replayHistoricalOrder("/orders/"+draft.id+"/quotes",{revision:draft.revision},"POST",201);
   const consent={scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true};
@@ -441,7 +446,12 @@ test(category+": customer to warehouse to PDF to dispatch on the same records",a
   assert.equal((await c.fetch("/me/items")).items[0].item_id,itemId);
   const offer=(await c.fetch("/catalog")).offers.find((o:{service:string;category:{en:string}})=>o.service==="inspection"&&o.category.en===category);
   assert(offer);
-  const {draft}=await createAndPay(c,[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}],terms);
+  const promisedDays=category==="Apparel"?15:category==="Bags"?30:null;
+  const promise=promisedDays===null?undefined:{
+    free_days:promisedDays,timezone:"Asia/Shanghai",policy_version:"ARCHIVE-"+promisedDays,
+    ...(category==="Apparel"?{rate_schedule:{currency:"USD",standard_apparel_cents:19}}:{}),
+  };
+  const {draft}=await createAndPay(c,[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}],terms,promise);
   await another.c.fetch("/orders/"+draft.id,undefined,"GET",404);
   await c.fetch("/staff/desk",undefined,"GET",403);
   const order=await c.fetch("/orders/"+draft.id);
@@ -517,7 +527,68 @@ test(category+": customer to warehouse to PDF to dispatch on the same records",a
   }
   await reviewCandidate(reviewer,"/staff/reports/"+report.id,1);
   await c.fetch("/orders/"+draft.id+"/report",undefined,"GET",404);
-  for(let i=0;i<50;i++){if(!await workOnce())break;}
+  const originalConfig=(await pool.query("select value from app_config where key='storage.free_days'")).rows[0];
+  await pool.query("insert into app_config(key,value) values('storage.free_days','77'::jsonb) on conflict(key) do update set value=excluded.value");
+  try {
+    for(let i=0;i<50;i++){if(!await workOnce())break;}
+  } finally {
+    if(originalConfig)await pool.query("update app_config set value=$1::jsonb where key='storage.free_days'",[JSON.stringify(originalConfig.value)]);
+    else await pool.query("delete from app_config where key='storage.free_days'");
+  }
+  const storageReport=await c.fetch(`/orders/${draft.public_no}/storage`);
+  const {rows:[clock]}=await pool.query(`select w.storage_until,o.report_published_at,sc.id,sc.free_started_at,sc.free_until_at,sc.free_window_days,
+    sc.locked_policy_snapshot,seg.unit_rate_cents,seg.billing_mode,
+    (select count(*)::int from storage_reminder_dispatches where clock_id=sc.id and stage_code='report_published_free_started') reminders,
+    (select count(*)::int from storage_fee_accruals where clock_id=sc.id) accruals
+    from warehouse_items w join orders o on o.id=$2 and o.org_id=w.org_id
+    left join storage_custody_clocks sc on sc.warehouse_item_id=w.id and sc.clock_kind='post_report_free'
+    left join storage_billing_segments seg on seg.clock_id=sc.id
+    where w.id=$1`,[itemId,draft.id]);
+  assert(clock.report_published_at);
+  assert.equal(clock.accruals,0);
+  assert.equal(storageReport.total_outstanding_cents,0);
+  if(promisedDays!==null) {
+    assert.equal(clock.free_window_days,promisedDays);
+    assert.equal(+clock.free_started_at,+clock.report_published_at);
+    assert.equal(+clock.free_until_at,+clock.storage_until);
+    assert.equal(+clock.storage_until-+clock.report_published_at,promisedDays*86400000);
+    assert.equal(clock.locked_policy_snapshot.legacy_report_version_id,report.id);
+    assert.equal(clock.reminders,1);
+    assert.equal(clock.unit_rate_cents,category==="Apparel"?19:0);
+    assert.equal(clock.billing_mode,category==="Apparel"?"per_item":"special_manual_quote");
+    if(category==="Bags") {
+      assert.equal(storageReport.pending_reviews[0].reason,"rate_unverified");
+      const admin=await staffLogin("admin");
+      const denied=await admin.fetch(`/staff/storage/clocks/${clock.id}/segment`,{
+        tier_code:"light_item",reason:"Unpriced historical order must not inherit a current rate.",
+      },"POST",409);
+      assert.equal(denied.error.code,"STORAGE_CLOCK_INVALID_STATE");
+    }
+    // Drive the authentic timer twice, then roll this hypothetical future
+    // interval back so subsequent dispatch exercises the unexpired order.
+    const {runStorageAccrualAndReminderCycle}=await import("../packages/core/ordinary-storage");
+    const client=await pool.connect();
+    try {
+      await client.query("begin");
+      await runStorageAccrualAndReminderCycle(client,{clockIds:[clock.id],asOf:new Date(+clock.free_until_at-1000)});
+      assert.equal((await client.query("select count(*)::int n from storage_fee_accruals where clock_id=$1",[clock.id])).rows[0].n,0);
+      for(let i=0;i<2;i++) await runStorageAccrualAndReminderCycle(client,{clockIds:[clock.id],asOf:new Date(+clock.free_until_at+60000)});
+      const billed=(await client.query("select coalesce(sum(amount_cents),0)::int n from storage_fee_accruals where clock_id=$1",[clock.id])).rows[0];
+      assert.equal(billed.n,category==="Apparel"?19:0);
+    } finally {
+      await client.query("rollback");
+      client.release();
+    }
+  } else {
+    assert.equal(clock.storage_until,null);
+    assert.equal(clock.id,null);
+    assert.equal(clock.reminders,0);
+    assert.equal(storageReport.pending_reviews[0].reason,"terms_unverified");
+    await another.c.fetch(`/orders/${draft.public_no}/storage`,undefined,"GET",404);
+    const admin=await staffLogin("admin");
+    const pending=(await admin.fetch("/staff/storage/clocks")).pending_reviews;
+    assert(pending.some((r:any)=>r.order_public_no===draft.public_no&&r.reason==="terms_unverified"));
+  }
   const pdfPath="/orders/"+draft.id+"/report/versions/"+report.version;
   await another.c.fetch("/orders/"+draft.id+"/report",undefined,"GET",404);
   const {rows:[privatePhoto]}=await pool.query("select id from media_assets where task_id=$1 and result_id is not null limit 1",[task.id]);
@@ -609,7 +680,7 @@ test("33 physical items from three parcels share one order, report and selective
   const {draft,quote}=await createAndPay(c,ordered.map(({offer,quantity})=>({
     category_id:offer.category_id,offer_id:offer.offer_id,quantity,
     ...(offer.service==="compare"?{items:tracks.map((tracking_no,index)=>({supplier_alias:`Supplier ${index+1}`,tracking_no}))}:{}),
-  })),terms);
+  })),terms,{free_days:90,timezone:"Asia/Shanghai",policy_version:"HISTORICAL-90"});
   const amount=ordered.reduce((total,{offer,quantity})=>total+(offer.rules.package_cents??offer.rules.unit_cents*quantity),0);
   assert.equal(quote.amount_cents,amount);
   const path="/orders/"+draft.id;
@@ -691,6 +762,11 @@ test("33 physical items from three parcels share one order, report and selective
   const report=await inspector.fetch("/staff/orders/"+draft.id+"/report/submit",{revision:current.revision,task_ids:tasks.map(t=>t.id)});
   await reviewCandidate(reviewer,"/staff/reports/"+report.id,1);
   for(let i=0;i<100;i++){if(!await workOnce())break;}
+  const readStorage=async()=> (await pool.query(`select id,warehouse_item_id,free_started_at,free_until_at,free_window_days from storage_custody_clocks
+    where order_id=$1 and clock_kind='post_report_free' order by warehouse_item_id`,[draft.id])).rows;
+  const initialClocks=await readStorage();
+  assert.equal(initialClocks.length,33);
+  assert(initialClocks.every(row=>row.free_window_days===90));
   const published=await c.fetch(path+"/report");
   const sections=published.snapshot.sections as {service:string;results:{label:string;item:string}[]}[];
   assert.equal(sections.filter(s=>s.service==="inspection").length,30);
@@ -791,6 +867,7 @@ test("33 physical items from three parcels share one order, report and selective
   assert.equal((await c.fetch(path)).revision,orderBeforeAmend.revision);
   assert.equal((await pool.query("select count(*)::int n from notifications where order_id=$1 and template='report.amended'",[draft.id])).rows[0].n,1);
   const latest=await c.fetch(path+"/report"),history=await c.fetch(path+"/report/versions/1");
+  assert.deepEqual(await readStorage(),initialClocks,"Publishing a correction cannot restart the 33 original custody periods.");
   assert.equal(latest.version,2);
   assert.equal(latest.amend_reason,amendReason);
   assert.deepEqual(latest.versions.map((v:{version:number})=>v.version),[2,1]);

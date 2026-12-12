@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import { Action, ErrorBlock, Panel, Table, Tag, stamp, useLoad, request, type Row } from "./ui";
 
 export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
@@ -10,6 +11,7 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
 
   const versions: Row[] = policyData?.versions ?? [];
   const clocks: Row[] = clockData?.items ?? [];
+  const reviews: Row[] = clockData?.pending_reviews ?? [];
 
   return (
     <div className="stack">
@@ -80,6 +82,15 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
           empty="No storage policy versions created yet."
         />
       </Panel>
+
+      {reviews.length > 0 && <Panel title={`历史订单保管承诺待核对（${reviews.length}）`}
+        subtitle="请对照建单时的已付合同和报价。未核清前不按现行政策补算。">
+        <Table headers={["订单", "实物", "待核内容", "操作"]} rows={reviews.map(r => [
+          r.order_public_no, r.item_code,
+          r.reason === "rate_unverified" ? "免租期已保留，费率待核" : "承诺缺失或冲突，未起算",
+          <Link key="order" href={`/admin/orders/${encodeURIComponent(r.order_public_no)}`}>核对原订单</Link>,
+        ])} empty="暂无待核对项" />
+      </Panel>}
 
       <Panel title={`Active Custody Storage Clocks (${clocks.length})`} subtitle="Live item custody clocks tracked independently of order status.">
         {clockErr && <ErrorBlock error={clockErr} />}

@@ -149,6 +149,12 @@ function OrderOrdinaryStoragePanel({orderNo}:{orderNo:string}) {
   >
     {error&&<ErrorBlock error={error}/>}
     {!data&&!error&&<p role="status">Loading ordinary storage clocks…</p>}
+    {data&&data.pending_reviews?.length>0&&<div className="notice" role="status">
+      <strong>Storage terms under review</strong>
+      <ul>{data.pending_reviews.map((r:Row)=><li key={r.item_code}>{r.item_code}: {r.reason==="rate_unverified"
+        ? "Your agreed free period is preserved. No rate will be applied while pricing is under review."
+        : "We’re checking the original agreement. No new storage period or fees have started."}</li>)}</ul>
+    </div>}
     {data&&<Table
       headers={["Item","Clock Kind","Status","Locked Policy","Free Until","Remaining Days","Daily Rate","Accrued / Outstanding"]}
       rows={items.map((it:Row)=>[
@@ -158,7 +164,8 @@ function OrderOrdinaryStoragePanel({orderNo}:{orderNo:string}) {
         `${it.locked_policy_version} (${it.free_window_days}d · ${it.policy_timezone})`,
         stamp(it.free_until_at),
         `${it.remaining_free_days} day(s)`,
-        `${it.billing_mode??"—"} · $${(Number(it.daily_rate_cents??0)/100).toFixed(2)}/day`,
+        it.billing_mode==="special_manual_quote" ? "Awaiting confirmed pricing" :
+          `${it.billing_mode??"—"} · ${it.currency==="CNY"?"¥":"$"}${(Number(it.daily_rate_cents??0)/100).toFixed(2)}/day`,
         `$${(Number(it.accrued_gross_cents??0)/100).toFixed(2)} / $${(Number(it.outstanding_cents??0)/100).toFixed(2)}`,
       ])}
       empty="No post-report or customer-waiting ordinary storage clock has started for this order yet."

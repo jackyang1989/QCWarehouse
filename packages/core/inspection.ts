@@ -2504,15 +2504,8 @@ export async function publishReport(db:DB,id:string) {
     await db.query(`update reference_reservations r set released_at=now() from inspection_groups g,order_lines l
       where r.group_id=g.id and g.order_line_id=l.id and l.order_id=$1 and r.released_at is null`,[v.order_id]);
     await db.query("update orders set state='report_ready',report_published_at=now(),revision=revision+1 where id=$1",[v.order_id]);
-    const freeDaysCfg=(await db.query<{value:unknown}>("select value from app_config where key='storage.free_days'")).rows[0]?.value;
-    const freeDays=typeof freeDaysCfg==="number" && Number.isInteger(freeDaysCfg) && freeDaysCfg>=1 && freeDaysCfg<=365 ? freeDaysCfg : 30;
-    await db.query(
-      `update warehouse_items w
-       set storage_until=coalesce(w.storage_until, now() + make_interval(days => $2))
-       from order_line_item_links a join order_lines l on l.id=a.order_line_id
-       where w.id=a.item_id and l.order_id=$1 and a.unlinked_at is null and w.custody_state in ('received','stored') and w.storage_until is null`,
-      [v.order_id,freeDays]
-    );
+    const {startLegacyReportStorage}=await import("./ordinary-storage");
+    await startLegacyReportStorage(db,{orgId:v.org_id,orderId:v.order_id,versionId:v.id,actorId:v.reviewed_by});
   }
   await audit(db,null,"publish_report","report_versions",id,candidateInfo(c));
   await event(db,amendment?"report.amended":"report.published",{order_id:v.order_id,version:v.version});
