@@ -10,6 +10,7 @@ import {
   closeCorrectionWithOutboundLimitation,
   initiateReportReinspection,
   openReportCorrectionCase,
+  frozenReportItemSql,
   reportWarehouseSql,
 } from "./report-corrections";
 import { staffAccess } from "./staff-access";
@@ -1019,8 +1020,7 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
        and (coalesce(k.details->>'after_sales_kind','')<>'re_inspect' and k.details->>'warehouse_item_id' is null or exists (
          select 1 from order_line_item_links a where a.order_line_id=br.order_line_id and a.org_id=br.org_id
            and a.unlinked_at is null and a.linked_at<=rel.published_at
-           and (f.facts='{}'::jsonb or f.facts->'tasks' @> jsonb_build_array(jsonb_build_object('warehouse_item_id',a.item_id))
-                or f.facts#>'{comparison,members}' @> jsonb_build_array(jsonb_build_object('item_id',a.item_id)))
+           and ${frozenReportItemSql}
            and (k.details->>'warehouse_item_id' is null or k.details->>'warehouse_item_id'=a.item_id::text)
            and (coalesce(k.details->>'after_sales_kind','')<>'re_inspect' or (k.details->'reinspection_item_ids') ? a.item_id::text)
        ))

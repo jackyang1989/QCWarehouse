@@ -150,6 +150,50 @@ async function requireCorrectionStaffRead(db: DB, actor: Actor) {
   );
 }
 
+// A Golden Matching task belongs to a group. Unlike a comparison it freezes
+// the locked benchmark and each measured component, not comparison.members.
+// Follow only this release's task, group, plan and result. The source benchmark,
+// a different batch and custody-only items are never commissioned units.
+const goldenMeasurementsSql = `
+  select distinct t.id task_id, gm.assignment_id, unit.id item_id
+    from inspection_tasks t
+    join inspection_groups g on g.id=t.group_id and g.order_line_id=br.order_line_id and g.purpose='reference_match'
+    join group_members gm on gm.group_id=g.id and gm.order_line_id=g.order_line_id
+    join compiled_task_batches b on b.id=t.compiled_batch_id and b.plan_version_id=t.sampling_plan_version_id
+      and b.org_id=br.org_id and b.order_id=br.order_id and b.order_line_id=br.order_line_id and b.service_type='reference_match'
+    join sampling_plan_items spi on spi.plan_version_id=b.plan_version_id and spi.org_id=b.org_id and spi.order_line_id=b.order_line_id
+      and spi.assignment_id=gm.assignment_id and spi.selection_role in ('selected_for_inspection','replacement_in')
+    join order_line_item_links link on link.id=gm.assignment_id and link.org_id=b.org_id and link.order_line_id=b.order_line_id
+      and link.item_id=spi.warehouse_item_id and link.unlinked_at is null
+    join warehouse_items unit on unit.id=link.item_id and unit.org_id=link.org_id
+   where br.report_kind='golden_sample_matching' and f.facts->>'report_kind'=br.report_kind
+     and t.order_line_id=br.order_line_id and (br.compiled_batch_id is null or b.id=br.compiled_batch_id)
+     and f.facts->'tasks' @> jsonb_build_array(jsonb_build_object('id',t.id,'group_id',g.id,'warehouse_item_id',null))
+     and f.facts#>>'{sampling_disclosure,plan_version_id}'=b.plan_version_id::text
+     and (f.facts#>'{sampling_disclosure,inspected_item_codes}') ? unit.code
+     and not (f.facts#>'{sampling_disclosure,uninspected_custody_items}' @> jsonb_build_array(jsonb_build_object('warehouse_item_id',unit.id)))
+     and (f.facts#>'{golden_benchmark,reference_ids}') ? g.reference_id::text
+     and exists (
+       select 1 from jsonb_array_elements(case when jsonb_typeof(f.facts#>'{golden_benchmark,benchmarks}')='array'
+         then f.facts#>'{golden_benchmark,benchmarks}' else '[]'::jsonb end) bench
+       where bench->>'reference_sample_id'=g.reference_id::text and bench->>'item_id'<>unit.id::text
+         and bench->>'id' is not null and bench->>'version' is not null and length(bench->>'archived_measurement_spec_hash')>0
+         and f.facts#>'{golden_benchmark,locked_benchmarks}' @> jsonb_build_array(jsonb_build_object(
+           'benchmark_id',bench->>'id','version',bench->'version','archived_measurement_spec_hash',bench->>'archived_measurement_spec_hash'))
+     )
+     and exists (
+       select 1 from inspection_results ir where ir.task_id=t.id and ir.component in (unit.id::text,unit.code)
+         and ir.status='RECORDED' and ir.typed_value is not null and ir.typed_value<>'null'::jsonb
+         and f.facts->'inspection_results' @> jsonb_build_array(jsonb_build_object(
+           'id',ir.id,'task_id',t.id,'component',ir.component,'status',ir.status,'typed_value',ir.typed_value))
+     )`;
+
+export const frozenReportItemSql = `(case when br.report_kind='golden_sample_matching' then
+    exists (select 1 from (${goldenMeasurementsSql}) measured where measured.assignment_id=a.id)
+  else f.facts='{}'::jsonb or f.facts->'tasks' @> jsonb_build_array(jsonb_build_object('warehouse_item_id',a.item_id))
+    or f.facts#>'{comparison,members}' @> jsonb_build_array(jsonb_build_object('item_id',a.item_id))
+  end)`;
+
 // The published fact, not another line of the same order, defines the warehouse.
 // Scoped roles must not inherit unrestricted access from a missing/conflicting warehouse.
 export const reportWarehouseSql = `(
@@ -165,8 +209,7 @@ export const reportWarehouseSql = `(
       left join storage_locations loc on loc.id=w.location_id
       left join packages p on p.id=w.package_id and p.org_id=a.org_id
       where a.order_line_id=br.order_line_id and a.org_id=br.org_id and a.unlinked_at is null
-        and (f.facts='{}'::jsonb or f.facts->'tasks' @> jsonb_build_array(jsonb_build_object('warehouse_item_id',a.item_id))
-          or f.facts#>'{comparison,members}' @> jsonb_build_array(jsonb_build_object('item_id',a.item_id)))
+        and ${frozenReportItemSql}
   ) sources
 )`;
 
@@ -198,8 +241,13 @@ const assignmentFacts = z.object({
 });
 
 async function collectReportCustody(db:DB,reportId:string,releaseId:string,requested?:RequestedItems,existing?:CorrectionCaseRow) {
-  const source=(await db.query<ReportTarget & {quantity:number;facts:unknown;fact_version_id:string;scope_ids:string[]|null}>(
-    `select br.id,br.org_id,br.order_id,br.order_line_id,br.compiled_batch_id,l.quantity,r.fact_version_id,
+  const source=(await db.query<ReportTarget & {
+    quantity:number;facts:unknown;fact_version_id:string;scope_ids:string[]|null;
+    report_kind:string;measured:{task_id:string;assignment_id:string;item_id:string}[]|null;
+  }>(
+    `select br.id,br.org_id,br.order_id,br.order_line_id,br.compiled_batch_id,l.quantity,r.fact_version_id,br.report_kind,
+       case when br.report_kind='golden_sample_matching' then
+         (select jsonb_agg(m) from (${goldenMeasurementsSql}) m) end measured,
        case when f.facts='{}'::jsonb then f.facts else jsonb_build_object(
          'scope',f.facts->'scope','tasks',f.facts->'tasks','comparison',f.facts->'comparison') end facts,
        (select a.after->'scoped_item_ids' from audit_events a where a.action='report_correction_opened'
@@ -216,6 +264,8 @@ async function collectReportCustody(db:DB,reportId:string,releaseId:string,reque
     source.fact_version_id===existing.affected_fact_version_id)));
 
   const legacy=source.facts && typeof source.facts==="object" && !Object.keys(source.facts).length;
+  const golden=source.report_kind==="golden_sample_matching";
+  if(golden) requireSource(!legacy && source.measured?.length);
   const ids=new Set<string>();
   if (!legacy) {
     const parsed=assignmentFacts.safeParse(source.facts);
@@ -236,13 +286,20 @@ async function collectReportCustody(db:DB,reportId:string,releaseId:string,reque
     for(const task of tasks) {
       const items=linked.filter(x=>x.id===task.id && x.group_id===task.group_id);
       requireSource(items.length);
+      if(golden) requireSource(task.group_id && !task.warehouse_item_id);
       if(task.warehouse_item_id) {
         requireSource(items.some(x=>x.item_id===task.warehouse_item_id));
         ids.add(task.warehouse_item_id);
       }
       if(task.group_id) {
         for(const member of items) {
-          requireSource(member.item_id && comparison?.members.some(m=>m.assignment_id===member.assignment_id && m.item_id===member.item_id));
+          // Group membership alone does not grant reinspection. A missing
+          // measurement must not prevent another measured unit's correction.
+          if(golden && !source.measured?.some(m=>m.task_id===task.id &&
+            m.assignment_id===member.assignment_id && m.item_id===member.item_id)) continue;
+          requireSource(member.item_id && (golden || comparison?.members.some(
+            m=>m.assignment_id===member.assignment_id && m.item_id===member.item_id,
+          )));
           ids.add(member.item_id);
         }
       }

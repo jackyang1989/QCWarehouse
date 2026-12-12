@@ -660,7 +660,9 @@ async function compileReferenceMatchTask(orderId: string, lineId: string, servic
   };
 }
 
+let unmeasuredMatch: {orderId: string; reportId: string; itemId: string};
 let sharedT1Result: {
+  matchingItemIds: string[];
   benchmark: Awaited<ReturnType<typeof createActivePaidBenchmark>>;
   matchingOrderId: string;
   matchingBusinessReportId: string;
@@ -846,6 +848,7 @@ test("T64-1 (32-H / W06 / Z16): Active paid benchmark -> $10+$8x5 match order ->
   sharedT1Result = {
     benchmark: b1,
     matchingOrderId: matchOrd.orderId,
+    matchingItemIds: recv5.itemIds,
     matchingBusinessReportId: brId,
     matchingPdfSha256: sha256(enPdfBytes),
     matchingPdfBytes: enPdfBytes,
@@ -1257,6 +1260,7 @@ test("T64-5: Zero-benchmark freeze rejected with 409 GOLDEN_BENCHMARK_REQUIRED, 
   }
   await reviewerA.client.fetch(`/staff/reports/business/${frIso1.body.business_report.id}/publish-release`, {}, "POST", 200);
 
+  unmeasuredMatch = {orderId: ordIso1.orderId, reportId: frIso1.body.business_report.id, itemId: recvIso1.itemIds[0]!};
   const ordIso2 = await createAndPayMatchingCart(custA.client, bIso.referenceSampleId, 1, ["en-US"]);
   const recvIso2 = await receiveAndIdentifyIncomingMatchSamples({
     orgId: custA.orgId,
@@ -1281,4 +1285,80 @@ test("T64-5: Zero-benchmark freeze rejected with 409 GOLDEN_BENCHMARK_REQUIRED, 
   const msgZh = localizeErrorCode("GOLDEN_BENCHMARK_REQUIRED", "zh-CN");
   assert(msgEn.length > 10 && msgEn !== "GOLDEN_BENCHMARK_REQUIRED");
   assert(msgZh.length > 6 && msgZh !== "GOLDEN_BENCHMARK_REQUIRED");
+});
+
+test("T64-6: support reinspection follows only the matching release’s measured sample, not benchmark, siblings or a group lacking results", async () => {
+  assert(sharedT1Result && unmeasuredMatch);
+  const support = (await createStaff(["support"], "support-64", [whAId])).client;
+  const { matchingOrderId, matchingBusinessReportId, matchingItemIds, benchmark } = sharedT1Result;
+  const sample = matchingItemIds[2]!;
+  const open = async (order_id: string, item_id: string) => {
+    const ticket = (await custA.client.fetch("/me/support/cases", {
+      subject: "Retest the received matching sample", message: "Please verify the chest width of this unit.",
+      order_id, item_id, taxonomy_code: "inspection_retest",
+    }, "POST", 201)).body;
+    return "/staff/support/tickets/" + ticket.id;
+  };
+  const retest = (path: string, business_report_id: string, status: number, affected_release_id?: string) =>
+    support.fetch(path + "/collaborations", {
+      collab_type: "reinspection_retest", business_report_id, affected_release_id,
+      title: "Recheck the matching sample", instructions: "Verify this specific unit against the published chest width.",
+      responsibility: "customer_requested",
+    }, "POST", status);
+  const lacking = await open(unmeasuredMatch.orderId, unmeasuredMatch.itemId);
+  assert.deepEqual((await support.fetch(lacking)).body.eligible_reports, []);
+  await retest(lacking, unmeasuredMatch.reportId, 409);
+  const desk = await open(matchingOrderId, sample);
+  await retest(desk, unmeasuredMatch.reportId, 403);
+  const reports = (await support.fetch(desk)).body.eligible_reports;
+  assert.deepEqual(reports.map((r: {id: string}) => r.id), [matchingBusinessReportId]);
+  const action = (await retest(desk, matchingBusinessReportId, 201, reports[0].affected_release_id)).body;
+  const correction = (await support.fetch("/staff/reports/corrections/" + action.linked_entity_id)).body.case;
+  assert.equal(correction.status, "reinspection_in_progress");
+  assert.equal(correction.affected_release_id, reports[0].affected_release_id);
+  assert.deepEqual(correction.frozen_item_ids, [sample]);
+  assert(!correction.frozen_item_ids.includes(benchmark.itemId));
+  assert.deepEqual(correction.paused_clock_ids, []);
+  assert.equal(correction.rework_obligation_id, null);
+  assert.equal((await pool.query(
+    "SELECT id FROM report_correction_cases WHERE business_report_id=$1", [unmeasuredMatch.reportId],
+  )).rowCount, 0);
+
+  // Separate synthetic submitted fixture, as in T64-3. Only one component was
+  // recorded (by item code); the matching release itself goes through render,
+  // independent QA and publish. Selection alone is not measurement evidence.
+  const mixed = await createActivePaidBenchmark(custA, {
+    codePrefix: "G64MIX", measurementSnapshot: { chest_width: 54.0 },
+  });
+  const order = await createAndPayMatchingCart(custA.client, mixed.referenceSampleId, 2, ["en-US"]);
+  const pair = await receiveAndIdentifyIncomingMatchSamples({
+    orgId: custA.orgId, orderLineId: order.lineId, serviceGroupId: order.serviceGroupId, qty: 2, prefix: "MIX",
+  });
+  const {taskId} = await compileReferenceMatchTask(order.orderId, order.lineId, order.serviceGroupId, pair.itemIds);
+  await pool.query(
+    `INSERT INTO inspection_results (id, task_id, item_key, component, attempt, status, typed_value, unit, method, is_final, recorded_by)
+     VALUES ($1,$2,'chest_width',$3,1,'RECORDED','54.2'::jsonb,'cm','calibrated_laser_tape',true,$4)`,
+    [randomUUID(), taskId, pair.itemCodes[0], inspectorA.userId],
+  );
+  await pool.query("UPDATE inspection_tasks SET state='SUBMITTED', revision=revision+1 WHERE id=$1", [taskId]);
+  const frozen = (await inspectorA.client.fetch("/staff/reports/business/freeze", {
+    order_line_id: order.lineId, report_kind: "golden_sample_matching",
+  }, "POST", 201)).body;
+  const brId = frozen.business_report.id;
+  for (const v of frozen.variants) {
+    const job = await inspectorA.client.fetch(`/staff/reports/variants/${v.id}/render-jobs`, {}, "POST", 201);
+    await inspectorA.client.fetch(`/staff/reports/render-jobs/${job.body.job.id}/execute`, {}, "POST", 200);
+    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, {
+      ...await inspectCandidate(reviewerA.client, v.id), decision: "approve", note: "Check the recorded component only.",
+    });
+  }
+  await reviewerA.client.fetch(`/staff/reports/business/${brId}/publish-release`, {}, "POST", 200);
+  const notMeasured = await open(order.orderId, pair.itemIds[1]!);
+  assert.deepEqual((await support.fetch(notMeasured)).body.eligible_reports, []);
+  await retest(notMeasured, brId, 409);
+  const measured = await open(order.orderId, pair.itemIds[0]!);
+  assert.deepEqual((await support.fetch(measured)).body.eligible_reports.map((r: {id: string}) => r.id), [brId]);
+  const mixedAction = (await retest(measured, brId, 201)).body;
+  const exact = (await support.fetch("/staff/reports/corrections/" + mixedAction.linked_entity_id)).body.case;
+  assert.deepEqual(exact.frozen_item_ids, [pair.itemIds[0]]);
 });
