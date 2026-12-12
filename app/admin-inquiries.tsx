@@ -1,5 +1,6 @@
 "use client";
 
+import type { SpecialInspectionCheck } from "../packages/core/special-inspection";
 import Link from "next/link";
 import { useState } from "react";
 import type { Actor } from "../packages/core/common";
@@ -117,6 +118,10 @@ export function AdminInquiriesDesk({ actor }: { actor: Actor }) {
   const [validDays, setValidDays] = useState("7");
   const [turnaroundDays, setTurnaroundDays] = useState("4");
   const [internalCostNote, setInternalCostNote] = useState("");
+  const [fulfillmentChecks,setFulfillmentChecks] = useState<SpecialInspectionCheck[]>([]);
+  const updateCheck = (index:number,patch:Partial<SpecialInspectionCheck>) => {
+    setFulfillmentChecks(current => current.map((check,position) => position === index ? {...check,...patch} : check));
+  };
 
   const listQuery = new URLSearchParams();
   if (statusFilter) listQuery.set("status", statusFilter);
@@ -158,7 +163,8 @@ export function AdminInquiriesDesk({ actor }: { actor: Actor }) {
           line_items: [
             {
               code: "CUSTOM_MANUAL_01",
-              service_type: "inspection",
+              service_type: fulfillmentChecks.length ? "custom_manual" : "inspection",
+              ...(fulfillmentChecks.length ? {fulfillment_checks:fulfillmentChecks} : {}),
               label_en: lineLabelEn.trim(),
               label_zh: lineLabelZh.trim(),
               quantity: qty,
@@ -475,6 +481,40 @@ export function AdminInquiriesDesk({ actor }: { actor: Actor }) {
                   内部成本备注（绝不向访客或客户暴露）
                   <input value={internalCostNote} onChange={(e) => setInternalCostNote(e.target.value)} placeholder="仅供内部核价备忘" />
                 </label>
+                <fieldset className="field stack-xs">
+                  <legend>逐件专项检查清单</legend>
+                  {fulfillmentChecks.map((check,index) => <div className="form card flat" key={index}>
+                    <div className="fields">
+                      <label>中文项目名<input maxLength={120} value={check.label_zh}
+                        onChange={event => updateCheck(index,{label_zh:event.target.value})} /></label>
+                      <label>英文项目名<input maxLength={120} value={check.label_en}
+                        onChange={event => updateCheck(index,{label_en:event.target.value})} /></label>
+                    </div>
+                    <label>中文检查方法<textarea maxLength={200} value={check.method_zh}
+                      onChange={event => updateCheck(index,{method_zh:event.target.value})} /></label>
+                    <label>英文检查方法<textarea maxLength={200} value={check.method_en}
+                      onChange={event => updateCheck(index,{method_en:event.target.value})} /></label>
+                    <div className="fields">
+                      <label>结果类型<select value={check.result_type} onChange={event => updateCheck(index,
+                        event.target.value === "measurement" ? {result_type:"measurement",unit:"cm"} : {result_type:"observation",unit:undefined})}>
+                        <option value="observation">文字观察</option>
+                        <option value="measurement">实测数值</option>
+                      </select></label>
+                      {check.result_type === "measurement" && <label>实测单位<select value={check.unit}
+                        onChange={event => updateCheck(index,{unit:event.target.value as SpecialInspectionCheck["unit"]})}>
+                        {["mm","cm","g","kg","count"].map(unit => <option key={unit} value={unit}>{unit === "count" ? "个" : unit}</option>)}
+                      </select></label>}
+                    </div>
+                    <label className="check"><input type="checkbox" checked={check.requires_photo}
+                      onChange={event => updateCheck(index,{requires_photo:event.target.checked})} /> 必须拍摄原件照片</label>
+                    <button type="button" className="button sm" onClick={() => setFulfillmentChecks(current =>
+                      current.filter((_,position) => position !== index))}>删除本项</button>
+                  </div>)}
+                  <button type="button" className="button sm" disabled={fulfillmentChecks.length >= 20} onClick={() =>
+                    setFulfillmentChecks(current => [...current,{
+                      label_zh:"",label_en:"",method_zh:"",method_en:"",result_type:"observation",requires_photo:true,
+                    }])}>添加专项检查</button>
+                </fieldset>
                 <button type="button" className="button primary sm" onClick={() => void createQuoteDraft()}>
                   保存报价草稿
                 </button>

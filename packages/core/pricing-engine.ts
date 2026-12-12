@@ -551,7 +551,9 @@ export function calculateUnifiedQuote(
       }
     }
 
-    if (optDef.manual_quote) {
+    if (sel.module_code === "M10") {
+      manualReasons.push("Online video purchase is unavailable pending verified clip duration and workstation delivery.");
+    } else if (optDef.manual_quote) {
       manualReasons.push(`Module ${sel.module_code}:${optCode} requires manual review quote.`);
     }
 
@@ -1907,6 +1909,7 @@ export async function createUnifiedQuote(db: DB, actor: Actor | null, rawInput: 
   const effectiveReq = { ...req, org_id: resolvedOrgId ?? undefined };
   const calc = calculateUnifiedQuote(bookSnap, catalogCtx, effectiveReq, { callerIsStaff });
   const unpricedStructure = calc.structure_quote_status !== null && calc.structure_quote_status !== "eligible";
+  const unpricedVideo = effectiveReq.modules.some(module => module.module_code === "M10");
 
   if (req.quote_kind === "simulation") {
     return {
@@ -1916,13 +1919,14 @@ export async function createUnifiedQuote(db: DB, actor: Actor | null, rawInput: 
       book_version_id: bookVersionId,
       book_version: bookVersionNum,
       ...calc,
-      ...(unpricedStructure ? {
+      ...(unpricedStructure || unpricedVideo ? {
         line_items: [], subtotal_cents: null, discount_cents: 0, minimum_topup_cents: 0, total_cents: null,
       } : {}),
     };
   }
 
   // Persist formal / supplement quote pinned to exact book_version_id
+  guard(!unpricedVideo, "MANUAL_QUOTE_REQUIRED", "Online video purchase is unavailable pending verified clip duration and workstation delivery.", 422);
   guard(!unpricedStructure, "MANUAL_QUOTE_REQUIRED", "Confirm eligible product construction before creating a formal quote.", 422);
   guard(bookVersionId, "PRICING_UNAVAILABLE", "Formal quotes require an approved pricing_book_version.", 422);
   const validityHours = Number(bookSnap.quote_validity_hours ?? 72);

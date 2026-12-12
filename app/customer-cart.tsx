@@ -1,5 +1,6 @@
 "use client";
 
+import { commercialPhotoPackSize, commercialPhotoSubjects, maximumCommercialPhotos, type CommercialPhotoSubject } from "../packages/core/commercial-photo-options";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -267,6 +268,16 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
   const [allocation, setAllocation] = useState<VariantAllocations>((snapshot.variant_allocations ?? {}) as VariantAllocations);
   const [quantity, setQuantity] = useState(String(snapshot.coverage_mode === "percentage" ? snapshot.coverage_pct : coverage.coverage_qty));
   const [overlap, setOverlap] = useState(coverage.overlap_mode);
+  const [photoRequests, setPhotoRequests] = useState<Array<{subject?: CommercialPhotoSubject; detail?: string}>>(
+    Array.isArray(snapshot.photo_requests) ? snapshot.photo_requests : [],
+  );
+  const isPhoto = module.code === "M09";
+  const photoPack = optionCode === "extra_5_photos";
+  const photoCount = isPhoto && Number.isInteger(Number(quantity))
+    ? Math.max(0,Math.min(maximumCommercialPhotos,Number(quantity) * (photoPack ? commercialPhotoPackSize : 1))) : 0;
+  const photosReady = !isPhoto || (photoCount > 0 && Array.from({length:photoCount},(_,index) => photoRequests[index])
+    .every(photo => photo?.subject && (photoPack || photo.detail?.trim())));
+
   const option = module.options[optionCode];
   const unit = option?.billing_unit ?? module.billing_unit;
   const perItem = unit === "per_piece" || unit === "per_set";
@@ -280,7 +291,7 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
 
   return <form className="form card flat" onSubmit={(event) => {
     event.preventDefault();
-    if (busy || !option || (byVariant && !variantTotal) || (option.requires_destructive_auth && !canAuthorize)) return;
+    if (busy || !option || !photosReady || (byVariant && !variantTotal) || (option.requires_destructive_auth && !canAuthorize)) return;
     const { coverage_pct: _previousPercentage, variant_allocations: _previousAllocation, ...pricingSnapshot } = snapshot;
     onSave({
       ...coverage,
@@ -292,6 +303,10 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
         coverage_mode: percentage ? "percentage" : "exact_count",
         ...(percentage ? { coverage_pct: Number(quantity) } : {}),
         ...(byVariant ? { variant_allocations: selectedVariants } : {}),
+        ...(isPhoto ? { photo_requests: photoRequests.slice(0,photoCount).map(photo => ({
+          subject:photo.subject, ...(photo.detail?.trim() ? { detail:photo.detail.trim() } : {}),
+        })) } : {}),
+
       },
     });
   }}>
@@ -301,6 +316,7 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
           const code = event.target.value;
           const nextUnit = module.options[code]?.billing_unit ?? module.billing_unit;
           if (nextUnit !== unit) {
+            if (isPhoto) setPhotoRequests([]);
             setMode("exact_count");
             setQuantity(String(nextUnit === "per_piece" || nextUnit === "per_set" ? maxPieces : 1));
           }
@@ -326,9 +342,11 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
       {!byVariant && <label>{percentage ? (zh ? "覆盖比例 (%)" : "Coverage (%)")
         : perItem ? (zh ? "覆盖数量" : "Items covered") : unit === "per_test_group"
           ? (zh ? "测试组数" : "Functional test groups") : unit === "per_carton"
-            ? (zh ? "实际外箱数量" : "Outer cartons") : (zh ? "计费数量" : "Billable quantity")}
+            ? (zh ? "实际外箱数量" : "Outer cartons") : isPhoto
+              ? (photoPack ? (zh ? "五张照片包数" : "Five-photo packs") : (zh ? "单张照片数" : "Individual photos"))
+              : (zh ? "计费数量" : "Billable quantity")}
         <input type="number" min={percentage ? 0.1 : 1} step={percentage ? 0.1 : 1}
-          max={percentage ? 100 : perItem ? maxPieces : 10000}
+          max={percentage ? 100 : perItem ? maxPieces : isPhoto ? maximumCommercialPhotos / (photoPack ? commercialPhotoPackSize : 1) : 10000}
           value={quantity} required disabled={busy} onChange={event => setQuantity(event.target.value)} />
       </label>}
       {perItem && <label>{zh ? "选样方式" : "Sampling method"}
@@ -338,6 +356,33 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
         </select>
       </label>}
     </div>
+    {isPhoto && <fieldset className="field stack-xs">
+      <legend>{zh ? "加拍清单" : "Requested photographs"} · {photoCount}</legend>
+      <p className="small muted">{zh ? "每张指定一个角度或细节。基础照、检测必要照片及缺陷照已含在检测服务内。"
+        : "Choose a subject for each photograph. Base, required inspection and defect evidence are included in the inspection."}</p>
+      {Array.from({length:photoCount},(_,index) => {
+        const photo = photoRequests[index] ?? {};
+        const update = (patch: typeof photo) => setPhotoRequests(current => {
+          const next = [...current];
+          next[index] = { ...current[index], ...patch };
+          return next;
+        });
+        return <div className="fields" key={index}>
+          <label>{zh ? `第 ${index + 1} 张的角度或细节` : `Subject for photo ${index + 1}`}
+            <select required value={photo.subject ?? ""} disabled={busy}
+              onChange={event => update({subject:event.target.value as CommercialPhotoSubject})}>
+              <option value="">{zh ? "选择拍摄对象" : "Select subject"}</option>
+              {Object.entries(commercialPhotoSubjects).map(([key,names]) =>
+                <option key={key} value={key}>{names[zh ? 0 : 1]}</option>)}
+            </select>
+          </label>
+          <label>{zh ? "拍摄要求" : "Framing or detail"}
+            <input maxLength={160} required={!photoPack} value={photo.detail ?? ""} disabled={busy}
+              onChange={event => update({detail:event.target.value})} />
+          </label>
+        </div>;
+      })}
+    </fieldset>}
     {byVariant && <fieldset className="field">
       <legend>{zh ? "各变体检测件数" : "Inspection quantity by variant"} · {variantTotal}</legend>
       <div className="fields">{variants.map(variant => <label key={variant.variant_id}>
@@ -350,7 +395,7 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
       </label>)}</div>
     </fieldset>}
     <div className="actions">
-      <button type="submit" className="button sm primary" disabled={busy || !option || (byVariant && !variantTotal)}>{zh ? "保存检测设置" : "Save inspection settings"}</button>
+      <button type="submit" className="button sm primary" disabled={busy || !option || !photosReady || (byVariant && !variantTotal)}>{zh ? "保存检测设置" : "Save inspection settings"}</button>
       <button type="button" className="button sm" disabled={busy} onClick={onCancel}>{zh ? "取消" : "Cancel"}</button>
     </div>
   </form>;
@@ -852,6 +897,10 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
     if (mod.code === "M01") return;
     const billingUnit = mod.options[mod.default_option]?.billing_unit ?? mod.billing_unit;
     const exists = grp.module_coverages.some((c) => c.module_code === mod.code);
+    if (mod.code === "M09" && !exists) {
+      setEditingModule(grp.id + ":" + mod.code);
+      return;
+    }
     const nextList = exists
       ? grp.module_coverages.filter((c) => c.module_code !== mod.code)
       : [
@@ -1932,20 +1981,23 @@ export function CustomerInspectionCart({ customerId: _customerId }: { customerId
                               </label>
                               {activeCov && <div className="row small">
                                 {option && <span>{zh ? option.label_zh : option.label_en} × {activeCov.coverage_qty} · {fmtUsd(activeCov.subtotal_cents, locale, option.manual_quote)}</span>}
-                                {covVisible && editingModule !== key && <button type="button" className="button sm"
+                                {(covVisible || mod.code === "M09") && editingModule !== key && <button type="button" className="button sm"
                                   disabled={busy || editingModule !== null} onClick={() => setEditingModule(key)}>
                                   {zh ? "调整检测设置" : "Edit inspection settings"}
                                 </button>}
                               </div>}
                             </div>
-                            {activeCov && editingModule === key && <ModuleCoverageForm module={mod} coverage={activeCov}
+                            {editingModule === key && <ModuleCoverageForm module={mod} coverage={activeCov ?? {
+                              module_code:mod.code, coverage_qty:1, overlap_mode:"allow_overlap", unit_cents:0, subtotal_cents:0,
+                              pricing_snapshot:{option_code:mod.default_option},
+                            }}
                               maxPieces={grp.purchased_base_inspection_qty} canAuthorize={grp.customer_authorized_destructive}
                               variants={grp.service_type === "inspection" ? (grp.optional_variant_matrix ?? []).filter(
                                 (row): row is CommerceVariant => typeof row.variant_id === "string" && typeof row.inspection_qty === "number",
                               ) : []}
                               busy={busy} locale={locale} onCancel={() => setEditingModule(null)}
                               onSave={async (updated) => {
-                                const coverages = grp.module_coverages.map((c) => c.module_code === mod.code ? updated : c);
+                                const coverages = [...grp.module_coverages.filter(c => c.module_code !== mod.code),updated];
                                 const saved = await patchGroup(grp.id, { preset: "custom", module_coverages: buildCoveragesPayload(coverages) });
                                 if (saved) setEditingModule(null);
                               }} />}

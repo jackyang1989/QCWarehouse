@@ -1,3 +1,4 @@
+import { specialInspectionCheckSchema, type SpecialInspectionCheck } from "./special-inspection";
 import { z } from "zod";
 import { transaction, type DB } from "../db";
 import { requireCustomerActive } from "./auth";
@@ -721,6 +722,7 @@ export async function executeAcceptManualQuote(
       qty: number;
       line_code: string;
       source_service_type: string;
+      fulfillment_checks?: SpecialInspectionCheck[];
       allocated_cents: number;
     }> = [];
 
@@ -784,6 +786,7 @@ export async function executeAcceptManualQuote(
         qty,
         line_code: String(li.code ?? `MQ-${i + 1}`),
         source_service_type: rawSvcType,
+        ...(li.fulfillment_checks ? {fulfillment_checks:z.array(specialInspectionCheckSchema).min(1).max(20).parse(li.fulfillment_checks)} : {}),
         allocated_cents: allocatedPerGroup[i],
       });
     }
@@ -904,6 +907,7 @@ export async function executeAcceptManualQuote(
             purchased_base_inspection_qty: g.qty,
             manual_quote_line_code: g.line_code,
             source_service_type: g.source_service_type,
+            ...(g.fulfillment_checks ? {special_inspection_checks:g.fulfillment_checks} : {}),
           }),
           JSON.stringify(draftItems),
         ],

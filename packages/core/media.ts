@@ -1,3 +1,4 @@
+import { assignedCommercialPhotos } from "./commercial-photo";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import sharp from "sharp";
 import { z } from "zod";
@@ -13,6 +14,7 @@ export const mediaKindSchema = z.enum([
   "intake_outer",
   "intake_open",
   "shot",
+  "commercial_photo",
   "defect",
   "attachment",
   "label_photo",
@@ -137,10 +139,12 @@ export async function processImageBytes(bytes: Buffer) {
   let width: number | null = null;
   let height: number | null = null;
   let capturedAt: Date | null = null;
+  let sourceFormat: string | undefined;
   try {
     const base = sharp(bytes, { limitInputPixels: 30_000_000 });
     const meta = await base.metadata();
     capturedAt = parseExifDate(meta.exif);
+    sourceFormat = meta.format;
     const fullResult = await sharp(bytes, { limitInputPixels: 30_000_000 })
       .rotate()
       .resize({ width: 2400, height: 2400, fit: "inside", withoutEnlargement: true })
@@ -156,7 +160,7 @@ export async function processImageBytes(bytes: Buffer) {
   } catch {
     throw new Problem("FILE_INVALID", "Upload a valid raster image.", 422);
   }
-  return { fullData, thumbData, width, height, capturedAt };
+  return { fullData, thumbData, width, height, capturedAt, sourceFormat };
 }
 
 export async function createMediaUploadUrl(
@@ -220,6 +224,18 @@ export async function createMediaUploadUrl(
         guard(org === item.org_id, "EVIDENCE_MISMATCH", "Item scope does not match.", 422);
       }
     }
+  }
+
+  if (input.kind === "commercial_photo") {
+    role(actor,"inspector");
+    guard(input.task_id && input.item_id && input.component === "main" && !input.shot_code && !input.point_code && !input.result_id && !input.package_id,
+      "EVIDENCE_MISMATCH", "Upload a photography original to its assigned item task before binding it to a purchased slot.", 422);
+    const task = await one(db,`SELECT t.state,t.assignee_id,t.compiled_modules,o.commerce_cart_id,
+        l.attributes AS line_attributes,a.item_id
+      FROM inspection_tasks t JOIN order_lines l ON l.id=t.order_line_id JOIN orders o ON o.id=l.order_id
+      JOIN order_line_item_links a ON a.id=t.assignment_id AND a.unlinked_at IS NULL WHERE t.id=$1`, [input.task_id]);
+    guard(task.assignee_id === actor.id && task.state === "IN_PROGRESS" && task.item_id === input.item_id && assignedCommercialPhotos(task).length,
+      "EVIDENCE_MISMATCH", "The task and actual item must have assigned photography coverage.", 422);
   }
 
   const id = uuid();
@@ -383,6 +399,10 @@ export async function completeMediaUpload(db: Pick<DB, "query">, actor: Actor, m
   let processed: Awaited<ReturnType<typeof processImageBytes>>;
   try {
     processed = await processImageBytes(staged.data);
+    if (m.kind === "commercial_photo") {
+      const expectedFormat = m.mime === "image/heic" ? "heif" : m.mime.split("/")[1];
+      guard(processed.sourceFormat === expectedFormat,"FILE_INVALID","Photography original bytes must match the declared image format.",422);
+    }
   } catch (err) {
     await pool.query("delete from private_files where key=$1", [stagingKey]);
     await pool.query("update media_assets set status='rejected' where id=$1", [mediaId]);
@@ -390,10 +410,13 @@ export async function completeMediaUpload(db: Pick<DB, "query">, actor: Actor, m
   }
 
   const thumbKey = m.thumb_key ?? "thumb/" + mediaId;
+  const original = m.kind === "commercial_photo";
+  const storedBytes = original ? staged.data : processed.fullData;
+  const storedMime = original ? m.mime : "image/jpeg";
   await db.query(
-    `insert into private_files(key,data,mime) values($1,$2,'image/jpeg')
+    `insert into private_files(key,data,mime) values($1,$2,$3)
      on conflict(key) do update set data=excluded.data,mime=excluded.mime`,
-    [m.object_key, processed.fullData]
+    [m.object_key, storedBytes, storedMime]
   );
   await db.query(
     `insert into private_files(key,data,mime) values($1,$2,'image/jpeg')
@@ -413,10 +436,10 @@ export async function completeMediaUpload(db: Pick<DB, "query">, actor: Actor, m
   }>(
     db,
     `update media_assets
-     set status='ready', mime='image/jpeg', size_bytes=$2, width=$3, height=$4, thumb_key=$5, captured_at=coalesce($6,captured_at)
+     set status='ready', mime=$7, size_bytes=$2, width=$3, height=$4, thumb_key=$5, captured_at=coalesce($6,captured_at)
      where id=$1
      returning id, status, sha256, width, height, thumb_key, captured_at`,
-    [mediaId, processed.fullData.length, processed.width, processed.height, thumbKey, processed.capturedAt]
+    [mediaId, storedBytes.length, processed.width, processed.height, thumbKey, processed.capturedAt, storedMime]
   );
   await audit(db, actor, "complete_media_upload", "media_assets", mediaId, {
     sha256: m.sha256,
@@ -502,6 +525,23 @@ export async function authorizeMediaRead(db: DB, actor: Actor, id: string) {
       return m;
     }
     if (m.kind === "dispatch" && m.org_id === org && m.shipment_id) {
+      return m;
+    }
+    if (m.kind === "commercial_photo") {
+      guard(m.org_id === org,"NOT_FOUND","Photo not found.",404);
+      await one(db,`SELECT 1 FROM report_publish_releases release
+        JOIN report_fact_versions fv ON fv.id=release.fact_version_id
+        WHERE release.org_id=$2 AND EXISTS (
+          SELECT 1 FROM jsonb_array_elements(COALESCE(fv.facts->'commercial_photos','[]'::jsonb)) photo
+          WHERE photo->>'evidence_id'=$1
+        )
+        UNION ALL
+        SELECT 1 FROM report_versions v JOIN reports r ON r.id=v.report_id JOIN orders o ON o.id=r.order_id
+        WHERE o.org_id=$2 AND v.state IN ('published','superseded') AND EXISTS (
+          SELECT 1 FROM jsonb_array_elements(v.snapshot->'sections') section,
+            jsonb_array_elements(COALESCE(section->'commercial_photos','[]'::jsonb)) photo
+          WHERE photo->>'evidence_id'=$1
+        ) LIMIT 1`, [id,org]);
       return m;
     }
     guard(m.org_id === org && Boolean(m.result_id || m.shot_code || m.point_code), "NOT_FOUND", "Photo not found.", 404);

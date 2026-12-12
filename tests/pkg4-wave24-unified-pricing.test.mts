@@ -320,6 +320,16 @@ test("2. Exact §43.2 four worked examples, compiled tasks, rounding, exclusions
   assert.equal(setQuote.compiled_task_plan.billing_unit, "set");
   assert.deepEqual(setQuote.compiled_task_plan.included_components, ["top", "pants"]);
 
+  const videoRequest = {
+    service_type:"inspection", product_type_code:"t_shirt", base_qty:1,
+    modules:[{module_code:"M10",option_code:"up_to_30s",coverage_qty:1}],
+  };
+  const videoQuote = await cust.fetch("/pricing/quote", {...videoRequest,quote_kind:"simulation"});
+  assert.equal(videoQuote.manual_quote_required,true);
+  assert.equal(videoQuote.total_cents,null);
+  assert(videoQuote.manual_quote_reasons.some((reason:string) => reason.includes("verified clip duration")));
+  await cust.fetch("/pricing/quote",{...videoRequest,quote_kind:"formal"},"POST",422);
+
   // L5 / M11 manual quote requirement & M05 destructive authorization guard
   const l5Quote = await cust.fetch("/pricing/quote", {
     service_type: "inspection",

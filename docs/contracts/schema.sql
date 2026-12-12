@@ -440,7 +440,7 @@ CREATE TABLE media_assets (
   item_id uuid REFERENCES warehouse_items,
   package_id uuid REFERENCES packages(id),
   task_id uuid REFERENCES inspection_tasks,
-  kind text NOT NULL CHECK (kind IN ('intake_outer','intake_open','shot','defect','attachment','label_photo','dispatch')),
+  kind text NOT NULL CHECK (kind IN ('intake_outer','intake_open','shot','defect','attachment','label_photo','dispatch','commercial_photo')),
   component text,
   shot_code text,                                    -- front、back、tag ...
   point_code text,                                   -- 测量证据照

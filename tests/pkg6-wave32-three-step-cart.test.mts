@@ -2021,3 +2021,124 @@ test("M08 freezes per-item and per-carton purchases and requires subject-specifi
     assert(pieceHtml.includes(garment.code) && pieceHtml.includes("SKU-1"));
   }
 });
+
+test("M09 purchases close only with distinct photo originals on the selected physical item", async () => {
+  await pool.query("DELETE FROM verification_challenges WHERE target_email::text = ANY($1::text[])",
+    [[customerA.email, "receiving@qcw.test", "inspector@qcw.test"]]);
+  const customer = new Client();
+  const receiver = new Client();
+  const inspector = new Client();
+  await customer.loginWithMfa(customerA.email);
+  await receiver.loginWithMfa("receiving@qcw.test");
+  await inspector.loginWithMfa("inspector@qcw.test");
+  const { body: { cart } } = await customer.fetch("/me/commerce/carts", {}, "POST", 201);
+  const { rows: [polo] } = await pool.query("SELECT id FROM catalog_product_types WHERE code='polo_shirt'");
+  const group = {
+    service_type:"inspection", catalog_product_type_id:polo.id, preset:"custom", structure_answers:{has_buttons:true},
+    purchased_base_inspection_qty:1, expected_inbound_qty:1,
+  };
+  const planRequests = [
+    {subject:"left_side"}, {subject:"right_side"}, {subject:"interior"},
+    {subject:"collar",detail:"Show the folded collar edge"}, {subject:"hem"},
+  ];
+  const configure = (photoRequests: unknown[], status: number, option = "extra_5_photos") =>
+    customer.fetch(`/me/commerce/carts/${cart.id}/service-groups`, {...group, module_coverages:[{
+      module_code:"M09", coverage_qty:1, overlap_mode:"allow_overlap",
+      pricing_snapshot:{option_code:option,photo_requests:photoRequests},
+    }]}, "POST", status);
+  assert.equal((await configure([{subject:"zipper"}],422,"detail_photo")).body.error.code,"COMMERCIAL_PHOTO_SCOPE_INVALID");
+  assert.equal((await configure([{subject:"front_full"},...planRequests.slice(1)],422)).body.error.code,"COMMERCIAL_PHOTO_SCOPE_INVALID");
+  await configure(planRequests,201);
+  const { body: payment } = await customer.fetch(`/cart/${cart.id}/pay`, {channel:"stripe",acknowledgements:{
+    terms_accepted:true, scope_limitations_accepted:true, storage_policy_accepted:true, no_aql_certification_accepted:true,
+  }});
+  assert.equal(payment.commercial_snapshot.groups[0].line_items.find((row:any) => row.module_code === "M09").amount_cents,500);
+  await customer.fetch(`/checkout/demo/${payment.attempt_id}`,{});
+  const { rows:[line] } = await pool.query("SELECT id,attributes FROM order_lines WHERE order_id=$1",[payment.order_id]);
+  assert.deepEqual(line.attributes.commercial_photos.map((slot:any) => slot.subject),planRequests.map(slot => slot.subject));
+  const id = await insertWarehouseItem(customerA.orgId,customerA.userId,`S-${randomUUID().slice(0,6).toUpperCase()}`);
+  const { rows:[parcel] } = await pool.query("SELECT p.* FROM packages p JOIN warehouse_items w ON w.package_id=p.id WHERE w.id=$1",[id]);
+  await receiver.fetch(`/staff/packages/${parcel.id}/identify`,{
+    revision:parcel.revision,mode:"same_scope_batch",item_ids:[id],order_line_id:line.id,auto_create_print_job:false,require_label_readback:false,
+  });
+  const {body:{plan}} = await receiver.fetch("/staff/sampling-plans/lock",{
+    order_id:payment.order_id,order_line_id:line.id,selection_method:"designated_samples",designated_item_ids:[id],allow_partial_batch:true,
+  },"POST",201);
+  const {body:compiled} = await receiver.fetch(`/staff/sampling-plans/${plan.id}/compile`,{});
+  const path = `/staff/inspection-tasks/${compiled.tasks[0].id}`;
+  const {body:task} = await inspector.fetch(path);
+  const {body:started} = await inspector.fetch(`${path}/start`,{revision:task.revision});
+  let rev = started.revision;
+  assert.equal(task.item_id,id);
+  assert.equal(task.commercial_photo_slots.length,5);
+  const {rows:[operator]} = await pool.query("SELECT user_id FROM user_emails WHERE normalized_email='inspector@qcw.test'");
+  async function insertPhoto(kind:string, sha:string, extra:{shot?:string; item?:string}={}) {
+    const mediaId = randomUUID();
+    await pool.query(`INSERT INTO media_assets(id,org_id,item_id,task_id,kind,object_key,mime,size_bytes,sha256,status,uploaded_by,component,shot_code)
+      VALUES($1,$2,$3,$4,$5,$6,'image/png',1024,$7,'ready',$8,'main',$9)`,
+      [mediaId,customerA.orgId,extra.item ?? id,task.id,kind,`m09-test/${mediaId}.png`,sha,operator.user_id,extra.shot ?? null]);
+    return mediaId;
+  }
+  async function bind(mediaId:string, slot:string, status:number) {
+    const response = await inspector.fetch(`${path}/shots`,{revision:rev,media_id:mediaId,component:"main",shot_code:slot},"POST",status);
+    if (status === 200) rev = response.body.revision;
+    return response.body;
+  }
+  const baseSha = sha256("m09-fixture-base");
+  const basePhoto = await insertPhoto("shot",baseSha,{shot:task.content.shots.find((row:any) => row.required)?.code});
+  const defect = await insertPhoto("defect",sha256("m09-fixture-defect"));
+  const otherItem = await insertWarehouseItem(customerA.orgId,customerA.userId,`S-${randomUUID().slice(0,6).toUpperCase()}`);
+  const wrongItemPhoto = await insertPhoto("commercial_photo",sha256("wrong-item"),{item:otherItem});
+  const duplicatedBase = await insertPhoto("commercial_photo",baseSha);
+  for (const candidate of [basePhoto,defect,wrongItemPhoto,duplicatedBase]) {
+    assert.equal((await bind(candidate,"m09_1",candidate === wrongItemPhoto || candidate === duplicatedBase ? 422 : 409)).error.code,"EVIDENCE_MISMATCH");
+  }
+  for (const shot of task.content.shots.filter((row:any) => row.required)) {
+    if (shot.code === task.content.shots.find((row:any) => row.required)?.code) continue;
+    await insertPhoto("shot",sha256(shot.code),{shot:shot.code});
+  }
+  const results = [];
+  for (const check of task.content.checks) {
+    results.push({item_key:check.key,component:"main",attempt:1,status:"RECORDED",method:check.method,is_final:true,
+      typed_value:check.type === "boolean" ? true : "Observed during inspection.",
+      ...(check.evidence ? {evidence_ids:[await insertPhoto("shot",sha256(check.key))]} : {}),
+    });
+  }
+  const {body:saved} = await inspector.fetch(`${path}/results`,{revision:rev,results},"PUT",200);
+  rev = saved.revision;
+  const {body:missing} = await inspector.fetch(`${path}/completeness`);
+  assert.deepEqual(missing.missing.map((entry:any) => entry.code),["m09_1","m09_2","m09_3","m09_4","m09_5"]);
+  await inspector.fetch(`${path}/submit`,{revision:rev},"POST",409);
+  const freeze = (status:number) => inspector.fetch("/staff/reports/business/freeze",
+    {order_line_id:line.id,report_kind:"product_inspection"},"POST",status);
+  await freeze(422);
+  const expectedOriginals = [];
+  for (const slot of task.commercial_photo_slots) {
+    const sha = sha256(`original-${slot.code}`);
+    const mediaId = await insertPhoto("commercial_photo",sha);
+    await bind(mediaId,slot.code,200);
+    expectedOriginals.push([mediaId,sha]);
+  }
+  await inspector.fetch(`${path}/submit`,{revision:rev});
+  const {body:frozen} = await freeze(201);
+  const photos = frozen.fact_version.facts.commercial_photos;
+  assert.deepEqual(photos.map((photo:any) => [photo.evidence_id,photo.original_sha256]),expectedOriginals);
+  assert(photos.every((photo:any) => photo.item_code === task.item_code));
+  assert.equal(photos[3].detail,"Show the folded collar edge");
+  await customer.fetch(`/media/${photos[0].evidence_id}`,undefined,"GET",404);
+  const {getDefaultReportTemplateSpecs} = await import("../packages/core/report-templates");
+  const {buildCanonicalRenderDocument,renderReportHtml} = await import("../packages/core/report-renderer");
+  const template = getDefaultReportTemplateSpecs().find(spec => spec.template_kind === "product_inspection")!;
+  const facts = frozen.fact_version.facts;
+  for (const locale of ["zh-CN","en-US"] as const) {
+    const {document,source_document_hash} = buildCanonicalRenderDocument({
+      template:{...template,version_id:randomUUID(),version_no:1,semantic_version:"m09-test",config_hash:sha256("m09-test")},
+      locale,facts,factVersionId:randomUUID(),factVersion:1,factHash:sha256(JSON.stringify(facts)),isTestSample:true,
+    });
+    const html = renderReportHtml(document,source_document_hash).html;
+    assert(html.includes(locale === "zh-CN" ? "加购专项照片" : "Purchased Photography"));
+    assert(html.includes(task.item_code) && html.includes("Show the folded collar edge"));
+    assert(photos.every((photo:any) => html.includes(`/api/v1/media/${photo.evidence_id}`) && html.includes(photo.original_sha256)));
+  }
+
+});

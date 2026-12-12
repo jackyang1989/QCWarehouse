@@ -1,3 +1,5 @@
+import type { PricingLineItem } from "./pricing-engine";
+import { freezeCommercialPhotos } from "./commercial-photo";
 import { z } from "zod";
 import { transaction, type DB } from "../db";
 import { currentTerms, requireCustomerActive } from "./auth";
@@ -171,6 +173,10 @@ function computeCommercialFingerprint(
           module_code: String(mc.module_code),
           coverage_qty: Number(mc.coverage_qty),
           overlap_mode: String(mc.overlap_mode),
+          ...(mc.module_code === "M09" ? {
+            option_code: mc.pricing_snapshot?.option_code,
+            photo_requests: canonicalizeJson(mc.pricing_snapshot?.photo_requests ?? []),
+          } : {}),
           ...(mc.pricing_snapshot?.variant_allocations ? {
             variant_allocations: canonicalizeJson(mc.pricing_snapshot.variant_allocations),
             option_code: mc.pricing_snapshot.option_code,
@@ -604,6 +610,7 @@ type FrozenGroupQuote = {
   measurement_execution?: PurchasedMeasurement;
   weighing_execution?: PurchasedWeighing | null;
   visual_inspections?: PurchasedVisualInspection[];
+  line_items?: PricingLineItem[];
   variant_module_coverages?: Array<{ module_code: string; option_code: string; allocations: VariantAllocations }>;
 };
 
@@ -650,6 +657,13 @@ function buildOrderLinePayload(
       : {}),
   };
   const scopedCoverages = new Map(summaryGroup.variant_module_coverages?.map(coverage => [coverage.module_code, coverage]));
+  const photoCoverage = (grp.module_coverages as any[]).find(mc => mc.module_code === "M09");
+  const photoPrice = summaryGroup.line_items?.find(item => item.module_code === "M09");
+  const commercialPhotos = photoCoverage
+    ? freezeCommercialPhotos(photoPrice?.option_code, photoPrice?.billing_unit, Number(photoPrice?.quantity),
+      photoCoverage.pricing_snapshot?.photo_requests)
+    : [];
+
   const attributes = {
     service_group_id: String(grp.id),
     group_label: String(grp.group_label),
@@ -669,6 +683,7 @@ function buildOrderLinePayload(
         subtotal_cents: Number(mc.subtotal_cents ?? 0),
         ...(typeof mc.pricing_snapshot?.option_code === "string" ? { option_code: mc.pricing_snapshot.option_code } : {}),
         ...(billingUnit === "per_test_group" || billingUnit === "per_carton" ? { billing_unit: billingUnit } : {}),
+        ...(mc.module_code === "M09" && photoPrice ? { billing_unit: photoPrice.billing_unit } : {}),
         ...(scopedCoverages.has(mc.module_code) ? {
           option_code: scopedCoverages.get(mc.module_code)!.option_code,
           variant_allocations: scopedCoverages.get(mc.module_code)!.allocations,
@@ -682,6 +697,7 @@ function buildOrderLinePayload(
     ...(summaryGroup.measurement_execution ? { measurement_execution: summaryGroup.measurement_execution } : {}),
     ...(summaryGroup.weighing_execution !== undefined ? { weighing_execution: summaryGroup.weighing_execution } : {}),
     ...(summaryGroup.visual_inspections?.length ? { visual_inspections: summaryGroup.visual_inspections } : {}),
+    ...(commercialPhotos.length ? { commercial_photos: commercialPhotos } : {}),
   };
   const snapshotLine = {
     category_id: tpl.category_id,

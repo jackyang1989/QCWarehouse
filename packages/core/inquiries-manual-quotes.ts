@@ -1,3 +1,4 @@
+import { specialInspectionCheckSchema } from "./special-inspection";
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { DB } from "../db";
@@ -173,11 +174,15 @@ export const manualQuoteLineItemSchema = z
     quantity: z.number().int().min(1).max(1_000_000),
     unit_cents: z.number().int().min(0).max(100_000_000),
     amount_cents: z.number().int().min(0).max(1_000_000_000),
+    fulfillment_checks: z.array(specialInspectionCheckSchema).min(1).max(20).optional(),
     is_manual_override: z.boolean().default(false),
     override_reason: safeText(4, 300, "override_reason").optional(),
   })
   .strict()
   .superRefine((val, ctx) => {
+    if (val.fulfillment_checks && !["inspection","custom_manual"].includes(val.service_type)) {
+      ctx.addIssue({code:"custom",path:["fulfillment_checks"],message:"Per-item special checks require a standard or custom inspection."});
+    }
     if (val.amount_cents !== val.quantity * val.unit_cents) {
       ctx.addIssue({
         code: "custom",
@@ -1391,6 +1396,7 @@ export async function approveAndSendStructuredManualQuote(
       quantity: li.quantity,
       unit_cents: li.unit_cents,
       amount_cents: li.amount_cents,
+      ...(li.fulfillment_checks ? { fulfillment_checks:li.fulfillment_checks } : {}),
     })),
     subtotal_cents: cur.subtotal_cents,
     discount_cents: cur.discount_cents,

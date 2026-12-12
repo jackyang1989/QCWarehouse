@@ -194,6 +194,8 @@ export interface CanonicalRenderDocument {
   };
   measurements: CanonicalMeasurementRow[];
   visual_observations?: CanonicalVisualObservation[];
+  commercial_photos?: Array<{ item_code:string; title:string; detail?:string; evidence_id:string; original_sha256:string }>;
+
   tolerance_stats: {
     evaluated_count: number;
     within_count: number;
@@ -701,12 +703,21 @@ export function buildCanonicalRenderDocument(params: {
     return {
       sample_code: row.carton_code ?? taskCodeById.get(String(row.task_id)) ?? "—", module_code: String(row.module_code),
       title: formatMissing(zh ? row.label_zh : row.label_en),
-      observation: trMap.get(`result:${row.task_id}:${row.component}:${row.check_key}:typed_value`) ?? formatMissing(row.observed),
+      observation: [
+        trMap.get(`result:${row.task_id}:${row.component}:${row.check_key}:typed_value`) ?? formatMissing(row.observed),
+        row.unit,
+      ].filter(Boolean).join(" "),
       method: [formatMissing(zh ? row.method_zh : row.method_en), zh ? row.additional_method?.zh : row.additional_method?.en].filter(Boolean).join(" "),
-      limit: formatMissing(zh ? row.limit_zh : row.limit_en),
+      limit: row.module_code === "M11" ? "" : formatMissing(zh ? row.limit_zh : row.limit_en),
       context, photos: row.photos,
     };
   });
+
+  const commercialPhotos = (Array.isArray(facts.commercial_photos) ? facts.commercial_photos : []).map(photo => ({
+    item_code:String(photo.item_code), title:String(locale === "zh-CN" ? photo.zh : photo.en),
+    ...(photo.detail ? { detail:String(photo.detail) } : {}),
+    evidence_id:String(photo.evidence_id), original_sha256:String(photo.original_sha256),
+  }));
 
   const measurements: CanonicalMeasurementRow[] = [];
   const packagingItems: CanonicalMeasurementRow[] = [];
@@ -956,6 +967,12 @@ export function buildCanonicalRenderDocument(params: {
         : locale === "zh-CN" ? "颜色与面料专项检查" : "Purchased Color & Fabric Checks" });
   }
 
+  if (commercialPhotos.length) {
+    includedKeys.push("commercial_photos");
+    includedSections.push({ key:"commercial_photos",display_condition:"always",
+      title:locale === "zh-CN" ? "加购专项照片" : "Purchased Photography" });
+  }
+
   const inspectedCodes = Array.isArray(samplingRaw.inspected_item_codes)
     ? samplingRaw.inspected_item_codes.map((x) => String(x))
     : [];
@@ -1012,6 +1029,7 @@ export function buildCanonicalRenderDocument(params: {
     },
     measurements,
     ...(visualObservations.length ? { visual_observations: visualObservations } : {}),
+    ...(commercialPhotos.length ? { commercial_photos: commercialPhotos } : {}),
     tolerance_stats: {
       evaluated_count: tolEvaluated,
       within_count: tolWithin,
@@ -1207,6 +1225,10 @@ export function renderReportHtml(
         ${row.context.map(value => `<p>${escapeHtml(value)}</p>`).join("")}
         <ul>${row.photos.map(photo => `<li>${isZh ? "原件照片" : "Original photo"} ${escapeHtml(photo.evidence_id)} · SHA-256 <code>${escapeHtml(photo.original_sha256)}</code></li>`).join("")}</ul>
       </article>`).join("");
+    } else if (sec.key === "commercial_photos") {
+      body = `<ul>${(doc.commercial_photos ?? []).map(photo => `<li><strong>${escapeHtml(photo.item_code + " · " + photo.title)}</strong>
+        ${photo.detail ? `<p>${escapeHtml(photo.detail)}</p>` : ""}<p><a href="/api/v1/media/${encodeURIComponent(photo.evidence_id)}">${isZh ? "打开原件照片" : "Open original photo"}</a>
+        · SHA-256 <code>${escapeHtml(photo.original_sha256)}</code></p></li>`).join("")}</ul>`;
     } else if (sec.key === "photo_evidence") {
       body = `<div class="photo-grid cols-${doc.page_config.photo_columns}">` +
         doc.photos.map((p) =>
@@ -1771,6 +1793,12 @@ export async function renderReportPdf(
         for (const photo of row.photos) {
           drawTextLines(`${isZh ? "原件照片" : "Original photo"} ${photo.evidence_id} | SHA-256 ${photo.original_sha256}`, { size: 8 });
         }
+      }
+    } else if (sec.key === "commercial_photos") {
+      for (const photo of doc.commercial_photos ?? []) {
+        drawTextLines(`${photo.item_code} | ${photo.title}`, { bold:true });
+        if (photo.detail) drawTextLines(photo.detail, { size:8.2 });
+        drawTextLines(`${isZh ? "原件照片" : "Original photo"} ${photo.evidence_id} | SHA-256 ${photo.original_sha256}`, { size:8 });
       }
     } else if (sec.key === "photo_evidence") {
       for (const p of doc.photos) {

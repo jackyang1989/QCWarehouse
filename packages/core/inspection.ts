@@ -1,3 +1,5 @@
+import { specialInspectionChecks } from "./special-inspection";
+import { assignedCommercialPhotos, commercialPhotoEvidence, loadCommercialPhotos, purchasedCommercialPhotos } from "./commercial-photo";
 import fs from "node:fs";
 import path from "node:path";
 import { conditionMatches } from "./template-conditions";
@@ -203,7 +205,8 @@ function executionTemplate(task: TaskModuleScope & { content?: unknown }): z.inf
       "This carton task does not have a frozen purchased inspection.", 409);
     return { ...template, checks: visual.flatMap(scope => scope.checks), shots: [], order_shots: [] };
   }
-  if (!purchase && weighing === undefined && !visual.length) return template;
+  const specialChecks = task.commerce_cart_id ? specialInspectionChecks(task.line_attributes) : [];
+  if (!purchase && weighing === undefined && !visual.length) return { ...template, checks:[...template.checks,...specialChecks] };
   const dimensional = taskHasDimensionalChecks(task);
   const checks = template.checks.filter(check =>
     (weighing === undefined || check.key !== "unit_weight_g") &&
@@ -224,7 +227,7 @@ function executionTemplate(task: TaskModuleScope & { content?: unknown }): z.inf
   for (const scope of visual) {
     for (const check of scope.checks) checks.push(check);
   }
-  return { ...template, checks };
+  return { ...template, checks:[...checks,...specialChecks] };
 }
 
 async function components(db:DB,t:{group_id?:string|null;content?:unknown;carton_package_id?:string|null;carton_code?:string|null}) {
@@ -315,13 +318,21 @@ export async function evaluateCompleteness(
     from inspection_results r where r.task_id=$1 order by r.component,r.item_key,r.attempt`,[t.id])).rows;
 
   const readyShots=(await db.query<{id:string;component:string|null;shot_code:string|null}>(
-    `select id,component,shot_code from media_assets where task_id=$1 and status='ready' and shot_code is not null`,
+    `select id,component,shot_code from media_assets where task_id=$1 and status='ready' and kind<>'commercial_photo' and shot_code is not null`,
     [t.id]
   )).rows;
-  const visualResultIds = allResults.filter(row => row.is_final && visualChecks.has(row.item_key)).map(row => row.id);
+  const specialKeys = new Set(t.commerce_cart_id && !t.carton_package_id ? specialInspectionChecks(t.line_attributes).map(check => check.key) : []);
+  const visualResultIds = allResults.filter(row => row.is_final && (visualChecks.has(row.item_key) || specialKeys.has(row.item_key))).map(row => row.id);
   const visualPhotoResultIds = new Set((await loadVisualPhotos(db, visualResultIds)).map(photo => photo.result_id));
 
   const missing:MissingCompletenessItem[]=[];
+  const photoSlots = assignedCommercialPhotos(t);
+  const deliveredPhotos = photoSlots.length && t.id ? commercialPhotoEvidence(await loadCommercialPhotos(db,[t.id]), photoSlots) : [];
+  for (const slot of photoSlots.filter(slot => !deliveredPhotos.some(photo => photo.code === slot.code))) {
+    missing.push({ sample_id:members[0]?.code ?? "main", component:"main", kind:"photo", code:slot.code, label:slot.en,
+      hint:`Missing purchased original photo: ${slot.en}.` });
+  }
+
 
   for(const member of members) {
     for(const c of template.checks) {
@@ -337,7 +348,7 @@ export async function evaluateCompleteness(
         typeof finalResult.typed_value === "string" && finalResult.typed_value.trim() &&
         visualResultDetails(visualCheck, finalResult.details ?? {}).success);
 
-      if(c.required && (!finalResult || !validVisualResult || finalResult.status==="BLOCKED" || (fixedPointIds.has(c.key) && finalResult.status !== "RECORDED"))) {
+      if(c.required && (!finalResult || !validVisualResult || (specialKeys.has(c.key) && finalResult.status !== "RECORDED") || finalResult.status==="BLOCKED" || (fixedPointIds.has(c.key) && finalResult.status !== "RECORDED"))) {
         missing.push({
           sample_id:member.code,
           component:member.id,
@@ -429,7 +440,7 @@ export async function evaluateCompleteness(
           });
         }
       } else if(c.evidence && finalResult.status==="RECORDED" &&
-        !(visualCheck ? visualPhotoResultIds.has(finalResult.id) : finalResult.has_evidence)) {
+        !(visualCheck || specialKeys.has(c.key) ? visualPhotoResultIds.has(finalResult.id) : finalResult.has_evidence)) {
         missing.push({
           sample_id:member.code,
           component:member.id,
@@ -642,7 +653,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     order by l2.id,e2.position nulls last,w2.code nulls last,t2.id`,[t.order_id])).rows;
   const tolerances=extractTolerances(t.line_options,t.line_attributes);
   const shots=(await db.query(`select id,component,shot_code,point_code,result_id,sha256,created_at
-    from media_assets where task_id=$1 and status='ready' and (shot_code is not null or point_code is not null)
+    from media_assets where task_id=$1 and status='ready' and kind<>'commercial_photo' and (shot_code is not null or point_code is not null)
     order by created_at,id`,[id])).rows;
   const stepTimings=(await db.query(`select id,step_code,operator_id,started_at,ended_at,seconds
     from step_timings where order_id=$1 order by started_at desc,id desc limit 50`,[t.order_id])).rows;
@@ -1022,6 +1033,10 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     components:taskComponents,
     sibling_tasks:siblingTasks,
     shots,
+    commercial_photo_slots: assignedCommercialPhotos(t),
+    commercial_photo_evidence: commercialPhotoEvidence(
+      await loadCommercialPhotos(db, assignedCommercialPhotos(t).length ? [id] : []), assignedCommercialPhotos(t),
+    ),
     step_timings:stepTimings,
     labor_time_events:laborTimeEvents,
     operation_notes:await orderOperationNotes(db,t.order_id,id),
@@ -1138,6 +1153,8 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
   guard(t.state==="IN_PROGRESS" && t.assignee_id===actor.id && taskOrderAllowsResults(t),"TASK_UNAVAILABLE","This task is not assigned to you.");
   const template=executionTemplate(t),members=await components(db,t);
   const visualChecks = new Map(assignedVisualInspections(t).flatMap(scope => scope.checks).map(check => [check.key, check]));
+  const specialKeys = new Set(t.commerce_cart_id && !t.carton_package_id ? specialInspectionChecks(t.line_attributes).map(check => check.key) : []);
+
   const weighing = t.commerce_cart_id ? purchasedWeighing(t.line_attributes) : undefined;
   if (weighing && t.compiled_modules?.includes("M05") &&
     results.some(value => value.item_key === weighing.check.key && value.status === "RECORDED")) {
@@ -1156,6 +1173,11 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
       if (weighing?.check.key === check.key) {
         guard(typeof value.typed_value === "number" && Number.isFinite(value.typed_value) && value.typed_value > 0,
           "RESULT_INVALID", "Enter a positive measured mass in the configured unit.", 422);
+      }
+      if (specialKeys.has(check.key)) {
+        const entered = typeof value.typed_value === "number" ? Number.isFinite(value.typed_value)
+          : typeof value.typed_value === "string" && Boolean(value.typed_value.trim());
+        guard(entered,"RESULT_INVALID","Enter the actual observation or reading for this approved special check.",422);
       }
       if (visualCheck) {
         guard(typeof value.typed_value === "string" && value.typed_value.trim(), "RESULT_INVALID", "Describe the actual visual observation.", 422);
@@ -1212,7 +1234,7 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
       value.unit??null,value.method,value.reason??null,serializedDetails,value.is_final,actor.id]);
     if(value.evidence_ids?.length) {
       await attachEvidence(db,actor,value.evidence_ids,"shot",{org:t.org_id,task:id,package:t.carton_package_id??undefined});
-      if (visualCheck) {
+      if (visualCheck || specialKeys.has(check.key)) {
         const linked = await db.query(`UPDATE media_assets SET item_id=$2,point_code=$3
           WHERE id=ANY($1::uuid[]) AND (item_id IS NULL OR item_id=$2)
             AND ($4::uuid IS NULL OR package_id=$4)
@@ -1319,6 +1341,25 @@ export async function recordTaskShot(
   guard(!t.paused_at,"TASK_PAUSED","This task is currently paused or undergoing handover.");
   await assertCartonTaskAccess(db,actor,t);
   guard(t.state==="IN_PROGRESS" && t.assignee_id===actor.id && taskOrderAllowsResults(t),"TASK_UNAVAILABLE","This task is not assigned to you.");
+  const commercialSlot = assignedCommercialPhotos(t).find(slot => slot.code === input.shot_code);
+  if (commercialSlot) {
+    guard(input.component === "main" && t.task_item_id, "EVIDENCE_MISMATCH", "An actual product must be assigned to this photo slot.", 422);
+    await attachEvidence(db,actor,[input.media_id],"commercial_photo",{org:t.org_id,task:id});
+    const photo = await one(db,`SELECT id,item_id,shot_code,sha256 FROM media_assets WHERE id=$1 FOR UPDATE`, [input.media_id]);
+    guard(photo.item_id === t.task_item_id && (!photo.shot_code || photo.shot_code === commercialSlot.code),
+      "EVIDENCE_MISMATCH", "The original belongs to another item or photo slot.", 422);
+    const duplicate = await db.query(`SELECT 1 FROM media_assets WHERE task_id=$1 AND id<>$2 AND sha256=$3 AND status='ready'
+      AND (shot_code IS NOT NULL OR result_id IS NOT NULL OR kind IN ('shot','defect')) LIMIT 1`, [id, photo.id, photo.sha256]);
+    guard(!duplicate.rowCount, "EVIDENCE_MISMATCH", "An original already used as evidence cannot fill a purchased slot.", 422);
+    const replaced = await db.query(`UPDATE media_assets SET shot_code=NULL WHERE task_id=$1
+      AND kind='commercial_photo' AND shot_code=$2 AND id<>$3 RETURNING id`, [id, commercialSlot.code, photo.id]);
+    await db.query("UPDATE media_assets SET shot_code=$2 WHERE id=$1",[photo.id,commercialSlot.code]);
+    await db.query("UPDATE inspection_tasks SET revision=revision+1 WHERE id=$1",[id]);
+    await audit(db,actor,"record_commercial_photo","inspection_tasks",id,
+      { slot:commercialSlot.code, media_id:photo.id, replaced_id:replaced.rows[0]?.id ?? null });
+    return dto({...t,revision:t.revision+1} as Parameters<typeof dto>[0]);
+  }
+
   const template=templateSchema.parse(t.content),members=await components(db,t);
   const isOrderShot=Boolean(t.group_id && template.order_shots?.includes(input.shot_code) && ["group","order","main"].includes(input.component));
   const shotDef=template.shots?.find(s=>s.code===input.shot_code);
@@ -1489,6 +1530,11 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
   if (o.commerce_cart_id) {
     const reportLines = (await db.query("SELECT id,attributes FROM order_lines WHERE order_id=$1", [id])).rows;
     for (const line of reportLines) {
+      const photoSlots = purchasedCommercialPhotos(line.attributes);
+      if (photoSlots.length) {
+        const photoTasks = tasks.filter(task => task.order_line_id === line.id && assignedCommercialPhotos(task).length);
+        guard(photoTasks.length === 1, "REPORT_INCOMPLETE", "Assign and submit the purchased photography on its physical item task.", 422);
+      }
       const quantity = purchasedCartonInspection(line.attributes)?.purchased_quantity;
       if (quantity !== undefined) {
         guard(tasks.filter(task => task.order_line_id === line.id && task.carton_package_id).length === quantity,
@@ -1498,7 +1544,7 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
   }
   const sections=[];
   for(const t of tasks) {
-    if (t.carton_package_id) {
+    if (t.carton_package_id || assignedCommercialPhotos(t).length || (t.commerce_cart_id && specialInspectionChecks(t.line_attributes).length)) {
       await assertWarehouseAccess(db,actor,t.warehouse_id);
       const completion = await evaluateCompleteness(db,t);
       guard(completion.ok, "REPORT_INCOMPLETE", completion.missing[0]?.hint ?? "Complete the purchased carton inspection.", 422);
@@ -1583,7 +1629,7 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
     const orderShotCodes=t.group_id?(template.order_shots??[]):[];
     const sectionShots=(await db.query<{code:string;component:string|null;media_id:string}>(
       `select shot_code code,component,id media_id from media_assets
-       where task_id=$1 and status='ready' and shot_code is not null
+       where task_id=$1 and kind<>'commercial_photo' and status='ready' and shot_code is not null
          and coalesce(component,'main') not in ('group','order')
          and not (shot_code = any($2::text[]))
        order by component nulls first,shot_code,id`,
@@ -1614,6 +1660,9 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
       comparison={diffs,order_shots:orderShots};
     }
 
+    const commercialPhotos = commercialPhotoEvidence(
+      await loadCommercialPhotos(db,assignedCommercialPhotos(t).length ? [t.id] : []), assignedCommercialPhotos(t),
+    );
     const issueCount=mappedResults.filter(r=>r.status==="OBSERVED_ISSUE").length;
     sections.push({
       task_id:t.id,
@@ -1630,6 +1679,7 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
         issue_count:issueCount,
       },
       ...(sectionShots.length?{shots:sectionShots}:{}),
+      ...(commercialPhotos.length ? { commercial_photos:commercialPhotos } : {}),
       ...(comparison?{comparison}:{}),
       results:mappedResults,
     });
@@ -1967,6 +2017,7 @@ type Snapshot={
     title:string;service:string;
     measure_conditions?:string;
     shots?:{code:string;component?:string;item?:string;media_id:string}[];
+    commercial_photos?:{item_code:string;en:string;detail?:string;evidence_id:string}[];
     comparison?:{
       diffs:{point_code:string;label:string;unit:string|null;max_minus_min:number|null;display_diff:string}[];
       order_shots?:{code:string;media_id:string}[];
@@ -2089,6 +2140,12 @@ async function renderPDF(db:DB,org:string,snapshot:Snapshot,version:number,amend
       print("Standard Camera Angle Shots:",11,true);
       for(const shot of s.shots) {
         await evidence(shot.media_id,`${shot.item??shot.component??"Sample"} - ${shot.code}`);
+      }
+    }
+    if (s.commercial_photos?.length) {
+      print("Purchased photography",11,true);
+      for (const photo of s.commercial_photos) {
+        await evidence(photo.evidence_id, `${photo.item_code} | ${photo.en}${photo.detail ? ` | ${photo.detail}` : ""}`);
       }
     }
     for(const r of s.results) {

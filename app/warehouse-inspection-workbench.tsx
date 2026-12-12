@@ -112,6 +112,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   const [centerTab, setCenterTab] = useState<"diagram" | "spec" | "reference" | "camera">("diagram");
   const [checkFilter, setCheckFilter] = useState<"all" | "pending" | "issue" | "done">("all");
   const [draftValues, setDraftValues] = useState<Record<string, string>>({});
+  const [photoSlotError,setPhotoSlotError]=useState("");
+  const [uploadingPhotoSlot,setUploadingPhotoSlot]=useState<string|null>(null);
   const [draftVisual, setDraftVisual] = useState<Record<string, Record<string, string>>>({});
   const [draftNotesZh, setDraftNotesZh] = useState<Record<string, string>>({});
   const [draftStatuses, setDraftStatuses] = useState<Record<string, string>>({});
@@ -1309,6 +1311,39 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
           </Panel>
 
           {/* Submission Gate Summary */}
+          {Boolean(data.commercial_photo_slots?.length) && <Panel title={locale === "zh-CN" ? "加购专项照片" : "Purchased photography"}
+            subtitle={locale === "zh-CN" ? `实物 ${data.item_code}` : `Item ${data.item_code}`}>
+            {photoSlotError && <p className="notice error" role="alert">{photoSlotError}</p>}
+            {(data.commercial_photo_slots as Row[]).map((slot,index) => {
+              const delivered = (data.commercial_photo_evidence as Row[]).some(photo => photo.code === slot.code);
+              const zh = locale === "zh-CN";
+              return <div className="card flat stack-xs" key={slot.code}>
+                <strong>{index + 1}. {zh ? slot.zh : slot.en}</strong>
+                {slot.detail && <p>{slot.detail}</p>}
+                <span className="small muted">{delivered ? (zh ? "原件已归档" : "Original saved") : (zh ? "待上传原件" : "Original required")}</span>
+                {writable && <label className="field">
+                  {uploadingPhotoSlot === slot.code ? (zh ? "正在归档" : "Saving") : (zh ? "上传专项原件" : "Upload photography original")}
+                  <input type="file" accept="image/jpeg,image/png,image/webp,image/heic" capture="environment"
+                    disabled={uploadingPhotoSlot !== null} onChange={async event => {
+                      const file = event.target.files?.[0];
+                      if (!file) return;
+                      setUploadingPhotoSlot(slot.code);
+                      setPhotoSlotError("");
+                      try {
+                        const mediaId = await upload(file,"commercial_photo",{task_id:id,item_id:data.item_id,component:"main"});
+                        await request(`/staff/inspection-tasks/${id}/shots`,"POST",
+                          {revision:Number(data.revision),component:"main",shot_code:slot.code,media_id:mediaId});
+                        reload();
+                      } catch (error) {
+                        setPhotoSlotError(error instanceof Error ? error.message : String(error));
+                      } finally {
+                        setUploadingPhotoSlot(null);
+                      }
+                    }} />
+                </label>}
+              </div>;
+            })}
+          </Panel>}
           <Panel title="提交复核完整度门禁">
             {completeness.ok ? (
               <div className="notice">所有必测项、证据图、追加指令已读确认与阻断异常均已齐备。</div>

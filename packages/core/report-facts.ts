@@ -1,3 +1,5 @@
+import { specialInspectionChecks } from "./special-inspection";
+import { assignedCommercialPhotos, commercialPhotoEvidence, loadCommercialPhotos, purchasedCommercialPhotos } from "./commercial-photo";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { type DB } from "../db";
@@ -734,6 +736,9 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   await assertWarehouseAccess(db, actor, warehouseId);
 
   const cartonQuantity = line.commerce_cart_id ? purchasedCartonInspection(line.attributes)?.purchased_quantity : undefined;
+  const photoSlots = line.commerce_cart_id ? purchasedCommercialPhotos(line.attributes) : [];
+  guard(!photoSlots.length || !batch, "REPORT_FACTS_INCOMPLETE",
+    "Freeze the full order line to include all purchased photography.", 422);
   guard(cartonQuantity === undefined || !batch, "REPORT_FACTS_INCOMPLETE",
     "Freeze the entire order line to include the purchased outer carton inspections.", 422);
   const resolvedServiceGroupId = input.service_group_id ?? batch?.service_group_id ?? null;
@@ -923,7 +928,12 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     guard(groups.length === new Set(groups).size && groups.every(group => group > 0 && group <= purchasedGroups) &&
       (batch || groups.length === purchasedGroups), "REPORT_FACTS_INCOMPLETE", "The report scope lacks a unique allocation for the purchased functional test groups.", 422);
   }
-  if (scopedMeasurement || scopedWeighing || scopedVisual.length) {
+  const specialChecks = line.commerce_cart_id ? specialInspectionChecks(line.attributes) : [];
+  if (specialChecks.length && !batch) {
+    guard(tasks.length === line.quantity && tasks.every(task => task.assignment_id), "REPORT_FACTS_INCOMPLETE",
+      "Submit the approved special checks for each purchased item before freezing the full report.", 422);
+  }
+  if (scopedMeasurement || scopedWeighing || scopedVisual.length || specialChecks.length) {
     for (const task of tasks) {
       if (task.carton_package_id) await assertWarehouseAccess(db, actor, task.warehouse_id);
       guard(["SUBMITTED", "QA_APPROVED"].includes(task.state) && ((!scopedWeighing && !scopedVisual.length) || task.compiled_batch_id || task.carton_package_id), "REPORT_FACTS_INCOMPLETE",
@@ -937,6 +947,13 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   }
 
   const taskIds = tasks.map((t) => t.id);
+  const photoTaskIds = tasks.filter(task => assignedCommercialPhotos({
+    ...task, line_attributes:line.attributes, commerce_cart_id:line.commerce_cart_id,
+  }).length && ["SUBMITTED","QA_APPROVED"].includes(task.state)).map(task => task.id);
+  const commercialPhotos = commercialPhotoEvidence(await loadCommercialPhotos(db,photoTaskIds),photoSlots);
+  guard(!photoSlots.length || (photoTaskIds.length === 1 && commercialPhotos.length === photoSlots.length),
+    "REPORT_FACTS_INCOMPLETE", "Submit every purchased photography original before freezing the report.", 422);
+
 
   // 4. Load final inspection results (preserve NOT_TESTED / NOT_APPLICABLE / BLOCKED, T23 tolerances only when customer supplied)
   const rawResults = (
@@ -984,6 +1001,19 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     ...(check.visual_input ? { [check.visual_input]: row.details?.[check.visual_input] } : {}),
     ...(scope.studio_light_description ? { studio_light_description: scope.studio_light_description } : {}),
     photos: visualPhotos.filter(photo => photo.result_id === row.id).map(({ evidence_id, original_sha256 }) => ({ evidence_id, original_sha256 })),
+  }));
+
+  const specialResults = rawResults.flatMap(row => {
+    const check = specialChecks.find(candidate => candidate.key === row.item_key);
+    return check ? [{row,check}] : [];
+  });
+  const specialPhotos = await loadVisualPhotos(db,specialResults.map(({row}) => row.id));
+  const specialObservations = specialResults.map(({row,check}) => ({
+    result_id:row.id, task_id:row.task_id, component:row.component, module_code:"M11",
+    check_key:check.key, label_en:check.label, label_zh:check.zh,
+    method_en:check.method, method_zh:check.method_zh, observed:row.typed_value, unit:row.unit ?? undefined,
+    photos:specialPhotos.filter(photo => photo.result_id === row.id)
+      .map(({evidence_id,original_sha256}) => ({evidence_id,original_sha256})),
   }));
 
   const lineTolerances =
@@ -1725,7 +1755,9 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       } : {}),
     })),
     inspection_results: inspectionResults,
-    ...(visualObservations.length ? { visual_observations: visualObservations } : {}),
+    ...(visualObservations.length || specialObservations.length
+      ? { visual_observations:[...visualObservations,...specialObservations] } : {}),
+    ...(commercialPhotos.length ? { commercial_photos: commercialPhotos } : {}),
     defects,
     evidence_index: evidenceIndex,
     ...(comparisonSection ? { comparison: comparisonSection } : {}),

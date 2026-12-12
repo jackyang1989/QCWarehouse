@@ -1,3 +1,4 @@
+import { freezeCommercialPhotos } from "./commercial-photo";
 import { z } from "zod";
 import type { DB } from "../db";
 import { currentTerms } from "./auth";
@@ -646,6 +647,11 @@ export async function validateServiceGroupEligibility(
       guard(cov.pricing_snapshot?.coverage_mode !== "percentage" && cov.overlap_mode === "allow_overlap",
         "INVALID_COVERAGE", "Outer cartons use an exact carton count without product sample allocation.", 422);
     }
+    if (cov.module_code === "M09") {
+      guard(input.service_type === "inspection" && cov.pricing_snapshot?.coverage_mode !== "percentage" &&
+        cov.overlap_mode === "allow_overlap" && cov.pricing_snapshot?.variant_allocations === undefined,
+        "COMMERCIAL_PHOTO_SCOPE_INVALID", "Purchase photography by exact pack or photo count for a standard inspection.", 422);
+    }
     if (cov.pricing_snapshot?.variant_allocations !== undefined) {
       const allocations = validateVariantAllocations(cov.pricing_snapshot.variant_allocations, variants, cov.coverage_qty,
         Boolean(perUnit && reqOpt && cov.module_code !== "M01" && input.service_type === "inspection" &&
@@ -925,6 +931,12 @@ export async function validateServiceGroupEligibility(
         });
       }
     }
+  }
+
+  const photoCoverage = resolvedCoverages.find(coverage => coverage.module_code === "M09");
+  if (photoCoverage?.pricing_snapshot.photo_requests !== undefined) {
+    const price = lineItems.find(item => item.module_code === "M09");
+    if (price) freezeCommercialPhotos(price.option_code, price.billing_unit, price.quantity, photoCoverage.pricing_snapshot.photo_requests);
   }
 
   let weighingExecution: PurchasedWeighing | null | undefined;

@@ -446,6 +446,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.PHOTO_EDIT_QA_SOD_VIOLATION", "Independent QA cannot approve, freeze, or return an annotated photo edited by the same staff member.", "独立 QA 审阅人不得对本人编辑标注的证据图执行退回或冻结签收（SoD 职责分离）。"),
   entry("error.PHOTO_RENDER_FAILED", "Annotated derivative image rendering failed while original evidence remained intact; retry when ready.", "标注派生图渲染或上传失败，原始证据图及哈希完整未受损，可安全重试生成。"),
   // Wave 53 Report Facts, Language Variants & Idempotent Render Contract Error Codes
+  entry("error.COMMERCIAL_PHOTO_SCOPE_INVALID", "Choose a subject for every purchased photograph and specify the feature for each macro photograph.", "请为每张加购照片指定拍摄对象，并为每张微距照填写具体细节。"),
   entry("error.REPORT_FACTS_INCOMPLETE", "Required inspection tasks, frozen facts, or QA approval are incomplete for this report action.", "当前报告操作所需的质检任务、冻结事实版本或独立 QA 审批尚未齐备。"),
   entry("error.REPORT_LOCALE_ALREADY_EXISTS", "This language variant already exists on the current frozen fact version.", "当前冻结事实版本已存在该语言变体，请勿重复申请。"),
   entry("error.REPORT_VARIANT_TRANSLATION_BLOCKED", "Resolve all missing translation blockers for this language variant before queueing rendering.", "该语言变体仍有未完成的翻译阻断项，补齐译文前不可提交渲染。"),

@@ -76,7 +76,9 @@ export async function upload(file:FormDataEntryValue|null,kind:string,scope?:Rec
     const zh=browserUsesChinese();
     throw new Error(zh?"请选择照片。":"Please choose a photo.");
   }
-  const {bytes,mime}=await compressImageClient(file);
+  const {bytes,mime}=kind==="commercial_photo"
+    ? {bytes:await file.arrayBuffer(),mime:file.type}
+    : await compressImageClient(file);
   const sha256=await sha256Hex(bytes);
   const ticket=await withUploadRetry(()=>request("/media/upload-url","POST",{
     kind,mime,size_bytes:bytes.byteLength,sha256,...(scope??{}),

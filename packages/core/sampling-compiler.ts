@@ -744,6 +744,10 @@ async function resolveRemainingModuleCoverages(
       continue;
     }
     if (cov.module_code === "M08" && cov.billing_unit === "per_carton") continue;
+    if (cov.module_code === "M09" && ["per_photo", "per_photo_group"].includes(cov.billing_unit ?? "")) {
+      if (!usedMap.has("M09")) out.push({ ...cov, coverage_qty: 1 });
+      continue;
+    }
     guard(
       cov.coverage_qty <= purchasedBaseQty,
       "SAMPLING_EXCEEDS_PURCHASED_SCOPE",

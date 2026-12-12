@@ -308,9 +308,15 @@ async function createVerifiedGuestInquiry(email: string, subject: string, resetR
   return { guest, inquiryId: inq.inquiry_id as string, publicNo: inq.public_no as string };
 }
 
+const approvedSpecialCheck = {
+  label_zh:"门襟纽扣间距", label_en:"Placket button spacing",
+  method_zh:"以直尺量前两颗纽扣中心间距", method_en:"Measure between the centers of the first two buttons.",
+  result_type:"measurement", unit:"cm", requires_photo:true,
+};
+
 async function issueStructuredManualQuote(
   inquiryId: string,
-  opts?: { discountCents?: number; validUntilIso?: string; note?: string },
+  opts?: { discountCents?: number; validUntilIso?: string; note?: string; specialScope?: boolean },
 ) {
   const validUntil = opts?.validUntilIso ?? new Date(Date.now() + 7 * 86_400_000).toISOString();
   const { body: draft } = await adminClient.fetch(
@@ -321,6 +327,7 @@ async function issueStructuredManualQuote(
       line_items: [
         {
           code: "MQ_INSPECT_LINE",
+          ...(opts?.specialScope ? {fulfillment_checks:[approvedSpecialCheck]} : {}),
           service_type: "inspection",
           product_type_code: "t_shirt",
           label_en: "Oversize Tee Batch Standard QC (6 pcs)",
@@ -531,7 +538,7 @@ after(async () => {
 
 test("T39-1 (PUB-11): Guest inquiry -> verified identity claim -> idempotent order -> Stripe webhook settlement -> Send Your Items unlock", async () => {
   const inq = await createVerifiedGuestInquiry(customerA.email, "T39-1 Oversized & 5-Supplier Compare");
-  const sent = await issueStructuredManualQuote(inq.inquiryId, { discountCents: 5000 });
+  const sent = await issueStructuredManualQuote(inq.inquiryId, { discountCents: 5000,specialScope:true });
   const token = sent.guest_view_token as string;
   const quoteId = sent.quote.id as string;
 
@@ -541,6 +548,7 @@ test("T39-1 (PUB-11): Guest inquiry -> verified identity claim -> idempotent ord
   const pubRes = await anon.fetch(`/public/manual-quotes/${token}`);
   assert.equal(pubRes.body.can_claim_into_order, false);
   assert.equal(pubRes.body.is_formal_order, false);
+  assert.deepEqual(pubRes.body.line_items[0].fulfillment_checks,[approvedSpecialCheck]);
   assert(!JSON.stringify(pubRes.body).includes("CONFIDENTIAL_INTERNAL_COST_999"));
 
   const authPrev1 = await clientA.fetch(`/me/manual-quotes/preview?token=${encodeURIComponent(token)}`);
@@ -648,6 +656,66 @@ test("T39-1 (PUB-11): Guest inquiry -> verified identity claim -> idempotent ord
   assert.equal(sendItemsCtx.body.service_groups.length, 2);
   assert.equal(sendItemsCtx.body.service_groups[0].group_short_code, `${orderPublicNo}-G1`);
   assert.equal(sendItemsCtx.body.service_groups[1].group_short_code, `${orderPublicNo}-G2`);
+
+  const {rows:[specialLine]} = await pool.query(
+    "SELECT id,org_id,attributes FROM order_lines WHERE order_id=$1 AND attributes->>'manual_quote_line_code'='MQ_INSPECT_LINE'",[orderId]);
+  assert.deepEqual(specialLine.attributes.special_inspection_checks,[approvedSpecialCheck]);
+  const receiver = new Client();
+  const inspector = new Client();
+  await receiver.loginWithMfa("receiving@qcw.test");
+  await inspector.loginWithMfa("inspector@qcw.test");
+  const {rows:[operator]} = await pool.query("SELECT user_id FROM user_emails WHERE normalized_email='inspector@qcw.test'");
+  const pkgId = randomUUID(), itemId = randomUUID();
+  await pool.query(`INSERT INTO packages(id,code,org_id,received_by,received_at,received_quantity,state)
+    VALUES($1,$2,$3,$4,now(),1,'checked_in')`, [pkgId,`P-${randomUUID().slice(0,6).toUpperCase()}`,specialLine.org_id,operator.user_id]);
+  await pool.query(`INSERT INTO warehouse_items(id,code,org_id,package_id,intake_batch_id,identity_state,condition_state,custody_state,received_at)
+    VALUES($1,$2,$3,$4,$5,'identified','good','stored',now())`,
+    [itemId,`S-${randomUUID().slice(0,6).toUpperCase()}`,specialLine.org_id,pkgId,randomUUID()]);
+  await receiver.fetch(`/staff/packages/${pkgId}/identify`,{
+    revision:1,mode:"same_scope_batch",item_ids:[itemId],order_line_id:specialLine.id,auto_create_print_job:false,require_label_readback:false,
+  });
+  const {body:{plan}} = await receiver.fetch("/staff/sampling-plans/lock",{
+    order_id:orderId,order_line_id:specialLine.id,selection_method:"designated_samples",designated_item_ids:[itemId],allow_partial_batch:true,
+  },"POST",201);
+  const {body:compiled} = await receiver.fetch(`/staff/sampling-plans/${plan.id}/compile`,{});
+  const taskPath = `/staff/inspection-tasks/${compiled.tasks[0].id}`;
+  const {body:task} = await inspector.fetch(taskPath);
+  const check = task.content.checks.find((item:any) => item.key === "m11_1");
+  assert.equal(check.method,approvedSpecialCheck.method_en);
+  assert.equal(check.unit,"cm");
+  const {body:started} = await inspector.fetch(`${taskPath}/start`,{revision:task.revision});
+  let rev = started.revision;
+  const observation = {item_key:check.key,component:"main",attempt:1,status:"RECORDED",method:check.method,typed_value:4.2,unit:"cm",is_final:true};
+  await inspector.fetch(`${taskPath}/results`,{revision:rev,results:[{...observation,unit:"mm"}]},"PUT",422);
+
+  async function attachFixture(shotCode?:string) {
+    const id = randomUUID();
+    await pool.query(`INSERT INTO media_assets(id,org_id,task_id,item_id,kind,object_key,mime,size_bytes,sha256,status,uploaded_by,component,shot_code)
+      VALUES($1,$2,$3,$4,'shot',$5,'image/jpeg',1024,$6,'ready',$7,'main',$8)`,
+      [id,specialLine.org_id,task.id,itemId,`manual-test/${id}.jpg`,sha256(id),operator.user_id,shotCode ?? null]);
+    return id;
+  }
+  for (const shot of task.content.shots) {
+    if (shot.required) await attachFixture(shot.code);
+  }
+  const baseResults = await Promise.all(task.content.checks.filter((base:any) => base.key !== check.key).map(async (base:any) => ({
+    item_key:base.key,component:base.component ?? "main",attempt:1,status:"RECORDED",method:base.method,is_final:true,
+    typed_value:base.type === "number" ? 10 : base.type === "boolean" ? true : "Inspected on the test item.",
+    ...(base.unit ? {unit:base.unit} : {}),
+    ...(base.evidence ? {evidence_ids:[await attachFixture()]} : {}),
+  })));
+  const {body:saved} = await inspector.fetch(`${taskPath}/results`,{revision:rev,results:[...baseResults,observation]},"PUT",200);
+  rev = saved.revision;
+  await inspector.fetch(`${taskPath}/submit`,{revision:rev},"POST",409);
+  const evidence = await attachFixture();
+  const {body:completed} = await inspector.fetch(`${taskPath}/results`,{revision:rev,results:[{...observation,evidence_ids:[evidence]}]},"PUT",200);
+  await inspector.fetch(`${taskPath}/submit`,{revision:completed.revision});
+  const freeze = (status:number, batch?:string) => inspector.fetch("/staff/reports/business/freeze",
+    {order_line_id:specialLine.id,report_kind:"product_inspection",...(batch ? {compiled_batch_id:batch} : {})},"POST",status);
+  await freeze(422);
+  const {body:frozen} = await freeze(201,compiled.compiled_batch.id);
+  assert.deepEqual(frozen.fact_version.facts.visual_observations[0].photos,[{evidence_id:evidence,original_sha256:sha256(evidence)}]);
+  assert.equal(frozen.fact_version.facts.visual_observations[0].observed,4.2);
 
   // DB Immutability trigger on structured_manual_quote_claims
   await assert.rejects(

@@ -1,5 +1,6 @@
 "use client";
 
+import type { SpecialInspectionCheck } from "../packages/core/special-inspection";
 import Link from "next/link";
 import { useState } from "react";
 import { localizePublicPath, type EnabledLocale } from "../packages/core/locale-contract";
@@ -15,6 +16,7 @@ type ManualQuoteLine = {
   quantity: number;
   unit_cents: number;
   amount_cents: number;
+  fulfillment_checks?: SpecialInspectionCheck[];
 };
 
 type PublicManualQuotePayload = {
@@ -233,7 +235,15 @@ export function PublicManualQuotePage({ token, locale }: { token: string; locale
                       {quote.line_items.map((li, idx) => (
                         <tr key={`${li.code}-${idx}`}>
                           <td className="code">{li.code}</td>
-                          <td>{isZh ? li.label_zh : li.label_en}</td>
+                          <td>{isZh ? li.label_zh : li.label_en}
+                            {Boolean(li.fulfillment_checks?.length) && <ul>
+                              {li.fulfillment_checks!.map((check,index) => <li key={index}>
+                                <strong>{isZh ? check.label_zh : check.label_en}</strong>
+                                <div className="small">{isZh ? check.method_zh : check.method_en}
+                                {check.unit ? ` · ${check.unit}` : ""}{check.requires_photo ? (isZh ? " · 需原件照片" : " · Original photo required") : ""}</div>
+                              </li>)}
+                            </ul>}
+                          </td>
                           <td>{li.quantity}</td>
                           <td>{fmtMoney(li.unit_cents, quote.currency)}</td>
                           <td><strong>{fmtMoney(li.amount_cents, quote.currency)}</strong></td>
