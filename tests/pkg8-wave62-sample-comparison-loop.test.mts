@@ -789,7 +789,13 @@ test("T62-3 (T47/T48): Commerce-cart 3-to-2 exception conversion & independent R
   assert.equal(syncedGroup.purchased_base_inspection_qty, 2);
 
   // Now compiling the remaining 2 samples as a 2-sample comparison succeeds cleanly!
+  const queued = await pool.query("SELECT id,group_id FROM inspection_tasks WHERE order_line_id=$1 AND state='READY' AND compiled_batch_id IS NULL",[cmp3to2.lineId]);
+  assert.equal(queued.rowCount,1,"Conversion created a pending comparison that compilation must preserve");
   const { taskId } = await compileCompareTask(cmp3to2.orderId, cmp3to2.lineId, cmp3to2.serviceGroupId, recv2.itemIds);
+  assert.equal(taskId,queued.rows[0].id);
+  assert.deepEqual((await pool.query("SELECT id,group_id FROM inspection_tasks WHERE order_line_id=$1 AND state<>'VOID'",[cmp3to2.lineId])).rows,queued.rows);
+  const premature = await inspectorA.client.fetch("/staff/reports/business/freeze",{order_line_id:cmp3to2.lineId,report_kind:"sample_comparison"},"POST",422);
+  assert.equal(premature.body.error.code,"REPORT_FACTS_INCOMPLETE");
   await inspectorA.client.fetch(`/staff/inspection-tasks/${taskId}/compare/assessment`, {
     same_lighting: true,
     same_table_surface: true,

@@ -2265,45 +2265,80 @@ export async function compileSamplingPlanBatch(
   }
 
   if (plan.service_type === "compare" || plan.service_type === "reference_match") {
-    const grp = await one<{ id: string }>(
-      db,
-      `INSERT INTO inspection_groups (order_line_id, purpose, reference_id) VALUES ($1, $2, $3) RETURNING id`,
-      [plan.order_line_id, plan.service_type, referenceId],
-    );
-    for (const assignId of boundAssignmentIds) {
-      await db.query(
-        `INSERT INTO group_members (group_id, assignment_id, order_line_id) VALUES ($1, $2, $3)`,
-        [grp.id, assignId, plan.order_line_id],
+    // A three-to-two conversion can already have queued one uncompiled compare
+    // group via readyOrder(). Bind the plan to that exact, untouched task. A
+    // second group would leave a phantom pending inspection at QA/publication.
+    const pending = plan.service_type==="compare" ? (await db.query<{
+      id:string;group_id:string;state:string;assignee_id:string|null;template_version_id:string;
+      warehouse_id:string|null;pristine:boolean;
+    }>(`SELECT t.id,t.group_id,t.state,t.assignee_id,t.template_version_id,t.warehouse_id,
+         (g.purpose='compare' AND g.reference_id IS NULL AND t.sampling_plan_version_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM inspection_results ir WHERE ir.task_id=t.id)
+           AND NOT EXISTS (SELECT 1 FROM inspection_defect_findings d WHERE d.inspection_task_id=t.id)
+           AND NOT EXISTS (SELECT 1 FROM media_assets m WHERE m.task_id=t.id)
+           AND NOT EXISTS (SELECT 1 FROM comparison_assessments ca WHERE ca.task_id=t.id)) pristine
+       FROM inspection_tasks t JOIN inspection_groups g ON g.id=t.group_id AND g.order_line_id=t.order_line_id
+       WHERE t.order_line_id=$1 AND t.state<>'VOID' AND t.compiled_batch_id IS NULL
+       ORDER BY t.id FOR UPDATE OF t,g`,[plan.order_line_id])).rows : [];
+    let grpTask:{id:string};
+    if(pending.length) {
+      const task=pending[0];
+      guard(pending.length===1 && task.state==="READY" && task.pristine && !task.assignee_id &&
+        task.template_version_id===plan.template_version_id && (!task.warehouse_id||task.warehouse_id===warehouseId),
+        "SAMPLING_PLAN_ALREADY_STARTED","Review the active comparison task before compiling this plan.",409);
+      const members=(await db.query<{assignment_id:string}>(
+        `SELECT assignment_id FROM group_members WHERE group_id=$1 AND order_line_id=$2 ORDER BY assignment_id FOR UPDATE`,
+        [task.group_id,plan.order_line_id])).rows;
+      const expected=new Set(boundAssignmentIds);
+      guard(expected.size===boundAssignmentIds.length && members.length===expected.size &&
+        members.every(member=>expected.has(member.assignment_id)), "COMPARE_GROUP_INCOMPLETE",
+        "The queued comparison group does not match the locked samples.",409);
+      grpTask=await one<{id:string}>(db,`UPDATE inspection_tasks SET warehouse_id=COALESCE($2,warehouse_id),
+          required_skill_code=COALESCE($3,required_skill_code),sampling_plan_version_id=$4,compiled_batch_id=$5,
+          compiled_modules=$6::text[],required_device_roles=$7::text[],calibration_verified=$8,
+          batch_sla_due_at=$9,revision=revision+1 WHERE id=$1 RETURNING id`,
+        [task.id,warehouseId,requiredSkillCode,plan.id,compiledBatch.id,[...allModules],requiredDeviceRoles,calibrationReady,batchSlaDueAt]);
+    } else {
+      const grp = await one<{ id: string }>(
+        db,
+        `INSERT INTO inspection_groups (order_line_id, purpose, reference_id) VALUES ($1, $2, $3) RETURNING id`,
+        [plan.order_line_id, plan.service_type, referenceId],
+      );
+      for (const assignId of boundAssignmentIds) {
+        await db.query(
+          `INSERT INTO group_members (group_id, assignment_id, order_line_id) VALUES ($1, $2, $3)`,
+          [grp.id, assignId, plan.order_line_id],
+        );
+      }
+      if (referenceId) {
+        await db.query(
+          `INSERT INTO reference_reservations (id, reference_id, group_id, reserved_at) VALUES ($1, $2, $3, now())`,
+          [uuid(), referenceId, grp.id],
+        );
+      }
+      grpTask = await one<{ id: string }>(
+        db,
+        `INSERT INTO inspection_tasks (
+           order_line_id, template_version_id, group_id, state,
+           warehouse_id, required_skill_code, sampling_plan_version_id, compiled_batch_id,
+           compiled_modules, required_device_roles, calibration_verified, batch_sla_due_at
+         ) VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8::text[], $9::text[], $10, $11)
+         RETURNING id`,
+        [
+          plan.order_line_id,
+          plan.template_version_id,
+          grp.id,
+          warehouseId,
+          requiredSkillCode,
+          plan.id,
+          compiledBatch.id,
+          [...allModules],
+          requiredDeviceRoles,
+          calibrationReady,
+          batchSlaDueAt,
+        ],
       );
     }
-    if (referenceId) {
-      await db.query(
-        `INSERT INTO reference_reservations (id, reference_id, group_id, reserved_at) VALUES ($1, $2, $3, now())`,
-        [uuid(), referenceId, grp.id],
-      );
-    }
-    const grpTask = await one<{ id: string }>(
-      db,
-      `INSERT INTO inspection_tasks (
-         order_line_id, template_version_id, group_id, state,
-         warehouse_id, required_skill_code, sampling_plan_version_id, compiled_batch_id,
-         compiled_modules, required_device_roles, calibration_verified, batch_sla_due_at
-       ) VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8::text[], $9::text[], $10, $11)
-       RETURNING id`,
-      [
-        plan.order_line_id,
-        plan.template_version_id,
-        grp.id,
-        warehouseId,
-        requiredSkillCode,
-        plan.id,
-        compiledBatch.id,
-        [...allModules],
-        requiredDeviceRoles,
-        calibrationReady,
-        batchSlaDueAt,
-      ],
-    );
     if (warehouseId) {
       await db.query(
         `INSERT INTO dispatch_work_items (

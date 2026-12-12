@@ -730,6 +730,10 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
 
   if (line.commerce_cart_id) {
     const expectedKind = {inspection:"product_inspection",compare:"sample_comparison",reference_match:"golden_sample_matching"}[line.service_type];
+    if(input.report_kind==="golden_sample_matching") {
+      guard(expectedKind==="golden_sample_matching","GOLDEN_BENCHMARK_REQUIRED",
+        "Golden Sample Matching reports require a purchased match with a verified benchmark.",409);
+    }
     guard(line.paid_at && expectedKind && input.report_kind === expectedKind,
       "REPORT_FACTS_INCOMPLETE", "Generate the report matching the original paid service only.",422);
   }
