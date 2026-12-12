@@ -469,11 +469,12 @@ export function BusinessReportQaDetail({
             {stageLabels[String(data.stage)] ?? String(data.stage)}
           </Tag>
         </div>
-        <div className="actions">
+        <div className="actions" style={{minWidth:0,maxWidth:"100%"}}>
           {Object.entries(localeReadiness).map(([loc, info]) => (
-            <Tag key={loc} tone={info.ready_for_publish ? "green" : "yellow"}>
+            <span key={loc} className={info.ready_for_publish?"tag green":"tag yellow"}
+              style={{minWidth:0,maxWidth:"100%",whiteSpace:"normal",overflowWrap:"anywhere"}}>
               {loc} · {allVariants.filter(v=>v.locale===loc).every(v=>v.published_at)?say("Delivered","已交付"):info.ready_for_publish?say("Ready to publish","可发布"):readinessStatus(info.blockers,returnItems.filter(r=>r.pending_for_current&&(!r.locale||r.locale===loc)))}
-            </Tag>
+            </span>
           ))}
         </div>
       </div>
