@@ -263,20 +263,24 @@ async function seedOrderWithReport(orgId: string, userId: string, custodyState: 
      VALUES ($1, $2, $3, $4, 'product_inspection', $5, $7, $6)`,
     [reportId, orgId, orderId, lineId, `RB-69-${reportId.slice(0, 6).toUpperCase()}`, superAdmin.userId,variant==="amended"?2:1],
   );
+  const initialAt=variant==="amended"
+    ?(await pool.query("SELECT clock_timestamp()::text AS published")).rows[0].published:null;
   const fHash = sha256(`facts:${reportId}`);
   await pool.query(
     `INSERT INTO report_fact_versions (
        id, business_report_id, org_id, fact_version, schema_version, generator_version,
-       template_semantic_version, facts, fact_hash, report_locale_set, primary_report_locale, locale_set_source, status, created_by
-     ) VALUES ($1, $2, $3, 1, '1.0', '1.0', '1.0', '{}'::jsonb, $4, ARRAY['en-US'], 'en-US', 'order_commercial_snapshot', 'frozen', $5)`,
-    [factVerId, reportId, orgId, fHash, superAdmin.userId],
+       template_semantic_version, facts, fact_hash, report_locale_set, primary_report_locale, locale_set_source,
+       status, superseded_at, created_by, created_at
+     ) VALUES ($1, $2, $3, 1, '1.0', '1.0', '1.0', '{}'::jsonb, $4, ARRAY['en-US'], 'en-US', 'order_commercial_snapshot',
+       CASE WHEN $6 THEN 'superseded' ELSE 'frozen' END, CASE WHEN $6 THEN now() END, $5, COALESCE($7::timestamptz,now()))`,
+    [factVerId, reportId, orgId, fHash, superAdmin.userId,variant==="amended",initialAt],
   );
   await pool.query(
     `INSERT INTO report_publish_releases (
        id, org_id, business_report_id, fact_version_id, order_id, release_code, release_kind,
-       delivered_locales, delivered_locale_key, fact_hash, bundle_sha256, published_variants_manifest, published_by
-     ) VALUES ($1, $2, $3, $4, $5, $6, 'initial_delivery', ARRAY['en-US'], 'en-US', $7, $7, '{}'::jsonb, $8)`,
-    [releaseId, orgId, reportId, factVerId, orderId, `REL-69-${releaseId.slice(0, 6).toUpperCase()}`, fHash, superAdmin.userId],
+       delivered_locales, delivered_locale_key, fact_hash, bundle_sha256, published_variants_manifest, published_by, published_at, created_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, 'initial_delivery', ARRAY['en-US'], 'en-US', $7, $7, '{}'::jsonb, $8, COALESCE($9::timestamptz,now()),COALESCE($9::timestamptz,now()))`,
+    [releaseId, orgId, reportId, factVerId, orderId, `REL-69-${releaseId.slice(0, 6).toUpperCase()}`, fHash, superAdmin.userId,initialAt],
   );
   // Synthetic historical pair only. W56 publishes the actual amendment and
   // supplement via review, rendition, QA and release handlers.
@@ -286,7 +290,7 @@ async function seedOrderWithReport(orgId: string, userId: string, custodyState: 
         id,business_report_id,org_id,fact_version,schema_version,generator_version,template_semantic_version,
         facts,fact_hash,report_locale_set,primary_report_locale,locale_set_source,status,created_by)
       SELECT $2,business_report_id,org_id,2,schema_version,generator_version,template_semantic_version,
-        facts,$3,report_locale_set,primary_report_locale,locale_set_source,status,created_by
+        facts,$3,report_locale_set,primary_report_locale,locale_set_source,'frozen',created_by
       FROM report_fact_versions WHERE id=$1`,[factVerId,revision,hash]);
     await pool.query(`INSERT INTO report_publish_releases (
         id,org_id,business_report_id,fact_version_id,order_id,release_code,release_kind,
