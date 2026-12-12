@@ -384,6 +384,8 @@ test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isola
   const current = await superAdmin1.client.fetch("/staff/admin/backups/overview");
   assert.equal(current.body.reviewed_recovery_receipts[0].id, verifiedRestoreRunId);
   assert.equal(current.body.reviewed_recovery_receipts[0].backup_run_id, verifiedBackupRunId);
+  const launch = () => superAdmin1.client.fetch("/staff/admin/launch-readiness");
+  assert.equal((await launch()).body.gates.recovery_drill_verified, true);
   await assert.rejects(
     () => pool.query("UPDATE backup_runs SET db_dump_sha256 = $2 WHERE id = $1", [verifiedBackupRunId, sha256("tampered")]),
     (e: { code?: string }) => e.code === "55000",
@@ -413,6 +415,7 @@ test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isola
   assert.equal(missed.body.honest_status, "degraded");
   assert.equal(missed.body.recovery_objective.meets_target, false);
   assert.equal(missed.body.reviewed_recovery_receipts.length, 0);
+  assert.equal((await launch()).body.gates.recovery_drill_verified, false);
   assert.equal(missed.body.backup_runs[0].eligible_for_review, false);
   const stale = await superAdmin1.client.fetch(`/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`, {}, "POST", 409);
   assert.equal(stale.body.error.code, "BACKUP_EVIDENCE_REQUIRED");
@@ -702,6 +705,20 @@ test("T74-6 controlled schedule captures an encrypted independent dump and media
     assert.equal((await pool.query("SELECT datname FROM pg_database WHERE datname=$1", [proof.target_db_fingerprint])).rowCount, 0);
     await assert.rejects(pool.query("UPDATE backup_runs SET execution_format=NULL WHERE id=$1", [success.backup_run_id]),
       (e: { code?: string }) => e.code === "55000");
+    // A distinct policy-local slot in the same retention day displaces
+    // the first copy but may not delete its bytes or historical evidence.
+    const hour = new Date().getUTCHours();
+    await policy({ timezone: hour === 23 || hour === 0 ? "America/New_York" : "UTC",
+      retention_daily_count: 1, retention_weekly_count: 0 });
+    const second = await runDueBackup();
+    assert(second.status === "restore_verified");
+    const retained = (await superAdmin1.client.fetch("/staff/admin/backups/overview")).body.backup_runs;
+    assert.equal(retained[0].retention_disposition, "keep_daily");
+    assert.equal(retained[0].keep_weekly, false);
+    assert.equal(retained[1].id, success.backup_run_id);
+    assert.equal(retained[1].retention_disposition, "review_before_expiry");
+    assert.equal(retained[1].status, "restore_verified");
+    assert.equal(store.size, 6);
     const manual = async () => (await superAdmin1.client.fetch("/staff/admin/backups/runs", { trigger_kind: "manual" }, "POST", 201)).body.backup_run.id;
     const failed = await manual();
     corruptRead = true;

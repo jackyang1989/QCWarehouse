@@ -1,4 +1,4 @@
-import { deploymentHealth, recoveryObjective } from "./deployment-health";
+import { deploymentHealth, recoveryEvidenceSql, recoveryObjective } from "./deployment-health";
 import { z } from "zod";
 import type { DB } from "../db";
 import { requireCustomerActive, requireStaffMfa } from "./auth";
@@ -1861,7 +1861,8 @@ async function launchReadiness(db:DB) {
          join categories c on c.id=ot.category_id
          where o.enabled and c.status<>'ACTIVE') unadmitted_enabled_offers,
        (select count(*)::int from categories where status='ACTIVE') active_categories_count,
-       (select count(*)::int from trusted_reviewed_recoveries) recovery_drills_count,
+       (select count(*)::int from trusted_reviewed_recoveries r join (${recoveryEvidenceSql}) v
+           on v.id=r.restore_verification_run_id and v.meets_target) recovery_drills_count,
        (select count(*)::int from orders where state not in ('draft','closed','cancelled')) in_flight_orders,
        (select count(*)::int from dispatch_batches where state not in ('draft','closed','cancelled')) in_flight_batches,
        (select count(*)::int from warehouse_items where custody_state in ('received','stored','packed')) stored_items,
