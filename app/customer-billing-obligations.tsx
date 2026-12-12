@@ -114,7 +114,9 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
               headers={[l("选择","Select"),l("应收编号","Charge"),l("费用用途","Purpose"),l("关联委托","Order"),l("金额","Amount"),l("账款状态","Payment status")]}
               rows={obligations.map((ob) => {
                 const payable = ob.state === "open" && !ob.free_authorization && !ob.active_statement_id;
-                const isFree = Boolean(ob.free_authorization) || Boolean(ob.rework_zero_fee);
+                const isRework=ob.rework_zero_fee===true;
+                const isFree = Boolean(ob.free_authorization) || isRework;
+                const purpose=isRework?l("平台承担的复检或报告重出","Platform-funded reinspection or report reissue"):label(purposes,ob.purpose);
                 return [
                   <input
                     key="sel"
@@ -128,7 +130,7 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
                     <strong className="code">{ob.obligation_no}</strong>
                     <small>{locale==="zh-CN"?ob.description_zh??"":ob.description_en??""}</small>
                   </div>,
-                  <span key="p">{label(purposes,ob.purpose)}</span>,
+                  <span key="p">{purpose}</span>,
                   ob.order_public_no ? (
                     <Link key="ord" className="code" href={`/orders/${ob.order_public_no}`}>{ob.order_public_no}</Link>
                   ) : (
