@@ -1252,13 +1252,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                             )}
 
                             <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                              <input
-                                type="text"
-                                placeholder={say("现场客观备注（中文原文）", "On-site observations in Chinese")}
-                                value={draftNotesZh[rowKey] ?? String(latestResult?.details?.note_zh ?? "")}
-                                onChange={(e) => setDraftNotesZh((prev) => ({ ...prev, [rowKey]: e.target.value }))}
-                                style={{ flex: 1 }}
-                              />
+                              <label style={{ flex: "1 1 200px", whiteSpace: "normal" }}>
+                                <span>{say("现场客观备注（请用中文填写）", "On-site observations (write in Chinese)")}</span>
+                                <input
+                                  type="text"
+                                  value={draftNotesZh[rowKey] ?? String(latestResult?.details?.note_zh ?? "")}
+                                  onChange={(e) => setDraftNotesZh((prev) => ({ ...prev, [rowKey]: e.target.value }))}
+                                />
+                              </label>
                               <label className="small" style={{ display: "flex", alignItems: "center", gap: 4 }}>
                                 <input
                                   type="checkbox"
