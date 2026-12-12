@@ -1157,6 +1157,22 @@ function evidenceUrl(doc:CanonicalRenderDocument,id:string) {
   if (!doc.fact_version_id || doc.is_test_sample || !z.string().uuid().safeParse(id).success) return null;
   return `${appOrigin()}/api/v1/me/report-facts/${doc.fact_version_id}/evidence/${id}`;
 }
+// M09 and M10 carry the buyer's verbatim instructions, not inspector
+// findings or approved translations. Label both renderings identically,
+// without changing the canonical frozen facts or rebuilding earlier releases.
+function customerDirection(zh:boolean, text:string) {
+  return (zh ? "客户要求原文（非译文，非检查结论）：" :
+    "Customer request as submitted (not a translation or finding): ") + text;
+}
+function videoScope(zh:boolean, clip:NonNullable<CanonicalEvidenceRow["clip"]>) {
+  return zh
+    ? `${clip.item_code} · 实录 ${clip.duration_ms / 1000} 秒 · 委托上限 ${clip.max_duration_sec} 秒`
+    : `${clip.item_code} · Recorded ${clip.duration_ms / 1000}s · Commissioned limit ${clip.max_duration_sec}s`;
+}
+function artifactRendererVersion(doc:CanonicalRenderDocument) {
+  return doc.commercial_photos?.some(photo=>photo.detail) || doc.videos.some(video=>video.clip)
+    ? doc.renderer_version + "+customer-source.1" : doc.renderer_version;
+}
 function evidenceCaption(doc:CanonicalRenderDocument,photo:CanonicalEvidenceRow) {
   const zh=doc.locale==="zh-CN";
   const detail=doc.commercial_photos?.find(p=>p.evidence_id===photo.evidence_id);
@@ -1385,7 +1401,7 @@ export function renderReportHtml(
       </article>`).join("");
     } else if (sec.key === "commercial_photos") {
       body = `<ul>${(doc.commercial_photos ?? []).map(photo => `<li><strong>${escapeHtml(photo.item_code + " · " + photo.title)}</strong>
-        ${photo.detail ? `<p>${escapeHtml(photo.detail)}</p>` : ""}<p>${evidenceAnchor(photo.evidence_id,isZh ? "打开高清证据" : "Open full-resolution evidence")}
+        ${photo.detail ? `<p>${escapeHtml(customerDirection(isZh,photo.detail))}</p>` : ""}<p>${evidenceAnchor(photo.evidence_id,isZh ? "打开高清证据" : "Open full-resolution evidence")}
         · SHA-256 <code>${escapeHtml(photo.original_sha256)}</code></p></li>`).join("")}</ul>`;
     } else if (sec.key === "photo_evidence") {
       body = `<div class="photo-grid cols-${doc.page_config.photo_columns}">` +
@@ -1401,7 +1417,7 @@ export function renderReportHtml(
       body = `<ul>` +
         doc.videos.map((v) =>
           `<li>${evidenceAnchor(v.evidence_id,isZh?"查看视频":"View video")} <strong>${escapeHtml(evidenceCaption(doc,v))}</strong>${v.clip ?
-            ` · ${escapeHtml(v.clip.item_code)} · ${escapeHtml(v.clip.demonstration)} · ${v.clip.duration_ms / 1000}s / ${v.clip.max_duration_sec}s` : ""} · SHA-256: <code>${escapeHtml(v.original_sha256.slice(0, 16))}</code></li>`
+            `<p>${escapeHtml(videoScope(isZh,v.clip))}</p><p>${escapeHtml(customerDirection(isZh,v.clip.demonstration))}</p>` : ""} · SHA-256: <code>${escapeHtml(v.original_sha256.slice(0, 16))}</code></li>`
         ).join("") +
         `</ul>`;
     } else if (sec.key === "exclusions_and_signoff") {
@@ -1576,7 +1592,7 @@ export async function renderReportPdf(
 
   pdf.setTitle(sanitizeMetadata(`${doc.copy.report_title} - ${doc.report_code}`));
   pdf.setSubject(`SourceHash=${sourceDocumentHash}; Template=${doc.template_semantic_version}; Locale=${doc.locale}`);
-  pdf.setProducer(REPORT_RENDERER_VERSION);
+  pdf.setProducer(artifactRendererVersion(doc));
 
   const isLandscape = doc.page_config.orientation === "landscape";
   const pageWidth = isLandscape ? 841.89 : 595.28;
@@ -1885,7 +1901,7 @@ export async function renderReportPdf(
     // Keep a small final gallery/video group with the limitations. Do not
     // leave a near-empty signoff sheet or shrink full-size evidence to fit.
     const signoff = 54+doc.copy.not_inspected_items.length*13;
-    const videoLines = doc.videos.reduce((n,v)=>n+(v.clip?56:42),0);
+    const videoLines = doc.videos.reduce((n,v)=>n+(v.clip?78:42),0);
     const shortGallery = doc.photos.length <= doc.page_config.photo_columns;
     const galleryHeight = images.size ? 249 : 101;
     const tail = doc.videos.length ? videoLines+24 : 0;
@@ -2051,7 +2067,7 @@ export async function renderReportPdf(
       for (const photo of doc.commercial_photos ?? []) {
         ensureSpace(46);
         drawTextLines(`${photo.item_code} | ${photo.title}`, { bold:true });
-        if (photo.detail) drawTextLines(photo.detail, { size:8.2 });
+        if (photo.detail) drawTextLines(customerDirection(isZh,photo.detail), { size:8.2 });
         drawEvidenceLink(photo.evidence_id,isZh?"打开高清证据":"Open full-resolution evidence");
         drawTextLines(`SHA-256 ${photo.original_sha256}`, { size:8 });
       }
@@ -2059,11 +2075,15 @@ export async function renderReportPdf(
       await drawPhotoGrid();
     } else if (sec.key === "video_links") {
       for (const v of doc.videos) {
+        ensureSpace(v.clip ? 78 : 42);
         drawTextLines(
           (isZh?"视频 ":"VIDEO ")+evidenceCaption(doc,v)+" · SHA-256 "+v.original_sha256.slice(0,16),
         );
         drawEvidenceLink(v.evidence_id,isZh?"登录查看视频":"Sign in to view video");
-        if (v.clip) drawTextLines(`${v.clip.item_code} · ${v.clip.demonstration} · ${v.clip.duration_ms / 1000}s / ${v.clip.max_duration_sec}s`);
+        if (v.clip) {
+          drawTextLines(videoScope(isZh,v.clip), {size:8.5, bold:true});
+          drawTextLines(customerDirection(isZh,v.clip.demonstration), {size:8.2});
+        }
       }
     } else if (sec.key === "exclusions_and_signoff") {
       for (const ex of doc.copy.not_inspected_items) {
@@ -2566,7 +2586,7 @@ export async function executeReportRenderJobIsolated(
           document.conditional_sections_included,
           document.conditional_sections_omitted,
           JSON.stringify(document.warnings),
-          REPORT_RENDERER_VERSION,
+          artifactRendererVersion(document),
         ],
       );
 

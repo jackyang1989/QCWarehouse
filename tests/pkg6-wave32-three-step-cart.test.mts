@@ -2198,7 +2198,11 @@ test("M09 purchases close only with distinct photo originals on the selected phy
   const template = getDefaultReportTemplateSpecs().find(spec => spec.template_kind === "product_inspection")!;
   const facts = frozen.fact_version.facts;
   for (const locale of ["zh-CN","en-US"] as const) {
+    const translationSnapshot = facts.inspection_results.filter((r:any)=>r.typed_value==="Observed during inspection.")
+      .map((r:any)=>({source_key:`result:${r.task_id}:${r.component}:${r.item_key}:typed_value`,
+        source_text:r.typed_value,source_kind:"human",translated_text:locale==="zh-CN"?"检查时观察到。":r.typed_value}));
     const {document,source_document_hash} = buildCanonicalRenderDocument({
+      translationSnapshot,
       template:{...template,version_id:randomUUID(),version_no:1,semantic_version:"m09-test",config_hash:sha256("m09-test")},
       locale,facts,factVersionId:frozen.fact_version.id,factVersion:1,factHash:frozen.fact_version.fact_hash,
     });
@@ -2215,6 +2219,35 @@ test("M09 purchases close only with distinct photo originals on the selected phy
     assert((html.match(/data:image\/jpeg;base64,/g)??[]).length>=5);
     assert(html.includes(locale === "zh-CN" ? "加购专项照片" : "Purchased Photography"));
     assert(html.includes(task.item_code) && html.includes("Show the folded collar edge"));
+    const sourceLabel = locale === "zh-CN" ? "客户要求原文" : "Customer request as submitted";
+    const text = await extractPdfText(pdf.bytes);
+    assert(html.includes(sourceLabel) && text.includes(sourceLabel) && text.includes(photos[3].detail));
+    const translated = locale==="zh-CN" ? "检查时观察到。" : "Observed during inspection.";
+    assert(html.includes(translated) && text.includes(translated));
+
+    // Renderer-only M10 contract. No device proof or hardware availability is asserted here.
+    const video = {evidence_id: randomUUID(), item_code:task.item_code, demonstration:"Open clasp <twice>",
+      duration_ms:8350, max_duration_sec:30};
+    const videoFacts = {...facts,commercial_videos:[video],commercial_photos:[],evidence_index:[
+      {task_id:task.id, evidence_id:video.evidence_id, media_kind:"video", evidence_purpose:"inspection_shot",
+       capture_key:"M10-1", original_sha256:sha256("synthetic video reference")} ]};
+    const preview = buildCanonicalRenderDocument({
+      template:{...template,version_id:randomUUID(),version_no:1,semantic_version:"m10-preview",config_hash:sha256("m10-preview")},
+      translationSnapshot,locale,facts:videoFacts,factVersionId:randomUUID(),factVersion:1,factHash:sha256(JSON.stringify(videoFacts)),isTestSample:true,
+    });
+    const videoHtml = renderReportHtml(preview.document,preview.source_document_hash).html;
+    const videoPdf = await renderReportPdf(preview.document,preview.source_document_hash);
+    const videoText = await extractPdfText(videoPdf.bytes);
+    assert(videoHtml.includes(sourceLabel) && videoText.includes(sourceLabel));
+    assert(videoHtml.includes("Open clasp &lt;twice&gt;") && videoText.includes(video.demonstration));
+    for(const label of locale==="zh-CN"?["实录 8.35 秒","委托上限 30 秒"]:["Recorded 8.35s","Commissioned limit 30s"]) {
+      assert(videoHtml.includes(label) && videoText.includes(label));
+    }
+    if(process.env.QCW_CAPTURE_REPORT_FIXTURES==="1") {
+      const {writeFileSync}=await import("node:fs");
+      writeFileSync(`.next/qc-report-review/video-preview-${locale}.pdf`,videoPdf.bytes);
+      writeFileSync(`.next/qc-report-review/video-preview-${locale}.html`,videoHtml);
+    }
     assert(photos.every((photo:any) => html.includes(`/api/v1/me/report-facts/${frozen.fact_version.id}/evidence/${photo.evidence_id}`) && html.includes(photo.original_sha256)));
   }
 

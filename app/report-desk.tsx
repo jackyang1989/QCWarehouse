@@ -4,10 +4,10 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { Action, checked, CodeButton, Empty, ErrorBlock, Field, Form, MediaButton, Panel, request, Select, StaffObjectDrawer, type StaffObjectTarget, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
-import { BusinessReportQaDetail, BusinessReportQueue, ReportFactsPanel } from "./report-facts-panel";
+import { BusinessReportQaDetail, BusinessReportQueue, ReportFactsPanel, useQaLabels } from "./report-facts-panel";
 
-const states:Record<string,string>={draft:"修订草稿",submitted:"待独立复核",qa_approved:"已审核，待发布",published:"已发布",superseded:"历史版本"};
 export function ReportDesk({actor}:{actor?:Row}={}) {
+  const {say,states,display}=useQaLabels();
   const query=useSearchParams().get("order")?.trim().toUpperCase()??"";
   const [stateFilter,setStateFilter]=useState<"all"|"submitted"|"qa_approved"|"published"|"draft">("all");
   const {data,error,reload}=useLoad("/staff/reports"+(query?"?"+new URLSearchParams({order:query}):""));
@@ -18,47 +18,47 @@ export function ReportDesk({actor}:{actor?:Row}={}) {
   const canReviewRole=Boolean(actor?.roles?.some((r:string)=>r==="reviewer"||r==="super_admin"));
   return <>
     <div className="page-head row">
-      <div><h1>报告复核与修订工作台</h1>
-        <p className="muted">按复核状态分组核对实测数据、中英文译文及图片证据；严禁检验员自审，发布版本不可被后续草稿覆盖。</p></div>
+      <div><h1>{say("Report review and revisions","报告复核与修订工作台")}</h1>
+        <p className="muted">{say("Compare measurements, translations and photo evidence. Inspectors cannot approve their own work. Drafts cannot overwrite published reports.","按复核状态分组核对实测数据、中英文译文及图片证据；严禁检验员自审，发布版本不可被后续草稿覆盖。")}</p></div>
       <div className="head-actions">
-        <button type="button" className="button sm" onClick={()=>{reload();corrections.reload();}}>刷新报告队列</button>
+        <button type="button" className="button sm" onClick={()=>{reload();corrections.reload();}}>{say("Refresh queue","刷新报告队列")}</button>
       </div>
     </div>
-    {actor&&!canReviewRole&&<div className="notice" style={{marginBottom:12}}><strong>只读监督视图：</strong>当前账号角色仅可查阅报告版本与复核进度；批准或退回重检仅限独立复核员（reviewer）。</div>}
+    {actor&&!canReviewRole&&<div className="notice" style={{marginBottom:12}}><strong>{say("Read-only access: ","只读监督视图：")}</strong>{say("You can view reports and progress. Only independent reviewers can approve or return a report.","当前账号角色仅可查阅报告版本与复核进度；批准或退回重检仅限独立复核员（reviewer）。")}</div>}
     <BusinessReportQueue key={query} actor={actor} query={query}/>
     {correctionRows.length>0&&(
-      <Panel title="发布后纠偏、撤销与标杆冻结工单">
+      <Panel title={say("Corrections, revocations and frozen benchmarks","发布后纠偏、撤销与标杆冻结工单")}>
         <Table
-          headers={["纠偏工单","报告编号","纠偏类型 / 责任","在库状态","状态","关联冻结"]}
+          headers={[say("Case","纠偏工单"),say("Report number","报告编号"),say("Correction / responsibility","纠偏类型 / 责任"),say("Custody","在库状态"),say("Status","状态"),say("Holds","关联冻结")]}
           rows={correctionRows.map((c:Row)=>[
             <span key="code" className="code">{c.case_code}</span>,
             <span key="rc" className="code">{c.report_code??c.business_report_id}</span>,
-            `${c.correction_kind} · ${c.responsibility}`,
-            c.physical_custody_at_open,
-            <Tag key="st" tone={c.status==="revoked"?"red":c.status==="superseded"?"green":c.status==="closed_with_limitations"?"gray":"yellow"}>{c.status}</Tag>,
-            `样品:${Array.isArray(c.frozen_item_ids)?c.frozen_item_ids.length:0} · 标杆:${Array.isArray(c.frozen_benchmark_ids)?c.frozen_benchmark_ids.length:0}`,
+            `${display(c.correction_kind)} · ${display(c.responsibility)}`,
+            display(c.physical_custody_at_open),
+            <Tag key="st" tone={c.status==="revoked"?"red":c.status==="superseded"?"green":c.status==="closed_with_limitations"?"gray":"yellow"}>{c.status==="open"?say("Open","已受理"):display(c.status)}</Tag>,
+            `${say("Samples: ","样品:")}${Array.isArray(c.frozen_item_ids)?c.frozen_item_ids.length:0} · ${say("Benchmarks: ","标杆:")}${Array.isArray(c.frozen_benchmark_ids)?c.frozen_benchmark_ids.length:0}`,
           ])}
-          empty="暂无报告纠偏工单。"
+          empty={say("No report corrections.","暂无报告纠偏工单。")}
         />
       </Panel>
     )}
-    <Panel title="报告版本队列">
+    <Panel title={say("Report version history","报告版本队列")}>
       <div className="actions" style={{marginBottom:10,flexWrap:"wrap"}}>
         {([
-          ["all",`全部 (${allRows.length})`],
-          ["submitted",`待独立复核 (${allRows.filter(r=>r.state==="submitted").length})`],
-          ["qa_approved",`已批待发 (${allRows.filter(r=>r.state==="qa_approved").length})`],
-          ["published",`已发布 (${allRows.filter(r=>r.state==="published").length})`],
-          ["draft",`草稿/已退回 (${allRows.filter(r=>r.state==="draft").length})`],
+          ["all",`${say("All (","全部 (")}${allRows.length})`],
+          ["submitted",`${say("Pending review (","待独立复核 (")}${allRows.filter(r=>r.state==="submitted").length})`],
+          ["qa_approved",`${say("Approved (","已批待发 (")}${allRows.filter(r=>r.state==="qa_approved").length})`],
+          ["published",`${say("Published (","已发布 (")}${allRows.filter(r=>r.state==="published").length})`],
+          ["draft",`${say("Drafts / returns (","草稿/已退回 (")}${allRows.filter(r=>r.state==="draft").length})`],
         ] as const).map(([key,txt])=><button key={key} type="button" className={"button sm"+(stateFilter===key?" primary":"")} onClick={()=>setStateFilter(key)}>{txt}</button>)}
       </div>
       <form className="form inline-form" action="/wh/review" method="get" key={query}>
-        <label>原质检订单号<input name="order" defaultValue={query} required maxLength={64}/></label>
-        <button type="submit" className="primary">查报告</button><Link href="/wh/review">全部近期版本</Link>
+        <label>{say("Original inspection order","原质检订单号")}<input name="order" defaultValue={query} required maxLength={64}/></label>
+        <button type="submit" className="primary">{say("Find report","查报告")}</button><Link href="/wh/review">{say("Recent versions","全部近期版本")}</Link>
       </form>
       {error&&<ErrorBlock error={error}/>}
-      {!data&&!error&&<p role="status">正在读取报告…</p>}
-      {data&&!error&&<Table headers={["订单 / 客户","服务类型","版本","状态 / SoD","提交人 / 修订说明","建立时间","操作"]} rows={filteredRows.map((v:Row)=>{
+      {!data&&!error&&<p role="status">{say("Loading reports…","正在读取报告…")}</p>}
+      {data&&!error&&<Table headers={[say("Order / customer","订单 / 客户"),say("Service","服务类型"),say("Version","版本"),say("Status / review rules","状态 / SoD"),say("Submitted by / revision note","提交人 / 修订说明"),say("Created","建立时间"),say("Actions","操作")]} rows={filteredRows.map((v:Row)=>{
         const isSelf=Boolean(actor?.id&&v.created_by===actor.id);
         return [
           <div key="o" className="cell-stack">
@@ -69,16 +69,16 @@ export function ReportDesk({actor}:{actor?:Row}={}) {
           `v${v.version}`,
           <div key="st" className="actions">
             <Tag tone={v.state==="submitted"?"yellow":v.state==="published"?"green":"outline"}>{states[v.state]??v.state}</Tag>
-            {isSelf&&v.state==="submitted"&&<Tag tone="red">本人提交不可自审</Tag>}
+            {isSelf&&v.state==="submitted"&&<Tag tone="red">{say("Cannot approve your own submission","本人提交不可自审")}</Tag>}
           </div>,
           <div key="r" className="cell-stack">
             <span>{v.created_by_name??"—"}</span>
             {v.amend_reason&&<small className="muted">{v.amend_reason}</small>}
           </div>,
           stamp(v.created_at),
-          <Link key="go" className="button sm" href={"/wh/review/"+v.id}>{v.state==="submitted"&&canReviewRole&&!isSelf?"进入复核 →":"查看详情 →"}</Link>,
+          <Link key="go" className="button sm" href={"/wh/review/"+v.id}>{v.state==="submitted"&&canReviewRole&&!isSelf?say("Review →","进入复核 →"):say("View details →","查看详情 →")}</Link>,
         ];
-      })} empty="没有符合条件的报告。"/>}
+      })} empty={say("No matching reports.","没有符合条件的报告。")}/>}
     </Panel>
   </>;
 }
@@ -96,21 +96,23 @@ type DraftTranslationEntry={
   annotations_en:string[];
 };
 export function ReportQaTarget({id,actor}:{id:string;actor:Row}) {
+  const {say}=useQaLabels();
   const {data:pin,error}=useLoad("/staff/reports/qa-target/"+id);
-  if(error)return <><Link href="/wh/review">← 报告队列</Link><ErrorBlock error={error}/></>;
-  if(!pin)return <p role="status">正在核对报告版本及仓库权限…</p>;
+  if(error)return <><Link href="/wh/review">{say("← Report queue","← 报告队列")}</Link><ErrorBlock error={error}/></>;
+  if(!pin)return <p role="status">{say("Checking report version and warehouse access…","正在核对报告版本及仓库权限…")}</p>;
   if(pin.kind==="legacy")return <StaffReport key={pin.version_id} id={pin.version_id} actor={actor} pin={pin}/>;
   return <>
-    <div className="page-head"><Link href="/wh/review">← 报告队列</Link>
-      <h1>独立报告复核</h1><p>{pin.order_public_no} · {pin.report_code}</p>
+    <div className="page-head"><Link href="/wh/review">{say("← Report queue","← 报告队列")}</Link>
+      <h1>{say("Independent report review","独立报告复核")}</h1><p>{pin.order_public_no} · {pin.report_code}</p>
     </div>
-    <Panel title={pin.variant_id?"指定候选 · "+pin.locale+" · "+(pin.artifact_kind==="pdf"?"PDF":"在线报告"):"核对冻结事实与各语种候选"}>
-      {pin.variant_id&&<p><Link href={"/wh/qa/"+pin.fact_id}>查看同一检查版本全部语种与发布条件</Link></p>}
+    <Panel title={pin.variant_id?say("Selected candidate · ","指定候选 · ")+pin.locale+" · "+(pin.artifact_kind==="pdf"?"PDF":say("Online report","在线报告")):say("Check the frozen inspection against all language versions","核对冻结事实与各语种候选")}>
+      {pin.variant_id&&<p><Link href={"/wh/qa/"+pin.fact_id}>{say("View all languages and release conditions for this inspection","查看同一检查版本全部语种与发布条件")}</Link></p>}
       <BusinessReportQaDetail businessReportId={pin.business_report_id} actor={actor} pin={pin} onChanged={()=>{}}/>
     </Panel>
   </>;
 }
 export function StaffReport({id,actor,pin}:{id:string;actor:Row;pin?:Row}) {
+  const {zh,say,states,display}=useQaLabels();
   const {data,error,reload}=useLoad("/staff/reports/"+id);
   const [drawer,setDrawer]=useState<StaffObjectTarget|null>(null);
   const [drafts,setDrafts]=useState<Record<string,DraftTranslationEntry>>({});
@@ -177,43 +179,43 @@ export function StaffReport({id,actor,pin}:{id:string;actor:Row;pin?:Row}) {
   }
 
   if(pin?.candidate_id&&data&&(pin.revision!==data.revision||pin.candidate_id!==data.candidate?.id))
-    return <p className="notice">指定候选已不再有效。<Link href="/wh/review">返回报告队列</Link></p>;
+    return <p className="notice">{say("The selected candidate is no longer current. ","指定候选已不再有效。")}<Link href="/wh/review">{say("Back to report queue","返回报告队列")}</Link></p>;
   return <>
-    <div className="page-head"><Link href="/wh/review">← 报告队列</Link><p className="eyebrow report-eyebrow">WAREHOUSE / REPORT VERSION</p>
-      <h1>{data?.public_no??"报告版本"}</h1>{data&&<p>版本 {data.version} · <Tag>{states[data.state]}</Tag></p>}</div>
+    <div className="page-head"><Link href="/wh/review">{say("← Report queue","← 报告队列")}</Link><p className="eyebrow report-eyebrow">WAREHOUSE / REPORT VERSION</p>
+      <h1>{data?.public_no??say("Report version","报告版本")}</h1>{data&&<p>{say("Version","版本")} {data.version} · <Tag>{states[data.state]}</Tag></p>}</div>
     {error&&<ErrorBlock error={error}/>}
-    {!data&&!error&&<p role="status">正在读取报告内容…</p>}
+    {!data&&!error&&<p role="status">{say("Loading report…","正在读取报告内容…")}</p>}
     {data&&!error&&<>
-      {(data.customer_notes||data.order_lines?.length>0)&&<Panel title="客户委托核对上下文">
-        <p><strong>客户编号：</strong><span className="code">{data.receiving_code??"—"}</span> · <strong>订单：</strong><span className="code">{data.public_no}</span></p>
-        {data.customer_notes&&<p className="notice"><strong>客户特别要求与备注：</strong>{data.customer_notes}</p>}
+      {(data.customer_notes||data.order_lines?.length>0)&&<Panel title={say("Customer order details","客户委托核对上下文")}>
+        <p><strong>{say("Customer: ","客户编号：")}</strong><span className="code">{data.receiving_code??"—"}</span> · <strong>{say("Order: ","订单：")}</strong><span className="code">{data.public_no}</span></p>
+        {data.customer_notes&&<p className="notice"><strong>{say("Customer requirements and notes: ","客户特别要求与备注：")}</strong>{data.customer_notes}</p>}
         {(data.order_lines??[]).map((ol:Row)=>(
           <div key={ol.id} className="small" style={{marginTop:6}}>
-            <strong>{ol.title?.["zh-CN"]??ol.title?.en??"委托行"}</strong>
+            <strong>{ol.title?.[zh?"zh-CN":"en-US"]??ol.title?.en??say("Order line","委托行")}</strong>
             {Array.isArray(ol.expected_items)&&ol.expected_items.length>0&&<ul style={{margin:"4px 0 0 18px"}}>
               {ol.expected_items.map((ei:Row,idx:number)=><li key={idx}>
                 #{ei.position} {ei.item_code?<span className="code">{ei.item_code} </span>:null}
-                {ei.declared_fields?.name||ei.declared_fields?.sku_code||ei.declared_fields?.sample_code||"样品"}
+                {ei.declared_fields?.name||ei.declared_fields?.sku_code||ei.declared_fields?.sample_code||say("Sample","样品")}
                 {ei.declared_fields?.color_declared?` · ${ei.declared_fields.color_declared}`:""}
-                {ei.declared_fields?.size_label?` · 尺码 ${ei.declared_fields.size_label}`:""}
-                {ei.declared_fields?.notes?` · 备注：${ei.declared_fields.notes}`:""}
+                {ei.declared_fields?.size_label?` · ${say("Size ","尺码 ")}${ei.declared_fields.size_label}`:""}
+                {ei.declared_fields?.notes?` · ${say("Note: ","备注：")}${ei.declared_fields.notes}`:""}
               </li>)}
             </ul>}
           </div>
         ))}
       </Panel>}
-      {data.amend_reason&&<Panel title="本次修订原因"><p>{data.amend_reason}</p>
-        {data.review_feedback&&<p className="notice">复核意见 · {data.review_feedback}</p>}</Panel>}
-      {data.state==="submitted"&&!hasReviewRole&&<div className="notice" style={{marginBottom:12}}><strong>只读查看模式：</strong>仅独立复核员（reviewer）或超级管理员（super_admin）可执行报告英文校对、批准发布或退回重检。</div>}
-      {data.state==="submitted"&&hasReviewRole&&isSelfReview&&<Panel title="独立复核限制">
-        <p className="notice">当前账号为该报告版本的提交人或执行检查员。按职责分离规则，须由另一名独立复核员（reviewer）执行英文校对与批准。</p>
+      {data.amend_reason&&<Panel title={say("Reason for revision","本次修订原因")}><p>{data.amend_reason}</p>
+        {data.review_feedback&&<p className="notice">{say("Review feedback ·","复核意见 ·")} {data.review_feedback}</p>}</Panel>}
+      {data.state==="submitted"&&!hasReviewRole&&<div className="notice" style={{marginBottom:12}}><strong>{say("Read only: ","只读查看模式：")}</strong>{say("Only independent reviewers or authorized administrators can review English, approve or return a report.","仅独立复核员（reviewer）或超级管理员（super_admin）可执行报告英文校对、批准发布或退回重检。")}</div>}
+      {data.state==="submitted"&&hasReviewRole&&isSelfReview&&<Panel title={say("Independent review required","独立复核限制")}>
+        <p className="notice">{say("You submitted or inspected this report. Another reviewer must check the English and approve it.","当前账号为该报告版本的提交人或执行检查员。按职责分离规则，须由另一名独立复核员（reviewer）执行英文校对与批准。")}</p>
       </Panel>}
-      {canReview&&<Panel title="双语校对导航与一键批量保存译文" subtitle="现场中文原始观察永久保留在中文原记字段，客户可见报告与 PDF 仅呈现校对后的客观英文事实。保存译文不会自动发布报告，最终批准须在底部独立确认。">
+      {canReview&&<Panel title={say("English review and batch save","双语校对导航与一键批量保存译文")} subtitle={say("The original Chinese observations are retained. This report and PDF display the reviewed English. Saving translations does not publish the report; approval is separate.","现场中文原始观察永久保留在中文原记字段，客户可见报告与 PDF 仅呈现校对后的客观英文事实。保存译文不会自动发布报告，最终批准须在底部独立确认。")}>
         <div className="row between flexwrap" style={{gap:10}}>
           <div>
             {untranslatedItems.length>0
-              ?<span>当前仍有 <Tag tone="yellow">{untranslatedItems.length} 项含中文待译</Tag>（批准前须全部完成英文校对）：</span>
-              :<Tag tone="green">全部检查项、观察值与瑕疵框选标签均已完成英文校对</Tag>}
+              ?<span>{say("Remaining:","当前仍有")} <Tag tone="yellow">{untranslatedItems.length} {say("entries to translate","项含中文待译")}</Tag>{say(". Complete the English review before approval.","（批准前须全部完成英文校对）：")}</span>
+              :<Tag tone="green">{say("No outstanding English translations for checks, observations or defect labels","全部检查项、观察值与瑕疵框选标签均已完成英文校对")}</Tag>}
           </div>
           <Action primary run={async()=>{
             const payloadList:Record<string,unknown>[]=[];
@@ -234,17 +236,17 @@ export function StaffReport({id,actor,pin}:{id:string;actor:Row;pin?:Row}) {
               }
               if(hasField) payloadList.push(itemPayload);
             }
-            if(!payloadList.length) throw new Error("请先在下方填写至少一项英文译文后再点击批量保存。");
+            if(!payloadList.length) throw new Error(say("Enter at least one English translation before saving.","请先在下方填写至少一项英文译文后再点击批量保存。"));
             await request("/staff/reports/"+id+"/candidate","PATCH",{
               revision:data.revision,
               translations:payloadList,
             });
-            setBatchSavedNotice(`已批量保存 ${payloadList.length} 项英文校对译文（中文原始记录已完整保留）。`);
+            setBatchSavedNotice(say(`Saved ${payloadList.length} English entries. Chinese originals retained.`,`已批量保存 ${payloadList.length} 项英文校对译文（中文原始记录已完整保留）。`));
             reload();
-          }}>一键批量保存全部英文译文</Action>
+          }}>{say("Save all English translations","一键批量保存全部英文译文")}</Action>
         </div>
         {untranslatedItems.length>0&&<div className="actions" style={{marginTop:10,flexWrap:"wrap"}}>
-          <span className="small muted">快速定位待译项：</span>
+          <span className="small muted">{say("Jump to outstanding items: ","快速定位待译项：")}</span>
           {untranslatedItems.map((u,idx)=><a key={u.key} className="button sm" href={`#${u.anchorId}`}>
             #{idx+1} {u.item} · {u.label}
           </a>)}
@@ -254,19 +256,19 @@ export function StaffReport({id,actor,pin}:{id:string;actor:Row;pin?:Row}) {
       {data.snapshot.sections.map((section:Row,s:number)=>{
         const reqShotMap=new Map<string,string>((data.required_shots?.[section.template_version_id]??[]).map((sh:Row)=>[sh.code,sh.zh||sh.name||sh.code]));
         return <Panel key={section.task_id} title={section.title}>
-        <Table headers={["实物","检查项","原发布值","当前值 / 公差与英文说明","中文现场原记（保留）","状态","证据"]} rows={section.results.map((result:Row,r:number)=>{
+        <Table headers={[say("Item","实物"),say("Checkpoint","检查项"),say("Published value","原发布值"),say("Current value / tolerance / English note","当前值 / 公差与英文说明"),say("Original Chinese observation","中文现场原记（保留）"),say("Status","状态"),say("Evidence","证据")]} rows={section.results.map((result:Row,r:number)=>{
           const original=data.base_snapshot?.sections[s]?.results[r];
           const annHasZh=Array.isArray(result.annotations)&&result.annotations.some((a:Row)=>hasChinese(a.label));
           const needsEn=hasChinese(result.reason)||(typeof result.typed_value==="string"&&hasChinese(result.typed_value))||annHasZh;
           const zhParts:string[]=[];
           if(result.typed_value_zh || (typeof result.typed_value==="string"&&hasChinese(result.typed_value))) {
-            zhParts.push(`值: ${result.typed_value_zh??result.typed_value}`);
+            zhParts.push(`${say("Value: ","值: ")}${result.typed_value_zh??result.typed_value}`);
           }
           if(result.reason_zh || hasChinese(result.reason)) {
-            zhParts.push(`说明: ${result.reason_zh??result.reason}`);
+            zhParts.push(`${say("Note: ","说明: ")}${result.reason_zh??result.reason}`);
           }
           if(Array.isArray(result.annotations)&&result.annotations.some((a:Row)=>a.label_zh||hasChinese(a.label))) {
-            zhParts.push(`框选: ${result.annotations.map((a:Row)=>a.label_zh??a.label).filter(Boolean).join(" / ")}`);
+            zhParts.push(`${say("Annotations: ","框选: ")}${result.annotations.map((a:Row)=>a.label_zh??a.label).filter(Boolean).join(" / ")}`);
           }
           const hasBounds=result.tolerance_min!==undefined||result.tolerance_max!==undefined||result.target!==undefined;
           return [
@@ -276,35 +278,35 @@ export function StaffReport({id,actor,pin}:{id:string;actor:Row;pin?:Row}) {
             <div>
               {valueOf(result)}
               {hasBounds&&<div className="small muted">
-                目标 {result.target??"—"} · 允许 [{result.tolerance_min??"—"} ~ {result.tolerance_max??"—"}] {result.unit??""}
-                {result.deviation!==undefined&&<> · 偏差 <Tag tone={result.within_tolerance===false?"red":"green"}>{result.deviation>0?`+${result.deviation}`:result.deviation}</Tag></>}
+                {say("Target","目标")} {result.target??"—"} {say("· Allowed [","· 允许 [")}{result.tolerance_min??"—"} ~ {result.tolerance_max??"—"}] {result.unit??""}
+                {result.deviation!==undefined&&<> {say("· Deviation","· 偏差")} <Tag tone={result.within_tolerance===false?"red":"green"}>{result.deviation>0?`+${result.deviation}`:result.deviation}</Tag></>}
               </div>}
               {result.reason&&result.typed_value!==null&&result.typed_value!==undefined&&<div className="small muted">{result.reason}</div>}
-              {Array.isArray(result.annotations)&&result.annotations.length>0&&<div className="small muted">非破坏性瑕疵框选：{result.annotations.map((a:Row,ai:number)=>`#${ai+1} ${a.label||"Defect"}`).join("；")}</div>}
-              {needsEn&&<div><a href={`#tr-${s}-${r}`}><Tag tone="yellow">待译英文</Tag></a></div>}
+              {Array.isArray(result.annotations)&&result.annotations.length>0&&<div className="small muted">{say("Non-destructive defect annotations: ","非破坏性瑕疵框选：")}{result.annotations.map((a:Row,ai:number)=>`#${ai+1} ${a.label||"Defect"}`).join("；")}</div>}
+              {needsEn&&<div><a href={`#tr-${s}-${r}`}><Tag tone="yellow">{say("English required","待译英文")}</Tag></a></div>}
             </div>,
             zhParts.length>0?<div className="small">{zhParts.join(" · ")}</div>:"—",
-            result.status,
-            result.evidence_ids?.length?<MediaButton ids={result.evidence_ids} annotations={result.annotations??[]} labels={result.evidence_ids.map((_:string,idx:number)=>`${result.item} · ${result.label} (#${idx+1})`)} label={`查看证据照 (${result.evidence_ids.length})`}/>:"—",
+            display(result.status),
+            result.evidence_ids?.length?<MediaButton ids={result.evidence_ids} annotations={result.annotations??[]} labels={result.evidence_ids.map((_:string,idx:number)=>`${result.item} · ${result.label} (#${idx+1})`)} label={`${say("View evidence (","查看证据照 (")}${result.evidence_ids.length})`}/>:"—",
           ];
         })}/>
         {(section.shots?.length??0)>0&&<div className="card" style={{marginTop:10}}>
-          <strong>标准必拍机位照片 ({section.shots.length})</strong>
+          <strong>{say("Required photos (","标准必拍机位照片 (")}{section.shots.length})</strong>
           <div className="actions" style={{marginTop:6}}>
             <MediaButton
               ids={section.shots.map((sh:Row)=>sh.media_id)}
               labels={section.shots.map((sh:Row)=>`${sh.item??""} · ${sh.label??reqShotMap.get(sh.shot_code)??sh.shot_code}`)}
-              label={`查看必拍机位照 (${section.shots.length})`}
+              label={`${say("View required photos (","查看必拍机位照 (")}${section.shots.length})`}
             />
           </div>
         </div>}
         {(section.comparison?.order_shots?.length??0)>0&&<div className="card" style={{marginTop:10}}>
-          <strong>横向对比同框照片 ({section.comparison.order_shots.length})</strong>
+          <strong>{say("Side-by-side photos (","横向对比同框照片 (")}{section.comparison.order_shots.length})</strong>
           <div className="actions" style={{marginTop:6}}>
             <MediaButton
               ids={section.comparison.order_shots.map((sh:Row)=>sh.media_id)}
-              labels={section.comparison.order_shots.map((sh:Row)=>`对比同框 · ${sh.shot_code}`)}
-              label={`查看同框对比照 (${section.comparison.order_shots.length})`}
+              labels={section.comparison.order_shots.map((sh:Row)=>`${say("Side by side · ","对比同框 · ")}${sh.shot_code}`)}
+              label={`${say("View comparisons (","查看同框对比照 (")}${section.comparison.order_shots.length})`}
             />
           </div>
         </div>}
@@ -315,11 +317,11 @@ export function StaffReport({id,actor,pin}:{id:string;actor:Row;pin?:Row}) {
           const annList=Array.isArray(result.annotations)?result.annotations:[];
           const needsEn=hasChinese(result.reason)||(typeof result.typed_value==="string"&&hasChinese(result.typed_value))||annList.some((a:Row)=>hasChinese(a.label));
           return <details className="card" key={"tr-"+r} id={`tr-${s}-${r}`} open={needsEn}>
-            <summary>英文复核校对 · {result.item} · {result.label}{needsEn?"（含中文待译）":""}</summary>
+            <summary>{say("English review ·","英文复核校对 ·")} {result.item} · {result.label}{needsEn?say(" (translation needed)","（含中文待译）"):""}</summary>
             <div className="stack" style={{gap:8,marginTop:8}}>
               {draft.hasTypedField&&<div>
-                <p className="small muted" style={{margin:"0 0 4px"}}>检查员中文观察值原记：{result.typed_value_zh??result.typed_value}</p>
-                <label>客户可见英文观察值 (typed_value_en)
+                <p className="small muted" style={{margin:"0 0 4px"}}>{say("Original Chinese observation: ","检查员中文观察值原记：")}{result.typed_value_zh??result.typed_value}</p>
+                <label>{say("Observation in English for the customer","客户可见英文观察值 (typed_value_en)")}
                   <input
                     value={draft.typed_value_en}
                     onChange={e=>updateDraft(key,d=>({...d,typed_value_en:e.target.value}))}
@@ -328,8 +330,8 @@ export function StaffReport({id,actor,pin}:{id:string;actor:Row;pin?:Row}) {
                 </label>
               </div>}
               {draft.hasReasonField&&<div>
-                {(result.reason_zh||hasChinese(result.reason))&&<p className="small muted" style={{margin:"0 0 4px"}}>检查员中文说明原记：{result.reason_zh??result.reason}</p>}
-                <label>客户可见英文说明（禁止保留中文或主观合格性结论）
+                {(result.reason_zh||hasChinese(result.reason))&&<p className="small muted" style={{margin:"0 0 4px"}}>{say("Original Chinese note: ","检查员中文说明原记：")}{result.reason_zh??result.reason}</p>}
+                <label>{say("English note for the customer. Do not include Chinese text or subjective ratings.","客户可见英文说明（禁止保留中文或主观合格性结论）")}
                   <textarea
                     value={draft.reason_en}
                     onChange={e=>updateDraft(key,d=>({...d,reason_en:e.target.value}))}
@@ -340,9 +342,9 @@ export function StaffReport({id,actor,pin}:{id:string;actor:Row;pin?:Row}) {
                 </label>
               </div>}
               {annList.length>0&&<div>
-                <strong className="small">瑕疵图片框选英文标注 ({annList.length} 处)</strong>
+                <strong className="small">{say("Defect labels in English (","瑕疵图片框选英文标注 (")}{annList.length} {say(")","处)")}</strong>
                 {annList.map((ann:Row,ai:number)=><div key={ai} style={{marginTop:4}}>
-                  <small className="muted">框选 #{ai+1} 中文原标：{ann.label_zh??ann.label??"—"}</small>
+                  <small className="muted">{say("Annotation #","框选 #")}{ai+1} {say("Original label: ","中文原标：")}{ann.label_zh??ann.label??"—"}</small>
                   <input
                     value={draft.annotations_en[ai]??""}
                     onChange={e=>updateDraft(key,d=>{
@@ -365,76 +367,76 @@ export function StaffReport({id,actor,pin}:{id:string;actor:Row;pin?:Row}) {
                     translations:[payload],
                   });
                   reload();
-                }}>保存此项译文</Action>
+                }}>{say("Save translation","保存此项译文")}</Action>
               </div>
             </div>
           </details>;
         })}
         {editing&&section.results.map((result:Row,r:number)=><details className="card" key={r}>
-          <summary>修订 {result.item} · {result.label}</summary>
-          <Form key={data.revision+"-"+s+"-"+r} label="保存该项修订" run={async fields=>{
+          <summary>{say("Revise","修订")} {result.item} · {result.label}</summary>
+          <Form key={data.revision+"-"+s+"-"+r} label={say("Save revision","保存该项修订")} run={async fields=>{
             const raw=text(fields,"value");
             const kind=data.field_types[section.template_version_id][result.item_key];
             const status=text(fields,"status");
-            if(status==="RECORDED"&&!raw)throw new Error("请填写修订后的值。");
+            if(status==="RECORDED"&&!raw)throw new Error(say("Enter the revised value.","请填写修订后的值。"));
             const value=kind==="number"?Number(raw):kind==="boolean"?raw==="true":raw||null;
             await request("/staff/reports/"+id,"PATCH",{revision:data.revision,changes:[{
               section:s,result:r,status,typed_value:value,reason:text(fields,"reason"),
             }]});reload();
           }}>
-            <Select name="status" label="结果状态" value={result.status} choices={[
-              {id:"RECORDED",label:"已测量或观察"},{id:"OBSERVED_ISSUE",label:"发现问题"},
-              {id:"NOT_OBSERVED",label:"未观察到问题"},{id:"NOT_TESTED",label:"未检查"},{id:"NOT_APPLICABLE",label:"不适用"},
+            <Select name="status" label={say("Result","结果状态")} value={result.status} choices={[
+              {id:"RECORDED",label:say("Measured or observed","已测量或观察")},{id:"OBSERVED_ISSUE",label:say("Issue observed","发现问题")},
+              {id:"NOT_OBSERVED",label:say("No issue observed","未观察到问题")},{id:"NOT_TESTED",label:say("Not inspected","未检查")},{id:"NOT_APPLICABLE",label:say("Not applicable","不适用")},
             ]}/>
             {data.field_types[section.template_version_id][result.item_key]==="boolean"?
-              <Select name="value" label="修订后的观察值" value={String(result.typed_value)} choices={[{id:"true",label:"是"},{id:"false",label:"否"}]}/>:
-              <Field name="value" label={"修订值"+(result.unit?"（"+result.unit+"）":"")} value={result.typed_value??""} required={false}/>}
-            <label>客户可见英文说明<textarea name="reason" defaultValue={result.reason??""} maxLength={2000}/></label>
+              <Select name="value" label={say("Revised observation","修订后的观察值")} value={String(result.typed_value)} choices={[{id:"true",label:say("Yes","是")},{id:"false",label:say("No","否")}]}/>:
+              <Field name="value" label={say("Revised value","修订值")+(result.unit?"（"+result.unit+"）":"")} value={result.typed_value??""} required={false}/>}
+            <label>{say("English note for the customer","客户可见英文说明")}<textarea name="reason" defaultValue={result.reason??""} maxLength={2000}/></label>
           </Form>
         </details>)}
       </Panel>;
       })}
-      {editing&&<Panel title="提交独立复核"><Action primary run={async()=>{
-        if(!window.confirm("确认提交本次修订供独立复核？"))return;
+      {editing&&<Panel title={say("Submit for independent review","提交独立复核")}><Action primary run={async()=>{
+        if(!window.confirm(say("Submit this revision for independent review?","确认提交本次修订供独立复核？")))return;
         await request("/staff/reports/"+id+"/submit-revision","POST",{revision:data.revision});reload();
-      }}>提交修订</Action></Panel>}
-      {canReview&&<Panel title="独立复核">
-        {!data.candidate?<><p>先完成英文校对，再生成仅供内部复核的 PDF。修改后须重新生成并逐页核对。</p>
+      }}>{say("Submit revision","提交修订")}</Action></Panel>}
+      {canReview&&<Panel title={say("Independent review","独立复核")}>
+        {!data.candidate?<><p>{say("Complete the English review before creating a private PDF candidate. Regenerate after edits and check every page.","先完成英文校对，再生成仅供内部复核的 PDF。修改后须重新生成并逐页核对。")}</p>
           <Action primary run={async()=>{
             await request("/staff/reports/"+id+"/prepare-candidate","POST",{revision:data.revision});reload();
-          }}>生成候选 PDF（不发布）</Action></>:<>
-          <p>候选 PDF · {data.candidate.page_count} 页 · SHA-256 <code style={{overflowWrap:"anywhere"}}>{data.candidate.pdf_sha256}</code></p>
+          }}>{say("Generate a private candidate PDF","生成候选 PDF（不发布）")}</Action></>:<>
+          <p>{say("PDF candidate ·","候选 PDF ·")} {data.candidate.page_count} {say("pages · SHA-256","页 · SHA-256")} <code style={{overflowWrap:"anywhere"}}>{data.candidate.pdf_sha256}</code></p>
           <a className="button" href={"/api/v1/staff/reports/"+id+"/candidate-pdf?revision="+data.revision}
-            target="_blank" rel="noopener noreferrer">打开候选 PDF 并逐页查看 ↗</a>
-          {!data.candidate.opened&&<button type="button" className="button sm" onClick={reload}>刷新查阅状态</button>}
-          {data.candidate.opened&&<Form key={data.candidate.pdf_sha256} label="批准并发布已审原件" run={async fields=>{
-            if(!checked(fields,"language")||!checked(fields,"evidence")||!checked(fields,"pages"))throw new Error("请逐页核对 PDF、英文内容和证据。");
+            target="_blank" rel="noopener noreferrer">{say("Open candidate PDF and read all pages ↗","打开候选 PDF 并逐页查看 ↗")}</a>
+          {!data.candidate.opened&&<button type="button" className="button sm" onClick={reload}>{say("Refresh reading status","刷新查阅状态")}</button>}
+          {data.candidate.opened&&<Form key={data.candidate.pdf_sha256} label={say("Approve and publish reviewed file","批准并发布已审原件")} run={async fields=>{
+            if(!checked(fields,"language")||!checked(fields,"evidence")||!checked(fields,"pages"))throw new Error(say("Check every page, the English text and supporting evidence.","请逐页核对 PDF、英文内容和证据。"));
             await request("/staff/reports/"+id+"/approve","POST",{revision:data.revision,checklist:[
               "reviewed_en","evidence_checked","pdf_sha256:"+data.candidate.pdf_sha256,"pages_reviewed:"+data.candidate.page_count,
             ]});reload();
           }}>
-            <label className="check"><input name="pages" type="checkbox" required/>已逐页核对全部 {data.candidate.page_count} 页，文字、图片和表格无缺失</label>
-            <label className="check"><input name="language" type="checkbox" required/>已核对客户可见英文、单位和修订差异</label>
-            <label className="check"><input name="evidence" type="checkbox" required/>已核对证据和委托范围</label>
+            <label className="check"><input name="pages" type="checkbox" required/>{say("I checked all","已逐页核对全部")} {data.candidate.page_count} {say("pages. No text, images or tables are missing.","页，文字、图片和表格无缺失")}</label>
+            <label className="check"><input name="language" type="checkbox" required/>{say("I checked customer-facing English, units and revisions.","已核对客户可见英文、单位和修订差异")}</label>
+            <label className="check"><input name="evidence" type="checkbox" required/>{say("I checked supporting evidence and order scope.","已核对证据和委托范围")}</label>
           </Form>}
         </>}
         {canReject?(
-          <Form label="记录原因并退回" run={async fields=>{
+          <Form label={say("Return with reason","记录原因并退回")} run={async fields=>{
             await request("/staff/reports/"+id+"/reject","POST",{revision:data.revision,reason:text(fields,"reason")});reload();
-          }}><label>修改要求<textarea name="reason" required minLength={4} maxLength={1200}/></label></Form>
-        ):<p className="muted small" style={{marginTop:8}}>退回重检操作按契约仅限独立复核员（reviewer）执行。</p>}
+          }}><label>{say("Changes required","修改要求")}<textarea name="reason" required minLength={4} maxLength={1200}/></label></Form>
+        ):<p className="muted small" style={{marginTop:8}}>{say("Only an independent reviewer may request another inspection.","退回重检操作按契约仅限独立复核员（reviewer）执行。")}</p>}
       </Panel>}
-      {canAmend&&<Panel title="建立修订草稿">
-        <p>修订经独立审核并生成 PDF 后发布，客户可以查看历史版本。</p>
-        <Form label="建立修订" run={async fields=>{
+      {canAmend&&<Panel title={say("Create a revision draft","建立修订草稿")}>
+        <p>{say("Revisions are published after independent review and PDF generation. Customers can still view previous versions.","修订经独立审核并生成 PDF 后发布，客户可以查看历史版本。")}</p>
+        <Form label={say("Create revision","建立修订")} run={async fields=>{
           const draft=await request("/staff/reports/"+data.report_id+"/amend","POST",{base_version:data.version,reason:text(fields,"reason")});
           location.assign("/wh/review/"+draft.id);
-        }}><label>修订原因<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>
+        }}><label>{say("Reason for revision","修订原因")}<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>
       </Panel>}
-      {data.state==="qa_approved"&&<Empty>正在核对已审 PDF 的 SHA-256。校验成功后按审核原件发布，不会重新生成。</Empty>}
+      {data.state==="qa_approved"&&<Empty>{say("Checking the SHA-256 digest. The reviewed PDF will be published without regeneration.","正在核对已审 PDF 的 SHA-256。校验成功后按审核原件发布，不会重新生成。")}</Empty>}
       <ReportFactsPanel orderId={data.order_id} actor={actor} />
     </>}
-    <button type="button" onClick={reload}>刷新报告状态</button>
+    <button type="button" onClick={reload}>{say("Refresh report status","刷新报告状态")}</button>
     <StaffObjectDrawer target={drawer} actor={actor} onClose={()=>setDrawer(null)}/>
   </>;
 }
