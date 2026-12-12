@@ -44,15 +44,19 @@ export function FacilityAdministration({actor,path}: {actor:Row;path:string}) {
   const choices:Row[] = sites.data?.warehouses || [];
   const current = code ? choices.find(w=>w.warehouse_code===code) : choices.find(w=>w.status==="active") ?? choices[0];
   const superAdmin = actor.roles.includes("super_admin");
+  const sitePage = path==="/admin/warehouses";
   const title = path==="/admin/devices" ? l("设备准入与维护","Device access and maintenance") :
     path==="/admin/workstations" ? l("工位与作业资质","Workstations and qualifications") : l("自营仓库","Warehouse operations");
   const go = (value:string) => window.history.replaceState(null,"",path+(value ? "?site="+encodeURIComponent(value) : ""));
   const add = path==="/admin/warehouses" && sites.data?.can_create && superAdmin && <button className="button primary" onClick={()=>setCreate(true)}>{l("新建仓库","Create warehouse")}</button>;
   return <>
     <div className="page-head row"><div><h1>{title}</h1>
-      <p>{l("按授权仓库管理收发能力、作业资源和异常。切换仓库后，操作仅针对当前选定仓库。","Manage capability and exceptions for one authorized warehouse at a time.")}</p></div>
+      <p>{sitePage ? l("按授权仓库管理收发能力、作业资源和异常。切换仓库后，操作仅针对当前选定仓库。","Manage capability and exceptions for one authorized warehouse at a time.") :
+        path==="/admin/devices" ? l("先选有权操作的仓库，再核对工位、申请设备准入或处理校准与故障。","Select an authorized warehouse to review stations, request access or handle calibration and faults.") :
+        l("先选有权操作的仓库，再设置作业工位、所需设备和质检资质。","Select an authorized warehouse to manage stations, required equipment and certifications.")}</p></div>
       <div className="actions">
-        {superAdmin && <Link className="button" href="/admin/settings/regions">{l("行政区划","Regions")}</Link>}{add}
+        {sitePage ? superAdmin && <Link className="button" href="/admin/settings/regions">{l("行政区划","Regions")}</Link> :
+          <Link className="button" href={"/admin/warehouses"+(current?"?site="+encodeURIComponent(current.warehouse_code):"")}>{l("管理仓库","Manage warehouses")}</Link>}{add}
       </div>
     </div>
     <Ready queries={[sites]} l={l}>
@@ -71,7 +75,9 @@ export function FacilityAdministration({actor,path}: {actor:Row;path:string}) {
             <Link key={to} aria-current={path===to?"page":undefined} href={to+"?site="+encodeURIComponent(current.warehouse_code)}>{label}</Link>)}</nav>
           <Facility key={current.id+path} {...{l,name,actor,path,site:current,sites:choices,superAdmin}} reloadSites={sites.reload}/>
         </> : <p className="notice warning">{l("原仓库不可用或不在当前授权范围，请重新选择。","The requested warehouse is unavailable. Choose an authorized facility.")}</p>}
-      </> : <p className="notice">{sites.data?.can_create ?
+      </> : <p className="notice">{!sitePage && sites.data?.can_create ?
+        l("还没有可选仓库。请先到“管理仓库”设置自营仓，再回来选择工位。","No sites yet. Set up a site under Manage warehouses, then return to select a station.") :
+        sites.data?.can_create ?
         l("暂无自营仓。先建草稿，绑定可投递收件地址并创建库区，核对后再启用。","Create a draft, assign a deliverable receiving address and add a zone before activation.") :
         l("当前没有可用仓库。请联系管理员核对员工档案和角色的仓库范围。","No assigned sites. Have an administrator review your profile and role scope.")}</p>}
     </Ready>

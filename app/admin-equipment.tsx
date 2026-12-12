@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import { Field, Form, Panel, Select, Table, Tag, text, useLoad, useWorkspaceStamp, type Row } from "./ui";
 import type { FacilityContext } from "./admin-facilities";
@@ -55,6 +56,10 @@ export function Equipment(props: EquipmentProps) {
   </>;
   const waiting = requests.filter(r=>r.request_status==="pending");
   return <>
+    {!archived && !stations.some(s=>s.status==="active") && <p className="notice">
+      {l("本仓暂无可用工位。可先登记未绑定的设备；如需固定工位，请先","No active station here. You can register unassigned equipment, or ")}
+      <Link href={"/admin/workstations?site="+encodeURIComponent(site.warehouse_code)}>{l("创建或启用工位","create or activate a station")}</Link>{l("。",".")}
+    </p>}
     <Panel title={l("设备准入策略","Device access policy")} badge={superAdmin && !archived && action("policy",l("配置本仓策略","Configure policy"))}>
       <p>{label(modes,policy?.mode)} · {policy?.warehouse_id==="*"?l("继承全局默认","Inherited"):l("本仓覆盖","Site override")} · {l("最长租约","Maximum lease")} {policy?.max_lease_minutes} min</p>
       <p>{l("授权不代表设备在线；故障和过期校准会阻断可用性。","Approval is distinct from connectivity. Faults and expired calibration block availability.")}</p>
@@ -141,7 +146,7 @@ function EquipmentForm({ctx,stations,policy,candidates}:EquipmentProps) {
   },key)}>
     <p className="notice">{l("仅登记已获准的设备实例。预登记和申请均不代表准入或在线。请勿填写私人手机标识。","Register approved instances only, never a personal identifier. Registration alone does not grant access.")}</p>
     <Field name="code" label={l("设备资产编号","Asset code")}/>
-    <Select name="station" label={l("关联工位","Workstation")} choices={stations.map(s=>({id:s.id,label:ctx.name(s)+" · "+s.station_code}))} required={false}/>
+    <Select name="station" label={l("关联工位","Workstation")} choices={stations.filter(s=>s.status==="active").map(s=>({id:s.id,label:ctx.name(s)+" · "+s.station_code}))} required={false}/>
     <Select name="role" label={l("设备用途","Device role")} choices={options(tools)}/>
     <Select name="owner" label={l("归属","Ownership")} choices={options(ownership)}/>
     <Field name="manufacturer" label={l("厂商","Manufacturer")} required={false}/><Field name="model" label={l("型号","Model")} required={false}/>
