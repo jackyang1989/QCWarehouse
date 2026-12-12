@@ -3,7 +3,7 @@ import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
 import { audit, guard, one, role, uuid, type Actor } from "./common";
 import { backupScheduleSlot } from "./backup-schedule";
-import { recoveryObjective } from "./deployment-health";
+import { recoveryEvidenceSql, recoveryObjective } from "./deployment-health";
 
 const updateBackupPolicySchema = z.object({
   enabled: z.boolean().optional(),
@@ -190,15 +190,22 @@ export async function getBackupRecoveryCenterOverview(db: DB, actor: Actor) {
             git_sha, latest_migration, migrations_count, schedule_slot, execution_format,
             retention.disposition AS retention_disposition, retention.keep_daily, retention.keep_weekly,
             db_dump_uri, db_dump_bytes, db_dump_sha256, independent_copy_storage_instance_id,
-            proof.verified AS independent_copy_verified, object_manifest_count, missing_objects_count, manifest_sha256,
+            proof.verified AS independent_copy_verified, proof.reviewable AS eligible_for_review, object_manifest_count, missing_objects_count, manifest_sha256,
             encryption_key_version, error_code, error_summary, triggered_by, started_at, finished_at, created_at
      FROM backup_runs b CROSS JOIN LATERAL (
-       SELECT EXISTS (SELECT 1 FROM trusted_restore_verifications v WHERE v.backup_run_id = b.id) AS verified
+       SELECT EXISTS (SELECT 1 FROM trusted_restore_verifications v WHERE v.backup_run_id = b.id) AS verified,
+              EXISTS (SELECT 1 FROM (${recoveryEvidenceSql}) v WHERE v.backup_run_id = b.id AND v.meets_target) AS reviewable
      ) proof LEFT JOIN backup_retention_review retention ON retention.backup_run_id = b.id
        ORDER BY created_at DESC LIMIT 30`,
   );
   const verRes = await db.query(
     `SELECT * FROM restore_verification_runs ORDER BY created_at DESC LIMIT 30`,
+  );
+  const receipts = await db.query(
+    `SELECT v.id, v.backup_run_id, v.run_code, b.run_code AS backup_code, b.manifest_json->>'archived_at' AS archived_at
+       FROM trusted_reviewed_recoveries r JOIN (${recoveryEvidenceSql}) v ON v.id = r.restore_verification_run_id AND v.meets_target
+       JOIN backup_runs b ON b.id = v.backup_run_id
+       ORDER BY v.finished_at DESC`,
   );
   const appRes = await db.query<{
     id: string;
@@ -216,7 +223,9 @@ export async function getBackupRecoveryCenterOverview(db: DB, actor: Actor) {
     created_at: Date;
     evidence_verified: boolean;
   }>(
-    `SELECT a.*, EXISTS (SELECT 1 FROM trusted_reviewed_recoveries r WHERE r.restore_verification_run_id = a.restore_verification_run_id) AS evidence_verified
+    `SELECT a.*, EXISTS (SELECT 1 FROM trusted_reviewed_recoveries r JOIN (${recoveryEvidenceSql}) v
+        ON v.id = r.restore_verification_run_id AND v.meets_target
+        WHERE v.id = a.restore_verification_run_id AND v.backup_run_id = a.backup_run_id) AS evidence_verified
      FROM production_restore_approvals a ORDER BY created_at DESC LIMIT 20`,
   );
   const instancesRes = await db.query<{ id: string; instance_key: string; provider_type: string; bucket: string; storage_role: string; lifecycle_state: string; environment: string; visibility_scope: string; allow_reads: boolean; allow_new_writes: boolean }>(
@@ -281,6 +290,7 @@ export async function getBackupRecoveryCenterOverview(db: DB, actor: Actor) {
     },
     backup_runs: runs,
     restore_verification_runs: verifications,
+    reviewed_recovery_receipts: receipts.rows,
     production_restore_approvals: appRes.rows.map((row) => ({
       ...row,
       status: row.status === "approved_for_ops_runbook" && !row.evidence_verified ? "historical_unverified" : row.status,
@@ -460,14 +470,16 @@ export async function executeIsolatedRestoreVerification(db: DB, actor: Actor, b
   verifyRestoreSchema.parse(rawInput ?? {});
 
   const backup = (await db.query<{ id: string; run_code: string; manifest_json: { archived_at: string }; manifest_sha256: string; db_dump_sha256: string }>(
-    `SELECT id, run_code, manifest_json, manifest_sha256, db_dump_sha256 FROM backup_runs WHERE id = $1 FOR SHARE`, [backupRunId],
+    `SELECT b.id, b.run_code, b.manifest_json, b.manifest_sha256, b.db_dump_sha256 FROM backup_runs b
+       JOIN backup_policies p ON p.policy_key = b.policy_key
+       WHERE b.id = $1 FOR SHARE OF b,p`, [backupRunId],
   )).rows[0];
   guard(backup, "BACKUP_RUN_NOT_FOUND", "Backup run not found.", 404);
   const evidence = (await db.query<{
     id: string; target_db_fingerprint: string; environment_kind: string; started_at: Date; finished_at: Date;
     measured_rpo_seconds: number; measured_rto_ms: number; tombstone_replay_summary: unknown; domain_integrity_checks: unknown;
   }>(
-    `SELECT * FROM trusted_restore_verifications WHERE backup_run_id = $1`, [backupRunId],
+    `SELECT * FROM (${recoveryEvidenceSql}) v WHERE v.backup_run_id = $1 AND v.meets_target`, [backupRunId],
   )).rows[0];
   guard(evidence, "BACKUP_EVIDENCE_REQUIRED", "A controlled CLI verification for this independent backup is required.", 409);
 
@@ -478,7 +490,7 @@ export async function executeIsolatedRestoreVerification(db: DB, actor: Actor, b
       evidence_mode: "real_isolated_restore",
       verified: true,
       isolated_environment: true,
-      production_verified: true,
+      production_verified: false,
       environment: evidence.environment_kind,
       environment_fingerprint: evidence.target_db_fingerprint,
       backup_reference: backup.run_code,
@@ -503,12 +515,12 @@ export async function executeIsolatedRestoreVerification(db: DB, actor: Actor, b
 async function hasReviewedBackupEvidence(db: DB, backupRunId: string, verificationId: string) {
   await db.query(
     `SELECT b.id FROM backup_runs b JOIN storage_instances s ON s.id = b.independent_copy_storage_instance_id
-     WHERE b.id = $1 FOR SHARE OF b, s`, [backupRunId],
+     JOIN backup_policies p ON p.policy_key = b.policy_key WHERE b.id = $1 FOR SHARE OF b, s, p`, [backupRunId],
   );
   const result = await db.query(
-    `SELECT 1 FROM trusted_restore_verifications v
+    `SELECT 1 FROM (${recoveryEvidenceSql}) v
      JOIN recovery_runs r ON r.restore_verification_run_id = v.id
-     WHERE v.backup_run_id = $1 AND v.id = $2`, [backupRunId, verificationId],
+     WHERE v.backup_run_id = $1 AND v.id = $2 AND v.meets_target`, [backupRunId, verificationId],
   );
   return Boolean(result.rowCount);
 }

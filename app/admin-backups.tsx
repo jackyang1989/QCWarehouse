@@ -31,13 +31,15 @@ export function AdminBackupsDesk() {
   const d = overview.data;
   const [notice, setNotice] = useState<string>();
   const [err, setErr] = useState<string>();
+  const objective = d?.recovery_objective;
+  const receipts: Row[] = d?.reviewed_recovery_receipts ?? [];
 
   return (
     <>
       <div className="page-head">
-        <h1>真实系统备份、独立副本与防复活恢复中心（PAGE-M28）</h1>
+        <h1>系统备份与恢复</h1>
         <p className="muted">
-          遵循 §68 严禁伪造绿色与同桶假备份：展示真实清单元数据、独立存储副本校验、干净隔离环境恢复演练（禁外发副作用）、10 类失效域防复活墓碑及双人 SoD 生产恢复运维审批。
+          核对最近一次可恢复的快照、独立存储和撤销记录。隔离恢复通过不代表已恢复生产；生产恢复仍需两名不同的超级管理员审批。
         </p>
         <div className="actions" style={{ marginTop: 8 }}>
           <Link className="button sm" href="/admin/operations">前往 Worker 运行池与系统健康 (PAGE-M15) →</Link>
@@ -53,19 +55,19 @@ export function AdminBackupsDesk() {
         <>
           <div className="metric-strip" aria-label="备份与防复活真实态势">
             <div className="metric">
-              <span>诚实备份恢复态势</span>
+              <span>最近一次备份</span>
               <strong><Tag tone={BACKUP_STATUS_TONE(d.honest_status)}>{d.honest_status}</Tag></strong>
-              <small>仅独立副本+隔离演练通过才标 verified</small>
+              <small>须核验独立副本、隔离恢复及时效目标</small>
             </div>
             <div className="metric">
-              <span>独立异域存储副本</span>
+              <span>独立存储目标</span>
               <strong><Tag tone={d.independent_storage_copies?.distinct_backup_target_configured ? "green" : "yellow"}>{d.independent_storage_copies?.status ?? "unconfigured"}</Tag></strong>
-              <small>禁止与主桶共用同实例</small>
+              <small>独立存储桶配置不代替异地可恢复性验证</small>
             </div>
             <div className="metric">
               <span>备份批次 / 隔离演练</span>
               <strong>{(d.backup_runs ?? []).length} / {(d.restore_verification_runs ?? []).length}</strong>
-              <small>均配 55000 不可变触发器</small>
+              <small>各显示最近 30 条记录</small>
             </div>
             <div className="metric">
               <span>防复活墓碑类型覆盖</span>
@@ -74,6 +76,22 @@ export function AdminBackupsDesk() {
             </div>
           </div>
 
+          <Panel title="最近可恢复快照与目标">
+            {objective ? (
+              <>
+                <p><strong>{objective.run_code}</strong> · 快照时间 {stamp(objective.archived_at)} ·
+                  {objective.reviewed ? "已由管理员复核" : "待管理员复核"} ·
+                  <Tag tone={objective.meets_target ? "green" : "red"}>{objective.meets_target ? "该快照符合目标" : "超出目标或存储目标已更换"}</Tag>
+                </p>
+                <Table headers={["指标", "实测", "当前上限"]} rows={[
+                  ["距快照时间", `${objective.age_seconds} 秒`, `${objective.target_rpo_seconds} 秒`],
+                  ["恢复点间隔 (RPO)", `${objective.measured_rpo_seconds} 秒`, `${objective.target_rpo_seconds} 秒`],
+                  ["恢复耗时 (RTO)", `${objective.measured_rto_ms} 毫秒`, `${objective.target_rto_seconds} 秒`],
+                ]} />
+              </>
+            ) : <Empty>尚无通过独立副本回读和隔离恢复的记录，RPO / RTO 未验证。</Empty>}
+            <p className="muted">计划采用 {d.policy?.timezone} 时区。保存策略不会自动安装执行器；仅当受控任务按时运行并校验成功，才会出现恢复凭证。保留窗口之外的副本须另行复核，不会自动删除。</p>
+          </Panel>
           <div className="ops-columns">
             <Panel title="自动备份策略与独立副本目标（§68.2）">
               <Form
@@ -85,6 +103,7 @@ export function AdminBackupsDesk() {
                     await request("/staff/admin/backups/policy", "PUT", {
                       enabled: f.get("enabled") === "on",
                       schedule_cron: text(f, "schedule_cron"),
+                      timezone: text(f, "timezone"),
                       retention_daily_count: Number(text(f, "retention_daily_count") || 30),
                       retention_weekly_count: Number(text(f, "retention_weekly_count") || 12),
                       backup_target_instance_id: tgt || null,
@@ -110,10 +129,13 @@ export function AdminBackupsDesk() {
                 </div>
                 <div className="grid two">
                   <label>调度 Cron<input name="schedule_cron" defaultValue={d.policy?.schedule_cron ?? "0 3 * * *"} required /></label>
+                  <label>执行时区<input name="timezone" defaultValue={d.policy?.timezone ?? "Asia/Shanghai"} required /></label>
+                </div>
+                <div>
                   <label>独立备份存储实例<select name="backup_target_instance_id" defaultValue={d.policy?.backup_target_instance_id ?? ""}>
                     <option value="">暂未配置独立备份桶（unconfigured）</option>
-                    {(d.independent_storage_copies?.instances ?? []).filter((i: Row) => i.storage_role !== "primary" && i.lifecycle_state === "active").map((i: Row) => (
-                      <option key={i.id} value={i.id}>{i.instance_key} ({i.provider_type} / {i.bucket})</option>
+                    {(d.independent_storage_copies?.instances ?? []).filter((i: Row) => i.storage_role === "independent_backup" && i.visibility_scope === "private_evidence" && i.lifecycle_state === "active").map((i: Row) => (
+                      <option key={i.id} value={i.id}>{i.instance_key} ({i.environment} / {i.bucket}){i.allow_reads && i.allow_new_writes ? "" : " · 当前不可读写"}</option>
                     ))}
                   </select></label>
                 </div>
@@ -175,6 +197,13 @@ export function AdminBackupsDesk() {
                 <summary>
                   <span className="code">{b.run_code}</span> · <Tag tone={BACKUP_STATUS_TONE(b.status)}>{b.status}</Tag> · 独立副本 {b.independent_copy_verified ? "已核验" : "待核验"} · 迁移 #{b.migrations_count} · {stamp(b.created_at)}
                 </summary>
+                <p>
+                  {b.schedule_slot ? `计划时段 ${b.schedule_slot.replace("T", " ")}` : "运维登记"}
+                  {b.execution_format && " · 加密归档流程"}
+                  {b.keep_daily && " · 日备份保留"}
+                  {b.keep_weekly && " · 周备份保留"}
+                  {b.retention_disposition === "review_before_expiry" && " · 超出保留窗口，待人工复核"}
+                </p>
                 <Table
                   headers={["Manifest SHA-256", "Dump SHA-256", "对象清单 / 缺失", "Git SHA / 迁移版本", "错误摘要"]}
                   rows={[[
@@ -188,7 +217,8 @@ export function AdminBackupsDesk() {
                 {b.status === "queued" && (
                   <p>请在隔离运维执行器验证此批次。批次 ID <code>{b.id}</code></p>
                 )}
-                {b.independent_copy_verified && (
+                {b.independent_copy_verified && !b.eligible_for_review && <p>历史演练已通过，但当前目标或时效条件未满足；不能凭此批次签收或申请恢复。</p>}
+                {b.eligible_for_review && !receipts.some(r => r.backup_run_id === b.id) && (
                   <Form
                     label="签收已验证的隔离恢复证据"
                     run={async () => {
@@ -205,12 +235,14 @@ export function AdminBackupsDesk() {
           <Panel title="受控生产恢复双人审批与 Runbook 门禁（§68.5 · 禁止无审批一键覆盖生产）">
             <div className="ops-columns">
               <div>
-                <Form
+                {receipts.length === 0 ? <Empty>尚无已复核的隔离恢复凭证。请先在上方核对备份批次并签收受控演练结果。</Empty> : <Form
                   label="发起正式恢复审批申请（仅已通过隔离验证的备份可申请）"
                   run={async (f) => {
+                    const receipt = receipts.find(item => item.id === text(f, "restore_verification_run_id"));
+                    if (!receipt) throw new Error("请重新选择已复核的备份。");
                     await request("/staff/admin/backups/restore-approvals", "POST", {
-                      backup_run_id: text(f, "backup_run_id"),
-                      restore_verification_run_id: text(f, "restore_verification_run_id"),
+                      backup_run_id: receipt.backup_run_id,
+                      restore_verification_run_id: receipt.id,
                       target_environment: text(f, "target_environment"),
                       maintenance_mode_confirmed: f.get("maintenance_mode_confirmed") === "on",
                       rollback_plan: text(f, "rollback_plan"),
@@ -220,17 +252,19 @@ export function AdminBackupsDesk() {
                     overview.reload();
                   }}
                 >
-                  <div className="grid two">
-                    <label>已验证备份 ID<input name="backup_run_id" required /></label>
-                    <label>隔离恢复验证单 ID<input name="restore_verification_run_id" required /></label>
-                  </div>
+                  <label>已复核的备份和恢复凭证
+                    <select name="restore_verification_run_id" defaultValue="" required>
+                      <option value="" disabled>请选择恢复点</option>
+                      {receipts.map(r => <option key={r.id} value={r.id}>{stamp(r.archived_at)} · {r.backup_code} · {r.run_code}</option>)}
+                    </select>
+                  </label>
                   <div className="grid two">
                     <label>目标受控环境<input name="target_environment" defaultValue="staging-cutover-candidate" required /></label>
-                    <label><input type="checkbox" name="maintenance_mode_confirmed" defaultChecked /> 确认先启用维护只读与 Worker 排空</label>
+                    <label><input type="checkbox" name="maintenance_mode_confirmed" required /> 我已核实维护只读已启用且 Worker 已排空</label>
                   </div>
                   <label>回退预案与责任人<textarea name="rollback_plan" rows={2} required minLength={8} /></label>
                   <label>Stripe / 快递100 / Postmark 外部水位对账计划<textarea name="external_watermark_plan" rows={2} required minLength={8} /></label>
-                </Form>
+                </Form>}
               </div>
               <div>
                 <Table

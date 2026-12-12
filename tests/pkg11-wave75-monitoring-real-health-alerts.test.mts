@@ -642,3 +642,33 @@ test("OPS-03: manual dispatch and Worker share claims, and ambiguous external ou
     [ambiguousId]: ["unknown", 1], [deliveredId]: ["delivered", 1], [abandonedId]: ["unknown", 1],
   });
 });
+
+test("OPS-03: a status flag, stale read/write probe or cached AI translation cannot turn missing evidence green", async () => {
+  const instance = randomUUID();
+  await pool.query(
+    `INSERT INTO ai_provider_instances (id, instance_key, display_name, adapter_type, api_protocol, environment, base_url,
+       data_region_policy, created_by, status, last_health_status)
+     VALUES ($1,'w75-expired','Expired fixture','openai_compatible','openai_chat_completions','test',
+       'https://ai.example.invalid','test region',$2,'approved','verified')`, [instance, superAdmin.userId]);
+  const storage = (await pool.query(
+    "UPDATE storage_instances SET health_status='verified', allow_reads=true, allow_new_writes=true WHERE instance_key='pri-w75' RETURNING id",
+  )).rows[0].id;
+  await pool.query(
+    `INSERT INTO storage_probe_runs(instance_id, probe_kind, ok, summary, created_at)
+     VALUES ($1, 'full_rw', true, 'expired test evidence', now() - interval '1 hour'),
+            ($1, 'config_validate', true, 'not a read/write test', now())`, [storage]);
+  await pool.query(
+    `INSERT INTO ai_invocations(attempt_key, instance_id, purpose_code, invocation_kind, environment, cost_center,
+       status, cache_hit, usage_source, cost_status, created_at)
+     VALUES ('w75-expired',$1,'test','synthetic_translation_test','test','operating_expense',
+       'succeeded',false,'local_estimate','estimated', now() - interval '1 hour'),
+       ('w75-cache',$1,'test','production_translation','test','operating_expense',
+       'succeeded',true,'cache_zero','cache_zero',now())`, [instance]);
+  const probe = await superAdmin.client.fetch("/staff/admin/monitoring/probe",
+    { domains: ["object_storage", "ai_translation"], freshness_ttl_seconds: 300 }, "POST", 201);
+  assert.deepEqual(probe.body.snapshots.map((s: { status: string }) => s.status), ["unknown", "unknown"]);
+  assert.deepEqual(probe.body.snapshots.map((s: { error_code: string }) => s.error_code), ["STORAGE_PROOF_MISSING", "AI_PROOF_MISSING"]);
+  const alerts = await pool.query(`SELECT alert_code FROM monitoring_alerts WHERE status = 'open'
+    AND alert_code IN ('STORAGE_PROOF_MISSING','AI_PROOF_MISSING')`);
+  assert.deepEqual(alerts.rows.map(r => r.alert_code).sort(), ["AI_PROOF_MISSING", "STORAGE_PROOF_MISSING"]);
+});

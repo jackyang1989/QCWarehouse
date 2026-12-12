@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -378,8 +378,12 @@ test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isola
   assert(verOk.body.tombstone_summary.replayed_tombstones >= 4);
   assert.deepEqual(await countResurrectedTombstoneZombies(pool), beforeZombies, "CLI replay changed the source database");
   await superAdmin1.client.fetch(`/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`, {}, "POST", 201);
-  const receipts = await pool.query("SELECT id FROM trusted_reviewed_recoveries WHERE restore_verification_run_id = $1", [verifiedRestoreRunId]);
+  const receipts = await pool.query("SELECT id, reconciliation FROM trusted_reviewed_recoveries WHERE restore_verification_run_id = $1", [verifiedRestoreRunId]);
   assert.equal(receipts.rowCount, 1);
+  assert.equal(receipts.rows[0].reconciliation.production_verified, false);
+  const current = await superAdmin1.client.fetch("/staff/admin/backups/overview");
+  assert.equal(current.body.reviewed_recovery_receipts[0].id, verifiedRestoreRunId);
+  assert.equal(current.body.reviewed_recovery_receipts[0].backup_run_id, verifiedBackupRunId);
   await assert.rejects(
     () => pool.query("UPDATE backup_runs SET db_dump_sha256 = $2 WHERE id = $1", [verifiedBackupRunId, sha256("tampered")]),
     (e: { code?: string }) => e.code === "55000",
@@ -408,6 +412,15 @@ test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isola
   const missed = await superAdmin1.client.fetch("/staff/admin/backups/overview");
   assert.equal(missed.body.honest_status, "degraded");
   assert.equal(missed.body.recovery_objective.meets_target, false);
+  assert.equal(missed.body.reviewed_recovery_receipts.length, 0);
+  assert.equal(missed.body.backup_runs[0].eligible_for_review, false);
+  const stale = await superAdmin1.client.fetch(`/staff/admin/backups/runs/${verifiedBackupRunId}/verify-restore`, {}, "POST", 409);
+  assert.equal(stale.body.error.code, "BACKUP_EVIDENCE_REQUIRED");
+  const blocked = await superAdmin1.client.fetch("/staff/admin/backups/restore-approvals", {
+    backup_run_id: verifiedBackupRunId, restore_verification_run_id: verifiedRestoreRunId, target_environment: "isolated-sandbox",
+    maintenance_mode_confirmed: true, rollback_plan: "Restore the isolated pre-cutover snapshot", external_watermark_plan: "Check controlled watermarks",
+  }, "POST", 409);
+  assert.equal(blocked.body.error.code, "BACKUP_NOT_RESTORE_VERIFIED");
   assert(missed.body.recovery_objective.measured_rpo_seconds >= 120);
   const probe = await superAdmin1.client.fetch("/staff/admin/monitoring/probe", { domains: ["backup_recovery"] }, "POST", 201);
   assert.equal(probe.body.snapshots[0].error_code, "BACKUP_OBJECTIVE_MISSED");
@@ -520,6 +533,13 @@ test("T74-4 (OPS-04 / §68.4–68.5): Controlled production restore approval req
     target_environment: "staging-canary", maintenance_mode_confirmed: true,
     rollback_plan: "Return to the independently stored pre-cutover snapshot", external_watermark_plan: "Compare provider settlement records before cutover",
   }, "POST", 201);
+  await superAdmin1.client.fetch("/staff/admin/backups/policy", { target_rpo_seconds: 60 }, "PUT", 200);
+  const outdated = await superAdmin2.client.fetch(
+    `/staff/admin/backups/restore-approvals/${priorToStorageChange.body.approval.id}/decide`,
+    { decision: "approved_for_ops_runbook" }, "POST", 409,
+  );
+  assert.equal(outdated.body.error.code, "BACKUP_NOT_RESTORE_VERIFIED");
+  await superAdmin1.client.fetch("/staff/admin/backups/policy", { target_rpo_seconds: 900 }, "PUT", 200);
   await pool.query("UPDATE storage_instances SET allow_reads = false WHERE id = $1", [distinctBackupStorageId]);
   try {
     const blocked = await superAdmin2.client.fetch(
@@ -646,6 +666,18 @@ test("T74-6 controlled schedule captures an encrypted independent dump and media
     }
     await policy({ enabled: false, schedule_cron: "* * * * *", timezone: "Asia/Shanghai", encryption_key_version: overrides.QCW_BACKUP_KEY_VERSION });
     assert.equal((await runDueBackup()).status, "idle");
+    const runnerArgs = ["--import", "tsx", "scripts/run-backup-schedule.mts"];
+    assert.equal(JSON.parse(execFileSync(process.execPath, runnerArgs, { encoding: "utf8", timeout: 15_000 })).status, "idle");
+    const watcher = spawn(process.execPath, [...runnerArgs, "--watch"], { stdio: ["ignore", "pipe", "pipe"] });
+    const closed = once(watcher, "close");
+    try {
+      const [line] = await once(watcher.stdout, "data", { signal: AbortSignal.timeout(15_000) });
+      assert.equal(JSON.parse(line.toString()).status, "idle");
+      watcher.kill("SIGTERM");
+      assert.deepEqual(await closed, [0, null]);
+    } finally {
+      if (watcher.exitCode === null && watcher.signalCode === null) watcher.kill("SIGTERM");
+    }
     assert.equal(store.size, 0);
     await policy({ enabled: true });
     const before = await countResurrectedTombstoneZombies(pool);

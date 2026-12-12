@@ -432,6 +432,10 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
               AND i.status = 'succeeded' AND NOT i.cache_hit AND NOT i.used_fallback_route
               AND i.invocation_kind IN ('synthetic_translation_test','production_translation')
               AND i.created_at BETWEEN now() - make_interval(secs => $1) AND now()
+              AND NOT EXISTS (SELECT 1 FROM ai_invocations bad WHERE bad.instance_id = i.instance_id
+                AND bad.environment = i.environment AND bad.created_at >= i.created_at
+                AND bad.invocation_kind IN ('synthetic_translation_test','production_translation')
+                AND bad.status <> 'succeeded' AND NOT bad.cache_hit)
           ))) AS unverified,
          (SELECT COUNT(*)::int FROM ai_provider_instances WHERE status = 'approved' AND last_health_status IN ('error', 'degraded')) AS unhealthy_cnt,
          (SELECT COUNT(*)::int FROM ai_translation_jobs WHERE status IN ('failed', 'unknown_outcome')) AS failed_jobs`, [ttl],
@@ -830,7 +834,7 @@ async function probeMonitoringDomains(db: DB, actor: Actor | null, input: z.outp
     );
     insertedSnapshots.push(snap);
 
-    if ((res.status === "unavailable" || res.status === "degraded") && res.alert_code && res.alert_severity) {
+    if ((res.status === "unavailable" || res.status === "degraded" || res.status === "unknown") && res.alert_code && res.alert_severity) {
       const dedupKey = `${res.domain_key}:${res.alert_code}`;
       const existing = (
         await db.query<{ id: string }>(

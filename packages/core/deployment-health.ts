@@ -33,6 +33,23 @@ export async function deploymentHealth(db: Pick<DB, "query">) {
   };
 }
 
+// Same fact used for the dashboard, named receipt, application and second
+// approval. Keep earlier verified history; it is not perpetual authorization.
+export const recoveryEvidenceSql = `
+  SELECT v.*, COALESCE(
+    v.measured_rpo_seconds BETWEEN 0 AND p.target_rpo_seconds
+    AND v.measured_rto_ms BETWEEN 1 AND p.target_rto_seconds::bigint * 1000
+    AND (b.manifest_json->>'archived_at')::timestamptz BETWEEN now() - make_interval(secs => p.target_rpo_seconds) AND now()
+    AND p.backup_target_instance_id = b.independent_copy_storage_instance_id
+    AND s.visibility_scope = 'private_evidence'
+    AND EXISTS (SELECT 1 FROM storage_instances a WHERE a.storage_role = 'primary' AND a.lifecycle_state = 'active'
+      AND a.visibility_scope = 'private_evidence' AND a.environment = s.environment)
+    AND NOT EXISTS (SELECT 1 FROM storage_instances a WHERE a.storage_role = 'primary' AND a.lifecycle_state = 'active'
+      AND a.bucket = s.bucket), false) AS meets_target
+  FROM trusted_restore_verifications v JOIN backup_runs b ON b.id = v.backup_run_id
+  JOIN backup_policies p ON p.policy_key = b.policy_key
+  JOIN storage_instances s ON s.id = b.independent_copy_storage_instance_id`;
+
 export async function recoveryObjective(db: Pick<DB, "query">, reviewedOnly: boolean) {
   return (await db.query<{
     backup_run_id: string; reviewed: boolean; finished_at: Date; archived_at: Date; manifest_sha256: string;
@@ -43,12 +60,8 @@ export async function recoveryObjective(db: Pick<DB, "query">, reviewedOnly: boo
        (b.manifest_json->>'archived_at')::timestamptz AS archived_at,
        extract(epoch FROM now() - (b.manifest_json->>'archived_at')::timestamptz)::int AS age_seconds,
        v.measured_rpo_seconds, v.measured_rto_ms, p.target_rpo_seconds, p.target_rto_seconds,
-       (v.measured_rpo_seconds BETWEEN 0 AND p.target_rpo_seconds
-         AND v.measured_rto_ms BETWEEN 1 AND p.target_rto_seconds::bigint * 1000
-         AND (b.manifest_json->>'archived_at')::timestamptz BETWEEN now() - make_interval(secs => p.target_rpo_seconds) AND now()
-         AND (p.backup_target_instance_id IS NULL OR p.backup_target_instance_id = b.independent_copy_storage_instance_id)
-       ) AS meets_target
-     FROM trusted_restore_verifications v JOIN backup_runs b ON b.id = v.backup_run_id
+       v.meets_target
+     FROM (${recoveryEvidenceSql}) v JOIN backup_runs b ON b.id = v.backup_run_id
      JOIN backup_policies p ON p.policy_key = b.policy_key
      LEFT JOIN trusted_reviewed_recoveries r ON r.restore_verification_run_id = v.id
      WHERE NOT $1::boolean OR r.id IS NOT NULL ORDER BY v.finished_at DESC, v.id DESC LIMIT 1`,
