@@ -1506,3 +1506,71 @@ test("T55-7: correcting both representations of a supplemental locale is atomic 
   assert.deepEqual((await workbench()).variants.filter((v:any)=>v.locale==="en-US").map((v:any)=>v.published_sha256),
     en.map((v:any)=>v.published_sha256));
 });
+
+// Only an archived, pre-route read contract in a rollback transaction. No
+// hardware verification, payment, production recording or release is created.
+test("T55-8: audit-only, excluded and withdrawn originals cannot satisfy an M10 slot or its report link",async()=>{
+  const {loadCommercialVideoEvidence,commercialVideoDeliveries}=await import("../packages/core/commercial-video");
+  const {reportMediaSource}=await import("../packages/core/report-evidence");
+  const db=await pool.connect();
+  const item=piOrdinaryItemId, org=custA.orgId, inspector=inspectorA.userId;
+  const id=randomUUID(), device=randomUUID(), station=randomUUID(), command=randomUUID(), storage=randomUUID();
+  const key="w55/archived-fixture-"+id+".mp4", bytes=selectedVideos[0].bytes, digest=sha256(bytes);
+  const slot={code:"m10_1",demonstration:"Inspect seam",max_duration_sec:30,min_width:320,min_height:240,
+    max_size_bytes:1000000,max_clips:1,mime:"video/mp4" as const};
+  try {
+    await db.query("BEGIN");
+    await db.query(`INSERT INTO workstations(id,warehouse_id,station_code,station_type,name_zh,name_en)
+      VALUES ($1,$2,'TEST-RP55','B_inspection_shoot','试验工位','Test station')`,[station,whId]);
+    await db.query(`INSERT INTO warehouse_devices(id,device_code,warehouse_id,workstation_id,device_role,
+      ownership_type,hardware_fingerprint_hash,approval_status)
+      VALUES ($1,'TEST-CAM55',$2,$3,'camera','warehouse_owned',$4,'preregistered')`,[device,whId,station,sha256(device)]);
+    await db.query(`INSERT INTO capture_commands(id,command_key,source_type,capture_mode,command_status,evidence_purpose,
+      org_id,order_id,warehouse_item_id,inspection_task_id,execution_generation,checkpoint_code,frozen_business_snapshot,
+      warehouse_id,workstation_id,device_id,device_auth_generation,command_issuer_user_id,capture_responsible_user_id)
+      SELECT $1,'TEST-V55','pc_remote_mobile','video','captured','inspection_shot',$2,$3,$4,t.id,t.execution_generation,
+        'm10_1',$5,t.warehouse_id,$6,$7,1,$8,$8 FROM inspection_tasks t WHERE t.id=$9`,
+      [command,org,piOrderId,item,{commercial_video:slot},station,device,inspector,piTask1Id]);
+    s3Store.set(BUCKET+"/"+key,{...s3Store.get(BUCKET+"/"+selectedVideos[0].key)!});
+    await db.query(`INSERT INTO storage_objects(id,storage_provider_key,bucket,object_key,org_id,owner_user_id,purpose,
+        visibility,declared_mime,detected_mime,size_bytes,expected_sha256,verified_sha256,status,is_immutable,created_by,verified_at)
+      VALUES ($1,'w55-test-s3',$2,$3,$4,$5,'inspection_shot','private','video/mp4','video/mp4',$6,$7,$7,'ready',true,$5,now())`,
+      [storage,BUCKET,key,org,inspector,bytes.length,digest]);
+    await db.query(`INSERT INTO media_evidence_records(id,capture_key,command_id,original_object_id,source_type,
+      source_trust_level,evidence_purpose,media_kind,warehouse_id,workstation_id,device_id,device_auth_generation,
+      uploader_user_id,actual_captured_at,time_source,original_mime,original_size_bytes,original_sha256,
+      processing_state,original_ready,is_business_evidence)
+      VALUES ($1,'TEST-CLIP55',$2,$3,'pc_remote_mobile','system_captured','inspection_shot','video',$4,$5,$6,
+        1,$7,now(),'device_monotonic_calibrated','video/mp4',$8,$9,'ready',true,true)`,
+      [id,command,storage,whId,station,device,inspector,bytes.length,digest]);
+    await db.query(`INSERT INTO media_processing_jobs(evidence_id,job_type,idempotency_key,status,result_meta)
+      VALUES ($1,'video_probe_poster','TEST-CLIP55','completed',$2)`,
+      [id,{measured_video_duration_ms:1500,width:320,height:240,original_preserved:true}]);
+    const link=(role:string)=>db.query(`INSERT INTO media_evidence_links(evidence_id,entity_type,entity_id,link_role,org_id,linked_by)
+      VALUES ($1,'inspection_task',$2,$3,$4,$5)`,[id,piTask1Id,role,org,inspector]);
+    const deliveries=async()=>commercialVideoDeliveries([slot],await loadCommercialVideoEvidence(db,[piTask1Id]));
+    const read=()=>reportMediaSource(db,org,piOrderId,{evidence_id:id,media_kind:"video",original_sha256:digest},"download");
+    async function excluded() {
+      assert.deepEqual(await deliveries(),[]);
+      await assert.rejects(read(),{code:"NOT_FOUND"});
+    }
+    await link("audit_reference");
+    await excluded();
+    await link("primary_capture");
+    assert.equal((await deliveries())[0]?.evidence_id,id);
+    assert.equal((await read()).objectId,storage);
+    await db.query("SAVEPOINT eligible");
+    for(const reason of ["unselected_reshoot","quarantined_mistake","device_test","customer_attachment"]) {
+      await db.query("UPDATE media_evidence_records SET retention_class=$2 WHERE id=$1",[id,reason]);
+      await excluded();
+      await db.query("ROLLBACK TO SAVEPOINT eligible");
+    }
+    await link("report_citation");
+    await db.query("UPDATE media_evidence_links SET status='revoked' WHERE evidence_id=$1 AND link_role='report_citation'",[id]);
+    await excluded();
+  } finally {
+    await db.query("ROLLBACK");
+    db.release();
+    s3Store.delete(BUCKET+"/"+key);
+  }
+});

@@ -214,6 +214,8 @@ export async function requireVideoTaskRoute(
     "Restore a qualified camera and station for this paid video tier before compiling the work.", 409);
 }
 
+// Only count a clip the frozen report may cite and the customer is permitted
+// to open. Audit-only links and withdrawn originals are not deliverables.
 export async function loadCommercialVideoEvidence(db: DB, taskIds: string[]) {
   if (!taskIds.length) return [];
   return (await db.query<{
@@ -237,12 +239,17 @@ export async function loadCommercialVideoEvidence(db: DB, taskIds: string[]) {
       AND c.frozen_business_snapshot ? 'commercial_video'
     JOIN media_evidence_records m ON m.command_id=c.id AND m.original_ready AND m.processing_state='ready'
       AND m.is_business_evidence AND m.media_kind='video' AND m.original_mime='video/mp4'
+      AND m.source_type=c.source_type
+      AND m.retention_class NOT IN ('unselected_reshoot','quarantined_mistake','device_test','customer_attachment')
       AND m.warehouse_id=c.warehouse_id AND m.workstation_id=c.workstation_id AND m.device_id=c.device_id
       AND m.device_auth_generation=c.device_auth_generation AND m.evidence_purpose=c.evidence_purpose
     JOIN storage_objects original ON original.id=m.original_object_id AND original.org_id=l.org_id
-      AND original.status='ready' AND original.verified_sha256=m.original_sha256 AND original.size_bytes=m.original_size_bytes
+      AND original.status='ready' AND original.visibility='private'
+      AND original.verified_sha256=m.original_sha256 AND original.size_bytes=m.original_size_bytes
     JOIN media_evidence_links link ON link.evidence_id=m.id AND link.entity_type='inspection_task'
-      AND link.entity_id=t.id AND link.org_id=l.org_id AND link.status='active'
+      AND link.entity_id=t.id AND link.org_id=l.org_id AND link.status='active' AND link.link_role<>'audit_reference'
+      AND NOT EXISTS (SELECT 1 FROM media_evidence_links withdrawn WHERE withdrawn.evidence_id=m.id
+        AND withdrawn.org_id=l.org_id AND withdrawn.status='revoked')
     JOIN media_processing_jobs j ON j.evidence_id=m.id AND j.job_type='video_probe_poster' AND j.status='completed'
       AND j.result_meta ? 'measured_video_duration_ms' AND j.result_meta->>'original_preserved'='true'
     WHERE t.id=ANY($1::uuid[])

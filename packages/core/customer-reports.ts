@@ -632,12 +632,24 @@ export async function getPublishedReportVideo(db: DB, actor: Actor, businessRepo
   const report = await getCustomerBusinessReportDetail(db,actor,businessReportId);
   guard(report.release_lifecycle_status === "valid" && report.purchased_video_clips.some(clip => clip.evidence_id === evidenceId),
     "NOT_FOUND", "Published video not found for your account.",404);
-  const row = (await db.query<{original_object_id:string}>(`select m.original_object_id from media_evidence_records m
-    join storage_objects s on s.id=m.original_object_id and s.org_id=$2 and s.verified_sha256=m.original_sha256
-    where m.id=$1 and m.original_ready and m.processing_state='ready' and m.media_kind='video' and s.status='ready'`,
-  [evidenceId,requireCustomerOrgId(actor)])).rows[0];
-  guard(row,"NOT_FOUND","Published video original is unavailable.",404);
-  return row.original_object_id;
+  // Older M10 links are still resolved against the exact commissioned clip
+  // in the released fact, with the same live media checks as the PDF links.
+  const orgId = requireCustomerOrgId(actor);
+  const clip = (await db.query<{original_sha256:string}>(
+    `SELECT item->>'original_sha256' AS original_sha256
+       FROM report_publish_releases r
+       JOIN report_fact_versions f ON f.id=r.fact_version_id AND f.org_id=r.org_id
+         AND f.business_report_id=r.business_report_id
+       CROSS JOIN LATERAL jsonb_array_elements(f.facts->'commercial_videos') item
+      WHERE r.org_id=$1 AND r.business_report_id=$2 AND r.id=$3 AND item->>'evidence_id'=$4`,
+    [orgId,businessReportId,report.releases[0].release_id,evidenceId],
+  )).rows[0];
+  guard(clip?.original_sha256,"NOT_FOUND","Published video original is unavailable.",404);
+  const source = await reportMediaSource(db,orgId,report.order_id,{
+    evidence_id:evidenceId,original_sha256:clip.original_sha256,media_kind:"video",
+  },"download");
+  guard(source.objectId,"NOT_FOUND","Published video original is unavailable.",404);
+  return source.objectId;
 }
 
 export async function getCustomerBusinessReportDetail(db: DB, actor: Actor, businessReportId: string) {
