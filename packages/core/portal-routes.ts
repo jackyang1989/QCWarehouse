@@ -65,6 +65,8 @@ const adminTabs=[
   ["/admin/config","业务配置",["super_admin"], "Business Settings"],
   ["/admin/legal","条款管理",["super_admin"], "Legal Terms"],
   ["/admin/users","员工权限",["super_admin"], "Staff Permissions"],
+  ["/admin/invitations","员工入离职",["super_admin"], "Staff Onboarding and Offboarding"],
+  ["/admin/roles","角色授权",["super_admin"], "Role Management"],
   ["/admin/audit","审计日志",["super_admin"], "Audit Log"],
   ["/admin/operations","后台任务",["super_admin"], "Background Jobs"],
   ["/admin/monitoring","系统监控",["super_admin"], "System Monitor"],
@@ -132,7 +134,7 @@ export const legalPages = {
 } as const;
 
 type Area = "public" | "customer" | "warehouse" | "admin";
-type StaticView = "public-home" | "catalog" | "public-shipping-calculator" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-addresses" | "customer-actions" | "customer-shipments" | "customer-golden-samples" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-report-templates" | "admin-pricing" | "admin-shipping-rates" | "admin-storage-policy" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "admin-reconciliation" | "admin-backups" | "admin-monitoring" | "admin-dispatch" | "admin-exceptions" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-mobile" | "warehouse-camera" | "warehouse-receiving" | "warehouse-identify" | "warehouse-compare" | "warehouse-putaway" | "warehouse-packing" | "report-desk" | "operations";
+type StaticView = "public-home" | "catalog" | "public-shipping-calculator" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "staff-mfa" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-addresses" | "customer-actions" | "customer-shipments" | "customer-golden-samples" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-report-templates" | "admin-pricing" | "admin-shipping-rates" | "admin-storage-policy" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "admin-reconciliation" | "admin-backups" | "admin-monitoring" | "admin-dispatch" | "admin-exceptions" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-mobile" | "warehouse-camera" | "warehouse-receiving" | "warehouse-identify" | "warehouse-compare" | "warehouse-putaway" | "warehouse-packing" | "report-desk" | "operations";
 type DetailView = "order" | "report" | "parcel" | "shipment" | "task" | "order-inspect" | "warehouse-compare-task" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "order-exception" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-inspection-task" | "admin-media-detail" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
 export const orderSections={
   payment:"Payment","send-items":"Send Your Items",parcels:"Parcels",dispositions:"Item instructions",storage:"Storage",
@@ -159,6 +161,8 @@ for(const [paths,route] of [
   [["/onboarding"],{area:"public",view:"onboarding"}],
   [["/account/recovery"],{area:"public",view:"account-recovery"}],
   [["/staff/login"],{area:"public",view:"staff-login"}],
+  // Dedicated activation page. Never resolve this link via CMS redirects.
+  [["/staff/mfa"],{area:"public",view:"staff-mfa"}],
   [["/orders/new"],{area:"customer",view:"new-order"}],
   [["/cart"],{area:"customer",view:"customer-cart"}],
   [["/quotes","/quotes/claim"],{area:"customer",view:"customer-manual-quotes"}],
@@ -171,7 +175,7 @@ for(const [paths,route] of [
   [["/admin/media"],{area:"admin",view:"admin-media"}],
   [["/admin/tickets"],{area:"admin",view:"staff-tickets"}],
   [["/admin/operations"],{area:"admin",view:"operations"}],
-  [["/admin/catalog","/admin/categories","/admin/templates","/admin/dispositions","/admin/refunds","/admin/payments","/admin/incidents","/admin/config","/admin/legal","/admin/users"],{area:"admin",view:"admin"}],
+  [["/admin/catalog","/admin/categories","/admin/templates","/admin/dispositions","/admin/refunds","/admin/payments","/admin/incidents","/admin/config","/admin/legal","/admin/users","/admin/invitations","/admin/roles"],{area:"admin",view:"admin"}],
   [["/admin/shipping-rates"],{area:"admin",view:"admin-shipping-rates"}],
   [["/admin/storage-policy"],{area:"admin",view:"admin-storage-policy"}],
   [["/wh/logistics"],{area:"warehouse",view:"logistics"}],
@@ -248,6 +252,7 @@ const details:{pattern:RegExp;area:Area;view:DetailView}[]=[
 const EXCLUDED_ZH_PUBLIC_VIEWS = new Set<string>([
   "login",
   "staff-login",
+  "staff-mfa",
   "onboarding",
   "account-recovery",
 ]);

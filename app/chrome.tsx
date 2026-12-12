@@ -413,7 +413,7 @@ const navigationSections = {
   ],
   admin: [
     ["workspace.groupAdmin",["/admin","/admin/orders","/admin/customers","/admin/tickets","/admin/notifications","/admin/inspections","/admin/media","/admin/dispositions","/admin/refunds","/admin/payments","/admin/finance","/admin/logistics","/admin/incidents"]],
-    ["workspace.groupConfiguration",["/admin/catalog","/admin/pricing","/admin/knowledge","/admin/measurement-templates","/admin/website","/admin/templates","/admin/storage/locations","/admin/shipping-rates","/admin/config","/admin/legal","/admin/users","/admin/audit","/admin/operations","/admin/integrations","/admin/integrations/payments","/admin/integrations/ocr","/admin/integrations/logistics","/admin/integrations/email","/admin/integrations/storage"]],
+    ["workspace.groupConfiguration",["/admin/catalog","/admin/pricing","/admin/knowledge","/admin/measurement-templates","/admin/website","/admin/templates","/admin/storage/locations","/admin/shipping-rates","/admin/config","/admin/legal","/admin/users","/admin/invitations","/admin/roles","/admin/audit","/admin/operations","/admin/integrations","/admin/integrations/payments","/admin/integrations/ocr","/admin/integrations/logistics","/admin/integrations/email","/admin/integrations/storage"]],
   ],
 } satisfies Record<string,[string,string[]][]>;
 

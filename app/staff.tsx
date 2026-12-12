@@ -25,6 +25,7 @@ import { AdminDispositionsWorkbench, AdminIncidentsWorkbench, AdminOverviewDashb
 import { BilingualEntityPanel } from "./bilingual-editor";
 import { OperationNoteList, OperationNotes } from "./operation-notes";
 import { operationNoteLimit } from "../packages/core/order-note-limits";
+import { StaffAdministration } from "./admin-staff-desk";
 import { GlobalConfigInventoryDesk } from "./admin-config-inventory";
 
 function generateRandomSampleCode():string {
@@ -2167,6 +2168,13 @@ const LEGAL_KIND_ZH: Record<string, string> = {
 };
 
 export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:boolean}) {
+  if (path === "/admin/invitations" || path === "/admin/roles") {
+    return <StaffAdministration key={path} actor={actor} rolesPage={path === "/admin/roles"}/>;
+  }
+  return <AdminConfigurationDesk actor={actor} path={path} demo={demo}/>;
+}
+
+function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:boolean}) {
   const {data,error,reload}=useLoad("/staff/admin/desk"),terms=useLoad("/public/terms");
   const [configTab,setConfigTab]=useState<"addresses"|"quote_policy"|"calendar"|"inventory">("addresses");
   const [catalogTab,setCatalogTab]=useState<"categories"|"offers">("categories");
@@ -2222,7 +2230,11 @@ export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:b
         <p className="muted">{currentHeading[1]}</p>
       </div>
       <div className="head-actions">
-        {page==="users"&&<Link className="button sm primary" href="/admin/customers">打开客户 360 档案目录 →</Link>}
+        {page==="users"&&<>
+          <Link className="button sm primary" href="/admin/invitations">员工入离职与邀请</Link>
+          <Link className="button sm" href="/admin/roles">自定义角色与授权</Link>
+          <Link className="button sm" href="/admin/customers">打开客户 360 档案目录 →</Link>
+        </>}
         {page==="templates"&&<Link className="button sm" href="/admin/inspections">前往质检任务与报告监督 →</Link>}
         {page==="catalog"&&superAdmin&&<Link className="button sm" href="/admin/templates">管理品类检查模板 →</Link>}
         <button type="button" className="button sm" onClick={reload}>刷新配置</button>

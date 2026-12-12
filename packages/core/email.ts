@@ -3,6 +3,7 @@ import { pool, transaction, type DB } from "../db";
 import { appOrigin, decryptSecret, encryptSecret, requireStaffMfa } from "./auth";
 import { audit, guard, hash, isDemo, lock, one, organization, role, uuid, type Actor } from "./common";
 import { emitCommunicationEvent, syncEmailDeliveryState } from "./communications";
+import { pendingStaffInvitationLink } from "./staff-invitation-link";
 import { EMAIL_SUBMISSION_TIMEOUT_MS, submitEmail } from "./email-transport";
 import { emailSettings, postmarkSettings } from "./integrations";
 import { assertEnabledLocale, normalizeLocaleTag, type EnabledLocale } from "./locale-contract";
@@ -262,6 +263,19 @@ export async function deliverEmailOnce() {
       await syncEmailDeliveryState(db, row.id, { maskedContact: maskEmail(effectiveRecipient), isTest: row.order_is_test });
       return { handled: true as const };
     }
+    const invitation = row.template === "staff.invited" && !row.order_is_test
+      ? await pendingStaffInvitationLink(db, row.payload?.invitation_id, row.user_id, effectiveRecipient, appOrigin())
+      : null;
+    if (row.template === "staff.invited" && !invitation) {
+      // A delayed queue item, stale address or previous-format link is never
+      // substituted by a generic login message. Administrator must reissue.
+      await db.query(
+        "update email_deliveries set state = 'failed', error_code = 'INVITATION_UNAVAILABLE', updated_at = now() where id = $1",
+        [row.id],
+      );
+      await syncEmailDeliveryState(db, row.id, { maskedContact: maskEmail(effectiveRecipient) });
+      return { handled: true as const };
+    }
     const mail = isDemo() ? { enabled: false as const } : await emailSettings(db);
     if (isDemo() && !mail.enabled) {
       await db.query(
@@ -284,7 +298,7 @@ export async function deliverEmailOnce() {
     }
     const explicitSubject = typeof row.payload?.explicit_subject === "string" ? row.payload.explicit_subject : null;
     const explicitBody = typeof row.payload?.explicit_body === "string" ? row.payload.explicit_body : null;
-    const rendered = explicitSubject && explicitBody
+    const rendered = !invitation && explicitSubject && explicitBody
       ? {
           subject: row.order_is_test && !explicitSubject.startsWith("[TEST] ") ? `[TEST] ${explicitSubject}` : explicitSubject,
           text: explicitBody,
@@ -324,6 +338,7 @@ export async function deliverEmailOnce() {
       orderPublicNo: row.order_public_no,
       orderIsTest: row.order_is_test,
       rendered,
+      invitation,
       mail,
     };
   });
@@ -331,6 +346,15 @@ export async function deliverEmailOnce() {
   if (claimed.handled) return true;
 
   const content = { subject: claimed.rendered.subject, text: claimed.rendered.text };
+  // Add the secret only to the transport body. Do not put it into the
+  // persisted snapshot, provider metadata, notifications, or audit trail.
+  if (claimed.invitation) {
+    const entry = templateActionLink("staff.invited", null, appOrigin());
+    const zh = claimed.rendered.locale === "zh-CN";
+    const instruction = zh ? "仅限本人使用，请勿转发。链接有效期至" : "For your use only. Do not forward. Link expires";
+    const body = content.text.replaceAll(entry, zh ? "下方专属链接" : "the private link below");
+    content.text = [body, "", instruction + " " + claimed.invitation.expires, claimed.invitation.url].join("\n");
+  }
   const outcome = await submitEmail(claimed.mail, {
     ...content,
     recipient: claimed.recipient,
@@ -907,6 +931,7 @@ function templateActionLink(templateCode: string, orderPublicNo: string | null, 
     case "owner.merchant_instance_changed":
       return `${origin}/admin/payments`;
     case "staff.invited":
+      return `${origin}/staff/mfa`;
     case "staff.activated":
     case "staff.sessions_revoked":
     case "staff.role_changed":
@@ -960,6 +985,15 @@ export async function renderTransactionalEmailFromTemplate(
     };
   }
 
+  if (params.templateCode === "staff.invited") {
+    const zh = locale === "zh-CN";
+    return {
+      subject: prefix + (zh ? "QC Warehouse 员工账号激活邀请" : "Activate your QC Warehouse staff account"),
+      text: zh ? "请设置个人密码并绑定动态验证器。" : "Set your own password and register your authenticator.",
+      locale,
+      templateVersion: null,
+    };
+  }
   const fallback = renderEmailContent(params.templateCode, params.orderPublicNo, Boolean(params.isTest));
   return { ...fallback, locale, templateVersion: null };
 }

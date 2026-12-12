@@ -52,7 +52,17 @@ export async function listRbacRoles(db: Pick<DB, "query">, actor: Actor) {
      from rbac_roles r
      order by r.is_system_preset desc, r.role_code`,
   );
-  return { roles: rows, catalog_actions: Object.keys(ACTION_CATALOG) };
+  // System grants are effective from the live authorization catalog, not
+  // from the historical seed list recorded during the original migration.
+  return {
+    roles: rows.map((r) => r.is_system_preset ? { ...r, permissions: resolvePermissionsForRoles([r.role_code]) } : r),
+    catalog_actions: Object.keys(ACTION_CATALOG),
+    policies: Object.entries(ACTION_CATALOG).map(([code, policy]) => ({
+      code, domain: policy.domain, mfa: "requiresMfa" in policy && policy.requiresMfa,
+      warehouse: "requiresWarehouseScope" in policy && policy.requiresWarehouseScope,
+      independent: "sodDistinctFromActorFields" in policy && Boolean(policy.sodDistinctFromActorFields?.length),
+    })),
+  };
 }
 
 export async function createCustomRbacRoleDraft(
@@ -94,18 +104,25 @@ export async function previewRbacRoleImpact(db: Pick<DB, "query">, actor: Actor,
     version: number;
     permissions: string[];
   }>(db, "select id, role_code, status, version, permissions from rbac_roles where id = $1", [roleId]);
-  const assigned = (
-    await db.query<{ user_id: string }>(
-      "select user_id from staff_custom_role_assignments where role_id = $1",
-      [roleId],
-    )
-  ).rows;
+  const assigned = (await db.query(
+    `select a.user_id, a.warehouse_scope, a.assigned_at, u.display_name, p.employee_no, u.status
+       from staff_custom_role_assignments a join users u on u.id = a.user_id
+       left join staff_profiles p on p.user_id = a.user_id
+      where a.role_id = $1 order by a.assigned_at desc`, [roleId])).rows;
+  const versions = (await db.query(
+    `select v.version, v.change_reason, v.created_at, v.permissions,
+            author.display_name as author, approver.display_name as approver
+       from rbac_role_versions v left join users author on author.id=v.changed_by
+       left join users approver on approver.id=v.approved_by
+      where v.role_id = $1 order by v.version desc`, [roleId])).rows;
   return {
     role_id: target.id,
     role_code: target.role_code,
     status: target.status,
     version: target.version,
     affected_staff_count: assigned.length,
+    assignments: assigned,
+    versions,
     permissions_count: target.permissions.length,
     high_risk_permissions: target.permissions.filter((p) =>
       ["staff.grant_roles", "finance.refund_approve", "system.secrets_rotate", "qc.qa_approve"].includes(p),
@@ -227,11 +244,10 @@ export async function assignCustomRoleToStaff(
      from users u where u.id = $1 for update`,
     [input.user_id],
   );
+  guard(input.user_id !== actor.id, "SELF_GRANT_FORBIDDEN", "You cannot grant a custom role to yourself.", 403);
   guard(staffMeta.is_staff, "NOT_STAFF_ACCOUNT", "Custom RBAC roles can only be assigned to staff accounts.", 422);
   guard(
-    staffMeta.employment_status !== "offboarded" &&
-      staffMeta.user_status !== "closed" &&
-      (staffMeta.employment_status !== null || staffMeta.user_status === "active"),
+    staffMeta.user_status === "active" && (staffMeta.employment_status === null || staffMeta.employment_status === "active"),
     "STAFF_OFFBOARDED",
     "Cannot assign custom RBAC roles to an offboarded or disabled staff account.",
     409,
@@ -279,7 +295,9 @@ export async function removeCustomRoleFromStaff(
 ) {
   role(actor, "super_admin");
   await requireStaffMfa(db, actor, sessionHash, 15);
-  await db.query("delete from staff_custom_role_assignments where user_id = $1 and role_id = $2", [userId, roleId]);
+  await lock(db, `rbac_role:${roleId}`);
+  const removed = await db.query("delete from staff_custom_role_assignments where user_id = $1 and role_id = $2", [userId, roleId]);
+  guard(removed.rowCount, "ROLE_NOT_ASSIGNED", "There is no current assignment to revoke.", 409);
   const authRow = await one<{ auth_version: number }>(
     db,
     "update users set auth_version = auth_version + 1, updated_at = now() where id = $1 returning auth_version",
@@ -359,6 +377,7 @@ export async function computeEffectiveStaffPermissions(db: Pick<DB, "query">, ac
     preset_roles: actor.roles,
     permissions: [...effectivePerms].sort(),
     allowed_warehouse_ids: allowedWarehouses,
+    warehouse_restricted: hasWarehouseConstraint,
     pc_navigation: {
       admin_tabs: staffTabs("admin", actor.roles, [...effectivePerms]).map(([path]) => path),
       warehouse_tabs: staffTabs("warehouse", actor.roles, [...effectivePerms]).map(([path]) => path),

@@ -519,3 +519,90 @@ test("TASK-179 & TASK-180: staff invite/MFA/offboard lifecycle and dynamic RBAC 
   );
   assert.equal(lastOwnerBlock.error.code, "LAST_OWNER_PROTECTED");
 });
+
+test("QC-AUD-032: non-demo transport delivers a private single-use invitation, not a login URL or an admin credential", async (t) => {
+  const admin = new Client();
+  await admin.loginOtp("admin@qcw.test");
+  const adminId = (await admin.fetch("/me")).actor.id;
+  const member = new Client();
+  const { deliverEmailOnce } = await import("../packages/core/email");
+  const env = { ...process.env };
+  const sent: { To: string; TextBody: string; Subject: string; Metadata: unknown }[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, "https://api.postmarkapp.com/email");
+    sent.push(JSON.parse(String(init.body)));
+    return Response.json({ MessageID: randomUUID(), ErrorCode: 0 });
+  });
+  Object.assign(process.env, {
+    QCW_DEMO: "0", EMAIL_PROVIDER: "postmark", POSTMARK_SERVER_TOKEN: "in-process-fixture-only", EMAIL_FROM: "fixture@qcw.test",
+  });
+  try {
+    const workEmail = `onboarding-${randomUUID().slice(0, 6)}@qcw.test`;
+    const body = { display_name: "Invited Operator", work_email: workEmail, roles: ["inspector"], locale: "en-US", expiry_hours: 4 };
+    const employee = await admin.fetch("/staff/admin/employees", body, "POST", 201);
+    const path = "/staff/admin/employees/" + employee.user_id;
+    assert.equal("activation_token" in employee, false);
+    await admin.fetch(`/staff/users/${employee.user_id}/roles`, { roles: ["receiver"], reason: "Cannot bypass onboarding" }, "POST", 409);
+    await admin.fetch(`/staff/users/${employee.user_id}/status`, { status: "active", reason: "Cannot bypass onboarding" }, "POST", 409);
+
+    const resend = await admin.fetch(path + "/invitations/resend", {});
+    assert.equal("activation_token" in resend, false);
+    // The old queued delivery is discarded at claim, not sent or retried.
+    for (let i = 0; i < 8 && await deliverEmailOnce(); i++) { /* drain the isolated queue */ }
+    const messages = sent.filter((m) => m.To === workEmail);
+    assert.equal(messages.length, 1);
+    const link = messages[0].TextBody.split("\n").find((line) => line.startsWith(origin + "/staff/mfa?"));
+    assert.ok(link && !messages[0].TextBody.includes("/staff/login"));
+    const href = new URL(link);
+    assert.equal(href.search, "?locale=en-US");
+    const token = new URLSearchParams(href.hash.slice(1)).get("invite");
+    assert.ok(token && token.length >= 40);
+    assert.equal(JSON.stringify(messages[0].Metadata).includes(token), false);
+    assert.equal(messages[0].Subject.includes(token), false);
+    const detail = await admin.fetch(path);
+    assert.equal(detail.invitations[0].delivery_state, "submitted");
+    assert.equal(detail.invitations[1].error_code, "INVITATION_UNAVAILABLE");
+    assert.equal(Date.parse(detail.invitations[0].expires_at) - Date.parse(detail.invitations[0].created_at), 4 * 3600_000);
+    assert.equal(JSON.stringify(detail).includes(token), false);
+
+    // The fragment isn't sent to an HTTP GET; a link scanner cannot consume it.
+    for (let i = 0; i < 2; i++) {
+      const preview = await member.fetch("/staff/invitations/preview?token=" + encodeURIComponent(token));
+      assert.equal(preview.status, "pending");
+    }
+    const setup = await member.fetch("/staff/invitations/start-mfa", { token });
+    const password = "PrivateCode" + randomUUID() + "7";
+    const activate = { password, token, totp_code: generateTotp(setup.totp_secret_hex) };
+    const attempts = await Promise.all([0, 1].map(async () => {
+      const response = await handle(new Request(origin + "/api/v1/staff/invitations/accept", {
+        method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify(activate),
+      }), "/staff/invitations/accept");
+      return { status: response.status, result: await response.json() };
+    }));
+    assert.deepEqual(attempts.map((a) => a.status).sort(), [200, 409]);
+    const activated = attempts.find((a) => a.status === 200)!.result;
+    assert.equal(activated.recovery_codes_once.length, 8);
+    await member.fetch("/staff/auth/login", { email: workEmail, password, otp: generateTotp(setup.totp_secret_hex, 30) });
+    assert.ok((await member.fetch("/staff/me/effective-permissions")).permissions.includes("qc.execute"));
+    await member.fetch("/staff/admin/employees", undefined, "GET", 403);
+    const { rows } = await pool.query(
+      `select 'notification' as source, to_jsonb(n)::text as item from notifications n where user_id=$1
+       union all select 'master',to_jsonb(m)::text from notification_masters m where m.template_code='staff.invited'
+       union all select 'channel',to_jsonb(c)::text from notification_channel_deliveries c where recipient_user_id=$1
+       union all select 'audit',to_jsonb(a)::text from audit_events a where actor_id in ($1, $2)
+       union all select 'invite',to_jsonb(i)::text from staff_invitations i where user_id=$1
+       union all select 'idempotency',to_jsonb(k)::text from idempotency_keys k`, [employee.user_id, adminId]);
+    for (const row of rows) {
+      for (const secret of [token, setup.totp_secret_hex, password, ...activated.recovery_codes_once]) {
+        assert.equal(row.item.includes(secret), false, "private value in " + row.source);
+      }
+    }
+    await admin.fetch(path + "/offboard", { reason: "Retire isolated fixture" });
+    await member.fetch("/staff/me/effective-permissions", undefined, "GET", 401);
+    await admin.fetch(`/staff/users/${employee.user_id}/status`, { status: "active", reason: "Unsafe reactivation" }, "POST", 409);
+  } finally {
+    for (const key of ["QCW_DEMO", "EMAIL_PROVIDER", "POSTMARK_SERVER_TOKEN", "EMAIL_FROM"]) {
+      if (env[key] === undefined) delete process.env[key]; else process.env[key] = env[key];
+    }
+  }
+});

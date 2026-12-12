@@ -1027,6 +1027,14 @@ export async function staffUpdateUserStatus(
   await requireStaffMfa(db,actor,sessionHash,15);
   const u=await one<{id:string;status:string}>(db,"select id,status from users where id=$1 for update",[targetUserId]);
   guard(u.status!=="closed","ACCOUNT_CLOSED","Closed accounts cannot be reopened via status toggle.",409);
+  if (input.status !== "disabled") {
+    const blocked = await db.query(
+      `select 1 from staff_profiles where user_id=$1 and employment_status in ('pending_onboarding','offboarded')
+       union all select 1 from account_security_events e where e.user_id=$1 and e.kind='staff_offboarded'
+         and not exists(select 1 from staff_profiles where user_id=$1)
+       limit 1`, [targetUserId]);
+    guard(!blocked.rowCount,"STAFF_ACTIVATION_REQUIRED","Invited or offboarded staff cannot be restored with a status toggle.",409);
+  }
   const targetRoles=(await db.query<{role:string}>("select role from staff_roles where user_id=$1",[targetUserId])).rows.map(r=>r.role);
   const isStaff=targetRoles.length>0;
   if(input.status!=="active" && targetRoles.includes("super_admin")) {
@@ -1060,6 +1068,13 @@ export async function staffUpdateUserRoles(
   guard(actor.id!==targetUserId || nextRoles.includes("super_admin"),
     "SELF_LOCKOUT_FORBIDDEN","Super administrators cannot remove their own super_admin role.",409);
   const prev=(await db.query<{role:string}>("select role from staff_roles where user_id=$1 order by role",[targetUserId])).rows.map(r=>r.role);
+  const profile=(await db.query<{employment_status:string}>(
+    "select employment_status from staff_profiles where user_id=$1", [targetUserId])).rows[0];
+  guard(profile || prev.length,"NOT_STAFF_ACCOUNT","Only registered employees may be assigned staff roles.",422);
+  const eligible=profile
+    ? ["active","on_leave"].includes(profile.employment_status)
+    : !(await db.query("select 1 from account_security_events where user_id=$1 and kind='staff_offboarded' limit 1",[targetUserId])).rowCount;
+  guard(eligible,"STAFF_NOT_ELIGIBLE","Pending or offboarded employees cannot receive live staff roles.",409);
   if(prev.includes("super_admin") && !nextRoles.includes("super_admin")) {
     await assertLastOwnerPreserved(db,targetUserId);
   }

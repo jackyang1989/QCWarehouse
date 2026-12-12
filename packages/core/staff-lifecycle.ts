@@ -1,10 +1,13 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { DB } from "../db";
-import { audit, event, guard, hash, isDemo, lock, numericCode, one, role, shanghaiYYMMDD, uuid, type Actor } from "./common";
+import { audit, event, guard, hash, lock, numericCode, one, role, shanghaiYYMMDD, uuid, type Actor } from "./common";
 import { passwordHash, requireStaffMfa } from "./auth";
 import { assertLastOwnerPreserved, STAFF_ROLES, type StaffRole } from "./authz-contract";
 import { seal, unseal } from "./crypto";
+import { computeEffectiveStaffPermissions } from "./rbac-admin";
+import { initiateTaskHandover } from "./scheduling-dispatch";
+import { staffInvitationToken } from "./staff-invitation-link";
 import { emitActiveSuperAdminEvent, emitCommunicationEvent } from "./communications";
 
 export const staffInviteSchema = z.object({
@@ -39,7 +42,7 @@ export const staffOffboardSchema = z.object({
     .default([]),
 });
 
-const canReturnActivationTokenInTest = () => process.env.NODE_ENV === "test" || isDemo();
+const canReturnActivationTokenInTest = () => process.env.NODE_ENV === "test" && process.env.QCW_DEMO === "1";
 
 async function issueInviteRecord(
   db: DB,
@@ -53,9 +56,12 @@ async function issueInviteRecord(
     actorId: string;
   },
 ) {
-  const rawToken = randomBytes(32).toString("base64url");
-  const tokenHash = hash(rawToken);
   const inviteId = uuid();
+  const { auth_version } = await one<{ auth_version: number }>(
+    db, "select auth_version from users where id = $1 for update", [params.userId],
+  );
+  const rawToken = staffInvitationToken(inviteId, params.userId, params.workEmail, auth_version);
+  const tokenHash = hash(rawToken);
   await db.query(
     `insert into staff_invitations(
        id, user_id, target_email, token_hash, auth_version_snapshot, preassigned_roles,
@@ -106,6 +112,8 @@ export async function createAndInviteStaff(
   role(actor, "super_admin");
   await requireStaffMfa(db, actor, sessionHash, 15);
   await lock(db, `staff-invite:${input.work_email}`);
+  guard(!input.default_warehouse_id || input.allowed_warehouse_ids.includes(input.default_warehouse_id),
+    "WAREHOUSE_SCOPE_INVALID", "Default warehouse must be within the employee’s authorized scope.", 422);
 
   const emailTaken = (
     await db.query(
@@ -186,11 +194,14 @@ export async function resendStaffInvitation(db: DB, actor: Actor, targetUserId: 
   guard(prof.account_security_status === "pending_activation", "ALREADY_ACTIVATED", "Staff account is already activated.", 409);
 
   const lastInvite = (
-    await db.query<{ preassigned_roles: StaffRole[] }>(
-      "select preassigned_roles from staff_invitations where user_id = $1 order by created_at desc limit 1",
+    await db.query<{ preassigned_roles: StaffRole[]; expiry_hours: number }>(
+      `select preassigned_roles, greatest(1, least(168, round(extract(epoch from (expires_at - created_at)) / 3600)::int)) as expiry_hours
+       from staff_invitations where user_id = $1 order by created_at desc limit 1`,
       [targetUserId],
     )
   ).rows[0];
+  guard(lastInvite?.preassigned_roles.length, "INVITATION_NOT_FOUND", "No pre-authorized staff invitation exists.", 409);
+  await db.query("update staff_profiles set mfa_secret_ciphertext = null, updated_at = now() where user_id = $1", [targetUserId]);
   await db.query(
     "update staff_invitations set status = 'superseded', revoked_at = now() where user_id = $1 and status = 'pending'",
     [targetUserId],
@@ -198,10 +209,10 @@ export async function resendStaffInvitation(db: DB, actor: Actor, targetUserId: 
   const { inviteId, rawToken } = await issueInviteRecord(db, {
     userId: targetUserId,
     workEmail: prof.work_email,
-    roles: (lastInvite?.preassigned_roles ?? ["receiver"]) as StaffRole[],
+    roles: lastInvite.preassigned_roles,
     allowedWarehouses: prof.allowed_warehouse_ids,
     locale: prof.preferred_locale,
-    expiryHours: 72,
+    expiryHours: lastInvite.expiry_hours,
     actorId: actor.id,
   });
   await audit(db, actor, "resend_staff_invitation", "staff_invitations", inviteId, { user_id: targetUserId });
@@ -221,6 +232,10 @@ export async function revokeStaffInvitation(db: DB, actor: Actor, targetUserId: 
     [targetUserId],
   );
   guard(res.rowCount && res.rowCount > 0, "INVITATION_NOT_PENDING", "No active pending invitation to revoke.", 409);
+  await db.query(
+    "update staff_profiles set mfa_secret_ciphertext = null, updated_at = now() where user_id = $1 and account_security_status = 'pending_activation'",
+    [targetUserId],
+  );
   await audit(db, actor, "revoke_staff_invitation", "staff_profiles", targetUserId, { revoked_count: res.rowCount });
   return { revoked: true };
 }
@@ -249,7 +264,7 @@ export async function previewStaffInvitation(db: Pick<DB, "query">, token: strin
        from staff_invitations i
        join staff_profiles p on p.user_id = i.user_id
        join users u on u.id = i.user_id
-       where i.token_hash = $1`,
+       where i.token_hash = $1 and lower(i.target_email) = lower(p.work_email)`,
       [hash(token.trim())],
     )
   ).rows[0];
@@ -297,7 +312,7 @@ export async function startStaffInvitationMfa(db: DB, token: string) {
      from staff_invitations i
      join staff_profiles p on p.user_id = i.user_id
      join users u on u.id = i.user_id
-     where i.token_hash = $1 for update of i, p, u`,
+     where i.token_hash = $1 and lower(i.target_email) = lower(p.work_email) for update of i, p, u`,
     [hash(token.trim())],
   );
   guard(inv.status === "pending", "INVITATION_UNAVAILABLE", `Invitation is '${inv.status}'.`, 409);
@@ -319,6 +334,8 @@ export async function startStaffInvitationMfa(db: DB, token: string) {
   return {
     invitation_id: inv.id,
     employee_no: inv.employee_no,
+    masked_email: inv.target_email.replace(/(^.).*(@.*$)/, "$1***$2"),
+    expires_at: inv.expires_at,
     totp_secret_hex: secretHex,
   };
 }
@@ -360,7 +377,7 @@ export async function acceptStaffInvitation(db: DB, input: z.infer<typeof staffA
      from staff_invitations i
      join staff_profiles p on p.user_id = i.user_id
      join users u on u.id = i.user_id
-     where i.token_hash = $1 for update of i, p, u`,
+     where i.token_hash = $1 and lower(i.target_email) = lower(p.work_email) for update of i, p, u`,
     [hash(input.token.trim())],
   );
   guard(inv.status === "pending", "INVITATION_UNAVAILABLE", `Invitation is '${inv.status}'.`, 409);
@@ -469,7 +486,11 @@ export async function acceptStaffInvitation(db: DB, input: z.infer<typeof staffA
 export async function revokeAllStaffSessions(db: DB, actor: Actor, targetUserId: string, reason: string, sessionHash: string) {
   role(actor, "super_admin");
   await requireStaffMfa(db, actor, sessionHash, 15);
-  await one(db, "select id from users where id = $1 for update", [targetUserId]);
+  const target = await one<{is_staff: boolean}>(db,
+    `select exists(select 1 from staff_profiles where user_id = $1)
+         or exists(select 1 from staff_roles where user_id = $1) as is_staff
+     from users where id = $1 for update`, [targetUserId]);
+  guard(target.is_staff, "NOT_STAFF_ACCOUNT", "Only employee sessions can be revoked here.", 422);
   const revoked = await db.query(
     "update sessions set revoked_at = now() where user_id = $1 and revoked_at is null returning id",
     [targetUserId],
@@ -524,7 +545,7 @@ export async function offboardStaffAccount(
   guard(Boolean(existingProfile) || targetRoles.length > 0, "NOT_STAFF_ACCOUNT", "Only staff accounts can be offboarded.", 422);
   guard(
     (!existingProfile || existingProfile.employment_status !== "offboarded") &&
-      !(!existingProfile && targetUser.status === "disabled") &&
+      !(!existingProfile && (await db.query("select 1 from account_security_events where user_id=$1 and kind='staff_offboarded' limit 1", [targetUserId])).rowCount) &&
       targetUser.status !== "closed",
     "ALREADY_OFFBOARDED",
     "Staff account has already been offboarded.",
@@ -535,6 +556,15 @@ export async function offboardStaffAccount(
   }
   guard(targetUserId !== actor.id, "SELF_OFFBOARD_FORBIDDEN", "An administrator cannot offboard their own account.", 409);
 
+  // Normal archive is separate from immediate emergency disable. Re-read
+  // assignments under lock: a newly assigned task requires a fresh review.
+  const activeWork = (await db.query<{ id: string; dispatch_status: string }>(
+    `select id, dispatch_status from dispatch_work_items where current_assignee_id = $1
+       and dispatch_status not in ('completed','cancelled') order by id for update`, [targetUserId])).rows;
+  const selectedWork = input.handover_items.filter((item) => item.entity_type === "dispatch_work_item");
+  guard(activeWork.length === selectedWork.length &&
+    activeWork.every((work) => selectedWork.some((item) => item.entity_id === work.id)),
+    "HANDOVER_CHANGED", "Open tasks changed; review all handovers again before archiving.", 409);
   let handoversCreated = 0;
   if (input.handover_items.length > 0) {
     guard(
@@ -566,6 +596,13 @@ export async function offboardStaffAccount(
       409,
     );
     for (const item of input.handover_items) {
+      if (item.entity_type === "dispatch_work_item") {
+        // Reuse the operational handover: eligibility, shifts, leases, work
+        // generation, pending recipient acceptance, labor pauses and inbox.
+        await initiateTaskHandover(db, actor, item.entity_id, {
+          handover_type: "reassign", to_user_id: input.handover_to_user_id, reason: input.reason,
+        });
+      }
       await db.query(
         `insert into staff_handovers(id, from_user_id, to_user_id, entity_type, entity_id, status, reason, created_by)
          values($1, $2, $3, $4, $5, 'pending', $6, $7)`,
@@ -582,7 +619,7 @@ export async function offboardStaffAccount(
   );
   await db.query(
     `update staff_profiles
-     set employment_status = 'offboarded', account_security_status = 'disabled', offboarded_at = now(), updated_at = now()
+     set employment_status = 'offboarded', account_security_status = 'disabled', mfa_secret_ciphertext = null, recovery_code_hashes = '{}', offboarded_at = now(), updated_at = now()
      where user_id = $1`,
     [targetUserId],
   );
@@ -625,45 +662,82 @@ export async function offboardStaffAccount(
   return { user_id: targetUserId, employment_status: "offboarded" as const, handovers_created: handoversCreated };
 }
 
+// Profile-less staff predate onboarding. Do not silently hide them, treat a
+// temporary disable as a departure, or include unrelated customer accounts.
+const staffProfilesSql = `
+  select u.id as user_id, sp.employee_no, u.display_name, u.status as user_status,
+         coalesce(sp.work_email, (select e.original_email from user_emails e where e.user_id=u.id and e.is_primary limit 1)) as work_email,
+         coalesce(sp.employment_status, case when archived.at is not null then 'offboarded' else 'active' end) as employment_status,
+         coalesce(sp.account_security_status, u.status) as account_security_status,
+         coalesce(sp.preferred_locale, u.locale) as preferred_locale, sp.default_warehouse_id,
+         coalesce(sp.allowed_warehouse_ids, '{}'::text[]) as allowed_warehouse_ids,
+         sp.mfa_enrolled_at, greatest(sp.last_login_at, (select max(created_at) from sessions where user_id=u.id and kind='staff')) as last_login_at,
+         coalesce(sp.offboarded_at, archived.at) as offboarded_at,
+         array(select sr.role from staff_roles sr where sr.user_id = u.id order by sr.role) as roles,
+         i.status as invitation_status, i.expires_at, i.preassigned_roles, i.delivery_state,
+         coalesce(sp.created_at,u.created_at) as joined_at
+    from users u left join staff_profiles sp on sp.user_id=u.id
+    left join lateral (
+      select max(occurred_at) as at from account_security_events
+       where user_id=u.id and kind='staff_offboarded'
+    ) archived on sp.user_id is null
+    left join lateral (
+      select case when i.status <> 'pending' then i.status
+                  when i.auth_version_snapshot <> u.auth_version or lower(i.target_email) <> lower(sp.work_email)
+                    or sp.account_security_status <> 'pending_activation' then 'revoked'
+                  when i.expires_at <= now() then 'expired' else 'pending' end as status,
+             i.expires_at, i.preassigned_roles, d.state as delivery_state
+        from staff_invitations i
+        left join notifications n on n.dedupe_key='staff.invited:'||i.id::text and n.user_id=i.user_id
+        left join email_deliveries d on d.notification_id=n.id
+       where i.user_id = u.id order by i.created_at desc, d.attempt desc limit 1
+    ) i on true
+   where (sp.user_id is not null or exists(select 1 from staff_roles sr where sr.user_id=u.id))`;
+
 export async function listStaffDirectory(db: Pick<DB, "query">, actor: Actor) {
   role(actor, "super_admin");
-  const { rows } = await db.query(
-    `select sp.user_id, sp.employee_no, u.display_name, sp.work_email, sp.employment_status,
-            sp.account_security_status, sp.preferred_locale, sp.default_warehouse_id,
-            sp.allowed_warehouse_ids, sp.mfa_enrolled_at, sp.last_login_at, sp.offboarded_at,
-            array(select sr.role from staff_roles sr where sr.user_id = sp.user_id order by sr.role) as roles
-     from staff_profiles sp
-     join users u on u.id = sp.user_id
-     order by sp.created_at desc`,
-  );
+  const { rows } = await db.query(staffProfilesSql + " order by joined_at desc, user_id");
   return { employees: rows };
 }
 
 export async function getStaffDetail(db: Pick<DB, "query">, actor: Actor, userId: string) {
   role(actor, "super_admin");
-  const profile = await one(
-    db,
-    `select sp.user_id, sp.employee_no, u.display_name, sp.work_email, sp.employment_status,
-            sp.account_security_status, sp.preferred_locale, sp.default_warehouse_id,
-            sp.allowed_warehouse_ids, sp.mfa_enrolled_at, sp.last_login_at, sp.offboarded_at,
-            array(select sr.role from staff_roles sr where sr.user_id = sp.user_id order by sr.role) as roles
-     from staff_profiles sp join users u on u.id = sp.user_id
-     where sp.user_id = $1`,
-    [userId],
+  const profile = await one<{ roles: string[]; user_status: string; employment_status: string }>(
+    db, staffProfilesSql + " and u.id = $1", [userId],
   );
-  const invitations = (
-    await db.query(
-      `select id, target_email, status, preassigned_roles, expires_at, accepted_at, revoked_at, created_at
-       from staff_invitations where user_id = $1 order by created_at desc limit 10`,
-      [userId],
-    )
-  ).rows;
-  const handovers = (
-    await db.query(
-      `select id, from_user_id, to_user_id, entity_type, entity_id, status, reason, created_at
-       from staff_handovers where from_user_id = $1 or to_user_id = $1 order by created_at desc limit 20`,
-      [userId],
-    )
-  ).rows;
-  return { profile, invitations, handovers };
+  const invitations = (await db.query(
+    `select i.id, i.target_email, i.preassigned_roles, i.expires_at, i.accepted_at, i.revoked_at, i.created_at,
+            case when i.status <> 'pending' then i.status
+                 when i.auth_version_snapshot <> u.auth_version or lower(i.target_email) <> lower(p.work_email)
+                   or p.account_security_status <> 'pending_activation' then 'revoked'
+                 when i.expires_at <= now() then 'expired' else 'pending' end as status,
+            author.display_name as issuer, d.state as delivery_state, d.error_code, d.attempt, d.updated_at as delivery_updated_at
+       from staff_invitations i join users u on i.user_id=u.id join staff_profiles p on p.user_id=i.user_id
+       left join users author on author.id=i.created_by
+       left join notifications n on n.dedupe_key='staff.invited:'||i.id::text and n.user_id=i.user_id
+       left join lateral (select state, error_code, attempt, updated_at from email_deliveries
+                           where notification_id=n.id order by attempt desc limit 1) d on true
+      where i.user_id=$1 order by i.created_at desc limit 20`, [userId])).rows;
+  const handovers = (await db.query(
+    `select h.id, h.from_user_id, h.to_user_id, h.entity_type, h.entity_id, h.status, h.reason, h.created_at,
+            f.display_name as previous_name, t.display_name as delegate_name, th.status as dispatch_status
+       from staff_handovers h join users f on f.id=h.from_user_id join users t on t.id=h.to_user_id
+       left join lateral (select status from task_handovers where work_item_id::text=h.entity_id
+         and from_user_id=h.from_user_id and to_user_id=h.to_user_id and created_at=h.created_at
+         order by created_at desc limit 1) th on h.entity_type='dispatch_work_item'
+      where h.from_user_id=$1 or h.to_user_id=$1 order by h.created_at desc limit 20`, [userId])).rows;
+  const open_work = (await db.query(
+    `select d.id, d.task_domain, d.source_entity_id, d.dispatch_status, d.required_role,
+            d.required_skill_code, d.sla_due_at, w.name_zh, w.name_en, w.warehouse_code
+       from dispatch_work_items d join warehouses w on w.id=d.warehouse_id
+      where d.current_assignee_id=$1 and d.dispatch_status not in ('completed','cancelled')
+      order by d.sla_due_at nulls last,d.id`, [userId])).rows;
+  const sessions = (await db.query(
+    `select s.created_at, s.expires_at, s.revoked_at, s.mfa_at,
+            s.revoked_at is null and s.expires_at>now() and s.auth_version=u.auth_version and u.status='active' as active
+       from sessions s join users u on u.id=s.user_id
+      where s.user_id=$1 and s.kind='staff' order by s.created_at desc limit 10`, [userId])).rows;
+  const effective = profile.user_status === "active" && profile.employment_status === "active"
+    ? await computeEffectiveStaffPermissions(db, { id: userId, kind: "staff", roles: profile.roles, org: null }) : null;
+  return { profile, invitations, handovers, open_work, sessions, effective };
 }
