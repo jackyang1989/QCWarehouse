@@ -93,6 +93,7 @@ export function PublicReportDesk() {
       <div key={current.id+":"+current.state} className="stack" style={{marginTop:12}}>
         <div><Tag tone={current.state==="published"?"green":current.state==="in_review"?"yellow":"gray"}>{status[current.state]}</Tag> {current.source_kind==="synthetic"
           ?say("Synthetic demonstration","合成演示"):say("Company-owned measurement excerpt","机构自有实测摘录")} · {current.template_ref} · {stamp(current.submitted_at)}</div>
+        <div style={{overflowWrap:"anywhere"}}>{say("Example code","示例编号")}: <code>{current.code}</code></div>
         <p>{current.submission_note}</p>
         {current.decision_reason&&<p>{say("Review","复核")} · {stamp(current.decided_at)} · {current.decision_reason}</p>}
         {current.retirement_reason&&<p>{say("Removed","撤下")} · {stamp(current.retired_at)} · {current.retirement_reason}</p>}
@@ -103,7 +104,7 @@ export function PublicReportDesk() {
         {["in_review","published"].includes(current.state)&&<div className="grid cols2">
           {current.files.map((file:Row)=><div className="metric" key={file.locale+file.format}>
             <a href={"/api/v1"+path+"/"+current.id+"/"+file.locale+"/"+file.format} target="_blank" rel="noreferrer">
-              {file.locale==="zh-CN"?"中文":"English"} · {file.format==="pdf"?"PDF · "+file.page_count+say(" pages"," 页"):say("Online","在线查看")}
+              {file.locale==="zh-CN"?"中文":"English"} · {file.format==="pdf"?"PDF · "+file.page_count+say(file.page_count===1?" page":" pages"," 页"):say("Online","在线查看")}
             </a>
             <small>{file.opened?say("Opened by you","本人已查阅"):say("Not opened by you","本人未查阅")} · SHA-256 {file.sha256.slice(0,16)}…</small>
           </div>)}
