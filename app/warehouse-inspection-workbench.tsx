@@ -128,6 +128,19 @@ function useInspectionLabels() {
   return { locale, say, formatStateLabel };
 }
 
+function taskIdentity(row:Row,say:(cn:string,en:string)=>string) {
+  if(row.unverified_reinspection) return say("复测实物待核实","Reinspection sample not verified");
+  if(row.item_code) return row.item_code;
+  if(row.group_id) {
+    const codes=Array.isArray(row.reinspection_item_codes)?row.reinspection_item_codes.join(" · "):"";
+    if(codes) return say(`原组 · 复测实物：${codes}`,`Original group · Sample for reinspection: ${codes}`);
+    return row.original_inspection?say("原组 · 复测实物待核实","Original group · Sample link unverified"):
+      say("组检任务","Group inspection");
+  }
+  const position=row.position??row.expected_position;
+  return position!=null?say(`位置 #${position}`,`Position #${position}`):say("实物身份待核实","Item identity not verified");
+}
+
 function InstructionText({ row }: { row: Row }) {
   const { locale, say } = useInspectionLabels();
   const source = row.original_text;
@@ -645,7 +658,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                       {st.reinspection_code?say("复测","Reinspection"):say("原检","Original inspection")}
                       {" · "}{formatStateLabel(st.state)}
                     </strong>}
-                    {st.item_code ?? say(`位置 #${st.position ?? ""}`, `Position #${st.position ?? ""}`)}
+                    {taskIdentity(st,say)}
                     {st.reinspection_code&&<span style={{display:"block"}}>{st.reinspection_code}</span>}
                     {st.declared_fields?.size_label ? ` (${st.declared_fields.size_label})` : ""}
                     {st.location_code ? ` · ${st.location_code}` : ""}
@@ -1007,7 +1020,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
               });
               return (
                 <div key={String(m.id)} style={{ marginBottom: 14 }}>
-                  <h3 style={{ margin: "4px 0 8px" }}>{m.id === "main" || data.reinspection&&m.id==="measurement" ? data.item_code ?? say("实物主体", "Main sample")
+                  <h3 style={{ margin: "4px 0 8px" }}>{m.id === "main" || data.reinspection&&m.id==="measurement" ? data.item_code ?? (data.reinspection?say("实物身份待核实","Item identity not verified"):say("实物主体", "Main sample"))
                     : data.reinspection&&(!m.code||/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(m.code))
                       ? say("实物身份待核实","Item identity not verified"):m.code}</h3>
                   {compChecks.map((c: Row, idxInComp: number) => {
@@ -1061,7 +1074,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                           <div>
                             <strong>{zh ? c.zh ?? c.label : c.label ?? c.zh}</strong>{" "}
                             {c.functional_test_group && <span className="small muted">{locale === "zh-CN" ? `测试组 ${c.functional_test_group}` : `Test group ${c.functional_test_group}`}</span>}
-                            <span className="small muted code">{c.method_zh ? c.unit : `(${c.key}${c.unit ? `, ${c.unit}` : ""})`}</span>
+                            <span className="small muted code">{c.method_zh || data.reinspection ? c.unit : `(${c.key}${c.unit ? `, ${c.unit}` : ""})`}</span>
                           </div>
                           <Tag tone={TOLERANCE_TAGS[tolStatus] ?? "gray"}>{formatStateLabel(tolStatus)}</Tag>
                         </div>
@@ -1096,7 +1109,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                               <select
                                 value={currentStatus}
                                 onChange={(e) => setDraftStatuses((prev) => ({ ...prev, [rowKey]: e.target.value }))}
-                                aria-label={say(`状态 ${c.key}`, `Status ${c.key}`)}
+                                aria-label={data.reinspection?say(`状态 ${c.zh ?? c.label}`, `Status ${c.label ?? c.zh}`):say(`状态 ${c.key}`, `Status ${c.key}`)}
                               >
                                 <option value="RECORDED">{say("已测记录", "Measured / recorded")}</option>
                                 {!visualCheck && !data.reinspection && <>
@@ -1545,7 +1558,11 @@ export function OrderInspectionRouter({ orderRef, actor }: { orderRef: string; a
   if (error) return <ErrorBlock error={error} />;
   if (!data) return <div className="panel">{say("正在加载订单质检工作台调度…", "Loading inspection tasks…")}</div>;
 
-  const tasks: Row[] = Array.isArray(data.tasks) ? data.tasks : [];
+  const siblings:Row[]=Array.isArray(data.active_task?.sibling_tasks)?data.active_task.sibling_tasks:[];
+  const tasks:Row[]=Array.isArray(data.tasks)?data.tasks.map((row:Row)=>{
+    const verified=siblings.find(s=>s.id===row.id);
+    return verified?.reinspection_code||verified?.original_inspection||verified?.unverified_reinspection ? {...row,...verified}:row;
+  }):[];
   const activeTaskId = selectedTaskId ?? (data.recommended_task_id ? String(data.recommended_task_id) : tasks[0] ? String(tasks[0].id) : null);
 
   if (!activeTaskId) {
@@ -1567,7 +1584,8 @@ export function OrderInspectionRouter({ orderRef, actor }: { orderRef: string; a
               className={String(t.id) === activeTaskId ? "button sm primary" : "button sm"}
               onClick={() => setSelectedTaskId(String(t.id))}
             >
-              {t.item_code ?? say(`位置 #${t.expected_position ?? ""}`, `Position #${t.expected_position ?? ""}`)} · {formatStateLabel(String(t.state))} · {say("已录", "Recorded")} {t.done_count ?? 0}
+              {t.reinspection_code?`${say("复测","Reinspection")} ${t.reinspection_code} · `:t.original_inspection?say("原检 · ","Original inspection · "):""}
+              {taskIdentity(t,say)} · {formatStateLabel(String(t.state))} · {say("已录", "Recorded")} {t.done_count ?? 0}
             </button>
           ))}
         </div>

@@ -657,25 +657,26 @@ export function DefectAnnotator({
 }:{
   mediaId:string;annotations:DefectAnnotation[];onChange:(next:DefectAnnotation[])=>void;
 }) {
+  const zh=useIsChinese();
   const [labelInput,setLabelInput]=useState("Seam / surface issue");
   const [boxSize,setBoxSize]=useState(16);
   return <div style={{marginTop:8,padding:10,border:"1px solid #cbd5e1",borderRadius:8,background:"#f8fafc"}}>
     <div className="row" style={{justifyContent:"space-between",marginBottom:6,flexWrap:"wrap",gap:8}}>
-      <small><strong>无损瑕疵位置圈注（点击下方原图添加红框，原图文件保持 100% 原始字节不修改）</strong></small>
+      <small><strong>{zh?"无损瑕疵位置圈注（点击下方原图添加红框，原图文件保持 100% 原始字节不修改）":"Mark a defect. Select the location on the image to add a red box without changing the original file."}</strong></small>
       <div className="actions">
         <input
           type="text"
           value={labelInput}
           onChange={e=>setLabelInput(e.target.value)}
-          placeholder="英文瑕疵部位描述 (如 Collar stain)"
+          placeholder={zh?"英文瑕疵部位描述 (如 Collar stain)":"Describe the defect in English (e.g. Collar stain)"}
           style={{width:210,padding:"3px 8px",fontSize:12}}
         />
         <select value={boxSize} onChange={e=>setBoxSize(Number(e.target.value))} style={{padding:"3px 6px",fontSize:12}}>
-          <option value={12}>小框 (12%)</option>
-          <option value={16}>中框 (16%)</option>
-          <option value={24}>大框 (24%)</option>
+          <option value={12}>{zh?"小框":"Small box"} (12%)</option>
+          <option value={16}>{zh?"中框":"Medium box"} (16%)</option>
+          <option value={24}>{zh?"大框":"Large box"} (24%)</option>
         </select>
-        {annotations.length>0&&<button type="button" className="button sm" onClick={()=>onChange([])}>清空标注 ({annotations.length})</button>}
+        {annotations.length>0&&<button type="button" className="button sm" onClick={()=>onChange([])}>{zh?"清空标注":"Clear marks"} ({annotations.length})</button>}
       </div>
     </div>
     <div
@@ -688,7 +689,7 @@ export function DefectAnnotator({
         onChange([...annotations,{x,y,w:boxSize,h:boxSize,label:labelInput.trim()||"Observed issue"}]);
       }}
     >
-      <img src={`/api/v1/media/${mediaId}`} alt="Defect annotation canvas" style={{display:"block",maxWidth:"100%",height:"auto"}}/>
+      <img src={`/api/v1/media/${mediaId}`} alt={zh?"瑕疵位置标注图":"Defect annotation canvas"} style={{display:"block",maxWidth:"100%",height:"auto"}}/>
       {annotations.map((ann,idx)=><div
         key={idx}
         style={{
@@ -705,7 +706,7 @@ export function DefectAnnotator({
         }}
       >
         <span style={{position:"absolute",top:-18,left:0,background:"#ef4444",color:"#fff",fontSize:10,padding:"0 4px",borderRadius:3,whiteSpace:"nowrap"}}>
-          #{idx+1} {ann.label||"Issue"}
+          #{idx+1} {ann.label||(zh?"瑕疵":"Issue")}
         </span>
       </div>)}
     </div>

@@ -653,6 +653,7 @@ export async function checkTaskCompleteness(db:DB,actor:Actor,id:string) {
   guard(t.warehouse_allowed,"WAREHOUSE_SCOPE_DENIED","This task is unavailable in the current warehouse scope.",403);
   await hydratePaidTask(db,t);
   await hydrateReinspection(db,t);
+  if(t.reinspection) role(actor,"inspector","reviewer","warehouse_admin","super_admin");
   const res=await evaluateCompleteness(db,t);
   return {task_id:t.id,revision:t.revision,...res};
 }
@@ -735,10 +736,8 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
   const siblingTasks=(await db.query(`select t2.id,t2.state,t2.revision,t2.assignee_id,u2.display_name assignee_name,t2.group_id,l2.id order_line_id,
     so2.title service_title,w2.id item_id,coalesce(w2.code,carton2.code) item_code,w2.actual_attributes,sl2.code location_code,coalesce(pkg2.code,carton2.code) package_code,
     e2.position,e2.declared_fields,
-    case when t2.reinspection_case_id is not null then
-      (select cc.case_code from report_reinspection_tasks rt join report_correction_cases cc on cc.id=rt.correction_case_id
-         where rt.task_id=t2.id and cc.id=t2.reinspection_case_id and cc.order_id=l2.order_id and cc.org_id=l2.org_id)
-    end reinspection_code,
+    cc.case_code reinspection_code,rt.source_task_id reinspection_origin,
+    (t2.reinspection_case_id is not null and cc.id is null) unverified_reinspection,
     (select count(distinct (r.item_key,r.component))::int from inspection_results r
       where r.task_id=t2.id and (t2.reinspection_case_id is null or (r.is_final and ${reinspectionAttemptCurrent()}))) done_count,
     (select count(*)::int from inspection_results ir where ir.task_id=t2.id and ir.attempt=(
@@ -751,6 +750,16 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     left join users u2 on u2.id=t2.assignee_id
     left join order_line_item_links a2 on a2.id=t2.assignment_id
     left join warehouse_items w2 on w2.id=a2.item_id
+    left join report_reinspection_tasks rt on rt.task_id=t2.id and rt.correction_case_id=t2.reinspection_case_id
+      and rt.source_assignment_id=a2.id and rt.warehouse_item_id=w2.id
+      and a2.org_id=l2.org_id and a2.order_line_id=l2.id and w2.org_id=l2.org_id
+      and exists(select 1 from inspection_tasks source where source.id=rt.source_task_id
+        and source.order_line_id=l2.id and source.warehouse_id=t2.warehouse_id and source.reinspection_case_id is null
+        and (source.assignment_id=a2.id or exists (select 1 from group_members gm
+          where gm.assignment_id=a2.id and gm.order_line_id=l2.id and gm.group_id=source.group_id)))
+    left join report_correction_cases cc on cc.id=rt.correction_case_id and cc.order_id=l2.order_id and cc.org_id=l2.org_id
+      and exists(select 1 from report_business_reports b where b.id=cc.business_report_id and b.org_id=cc.org_id
+        and b.order_id=cc.order_id and b.order_line_id=l2.id)
     left join storage_locations sl2 on sl2.id=w2.location_id
     left join packages pkg2 on pkg2.id=w2.package_id
     left join packages carton2 on carton2.id=t2.carton_package_id
@@ -762,10 +771,26 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
       actor.roles.some(r=>["inspector","reviewer","warehouse_admin","super_admin"].includes(r))])).rows;
   // An original inspection and each later case remain distinct, even when
   // both use the same physical label and have the same number of results.
-  const repeatedItems=new Set(siblingTasks.filter(row=>row.reinspection_code && row.item_id)
-    .map(row=>row.item_id));
+  const origins=new Map<string,Set<string>>();
   for(const row of siblingTasks) {
-    if(!row.reinspection_code && repeatedItems.has(row.item_id)) row.original_inspection=true;
+    if(row.unverified_reinspection) {
+      row.item_code=null;
+      row.location_code=null;
+      row.declared_fields=null;
+    } else delete row.unverified_reinspection;
+    if(row.reinspection_code && row.reinspection_origin && row.item_id && row.item_code) {
+      const codes=origins.get(row.reinspection_origin)??new Set<string>();
+      codes.add(row.item_code);
+      origins.set(row.reinspection_origin,codes);
+    }
+    delete row.reinspection_origin;
+  }
+  for(const row of siblingTasks) {
+    const codes=origins.get(row.id);
+    if(!row.reinspection_code && codes) {
+      row.original_inspection=true;
+      if(row.group_id) row.reinspection_item_codes=[...codes].sort();
+    }
   }
   const tolerances=extractTolerances(t.line_options,t.line_attributes);
   const shots=(await db.query(`select id,component,shot_code,point_code,result_id,sha256,created_at
@@ -1168,7 +1193,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
       // Group sources key the component to the physical item. Never substitute
       // the next available member if that exact relationship is unavailable.
       if(!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(component.id)) return component;
-      return {...component,code:component.id===t.item_id?t.item_code:null};
+      return {...component,code:component.id===t.item_id && component.code===t.item_code?t.item_code:null};
     }):taskComponents,
     sibling_tasks:siblingTasks,
     shots,

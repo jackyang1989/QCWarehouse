@@ -1686,6 +1686,10 @@ test("T60-8: targeted return requires a new reading and its own original before 
   assert.equal(status.summary.total,2);assert.equal(status.summary.recorded,1);assert.equal(status.summary.pending,1);
   const chest=status.points_state.find((p:any)=>p.check_key==="chest_width");
   assert.equal(chest.actual_value,null);assert.equal(chest.evidence_count,0);
+  assert.equal(chest.name_zh,"胸宽");
+  assert.equal(status.points_state.find((p:any)=>p.check_key==="sleeve_width").name_zh,"袖宽");
+  assert.equal(detail.content.checks.find((p:any)=>p.key==="chest_width").zh,"胸宽");
+  assert.equal(detail.content.checks.find((p:any)=>p.key==="sleeve_width").zh,"袖宽");
   assert.equal(status.points_state.find((p:any)=>p.check_key==="sleeve_width").actual_value,22.6);
   assert.equal(detail.results.find((r:any)=>r.item_key==="chest_width").current_round,false);
   assert.equal(detail.results.find((r:any)=>r.item_key==="sleeve_width").current_round,true);

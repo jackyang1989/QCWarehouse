@@ -62,10 +62,19 @@ export const activeReinspectionSql = `exists (select 1 from report_reinspection_
 // Never pass the customer's prose, staff investigation or ticket attachments to
 // a warehouse operator. The original point readings and instructions are enough.
 export async function hydrateReinspection(db:DB,t:Record<string,any>,actor?:Actor) {
-  const info=(await db.query<{points:Point[];case_code:string;active:boolean;authorized_by:string}>(
-    `select rt.points,c.case_code,rt.authorized_by,${activeReinspectionSql} active from report_reinspection_tasks rt
+  const info=(await db.query<{points:Point[];case_code:string;active:boolean;authorized_by:string;item_id:string;item_code:string|null}>(
+    `select rt.points,c.case_code,rt.authorized_by,${activeReinspectionSql} active,w.id item_id,
+      case when t.reinspection_case_id=c.id and a.id=t.assignment_id and a.item_id=w.id and a.org_id=c.org_id
+        and w.org_id=c.org_id and a.order_line_id=t.order_line_id and src.order_line_id=t.order_line_id
+        and src.warehouse_id=t.warehouse_id and src.reinspection_case_id is null
+        and exists(select 1 from report_business_reports b where b.id=c.business_report_id
+          and b.org_id=c.org_id and b.order_id=c.order_id and b.order_line_id=t.order_line_id)
+        and (src.assignment_id=a.id or exists(select 1 from group_members g
+          where g.group_id=src.group_id and g.order_line_id=t.order_line_id and g.assignment_id=a.id)) then w.code end item_code
+      from report_reinspection_tasks rt
       join report_correction_cases c on c.id=rt.correction_case_id
       join inspection_tasks t on t.id=rt.task_id
+      join inspection_tasks src on src.id=rt.source_task_id
       join warehouse_items w on w.id=rt.warehouse_item_id
       join order_line_item_links a on a.id=rt.source_assignment_id
       where rt.task_id=$1 ${actor?"for share of c,w,a":""}`,[t.id])).rows[0];
@@ -74,15 +83,26 @@ export async function hydrateReinspection(db:DB,t:Record<string,any>,actor?:Acto
     verified(info.active);
     await requireReinspectionOperator(db,t.id,actor.id);
   }
+  if("item_code" in t && (t.item_id!==info.item_id || t.item_code!==info.item_code)) t.item_code=null;
   const checks=info.points.map(p=>{
     const original=t.content.checks.find((x:{key:string})=>x.key===p.item_key);
     const name=p.item_key.replace(/_/g," ");
-    return {key:p.item_key, component:p.component, label:p.point_label_en || original?.label || name,
-      zh:p.point_label_zh || original?.zh || name, method:p.method, unit:p.unit,
+    // Use this exact published source and its versioned template, never a
+    // later catalog revision. Only these known legacy points have fixed labels.
+    const legacyZh=p.item_key==="chest_width"?"胸宽":p.item_key==="sleeve_width"?"袖宽":
+      p.item_key==="body_length"?"衣长":undefined;
+    return {key:p.item_key, component:p.component, label:p.point_label_en?.trim() || original?.label?.trim() || name,
+      zh:p.point_label_zh?.trim() || original?.zh?.trim() || legacyZh || name, method:p.method, unit:p.unit,
       type:"number", kind:"measurement", required:true, evidence:true,
       precision:original?.precision, retry_threshold:original?.retry_threshold};
   });
-  t.content={...t.content,checks,shots:[],order_shots:[],components:[...new Set(info.points.map(p=>p.component))]};
+  // Keep the source component as the immutable result key. Resolve its
+  // operator-facing identity before either completeness or task detail uses it.
+  const components=[...new Set(info.points.map(p=>p.component))].map(id=>{
+    if(!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) return id;
+    return {id,code:id===info.item_id && info.item_code ? info.item_code : "Unverified item"};
+  });
+  t.content={...t.content,checks,shots:[],order_shots:[],components};
   t.reinspection={...t.reinspection,case_code:info.case_code,active:info.active,
     points:info.points.map(p=>({key:p.item_key,value:p.typed_value,unit:p.unit}))};
 }

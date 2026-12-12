@@ -1387,6 +1387,43 @@ test("T64-7: matching reinspection by UUID revises the measured member against t
     releaseId:original.releaseId,rootId:original.rootId,itemId:member,component:member,
     values:{chest_width:55,body_length:71.2},
     members:original.matchingItemIds.map((id,i)=>({id,code:original.itemCodes[i]})),
+    async verifyWorkstation({taskPath,detail,worker,support,foreignReviewer}){
+      const code=original.itemCodes[2]!;
+      assert.match(code,/^M5-U3-/);
+      assert.equal(detail.item_code,code);
+      assert.deepEqual(detail.components.map((row:any)=>[row.id,row.code]),[[member,code]]);
+      const checkOrigin=(tasks:any[])=>{
+        const origin=tasks.find(row=>row.id===original.rootId);
+        assert.equal(origin.original_inspection,true);
+        assert.equal(origin.item_code,null); // The original covers a group, not just this unit.
+        assert.deepEqual(origin.reinspection_item_codes,[code]);
+        assert.equal(tasks.find(row=>row.id===detail.id).item_code,code);
+        assert.equal(tasks.find(row=>row.id===detail.id).reinspection_code,detail.reinspection.case_code);
+      };
+      checkOrigin(detail.sibling_tasks);
+      const orderIndex=(await worker.fetch("/staff/orders/"+original.matchingOrderId+"/inspection")).body;
+      checkOrigin(orderIndex.active_task.sibling_tasks);
+      const separate=(await worker.fetch(taskPath+"/completeness")).body;
+      for(const projection of [detail.completeness,separate]){
+        assert.equal(projection.ok,false);
+        const missing=projection.missing.filter((entry:any)=>entry.kind==="measurement");
+        assert.equal(missing.length,2);
+        assert.deepEqual(missing.map((entry:any)=>entry.label_zh).sort(),["胸宽","衣长"].sort());
+        for(const entry of missing) {
+          assert.equal(entry.sample_id,code);
+          assert.equal(entry.component,member); // stable key for recording, never printed in prompts
+          for(const hint of [entry.hint,entry.hint_zh]){
+            assert.ok(hint.includes(code));
+            assert.ok(!hint.includes(member));
+            assert.ok(!hint.includes(original.itemCodes[0]));
+          }
+        }
+      }
+      for(const client of [support,foreignReviewer]){
+        await client.fetch(taskPath,undefined,"GET",403);
+        await client.fetch(taskPath+"/completeness",undefined,"GET",403);
+      }
+    },
   });
   const old=visit.before.golden_benchmark;
   const now=visit.after.golden_benchmark;

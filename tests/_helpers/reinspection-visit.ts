@@ -13,6 +13,7 @@ type Source = {
   orderId:string; lineId:string; rootId:string; itemId:string; component:string;
   reportId:string; releaseId:string; values:Record<string,number>;
   members: {id:string;code:string}[];
+  verifyWorkstation?:(view:{taskPath:string;detail:any;worker:Client;support:Client;foreignReviewer:Client})=>Promise<void>;
 };
 
 type People = {
@@ -131,6 +132,7 @@ export async function repeatGroupVisit(pool:Pool, people:People, source:Source) 
   const lease=(await worker.fetch(dispatch+"/leases",{duration_minutes:120},"POST",201)).body.lease;
   assert.equal(lease.holder_user_id,operator.userId);
   const detail=(await worker.fetch(taskPath)).body;
+  await source.verifyWorkstation?.({taskPath,detail,worker,support,foreignReviewer});
   assert.deepEqual(detail.reinspection.points.map((p:any)=>[p.key,p.value]).sort(),
     previous.map(p=>[p.item_key,p.typed_value]).sort());
   const started=(await worker.fetch(taskPath+"/start",{revision:detail.revision})).body;
