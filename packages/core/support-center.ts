@@ -567,10 +567,11 @@ export async function customerConfirmOrReopenCase(
     category: string;
     taxonomy_code: string | null;
     context: Record<string,unknown>;
+    warehouse_id: string | null;
     order_id: string | null;
   }>(
     db,
-    `SELECT id, public_no, state, revision, assignee_id, merged_into_ticket_id, subject, category, taxonomy_code, order_id,
+    `SELECT id, public_no, state, revision, assignee_id, merged_into_ticket_id, subject, category, taxonomy_code, order_id, warehouse_id,
             jsonb_strip_nulls(jsonb_build_object('parcel_advice_id',details->>'parcel_advice_id',
               'warehouse_item_id',details->>'warehouse_item_id','shipment_id',details->>'shipment_id',
               'business_report_id',details->>'business_report_id','statement_id',details->>'statement_id',
@@ -628,8 +629,8 @@ export async function customerConfirmOrReopenCase(
     await db.query(
       `INSERT INTO tickets (
          id, public_no, org_id, order_id, category, taxonomy_code, state, priority,
-         subject, details, next_action_at, original_locale, source_channel, external_contact_channel
-       ) VALUES ($1, $2, $3, $4, $5, $6, 'waiting_internal', 'high', $7, $8::jsonb, now() + interval '12 hours', $9, 'portal', 'portal')`,
+         subject, details, next_action_at, original_locale, source_channel, external_contact_channel, warehouse_id
+       ) VALUES ($1, $2, $3, $4, $5, $6, 'waiting_internal', 'high', $7, $8::jsonb, now() + interval '12 hours', $9, 'portal', 'portal', $10)`,
       [
         followId,
         followNo,
@@ -640,6 +641,7 @@ export async function customerConfirmOrReopenCase(
         `Follow-up: ${row.subject}`.slice(0, 150),
         JSON.stringify({ ...row.context, follow_up_of_ticket_id: row.id, follow_up_of_public_no: row.public_no }),
         origLocale,
+        row.warehouse_id,
       ],
     );
     await db.query(

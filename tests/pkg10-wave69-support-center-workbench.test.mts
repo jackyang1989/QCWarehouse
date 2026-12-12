@@ -93,7 +93,7 @@ async function createEmailLogin(userId: string, email: string) {
   );
 }
 
-async function createStaff(roles: string[], prefix: string, withMfa = true) {
+async function createStaff(roles: string[], prefix: string, withMfa = true, scope?:string) {
   const userId = randomUUID();
   const email = `${prefix}-${userId.slice(0, 8)}@qcw.test`;
   await pool.query(`INSERT INTO users (id, display_name, locale, status) VALUES ($1, $2, 'zh-CN', 'active')`, [userId, `${prefix} Staff`]);
@@ -101,6 +101,12 @@ async function createStaff(roles: string[], prefix: string, withMfa = true) {
   for (const r of roles) {
     await pool.query(`INSERT INTO staff_roles (user_id, role) VALUES ($1, $2)`, [userId, r]);
   }
+  if(scope)await pool.query(
+    `INSERT INTO staff_profiles(user_id,employee_no,work_email,employment_status,account_security_status,allowed_warehouse_ids)
+     VALUES ($1,$2,$3,'active','active',$4::text[])
+     ON CONFLICT (user_id) DO UPDATE SET allowed_warehouse_ids=EXCLUDED.allowed_warehouse_ids`,
+    [userId,"EMP69-"+userId.slice(0,8),email,[scope]],
+  );
   const client = new Client();
   await client.loginEmail(email, withMfa);
   return { client, userId };
@@ -366,6 +372,7 @@ test("T69-1 (COM18): Customer Support Center overview, pre-filled isolation, int
   );
   assert.equal(followup.body.follow_up_created, true);
   assert.equal(followup.body.parent_ticket_id, general.body.id);
+  assert.equal((await support1.client.fetch("/staff/support/tickets/"+followup.body.id)).body.warehouse_id,null);
 
   const staffFollowupInbox = await support1.client.fetch("/staff/me/notifications");
   assert(
@@ -1082,7 +1089,11 @@ test("QC-AUD-030.05: an item can link its own selected release, not a sibling li
   await c.fetch(cases,{...selected,item_id:sibling.itemId},"POST",409);
   await c.fetch(cases,{...selected,affected_release_id:pair.releaseId},"POST",409);
   const original=(await c.fetch(cases,selected,"POST",201)).body;
-  const next=await followClosedCase(original,{report_review_intent:"evidence_only",affected_release_id:pair.releaseId,item_id:sibling.itemId});
+  const otherWarehouse=randomUUID();
+  await pool.query(`INSERT INTO warehouses (id,warehouse_code,name_zh,name_en,status,timezone)
+    VALUES ($1,'BJ69','北京69测试仓','Beijing 69 Test Hub','active','Asia/Shanghai')`,[otherWarehouse]);
+  const next=await followClosedCase(original,{report_review_intent:"evidence_only",affected_release_id:pair.releaseId,
+    item_id:sibling.itemId,warehouse_id:otherWarehouse});
   const preserved=(await c.fetch("/cases/"+next.id)).body.source;
   assert.equal(preserved.item_code,code);
   assert.deepEqual(preserved.report_release,{fact_version:2,release_code:detail.review_release.release_code,intent:"reinspection_request"});
@@ -1090,6 +1101,17 @@ test("QC-AUD-030.05: an item can link its own selected release, not a sibling li
   assert.equal(operator.follow_up_requires_reinspection_approval,false);
   assert.deepEqual(operator.eligible_reports.map((r:{affected_release_id:string})=>r.affected_release_id),[detail.review_release.release_id]);
   assert(!("review_context" in operator));
+  assert.equal(operator.warehouse_id,warehouseId);
+  assert.equal(operator.warehouse_id,(await superAdmin.client.fetch("/staff/support/tickets/"+original.id)).body.warehouse_id);
+  const local=await createStaff(["receiver"],"local69",true,warehouseId);
+  const outside=await createStaff(["receiver"],"outside69",true,otherWarehouse);
+  const work="/staff/support/tickets/"+next.id+"/collaborations";
+  const job=(await superAdmin.client.fetch(work,{collab_type:"warehouse_verification",assigned_role:"receiver",
+    title:"Check original handover",instructions:"Check only the linked warehouse's intake records."},"POST",201)).body;
+  const finish=work+"/"+job.id+"/complete",outcome={status:"completed",outcome_summary:"Original intake checked."};
+  await support1.client.fetch(finish,outcome,"POST",403);
+  assert.equal((await outside.client.fetch(finish,outcome,"POST",403)).body.error.code,"WAREHOUSE_SCOPE_DENIED");
+  assert.equal((await local.client.fetch(finish,outcome,"POST",200)).body.completed_by,local.userId);
 });
 
 test("QC-AUD-030.05: shipment support only follows an owned handover and its actual items",async()=>{
