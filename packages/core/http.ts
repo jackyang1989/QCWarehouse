@@ -1207,7 +1207,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="GET" && path==="/me/email-delivery-status") return json(await transaction(db=>customerEmailDeliveryStatus(db,actorRequired(actor))));
   if(method==="GET" && path==="/me/privacy/export") return json(await transaction(db=>exportCustomerPrivacyData(db,actorRequired(actor))));
   if(method==="POST" && path==="/me/privacy/requests")
-    return extraWrite(req,path,actor,staffSchemas.privacyRequest,requestCustomerPrivacyAction,201);
+    return extraWrite(req,path,actor,staffSchemas.privacyRequest,(db,a,b)=>requestCustomerPrivacyAction(db,a,b,hash(getCookie(req,"session")??"")),201);
   if(method==="GET"&&path==="/me/notifications") {
     const unread=z.enum(["1","0"]).nullable().parse(url.searchParams.get("unread"))==="1";
     const before=idSchema.nullable().parse(url.searchParams.get("before"));
@@ -6274,6 +6274,7 @@ async function handleWave70PrivacyRoutes(req:Request,path:string,url:URL,actor:A
   }
   if(method==="GET" && path==="/staff/privacy/requests") {
     return json(await transaction(db=>listStaffPrivacyRequests(db,actorRequired(actor),{
+      page:url.searchParams.has("page")?Number(url.searchParams.get("page")):undefined,
       status:url.searchParams.get("status")??undefined,
       q:url.searchParams.get("q")??undefined,
     })));

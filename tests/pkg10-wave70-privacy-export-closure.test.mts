@@ -894,3 +894,164 @@ test("T70-5 (F06 / T98): Receiving code non-reuse, MFA controlled rotation & bil
     assert.notEqual(en, zh);
   }
 });
+
+// PAGE-M38 uses real role-scoped responses. The render check complements the
+// integration requests below; it does not stand in for a browser walkthrough.
+async function renderPrivacyCase(view: Record<string, any>, staff: {userId: string}, role: string) {
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { PrivacyCase } = await import("../app/admin-privacy-desk");
+  return renderToStaticMarkup(createElement(PrivacyCase, {
+    actor: { id: staff.userId, roles: [role] }, data: view, l: (zh: string) => zh, refresh: () => {},
+  }));
+}
+
+test("T70-6 PAGE-M38: session-bound verification, support review, independent MFA, private export and revocation", async () => {
+  const { resolvePortalRoute, canOpenStaffPage, staffTabs } = await import("../packages/core/portal-routes");
+  const route = resolvePortalRoute("/admin/privacy");
+  assert(route && route.area === "admin" && route.view === "admin");
+  assert(staffTabs("admin", ["super_admin"]).some(([path]) => path === "/admin/privacy"));
+  for (const role of ["support", "super_admin"]) assert(canOpenStaffPage("/admin/privacy", route, [role]));
+  for (const role of ["finance", "receiver", "warehouse_admin"]) assert(!canOpenStaffPage("/admin/privacy", route, [role]));
+  const c = await createCustomer("desk-export");
+  const other = await createCustomer("other-owner");
+  const finance = await createStaff(["finance"], "pf70");
+  const noMfaAdmin = await createStaff(["super_admin"], "nm70", false);
+  await c.client.reauthCustomer();
+  const secondSession = new Client();
+  await secondSession.loginEmail(c.email, false);
+  const filed = (await secondSession.fetch("/me/privacy/requests", { kind: "access_export", note: "Private archive" }, "POST", 201)).body;
+  assert.equal(filed.privacy_status, "identity_verification_pending");
+  const url = "/staff/privacy/requests/" + filed.request_id;
+  await secondSession.fetch("/me/privacy/requests/"+filed.request_id+"/verify-identity", {}, "POST", 403);
+  await other.client.fetch("/me/privacy/exports", {request_id:filed.request_id}, "POST", 403);
+  await finance.client.fetch("/staff/privacy/requests", undefined,"GET",403);
+  await finance.client.fetch(url, undefined, "GET", 403);
+  await c.client.fetch(url, undefined, "GET", 403);
+  const results = (await supportStaff.client.fetch("/staff/privacy/requests?page=1&q="+c.receivingCode)).body;
+  assert.equal(results.total, 1);
+  assert.equal(results.rows[0].public_no, filed.public_no);
+  assert(results.rows[0].reply_due_at);
+  await supportStaff.client.fetch(url+"/review", {mark_identity_verified:true}, "POST", 409);
+  await c.client.fetch("/me/privacy/requests/"+filed.request_id+"/verify-identity", {});
+  await supportStaff.client.fetch(url+"/review", { note:"Customer reauthentication verified" });
+  const pending = (await supportStaff.client.fetch(url)).body;
+  const supportMarkup = await renderPrivacyCase(pending, supportStaff, "support");
+  assert.match(supportMarkup,/等待另一位有权超管/);
+  assert(!supportMarkup.includes("独立批准（需 MFA）"));
+  assert((await renderPrivacyCase(pending,superAdmin1,"super_admin")).includes("独立批准（需 MFA）"));
+  await supportStaff.client.fetch(url+"/approve", {}, "POST", 403);
+  await noMfaAdmin.client.fetch(url+"/approve", {}, "POST", 403);
+  await superAdmin1.client.fetch(url+"/approve", { note:"Owner and scope verified" });
+  await superAdmin2.client.fetch(url+"/approve", { note:"Duplicate approval" }, "POST", 409);
+  await supportStaff.client.fetch(url+"/execute", {}, "POST", 403);
+  await noMfaAdmin.client.fetch(url+"/execute", {}, "POST", 403);
+  await superAdmin1.client.fetch(url+"/execute", {close_account_if_eligible:false});
+  await superAdmin1.client.fetch(url+"/execute", {}, "POST", 409);
+  for(let i=0; i<80 && await workOnce(); i++) { /* consume the real private archive queue */ }
+  const ownerView = JSON.stringify((await c.client.fetch("/me/privacy/requests")).body);
+  assert(!/review_note|approval_note|Customer reauthentication verified|Owner and scope verified|identity_verification_method|error_summary/.test(ownerView));
+  const bundles = (await c.client.fetch("/me/privacy/exports")).body.export_bundles.filter((b: any)=>b.request_id===filed.request_id);
+  assert.equal(bundles.length,1);
+  const bundle = bundles[0];
+  assert.equal(bundle.status,"ready");
+  const summary = (await supportStaff.client.fetch(url)).body;
+  assert.equal(summary.archives[0].status,"ready");
+  assert(!/private_file_key|token_hash|download_token|private_files/.test(JSON.stringify(summary)));
+  const download = "/me/privacy/exports/"+bundle.id+"/download";
+  await other.client.fetchRaw(download,undefined,"GET",403);
+  await superAdmin1.client.fetchRaw(download,undefined,"GET",403);
+  await supportStaff.client.fetchRaw(download,undefined,"GET",403);
+  const archive = await c.client.fetchRaw(download);
+  assert.equal(sha256(archive.buffer),bundle.payload_sha256);
+  assert.equal(archive.headers.get("cache-control"),"no-store");
+  await c.client.fetch("/me/privacy/exports/"+bundle.id+"/revoke",{});
+  await c.client.fetchRaw(download,undefined,"GET",410);
+  const seen = (await superAdmin1.client.fetch(url)).body;
+  assert.equal(seen.archives[0].status,"revoked");
+  assert.equal(seen.archives[0].download_count,1);
+  assert(!JSON.stringify(seen).includes(c.email));
+});
+
+test("T70-7 PAGE-M38: a new charge forces review; clearing it cannot broaden a partial approval into closure", async () => {
+  const c = await createCustomer("privacy-limit");
+  const finance = await createStaff(["finance"],"pf-limit");
+  const filed=(await c.client.fetch("/me/privacy/requests",{kind:"erasure_closure",note:"Controlled review"},"POST",201)).body;
+  const url="/staff/privacy/requests/"+filed.request_id;
+  await supportStaff.client.fetch(url+"/review",{mark_identity_verified:true,identity_verification_method:"Isolated review fixture",note:"Initial check"});
+  const fee=(await finance.client.fetch("/staff/billing/obligations",{
+    org_id:c.orgId,purpose:"packing_handling",amount_cents:327,merchant_instance_id:merchantId,legal_entity_id:legalEntityId,
+    description_en:"Pending packing charge",description_zh:"未结包装费",
+  },"POST",201)).body;
+  await superAdmin1.client.fetch(url+"/approve",{note:"Cannot ignore new charge"},"POST",409);
+  const blocked=(await supportStaff.client.fetch(url+"/review",{note:"Check outstanding work"})).body;
+  assert.equal(blocked.request.status,"obligations_blocking");
+  assert.equal(blocked.live_obligations.counts.unpaid_charges,1);
+  const markup=await renderPrivacyCase((await supportStaff.client.fetch(url)).body,supportStaff,"support");
+  assert.match(markup,/未结实际应收/);
+  await supportStaff.client.fetch(url+"/review",{allow_partial_retention_review:true,note:"Retain settlement access"});
+  await superAdmin1.client.fetch(url+"/approve",{note:"Only limited scope"});
+  await finance.client.fetch("/staff/billing/obligations/"+fee.id+"/free-authorization",{kind:"goodwill_waiver",reason:"Approved synthetic fee waiver"});
+  const eligible=(await supportStaff.client.fetch(url)).body;
+  assert(eligible.live_obligations.can_close_immediately);
+  assert(eligible.request.impact_snapshot.retention_only);
+  await superAdmin1.client.fetch(url+"/execute",{close_account_if_eligible:true});
+  const limited=(await supportStaff.client.fetch(url)).body;
+  assert.equal(limited.request.account_status,"active");
+  assert.equal(limited.request.status,"partially_retained");
+  assert(!limited.revocations.some((r: any)=>["customer_account_closure","privacy_deidentification"].includes(r.entity_type)));
+  await c.client.fetch("/me");
+});
+
+test("T70-8 PAGE-M38: valid closure records scoped revocations; the ticket is not an approval", async () => {
+  const c=await createCustomer("privacy-close");
+  await c.client.reauthCustomer();
+  const filed=(await c.client.fetch("/me/privacy/requests",{kind:"erasure_closure",note:"Close synthetic account"},"POST",201)).body;
+  const url="/staff/privacy/requests/"+filed.request_id;
+  await superAdmin1.client.fetch(url+"/execute",{close_account_if_eligible:true},"POST",409);
+  await supportStaff.client.fetch(url+"/review",{note:"No open custody or money"});
+  await superAdmin1.client.fetch(url+"/approve",{note:"Independent scope confirmation"});
+  await superAdmin1.client.fetch(url+"/execute",{close_account_if_eligible:true});
+  await c.client.fetch("/me",undefined,"GET",401);
+  const outcome=(await supportStaff.client.fetch(url)).body;
+  assert.equal(outcome.request.account_status,"closed");
+  const recorded=outcome.revocations.map((r: any)=>r.entity_type);
+  for(const type of ["customer_account_closure","customer_session_revocation","privacy_deidentification"]) assert(recorded.includes(type));
+  assert(outcome.revocations.every((r: any)=>!r.entity_id && !r.details && !r.reason));
+  assert((await renderPrivacyCase(outcome,supportStaff,"support")).includes("撤销记录与恢复保护"));
+});
+
+test("T70-9 PAGE-M38: late funds block closure independently of staff ticket state until a complete original refund", async () => {
+  const c=await createCustomer("late-refund");
+  const finance=await createStaff(["finance"],"pf-return");
+  const fee=(await finance.client.fetch("/staff/billing/obligations",{
+    org_id:c.orgId,purpose:"packing_handling",amount_cents:414,merchant_instance_id:merchantId,legal_entity_id:legalEntityId,
+    description_en:"Pending shipment",description_zh:"待寄件费用",
+  },"POST",201)).body;
+  const {statement}=(await c.client.fetch("/me/billing/statements",{obligation_ids:[fee.id]},"POST",201)).body;
+  const {intent}=(await c.client.fetch("/me/billing/statements/"+statement.id+"/checkout",{provider:"stripe"})).body;
+  await finance.client.fetch("/staff/billing/statements/"+statement.id+"/cancel",{reason:"Canceled pending packaging"});
+  await finance.client.fetch("/staff/billing/obligations/"+fee.id+"/free-authorization",{kind:"goodwill_waiver",reason:"Service waived after cancellation"});
+  const receipt=(await c.client.fetch("/me/billing/intents/"+intent.id+"/demo-pay",{})).body;
+  assert(receipt.reconciled_only);
+  const due=async()=> (await c.client.fetch("/me/privacy/obligations")).body;
+  const open=await due();
+  assert.equal(open.counts.unpaid_charges,0);
+  assert.equal(open.counts.unallocated_receipts,1);
+  assert(!open.can_close_immediately);
+  const filed=(await c.client.fetch("/me/privacy/requests",{kind:"deletion",note:"Check remaining money"},"POST",201)).body;
+  const check=async()=> (await supportStaff.client.fetch("/staff/privacy/requests/"+filed.request_id)).body;
+  assert.equal(filed.privacy_status,"obligations_blocking");
+  assert((await check()).live_obligations.blocking_obligations.some((b:any)=>b.category==="unallocated_receipts"));
+  for(const amount of [114,300]) {
+    const {refund}=(await finance.client.fetch("/staff/billing/intents/"+intent.id+"/refunds",
+      {amount_cents:amount,reason:"Return unapplied payment"},"POST",201)).body;
+    await superAdmin1.client.fetch("/staff/billing/refunds/"+refund.id+"/decision",
+      {revision:refund.revision,decision:"approve",reason:"Original booking verified"});
+    for(let i=0; i<60 && await workOnce();i++) { /* drain isolated charges */ }
+    assert.equal((await due()).counts.unallocated_receipts,amount===114?1:0);
+  }
+  assert.equal((await check()).live_obligations.counts.unallocated_receipts,0);
+  assert.equal((await due()).counts.pending_refunds,0);
+  assert.equal((await due()).counts.open_after_sales_tickets,1,"Cash settlement must not close an independent support case");
+});

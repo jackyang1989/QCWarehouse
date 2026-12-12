@@ -227,6 +227,7 @@ export function StaffTicketQueue() {
       </div>
       <div className="head-actions">
         <Link className="button sm" href="/admin/customers">客户 360 目录</Link>
+        <Link className="button sm" href="/admin/privacy">隐私请求与关户</Link>
         <Link className="button sm" href="/admin/notifications">通知中心</Link>
         <button type="button" className="button sm" onClick={()=>{reload();overview.reload();}}>刷新工作台</button>
       </div>

@@ -4,7 +4,7 @@ import type { DB } from "../db";
 import { pool, transaction } from "../db";
 import { invalidateTenantTranslationCacheInternal } from "./ai-translation-service";
 import { requireCustomerReauth, requireStaffMfa } from "./auth";
-import { audit, code, guard, hash, lock, one, organization, role, uuid, type Actor } from "./common";
+import { audit, code, guard, hash, lock, one, organization, Problem, role, uuid, type Actor } from "./common";
 import { recordRevocationTombstone } from "./media-center";
 
 export const PRIVACY_REQUEST_KINDS = [
@@ -66,6 +66,7 @@ export type CustomerClosureObligationsReport = {
     in_transit_or_unclosed_outbound: number;
     unpaid_charges: number;
     pending_refunds: number;
+    unallocated_receipts: number;
     open_disputes: number;
     open_corrections_and_incidents: number;
     open_after_sales_tickets: number;
@@ -122,6 +123,7 @@ export async function evaluateCustomerClosureObligations(
     zeroFeeReceivables,
     pendingBillingRefunds,
     pendingLegacyRefunds,
+    unallocatedReceipts,
     openBillingDisputes,
     openLegacyDisputes,
     openCorrections,
@@ -251,6 +253,18 @@ export async function evaluateCustomerClosureObligations(
        WHERE c.org_id = $1 AND r.state IN ('requested', 'approved')`,
       [orgId],
     ),
+    // A ticket can be resolved independently of the money. Never treat it as
+    // proof that a late or competing receipt was allocated or fully refunded.
+    db.query<{ id: string }>(
+      `SELECT p.id FROM billing_payment_intents p JOIN billing_statements s ON s.id=p.statement_id
+       WHERE p.org_id=$1 AND p.confirmed_by_server AND p.state IN ('succeeded','partially_refunded')
+         AND s.applied_payment_intent_id IS DISTINCT FROM p.id
+       UNION ALL
+       SELECT p.id FROM payments p JOIN charge_items c ON c.id=p.charge_item_id
+       WHERE c.org_id=$1 AND p.state IN ('succeeded','partially_refunded')
+         AND c.applied_payment_id IS DISTINCT FROM p.id`,
+      [orgId],
+    ),
     db.query<{ id: string }>(
       `SELECT id FROM billing_disputes WHERE org_id = $1 AND state NOT IN ('won', 'warning_closed', 'resolved_by_staff')`,
       [orgId],
@@ -335,6 +349,7 @@ export async function evaluateCustomerClosureObligations(
       processingIntents.rows.length +
       (unbilledStorage.rows[0]?.c ?? 0),
     pending_refunds: pendingBillingRefunds.rows.length + pendingLegacyRefunds.rows.length,
+    unallocated_receipts: unallocatedReceipts.rows.length,
     open_disputes: openBillingDisputes.rows.length + openLegacyDisputes.rows.length,
     open_corrections_and_incidents:
       openCorrections.rows.length +
@@ -401,6 +416,13 @@ export async function evaluateCustomerClosureObligations(
     "Unpaid fees, open billing statements, processing payments, or unbilled storage accruals remain.",
     "存在未结实际应收费用、账单、处理中付款或未出账仓储费。",
     counts.unpaid_charges,
+  );
+  push(
+    "unallocated_receipts",
+    countIds(unallocatedReceipts.rows),
+    "UNALLOCATED_RECEIPTS",
+    "Received funds still need reconciliation or an original-merchant refund.",
+    "存在未分配到账，需先完成财务核对或原商户退款。",
   );
   push(
     "pending_refunds",
@@ -669,7 +691,7 @@ function normalizePrivacyKind(raw: z.infer<typeof createPrivacyRequestInputSchem
   return raw;
 }
 
-export async function createPrivacyRequestRecord(db: DB, actor: Actor, rawInput: unknown) {
+export async function createPrivacyRequestRecord(db: DB, actor: Actor, rawInput: unknown, sessionHash: string) {
   const input = createPrivacyRequestInputSchema.parse(rawInput ?? {});
   const org = organization(actor);
   await lock(db, "org:" + org);
@@ -678,14 +700,13 @@ export async function createPrivacyRequestRecord(db: DB, actor: Actor, rawInput:
   const obligations = await evaluateCustomerClosureObligations(db, actor.id, org);
 
   // Check if customer completed recent reauth inside the active session without blocking legacy submission
-  const recentReauth = (
-    await db.query<{ ok: boolean }>(
-      `SELECT COALESCE(reauth_at > now() - interval '15 minutes', false) AS ok
-       FROM sessions WHERE user_id = $1 AND kind = 'customer' AND revoked_at IS NULL AND expires_at > now()
-       ORDER BY reauth_at DESC NULLS LAST LIMIT 1`,
-      [actor.id],
-    )
-  ).rows[0]?.ok;
+  let recentReauth = false;
+  try {
+    await requireCustomerReauth(db, actor, sessionHash, 15);
+    recentReauth = true;
+  } catch (error) {
+    if (!(error instanceof Problem) || error.code !== "AUTH_REAUTH_REQUIRED") throw error;
+  }
 
   const requestId = uuid();
   const ticketId = uuid();
@@ -775,7 +796,9 @@ export async function listCustomerPrivacyRequests(db: DB, actor: Actor) {
   const org = organization(actor);
   const requests = (
     await db.query(
-      `SELECT pr.*, t.state AS linked_ticket_state
+      `SELECT pr.id,pr.public_no,pr.request_kind,pr.status,pr.requested_note,pr.identity_verified_at,
+              pr.linked_ticket_id,pr.created_at,pr.updated_at,pr.approved_at,pr.executed_at,pr.withdrawn_at,
+              pr.retention_summary,t.state AS linked_ticket_state
        FROM privacy_requests pr
        LEFT JOIN tickets t ON t.id = pr.linked_ticket_id
        WHERE pr.org_id = $1 AND pr.user_id = $2
@@ -787,7 +810,7 @@ export async function listCustomerPrivacyRequests(db: DB, actor: Actor) {
   if (requests.length > 0) {
     const tRows = (
       await db.query<{ request_id: string } & Record<string, unknown>>(
-        `SELECT id, request_id, task_category, status, affected_count, retained_count, error_summary, updated_at
+        `SELECT id, request_id, task_category, status, affected_count, retained_count, updated_at
          FROM privacy_request_tasks WHERE request_id = ANY($1::uuid[]) ORDER BY task_category`,
         [requests.map((r) => String(r.id))],
       )
@@ -800,8 +823,9 @@ export async function listCustomerPrivacyRequests(db: DB, actor: Actor) {
   }
   const exportsList = (
     await db.query(
-      `SELECT id, request_id, status, payload_sha256, byte_size, included_categories, excluded_categories_notice,
-              expires_at, revoked_at, download_count, last_downloaded_at, error_summary, created_at
+      `SELECT id, request_id, CASE WHEN revoked_at IS NOT NULL THEN 'revoked' WHEN expires_at<=now() THEN 'expired'
+                ELSE status END AS status, payload_sha256, byte_size, included_categories, excluded_categories_notice,
+              expires_at, revoked_at, download_count, last_downloaded_at, created_at
        FROM privacy_export_bundles
        WHERE org_id = $1 AND user_id = $2
        ORDER BY created_at DESC LIMIT 50`,
@@ -826,7 +850,7 @@ export async function verifyPrivacyRequestIdentity(db: DB, actor: Actor, request
   }>(db, `SELECT id, user_id, org_id, request_kind, status FROM privacy_requests WHERE id = $1 FOR UPDATE`, [requestId]);
   guard(reqRow.org_id === org && reqRow.user_id === actor.id, "CROSS_TENANT_FORBIDDEN", "Not your privacy request.", 403);
   guard(
-    !["completed", "partially_retained", "withdrawn"].includes(reqRow.status),
+    ["received", "identity_verification_pending", "obligations_blocking", "investigating"].includes(reqRow.status),
     "PRIVACY_REQUEST_TERMINAL",
     "This privacy request is already finalized.",
     409,
@@ -846,7 +870,7 @@ export async function verifyPrivacyRequestIdentity(db: DB, actor: Actor, request
          status = $2,
          obligations_snapshot = $3::jsonb,
          updated_at = now()
-     WHERE id = $1 RETURNING *`,
+     WHERE id = $1 RETURNING id,public_no,request_kind,status,identity_verified_at,created_at,updated_at`,
     [requestId, nextStatus, JSON.stringify(obligations)],
   );
   await audit(db, actor, "verify_privacy_request_identity", "privacy_requests", requestId, { status: nextStatus });
@@ -863,7 +887,7 @@ export async function withdrawCustomerPrivacyRequest(db: DB, actor: Actor, reque
   }>(db, `SELECT id, user_id, org_id, status FROM privacy_requests WHERE id = $1 FOR UPDATE`, [requestId]);
   guard(reqRow.org_id === org && reqRow.user_id === actor.id, "CROSS_TENANT_FORBIDDEN", "Not your privacy request.", 403);
   guard(
-    !["completed", "partially_retained", "withdrawn", "processing"].includes(reqRow.status),
+    !["completed", "partially_retained", "withdrawn", "processing", "failed_retryable"].includes(reqRow.status),
     "PRIVACY_REQUEST_TERMINAL",
     "Privacy request cannot be withdrawn once processing or finalized.",
     409,
@@ -875,7 +899,7 @@ export async function withdrawCustomerPrivacyRequest(db: DB, actor: Actor, reque
          withdrawn_at = now(),
          withdraw_reason = $2,
          updated_at = now()
-     WHERE id = $1 RETURNING *`,
+     WHERE id = $1 RETURNING id,public_no,request_kind,status,withdrawn_at,withdraw_reason,updated_at`,
     [requestId, reason?.trim() || "Withdrawn by customer"],
   );
   await audit(db, actor, "withdraw_privacy_request", "privacy_requests", requestId, {});
@@ -890,11 +914,21 @@ export async function createPrivacyExportBundle(
   const org = organization(actor);
   if (rawInput?.request_id) {
     const reqRow = (
-      await db.query<{ id: string; org_id: string }>(`SELECT id, org_id FROM privacy_requests WHERE id = $1`, [rawInput.request_id])
+      await db.query<{ id: string; org_id: string; user_id: string; request_kind: string; status: string }>(
+        `SELECT id, org_id, user_id, request_kind, status FROM privacy_requests WHERE id = $1`, [rawInput.request_id])
     ).rows[0];
     guard(reqRow, "NOT_FOUND", "Privacy request not found.", 404);
-    guard(reqRow.org_id === org, "CROSS_TENANT_FORBIDDEN", "Cross-tenant access denied.", 403);
+    guard(reqRow.org_id === org && reqRow.user_id === actor.id, "CROSS_TENANT_FORBIDDEN", "Cross-tenant access denied.", 403);
+    guard(reqRow.request_kind === "access_export" && reqRow.status !== "withdrawn",
+      "INVALID_STATE", "This privacy request is not an active access request.", 409);
   }
+  return queuePrivateArchive(db, actor, actor.id, org, rawInput);
+}
+
+// The owner and the staff member who authorized the work are distinct. The
+// customer portal, never the staff workspace, is the archive delivery point.
+async function queuePrivateArchive(db: DB, actor: Actor, owner: string, org: string,
+  rawInput?: { request_id?: string; expires_hours?: number }) {
   const bundleId = uuid();
   const rawToken = randomBytes(32).toString("base64url");
   const tokenHash = hash(rawToken);
@@ -903,12 +937,12 @@ export async function createPrivacyExportBundle(
     db,
     `INSERT INTO privacy_export_bundles (
        id, request_id, user_id, org_id, status, token_hash, expires_at, created_by
-     ) VALUES ($1, $2, $3, $4, 'queued', $5, now() + make_interval(hours => $6), $3)
+     ) VALUES ($1, $2, $3, $4, 'queued', $5, now() + make_interval(hours => $6), $7)
      RETURNING id, request_id, user_id, org_id, status, expires_at, created_at`,
-    [bundleId, rawInput?.request_id ?? null, actor.id, org, tokenHash, hours],
+    [bundleId, rawInput?.request_id ?? null, owner, org, tokenHash, hours, actor.id],
   );
   await db.query(`INSERT INTO outbox_events (type, payload) VALUES ('privacy.export', $1::jsonb)`, [
-    JSON.stringify({ bundle_id: bundleId, user_id: actor.id, org_id: org }),
+    JSON.stringify({ bundle_id: bundleId, user_id: owner, org_id: org }),
   ]);
   await audit(db, actor, "queue_privacy_export_bundle", "privacy_export_bundles", bundleId, {});
   return { bundle: row, download_token: rawToken };
@@ -1019,8 +1053,7 @@ export async function processPrivacyExportBundleIsolated(bundleId: string, opts?
 }
 
 export async function downloadPrivacyExportBundle(db: DB, actor: Actor, bundleId: string, token?: string) {
-  const org = actor.kind === "customer" ? organization(actor) : null;
-  if (org === null) role(actor, "super_admin");
+  const org = organization(actor);
   const precheck = (
     await db.query<{
       id: string;
@@ -1032,9 +1065,7 @@ export async function downloadPrivacyExportBundle(db: DB, actor: Actor, bundleId
     }>(`SELECT id, org_id, user_id, status, expires_at, revoked_at FROM privacy_export_bundles WHERE id = $1`, [bundleId])
   ).rows[0];
   guard(precheck, "NOT_FOUND", "Privacy export bundle not found.", 404);
-  if (org !== null) {
-    guard(precheck.org_id === org && precheck.user_id === actor.id, "CROSS_TENANT_FORBIDDEN", "Cannot download another customer export.", 403);
-  }
+  guard(precheck.org_id === org && precheck.user_id === actor.id, "CROSS_TENANT_FORBIDDEN", "Cannot download another customer export.", 403);
   guard(!precheck.revoked_at && precheck.status !== "revoked", "PRIVACY_EXPORT_REVOKED", "This export archive has been revoked.", 410);
   if (new Date(precheck.expires_at).getTime() <= Date.now()) {
     await pool.query(
@@ -1060,6 +1091,8 @@ export async function downloadPrivacyExportBundle(db: DB, actor: Actor, bundleId
   ).rows[0];
   guard(bundle, "NOT_FOUND", "Privacy export bundle not found.", 404);
   guard(!bundle.revoked_at && bundle.status !== "revoked", "PRIVACY_EXPORT_REVOKED", "This export archive has been revoked.", 410);
+  guard(bundle.org_id === org && bundle.user_id === actor.id, "CROSS_TENANT_FORBIDDEN", "This archive belongs to another account.", 403);
+  guard(bundle.expires_at.getTime() > Date.now(), "PRIVACY_EXPORT_EXPIRED", "This export archive link has expired.", 410);
   guard(bundle.status === "ready" && bundle.private_file_key, "PRIVACY_EXPORT_NOT_READY", "Export archive is not ready yet.", 409);
   if (token) {
     guard(hash(token) === bundle.token_hash, "INVALID_REQUEST", "Invalid export download token.", 403);
@@ -1430,7 +1463,7 @@ export async function restrictCustomerAccountForClosure(db: DB, actor: Actor, se
   return { status: resultStatus, service_restriction_status: resultStatus, user_status: u.status, obligations };
 }
 
-export async function listStaffPrivacyRequests(db: DB, actor: Actor, filters?: { status?: string; q?: string }) {
+export async function listStaffPrivacyRequests(db: DB, actor: Actor, filters?: { status?: string; q?: string; page?: number }) {
   role(actor, "super_admin", "support");
   const conds: string[] = [];
   const args: unknown[] = [];
@@ -1443,28 +1476,35 @@ export async function listStaffPrivacyRequests(db: DB, actor: Actor, filters?: {
     conds.push(`(pr.public_no ILIKE $${args.length} OR crp.receiving_code ILIKE $${args.length})`);
   }
   const whereSql = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+  const page = filters?.page ?? 1;
+  guard(Number.isSafeInteger(page) && page > 0 && page <= 1000000, "INVALID_REQUEST", "Invalid queue page.", 422);
+  const limit = filters?.page ? 25 : 100;
+  args.push(limit, (page - 1) * limit);
   const rows = (
     await db.query(
       `SELECT pr.id, pr.public_no, pr.user_id, pr.org_id, pr.linked_ticket_id, pr.request_kind, pr.status,
               pr.identity_verified_at, pr.reviewed_by, pr.approved_by, pr.approved_at, pr.executed_at,
-              pr.created_at, pr.updated_at, crp.receiving_code, t.state AS linked_ticket_state
+              pr.created_at, pr.updated_at, crp.receiving_code, t.state AS linked_ticket_state,
+              pr.created_at + interval '30 days' AS reply_due_at, count(*) OVER()::int AS full_count
        FROM privacy_requests pr
        LEFT JOIN customer_receiving_profiles crp ON crp.user_id = pr.user_id
        LEFT JOIN tickets t ON t.id = pr.linked_ticket_id
        ${whereSql}
-       ORDER BY pr.created_at DESC LIMIT 100`,
+       ORDER BY (pr.status IN ('completed','withdrawn','partially_retained')),pr.created_at,pr.id
+       LIMIT $${args.length - 1} OFFSET $${args.length}`,
       args,
     )
   ).rows;
-  return { rows };
+  return { rows, total: rows[0]?.full_count ?? 0, page, limit };
 }
 
 export async function getStaffPrivacyRequestDetail(db: DB, actor: Actor, requestId: string) {
   role(actor, "super_admin", "support");
   const request = (
     await db.query(
-      `SELECT pr.*, crp.receiving_code, t.state AS linked_ticket_state, t.public_no AS linked_ticket_public_no
-       FROM privacy_requests pr
+      `SELECT pr.*, crp.receiving_code, t.state AS linked_ticket_state, t.public_no AS linked_ticket_public_no,
+              pr.created_at + interval '30 days' AS reply_due_at, u.status AS account_status
+       FROM privacy_requests pr JOIN users u ON u.id=pr.user_id
        LEFT JOIN customer_receiving_profiles crp ON crp.user_id = pr.user_id
        LEFT JOIN tickets t ON t.id = pr.linked_ticket_id
        WHERE pr.id = $1`,
@@ -1477,7 +1517,17 @@ export async function getStaffPrivacyRequestDetail(db: DB, actor: Actor, request
     await db.query(`SELECT * FROM privacy_request_tasks WHERE request_id = $1 ORDER BY task_category`, [requestId])
   ).rows;
   const policies = (await db.query(`SELECT * FROM privacy_retention_policies WHERE status = 'active' ORDER BY category_code`)).rows;
-  return { request, live_obligations: liveObligations, tasks, policies };
+  const archives = (await db.query(
+    `SELECT CASE WHEN status<>'revoked' AND expires_at<=now() THEN 'expired' ELSE status END AS status,
+            byte_size,created_at,expires_at,download_count,revoked_at
+     FROM privacy_export_bundles WHERE request_id=$1 AND user_id=$2 AND org_id=$3 ORDER BY created_at DESC`,
+    [requestId, request.user_id, request.org_id])).rows;
+  const revocations = (await db.query(
+    `SELECT entity_type, count(*)::int AS affected, max(revoked_at) AS recorded_at,
+            count(last_replayed_at)::int AS replayed
+     FROM recovery_revocation_tombstones WHERE reason=ANY($1::text[])
+     GROUP BY entity_type ORDER BY entity_type`, [[`Privacy request ${requestId}`, `Privacy erasure request ${requestId}`]])).rows;
+  return { request, live_obligations: liveObligations, tasks, policies, archives, revocations };
 }
 
 export async function reviewPrivacyRequest(
@@ -1556,6 +1606,8 @@ export async function reviewPrivacyRequest(
     )
   ).rows[0]!;
 
+  guard(!input.mark_identity_verified || input.identity_verification_method,
+    "PRIVACY_IDENTITY_UNVERIFIED", "Record the identity verification method, not identity documents.", 409);
   const verifiedAt = reqRow.identity_verified_at || (input.mark_identity_verified ? new Date().toISOString() : null);
   const blockedByObligations =
     reqRow.request_kind === "erasure_closure" && !obligations.can_close_immediately && !input.allow_partial_retention_review;
@@ -1602,7 +1654,7 @@ export async function reviewPrivacyRequest(
       verifiedAt,
       input.mark_identity_verified ? (input.identity_verification_method ?? "staff_verified") : null,
       JSON.stringify(obligations),
-      JSON.stringify(impactCounts),
+      JSON.stringify({ ...impactCounts, retention_only: reqRow.request_kind === "erasure_closure" && !obligations.can_close_immediately }),
       actor.id,
       input.note ?? null,
     ],
@@ -1632,29 +1684,38 @@ export async function approvePrivacyRequest(
     request_kind: PrivacyRequestKind;
     status: PrivacyRequestStatus;
     reviewed_by: string | null;
+    approved_by: string | null;
     identity_verified_at: string | null;
+    retention_only: boolean;
   }>(
     db,
-    `SELECT id, user_id, org_id, request_kind, status, reviewed_by, identity_verified_at::text
+    `SELECT id, user_id, org_id, request_kind, status, reviewed_by, approved_by, identity_verified_at::text,
+            coalesce((impact_snapshot->>'retention_only')::boolean,
+              (obligations_snapshot->>'can_close_immediately')::boolean IS FALSE) AS retention_only
      FROM privacy_requests WHERE id = $1 FOR UPDATE`,
     [requestId],
   );
+  guard(!reqRow.approved_by, "INVALID_STATE", "Approval is already recorded.", 409);
   guard(reqRow.reviewed_by, "PRIVACY_REVIEW_REQUIRED", "Privacy request must be reviewed before final approval.", 409);
   guard(reqRow.reviewed_by !== actor.id, "SELF_REVIEW_FORBIDDEN", "An independent super_admin must approve privacy execution.", 403);
   guard(reqRow.identity_verified_at, "PRIVACY_IDENTITY_UNVERIFIED", "Customer identity verification is required before approval.", 409);
   guard(reqRow.status === "approval_pending", "INVALID_STATE", `Cannot approve privacy request in status '${reqRow.status}'.`, 409);
 
   const obligations = await evaluateCustomerClosureObligations(db, reqRow.user_id, reqRow.org_id);
+  guard(reqRow.request_kind !== "erasure_closure" || reqRow.retention_only || obligations.can_close_immediately,
+    "PRIVACY_REVIEW_REQUIRED", "New obligations require a fresh review before approval.", 409);
   const updated = await one(
     db,
     `UPDATE privacy_requests
      SET approved_by = $2,
+         impact_snapshot = impact_snapshot || jsonb_build_object('retention_only',$5::boolean),
          approved_at = now(),
          approval_note = $3,
          obligations_snapshot = $4::jsonb,
          updated_at = now()
      WHERE id = $1 RETURNING *`,
-    [requestId, actor.id, input.note ?? "Approved for controlled execution", JSON.stringify(obligations)],
+    [requestId, actor.id, input.note ?? "Approved for controlled execution", JSON.stringify(obligations),
+      reqRow.request_kind === "erasure_closure" && reqRow.retention_only],
   );
   await audit(db, actor, "approve_privacy_request", "privacy_requests", requestId, {
     can_close_immediately: obligations.can_close_immediately,
@@ -1686,9 +1747,12 @@ export async function executePrivacyRequest(
     status: PrivacyRequestStatus;
     reviewed_by: string | null;
     approved_by: string | null;
+    retention_only: boolean;
   }>(
     db,
-    `SELECT id, user_id, org_id, request_kind, status, reviewed_by, approved_by
+    `SELECT id, user_id, org_id, request_kind, status, reviewed_by, approved_by,
+            coalesce((impact_snapshot->>'retention_only')::boolean,
+              (obligations_snapshot->>'can_close_immediately')::boolean IS FALSE) AS retention_only
      FROM privacy_requests WHERE id = $1 FOR UPDATE`,
     [requestId],
   );
@@ -1701,7 +1765,11 @@ export async function executePrivacyRequest(
   );
 
   await lock(db, "org:" + reqRow.org_id);
-  const obligations = await evaluateCustomerClosureObligations(db, reqRow.user_id, reqRow.org_id);
+  const live = await evaluateCustomerClosureObligations(db, reqRow.user_id, reqRow.org_id);
+  // A review permitting partial retention does not become a deletion approval
+  // because a payment or shipment settled between review and execution.
+  const obligations = { ...live, can_close_immediately: live.can_close_immediately &&
+    !reqRow.retention_only && input.close_account_if_eligible };
   await db.query(`UPDATE privacy_requests SET status = 'processing', failure_reason = NULL, updated_at = now() WHERE id = $1`, [requestId]);
 
   const tasks = (
@@ -1717,6 +1785,15 @@ export async function executePrivacyRequest(
     [reqRow.user_id],
   );
   const nextAuthVersion = uRow.auth_version + 1;
+
+  if (reqRow.request_kind === "access_export") {
+    guard(uRow.status !== "closed", "INVALID_STATE", "Cannot prepare a private archive for a closed account.", 409);
+    const existing = await db.query(
+      `SELECT 1 FROM privacy_export_bundles WHERE request_id=$1 AND user_id=$2 AND org_id=$3
+       AND status IN ('queued','generating','ready') AND revoked_at IS NULL AND expires_at>now() LIMIT 1`,
+      [requestId, reqRow.user_id, reqRow.org_id]);
+    if (!existing.rowCount) await queuePrivateArchive(db, actor, reqRow.user_id, reqRow.org_id, {request_id:requestId});
+  }
 
   for (const t of tasks) {
     if (["completed", "retained_legal_exception", "skipped"].includes(t.status)) continue;

@@ -28,6 +28,7 @@ import { operationNoteLimit } from "../packages/core/order-note-limits";
 import { FacilityAdministration } from "./admin-facilities";
 import { RegionAdministration, RegionPicker } from "./admin-region-desk";
 import { StaffAdministration } from "./admin-staff-desk";
+import { AdminPrivacyDesk } from "./admin-privacy-desk";
 import { GlobalConfigInventoryDesk } from "./admin-config-inventory";
 
 function generateRandomSampleCode():string {
@@ -2170,6 +2171,7 @@ const LEGAL_KIND_ZH: Record<string, string> = {
 };
 
 export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:boolean}) {
+  if (path === "/admin/privacy") return <AdminPrivacyDesk actor={actor}/>;
   if (path === "/admin/settings/regions") return <RegionAdministration actor={actor}/>;
   if (["/admin/warehouses","/admin/workstations","/admin/devices"].includes(path)) {
     return <FacilityAdministration key={path} actor={actor} path={path}/>;

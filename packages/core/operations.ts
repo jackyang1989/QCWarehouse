@@ -1396,9 +1396,10 @@ export async function exportCustomerPrivacyData(db:DB,actor:Actor) {
 export async function requestCustomerPrivacyAction(
   db:DB,
   actor:Actor,
-  input:{kind:"export"|"deletion"|"access_export"|"rectification"|"erasure_closure"|"consent_withdrawal";note?:string;target_fields?:string[]}
+  input:{kind:"export"|"deletion"|"access_export"|"rectification"|"erasure_closure"|"consent_withdrawal";note?:string;target_fields?:string[]},
+  sessionHash:string
 ) {
-  return createPrivacyRequestRecord(db,actor,input);
+  return createPrivacyRequestRecord(db,actor,input,sessionHash);
 }
 
 export async function systemHealthAndBackupCheck(db:DB,actor:Actor) {
