@@ -108,6 +108,7 @@ function useIsChinese() {
 }
 export const usd=(c:number)=>new Intl.NumberFormat("en-US",{style:"currency",currency:"USD"}).format(c/100);
 export function QuoteCountdown({expiresAt}:{expiresAt?:string}) {
+  const zh=useIsChinese();
   const [now,setNow]=useState<number|null>(null);
   useEffect(()=>{
     setNow(Date.now());
@@ -115,12 +116,12 @@ export function QuoteCountdown({expiresAt}:{expiresAt?:string}) {
     return ()=>clearInterval(timer);
   },[expiresAt]);
   if(!expiresAt||!Number.isFinite(Date.parse(expiresAt)))return null;
-  if(now===null)return <span className="small muted">Loading remaining time…</span>;
+  if(now===null)return <span className="small muted">{zh?"正在计算剩余时间…":"Loading remaining time…"}</span>;
   const seconds=Math.max(0,Math.ceil((Date.parse(expiresAt)-now)/1000));
-  if(!seconds)return <span className="notice" role="status">Quote expired. Request a new quote before paying.</span>;
+  if(!seconds)return <span className="notice" role="status">{zh?"报价已过期，请先申请新报价再付款。":"Quote expired. Request a new quote before paying."}</span>;
   const days=Math.floor(seconds/86400),hours=Math.floor(seconds/3600)%24,minutes=Math.floor(seconds/60)%60;
   const time=[hours,minutes,seconds%60].map(value=>String(value).padStart(2,"0")).join(":");
-  return <span className="small" data-quote-countdown aria-live="off">Time left: {days?`${days}d `:""}{time}</span>;
+  return <span className="small" data-quote-countdown aria-live="off">{zh?"剩余时间：":"Time left: "}{days?days+(zh?" 天 ":"d "):""}{time}</span>;
 }
 export const stamp=(t?:string,zhOverride?:boolean,timeZone?:string)=>{
   if(!t)return "—";
@@ -134,7 +135,8 @@ export const stamp=(t?:string,zhOverride?:boolean,timeZone?:string)=>{
 export const WorkspaceTimeZone=createContext<string|undefined>(undefined);
 export function useWorkspaceStamp() {
   const timeZone=useContext(WorkspaceTimeZone);
-  return (date?:string)=>stamp(date,undefined,timeZone);
+  const zh=useIsChinese();
+  return (date?:string)=>stamp(date,zh,timeZone);
 }
 export const text=(f:FormData,k:string)=>String(f.get(k)??"").trim();
 export const checked=(f:FormData,k:string)=>f.get(k)==="on";

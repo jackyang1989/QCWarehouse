@@ -1590,11 +1590,24 @@ function orderNextAction(o:Row):{label:string;href:string} {
     default: return {label:"View progress",href:base};
   }
 }
+const billingNames:Record<string,[string,string]>={
+  inspection:["Inspection","质检"],dispatch:["Shipping","发运"],storage:["Storage","仓储"],
+  open:["Awaiting payment","待付款"],paid:["Paid","已付款"],processing:["Processing","处理中"],void:["Voided","已作废"],
+  reconciliation:["Payment under review","付款待核验"],not_due:["Not due","无需付款"],expired:["Expired","已过期"],
+  requires_payment:["Awaiting payment","待付款"],succeeded:["Payment confirmed","已确认付款"],failed:["Payment failed","付款未完成"],
+  canceled:["Cancelled","已取消"],refunded:["Refunded","已退款"],partially_refunded:["Partially refunded","部分退款"],
+  requested:["Awaiting review","待审核"],approved:["Approved · refund pending","已批准，待退款"],rejected:["Declined","未批准"],
+  platform:["QC Warehouse","QC Warehouse"],provider_dashboard:["Payment provider","支付渠道"],stripe:["Stripe","Stripe"],
+  paypal_manual:["PayPal","PayPal"],
+};
+
 export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
   const stamp=useWorkspaceStamp();
   const search=useSearchParams();
   const {locale}=useLocale();
   const copy=(en:string,zh:string)=>locale==="zh-CN"?zh:en;
+  const billLabel=(value:string)=>Object.hasOwn(billingNames,value)?copy(...billingNames[value]):copy("Pending verification","待核实");
+  const billAmount=(cents:number)=>formatCurrencyFact(cents,"USD",locale);
   const router=useRouter();
   const orderParams=new URLSearchParams();
   for(const key of ["q","state","page"]) {
@@ -2175,106 +2188,106 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
           }}/>
       </>:<Empty>Select eligible items above to request handling.</Empty>}
     </Panel></>}
-    {isBills&&<><div className="page-head"><h1>Billing</h1><p className="muted">Review shipping quotes, charges and refunds for your inspections.</p></div>
+    {isBills&&<><div className="page-head"><h1>{copy("Billing","费用账单")}</h1><p className="muted">{copy("Review shipping quotes, charges and refunds for your inspections.","查看质检、发运和仓储报价、费用与退款记录。")}</p></div>
       {demo&&<div className="demo-address-alert" role="note" style={{marginBottom:12}}>
-        <strong>Sandbox / Demo Billing &amp; Checkout Mode</strong>
-        <p className="small" style={{margin:"4px 0 0"}}>Checkouts and receipts in this local environment run against sandbox/demo sessions. Zero-dollar authorizations (<code>FREE-AUTH</code>) settle automatically without card debit.</p>
+        <strong>{copy("Sandbox / Demo Billing & Checkout Mode","测试账单与模拟付款")}</strong>
+        <p className="small" style={{margin:"4px 0 0"}}>{copy("Payments and receipts here are for testing. A zero-dollar authorization","此环境的付款与收据仅供测试。零金额授权")} (<code>FREE-AUTH</code>) {copy("does not charge your card.","不会扣款。")}</p>
       </div>}
-      {requestedQuote&&<Panel title="Fulfillment quote">
-        {focusedQuote.error?<><ErrorBlock error={focusedQuote.error}/><button type="button" onClick={focusedQuote.reload}>Retry</button></>:
-          !focusedQuote.data?<p role="status">Loading fulfillment quote…</p>:
+      {requestedQuote&&<Panel title={copy("Fulfillment quote","发运或仓储报价")}>
+        {focusedQuote.error?<><ErrorBlock error={focusedQuote.error}/><button type="button" onClick={focusedQuote.reload}>{copy("Retry","重试")}</button></>:
+          !focusedQuote.data?<p role="status">{copy("Loading fulfillment quote…","正在加载报价…")}</p>:
           <FulfillmentQuote quote={focusedQuote.data} focused onUpdate={()=>{reload();focusedQuote.reload();}} onOpenBatch={setBatchTarget}/>}
       </Panel>}
-    <Panel title="Quotes awaiting your approval">
+    <Panel title={copy("Quotes awaiting your approval","待确认报价")}>
       {otherQuotes.map(quote=><FulfillmentQuote key={quote.id} quote={quote} onUpdate={reload} onOpenBatch={setBatchTarget}/>)}
       {data.inspectionQuotes.map((quote:Row)=><div className="card row" key={quote.id}>
-        <div><strong>Inspection · {quote.order_number}</strong><p>{usd(quote.amount_cents)} · Valid until {stamp(quote.expires_at)}</p></div>
-        <Link className="button" href={"/orders/"+quote.order_number+"#inspection-quote"}>Review inspection quote</Link>
+        <div><strong>{copy("Inspection","质检")} · {quote.order_number}</strong><p>{billAmount(quote.amount_cents)} · {copy("Valid until","有效期至")} {stamp(quote.expires_at)}</p></div>
+        <Link className="button" href={"/orders/"+quote.order_number+"#inspection-quote"}>{copy("Review inspection quote","查看质检报价")}</Link>
       </div>)}
-      {!otherQuotes.length&&!data.inspectionQuotes.length&&<Empty>{focusedQuote.data?.state==="open"?"No other quotes to approve.":"No new quotes."}</Empty>}
+      {!otherQuotes.length&&!data.inspectionQuotes.length&&<Empty>{focusedQuote.data?.state==="open"?copy("No other quotes to approve.","暂无其他待确认报价。"):copy("No new quotes.","暂无新报价。")}</Empty>}
     </Panel>
-    {focusedCharge&&["open","processing"].includes(focusedCharge.state)&&<div id="billing-payment" className="billing-charge-anchor" tabIndex={-1}><Panel title={`${label(focusedCharge.purpose)} payment`}>
-      <p className="small">Quote expires {stamp(focusedCharge.expires_at)}.</p>
+    {focusedCharge&&["open","processing"].includes(focusedCharge.state)&&<div id="billing-payment" className="billing-charge-anchor" tabIndex={-1}><Panel title={billLabel(focusedCharge.purpose)+copy(" payment","付款")}>
+      <p className="small">{copy("Quote expires","报价有效期至")} {stamp(focusedCharge.expires_at)}</p>
       <CustomerMultiChannelPaymentPanel key={focusedCharge.charge_item_id} chargeId={focusedCharge.charge_item_id}
         quoteRevision={focusedCharge.quote_revision} amountCents={focusedCharge.amount_cents} demo={demo} onUpdated={reload}
         paymentLocked={focusedCharge.state==="processing"||Date.parse(focusedCharge.expires_at)<=Date.now()}
         onStripePay={(id,revision)=>goCheckout(id,revision,billingPaymentHref(id))}/>
     </Panel></div>}
-    <div id="billing-charges" className="billing-charge-anchor"><Panel title="Payments & charges" subtitle="Inspection, shipping and storage charges. Payment is confirmed only after server-side verification.">
-      {requestedCharge&&chargePage===1&&!focusedChargeAvailable&&<p role="status">This charge is unavailable.</p>}
-      <Table headers={["Purpose","Order / Batch","Amount","Refunded","Status","Date","Details",""]} rows={data.bills.map((b:Row)=>{
+    <div id="billing-charges" className="billing-charge-anchor"><Panel title={copy("Payments & charges","付款与费用记录")} subtitle={copy("Inspection, shipping and storage charges. Payment is confirmed only after verification.","质检、发运和仓储费用。款项核实后才会显示为已付款。")}>
+      {requestedCharge&&chargePage===1&&!focusedChargeAvailable&&<p role="status">{copy("This charge is unavailable.","此项费用暂不可用。")}</p>}
+      <Table headers={locale==="zh-CN"?["费用用途","委托或批次","金额","已退款","状态","日期","详情","操作"]:["Purpose","Order / Batch","Amount","Refunded","Status","Date","Details",""]} rows={data.bills.map((b:Row)=>{
         const quoteExpired=b.state==="open"&&b.expires_at&&Date.parse(b.expires_at)<=Date.now();
         const shownState=b.inspection_payment_state??(quoteExpired?(b.unresolved_payment?"processing":"expired"):b.state);
         const inspectionPaymentLabel=({
-          reconciliation:"Check previous payment status",expired:"Review expired quote",processing:"Track payment confirmation",
+          reconciliation:copy("Check previous payment status","核对上次付款"),expired:copy("Review expired quote","查看过期报价"),processing:copy("Track payment confirmation","跟踪付款确认"),
         } as Record<string,string>)[b.inspection_payment_state];
         const inspectionPaymentHref=b.inspection_order_number?"/orders/"+b.inspection_order_number+"/payment":null;
         const isFreeAuth=b.amount_cents===0||String(b.paid_ref??"").toUpperCase().includes("FREE-AUTH");
         const isDemoCharge=/^demo_/.test(String(b.paid_ref??""))||demo;
         return [
-          <span id={"charge-"+b.charge_item_id} className="billing-charge-anchor" tabIndex={b.charge_item_id===requestedCharge?-1:undefined}>{b.scope_revision_id?"Supplemental inspection":label(b.purpose)}</span>,
-          (b.order_numbers??[]).length?b.order_numbers.map((no:string)=><Link key={no} className="code-btn" href={"/orders/"+no}>{no}</Link>):b.batch_id?<CodeButton code={`Batch #${b.batch_id.slice(0,8)}`} onClick={()=>setBatchTarget(b.batch_id)}/>:"—",
-          <div className="cell-stack"><span>{usd(b.amount_cents)}</span>{isFreeAuth&&<small className="code muted">FREE-AUTH (No charge)</small>}</div>,
+          <span id={"charge-"+b.charge_item_id} className="billing-charge-anchor" tabIndex={b.charge_item_id===requestedCharge?-1:undefined}>{b.scope_revision_id?copy("Supplemental inspection","追加质检"):billLabel(b.purpose)}</span>,
+          (b.order_numbers??[]).length?b.order_numbers.map((no:string)=><Link key={no} className="code-btn" href={"/orders/"+no}>{no}</Link>):b.batch_id?<CodeButton code={copy("Batch #","批次 #")+b.batch_id.slice(0,8)} onClick={()=>setBatchTarget(b.batch_id)}/>:"—",
+          <div className="cell-stack"><span>{billAmount(b.amount_cents)}</span>{isFreeAuth&&<small className="code muted">FREE-AUTH · {copy("No charge","免收")}</small>}</div>,
           <div className="cell-stack">
-            <span>{b.refunded_cents?usd(b.refunded_cents):"—"}</span>
-            {(b.pending_refund_cents??0)>0&&<Tag tone="yellow">Pending approval: {usd(b.pending_refund_cents)}</Tag>}
+            <span>{b.refunded_cents?billAmount(b.refunded_cents):"—"}</span>
+            {(b.pending_refund_cents??0)>0&&<Tag tone="yellow">{copy("Refund pending: ","待退款：")}{billAmount(b.pending_refund_cents)}</Tag>}
           </div>,
           <Tag tone={shownState==="paid"?"green":shownState==="open"?"yellow":["void","expired"].includes(shownState)?"gray":"blue"}>{
-            b.refunded_cents>0?(b.refunded_cents>=(b.gross_paid_cents||b.amount_cents)?"Refunded":"Partially refunded"):
-              isFreeAuth&&shownState==="paid"?"Free auth confirmed":
-              /^(demo_|cs_test_)/.test(b.paid_ref??"")?(b.paid_ref?.startsWith("demo_")?"Demo checkout confirmed":"Stripe test confirmed"):
-                shownState==="processing"&&["succeeded","partially_refunded","refunded"].includes(b.latest_attempt_state)?"Payment received · under review":label(shownState)
+            b.refunded_cents>0?(b.refunded_cents>=(b.gross_paid_cents||b.amount_cents)?copy("Refunded","已退款"):copy("Partially refunded","部分退款")):
+              isFreeAuth&&shownState==="paid"?copy("Free auth confirmed","已确认免收"):
+              /^(demo_|cs_test_)/.test(b.paid_ref??"")?(b.paid_ref?.startsWith("demo_")?copy("Demo checkout confirmed","模拟付款已确认"):copy("Stripe test confirmed","Stripe 测试付款已确认")):
+                shownState==="processing"&&["succeeded","partially_refunded","refunded"].includes(b.latest_attempt_state)?copy("Payment received · under review","已收到付款，待核验"):billLabel(shownState)
           }</Tag>,
           stamp(b.posted_at),
           b.receipt_available?<Action run={async()=>{
             const {receipt_url}=await request("/charges/"+b.charge_item_id+"/receipt");
             location.assign(receipt_url);
-          }}>{b.paid_ref?.startsWith("cs_test_")?"View test receipt":demo?"View demo receipt":"View payment receipt"}</Action>:
-            b.paid_ref?.startsWith("demo_")?<Tag tone="yellow">Demo checkout</Tag>:
+          }}>{b.paid_ref?.startsWith("cs_test_")?copy("View test receipt","查看测试收据"):demo?copy("View demo receipt","查看模拟收据"):copy("View payment receipt","查看付款收据")}</Action>:
+            b.paid_ref?.startsWith("demo_")?<Tag tone="yellow">{copy("Demo checkout","模拟付款")}</Tag>:
             b.paid_ref?<span className="code mono-wrap">{b.paid_ref}</span>:
             b.latest_attempt_provider==="paypal_manual"?<div className="cell-stack">
-              <Tag tone="blue">{b.latest_customer_reported_at&&b.latest_attempt_state==="requires_payment"?"PayPal transfer under review":
-                "PayPal · "+paypalInvoiceStatus(b.latest_manual_state??b.latest_attempt_state)}</Tag>
-              {b.latest_external_invoice_no&&<small className="code mono-wrap">Inv: {b.latest_external_invoice_no}</small>}
+              <Tag tone="blue">{b.latest_customer_reported_at&&b.latest_attempt_state==="requires_payment"?copy("PayPal transfer under review","PayPal 付款核验中"):
+                "PayPal · "+paypalInvoiceStatus(b.latest_manual_state??b.latest_attempt_state,locale)}</Tag>
+              {b.latest_external_invoice_no&&<small className="code mono-wrap">{copy("Invoice: ","账单：")}{b.latest_external_invoice_no}</small>}
             </div>:
-            b.latest_attempt_state?label(b.latest_attempt_state):isDemoCharge&&shownState==="open"?<Tag tone="yellow">Demo checkout</Tag>:"—",
+            b.latest_attempt_state?billLabel(b.latest_attempt_state):isDemoCharge&&shownState==="open"?<Tag tone="yellow">{copy("Demo checkout","模拟付款")}</Tag>:"—",
           b.latest_attempt_provider==="paypal_manual"&&["requires_payment","processing","succeeded","partially_refunded"].includes(b.latest_attempt_state)
             &&["open","processing","expired"].includes(shownState)
-            ?<Link href={billingPaymentHref(b.charge_item_id)}>View PayPal invoice</Link>:
+            ?<Link href={billingPaymentHref(b.charge_item_id)}>{copy("View PayPal invoice","查看 PayPal 账单")}</Link>:
           inspectionPaymentHref&&inspectionPaymentLabel?<Link href={inspectionPaymentHref}>{inspectionPaymentLabel}</Link>:
           quoteExpired
-            ?(b.unresolved_payment?<span>Payment confirmation pending</span>:
-              b.purpose==="dispatch"&&b.batch_id?<CodeButton code="Review dispatch batch" onClick={()=>setBatchTarget(b.batch_id)}/>:
-              b.purpose==="storage"&&b.storage_item_code?<Link href={"/items?item="+encodeURIComponent(b.storage_item_code)}>Review stored item</Link>:<span>Quote expired</span>)
-            :shownState==="open"?<Link href={billingPaymentHref(b.charge_item_id)}>Payment options</Link>:
-            b.scope_revision_id&&b.order_numbers?.[0]?<Link href={inspectionScopePath(b.order_numbers[0],b.scope_revision_id)}>Review scope charge</Link>:null
+            ?(b.unresolved_payment?<span>{copy("Payment confirmation pending","等待付款确认")}</span>:
+              b.purpose==="dispatch"&&b.batch_id?<CodeButton code={copy("Review dispatch batch","查看发运批次")} onClick={()=>setBatchTarget(b.batch_id)}/>:
+              b.purpose==="storage"&&b.storage_item_code?<Link href={"/items?item="+encodeURIComponent(b.storage_item_code)}>{copy("Review stored item","查看在库实物")}</Link>:<span>{copy("Quote expired","报价已过期")}</span>)
+            :shownState==="open"?<Link href={billingPaymentHref(b.charge_item_id)}>{copy("Payment options","付款方式")}</Link>:
+            b.scope_revision_id&&b.order_numbers?.[0]?<Link href={inspectionScopePath(b.order_numbers[0],b.scope_revision_id)}>{copy("Review scope charge","查看追加费用")}</Link>:null
         ];
-      })} empty="No charges yet."/>
-      {(chargePage>1||data.has_more_charges)&&<nav className="actions" aria-label="Charge pages">
-        {chargePage>1&&<Link className="button" href={billingPageHref("charge",chargePage-1)}>Previous page</Link>}
-        <span>Page {chargePage}</span>
-        {data.has_more_charges&&<Link className="button" href={billingPageHref("charge",chargePage+1)}>Next page</Link>}
+      })} empty={copy("No charges yet.","暂无费用记录。")}/>
+      {(chargePage>1||data.has_more_charges)&&<nav className="actions" aria-label={copy("Charge pages","费用记录分页")}>
+        {chargePage>1&&<Link className="button" href={billingPageHref("charge",chargePage-1)}>{copy("Previous page","上一页")}</Link>}
+        <span>{copy("Page ","第 ")}{chargePage}{copy(""," 页")}</span>
+        {data.has_more_charges&&<Link className="button" href={billingPageHref("charge",chargePage+1)}>{copy("Next page","下一页")}</Link>}
       </nav>}
-    </Panel></div><div id="billing-refunds" className="billing-charge-anchor"><Panel title="Refunds" subtitle="Platform fee refunds issued by QC Warehouse. Seller refunds are handled on your seller's platform and are not shown here.">
-      <Table headers={["Requested","Purpose","Order","Reason","Channel / Ref","Amount","Status"]} rows={(data.refunds??[]).map((r:Row)=>{
+    </Panel></div><div id="billing-refunds" className="billing-charge-anchor"><Panel title={copy("Refunds","退款记录")} subtitle={copy("Platform fee refunds issued by QC Warehouse. Seller refunds are handled on your seller's platform and are not shown here.","仅显示 QC Warehouse 服务费用的退款。商品退款请在卖家平台查看。")}>
+      <Table headers={locale==="zh-CN"?["申请时间","费用用途","委托","原因","来源及参考号","金额","状态"]:["Requested","Purpose","Order","Reason","Source / reference","Amount","Status"]} rows={(data.refunds??[]).map((r:Row)=>{
         const isDemoRefund=r.source==="demo"||/^(demo_|re_test_)/.test(String(r.provider_ref??""));
         return [
           stamp(r.created_at),
-          label(r.purpose),
+          billLabel(r.purpose),
           r.order_numbers?.length?r.order_numbers.map((number:string)=><Link key={number} className="code-btn" href={"/orders/"+number}>{number}</Link>):"—",
           <span className="small">{r.reason??"—"}</span>,
           <div className="cell-stack">
-            {isDemoRefund?<Tag tone="yellow">Demo / Test</Tag>:<span className="small">{r.source?label(r.source):"Stripe"}</span>}
+            {isDemoRefund?<Tag tone="yellow">{copy("Demo / Test","演示或测试")}</Tag>:<span className="small">{r.source?billLabel(r.source):"—"}</span>}
             {r.provider_ref&&<small className="code">…{String(r.provider_ref).slice(-8)}</small>}
           </div>,
-          usd(r.amount_cents),
-          <Tag tone={r.state==="succeeded"?"green":["failed","rejected"].includes(r.state)?"red":"yellow"}>{label(r.state)}</Tag>,
+          billAmount(r.amount_cents),
+          <Tag tone={r.state==="succeeded"?"green":["failed","rejected"].includes(r.state)?"red":"yellow"}>{r.state==="succeeded"?copy("Refunded","已退款"):r.state==="failed"?copy("Refund failed","退款未完成"):billLabel(r.state)}</Tag>,
         ];
-      })} empty="No refunds have been issued."/>
-      {(refundPage>1||data.has_more_refunds)&&<nav className="actions" aria-label="Refund pages">
-        {refundPage>1&&<Link className="button" href={billingPageHref("refund",refundPage-1)}>Previous page</Link>}
-        <span>Page {refundPage}</span>
-        {data.has_more_refunds&&<Link className="button" href={billingPageHref("refund",refundPage+1)}>Next page</Link>}
+      })} empty={copy("No refunds have been issued.","暂无退款记录。")}/>
+      {(refundPage>1||data.has_more_refunds)&&<nav className="actions" aria-label={copy("Refund pages","退款记录分页")}>
+        {refundPage>1&&<Link className="button" href={billingPageHref("refund",refundPage-1)}>{copy("Previous page","上一页")}</Link>}
+        <span>{copy("Page ","第 ")}{refundPage}{copy(""," 页")}</span>
+        {data.has_more_refunds&&<Link className="button" href={billingPageHref("refund",refundPage+1)}>{copy("Next page","下一页")}</Link>}
       </nav>}
     </Panel></div>
     <CustomerUnifiedBillingObligationsPanel demo={demo} />
@@ -2682,6 +2695,9 @@ function billingPaymentHref(id:string) {
 
 function FulfillmentQuote({quote,onUpdate,onOpenBatch,focused=false}:{quote:Row;onUpdate?:()=>void;onOpenBatch?:(batchId:string)=>void;focused?:boolean}) {
   const stamp=useWorkspaceStamp();
+  const {locale}=useLocale();
+  const copy=(en:string,zh:string)=>locale==="zh-CN"?zh:en;
+  const amount=(cents:number)=>formatCurrencyFact(cents,"USD",locale);
   const [expiredId,setExpiredId]=useState<string>();
   useEffect(()=>{
     if(quote.state!==undefined&&quote.state!=="open"&&quote.state!=="accepted") return;
@@ -2694,35 +2710,38 @@ function FulfillmentQuote({quote,onUpdate,onOpenBatch,focused=false}:{quote:Row;
   const state=["open","accepted"].includes(initialState)&&(expiredId===quote.id||Date.parse(quote.expires_at)<=Date.now())?"expired":initialState;
   const shipping=quote.purpose==="dispatch";
   const {snapshot}=quote;
-  const purpose=shipping?({return_to_seller:"Return to seller",to_forwarder:"Send to freight forwarder",to_domestic_address:"Domestic delivery"} as Record<string,string>)[quote.action]:"Extend storage";
+  const purpose=shipping?({
+    return_to_seller:copy("Return to seller","退回卖家"),to_forwarder:copy("Send to freight forwarder","寄往集运仓"),
+    to_domestic_address:copy("Domestic delivery","境内配送"),
+  } as Record<string,string>)[quote.action]??copy("Shipping","发运"):copy("Extend storage","延长仓储");
   return <article id={"quote-"+quote.id} className="card fulfillment-quote" tabIndex={focused?-1:undefined}>
-    <div className="row"><div><h3>{purpose}</h3><small>Quote {quote.revision} · expires {stamp(quote.expires_at)}</small></div>
+    <div className="row"><div><h3>{purpose}</h3><small>{copy("Quote","报价版本")} {quote.revision} · {copy("expires","到期时间")} {stamp(quote.expires_at)}</small></div>
       <div className="actions">
-        {shipping&&quote.batch_id&&onOpenBatch&&<CodeButton code={`Batch #${String(quote.batch_id).slice(0,8)} · Inspect / Amend`} onClick={()=>onOpenBatch(quote.batch_id)}/>}
-        <strong>{usd(quote.amount_cents)}</strong>
+        {shipping&&quote.batch_id&&onOpenBatch&&<CodeButton code={copy("Batch #","批次 #")+String(quote.batch_id).slice(0,8)+copy(" · Inspect / Amend"," · 查看或修改")} onClick={()=>onOpenBatch(quote.batch_id)}/>}
+        <strong>{amount(quote.amount_cents)}</strong>
       </div>
     </div>
     {["open","accepted"].includes(state)&&<QuoteCountdown expiresAt={quote.expires_at}/>}
     {shipping?<>
-      <p><strong>Destination</strong> · {snapshot.destination.recipient} · {snapshot.destination.address}
-        {snapshot.destination.member_code&&<> · Member {snapshot.destination.member_code}</>}</p>
-      <Table headers={["Parcel","Warehouse item codes","Weight","Shipping"]} rows={snapshot.parcels.map((parcel:Row,i:number)=>[
+      <p><strong>{copy("Destination","目的地")}</strong> · {snapshot.destination.recipient} · {snapshot.destination.address}
+        {snapshot.destination.member_code&&<> · {copy("Member","会员号")} {snapshot.destination.member_code}</>}</p>
+      <Table headers={locale==="zh-CN"?["包裹","实物编号","重量","运费"]:["Parcel","Warehouse item codes","Weight","Shipping"]} rows={snapshot.parcels.map((parcel:Row,i:number)=>[
         i+1,<span className="code">{parcel.item_ids.map((id:string)=>quote.item_codes?.[id]??id).join(", ")}</span>,
-        parcel.weight_g+" g",usd(parcel.amount_cents),
+        parcel.weight_g+" g",amount(parcel.amount_cents),
       ])}/>
-      <p>Handling · {usd(snapshot.handling_cents)}</p>
-    </>:<p>{snapshot.days} additional days · <span className="code">{Object.values(quote.item_codes).join(", ")}</span></p>}
+      <p>{copy("Handling","作业费")} · {amount(snapshot.handling_cents)}</p>
+    </>:<p>{copy(String(snapshot.days)+" additional days","续存 "+snapshot.days+" 天")} · <span className="code">{Object.values(quote.item_codes).join(", ")}</span></p>}
     {state==="open"&&<Action primary run={async()=>{
       const charge=await request("/quotes/"+quote.id+"/accept","POST",{revision:quote.revision});
       onUpdate?.();
       location.assign(billingPaymentHref(charge.charge_item_id));
-    }}>Accept and choose payment</Action>}
+    }}>{copy("Accept and choose payment","接受报价并选择付款方式")}</Action>}
     {(state==="accepted"||state==="processing")&&quote.charge_id&&<Link className="button" href={billingPaymentHref(quote.charge_id)}>
-      {state==="accepted"?"Payment options":"Track payment confirmation"}
+      {state==="accepted"?copy("Payment options","付款方式"):copy("Track payment confirmation","跟踪付款确认")}
     </Link>}
-    {state==="paid"&&<Tag>Payment confirmed</Tag>}
-    {state==="expired"&&<p className="notice">This quote has expired. Check <Link href="/account/billing">Billing</Link> for a new quote from the warehouse.</p>}
-    {state==="inactive"&&<Empty>This quote is closed. Check <Link href="/account/billing">Billing</Link> for current quotes.</Empty>}
+    {state==="paid"&&<Tag>{copy("Payment confirmed","已确认付款")}</Tag>}
+    {state==="expired"&&<p className="notice">{copy("This quote has expired. Check ","此报价已过期，请到")}<Link href="/account/billing">{copy("Billing","费用账单")}</Link>{copy(" for a new quote from the warehouse.","查看仓库的新报价。")}</p>}
+    {state==="inactive"&&<Empty>{copy("This quote is closed. Check ","此报价已关闭，请到")}<Link href="/account/billing">{copy("Billing","费用账单")}</Link>{copy(" for current quotes.","查看当前报价。")}</Empty>}
   </article>;
 }
 
