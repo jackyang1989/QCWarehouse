@@ -7,7 +7,7 @@ import { requireStaffPermission } from "./rbac-admin";
 import { resolvePublishedReportTemplate } from "./report-templates";
 import { buildCanonicalRenderDocument, renderReportHtml, renderReportPdf, REPORT_RENDERER_VERSION } from "./report-renderer";
 import { sha256Canonical, type ReportLocale } from "./report-facts";
-import { buildSampleFactsForKind, SERVICE_SAMPLE_KINDS, type ServiceSampleKind } from "./customer-reports";
+import { buildSampleFactsForKind, buildSyntheticReportDocument, SYNTHETIC_REPORT_COPY, SERVICE_SAMPLE_KINDS, type ServiceSampleKind } from "./customer-reports";
 
 type Origin = "synthetic" | "owned";
 type Format = "html" | "pdf";
@@ -123,6 +123,11 @@ async function ownedExcerpt(db:DB,id:string,code:string) {
   }};
 }
 
+function syntheticFingerprint(kind:ServiceSampleKind,template:{version_id:string;config_hash:string}) {
+  return sha256Canonical({origin:"synthetic",proof:"isolated-fixture",facts:buildSampleFactsForKind(kind).facts,
+    template:template.version_id,config:template.config_hash,copy:SYNTHETIC_REPORT_COPY});
+}
+
 export async function prepareReportExample(db:DB, actor:Actor, data:z.infer<typeof prepareExample>) {
   await editor(db,actor);
   requireControlledOrigin();
@@ -136,12 +141,14 @@ export async function prepareReportExample(db:DB, actor:Actor, data:z.infer<type
     "REPORT_TEMPLATE_NOT_PUBLISHED","Publish the bilingual report template before creating an example.",409);
   const revision=(await one<{n:number}>(db,
     "SELECT COALESCE(max(revision),0)+1 AS n FROM public_report_candidates WHERE kind=$1",[data.kind])).n;
-  const sourceHash=sha256Canonical({origin:data.source_kind,proof:source.proof,facts:source.facts,
+  const sourceHash=data.source_kind==="synthetic"?syntheticFingerprint(data.kind,template):
+    sha256Canonical({origin:data.source_kind,proof:source.proof,facts:source.facts,
     template:template.version_id,config:template.config_hash});
   const files:SampleFile[]=[];
   const badge=labels(data.source_kind);
+  const buildDocument=data.source_kind==="synthetic"?buildSyntheticReportDocument:buildCanonicalRenderDocument;
   for (const locale of locales) {
-    const {document,source_document_hash}=buildCanonicalRenderDocument({
+    const {document,source_document_hash}=buildDocument({
       template,locale,facts:source.facts,factVersionId:null,factVersion:revision,
       factHash:sha256Canonical(source.facts),isTestSample:true,
       sampleBadge:locale==="zh-CN"?badge.sample_badge_zh:badge.sample_badge_en,
@@ -272,6 +279,10 @@ export async function decideExample(db:DB,actor:Actor,key:string,data:z.infer<ty
       const template=await resolvePublishedReportTemplate(db,c.kind,"apparel");
       guard(template?.version_id===c.template_id&&c.renderer_version===REPORT_RENDERER_VERSION,
         "SAMPLE_CHANGED","The approved template or renderer has changed. Regenerate the example.",409);
+      if(c.source_kind==="synthetic"){
+        guard(syntheticFingerprint(c.kind,template)===c.source_sha256,"SAMPLE_CHANGED",
+          "The demonstration copy changed. Prepare and inspect a new candidate.",409);
+      }
       if(c.grant_id){
         const grant=await one<{registered_by:string;verified_by:string}>(db,
           "SELECT registered_by,verified_by FROM eligible_owned_report_sources WHERE id=$1",[c.grant_id]);

@@ -2007,6 +2007,64 @@ async function resolveTemplateSnapshotForSample(
   };
 }
 
+// Only the three fixed synthetic datasets have this bilingual presentation.
+// Do not translate customer text, alter a frozen fact, or reuse a review made
+// before this copy version. Both formats consume the same localized document.
+export const SYNTHETIC_REPORT_COPY = "public-example-copy/2";
+export function buildSyntheticReportDocument(input: Parameters<typeof buildCanonicalRenderDocument>[0]) {
+  const kind = input.facts.report_kind as ServiceSampleKind;
+  guard(input.isTestSample && input.factVersionId === null && SERVICE_SAMPLE_KINDS.includes(kind)
+    && sha256Canonical(buildSampleFactsForKind(kind).facts) === input.factHash
+    && sha256Canonical(input.facts) === input.factHash,
+    "SAMPLE_SOURCE_UNVERIFIED", "Only the fixed demonstration facts may use the synthetic copy.", 409);
+  const zh = input.locale === "zh-CN";
+  const say = (en: string, cn: string) => zh ? cn : en;
+  const { document } = buildCanonicalRenderDocument(input);
+  const measurementLabels = new Map([
+    ["body_length_cm", say("Body length (cm)", "衣长（cm）")],
+    ["chest_width_cm", say("Chest width (cm)", "胸宽（cm）")],
+    ["fabric_gsm", say("Fabric weight (g/m2)", "面料克重（g/m2）")],
+  ]);
+  const captions = new Map([
+    ["smp-front-flatlay", say("Front flat lay", "正面平铺")],
+    ["smp-360-spin", say("Unboxing", "开箱")],
+    ["cmp-side-by-side", say("Side by side", "同框对比")],
+    ["gsm-overlay-check", say("Benchmark comparison", "确认样对照")],
+  ]);
+  const localized = {
+    ...document,
+    category_slug: document.category_slug === "apparel-knit" ? say("Knitwear", "针织服装")
+      : document.category_slug === "apparel-outerwear" ? say("Outerwear", "外套") : document.category_slug,
+    packaging_items: document.packaging_items.map(row => row.point_key === "care_label_present" ? {
+      ...row, point_key: say("Care label", "水洗标"),
+      actual_display: row.actual_display === "Present (EN/CN bilingual wash care label attached)"
+        ? say("Attached (English and Chinese)", "已附中英双语水洗标") : row.actual_display,
+    } : row),
+    comparison_spreads: document.comparison_spreads.map(row => ({
+      ...row, item_key: measurementLabels.get(row.item_key) ?? row.item_key,
+    })),
+    benchmarks: document.benchmarks.map(row => ({
+      ...row, state: row.state === "active" ? say("Active", "有效") : row.state,
+      measurement_snapshot: Object.fromEntries(Object.entries(row.measurement_snapshot)
+        .map(([k, v]) => [measurementLabels.get(k) ?? k, v])),
+    })),
+    benchmark_callout_events: document.benchmark_callout_events.map(row => ({
+      ...row, event_type: row.event_type === "benchmark_callout" ? say("Benchmark retrieval", "确认样调用") : row.event_type,
+      note: row.note === "Sample demonstration callout verification"
+        ? say("Illustrative retrieval check", "演示调用核验") : row.note,
+    })),
+    photos: document.photos.map(row => ({
+      ...row, purpose: say("Illustrative photo reference only", "照片索引示意，非实拍"),
+      point_label: captions.get(row.capture_key) ?? row.point_label,
+    })),
+    videos: document.videos.map(row => ({
+      ...row, purpose: say("Illustrative reference only", "索引示意，非实录"),
+      point_label: captions.get(row.capture_key) ?? row.point_label,
+    })),
+  };
+  return { document: localized, source_document_hash: sha256Canonical(localized) };
+}
+
 export async function seedAndRenderPublicSampleReportsIsolated(actor: Actor) {
   guard(process.env.NODE_ENV==="test"&&process.env.QCW_DEMO==="1","FORBIDDEN",
     "Direct test fixtures are available only to the isolated test harness.",403);
@@ -2075,7 +2133,7 @@ export async function seedAndRenderPublicSampleReportsIsolated(actor: Actor) {
         const sampleCode = `${sampleBaseCode}-${localeSuffix}`;
         const badgeText = locale === "zh-CN" ? BADGE_ZH : BADGE_EN;
 
-        const { document, source_document_hash } = buildCanonicalRenderDocument({
+        const { document, source_document_hash } = buildSyntheticReportDocument({
           template: tpl,
           locale,
           facts,

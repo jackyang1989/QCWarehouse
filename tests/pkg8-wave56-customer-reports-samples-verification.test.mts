@@ -912,6 +912,22 @@ test("T56-5 (E519 · Three Services × Two Locales Public Samples Clearly Badged
     assert.equal(sha256(pdfRes.buffer), item.pdf_sha256);
     const extracted = await extractPdfText(pdfRes.buffer);
     assert(!extracted.includes(item.pdf_sha256), "Sample PDF must not embed its own self-referential SHA-256");
+    // HTML keeps stable section IDs. Assert the human-readable report, not data-section attributes.
+    for (const view of [extracted, htmlRes.buffer.toString("utf8").replace(/<[^>]+>/g, " ")]) {
+      assert(!/care_label_present|fabric_gsm|body_length_cm|chest_width_cm|benchmark_callout|comparison_matrix|benchmark_overlay/.test(view));
+      const zh = item.locale === "zh-CN";
+      assert(view.includes(zh ? "照片索引示意" : "Illustrative photo reference"));
+      if (item.service_kind === "product_inspection") {
+        assert(view.includes(zh ? "已附中英双语水洗标" : "Attached (English and Chinese)"));
+        assert(!view.includes("Present (EN/CN"));
+      } else if (item.service_kind === "sample_comparison") {
+        assert(view.includes(zh ? "面料克重" : "Fabric weight"));
+        for (const n of ["418", "392", "425"]) assert(view.includes(n));
+      } else {
+        assert(view.includes(zh ? "演示调用核验" : "Illustrative retrieval check"));
+        assert(!view.includes("Sample demonstration callout verification"));
+      }
+    }
     if (item.locale === "zh-CN") {
       assert(extracted.includes("测试样例"), "zh-CN sample PDF must visibly state test sample badge");
     } else {
