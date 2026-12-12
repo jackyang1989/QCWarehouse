@@ -284,7 +284,7 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
     const { coverage_pct: _previousPercentage, variant_allocations: _previousAllocation, ...pricingSnapshot } = snapshot;
     onSave({
       ...coverage,
-      overlap_mode: unit === "per_test_group" ? "allow_overlap" : overlap,
+      overlap_mode: perItem ? overlap : "allow_overlap",
       coverage_qty: byVariant ? variantTotal : percentage ? Math.min(maxPieces, coverage.coverage_qty) : Number(quantity),
       pricing_snapshot: {
         ...pricingSnapshot,
@@ -325,7 +325,8 @@ function ModuleCoverageForm({ module, coverage, maxPieces, variants, canAuthoriz
       </label>}
       {!byVariant && <label>{percentage ? (zh ? "覆盖比例 (%)" : "Coverage (%)")
         : perItem ? (zh ? "覆盖数量" : "Items covered") : unit === "per_test_group"
-          ? (zh ? "测试组数" : "Functional test groups") : (zh ? "计费数量" : "Billable quantity")}
+          ? (zh ? "测试组数" : "Functional test groups") : unit === "per_carton"
+            ? (zh ? "实际外箱数量" : "Outer cartons") : (zh ? "计费数量" : "Billable quantity")}
         <input type="number" min={percentage ? 0.1 : 1} step={percentage ? 0.1 : 1}
           max={percentage ? 100 : perItem ? maxPieces : 10000}
           value={quantity} required disabled={busy} onChange={event => setQuantity(event.target.value)} />

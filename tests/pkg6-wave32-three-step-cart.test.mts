@@ -173,7 +173,7 @@ before(async () => {
   await reviewerClient.loginWithMfa("reviewer@qcw.test", true);
   await reviewerClient.fetch(`/staff/admin/capabilities/${measurementCapId}/approve`, {}, "POST", 200);
 
-  for (const module of ["M03", "M04", "M06", "M07"]) {
+  for (const module of ["M03", "M04", "M06", "M07", "M08"]) {
     const { body: checks } = await adminClient.fetch(`/staff/admin/knowledge/entities/check_item?module_code=${module}`);
     await reviewerClient.fetch("/staff/admin/knowledge/entities/check_item/batch-publish", {
       ids: checks.items.map((item: { id: string }) => item.id), note: "Isolated visual check procedures",
@@ -1818,5 +1818,206 @@ test("M06 and M07 enforce purchased test groups, per-item options and original e
       "from io import BytesIO; import sys; from pypdf import PdfReader; print(' '.join(p.extract_text() for p in PdfReader(BytesIO(sys.stdin.buffer.read())).pages))",
     ], { input: bytes, encoding: "utf8" });
     assert(pdfText.includes(groupText));
+  }
+});
+
+test("M08 freezes per-item and per-carton purchases and requires subject-specific evidence", async () => {
+  await pool.query("DELETE FROM verification_challenges WHERE target_email::text = ANY($1::text[])",
+    [[customerA.email, "receiving@qcw.test", "inspector@qcw.test"]]);
+  const customer = new Client();
+  const receiver = new Client();
+  const inspector = new Client();
+  await customer.loginWithMfa(customerA.email);
+  await receiver.loginWithMfa("receiving@qcw.test");
+  await inspector.loginWithMfa("inspector@qcw.test");
+  const { rows: [polo] } = await pool.query("SELECT id FROM catalog_product_types WHERE code='polo_shirt'");
+  const { rows: [operator] } = await pool.query("SELECT user_id FROM user_emails WHERE normalized_email='inspector@qcw.test'");
+
+  async function purchase(option: "outer_carton" | "piece_packaging", qty: number) {
+    const { body: { cart } } = await customer.fetch("/me/commerce/carts", {}, "POST", 201);
+    const group = {
+      service_type: "inspection", catalog_product_type_id: polo.id, preset: "custom",
+      structure_answers: { has_buttons: true }, purchased_base_inspection_qty: 1, expected_inbound_qty: 1,
+    };
+    const coverage = { module_code: "M08", coverage_qty: qty, overlap_mode: "allow_overlap", pricing_snapshot: { option_code: option } };
+    if (option === "outer_carton") {
+      const bad = await customer.fetch(`/me/commerce/carts/${cart.id}/service-groups`, { ...group,
+        module_coverages: [{ ...coverage, pricing_snapshot: { option_code: option, coverage_mode: "percentage", coverage_pct: 50 } }],
+      }, "POST", 422);
+      assert.equal(bad.body.error.code, "INVALID_COVERAGE");
+    }
+    await customer.fetch(`/me/commerce/carts/${cart.id}/service-groups`, { ...group, module_coverages: [coverage] }, "POST", 201);
+    const { body: payment } = await customer.fetch(`/cart/${cart.id}/pay`, { channel: "stripe", acknowledgements: {
+      terms_accepted: true, scope_limitations_accepted: true, storage_policy_accepted: true, no_aql_certification_accepted: true,
+    } });
+    const purchaseScope = payment.commercial_snapshot.groups[0].visual_inspections[0];
+    assert.equal(purchaseScope.billing_unit, option === "outer_carton" ? "per_carton" : "per_piece");
+    assert.equal(purchaseScope.purchased_quantity, qty);
+    await customer.fetch(`/checkout/demo/${payment.attempt_id}`, {});
+    const { rows: [line] } = await pool.query("SELECT id,options FROM order_lines WHERE order_id=$1", [payment.order_id]);
+    return { orderId: payment.order_id, lineId: line.id, groupId: line.options.service_group_id };
+  }
+
+  async function receive(org: string, groupId?: string) {
+    const code = `S-${randomUUID().slice(0, 6).toUpperCase()}`;
+    const item = await insertWarehouseItem(org, customerA.userId, code);
+    if (groupId) await pool.query("UPDATE warehouse_items SET service_group_id=$2 WHERE id=$1", [item, groupId]);
+    const { rows: [parcel] } = await pool.query("SELECT p.* FROM packages p JOIN warehouse_items w ON w.package_id=p.id WHERE w.id=$1", [item]);
+    return { item, code, parcel };
+  }
+
+  async function compile(line: Awaited<ReturnType<typeof purchase>>, receipt: Awaited<ReturnType<typeof receive>>) {
+    await receiver.fetch(`/staff/packages/${receipt.parcel.id}/identify`, {
+      revision: receipt.parcel.revision, mode: "same_scope_batch", item_ids: [receipt.item], order_line_id: line.lineId,
+      auto_create_print_job: false, require_label_readback: false,
+    });
+    const { body: { plan } } = await receiver.fetch("/staff/sampling-plans/lock", {
+      order_id: line.orderId, order_line_id: line.lineId, selection_method: "designated_samples",
+      designated_item_ids: [receipt.item], allow_partial_batch: true,
+    }, "POST", 201);
+    const { body: compiled } = await receiver.fetch(`/staff/sampling-plans/${plan.id}/compile`, {});
+    assert.equal(compiled.tasks.length, 1);
+    return { taskId: compiled.tasks[0].id, batchId: compiled.compiled_batch.id };
+  }
+
+  const outer = await purchase("outer_carton", 2);
+  const first = await receive(customerA.orgId, outer.groupId);
+  const second = await receive(customerA.orgId, outer.groupId);
+  const extra = await receive(customerA.orgId, outer.groupId);
+  const unrelated = await receive(customerA.orgId);
+  const foreign = await receive(customerB.orgId);
+  const register = (id: string, status = 201, confirm: boolean = true) => receiver.fetch("/staff/sampling-plans/carton-tasks",
+    { order_line_id: outer.lineId, package_id: id, confirm_outer_carton: confirm }, "POST", status);
+  await register(first.parcel.id, 422, false);
+  for (const receipt of [foreign, unrelated]) {
+    assert.equal((await register(receipt.parcel.id, 409)).body.error.code, "CARTON_SCOPE_MISMATCH");
+  }
+  const [{ body: firstTask }, { body: repeated }] = await Promise.all([
+    register(first.parcel.id), register(first.parcel.id),
+  ]);
+  assert.equal(repeated.id, firstTask.id);
+  const { body: located } = await inspector.fetch(`/staff/inspection-tasks/lookup?code=${first.parcel.code}`);
+  assert.equal(located.task_id, firstTask.id);
+  const { body: secondTask } = await register(second.parcel.id);
+  assert.equal((await register(extra.parcel.id, 409)).body.error.code, "CARTON_SCOPE_EXHAUSTED");
+
+  const piece = await purchase("piece_packaging", 1);
+  const garment = await receive(customerA.orgId);
+  const baseWork = await compile(outer, first);
+  const pieceWork = await compile(piece, garment);
+  const freeze = (lineId: string, expected: number, batchId?: string) => inspector.fetch("/staff/reports/business/freeze",
+    { order_line_id: lineId, report_kind: "product_inspection", ...(batchId ? { compiled_batch_id: batchId } : {}) }, "POST", expected);
+
+  async function open(taskId: string) {
+    const path = `/staff/inspection-tasks/${taskId}`;
+    const { body: detail } = await inspector.fetch(path);
+    const { body: started } = await inspector.fetch(`${path}/start`, { revision: detail.revision });
+    return { path, detail, revision: started.revision };
+  }
+
+  async function photo(work: Awaited<ReturnType<typeof open>>, refs: { item?: string; parcel?: string }, component = "main", shot?: string) {
+    const id = randomUUID();
+    await pool.query(`INSERT INTO media_assets(id,org_id,order_id,item_id,package_id,task_id,kind,object_key,mime,size_bytes,sha256,status,uploaded_by,component,shot_code)
+      VALUES($1,$2,$3,$4,$5,$6,'shot',$7,'image/jpeg',1024,$8,'ready',$9,$10,$11)`,
+    [id, customerA.orgId, work.detail.order_id, refs.item ?? null, refs.parcel ?? null, work.detail.id,
+      `m08-test/${id}.jpg`, sha256(id), operator.user_id, component, shot ?? null]);
+    return id;
+  }
+
+  function observation(check: any, details?: unknown, evidenceIds?: string[]) {
+    return { item_key: check.key, component: check.component ?? "main", attempt: 1, method: check.method,
+      status: "RECORDED", is_final: true, typed_value: check.type === "boolean" ? true : "Observed and recorded during the check.",
+      ...(details ? { details } : {}), ...(evidenceIds ? { evidence_ids: evidenceIds } : {}) };
+  }
+
+  async function save(work: Awaited<ReturnType<typeof open>>, results: unknown[], expected = 200) {
+    const response = await inspector.fetch(`${work.path}/results`, { revision: work.revision, results }, "PUT", expected);
+    if (expected === 200) work.revision = response.body.revision;
+    return response.body;
+  }
+
+  async function submit(work: Awaited<ReturnType<typeof open>>, status: number) {
+    return inspector.fetch(`${work.path}/submit`, { revision: work.revision }, "POST", status);
+  }
+
+  async function productResults(work: Awaited<ReturnType<typeof open>>, item: string) {
+    for (const shot of work.detail.content.shots) {
+      if (shot.required) await photo(work, { item }, shot.component ?? "main", shot.code);
+    }
+    return Promise.all(work.detail.content.checks.filter((c: any) => !c.visual_input).map(async (check: any) =>
+      observation(check, undefined, check.evidence ? [await photo(work, { item }, check.component ?? "main")] : undefined)));
+  }
+
+  const base = await open(baseWork.taskId);
+  assert.equal(base.detail.item_id, first.item);
+  assert.deepEqual(base.detail.compiled_modules, ["base_inspection"]);
+  assert(!base.detail.content.checks.some((check: any) => check.key.startsWith("CHK_M08")));
+  await save(base, await productResults(base, first.item));
+  await submit(base, 200);
+  await freeze(outer.lineId, 422);
+  await freeze(outer.lineId, 422, baseWork.batchId);
+
+  const firstWork = await open(firstTask.id);
+  const secondWork = await open(secondTask.id);
+  assert.equal(firstWork.detail.carton_code, first.parcel.code);
+  assert.deepEqual(firstWork.detail.content.checks.map((check: any) => check.key), ["CHK_M08_MASTER_CARTON_CHECK"]);
+  const cartonCheck = firstWork.detail.content.checks[0];
+  const cartonResult = { carton_observation: { shipping_mark: "LOT-A", packed_quantity: 1, condition: "wet" } };
+  await submit(firstWork, 409);
+  assert.equal((await save(firstWork, [observation(cartonCheck, { carton_observation: { shipping_mark: "LOT-A" } })], 422)).error.code, "RESULT_INVALID");
+  await save(firstWork, [observation(cartonCheck, cartonResult)]);
+  await submit(firstWork, 409);
+  const wrongPhoto = await photo(firstWork, { parcel: second.parcel.id });
+  assert.equal((await save(firstWork, [observation(cartonCheck, cartonResult, [wrongPhoto])], 409)).error.code, "EVIDENCE_MISMATCH");
+  const firstPhoto = await photo(firstWork, { parcel: first.parcel.id });
+  await save(firstWork, [observation(cartonCheck, cartonResult, [firstPhoto])]);
+  await submit(firstWork, 200);
+  await freeze(outer.lineId, 422);
+  const secondPhoto = await photo(secondWork, { parcel: second.parcel.id });
+  await save(secondWork, [observation(cartonCheck, { carton_observation: { shipping_mark: "LOT-B", packed_quantity: 1, condition: "intact" } }, [secondPhoto])]);
+  await submit(secondWork, 200);
+
+  const individual = await open(pieceWork.taskId);
+  const pieceCheck = individual.detail.content.checks.find((check: any) => check.visual_input === "piece_packaging");
+  assert.equal(pieceCheck.key, "CHK_M08_PIECE_PACKAGING");
+  const pieces = { piece_packaging: { folding: "Folded", protection: "Paper", polybag: "Vented", label: "SKU-1", accessories: "None observed" } };
+  await save(individual, [...await productResults(individual, garment.item), observation(pieceCheck, pieces)]);
+  await submit(individual, 409);
+  const piecePhoto = await photo(individual, { item: garment.item });
+  await save(individual, [observation(pieceCheck, pieces, [piecePhoto])]);
+  await submit(individual, 200);
+
+  const { body: outerReport } = await freeze(outer.lineId, 201);
+  const outerFacts = outerReport.fact_version.facts;
+  const expectedPhotos = new Map([[first.parcel.code, firstPhoto], [second.parcel.code, secondPhoto]]);
+  assert.equal(outerFacts.sampling_disclosure.selected_for_inspection_qty, 1);
+  assert.equal(outerFacts.visual_observations.length, 2);
+  for (const entry of outerFacts.visual_observations) {
+    const evidence = expectedPhotos.get(entry.carton_code);
+    assert(evidence);
+    assert.equal(entry.billing_unit, "per_carton");
+    assert.deepEqual(entry.photos, [{ evidence_id: evidence, original_sha256: sha256(evidence) }]);
+  }
+  const { body: pieceReport } = await freeze(piece.lineId, 201, pieceWork.batchId);
+  const pieceFacts = pieceReport.fact_version.facts;
+  assert.equal(pieceFacts.visual_observations[0].billing_unit, "per_piece");
+  assert.equal(pieceFacts.visual_observations[0].photos[0].original_sha256, sha256(piecePhoto));
+  assert.deepEqual(pieceFacts.visual_observations[0].piece_packaging, pieces.piece_packaging);
+
+  const { getDefaultReportTemplateSpecs } = await import("../packages/core/report-templates");
+  const { buildCanonicalRenderDocument, renderReportHtml } = await import("../packages/core/report-renderer");
+  const template = getDefaultReportTemplateSpecs().find(spec => spec.template_kind === "product_inspection")!;
+  for (const locale of ["zh-CN", "en-US"] as const) {
+    const render = (facts: any) => {
+      const { document, source_document_hash } = buildCanonicalRenderDocument({
+        template: { ...template, version_id: randomUUID(), version_no: 1, semantic_version: "m08-test", config_hash: sha256("m08-test") },
+        locale, facts, factVersionId: randomUUID(), factVersion: 1, factHash: sha256(JSON.stringify(facts)), isTestSample: true,
+      });
+      return renderReportHtml(document, source_document_hash).html;
+    };
+    const outerHtml = render(outerFacts);
+    assert(outerHtml.includes(first.parcel.code) && outerHtml.includes(second.parcel.code) && outerHtml.includes("LOT-A"));
+    const pieceHtml = render(pieceFacts);
+    assert(pieceHtml.includes(garment.code) && pieceHtml.includes("SKU-1"));
   }
 });

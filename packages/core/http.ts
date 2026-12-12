@@ -1,3 +1,4 @@
+import { createCartonInspection, createCartonInspectionSchema } from "./carton-inspection";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import Ajv2020 from "ajv/dist/2020";
@@ -4770,6 +4771,9 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   if(method==="POST" && path==="/staff/sampling-plans/lock") {
     return extraWrite(req,path,actor,lockSamplingPlanSchema,(db,a,b)=>lockSamplingPlan(db,a,b),201);
+  }
+  if(method==="POST" && path==="/staff/sampling-plans/carton-tasks") {
+    return extraWrite(req,path,actor,createCartonInspectionSchema,createCartonInspection,201);
   }
   const sampDetailRoute=path.match(/^\/staff\/sampling-plans\/([a-f0-9-]{36})$/i);
   if(method==="GET" && sampDetailRoute) {

@@ -525,6 +525,11 @@ export function calculateUnifiedQuote(
       guard(sel.coverage_mode !== "percentage", "INVALID_COVERAGE", "Enter the number of functional test groups directly.", 422);
     }
 
+    if (sel.module_code === "M08" && effectiveBillingUnit === "per_carton") {
+      guard(sel.coverage_mode !== "percentage", "INVALID_COVERAGE",
+        "Enter the number of outer cartons directly.", 422);
+    }
+
     let resolvedQty: number;
     let covDisclosure: string | undefined;
     if (sel.coverage_mode === "percentage") {

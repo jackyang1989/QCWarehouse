@@ -743,6 +743,7 @@ async function resolveRemainingModuleCoverages(
       remainingFunctionalTestGroups = Array.from({ length: cov.coverage_qty }, (_, index) => index + 1).filter(group => !usedGroups.has(group));
       continue;
     }
+    if (cov.module_code === "M08" && cov.billing_unit === "per_carton") continue;
     guard(
       cov.coverage_qty <= purchasedBaseQty,
       "SAMPLING_EXCEEDS_PURCHASED_SCOPE",
@@ -2539,7 +2540,8 @@ export async function listStaffQueue(db: DB, actor: Actor, rawQuery: unknown) {
               t.warehouse_id, t.required_skill_code, t.compiled_batch_id, t.compiled_modules, t.functional_test_groups,
               t.required_device_roles, t.calibration_verified, t.batch_sla_due_at,
               o.id AS order_id, o.public_no AS order_public_no, o.state AS order_state,
-              st.code AS service_type, c.slug AS category_code, wi.code AS item_code, p.code AS package_code
+              st.code AS service_type, c.slug AS category_code, COALESCE(wi.code, carton.code) AS item_code,
+              COALESCE(p.code, carton.code) AS package_code, t.carton_package_id
        FROM inspection_tasks t
        JOIN order_lines ol ON ol.id = t.order_line_id
        JOIN orders o ON o.id = ol.order_id
@@ -2549,6 +2551,7 @@ export async function listStaffQueue(db: DB, actor: Actor, rawQuery: unknown) {
        LEFT JOIN order_line_item_links olil ON olil.id = t.assignment_id
        LEFT JOIN warehouse_items wi ON wi.id = olil.item_id
        LEFT JOIN packages p ON p.id = wi.package_id
+       LEFT JOIN packages carton ON carton.id = t.carton_package_id
        WHERE t.state <> 'VOID'
          AND ($1::uuid IS NULL OR COALESCE(t.warehouse_id, p.warehouse_id) = $1)
          AND ($2::uuid[] IS NULL OR COALESCE(t.warehouse_id, p.warehouse_id) IS NULL OR COALESCE(t.warehouse_id, p.warehouse_id) = ANY($2::uuid[]))

@@ -642,6 +642,10 @@ export async function validateServiceGroupEligibility(
       guard(cov.pricing_snapshot?.coverage_mode !== "percentage" && cov.overlap_mode === "allow_overlap",
         "INVALID_COVERAGE", "Functional test groups use an exact group count and may share an inspected item.", 422);
     }
+    if (cov.module_code === "M08" && effUnit === "per_carton") {
+      guard(cov.pricing_snapshot?.coverage_mode !== "percentage" && cov.overlap_mode === "allow_overlap",
+        "INVALID_COVERAGE", "Outer cartons use an exact carton count without product sample allocation.", 422);
+    }
     if (cov.pricing_snapshot?.variant_allocations !== undefined) {
       const allocations = validateVariantAllocations(cov.pricing_snapshot.variant_allocations, variants, cov.coverage_qty,
         Boolean(perUnit && reqOpt && cov.module_code !== "M01" && input.service_type === "inspection" &&

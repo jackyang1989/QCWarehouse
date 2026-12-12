@@ -2,10 +2,14 @@
 
 import { useState } from "react";
 import { Action, Empty, ErrorBlock, Field, Form, Panel, request, Select, Table, Tag, text, useLoad, type Row } from "./ui";
+import { useLocale } from "./locale-context";
 import { StatusBanner } from "./admin-labels";
 import type { Actor } from "../packages/core/common";
 
 export function WarehouseSamplingSection({ packageId, actor }: { packageId: string; actor: Actor }) {
+  const { locale } = useLocale();
+  const zh = locale === "zh-CN";
+  const [cartonTask, setCartonTask] = useState<Row | null>(null);
   const ctxLoad = useLoad(packageId ? `/staff/sampling-plans/context?package_id=${packageId}` : null);
   const [selectedOrderLineId, setSelectedOrderLineId] = useState("");
   const [previewData, setPreviewData] = useState<Row | null>(null);
@@ -13,7 +17,7 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
   const [samplingMsg, setSamplingMsg] = useState("");
   const [samplingErr, setSamplingErr] = useState("");
 
-  const canWrite = actor.roles.some((r) => ["receiver", "warehouse_admin"].includes(r));
+  const canWrite = actor.roles.some((r) => ["receiver", "warehouse_admin", "super_admin"].includes(r));
   const lines: Row[] = (ctxLoad.data as Row | undefined)?.lines ?? [];
   const activeLine = lines.find((l) => l.order_line_id === selectedOrderLineId) ?? lines[0] ?? null;
 
@@ -67,6 +71,7 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
                   onClick={() => {
                     setSelectedOrderLineId(String(ln.order_line_id));
                     setPreviewData(null);
+                    setCartonTask(null);
                     setSamplingErr("");
                   }}
                 >
@@ -85,6 +90,17 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
             ])}
           />
 
+          {canWrite && activeLine?.module_coverages?.some((m: Row) => m.module_code === "M08" && m.billing_unit === "per_carton") &&
+            <Form idempotent label={zh ? "创建外箱检查任务" : "Create carton inspection task"} run={async (_fields, key) => {
+              setCartonTask(await request("/staff/sampling-plans/carton-tasks", "POST", {
+                package_id: packageId, order_line_id: activeLine.order_line_id, confirm_outer_carton: true,
+              }, key) as Row);
+            }}>
+              <label className="check"><input type="checkbox" name="confirm_outer_carton" required /> {zh ? "确认当前入仓包裹是实际待检外箱" : "Confirm this receipt is the physical outer carton to inspect"}</label>
+              {cartonTask && <a href={`/wh/inspect/${cartonTask.id}`} className="button sm">
+                {zh ? "打开外箱检查" : "Open carton inspection"} · {cartonTask.carton_code}
+              </a>}
+            </Form>}
           {activeLine && canWrite && (
             <div className="grid cols2" style={{ marginTop: 14, alignItems: "start" }}>
               <Form

@@ -659,20 +659,22 @@ function buildOrderLinePayload(
     sampling_strategy: String(grp.sampling_strategy ?? "full"),
     sampling_plan: grp.sampling_plan ?? {},
     ...(expectedLines.length ? { expected_lines: expectedLines } : {}),
-    module_coverages: (grp.module_coverages as any[]).map((mc) => ({
-      module_code: mc.module_code,
-      coverage_qty: Number(mc.coverage_qty),
-      overlap_mode: mc.overlap_mode,
-      unit_cents: Number(mc.unit_cents ?? 0),
-      subtotal_cents: Number(mc.subtotal_cents ?? 0),
-      ...(typeof mc.pricing_snapshot?.option_code === "string" ? { option_code: mc.pricing_snapshot.option_code } : {}),
-      ...(summaryGroup.visual_inspections?.find(scope => scope.module_code === mc.module_code)?.billing_unit === "per_test_group"
-        ? { billing_unit: "per_test_group" } : {}),
-      ...(scopedCoverages.has(mc.module_code) ? {
-        option_code: scopedCoverages.get(mc.module_code)!.option_code,
-        variant_allocations: scopedCoverages.get(mc.module_code)!.allocations,
-      } : {}),
-    })),
+    module_coverages: (grp.module_coverages as any[]).map((mc) => {
+      const billingUnit = summaryGroup.visual_inspections?.find(scope => scope.module_code === mc.module_code)?.billing_unit;
+      return {
+        module_code: mc.module_code,
+        coverage_qty: Number(mc.coverage_qty),
+        overlap_mode: mc.overlap_mode,
+        unit_cents: Number(mc.unit_cents ?? 0),
+        subtotal_cents: Number(mc.subtotal_cents ?? 0),
+        ...(typeof mc.pricing_snapshot?.option_code === "string" ? { option_code: mc.pricing_snapshot.option_code } : {}),
+        ...(billingUnit === "per_test_group" || billingUnit === "per_carton" ? { billing_unit: billingUnit } : {}),
+        ...(scopedCoverages.has(mc.module_code) ? {
+          option_code: scopedCoverages.get(mc.module_code)!.option_code,
+          variant_allocations: scopedCoverages.get(mc.module_code)!.allocations,
+        } : {}),
+      };
+    }),
     ...(grp.optional_sku_ref ? { optional_sku_ref: grp.optional_sku_ref } : {}),
     ...(grp.optional_supplier_alias ? { optional_supplier_alias: grp.optional_supplier_alias } : {}),
     ...(grp.optional_po_ref ? { optional_po_ref: grp.optional_po_ref } : {}),

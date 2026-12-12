@@ -92,6 +92,14 @@ function formatStateLabel(state: string): string {
   return map[state] ?? state;
 }
 
+const piecePackagingFields = [
+  ["folding", "折叠方式", "Folding method"],
+  ["protection", "防护包装", "Protective packaging"],
+  ["polybag", "透明袋、透气孔和警示", "Polybag, ventilation and warnings"],
+  ["label", "包装标签与条码", "Packaging label and barcode"],
+  ["accessories", "随包配件", "Enclosed accessories"],
+] as const;
+
 export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; actor: Row }) {
   const { locale } = useLocale();
   const { data, error, reload } = useLoad(`/staff/inspection-tasks/${id}`);
@@ -342,6 +350,19 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
           cycles: cycles === undefined ? undefined : Number(cycles) };
       }
 
+      if (status === "RECORDED" && chk.visual_input === "piece_packaging") {
+        details.piece_packaging = Object.fromEntries(piecePackagingFields.map(([key]) =>
+          [key, visual[key] ?? previous?.details?.piece_packaging?.[key]],
+        ));
+      }
+      if (status === "RECORDED" && chk.visual_input === "carton_observation") {
+        const last = previous?.details?.carton_observation;
+        const quantity = visual.packed_quantity ?? last?.packed_quantity;
+        details.carton_observation = { shipping_mark: visual.shipping_mark ?? last?.shipping_mark,
+          packed_quantity: quantity === "" || quantity === undefined ? undefined : Number(quantity),
+          condition: visual.condition ?? last?.condition };
+      }
+
       const itemPayload: Record<string, unknown> = {
         item_key: chk.key,
         component: compId,
@@ -389,7 +410,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
       <div className="panel" style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <div>
           <h1 style={{ margin: 0 }}>
-            专业三栏质检台 · <span className="code">{data.public_no}</span> · {data.item_code ?? data.service_title}
+            {data.carton_package_id ? (locale === "zh-CN" ? "入仓外箱检查" : "Received carton inspection") : "专业三栏质检台"} · <span className="code">{data.public_no}</span> · {data.item_code ?? data.service_title}
           </h1>
           <div className="small muted" style={{ marginTop: 4 }}>
             收件码 <span className="code">{data.receiving_code ?? "—"}</span> · 库位{" "}
@@ -408,9 +429,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
           <Tag tone={data.state === "IN_PROGRESS" ? "blue" : data.state === "SUBMITTED" ? "green" : "yellow"}>
             {formatStateLabel(String(data.state))}
           </Tag>
-          <Tag tone={summary.fail > 0 ? "red" : summary.warning > 0 ? "yellow" : "green"}>
+          {!data.carton_package_id && <Tag tone={summary.fail > 0 ? "red" : summary.warning > 0 ? "yellow" : "green"}>
             量测点 {summary.recorded}/{summary.total} · 通过 {summary.pass} · 预警 {summary.warning} · 超差 {summary.fail}
-          </Tag>
+          </Tag>}
           {canStart && (
             <Action
               primary
@@ -918,7 +939,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                         {c.method_zh && <p className="small muted">{locale === "zh-CN" ? c.method_zh : c.method}</p>}
                         {c.additional_method && <p className="small muted">{locale === "zh-CN" ? c.additional_method.zh : c.additional_method.en}</p>}
                         {c.visual_input === "color_conditions" && colorLighting && <p className="small muted">{colorLighting}</p>}
-                        {visualCheck && <p className="small muted">{locale === "zh-CN" ? c.limit_zh : c.limit_en} · {locale === "zh-CN" ? "必须附实物原件照片" : "Original item photo required"}</p>}
+                        {visualCheck && <p className="small muted">{locale === "zh-CN" ? c.limit_zh : c.limit_en} · {data.carton_package_id
+                          ? (locale === "zh-CN" ? "必须附本箱原件照片" : "Original photo of this carton required")
+                          : (locale === "zh-CN" ? "必须附实物原件照片" : "Original item photo required")}</p>}
                         {pointState && (
                           <div className="small muted" style={{ marginTop: 4 }}>
                             目标：{pointState.target_value ?? "仅记录实测"} · 范围：[{pointState.min ?? "—"} ~ {pointState.max ?? "—"}] ·{" "}
@@ -1008,6 +1031,35 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                 <input type="number" min={c.minimum_cycles} step="1"
                                   value={visualDraft.cycles ?? latestResult?.details?.functional_test?.cycles ?? ""}
                                   onChange={e => updateVisual("cycles", e.target.value)} />
+                              </label>
+                            </div>}
+                            {currentStatus === "RECORDED" && c.visual_input === "piece_packaging" && <div className="form grid">
+                              {piecePackagingFields.map(([key, labelZh, labelEn]) => <label key={key}>
+                                {locale === "zh-CN" ? labelZh : labelEn}
+                                <input maxLength={240} value={visualDraft[key] ?? latestResult?.details?.piece_packaging?.[key] ?? ""}
+                                  onChange={e => updateVisual(key, e.target.value)} />
+                              </label>)}
+                            </div>}
+                            {currentStatus === "RECORDED" && c.visual_input === "carton_observation" && <div className="form grid">
+                              <label>{locale === "zh-CN" ? "实际箱唛（无箱唛请注明）" : "Shipping marks (record if absent)"}
+                                <input maxLength={240} value={visualDraft.shipping_mark ?? latestResult?.details?.carton_observation?.shipping_mark ?? ""}
+                                  onChange={e => updateVisual("shipping_mark", e.target.value)} />
+                              </label>
+                              <label>{locale === "zh-CN" ? "实际装箱件数" : "Actual packed quantity"}
+                                <input type="number" min={0} step={1}
+                                  value={visualDraft.packed_quantity ?? latestResult?.details?.carton_observation?.packed_quantity ?? ""}
+                                  onChange={e => updateVisual("packed_quantity", e.target.value)} />
+                              </label>
+                              <label>{locale === "zh-CN" ? "外箱状态" : "Carton condition"}
+                                <select value={visualDraft.condition ?? latestResult?.details?.carton_observation?.condition ?? ""}
+                                  onChange={e => updateVisual("condition", e.target.value)}>
+                                  <option value="">{locale === "zh-CN" ? "选择实际箱况" : "Select observed condition"}</option>
+                                  <option value="intact">{locale === "zh-CN" ? "完好" : "Intact"}</option>
+                                  <option value="crushed">{locale === "zh-CN" ? "受压" : "Crushed"}</option>
+                                  <option value="torn">{locale === "zh-CN" ? "破损" : "Torn"}</option>
+                                  <option value="wet">{locale === "zh-CN" ? "受潮" : "Wet"}</option>
+                                  <option value="other">{locale === "zh-CN" ? "其他（在观察结果中描述）" : "Other (describe in findings)"}</option>
+                                </select>
                               </label>
                             </div>}
                             {currentStatus === "OBSERVED_ISSUE" && (

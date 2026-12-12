@@ -6,7 +6,7 @@ import { assertAllowedWording, evaluateCompleteness } from "./inspection";
 import { purchasedMeasurement } from "./measurement-execution";
 import { convertMeasurementUnit } from "./measurement-units";
 import { purchasedWeighing } from "./weighing-execution";
-import { assignedVisualInspections, loadVisualPhotos, purchasedVisualInspections } from "./visual-inspection-execution";
+import { assignedVisualInspections, loadVisualPhotos, purchasedCartonInspection, purchasedVisualInspections } from "./visual-inspection-execution";
 import { getStudioLightDescription } from "./global-config-inventory";
 import { resolveTaskWarehouseId } from "./inspection-workbench";
 import { assertWarehouseAccess } from "./label-templates";
@@ -733,6 +733,9 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   );
   await assertWarehouseAccess(db, actor, warehouseId);
 
+  const cartonQuantity = line.commerce_cart_id ? purchasedCartonInspection(line.attributes)?.purchased_quantity : undefined;
+  guard(cartonQuantity === undefined || !batch, "REPORT_FACTS_INCOMPLETE",
+    "Freeze the entire order line to include the purchased outer carton inspections.", 422);
   const resolvedServiceGroupId = input.service_group_id ?? batch?.service_group_id ?? null;
   if (resolvedServiceGroupId) {
     const sg = (
@@ -868,27 +871,32 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       compiled_batch_id: string | null;
       compiled_modules: string[];
       functional_test_groups: number[];
+      carton_package_id: string | null;
+      carton_code: string | null;
+      warehouse_id: string | null;
       warehouse_item_id: string | null;
       item_code: string | null;
       declared_fields: Record<string, unknown> | null;
     }>(
       batch
         ? `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.state,
-                  t.compiled_batch_id, t.compiled_modules, t.functional_test_groups,
+                  t.compiled_batch_id, t.compiled_modules, t.functional_test_groups, t.carton_package_id, carton.code AS carton_code, t.warehouse_id,
                   a.item_id AS warehouse_item_id, wi.code AS item_code, e.declared_fields
            FROM inspection_tasks t
            LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
            LEFT JOIN expected_items e ON e.id = a.expected_item_id
            LEFT JOIN warehouse_items wi ON wi.id = a.item_id
+           LEFT JOIN packages carton ON carton.id = t.carton_package_id
            WHERE t.order_line_id = $1 AND t.compiled_batch_id = $2 AND t.state <> 'VOID'
            ORDER BY wi.code ASC NULLS LAST, t.id ASC`
         : `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.state,
-                  t.compiled_batch_id, t.compiled_modules, t.functional_test_groups,
+                  t.compiled_batch_id, t.compiled_modules, t.functional_test_groups, t.carton_package_id, carton.code AS carton_code, t.warehouse_id,
                   a.item_id AS warehouse_item_id, wi.code AS item_code, e.declared_fields
            FROM inspection_tasks t
            LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
            LEFT JOIN expected_items e ON e.id = a.expected_item_id
            LEFT JOIN warehouse_items wi ON wi.id = a.item_id
+           LEFT JOIN packages carton ON carton.id = t.carton_package_id
            WHERE t.order_line_id = $1 AND t.state <> 'VOID'
            ORDER BY wi.code ASC NULLS LAST, t.id ASC`,
       batch ? [line.id, batch.id] : [line.id],
@@ -904,6 +912,11 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   const scopedMeasurement = line.commerce_cart_id ? purchasedMeasurement(line.attributes) : undefined;
   const scopedWeighing = line.commerce_cart_id ? purchasedWeighing(line.attributes) : undefined;
   const scopedVisual = line.commerce_cart_id ? purchasedVisualInspections(line.attributes) : [];
+  const cartonCodesByTask = new Map(tasks.flatMap(task => task.carton_code ? [[task.id, task.carton_code] as const] : []));
+  if (!batch && cartonQuantity !== undefined) {
+    guard(cartonCodesByTask.size === cartonQuantity && tasks.some(task => !task.carton_package_id),
+      "REPORT_FACTS_INCOMPLETE", "Submit the product inspections and every purchased outer carton before freezing the full report.", 422);
+  }
   const purchasedGroups = scopedVisual.find(scope => scope.billing_unit === "per_test_group")?.purchased_quantity;
   if (purchasedGroups !== undefined) {
     const groups = tasks.flatMap(task => task.functional_test_groups);
@@ -912,7 +925,8 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   }
   if (scopedMeasurement || scopedWeighing || scopedVisual.length) {
     for (const task of tasks) {
-      guard(["SUBMITTED", "QA_APPROVED"].includes(task.state) && ((!scopedWeighing && !scopedVisual.length) || task.compiled_batch_id), "REPORT_FACTS_INCOMPLETE",
+      if (task.carton_package_id) await assertWarehouseAccess(db, actor, task.warehouse_id);
+      guard(["SUBMITTED", "QA_APPROVED"].includes(task.state) && ((!scopedWeighing && !scopedVisual.length) || task.compiled_batch_id || task.carton_package_id), "REPORT_FACTS_INCOMPLETE",
         "Compile and submit each applicable inspection task before freezing its purchased checks.", 422);
       const completion = await evaluateCompleteness(db, {
         ...task, content: line.template_content, line_attributes: line.attributes, commerce_cart_id: line.commerce_cart_id,
@@ -960,6 +974,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   const visualPhotos = await loadVisualPhotos(db, visualRows.map(({ row }) => row.id));
   const visualObservations = visualRows.map(({ row, scope, check }) => ({
     result_id: row.id, task_id: row.task_id, component: row.component, module_code: scope.module_code,
+    ...(scope.billing_unit === "per_carton" ? { carton_code: cartonCodesByTask.get(row.task_id) } : {}),
     check_key: check.key, label_en: check.label, label_zh: check.zh,
     method_en: check.method, method_zh: check.method_zh, limit_en: check.limit_en, limit_zh: check.limit_zh,
     ...(check.additional_method ? { additional_method: check.additional_method } : {}),
@@ -1632,8 +1647,9 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     }));
 
   const declaredQty = samplingPlan?.expected_inbound_qty ?? line.quantity;
-  const arrivedQty = samplingPlan?.arrived_physical_qty ?? Math.max(inspectedItemCodes.length, tasks.length);
-  const identifiedQty = samplingPlan?.identified_ready_qty ?? Math.max(inspectedItemCodes.length, tasks.length);
+  const productTaskCount = tasks.length - cartonCodesByTask.size;
+  const arrivedQty = samplingPlan?.arrived_physical_qty ?? Math.max(inspectedItemCodes.length, productTaskCount);
+  const identifiedQty = samplingPlan?.identified_ready_qty ?? Math.max(inspectedItemCodes.length, productTaskCount);
   const selectedQty = samplingPlan?.selected_qty ?? inspectedItemCodes.length;
   const uninspectedQty = samplingPlan?.uninspected_qty ?? uninspectedCustodyItems.length;
 
@@ -1680,6 +1696,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       state: t.state,
       warehouse_item_id: t.warehouse_item_id,
       item_code: t.item_code,
+      ...(t.carton_code ? { carton_code: t.carton_code } : {}),
       group_id: t.group_id,
       compiled_modules: [...(t.compiled_modules ?? [])].sort(),
       ...(t.functional_test_groups.length ? { functional_test_groups: t.functional_test_groups } : {}),

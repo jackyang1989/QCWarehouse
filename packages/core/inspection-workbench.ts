@@ -12,7 +12,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export async function resolveTaskWarehouseId(db: DB, taskId: string): Promise<string | null> {
   const row = (
     await db.query<{ warehouse_id: string | null }>(
-      `SELECT COALESCE(sl.warehouse_id, sl_pkg.warehouse_id, osc.warehouse_id) AS warehouse_id
+      `SELECT CASE WHEN t.carton_package_id IS NOT NULL THEN t.warehouse_id ELSE COALESCE(sl.warehouse_id, sl_pkg.warehouse_id, osc.warehouse_id) END AS warehouse_id
        FROM inspection_tasks t
        JOIN order_lines l ON l.id = t.order_line_id
        LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
@@ -54,6 +54,10 @@ export async function resolveOrderWarehouseIds(db: DB, orderId: string): Promise
        LEFT JOIN packages pkg ON pkg.id = w.package_id
        LEFT JOIN storage_locations sl_pkg ON sl_pkg.id = pkg.location_id
        WHERE l.order_id = $1 AND sl_pkg.warehouse_id IS NOT NULL
+       UNION
+       SELECT t.warehouse_id AS w_id
+       FROM inspection_tasks t JOIN order_lines l ON l.id=t.order_line_id
+       WHERE l.order_id = $1 AND t.carton_package_id IS NOT NULL AND t.state <> 'VOID' AND t.warehouse_id IS NOT NULL
        UNION
        SELECT warehouse_id AS w_id
        FROM order_sla_commitments
@@ -861,8 +865,8 @@ export async function getOrderInspectionWorkbenchIndex(db: DB, actor: Actor, ord
     await db.query<Record<string, unknown>>(
       `SELECT t.id, t.state, t.revision, t.order_line_id, t.assignee_id, u.display_name AS assignee_name,
               t.group_id, t.active_camera_preset_code, t.workbench_autosave_at, t.last_sync_client_seq,
-              w.id AS item_id, w.code AS item_code, w.actual_attributes,
-              sl.code AS location_code, pkg.code AS package_code,
+              w.id AS item_id, COALESCE(w.code, carton.code) AS item_code, w.actual_attributes, t.carton_package_id,
+              sl.code AS location_code, COALESCE(pkg.code, carton.code) AS package_code,
               e.id AS expected_item_id, e.position AS expected_position, e.declared_fields,
               so.title AS service_title, st.code AS service_code,
               (SELECT count(DISTINCT (ir.item_key, ir.component))::int FROM inspection_results ir WHERE ir.task_id = t.id) AS done_count,
@@ -883,6 +887,7 @@ export async function getOrderInspectionWorkbenchIndex(db: DB, actor: Actor, ord
        LEFT JOIN packages pkg ON pkg.id = w.package_id
        LEFT JOIN storage_locations sl ON sl.id = w.location_id
        LEFT JOIN expected_items e ON e.id = a.expected_item_id
+       LEFT JOIN packages carton ON carton.id = t.carton_package_id
        WHERE l.order_id = $1 AND t.state <> 'VOID'
        ORDER BY l.id, e.position NULLS LAST, w.code NULLS LAST, t.id`,
       [orderRow.id],

@@ -16,7 +16,7 @@ import { resolvePublishedMeasurementForProductType } from "./measurement-templat
 import { purchasedMeasurement } from "./measurement-execution";
 import { convertMeasurementUnit } from "./measurement-units";
 import { assertWeighingEquipment, purchasedWeighing } from "./weighing-execution";
-import { assignedVisualInspections, loadVisualPhotos, purchasedVisualInspections, visualResultDetails } from "./visual-inspection-execution";
+import { assignedVisualInspections, loadVisualPhotos, purchasedCartonInspection, purchasedVisualInspections, visualResultDetails } from "./visual-inspection-execution";
 import { staffAccess } from "./staff-access";
 import { sampleCodePattern } from "./portal-routes";
 import { assertItemsOutsideQuarantine } from "./storage";
@@ -176,26 +176,33 @@ async function lockedTask(db:DB,id:string) {
   const initial=await one(db,`select l.org_id from inspection_tasks t join order_lines l on l.id=t.order_line_id where t.id=$1`,[id]);
   await lock(db,"org:"+initial.org_id);
   return one(db,`select t.*,l.org_id,l.order_id,l.options line_options,l.attributes line_attributes,v.content,o.state order_state,o.commerce_cart_id,
-    e.declared_fields,a.item_id task_item_id
+    e.declared_fields,a.item_id task_item_id,carton.code carton_code
     from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id
     join template_versions v on v.id=t.template_version_id
     left join order_line_item_links a on a.id=t.assignment_id
     left join expected_items e on e.id=a.expected_item_id
+    left join packages carton on carton.id=t.carton_package_id
     where t.id=$1 for update of t,o`,[id]);
 }
 
-type TaskModuleScope = { commerce_cart_id?: unknown; line_attributes?: unknown; compiled_modules?: unknown; functional_test_groups?: number[] };
+type TaskModuleScope = { commerce_cart_id?: unknown; line_attributes?: unknown; compiled_modules?: unknown; functional_test_groups?: number[]; carton_package_id?: string | null };
 
 function taskHasDimensionalChecks(task: TaskModuleScope) {
+  if (task.carton_package_id) return false;
   if (!task.commerce_cart_id || (purchasedWeighing(task.line_attributes) === undefined && !purchasedMeasurement(task.line_attributes))) return true;
   return Array.isArray(task.compiled_modules) && task.compiled_modules.includes("M02");
 }
 
-function executionTemplate(task: TaskModuleScope & { content?: unknown }) {
+function executionTemplate(task: TaskModuleScope & { content?: unknown }): z.infer<typeof templateSchema> {
   const template = templateSchema.parse(task.content);
   const purchase = task.commerce_cart_id ? purchasedMeasurement(task.line_attributes) : undefined;
   const weighing = task.commerce_cart_id ? purchasedWeighing(task.line_attributes) : undefined;
   const visual = assignedVisualInspections(task);
+  if (task.carton_package_id) {
+    guard(visual.length && visual.every(scope => scope.checks.length), "VISUAL_SCOPE_UNAVAILABLE",
+      "This carton task does not have a frozen purchased inspection.", 409);
+    return { ...template, checks: visual.flatMap(scope => scope.checks), shots: [], order_shots: [] };
+  }
   if (!purchase && weighing === undefined && !visual.length) return template;
   const dimensional = taskHasDimensionalChecks(task);
   const checks = template.checks.filter(check =>
@@ -220,7 +227,8 @@ function executionTemplate(task: TaskModuleScope & { content?: unknown }) {
   return { ...template, checks };
 }
 
-async function components(db:DB,t:{group_id?:string|null;content?:unknown}) {
+async function components(db:DB,t:{group_id?:string|null;content?:unknown;carton_package_id?:string|null;carton_code?:string|null}) {
+  if(t.carton_package_id) return [{id:"main",code:t.carton_code ?? t.carton_package_id}];
   if(!t.group_id) {
     const parsed=t.content?templateSchema.safeParse(t.content):null;
     if(parsed?.success) {
@@ -530,13 +538,14 @@ export async function evaluateCompleteness(
 
 export async function checkTaskCompleteness(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
-  const t=await one(db,`select t.id,t.revision,t.group_id,t.template_version_id,t.compiled_modules,t.functional_test_groups,v.content,o.commerce_cart_id,
+  const t=await one(db,`select t.id,t.revision,t.group_id,t.template_version_id,t.compiled_modules,t.functional_test_groups,t.carton_package_id,carton.code carton_code,v.content,o.commerce_cart_id,
     l.attributes line_attributes,e.declared_fields,
-    coalesce(sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=l.order_id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id
+    coalesce(case when t.carton_package_id is not null then t.warehouse_id end,sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=l.order_id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id
     from inspection_tasks t join template_versions v on v.id=t.template_version_id
     join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id
     left join order_line_item_links a on a.id=t.assignment_id
     left join warehouse_items w on w.id=a.item_id
+    left join packages carton on carton.id=t.carton_package_id
     left join packages pkg on pkg.id=w.package_id
     left join storage_locations sl_pkg on sl_pkg.id=pkg.location_id
     left join storage_locations sl on sl.id=w.location_id
@@ -552,18 +561,20 @@ export async function findInspectionTaskByScan(db:DB,actor:Actor,input:{code:str
   const normalized=input.code.trim().toUpperCase();
   const itemId=sampleCodePattern.test(normalized)?(await resolveSampleCode(db,normalized))?.id:null;
   const row=(await db.query<{
-    task_id:string;state:string;revision:number;order_id:string;public_no:string;item_code:string|null;
-  }>(`select t.id task_id,t.state,t.revision,o.id order_id,o.public_no,w.code item_code
+    task_id:string;state:string;revision:number;order_id:string;public_no:string;item_code:string|null;carton_package_id:string|null;warehouse_id:string|null;
+  }>(`select t.id task_id,t.state,t.revision,o.id order_id,o.public_no,coalesce(w.code,carton.code) item_code,t.carton_package_id,t.warehouse_id
     from inspection_tasks t
     join order_lines l on l.id=t.order_line_id
     join orders o on o.id=l.order_id
     left join order_line_item_links a on a.id=t.assignment_id
     left join warehouse_items w on w.id=a.item_id
+    left join packages carton on carton.id=t.carton_package_id
     where t.state<>'VOID'
       and ($2::uuid is null or o.id=$2)
       and (
         w.id=$3
-        or replace(upper(o.public_no),'-','')=replace($1,'-','')
+        or upper(carton.code)=$1
+        or (t.carton_package_id is null and replace(upper(o.public_no),'-','')=replace($1,'-',''))
         or exists(
           select 1 from group_members gm
           join order_line_item_links ga on ga.id=gm.assignment_id
@@ -573,6 +584,7 @@ export async function findInspectionTaskByScan(db:DB,actor:Actor,input:{code:str
     order by case when t.state='IN_PROGRESS' then 0 when t.state='READY' then 1 else 2 end, t.id limit 1`,
     [normalized,input.order_id??null,itemId??null])).rows[0];
   guard(row,"NOT_FOUND","No matching inspection task found for this code.",404);
+  if (row.carton_package_id) await assertWarehouseAccess(db,actor,row.warehouse_id);
   return row;
 }
 
@@ -581,12 +593,12 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
   const t=await one(db,`select t.id,t.state,t.revision,t.order_line_id,t.assignee_id,u.display_name assignee_name,t.group_id,t.template_version_id,t.measurement_template_version_id,
     t.warehouse_id,t.workstation_id,
     t.instruction_generation,t.applied_measurement_spec_version_id,t.active_instruction_ids,t.compiled_modules,t.functional_test_groups,
-    t.active_camera_preset_code,t.workbench_autosave_at,t.last_sync_client_seq,v.content,
+    t.carton_package_id,carton.code carton_code,t.active_camera_preset_code,t.workbench_autosave_at,t.last_sync_client_seq,v.content,
     v.version template_version,parsed_key.key template_key,
     o.org_id,o.public_no,o.id order_id,o.revision order_revision,o.state order_state,o.sla_due_at,o.samples_ready_at,o.customer_notes,o.commerce_cart_id,
     crp.receiving_code,l.options line_options,l.attributes line_attributes,e.id expected_item_id,e.declared_fields,e.position expected_position,
-    w.id item_id,w.code item_code,w.service_group_id item_service_group_id,w.actual_attributes,sl.code location_code,pkg.code package_code,
-    coalesce(sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=o.id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id,
+    w.id item_id,coalesce(w.code,carton.code) item_code,w.service_group_id item_service_group_id,w.actual_attributes,sl.code location_code,coalesce(pkg.code,carton.code) package_code,
+    coalesce(case when t.carton_package_id is not null then t.warehouse_id end,sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=o.id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id,
     st.code service,so.title service_title,cat.labels category_labels,
     case when o.state='inspecting' then (select ae.after->>'reason' from reports r
       join report_versions rv on rv.report_id=r.id and rv.state='draft'
@@ -602,13 +614,14 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     left join order_line_item_links a on a.id=t.assignment_id
     left join expected_items e on e.id=a.expected_item_id
     left join warehouse_items w on w.id=a.item_id
+    left join packages carton on carton.id=t.carton_package_id
     left join packages pkg on pkg.id=w.package_id
     left join storage_locations sl_pkg on sl_pkg.id=pkg.location_id
     left join storage_locations sl on sl.id=w.location_id
     where t.id=$1`,[id]);
   await assertWarehouseAccess(db,actor,(t.task_warehouse_id as string|null|undefined)??null);
   const siblingTasks=(await db.query(`select t2.id,t2.state,t2.revision,t2.assignee_id,u2.display_name assignee_name,t2.group_id,l2.id order_line_id,
-    so2.title service_title,w2.id item_id,w2.code item_code,w2.actual_attributes,sl2.code location_code,pkg2.code package_code,
+    so2.title service_title,w2.id item_id,coalesce(w2.code,carton2.code) item_code,w2.actual_attributes,sl2.code location_code,coalesce(pkg2.code,carton2.code) package_code,
     e2.position,e2.declared_fields,
     (select count(distinct (ir.item_key,ir.component))::int from inspection_results ir where ir.task_id=t2.id) done_count,
     (select count(*)::int from inspection_results ir where ir.task_id=t2.id and ir.attempt=(
@@ -623,6 +636,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     left join warehouse_items w2 on w2.id=a2.item_id
     left join storage_locations sl2 on sl2.id=w2.location_id
     left join packages pkg2 on pkg2.id=w2.package_id
+    left join packages carton2 on carton2.id=t2.carton_package_id
     left join expected_items e2 on e2.id=a2.expected_item_id
     where l2.order_id=$1 and t2.state<>'VOID'
     order by l2.id,e2.position nulls last,w2.code nulls last,t2.id`,[t.order_id])).rows;
@@ -736,7 +750,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
       ? lineOptObj.product_type_code.trim()
       : null;
   let knowledgeBlueprint:Record<string,unknown>|null=null;
-  if(ptCode) {
+  if(ptCode && !t.carton_package_id) {
     try {
       const selMods=Array.isArray(lineOptObj.selected_module_codes)?lineOptObj.selected_module_codes.map(String):[];
       knowledgeBlueprint=await compileKnowledgeTaskBlueprint(db,{
@@ -769,7 +783,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     typeof lineAttr.measurement_spec_version_id==="string"?lineAttr.measurement_spec_version_id.trim():"",
     typeof lineOptObj.measurement_spec_version_id==="string"?lineOptObj.measurement_spec_version_id.trim():"",
   ].filter(Boolean);
-  if(specCandidateIds.length===0 && (taskItemServiceGroupId || taskLineServiceGroupId)) {
+  if(!t.carton_package_id && specCandidateIds.length===0 && (taskItemServiceGroupId || taskLineServiceGroupId)) {
     const sgRes=await db.query<{active_measurement_spec_version_id:string|null}>(
       `select active_measurement_spec_version_id from commerce_service_groups where id=$1 and org_id=$2`,
       [taskItemServiceGroupId ?? taskLineServiceGroupId,t.org_id],
@@ -781,7 +795,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
   const itemSizeLabelRaw=taskActualAttr.size_label ?? taskActualAttr.size ?? itemDecl.size_label ?? itemDecl.size ?? null;
   const itemSizeLabel=typeof itemSizeLabelRaw==="string"&&itemSizeLabelRaw.trim()?itemSizeLabelRaw.trim():null;
   let resolvedSpec:Record<string,unknown>|null=null;
-  if(specCandidateIds.length>0) {
+  if(!t.carton_package_id && specCandidateIds.length>0) {
     const specRow=(await db.query<Record<string,unknown>>(
       `select id,spec_code,version_no,title,status,source_kind,evaluation_mode,unit,measurement_basis,
         body_size_conversion_confirmed,stretch_state,tolerance_source,suggested_tolerance_confirmed,rows,confirmed_at
@@ -1022,6 +1036,19 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
 function dto(t:{id:string;state:string;revision:number;template_version_id:string}) {
   return {id:t.id,state:t.state,revision:t.revision,template_version_id:t.template_version_id};
 }
+async function assertCartonTaskAccess(db: DB, actor: Actor, task: Record<string, any>) {
+  if (!task.carton_package_id) return;
+  await assertWarehouseAccess(db, actor, task.warehouse_id ?? null);
+  const carton = await one(db, "SELECT state,org_id FROM packages WHERE id=$1 FOR UPDATE", [task.carton_package_id]);
+  guard(carton.state === "checked_in" && carton.org_id === task.org_id, "CARTON_SCOPE_MISMATCH",
+    "The carton is no longer available for this inspection.", 409);
+}
+
+function taskOrderAllowsResults(task: Record<string, any>) {
+  return task.order_state === "inspecting" ||
+    Boolean(task.carton_package_id && ["awaiting_samples", "samples_ready", "queued"].includes(task.order_state));
+}
+
 export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
   role(actor,"inspector");
   const t=await lockedTask(db,id);
@@ -1037,15 +1064,16 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
     guard(!wi.current_assignee_id || wi.current_assignee_id===actor.id,"TASK_ASSIGNED_TO_OTHER","This task is assigned to another inspector.",403);
   }
   const blocked=(await db.query("select 1 from order_blocks where order_id=$1 and resolved_at is null limit 1",[t.order_id])).rowCount;
-  guard(t.state==="READY" && ["queued","inspecting"].includes(t.order_state) && !blocked,"TASK_UNAVAILABLE","The task is already claimed or blocked.");
-  if (t.commerce_cart_id && purchasedVisualInspections(t.line_attributes).length) {
+  await assertCartonTaskAccess(db,actor,t);
+  guard(t.state==="READY" && (t.order_state==="queued" || taskOrderAllowsResults(t)) && !blocked,"TASK_UNAVAILABLE","The task is already claimed or blocked.");
+  if (!t.carton_package_id && t.commerce_cart_id && purchasedVisualInspections(t.line_attributes).length) {
     guard(t.compiled_batch_id && t.task_item_id, "VISUAL_SCOPE_UNAVAILABLE", "Compile the purchased visual checks for the received item before starting.", 409);
     const scopedGroups = assignedVisualInspections(t).find(scope => scope.billing_unit === "per_test_group");
     guard(!scopedGroups || scopedGroups.checks.length,
       "VISUAL_SCOPE_UNAVAILABLE", "Assign a purchased functional test group to this representative item before starting.", 409);
   }
   const weighing = t.commerce_cart_id ? purchasedWeighing(t.line_attributes) : undefined;
-  if (weighing) {
+  if (weighing && !t.carton_package_id) {
     guard(t.compiled_batch_id, "WEIGHING_SCOPE_UNAVAILABLE", "Compile the purchased weighing allocation before beginning this order line.", 409);
     if (t.compiled_modules?.includes("M05")) await assertWeighingEquipment(db, t.warehouse_id ?? null, weighing);
   }
@@ -1075,7 +1103,7 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
   }
   const updated=await one<{id:string;state:string;revision:number;template_version_id:string;measurement_template_version_id:string|null}>(db,`update inspection_tasks
     set state='IN_PROGRESS',assignee_id=$2,revision=revision+1,measurement_template_version_id=coalesce(measurement_template_version_id,$3::uuid) where id=$1 returning *`,[id,actor.id,frozenMeasurementVersionId]);
-  await db.query("update orders set state='inspecting',revision=revision+1 where id=$1 and state='queued'",[t.order_id]);
+  if (!t.carton_package_id) await db.query("update orders set state='inspecting',revision=revision+1 where id=$1 and state='queued'",[t.order_id]);
   const template=executionTemplate(t);
   const members=await components(db,t);
   for(const member of members) {
@@ -1106,7 +1134,8 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
   const t=await lockedTask(db,id);
   revision(t.revision,rev);
   guard(!t.paused_at,"TASK_PAUSED","This task is currently paused or undergoing handover.");
-  guard(t.state==="IN_PROGRESS" && t.assignee_id===actor.id && t.order_state==="inspecting","TASK_UNAVAILABLE","This task is not assigned to you.");
+  await assertCartonTaskAccess(db,actor,t);
+  guard(t.state==="IN_PROGRESS" && t.assignee_id===actor.id && taskOrderAllowsResults(t),"TASK_UNAVAILABLE","This task is not assigned to you.");
   const template=executionTemplate(t),members=await components(db,t);
   const visualChecks = new Map(assignedVisualInspections(t).flatMap(scope => scope.checks).map(check => [check.key, check]));
   const weighing = t.commerce_cart_id ? purchasedWeighing(t.line_attributes) : undefined;
@@ -1131,8 +1160,8 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
       if (visualCheck) {
         guard(typeof value.typed_value === "string" && value.typed_value.trim(), "RESULT_INVALID", "Describe the actual visual observation.", 422);
         const visual = visualResultDetails(visualCheck, value.details ?? {});
-        guard(visual.success, "RESULT_INVALID", "Record the required checkpoint details, including any purchased functional test cycles.", 422);
-        if ((visualCheck.visual_input === "color_conditions" || visualCheck.visual_input === "functional_test") && visual.data) {
+        guard(visual.success, "RESULT_INVALID", "Record every required detail for this checkpoint.", 422);
+        if (visualCheck.visual_input !== "label_transcription" && visual.data) {
           assertAllowedWording(...Object.values(visual.data).filter((value): value is string => typeof value === "string"));
         }
       }
@@ -1182,14 +1211,15 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
       returning id`,[id,value.item_key,value.component,value.attempt,value.status,value.typed_value==null?null:JSON.stringify(value.typed_value),
       value.unit??null,value.method,value.reason??null,serializedDetails,value.is_final,actor.id]);
     if(value.evidence_ids?.length) {
-      await attachEvidence(db,actor,value.evidence_ids,"shot",{org:t.org_id,task:id});
+      await attachEvidence(db,actor,value.evidence_ids,"shot",{org:t.org_id,task:id,package:t.carton_package_id??undefined});
       if (visualCheck) {
         const linked = await db.query(`UPDATE media_assets SET item_id=$2,point_code=$3
           WHERE id=ANY($1::uuid[]) AND (item_id IS NULL OR item_id=$2)
+            AND ($4::uuid IS NULL OR package_id=$4)
             AND (point_code IS NULL OR point_code=$3) AND mime LIKE 'image/%' RETURNING id`,
-        [value.evidence_ids,t.task_item_id,value.item_key]);
-        guard(t.task_item_id && linked.rows.length === value.evidence_ids.length, "EVIDENCE_MISMATCH",
-          "Attach photos that belong to this item and visual checkpoint.", 422);
+        [value.evidence_ids,t.task_item_id,value.item_key,t.carton_package_id]);
+        guard((t.task_item_id || t.carton_package_id) && linked.rows.length === value.evidence_ids.length, "EVIDENCE_MISMATCH",
+          "Attach photos that belong to this item or carton and visual checkpoint.", 422);
       }
       const crossComp=(await db.query(
         `select 1 from media_assets where id=any($1::uuid[]) and component is not null and component<>$2`,
@@ -1287,7 +1317,8 @@ export async function recordTaskShot(
   const t=await lockedTask(db,id);
   revision(t.revision,input.revision);
   guard(!t.paused_at,"TASK_PAUSED","This task is currently paused or undergoing handover.");
-  guard(t.state==="IN_PROGRESS" && t.assignee_id===actor.id && t.order_state==="inspecting","TASK_UNAVAILABLE","This task is not assigned to you.");
+  await assertCartonTaskAccess(db,actor,t);
+  guard(t.state==="IN_PROGRESS" && t.assignee_id===actor.id && taskOrderAllowsResults(t),"TASK_UNAVAILABLE","This task is not assigned to you.");
   const template=templateSchema.parse(t.content),members=await components(db,t);
   const isOrderShot=Boolean(t.group_id && template.order_shots?.includes(input.shot_code) && ["group","order","main"].includes(input.component));
   const shotDef=template.shots?.find(s=>s.code===input.shot_code);
@@ -1419,12 +1450,13 @@ export async function submitTask(db:DB,actor:Actor,id:string,rev:number) {
   const t=await lockedTask(db,id);
   revision(t.revision,rev);
   guard(!t.paused_at,"TASK_PAUSED","This task is currently paused or undergoing handover.");
-  guard(t.state==="IN_PROGRESS" && t.assignee_id===actor.id && t.order_state==="inspecting","TASK_UNAVAILABLE","This task is not assigned to you.");
+  await assertCartonTaskAccess(db,actor,t);
+  guard(t.state==="IN_PROGRESS" && t.assignee_id===actor.id && taskOrderAllowsResults(t),"TASK_UNAVAILABLE","This task is not assigned to you.");
   await assertTaskItemsOutsideQuarantine(db,t);
   const comp=await evaluateCompleteness(db,t);
   guard(comp.ok,"INSPECTION_INCOMPLETE",comp.missing[0]?.hint ?? "Complete all required checks and photos before submitting.");
   await db.query("update inspection_tasks set state='SUBMITTED',revision=revision+1 where id=$1",[id]);
-  await db.query(
+  if (!t.carton_package_id) await db.query(
     "update step_timings set ended_at=now() where order_id=$1 and operator_id=$2 and ended_at is null",
     [t.order_id,actor.id]
   );
@@ -1447,14 +1479,30 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
     [id]
   )).rowCount;
   guard(!unlinkedExpected,"REPORT_INCOMPLETE","All in-scope items must be linked and inspected before report submission.");
-  const tasks=(await db.query(`select t.*,st.code service,so.title,v.content,l.options line_options,l.attributes line_attributes,o.commerce_cart_id,
+  const tasks=(await db.query(`select t.*,st.code service,so.title,v.content,l.options line_options,l.attributes line_attributes,o.commerce_cart_id,carton.code carton_code,
     (select count(*)::int from expected_items e where e.order_line_id=l.id and e.in_scope) expected_count
     from inspection_tasks t join order_lines l on l.id=t.order_line_id join template_versions v on v.id=t.template_version_id join orders o on o.id=l.order_id
+    left join packages carton on carton.id=t.carton_package_id
     join service_offers so on so.id=l.offer_id join service_types st on st.id=so.service_type_id where l.order_id=$1 and t.state<>'VOID' order by t.id`,[id])).rows;
   guard(tasks.length===new Set(ids).size && tasks.every(t=>t.state==="SUBMITTED" && ids.includes(t.id)) &&
     tasks.some(t=>t.assignee_id===actor.id),"REPORT_INCOMPLETE","All commissioned tasks must be submitted before review.");
+  if (o.commerce_cart_id) {
+    const reportLines = (await db.query("SELECT id,attributes FROM order_lines WHERE order_id=$1", [id])).rows;
+    for (const line of reportLines) {
+      const quantity = purchasedCartonInspection(line.attributes)?.purchased_quantity;
+      if (quantity !== undefined) {
+        guard(tasks.filter(task => task.order_line_id === line.id && task.carton_package_id).length === quantity,
+          "REPORT_INCOMPLETE", "Register and inspect every purchased outer carton before submitting the report.", 422);
+      }
+    }
+  }
   const sections=[];
   for(const t of tasks) {
+    if (t.carton_package_id) {
+      await assertWarehouseAccess(db,actor,t.warehouse_id);
+      const completion = await evaluateCompleteness(db,t);
+      guard(completion.ok, "REPORT_INCOMPLETE", completion.missing[0]?.hint ?? "Complete the purchased carton inspection.", 422);
+    }
     const template=executionTemplate(t);
     const tolerances=extractTolerances(t.line_options,t.line_attributes);
     const rows=(await db.query(`select r.item_key,r.component,r.attempt,r.status,r.typed_value,r.unit,r.method,r.reason,r.details,
@@ -1471,7 +1519,7 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
       where r.task_id=$1
       order by r.component,r.item_key,r.attempt`,[t.id])).rows;
     const members=await components(db,t);
-    const single=t.assignment_id?await one<{code:string}>(db,`select w.code from warehouse_items w join order_line_item_links a on a.item_id=w.id where a.id=$1`,[t.assignment_id]):null;
+    const single=t.carton_code?{code:t.carton_code}:t.assignment_id?await one<{code:string}>(db,`select w.code from warehouse_items w join order_line_item_links a on a.item_id=w.id where a.id=$1`,[t.assignment_id]):null;
     const mappedResults=rows.map(r=>{
       const check=template.checks.find(c=>c.key===r.item_key);
       const derivedCircumference=check?circumference(r,check):undefined;
@@ -1519,6 +1567,8 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
         recorded_at:r.recorded_at?new Date(r.recorded_at).toISOString():null,
         ...(resultAttempts.length?{attempts:resultAttempts}:{}),
         evidence_ids:r.evidence_ids,
+        ...(r.item_key === "CHK_M08_MASTER_CARTON_CHECK" ? { carton_observation:r.details?.carton_observation } : {}),
+        ...(r.item_key === "CHK_M08_PIECE_PACKAGING" ? { piece_packaging:r.details?.piece_packaging } : {}),
         label:check?.label??r.item_key,
         item:single?.code??members.find(m=>m.id===r.component)?.code??r.component,
         ...(derivedCircumference!==undefined?{derived_circumference:derivedCircumference}:{}),
@@ -1569,10 +1619,10 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
       task_id:t.id,
       order_line_id:t.order_line_id,
       template_version_id:t.template_version_id,
-      title:t.title.en,
+      title:t.carton_package_id ? "Received Outer Carton Inspection" : t.title.en,
       service:t.service,
       inspector_id:t.assignee_id,
-      measure_conditions:template.measure_conditions??"Garment laid flat on standard inspection table without stretching; steel tape calibrated to 0.1 cm.",
+      ...(!t.carton_package_id ? { measure_conditions: template.measure_conditions ?? "Garment laid flat on standard inspection table without stretching; steel tape calibrated to 0.1 cm." } : {}),
       ...(template.measurement_policy?{measurement_policy:template.measurement_policy}:{}),
       summary:{
         expected_count:t.group_id?members.length:1,
@@ -1903,6 +1953,8 @@ type ReportResult={
   recorded_by?:string|null;recorded_by_name?:string|null;recorded_at?:string|null;
   attempts?:{attempt:number;status:string;typed_value:unknown;unit:string|null;method:string;recorded_by?:string|null;recorded_by_name?:string|null;recorded_at?:string|null}[];
   evidence_ids:string[];derived_circumference?:number;within_tolerance?:boolean;
+  carton_observation?:{shipping_mark:string;packed_quantity:number;condition:string};
+  piece_packaging?:{folding:string;protection:string;polybag:string;label:string;accessories:string};
   target?:number;tolerance_min?:number;tolerance_max?:number;deviation?:number;
   severity?:string;part_code?:string;uncertain?:boolean;
   annotations?:{x:number;y:number;w?:number;h?:number;label?:string;label_zh?:string}[];
@@ -2050,6 +2102,14 @@ async function renderPDF(db:DB,org:string,snapshot:Snapshot,version:number,amend
       const unc=r.uncertain?" [Uncertain - requires verification]":"";
       const mth=r.method?` [Method: ${r.method}]`:"";
       print(`${r.item} | ${r.label} | ${r.status} ${r.typed_value??""} ${r.unit??""}${circ}${tol}${sev}${part}${unc}${mth} ${r.reason??""}`);
+      if (r.carton_observation) {
+        const { shipping_mark, packed_quantity, condition } = r.carton_observation;
+        print(`Shipping marks: ${shipping_mark} | Packed units: ${packed_quantity} | Carton condition: ${condition}`);
+      }
+      if (r.piece_packaging) {
+        const { folding, protection, polybag, label, accessories } = r.piece_packaging;
+        print(`Folding: ${folding} | Protection: ${protection} | Polybag: ${polybag} | Label: ${label} | Accessories: ${accessories}`);
+      }
       const traceParts=[
         r.method?`Method: ${r.method}`:"",
         (r.recorded_by_name||r.recorded_by)?`Inspector: ${r.recorded_by_name??r.recorded_by}`:"",

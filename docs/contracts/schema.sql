@@ -398,14 +398,19 @@ CREATE TABLE inspection_tasks (
   template_version_id uuid NOT NULL,
   assignment_id uuid,
   group_id uuid,
+  carton_package_id uuid REFERENCES packages(id),
   assignee_id uuid REFERENCES users(id),
   state text NOT NULL CHECK(state IN ('PENDING','READY','ASSIGNED','IN_PROGRESS','SUBMITTED','QA_APPROVED','VOID')),
   revision int NOT NULL DEFAULT 1,
-  CHECK(num_nonnulls(assignment_id,group_id)=1),
+  CHECK(num_nonnulls(assignment_id,group_id,carton_package_id)=1),
   FOREIGN KEY(order_line_id,template_version_id) REFERENCES order_lines(id,template_version_id),
   FOREIGN KEY(assignment_id,order_line_id) REFERENCES order_line_item_links(id,order_line_id),
   FOREIGN KEY(group_id,order_line_id) REFERENCES inspection_groups(id,order_line_id)
 );
+
+CREATE UNIQUE INDEX inspection_tasks_active_carton_idx
+  ON inspection_tasks (carton_package_id)
+  WHERE carton_package_id IS NOT NULL AND state <> 'VOID';
 
 CREATE TABLE inspection_results (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

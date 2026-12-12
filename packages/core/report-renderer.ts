@@ -677,6 +677,19 @@ export function buildCanonicalRenderDocument(params: {
         : label.status === "absent" ? (zh ? "未见成分标签" : "Label absent") : (zh ? "无法辨认" : "Unreadable");
       context.push(zh ? `标签印字｜${printed}` : `Printed label only | ${printed}`);
     }
+    if (row.piece_packaging) {
+      const { folding, protection, polybag, label, accessories } = row.piece_packaging;
+      context.push(zh
+        ? `折叠 ${folding} · 防护 ${protection} · 透明袋 ${polybag} · 包装标签 ${label} · 随包配件 ${accessories}`
+        : `Folding ${folding} · Protection ${protection} · Polybag ${polybag} · Packaging label ${label} · Accessories ${accessories}`);
+    }
+    if (row.carton_observation) {
+      const { shipping_mark, packed_quantity, condition } = row.carton_observation;
+      const conditions: Record<string, string> = { intact: "完好", crushed: "受压", torn: "破损", wet: "受潮", other: "其他" };
+      context.push(zh
+        ? `按箱检查 · 已购 ${row.purchased_quantity} 箱 · 箱唛 ${shipping_mark} · 实装 ${packed_quantity} 件 · 箱况 ${conditions[condition]}`
+        : `Per-carton check · ${row.purchased_quantity} purchased · Shipping marks ${shipping_mark} · ${packed_quantity} packed units · Condition ${condition}`);
+    }
     if (row.functional_test) {
       const { tested_components, cycles } = row.functional_test;
       context.push(zh
@@ -686,7 +699,7 @@ export function buildCanonicalRenderDocument(params: {
       context.push(zh ? `按件检查 · 已购 ${row.purchased_quantity} 件` : `Per-item check · ${row.purchased_quantity} purchased`);
     }
     return {
-      sample_code: taskCodeById.get(String(row.task_id)) ?? "—", module_code: String(row.module_code),
+      sample_code: row.carton_code ?? taskCodeById.get(String(row.task_id)) ?? "—", module_code: String(row.module_code),
       title: formatMissing(zh ? row.label_zh : row.label_en),
       observation: trMap.get(`result:${row.task_id}:${row.component}:${row.check_key}:typed_value`) ?? formatMissing(row.observed),
       method: [formatMissing(zh ? row.method_zh : row.method_en), zh ? row.additional_method?.zh : row.additional_method?.en].filter(Boolean).join(" "),
@@ -936,10 +949,10 @@ export function buildCanonicalRenderDocument(params: {
     });
   }
   if (visualObservations.length) {
-    const includesTrimsOrLabels = visualObservations.some(row => row.module_code === "M06" || row.module_code === "M07");
+    const includesOtherAddOns = visualObservations.some(row => row.module_code !== "M03" && row.module_code !== "M04");
     includedKeys.push("purchased_visual_observations");
     includedSections.push({ key: "purchased_visual_observations", display_condition: "always",
-      title: includesTrimsOrLabels ? (locale === "zh-CN" ? "加购专项检查" : "Purchased Add-on Checks")
+      title: includesOtherAddOns ? (locale === "zh-CN" ? "加购专项检查" : "Purchased Add-on Checks")
         : locale === "zh-CN" ? "颜色与面料专项检查" : "Purchased Color & Fabric Checks" });
   }
 

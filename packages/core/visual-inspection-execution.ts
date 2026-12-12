@@ -8,10 +8,11 @@ const procedures = {
   M04: ["CHK_M04_SURFACE_TEXTURE_WEAVE", "CHK_M04_FIBER_LABEL_TEXT_CHECK"],
   M06: ["CHK_M06_ZIPPER_VELCRO_TRIMS", "CHK_M06_TRIM_PER_PIECE"],
   M07: ["CHK_M07_ALL_LABELS_BARCODES", "CHK_M07_PRINT_EMBROIDERY_SPEC"],
+  M08: ["CHK_M08_PIECE_PACKAGING", "CHK_M08_MASTER_CARTON_CHECK"],
 } as const;
 
 export type VisualModule = keyof typeof procedures;
-export type VisualInput = "color_conditions" | "label_transcription" | "functional_test";
+export type VisualInput = "color_conditions" | "label_transcription" | "functional_test" | "piece_packaging" | "carton_observation";
 export type VisualCheck = {
   key: string; label: string; zh: string; method: string; method_zh: string;
   limit_en: string; limit_zh: string; visual_input?: VisualInput;
@@ -23,9 +24,9 @@ export type VisualCheck = {
 };
 export type PurchasedVisualInspection = {
   module_code: VisualModule;
-  option_code: "standard" | "trim_item" | "label_verification" | "print_embroidery";
+  option_code: "standard" | "trim_item" | "label_verification" | "print_embroidery" | "piece_packaging" | "outer_carton";
   checks: VisualCheck[];
-  billing_unit?: "per_piece" | "per_test_group";
+  billing_unit?: "per_piece" | "per_test_group" | "per_carton";
   purchased_quantity?: number;
   studio_light_description?: string;
 };
@@ -39,15 +40,18 @@ export async function resolvePurchasedVisualInspection(
   purchase: { unit: string; quantity: number; minimumCycles?: number },
 ): Promise<PurchasedVisualInspection> {
   const supported = module === "M06" ? ["standard", "trim_item"]
-    : module === "M07" ? ["label_verification", "print_embroidery"] : ["standard"];
+    : module === "M07" ? ["label_verification", "print_embroidery"]
+      : module === "M08" ? ["piece_packaging", "outer_carton"] : ["standard"];
   guard(typeof option === "string" && supported.includes(option), "VISUAL_SCOPE_UNAVAILABLE", "No approved visual procedure matches this option.", 422);
   const group = module === "M06" && option === "standard";
-  const expectedUnit = group ? "per_test_group" : "per_piece";
-  if (module === "M06" || module === "M07") {
+  const carton = module === "M08" && option === "outer_carton";
+  const expectedUnit = group ? "per_test_group" : carton ? "per_carton" : "per_piece";
+  if (module === "M06" || module === "M07" || module === "M08") {
     guard(purchase.unit === expectedUnit, "VISUAL_SCOPE_UNAVAILABLE", "The published billing unit does not match the executable procedure.", 422);
   }
   const required: readonly string[] = module === "M06" ? [procedures.M06[group ? 0 : 1]]
-    : module === "M07" ? [procedures.M07[option === "label_verification" ? 0 : 1]] : procedures[module];
+    : module === "M07" ? [procedures.M07[option === "label_verification" ? 0 : 1]]
+      : module === "M08" ? [procedures.M08[carton ? 1 : 0]] : procedures[module];
   const additionalCode = "CHK_M06_BUTTONS_SNAPS_CORDS";
   const lookupCodes = group ? [...required, additionalCode] : required;
   const { rows } = await db.query<{
@@ -65,7 +69,8 @@ export async function resolvePurchasedVisualInspection(
   const checks = required.map(code => {
     const row = rows.find(check => check.code === code);
     guard(row && row.method_en.length <= 200, "VISUAL_SCOPE_UNAVAILABLE", "An applicable approved visual check is missing.", 422);
-    const visualInput = module === "M03" ? "color_conditions" : group ? "functional_test"
+    const visualInput = module === "M08" ? (carton ? "carton_observation" : "piece_packaging")
+      : module === "M03" ? "color_conditions" : group ? "functional_test"
       : ["CHK_M04_FIBER_LABEL_TEXT_CHECK", "CHK_M07_ALL_LABELS_BARCODES"].includes(code) ? "label_transcription" : undefined;
     return {
       key: row.code, label: row.name_en, zh: row.name_zh, method: row.method_en, method_zh: row.method_zh,
@@ -77,7 +82,7 @@ export async function resolvePurchasedVisualInspection(
     } satisfies VisualCheck;
   });
   return { module_code: module, option_code: option as PurchasedVisualInspection["option_code"], checks,
-    ...(module === "M06" || module === "M07" ? { billing_unit: expectedUnit, purchased_quantity: purchase.quantity } : {}),
+    ...(module === "M06" || module === "M07" || module === "M08" ? { billing_unit: expectedUnit, purchased_quantity: purchase.quantity } : {}),
     ...(module === "M03" ? { studio_light_description: await getStudioLightDescription(db) } : {}) };
 }
 
@@ -86,12 +91,19 @@ export function purchasedVisualInspections(attributes: unknown): PurchasedVisual
   return Array.isArray(attributes.visual_inspections) ? attributes.visual_inspections : [];
 }
 
+export function purchasedCartonInspection(attributes: unknown) {
+  return purchasedVisualInspections(attributes).find(scope => scope.module_code === "M08" && scope.billing_unit === "per_carton");
+}
+
 export function assignedVisualInspections(task: {
   commerce_cart_id?: unknown; line_attributes?: unknown; compiled_modules?: unknown; functional_test_groups?: number[];
+  carton_package_id?: string | null;
 }): PurchasedVisualInspection[] {
   const assigned = Array.isArray(task.compiled_modules) ? task.compiled_modules : [];
   if (!task.commerce_cart_id) return [];
-  return purchasedVisualInspections(task.line_attributes).filter(scope => assigned.includes(scope.module_code)).map(scope => {
+  return purchasedVisualInspections(task.line_attributes).filter(scope =>
+    assigned.includes(scope.module_code) && (scope.billing_unit === "per_carton") === Boolean(task.carton_package_id),
+  ).map(scope => {
     if (scope.billing_unit !== "per_test_group") return scope;
     return { ...scope, checks: (task.functional_test_groups ?? []).flatMap(group => scope.checks.map(check => ({
       ...check, key: `${check.key}_group_${group}`, functional_test_group: group,
@@ -106,7 +118,17 @@ const labelTranscription = z.discriminatedUnion("status", [
   z.object({ status: z.enum(["absent", "unreadable"]) }).strict(),
 ]);
 
+const piecePackaging = z.object({
+  folding: observedText, protection: observedText, polybag: observedText, label: observedText, accessories: observedText,
+}).strict();
+const cartonObservation = z.object({
+  shipping_mark: observedText, packed_quantity: z.number().int().nonnegative().max(2147483647),
+  condition: z.enum(["intact", "crushed", "torn", "wet", "other"]),
+}).strict();
+
 export function visualResultDetails(check: VisualCheck, input: Record<string, unknown>) {
+  if (check.visual_input === "piece_packaging") return piecePackaging.safeParse(input.piece_packaging);
+  if (check.visual_input === "carton_observation") return cartonObservation.safeParse(input.carton_observation);
   if (check.visual_input === "color_conditions") return colorConditions.safeParse(input.color_conditions);
   if (check.visual_input === "label_transcription") return labelTranscription.safeParse(input.label_transcription);
   if (check.visual_input === "functional_test") return z.object({
@@ -121,9 +143,12 @@ export async function loadVisualPhotos(db: DB, resultIds: string[]) {
     `SELECT r.id AS result_id, m.id AS evidence_id, m.sha256 AS original_sha256
      FROM inspection_results r
      JOIN inspection_tasks t ON t.id = r.task_id
-     JOIN order_line_item_links a ON a.id = t.assignment_id
+     LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
      JOIN order_lines l ON l.id = t.order_line_id
-     JOIN media_assets m ON m.result_id = r.id AND m.task_id = t.id AND m.item_id = a.item_id
+     JOIN media_assets m ON m.result_id = r.id AND m.task_id = t.id AND (
+       (t.carton_package_id IS NULL AND m.item_id = a.item_id)
+       OR (m.package_id = t.carton_package_id AND m.item_id IS NULL)
+     )
        AND m.org_id = l.org_id AND m.component = r.component AND m.point_code = r.item_key
      WHERE r.id = ANY($1::uuid[]) AND m.status = 'ready' AND m.kind = 'shot' AND m.mime LIKE 'image/%'
      ORDER BY r.id, m.id`, [resultIds],
