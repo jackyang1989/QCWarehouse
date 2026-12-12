@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { activeDispatchBlockSql } from "./report-corrections";
 import { pool, transaction, type DB } from "../db";
 import { recordAddressUsage, resolveAddressForDispatch } from "./address-book";
 import { requireCustomerActive, requireStaffMfa } from "./auth";
@@ -540,8 +541,12 @@ async function lockAndCheckItemsEligibility(
     }
     const openBlock = (
       await db.query<{ reason: string }>(
-        `SELECT reason FROM order_blocks WHERE order_id = ANY($1::uuid[]) AND resolved_at IS NULL LIMIT 1`,
-        [orderIds],
+        `SELECT ob.reason FROM order_blocks ob
+         JOIN order_lines ol ON ol.order_id=ob.order_id
+         JOIN order_line_item_links l ON l.order_line_id=ol.id AND l.unlinked_at IS NULL
+          WHERE ob.order_id = ANY($1::uuid[]) AND ob.resolved_at IS NULL
+            AND l.item_id=any($2::uuid[]) AND ${activeDispatchBlockSql("l.item_id")} LIMIT 1`,
+        [orderIds,uniqueIds],
       )
     ).rows[0];
     if (openBlock) {
@@ -1806,6 +1811,7 @@ export async function issueActualPackFormalQuote(db: DB, actor: Actor, jobId: st
        FROM order_line_item_links l
        JOIN order_lines ol ON ol.id = l.order_line_id
        JOIN order_blocks ob ON ob.order_id = ol.order_id AND ob.resolved_at IS NULL
+         AND ${activeDispatchBlockSql("l.item_id")}
        WHERE l.item_id = ANY($1::uuid[]) AND l.unlinked_at IS NULL
        LIMIT 1`,
       [authorizedIds],
@@ -2596,6 +2602,7 @@ export async function evaluateOutboundJobReleaseEligibility(
          JOIN order_lines ol ON ol.id = l.order_line_id
          JOIN orders o ON o.id = ol.order_id
          LEFT JOIN order_blocks ob ON ob.order_id = o.id AND ob.resolved_at IS NULL
+           AND ${activeDispatchBlockSql("l.item_id")}
          WHERE l.item_id = ANY($1::uuid[])
            AND l.unlinked_at IS NULL
            AND (o.state = 'on_hold' OR ob.id IS NOT NULL)

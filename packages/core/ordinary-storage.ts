@@ -1224,7 +1224,11 @@ export async function pauseOrResumeOrderStorageForPlatformRework(
   action: "pause" | "resume",
   reason: string,
   targetClockIds?: string[],
+  correction?: {caseId:string; itemIds:string[]},
 ): Promise<string[]> {
+  // Scope ownership must be visible to the next overlapping open or resolution
+  // before it decides which clocks to resume. Unrelated pauses never transfer.
+  if (correction) await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", ["correction-clocks:"+orderId]);
   const effectiveAt = new Date().toISOString();
   const effectiveMs = new Date(effectiveAt).getTime();
   const touchedIds: string[] = [];
@@ -1241,7 +1245,12 @@ export async function pauseOrResumeOrderStorageForPlatformRework(
       }>(
         `SELECT sc.id, sc.org_id, sc.warehouse_item_id, sc.clock_kind, sc.status, sc.free_until_at
          FROM storage_custody_clocks sc
-         WHERE sc.status IN ('free_active', 'waiting_free', 'overdue_accruing')
+         WHERE ($2::uuid[] is null or sc.warehouse_item_id=any($2))
+           AND (sc.status IN ('free_active', 'waiting_free', 'overdue_accruing')
+             OR ($2::uuid[] is not null and sc.status='paused_platform' and exists (
+               select 1 from report_correction_cases c where c.order_id=$1 and c.org_id=sc.org_id
+                 and c.status not in ('superseded','closed_with_limitations') and sc.id=any(c.paused_clock_ids)
+             )))
            AND EXISTS (
              SELECT 1
              FROM warehouse_items wi
@@ -1251,11 +1260,15 @@ export async function pauseOrResumeOrderStorageForPlatformRework(
                AND ol.order_id = $1
            )
          FOR UPDATE OF sc`,
-        [orderId],
+        [orderId,correction?.itemIds??null],
       )
     ).rows;
 
     for (const clock of clocks) {
+      if(clock.status==="paused_platform") {
+        touchedIds.push(clock.id);
+        continue;
+      }
       await db.query(
         `UPDATE storage_custody_clocks
          SET status = 'paused_platform',
@@ -1304,8 +1317,13 @@ export async function pauseOrResumeOrderStorageForPlatformRework(
        FROM storage_custody_clocks
        WHERE id = ANY($1::uuid[])
          AND status = 'paused_platform'
+         AND ($2::uuid is null or not exists (
+           select 1 from report_correction_cases c where c.id<>$2 and c.order_id=$3
+             and c.status not in ('superseded','closed_with_limitations')
+             and storage_custody_clocks.id=any(c.paused_clock_ids)
+         ))
        FOR UPDATE`,
-      [targetClockIds],
+      [targetClockIds,correction?.caseId??null,orderId],
     )
   ).rows;
 

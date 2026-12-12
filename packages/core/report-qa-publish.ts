@@ -2,6 +2,7 @@ import { assertOriginalPaidScopeValid } from "./paid-scope-recovery";
 import { reportMediaSource } from "./report-evidence";
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { activePublishBlockSql } from "./report-corrections";
 import { pool, transaction, type DB } from "../db";
 import { audit, guard, lock, one, Problem, role, uuid, type Actor } from "./common";
 import { staffAccess } from "./staff-access";
@@ -1726,11 +1727,11 @@ export async function publishBusinessReportReleaseIsolated(
     const activeBlocks = (
       await db.query<{ id: string; reason: string }>(
         `SELECT id, reason
-         FROM order_blocks
+         FROM order_blocks ob
          WHERE order_id = $1
            AND resolved_at IS NULL
-           AND (reason <> 'report_correction_freeze' OR $2::text <> 'amendment')`,
-        [order.id, releaseKind],
+           AND ${activePublishBlockSql()}`,
+        [order.id, releaseKind,businessReport.id],
       )
     ).rows;
     if (activeBlocks.length > 0) {
@@ -2144,12 +2145,12 @@ export async function publishBusinessReportReleaseIsolated(
       const activeBlocks = (
         await db.query<{ id: string }>(
           `SELECT id
-           FROM order_blocks
+           FROM order_blocks ob
            WHERE order_id = $1
              AND resolved_at IS NULL
-             AND (reason <> 'report_correction_freeze' OR $2::text <> 'amendment')
+             AND ${activePublishBlockSql()}
            FOR UPDATE`,
-          [lockedOrder.id, prep.releaseKind],
+          [lockedOrder.id, prep.releaseKind,prep.businessReport.id],
         )
       ).rows;
       guard(

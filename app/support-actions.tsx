@@ -232,35 +232,48 @@ const resultNames:Pair[]=[...outcome,["requested","待审批","Pending approval"
 export function Collaboration({data,actor,l,refresh,canWork}:Context & {canWork:boolean}) {
   const stamp=useWorkspaceStamp();
   const [kind,setKind]=useState("warehouse_verification"), [intent,select]=useState("");
-  const [result,show]=useState("");
+  const [result,show]=useState(""), [release,chooseRelease]=useState("");
   const charge=kind==="scope_supplement_quote", refund=kind==="refund_request";
   const report=["reinspection_retest","report_correction"].includes(kind);
   const pi=data.eligible_refunds.find((p:Row)=>p.id===intent);
-  const disabled=(report&&!data.eligible_reports.length) || (refund&&!pi) || ((charge || refund || report)&&!data.org_id);
+  const published=(data.eligible_reports as Row[]).filter(r=>r.affected_release_id && r.release_status!=="revoked");
+  const releaseStates:Pair[]=[["published","已发布","Published"],["under_revision","修订中","Under revision"],
+    ["superseded_by_revision","已替代","Superseded"],["revoked","已撤销","Revoked"]];
+  const disabled=(report&&!published.length) || (refund&&!pi) || ((charge || refund || report)&&!data.org_id);
   const join=(op:string)=>staff+data.id+"/collaborations"+op;
   return <Panel title={l("跨部门协作","Cross-team work")} subtitle={l("协作进展与实际业务状态分别记录。备注不会执行退款或放行实物。","Coordination is distinct from actual business status. Notes cannot refund or release items.")}>
     {canWork && <details>
       <summary>{l("发起协作","Request action")}</summary>
-      <label className="form">{l("业务操作","Business action")}<select value={kind} name="collab_type" onChange={e=>{setKind(e.target.value);select("");show("");}}>
+      <label className="form">{l("业务操作","Business action")}<select value={kind} name="collab_type" onChange={e=>{setKind(e.target.value);select("");chooseRelease("");show("");}}>
         {options(l,kinds.filter(([id])=>id!=="outbound_limitation_review")).map(o=><option key={o.id} value={o.id}>{o.label}</option>)}
       </select></label>
       <Form key={kind+data.revision} label={charge?l("生成补款账单","Issue bill"):refund?l("提交退款申请","Request refund"):l("提交协作","Create request")}
         idempotent submitDisabled={disabled} run={async(f,key)=>{
           const amount=Math.round(Number(text(f,"amount"))*100);
+          const selected=report?published.find(r=>r.affected_release_id===text(f,"report")):undefined;
+          if(report&&!selected) throw new Error(l("请选择工单对应的已发布版本。","Select the published version for this case."));
           const saved=await request(join(""),"POST",{
             title:text(f,"title"),instructions:text(f,"instructions"),collab_type:kind,assigned_role:text(f,"assigned_role"),
-            business_report_id:report ? text(f,"report"):undefined,due_at:date(f,"due"),
+            business_report_id:selected?.id,affected_release_id:selected?.affected_release_id,due_at:date(f,"due"),
             correction_kind:kind==="report_correction"?text(f,"correction"):undefined,
             severity:report?text(f,"severity"):undefined,responsibility:report?text(f,"responsibility"):undefined,
             supplement_amount_cents:charge?amount:undefined,supplement_currency:charge?text(f,"currency"):undefined,
             payment_intent_id:refund?intent:undefined,refund_amount_cents:refund?amount:undefined,
           },key);
-          show(titles(l,kinds,saved.collab_type)+" · "+l("已登记","Recorded"));refresh();
+          chooseRelease("");show(titles(l,kinds,saved.collab_type)+" · "+l("已登记","Recorded"));refresh();
         }}>
         {report && <>
-          {data.eligible_reports.length ? <Select name="report" label={l("已发布报告","Published report")}
-            choices={data.eligible_reports.map((r:Row)=>({id:r.id,label:r.order_no+" · "+r.report_code+" · v"+r.current_fact_version}))}/> :
-            <p>{l("无本客户及关联订单的已发布报告。","No published report for this customer and order.")}</p>}
+          {published.length ? <label>{l("工单对应的已发布版本","Published version for this case")}
+            <select name="report" required value={release} onChange={e=>chooseRelease(e.target.value)} style={{maxWidth:"100%",minWidth:0}}>
+              <option value="">{l("请选择并核对原版本","Select the original version")}</option>
+              {data.eligible_reports.map((r:Row)=><option key={r.affected_release_id} value={r.affected_release_id}
+                disabled={r.release_status==="revoked"}>{r.order_no} · {r.report_code} · v{r.current_fact_version} · {titles(l,releaseStates,r.release_status)}</option>)}
+            </select>
+            {published.filter(r=>r.affected_release_id===release).map(r=><small key={r.affected_release_id} style={{overflowWrap:"anywhere"}}>
+              {r.order_no} · {r.report_code} · v{r.current_fact_version} · {r.release_code} · {titles(l,releaseStates,r.release_status)}
+            </small>)}
+          </label> :
+            <p>{l("没有可核实的已发布版本。请先与客户确认原报告及样品。","No verified release is available. Confirm the original report and samples with the customer.")}</p>}
           {kind==="report_correction" && <Select name="correction" label={l("更正类型","Correction")}
             choices={options(l,[["editorial_errata","文字勘误","Editorial"],["major_factual_error","重大事实错误","Major factual error"],
               ["wrong_identity_binding","实物错误","Incorrect item"],["wrong_media_or_leak","媒体错配或泄露","Incorrect or disclosed media"]])}/>}
@@ -284,7 +297,7 @@ export function Collaboration({data,actor,l,refresh,canWork}:Context & {canWork:
         <Field name="due" type="datetime-local" label={l("截止时间（本机时区）","Deadline (local time)")} required={false}/>
         <label>{l("任务标题","Task title")}<input name="title" minLength={2} maxLength={160} required/></label>
         <label>{l("处理要求与依据","Instructions and grounds")}<textarea name="instructions" minLength={2} maxLength={refund ? 400:1000} required/></label>
-        {(charge || refund || report) && <label className="check"><input type="checkbox" required/>{l("已核实对象、客户依据和本次操作影响","I verified the item, customer authorization and effect of this action.")}</label>}
+        {(charge || refund || report) && <label className="check"><input key={report?release:""} type="checkbox" required/>{l("已核实对象、客户依据和本次操作影响","I verified the item, customer authorization and effect of this action.")}</label>}
       </Form>
     </details>}
     {result && <p className="notice" role="status">{result}</p>}

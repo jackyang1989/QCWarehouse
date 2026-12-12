@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { activeDispatchBlockSql } from "./report-corrections";
 import { pool, type DB } from "../db";
 import { currentTerms, requireCustomerActive } from "./auth";
 import { audit, code, event, guard, lock, one, organization, revision, role, unresolvedQuotePayment, uuid, type Actor } from "./common";
@@ -722,7 +723,7 @@ async function assertItemsNotBlockedByOrderOrDispute(db:DB,itemIds:string[]) {
   await assertItemNotFrozen(db,itemIds,"SHIPMENT_BLOCKED");
   const blocked=(await db.query(`select 1 from order_line_item_links a join order_lines l on l.id=a.order_line_id join orders o on o.id=l.order_id
     where a.item_id=any($1::uuid[]) and a.unlinked_at is null and (o.state='on_hold' or
-    exists(select 1 from order_blocks ob where ob.order_id=o.id and ob.resolved_at is null)
+    exists(select 1 from order_blocks ob where ob.order_id=o.id and ob.resolved_at is null and ${activeDispatchBlockSql("a.item_id")})
     or exists(select 1 from inspection_quotes iq join charge_items c on c.inspection_quote_id=iq.id
       join payments p on p.charge_item_id=c.id join payment_disputes d on d.payment_id=p.id
       where iq.order_id=o.id and d.state<>'resolved_by_staff'))`,[itemIds])).rowCount;

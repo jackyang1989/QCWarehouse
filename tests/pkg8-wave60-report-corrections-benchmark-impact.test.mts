@@ -258,8 +258,9 @@ async function createAndPublishOrderReport(args: {
   userId: string;
   custodyState: "stored" | "outbound";
   tag: string;
+  attachTo?: string;
 }) {
-  const orderId = randomUUID();
+  const orderId = args.attachTo ?? randomUUID();
   const lineId = randomUUID();
   const pkgId = randomUUID();
   const expId = randomUUID();
@@ -268,7 +269,7 @@ async function createAndPublishOrderReport(args: {
   const taskId = randomUUID();
   const resultId = randomUUID();
 
-  await pool.query(
+  if (!args.attachTo) await pool.query(
     `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, commercial_snapshot)
      VALUES ($1, $2, $3, $4, 'inspecting', 1, 9900, 'USD', now(),
              '{"report_locale_set":["en-US"],"primary_report_locale":"en-US","storage_policy_snapshot":{"free_days":15,"timezone":"Asia/Shanghai","policy_version":"2026-w60"}}'::jsonb)`,
@@ -874,6 +875,43 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
     409,
   );
 
+
+  // Explicit selection of an older edition must neither revoke its replacement's
+  // shares nor release another open case's hold.
+  await custA.client.fetch("/me/business-reports/"+revOrd.reportId+"/shares", {
+    release_id:v2ReleaseId,allowed_locales:["en-US"],recipient_label:"New release only",
+  },"POST",201);
+  const ticket=(await custA.client.fetch("/me/support/cases",{
+    order_id:revOrd.orderId,report_id:revOrd.reportId,taxonomy_code:"inspection_retest",
+    subject:"First edition only",message:"Please verify the original edition and associated measurement.",
+  },"POST",201)).body;
+  const staffPath="/staff/support/tickets/"+ticket.id;
+  const desk=(await superAdmin.client.fetch(staffPath)).body;
+  assert.deepEqual(desk.eligible_reports.map((r:{affected_release_id:string;release_status:string})=>
+    [r.affected_release_id,r.release_status]),[[v2ReleaseId,"published"],[revOrd.v1ReleaseId,"under_revision"]]);
+  const collaboration={collab_type:"report_correction",business_report_id:revOrd.reportId,
+    title:"Check first edition",instructions:"Check that v1 is the affected release.",responsibility:"platform_error"};
+  await superAdmin.client.fetch(staffPath+"/collaborations",collaboration,"POST",409);
+  await superAdmin.client.fetch(staffPath+"/collaborations",{...collaboration,affected_release_id:randomUUID()},"POST",409);
+  await reviewerWh2Only.client.fetch("/staff/reports/corrections",{
+    business_report_id:revOrd.reportId,affected_release_id:revOrd.v1ReleaseId,correction_kind:"editorial_errata",
+    severity:"minor",responsibility:"platform_error",reason:"No rights on the original warehouse",
+  },"POST",403);
+  const action=(await superAdmin.client.fetch(staffPath+"/collaborations",{
+    ...collaboration,affected_release_id:revOrd.v1ReleaseId,
+  },"POST",201)).body;
+  const overlapId=action.linked_entity_id;
+  const overlap=(await superAdmin.client.fetch("/staff/reports/corrections/"+overlapId)).body.case;
+  assert.equal(overlap.affected_release_id,revOrd.v1ReleaseId);
+  assert.deepEqual(overlap.paused_clock_ids,[initialClock.id]);
+  assert.equal((await pool.query("select count(*)::int n from business_report_shares where release_id=$1 and revoked_at is null",[v2ReleaseId])).rows[0].n,1);
+  await reviewerA.client.fetch("/staff/reports/corrections/"+overlapId+"/complete-revision",
+    {new_release_id:v2ReleaseId,resolution_note:"Checked this individual issue."});
+  assert.equal((await pool.query("select status from storage_custody_clocks where id=$1",[initialClock.id])).rows[0].status,"paused_platform");
+  assert.deepEqual((await pool.query("select object_key from order_blocks where order_id=$1 and resolved_at is null",[revOrd.orderId])).rows,[{object_key:caseId}]);
+  assert.equal((await pool.query("select status from report_release_status_overrides where release_id=$1 order by created_at desc limit 1",
+    [revOrd.v1ReleaseId])).rows[0].status,"under_revision");
+
   // Complete correction case with new amendment release
   const completed = await reviewerA.client.fetch(
     `/staff/reports/corrections/${caseId}/complete-revision`,
@@ -1075,4 +1113,60 @@ test("T60-5: DB 55000 immutability triggers, tenant/RBAC/warehouse isolation, st
     pool.query(`UPDATE report_correction_cases SET resolution_note = 'tampered note' WHERE id = $1`, [caseId]),
     (e: { code?: string }) => e.code === "55000",
   );
+});
+
+test("T60-6: a support correction cannot borrow a sibling report's sample, freeze, clock or authorisation", async () => {
+  const customer = custA.client, staff = superAdmin.client;
+  const input = { orgId: custA.orgId, userId: custA.userId };
+  const shipped = await createAndPublishOrderReport({ ...input, custodyState: "outbound", tag: "SIB1" });
+  const stored = await createAndPublishOrderReport({ ...input, custodyState: "stored", tag: "SIB2", attachTo: shipped.orderId });
+  const separate = await createAndPublishOrderReport({ ...input, custodyState: "stored", tag: "SIB3", attachTo: shipped.orderId });
+  const orderId = shipped.orderId;
+  const clock = async (id:string) => (await pool.query(
+    "select id, status, free_until_at::text, paused_started_at::text from storage_custody_clocks where warehouse_item_id=$1", [id],
+  )).rows[0];
+  const otherBefore = await clock(separate.itemId);
+  const targetBefore = await clock(stored.itemId);
+  assert.equal(otherBefore.status, "free_active");
+  assert.equal(targetBefore.status, "free_active");
+  const linked = (await customer.fetch("/me/support/cases", {
+    subject: "Inspect the original shipped sample", message: "Please verify the original sleeve measurement.",
+    order_id: orderId, report_id: shipped.reportId, taxonomy_code: "inspection_retest",
+  }, "POST", 201)).body;
+  const desk = (id:string) => "/staff/support/tickets/" + id;
+  const retest = { collab_type:"reinspection_retest", title:"Review this specific report",
+    instructions:"Confirm the report source before measuring the sleeve again.", responsibility:"platform_error" };
+  const request = (ticket:string,report:string|undefined,status:number) =>
+    staff.fetch(desk(ticket)+"/collaborations", { ...retest, business_report_id:report }, "POST", status);
+  assert.deepEqual((await staff.fetch(desk(linked.id))).body.eligible_reports.map((r:{id:string})=>r.id),[shipped.reportId]);
+  await request(linked.id,stored.reportId,409);
+  const outbound = (await request(linked.id,undefined,201)).body;
+  assert.equal(outbound.collab_type,"outbound_limitation_review");
+  const closed = (await staff.fetch("/staff/reports/corrections/"+outbound.linked_entity_id)).body.case;
+  assert.equal(closed.status,"closed_with_limitations");
+  assert.equal(closed.physical_custody_at_open,"fully_outbound");
+  assert.deepEqual(closed.frozen_item_ids,[]);
+  assert.deepEqual(closed.paused_clock_ids,[]);
+  assert.deepEqual(await clock(separate.itemId),otherBefore);
+  assert.deepEqual(await clock(stored.itemId),targetBefore);
+
+  const contact = (await customer.fetch("/orders/"+orderId+"/after-sales", {
+    resolution_type:"re_inspect", reason:"Check only the remaining samples for this measurement.",
+  }, "POST", 201)).body;
+  await request(contact.ticket_id,undefined,409);
+  await request(contact.ticket_id,shipped.reportId,409);
+  const accepted = (await request(contact.ticket_id,stored.reportId,201)).body;
+  const action = (await staff.fetch("/staff/reports/corrections/"+accepted.linked_entity_id)).body.case;
+  assert.equal(action.status,"reinspection_in_progress");
+  assert.equal(action.business_report_id,stored.reportId);
+  assert.equal(action.affected_fact_version_id, (await pool.query(
+    "select fact_version_id from report_publish_releases where id=$1",[stored.v1ReleaseId])).rows[0].fact_version_id);
+  assert.deepEqual(action.frozen_item_ids,[stored.itemId]);
+  assert.deepEqual(action.paused_clock_ids,[targetBefore.id]);
+  assert.equal((await clock(stored.itemId)).status,"paused_platform");
+  assert.deepEqual(await clock(separate.itemId),otherBefore);
+  assert.equal((await pool.query("select count(*)::int n from report_correction_cases where order_id=$1",[orderId])).rows[0].n,2);
+  assert.equal((await pool.query("select count(*)::int n from report_release_status_overrides where release_id=$1",[separate.v1ReleaseId])).rows[0].n,0);
+  await reviewerWh2Only.client.fetch("/staff/reports/corrections/"+action.id,undefined,"GET",403);
+  await custB.client.fetch("/me/business-reports/"+stored.reportId+"/corrections",undefined,"GET",403);
 });

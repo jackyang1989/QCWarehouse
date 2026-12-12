@@ -4,12 +4,13 @@ import { enqueueTranslationJob } from "./ai-translation-service";
 import { audit, code, guard, lock, one, organization, revision, role, uuid, type Actor } from "./common";
 import { emitCommunicationEvent } from "./communications";
 import { savePhoto } from "./intake";
-import { assertWarehouseAccess } from "./label-templates";
+import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { normalizeLocaleTag, type EnabledLocale } from "./locale-contract";
 import {
   closeCorrectionWithOutboundLimitation,
   initiateReportReinspection,
   openReportCorrectionCase,
+  reportWarehouseSql,
 } from "./report-corrections";
 import { staffAccess } from "./staff-access";
 import { caseDetail, customerTeamLabels } from "./tickets";
@@ -1003,11 +1004,27 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
   ).rows;
 
   const eligibleReports = meta.org_id ? (await db.query(
-    `SELECT r.id, r.report_code, r.current_fact_version, o.public_no AS order_no
-     FROM report_business_reports r JOIN orders o ON o.id=r.order_id AND o.org_id=r.org_id
-     WHERE r.org_id=$1 AND ($2::uuid IS NULL OR r.order_id=$2)
-       AND EXISTS (SELECT 1 FROM report_publish_releases rel WHERE rel.business_report_id=r.id)
-     ORDER BY r.created_at DESC LIMIT 100`, [meta.org_id,meta.order_id],
+    `select br.id,br.report_code,f.fact_version current_fact_version,o.public_no order_no,
+       rel.id affected_release_id,rel.release_code,coalesce(ov.status,'published') release_status
+     from tickets k join report_business_reports br on br.org_id=k.org_id and (k.order_id is null or k.order_id=br.order_id)
+     join orders o on o.id=br.order_id and o.org_id=br.org_id
+     join report_publish_releases rel on rel.business_report_id=br.id and rel.org_id=br.org_id and rel.order_id=o.id
+     join report_fact_versions f on f.id=rel.fact_version_id and f.business_report_id=br.id and f.org_id=br.org_id and f.fact_hash=rel.fact_hash
+     left join lateral (select s.status from report_release_status_overrides s
+       where s.release_id=rel.id order by s.created_at desc,s.id desc limit 1) ov on true
+     where k.id=$1 and rel.release_kind<>'supplemental_locale'
+       and ($2::text[] is null or ${reportWarehouseSql}=any($2))
+       and (k.details->>'business_report_id' is null or k.details->>'business_report_id'=br.id::text)
+       and (k.details->>'affected_release_id' is null or k.details->>'affected_release_id'=rel.id::text)
+       and (coalesce(k.details->>'after_sales_kind','')<>'re_inspect' and k.details->>'warehouse_item_id' is null or exists (
+         select 1 from order_line_item_links a where a.order_line_id=br.order_line_id and a.org_id=br.org_id
+           and a.unlinked_at is null and a.linked_at<=rel.published_at
+           and (f.facts='{}'::jsonb or f.facts->'tasks' @> jsonb_build_array(jsonb_build_object('warehouse_item_id',a.item_id))
+                or f.facts#>'{comparison,members}' @> jsonb_build_array(jsonb_build_object('item_id',a.item_id)))
+           and (k.details->>'warehouse_item_id' is null or k.details->>'warehouse_item_id'=a.item_id::text)
+           and (coalesce(k.details->>'after_sales_kind','')<>'re_inspect' or (k.details->'reinspection_item_ids') ? a.item_id::text)
+       ))
+     order by rel.published_at desc,rel.id desc limit 100`, [ticketId,await resolveScopedWarehouses(db,actor)],
   )).rows : [];
   const eligibleRefunds = meta.org_id ? (await db.query(
     `SELECT p.id, p.currency, p.created_at, s.statement_no,
@@ -2072,6 +2089,7 @@ export const createCollaborationSchema = z.object({
   due_at: z.string().datetime().optional(),
   // Optional real downstream action parameters
   business_report_id: z.uuid().optional(),
+  affected_release_id: z.uuid().optional(),
   correction_kind: z.enum(["editorial_errata", "major_factual_error", "wrong_identity_binding", "wrong_media_or_leak", "reinspection_required"]).optional(),
   severity: z.enum(["minor", "major", "critical"]).optional(),
   responsibility: z.enum(["platform_error", "customer_requested", "external_change"]).optional(),
@@ -2115,18 +2133,28 @@ export async function createTicketCollaborationAction(
   let initialStatus: "open" | "in_progress" = "open";
 
   if (input.collab_type === "reinspection_retest" || input.collab_type === "report_correction") {
-    const reportId =
-      input.business_report_id ??
-      (typeof t.details?.business_report_id === "string" ? t.details.business_report_id : null) ??
-      (t.order_id
-        ? (
-            await db.query<{ id: string }>(
-              `SELECT id FROM report_business_reports WHERE order_id = $1 ORDER BY created_at DESC LIMIT 1`,
-              [t.order_id],
-            )
-          ).rows[0]?.id ?? null
-        : null);
-    guard(reportId, "NOT_FOUND", "Linked published business report is required to open a correction or retest.", 404);
+    const linkedReport=typeof t.details?.business_report_id==="string"?t.details.business_report_id:undefined;
+    const pinnedRelease=typeof t.details?.affected_release_id==="string"?t.details.affected_release_id:undefined;
+    guard(!input.business_report_id || !linkedReport || linkedReport===input.business_report_id,
+      "SUPPORT_CONTEXT_MISMATCH","Select the report linked to the original customer request.",409);
+    guard(!input.affected_release_id || !pinnedRelease || input.affected_release_id===pinnedRelease,
+      "SUPPORT_CONTEXT_MISMATCH","Select the version linked to the original customer request.",409);
+    const reportId=input.business_report_id??linkedReport;
+    guard(reportId,"SUPPORT_CONTEXT_MISMATCH","Confirm the report with the customer before opening a correction.",409);
+
+    // These IDs are taken from the original request under lock, never from the
+    // operator's form. An older request without a verifiable scope needs review.
+    let itemIds:string[]|undefined;
+    if (t.details?.after_sales_kind==="re_inspect") {
+      const original=z.array(z.uuid()).min(1).safeParse(t.details.reinspection_item_ids);
+      guard(original.success && t.order_id,"SUPPORT_CONTEXT_MISMATCH","Confirm the original samples with the customer.",409);
+      itemIds=original.data;
+    }
+    if (typeof t.details?.warehouse_item_id==="string") {
+      const item=t.details.warehouse_item_id;
+      guard(!itemIds||itemIds.includes(item),"SUPPORT_CONTEXT_MISMATCH","Confirm the selected sample.",409);
+      itemIds=[item];
+    }
 
     // Check report belongs to ticket org
     const rptRow = (
@@ -2141,6 +2169,7 @@ export async function createTicketCollaborationAction(
 
     const caseCreated = await openReportCorrectionCase(db, actor, {
       business_report_id: rptRow.id,
+      affected_release_id: input.affected_release_id??pinnedRelease,
       correction_kind:
         input.correction_kind ??
         (input.collab_type === "reinspection_retest" ? "reinspection_required" : "major_factual_error"),
@@ -2149,7 +2178,7 @@ export async function createTicketCollaborationAction(
       reason: `[${t.public_no}] ${input.title}`,
       scope_summary: input.instructions,
       assigned_to: input.assigned_user_id,
-    });
+    }, itemIds ? {ticketId,itemIds} : undefined);
 
     linkedEntityType = "report_correction_cases";
     linkedEntityId = String(caseCreated.case.id);

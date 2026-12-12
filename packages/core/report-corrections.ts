@@ -150,61 +150,167 @@ async function requireCorrectionStaffRead(db: DB, actor: Actor) {
   );
 }
 
-async function resolveOrderWarehouseId(db: DB, orderId: string, orderLineId?: string | null): Promise<string | null> {
-  const row = (
-    await db.query<{ warehouse_id: string | null }>(
-      `SELECT COALESCE(
-         (SELECT t.warehouse_id
-          FROM inspection_tasks t
-          JOIN order_lines ol ON ol.id = t.order_line_id
-          WHERE ol.order_id = $1 AND t.warehouse_id IS NOT NULL AND t.state <> 'VOID'
-          ORDER BY t.id DESC LIMIT 1),
-         (SELECT COALESCE(sl.warehouse_id, p.warehouse_id)
-          FROM order_line_item_links l
-          JOIN order_lines ol ON ol.id = l.order_line_id
-          JOIN warehouse_items w ON w.id = l.item_id
-          LEFT JOIN storage_locations sl ON sl.id = w.location_id
-          LEFT JOIN packages p ON p.id = w.package_id
-          WHERE ol.order_id = $1 AND l.unlinked_at IS NULL
-          ORDER BY l.linked_at DESC LIMIT 1),
-         (SELECT t.warehouse_id
-          FROM inspection_tasks t
-          WHERE t.order_line_id = $2 AND t.warehouse_id IS NOT NULL
-          LIMIT 1)
-       ) AS warehouse_id`,
-      [orderId, orderLineId ?? null],
-    )
-  ).rows[0];
-  return row?.warehouse_id ?? null;
+// The published fact, not another line of the same order, defines the warehouse.
+// Scoped roles must not inherit unrestricted access from a missing/conflicting warehouse.
+export const reportWarehouseSql = `(
+  select case when count(distinct wh)=1 then min(wh) end from (
+    select f.facts#>>'{scope,warehouse_id}' wh
+    union all select b.warehouse_id::text from compiled_task_batches b
+      where b.id=br.compiled_batch_id and b.order_line_id=br.order_line_id and b.org_id=br.org_id
+    union all select t.warehouse_id::text from inspection_tasks t
+      where t.order_line_id=br.order_line_id and (br.compiled_batch_id is null or t.compiled_batch_id=br.compiled_batch_id)
+        and (f.facts='{}'::jsonb or f.facts->'tasks' @> jsonb_build_array(jsonb_build_object('id',t.id)))
+    union all select coalesce(loc.warehouse_id,p.warehouse_id)::text
+      from order_line_item_links a join warehouse_items w on w.id=a.item_id and w.org_id=a.org_id
+      left join storage_locations loc on loc.id=w.location_id
+      left join packages p on p.id=w.package_id and p.org_id=a.org_id
+      where a.order_line_id=br.order_line_id and a.org_id=br.org_id and a.unlinked_at is null
+        and (f.facts='{}'::jsonb or f.facts->'tasks' @> jsonb_build_array(jsonb_build_object('warehouse_item_id',a.item_id))
+          or f.facts#>'{comparison,members}' @> jsonb_build_array(jsonb_build_object('item_id',a.item_id)))
+  ) sources
+)`;
+
+async function requireCaseWarehouse(db:DB, actor:Actor, c:CorrectionCaseRow) {
+  const warehouse=(await db.query<{wh:string|null}>(
+    `select ${reportWarehouseSql} wh from report_business_reports br
+      join report_fact_versions f on f.business_report_id=br.id and f.org_id=br.org_id
+      where br.id=$1 and f.id=$2 and br.order_id=$3 and br.org_id=$4`,
+    [c.business_report_id,c.affected_fact_version_id,c.order_id,c.org_id],
+  )).rows[0];
+  await requireWarehouse(db,actor,warehouse?.wh);
 }
 
-async function collectOrderCustodyState(db: DB, orderId: string) {
-  const items = (
-    await db.query<{ item_id: string; custody_state: string }>(
-      `SELECT DISTINCT w.id AS item_id, w.custody_state
-       FROM order_line_item_links l
-       JOIN order_lines ol ON ol.id = l.order_line_id
-       JOIN warehouse_items w ON w.id = l.item_id
-       WHERE ol.order_id = $1 AND l.unlinked_at IS NULL`,
-      [orderId],
-    )
-  ).rows;
-  const inWarehouseItemIds = items
-    .filter((i) => i.custody_state === "received" || i.custody_state === "stored")
-    .map((i) => i.item_id);
-  const allItemIds = items.map((i) => i.item_id);
-  const physicalCustody: "in_warehouse" | "partially_outbound" | "fully_outbound" =
-    inWarehouseItemIds.length === 0
-      ? "fully_outbound"
-      : inWarehouseItemIds.length === items.length
-        ? "in_warehouse"
-        : "partially_outbound";
-  return { allItemIds, inWarehouseItemIds, physicalCustody };
+async function requireWarehouse(db:DB,actor:Actor,wh:string|null|undefined) {
+  if (wh) return assertWarehouseAccess(db,actor,wh);
+  guard(await resolveScopedWarehouses(db,actor)===null,"WAREHOUSE_SCOPE_DENIED","Cannot verify this report's warehouse.",403);
+}
+
+function requireSource(condition:unknown): asserts condition {
+  guard(condition,"INVALID_CORRECTION_TARGET","Confirm the original report version, linked samples and current custody before proceeding.",409);
+}
+
+type ReportTarget = {id:string;org_id:string;order_id:string;order_line_id:string;compiled_batch_id:string|null};
+type RequestedItems = {itemIds: string[]; ticketId: string};
+const assignmentFacts = z.object({
+  scope:z.object({org_id:z.uuid(),order_id:z.uuid(),order_line_id:z.uuid(),compiled_batch_id:z.uuid().nullable()}),
+  tasks:z.array(z.object({id:z.uuid(),warehouse_item_id:z.uuid().nullable(),group_id:z.uuid().nullable()})).min(1),
+  comparison:z.object({members:z.array(z.object({assignment_id:z.uuid(),item_id:z.uuid()}))}).nullish(),
+});
+
+async function collectReportCustody(db:DB,reportId:string,releaseId:string,requested?:RequestedItems,existing?:CorrectionCaseRow) {
+  const source=(await db.query<ReportTarget & {quantity:number;facts:unknown;fact_version_id:string;scope_ids:string[]|null}>(
+    `select br.id,br.org_id,br.order_id,br.order_line_id,br.compiled_batch_id,l.quantity,r.fact_version_id,
+       case when f.facts='{}'::jsonb then f.facts else jsonb_build_object(
+         'scope',f.facts->'scope','tasks',f.facts->'tasks','comparison',f.facts->'comparison') end facts,
+       (select a.after->'scoped_item_ids' from audit_events a where a.action='report_correction_opened'
+          and a.entity_type='report_correction_case' and a.entity_id=$3 and a.actor_type='staff'
+          and a.after->>'affected_release_id'=r.id::text and a.after->>'business_report_id'=br.id::text) scope_ids
+     from report_business_reports br
+     join order_lines l on l.id=br.order_line_id and l.org_id=br.org_id and l.order_id=br.order_id
+     join report_publish_releases r on r.business_report_id=br.id and r.org_id=br.org_id and r.order_id=l.order_id
+     join report_fact_versions f on f.id=r.fact_version_id and f.business_report_id=br.id
+       and f.org_id=br.org_id and f.fact_hash=r.fact_hash
+     where br.id=$1 and r.id=$2 for share of l`,[reportId,releaseId,existing?.id??null],
+  )).rows[0];
+  requireSource(source && (!existing || (source.org_id===existing.org_id && source.order_id===existing.order_id &&
+    source.fact_version_id===existing.affected_fact_version_id)));
+
+  const legacy=source.facts && typeof source.facts==="object" && !Object.keys(source.facts).length;
+  const ids=new Set<string>();
+  if (!legacy) {
+    const parsed=assignmentFacts.safeParse(source.facts);
+    requireSource(parsed.success);
+    const {scope,tasks,comparison}=parsed.data;
+    requireSource(scope.org_id===source.org_id && scope.order_id===source.order_id &&
+      scope.order_line_id===source.order_line_id && scope.compiled_batch_id===source.compiled_batch_id);
+    // Match every frozen task to its own assignment or comparison group; a
+    // carton-only task and uninspected custody rows do not grant sample rights.
+    const linked=(await db.query<{id:string;group_id:string|null;assignment_id:string|null;item_id:string|null}>(
+      `select t.id,t.group_id,a.id assignment_id,a.item_id from inspection_tasks t
+        left join group_members gm on gm.group_id=t.group_id
+        left join order_line_item_links a on a.id=coalesce(gm.assignment_id,t.assignment_id)
+          and a.order_line_id=t.order_line_id and a.org_id=$3 and a.unlinked_at is null
+        where t.id=any($1::uuid[]) and t.order_line_id=$2 and ($4::uuid is null or t.compiled_batch_id=$4)
+        for share of t`,[tasks.map(t=>t.id),source.order_line_id,source.org_id,source.compiled_batch_id],
+    )).rows;
+    for(const task of tasks) {
+      const items=linked.filter(x=>x.id===task.id && x.group_id===task.group_id);
+      requireSource(items.length);
+      if(task.warehouse_item_id) {
+        requireSource(items.some(x=>x.item_id===task.warehouse_item_id));
+        ids.add(task.warehouse_item_id);
+      }
+      if(task.group_id) {
+        for(const member of items) {
+          requireSource(member.item_id && comparison?.members.some(m=>m.assignment_id===member.assignment_id && m.item_id===member.item_id));
+          ids.add(member.item_id);
+        }
+      }
+    }
+    requireSource(ids.size && (!comparison || comparison.members.every(m=>ids.has(m.item_id))));
+  } else {
+    // Pre-task snapshots: accept only a single unambiguous whole-line original,
+    // assigned at publication. Never infer the members of a batch or sample set.
+    requireSource(source.quantity===1 && !source.compiled_batch_id);
+  }
+
+  const authorized=requested?.itemIds??source.scope_ids;
+  if(authorized) requireSource(authorized.length>0);
+  const items=(await db.query<{item_id:string;custody_state:string}>(
+    `select w.id item_id,w.custody_state from order_line_item_links a
+      join warehouse_items w on w.id=a.item_id and w.org_id=a.org_id
+      join report_publish_releases r on r.id=$3
+      where a.order_line_id=$1 and a.org_id=$2 and a.unlinked_at is null and a.linked_at<=r.published_at
+        and ($4::uuid[] is null or w.id=any($4))
+      order by w.id for share of a,w`,[source.order_line_id,source.org_id,releaseId,legacy?null:[...ids]],
+  )).rows;
+  requireSource(items.length===(legacy?1:ids.size));
+  const selected=items.filter(i=>!authorized||authorized.includes(i.item_id));
+  requireSource(selected.length && selected.every(i=>["received","stored","outbound"].includes(i.custody_state)));
+  if(source.scope_ids) requireSource(selected.length===source.scope_ids.length);
+  const inWarehouseItemIds=selected.filter(i=>i.custody_state!=="outbound").map(i=>i.item_id);
+  const allItemIds=selected.map(i=>i.item_id);
+  const physicalCustody = !inWarehouseItemIds.length ? "fully_outbound" : inWarehouseItemIds.length===selected.length
+    ? "in_warehouse" : "partially_outbound";
+  return {allItemIds,inWarehouseItemIds,physicalCustody};
+}
+
+function caseCustody(db:DB,c:CorrectionCaseRow) {
+  return collectReportCustody(db,c.business_report_id,c.affected_release_id,undefined,c);
+}
+
+// Older order-wide holds retain their original effect. Only a verified opening
+// audit and its immutable report/release may narrow a correction block.
+const certifiedCorrection = `select 1 from report_correction_cases rc
+  join report_business_reports src on src.id=rc.business_report_id and src.org_id=rc.org_id and src.order_id=rc.order_id
+  join report_publish_releases rel on rel.id=rc.affected_release_id and rel.business_report_id=src.id
+    and rel.org_id=src.org_id and rel.order_id=src.order_id and rel.fact_version_id=rc.affected_fact_version_id
+  join audit_events ae on ae.entity_id=rc.id and ae.entity_type='report_correction_case'
+    and ae.action='report_correction_opened' and ae.actor_type='staff' and ae.actor_id=rc.opened_by
+    and ae.after->>'affected_release_id'=rel.id::text and ae.after->>'business_report_id'=src.id::text
+    and ae.after->'frozen_item_ids'=to_jsonb(rc.frozen_item_ids)
+    and ae.after->>'scope_contract'='published_samples_v1' and jsonb_typeof(ae.after->'scoped_item_ids')='array'
+  where rc.id::text=ob.object_key and rc.order_id=ob.order_id and cardinality(rc.frozen_item_ids)>0
+    and (ae.after->'scoped_item_ids') @> to_jsonb(rc.frozen_item_ids)`;
+
+export function activeDispatchBlockSql(item:"a.item_id"|"l.item_id") {
+  return `(ob.reason<>'report_correction_freeze' or not exists(
+    ${certifiedCorrection} and not ((ae.after->'scoped_item_ids') ? ${item}::text)
+  ))`;
+}
+
+export function activePublishBlockSql() {
+  return `(ob.reason<>'report_correction_freeze' or ($2::text<>'amendment' and not exists(
+    ${certifiedCorrection} and exists(select 1 from report_business_reports target
+      where target.id=$3 and target.org_id=src.org_id and target.order_id=src.order_id
+      and (target.order_line_id<>src.order_line_id or target.compiled_batch_id<>src.compiled_batch_id))
+  )))`;
 }
 
 async function revokeActiveSharesForReport(
   db: DB,
   businessReportId: string,
+  factVersionId: string,
   actorId: string,
   revokeReason: string,
 ): Promise<Array<{ id: string; recipient_label: string | null }>> {
@@ -216,8 +322,9 @@ async function revokeActiveSharesForReport(
            revoke_reason = $3
        WHERE business_report_id = $1
          AND revoked_at IS NULL
+         AND release_id in (select id from report_publish_releases where business_report_id=$1 and fact_version_id=$4)
        RETURNING id, recipient_label`,
-      [businessReportId, actorId, revokeReason],
+      [businessReportId, actorId, revokeReason, factVersionId],
     )
   ).rows;
   return revoked;
@@ -242,12 +349,9 @@ async function freezeLinkedBenchmarksForCase(
        FROM golden_sample_benchmarks
        WHERE org_id = $1
          AND state NOT IN ('retired', 'retrieved')
-         AND (
-           order_id = $2
-           OR ($3::uuid[] <> '{}'::uuid[] AND item_id = ANY($3::uuid[]))
-         )
+         AND item_id = ANY($2::uuid[])
        FOR UPDATE`,
-      [args.orgId, args.orderId, args.allItemIds],
+      [args.orgId, args.allItemIds],
     )
   ).rows;
 
@@ -368,6 +472,14 @@ async function appendOverrideForFactVersion(
     approvedBy: string;
   },
 ) {
+  // Serialize concurrent dispositions of the same released facts. A second
+  // case may still require review even after one issue has been corrected.
+  await db.query("select id from report_business_reports where id=$1 for update",[args.businessReportId]);
+  if (args.status==="superseded_by_revision" && (await db.query(
+    `select id from report_correction_cases where business_report_id=$1 and affected_fact_version_id=$2
+       and id<>$3 and status not in ('superseded','closed_with_limitations') limit 1`,
+    [args.businessReportId,args.factVersionId,args.correctionCaseId],
+  )).rowCount) return;
   const siblingReleases = (
     await db.query<{ id: string }>(
       `SELECT id
@@ -493,7 +605,7 @@ async function loadCaseChildren(db: DB, caseRow: CorrectionCaseRow) {
   };
 }
 
-export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: unknown) {
+export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: unknown, requested?: RequestedItems) {
   await requireCorrectionStaffOpen(db, actor);
   const input = openReportCorrectionSchema.parse(rawInput ?? {});
 
@@ -515,36 +627,18 @@ export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: u
   ).rows[0];
   guard(reportRow, "NOT_FOUND", `Business report '${input.business_report_id}' not found.`, 404);
 
-  const warehouseId = await resolveOrderWarehouseId(db, reportRow.order_id, reportRow.order_line_id);
-  await assertWarehouseAccess(db, actor, warehouseId);
-
-  const releaseRow = (
-    await db.query<{
-      id: string;
-      fact_version_id: string;
-      release_code: string;
-      release_kind: string;
-    }>(
-      input.affected_release_id
-        ? `SELECT id, fact_version_id, release_code, release_kind
-           FROM report_publish_releases
-           WHERE id = $1 AND business_report_id = $2`
-        : `SELECT id, fact_version_id, release_code, release_kind
-           FROM report_publish_releases
-           WHERE business_report_id = $1
-           ORDER BY published_at DESC, id DESC
-           LIMIT 1`,
-      input.affected_release_id
-        ? [input.affected_release_id, reportRow.id]
-        : [reportRow.id],
-    )
-  ).rows[0];
-  guard(
-    releaseRow,
-    "INVALID_CORRECTION_TARGET",
-    "Business report must have at least one published release before opening a correction case.",
-    409,
-  );
+  const releases = (await db.query<{id:string;fact_version_id:string;release_code:string;warehouse_id:string|null}>(
+    `select r.id,r.fact_version_id,r.release_code,${reportWarehouseSql} warehouse_id
+     from report_business_reports br join report_publish_releases r
+       on r.business_report_id=br.id and r.order_id=br.order_id and r.org_id=br.org_id
+     join report_fact_versions f on f.id=r.fact_version_id and f.business_report_id=br.id and f.org_id=br.org_id
+     where br.id=$1 and (case when $2::uuid is null then r.release_kind<>'supplemental_locale' else r.id=$2 end)
+     limit 2`,[reportRow.id,input.affected_release_id??null],
+  )).rows;
+  // A customer-selected report is not consent to substitute its newest revision.
+  requireSource(releases.length===1);
+  const releaseRow=releases[0]!;
+  await requireWarehouse(db,actor,releaseRow.warehouse_id);
 
   const latestOverride = (
     await db.query<{ status: string }>(
@@ -579,11 +673,12 @@ export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: u
 
   const caseId = uuid();
   const caseCode = `RCOR-${uuid().slice(0, 10).toUpperCase()}`;
-  const custody = await collectOrderCustodyState(db, reportRow.order_id);
+  const custody = await collectReportCustody(db,reportRow.id,releaseRow.id,requested);
   const frozenItemIds = custody.physicalCustody === "fully_outbound" ? [] : custody.inWarehouseItemIds;
   const revokedShares = await revokeActiveSharesForReport(
     db,
     reportRow.id,
+    releaseRow.fact_version_id,
     actor.id,
     `report_correction:${caseCode}`,
   );
@@ -609,6 +704,7 @@ export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: u
       reportRow.order_id,
       "pause",
       `Report correction platform rework (${caseCode}): ${input.reason}`,
+      undefined, {caseId,itemIds:frozenItemIds},
     );
   }
 
@@ -718,6 +814,9 @@ export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: u
     case_code: caseCode,
     business_report_id: reportRow.id,
     affected_release_id: releaseRow.id,
+    scope_contract: "published_samples_v1",
+    scoped_item_ids: custody.allItemIds,
+    ...(requested ? {source_ticket_id:requested.ticketId} : {}),
     responsibility: input.responsibility,
     physical_custody_at_open: custody.physicalCustody,
     frozen_item_ids: frozenItemIds,
@@ -765,8 +864,7 @@ export async function approveReportReleaseRevocation(
   ).rows[0];
   guard(caseRow, "NOT_FOUND", `Report correction case '${caseId}' not found.`, 404);
 
-  const warehouseId = await resolveOrderWarehouseId(db, caseRow.order_id);
-  await assertWarehouseAccess(db, actor, warehouseId);
+  await requireCaseWarehouse(db,actor,caseRow);
 
   guard(
     caseRow.status !== "revoked",
@@ -805,6 +903,7 @@ export async function approveReportReleaseRevocation(
   const extraShares = await revokeActiveSharesForReport(
     db,
     caseRow.business_report_id,
+    caseRow.affected_fact_version_id,
     actor.id,
     `report_revoked:${caseRow.case_code}`,
   );
@@ -812,7 +911,7 @@ export async function approveReportReleaseRevocation(
     new Set([...caseRow.revoked_share_ids, ...extraShares.map((s) => s.id)]),
   );
 
-  const custody = await collectOrderCustodyState(db, caseRow.order_id);
+  const custody = await caseCustody(db,caseRow);
   const extraBench = await freezeLinkedBenchmarksForCase(db, {
     caseId: caseRow.id,
     caseCode: caseRow.case_code,
@@ -897,8 +996,7 @@ export async function initiateReportReinspection(
   ).rows[0];
   guard(caseRow, "NOT_FOUND", `Report correction case '${caseId}' not found.`, 404);
 
-  const warehouseId = await resolveOrderWarehouseId(db, caseRow.order_id);
-  await assertWarehouseAccess(db, actor, warehouseId);
+  await requireCaseWarehouse(db,actor,caseRow);
 
   guard(
     caseRow.status !== "superseded" && caseRow.status !== "closed_with_limitations",
@@ -907,7 +1005,7 @@ export async function initiateReportReinspection(
     409,
   );
 
-  const custody = await collectOrderCustodyState(db, caseRow.order_id);
+  const custody = await caseCustody(db,caseRow);
   if (caseRow.physical_custody_at_open === "fully_outbound" || custody.inWarehouseItemIds.length === 0) {
     throw new Problem(
       "REINSPECTION_BLOCKED_OUTBOUND",
@@ -916,6 +1014,7 @@ export async function initiateReportReinspection(
     );
   }
 
+  requireSource(custody.inWarehouseItemIds.every(id=>caseRow.frozen_item_ids.includes(id)));
   const updated = (
     await db.query<CorrectionCaseRow>(
       `UPDATE report_correction_cases
@@ -956,8 +1055,7 @@ export async function resolveCorrectionBenchmarkImpact(
   ).rows[0];
   guard(caseRow, "NOT_FOUND", `Report correction case '${caseId}' not found.`, 404);
 
-  const warehouseId = await resolveOrderWarehouseId(db, caseRow.order_id);
-  await assertWarehouseAccess(db, actor, warehouseId);
+  await requireCaseWarehouse(db,actor,caseRow);
 
   const impact = (
     await db.query<{
@@ -1094,8 +1192,7 @@ export async function completeReportCorrectionWithRevision(
   ).rows[0];
   guard(caseRow, "NOT_FOUND", `Report correction case '${caseId}' not found.`, 404);
 
-  const warehouseId = await resolveOrderWarehouseId(db, caseRow.order_id);
-  await assertWarehouseAccess(db, actor, warehouseId);
+  await requireCaseWarehouse(db,actor,caseRow);
 
   guard(
     caseRow.status !== "superseded" && caseRow.status !== "closed_with_limitations",
@@ -1190,7 +1287,7 @@ export async function completeReportCorrectionWithRevision(
       caseRow.order_id,
       "resume",
       `Resumed after correction revision release (${newRelease.release_code})`,
-      caseRow.paused_clock_ids,
+      caseRow.paused_clock_ids, {caseId:caseRow.id,itemIds:caseRow.frozen_item_ids},
     );
   }
 
@@ -1236,8 +1333,7 @@ export async function closeCorrectionWithOutboundLimitation(
   ).rows[0];
   guard(caseRow, "NOT_FOUND", `Report correction case '${caseId}' not found.`, 404);
 
-  const warehouseId = await resolveOrderWarehouseId(db, caseRow.order_id);
-  await assertWarehouseAccess(db, actor, warehouseId);
+  await requireCaseWarehouse(db,actor,caseRow);
 
   guard(
     caseRow.status !== "superseded" && caseRow.status !== "closed_with_limitations",
@@ -1246,9 +1342,9 @@ export async function closeCorrectionWithOutboundLimitation(
     409,
   );
 
-  const custody = await collectOrderCustodyState(db, caseRow.order_id);
+  const custody = await caseCustody(db,caseRow);
   guard(
-    caseRow.physical_custody_at_open === "fully_outbound" || custody.inWarehouseItemIds.length === 0,
+    custody.inWarehouseItemIds.length === 0,
     "INVALID_CORRECTION_STATE",
     "Items remain in warehouse custody; complete physical re-inspection instead of closing with outbound limitations.",
     409,
@@ -1271,7 +1367,7 @@ export async function closeCorrectionWithOutboundLimitation(
       caseRow.order_id,
       "resume",
       `Resumed on outbound-limitation closure (${caseRow.case_code})`,
-      caseRow.paused_clock_ids,
+      caseRow.paused_clock_ids, {caseId:caseRow.id,itemIds:caseRow.frozen_item_ids},
     );
   }
 
@@ -1334,23 +1430,10 @@ export async function listReportCorrectionCases(db: DB, actor: Actor, rawQuery: 
 
   const rows = (
     await db.query<CorrectionCaseRow & { report_code: string; warehouse_id: string | null }>(
-      `SELECT c.*, br.report_code,
-              COALESCE(
-                (SELECT t.warehouse_id FROM inspection_tasks t
-                 JOIN order_lines ol ON ol.id = t.order_line_id
-                 WHERE ol.order_id = c.order_id AND t.warehouse_id IS NOT NULL AND t.state <> 'VOID'
-                 ORDER BY t.id DESC LIMIT 1),
-                (SELECT COALESCE(sl.warehouse_id, p.warehouse_id)
-                 FROM order_line_item_links l
-                 JOIN order_lines ol ON ol.id = l.order_line_id
-                 JOIN warehouse_items w ON w.id = l.item_id
-                 LEFT JOIN storage_locations sl ON sl.id = w.location_id
-                 LEFT JOIN packages p ON p.id = w.package_id
-                 WHERE ol.order_id = c.order_id AND l.unlinked_at IS NULL
-                 ORDER BY l.linked_at DESC LIMIT 1)
-              ) AS warehouse_id
+      `SELECT c.*, br.report_code,${reportWarehouseSql} AS warehouse_id
        FROM report_correction_cases c
-       JOIN report_business_reports br ON br.id = c.business_report_id
+       JOIN report_business_reports br ON br.id=c.business_report_id and br.org_id=c.org_id and br.order_id=c.order_id
+       JOIN report_fact_versions f on f.id=c.affected_fact_version_id and f.business_report_id=br.id and f.org_id=br.org_id
        ${where}
        ORDER BY c.created_at DESC
        LIMIT 100`,
@@ -1377,8 +1460,7 @@ export async function getReportCorrectionCaseDetail(db: DB, actor: Actor, caseId
   ).rows[0];
   guard(caseRow, "NOT_FOUND", `Report correction case '${caseId}' not found.`, 404);
 
-  const warehouseId = await resolveOrderWarehouseId(db, caseRow.order_id);
-  await assertWarehouseAccess(db, actor, warehouseId);
+  await requireCaseWarehouse(db,actor,caseRow);
   return loadCaseChildren(db, caseRow);
 }
 
