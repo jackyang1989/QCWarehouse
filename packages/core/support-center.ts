@@ -2184,7 +2184,7 @@ export async function createTicketCollaborationAction(
       reason: `[${t.public_no}] ${input.title}`,
       scope_summary: input.instructions,
       assigned_to: input.assigned_user_id,
-    }, itemIds ? {ticketId,itemIds} : undefined);
+    }, itemIds ? {ticketId,itemIds} : undefined, input.collab_type === "reinspection_retest");
 
     linkedEntityType = "report_correction_cases";
     linkedEntityId = String(caseCreated.case.id);

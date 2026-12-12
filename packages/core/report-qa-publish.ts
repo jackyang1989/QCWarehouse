@@ -3,7 +3,7 @@ import { reportMediaSource } from "./report-evidence";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { activePublishBlockSql } from "./report-corrections";
-import { applyReinspectionRelease } from "./report-reinspection";
+import { applyReinspectionRelease, pendingQaReturnSql } from "./report-reinspection";
 import { pool, transaction, type DB } from "../db";
 import { audit, guard, lock, one, Problem, role, uuid, type Actor } from "./common";
 import { staffAccess } from "./staff-access";
@@ -349,21 +349,33 @@ function buildRevisionDiffSummary(
     const currResults = Array.isArray(currentFact.facts.inspection_results)
       ? (currentFact.facts.inspection_results as Array<Record<string, unknown>>)
       : [];
-    const prevMap = new Map(prevResults.map((r) => [`${r.task_id}:${r.item_key}`, r]));
-    const currMap = new Map(currResults.map((r) => [`${r.source_task_id??r.task_id}:${r.item_key}`, r]));
+    // Both sides are keyed by the original task AND member. A follow-up visit
+    // replaces a point on that member, not every sibling with the same metric.
+    const measurementKey=(r:Record<string,unknown>)=>
+      JSON.stringify([r.source_task_id??r.task_id,r.component])+":"+r.item_key;
+    const label=(r:Record<string,unknown>,facts:Record<string,unknown>)=>{
+      const members=(facts.comparison as {members?:Array<{item_id:string;item_code:string}>}|null)?.members;
+      const tasks=(facts.tasks as Array<{id:string;item_code?:string}>|undefined);
+      const item=members?.find(m=>m.item_id===r.component || m.item_code===r.component)?.item_code
+        ?? tasks?.find(t=>t.id===r.task_id)?.item_code;
+      return {item_key:r.item_key,item_code:item??null,point_label_en:r.point_label_en??null,point_label_zh:r.point_label_zh??null};
+    };
+    const prevMap = new Map(prevResults.map(r=>[measurementKey(r),r]));
+    const currMap = new Map(currResults.map(r=>[measurementKey(r),r]));
     for (const curr of currResults) {
-      const k = `${curr.source_task_id??curr.task_id}:${curr.item_key}`;
+      const k = measurementKey(curr);
       const prev = prevMap.get(k);
       if (!prev) {
         measurementDiffs.push({
-          key: k,
+          key: k, ...label(curr,currentFact.facts),
           change: "added",
+          after_unit: curr.unit ?? null,
           after_value: curr.typed_value ?? null,
           after_status: curr.status ?? null,
         });
       } else if (canonicalJson(prev) !== canonicalJson(curr)) {
         measurementDiffs.push({
-          key: k,
+          key: k, ...label(curr,currentFact.facts),
           change: "modified",
           before_value: prev.typed_value ?? null,
           after_value: curr.typed_value ?? null,
@@ -375,10 +387,10 @@ function buildRevisionDiffSummary(
       }
     }
     for (const prev of prevResults) {
-      const k = `${prev.task_id}:${prev.item_key}`;
+      const k = measurementKey(prev);
       if (!currMap.has(k)) {
         measurementDiffs.push({
-          key: k,
+          key: k, ...label(prev,previousFact.facts),
           change: "removed",
           before_value: prev.typed_value ?? null,
           before_status: prev.status ?? null,
@@ -755,8 +767,8 @@ export async function listBusinessReportQaQueue(
     await db.query<Record<string, unknown>>(
       `WITH scoped AS (SELECT br.*, o.public_no AS order_public_no, o.state AS order_state,
               (SELECT COUNT(*)::int FROM report_qa_return_items ri
-               JOIN report_fact_versions fv ON fv.id = ri.fact_version_id
-               WHERE fv.business_report_id = br.id AND fv.status = 'frozen' AND ri.status = 'open') AS open_return_count,
+               JOIN report_fact_versions fv ON fv.business_report_id = ri.business_report_id
+               WHERE fv.business_report_id = br.id AND fv.status = 'frozen' AND ${pendingQaReturnSql("fv.id")}) AS open_return_count,
               (SELECT COALESCE(
                 (SELECT t.warehouse_id FROM inspection_tasks t
                  WHERE t.order_line_id = br.order_line_id AND t.state <> 'VOID'
@@ -824,7 +836,7 @@ export async function listBusinessReportQaQueue(
     const openReturnRows = fact
       ? (
           await db.query<Record<string, unknown>>(
-            `SELECT * FROM report_qa_return_items WHERE fact_version_id = $1 AND status = 'open'`,
+            `SELECT ri.* FROM report_qa_return_items ri WHERE ${pendingQaReturnSql("$1")}`,
             [fact.id],
           )
         ).rows
@@ -951,10 +963,11 @@ export async function getBusinessReportQaWorkbench(
 
   const returnItems = (
     await db.query<Record<string, unknown>>(
-      `SELECT * FROM report_qa_return_items
-       WHERE business_report_id = $1
-       ORDER BY created_at DESC`,
-      [businessReportId],
+      `SELECT ri.*, ${pendingQaReturnSql("$2")} AS pending_for_current
+       FROM report_qa_return_items ri
+       WHERE ri.business_report_id = $1
+       ORDER BY ri.created_at DESC`,
+      [businessReportId,currentFact?.id??null],
     )
   ).rows;
 
@@ -1043,8 +1056,7 @@ export async function getBusinessReportQaWorkbench(
       }
       const openLocReturns = returnItems.filter(
         (ri) =>
-          ri.fact_version_id === currentFact.id &&
-          ri.status === "open" &&
+          ri.pending_for_current &&
           (!ri.locale || ri.locale === locale),
       );
       if (openLocReturns.length > 0) {
@@ -1066,6 +1078,17 @@ export async function getBusinessReportQaWorkbench(
       ? (filters.issue_category as QaIssueCategory)
       : null;
 
+  const trace=currentFact?.facts.reinspection as {source_release_id?:string;source_fact_id?:string}|undefined;
+  const sourceRelease=trace && releases.find(r=>r.id===trace.source_release_id && r.fact_version_id===trace.source_fact_id);
+  const publishedFact=sourceRelease && factVersions.find(f=>f.id===sourceRelease.fact_version_id &&
+    f.fact_hash===sourceRelease.fact_hash && currentFact && f.fact_version<currentFact.fact_version);
+  // The previous draft is useful in QA, but only the exact issued variants
+  // (not a discarded candidate or later translation) are a delivery baseline.
+  const publishedVariants=publishedFact && sourceRelease ? (await db.query<Record<string,unknown>>(
+    `select v.* from report_language_variants v join report_publish_releases r on r.id=$1
+      join lateral jsonb_array_elements(r.published_variants_manifest) m on m->>'variant_id'=v.id::text
+      where v.fact_version_id=$2 and v.business_report_id=r.business_report_id and m->>'sha256'=v.published_sha256`,
+      [sourceRelease.id,publishedFact.id])).rows:[];
   const carriedVerifiedKeys = Array.from(
     new Set(qaReviews.flatMap((r) => (Array.isArray(r.verified_item_keys) ? (r.verified_item_keys as string[]) : []))),
   );
@@ -1084,6 +1107,8 @@ export async function getBusinessReportQaWorkbench(
     return_items: returnItems,
     qa_reviews: qaReviews,
     carried_verified_item_keys: carriedVerifiedKeys,
+    published_baseline_diff: publishedFact
+      ? buildRevisionDiffSummary(currentFact,publishedFact,liveVariants,[],publishedVariants) : null,
     revision_diff: buildRevisionDiffSummary(currentFact, previousFact, liveVariants, supersededVariants, previousFactVariants),
     releases,
     publish_attempts: attempts,
@@ -1760,9 +1785,9 @@ export async function publishBusinessReportReleaseIsolated(
     const openReturns = (
       await db.query<{ id: string; locale: string | null; target_type: string; target_ref: string }>(
         `SELECT id, locale, target_type, target_ref
-         FROM report_qa_return_items
-         WHERE fact_version_id = $1 AND status = 'open'
-           AND (locale IS NULL OR locale = ANY($2::text[]))`,
+         FROM report_qa_return_items ri
+         WHERE ${pendingQaReturnSql("$1")}
+           AND (ri.locale IS NULL OR ri.locale = ANY($2::text[]))`,
         [currentFact.id, targetLocales],
       )
     ).rows;
@@ -2239,6 +2264,10 @@ export async function publishBusinessReportReleaseIsolated(
         throw new Error("Simulated atomic DB commit failure");
       }
 
+      guard(!(await db.query(`select 1 from report_qa_return_items ri where ${pendingQaReturnSql("$1")}
+          and (ri.locale is null or ri.locale=any($2::text[])) limit 1`,
+        [prep.currentFact.id,prep.targetLocales])).rowCount,
+        "REPORT_QA_RETURNS_OPEN","A targeted QA return is awaiting resolution or verification.",409);
       await applyReinspectionRelease(db,actor,prep.businessReport.id,prep.currentFact.facts,prep.releaseKind);
       if (prep.releaseKind === "initial_delivery") {
         // A newly compiled or reopened task may not inherit a prior candidate's approval.

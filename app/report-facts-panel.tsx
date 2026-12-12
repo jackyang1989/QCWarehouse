@@ -328,7 +328,10 @@ export function BusinessReportQaDetail({
       (variants.length!==1||variants[0].locale!==pin.locale||variants[0].artifact_kind!==pin.artifact_kind||
       (pin.artifact_id&&pin.artifact_id!==variants[0].latest_artifact?.id))))
     return <p className="notice">{say("This inspection version or candidate is no longer available. No other version has been substituted. ","指定的检查版本或候选已失效，未切换到其他版本。")}<Link href="/wh/review">{say("Back to report queue","返回报告队列")}</Link></p>;
-  const returnItems: Row[] = (data.return_items??[]).filter((ri:Row)=>!pin?.variant_id||!ri.variant_id||ri.variant_id===pin.variant_id);
+  const returnItems: Row[] = (data.return_items??[]).filter((ri:Row)=>
+    !pin?.variant_id || ri.variant_id===pin.variant_id || (ri.fact_version_id===data.current_fact?.id && !ri.variant_id) ||
+    (ri.pending_for_current && (!ri.locale || ri.locale===pin.locale)));
+  const pendingReturn=(locale:string)=>returnItems.some(ri=>ri.pending_for_current && (!ri.locale || ri.locale===locale));
   const releases: Row[] = data.releases ?? [];
   const localeReadiness: Record<string, { ready_for_publish: boolean; blockers: string[] }> =
     data.locale_readiness ?? {};
@@ -384,11 +387,35 @@ export function BusinessReportQaDetail({
   };
   const allIssues=Object.values(issueBuckets).flat();
 
-  const diffRows: Row[] = [
-    ...(revisionDiff.measurement_and_fact_diffs ?? []),
-    ...(revisionDiff.defect_diffs ?? []),
-    ...(revisionDiff.translation_diffs ?? []),
-  ];
+  const pointNames:Record<string,string>={
+    chest_width:say("Chest width","胸宽"), sleeve_width:say("Sleeve width","袖宽"),
+    sleeve_length:say("Sleeve length","袖长"), shoulder_width:say("Shoulder width","肩宽"),
+    body_length:say("Body length","衣长"), hem_width:say("Hem width","下摆宽"),
+  };
+  const diffName=(d:Row)=>{
+    if (d.source_key) return d.locale+" · "+issueName(d);
+    const label=(zh?d.point_label_zh:d.point_label_en) || pointNames[d.item_key] ||
+      d.point_label_en || d.point_label_zh || String(d.item_key??d.defect_no??"").replaceAll("_"," ");
+    return [d.item_code,label].filter(Boolean).join(" · ") || say("Report correction","报告修订");
+  };
+  const diffValue=(d:Row,side:"before"|"after")=>{
+    const value=d[side+"_value"]??d[side+"_translated_text"];
+    if(value==null) return "—";
+    if(typeof value==="object") return say("See the full record","见完整记录");
+    return [String(value),d[side+"_unit"]].filter(Boolean).join(" ");
+  };
+  const changeTable=(diff:Row,heading:string)=>{
+    const changes:Row[]=[...(diff.measurement_and_fact_diffs??[]),...(diff.defect_diffs??[]),...(diff.translation_diffs??[])];
+    if (!changes.length) return null;
+    const versions=diff.compared_fact_versions;
+    return <section className="stack" style={{gap:6,minWidth:0}}>
+      <strong>{heading}{versions && " · v"+versions[0]+" → v"+versions[1]}</strong>
+      <Table headers={[say("Sample and check","样品及检查项"),say("Before","修改前"),say("After","修改后")]}
+        rows={changes.map(d=>[diffName(d),diffValue(d,"before"),diffValue(d,"after")])}/>
+    </section>;
+  };
+  const baseline:Row|undefined=data.published_baseline_diff;
+  const differentDraft=baseline && baseline.compared_fact_versions?.[0]!==revisionDiff.compared_fact_versions?.[0];
 
   return (
     <div className="stack" style={{gap:12,marginTop:12,gridTemplateColumns:"minmax(0,1fr)",minWidth:0}}>
@@ -512,6 +539,7 @@ export function BusinessReportQaDetail({
                 setNotice(say("Generation queued. Check the result shortly.","已排队生成该版本，请稍后查看结果。"));reload();onChanged();
               }}>{v.render_status==="render_failed"?say("Regenerate","重新生成"):say("Generate candidate","生成候选")}</Action>}
             {canApprove && v.qa_status === "pending_qa" && v.render_status === "rendered" && v.latest_artifact && !v.drift_detected && !v.published_at && (
+              pendingReturn(v.locale) ? <Tag tone="yellow">{say("Verify the returned items first","请先核验退回项")}</Tag> :
               !v.latest_artifact.opened_by_me ? <Tag tone="yellow">{say("Read this version first","请先查阅本版本")}</Tag> :
               <Action
                 sm
@@ -635,7 +663,10 @@ export function BusinessReportQaDetail({
         <Table
           headers={[say("Returned item","退回对象"), say("Category","问题分类"), say("Assigned role","责任岗位"), say("Reason","原因"), say("Status","状态"), say("Action","处理")]}
           rows={returnItems.map((ri: Row) => [
-            display(ri.target_type)+" · "+issueName(ri),
+            <div className="cell-stack" key="item">{display(ri.target_type)+" · "+issueName(ri)}
+              {ri.pending_for_current&&ri.fact_version_id!==data.current_fact?.id&&
+                <small>{say("Still pending from an earlier draft of this correction","本次修订的前稿仍有待核事项")}</small>}
+            </div>,
             display(ri.issue_category),
             display(ri.owner_role),
             <div key="reason" className="cell-stack">{ri.reason}{ri.resolution_note&&<small>{say("Correction: ","整改记录：")}{ri.resolution_note}</small>}</div>,
@@ -668,16 +699,9 @@ export function BusinessReportQaDetail({
         />
       )}
 
-      {diffRows.length > 0 && (
-        <Table
-          headers={[say("Revision detail","版本修订对比项"), say("Before","修改前"), say("After","修改后")]}
-          rows={diffRows.map((d: Row, idx) => [
-            d.source_key ? d.locale+" · "+issueName(d) : String(d.item_key??d.defect_no??say("Change ","变更 ")+(idx+1)),
-            String(d.before_value ?? d.before_translated_text ?? "—"),
-            String(d.after_value ?? d.after_translated_text ?? "—"),
-          ])}
-        />
-      )}
+      {baseline && changeTable(baseline,say("Changes to the issued report","相对已交付报告的变更"))}
+      {(!baseline || differentDraft) && changeTable(revisionDiff,differentDraft
+        ? say("Changes since the previous draft","相对上一稿的变更") : say("Revision details","版本修订对比"))}
 
       {canPublish && variants.some(v => !v.published_at) && (
         <div className="actions" style={{gap:10,alignItems:"center"}}>

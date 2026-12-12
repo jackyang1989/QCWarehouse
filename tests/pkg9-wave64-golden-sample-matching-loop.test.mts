@@ -1,3 +1,4 @@
+import { repeatGroupVisit } from "./_helpers/reinspection-visit";
 import { extractPdfText } from "./_helpers/pdf-inspection";
 import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
@@ -109,7 +110,7 @@ class Client {
         ...(method !== "GET" ? { "idempotency-key": key } : {}),
         origin: appOrigin,
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined ? undefined : Buffer.isBuffer(body) ? new Uint8Array(body) : JSON.stringify(body),
     });
     const res = await handle(req, reqPath.split("?")[0]);
     for (const h of res.headers.getSetCookie?.() ?? []) {
@@ -675,6 +676,10 @@ let sharedT1Result: {
 // T64-1 (32-H / W06 / Z16): Complete 5-Sample Golden Sample Matching E2E Closed Loop
 // ============================================================================
 test("T64-1 (32-H / W06 / Z16): Active paid benchmark -> $10+$8x5 match order -> compile/lock -> callout/reseal -> bilingual deltas -> publish -> release & 15d clocks", async () => {
+  sharedT1Result=await publishMatchingFixture();
+});
+
+async function publishMatchingFixture() {
   const b1 = await createActivePaidBenchmark(custA, {
     withParentOrder: true,
     codePrefix: "G64B1",
@@ -845,7 +850,8 @@ test("T64-1 (32-H / W06 / Z16): Active paid benchmark -> $10+$8x5 match order ->
   const benchAfter = await custA.client.fetch(`/me/golden-samples/${b1.benchmarkId}`);
   assert.equal(benchAfter.body.benchmark.state, "active");
 
-  sharedT1Result = {
+  return {
+    rootId:taskId,lineId:matchOrd.lineId,releaseId:pubRes.body.release.id,itemCodes:recv5.itemCodes,
     benchmark: b1,
     matchingOrderId: matchOrd.orderId,
     matchingItemIds: recv5.itemIds,
@@ -854,7 +860,7 @@ test("T64-1 (32-H / W06 / Z16): Active paid benchmark -> $10+$8x5 match order ->
     matchingPdfBytes: enPdfBytes,
     enPdfArtifactId: enPdfArtId,
   };
-});
+}
 
 // ============================================================================
 // T64-2 (T83 / G14 / PUB-04): Uncallable States, Version Drift & Concurrent Reservation Guard
@@ -1319,6 +1325,10 @@ test("T64-6: support reinspection follows only the matching release’s measured
   assert.deepEqual(correction.frozen_item_ids, [sample]);
   assert(!correction.frozen_item_ids.includes(benchmark.itemId));
   assert.deepEqual(correction.paused_clock_ids, []);
+  await reviewerA.client.fetch("/staff/reports/corrections/"+correction.id+"/reinspection/start",
+    {authorize:true},"POST",409);
+  assert.equal((await pool.query("select task_id from report_reinspection_tasks where correction_case_id=$1",
+    [correction.id])).rowCount,0);
   assert.equal(correction.rework_obligation_id, null);
   assert.equal((await pool.query(
     "SELECT id FROM report_correction_cases WHERE business_report_id=$1", [unmeasuredMatch.reportId],
@@ -1361,4 +1371,37 @@ test("T64-6: support reinspection follows only the matching release’s measured
   const mixedAction = (await retest(measured, brId, 201)).body;
   const exact = (await support.fetch("/staff/reports/corrections/" + mixedAction.linked_entity_id)).body.case;
   assert.deepEqual(exact.frozen_item_ids, [pair.itemIds[0]]);
+});
+
+test("T64-7: matching reinspection by UUID revises the measured member against the published, unmodified Golden baseline",async()=>{
+  const original=await publishMatchingFixture();
+  const benchmark=async()=>(await pool.query("select * from golden_sample_benchmarks where id=$1",[original.benchmark.benchmarkId])).rows[0];
+  const prior=await benchmark();
+  const member=original.matchingItemIds[2];
+  const visit=await repeatGroupVisit(pool,{
+    customer:custA.client,operator:inspectorA,reviewer:reviewerA.client,foreignReviewer:reviewerWhB.client,
+    manager:whAdminA.client,support:(await createStaff(["support"],"support64",[whAId])).client,
+    authorizer:(await createStaff(["reviewer","inspector"],"authorize64",[whAId])).client,
+  },{
+    orderId:original.matchingOrderId,lineId:original.lineId,reportId:original.matchingBusinessReportId,
+    releaseId:original.releaseId,rootId:original.rootId,itemId:member,component:member,
+    values:{chest_width:55,body_length:71.2},
+  });
+  const old=visit.before.golden_benchmark;
+  const now=visit.after.golden_benchmark;
+  assert.deepEqual(await benchmark(),prior);
+  for(const k of ["benchmarks","locked_benchmarks","callout_events"]) assert.deepEqual(now[k],old[k]);
+  const other=(row:any)=>row.item_code!==original.itemCodes[2];
+  assert.deepEqual(now.benchmark_deltas.filter(other),old.benchmark_deltas.filter(other));
+  const entries=now.benchmark_deltas.filter((row:any)=>!other(row));
+  assert.equal(entries.length,2);
+  const chest=entries.find((d:any)=>d.metric_key==="chest_width");
+  assert.deepEqual([chest.original_baseline_value,chest.baseline_unit,chest.baseline_value,chest.unit,chest.delta],
+    [540,"mm",54,"cm",1]);
+  const length=entries.find((d:any)=>d.metric_key==="body_length");
+  assert.deepEqual([length.review_reason,length.delta],["method_unverified",null]);
+  for(const html of Object.values(visit.html)) {
+    assert(html.includes(original.benchmark.benchmarkCode) && html.includes(original.itemCodes[2]));
+    assert(html.includes("+1 cm") && !html.includes("+1.5 cm"));
+  }
 });

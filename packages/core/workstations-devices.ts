@@ -99,7 +99,7 @@ export const deviceCalibrationOrFaultSchema = z.object({
 
 export const skillGrantSchema = z.object({
   user_id: z.uuid(),
-  skill_code: z.string().trim().min(2).max(80).regex(/^[a-z0-9_.-]+$/),
+  skill_code: z.string().trim().min(2).max(80).regex(/^[a-z0-9_.-]+(?::(?:inspection|compare|reference_match))?$/),
   category_code: z.string().trim().min(1).max(60).nullable().optional(),
   service_code: z.string().trim().min(1).max(60).nullable().optional(),
   status: z.enum(["pending_exam", "active", "suspended"]).default("active"),
@@ -1254,6 +1254,21 @@ export async function grantOrUpdateSkill(
   );
 
   await requireCertificationScope(db, actor, input.user_id);
+  // The compiler emits category:service; this is an exact qualification,
+  // never an alias for the broader legacy category-only skill.
+  if (input.skill_code.includes(":")) {
+    const [category, service] = input.skill_code.split(":");
+    guard((!input.category_code || input.category_code === category) && (!input.service_code || input.service_code === service),
+      "INVALID_INPUT", "Certification fields do not match the compiled skill.", 422);
+    const approved = await db.query(
+      `select 1 from categories c join template_versions t on t.category_id=c.id
+       join service_types s on s.id=t.service_type_id
+       where c.slug=$1 and c.status='ACTIVE' and s.code=$2 and t.state='PUBLISHED' limit 1`,
+      [category, service],
+    );
+    guard(approved.rowCount === 1, "INVALID_INPUT", "No published inspection scope matches this skill.", 422);
+  }
+
   const staff = await one<{ id: string; status: string; employment_status: string | null }>(
     db,
     `select u.id, u.status, sp.employment_status

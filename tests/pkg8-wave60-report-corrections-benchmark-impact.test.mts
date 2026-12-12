@@ -1053,6 +1053,24 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
     business_report_id:revOrd.reportId,affected_release_id:revOrd.v1ReleaseId,correction_kind:"editorial_errata",
     severity:"minor",responsibility:"platform_error",reason:"No rights on the original warehouse",
   },"POST",403);
+  // Selecting an older release for a physical visit cannot revoke shares,
+  // open another case or re-pause clocks. Editorial work below is separate.
+  const sideEffects=async()=>(await pool.query(`select
+    (select jsonb_agg(to_jsonb(x) order by x.id) from report_correction_cases x where business_report_id=$1) cases,
+    (select jsonb_agg(to_jsonb(x) order by x.id) from business_report_shares x where release_id=any($2::uuid[])) shares,
+    (select jsonb_agg(to_jsonb(x) order by x.id) from report_release_status_overrides x where release_id=any($2::uuid[])) overrides,
+    (select jsonb_agg(to_jsonb(x) order by x.id) from order_blocks x where order_id=$3) holds,
+    (select jsonb_agg(to_jsonb(x) order by x.id) from receivable_obligations x where order_id=$3) billing,
+    (select jsonb_agg(to_jsonb(x) order by x.id) from ticket_collaborations x where ticket_id=$4) collaborations,
+    (select jsonb_agg(to_jsonb(x) order by x.id) from storage_custody_clocks x where warehouse_item_id=$5) clocks`,
+    [revOrd.reportId,[revOrd.v1ReleaseId,v2ReleaseId],revOrd.orderId,ticket.id,revOrd.itemId])).rows[0];
+  const beforeRejected=await sideEffects();
+  for(const correction_kind of ["major_factual_error","reinspection_required"]) {
+    const denied=await superAdmin.client.fetch(staffPath+"/collaborations",{...collaboration,
+      collab_type:"reinspection_retest",correction_kind,affected_release_id:revOrd.v1ReleaseId},"POST",409);
+    assert.equal(denied.body.error.code,"INVALID_CORRECTION_TARGET");
+    assert.deepEqual(await sideEffects(),beforeRejected);
+  }
   const action=(await superAdmin.client.fetch(staffPath+"/collaborations",{
     ...collaboration,affected_release_id:revOrd.v1ReleaseId,
   },"POST",201)).body;
@@ -1470,8 +1488,6 @@ test("T60-8: targeted return requires a new reading and its own original before 
     where r.task_id=$1 and r.item_key='chest_width' order by r.attempt`,[job.id])).rows;
   assert.deepEqual(bound,[{attempt:1,id:first,is_final:false},{attempt:2,id:second,is_final:true},{attempt:3,id:third,is_final:false}]);
   const resolution="/staff/reports/qa-returns/"+returned.return_items[0].id;
-  await worker.fetch(resolution+"/resolve",{resolution_note:"New reading and photo include the zero mark.",after_snapshot:{typed_value:54.7}});
-  await reviewerA.client.fetch(resolution+"/verify",{});
   const v3=await refreeze();
   assert.equal(v3.reused_facts,false);
   assert.equal(v3.fact_version.fact_version,3);
@@ -1488,6 +1504,33 @@ test("T60-8: targeted return requires a new reading and its own original before 
   assert.equal(old.facts.inspection_results.find((p:{item_key:string})=>p.item_key==="chest_width").typed_value,54.5);
   assert(old.facts.evidence_index.some((e:{evidence_id:string})=>e.evidence_id===first));
   for(const r of v3.render_jobs)await executeReportRenderJobIsolated(r.job.id,{workerId:"worker:w60-second"});
+  const workbench=async()=>(await reviewerA.client.fetch("/staff/reports/business/"+ord.reportId+"/qa-workbench")).body;
+  const pending=await workbench();
+  assert.deepEqual(pending.revision_diff.compared_fact_versions,[2,3]);
+  assert.deepEqual(pending.revision_diff.measurement_and_fact_diffs.map((d:any)=>
+    [d.item_key,d.change,d.before_value,d.after_value]),[["chest_width","modified",54.5,54.7]]);
+  assert.deepEqual(pending.published_baseline_diff.compared_fact_versions,[1,3]);
+  assert.equal(pending.published_baseline_diff.measurement_and_fact_diffs.find(
+    (d:any)=>d.item_key==="chest_width").before_value,54.2);
+  const previousReturn=returned.return_items[0].id;
+  const cannotApprove=async(status:string)=>{
+    const detail=await workbench();
+    assert(detail.return_items.some((r:any)=>r.id===previousReturn&&r.status===status&&r.pending_for_current));
+    assert(Object.values(detail.locale_readiness).every((v:any)=>
+      v.blockers.includes("OPEN_RETURN_ITEMS:1")&&!v.ready_for_publish));
+    const candidate=v3.variants[0].id;
+    const review=await reviewerA.client.fetch("/staff/reports/variants/"+candidate+"/qa-review",{
+      ...await inspectCandidate(reviewerA.client,candidate),decision:"approve"},"POST",409);
+    assert.equal(review.body.error.code,"REPORT_QA_RETURNS_OPEN");
+    const blocked=await reviewerA.client.fetch("/staff/reports/business/"+ord.reportId+"/publish-release",{
+      expected_fact_version_id:v3.fact_version.id,release_kind:"amendment"},"POST",409);
+    assert.equal(blocked.body.error.code,"REPORT_QA_RETURNS_OPEN");
+  };
+  await cannotApprove("open");
+  await worker.fetch(resolution+"/resolve",{resolution_note:"New reading and photo include the zero mark.",after_snapshot:{typed_value:54.7}});
+  await cannotApprove("resolved");
+  await reviewerA.client.fetch(resolution+"/verify",{});
+  assert(!(await workbench()).return_items.some((r:any)=>r.id===previousReturn&&r.pending_for_current));
   for(const variant of v3.variants)await reviewerA.client.fetch("/staff/reports/variants/"+variant.id+"/qa-review",{
     ...await inspectCandidate(reviewerA.client,variant.id),decision:"approve",comment:"Original and replacement checked independently."});
   const published=(await reviewerA.client.fetch("/staff/reports/business/"+ord.reportId+"/publish-release",{

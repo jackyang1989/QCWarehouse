@@ -1,6 +1,7 @@
+import { comparisonMetricSpreads } from "./report-reinspection-groups";
 import { resolveEffectiveMeasurementTemplate } from "./measurement-templates";
 import { applyPaidScope, assertOriginalPaidScopeValid } from "./paid-scope-recovery";
-import { reinspectionFacts, requireIndependentReinspectionQa } from "./report-reinspection";
+import { pendingQaReturnSql, reinspectionFacts, requireIndependentReinspectionQa } from "./report-reinspection";
 import { assignedCommercialVideos, commercialVideoDeliveries, loadCommercialVideoEvidence, purchasedCommercialVideos } from "./commercial-video";
 import { specialInspectionChecks } from "./special-inspection";
 import { assignedCommercialPhotos, commercialPhotoEvidence, loadCommercialPhotos, purchasedCommercialPhotos } from "./commercial-photo";
@@ -1511,9 +1512,6 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     for (const tk of tasks) {
       if (tk.item_code) taskItemCodeMap.set(tk.id, tk.item_code);
     }
-    const memberByItemId = new Map(comparisonMembers.map((m) => [m.item_id, m.item_code]));
-    const memberByItemCode = new Map(comparisonMembers.map((m) => [m.item_code, m.item_code]));
-
     const numericCheckKeys = new Set<string>();
     const rawTplChecks =
       line.template_content && typeof line.template_content === "object" && Array.isArray((line.template_content as { checks?: unknown }).checks)
@@ -1533,78 +1531,9 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       }
     }
 
-    const metricBuckets = new Map<
-      string,
-      { unit: string | null; values: number[]; missingCount: number; byMember: Record<string, number | null> }
-    >();
-    for (const r of inspectionResults) {
-      if (!numericCheckKeys.has(r.item_key)) continue;
-      const bucket = metricBuckets.get(r.item_key) ?? {
-        unit: r.unit,
-        values: [],
-        missingCount: 0,
-        byMember: {},
-      };
-      if (!bucket.unit && r.unit) bucket.unit = r.unit;
-      const memberCode =
-        memberByItemCode.get(r.component) ??
-        memberByItemId.get(r.component) ??
-        taskItemCodeMap.get(r.task_id) ??
-        null;
-      const num = r.status === "RECORDED" ? numericMeasurement(r.typed_value) : null;
-      if (num === null) {
-        bucket.missingCount += 1;
-        if (memberCode && !(memberCode in bucket.byMember)) {
-          bucket.byMember[memberCode] = null;
-        }
-      } else {
-        const normalizedNum =
-          bucket.unit && r.unit ? convertMeasurementUnit(num, r.unit, bucket.unit) : num;
-        bucket.values.push(normalizedNum);
-        if (memberCode) {
-          bucket.byMember[memberCode] = normalizedNum;
-        }
-      }
-      metricBuckets.set(r.item_key, bucket);
-    }
-
-    const metricSpreads = [...metricBuckets.entries()]
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([itemKey, bucket]) => {
-        const valuesByMember: Record<string, number | null> = {};
-        for (const m of comparisonMembers) {
-          valuesByMember[m.item_code] = m.item_code in bucket.byMember ? bucket.byMember[m.item_code] : null;
-        }
-        const missing =
-          bucket.missingCount > 0 || bucket.values.length < Math.max(2, expectedMemberCount);
-        if (missing || bucket.values.length === 0) {
-          return {
-            item_key: itemKey,
-            unit: bucket.unit,
-            sample_count_recorded: bucket.values.length,
-            expected_member_count: expectedMemberCount,
-            values_by_member: valuesByMember,
-            min: null,
-            max: null,
-            max_minus_min: null,
-            display_diff: "—",
-          };
-        }
-        const min = Math.min(...bucket.values);
-        const max = Math.max(...bucket.values);
-        const diff = roundMetricValue(max - min);
-        return {
-          item_key: itemKey,
-          unit: bucket.unit,
-          sample_count_recorded: bucket.values.length,
-          expected_member_count: expectedMemberCount,
-          values_by_member: valuesByMember,
-          min,
-          max,
-          max_minus_min: diff,
-          display_diff: `${diff}${bucket.unit ? ` ${bucket.unit}` : ""}`,
-        };
-      });
+    const metricSpreads = comparisonMetricSpreads(
+      inspectionResults,comparisonMembers,expectedMemberCount,numericCheckKeys,taskItemCodeMap,
+    );
 
     comparisonSection = {
       group_ids: groupIds.sort(),
@@ -3088,10 +3017,9 @@ export async function reviewReportVariantQa(
       (
         await db.query<{ count: number }>(
           `SELECT count(*)::int AS count
-           FROM report_qa_return_items
-           WHERE fact_version_id = $1
-             AND status = 'open'
-             AND (variant_id = $2 OR locale IS NULL OR locale = $3)`,
+           FROM report_qa_return_items ri
+           WHERE ${pendingQaReturnSql("$1")}
+             AND (ri.variant_id = $2 OR ri.locale IS NULL OR ri.locale = $3)`,
           [factVersion.id, variant.id, variant.locale],
         )
       ).rows[0]?.count ?? 0;

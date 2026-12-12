@@ -184,10 +184,15 @@ const goldenMeasurementsSql = `
            'benchmark_id',bench->>'id','version',bench->'version','archived_measurement_spec_hash',bench->>'archived_measurement_spec_hash'))
      )
      and exists (
-       select 1 from inspection_results ir where ir.task_id=t.id and ir.component in (unit.id::text,unit.code)
+       select 1 from inspection_results ir where ir.component in (unit.id::text,unit.code)
+         and (ir.task_id=t.id or exists (
+           select 1 from report_reinspection_tasks rt join report_correction_cases prior on prior.id=rt.correction_case_id
+           where rt.task_id=ir.task_id and rt.source_task_id=t.id and rt.source_assignment_id=gm.assignment_id
+             and rt.warehouse_item_id=unit.id and prior.business_report_id=br.id and prior.org_id=br.org_id
+         ))
          and ir.status='RECORDED' and ir.typed_value is not null and ir.typed_value<>'null'::jsonb
          and f.facts->'inspection_results' @> jsonb_build_array(jsonb_build_object(
-           'id',ir.id,'task_id',t.id,'component',ir.component,'status',ir.status,'typed_value',ir.typed_value))
+           'id',ir.id,'task_id',ir.task_id,'component',ir.component,'status',ir.status,'typed_value',ir.typed_value))
      )`;
 
 export const frozenReportItemSql = `(case when br.report_kind='golden_sample_matching' then
@@ -277,8 +282,9 @@ async function collectReportCustody(db:DB,reportId:string,releaseId:string,reque
       scope.order_line_id===source.order_line_id && scope.compiled_batch_id===source.compiled_batch_id);
     // Match every frozen task to its own assignment or comparison group; a
     // carton-only task and uninspected custody rows do not grant sample rights.
-    const linked=(await db.query<{id:string;group_id:string|null;assignment_id:string|null;item_id:string|null}>(
-      `select t.id,t.group_id,a.id assignment_id,a.item_id from inspection_tasks t
+    const linked=(await db.query<{id:string;group_id:string|null;assignment_id:string|null;item_id:string|null;origin_id:string|null}>(
+      `select t.id,t.group_id,a.id assignment_id,a.item_id,rt.source_task_id origin_id from inspection_tasks t
+        left join report_reinspection_tasks rt on rt.task_id=t.id
         left join group_members gm on gm.group_id=t.group_id
         left join order_line_item_links a on a.id=coalesce(gm.assignment_id,t.assignment_id)
           and a.order_line_id=t.order_line_id and a.org_id=$3 and a.unlinked_at is null
@@ -288,6 +294,9 @@ async function collectReportCustody(db:DB,reportId:string,releaseId:string,reque
     for(const task of tasks) {
       const items=linked.filter(x=>x.id===task.id && x.group_id===task.group_id);
       requireSource(items.length);
+      // A prior recheck job is not a new commissioned member. Follow the
+      // original group below and verify this association after resolving it.
+      if(items[0]!.origin_id) continue;
       if(golden) requireSource(task.group_id && !task.warehouse_item_id);
       if(task.warehouse_item_id) {
         requireSource(items.some(x=>x.item_id===task.warehouse_item_id));
@@ -305,6 +314,11 @@ async function collectReportCustody(db:DB,reportId:string,releaseId:string,reque
           ids.add(member.item_id);
         }
       }
+    }
+    for(const visit of linked.filter(row=>row.origin_id)) {
+      requireSource(visit.item_id && ids.has(visit.item_id) &&
+        tasks.some(t=>t.id===visit.id && t.warehouse_item_id===visit.item_id && !t.group_id) &&
+        linked.some(t=>t.id===visit.origin_id && !t.origin_id && t.assignment_id===visit.assignment_id && t.item_id===visit.item_id));
     }
     requireSource(ids.size && (!comparison || comparison.members.every(m=>ids.has(m.item_id))));
   } else {
@@ -666,7 +680,24 @@ async function loadCaseChildren(db: DB, caseRow: CorrectionCaseRow) {
   };
 }
 
-export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: unknown, requested?: RequestedItems) {
+// Historical editorial corrections remain valid. A new physical visit may
+// only start from the selected, currently authoritative publication. Never
+// substitute another issue after the customer has chosen a specific one.
+async function requireCurrentVisitSource(db:DB,reportId:string,releaseId:string) {
+  const current=await db.query(`
+    select 1 from report_publish_releases r
+    join report_fact_versions src on src.id=r.fact_version_id and src.business_report_id=r.business_report_id and src.fact_hash=r.fact_hash
+    where r.id=$1 and r.business_report_id=$2 and not exists (
+      select 1 from report_publish_releases newer join report_fact_versions f on newer.fact_version_id=f.id
+      where newer.business_report_id=r.business_report_id and newer.release_kind='amendment' and f.fact_version>src.fact_version
+    ) and not exists (
+      select 1 from report_release_status_overrides invalid where invalid.release_id=r.id
+       and invalid.status in ('revoked','superseded_by_revision')
+    )`,[releaseId,reportId]);
+  requireSource(current.rowCount===1);
+}
+
+export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: unknown, requested?: RequestedItems, physicalVisit=false) {
   await requireCorrectionStaffOpen(db, actor);
   const input = openReportCorrectionSchema.parse(rawInput ?? {});
 
@@ -736,6 +767,9 @@ export async function openReportCorrectionCase(db: DB, actor: Actor, rawInput: u
   const caseCode = `RCOR-${uuid().slice(0, 10).toUpperCase()}`;
   const custody = await collectReportCustody(db,reportRow.id,releaseRow.id,requested);
   const frozenItemIds = custody.physicalCustody === "fully_outbound" ? [] : custody.inWarehouseItemIds;
+  if ((physicalVisit || input.correction_kind==="reinspection_required") && frozenItemIds.length) {
+    await requireCurrentVisitSource(db,reportRow.id,releaseRow.id);
+  }
   const revokedShares = await revokeActiveSharesForReport(
     db,
     reportRow.id,
@@ -1076,6 +1110,7 @@ export async function initiateReportReinspection(
     );
   }
 
+  await requireCurrentVisitSource(db,caseRow.business_report_id,caseRow.affected_release_id);
   requireSource(custody.inWarehouseItemIds.every(id=>caseRow.frozen_item_ids.includes(id)));
   if(input.authorize) {
     requireSource(caseRow.status==="reinspection_in_progress" && caseRow.responsibility==="platform_error");

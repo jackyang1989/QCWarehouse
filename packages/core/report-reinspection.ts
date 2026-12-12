@@ -5,6 +5,8 @@ import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-template
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
 import { convertMeasurementUnit } from "./measurement-units";
 import { reportMediaSource } from "./report-evidence";
+import { refreshGroupMeasurements } from "./report-reinspection-groups";
+import { assertOriginalPaidScopeValid } from "./paid-scope-recovery";
 
 type CaseRef = {
   id:string; order_id:string; org_id:string; affected_fact_version_id:string;
@@ -45,6 +47,9 @@ export const activeReinspectionSql = `exists (select 1 from report_reinspection_
     and w.id=any(c.frozen_item_ids) and w.custody_state in ('stored','received')
     and c.status in ('reinspection_in_progress','awaiting_qa_revision')
     and ${freeRework}
+    and exists (select 1 from report_reinspection_sources(c.id,w.id) source
+      where source.root_id=rt.source_task_id and source.assignment_id=rt.source_assignment_id
+        and source.warehouse_id=t.warehouse_id and source.points=rt.points)
     and exists(select 1 from order_blocks ob where ob.order_id=c.order_id and ob.reason='report_correction_freeze'
       and ob.object_key=c.id::text and ob.resolved_at is null)
     and not exists(select 1 from order_blocks ob where ob.order_id=c.order_id and ob.resolved_at is null
@@ -117,36 +122,21 @@ export async function authorizeReinspection(db:DB,actor:Actor,correction:CaseRef
     and other.status in ('reinspection_in_progress','awaiting_qa_revision')`,[correction.business_report_id])).rowCount);
   const rows=(await db.query<{
     task_id:string;item_id:string;warehouse_id:string;assignment_id:string;points:Point[];due_at:string|null;
-  }>(`select t.id task_id,w.id item_id,t.warehouse_id,a.id assignment_id,
+    order_line_id:string;modules:string[];
+  }>(`select t.id task_id,w.id item_id,t.warehouse_id,t.order_line_id,a.id assignment_id,source.points,source.modules,
       (select min(tc.due_at) from ticket_collaborations tc where tc.linked_entity_type='report_correction_cases'
-       and tc.linked_entity_id=c.id::text and tc.org_id=c.org_id) due_at,
-      (select jsonb_agg(p order by p->>'item_key') from jsonb_array_elements(f.facts->'inspection_results') p
-       join inspection_results ir on ir.id::text=p->>'id' and ir.task_id=t.id and ir.item_key=p->>'item_key'
-         and ir.component=p->>'component' and ir.method=p->>'method' and ir.unit=p->>'unit'
-         and ir.typed_value=p->'typed_value' and ir.status='RECORDED'
-       where p->>'task_id'=t.id::text and p->>'status'='RECORDED' and jsonb_typeof(p->'typed_value')='number'
-         and p->>'unit' is not null and length(p->>'item_key') between 1 and 64) points
-    from report_correction_cases c
-    join report_publish_releases rel on rel.id=c.affected_release_id and rel.business_report_id=c.business_report_id
-      and rel.order_id=c.order_id and rel.org_id=c.org_id
-    join report_business_reports br on br.id=c.business_report_id and br.order_id=c.order_id and br.org_id=c.org_id
-    join report_fact_versions f on f.id=c.affected_fact_version_id and f.id=rel.fact_version_id
-      and f.fact_hash=rel.fact_hash and f.business_report_id=br.id and f.org_id=c.org_id
-    join inspection_tasks t on t.order_line_id=br.order_line_id and t.state='QA_APPROVED'
-      and (br.compiled_batch_id is null or br.compiled_batch_id=t.compiled_batch_id)
-    join order_line_item_links a on a.id=t.assignment_id and a.org_id=c.org_id and a.order_line_id=br.order_line_id
-      and a.unlinked_at is null and a.linked_at<=rel.published_at
-    join warehouse_items w on w.id=a.item_id and w.org_id=c.org_id and w.id=any(c.frozen_item_ids)
-    left join storage_locations sl on sl.id=w.location_id left join packages pkg on pkg.id=w.package_id
-    where c.id=$1 and c.status='reinspection_in_progress' and br.report_kind='product_inspection'
-      and w.id=any($2::uuid[]) and w.custody_state in ('received','stored') and t.warehouse_id=coalesce(sl.warehouse_id,pkg.warehouse_id)
-      and f.facts->'tasks' @> jsonb_build_array(jsonb_build_object('id',t.id,'warehouse_item_id',w.id))
-      and not exists(select 1 from report_reinspection_tasks rt where rt.task_id=t.id)
-      and ${freeRework}
-      and not exists(select 1 from report_publish_releases newer join report_fact_versions nf on nf.id=newer.fact_version_id
-       where newer.business_report_id=br.id and newer.release_kind='amendment' and nf.fact_version>f.fact_version)
+       and tc.linked_entity_id=c.id::text and tc.org_id=c.org_id) due_at
+    from report_correction_cases c cross join lateral unnest($2::uuid[]) selected(item_id)
+    cross join lateral report_reinspection_sources(c.id,selected.item_id) source
+    join inspection_tasks t on t.id=source.root_id
+    join order_line_item_links a on a.id=source.assignment_id
+    join warehouse_items w on w.id=selected.item_id
+    where c.id=$1 and c.status='reinspection_in_progress' and ${freeRework}
     order by w.id for share of t,w,a`,[correction.id,itemIds])).rows;
-  verified(rows.length===itemIds.length && new Set(rows.map(r=>r.item_id)).size===itemIds.length);
+  verified(rows.length>0 && rows.length===itemIds.length && new Set(rows.map(r=>r.item_id)).size===itemIds.length);
+  await assertOriginalPaidScopeValid(db,correction.order_id,{
+    order_line_id:rows[0]!.order_line_id,fact_version_id:correction.affected_fact_version_id,
+  });
   for(const row of rows) {
     await assertWarehouseAccess(db,actor,row.warehouse_id);
     // Do not silently turn top/bottom or a prior amended component into a main-piece reading.
@@ -156,11 +146,11 @@ export async function authorizeReinspection(db:DB,actor:Actor,correction:CaseRef
       (order_line_id,template_version_id,assignment_id,state,warehouse_id,priority,required_skill_code,
        measurement_template_version_id,sampling_plan_version_id,compiled_batch_id,compiled_modules,required_device_roles,
        calibration_verified,batch_sla_due_at,reinspection_case_id)
-      select order_line_id,template_version_id,assignment_id,'READY',warehouse_id,priority,required_skill_code,
+      select order_line_id,template_version_id,$4::uuid,'READY',warehouse_id,priority,required_skill_code,
         measurement_template_version_id,sampling_plan_version_id,compiled_batch_id,
-        array(select m from unnest(compiled_modules) m where m in ('M02','M05','measurements')),
+        array(select m from unnest($5::text[]) m where m in ('M02','M05','measurements')),
         required_device_roles,calibration_verified,$2::timestamptz,$3
-      from inspection_tasks where id=$1 returning id`,[row.task_id,row.due_at,correction.id]);
+      from inspection_tasks where id=$1 returning id`,[row.task_id,row.due_at,correction.id,row.assignment_id,row.modules]);
     await db.query(`insert into report_reinspection_tasks
       (task_id,correction_case_id,source_task_id,source_assignment_id,warehouse_item_id,points,authorized_by)
       values ($1,$2,$3,$4,$5,$6::jsonb,$7)`,[task.id,correction.id,row.task_id,row.assignment_id,row.item_id,JSON.stringify(row.points),actor.id]);
@@ -282,6 +272,7 @@ export async function reinspectionFacts(db:DB,actor:Actor,reportId:string,caseId
   verified(tasks.length && tasks.every(t=>t.active && t.state==='SUBMITTED') && tasks.some(t=>t.assignee_id===actor.id));
   const facts=src.facts;
   const units=[];
+  const changed=new Set<string>();
   for(const task of tasks) {
     await assertWarehouseAccess(db,actor,task.warehouse_id);
     const checks=await checkReinspectionEvidence(db,task.id);
@@ -290,19 +281,21 @@ export async function reinspectionFacts(db:DB,actor:Actor,reportId:string,caseId
     units.push({id:task.id,revision:task.revision,source_task_id:checks[0]!.original_task_id});
     for(const r of checks) {
       const old=facts.inspection_results.find((p:Point)=>p.id===r.source_id && (p.task_id===r.original_task_id || p.source_task_id===r.original_task_id));
-      verified(old);
+      verified(old && old.component===r.component && old.item_key===r.item_key && !changed.has(r.source_id));
+      changed.add(r.source_id);
       if(old.tolerance?.customer_supplied) {
         const tol=old.tolerance;
         const result=convertMeasurementUnit(r.typed_value,r.unit,tol.unit);
         const deviation=Math.round((result-tol.target)*10000)/10000;
         old.tolerance={...tol,converted_value:result,deviation,within_customer_tolerance:deviation>=-tol.minus && deviation<=tol.plus};
       }
-      Object.assign(old,{id:r.id,task_id:r.task_id,source_task_id:r.original_task_id,source_result_id:r.source_id,
+      Object.assign(old,{id:r.id,task_id:r.task_id,previous_task_id:old.task_id,source_task_id:r.original_task_id,source_result_id:r.source_id,
         attempt:r.attempt,component:r.component,typed_value:r.typed_value,recorded_at:r.recorded_at,reason:r.reason});
       facts.evidence_index.push({evidence_id:r.evidence_id,task_id:r.task_id,capture_key:r.item_key,checkpoint_code:r.item_key,
         evidence_purpose:"inspection_measurement",media_kind:"photo",original_sha256:r.sha256});
     }
   }
+  refreshGroupMeasurements(facts,changed);
   facts.reinspection={case_id:caseId,source_release_id:src.affected_release_id,source_fact_id:src.affected_fact_version_id,tasks:units};
   await db.query("update report_correction_cases set status='awaiting_qa_revision',updated_at=now() where id=$1",[caseId]);
   return src;
@@ -359,12 +352,10 @@ export function reinspectionSummarySql(alias:"c"|"rc") {
       when exists(select 1 from report_reinspection_tasks rt where rt.correction_case_id=cc.id)
         then case when revision.id is not null then 'published' else cc.status end
       when cc.responsibility<>'platform_error' then 'scope_required'
-      when original.facts->>'report_kind' is distinct from 'product_inspection'
-        or exists(select 1 from jsonb_array_elements(original.facts->'inspection_results') p
-          where p->>'status'='RECORDED' and jsonb_typeof(p->'typed_value')='number'
-            and (coalesce(length(p->>'component'),0) not between 1 and 64 or p ? 'source_result_id'))
-        or not exists(select 1 from jsonb_array_elements(original.facts->'inspection_results') p
-          where p->>'status'='RECORDED' and jsonb_typeof(p->'typed_value')='number') then 'source_required'
+      when coalesce(cardinality(cc.frozen_item_ids),0)=0 or exists(
+        select 1 from unnest(cc.frozen_item_ids) item(id)
+         where (select count(*) from report_reinspection_sources(cc.id,item.id))<>1
+      ) then 'source_required'
       else 'approval_required' end,
     'release_id',revision.id,'release_code',revision.release_code,
     'jobs',coalesce((select jsonb_agg(jsonb_build_object('id',t.id,'state',t.state,'item_code',w.code,
@@ -413,4 +404,21 @@ export async function reinspectionShot(db:DB,actor:Actor,input:{
     and (m.task_id=$1 or m.task_id=$3 or m.item_id=$4) limit 1`,[input.task_id,input.sha256,row.source_task_id,row.item_id])).rowCount,
     "EVIDENCE_MISMATCH","Upload a new original for this reinspection.",422);
   return row;
+}
+
+// A replacement draft must not shed the same case’s pending QA work.
+// Historical cases, other scopes and independently verified items do not
+// become blockers. Non-reinspection variants retain the existing contract.
+export function pendingQaReturnSql(target:"$1" | "$2" | "fv.id") {
+  return `((ri.fact_version_id=${target} and ri.status='open') or
+    (ri.status in ('open','resolved') and exists (
+      select 1 from report_fact_versions active
+      join report_fact_versions issued on issued.id=ri.fact_version_id
+        and issued.business_report_id=active.business_report_id and issued.org_id=active.org_id
+        and issued.fact_version<=active.fact_version
+        and issued.facts#>>'{reinspection,case_id}'=active.facts#>>'{reinspection,case_id}'
+        and issued.facts#>>'{reinspection,source_release_id}'=active.facts#>>'{reinspection,source_release_id}'
+        and issued.facts#>>'{reinspection,source_fact_id}'=active.facts#>>'{reinspection,source_fact_id}'
+      where active.id=${target} and active.business_report_id=ri.business_report_id and active.org_id=ri.org_id
+    )))`;
 }

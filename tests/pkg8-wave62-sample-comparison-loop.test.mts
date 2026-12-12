@@ -1,3 +1,4 @@
+import { repeatGroupVisit } from "./_helpers/reinspection-visit";
 import { extractPdfText } from "./_helpers/pdf-inspection";
 import { reportPhoto } from "./_helpers/report-photo";
 import { inspectCandidate } from "./_helpers/review-rendered-candidate";
@@ -110,7 +111,7 @@ class Client {
         ...(method !== "GET" ? { "idempotency-key": key } : {}),
         origin: appOrigin,
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined ? undefined : Buffer.isBuffer(body) ? new Uint8Array(body) : JSON.stringify(body),
     });
     const res = await handle(req, reqPath.split("?")[0]);
     for (const h of res.headers.getSetCookie?.() ?? []) {
@@ -549,6 +550,8 @@ async function compileCompareTask(orderId: string, lineId: string, serviceGroupI
   return { batchId, taskId, planId: String(lockRes.body.plan.id) };
 }
 
+let issuedCompare:{orderId:string;lineId:string;reportId:string;rootId:string;releaseId:string;ids:string[];codes:string[]};
+
 test("T62-1 (32-F): Complete 3-sample compare E2E lifecycle -> delivery -> QR verify -> 15d ordinary storage clocks & Golden candidate handoff", async () => {
   const cmp3 = await createAndPayCompareCart(custA.client, 3, { locales: ["en-US", "zh-CN"] });
   // Compare 3-sample fee = $35 + 3*$5 = $50 -> 5000 cents
@@ -711,6 +714,8 @@ test("T62-1 (32-F): Complete 3-sample compare E2E lifecycle -> delivery -> QR ve
     await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM golden_sample_benchmarks WHERE item_id = $1`, [allItemIds[0]])
   ).rows[0]!.n;
   assert.equal(gsbCount, 1);
+  issuedCompare={orderId:cmp3.orderId,lineId:cmp3.lineId,reportId:brId,rootId:taskId,
+    releaseId:pubRes.body.release.id,ids:allItemIds,codes:allItemCodes};
 });
 
 test("T62-2 (32-G): Approved 4-sample online compare pricing & workflow vs > compare_max_online_items requiring manual quote", async () => {
@@ -1112,4 +1117,31 @@ test("T62-5 (Z15 Isolation, RBAC, Routes & i18n): Multi-tenant/warehouse isolati
   const piOrdDetail = await custA.client.fetch(`/orders/${piPay.body.order_id}`);
   assert.equal(piOrdDetail.body.state, "awaiting_samples");
   assert.notEqual(piOrdDetail.body.id, sampleRepId);
+});
+
+test("T62-6: exact comparison member by code, multiple amendments preserve prior values, neighbors and signed history", async()=>{
+  assert(issuedCompare);
+  const {codes,ids}=issuedCompare;
+  const people={
+    customer:custA.client,support:supportStaff.client,operator:inspectorA,
+    foreignReviewer:reviewerWhB.client,reviewer:reviewerA.client,
+    manager:(await createStaff(["warehouse_admin"],"manager62",[whAId])).client,
+    authorizer:(await createStaff(["reviewer","inspector"],"authorize62",[whAId])).client,
+  };
+  let releaseId=issuedCompare.releaseId;
+  const expected=[51,51.5,52.5];
+  for (const [member,reading] of [[2,52],[2,52.2],[1,51.2]] as const) {
+    const visit=await repeatGroupVisit(pool,people,{...issuedCompare,releaseId,
+      itemId:ids[member],component:codes[member],values:{chest_width:reading}});
+    expected[member]=reading;
+    const matrix=visit.after.comparison.metric_spreads.find((m:any)=>m.item_key==="chest_width");
+    assert.deepEqual(codes.map(code=>matrix.values_by_member[code]),expected);
+    assert.equal(matrix.max_minus_min,Math.round((Math.max(...expected)-Math.min(...expected))*100)/100);
+    assert.equal(visit.after.comparison.side_by_side_evidence[0].before_reinspection,true);
+    for(const html of Object.values(visit.html)) for(const [i,code] of codes.entries())
+      assert(html.includes(code+": "+expected[i]));
+    assert(visit.html["en-US"].includes("Original comparison, before reinspection."));
+    assert(visit.html["zh-CN"].includes("复测前的原对比记录"));
+    releaseId=visit.releaseId;
+  }
 });
