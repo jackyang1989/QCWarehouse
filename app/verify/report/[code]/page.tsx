@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { ReportPublicFrame } from "../../../report-public-frame";
 import { notFound } from "next/navigation";
 import { ReportVerifyClient } from "../../../report-verify-client";
 
@@ -16,5 +17,5 @@ export default async function Page({ params }: { params: Promise<{ code: string 
   } catch {
     notFound();
   }
-  return <ReportVerifyClient reportCode={decoded} />;
+  return <ReportPublicFrame><ReportVerifyClient key={decoded} reportCode={decoded} /></ReportPublicFrame>;
 }
