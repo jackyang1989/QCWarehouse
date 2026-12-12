@@ -15,6 +15,10 @@ import { newQuoteValidity } from "./quote-policy";
 import { invalidatePaymentLinksAndRemindersForStatement } from "./unified-receivables";
 import { buildCustomerPrivacyExport, createPrivacyRequestRecord } from "./privacy-closure";
 
+function canRequestOrderReinspection(state:string) {
+  return state==="report_ready"||state==="action_pending";
+}
+
 export async function computeOrderRefundStage(
   db:DB,
   orderId:string,
@@ -76,6 +80,7 @@ export async function computeOrderRefundStage(
   return {
     order_id:o.id,
     state:o.state,
+    can_request_reinspection:canRequestOrderReinspection(o.state),
     stage,
     refundable_ratio:refundableRatio,
     refund_rate_pct:Math.round(refundableRatio*100),
@@ -268,7 +273,7 @@ export async function requestOrderAfterSales(
   );
   await lock(db,"org:"+o.org_id);
   if(kind==="re_inspect") {
-    guard(["report_ready","action_pending"].includes(o.state),"REINSPECT_UNAVAILABLE","Re-inspection is only available after a report has been published.");
+    guard(canRequestOrderReinspection(o.state),"REINSPECT_UNAVAILABLE","Re-inspection is only available after a report has been published.");
   }
   const preview=await computeOrderRefundStage(db,orderId,{
     platform_fault:input.platform_fault,

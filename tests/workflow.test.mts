@@ -5336,6 +5336,7 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
   const prevBefore=await c.fetch(`/orders/${oBefore.id}/refund-preview`);
   assert.equal(prevBefore.stage.stage,"before_receipt");
   assert.equal(prevBefore.stage.refund_rate_pct,100);
+  assert.equal(prevBefore.stage.can_request_reinspection,false);
   assert.equal(prevBefore.stage.recommended_refund_cents,prevBefore.stage.paid_cents);
 
   // 2. Receive physical items for Order oMain (2 items) and verify received_before_inspection (100%) -> inspecting (50%) -> report_published (0% / 100% platform fault)
@@ -5357,6 +5358,7 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
   const prevReceived=await c.fetch(`/orders/${oMain.id}/refund-preview`);
   assert.equal(prevReceived.stage.stage,"received_before_inspection");
   assert.equal(prevReceived.stage.refund_rate_pct,100);
+  assert.equal(prevReceived.stage.can_request_reinspection,false);
 
   // Identify both items onto oMain and start inspection -> stage becomes inspecting (50%)
   const positions=(await receiving.fetch("/staff/items/by-code?"+new URLSearchParams({code:codeA}))).positions
@@ -5374,6 +5376,11 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
   const prevInspecting=await c.fetch(`/orders/${oMain.id}/refund-preview`);
   assert.equal(prevInspecting.stage.stage,"inspecting");
   assert.equal(prevInspecting.stage.refund_rate_pct,50);
+  assert.equal(prevInspecting.stage.can_request_reinspection,false);
+  const earlyReinspection=await c.fetch(`/orders/${oMain.id}/after-sales`,{
+    resolution_type:"re_inspect", reason:"Review before a report is published",
+  },"POST",409);
+  assert.equal(earlyReinspection.error.code,"REINSPECT_UNAVAILABLE");
   assert.equal(prevInspecting.stage.recommended_refund_cents,Math.round(prevInspecting.stage.paid_cents*0.5));
 
   // Complete and publish report -> stage becomes report_published (0% standard, 100% platform fault)
@@ -5403,6 +5410,7 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
   const prevPublished=await c.fetch(`/orders/${oMain.id}/refund-preview`);
   assert.equal(prevPublished.stage.stage,"report_published");
   assert.equal(prevPublished.stage.refund_rate_pct,0);
+  assert.equal(prevPublished.stage.can_request_reinspection,true);
   assert.equal(prevPublished.stage.recommended_refund_cents,0);
   const prevFault=await c.fetch(`/orders/${oMain.id}/refund-preview?platform_fault=1`);
   assert.equal(prevFault.stage.refund_rate_pct,100);

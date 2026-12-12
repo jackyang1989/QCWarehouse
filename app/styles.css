@@ -2368,9 +2368,23 @@ button.option-card.disabled, .option-card.disabled {
 }
 @media (max-width: 900px) {
   .workspace .header-right .quick-switch { display: none; }
+  .workspace-customer .header-right { flex-shrink: 1; }
 }
 @media (max-width: 767px) {
   .workspace .header-right > .tag { display: none; }
+  /* The customer header wraps in reading order: brand/bell, then language/account/sign-out. */
+  .workspace-customer .workspace-top {
+    display: grid;
+    grid-template-columns: auto minmax(0,1fr) auto auto;
+    padding-block: 10px;
+  }
+  .workspace-customer .header-right { display: contents; }
+  .workspace-customer .topspacer { display: none; }
+  .workspace-customer .workspace-brand { grid-column: span 2; min-width: 0; }
+  .workspace-customer .workspace-brand .wordmark { min-width: 0; flex-shrink: 1; }
+  .workspace-customer .workspace-menu-toggle { flex-shrink: 0; }
+  .workspace-customer .header-right > :first-child { grid-column: span 2; justify-self: end; }
+  .workspace-customer .workspace-account { grid-column: span 2; max-width: 100%; }
   .workspace .header-right .button { height: 40px; min-height: 40px; padding: 0 10px; }
 }
 @media (max-width: 420px) {

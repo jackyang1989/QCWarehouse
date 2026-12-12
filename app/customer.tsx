@@ -1138,27 +1138,47 @@ function OrderAfterSalesAndRefundPanel({orderId,orderState,onSaved}:{orderId:str
   const copy=(zh:string,en:string)=>locale==="zh-CN"?zh:en;
   const preview=useLoad(!["draft","awaiting_payment"].includes(orderState)?`/orders/${orderId}/refund-preview`:null);
   const [ticketNo,setTicketNo]=useState<string>();
-  const stage=preview.data?.stage;
+  // An unsuccessful refresh can retain old data in useLoad. Do not offer a stale entitlement.
+  const stage=preview.error?undefined:preview.data?.stage;
+  const canReinspect=stage?.can_request_reinspection===true;
+  const unavailable=copy("仅在报告已发布且订单仍处于可复检阶段时可申请复检。","Re-inspection requires a published report and an eligible order.");
+  const stageZh:Record<string,string>={
+    before_receipt:"尚未到仓", received_before_inspection:"已到仓、尚未开始质检",
+    inspecting:"质检中", report_published:"已发布报告", restricted_item:"受限物品",
+  };
   return <section className="card">
-    {preview.error&&<><ErrorBlock error={preview.error}/><button type="button" onClick={preview.reload}>{copy("重试读取退款规则","Retry refund policy")}</button></>}
+    {preview.error&&<><ErrorBlock error={copy("暂时无法读取退款估算和复检资格，请重试。",preview.error)}/><button type="button" onClick={preview.reload}>{copy("重试读取退款规则","Retry refund policy")}</button></>}
     {!["draft","awaiting_payment"].includes(orderState)&&!preview.data&&!preview.error&&<p role="status">{copy("正在读取退款规则…","Loading refund policy…")}</p>}
     {stage&&<p className="muted small">
-      {copy("阶段：","Current stage: ")}<strong>{label(stage.stage)}</strong> · {copy("标准退款比例：","Standard refund rate: ")}<strong>{stage.refund_rate_pct}%</strong> · {copy("已支付：","Paid: ")}{usd(stage.paid_cents)} · {copy("已退款：","Refunded: ")}{usd(stage.already_refunded_cents)} · {copy("标准可退估算：","Standard refundable estimate: ")}<strong>{usd(stage.recommended_refund_cents)}</strong> ({stage.policy_summary})
+      {copy("阶段：","Current stage: ")}<strong>{copy(stageZh[stage.stage]??"正在确认",label(stage.stage))}</strong> · {copy("标准退款比例：","Standard refund rate: ")}<strong>{stage.refund_rate_pct}%</strong> · {copy("已支付：","Paid: ")}{usd(stage.paid_cents)} · {copy("已退款：","Refunded: ")}{usd(stage.already_refunded_cents)} · {copy("标准可退估算：","Standard refundable estimate: ")}<strong>{usd(stage.recommended_refund_cents)}</strong>{locale==="zh-CN"?(stage.stage==="received_before_inspection"?"（出库运费另计）":""):` (${stage.policy_summary})`}
     </p>}
+    {!canReinspect&&(stage||orderState==="awaiting_payment")&&<p className="muted small">{unavailable}</p>}
+    <p className="muted small">{copy("提交后将生成客服工单，不会自动退款。","Submitting opens a support case. It does not issue a refund.")}</p>
     <Form key={ticketNo} label={copy("提交售后请求","Submit after-sales request")} idempotent run={async (f,key)=>{
       const res=await request(`/orders/${orderId}/after-sales`,"POST",{
         resolution_type:text(f,"resolution_type"),
         reason:text(f,"reason"),
-      },key);
+      },key).catch(error=>{
+        if(error instanceof RequestError&&error.code==="REINSPECT_UNAVAILABLE") {
+          preview.reload();
+          onSaved();
+          throw new Error(unavailable);
+        }
+        if(locale!=="zh-CN") throw error;
+        if(error instanceof RequestError&&error.code==="NETWORK_ERROR") {
+          throw new Error("网络连接中断，请保留已填内容并重试，以核对同一次请求。");
+        }
+        throw new Error(localizeErrorCode(error instanceof RequestError?error.code:undefined,locale,"未能提交售后工单，请检查填写内容后重试。"));
+      });
       setTicketNo(res.ticket_no);
       preview.reload();
       onSaved();
     }}>
       <Select name="resolution_type" label={copy("希望的处理方式","Requested resolution")} choices={[
-        {id:"re_inspect",label:copy("复检实际样品","Request re-inspection of physical samples")},
+        ...(canReinspect?[{id:"re_inspect",label:copy("复检实际样品","Request re-inspection of physical samples")}]:[]),
         {id:"service_refund",label:copy("申请退还质检服务费","Request inspection service fee refund")},
       ]}/>
-      <Field name="reason" label={copy("原因和详情","Reason and details")}/>
+      <label>{copy("原因和详情","Reason and details")}<input name="reason" required minLength={2} maxLength={1000}/></label>
     </Form>
     {ticketNo&&<p className="notice" role="status">{copy("售后工单已提交：","After-sales case submitted: ")}<strong className="code">{ticketNo}</strong></p>}
   </section>;
