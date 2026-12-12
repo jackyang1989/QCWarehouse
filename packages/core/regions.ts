@@ -828,13 +828,31 @@ export async function getAddressSnapshot(db: Pick<DB, "query">, actor: Actor, sn
   return snap;
 }
 
+// Capture the exact activation, not just the version: A → B → rollback to A is a new review basis.
+// An initial import has a real, all-null basis; old drafts without this record are not reviewable.
+const regionReviewBasis = `select jsonb_build_object('id', v.id, 'code', v.version_code,
+    'epoch', extract(epoch from v.activated_at)::text) as basis
+  from (values (1)) as anchor(n) left join region_dataset_versions v on v.status = 'active'`;
+
 export async function listRegionDatasetVersions(db: Pick<DB, "query">, actor: Actor) {
   role(actor, "super_admin");
   const { rows } = await db.query(
-    `select id, version_code, source_name, source_url, license, data_as_of::text, source_sha256, status,
-            province_count, prefecture_count, county_count, township_count, diff_summary, impact_summary,
-            created_by, approved_by, activated_at, created_at
-     from region_dataset_versions order by created_at desc limit 50`,
+    `with current_basis as (${regionReviewBasis}), selected as (
+       select * from region_dataset_versions where status in ('active','staged')
+       union all
+       (select * from region_dataset_versions where status not in ('active','staged')
+        order by created_at desc, id desc limit 50)
+     )
+     select v.id, v.version_code, v.source_name, v.source_url, v.license, v.data_as_of::text, v.source_sha256, v.status,
+            v.province_count, v.prefecture_count, v.county_count, v.township_count, v.diff_summary, v.impact_summary,
+            v.created_by, v.approved_by, v.activated_at, v.created_at,
+            author.display_name as importer_name, approver.display_name as approver_name,
+            case when v.status <> 'staged' then null
+                 when v.created_by is null or v.impact_summary->'baseline' is null then 'unknown'
+                 when v.impact_summary->'baseline' = b.basis then 'current' else 'stale' end as review_status
+       from selected v cross join current_basis b
+       left join users author on author.id = v.created_by left join users approver on approver.id = v.approved_by
+      order by case v.status when 'active' then 0 when 'staged' then 1 else 2 end, v.created_at desc, v.id desc`,
   );
   return { versions: rows };
 }
@@ -977,9 +995,8 @@ export async function importRegionDatasetDraft(
     guard(levelDepth[parent.level]<levelDepth[row.level], "INVALID_REGION_LEVEL", "Parent must be a higher administrative level.", 422);
   }
 
-  const currentActive = (
-    await db.query<{ id: string }>("select id from region_dataset_versions where status = 'active' limit 1")
-  ).rows[0];
+  const { basis } = await one<{ basis: { id:string|null; code:string|null; epoch:string|null } }>(db, regionReviewBasis);
+  const currentActive = basis.id ? { id: basis.id } : null;
 
   let added = 0;
   let renamed = 0;
@@ -1060,7 +1077,7 @@ export async function importRegionDatasetDraft(
       counts.county,
       counts.township,
       JSON.stringify({ added, removed, renamed, reparented, total_rows: input.regions.length }),
-      JSON.stringify({ historical_snapshots_on_active: impactedSnapshots }),
+      JSON.stringify({ historical_snapshots_on_active: impactedSnapshots, baseline: basis }),
       actor.id,
     ],
   );
@@ -1135,11 +1152,11 @@ export async function importRegionDatasetDraft(
   await db.query(
     `insert into region_import_runs(id, version_id, mode, status, summary, started_by)
      values($1, $2, 'import_draft', 'succeeded', $3::jsonb, $4)`,
-    [uuid(), versionId, JSON.stringify({ added, removed, renamed, reparented }), actor.id],
+    [uuid(), versionId, JSON.stringify({ added, removed, renamed, reparented, baseline: basis }), actor.id],
   );
   await audit(db, actor, "import_region_dataset_draft", "region_dataset_versions", versionId, {
     version_code: input.version_code,
-    diff: { added, removed, renamed, reparented },
+    diff: { added, removed, renamed, reparented }, baseline: basis,
   });
 
   return {
@@ -1147,7 +1164,7 @@ export async function importRegionDatasetDraft(
     version_code: input.version_code,
     status: "staged" as const,
     diff_summary: { added, removed, renamed, reparented, total_rows: input.regions.length },
-    impact_summary: { historical_snapshots_on_active: impactedSnapshots },
+    impact_summary: { historical_snapshots_on_active: impactedSnapshots, baseline: basis },
   };
 }
 
@@ -1185,17 +1202,24 @@ export async function publishRegionDatasetVersion(
   await requireStaffMfa(db, actor, sessionHash, 15);
   await lock(db, "region_dataset_active");
 
-  const draft = await one<{ id: string; version_code: string; status: string; created_by: string | null }>(
+  const draft = await one<{ id: string; version_code: string; status: string; created_by: string | null; baseline_current: boolean|null }>(
     db,
-    "select id, version_code, status, created_by from region_dataset_versions where id = $1 for update",
+    `select id, version_code, status, created_by, impact_summary->'baseline' = (${regionReviewBasis}) as baseline_current
+       from region_dataset_versions where id = $1 for update`,
     [versionId],
   );
   guard(draft.status === "staged", "VERSION_NOT_STAGED", `Version status '${draft.status}' cannot be published.`, 409);
   guard(
-    !draft.created_by || draft.created_by !== actor.id,
+    draft.created_by !== actor.id,
     "SELF_REVIEW_FORBIDDEN",
     "Dataset draft importer cannot self-approve publication.",
     403,
+  );
+  guard(
+    draft.created_by && draft.baseline_current === true,
+    "REGION_REVIEW_STALE",
+    "Comparison basis changed or import history is incomplete. Reimport under a new version code for independent review.",
+    409,
   );
 
   await db.query(

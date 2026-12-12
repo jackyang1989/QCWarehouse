@@ -112,6 +112,11 @@ export function RegionAdministration({actor}: {actor:Row}) {
       await request(base+path,"POST",body,key);
       notify(message); setReauth(false); refresh();
     } catch (error) {
+      if (error instanceof RequestError && error.code==="REGION_REVIEW_STALE") {
+        notify(""); refresh();
+        open(current => current?.id && path==="/versions/"+current.id+"/publish" ? {...current,review_status:"stale"} : current);
+        throw new Error(l("候选基准已过期或不完整，请以新编号重导。","The review basis changed or is incomplete. Reimport under a new code."));
+      }
       if (error instanceof RequestError && (error.status===401 || error.code==="STAFF_REAUTH_REQUIRED")) setReauth(true);
       throw error;
     }
@@ -120,7 +125,9 @@ export function RegionAdministration({actor}: {actor:Row}) {
     staged:l("待独立审核","Pending review"),active:l("已生效","Active"),superseded:l("已被替换","Superseded"),rolled_back:l("已回退","Rolled back"),
   } as Record<string,string>)[code] || code;
   const current = overview.data?.active_version;
-  const pending:Row[] = versions.data?.versions?.filter((r:Row)=>r.status==="staged") || [];
+  const needsImport = (r:Row) => r.status==="staged" && r.review_status!=="current";
+  const staged:Row[] = versions.data?.versions?.filter((r:Row)=>r.status==="staged") || [];
+  const blocked = staged.filter(needsImport).length;
   const error = versions.error || overview.error;
   const diff = (r:Row) => [
     [l("新增","Added"),r.diff_summary?.added],[l("删除","Removed"),r.diff_summary?.removed],
@@ -144,14 +151,14 @@ export function RegionAdministration({actor}: {actor:Row}) {
             <div className="metric-strip">{[[l("省级","Provinces"),current.province_count],[l("地市","Prefectures"),current.prefecture_count],[l("区县","Counties"),current.county_count],[l("乡镇","Townships"),current.township_count]].map(([label,n])=>
               <div className="metric" key={label}><span>{label}</span><strong>{n ?? "—"}</strong></div>)}</div>
           </Panel>}
-        <Panel title={l("版本审核与历史","Version reviews and history")} subtitle={l("待审核","Pending review")+" "+pending.length+" · "+l("最近 50 版","Latest 50 versions")}>
+        <Panel title={l("版本审核与历史","Version reviews and history")} subtitle={l("待审核","Pending review")+" "+(staged.length-blocked)+" · "+l("需重导","Reimport required")+" "+blocked+" · "+l("含最近 50 条历史","Includes latest 50 historical records")}>
           <Table headers={[l("版本 · 发布日期","Version · dataset date"),l("来源 · 许可","Source · license"),l("变化与影响","Changes and impact"),l("状态","State"),l("操作","Action")]}
             rows={versions.data.versions.map((r:Row)=>[
               <div key="v" className="cell-stack"><strong>{r.version_code}</strong><small>{r.data_as_of}</small></div>,
               <div key="source" className="cell-stack"><strong>{r.source_name}</strong><small>{r.license}</small></div>,
-              <div key="changes" className="cell-stack"><strong>{diff(r)}</strong><small>{l("影响快照","Affected snapshots")} {r.impact_summary?.historical_snapshots_on_active ?? "—"}</small></div>,
-              <Tag key="state">{state(r.status)}</Tag>,
-              <button className="button sm" key="action" onClick={()=>open(r)}>{r.status==="staged"?l("复核","Review"):l("查看","Details")}</button>,
+              <div key="changes" className="cell-stack"><strong>{diff(r)}</strong><small>{l("基准版已有快照","Existing snapshots on base")} {r.impact_summary?.historical_snapshots_on_active ?? "—"}</small></div>,
+              <Tag key="state">{needsImport(r)?l("需重导","Reimport required"):state(r.status)}</Tag>,
+              <button className="button sm" key="action" onClick={()=>open(r)}>{r.status==="staged" && !needsImport(r)?l("复核","Review"):l("查看","Details")}</button>,
             ])} empty={l("尚未导入区划数据。","No imported datasets.")}/>
         </Panel>
         {current && <RegionReference key={current.id} save={save}/>}
@@ -161,10 +168,20 @@ export function RegionAdministration({actor}: {actor:Row}) {
       {edit.id ? <>
         <p>{edit.source_name} · {edit.license} · {edit.data_as_of}</p>
         <p style={{overflowWrap:"anywhere"}}>{edit.source_url}<br/>SHA-256 · {edit.source_sha256}</p>
-        <p>{l("导入","Imported")} {stamp(edit.created_at)} · {l("生效","Activated")} {stamp(edit.activated_at)}</p>
+        <p>{l("导入","Imported")} · {edit.importer_name ?? "—"} · {stamp(edit.created_at)}</p>
+        {edit.activated_at && <p>{l("最近生效操作","Last activated by")} · {edit.approver_name ?? "—"} · {stamp(edit.activated_at)}</p>}
+        <p>{l("导入时对照版本","Compared at import against")} · {edit.impact_summary?.baseline
+          ? edit.impact_summary.baseline.code ?? l("首次导入（无生效版本）","First import (no active version)")
+          : l("未记录","Not recorded")}</p>
         <p>{diff(edit)}</p>
         <div className="notice">{l("原版本下历史地址快照数","Historical address snapshots on previous version")} {edit.impact_summary?.historical_snapshots_on_active ?? "—"}. {l("切换不改写历史记录。","Switching versions does not rewrite history.")}</div>
-        {review && actor.id===edit.created_by ? <p className="notice warning">{l("你是导入人。须由另一名管理员核对来源与变化后发布。","Another administrator must review and publish your import.")}</p> :
+        {needsImport(edit) ? <>
+          <p className="notice warning">{edit.review_status==="unknown"
+            ? l("原候选未完整记录导入人或对照版本，不能直接发布。","The original importer or comparison basis was not recorded. This draft cannot be published.")
+            : l("导入后生效版本已切换，原差异不再适用。","The active dataset changed after import. These differences are no longer current.")}
+            {" "}{l("使用新版本编号重新导入原始文件，再交另一位管理员审核。","Reimport the source file under a new code for another administrator to review.")}</p>
+          <button className="button primary" onClick={()=>open({})}>{l("重新导入","Reimport")}</button>
+        </> : review && actor.id===edit.created_by ? <p className="notice warning">{l("你是导入人。须由另一名管理员核对来源与变化后发布。","Another administrator must review and publish your import.")}</p> :
           (review || ["superseded","rolled_back"].includes(edit.status)) && <Form idempotent label={review ? l("审核并发布","Approve and activate") : l("回退到此版本","Roll back to this version")} run={async(f,key)=>{
             await save("/versions/"+edit.id+(review?"/publish":"/rollback"),{reason:text(f,"reason")},key,edit.version_code+" · "+l("已生效","Activated")); open(undefined);
           }}>

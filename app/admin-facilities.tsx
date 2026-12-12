@@ -138,6 +138,14 @@ function Facility({l,actor,site,sites,superAdmin,name,path,reloadSites}: Omit<Fa
       setEditor(undefined); refresh();
       return result;
     } catch(err) {
+      if(err instanceof RequestError && ["TRANSFER_ITEM_REVIEW_REQUIRED","TRANSFER_CONTAINER_CHANGED"].includes(err.code ?? "")) {
+        refresh();
+        throw new Error(l("容器、实物或库位需发出仓核实。仅凭件数不能迁移实物归属和保管记录。","Ask the source site to verify the container, items and bins. A transfer count alone cannot move inventory or its custody records."));
+      }
+      if(err instanceof RequestError && err.code==="TRANSFER_DISCREPANCY_OPEN") {
+        refresh();
+        throw new Error(l("该容器仍有调拨差异，不能再次调出。请回到调拨单核对实收。","This container has an unresolved discrepancy. Check the original receipt before another transfer."));
+      }
       if(err instanceof RequestError && (err.status===401 || err.code==="STAFF_REAUTH_REQUIRED")) setReauth(true);
       throw err;
     }
@@ -199,6 +207,9 @@ function Warehouse({ctx,impact,consumables,movements}: {ctx:FacilityContext;impa
   const action = (operation:string,title:string,record?:Row) => !archived && <button key={operation} className="button sm" type="button" onClick={()=>edit(title,operation,record)}>{title}</button>;
   const low = consumables.filter(s=>s.status==="active" && s.on_hand_qty<=s.reorder_threshold_qty);
   const inbound = transfers.filter((t:Row)=>t.inbound && ["dispatched","in_transit"].includes(t.status));
+  const discrepancies = transfers.filter((t:Row)=>t.status==="discrepancy");
+  const received = (t:Row) => !t.received_at ? "—" : t.received_item_count ??
+    (!t.inbound && !t.partner_code ? l("受限","Restricted") : l("记录缺失","Not recorded"));
   const count = (n:number)=>n>0 ? " ("+n+")" : "";
   const addresses = (prefix:string) => [...(w[prefix+"_region_path_names_zh"] || []),w[prefix+"_detail_address"]].filter(Boolean).join(" ") || l("尚未绑定","Unassigned");
   const area = (b:Row)=>areas.find((a:Row)=>a.id===b.warehouse_zone_id);
@@ -207,7 +218,7 @@ function Warehouse({ctx,impact,consumables,movements}: {ctx:FacilityContext;impa
       <div className="metric-strip">{[
         [l("容量","Capacity"),w.total_capacity_units,l("件","units")],
         [l("在库 / 预留","Held / reserved"),impact.occupied_items+" / "+ctx.site.reserved_units,l("含所有库区","Across zones")],
-        [l("待收调拨","Incoming transfers"),inbound.length,l("待核对实收","Awaiting receipt")],
+        [l("待收调拨","Incoming transfers"),inbound.length,l("待核实差异","Unresolved discrepancies")+" "+discrepancies.length],
         [l("耗材补货","Reorder"),low.length,l("已达或低于阈值","At or below threshold")],
       ].map(([label,n,detail])=><div className="metric" key={label}><span>{label}</span><strong>{n}</strong><small>{detail}</small></div>)}</div>
       <div className="actions">{controls.map(([id,zh,en])=><Tag key={id} tone={w[id]?"green":"gray"}>{l(zh,en)} · {w[id]?l("开放","On"):l("关闭","Off")}</Tag>)}</div>
@@ -217,7 +228,7 @@ function Warehouse({ctx,impact,consumables,movements}: {ctx:FacilityContext;impa
         {l("由管理员检查收发能力并启用。","An administrator then reviews controls and activates the site.")}
       </p>}
       <div className="actions">{[
-        ["summary",l("仓库与地址","Overview")],["bins",l("库区与库位","Zones and bins")],["containers",l("容器与调拨","Transfers")+count(inbound.length)],
+        ["summary",l("仓库与地址","Overview")],["bins",l("库区与库位","Zones and bins")],["containers",l("容器与调拨","Transfers")+count(inbound.length+discrepancies.length)],
         ["stock",l("耗材与流水","Supplies")+count(low.length)],
       ].map(([id,label])=><button key={id} aria-pressed={page===id} className={"button sm"+(page===id?" primary":"")} onClick={()=>setPage(id)}>{label}</button>)}</div>
     </Panel>
@@ -263,16 +274,28 @@ function Warehouse({ctx,impact,consumables,movements}: {ctx:FacilityContext;impa
     {page==="containers" && <>
       <Panel title={l("调拨与收货差异","Transfers and discrepancies")} badge={selectable.length>0 && ["active","paused"].includes(w.status) && action("transfer",l("发起调拨","Dispatch transfer"))}>
         {!selectable.length && <p className="muted">{l("授权范围内没有其他可接收调拨的仓库。","No other authorized destination accepts transfers.")}</p>}
-        <Table headers={[l("单号","Reference"),l("方向 · 对方仓","Direction · partner"),l("容器 / 件数","Container / units"),l("状态","State"),l("发出 / 实收","Sent / received"),l("操作","Action")]}
-          rows={transfers.map((t:Row)=>[t.transfer_no,(t.inbound?l("调入","Inbound"):l("调出","Outbound"))+" · "+(t.partner_code||"—"),(t.container_code||"—")+" / "+t.item_count,tag(t.status),
-            [stamp(t.dispatched_at),stamp(t.received_at)].join(" / "),t.inbound && ["in_transit","dispatched"].includes(t.status) && action("receive",l("核对收货","Receive"),t)])}
+        {(containers.some((c:Row)=>c.item_review_required) || transfers.some((t:Row)=>t.transfer_review_required)) &&
+          <p className="notice warning">{l("调拨单只记录数量。容器已有实物或在途归属不明时，须由发出仓核对物件、原库位及保管记录，不可凭数量直接跨仓迁移。","Transfer orders record counts only. If a container has attached items or an uncertain origin, the source site must verify the items, bins and custody records before a move.")}</p>}
+        {discrepancies.length>0 && <p className="notice warning">{l("请按原调拨单核对实物、实收件数与交接人。差异未结的容器不可再次调出；登记差异不代表已调整库存。","Check physical units, counts and handlers against the original transfer. A disputed container cannot be redispatched. Recording a discrepancy does not adjust inventory.")}</p>}
+        <Table headers={[l("单号 · 容器","Reference · container"),l("方向 · 对方仓","Direction · partner"),l("应收 / 实收","Expected / actual"),l("状态","State"),l("发出 / 签收","Dispatch / receipt"),l("操作","Action")]}
+          rows={transfers.map((t:Row)=>[
+            <div key="ref" className="cell-stack"><strong>{t.transfer_no}</strong><small>{t.container_code||"—"}</small></div>,
+            (t.inbound?l("调入","Inbound"):l("调出","Outbound"))+" · "+(t.partner_code||l("受限","Restricted")),
+            <div key="amount" className="cell-stack"><strong>{t.item_count} / {received(t)}</strong>{t.status==="discrepancy" && t.received_item_count!=null &&
+              <small>{l("差异","Difference")} {t.received_item_count-t.item_count}</small>}</div>,tag(t.status),
+            <div key="actors" className="cell-stack"><span>{t.dispatcher_name||"—"} · {stamp(t.dispatched_at)}</span>
+              {t.received_at && <span>{t.recipient_name||"—"} · {stamp(t.received_at)}</span>}</div>,
+            t.transfer_review_required ? l("待发出仓核实","Awaiting source check") :
+            t.inbound && ["in_transit","dispatched"].includes(t.status) && action("receive",l("核对收货","Receive"),t)])}
           empty={l("暂无调拨。","No transfers.")}/>
       </Panel>
       <Panel title={l("容器与嵌套关系","Containers and nesting")} badge={action("container",l("新建容器","Create container"))}>
         <Table headers={[l("容器","Container"),l("类型 · 容量","Type · capacity"),l("库位 / 上级","Bin / parent"),l("状态","State"),l("操作","Action")]} rows={containers.map((c:Row)=>[
           c.container_code,visible(containerTypes,c.container_type)+" · "+c.capacity_units,
           (bins.find((b:Row)=>b.id===c.location_id)?.code || "—")+" / "+(containers.find((p:Row)=>p.id===c.parent_container_id)?.container_code || "—"),
-          tag(c.status),c.status==="active" && action("move",l("移动或嵌套","Move or nest"),c),
+          c.pending_discrepancy?<Tag key="hold">{l("有差异，禁止调出","Disputed · no dispatch")}</Tag>:
+            c.item_review_required?<Tag key="contents">{l("实物待核，禁止调出","Verify contents · no dispatch")}</Tag>:tag(c.status),
+          c.status==="active" && action("move",l("移动或嵌套","Move or nest"),c),
         ])} empty={l("当前仓库没有容器。","No containers.")}/>
       </Panel>
     </>}
@@ -300,7 +323,7 @@ function WarehouseForm({ctx,impact}: {ctx:FacilityContext;impact:Row}) {
   const [state,setState] = useState<string>(w.status);
   const [kind,setKind] = useState("restock");
   const locations = bins.filter((b:Row)=>b.active && !b.frozen).map((b:Row)=>({id:b.id,label:b.code}));
-  const parents = containers.filter((c:Row)=>c.status==="active" && c.id!==r.id).map((c:Row)=>({id:c.id,label:c.container_code}));
+  const parents = containers.filter((c:Row)=>c.status==="active" && c.id!==r.id && (op!=="transfer" || (!c.pending_discrepancy && !c.item_review_required))).map((c:Row)=>({id:c.id,label:c.container_code}));
   const targets = sites.filter(s=>s.id!==w.id && (s.status==="active" || (s.status==="paused" && s.accept_inbound_transit)));
   const note = <label>{l("备注","Note")}<textarea name="note" maxLength={300}/></label>;
   const reason = <label>{l("操作原因","Reason")}<textarea name="reason" minLength={4} maxLength={400} required/></label>;
@@ -356,11 +379,12 @@ function WarehouseForm({ctx,impact}: {ctx:FacilityContext;impact:Row}) {
     <p className="notice warning">{l("确认即发出调拨，容器进入在途状态。对方仓须按实物核对收货。","Dispatch sends the container into transit. The destination must verify the physical receipt.")}</p>
     <Select name="destination" label={l("目的仓","Destination")} choices={targets.map(s=>({id:s.id,label:name(s)+" · "+s.warehouse_code}))}/>
     <Select name="container" label={l("调出容器","Container")} choices={parents} required={false}/>
+    <small>{l("只列出未挂接实物且无待查差异的可用容器。不选容器不会迁移任何已登记实物。","Only containers without linked items or disputes are eligible. Leaving this blank never moves registered items.")}</small>
     <Field name="count" label={l("调出件数","Units sent")} type="number" min={1} max={10000}/>{note}
   </>);
   if (op==="receive") return simple("/staff/warehouse-transfers/"+r.id+"/receive",f=>({
     received_item_count:Number(text(f,"count")),destination_location_id:text(f,"location")||undefined,note:text(f,"note")}),<>
-    <p className="notice">{r.transfer_no} · {l("调出件数","Expected")}: {r.item_count}. {l("实收不符将进入差异状态。","A mismatch records a discrepancy.")}</p>
+    <p className="notice">{r.transfer_no} · {l("调出件数","Expected")}: {r.item_count}. {l("实收不符将登记差异，相关容器将禁止再次调出。","A mismatch records a discrepancy and prevents redispatching the container.")}</p>
     <Field name="count" label={l("实际收到件数","Actual count")} type="number" min={0} max={10000}/>
     <Select name="location" label={l("收货库位","Receiving bin")} choices={locations} required={false}/>{note}
   </>);

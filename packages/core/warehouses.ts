@@ -202,6 +202,19 @@ export async function listWarehouses(db: Pick<DB, "query">, actor: Actor) {
   return { warehouses: rows, can_create: actor.roles.includes("super_admin") && scope === null };
 }
 
+// Transfer orders record aggregate counts only. They cannot migrate the ownership, bin history,
+// freezes and storage entitlements of identified items. Never infer an empty container from one counter.
+const hasAttachedItems = `(c.occupied_units > 0 or exists(select 1 from warehouse_items wi where wi.container_id = c.id))`;
+const hasDisputedReceipt = `exists(select 1 from warehouse_transfer_orders prior where prior.container_id = c.id and prior.status = 'discrepancy')`;
+
+async function assertTransferableContents(db:DB, containerId:string) {
+  // Caller holds the container row lock (also acquired by item assignment). Re-read after acquiring it.
+  const hold = await one<{ disputed:boolean; attached:boolean }>(db,
+    `select ${hasDisputedReceipt} as disputed, ${hasAttachedItems} as attached from warehouse_containers c where c.id=$1`,[containerId]);
+  guard(!hold.disputed, "TRANSFER_DISCREPANCY_OPEN", "Reconcile the existing receipt discrepancy before another transfer.", 409);
+  guard(!hold.attached, "TRANSFER_ITEM_REVIEW_REQUIRED", "Verify the items and their locations at the source. A count-only transfer cannot move attached inventory.", 409);
+}
+
 export async function getWarehouseDetail(db: Pick<DB, "query">, actor: Actor, warehouseId: string) {
   role(actor, "super_admin", "warehouse_admin", "receiver", "inspector", "reviewer", "support", "finance");
   const scope = await requireFacilities(db, actor, warehouseId);
@@ -230,19 +243,39 @@ export async function getWarehouseDetail(db: Pick<DB, "query">, actor: Actor, wa
     )
   ).rows;
   const containers = (
-    await db.query("select * from warehouse_containers where warehouse_id = $1 order by created_at desc limit 200", [warehouseId])
+    await db.query(
+      `select c.*, case when $2 then ${hasDisputedReceipt} end as pending_discrepancy,
+              case when $2 then ${hasAttachedItems} end as item_review_required
+         from warehouse_containers c where c.warehouse_id = $1 order by c.created_at desc limit 200`,
+      [warehouseId, actor.roles.some(r => r === "warehouse_admin" || r === "super_admin")],
+    )
   ).rows;
   const transfers = actor.roles.some(r => r === "warehouse_admin" || r === "super_admin") ? (
     await db.query(
       `select t.id, t.transfer_no, t.item_count, t.status, t.dispatched_at, t.received_at,
               t.to_warehouse_id = $1 as inbound,
               case when $2::text[] is null or other.id::text = any($2) then other.warehouse_code end as partner_code,
-              c.container_code
+              c.container_code,
+              case when t.status in ('dispatched','in_transit') and t.container_id is not null then
+                c.status <> 'in_transit' or c.warehouse_id <> t.from_warehouse_id or ${hasAttachedItems} or ${hasDisputedReceipt}
+              else false end as transfer_review_required,
+              case when $2::text[] is null or t.from_warehouse_id::text = any($2) then sender.display_name end as dispatcher_name,
+              case when $2::text[] is null or t.to_warehouse_id::text = any($2) then recipient.display_name end as recipient_name,
+              case when $2::text[] is null or t.to_warehouse_id::text = any($2) then receipt.received_item_count end as received_item_count
        from warehouse_transfer_orders t
+       left join users sender on sender.id = t.dispatched_by
+       left join users recipient on recipient.id = t.received_by
+       left join (
+         select distinct on (entity_id) entity_id, after->'received_item_count' as received_item_count
+           from audit_events
+          where entity_type='warehouse_transfer_orders' and action='receive_warehouse_transfer'
+            and jsonb_typeof(after->'received_item_count') = 'number'
+          order by entity_id, id desc
+       ) receipt on receipt.entity_id = t.id
        join warehouses other on other.id = case when t.to_warehouse_id = $1 then t.from_warehouse_id else t.to_warehouse_id end
        left join warehouse_containers c on c.id = t.container_id
        where t.from_warehouse_id = $1 or t.to_warehouse_id = $1
-       order by (t.status in ('in_transit','dispatched')) desc, t.dispatched_at desc`,
+       order by (t.status in ('in_transit','dispatched','discrepancy')) desc, t.dispatched_at desc`,
       [warehouseId, scope],
     )
   ).rows : [];
@@ -874,6 +907,7 @@ export async function createAndDispatchTransfer(
     );
     guard(c.warehouse_id === input.from_warehouse_id, "CONTAINER_WAREHOUSE_MISMATCH", "Container does not belong to source warehouse.", 409);
     guard(c.status === "active", "CONTAINER_NOT_ACTIVE", "Container must be active to dispatch in transfer.", 409);
+    await assertTransferableContents(db,c.id);
     const hasActiveChildren = (
       await db.query(
         "select 1 from warehouse_containers where parent_container_id = $1 and status <> 'retired' limit 1",
@@ -914,13 +948,14 @@ export async function receiveWarehouseTransfer(
   role(actor, "super_admin", "warehouse_admin");
   const tr = await one<{
     id: string;
+    from_warehouse_id: string;
     to_warehouse_id: string;
     container_id: string | null;
     item_count: number;
     status: string;
   }>(
     db,
-    "select id, to_warehouse_id, container_id, item_count, status from warehouse_transfer_orders where id = $1 for update",
+    "select id, from_warehouse_id, to_warehouse_id, container_id, item_count, status from warehouse_transfer_orders where id = $1 for update",
     [transferId],
   );
   await requireFacilities(db, actor, tr.to_warehouse_id);
@@ -931,6 +966,11 @@ export async function receiveWarehouseTransfer(
   }
 
   if (tr.container_id) {
+    const existing = await one<{warehouse_id:string; status:string}>(db,
+      "select warehouse_id,status from warehouse_containers where id=$1 for update",[tr.container_id]);
+    guard(existing.warehouse_id===tr.from_warehouse_id && existing.status==="in_transit","TRANSFER_CONTAINER_CHANGED",
+      "Confirm the container and source with the dispatching warehouse before receipt.",409);
+    await assertTransferableContents(db,tr.container_id);
     await db.query(
       "update warehouse_containers set warehouse_id = $2, status = 'active', location_id = $3, parent_container_id = null, updated_at = now() where id = $1",
       [tr.container_id, tr.to_warehouse_id, input.destination_location_id ?? null],

@@ -398,6 +398,13 @@ test("TASK-182: self-operated warehouse creation, address snapshots, batch bins,
   const scoped = await receiver.fetch(`/staff/warehouses/${szWh.id}`);
   assert.equal(scoped.transfers.find((t: {id: string}) => t.id === tr.id).partner_code, null);
   assert.equal(detail.transfers.find((t: {id: string}) => t.id === tr.id).partner_code, ywWh.warehouse_code);
+  const normal = detail.transfers.find((t:{id:string}) => t.id === tr.id);
+  assert.equal(normal.received_item_count,12);
+  assert.ok(normal.dispatcher_name && normal.recipient_name);
+  const limited = scoped.transfers.find((t:{id:string}) => t.id === tr.id);
+  assert.equal(limited.dispatcher_name, normal.dispatcher_name);
+  assert.equal(limited.recipient_name,null);
+  assert.equal(limited.received_item_count,null);
   await receiver.fetch(`/staff/warehouse-bins/${bin2Id}`, { frozen: true }, "PATCH");
   await receiver.fetch(`/staff/warehouses/${szWh.id}/controls`, { status: "active" }, "PATCH", 403);
   for (const suffix of ["", "/consumables", "/archive-impact"]) {
@@ -413,6 +420,71 @@ test("TASK-182: self-operated warehouse creation, address snapshots, batch bins,
   const remote = await admin.fetch(`/staff/warehouses/${ywWh.id}`);
   assert.equal(remote.bins.find((b: {id: string}) => b.id === ywBins.added[0].id).frozen, false);
   assert.equal(remote.zones.some((z: {zone_code: string}) => z.zone_code === "UNASSIGNED"), false);
+
+  // Normal receipt permits another transfer; a zero actual count is a real discrepancy, not missing evidence.
+  const back = await admin.fetch("/staff/warehouse-transfers",{
+    from_warehouse_id:ywWh.id,to_warehouse_id:szWh.id,container_id:c2.id,item_count:12,
+  },"POST",201);
+  const mismatch = await receiver.fetch(`/staff/warehouse-transfers/${back.id}/receive`,{received_item_count:0,note:"Empty carton"});
+  assert.equal(mismatch.status,"discrepancy");
+  const localAfter = await receiver.fetch(`/staff/warehouses/${szWh.id}`);
+  const receipt = localAfter.transfers.find((t:{id:string})=>t.id===back.id);
+  assert.equal(receipt.item_count,12);
+  assert.equal(receipt.received_item_count,0);
+  assert.ok(receipt.recipient_name);
+  assert.equal(receipt.dispatcher_name,null);
+  assert.equal(receipt.partner_code,null);
+  assert.equal(localAfter.containers.find((c:{id:string})=>c.id===c2.id).pending_discrepancy,true);
+  await receiver.fetch(`/staff/warehouse-transfers/${back.id}/receive`,{received_item_count:12},"POST",409);
+  const blocked = await admin.fetch("/staff/warehouse-transfers",{
+    from_warehouse_id:szWh.id,to_warehouse_id:ywWh.id,container_id:c2.id,item_count:12,
+  },"POST",409);
+  assert.equal(blocked.error.code,"TRANSFER_DISCREPANCY_OPEN");
+  const reread = await admin.fetch(`/staff/warehouses/${szWh.id}`);
+  const disputed = reread.transfers.find((t:{id:string})=>t.id===back.id);
+  assert.equal(disputed.status,"discrepancy");
+  assert.equal(disputed.received_item_count,0);
+  assert.ok(disputed.dispatcher_name && disputed.recipient_name && disputed.received_at);
+  assert.equal(reread.transfers.length,localAfter.transfers.length);
+  assert.ok((await admin.fetch(`/staff/warehouses/${szWh.id}/archive-impact`)).open_transfers>0);
+
+  // A real putaway establishes the item link. Count-only dispatch must not separate it from its bin and custody.
+  const loaded = await receiver.fetch(`/staff/warehouses/${szWh.id}/containers`,
+    {container_code:"TOTE-W10-LOAD",container_type:"tote",location_id:bin1Id,capacity_units:5},"POST",201);
+  const physicalId = randomUUID();
+  await pool.query(`with unpacked as (
+      insert into packages (code,org_id,location_id,received_by,received_at,state,received_quantity)
+      select 'P-W10-CONTENT',o.id,$1,s.user_id,now(),'unpacked',1 from organizations o
+      cross join staff_roles s where s.role='super_admin' limit 1 returning id,org_id
+    )
+    insert into warehouse_items(id,org_id,package_id,intake_batch_id,location_id,code,identity_state,condition_state,custody_state,received_at)
+    select $2,org_id,id,gen_random_uuid(),$1,'S-W10-CONTENT','identified','intact','stored',now() from unpacked`,[bin1Id,physicalId]);
+  const putaway = await admin.fetch("/staff/storage/putaway",{item_id:physicalId,location_id:bin1Id,container_id:loaded.id});
+  assert.equal(putaway.container_id,loaded.id);
+  const cargo = await admin.fetch("/staff/warehouse-transfers",{
+    from_warehouse_id:szWh.id,to_warehouse_id:ywWh.id,container_id:loaded.id,item_count:1,
+  },"POST",409);
+  assert.equal(cargo.error.code,"TRANSFER_ITEM_REVIEW_REQUIRED");
+  const held = (await admin.fetch(`/staff/warehouses/${szWh.id}`)).containers.find((c:{id:string})=>c.id===loaded.id);
+  assert.equal(held.status,"active");
+  assert.equal(held.item_review_required,true);
+  assert.equal(held.occupied_units,1);
+  const original = (await pool.query("select location_id,container_id from warehouse_items where id=$1",[physicalId])).rows[0];
+  assert.deepEqual(original,{location_id:bin1Id,container_id:loaded.id});
+
+  // Pre-upgrade in-transit container with an unresolved occupancy count; no invented item mapping on receipt.
+  const historical = (await pool.query(`with old_container as (
+      insert into warehouse_containers(warehouse_id,container_code,container_type,capacity_units,occupied_units,status)
+      values($1,'TOTE-W10-LEGACY','tote',5,1,'in_transit') returning id
+    )
+    insert into warehouse_transfer_orders(transfer_no,from_warehouse_id,to_warehouse_id,container_id,item_count,status)
+    select 'TR-W10-LEGACY',$1,$2,id,1,'in_transit' from old_container returning id`,[ywWh.id,szWh.id])).rows[0];
+  const review = await receiver.fetch(`/staff/warehouse-transfers/${historical.id}/receive`,{received_item_count:1},"POST",409);
+  assert.equal(review.error.code,"TRANSFER_ITEM_REVIEW_REQUIRED");
+  const legacy = (await receiver.fetch(`/staff/warehouses/${szWh.id}`)).transfers.find((t:{id:string})=>t.id===historical.id);
+  assert.equal(legacy.status,"in_transit");
+  assert.equal(legacy.transfer_review_required,true);
+  assert.equal(legacy.dispatcher_name,null);
 });
 
 test("TASK-181/182/183: facility route access matches navigation, no global region grants for supervisors", () => {

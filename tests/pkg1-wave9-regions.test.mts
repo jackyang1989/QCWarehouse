@@ -371,8 +371,27 @@ test("TASK-181 (REG01-16 & COM01): complete GB/T 2260 region DB, special tiers, 
   // Cannot activate an unapproved staged draft via rollback (closes SoD bypass)
   await admin2.fetch(`/staff/admin/regions/versions/${draft.id}/rollback`, { reason: "Illegal rollback to draft" }, "POST", 409);
 
+  const parallelSource = {
+    source_name:"Parallel regional fixture", source_url:"https://example.invalid/regions", data_as_of:"2027-01-02",
+    license:"Fixture",source_sha256:"d".repeat(64),allow_mass_deletion:true,regions:sampleRegions,
+  };
+  const stage = (version_code:string) => admin2.fetch("/staff/admin/regions/import",{...parallelSource,version_code},"POST",201);
+  type Version = { id:string; version_code:string; status:string; review_status:string|null; approver_name:string|null };
+  const versions = async ():Promise<Version[]> => (await admin.fetch("/staff/admin/regions/versions")).versions;
+  const parallel = await stage("v-test-parallel");
+  assert.equal(parallel.impact_summary.baseline.id,overview.active_version.id);
+  assert.equal((await versions()).find(v=>v.id===parallel.id)?.review_status,"current");
   const pub = await admin2.fetch(`/staff/admin/regions/versions/${draft.id}/publish`, { reason: "Independent review pass" });
   assert.equal(pub.status, "active");
+  const rejectStale = async(id:string) => {
+    const denied = await admin.fetch(`/staff/admin/regions/versions/${id}/publish`,{reason:"Must recompute against latest dataset"},"POST",409);
+    assert.equal(denied.error.code,"REGION_REVIEW_STALE");
+  };
+  await rejectStale(parallel.id);
+  const afterSwitch = await versions();
+  assert.equal(afterSwitch.find(v=>v.id===parallel.id)?.review_status,"stale");
+  assert.equal(afterSwitch.find(v=>v.status==="active")?.id,draft.id);
+  assert.equal(afterSwitch.find(v=>v.status==="active")?.approver_name,"Region Reviewer");
 
   // Verify outbox_events and staff notification created for dataset publication
   const pubSignals = (
@@ -405,6 +424,27 @@ test("TASK-181 (REG01-16 & COM01): complete GB/T 2260 region DB, special tiers, 
     reason: "Rollback test verification",
   });
   assert.equal(rolled.status, "active");
+  await rejectStale(parallel.id); // A → B → A still invalidates a previous comparison against A.
+  const renewed = await stage("v-test-renewed");
+  assert.notEqual(renewed.impact_summary.baseline.epoch,parallel.impact_summary.baseline.epoch);
+  await admin2.fetch(`/staff/admin/regions/versions/${renewed.id}/publish`,{reason:"Self approval stays blocked"},"POST",403);
+  await admin.fetch(`/staff/admin/regions/versions/${renewed.id}/publish`,{reason:"Reviewed after reimport"});
+  await admin2.fetch(`/staff/admin/regions/versions/${overview.active_version.id}/rollback`,{reason:"Restore seeded regions"});
+
+  // Pre-upgrade candidate and more than one history page; never assign missing baselines retroactively.
+  await pool.query(`insert into region_dataset_versions
+    (version_code,source_name,source_url,license,data_as_of,source_sha256,status,created_by)
+    select 'legacy-W9-'||n,source_name,source_url,license,data_as_of,source_sha256,
+           case when n=0 then 'staged' else 'failed' end,created_by
+      from region_dataset_versions cross join generate_series(0,51) as series(n) where id=$1`,[parallel.id]);
+  const backlog = await versions();
+  const legacy = backlog.find(v=>v.version_code==="legacy-W9-0");
+  assert.ok(legacy);
+  assert.equal(legacy.review_status,"unknown");
+  await rejectStale(legacy.id);
+  assert.equal(backlog.find(v=>v.status==="active")?.id,overview.active_version.id);
+  assert.equal(backlog.find(v=>v.id===parallel.id)?.review_status,"stale");
+  assert.equal(backlog.filter(v=>v.status==="failed").length,50);
 
   // Unauthorized staff role (inspector) blocked from reading OR creating non-permitted customer/warehouse snapshots (403)
   const inspector = new Client();
