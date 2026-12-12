@@ -854,7 +854,7 @@ export async function authorizePrivateObjectRead(
   }>(
     db,
     `select id, storage_instance_id, storage_provider_key, object_key, visibility, org_id, owner_user_id, created_by, status, declared_mime, detected_mime, verified_sha256
-     from storage_objects where id = $1 and purpose <> 'controlled_report_example'`,
+     from storage_objects where id = $1 and purpose not in ('controlled_report_example','report_reinspection_photo')`,
     [objectId],
   );
   assertActorCanAccessObject(actor, obj);
@@ -910,7 +910,7 @@ export async function streamPrivateObjectResponse(
     }>(
       db,
       `select id, storage_instance_id, storage_provider_key, object_key, org_id, owner_user_id, created_by, status, size_bytes::text as size_bytes, declared_mime, detected_mime
-       from storage_objects where id = $1 and purpose <> 'controlled_report_example'`,
+       from storage_objects where id = $1 and purpose not in ('controlled_report_example','report_reinspection_photo')`,
       [objectId],
     );
     assertActorCanAccessObject(actor, r);

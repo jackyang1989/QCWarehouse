@@ -66,6 +66,21 @@ export async function reportMediaSource(
     return {objectId:media.original_object_id,local:null,sha256:ref.original_sha256,mime:media.original_mime};
   }
   guard(ref.media_kind==="photo" && !ref.annotated_sha256 && !ref.edit_version_id,"NOT_FOUND",notFound,404);
+  // A bound reinspection image must resolve to its own verified private
+  // original. Never silently fall through to an older local byte copy.
+  const bound=(await db.query<{object_id:string|null;mime:string}>(`select so.id object_id,m.mime
+    from media_assets m join report_reinspection_tasks rt on rt.task_id=m.task_id and rt.warehouse_item_id=m.item_id
+    join report_correction_cases c on c.id=rt.correction_case_id and c.order_id=$3 and c.org_id=$2
+    left join storage_objects so on so.id=m.storage_object_id and so.org_id=m.org_id and so.visibility='private'
+      and so.purpose='report_reinspection_photo' and so.variant_kind='original' and so.status='ready'
+      and so.verified_sha256=$4 and so.expected_sha256=$4 and so.detected_mime=m.mime
+      and so.size_bytes=m.size_bytes and so.is_immutable
+    where m.id=$1 and m.org_id=$2 and m.order_id=$3 and m.status='ready' and m.kind='shot'
+      and m.storage_object_id is not null and m.sha256=$4`,[ref.evidence_id,orgId,orderId,ref.original_sha256])).rows[0];
+  if(bound) {
+    guard(bound.object_id,"NOT_FOUND",notFound,404);
+    return {objectId:bound.object_id,local:null,sha256:ref.original_sha256,mime:bound.mime};
+  }
   const legacy=(await db.query<{data:Buffer|null; mime:string; storage_object_id:string|null}>(
     `select f.data,m.mime,p.storage_object_id from media_assets m
       left join legacy_file_storage_pointers p on p.legacy_key=m.object_key
@@ -75,6 +90,7 @@ export async function reportMediaSource(
        select 1 from inspection_tasks t join order_lines l on l.id=t.order_line_id
         where t.id=m.task_id and l.org_id=$2 and l.order_id=$3))) and m.sha256=$4 and m.status='ready'
        and m.kind in ('shot','commercial_photo','defect') and m.mime like 'image/%'
+       and not (m.storage_object_id is not null and exists(select 1 from report_reinspection_tasks rt where rt.task_id=m.task_id))
        and (p.storage_object_id is null or (s.org_id=$2 and s.status='ready' and s.verified_sha256=$4 and s.visibility='private'))`,
     [ref.evidence_id,orgId,orderId,ref.original_sha256])).rows[0];
   guard(legacy && (legacy.storage_object_id || (legacy.data && hash(legacy.data)===ref.original_sha256)),

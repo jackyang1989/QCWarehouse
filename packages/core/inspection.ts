@@ -735,7 +735,12 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
   const siblingTasks=(await db.query(`select t2.id,t2.state,t2.revision,t2.assignee_id,u2.display_name assignee_name,t2.group_id,l2.id order_line_id,
     so2.title service_title,w2.id item_id,coalesce(w2.code,carton2.code) item_code,w2.actual_attributes,sl2.code location_code,coalesce(pkg2.code,carton2.code) package_code,
     e2.position,e2.declared_fields,
-    (select count(distinct (ir.item_key,ir.component))::int from inspection_results ir where ir.task_id=t2.id) done_count,
+    case when t2.reinspection_case_id is not null then
+      (select cc.case_code from report_reinspection_tasks rt join report_correction_cases cc on cc.id=rt.correction_case_id
+         where rt.task_id=t2.id and cc.id=t2.reinspection_case_id and cc.order_id=l2.order_id and cc.org_id=l2.org_id)
+    end reinspection_code,
+    (select count(distinct (r.item_key,r.component))::int from inspection_results r
+      where r.task_id=t2.id and (t2.reinspection_case_id is null or (r.is_final and ${reinspectionAttemptCurrent()}))) done_count,
     (select count(*)::int from inspection_results ir where ir.task_id=t2.id and ir.attempt=(
       select max(ir2.attempt) from inspection_results ir2 where ir2.task_id=t2.id and ir2.item_key=ir.item_key and ir2.component=ir.component
     ) and (ir.status='OBSERVED_ISSUE' or coalesce(ir.details->>'severity','') in ('material_issue','attention','uncertain'))) issue_count,
@@ -752,7 +757,16 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     left join expected_items e2 on e2.id=a2.expected_item_id
     ${inspectionWarehouseJoin("t2")}
     where l2.order_id=$1 and t2.state<>'VOID' and ${inspectionWarehouseAllowed("$2")}
-    order by l2.id,e2.position nulls last,w2.code nulls last,t2.id`,[t.order_id,warehouses])).rows;
+      and (t2.reinspection_case_id is null or $3::boolean)
+    order by l2.id,e2.position nulls last,w2.code nulls last,t2.id`,[t.order_id,warehouses,
+      actor.roles.some(r=>["inspector","reviewer","warehouse_admin","super_admin"].includes(r))])).rows;
+  // An original inspection and each later case remain distinct, even when
+  // both use the same physical label and have the same number of results.
+  const repeatedItems=new Set(siblingTasks.filter(row=>row.reinspection_code && row.item_id)
+    .map(row=>row.item_id));
+  for(const row of siblingTasks) {
+    if(!row.reinspection_code && repeatedItems.has(row.item_id)) row.original_inspection=true;
+  }
   const tolerances=extractTolerances(t.line_options,t.line_attributes);
   const shots=(await db.query(`select id,component,shot_code,point_code,result_id,sha256,created_at
     from media_assets where task_id=$1 and status='ready' and kind<>'commercial_photo' and (shot_code is not null or point_code is not null)
@@ -951,12 +965,15 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     ?? taskComponents[0]?.id
     ?? "main";
   const resultsRows=(await db.query<Record<string,unknown>>(
-    `select r.*,array(select m.id from media_assets m where m.result_id=r.id order by m.id) evidence_ids
+    `select r.*,${t.reinspection?reinspectionAttemptCurrent()+" as current_round,":""}
+       array(select m.id from media_assets m where m.result_id=r.id order by m.id) evidence_ids
      from inspection_results r where r.task_id=$1 order by r.item_key,r.component,r.attempt`,
     [id],
   )).rows;
   const latestResultsByCompAndKey=new Map<string,Record<string,unknown>>();
   for(const r of resultsRows) {
+    // Historical final flags and photos remain available for the audit view.
+    if(r.current_round===false) continue;
     const compKey=`${String(r.component??"main")}::${String(r.item_key??"")}`;
     const prev=latestResultsByCompAndKey.get(compKey);
     if(!prev) {
@@ -969,6 +986,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
   }
   const pointMediaCount=new Map<string,number>();
   for(const s of shots) {
+    if(t.reinspection) continue; // Count only the current attempt’s bound evidence below.
     const sComp=typeof s.component==="string"&&s.component.trim()?s.component.trim():"main";
     if(sComp!==primaryComponent) continue;
     const pc=typeof s.point_code==="string"?s.point_code.trim():"";
@@ -1024,7 +1042,9 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
             : null;
     const minVal=targetValue!==null&&tolMinus!==null?roundMetric(targetValue-tolMinus):legacyMin??null;
     const maxVal=targetValue!==null&&tolPlus!==null?roundMetric(targetValue+tolPlus):legacyMax??null;
-    const resRow=latestResultsByCompAndKey.get(`${primaryComponent}::${checkKey}`)
+    const component=t.reinspection?String(pt.component??primaryComponent):primaryComponent;
+    const resRow=t.reinspection?latestResultsByCompAndKey.get(`${component}::${checkKey}`):
+      latestResultsByCompAndKey.get(`${primaryComponent}::${checkKey}`)
       ?? latestResultsByCompAndKey.get(`${primaryComponent}::${pointId}`)
       ?? latestResultsByCompAndKey.get(`${primaryComponent}::meas_${pointId}`);
     const actualVal=resRow&&resRow.status==="RECORDED"&&typeof resRow.typed_value==="number"?Number(resRow.typed_value):null;
@@ -1053,7 +1073,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     pointsState.push({
       point_id:pointId,
       view_key:String(pt.view_key??"front"),
-      component:primaryComponent,
+      component,
       check_key:checkKey,
       point_code:pointId,
       name_zh:String(pt.name_zh??specMatch?.point_label??pointId),
@@ -1082,8 +1102,18 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
       is_required:pt.is_required!==false,
     });
   };
-  for(const pt of rawDiagramPoints) buildPointState(pt);
-  if (!measurementScope) for(const sr of specRowsList) buildPointState({},sr);
+  if(t.reinspection) {
+    // The approved source, not SVG availability, defines the current scope.
+    for(const check of filteredContent.checks) {
+      const diagramPoint=rawDiagramPoints.find(p=>(p.check_item_code??p.point_id)===check.key);
+      buildPointState({...diagramPoint,point_id:diagramPoint?.point_id??check.key,
+        check_item_code:check.key,component:check.component,unit:check.unit,
+        requires_photo:true,name_zh:check.zh,name_en:check.label});
+    }
+  } else {
+    for(const pt of rawDiagramPoints) buildPointState(pt);
+    if (!measurementScope) for(const sr of specRowsList) buildPointState({},sr);
+  }
   const resultTranslations=(await db.query<Record<string,unknown>>(
     `select * from inspection_result_translations where task_id=$1 and is_current=true order by updated_at desc,id desc`,
     [id],
@@ -1134,7 +1164,12 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     purchase_evidences:purchaseEvidences,
     product_url:productUrl,
     content:filteredContent,
-    components:taskComponents,
+    components:t.reinspection?taskComponents.map(component=>{
+      // Group sources key the component to the physical item. Never substitute
+      // the next available member if that exact relationship is unavailable.
+      if(!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(component.id)) return component;
+      return {...component,code:component.id===t.item_id?t.item_code:null};
+    }):taskComponents,
     sibling_tasks:siblingTasks,
     shots,
     commercial_video_slots: assignedCommercialVideos(t),

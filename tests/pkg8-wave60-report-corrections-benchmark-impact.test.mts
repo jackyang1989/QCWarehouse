@@ -28,7 +28,7 @@ const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin
 const { handle } = await import("../packages/core/http");
 const { pool } = await import("../packages/db");
 const { S3CompatibleStorageProvider, canonicalizeQuery } = await import("../packages/core/object-storage");
-const { registerRuntimeObjectStorageProvider } = await import("../packages/core/storage-service");
+const { getRuntimeObjectStorageProvider, registerRuntimeObjectStorageProvider } = await import("../packages/core/storage-service");
 const { registerTestAllowedStorageEndpointOrigin } = await import("../packages/core/storage-hub");
 const { executeReportRenderJobIsolated } = await import("../packages/core/report-renderer");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
@@ -73,6 +73,7 @@ function verifySigV4W60(req: IncomingMessage, fullUrl: URL, payload: Buffer): bo
   return false;
 }
 
+let failNextThumbnail=false;
 const s3Server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
   const chunks: Buffer[] = [];
   for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
@@ -85,6 +86,9 @@ const s3Server = createServer(async (req: IncomingMessage, res: ServerResponse) 
   }
   const key = decodeURIComponent(fullUrl.pathname.replace(/^\/+/, ""));
   if (req.method === "PUT") {
+    if(failNextThumbnail && key.endsWith("/thumbnail")) {
+      failNextThumbnail=false;res.writeHead(503);res.end("Simulated thumbnail failure");return;
+    }
     const etag = `"${createHash("md5").update(payload).digest("hex")}"`;
     const versionId = `v-${randomUUID().slice(0, 8)}`;
     s3Store.set(key, {
@@ -912,17 +916,66 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   await approver.client.fetch("/media/upload-url",evidenceInput,"POST",403);
   await operator.client.fetch("/media/upload-url",{...evidenceInput,point_code:"other_point"},"POST",422);
   await operator.client.fetch("/media/upload-url",{...evidenceInput,component:"main"},"POST",422);
+  const targetStore=getRuntimeObjectStorageProvider();
+  registerRuntimeObjectStorageProvider(null);
+  try {
+    const unavailable=await operator.client.fetch("/media/upload-url",evidenceInput,"POST",503);
+    assert.equal(unavailable.body.error.code,"PRODUCTION_OBJECT_STORAGE_REQUIRED");
+  } finally {registerRuntimeObjectStorageProvider(targetStore);}
   const upload=(await operator.client.fetch("/media/upload-url",{
     kind:"shot",mime:"image/jpeg",size_bytes:bytes.length,sha256:digest,
     task_id:jobId,component:"measurement",point_code:"chest_width",
   },"POST",201)).body;
   const put = new URL(upload.upload_url);
   await operator.client.fetchRaw(put.pathname.replace(/^\/api\/v1/,"")+put.search, bytes, "PUT");
-  const original=(await operator.client.fetch("/media/"+upload.media_id+"/complete",{})).body;
+  // A partial provider write cannot mark either object ready, orphan the
+  // staging input or lose the stable identity needed to retry this same ticket.
+  const binding=async()=>(await pool.query(`select m.status,m.storage_object_id,m.thumb_storage_object_id,
+    so.status original,thumb.status thumbnail,so.object_key,so.verified_sha256,so.org_id,so.visibility,
+    exists(select 1 from private_files f where f.key='staging/media/'||m.id::text) staged,
+    exists(select 1 from private_files f where f.key in(m.object_key,m.thumb_key)) permanent_local
+    from media_assets m join storage_objects so on so.id=m.storage_object_id
+    join storage_objects thumb on thumb.id=m.thumb_storage_object_id and thumb.parent_object_id=so.id
+    where m.id=$1`,[upload.media_id])).rows[0];
+  failNextThumbnail=true;
+  const mediaCompletion="/media/"+upload.media_id+"/complete";
+  await operator.client.fetch(mediaCompletion,{},"POST",502);
+  const pending=await binding();
+  assert.equal(pending.status,"pending");assert.equal(pending.staged,true);assert.equal(pending.permanent_local,false);
+  assert.equal(pending.original,"uploading");assert.equal(pending.thumbnail,"uploading");
+  const originalKey=BUCKET+"/"+pending.object_key;
+  const remote=s3Store.get(originalKey)!;
+  assert.deepEqual(remote.body,bytes);
+  const damaged=Buffer.from(bytes);damaged[damaged.length-1]^=1;
+  s3Store.set(originalKey,{...remote,body:damaged});
+  await operator.client.fetch(mediaCompletion,{},"POST",502);
+  assert.deepEqual(s3Store.get(originalKey)!.body,damaged);
+  assert.deepEqual(await binding(),pending);
+  s3Store.set(originalKey,remote);
+  const original=(await operator.client.fetch(mediaCompletion,{})).body;
+  const verified=await binding();
+  assert.equal(verified.storage_object_id,pending.storage_object_id);
+  assert.equal(verified.thumb_storage_object_id,pending.thumb_storage_object_id);
+  assert.equal(verified.original,"ready");assert.equal(verified.thumbnail,"ready");
+  assert.equal(verified.visibility,"private");assert.equal(verified.org_id,custA.orgId);
+  assert.equal(verified.verified_sha256,digest);assert.equal(verified.staged,false);assert.equal(verified.permanent_local,false);
+  assert.equal((await operator.client.fetch(mediaCompletion,{})).body.id,upload.media_id);
+  assert.deepEqual(await binding(),verified);assert.equal(s3Store.get(originalKey)!.versionId,remote.versionId);
+  for(const id of [verified.storage_object_id,verified.thumb_storage_object_id]) {
+    for(const access of ["stream","access"]) {
+      for(const person of [otherInspector.client,custA.client]) await person.fetch("/storage/objects/"+id+"/"+access,undefined,"GET",404);
+    }
+  }
   assert.equal(original.status,"ready");
   const photo="/media/"+upload.media_id;
   for(const denied of [support,otherInspector.client,custA.client]) await denied.fetch(photo+"/url",undefined,"GET",404);
   const readUrl=new URL((await reviewerA.client.fetch(photo+"/url")).body.url);
+  assert.deepEqual((await reviewerA.client.fetchRaw(photo+readUrl.search)).buffer,bytes);
+  s3Store.delete(originalKey);
+  await reviewerA.client.fetchRaw(photo+readUrl.search,undefined,"GET",404);
+  s3Store.set(originalKey,{...remote,body:damaged});
+  await reviewerA.client.fetchRaw(photo+readUrl.search,undefined,"GET",502);
+  s3Store.set(originalKey,remote);
   assert.deepEqual((await reviewerA.client.fetchRaw(photo+readUrl.search)).buffer,bytes);
   const moved=await createStaff(["reviewer"],"transferred-60",[wh1Id],true);
   const oldUrl=new URL((await moved.client.fetch(photo+"/url")).body.url);
@@ -1478,6 +1531,22 @@ test("T60-8: targeted return requires a new reading and its own original before 
   },"POST",201)).body;
   assert.deepEqual(returned.reopened_task_ids,[job.id]);
   assert.equal((await current()).reinspection.review,null);
+  const detail=await current();
+  const returnedDesk=(await worker.fetch("/staff/desk")).body.tasks.find((t:any)=>t.id===job.id);
+  assert.match(returnedDesk.returned_reason,/tape origin/);
+  assert.equal(detail.returned_reason,returnedDesk.returned_reason);
+  assert.deepEqual(detail.reinspection.returns.map((r:any)=>r.key),["chest_width"]);
+  const status=detail.measurement_diagram_state;
+  assert.equal(status.summary.total,2);assert.equal(status.summary.recorded,1);assert.equal(status.summary.pending,1);
+  const chest=status.points_state.find((p:any)=>p.check_key==="chest_width");
+  assert.equal(chest.actual_value,null);assert.equal(chest.evidence_count,0);
+  assert.equal(status.points_state.find((p:any)=>p.check_key==="sleeve_width").actual_value,22.6);
+  assert.equal(detail.results.find((r:any)=>r.item_key==="chest_width").current_round,false);
+  assert.equal(detail.results.find((r:any)=>r.item_key==="sleeve_width").current_round,true);
+  assert.equal(detail.sibling_tasks.find((t:any)=>t.id===job.id).done_count,1);
+  assert.equal(detail.sibling_tasks.find((t:any)=>t.id===job.id).reinspection_code,correction.case_code);
+  assert(detail.sibling_tasks.find((t:any)=>t.id===ord.taskId).original_inspection);
+  assert.equal((await worker.fetch("/staff/inspection-tasks/lookup?code="+detail.public_no+"&order_id="+ord.orderId)).body.task_id,job.id);
   await submit(409); // The rejected final attempt still exists; it cannot authorize a blank resubmission.
   await reading(2,54.6,false);
   await submit(409); // No borrowing the image attached to attempt 1.

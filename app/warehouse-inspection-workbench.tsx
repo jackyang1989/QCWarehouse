@@ -365,7 +365,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
       }
       const visual = draftVisual[rowKey] ?? {};
       const previous = chk.limit_en !== undefined
-        ? (data.results ?? []).find((row: Row) => row.item_key === chk.key && row.component === compId && row.is_final)
+        ? (data.results ?? []).find((row: Row) => row.current_round!==false && row.item_key === chk.key && row.component === compId && row.is_final)
         : undefined;
 
       let typedValue: unknown = undefined;
@@ -495,7 +495,11 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
           <Tag tone={data.state === "IN_PROGRESS" ? "blue" : data.state === "SUBMITTED" ? "green" : "yellow"}>
             {formatStateLabel(String(data.state))}
           </Tag>
-          {!data.carton_package_id && <Tag tone={summary.fail > 0 ? "red" : summary.warning > 0 ? "yellow" : "green"}>
+          {data.reinspection && <Tag tone={summary.pending ? "yellow" : "blue"}>
+            {say("本轮复测已录", "Reinspection recorded")} {summary.recorded}/{summary.total}
+            {summary.pending > 0 && say(` · 待测 ${summary.pending}`,` · Pending ${summary.pending}`)}
+          </Tag>}
+          {!data.reinspection && !data.carton_package_id && <Tag tone={summary.fail > 0 ? "red" : summary.warning > 0 ? "yellow" : "green"}>
             {say("量测点", "Measurements")} {summary.recorded}/{summary.total} · {say("通过", "Pass")} {summary.pass} · {say("预警", "Warnings")} {summary.warning} · {say("超差", "Outside tolerance")} {summary.fail}
           </Tag>}
           {canStart && !paidScopeBlocked && (
@@ -519,11 +523,15 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
 
       {data.reinspection&&<div className="notice">
         <strong>{say("报告复测","Report reinspection")} · {data.reinspection.case_code}</strong>
-        <p>{say("仅复测以下原始测点。请为每个测点重新录入数据并附新照片；旧结果和原件保持不变。",
-          "Repeat only the points below. Record new readings and attach a new photo for each point. Original readings and files are preserved.")}</p>
+        {data.reinspection.returns?.length ? <p>
+          {say("QA 已定向退回。仅重测标记退回的点位并附本次原图，其他点位保留。", "QA requested specific rechecks. Repeat only the returned points with new original photos. Other readings are retained.")}
+        </p> : <p>{say("仅复测以下原始测点，每次实测须附新照片。旧结果和原件保持不变。",
+          "Only the points below are in scope. Each new reading needs a new photo. Previous readings and files are preserved.")}</p>}
         {data.reinspection.points.map((p:Row)=><div key={p.key}>
           {data.content?.checks?.find((c:Row)=>c.key===p.key)?.[locale==="zh-CN"?"zh":"label"]??p.key}
           {" · "}{say("原读数","Original")} {p.value} {p.unit}
+          {data.reinspection.returns?.some((entry:Row)=>entry.key===p.key) &&
+            <strong>{" · "}{say("QA 退回","Returned by QA")}</strong>}
         </div>)}
       </div>}
       {!writable&&!canStart&&<div className="notice" role="status">
@@ -614,10 +622,19 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                   key={String(st.id)}
                   href={`/wh/inspect/${st.id}`}
                   className={st.id === id ? "button primary sm" : "button sm"}
-                  style={{ justifyContent: "space-between", display: "flex", textAlign: "left" }}
+                  aria-current={st.id===id?"page":undefined}
+                  style={st.original_inspection||st.reinspection_code
+                    ? {display:"grid",gridTemplateColumns:"minmax(0,1fr)",justifyItems:"start",textAlign:"left",
+                        overflowWrap:"anywhere",height:"auto",paddingBlock:9,whiteSpace:"normal",lineHeight:1.4,gap:3}
+                    : {justifyContent:"space-between",display:"flex",textAlign:"left"}}
                 >
                   <span>
+                    {(st.original_inspection||st.reinspection_code)&&<strong style={{display:"block"}}>
+                      {st.reinspection_code?say("复测","Reinspection"):say("原检","Original inspection")}
+                      {" · "}{formatStateLabel(st.state)}
+                    </strong>}
                     {st.item_code ?? say(`位置 #${st.position ?? ""}`, `Position #${st.position ?? ""}`)}
+                    {st.reinspection_code&&<span style={{display:"block"}}>{st.reinspection_code}</span>}
                     {st.declared_fields?.size_label ? ` (${st.declared_fields.size_label})` : ""}
                     {st.location_code ? ` · ${st.location_code}` : ""}
                   </span>
@@ -978,15 +995,21 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
               });
               return (
                 <div key={String(m.id)} style={{ marginBottom: 14 }}>
-                  <h3 style={{ margin: "4px 0 8px" }}>{m.id === "main" ? data.item_code ?? say("实物主体", "Main sample") : m.code}</h3>
+                  <h3 style={{ margin: "4px 0 8px" }}>{m.id === "main" || data.reinspection&&m.id==="measurement" ? data.item_code ?? say("实物主体", "Main sample")
+                    : data.reinspection&&(!m.code||/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(m.code))
+                      ? say("实物身份待核实","Item identity not verified"):m.code}</h3>
                   {compChecks.map((c: Row, idxInComp: number) => {
                     const rowKey = `${m.id}:${c.key}`;
                     const attempts = (data.results ?? []).filter((r: Row) => r.item_key === c.key && r.component === m.id);
-                    const latestResult = attempts.find((r: Row) => r.is_final) ?? attempts.at(-1) ?? null;
+                    const currentAttempts = attempts.filter((r:Row)=>r.current_round!==false);
+                    const history = attempts.filter((r:Row)=>r.current_round===false);
+                    const latestResult = currentAttempts.find((r: Row) => r.is_final) ?? currentAttempts.at(-1) ?? null;
+                    const returned = data.reinspection?.returns?.find((entry:Row)=>entry.key===c.key);
+                    const needsNewReading = Boolean(returned && !latestResult);
                     const pointState = pointsStateMap.get(String(c.key));
                     const tolStatus = String(pointState?.tolerance_status ?? (latestResult ? "recorded" : "pending"));
                     const isIssue = Boolean(
-                      pointState?.retry_required ||
+                      needsNewReading || pointState?.retry_required ||
                         latestResult?.status === "OBSERVED_ISSUE" ||
                         latestResult?.details?.uncertain ||
                         tolStatus === "fail",
@@ -998,7 +1021,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                     if (checkFilter === "issue" && !isIssue) return null;
 
                     const nextPending = compChecks.slice(idxInComp + 1).find((nc: Row) =>
-                      !(data.results ?? []).some((r: Row) => r.item_key === nc.key && r.component === m.id),
+                      !(data.results ?? []).some((r: Row) => r.current_round!==false && r.item_key === nc.key && r.component === m.id),
                     );
                     const nextFocusKey = nextPending ? `${m.id}:${nextPending.key}` : null;
                     const currentStatus = draftStatuses[rowKey] ?? String(latestResult?.status ?? "RECORDED");
@@ -1031,6 +1054,17 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                           <Tag tone={TOLERANCE_TAGS[tolStatus] ?? "gray"}>{formatStateLabel(tolStatus)}</Tag>
                         </div>
 
+                        {returned&&<p className="small" style={{overflowWrap:"anywhere"}}>
+                          <strong>{needsNewReading?say("待重新实测","New reading required"):say("已补录","New reading saved")}</strong>
+                          {" · "}{say("QA 退回原因：","QA return: ")}{returned.reason}
+                        </p>}
+                        {data.reinspection&&latestResult&&<p className="small">
+                          {say("本轮读数","Current reading")}: {latestResult.typed_value} {latestResult.unit}
+                        </p>}
+                        {history.length>0&&<details className="small muted">
+                          <summary>{say("退回前记录（不计入本轮）","Previous readings (excluded from this round)")}</summary>
+                          {history.map((prior:Row)=><div key={prior.id}>#{prior.attempt} · {prior.typed_value} {prior.unit}</div>)}
+                        </details>}
                         {c.method_zh && <p className="small muted">{locale === "zh-CN" ? c.method_zh : c.method}</p>}
                         {c.additional_method && <p className="small muted">{locale === "zh-CN" ? c.additional_method.zh : c.additional_method.en}</p>}
                         {c.visual_input === "color_conditions" && colorLighting && <p className="small muted">{colorLighting}</p>}

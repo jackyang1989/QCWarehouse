@@ -54,6 +54,17 @@ export const queueStateSql=`t.paused_at,coalesce(t.pause_reason,dwi.pause_reason
   coalesce(${queueDeadlineSql}<=now() and ctb.batch_sla_paused_at is null,false) sla_overdue,
   ceil(extract(epoch from (${queueDeadlineSql}-now()))/60)::int sla_remaining_minutes,
   (select jsonb_build_object('case_id',c.id,'case_code',c.case_code,'report_batch_id',br.compiled_batch_id,
+      'returns',(select jsonb_agg(jsonb_build_object('key',p->>'item_key','reason',qa.reason)
+                    order by qa.created_at desc,qa.id)
+        from report_qa_return_items qa
+        join report_fact_versions f on f.id=qa.fact_version_id and f.business_report_id=br.id
+        cross join lateral jsonb_array_elements(rw.points) p
+        where qa.business_report_id=br.id and qa.org_id=c.org_id and qa.status='open'
+          and t.state='IN_PROGRESS' and qa.target_type<>'translation_item'
+          and coalesce(qa.task_id::text,qa.before_snapshot->>'task_id')=t.id::text
+          and f.facts#>>'{reinspection,case_id}'=c.id::text
+          and (qa.target_ref=p->>'item_key' or qa.before_snapshot#>>'{evidence,capture_key}'=p->>'item_key'
+               or qa.target_type='customer_requirement')),
       'review',(select jsonb_build_object('report_id',br.id,'fact_id',fv.id,'version',fv.fact_version)
         from report_fact_versions fv where c.status='awaiting_qa_revision' and fv.business_report_id=br.id
           and fv.status='frozen' and fv.fact_version=br.current_fact_version
@@ -83,6 +94,7 @@ export function queueAction(task:Record<string,any>,actor:Actor,gaps:string[]=ta
   const canAct=actor.roles.includes("inspector")&&!assignedElsewhere&&!blocked&&!requester;
   return {
     ...(task.reinspection ? {reinspection:Object.fromEntries(Object.entries(task.reinspection).filter(([k])=>k!=="_requesters")),
+      returned_reason:task.reinspection.returns?.[0]?.reason??null,
       independent_operator_required:requester} : {}),
     assigned_elsewhere:assignedElsewhere, blocked, paused, paid_scope_blocked:paidScopeBlocked,
     can_claim:canAct&&task.state==="READY",
