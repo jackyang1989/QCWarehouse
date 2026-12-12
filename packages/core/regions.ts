@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { DB } from "../db";
-import { audit, event, guard, lock, one, role, uuid, type Actor } from "./common";
+import { audit, event, guard, lock, one, Problem, role, uuid, type Actor } from "./common";
 import { requireStaffMfa } from "./auth";
 import { stripAdminSuffix } from "./regions-seed";
 
@@ -58,6 +58,10 @@ export const createAddressSnapshotSchema = z.object({
   org_id: z.uuid().optional(),
 });
 
+const MAX_REGION_ROWS = 60_000;
+const MAX_REGION_CHANGES = 10_000;
+const MAX_REGION_BYTES = 24 * 1024 * 1024;
+
 export const regionImportDraftSchema = z.object({
   version_code: z.string().trim().min(3).max(80),
   source_name: z.string().trim().min(3).max(200),
@@ -84,7 +88,7 @@ export const regionImportDraftSchema = z.object({
         status: z.enum(["active", "deprecated", "abolished"]).default("active"),
       }),
     )
-    .min(1),
+    .min(1).max(MAX_REGION_ROWS),
   change_mappings: z
     .array(
       z.object({
@@ -95,7 +99,7 @@ export const regionImportDraftSchema = z.object({
         evidence_note: z.string().trim().max(400).optional(),
       }),
     )
-    .default([]),
+    .max(MAX_REGION_CHANGES).default([]),
 });
 
 export const regionAliasCreateSchema = z.object({
@@ -835,6 +839,88 @@ export async function listRegionDatasetVersions(db: Pick<DB, "query">, actor: Ac
   return { versions: rows };
 }
 
+// Separate transaction: rejected parses count too, and a slow upload holds no database connection.
+export async function admitRegionImport(db:DB, actor:Actor, sessionHash:string) {
+  role(actor, "super_admin");
+  await requireStaffMfa(db, actor, sessionHash, 15);
+  await lock(db, "region_dataset_import_rate");
+  const attempts = await one<{total:number; personal:number}>(db,
+    `select count(*)::int as total, count(*) filter (where actor_id = $1)::int as personal
+     from audit_events where action = 'region_import_admitted' and at > clock_timestamp() - interval '1 minute'`,
+    [actor.id]);
+  guard(attempts.personal < 8 && attempts.total < 24, "REGION_IMPORT_RATE_LIMIT", "Wait one minute before another region import.", 429);
+  await audit(db, actor, "region_import_admitted", "region_dataset_versions", null);
+}
+
+export async function readRegionImport(req:Request):Promise<z.infer<typeof regionImportDraftSchema>> {
+  guard(req.headers.get("content-type")?.split(";")[0].trim().toLowerCase() === "application/json",
+    "REGION_FORMAT_REQUIRED", "Upload the dataset as JSON.", 415);
+  const reader = req.body?.getReader();
+  guard(reader, "BAD_JSON", "Missing dataset.", 400);
+  const decoder = new TextDecoder("utf-8", {fatal:true});
+  let bytes=0, depth=0, separators=0, objects=0, inText=false, escaped=false;
+  let body="";
+  try {
+    while (true) {
+      const {done,value} = await reader.read();
+      if (done) break;
+      bytes+=value.byteLength;
+      guard(bytes<=MAX_REGION_BYTES, "BODY_TOO_LARGE", "Region data exceeds the 24 MiB import limit.", 413);
+      const part=decoder.decode(value,{stream:true});
+      // Count structure only outside quoted text, including escapes split across transport chunks.
+      // Contract: envelope -> arrays -> flat region or change records.
+      for (let i=0; i<part.length; i++) {
+        const ch=part.charCodeAt(i);
+        if (inText) {
+          if (escaped) escaped=false;
+          else if (ch===92) escaped=true;
+          else if (ch===34) inText=false;
+          continue;
+        }
+        if (ch===34) inText=true;
+        else if (ch===123 || ch===91) {
+          depth++;
+          guard(depth<=3 && ++objects<=MAX_REGION_ROWS+MAX_REGION_CHANGES+3,
+            "REGION_STRUCTURE_LIMIT", "Dataset exceeds the permitted nesting or record count.", 413);
+        } else if (ch===125 || ch===93) {
+          guard(--depth>=0,"BAD_JSON","Unbalanced dataset.",400);
+        } else if (ch===44) {
+          guard(++separators<=1_100_000, "REGION_STRUCTURE_LIMIT", "Too many dataset fields.", 413);
+        }
+      }
+      body+=part;
+    }
+    body+=decoder.decode();
+  } catch (error) {
+    await reader.cancel().catch(()=>undefined);
+    if (error instanceof Problem) throw error;
+    throw new Problem("BAD_JSON","Expected a complete UTF-8 region dataset.",400);
+  } finally {
+    reader.releaseLock();
+  }
+  let raw;
+  try { raw=JSON.parse(body); }
+  catch { throw new Problem("BAD_JSON","Invalid region JSON.",400); }
+  guard(Array.isArray(raw?.regions) && raw.regions.length>0 && raw.regions.length<=MAX_REGION_ROWS &&
+    (raw.change_mappings===undefined || (Array.isArray(raw.change_mappings) && raw.change_mappings.length<=MAX_REGION_CHANGES)),
+    "REGION_COUNT_INVALID","Expected 1–60,000 regions and at most 10,000 changes.",422);
+  // Fail on the first invalid row rather than materializing tens of thousands of validation errors.
+  const envelope = regionImportDraftSchema.omit({regions:true,change_mappings:true}).parse(raw);
+  const check = <T>(schema:z.ZodType<T>, rows:unknown[], label:string) => rows.map((item,index)=>{
+    const parsed=schema.safeParse(item);
+    if (!parsed.success) {
+      const issue=parsed.error.issues[0];
+      throw new Problem("INVALID_REGION_ROW",label+" "+(index+1)+" · "+issue.path.join(".")+": "+issue.message,422);
+    }
+    return parsed.data;
+  });
+  return {
+    ...envelope,
+    regions:check(regionImportDraftSchema.shape.regions.element,raw.regions,"Region"),
+    change_mappings:check(regionImportDraftSchema.shape.change_mappings.unwrap().element,raw.change_mappings??[],"Change"),
+  };
+}
+
 export async function importRegionDatasetDraft(
   db: DB,
   actor: Actor,
@@ -865,6 +951,7 @@ export async function importRegionDatasetDraft(
     rowByCode.set(r.official_code, r);
   }
 
+  const levelDepth = {province:0, prefecture:1, county:2, township:3} as const;
   for (const r of input.regions) {
     if (r.level === "province") {
       guard(!r.parent_official_code, "INVALID_PARENT", `Province '${r.official_code}' cannot have a parent.`, 422);
@@ -878,9 +965,16 @@ export async function importRegionDatasetDraft(
     let cur = r.parent_official_code;
     while (cur) {
       guard(!visited.has(cur), "CYCLE_DETECTED", `Cycle detected at '${cur}'.`, 422);
+      guard(visited.size<4, "REGION_DEPTH_EXCEEDED", "Region paths may contain at most four official levels.", 422);
       visited.add(cur);
       cur = rowByCode.get(cur)?.parent_official_code ?? null;
     }
+  }
+
+  for (const row of input.regions) {
+    if (!row.parent_official_code) continue;
+    const parent = rowByCode.get(row.parent_official_code)!;
+    guard(levelDepth[parent.level]<levelDepth[row.level], "INVALID_REGION_LEVEL", "Parent must be a higher administrative level.", 422);
   }
 
   const currentActive = (

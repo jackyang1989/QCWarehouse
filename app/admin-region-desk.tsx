@@ -181,9 +181,10 @@ function DatasetImport({save,close}: {save:Save;close:()=>void}) {
   return <Form idempotent label={l("校验并创建候选版本","Validate and stage")} run={async(f,key)=>{
     const file = f.get("dataset");
     if(!(file instanceof File) || !file.size) throw new Error(l("请选择非空区划文件。","Choose a non-empty dataset."));
+    if(file.size > 24*1024*1024) throw new Error(l("文件超过 24 MiB，未导入。","File exceeds the 24 MiB limit; nothing imported."));
     const bytes = await file.arrayBuffer();
     let parsed;
-    try { parsed = JSON.parse(new TextDecoder().decode(bytes)); }
+    try { parsed = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)); }
     catch { throw new Error(l("文件不是有效的 UTF-8 JSON。","Not valid UTF-8 JSON.")); }
     const regions = Array.isArray(parsed) ? parsed : parsed?.regions;
     if (!Array.isArray(regions) || !regions.length) throw new Error(l("缺少区划列表，尚未导入。","Missing regions; nothing imported."));
@@ -198,6 +199,6 @@ function DatasetImport({save,close}: {save:Save;close:()=>void}) {
     <Field name="url" type="url" label={l("来源网址","Source URL")}/>
     <Field name="asof" type="date" label={l("数据日期","Dataset date")}/>
     <Field name="license" label={l("许可说明","License")}/>
-    <label>{l("区划数据文件（JSON，含 regions 及可选 change_mappings）","Dataset JSON with regions and optional change_mappings")}<input type="file" name="dataset" accept=".json,application/json" required/></label>
+    <label>{l("区划数据文件（JSON，限 24 MiB，含 regions 及可选 change_mappings）","Dataset JSON up to 24 MiB with regions and optional change_mappings")}<input type="file" name="dataset" accept=".json,application/json" required/></label>
   </Form>;
 }

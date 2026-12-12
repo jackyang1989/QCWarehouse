@@ -451,3 +451,62 @@ test("TASK-181 (REG01-16 & COM01): complete GB/T 2260 region DB, special tiers, 
   assert.equal(serializedDetail.includes("张伟"), false);
   assert.equal(regionDetail.references_summary.address_snapshot_count, 1);
 });
+
+test("TASK-181: only the authenticated region importer admits bounded large files; no partial or malformed draft is saved", async () => {
+  const { client: admin, userId } = await createSecondAdmin();
+  const endpoint = "/staff/admin/regions/import";
+  const sample = {
+    version_code: "v-sized-"+randomUUID(), source_name: "Isolated regional fixture",
+    source_url: "https://example.invalid/regions", data_as_of: "2026-11-01", license: "Fixture",
+    source_sha256: "d".repeat(64),
+    allow_mass_deletion: true,
+    regions: [{ code_system: "mca_gbt2260", official_code: "880000", level: "province",
+      name_zh: "隔离示例省", admin_type: "province", parent_official_code: null as string|null }],
+  };
+  const rows = Array.from({length:6000},(_,n)=>({
+    code_system: "mca_gbt2260", official_code: String(880001+n), level: "county",
+    name_zh: "示例区县 "+n+" [示例] {样本}", admin_type: "county", parent_official_code: "880000",
+    is_terminal_official:true,
+  }));
+  const request = {...sample, regions: [...sample.regions,...rows]};
+  assert.ok(JSON.stringify(request).length>1_000_000);
+  await admin.fetch("/staff/admin/regions/aliases",request,"POST",413); // Ordinary forms keep their smaller cap.
+  const stage = await admin.fetch(endpoint,request,"POST",201);
+  assert.equal(stage.status,"staged");
+  assert.equal(stage.diff_summary.total_rows,6001);
+  const unprivileged = new Client();
+  await unprivileged.loginOtp("receiving@qcw.test");
+  await unprivileged.fetch(endpoint,{regions:[[[1]]]},"POST",403);
+  const stream = (chunks:Uint8Array[]) => {
+    const headers:Record<string,string> = {
+      origin, "content-type":"application/json", "content-length":"1", "idempotency-key":randomUUID(),
+      cookie:[...admin.jar].map(([k,v])=>k+"="+v).join("; "), "x-csrf-token":admin.jar.get("qcw_csrf")!,
+    };
+    return new Request(origin+"/api/v1"+endpoint,{
+      method:"POST",headers,duplex:"half",
+      body:new ReadableStream<Uint8Array>({pull(controller){const next=chunks.shift(); if (next) controller.enqueue(next); else controller.close();}}),
+    } as RequestInit);
+  };
+  const megabyte = new Uint8Array(1024*1024).fill(32);
+  const tooBig = await handle(stream([...Array(24).fill(megabyte),new Uint8Array([32])]),endpoint);
+  assert.equal(tooBig.status,413);
+  const deep = await admin.fetch(endpoint,{regions:[[[1]]]},"POST",413);
+  assert.equal(deep.error.code,"REGION_STRUCTURE_LIMIT");
+  const dense = await admin.fetch(endpoint,{regions:Array(60001).fill({})},"POST",422);
+  assert.equal(dense.error.code,"REGION_COUNT_INVALID");
+  const badLevel = {...sample,version_code:sample.version_code+"-bad",regions:[
+    sample.regions[0], rows[0], {...rows[1],parent_official_code:rows[0].official_code},
+  ]};
+  const invalid = await admin.fetch(endpoint,badLevel,"POST",422);
+  assert.equal(invalid.error.code,"INVALID_REGION_LEVEL");
+  for (let i=0;i<3;i++) {
+    const malformed = await handle(stream([new Uint8Array([0xff])]),endpoint);
+    assert.equal(malformed.status,400);
+  }
+  const held = await admin.fetch(endpoint,sample,"POST",429);
+  assert.equal(held.error.code,"REGION_IMPORT_RATE_LIMIT");
+  const rowsSaved = (await pool.query(
+    "select status from region_dataset_versions where created_by=$1", [userId],
+  )).rows;
+  assert.deepEqual(rowsSaved,[{status:"staged"}]);
+});
