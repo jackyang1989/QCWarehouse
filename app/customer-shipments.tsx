@@ -76,11 +76,16 @@ export function CustomerShipmentsDesk() {
       const hasOpenFees=fees.some((r:Row)=>["pending_confirmation","open","processing","partially_paid","failed"].includes(r.state));
       const handed=cartons.filter(c=>dispatches.some(d=>d.carton_id===c.id&&Boolean(d.handed_over_at))).length;
       const quote=entry.active_quote;
+      const sourceOrders:string[]=Array.isArray(entry.job.order_public_numbers)?entry.job.order_public_numbers:[];
       return <Panel key={entry.job.id} title={entry.job.job_code}
         subtitle={`${state(channels,entry.job.exit_channel)} · ${l("实物","Items")} ${entry.item_count??0}`}
         badge={<Tag tone={cartons.length>0&&handed===cartons.length?"green":"blue"}>
           {cartons.length>0&&handed===cartons.length?l("本批已全部交寄","All cartons handed over"):state(jobs,entry.job.status)}
         </Tag>}>
+        {sourceOrders.length>0&&<div className="actions" aria-label={l("关联原委托","Source orders")}>
+          <span>{l("关联原委托","Source orders")}</span>
+          {sourceOrders.map(number=><Link className="button sm" key={number} href={`/orders/${number}`}>{number}</Link>)}
+        </div>}
         <div className={styles.columns}>
           <section aria-label={l("箱件进度","Carton progress")}>
             <h3>{l("箱件进度","Carton progress")}</h3>

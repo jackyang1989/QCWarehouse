@@ -2880,10 +2880,16 @@ export async function listCustomerOutboundShipments(db: DB, actor: Actor) {
       `SELECT id, job_code, org_id, warehouse_id, dispatch_batch_id, exit_channel,
               pre_report_exit_reason, address_snapshot_id, destination_snapshot,
               status, revision, active_quote_version_id, active_receivable_ids,
-              created_at::text, updated_at::text
-       FROM outbound_pick_pack_jobs
-       WHERE org_id = $1
-       ORDER BY created_at DESC
+              created_at::text, updated_at::text,
+              array(select distinct o.public_no from dispatch_batch_items bi
+                join order_line_item_links li on li.item_id=bi.item_id and li.unlinked_at is null
+                join order_lines l on l.id=li.order_line_id
+                join orders o on o.id=l.order_id and o.org_id=job.org_id
+                where bi.batch_id=job.dispatch_batch_id and bi.org_id=job.org_id
+                order by o.public_no) order_public_numbers
+       FROM outbound_pick_pack_jobs job
+       WHERE job.org_id = $1
+       ORDER BY job.created_at DESC
        LIMIT 100`,
       [orgId],
     )
