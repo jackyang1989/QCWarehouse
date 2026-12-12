@@ -179,7 +179,8 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
         location.assign(href);
       }}>{copy("Claim and start","领取并开始")}</Action>}
       <Link className={"button sm"+(task.can_resume?" primary":"")} href={href}>
-        {task.can_resume?copy("Continue inspection","继续检查"):task.can_claim?copy("View details","查看详情"):copy("Read only","只读查看")}
+        {task.paid_scope_blocked&&canReview?copy("Review original scope","核对原始范围"):
+          task.can_resume?copy("Continue inspection","继续检查"):task.can_claim?copy("View details","查看详情"):copy("Read only","只读查看")}
       </Link>
     </div>;
   };
@@ -188,7 +189,8 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
     {task.returned_reason&&<small className="bad">{copy("QA returned: ","QA退回：")}{task.returned_reason}</small>}
     {task.paused&&<small className="bad">{task.dispatch_status==="handover_pending"?copy("Handover pending","交接待接收"):copy("Dispatch unavailable","派工暂停或关闭")}{task.pause_reason&&` · ${task.pause_reason}`}</small>}
     {task.order_blocks?.length>0&&<small className="bad">{copy("Order blocked: ","订单受阻：")}{task.order_blocks.join("；")}</small>}
-    {task.blocked&&!task.order_blocks?.length&&!task.paused&&<small>{copy("Order status: ","当前订单状态：")}{label(task.order_state)}</small>}
+    {task.paid_scope_blocked&&<small className="bad">{copy("Ask a warehouse supervisor to verify the original purchase.","原购买范围待核实，请仓库主管核对原始凭证。")}</small>}
+    {task.blocked&&!task.paid_scope_blocked&&!task.order_blocks?.length&&!task.paused&&<small>{copy("Order status: ","当前订单状态：")}{label(task.order_state)}</small>}
     {(task.skill_ready===false||task.calibration_ready===false)&&<small className="bad">{copy("Check batch qualifications before on-site work: ","现场开工前须补核批次条件：")}{[task.skill_ready===false?copy("certification","技能资质"):null,task.calibration_ready===false?copy("equipment calibration","设备校准"):null].filter(Boolean).join(" / ")}</small>}
   </div>;
   const deadline=(task:Row)=>{
@@ -839,7 +841,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
               <small>{deadline(t)}</small>
             </div>,
             <div key="s" className="cell-stack">
-              <Tag tone={t.returned_reason?"red":t.state==="IN_PROGRESS"?"blue":"yellow"}>{label(t.state)}</Tag>
+              <Tag tone={t.returned_reason?"red":t.state==="IN_PROGRESS"?"blue":"yellow"}>{t.paid_scope_blocked&&t.state==="READY"?copy("Scope on hold","待补证"):label(t.state)}</Tag>
               <small className="muted">执行人：{t.assignee_name??"未指派"}</small>
             </div>,
             taskStatus(t),
@@ -880,7 +882,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
           </div>,
           t.title?.["zh-CN"]??t.service,
           <div key="st" className="cell-stack">
-            <Tag tone={t.returned_reason?"red":t.state==="IN_PROGRESS"?"blue":"yellow"}>{label(t.state)}</Tag>
+            <Tag tone={t.returned_reason?"red":t.state==="IN_PROGRESS"?"blue":"yellow"}>{t.paid_scope_blocked&&t.state==="READY"?copy("Scope on hold","待补证"):label(t.state)}</Tag>
             <small className="muted">{t.assignee_name??"未指派"}{t.returned_reason?" · 退回补正":""}</small>
             <small>{deadline(t)}</small>
             {taskStatus(t)}

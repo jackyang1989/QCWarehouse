@@ -54,15 +54,16 @@ export const queueStateSql=`t.paused_at,coalesce(t.pause_reason,dwi.pause_reason
   ceil(extract(epoch from (${queueDeadlineSql}-now()))/60)::int sla_remaining_minutes,
   array(select ob.reason from order_blocks ob where ob.order_id=o.id and ob.resolved_at is null order by ob.opened_at) order_blocks`;
 
-export function queueAction(task:Record<string,any>,actor:Actor) {
+export function queueAction(task:Record<string,any>,actor:Actor,gaps:string[]=task.line_attributes?.paid_scope_blocked??[]) {
+  const paidScopeBlocked=gaps.some(code=>task.compiled_modules?.includes(code));
   const assignedElsewhere=Boolean([task.assignee_id,task.dispatch_assignee_id].some(id=>id&&id!==actor.id));
   const paused=Boolean(task.paused_at||["paused","handover_pending","cancelled","completed"].includes(task.dispatch_status));
   const available=["queued","inspecting"].includes(task.order_state)||
     Boolean(task.carton_package_id&&["awaiting_samples","samples_ready"].includes(task.order_state));
-  const blocked=Boolean(paused||task.order_blocks?.length||!available);
+  const blocked=Boolean(paidScopeBlocked||paused||task.order_blocks?.length||!available);
   const canAct=actor.roles.includes("inspector")&&!assignedElsewhere&&!blocked;
   return {
-    assigned_elsewhere:assignedElsewhere, blocked, paused,
+    assigned_elsewhere:assignedElsewhere, blocked, paused, paid_scope_blocked:paidScopeBlocked,
     can_claim:canAct&&task.state==="READY",
     can_resume:canAct&&task.state==="IN_PROGRESS"&&task.assignee_id===actor.id&&
       (task.order_state==="inspecting"||Boolean(task.carton_package_id)),

@@ -83,13 +83,35 @@ export async function exercisePaidScopeHistory({newClient,customerB,tShirtId,adm
     return {original,financial,item,line,path,taskPath,taskId,state,payload,orderId,scope};
   }
 
+  async function assertQueueScope(id:string, blocked:boolean, claim:boolean) {
+    for (const path of ["/staff/desk","/staff/queue"]) {
+      const queue=(await inspector.fetch(path)).body.tasks;
+      const row=queue.find((t:any)=>t.id===id);
+      assert.ok(row);
+      assert.equal(row.paid_scope_blocked,blocked);
+      assert.equal(row.can_claim,claim);
+      if (blocked) {
+        assert.equal(row.blocked,true);
+        assert.equal(row.can_resume,false);
+      }
+      for (const key of ["evidence","evidence_hash","commercial_snapshot","line_attributes","attributes","paid_scope_proofs"]) {
+        assert.ok(!(key in row),key+" is private");
+      }
+    }
+    const detail=(await inspector.fetch("/staff/inspection-tasks/"+id)).body;
+    assert.equal(detail.paid_scope_blocked,blocked);
+    assert.equal(detail.can_claim,claim);
+  }
+
   const valid = await historical("complete");
+  await assertQueueScope(valid.taskId,false,true);
   assert.equal(await valid.state(warehouse),undefined);
   const intact = (await inspector.fetch(valid.taskPath)).body;
   await inspector.fetch(valid.taskPath+"/start",{revision:intact.revision});
   assert.deepEqual(valid.original,await valid.financial());
 
   const {original,financial,item,line,path,taskPath,taskId,state,payload,orderId,scope} = await historical("partial");
+  await assertQueueScope(taskId,true,false);
   const before = (await inspector.fetch(taskPath)).body;
   assert.deepEqual(before.line_attributes.paid_scope_blocked,["M02"]);
   assert.equal((await inspector.fetch(taskPath+"/start",{revision:before.revision},"POST",409)).body.error.code,"PAID_SCOPE_EVIDENCE_REQUIRED");
@@ -108,6 +130,7 @@ export async function exercisePaidScopeHistory({newClient,customerB,tShirtId,adm
   assert.equal((await warehouse.fetch(path,proposal,"POST",201,key)).body.id,posted.body.id);
   await warehouse.fetch(path,proposal,"POST",409);
   const open = await state(warehouse);
+  await assertQueueScope(taskId,true,false);
   assert.equal((await warehouse.fetch(path,payload("approve",open),"POST",409)).body.error.code,"PAID_SCOPE_REVIEW_CONFLICT");
   await warehouse.fetch(path,payload("withdraw",open),"POST",201);
   await reviewer.fetch(path,payload("approve",open),"POST",409);
@@ -122,6 +145,7 @@ export async function exercisePaidScopeHistory({newClient,customerB,tShirtId,adm
   await reviewer.fetch(path,payload("approve",pending),"POST",409);
   const approved = await state(reviewer);
   assert.equal(approved.status,"approved");
+  await assertQueueScope(taskId,false,true);
   assert.deepEqual(approved.history.map((h:any)=>h.action),["approve","propose","reject","propose","withdraw","propose"]);
   await assert.rejects(pool.query("UPDATE paid_scope_recovery_events SET note='override' WHERE id=$1",[approved.previous_id]));
   await assert.rejects(pool.query("DELETE FROM paid_scope_recovery_events WHERE id=$1",[approved.previous_id]));
@@ -156,6 +180,7 @@ export async function exercisePaidScopeHistory({newClient,customerB,tShirtId,adm
   const canRelease = () => transaction(db=>assertOriginalPaidScopeValid(db,orderId,{order_line_id:line.id,fact_version_id:fact.id}));
   await canRelease();
   await reviewer.fetch(path,payload("revoke",approved),"POST",201);
+  await assertQueueScope(taskId,true,false);
   await assert.rejects(canRelease(),{code:"PAID_SCOPE_EVIDENCE_REQUIRED"});
   assert.deepEqual((await inspector.fetch(taskPath)).body.line_attributes.paid_scope_blocked,["M02"]);
   await inspector.fetch("/staff/reports/business/freeze",freeze,"POST",422);
@@ -171,6 +196,7 @@ export async function exercisePaidScopeHistory({newClient,customerB,tShirtId,adm
   for (const kind of ["absent","conflict"] as const) {
     const record = await historical(kind);
     const unverified = await record.state(warehouse);
+    await assertQueueScope(record.taskId,true,false);
     assert.equal(unverified.status,"unverified");
     await reviewer.fetch(record.path,payload("approve",pending),"POST",409);
     await warehouse.fetch(record.path,record.payload("propose",unverified),"POST",409);

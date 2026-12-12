@@ -18,6 +18,16 @@
 .columns > * { grid-template-columns: minmax(0, 1fr); }
 
 .jumps { display: none; }
+/* A frozen diagram may carry pixel dimensions. Its rendered viewport and
+   the interactive overlay must use exactly the same scale and aspect. */
+.diagram > svg { display: block; width: 100%; height: auto; }
+.pointList { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 10px; }
+.pointList button, .pointList button > span {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.pointList button { height: auto; padding-block: 8px; }
 
 @container inspection (width < 994px) {
   .columns { grid-template-columns: minmax(230px, 1fr) minmax(320px, 1.45fr) minmax(320px, 1.35fr); }

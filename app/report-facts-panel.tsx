@@ -66,17 +66,19 @@ export function InspectionReportActions({tasks,actor,reload}:{tasks:Row[];actor:
       const unsubmitted=rows.filter(t=>t.state!=="SUBMITTED");
       const blocks=(first.order_blocks??[]).filter((reason:string)=>reason!=="report_correction_freeze");
       const mine=rows.some(t=>t.assignee_id===actor.id);
+      const paidScopeBlocked=rows.some(t=>t.paid_scope_blocked);
       if(!mine)return null;
       return <div key={key} className="row between flexwrap" style={{gap:10}}>
         <div className="cell-stack">
           <strong>{first.title?.["zh-CN"]??kindLabels[kind]} · {scopeBatch?first.batch_code:"整项服务"}</strong>
           <small>{rows.length-unsubmitted.length}/{rows.length} 项已提交 · {rows.slice(0,3).map(t=>t.item_code??"组合检查").join("、")}{rows.length>3?" 等":""}</small>
-          {blocks.length>0?<small className="bad">请先处理订单阻塞事项。</small>:
+          {paidScopeBlocked?<small className="bad">原始购买范围待核实，暂不能生成报告。</small>:
+            blocks.length>0?<small className="bad">请先处理订单阻塞事项。</small>:
             unsubmitted.length>0?<small className="muted">还有 {unsubmitted.length} 项待提交。请先完成所有相关检查及退回整改。</small>:
             <small className="muted">沿用购买时锁定的范围和语种，生成后交由另一人复核。</small>}
         </div>
         <Action key={rows.map(t=>t.id+":"+t.revision).join("|")} primary idempotent
-          disabled={!kind||unsubmitted.length>0||blocks.length>0}
+          disabled={!kind||unsubmitted.length>0||blocks.length>0||paidScopeBlocked}
           run={async idempotencyKey=>{
             const result=await request("/staff/reports/business/one-click-submit","POST",{
               order_line_id:first.order_line_id,report_kind:kind,

@@ -5,6 +5,7 @@ import { audit, code, event, guard, one, organization, role, uuid, type Actor } 
 import { hasDeclaredVariant, matchesDeclaredVariant, type VariantAllocations } from "./commerce-variants";
 import { assertBenchmarkCallableForMatching, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
+import { queuePaidScopeGaps } from "./paid-scope-recovery";
 import { inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
 import { businessDeadline, parseDateList } from "./orders";
 import { applyPaidScope } from "./paid-scope-recovery";
@@ -2621,7 +2622,8 @@ export async function listStaffQueue(db: DB, actor: Actor, rawQuery: unknown) {
     )
   ).rows;
 
-  return { batches, tasks:tasks.map(task=>({...task,...queueAction(task,actor)})) };
+  const paidGaps = await queuePaidScopeGaps(db,tasks);
+  return { batches, tasks:tasks.map(task=>({...task,...queueAction(task,actor,paidGaps.get(task.order_line_id))})) };
 }
 
 export async function getCustomerOrderExceptionDetail(

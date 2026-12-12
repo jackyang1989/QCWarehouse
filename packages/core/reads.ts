@@ -14,6 +14,7 @@ import { inspectionPaymentForOrder, isProviderDisputeClosed } from "./payments";
 import { quotePolicy } from "./quote-policy";
 import { itemInspectionStageSql } from "./inspection-stage";
 import { resolveScopedWarehouses } from "./label-templates";
+import { queuePaidScopeGaps } from "./paid-scope-recovery";
 import { inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
 import { orderOperationNotes } from "./order-operation-notes";
 import { effectiveLaunchMode } from "./operations";
@@ -1119,7 +1120,9 @@ export async function warehouseDesk(db:DB,actor:Actor) {
     where t.state in ('READY','IN_PROGRESS','SUBMITTED') and ${inspectionWarehouseAllowed("$1")}
       and (o.state in ('queued','inspecting','qa_review','on_hold')
         or (t.carton_package_id is not null and o.state in ('awaiting_samples','samples_ready')))
-    order by ${queueOrderSql}`,[await resolveScopedWarehouses(db,actor)])).rows.map(task=>({...task,...queueAction(task,actor)})):[];
+    order by ${queueOrderSql}`,[await resolveScopedWarehouses(db,actor)])).rows:[];
+  const paidGaps=await queuePaidScopeGaps(db,tasks);
+  for(const task of tasks) Object.assign(task,queueAction(task,actor,paidGaps.get(task.order_line_id)));
   Object.assign(metrics,{
     ready_task_count:tasks.filter(t=>t.state==="READY"&&!t.assignee_id&&!t.blocked).length,
     in_progress_task_count:tasks.filter(t=>t.state==="IN_PROGRESS").length,

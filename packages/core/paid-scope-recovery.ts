@@ -196,12 +196,49 @@ async function history(db: DB, lineId: string, code: Module) {
     WHERE e.order_line_id=$1 AND e.module_code=$2 ORDER BY e.event_no DESC`,[lineId,code])).rows;
 }
 
-function validApproval(event: Event, lineId: string, attrs: Data, snapshot: Data | null, code: Module) {
+type ApprovalRecord = Pick<Event, "action" | "evidence" | "evidence_hash">;
+
+function validApproval(event: ApprovalRecord, lineId: string, attrs: Data, snapshot: Data | null, code: Module) {
   const ev = event.evidence;
   return event.action === "approve" && ev.order_line_id === lineId && ev.module_code === code &&
     ev.service_group_id === attrs.service_group_id && ev.cart_id === snapshot?.cart_id &&
     ev.line_hash === digest(attrs) && ev.order_hash === digest(snapshot) && digest(ev) === event.evidence_hash &&
     complete(code,ev.scope,coverageOf(attrs,code));
+}
+
+// Queue callers supply only lines already visible in their warehouse scope.
+// Group by line, not task. Keep purchase records and approval proofs server-side.
+export async function queuePaidScopeGaps(db: DB, tasks: Data[]) {
+  const ids = [...new Set(tasks.filter(t => modules.some(code =>
+    t.compiled_modules?.includes(code))).map(t => t.order_line_id))];
+  const gaps = new Map<string, Module[]>();
+  if (!ids.length) return gaps;
+  const lines = (await db.query<Pick<Origin,"order_line_id"|"attributes"|"commercial_snapshot">>(
+    `SELECT l.id order_line_id,l.attributes,o.commercial_snapshot
+       FROM order_lines l JOIN orders o ON o.id=l.order_id AND o.org_id=l.org_id
+      WHERE l.id=ANY($1::uuid[]) AND o.commerce_cart_id IS NOT NULL AND o.paid_at IS NOT NULL`, [ids])).rows;
+  const byLine = new Map(lines.map(l=>[l.order_line_id,l]));
+  for (const l of lines) {
+    if (!l.attributes?.service_group_id) continue;
+    const missingCodes = modules.filter(code => missing(l.attributes,l.commercial_snapshot,code));
+    if (missingCodes.length) gaps.set(l.order_line_id,missingCodes);
+  }
+  if (!gaps.size) return gaps;
+  const events = await db.query<ApprovalRecord & {order_line_id:string;module_code:Module}>(
+    `SELECT DISTINCT ON (e.order_line_id,e.module_code)
+       e.order_line_id,e.module_code,e.action,e.evidence,e.evidence_hash
+     FROM paid_scope_recovery_events e JOIN order_lines l
+       ON l.id=e.order_line_id AND l.order_id=e.order_id AND l.org_id=e.org_id
+     WHERE e.order_line_id=ANY($1::uuid[]) ORDER BY e.order_line_id,e.module_code,e.event_no DESC`,
+    [[...gaps.keys()]]);
+  for (const event of events.rows) {
+    const line = byLine.get(event.order_line_id);
+    const codes = gaps.get(event.order_line_id);
+    if (line && codes?.includes(event.module_code) && validApproval(event,event.order_line_id,line.attributes,line.commercial_snapshot,event.module_code)) {
+      gaps.set(event.order_line_id,codes.filter(code => code !== event.module_code));
+    }
+  }
+  return gaps;
 }
 
 // Only an effective, countersigned, immutable supplement can fill a gap. The order,

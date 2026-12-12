@@ -461,7 +461,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         {data.assigned_elsewhere&&` · ${locale==="zh-CN"?"已由他人领取":"Assigned to another inspector"} ${data.assignee_name??""}`}
         {data.paused&&` · ${locale==="zh-CN"?"派工暂停、交接或关闭":"Dispatch paused, handing over or closed"} ${data.pause_reason??""}`}
         {data.order_blocks?.length>0&&` · ${data.order_blocks.join(" / ")}`}
-        {data.blocked&&!data.order_blocks?.length&&!data.paused&&` · ${data.order_state}`}
+        {data.blocked&&!paidScopeBlocked&&!data.order_blocks?.length&&!data.paused&&` · ${data.order_state}`}
       </div>}
       {(data.skill_ready===false||data.calibration_ready===false)&&<p className="notice warning">
         {locale==="zh-CN"?"本批次编译时资质或设备校准未齐。正式现场开工前须核实，不得将任务领取当作资质批准。":"Batch qualifications or calibration were incomplete at compilation. Claiming does not approve on-site work."}
@@ -676,14 +676,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                   >
                     {sanitizedView ? (
                       sanitizedView.ok ? (
-                        <div dangerouslySetInnerHTML={{ __html: sanitizedView.value.svg }} style={{ width: "100%", display: "block" }} />
+                        <div className={layout.diagram} dangerouslySetInnerHTML={{ __html: sanitizedView.value.svg }} />
                       ) : (
                         <div style={{ padding: 16, color: "#b91c1c" }}>SVG 视图安全校验失败：{sanitizedView.message}</div>
                       )
                     ) : null}
                     <svg
                       viewBox={String(
-                        currentView.viewBox ?? `0 0 ${Number(currentView.width ?? 520)} ${Number(currentView.height ?? 360)}`,
+                        sanitizedView?.ok ? sanitizedView.value.viewBox : currentView.viewBox ?? `0 0 ${Number(currentView.width ?? 520)} ${Number(currentView.height ?? 360)}`,
                       )}
                       style={
                         sanitizedView?.ok
@@ -702,12 +702,17 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                         const statusKey = String(stateRow?.tolerance_status ?? "pending");
                         const strokeColor = TOLERANCE_COLORS[statusKey] ?? "#64748b";
                         const isSelected = selectedPointId === pt.point_id;
+                        const labelX = Number(pt.label_x ?? pt.start_x ?? 0);
+                        const inward = labelX > (sanitizedView?.ok ? sanitizedView.value.width : Number(currentView.width ?? 520)) / 2;
+                        const pointLabel = locale === "zh-CN" ? pt.name_zh ?? pt.name_en : pt.name_en ?? pt.name_zh;
+                        const reading = stateRow?.actual_value != null ? ` · ${stateRow.actual_value}${stateRow.unit ?? ""}` : "";
                         return (
                           <g
                             key={String(pt.point_id)}
                             style={{ cursor: "pointer" }}
                             onClick={() => focusRightCheck(String(pt.point_id), pt.check_item_code)}
                           >
+                            <title>{pt.point_id} · {pointLabel}{reading}</title>
                             <line
                               x1={Number(pt.start_x ?? 0)}
                               y1={Number(pt.start_y ?? 0)}
@@ -738,14 +743,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                               strokeWidth={2}
                             />
                             <text
-                              x={Number(pt.label_x ?? pt.start_x ?? 0) + 13}
+                              x={labelX + (inward ? -13 : 13)}
+                              textAnchor={inward ? "end" : "start"}
                               y={Number(pt.label_y ?? pt.start_y ?? 0) + 4}
                               fontSize="11"
                               fontWeight={isSelected ? "700" : "500"}
                               fill={strokeColor}
                             >
-                              {pt.point_id}: {pt.name_zh ?? pt.name_en}
-                              {stateRow?.actual_value != null ? ` (${stateRow.actual_value}${stateRow.unit ?? ""})` : ""}
+                              {pt.marker_code ? `${pt.marker_code} · ` : ""}{pointLabel}{reading}
                             </text>
                           </g>
                         );
@@ -757,7 +762,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                 )}
 
                 {pointsState.length > 0 && (
-                  <div style={{ display: "grid", gap: 6, marginTop: 10 }}>
+                  <div className={layout.pointList}>
                     {pointsState.map((ps: Row) => (
                       <button
                         key={String(ps.point_id)}
