@@ -1,0 +1,69 @@
+import type { DB } from "../db";
+import { guard, hash } from "./common";
+
+// These are frozen report references, not general media capabilities. Both
+// renderer and customer read paths must validate the same tier and digest.
+export interface FrozenMedia {
+  evidence_id: string;
+  original_sha256: string;
+  media_kind: string;
+  annotated_sha256?: string | null;
+  edit_version_id?: string | null;
+}
+export type ReportMediaSource = {
+  sha256:string; mime:string; objectId:string|null; local:Buffer|null;
+};
+
+export async function reportMediaSource(
+  db:DB, orgId:string, orderId:string, ref:FrozenMedia, purpose:"display"|"download",
+):Promise<ReportMediaSource> {
+  const notFound = "Frozen report evidence is unavailable.";
+  const media=(await db.query<{
+    original_object_id:string; original_mime:string; rendered_sha256:string|null;
+    derived_id:string|null; mime:string|null; masked:boolean;
+  }>(`select m.original_object_id,m.original_mime,ep.rendered_sha256,ds.id derived_id,
+       ds.declared_mime mime, jsonb_array_length(ep.privacy_masks)>0 masked
+      from media_evidence_records m
+      join storage_objects s on s.id=m.original_object_id and s.org_id=$2 and s.status='ready'
+       and s.verified_sha256=$3 and s.visibility='private'
+      left join evidence_photo_edit_versions ep on ep.evidence_id=m.id and ep.org_id=$2 and ep.id=$5
+       and ep.base_original_sha256=$3 and ep.status in ('ready','frozen')
+      left join media_evidence_variants mv on mv.id=ep.rendered_variant_id and mv.evidence_id=m.id
+       and mv.sha256=ep.rendered_sha256
+      left join storage_objects ds on ds.id=mv.storage_object_id and ds.org_id=$2 and ds.status='ready'
+       and ds.verified_sha256=mv.sha256 and ds.visibility='private'
+      where m.id=$1 and m.original_sha256=$3 and m.media_kind=$4 and m.original_ready and m.is_business_evidence
+        and m.processing_state='ready'
+        and not exists(select 1 from media_evidence_links link where link.evidence_id=m.id
+          and link.org_id=$2 and link.status='revoked')
+        and not exists(select 1 from evidence_photo_edit_versions mask where mask.evidence_id=m.id
+          and mask.status in ('ready','frozen') and jsonb_array_length(mask.privacy_masks)>0
+          and mask.edit_version>coalesce(ep.edit_version,0))`,
+    [ref.evidence_id,orgId,ref.original_sha256,ref.media_kind,ref.edit_version_id??null])).rows[0];
+  if(media) {
+    if(ref.annotated_sha256 || ref.edit_version_id) {
+      guard(media.derived_id && media.mime && media.rendered_sha256===ref.annotated_sha256,
+        "NOT_FOUND",notFound,404);
+      // A privacy-masked image never provides a way back to unmasked pixels.
+      if(purpose==="display" || media.masked) {
+        return {objectId:media.derived_id,local:null,sha256:media.rendered_sha256!,mime:media.mime};
+      }
+    }
+    return {objectId:media.original_object_id,local:null,sha256:ref.original_sha256,mime:media.original_mime};
+  }
+  guard(ref.media_kind==="photo" && !ref.annotated_sha256 && !ref.edit_version_id,"NOT_FOUND",notFound,404);
+  const legacy=(await db.query<{data:Buffer|null; mime:string; storage_object_id:string|null}>(
+    `select f.data,m.mime,p.storage_object_id from media_assets m
+      left join legacy_file_storage_pointers p on p.legacy_key=m.object_key
+      left join storage_objects s on s.id=p.storage_object_id
+      left join private_files f on f.key=m.object_key and p.storage_object_id is null
+     where m.id=$1 and m.org_id=$2 and (m.order_id=$3 or (m.order_id is null and exists (
+       select 1 from inspection_tasks t join order_lines l on l.id=t.order_line_id
+        where t.id=m.task_id and l.org_id=$2 and l.order_id=$3))) and m.sha256=$4 and m.status='ready'
+       and m.kind in ('shot','commercial_photo','defect') and m.mime like 'image/%'
+       and (p.storage_object_id is null or (s.org_id=$2 and s.status='ready' and s.verified_sha256=$4 and s.visibility='private'))`,
+    [ref.evidence_id,orgId,orderId,ref.original_sha256])).rows[0];
+  guard(legacy && (legacy.storage_object_id || (legacy.data && hash(legacy.data)===ref.original_sha256)),
+    "NOT_FOUND",notFound,404);
+  return {objectId:legacy.storage_object_id,local:legacy.data,sha256:ref.original_sha256,mime:legacy.mime};
+}

@@ -167,7 +167,7 @@ function BusinessReportQaDetail({
             {v.latest_artifact ? (
               <a
                 className="code small"
-                href={`/api/staff/reports/render-artifacts/${v.latest_artifact.id}/download`}
+                href={`/api/v1/staff/reports/render-artifacts/${v.latest_artifact.id}/download`}
                 target="_blank"
                 rel="noreferrer"
               >
@@ -190,14 +190,18 @@ function BusinessReportQaDetail({
             {String(v.qa_status)}
           </Tag>,
           <div key="op" className="actions" style={{ gap: 6, flexWrap: "wrap" }}>
-            {canReview && v.render_status === "rendered" && !v.published_at && (
+            {canReview && v.render_status === "rendered" && v.latest_artifact && !v.drift_detected && !v.published_at && (
               <Action
                 sm
                 primary
                 run={async () => {
+                  const pdf = v.artifact_kind==="pdf";
+                  if (!window.confirm(`确认已打开并核对 ${v.locale} ${pdf ? v.latest_artifact.page_count+" 页 PDF" : "在线报告"}的全部实测、译文和证据？\nSHA-256：${v.candidate_sha256}`)) return;
                   await request(`/staff/reports/variants/${v.id}/qa-review`, "POST", {
                     decision: "approve",
-                    checklist: { candidate_pdf_reviewed: true, fact_hash_verified: true },
+                    render_artifact_id:v.latest_artifact.id,
+                    candidate_sha256:v.candidate_sha256,
+                    checklist: { [pdf?"candidate_pdf_reviewed":"candidate_online_reviewed"]: true, fact_hash_verified: true },
                   });
                   setNotice(`已独立批准 ${v.locale} (${v.artifact_kind}) 候选版本。`);
                   reload();

@@ -1,5 +1,6 @@
+import { reportPhoto } from "./_helpers/report-photo";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
@@ -27,6 +28,16 @@ const { pool } = await import("../packages/db");
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+// Photo-rich PDFs may exceed the synchronous child-process stdin pipe on macOS.
+function readPdfText(bytes: Uint8Array): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader=execFile("python3", ["-c",
+      "from io import BytesIO; import sys; from pypdf import PdfReader; print(' '.join(p.extract_text() for p in PdfReader(BytesIO(sys.stdin.buffer.read())).pages))",
+    ], {encoding:"utf8",timeout:30000}, (err, stdout) => err ? reject(err) : resolve(stdout));
+    reader.stdin!.on("error",reject).end(bytes);
+  });
 }
 
 class Client {
@@ -1523,17 +1534,21 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
   const { rows: [fixtureActor] } = await pool.query(
     "SELECT user_id FROM user_emails WHERE normalized_email = 'inspector@qcw.test'",
   );
+  const sourceDigests=new Map<string,string>();
   async function addEvidenceFixture(
     component: string, shotCode?: string,
     scope = { order: payment.order_id, item: itemId, task: measured.id },
   ) {
     const media = randomUUID();
+    const source=await reportPhoto(media);
+    sourceDigests.set(media,source.digest);
+    await pool.query("INSERT INTO private_files(key,data,mime) VALUES($1,$2,'image/jpeg')",[`test-scope/${media}.jpg`,source.bytes]);
     await pool.query(
       `INSERT INTO media_assets
          (id, org_id, order_id, item_id, task_id, kind, object_key, mime, size_bytes, sha256, status, uploaded_by, component, shot_code)
-       VALUES ($1, $2, $3, $4, $5, 'shot', $6, 'image/jpeg', 1024, $7, 'ready', $8, $9, $10)`,
+       VALUES ($1, $2, $3, $4, $5, 'shot', $6, 'image/jpeg', $11, $7, 'ready', $8, $9, $10)`,
       [media, customerA.orgId, scope.order, scope.item, scope.task, `test-scope/${media}.jpg`,
-        sha256(media), fixtureActor.user_id, component, shotCode ?? null],
+        source.digest, fixtureActor.user_id, component, shotCode ?? null, source.bytes.length],
     );
     return media;
   }
@@ -1577,7 +1592,7 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
   assert.deepEqual(reportFacts.visual_observations.map((row: any) => row.check_key).sort(), [...scopedVisualKeys].sort());
   assert.equal(reportFacts.visual_observations.find((row: any) => row.check_key === scopedVisualKeys[2]).label_transcription.text, "100% cotton");
   assert.equal(new Set(reportFacts.visual_observations.flatMap((row: any) => row.photos.map((photo: any) => photo.evidence_id))).size, 3);
-  assert(reportFacts.visual_observations.every((row: any) => row.photos.every((photo: any) => photo.original_sha256 === sha256(photo.evidence_id))));
+  assert(reportFacts.visual_observations.every((row: any) => row.photos.every((photo: any) => photo.original_sha256 === sourceDigests.get(photo.evidence_id))));
   assert.equal(reportFacts.tasks[0].weighing_execution.unit, "g");
   assert.equal(reportFacts.inspection_results.find((result: any) => result.item_key === weight.check.key).point_label_zh, "整件重量");
   assert.deepEqual(reportFacts.tasks[0].measurement_scope.point_ids, boughtIds);
@@ -1586,7 +1601,7 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
   assert.equal(measurements.length, 5);
   assert(measurements.every((result: any) => result.typed_value === 41 && result.status === "RECORDED" && result.point_label_zh));
   const { getDefaultReportTemplateSpecs } = await import("../packages/core/report-templates");
-  const { buildCanonicalRenderDocument, renderReportHtml, renderReportPdf } = await import("../packages/core/report-renderer");
+  const { buildCanonicalRenderDocument, prepareReportIllustrations, renderReportHtml, renderReportPdf } = await import("../packages/core/report-renderer");
   const template = getDefaultReportTemplateSpecs().find(spec => spec.template_kind === "product_inspection")!;
   const format = { ...template, version_id: randomUUID(), version_no: 1,
     semantic_version: "isolated-variant-measurement", config_hash: sha256("isolated-variant-measurement") };
@@ -1594,18 +1609,25 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
     const { document, source_document_hash } = buildCanonicalRenderDocument({
       template: format,
       locale, facts: reportFacts, factVersionId: frozen.fact_version.id, factVersion: 1,
-      factHash: frozen.fact_version.fact_hash, isTestSample: true,
+      factHash: frozen.fact_version.fact_hash,
     });
     const label = locale === "zh-CN" ? "肩宽" : "Shoulder Width";
     const weightLabel = locale === "zh-CN" ? "整件重量" : "Finished garment weight";
-    const rendered = renderReportHtml(document, source_document_hash).html;
+    const illustrations=await prepareReportIllustrations(document,reportFacts);
+    assert((document.diagrams??[]).length>0 && illustrations.has("diagram:0"));
+    const rendered = renderReportHtml(document, source_document_hash,illustrations).html;
+    assert(rendered.includes("data:image/png;base64,") && rendered.includes("data:image/jpeg;base64,"));
     assert(rendered.includes(label));
     assert(rendered.includes(weightLabel));
     assert(rendered.includes("100% cotton") && rendered.includes(reportFacts.visual_observations[0].photos[0].original_sha256));
-    const { bytes } = await renderReportPdf(document, source_document_hash);
-    const pdfText = execFileSync("python3", ["-c",
-      "from io import BytesIO; import sys; from pypdf import PdfReader; print(' '.join(p.extract_text() for p in PdfReader(BytesIO(sys.stdin.buffer.read())).pages))",
-    ], { input: bytes, encoding: "utf8" });
+    const { bytes } = await renderReportPdf(document, source_document_hash,illustrations);
+    if(process.env.QCW_CAPTURE_REPORT_FIXTURES==="1"){
+      const {mkdirSync,writeFileSync}=await import("node:fs");
+      mkdirSync(".next/qc-report-review",{recursive:true});
+      writeFileSync(`.next/qc-report-review/measurement-${locale}.pdf`,bytes);
+      writeFileSync(`.next/qc-report-review/measurement-${locale}.html`,rendered);
+    }
+    const pdfText = await readPdfText(bytes);
     assert(pdfText.includes(label));
     assert(pdfText.includes(weightLabel));
     assert(pdfText.includes("100% cotton"));
@@ -1846,9 +1868,7 @@ test("M06 and M07 enforce purchased test groups, per-item options and original e
     const groupText = locale === "zh-CN" ? "测试组 2／3" : "Test group 2/3";
     assert(renderReportHtml(canonical.document, canonical.source_document_hash).html.includes(groupText));
     const { bytes } = await renderReportPdf(canonical.document, canonical.source_document_hash);
-    const pdfText = execFileSync("python3", ["-c",
-      "from io import BytesIO; import sys; from pypdf import PdfReader; print(' '.join(p.extract_text() for p in PdfReader(BytesIO(sys.stdin.buffer.read())).pages))",
-    ], { input: bytes, encoding: "utf8" });
+    const pdfText = await readPdfText(bytes);
     assert(pdfText.includes(groupText));
   }
 });
@@ -2106,9 +2126,11 @@ test("M09 purchases close only with distinct photo originals on the selected phy
   const {rows:[operator]} = await pool.query("SELECT user_id FROM user_emails WHERE normalized_email='inspector@qcw.test'");
   async function insertPhoto(kind:string, sha:string, extra:{shot?:string; item?:string}={}) {
     const mediaId = randomUUID();
+    const fixture = kind==="shot" ? await reportPhoto(sha.slice(0,16),{png:true}) : null;
+    if(fixture)await pool.query("INSERT INTO private_files(key,data,mime) values($1,$2,'image/png')",[`m09-test/${mediaId}.png`,fixture.bytes]);
     await pool.query(`INSERT INTO media_assets(id,org_id,item_id,task_id,kind,object_key,mime,size_bytes,sha256,status,uploaded_by,component,shot_code)
       VALUES($1,$2,$3,$4,$5,$6,'image/png',1024,$7,'ready',$8,'main',$9)`,
-      [mediaId,customerA.orgId,extra.item ?? id,task.id,kind,`m09-test/${mediaId}.png`,sha,operator.user_id,extra.shot ?? null]);
+      [mediaId,customerA.orgId,extra.item ?? id,task.id,kind,`m09-test/${mediaId}.png`,fixture?.digest??sha,operator.user_id,extra.shot ?? null]);
     return mediaId;
   }
   async function bind(mediaId:string, slot:string, status:number) {
@@ -2121,7 +2143,7 @@ test("M09 purchases close only with distinct photo originals on the selected phy
   const defect = await insertPhoto("defect",sha256("m09-fixture-defect"));
   const otherItem = await insertWarehouseItem(customerA.orgId,customerA.userId,`S-${randomUUID().slice(0,6).toUpperCase()}`);
   const wrongItemPhoto = await insertPhoto("commercial_photo",sha256("wrong-item"),{item:otherItem});
-  const duplicatedBase = await insertPhoto("commercial_photo",baseSha);
+  const duplicatedBase = await insertPhoto("commercial_photo",(await reportPhoto(baseSha.slice(0,16),{png:true})).digest);
   for (const candidate of [basePhoto,defect,wrongItemPhoto,duplicatedBase]) {
     assert.equal((await bind(candidate,"m09_1",candidate === wrongItemPhoto || candidate === duplicatedBase ? 422 : 409)).error.code,"EVIDENCE_MISMATCH");
   }
@@ -2146,8 +2168,9 @@ test("M09 purchases close only with distinct photo originals on the selected phy
   await freeze(422);
   const expectedOriginals = [];
   for (const slot of task.commercial_photo_slots) {
-    const sha = sha256(`original-${slot.code}`);
+    const {bytes,digest:sha}=await reportPhoto(slot.code,{png:true});
     const mediaId = await insertPhoto("commercial_photo",sha);
+    await pool.query("INSERT INTO private_files(key,data,mime) values($1,$2,'image/png')",[`m09-test/${mediaId}.png`,bytes]);
     await bind(mediaId,slot.code,200);
     expectedOriginals.push([mediaId,sha]);
   }
@@ -2159,18 +2182,28 @@ test("M09 purchases close only with distinct photo originals on the selected phy
   assert.equal(photos[3].detail,"Show the folded collar edge");
   await customer.fetch(`/media/${photos[0].evidence_id}`,undefined,"GET",404);
   const {getDefaultReportTemplateSpecs} = await import("../packages/core/report-templates");
-  const {buildCanonicalRenderDocument,renderReportHtml} = await import("../packages/core/report-renderer");
+  const {buildCanonicalRenderDocument,prepareReportIllustrations,renderReportHtml,renderReportPdf} = await import("../packages/core/report-renderer");
   const template = getDefaultReportTemplateSpecs().find(spec => spec.template_kind === "product_inspection")!;
   const facts = frozen.fact_version.facts;
   for (const locale of ["zh-CN","en-US"] as const) {
     const {document,source_document_hash} = buildCanonicalRenderDocument({
       template:{...template,version_id:randomUUID(),version_no:1,semantic_version:"m09-test",config_hash:sha256("m09-test")},
-      locale,facts,factVersionId:randomUUID(),factVersion:1,factHash:sha256(JSON.stringify(facts)),isTestSample:true,
+      locale,facts,factVersionId:frozen.fact_version.id,factVersion:1,factHash:frozen.fact_version.fact_hash,
     });
-    const html = renderReportHtml(document,source_document_hash).html;
+    const media=await prepareReportIllustrations(document,facts);
+    const html = renderReportHtml(document,source_document_hash,media).html;
+    const pdf=await renderReportPdf(document,source_document_hash,media);
+    assert(pdf.bytes.length>10000 && media.size>=5);
+    if(process.env.QCW_CAPTURE_REPORT_FIXTURES==="1") {
+      const {mkdirSync,writeFileSync}=await import("node:fs");
+      mkdirSync(".next/qc-report-review",{recursive:true});
+      writeFileSync(`.next/qc-report-review/photography-${locale}.pdf`,pdf.bytes);
+      writeFileSync(`.next/qc-report-review/photography-${locale}.html`,html);
+    }
+    assert((html.match(/data:image\/jpeg;base64,/g)??[]).length>=5);
     assert(html.includes(locale === "zh-CN" ? "加购专项照片" : "Purchased Photography"));
     assert(html.includes(task.item_code) && html.includes("Show the folded collar edge"));
-    assert(photos.every((photo:any) => html.includes(`/api/v1/media/${photo.evidence_id}`) && html.includes(photo.original_sha256)));
+    assert(photos.every((photo:any) => html.includes(`/api/v1/me/report-facts/${frozen.fact_version.id}/evidence/${photo.evidence_id}`) && html.includes(photo.original_sha256)));
   }
 
 });

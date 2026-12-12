@@ -1,3 +1,5 @@
+import { reportPhoto } from "./_helpers/report-photo";
+import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
@@ -268,6 +270,7 @@ async function createCustomer(prefix: string) {
   return { client, userId, orgId };
 }
 
+let reviewedPhotoId:string,reviewedOriginal:Buffer,reviewedPhotoKey:string;
 let superAdmin: Awaited<ReturnType<typeof createStaff>>;
 let tplAdmin: Awaited<ReturnType<typeof createStaff>>;
 let reviewerA: Awaited<ReturnType<typeof createStaff>>;
@@ -455,24 +458,29 @@ before(async () => {
 
   // Add defect authored by defectAuthorA + photo edit authored by photoEditorA for comprehensive SoD checks
   const evStorageId = randomUUID();
-  const evOrigSha = sha256("photo-55");
+  const {bytes:original,digest:evOrigSha}=await reportPhoto("Seam measurement");
+  const evKey=`w55/orig-${evStorageId.slice(0,8)}.jpg`;
+  await pool.query("INSERT INTO private_files(key,data,mime) VALUES($1,$2,'image/jpeg')",[evKey,original]);
   await pool.query(
     `INSERT INTO storage_objects (
        id, storage_provider_key, bucket, object_key, org_id, owner_user_id,
        purpose, visibility, declared_mime, detected_mime, size_bytes,
        expected_sha256, verified_sha256, status, is_immutable, created_by, verified_at
-     ) VALUES ($1,'local','qcw-w55',$2,$3,$4,'inspection_defect','private','image/jpeg','image/jpeg',1024,$5,$5,'ready',true,$4,now())`,
-    [evStorageId, `w55/orig-${evStorageId.slice(0, 8)}.jpg`, custA.orgId, inspectorA.userId, evOrigSha],
+     ) VALUES ($1,'local_private','qcw-w55',$2,$3,$4,'inspection_defect','private','image/jpeg','image/jpeg',$6,$5,$5,'ready',true,$4,now())`,
+    [evStorageId,evKey,custA.orgId,inspectorA.userId,evOrigSha,original.length],
   );
   const evId = randomUUID();
+  reviewedPhotoId=evId;
+  reviewedOriginal=original;
+  reviewedPhotoKey=evKey;
   await pool.query(
     `INSERT INTO media_evidence_records (
        id, capture_key, original_object_id, source_type, source_trust_level, evidence_purpose, media_kind,
        warehouse_id, uploader_user_id, actual_captured_at, time_source,
        original_mime, original_size_bytes, original_sha256,
        processing_state, original_ready, is_business_evidence
-     ) VALUES ($1,$2,$3,'pc_remote_mobile','system_captured','inspection_defect','photo',$4,$5,now(),'device_monotonic_calibrated','image/jpeg',1024,$6,'ready',true,true)`,
-    [evId, `CAP55-${evId.slice(0, 6)}`, evStorageId, whId, inspectorA.userId, evOrigSha],
+     ) VALUES ($1,$2,$3,'pc_remote_mobile','system_captured','inspection_defect','photo',$4,$5,now(),'device_monotonic_calibrated','image/jpeg',$7,$6,'ready',true,true)`,
+    [evId, `CAP55-${evId.slice(0, 6)}`, evStorageId, whId, inspectorA.userId, evOrigSha,original.length],
   );
   await pool.query(
     `INSERT INTO media_evidence_links (id, evidence_id, entity_type, entity_id, link_role, org_id, linked_by)
@@ -492,13 +500,24 @@ before(async () => {
      VALUES ($1,$2,$3,'closeup_annotated',$4,$5)`,
     [randomUUID(), defectId, evId, custA.orgId, inspectorA.userId],
   );
+  const {bytes:marked,digest:markSha}=await reportPhoto("Seam measurement",{annotated:true});
+  const markKey=evKey+".marked.jpg",markStorage=randomUUID(),markVariant=randomUUID();
+  await pool.query("INSERT INTO private_files(key,data,mime) VALUES($1,$2,'image/jpeg')",[markKey,marked]);
+  await pool.query(`INSERT INTO storage_objects
+     (id,storage_provider_key,bucket,object_key,org_id,owner_user_id,purpose,visibility,declared_mime,detected_mime,
+     size_bytes,expected_sha256,verified_sha256,status,is_immutable,created_by,verified_at)
+     values($1,'local_private','qcw-w55',$2,$3,$4,'inspection_defect','private','image/jpeg','image/jpeg',$5,$6,$6,'ready',true,$4,now())`,
+    [markStorage,markKey,custA.orgId,photoEditorA.userId,marked.length,markSha]);
+  await pool.query(`INSERT INTO media_evidence_variants
+     (id,evidence_id,variant_kind,storage_object_id,sha256,size_bytes,mime,width,height,created_by)
+     values($1,$2,'annotated',$3,$4,$5,'image/jpeg',750,430,$6)`,[markVariant,evId,markStorage,markSha,marked.length,photoEditorA.userId]);
   await pool.query(
     `INSERT INTO evidence_photo_edit_versions (
        id, evidence_id, org_id, inspection_task_id, warehouse_item_id, warehouse_id,
        edit_version, status, base_original_sha256, base_pixel_width, base_pixel_height,
-       created_by, updated_by
-     ) VALUES ($1, $2, $3, $4, $5, $6, 1, 'ready', $7, 1000, 1000, $8, $8)`,
-    [randomUUID(), evId, custA.orgId, piTask1Id, piOrdinaryItemId, whId, evOrigSha, photoEditorA.userId],
+       created_by, updated_by,rendered_variant_id,rendered_sha256,rendered_width,rendered_height
+     ) VALUES ($1, $2, $3, $4, $5, $6, 1, 'ready', $7, 750, 430, $8, $8,$9,$10,750,430)`,
+    [randomUUID(), evId, custA.orgId, piTask1Id, piOrdinaryItemId, whId, evOrigSha, photoEditorA.userId,markVariant,markSha],
   );
 
   // Add active order_block & open workbench exception to test T55-1 completeness gate
@@ -616,8 +635,8 @@ test("T55-2 (E509 & E511 · 9-Category QA Workbench, Translation-Only vs Fact-Le
   assert.equal(wbTol.body.filtered_issues[0].item_key, "chest_width");
 
   // 2. Approve zh-CN variants first
-  await reviewerA.client.fetch(`/staff/reports/variants/${piZhPdfVarId}/qa-review`, { decision: "approve", verified_item_keys: ["task2:shoulder_width"] }, "POST", 200);
-  await reviewerA.client.fetch(`/staff/reports/variants/${piZhOnlineVarId}/qa-review`, { decision: "approve" }, "POST", 200);
+  await reviewerA.client.fetch(`/staff/reports/variants/${piZhPdfVarId}/qa-review`, { ...await inspectCandidate(reviewerA.client, piZhPdfVarId), decision: "approve", verified_item_keys: ["task2:shoulder_width"] }, "POST", 200);
+  await reviewerA.client.fetch(`/staff/reports/variants/${piZhOnlineVarId}/qa-review`, { ...await inspectCandidate(reviewerA.client, piZhOnlineVarId), decision: "approve" }, "POST", 200);
 
   // 3. Issue a translation-only return on en-US: zh-CN approvals and SUBMITTED inspection tasks stay untouched!
   const transReturn = await reviewerA.client.fetch(
@@ -853,8 +872,8 @@ test("T55-3 (E510 · Independent SoD, Per-Locale Independence & Post-Approval Dr
   await reviewerOtherWh.client.fetch(`/staff/reports/variants/${piEnPdfVarId}/qa-review`, { decision: "approve" }, "POST", 403);
 
   // 2. Approve ONLY en-US (pdf + online_document) and verify zh-CN is still pending_qa
-  await reviewerA.client.fetch(`/staff/reports/variants/${piEnPdfVarId}/qa-review`, { decision: "approve", verified_item_keys: ["task2:shoulder_width"] }, "POST", 200);
-  await reviewerA.client.fetch(`/staff/reports/variants/${piEnOnlineVarId}/qa-review`, { decision: "approve" }, "POST", 200);
+  await reviewerA.client.fetch(`/staff/reports/variants/${piEnPdfVarId}/qa-review`, { ...await inspectCandidate(reviewerA.client, piEnPdfVarId), decision: "approve", verified_item_keys: ["task2:shoulder_width"] }, "POST", 200);
+  await reviewerA.client.fetch(`/staff/reports/variants/${piEnOnlineVarId}/qa-review`, { ...await inspectCandidate(reviewerA.client, piEnOnlineVarId), decision: "approve" }, "POST", 200);
 
   // Partial approval MUST NOT allow atomic release (even if caller tries explicit supplemental_locale bypass!), report_ready, free storage start, or notification!
   const partialRelease = await reviewerA.client.fetch(
@@ -960,15 +979,25 @@ test("T55-3 (E510 · Independent SoD, Per-Locale Independence & Post-Approval Dr
         liveArt.renderer_version,
       ],
     );
-    await reviewerA.client.fetch(`/staff/reports/variants/${piEnPdfVarId}/qa-review`, { decision: "approve" }, "POST", 200);
+    await reviewerA.client.fetch(`/staff/reports/variants/${piEnPdfVarId}/qa-review`, { ...await inspectCandidate(reviewerA.client, piEnPdfVarId), decision: "approve" }, "POST", 200);
   }
 
   // Approve zh-CN too!
-  await reviewerA.client.fetch(`/staff/reports/variants/${piZhPdfVarId}/qa-review`, { decision: "approve" }, "POST", 200);
-  await reviewerA.client.fetch(`/staff/reports/variants/${piZhOnlineVarId}/qa-review`, { decision: "approve" }, "POST", 200);
+  await reviewerA.client.fetch(`/staff/reports/variants/${piZhPdfVarId}/qa-review`, { ...await inspectCandidate(reviewerA.client, piZhPdfVarId), decision: "approve" }, "POST", 200);
+  await reviewerA.client.fetch(`/staff/reports/variants/${piZhOnlineVarId}/qa-review`, { ...await inspectCandidate(reviewerA.client, piZhOnlineVarId), decision: "approve" }, "POST", 200);
 });
 
 test("T55-4 (E512 · Out-of-TX Storage Verify Failure Recovery, Atomic Same-Hash Release, 15d Storage & Idempotency · RP-01/RP-03)", async () => {
+  const mediaPath=`/me/report-facts/${piFactVersion1Id}/evidence/${reviewedPhotoId}`;
+  await custA.client.fetch(mediaPath,undefined,"GET",404);
+  await pool.query("update private_files set data=$2 where key=$1",[reviewedPhotoKey,Buffer.from("damaged fixture")]);
+  try {
+    const err=await reviewerA.client.fetch(`/staff/reports/business/${piBusinessReportId}/publish-release`,{},"POST",502);
+    assert.equal(err.body.error.code,"REPORT_PUBLISH_STORAGE_VERIFY_FAILED");
+    assert.equal((await pool.query("select count(*)::int n from report_publish_releases")).rows[0].n,0);
+  } finally {
+    await pool.query("update private_files set data=$2 where key=$1",[reviewedPhotoKey,reviewedOriginal]);
+  }
   // 1. Delete one S3 object from loopback S3 store to verify pre-commit storage check aborts safely with zero mutation
   const soRow = (
     await pool.query<{ id: string; object_key: string; variant_kind: string }>(
@@ -1028,6 +1057,34 @@ test("T55-4 (E512 · Out-of-TX Storage Verify Failure Recovery, Atomic Same-Hash
     assert.equal(v.published_sha256, v.candidate_sha256);
   }
 
+  const full=await custA.client.fetchRaw(mediaPath);
+  assert.deepEqual(full.buffer,reviewedOriginal);
+  const other=await createCustomer("other-219");
+  await other.client.fetch(mediaPath,undefined,"GET",404);
+  await custA.client.fetch(`/me/report-facts/${piFactVersion1Id}/evidence/${randomUUID()}`,undefined,"GET",404);
+  for(const item of pubRes.body.release.published_variants_manifest) {
+    const download=await reviewerA.client.fetchRaw(`/staff/reports/render-artifacts/${item.render_artifact_id}/download`);
+    assert.equal(sha256(download.buffer),item.sha256);
+    const pdf=item.artifact_kind==="pdf";
+    if(pdf) {
+      execFileSync("python3",["-c",`
+import io,pypdf,sys
+doc=pypdf.PdfReader(io.BytesIO(sys.stdin.buffer.read()))
+assert any(im.image.size==(750,430) for p in doc.pages for im in p.images)
+links=[a.get_object()["/A"]["/URI"] for p in doc.pages for a in p.get("/Annots",[])]
+assert any(sys.argv[1] in url for url in links)
+assert any("/verify/report/" in url for url in links)
+`,mediaPath],{input:download.buffer});
+    }else {
+      assert(download.buffer.toString("utf8").includes("data:image/jpeg;base64,"));
+      assert(download.buffer.toString("utf8").includes(mediaPath));
+    }
+    if(process.env.QCW_CAPTURE_REPORT_FIXTURES==="1"){
+      const {mkdirSync,writeFileSync}=await import("node:fs");
+      mkdirSync(".next/qc-report-review",{recursive:true});
+      writeFileSync(`.next/qc-report-review/released-${item.locale}.${pdf?"pdf":"html"}`,download.buffer);
+    }
+  }
   const ordReady = await pool.query<{ state: string; report_published_at: Date }>(
     `SELECT state, report_published_at FROM orders WHERE id = $1`,
     [piOrderId],
@@ -1141,7 +1198,7 @@ test("T55-5 (E513 · Supplemental Locale Release Preserves Storage Clock + 063 D
     await executeReportRenderJobIsolated(rj.job.id);
   }
   for (const v of sub1.body.variants as Array<{ id: string }>) {
-    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve" }, "POST", 200);
+    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve" }, "POST", 200);
   }
   await reviewerA.client.fetch(`/staff/reports/business/${sBrId}/publish-release`, {}, "POST", 200);
 
@@ -1164,7 +1221,7 @@ test("T55-5 (E513 · Supplemental Locale Release Preserves Storage Clock + 063 D
   for (const sv of supp.body.variants as Array<{ id: string }>) {
     const enq = await inspectorA.client.fetch(`/staff/reports/variants/${sv.id}/render-jobs`, {}, "POST", 201);
     await executeReportRenderJobIsolated(enq.body.job.id);
-    await reviewerA.client.fetch(`/staff/reports/variants/${sv.id}/qa-review`, { decision: "approve" }, "POST", 200);
+    await reviewerA.client.fetch(`/staff/reports/variants/${sv.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, sv.id), decision: "approve" }, "POST", 200);
   }
   const suppRelease = await reviewerA.client.fetch(
     `/staff/reports/business/${sBrId}/publish-release`,

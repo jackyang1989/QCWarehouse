@@ -1,3 +1,4 @@
+import { reportMediaSource } from "./report-evidence";
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { transaction, type DB } from "../db";
@@ -524,6 +525,38 @@ export async function listCustomerBusinessReports(db: DB, actor: Actor) {
       downstream_actions: buildDownstreamActions(r.order_public_no, r.order_state),
     };
   });
+}
+
+// A link in the frozen document carries no capability. Look up the current
+// tenant, exact delivered fact, release status and immutable media hash afresh.
+export async function getPublishedReportEvidence(db:DB,actor:Actor,factId:string,evidenceId:string) {
+  const orgId=requireCustomerOrgId(actor);
+  const release=(await db.query<{id:string;order_id:string;facts:Record<string,unknown>}>(
+    `select r.id,r.order_id,f.facts from report_publish_releases r
+     join report_fact_versions f on f.id=r.fact_version_id and f.org_id=r.org_id and f.business_report_id=r.business_report_id
+     where r.fact_version_id=$1 and r.org_id=$2 order by r.published_at desc,r.id desc limit 1`,[factId,orgId])).rows[0];
+  guard(release,"NOT_FOUND","Published evidence not found.",404);
+  const overrides=await loadReleaseOverrideMap(db,[release.id]);
+  guard(!overrides.has(release.id),"NOT_FOUND","Evidence unavailable on this version.",404);
+  const refs=Array.isArray(release.facts.evidence_index)?release.facts.evidence_index:[];
+  const ref=refs.find(item=>item.evidence_id===evidenceId);
+  guard(ref,"NOT_FOUND","Evidence not included in this report.",404);
+  const source=await reportMediaSource(db,orgId,release.order_id,{
+    evidence_id:evidenceId,original_sha256:ref.original_sha256,media_kind:ref.media_kind,
+    annotated_sha256:ref.latest_rendered_sha256,edit_version_id:ref.latest_edit_version_id,
+  },"download");
+  await audit(db,actor,"open_report_evidence","report_fact_versions",factId,{release_id:release.id,evidence_id:evidenceId});
+  if(source.objectId && ref.media_kind==="photo") {
+    return {...source,plan:await prepareStorageObjectReadPlan(db,source.objectId)};
+  }
+  return {...source,plan:null};
+}
+
+export async function readPublishedReportEvidence(actor:Actor,factId:string,evidenceId:string) {
+  const source=await transaction(db=>getPublishedReportEvidence(db,actor,factId,evidenceId));
+  if(!source.plan)return source;
+  const {data}=await fetchAndVerifyStorageObjectBytesOutOfTx(source.plan,{expectedSha256:source.sha256});
+  return {...source,objectId:null,local:data};
 }
 
 export async function getPublishedReportVideo(db: DB, actor: Actor, businessReportId: string, evidenceId: string) {

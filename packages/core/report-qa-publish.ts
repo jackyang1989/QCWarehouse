@@ -1,3 +1,4 @@
+import { reportMediaSource } from "./report-evidence";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { pool, transaction, type DB } from "../db";
@@ -1818,8 +1819,8 @@ export async function publishBusinessReportReleaseIsolated(
           qaRow.candidate_sha256 !== v.candidate_sha256 ||
           qaRow.fact_hash !== currentFact.fact_hash ||
           qaRow.translation_snapshot_hash !== v.translation_snapshot_hash ||
-          (qaRow.render_artifact_id && qaRow.render_artifact_id !== art.id) ||
-          (qaRow.source_document_hash && qaRow.source_document_hash !== art.source_document_hash)
+          qaRow.render_artifact_id !== art.id ||
+          qaRow.source_document_hash !== art.source_document_hash
         ) {
           hasDriftError = `QA approval snapshot drifted from candidate artifact on ${locale}/${v.artifact_kind}.`;
           continue;
@@ -1934,6 +1935,42 @@ export async function publishBusinessReportReleaseIsolated(
         "Simulated object storage read verification failure before atomic publish.",
         502,
       );
+    }
+    const evidenceIndex=prep.currentFact.facts.evidence_index;
+    // Revalidate protected evidence independently of the candidate files.
+    // A deleted source or a new privacy mask blocks release even when both
+    // candidate hashes remain unchanged. No storage fetch holds DB locks.
+    for (const ref of Array.isArray(evidenceIndex)?evidenceIndex:[]) {
+      const plans=await transaction(async db=>{
+        const reference={evidence_id:ref.evidence_id,original_sha256:ref.original_sha256,
+          media_kind:ref.media_kind,annotated_sha256:ref.latest_rendered_sha256,edit_version_id:ref.latest_edit_version_id};
+        const sources=await Promise.all((ref.latest_rendered_sha256?["display","download"] as const:["display"] as const)
+          .map(purpose=>reportMediaSource(db,prep.businessReport.org_id,prep.order.id,reference,purpose)));
+        const checks:Array<{plan:Awaited<ReturnType<typeof prepareStorageObjectReadPlan>>;sha:string}>=[];
+        for(const item of sources) {
+          if(item.objectId && !checks.some(c=>c.plan.storage_object_id===item.objectId)) {
+            checks.push({plan:await prepareStorageObjectReadPlan(db,item.objectId),sha:item.sha256});
+          }
+        }
+        return checks;
+      });
+      for(const {plan,sha} of plans) {
+        const digest=createHash("sha256");
+        if(plan.localBytes)digest.update(plan.localBytes);
+        else {
+          guard(plan.provider,"OBJECT_STORAGE_UNAVAILABLE","Missing evidence storage provider.",503);
+          const {body}=await plan.provider.getObjectStream(plan.object_key);
+          const reader=body.getReader();
+          try {
+            while(true) {
+              const chunk=await reader.read();
+              if(chunk.done)break;
+              digest.update(chunk.value);
+            }
+          } finally {reader.releaseLock();}
+        }
+        guard(digest.digest("hex")===sha,"REPORT_PUBLISH_STORAGE_VERIFY_FAILED","Frozen report media differs from reviewed evidence.",502);
+      }
     }
     for (const planItem of prep.readPlans) {
       const verified = await fetchAndVerifyStorageObjectBytesOutOfTx(planItem.storagePlan, {
@@ -2075,9 +2112,12 @@ export async function publishBusinessReportReleaseIsolated(
         );
         const activeReview = (
           await db.query<{ id: string }>(
-            `SELECT id FROM report_qa_reviews
-             WHERE id = $1 AND variant_id = $2 AND decision = 'approve' AND invalidated_at IS NULL`,
-            [planItem.qaReviewId, lockedVar.id],
+            `SELECT q.id FROM report_qa_reviews q
+             JOIN report_review_artifact_reads seen ON seen.render_artifact_id=q.render_artifact_id
+               AND seen.reviewer_id=q.reviewer_id AND seen.output_sha256=q.candidate_sha256
+             WHERE q.id=$1 AND q.variant_id=$2 AND q.decision='approve' AND q.invalidated_at IS NULL
+               AND q.render_artifact_id=$3 AND q.candidate_sha256=$4 FOR UPDATE OF q`,
+            [planItem.qaReviewId, lockedVar.id,planItem.artifact.id,lockedVar.candidate_sha256],
           )
         ).rows[0];
         guard(

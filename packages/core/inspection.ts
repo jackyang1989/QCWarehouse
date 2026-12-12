@@ -9,7 +9,7 @@ import sharp from "sharp";
 import { BRAND_ASSETS, BRAND_NAME, BRAND_UPPERCASE } from "./brand";
 import { z } from "zod";
 import { orderOperationNotes } from "./order-operation-notes";
-import type { DB } from "../db";
+import { pool, transaction, type DB } from "../db";
 import { audit, code, event, guard, hash, lock, one, organization, reportCode, resolveSampleCode, revision, role, uuid, type Actor } from "./common";
 import { attachEvidence } from "./intake";
 import { checkSchema, templateSchema } from "./orders";
@@ -1785,7 +1785,7 @@ async function reviewTarget(db:DB,actor:Actor,id:string,rev:number) {
   role(actor,"reviewer","super_admin");
   const first=await one(db,`select o.org_id from report_versions v join reports r on r.id=v.report_id join orders o on o.id=r.order_id where v.id=$1`,[id]);
   await lock(db,"org:"+first.org_id);
-  const v=await one(db,`select v.*,o.id order_id,o.state order_state,r.published_version from report_versions v join reports r on r.id=v.report_id
+  const v=await one(db,`select v.*,o.org_id,o.id order_id,o.state order_state,r.published_version from report_versions v join reports r on r.id=v.report_id
     join orders o on o.id=r.order_id where v.id=$1 for update of v,r,o`,[id]);
   revision(v.revision,rev);
   guard(v.state==="submitted"&&(v.snapshot.amends_version?v.snapshot.amends_version===v.published_version:v.order_state==="qa_review"),
@@ -1793,6 +1793,68 @@ async function reviewTarget(db:DB,actor:Actor,id:string,rev:number) {
   guard(v.created_by!==actor.id && v.snapshot.sections.every((s:{inspector_id:string})=>s.inspector_id!==actor.id),
     "SELF_REVIEW_FORBIDDEN","The reviewer must be independent.");
   return v;
+}
+function legacySnapshotDigest(v:Record<string,any>) {
+  return hash(JSON.stringify([v.report_id,v.version,v.amend_reason,v.snapshot]));
+}
+type LegacyCandidate = {
+  id:string; revision:number; pdf_sha256:string; snapshot_sha256:string;
+  page_count:number; renderer_version:string; pdf_bytes:Buffer; evidence_manifest: Record<string,string>;
+};
+function candidateInfo(c:LegacyCandidate) {
+  return {id:c.id,revision:c.revision,pdf_sha256:c.pdf_sha256,page_count:c.page_count};
+}
+async function legacyCandidate(db:DB,v:Record<string,any>,revision:number) {
+  const c=(await db.query<LegacyCandidate>(
+    "select * from legacy_report_candidates where version_id=$1 and revision=$2",[v.id,revision])).rows[0];
+  if(c)guard(c.snapshot_sha256===legacySnapshotDigest(v)&&hash(c.pdf_bytes)===c.pdf_sha256,
+    "REPORT_QA_DRIFT_DETECTED","Frozen report or candidate bytes changed. Do not publish.",409);
+  if(c) {
+    const ids=Object.keys(c.evidence_manifest);
+    if(ids.length) {
+      const verified=await db.query(`select m.id from media_assets m join private_files f on f.key=m.object_key
+        where m.id=any($1::uuid[]) and m.org_id=$2 and m.status='ready'
+          and encode(sha256(f.data),'hex')=($3::jsonb ->> m.id::text) for share of m,f`,
+        [ids,v.org_id,JSON.stringify(c.evidence_manifest)]);
+      guard(verified.rowCount===ids.length,"REPORT_QA_DRIFT_DETECTED","A reviewed original changed or became unavailable.",409);
+    }
+  }
+  return c;
+}
+export async function prepareReportCandidate(actor:Actor,id:string,rev:number) {
+  const prep=await transaction(async db=>{
+    const v=await reviewTarget(db,actor,id,rev);
+    const c=await legacyCandidate(db,v,rev);
+    return {v,c};
+  });
+  if(prep.c)return candidateInfo(prep.c);
+  // No transaction or order locks while decoding photos and building pages.
+  const v=prep.v;
+  const evidence:Record<string,string>={};
+  const bytes=await renderPDF(pool,v.org_id,v.snapshot,v.version,evidence,v.amend_reason);
+  const pageCount=(await PDFDocument.load(bytes)).getPageCount();
+  return transaction(async db=>{
+    const current=await reviewTarget(db,actor,id,rev);
+    guard(legacySnapshotDigest(v)===legacySnapshotDigest(current),
+      "REPORT_QA_DRIFT_DETECTED","The submission changed during rendering.",409);
+    const existing=await legacyCandidate(db,current,rev);
+    if(existing)return candidateInfo(existing);
+    const candidate=await one<LegacyCandidate>(db,`insert into legacy_report_candidates
+      (id,version_id,revision,snapshot_sha256,pdf_sha256,pdf_bytes,page_count,renderer_version,prepared_by,evidence_manifest)
+      values($1,$2,$3,$4,$5,$6,$7,'pdf-lib-v3-reviewed',$8,$9) returning *`,
+      [uuid(),id,rev,legacySnapshotDigest(current),hash(bytes),bytes,pageCount,actor.id,JSON.stringify(evidence)]);
+    await audit(db,actor,"prepare_report_candidate","report_versions",id,candidateInfo(candidate));
+    return candidateInfo(candidate);
+  });
+}
+export async function readReportCandidate(db:DB,actor:Actor,id:string,rev:number) {
+  const v=await reviewTarget(db,actor,id,rev);
+  const c=await legacyCandidate(db,v,rev);
+  guard(c,"REPORT_UNAVAILABLE","Prepare the candidate before opening it.",409);
+  await db.query(`insert into legacy_report_candidate_reads(candidate_id,reviewer_id)
+    values($1,$2) on conflict do nothing`,[c.id,actor.id]);
+  await audit(db,actor,"open_report_candidate","report_versions",id,candidateInfo(c));
+  return {data:c.pdf_bytes,mime:"application/pdf"};
 }
 export async function approveReport(db:DB,actor:Actor,id:string,rev:number,checklist:string[]) {
   const v=await reviewTarget(db,actor,id,rev);
@@ -1810,9 +1872,14 @@ export async function approveReport(db:DB,actor:Actor,id:string,rev:number,check
         "Customer-facing report observations, annotations, and reasons must be reviewed in English before approval.",422);
     }
   }
-  await db.query("update report_versions set state='qa_approved',reviewed_by=$2,reviewed_at=now(),revision=revision+1 where id=$1",[id,actor.id]);
+  const c=await legacyCandidate(db,v,rev);
+  guard(c && checklist.includes("pdf_sha256:"+c.pdf_sha256) && checklist.includes("pages_reviewed:"+c.page_count)
+    && (await db.query("select 1 from legacy_report_candidate_reads where candidate_id=$1 and reviewer_id=$2",[c.id,actor.id])).rowCount,
+    "REPORT_UNAVAILABLE","Open the current candidate PDF and confirm every page before approval.",409);
+  await db.query(`update report_versions set state='qa_approved',reviewed_by=$2,reviewed_at=now(),revision=revision+1,
+    pdf_sha256=$3,renderer_version=$4 where id=$1`,[id,actor.id,c.pdf_sha256,c.renderer_version]);
   await event(db,"report.render",{version_id:id});
-  await audit(db,actor,"approve_report","report_versions",id);
+  await audit(db,actor,"approve_report","report_versions",id,candidateInfo(c));
   return {id,version:v.version,state:"qa_approved"};
 }
 
@@ -1922,11 +1989,14 @@ export async function staffReport(db:DB,actor:Actor,id:string) {
     r.published_version,o.id order_id,o.public_no,o.customer_notes,crp.receiving_code,
     (select ae.after->>'reason' from audit_events ae where ae.entity_id=v.id and ae.entity_type='report_versions'
       and ae.action='return_report' order by ae.at desc,ae.id desc limit 1) review_feedback,
+    (select jsonb_build_object('id',c.id,'pdf_sha256',c.pdf_sha256,'page_count',c.page_count,
+      'opened',exists(select 1 from legacy_report_candidate_reads cr where cr.candidate_id=c.id and cr.reviewer_id=$2))
+      from legacy_report_candidates c where c.version_id=v.id and c.revision=v.revision and v.state='submitted') candidate,
     base.snapshot base_snapshot
     from report_versions v join reports r on r.id=v.report_id join orders o on o.id=r.order_id
     left join customer_receiving_profiles crp on crp.org_id=o.org_id
     left join report_versions base on base.report_id=r.id and base.version=(v.snapshot->>'amends_version')::int
-    where v.id=$1`,[id]);
+    where v.id=$1`,[id,actor.id]);
   const templates=(await db.query("select id,content from template_versions where id=any($1::uuid[])",
     [version.snapshot.sections.map((section:{template_version_id:string})=>section.template_version_id)])).rows;
   const orderLines=(await db.query(`select l.id,l.options,l.attributes,so.title,
@@ -2091,7 +2161,7 @@ type Snapshot={
     results:ReportResult[];
   }[];
 };
-async function renderPDF(db:DB,org:string,snapshot:Snapshot,version:number,amendReason?:string) {
+async function renderPDF(db:Pick<DB,"query">,org:string,snapshot:Snapshot,version:number,manifest:Record<string,string>,amendReason?:string) {
   const doc=await PDFDocument.create(),font=await doc.embedFont(StandardFonts.Helvetica),bold=await doc.embedFont(StandardFonts.HelveticaBold);
   doc.setTitle(`${BRAND_NAME} ${snapshot.report_no}`);
   const pages:ReturnType<typeof doc.addPage>[]=[];
@@ -2135,9 +2205,10 @@ async function renderPDF(db:DB,org:string,snapshot:Snapshot,version:number,amend
     let image=images.get(cacheKey);
     if(!image) {
       const file=(await db.query<{data:Buffer}>(`select f.data from media_assets m join private_files f on f.key=m.object_key
-        where m.id=$1 and m.org_id=$2 and m.kind='shot' and m.status='ready'
+        where m.id=$1 and m.org_id=$2 and m.kind in ('shot','commercial_photo') and m.status='ready'
           and (m.result_id is not null or m.shot_code is not null or m.point_code is not null)`,[id,org])).rows[0];
-      if(!file) return;
+      guard(file,"REPORT_FACTS_INCOMPLETE","A required photograph is unavailable. Recover the original before rendering.",409);
+      manifest[id]=hash(file.data);
       const resized=await sharp(file.data).resize({width:640,height:480,fit:"inside",withoutEnlargement:true}).jpeg({quality:80}).toBuffer({resolveWithObject:true});
       let preview=resized.data;
       if(annotations?.length) {
@@ -2403,7 +2474,7 @@ export const APPAREL_SUBCATEGORY_TEMPLATES = {
 export async function publishReport(db:DB,id:string) {
   const first=await one(db,`select o.org_id from report_versions v join reports r on r.id=v.report_id join orders o on o.id=r.order_id where v.id=$1`,[id]);
   await lock(db,"org:"+first.org_id);
-  const v=await one(db,`select v.*,o.id order_id,o.state order_state,o.submission_snapshot, r.published_version
+  const v=await one(db,`select v.*,o.org_id,o.id order_id,o.state order_state,o.submission_snapshot, r.published_version
     from report_versions v join reports r on r.id=v.report_id join orders o on o.id=r.order_id where v.id=$1 for update of v,r,o`,[id]);
   if(v.state!=="qa_approved")return;
   const amendment=v.snapshot.amends_version!==undefined;
@@ -2411,15 +2482,21 @@ export async function publishReport(db:DB,id:string) {
   else if(v.order_state==="cancelled"||v.snapshot.quote_id!==v.submission_snapshot?.quote_id)return;
   guard((amendment||v.order_state==="qa_review") && !(await db.query("select 1 from order_blocks where order_id=$1 and resolved_at is null",[v.order_id])).rowCount,
     "REPORT_BLOCKED","Report is temporarily blocked.");
-  const bytes=await renderPDF(db,first.org_id,v.snapshot,v.version,v.amend_reason);
+  const c=await legacyCandidate(db,v,v.revision-1);
+  if(!c && !v.pdf_sha256) {
+    // Pre-migration approvals had no reviewable PDF. Return only an affected
+    // pending version to review; never regenerate or mutate historical bytes.
+    await db.query("update report_versions set state='submitted',revision=revision+1,reviewed_by=null,reviewed_at=null where id=$1",[id]);
+    await audit(db,null,"report_candidate_review_required","report_versions",id,{previous_reviewer:v.reviewed_by});
+    return;
+  }
+  guard(c && c.pdf_sha256===v.pdf_sha256 && c.renderer_version===v.renderer_version
+    && (await db.query("select 1 from legacy_report_candidate_reads where candidate_id=$1 and reviewer_id=$2",[c.id,v.reviewed_by])).rowCount,
+    "REPORT_QA_DRIFT_DETECTED","Only independently reviewed candidate bytes can be published.",409);
   const key="reports/"+id+".pdf";
-  await db.query(
-    `insert into private_files(key,data,mime) values($1,$2,'application/pdf')
-     on conflict(key) do update set data=excluded.data,mime=excluded.mime`,
-    [key,bytes]
-  );
+  await db.query("insert into private_files(key,data,mime) values($1,$2,'application/pdf')",[key,c.pdf_bytes]);
   if(v.published_version) await db.query("update report_versions set state='superseded' where report_id=$1 and version=$2 and state='published'",[v.report_id,v.published_version]);
-  await db.query(`update report_versions set state='published',pdf_key=$2,pdf_sha256=$3,renderer_version='pdf-lib-v2',published_at=now(),revision=revision+1 where id=$1`,[id,key,hash(bytes)]);
+  await db.query(`update report_versions set state='published',pdf_key=$2,pdf_sha256=$3,published_at=now(),revision=revision+1 where id=$1`,[id,key,c.pdf_sha256]);
   await db.query("update reports set published_version=$2,current_version=$2 where id=$1",[v.report_id,v.version]);
   if(!amendment) {
     await db.query(`update inspection_tasks t set state='QA_APPROVED',revision=t.revision+1 from order_lines l
@@ -2437,7 +2514,7 @@ export async function publishReport(db:DB,id:string) {
       [v.order_id,freeDays]
     );
   }
-  await audit(db,null,"publish_report","report_versions",id);
+  await audit(db,null,"publish_report","report_versions",id,candidateInfo(c));
   await event(db,amendment?"report.amended":"report.published",{order_id:v.order_id,version:v.version});
 }
 export async function readReport(db:DB,actor:Actor,orderId:string,version?:number) {

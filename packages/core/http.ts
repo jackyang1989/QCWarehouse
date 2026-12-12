@@ -122,7 +122,7 @@ import {
   runGlobalConfigConsistencyVerification,
   saveGovernedConfigKey,
 } from "./global-config-inventory";
-import { amendReport, amendReportInput, approveReport, checkTaskCompleteness, createReportDispute, editReportRevision, findInspectionTaskByScan, readReport, recordResults, recordTaskShot, recordTaskStep, reportDesk, returnReport, revisionChanges, staffReport, startTask, submitReport, submitReportRevision, submitTask, taskDetail, translateReportCandidate } from "./inspection";
+import { amendReport, amendReportInput, approveReport, checkTaskCompleteness, createReportDispute, editReportRevision, findInspectionTaskByScan, prepareReportCandidate, readReportCandidate, readReport, recordResults, recordTaskShot, recordTaskStep, reportDesk, returnReport, revisionChanges, staffReport, startTask, submitReport, submitReportRevision, submitTask, taskDetail, translateReportCandidate } from "./inspection";
 import {
   autosaveWorkbenchMeasurements,
   autosaveWorkbenchSchema,
@@ -497,6 +497,7 @@ import {
   downloadPublicSampleReportFileIsolated,
   exportCustomerBusinessReportCsv,
   getCustomerBusinessReportDetail,
+  readPublishedReportEvidence,
   getPublishedReportVideo,
   listBusinessReportShares,
   listCustomerBusinessReports,
@@ -1361,6 +1362,21 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="GET"&&path==="/staff/reports") {
     const order=z.string().regex(/^QW-?[A-Z0-9]{4,16}$/).nullable().parse(url.searchParams.get("order"));
     return json(await transaction(db=>reportDesk(db,actorRequired(actor),order)));
+  }
+  const candidateRoute=path.match(/^\/staff\/reports\/([a-f0-9-]{36})\/(prepare-candidate|candidate-pdf)$/i);
+  if(candidateRoute && method==="POST" && candidateRoute[2]==="prepare-candidate") {
+    csrf(req);
+    const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key"));
+    const body=z.object({revision:revSchema}).strict().parse(await input(req));
+    return json(await runIdempotentExternal(a.id+":"+path,key,body,
+      ()=>prepareReportCandidate(a,idSchema.parse(candidateRoute[1]),body.revision)));
+  }
+  if(candidateRoute && method==="GET" && candidateRoute[2]==="candidate-pdf") {
+    const rev=z.coerce.number().int().positive().parse(url.searchParams.get("revision"));
+    const response=binary(await transaction(db=>readReportCandidate(db,actorRequired(actor),idSchema.parse(candidateRoute[1]),rev)));
+    response.headers.set("Content-Disposition",'inline; filename="review-candidate.pdf"');
+    response.headers.set("Cache-Control","private, no-store");
+    return response;
   }
   const revisionRoute=path.match(/^\/staff\/reports\/([a-f0-9-]{36})(?:\/(amend|submit-revision))?$/i);
   if(revisionRoute) {
@@ -5138,6 +5154,16 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const custBizReportRoute=path.match(/^\/me\/business-reports\/([a-f0-9-]{36})$/i);
   if(custBizReportRoute && method==="GET") {
     return json(await transaction(db=>getCustomerBusinessReportDetail(db,actorRequired(actor),idSchema.parse(custBizReportRoute[1]))));
+  }
+  const reportEvidence=path.match(/^\/me\/report-facts\/([a-f0-9-]{36})\/evidence\/([a-f0-9-]{36})$/i);
+  if(reportEvidence && method==="GET") {
+    const a=actorRequired(actor);
+    const source=await readPublishedReportEvidence(a,idSchema.parse(reportEvidence[1]),idSchema.parse(reportEvidence[2]));
+    const response=source.objectId ? await streamPrivateObjectResponse(a,source.objectId,req.headers.get("range"))
+      : binary({data:source.local!,mime:source.mime});
+    response.headers.set("Cache-Control","private, no-store");
+    response.headers.set("X-Content-Type-Options","nosniff");
+    return response;
   }
   const reportVideo=path.match(/^\/me\/business-reports\/([a-f0-9-]{36})\/videos\/([a-f0-9-]{36})$/i);
   if(reportVideo && method==="GET") {

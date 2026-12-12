@@ -1,3 +1,4 @@
+import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
@@ -330,7 +331,7 @@ async function createAndPublishOrderReport(args: {
   for (const v of variantsRes.body.variants as Array<{ id: string }>) {
     await reviewerA.client.fetch(
       `/staff/reports/variants/${v.id}/qa-review`,
-      { decision: "approve", comment: `QA approved ${args.tag}` },
+      { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve", note: `QA approved ${args.tag}` },
       "POST",
       200,
     );
@@ -591,7 +592,7 @@ test("T60-1: Open platform-error correction case, SoD/MFA revocation, share & do
     (v) => v.fact_version_id === String(ordASubmitV2.body.fact_version.id),
   );
   for (const v of ordAV2Variants) {
-    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve", comment: "Approve OrdA v2" }, "POST", 200);
+    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve", comment: "Approve OrdA v2" }, "POST", 200);
   }
   const ordAPubV2 = await reviewerA.client.fetch(
     `/staff/reports/business/${ordA.reportId}/publish-release`,
@@ -829,7 +830,7 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   assert(v2Variants.length > 0);
   for (const v of v2Variants) {
     if (v.qa_status !== "approved") {
-      await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve", comment: "QA approved v2" }, "POST", 200);
+      await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve", comment: "QA approved v2" }, "POST", 200);
     }
   }
   const pubV2 = await reviewerA.client.fetch(

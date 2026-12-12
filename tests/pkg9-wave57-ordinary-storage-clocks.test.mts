@@ -1,3 +1,4 @@
+import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
@@ -470,7 +471,7 @@ test("T57-1 (STG-01 · Policy Snapshot SoD, Historical 30d Promise Lock, Golden 
     await executeReportRenderJobIsolated(rj.job.id, { workerId: "worker:w57-t1" });
   }
   for (const v of sub1.body.variants as Array<{ id: string }>) {
-    await reviewerStaff.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve" }, "POST", 200);
+    await reviewerStaff.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerStaff.client, v.id), decision: "approve" }, "POST", 200);
   }
   await reviewerStaff.client.fetch(
     `/staff/reports/business/${histReportId}/publish-release`,
@@ -512,7 +513,7 @@ test("T57-1 (STG-01 · Policy Snapshot SoD, Historical 30d Promise Lock, Golden 
     await executeReportRenderJobIsolated(rj.job.id, { workerId: "worker:w57-amend" });
   }
   for (const v of amendSub.body.variants as Array<{ id: string }>) {
-    await reviewerStaff.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve" }, "POST", 200);
+    await reviewerStaff.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerStaff.client, v.id), decision: "approve" }, "POST", 200);
   }
   await reviewerStaff.client.fetch(`/staff/reports/business/${histReportId}/publish-release`, { release_kind: "amendment" }, "POST", 200);
 
@@ -631,7 +632,7 @@ test("T57-2 (STG-02 · Unknown-Owner Guard, Waiting->PostReport Switch, Non-Refr
     await executeReportRenderJobIsolated(rj.job.id, { workerId: "worker:w57-wait" });
   }
   for (const v of wSub.body.variants as Array<{ id: string }>) {
-    await reviewerStaff.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve" }, "POST", 200);
+    await reviewerStaff.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerStaff.client, v.id), decision: "approve" }, "POST", 200);
   }
   await reviewerStaff.client.fetch(
     `/staff/reports/business/${wSub.body.business_report.id}/publish-release`,
@@ -927,7 +928,7 @@ test("T57-5 (Audit Remediations · Overdue Waiting Switch, Uninspected Exclusion
     await executeReportRenderJobIsolated(rj.job.id, { workerId: "worker:w57-t5" });
   }
   for (const v of rSub.body.variants as Array<{ id: string }>) {
-    await reviewerStaff.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve" }, "POST", 200);
+    await reviewerStaff.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerStaff.client, v.id), decision: "approve" }, "POST", 200);
   }
   await reviewerStaff.client.fetch(
     `/staff/reports/business/${rSub.body.business_report.id}/publish-release`,

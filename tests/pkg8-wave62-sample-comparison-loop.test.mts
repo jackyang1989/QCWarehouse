@@ -1,3 +1,5 @@
+import { reportPhoto } from "./_helpers/report-photo";
+import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -623,10 +625,12 @@ test("T62-1 (32-F): Complete 3-sample compare E2E lifecycle -> delivery -> QR ve
   });
 
   const sbsMediaId = randomUUID();
+  const sbsMediaIdPhoto = await reportPhoto("Side by side",{comparison:true});
+  await pool.query("INSERT INTO private_files(key,data,mime) VALUES($1,$2,'image/jpeg')",[`w62/sbs-${sbsMediaId}.jpg`,sbsMediaIdPhoto.bytes]);
   await pool.query(
     `INSERT INTO media_assets (id, org_id, order_id, task_id, kind, object_key, mime, size_bytes, sha256, status, uploaded_by)
-     VALUES ($1,$2,$3,$4,'shot',$5,'image/jpeg',2048,$6,'ready',$7)`,
-    [sbsMediaId, custA.orgId, cmp3.orderId, taskId, `w62/sbs-${sbsMediaId}.jpg`, sha256(sbsMediaId), inspectorA.userId],
+     VALUES ($1,$2,$3,$4,'shot',$5,'image/jpeg',$8,$6,'ready',$7)`,
+    [sbsMediaId, custA.orgId, cmp3.orderId, taskId, `w62/sbs-${sbsMediaId}.jpg`, sbsMediaIdPhoto.digest, inspectorA.userId,sbsMediaIdPhoto.bytes.length],
   );
   await inspectorA.client.fetch(
     `/staff/inspection-tasks/${taskId}/compare/evidence`,
@@ -669,7 +673,7 @@ test("T62-1 (32-F): Complete 3-sample compare E2E lifecycle -> delivery -> QR ve
   for (const v of frozen.body.variants as Array<{ id: string }>) {
     const job = await inspectorA.client.fetch(`/staff/reports/variants/${v.id}/render-jobs`, {}, "POST", 201);
     await inspectorA.client.fetch(`/staff/reports/render-jobs/${job.body.job.id}/execute`, {}, "POST", 200);
-    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve", note: "QA pass" });
+    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve", note: "QA pass" });
     variantIds.push(v.id);
   }
 
@@ -806,10 +810,12 @@ test("T62-3 (T47/T48): Commerce-cart 3-to-2 exception conversion & independent R
     comparability_status: "comparable",
   });
   const sbsId = randomUUID();
+  const sbsIdPhoto = await reportPhoto("Side by side",{comparison:true});
+  await pool.query("INSERT INTO private_files(key,data,mime) VALUES($1,$2,'image/jpeg')",[`w62/sbs2-${sbsId}.jpg`,sbsIdPhoto.bytes]);
   await pool.query(
     `INSERT INTO media_assets (id, org_id, order_id, task_id, kind, object_key, mime, size_bytes, sha256, status, uploaded_by)
-     VALUES ($1,$2,$3,$4,'shot',$5,'image/jpeg',1024,$6,'ready',$7)`,
-    [sbsId, custA.orgId, cmp3to2.orderId, taskId, `w62/sbs2-${sbsId}.jpg`, sha256(sbsId), inspectorA.userId],
+     VALUES ($1,$2,$3,$4,'shot',$5,'image/jpeg',$8,$6,'ready',$7)`,
+    [sbsId, custA.orgId, cmp3to2.orderId, taskId, `w62/sbs2-${sbsId}.jpg`, sbsIdPhoto.digest, inspectorA.userId,sbsIdPhoto.bytes.length],
   );
   // Submit Chinese-only side-by-side summary, then translate via comparison_evidence:<id>:diff_summary (P1-2 check)
   const evRes = await inspectorA.client.fetch(
@@ -839,7 +845,7 @@ test("T62-3 (T47/T48): Commerce-cart 3-to-2 exception conversion & independent R
     });
     const j = await inspectorA.client.fetch(`/staff/reports/variants/${v.id}/render-jobs`, {}, "POST", 201);
     await inspectorA.client.fetch(`/staff/reports/render-jobs/${j.body.job.id}/execute`, {}, "POST", 200);
-    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve" });
+    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve" });
   }
   const pub2 = await reviewerA.client.fetch(`/staff/reports/business/${fr2.body.business_report.id}/publish-release`, {}, "POST", 200);
   const enHtml2 = pub2.body.release.published_variants_manifest.find(
@@ -982,10 +988,12 @@ test("T62-4 (§07/T05/Z15 Guards): Cross-category block, missing-member block, m
 
   // Now attach side-by-side evidence -> re-freeze -> render -> QA approve -> publish -> verify natural-size-variance disclaimer appears in PDF without misclassifying as defect
   const sbsSizeId = randomUUID();
+  const sbsSizeIdPhoto = await reportPhoto("Side by side",{comparison:true});
+  await pool.query("INSERT INTO private_files(key,data,mime) VALUES($1,$2,'image/jpeg')",[`w62/sbs-sz-${sbsSizeId}.jpg`,sbsSizeIdPhoto.bytes]);
   await pool.query(
     `INSERT INTO media_assets (id, org_id, order_id, task_id, kind, object_key, mime, size_bytes, sha256, status, uploaded_by)
-     VALUES ($1,$2,$3,$4,'shot',$5,'image/jpeg',1024,$6,'ready',$7)`,
-    [sbsSizeId, custA.orgId, cmpSize.orderId, taskId, `w62/sbs-sz-${sbsSizeId}.jpg`, sha256(sbsSizeId), inspectorA.userId],
+     VALUES ($1,$2,$3,$4,'shot',$5,'image/jpeg',$8,$6,'ready',$7)`,
+    [sbsSizeId, custA.orgId, cmpSize.orderId, taskId, `w62/sbs-sz-${sbsSizeId}.jpg`, sbsSizeIdPhoto.digest, inspectorA.userId,sbsSizeIdPhoto.bytes.length],
   );
   await inspectorA.client.fetch(
     `/staff/inspection-tasks/${taskId}/compare/evidence`,
@@ -1009,7 +1017,7 @@ test("T62-4 (§07/T05/Z15 Guards): Cross-category block, missing-member block, m
   for (const v of fWithEv.body.variants as Array<{ id: string }>) {
     const j = await inspectorA.client.fetch(`/staff/reports/variants/${v.id}/render-jobs`, {}, "POST", 201);
     await inspectorA.client.fetch(`/staff/reports/render-jobs/${j.body.job.id}/execute`, {}, "POST", 200);
-    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve" });
+    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve" });
   }
   const pubSize = await reviewerA.client.fetch(`/staff/reports/business/${fWithEv.body.business_report.id}/publish-release`, {}, "POST", 200);
   const enSizeArt = pubSize.body.release.published_variants_manifest.find(

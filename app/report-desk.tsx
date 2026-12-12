@@ -6,7 +6,7 @@ import { useSearchParams } from "next/navigation";
 import { Action, checked, CodeButton, Empty, ErrorBlock, Field, Form, MediaButton, Panel, request, Select, StaffObjectDrawer, type StaffObjectTarget, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
 import { ReportFactsPanel } from "./report-facts-panel";
 
-const states:Record<string,string>={draft:"修订草稿",submitted:"待独立复核",qa_approved:"待生成 PDF",published:"已发布",superseded:"历史版本"};
+const states:Record<string,string>={draft:"修订草稿",submitted:"待独立复核",qa_approved:"已审核，待发布",published:"已发布",superseded:"历史版本"};
 export function ReportDesk({actor}:{actor?:Row}={}) {
   const query=useSearchParams().get("order")?.trim().toUpperCase()??"";
   const [stateFilter,setStateFilter]=useState<"all"|"submitted"|"qa_approved"|"published"|"draft">("all");
@@ -99,6 +99,11 @@ export function StaffReport({id,actor}:{id:string;actor:Row}) {
   const [drawer,setDrawer]=useState<StaffObjectTarget|null>(null);
   const [drafts,setDrafts]=useState<Record<string,DraftTranslationEntry>>({});
   const [batchSavedNotice,setBatchSavedNotice]=useState<string>("");
+  useEffect(()=>{
+    if(!data?.candidate || data.candidate.opened)return;
+    window.addEventListener("focus",reload);
+    return ()=>window.removeEventListener("focus",reload);
+  },[data?.candidate,reload]);
   const editing=data?.state==="draft"&&data.snapshot.amends_version&&data.created_by===actor.id;
   const hasReviewRole=actor.roles.some((r:string)=>r==="reviewer"||r==="super_admin");
   const isSelfReview=Boolean(data&&(data.created_by===actor.id||data.snapshot.sections.some((s:Row)=>s.inspector_id===actor.id)));
@@ -376,13 +381,25 @@ export function StaffReport({id,actor}:{id:string;actor:Row}) {
         await request("/staff/reports/"+id+"/submit-revision","POST",{revision:data.revision});reload();
       }}>提交修订</Action></Panel>}
       {canReview&&<Panel title="独立复核">
-        <Form label="批准并生成新版 PDF" run={async fields=>{
-          if(!checked(fields,"language")||!checked(fields,"evidence"))throw new Error("请核对英文内容和证据。");
-          await request("/staff/reports/"+id+"/approve","POST",{revision:data.revision,checklist:["reviewed_en","evidence_checked"]});reload();
-        }}>
-          <label className="check"><input name="language" type="checkbox" required/>已核对客户可见英文、单位和修订差异</label>
-          <label className="check"><input name="evidence" type="checkbox" required/>已核对证据和委托范围</label>
-        </Form>
+        {!data.candidate?<><p>先完成英文校对，再生成仅供内部复核的 PDF。修改后须重新生成并逐页核对。</p>
+          <Action primary run={async()=>{
+            await request("/staff/reports/"+id+"/prepare-candidate","POST",{revision:data.revision});reload();
+          }}>生成候选 PDF（不发布）</Action></>:<>
+          <p>候选 PDF · {data.candidate.page_count} 页 · SHA-256 <code style={{overflowWrap:"anywhere"}}>{data.candidate.pdf_sha256}</code></p>
+          <a className="button" href={"/api/v1/staff/reports/"+id+"/candidate-pdf?revision="+data.revision}
+            target="_blank" rel="noopener noreferrer">打开候选 PDF 并逐页查看 ↗</a>
+          {!data.candidate.opened&&<button type="button" className="button sm" onClick={reload}>刷新查阅状态</button>}
+          {data.candidate.opened&&<Form key={data.candidate.pdf_sha256} label="批准并发布已审原件" run={async fields=>{
+            if(!checked(fields,"language")||!checked(fields,"evidence")||!checked(fields,"pages"))throw new Error("请逐页核对 PDF、英文内容和证据。");
+            await request("/staff/reports/"+id+"/approve","POST",{revision:data.revision,checklist:[
+              "reviewed_en","evidence_checked","pdf_sha256:"+data.candidate.pdf_sha256,"pages_reviewed:"+data.candidate.page_count,
+            ]});reload();
+          }}>
+            <label className="check"><input name="pages" type="checkbox" required/>已逐页核对全部 {data.candidate.page_count} 页，文字、图片和表格无缺失</label>
+            <label className="check"><input name="language" type="checkbox" required/>已核对客户可见英文、单位和修订差异</label>
+            <label className="check"><input name="evidence" type="checkbox" required/>已核对证据和委托范围</label>
+          </Form>}
+        </>}
         {canReject?(
           <Form label="记录原因并退回" run={async fields=>{
             await request("/staff/reports/"+id+"/reject","POST",{revision:data.revision,reason:text(fields,"reason")});reload();
@@ -396,7 +413,7 @@ export function StaffReport({id,actor}:{id:string;actor:Row}) {
           location.assign("/wh/review/"+draft.id);
         }}><label>修订原因<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>
       </Panel>}
-      {data.state==="qa_approved"&&<Empty>等待后台生成并校验 PDF。生成成功后客户可以查看新版本。</Empty>}
+      {data.state==="qa_approved"&&<Empty>正在核对已审 PDF 的 SHA-256。校验成功后按审核原件发布，不会重新生成。</Empty>}
       <ReportFactsPanel orderId={data.order_id} actor={actor} />
     </>}
     <button type="button" onClick={reload}>刷新报告状态</button>

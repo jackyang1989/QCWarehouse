@@ -818,37 +818,22 @@ test("T53-4 (Idempotent Render Jobs, Lease, Failure Stage Retry & QA/Publish SoD
   assert.equal(compRes.body.variant.qa_status, "pending_qa");
   assert.equal(compRes.body.variant.page_count, 6);
 
-  // SoD: inspectorA (who requested the variant) cannot QA-approve it; independent reviewerA approves & publishes
+  // SoD: inspectorA (who requested the variant) cannot QA-approve it; an independent reviewer still needs real rendered bytes
   await inspectorA.client.fetch(
     `/staff/reports/variants/${piEnPdfVariantId}/qa-review`,
     { decision: "approve" },
     "POST",
     403,
   );
-  const qaOk = await reviewerA.client.fetch(
-    `/staff/reports/variants/${piEnPdfVariantId}/qa-review`,
-    { decision: "approve", note: "Verified en-US PDF layout and facts" },
-    "POST",
-    200,
-  );
-  assert.equal(qaOk.body.qa_status, "qa_approved");
-
-  const pubOk = await reviewerA.client.fetch(
-    `/staff/reports/variants/${piEnPdfVariantId}/publish`,
-    {},
-    "POST",
-    200,
-  );
-  assert.equal(pubOk.body.published_sha256, pdfSha);
-
-  // Published variant is immutable via API (409 REPORT_VARIANT_IMMUTABLE)
-  const mutPub = await inspectorA.client.fetch(
-    `/staff/reports/variants/${piEnPdfVariantId}/translations`,
-    { translations: [] },
-    "POST",
-    409,
-  );
-  assert.equal(mutPub.body.error.code, "REPORT_VARIANT_IMMUTABLE");
+  // The manual completion fixture has a hash, but no independently generated
+  // render artifact or reviewed bytes. Real release immutability is tested in T54-5.
+  const missing = await reviewerA.client.fetch(`/staff/reports/variants/${piEnPdfVariantId}/qa-review`,
+    {decision:"approve",candidate_sha256:pdfSha},"POST",409);
+  assert.equal(missing.body.error.code,"REPORT_FACTS_INCOMPLETE");
+  const denied = await reviewerA.client.fetch(`/staff/reports/variants/${piEnPdfVariantId}/publish`,{},"POST",409);
+  assert.equal(denied.body.error.code,"REPORT_LOCALE_QA_INCOMPLETE");
+  const pending=await pool.query("SELECT published_at,published_sha256,qa_status FROM report_language_variants WHERE id=$1",[piEnPdfVariantId]);
+  assert.deepEqual(pending.rows,[{published_at:null,published_sha256:null,qa_status:"pending_qa"}]);
 });
 
 test("T53-5 (061 DB-Level Immutability Triggers & SoD Check): blocks DELETE/UPDATE on frozen facts, published variants & terminal render jobs", async () => {
@@ -861,7 +846,7 @@ test("T53-5 (061 DB-Level Immutability Triggers & SoD Check): blocks DELETE/UPDA
     (err: any) => err?.code === "55000",
   );
   await assert.rejects(
-    pool.query(`UPDATE report_language_variants SET qa_status = 'qa_returned' WHERE id = $1`, [piEnPdfVariantId]),
+    pool.query(`UPDATE report_language_variants SET published_at=now(),published_sha256=candidate_sha256,published_storage_object_id=candidate_storage_object_id,qa_status='qa_approved',qa_reviewed_by=$2,qa_reviewed_at=now() WHERE id = $1`, [piEnPdfVariantId,reviewerA.userId]),
     (err: any) => err?.code === "55000",
   );
   await assert.rejects(

@@ -1,3 +1,4 @@
+import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -775,7 +776,7 @@ test("T64-1 (32-H / W06 / Z16): Active paid benchmark -> $10+$8x5 match order ->
   for (const v of frozen.body.variants as Array<{ id: string }>) {
     const job = await inspectorA.client.fetch(`/staff/reports/variants/${v.id}/render-jobs`, {}, "POST", 201);
     await inspectorA.client.fetch(`/staff/reports/render-jobs/${job.body.job.id}/execute`, {}, "POST", 200);
-    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve", note: "QA pass W64" });
+    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve", note: "QA pass W64" });
   }
   const pubRes = await reviewerA.client.fetch(`/staff/reports/business/${brId}/publish-release`, {}, "POST", 200);
   assert.equal(pubRes.body.already_published, false);
@@ -1057,7 +1058,7 @@ test("T64-3 (T109): Active reservation blocks replace/retire/retrieve with 409 B
   for (const v of frozen.body.variants as Array<{ id: string }>) {
     const job = await inspectorA.client.fetch(`/staff/reports/variants/${v.id}/render-jobs`, {}, "POST", 201);
     await inspectorA.client.fetch(`/staff/reports/render-jobs/${job.body.job.id}/execute`, {}, "POST", 200);
-    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve", note: "QA pass T3" });
+    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve", note: "QA pass T3" });
   }
   const pubRes = await reviewerA.client.fetch(`/staff/reports/business/${brId}/publish-release`, {}, "POST", 200);
   const pdfArtId = pubRes.body.release.published_variants_manifest.find(
@@ -1125,7 +1126,7 @@ test("T64-4: Opening report correction on source benchmark order freezes benchma
   for (const srcVariant of srcFreeze.body.variants as Array<{ id: string }>) {
     const srcJob = await inspectorA.client.fetch(`/staff/reports/variants/${srcVariant.id}/render-jobs`, {}, "POST", 201);
     await inspectorA.client.fetch(`/staff/reports/render-jobs/${srcJob.body.job.id}/execute`, {}, "POST", 200);
-    await reviewerA.client.fetch(`/staff/reports/variants/${srcVariant.id}/qa-review`, { decision: "approve", note: "Approve source order report" });
+    await reviewerA.client.fetch(`/staff/reports/variants/${srcVariant.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, srcVariant.id), decision: "approve", note: "Approve source order report" });
   }
   await reviewerA.client.fetch(`/staff/reports/business/${srcBrId}/publish-release`, {}, "POST", 200);
 
@@ -1248,7 +1249,7 @@ test("T64-5: Zero-benchmark freeze rejected with 409 GOLDEN_BENCHMARK_REQUIRED, 
   for (const v of frIso1.body.variants as Array<{ id: string }>) {
     const j = await inspectorA.client.fetch(`/staff/reports/variants/${v.id}/render-jobs`, {}, "POST", 201);
     await inspectorA.client.fetch(`/staff/reports/render-jobs/${j.body.job.id}/execute`, {}, "POST", 200);
-    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { decision: "approve", note: "QA iso1" });
+    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve", note: "QA iso1" });
   }
   await reviewerA.client.fetch(`/staff/reports/business/${frIso1.body.business_report.id}/publish-release`, {}, "POST", 200);
 

@@ -3,7 +3,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import fontkit from "@pdf-lib/fontkit";
-import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
+import { PDFDocument, PDFString, StandardFonts, rgb, beginText, endText, setFillingColor, setFontAndSize, setTextMatrix, showText, type PDFName, type PDFFont, type PDFPage } from "pdf-lib";
+import sharp from "sharp";
+import { wordAlignReportFont } from "./report-font";
+import { BRAND_ASSETS } from "./brand";
+import { reportMediaSource } from "./report-evidence";
+import { validateAndSanitizeSvg } from "./svg-sanitizer";
+import type { MeasurementSvgView, MeasurementPoint } from "./measurement-templates";
 import { z } from "zod";
 import { pool, transaction, type DB } from "../db";
 import { audit, guard, lock, one, uuid, type Actor } from "./common";
@@ -33,7 +39,7 @@ import {
 import { resolveConfiguredWriteProvider, type StorageInstanceRow } from "./storage-hub";
 import { getRuntimeObjectStorageProvider, resolveObjectStorageProviderForRead } from "./storage-service";
 
-export const REPORT_RENDERER_VERSION = "qcw-a4-same-source/1.1.0";
+export const REPORT_RENDERER_VERSION = "qcw-a4-same-source/1.2.0";
 
 const nodeRequire = createRequire(import.meta.url);
 let cachedCjkFontBytes: { regular: Buffer; bold: Buffer } | null = null;
@@ -45,8 +51,8 @@ function loadCjkFontBytes(): { regular: Buffer; bold: Buffer } {
       ? cwdDir
       : path.dirname(nodeRequire.resolve("@reogrid/font-sc/package.json"));
     cachedCjkFontBytes = {
-      regular: readFileSync(path.join(fontDir, "NotoSansSC-Regular.ttf")),
-      bold: readFileSync(path.join(fontDir, "NotoSansSC-Bold.ttf")),
+      regular: wordAlignReportFont(readFileSync(path.join(fontDir, "NotoSansSC-Regular.ttf"))),
+      bold: wordAlignReportFont(readFileSync(path.join(fontDir, "NotoSansSC-Bold.ttf"))),
     };
   }
   return cachedCjkFontBytes;
@@ -110,6 +116,9 @@ export interface CanonicalEvidenceRow {
   purpose: string;
   original_sha256: string;
   annotated_sha256: string | null;
+  edit_version_id?: string | null;
+  sample_code?: string;
+  defect_nos?:string[];
   clip?: { item_code:string; demonstration:string; duration_ms:number; max_duration_sec:number };
 
 }
@@ -206,6 +215,7 @@ export interface CanonicalRenderDocument {
   };
   defects: CanonicalDefectRow[];
   photos: CanonicalEvidenceRow[];
+  diagrams?: {caption:string; svg:string; legend:string[]}[];
   videos: CanonicalEvidenceRow[];
   packaging_items: CanonicalMeasurementRow[];
   comparison_spreads: CanonicalComparisonSpread[];
@@ -823,6 +833,9 @@ export function buildCanonicalRenderDocument(params: {
       media_kind: String(e.media_kind ?? "photo"),
       purpose: formatMissing(e.evidence_purpose),
       original_sha256: formatMissing(e.original_sha256),
+      sample_code: taskCodeById.get(String(e.task_id ?? "")),
+      defect_nos: defects.filter(d=>d.original_hashes.includes(String(e.original_sha256))).map(d=>d.defect_no),
+      edit_version_id: typeof e.latest_edit_version_id === "string" ? e.latest_edit_version_id : null,
       annotated_sha256: typeof e.latest_rendered_sha256 === "string" ? e.latest_rendered_sha256 : null,
     };
     if (row.media_kind === "video") {
@@ -923,7 +936,12 @@ export function buildCanonicalRenderDocument(params: {
     metric_key: formatMissing(d.metric_key),
     baseline_display: d.baseline_value === null || d.baseline_value === undefined ? "—" : String(d.baseline_value),
     actual_display: d.actual_value === null || d.actual_value === undefined ? "—" : String(d.actual_value),
-    delta_display: formatMissing(d.display_delta ?? d.delta),
+    delta_display: d.comparison_status==="review_required" ? (locale==="zh-CN"?"需复核":"Review required") :
+      [formatMissing(d.display_delta ?? d.delta),
+        d.comparison_status==="within_tolerance"?(locale==="zh-CN"?"在公差内":"Within tolerance"):
+        d.comparison_status==="outside_tolerance"?(locale==="zh-CN"?"超出公差":"Outside tolerance"):null,
+        d.tolerance_plus!=null && d.tolerance_minus!=null ? `(+${d.tolerance_plus}/-${d.tolerance_minus} ${d.unit??""})`:null,
+      ].filter(Boolean).join(" · "),
     unit: formatMissing(d.unit),
   }));
 
@@ -975,6 +993,14 @@ export function buildCanonicalRenderDocument(params: {
         : locale === "zh-CN" ? "颜色与面料专项检查" : "Purchased Color & Fabric Checks" });
   }
 
+  if (photos.length && !includedKeys.includes("photo_evidence")) {
+    includedKeys.push("photo_evidence");
+    includedSections.push({key:"photo_evidence",title:locale==="zh-CN"?"实物照片证据":"Photographic evidence",display_condition:"has_photos"});
+  }
+  if (videos.length && !includedKeys.includes("video_links")) {
+    includedKeys.push("video_links");
+    includedSections.push({key:"video_links",title:locale==="zh-CN"?"视频证据":"Video evidence",display_condition:"has_videos"});
+  }
   if (commercialPhotos.length) {
     includedKeys.push("commercial_photos");
     includedSections.push({ key:"commercial_photos",display_condition:"always",
@@ -1004,6 +1030,16 @@ export function buildCanonicalRenderDocument(params: {
       ? `/verify/report/${rawReportCode}`
       : undefined;
 
+  const diagrams = (Array.isArray(facts.measurement_diagrams) ? facts.measurement_diagrams : []).map(
+    ({view,points}:{view:MeasurementSvgView;points:MeasurementPoint[]})=>{
+      const original=validateAndSanitizeSvg(view.svg);
+      const guides=points.map(p=>`<g><line x1="${p.start_x}" y1="${p.start_y}" x2="${p.end_x}" y2="${p.end_y}"
+        stroke="${p.color}" stroke-width="3"/><circle cx="${p.label_x}" cy="${p.label_y}" r="13" fill="${p.color}"/>
+        <text x="${p.label_x}" y="${p.label_y+4}" font-size="12" text-anchor="middle" fill="#ffffff">${escapeHtml(p.marker_code)}</text></g>`).join("");
+      const annotated=validateAndSanitizeSvg(original.svg.replace(/<\/svg>\s*$/i, guides+"</svg>"));
+      return {caption:locale==="zh-CN"?view.label_zh:view.label_en,svg:annotated.svg,
+        legend:points.map(p=>p.marker_code+"  "+(locale==="zh-CN"?p.name_zh:p.name_en)+" ("+p.unit+")")};
+    });
   const document: CanonicalRenderDocument = {
     renderer_version: REPORT_RENDERER_VERSION,
     locale,
@@ -1047,6 +1083,7 @@ export function buildCanonicalRenderDocument(params: {
     },
     defects,
     photos,
+    ...(diagrams.length?{diagrams}:{}),
     videos,
     packaging_items: packagingItems,
     comparison_spreads: comparisonSpreads,
@@ -1069,15 +1106,66 @@ export function buildCanonicalRenderDocument(params: {
   return { document, source_document_hash: sha256Canonical(document) };
 }
 
+type ReportIllustrations = Map<string,Buffer>;
+function evidenceUrl(doc:CanonicalRenderDocument,id:string) {
+  if (!doc.fact_version_id || doc.is_test_sample || !z.string().uuid().safeParse(id).success) return null;
+  return `${appOrigin()}/api/v1/me/report-facts/${doc.fact_version_id}/evidence/${id}`;
+}
+function evidenceCaption(doc:CanonicalRenderDocument,photo:CanonicalEvidenceRow) {
+  const zh=doc.locale==="zh-CN";
+  const detail=doc.commercial_photos?.find(p=>p.evidence_id===photo.evidence_id);
+  const obs=doc.visual_observations?.find(r=>r.photos.some(p=>p.evidence_id===photo.evidence_id));
+  const labels:Record<string,string[]> = {
+    comparison:["同框对比","Side by side"], measurement_photo:["测量留证","Measurement"],
+    inspection_defect:["缺陷","Defect"],inspection_shot:["实拍","Inspection"],
+    unboxing_video:["开箱录像","Unboxing"], commercial_photo:["专项照片","Purchased photo"],
+  };
+  return [detail?.item_code??obs?.sample_code??photo.sample_code,...(photo.defect_nos??[]),
+    detail?.title??obs?.title??labels[photo.purpose]?.[zh?0:1]??photo.purpose,photo.capture_key,
+    photo.annotated_sha256 ? (zh?"已标注":"Annotated"):null].filter(Boolean).join(" · ");
+}
+export async function prepareReportIllustrations(doc: CanonicalRenderDocument,facts:Record<string,unknown>) {
+  const images:ReportIllustrations = new Map();
+  for (const [i,diagram] of (doc.diagrams??[]).entries()) {
+    images.set("diagram:"+i,await sharp(Buffer.from(diagram.svg),{density:144,limitInputPixels:32_000_000})
+      .resize({width:1200,height:800,fit:"inside"}).flatten({background:"#fff"}).png().toBuffer());
+  }
+  if (!doc.fact_version_id || doc.is_test_sample) return images;
+  const scope=facts.scope as {org_id:string;order_id:string};
+  // PostgreSQL lookups only reserve a short read transaction. Hash verification,
+  // external downloads and bounded downsampling happen after the connection is free.
+  for (const ref of [...doc.photos,...doc.videos]) {
+    const read=await transaction(async db=>{
+      const source=await reportMediaSource(db,scope.org_id,scope.order_id,ref,"display");
+      const plan=source.objectId && ref.media_kind==="photo" ? await prepareStorageObjectReadPlan(db,source.objectId):null;
+      return {source,plan};
+    });
+    if(ref.media_kind!=="photo")continue;
+    const data = read.plan ? (await fetchAndVerifyStorageObjectBytesOutOfTx(read.plan,{expectedSha256:read.source.sha256})).data
+      : read.source.local;
+    guard(data && read.source.mime.startsWith("image/"),"REPORT_FACTS_INCOMPLETE","Missing frozen report photo.",409);
+    const photo=await sharp(data,{limitInputPixels:60_000_000}).rotate()
+      .resize({width:960,height:720,fit:"inside",withoutEnlargement:true}).flatten({background:"#fff"})
+      .jpeg({quality:84,mozjpeg:true}).toBuffer();
+    images.set(ref.evidence_id,photo);
+  }
+  return images;
+}
+
 export function renderReportHtml(
   doc: CanonicalRenderDocument,
   sourceDocumentHash: string,
+  images:ReportIllustrations=new Map(),
 ): { html: string; buffer: Buffer; sha256: string; byte_length: number; page_count: number } {
   const isZh = doc.locale === "zh-CN";
   const headerText = isZh ? doc.page_config.header_text_zh : doc.page_config.header_text_en;
   const footerText = isZh ? doc.page_config.footer_text_zh : doc.page_config.footer_text_en;
   const m = doc.page_config.margin_pt;
 
+  const evidenceAnchor = (id:string, label:string) => {
+    const url=evidenceUrl(doc,id);
+    return url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>` : "";
+  };
   const sectionHtmlParts: string[] = [];
   for (const sec of doc.sections) {
     let body = "";
@@ -1231,28 +1319,39 @@ export function renderReportHtml(
         <h3>${escapeHtml(`${row.sample_code} · ${row.title}`)}</h3>
         <p>${escapeHtml(row.observation)}</p><p>${escapeHtml(row.method)}</p><p>${escapeHtml(row.limit)}</p>
         ${row.context.map(value => `<p>${escapeHtml(value)}</p>`).join("")}
-        <ul>${row.photos.map(photo => `<li>${isZh ? "原件照片" : "Original photo"} ${escapeHtml(photo.evidence_id)} · SHA-256 <code>${escapeHtml(photo.original_sha256)}</code></li>`).join("")}</ul>
+        <ul>${row.photos.map(photo => `<li>${evidenceAnchor(photo.evidence_id,isZh?"原件照片":"Original photo")} · SHA-256 <code>${escapeHtml(photo.original_sha256)}</code></li>`).join("")}</ul>
       </article>`).join("");
     } else if (sec.key === "commercial_photos") {
       body = `<ul>${(doc.commercial_photos ?? []).map(photo => `<li><strong>${escapeHtml(photo.item_code + " · " + photo.title)}</strong>
-        ${photo.detail ? `<p>${escapeHtml(photo.detail)}</p>` : ""}<p><a href="/api/v1/media/${encodeURIComponent(photo.evidence_id)}">${isZh ? "打开原件照片" : "Open original photo"}</a>
+        ${photo.detail ? `<p>${escapeHtml(photo.detail)}</p>` : ""}<p>${evidenceAnchor(photo.evidence_id,isZh ? "打开原件照片" : "Open original photo")}
         · SHA-256 <code>${escapeHtml(photo.original_sha256)}</code></p></li>`).join("")}</ul>`;
     } else if (sec.key === "photo_evidence") {
       body = `<div class="photo-grid cols-${doc.page_config.photo_columns}">` +
-        doc.photos.map((p) =>
-          `<div class="photo-card"><strong>${escapeHtml(p.capture_key)}</strong><div>${escapeHtml(p.purpose)}</div><code>${escapeHtml(p.original_sha256.slice(0, 16))}</code></div>`
-        ).join("") +
+        doc.photos.map((p) => {
+          const image=images.get(p.evidence_id);
+          const caption=escapeHtml(evidenceCaption(doc,p));
+          return `<figure class="photo-card">${image?`<img alt="${caption}" src="data:image/jpeg;base64,${image.toString("base64")}">`:""}
+            <figcaption><strong>${caption}</strong><br>${evidenceAnchor(p.evidence_id,isZh?"查看高清证据":"Open full-resolution evidence")}
+            · SHA-256 <code>${escapeHtml(p.original_sha256.slice(0,16))}</code></figcaption></figure>`;
+        }).join("") +
         `</div>`;
     } else if (sec.key === "video_links") {
       body = `<ul>` +
         doc.videos.map((v) =>
-          `<li><strong>${escapeHtml(v.capture_key)}</strong> (${escapeHtml(v.purpose)})${v.clip ?
+          `<li>${evidenceAnchor(v.evidence_id,isZh?"查看视频":"View video")} <strong>${escapeHtml(v.capture_key)}</strong> (${escapeHtml(v.purpose)})${v.clip ?
             ` · ${escapeHtml(v.clip.item_code)} · ${escapeHtml(v.clip.demonstration)} · ${v.clip.duration_ms / 1000}s / ${v.clip.max_duration_sec}s` : ""} · SHA-256: <code>${escapeHtml(v.original_sha256.slice(0, 16))}</code></li>`
         ).join("") +
         `</ul>`;
     } else if (sec.key === "exclusions_and_signoff") {
       body = `<ul>${doc.copy.not_inspected_items.map((it) => `<li>${escapeHtml(it)}</li>`).join("")}</ul>
         <p class="signoff"><strong>${escapeHtml(doc.copy.signoff_label)}</strong> · ${escapeHtml(doc.template_semantic_version)}</p>`;
+    }
+    if(sec.key==="item_measurements" && doc.diagrams?.length) {
+      body=doc.diagrams.map((diagram,i)=>{
+        const bitmap=images.get("diagram:"+i);
+        return `<figure class="photo-card">${bitmap?`<img src="data:image/png;base64,${bitmap.toString("base64")}" alt="${escapeHtml(diagram.caption)}">`:""}
+          <figcaption>${escapeHtml(diagram.caption+" · "+diagram.legend.join(" / "))}</figcaption></figure>`;
+      }).join("")+body;
     }
     sectionHtmlParts.push(`<section data-section="${escapeHtml(sec.key)}"><h2>${escapeHtml(sec.title)}</h2>${body}</section>`);
   }
@@ -1296,6 +1395,7 @@ export function renderReportHtml(
     `th { background: #f1f5f9; }`,
     `.notice { background: #f8fafc; border-left: 3px solid ${doc.page_config.brand_accent_hex}; padding: 6px 8px; }`,
     `.photo-grid { display: grid; gap: 8px; grid-template-columns: repeat(${doc.page_config.photo_columns}, 1fr); }`,
+    `.photo-card { margin:0; break-inside:avoid; overflow-wrap:anywhere; } .photo-card img {width:100%;max-height:280px;object-fit:contain;} td, code { overflow-wrap:anywhere; } tr {break-inside:avoid;}`,
     `.photo-card { border: 1px solid #cbd5e1; padding: 6px; border-radius: 4px; }`,
     `.watermark { position: fixed; top: 45%; left: 20%; opacity: 0.08; font-size: 42px; transform: rotate(-28deg); pointer-events: none; }`,
     `footer.doc-footer { border-top: 1px solid #cbd5e1; margin-top: 16px; padding-top: 6px; font-size: 9px; color: #64748b; }`,
@@ -1313,16 +1413,6 @@ export function renderReportHtml(
   const estimatedRows = doc.measurements.length + doc.defects.length + doc.comparison_spreads.length + doc.photos.length;
   const pageCount = Math.max(1, Math.ceil((estimatedRows + 12) / 34));
   return { html, buffer, sha256, byte_length: buffer.length, page_count: pageCount };
-}
-
-interface FontkitBackedEmbedder {
-  font?: {
-    glyphForCodePoint?: (cp: number) => { id: number } | null | undefined;
-  };
-}
-
-function isWinAnsiEncodable(cp: number): boolean {
-  return (cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff);
 }
 
 function normalizeGlyphChar(rawChar: string): string {
@@ -1344,6 +1434,7 @@ function parseHexColor(hex: string) {
 export async function renderReportPdf(
   doc: CanonicalRenderDocument,
   sourceDocumentHash: string,
+  images:ReportIllustrations=new Map(),
 ): Promise<{ bytes: Buffer; sha256: string; byte_length: number; page_count: number }> {
   const isZh = doc.locale === "zh-CN";
   const pdf = await PDFDocument.create();
@@ -1355,76 +1446,52 @@ export async function renderReportPdf(
   const latinRegular = await pdf.embedFont(StandardFonts.Helvetica);
   const latinBold = await pdf.embedFont(StandardFonts.HelveticaBold);
 
-  const glyphCheckCache = new Map<number, boolean>();
-  const hasCjkGlyph = (fontObj: PDFFont, cp: number): boolean => {
-    const cacheKey = (fontObj === cjkBold ? 0x1000000 : 0) | cp;
-    const cached = glyphCheckCache.get(cacheKey);
-    if (cached !== undefined) return cached;
-    const fkFont = (fontObj as unknown as { embedder?: FontkitBackedEmbedder }).embedder?.font;
-    let supported = false;
-    if (fkFont?.glyphForCodePoint) {
-      const gid = fkFont.glyphForCodePoint(cp);
-      supported = Boolean(gid && gid.id > 0);
-    }
-    glyphCheckCache.set(cacheKey, supported);
-    return supported;
-  };
-
-  type TextRun = { text: string; font: PDFFont };
-  const segmentRuns = (raw: string, isBold = false): TextRun[] => {
-    const cjk = isBold ? cjkBold : cjkRegular;
-    const latin = isBold ? latinBold : latinRegular;
-    const runs: TextRun[] = [];
+  const latinCodepoints = new Set(latinRegular.getCharacterSet());
+  const chineseCodepoints = new Set(cjkRegular.getCharacterSet());
+  // The licensed bundled SC subset omits some Traditional Chinese and
+  // uncommon SI symbols. Render those through the host's Pango fallback
+  // instead of erasing them or putting arbitrary replacement text in a PDF.
+  const missing: { page: PDFPage; ch: string; x: number; y: number; size: number; bold: boolean; color: ReturnType<typeof rgb> }[] = [];
+  const segmentRuns = (raw: string, bold = false) => {
+    const runs: { text: string; font: PDFFont | null }[] = [];
     for (const origCh of raw) {
       const ch = normalizeGlyphChar(origCh);
       if (!ch) continue;
-      const cp = ch.codePointAt(0) ?? 0x20;
-      let chosenFont: PDFFont | null = null;
-      if (hasCjkGlyph(cjk, cp)) {
-        chosenFont = cjk;
-      } else if (isWinAnsiEncodable(cp)) {
-        chosenFont = latin;
-      } else if (hasCjkGlyph(cjk, 0x20)) {
-        chosenFont = cjk;
-      }
-      if (!chosenFont) continue;
-      const safeChar = chosenFont === cjk && !hasCjkGlyph(cjk, cp) ? " " : ch;
+      const cp = ch.codePointAt(0)!;
+      const font = latinCodepoints.has(cp) ? (bold ? latinBold : latinRegular)
+        : chineseCodepoints.has(cp) ? (bold ? cjkBold : cjkRegular) : null;
       const last = runs[runs.length - 1];
-      if (last && last.font === chosenFont) {
-        last.text += safeChar;
-      } else {
-        runs.push({ text: safeChar, font: chosenFont });
-      }
+      if (font && last?.font === font) last.text += ch;
+      else runs.push({ text: ch, font });
     }
     return runs;
   };
-
-  const measureTextWidth = (text: string, size: number, isBold = false): number => {
-    let w = 0;
-    for (const run of segmentRuns(text, isBold)) {
-      w += run.font.widthOfTextAtSize(run.text, size);
-    }
-    return w;
-  };
-
+  const measureTextWidth = (text: string, size: number, bold = false): number =>
+    segmentRuns(text, bold).reduce((w, run) => w + (run.font?.widthOfTextAtSize(run.text, size) ?? size), 0);
+  const fontRefs = new WeakMap<PDFPage, Map<PDFFont,PDFName>>();
   const drawTextRunLine = (
     p: PDFPage,
-    text: string,
+    raw: string,
     opts: { x: number; y: number; size: number; isBold?: boolean; color: ReturnType<typeof rgb> },
   ) => {
-    let cursorX = opts.x;
-    for (const run of segmentRuns(text, opts.isBold)) {
-      p.drawText(run.text, {
-        x: cursorX,
-        y: opts.y,
-        size: opts.size,
-        font: run.font,
-        color: opts.color,
-      });
-      cursorX += run.font.widthOfTextAtSize(run.text, opts.size);
+    let x = opts.x;
+    for (const {text, font} of segmentRuns(raw, opts.isBold)) {
+      if (font) {
+        // drawText emits a new-line operator for each call. Mixed CJK,
+        // digits and units are separate font runs on the SAME baseline.
+        let refs=fontRefs.get(p);
+        if(!refs){ refs=new Map();fontRefs.set(p,refs); }
+        let ref=refs.get(font);
+        if(!ref){ ref=p.node.newFontDictionary(font.name,font.ref); refs.set(font,ref); }
+        p.pushOperators(beginText(),setFillingColor(opts.color),setFontAndSize(ref,opts.size),
+          setTextMatrix(1,0,0,1,x,opts.y),showText(font.encodeText(text)),endText());
+        x += font.widthOfTextAtSize(text, opts.size);
+      } else {
+        missing.push({ page: p, ch: text, x, y: opts.y, size: opts.size, bold: Boolean(opts.isBold), color: opts.color });
+        x += opts.size;
+      }
     }
   };
-
   const sanitizeMetadata = (raw: string): string => {
     let out = "";
     for (const ch of raw) {
@@ -1480,18 +1547,27 @@ export async function renderReportPdf(
   let page!: PDFPage;
   let y = 0;
 
+  const wordmark = doc.page_config.show_wordmark
+    ? await pdf.embedPng(readFileSync(path.join(process.cwd(), "public", BRAND_ASSETS.wordmark))) : null;
+  const addLink = (target: PDFPage, url: string, x: number, baseline: number, width: number, height = 13) => {
+    const annotation = pdf.context.obj({
+      Type:"Annot", Subtype:"Link", Rect:[x,baseline - 3,x + width,baseline + height - 3], Border:[0,0,0],
+      A:{Type:"Action", S:"URI", URI:PDFString.of(url)},
+    });
+    target.node.addAnnot(pdf.context.register(annotation));
+  };
   const drawRunningHeader = (p: PDFPage) => {
     const hdr = isZh ? doc.page_config.header_text_zh : doc.page_config.header_text_en;
-    drawTextRunLine(p, `${hdr} | ${doc.report_code}`, {
-      x: m.left,
-      y: pageHeight - m.top + 14,
-      size: 8,
-      isBold: true,
-      color: primaryColor,
-    });
+    const top = pageHeight - Math.max(m.top,36);
+    const logo = wordmark?.scaleToFit(106,15);
+    if (wordmark && logo) p.drawImage(wordmark,{x:m.left,y:top+10,...logo});
+    const hdrText = (logo ? hdr.replace(/^QC Warehouse[ ·|]*/i,"") : hdr) + "  |  " + doc.report_code;
+    const hdrX = m.left + (logo ? logo.width + 12 : 0);
+    const headerLines = wrapLineToWidth(hdrText,8, pageWidth-m.right-hdrX,true);
+    headerLines.forEach((line,i)=>drawTextRunLine(p,line,{x:hdrX, y:top+14+(headerLines.length-1-i)*9, size:8,isBold:true,color:primaryColor}));
     p.drawLine({
-      start: { x: m.left, y: pageHeight - m.top + 6 },
-      end: { x: pageWidth - m.right, y: pageHeight - m.top + 6 },
+      start: { x: m.left, y: top + 6 },
+      end: { x: pageWidth - m.right, y: top + 6 },
       thickness: 0.75,
       color: primaryColor,
     });
@@ -1549,6 +1625,95 @@ export async function renderReportPdf(
 
   openPage();
 
+  // A row is kept together when possible. Very long notes are split into
+  // measured row fragments, each introduced by the same localized header.
+  const drawTable = (headers:string[], ratios:number[], rows:string[][]) => {
+    if(!rows.length)return;
+    const widths=ratios.map(weight=>weight*contentWidth/ratios.reduce((a,b)=>a+b,0));
+    const lineHeight=11, size=8.1;
+    const cellLines=(row:string[],bold:boolean)=>row.map((text,col)=>wrapLineToWidth(text,size,widths[col]-10,bold));
+    const header=cellLines(headers,true);
+    const heightOf=(cells:string[][])=>Math.max(...cells.map(c=>c.length))*lineHeight+7;
+    const headerHeight=heightOf(header);
+    const paint=(cells:string[][],index:number)=>{
+      const h=heightOf(cells),bold=index<0;
+      page.drawRectangle({x:m.left,y:y-h+7,width:contentWidth,height:h,
+        color:bold?primaryColor:index%2?rgb(.95,.97,.98):rgb(.985,.99,1)});
+      let x=m.left;
+      for (let j=0;j<cells.length;j++) {
+        for(const [n,text] of cells[j].entries()) {
+          drawTextRunLine(page,text,{x:x+5,y:y-5-lineHeight*n,size,isBold:bold,
+            color:bold?rgb(1,1,1):rgb(.08,.17,.25)});
+        }
+        x+=widths[j];
+      }
+      y-=h;
+    };
+    const body=rows.map(r=>cellLines(r,false));
+    ensureSpace(headerHeight+Math.min(heightOf(body[0]),100));
+    paint(header,-1);
+    for (const [i,row] of body.entries()) {
+      let cursor=0;
+      const length=Math.max(...row.map(c=>c.length));
+      if(y-heightOf(row)<m.bottom+20 && heightOf(row)<pageHeight-m.top-m.bottom-headerHeight-40) {
+        openPage();paint(header,-1);
+      }
+      while(cursor<length) {
+        const lines=Math.floor((y-m.bottom-27)/lineHeight);
+        if(lines<1){openPage();paint(header,-1);continue;}
+        const part=row.map(c=>c.slice(cursor,cursor+lines));
+        paint(part,i);
+        cursor+=lines;
+      }
+    }
+    y-=6;
+  };
+  const drawEvidenceLink=(id:string,label:string) => {
+    const url=evidenceUrl(doc,id);
+    if(!url)return;
+    ensureSpace(16);
+    drawTextRunLine(page,label,{x:m.left,y,size:8.5,isBold:true,color:accentColor});
+    addLink(page,url,m.left,y,measureTextWidth(label,8.5,true));
+    y-=14;
+  };
+  const drawPhotoGrid=async()=>{
+    const cols=doc.page_config.photo_columns;
+    const gap=10, width=(contentWidth-gap*(cols-1))/cols;
+    const height=Math.min(doc.page_config.evidence_density==="detailed"?215:155,width*.7);
+    for(let i=0;i<doc.photos.length;i+=cols) {
+      const row=doc.photos.slice(i,i+cols);
+      const captions=row.map(photo=>wrapLineToWidth(evidenceCaption(doc,photo),8,width-10,true));
+      const maxLines=Math.max(...captions.map(c=>c.length));
+      const h=height+maxLines*10+31;
+      if(y-h<m.bottom+20){
+        openPage();
+        drawTextLines(isZh?"照片证据（续）":"Photo evidence · continued",{bold:true,color:accentColor});
+      }
+      for (const [j,photo] of row.entries()) {
+        const x=m.left+j*(width+gap),url=evidenceUrl(doc,photo.evidence_id);
+        const bytes=images.get(photo.evidence_id);
+        page.drawRectangle({x,y:y-h,width,height:h,color:rgb(.96,.975,.985),borderColor:rgb(.83,.88,.92),borderWidth:.5});
+        if(bytes) {
+          const image=await pdf.embedJpg(bytes);
+          const dims=image.scaleToFit(width-8,height-8);
+          page.drawImage(image,{x:x+(width-dims.width)/2,y:y-(height+dims.height)/2,...dims});
+        }else{
+          guard(!doc.fact_version_id || doc.is_test_sample,"REPORT_FACTS_INCOMPLETE","Missing candidate photo.",409);
+          drawTextRunLine(page,isZh?"示例图位 · 非客户照片":"Preview · no customer image",
+            {x:x+5,y:y-height/2,size:7,color:primaryColor});
+        }
+        captions[j].forEach((line,n)=>drawTextRunLine(page,line,
+          {x:x+5,y:y-height-10-n*10,size:8,isBold:true,color:primaryColor}));
+        drawTextRunLine(page,"SHA-256  "+photo.original_sha256.slice(0,16),{x:x+5,y:y-h+17,size:6.8,color:primaryColor});
+        if(url){
+          drawTextRunLine(page,isZh?"打开高清证据":"Open full-resolution evidence",
+            {x:x+5,y:y-h+6,size:7.5,isBold:true,color:accentColor});
+          addLink(page,url,x,y-h+3,width,h);
+        }
+      }
+      y-=h+gap;
+    }
+  };
   // Document title banner
   drawTextLines(doc.copy.report_title, { size: 15, bold: true, color: primaryColor });
   if (doc.copy.subtitle) {
@@ -1573,7 +1738,7 @@ export async function renderReportPdf(
       { size: 8.5, bold: true, color: accentColor },
     );
   }
-  if (doc.verification_path) {
+  if (doc.verification_path && doc.page_config.show_qr_verification) {
     const verifyUrl = `${appOrigin()}${doc.verification_path}`;
     const qrMatrix = encodeQrMatrix(verifyUrl);
     if (qrMatrix) {
@@ -1615,7 +1780,8 @@ export async function renderReportPdf(
         isBold: false,
         color: accentColor,
       });
-      y = qrTopY - boxPt - 6;
+      addLink(page, verifyUrl, m.left, qrTopY-boxPt+3, contentWidth, boxPt);
+      y = qrTopY - boxPt - 12;
     } else {
       drawTextLines(isZh ? `官方验真网址：${verifyUrl}` : `Official Verify URL: ${verifyUrl}`, {
         size: 7.5,
@@ -1625,9 +1791,10 @@ export async function renderReportPdf(
   }
   y -= 6;
 
-  for (const sec of doc.sections) {
-    ensureSpace(28);
-    drawTextRunLine(page, `[${sec.key.toUpperCase()}] ${sec.title}`, {
+  for (const [index,sec] of doc.sections.entries()) {
+    ensureSpace(65);
+    page.drawRectangle({x:m.left, y:y-4, width:3, height:14,color:accentColor});
+    drawTextRunLine(page, `  ${String(index+1).padStart(2,"0")}   ${sec.title}`, {
       x: m.left,
       y,
       size: 11,
@@ -1697,28 +1864,25 @@ export async function renderReportPdf(
         );
       }
       if ((doc.benchmark_deltas ?? []).length > 0) {
-        const deltaHdr = isZh
-          ? "确认样编号 | 来货样品 | 测量项 | 基准 | 实测 | 差值"
-          : "BENCHMARK | SAMPLE | METRIC | BASELINE | ACTUAL | DELTA";
-        drawTextLines(deltaHdr, { size: 8.5, bold: true, color: primaryColor });
-        for (const d of doc.benchmark_deltas ?? []) {
-          drawTextLines(
-            `${d.benchmark_code} | ${d.item_code} | ${d.metric_key} | ${d.baseline_display} | ${d.actual_display} | ${d.delta_display}`,
-            { size: 8.2, repeatHeader: deltaHdr },
-          );
-        }
+        drawTable(isZh?["确认样编号","来货样品","测量项","基准","实测","差值"]:["Benchmark","Sample","Metric","Baseline","Actual","Delta"],
+          [20,17,24,14,13,12],(doc.benchmark_deltas??[]).map(d=>[d.benchmark_code,d.item_code,d.metric_key,d.baseline_display,d.actual_display,d.delta_display]));
       }
     } else if (sec.key === "item_measurements") {
-      const tblHdr = isZh
-        ? "样品 | 测点 | 实测值 | 单位 | 目标/公差 | 偏差"
-        : "SAMPLE | POINT | ACTUAL | UNIT | SPEC | DEVIATION";
-      drawTextLines(tblHdr, { size: 8.5, bold: true, color: primaryColor });
-      for (const r of doc.measurements) {
-        drawTextLines(
-          `${r.sample_code} | ${r.point_key} | ${r.actual_display} | ${r.unit} | ${r.spec_display} | ${r.deviation_display}`,
-          { size: 8.2, repeatHeader: tblHdr },
-        );
+      for(const [i,diagram] of (doc.diagrams??[]).entries()) {
+        const bitmap=images.get("diagram:"+i);
+        if(!bitmap)continue;
+        const image=await pdf.embedPng(bitmap);
+        const dims=image.scaleToFit(contentWidth*.5,155);
+        const legend=wrapLineToWidth([diagram.caption,...diagram.legend].join("  |  "),8,contentWidth*.44);
+        const boxHeight=Math.max(dims.height,legend.length*11)+15;
+        ensureSpace(boxHeight+45);
+        page.drawImage(image,{x:m.left,y:y-dims.height,...dims});
+        legend.forEach((line,n)=>drawTextRunLine(page,line,{x:m.left+contentWidth*.54,y:y-10-11*n,size:8,color:primaryColor}));
+        y-=boxHeight;
       }
+      drawTable(isZh?["样品","测点","实测值","单位","目标 / 公差","偏差"]:["Sample","Point","Actual","Unit","Target / tolerance","Deviation"],
+        [19,24,17,8,20,12],doc.measurements.map(r=>[r.sample_code,r.point_key,
+          [r.actual_display,r.reason].filter(Boolean).join(" · "),r.unit,r.spec_display,r.deviation_display]));
     } else if (sec.key === "comparison_matrix") {
       if ((doc.comparison_members ?? []).length > 0) {
         for (const m of doc.comparison_members ?? []) {
@@ -1732,22 +1896,10 @@ export async function renderReportPdf(
         drawTextLines(doc.comparison_size_variance_note, { size: 8.2 });
       }
       if (doc.comparison_spreads.length > 0) {
-        const tblHdr = isZh
-          ? "测量项 | 已测/总数 | 最小值 | 最大值 | 极差 (Max-Min)"
-          : "METRIC | RECORDED | MIN | MAX | DIFF (MAX-MIN)";
-        drawTextLines(tblHdr, { size: 8.5, bold: true, color: primaryColor });
-        for (const s of doc.comparison_spreads) {
-          const memberDetail =
-            s.values_by_member && Object.keys(s.values_by_member).length > 0
-              ? ` [${Object.entries(s.values_by_member)
-                  .map(([k, v]) => `${k}:${v ?? "—"}`)
-                  .join(", ")}]`
-              : "";
-          drawTextLines(
-            `${s.item_key} | ${s.sample_count_recorded}/${s.expected_member_count} | ${s.min_display} | ${s.max_display} | ${s.diff_display}${memberDetail}`,
-            { size: 8.2, repeatHeader: tblHdr },
-          );
-        }
+        drawTable(isZh?["测量项","逐件数据","已测/总数","最小值","最大值","极差"]:["Metric","Members","Recorded","Min","Max","Max - min"],
+          [21,31,13,10,10,15],doc.comparison_spreads.map(s=>[s.item_key,
+            Object.entries(s.values_by_member??{}).map(([key,value])=>`${key}: ${value??"—"}`).join(" · ")||"—",
+            s.sample_count_recorded+"/"+s.expected_member_count,s.min_display,s.max_display,s.diff_display]));
       }
       if ((doc.comparison_side_by_side ?? []).length > 0) {
         for (const ev of doc.comparison_side_by_side ?? []) {
@@ -1774,16 +1926,8 @@ export async function renderReportPdf(
         isZh ? `已登记缺陷条目数：${doc.defects.length}` : `Recorded Defects Count: ${doc.defects.length}`,
       );
     } else if (sec.key === "defects_d01") {
-      const tblHdr = isZh
-        ? "缺陷编号 | 标题 | 等级 | 数量 | 客观描述"
-        : "DEFECT | TITLE | SEVERITY | QTY | OBSERVATION";
-      drawTextLines(tblHdr, { size: 8.5, bold: true, color: primaryColor });
-      for (const d of doc.defects) {
-        drawTextLines(
-          `${d.defect_no} | ${d.title} | ${d.severity} | ${d.quantity} | ${d.description}`,
-          { size: 8.2, repeatHeader: tblHdr },
-        );
-      }
+      drawTable(isZh?["缺陷编号","标题","等级","数量","客观描述"]:["Defect","Title","Severity","Qty","Observation"],
+        [15,21,13,8,43],doc.defects.map(d=>[d.defect_no,d.title,d.severity,String(d.quantity),[d.description,d.note].filter(Boolean).join(" · ")]));
     } else if (sec.key === "packaging_check") {
       for (const p of doc.packaging_items) {
         drawTextLines(`${p.sample_code} | ${p.point_key}: ${p.actual_display}`);
@@ -1800,7 +1944,8 @@ export async function renderReportPdf(
         drawTextLines(`${row.sample_code} | ${row.title}`, { bold: true });
         for (const line of [row.observation, row.method, row.limit, ...row.context]) drawTextLines(line, { size: 8.2 });
         for (const photo of row.photos) {
-          drawTextLines(`${isZh ? "原件照片" : "Original photo"} ${photo.evidence_id} | SHA-256 ${photo.original_sha256}`, { size: 8 });
+          drawEvidenceLink(photo.evidence_id,isZh?"打开高清证据":"Open full-resolution evidence");
+          drawTextLines(`SHA-256 ${photo.original_sha256}`, { size: 8 });
         }
       }
     } else if (sec.key === "commercial_photos") {
@@ -1810,13 +1955,7 @@ export async function renderReportPdf(
         drawTextLines(`${isZh ? "原件照片" : "Original photo"} ${photo.evidence_id} | SHA-256 ${photo.original_sha256}`, { size:8 });
       }
     } else if (sec.key === "photo_evidence") {
-      for (const p of doc.photos) {
-        drawTextLines(
-          isZh
-            ? `照片 ${p.capture_key}（${p.purpose}）｜ 原件=${p.original_sha256.slice(0, 16)}`
-            : `PHOTO ${p.capture_key} (${p.purpose}) | orig=${p.original_sha256.slice(0, 16)}`,
-        );
-      }
+      await drawPhotoGrid();
     } else if (sec.key === "video_links") {
       for (const v of doc.videos) {
         drawTextLines(
@@ -1824,6 +1963,7 @@ export async function renderReportPdf(
             ? `视频 ${v.capture_key}（${v.purpose}）｜ 原件=${v.original_sha256.slice(0, 16)}`
             : `VIDEO ${v.capture_key} (${v.purpose}) | orig=${v.original_sha256.slice(0, 16)}`,
         );
+        drawEvidenceLink(v.evidence_id,isZh?"登录查看视频":"Sign in to view video");
         if (v.clip) drawTextLines(`${v.clip.item_code} · ${v.clip.demonstration} · ${v.clip.duration_ms / 1000}s / ${v.clip.max_duration_sec}s`);
       }
     } else if (sec.key === "exclusions_and_signoff") {
@@ -1855,14 +1995,27 @@ export async function renderReportPdf(
       color: rgb(0.4, 0.45, 0.52),
     });
     const pageLabel = isZh ? `第 ${i + 1} 页 / 共 ${totalPages} 页` : `Page ${i + 1} of ${totalPages}`;
-    const labelW = measureTextWidth(pageLabel, 7.5, true);
-    drawTextRunLine(p, pageLabel, {
-      x: Math.max(m.left + 80, pageWidth - m.right - labelW),
-      y: m.bottom - 4,
-      size: 7.5,
-      isBold: true,
-      color: primaryColor,
-    });
+    // Keep the entire label in one text operator for accessibility/extraction.
+    const labelFont = isZh ? cjkBold : latinBold;
+    const labelW = labelFont.widthOfTextAtSize(pageLabel, 7.5);
+    p.drawText(pageLabel, {font:labelFont, x:pageWidth-m.right-labelW, y:m.bottom-4,
+      size:7.5, color:primaryColor});
+  }
+
+  const fallbackImages = new Map<string, Awaited<ReturnType<typeof pdf.embedPng>>>();
+  for (const {page: target, ch, x, y, size, bold, color} of missing) {
+    const ink = [color.red, color.green, color.blue].map(c => Math.round(255*c).toString(16).padStart(2,"0")).join("");
+    const key = ch + ":" + bold + ink;
+    let image = fallbackImages.get(key);
+    if (!image) {
+      guard(fallbackImages.size < 512, "REPORT_FACTS_INCOMPLETE", "This document requires a broader installed font set.", 409);
+      const text = `<span foreground="#${ink}">${escapeHtml(ch)}</span>`;
+      const bitmap = await sharp({text:{text, font:bold ? "sans bold 64" : "sans 64", rgba:true}}).png().toBuffer();
+      image = await pdf.embedPng(bitmap);
+      fallbackImages.set(key,image);
+    }
+    const dims = image.scaleToFit(size*.95,size*.95);
+    target.drawImage(image, { x:x+(size-dims.width)/2,y:y+size*.35-dims.height/2,...dims });
   }
 
   const rawBytes = await pdf.save();
@@ -2187,13 +2340,14 @@ export async function executeReportRenderJobIsolated(
     let bytes: Buffer;
     let sha256: string;
     let pageCount: number;
+    const images = await prepareReportIllustrations(document,prep.factRow.facts);
     if (prep.variant.artifact_kind === "pdf") {
-      const pdfRes = await renderReportPdf(document, source_document_hash);
+      const pdfRes = await renderReportPdf(document, source_document_hash,images);
       bytes = pdfRes.bytes;
       sha256 = pdfRes.sha256;
       pageCount = pdfRes.page_count;
     } else {
-      const htmlRes = renderReportHtml(document, source_document_hash);
+      const htmlRes = renderReportHtml(document, source_document_hash,images);
       bytes = htmlRes.buffer;
       sha256 = htmlRes.sha256;
       pageCount = htmlRes.page_count;
@@ -2494,8 +2648,9 @@ export async function previewReportTemplateVersion(
     factHash: prep.factHash,
   });
 
+  const images = await prepareReportIllustrations(document,prep.facts);
   if (input.artifact_kind === "pdf") {
-    const pdfRes = await renderReportPdf(document, source_document_hash);
+    const pdfRes = await renderReportPdf(document, source_document_hash,images);
     return {
       locale: input.locale,
       artifact_kind: "pdf" as const,
@@ -2510,7 +2665,7 @@ export async function previewReportTemplateVersion(
     };
   }
 
-  const htmlRes = renderReportHtml(document, source_document_hash);
+  const htmlRes = renderReportHtml(document, source_document_hash,images);
   return {
     locale: input.locale,
     artifact_kind: "online_document" as const,
@@ -2728,6 +2883,10 @@ export async function readReportRenderArtifactContent(actor: Actor, artifactId: 
     expectedSha256: meta.row.output_sha256,
     artifactKind: meta.row.artifact_kind,
   });
+  if (meta.row.variant_id) {
+    await pool.query(`insert into report_review_artifact_reads(render_artifact_id,reviewer_id,output_sha256)
+      values($1,$2,$3) on conflict do nothing`,[meta.row.id,actor.id,verified.sha256]);
+  }
   return {
     id: meta.row.id,
     artifact_kind: meta.row.artifact_kind,

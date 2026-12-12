@@ -1,3 +1,4 @@
+import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
@@ -445,7 +446,7 @@ before(async () => {
   for (const v of variantsRes.body.variants as Array<{ id: string }>) {
     await reviewerA.client.fetch(
       `/staff/reports/variants/${v.id}/qa-review`,
-      { decision: "approve", comment: "Independent QA approved for Wave 56" },
+      { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve", note: "Independent QA approved for Wave 56" },
       "POST",
       200,
     );
@@ -696,7 +697,7 @@ test("T56-3 (E518 · QR Verification, Historical Superseded Hash Check, Leakage 
   for (const v of v2Init.body.variants as Array<{ id: string }>) {
     await reviewerA.client.fetch(
       `/staff/reports/variants/${v.id}/qa-review`,
-      { decision: "approve", comment: "v2 QA approved" },
+      { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve", note: "v2 QA approved" },
       "POST",
       200,
     );
@@ -791,7 +792,7 @@ test("T56-4 (E517 · Supplemental Locale Request -> Auto-Fulfilled On Publish ->
     await executeReportRenderJobIsolated(enq.body.job.id, { workerId: "worker:w56-zh" });
     await reviewerA.client.fetch(
       `/staff/reports/variants/${sv.id}/qa-review`,
-      { decision: "approve", comment: "zh-CN QA approved" },
+      { ...await inspectCandidate(reviewerA.client, sv.id), decision: "approve", note: "zh-CN QA approved" },
       "POST",
       200,
     );

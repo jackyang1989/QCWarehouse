@@ -1,3 +1,4 @@
+import { resolveEffectiveMeasurementTemplate } from "./measurement-templates";
 import { assignedCommercialVideos, commercialVideoDeliveries, loadCommercialVideoEvidence, purchasedCommercialVideos } from "./commercial-video";
 import { specialInspectionChecks } from "./special-inspection";
 import { assignedCommercialPhotos, commercialPhotoEvidence, loadCommercialPhotos, purchasedCommercialPhotos } from "./commercial-photo";
@@ -113,6 +114,8 @@ export const failRenderJobSchema = z.object({
 });
 
 export const reviewVariantQaSchema = z.object({
+  render_artifact_id: z.string().uuid().optional(),
+  candidate_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   decision: z.enum(["approve", "return"]),
   note: z.string().trim().max(500).optional(),
   checklist: z.record(z.string().trim().min(1).max(80), z.boolean()).optional(),
@@ -1204,6 +1207,45 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
   ).rows.filter(row => !/^m10_[0-9]+$/i.test(row.checkpoint_code ?? "") || commercialVideoIds.has(row.evidence_id))
     .map(({checkpoint_code:_,...row}) => row);
 
+  // Capture legacy point/ruler shots and add-on photos alongside camera
+  // originals. Never discover extra files by scanning the order at read time.
+  const extraPhotos = (await db.query<{
+    evidence_id:string; task_id:string; capture_key:string; media_kind:string;
+    evidence_purpose:string; original_sha256:string;
+  }>(`select m.id evidence_id,m.task_id,coalesce(m.shot_code,m.point_code,r.item_key) capture_key,
+        'photo' media_kind,case when m.kind='commercial_photo' then 'commercial_photo'
+          when m.point_code is not null then 'measurement_photo' else 'inspection_shot' end evidence_purpose,
+        m.sha256 original_sha256
+      from media_assets m left join inspection_results r on r.id=m.result_id and r.task_id=m.task_id
+      where m.task_id=any($1::uuid[]) and m.org_id=$2 and (m.order_id=$3 or m.order_id is null) and m.status='ready' and m.mime like 'image/%'
+        and (m.id=any($4::uuid[]) or (m.kind='shot' and (
+          (m.result_id is null and (m.shot_code is not null or m.point_code is not null)) or r.id=any($5::uuid[]))))
+      order by m.task_id,m.id`,[taskIds,line.org_id,line.order_id,
+        [...commercialPhotos.map(p=>p.evidence_id),...[...visualObservations,...specialObservations].flatMap(r=>r.photos.map(p=>p.evidence_id))],
+        inspectionResults.map(r=>r.id)])).rows;
+  for(const photo of extraPhotos) {
+    if(!evidenceIndex.some(row=>row.evidence_id===photo.evidence_id)) evidenceIndex.push({...photo,
+      latest_edit_version_id:null,latest_rendered_sha256:null});
+  }
+  // A defect may point to a specifically approved edit, not the most recent
+  // draft. Pin that exact derivative and keep the source digest separately.
+  for(const d of defects) for(const ref of d.evidence_links) {
+    const row=evidenceIndex.find(item=>item.evidence_id===ref.evidence_id);
+    if(ref.edit_version_id) {
+      guard(ref.annotated_sha256 && ["ready","frozen"].includes(String(ref.annotated_status)),
+        "REPORT_FACTS_INCOMPLETE","A linked defect annotation is not ready.",409);
+      if(row) {
+        row.latest_edit_version_id=String(ref.edit_version_id);
+        row.latest_rendered_sha256=String(ref.annotated_sha256);
+      }
+    }
+    if(!row && ref.media_kind==="photo") evidenceIndex.push({
+      task_id:d.inspection_task_id,evidence_id:String(ref.evidence_id),capture_key:String(ref.capture_key),
+      media_kind:"photo",evidence_purpose:"inspection_defect",original_sha256:String(ref.original_sha256),
+      latest_edit_version_id:ref.edit_version_id?String(ref.edit_version_id):null,
+      latest_rendered_sha256:ref.annotated_sha256?String(ref.annotated_sha256):null,
+    });
+  }
   // 7. Kind-specific facts aggregation
   let comparisonSection: Record<string, unknown> | null = null;
   let goldenSection: Record<string, unknown> | null = null;
@@ -1247,23 +1289,32 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
         task_id: string;
         group_id: string;
         media_asset_id: string;
+        original_sha256:string;
         member_item_ids: string[];
         check_key: string | null;
         diff_summary_zh: string;
         diff_summary_en: string | null;
         severity: string;
       }>(
-        `SELECT id, task_id, group_id, media_asset_id, member_item_ids,
-                check_key, diff_summary_zh, diff_summary_en, severity
-         FROM comparison_side_by_side_evidence
-         WHERE task_id = ANY($1::uuid[])
-         ORDER BY task_id ASC, id ASC`,
-        [taskIds],
+        `SELECT e.id,e.task_id,e.group_id,e.media_asset_id,e.member_item_ids,
+                e.check_key,e.diff_summary_zh,e.diff_summary_en,e.severity,m.sha256 original_sha256
+         FROM comparison_side_by_side_evidence e
+         LEFT JOIN media_assets m ON m.id=e.media_asset_id AND m.org_id=$2 AND m.order_id=$3
+           AND m.task_id=e.task_id AND m.status='ready' AND m.kind='shot' AND m.mime LIKE 'image/%'
+         WHERE e.task_id = ANY($1::uuid[])
+         ORDER BY e.task_id ASC,e.id ASC`,
+        [taskIds,line.org_id,line.order_id],
       )
     ).rows;
 
     for (const ev of sideBySide) {
       assertAllowedWording(ev.diff_summary_zh, ev.diff_summary_en);
+      guard(ev.original_sha256,"REPORT_FACTS_INCOMPLETE","Missing side-by-side photo for this comparison.",409);
+      if(!evidenceIndex.some(row=>row.evidence_id===ev.media_asset_id)) evidenceIndex.push({
+        task_id:ev.task_id,evidence_id:ev.media_asset_id,capture_key:ev.check_key??"comparison",
+        media_kind:"photo",evidence_purpose:"comparison",original_sha256:ev.original_sha256,
+        latest_edit_version_id:null,latest_rendered_sha256:null,
+      });
     }
 
     // Group members, comparability gates & per-metric max_minus_min (T24: missing member value => null & "—")
@@ -1717,6 +1768,16 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
 
   const studioLightDescription = await getStudioLightDescription(db);
 
+  const measurementTemplate = scopedMeasurement?.template_version_id
+    ? await resolveEffectiveMeasurementTemplate(db,"",{versionId:scopedMeasurement.template_version_id,applyDynamicTranslations:false})
+    : null;
+  const diagramPoints = measurementTemplate?.points.filter(p=>p.report_visible!==false &&
+    scopedMeasurement?.points.some(point=>point.point_id===p.point_id) &&
+    inspectionResults.some(r=>r.item_key===p.point_id)) ?? [];
+  const diagrams = (measurementTemplate?.views??[]).flatMap(view=>{
+    const points=diagramPoints.filter(p=>p.view_key===view.view_key);
+    return points.length ? [{view,points}] : [];
+  });
   // 9. Assemble single canonical, locale-neutral frozen facts JSON
   const factsPayload: Record<string, unknown> = {
     schema_version: REPORT_FACT_SCHEMA_VERSION,
@@ -1787,6 +1848,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       } : {}),
     })),
     inspection_results: inspectionResults,
+    ...(diagrams.length?{measurement_diagrams:diagrams}:{}),
     ...(visualObservations.length || specialObservations.length
       ? { visual_observations:[...visualObservations,...specialObservations] } : {}),
     ...(commercialPhotos.length ? { commercial_photos: commercialPhotos } : {}),
@@ -2900,10 +2962,11 @@ export async function reviewReportVariantQa(
     }>(
       `SELECT id, template_version_id, source_document_hash, output_sha256, storage_object_id
        FROM report_render_artifacts
-       WHERE variant_id = $1
+       WHERE variant_id = $1 AND fact_version_id=$2 AND business_report_id=$3
+         AND artifact_kind=$4 AND locale=$5 AND org_id=$6
        ORDER BY created_at DESC
        LIMIT 1`,
-      [variant.id],
+      [variant.id, factVersion.id, businessReport.id, variant.artifact_kind, variant.locale, variant.org_id],
     )
   ).rows[0] ?? null;
 
@@ -2931,7 +2994,8 @@ export async function reviewReportVariantQa(
       "Resolve all open targeted QA return items on this variant/locale before approval.",
       409,
     );
-    if (latestArtifact) {
+    guard(latestArtifact, "REPORT_FACTS_INCOMPLETE", "A real render artifact is required before QA approval.", 409);
+    {
       guard(
         latestArtifact.output_sha256 === variant.candidate_sha256 &&
           latestArtifact.storage_object_id === variant.candidate_storage_object_id,
@@ -2953,6 +3017,12 @@ export async function reviewReportVariantQa(
         "Variant inputs drifted after candidate rendering; re-render candidate before QA approval.",
         409,
       );
+      const opened = await db.query(`SELECT 1 FROM report_review_artifact_reads
+        WHERE render_artifact_id=$1 AND reviewer_id=$2 AND output_sha256=$3`,
+        [latestArtifact.id, actor.id, latestArtifact.output_sha256]);
+      guard(opened.rowCount && input.candidate_sha256 === latestArtifact.output_sha256 &&
+        input.render_artifact_id === latestArtifact.id, "REPORT_LOCALE_QA_INCOMPLETE",
+        "Open and verify this exact candidate before approving its SHA-256.",409);
     }
   }
 
@@ -3028,135 +3098,18 @@ export async function publishReportVariant(
   rawInput: unknown = {},
 ) {
   await requireStaffPermission(db, actor, "qc.report_publish");
-  const input = publishVariantSchema.parse(rawInput ?? {});
-
-  const { variant, businessReport, factVersion, warehouseId } = await resolveVariantWithScope(db, variantId);
+  publishVariantSchema.parse(rawInput ?? {});
+  const { variant, warehouseId } = await resolveVariantWithScope(db, variantId);
   await assertWarehouseAccess(db, actor, warehouseId);
-
-  guard(
-    !variant.published_at && variant.render_status !== "superseded",
-    "REPORT_VARIANT_IMMUTABLE",
-    "Variant is already published or superseded.",
-    409,
-  );
-  guard(
-    factVersion.status === "frozen",
-    "REPORT_FACT_VERSION_STALE",
-    "Cannot publish a variant belonging to a superseded fact version.",
-    409,
-  );
-  guard(
-    variant.qa_status === "qa_approved" && Boolean(variant.candidate_storage_object_id) && Boolean(variant.candidate_sha256),
-    "REPORT_FACTS_INCOMPLETE",
-    "Variant must be QA-approved with a rendered candidate before publishing.",
-    409,
-  );
-  const openReturns =
-    (
-      await db.query<{ count: number }>(
-        `SELECT count(*)::int AS count
-         FROM report_qa_return_items
-         WHERE fact_version_id = $1
-           AND status = 'open'
-           AND (variant_id = $2 OR locale IS NULL OR locale = $3)`,
-        [factVersion.id, variant.id, variant.locale],
-      )
-    ).rows[0]?.count ?? 0;
-  guard(
-    openReturns === 0,
-    "REPORT_QA_RETURNS_OPEN",
-    "Resolve all open targeted QA return items before publishing.",
-    409,
-  );
-
-  const activeApproval = (
-    await db.query<{
-      id: string;
-      fact_hash: string;
-      candidate_sha256: string;
-      translation_snapshot_hash: string;
-    }>(
-      `SELECT id, fact_hash, candidate_sha256, translation_snapshot_hash
-       FROM report_qa_reviews
-       WHERE variant_id = $1 AND decision = 'approve' AND invalidated_at IS NULL
-       ORDER BY created_at DESC
-       LIMIT 1`,
-      [variant.id],
-    )
-  ).rows[0];
-  if (activeApproval) {
-    guard(
-      activeApproval.fact_hash === factVersion.fact_hash &&
-        activeApproval.candidate_sha256 === variant.candidate_sha256 &&
-        activeApproval.translation_snapshot_hash === variant.translation_snapshot_hash,
-      "REPORT_QA_DRIFT_DETECTED",
-      "QA approval snapshot does not match current candidate hash or frozen facts.",
-      409,
-    );
-  }
-  const latestArtifact = (
-    await db.query<{
-      template_version_id: string;
-      source_document_hash: string;
-      output_sha256: string;
-      storage_object_id: string;
-    }>(
-      `SELECT template_version_id, source_document_hash, output_sha256, storage_object_id
-       FROM report_render_artifacts
-       WHERE variant_id = $1
-       ORDER BY created_at DESC
-       LIMIT 1`,
-      [variant.id],
-    )
-  ).rows[0] ?? null;
-  if (latestArtifact) {
-    guard(
-      latestArtifact.output_sha256 === variant.candidate_sha256 &&
-        latestArtifact.storage_object_id === variant.candidate_storage_object_id,
-      "REPORT_QA_DRIFT_DETECTED",
-      "Rendered artifact digest no longer matches the variant candidate SHA-256.",
-      409,
-    );
-    const { computeExpectedSourceDocumentHashForVariant } = await import("./report-renderer");
-    const expectedDoc = await computeExpectedSourceDocumentHashForVariant(
-      db,
-      variant.id,
-      latestArtifact.template_version_id,
-    );
-    guard(
-      expectedDoc.source_document_hash === latestArtifact.source_document_hash &&
-        expectedDoc.fact_hash === factVersion.fact_hash &&
-        expectedDoc.translation_snapshot_hash === variant.translation_snapshot_hash,
-      "REPORT_QA_DRIFT_DETECTED",
-      "Canonical report document drifted after candidate rendering; re-render before publishing.",
-      409,
-    );
-  }
-  await assertReportQaSod(db, actor, variant, factVersion, businessReport);
-
-  if (businessReport.report_kind === "sample_comparison") {
-    assertSampleComparisonPublishable(factVersion.facts as Record<string, unknown>);
-  }
-  if (businessReport.report_kind === "golden_sample_matching") {
-    assertGoldenMatchingPublishable(factVersion.facts as Record<string, unknown>);
-  }
-
-  const updated = await one(
-    db,
-    `UPDATE report_language_variants
-     SET published_storage_object_id = candidate_storage_object_id,
-         published_sha256 = candidate_sha256,
-         published_at = now(),
-         updated_at = now()
-     WHERE id = $1
-     RETURNING *`,
-    [variant.id],
-  );
-
-  await audit(db, actor, "report_variant_published", "report_language_variants", variant.id, {
-    published_sha256: variant.candidate_sha256,
-    note: input.note ?? null,
-  });
-
-  return updated;
+  // Compatibility route only. No single-file action can transition a
+  // candidate to published, even when one of several locales is approved.
+  guard(variant.published_at && variant.published_sha256 && (await db.query(
+    `SELECT 1 FROM report_publish_releases r
+      WHERE r.business_report_id=$1 AND r.fact_version_id=$2
+        AND r.published_variants_manifest @> jsonb_build_array(jsonb_build_object(
+          'variant_id',$3::uuid,'sha256',$4::text))`,
+    [variant.business_report_id, variant.fact_version_id, variant.id, variant.published_sha256],
+  )).rowCount, "REPORT_LOCALE_QA_INCOMPLETE",
+    "Individual publishing is disabled. Complete independent QA and use the atomic report release.",409);
+  return variant;
 }

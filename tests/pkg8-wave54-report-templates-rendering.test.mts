@@ -1,3 +1,4 @@
+import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
@@ -827,7 +828,13 @@ test("T54-4 (Large-Batch Multi-Page A4 Pagination & Golden Sample Matching Callo
   );
   assert(batchPdf.body.page_count >= 3, `Expected multi-page A4 PDF (>= 3 pages), got ${batchPdf.body.page_count}`);
   assert(batchPdf.body.conditional_sections_included.includes("scope_and_uninspected"));
-  const batchTxt = extractPdfTextWithPypdf(Buffer.from(batchPdf.body.pdf_base64, "base64"));
+  const batchBytes = Buffer.from(batchPdf.body.pdf_base64,"base64");
+  const batchTxt = extractPdfTextWithPypdf(batchBytes);
+  if (process.env.QCW_CAPTURE_REPORT_FIXTURES==="1") {
+    const {mkdirSync,writeFileSync}=await import("node:fs");
+    mkdirSync(".next/qc-report-review",{recursive:true});
+    writeFileSync(".next/qc-report-review/batch-50-zh.pdf",batchBytes);
+  }
   assert(batchTxt.includes(`第 ${batchPdf.body.page_count} 页 / 共 ${batchPdf.body.page_count} 页`));
 
   // 2. P2-1: Golden Sample Matching real fact freeze -> HTML & PDF render callout_events + measurement_snapshot
@@ -930,10 +937,15 @@ test("T54-5 (Out-of-TX Worker Pool, Unified S3 Object Storage, Terminal Job 409 
     assert(!artifact.includes("Fixture supplier"));
   }
 
-  // QA approve & publish en-US PDF variant
-  await reviewerA.client.fetch(`/staff/reports/variants/${enPdfVar.id}/qa-review`, { decision: "approve" }, "POST", 200);
-  const pubVar = await reviewerA.client.fetch(`/staff/reports/variants/${enPdfVar.id}/publish`, {}, "POST", 200);
-  assert.equal(pubVar.body.published_sha256, pdfArt.output_sha256);
+  // Neither a guessed digest nor a single approved language can publish a bundle.
+  const firstApproval = await reviewerA.client.fetch(`/staff/reports/variants/${enPdfVar.id}/qa-review`,
+    {decision:"approve",render_artifact_id:pdfArt.id,candidate_sha256:"0".repeat(64)}, "POST", 409);
+  assert.equal(firstApproval.body.error.code,"REPORT_LOCALE_QA_INCOMPLETE");
+  await reviewerA.client.fetch(`/staff/reports/variants/${enPdfVar.id}/qa-review`,
+    { ...await inspectCandidate(reviewerA.client,enPdfVar.id), decision:"approve" }, "POST", 200);
+  await reviewerA.client.fetch(`/staff/reports/variants/${enPdfVar.id}/publish`, {}, "POST", 409);
+  const pending = await pool.query("SELECT published_at FROM report_language_variants WHERE id=$1",[enPdfVar.id]);
+  assert.equal(pending.rows[0].published_at,null);
 
   // Failure recovery test on zh-CN PDF: simulate render failure outside TX -> 409 terminal guard on re-exec -> attempt 2 succeeds!
   const enqZh1 = await inspectorA.client.fetch(`/staff/reports/variants/${zhPdfVar.id}/render-jobs`, {}, "POST", 201);
@@ -991,6 +1003,30 @@ test("T54-5 (Out-of-TX Worker Pool, Unified S3 Object Storage, Terminal Job 409 
   const workerZhTxt = extractPdfTextWithPypdf(dlZhPdf.buffer);
   assert(!workerZhTxt.includes("[U+"));
   assert(workerZhTxt.includes("标准商品质检报告") && workerZhTxt.includes("54.2"));
+
+  const zhHtmlVar = freezeRes.body.variants.find((v:any)=>v.locale==="zh-CN" && v.artifact_kind==="online_document");
+  assert(zhHtmlVar);
+  const zhJob = await inspectorA.client.fetch(`/staff/reports/variants/${zhHtmlVar.id}/render-jobs`,{},"POST",201);
+  assert.equal((await executeReportRenderJobIsolated(zhJob.body.job.id)).status,"succeeded");
+  const unopened = await reviewerA.client.fetch(`/staff/reports/render-artifacts?variant_id=${zhHtmlVar.id}`);
+  const [latest] = unopened.body.artifacts;
+  await reviewerA.client.fetch(`/staff/reports/variants/${zhHtmlVar.id}/qa-review`,
+    {decision:"approve",render_artifact_id:latest.id,candidate_sha256:latest.output_sha256}, "POST", 409);
+  for (const v of [enHtmlVar,zhPdfVar,zhHtmlVar]) {
+    await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`,
+      {...await inspectCandidate(reviewerA.client,v.id),decision:"approve"}, "POST",200);
+  }
+  const released = await reviewerA.client.fetch(`/staff/reports/business/${piBusinessReportId}/publish-release`,{},"POST",200);
+  const manifest=released.body.release.published_variants_manifest;
+  assert.equal(manifest.length,4);
+  assert.equal(manifest.find((v:any)=>v.variant_id===enPdfVar.id).sha256,sha256(dlPdf.buffer));
+  assert.equal(manifest.find((v:any)=>v.variant_id===zhPdfVar.id).sha256,sha256(dlZhPdf.buffer));
+  const pubVar = await reviewerA.client.fetch(`/staff/reports/variants/${enPdfVar.id}/publish`, {}, "POST", 200);
+  assert.equal(pubVar.body.published_sha256, pdfArt.output_sha256);
+  const mutPub = await inspectorA.client.fetch(`/staff/reports/variants/${enPdfVar.id}/translations`,{translations:[]},"POST",409);
+  assert.equal(mutPub.body.error.code,"REPORT_VARIANT_IMMUTABLE");
+  await assert.rejects(pool.query("UPDATE report_language_variants SET qa_status='qa_returned' WHERE id=$1",[enPdfVar.id]),
+    (err:any)=>err?.code==="55000");
 
   // Publish template v4 (rollback from v1) and verify already-published en-US PDF variant & artifact are unaffected!
   const tplDetail = await tplAdmin.client.fetch(`/staff/admin/report-templates/${piTemplateId}`);
@@ -1107,5 +1143,51 @@ test("T54-6 (RBAC, Cross-Warehouse & template_admin Isolation, Custom Role, PAGE
   ]) {
     assert(localizeErrorCode(code, "en-US") !== localizeErrorCode("UNKNOWN_54", "en-US"), `Missing en-US for ${code}`);
     assert(localizeErrorCode(code, "zh-CN") !== localizeErrorCode("UNKNOWN_54", "zh-CN"), `Missing zh-CN for ${code}`);
+  }
+});
+
+test("T54-7: both locales of all five template types render legible, inspectable pages", async () => {
+  const { body } = await tplAdmin.client.fetch("/staff/admin/report-templates");
+  assert.equal(body.templates.length, 5);
+  for (const t of body.templates) {
+    const scenario = t.template_kind === "sample_comparison" ? "special_chars_and_missing_diff" : "with_tolerances_and_video";
+    for (const locale of ["zh-CN", "en-US"]) {
+      const url = `/staff/admin/report-templates/versions/${t.active_version_id}/preview`;
+      const { body: pdf } = await tplAdmin.client.fetch(url, { locale, artifact_kind:"pdf", scenario }, "POST", 200);
+      const { body: html } = await tplAdmin.client.fetch(url, { locale, artifact_kind:"online_document", scenario }, "POST", 200);
+      const bytes = Buffer.from(pdf.pdf_base64, "base64");
+      assert.equal(pdf.source_document_hash, html.source_document_hash);
+      assert.equal(sha256(bytes), pdf.output_sha256);
+      assert.ok(bytes.length < 1_000_000, "Small template preview must not contain two whole CJK fonts");
+      // Real rasterization (not text extraction): even if ToUnicode survives, each
+      // glyph must paint ink. Check every non-whitespace character on every page.
+      execFileSync(pythonExe, ["-c", `
+import sys, pypdfium2 as pdfium
+doc = pdfium.PdfDocument(sys.stdin.buffer.read())
+assert len(doc) == int(sys.argv[1])
+for i,page in enumerate(doc):
+    chars=page.get_textpage()
+    bmp=page.render(scale=2,grayscale=True)
+    pixels=bytes(bmp.buffer)
+    visible=0
+    for j in range(chars.count_chars()):
+        c=chars.get_text_range(j,1)
+        if not c or not c.isalnum(): continue
+        x0,y0,x1,y1=chars.get_charbox(j)
+        left,right=max(0,int(x0*2)),min(bmp.width,int(x1*2)+1)
+        top,bottom=max(0,bmp.height-int(y1*2)-1),min(bmp.height,bmp.height-int(y0*2)+1)
+        ink=any(min(pixels[y*bmp.stride+left:y*bmp.stride+right],default=255)<200 for y in range(top,bottom))
+        assert ink, ("blank glyph",i,j,c,(x0,y0,x1,y1))
+        visible+=1
+    assert visible>5
+`, String(pdf.page_count)], {input:bytes, stdio:["pipe","pipe","pipe"]});
+      if (process.env.QCW_CAPTURE_REPORT_FIXTURES === "1") {
+        const { mkdirSync, writeFileSync } = await import("node:fs");
+        mkdirSync(".next/qc-report-review", {recursive:true});
+        const stem = `.next/qc-report-review/${t.template_kind}-${locale}`;
+        writeFileSync(stem+".pdf", bytes);
+        writeFileSync(stem+".html", html.html);
+      }
+    }
   }
 });
