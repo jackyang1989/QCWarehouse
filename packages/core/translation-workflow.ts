@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { DB } from "../db";
+import { canReadCategoryLabels, categoryLabelEntity, checkCategoryLabelSource, checkCategoryLabelTarget } from "./category-label-source";
 import { AI_PURPOSE_CODES, type AiPurposeCode } from "./ai-contract";
 import { estimateCallMaxCents, type AiInstanceRow, type AiRateRow } from "./ai-service";
 import { enqueueTranslationJob } from "./ai-translation-service";
@@ -150,6 +151,12 @@ export async function requestFieldOrFormTranslation(
 ) {
   role(actor, ...WORKFLOW_TRANSLATOR_ROLES);
   const input = requestTranslationSchema.parse(rawBody);
+  if(input.entity_type===categoryLabelEntity) {
+    guard(input.purpose_code==="KNOWLEDGE_TRANSLATION_DRAFT" && input.cost_center==="operating_expense"
+      && !input.fields.some(f=>f.placeholders.length),
+      "INVALID_REQUEST","Category names require a catalog translation without placeholders.",422);
+    await checkCategoryLabelSource(db,actor,input.entity_id,input.source_locale,input.target_locale,input.fields);
+  }
   const srcLoc = assertEnabledLocale(input.source_locale);
   const tgtLoc = assertEnabledLocale(input.target_locale);
   guard(srcLoc !== tgtLoc, "INVALID_REQUEST", "Source and target locales must differ.", 422);
@@ -394,7 +401,7 @@ export async function requestFieldOrFormTranslation(
       placeholders: f.placeholders,
       expected_target_revision: f.expected_target_revision,
     })),
-  });
+  }, "translation_workflow");
 
   const jobItemByField = new Map(enq.items.map((it) => [String(it.field_id), String(it.id)]));
 
@@ -490,6 +497,7 @@ export async function getTranslationDiff(db: DB, actor: Actor, translationId: st
   const row = await one<Record<string, any>>(db, "select * from i18n_dynamic_translations where id = $1", [
     translationId,
   ]);
+  guard(row.entity_type!==categoryLabelEntity || canReadCategoryLabels(actor),"FORBIDDEN","Catalog access required.",403);
   const history = (
     await db.query(
       `select id, revision, status, translator_kind, human_locked, source_revision, source_hash,
@@ -522,6 +530,7 @@ export async function applyTranslationCandidate(
 ) {
   role(actor, ...WORKFLOW_REVIEW_ROLES);
   const input = applyCandidateSchema.parse(rawBody);
+  await checkCategoryLabelTarget(db,actor,translationId);
   const target = await one<Record<string, any>>(
     db,
     "select * from i18n_dynamic_translations where id = $1 for update",
@@ -633,6 +642,7 @@ export async function applyTranslationCandidate(
 
 export async function rejectTranslationCandidate(db: DB, actor: Actor, translationId: string) {
   role(actor, ...WORKFLOW_REVIEW_ROLES);
+  await checkCategoryLabelTarget(db,actor,translationId);
   const row = await one(
     db,
     `update i18n_dynamic_translations
@@ -659,6 +669,7 @@ export async function assertRequiredLocalesReadyForPublish(
   requiredLocales: readonly string[],
 ) {
   role(actor, ...WORKFLOW_REVIEW_ROLES);
+  guard(entityType!==categoryLabelEntity || canReadCategoryLabels(actor),"FORBIDDEN","Catalog access required.",403);
   const normalizedLocales = requiredLocales.map((l) => assertEnabledLocale(l));
   const blockers: Array<{ field_key: string; locale: string; status: string; reason: string }> = [];
   const latestRows: Record<string, any>[] = [];
@@ -702,6 +713,8 @@ export async function assertRequiredLocalesReadyForPublish(
 export async function publishEntityTranslations(db: DB, actor: Actor, rawBody: Record<string, unknown>) {
   role(actor, "reviewer", "super_admin");
   const input = publishEntityTranslationsSchema.parse(rawBody);
+  guard(input.entity_type !== categoryLabelEntity, "LOCALE_PUBLICATION_BLOCKED",
+    "Publish category names through the catalog review.", 409);
   const normalizedLocales = input.required_locales.map((l) => assertEnabledLocale(l));
   const blockers: Array<{ field_key: string; locale: string; status: string; reason: string }> = [];
   const toPublishIds: string[] = [];
@@ -784,6 +797,7 @@ type BatchCandidateItem = {
 
 async function collectBatchCandidates(
   db: DB,
+  actor: Actor,
   input: z.output<typeof previewBatchSchema>,
   srcLoc: EnabledLocale,
   tgtLoc: EnabledLocale,
@@ -824,6 +838,9 @@ async function collectBatchCandidates(
                   entity_type, entity_id, field_key, source_revision, source_text, status
            from i18n_dynamic_translations
            where locale = $1 and source_locale = $2 and source_text is not null
+             and (entity_type <> 'category_label_draft' or
+               (${input.purpose_code==="KNOWLEDGE_TRANSLATION_DRAFT"?"true":"false"} and
+                exists (select 1 from category_label_drafts d where d.id=entity_id and d.state='draft')))
              ${typeFilter ? "and entity_type = any($3::text[])" : ""}
            order by entity_type, entity_id, field_key, revision desc
          )
@@ -844,6 +861,12 @@ async function collectBatchCandidates(
     }
   }
 
+  // Lock category drafts in a stable order before accepting any explicit or
+  // inferred batch payload. Other domains retain their own selection logic.
+  for(const row of rawItems.filter(r=>r.entity_type===categoryLabelEntity).sort((a,b)=>a.entity_id.localeCompare(b.entity_id))) {
+    guard(input.purpose_code==="KNOWLEDGE_TRANSLATION_DRAFT","INVALID_REQUEST","Wrong category translation purpose.",422);
+    await checkCategoryLabelSource(db,actor,row.entity_id,srcLoc,tgtLoc,[row]);
+  }
   const queuedItems: BatchCandidateItem[] = [];
   let skippedProtected = 0;
   let glossaryHits = 0;
@@ -953,7 +976,7 @@ export async function previewTranslationBatch(db: DB, actor: Actor, rawBody: Rec
   const tgtLoc = assertEnabledLocale(input.target_locale);
   guard(srcLoc !== tgtLoc, "INVALID_REQUEST", "Source and target locales must differ.", 422);
 
-  const summary = await collectBatchCandidates(db, input, srcLoc, tgtLoc);
+  const summary = await collectBatchCandidates(db, actor, input, srcLoc, tgtLoc);
   return {
     total_to_process: summary.queuedItems.length,
     skipped_protected_items: summary.skippedProtected,
@@ -1002,6 +1025,8 @@ async function enqueueBatchItemChunks(params: {
       chunkIndex += 1;
       const chunk = list.slice(i, i + 10);
       const first = chunk[0]!;
+      if(first.entity_type===categoryLabelEntity && params.mode==="retry_update")
+        await checkCategoryLabelSource(params.db,params.actor,first.entity_id,params.srcLoc,params.tgtLoc,chunk);
       const enq = await enqueueTranslationJob(params.db, params.actor, {
         idempotency_key: `${params.keyPrefix}:chunk-${chunkIndex}`,
         purpose_code: params.purposeCode,
@@ -1018,7 +1043,7 @@ async function enqueueBatchItemChunks(params: {
           placeholders: [],
           expected_target_revision: c.expected_target_revision,
         })),
-      });
+      }, "translation_workflow");
       jobs.push(enq.job);
       const jiByField = new Map(enq.items.map((x) => [String(x.field_id), String(x.id)]));
 
@@ -1094,7 +1119,7 @@ export async function createTranslationBatch(db: DB, actor: Actor, rawBody: Reco
     return { batch: existing, items, deduplicated: true };
   }
 
-  const summary = await collectBatchCandidates(db, input, srcLoc, tgtLoc);
+  const summary = await collectBatchCandidates(db, actor, input, srcLoc, tgtLoc);
   const aiItems = summary.queuedItems.filter((it) => !it.glossary_match);
   if (aiItems.length > 0) {
     guard(
@@ -1236,9 +1261,9 @@ export async function getTranslationBatchDetail(db: DB, actor: Actor, batchId: s
   role(actor, ...WORKFLOW_REVIEW_ROLES);
   const batch = await one(db, "select * from translation_batch_runs where id = $1", [batchId]);
   const items = (
-    await db.query("select * from translation_batch_run_items where batch_id = $1 order by created_at, field_key", [
-      batchId,
-    ])
+    await db.query(`select * from translation_batch_run_items where batch_id = $1
+      and ($2::boolean or entity_type<>'category_label_draft') order by created_at, field_key`,
+      [batchId,canReadCategoryLabels(actor)])
   ).rows;
   return { batch, items };
 }

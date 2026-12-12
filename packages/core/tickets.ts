@@ -67,7 +67,7 @@ async function orderAcceptsAdditionalInstructions(db:DB,orderId:string,orgId:str
 }
 
 export async function inquiryCategories(db:DB) {
-  return (await db.query(`select id,labels->>'en' label from categories
+  return (await db.query(`select id,labels->>'en' label,labels->>'zh-CN' label_zh from categories
     where status in ('ACTIVE','PLANNED') and nullif(labels->>'en','') is not null order by label,id`)).rows;
 }
 export async function createPublicInquiry(db:DB,actor:Actor|null,browser:string,input:z.infer<typeof publicInquiry>) {

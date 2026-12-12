@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { DB } from "../db";
+import { canReadCategoryLabels, categoryLabelEntity, checkCategoryLabelSource, checkCategoryLabelTarget } from "./category-label-source";
 import { requireStaffMfa } from "./auth";
 import { audit, guard, hash, one, Problem, role, uuid, type Actor } from "./common";
 import { FIXED_I18N_RESOURCES } from "./i18n/messages";
@@ -390,6 +391,7 @@ export async function listDynamicTranslations(
   role(actor, ...I18N_TRANSLATOR_ROLES);
   const clauses: string[] = [];
   const params: unknown[] = [];
+  if (!canReadCategoryLabels(actor)) clauses.push("entity_type <> 'category_label_draft'");
   if (filters.entity_type) {
     params.push(filters.entity_type);
     clauses.push(`entity_type = $${params.length}`);
@@ -423,6 +425,12 @@ export async function upsertDynamicTranslation(
 ) {
   role(actor, ...I18N_TRANSLATOR_ROLES);
   const input = upsertDynamicTranslationSchema.parse(rawBody);
+  if (input.entity_type === categoryLabelEntity) {
+    await checkCategoryLabelSource(db,actor,input.entity_id,input.source_locale,input.locale,[input]);
+    guard(input.translator_kind==="human" && (!input.translated_text ||
+      (input.translated_text.length<=100 && !/[<>\r\n]/.test(input.translated_text))),
+      "INVALID_REQUEST","Enter a valid category name of 100 characters or fewer.",422);
+  }
   const targetLocale = assertEnabledLocale(input.locale);
   const sourceLocale = assertEnabledLocale(input.source_locale);
   const sourceHash = hash(input.source_text);
@@ -515,6 +523,7 @@ export async function decideDynamicTranslation(
 ) {
   role(actor, "reviewer", "super_admin");
   const input = decideDynamicTranslationSchema.parse(rawBody);
+  await checkCategoryLabelTarget(db,actor,translationId,input.decision==="approve");
   const existing = await one<{
     id: string;
     created_by: string | null;
@@ -526,6 +535,8 @@ export async function decideDynamicTranslation(
     locale: string;
   }>(db, "select * from i18n_dynamic_translations where id = $1 for update", [translationId]);
 
+  guard(input.decision !== "publish" || existing.entity_type !== categoryLabelEntity,
+    "LOCALE_PUBLICATION_BLOCKED", "Publish category names through the catalog review.", 409);
   if (input.decision === "approve" || input.decision === "publish") {
     guard(
       !["stale", "failed"].includes(existing.status),
@@ -608,6 +619,7 @@ export async function markEntityTranslationsStale(
 ) {
   role(actor, ...I18N_ADMIN_ROLES);
   const input = markTranslationsStaleSchema.parse(rawBody);
+  guard(input.entity_type!==categoryLabelEntity,"VERSION_CONFLICT","Revise the source on the catalog draft.",409);
   const newHash = hash(input.new_source_text);
   const params: unknown[] = [input.entity_type, input.entity_id, newHash];
   let fieldClause = "";

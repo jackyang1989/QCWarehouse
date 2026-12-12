@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRef, useState } from "react";
 import { Action, ErrorBlock, Form, Panel, request, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
 import { useLocale } from "./i18n-client";
+import { CategoryLocalizationDesk } from "./category-localization";
 import { TranslationComparison, translationPurposeLabel, translationStatusLabel } from "./translation-comparison";
 import { AI_PURPOSE_CODES } from "../packages/core/ai-contract";
 import type { Actor } from "../packages/core/common";
@@ -25,7 +26,8 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
   const translationsLoad = useLoad("/staff/admin/i18n/translations");
   const batchesLoad = useLoad("/staff/admin/translations/batches");
 
-  const [tab, setTab] = useState<"completeness" | "review" | "batches">("completeness");
+  const [tab, setTab] = useState<"completeness" | "review" | "batches" | "category_names">("completeness");
+  const [categoryDraft, setCategoryDraft] = useState<string>();
   const diffRequest = useRef(0);
   const [selectedBatchId, setSelectedBatchId] = useState<string>("");
   const [previewParams, setPreviewParams] = useState<{
@@ -65,6 +67,7 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
         <div className="row flexwrap" style={{ gap: 8, alignItems: "center" }}>
           {([
             ["completeness", copy("Completeness", "译文完整度")],
+            ["category_names", copy("Category names", "类目名称")],
             ["review", copy(`Review queue (${translations.length})`, `审核队列（${translations.length}）`)],
             ["batches", copy(`Batch jobs (${batches.length})`, `批量任务（${batches.length}）`)],
           ] as const).map(([k, lbl]) => (
@@ -89,6 +92,7 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
       {batchesLoad.error && <ErrorBlock error={batchesLoad.error} />}
       {err ? <ErrorBlock error={err instanceof Error ? err.message : String(err)} /> : null}
 
+      {tab === "category_names" && <CategoryLocalizationDesk actor={actor} initialDraft={categoryDraft} onPublished={reloadAll}/>}
       {tab === "completeness" && (
         <div className="stack">
           <Panel title={copy("Languages", "已注册语言架构与隔离控制（未来语种架构存在但不提前发布）")}>
@@ -152,7 +156,8 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
               headers={copy("Field|Language|Revision|Status|Candidate|Translation|Actions", "字段|语言|版本|当前状态|候选状态|译文摘要|操作").split("|")}
               empty={copy("No translations yet.", "暂无译文记录。")}
               rows={translations.map((r) => [
-                <span key="ef"><code>{String(r.entity_type)}</code> · {String(r.field_key)}</span>,
+                <span key="ef">{r.entity_type==="category_label_draft" ? copy("Category name", "类目名称")
+                  : <><code>{String(r.entity_type)}</code> · {String(r.field_key)}</>}</span>,
                 <code key="l">{String(r.locale)}</code>,
                 `r${r.revision}`,
                 <Tag key="st" tone={r.status === "published" ? "green" : r.status === "stale" || r.status === "failed" ? "red" : "yellow"}>{translationStatusLabel(String(r.status), locale)}</Tag>,
@@ -207,7 +212,12 @@ export function AdminTranslationsDesk({ actor }: { actor: Actor }) {
                 }}
               />
               <div className="form-actions">
-                {canReview && diffInfo.translation.created_by !== actor.id &&
+                {diffInfo.translation.entity_type==="category_label_draft" ?
+                  <button type="button" className="button sm" onClick={()=>{
+                    setCategoryDraft(diffInfo.translation.entity_id);
+                    setTab("category_names");
+                  }}>{copy("Review the catalog draft", "查看类目草稿")}</button>
+                  : canReview && diffInfo.translation.created_by !== actor.id &&
                   ["human_draft", "machine_draft", "pending_review", "approved"].includes(diffInfo.translation.status) && (
                   <Action sm primary run={async () => {
                     const decision = diffInfo.translation.status === "approved" ? "publish" : "approve";

@@ -1,5 +1,6 @@
 import type { DB } from "../db";
 import { uuid } from "./common";
+import { categoryLabelEntity, categoryLabelField } from "./category-label-source";
 
 /**
  * Synchronizes terminal/item outcomes of an executed `ai_translation_jobs` run back into:
@@ -95,6 +96,26 @@ export async function syncCompletedTranslationJobToDynamicFields(db: DB, jobId: 
       )
     ).rows[0];
     if (batchItem) impactedBatchIds.add(batchItem.batch_id);
+
+    if (job.entity_type===categoryLabelEntity) {
+      const open = await db.query(
+        `select id from category_label_drafts where id=$1 and state='draft'
+           and source_locale=$2 and source_revision=$3 and source_text=$4 and source_hash=$5 for update`,
+        [job.entity_id,job.source_locale,ji.source_revision,ji.source_text,ji.source_hash]);
+      if(!open.rowCount || ji.field_id!==categoryLabelField ||
+          job.target_locale!==(job.source_locale==="zh-CN"?"en-US":"zh-CN")) {
+        // Keep the job receipt, never its late candidate text, on the old draft.
+        // A separately approved human translation or a published name is immutable here.
+        await db.query(`update i18n_dynamic_translations set status='stale',candidate_status='stale_candidate',
+            updated_at=now() where entity_type=$1 and entity_id=$2 and ai_job_item_id=$3
+            and status='queued' and translated_text is null`,[job.entity_type,job.entity_id,ji.id]);
+        if(batchItem && batchItem.batch_status!=="cancelled") {
+          await db.query(`update translation_batch_run_items set status='stale_candidate',updated_at=now()
+            where id=$1 and status in ('queued','running','paused')`,[batchItem.id]);
+        }
+        continue;
+      }
+    }
 
     const latestDyn = (
       await db.query<{

@@ -650,6 +650,8 @@ export async function revokeCapability(db:DB,actor:Actor,id:string,reason:string
 export async function createCategory(db:DB,actor:Actor,input:{slug:string;labels:{en:string;"zh-CN":string};parent_id?:string}) {
   role(actor,"template_admin","super_admin");
   await lock(db,"category:"+input.slug);
+  guard(!(await db.query("select 1 from category_label_drafts where slug=$1 and state='draft'",[input.slug])).rowCount,
+    "RECORD_CONFLICT","This category name is awaiting catalog review.",409);
   const cat=await one(db,`insert into categories(id,slug,parent_id,labels,status,admission_snapshot)
     values($1,$2,$3,$4,'PLANNED',null) returning id,slug,labels,status,revision`,
     [uuid(),input.slug,input.parent_id??null,input.labels]);

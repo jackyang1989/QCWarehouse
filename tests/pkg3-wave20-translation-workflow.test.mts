@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
@@ -226,6 +226,58 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
   await inspector.loginWithMfa("insp.only.w20@qcw.test");
   const customer = new Client();
   await customer.loginWithMfa("customer@qcw.test");
+
+  const support=new Client();
+  const names="/staff/admin/category-localizations";
+  const editor="/staff/admin/i18n/translations";
+  const actions="/staff/admin/translations";
+  const entity="category_label_draft";
+  const labelsFor=async (id:string)=>(await reviewer.fetch(`${editor}?entity_type=${entity}&entity_id=${id}`))
+    .translations.sort((a:{revision:number},b:{revision:number})=>b.revision-a.revision);
+  const manual=(id:string,revision:number,source:string,target:string)=>({
+    entity_type:entity,entity_id:id,field_key:"display_name",source_revision:revision,source_text:source,
+    source_locale:"zh-CN",locale:"en-US",translated_text:target,translator_kind:"human",submit_for_review:true,
+  });
+  const approve=(id:string)=>reviewer.fetch(`${editor}/${id}/decide`,{decision:"approve"});
+  const publish=(id:string,targetId:string,expected=200)=>reviewer.fetch(`${names}/${id}/publish`,{translation_id:targetId},"POST",expected);
+  const visitor=new Client();
+  const options=async ()=>(await visitor.fetch("/public/inquiry-categories")).categories as {id:string;label:string;label_zh?:string}[];
+  const race=async (a:Promise<unknown>,b:Promise<unknown>)=>{
+    const result=await Promise.allSettled([a,b]);
+    assert.equal(result.filter(v=>v.status==="fulfilled").length,1);
+    const conflict=result.find(v=>v.status==="rejected");
+    assert(conflict && conflict.reason instanceof Error);
+    assert.match(conflict.reason.message,/expected 200, got 409:/);
+  };
+
+  await suite.test("T01b: category draft without a provider remains private; human fallback and withdrawal",async()=>{
+    const slug="local-source-w20";
+    const input={slug,base_revision:0,source_locale:"zh-CN",source_text:"轻薄夹克"};
+    const before=await options();
+    assert(before.some(c=>c.label==="Apparel"),"The English inquiry contract remains intact");
+    const key=randomUUID(), calls=aiCallCount;
+    const draft=await tplAdmin.fetch(names,input,"POST",200,key);
+    assert.equal(draft.translation,"manual_fallback");
+    assert.deepEqual(await tplAdmin.fetch(names,input,"POST",200,key),draft);
+    assert.equal((await tplAdmin.fetch(names,{...input,draft_id:draft.id})).translation,"unchanged");
+    assert.equal((await labelsFor(draft.id))[0].status,"untranslated");
+    assert.equal(aiCallCount,calls);
+    assert.deepEqual(await options(),before);
+    assert.equal((await pool.query("select 1 from categories where slug=$1",[slug])).rowCount,0);
+    await tplAdmin.fetch("/staff/admin/categories",{slug,labels:{"zh-CN":"抢先占位",en:"Duplicate"}},"POST",409);
+    await visitor.fetch("/public/inquiries",{email:"local-test@qcw.test",category_id:draft.id,
+      description:"Try an unpublished category",sample_count:1},"POST",422);
+    const entry=manual(draft.id,1,input.source_text,"Light jackets");
+    const human=(await tplAdmin.fetch(editor,entry,"POST",201)).translation;
+    assert.equal(human.status,"pending_review");
+    await approve(human.id);
+    assert.deepEqual(await options(),before);
+    await reviewer.fetch(`${names}/${draft.id}/withdraw`,{},"POST",403);
+    assert.equal((await tplAdmin.fetch(`${names}/${draft.id}/withdraw`,{})).state,"withdrawn");
+    await publish(draft.id,human.id,409);
+    await tplAdmin.fetch(editor,entry,"POST",409);
+    assert.deepEqual(await options(),before);
+  });
 
   const knowledgeEntityId = randomUUID();
   await suite.test("T01a: large template forms retain every field and honor the request contract", async () => {
@@ -938,5 +990,237 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
       200,
     );
     assert.equal(pubCat.published_count, 2);
+  });
+
+  await suite.test("T06: publish the exact bilingual name through the catalog; inquiries retain the approved snapshot", async()=>{
+    const slug="catalog-rain-shells";
+    const initial={slug,source_locale:"zh-CN",source_text:"防雨外套",translated_text:"Rain shells",base_revision:0};
+    const other={slug:"catalog-other",base_revision:0,source_text:"其他",source_locale:"zh-CN",auto_fill:false};
+    for(const denied of [inspector,customer]) {
+      await denied.fetch(names,undefined,"GET",403);
+      await denied.fetch(names,initial,"POST",403);
+    }
+    await reviewer.fetch(names,initial,"POST",403);
+    const authorView=await tplAdmin.fetch(names);
+    assert.equal(authorView.canEdit,true); assert.equal(authorView.canPublish,false);
+    const before=await options();
+    const draft=await tplAdmin.fetch(names,initial);
+    assert.equal(draft.translation,"manual_submitted");
+    const desk=await reviewer.fetch(names);
+    const row=desk.versions.find((v:{id:string})=>v.id===draft.id);
+    assert.equal(desk.canPublish,true); assert.equal(desk.canEdit,false);
+    assert.equal(row.en,initial.translated_text); assert.equal(row.zh,initial.source_text);
+    assert(!JSON.stringify(desk).includes("admission_snapshot"));
+    assert.deepEqual(await options(),before);
+    const tr=(await labelsFor(draft.id))[0];
+    const body={entity_type:entity,entity_id:draft.id,required_fields:["display_name"],required_locales:["en-US"]};
+    const record=manual(draft.id,1,initial.source_text,initial.translated_text);
+    await publish(draft.id,tr.id,409);
+    await tplAdmin.fetch(`${editor}/${tr.id}/decide`,{decision:"approve"},"POST",403);
+    await approve(tr.id);
+    await reviewer.fetch(`${editor}/${tr.id}/decide`,{decision:"publish"},"POST",409);
+    await reviewer.fetch(`${actions}/publish-entity`,body,"POST",409);
+    await tplAdmin.fetch(`${names}/${draft.id}/publish`,{translation_id:tr.id},"POST",403);
+    await tplAdmin.fetch(editor,{...record,source_revision:2},"POST",409);
+    await tplAdmin.fetch(editor,{...record,source_text:"另一个名称"},"POST",409);
+    await tplAdmin.fetch(editor,{...record,locale:"zh-CN"},"POST",409);
+    await tplAdmin.fetch(editor,{...record,field_key:"scope_note"},"POST",409);
+    await tplAdmin.fetch(`${actions}/request`,{entity_type:entity,entity_id:draft.id,
+      fields:[{field_key:"display_name",source_text:"其他原文"}]},"POST",409);
+    await tplAdmin.fetch(`${editor}/mark-stale`,{entity_type:entity,entity_id:draft.id,new_source_text:"错误原文"},"POST",409);
+    assert.equal((await labelsFor(draft.id))[0].status,"approved");
+    const otherDraft=await tplAdmin.fetch(names,other);
+    await publish(otherDraft.id,tr.id,409);
+    assert.deepEqual(await options(),before);
+
+    // Fall back to a real staff invitation, not a manufactured permission or a borrowed admin session.
+    const workEmail=`catalog-support-${randomUUID().slice(0,8)}@qcw.test`;
+    const invitation=await admin1.fetch("/staff/admin/employees",{
+      display_name:"Catalog Inquiry Support",work_email:workEmail,roles:["support"],
+    },"POST",201);
+    const token=invitation.activation_token;
+    const setup=await support.fetch("/staff/invitations/start-mfa",{token});
+    const password=`W20a!${randomUUID()}`;
+    const generateTotp=(offset:number)=>{
+      const slot=Buffer.alloc(8);
+      slot.writeBigUInt64BE(BigInt(Math.floor((Date.now()+offset)/30000)));
+      const h=createHmac("sha1",Buffer.from(setup.totp_secret_hex,"hex")).update(slot).digest();
+      return String((h.readUInt32BE(h[19]!&15)&0x7fffffff)%1000000).padStart(6,"0");
+    };
+    await support.fetch("/staff/invitations/accept",{token,password,totp_code:generateTotp(-30000)});
+    await support.fetch("/staff/auth/login",{email:workEmail,password,otp:generateTotp(0)});
+    await support.fetch(names,undefined,"GET",403);
+    assert.deepEqual((await support.fetch(`${editor}?entity_type=${entity}`)).translations,[]);
+    await support.fetch(`${actions}/${tr.id}/diff`,undefined,"GET",403);
+    await support.fetch(`${actions}/publish-check`,body,"POST",403);
+    await support.fetch(editor,record,"POST",403);
+    const existing=await support.fetch(`${editor}?entity_type=category`);
+    assert(existing.translations.some((r:{field_key:string})=>r.field_key==="display_name"));
+    assert.equal((await support.fetch(`${actions}/${existing.translations[0].id}/diff`)).translation.entity_type,"category");
+
+    const release=await publish(draft.id,tr.id), categoryId=release.category_id;
+    const findPublished=async()=>(await options()).find(c=>c.id===categoryId);
+    const first={id:categoryId,label:initial.translated_text,label_zh:initial.source_text};
+    assert.deepEqual(await findPublished(),first);
+    const readCategory=async()=>(await pool.query("select labels,status,admission_snapshot,revision from categories where id=$1",[categoryId])).rows[0];
+    const firstCategory=await readCategory();
+    assert.equal(firstCategory.status,"PLANNED"); assert.equal(firstCategory.admission_snapshot,null);
+    await admin1.fetch(`/staff/admin/categories/${categoryId}/status`,{status:"ACTIVE"},"POST",422);
+    await tplAdmin.fetch(editor,record,"POST",409);
+    assert.equal((await labelsFor(draft.id))[0].status,"published");
+
+    const inquiry={email:"catalog-frozen@qcw.test",category_id:categoryId,sample_count:101,
+      description:"Please estimate outerwear lining checks for 101 garments."};
+    const legacy=await visitor.fetch("/public/inquiries",inquiry,"POST",201);
+    const structured=await visitor.fetch("/public/inquiries/structured",{...inquiry,
+      inquiry_type:"over_online_limit",subject:"Rain shell inspection",locale:"zh-CN",source_route:"/contact"},"POST",201);
+    assert.equal(structured.is_order_created,false);
+    const readSnapshots=async()=>(await pool.query(`select public_no,details->'category_labels' as labels from tickets
+      where public_no=any($1::text[]) order by public_no`,[[legacy.public_no,structured.ticket_public_no]])).rows;
+    const snapshots=await readSnapshots();
+    assert.equal(snapshots.length,2);
+    for(const snap of snapshots) assert.deepEqual(snap.labels,firstCategory.labels);
+
+    // The catalog owner repeats a PLANNED status command while an edit is under review.
+    // This must keep the old translation, old status, and existing tickets fully intact.
+    const edit={slug,base_revision:firstCategory.revision,category_id:categoryId,
+      source_locale:"en-US",source_text:"Packable rain shells",translated_text:"轻便防雨外套"};
+    const editDraft=await admin1.fetch(names,edit);
+    const editTr=(await labelsFor(editDraft.id))[0];
+    await approve(editTr.id);
+    await admin1.fetch(`${names}/${editDraft.id}/publish`,{translation_id:editTr.id},"POST",403);
+    const updated=await admin1.fetch(`/staff/admin/categories/${categoryId}/status`,{status:"PLANNED"});
+    const prior=await readCategory();
+    assert.equal(prior.revision,updated.revision);
+    assert.deepEqual(prior.labels,firstCategory.labels);
+    await publish(editDraft.id,editTr.id,409);
+    assert.deepEqual(await findPublished(),first); assert.deepEqual(await readCategory(),prior);
+    assert.equal((await labelsFor(editDraft.id))[0].status,"approved");
+    assert.deepEqual(await readSnapshots(),snapshots);
+    const corrected=await admin1.fetch(names,{...edit,base_revision:updated.revision,draft_id:editDraft.id});
+    await publish(editDraft.id,editTr.id,409);
+    const current=(await labelsFor(corrected.id))[0];
+    assert.equal(current.source_revision,3); assert.equal(current.locale,"zh-CN");
+    await approve(current.id);
+    await publish(corrected.id,editTr.id,409);
+    assert.deepEqual(await findPublished(),first);
+    await publish(corrected.id,current.id);
+    assert.deepEqual(await findPublished(),{id:categoryId,label:edit.source_text,label_zh:edit.translated_text});
+    assert.deepEqual(await readSnapshots(),snapshots);
+    const latest=await readCategory();
+    assert.equal(latest.revision,updated.revision+1); assert.equal(latest.status,prior.status);
+    assert.deepEqual(latest.admission_snapshot,prior.admission_snapshot);
+    const history=(await reviewer.fetch(names)).versions.filter((v:{slug:string})=>v.slug===slug);
+    assert.deepEqual(history.map((v:{state:string})=>v.state),["published","superseded","published"]);
+    assert.equal(history[2].en,first.label); assert.equal(history[2].zh,first.label_zh);
+  });
+
+  await suite.test("T07: the category translation worker respects source rollover, manual edits and closure", async()=>{
+    const payload={slug:"catalog-job-w20",base_revision:0,source_text:"长袖抓绒上衣",source_locale:"zh-CN"};
+    const draft=await tplAdmin.fetch(names,payload);
+    assert.equal(draft.translation,"queued");
+    const tr=(await labelsFor(draft.id))[0];
+    assert.equal(tr.status,"queued"); assert.ok(tr.ai_job_id);
+    const field={field_key:"display_name",source_revision:1,source_text:payload.source_text};
+    const input={entity_type:entity,entity_id:draft.id,source_locale:"zh-CN",target_locale:"en-US",fields:[field]};
+    const oldJob=`/ai/translations/jobs/${tr.ai_job_id}`;
+    assert.equal((await reviewer.fetch(oldJob)).items[0].source_text,payload.source_text);
+    for(const denied of [inspector,customer,support]) await denied.fetch(oldJob,undefined,"GET",403);
+    for(const denied of [support,reviewer]) {
+      await denied.fetch(`/staff/admin/ai/jobs/${tr.ai_job_id}/cancel`,{},"POST",403);
+      await denied.fetch(`/staff/admin/ai/jobs/${tr.ai_job_id}/retry`,{},"POST",403);
+    }
+    await tplAdmin.fetch("/ai/translations/jobs",{...input,idempotency_key:randomUUID(),
+      purpose_code:"KNOWLEDGE_TRANSLATION_DRAFT",items:[{field_id:"display_name",source_text:payload.source_text}]},"POST",403);
+    const dup=await tplAdmin.fetch(actions+"/request",{...input,mode:"auto_blur"});
+    assert.equal(dup.queued,false);
+    assert.equal((await labelsFor(draft.id)).length,1);
+    const next=await tplAdmin.fetch(names,{...payload,draft_id:draft.id,source_text:"抓绒夹克",translated_text:"Fleece jackets"});
+    await reviewer.fetch(oldJob,undefined,"GET",409);
+    await tplAdmin.fetch(actions+"/request",{...input,mode:"single_field"},"POST",409);
+    await tplAdmin.fetch(actions+"/batches/preview",{
+      items:[{entity_type:entity,entity_id:draft.id,...field}]},"POST",409);
+    while(await workOnce()) {}
+    const late=(await labelsFor(draft.id))[0];
+    assert.equal(late.candidate_status,"stale_candidate");
+    assert.equal(late.translated_text,null); assert.equal(late.candidate_text,null);
+    const current=(await labelsFor(next.id))[0];
+    assert.equal(current.source_revision,2);
+    assert.equal(current.translated_text,"Fleece jackets");
+    await approve(current.id);
+    const live=await publish(next.id,current.id);
+    assert.deepEqual((await options()).find(c=>c.id===live.category_id),
+      {id:live.category_id,label:"Fleece jackets",label_zh:"抓绒夹克"});
+
+    const open={...payload,slug:"catalog-human-w20",source_text:"速干长裤"};
+    const hand=await tplAdmin.fetch(names,open);
+    assert.equal(hand.translation,"queued");
+    const human=(await tplAdmin.fetch(editor,manual(hand.id,1,open.source_text,"Quick-dry trousers"),"POST",201)).translation;
+    await reviewer.fetch(`${editor}/${human.id}/decide`,{decision:"lock_human"});
+    await approve(human.id);
+    while(await workOnce()) {}
+    const kept=(await labelsFor(hand.id))[0];
+    assert.equal(kept.id,human.id); assert.equal(kept.status,"approved");
+    assert.equal(kept.candidate_status,"pending_apply"); assert.equal(kept.human_locked,true);
+    assert.equal(kept.translated_text,"Quick-dry trousers");
+    const res=await publish(hand.id,kept.id);
+    await reviewer.fetch(`${actions}/${kept.id}/apply-candidate`,{confirm_overwrite_human_lock:true},"POST",409);
+    assert.equal((await options()).find(c=>c.id===res.category_id)?.label,"Quick-dry trousers");
+
+    // Exercise the same approved route with a real empty field, then the formal
+    // approval and projection steps. A generated draft is never a publication.
+    const auto=await tplAdmin.fetch(names,{...payload,slug:"catalog-auto-w20",source_text:"轻便运动背心"});
+    assert.equal(auto.translation,"queued");
+    while(await workOnce()) {}
+    const autoTarget=(await labelsFor(auto.id))[0];
+    assert.equal(autoTarget.translated_text,"Translated 轻便运动背心");
+    assert.equal(autoTarget.translator_kind,"ai");
+    assert(["pending_review","machine_draft"].includes(autoTarget.status));
+    await publish(auto.id,autoTarget.id,409);
+    await approve(autoTarget.id);
+    const autoPublished=await publish(auto.id,autoTarget.id);
+    assert.equal((await options()).find(c=>c.id===autoPublished.category_id)?.label,autoTarget.translated_text);
+
+    const batchDraft=await tplAdmin.fetch(names,{...payload,slug:"catalog-batch-w20",source_text:"越野跑外套",auto_fill:false});
+    const batch=await tplAdmin.fetch(actions+"/batches",{
+      idempotency_key:randomUUID(),items:[{entity_type:entity,entity_id:batchDraft.id,...field,source_text:"越野跑外套"}],
+    },"POST",201);
+    const batchPath=`${actions}/batches/${batch.batch.id}`;
+    assert.equal((await reviewer.fetch(batchPath)).items[0].source_text,"越野跑外套");
+    assert.deepEqual((await support.fetch(batchPath)).items,[]);
+    await tplAdmin.fetch(`${names}/${batchDraft.id}/withdraw`,{});
+    while(await workOnce()) {}
+    assert.equal((await reviewer.fetch(batchPath)).items[0].status,"stale_candidate");
+    assert.equal((await labelsFor(batchDraft.id))[0].translated_text,null);
+  });
+
+  await suite.test("T08: one slug reservation and one terminal decision under competing requests", async()=>{
+    const input={slug:"catalog-concurrent",base_revision:0,source_locale:"zh-CN",
+      source_text:"可逆棉服",translated_text:"Reversible jackets"};
+    const draft=await tplAdmin.fetch(names,input);
+    const tr=(await labelsFor(draft.id))[0];
+    await approve(tr.id);
+    await race(publish(draft.id,tr.id),tplAdmin.fetch(`${names}/${draft.id}/withdraw`,{}));
+    const terminal=(await reviewer.fetch(names)).versions.find((v:{id:string})=>v.id===draft.id);
+    assert(["published","withdrawn"].includes(terminal.state));
+    const count=(await options()).filter(c=>c.label===input.translated_text).length;
+    assert.equal(count,terminal.state==="published"?1:0);
+    assert.equal((await labelsFor(draft.id))[0].status,terminal.state==="published"?"published":"approved");
+
+    const slug="catalog-concurrent-slug";
+    await race(tplAdmin.fetch(names,{...input,slug}),
+      admin1.fetch("/staff/admin/categories",{slug,labels:{"zh-CN":"经典羽绒服",en:"Classic down jackets"}}));
+    const view=await reviewer.fetch(names);
+    const open=view.versions.filter((v:{slug:string;state:string})=>v.slug===slug && v.state==="draft");
+    const accepted=view.categories.filter((v:{slug:string})=>v.slug===slug);
+    assert.equal(open.length+accepted.length,1);
+    const visible=(await options()).filter(c=>c.label==="Classic down jackets");
+    assert.equal(visible.length,accepted.length);
+    if(accepted.length) assert.equal(visible[0].id,accepted[0].id);
+    else await tplAdmin.fetch(`${names}/${open[0].id}/withdraw`,{});
+
+    const both={...input,slug:"catalog-concurrent-drafts"};
+    await race(tplAdmin.fetch(names,both),admin1.fetch(names,{...both,source_text:"天蓝色棉服",translated_text:"Blue jackets"}));
+    assert.equal((await reviewer.fetch(names)).versions.filter((v:{slug:string})=>v.slug===both.slug).length,1);
   });
 });

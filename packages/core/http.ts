@@ -247,6 +247,7 @@ import {
   upsertSupportQuickReply,
 } from "./support-center";
 import { approveDisposalCase, approveIncidentResolution, approveStocktake, createDisposalCase, createIncident, createLocations, createStocktake, customerReadIncident, customerRespondIncident, executeDisposalCase, listIncidents, listOverdueAndRestrictedQueue, listStocktakes, locationBatchSchema, locationMaster, proposeIncidentResolution, resolveIncidentCompensation, scanStocktakeItem, setLocationActive, storageMovementDesk, submitStocktake } from "./storage";
+import { listCategoryLabels, publishCategoryLabel, publishCategoryLabelSchema, saveCategoryLabel, saveCategoryLabelSchema, withdrawCategoryLabel } from "./category-localization";
 import { acceptScope, approveCapability, cancelOrder, computeOrderRefundStage, configureLegalEntity, convertOrderToTwo, createCapability, createCategory, createTermsVersion, discrepancyResolutionKind, evaluateLaunchReadiness, exportCustomerPrivacyData, extendOrderArrival, holdOrder, moveItem, newTemplate, orderCaseCategory, retireSkuPriceWrite, publishTemplate, publishTermsVersion, recordLaunchSignoff, recordRecoveryDrill, recordRehearsalRun, reportIssue, requestCustomerPrivacyAction, requestOrderAfterSales, respondOrderMismatch, resumeOrder, revokeCapability, scopeProposal, scopeReview, setAddress, setDisposalExecutionSwitch, setOfferEnabled, staffSchemas, systemHealthAndBackupCheck, updateBusinessCalendar, updateCategoryStatus, updateWarehouseAddress, upsertOffer } from "./operations";
 import {
   approvePrivacyRequest,
@@ -5882,7 +5883,24 @@ async function handlePostWave70Routes(req:Request,path:string,url:URL,actor:Acto
     ?? (await handleWave78LaborVerificationRoutes(req,path,url,actor))
     ?? (await handleWave79ExceptionProfitRoutes(req,path,url,actor))
     ?? (await handleWave81CommercialApprovalRoutes(req,path,url,actor))
+    ?? (await handleCategoryLabelRoutes(req,path,actor))
     ?? handleWave72ConfigRoutes(req,path,url,actor);
+}
+
+async function handleCategoryLabelRoutes(req:Request,path:string,actor:Actor|null):Promise<Response|null> {
+  const method=req.method;
+  if(method==="GET" && path==="/staff/admin/category-localizations")
+    return json(await transaction(db=>listCategoryLabels(db,actorRequired(actor))));
+  if(method==="POST" && path==="/staff/admin/category-localizations")
+    return extraWrite(req,path,actor,saveCategoryLabelSchema,saveCategoryLabel);
+  const categoryLabelAction=path.match(/^\/staff\/admin\/category-localizations\/([a-f0-9-]{36})\/(publish|withdraw)$/i);
+  if(method==="POST" && categoryLabelAction) {
+    const draftId=idSchema.parse(categoryLabelAction[1]);
+    if(categoryLabelAction[2].toLowerCase()==="publish")
+      return extraWrite(req,path,actor,publishCategoryLabelSchema,(db,a,b)=>publishCategoryLabel(db,a,draftId,b.translation_id));
+    return extraWrite(req,path,actor,z.object({}).strict(),(db,a)=>withdrawCategoryLabel(db,a,draftId));
+  }
+  return null;
 }
 
 async function handleWirelessCaptureRoutes(req:Request,path:string,url:URL,actor:Actor|null,staffSessionHash:string):Promise<Response|null> {

@@ -25,6 +25,7 @@ import { AdminFinanceAnalytics, AdminPaymentsWorkbench, AdminRefundsWorkbench } 
 import { AdminOrdersWorkbench } from "./admin-orders";
 import { AdminDispositionsWorkbench, AdminIncidentsWorkbench, AdminOverviewDashboard } from "./admin-operations";
 import { BilingualEntityPanel } from "./bilingual-editor";
+import { CategoryLocalizationDesk } from "./category-localization";
 import { OperationNoteList, OperationNotes } from "./operation-notes";
 import { operationNoteLimit } from "../packages/core/order-note-limits";
 import { OpeningDesk } from "./admin/setup/desk";
@@ -2543,36 +2544,9 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
             })}
             empty="暂无类目记录。"
           />
-          {canAuthorTemplate&&<>
-            <hr className="divider"/>
-            <Form inline label="新建规划类目（初始草稿状态，不直接开放售卖）" run={async f=>{
-              await request("/staff/admin/categories","POST",{slug:text(f,"slug"),labels:{en:text(f,"en"),"zh-CN":text(f,"zh")}});reload();
-            }}><Field name="slug" label="类目编码"/><Field name="zh" label="中文名称"/><Field name="en" label="英文名称"/></Form>
-          </>}
         </Panel>
-        {(translatingCategory??(data.categories??[])[0])&&(
-          <BilingualEntityPanel
-            key={String((translatingCategory??(data.categories??[])[0]).id)}
-            entityType="category"
-            entityId={String((translatingCategory??(data.categories??[])[0]).id)}
-            entityLabel={`类目：${String((translatingCategory??(data.categories??[])[0]).labels?.["zh-CN"]??(translatingCategory??(data.categories??[])[0]).slug)}`}
-            actor={actor}
-            fields={[
-              {
-                field_key: "display_name",
-                label: "类目名称 (Display Name)",
-                source_text: String((translatingCategory??(data.categories??[])[0]).labels?.["zh-CN"]??""),
-                source_revision: 1,
-              },
-              {
-                field_key: "scope_note",
-                label: "准入与适用范围说明",
-                source_text: String((translatingCategory??(data.categories??[])[0]).admission_snapshot?.pilot_evidence??"仅在 SOP 与质检模板审核后开放接单"),
-                source_revision: 1,
-              },
-            ]}
-          />
-        )}
+        {canAuthorTemplate&&<CategoryLocalizationDesk key={translatingCategory?.id??"catalog"}
+          actor={actor} initialSlug={translatingCategory?.slug} onPublished={reload}/>}
       </>}
 
       {catalogTab==="offers"&&superAdmin&&<Panel title="服务模板与历史费率" subtitle="此处仅管理履约模板关联。旧费率为历史参考，不用于新单报价。">

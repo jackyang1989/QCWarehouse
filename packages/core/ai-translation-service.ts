@@ -28,6 +28,7 @@ import { requireStaffMfa } from "./auth";
 import { audit, guard, hash, one, Problem, role, uuid, type Actor } from "./common";
 import { assertEnabledLocale } from "./locale-contract";
 import { syncCompletedTranslationJobToDynamicFields } from "./translation-workflow-sync";
+import { categoryLabelEntity, canReadCategoryLabels, checkCategoryLabelSource } from "./category-label-source";
 
 export const createPromptDraftSchema = z.object({
   purpose_code: z.enum(AI_PURPOSE_CODES),
@@ -945,8 +946,16 @@ export async function enqueueTranslationJob(
   db: DB,
   actor: Actor,
   rawBody: Record<string, unknown>,
+  origin?: "translation_workflow",
 ) {
   const input = enqueueTranslationJobSchema.parse(rawBody);
+  if(input.entity_type===categoryLabelEntity) {
+    guard(origin==="translation_workflow" && input.tenant_scope_key==="internal:staff"
+      && input.purpose_code==="KNOWLEDGE_TRANSLATION_DRAFT" && input.cost_center==="operating_expense",
+      "FORBIDDEN","Request translations in the catalog editor.",403);
+    await checkCategoryLabelSource(db,actor,input.entity_id,input.source_locale,input.target_locale,
+      input.items.map(item=>({...item,field_key:item.field_id})));
+  }
   const srcLoc = assertEnabledLocale(input.source_locale);
   const tgtLoc = assertEnabledLocale(input.target_locale);
   guard(srcLoc !== tgtLoc, "INVALID_REQUEST", "Source and target locales must differ.", 422);
@@ -2018,7 +2027,22 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
   });
 }
 
+async function guardCatalogJob(db:DB, actor:Actor, jobId:string, manage:boolean) {
+  const job=(await db.query(
+    `select entity_id,created_by from ai_translation_jobs where id=$1 and entity_type=$2 ${manage?"for update":""}`,
+    [jobId,categoryLabelEntity])).rows[0];
+  if(!job) return;
+  guard(canReadCategoryLabels(actor) && (!manage || actor.roles.includes("super_admin")
+    || (actor.roles.includes("template_admin") && actor.id===job.created_by)),
+    "FORBIDDEN","Catalog job access required.",403);
+  // An authorized reviewer can read active work, not start another author's job.
+  // Closed work retains its audit receipt and history on the category itself.
+  const active=await db.query("select 1 from category_label_drafts where id=$1 and state='draft' for share",[job.entity_id]);
+  guard(active.rowCount,"VERSION_CONFLICT","The category draft has closed.",409);
+}
+
 export async function getTranslationJobDetail(db: DB, actor: Actor, jobId: string) {
+  await guardCatalogJob(db,actor,jobId,false);
   const job = await one<Record<string, any>>(db, "select * from ai_translation_jobs where id = $1", [jobId]);
   if (actor.kind === "customer") {
     guard(job.tenant_scope_key === `org:${actor.org}`, "FORBIDDEN", "Cannot view another customer's translation job.", 403);
@@ -2033,6 +2057,7 @@ export async function getTranslationJobDetail(db: DB, actor: Actor, jobId: strin
 
 export async function cancelTranslationJob(db: DB, actor: Actor, jobId: string) {
   role(actor, "super_admin", "support", "template_admin", "reviewer");
+  await guardCatalogJob(db,actor,jobId,true);
   const job = await one<{ id: string; status: string }>(
     db,
     "select id, status from ai_translation_jobs where id = $1 for update",
@@ -2062,6 +2087,7 @@ export async function retryTranslationJob(
 ) {
   role(actor, "super_admin", "support", "template_admin", "reviewer");
   const input = retryTranslationJobSchema.parse(rawBody);
+  await guardCatalogJob(db,actor,jobId,true);
   const job = await one<{ id: string; status: string; purpose_code: string; attempts: number; max_attempts: number }>(
     db,
     "select id, status, purpose_code, attempts, max_attempts from ai_translation_jobs where id = $1 for update",

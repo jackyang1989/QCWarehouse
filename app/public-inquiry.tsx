@@ -389,8 +389,8 @@ export function PublicInquiry({ actorKind }: { actorKind?: "staff" | "customer" 
                         {isZh ? "相关商品类目" : "Closest product category"}
                         <select name="category_id" required value={fields.category ?? data.categories[0]?.id ?? ""}
                           onChange={(e) => setFields({ ...fields, category: e.target.value })}>
-                          {data.categories.map((c: { id: string; label: string }) => (
-                            <option key={c.id} value={c.id}>{c.label}</option>
+                          {data.categories.map((c: { id: string; label: string; label_zh?: string | null }) => (
+                            <option key={c.id} value={c.id}>{isZh ? c.label_zh || c.label : c.label}</option>
                           ))}
                         </select>
                       </label>

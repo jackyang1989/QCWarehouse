@@ -37,6 +37,7 @@ export function BilingualEntityPanel({
   targetLocale = "en-US",
   fields,
   actor,
+  categoryPublication,
 }: {
   entityType: string;
   entityId: string;
@@ -46,6 +47,12 @@ export function BilingualEntityPanel({
   targetLocale?: "en-US" | "zh-CN";
   fields: readonly BilingualFieldSpec[];
   actor?: Actor | Row | null;
+  categoryPublication?: {
+    allowReview: boolean;
+    autoFill: boolean;
+    refresh: () => void;
+    publish: (translationId:string,key?:string) => Promise<void>;
+  };
 }) {
   const { locale } = useLocale();
   const copy = (en: string, zh: string) => locale === "zh-CN" ? zh : en;
@@ -53,7 +60,7 @@ export function BilingualEntityPanel({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [banner, setBanner] = useState<string | null>(null);
-  const [autoFillOnBlur, setAutoFillOnBlur] = useState(true);
+  const [autoFillOnBlur, setAutoFillOnBlur] = useState(categoryPublication?.autoFill ?? true);
   const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
   const debounceTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const lastHashByKey = useRef<Record<string, string>>({});
@@ -90,6 +97,7 @@ export function BilingualEntityPanel({
       const res = (await request(`/staff/admin/i18n/translations?${qs.toString()}`)) as { translations: Row[] };
       if (!mounted.current || loadSeq.current !== seq) return;
       setRows(res.translations ?? []);
+      categoryPublication?.refresh();
     } catch (e) {
       if (!mounted.current || loadSeq.current !== seq) return;
       setError(e);
@@ -174,7 +182,10 @@ export function BilingualEntityPanel({
     return copy("No eligible fields were queued.", "没有可加入队列的字段。");
   }
 
-  const canReview = actor?.kind === "staff" && Array.isArray(actor.roles) && (actor.roles.includes("reviewer") || actor.roles.includes("super_admin"));
+  const category = entityType === "category_label_draft";
+  const canReview = actor?.kind === "staff" && Array.isArray(actor.roles)
+    && (actor.roles.includes("reviewer") || actor.roles.includes("super_admin"))
+    && (!category || categoryPublication?.allowReview);
 
   return (
     <Panel
@@ -230,7 +241,7 @@ export function BilingualEntityPanel({
         >
           {copy("Translate eligible fields", "翻译表单待处理字段")}
         </Action>
-        {canReview && (
+        {canReview && !category && (
           <Action
             sm
             primary
@@ -288,6 +299,7 @@ export function BilingualEntityPanel({
                 <label>{copy("Translation", "译文")} · {targetLocale}
                   <textarea
                     lang={targetLocale}
+                    maxLength={category ? 100 : undefined}
                     value={editVal}
                     onChange={(e) => setDraftEdits((prev) => ({ ...prev, [f.field_key]: e.target.value }))}
                     onBlur={() => triggerDebouncedAutoBlur(f)}
@@ -368,7 +380,14 @@ export function BilingualEntityPanel({
                 >
                   {copy("Translate field", "翻译此字段")}
                 </Action>
-                {canReview && cur?.id && cur.created_by !== actor?.id && ["human_draft", "machine_draft", "pending_review"].includes(curStatus) && (
+                {category && categoryPublication && canReview && cur?.id && cur.created_by !== actor?.id && curStatus==="approved" && (
+                  <Action key={cur.id} primary idempotent disabled={editVal !== curText || loading || !!error}
+                    run={key=>categoryPublication.publish(cur.id,key)}>
+                    {copy("Publish both category names", "发布中英文类目名称")}
+                  </Action>
+                )}
+                {canReview && cur?.id && cur.created_by !== actor?.id && (!category || editVal===curText)
+                  && ["human_draft", "machine_draft", "pending_review"].includes(curStatus) && (
                   <>
                     <Action
                       sm
@@ -380,6 +399,11 @@ export function BilingualEntityPanel({
                     >
                       {copy("Approve translation", "审核通过")}
                     </Action>
+                    {category && <Action sm run={async () => {
+                      await request(`/staff/admin/i18n/translations/${cur.id}/decide`, "POST", {decision:"reject"});
+                      setBanner(copy("Translation returned. Submit a revised translation for review.", "已退回译文，修订后请重新提交审核。"));
+                      await loadTranslations();
+                    }}>{copy("Return for revision", "退回修改")}</Action>}
                     <Action
                       sm
                       run={async () => {
