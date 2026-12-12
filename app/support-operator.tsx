@@ -164,21 +164,45 @@ function localInput(d:string|null) {
   const time=new Date(d);
   return new Date(time.getTime()-time.getTimezoneOffset()*60000).toISOString().slice(0,16);
 }
+// Compare local minute inputs to what was rendered, never to a lossy
+// round-trip of the server's timestamp. Omitted fields remain untouched.
+export function followUpChanges(d:Row,f:FormData) {
+  const patch:Row={};
+  const category=text(f,"category"),escalation=text(f,"escalation");
+  if(category&&category!==d.taxonomy_code)patch.taxonomy_code=category;
+  if(escalation&&escalation!==d.escalation_user_id)patch.escalation_user_id=escalation==="clear"?null:escalation;
+  if(f.has("priority")&&text(f,"priority")!==d.priority)patch.priority=text(f,"priority");
+  if(f.has("team")&&text(f,"team")!==d.support_team)patch.support_team=text(f,"team");
+  if(f.has("reason")&&text(f,"reason")!==(d.waiting_reason??"").trim())patch.waiting_reason=text(f,"reason")||null;
+  if(f.has("next")&&text(f,"next")!==localInput(d.next_follow_up_at))patch.next_follow_up_at=date(f,"next")??null;
+  if(f.has("due")&&text(f,"due")!==localInput(d.next_action_at))patch.next_action_at=date(f,"due")??null;
+  return patch;
+}
 function Governance({data:d,l,refresh}:{data:Row;l:Language;refresh:()=>void}) {
   const [message,setMessage]=useState("");
+  const category=d.categories.find((c:Row)=>c.code===d.taxonomy_code&&c.legacy_category===d.category&&c.enabled);
+  const categoryLabel=category?l(category.name_zh,category.name_en):titles(l,categories,d.category)+l("（原分类）"," (original category)");
+  const owner=d.staff_candidates.find((p:Row)=>p.id===d.escalation_user_id);
   return <>
     <details><summary>{l("时限、责任组与升级","Deadline, team and escalation")}</summary>
       {message && <p role="status">{message}</p>}
       <Form key={d.revision} label={l("更新跟进安排","Update follow-up")} idempotent run={async(f,key)=>{
-        await request(ticket(d.id)+"/metadata","PATCH",{revision:d.revision,priority:text(f,"priority"),support_team:text(f,"team"),
-          taxonomy_code:text(f,"category")||undefined,waiting_reason:text(f,"reason")||null,
-          escalation_user_id:text(f,"escalation")||null,next_follow_up_at:date(f,"next")||null,next_action_at:date(f,"due")||null},key);
+        const changes=followUpChanges(d,f);
+        if(!Object.keys(changes).length){setMessage(l("跟进安排没有更改。","No follow-up changes to save."));return;}
+        await request(ticket(d.id)+"/metadata","PATCH",{revision:d.revision,...changes},key);
         setMessage(l("跟进安排已保存","Follow-up saved"));refresh();
       }}>
         <Select name="priority" label={l("优先级","Priority")} choices={options(l,priorities)} value={d.priority}/>
         <Select name="team" label={l("责任组","Team")} choices={options(l,teams)} value={d.support_team}/>
-        <Select name="category" label={l("业务分类","Category")} choices={categoryOptions(l,d.categories)} value={d.taxonomy_code} required={false}/>
-        <Select name="escalation" label={l("升级负责人","Escalate to")} value={d.escalation_user_id} choices={staffOptions(d.staff_candidates)} required={false}/>
+        <label>{l("业务分类","Category")}<select name="category" defaultValue="">
+          <option value="">{l("保留：","Keep: ")}{categoryLabel}</option>
+          {categoryOptions(l,d.categories).filter(c=>c.id!==d.taxonomy_code).map(c=><option key={c.id} value={c.id}>{c.label}</option>)}
+        </select></label>
+        <label>{l("升级负责人","Escalate to")}<select name="escalation" defaultValue="">
+          <option value="">{l("保留：","Keep: ")}{owner?.display_name??(d.escalation_user_id?l("现有负责人","Existing owner"):l("未指定","None"))}</option>
+          {d.escalation_user_id&&<option value="clear">{l("取消指定","Remove owner")}</option>}
+          {staffOptions(d.staff_candidates).filter(p=>p.id!==d.escalation_user_id).map(p=><option key={p.id} value={p.id}>{p.label}</option>)}
+        </select></label>
         <label>{l("等待原因","Waiting reason")}<input name="reason" maxLength={200} defaultValue={d.waiting_reason || ""}/></label>
         <label>{l("下次跟进（本机时区）","Follow-up (local time)")}<input name="next" type="datetime-local" defaultValue={localInput(d.next_follow_up_at)}/></label>
         <label>{l("响应截止（本机时区）","Due (local time)")}<input name="due" type="datetime-local" defaultValue={localInput(d.next_action_at)}/></label>

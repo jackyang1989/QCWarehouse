@@ -1511,11 +1511,10 @@ export async function updateTicketGovernanceMetadata(db: DB, actor: Actor, ticke
     409,
   );
 
-  let nextCategory: string | null = null;
-  if (input.taxonomy_code) {
-    const cat = await resolveSupportCategoryMeta(db, input.taxonomy_code, null);
-    nextCategory = cat.legacy_category;
-  }
+  // Older clients resubmit the current code when editing unrelated fields.
+  // Its definition may now be disabled or belong to a different domain.
+  const newCode = input.taxonomy_code !== cur.taxonomy_code ? input.taxonomy_code : undefined;
+  const nextCategory = newCode ? (await resolveSupportCategoryMeta(db, newCode)).legacy_category : null;
   if (input.escalation_user_id) {
     const validEsc = (
       await db.query(`SELECT 1 FROM users u JOIN staff_roles sr ON sr.user_id = u.id WHERE u.id = $1 AND u.status = 'active' LIMIT 1`, [
@@ -1545,7 +1544,7 @@ export async function updateTicketGovernanceMetadata(db: DB, actor: Actor, ticke
       cur.id,
       input.priority ?? null,
       input.support_team ?? null,
-      input.taxonomy_code ?? null,
+      newCode ?? null,
       nextCategory,
       input.warehouse_id !== undefined,
       input.warehouse_id ?? null,
@@ -1565,7 +1564,7 @@ export async function updateTicketGovernanceMetadata(db: DB, actor: Actor, ticke
     actorId: actor.id,
     fromState: cur.state,
     toState: cur.state,
-    details: { priority: input.priority, support_team: input.support_team, taxonomy_code: input.taxonomy_code },
+    details: { priority: input.priority, support_team: input.support_team, taxonomy_code: newCode },
   });
   await audit(db, actor, "update_ticket_metadata", "tickets", cur.id, { priority: input.priority });
   return updated;

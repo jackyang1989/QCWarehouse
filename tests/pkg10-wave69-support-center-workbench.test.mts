@@ -1131,8 +1131,68 @@ test("QC-AUD-030.05: new follow-ups use the enabled exact category, not a siblin
   await verify(historical.id,"qc_qa","urgent",720,"Quality team","质检与复核");
   await operator.fetch(categories,{...first,legacy_category:"payment_refund"},"POST",201);
   const changed=await followClosedCase(await staffView(historical.id),{});
-  await verify(changed.id,"qc_qa","urgent",720,"Quality team","质检与复核");
+  const baseline=await verify(changed.id,"qc_qa","urgent",720,"Quality team","质检与复核");
+
+  const {supportIssueLabel}=await import("../app/customer-support");
+  const {followUpChanges}=await import("../app/support-operator");
+  const history=(await c.fetch("/me/support/overview?q="+changed.public_no)).body;
+  const row=history.rows.find((r:{id:string})=>r.id===changed.id);
+  assert.equal(supportIssueLabel(row,history.history_categories,false),"Inspection results");
+  assert.equal(supportIssueLabel(row,history.history_categories,true),"质检异议");
+  assert.equal(supportIssueLabel(row,[first],false),first.name_en);
+  assert.equal(supportIssueLabel(row,[first],true),first.name_zh);
+
+  // The form displays local minutes. Editing a note must not move either
+  // server deadline or accept a new definition for the old taxonomy code.
+  const api="/staff/support/tickets/"+changed.id+"/metadata",admin=superAdmin.client;
+  const due="2031-07-18T06:23:46.123Z",next="2031-07-18T06:15:39.745Z";
+  const planned=(await admin.fetch(api,{
+    revision:baseline.revision,next_action_at:due,next_follow_up_at:next,
+  },"PATCH")).body;
+  const localMinute=(value:string)=>{
+    const dt=new Date(value);
+    return new Date(dt.getTime()-dt.getTimezoneOffset()*60000).toISOString().slice(0,16);
+  };
+  const form=new FormData();
+  for(const [key,value] of Object.entries({team:planned.support_team,priority:planned.priority,category:"",escalation:"",
+    reason:planned.waiting_reason??"",due:localMinute(due),next:localMinute(next)}))form.set(key,value);
+  assert.deepEqual(followUpChanges(planned,form),{});
+  form.set("reason","Review the original inspection");
+  const changes=followUpChanges(planned,form);
+  assert.deepEqual(changes,{waiting_reason:"Review the original inspection"});
+  const patch={revision:planned.revision,...changes};
+  await c.fetch(api,patch,"PATCH",403);
+  await receiverStaff.client.fetch(api,patch,"PATCH",403);
+  await operator.fetch(api,patch,"PATCH",409);
+  const saved=(await admin.fetch(api,patch,"PATCH")).body;
+  const oldClient=(await admin.fetch(api,{
+    revision:saved.revision,taxonomy_code:first.code,waiting_reason:"Review original label",
+  },"PATCH")).body;
+  for(const record of [saved,oldClient,await staffView(changed.id)]){
+    assert.equal(record.taxonomy_code,first.code);
+    assert.equal(record.category,first.legacy_category);
+    assert.equal(record.next_action_at,due);
+    assert.equal(record.next_follow_up_at,next);
+  }
+  assert.equal(oldClient.waiting_reason,"Review original label");
+
   await operator.fetch(categories,{...first,enabled:false},"POST",201);
+  const disabled=(await admin.fetch(api,{
+    revision:oldClient.revision,taxonomy_code:first.code,waiting_reason:"Review disabled history",
+  },"PATCH")).body;
+  assert.equal(disabled.category,first.legacy_category);
+  assert.equal(disabled.next_action_at,due);
+  form.set("reason",disabled.waiting_reason);
+  form.set("category","billing_refund");
+  form.set("next","");
+  const deliberate=followUpChanges(disabled,form);
+  assert.deepEqual(deliberate,{taxonomy_code:"billing_refund",next_follow_up_at:null});
+  const reclassified=(await admin.fetch(api,{revision:disabled.revision,...deliberate},"PATCH")).body;
+  assert.equal(reclassified.category,"payment_refund");
+  assert.equal(reclassified.taxonomy_code,"billing_refund");
+  assert.equal(reclassified.next_action_at,due);
+  assert.equal(reclassified.next_follow_up_at,null);
+  await admin.fetch(api,{revision:reclassified.revision,taxonomy_code:first.code},"PATCH",404);
 });
 
 test("QC-AUD-030.05: an item can link its own selected release, not a sibling line or an inferred amendment",async()=>{

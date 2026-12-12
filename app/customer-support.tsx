@@ -15,6 +15,18 @@ const orderIssues:Record<string,[string,string]>={
   return_info_incomplete:["Return or forwarding information","退货或转寄资料"],
   damage_or_loss:["Item damage or loss","物品丢损"],payment_refund:["Payment or refund","付款或退款"],
 };
+// Customer history can include cases opened before category configuration.
+// A reused code is not evidence that an older case changed business domain.
+const historicalIssues:Record<string,[string,string]>={
+  ...orderIssues,identity_unclear:["Parcel ownership","包裹认领"],privacy_share:["Privacy and sharing","隐私与分享"],
+  non_standard_quote:["Inquiry","咨询与报价"],recovery:["Account recovery","账号恢复"],
+  delivery_issue:["Delivery issue","运送问题"],tracking_exception:["Tracking issue","物流异常"],disposal:["Disposition","物品处置"],
+};
+export function supportIssueLabel(row:Row,categories:Row[],zh:boolean) {
+  const match=categories.find(c=>c.code===row.taxonomy_code&&c.legacy_category===row.category);
+  if(match)return zh?match.name_zh:match.name_en;
+  return historicalIssues[row.category]?.[zh?1:0]??(zh?"一般咨询":"General inquiry");
+}
 const recordKeys=["order","parcel","report","statement","item","shipment"] as const;
 const sourceKeys=[...recordKeys,"subject","category"] as const;
 const helpLabels:Record<typeof recordKeys[number],[string,string]>={
@@ -331,10 +343,7 @@ export function CustomerSupport({orders:recentOrders,parcels:recentParcels}:{ord
     statement?say("Question about bill ","账单咨询：")+statement.statement_no:
     draftOrder?say("Question about order ","订单咨询：")+draftOrder.public_no:"");
   const categoryName=(row:Row)=>zh?row.name_zh:row.name_en;
-  const issueName=(row:Row)=>{
-    const cat=(data.history_categories??taxonomy).find((t:Row)=>t.code===row.taxonomy_code);
-    return cat?categoryName(cat):orderIssues[row.category]?.[index]??say("General inquiry","一般咨询");
-  };
+  const issueName=(row:Row)=>supportIssueLabel(row,data.history_categories??taxonomy,zh);
   const noSource=say("Not linked","不关联");
   const issueSelect=<label>{say("Issue type","问题类型")}<select name="issue" defaultValue={issueValue}>
     <option value="">{say("General inquiry","一般咨询")}</option>
