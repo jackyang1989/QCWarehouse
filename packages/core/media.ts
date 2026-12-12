@@ -151,7 +151,7 @@ function sourceGeometry(width:number,height:number,orientation:number|null,thumb
 // Keep the original coordinate frame and its display/thumbnail sizes separate.
 // Use the immutable completion receipt for the actual derivative dimensions;
 // no assumptions or retroactive metadata about old media.
-async function storedSourceGeometry(db:DB,m:{id:string;kind:string;task_id:string|null;storage_object_id:string|null;
+export async function storedSourceGeometry(db:DB,m:{id:string;kind:string;task_id:string|null;storage_object_id:string|null;
   sha256:string;width:number|null;height:number|null;exif_orientation:number|null}) {
   if(!m.task_id || m.kind!=="shot" || !m.storage_object_id || !m.width || !m.height) return {};
   const receipt=(await db.query<{w:number;h:number}>(`select (a.after->>'thumbnail_width')::int w,
@@ -198,51 +198,19 @@ export async function processImageBytes(bytes: Buffer) {
   return { fullData, thumbData, width, height, capturedAt, sourceFormat, native };
 }
 
-const repeatPurpose="report_reinspection_photo";
+export const repeatPurpose="report_reinspection_photo";
 
-// A signed PUT reserves the two private destinations in the same transaction
-// as its temporary staging bytes. A failed completion (including DB rollback)
-// can only resume those exact keys. No remote object is published at this step.
-async function reinspectionTarget(db:DB) {
+export async function reinspectionTarget(db:DB) {
   const configured=await resolveConfiguredWriteProvider(db,{visibilityScope:"private_evidence",purpose:repeatPurpose});
   const provider=configured?.provider ?? (process.env.NODE_ENV==="test"?getRuntimeObjectStorageProvider():null);
   guard(provider,"PRODUCTION_OBJECT_STORAGE_REQUIRED","Verified private storage is required for reinspection.",503);
   return {provider,instance:configured?.instance??null};
 }
 
-async function reserveReinspectionMedia(db:DB,m:{
-  id:string; org_id:string|null; mime:string; sha256:string; size_bytes:number; uploaded_by:string;
-  storage_object_id:string|null; thumb_storage_object_id:string|null;
-}, bytes:Buffer) {
-  guard(m.org_id && bytes.length===m.size_bytes && hash(bytes)===m.sha256,
-    "MEDIA_CHECKSUM_MISMATCH","Upload the original image without changing its bytes.",422);
-  if(m.storage_object_id && m.thumb_storage_object_id) return;
-  const {provider,instance}=await reinspectionTarget(db);
-  const {thumbData,sourceFormat}=await processImageBytes(bytes);
-  guard(sourceFormat===(m.mime==="image/heic"?"heif":m.mime.split("/")[1]),
-    "FILE_INVALID","The original image format does not match its declaration.",422);
-  const prefix=instance?.key_prefix?instance.key_prefix+"/":"";
-  const ids=[uuid(),uuid()];
-  for(const i of [0,1]) {
-    const mime=i?"image/jpeg":m.mime, body=i?thumbData:bytes, variant=i?"thumbnail":"original";
-    guard(!instance || (Number(instance.max_file_size_bytes)>=body.length && instance.allowed_mimes.includes(mime)),
-      "FILE_INVALID","The storage instance does not accept this image.",422);
-    const key=prefix+"private/"+m.org_id+"/"+repeatPurpose+"/"+m.id+"/"+variant;
-    await db.query(`insert into storage_objects(id,storage_instance_id,storage_provider_key,bucket,object_key,
-      org_id,owner_user_id,purpose,visibility,declared_mime,size_bytes,expected_sha256,status,is_immutable,variant_kind,
-      parent_object_id,created_by)
-      values($1,$2,$3,$4,$5,$6,$7,$8,'private',$9,$10,$11,'uploading',true,$12,$13,$7)`,
-      [ids[i],instance?.id??null,provider.providerKey,provider.bucket,key,m.org_id,m.uploaded_by,
-        repeatPurpose,mime,body.length,hash(body),variant,i?ids[0]:null]);
-  }
-  await db.query("update media_assets set storage_object_id=$2,thumb_storage_object_id=$3 where id=$1",
-    [m.id,...ids]);
-}
-
-type ReservedImage={ storage_instance_id:string|null; storage_provider_key:string; bucket:string;
+export type ReservedImage={ storage_instance_id:string|null; storage_provider_key:string; bucket:string;
   object_key:string; expected_sha256:string; declared_mime:string; size_bytes:string; object_version_id:string|null };
 
-async function verifiedImageBytes(provider:ObjectStorageProvider, image:ReservedImage) {
+export async function verifiedImageBytes(provider:ObjectStorageProvider, image:ReservedImage) {
   const response=await provider.getObjectStream(image.object_key);
   const size=Number(image.size_bytes);
   const invalid="The stored reinspection image is not the verified original.";
@@ -264,35 +232,6 @@ async function verifiedImageBytes(provider:ObjectStorageProvider, image:Reserved
   guard(offset===size && hash(data)===image.expected_sha256 && detectMimeFromMagicBytes(data)===image.declared_mime,
     "MEDIA_CHECKSUM_MISMATCH",invalid,502);
   return data;
-}
-
-async function finalizeReinspectionMedia(db:DB,m:{id:string;org_id:string|null;uploaded_by:string;
-  storage_object_id:string|null;thumb_storage_object_id:string|null}, original:Buffer,thumb:Buffer) {
-  const {provider,instance}=await reinspectionTarget(db);
-  for(const preview of [false,true]) {
-    const id=preview?m.thumb_storage_object_id:m.storage_object_id;
-    const data=preview?thumb:original,kind=preview?"thumbnail":"original";
-    const image=await one<ReservedImage>(db,`select * from storage_objects where id=$1 and org_id=$2
-      and status='uploading' and purpose=$3 and visibility='private' and is_immutable and created_by=$4
-      and variant_kind=$5 and parent_object_id is not distinct from $6::uuid for update`,
-      [id,m.org_id,repeatPurpose,m.uploaded_by,kind,preview?m.storage_object_id:null]);
-    guard(image.storage_instance_id===(instance?.id??null) && image.storage_provider_key===provider.providerKey
-      && image.bucket===provider.bucket && image.object_key.endsWith("private/"+m.org_id+"/"+repeatPurpose+"/"+m.id+"/"+kind)
-      && image.expected_sha256===hash(data) && Number(image.size_bytes)===data.length,
-      "EVIDENCE_MISMATCH","The destination or staged image changed. Check the original upload.",409);
-    let head=await provider.headObject(image.object_key);
-    let version=head.versionId;
-    if(!head.exists) {
-      const put=await provider.putObject(image.object_key,data,image.declared_mime);
-      version=put.versionId;
-      head=await provider.headObject(image.object_key);
-    }
-    guard(head.exists && head.sizeBytes===data.length && (!head.contentType || head.contentType===image.declared_mime),
-      "MEDIA_CHECKSUM_MISMATCH","The stored image size or type does not match.",502);
-    await verifiedImageBytes(provider,{...image,object_version_id:version});
-    await db.query(`update storage_objects set status='ready',verified_sha256=expected_sha256,
-      detected_mime=declared_mime,object_version_id=$2,verified_at=now(),updated_at=now() where id=$1`,[id,version]);
-  }
 }
 
 export async function createMediaUploadUrl(
@@ -443,7 +382,7 @@ export async function putMediaStaging(
   guard(m.status === "pending", "MEDIA_ALREADY_COMPLETED", "This media upload is already completed or rejected.", 409);
   guard(bytes.length > 0 && bytes.length <= 25_000_000, "FILE_INVALID", "Upload a file up to 25 MB.", 422);
 
-  if(m.reinspection) await reserveReinspectionMedia(db,m,bytes);
+  guard(!m.reinspection,"EVIDENCE_MISMATCH","Use the reserved reinspection upload.",409);
   const stagingKey = "staging/media/" + mediaId;
   await db.query(
     `insert into private_files(key,data,mime) values($1,$2,$3)
@@ -474,10 +413,7 @@ export async function completeMediaUpload(db: DB, actor: Actor, mediaId: string)
     captured_at: Date | null;
   }>(db, `select m.*,exists(select 1 from report_reinspection_tasks rt where rt.task_id=m.task_id) reinspection
       from media_assets m where m.id=$1 and m.uploaded_by=$2`, [mediaId, actor.id]);
-  if(m.reinspection) {
-    Object.assign(m,await one(db,"select * from media_assets where id=$1 and uploaded_by=$2 for update",[mediaId,actor.id]));
-    if(m.status!=="ready") await reinspectionShot(db,actor,m);
-  }
+  guard(!m.reinspection,"EVIDENCE_MISMATCH","Use the reserved reinspection upload.",409);
 
   if (m.status === "ready") {
     return {
@@ -499,8 +435,6 @@ export async function completeMediaUpload(db: DB, actor: Actor, mediaId: string)
   guard(staged, "MEDIA_NOT_READY", "Upload the file bytes before completing.", 409);
 
   const actualSha = hash(staged.data);
-  if(m.reinspection) guard(actualSha===m.sha256 && staged.data.length===m.size_bytes && !isPdfBytes(staged.data),
-    "MEDIA_CHECKSUM_MISMATCH","The staged image does not match the signed original.",422);
   if (actualSha !== m.sha256 || staged.data.length !== m.size_bytes) {
     await pool.query("delete from private_files where key=$1", [stagingKey]);
     await pool.query("update media_assets set status='rejected' where id=$1", [mediaId]);
@@ -548,7 +482,7 @@ export async function completeMediaUpload(db: DB, actor: Actor, mediaId: string)
     return updatedPdf;
   }
 
-  const original = m.kind === "commercial_photo" || m.reinspection;
+  const original = m.kind === "commercial_photo";
   let processed: Awaited<ReturnType<typeof processImageBytes>>;
   try {
     processed = await processImageBytes(staged.data);
@@ -557,7 +491,6 @@ export async function completeMediaUpload(db: DB, actor: Actor, mediaId: string)
       guard(processed.sourceFormat === expectedFormat,"FILE_INVALID","Photography original bytes must match the declared image format.",422);
     }
   } catch (err) {
-    if(m.reinspection) throw err;
     await pool.query("delete from private_files where key=$1", [stagingKey]);
     await pool.query("update media_assets set status='rejected' where id=$1", [mediaId]);
     throw err;
@@ -566,23 +499,19 @@ export async function completeMediaUpload(db: DB, actor: Actor, mediaId: string)
   const thumbKey = m.thumb_key ?? "thumb/" + mediaId;
   const storedBytes = original ? staged.data : processed.fullData;
   const storedMime = original ? m.mime : "image/jpeg";
-  if(m.reinspection) {
-    await finalizeReinspectionMedia(db,m,storedBytes,processed.thumbData);
-  } else {
-    await db.query(
-      `insert into private_files(key,data,mime) values($1,$2,$3)
-       on conflict(key) do update set data=excluded.data,mime=excluded.mime`,
-      [m.object_key, storedBytes, storedMime]
-    );
-    await db.query(
-      `insert into private_files(key,data,mime) values($1,$2,'image/jpeg')
-       on conflict(key) do update set data=excluded.data,mime=excluded.mime`,
-      [thumbKey, processed.thumbData]
-    );
-  }
+  await db.query(
+    `insert into private_files(key,data,mime) values($1,$2,$3)
+     on conflict(key) do update set data=excluded.data,mime=excluded.mime`,
+    [m.object_key, storedBytes, storedMime]
+  );
+  await db.query(
+    `insert into private_files(key,data,mime) values($1,$2,'image/jpeg')
+     on conflict(key) do update set data=excluded.data,mime=excluded.mime`,
+    [thumbKey, processed.thumbData]
+  );
   await db.query("delete from private_files where key=$1", [stagingKey]);
 
-  const geometry=m.reinspection?processed.native:{width:processed.width,height:processed.height};
+  const geometry={width:processed.width,height:processed.height};
   const updated = await one<{
     id: string;
     status: string;
@@ -594,11 +523,10 @@ export async function completeMediaUpload(db: DB, actor: Actor, mediaId: string)
   }>(
     db,
     `update media_assets
-     set status='ready', mime=$7, size_bytes=$2, width=$3, height=$4, thumb_key=$5, captured_at=coalesce($6,captured_at), exif_orientation=$8
+     set status='ready', mime=$7, size_bytes=$2, width=$3, height=$4, thumb_key=$5, captured_at=coalesce($6,captured_at)
      where id=$1
      returning id, status, sha256, width, height, thumb_key, captured_at`,
-    [mediaId, storedBytes.length, geometry.width, geometry.height, thumbKey, processed.capturedAt, storedMime,
-      m.reinspection?processed.native.exif_orientation:null]
+    [mediaId, storedBytes.length, geometry.width, geometry.height, thumbKey, processed.capturedAt, storedMime]
   );
   await audit(db, actor, "complete_media_upload", "media_assets", mediaId, {
     sha256: m.sha256,
@@ -611,8 +539,14 @@ export async function cleanupStaleMediaUploads(db: DB) {
   // A timed-out remote write may already exist. Retain its exact target and
   // digest for reconciliation instead of deleting any unverified remote bytes.
   const { rows } = await db.query<{ id: string; object_key: string; thumb_key: string | null; storage_object_id:string|null;thumb_storage_object_id:string|null }>(
-    `delete from media_assets
-     where status='pending' and created_at < now() - interval '24 hours'
+    `with candidates as (
+       select id from media_assets where status='pending' and created_at < now() - interval '24 hours'
+         for update skip locked
+     )
+     delete from media_assets m
+     where m.id in (select id from candidates)
+       and not exists(select 1 from storage_upload_sessions s where s.object_id=m.storage_object_id
+         and s.status='completing' and s.expires_at>clock_timestamp())
      returning id, object_key, thumb_key,storage_object_id,thumb_storage_object_id`
   );
   if (rows.length > 0) {

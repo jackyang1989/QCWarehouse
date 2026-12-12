@@ -132,7 +132,7 @@ export interface ObjectStorageProvider {
   readonly providerKey: string;
   readonly providerType: ObjectStorageProviderType;
   readonly bucket: string;
-  putObject(key: string, body: Uint8Array, contentType: string): Promise<{ etag: string | null; versionId: string | null }>;
+  putObject(key: string, body: Uint8Array, contentType: string, options?: { ifAbsent: true }): Promise<{ etag: string | null; versionId: string | null }>;
   headObject(key: string): Promise<HeadObjectResult>;
   getObjectStream(key: string, rangeHeader?: string): Promise<StreamObjectResult>;
   deleteObject(key: string): Promise<void>;
@@ -498,11 +498,14 @@ export class S3CompatibleStorageProvider implements ObjectStorageProvider {
     });
   }
 
-  async putObject(key: string, body: Uint8Array, contentType: string) {
+  async putObject(key: string, body: Uint8Array, contentType: string, options?: { ifAbsent: true }) {
     const res = await this.request("PUT", key, {
       body,
-      extraHeaders: { "content-type": contentType },
+      extraHeaders: { "content-type": contentType, ...(options?.ifAbsent ? { "if-none-match": "*" } : {}) },
     });
+    if (options?.ifAbsent && res.status === 412) {
+      guard(false, "OBJECT_IMMUTABLE_NO_OVERWRITE", "The object already exists. Verify the original receipt.", 409);
+    }
     guard(res.ok, "STORAGE_PUT_FAILED", `Storage PUT failed (${res.status}).`, 502);
     return {
       etag: res.headers.get("etag"),

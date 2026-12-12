@@ -261,6 +261,8 @@ async function authorizeScopedStorageUpload(
   input: z.infer<typeof authorizeStorageUploadSchema>,
   visibilityScope: "private_evidence" | "public_assets",
 ) {
+  // These two private objects have one completion owner, never an independent client session.
+  guard(input.purpose !== "report_reinspection_photo", "FORBIDDEN", "Use the inspection task to upload this original.", 403);
   const { provider, instance } = await resolveWriteProviderAndInstance(
     db,
     visibilityScope,
@@ -285,7 +287,7 @@ async function authorizeScopedStorageUpload(
   if (input.parent_object_id) {
     const parent = await one<{ id: string; org_id: string | null; status: string }>(
       db,
-      "select id, org_id, status from storage_objects where id = $1 for share",
+      "select id, org_id, status from storage_objects where id = $1 and purpose <> 'report_reinspection_photo' for share",
       [input.parent_object_id],
     );
     if (actor.kind === "customer") {
@@ -428,7 +430,7 @@ export async function reissueStorageUploadSession(
     `select id, storage_instance_id, storage_provider_key, bucket, object_key, visibility,
             org_id, owner_user_id, created_by, declared_mime, size_bytes::text as size_bytes,
             expected_sha256, status, variant_kind, is_immutable
-     from storage_objects where id = $1 for update`,
+     from storage_objects where id = $1 and purpose <> 'report_reinspection_photo' for update`,
     [objectId],
   );
   assertActorCanAccessObject(actor, obj);
@@ -537,7 +539,7 @@ export async function issueMultipartPartUrl(
     status: string;
   }>(
     db,
-    "select id, storage_instance_id, storage_provider_key, object_key, org_id, owner_user_id, created_by, status from storage_objects where id = $1 for share",
+    "select id, storage_instance_id, storage_provider_key, object_key, org_id, owner_user_id, created_by, status from storage_objects where id = $1 and purpose <> 'report_reinspection_photo' for share",
     [objectId],
   );
   assertActorCanAccessObject(actor, obj);
@@ -621,7 +623,7 @@ export async function completeStorageUpload(
     db,
     `select id, storage_instance_id, storage_provider_key, bucket, object_key, org_id, owner_user_id, created_by,
             declared_mime, size_bytes::text as size_bytes, expected_sha256, status
-     from storage_objects where id = $1 for update`,
+     from storage_objects where id = $1 and purpose <> 'report_reinspection_photo' for update`,
     [objectId],
   );
   assertActorCanAccessObject(actor, obj);
@@ -795,7 +797,7 @@ export async function abortStorageUpload(db: DB, actor: Actor, objectId: string)
     status: string;
   }>(
     db,
-    "select id, storage_instance_id, storage_provider_key, object_key, org_id, owner_user_id, created_by, status from storage_objects where id = $1 for update",
+    "select id, storage_instance_id, storage_provider_key, object_key, org_id, owner_user_id, created_by, status from storage_objects where id = $1 and purpose <> 'report_reinspection_photo' for update",
     [objectId],
   );
   assertActorCanAccessObject(actor, obj);
@@ -1031,7 +1033,7 @@ export async function deleteStorageObjectControlled(
     db,
     `select id, storage_instance_id, storage_provider_key, object_key, status, legal_hold,
             (retention_until is null or retention_until <= now()) as retention_expired
-     from storage_objects where id = $1 for update`,
+     from storage_objects where id = $1 and purpose <> 'report_reinspection_photo' for update`,
     [objectId],
   );
   guard(obj.status !== "archived", "ALREADY_ARCHIVED", "Object is already archived.", 409);

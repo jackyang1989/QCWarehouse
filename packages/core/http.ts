@@ -267,6 +267,7 @@ import {
 } from "./privacy-closure";
 import { createReportShare, listPublishedReports, listReportShares, readSharedPhoto, readSharedReport, reportSharingEnabled, revokeReportShare, shareInput, shareTokenPattern } from "./report-shares";
 import { auditFilters, readAudit } from "./audit-read";
+import { isReinspectionUpload, putReinspectionStaging, completeReinspectionUpload } from "./reinspection-media-flow";
 import { completeMediaUpload, createMediaReadUrl, createMediaUploadUrl, putMediaStaging, readMediaBinary, uploadUrlInputSchema } from "./media";
 import { decodeLabelImage, labelPrintInputSchema, labelVerifyInputSchema, printLabels, readLabelPdf, readLabelPreviewPng, scanWarehouseCode, verifyLabelReadback } from "./labels";
 import { listIntegrationHub, revokeProviderSecret, saveProviderSecret, testProviderConnection, updateIntegrationProvider, validateProviderConfig, type EnvMode, type LifecycleState, type ProviderDomain } from "./integrations-admin";
@@ -1810,18 +1811,22 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     csrf(req);
     guard(Number(req.headers.get("content-length")??0)<=25_100_000,"BODY_TOO_LARGE","Photo is too large.",413);
     const bytes=Buffer.from(await req.arrayBuffer());
-    return json(await transaction(db=>putMediaStaging(
-      db,
-      idSchema.parse(mediaPutRoute[1]),
-      url.searchParams.get("expires")??"",
-      url.searchParams.get("sig")??"",
-      bytes
-    )));
+    const id=idSchema.parse(mediaPutRoute[1]),expires=url.searchParams.get("expires")??"",sig=url.searchParams.get("sig")??"";
+    if(await isReinspectionUpload(id)) {
+      return json(await putReinspectionStaging(actorRequired(actor),hash(getCookie(req,"session")),id,expires,sig,bytes));
+    }
+    return json(await transaction(db=>putMediaStaging(db,id,expires,sig,bytes)));
   }
   const mediaCompleteRoute=path.match(/^\/media\/([a-f0-9-]{36})\/complete$/i);
   if(method==="POST" && mediaCompleteRoute) {
-    return extraWrite(req,path,actor,z.object({}),
-      (db,a)=>completeMediaUpload(db,a,idSchema.parse(mediaCompleteRoute[1])));
+    const id=idSchema.parse(mediaCompleteRoute[1]);
+    if(await isReinspectionUpload(id)) {
+      csrf(req);
+      const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key"));
+      z.object({}).parse(await input(req));
+      return json(await completeReinspectionUpload(a,hash(getCookie(req,"session")),id,{scope:a.id+":"+path,key}));
+    }
+    return extraWrite(req,path,actor,z.object({}),(db,a)=>completeMediaUpload(db,a,id));
   }
   if(method==="POST" && path==="/media/upload-url") {
     return extraWrite(req,path,actor,uploadUrlInputSchema,

@@ -74,6 +74,13 @@ function verifySigV4W60(req: IncomingMessage, fullUrl: URL, payload: Buffer): bo
 }
 
 let failNextThumbnail=false;
+let conditionalConflicts=0;
+const pausedWrites:Array<{key:string;entered:()=>void;resume:Promise<void>}>=[];
+function pauseNextPut(key:string) {
+  const entered=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
+  pausedWrites.push({key,entered:entered.resolve,resume:resume.promise});
+  return {reached:entered.promise,release:resume.resolve};
+}
 const s3Server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
   const chunks: Buffer[] = [];
   for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
@@ -88,6 +95,20 @@ const s3Server = createServer(async (req: IncomingMessage, res: ServerResponse) 
   if (req.method === "PUT") {
     if(failNextThumbnail && key.endsWith("/thumbnail")) {
       failNextThumbnail=false;res.writeHead(503);res.end("Simulated thumbnail failure");return;
+    }
+    if(key.includes("/report_reinspection_photo/")) {
+      if(req.headers["if-none-match"]!=="*" || !req.headers.authorization?.includes("if-none-match")) {
+        res.writeHead(400);res.end("Missing signed creation precondition");return;
+      }
+      if(pausedWrites[0]?.key===key) {
+        const pause=pausedWrites.shift()!;
+        pause.entered();
+        await pause.resume;
+      }
+      if(s3Store.has(key)) {
+        conditionalConflicts++;
+        res.writeHead(412);res.end("Already exists");return;
+      }
     }
     const etag = `"${createHash("md5").update(payload).digest("hex")}"`;
     const versionId = `v-${randomUUID().slice(0, 8)}`;
@@ -112,6 +133,7 @@ const s3Server = createServer(async (req: IncomingMessage, res: ServerResponse) 
       "Content-Length": String(obj.body.length),
       "Content-Type": obj.contentType,
       ETag: obj.etag,
+      "x-amz-version-id": obj.versionId,
     });
     res.end();
     return;
@@ -127,6 +149,7 @@ const s3Server = createServer(async (req: IncomingMessage, res: ServerResponse) 
       "Content-Length": String(obj.body.length),
       "Content-Type": obj.contentType,
       ETag: obj.etag,
+      "x-amz-version-id": obj.versionId,
     });
     res.end(obj.body);
     return;
@@ -900,8 +923,8 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   await manager.client.fetch(dispatch+"/assign",{assignee_id:approver.userId,reason:"Cannot inspect own approval"},"POST",403);
   await manager.client.fetch(dispatch+"/assign",{assignee_id:otherInspector.userId,reason:"Cannot work in this warehouse"},"POST",403);
   await manager.client.fetch(dispatch+"/assign",{assignee_id:operator.userId,reason:"Recheck the original sample"},"POST",200);
-  const lease=(await operator.client.fetch(dispatch+"/leases",{duration_minutes:120},"POST",201)).body.lease;
-  assert.equal(lease.holder_user_id,operator.userId);
+  const firstLease=(await operator.client.fetch(dispatch+"/leases",{duration_minutes:120},"POST",201)).body.lease;
+  assert.equal(firstLease.holder_user_id,operator.userId);
   const started = (await operator.client.fetch(path+"/start",{revision:(await operator.client.fetch(path)).body.revision})).body;
   assert.equal((await deskJob(operator.client)).can_resume,true);
   await operator.client.fetch(path+"/submit",{revision:started.revision},"POST",409);
@@ -927,7 +950,9 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
     task_id:jobId,component:"measurement",point_code:"chest_width",
   },"POST",201)).body;
   const put = new URL(upload.upload_url);
-  await operator.client.fetchRaw(put.pathname.replace(/^\/api\/v1/,"")+put.search, bytes, "PUT");
+  const signedPut=put.pathname.replace(/^\/api\/v1/,"")+put.search;
+  await otherInspector.client.fetchRaw(signedPut,bytes,"PUT",404);
+  await operator.client.fetchRaw(signedPut,bytes,"PUT");
   // A partial provider write cannot mark either object ready, orphan the
   // staging input or lose the stable identity needed to retry this same ticket.
   const binding=async()=>(await pool.query(`select m.status,m.storage_object_id,m.thumb_storage_object_id,
@@ -940,6 +965,18 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
     where m.id=$1`,[upload.media_id])).rows[0];
   failNextThumbnail=true;
   const mediaCompletion="/media/"+upload.media_id+"/complete";
+  // Expire only the execution clock, then use real dispatch to regain it.
+  assert.equal((await pool.query("update task_execution_leases set expires_at=clock_timestamp()-interval '1 second' where id=$1 and status='active'",
+    [firstLease.id])).rowCount,1);
+  await operator.client.fetchRaw(signedPut,bytes,"PUT",409);
+  assert.equal((await operator.client.fetch(mediaCompletion,{},"POST",409)).body.error.code,"STALE_QUEUE_LEASE");
+  const lease=(await operator.client.fetch(dispatch+"/leases",{duration_minutes:120},"POST",201)).body.lease;
+  assert.equal(lease.holder_user_id,operator.userId);
+  assert.notEqual(lease.id,firstLease.id);
+  assert.equal((await pool.query("select status from task_execution_leases where id=$1",[firstLease.id])).rows[0].status,"expired");
+  const beforeRepeat=await binding();
+  await operator.client.fetchRaw(signedPut,bytes,"PUT");
+  assert.deepEqual(await binding(),beforeRepeat);
   await operator.client.fetch(mediaCompletion,{},"POST",502);
   const pending=await binding();
   assert.equal(pending.status,"pending");assert.equal(pending.staged,true);assert.equal(pending.permanent_local,false);
@@ -953,7 +990,71 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   assert.deepEqual(s3Store.get(originalKey)!.body,damaged);
   assert.deepEqual(await binding(),pending);
   s3Store.set(originalKey,remote);
-  const original=(await operator.client.fetch(mediaCompletion,{})).body;
+  // Hold the private adapter at the network boundary, not a DB callback.
+  // Two real callers race for this exact key after the original lease expires.
+  const thumbKey=originalKey.replace(/\/original$/,"/thumbnail");
+  const stalled=pauseNextPut(thumbKey), successor=pauseNextPut(thumbKey);
+  const receiptKey=randomUUID();
+  const priorCompletion=operator.client.fetch(mediaCompletion,{},"POST",409,receiptKey);
+  const waitForPut=async(stage:typeof stalled,request:Promise<unknown>)=>{
+    await Promise.race([stage.reached,request.then(()=>assert.fail("Completion ended before the private PUT"))]);
+  };
+  try {
+    await waitForPut(stalled,priorCompletion);
+    const probe=await pool.connect();
+    try {
+      await probe.query("begin");
+      // This would fail immediately if the S3 wait held the ticket, task,
+      // either destination or the per-request transaction advisory lock.
+      const records=await probe.query(`select m.id from media_assets m join inspection_tasks t on t.id=m.task_id
+        join storage_objects a on a.id=m.storage_object_id join storage_objects b on b.id=m.thumb_storage_object_id
+        join dispatch_work_items wi on wi.inspection_task_id=t.id
+        join task_execution_leases l on l.work_item_id=wi.id and l.status='active'
+        join staff_profiles p on p.user_id=m.uploaded_by
+        where m.id=$1 for update of m,t,a,b,wi,l,p nowait`,[upload.media_id]);
+      assert.equal(records.rowCount,1);
+      assert.equal((await probe.query("select pg_try_advisory_xact_lock(hashtextextended($1,0)) available",
+        ["work-item:"+workId])).rows[0].available,true);
+      assert.equal((await probe.query("select pg_try_advisory_xact_lock(hashtextextended($1,0)) available",
+        [operator.userId+":"+mediaCompletion+":"+receiptKey])).rows[0].available,true);
+    } finally { await probe.query("rollback");probe.release(); }
+    for(const key of [receiptKey,randomUUID()]) {
+      const busy=await operator.client.fetch(mediaCompletion,{},"POST",409,key);
+      assert.equal(busy.body.error.code,"MEDIA_NOT_READY");
+    }
+    for(const id of [pending.storage_object_id,pending.thumb_storage_object_id]) {
+      for(const action of ["complete","abort"]) {
+        await operator.client.fetch("/storage/objects/"+id+"/"+action,{},"POST",404);
+      }
+    }
+    assert.deepEqual(await binding(),pending);
+    // Inject only a clock boundary. Success, ownership and stored objects
+    // must be established by normal application commands.
+    assert.equal((await pool.query(`update storage_upload_sessions set expires_at=clock_timestamp()-interval '1 second'
+      where object_id=$1 and status='completing'`,[pending.storage_object_id])).rowCount,1);
+    const retry=operator.client.fetch(mediaCompletion,{},"POST",403,receiptKey);
+    await waitForPut(successor,retry);
+    stalled.release();
+    assert.equal((await priorCompletion).body.error.code,"STALE_QUEUE_LEASE");
+    const written=s3Store.get(thumbKey)!;
+    assert(written);
+    await pool.query("update staff_profiles set allowed_warehouse_ids=$1::text[] where user_id=$2",[[wh2Id],operator.userId]);
+    try {
+      successor.release();
+      assert.equal((await retry).body.error.code,"WAREHOUSE_SCOPE_DENIED");
+    } finally {
+      await pool.query("update staff_profiles set allowed_warehouse_ids=$1::text[] where user_id=$2",[[wh1Id],operator.userId]);
+    }
+    assert.equal(conditionalConflicts,1);
+    assert.equal(s3Store.get(thumbKey)!.versionId,written.versionId);
+    assert.deepEqual(await binding(),pending);
+    assert.equal((await pool.query("select 1 from idempotency_keys where scope=$1 and key=$2",
+      [operator.userId+":"+mediaCompletion,receiptKey])).rowCount,0);
+  } finally { stalled.release();successor.release(); }
+  const original=(await operator.client.fetch(mediaCompletion,{},"POST",200,receiptKey)).body;
+  assert.deepEqual((await operator.client.fetch(mediaCompletion,{},"POST",200,receiptKey)).body,original);
+  assert.equal((await pool.query("select 1 from storage_upload_sessions where object_id=$1 and status='completed'",
+    [pending.storage_object_id])).rowCount,1);
   const verified=await binding();
   assert.equal(verified.storage_object_id,pending.storage_object_id);
   assert.equal(verified.thumb_storage_object_id,pending.thumb_storage_object_id);
@@ -997,18 +1098,22 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   const thumbRemote=s3Store.get(thumbRemoteKey)!;
   assert.deepEqual(thumbRead,thumbRemote.body);
   s3Store.delete(thumbRemoteKey);
+  await operator.client.fetch(mediaCompletion,{},"POST",404,receiptKey);
   await reviewerA.client.fetchRaw(photo+thumbUrl.search,undefined,"GET",404);
   const wrongThumb=Buffer.from(thumbRead);wrongThumb[wrongThumb.length-1]^=1;
   s3Store.set(thumbRemoteKey,{...thumbRemote,body:wrongThumb});
+  await operator.client.fetch(mediaCompletion,{},"POST",502,receiptKey);
   await reviewerA.client.fetchRaw(photo+thumbUrl.search,undefined,"GET",502);
   assert.deepEqual((await reviewerA.client.fetchRaw(photo+readUrl.search)).buffer,bytes);
   s3Store.set(thumbRemoteKey,thumbRemote);
   assert.deepEqual((await reviewerA.client.fetchRaw(photo+thumbUrl.search)).buffer,thumbRead);
   s3Store.delete(originalKey);
+  await operator.client.fetch(mediaCompletion,{},"POST",404,receiptKey);
   await reviewerA.client.fetchRaw(photo+readUrl.search,undefined,"GET",404);
   s3Store.set(originalKey,{...remote,body:damaged});
   await reviewerA.client.fetchRaw(photo+readUrl.search,undefined,"GET",502);
   s3Store.set(originalKey,remote);
+  assert.deepEqual((await operator.client.fetch(mediaCompletion,{},"POST",200,receiptKey)).body,original);
   assert.deepEqual((await reviewerA.client.fetchRaw(photo+readUrl.search)).buffer,bytes);
   const moved=await createStaff(["reviewer"],"transferred-60",[wh1Id],true);
   const oldSigned=(await moved.client.fetch(photo+"/url")).body;
