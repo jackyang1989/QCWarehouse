@@ -416,6 +416,16 @@ before(async () => {
     [randomUUID(), enTaskId, inspectorA.userId],
   );
 
+  // Include a source-language observation and its boolean companion. A share
+  // for a supplemental locale must use the approved translation, not this raw
+  // record, the source-language method or a draft.
+  await pool.query(
+    `INSERT INTO inspection_results (task_id, item_key, component, attempt, status, typed_value, method, is_final, recorded_by)
+     VALUES ($1, 'label', 'visual', 1, 'RECORDED', '"Blue trim on collar"'::jsonb, 'Fixture light booth', true, $2),
+            ($1, 'appearance', 'visual', 1, 'RECORDED', 'true'::jsonb, 'Fixture light booth', true, $2)`,
+    [enTaskId, inspectorA.userId],
+  );
+
   // One-click submit, render en-US, independent QA approve, and publish v1 release!
   const submitted = await inspectorA.client.fetch(
     "/staff/reports/business/one-click-submit",
@@ -601,6 +611,8 @@ test("T56-2 (E517 · Controlled Business Report Sharing, Restrictions, Immediate
   assert.equal(pubView.body.report_code, enReportCode);
   assert(!JSON.stringify(pubView.body).includes(inspectorA.userId));
   assert(!JSON.stringify(pubView.body).includes("EMP56-"));
+  assert(JSON.stringify(pubView.body.sanitized_facts).includes("Blue trim on collar"));
+  assert(!JSON.stringify(pubView.body).includes("Fixture light booth"));
 
   const sharedPdf = await anon.fetchRaw(`/public/business-report-shares/${token1}/file?locale=en-US&format=pdf`, undefined, "GET", 200);
   assert.equal(sha256(sharedPdf.buffer), enV1PdfSha256);
@@ -774,6 +786,12 @@ test("T56-4 (E517 · Supplemental Locale Request -> Auto-Fulfilled On Publish ->
             translated_text: "复检校准说明",
             source_kind: "human",
           },
+          {
+            source_key: `result:${enTaskId}:visual:label:typed_value`,
+            source_text: "Blue trim on collar",
+            translated_text: "衣领处可见蓝色包边",
+            source_kind: "human",
+          },
         ],
       },
       "POST",
@@ -808,6 +826,38 @@ test("T56-4 (E517 · Supplemental Locale Request -> Auto-Fulfilled On Publish ->
   const zhPdfDl = await custA.client.fetchRaw(`/me/business-reports/${enReportId}/file?locale=zh-CN&format=pdf`, undefined, "GET", 200);
   const zhText = await extractPdfText(zhPdfDl.buffer);
   assert(zhText.includes("官方扫码/网址验真") || zhText.includes("标准质检报告"), "zh-CN supplemental PDF must contain Chinese typography");
+
+  // The bearer may read only the reviewed zh-CN rendering and its matching
+  // observations. The account owner and QA retain the original evidence.
+  const zhShare = await custA.client.fetch(
+    `/me/business-reports/${enReportId}/shares`,
+    { release_id: supPub.body.release.id, allowed_locales: ["zh-CN"], allow_pdf_download: false },
+    "POST", 201,
+  );
+  const anon = new Client();
+  const zhPath = `/public/business-report-shares/${zhShare.body.token}`;
+  const view = await anon.fetch(zhPath, undefined, "GET", 200);
+  assert.deepEqual(view.body.allowed_locales, ["zh-CN"]);
+  assert.equal(view.body.artifacts.length, 1);
+  assert.equal(view.body.artifacts[0].locale, "zh-CN");
+  assert.equal(view.body.artifacts[0].artifact_kind, "online_document");
+  const publicRows = view.body.sanitized_facts.measurements as Array<{ item_key:string; typed_value:unknown; status:string }>;
+  assert.equal(publicRows.find(r=>r.item_key==="label")?.typed_value, "衣领处可见蓝色包边");
+  assert.equal(publicRows.find(r=>r.item_key==="appearance")?.typed_value, true);
+  assert.equal(publicRows.find(r=>r.item_key==="chest_width")?.typed_value, 55.8);
+  assert.equal(publicRows.find(r=>r.item_key==="label")?.status, "RECORDED");
+  assert(!/Blue trim on collar|Fixture light booth|Rechecked v2 calibration/.test(JSON.stringify(view.body)));
+  const online = await anon.fetchRaw(zhPath+"/file?locale=zh-CN&format=html", undefined, "GET", 200);
+  assert.equal(sha256(online.buffer), view.body.artifacts[0].sha256);
+  assert(online.buffer.toString("utf8").includes("衣领处可见蓝色包边"));
+  assert(!online.buffer.toString("utf8").includes("Blue trim on collar"));
+  await anon.fetch(zhPath+"/file?locale=en-US&format=html", undefined, "GET", 403);
+  await anon.fetch(zhPath+"/file?locale=zh-CN&format=pdf", undefined, "GET", 403);
+  assert(JSON.stringify(afterDetail.body.sanitized_facts).includes("Blue trim on collar"));
+  const internalView = await reviewerA.client.fetch(`/staff/reports/business/${enReportId}`);
+  assert(JSON.stringify(internalView.body).includes("Blue trim on collar"));
+  await custA.client.fetch(`/me/business-report-shares/${zhShare.body.share.id}/revoke`, {}, "POST", 200);
+  await anon.fetch(zhPath, undefined, "GET", 410);
 
   // 5. Terminal customer_report_locale_requests 55000 immutability guard
   await assert.rejects(

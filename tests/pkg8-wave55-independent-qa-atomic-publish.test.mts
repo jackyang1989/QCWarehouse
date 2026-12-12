@@ -1151,6 +1151,21 @@ test("T55-4 (E512 · Out-of-TX Storage Verify Failure Recovery, Atomic Same-Hash
     assert.equal(v.published_sha256, v.candidate_sha256);
   }
 
+  // Anonymous recipients get the language and note from the selected release,
+  // never the untranslated source or a previous generation of the finding.
+  for (const locale of ["en-US","zh-CN"]) {
+    const {body:link}=await custA.client.fetch(`/me/business-reports/${piBusinessReportId}/shares`,
+      {allowed_locales:[locale],allow_pdf_download:false},"POST",201);
+    const {body:recipient}=await new Client().fetch(`/public/business-report-shares/${link.token}`);
+    const finding=recipient.sanitized_facts.defects[0], zh=locale==="zh-CN";
+    assert.equal(finding.title,zh?"车缝超差":"Seam width excess");
+    assert.equal(finding.description,zh?"前胸缝线偏宽超差（数量：1）":"Front chest seam width excess (qty 1)");
+    assert.equal(finding.note,zh?"前胸缝线偏宽超差":"Front chest seam width exceeds tolerance.");
+    assert(!(zh?/Seam width|Front chest/:/车缝超差|前胸缝线/).test(JSON.stringify(recipient)));
+    await custA.client.fetch(`/me/business-report-shares/${link.share.id}/revoke`,{},"POST",200);
+    await new Client().fetch(`/public/business-report-shares/${link.token}`,undefined,"GET",410);
+  }
+
   const full=await custA.client.fetchRaw(mediaPath);
   assert.deepEqual((await pool.query("select data from private_files where key=$1",[reviewedPhotoKey])).rows[0].data,reviewedOriginal);
   assert.notDeepEqual(full.buffer,reviewedOriginal);

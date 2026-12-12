@@ -14,6 +14,7 @@ import {
 } from "./report-corrections";
 import {
   canonicalJson,
+  sha256Canonical,
   type ReportArtifactKind,
   type ReportLocale,
 } from "./report-facts";
@@ -250,8 +251,55 @@ function sanitizeManifestForCustomer(
   return out;
 }
 
-function sanitizeFactsForExternalView(facts: Record<string, unknown> | null | undefined) {
+// A bearer link grants only the released language(s), never the source facts.
+// A stale or incomplete historical QA receipt may still identify an immutable
+// download; it is not permission to fall back to unverified source text.
+type PublishedShareText = Map<ReportLocale, Map<string,string>>;
+
+async function loadPublishedShareText(
+  db: DB,
+  share: {org_id:string; business_report_id:string; fact_version_id:string; fact_hash:string; allowed_locales: ReportLocale[]},
+  artifacts: Map<string,ReturnType<typeof sanitizeManifestForCustomer>[number]>,
+): Promise<PublishedShareText> {
+  const approved: PublishedShareText = new Map();
+  const rows = (await db.query<{
+    locale: ReportLocale; published_sha256:string; translation_snapshot_hash:string;
+    translation_snapshot: Array<Record<string,unknown>>;
+  }>(
+    `SELECT v.locale, v.published_sha256, v.translation_snapshot_hash, v.translation_snapshot
+       FROM report_language_variants v
+       JOIN report_qa_reviews qa ON qa.variant_id=v.id AND qa.org_id=v.org_id
+         AND qa.decision='approve' AND qa.invalidated_at IS NULL AND qa.fact_hash=$4
+         AND qa.candidate_sha256=v.published_sha256 AND qa.translation_snapshot_hash=v.translation_snapshot_hash
+      WHERE v.org_id=$1 AND v.business_report_id=$2 AND v.fact_version_id=$3
+        AND v.locale=ANY($5::text[]) AND v.artifact_kind='online_document'
+        AND v.published_at IS NOT NULL AND v.qa_status='qa_approved'
+      ORDER BY array_position($5::text[],v.locale)`,
+    [share.org_id, share.business_report_id, share.fact_version_id, share.fact_hash, share.allowed_locales],
+  )).rows;
+  for (const row of rows) {
+    if (artifacts.get(`${row.locale}:online_document`)?.sha256 !== row.published_sha256 ||
+        !Array.isArray(row.translation_snapshot) ||
+        sha256Canonical(row.translation_snapshot) !== row.translation_snapshot_hash) continue;
+    const labels = new Map<string,string>();
+    for (const entry of row.translation_snapshot) {
+      if (entry.locale===row.locale && typeof entry.source_key==="string" && typeof entry.translated_text==="string") {
+        labels.set(entry.source_key,entry.translated_text);
+      }
+    }
+    approved.set(row.locale,labels);
+  }
+  return approved;
+}
+
+function sanitizeFactsForExternalView(facts: Record<string, unknown> | null | undefined, shared?: PublishedShareText) {
   if (!facts || typeof facts !== "object") return null;
+  const preferred = shared?.values().next().value;
+  const defectText = (d:Record<string, unknown>, locale:ReportLocale, field:"title"|"description") => {
+    if (shared && !shared.has(locale)) return null;
+    const text = d[field + (locale === "zh-CN" ? "_zh" : "_en")];
+    return typeof text === "string" ? text : null;
+  };
   const scopeRaw = (facts.scope && typeof facts.scope === "object" ? facts.scope : {}) as Record<string, unknown>;
   const samplingRaw = (facts.sampling_disclosure && typeof facts.sampling_disclosure === "object"
     ? facts.sampling_disclosure
@@ -306,9 +354,13 @@ function sanitizeFactsForExternalView(facts: Record<string, unknown> | null | un
         item_key: String(r.item_key ?? ""),
         component: String(r.component ?? "measurement"),
         status: String(r.status ?? "RECORDED"),
-        typed_value: r.typed_value ?? null,
+        typed_value: !shared || typeof r.typed_value==="number" || typeof r.typed_value==="boolean"
+          ? r.typed_value ?? null
+          : typeof r.typed_value==="string"
+            ? preferred?.get(`result:${r.task_id}:${r.component}:${r.item_key}:typed_value`) ?? null
+            : null,
         unit: r.unit ?? null,
-        method: r.method ?? null,
+        method: shared ? null : r.method ?? null,
         tolerance:
           r.tolerance && typeof r.tolerance === "object"
             ? {
@@ -326,15 +378,16 @@ function sanitizeFactsForExternalView(facts: Record<string, unknown> | null | un
       })),
     defects: rawDefects.map((d) => ({
       defect_no: String(d.defect_no ?? d.id ?? ""),
-      title: String(d.title_en ?? d.title_zh ?? d.title ?? ""),
-      title_en: typeof d.title_en === "string" ? d.title_en : null,
-      title_zh: typeof d.title_zh === "string" ? d.title_zh : null,
+      title: defectText(d,"en-US","title") ?? defectText(d,"zh-CN","title") ?? (shared ? "" : String(d.title ?? "")),
+      title_en: defectText(d,"en-US","title"),
+      title_zh: defectText(d,"zh-CN","title"),
       severity: String(d.severity ?? ""),
       quantity: Number(d.quantity ?? 1),
-      description: String(d.description_en ?? d.description_zh ?? d.description ?? ""),
-      description_en: typeof d.description_en === "string" ? d.description_en : null,
-      description_zh: typeof d.description_zh === "string" ? d.description_zh : null,
-      note: typeof (d.note_en ?? d.note_zh ?? d.note) === "string" ? String(d.note_en ?? d.note_zh ?? d.note) : null,
+      description: defectText(d,"en-US","description") ?? defectText(d,"zh-CN","description") ?? (shared ? "" : String(d.description ?? "")),
+      description_en: defectText(d,"en-US","description"),
+      description_zh: defectText(d,"zh-CN","description"),
+      note: shared ? preferred?.get(`defect:${d.defect_no ?? d.id}:note`) ?? null
+        : typeof (d.note_en ?? d.note_zh ?? d.note) === "string" ? String(d.note_en ?? d.note_zh ?? d.note) : null,
       evidence_count: Array.isArray(d.evidence_links) ? d.evidence_links.length : Number(d.evidence_count ?? 0),
     })),
     comparison_spreads: rawSpreads.map((s) => ({
@@ -358,7 +411,7 @@ function sanitizeFactsForExternalView(facts: Record<string, unknown> | null | un
       event_type: String(ev.event_type ?? ""),
       seal_code_before: typeof ev.seal_code_before === "string" ? ev.seal_code_before : null,
       seal_code_after: typeof ev.seal_code_after === "string" ? ev.seal_code_after : null,
-      note: typeof ev.note === "string" ? ev.note : null,
+      note: !shared && typeof ev.note === "string" ? ev.note : null,
       created_at: String(ev.created_at ?? ""),
     })),
   };
@@ -1314,7 +1367,9 @@ export async function readPublicBusinessReportShareIsolated(token: string) {
           a.locale,
         )}&format=${a.artifact_kind === "pdf" ? "pdf" : "html"}`,
       })),
-      sanitized_facts: sanitizeFactsForExternalView(pinnedFact.facts),
+      sanitized_facts: sanitizeFactsForExternalView(
+        pinnedFact.facts, await loadPublishedShareText(db, share, artifactMap),
+      ),
     };
   });
 }
