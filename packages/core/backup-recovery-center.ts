@@ -2,6 +2,8 @@ import { z } from "zod";
 import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
 import { audit, guard, one, role, uuid, type Actor } from "./common";
+import { backupScheduleSlot } from "./backup-schedule";
+import { recoveryObjective } from "./deployment-health";
 
 const updateBackupPolicySchema = z.object({
   enabled: z.boolean().optional(),
@@ -185,13 +187,15 @@ export async function getBackupRecoveryCenterOverview(db: DB, actor: Actor) {
     `SELECT id, run_code, policy_key, trigger_kind,
             CASE WHEN status IN ('integrity_verified', 'awaiting_restore_drill', 'restore_verified') AND NOT proof.verified
                  THEN 'historical_unverified' ELSE status END AS status,
-            git_sha, latest_migration, migrations_count,
+            git_sha, latest_migration, migrations_count, schedule_slot, execution_format,
+            retention.disposition AS retention_disposition, retention.keep_daily, retention.keep_weekly,
             db_dump_uri, db_dump_bytes, db_dump_sha256, independent_copy_storage_instance_id,
             proof.verified AS independent_copy_verified, object_manifest_count, missing_objects_count, manifest_sha256,
             encryption_key_version, error_code, error_summary, triggered_by, started_at, finished_at, created_at
      FROM backup_runs b CROSS JOIN LATERAL (
        SELECT EXISTS (SELECT 1 FROM trusted_restore_verifications v WHERE v.backup_run_id = b.id) AS verified
-     ) proof ORDER BY created_at DESC LIMIT 30`,
+     ) proof LEFT JOIN backup_retention_review retention ON retention.backup_run_id = b.id
+       ORDER BY created_at DESC LIMIT 30`,
   );
   const verRes = await db.query(
     `SELECT * FROM restore_verification_runs ORDER BY created_at DESC LIMIT 30`,
@@ -215,8 +219,8 @@ export async function getBackupRecoveryCenterOverview(db: DB, actor: Actor) {
     `SELECT a.*, EXISTS (SELECT 1 FROM trusted_reviewed_recoveries r WHERE r.restore_verification_run_id = a.restore_verification_run_id) AS evidence_verified
      FROM production_restore_approvals a ORDER BY created_at DESC LIMIT 20`,
   );
-  const instancesRes = await db.query<{ id: string; instance_key: string; provider_type: string; bucket: string; storage_role: string; lifecycle_state: string }>(
-    `SELECT id, instance_key, provider_type, bucket, storage_role, lifecycle_state
+  const instancesRes = await db.query<{ id: string; instance_key: string; provider_type: string; bucket: string; storage_role: string; lifecycle_state: string; environment: string; visibility_scope: string; allow_reads: boolean; allow_new_writes: boolean }>(
+    `SELECT id, instance_key, provider_type, bucket, storage_role, lifecycle_state, environment, visibility_scope, allow_reads, allow_new_writes
      FROM storage_instances ORDER BY (storage_role = 'primary') DESC, instance_key ASC`,
   );
   const tombByKindRes = await db.query<{ entity_type: string; cnt: number; last_replayed_at: Date | null }>(
@@ -233,15 +237,18 @@ export async function getBackupRecoveryCenterOverview(db: DB, actor: Actor) {
     status: string;
     domain_integrity_checks?: { cap28_zero_resurrection?: boolean };
   }>;
-  const primaryInstance = instancesRes.rows.find((i) => i.storage_role === "primary" && i.lifecycle_state === "active") ?? null;
   const backupTarget = policy?.backup_target_instance_id
     ? instancesRes.rows.find((i) => i.id === policy.backup_target_instance_id && i.lifecycle_state === "active") ?? null
     : null;
+  const primaries = instancesRes.rows.filter(i => i.storage_role === "primary" && i.lifecycle_state === "active");
+  const primaryInstance = primaries.find(i => !backupTarget || (i.environment === backupTarget.environment && i.visibility_scope === "private_evidence")) ?? null;
   const distinctBackupTargetConfigured = Boolean(
-    backupTarget && (!primaryInstance || (backupTarget.id !== primaryInstance.id && backupTarget.bucket !== primaryInstance.bucket)),
+    backupTarget && backupTarget.storage_role === "independent_backup" && backupTarget.visibility_scope === "private_evidence"
+      && primaryInstance && !primaries.some(i => i.bucket === backupTarget.bucket),
   );
 
   const latestRun = runs[0] ?? null;
+  const objective = await recoveryObjective(db, false);
   let honestStatus: "verified" | "awaiting_restore_drill" | "degraded" | "unknown" = "unknown";
   if (!latestRun) {
     honestStatus = "unknown";
@@ -252,7 +259,7 @@ export async function getBackupRecoveryCenterOverview(db: DB, actor: Actor) {
     latestRun.independent_copy_verified === true &&
     distinctBackupTargetConfigured
   ) {
-    honestStatus = "verified";
+    honestStatus = objective?.backup_run_id === latestRun.id && objective.meets_target ? "verified" : "degraded";
   } else if (
     latestRun.status === "awaiting_restore_drill" ||
     latestRun.status === "integrity_verified" ||
@@ -263,6 +270,7 @@ export async function getBackupRecoveryCenterOverview(db: DB, actor: Actor) {
 
   return {
     honest_status: honestStatus,
+    recovery_objective: objective,
     policy,
     independent_storage_copies: {
       primary_instance_id: primaryInstance?.id ?? null,
@@ -302,6 +310,14 @@ export async function updateBackupPolicy(db: DB, actor: Actor, rawInput: unknown
     target_rto_seconds: number;
   }>(db, `SELECT * FROM backup_policies WHERE policy_key = 'primary_system_backup' FOR UPDATE`);
 
+  const timezone = input.timezone ?? current.timezone;
+  try {
+    backupScheduleSlot(input.schedule_cron ?? current.schedule_cron, timezone);
+  } catch {
+    guard(false, "VALIDATION_FAILED", "Specify a valid five-field cron schedule and timezone.", 422);
+  }
+  const validZone = await one<{ valid: boolean }>(db, "SELECT EXISTS(SELECT 1 FROM pg_timezone_names WHERE name = $1) AS valid", [timezone]);
+  guard(validZone.valid, "VALIDATION_FAILED", "Timezone not recognized by PostgreSQL.", 422);
   const nextMode = input.db_backup_mode ?? current.db_backup_mode;
   let nextPitrVerified = current.pitr_verified;
   if (nextMode === "logical_pg_dump") {
@@ -318,7 +334,7 @@ export async function updateBackupPolicy(db: DB, actor: Actor, rawInput: unknown
     const pitrProof = await one<{ ok: boolean }>(
       db,
       `SELECT EXISTS(
-         SELECT 1 FROM restore_verification_runs
+         SELECT 1 FROM trusted_restore_verifications
          WHERE status = 'passed'
            AND COALESCE((domain_integrity_checks->>'pitr_wal_verified')::boolean, false) = true
        ) AS ok`,
@@ -357,6 +373,7 @@ export async function updateBackupPolicy(db: DB, actor: Actor, rawInput: unknown
         422,
       );
     }
+    guard(targetInst.storage_role === "independent_backup", "VALIDATION_FAILED", "A dedicated independent backup target is required.", 422);
   }
 
   const updated = await one(

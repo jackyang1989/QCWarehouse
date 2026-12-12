@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { after, before, test } from "node:test";
@@ -341,7 +341,7 @@ test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isola
       const prefix = `/qcw-dr-offsite-74/backups/${runId}`;
       const run = (await pool.query("SELECT encryption_key_version FROM backup_runs WHERE id = $1", [runId])).rows[0];
       const manifest = Buffer.from(JSON.stringify({
-        format: 1, backup_run_id: runId, archived_at: new Date().toISOString(), git_sha: "a".repeat(40),
+        format: 1, backup_run_id: runId, archived_at: new Date(Date.now() - 120000).toISOString(), git_sha: "a".repeat(40),
         dump_sha256: sha256(dump), dump_bytes: dump.length, encryption_key_version: run.encryption_key_version, watermarks,
       }));
       store.set(`${prefix}/manifest.json`, manifest);
@@ -404,6 +404,14 @@ test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isola
   // System health reflects verified backup restore cleanly
   const health = await superAdmin1.client.fetch("/staff/admin/system-health");
   assert.equal(health.body.checks.backup_restore.status, "operational");
+  await superAdmin1.client.fetch("/staff/admin/backups/policy", { target_rpo_seconds: 60 }, "PUT", 200);
+  const missed = await superAdmin1.client.fetch("/staff/admin/backups/overview");
+  assert.equal(missed.body.honest_status, "degraded");
+  assert.equal(missed.body.recovery_objective.meets_target, false);
+  assert(missed.body.recovery_objective.measured_rpo_seconds >= 120);
+  const probe = await superAdmin1.client.fetch("/staff/admin/monitoring/probe", { domains: ["backup_recovery"] }, "POST", 201);
+  assert.equal(probe.body.snapshots[0].error_code, "BACKUP_OBJECTIVE_MISSED");
+  await superAdmin1.client.fetch("/staff/admin/backups/policy", { target_rpo_seconds: 900 }, "PUT", 200);
 });
 
 test("T74-3 (REG16 / COM22 / I18N20 / AI23 / 32-Z): 7-domain watermark reconciliation & isolated non-public 3rd locale preservation", async () => {
@@ -585,5 +593,104 @@ test("T74-5 (PAGE-M28 / RBAC / Real pg_dump+pg_restore E2E CLI): CLI drill, rout
     assert(en && en !== errCode && en !== localizeErrorCode("SERVER_ERROR", "en-US"), `Missing en-US for ${errCode}`);
     assert(zh && zh !== errCode && zh !== localizeErrorCode("SERVER_ERROR", "zh-CN"), `Missing zh-CN for ${errCode}`);
     assert.notEqual(en, zh);
+  }
+});
+
+test("T74-6 controlled schedule captures an encrypted independent dump and media, restores, deduplicates and alerts on failure", async () => {
+  const { runDueBackup } = await import("../scripts/execute-backup-schedule");
+  const { backupScheduleSlot } = await import("../packages/core/backup-schedule");
+  assert.equal(backupScheduleSlot("0 3 * * *", "Asia/Shanghai", new Date("2026-12-01T19:00:00Z")), "2026-12-02T03:00");
+  assert.equal(backupScheduleSlot("*/15 3-5 * * 1,3", "Asia/Shanghai", new Date("2026-12-01T19:31:00Z")), null);
+  assert.equal(backupScheduleSlot("*/15 3-5 * * 1,3", "Asia/Shanghai", new Date("2026-12-01T19:30:00Z")), "2026-12-02T03:30");
+  assert.equal(backupScheduleSlot("30 1 * * *", "America/New_York", new Date("2026-11-01T05:30:00Z")),
+    backupScheduleSlot("30 1 * * *", "America/New_York", new Date("2026-11-01T06:30:00Z")));
+  const policy = (input: Record<string, unknown>, status = 200) => superAdmin1.client.fetch("/staff/admin/backups/policy", input, "PUT", status);
+  await policy({ schedule_cron: "0 25 * * *" }, 422);
+  await policy({ timezone: "Unknown/Nowhere" }, 422);
+  const store = new Map<string, Buffer>();
+  const media = Buffer.from("independent media fixture");
+  let corruptRead = false;
+  const server = createServer(async (req, res) => {
+    const key = decodeURIComponent(req.url?.split("?")[0] ?? "");
+    if (!req.headers.authorization) return res.writeHead(403).end();
+    if (req.method === "PUT" && key.startsWith("/qcw-dr-offsite-74/backups/")) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      store.set(key, Buffer.concat(chunks));
+      return res.writeHead(200, { etag: "stored" }).end();
+    }
+    const data = key.startsWith("/qcw-media-primary-74/original/") ? media : store.get(key);
+    if (req.method !== "GET" || !data) return res.writeHead(404).end();
+    const copy = Buffer.from(data);
+    if (corruptRead && key.endsWith("/database.dump")) copy[copy.length - 1] ^= 1;
+    res.writeHead(200, { "content-length": copy.length, "x-amz-version-id": "fixture-2" }).end(copy);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  registerTestAllowedStorageEndpointOrigin(endpoint);
+  const admin = new URL(target!);
+  admin.pathname = "/postgres";
+  const overrides = {
+    SOURCE_DATABASE_URL: target!, RECOVERY_ISOLATED_ADMIN_URL: admin.href,
+    QCW_BACKUP_KEY_BASE64: randomBytes(32).toString("base64"), QCW_BACKUP_KEY_VERSION: "wave74-fixture",
+  };
+  const previous = new Map(Object.keys(overrides).map(k => [k, process.env[k]]));
+  Object.assign(process.env, overrides);
+  try {
+    await pool.query(`UPDATE storage_instances SET endpoint_url=$3, allow_reads=true, allow_new_writes=true, addressing_style='path'
+      WHERE id IN ($1,$2)`, [primaryStorageId, distinctBackupStorageId, endpoint]);
+    for (const [key, value] of [["access_key_id", "test-primary"], ["secret_access_key", "test-primary-fixture"]]) {
+      await pool.query("INSERT INTO storage_instance_secrets(instance_id,secret_name,ciphertext,masked_hint) VALUES ($1,$2,$3,'fixture')",
+        [primaryStorageId, key, seal(value)]);
+    }
+    await policy({ enabled: false, schedule_cron: "* * * * *", timezone: "Asia/Shanghai", encryption_key_version: overrides.QCW_BACKUP_KEY_VERSION });
+    assert.equal((await runDueBackup()).status, "idle");
+    assert.equal(store.size, 0);
+    await policy({ enabled: true });
+    const before = await countResurrectedTombstoneZombies(pool);
+    const results = await Promise.all([runDueBackup(), runDueBackup()]);
+    const success = results.find(r => r.status === "restore_verified");
+    assert(success && success.objective?.meets_target);
+    assert.equal(results.filter(r => r.status === "restore_verified").length, 1);
+    assert.equal(store.size, 3);
+    for (const bytes of store.values()) {
+      assert.equal(bytes.subarray(0,7).toString(), "QCWBA01");
+      assert(!bytes.includes(media) && !bytes.includes("PGDMP") && !bytes.includes("backup_run_id"));
+    }
+    assert.deepEqual(await countResurrectedTombstoneZombies(pool), before);
+    const ov = (await superAdmin1.client.fetch("/staff/admin/backups/overview")).body;
+    assert.equal(ov.honest_status, "verified");
+    assert.equal(ov.backup_runs[0].id, success.backup_run_id);
+    assert.equal(ov.backup_runs[0].retention_disposition, "keep_daily");
+    assert(ov.backup_runs[0].keep_weekly && ov.backup_runs[0].schedule_slot);
+    assert(!JSON.stringify(ov).includes(overrides.QCW_BACKUP_KEY_BASE64));
+    const proof = ov.restore_verification_runs.find((r: { id: string }) => r.id === success.restore_verification_run_id);
+    assert(proof.domain_integrity_checks.deployment.ready);
+    assert.equal((await pool.query("SELECT datname FROM pg_database WHERE datname=$1", [proof.target_db_fingerprint])).rowCount, 0);
+    await assert.rejects(pool.query("UPDATE backup_runs SET execution_format=NULL WHERE id=$1", [success.backup_run_id]),
+      (e: { code?: string }) => e.code === "55000");
+    const manual = async () => (await superAdmin1.client.fetch("/staff/admin/backups/runs", { trigger_kind: "manual" }, "POST", 201)).body.backup_run.id;
+    const failed = await manual();
+    corruptRead = true;
+    await assert.rejects(() => runDueBackup(failed), /BACKUP_INTEGRITY_MISMATCH/);
+    const after = (await superAdmin1.client.fetch("/staff/admin/backups/overview")).body;
+    assert.equal(after.honest_status, "degraded");
+    assert.equal(after.backup_runs[0].status, "failed");
+    assert.equal(after.backup_runs[0].independent_copy_verified, false);
+    assert.equal((await pool.query("SELECT id FROM monitoring_alerts WHERE dedup_key='backup_recovery:BACKUP_RUN_FAILED' AND status='open'")).rowCount, 1);
+    delete process.env.QCW_BACKUP_KEY_BASE64;
+    const size = store.size;
+    const missingKey = await manual();
+    await assert.rejects(() => runDueBackup(missingKey), /BACKUP_ENCRYPTION_KEY_REQUIRED/);
+    assert.equal(store.size, size);
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    registerTestAllowedStorageEndpointOrigin(null);
+    server.close();
+    await once(server, "close");
   }
 });

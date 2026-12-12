@@ -1,3 +1,4 @@
+import { deploymentHealth, recoveryObjective } from "./deployment-health";
 import { statfsSync } from "node:fs";
 import os from "node:os";
 import { z } from "zod";
@@ -115,10 +116,7 @@ export async function getPublicReadiness(db: Pick<DB, "query">): Promise<{
 }> {
   const checkedAt = new Date().toISOString();
   try {
-    await db.query("SELECT 1");
-    const mig = await db.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM qc_migrations`);
-    const cnt = mig.rows[0]?.cnt ?? 0;
-    if (cnt < 80) {
+    if (!(await deploymentHealth(db)).ready) {
       return {
         httpStatus: 503,
         body: { status: "unavailable", probe: "readiness", checked_at: checkedAt },
@@ -181,31 +179,30 @@ type ProbeResult = {
   metrics: Record<string, unknown>;
 };
 
-async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: MonitoringDomainKey): Promise<ProbeResult> {
+async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: MonitoringDomainKey, ttl = 300): Promise<ProbeResult> {
   const t0 = Date.now();
   if (domainKey === "database") {
-    const ping = await db.query<{ migs: number; trigs: number; active_conns: number; waiting_locks: number; db_bytes: string }>(
+    const schema = await deploymentHealth(db);
+    const ping = await db.query<{ active_conns: number; waiting_locks: number; db_bytes: string }>(
       `SELECT
-         (SELECT COUNT(*)::int FROM qc_migrations) AS migs,
-         (SELECT COUNT(*)::int FROM pg_trigger WHERE NOT tgisinternal AND tgname IN ('immutable_audit','immutable_logistics','freeze_report','freeze_template','freeze_inspection_quote')) AS trigs,
          (SELECT COUNT(*)::int FROM pg_stat_activity WHERE datname = current_database() AND state <> 'idle') AS active_conns,
          (SELECT COUNT(*)::int FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock') AS waiting_locks,
          pg_database_size(current_database())::bigint::text AS db_bytes`,
     );
-    const r = ping.rows[0];
+    const r = { ...ping.rows[0], migs: schema.applied, trigs: schema.triggers.length, expected_migrations: schema.expected, migrations_match: schema.migrations_match };
     const latency = Math.max(1, Date.now() - t0);
-    if (r.trigs < 5 || r.migs < 80) {
+    if (!schema.ready) {
       return {
         domain_key: domainKey,
         probe_kind: "active_safe_probe",
         status: "unavailable",
         latency_ms: latency,
-        summary_en: `Core DB schema/triggers incomplete (migrations=${r.migs}, immutable_triggers=${r.trigs}/5).`,
-        summary_zh: `核心数据库迁移或不可变触发器不完整（迁移=${r.migs}，触发器=${r.trigs}/5）。`,
+        summary_en: `Core DB schema/triggers incomplete (migrations=${r.migs}, immutable_triggers=${r.trigs}/6).`,
+        summary_zh: `核心数据库迁移或不可变触发器不完整（迁移=${r.migs}，触发器=${r.trigs}/6）。`,
         error_code: "DB_INTEGRITY_DEGRADED",
         alert_code: "DB_SCHEMA_OR_TRIGGERS_MISSING",
         alert_severity: "critical",
-        runbook_hint: "Inspect qc_migrations and pg_trigger immediately; do not serve traffic until 5/5 core triggers are enabled.",
+        runbook_hint: "Inspect qc_migrations and pg_trigger immediately; do not serve traffic until 6/6 core triggers are enabled.",
         metrics: r,
       };
     }
@@ -226,12 +223,19 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
   }
 
   if (domainKey === "object_storage") {
-    const res = await db.query<{ active_primary: number; ready_cnt: number; failed_or_quarantined: number; ready_bytes: string }>(
+    const res = await db.query<{ unverified: number; active_primary: number; ready_cnt: number; failed_or_quarantined: number; ready_bytes: string }>(
       `SELECT
          (SELECT COUNT(*)::int FROM storage_instances WHERE storage_role = 'primary' AND lifecycle_state = 'active') AS active_primary,
+         (SELECT COUNT(*)::int FROM storage_instances s WHERE storage_role = 'primary' AND lifecycle_state = 'active'
+          AND (s.health_status <> 'verified' OR NOT s.allow_reads OR NOT s.allow_new_writes OR NOT EXISTS (
+            SELECT 1 FROM storage_probe_runs p WHERE p.instance_id = s.id AND p.probe_kind = 'full_rw' AND p.ok
+              AND p.created_at BETWEEN now() - make_interval(secs => $1) AND now()
+              AND NOT EXISTS (SELECT 1 FROM storage_probe_runs bad WHERE bad.instance_id = s.id
+                AND bad.probe_kind = 'full_rw' AND NOT bad.ok AND bad.created_at >= p.created_at)
+          ))) AS unverified,
          (SELECT COUNT(*)::int FROM storage_objects WHERE status = 'ready') AS ready_cnt,
          (SELECT COUNT(*)::int FROM storage_objects WHERE status IN ('failed', 'quarantined')) AS failed_or_quarantined,
-         COALESCE((SELECT SUM(size_bytes) FROM storage_objects WHERE status = 'ready'), 0)::bigint::text AS ready_bytes`,
+         COALESCE((SELECT SUM(size_bytes) FROM storage_objects WHERE status = 'ready'), 0)::bigint::text AS ready_bytes`, [ttl],
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
@@ -248,6 +252,15 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
         alert_severity: null,
         runbook_hint: "Configure and verify an active primary storage instance on /admin/integrations/storage.",
         metrics: r,
+      };
+    }
+    if (r.unverified && !r.failed_or_quarantined) {
+      return {
+        domain_key: domainKey, probe_kind: "passive_metrics", status: "unknown", latency_ms: latency,
+        summary_zh: "主存储缺少有效期内的读写实测，请检查实例并重新验证。",
+        summary_en: "Active storage lacks a current successful read/write probe.",
+        error_code: "STORAGE_PROOF_MISSING", alert_code: "STORAGE_PROOF_MISSING", alert_severity: "warning",
+        runbook_hint: "Verify active storage permissions and the most recent full read/write probe.", metrics: r,
       };
     }
     const status: MonitoringStatus = r.failed_or_quarantined > 0 ? "degraded" : "operational";
@@ -410,11 +423,18 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
   }
 
   if (domainKey === "ai_translation") {
-    const res = await db.query<{ approved_cnt: number; unhealthy_cnt: number; failed_jobs: number }>(
+    const res = await db.query<{ unverified: number; approved_cnt: number; unhealthy_cnt: number; failed_jobs: number }>(
       `SELECT
          (SELECT COUNT(*)::int FROM ai_provider_instances WHERE status = 'approved') AS approved_cnt,
+         (SELECT COUNT(*)::int FROM ai_provider_instances a WHERE a.status = 'approved'
+          AND (a.last_health_status <> 'verified' OR NOT EXISTS (
+            SELECT 1 FROM ai_invocations i WHERE i.instance_id = a.id AND i.environment = a.environment
+              AND i.status = 'succeeded' AND NOT i.cache_hit AND NOT i.used_fallback_route
+              AND i.invocation_kind IN ('synthetic_translation_test','production_translation')
+              AND i.created_at BETWEEN now() - make_interval(secs => $1) AND now()
+          ))) AS unverified,
          (SELECT COUNT(*)::int FROM ai_provider_instances WHERE status = 'approved' AND last_health_status IN ('error', 'degraded')) AS unhealthy_cnt,
-         (SELECT COUNT(*)::int FROM ai_translation_jobs WHERE status IN ('failed', 'unknown_outcome')) AS failed_jobs`,
+         (SELECT COUNT(*)::int FROM ai_translation_jobs WHERE status IN ('failed', 'unknown_outcome')) AS failed_jobs`, [ttl],
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
@@ -431,6 +451,15 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
         alert_severity: null,
         runbook_hint: "Approve an OpenAI/Compatible instance in /admin/integrations/ai when needed.",
         metrics: r,
+      };
+    }
+    if (r.unverified && !r.unhealthy_cnt && !r.failed_jobs) {
+      return {
+        domain_key: domainKey, probe_kind: "passive_metrics", status: "unknown", latency_ms: latency,
+        summary_zh: "已批准的 AI 实例缺少有效期内的实际翻译成功记录。",
+        summary_en: "Approved AI instances lack current successful translation evidence.",
+        error_code: "AI_PROOF_MISSING", alert_code: "AI_PROOF_MISSING", alert_severity: "warning",
+        runbook_hint: "Review recent translation invocations; verify externally only when authorized.", metrics: r,
       };
     }
     const status: MonitoringStatus = r.unhealthy_cnt > 0 || r.failed_jobs > 0 ? "degraded" : "operational";
@@ -731,19 +760,22 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
       metrics: r,
     };
   }
-  const verifiedOk = r.latest_status === "restore_verified" && r.independent_copy_verified === true && r.passed_ver_cnt > 0;
+  const proof = await recoveryObjective(db, false);
+  const verifiedOk = r.latest_status === "restore_verified" && r.independent_copy_verified === true && r.passed_ver_cnt > 0
+    && proof?.backup_run_id === r.latest_id && proof.meets_target === true;
+  const overdue = proof?.backup_run_id === r.latest_id && !proof.meets_target;
   return {
     domain_key: domainKey,
     probe_kind: "passive_metrics",
     status: verifiedOk ? "operational" : "degraded",
     latency_ms: latency,
-    summary_en: verifiedOk ? "Latest backup has distinct copy and zero-resurrection restore proof." : `Latest backup is '${r.latest_status}' awaiting independent copy / restore verification.`,
-    summary_zh: verifiedOk ? "最近一次备份已完成独立副本核验与零复活隔离恢复验证。" : `最近备份处于 ${r.latest_status}，尚未闭环独立副本或隔离恢复演练。`,
-    error_code: verifiedOk ? null : "BACKUP_DRILL_INCOMPLETE",
-    alert_code: verifiedOk ? null : null,
-    alert_severity: null,
+    summary_en: overdue ? "Backup age or measured RPO/RTO exceeds the configured recovery objective." : verifiedOk ? "Latest backup has distinct copy and zero-resurrection restore proof." : `Latest backup is '${r.latest_status}' awaiting independent copy / restore verification.`,
+    summary_zh: overdue ? "备份时效或实测 RPO/RTO 未满足现行恢复目标。" : verifiedOk ? "最近一次备份已完成独立副本核验与零复活隔离恢复验证。" : `最近备份处于 ${r.latest_status}，尚未闭环独立副本或隔离恢复演练。`,
+    error_code: verifiedOk ? null : overdue ? "BACKUP_OBJECTIVE_MISSED" : "BACKUP_DRILL_INCOMPLETE",
+    alert_code: verifiedOk ? null : overdue ? "BACKUP_OBJECTIVE_MISSED" : "BACKUP_DRILL_INCOMPLETE",
+    alert_severity: verifiedOk ? null : overdue ? "critical" : "warning",
     runbook_hint: "Execute isolated restore drill via /admin/backups.",
-    metrics: r,
+    metrics: { ...r, proof },
   };
 }
 
@@ -755,6 +787,11 @@ export async function runMonitoringProbeSweep(db: DB, actor: Actor, rawInput: un
 
 export async function runScheduledMonitoringSweep() {
   return transaction((db) => probeMonitoringDomains(db, null, probeSweepSchema.parse({})));
+}
+
+// Use the runner's explicit source connection, never the web pool or a dispatch endpoint.
+export async function recordBackupProbe(db: DB) {
+  return probeMonitoringDomains(db, null, probeSweepSchema.parse({ domains: ["backup_recovery"] }));
 }
 
 async function probeMonitoringDomains(db: DB, actor: Actor | null, input: z.output<typeof probeSweepSchema>) {
@@ -769,7 +806,7 @@ async function probeMonitoringDomains(db: DB, actor: Actor | null, input: z.outp
 
   const insertedSnapshots: unknown[] = [];
   for (const dk of domainKeys) {
-    const res = await runSingleDomainProbe(db, dk);
+    const res = await runSingleDomainProbe(db, dk, input.freshness_ttl_seconds);
     const snap = await one(
       db,
       `INSERT INTO monitoring_probe_snapshots (

@@ -47,8 +47,14 @@ before(async()=>{
   ]);
 });
 after(()=>pool.end());
+const { archivedOrderScenario, historicalTemplateRates, historicalSkuVersion } = await import("./_helpers/archived-orders");
+
 class Client {
+  readonly replayHistoricalOrder = archivedOrderScenario(() => this.jar.get("session"), this.fetch.bind(this));
   private jar=new Map<string,string>();
+  seedArchivedTariff(sku:string,rules:Parameters<typeof historicalSkuVersion>[2]) {
+    return historicalSkuVersion(this.jar.get("session"),sku,rules);
+  }
   sessionHash() {
     const secret=this.jar.get("session");
     assert(secret,"Sign in before referencing the session.");
@@ -96,6 +102,22 @@ class Client {
     return (await this.fetch("/staff/media",f,"POST",201)).id;
   }
 }
+async function reviewCandidate(reviewer:Client,path:string,revision:number) {
+  const base=["reviewed_en","evidence_checked"];
+  await reviewer.fetch(path+"/approve",{revision,checklist:base},"POST",409);
+  const candidate=await reviewer.fetch(path+"/prepare-candidate",{revision},"POST",200);
+  const checklist=[...base,"pdf_sha256:"+candidate.pdf_sha256,"pages_reviewed:"+candidate.page_count];
+  // Knowing the hash is not a substitute for opening the candidate as the reviewer.
+  await reviewer.fetch(path+"/approve",{revision,checklist},"POST",409);
+  const {pdf}=await reviewer.fetch(path+"/candidate-pdf?revision="+revision,undefined,"GET",200);
+  assert.equal(createHash("sha256").update(pdf).digest("hex"),candidate.pdf_sha256);
+  await reviewer.fetch(path+"/approve",{revision,checklist:[...base,"pdf_sha256:"+"0".repeat(64),"pages_reviewed:"+candidate.page_count]},"POST",409);
+  const approved=await reviewer.fetch(path+"/approve",{revision,checklist},"POST",202);
+  const row=(await pool.query("select pdf_sha256,pdf_key from report_versions where id=$1",[approved.id])).rows[0];
+  assert.equal(row.pdf_sha256,candidate.pdf_sha256);
+  assert.equal(row.pdf_key,null);
+  return approved;
+}
 const staffSessions=new Map<string,Client>();
 async function staffLogin(name:string) {
   const existing=staffSessions.get(name);
@@ -117,13 +139,13 @@ async function signCustomer() {
   return {c,registration,terms,email};
 }
 async function createAndPay(c:Client,lines:object[],terms:{id:string}[]) {
-  const draft=await c.fetch("/orders",{lines},"POST",201);
+  const draft=await c.replayHistoricalOrder("/orders",{lines},"POST",201);
   assert.match(draft.public_no,/^QW\d{6}\d{3,4}$/);
-  const quote=await c.fetch("/orders/"+draft.id+"/quotes",{revision:draft.revision},"POST",201);
+  const quote=await c.replayHistoricalOrder("/orders/"+draft.id+"/quotes",{revision:draft.revision},"POST",201);
   const consent={scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true};
   const body={revision:draft.revision,quote_id:quote.id,terms_version_ids:terms.map(t=>t.id),acknowledgements:consent};
   const key=randomUUID();
-  const submitted=await c.fetch("/orders/"+draft.id+"/submit",body,"POST",200,key);
+  const submitted=await c.replayHistoricalOrder("/orders/"+draft.id+"/submit",body,"POST",200,key);
   const replay=await c.fetch("/orders/"+draft.id+"/submit",body,"POST",200,key);
   assert.equal(submitted.charge.charge_item_id,replay.charge.charge_item_id);
   await c.fetch("/orders/"+draft.id+"/submit",{...body,revision:99},"POST",409,key);
@@ -272,13 +294,13 @@ test("portal routing preserves valid deep links and limits staff pages by role",
 test("an interrupted inspection checkout resumes the current charge and requotes the same order after expiry",async()=>{
   const {c,terms}=await signCustomer(),another=(await signCustomer()).c;
   const offer=(await c.fetch("/catalog")).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1");
-  const draft=await c.fetch("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
+  const draft=await c.replayHistoricalOrder("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
   const orderPath="/orders/"+draft.id,paymentPath=orderPath+"/payment";
   const acknowledgements={scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true};
   async function accept(revision:number,shortLived=false) {
-    const quote=await c.fetch(orderPath+"/quotes",{revision},"POST",201);
+    const quote=await c.replayHistoricalOrder(orderPath+"/quotes",{revision},"POST",201);
     if(shortLived) await pool.query("update inspection_quotes set expires_at=now()+interval '2 seconds' where id=$1",[quote.id]);
-    const submitted=await c.fetch(orderPath+"/submit",{revision,quote_id:quote.id,terms_version_ids:terms.map(t=>t.id),acknowledgements});
+    const submitted=await c.replayHistoricalOrder(orderPath+"/submit",{revision,quote_id:quote.id,terms_version_ids:terms.map(t=>t.id),acknowledgements});
     return {quote,submitted,checkoutPath:"/charges/"+submitted.charge.charge_item_id+"/checkout"};
   }
   assert.deepEqual(await c.fetch(paymentPath),{state:"not_due",charge:null});
@@ -316,10 +338,10 @@ test("an interrupted inspection checkout resumes the current charge and requotes
 
 test("a price version change requires a new quote on the same inspection order",async()=>{
   const {c,terms}=await signCustomer();
-  const offer=(await c.fetch("/catalog")).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1");
-  const draft=await c.fetch("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
+  const offer=(await historicalTemplateRates(await c.fetch("/catalog"))).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1");
+  const draft=await c.replayHistoricalOrder("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
   const orderPath="/orders/"+draft.id;
-  const oldQuote=await c.fetch(orderPath+"/quotes",{revision:draft.revision},"POST",201);
+  const oldQuote=await c.replayHistoricalOrder(orderPath+"/quotes",{revision:draft.revision},"POST",201);
   const versionId=randomUUID(),newUnit=offer.rules.unit_cents+137;
   await pool.query(`insert into sku_prices(id,offer_id,version,currency,rules,effective_from)
     select $1,$2,max(version)+1,'USD',$3,now() from sku_prices where offer_id=$2`,
@@ -327,13 +349,13 @@ test("a price version change requires a new quote on the same inspection order",
   try {
     const body={revision:draft.revision,quote_id:oldQuote.id,terms_version_ids:terms.map(t=>t.id),
       acknowledgements:{scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true}};
-    const stale=await c.fetch(orderPath+"/submit",body,"POST",409);
+    const stale=await c.replayHistoricalOrder(orderPath+"/submit",body,"POST",409);
     assert.equal(stale.error.code,"QUOTE_STALE");
     assert.deepEqual(await c.fetch(orderPath+"/payment"),{state:"not_due",charge:null});
-    const updated=await c.fetch(orderPath+"/quotes",{revision:draft.revision},"POST",201);
+    const updated=await c.replayHistoricalOrder(orderPath+"/quotes",{revision:draft.revision},"POST",201);
     assert.equal(updated.amount_cents,newUnit);
     assert.equal(updated.line_snapshot[0].price_version,versionId);
-    const accepted=await c.fetch(orderPath+"/submit",{...body,quote_id:updated.id});
+    const accepted=await c.replayHistoricalOrder(orderPath+"/submit",{...body,quote_id:updated.id});
     assert.equal(accepted.order.id,draft.id);
     assert.equal(accepted.charge.amount_cents,newUnit);
   } finally {
@@ -493,7 +515,7 @@ test(category+": customer to warehouse to PDF to dispatch on the same records",a
     assert.equal(report.version,2);
     await c.fetch("/orders/"+draft.id+"/report/versions/1",undefined,"GET",404);
   }
-  await reviewer.fetch("/staff/reports/"+report.id+"/approve",{revision:1,checklist:["reviewed_en","evidence_checked"]},"POST",202);
+  await reviewCandidate(reviewer,"/staff/reports/"+report.id,1);
   await c.fetch("/orders/"+draft.id+"/report",undefined,"GET",404);
   for(let i=0;i<50;i++){if(!await workOnce())break;}
   const pdfPath="/orders/"+draft.id+"/report/versions/"+report.version;
@@ -572,7 +594,7 @@ test(category+": customer to warehouse to PDF to dispatch on the same records",a
 
 test("33 physical items from three parcels share one order, report and selective return",async()=>{
   const {c,terms,registration}=await signCustomer();
-  const offers=(await c.fetch("/catalog")).offers;
+  const offers=(await historicalTemplateRates(await c.fetch("/catalog"))).offers;
   const ordered=[
     {sku:"apparel-inspection-1",quantity:28},
     {sku:"bags-shadow",quantity:1},
@@ -594,7 +616,7 @@ test("33 physical items from three parcels share one order, report and selective
   const order=await c.fetch(path);
   assert.equal(order.items.length,33);
   assert.deepEqual(order.parcels,[]);
-  const separate=await c.fetch("/orders",{lines:[{category_id:ordered[0].offer.category_id,offer_id:ordered[0].offer.offer_id,quantity:1}]},"POST",201);
+  const separate=await c.replayHistoricalOrder("/orders",{lines:[{category_id:ordered[0].offer.category_id,offer_id:ordered[0].offer.offer_id,quantity:1}]},"POST",201);
   const withoutOrder={category:"receipt_mismatch",subject:"Review the declared quantities",message:"Check this order's seller waybills."};
   const issue={...withoutOrder,order_id:draft.id};
   const other=(await signCustomer()).c;
@@ -667,7 +689,7 @@ test("33 physical items from three parcels share one order, report and selective
   }
   const current=await c.fetch(path);
   const report=await inspector.fetch("/staff/orders/"+draft.id+"/report/submit",{revision:current.revision,task_ids:tasks.map(t=>t.id)});
-  await reviewer.fetch("/staff/reports/"+report.id+"/approve",{revision:1,checklist:["reviewed_en","evidence_checked"]},"POST",202);
+  await reviewCandidate(reviewer,"/staff/reports/"+report.id,1);
   for(let i=0;i<100;i++){if(!await workOnce())break;}
   const published=await c.fetch(path+"/report");
   const sections=published.snapshot.sections as {service:string;results:{label:string;item:string}[]}[];
@@ -725,7 +747,7 @@ test("33 physical items from three parcels share one order, report and selective
   assert.equal(returned.state,"draft");
   await c.fetch(path+"/report/versions/2",undefined,"GET",404);
   assert.deepEqual((await c.fetch(path+"/report")).versions.map((v:{version:number})=>v.version),[1]);
-  await reviewer.fetch(revisionPath+"/approve",{revision:resubmitted.revision,checklist:["reviewed_en","evidence_checked"]},"POST",202);
+  await reviewCandidate(reviewer,revisionPath,resubmitted.revision);
   await staff.fetch(revisionPath,{...edit,revision:resubmitted.revision},"PATCH",409);
   const mediaId=published.snapshot.sections[0].results[0].evidence_ids[0];
   const mediaFile=(await pool.query("select f.key,f.data from private_files f join media_assets m on m.object_key=f.key where m.id=$1",[mediaId])).rows[0];
@@ -877,7 +899,7 @@ test("33 physical items from three parcels share one order, report and selective
   const secondSubmitted=await reviewer.fetch(secondPath+"/submit-revision",{revision:secondSaved.revision});
   const reportAdmin=await staffLogin("admin");
   await reportAdmin.fetch("/media/"+mediaId);
-  await reportAdmin.fetch(secondPath+"/approve",{revision:secondSubmitted.revision,checklist:["reviewed_en","evidence_checked"]},"POST",202);
+  await reviewCandidate(reportAdmin,secondPath,secondSubmitted.revision);
   for(let i=0;i<100;i++){if(!await workOnce())break;}
   const closedAfter=await c.fetch(path);
   assert.equal((await c.fetch(path+"/report")).version,3);
@@ -1230,13 +1252,13 @@ test("staff quote is versioned, private and can activate 101 positions with expl
   const {c,terms}=await signCustomer(),another=(await signCustomer()).c;
   const offer=(await c.fetch("/catalog")).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1");
   const line={category_id:offer.category_id,offer_id:offer.offer_id,quantity:100};
-  const original=await c.fetch("/orders",{lines:[line]},"POST",201);
+  const original=await c.replayHistoricalOrder("/orders",{lines:[line]},"POST",201);
   const path="/orders/"+original.id;
-  const draft=await c.fetch(path,{revision:original.revision,lines:[{...line,quantity:101}]},"PATCH");
-  await c.fetch(path,{revision:original.revision,lines:[line]},"PATCH",409);
-  await c.fetch(path+"/quotes",{revision:draft.revision},"POST",422);
-  await c.fetch(path+"/manual-quote-request",{revision:draft.revision,reason:"101 units require a custom quote."});
-  await another.fetch(path+"/manual-quote-request",{revision:draft.revision,reason:"Unauthorized."},"POST",404);
+  const draft=await c.replayHistoricalOrder(path,{revision:original.revision,lines:[{...line,quantity:101}]},"PATCH");
+  await c.replayHistoricalOrder(path,{revision:original.revision,lines:[line]},"PATCH",409);
+  await c.replayHistoricalOrder(path+"/quotes",{revision:draft.revision},"POST",422);
+  await c.replayHistoricalOrder(path+"/manual-quote-request",{revision:draft.revision,reason:"101 units require a custom quote."});
+  await another.replayHistoricalOrder(path+"/manual-quote-request",{revision:draft.revision,reason:"Unauthorized."},"POST",404);
   const admin=await staffLogin("admin");
   const entry=(await admin.fetch("/staff/admin/desk")).manualQuotes.find((q:{order_id:string})=>q.order_id===draft.id);
   const termsIds=terms.map((t:{id:string})=>t.id);
@@ -1244,14 +1266,14 @@ test("staff quote is versioned, private and can activate 101 positions with expl
     terms_version_ids:termsIds,lines:[{order_line_id:entry.lines[0].id,amount_cents:0,business_days:5}]};
   const staffPath="/staff/orders/"+draft.id+"/quotes";
   await (await staffLogin("receiving")).fetch(staffPath,input,"POST",403);
-  const previous=await admin.fetch(staffPath,input,"POST",201);
-  const current=await admin.fetch(staffPath,input,"POST",201);
+  const previous=await admin.replayHistoricalOrder(staffPath,input,"POST",201);
+  const current=await admin.replayHistoricalOrder(staffPath,input,"POST",201);
   assert.notEqual(previous.id,current.id);
   assert.equal((await c.fetch(path)).manual_quote.id,current.id);
   const acknowledgements={scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true};
   const body={revision:draft.revision,terms_version_ids:termsIds,acknowledgements};
-  await c.fetch(path+"/submit",{...body,quote_id:previous.id},"POST",404);
-  const result=await c.fetch(path+"/submit",{...body,quote_id:current.id});
+  await c.replayHistoricalOrder(path+"/submit",{...body,quote_id:previous.id},"POST",404);
+  const result=await c.replayHistoricalOrder(path+"/submit",{...body,quote_id:current.id});
   assert.equal(result.order.state,"awaiting_samples");
   const chargeId=result.charge.charge_item_id;
   const paid=await c.fetch("/charges/"+chargeId+"/checkout",{quote_revision:current.revision});
@@ -1275,7 +1297,7 @@ test("expired manual inspection quotes can be renewed on the same order without 
   const {c,terms}=await signCustomer(),other=(await signCustomer()).c;
   const admin=await staffLogin("admin");
   const offer=(await c.fetch("/catalog")).offers.find((row:{sku_code:string})=>row.sku_code==="apparel-inspection-1");
-  const order=await c.fetch("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:101}]},"POST",201);
+  const order=await c.replayHistoricalOrder("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:101}]},"POST",201);
   const path="/orders/"+order.id,requestPath=path+"/manual-quote-request";
   const terms_version_ids=terms.map(term=>term.id);
   const acknowledgements={scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true};
@@ -1287,7 +1309,7 @@ test("expired manual inspection quotes can be renewed on the same order without 
     const entry=(await admin.fetch("/staff/admin/desk")).manualQuotes.find((row:{order_id:string})=>row.order_id===order.id);
     assert(entry);
     assert.equal(entry.revision,revision);
-    return admin.fetch("/staff/orders/"+order.id+"/quotes",{
+    return admin.replayHistoricalOrder("/staff/orders/"+order.id+"/quotes",{
       revision,reason:"Manual renewal fixture",expires_at:new Date(Date.now()+seconds*1000).toISOString(),terms_version_ids,
       lines:[{order_line_id:entry.lines[0].id,amount_cents:cents,business_days:7}],
     },"POST",201);
@@ -1296,21 +1318,21 @@ test("expired manual inspection quotes can be renewed on the same order without 
     await pool.query("select pg_sleep(greatest(0,extract(epoch from expires_at-clock_timestamp()))+.02) from inspection_quotes where id=$1",[id]);
   }
   function accept(revision:number,quote_id:string,status=200) {
-    return c.fetch(path+"/submit",{revision,quote_id,terms_version_ids,acknowledgements},"POST",status);
+    return c.replayHistoricalOrder(path+"/submit",{revision,quote_id,terms_version_ids,acknowledgements},"POST",status);
   }
   const initialRequest={revision:order.revision,reason:"Inspect 101 samples"};
-  const request=await c.fetch(requestPath,initialRequest);
+  const request=await c.replayHistoricalOrder(requestPath,initialRequest);
   const first=await issue(order.revision,2,12700);
   assert.deepEqual(await actionStates(),["manual_quote_ready"]);
   assert.deepEqual(await listedQuotes(),[first.id]);
-  assert.equal((await c.fetch(requestPath,initialRequest)).state,"offered");
+  assert.equal((await c.replayHistoricalOrder(requestPath,initialRequest)).state,"offered");
   await waitForExpiry(first.id);
   assert.equal((await c.fetch(path)).manual_quote.state,"expired");
   assert.deepEqual(await actionStates(),["manual_quote_expired"]);
   assert.deepEqual(await listedQuotes(),[]);
   await accept(order.revision,first.id,409);
-  await other.fetch(requestPath,initialRequest,"POST",404);
-  assert.deepEqual(await c.fetch(requestPath,{...initialRequest,reason:"Refresh expired quote"}),{id:request.id,state:"requested"});
+  await other.replayHistoricalOrder(requestPath,initialRequest,"POST",404);
+  assert.deepEqual(await c.replayHistoricalOrder(requestPath,{...initialRequest,reason:"Refresh expired quote"}),{id:request.id,state:"requested"});
   assert.deepEqual(await actionStates(),[]);
 
   const second=await issue(order.revision,2,12900);
@@ -1318,15 +1340,15 @@ test("expired manual inspection quotes can be renewed on the same order without 
   const oldCharge=accepted.charge.charge_item_id;
   const previousCheckout=await c.fetch("/charges/"+oldCharge+"/checkout",{quote_revision:second.revision});
   const renew={revision:accepted.order.revision,reason:"Refresh previously accepted quote"};
-  assert.equal((await c.fetch(requestPath,renew,"POST",409)).error.code,"ORDER_NOT_EDITABLE");
+  assert.equal((await c.replayHistoricalOrder(requestPath,renew,"POST",409)).error.code,"ORDER_NOT_EDITABLE");
   await waitForExpiry(second.id);
   await pool.query("update payments set state='processing' where id=$1",[previousCheckout.attempt_id]);
-  await c.fetch(requestPath,renew,"POST",409);
+  await c.replayHistoricalOrder(requestPath,renew,"POST",409);
   assert.equal((await c.fetch(path)).manual_quote_renewable,false);
   await pool.query("update payments set state='canceled' where id=$1",[previousCheckout.attempt_id]);
   assert.equal((await c.fetch(path)).manual_quote_renewable,true);
   assert.deepEqual(await actionStates(),["manual_quote_expired"]);
-  assert.equal((await c.fetch(requestPath,renew)).state,"requested");
+  assert.equal((await c.replayHistoricalOrder(requestPath,renew)).state,"requested");
   assert.deepEqual(await actionStates(),[]);
 
   const third=await issue(accepted.order.revision,120,13500);
@@ -1367,11 +1389,11 @@ test("checkout withholds expired links and retains Stripe sessions for payment r
   const {actor}=await c.fetch("/me");
   const offer=(await c.fetch("/catalog")).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1");
   async function acceptedInspection(seconds:number) {
-    const draft=await c.fetch("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
+    const draft=await c.replayHistoricalOrder("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
     const path="/orders/"+draft.id;
-    const quote=await c.fetch(path+"/quotes",{revision:draft.revision},"POST",201);
+    const quote=await c.replayHistoricalOrder(path+"/quotes",{revision:draft.revision},"POST",201);
     await pool.query("update inspection_quotes set expires_at=clock_timestamp()+make_interval(secs=>$2) where id=$1",[quote.id,seconds]);
-    const accepted=await c.fetch(path+"/submit",{revision:draft.revision,quote_id:quote.id,terms_version_ids:terms.map(term=>term.id),
+    const accepted=await c.replayHistoricalOrder(path+"/submit",{revision:draft.revision,quote_id:quote.id,terms_version_ids:terms.map(term=>term.id),
       acknowledgements:{scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true}});
     await pool.query("update orders set is_test=false where id=$1",[draft.id]);
     const chargeId=accepted.charge.charge_item_id;
@@ -1695,11 +1717,11 @@ test("Stripe webhook verifies and deduplicates payments and only exposes receipt
   const {c:other}=await signCustomer();
   const {actor}=await c.fetch("/me");
   const offer=(await c.fetch("/catalog")).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1");
-  const draft=await c.fetch("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
+  const draft=await c.replayHistoricalOrder("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
   const path="/orders/"+draft.id;
-  const quote=await c.fetch(path+"/quotes",{revision:draft.revision},"POST",201);
+  const quote=await c.replayHistoricalOrder(path+"/quotes",{revision:draft.revision},"POST",201);
   const acknowledgements={scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true};
-  const submission=await c.fetch(path+"/submit",{revision:draft.revision,quote_id:quote.id,
+  const submission=await c.replayHistoricalOrder(path+"/submit",{revision:draft.revision,quote_id:quote.id,
     terms_version_ids:terms.map((x:{id:string})=>x.id),acknowledgements});
   const chargeId=submission.charge.charge_item_id;
   const chargePath="/charges/"+chargeId+"/checkout";
@@ -1898,7 +1920,7 @@ test("an inbound waybill matches the intended carrier and does not leak another 
   const scan=await staff.fetch("/staff/intake/lookup",{tracking_no:tracking});
   assert.deepEqual(scan,{match_state:"ambiguous",order_ids:[],candidate_count:2});
   const offer=(await first.c.fetch("/catalog")).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1");
-  const draft=await first.c.fetch("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
+  const draft=await first.c.replayHistoricalOrder("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
   const linked=await first.c.fetch("/me/parcels",{...body,carrier_code:"zto",order_ids:[draft.id]},"POST",201);
   assert.equal(linked.id,one.id);
   const exact=await staff.fetch("/staff/intake/lookup",{tracking_no:tracking,carrier_code:"zto"});
@@ -1993,7 +2015,7 @@ test("a verified callback for a closed tracking instance cannot change its repla
 
 test("a paid scope revision and independently approved refund remain isolated and visible in billing",async()=>{
   const {c,terms}=await signCustomer(),another=(await signCustomer()).c;
-  const offer=(await c.fetch("/catalog")).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1");
+  const offer=(await historicalTemplateRates(await c.fetch("/catalog"))).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1");
   const {draft,submitted,pay}=await createAndPay(c,[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:3}],terms);
   const path="/orders/"+draft.id;
   const original=await c.fetch(path);
@@ -2166,7 +2188,7 @@ test("staff order filters preserve precise pagination, dates, email and test bou
   const {c,email}=await signCustomer(),admin=await staffLogin("admin"),receiver=await staffLogin("receiving");
   const offer=(await c.fetch("/catalog")).offers.find((row:{service:string})=>row.service==="inspection");
   const drafts=[];
-  for(let i=0;i<3;i++)drafts.push(await c.fetch("/orders",{
+  for(let i=0;i<3;i++)drafts.push(await c.replayHistoricalOrder("/orders",{
     lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}],
   },"POST",201));
   const ids=drafts.map(row=>row.id);
@@ -2389,7 +2411,7 @@ test("support history reaches older cases and sorts only by customer-visible act
   const {c}=await signCustomer(),other=(await signCustomer()).c;
   const admin=await staffLogin("admin"),{actor}=await c.fetch("/me");
   const offer=(await c.fetch("/catalog")).offers.find(row=>row.sku_code==="apparel-inspection-1");
-  const order=await c.fetch("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
+  const order=await c.replayHistoricalOrder("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
   const privateCase=await other.fetch("/me/cases",{subject:"Other customer case",message:"Other customer support message"});
   const oldId=randomUUID(),oldNumber="C-"+randomUUID().slice(0,8).toUpperCase();
   await pool.query(`insert into tickets(id,public_no,org_id,order_id,category,subject,created_at)
@@ -2742,7 +2764,7 @@ test("catalog and order creation enforce joint category, capability, template, a
   await pool.query("update categories set status='PAUSED' where id=$1",[bags.category_id]);
   try {
     assert(!(await c.fetch("/catalog")).offers.some((o:{offer_id:string})=>o.offer_id===bags.offer_id));
-    await c.fetch("/orders",{lines:[{category_id:bags.category_id,offer_id:bags.offer_id,quantity:1}]},"POST",409);
+    await c.replayHistoricalOrder("/orders",{lines:[{category_id:bags.category_id,offer_id:bags.offer_id,quantity:1}]},"POST",409);
   } finally {
     await pool.query("update categories set status='ACTIVE' where id=$1",[bags.category_id]);
   }
@@ -2750,7 +2772,7 @@ test("catalog and order creation enforce joint category, capability, template, a
   await pool.query("update capabilities set revoked_at=now() where code='demo-visual'");
   try {
     assert.equal((await c.fetch("/catalog")).offers.length,0);
-    await c.fetch("/orders",{lines:[{category_id:bags.category_id,offer_id:bags.offer_id,quantity:1}]},"POST",409);
+    await c.replayHistoricalOrder("/orders",{lines:[{category_id:bags.category_id,offer_id:bags.offer_id,quantity:1}]},"POST",409);
   } finally {
     await pool.query("update capabilities set revoked_at=null where code='demo-visual'");
   }
@@ -2764,7 +2786,7 @@ test("catalog and order creation enforce joint category, capability, template, a
   assert(profile.receiving_code);
   const {rows:[demoAddress]}=await pool.query("select id from warehouse_addresses where is_default and active");
   await c.fetch("/me/parcels",{address_id:demoAddress.id,tracking_no:"ZT"+randomUUID().slice(0,8)},"POST",404);
-  await c.fetch("/orders",{lines:[{category_id:bags.category_id,offer_id:bags.offer_id,quantity:1}]},"POST",409);
+  await c.replayHistoricalOrder("/orders",{lines:[{category_id:bags.category_id,offer_id:bags.offer_id,quantity:1}]},"POST",409);
 });
 
 test("controlled template admin, capability approval, category admission guard, and offer pricing versions enforce independent review and audit",async()=>{
@@ -2836,22 +2858,29 @@ test("controlled template admin, capability approval, category admission guard, 
   },"POST",200);
   assert.equal(activatedCat.status,"ACTIVE");
 
-  const offer=await admin.fetch("/staff/admin/offers",{
-    sku_code:catSlug+"-inspect-1",
-    category_id:createdCat.id,
-    service_type_id:serviceId,
-    template_version_id:tplDraft.id,
+  const binding={
+    sku_code:catSlug+"-inspect-1",category_id:createdCat.id,service_type_id:serviceId,template_version_id:tplDraft.id,
     title:{en:"Footwear inspection","zh-CN":"鞋靴逐件检查"},
-    rules:{minimum:1,maximum:50,unit_cents:3200,business_days:3,demo:true},
-  },"POST",200);
+  };
+  const v1={minimum:1,maximum:50,unit_cents:3200,business_days:3,demo:true};
+  const v2={minimum:1,maximum:50,unit_cents:3400,business_days:2,demo:true};
+  const blockedOffer=await admin.fetch("/staff/admin/offers",{...binding,rules:v1},"POST",410);
+  assert.equal(blockedOffer.error.code,"LEGACY_SKU_PRICING_RETIRED");
+  const offer=await admin.fetch("/staff/admin/offers",binding,"POST",200);
   assert.equal(offer.version,1);
-
-  const repriced=await admin.fetch(`/staff/admin/skus/${catSlug}-inspect-1/prices`,{
-    rules:{minimum:1,maximum:50,unit_cents:3400,business_days:2,demo:true},
-  },"POST",200);
+  assert.equal(offer.template_version_id,tplDraft.id);
+  assert.equal(offer.price_version,null);
+  const currentCatalog=await admin.fetch("/catalog");
+  assert(currentCatalog.offers.some((row:any)=>row.offer_id===offer.id && !("rules" in row)));
+  const blockedRate=await admin.fetch(`/staff/admin/skus/${catSlug}-inspect-1/prices`,{rules:v2},"POST",410);
+  assert.equal(blockedRate.error.code,"LEGACY_SKU_PRICING_RETIRED");
+  assert.equal((await pool.query("select 1 from sku_prices where offer_id=$1",[offer.id])).rowCount,0);
+  // Preserve the old version lineage checks without using a commercial endpoint.
+  assert.equal((await admin.seedArchivedTariff(binding.sku_code,v1)).version,1);
+  const repriced=await admin.seedArchivedTariff(binding.sku_code,v2);
   assert.equal(repriced.version,2);
 
-  const catalogOffers=(await admin.fetch("/catalog")).offers as {sku_code:string;rules:{unit_cents:number;business_days:number}}[];
+  const catalogOffers=(await historicalTemplateRates(await admin.fetch("/catalog"))).offers as {sku_code:string;rules:{unit_cents:number;business_days:number}}[];
   const liveOffer=catalogOffers.find(o=>o.sku_code===catSlug+"-inspect-1");
   assert(liveOffer);
   assert.equal(liveOffer.rules.unit_cents,3400);
@@ -2888,11 +2917,11 @@ test("reference sample reservation, active comparison lock, outbound shipping co
     await submitRequiredChecks(inspector,taskId,started.revision,view);
     const order=await c.fetch("/orders/"+orderId);
     const report=await inspector.fetch(`/staff/orders/${orderId}/report/submit`,{revision:order.revision,task_ids:[taskId]});
-    await reviewer.fetch(`/staff/reports/${report.id}/approve`,{revision:1,checklist:["reviewed_en","evidence_checked"]},"POST",202);
+    await reviewCandidate(reviewer,`/staff/reports/${report.id}`,1);
     for(let i=0;i<20;i++){if(!await workOnce())break;}
   }
 
-  const incompatibleCompare=await c.fetch("/orders",{
+  const incompatibleCompare=await c.replayHistoricalOrder("/orders",{
     lines:[{
       category_id:apparelCompare.category_id,
       offer_id:apparelCompare.offer_id,
@@ -3004,7 +3033,7 @@ test("reference sample reservation, active comparison lock, outbound shipping co
   await pool.query("update reference_samples set expires_at=now()-interval '2 minutes' where id=$1",[refV2.reference_id]);
   assert((await c.fetch("/actions")).rows.some((r:{kind:string;state:string;id:string})=>r.kind==="reference"&&r.state==="reference_expired"&&r.id===refV2.reference_id));
 
-  const expiredMatch=await c.fetch("/orders",{
+  const expiredMatch=await c.replayHistoricalOrder("/orders",{
     lines:[{
       category_id:apparelRefMatch.category_id,
       offer_id:apparelRefMatch.offer_id,
@@ -3032,7 +3061,7 @@ test("order drafts preserve per-item declarations, attachments, compare size mis
   await other.fetch("/media/"+uploaded.id,undefined,"GET",404);
   await admin.fetch("/media/"+uploaded.id,undefined,"GET",404);
 
-  const unconfirmedCompare=await c.fetch("/orders",{
+  const unconfirmedCompare=await c.replayHistoricalOrder("/orders",{
     lines:[{
       category_id:apparelCompare.category_id,
       offer_id:apparelCompare.offer_id,
@@ -3045,7 +3074,7 @@ test("order drafts preserve per-item declarations, attachments, compare size mis
   },"POST",422);
   assert.equal(unconfirmedCompare.error.code,"VALIDATION_FAILED");
 
-  const confirmedCompare=await c.fetch("/orders",{
+  const confirmedCompare=await c.replayHistoricalOrder("/orders",{
     customer_notes:"Compare two supplier batches.",
     lines:[{
       category_id:apparelCompare.category_id,
@@ -3067,7 +3096,7 @@ test("order drafts preserve per-item declarations, attachments, compare size mis
   assert.equal(compareDetail.lines[0].draft_items[0].sample_code,"Sample A");
   assert.equal(compareDetail.lines[0].draft_items[1].size_label,"L");
 
-  const patched=await c.fetch("/orders/"+confirmedCompare.id,{
+  const patched=await c.replayHistoricalOrder("/orders/"+confirmedCompare.id,{
     revision:confirmedCompare.revision,
     lines:[{
       category_id:apparelInspect.category_id,
@@ -3081,9 +3110,9 @@ test("order drafts preserve per-item declarations, attachments, compare size mis
   },"PATCH",200);
   assert.equal(patched.revision,confirmedCompare.revision+1);
 
-  const quote=await c.fetch(`/orders/${confirmedCompare.id}/quotes`,{revision:patched.revision},"POST",201);
+  const quote=await c.replayHistoricalOrder(`/orders/${confirmedCompare.id}/quotes`,{revision:patched.revision},"POST",201);
   const originalTemplateVersionId=quote.line_snapshot[0].template_version_id;
-  const submitted=await c.fetch(`/orders/${confirmedCompare.id}/submit`,{
+  const submitted=await c.replayHistoricalOrder(`/orders/${confirmedCompare.id}/submit`,{
     revision:patched.revision,
     quote_id:quote.id,
     terms_version_ids:terms.map(t=>t.id),
@@ -3142,9 +3171,9 @@ test("Stripe webhook signature/amount guards, order hold/resume during payment, 
   const acknowledgements={scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true};
 
   async function submitNewOrder() {
-    const draft=await c.fetch("/orders",{lines:[{category_id:apparelInspect.category_id,offer_id:apparelInspect.offer_id,quantity:1}]},"POST",201);
-    const quote=await c.fetch(`/orders/${draft.id}/quotes`,{revision:draft.revision},"POST",201);
-    const submitted=await c.fetch(`/orders/${draft.id}/submit`,{
+    const draft=await c.replayHistoricalOrder("/orders",{lines:[{category_id:apparelInspect.category_id,offer_id:apparelInspect.offer_id,quantity:1}]},"POST",201);
+    const quote=await c.replayHistoricalOrder(`/orders/${draft.id}/quotes`,{revision:draft.revision},"POST",201);
+    const submitted=await c.replayHistoricalOrder(`/orders/${draft.id}/submit`,{
       revision:draft.revision,quote_id:quote.id,terms_version_ids:terms.map(x=>x.id),acknowledgements,
     });
     const checkout=await c.fetch(`/charges/${submitted.charge.charge_item_id}/checkout`,{quote_revision:quote.revision});
@@ -3864,11 +3893,11 @@ test("account security, identity linking, email change, dual-control recovery, r
   // Can still read desk
   assert.equal((await recoveredSession.fetch("/me/desk")).profile.receiving_code,registration.receiving_code);
   // Creating a draft and trying to submit is blocked with 403 ACCOUNT_RESTRICTED
-  const restrictedDraft=await recoveredSession.fetch("/orders",{lines:[{
+  const restrictedDraft=await recoveredSession.replayHistoricalOrder("/orders",{lines:[{
     category_id:offer.category_id,offer_id:offer.offer_id,quantity:1,options:{},
     attributes:{name:"Blocked item"},items:[{position:1,sample_code:"S-1-1",name:"Blocked item"}],
   }]},"POST",201);
-  const restrictedQuote=await recoveredSession.fetch("/orders/"+restrictedDraft.id+"/quotes",{revision:restrictedDraft.revision},"POST",201);
+  const restrictedQuote=await recoveredSession.replayHistoricalOrder("/orders/"+restrictedDraft.id+"/quotes",{revision:restrictedDraft.revision},"POST",201);
   const restrictedErr=await recoveredSession.fetch("/orders/"+restrictedDraft.id+"/submit",{
     revision:restrictedDraft.revision,quote_id:restrictedQuote.id,terms_version_ids:terms.map((t:{id:string})=>t.id),
     acknowledgements:{scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true},
@@ -4539,8 +4568,8 @@ test("inspection workbench: SLA queue, scan switching, multi-component suit, ret
     template_version_id:suitTpl.id,
     title:{en:"Sports set inspection","zh-CN":"运动套装逐件检查"},
     enabled:true,
-    rules:{minimum:1,maximum:30,unit_cents:3900,business_days:3,demo:true},
   });
+  await admin.seedArchivedTariff(suitSku,{minimum:1,maximum:30,unit_cents:3900,business_days:3,demo:true});
 
   // Create a 2-item standard inspection order on the suit SKU (with has_pocket: false so pocket_check is auto NOT_APPLICABLE)
   const {draft:suitOrder}=await createAndPay(
@@ -4881,10 +4910,7 @@ test("report review, wording guard, English translation review, comparison diffs
   assert.equal(translated.revision,staffRep.revision+1);
 
   // Now approveReport succeeds and worker renders & publishes PDF!
-  const approved=await reviewer.fetch(`/staff/reports/${repSub.id}/approve`,{
-    revision:translated.revision,
-    checklist:["reviewed_en","evidence_checked"],
-  },"POST",202);
+  const approved=await reviewCandidate(reviewer,`/staff/reports/${repSub.id}`,translated.revision);
   assert.equal(approved.state,"qa_approved");
   for(let i=0;i<50;i++){if(!await workOnce())break;}
 
@@ -4947,7 +4973,7 @@ test("TASK-086..100 & TASK-160: per-item dispositions, shipping rates & calculat
   const receiving=await staffLogin("receiving");
   const {c,terms}=await signCustomer();
   const termsId=terms.find((t:{kind:string})=>t.kind==="terms")?.id ?? terms[0].id;
-  const stdOffer=(await c.fetch("/catalog")).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1");
+  const stdOffer=(await historicalTemplateRates(await c.fetch("/catalog"))).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1");
 
   // 1. TASK-091 & TASK-092: Publish a new shipping rate version and verify the shipping rate calculator
   const newRate=await admin.fetch("/staff/admin/shipping-rates",{
@@ -5219,7 +5245,7 @@ test("TASK-086..100 & TASK-160: per-item dispositions, shipping rates & calculat
 test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes, and order closure (TASK-171, TASK-101..110, TASK-157, T33..T35, T52..T53, T102..T103)",async t=>{
   const {c,terms}=await signCustomer();
   const termsId=terms.find((x:{kind:string})=>x.kind==="terms")!.id;
-  const stdOffer=(await c.fetch("/catalog")).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1")!;
+  const stdOffer=(await historicalTemplateRates(await c.fetch("/catalog"))).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1")!;
   const receiving=await staffLogin("receiving");
   const inspector=await staffLogin("inspector");
   const reviewer=await staffLogin("reviewer");
@@ -5294,7 +5320,7 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
   }
   const ordReady=await c.fetch(`/orders/${oMain.id}`);
   const repSub=await inspector.fetch(`/staff/orders/${oMain.id}/report/submit`,{revision:ordReady.revision,task_ids:staffTasks.map((tk:{id:string})=>tk.id)});
-  await reviewer.fetch(`/staff/reports/${repSub.id}/approve`,{revision:1,checklist:["reviewed_en","evidence_checked"]},"POST",202);
+  await reviewCandidate(reviewer,`/staff/reports/${repSub.id}`,1);
   for(let i=0;i<50;i++){if(!await workOnce())break;}
 
   const prevPublished=await c.fetch(`/orders/${oMain.id}/refund-preview`);
@@ -5744,7 +5770,7 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
 
 test("tickets queue assignment, linked incidents, work-hours contribution, and 30-order ledger with test isolation and CSV export (TASK-111..120, T25/T26/T39/T45/T52/T54/T56)",async()=>{
   const {c,terms}=await signCustomer();
-  const stdOffer=(await c.fetch("/catalog")).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1")!;
+  const stdOffer=(await historicalTemplateRates(await c.fetch("/catalog"))).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1")!;
   const admin=await staffLogin("admin");
   const receiving=await staffLogin("receiving");
   const inspector=await staffLogin("inspector");
@@ -5862,7 +5888,7 @@ test("tickets queue assignment, linked incidents, work-hours contribution, and 3
 
 test("admin governance, terms preview/publish, multi-warehouse address & calendar, staff roles, privacy export/retention & backup drill (TASK-121..130, T04, T26, T27, T30, T37, T38, T40, T54)",async()=>{
   const {c,terms}=await signCustomer();
-  const stdOffer=(await c.fetch("/catalog")).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1")!;
+  const stdOffer=(await historicalTemplateRates(await c.fetch("/catalog"))).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1")!;
   const admin=await staffLogin("admin");
   const staffMember=await staffLogin("inspector");
   const adminMe=(await admin.fetch("/me")).actor as {id:string};
@@ -5886,16 +5912,13 @@ test("admin governance, terms preview/publish, multi-warehouse address & calenda
   },"POST",201);
 
   // 2. TASK-121: Publish a new SKU price version and verify o1 retains its historical price snapshot (T27/T40)
-  const newPrice=await admin.fetch("/staff/admin/skus/apparel-inspection-1/prices",{
-    rules:{minimum:1,maximum:1,package_cents:2900,business_days:2},
-  });
+  const newPrice=await admin.seedArchivedTariff("apparel-inspection-1",
+    {minimum:1,maximum:1,package_cents:2900,business_days:2});
   assert.ok(newPrice.version>=2);
   const o1Detail=await c.fetch(`/orders/${o1.id}`);
   assert.equal(o1Detail.price_cents,q1.amount_cents,"Historical order must retain original quoted price (T27/T40)");
   // Restore apparel-inspection-1 price to original rules so subsequent tests see standard baseline price
-  await admin.fetch("/staff/admin/skus/apparel-inspection-1/prices",{
-    rules:stdOffer.rules,
-  });
+  await admin.seedArchivedTariff("apparel-inspection-1",stdOffer.rules);
 
   // 3. TASK-122: Create a draft terms version (preview), verify it's not yet in /public/terms, then publish it and verify old order consent snapshot is preserved (T30)
   const draftTerms=await admin.fetch("/staff/admin/terms",{
@@ -6034,7 +6057,7 @@ test("tracking monitor, exception episode deduplication, dual-control overdue di
   const reviewer=await staffLogin("reviewer");
   const receiving=await staffLogin("receiving");
   const {c,registration,terms}=await signCustomer();
-  const stdOffer=(await c.fetch("/catalog")).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1")!;
+  const stdOffer=(await historicalTemplateRates(await c.fetch("/catalog"))).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1")!;
   const {draft:o1}=await createAndPay(
     c,
     [{category_id:stdOffer.category_id,offer_id:stdOffer.offer_id,quantity:1,attributes:{name:"Tracking & Disposal Item"}}],
@@ -6395,10 +6418,7 @@ test("Week 28 full-chain regression: 1/5-item standard & 3-item compare, 3-to-2 
     revision:cmp3AfterTasks.revision,
     task_ids:cmp2Tasks.map((t:{id:string})=>t.id),
   });
-  await reviewer.fetch(`/staff/reports/${cmpReport.id}/approve`,{
-    revision:1,
-    checklist:["reviewed_en","evidence_checked"],
-  },"POST",202);
+  await reviewCandidate(reviewer,`/staff/reports/${cmpReport.id}`,1);
   for(let i=0;i<50;i++){if(!await workOnce())break;}
   const cmp3Published=await c.fetch(`/orders/${cmp3Order.id}`);
   assert.equal(cmp3Published.state,"report_ready");
@@ -6578,12 +6598,13 @@ test("Week 29 & Week 30 rehearsal archiving, Hong Kong legal entity configuratio
   ] as const;
 
   for(const item of scenarios) {
-    const run=await admin.fetch("/staff/admin/rehearsal-runs",{
-      ...item,
-      passed:true,
-    },"POST",201);
+    const selfReport=await admin.fetch("/staff/admin/rehearsal-runs",{...item,passed:true},"POST",409);
+    assert.equal(selfReport.error.code,"INDEPENDENT_REHEARSAL_REQUIRED");
+    const run=await admin.fetch("/staff/admin/rehearsal-runs",{...item,passed:false,reverified:false},"POST",201);
     assert.equal(run.scenario,item.scenario);
-    assert.equal(run.passed,true);
+    assert.equal(run.evidence_status,"manual_registration_unverified");
+    assert.equal(run.passed,false);
+    assert.equal(run.reverified,false);
   }
 
   // A registered test drill cannot satisfy the §23 recovery evidence gate.
@@ -6595,22 +6616,22 @@ test("Week 29 & Week 30 rehearsal archiving, Hong Kong legal entity configuratio
     notes:"Pre-launch PITR & reconciliation verification",
   },"POST",201);
 
-  // 4. Re-check launch readiness: internal & rehearsal gates are now satisfied
+  // Neither current registrations nor historical self-reports attest a physical trial.
   const updatedReadiness=await admin.fetch("/staff/admin/launch-readiness");
   assert.equal(updatedReadiness.gates.legal_entity_configured,true);
-  assert.equal(updatedReadiness.gates.rehearsal_sets_completed,true);
+  assert.equal(updatedReadiness.gates.rehearsal_sets_completed,false);
   assert.equal(updatedReadiness.gates.recovery_drill_verified,false);
-  assert.equal(updatedReadiness.rehearsal_coverage.completed_scenarios.length,5);
-  assert.equal(updatedReadiness.rehearsal_coverage.reverified_count,5);
-  const recordFirstScenario=(environment:"staging"|"real_warehouse",passed:boolean,reverified:boolean)=>
-    admin.fetch("/staff/admin/rehearsal-runs",{...scenarios[0],environment,passed,reverified},"POST",201);
-  await recordFirstScenario("real_warehouse",false,false);
-  await recordFirstScenario("staging",true,true);
-  assert.equal((await admin.fetch("/staff/admin/launch-readiness")).gates.rehearsal_sets_completed,false);
-  await recordFirstScenario("real_warehouse",true,false);
-  assert.equal((await admin.fetch("/staff/admin/launch-readiness")).gates.rehearsal_sets_completed,false);
-  await recordFirstScenario("real_warehouse",true,true);
-  assert.equal((await admin.fetch("/staff/admin/launch-readiness")).gates.rehearsal_sets_completed,true);
+  assert.equal(updatedReadiness.rehearsal_coverage.completed_scenarios.length,0);
+  assert.equal(updatedReadiness.rehearsal_coverage.missing_scenarios.length,5);
+  assert.equal(updatedReadiness.rehearsal_coverage.reverified_count,0);
+  assert.equal(updatedReadiness.rehearsal_coverage.registration_count,5);
+  for(const [environment,passed,reverified] of [["staging",true,true],["real_warehouse",true,false],["real_warehouse",false,true],["real_warehouse",true,true]]) {
+    const denied=await admin.fetch("/staff/admin/rehearsal-runs",{...scenarios[0],environment,passed,reverified},"POST",409);
+    assert.equal(denied.error.code,"INDEPENDENT_REHEARSAL_REQUIRED");
+    const check=await admin.fetch("/staff/admin/launch-readiness");
+    assert.equal(check.gates.rehearsal_sets_completed,false);
+    assert.equal(check.rehearsal_coverage.registration_count,5);
+  }
 
   // TASK-148 to TASK-150: Staging sign-off records rollback contact, penny test ref, and first-order invite state.
   const stagingSignoff=await admin.fetch("/staff/admin/launch-signoff",{
@@ -7130,10 +7151,7 @@ test("warehouse expert audit remediations (AUD-001 to AUD-015) and 12 warehouse 
   },"PATCH");
 
   // Approve and publish report
-  await reviewer.fetch(`/staff/reports/${subRep.id}/approve`,{
-    revision:trRes.revision,
-    checklist:["reviewed_en","evidence_checked"],
-  },"POST",202);
+  await reviewCandidate(reviewer,`/staff/reports/${subRep.id}`,trRes.revision);
   for(let i=0;i<50;i++){if(!await workOnce())break;}
 
   // AUD-009 & AUD-015: Customer online report and PDF contain shots, annotations, reason_en, and media auth works for owner & blocks cross-tenant
@@ -7647,10 +7665,7 @@ test("independent review remediation (NEW-001 to NEW-011) and 4-step Golden Samp
   assert.equal(afterSec.results[collarIdx].annotations[0].label,"Loose collar seam thread");
   assert.equal(afterSec.results[collarIdx].annotations[0].label_zh,"领口浮线瑕疵");
 
-  await reviewer.fetch(`/staff/reports/${cmpRepSub.id}/approve`,{
-    revision:fullTr.revision,
-    checklist:["reviewed_en","evidence_checked"],
-  },"POST",202);
+  await reviewCandidate(reviewer,`/staff/reports/${cmpRepSub.id}`,fullTr.revision);
   for(let i=0;i<50;i++){if(!await workOnce())break;}
 
   // Verify NEW-008: Online report & PDF content, special chars (·, ±), measurement traceability, and red defect bounding-box overlay
@@ -7758,7 +7773,7 @@ test("independent review remediation (NEW-001 to NEW-011) and 4-step Golden Samp
 
   // Negative check: Before warehouse seals & moves into REF_SAFE, reference_match order using pendingRefRow.reference_id is blocked!
   const refMatchOffer=catalog.find((o:{sku_code:string})=>o.sku_code==="apparel-reference_match-1")!;
-  const prematureRefErr=await cust.fetch("/orders",{
+  const prematureRefErr=await cust.replayHistoricalOrder("/orders",{
     lines:[{
       category_id:refMatchOffer.category_id,
       offer_id:refMatchOffer.offer_id,
@@ -7844,7 +7859,7 @@ test("order instructions and operation notes reach the authorized staff without 
   const sku={id:"EL-test",quantity:1,sku_code:"H-01",product_name:"Test jacket",size_label:"M",
     color_declared:"Black",inspection_note:"Check stitching near the zipper."};
   const line={category_id:offer.category_id,offer_id:offer.offer_id,quantity:1,attributes:{expected_lines:[sku]}};
-  const tooLong=await c.fetch("/orders",{lines:[{...line,attributes:{expected_lines:[{...sku,inspection_note:"缝".repeat(301)}]}}]},"POST",422);
+  const tooLong=await c.replayHistoricalOrder("/orders",{lines:[{...line,attributes:{expected_lines:[{...sku,inspection_note:"缝".repeat(301)}]}}]},"POST",422);
   assert.equal(tooLong.error.code,"SKU_NOTE_TOO_LONG");
   const {draft,quote}=await createAndPay(c,[line],terms);
   const path=`/orders/${draft.id}`;
@@ -7921,7 +7936,7 @@ test("order instructions and operation notes reach the authorized staff without 
 test("customer workspace binds the reviewed checklist, preserves notes and paginates owned orders",async()=>{
   const {c,terms}=await signCustomer();
   const {c:other}=await signCustomer();
-  const {offers}=await c.fetch("/catalog");
+  const {offers}=await historicalTemplateRates(await c.fetch("/catalog"));
   const offer=offers.find((row:{sku_code:string})=>row.sku_code==="apparel-sub-bottoms-inspection-1");
   assert.equal(offer.category_slug,"apparel");
   const line={category_id:offer.category_id,offer_id:offer.offer_id,template_version_id:offer.template_version_id,
@@ -7929,9 +7944,9 @@ test("customer workspace binds the reviewed checklist, preserves notes and pagin
       {sample_code:"P-01",garment_type:"bottoms",supplier_alias:"Supplier A",tracking_no:"SF12345678"},
       {sample_code:"P-02",garment_type:"bottoms",supplier_alias:"Supplier B",tracking_no:"ZTO1234567"},
     ]};
-  const wrongVersion=await c.fetch("/orders",{lines:[{...line,template_version_id:randomUUID()}]},"POST",409);
+  const wrongVersion=await c.replayHistoricalOrder("/orders",{lines:[{...line,template_version_id:randomUUID()}]},"POST",409);
   assert.equal(wrongVersion.error.code,"TEMPLATE_CHANGED");
-  const wrongGarment=await c.fetch("/orders",{lines:[{...line,attributes:{garment_type:"tops"}}]},"POST",422);
+  const wrongGarment=await c.replayHistoricalOrder("/orders",{lines:[{...line,attributes:{garment_type:"tops"}}]},"POST",422);
   assert.equal(wrongGarment.error.code,"INCOMPATIBLE_SAMPLES");
 
   const maxNote="缝".repeat(500);
@@ -7939,7 +7954,7 @@ test("customer workspace binds the reviewed checklist, preserves notes and pagin
   const invalidCreate=await c.fetch("/orders",{lines:[line],customer_notes:longNote},"POST",422);
   assert.equal(invalidCreate.error.code,"INVALID_REQUEST");
   assert.match(invalidCreate.error.message,/customer_notes.*500/);
-  const created=await c.fetch("/orders",{lines:[line],customer_notes:maxNote},"POST",201);
+  const created=await c.replayHistoricalOrder("/orders",{lines:[line],customer_notes:maxNote},"POST",201);
   const path="/orders/"+created.id;
   const invalidEdit=await c.fetch(path,{revision:created.revision,lines:[line],customer_notes:longNote},"PATCH",422);
   assert.equal(invalidEdit.error.code,"INVALID_REQUEST");
@@ -7947,34 +7962,34 @@ test("customer workspace binds the reviewed checklist, preserves notes and pagin
   const unchanged=await c.fetch(path);
   assert.equal(unchanged.customer_notes,maxNote);
   assert.equal(unchanged.revision,created.revision);
-  await other.fetch(path,{revision:created.revision,lines:[line],customer_notes:"Other customer"},"PATCH",404);
-  const written=await c.fetch(path,{revision:created.revision,lines:[line],customer_notes:"Check the waist seam."},"PATCH");
+  await other.replayHistoricalOrder(path,{revision:created.revision,lines:[line],customer_notes:"Other customer"},"PATCH",404);
+  const written=await c.replayHistoricalOrder(path,{revision:created.revision,lines:[line],customer_notes:"Check the waist seam."},"PATCH");
   assert.equal((await c.fetch(path)).customer_notes,"Check the waist seam.");
-  const cleared=await c.fetch(path,{revision:written.revision,lines:[line],customer_notes:""},"PATCH");
+  const cleared=await c.replayHistoricalOrder(path,{revision:written.revision,lines:[line],customer_notes:""},"PATCH");
   assert.equal((await c.fetch(path)).customer_notes,"");
-  const quote=await c.fetch(path+"/quotes",{revision:cleared.revision},"POST",201);
+  const quote=await c.replayHistoricalOrder(path+"/quotes",{revision:cleared.revision},"POST",201);
   assert.equal(quote.order_id,created.id);
   assert.equal(quote.line_snapshot[0].template_version_id,line.template_version_id);
   assert.equal(quote.line_snapshot[0].price_version,offer.price_version);
   assert.equal(quote.amount_cents,30*offer.rules.unit_cents);
   assert(Date.parse(quote.expires_at)>Date.now());
-  await other.fetch(path+"/quotes",{revision:cleared.revision},"POST",404);
+  await other.replayHistoricalOrder(path+"/quotes",{revision:cleared.revision},"POST",404);
 
-  const submit=await c.fetch(path+"/submit",{revision:cleared.revision,quote_id:quote.id,terms_version_ids:terms.map(t=>t.id),
+  const submit=await c.replayHistoricalOrder(path+"/submit",{revision:cleared.revision,quote_id:quote.id,terms_version_ids:terms.map(t=>t.id),
     acknowledgements:{scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true}});
   const checkout=await c.fetch("/charges/"+submit.charge.charge_item_id+"/checkout",{quote_revision:quote.revision});
   const paid=await c.fetch("/checkout/demo/"+checkout.attempt_id,{});
   assert.equal(paid.order_number,created.public_no);
   const order=await c.fetch(path);
   assert.equal(order.state,"awaiting_samples");
-  const submittedEdit=await c.fetch(path,{revision:order.revision,lines:[line],customer_notes:"Late change"},"PATCH",409);
+  const submittedEdit=await c.replayHistoricalOrder(path,{revision:order.revision,lines:[line],customer_notes:"Late change"},"PATCH",409);
   assert.equal(submittedEdit.error.code,"ORDER_NOT_EDITABLE");
   assert.equal(order.items.length,30);
   assert.equal(new Set(order.items.map((item:{id:string})=>item.id)).size,30);
   assert.equal(order.items[1].declared_fields.tracking_no,"ZTO1234567");
 
   for(let i=0;i<21;i++) {
-    await c.fetch("/orders",{lines:[{category_id:line.category_id,offer_id:line.offer_id,quantity:1}]},"POST",201);
+    await c.replayHistoricalOrder("/orders",{lines:[{category_id:line.category_id,offer_id:line.offer_id,quantity:1}]},"POST",201);
   }
   const first=await c.fetch("/me/orders?state=draft");
   const second=await c.fetch("/me/orders?state=draft&page=2");
@@ -8088,7 +8103,7 @@ test("a standalone 30-item inspection splits a documented defect, a reference sa
   const receiver=await staffLogin("receiving");
   const inspector=await staffLogin("inspector");
   const reviewer=await staffLogin("reviewer");
-  const {offers}=await c.fetch("/catalog");
+  const {offers}=await historicalTemplateRates(await c.fetch("/catalog"));
   const offer=offers.find((row:{sku_code:string})=>row.sku_code==="apparel-inspection-1");
   const tracking=Array.from({length:3},()=>("SF"+randomUUID().replaceAll("-","").slice(0,10).toUpperCase()));
   const items=Array.from({length:30},(_,index)=>({
@@ -8224,7 +8239,7 @@ test("a standalone 30-item inspection splits a documented defect, a reference sa
   assert.deepEqual(checkedInventory.summary,{total:30,inspection:0,handling:0,inspected:30,reference:0});
   const order=await c.fetch(path);
   const submitted=await inspector.fetch("/staff/orders/"+draft.id+"/report/submit",{revision:order.revision,task_ids:tasks.map(task=>task.id)});
-  await reviewer.fetch("/staff/reports/"+submitted.id+"/approve",{revision:1,checklist:["reviewed_en","evidence_checked"]},"POST",202);
+  await reviewCandidate(reviewer,"/staff/reports/"+submitted.id,1);
   for(let i=0;i<100;i++) {if(!await workOnce()) break;}
   const report=await c.fetch(path+"/report");
   assert.equal(report.snapshot.sections.length,30);
@@ -8322,8 +8337,8 @@ test("billing uses business dates and resolves a historical charge within the ow
   const {c}=await signCustomer(),other=(await signCustomer()).c;
   const {actor}=await c.fetch("/me");
   const offer=(await c.fetch("/catalog")).offers.find((row:{sku_code:string})=>row.sku_code==="apparel-inspection-1");
-  const draft=await c.fetch("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
-  const quote=await c.fetch("/orders/"+draft.id+"/quotes",{revision:draft.revision},"POST",201);
+  const draft=await c.replayHistoricalOrder("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
+  const quote=await c.replayHistoricalOrder("/orders/"+draft.id+"/quotes",{revision:draft.revision},"POST",201);
   await pool.query(`with quoted as (
     insert into inspection_quotes(order_id,revision,line_snapshot,terms_snapshot,amount_cents,currency,accepted_at,expires_at)
     select q.order_id,1000-i,q.line_snapshot,q.terms_snapshot,q.amount_cents,q.currency,now()-i*interval '1 day',now()-i*interval '1 day'+interval '30 minutes'
@@ -8396,7 +8411,7 @@ test("customer action pages reach every owned task beyond the legacy batch",asyn
   const {c}=await signCustomer(),other=(await signCustomer()).c;
   const {actor}=await c.fetch("/me");
   const offer=(await c.fetch("/catalog")).offers.find(row=>row.sku_code==="apparel-inspection-1");
-  const order=await c.fetch("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
+  const order=await c.replayHistoricalOrder("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
   await pool.query(`with created as (
     insert into orders(id,public_no,org_id,created_by,state,is_test)
     select gen_random_uuid(),'QW-'||upper(substr(replace(gen_random_uuid()::text,'-',''),1,12)),$1,$2,'draft',true
@@ -8429,8 +8444,8 @@ test("Quote validity settings require admin MFA, preserve historical quotes and 
   const endpoint="/staff/admin/quote-policy",initial=await admin.fetch(endpoint);
   await c.fetch(endpoint,undefined,"GET",403);await receiver.fetch(endpoint,undefined,"GET",403);
   const offer=(await c.fetch("/catalog")).offers.find(row=>row.sku_code==="apparel-inspection-1");
-  const draft=await c.fetch("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
-  const oldQuote=await c.fetch(`/orders/${draft.id}/quotes`,{revision:draft.revision},"POST",201);
+  const draft=await c.replayHistoricalOrder("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
+  const oldQuote=await c.replayHistoricalOrder(`/orders/${draft.id}/quotes`,{revision:draft.revision},"POST",201);
   const body={inspection_minutes:1440,dispatch_minutes:2880,storage_minutes:10080,expected_updated_at:initial.updated_at};
   const mfa=(await pool.query("select mfa_at from sessions where token_hash=$1",[admin.sessionHash()])).rows[0].mfa_at;
   await pool.query("update sessions set mfa_at=null where token_hash=$1",[admin.sessionHash()]);
@@ -8446,7 +8461,7 @@ test("Quote validity settings require admin MFA, preserve historical quotes and 
     const rejected=responses.find(result=>result.status==="rejected") as PromiseRejectedResult;
     assert.equal(rejected.reason.actual,409);assert.match(rejected.reason.message,/VERSION_CONFLICT/);
     current=await admin.fetch(endpoint);
-    const quote=await c.fetch(`/orders/${draft.id}/quotes`,{revision:draft.revision},"POST",201);
+    const quote=await c.replayHistoricalOrder(`/orders/${draft.id}/quotes`,{revision:draft.revision},"POST",201);
     assert(Math.abs(Date.parse(quote.expires_at)-Date.now()-current.inspection_minutes*60000)<2000);
     assert.equal((await pool.query("select expires_at from inspection_quotes where id=$1",[oldQuote.id])).rows[0].expires_at.toISOString(),oldQuote.expires_at);
     const receiving=await c.fetch("/me/receiving-address");
@@ -8481,10 +8496,10 @@ test("Checkout deadlines persist across response loss, expire remotely with reco
   const {actor}=await c.fetch("/me"),offer=(await c.fetch("/catalog")).offers.find(row=>row.sku_code==="apparel-inspection-1");
   const cases=[];
   for(let index=0;index<4;index++) {
-    const draft=await c.fetch("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
-    const quote=await c.fetch(`/orders/${draft.id}/quotes`,{revision:draft.revision},"POST",201);
+    const draft=await c.replayHistoricalOrder("/orders",{lines:[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:1}]},"POST",201);
+    const quote=await c.replayHistoricalOrder(`/orders/${draft.id}/quotes`,{revision:draft.revision},"POST",201);
     await pool.query("update inspection_quotes set expires_at=date_trunc('second',clock_timestamp())+interval '4 seconds' where id=$1",[quote.id]);
-    const submitted=await c.fetch(`/orders/${draft.id}/submit`,{revision:draft.revision,quote_id:quote.id,terms_version_ids:terms.map(term=>term.id),
+    const submitted=await c.replayHistoricalOrder(`/orders/${draft.id}/submit`,{revision:draft.revision,quote_id:quote.id,terms_version_ids:terms.map(term=>term.id),
       acknowledgements:{scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true}});
     await pool.query("update orders set is_test=false where id=$1",[draft.id]);
     cases.push({draft,quote,charge:submitted.charge.charge_item_id,key:randomUUID()});
@@ -8526,8 +8541,8 @@ test("Checkout deadlines persist across response loss, expire remotely with reco
     process.env.QCW_DEMO="1";
     try {
       const current=await c.fetch("/orders/"+entry.draft.id);
-      const quote=await c.fetch(`/orders/${entry.draft.id}/quotes`,{revision:current.revision},"POST",201);
-      return await c.fetch(`/orders/${entry.draft.id}/submit`,{
+      const quote=await c.replayHistoricalOrder(`/orders/${entry.draft.id}/quotes`,{revision:current.revision},"POST",201);
+      return await c.replayHistoricalOrder(`/orders/${entry.draft.id}/submit`,{
         revision:current.revision,quote_id:quote.id,terms_version_ids:terms.map(term=>term.id),
         acknowledgements:{scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true},
       },"POST",expected);
@@ -8613,7 +8628,7 @@ test("expected product lines batch (50 units / 6 SKUs), unconfirmed evidence gua
   const {c,terms,registration}=await signCustomer();
   const {c:other}=await signCustomer();
   const receiver=await staffLogin("receiving");
-  const {offers}=await c.fetch("/catalog");
+  const {offers}=await historicalTemplateRates(await c.fetch("/catalog"));
   const offer=offers.find((row:{category_slug:string;service:string;rules:{minimum:number;maximum:number}})=>
     row.category_slug==="apparel"&&row.service==="inspection"&&row.rules.minimum<=50&&row.rules.maximum>=50);
   assert(offer,"Expected an online apparel inspection offer supporting 50 units.");
@@ -8637,7 +8652,7 @@ test("expected product lines batch (50 units / 6 SKUs), unconfirmed evidence gua
   assert.equal(confirmed.confirmed_candidates[0].quantity,2);
 
   const waybill="SF"+randomUUID().replaceAll("-","").slice(0,10).toUpperCase();
-  const unconfirmedDraft=await c.fetch("/orders",{lines:[{
+  const unconfirmedDraft=await c.replayHistoricalOrder("/orders",{lines:[{
     category_id:offer.category_id,
     offer_id:offer.offer_id,
     quantity:2,
@@ -8655,7 +8670,7 @@ test("expected product lines batch (50 units / 6 SKUs), unconfirmed evidence gua
       }],
     },
   }]},"POST",201);
-  const blockedQuote=await c.fetch(`/orders/${unconfirmedDraft.id}/quotes`,{revision:unconfirmedDraft.revision},"POST",422);
+  const blockedQuote=await c.replayHistoricalOrder(`/orders/${unconfirmedDraft.id}/quotes`,{revision:unconfirmedDraft.revision},"POST",422);
   assert.equal(blockedQuote.error.code,"VALIDATION_FAILED");
 
   const specs=[
@@ -8696,7 +8711,7 @@ test("expected product lines batch (50 units / 6 SKUs), unconfirmed evidence gua
   }
   assert.equal(items.length,50);
 
-  const patched=await c.fetch(`/orders/${unconfirmedDraft.id}`,{
+  const patched=await c.replayHistoricalOrder(`/orders/${unconfirmedDraft.id}`,{
     revision:unconfirmedDraft.revision,
     lines:[{
       category_id:offer.category_id,
@@ -8730,10 +8745,10 @@ test("expected product lines batch (50 units / 6 SKUs), unconfirmed evidence gua
   await other.fetch(`/media/${uploaded.id}`,undefined,"GET",404);
   assert((await receiver.fetch(`/media/${uploaded.id}`)).image.length>0);
 
-  const quote=await c.fetch(`/orders/${patched.id}/quotes`,{revision:patched.revision},"POST",201);
+  const quote=await c.replayHistoricalOrder(`/orders/${patched.id}/quotes`,{revision:patched.revision},"POST",201);
   assert.equal(quote.line_snapshot[0].quantity,50);
   const consent={scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true};
-  const submitted=await c.fetch(`/orders/${patched.id}/submit`,{
+  const submitted=await c.replayHistoricalOrder(`/orders/${patched.id}/submit`,{
     revision:patched.revision,
     quote_id:quote.id,
     terms_version_ids:terms.map(t=>t.id),
@@ -8787,14 +8802,14 @@ test("expected product lines batch (50 units / 6 SKUs), unconfirmed evidence gua
 
 test("expected_lines quantity mismatch returns 422 VALIDATION_FAILED and subcategory reference_match & 3-sample compare offers work",async()=>{
   const {c,terms}=await signCustomer();
-  const {offers}=await c.fetch("/catalog");
+  const {offers}=await historicalTemplateRates(await c.fetch("/catalog"));
   const inspOffer=offers.find((row:{sku_code:string})=>row.sku_code==="apparel-sub-tops-inspection-1");
   assert(inspOffer,"Tops inspection offer present");
   const expectedLinesMismatch=[
     {id:"EL-1",sku_code:"TOP-BLK-M",product_name:"Cotton Tee",color_declared:"Black",size_label:"M",quantity:2,supplier_alias:"Supplier A"},
     {id:"EL-2",sku_code:"TOP-WHT-L",product_name:"Cotton Tee",color_declared:"White",size_label:"L",quantity:2,supplier_alias:"Supplier A"},
   ];
-  const createMismatch=await c.fetch("/orders",{
+  const createMismatch=await c.replayHistoricalOrder("/orders",{
     lines:[{
       category_id:inspOffer.category_id,
       offer_id:inspOffer.offer_id,
@@ -8805,7 +8820,7 @@ test("expected_lines quantity mismatch returns 422 VALIDATION_FAILED and subcate
   },"POST",422);
   assert.equal(createMismatch.error.code,"VALIDATION_FAILED");
 
-  const validDraft=await c.fetch("/orders",{
+  const validDraft=await c.replayHistoricalOrder("/orders",{
     lines:[{
       category_id:inspOffer.category_id,
       offer_id:inspOffer.offer_id,
@@ -8814,7 +8829,7 @@ test("expected_lines quantity mismatch returns 422 VALIDATION_FAILED and subcate
       attributes:{garment_type:"tops",name:"Cotton Tee",expected_lines:expectedLinesMismatch},
     }],
   },"POST",201);
-  const patchMismatch=await c.fetch(`/orders/${validDraft.id}`,{
+  const patchMismatch=await c.replayHistoricalOrder(`/orders/${validDraft.id}`,{
     revision:validDraft.revision,
     lines:[{
       category_id:inspOffer.category_id,
@@ -8826,7 +8841,7 @@ test("expected_lines quantity mismatch returns 422 VALIDATION_FAILED and subcate
   },"PATCH",422);
   assert.equal(patchMismatch.error.code,"VALIDATION_FAILED");
 
-  const patchReassoc=await c.fetch(`/orders/${validDraft.id}`,{
+  const patchReassoc=await c.replayHistoricalOrder(`/orders/${validDraft.id}`,{
     revision:validDraft.revision,
     lines:[{
       category_id:inspOffer.category_id,
@@ -8864,7 +8879,7 @@ test("expected_lines quantity mismatch returns 422 VALIDATION_FAILED and subcate
   }
   const cmp3=offers.find((row:{sku_code:string})=>row.sku_code==="apparel-sub-tops-compare-3")!;
   assert.equal(cmp3.rules.package_cents,7900);
-  const cmpDraft=await c.fetch("/orders",{
+  const cmpDraft=await c.replayHistoricalOrder("/orders",{
     lines:[{
       category_id:cmp3.category_id,
       offer_id:cmp3.offer_id,
@@ -8886,11 +8901,11 @@ test("expected_lines quantity mismatch returns 422 VALIDATION_FAILED and subcate
       ],
     }],
   },"POST",201);
-  const cmpQuote=await c.fetch(`/orders/${cmpDraft.id}/quotes`,{revision:cmpDraft.revision},"POST",201);
+  const cmpQuote=await c.replayHistoricalOrder(`/orders/${cmpDraft.id}/quotes`,{revision:cmpDraft.revision},"POST",201);
   assert.equal(cmpQuote.amount_cents,7900);
   const refTops=offers.find((row:{sku_code:string})=>row.sku_code==="apparel-sub-tops-reference_match-1")!;
   assert.equal(refTops.rules.package_cents,3900);
-  const cmpSub=await c.fetch(`/orders/${cmpDraft.id}/submit`,{
+  const cmpSub=await c.replayHistoricalOrder(`/orders/${cmpDraft.id}/submit`,{
     revision:cmpDraft.revision,
     quote_id:cmpQuote.id,
     terms_version_ids:terms.map(t=>t.id),
@@ -9027,4 +9042,24 @@ test("TASK-180A live DB: last-Owner protection, Owner bootstrap lock, T42 SQL id
   }
 });
 
-test("all core operations have a validated success response",assertCoreCoverage);
+test("fresh writes to retired order endpoints are denied even when a historical draft exists", async () => {
+  const {c,terms}=await signCustomer();
+  const admin=await staffLogin("admin");
+  const template=(await c.fetch("/catalog")).offers.find((o:{sku_code:string})=>o.sku_code==="apparel-inspection-1");
+  const lines=[{offer_id:template.offer_id,category_id:template.category_id,quantity:1}];
+  const draft=await c.replayHistoricalOrder("/orders",{lines},"POST",201);
+  const path="/orders/"+draft.id;
+  const original=await c.fetch(path);
+  const revision=draft.revision,terms_version_ids=terms.map(t=>t.id);
+  await c.fetch("/orders",{lines},"POST",410);
+  await c.fetch(path,{revision,lines},"PATCH",410);
+  await c.fetch(path+"/quotes",{revision},"POST",410);
+  await c.fetch(path+"/manual-quote-request",{revision,reason:"New inquiry"},"POST",410);
+  await admin.fetch("/staff"+path+"/quotes",{revision,terms_version_ids,reason:"Archived request",
+    expires_at:new Date(Date.now()+60000).toISOString(),lines:[{order_line_id:original.lines[0].id,amount_cents:10,business_days:1}]},"POST",410);
+  await c.fetch(path+"/submit",{revision,quote_id:randomUUID(),terms_version_ids,
+    acknowledgements:{scope_notice:true,samples_not_batch:true,seller_refund_is_mine:true,no_certification:true,restricted_items:true}},"POST",410);
+  assert.deepEqual(await c.fetch(path),original);
+});
+
+test("all active core operations, historical replays and retired denials have validated responses",assertCoreCoverage);

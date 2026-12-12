@@ -232,7 +232,7 @@ const gateLabels:Record<string,string>={
   catalog_purity:"至少有一项正式可售服务，目录仅开放已准入品类",
   legal_entity_configured:"香港法律主体与客服邮箱已配置",
   recovery_drill_verified:"备份恢复与对账演练已验证",
-  rehearsal_sets_completed:"5 组演练全部归档通过且完成复验",
+  rehearsal_sets_completed:"实仓演练须独立复核，手工登记不作签收",
   no_exhausted_jobs:"无耗尽重试的积压后台作业",
   oidc_configured:"Google / Microsoft OIDC 正式回调已就绪",
   email_live:"正式发信通道已启用",
@@ -244,12 +244,12 @@ function LaunchReadinessAndRehearsalPanel() {
   const readiness=useLoad("/staff/admin/launch-readiness");
   const d=readiness.data;
   return <><Panel title="实仓演练归档与生产上线门禁">
-    <p className="muted">统一管理 5 组实仓与预发布演练证据归档及复验（测试证据与生产证据严格分离）、香港运营主体配置、在途订单/批次/库存预检，以及生产上线门禁逐项签署（缺任一项即锁定为预发布 staging_only）。</p>
+    <p className="muted">登记实仓与预发布演练草稿（不计入独立验收）、香港运营主体配置、在途订单/批次/库存预检，以及生产上线门禁逐项签署（缺任一项即锁定为预发布 staging_only）。</p>
     {readiness.error&&<ErrorBlock error={readiness.error}/>}
     {d&&<>
       <div className="metric-strip" aria-label="上线门禁摘要">
         <div className="metric"><span>当前生效运行模式</span><strong>{d.effective_mode==="production"?"正式生产 (production)":"预发布保护 (staging_only)"}</strong><small>{d.all_gates_satisfied?"上线门禁全部满足":"缺 "+d.missing_gates.length+" 项维持预发布"}</small></div>
-        <div className="metric"><span>演练场景覆盖</span><strong>{d.rehearsal_coverage.completed_scenarios.length} / {d.rehearsal_coverage.required_scenarios.length}</strong><small>已复验 {d.rehearsal_coverage.reverified_count} 组</small></div>
+        <div className="metric"><span>演练登记</span><strong>{d.rehearsal_coverage.registration_count} 条</strong><small>待独立核验，不代表现场通过</small></div>
         <div className="metric"><span>在途订单 / 批次</span><strong>{d.in_flight_summary.in_flight_orders} / {d.in_flight_summary.in_flight_batches}</strong><small>在库实物 {d.in_flight_summary.stored_items} 件</small></div>
         <div className="metric"><span>香港运营主体</span><strong>{d.legal_entity?.entity_name??"待配置"}</strong><small>BR: {d.legal_entity?.br_number??"—"}</small></div>
       </div>
@@ -265,15 +265,15 @@ function LaunchReadinessAndRehearsalPanel() {
 
       <div className="ops-columns">
         <div>
-          <Form label="归档实仓 / 预发布演练证据" run={async f=>{
+          <Form label="登记演练草稿" run={async f=>{
             const carriers=text(f,"carrier_codes").split(",").map(s=>s.trim()).filter(Boolean);
             await request("/staff/admin/rehearsal-runs","POST",{
               scenario:text(f,"scenario"),
               environment:text(f,"environment"),
               media_count:Number(text(f,"media_count")||0),
               carrier_codes:carriers,
-              reverified:f.get("reverified")==="on",
-              passed:f.get("passed")==="on",
+              reverified:false,
+              passed:false,
               notes:text(f,"notes"),
             });
             readiness.reload();
@@ -286,13 +286,10 @@ function LaunchReadinessAndRehearsalPanel() {
                 <option value="staging">预发布隔离演练 (staging)</option>
                 <option value="real_warehouse">实仓现场演练 (real_warehouse)</option>
               </select></label>
-              <label>归档照片/PDF 证据数<input name="media_count" type="number" defaultValue="12" min={0} required/></label>
+              <label>报备照片/PDF 数量<input name="media_count" type="number" defaultValue="0" min={0} required/></label>
             </div>
-            <label>涉及承运商编码（逗号分隔）<input name="carrier_codes" defaultValue="sf,yto,zto"/></label>
-            <div className="grid two">
-              <label><input type="checkbox" name="passed" defaultChecked/> 本组演练验收通过</label>
-              <label><input type="checkbox" name="reverified" defaultChecked/> 已完成问题修复与复验</label>
-            </div>
+            <label>涉及承运商编码（逗号分隔）<input name="carrier_codes" placeholder="sf,yto,zto"/></label>
+            <p className="muted">登记后仍需独立复核人核对候选版本、班次、设备、实际操作人及原件。通过状态不能手工填写。</p>
             <label>单号、包裹号、运单号与回执归档说明<textarea name="notes" rows={2} required minLength={4}/></label>
           </Form>
 
@@ -347,7 +344,7 @@ function LaunchReadinessAndRehearsalPanel() {
               scenarioLabels[r.scenario]??r.scenario,
               <Tag>{r.environment}</Tag>,
               <span>{r.media_count} 份 · {(r.carrier_codes??[]).join(",")||"—"}</span>,
-              <Tag>{r.passed?(r.reverified?"PASS + 已复验":"PASS"):"FAIL"}</Tag>,
+              <Tag>{r.reported_passed?"历史自报，未独立核验":"登记草稿，未独立核验"}</Tag>,
               r.notes,
               stamp(r.recorded_at),
             ])}

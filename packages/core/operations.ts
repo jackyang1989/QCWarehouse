@@ -1,3 +1,4 @@
+import { deploymentHealth, recoveryObjective } from "./deployment-health";
 import { z } from "zod";
 import type { DB } from "../db";
 import { requireCustomerActive, requireStaffMfa } from "./auth";
@@ -1432,12 +1433,8 @@ export async function systemHealthAndBackupCheck(db:DB,actor:Actor) {
        (select count(*)::int from private_files) private_files_count,
        (select coalesce(sum(octet_length(data)),0)::bigint from private_files)::double precision private_files_bytes`
   );
-  const migrationRows=(await db.query<{name:string}>("select name from qc_migrations order by name desc")).rows;
-  const triggers=(await db.query<{tgname:string}>(
-    `select tgname from pg_trigger
-     where not tgisinternal and tgname in ('immutable_audit','immutable_logistics','freeze_report','freeze_template','freeze_inspection_quote')
-     order by tgname`
-  )).rows.map(r=>r.tgname);
+  const schema=await deploymentHealth(db);
+  const triggers=schema.triggers;
   const recoveryRuns=(await db.query<{
     id:string;
     restored_to:Date;
@@ -1448,9 +1445,7 @@ export async function systemHealthAndBackupCheck(db:DB,actor:Actor) {
   }>(
     "select id,restored_to,started_at,finished_at,reconciliation,approved_by from effective_recovery_runs order by started_at desc limit 10"
   )).rows;
-  const latestRealRestore=(await db.query<{finished_at:Date|null;started_at:Date;reconciliation:Record<string,unknown>}>(
-    "select finished_at,started_at,reconciliation from trusted_reviewed_recoveries order by started_at desc limit 1"
-  )).rows[0];
+  const latestRealRestore=await recoveryObjective(db,true);
   const manualRegistrationsCount=recoveryRuns.filter(r=>r.reconciliation?.evidence_mode==="manual_registration_unverified").length;
   const checks={
     database:{
@@ -1459,14 +1454,15 @@ export async function systemHealthAndBackupCheck(db:DB,actor:Actor) {
       database_name:dbMeta.database_name,
     },
     migrations:{
-      status:migrationRows.length>=13?"operational" as const:migrationRows.length>0?"degraded" as const:"unavailable" as const,
-      applied_count:migrationRows.length,
-      latest_migration:migrationRows[0]?.name??null,
+      status:schema.migrations_match?"operational" as const:"unavailable" as const,
+      applied_count:schema.applied,
+      expected_count:schema.expected,
+      latest_migration:schema.latest,
     },
     immutable_triggers:{
-      status:triggers.length===5?"operational" as const:"unavailable" as const,
+      status:triggers.length===schema.required_triggers?"operational" as const:"unavailable" as const,
       count:triggers.length,
-      expected:5,
+      expected:schema.required_triggers,
       triggers,
     },
     outbox_queue:{
@@ -1483,24 +1479,25 @@ export async function systemHealthAndBackupCheck(db:DB,actor:Actor) {
       note:"Transitional PostgreSQL BYTEA storage; external private object storage pending TASK-185/186.",
     },
     backup_restore:{
-      status:latestRealRestore?"operational" as const:"unknown" as const,
-      last_verified_at:latestRealRestore?(latestRealRestore.finished_at??latestRealRestore.started_at):null,
-      last_backup_reference:latestRealRestore?(latestRealRestore.reconciliation?.backup_reference??null):null,
-      manifest_sha256:latestRealRestore?(latestRealRestore.reconciliation?.manifest_sha256??null):null,
+      status:!latestRealRestore?"unknown" as const:latestRealRestore.meets_target?"operational" as const:"degraded" as const,
+      last_verified_at:latestRealRestore?.finished_at??null,
+      last_backup_reference:latestRealRestore?.run_code??null,
+      manifest_sha256:latestRealRestore?.manifest_sha256??null,
+      recovery_objective:latestRealRestore,
       manual_registrations_count:manualRegistrationsCount,
     },
   };
   const overallStatus=
     checks.immutable_triggers.status==="unavailable"||checks.migrations.status==="unavailable"
       ?"unavailable" as const
-      :checks.outbox_queue.status==="degraded"||checks.migrations.status==="degraded"
+      :checks.outbox_queue.status==="degraded"||checks.backup_restore.status==="degraded"
         ?"degraded" as const
         :"operational" as const;
   const healthy=
     checks.database.status==="operational" &&
     checks.migrations.status==="operational" &&
     checks.immutable_triggers.status==="operational" &&
-    checks.outbox_queue.status==="operational";
+    checks.outbox_queue.status==="operational" && checks.backup_restore.status!=="degraded";
   return {
     checked_at:new Date().toISOString(),
     healthy,
@@ -1509,7 +1506,7 @@ export async function systemHealthAndBackupCheck(db:DB,actor:Actor) {
     overall_status:overallStatus,
     counts:{
       ...counts,
-      applied_migrations_count:migrationRows.length,
+      applied_migrations_count:schema.applied,
     },
     checks,
     immutable_triggers:triggers,
@@ -1757,6 +1754,8 @@ export async function recordRehearsalRun(
   }
 ) {
   role(actor,"warehouse_admin","super_admin");
+  guard(!input.passed && !input.reverified, "INDEPENDENT_REHEARSAL_REQUIRED",
+    "Manual entries are drafts. Independent field evidence is required for acceptance.", 409);
   await lock(db,"launch:rehearsal_runs");
   const existingRow=(await db.query<{value:unknown}>("select value from app_config where key='launch.rehearsal_runs'")).rows[0];
   const existing=Array.isArray(existingRow?.value)?(existingRow.value as RehearsalRunEntry[]):[];
@@ -1769,8 +1768,8 @@ export async function recordRehearsalRun(
     shipment_ids:input.shipment_ids??[],
     media_count:input.media_count??0,
     carrier_codes:input.carrier_codes??[],
-    reverified:Boolean(input.reverified),
-    passed:Boolean(input.passed),
+    reverified:false,
+    passed:false,
     notes:input.notes.trim(),
     recorded_by:actor.id,
     recorded_at:new Date().toISOString(),
@@ -1787,7 +1786,7 @@ export async function recordRehearsalRun(
     active:entry.passed,
     count:entry.media_count,
   });
-  return entry;
+  return { ...entry, evidence_status:"manual_registration_unverified" };
 }
 
 export async function configureLegalEntity(
@@ -1893,10 +1892,12 @@ async function launchReadiness(db:DB) {
     signed_by:string;
     signed_at:string;
   }|undefined)??null;
-  const latestRehearsals=REHEARSAL_SCENARIOS.map(scenario=>rehearsalRuns.find(run=>run.scenario===scenario&&
-    (scenario==="set_4_recovery_alerts"||run.environment==="real_warehouse")));
-  const passedScenarios=new Set(latestRehearsals.flatMap(run=>run?.passed?[run.scenario]:[]));
-  const reverifiedRuns=latestRehearsals.filter(run=>run?.passed&&run.reverified);
+  // Legacy app_config contains unauthenticated self-reports, not a source
+  // of TASK-240 evidence. Preserve their historical statements as such.
+  const registrations = rehearsalRuns.map(run => ({
+    ...run, reported_passed:run.passed, reported_reverified:run.reverified,
+    passed:false, reverified:false, evidence_status:"manual_registration_unverified",
+  }));
   const gates={
     warehouse_address:counts.default_address_count===1,
     legal_terms:counts.published_terms_kinds>=4,
@@ -1909,7 +1910,7 @@ async function launchReadiness(db:DB) {
       legalEntity?.support_email
     ),
     recovery_drill_verified:counts.recovery_drills_count>=1,
-    rehearsal_sets_completed:reverifiedRuns.length===REHEARSAL_SCENARIOS.length,
+    rehearsal_sets_completed:false, // Only the independent TASK-240/243 path may authorize release.
     no_exhausted_jobs:counts.exhausted_jobs===0,
     oidc_configured:Boolean(preflight.google.configured && preflight.microsoft.configured),
     email_live:(await emailSettings(db)).enabled,
@@ -1935,12 +1936,14 @@ async function launchReadiness(db:DB) {
       exhausted_jobs:counts.exhausted_jobs,
     },
     legal_entity:legalEntity,
-    rehearsal_runs:rehearsalRuns,
+    rehearsal_runs:registrations,
     rehearsal_coverage:{
       required_scenarios:REHEARSAL_SCENARIOS,
-      completed_scenarios:REHEARSAL_SCENARIOS.filter(s=>passedScenarios.has(s)),
-      missing_scenarios:REHEARSAL_SCENARIOS.filter(s=>!passedScenarios.has(s)),
-      reverified_count:reverifiedRuns.length,
+      completed_scenarios:[],
+      missing_scenarios:REHEARSAL_SCENARIOS,
+      reverified_count:0,
+      registration_count:registrations.length,
+      evidence_required:"TASK-240",
     },
     signoff,
     integrations:preflight,

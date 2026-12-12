@@ -185,6 +185,27 @@ test("T75-1 (§69.1 / OPS-03): Public /api/health/{live,ready} zero-leakage & in
   assert.equal(partialReadiness.httpStatus, 503);
   assert.equal(partialReadiness.body.status, "unavailable");
 
+  // QC-AUD-017: equal counts do not establish migration identity. All
+  // mutations are rolled back on this test connection, never in a shared DB.
+  const isolation = await pool.connect();
+  try {
+    await isolation.query("BEGIN");
+    await isolation.query("SAVEPOINT deployed");
+    await isolation.query("UPDATE qc_migrations SET sha256 = repeat('0',64) WHERE name = (SELECT max(name) FROM qc_migrations)");
+    assert.equal((await getPublicReadiness(isolation)).httpStatus, 503);
+    await isolation.query("ROLLBACK TO SAVEPOINT deployed");
+    await isolation.query("DELETE FROM qc_migrations WHERE name = (SELECT min(name) FROM qc_migrations)");
+    assert.equal((await getPublicReadiness(isolation)).httpStatus, 503);
+    await isolation.query("ROLLBACK TO SAVEPOINT deployed");
+    await isolation.query("ALTER TABLE dispatch_quote_versions DISABLE TRIGGER freeze_dispatch_quote");
+    assert.equal((await getPublicReadiness(isolation)).httpStatus, 503);
+    await isolation.query("ROLLBACK TO SAVEPOINT deployed");
+    assert.equal((await getPublicReadiness(isolation)).httpStatus, 200);
+  } finally {
+    await isolation.query("ROLLBACK");
+    isolation.release();
+  }
+
   // Initial admin overview MUST return honest 'unknown' (NEVER fake 'operational')
   const initOv = await superAdmin.client.fetch("/staff/admin/monitoring/overview");
   assert.equal(initOv.body.overall_status, "unknown");

@@ -10,14 +10,15 @@ import { collectDomainWatermarkSnapshot, countResurrectedTombstoneZombies } from
 import { audit, guard, one } from "../packages/core/common";
 import { applyRecoveryRevocationTombstones } from "../packages/core/media-center";
 import { resolveConfiguredReadProvider } from "../packages/core/storage-hub";
-import type { ObjectStorageProvider } from "../packages/core/object-storage";
+import { deploymentHealth } from "../packages/core/deployment-health";
+import { backupEnvelope, type BackupReader } from "./backup-envelope";
 
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const backupManifest = z.object({
   format: z.literal(1),
   backup_run_id: z.string().uuid(),
   archived_at: z.iso.datetime(),
-  git_sha: z.string().regex(/^[a-f0-9]{40,64}$/),
+  git_sha: z.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
   dump_sha256: sha256,
   dump_bytes: z.number().int().positive(),
   encryption_key_version: z.string(),
@@ -33,7 +34,7 @@ function stableJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-async function inspectObject(provider: ObjectStorageProvider, key: string, expectedBytes: number, filePath?: string) {
+async function inspectObject(provider: BackupReader, key: string, expectedBytes: number, filePath?: string) {
   const object = await provider.getObjectStream(key);
   const reader = object.body.getReader();
   const hash = createHash("sha256");
@@ -56,7 +57,7 @@ async function inspectObject(provider: ObjectStorageProvider, key: string, expec
   return { digest: hash.digest("hex"), versionId: object.versionId };
 }
 
-async function readManifest(provider: ObjectStorageProvider, key: string, expectedSha256: string) {
+async function readManifest(provider: BackupReader, key: string, expectedSha256: string) {
   const object = await provider.getObjectStream(key);
   const reader = object.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -78,7 +79,7 @@ async function readManifest(provider: ObjectStorageProvider, key: string, expect
   return { data: backupManifest.parse(JSON.parse(payload.toString("utf8"))), digest };
 }
 
-async function verifyMediaCopies(restore: pg.Client, provider: ObjectStorageProvider, prefix: string) {
+async function verifyMediaCopies(restore: pg.Client, provider: BackupReader, prefix: string) {
   const invalidLocal = await one<{ count: number }>(restore,
     `SELECT count(*)::int AS count FROM storage_objects o LEFT JOIN private_files f ON f.key = o.object_key
      WHERE o.status = 'ready' AND o.storage_provider_key = 'local_private'
@@ -126,9 +127,11 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
     const lock = await one<{ acquired: boolean }>(source,
       "SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS acquired", [`backup:verify:${id}`]);
     guard(lock.acquired, "BACKUP_VERIFICATION_BUSY", "The backup is already being verified.", 409);
-    const run = await one<{ status: string; git_sha: string | null; independent_copy_storage_instance_id: string; encryption_key_version: string }>(source,
-      `SELECT status, git_sha, independent_copy_storage_instance_id, encryption_key_version FROM backup_runs WHERE id = $1`, [id]);
+    const run = await one<{ status: string; git_sha: string | null; independent_copy_storage_instance_id: string; encryption_key_version: string;
+      execution_format: string | null; manifest_sha256: string | null }>(source,
+      `SELECT status, git_sha, independent_copy_storage_instance_id, encryption_key_version, execution_format, manifest_sha256 FROM backup_runs WHERE id = $1`, [id]);
     guard(run.status === "queued", "BACKUP_NOT_QUEUED", "This backup registration is not queued for verification.", 409);
+    guard(!run.execution_format || run.manifest_sha256 === manifestSha256, "BACKUP_INTEGRITY_MISMATCH", "Controlled upload is not complete or hash differs.", 409);
     registered = true;
 
     const resolved = await resolveConfiguredReadProvider(source, {
@@ -158,16 +161,18 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
     }
 
     const prefix = [storage.key_prefix?.replace(/\/+$/, ""), "backups", id].filter(Boolean).join("/");
-    const manifest = await readManifest(resolved.provider, `${prefix}/manifest.json`, manifestSha256);
+    const reader = run.execution_format === "aes256gcm-v1" ? backupEnvelope(run.encryption_key_version).reader(resolved.provider) : resolved.provider;
+    const manifest = await readManifest(reader, `${prefix}/manifest.json`, manifestSha256);
     const data = manifest.data;
     const restoredTo = new Date(data.archived_at);
     const restoreStartedAt = new Date();
     guard(data.backup_run_id === id && (!run.git_sha || run.git_sha === data.git_sha)
+      && (data.git_sha !== null || (run.execution_format === "aes256gcm-v1" && storage.environment === "sandbox"))
       && data.encryption_key_version === run.encryption_key_version && restoredTo <= restoreStartedAt,
     "BACKUP_INTEGRITY_MISMATCH", "Independent backup manifest does not match this registration.", 422);
 
     const dumpPath = join(dir, "database.dump");
-    const observed = await inspectObject(resolved.provider, `${prefix}/database.dump`, data.dump_bytes, dumpPath);
+    const observed = await inspectObject(reader, `${prefix}/database.dump`, data.dump_bytes, dumpPath);
     guard(observed.digest === data.dump_sha256, "BACKUP_INTEGRITY_MISMATCH", "Independent dump checksum does not match the manifest.", 422);
     const badPath = join(dir, "corrupted.dump");
     const badArchive = await open(badPath, "wx", 0o600);
@@ -204,13 +209,9 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
       tombstone_watermark_ok: matches("tombstones"),
     };
     guard(Object.values(domainChecks).every(Boolean), "BACKUP_INTEGRITY_MISMATCH", "Restored domain watermarks differ from the independent manifest.", 422);
-    const triggerCheck = await one<{ count: number }>(restore,
-      `SELECT count(*)::int AS count FROM pg_trigger WHERE NOT tgisinternal AND tgenabled IN ('O', 'A')
-       AND (tgrelid, tgname) IN (('audit_events'::regclass, 'immutable_audit'), ('tracking_snapshots'::regclass, 'immutable_logistics'),
-         ('report_versions'::regclass, 'freeze_report'), ('template_versions'::regclass, 'freeze_template'),
-         ('inspection_quotes'::regclass, 'freeze_inspection_quote'))`);
-    guard(triggerCheck.count === 5, "BACKUP_INTEGRITY_MISMATCH", "Required restored immutability triggers are missing.", 422);
-    const verifiedCopies = await verifyMediaCopies(restore, resolved.provider, prefix);
+    const deployment = await deploymentHealth(restore);
+    guard(deployment.ready, "BACKUP_INTEGRITY_MISMATCH", "Restored migration hashes or table-bound immutability triggers differ.", 422);
+    const verifiedCopies = await verifyMediaCopies(restore, reader, prefix);
     const latestTombstones = (await source.query(
       "SELECT id, entity_type, entity_id, min_auth_generation, reason, revoked_at FROM recovery_revocation_tombstones",
     )).rows;
@@ -248,7 +249,7 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
          $10, $11, 'controlled_cli')`,
       [evidenceId, `RST-${evidenceId}`, id, restoreName, Math.floor((restoreStartedAt.valueOf() - restoredTo.valueOf()) / 1000),
         Math.max(1, finishedAt.valueOf() - restoreStartedAt.valueOf()), JSON.stringify(replay), JSON.stringify(actualWatermarks),
-        JSON.stringify({ ...domainChecks, cap28_zero_resurrection: true, isolated_zombie_counts: zombies }), restoreStartedAt, finishedAt]);
+        JSON.stringify({ ...domainChecks, deployment, cap28_zero_resurrection: true, isolated_zombie_counts: zombies }), restoreStartedAt, finishedAt]);
     await audit(source, null, "verify_independent_backup", "restore_verification_runs", evidenceId, { backup_run_id: id });
     await source.query("COMMIT");
     return { backup_run_id: id, restore_verification_run_id: evidenceId };
