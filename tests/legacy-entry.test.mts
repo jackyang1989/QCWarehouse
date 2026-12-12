@@ -44,3 +44,9 @@ test("support aliases carry no private content and enter the existing protected 
   assert.equal(route?.id,id);
   assert.equal((await ticket(old,{params:Promise.resolve({id:"../admin"})})).status,404);
 });
+
+test("customer after-sales opens the requested order's protected workspace section", () => {
+  const route=resolvePortalRoute("/orders/QW-TEST778/after-sales");
+  assert.deepEqual(route,{area:"customer",view:"order",id:"QW-TEST778",section:"after-sales"});
+  assert.equal(resolvePortalRoute("/orders/not-an-order/after-sales"),undefined);
+});

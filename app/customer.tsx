@@ -399,7 +399,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const carriers=useLoad(section==="parcels"?"/carriers":null);
   const desk=useLoad(section==="parcels"?"/me/desk":null);
   const base="/orders/"+number;
-  const zhSections:Record<OrderSection,string>={payment:"付款","send-items":"寄送样品",parcels:"包裹",dispositions:"处置指令",storage:"保管"};
+  const zhSections:Record<OrderSection,string>={payment:"付款","send-items":"寄送样品",parcels:"包裹",dispositions:"处置指令",storage:"保管","after-sales":"售后服务"};
   const sectionLinks:[string,string][]=[[base,copy("概况","Overview")],
     ...Object.entries(orderSections).map(([key,title]):[string,string]=>[base+"/"+key,zh?zhSections[key as OrderSection]:title])];
   const [checkoutNotice,setCheckoutNotice]=useState<{text:string;error?:boolean;expired?:boolean}>();
@@ -1103,13 +1103,23 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
         </Form>
         {openedCase&&<p role="status">Case <strong className="code">{openedCase}</strong> is open.</p>}
       </details>}
-      {id&&o.state!=="draft"&&<OrderAfterSalesAndRefundPanel orderId={id} orderState={o.state} onSaved={detail.reload}/>}
+      {id&&o.state!=="draft"&&<Link className="button" href={base+"/after-sales"}>
+        {copy("查看售后、复检及退款规则","Open after-sales, re-inspection and refunds")}
+      </Link>}
       {!["closed","cancelled","report_ready","action_pending"].includes(o.state)&&<div className="actions" style={{marginTop:10}}>
         <Action key={id} idempotent onSettled={detail.reload} run={async key=>{
           if(!window.confirm("Cancel this inspection? Warehouse items remain available for disposition."))return;
           await request("/orders/"+id+"/cancel","POST",{revision:o.revision},key);
         }}>Cancel inspection</Action>
       </div>}
+    </Panel>}
+    {section==="after-sales"&&<Panel title={copy("订单售后","Order after-sales")}>
+      {o.state==="draft"
+        ? <p className="muted">{copy("正式提交订单后才可提出售后请求。","Submit this order before opening an after-sales request.")}</p>
+        : <OrderAfterSalesAndRefundPanel orderId={id} orderState={o.state} onSaved={detail.reload}/>}
+      <Table headers={[copy("工单","Case"),copy("主题","Subject"),copy("状态","Status")]}
+        rows={o.cases.map((c:Row)=>[<Link className="code" href={base+"/cases/"+c.id}>{c.public_no}</Link>,c.subject,label(c.state)])}
+        empty={copy("此订单还没有关联工单。","No support cases are linked to this order.")}/>
     </Panel>}
     {!section&&o.state==="draft"&&o.cases.length===0&&<div className="actions" style={{marginTop:10}}>
       <Action key={id} idempotent onSettled={detail.reload} run={async key=>{
@@ -1124,32 +1134,34 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   </>;
 }
 function OrderAfterSalesAndRefundPanel({orderId,orderState,onSaved}:{orderId:string;orderState:string;onSaved:()=>void}) {
+  const { locale }=useLocale();
+  const copy=(zh:string,en:string)=>locale==="zh-CN"?zh:en;
   const preview=useLoad(!["draft","awaiting_payment"].includes(orderState)?`/orders/${orderId}/refund-preview`:null);
   const [ticketNo,setTicketNo]=useState<string>();
   const stage=preview.data?.stage;
-  return <details className="card"><summary>After-sales, re-inspection &amp; stage refund policy</summary>
-    {preview.error&&<><ErrorBlock error={preview.error}/><button type="button" onClick={preview.reload}>Retry refund policy</button></>}
-    {!["draft","awaiting_payment"].includes(orderState)&&!preview.data&&!preview.error&&<p role="status">Loading refund policy…</p>}
+  return <section className="card">
+    {preview.error&&<><ErrorBlock error={preview.error}/><button type="button" onClick={preview.reload}>{copy("重试读取退款规则","Retry refund policy")}</button></>}
+    {!["draft","awaiting_payment"].includes(orderState)&&!preview.data&&!preview.error&&<p role="status">{copy("正在读取退款规则…","Loading refund policy…")}</p>}
     {stage&&<p className="muted small">
-      Current stage: <strong>{label(stage.stage)}</strong> · Standard refund rate: <strong>{stage.refund_rate_pct}%</strong> · Paid: {usd(stage.paid_cents)} · Refunded: {usd(stage.already_refunded_cents)} · Standard refundable: <strong>{usd(stage.recommended_refund_cents)}</strong> ({stage.policy_summary})
+      {copy("阶段：","Current stage: ")}<strong>{label(stage.stage)}</strong> · {copy("标准退款比例：","Standard refund rate: ")}<strong>{stage.refund_rate_pct}%</strong> · {copy("已支付：","Paid: ")}{usd(stage.paid_cents)} · {copy("已退款：","Refunded: ")}{usd(stage.already_refunded_cents)} · {copy("标准可退估算：","Standard refundable estimate: ")}<strong>{usd(stage.recommended_refund_cents)}</strong> ({stage.policy_summary})
     </p>}
-    <Form key={ticketNo} label="Submit after-sales request" run={async f=>{
+    <Form key={ticketNo} label={copy("提交售后请求","Submit after-sales request")} idempotent run={async (f,key)=>{
       const res=await request(`/orders/${orderId}/after-sales`,"POST",{
         resolution_type:text(f,"resolution_type"),
         reason:text(f,"reason"),
-      });
+      },key);
       setTicketNo(res.ticket_no);
       preview.reload();
       onSaved();
     }}>
-      <Select name="resolution_type" label="Requested resolution" choices={[
-        {id:"re_inspect",label:"Request re-inspection of physical samples"},
-        {id:"service_refund",label:"Request inspection service fee refund"},
+      <Select name="resolution_type" label={copy("希望的处理方式","Requested resolution")} choices={[
+        {id:"re_inspect",label:copy("复检实际样品","Request re-inspection of physical samples")},
+        {id:"service_refund",label:copy("申请退还质检服务费","Request inspection service fee refund")},
       ]}/>
-      <Field name="reason" label="Reason and details"/>
+      <Field name="reason" label={copy("原因和详情","Reason and details")}/>
     </Form>
-    {ticketNo&&<p className="notice" role="status">After-sales case <strong className="code">{ticketNo}</strong> submitted.</p>}
-  </details>;
+    {ticketNo&&<p className="notice" role="status">{copy("售后工单已提交：","After-sales case submitted: ")}<strong className="code">{ticketNo}</strong></p>}
+  </section>;
 }
 async function goCheckout(id:string,revision:number,fallback="/account/billing") {
   const c=await request("/charges/"+id+"/checkout","POST",{quote_revision:revision});
