@@ -469,6 +469,16 @@ test("admin workbench: payment refund state sync (partially_refunded -> refunded
   assert.equal(specific.template.content_hash,pickedTemplate.content_hash);
   assert(specific.versions.some((row: { version:number })=>row.version===601));
   assert(specific.versions.every((row: { template_key:string;id:string })=>row.id!==pickedTemplate.id&&row.template_key===pickedTemplate.template_key));
+  const {client: templateReviewer}=await createStaffWithRoles(["reviewer"]);
+  const {client: templateAuthor}=await createStaffWithRoles(["template_admin"]);
+  const reviewerList=await templateReviewer.fetch("/staff/admin/templates");
+  assert(Array.isArray(reviewerList.templates));
+  assert.equal(reviewerList.customers,undefined);
+  assert.equal(reviewerList.warehouseAddresses,undefined);
+  assert.equal((await templateReviewer.fetch(`/staff/admin/templates/${pickedTemplate.id}`)).template.id,pickedTemplate.id);
+  assert.equal((await templateAuthor.fetch(`/staff/admin/templates/${pickedTemplate.id}`)).template.id,pickedTemplate.id);
+  await finance.fetch("/staff/admin/templates",undefined,"GET",403);
+  await templateReviewer.fetch("/staff/admin/desk",undefined,"GET",403);
   await finance.fetch(`/staff/admin/templates/${pickedTemplate.id}`,undefined,"GET",403);
   await c.fetch(`/staff/admin/templates/${pickedTemplate.id}`,undefined,"GET",403);
   await admin.fetch(`/staff/admin/templates/${randomUUID()}`,undefined,"GET",404);

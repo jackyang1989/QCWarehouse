@@ -22,7 +22,7 @@ export const ADMIN_DIRECT_ROUTE_ROLES: Record<string, readonly StaffRole[]> = {
   "/admin/website": ["super_admin", "template_admin", "reviewer"],
   "/admin/inquiries": ["super_admin", "support", "reviewer"],
   "/admin/instructions": ["super_admin", "support"],
-  "/admin/templates": ["super_admin"],
+  "/admin/templates": staffAccess.inspectionTemplates,
   "/admin/label-templates": ["super_admin", "warehouse_admin"],
   "/admin/shipping-rates": ["super_admin"],
   "/admin/storage-policy": ["super_admin", "finance", "reviewer"],

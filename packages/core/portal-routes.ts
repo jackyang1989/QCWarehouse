@@ -57,7 +57,7 @@ const adminTabs=[
   ["/admin/measurement-templates","动态测量模板",["super_admin","reviewer"], "Measurement Templates"],
   ["/admin/report-templates","报告模板管理",["super_admin","reviewer"], "Report Templates"],
   ["/admin/website","官网内容与SEO",["super_admin","reviewer"], "Website and SEO"],
-  ["/admin/templates","检查模板",["super_admin"], "Inspection Templates"],
+  ["/admin/templates","检查模板",staffAccess.inspectionTemplates, "Inspection Templates"],
   ["/admin/label-templates","标签模板与打印",["super_admin","warehouse_admin"], "Labels and Printing"],
   ["/admin/settings","仓址及模板",staffAccess.templates, "Warehouse Addresses and Templates"],
   ["/admin/storage/locations","库位管理",staffAccess.locations, "Storage Locations"],
@@ -110,7 +110,7 @@ export function canOpenStaffPage(path:string,route:PortalRoute,roles:readonly st
   if(route.view==="staff-notifications") return hasStaffAccess(roles,["receiver","inspector","reviewer","warehouse_admin","support","super_admin","template_admin","finance"]);
   if(route.view==="task"||route.view==="order-inspect"||route.view==="warehouse-compare"||route.view==="warehouse-compare-task") return hasStaffAccess(roles,["inspector","reviewer","warehouse_admin","super_admin"]);
   if(route.view==="warehouse-putaway"||route.view==="storage-move"&&"id" in route) return hasStaffAccess(roles,staffAccess.intake);
-  if(route.view==="admin-inspection-template") return hasStaffAccess(roles,staffAccess.templates);
+  if(route.view==="admin-inspection-template") return hasStaffAccess(roles,staffAccess.inspectionTemplates);
   if(route.view==="admin-tracking-detail") return hasStaffAccess(roles,staffAccess.tracking);
   if(route.view==="dispatch-batch") return hasStaffAccess(roles,staffAccess.dispatch);
   if(route.view==="staff-report") return hasStaffAccess(roles,[...staffAccess.reportEditing,"support","inspector"]);

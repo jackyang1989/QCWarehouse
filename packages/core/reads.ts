@@ -1164,8 +1164,17 @@ async function inspectionTemplateRows(db:DB,id?:string) {
       where $1::uuid is null or t.template_key=(select selected.template_key from template_versions selected where selected.id=$1)
       order by (t.id=$1) desc nulls last,t.published_at desc nulls first,t.template_key,t.version desc limit 100`,[id??null])).rows;
 }
+export async function inspectionTemplateList(db:DB,actor:Actor) {
+  role(actor,...staffAccess.inspectionTemplates);
+  const templates=await inspectionTemplateRows(db);
+  const categories=(await db.query("select id,slug,labels from categories order by slug")).rows;
+  const services=(await db.query("select id,code,labels from service_types order by code")).rows;
+  const allCapabilities=(await db.query("select id,code,method,approval,approved_by,revoked_at from capabilities order by code")).rows;
+  return {templates,categories,services,allCapabilities,capabilities:allCapabilities.filter(c=>c.approved_by&&!c.revoked_at)};
+}
+
 export async function inspectionTemplateReview(db:DB,actor:Actor,versionId:string) {
-  role(actor,...staffAccess.templates);
+  role(actor,...staffAccess.inspectionTemplates);
   const rows=await inspectionTemplateRows(db,versionId);
   guard(rows[0]?.id===versionId.toLowerCase(),"NOT_FOUND","This template version is unavailable.",404);
   return {template:rows[0],versions:rows.slice(1)};

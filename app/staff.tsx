@@ -2178,7 +2178,9 @@ export function AdminDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:b
 function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;demo?:boolean}) {
   const templateId = path.match(/^\/admin\/templates\/([a-f0-9-]{36})$/i)?.[1]?.toLowerCase();
   const templateReview = useLoad(templateId?`/staff/admin/templates/${templateId}`:null);
-  const {data:deskData,error,reload}=useLoad(templateId?null:"/staff/admin/desk"),terms=useLoad(templateId?null:"/public/terms");
+  const isTemplateList=path==="/admin/templates";
+  const {data:deskData,error,reload}=useLoad(templateId?null:isTemplateList?"/staff/admin/templates":"/staff/admin/desk");
+  const terms=useLoad(templateId||isTemplateList?null:"/public/terms");
   const [configTab,setConfigTab]=useState<"addresses"|"quote_policy"|"calendar"|"inventory">("addresses");
   const [catalogTab,setCatalogTab]=useState<"categories"|"offers">("categories");
   const [previewLegal,setPreviewLegal]=useState<Row|null>(null);
@@ -2189,7 +2191,7 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
   const [translatingCategory,setTranslatingCategory]=useState<Row|null>(null);
   const [drawer,setDrawer]=useState<StaffObjectTarget|null>(null);
 
-  if(templateId&&templateReview.error)return <section className="panel"><ErrorBlock error={templateReview.error}/><Link href="/admin/settings">返回模板工作台 · Back to templates</Link></section>;
+  if(templateId&&templateReview.error)return <section className="panel"><ErrorBlock error={templateReview.error}/><Link href="/admin/templates">返回模板工作台 · Back to templates</Link></section>;
   if(!templateId&&error)return <ErrorBlock error={error}/>;
   if(templateId ? !templateReview.data : !deskData)return <p role="status">正在加载 · Loading…</p>;
   const data:Row=deskData??{};
@@ -2591,7 +2593,7 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
           id="template-detail-workbench"
           title={`检查模板全宽审阅与版本对比工作台 · ${previewTemplate.template_key} v${previewTemplate.version}`}
           subtitle={`适用类目：${previewTemplate.category_label??"—"} · 服务类型：${previewTemplate.service_label??"—"} · 绑定检验能力：${(previewTemplate.capability_codes??[]).join("、")||"无"} · 已关联订单：${previewTemplate.order_count??0} 单`}
-          badge={supportsLinkedReview?<Link className="button sm" href={superAdmin?"/admin/templates":"/admin/settings"}>返回版本仓库 · Back to versions</Link>:<button type="button" className="button sm" onClick={()=>setPreviewTemplate(null)}>收起模板审阅 ✕</button>}
+          badge={supportsLinkedReview?<Link className="button sm" href="/admin/templates">返回版本仓库 · Back to versions</Link>:<button type="button" className="button sm" onClick={()=>setPreviewTemplate(null)}>收起模板审阅 ✕</button>}
         >
           <div className="row between flexwrap" style={{marginBottom:12,gap:10}}>
             <div className="actions">

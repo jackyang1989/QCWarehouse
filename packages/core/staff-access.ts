@@ -3,6 +3,7 @@ export const staffAccess = {
   orders: ["super_admin","support"],
   finance: ["super_admin","finance"],
   templates: ["super_admin","template_admin"],
+  inspectionTemplates: ["super_admin","template_admin","reviewer"],
   intake: ["receiver","warehouse_admin","super_admin"],
   locations: ["super_admin"],
   inspection: ["inspector","reviewer","super_admin"],
