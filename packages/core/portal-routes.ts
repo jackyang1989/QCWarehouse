@@ -106,6 +106,7 @@ export function staffTabs(area:"admin"|"warehouse",roles:readonly string[],permi
 
 export function canOpenStaffPage(path:string,route:PortalRoute,roles:readonly string[],permissions?:readonly string[]) {
   if(route.area!=="admin"&&route.area!=="warehouse") return false;
+  if(path==="/wh/queue"&&route.view==="warehouse") return hasStaffAccess(roles,warehouseInspectionQueue);
   if(path==="/admin/integrations/ocr"&&hasOcrPagePermission(permissions)) return true;
   if(route.view==="staff-notifications") return hasStaffAccess(roles,["receiver","inspector","reviewer","warehouse_admin","support","super_admin","template_admin","finance"]);
   if(route.view==="task"||route.view==="order-inspect"||route.view==="warehouse-compare"||route.view==="warehouse-compare-task") return hasStaffAccess(roles,["inspector","reviewer","warehouse_admin","super_admin"]);
@@ -162,6 +163,7 @@ const fixed = new Map<string,PortalRoute>();
 for(const [paths,route] of [
   [customerTabs.map(([path])=>path),{area:"customer",view:"customer"}],
   [warehouseTabs.map(([path])=>path),{area:"warehouse",view:"warehouse"}],
+  [["/wh/queue"],{area:"warehouse",view:"warehouse"}],
   [adminTabs.map(([path])=>path),{area:"admin",view:"admin"}],
   [["/catalog","/categories","/pricing",...Object.keys(servicePages)],{area:"public",view:"catalog"}],
   [["/shipping-calculator"],{area:"public",view:"public-shipping-calculator"}],

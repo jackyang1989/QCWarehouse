@@ -160,16 +160,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
     }
   }, [activeViewKey, diagramViews]);
 
-  const writable = Boolean(
-    data &&
-      data.state === "IN_PROGRESS" &&
-      (data.assignee_id === actor.id || actor.roles?.includes("super_admin") || actor.roles?.includes("warehouse_admin")),
-  );
-  const canStart = Boolean(
-    data &&
-      data.state === "READY" &&
-      (actor.roles?.includes("inspector") || actor.roles?.includes("super_admin")),
-  );
+  const paidScopeBlocked = data?.line_attributes?.paid_scope_blocked?.some((code:string) => data.compiled_modules?.includes(code));
+  const writable = Boolean(data?.can_resume && !paidScopeBlocked && actor.roles?.includes("inspector"));
+  const canStart = Boolean(data?.can_claim && actor.roles?.includes("inspector"));
 
   const focusRightCheck = useCallback((pointId: string, checkKey?: string | null) => {
     setSelectedPointId(pointId);
@@ -198,7 +191,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
 
   const persistAutosavePayload = useCallback(
     async (resultsPayload: Array<Record<string, unknown>>, cameraPresetOverride?: string | null) => {
-      if (!data) return;
+      if (!data || !writable) return;
       const currentQueue = readOfflineQueue(storageKey);
       const nextSeq = Math.max(currentQueue.next_seq, Number(data.last_sync_client_seq ?? 0) + 1);
       const item: OfflineQueueItem = {
@@ -235,11 +228,11 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         setSaveError("网络或服务端暂不可用，测量草稿已暂存本地队列，联网后点击同步即可按序幂等补传。");
       }
     },
-    [data, id, reload, storageKey],
+    [data, id, reload, storageKey, writable],
   );
 
   const flushOfflineQueue = useCallback(async () => {
-    if (!data) return;
+    if (!data || !writable) return;
     const queue = readOfflineQueue(storageKey);
     if (queue.pending.length === 0) return;
     let currentRev = Number(data.revision);
@@ -265,7 +258,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
     setOfflineStore(nextStore);
     if (remaining.length === 0) setStatusMessage("离线队列已全部幂等同步完成。");
     reload();
-  }, [data, id, reload, storageKey]);
+  }, [data, id, reload, storageKey, writable]);
 
   if (error) return <ErrorBlock error={error} />;
   if (!data) return <div className="panel">正在加载专业三栏质检台…</div>;
@@ -403,7 +396,6 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
     pending: 0,
     retry_required: 0,
   };
-  const paidScopeBlocked = data.line_attributes?.paid_scope_blocked?.some((code:string) => data.compiled_modules?.includes(code));
   const canReviewScope = actor?.roles?.some((role:string) => ["warehouse_admin","reviewer","super_admin"].includes(role));
   const declared = data.declared_fields;
   const scopedModules: Row[] = Array.isArray(data.line_attributes?.module_coverages)
@@ -447,20 +439,32 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
           {canStart && !paidScopeBlocked && (
             <Action
               primary
-              run={async () => {
-                await request(`/staff/inspection-tasks/${id}/start`, "POST", { revision: Number(data.revision) });
-                reload();
+              idempotent
+              onSettled={reload}
+              run={async key => {
+                await request(`/staff/inspection-tasks/${id}/start`, "POST", { revision: Number(data.revision) }, key);
               }}
             >
               领取并开始质检
             </Action>
           )}
+          <Link className="button" href="/wh/queue">{locale==="zh-CN"?"返回检查队列":"Inspection queue"}</Link>
           <Link className="button" href={`/wh/orders/${data.public_no}/inspect`}>
             同单任务调度视图
           </Link>
         </div>
       </div>
 
+      {!writable&&!canStart&&<div className="notice" role="status">
+        {locale==="zh-CN"?"检查结果只读":"Inspection results are read-only"}
+        {data.assigned_elsewhere&&` · ${locale==="zh-CN"?"已由他人领取":"Assigned to another inspector"} ${data.assignee_name??""}`}
+        {data.paused&&` · ${locale==="zh-CN"?"派工暂停、交接或关闭":"Dispatch paused, handing over or closed"} ${data.pause_reason??""}`}
+        {data.order_blocks?.length>0&&` · ${data.order_blocks.join(" / ")}`}
+        {data.blocked&&!data.order_blocks?.length&&!data.paused&&` · ${data.order_state}`}
+      </div>}
+      {(data.skill_ready===false||data.calibration_ready===false)&&<p className="notice warning">
+        {locale==="zh-CN"?"本批次编译时资质或设备校准未齐。正式现场开工前须核实，不得将任务领取当作资质批准。":"Batch qualifications or calibration were incomplete at compilation. Claiming does not approve on-site work."}
+      </p>}
       {paidScopeBlocked && <p role="alert" className="notice warning">{locale === "zh-CN"
         ? "已付范围缺少原始凭证，暂停质检。请仓管核查原单，由另一位复核人审批。"
         : "Original paid scope is missing. Warehouse and independent review are required before inspection."}</p>}

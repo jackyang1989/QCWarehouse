@@ -13,6 +13,8 @@ import { effectiveDispatchCharge, pendingDispatchQuote, pendingStorageQuote, ren
 import { inspectionPaymentForOrder, isProviderDisputeClosed } from "./payments";
 import { quotePolicy } from "./quote-policy";
 import { itemInspectionStageSql } from "./inspection-stage";
+import { resolveScopedWarehouses } from "./label-templates";
+import { inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
 import { orderOperationNotes } from "./order-operation-notes";
 import { effectiveLaunchMode } from "./operations";
 import { getSiteMaintenanceNotice } from "./global-config-inventory";
@@ -1055,11 +1057,6 @@ export async function warehouseDesk(db:DB,actor:Actor) {
     ${canReceive?"(select count(*)::int from packages where state='quarantined')":"0::int"} quarantined_packages_count,
     ${canReceive?"(select count(*)::int from reference_samples where state='pending_safe_storage')":"0::int"} pending_reference_count,
     ${canReceive?"(select count(*)::int from stocktakes where state in ('in_progress','submitted'))":"0::int"} active_stocktakes_count,
-    ${canInspect?"(select count(*)::int from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id where t.state='READY' and o.state in ('queued','inspecting'))":"0::int"} ready_task_count,
-    ${canInspect?"(select count(*)::int from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id where t.state='IN_PROGRESS' and o.state in ('queued','inspecting'))":"0::int"} in_progress_task_count,
-    ${canInspect?"(select count(*)::int from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id where t.state='IN_PROGRESS' and o.state='inspecting' and exists(select 1 from reports r join report_versions rv on rv.report_id=r.id where r.order_id=o.id and rv.state='draft' and rv.reviewed_at is not null))":"0::int"} returned_task_count,
-    ${canInspect?"(select count(*)::int from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id where t.state in ('READY','IN_PROGRESS','SUBMITTED') and o.state in ('queued','inspecting','qa_review'))":"0::int"} total_active_task_count,
-    ${canInspect?"(select count(*)::int from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id where t.state in ('READY','IN_PROGRESS','SUBMITTED') and o.state in ('queued','inspecting','qa_review') and o.sla_due_at is not null and o.sla_due_at<=now())":"0::int"} overdue_task_count,
     ${canReview?"(select count(*)::int from report_versions where state='submitted')":"0::int"} pending_qa_count,
     ${canShip?"(select count(*)::int from dispatch_batches where state in ('confirmed','quoted','paid'))":"0::int"} actionable_dispatch_count`);
   const packages=canReceive?(await db.query(`select p.id,p.code,p.state,p.org_id,p.revision,p.received_quantity,p.received_at,p.weight_g,p.condition_note,
@@ -1088,33 +1085,48 @@ export async function warehouseDesk(db:DB,actor:Actor) {
     left join orders o on o.id=ol.order_id
     where w.custody_state in ('received','stored') order by w.received_at desc limit 400`)).rows:[];
   const locations=canReceive?(await db.query(activeLocations)).rows:[];
-  const tasks=canInspect?(await db.query(`select t.id,t.state,t.revision,t.assignee_id,au.display_name assignee_name,l.order_id,o.public_no,o.state order_state,o.sla_due_at,o.samples_ready_at,
+  const tasks:Record<string,any>[]=canInspect?(await db.query(`select t.id,t.state,t.revision,coalesce(t.assignee_id,dwi.current_assignee_id) assignee_id,
+    au.display_name assignee_name,l.order_id,o.public_no,o.state order_state,o.samples_ready_at,t.carton_package_id,
+    task_scope.warehouse_id,wh.warehouse_code,t.required_skill_code,t.required_device_roles,t.compiled_modules,
+    ${queueStateSql},
     l.id order_line_id, o.commerce_cart_id,t.compiled_batch_id,ctb.is_partial_batch,ctb.batch_code,
     (l.attributes ? 'commercial_photos' OR EXISTS(
       SELECT 1 FROM inspection_tasks other WHERE other.order_line_id=l.id AND other.state<>'VOID' AND other.carton_package_id IS NOT NULL
     )) requires_whole_line,
     EXISTS(SELECT 1 FROM report_business_reports br WHERE br.order_line_id=l.id AND br.org_id=o.org_id) has_report,
     o.customer_notes,
-    (o.sla_due_at is not null and o.sla_due_at<=now()) sla_overdue,
-    so.title,st.code service,c.labels category_labels,w.id item_id,w.code item_code,sl.code location_code,p.code package_code,e.declared_fields,
+    so.title,st.code service,c.labels category_labels,w.id item_id,coalesce(w.code,carton.code) item_code,
+    sl.code location_code,coalesce(p.code,carton.code) package_code,e.declared_fields,
     (select crp.receiving_code from customer_receiving_profiles crp where crp.org_id=o.org_id limit 1) receiving_code,
     ((l.attributes->'tolerances' is not null and jsonb_typeof(l.attributes->'tolerances') in ('object','array') and l.attributes->'tolerances'<>'{}'::jsonb and l.attributes->'tolerances'<>'[]'::jsonb)
       or (l.options ? 'tolerances' and jsonb_typeof(l.options->'tolerances') in ('object','array'))) has_tolerances,
-    (select coalesce(array_agg(ob.reason order by ob.opened_at),'{}'::text[]) from order_blocks ob where ob.order_id=o.id and ob.resolved_at is null) order_blocks,
     case when t.state='IN_PROGRESS' then (
       select ae.after->>'reason' from reports r join report_versions rv on rv.report_id=r.id
       join audit_events ae on ae.entity_id=rv.id and ae.entity_type='report_versions' and ae.action='return_report'
       where r.order_id=o.id and rv.state='draft' order by rv.version desc limit 1
     ) end returned_reason
     from inspection_tasks t join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id
-    left join users au on au.id=t.assignee_id
+    ${inspectionWarehouseJoin()}
+    left join warehouses wh on wh.id=task_scope.warehouse_id
+    left join dispatch_work_items dwi on dwi.inspection_task_id=t.id
+    left join users au on au.id=coalesce(t.assignee_id,dwi.current_assignee_id)
+    left join packages carton on carton.id=t.carton_package_id
     left join compiled_task_batches ctb on ctb.id=t.compiled_batch_id and ctb.org_id=o.org_id
     join service_offers so on so.id=l.offer_id join service_types st on st.id=so.service_type_id
     join categories c on c.id=l.category_id
     left join order_line_item_links a on a.id=t.assignment_id left join expected_items e on e.id=a.expected_item_id
     left join warehouse_items w on w.id=a.item_id left join storage_locations sl on sl.id=w.location_id left join packages p on p.id=w.package_id
-    where t.state in ('READY','IN_PROGRESS','SUBMITTED') and o.state in ('queued','inspecting','qa_review')
-    order by o.sla_due_at asc nulls last,o.samples_ready_at asc nulls last,o.created_at asc,t.id asc limit 400`)).rows:[];
+    where t.state in ('READY','IN_PROGRESS','SUBMITTED') and ${inspectionWarehouseAllowed("$1")}
+      and (o.state in ('queued','inspecting','qa_review','on_hold')
+        or (t.carton_package_id is not null and o.state in ('awaiting_samples','samples_ready')))
+    order by ${queueOrderSql}`,[await resolveScopedWarehouses(db,actor)])).rows.map(task=>({...task,...queueAction(task,actor)})):[];
+  Object.assign(metrics,{
+    ready_task_count:tasks.filter(t=>t.state==="READY"&&!t.assignee_id&&!t.blocked).length,
+    in_progress_task_count:tasks.filter(t=>t.state==="IN_PROGRESS").length,
+    returned_task_count:tasks.filter(t=>t.returned_reason).length,
+    total_active_task_count:tasks.length,
+    overdue_task_count:tasks.filter(t=>t.sla_overdue).length,
+  });
   const reports=canReview?(await db.query(`select v.id,v.version,v.state,v.revision,v.snapshot,v.amend_reason,v.created_by,
     v.created_at submitted_at,r.published_version,o.id order_id,o.public_no,o.sla_due_at,cu.display_name created_by_name,
     (select crp.receiving_code from customer_receiving_profiles crp where crp.org_id=o.org_id limit 1) receiving_code,

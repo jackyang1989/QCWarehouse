@@ -4,35 +4,13 @@ import { verifySemanticFactIntegrity } from "./ai-semantic-guard";
 import { enqueueTranslationJob } from "./ai-translation-service";
 import { audit, code, guard, one, revision, role, uuid, type Actor } from "./common";
 import { assertAllowedWording, recordResults, taskDetail } from "./inspection";
-import { assertWarehouseAccess } from "./label-templates";
+import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
+import { inspectionTaskWarehouse, inspectionWarehouseAllowed, inspectionWarehouseJoin } from "./inspection-queue";
 import { requireStaffPermission } from "./rbac-admin";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export async function resolveTaskWarehouseId(db: DB, taskId: string): Promise<string | null> {
-  const row = (
-    await db.query<{ warehouse_id: string | null }>(
-      `SELECT CASE WHEN t.carton_package_id IS NOT NULL THEN t.warehouse_id ELSE COALESCE(sl.warehouse_id, sl_pkg.warehouse_id, osc.warehouse_id) END AS warehouse_id
-       FROM inspection_tasks t
-       JOIN order_lines l ON l.id = t.order_line_id
-       LEFT JOIN order_line_item_links a ON a.id = t.assignment_id
-       LEFT JOIN warehouse_items w ON w.id = a.item_id
-       LEFT JOIN storage_locations sl ON sl.id = w.location_id
-       LEFT JOIN packages pkg ON pkg.id = w.package_id
-       LEFT JOIN storage_locations sl_pkg ON sl_pkg.id = pkg.location_id
-       LEFT JOIN LATERAL (
-         SELECT warehouse_id
-         FROM order_sla_commitments
-         WHERE order_id = l.order_id AND warehouse_id IS NOT NULL
-         ORDER BY created_at DESC
-         LIMIT 1
-       ) osc ON true
-       WHERE t.id = $1`,
-      [taskId],
-    )
-  ).rows[0];
-  return row?.warehouse_id ?? null;
-}
+export const resolveTaskWarehouseId = inspectionTaskWarehouse;
 
 export async function resolveOrderWarehouseIds(db: DB, orderId: string): Promise<string[]> {
   const res = await db.query<{ warehouse_id: string }>(
@@ -128,8 +106,7 @@ export async function autosaveWorkbenchMeasurements(
      FOR UPDATE`,
     [taskId],
   );
-  const warehouseId = await resolveTaskWarehouseId(db, taskId);
-  await assertWarehouseAccess(db, actor, warehouseId);
+  await resolveTaskWarehouseId(db, taskId, actor);
   guard(
     !taskMeta.assignee_id || taskMeta.assignee_id === actor.id || actor.roles.includes("super_admin") || actor.roles.includes("warehouse_admin"),
     "TASK_ASSIGNED_TO_OTHER",
@@ -230,8 +207,7 @@ export async function selectTaskCameraPreset(
     `SELECT id, state, assignee_id FROM inspection_tasks WHERE id = $1 FOR UPDATE`,
     [taskId],
   );
-  const warehouseId = await resolveTaskWarehouseId(db, taskId);
-  await assertWarehouseAccess(db, actor, warehouseId);
+  await resolveTaskWarehouseId(db, taskId, actor);
   guard(
     !taskMeta.assignee_id || taskMeta.assignee_id === actor.id || actor.roles.includes("super_admin") || actor.roles.includes("warehouse_admin"),
     "TASK_ASSIGNED_TO_OTHER",
@@ -302,8 +278,7 @@ export async function translateInspectionFindingNote(
      FOR UPDATE OF r`,
     [resultId, taskId],
   );
-  const warehouseId = await resolveTaskWarehouseId(db, taskId);
-  await assertWarehouseAccess(db, actor, warehouseId);
+  await resolveTaskWarehouseId(db, taskId, actor);
   guard(
     !row.assignee_id ||
       row.assignee_id === actor.id ||
@@ -693,8 +668,7 @@ export async function reportTaskWorkbenchException(
      FOR UPDATE OF t`,
     [taskId],
   );
-  const warehouseId = await resolveTaskWarehouseId(db, taskId);
-  await assertWarehouseAccess(db, actor, warehouseId);
+  const warehouseId = await resolveTaskWarehouseId(db, taskId, actor);
   guard(
     !taskMeta.assignee_id ||
       taskMeta.assignee_id === actor.id ||
@@ -814,7 +788,8 @@ export async function resolveTaskWorkbenchException(
     `SELECT * FROM inspection_task_exceptions WHERE id = $1 AND task_id = $2 FOR UPDATE`,
     [exceptionId, taskId],
   );
-  await assertWarehouseAccess(db, actor, (exc.warehouse_id as string | null) ?? (await resolveTaskWarehouseId(db, taskId)));
+  await resolveTaskWarehouseId(db, taskId, actor);
+  await assertWarehouseAccess(db, actor, exc.warehouse_id as string | null);
   guard(exc.status !== "resolved", "EXCEPTION_ALREADY_RESOLVED", "This workbench exception is already resolved.", 409);
 
   const updated = await one<Record<string, unknown>>(
@@ -856,6 +831,12 @@ export async function getOrderInspectionWorkbenchIndex(db: DB, actor: Actor, ord
     [orderIdOrNo],
   );
 
+  const allowed = await resolveScopedWarehouses(db, actor);
+  const unsafe = await db.query(`SELECT 1 FROM inspection_tasks t
+    JOIN order_lines l ON l.id=t.order_line_id ${inspectionWarehouseJoin()}
+    WHERE l.order_id=$1 AND t.state<>'VOID' AND ${inspectionWarehouseAllowed("$2")} IS NOT TRUE LIMIT 1`,
+    [orderRow.id, allowed]);
+  guard(!unsafe.rowCount, "WAREHOUSE_SCOPE_DENIED", "The entire order must be within your warehouse scope.", 403);
   const warehouseIds = await resolveOrderWarehouseIds(db, orderRow.id);
   for (const wid of warehouseIds) {
     await assertWarehouseAccess(db, actor, wid);

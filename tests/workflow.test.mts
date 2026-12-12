@@ -4707,7 +4707,23 @@ test("inspection workbench: SLA queue, scan switching, multi-component suit, ret
   assert.equal(lookup1.item_code,suitCode1);
   assert.equal(lookup2.item_code,suitCode2);
 
+  // PAGE-H08: a real hold blocks both the queue action and direct claim. Supervisors stay read-only.
   const taskId=lookup1.task_id as string;
+  const queueRow=async (client:Client,id:string)=>(await client.fetch("/staff/desk")).tasks.find(row=>row.id===id);
+  const beforeClaim=await queueRow(inspector,taskId);
+  assert.equal(beforeClaim.can_claim,true);
+  assert.equal(beforeClaim.can_resume,false);
+  assert.equal(typeof beforeClaim.sla_remaining_minutes,"number");
+  assert.equal((await queueRow(reviewer,taskId)).can_claim,false);
+  await reviewer.fetch(`/staff/inspection-tasks/${taskId}/start`,{revision:lookup1.revision},"POST",403);
+  await receiving.fetch(`/staff/orders/${suitOrder.id}/hold`,{reason:"Check workbench readiness before inspection"});
+  const blocked=await queueRow(inspector,taskId);
+  assert.equal(blocked.blocked,true);
+  assert.equal(blocked.can_claim,false);
+  assert(blocked.order_blocks.length>0||blocked.order_state==="on_hold");
+  await inspector.fetch(`/staff/inspection-tasks/${taskId}/start`,{revision:lookup1.revision},"POST",409);
+  await receiving.fetch(`/staff/orders/${suitOrder.id}/resume`,{reason:"Ready to inspect"});
+  assert.equal((await queueRow(inspector,taskId)).can_claim,true);
   const started=await inspector.fetch(`/staff/inspection-tasks/${taskId}/start`,{revision:lookup1.revision});
   assert.equal(started.state,"IN_PROGRESS");
 
@@ -4844,6 +4860,40 @@ test("inspection workbench: SLA queue, scan switching, multi-component suit, ret
 
   const submittedTask=await inspector.fetch(`/staff/inspection-tasks/${taskId}/submit`,{revision:taskRev});
   assert.equal(submittedTask.state,"SUBMITTED");
+
+  // Two distinct active inspectors submit the same second task revision at once.
+  const secondId=randomUUID(),secondEmail=`queue-${secondId}@qcw.test`;
+  await pool.query("insert into users(id,display_name,locale,status) values($1,'Queue Inspector','zh-CN','active')",[secondId]);
+  await pool.query("insert into user_emails(user_id,original_email,normalized_email,verified_at,is_primary,login_enabled) values($1,$2::text,($2::text)::citext,now(),true,true)",[secondId,secondEmail]);
+  await pool.query(`insert into auth_identities(user_id,email_id,provider,issuer,subject,status,linked_at)
+    select user_id,id,'email_otp','qcwarehouse',id::text,'active',now() from user_emails where user_id=$1`,[secondId]);
+  await pool.query("insert into staff_roles(user_id,role) values($1,'inspector')",[secondId]);
+  const second=new Client();
+  assert.equal((await second.login(secondEmail)).kind,"staff");
+  const actors=[inspector,second];
+  const path=`/staff/inspection-tasks/${lookup2.task_id}`;
+  const claims=await Promise.allSettled(actors.map(a=>a.fetch(path+"/start",{revision:lookup2.revision})));
+  const winnerIndex=claims.findIndex(r=>r.status==="fulfilled");
+  assert.equal(claims.filter(r=>r.status==="fulfilled").length,1);
+  const denied=claims[1-winnerIndex];
+  assert(denied.status==="rejected"&&denied.reason instanceof assert.AssertionError);
+  assert.equal(denied.reason.actual,409);
+  assert.match(denied.reason.message,/VERSION_CONFLICT/);
+  const winner=actors[winnerIndex],loser=actors[1-winnerIndex];
+  const winnerRow=await queueRow(winner,lookup2.task_id);
+  assert.equal(winnerRow.can_resume,true);
+  assert.equal(winnerRow.can_claim,false);
+  const loserRow=await queueRow(loser,lookup2.task_id);
+  assert.equal(loserRow.assigned_elsewhere,true);
+  assert.equal(loserRow.can_resume,false);
+  assert.equal(loserRow.can_claim,false);
+  assert.equal((await loser.fetch(path)).can_resume,false);
+  assert.equal((await reviewer.fetch(path)).can_resume,false);
+  const continued=await winner.fetch(path);
+  assert.equal(continued.can_resume,true);
+  assert.equal(continued.revision,lookup2.revision+1);
+  assert.equal(continued.assignee_id,winnerRow.assignee_id);
+  assert.equal((await winner.fetch(`/staff/orders/${suitOrder.public_no}/inspection`)).recommended_task_id,lookup2.task_id);
 });
 
 test("report review, wording guard, English translation review, comparison diffs, tolerance display, PDF retry recovery, and report dispute case (TASK-076 to TASK-085, TASK-161)",async()=>{

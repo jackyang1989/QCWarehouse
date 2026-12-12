@@ -89,7 +89,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
   const [sampleTab,setSampleTab]=useState<"all"|"pending"|"identified"|"mismatch">("all");
   const [samplePage,setSamplePage]=useState(1);
   const [queueSearch,setQueueSearch]=useState("");
-  const [queueFilter,setQueueFilter]=useState<"all"|"mine"|"unclaimed"|"others"|"returned"|"overdue"|"SUBMITTED">("all");
+  const [queueFilter,setQueueFilter]=useState<"all"|"mine"|"unclaimed"|"others"|"returned"|"overdue"|"blocked"|"SUBMITTED">("all");
   const [batchPrintResult,setBatchPrintResult]=useState<{print_id:string;pdf_url:string;preview_png_url:string;codes:string[]}>();
   const [batchVerifyResult,setBatchVerifyResult]=useState<{verified:boolean;verified_count:number}>();
   const [discrepancyResult,setDiscrepancyResult]=useState<Row>();
@@ -155,20 +155,50 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
   const selectItem=(code:string)=>{setItemCode(code);itemDetail.reload();};
   const locations=options(data.locations);
   const carrierOptions=(carriers.data?.carriers??[]).map((c:Row)=>({id:c.code,label:c.labels["zh-CN"]??c.labels.en}));
-  const current=path.split("/")[2]??"overview";
+  const current=path==="/wh/queue"?"inspection":path.split("/")[2]??"overview";
   const qLower=queueSearch.trim().toLowerCase();
   const filteredTasks=(data.tasks??[]).filter((t:Row)=>{
     if(queueFilter==="mine"&&t.assignee_id!==actor.id) return false;
-    if(queueFilter==="unclaimed"&&(t.assignee_id||t.state!=="READY")) return false;
+    if(queueFilter==="unclaimed"&&(t.assignee_id||t.state!=="READY"||t.blocked)) return false;
+    if(queueFilter==="blocked"&&!t.blocked) return false;
     if(queueFilter==="others"&&(!t.assignee_id||t.assignee_id===actor.id)) return false;
     if(queueFilter==="returned"&&!t.returned_reason) return false;
     if(queueFilter==="overdue"&&!t.sla_overdue) return false;
     if(queueFilter==="SUBMITTED"&&t.state!=="SUBMITTED") return false;
     if(!qLower) return true;
     const df=t.declared_fields??{};
-    return [t.public_no,t.item_code,t.receiving_code,t.assignee_name,df.name,df.sku_code,df.sample_code,t.location_code].some(v=>String(v??"").toLowerCase().includes(qLower));
+    return [t.public_no,t.item_code,t.receiving_code,t.assignee_name,df.name,df.sku_code,df.sample_code,t.location_code,t.warehouse_code,
+      t.batch_code,t.package_code,t.service,t.title?.["zh-CN"],t.title?.en,t.category_labels?.["zh-CN"],t.category_labels?.en,...(t.compiled_modules??[])].some(v=>String(v??"").toLowerCase().includes(qLower));
   });
   const groups=Object.values(filteredTasks.reduce((g:Record<string,Row[]>,t:Row)=>{(g[t.order_id]??=[]).push(t);return g;},{})) as Row[][];
+  const taskAction=(task:Row)=>{
+    const href="/wh/task/"+task.id;
+    return <div className="cell-stack" key={task.id}>
+      {canInspect&&task.can_claim&&<Action primary sm idempotent onSettled={reload} run={async key=>{
+        await request("/staff/inspection-tasks/"+task.id+"/start","POST",{revision:task.revision},key);
+        location.assign(href);
+      }}>{copy("Claim and start","领取并开始")}</Action>}
+      <Link className={"button sm"+(task.can_resume?" primary":"")} href={href}>
+        {task.can_resume?copy("Continue inspection","继续检查"):task.can_claim?copy("View details","查看详情"):copy("Read only","只读查看")}
+      </Link>
+    </div>;
+  };
+  const taskStatus=(task:Row)=><div className="cell-stack" key="status">
+    {task.assigned_elsewhere&&<small>{copy("Assigned to","已由他人领取：")} {task.assignee_name??copy("another inspector","其他检查员")}</small>}
+    {task.returned_reason&&<small className="bad">{copy("QA returned: ","QA退回：")}{task.returned_reason}</small>}
+    {task.paused&&<small className="bad">{task.dispatch_status==="handover_pending"?copy("Handover pending","交接待接收"):copy("Dispatch unavailable","派工暂停或关闭")}{task.pause_reason&&` · ${task.pause_reason}`}</small>}
+    {task.order_blocks?.length>0&&<small className="bad">{copy("Order blocked: ","订单受阻：")}{task.order_blocks.join("；")}</small>}
+    {task.blocked&&!task.order_blocks?.length&&!task.paused&&<small>{copy("Order status: ","当前订单状态：")}{label(task.order_state)}</small>}
+    {(task.skill_ready===false||task.calibration_ready===false)&&<small className="bad">{copy("Check batch qualifications before on-site work: ","现场开工前须补核批次条件：")}{[task.skill_ready===false?copy("certification","技能资质"):null,task.calibration_ready===false?copy("equipment calibration","设备校准"):null].filter(Boolean).join(" / ")}</small>}
+  </div>;
+  const deadline=(task:Row)=>{
+    if(task.batch_sla_paused_at) return copy("Batch clock paused","批次计时已暂停");
+    if(!task.sla_due_at||task.sla_remaining_minutes==null) return copy("No SLA deadline yet","尚未确定 SLA");
+    const mins=Math.abs(Number(task.sla_remaining_minutes));
+    return <span className={task.sla_overdue?"bad":"muted"}>
+      {task.sla_overdue?copy("Overdue ","已超时 "):copy("Time left ","剩余 ")}{Math.floor(mins/60)}h {mins%60}m · {stamp(task.sla_due_at)}
+    </span>;
+  };
   const heading={
     overview:[copy("Warehouse overview","仓库总览"),copy("View the receiving, inspection and dispatch work assigned to your role.","查看本岗位的收货、质检与出库待办。")],
     intake:["收货入库","快递公司签收不等于 QC Warehouse 仓库实收。记录外箱、开箱照片与逐件实物后才能确认。"],
@@ -240,7 +270,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
         {task.returned_reason&&<small className="bad">已退回补正</small>}
         {(task.order_blocks?.length??0)>0&&<small className="bad">阻塞：{task.order_blocks.join("；")}</small>}
       </div>,
-      <Link className={"button sm"+(canInspect?" primary":"")} href={"/wh/task/"+task.id}>{canInspect?(task.state==="READY"?"领取并检查":"进入检查"):"只读查看"}</Link>,
+      taskAction(task),
     ]):[]),
     ...(canReview?data.reports.slice(0,3).map((rep:Row):[ReactNode,ReactNode,ReactNode,ReactNode,ReactNode]=>[
       <div className="cell-stack">
@@ -757,7 +787,8 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
       </Panel>
     </>}
     {current==="inspection"&&<>
-      <Panel title="待处理任务队列" subtitle="按本人负责/待认领/QA退回/超时筛选，按订单汇总派工。">
+      <Panel title="待处理任务队列" subtitle="按批次 SLA 截止时间排序，同一时限优先处理优先级高的任务。可按仓库、批次、订单、实物、服务及执行人检索。">
+        <Action run={async()=>reload()}>{copy("Refresh queue and deadlines","刷新队列与剩余时间")}</Action>
         <Form inline label="扫码定位任务" run={async f=>{
           const hit=await request("/staff/inspection-tasks/lookup?"+new URLSearchParams({code:text(f,"scan_code")}));
           location.assign("/wh/task/"+hit.task_id);
@@ -771,6 +802,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
               ["all","全部"] as const,
               ...(canInspect?([["mine","我负责的"],["unclaimed","待领取"]] as const):([["unclaimed","待领取"]] as const)),
               ["others","他人负责"] as const,
+              ["blocked","受阻或暂停"] as const,
               ["returned",`QA退回 (${m.returned_task_count??0})`] as const,
               ["overdue",`SLA超时 (${m.overdue_task_count??0})`] as const,
               ["SUBMITTED","待汇总/复核"] as const,
@@ -789,7 +821,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
             <div className="actions">
               {ts[0].has_tolerances&&<Tag tone="blue">含客户公差设定</Tag>}
               <Tag>{label(ts[0].order_state)}</Tag>
-              <span>{ts[0].sla_overdue?<Tag tone="red">SLA 已超时</Tag>:<span className="muted small">SLA 截止：{stamp(ts[0].sla_due_at)}</span>}</span>
+              <span className="small">{copy("Next SLA: ","最早 SLA：")}{deadline(ts[0])}</span>
             </div>
           </div>
           <Table headers={["物件 / 库位","品名 / 规格","服务","执行人 / 状态","退回意见 / 阻塞","操作"]} rows={ts.map(t=>[
@@ -801,13 +833,17 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
               <span>{t.declared_fields?.name||t.declared_fields?.sku_code||t.declared_fields?.sample_code||"—"}</span>
               {(t.declared_fields?.color_declared||t.declared_fields?.size_label)&&<small className="muted">{[t.declared_fields?.color_declared,t.declared_fields?.size_label].filter(Boolean).join(" / ")}</small>}
             </div>,
-            t.title["zh-CN"],
+            <div key="service" className="cell-stack">
+              <span>{t.title?.["zh-CN"]??t.service}</span>
+              <small>{[t.warehouse_code,t.batch_code].filter(Boolean).join(" · ")}</small>
+              <small>{deadline(t)}</small>
+            </div>,
             <div key="s" className="cell-stack">
               <Tag tone={t.returned_reason?"red":t.state==="IN_PROGRESS"?"blue":"yellow"}>{label(t.state)}</Tag>
               <small className="muted">执行人：{t.assignee_name??"未指派"}</small>
             </div>,
-            t.returned_reason?<small className="bad">{t.returned_reason}</small>:(t.order_blocks?.length?<small className="bad">{t.order_blocks.join("；")}</small>:<span className="muted">—</span>),
-            <Link className={"button sm"+(canInspect?" primary":"")} href={"/wh/task/"+t.id}>{canInspect?(t.state==="READY"?"领取并检查":"进入工作台"):"只读查看"}</Link>
+            taskStatus(t),
+            taskAction(t)
           ])}/>
           {canInspect&&ts[0].commerce_cart_id&&<InspectionReportActions tasks={data.tasks.filter((t:Row)=>t.order_id===ts[0].order_id)} actor={actor} reload={reload}/>}
           {canInspect&&!ts[0].commerce_cart_id&&ts[0].order_state!=="qa_review"&&ts.every(t=>t.state==="SUBMITTED")&&ts.some(t=>t.assignee_id===actor.id)&&<Action primary run={async()=>{
@@ -846,8 +882,10 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
           <div key="st" className="cell-stack">
             <Tag tone={t.returned_reason?"red":t.state==="IN_PROGRESS"?"blue":"yellow"}>{label(t.state)}</Tag>
             <small className="muted">{t.assignee_name??"未指派"}{t.returned_reason?" · 退回补正":""}</small>
+            <small>{deadline(t)}</small>
+            {taskStatus(t)}
           </div>,
-          <Link className={"button sm"+(canInspect?" primary":"")} href={"/wh/task/"+t.id}>{canInspect?"进入执行检查":"只读查看"}</Link>,
+          taskAction(t),
         ])} empty="当前没有待执行的检查任务。"/>
       </Panel>
     </>}

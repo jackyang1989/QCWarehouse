@@ -5,6 +5,7 @@ import { audit, code, event, guard, one, organization, role, uuid, type Actor } 
 import { hasDeclaredVariant, matchesDeclaredVariant, type VariantAllocations } from "./commerce-variants";
 import { assertBenchmarkCallableForMatching, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
+import { inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
 import { businessDeadline, parseDateList } from "./orders";
 import { applyPaidScope } from "./paid-scope-recovery";
 import { requireVideoTaskRoute } from "./commercial-video";
@@ -2579,7 +2580,7 @@ export async function listStaffQueue(db: DB, actor: Actor, rawQuery: unknown) {
        LEFT JOIN warehouses w ON w.id = ctb.warehouse_id
        WHERE ctb.status <> 'cancelled'
          AND ($1::uuid IS NULL OR ctb.warehouse_id = $1)
-         AND ($2::uuid[] IS NULL OR ctb.warehouse_id IS NULL OR ctb.warehouse_id = ANY($2::uuid[]))
+         AND ($2::text[] IS NULL OR ctb.warehouse_id::text = ANY($2::text[]))
          AND ($3::text IS NULL OR ctb.service_type = $3)
        ORDER BY ctb.batch_sla_due_at ASC NULLS LAST, ctb.compiled_at DESC
        LIMIT $4`,
@@ -2590,7 +2591,8 @@ export async function listStaffQueue(db: DB, actor: Actor, rawQuery: unknown) {
   const tasks = (
     await db.query<Record<string, any>>(
       `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.assignee_id, t.state, t.revision,
-              t.warehouse_id, t.required_skill_code, t.compiled_batch_id, t.compiled_modules, t.functional_test_groups,
+              task_scope.warehouse_id, t.required_skill_code, t.compiled_batch_id, t.compiled_modules, t.functional_test_groups,
+              ${queueStateSql},
               t.required_device_roles, t.calibration_verified, t.batch_sla_due_at,
               o.id AS order_id, o.public_no AS order_public_no, o.state AS order_state,
               st.code AS service_type, c.slug AS category_code, COALESCE(wi.code, carton.code) AS item_code,
@@ -2605,18 +2607,21 @@ export async function listStaffQueue(db: DB, actor: Actor, rawQuery: unknown) {
        LEFT JOIN warehouse_items wi ON wi.id = olil.item_id
        LEFT JOIN packages p ON p.id = wi.package_id
        LEFT JOIN packages carton ON carton.id = t.carton_package_id
+       LEFT JOIN compiled_task_batches ctb ON ctb.id=t.compiled_batch_id AND ctb.org_id=o.org_id
+       LEFT JOIN dispatch_work_items dwi ON dwi.inspection_task_id=t.id
+       ${inspectionWarehouseJoin()}
        WHERE t.state <> 'VOID'
-         AND ($1::uuid IS NULL OR COALESCE(t.warehouse_id, p.warehouse_id) = $1)
-         AND ($2::uuid[] IS NULL OR COALESCE(t.warehouse_id, p.warehouse_id) IS NULL OR COALESCE(t.warehouse_id, p.warehouse_id) = ANY($2::uuid[]))
+         AND ($1::uuid IS NULL OR task_scope.warehouse_id = $1)
+         AND ${inspectionWarehouseAllowed("$2")}
          AND ($3::text IS NULL OR st.code = $3)
          AND ($4::text IS NULL OR t.state = $4)
-       ORDER BY COALESCE(t.batch_sla_due_at, o.sla_due_at) ASC NULLS LAST, t.id ASC
+       ORDER BY ${queueOrderSql}
        LIMIT $5`,
       [query.warehouse_id ?? null, scoped, query.service_type ?? null, query.state ?? null, query.limit],
     )
   ).rows;
 
-  return { batches, tasks };
+  return { batches, tasks:tasks.map(task=>({...task,...queueAction(task,actor)})) };
 }
 
 export async function getCustomerOrderExceptionDetail(

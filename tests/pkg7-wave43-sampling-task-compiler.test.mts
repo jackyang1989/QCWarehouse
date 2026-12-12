@@ -1162,6 +1162,43 @@ test("T43-5 (AT-14 / AT-30 / PAGE-C08 / WH Scope): Shadow bag category zero-code
   assert(qA.body.batches.length >= 1);
   assert(qA.body.tasks.length >= 2);
   await receiverB.fetch(`/staff/queue?warehouse_id=${whAId}`, undefined, "GET", 403);
+
+  // PAGE-H08 keeps the existing queue service and desk aligned, before any UI filtering.
+  const { staffDestination } = await import("../packages/core/portal-routes");
+  for (const route of ["/wh/queue", "/wh/inspection", "/wh/execute"]) {
+    assert.equal(staffDestination(route, ["inspector"]), route);
+    assert.equal(staffDestination(route, ["reviewer"]), route);
+    assert.equal(staffDestination(route, ["receiver"]), null);
+  }
+  const inspectorB = (await createStaffAccount("inspector", "w43-queue-b", [whBId])).client;
+  const bagTasks = qA.body.tasks.filter((r: { order_id: string }) => r.order_id === bagOrderId);
+  assert.equal(bagTasks.length, 2);
+  const bagTask = bagTasks[0];
+  assert.equal(bagTask.warehouse_id, whAId);
+  assert.equal(bagTask.sla_due_at, bagTask.batch_sla_due_at);
+  const queueByState = (await inspectorA.fetch(`/staff/queue?state=READY&service_type=inspection&warehouse_id=${whAId}`)).body;
+  assert(queueByState.tasks.some((t: { id: string }) => t.id === bagTask.id));
+  assert(queueByState.tasks.every((t: { state: string; service_type: string }) => t.state === "READY" && t.service_type === "inspection"));
+  const taskA = (await inspectorA.fetch("/staff/desk")).body.tasks.find((t: { id: string }) => t.id === bagTask.id);
+  assert.equal(taskA.sla_due_at, bagTask.sla_due_at);
+  assert.equal(taskA.batch_code, compBag.body.compiled_batch.batch_code);
+  assert.equal(taskA.assigned_elsewhere, false);
+  assert.equal(taskA.can_claim, true);
+  for (const path of ["/staff/queue", "/staff/desk"]) {
+    const data = (await inspectorB.fetch(path)).body;
+    assert(!data.tasks.some((t: { order_id: string }) => t.order_id === bagOrderId));
+    if (path === "/staff/desk") assert.equal(data.metrics.total_active_task_count, data.tasks.length);
+  }
+  const hidden = `/staff/inspection-tasks/${bagTask.id}`;
+  const lookup = `/staff/inspection-tasks/lookup?code=${bagTask.item_code}`;
+  assert.equal((await inspectorA.fetch(lookup)).body.task_id, bagTask.id);
+  await inspectorB.fetch(lookup, undefined, "GET", 404);
+  await inspectorB.fetch(hidden, undefined, "GET", 403);
+  await inspectorB.fetch(hidden + "/completeness", undefined, "GET", 403);
+  await inspectorB.fetch(`/staff/orders/${bagPublicNo}/inspection`, undefined, "GET", 403);
+  await inspectorB.fetch(hidden + "/start", { revision: bagTask.revision }, "POST", 403);
+  await inspectorB.fetch(hidden + "/autosave", { revision: bagTask.revision, client_seq: 1, results: [] }, "POST", 403);
+  assert.equal((await pool.query("SELECT state FROM inspection_tasks WHERE id=$1", [bagTask.id])).rows[0].state, "READY");
   await receiverB.fetch(`/staff/sampling-plans/${lockBag.body.plan.id}`, undefined, "GET", 403);
   await receiverB.fetch(`/staff/orders/${bagOrderId}/scope-reconciliation`, undefined, "GET", 403);
 

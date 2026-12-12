@@ -15,7 +15,8 @@ import { audit, code, event, guard, hash, lock, one, organization, reportCode, r
 import { attachEvidence } from "./intake";
 import { checkSchema, templateSchema } from "./orders";
 import { compileKnowledgeTaskBlueprint } from "./knowledge-base";
-import { assertWarehouseAccess } from "./label-templates";
+import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
+import { inspectionTaskWarehouse, inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueDeadlineSql, queueStateSql } from "./inspection-queue";
 import { resolvePublishedMeasurementForProductType } from "./measurement-templates";
 import { frozenModuleCoverage, purchasedMeasurement } from "./measurement-execution";
 import { convertMeasurementUnit } from "./measurement-units";
@@ -176,7 +177,7 @@ function checkThreshold(
   return undefined;
 }
 
-async function lockedTask(db:DB,id:string) {
+async function lockedTask(db:DB,actor:Actor,id:string) {
   const initial=await one(db,`select l.org_id from inspection_tasks t join order_lines l on l.id=t.order_line_id where t.id=$1`,[id]);
   await lock(db,"org:"+initial.org_id);
   const task = await one(db,`select t.*,l.org_id,l.order_id,l.options line_options,l.attributes line_attributes,v.content,o.state order_state,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
@@ -187,6 +188,7 @@ async function lockedTask(db:DB,id:string) {
     left join expected_items e on e.id=a.expected_item_id
     left join packages carton on carton.id=t.carton_package_id
     where t.id=$1 for update of t,o`,[id]);
+  await inspectionTaskWarehouse(db,id,actor);
   await hydratePaidTask(db,task,true);
   return task;
 }
@@ -603,20 +605,21 @@ export async function evaluateCompleteness(
 
 export async function checkTaskCompleteness(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
+  const warehouses=await resolveScopedWarehouses(db,actor);
   const t=await one(db,`select t.id,t.order_line_id,t.revision,t.group_id,t.template_version_id,t.compiled_modules,t.functional_test_groups,t.carton_package_id,carton.code carton_code,v.content,t.sampling_plan_version_id,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
     l.attributes line_attributes,e.declared_fields,
-    coalesce(case when t.carton_package_id is not null then t.warehouse_id end,sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=l.order_id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id
+    task_scope.warehouse_id task_warehouse_id,${inspectionWarehouseAllowed("$2")} warehouse_allowed
     from inspection_tasks t join template_versions v on v.id=t.template_version_id
     join order_lines l on l.id=t.order_line_id join orders o on o.id=l.order_id
     left join order_line_item_links a on a.id=t.assignment_id
     left join warehouse_items w on w.id=a.item_id
     left join packages carton on carton.id=t.carton_package_id
     left join packages pkg on pkg.id=w.package_id
-    left join storage_locations sl_pkg on sl_pkg.id=pkg.location_id
+    ${inspectionWarehouseJoin()}
     left join storage_locations sl on sl.id=w.location_id
     left join expected_items e on e.id=a.expected_item_id
-    where t.id=$1`,[id]);
-  await assertWarehouseAccess(db,actor,(t.task_warehouse_id as string|null|undefined)??null);
+    where t.id=$1`,[id,warehouses]);
+  guard(t.warehouse_allowed,"WAREHOUSE_SCOPE_DENIED","This task is unavailable in the current warehouse scope.",403);
   await hydratePaidTask(db,t);
   const res=await evaluateCompleteness(db,t);
   return {task_id:t.id,revision:t.revision,...res};
@@ -635,7 +638,10 @@ export async function findInspectionTaskByScan(db:DB,actor:Actor,input:{code:str
     left join order_line_item_links a on a.id=t.assignment_id
     left join warehouse_items w on w.id=a.item_id
     left join packages carton on carton.id=t.carton_package_id
-    where t.state<>'VOID'
+    left join dispatch_work_items dwi on dwi.inspection_task_id=t.id
+    left join compiled_task_batches ctb on ctb.id=t.compiled_batch_id and ctb.org_id=o.org_id
+    ${inspectionWarehouseJoin()}
+    where t.state<>'VOID' and ${inspectionWarehouseAllowed("$4")}
       and ($2::uuid is null or o.id=$2)
       and (
         w.id=$3
@@ -647,24 +653,27 @@ export async function findInspectionTaskByScan(db:DB,actor:Actor,input:{code:str
           where gm.group_id=t.group_id and ga.item_id=$3
         )
       )
-    order by case when t.state='IN_PROGRESS' then 0 when t.state='READY' then 1 else 2 end, t.id limit 1`,
-    [normalized,input.order_id??null,itemId??null])).rows[0];
+    order by case when t.state='IN_PROGRESS' and t.assignee_id=$5 then 0
+      when t.state='READY' and (coalesce(t.assignee_id,dwi.current_assignee_id) is null or coalesce(t.assignee_id,dwi.current_assignee_id)=$5) then 1
+      when t.state='IN_PROGRESS' then 2 when t.state='READY' then 3 else 4 end,
+      ${queueDeadlineSql} asc nulls last,t.id limit 1`,
+    [normalized,input.order_id??null,itemId??null,await resolveScopedWarehouses(db,actor),actor.id])).rows[0];
   guard(row,"NOT_FOUND","No matching inspection task found for this code.",404);
-  if (row.carton_package_id) await assertWarehouseAccess(db,actor,row.warehouse_id);
   return row;
 }
 
 export async function taskDetail(db:DB,actor:Actor,id:string) {
   role(actor,"inspector","reviewer","warehouse_admin","super_admin","support");
+  const warehouses=await resolveScopedWarehouses(db,actor);
   const t=await one(db,`select t.id,t.state,t.revision,t.order_line_id,t.assignee_id,u.display_name assignee_name,t.group_id,t.template_version_id,t.measurement_template_version_id,
     t.warehouse_id,t.workstation_id,
     t.instruction_generation,t.applied_measurement_spec_version_id,t.active_instruction_ids,t.compiled_modules,t.functional_test_groups,t.sampling_plan_version_id,
     t.carton_package_id,carton.code carton_code,t.active_camera_preset_code,t.workbench_autosave_at,t.last_sync_client_seq,v.content,
     v.version template_version,parsed_key.key template_key,
-    o.org_id,o.public_no,o.id order_id,o.revision order_revision,o.state order_state,o.sla_due_at,o.samples_ready_at,o.customer_notes,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
+    o.org_id,o.public_no,o.id order_id,o.revision order_revision,o.state order_state,${queueStateSql},o.samples_ready_at,o.customer_notes,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
     crp.receiving_code,l.options line_options,l.attributes line_attributes,e.id expected_item_id,e.declared_fields,e.position expected_position,
     w.id item_id,coalesce(w.code,carton.code) item_code,w.service_group_id item_service_group_id,w.actual_attributes,sl.code location_code,coalesce(pkg.code,carton.code) package_code,
-    coalesce(case when t.carton_package_id is not null then t.warehouse_id end,sl.warehouse_id,sl_pkg.warehouse_id,(select osc.warehouse_id from order_sla_commitments osc where osc.order_id=o.id and osc.warehouse_id is not null order by osc.created_at desc limit 1)) task_warehouse_id,
+    task_scope.warehouse_id task_warehouse_id,${inspectionWarehouseAllowed("$2")} warehouse_allowed,
     st.code service,so.title service_title,cat.labels category_labels,
     case when o.state='inspecting' then (select ae.after->>'reason' from reports r
       join report_versions rv on rv.report_id=r.id and rv.state='draft'
@@ -675,17 +684,19 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     join service_offers so on so.id=l.offer_id join service_types st on st.id=so.service_type_id
     join categories cat on cat.id=l.category_id
     join orders o on o.id=l.order_id
-    left join users u on u.id=t.assignee_id
+    left join dispatch_work_items dwi on dwi.inspection_task_id=t.id
+    left join compiled_task_batches ctb on ctb.id=t.compiled_batch_id and ctb.org_id=o.org_id
+    left join users u on u.id=coalesce(t.assignee_id,dwi.current_assignee_id)
     left join customer_receiving_profiles crp on crp.org_id=o.org_id
     left join order_line_item_links a on a.id=t.assignment_id
     left join expected_items e on e.id=a.expected_item_id
     left join warehouse_items w on w.id=a.item_id
     left join packages carton on carton.id=t.carton_package_id
     left join packages pkg on pkg.id=w.package_id
-    left join storage_locations sl_pkg on sl_pkg.id=pkg.location_id
+    ${inspectionWarehouseJoin()}
     left join storage_locations sl on sl.id=w.location_id
-    where t.id=$1`,[id]);
-  await assertWarehouseAccess(db,actor,(t.task_warehouse_id as string|null|undefined)??null);
+    where t.id=$1`,[id,warehouses]);
+  guard(t.warehouse_allowed,"WAREHOUSE_SCOPE_DENIED","This task is unavailable in the current warehouse scope.",403);
   await hydratePaidTask(db,t);
   const siblingTasks=(await db.query(`select t2.id,t2.state,t2.revision,t2.assignee_id,u2.display_name assignee_name,t2.group_id,l2.id order_line_id,
     so2.title service_title,w2.id item_id,coalesce(w2.code,carton2.code) item_code,w2.actual_attributes,sl2.code location_code,coalesce(pkg2.code,carton2.code) package_code,
@@ -705,8 +716,9 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     left join packages pkg2 on pkg2.id=w2.package_id
     left join packages carton2 on carton2.id=t2.carton_package_id
     left join expected_items e2 on e2.id=a2.expected_item_id
-    where l2.order_id=$1 and t2.state<>'VOID'
-    order by l2.id,e2.position nulls last,w2.code nulls last,t2.id`,[t.order_id])).rows;
+    ${inspectionWarehouseJoin("t2")}
+    where l2.order_id=$1 and t2.state<>'VOID' and ${inspectionWarehouseAllowed("$2")}
+    order by l2.id,e2.position nulls last,w2.code nulls last,t2.id`,[t.order_id,warehouses])).rows;
   const tolerances=extractTolerances(t.line_options,t.line_attributes);
   const shots=(await db.query(`select id,component,shot_code,point_code,result_id,sha256,created_at
     from media_assets where task_id=$1 and status='ready' and kind<>'commercial_photo' and (shot_code is not null or point_code is not null)
@@ -1058,6 +1070,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
       : null;
   return {
     ...t,
+    ...queueAction(t,actor),
     tolerances,
     tolerance_mode:resolvedSpec?specEvaluationMode:toleranceMode,
     resolved_spec:resolvedSpec,
@@ -1126,16 +1139,18 @@ function taskOrderAllowsResults(task: Record<string, any>) {
 
 export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
   role(actor,"inspector");
-  const t=await lockedTask(db,id);
+  const dispatch=(await db.query("select id from dispatch_work_items where inspection_task_id=$1",[id])).rows[0];
+  if(dispatch) await lock(db,"work-item:"+dispatch.id);
+  const t=await lockedTask(db,actor,id);
   revision(t.revision,rev);
   guard(!t.paused_at,"TASK_PAUSED","This task is currently paused or undergoing handover.");
   guard(!t.assignee_id || t.assignee_id===actor.id,"TASK_ASSIGNED_TO_OTHER","This task is assigned to another inspector.",403);
   const wi=(await db.query<{dispatch_status:string;current_assignee_id:string|null}>(
-    "select dispatch_status,current_assignee_id from dispatch_work_items where inspection_task_id=$1",
+    "select dispatch_status,current_assignee_id from dispatch_work_items where inspection_task_id=$1 for update",
     [id],
   )).rows[0];
   if(wi) {
-    guard(!["paused","handover_pending","cancelled"].includes(wi.dispatch_status),"TASK_PAUSED","This task is currently paused or undergoing handover.");
+    guard(!["paused","handover_pending","completed","cancelled"].includes(wi.dispatch_status),"TASK_PAUSED","This task is currently paused or undergoing handover.");
     guard(!wi.current_assignee_id || wi.current_assignee_id===actor.id,"TASK_ASSIGNED_TO_OTHER","This task is assigned to another inspector.",403);
   }
   const blocked=(await db.query("select 1 from order_blocks where order_id=$1 and resolved_at is null limit 1",[t.order_id])).rowCount;
@@ -1178,6 +1193,12 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
   }
   const updated=await one<{id:string;state:string;revision:number;template_version_id:string;measurement_template_version_id:string|null}>(db,`update inspection_tasks
     set state='IN_PROGRESS',assignee_id=$2,revision=revision+1,measurement_template_version_id=coalesce(measurement_template_version_id,$3::uuid) where id=$1 returning *`,[id,actor.id,frozenMeasurementVersionId]);
+  if(wi&&!wi.current_assignee_id) {
+    // Mirror the successful claim, not a device lease. The dispatch service
+    // still owns lease issuance, station/skill checks, pause and handover.
+    await db.query(`update dispatch_work_items set current_assignee_id=$2,dispatch_status='assigned',updated_at=now()
+      where inspection_task_id=$1 and current_assignee_id is null and dispatch_status in ('queued','assigned')`,[id,actor.id]);
+  }
   if (!t.carton_package_id) await db.query("update orders set state='inspecting',revision=revision+1 where id=$1 and state='queued'",[t.order_id]);
   const template=executionTemplate(t);
   const members=await components(db,t);
@@ -1208,7 +1229,7 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
 }
 export async function recordResults(db:DB,actor:Actor,id:string,rev:number,results:ResultInput[]) {
   role(actor,"inspector");
-  const t=await lockedTask(db,id);
+  const t=await lockedTask(db,actor,id);
   revision(t.revision,rev);
   guard(!t.paused_at,"TASK_PAUSED","This task is currently paused or undergoing handover.");
   await assertCartonTaskAccess(db,actor,t);
@@ -1401,7 +1422,7 @@ export async function recordTaskShot(
   input:{revision:number;component:string;shot_code:string;media_id:string}
 ) {
   role(actor,"inspector");
-  const t=await lockedTask(db,id);
+  const t=await lockedTask(db,actor,id);
   revision(t.revision,input.revision);
   guard(!t.paused_at,"TASK_PAUSED","This task is currently paused or undergoing handover.");
   await assertCartonTaskAccess(db,actor,t);
@@ -1464,6 +1485,7 @@ export async function recordTaskStep(
     `select t.id,l.order_id from inspection_tasks t join order_lines l on l.id=t.order_line_id where t.id=$1`,
     [id]
   );
+  await inspectionTaskWarehouse(db,id,actor);
   const act=input.action ?? (input.seconds!==undefined || (input.started_at && input.ended_at) ? "record" : "start");
   const activityCode=STEP_TO_LABOR_ACTIVITY[input.step_code];
   if(act==="start") {
@@ -1553,7 +1575,7 @@ export async function recordTaskStep(
 
 export async function submitTask(db:DB,actor:Actor,id:string,rev:number) {
   role(actor,"inspector");
-  const t=await lockedTask(db,id);
+  const t=await lockedTask(db,actor,id);
   revision(t.revision,rev);
   guard(!t.paused_at,"TASK_PAUSED","This task is currently paused or undergoing handover.");
   await assertCartonTaskAccess(db,actor,t);

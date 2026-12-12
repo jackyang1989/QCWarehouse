@@ -1,0 +1,70 @@
+import type { DB } from "../db";
+import { guard, one, type Actor } from "./common";
+import { resolveScopedWarehouses } from "./label-templates";
+
+// One authority for the queue, scanner, same-order navigation and the locked
+// write path. An order-level commitment is a last resort for legacy work, not
+// a way to override a dispatch, carton, batch or physical item's warehouse.
+export function inspectionWarehouseJoin(task:"t"|"t2"="t") {
+  return `cross join lateral (
+    with direct as (
+      select ${task}.warehouse_id wh
+      union all select d.warehouse_id from dispatch_work_items d where d.inspection_task_id=${task}.id
+      union all select b.warehouse_id from compiled_task_batches b where b.id=${task}.compiled_batch_id
+      union all select coalesce(c.warehouse_id,cl.warehouse_id) from packages c
+        left join storage_locations cl on cl.id=c.location_id where c.id=${task}.carton_package_id
+      union all select coalesce(il.warehouse_id,p.warehouse_id,pl.warehouse_id)
+        from order_line_item_links x join warehouse_items i on i.id=x.item_id
+        left join storage_locations il on il.id=i.location_id
+        left join packages p on p.id=i.package_id left join storage_locations pl on pl.id=p.location_id
+        where x.order_line_id=${task}.order_line_id and (x.id=${task}.assignment_id or x.id in (
+          select gm.assignment_id from group_members gm where gm.group_id=${task}.group_id
+        ))
+    ), facts as (
+      select wh from direct where wh is not null
+      union all select sc.warehouse_id from order_sla_commitments sc
+        join order_lines ol on ol.order_id=sc.order_id and ol.id=${task}.order_line_id
+        where sc.status<>'cancelled' and sc.warehouse_id is not null
+          and not exists(select 1 from direct where wh is not null)
+    )
+    select min(wh::text)::uuid warehouse_id, count(distinct wh)>1 conflicting from facts
+  ) task_scope`;
+}
+
+export function inspectionWarehouseAllowed(parameter:"$1"|"$2"|"$4") {
+  return `(not task_scope.conflicting and (${parameter}::text[] is null or task_scope.warehouse_id::text=any(${parameter}::text[])))`;
+}
+
+export async function inspectionTaskWarehouse(db:DB,id:string,actor?:Actor) {
+  const authorized=actor?await resolveScopedWarehouses(db,actor):null;
+  const scope=await one<{warehouse_id:string|null;allowed:boolean}>(db,
+    `select task_scope.warehouse_id,${inspectionWarehouseAllowed("$2")} allowed
+     from inspection_tasks t ${inspectionWarehouseJoin()} where t.id=$1`,[id,authorized]);
+  guard(scope.allowed,"WAREHOUSE_SCOPE_DENIED","This task is unavailable in the current warehouse scope.",403);
+  return scope.warehouse_id;
+}
+
+export const queueDeadlineSql="coalesce(t.batch_sla_due_at,ctb.batch_sla_due_at,dwi.sla_due_at,o.sla_due_at)";
+export const queuePrioritySql="coalesce(dwi.priority,t.priority)";
+export const queueOrderSql=`${queueDeadlineSql} asc nulls last,${queuePrioritySql} asc,o.samples_ready_at asc nulls last,o.created_at asc,t.id asc`;
+export const queueStateSql=`t.paused_at,coalesce(t.pause_reason,dwi.pause_reason) pause_reason,dwi.dispatch_status,
+  dwi.current_assignee_id dispatch_assignee_id,ctb.batch_sla_paused_at,ctb.skill_ready,ctb.calibration_ready,
+  ${queuePrioritySql} priority,${queueDeadlineSql} sla_due_at,
+  coalesce(${queueDeadlineSql}<=now() and ctb.batch_sla_paused_at is null,false) sla_overdue,
+  ceil(extract(epoch from (${queueDeadlineSql}-now()))/60)::int sla_remaining_minutes,
+  array(select ob.reason from order_blocks ob where ob.order_id=o.id and ob.resolved_at is null order by ob.opened_at) order_blocks`;
+
+export function queueAction(task:Record<string,any>,actor:Actor) {
+  const assignedElsewhere=Boolean([task.assignee_id,task.dispatch_assignee_id].some(id=>id&&id!==actor.id));
+  const paused=Boolean(task.paused_at||["paused","handover_pending","cancelled","completed"].includes(task.dispatch_status));
+  const available=["queued","inspecting"].includes(task.order_state)||
+    Boolean(task.carton_package_id&&["awaiting_samples","samples_ready"].includes(task.order_state));
+  const blocked=Boolean(paused||task.order_blocks?.length||!available);
+  const canAct=actor.roles.includes("inspector")&&!assignedElsewhere&&!blocked;
+  return {
+    assigned_elsewhere:assignedElsewhere, blocked, paused,
+    can_claim:canAct&&task.state==="READY",
+    can_resume:canAct&&task.state==="IN_PROGRESS"&&task.assignee_id===actor.id&&
+      (task.order_state==="inspecting"||Boolean(task.carton_package_id)),
+  };
+}
