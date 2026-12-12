@@ -16,7 +16,8 @@ function usePackingCopy(){
   function packingProgress(job: Row) {
     if (job.returned_count > 0) return job.returned_count === job.handed_count && !job.item_count ? tr("已全部退回","All returned") : tr("部分退回","Partially returned");
     if (job.handed_count > 0) return job.item_count ? tr("部分交接","Partially handed over") : tr("已交接","Handed over");
-    if (job.batch_state === "paid") return tr("待交接","Ready for handover");
+    if (job.batch_state === "paid" && !["cancelled","repack_required","superseded"].includes(job.status))
+      return tr("待核放行","Check release");
     const states: Record<string, string> = { pick_queued: tr("待拣货","Awaiting pick"), picking: tr("拣货中","Picking"), packing: tr("打包中","Packing"), quoted_pending_payment: tr("待付款","Awaiting payment"),
       repack_required: tr("待重新打包","Repack required"), cancelled: tr("已取消","Cancelled"), superseded: tr("已替换","Superseded") };
     return states[job.status] ?? (job.status==="weighed_ready_for_quote"?tr("已称重，待报价","Weighed, ready to quote"):job.status);

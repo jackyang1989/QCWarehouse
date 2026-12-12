@@ -17,7 +17,7 @@ function useDispatchLabels(){
     customer_self_pickup:tr("客户自提","Customer pickup"),customer_courier_pickup:tr("客户安排取件","Customer-arranged collection"),forwarder_pickup:tr("集运商取件","Forwarder pickup"),
   };
   const stages:Record<string,string> = {
-    ready_to_book:tr("待寄件","Ready to book"), externally_booked:tr("外部已下单","Booked externally"), awaiting_handover:tr("已登记 · 待交接","Registered · ready for handover"),
+    ready_to_book:tr("未登记寄件","Not booked"), externally_booked:tr("外部已下单","Booked externally"), awaiting_handover:tr("已登记 · 未交接","Registered · not handed over"),
     handed_over:tr("已交接","Handed over"), return_received:tr("退件已实收","Return received"), booking_cancelled:tr("已撤回登记","Booking cleared"),
   };
   const blocked:Record<string,string> = {
@@ -30,8 +30,8 @@ function useDispatchLabels(){
     ITEM_FROZEN_OR_BLOCKED:tr("存在实物异常、盘点或业务冻结，请等待授权处理。","Items are on hold. Check incidents, stocktakes and business restrictions."),
   };
   const filters:Record<string,string>={
-    all:tr("全部","All stages"),check:tr("待核验","Pending checks"),ready:tr("待寄件","Ready to book"),
-    booked:tr("外部已下单","Booked externally"),awaiting:tr("待交接","Ready for handover"),
+    all:tr("全部","All stages"),check:tr("待核验","Pending checks"),ready:tr("待核放行","Check release"),
+    booked:tr("外部已下单","Booked externally"),awaiting:tr("已登记未交接","Registered, not handed over"),
     handed:tr("已交接","Handed over"),issues:tr("异常与退件","Issues and returns"),
   };
   return {zh,tr,channel,filters,stages,blocked};
@@ -94,7 +94,7 @@ export function WarehouseDispatchDesk() {
         <div className={styles.queue}>
           {rows.map(j=><button key={j.id} type="button" className={styles.ticket} aria-pressed={j.id===selected?.id} onClick={()=>select(j.job_code)}>
             <strong>{j.job_code}</strong><span>{filters[stage(j)]} · {channel[j.exit_channel]}</span>
-            <small>{tr("待交接","Ready for handover")} {j.item_count}{tr(" 件 · 已交接 "," · Handed over ")}{j.handed_count}{tr(" 件","")}</small>
+            <small>{tr("未交接","Pending")} {j.item_count}{tr(" 件 · 已交接 "," · Handed over ")}{j.handed_count}{tr(" 件","")}</small>
           </button>)}
         </div>
       </aside>
@@ -130,7 +130,7 @@ function Shipment({selected,reload}:{selected:Row;reload:()=>void}) {
     <div className={styles.body}>
       <section className={styles.card}>
         <h2>{selected.job_code}</h2>
-        <p>{channel[selected.exit_channel]} · {cartons.length}{tr(" 箱 · 待交接 "," cartons · Pending items ")}{release.remaining_item_count}{tr(" 件","")}</p>
+        <p>{channel[selected.exit_channel]} · {cartons.length}{tr(" 箱 · 未交接 ",cartons.length===1?" carton · Pending items ":" cartons · Pending items ")}{release.remaining_item_count}{tr(" 件","")}</p>
         <div className={closed||release.eligible ? styles.ok : styles.warning}>
           <strong>{closed?tr("已无待交接箱","No cartons awaiting handover"):release.eligible?tr("费用与出库资格已通过","Payment and release checks passed"):tr("未放行，暂停寄件","Release blocked. Do not ship yet.")}</strong>
           {!closed && blockers.map(b=><p key={b}>{b}</p>)}
@@ -139,7 +139,7 @@ function Shipment({selected,reload}:{selected:Row;reload:()=>void}) {
         {error&&<ErrorBlock error={error}/>}
         {cartons.map(c=><button key={c.carton_id} type="button" className={styles.ticket} aria-pressed={carton?.carton_id===c.carton_id}
           onClick={()=>{setCarton(c.carton_id);setMessage("");setError("");}}>
-          <strong>{c.carton_no}</strong><span>{stages[c.dispatch_state]??tr("待核对","Needs review")} · {c.items.length}{tr(' 件',' items')}</span>
+          <strong>{c.carton_no}</strong><span>{stages[c.dispatch_state]??tr("待核对","Needs review")} · {c.items.length}{tr(' 件',c.items.length===1?' item':' items')}</span>
           <small>{c.weight_kg} kg · {c.length_cm} × {c.width_cm} × {c.height_cm} cm</small>
           {c.tracking_norm&&<span>{c.carrier_code} · {c.tracking_norm}</span>}
         </button>)}
@@ -201,6 +201,11 @@ function CartonActions({sheet,carton,reload,notify}:{sheet:Row;carton:Row;reload
   const phoneRule=sheet.enabled_carriers.find((c:Row)=>c.code===carrier)?.phone_rule;
   return <section className={styles.card}>
     <h2>{carton.carton_no}</h2>
+    {!released&&!ends(carton)&&<p className={styles.warning}>
+      {sheet.release_eligibility.eligible
+        ?tr("请先核实本箱是否封箱，再刷新放行结果。","Check the carton seal, then refresh the release decision.")
+        :tr("本箱尚未放行。请先处理列出的阻断原因，再重新核验。","This carton is on hold. Resolve the listed issues and refresh checks.")}
+    </p>}
     {released&&<>
       <h3>{tr("寄件资料","Shipping details")}</h3>
       {can.copy?<div className={styles.row}>
