@@ -570,6 +570,51 @@ test("T77-2 (Putaway/Move & Stocktake + Freeze/SoD Guards): live mobile putaway/
   const stCreate = await whAdminA.client.fetch("/staff/stocktakes", { location_ids: [binA2Id] }, "POST", 201);
   const stId = String(stCreate.body.id);
 
+  // PAGE-H14: inbox → exact snapshot. IDs never become an alternate list or a permission grant.
+  const { resolvePortalRoute, staffDestination } = await import("../packages/core/portal-routes");
+  const { notificationActionPath, buildInAppTitle } = await import("../packages/core/communications");
+  const stocktakePath = (id: string) => `/wh/stocktakes/${id}`;
+  const stocktakeQuery = (id: string) => `/staff/stocktakes?id=${id}`;
+  const notices = async (client: Client, id: string, template: string) =>
+    (await client.fetch("/staff/me/notifications")).body.notifications.filter(
+      (n: { template: string; action_path: string }) => n.template === template && n.action_path === stocktakePath(id),
+    );
+  assert.deepEqual(resolvePortalRoute(stocktakePath(stId)), { area: "warehouse", view: "storage-move", id: stId });
+  assert.equal(staffDestination(stocktakePath(stId), ["receiver"]), stocktakePath(stId));
+  assert.equal(staffDestination(stocktakePath(stId), ["finance"]), null);
+  assert.equal(resolvePortalRoute(stocktakePath("not-an-id")), undefined);
+  assert.equal(notificationActionPath("stocktake.assigned", { stocktake_id: "../orders" }, null, "staff"), "/wh/notifications");
+  assert.equal(notificationActionPath("stocktake.assigned", { stocktake_id: stId }, null, "customer"), "/account/notifications");
+  assert.match(buildInAppTitle("stocktake.review", "en-US"), /independent review/);
+  const assigned = await notices(whAdminA.client, stId, "stocktake.assigned");
+  assert.equal(assigned.length, 1);
+  assert.match(assigned[0].title, /盘点/);
+  const noticePath = `/staff/me/notifications/${assigned[0].id}`;
+  assert.equal((await whAdminA.client.fetch(noticePath)).body.action_path, stocktakePath(stId));
+  await whAdminB.client.fetch(noticePath, undefined, "GET", 404);
+  const exact = (await receiverA.client.fetch(stocktakeQuery(stId))).body.rows;
+  assert.equal(exact.length, 1);
+  assert.equal(exact[0].id, stId);
+  assert.equal(exact[0].items[0].item_id, ordA.itemIds[0]);
+  assert.equal(exact[0].items[0].state, "pending");
+  const otherWh = await whAdminB.client.fetch(stocktakeQuery(stId), undefined, "GET", 404);
+  const unknown = await whAdminB.client.fetch(stocktakeQuery(randomUUID()), undefined, "GET", 404);
+  assert.deepEqual(otherWh.body, unknown.body);
+  assert(!("rows" in otherWh.body));
+  await supportStaff.client.fetch(stocktakeQuery(stId), undefined, "GET", 403);
+  for (const id of ["", "broken", `${stId}&id=${stId}`]) await receiverA.client.fetch(stocktakeQuery(id), undefined, "GET", 422);
+  await whAdminB.client.fetch(`/staff/stocktakes/${stId}/scan`, { item_id: ordA.itemIds[0], status: "matched" }, "POST", 404);
+  await whAdminB.client.fetch(`/staff/stocktakes/${stId}/submit`, {}, "POST", 404);
+  await receiverA.client.fetch("/staff/stocktakes", { location_ids: [binA2Id, binB1Id] }, "POST", 403);
+  await receiverA.client.fetch("/staff/stocktakes", { zone: "unknown-zone" }, "POST", 422);
+  await receiverA.client.fetch("/staff/stocktakes", { location_ids: [] }, "POST", 422);
+  const unscanned = await receiverA.client.fetch(`/staff/stocktakes/${stId}/submit`, {}, "POST", 409);
+  assert.equal(unscanned.body.error.code, "STOCKTAKE_INCOMPLETE");
+  await receiverA.client.fetch(`/staff/stocktakes/${stId}/scan`, { item_id: ordA.itemIds[0], item_code: ordB.itemCodes[0], status: "matched" }, "POST", 422);
+  await receiverA.client.fetch(`/staff/stocktakes/${stId}/scan`, { item_id: ordA.itemIds[0], actual_location: binA1Id, status: "matched" }, "POST", 422);
+  const crossStocktakeBin = await superAdmin.client.fetch(`/staff/stocktakes/${stId}/scan`, { item_id: ordA.itemIds[0], actual_location: binB1Id, status: "found" }, "POST", 409);
+  assert.equal(crossStocktakeBin.body.error.code, "CROSS_WAREHOUSE_MOVE_FORBIDDEN");
+
   // whAdminB (Warehouse B only) does NOT see Warehouse A stocktake in /staff/mobile/stocktakes and cannot scan/submit it
   const whBList = await whAdminB.client.fetch("/staff/mobile/stocktakes", undefined, "GET", 200);
   assert.equal(whBList.body.stocktakes.some((s: { id: string }) => s.id === stId), false);
@@ -680,6 +725,75 @@ test("T77-2 (Putaway/Move & Stocktake + Freeze/SoD Guards): live mobile putaway/
   assert(rcvAfterBurst.body.stocktakes.some((s: { id: string }) => s.id === emptyWhASt.body.id));
   const rcvHomeAfterBurst = await receiverA.client.fetch("/staff/mobile/home", undefined, "GET", 200);
   assert(rcvHomeAfterBurst.body.active_stocktakes_preview.some((s: { id: string }) => s.id === emptyWhASt.body.id));
+  for (const id of [mixedSt.body.id, emptyWhBSt.body.id]) {
+    await receiverA.client.fetch(stocktakeQuery(id), undefined, "GET", 404);
+    await receiverA.client.fetch(`/staff/stocktakes/${id}/submit`, {}, "POST", 404);
+    assert(!(await receiverA.client.fetch("/staff/stocktakes")).body.rows.some((s: { id: string }) => s.id === id));
+  }
+
+  // Recount and approve under distinct live roles. No review request outside the scope or to the submitter.
+  const id = (await receiverA.client.fetch("/staff/stocktakes", { location_ids: [binA2Id] }, "POST", 201)).body.id;
+  const scan = `/staff/stocktakes/${id}/scan`, submit = `/staff/stocktakes/${id}/submit`, approve = `/staff/stocktakes/${id}/approve`;
+  const read = async () => (await whAdminA.client.fetch(stocktakeQuery(id))).body.rows[0];
+  const missing = { item_code: ordA.itemCodes[0], status: "missing", note: "Empty bin during count" };
+  await receiverA.client.fetch(scan, missing);
+  await receiverA.client.fetch(submit, { reason: "One missing item" });
+  assert.equal((await notices(whAdminA.client, id, "stocktake.review")).length, 1);
+  assert.equal((await notices(whAdminB.client, id, "stocktake.review")).length, 0);
+  assert.equal((await notices(receiverA.client, id, "stocktake.review")).length, 0);
+  assert.equal((await read()).items[0].evidence[0].note, missing.note);
+  const recount = { decision: "recount", reason: "Check shelving behind aisle 2" };
+  await whAdminB.client.fetch(approve, recount, "POST", 404);
+  await receiverA.client.fetch(approve, recount, "POST", 403);
+  await whAdminA.client.fetch(approve, recount);
+  assert.equal((await notices(receiverA.client, id, "stocktake.recount")).length, 1);
+  assert.equal((await read()).recount_reason, recount.reason);
+  assert.equal((await read()).items[0].state, "recount_required");
+  const moveAfterRecount = { item_id: ordA.itemIds[0], revision: (await read()).items[0].live_revision, location_id: binA1Id };
+  const frozenRecount = await receiverA.client.fetch("/staff/storage/move", moveAfterRecount, "POST", 409);
+  assert.equal(frozenRecount.body.error.code, "ITEM_UNAVAILABLE");
+  await receiverA.client.fetch(scan, { item_code: ordA.itemCodes[0], status: "matched" }, "POST", 422);
+  await receiverA.client.fetch(submit, {}, "POST", 409);
+  await receiverA.client.fetch(scan, missing);
+  await whAdminA.client.fetch(submit, { reason: "Recount needs a second reviewer" });
+  assert.equal((await notices(whAdminA.client, id, "stocktake.review")).length, 1);
+  assert.equal((await notices(superAdmin.client, id, "stocktake.review")).length, 2);
+  await receiverA.client.fetch(scan, { item_code: ordA.itemCodes[0], status: "matched" }, "POST", 409);
+  await receiverA.client.fetch(scan, { item_code: ordA.itemCodes[0], status: "found" }, "POST", 422);
+  await receiverA.client.fetch(scan, { item_code: ordA.itemCodes[0], status: "found", actual_location: "A77-01-01" }, "POST", 422);
+  assert.equal((await read()).items[0].state, "investigating");
+  assert.equal((await receiverA.client.fetch("/staff/storage/move", moveAfterRecount, "POST", 409)).body.error.code, "ITEM_UNAVAILABLE");
+  await receiverA.client.fetch(scan, { item_code: ordA.itemCodes[0], status: "found", actual_location: "A77-01-02" });
+  const decision = { decision: "approve", reason: "Verified on the original shelf" };
+  const selfApproval = await whAdminA.client.fetch(approve, decision, "POST", 403);
+  assert.equal(selfApproval.body.error.code, "SELF_REVIEW_FORBIDDEN", "recovery must not erase the submitter");
+  await superAdmin.client.fetch(approve, decision);
+  const completed = await read();
+  assert.equal(completed.state, "approved");
+  assert.equal(completed.original_discrepancy_count, 1);
+  assert.equal(completed.approved_adjustment_count, 0);
+  assert.equal(completed.approval_reason, decision.reason);
+  assert.equal((await notices(receiverA.client, id, "stocktake.approved")).length, 1);
+  const channels = await pool.query(
+    `select distinct cd.channel from notification_masters nm join notification_recipients nr on nr.notification_id=nm.id
+     join notification_channel_deliveries cd on cd.recipient_id=nr.id where nm.entity_type='stocktake' and nm.entity_id=$1`, [id],
+  );
+  assert.deepEqual(channels.rows, [{ channel: "in_app" }]);
+  for (let i = 0; i < 31; i += 1) await whAdminA.client.fetch("/staff/stocktakes", { location_ids: [binAEmptyId] }, "POST", 201);
+  const recent = (await receiverA.client.fetch("/staff/stocktakes")).body.rows;
+  assert.equal(recent.length, 30);
+  assert(!recent.some((s: { id: string }) => s.id === id));
+  assert.deepEqual(await read(), completed, "original inbox URL must still address the same archived snapshot after paging");
+  // An actual relocation remains possible, but requires a separate adjustment and independent decision.
+  const moved = (await receiverA.client.fetch("/staff/stocktakes", { location_ids: [binA2Id] }, "POST", 201)).body.id;
+  await receiverA.client.fetch(`/staff/stocktakes/${moved}/scan`, { item_code: ordA.itemCodes[0], status: "relocated", actual_location: "A77-01-01", note: "Scanned on adjacent shelf" });
+  await receiverA.client.fetch(`/staff/stocktakes/${moved}/submit`, { reason: "Wrong shelf" });
+  assert.equal((await receiverA.client.fetch(stocktakeQuery(moved))).body.rows[0].items[0].live_location_code, "A77-01-02");
+  await whAdminA.client.fetch(`/staff/stocktakes/${moved}/approve`, { decision: "approve", reason: "Second operator verified adjacent shelf" });
+  const afterAdjustment = (await receiverA.client.fetch(stocktakeQuery(moved))).body.rows[0];
+  assert.equal(afterAdjustment.approved_adjustment_count, 1);
+  assert.equal(afterAdjustment.items[0].live_location_code, "A77-01-01");
+  await receiverA.client.fetch("/staff/storage/move", { ...moveAfterRecount, revision: afterAdjustment.items[0].live_revision, location_id: binA2Id });
 });
 
 test("T77-3 (Pick/Pack/Seal + Mis-Pick Audit + Waybill & Handover Payment/Freeze Guard): enforces real mis-pick logging, unpaid handover block, and post-payment handover deduction", async () => {

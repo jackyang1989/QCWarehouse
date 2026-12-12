@@ -5454,6 +5454,11 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
   });
   assert.equal(scanConcurrent.state,"recount_required","Concurrent move after snapshot must mark item recount_required (T102)");
   assert.equal(scanConcurrent.recount_required,true);
+  const readStocktake=async()=> (await receiving.fetch(`/staff/stocktakes?id=${stId}`)).rows[0];
+  const afterMove=(await readStocktake()).items.find(row=>row.item_id===itemA);
+  assert.equal(afterMove.state,"recount_required");
+  assert.equal(afterMove.evidence[0].event,"concurrent_movement_recount");
+  assert.equal(afterMove.expected_location,stLoc2.id);
 
   // Recount itemA at its actual new location -> matched
   const scanRecounted=await receiving.fetch(`/staff/stocktakes/${stId}/scan`,{
@@ -5506,6 +5511,13 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
 
   const adminApproveSt=await admin.fetch(`/staff/stocktakes/${stId}/approve`,{decision:"approve",reason:"Approved after item recovery"});
   assert.equal(adminApproveSt.state,"approved");
+  const archivedStocktake=await readStocktake();
+  assert.equal(archivedStocktake.id,stId);
+  assert.equal(archivedStocktake.state,"approved");
+  assert.equal(archivedStocktake.original_discrepancy_count,1);
+  assert.equal(archivedStocktake.approved_adjustment_count,0);
+  assert.equal(archivedStocktake.approval_reason,"Approved after item recovery");
+  assert.deepEqual(archivedStocktake.items.find(row=>row.item_id===itemB).evidence.map((e:{status:string})=>e.status),["missing","found"]);
 
   // 4. TASK-171 (T103): Warehouse incident & compensation workflow on itemB
   const incCreated=await receiving.fetch("/staff/incidents",{

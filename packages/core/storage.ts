@@ -2,6 +2,8 @@ import { z } from "zod";
 import type { DB } from "../db";
 import { audit, code, event, guard, hash, lock, one, organization, revision, role, uuid, type Actor } from "./common";
 import { staffAccess } from "./staff-access";
+import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
+import { emitCommunicationEvent, type CommunicationRecipientTarget } from "./communications";
 
 const occupied = "w.custody_state in ('received','stored')";
 export const storageZones = z.enum(["receiving","queue","inspecting","post_inspection","reference","unmatched","quarantine"]);
@@ -13,7 +15,10 @@ export const locationBatchSchema = z.object({
 
 export const itemHandlingHoldSql=`case
   when exists(select 1 from stocktake_items si join stocktakes st on st.id=si.stocktake_id
-    where si.item_id=w.id and si.state='investigating' and st.state in ('in_progress','submitted')) then 'stocktake'
+    where si.item_id=w.id and st.state in ('in_progress','submitted')
+      and (si.state='investigating' or (si.state='recount_required' and exists(
+        select 1 from inventory_adjustments ia where ia.stocktake_item_id=si.id and ia.approved_by is null
+      )))) then 'stocktake'
   when w.org_id is null and w.custody_state in ('received','stored') and exists(select 1 from stocktake_items si join inventory_adjustments ia on ia.stocktake_item_id=si.id
     where si.item_id=w.id and si.actual_location is null and ia.approved_by is not null and si.state='adjusted') then 'stocktake'
   when exists(select 1 from incident_cases ic
@@ -165,10 +170,81 @@ export async function storageMovementDesk(
   return {locations,moves,pending_reference_tasks};
 }
 
-export async function listStocktakes(db:DB,actor:Actor) {
+// Apply before pagination, including empty bins in the original scope. A missing
+// warehouse, a mixed snapshot or a later move cannot expose a partial count.
+const stocktakeScopeSql=`($2::uuid[] is null or (
+  select coalesce(bool_and(coalesce(covered.wh=any($2::uuid[]),false)),false) from (
+    select loc.warehouse_id wh
+    from jsonb_array_elements_text(case when jsonb_typeof(s.scope->'location_ids')='array'
+      then s.scope->'location_ids' else '[]'::jsonb end) as bin(id)
+    left join storage_locations loc on loc.id::text=lower(bin.id)
+    union all
+    select scope.wh from stocktake_items si
+    join warehouse_items wi on wi.id=si.item_id
+    left join packages pkg on pkg.id=wi.package_id
+    left join storage_locations el on el.id=si.expected_location
+    left join storage_locations ll on ll.id=wi.location_id
+    left join storage_locations al on al.id=si.actual_location
+    cross join lateral (values
+      (true,coalesce(el.warehouse_id,ll.warehouse_id,pkg.warehouse_id)),
+      (wi.location_id is not null,ll.warehouse_id),
+      (si.actual_location is not null,al.warehouse_id)
+    ) scope(required,wh)
+    where si.stocktake_id=s.id and scope.required
+  ) covered
+))`;
+const stocktakeSubmitterSql=`(select ae.actor_id from audit_events ae
+  where ae.entity_type='stocktakes' and ae.entity_id=s.id and ae.action='submit_stocktake'
+  order by ae.id desc limit 1)`;
+
+function stocktakeWarehouses(effective:Awaited<ReturnType<typeof computeEffectiveStaffPermissions>>) {
+  return effective.preset_roles.includes("super_admin")||!effective.warehouse_restricted ? null : effective.allowed_warehouse_ids.filter(id=>z.uuid().safeParse(id).success);
+}
+
+async function lockStocktake(db:DB,actor:Actor,id:string,review=false) {
+  const permission=await requireStaffPermission(db,actor,review?"warehouse.stocktake_approve":"warehouse.stocktake_entry");
+  return one(db,`select s.*,${stocktakeSubmitterSql} submitted_by from stocktakes s
+    where s.id=$1 and ${stocktakeScopeSql} for update of s`,[id,stocktakeWarehouses(permission)]);
+}
+
+// The operator is assigned at snapshot creation. Only eligible peers receive a
+// review request. Re-evaluate live roles and the entire scope for every handoff.
+async function notifyStocktake(db:DB,actor:Actor,id:string,operatorId:string,stage:"assigned"|"review"|"recount"|"approved") {
+  const review=stage==="review";
+  const candidates=(await db.query<{id:string;roles:string[]}>(
+    `select u.id,array_agg(sr.role) roles from users u
+     join staff_roles sr on sr.user_id=u.id left join staff_profiles sp on sp.user_id=u.id
+     where u.status='active' and (sp.user_id is null or (sp.employment_status='active' and sp.account_security_status='active'))
+       and (case when $1::boolean then u.id not in ($2,$3) and sr.role in ('warehouse_admin','super_admin')
+            else u.id=$2 and sr.role in ('receiver','warehouse_admin','super_admin') end)
+     group by u.id`,[review,operatorId,actor.id]
+  )).rows;
+  const recipients:CommunicationRecipientTarget[]=[];
+  for(const candidate of candidates) {
+    const permissions=await computeEffectiveStaffPermissions(db,{...candidate,kind:"staff",org:null});
+    if(!permissions.permissions.includes(review?"warehouse.stocktake_approve":"warehouse.stocktake_entry")) continue;
+    if(!(await db.query(`select 1 from stocktakes s where s.id=$1 and ${stocktakeScopeSql}`,[id,stocktakeWarehouses(permissions)])).rowCount) continue;
+    recipients.push({userId:candidate.id,kind:"staff",associatedTodoKind:"stocktake",associatedTodoId:id});
+  }
+  if(!recipients.length) return;
+  const action=stage==="assigned"?"create_stocktake":stage==="review"?"submit_stocktake":stage==="recount"?"recount_stocktake":"approve_stocktake";
+  const receipt=await one(db,`select id from audit_events where entity_type='stocktakes' and entity_id=$1 and action=$2 order by id desc limit 1`,[id,action]);
+  const eventType=`stocktake.${stage}`;
+  await emitCommunicationEvent(db,{
+    sourceKind:"manual_targeted",eventType,templateCode:eventType,entityType:"stocktake",entityId:id,
+    channels:["in_app"],recipients,createdBy:actor.id,dedupeKey:`${eventType}:${id}:${receipt.id}`,metadata:{stocktake_id:id},
+  });
+}
+
+export async function listStocktakes(db:DB,actor:Actor,stocktakeId?:string) {
   role(actor,"receiver","warehouse_admin","super_admin");
+  const warehouses=stocktakeWarehouses(await requireStaffPermission(db,actor,"warehouse.stocktake_entry"));
   const {rows:stocktakes}=await db.query(
     `select s.id,s.scope,s.snapshot_at,s.operator_id,u.display_name operator_name,s.state,
+            ${stocktakeSubmitterSql} submitted_by,
+            (select ae.after->>'reason' from audit_events ae
+              where ae.entity_type='stocktakes' and ae.entity_id=s.id and ae.action='recount_stocktake'
+              order by ae.id desc limit 1) recount_reason,
             (select au.display_name from audit_events ae join users au on au.id=ae.actor_id
               where ae.entity_type='stocktakes' and ae.entity_id=s.id and ae.action='approve_stocktake'
               order by ae.at desc limit 1) approved_by_name,
@@ -176,11 +252,13 @@ export async function listStocktakes(db:DB,actor:Actor) {
               where ae.entity_type='stocktakes' and ae.entity_id=s.id and ae.action='approve_stocktake'
               order by ae.at desc limit 1) approval_reason
      from stocktakes s join users u on u.id=s.operator_id
-     order by s.snapshot_at desc limit 30`
+     where ($1::uuid is null or s.id=$1) and ${stocktakeScopeSql}
+     order by s.snapshot_at desc,s.id desc limit 30`,[stocktakeId??null,warehouses]
   );
+  if(stocktakeId) guard(stocktakes.length===1,"NOT_FOUND","Record not found.",404);
   const stocktakeIds=stocktakes.map(s=>s.id);
   const {rows:items}=stocktakeIds.length?(await db.query(
-    `select si.id,si.stocktake_id,si.item_id,w.code item_code,w.custody_state live_custody_state,w.custody_state,
+    `select si.id,si.stocktake_id,si.item_id,w.code item_code,w.custody_state live_custody_state,w.custody_state,w.revision live_revision,
             ll.code live_location_code,
             si.expected_location,el.code expected_location_code,
             si.actual_location,al.code actual_location_code,
@@ -209,7 +287,8 @@ export async function listStocktakes(db:DB,actor:Actor) {
   return {
     rows:stocktakes.map(s=>{
       const stItems=items.filter(i=>i.stocktake_id===s.id);
-      const originalDiscrepancyCount=stItems.filter(i=>i.state==="investigating"||i.state==="adjusted"||Boolean(i.adjustment_id)).length;
+      const originalDiscrepancyCount=stItems.filter(i=>i.state==="investigating"||i.state==="adjusted"||Boolean(i.adjustment_id)
+        ||(Array.isArray(i.evidence)&&i.evidence.some((e:{status?:string})=>e.status==="missing"||e.status==="relocated"))).length;
       const approvedAdjustmentCount=stItems.filter(i=>i.state==="adjusted"||Boolean(i.approved_by)).length;
       return {
         ...s,
@@ -227,13 +306,14 @@ export async function createStocktake(
   input:{zone?:string;location_ids?:string[];note?:string}
 ) {
   role(actor,"receiver","warehouse_admin","super_admin");
-  let locIds=input.location_ids??[];
-  if(!locIds.length && input.zone) {
-    locIds=(await db.query<{id:string}>("select id from storage_locations where zone=$1 and active",[input.zone])).rows.map(r=>r.id);
-  }
-  if(!locIds.length) {
-    locIds=(await db.query<{id:string}>("select id from storage_locations where active")).rows.map(r=>r.id);
-  }
+  const warehouses=stocktakeWarehouses(await requireStaffPermission(db,actor,"warehouse.stocktake_entry"));
+  const requested=input.location_ids ? [...new Set(input.location_ids.map(id=>id.toLowerCase()))] : null;
+  const locIds=(await db.query<{id:string}>(
+    `select id from storage_locations where active and ($1::text is null or zone=$1)
+       and ($2::uuid[] is null or warehouse_id=any($2)) and ($3::uuid[] is null or id=any($3))
+     order by code for share`,[input.zone??null,warehouses,requested]
+  )).rows.map(r=>r.id);
+  guard(!requested||locIds.length===requested.length,"WAREHOUSE_SCOPE_DENIED","Every selected bin must be active and in your warehouse and zone.",403);
   guard(locIds.length>0,"LOCATION_REQUIRED","Select at least one active storage location for stocktake.",422);
   const stId=uuid();
   const scope={zone:input.zone??null,location_ids:locIds,note:input.note??null};
@@ -258,6 +338,7 @@ export async function createStocktake(
     );
   }
   await audit(db,actor,"create_stocktake","stocktakes",stId,{item_count:expected.length,scope});
+  await notifyStocktake(db,actor,stId,actor.id,"assigned");
   return {
     id:st.id,
     stocktake_id:st.id,
@@ -282,36 +363,40 @@ export async function scanStocktakeItem(
   }
 ) {
   role(actor,"receiver","warehouse_admin","super_admin");
-  const st=await one(db,"select * from stocktakes where id=$1 for update",[stocktakeId]);
+  const st=await lockStocktake(db,actor,stocktakeId);
   guard(["in_progress","submitted"].includes(st.state),"STOCKTAKE_CLOSED","This stocktake is already closed.");
+  const item=await one(db,
+    `select wi.*,el.warehouse_id expected_warehouse_id from stocktake_items si
+     join warehouse_items wi on wi.id=si.item_id
+     left join storage_locations el on el.id=si.expected_location
+     where si.stocktake_id=$1 and (case when $2::uuid is not null then wi.id=$2 else upper(wi.code)=upper($3) end)
+     for update of wi`,[stocktakeId,input.item_id??null,input.item_code??""]);
+  guard(!input.item_code||item.code.toUpperCase()===input.item_code.trim().toUpperCase(),"INVALID_REQUEST","The item code does not match the selected item.",422);
+  const si=await one(db,"select * from stocktake_items where stocktake_id=$1 and item_id=$2 for update",[stocktakeId,item.id]);
   let resolvedActualLocation:string|null=null;
-  if(input.actual_location && input.actual_location.trim()) {
+  if(input.actual_location?.trim()) {
     const rawLoc=input.actual_location.trim();
-    if(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawLoc)) {
-      resolvedActualLocation=(await one<{id:string}>(db,"select id from storage_locations where id=$1",[rawLoc])).id;
-    } else {
-      const matchedLoc=(await db.query<{id:string}>("select id from storage_locations where upper(code)=upper($1)",[rawLoc])).rows[0];
-      guard(matchedLoc,"LOCATION_NOT_FOUND",`未找到库位编码 ${rawLoc}，请扫码确认。`,422);
-      resolvedActualLocation=matchedLoc.id;
-    }
+    const matchedLoc=await one(db,
+      `select id,warehouse_id from storage_locations where active and
+        (case when $1::boolean then id::text=lower($2) else upper(code)=upper($2) end) for share`,
+      [z.uuid().safeParse(rawLoc).success,rawLoc]);
+    guard(matchedLoc.warehouse_id===item.expected_warehouse_id,"CROSS_WAREHOUSE_MOVE_FORBIDDEN","The counted bin must be in the same warehouse as the snapshot.");
+    resolvedActualLocation=matchedLoc.id;
   }
-  const item=input.item_id
-    ?await one(db,"select * from warehouse_items where id=$1 for update",[input.item_id])
-    :await one(db,"select * from warehouse_items where upper(code)=upper($1) for update",[input.item_code??""]);
-  const si=(await db.query(
-    "select * from stocktake_items where stocktake_id=$1 and item_id=$2 for update",
-    [stocktakeId,item.id]
-  )).rows[0];
-  guard(si,"ITEM_NOT_IN_STOCKTAKE","This item is not part of the selected stocktake snapshot.",404);
+  guard(st.state!=="submitted"||input.status==="found","STOCKTAKE_UNAVAILABLE","A submitted count may only record the recovery of a missing item.");
+  guard(input.status!=="found"||si.state==="investigating","STOCKTAKE_UNAVAILABLE","Recovery requires an unresolved discrepancy.");
+  guard(input.status!=="matched"||si.state!=="investigating","STOCKTAKE_UNAVAILABLE","Record the recovery explicitly before clearing a discrepancy.");
 
   // T102: Detect concurrent movement or outbound handover after snapshot_at
   const movedAfterSnapshot=(await db.query(
     "select 1 from storage_events where item_id=$1 and created_at>(select snapshot_at from stocktakes where id=$2) limit 1",
     [item.id,stocktakeId]
   )).rowCount;
-  if(input.status==="missing" && (item.revision>si.revision || Boolean(movedAfterSnapshot))) {
+  const prior=Array.isArray(si.evidence)?si.evidence:[];
+  if(item.revision>si.revision || (Boolean(movedAfterSnapshot)&&!prior.some(e=>e.event==="concurrent_movement_recount"))) {
+    guard(st.state==="in_progress","STOCKTAKE_INCOMPLETE","Movement was recorded after submission. Request an independent recount before recovery.");
     const nextExpected=item.custody_state==="outbound"?null:item.location_id;
-    const ev=[...(Array.isArray(si.evidence)?si.evidence:[]),{at:new Date().toISOString(),actor_id:actor.id,event:"concurrent_movement_recount",snapshot_revision:si.revision,current_revision:item.revision}];
+    const ev=[...prior,{at:new Date().toISOString(),actor_id:actor.id,event:"concurrent_movement_recount",snapshot_revision:si.revision,current_revision:item.revision}];
     await db.query(
       `update stocktake_items set state='recount_required',expected_location=coalesce($2,expected_location),revision=$3,evidence=$4 where id=$1`,
       [si.id,nextExpected,item.revision,JSON.stringify(ev)]
@@ -328,6 +413,7 @@ export async function scanStocktakeItem(
     };
   }
 
+  guard(["received","stored"].includes(item.custody_state),"ITEM_UNAVAILABLE","This item left storage. Reconcile its movement before counting.");
   const entry={
     at:new Date().toISOString(),
     actor_id:actor.id,
@@ -339,7 +425,8 @@ export async function scanStocktakeItem(
   const nextEvidence=[...(Array.isArray(si.evidence)?si.evidence:[]),entry];
 
   if(input.status==="matched") {
-    const loc=resolvedActualLocation??si.expected_location;
+    const loc=resolvedActualLocation??(si.state==="recount_required"?null:si.expected_location);
+    guard(loc&&loc===si.expected_location&&loc===item.location_id,"LOCATION_REQUIRED","Scan the expected location or report the discrepancy.",422);
     await db.query(
       "update stocktake_items set actual_location=$2,state='matched',revision=$3,evidence=$4 where id=$1",
       [si.id,loc,item.revision,JSON.stringify(nextEvidence)]
@@ -349,16 +436,11 @@ export async function scanStocktakeItem(
   }
 
   if(input.status==="found") {
-    const loc=resolvedActualLocation??si.expected_location??item.location_id;
-    guard(loc,"LOCATION_REQUIRED","Specify the storage location where the recovered item was found.",422);
-    if(item.location_id!==loc) {
-      await requireSpace(db,loc,1);
-      await db.query("update warehouse_items set location_id=$2,revision=revision+1 where id=$1",[item.id,loc]);
-      await db.query("insert into storage_events(item_id,from_location_id,to_location_id,action,operator_id) values($1,$2,$3,'stocktake_recovery',$4)",[item.id,item.location_id,loc,actor.id]);
-    }
+    const loc=resolvedActualLocation;
+    guard(loc&&loc===si.expected_location&&loc===item.location_id,"LOCATION_REQUIRED","Scan the original bin for recovery. A different bin requires a relocation discrepancy and independent review.",422);
     await db.query(
-      "update stocktake_items set actual_location=$2,state='matched',evidence=$3 where id=$1",
-      [si.id,loc,JSON.stringify(nextEvidence)]
+      "update stocktake_items set actual_location=$2,state='matched',evidence=$3,revision=$4 where id=$1",
+      [si.id,loc,JSON.stringify(nextEvidence),item.revision]
     );
     await db.query("delete from inventory_adjustments where stocktake_item_id=$1 and approved_by is null",[si.id]);
     await audit(db,actor,"stocktake_item_recovered","stocktakes",stocktakeId,{item_id:item.id,location_id:loc,note:input.note??null});
@@ -380,15 +462,15 @@ export async function scanStocktakeItem(
 
 export async function submitStocktake(db:DB,actor:Actor,stocktakeId:string,input:{reason?:string}) {
   role(actor,"receiver","warehouse_admin","super_admin");
-  const st=await one(db,"select * from stocktakes where id=$1 for update",[stocktakeId]);
+  const st=await lockStocktake(db,actor,stocktakeId);
   guard(st.state==="in_progress","STOCKTAKE_UNAVAILABLE","This stocktake has already been submitted.");
   const items=(await db.query(
-    `select si.*,w.custody_state,w.location_id current_location_id
+    `select si.*,w.custody_state,w.location_id current_location_id,w.revision current_revision
      from stocktake_items si join warehouse_items w on w.id=si.item_id
-     where si.stocktake_id=$1 for update of si`,
+     where si.stocktake_id=$1 order by w.id for update of si,w`,
     [stocktakeId]
   )).rows;
-  const unfinished=items.filter(i=>["pending","recount_required"].includes(i.state));
+  const unfinished=items.filter(i=>["pending","recount_required"].includes(i.state)||i.current_revision!==i.revision);
   guard(unfinished.length===0,"STOCKTAKE_INCOMPLETE","Scan or recount all pending items before submitting the stocktake.");
   const discrepancies=items.filter(i=>i.state==="investigating");
   const matchedIds=items.filter(i=>i.state==="matched").map(i=>i.id);
@@ -416,6 +498,7 @@ export async function submitStocktake(db:DB,actor:Actor,stocktakeId:string,input
   const nextState=discrepancies.length>0?"submitted":"approved";
   await db.query("update stocktakes set state=$2 where id=$1",[stocktakeId,nextState]);
   await audit(db,actor,"submit_stocktake","stocktakes",stocktakeId,{discrepancies:discrepancies.length,state:nextState});
+  if(discrepancies.length) await notifyStocktake(db,actor,stocktakeId,st.operator_id,"review");
   return {id:stocktakeId,state:nextState,discrepancy_count:discrepancies.length};
 }
 
@@ -426,11 +509,11 @@ export async function approveStocktake(
   input:{decision:"approve"|"recount";reason:string}
 ) {
   role(actor,"warehouse_admin","super_admin");
-  const st=await one(db,"select * from stocktakes where id=$1 for update",[stocktakeId]);
+  const st=await lockStocktake(db,actor,stocktakeId,true);
   guard(st.state==="submitted","STOCKTAKE_UNAVAILABLE","Only submitted stocktakes with discrepancies require review.");
   const adjustments=(await db.query(
     `select ia.*,si.item_id,si.state item_state,si.expected_location,si.actual_location,
-            w.org_id,w.code item_code
+            w.org_id,w.code item_code,w.revision current_revision,si.revision snapshot_revision,w.location_id current_location
      from inventory_adjustments ia
      join stocktake_items si on si.id=ia.stocktake_item_id
      join warehouse_items w on w.id=si.item_id
@@ -438,7 +521,7 @@ export async function approveStocktake(
     [stocktakeId]
   )).rows;
   guard(
-    st.operator_id!==actor.id && adjustments.every(a=>a.requested_by!==actor.id),
+    st.operator_id!==actor.id && st.submitted_by!==actor.id && adjustments.every(a=>a.requested_by!==actor.id),
     "SELF_REVIEW_FORBIDDEN",
     "Stocktake adjustments must be reviewed by a different staff member.",
     403
@@ -447,14 +530,13 @@ export async function approveStocktake(
     await db.query("update stocktake_items set state='recount_required' where stocktake_id=$1 and state='investigating'",[stocktakeId]);
     await db.query("update stocktakes set state='in_progress' where id=$1",[stocktakeId]);
     await audit(db,actor,"recount_stocktake","stocktakes",stocktakeId,{reason:input.reason.trim()});
+    await notifyStocktake(db,actor,stocktakeId,st.operator_id,"recount");
     return {id:stocktakeId,state:"in_progress"};
   }
+  guard(adjustments.every(a=>a.item_state==="investigating"&&a.current_revision===a.snapshot_revision&&a.current_location===a.expected_location),
+    "STOCKTAKE_INCOMPLETE","Return this count for a new scan before approving a changed item.");
   let appliedAdjustments=0;
   for(const adj of adjustments) {
-    if(adj.item_state!=="investigating") {
-      await db.query("delete from inventory_adjustments where id=$1 and approved_by is null",[adj.id]);
-      continue;
-    }
     await db.query("update inventory_adjustments set approved_by=$2 where id=$1",[adj.id,actor.id]);
     if(adj.actual_location) {
       await requireSpace(db,adj.actual_location,1);
@@ -509,6 +591,7 @@ export async function approveStocktake(
   }
   await db.query("update stocktakes set state='approved' where id=$1",[stocktakeId]);
   await audit(db,actor,"approve_stocktake","stocktakes",stocktakeId,{reason:input.reason.trim(),adjusted_count:appliedAdjustments});
+  await notifyStocktake(db,actor,stocktakeId,st.operator_id,"approved");
   return {id:stocktakeId,state:"approved",adjusted_count:appliedAdjustments};
 }
 

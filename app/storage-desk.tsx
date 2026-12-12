@@ -537,13 +537,15 @@ export function StocktakeReviewAndIncidentPanel() {
 }
 
 export function StorageMove({path="/wh/storage",actor}:{path?:string;actor?:Row}) {
+  const stocktakeId=path.startsWith("/wh/stocktakes/")?path.slice("/wh/stocktakes/".length).toLowerCase():null;
+  const stocktakePath=path==="/wh/stocktakes"||stocktakeId!==null;
   const [filterItem,setFilterItem]=useState("");
   const [filterLoc,setFilterLoc]=useState("");
   const [filterStaff,setFilterStaff]=useState("");
   const [filterAction,setFilterAction]=useState("");
   const [filterDays,setFilterDays]=useState("");
   const storageUrl=(()=>{
-    if(path==="/wh/stocktakes") return null;
+    if(stocktakePath) return null;
     const p=new URLSearchParams();
     if(filterItem.trim()) p.set("item",filterItem.trim());
     if(filterLoc.trim()) p.set("location",filterLoc.trim());
@@ -566,18 +568,21 @@ export function StorageMove({path="/wh/storage",actor}:{path?:string;actor?:Row}
     if(it) setCode(it);
     if(loc) { setPrefilledLoc(loc); setLockedTarget(loc); }
   },[]);
-  const found=useLoad(code?"/staff/items/by-code?"+new URLSearchParams({code}):null);
+  const found=useLoad(!stocktakePath&&code?"/staff/items/by-code?"+new URLSearchParams({code}):null);
   const item=found.data?.item;
   const canMove=Boolean(!actor?.roles || actor.roles.some((r:string)=>["receiver","warehouse_admin"].includes(r)));
   const canManageLocations=Boolean(actor?.roles?.includes("super_admin"));
-  if(path==="/wh/stocktakes") {
+  if(stocktakePath) {
     return <>
       <div className="page-head row">
         <div><h1>库存盘点与差异核销</h1>
           <p className="muted">按仓区或全仓创建盘点快照，支持扫码实盘与主管独立复核；历史原始差异、批准调整及事故冻结永久留痕。</p></div>
-        <div className="head-actions"><Link className="button" href="/wh/storage">库位移转</Link></div>
+        <div className="head-actions">
+          {stocktakeId!==null&&<Link className="button" href="/wh/stocktakes">全部盘点任务</Link>}
+          <Link className="button" href="/wh/storage">库位移转</Link>
+        </div>
       </div>
-      <StocktakeWorkspace actor={actor}/>
+      <StocktakeWorkspace key={path} actor={actor} stocktakeId={stocktakeId}/>
     </>;
   }
   const refLocations=(data?.locations??[]).filter((row:Row)=>row.zone==="reference");
@@ -735,18 +740,32 @@ export function StorageMove({path="/wh/storage",actor}:{path?:string;actor?:Row}
   </>;
 }
 
-function StocktakeWorkspace({actor}:{actor?:Row}) {
-  const {data,error,reload}=useLoad("/staff/stocktakes");
-  const [selectedId,setSelectedId]=useState("");
-  const rows:Row[]=data?.rows??[];
-  const active=rows.find(r=>r.id===selectedId)??rows[0];
+function StocktakeWorkspace({actor,stocktakeId}:{actor?:Row;stocktakeId:string|null}) {
+  const detail=stocktakeId!==null;
+  const {data,error,reload}=useLoad(detail?"/staff/stocktakes?"+new URLSearchParams({id:stocktakeId}):"/staff/stocktakes");
+  // useLoad retains the last successful body on a reload error. Never show that
+  // body (or the most recent count) in place of an unavailable snapshot.
+  if(error) return <Panel title={detail?"无法打开此盘点任务":"暂时无法读取盘点任务"}>
+    <ErrorBlock error={error}/>
+    {detail&&<p>记录不存在或不在当前仓库权限内时，不会打开其他盘点单。</p>}
+    <Action run={async()=>reload()}>重新读取</Action>
+  </Panel>;
+  if(!data) return <Panel title="库存盘点"><p>正在读取盘点快照…</p></Panel>;
+  const rows:Row[]=data.rows??[];
+  const active=detail&&rows.length===1&&rows[0].id===stocktakeId?rows[0]:null;
+  if(detail&&!active) return <Panel title="无法打开此盘点任务"><Empty>未找到与通知一致的盘点快照，请核对任务或仓库权限。</Empty></Panel>;
   const activeItems:Row[]=active?.items??[];
-  const canCreateOrScan=Boolean(!actor?.roles || actor.roles.some((r:string)=>["receiver","warehouse_admin","super_admin"].includes(r)));
+  const canCreateOrScan=Boolean(actor?.roles?.some((r:string)=>["receiver","warehouse_admin","super_admin"].includes(r)));
   const canApproveStocktake=Boolean(actor?.roles?.some((r:string)=>["warehouse_admin","super_admin"].includes(r)));
-  const isSelfOperator=Boolean(active&&actor?.id&&(active.operator_id===actor.id||activeItems.some((i:Row)=>i.requested_by===actor.id)));
-  return <Panel title="盘点任务列表与扫码作业">
-    <p className="muted">按仓区或全仓创建盘点快照；盘点期间并发移库/出库自动提示重盘，缺失/错位实物冻结出库直至寻回或事故结案。</p>
-    {error&&<ErrorBlock error={error}/>}
+  const isSelfOperator=Boolean(active&&actor?.id&&(active.operator_id===actor.id||active.submitted_by===actor.id||activeItems.some((i:Row)=>i.requested_by===actor.id)));
+  const needsScan=(it:Row)=>["pending","recount_required"].includes(it.state)||it.live_revision!==it.revision;
+  const pending=activeItems.filter(needsScan).length;
+  const investigating=activeItems.filter(i=>i.state==="investigating").length;
+  const frozen=investigating+activeItems.filter(i=>i.state==="recount_required"&&i.adjustment_id&&!i.approved_by).length;
+  const statusLabel=(state:string)=>state==="in_progress"?"盘点中":state==="submitted"?"待主管复核":state==="approved"?"已完成归档":state;
+  const entryLabels:Record<string,string>={matched:"核对相符",missing:"实物缺失",relocated:"发现错位",found:"实物寻回",concurrent_movement_recount:"盘点期间发生移位，已触发重盘"};
+  if(!detail) return <Panel title="盘点任务列表与扫码作业">
+    <p className="muted">按仓区或权限内全部仓库创建快照。打开指定盘点单后扫码、提交或复核，历史通知可直接打开原单。</p>
     <div className="ops-columns">
       <div>
         {canCreateOrScan?<Form label="创建盘点任务" run={async f=>{
@@ -755,31 +774,44 @@ function StocktakeWorkspace({actor}:{actor?:Row}) {
             ...(zoneVal?{zone:zoneVal}:{}),
             note:text(f,"note"),
           });
-          setSelectedId(res.id);
-          reload();
+          location.assign("/wh/stocktakes/"+encodeURIComponent(res.id));
         }}>
-          <Select label="仓区范围（留空为全仓在库实物）" name="zone" required={false} choices={zoneChoices}/>
+          <Select label="仓区范围（留空为权限内全部在库实物）" name="zone" required={false} choices={zoneChoices}/>
           <Field label="盘点备注" name="note" required={false}/>
         </Form>:<Empty>当前角色无盘点创建权限。</Empty>}
       </div>
-      <div>
-        {active?<div className="stack">
+      <div className="stack">
+        <strong>最近盘点任务</strong>
+        <Table headers={["盘点单 / 快照时间","范围 / 发起人","实物 / 差异","状态"]} rows={rows.map(st=>[
+          <div className="cell-stack" key="id"><Link href={"/wh/stocktakes/"+encodeURIComponent(st.id)}>盘点 #{st.id.slice(0,8)}</Link><small>{stamp(st.snapshot_at)}</small></div>,
+          <div className="cell-stack" key="scope"><span>{zones[st.scope?.zone]??"指定范围"} · {st.scope?.location_ids?.length??0} 个库位</span><small>{st.operator_name}</small>{st.scope?.note&&<small>{st.scope.note}</small>}</div>,
+          `${st.items.length} 件 / ${st.original_discrepancy_count} 件`,
+          <Tag key="state">{statusLabel(st.state)}</Tag>,
+        ])} empty="尚无盘点任务。"/>
+      </div>
+    </div>
+  </Panel>;
+  if(!active) return null;
+  return <Panel title="盘点快照与扫码作业">
+        <div className="stack">
           <div className="row" style={{justifyContent:"space-between"}}>
             <div>
-              <strong className="code">盘点 #{active.id.slice(0,8)}</strong> · <Tag>{active.state==="in_progress"?"盘点中":active.state==="submitted"?"待主管复核":active.state==="approved"?"已完成归档":active.state}</Tag> · 发起人 {active.operator_name??"—"}{active.approved_by_name?` · 审批人 ${active.approved_by_name}`:""}
+              <strong className="code">盘点 #{active.id.slice(0,8)}</strong> · <Tag>{statusLabel(active.state)}</Tag> · 发起人 {active.operator_name??"—"}{active.approved_by_name?` · 审批人 ${active.approved_by_name}`:""}
               <p className="muted">
                 快照时间：{stamp(active.snapshot_at)} · 总数 {activeItems.length}
                 {" / "}当前相符 {activeItems.filter(i=>i.state==="matched").length}
                 {" / "}原始发现差异 {active.original_discrepancy_count??activeItems.filter(i=>i.state==="investigating"||i.state==="adjusted"||Boolean(i.adjustment_id)).length}
                 {" / "}已批准调账 {active.approved_adjustment_count??activeItems.filter(i=>i.state==="adjusted"||Boolean(i.approved_by)).length}
-                {" / "}未决冻结 {activeItems.filter(i=>i.state==="investigating"||i.state==="recount_required").length}
+                {" / "}未决冻结 {frozen}
+                {active.state==="in_progress"&&` / 待扫码或重盘 ${pending}`}
               </p>
             </div>
-            {rows.length>1&&<select value={active.id} onChange={e=>setSelectedId(e.target.value)}>
-              {rows.map(r=><option key={r.id} value={r.id}>盘点 #{r.id.slice(0,8)} ({r.state})</option>)}
-            </select>}
+            <Action run={async()=>reload()}>刷新盘点快照</Action>
           </div>
-          {active.state==="in_progress"&&canCreateOrScan&&<Form label="录入盘点结果" run={async f=>{
+          <p>{zones[active.scope?.zone]??"指定范围"} · {active.scope?.location_ids?.length??0} 个库位{active.scope?.note&&` · ${active.scope.note}`}</p>
+          {active.recount_reason&&<div className="notice">上次退回原因：{active.recount_reason}</div>}
+          {active.approval_reason&&<p>复核结论：{active.approval_reason}</p>}
+          {(active.state==="in_progress"||(active.state==="submitted"&&investigating>0))&&canCreateOrScan&&<Form key={active.state} label={active.state==="submitted"?"登记寻回并保留复核":"录入盘点结果"} run={async f=>{
             const raw=text(f,"item_code");
             const loc=text(f,"actual_location");
             await request(`/staff/stocktakes/${active.id}/scan`,"POST",{
@@ -791,8 +823,8 @@ function StocktakeWorkspace({actor}:{actor?:Row}) {
             reload();
           }}>
             <div className="grid two">
-              <Field label="实物编号或 ID" name="item_code"/>
-              <Select label="盘点结果" name="status" choices={[
+              <Field label="扫码或输入实物编号" name="item_code"/>
+              <Select label="盘点结果" name="status" choices={active.state==="submitted"?[{id:"found",label:"寻回解冻"}]:[
                 {id:"matched",label:"账实相符 (matched)"},
                 {id:"missing",label:"缺失冻结 (missing)"},
                 {id:"relocated",label:"错位 (relocated)"},
@@ -800,14 +832,17 @@ function StocktakeWorkspace({actor}:{actor?:Row}) {
               ]}/>
             </div>
             <div className="grid two">
-              <Field label="实盘库位码（如 A-01-01 或库位 UUID，错位/寻回时填写）" name="actual_location" required={false}/>
+              <Field label="实盘库位码（错位、重盘核对或原位寻回时必填）" name="actual_location" required={active.state==="submitted"}/>
               <Field label="差异说明" name="note" required={false}/>
             </div>
           </Form>}
-          {active.state==="in_progress"&&canCreateOrScan&&<Action run={async()=>{
-            await request(`/staff/stocktakes/${active.id}/submit`,"POST",{reason:"Submitted from stocktake workspace"});
+          {active.state==="in_progress"&&canCreateOrScan&&<Form label="提交盘点结果（有差异自动转主管复核）" submitDisabled={pending>0} run={async f=>{
+            await request(`/staff/stocktakes/${active.id}/submit`,"POST",{reason:text(f,"reason")});
             reload();
-          }}>提交盘点结果（有差异自动转主管复核）</Action>}
+          }}>
+            {pending>0?<div className="notice">仍有 {pending} 件待扫码或重盘，核对后方可提交。</div>:
+              investigating>0?<Field label="差异原因与复核依据" name="reason"/>:<p>无未决差异，提交后将归档。</p>}
+          </Form>}
           {active.state==="submitted"&&(
             canApproveStocktake?(
               isSelfOperator
@@ -825,7 +860,7 @@ function StocktakeWorkspace({actor}:{actor?:Row}) {
                       {id:"approve",label:"批准库存位置/盘点调整"},
                       {id:"recount",label:"退回重新复盘 (recount)"},
                     ]}/>
-                    <Field label="复核结论与处理说明" name="reason" value="Approved stocktake discrepancy"/>
+                    <Field label="复核结论与处理说明" name="reason"/>
                   </Form>
                 </div>
             ):<div className="notice">盘点已提交，等待仓库主管独立复核批准。</div>
@@ -846,15 +881,19 @@ function StocktakeWorkspace({actor}:{actor?:Row}) {
               {it.live_location_code&&<small className="muted">现库位 {it.live_location_code}</small>}
             </div>,
             <div key="st" className="cell-stack">
-              <Tag tone={it.state==="investigating"?"red":it.state==="adjusted"?"yellow":"green"}>
-                {it.state==="adjusted"?"已批准差异调账":it.state==="investigating"?"差异冻结调查中":it.state==="recount_required"?"退回重盘":"账实相符"}
+              <Tag tone={it.state==="investigating"?"red":it.state==="adjusted"||(active.state==="in_progress"&&needsScan(it))?"yellow":"green"}>
+                {it.state==="adjusted"?"已批准差异调账":it.state==="investigating"?"差异冻结调查中":it.state==="pending"?"待扫码":active.state==="in_progress"&&needsScan(it)?(it.adjustment_id?"冻结中，待重盘":"请按现库位重盘"):"账实相符"}
               </Tag>
               {it.approved_by_name&&<small className="muted">审批：{it.approved_by_name}</small>}
             </div>,
-            it.adjustment_reason||"—",
+            <div key="evidence" className="cell-stack">
+              {it.adjustment_reason&&<span>{it.adjustment_reason}</span>}
+              {Array.isArray(it.evidence)&&it.evidence.map((e:Row,n:number)=><small key={n}>
+                {stamp(e.at)} · {entryLabels[e.event??e.status]??"盘点记录"}{e.note&&` · ${e.note}`}
+              </small>)}
+              {!it.adjustment_reason&&!it.evidence?.length&&"—"}
+            </div>,
           ])} empty="该盘点范围下无在库实物。"/>
-        </div>:<Empty>尚无盘点任务，请先在左侧创建。</Empty>}
-      </div>
-    </div>
+        </div>
   </Panel>;
 }

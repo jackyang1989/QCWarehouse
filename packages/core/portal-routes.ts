@@ -108,7 +108,7 @@ export function canOpenStaffPage(path:string,route:PortalRoute,roles:readonly st
   if(path==="/admin/integrations/ocr"&&hasOcrPagePermission(permissions)) return true;
   if(route.view==="staff-notifications") return hasStaffAccess(roles,["receiver","inspector","reviewer","warehouse_admin","support","super_admin","template_admin","finance"]);
   if(route.view==="task"||route.view==="order-inspect"||route.view==="warehouse-compare"||route.view==="warehouse-compare-task") return hasStaffAccess(roles,["inspector","reviewer","warehouse_admin","super_admin"]);
-  if(route.view==="warehouse-putaway") return hasStaffAccess(roles,staffAccess.intake);
+  if(route.view==="warehouse-putaway"||route.view==="storage-move"&&"id" in route) return hasStaffAccess(roles,staffAccess.intake);
   if(route.view==="admin-tracking-detail") return hasStaffAccess(roles,staffAccess.tracking);
   if(route.view==="dispatch-batch") return hasStaffAccess(roles,staffAccess.dispatch);
   if(route.view==="staff-report") return hasStaffAccess(roles,[...staffAccess.reportEditing,"support","inspector"]);
@@ -144,7 +144,7 @@ export const legalPages = {
 
 type Area = "public" | "customer" | "warehouse" | "admin";
 type StaticView = "public-home" | "catalog" | "public-shipping-calculator" | "how-it-works" | "faq" | "report-guide" | "public-inquiry" | "legal" | "login" | "onboarding" | "account-recovery" | "staff-login" | "staff-mfa" | "customer" | "customer-cart" | "customer-manual-quotes" | "product-history" | "customer-addresses" | "customer-actions" | "customer-shipments" | "customer-golden-samples" | "warehouse" | "admin" | "admin-customers" | "admin-inspections" | "admin-media" | "admin-integrations" | "admin-translations" | "admin-knowledge" | "admin-measurement-templates" | "admin-report-templates" | "admin-pricing" | "admin-shipping-rates" | "admin-storage-policy" | "admin-website" | "admin-inquiries" | "admin-instructions" | "admin-label-templates" | "admin-reconciliation" | "admin-backups" | "admin-monitoring" | "admin-dispatch" | "admin-exceptions" | "staff-notifications" | "staff-tickets" | "logistics" | "logistics-configuration" | "storage-move" | "storage-locations" | "warehouse-scan" | "warehouse-mobile" | "warehouse-camera" | "warehouse-receiving" | "warehouse-identify" | "warehouse-compare" | "warehouse-putaway" | "warehouse-packing" | "report-desk" | "operations";
-type DetailView = "order" | "report" | "parcel" | "shipment" | "task" | "order-inspect" | "warehouse-compare-task" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "order-exception" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-inspection-task" | "admin-media-detail" | "admin-tracking-detail" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
+type DetailView = "storage-move" | "order" | "report" | "parcel" | "shipment" | "task" | "order-inspect" | "warehouse-compare-task" | "demo" | "warehouse-package" | "warehouse-item" | "customer-case" | "order-exception" | "staff-ticket" | "staff-order" | "admin-customer" | "admin-payment" | "admin-refund" | "admin-incident" | "admin-disposal" | "admin-inspection-task" | "admin-media-detail" | "admin-tracking-detail" | "order-quote" | "order-shipment" | "dispatch-batch" | "staff-report" | "public-manual-quote";
 export const orderSections={
   payment:"Payment","send-items":"Send Your Items",parcels:"Parcels",dispositions:"Item instructions",storage:"Storage","after-sales":"After-sales",
 } as const;
@@ -254,6 +254,7 @@ const details:{pattern:RegExp;area:Area;view:DetailView}[]=[
   {pattern:new RegExp("^/wh/inspect/"+uuid+"$"),area:"warehouse",view:"task"},
   {pattern:new RegExp("^/wh/compare/"+uuid+"$"),area:"warehouse",view:"warehouse-compare-task"},
   {pattern:new RegExp("^/wh/task/"+uuid+"$"),area:"warehouse",view:"task"},
+  {pattern:new RegExp("^/wh/stocktakes/"+uuid+"$"),area:"warehouse",view:"storage-move"},
   {pattern:new RegExp("^/wh/dispatch/"+uuid+"$"),area:"warehouse",view:"dispatch-batch"},
   {pattern:new RegExp("^/wh/review/"+uuid+"$"),area:"warehouse",view:"staff-report"},
   {pattern:/^\/wh\/packages\/(P(?:\d{5,8}|-[A-Z0-9-]{1,64}))$/,area:"warehouse",view:"warehouse-package"},

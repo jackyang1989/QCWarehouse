@@ -166,6 +166,11 @@ export function notificationActionPath(
 ): string {
   const ticketId = typeof payload.ticket_id === "string" ? payload.ticket_id : null;
   if (recipientKind === "staff") {
+    if (template.startsWith("stocktake.")) {
+      const id = z.uuid().safeParse(payload.stocktake_id);
+      return id.success && ["stocktake.assigned", "stocktake.review", "stocktake.recount", "stocktake.approved"].includes(template)
+        ? `/wh/stocktakes/${id.data}` : "/wh/notifications";
+    }
     const trackingPath = template === "tracking.exception_opened" ? staffTrackingRecordPath(payload.tracker_id) : null;
     if (trackingPath) return trackingPath;
     if (ticketId) return `/admin/tickets/${ticketId}`;
@@ -205,6 +210,10 @@ export function notificationActionPath(
 export function buildInAppTitle(template: string, locale: EnabledLocale, orderPublicNo?: string | null): string {
   const ref = orderPublicNo ? ` (${orderPublicNo})` : "";
   const zh: Record<string, string> = {
+    "stocktake.assigned": "新盘点任务：请按快照逐件扫码",
+    "stocktake.review": "盘点差异待独立复核",
+    "stocktake.recount": "盘点已退回，请核对原因并重盘",
+    "stocktake.approved": "盘点已完成，查看差异处理结果",
     "account.registered": "工作台已就绪",
     "billing.payment_reminder": `待付款账单提醒${ref}`,
     "payment.confirmed": `付款已确认${ref}`,
@@ -251,6 +260,10 @@ export function buildInAppTitle(template: string, locale: EnabledLocale, orderPu
     "ticket.reply": "客服工单有新回复",
   };
   const en: Record<string, string> = {
+    "stocktake.assigned": "New stocktake: scan the items in this snapshot",
+    "stocktake.review": "Stocktake discrepancies need independent review",
+    "stocktake.recount": "Stocktake returned: check the reason and recount",
+    "stocktake.approved": "Stocktake completed: review the results",
     "account.registered": "Your workspace is ready",
     "billing.payment_reminder": `Payment reminder for your billing statement${ref}`,
     "payment.confirmed": `Payment confirmed${ref}`,

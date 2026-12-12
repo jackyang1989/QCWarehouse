@@ -2165,7 +2165,9 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   const store=path.match(/^\/staff\/dispositions\/([a-f0-9-]{36})\/storage-quote$/i);
   if(method==="POST" && store) return extraWrite(req,path,actor,z.object({days:z.number().int().min(1).max(365).optional()}),(db,a,b)=>storageQuote(db,a,idSchema.parse(store[1]),b));
   if(method==="GET" && path==="/staff/stocktakes") {
-    return json(await transaction(db=>listStocktakes(db,actorRequired(actor))));
+    const ids=url.searchParams.getAll("id");
+    const stocktakeId=ids.length ? z.array(idSchema).length(1).parse(ids)[0] : undefined;
+    return json(await transaction(db=>listStocktakes(db,actorRequired(actor),stocktakeId)));
   }
   if(method==="POST" && path==="/staff/stocktakes") {
     return extraWrite(req,path,actor,z.object({
