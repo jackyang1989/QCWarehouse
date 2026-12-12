@@ -1,4 +1,5 @@
 import type { DB } from "../db";
+import { activeReinspectionSql } from "./report-reinspection";
 import { guard, one, type Actor } from "./common";
 import { resolveScopedWarehouses } from "./label-templates";
 
@@ -52,20 +53,31 @@ export const queueStateSql=`t.paused_at,coalesce(t.pause_reason,dwi.pause_reason
   ${queuePrioritySql} priority,${queueDeadlineSql} sla_due_at,
   coalesce(${queueDeadlineSql}<=now() and ctb.batch_sla_paused_at is null,false) sla_overdue,
   ceil(extract(epoch from (${queueDeadlineSql}-now()))/60)::int sla_remaining_minutes,
-  array(select ob.reason from order_blocks ob where ob.order_id=o.id and ob.resolved_at is null order by ob.opened_at) order_blocks`;
+  (select jsonb_build_object('case_id',c.id,'case_code',c.case_code,'report_batch_id',br.compiled_batch_id,
+      '_requesters',jsonb_build_array(c.opened_by,rw.authorized_by),'active',${activeReinspectionSql}) from report_reinspection_tasks rw
+     join report_correction_cases c on c.id=rw.correction_case_id
+     join report_business_reports br on br.id=c.business_report_id where rw.task_id=t.id) reinspection,
+  array(select ob.reason from order_blocks ob where ob.order_id=o.id and ob.resolved_at is null
+    and (ob.reason<>'report_correction_freeze' or t.reinspection_case_id is null or ob.object_key is distinct from t.reinspection_case_id::text)
+    order by ob.opened_at) order_blocks`;
 
 export function queueAction(task:Record<string,any>,actor:Actor,gaps:string[]=task.line_attributes?.paid_scope_blocked??[]) {
   const paidScopeBlocked=gaps.some(code=>task.compiled_modules?.includes(code));
   const assignedElsewhere=Boolean([task.assignee_id,task.dispatch_assignee_id].some(id=>id&&id!==actor.id));
   const paused=Boolean(task.paused_at||["paused","handover_pending","cancelled","completed"].includes(task.dispatch_status));
-  const available=["queued","inspecting"].includes(task.order_state)||
+  const available=task.reinspection?Boolean(task.reinspection.active):["queued","inspecting"].includes(task.order_state)||
     Boolean(task.carton_package_id&&["awaiting_samples","samples_ready"].includes(task.order_state));
   const blocked=Boolean(paidScopeBlocked||paused||task.order_blocks?.length||!available);
-  const canAct=actor.roles.includes("inspector")&&!assignedElsewhere&&!blocked;
+  // Do not show the operator a claim button for their own approval/request.
+  // Never return the internal identity comparison to any client.
+  const requester=task.reinspection?._requesters?.includes(actor.id)===true;
+  const canAct=actor.roles.includes("inspector")&&!assignedElsewhere&&!blocked&&!requester;
   return {
+    ...(task.reinspection ? {reinspection:Object.fromEntries(Object.entries(task.reinspection).filter(([k])=>k!=="_requesters")),
+      independent_operator_required:requester} : {}),
     assigned_elsewhere:assignedElsewhere, blocked, paused, paid_scope_blocked:paidScopeBlocked,
     can_claim:canAct&&task.state==="READY",
     can_resume:canAct&&task.state==="IN_PROGRESS"&&task.assignee_id===actor.id&&
-      (task.order_state==="inspecting"||Boolean(task.carton_package_id)),
+      (Boolean(task.reinspection?.active)||task.order_state==="inspecting"||Boolean(task.carton_package_id)),
   };
 }

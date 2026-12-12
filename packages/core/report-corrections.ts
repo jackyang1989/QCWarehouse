@@ -6,6 +6,7 @@ import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-template
 import { pauseOrResumeOrderStorageForPlatformRework } from "./ordinary-storage";
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
+import { authorizeReinspection, closeReinspectionJobs, reinspectionSummarySql, requireIndependentReinspectionQa } from "./report-reinspection";
 import { recordPostClosureEventInternal } from "./post-closure-events";
 import { createPlatformReworkZeroObligation } from "./unified-receivables";
 
@@ -61,6 +62,7 @@ export const approveRevocationSchema = z.object({
 });
 
 export const initiateReinspectionSchema = z.object({
+  authorize: z.boolean().optional(),
   note: z.string().trim().max(600).optional(),
 });
 
@@ -654,8 +656,10 @@ async function loadCaseChildren(db: DB, caseRow: CorrectionCaseRow) {
     [caseRow.id],
   );
 
+  const work=(await db.query(`select ${reinspectionSummarySql("c")} work from report_correction_cases c where c.id=$1`,[caseRow.id])).rows[0]?.work;
   return {
     case: caseRow,
+    reinspection: work,
     overrides: overrides.rows,
     benchmark_impacts: benchmarkImpacts.rows,
     notifications: notifications.rows,
@@ -1033,6 +1037,7 @@ export async function approveReportReleaseRevocation(
     frozen_benchmark_ids: combinedBenchIds,
   });
 
+  await closeReinspectionJobs(db,caseId);
   return loadCaseChildren(db, updated);
 }
 
@@ -1056,7 +1061,7 @@ export async function initiateReportReinspection(
   await requireCaseWarehouse(db,actor,caseRow);
 
   guard(
-    caseRow.status !== "superseded" && caseRow.status !== "closed_with_limitations",
+    ["open","investigating","reinspection_in_progress"].includes(caseRow.status),
     "INVALID_CORRECTION_STATE",
     `Cannot initiate re-inspection for terminal correction case (${caseRow.status}).`,
     409,
@@ -1072,6 +1077,12 @@ export async function initiateReportReinspection(
   }
 
   requireSource(custody.inWarehouseItemIds.every(id=>caseRow.frozen_item_ids.includes(id)));
+  if(input.authorize) {
+    requireSource(caseRow.status==="reinspection_in_progress" && caseRow.responsibility==="platform_error");
+    await authorizeReinspection(db,actor,caseRow,custody.inWarehouseItemIds);
+    return loadCaseChildren(db,caseRow);
+  }
+  if(caseRow.status==="reinspection_in_progress") return loadCaseChildren(db,caseRow);
   const updated = (
     await db.query<CorrectionCaseRow>(
       `UPDATE report_correction_cases
@@ -1315,6 +1326,21 @@ export async function completeReportCorrectionWithRevision(
   ).rows[0];
   guard(!newReleaseRevoked, "REPORT_RELEASE_REVOKED", "Replacement release itself has been revoked.", 409);
 
+  if(["reinspection_in_progress","awaiting_qa_revision"].includes(caseRow.status) ||
+      caseRow.correction_kind==="reinspection_required" ||
+      (await db.query("select 1 from report_reinspection_tasks where correction_case_id=$1",[caseId])).rowCount) {
+    const verified=(await db.query(`select f.facts from report_fact_versions f
+       join report_correction_cases c on c.business_report_id=f.business_report_id and c.org_id=f.org_id
+       where f.id=$1 and c.id=$2 and f.facts#>>'{reinspection,case_id}'=c.id::text
+       and f.facts#>>'{reinspection,source_release_id}'=c.affected_release_id::text
+       and exists (select 1 from report_reinspection_tasks rt where rt.correction_case_id=c.id)
+       and not exists (select 1 from report_reinspection_tasks rt join inspection_tasks t on t.id=rt.task_id
+         where rt.correction_case_id=c.id and (t.state<>'QA_APPROVED' or not (f.facts#>'{reinspection,tasks}'
+           @> jsonb_build_array(jsonb_build_object('id',t.id)))))`,[newRelease.fact_version_id,caseId])).rows[0];
+    requireSource(verified && newRelease.release_kind==="amendment" && newRelease.fact_version>affectedRel.fact_version);
+    await requireIndependentReinspectionQa(db,actor,verified.facts);
+  }
+
   const reason = (input.resolution_note ?? `Superseded by revision release ${newRelease.release_code}`).slice(0, 600);
   await appendOverrideForFactVersion(db, {
     orgId: caseRow.org_id,
@@ -1461,6 +1487,7 @@ export async function closeCorrectionWithOutboundLimitation(
     },
   });
 
+  await closeReinspectionJobs(db,caseId);
   await audit(db, actor, "report_correction_closed_outbound_limitation", "report_correction_case", caseRow.id, {
     case_code: caseRow.case_code,
     limitation_reason: input.limitation_reason,
@@ -1487,7 +1514,9 @@ export async function listReportCorrectionCases(db: DB, actor: Actor, rawQuery: 
 
   const rows = (
     await db.query<CorrectionCaseRow & { report_code: string; warehouse_id: string | null }>(
-      `SELECT c.*, br.report_code,${reportWarehouseSql} AS warehouse_id
+      `SELECT c.*, br.report_code, f.fact_version as affected_version,
+        array(select i.code from warehouse_items i where i.org_id=c.org_id and i.id=any(c.frozen_item_ids) order by i.code) item_codes,
+        ${reportWarehouseSql} AS warehouse_id,${reinspectionSummarySql("c")} reinspection
        FROM report_correction_cases c
        JOIN report_business_reports br ON br.id=c.business_report_id and br.org_id=c.org_id and br.order_id=c.order_id
        JOIN report_fact_versions f on f.id=c.affected_fact_version_id and f.business_report_id=br.id and f.org_id=br.org_id

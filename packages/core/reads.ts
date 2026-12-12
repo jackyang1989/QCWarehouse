@@ -15,6 +15,7 @@ import { quotePolicy } from "./quote-policy";
 import { itemInspectionStageSql } from "./inspection-stage";
 import { resolveScopedWarehouses } from "./label-templates";
 import { queuePaidScopeGaps } from "./paid-scope-recovery";
+import { activeReinspectionSql } from "./report-reinspection";
 import { inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
 import { orderOperationNotes } from "./order-operation-notes";
 import { effectiveLaunchMode } from "./operations";
@@ -1118,8 +1119,9 @@ export async function warehouseDesk(db:DB,actor:Actor) {
     left join order_line_item_links a on a.id=t.assignment_id left join expected_items e on e.id=a.expected_item_id
     left join warehouse_items w on w.id=a.item_id left join storage_locations sl on sl.id=w.location_id left join packages p on p.id=w.package_id
     where t.state in ('READY','IN_PROGRESS','SUBMITTED') and ${inspectionWarehouseAllowed("$1")}
-      and (o.state in ('queued','inspecting','qa_review','on_hold')
-        or (t.carton_package_id is not null and o.state in ('awaiting_samples','samples_ready')))
+      and ((t.reinspection_case_id is not null and ${activeReinspectionSql})
+        or (t.reinspection_case_id is null and (o.state in ('queued','inspecting','qa_review','on_hold')
+          or (t.carton_package_id is not null and o.state in ('awaiting_samples','samples_ready')))))
     order by ${queueOrderSql}`,[await resolveScopedWarehouses(db,actor)])).rows:[];
   const paidGaps=await queuePaidScopeGaps(db,tasks);
   for(const task of tasks) Object.assign(task,queueAction(task,actor,paidGaps.get(task.order_line_id)));

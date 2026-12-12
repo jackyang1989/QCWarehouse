@@ -1,5 +1,6 @@
 import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
+import sharp from "sharp";
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -146,13 +147,13 @@ class Client {
     const req = new Request(`${appOrigin}/api/v1${reqPath}`, {
       method,
       headers: {
-        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        ...(body !== undefined ? { "content-type": Buffer.isBuffer(body)?"image/jpeg":"application/json" } : {}),
         ...(this.jar.size ? { cookie: this.cookieHeader() } : {}),
         ...(method === "GET" || !csrf ? {} : { "x-csrf-token": csrf }),
         ...(method !== "GET" ? { "idempotency-key": key } : {}),
         origin: appOrigin,
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined ? undefined : Buffer.isBuffer(body)?new Uint8Array(body):JSON.stringify(body),
     });
     const res = await handle(req, reqPath.split("?")[0]);
     for (const h of res.headers.getSetCookie?.() ?? []) {
@@ -809,47 +810,169 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   ).rows[0]!;
   const initialFreeMs = new Date(initialClock.free_until_at).getTime();
 
-  const opened = await inspectorA.client.fetch(
-    "/staff/reports/corrections",
-    {
-      business_report_id: revOrd.reportId,
-      correction_kind: "major_factual_error",
-      severity: "major",
-      responsibility: "platform_error",
-      reason: "Correcting chest_width measurement from 54.2 to 54.8 cm",
-    },
-    "POST",
-    201,
-  );
-  const caseId = String(opened.body.case.id);
+  const support = (await createStaff(["support"], "support-w60", [wh1Id], true)).client;
+  const originalTicket=(await custA.client.fetch("/me/support/cases",{
+    order_id:revOrd.orderId,item_id:revOrd.itemId,report_id:revOrd.reportId,taxonomy_code:"inspection_retest",
+    subject:"Please check the chest width", message:"Could the original sample be measured again?",
+  },"POST",201)).body;
+  const originalDesk="/staff/support/tickets/"+originalTicket.id;
+  const requested=(await support.fetch(originalDesk+"/collaborations",{
+    collab_type:"reinspection_retest",business_report_id:revOrd.reportId,affected_release_id:revOrd.v1ReleaseId,
+    correction_kind:"major_factual_error",severity:"major",responsibility:"platform_error",
+    assigned_role:"reviewer",due_at:new Date(Date.now()+86400_000).toISOString(),
+    title:"Correcting chest_width measurement from 54.2 to 54.8 cm",
+    instructions:"Verify the original item and frozen readings before approving repeat measurement.",
+  },"POST",201)).body;
+  const caseId=String(requested.linked_entity_id);
+  const workProgress=async()=>(await support.fetch(originalDesk)).body.collaborations.find((c:any)=>c.id===requested.id).reinspection;
+  assert.equal((await workProgress()).stage,"approval_required");
+  assert.deepEqual((await workProgress()).jobs,[]);
+  const noAccess=(await createStaff(["support"],"support-b60",[wh2Id],true)).client;
+  assert.equal((await noAccess.fetch(originalDesk)).body.collaborations[0].reinspection,null);
 
   // Backdate paused_started_at by 120 seconds so elapsed pause is deterministic (>0s and <<15 days)
   await pool.query(`UPDATE storage_custody_clocks SET paused_started_at = now() - interval '120 seconds' WHERE id = $1`, [initialClock.id]);
 
   // Physical re-inspection succeeds while item is in warehouse
-  const reinspRes = await inspectorA.client.fetch(`/staff/reports/corrections/${caseId}/reinspection/start`, { note: "Rechecking item in bay A" }, "POST", 200);
+  const operator=await createStaff(["inspector"],"reinspect-60",[wh1Id],true);
+  const reinspRes = await operator.client.fetch(`/staff/reports/corrections/${caseId}/reinspection/start`, { note: "Rechecking item in bay A" }, "POST", 200);
   assert.equal(reinspRes.body.case.status, "reinspection_in_progress");
 
-  // Mutate inspection_result -> refreeze v2 -> render -> QA approve -> publish amendment release
-  await pool.query(
-    `UPDATE inspection_results SET typed_value = '54.8'::jsonb, reason = 'Re-measured chest width' WHERE id = $1`,
-    [revOrd.resultId],
-  );
-  const submitV2 = await inspectorA.client.fetch(
+  // Signed provenance, actual dispatch, real workbench and a new private original.
+  // Never write the prior result, report, work state or decision from a fixture.
+  const authPath = `/staff/reports/corrections/${caseId}/reinspection/start`;
+  const approver = await createStaff(["reviewer","inspector"], "risk-rev60", [wh1Id], true);
+  const otherInspector = await createStaff(["inspector"], "wrong-warehouse60", [wh2Id], true);
+  await operator.client.fetch(authPath, { authorize: true }, "POST", 403);
+  await reviewerWh2Only.client.fetch(authPath, { authorize: true }, "POST", 403);
+  const [firstApproval,concurrentApproval]=await Promise.all([
+    approver.client.fetch(authPath,{authorize:true}),approver.client.fetch(authPath,{authorize:true}),
+  ]);
+  const approval=firstApproval.body;
+  assert.deepEqual(concurrentApproval.body.reinspection.jobs,approval.reinspection.jobs);
+  assert.equal(approval.reinspection.jobs.length, 1);
+  const jobId = approval.reinspection.jobs[0].id;
+  assert.notEqual(jobId, revOrd.taskId);
+  assert.equal((await workProgress()).jobs[0].state, "READY");
+  await assert.rejects(pool.query(`insert into inspection_tasks (order_line_id,template_version_id,warehouse_id,assignment_id,state)
+    select order_line_id,template_version_id,warehouse_id,assignment_id,'READY' from inspection_tasks where id=$1`,
+    [revOrd.taskId]), (e:{code:string;constraint:string})=>e.code==="23505"&&e.constraint==="one_active_task_item");
+  assert.equal((await approver.client.fetch(authPath, {authorize:true})).body.reinspection.jobs[0].id, jobId);
+  const notices = (await pool.query(`select nr.recipient_user_id,nr.cta_path from notification_recipients nr
+    join notification_masters n on nr.notification_id=n.id where n.event_type='task.reinspection_ready'
+    and n.entity_id=$1`,[jobId])).rows;
+  assert.equal(notices.filter(n=>n.recipient_user_id===inspectorA.userId && n.cta_path==="/wh/task/"+jobId).length,1);
+  assert(!notices.some(n=>n.recipient_user_id===otherInspector.userId));
+  assert.equal((await pool.query("select count(*) n from dispatch_work_items where inspection_task_id=$1", [jobId])).rows[0].n,"1");
+  await assert.rejects(pool.query("update report_reinspection_tasks set points='[]' where task_id=$1",[jobId]),(e:{code:string})=>e.code==="55000");
+  const path = "/staff/inspection-tasks/" + jobId;
+  await otherInspector.client.fetch(path, undefined, "GET", 403);
+  const deskJob=async(client:typeof operator.client)=>
+    (await client.fetch("/staff/desk")).body.tasks.find((t:{id:string})=>t.id===jobId);
+  const queueJob=async()=>(await operator.client.fetch("/staff/queue")).body.tasks.find((t:{id:string})=>t.id===jobId);
+  const ready=await deskJob(operator.client);
+  assert.equal(ready.state,"READY");
+  assert.equal(ready.order_state,"report_ready");
+  assert.equal(ready.can_claim,true);
+  assert.equal(ready.reinspection.case_id,caseId);
+  assert.equal(ready.reinspection._requesters,undefined);
+  assert.equal((await deskJob(approver.client)).can_claim,false);
+  await support.fetch(path,undefined,"GET",403);
+  assert.equal((await approver.client.fetch(path)).body.can_claim,false);
+  assert.equal(await deskJob(otherInspector.client),undefined);
+  assert.equal((await queueJob()).can_claim,true);
+  const detail = (await operator.client.fetch(path)).body;
+  assert.equal(detail.can_claim, true);
+  assert.deepEqual(detail.reinspection.points,[{key:"chest_width",value:54.2,unit:"cm"}]);
+  await approver.client.fetch(path+"/start",{revision: detail.revision},"POST",403);
+  const workId=(await pool.query("select id from dispatch_work_items where inspection_task_id=$1",[jobId])).rows[0].id;
+  const dispatch="/staff/dispatch/work-items/"+workId;
+  const manager=await createStaff(["warehouse_admin"],"manager-60",[wh1Id],true);
+  await manager.client.fetch(dispatch+"/assign",{assignee_id:approver.userId,reason:"Cannot inspect own approval"},"POST",403);
+  await manager.client.fetch(dispatch+"/assign",{assignee_id:otherInspector.userId,reason:"Cannot work in this warehouse"},"POST",403);
+  await manager.client.fetch(dispatch+"/assign",{assignee_id:operator.userId,reason:"Recheck the original sample"},"POST",200);
+  const lease=(await operator.client.fetch(dispatch+"/leases",{duration_minutes:120},"POST",201)).body.lease;
+  assert.equal(lease.holder_user_id,operator.userId);
+  const started = (await operator.client.fetch(path+"/start",{revision:(await operator.client.fetch(path)).body.revision})).body;
+  assert.equal((await deskJob(operator.client)).can_resume,true);
+  await operator.client.fetch(path+"/submit",{revision:started.revision},"POST",409);
+  await operator.client.fetch("/staff/reports/business/one-click-submit",{
+    order_line_id:revOrd.lineId, report_kind:"product_inspection",reinspection_case_id:caseId,force_refreeze:true,
+  },"POST",409);
+  const bytes = await sharp({create:{width:1200,height:900,channels:3,background:"#d4e4e7"}})
+    .composite([{input:Buffer.from('<svg width="950" height="220"><text x="35" y="90" font-size="30">Synthetic W60 | chest width | 54.8 cm</text></svg>')}])
+    .jpeg().toBuffer();
+  const digest=createHash("sha256").update(bytes).digest("hex");
+  const evidenceInput={kind:"shot",mime:"image/jpeg",size_bytes:bytes.length,sha256:digest,task_id:jobId,component:"measurement",point_code:"chest_width"};
+  await approver.client.fetch("/media/upload-url",evidenceInput,"POST",403);
+  await operator.client.fetch("/media/upload-url",{...evidenceInput,point_code:"other_point"},"POST",422);
+  await operator.client.fetch("/media/upload-url",{...evidenceInput,component:"main"},"POST",422);
+  const upload=(await operator.client.fetch("/media/upload-url",{
+    kind:"shot",mime:"image/jpeg",size_bytes:bytes.length,sha256:digest,
+    task_id:jobId,component:"measurement",point_code:"chest_width",
+  },"POST",201)).body;
+  const put = new URL(upload.upload_url);
+  await operator.client.fetchRaw(put.pathname.replace(/^\/api\/v1/,"")+put.search, bytes, "PUT");
+  const original=(await operator.client.fetch("/media/"+upload.media_id+"/complete",{})).body;
+  assert.equal(original.status,"ready");
+  const photo="/media/"+upload.media_id;
+  for(const denied of [support,otherInspector.client,custA.client]) await denied.fetch(photo+"/url",undefined,"GET",404);
+  const readUrl=new URL((await reviewerA.client.fetch(photo+"/url")).body.url);
+  assert.deepEqual((await reviewerA.client.fetchRaw(photo+readUrl.search)).buffer,bytes);
+  const moved=await createStaff(["reviewer"],"transferred-60",[wh1Id],true);
+  const oldUrl=new URL((await moved.client.fetch(photo+"/url")).body.url);
+  await pool.query("update staff_profiles set allowed_warehouse_ids=$1::text[] where user_id=$2",[[wh2Id],moved.userId]);
+  await moved.client.fetchRaw(photo+oldUrl.search,undefined,"GET",404);
+  await operator.client.fetch("/media/upload-url",evidenceInput,"POST",422);
+  const result={item_key:"chest_width",method:"calibrated_tape",unit:"cm",component:"measurement",
+    attempt:1,status:"RECORDED",typed_value:54.8,is_final:true};
+  await operator.client.fetch(path+"/autosave",{revision:started.revision,client_seq:1,
+    results:[{...result,item_key:"extra_unpaid_check"}]},"POST",422);
+  const saved=(await operator.client.fetch(path+"/autosave",{revision:started.revision,client_seq:1,
+    results:[{...result,evidence_ids:[upload.media_id]}]})).body;
+  await operator.client.fetch(path+"/submit",{revision:saved.task.revision});
+  const submitted=await deskJob(operator.client);
+  assert.equal(submitted.state,"SUBMITTED");
+  assert.equal(submitted.order_state,"report_ready");
+  assert.equal(submitted.reinspection.case_id,caseId);
+  assert.equal((await queueJob()).state,"SUBMITTED");
+  const old = (await pool.query("select typed_value,recorded_by from inspection_results where id=$1", [revOrd.resultId])).rows[0];
+  assert.equal(old.typed_value,54.2);
+  assert.equal(old.recorded_by,inspectorA.userId);
+  assert.equal((await pool.query("select state from inspection_tasks where id=$1",[revOrd.taskId])).rows[0].state,"QA_APPROVED");
+  const submitV2 = await operator.client.fetch(
     "/staff/reports/business/one-click-submit",
-    { order_line_id: revOrd.lineId, report_kind: "product_inspection", force_refreeze: true, notes: "Corrected v2 facts" },
+    { order_line_id: revOrd.lineId, report_kind: "product_inspection", force_refreeze: true, reinspection_case_id: caseId, notes: "Corrected v2 facts" },
     "POST",
     201,
   );
   for (const rj of submitV2.body.render_jobs as Array<{ job: { id: string } }>) {
     await executeReportRenderJobIsolated(rj.job.id, { workerId: "worker:w60-rev2" });
   }
-  const v2Facts = await inspectorA.client.fetch(`/staff/reports/business/${revOrd.reportId}`);
+  const v2Facts = await operator.client.fetch(`/staff/reports/business/${revOrd.reportId}`);
   const v2FactVersionId = String(submitV2.body.fact_version.id);
+  const qaQueue=(await reviewerA.client.fetch("/staff/reports/qa-queue")).body.queue;
+  const row=qaQueue.find((q:{id:string})=>q.id===revOrd.reportId);
+  assert.equal(row.stage,"pending_qa");
+  assert.equal(row.current_fact.id,v2FactVersionId);
+  assert.equal(row.order_state,"report_ready");
+  assert(!((await reviewerWh2Only.client.fetch("/staff/reports/qa-queue")).body.queue).some((q:{id:string})=>q.id===revOrd.reportId));
+  const amended = (await pool.query("select facts from report_fact_versions where id=$1",[v2FactVersionId])).rows[0].facts;
+  assert.equal(amended.reinspection.case_id,caseId);
+  assert.equal(amended.reinspection.source_release_id,revOrd.v1ReleaseId);
+  assert.equal(amended.inspection_results[0].typed_value,54.8);
+  assert.equal(amended.inspection_results[0].component,"measurement");
+  assert.notEqual(amended.inspection_results[0].id,revOrd.resultId);
+  assert.equal(amended.inspection_results[0].source_result_id,revOrd.resultId);
+  assert(amended.evidence_index.some((e:{original_sha256:string})=>e.original_sha256===digest));
   const v2Variants = (v2Facts.body.variants as Array<{ id: string; fact_version_id: string; qa_status: string }>).filter(
     (v) => v.fact_version_id === v2FactVersionId,
   );
   assert(v2Variants.length > 0);
+  const contested = v2Variants[0]!;
+  await approver.client.fetch(`/staff/reports/variants/${contested.id}/qa-review`,{
+    ...await inspectCandidate(approver.client,contested.id),decision:"approve",
+  },"POST",403);
   for (const v of v2Variants) {
     if (v.qa_status !== "approved") {
       await reviewerA.client.fetch(`/staff/reports/variants/${v.id}/qa-review`, { ...await inspectCandidate(reviewerA.client, v.id), decision: "approve", comment: "QA approved v2" }, "POST", 200);
@@ -857,12 +980,22 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   }
   const pubV2 = await reviewerA.client.fetch(
     `/staff/reports/business/${revOrd.reportId}/publish-release`,
-    { release_kind: "amendment", notes: "Publish amended v2 release" },
+    { release_kind: "amendment", notes: "Publish amended v2 release", expected_fact_version_id:v2FactVersionId,
+      expected_candidates:v2Variants.map(v=>({variant_id:v.id,sha256:(v as {candidate_sha256?:string}).candidate_sha256})) },
     "POST",
     200,
   );
   const v2ReleaseId = String(pubV2.body.release.id);
   const v2ReleaseCode = String(pubV2.body.release.release_code);
+  const staged=await workProgress();
+  assert.equal(staged.stage,"published");
+  assert.equal((await pool.query("select status from task_execution_leases where id=$1",[lease.id])).rows[0].status,"released");
+  assert.equal(await deskJob(operator.client),undefined);
+  assert.equal(staged.release_code,v2ReleaseCode);
+  assert.equal(staged.jobs[0].outcome[0].value,54.8);
+  assert.equal(staged.jobs[0].state,"QA_APPROVED");
+  assert(!JSON.stringify(staged).includes(upload.media_id));
+  assert(!JSON.stringify(staged).includes(digest));
   const v2PdfSha = (pubV2.body.release.published_variants_manifest as Array<{ locale: string; artifact_kind: string; sha256: string }>).find(
     (m) => m.locale === "en-US" && m.artifact_kind === "pdf",
   )!.sha256;
@@ -935,6 +1068,20 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   const deltaSecs = (new Date(resumedClock.free_until_at).getTime() - initialFreeMs) / 1000;
   assert(deltaSecs >= 115 && deltaSecs <= 180, `Expected clock shift ~120s without 15d reset, got ${deltaSecs}s`);
 
+  // The original QA-approved job remains readable but cannot overwrite an amended measurement.
+  const signedEditions=async()=>(await pool.query(
+    `select r.id,r.fact_hash,r.bundle_sha256,r.published_variants_manifest,b.current_fact_version
+     from report_publish_releases r join report_business_reports b on b.id=r.business_report_id
+     where b.id=$1 order by r.published_at,r.id`,[revOrd.reportId])).rows;
+  const editionsBefore=await signedEditions();
+  assert.equal(editionsBefore.length,2);
+  assert.notEqual(revOrd.v1PdfSha,v2PdfSha);
+  assert.equal(editionsBefore[1].id,v2ReleaseId);
+  const invalid=await operator.client.fetch("/staff/reports/business/one-click-submit",{
+    order_line_id:revOrd.lineId,report_kind:"product_inspection",force_refreeze:true,
+  },"POST",409);
+  assert.equal(invalid.body.error.code,"INVALID_CORRECTION_TARGET");
+  assert.deepEqual(await signedEditions(),editionsBefore);
   // QR verify old PDF -> valid_superseded pointing to v2ReleaseCode; new PDF -> valid_current!
   const verifyOld = await custA.client.fetch(`/public/reports/verify/${encodeURIComponent(revOrd.reportCode)}?pdf_sha256=${revOrd.v1PdfSha}`);
   assert.equal(verifyOld.body.status, "valid_superseded");
@@ -942,6 +1089,7 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
 
   const verifyNew = await custA.client.fetch(`/public/reports/verify/${encodeURIComponent(revOrd.reportCode)}?pdf_sha256=${v2PdfSha}`);
   assert.equal(verifyNew.body.status, "valid_current");
+  assert.equal((await workProgress()).stage,"superseded");
 });
 
 test("T60-4: Outbound physical custody blocks reinspection (REINSPECTION_BLOCKED_OUTBOUND) and supports closed_with_limitations", async () => {
@@ -1169,4 +1317,68 @@ test("T60-6: a support correction cannot borrow a sibling report's sample, freez
   assert.equal((await pool.query("select count(*)::int n from report_release_status_overrides where release_id=$1",[separate.v1ReleaseId])).rows[0].n,0);
   await reviewerWh2Only.client.fetch("/staff/reports/corrections/"+action.id,undefined,"GET",403);
   await custB.client.fetch("/me/business-reports/"+stored.reportId+"/corrections",undefined,"GET",403);
+});
+
+test("T60-7: ordinary support records the outbound limit; unsigned extras and other holds cannot authorize warehouse work",async()=>{
+  const support=(await createStaff(["support"],"ret-limits-60",[wh1Id],true)).client;
+  const inspector=(await createStaff(["inspector"],"ret-operator-60",[wh1Id],true)).client;
+  const authorizer=(await createStaff(["reviewer"],"ret-approval-60",[wh1Id],true)).client;
+  const request=async(tag:string,custodyState:"outbound"|"stored",responsibility:string)=>{
+    const ord=await createAndPublishOrderReport({orgId:custA.orgId,userId:custA.userId,custodyState,tag});
+    const ticket=(await custA.client.fetch("/me/support/cases",{
+      subject:"Request a second reading", message:"Please check the original chest measurement.",
+      order_id:ord.orderId,report_id:ord.reportId,taxonomy_code:"inspection_retest",
+    },"POST",201)).body;
+    const request=(await support.fetch("/staff/support/tickets/"+ticket.id+"/collaborations",{
+      collab_type:"reinspection_retest",business_report_id:ord.reportId,affected_release_id:ord.v1ReleaseId,
+      title:"Check the original measurement",instructions:"Independently verify custody before measuring.",responsibility,
+    },"POST",201)).body;
+    const id=request.linked_entity_id;
+    const path="/staff/reports/corrections/"+id;
+    const current=async()=>(await reviewerA.client.fetch(path)).body;
+    return {ord,request,id,path,current};
+  };
+
+  const out=await request("LIM","outbound","platform_error");
+  assert.equal(out.request.collab_type,"outbound_limitation_review");
+  assert.equal((await out.current()).reinspection.stage,"outbound_review");
+  await authorizer.fetch(out.path+"/reinspection/start",{authorize:true},"POST",409);
+  const advisory={limitation_reason:"Sample has left warehouse custody. No remeasurement is possible.",
+    resolution_note:"Review the original evidence and notify the customer of the limitation."};
+  await support.fetch(out.path+"/close-limitation",advisory,"POST",403);
+  const closed=(await reviewerA.client.fetch(out.path+"/close-limitation",advisory)).body;
+  assert.equal(closed.case.status,"closed_with_limitations");
+  assert.deepEqual(closed.reinspection.jobs,[]);
+
+  const extra=await request("EXTRA","stored","customer_requested");
+  const pending=await extra.current();
+  assert.equal(pending.reinspection.stage,"scope_required");
+  assert.equal(pending.case.rework_obligation_id,null);
+  await authorizer.fetch(extra.path+"/reinspection/start",{authorize:true},"POST",409);
+  assert.deepEqual((await extra.current()).reinspection.jobs,[]);
+
+  const blocked=await request("HOLD","stored","platform_error");
+  const work=(await authorizer.fetch(blocked.path+"/reinspection/start",{authorize:true})).body.reinspection.jobs[0];
+  const dispatchId=(await pool.query("select id from dispatch_work_items where inspection_task_id=$1",[work.id])).rows[0].id;
+  const leases="/staff/dispatch/work-items/"+dispatchId+"/leases";
+  const lease=(await inspector.fetch(leases,{duration_minutes:30},"POST",201)).body.lease;
+  const inspection="/staff/inspection-tasks/"+work.id;
+  const originalView=(await inspector.fetch(inspection)).body;
+  assert.equal(originalView.can_claim,true);
+  const unrelated=(await support.fetch("/staff/reports/corrections",{
+    business_report_id:blocked.ord.reportId,affected_release_id:blocked.ord.v1ReleaseId,
+    correction_kind:"major_factual_error",severity:"major",responsibility:"platform_error",
+    reason:"A different open case now holds the sample.",scope_summary:"Investigate the original published evidence independently.",
+  },"POST",201)).body.case;
+  assert.notEqual(unrelated.id,blocked.id);
+  assert.equal((await inspector.fetch(inspection)).body.can_claim,false);
+  assert(!(await inspector.fetch("/staff/desk")).body.tasks.some((t:{id:string})=>t.id===work.id));
+  await inspector.fetch(inspection+"/start",{revision:originalView.revision},"POST",409);
+  await reviewerA.client.fetch(blocked.path+"/revoke",{reason:"The original report is invalid. Cancel the pending repeat visit."});
+  const cancelled=await blocked.current();
+  assert.equal(cancelled.reinspection.jobs[0].state,"VOID");
+  assert.equal((await pool.query("select status from task_execution_leases where id=$1",[lease.id])).rows[0].status,"revoked");
+  assert.equal((await pool.query("select state from inspection_tasks where id=$1",[blocked.ord.taskId])).rows[0].state,"QA_APPROVED");
+  assert.equal((await pool.query("select count(*)::int n from order_blocks where object_key=$1 and resolved_at is null",[unrelated.id])).rows[0].n,1);
+  await authorizer.fetch(blocked.path+"/reinspection/start",{authorize:true},"POST",409);
 });

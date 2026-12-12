@@ -103,7 +103,7 @@ export function InspectionReportActions({tasks,actor,reload}:{tasks:Row[];actor:
   const scopes=new Map<string,Row[]>();
   for(const task of tasks) {
     const batch=task.is_partial_batch&&!task.requires_whole_line?task.compiled_batch_id:null;
-    const key=task.order_line_id+":"+(batch??"");
+    const key=task.order_line_id+":"+(task.reinspection?.case_id??batch??"");
     if(!scopes.has(key))scopes.set(key,[]);
     scopes.get(key)!.push(task);
   }
@@ -111,7 +111,7 @@ export function InspectionReportActions({tasks,actor,reload}:{tasks:Row[];actor:
   return <div className="stack" style={{gap:8,marginTop:12,gridTemplateColumns:"minmax(0,1fr)",minWidth:0}}>
     {[...scopes.entries()].map(([key,rows])=>{
       const first=rows[0],kind=kinds[first.service];
-      const scopeBatch=first.is_partial_batch&&!first.requires_whole_line?first.compiled_batch_id:null;
+      const scopeBatch=first.reinspection ? first.reinspection.report_batch_id : first.is_partial_batch&&!first.requires_whole_line?first.compiled_batch_id:null;
       const unsubmitted=rows.filter(t=>t.state!=="SUBMITTED");
       const blocks=(first.order_blocks??[]).filter((reason:string)=>reason!=="report_correction_freeze");
       const mine=rows.some(t=>t.assignee_id===actor.id);
@@ -131,6 +131,7 @@ export function InspectionReportActions({tasks,actor,reload}:{tasks:Row[];actor:
           run={async idempotencyKey=>{
             const result=await request("/staff/reports/business/one-click-submit","POST",{
               order_line_id:first.order_line_id,report_kind:kind,
+              ...(first.reinspection?{reinspection_case_id:first.reinspection.case_id,force_refreeze:true}:{}),
               ...(scopeBatch?{compiled_batch_id:scopeBatch}:{}),
             },idempotencyKey);
             const br=result.business_report;
@@ -139,7 +140,7 @@ export function InspectionReportActions({tasks,actor,reload}:{tasks:Row[];actor:
               (result.render_jobs.length?result.render_jobs.length+say(" candidates queued. "," 份候选已排队生成。"):"")+
               (missing?say("Complete the missing translations below.","请在下方补齐缺失译文。"):say("Track progress in the report queue.","可在报告复核台查看进度。")));
             setShowList(false);setOpened(br.id);reload();
-          }}>{say("Generate and submit for QA","生成报告并提交复核")}</Action>
+          }}>{first.reinspection?say("Submit reinspection amendment for review","提交复测修订版复核"):say("Generate and submit for QA","生成报告并提交复核")}</Action>
       </div>;
     })}
     {(existing||opened)&&<div className="actions">

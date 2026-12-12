@@ -14,6 +14,8 @@ import {
   reportWarehouseSql,
 } from "./report-corrections";
 import { staffAccess } from "./staff-access";
+import { reinspectionSummarySql } from "./report-reinspection";
+import { computeEffectiveStaffPermissions } from "./rbac-admin";
 import { caseDetail, customerTeamLabels } from "./tickets";
 import {
   createReceivableObligation,
@@ -984,6 +986,10 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
   const collaborations = (
     await db.query(
       `SELECT c.*, u.display_name AS assigned_user_name, cu.display_name AS creator_name,
+              case when rc.id is not null and ($2::text[] is null or exists (
+                select 1 from report_business_reports br join report_fact_versions f on f.business_report_id=br.id
+                where br.id=rc.business_report_id and br.org_id=rc.org_id and f.id=rc.affected_fact_version_id
+                  and ${reportWarehouseSql}=any($2))) then ${reinspectionSummarySql("rc")} end as reinspection,
               coalesce(rc.case_code, bs.statement_no, rs.statement_no) AS linked_code,
               coalesce(rc.status, bs.state, rf.state) AS linked_state,
               coalesce(bs.total_cents,rf.amount_cents) AS linked_amount_cents,
@@ -1000,7 +1006,7 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
        LEFT JOIN users cu ON cu.id = c.created_by
        WHERE c.ticket_id = $1
        ORDER BY c.created_at DESC`,
-      [ticketId],
+      [ticketId,await resolveScopedWarehouses(db,actor)],
     )
   ).rows;
 
@@ -2186,7 +2192,7 @@ export async function createTicketCollaborationAction(
     if (input.collab_type === "reinspection_retest") {
       if (caseCreated.case.physical_custody_at_open === "fully_outbound") {
         // Items already left warehouse custody -> honestly record outbound limitation rather than faking retest
-        await closeCorrectionWithOutboundLimitation(db, actor, String(caseCreated.case.id), {
+        if((await computeEffectiveStaffPermissions(db,actor)).permissions.includes("qc.qa_approve")) await closeCorrectionWithOutboundLimitation(db, actor, String(caseCreated.case.id), {
           limitation_reason: "All physical samples already left warehouse custody under carrier handover.",
           resolution_note: `Initiated from support ticket ${t.public_no}; physical re-inspection impossible after handover.`,
         });

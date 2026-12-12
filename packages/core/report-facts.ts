@@ -1,5 +1,6 @@
 import { resolveEffectiveMeasurementTemplate } from "./measurement-templates";
-import { applyPaidScope } from "./paid-scope-recovery";
+import { applyPaidScope, assertOriginalPaidScopeValid } from "./paid-scope-recovery";
+import { reinspectionFacts, requireIndependentReinspectionQa } from "./report-reinspection";
 import { assignedCommercialVideos, commercialVideoDeliveries, loadCommercialVideoEvidence, purchasedCommercialVideos } from "./commercial-video";
 import { specialInspectionChecks } from "./special-inspection";
 import { assignedCommercialPhotos, commercialPhotoEvidence, loadCommercialPhotos, purchasedCommercialPhotos } from "./commercial-photo";
@@ -63,6 +64,7 @@ const customerToleranceSchema = z.object({
 });
 
 export const freezeReportFactsSchema = z.object({
+  reinspection_case_id: z.uuid().optional(),
   order_line_id: z.string().uuid(),
   compiled_batch_id: z.string().uuid().nullable().optional(),
   service_group_id: z.string().uuid().nullable().optional(),
@@ -811,6 +813,27 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     );
   }
 
+  // Reinspection amends the actual signed release. Do not recompute unrelated
+  // sections from today's templates, assignments, checks or pricing.
+  let factsPayload: Record<string, unknown>;
+  const revised=input.reinspection_case_id ? await reinspectionFacts(db,actor,br.id,input.reinspection_case_id) : null;
+  if(revised) {
+    await assertOriginalPaidScopeValid(db,line.order_id,{order_line_id:line.id,fact_version_id:revised.affected_fact_version_id});
+    factsPayload=revised.facts;
+  } else {
+  // Rebuilding from the original QA_APPROVED tasks would silently erase a
+  // published remeasurement. Text changes on its signed facts are unaffected.
+  guard(!(await db.query(`select 1 from report_reinspection_tasks rt
+    join report_correction_cases c on c.id=rt.correction_case_id
+    where c.business_report_id=$1 and (c.status in ('reinspection_in_progress','awaiting_qa_revision')
+      or exists(select 1 from report_publish_releases rel
+        join report_fact_versions f on f.id=rel.fact_version_id and f.fact_hash=rel.fact_hash
+        where rel.business_report_id=c.business_report_id and rel.order_id=c.order_id and rel.org_id=c.org_id
+          and rel.release_kind='amendment' and f.business_report_id=rel.business_report_id
+          and f.facts#>>'{reinspection,case_id}'=c.id::text
+          and f.facts#>>'{reinspection,source_release_id}'=c.affected_release_id::text
+          and f.facts#>'{reinspection,tasks}' @> jsonb_build_array(jsonb_build_object('id',rt.task_id))))`,
+    [br.id])).rowCount,"INVALID_CORRECTION_TARGET","Use the authorized reinspection to revise this report.",409);
   // 2. Load sampling plan & custody separation (never falsify coverage)
   const samplingPlan = (
     await db.query<{
@@ -896,6 +919,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
            LEFT JOIN warehouse_items wi ON wi.id = a.item_id
            LEFT JOIN packages carton ON carton.id = t.carton_package_id
            WHERE t.order_line_id = $1 AND t.compiled_batch_id = $2 AND t.state <> 'VOID'
+             AND NOT EXISTS (SELECT 1 FROM report_reinspection_tasks rt WHERE rt.task_id=t.id)
            ORDER BY wi.code ASC NULLS LAST, t.id ASC`
         : `SELECT t.id, t.order_line_id, t.assignment_id, t.group_id, t.state,
                   t.compiled_batch_id,t.sampling_plan_version_id, t.compiled_modules, t.functional_test_groups, t.carton_package_id, carton.code AS carton_code, t.warehouse_id,
@@ -906,6 +930,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
            LEFT JOIN warehouse_items wi ON wi.id = a.item_id
            LEFT JOIN packages carton ON carton.id = t.carton_package_id
            WHERE t.order_line_id = $1 AND t.state <> 'VOID'
+             AND NOT EXISTS (SELECT 1 FROM report_reinspection_tasks rt WHERE rt.task_id=t.id)
            ORDER BY wi.code ASC NULLS LAST, t.id ASC`,
       batch ? [line.id, batch.id] : [line.id],
     )
@@ -1807,7 +1832,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     return points.length ? [{view,points}] : [];
   });
   // 9. Assemble single canonical, locale-neutral frozen facts JSON
-  const factsPayload: Record<string, unknown> = {
+  factsPayload = {
     schema_version: REPORT_FACT_SCHEMA_VERSION,
     report_kind: input.report_kind,
     business_report_code: br.report_code,
@@ -1887,8 +1912,10 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     ...(goldenSection ? { golden_benchmark: goldenSection } : {}),
   };
 
+  }
   const factHash = sha256Canonical(factsPayload);
-  const localeConfig = await resolveOrderReportLocaleSet(
+  const localeConfig = revised ? {report_locale_set:revised.report_locale_set as ReportLocale[],
+    primary_report_locale:revised.primary_report_locale as ReportLocale,locale_set_source:revised.locale_set_source} : await resolveOrderReportLocaleSet(
     db,
     line.order_id,
     line.commercial_snapshot,
@@ -1936,7 +1963,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     );
   }
 
-  const templateSemVer = input.template_semantic_version ?? DEFAULT_TEMPLATE_SEMANTIC_VERSION;
+  const templateSemVer = revised?.template_semantic_version ?? input.template_semantic_version ?? DEFAULT_TEMPLATE_SEMANTIC_VERSION;
   const renderTplVer = input.render_template_version ?? templateSemVer;
 
   const factVersionRow = await one<{
@@ -2372,6 +2399,7 @@ export async function assertReportQaSod(
     403,
   );
 
+  await requireIndependentReinspectionQa(db,actor,factVersion.facts);
   const factTasks = Array.isArray(factVersion.facts.tasks)
     ? (factVersion.facts.tasks as Array<Record<string, unknown>>)
     : [];

@@ -829,6 +829,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
           <Table headers={["物件 / 库位","品名 / 规格","服务","执行人 / 状态","退回意见 / 阻塞","操作"]} rows={ts.map(t=>[
             <div key="o" className="cell-stack">
               <span className="code">{t.item_code??"比较组"}</span>
+              {t.reinspection&&<Tag tone="blue">{copy("Reinspection","复测")} · {t.reinspection.case_code}</Tag>}
               {t.location_code&&<small className="code muted">{t.location_code}</small>}
             </div>,
             <div key="p" className="cell-stack">
@@ -847,8 +848,8 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
             taskStatus(t),
             taskAction(t)
           ])}/>
-          {canInspect&&ts[0].commerce_cart_id&&<InspectionReportActions tasks={data.tasks.filter((t:Row)=>t.order_id===ts[0].order_id)} actor={actor} reload={reload}/>}
-          {canInspect&&!ts[0].commerce_cart_id&&ts[0].order_state!=="qa_review"&&ts.every(t=>t.state==="SUBMITTED")&&ts.some(t=>t.assignee_id===actor.id)&&<Action primary run={async()=>{
+          {canInspect&&(ts[0].commerce_cart_id||ts.some(t=>t.reinspection))&&<InspectionReportActions tasks={data.tasks.filter((t:Row)=>t.order_id===ts[0].order_id&&(t.commerce_cart_id||t.reinspection))} actor={actor} reload={reload}/>}
+          {canInspect&&!ts[0].commerce_cart_id&&!ts.some(t=>t.reinspection)&&ts[0].order_state!=="qa_review"&&ts.every(t=>t.state==="SUBMITTED")&&ts.some(t=>t.assignee_id===actor.id)&&<Action primary run={async()=>{
             const res=await request("/staff/inspection-tasks/"+ts[0].id);
             await request("/staff/orders/"+ts[0].order_id+"/report/submit","POST",{revision:res.order_revision,task_ids:ts.map(t=>t.id)});reload();
           }}>汇总并提交报告</Action>}

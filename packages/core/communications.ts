@@ -166,6 +166,10 @@ export function notificationActionPath(
 ): string {
   const ticketId = typeof payload.ticket_id === "string" ? payload.ticket_id : null;
   if (recipientKind === "staff") {
+    if (template==="task.reinspection_ready") {
+      const id=z.uuid().safeParse(payload.task_id);
+      return id.success ? "/wh/task/"+id.data : "/wh/notifications";
+    }
     if (template.startsWith("stocktake.")) {
       const id = z.uuid().safeParse(payload.stocktake_id);
       return id.success && ["stocktake.assigned", "stocktake.review", "stocktake.recount", "stocktake.approved"].includes(template)
@@ -210,6 +214,7 @@ export function notificationActionPath(
 export function buildInAppTitle(template: string, locale: EnabledLocale, orderPublicNo?: string | null): string {
   const ref = orderPublicNo ? ` (${orderPublicNo})` : "";
   const zh: Record<string, string> = {
+    "task.reinspection_ready": "复测已获批准，请核对原测点并重新取证",
     "stocktake.assigned": "新盘点任务：请按快照逐件扫码",
     "stocktake.review": "盘点差异待独立复核",
     "stocktake.recount": "盘点已退回，请核对原因并重盘",
@@ -260,6 +265,7 @@ export function buildInAppTitle(template: string, locale: EnabledLocale, orderPu
     "ticket.reply": "客服工单有新回复",
   };
   const en: Record<string, string> = {
+    "task.reinspection_ready": "Reinspection approved: check the original points and capture new evidence",
     "stocktake.assigned": "New stocktake: scan the items in this snapshot",
     "stocktake.review": "Stocktake discrepancies need independent review",
     "stocktake.recount": "Stocktake returned: check the reason and recount",

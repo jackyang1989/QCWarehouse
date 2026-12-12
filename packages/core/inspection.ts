@@ -14,6 +14,8 @@ import { pool, transaction, type DB } from "../db";
 import { audit, code, event, guard, hash, lock, one, organization, reportCode, resolveSampleCode, revision, role, uuid, type Actor } from "./common";
 import { attachEvidence } from "./intake";
 import { checkSchema, templateSchema } from "./orders";
+import { requireReinspectionDispatch } from "./scheduling-dispatch";
+import { hydrateReinspection, checkReinspectionEvidence } from "./report-reinspection";
 import { compileKnowledgeTaskBlueprint } from "./knowledge-base";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { inspectionTaskWarehouse, inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueDeadlineSql, queueStateSql } from "./inspection-queue";
@@ -190,10 +192,11 @@ async function lockedTask(db:DB,actor:Actor,id:string) {
     where t.id=$1 for update of t,o`,[id]);
   await inspectionTaskWarehouse(db,id,actor);
   await hydratePaidTask(db,task,true);
+  await hydrateReinspection(db,task,actor);
   return task;
 }
 
-type TaskModuleScope = { commerce_cart_id?: unknown; line_attributes?: unknown; commercial_snapshot?: unknown; compiled_modules?: unknown; functional_test_groups?: number[]; carton_package_id?: string | null };
+type TaskModuleScope = { reinspection?: unknown; commerce_cart_id?: unknown; line_attributes?: unknown; commercial_snapshot?: unknown; compiled_modules?: unknown; functional_test_groups?: number[]; carton_package_id?: string | null };
 
 function taskHasDimensionalChecks(task: TaskModuleScope) {
   if ((task.line_attributes as Record<string, any> | null)?.paid_scope_blocked?.includes("M02")) return false;
@@ -204,6 +207,7 @@ function taskHasDimensionalChecks(task: TaskModuleScope) {
 
 export function executionTemplate(task: TaskModuleScope & { content?: unknown }): z.infer<typeof templateSchema> {
   const template = templateSchema.parse(task.content);
+  if(task.reinspection) return template;
   const purchase = task.commerce_cart_id ? purchasedMeasurement(task.line_attributes,task.commercial_snapshot) : undefined;
   const weighing = task.commerce_cart_id ? purchasedWeighing(task.line_attributes) : undefined;
   const visual = assignedVisualInspections(task);
@@ -644,6 +648,7 @@ export async function checkTaskCompleteness(db:DB,actor:Actor,id:string) {
     where t.id=$1`,[id,warehouses]);
   guard(t.warehouse_allowed,"WAREHOUSE_SCOPE_DENIED","This task is unavailable in the current warehouse scope.",403);
   await hydratePaidTask(db,t);
+  await hydrateReinspection(db,t);
   const res=await evaluateCompleteness(db,t);
   return {task_id:t.id,revision:t.revision,...res};
 }
@@ -721,6 +726,8 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     where t.id=$1`,[id,warehouses]);
   guard(t.warehouse_allowed,"WAREHOUSE_SCOPE_DENIED","This task is unavailable in the current warehouse scope.",403);
   await hydratePaidTask(db,t);
+  await hydrateReinspection(db,t);
+  if(t.reinspection) role(actor,"inspector","reviewer","warehouse_admin","super_admin");
   const siblingTasks=(await db.query(`select t2.id,t2.state,t2.revision,t2.assignee_id,u2.display_name assignee_name,t2.group_id,l2.id order_line_id,
     so2.title service_title,w2.id item_id,coalesce(w2.code,carton2.code) item_code,w2.actual_attributes,sl2.code location_code,coalesce(pkg2.code,carton2.code) package_code,
     e2.position,e2.declared_fields,
@@ -1156,6 +1163,7 @@ async function assertCartonTaskAccess(db: DB, actor: Actor, task: Record<string,
 }
 
 function taskOrderAllowsResults(task: Record<string, any>) {
+  if(task.reinspection || task.reinspection_case_id) return Boolean(task.reinspection?.active);
   return task.order_state === "inspecting" ||
     Boolean(task.carton_package_id && ["awaiting_samples", "samples_ready", "queued"].includes(task.order_state));
 }
@@ -1176,10 +1184,12 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
     guard(!["paused","handover_pending","completed","cancelled"].includes(wi.dispatch_status),"TASK_PAUSED","This task is currently paused or undergoing handover.");
     guard(!wi.current_assignee_id || wi.current_assignee_id===actor.id,"TASK_ASSIGNED_TO_OTHER","This task is assigned to another inspector.",403);
   }
-  const blocked=(await db.query("select 1 from order_blocks where order_id=$1 and resolved_at is null limit 1",[t.order_id])).rowCount;
+  if(t.reinspection) await requireReinspectionDispatch(db,id,actor);
+  const blocked=(await db.query(`select 1 from order_blocks where order_id=$1 and resolved_at is null
+    and ($2::uuid is null or reason<>'report_correction_freeze' or object_key is distinct from $2::uuid::text) limit 1`,[t.order_id,t.reinspection_case_id])).rowCount;
   await assertCartonTaskAccess(db,actor,t);
-  guard(t.state==="READY" && (t.order_state==="queued" || taskOrderAllowsResults(t)) && !blocked,"TASK_UNAVAILABLE","The task is already claimed or blocked.");
-  if (!t.carton_package_id && t.commerce_cart_id && purchasedVisualInspections(t.line_attributes).length) {
+  guard(t.state==="READY" && ((!t.reinspection && !t.reinspection_case_id && t.order_state==="queued") || taskOrderAllowsResults(t)) && !blocked,"TASK_UNAVAILABLE","The task is already claimed or blocked.");
+  if (!t.reinspection && !t.carton_package_id && t.commerce_cart_id && purchasedVisualInspections(t.line_attributes).length) {
     guard(t.compiled_batch_id && t.task_item_id, "VISUAL_SCOPE_UNAVAILABLE", "Compile the purchased visual checks for the received item before starting.", 409);
     const scopedGroups = assignedVisualInspections(t).find(scope => scope.billing_unit === "per_test_group");
     guard(!scopedGroups || scopedGroups.checks.length,
@@ -1222,7 +1232,7 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
     await db.query(`update dispatch_work_items set current_assignee_id=$2,dispatch_status='assigned',updated_at=now()
       where inspection_task_id=$1 and current_assignee_id is null and dispatch_status in ('queued','assigned')`,[id,actor.id]);
   }
-  if (!t.carton_package_id) await db.query("update orders set state='inspecting',revision=revision+1 where id=$1 and state='queued'",[t.order_id]);
+  if (!t.reinspection && !t.carton_package_id) await db.query("update orders set state='inspecting',revision=revision+1 where id=$1 and state='queued'",[t.order_id]);
   const template=executionTemplate(t);
   const members=await components(db,t);
   const groupedChecks = groupCheckModules(t);
@@ -1274,6 +1284,8 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
     const visualCheck = visualChecks.get(value.item_key);
     const componentAllowed=members.some(m=>m.id===value.component &&
       (!t.group_id || groupCheckApplies(groupedChecks.get(value.item_key),m))) && (Boolean(t.group_id) || !check?.component || check.component===value.component);
+    if(t.reinspection) guard(value.status==="RECORDED" && typeof value.typed_value==="number" && Number.isFinite(value.typed_value),
+      "RESULT_INVALID","A reinspection requires a new reading using the original unit and method.",422);
     guard(check && componentAllowed && check.method===value.method,"RESULT_INVALID","Check, item, and method must match the template.",422);
     if(value.status==="RECORDED") {
       const expectedJsType=check.type==="text"?"string":check.type;
@@ -1341,8 +1353,12 @@ export async function recordResults(db:DB,actor:Actor,id:string,rev:number,resul
       returning id`,[id,value.item_key,value.component,value.attempt,value.status,value.typed_value==null?null:JSON.stringify(value.typed_value),
       value.unit??null,value.method,value.reason??null,serializedDetails,value.is_final,actor.id]);
     if(value.evidence_ids?.length) {
+      if(t.reinspection) guard((await db.query(`select id from media_assets where id=any($1::uuid[]) and task_id=$2
+        and item_id=$3 and order_id=$4 and point_code=$5 and component=$6 and result_id is null for update`,
+        [value.evidence_ids,id,t.task_item_id,t.order_id,value.item_key,value.component])).rowCount===value.evidence_ids.length,
+        "EVIDENCE_MISMATCH","Use a new photo captured for the assigned reinspection point.",422);
       await attachEvidence(db,actor,value.evidence_ids,"shot",{org:t.org_id,task:id,package:t.carton_package_id??undefined});
-      if (visualCheck || specialKeys.has(check.key)) {
+      if (visualCheck || specialKeys.has(check.key) || t.reinspection) {
         const itemId = t.group_id ? value.component : t.task_item_id;
         const linked = await db.query(`UPDATE media_assets SET item_id=$2,point_code=$3
           WHERE id=ANY($1::uuid[]) AND (item_id IS NULL OR item_id=$2)
@@ -1606,6 +1622,7 @@ export async function submitTask(db:DB,actor:Actor,id:string,rev:number) {
   await assertTaskItemsOutsideQuarantine(db,t);
   const comp=await evaluateCompleteness(db,t);
   guard(comp.ok,"INSPECTION_INCOMPLETE",comp.missing[0]?.hint ?? "Complete all required checks and photos before submitting.");
+  if(t.reinspection) await checkReinspectionEvidence(db,id);
   await db.query("update inspection_tasks set state='SUBMITTED',revision=revision+1 where id=$1",[id]);
   if (!t.carton_package_id) await db.query(
     "update step_timings set ended_at=now() where order_id=$1 and operator_id=$2 and ended_at is null",

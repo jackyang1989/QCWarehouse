@@ -236,6 +236,16 @@ export function Collaboration({data,actor,l,refresh,canWork}:Context & {canWork:
   const charge=kind==="scope_supplement_quote", refund=kind==="refund_request";
   const report=["reinspection_retest","report_correction"].includes(kind);
   const pi=data.eligible_refunds.find((p:Row)=>p.id===intent);
+  const progress:Pair[]=[
+    ["approval_required","已受理，待独立核准","Accepted, awaiting independent authorization"],
+    ["source_required","待核对原报告及测点，尚未派工","Verify the report and measured points before dispatch"],
+    ["scope_required","尚未派工，须正式范围确认、到账及编译","Not dispatched: requires scope approval, settlement and compilation"],
+    ["reinspection_in_progress","已派工","Dispatched"],["awaiting_qa_revision","待独立复核","Awaiting independent review"],
+    ["outbound_review","已出库不可实测，待复核替代处理","Out of custody: review alternatives to physical work"],
+    ["closed_with_limitations","已记录限制并结案","Closed with limitations"],
+    ["published","修订版已发布，待核实处理结果","Amendment published, awaiting closure"],
+    ["superseded","已修订结案","Correction complete"],["revoked","已撤销","Revoked"],
+  ];
   const published=(data.eligible_reports as Row[]).filter(r=>r.affected_release_id && r.release_status!=="revoked");
   const releaseStates:Pair[]=[["published","已发布","Published"],["under_revision","修订中","Under revision"],
     ["superseded_by_revision","已替代","Superseded"],["revoked","已撤销","Revoked"]];
@@ -305,8 +315,21 @@ export function Collaboration({data,actor,l,refresh,canWork}:Context & {canWork:
       <strong>{titles(l,kinds,r.collab_type)} · {r.title}</strong>
       <p>{r.instructions}</p>
       <p>{l("协作","Task")} · {titles(l,resultNames,r.status)} · {r.assigned_user_name || titles(l,roles,r.assigned_role) || "—"} · {stamp(r.due_at)}</p>
-      {r.linked_code && <p className="notice">{r.linked_code} · {titles(l,resultNames,r.linked_state)}
+      {r.linked_code && <p className="notice">{r.linked_code} · {r.reinspection&&["reinspection_retest","outbound_limitation_review"].includes(r.collab_type)
+        ?titles(l,progress,r.reinspection.stage):titles(l,resultNames,r.linked_state)}
         {r.linked_amount_cents!=null && " · "+money(r.linked_amount_cents,r.linked_currency)}</p>}
+      {r.reinspection?.jobs?.map((j:Row)=><p key={j.id}>
+        {actor.roles.some((role:string)=>["inspector","reviewer","warehouse_admin","super_admin"].includes(role))
+          ? <Link href={"/wh/task/"+j.id}>{l("复测任务","Reinspection")} · {j.item_code}</Link>
+          : <strong>{l("复测任务","Reinspection")} · {j.item_code}</strong>} · {titles(l,[
+          ["READY","待领取","Ready"],["IN_PROGRESS","实测中","In progress"],["SUBMITTED","已提交","Submitted"],
+          ["QA_APPROVED","复核通过","Reviewed"],["VOID","已取消","Cancelled"],
+        ],j.state)} · {l("已录入","Readings")} {j.recorded}/{j.points} · {l("照片","Photos")} {j.evidence}
+        {j.outcome?.map((reading:Row)=><span key={reading.label} className="small" style={{display:"block"}}>
+          {l("已独立复核","Independently reviewed")} · {l(reading.label_zh,reading.label)}: {reading.value} {reading.unit}
+        </span>)}
+      </p>)}
+      {r.reinspection?.release_code&&<p>{l("修订交付","Amended delivery")} · {r.reinspection.release_code}</p>}
       {r.outcome_summary && <p>{r.outcome_summary}</p>}
       {canWork && !["completed","cancelled"].includes(r.status) &&
         (actor.roles.includes("super_admin") || r.assigned_user_id===actor.id || (!r.assigned_user_id&&actor.roles.includes(r.assigned_role))) &&

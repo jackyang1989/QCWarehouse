@@ -4,6 +4,7 @@ import type { DB } from "../db";
 import { audit, event, guard, hash, lock, one, role, uuid, type Actor } from "./common";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { handoverPreflight, requireHandoverScope, verifyHandoverObjects } from "./handover-preflight";
+import { activeReinspectionSql, requireReinspectionOperator } from "./report-reinspection";
 import { inspectionTaskWarehouse } from "./inspection-queue";
 import { dispatchNoteSql } from "./quarantine-binding";
 import { assertItemsOutsideQuarantine } from "./storage";
@@ -432,7 +433,7 @@ export async function updateStaffShiftStatus(
 }
 
 async function assertInspectionTaskGatesOpen(
-  db: DB, inspectionTaskId: string, registration?: { actor: Actor; warehouseId: string },
+  db: DB, inspectionTaskId: string, warehouseId:string, operatorId?:string|null, registration?: { actor: Actor; warehouseId: string },
 ) {
   const task = await one<{
     id: string;
@@ -441,9 +442,14 @@ async function assertInspectionTaskGatesOpen(
     group_id: string | null;
     order_id: string;
     order_state: string;
+    warehouse_id:string|null;
+    reinspection_case_id:string|null;
+    reinspection_active:boolean;
   }>(
     db,
-    `select t.id, t.state, t.assignment_id, t.group_id, l.order_id, o.state as order_state
+    `select t.id, t.state, t.assignment_id, t.group_id, l.order_id, o.state as order_state,
+        t.warehouse_id,t.reinspection_case_id,
+        case when t.reinspection_case_id is not null then ${activeReinspectionSql} else false end reinspection_active
      from inspection_tasks t
      join order_lines l on l.id = t.order_line_id
      join orders o on o.id = l.order_id
@@ -465,17 +471,21 @@ async function assertInspectionTaskGatesOpen(
     409,
   );
   guard(
-    ["queued", "inspecting"].includes(task.order_state),
+    task.reinspection_case_id
+      ? task.warehouse_id===warehouseId && task.reinspection_active
+      : ["queued", "inspecting"].includes(task.order_state),
     "ORDER_GATE_UNSATISFIED",
     "Order must be paid and queued/inspecting before task dispatch (manual dispatch cannot bypass payment gates).",
     409,
   );
   const blocked = await db.query(
-    "select 1 from order_blocks where order_id = $1 and resolved_at is null limit 1",
-    [task.order_id],
+    `select 1 from order_blocks where order_id = $1 and resolved_at is null
+      and ($2::uuid is null or reason<>'report_correction_freeze' or object_key is distinct from $2::uuid::text) limit 1`,
+    [task.order_id,task.reinspection_case_id],
   );
   guard(blocked.rowCount === 0, "ORDER_BLOCKED", "Order has unresolved blocks and cannot be dispatched.", 409);
 
+  if(task.reinspection_case_id && operatorId) await requireReinspectionOperator(db,task.id,operatorId);
   const itemIds = task.group_id
     ? (
         await db.query<{ item_id: string }>(
@@ -499,7 +509,7 @@ async function assertInspectionTaskGatesOpen(
 }
 
 async function assertDispatchGatesOpen(
-  db: DB, warehouseId: string, inspectionTaskId: string | null, registeringActor?: Actor,
+  db: DB, warehouseId: string, inspectionTaskId: string | null, registeringActor?: Actor, operatorId?:string|null,
 ) {
   const wh = await one<{ id: string; status: string; allow_fulfillment: boolean }>(
     db,
@@ -508,9 +518,20 @@ async function assertDispatchGatesOpen(
   );
   guard(wh.status === "active" && wh.allow_fulfillment, "WAREHOUSE_UNAVAILABLE", "Warehouse is not active for fulfillment dispatch.", 409);
   if (inspectionTaskId) {
-    await assertInspectionTaskGatesOpen(db, inspectionTaskId,
+    await assertInspectionTaskGatesOpen(db, inspectionTaskId,warehouseId,operatorId,
       registeringActor ? { actor: registeringActor, warehouseId } : undefined);
   }
+}
+
+// A direct claim in the warehouse queue must meet the same staffing and
+// facility checks as a supervisor assignment; it does not manufacture a lease.
+export async function requireReinspectionDispatch(db:DB,taskId:string,actor:Actor) {
+  const wi=await one<{warehouse_id:string;workstation_id:string|null;required_skill_code:string|null}>(db,
+    `select warehouse_id,workstation_id,required_skill_code from dispatch_work_items
+       where inspection_task_id=$1 and task_domain='inspection' and source_entity_id=$1::uuid::text`,[taskId]);
+  await assertDispatchGatesOpen(db,wi.warehouse_id,taskId,undefined,actor.id);
+  await assertWorkstationActiveInWarehouse(db,wi.workstation_id,wi.warehouse_id,"inspection");
+  await assertAssigneeEligible(db,{userId:actor.id,warehouseId:wi.warehouse_id,requiredRole:"inspector",requiredSkillCode:wi.required_skill_code});
 }
 
 export async function registerDispatchWorkItem(
@@ -692,7 +713,7 @@ export async function assignWorkItem(
     `Work item in status '${wi.dispatch_status}' cannot be directly assigned.`,
     409,
   );
-  await assertDispatchGatesOpen(db, wi.warehouse_id, wi.inspection_task_id);
+  await assertDispatchGatesOpen(db, wi.warehouse_id, wi.inspection_task_id,undefined,input.assignee_id);
   const resolvedWorkstation = input.workstation_id ?? wi.workstation_id;
   await assertWorkstationActiveInWarehouse(db, resolvedWorkstation, wi.warehouse_id, wi.task_domain);
   await assertAssigneeEligible(db, {
@@ -817,7 +838,7 @@ export async function claimTaskLease(
   if (wi.current_assignee_id && wi.current_assignee_id !== actor.id) {
     guard(false, "ASSIGNED_TO_OTHER_STAFF", "Work item is assigned to a different operator.", 403);
   }
-  await assertDispatchGatesOpen(db, wi.warehouse_id, wi.inspection_task_id);
+  await assertDispatchGatesOpen(db, wi.warehouse_id, wi.inspection_task_id,undefined,actor.id);
   await assertWorkstationActiveInWarehouse(db, input.workstation_id ?? wi.workstation_id, wi.warehouse_id, wi.task_domain);
   await assertAssigneeEligible(db, {
     userId: actor.id,
@@ -968,7 +989,7 @@ export async function resumeWorkItem(db: DB, actor: Actor, workItemId: string) {
   const isAdmin = ADMIN_ROLES.some((r) => actor.roles.includes(r));
   guard(isAdmin || wi.current_assignee_id === actor.id, "FORBIDDEN", "Only supervisor or assignee can resume this work item.", 403);
   guard(wi.dispatch_status === "paused", "WORK_ITEM_NOT_PAUSED", "Work item is not paused.", 409);
-  await assertDispatchGatesOpen(db, wi.warehouse_id, wi.inspection_task_id);
+  await assertDispatchGatesOpen(db, wi.warehouse_id, wi.inspection_task_id,undefined,wi.current_assignee_id);
 
   if (wi.current_assignee_id) {
     await assertAssigneeEligible(db, {
@@ -1044,6 +1065,11 @@ export async function initiateTaskHandover(
 
   guard(input.expected_generation===undefined||wi.execution_generation===input.expected_generation,
     "HANDOVER_SNAPSHOT_STALE","交接前任务已变化，请刷新后重新核对。",409);
+  // Only the new reinspection path needs the live case here. Preserve legacy
+  // handover recovery and check all paths again at acceptance.
+  if(wi.inspection_task_id && (await db.query(
+    "select 1 from report_reinspection_tasks where task_id=$1",[wi.inspection_task_id])).rowCount)
+    await assertDispatchGatesOpen(db,wi.warehouse_id,wi.inspection_task_id,undefined,input.to_user_id);
   await assertWorkstationActiveInWarehouse(db, input.to_workstation_id ?? wi.workstation_id, wi.warehouse_id, wi.task_domain);
   await assertAssigneeEligible(db, {
     userId: input.to_user_id,
@@ -1196,7 +1222,7 @@ export async function acceptTaskHandover(
     403,
   );
 
-  await assertDispatchGatesOpen(db, wi.warehouse_id, wi.inspection_task_id);
+  await assertDispatchGatesOpen(db, wi.warehouse_id, wi.inspection_task_id,undefined,ho.to_user_id);
   guard(ho.to_generation===wi.execution_generation,"HANDOVER_SNAPSHOT_STALE","执行版本有变，请主管核对任务。",409);
   await assertWorkstationActiveInWarehouse(db, ho.to_workstation_id, wi.warehouse_id, wi.task_domain);
   verifyHandoverObjects(ho.preflight_snapshot,await handoverPreflight(db,wi),input.scanned_codes);

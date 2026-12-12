@@ -13,6 +13,14 @@ export function ReportDesk({actor}:{actor?:Row}={}) {
   const {data,error,reload}=useLoad("/staff/reports"+(query?"?"+new URLSearchParams({order:query}):""));
   const corrections=useLoad("/staff/reports/corrections");
   const correctionRows:Row[]=corrections.data?.items??[];
+  const stageLabels:Record<string,string>={
+    approval_required:say("Awaiting independent authorization","待异人核准"),
+    source_required:say("Verify the original result and scope","原报告或实测范围待核实"),
+    scope_required:say("Requires approved scope, payment and compilation","待正式范围确认、到账及编译"),
+    outbound_review:say("Out of custody. Review alternatives.","已出库，需复核替代处理"),
+    published:say("Amendment published. Verify closure.","修订版已发布，待核实结案"),
+    reinspection_in_progress:say("Dispatched","已派工"),
+  };
   const allRows:Row[]=data?.rows??[];
   const filteredRows=allRows.filter((v:Row)=>stateFilter==="all"?true:v.state===stateFilter);
   const canReviewRole=Boolean(actor?.roles?.some((r:string)=>r==="reviewer"||r==="super_admin"));
@@ -29,14 +37,53 @@ export function ReportDesk({actor}:{actor?:Row}={}) {
     {correctionRows.length>0&&(
       <Panel title={say("Corrections, revocations and frozen benchmarks","发布后纠偏、撤销与标杆冻结工单")}>
         <Table
-          headers={[say("Case","纠偏工单"),say("Report number","报告编号"),say("Correction / responsibility","纠偏类型 / 责任"),say("Custody","在库状态"),say("Status","状态"),say("Holds","关联冻结")]}
+          headers={[say("Case","纠偏工单"),say("Report number","报告编号"),say("Correction / responsibility","纠偏类型 / 责任"),say("Custody","在库状态"),say("Status","状态"),say("Holds","关联冻结"),say("Work and review","派工与复核")]}
           rows={correctionRows.map((c:Row)=>[
             <span key="code" className="code">{c.case_code}</span>,
-            <span key="rc" className="code">{c.report_code??c.business_report_id}</span>,
+            <div key="rc" className="cell-stack"><span className="code">{c.report_code} · v{c.affected_version}</span>
+              <small>{c.item_codes?.join(" · ")}</small></div>,
             `${display(c.correction_kind)} · ${display(c.responsibility)}`,
             display(c.physical_custody_at_open),
-            <Tag key="st" tone={c.status==="revoked"?"red":c.status==="superseded"?"green":c.status==="closed_with_limitations"?"gray":"yellow"}>{c.status==="open"?say("Open","已受理"):display(c.status)}</Tag>,
+            <Tag key="st" tone={c.status==="revoked"?"red":c.status==="superseded"?"green":c.status==="closed_with_limitations"?"gray":"yellow"}>{c.status==="open"?say("Open","已受理"):stageLabels[c.reinspection?.stage]??display(c.status)}</Tag>,
             `${say("Samples: ","样品:")}${Array.isArray(c.frozen_item_ids)?c.frozen_item_ids.length:0} · ${say("Benchmarks: ","标杆:")}${Array.isArray(c.frozen_benchmark_ids)?c.frozen_benchmark_ids.length:0}`,
+            <div key="retest" className="cell-stack">
+              {c.reinspection?.jobs?.map((j:Row)=><Link key={j.id} href={"/wh/task/"+j.id}>
+                {j.item_code} · {display(j.state)} · {say("Readings","实测")} {j.recorded}/{j.points} · {say("Photos","照片")} {j.evidence}
+              </Link>)}
+              {canReviewRole&&actor?.id!==c.opened_by&&<>
+                {c.status==="reinspection_in_progress"&&c.reinspection?.stage==="approval_required"&&<details>
+                  <summary>{say("Review free reinspection","核准平台免费复测")}</summary>
+                  <p>{c.reason}</p><p>{c.scope_summary}</p>
+                  <p>{say("Check the original report version, item codes and platform responsibility. Dispatch covers the original measured points only.","核实原报告版本、实物码及平台责任。仅派发原实测数值点，不新增范围。")}</p>
+                  <Action idempotent run={async k=>{
+                    await request("/staff/reports/corrections/"+c.id+"/reinspection/start","POST",{authorize:true},k);
+                    corrections.reload();
+                  }}>{say("Authorize and notify inspectors","批准并通知检查员")}</Action>
+                </details>}
+                {c.reinspection?.stage==="outbound_review"&&<details>
+                  <summary>{say("Out of custody: check alternatives","实物已出库，复核替代处理")}</summary>
+                  <p>{c.reason}</p>
+                  <Form idempotent label={say("Record physical limits and close review","记录实际限制并完成复核")} run={async (f,k)=>{
+                    await request("/staff/reports/corrections/"+c.id+"/close-limitation","POST",{
+                      limitation_reason:text(f,"limit"),resolution_note:text(f,"resolution")},k);
+                    corrections.reload();
+                  }}>
+                    <Field name="limit" label={say("Custody evidence","出库依据")}/>
+                    <Field name="resolution" label={say("Alternative action","替代处理")}/>
+                  </Form>
+                </details>}
+                {c.reinspection?.stage==="published"&&<details>
+                  <summary>{c.reinspection.release_code} · {say("Verify closure","核实结案")}</summary>
+                  <Form idempotent label={say("Complete this correction","完成本次纠正")} run={async(f,k)=>{
+                    await request("/staff/reports/corrections/"+c.id+"/complete-revision","POST",{
+                      new_release_id:c.reinspection.release_id,resolution_note:text(f,"resolution")},k);
+                    corrections.reload();
+                  }}>
+                    <Field name="resolution" label={say("Verified outcome","已核实的处理结果")}/>
+                  </Form>
+                </details>}
+              </>}
+            </div>,
           ])}
           empty={say("No report corrections.","暂无报告纠偏工单。")}
         />

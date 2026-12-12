@@ -3,6 +3,7 @@ import { reportMediaSource } from "./report-evidence";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { activePublishBlockSql } from "./report-corrections";
+import { applyReinspectionRelease } from "./report-reinspection";
 import { pool, transaction, type DB } from "../db";
 import { audit, guard, lock, one, Problem, role, uuid, type Actor } from "./common";
 import { staffAccess } from "./staff-access";
@@ -67,6 +68,7 @@ export const QA_RETURN_OWNER_ROLES = [
 ] as const;
 
 export const oneClickGenerateSchema = z.object({
+  reinspection_case_id: z.uuid().optional(),
   order_line_id: z.string().uuid(),
   compiled_batch_id: z.string().uuid().nullable().optional(),
   service_group_id: z.string().uuid().nullable().optional(),
@@ -348,9 +350,9 @@ function buildRevisionDiffSummary(
       ? (currentFact.facts.inspection_results as Array<Record<string, unknown>>)
       : [];
     const prevMap = new Map(prevResults.map((r) => [`${r.task_id}:${r.item_key}`, r]));
-    const currMap = new Map(currResults.map((r) => [`${r.task_id}:${r.item_key}`, r]));
+    const currMap = new Map(currResults.map((r) => [`${r.source_task_id??r.task_id}:${r.item_key}`, r]));
     for (const curr of currResults) {
-      const k = `${curr.task_id}:${curr.item_key}`;
+      const k = `${curr.source_task_id??curr.task_id}:${curr.item_key}`;
       const prev = prevMap.get(k);
       if (!prev) {
         measurementDiffs.push({
@@ -582,7 +584,7 @@ export async function oneClickGenerateBusinessReportForQa(
     variants: Array<Record<string, unknown>>;
   } | null = null;
 
-  if (existingBr && !input.force_refreeze) {
+  if (existingBr && !input.force_refreeze && !input.reinspection_case_id) {
     const currentFact = (
       await db.query<{ id: string; fact_version: number; created_at: string }>(
         `SELECT id, fact_version, created_at FROM report_fact_versions WHERE business_report_id = $1 AND status = 'frozen'`,
@@ -2233,6 +2235,7 @@ export async function publishBusinessReportReleaseIsolated(
         throw new Error("Simulated atomic DB commit failure");
       }
 
+      await applyReinspectionRelease(db,actor,prep.businessReport.id,prep.currentFact.facts,prep.releaseKind);
       if (prep.releaseKind === "initial_delivery") {
         // A newly compiled or reopened task may not inherit a prior candidate's approval.
         const frozenTasks = Array.isArray(prep.currentFact.facts.tasks)

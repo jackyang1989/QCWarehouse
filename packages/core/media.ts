@@ -1,4 +1,5 @@
 import { assignedCommercialPhotos } from "./commercial-photo";
+import { reinspectionShot } from "./report-reinspection";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import sharp from "sharp";
 import { z } from "zod";
@@ -229,6 +230,7 @@ export async function createMediaUploadUrl(
     }
   }
 
+  const recheck=await reinspectionShot(db,actor,input);
   if (input.kind === "commercial_photo") {
     role(actor,"inspector");
     guard(input.task_id && input.item_id && input.component === "main" && !input.shot_code && !input.point_code && !input.result_id && !input.package_id,
@@ -253,8 +255,8 @@ export async function createMediaUploadUrl(
     [
       id,
       org,
-      input.order_id ?? null,
-      input.item_id ?? null,
+      recheck?.order_id ?? input.order_id ?? null,
+      recheck?.item_id ?? input.item_id ?? null,
       input.package_id ?? null,
       input.task_id ?? null,
       input.kind,
@@ -315,8 +317,10 @@ export async function putMediaStaging(
   return { media_id: mediaId, staged_bytes: bytes.length };
 }
 
-export async function completeMediaUpload(db: Pick<DB, "query">, actor: Actor, mediaId: string) {
+export async function completeMediaUpload(db: DB, actor: Actor, mediaId: string) {
   const m = await one<{
+    task_id:string|null; item_id:string|null; order_id:string|null; component:string|null;
+    point_code:string|null; shot_code:string|null; result_id:string|null; package_id:string|null;
     id: string;
     kind: string;
     uploaded_by: string;
@@ -399,10 +403,11 @@ export async function completeMediaUpload(db: Pick<DB, "query">, actor: Actor, m
     return updatedPdf;
   }
 
+  const original = m.kind === "commercial_photo" || Boolean(await reinspectionShot(db,actor,m));
   let processed: Awaited<ReturnType<typeof processImageBytes>>;
   try {
     processed = await processImageBytes(staged.data);
-    if (m.kind === "commercial_photo") {
+    if (original) {
       const expectedFormat = m.mime === "image/heic" ? "heif" : m.mime.split("/")[1];
       guard(processed.sourceFormat === expectedFormat,"FILE_INVALID","Photography original bytes must match the declared image format.",422);
     }
@@ -413,7 +418,6 @@ export async function completeMediaUpload(db: Pick<DB, "query">, actor: Actor, m
   }
 
   const thumbKey = m.thumb_key ?? "thumb/" + mediaId;
-  const original = m.kind === "commercial_photo";
   const storedBytes = original ? staged.data : processed.fullData;
   const storedMime = original ? m.mime : "image/jpeg";
   await db.query(
@@ -487,6 +491,21 @@ export async function authorizeMediaRead(db: DB, actor: Actor, id: string) {
     captured_at: Date | null;
     uploaded_by: string | null;
   }>(db, "select * from media_assets where id=$1 and status='ready'", [id]);
+
+  // A signed URL is not a lasting warehouse entitlement. Both issue and
+  // download pass here; published delivery has its own report evidence route.
+  if(m.task_id && m.kind==="shot") {
+    const scope=(await db.query<{warehouse_id:string;org_id:string}>(
+      `select t.warehouse_id,c.org_id from report_reinspection_tasks rt
+       join inspection_tasks t on t.id=rt.task_id and t.reinspection_case_id=rt.correction_case_id
+       join report_correction_cases c on c.id=rt.correction_case_id where rt.task_id=$1`,[m.task_id])).rows[0];
+    if(scope) {
+      guard(actor.kind==="staff" && actor.roles.some(r=>["inspector","reviewer","warehouse_admin","super_admin"].includes(r))
+        && scope.org_id===m.org_id && scope.warehouse_id,"NOT_FOUND","Photo not found.",404);
+      const allowed=await resolveScopedWarehouses(db,actor);
+      guard(!allowed || allowed.includes(scope.warehouse_id),"NOT_FOUND","Photo not found.",404);
+    }
+  }
 
   // An external shipping label is not an ordinary warehouse item label.
   // Enforce its active warehouse and payment hold even on direct media reads.

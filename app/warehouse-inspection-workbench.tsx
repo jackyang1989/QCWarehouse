@@ -507,8 +507,18 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         </div>
       </div>
 
+      {data.reinspection&&<div className="notice">
+        <strong>{say("报告复测","Report reinspection")} · {data.reinspection.case_code}</strong>
+        <p>{say("仅复测以下原始测点。请为每个测点重新录入数据并附新照片；旧结果和原件保持不变。",
+          "Repeat only the points below. Record new readings and attach a new photo for each point. Original readings and files are preserved.")}</p>
+        {data.reinspection.points.map((p:Row)=><div key={p.key}>
+          {data.content?.checks?.find((c:Row)=>c.key===p.key)?.[locale==="zh-CN"?"zh":"label"]??p.key}
+          {" · "}{say("原读数","Original")} {p.value} {p.unit}
+        </div>)}
+      </div>}
       {!writable&&!canStart&&<div className="notice" role="status">
         {locale==="zh-CN"?"检查结果只读":"Inspection results are read-only"}
+        {data.independent_operator_required&&(" · "+say("须由未申请、未授权本次复测的检查员执行","An inspector other than the requester or approver must complete this work."))}
         {data.assigned_elsewhere&&` · ${locale==="zh-CN"?"已由他人领取":"Assigned to another inspector"} ${data.assignee_name??""}`}
         {data.paused&&` · ${locale==="zh-CN"?"派工暂停、交接或关闭":"Dispatch paused, handing over or closed"} ${data.pause_reason??""}`}
         {data.order_blocks?.length>0&&` · ${data.order_blocks.join(" / ")}`}
