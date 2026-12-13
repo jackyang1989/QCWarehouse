@@ -727,6 +727,16 @@ async function submitIntakeClaim(req:Request,actor:Actor,key:string) {
   return transaction(db=>idempotent(db,actor.id+":/me/intake-claims",key,{...fields,proof:hash(bytes)},
     ()=>requestIntakeClaim(db,actor,fields,bytes)));
 }
+async function handleRbacRevision(req:Request,actor:Actor|null,rbacRevisionRoute:RegExpMatchArray) {
+  csrf(req);
+  const a=actorRequired(actor), roleId=idSchema.parse(rbacRevisionRoute[1]);
+  const key=idSchema.parse(req.headers.get("idempotency-key")), raw=await input(req);
+  const command=rbacRevisionRoute[2]
+    ? {...rbacRevisionDecisionSchema.parse(raw),revision_id:idSchema.parse(rbacRevisionRoute[2]).toLowerCase()}
+    : rbacRevisionSchema.parse(raw);
+  return json(await transaction(db=>writeRoleRevision(db,a,roleId,command,key,hash(getCookie(req,"session")))),
+    rbacRevisionRoute[2] ? 200 : 201);
+}
 async function extras(req:Request,path:string,actor:Actor|null):Promise<Response|null> {
   const method=req.method;
   const url=new URL(req.url);
@@ -2858,16 +2868,7 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return json(await transaction(db=>previewRbacRoleImpact(db,actorRequired(actor),idSchema.parse(rbacImpact[1]))));
   }
   const rbacRevisionRoute = path.match(/^\/staff\/admin\/rbac\/roles\/([a-f0-9-]{36})\/revisions(?:\/([a-f0-9-]{36})\/decision)?$/i);
-  if (method==="POST" && rbacRevisionRoute) {
-    csrf(req);
-    const a=actorRequired(actor), roleId=idSchema.parse(rbacRevisionRoute[1]);
-    const key=idSchema.parse(req.headers.get("idempotency-key")), raw=await input(req);
-    const command=rbacRevisionRoute[2]
-      ? {...rbacRevisionDecisionSchema.parse(raw),revision_id:idSchema.parse(rbacRevisionRoute[2]).toLowerCase()}
-      : rbacRevisionSchema.parse(raw);
-    return json(await transaction(db=>writeRoleRevision(db,a,roleId,command,key,hash(getCookie(req,"session")))),
-      rbacRevisionRoute[2] ? 200 : 201);
-  }
+  if (method==="POST" && rbacRevisionRoute) return handleRbacRevision(req,actor,rbacRevisionRoute);
   const rbacPublish=path.match(/^\/staff\/admin\/rbac\/roles\/([a-f0-9-]{36})\/publish$/i);
   if(method==="POST" && rbacPublish) {
     return extraWrite(req,path,actor,z.object({reason:z.string().trim().min(4).max(500)}),

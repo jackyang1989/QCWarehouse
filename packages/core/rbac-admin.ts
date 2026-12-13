@@ -8,6 +8,7 @@ import { emitCommunicationEvent } from "./communications";
 import { requireStaffMfa } from "./auth";
 import { ACTION_CATALOG, resolvePermissionsForRoles, STAFF_ROLES, type AuthzAction } from "./authz-contract";
 import { staffTabs } from "./portal-routes";
+import { deriveMobileCapabilities } from "./mobile-capabilities";
 
 export const rbacRoleDraftSchema = z.object({
   role_code: z.string().trim().min(2).max(50).regex(/^[a-z][a-z0-9_]+$/),
@@ -22,16 +23,20 @@ export const rbacAssignmentSchema = z.object({
   warehouse_scope: z.array(z.string().trim().min(1).max(80)).max(20).default([]),
 });
 
-const MOBILE_CAPABILITIES_BY_ACTION: Partial<Record<AuthzAction, string>> = {
-  "warehouse.intake": "mobile_intake_scan",
-  "warehouse.move": "mobile_storage_move",
-  "warehouse.stocktake_entry": "mobile_stocktake",
-  "qc.execute": "mobile_qc_capture",
-  "qc.upload_evidence": "mobile_photo_upload",
-  "logistics.pick_pack": "mobile_pack_handover",
-  "logistics.handover": "mobile_pack_handover",
-  "notifications.read_own": "mobile_inbox",
-};
+// Keep the existing summary IDs, but only advertise real mobile capabilities.
+// A catalog grant alone cannot enable preset-only receiving or stocktakes.
+function mobileModules(roles: readonly string[], permissions: readonly string[]) {
+  const capabilities = deriveMobileCapabilities(roles,permissions);
+  const modules:string[] = [];
+  if (capabilities.receiving_intake.enabled) modules.push("mobile_intake_scan");
+  if (capabilities.inventory_putaway_move.enabled) modules.push("mobile_storage_move");
+  if (capabilities.stocktake.enabled) modules.push("mobile_stocktake");
+  if (capabilities.fixed_capture_station.enabled && permissions.includes("qc.execute")) modules.push("mobile_qc_capture");
+  if (capabilities.fixed_capture_station.enabled && permissions.includes("qc.upload_evidence")) modules.push("mobile_photo_upload");
+  if (capabilities.picking_packing.enabled || capabilities.outbound_handover.enabled) modules.push("mobile_pack_handover");
+  if (capabilities.inbox_notifications.enabled) modules.push("mobile_inbox");
+  return modules.sort();
+}
 
 function validateControlledPermissions(permissions: readonly string[]): AuthzAction[] {
   const unique = [...new Set(permissions)];
@@ -633,12 +638,6 @@ export async function computeEffectiveStaffPermissions(db: Pick<DB, "query">, ac
   ).rows[0];
 
   const grants = effectiveGrants(actor.roles,profileRow?.allowed_warehouse_ids ?? [],customRows);
-  const mobileModules = new Set<string>();
-  for (const perm of grants.permissions) {
-    const m = MOBILE_CAPABILITIES_BY_ACTION[perm as AuthzAction];
-    if (m) mobileModules.add(m);
-  }
-
   return {
     user_id: actor.id,
     preset_roles: actor.roles,
@@ -647,7 +646,7 @@ export async function computeEffectiveStaffPermissions(db: Pick<DB, "query">, ac
       admin_tabs: staffTabs("admin", actor.roles, grants.permissions).map(([path]) => path),
       warehouse_tabs: staffTabs("warehouse", actor.roles, grants.permissions).map(([path]) => path),
     },
-    mobile_modules: [...mobileModules].sort(),
+    mobile_modules: mobileModules(actor.roles, grants.permissions),
   };
 }
 

@@ -1414,9 +1414,11 @@ test("TASK-180 · revision impact, independent review, concurrent replay and liv
     permissions:["logistics.pick_pack","notifications.read_own"],
   },"POST",201);
   const base=roles+"/"+draft.id, revisions=base+"/revisions", impact=base+"/impact";
+  const mobileHome="/staff/mobile/home";
+  const newGrants=["warehouse.intake","warehouse.move","warehouse.stocktake_entry"];
   const proposal={
     base_version:1,display_name_zh:"收货协作",display_name_en:"Receiving support",
-    permissions:["warehouse.intake","notifications.read_own"],reason:"Replace packing with intake duties",
+    permissions:[...newGrants,"notifications.read_own"],reason:"Replace packing with intake duties",
   };
   const approve=(view:{impact_hash:string})=>({
     decision:"approve",reason:"Checked staff, duties and site scope",impact_hash:view.impact_hash,
@@ -1430,6 +1432,10 @@ test("TASK-180 · revision impact, independent review, concurrent replay and liv
   const before=await first.fetch(me);
   assert(before.permissions.includes("logistics.pick_pack") && !before.permissions.includes("warehouse.intake"));
   assert.deepEqual(before.allowed_warehouse_ids,[site]);
+  const beforeHome=await first.fetch(mobileHome);
+  assert(before.mobile_modules.includes("mobile_pack_handover") && beforeHome.capabilities.picking_packing.enabled);
+  assert(!before.mobile_modules.includes("mobile_storage_move") && !beforeHome.capabilities.inventory_putaway_move.enabled);
+  assert.deepEqual(beforeHome.authorized_warehouses.map((w:{id:string})=>w.id),[site]);
   await first.fetch(revisions,proposal,"POST",403);
   await first.fetch(impact,undefined,"GET",403);
   await author.fetch(revisions,{...proposal,permissions:["not_in_the_catalog"]},"POST",422);
@@ -1448,11 +1454,11 @@ test("TASK-180 · revision impact, independent review, concurrent replay and liv
   const preview=await reviewer.fetch(impact), ownView=await author.fetch(impact);
   assert.equal(preview.version,1);
   assert.equal(preview.pending.id,pending.id);
-  assert.deepEqual(preview.pending.added,["warehouse.intake"]);
+  assert.deepEqual(preview.pending.added,newGrants);
   assert.deepEqual(preview.pending.removed,["logistics.pick_pack"]);
   assert.equal(preview.affected_staff_count,1);
   assert.deepEqual(preview.assignments[0].effective_warehouses,[site]);
-  assert.deepEqual(preview.assignments[0].added,["warehouse.intake"]);
+  assert.deepEqual(preview.assignments[0].added,newGrants);
   assert.deepEqual(preview.assignments[0].removed,["logistics.pick_pack"]);
   assert(!JSON.stringify(preview).includes(email));
   assert.doesNotMatch(JSON.stringify(preview),/password_hash|mfa_secret|recovery_code|token_hash/);
@@ -1491,12 +1497,20 @@ test("TASK-180 · revision impact, independent review, concurrent replay and liv
   await reviewer.fetch(url(pending),decision,"POST",409);
   assert.deepEqual(await readState(),{auth_version:old.auth_version+1,sessions:0,mobile:"revoked",changes:1});
   await second.fetch(me,undefined,"GET",401);
+  await second.fetch(mobileHome,undefined,"GET",401);
   const third=new Client();
   await login(third,2);
   const after=await third.fetch(me);
   assert(after.permissions.includes("warehouse.intake") && !after.permissions.includes("logistics.pick_pack"));
   assert(after.permissions.includes("qc.execute"));
-  assert(after.mobile_modules.includes("mobile_intake_scan") && !after.mobile_modules.includes("mobile_pack_handover"));
+  assert(newGrants.every(grant=>after.permissions.includes(grant)));
+  const afterHome=await third.fetch(mobileHome);
+  assert.deepEqual(afterHome.authorized_warehouses.map((w:{id:string})=>w.id),[nextSite]);
+  assert(after.mobile_modules.includes("mobile_storage_move") && afterHome.capabilities.inventory_putaway_move.enabled);
+  assert(!after.mobile_modules.includes("mobile_pack_handover") && !afterHome.capabilities.picking_packing.enabled);
+  // Intake and stocktake retain their existing hard role checks even with both catalog grants.
+  assert(!after.mobile_modules.includes("mobile_intake_scan") && !afterHome.capabilities.receiving_intake.enabled);
+  assert(!after.mobile_modules.includes("mobile_stocktake") && !afterHome.capabilities.stocktake.enabled);
   assert.deepEqual(after.allowed_warehouse_ids,[nextSite]);
   const latest=await reviewer.fetch(impact);
   assert.equal(latest.pending,undefined);
