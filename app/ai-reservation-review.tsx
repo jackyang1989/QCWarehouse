@@ -41,6 +41,7 @@ export function AiReservationReview({ ledger, returnTo }: {
           pending_review: copy("Awaiting independent review", "等待独立复核"),
           evidence_required: copy("Verified statement evidence required", "缺少已核实账单凭证"),
           budget_unit_unverified: copy("Budget currency or rate not verified", "预算币种或费率未核实"),
+          receipt_reference_conflict: copy("Provider receipt does not match the reviewed reference", "供应商回执与已核验引用冲突"),
           invoice_scope_conflict: copy("Statement line does not match this reservation", "账单明细与此预占不匹配"),
         } as Record<string, string>)[String(row.reconciliation_state)] ??
           copy("Pending verification", "待核实");
@@ -53,6 +54,13 @@ export function AiReservationReview({ ledger, returnTo }: {
             <dd>{String(row.attempt)} / {row.leg === "fallback" ? copy("Backup", "备用") : copy("Primary", "主通道")}</dd>
             <dt>{copy("Budget date / reserved amount", "预算日期 / 预留金额")}</dt>
             <dd>{String(row.period_day)} / {formatAiBillingMinor(row.reserved_cents, row.budget_currency, copy)}</dd>
+          {row.receipt_invocation_id && <>
+              <dt>{copy("Provider receipt", "供应商回执")}</dt>
+              <dd><code>{String(row.receipt_invocation_id)}</code>{" · "}
+                {row.reconciliation_state === "receipt_reference_conflict"
+                  ? copy("Reference mismatch; do not reconcile.", "引用不匹配，不得核销。")
+                  : copy("Received. The verified statement has not been reconciled yet.", "已收到回执，尚未按已核实账单核销。")}</dd>
+            </>}
             {row.evidence_id && <>
               <dt>{copy("Verified statement and line", "已核实账单和明细编号")}</dt>
               <dd><code>{String(row.provider_invoice_ref ?? "—")} / {String(row.provider_line_ref ?? "—")}</code></dd>
