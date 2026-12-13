@@ -59,6 +59,10 @@ const verifiedChannels = `
           AND pay.created_at <= ev.received_at AND pay.confirmed_at <= proof.observed_at
           AND EXISTS (
             SELECT FROM merchant_instance_secrets signing
+            JOIN merchant_instance_secrets api ON api.merchant_instance_id = signing.merchant_instance_id
+              AND api.secret_name = 'secret_key' AND api.status = 'active'
+              AND api.rotated_at IS NULL AND api.revoked_at IS NULL
+              AND api.created_at <= pay.created_at AND date_trunc('second', api.created_at) <= pay.confirmed_at
             WHERE signing.merchant_instance_id = merchant.id AND signing.secret_name = 'webhook_secret'
               AND signing.status = 'active' AND signing.rotated_at IS NULL AND signing.revoked_at IS NULL
               AND signing.created_at <= pay.created_at AND date_trunc('second', signing.created_at) <= pay.confirmed_at
@@ -67,7 +71,8 @@ const verifiedChannels = `
                 WHERE replacement.merchant_instance_id = merchant.id
                   AND ((replacement.secret_name = 'webhook_secret' AND replacement.key_version > signing.key_version)
                     OR (replacement.secret_name = 'secret_key' AND
-                      greatest(replacement.created_at, replacement.rotated_at, replacement.revoked_at) > pay.created_at))
+                      (replacement.key_version > api.key_version OR
+                        greatest(replacement.created_at, replacement.rotated_at, replacement.revoked_at) > pay.created_at)))
               )
           )
         ))

@@ -140,7 +140,7 @@ const previousWebhook = "whsec_isolated_" + randomUUID();
 let preRotationReceipt: Awaited<ReturnType<typeof checkoutReceipt>>;
 
 // Local signature exercise only. Both labels identify synthetic rows in
-// qcw_test; no API key, live account, network, payment or provider is used.
+// qcw_test; no usable key, live account, network, payment or provider is used.
 async function checkoutReceipt(environment: "sandbox" | "live", signingSecret = localSecrets[environment]) {
   const live = environment === "live";
   const merchant = live ? releaseMerchantId : sandboxMerchantId;
@@ -322,7 +322,7 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
      ON CONFLICT (instance_code) DO NOTHING`,
     [sandboxMerchantId, activeLeId, ownerA.id],
   );
-  // Reset qcw_test only: no API keys, accounts, production switches,
+  // Reset qcw_test only: no real API keys, accounts, production switches,
   // payment calls or external authorization.
   await pool.query(
     `INSERT INTO merchant_instances (id, instance_code, provider, environment, legal_entity_id, external_account_id,
@@ -337,6 +337,11 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
     });
   };
   await saveWebhook(sandboxMerchantId, localSecrets.sandbox);
+  // Save the isolated placeholder before approval: a real credential change
+  // after approval must invalidate the commercial snapshot, not be bypassed.
+  await ownerA.client.fetch("/staff/admin/payments/merchants/" + releaseMerchantId + "/secrets", {
+    secret_name: "secret_key", secret_value: ["sk", "live", "isolated_invalid", randomUUID()].join("_"),
+  });
   await saveWebhook(releaseMerchantId, previousWebhook);
   preRotationReceipt = await checkoutReceipt("live", previousWebhook);
   await saveWebhook(releaseMerchantId, localSecrets.live);
@@ -910,6 +915,18 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     await assert.rejects(transaction(db => requireProductionCommerce(db, releasePricingVersionId)),
       (error: { code?: string }) => error.code === "PRODUCTION_APPROVAL_REQUIRED");
 
+    // Model vault unavailability without changing the approved merchant or
+    // its version: a valid webhook alone must not authorize new checkout.
+    const apiKey = (await pool.query(`SELECT id FROM merchant_instance_secrets WHERE merchant_instance_id=$1
+      AND secret_name='secret_key' AND status='active'`, [releaseMerchantId])).rows[0];
+    assert.ok(apiKey);
+    await pool.query("UPDATE merchant_instance_secrets SET status='revoked' WHERE id=$1", [apiKey.id]);
+    try {
+      await ownerA.client.fetch(slaPath, request, "POST", 403);
+      assert.equal((await pool.query("SELECT count(*)::int AS total FROM production_commercial_publications")).rows[0].total, 0);
+    } finally {
+      await pool.query("UPDATE merchant_instance_secrets SET status='active' WHERE id=$1", [apiKey.id]);
+    }
     const published = await ownerA.client.fetch(slaPath, request);
     const replay = await ownerA.client.fetch(pricePath, request);
     assert.equal(replay.body.publication_id, published.body.publication_id);
@@ -938,6 +955,10 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
       ["email_webhook_inbox", "processed_at", channels.email.webhook_id, null],
       ["notification_channel_deliveries", "is_test", channels.email.delivery_id, true],
       ["ai_models", "enabled", channels.ai.model_id, false],
+      ["merchant_instance_secrets", "status", apiKey.id, "revoked"],
+      ["merchant_instance_secrets", "revoked_at", apiKey.id, identity.reviewed_at],
+      ["merchant_instance_secrets", "rotated_at", apiKey.id, identity.reviewed_at],
+      ["merchant_instance_secrets", "created_at", apiKey.id, identity.reviewed_at],
     ] as const) {
       const sql = `UPDATE ${table} SET ${field}=$2 WHERE id=$1`;
       const saved = (await pool.query(`SELECT ${field}::text AS value FROM ${table} WHERE id=$1`, [id])).rows[0].value;
