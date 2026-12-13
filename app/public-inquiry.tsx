@@ -65,6 +65,14 @@ export function PublicInquiry({ actorKind }: { actorKind?: "staff" | "customer" 
   const contactConfig = contactConfigLoad.data as ContactConfig | undefined;
 
   const [receipt, setReceipt] = useState<StructuredReceipt>();
+  const receiptFocus = useRef<HTMLSpanElement>(null);
+  const revealSubmittedReceipt = useRef(false);
+  useEffect(() => {
+    if (!receipt || !revealSubmittedReceipt.current || !receiptFocus.current) return;
+    revealSubmittedReceipt.current = false;
+    receiptFocus.current.focus({ preventScroll: true });
+    receiptFocus.current.scrollIntoView({ block: "start" });
+  }, [receipt]);
   const [fields, setFields] = useState<InquiryFields>({});
   const [emailInput, setEmailInput] = useState<string>("");
   const [verifyChallengeId, setVerifyChallengeId] = useState<string | null>(null);
@@ -276,12 +284,16 @@ export function PublicInquiry({ actorKind }: { actorKind?: "staff" | "customer" 
                 : "You are signed in as a staff member. Use your customer account to access your own orders and cases."}</p>}
             </Panel>
           ) : receipt ? (
-            <Panel title={isZh ? "咨询已登记" : "Inquiry Recorded"}>
+            <Panel title={<span ref={receiptFocus} tabIndex={-1} style={{ display: "block", scrollMarginTop: 100 }}>
+              {isZh ? "咨询已登记" : "Inquiry Recorded"}
+            </span>}>
               <div className="row flexwrap" style={{ gap: 8, marginBottom: 10 }}>
                 <Tag tone="green">{receipt.public_no}</Tag>
                 <Tag tone="outline">{receipt.ticket_public_no}</Tag>
                 <Tag tone={receipt.verification_status === "unverified" ? "yellow" : "blue"}>
-                  {receipt.verification_status}
+                  {receipt.verification_status === "verified_guest_email" || receipt.verification_status === "authenticated_customer"
+                    ? (isZh ? "邮箱已验证" : "Email verified")
+                    : (isZh ? "邮箱未验证" : "Email not verified")}
                 </Tag>
                 {receipt.deduplicated && (
                   <Tag tone="outline">{isZh ? "已自动防重合并" : "Deduplicated"}</Tag>
@@ -359,9 +371,9 @@ export function PublicInquiry({ actorKind }: { actorKind?: "staff" | "customer" 
                       if (submission.current?.payload !== serialized) {
                         submission.current = { payload: serialized, key: crypto.randomUUID() };
                       }
-                      setReceipt(
-                        (await request("/public/inquiries/structured", "POST", payload, submission.current.key)) as StructuredReceipt,
-                      );
+                      const savedReceipt = (await request("/public/inquiries/structured", "POST", payload, submission.current.key)) as StructuredReceipt;
+                      revealSubmittedReceipt.current = true;
+                      setReceipt(savedReceipt);
                     }}
                   >
                     <div className="fields">

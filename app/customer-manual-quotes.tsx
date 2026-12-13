@@ -12,9 +12,32 @@ function fmtMoney(cents: number | null | undefined, currency = "USD") {
   return `${cur === "CNY" ? "¥" : "$"}${(Number(cents) / 100).toFixed(2)} ${cur}`;
 }
 
+const QUOTE_LABELS = new Map<string, readonly [string, string]>([
+  ["sent", ["Ready for your review", "可接受"]],
+  ["claimed", ["Claimed", "已认领"]],
+  ["declined", ["Declined", "已拒绝"]],
+  ["expired", ["Expired", "已过期"]],
+  ["superseded", ["Replaced by a newer quote", "已由新版替代"]],
+  ["withdrawn", ["Withdrawn", "已撤回"]],
+]);
+const PAYMENT_LABELS = new Map<string, readonly [string, string]>([
+  ["awaiting_payment", ["Awaiting payment", "待付款"]],
+  ["requires_payment", ["Awaiting payment", "待付款"]],
+  ["processing", ["Payment processing", "付款处理中"]],
+  ["canceled", ["Cancelled", "已取消"]],
+  ["paid", ["Paid", "已付款"]],
+  ["cancelled", ["Cancelled", "已取消"]],
+  ["expired", ["Expired", "已过期"]],
+]);
+
 export function CustomerManualQuotesDesk() {
   const { locale } = useLocale();
   const zh = locale === "zh-CN";
+  const tr = (en: string, cn: string) => zh ? cn : en;
+  const quoteLabel = (value: unknown) =>
+    QUOTE_LABELS.get(String(value))?.[zh ? 1 : 0] ?? tr("Check quote details", "请查看报价详情");
+  const paymentLabel = (value: unknown) =>
+    PAYMENT_LABELS.get(String(value))?.[zh ? 1 : 0] ?? tr("Check payment details", "请查看付款详情");
   const stamp = useWorkspaceStamp();
   const search = useSearchParams();
   const initialToken = search.get("token") ?? "";
@@ -75,11 +98,11 @@ export function CustomerManualQuotesDesk() {
   return (
     <>
       <div className="page-head">
-        <h1>Structured Manual Quotes &amp; Order Conversion</h1>
-        <p className="muted">
-          Review verified custom manual quotes bound to your verified email, choose report language preferences,
-          confirm service scope &amp; terms, and convert directly into a formal inspection order for payment.
-        </p>
+        <h1>{tr("Custom inspection quotes", "人工质检报价")}</h1>
+        <p className="muted">{tr(
+          "Review quotes sent to your verified email. Confirm the scope and terms, choose your report language, and accept the quote when you're ready to place an order.",
+          "查看发往已验证邮箱的报价。确认范围与条款，选择报告语言，准备下单时再接受报价。",
+        )}</p>
       </div>
 
       {notice && (
@@ -90,26 +113,26 @@ export function CustomerManualQuotesDesk() {
 
       {acceptResult && (
         <Panel
-          title={`Order ${acceptResult.order_public_no} Ready for Payment`}
+          title={tr(`Order ${acceptResult.order_public_no}`, `订单 ${acceptResult.order_public_no}`)}
           subtitle={
             acceptResult.already_claimed
-              ? "Reused the existing formal order converted from this manual quote (no duplicate order or charge created)."
-              : "Created formal inspection order and locked quoted terms & original merchant."
+              ? tr("This quote is already linked to this order. No duplicate order or charge was created.", "此报价已关联该订单，未重复下单或收费。")
+              : tr("Your inspection order uses the quoted terms and original merchant.", "质检订单沿用报价条款和原收款主体。")
           }
-          badge={<Tag tone={acceptResult.state === "paid" ? "green" : "blue"}>{String(acceptResult.state)}</Tag>}
+          badge={<Tag tone={acceptResult.state === "paid" ? "green" : "blue"}>{paymentLabel(acceptResult.state)}</Tag>}
         >
           <div className="actions">
             {acceptResult.checkout_url && (
               <a className="button primary" href={acceptResult.checkout_url} target="_blank" rel="noreferrer">
-                Proceed to Stripe Checkout →
+                {tr("Proceed to Stripe Checkout", "前往 Stripe 付款")} →
               </a>
             )}
             <Link className="button primary sm" href={acceptResult.payment_page_path}>
-              Open Order Payment Page →
+              {tr("Open order payment page", "打开订单付款页")} →
             </Link>
             {acceptResult.state === "paid" && (
               <Link className="button sm" href={acceptResult.send_items_path}>
-                Go to Send Your Items →
+                {tr("Go to Send Your Items", "前往寄送样品")} →
               </Link>
             )}
           </div>
@@ -117,16 +140,16 @@ export function CustomerManualQuotesDesk() {
       )}
 
       <Panel
-        title="Claim Manual Quote by Secure Link / Token or Quote #"
-        subtitle="Previewing a quote never creates an order, charge, or consumes your one-time quote token."
+        title={tr("Find your custom quote", "查找人工报价")}
+        subtitle={tr("Previewing a quote does not place an order, charge you, or use up your one-time link.", "预览报价不会下单、扣款或消耗一次性链接。")}
       >
         <div className="grid2" style={{ gap: 10 }}>
           <label>
-            Manual Quote Access Token (optional if quote already appears below)
+            {tr("Quote access token (optional if your quote appears below)", "报价访问令牌（若下方已有报价，可不填）")}
             <input
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="Paste token from email link…"
+              placeholder={tr("Paste the token from your email link…", "粘贴邮件链接中的令牌…")}
             />
           </label>
           <div className="actions" style={{ alignItems: "flex-end" }}>
@@ -140,17 +163,17 @@ export function CustomerManualQuotesDesk() {
                 setPreviewQuery(`/me/manual-quotes/preview?token=${encodeURIComponent(tokenInput.trim())}`);
               }}
             >
-              Verify &amp; Preview Quote (Read-Only)
+              {tr("Verify and preview quote", "验证并预览报价")}
             </button>
           </div>
         </div>
       </Panel>
 
-      <Panel title={`Your Verified Manual Quotes (${quotes.length})`}>
+      <Panel title={tr(`Your quotes (${quotes.length})`, `我的报价（${quotes.length}）`)}>
         {listLoad.error && <ErrorBlock error={listLoad.error} />}
-        {!listLoad.data && !listLoad.error && <p role="status">Loading your manual quotes…</p>}
+        {!listLoad.data && !listLoad.error && <p role="status">{tr("Loading your quotes…", "正在加载报价…")}</p>}
         {listLoad.data && quotes.length === 0 ? (
-          <Empty>No structured manual quotes are linked to your verified account emails yet.</Empty>
+          <Empty>{tr("No quotes are linked to your verified account emails yet.", "已验证邮箱暂未关联任何人工报价。")}</Empty>
         ) : (
           <div className="grid2" style={{ gap: 10 }}>
             {quotes.map((q: Row) => (
@@ -160,15 +183,15 @@ export function CustomerManualQuotesDesk() {
                     {q.quote_no} · v{q.version}
                   </strong>
                   <Tag tone={q.status === "sent" ? "green" : q.status === "claimed" ? "blue" : "yellow"}>
-                    {String(q.status)}
+                    {quoteLabel(q.status)}
                   </Tag>
                 </div>
                 <div className="small muted" style={{ marginTop: 4 }}>
-                  Inquiry {q.inquiry_public_no} · {fmtMoney(q.total_cents, q.currency)} · Valid until{" "}
-                  {q.valid_until ? stamp(q.valid_until) : "—"}
+                  {tr("Inquiry", "咨询")} {q.inquiry_public_no} · {fmtMoney(q.total_cents, q.currency)} ·{" "}
+                  {tr("Valid until", "有效期至")} {q.valid_until ? stamp(q.valid_until) : "—"}
                 </div>
                 <p className="small" style={{ margin: "6px 0" }}>
-                  {q.scope_summary_en}
+                  {zh ? q.scope_summary_zh : q.scope_summary_en}
                 </p>
                 <div className="actions">
                   <button
@@ -176,11 +199,11 @@ export function CustomerManualQuotesDesk() {
                     className={`button sm ${selectedQuoteId === q.quote_id ? "primary" : ""}`}
                     onClick={() => openByQuoteId(String(q.quote_id))}
                   >
-                    Review Quote
+                    {tr("Review quote", "查看报价")}
                   </button>
                   {q.order_public_no && (
                     <Link className="button sm" href={`/orders/${q.order_public_no}/payment`}>
-                      Order {q.order_public_no} ({q.claim_payment_status}) →
+                      {tr("Order", "订单")} {q.order_public_no} ({paymentLabel(q.claim_payment_status)}) →
                     </Link>
                   )}
                 </div>
@@ -191,49 +214,51 @@ export function CustomerManualQuotesDesk() {
       </Panel>
 
       {previewQuery && previewLoad.error && (
-        <Panel title="Quote Verification Error">
+        <Panel title={tr("Could not verify the quote", "无法验证报价")}>
           <ErrorBlock error={previewLoad.error} />
         </Panel>
       )}
 
       {activeQuote && (
         <Panel
-          title={`Review ${activeQuote.quote_no} (v${activeQuote.version})`}
-          subtitle={`Inquiry ${activeQuote.inquiry_public_no} · Valid until ${activeQuote.valid_until ? stamp(activeQuote.valid_until) : "—"}`}
-          badge={<Tag tone={activeQuote.status === "sent" ? "green" : "blue"}>{String(activeQuote.status)}</Tag>}
+          title={tr(`Review ${activeQuote.quote_no} (v${activeQuote.version})`, `查看 ${activeQuote.quote_no}（v${activeQuote.version}）`)}
+          subtitle={`${tr("Inquiry", "咨询")} ${activeQuote.inquiry_public_no} · ${tr("Valid until", "有效期至")} ${activeQuote.valid_until ? stamp(activeQuote.valid_until) : "—"}`}
+          badge={<Tag tone={activeQuote.status === "sent" ? "green" : "blue"}>{quoteLabel(activeQuote.status)}</Tag>}
         >
-          <div className="metrics" style={{ marginBottom: 12 }}>
+          <dl className="grid" style={{ gap: 10, margin: "0 0 12px" }}>
             <div>
-              <small className="muted">Subtotal</small>
-              <strong>{fmtMoney(activeQuote.subtotal_cents, activeQuote.currency)}</strong>
+              <dt className="small muted">{tr("Subtotal", "小计")}</dt>
+              <dd style={{ margin: 0 }}><strong>{fmtMoney(activeQuote.subtotal_cents, activeQuote.currency)}</strong></dd>
             </div>
+            {Number(activeQuote.discount_cents) > 0 && (
+              <div>
+                <dt className="small muted">{tr("Discount", "优惠减免")}</dt>
+                <dd style={{ margin: 0 }}><strong>−{fmtMoney(activeQuote.discount_cents, activeQuote.currency)}</strong></dd>
+              </div>
+            )}
             <div>
-              <small className="muted">Discount</small>
-              <strong>-{fmtMoney(activeQuote.discount_cents, activeQuote.currency)}</strong>
+              <dt className="small muted">{tr("Quoted total", "报价合计")}</dt>
+              <dd style={{ margin: 0 }}><strong>{fmtMoney(activeQuote.total_cents, activeQuote.currency)}</strong></dd>
             </div>
-            <div>
-              <small className="muted">Total Due on Order</small>
-              <strong>{fmtMoney(activeQuote.total_cents, activeQuote.currency)}</strong>
-            </div>
-          </div>
+          </dl>
 
           <div style={{ marginBottom: 12 }}>
-            <strong>Scope Summary:</strong> {activeQuote.scope_summary_en}
-            {activeQuote.exclusions_en && (
+            <strong>{tr("Scope summary:", "服务范围：")}</strong>{" "}{zh ? activeQuote.scope_summary_zh : activeQuote.scope_summary_en}
+            {(zh ? activeQuote.exclusions_zh : activeQuote.exclusions_en) && (
               <div className="small muted" style={{ marginTop: 4 }}>
-                Exclusions: {activeQuote.exclusions_en}
+                {tr("Exclusions:", "不含范围：")} {zh ? activeQuote.exclusions_zh : activeQuote.exclusions_en}
               </div>
             )}
           </div>
 
           {existingClaim && (
             <div className="notice" role="status" style={{ marginBottom: 12 }}>
-              <strong>Converted Order {existingClaim.order_public_no}</strong> ({existingClaim.payment_status}).{" "}
-              <Link href={existingClaim.payment_page_path}>Open Payment Page →</Link>
+              <strong>{tr("Order", "订单")} {existingClaim.order_public_no}</strong> · {paymentLabel(existingClaim.payment_status)}{" "}
+              <Link href={existingClaim.payment_page_path}>{tr("Open payment page", "打开付款页")} →</Link>
               {existingClaim.payment_status === "paid" && (
                 <>
                   {" · "}
-                  <Link href={existingClaim.send_items_path}>Open Send Your Items →</Link>
+                  <Link href={existingClaim.send_items_path}>{tr("Send your items", "寄送样品")} →</Link>
                 </>
               )}
             </div>
@@ -253,7 +278,7 @@ export function CustomerManualQuotesDesk() {
             <div className="form" style={{ marginTop: 12 }}>
               {existingDraftCart && (
                 <div className="notice warning" role="status">
-                  <strong>Active Draft Cart Detected ({existingDraftCart.group_count} group(s)):</strong>
+                  <strong>{tr(`Existing draft cart (${existingDraftCart.group_count} groups)`, `已有草稿购物车（${existingDraftCart.group_count} 组）`)}</strong>
                   <div className="actions" style={{ marginTop: 6 }}>
                     <label className="row" style={{ gap: 6 }}>
                       <input
@@ -262,7 +287,7 @@ export function CustomerManualQuotesDesk() {
                         checked={cartChoice === "keep_existing_separate"}
                         onChange={() => setCartChoice("keep_existing_separate")}
                       />
-                      <span className="small">Keep existing draft cart separate</span>
+                      <span className="small">{tr("Keep the existing draft separate", "保留原草稿，单独处理本报价")}</span>
                     </label>
                     <label className="row" style={{ gap: 6 }}>
                       <input
@@ -271,14 +296,14 @@ export function CustomerManualQuotesDesk() {
                         checked={cartChoice === "clear_existing_draft"}
                         onChange={() => setCartChoice("clear_existing_draft")}
                       />
-                      <span className="small">Clear/abandon existing draft cart and proceed with this quote</span>
+                      <span className="small">{tr("Discard the existing draft and proceed with this quote", "放弃原草稿，继续处理此报价")}</span>
                     </label>
                   </div>
                 </div>
               )}
 
               <div>
-                <span className="small muted">Report Delivery Language Set:</span>
+                <span className="small muted">{tr("Report languages:", "报告语言：")}</span>
                 <div className="actions" style={{ marginTop: 4 }}>
                   {(["en-US", "zh-CN"] as const).map((loc) => (
                     <label key={loc} className="row" style={{ gap: 4 }}>
@@ -294,11 +319,11 @@ export function CustomerManualQuotesDesk() {
                           });
                         }}
                       />
-                      <span className="small">{loc === "en-US" ? "English Report" : "Chinese Report (中文报告)"}</span>
+                      <span className="small">{loc === "en-US" ? tr("English", "英文") : tr("Chinese", "中文")}</span>
                     </label>
                   ))}
                   <label className="small">
-                    Primary:
+                    {tr("Primary language:", "主要语言：")}
                     <select
                       value={primaryLocale}
                       onChange={(e) => setPrimaryLocale(e.target.value as "en-US" | "zh-CN")}
@@ -306,7 +331,7 @@ export function CustomerManualQuotesDesk() {
                     >
                       {reportLocales.map((l) => (
                         <option key={l} value={l}>
-                          {l}
+                          {l === "en-US" ? tr("English", "英文") : tr("Chinese", "中文")}
                         </option>
                       ))}
                     </select>
@@ -316,12 +341,12 @@ export function CustomerManualQuotesDesk() {
 
               {availableChannels.length > 0 && (
                 <label>
-                  Payment Channel
+                  {tr("Payment method", "付款方式")}
                   <select value={channel} onChange={(e) => setChannel(e.target.value as "stripe" | "paypal_manual")}>
                     {availableChannels.map((ch: Row) => (
                       <option key={ch.provider_key} value={ch.provider_key} disabled={!ch.available}>
-                        {ch.label ?? ch.provider_key}
-                        {!ch.available ? ` (Unavailable: ${ch.unavailable_reason})` : ""}
+                        {ch.provider_key === "paypal_manual" ? tr("PayPal (manual confirmation)", "PayPal（人工核款）") : ch.label ?? ch.provider_key}
+                        {!ch.available ? tr(" (Unavailable)", "（暂不可用）") : ""}
                       </option>
                     ))}
                   </select>
@@ -329,26 +354,26 @@ export function CustomerManualQuotesDesk() {
               )}
 
               <label>
-                Additional Order Note (Optional)
+                {tr("Order note (optional)", "订单备注（选填）")}
                 <input value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={500} />
               </label>
 
               <div className="card" style={{ padding: 10 }}>
                 <label className="row" style={{ gap: 6 }}>
                   <input type="checkbox" checked={termsAck} onChange={(e) => setTermsAck(e.target.checked)} />
-                  <span className="small">I accept the published Terms of Service &amp; Privacy Policy.</span>
+                  <span className="small">{tr("I accept the published Terms of Service and Privacy Policy.", "我接受已公布的服务条款和隐私政策。")}</span>
                 </label>
                 <label className="row" style={{ gap: 6 }}>
                   <input type="checkbox" checked={scopeAck} onChange={(e) => setScopeAck(e.target.checked)} />
-                  <span className="small">I confirm the quoted inspection scope, exclusions &amp; turnaround window.</span>
+                  <span className="small">{tr("I confirm the quoted inspection scope, exclusions and turnaround window.", "我确认报价所列检查范围、不含项目及交付周期。")}</span>
                 </label>
                 <label className="row" style={{ gap: 6 }}>
                   <input type="checkbox" checked={storageAck} onChange={(e) => setStorageAck(e.target.checked)} />
-                  <span className="small">I acknowledge post-report warehouse storage policies.</span>
+                  <span className="small">{tr("I acknowledge the warehouse storage policies that apply after report delivery.", "我知悉报告交付后的仓储规则。")}</span>
                 </label>
                 <label className="row" style={{ gap: 6 }}>
                   <input type="checkbox" checked={aqlAck} onChange={(e) => setAqlAck(e.target.checked)} />
-                  <span className="small">I understand this service provides factual inspection evidence, not AQL certification.</span>
+                  <span className="small">{tr("I understand this service provides factual inspection evidence, not AQL certification.", "我理解本服务提供客观检验证据，不提供 AQL 认证。")}</span>
                 </label>
               </div>
 
@@ -381,12 +406,12 @@ export function CustomerManualQuotesDesk() {
                       key,
                     );
                     setAcceptResult(res);
-                    setNotice(`Converted ${activeQuote.quote_no} into formal order ${res.order_public_no}.`);
+                    setNotice(tr(`Accepted quote ${activeQuote.quote_no}. Order: ${res.order_public_no}.`, `已接受报价 ${activeQuote.quote_no}。订单：${res.order_public_no}。`));
                     listLoad.reload();
                     previewLoad.reload();
                   }}
                 >
-                  Accept Quote &amp; Proceed to Payment
+                  {tr("Accept quote and continue to payment", "接受报价并前往付款")}
                 </Action>
               </div>
             </div>
@@ -394,12 +419,12 @@ export function CustomerManualQuotesDesk() {
 
           {activeQuote.can_decline && (
             <div className="card" style={{ padding: 10, marginTop: 14 }}>
-              <strong className="small">Decline Quote Explicitly</strong>
+              <strong className="small">{tr("Decline this quote", "拒绝此报价")}</strong>
               <div className="actions" style={{ marginTop: 6 }}>
                 <input
                   value={declineReason}
                   onChange={(e) => setDeclineReason(e.target.value)}
-                  placeholder="Optional reason for declining…"
+                  placeholder={tr("Reason for declining…", "请填写拒绝原因…")}
                   style={{ flex: 1, minWidth: 200 }}
                 />
                 <Action
@@ -413,12 +438,12 @@ export function CustomerManualQuotesDesk() {
                       key,
                     );
                     setDeclineReason("");
-                    setNotice(`Explicitly declined manual quote ${activeQuote.quote_no}.`);
+                    setNotice(tr(`Declined quote ${activeQuote.quote_no}.`, `已拒绝报价 ${activeQuote.quote_no}。`));
                     listLoad.reload();
                     previewLoad.reload();
                   }}
                 >
-                  Decline Quote
+                  {tr("Decline quote", "拒绝报价")}
                 </Action>
               </div>
             </div>

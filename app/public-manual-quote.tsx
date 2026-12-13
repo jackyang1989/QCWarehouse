@@ -19,16 +19,23 @@ type ManualQuoteLine = {
   fulfillment_checks?: SpecialInspectionCheck[];
 };
 
+const QUOTE_STATUS = {
+  sent: ["可接受", "Ready for your review"],
+  expired: ["已过期", "Expired"],
+  declined: ["已拒绝", "Declined"],
+  superseded: ["已由新版替代", "Replaced by a newer quote"],
+  withdrawn: ["已撤回", "Withdrawn"],
+  claimed: ["已认领", "Claimed"],
+} as const;
+
 type PublicManualQuotePayload = {
   quote_no: string;
   inquiry_public_no: string;
   contact_email_masked: string;
   version: number;
-  status: "sent" | "expired" | "declined" | "superseded" | "withdrawn" | "claimed";
+  status: keyof typeof QUOTE_STATUS;
   can_decline: boolean;
   can_claim_into_order: boolean;
-  claim_handoff_note_en: string;
-  claim_handoff_note_zh: string;
   is_formal_order: boolean;
   payment_required_now: boolean;
   currency: string;
@@ -39,7 +46,6 @@ type PublicManualQuotePayload = {
   total_cents: number;
   scope_summary_en: string;
   scope_summary_zh: string;
-  executable_capabilities: string[];
   exclusions_en: string;
   exclusions_zh: string;
   turnaround_business_days: number | null;
@@ -144,13 +150,13 @@ export function PublicManualQuotePage({ token, locale }: { token: string; locale
             <div className="pub-page-hero-split">
               <div>
                 <p className="pub-eyebrow">
-                  {isZh ? "受控只读报价链接 · NOINDEX · 零自动下单副作用" : "CONTROLLED READ-ONLY QUOTE · NOINDEX · ZERO AUTO-MUTATION"}
+                  {isZh ? "查看正式报价" : "Your inspection quote"}
                 </p>
                 <h1>
                   {quote.quote_no} <span className="muted" style={{ fontSize: "0.6em" }}>v{quote.version}</span>
                 </h1>
                 <div className="row flexwrap" style={{ gap: 8, marginBottom: 12 }}>
-                  <Tag tone={statusTone(quote.status)}>{quote.status.toUpperCase()}</Tag>
+                  <Tag tone={statusTone(quote.status)}>{QUOTE_STATUS[quote.status]?.[isZh ? 0 : 1] ?? (isZh ? "请查看报价状态" : "Check quote status")}</Tag>
                   <Tag tone="outline">{isZh ? `关联咨询 ${quote.inquiry_public_no}` : `Inquiry ${quote.inquiry_public_no}`}</Tag>
                   <Tag tone="outline">{quote.contact_email_masked}</Tag>
                 </div>
@@ -178,8 +184,8 @@ export function PublicManualQuotePage({ token, locale }: { token: string; locale
                   </strong>
                 </div>
                 <div className="pub-meta-cell">
-                  <span>{isZh ? "当前是否产生收费订单" : "Order / Charge Status"}</span>
-                  <strong>{isZh ? "未创建订单 · 无需立即付款" : "No order created · No payment now"}</strong>
+                  <span>{isZh ? "查看此报价" : "Viewing this quote"}</span>
+                  <strong>{isZh ? "不会下单或扣款" : "Does not place an order or charge you"}</strong>
                 </div>
               </div>
             </div>
@@ -263,17 +269,7 @@ export function PublicManualQuotePage({ token, locale }: { token: string; locale
                 </div>
               </Panel>
 
-              <Panel title={isZh ? "可执行范围、不包含项与条款说明" : "Executable Scope, Exclusions & Terms"}>
-                {quote.executable_capabilities.length > 0 && (
-                  <div style={{ marginBottom: 12 }}>
-                    <strong>{isZh ? "已核准可执行能力：" : "Approved Executable Capabilities:"}</strong>
-                    <div className="row flexwrap" style={{ gap: 6, marginTop: 6 }}>
-                      {quote.executable_capabilities.map((c) => (
-                        <Tag key={c} tone="blue">{c}</Tag>
-                      ))}
-                    </div>
-                  </div>
-                )}
+              <Panel title={isZh ? "不包含项与条款" : "Exclusions & Terms"}>
                 {(isZh ? quote.exclusions_zh : quote.exclusions_en) && (
                   <p>
                     <strong>{isZh ? "不包含范围：" : "Exclusions: "}</strong>
@@ -292,7 +288,13 @@ export function PublicManualQuotePage({ token, locale }: { token: string; locale
             <aside style={{ display: "grid", gap: 16 }}>
               <Panel title={isZh ? "下一步说明" : "Next Steps"}>
                 <p className="small">
-                  {isZh ? quote.claim_handoff_note_zh : quote.claim_handoff_note_en}
+                  {quote.status === "sent"
+                    ? (isZh ? "请使用接收报价的邮箱登录，核对报价并决定是否接受。仅查看不会下单或扣款。"
+                      : "Sign in with the email that received this quote to review it and decide whether to accept. Viewing it does not place an order or charge you.")
+                    : quote.status === "claimed"
+                      ? (isZh ? "请登录客户工作区查看关联订单和付款状态。" : "Sign in to your workspace to see the associated order and payment status.")
+                      : (isZh ? "此报价已不可接受。如需更新报价，请联系支持团队。"
+                        : "This quote is no longer available to accept. Contact support if you need an updated quote.")}
                 </p>
                 <div className="actions" style={{ marginTop: 12 }}>
                   <Link
