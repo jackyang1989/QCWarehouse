@@ -1900,6 +1900,7 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     assert.ok(final.settled_cents > 0);
     const actual = await jobReceipt(jobId);
     assert.equal(actual.calls, 1);
+    assert.equal(actual.provider_calls, 1, "only the real late receipt increments the provider count");
     assert.equal(actual.candidate_text, null);
     const label = (await labelsFor(draft.id))[0];
     assert.equal(label.translated_text, null);
@@ -1972,6 +1973,82 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
       assert.equal(aiCallCount, before + 1);
     });
   }
+
+  await suite.test("T11g: late primary and fallback receipts count exactly once without reopening a fenced attempt", async () => {
+    const run = (workerId: string) => workPoolOnce("translation_batch", { workerId });
+    for (const latePrimary of [true, false]) {
+      const input = latePrimary ? categoryInput("catalog-late-primary", "绗缝保暖夹克")
+        : categoryInput("catalog-late-fallback", "半拉链运动卫衣");
+      const draft = await tplAdmin.fetch(names, input);
+      const jobId = (await labelsFor(draft.id))[0].ai_job_id;
+      const before = aiCallCount, backups = fallbackCalls;
+      let latest;
+      const reclaim = async () => {
+        // The isolated provider received this POST. Advance the two deadlines,
+        // never the result, then run the normal worker and review APIs.
+        const due = await pool.query(`with expired as (
+            update ai_translation_jobs set lease_expires_at=clock_timestamp()-interval '1 second'
+            where id=$1 and status='running' and attempts=1 returning id)
+          update outbox_events e set lease_expires_at=clock_timestamp()-interval '1 second'
+          from expired where e.type='ai.translate' and e.payload->>'job_id'=expired.id::text
+            and e.lease_owner='w20-late-original' and e.processed_at is null`, [jobId]);
+        assert.equal(due.rowCount, 1);
+        assert.equal(await run("w20-late-reclaimer"), true);
+        const held = await jobReceipt(jobId);
+        assert.equal(held.status, "unknown_outcome");
+        assert.equal(held.provider_calls, latePrimary ? 0 : 1);
+        assert.equal(held.calls, held.provider_calls);
+        if (latePrimary) {
+          // A separately approved second attempt can finish before the old
+          // HTTP 500 arrives. Its success and target must remain untouched.
+          await admin1.fetch(`/staff/admin/ai/jobs/${jobId}/retry`, { confirm_unknown_retry: true });
+          failPrimary = false;
+          try { assert.equal(await run("w20-approved-retry"), true); } finally { failPrimary = true; }
+          latest = (await labelsFor(draft.id))[0];
+          assert.equal(latest.translated_text, "Translated " + input.source_text);
+        }
+      };
+      failPrimary = true;
+      duringCatalogCall = latePrimary ? reclaim : async () => { duringCatalogCall = reclaim; };
+      try { await assert.rejects(run("w20-late-original"), { code: "STALE_QUEUE_LEASE" }); }
+      finally { failPrimary = false; }
+      assert.ifError(callbackError);
+      assert.equal(duringCatalogCall, undefined);
+      assert.equal(await run("w20-late-reclaimer"), false);
+      assert.equal(aiCallCount, before + 2);
+      assert.equal(fallbackCalls, backups + (latePrimary ? 0 : 1));
+      const final = await jobReceipt(jobId);
+      const target = (await labelsFor(draft.id))[0];
+      if (latePrimary) {
+        const reservations = await pool.query(`select reservation_key, status, settled_cents from ai_budget_reservations
+          where reservation_key like $1 order by reservation_key`, [`job:${jobId}:a1:%`]);
+        assert.deepEqual(reservations.rows, [{
+          reservation_key: `job:${jobId}:a1:primary`, status: "unknown_pending", settled_cents: null,
+        }], "a stale 500 neither proves zero usage nor justifies even a temporary fallback hold");
+        assert.equal(final.status, "succeeded");
+        assert.deepEqual(target, latest);
+      } else {
+        assert.equal(final.status, "unknown_outcome");
+        assert.equal(final.candidate_text, null);
+        assert.equal(target.translated_text, null);
+      }
+      assert.equal(final.calls, 2);
+      assert.equal(final.provider_calls, final.calls);
+      const receipt = await pool.query(`select i.used_fallback_route, i.provider_request_id, i.cost_cents, i.cost_status
+        from audit_events a join ai_invocations i on i.id::text=a.after->>'invocation_id'
+        where a.entity_id=$1 and a.action='category_superseded_execution_receipt' and i.logical_task_id=$1`, [jobId]);
+      assert.equal(receipt.rowCount, 1);
+      assert.equal(receipt.rows[0].used_fallback_route, !latePrimary);
+      if (latePrimary) {
+        assert.equal(receipt.rows[0].provider_request_id, "req_w20_500");
+        assert.equal(receipt.rows[0].cost_cents, null);
+        assert.equal(receipt.rows[0].cost_status, "unknown_pending");
+      } else {
+        assert.ok(receipt.rows[0].cost_cents > 0);
+        assert.equal(receipt.rows[0].cost_status, "estimated");
+      }
+    }
+  });
 
   await suite.test("T12: retaining general translation access after catalog role loss and retiring the prompt both fail closed",async()=>{
     const revoked=await blockedPair(tplAdmin,"revoked","防风棉服");

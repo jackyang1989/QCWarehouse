@@ -1225,17 +1225,24 @@ async function lockCategoryBatch(db:DB, jobId:string) {
     [jobId,categoryLabelEntity]);
 }
 
+// Lock the exact business attempt before checking time. Reserving fallback
+// funds must not require a draft lock, but it does require this ownership.
+async function lockCatalogAttempt(db: DB, jobId: string, attempt: number, owner: string, token: string) {
+  await lockCategoryBatch(db, jobId);
+  return (await db.query(`with locked as materialized (
+      select * from ai_translation_jobs where id=$1 for update
+    ) select *,lease_expires_at>clock_timestamp() as lease_live from locked
+      where entity_type=$2 and status='running' and attempts=$3 and lease_owner=$4 and lease_token=$5`,
+    [jobId, categoryLabelEntity, attempt, owner, token])).rows[0];
+}
+
 // Dispatch and settlement take the same locks as cancel/retry for both batched
 // and standalone drafts. A detached execution owns only its actual invocation
 // and cost, never a new send or a newer job state.
 async function lockCatalogExecution(db:DB,job:Record<string,any>,attempt:number,owner:string,token:string,
                                     items:Record<string,any>[],preflightError?:string) {
-  await lockCategoryBatch(db,job.id);
-  const current=(await db.query(`select *,lease_expires_at>clock_timestamp() as lease_live
-    from ai_translation_jobs where id=$1 for update`,[job.id])).rows[0];
-  if(current?.status!=="running" || current.entity_type!==categoryLabelEntity ||
-     current.attempts!==attempt || current.lease_token!==token || current.lease_owner!==owner)
-    return {detached:true,blocked:null};
+  const current = await lockCatalogAttempt(db, job.id, attempt, owner, token);
+  if (!current) return {detached:true,blocked:null};
   if(!current.lease_live) return {detached:false,blocked:"AI_LEASE_EXPIRED"};
 
   const changed=current.entity_id!==job.entity_id || current.created_by!==job.created_by ||
@@ -1252,6 +1259,17 @@ async function lockCatalogExecution(db:DB,job:Record<string,any>,attempt:number,
 }
 
 async function recordDetachedReceipt(db:DB,jobId:string,invocationId:string,attempt:number) {
+  // Called in the receipt INSERT transaction. The unique attempt_key fences
+  // duplicate receipts; add just this one, not a prior primary already counted
+  // on reclaim or the other calls of a newer attempt.
+  const counted = await db.query(
+    `update ai_translation_jobs j set provider_calls=j.provider_calls+1
+       from ai_invocations v where j.id=$1 and j.entity_type=$2
+         and v.id=$3 and v.logical_task_id=j.id and v.attempt_key like $4
+         and not v.cache_hit and v.invocation_kind='production_translation'`,
+    [jobId, categoryLabelEntity, invocationId, `job:${jobId}:a${attempt}:%`],
+  );
+  guard(counted.rowCount, "RECORD_CONFLICT", "Detached receipt does not belong to this catalog attempt.", 409);
   await audit(db,null,"category_superseded_execution_receipt","ai_translation_jobs",jobId,
     {invocation_id:invocationId,attempt});
   return {skip:true as const,receipt_only:true,invocation_id:invocationId};
@@ -1910,9 +1928,15 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
       callResult.errorCode ?? "",
     );
 
+  let allowFallback = false;
   if (isTransientPrimaryFailure && route.fallback_instance_id && route.fallback_model_id) {
-    // Release primary failed reservation and fail over to policy-identical approved fallback route (§53.8)
-    await transaction(async (db) => {
+    // Serialize the primary failure with reclaim. A superseded answer follows
+    // the receipt-only settlement below, never a fresh fallback reservation.
+    allowFallback = await transaction(async (db) => {
+      if (job.entity_type === categoryLabelEntity) {
+        const current = await lockCatalogAttempt(db, job.id, attemptNum, workerOwner, prep.leaseToken);
+        if (!current?.lease_live) return false;
+      }
       await db.query(
         "update ai_budget_reservations set status = 'released', settled_cents = 0, settled_at = now() where id = $1",
         [primaryReservationId],
@@ -1947,11 +1971,22 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
           callResult.durationMs,
         ],
       );
+      return true;
     });
+  }
 
+  if (allowFallback) {
     let fbReservationId: string | null = null;
     try {
       const fbPrep = await transaction(async (db) => {
+        // Committing the primary receipt released its lock. Re-check the same
+        // attempt before allocating a second hold, then check send permission
+        // independently in the adapter as usual.
+        if (job.entity_type === categoryLabelEntity) {
+          const current = await lockCatalogAttempt(db, job.id, attemptNum, workerOwner, prep.leaseToken);
+          if (!current) return { skip: true as const };
+          if (!current.lease_live) return stopCatalogJob(db, job.id, "AI_LEASE_EXPIRED", 1);
+        }
         const fbEndpoint = await prepareExecutionEndpoint(
           db,
           route.fallback_instance_id,
@@ -1977,6 +2012,7 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
         return { fbEndpoint, fbReservationId: fbReservation.id };
       });
 
+      if ("skip" in fbPrep) return fbPrep;
       usedEndpoint = fbPrep.fbEndpoint;
       usedReservationId = fbPrep.fbReservationId;
       fbReservationId = fbPrep.fbReservationId;
@@ -2025,7 +2061,8 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     const unknown = outcomeUnknown(callResult);
     // A complete but invalid/refused answer is a known output failure, not
     // proof of zero usage. Keep an unpriced response available to finance.
-    const unreportedUsage = catalogSends > 0 && callResult.status !== "failed" && callResult.usageSource === "unknown";
+    const unreportedUsage = catalogSends > 0 && callResult.usageSource === "unknown" &&
+      (callResult.status !== "failed" || receipt?.detached || receipt?.blocked === "AI_LEASE_EXPIRED");
     const costInfo = unknown || unreportedUsage
       ? { costCents: null, costStatus: "unknown_pending" as const, currency: usedEndpoint.rate?.currency ?? "USD" }
       : callResult.ok || callResult.inputTokens !== null
