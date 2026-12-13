@@ -397,7 +397,7 @@ export async function completeOpenTaskLaborEvents(db: DB, inspectionTaskId: stri
 
 export async function pauseOpenTaskOrWorkItemLaborEvents(
   db: DB,
-  target: { inspectionTaskId?: string | null; dispatchWorkItemId?: string | null; waitReason?: string },
+  target: { inspectionTaskId?: string | null; dispatchWorkItemId?: string | null; workOnlyWhenUnlinked?:boolean; waitReason?: string },
 ) {
   if (!target.inspectionTaskId && !target.dispatchWorkItemId) return;
   await db.query(
@@ -410,9 +410,10 @@ export async function pauseOpenTaskOrWorkItemLaborEvents(
        and time_bucket = 'active_labor'
        and (
          ($1::uuid is not null and inspection_task_id = $1::uuid)
-         or ($2::uuid is not null and dispatch_work_item_id = $2::uuid)
+         or ($2::uuid is not null and dispatch_work_item_id = $2::uuid
+             and (not $4::boolean or inspection_task_id is null))
        )`,
-    [target.inspectionTaskId ?? null, target.dispatchWorkItemId ?? null, target.waitReason ?? null],
+    [target.inspectionTaskId ?? null, target.dispatchWorkItemId ?? null, target.waitReason ?? null, target.workOnlyWhenUnlinked ?? false],
   );
 }
 

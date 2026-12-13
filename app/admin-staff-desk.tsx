@@ -331,18 +331,20 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
         "Departure blocked. Finish the inspection or have a supervisor register dispatch with the current inspector. Refresh to arrange handover. Emergency disable remains available.")}</p>
       {unlinked.map(t => <div key={t.id} className="cell-stack">
         <p>{t.warehouse_code ? warehouseName(t) : l("仓库待核","Warehouse to verify")} · {status(t.state,l)} · {t.id}</p>
-        {t.warehouse_id && <Form idempotent disabled={refreshing}
+        {t.warehouse_id && t.can_register === true && <Form idempotent disabled={refreshing}
           label={l("登记为原仓派工","Register dispatch at existing warehouse")}
           run={async (_form,key) => {
             await save("/staff/dispatch/work-items",{
               warehouse_id:t.warehouse_id,task_domain:"inspection",source_entity_id:t.id,inspection_task_id:t.id,
               required_role:"inspector",priority:t.priority,...(t.required_skill_code ? {required_skill_code:t.required_skill_code} : {}),
             },key);
-            setMessage(l("已登记，保留原质检员。请前往班次交接，由接手人核验并接班。","Dispatch registered with the original inspector. Use Shift Handover for the incoming operator’s verification and acceptance."));
+            setMessage(l("已登记，仍由原质检员负责。请先发起离职交接并选择接手人，再由接手人在班次交接页核验接班。","Dispatch registered. The original inspector is still responsible. Start departure handover and choose a delegate, then have the delegate verify and accept the task in Shift Handover."));
             reload();
           }}>
           <p>{l("登记不更换质检员，也不会归档员工。","Registration does not reassign the inspector or archive the employee.")}</p>
         </Form>}
+        {t.warehouse_id && t.can_register !== true && <p>{l("该任务已有派工关联，请由主管核对现有记录，不要重复登记。",
+          "A dispatch record is already linked. Ask a supervisor to verify it rather than registering again.")}</p>}
       </div>)}
       <Link href="/wh/shift-handover">{l("核对班次交接","Review Shift Handover")}</Link>
     </Panel>}

@@ -815,6 +815,10 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   const snapshotOfLegacy = async () => (await pool.query(
     "select assignee_id,revision,paused_at,execution_generation from inspection_tasks where id=$1",[legacy.taskId])).rows;
   const legacyTaskBefore=await snapshotOfLegacy();
+  // Older handover labor may contain both IDs; the wrong row must not
+  // let emergency disable modify the real inspection's still-active work.
+  await pool.query("update labor_time_events set dispatch_work_item_id=$2 where inspection_task_id=$1 and status='active'",
+    [legacy.taskId,legacyLink.id]);
   const legacyLabor = async () => (await pool.query(
     "select id, operator_id, status from labor_time_events where inspection_task_id=$1 order by id",[legacy.taskId])).rows;
   const legacyLaborBefore=await legacyLabor();

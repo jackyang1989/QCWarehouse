@@ -612,8 +612,10 @@ export async function registerDispatchWorkItem(
   }
 
   const existing = await db.query(
-    "select 1 from dispatch_work_items where task_domain = $1 and source_entity_id = $2",
-    [input.task_domain, sourceId],
+    `select 1 from dispatch_work_items
+       where (task_domain = $1 and source_entity_id = $2)
+          or ($3::uuid is not null and inspection_task_id = $3)`,
+    [input.task_domain, sourceId, resolvedTaskId],
   );
   guard(existing.rowCount === 0, "WORK_ITEM_ALREADY_EXISTS", "Dispatch work item already registered.", 409);
 
@@ -1590,6 +1592,7 @@ export async function revokeStaffActiveLeases(
     await pauseOpenTaskOrWorkItemLaborEvents(db, {
       inspectionTaskId: wi.inspection_task_id,
       dispatchWorkItemId: wi.id,
+      workOnlyWhenUnlinked: wi.inspection_task_id===null,
       waitReason: reason,
     });
     heldWorkItemIds.push(wi.id);

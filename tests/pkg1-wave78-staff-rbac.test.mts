@@ -902,8 +902,20 @@ test("T78-5: real direct inspection start blocks departure until dispatch regist
   const active=await admin.fetch(path);
   assert.equal(active.open_work.length,0);
   assert.deepEqual(active.unlinked_inspections,[{id:task,state:"IN_PROGRESS",warehouse_id:site,
-    name_zh:"质检仓",name_en:"QC",warehouse_code:"WH78-QC",priority:42,required_skill_code:null}]);
+    name_zh:"质检仓",name_en:"QC",warehouse_code:"WH78-QC",priority:42,required_skill_code:null,can_register:true}]);
   assert.equal((await admin.fetch(exit,{reason},"POST",409)).error.code,"INSPECTION_HANDOVER_REQUIRED");
+  // Legacy and already occupied links are visible as an actual conflict,
+  // not as an invitation to create another work item.
+  const occupied=(await pool.query(`insert into dispatch_work_items(warehouse_id,task_domain,source_entity_id,inspection_task_id,required_role)
+       values ($1,'qa_review',$2,$3,'reviewer') returning id`,[site,`qa-legacy:${task}`,task])).rows[0].id;
+  const conflict=(await admin.fetch(path)).unlinked_inspections[0];
+  assert.equal(conflict.id,task);
+  assert.equal(conflict.can_register,false);
+  const duplicate=await admin.fetch("/staff/dispatch/work-items",{
+    warehouse_id:site,task_domain:"inspection",source_entity_id:task,inspection_task_id:task,required_role:"inspector",
+  },"POST",409);
+  assert.equal(duplicate.error.code,"WORK_ITEM_ALREADY_EXISTS");
+  await pool.query("delete from dispatch_work_items where id=$1",[occupied]);
   await departing.fetch("/staff/me/effective-permissions");
   await admin.fetch("/staff/users/"+id+"/roles",{roles:[],reason:"Access removed with ongoing work"});
   assert.equal((await admin.fetch(exit,{reason,handover_items:[{
