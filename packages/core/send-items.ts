@@ -63,6 +63,8 @@ export const updateSendItemsPreferencesSchema = z
   .object({
     allow_partial_batch_inspection: z.boolean().optional(),
     batch_delivery_mode: z.enum(["independent_first", "wait_for_all"]).optional(),
+    confirm_batch_choice: z.boolean().optional(),
+    expected_batch_choice_revision: z.number().int().min(0).max(2_147_483_647).optional(),
     tracking_pending_declared: z.boolean().optional(),
     customer_shipping_note: z.string().trim().max(1000).nullable().optional(),
   })
@@ -653,6 +655,43 @@ async function upsertParcelGroupBindings(
   }
 }
 
+type BatchChoice = NonNullable<z.infer<typeof updateSendItemsPreferencesSchema>["batch_delivery_mode"]>;
+
+function requestedBatchChoice(input: z.infer<typeof updateSendItemsPreferencesSchema>): BatchChoice | null {
+  const { batch_delivery_mode: mode, allow_partial_batch_inspection: allow } = input;
+  if (mode === undefined && allow === undefined && input.confirm_batch_choice !== true) return null;
+  // A restriction always wins. Never combine a partial opt-in with a stored default.
+  if (mode === "wait_for_all" || allow === false) return "wait_for_all";
+  guard(
+    mode === "independent_first" && allow === true,
+    "INVALID_REQUEST",
+    "To request independent inspection, submit both the batch mode and permission together.",
+    422,
+  );
+  // Earlier clients sent both affirmative defaults on every note or tracking save.
+  return input.confirm_batch_choice === true ? "independent_first" : null;
+}
+
+function batchChoiceEditable(state: string) {
+  return state !== "cancelled" && state !== "closed";
+}
+
+function batchChoiceEvidence(config: Record<string, unknown>, state: string) {
+  const mode = config.batch_delivery_mode;
+  const choice: BatchChoice | null =
+    config.batch_choice_at && config.batch_choice_by &&
+    (mode === "independent_first" || mode === "wait_for_all") &&
+    config.allow_partial_batch_inspection === (mode === "independent_first")
+      ? mode
+      : null;
+  return {
+    batch_choice: choice,
+    batch_choice_at: choice ? config.batch_choice_at : null,
+    batch_choice_revision: config.batch_choice_revision,
+    batch_choice_editable: batchChoiceEditable(state),
+  };
+}
+
 export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: string) {
   const orgId = organization(actor);
   const order = (
@@ -701,7 +740,8 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
     };
   }
 
-  const { config, currentReceiving, videoRoute } = await ensureOrderSendItemsInitialized(db, order.id, orgId, actor.id);
+  const { order: lockedOrder, config, currentReceiving, videoRoute } =
+    await ensureOrderSendItemsInitialized(db, order.id, orgId, actor.id);
   const frozenAddr = config.receiving_address_snapshot as Record<string, any>;
   const currentDefaultId = currentReceiving.warehouse_address_id;
   const videoRouteUnavailable = Boolean(videoRoute && !currentDefaultId);
@@ -879,6 +919,7 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
     groups: serviceGroups,
   });
 
+  const batchEvidence = batchChoiceEvidence(config, lockedOrder.state);
   const hasCompareGroup = serviceGroups.some((g) => g.service_type === "compare") || orderLines.some((l) => l.service_code === "compare");
   const hasRefMatchGroup = serviceGroups.some((g) => g.service_type === "reference_match") || orderLines.some((l) => l.service_code === "reference_match");
 
@@ -938,12 +979,14 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
     pending_attribution_requests: pendingAttributions,
     exit_requests: exitRequests,
     preferences: {
+      ...batchEvidence,
       allow_partial_batch_inspection: Boolean(config.allow_partial_batch_inspection),
       batch_delivery_mode: String(config.batch_delivery_mode),
       tracking_pending_declared: Boolean(config.tracking_pending_declared),
       customer_shipping_note: config.customer_shipping_note ?? null,
       effective_group_rules: {
-        standard_inspection_supports_independent_batches: Boolean(config.allow_partial_batch_inspection),
+        standard_inspection_supports_independent_batches:
+          batchEvidence.batch_choice_editable && batchEvidence.batch_choice === "independent_first",
         compare_requires_all_samples_ready: hasCompareGroup,
         reference_match_requires_valid_benchmark: hasRefMatchGroup,
       },
@@ -1137,24 +1180,38 @@ export async function updateOrderSendItemsPreferences(db: DB, actor: Actor, orde
   await lock(db, `org:${orgId}`);
 
   const { order, config } = await ensureOrderSendItemsInitialized(db, orderId, orgId, actor.id);
-  const nextMode = input.batch_delivery_mode ?? String(config.batch_delivery_mode);
-  const nextPartial =
-    input.allow_partial_batch_inspection !== undefined
-      ? input.allow_partial_batch_inspection
-      : nextMode === "wait_for_all"
-        ? false
-        : Boolean(config.allow_partial_batch_inspection);
+  const previous = batchChoiceEvidence(config, order.state);
+  const requested = requestedBatchChoice(input);
+  const choiceIgnored = requested === null && input.batch_delivery_mode === "independent_first";
+  const confirmed = requested !== null && input.confirm_batch_choice === true &&
+    input.batch_delivery_mode === requested && input.allow_partial_batch_inspection === (requested === "independent_first");
+  const expected = input.expected_batch_choice_revision;
+  const conflict = "Your batch choice changed. Review the current choice and confirm again.";
+  if (requested !== null) {
+    guard(previous.batch_choice_editable, "ORDER_NOT_EDITABLE", "This order no longer accepts batch choices.");
+    // An unversioned legacy request may only restrict, never grant or sign an authorization.
+    if (input.confirm_batch_choice === true || expected !== undefined) {
+      guard(expected !== undefined && expected === previous.batch_choice_revision, "VERSION_CONFLICT", conflict);
+    }
+  }
+  const choiceChanged = requested !== null && (confirmed
+    ? requested !== previous.batch_choice
+    : config.batch_delivery_mode !== "wait_for_all" || config.allow_partial_batch_inspection !== false);
+  const nextMode = requested ?? config.batch_delivery_mode;
+  const nextPartial = requested === null ? config.allow_partial_batch_inspection : requested === "independent_first";
 
-  const updated = await one<Record<string, any>>(
-    db,
+  const updated = (await db.query<Record<string, any>>(
     `UPDATE order_send_items_configs
      SET allow_partial_batch_inspection = $3,
          batch_delivery_mode = $4,
          tracking_pending_declared = COALESCE($5, tracking_pending_declared),
          customer_shipping_note = CASE WHEN $6::boolean THEN $7 ELSE customer_shipping_note END,
-         updated_at = now(),
+         batch_choice_at = CASE WHEN NOT $9::boolean THEN batch_choice_at WHEN $10::boolean THEN clock_timestamp() END,
+         batch_choice_by = CASE WHEN NOT $9::boolean THEN batch_choice_by WHEN $10::boolean THEN $8 END,
+         batch_choice_revision = batch_choice_revision + CASE WHEN $9::boolean THEN 1 ELSE 0 END,
+         updated_at = clock_timestamp(),
          updated_by = $8
-     WHERE order_id = $1 AND org_id = $2
+     WHERE order_id = $1 AND org_id = $2 AND batch_choice_revision = $11
      RETURNING *`,
     [
       order.id,
@@ -1165,15 +1222,34 @@ export async function updateOrderSendItemsPreferences(db: DB, actor: Actor, orde
       input.customer_shipping_note !== undefined,
       input.customer_shipping_note ?? null,
       actor.id,
+      choiceChanged,
+      confirmed,
+      previous.batch_choice_revision,
     ],
-  );
+  )).rows[0];
+  guard(updated, "VERSION_CONFLICT", conflict);
+  const evidence = batchChoiceEvidence(updated, order.state);
   await audit(db, actor, "send_items.preferences_updated", "orders", order.id, {
+    ...evidence,
+    previous_batch_choice: previous.batch_choice,
+    previous_batch_choice_at: previous.batch_choice_at,
+    previous_batch_choice_revision: previous.batch_choice_revision,
+    expected_batch_choice_revision: expected ?? null,
+    batch_choice_submitted: requested !== null,
+    batch_choice_confirmed: confirmed,
+    batch_choice_restricted_only: requested === "wait_for_all" && !confirmed,
+    batch_choice_ignored: choiceIgnored,
+    batch_choice_changed: choiceChanged,
+    requested_batch_delivery_mode: input.batch_delivery_mode ?? null,
+    requested_allow_partial_batch_inspection: input.allow_partial_batch_inspection ?? null,
     allow_partial_batch_inspection: updated.allow_partial_batch_inspection,
     batch_delivery_mode: updated.batch_delivery_mode,
     tracking_pending_declared: updated.tracking_pending_declared,
   });
   return {
     order_id: order.id,
+    ...evidence,
+    batch_choice_ignored: choiceIgnored,
     allow_partial_batch_inspection: updated.allow_partial_batch_inspection,
     batch_delivery_mode: updated.batch_delivery_mode,
     tracking_pending_declared: updated.tracking_pending_declared,

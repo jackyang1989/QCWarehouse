@@ -2,8 +2,28 @@
 
 import Link from "next/link";
 import { useLocale } from "./locale-context";
-import { useEffect, useState } from "react";
-import { Action, Empty, ErrorBlock, Panel, request, Table, Tag, useLoad, useWorkspaceStamp, type Row } from "./ui";
+import { useEffect, useRef, useState } from "react";
+import { Action, Empty, ErrorBlock, Panel, request, RequestError, Table, Tag, useLoad, useWorkspaceStamp, type Row } from "./ui";
+
+type BatchChoice = "independent_first" | "wait_for_all";
+
+// A successful preference POST can be an old idempotency receipt. Only the
+// current order's GET can supply the choice shown or the revision to confirm.
+export function verifiedBatchPreference(data: Row | undefined, orderId: string) {
+  const prefs = data?.preferences;
+  if (data?.unlocked !== true || data.order?.id !== orderId || !prefs ||
+      !Number.isSafeInteger(prefs.batch_choice_revision) || prefs.batch_choice_revision < 0 ||
+      typeof prefs.batch_choice_editable !== "boolean") return null;
+  const choice: BatchChoice | null = prefs.batch_choice;
+  if (choice !== null && ((choice !== "independent_first" && choice !== "wait_for_all") ||
+      !prefs.batch_choice_revision || !Number.isFinite(Date.parse(prefs.batch_choice_at)))) return null;
+  return {
+    choice,
+    revision: prefs.batch_choice_revision as number,
+    editable: prefs.batch_choice_editable,
+    restricted: prefs.batch_delivery_mode === "wait_for_all" || prefs.allow_partial_batch_inspection === false,
+  };
+}
 
 type ParcelDraft = {
   tracking_no: string;
@@ -82,8 +102,8 @@ export function CustomerSendItemsPanel({
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   // Batch delivery preferences state
-  const [allowPartial, setAllowPartial] = useState<boolean>(true);
-  const [batchMode, setBatchMode] = useState<"independent_first" | "wait_for_all">("independent_first");
+  const [batchDraft, setBatchDraft] = useState<{ orderId: string; choice: BatchChoice; revision: number } | null>(null);
+  const batchAttempt = useRef<{ fingerprint: string; key: string } | null>(null);
   const [trackingPending, setTrackingPending] = useState<boolean>(false);
   const [shippingNote, setShippingNote] = useState<string>("");
 
@@ -139,9 +159,12 @@ export function CustomerSendItemsPanel({
   const exitRequests: Row[] = Array.isArray(data?.exit_requests) ? data.exit_requests : [];
 
   useEffect(() => {
+    batchAttempt.current = null;
+  }, [orderId]);
+
+  useEffect(() => {
+    setBatchDraft(null);
     if (!data?.unlocked || !data?.preferences) return;
-    setAllowPartial(Boolean(data.preferences.allow_partial_batch_inspection));
-    setBatchMode(data.preferences.batch_delivery_mode === "wait_for_all" ? "wait_for_all" : "independent_first");
     setTrackingPending(Boolean(data.preferences.tracking_pending_declared));
     setShippingNote(data.preferences.customer_shipping_note ?? "");
     const firstGroupId = serviceGroups[0]?.id ? [String(serviceGroups[0].id)] : [];
@@ -153,7 +176,7 @@ export function CustomerSendItemsPanel({
     if (!linkGroupIds.length && firstGroupId.length > 0) {
       setLinkGroupIds(firstGroupId);
     }
-  }, [data?.unlocked, data?.preferences, serviceGroups.length]);
+  }, [orderId, data?.unlocked, data?.preferences, serviceGroups.length]);
 
   const reloadAll = () => {
     ctx.reload();
@@ -241,6 +264,10 @@ export function CustomerSendItemsPanel({
         label: c.labels?.[locale] ?? c.labels?.[zh ? "zh" : "en"] ?? (zh ? c.name_zh : c.name_en) ?? c.code,
       }))
     : [];
+  const batch = ctx.refreshing ? null : verifiedBatchPreference(data, orderId);
+  const savedChoice = batch?.choice ?? null;
+  const pendingChoice = batch?.editable && batchDraft?.orderId === orderId && batchDraft.revision === batch.revision
+    ? batchDraft.choice : null;
   const recv = data.receiving ?? {};
   const currentAddr = recv.current_default_address;
   const videoPaused = recv.video_route_unavailable === true;
@@ -401,28 +428,48 @@ export function CustomerSendItemsPanel({
 
       <Panel
         title={copy("分批检测与运单", "3. Batch Delivery & Tracking Pending Preferences")}
-        subtitle={copy("选择包裹分批到仓时的检测安排。", "Tell the warehouse whether multiple cartons can enter standard inspection independently as they arrive.")}
+        subtitle={copy("已确认的报价条款与检测条件仍适用。此选择不改变已签交期、交付承诺或已开检批次。", "Your accepted quote and inspection requirements still apply. This choice does not change agreed timelines, delivery commitments or batches already started.")}
       >
         <div className="form">
-          <label className="row" style={{ gap: 8, alignItems: "center" }}>
-            <input
-              type="checkbox"
-              checked={allowPartial}
-              onChange={(e) => setAllowPartial(e.target.checked)}
-            />
-            <span>{copy("允许已到仓的包裹分批开始标准质检", "Allow standard inspection to start independently for arrived cartons (partial batch delivery)")}</span>
-          </label>
+          <p className="small" role="status">
+            {ctx.refreshing ? copy("正在核对当前分批选择…", "Checking the current batch choice…")
+              : !batch ? copy("未能核对分批选择，请重新载入。", "Batch choice unavailable. Reload to check it.")
+              : !batch.editable ? copy("订单已结束，分批选择仅供回看。", "This order has ended. Any previous batch choice is read-only.")
+              : savedChoice === "independent_first"
+                ? copy("已保存：允许符合条件的标准质检批次先检。", "Saved: eligible standard inspection batches may start separately.")
+              : savedChoice === "wait_for_all"
+                ? copy("已保存：等齐后统一安排。", "Saved: wait for all items.")
+              : batch.restricted
+                ? copy("目前不允许分批先检，尚未记录新的明确选择。", "Separate inspection is disabled. No new choice has been confirmed.")
+                : copy("尚无明确选择，未授权分批先检。仍可单独保存运单和备注。", "No choice recorded. Separate inspection is not authorized. You can still save tracking details and notes.")}
+            {savedChoice && " · " + stamp(data.preferences.batch_choice_at)}
+          </p>
           <label>
             {copy("分批检测安排", "Batch delivery mode")}
-            <select value={batchMode} onChange={(e) => setBatchMode(e.target.value as "independent_first" | "wait_for_all")}>
-              <option value="independent_first">{copy("先检已到仓的包裹（标准质检推荐）", "Inspect arrived cartons first (recommended for Standard QC)")}</option>
-              <option value="wait_for_all">{copy("等已登记的包裹全部到仓再开始", "Wait for all declared cartons before starting")}</option>
+            <select
+              disabled={!batch?.editable}
+              value={pendingChoice ?? savedChoice ?? ""}
+              onChange={(e) => {
+                const choice = e.target.value;
+                setBatchDraft(batch?.editable && (choice === "independent_first" || choice === "wait_for_all")
+                  ? { orderId, choice, revision: batch.revision } : null);
+              }}
+            >
+              {!savedChoice && <option value="">{copy("暂不选择", "Choose later")}</option>}
+              <option value="independent_first">{copy("允许已到仓且符合条件的标准质检批次先检", "Allow eligible standard inspection batches to start as they arrive")}</option>
+              <option value="wait_for_all">{copy("等全部到仓后统一安排", "Wait for all items to arrive")}</option>
             </select>
           </label>
+          {pendingChoice && pendingChoice !== savedChoice && (
+            <p className="small muted" role="status">{copy("新选择尚未保存。", "Your new choice has not been saved yet.")}</p>
+          )}
           {data.preferences?.effective_group_rules?.compare_requires_all_samples_ready && (
             <p className="small muted" role="status">
               {copy("横向比较需要等同组样品全部到齐。", "Note: Side-by-side Comparison groups always require all compared samples to arrive before final comparison starts.")}
             </p>
+          )}
+          {data.preferences?.effective_group_rules?.reference_match_requires_valid_benchmark && (
+            <p className="small muted">{copy("确认样匹配须等有效确认样可用。", "Golden sample matching requires an available, valid reference sample.")}</p>
           )}
           <label className="row" style={{ gap: 8, alignItems: "center" }}>
             <input
@@ -439,23 +486,52 @@ export function CustomerSendItemsPanel({
               maxLength={1000}
               value={shippingNote}
               onChange={(e) => setShippingNote(e.target.value)}
-              placeholder={copy("例如，卖家分两箱寄送，请优先检测第一箱。", "e.g. Supplier ships in 2 cartons; please prioritize Batch A if Batch B delays.")}
+              placeholder={copy("例如：卖家分两箱寄出。备注不替代上方的分批选择。", "e.g. The seller shipped two cartons. A note does not replace your batch choice above.")}
             />
           </label>
           <Action
             primary
+            disabled={ctx.refreshing || data.order?.id !== orderId}
             run={async () => {
-              await request(`/orders/${encodeURIComponent(orderId)}/send-items/preferences`, "POST", {
-                allow_partial_batch_inspection: allowPartial,
-                batch_delivery_mode: batchMode,
+              const requested = pendingChoice !== savedChoice ? pendingChoice : null;
+              const payload = {
+                ...(requested && batchDraft ? {
+                  confirm_batch_choice: true,
+                  expected_batch_choice_revision: batchDraft.revision,
+                  allow_partial_batch_inspection: requested === "independent_first",
+                  batch_delivery_mode: requested,
+                } : {}),
                 tracking_pending_declared: trackingPending,
                 customer_shipping_note: shippingNote.trim() || null,
-              });
-              setActionNotice(copy("已保存寄样安排。", "Saved Send Your Items delivery preferences."));
+              };
+              const fingerprint = JSON.stringify([orderId, payload]);
+              if (batchAttempt.current?.fingerprint !== fingerprint) {
+                batchAttempt.current = { fingerprint, key: crypto.randomUUID() };
+              }
+              const attempt = batchAttempt.current;
+              let conflict = false;
+              try {
+                await request(`/orders/${encodeURIComponent(orderId)}/send-items/preferences`, "POST", payload, attempt.key);
+              } catch (error) {
+                if (batchAttempt.current !== attempt) return;
+                if (!(error instanceof RequestError) || error.status !== 409) {
+                  if (error instanceof RequestError && error.status && error.status < 500) batchAttempt.current = null;
+                  throw error;
+                }
+                conflict = true;
+              }
+              if (batchAttempt.current !== attempt) return;
+              batchAttempt.current = null;
+              setBatchDraft(null);
+              setActionNotice(conflict
+                ? copy("未保存，订单或分批安排已更新。请核对最新状态后重新选择。", "Not saved. The order or batch choice changed. Review the current status and choose again.")
+                : copy("已收到保存回执，请以下方重新核对的分批选择为准。", "Save acknowledged. Check the refreshed batch choice below."));
               reloadAll();
             }}
           >
-            {copy("保存寄样安排", "Save Delivery Preferences")}
+            {pendingChoice && pendingChoice !== savedChoice
+              ? copy("确认分批选择并保存寄样安排", "Confirm Batch Choice & Save Preferences")
+              : copy("保存寄样安排", "Save Delivery Preferences")}
           </Action>
         </div>
       </Panel>

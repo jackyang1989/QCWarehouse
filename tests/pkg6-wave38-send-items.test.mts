@@ -349,6 +349,14 @@ async function createAndSettleCartOrder(
   assert.equal(prePay.body.unlocked, false);
   assert.equal(prePay.body.order.send_items_status, "awaiting_payment");
   assert.equal(prePay.body.service_groups.length, 0);
+  assert.equal(prePay.body.preferences, null);
+  const prePayChoice = await client.fetch(`/orders/${orderId}/send-items/preferences`, {
+    expected_batch_choice_revision: 0,
+    confirm_batch_choice: true,
+    batch_delivery_mode: "independent_first",
+    allow_partial_batch_inspection: true,
+  }, "POST", 409);
+  assert.equal(prePayChoice.body.error.code, "PAYMENT_REQUIRED_FOR_SEND_ITEMS");
 
   const prePayErr = await client.fetch(
     `/orders/${orderId}/parcels`,
@@ -583,13 +591,21 @@ test("T38-2: Zero-OCR multi-parcel registration, delivery preferences, pre-recei
   const ord = await createAndSettleCartOrder(clientA, customerA, tShirtId, 12, "W38 Multi-Parcel Tee", true);
 
   // Update batch delivery preferences
+  const initialPreferences = (await clientA.fetch(`/orders/${ord.orderId}/send-items`)).body.preferences;
+  assert.equal(initialPreferences.batch_choice_revision, 0);
   const prefRes = await clientA.fetch(`/orders/${ord.orderId}/send-items/preferences`, {
+    expected_batch_choice_revision: initialPreferences.batch_choice_revision,
+    confirm_batch_choice: true,
     allow_partial_batch_inspection: true,
     batch_delivery_mode: "independent_first",
     tracking_pending_declared: false,
     customer_shipping_note: "Split 2 cartons cleanly",
   });
   assert.equal(prefRes.body.allow_partial_batch_inspection, true);
+  assert.equal(prefRes.body.batch_choice, "independent_first");
+  assert.equal(prefRes.body.batch_choice_revision, 1);
+  assert(Number.isFinite(Date.parse(prefRes.body.batch_choice_at)));
+  assert(!("batch_choice_by" in prefRes.body));
   assert.equal(prefRes.body.customer_shipping_note, "Split 2 cartons cleanly");
 
   // Register 2 parcels in one batch directly without any OCR upload
@@ -644,6 +660,10 @@ test("T38-2: Zero-OCR multi-parcel registration, delivery preferences, pre-recei
 
   // Reload context -> advice1Id is now locked
   const ctxAfterReceipt = await clientA.fetch(`/orders/${ord.orderId}/send-items`);
+  assert.equal(ctxAfterReceipt.body.preferences.batch_choice, "independent_first");
+  assert.equal(ctxAfterReceipt.body.preferences.batch_choice_at, prefRes.body.batch_choice_at);
+  assert.equal(ctxAfterReceipt.body.preferences.batch_choice_revision, prefRes.body.batch_choice_revision);
+  assert.equal(ctxAfterReceipt.body.preferences.effective_group_rules.standard_inspection_supports_independent_batches, true);
   const p1 = ctxAfterReceipt.body.parcels.find((p: { advice_id: string }) => p.advice_id === advice1Id);
   assert.equal(p1.editable_bindings, false);
 
@@ -695,6 +715,9 @@ test("T38-3: T59 historical warehouse address snapshot protection & T63 zero-ord
   // Old order frozen snapshot remains on initialAddressId & address_rotated = true
   const rotatedCtx = await clientA.fetch(`/orders/${ord1.orderId}/send-items`);
   assert.equal(rotatedCtx.body.receiving.address_rotated, true);
+  assert.equal(rotatedCtx.body.preferences.batch_choice, null);
+  assert.equal(rotatedCtx.body.preferences.batch_choice_at, null);
+  assert.equal(rotatedCtx.body.preferences.effective_group_rules.standard_inspection_supports_independent_batches, false);
   assert.equal(rotatedCtx.body.receiving.order_frozen_snapshot.address_id, initialAddressId);
   assert.equal(rotatedCtx.body.receiving.current_default_address.id, newAddrId);
   const oldParcel = rotatedCtx.body.parcels.find((p: { advice_id: string }) => p.advice_id === adviceId);
@@ -733,6 +756,7 @@ test("T38-3: T59 historical warehouse address snapshot protection & T63 zero-ord
   assert.deepEqual(linkRes.body.service_group_ids, [ord2.groupId]);
 
   const linkedCtx = await clientA.fetch(`/orders/${ord2.orderId}/send-items`);
+  assert.equal(linkedCtx.body.preferences.batch_choice, null);
   assert(linkedCtx.body.parcels.some((p: { advice_id: string }) => p.advice_id === unlinkedAdviceId));
 
   // Customer B cannot hijack Customer A's unlinked parcel
@@ -1040,4 +1064,238 @@ test("T38-5: Unclaimed parcel self-claim anti-duplicate/anti-conflict + R07 cont
     409,
   );
   assert.equal(doubleReview.body.error.code, "EXIT_REQUEST_ALREADY_REVIEWED");
+});
+
+test("T38-6: Only an explicit same-order customer choice authorizes early batches; notes and replays cannot grant or restore it", async () => {
+  const { orderId } = await createAndSettleCartOrder(clientA, customerA, tShirtId, 2, "W38 Customer Batch Choice");
+  const path = `/orders/${orderId}/send-items`;
+  const save = `${path}/preferences`;
+  const legacyDefaults = { batch_delivery_mode: "independent_first", allow_partial_batch_inspection: true };
+  const { verifiedBatchPreference } = await import("../app/customer-send-items");
+  const optIn = { ...legacyDefaults, confirm_batch_choice: true, expected_batch_choice_revision: 0 };
+  const read = async () => (await clientA.fetch(path)).body.preferences;
+  const stored = async () => (await pool.query(
+    `SELECT batch_choice_by, batch_choice_at::text AS choice_time, batch_choice_revision, updated_by, batch_delivery_mode,
+            allow_partial_batch_inspection
+       FROM order_send_items_configs WHERE order_id=$1 AND org_id=$2`,
+    [orderId, customerA.orgId],
+  )).rows[0]!;
+  const audits = async () => (await pool.query(
+    `SELECT actor_id, actor_type, after FROM audit_events WHERE action='send_items.preferences_updated'
+       AND entity_type='orders' AND entity_id=$1 ORDER BY id`,
+    [orderId],
+  )).rows;
+
+  // Historical defaults and updated_by can be present even without a choice.
+  const initial = await read();
+  assert.equal(initial.batch_choice, null);
+  assert.equal(initial.batch_choice_at, null);
+  assert.equal(initial.batch_choice_revision, 0);
+  assert.equal(initial.batch_choice_editable, true);
+  assert.equal(initial.effective_group_rules.standard_inspection_supports_independent_batches, false);
+  assert(!("batch_choice_by" in initial));
+  await clientB.fetch(save, optIn, "POST", 404);
+  await adminClient.fetch(save, optIn, "POST", 403);
+  for (const input of [
+    { batch_delivery_mode: "independent_first" }, { allow_partial_batch_inspection: true },
+    { confirm_batch_choice: true },
+    { confirm_batch_choice: true, batch_delivery_mode: "independent_first" },
+    { confirm_batch_choice: true, allow_partial_batch_inspection: true },
+  ]) {
+    const invalid = await clientA.fetch(save, input, "POST", 422);
+    assert.equal(invalid.body.error.code, "INVALID_REQUEST");
+  }
+  const noVersion = await clientA.fetch(save, { ...legacyDefaults, confirm_batch_choice: true }, "POST", 409);
+  assert.equal(noVersion.body.error.code, "VERSION_CONFLICT");
+  assert.equal((await audits()).length, 0);
+
+  for (const input of [{}, { tracking_pending_declared: true }, { customer_shipping_note: "Split delivery" }]) {
+    const response = await clientA.fetch(save, input);
+    assert.equal(response.body.batch_choice, null);
+    assert.equal(response.body.batch_choice_at, null);
+  }
+  // Older forms sent both default fields even when only the note changed.
+  const oldForm = await clientA.fetch(save, { ...legacyDefaults, customer_shipping_note: "Three parcels" });
+  assert.equal(oldForm.body.customer_shipping_note, "Three parcels");
+  assert.equal(oldForm.body.batch_choice_ignored, true);
+  assert.equal(oldForm.body.batch_choice, null);
+  assert.equal(oldForm.body.batch_choice_at, null);
+  const unsigned = await stored();
+  assert.equal(unsigned.updated_by, customerA.userId);
+  assert.equal(unsigned.batch_delivery_mode, "independent_first");
+  assert.equal(unsigned.allow_partial_batch_inspection, true);
+  assert.equal(unsigned.batch_choice_by, null);
+  assert.equal(unsigned.choice_time, null);
+  assert.equal(unsigned.batch_choice_revision, 0);
+  assert.equal((await read()).effective_group_rules.standard_inspection_supports_independent_batches, false);
+  const prior = await audits();
+  assert.equal(prior.length, 4);
+  assert.equal(prior.at(-1)!.after.batch_choice_ignored, true);
+  for (const { after } of prior) {
+    assert.equal(after.batch_choice_submitted, false);
+    assert.equal(after.batch_choice_changed, false);
+    assert.equal(after.batch_choice, null);
+  }
+  const incomplete = { code: "23514", constraint: "order_send_items_batch_choice_complete" };
+  await assert.rejects(pool.query(
+    "UPDATE order_send_items_configs SET batch_choice_at=clock_timestamp() WHERE order_id=$1", [orderId],
+  ), incomplete);
+  await assert.rejects(pool.query(
+    "UPDATE order_send_items_configs SET batch_choice_by=updated_by WHERE order_id=$1", [orderId],
+  ), incomplete);
+
+  // Concurrent same-key submissions commit exactly one authorization and audit.
+  const key = randomUUID();
+  const [first, retry] = await Promise.all([
+    clientA.fetch(save, optIn, "POST", 200, key), clientA.fetch(save, optIn, "POST", 200, key),
+  ]);
+  assert.deepEqual(first.body, retry.body);
+  assert.equal(first.body.batch_choice, "independent_first");
+  assert.equal(first.body.batch_choice_ignored, false);
+  assert.equal(first.body.batch_choice_revision, 1);
+  assert(Number.isFinite(Date.parse(first.body.batch_choice_at)));
+  const authorized = await stored();
+  assert.equal(authorized.batch_choice_by, customerA.userId);
+  assert(authorized.choice_time);
+  const grants = await audits();
+  assert.equal(grants.length, prior.length + 1);
+  const grant = grants.at(-1)!;
+  assert.equal(grant.actor_type, "customer");
+  assert.equal(grant.actor_id, customerA.userId);
+  assert.equal(grant.after.previous_batch_choice, null);
+  assert.equal(grant.after.batch_choice, "independent_first");
+  assert.equal(grant.after.batch_choice_at, first.body.batch_choice_at);
+  assert.equal(grant.after.batch_choice_submitted, true);
+  assert.equal(grant.after.batch_choice_confirmed, true);
+  assert.equal(grant.after.previous_batch_choice_revision, 0);
+  assert.equal(grant.after.batch_choice_revision, 1);
+  assert.equal(grant.after.batch_choice_changed, true);
+  await assert.rejects(pool.query(
+    "UPDATE order_send_items_configs SET batch_delivery_mode='wait_for_all' WHERE order_id=$1", [orderId],
+  ), incomplete);
+
+  // Saving a note or reaffirming the same choice under a new key is not a new SLA anchor.
+  const currentOptIn = { ...optIn, expected_batch_choice_revision: first.body.batch_choice_revision };
+  await Promise.all([clientA.fetch(save, { customer_shipping_note: "Two parcels" }), clientA.fetch(save, currentOptIn)]);
+  assert.deepEqual(await stored(), authorized);
+  const repeated = (await audits()).slice(grants.length);
+  assert.equal(repeated.length, 2);
+  assert.equal(repeated.filter(({ after }) => after.batch_choice_submitted).length, 1);
+  assert(repeated.every(({ after }) => !after.batch_choice_changed && after.batch_choice_at === first.body.batch_choice_at));
+
+  // Two open pages: B selects wait, then A sends a different key with its stale positive revision.
+  const pageA = verifiedBatchPreference((await clientA.fetch(path)).body, orderId);
+  assert.equal(pageA?.choice, "independent_first");
+  assert.equal(pageA?.revision, 1);
+  const explicitWait = {
+    batch_delivery_mode: "wait_for_all", allow_partial_batch_inspection: false,
+    confirm_batch_choice: true, expected_batch_choice_revision: pageA!.revision,
+  };
+  const wait = await clientA.fetch(save, explicitWait);
+  assert.equal(wait.body.batch_choice, "wait_for_all");
+  assert.equal(wait.body.batch_choice_revision, 2);
+  assert(Number.isFinite(Date.parse(wait.body.batch_choice_at)));
+  const beforeStale = await stored();
+  const waitHistory = await audits();
+  const waitAudit = waitHistory.at(-1)!.after;
+  assert.equal(waitAudit.previous_batch_choice, "independent_first");
+  assert.equal(waitAudit.previous_batch_choice_at, first.body.batch_choice_at);
+  assert.equal(waitAudit.batch_choice, "wait_for_all");
+  assert.equal(waitAudit.batch_choice_at, wait.body.batch_choice_at);
+  assert.equal(waitAudit.batch_choice_confirmed, true);
+  assert.equal(waitAudit.batch_choice_changed, true);
+  for (const stale of [currentOptIn, explicitWait, { allow_partial_batch_inspection: false, expected_batch_choice_revision: 1 }]) {
+    const refused = await clientA.fetch(save, stale, "POST", 409);
+    assert.equal(refused.body.error.code, "VERSION_CONFLICT");
+  }
+  const historical = await clientA.fetch(save, optIn, "POST", 200, key);
+  assert.deepEqual(historical.body, first.body);
+  assert.equal(verifiedBatchPreference(historical.body, orderId), null);
+  assert.equal((await audits()).length, waitHistory.length);
+  assert.deepEqual(await stored(), beforeStale);
+  const fresh = (await clientA.fetch(path)).body;
+  assert.equal(verifiedBatchPreference(fresh, orderId)?.choice, "wait_for_all");
+  assert.equal(verifiedBatchPreference(fresh, orderId)?.revision, 2);
+  assert.equal(verifiedBatchPreference(fresh, randomUUID()), null);
+  assert.equal(fresh.preferences.effective_group_rules.standard_inspection_supports_independent_batches, false);
+
+  // Neither an old affirmative form nor a matching legacy restriction rewrites an explicit wait.
+  const oldClient = await clientA.fetch(save, { ...legacyDefaults, confirm_batch_choice: false });
+  assert.equal(oldClient.body.batch_choice_ignored, true);
+  assert.equal(oldClient.body.batch_choice, "wait_for_all");
+  await clientA.fetch(save, { allow_partial_batch_inspection: false });
+  assert.deepEqual(await stored(), beforeStale);
+
+  // Restrictions never manufacture a signed wait. They invalidate the old page's revision.
+  for (const restriction of [
+    { batch_delivery_mode: "wait_for_all", allow_partial_batch_inspection: true, confirm_batch_choice: true },
+    { batch_delivery_mode: "independent_first", allow_partial_batch_inspection: false, confirm_batch_choice: true },
+    { batch_delivery_mode: "wait_for_all" },
+    { allow_partial_batch_inspection: false },
+    { batch_delivery_mode: "wait_for_all", allow_partial_batch_inspection: false },
+  ]) {
+    const revision = (await read()).batch_choice_revision;
+    const before = await clientA.fetch(save, { ...optIn, expected_batch_choice_revision: revision });
+    assert.equal(before.body.batch_choice_revision, revision + 1);
+    const restricted = await clientA.fetch(save, restriction.confirm_batch_choice
+      ? { ...restriction, expected_batch_choice_revision: before.body.batch_choice_revision } : restriction);
+    assert.equal(restricted.body.batch_choice, null);
+    assert.equal(restricted.body.batch_choice_at, null);
+    assert.equal(restricted.body.batch_choice_revision, revision + 2);
+    assert.equal(restricted.body.batch_delivery_mode, "wait_for_all");
+    assert.equal(restricted.body.allow_partial_batch_inspection, false);
+    const change = (await audits()).at(-1)!.after;
+    assert.equal(change.previous_batch_choice, "independent_first");
+    assert.equal(change.previous_batch_choice_at, before.body.batch_choice_at);
+    assert.equal(change.batch_choice, null);
+    assert.equal(change.batch_choice_at, null);
+    assert.equal(change.batch_choice_submitted, true);
+    assert.equal(change.batch_choice_changed, true);
+    assert.equal(change.batch_choice_confirmed, false);
+    assert.equal(change.batch_choice_restricted_only, true);
+    assert.equal(change.requested_batch_delivery_mode, restriction.batch_delivery_mode ?? null);
+    assert.equal(change.requested_allow_partial_batch_inspection, restriction.allow_partial_batch_inspection ?? null);
+    await clientA.fetch(save, { ...optIn, expected_batch_choice_revision: revision + 1 }, "POST", 409);
+    const current = await read();
+    assert.equal(current.batch_choice, null);
+    assert.equal(current.batch_choice_revision, revision + 2);
+    assert.equal(current.effective_group_rules.standard_inspection_supports_independent_batches, false);
+    assert.equal((await stored()).batch_choice_by, null);
+  }
+});
+
+test("T38-7: Paid terminal orders cannot gain or change batch authorization; note edits remain separate", async () => {
+  const { verifiedBatchPreference } = await import("../app/customer-send-items");
+  for (const state of ["cancelled", "closed"]) {
+    const { orderId } = await createAndSettleCartOrder(clientA, customerA, tShirtId, 2, `W38 Terminal ${state}`);
+    const path = `/orders/${orderId}/send-items`;
+    const save = `${path}/preferences`;
+    const optIn = {
+      batch_delivery_mode: "independent_first", allow_partial_batch_inspection: true,
+      confirm_batch_choice: true, expected_batch_choice_revision: 0,
+    };
+    if (state === "closed") await clientA.fetch(save, optIn);
+    const previous = (await clientA.fetch(path)).body.preferences;
+    assert.equal(previous.batch_choice, state === "closed" ? "independent_first" : null);
+    const terminal = await pool.query(
+      `UPDATE orders SET state=$3, closed_at=CASE WHEN $3='closed' THEN now() ELSE closed_at END
+         WHERE id=$1 AND org_id=$2 AND paid_at IS NOT NULL`,
+      [orderId, customerA.orgId, state],
+    );
+    assert.equal(terminal.rowCount, 1);
+    for (const request of [optIn, { batch_delivery_mode: "wait_for_all", allow_partial_batch_inspection: false, confirm_batch_choice: true }]) {
+      const refused = await clientA.fetch(save, { ...request, expected_batch_choice_revision: previous.batch_choice_revision }, "POST", 409);
+      assert.equal(refused.body.error.code, "ORDER_NOT_EDITABLE");
+    }
+    const note = await clientA.fetch(save, { customer_shipping_note: "Historical note" });
+    assert.equal(note.body.customer_shipping_note, "Historical note");
+    assert.equal(note.body.batch_choice_editable, false);
+    const current = (await clientA.fetch(path)).body;
+    assert.equal(current.order.state, state);
+    assert.equal(current.preferences.batch_choice, previous.batch_choice);
+    assert.equal(current.preferences.batch_choice_at, previous.batch_choice_at);
+    assert.equal(current.preferences.batch_choice_revision, previous.batch_choice_revision);
+    assert.equal(current.preferences.effective_group_rules.standard_inspection_supports_independent_batches, false);
+    assert.equal(verifiedBatchPreference(current, orderId)?.editable, false);
+  }
 });
