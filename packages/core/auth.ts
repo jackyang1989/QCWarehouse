@@ -1022,7 +1022,7 @@ export async function closeCustomerAccount(db:DB,actor:Actor,sessionHash:string)
 
 export async function staffUpdateUserStatus(
   db:DB,actor:Actor,targetUserId:string,input:{status:"active"|"restricted"|"disabled";reason:string},sessionHash:string,
-  onStaffDisabled?: (db:DB,actor:Actor,targetUserId:string)=>Promise<void>,
+  onStaffDisabled: (db:DB,actor:Actor,targetUserId:string)=>Promise<void>,
 ) {
   role(actor,"super_admin");
   await requireStaffMfa(db,actor,sessionHash,15);
@@ -1060,7 +1060,7 @@ export async function staffUpdateUserStatus(
   if(invalidateSessions) {
     await db.query("update sessions set revoked_at=now() where user_id=$1 and revoked_at is null",[targetUserId]);
   }
-  if (input.status === "disabled" && isStaff && onStaffDisabled) {
+  if (input.status === "disabled" && isStaff) {
     await onStaffDisabled(db, actor, targetUserId);
   }
   await db.query("insert into account_security_events(user_id,actor_id,kind,outcome,request_id) values($1,$2,$3,'succeeded',$4)",
