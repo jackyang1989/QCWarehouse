@@ -7,7 +7,7 @@ import { Problem, audit, code, event, guard, hash, idempotent, isDemo, lock, one
 import { seal, unseal } from "./crypto";
 import { stripeCheckoutMode, stripeSettingsFromDb } from "./integrations";
 import {
-  acceptStripeDisputeTransition, claimStripeReceipt, isProviderDisputeClosed,
+  acceptStripeDisputeTransition, assertAdjustmentClear, claimStripeReceipt, finalizeDisputeReview, isProviderDisputeClosed,
   resumeStripeAdjustments, secondaryAdjustmentTarget, stripePaymentIntentId,
 } from "./payments";
 import {
@@ -2391,6 +2391,7 @@ async function reserveSecondaryRefund(
     409,
   );
 
+  if(actor && intent.provider==="stripe")await assertAdjustmentClear(db,intent.id,true);
   const refTotals = (
     await db.query<{ succeeded_cents: number; pending_cents: number }>(
       `SELECT COALESCE(SUM(amount_cents) FILTER (WHERE state = 'succeeded'), 0)::int AS succeeded_cents,
@@ -2610,6 +2611,7 @@ export async function executeSecondaryBillingRefund(db: DB, refundId: string) {
     return r;
   }
 
+  if(r.provider==="stripe")await assertAdjustmentClear(db,r.payment_intent_id,true);
   let providerRef: string | null = null;
   let nextRefundState: "succeeded" | "failed" | "approved" = "succeeded";
   let providerEventTime: number | undefined;
@@ -2832,6 +2834,7 @@ export async function approveOrRejectSecondaryBillingRefund(
     FROM billing_refunds r JOIN billing_payment_intents p ON p.id=r.payment_intent_id
     WHERE r.id=$1 FOR UPDATE OF r`, [refundId]);
 
+  if(input.decision!=="reject")await assertAdjustmentClear(db,r.payment_intent_id,true);
   const resume = input.decision === "retry_original";
   guard(resume ? r.can_retry_original : r.state === "requested", "REFUND_NOT_ALLOWED",
     `Refund in state '${r.state}' cannot be reviewed or resumed.`, 409);
@@ -2927,6 +2930,23 @@ export async function approveOrRejectSecondaryBillingRefund(
     );
   }
   return approved;
+}
+
+// A conflict is a risk hold, not a provider dispute, allocation or refund.
+// Restrict the hold to obligations actually settled by this exact receipt.
+export async function holdSecondaryAdjustment(db:DB,receipt:string,key:string) {
+  const ids=(await db.query<{id:string}>(`UPDATE receivable_obligations o SET state='disputed',updated_at=now()
+    FROM billing_payment_allocations a WHERE a.payment_intent_id=$1 AND a.obligation_id=o.id
+      AND o.applied_payment_intent_id=$1 RETURNING o.id`,[receipt])).rows.map(r=>r.id);
+  if(!ids.length)return [];
+  await db.query("UPDATE billing_statements SET state='disputed',updated_at=now() WHERE applied_payment_intent_id=$1",[receipt]);
+  const {orderIds}=await resolveObligationCustodyAndOrders(db,ids);
+  for(const orderId of orderIds)await db.query(`INSERT INTO order_blocks(id,order_id,reason,object_key,opened_at)
+      VALUES($1,$2,'payment_dispute',$3,now()) ON CONFLICT(order_id,reason,object_key) WHERE resolved_at IS NULL DO NOTHING`,
+    [uuid(),orderId,key]);
+  await (await import("./golden-custody")).freezeGoldenBenchmarksForBillingDispute(db,ids,key);
+  await (await import("./outbound-packing")).syncOutboundDispatchBatchReleaseFromObligations(db,ids);
+  return orderIds;
 }
 
 export async function openOrUpdateSecondaryBillingDispute(
@@ -3140,6 +3160,7 @@ export async function resolveSecondaryBillingDispute(
       "A lost chargeback cannot automatically release financial holds.",
       409,
     );
+    await finalizeDisputeReview(db,actor,d.payment_intent_id,true,d.provider_dispute_id);
   }
 
   const updated = await one(

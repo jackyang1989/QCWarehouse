@@ -810,6 +810,47 @@ test("PKG-6 Wave 36 (TASK-207A · E313–E318): Multi-Merchant Stripe Governance
     }
   });
 
+  await t.test("T36-4c: same-second refund disagreement is held; an explicit bank return cannot be resurrected",async()=>{
+    for(const explicitReturn of [false,true]) {
+      const order=await createSubmittedOpenOrder(customer,2);
+      await pool.query("UPDATE orders SET is_test=false WHERE id=$1",[order.orderId]);
+      process.env.QCW_DEMO="0";
+      try {
+        const attempt=await customer.fetch(`/charges/${order.chargeId}/checkout`,{quote_revision:order.quoteRevision});
+        const sess=[...mockSessions.values()].find(s=>s.metadata.payment_id===attempt.attempt_id)!;
+        const cash=makeCheckoutCompletedEvent(sess,ACCT_B,0);
+        const ref="re_review_"+randomUUID();
+        const send=(status:string,type="refund.updated")=>postSignedWebhook("/webhooks/stripe/stripe-hk-b",{
+          id:"evt_review_"+randomUUID(),type,created:cash.created,account:ACCT_B,livemode:false,
+          data:{object:{id:ref,payment_intent:sess.payment_intent,status,amount:95,currency:"usd"}},
+        } as unknown as Stripe.Event,WHSEC_B1);
+        if(explicitReturn) {
+          await postSignedWebhook("/webhooks/stripe/stripe-hk-b",cash,WHSEC_B1);
+          await send("succeeded");
+          await send("failed","refund.failed");
+          await send("succeeded");
+        } else {
+          await send("succeeded");
+          await send("failed");
+          await postSignedWebhook("/webhooks/stripe/stripe-hk-b",cash,WHSEC_B1);
+          await send("succeeded");
+        }
+        const refunds=(await pool.query("SELECT state FROM refunds WHERE payment_id=$1",[attempt.attempt_id])).rows;
+        assert.deepEqual(refunds,explicitReturn?[{state:"failed"}]:[]);
+        assert.equal((await pool.query("SELECT state FROM payments WHERE id=$1",[attempt.attempt_id])).rows[0].state,"succeeded");
+        assert.equal((await pool.query(`SELECT 1 FROM tickets WHERE details->>'reason'='stripe_adjustment_conflict'
+          AND details->>'payment_id'=$1`,[attempt.attempt_id])).rowCount,explicitReturn?0:1);
+        assert.equal((await pool.query(`SELECT 1 FROM order_blocks WHERE order_id=$1 AND reason='payment_dispute'
+          AND resolved_at IS NULL`,[order.orderId])).rowCount,explicitReturn?0:1);
+        if(!explicitReturn) {
+          const denied=await support.fetch(`/staff/payments/${attempt.attempt_id}/refunds`,
+            {amount_cents:30,reason:"Resolve contradictory snapshots first"},"POST",409);
+          assert.equal(denied.error.code,"REFUND_NOT_ALLOWED");
+        }
+      } finally {process.env.QCW_DEMO="1";}
+    }
+  });
+
   await t.test("T36-5: Revoked/missing original merchant blocks retire and marks manual_followup_required without cross-merchant leak", async () => {
     process.env.QCW_DEMO = "0";
     try {

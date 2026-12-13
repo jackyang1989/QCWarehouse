@@ -11,7 +11,7 @@ import {
   type EnvMode,
   type ProviderRow,
 } from "./integrations-admin";
-import { applyPayment, recordRefundOutcome, stripePaymentIntentId } from "./payments";
+import { applyPayment, assertAdjustmentClear, recheckDisputeConflicts, recordRefundOutcome, stripePaymentIntentId } from "./payments";
 import { requireProductionCommerce } from "./production-commerce";
 import { createStripeClient, resolveMerchantStripeCredentials, resolvePrimaryActiveMerchant } from "./payment-merchants";
 import type { DB } from "../db";
@@ -999,6 +999,7 @@ export async function executeManualRefund(
     "Stripe refunds execute automatically through Stripe API unless original merchant manual follow-up is required.",
     400,
   );
+  if(row.provider==="stripe")await assertAdjustmentClear(db,row.payment_id,false);
   guard(row.state === "approved", "REFUND_NOT_APPROVED", "Only Finance-approved refunds can be marked manually executed.", 409);
 
   if (input.evidence_media_id) {
@@ -1232,6 +1233,9 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
       confirmations.set(row.id,await verifySecondaryCapture(db,evt,row.merchant_instance_id));
     }
   }
+  const {unverified,verified}=await recheckDisputeConflicts(db,actor,sessionHash);
+  if(unverified)errors.push(`${unverified} Stripe dispute review(s) still require original merchant confirmation.`);
+  if(verified)errors.push(`${verified} Stripe dispute outcome(s) verified. Financial holds still require authorized staff review.`);
   for(const row of pending.sort((a,b)=>a.org_id.localeCompare(b.org_id)||a.id.localeCompare(b.id))) {
     const evt=eventsByRow.get(row);
     // A paid event has priority regardless of listing order. Never turn
