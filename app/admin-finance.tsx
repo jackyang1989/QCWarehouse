@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useLocale } from "./i18n-client";
 import { AiReservationReview } from "./ai-reservation-review";
 import { useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
@@ -1281,6 +1282,21 @@ export function AdminRefundDetail({ id, demo = false, actor: _actor }: { id: str
 export function AdminFinanceAnalytics({ demo = false, actor }: { demo?: boolean; actor: Row }) {
   const canReviewAiReservations = actor.kind === "staff" && Array.isArray(actor.roles) && (actor.roles.includes("finance") || actor.roles.includes("super_admin"));
   const aiCostLedger = useLoad(canReviewAiReservations ? "/staff/admin/ai/costs" : null);
+  const { locale } = useLocale();
+  const hasAnchoredAiReview = Boolean(aiCostLedger.data || aiCostLedger.error);
+  const returnFocusApplied = useRef(false);
+  useEffect(() => {
+    if (!canReviewAiReservations || !hasAnchoredAiReview || returnFocusApplied.current ||
+      window.location.hash !== "#ai-reservations") return;
+    const frame = requestAnimationFrame(() => {
+      const target = document.getElementById("ai-reservations");
+      if (!target) return;
+      returnFocusApplied.current = true;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "start" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [canReviewAiReservations, hasAnchoredAiReview]);
   const [includeTest, setIncludeTest] = useState(false);
   const [limit, setLimit] = useState(50);
   const [orderSearch, setOrderSearch] = useState("");
@@ -1311,7 +1327,7 @@ export function AdminFinanceAnalytics({ demo = false, actor }: { demo?: boolean;
       </div>
 
       <FinanceSubNav active="finance" />
-      {canReviewAiReservations && <div id="ai-reservations" style={{ scrollMarginTop: 110 }}><AiReservationReview ledger={aiCostLedger} returnTo="/admin/finance" /></div>}
+      {canReviewAiReservations && <div id="ai-reservations" role="region" aria-label={locale === "zh-CN" ? "AI 费用预占与核销" : "AI reservation billing"} tabIndex={-1} style={{ scrollMarginTop: 110 }}><AiReservationReview ledger={aiCostLedger} returnTo="/admin/finance" /></div>}
 
       {demo && (
         <StatusBanner tone="warning" title="口径与演示边界">
