@@ -426,6 +426,44 @@ export async function exerciseArchivedVideo({newClient,customerB,tShirtId,admin,
     const compile=(await admin.fetch(path,{},"POST",409)).body;
     assert.equal(compile.error.code,["contradiction","unallocated"].includes(kind)?
       "PAID_SCOPE_EVIDENCE_REQUIRED":"COMMERCIAL_VIDEO_STATION_REQUIRED",kind);
+    if(kind==="intact") {
+      // A paid and intact booking is not permission to bypass a failed
+      // compilation: the only physical sample still has no assigned modules.
+      assert.equal(held.length,1);
+      const [task]=held;
+      assert.deepEqual(task.compiled_modules,[]);
+      assert.equal(task.state,"READY");
+      const taskPath="/staff/inspection-tasks/"+task.id;
+      const failure=await inspector.fetch(taskPath+"/start",{revision:task.revision},"POST",409);
+      assert.equal(failure.body.error.code,"COMMERCIAL_VIDEO_SCOPE_INVALID");
+      assert.equal((await admin.fetch("/staff/dispatch/work-items",{
+        warehouse_id:wh.id,task_domain:"inspection",source_entity_id:task.id,inspection_task_id:task.id,
+        required_role:"inspector",
+      },"POST",409)).body.error.code,"COMMERCIAL_VIDEO_SCOPE_INVALID");
+      assert.equal((await pool.query("SELECT 1 FROM dispatch_work_items WHERE inspection_task_id=$1",[task.id])).rowCount,0);
+      assert.deepEqual(await before(),held);
+      for(const row of [(await inspector.fetch(taskPath)).body,...await Promise.all(["/staff/queue","/staff/desk"].map(
+        async url=>(await inspector.fetch(url)).body.tasks.find((t:any)=>t.id===task.id)))]) {
+        assert.equal(row.paid_scope_blocked,true);
+        assert.equal(row.can_claim,false);
+      }
+      // Feed the real frozen order into the shared policy as plain data.
+      // These are classifier controls, not persisted tasks or a hardware pass.
+      const { hydratePaidTask,queuePaidScopeGaps }=await import("../../packages/core/paid-scope-recovery");
+      const { queueAction }=await import("../../packages/core/inspection-queue");
+      await transaction(async db=>{
+        const sameLine={order_line_id:lineId,commerce_cart_id:cart.id,paid_at:original[0].paid_at,
+          line_attributes:original[0].attributes,commercial_snapshot:original[0].commercial_snapshot};
+        const actor={kind:"staff" as const,id:randomUUID(),org:null,roles:["inspector"]};
+        const rows=[[],["base_inspection"],["base_inspection","M10"]].map(compiled_modules=>
+          ({...sameLine,state:"READY",order_state:"queued",compiled_modules}));
+        const gaps=await queuePaidScopeGaps(db,rows);
+        assert.deepEqual(rows.map(row=>queueAction(row,actor,gaps.get(lineId)).can_claim),[false,true,true]);
+        await hydratePaidTask(db,rows[1],true);
+        await hydratePaidTask(db,{...rows[0],line_attributes:{service_group_id:g.id,module_coverages:[]},
+          commercial_snapshot:{groups:[]}},true);
+      });
+    }
     const flag=async(user:Client)=>(await user.fetch("/staff/sampling-plans/context?package_id="+parcel.id)).body
       .lines.find((l:any)=>l.order_line_id===lineId)?.plans.find((p:any)=>p.id===plan.id)?.video_scope_pending;
     assert.equal(await flag(admin),kind==="intact"?undefined:true);
