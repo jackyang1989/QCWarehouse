@@ -1610,6 +1610,11 @@ export async function createPrintJob(db: DB, actor: Actor, rawInput: unknown) {
     }
   }
 
+  const recoveryItems=targets.filter(target=>target.target_type==="item").map(target=>target.target_id);
+  const activeRecovery=new Set((await db.query<{item_id:string}>(`
+    SELECT DISTINCT item_id FROM receiving_exceptions WHERE item_id=ANY($1::uuid[])
+      AND exception_type='mislabelled_item' AND scope_level='item_level' AND status<>'resolved'`,[recoveryItems])).rows.map(row=>row.item_id));
+
   // Resolve template & published version (strictly published/active for production print jobs)
   let tplVer: Record<string, any> | undefined;
   if (input.template_version_id) {
@@ -1643,13 +1648,16 @@ export async function createPrintJob(db: DB, actor: Actor, rawInput: unknown) {
          JOIN label_template_versions v ON v.id = t.active_version_id
          WHERE t.label_type = $1 AND t.status = 'active' AND t.is_default = true AND v.status = 'published'
            AND (t.warehouse_id = $2::uuid OR t.warehouse_id IS NULL)
+           AND (NOT $3::boolean OR v.layout_blocks @> '[{"type":"qr"}]'::jsonb)
          ORDER BY (t.warehouse_id IS NOT NULL) DESC, t.created_at DESC
          LIMIT 1`,
-        [input.label_type, resolvedWarehouseId],
+        [input.label_type, resolvedWarehouseId, activeRecovery.size>0],
       )
     ).rows[0];
   }
-  guard(tplVer, "NOT_FOUND", "Published internal label template not found.", 404);
+  guard(tplVer,activeRecovery.size?"MISLABEL_REPRINT_QR_REQUIRED":"NOT_FOUND",
+    activeRecovery.size?"No published default label has the QR required for a replacement sticker.":"Published internal label template not found.",
+    activeRecovery.size?422:404);
   await assertWarehouseAccess(db, actor, tplVer.tpl_warehouse_id ?? null);
   guard(tplVer.label_type === input.label_type, "VALIDATION_FAILED", "Template category does not match requested label_type.", 422);
 
@@ -1659,6 +1667,7 @@ export async function createPrintJob(db: DB, actor: Actor, rawInput: unknown) {
     isReprint: boolean;
     seqCount: number;
     serial: string;
+    recovery: boolean;
     voidIds: string[];
   }[] = [];
 
@@ -1691,8 +1700,12 @@ export async function createPrintJob(db: DB, actor: Actor, rawInput: unknown) {
     }
     const toVoid = prevItems.filter((p) => !["voided", "quarantined"].includes(p.status)).map((p) => p.id);
     const serial = `LBL-${t.entity_code.replace(/[^A-Z0-9-]/gi, "").slice(0, 14)}-${randomBytes(3).toString("hex").toUpperCase()}`;
+    const recovery=t.target_type==="item" && activeRecovery.has(t.target_id);
+    if(recovery)guard((tplVer.layout_blocks as {type?:string}[]).some(block=>block.type==="qr"),
+      "MISLABEL_REPRINT_QR_REQUIRED","Select a label template with a QR code to print a replacement sticker.",422);
     itemEntries.push({
       target: t,
+      recovery,
       isReprint,
       seqCount: priorTotal + 1,
       serial,
@@ -1746,7 +1759,8 @@ export async function createPrintJob(db: DB, actor: Actor, rawInput: unknown) {
     seq_no: idx + 1,
     entity_code: entry.target.entity_code,
     label_serial: entry.serial,
-    qr_payload: entry.target.entity_code,
+    // Keep the physical unit barcode unchanged; only recovery QR identifies the replacement sticker.
+    qr_payload: entry.recovery ? entry.serial : entry.target.entity_code,
     fields: entry.target.fields,
   }));
 
@@ -1760,6 +1774,7 @@ export async function createPrintJob(db: DB, actor: Actor, rawInput: unknown) {
   const pngPreset = sizeToPreset(Number(tplVer.width_mm), Number(tplVer.height_mm));
   const pngBytes = await renderLabelPng(firstPayload.entity_code, pngType, pngPreset, {
     labelTitle: input.label_type.toUpperCase(),
+    qrPayload: firstPayload.qr_payload,
   });
 
   const commandPayload =
@@ -1904,7 +1919,7 @@ export async function createPrintJob(db: DB, actor: Actor, rawInput: unknown) {
         entry.target.target_id,
         entry.target.entity_code,
         entry.serial,
-        JSON.stringify(entry.target.fields),
+        JSON.stringify(entry.recovery ? {...entry.target.fields, qr_payload:entry.serial} : entry.target.fields),
         entry.isReprint,
         entry.seqCount,
         initialItemStatus,
@@ -2190,7 +2205,7 @@ export async function retryFailedPrintJobItems(db: DB, actor: Actor, jobId: stri
     seq_no: fi.seq_no,
     entity_code: fi.entity_code,
     label_serial: fi.label_serial,
-    qr_payload: fi.entity_code,
+    qr_payload: fi.rendered_fields?.qr_payload === fi.label_serial ? fi.label_serial : fi.entity_code,
     fields: fi.rendered_fields ?? {},
   }));
   const retryPayload = ver
@@ -2455,7 +2470,9 @@ export async function reprintPrintJobItems(db: DB, actor: Actor, jobId: string, 
   });
 }
 
-export async function verifyPrintJobReadback(db: DB, actor: Actor, jobId: string, rawInput: unknown) {
+export async function verifyPrintJobReadback(
+  db: DB, actor: Actor, jobId: string, rawInput: unknown, {packageId}: {packageId?:string}={},
+) {
   role(actor, "receiver", "warehouse_admin", "inspector", "super_admin");
   const input = jobReadbackSchema.parse(rawInput);
   const job = await one<Record<string, any>>(db, `SELECT * FROM label_print_jobs WHERE id = $1 FOR UPDATE`, [jobId]);
@@ -2532,6 +2549,20 @@ export async function verifyPrintJobReadback(db: DB, actor: Actor, jobId: string
   }
 
   const itemIds = verifiedHits.flatMap(item => item.target_type === "item" && item.target_id ? [item.target_id] : []);
+  if (packageId) {
+    const parcel=await one<{warehouse_id:string|null}>(db,`
+      SELECT COALESCE(p.warehouse_id,sl.warehouse_id) AS warehouse_id
+      FROM packages p LEFT JOIN storage_locations sl ON sl.id=p.location_id WHERE p.id=$1`,[packageId]);
+    const scoped=await resolveScopedWarehouses(db, actor);
+    guard(scoped===null||!!parcel.warehouse_id&&scoped.includes(parcel.warehouse_id),"WAREHOUSE_SCOPE_DENIED",
+      "Verify the package in its authorized warehouse before scanning its labels.",403);
+    const belongs=await one<{n:number}>(db,
+      "SELECT count(*)::int AS n FROM warehouse_items WHERE id=ANY($1::uuid[]) AND package_id=$2",
+      [[...new Set(itemIds)],packageId]);
+    guard(belongs.n===new Set(itemIds).size && verifiedHits.every(hit=>
+      (hit.target_type==="item"&&!!hit.target_id)||(hit.target_type==="package"&&hit.target_id===packageId)),
+      "LABEL_READBACK_MISMATCH","All scanned labels must belong to the selected package.",409);
+  }
   if (itemIds.length) {
     // The package and single-code paths can acquire item locks before the
     // job. Avoid waiting in the opposite order while we hold the job.
@@ -2557,7 +2588,9 @@ export async function verifyPrintJobReadback(db: DB, actor: Actor, jobId: string
       [jobId, hit.id, actor.id, input.scanner_device_id ?? null, JSON.stringify({ scanned_count: scannedList.length })],
     );
     if (hit.target_type === "item" && hit.target_id) {
-      await recordVerifiedLabelReadback(db, hit.target_id, actor.id, jobId);
+      const serial=hit.label_serial.toUpperCase();
+      await recordVerifiedLabelReadback(db, hit.target_id, actor.id, jobId,
+        scannedList.includes(serial)?serial:undefined);
       verifiedItemIds.push(hit.target_id);
     }
   }

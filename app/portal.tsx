@@ -353,7 +353,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
         onToggleCollapse={toggleSidebarCollapsed}
       />
       <div className="workspace-column">
-        <main className={`workspace-main view-${route.view}`} id="main-content" tabIndex={-1}>
+        <main className={`workspace-main view-${route.view}`} id="main-content" lang={locale} tabIndex={-1}>
           {(!isStaff || (!currentLink && parentLink)) && (
             <nav className="breadcrumb" aria-label={t(locale,"a11y.breadcrumb")}>
               {isStaff ? (

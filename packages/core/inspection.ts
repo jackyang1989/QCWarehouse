@@ -16,7 +16,7 @@ import { z } from "zod";
 import { orderOperationNotes } from "./order-operation-notes";
 import { pool, transaction, type DB } from "../db";
 import { audit, code, event, guard, hash, lock, one, organization, reportCode, resolveSampleCode, revision, role, uuid, type Actor } from "./common";
-import { attachEvidence } from "./intake";
+import { attachEvidence, receivingReviewItemIds } from "./intake";
 import { checkSchema, templateSchema } from "./orders";
 import { requireReinspectionDispatch } from "./scheduling-dispatch";
 import { reopenQaInspections } from "./qa-return-custody";
@@ -1304,6 +1304,11 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
     if (t.compiled_modules?.includes("M05")) await assertWeighingEquipment(db, t.warehouse_id ?? null, weighing);
   }
   await assertTaskItemsOutsideQuarantine(db,t);
+  // lockedTask already holds the organization's receiving lock. Recheck
+  // the physical work after compilation and before recording any start.
+  const intakeScope=t.group_id?(await components(db,t)).map(member=>member.id):t.task_item_id?[t.task_item_id]:[];
+  guard(!(await receivingReviewItemIds(db,intakeScope)).size,"RECEIVING_EXCEPTION_REVIEW_REQUIRED",
+    "Resolve open receiving exceptions on this inspection's items before starting.",409);
   const ref=(await db.query(`select r.id from inspection_groups g join reference_samples r on r.id=g.reference_id
     where g.id=$1 and (r.state<>'active' or r.expires_at<=now())`,[t.group_id])).rowCount;
   guard(!ref,"REFERENCE_UNAVAILABLE","The reference sample is no longer active.");

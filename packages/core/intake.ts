@@ -570,6 +570,39 @@ export async function intakeItems(db:DB,actor:Actor,id:string,input:{revision:nu
   await audit(db,actor,"intake_items","packages",id,{count:ids.length,intake_batch_id:batchId});
   return {item_ids:ids,revision:pkg.revision+1};
 }
+
+// Match only current receiving cases for the actual main unit or its components.
+export async function receivingReviewItemIds(db:DB,mainItemIds:string[],packageId?:string):Promise<Set<string>> {
+  if(!mainItemIds.length)return new Set();
+  const found=await db.query<{id:string}>(`
+    SELECT main.id FROM warehouse_items main
+    WHERE main.id=ANY($1::uuid[]) AND ($2::uuid IS NULL OR main.package_id=$2)
+      AND EXISTS (SELECT 1 FROM receiving_exceptions re
+        WHERE re.package_id=main.package_id AND re.org_id IS NOT DISTINCT FROM main.org_id
+          AND re.status IN ('open','waiting_customer','quarantined')
+          AND (EXISTS (
+            SELECT 1 FROM warehouse_items w WHERE w.package_id=re.package_id AND w.id=re.item_id
+              AND (w.id=main.id OR w.parent_item_id=main.id))
+            OR (re.exception_type IN ('wrong_item','overage_uncommissioned') AND EXISTS (
+              SELECT 1 FROM identification_batches b
+              JOIN audit_events ae ON ae.entity_type='packages' AND ae.entity_id=b.package_id
+                AND ae.after->>'batch_id'=b.id::text AND ae.after->>'exception_id'=re.id::text
+              WHERE b.package_id=re.package_id AND b.org_id=re.org_id AND main.id=ANY(b.item_ids)
+                AND ((re.exception_type='wrong_item' AND b.batch_mode='wrong_item_exception'
+                        AND ae.action='identify_wrong_item_exception')
+                  OR (re.exception_type='overage_uncommissioned' AND b.batch_mode='uncommissioned_extra'
+                        AND ae.action='identify_uncommissioned_extra')))))
+      )
+  `,[mainItemIds,packageId??null]);
+  return new Set(found.rows.map(row=>row.id));
+}
+
+// Assignment and sampling writes hold the organization's receiving lock first.
+export async function assertReceivingAssignmentReview(db:DB,packageId:string,mainItemIds:string[]) {
+  guard(!(await receivingReviewItemIds(db,mainItemIds,packageId)).size,"RECEIVING_EXCEPTION_REVIEW_REQUIRED",
+    "Resolve the affected item's receiving exception before changing its assignment.",409);
+}
+
 export async function assign(db:DB,actor:Actor,itemId:string,input:{
   revision:number;
   order_line_id:string;
@@ -589,6 +622,7 @@ export async function assign(db:DB,actor:Actor,itemId:string,input:{
     "ITEM_QUARANTINED","Quarantined or restricted items cannot be assigned to an inspection order.");
   guard(order.accepts_assignment && !item.parent_item_id && ["received","stored"].includes(item.custody_state),
     "ASSIGNMENT_UNAVAILABLE","This item or order is not ready for assignment.");
+  if(item.package_id) await assertReceivingAssignmentReview(db,item.package_id,[item.id]);
   const exp=await one<{id:string;declared_fields:Record<string,unknown>|null}>(
     db,
     "select id,declared_fields from expected_items where id=$1 and order_line_id=$2 and in_scope",

@@ -2045,3 +2045,96 @@ test("Report center: a published sample, order and release travel together; open
   assert.equal((await c.fetch(report(first.reportId))).body.review_items[0].can_request_reinspection,false);
   await c.fetch(path,body,"POST",409);
 });
+
+test("WH-02 / C08: only the published receiving photos on this order are deliverable", async () => {
+  const owner = await createCustomer("receiving69");
+  const c = owner.client, staff = receiverStaff.client;
+  const seed = () => seedOrderWithReport(owner.orgId, owner.userId, "stored");
+  const order = await seed(), other = await seed();
+  const parcel = async (itemId: string) => (await pool.query<{id:string;revision:number}>(
+    "SELECT p.id,p.revision FROM packages p JOIN warehouse_items w ON w.package_id=p.id WHERE w.id=$1",
+    [itemId],
+  )).rows[0]!;
+  const current = await parcel(order.itemId), adjacent = await parcel(other.itemId);
+  const upload = () => photoPost(staff, "/staff/media", { kind: "label_photo" });
+  const first = await upload(), second = await upload(), third = await upload(), fourth = await upload(), fifth = await upload();
+  const ids: string[] = [first.id, second.id, third.id, fourth.id, fifth.id];
+  const deny = async (client: Client, mediaId: string) => {
+    for (const suffix of ["", "?variant=thumb", "/url"]) {
+      await client.fetchRaw("/media/" + mediaId + suffix, undefined, "GET", 404);
+    }
+  };
+  await deny(c, first.id);
+
+  const {body: incident} = await staff.fetch(`/staff/receiving/packages/${current.id}/exceptions`, {
+    revision: current.revision, exception_type: "damaged_item", scope_level: "item_level",
+    order_id: order.orderId, item_id: order.itemId, note: "Torn seam on the received sleeve.",
+    evidence_media_ids: ids,
+  }, "POST", 201);
+  const path = (id: string, ref = order.publicNo) => `/orders/${ref}/exceptions/${id}`;
+  const verifyPublished = async (expected: string[]) => {
+    for (const id of [incident.id, incident.ticket_id]) {
+      const {body} = await c.fetch(path(id));
+      assert.equal(body.order.id, order.orderId);
+      assert.equal(body.exception.order_id, order.orderId);
+      assert.deepEqual(body.evidence_media.map((m: {id: string}) => m.id), expected);
+      for (const excluded of ids.filter(id => !expected.includes(id))) {
+        assert(!JSON.stringify(body).includes(excluded), "Do not expose private IDs through nested ticket details");
+      }
+    }
+  };
+  await verifyPublished(ids);
+  const remoteWarehouse=randomUUID();
+  await pool.query(`INSERT INTO warehouses(id,warehouse_code,name_zh,name_en,status,created_by)
+    VALUES($1,$2,'异地验证库','Separate QA warehouse','active',$3)`,
+    [remoteWarehouse,"QA69-"+remoteWarehouse.slice(0,8),superAdmin.userId]);
+  const sameSite=await createStaff(["receiver"],"photo69-own-site",true,warehouseId);
+  const otherSite=await createStaff(["receiver"],"photo69-remote-site",true,remoteWarehouse);
+  await sameSite.client.fetchRaw("/media/"+first.id);
+  await deny(otherSite.client,first.id);
+  const visible = (await c.fetch("/cases/" + incident.ticket_id)).body;
+  assert.deepEqual(visible.events[0].media_ids, ids);
+  await c.fetch(path(incident.id, other.publicNo), undefined, "GET", 404);
+  await c.fetch(path(incident.ticket_id, other.publicNo), undefined, "GET", 404);
+  await custB.client.fetch(path(incident.id), undefined, "GET", 404);
+  await deny(custB.client, first.id);
+
+  const {default:sharp} = await import("sharp");
+  const original = await c.fetchRaw("/media/" + first.id);
+  assert.equal(original.headers.get("cache-control"), "private, no-store");
+  assert.equal(original.headers.get("content-type"), "image/jpeg");
+  assert.equal(sha256(original.buffer), first.processed_sha256);
+  const thumb = await c.fetchRaw("/media/" + first.id + "?variant=thumb");
+  assert.equal((await sharp(thumb.buffer).metadata()).width, 48);
+  const urls = (await c.fetch("/media/" + first.id + "/url")).body;
+  const signed = (url: string) => handle(new Request(url, {
+    headers: {cookie: [...c.jar].map(([k,v]) => k + "=" + v).join("; ")},
+  }), "/media/" + first.id);
+  assert.equal(sha256(Buffer.from(await (await signed(urls.url)).arrayBuffer())), first.processed_sha256);
+  assert.equal((await signed(urls.thumb_url)).status, 200);
+
+  // Isolated history fixtures: keep the same broad legacy evidence list and
+  // invalidate one publication edge at a time, never changing the reader.
+  await pool.query("UPDATE media_assets SET package_id=$2 WHERE id=$1", [second.id, adjacent.id]);
+  await pool.query("UPDATE media_assets SET order_id=$2 WHERE id=$1", [third.id, other.orderId]);
+  await pool.query(`INSERT INTO package_claims(id,package_id,applicant_id,evidence_ids,state)
+    VALUES (gen_random_uuid(),$1,$2,$3,'pending')`, [current.id, owner.userId, [fourth.id]]);
+  await pool.query("UPDATE ticket_events SET media_ids=array_remove(media_ids,$2::uuid) WHERE id=$1",
+    [visible.events[0].id, fifth.id]);
+  await pool.query(`INSERT INTO ticket_events(id,ticket_id,actor_type,actor_id,kind,visibility,body,media_ids)
+    VALUES (gen_random_uuid(),$1,'staff',$2,'message','internal','Private recheck',$3)`,
+    [incident.ticket_id, receiverStaff.userId, [fifth.id]]);
+  await verifyPublished([first.id]);
+  for (const id of ids.slice(1)) await deny(c, id);
+  await staff.fetchRaw("/media/" + fifth.id);
+
+  // A previously issued signature cannot survive removal of the exception's
+  // own evidence link, even though its staff message remains public.
+  await pool.query("UPDATE receiving_exceptions SET evidence_media_ids=array_remove(evidence_media_ids,$2::uuid) WHERE id=$1",
+    [incident.id, first.id]);
+  await verifyPublished([]);
+  await deny(c, first.id);
+  await deny(otherSite.client,first.id);
+  await sameSite.client.fetchRaw("/media/"+first.id);
+  for (const url of [urls.url, urls.thumb_url]) assert.equal((await signed(url)).status, 404);
+});

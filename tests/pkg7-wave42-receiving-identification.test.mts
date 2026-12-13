@@ -1444,13 +1444,13 @@ test("T42-6: Audit P1 regression locks (cross-org extra order_id, readback reset
   assert.equal(openBlocks[0]!.object_key, `wrong_item:${wrong2.body.batch_id}`);
 });
 
-async function lateTestParcel(args:{orderId?:string;late?:boolean;legacy?:Client}={}) {
+async function lateTestParcel(args:{orderId?:string;late?:boolean;legacy?:Client;operator?:Client}={}) {
   const tracking_no="YT42"+randomUUID().replaceAll("-","").slice(0,14).toUpperCase();
   const {body:advice}=await customerAClient.fetch("/me/parcels",{
     tracking_no,address_id:warehouseAddressId,carrier_code:carrierCode,order_ids:args.orderId?[args.orderId]:[],
     ...(args.late?{late_comparison_order_id:args.orderId}:{}),
   },"POST",201);
-  const receiver=args.legacy??receiverA;
+  const receiver=args.legacy??args.operator??receiverA;
   const outer_media_ids=[await receiver.uploadPhoto("intake_outer")];
   if(args.legacy) {
     const {rows:[bin]}=await pool.query("select id from storage_locations where code='R-01' and warehouse_id is null");
@@ -1774,4 +1774,189 @@ test("T42-9: a verified late comparison parcel returns to counting, never to the
   const restored=await reassign(whBId,whAId);
   await replay(restored,true);
   await logoutDuringRetry(restored,"parcel");
+});
+
+test("T42-10: WH-02 ties mislabel reports to the exact physical sticker and requires a new verified QR before closure", async () => {
+  const operator = whAdminA;
+  const order = await createPaidOrderForCustomer(custAOrgId, custAUserId, 3);
+  const pkg = await lateTestParcel({orderId: order.orderId, operator});
+  const other = await lateTestParcel({operator});
+  const route = `/staff/receiving/packages/${pkg.id}`;
+  const identify = `/staff/packages/${pkg.id}/identify`;
+  const {body: unpacked} = await operator.fetch(route + "/unpack", {
+    revision: pkg.revision, batch_units: {quantity: 2, location_id: locPostAId}, complete_unpack: true,
+  }, "POST", 201);
+  const [unit, peer] = unpacked.items;
+  const {body: identified} = await operator.fetch(identify, {
+    revision: unpacked.revision, mode: "same_scope_batch", item_ids: [unit.id,peer.id],
+    order_line_id: order.orderLineId, require_label_readback: true, auto_create_print_job: true,
+  });
+  const job = identified.print_job;
+  const sticker = job.items.find((i:{target_id:string}) => i.target_id === unit.id);
+  const peerSticker = job.items.find((i:{target_id:string}) => i.target_id === peer.id);
+  const readback = "/staff/receiving/readback";
+  const scan = {package_id: pkg.id, print_job_id: job.job.id, scanned_codes: [unit.code,peer.code]};
+  const wrongParcel = await operator.fetch(readback, {...scan, package_id: other.id}, "POST", 409);
+  assert.equal(wrongParcel.body.error.code, "LABEL_READBACK_MISMATCH");
+  await operator.fetch(readback, scan);
+  const before = (await operator.fetch(identify)).body;
+  const target = before.all_items.find((i:{id:string}) => i.id === unit.id);
+  assert.equal(target.active_print_job_item_id, sticker.id);
+  assert.equal(target.active_label_serial, sticker.label_serial);
+  assert.equal(target.active_print_job_no, job.job.job_no);
+  assert.equal(target.active_print_item_status, "readback_verified");
+  const photo = await operator.uploadPhoto("label_photo");
+  const report = {
+    revision: before.parcel.revision, exception_type: "mislabelled_item", scope_level: "item_level",
+    item_id: unit.id, print_job_item_id: sticker.id, note: "Size tag and sticker do not agree.", evidence_media_ids: [photo],
+  };
+  const casePath = route + "/exceptions";
+  await operator.fetch(casePath, {...report, item_id: undefined}, "POST", 422);
+  await operator.fetch(casePath, {...report, item_id: undefined, scope_level: "parcel_level"}, "POST", 422);
+  const badTarget = await operator.fetch(casePath, {...report, print_job_item_id: peerSticker.id}, "POST", 409);
+  assert.equal(badTarget.body.error.code, "RECEIVING_LABEL_TARGET_MISMATCH");
+  const badPhoto = await operator.fetch(casePath, {...report, evidence_media_ids: [await operator.uploadPhoto("intake_open")]}, "POST", 409);
+  assert.equal(badPhoto.body.error.code, "EVIDENCE_MISMATCH");
+  assert.equal((await pool.query("SELECT package_id FROM media_assets WHERE id=$1", [photo])).rows[0].package_id, null);
+  assert.deepEqual((await operator.fetch(identify)).body.all_items, before.all_items);
+  const key = randomUUID();
+  const {body: opened} = await operator.fetch(casePath, report, "POST", 201, key);
+  assert.equal((await operator.fetch(casePath, report, "POST", 201, key)).body.id, opened.id);
+  assert.equal(opened.order_id, order.orderId);
+  assert.equal(opened.item_id, unit.id);
+  assert.deepEqual(opened.evidence_media_ids, [photo]);
+  const units = async () => (await pool.query(`SELECT w.label_readback_verified_at verified,w.label_readback_job_id job,
+      w.label_readback_required required,li.status FROM warehouse_items w
+      JOIN label_print_job_items li ON li.target_id=w.id AND li.job_id=$1
+      WHERE w.package_id=$2 ORDER BY (w.id=$3) DESC`, [job.job.id,pkg.id,unit.id])).rows;
+  const [reset, untouched] = await units();
+  assert.deepEqual(reset, {verified:null,job:null,required:true,status:"voided"});
+  assert(untouched.verified);
+  assert.equal(untouched.status, "readback_verified");
+  assert.equal(untouched.job, job.job.id);
+  const close = `/staff/receiving/exceptions/${opened.id}/resolve`;
+  const review = {note:"Checked the replacement sticker against the physical size tag."};
+  await receiverB.fetch(close, review, "POST", 403);
+  assert.equal((await operator.fetch(close, review, "POST", 409)).body.error.code, "RECEIVING_LABEL_RECHECK_REQUIRED");
+  const {body: replacement} = await operator.fetch("/staff/print-jobs", {
+    label_type:"item", target_ids:[unit.id], warehouse_id: whAId, print_mode:"browser_pdf",
+    allow_fallback:true, reprint_reason:"Replace the incorrectly applied size label.",
+  }, "POST", 201);
+  const fresh = replacement.items[0];
+  assert.notEqual(fresh.label_serial, sticker.label_serial);
+  assert.equal(fresh.rendered_fields.qr_payload, fresh.label_serial);
+  assert.equal(fresh.entity_code, unit.code);
+  assert.equal(fresh.status, "awaiting_readback");
+  // The browser PDF is not evidence that the sticker has been applied.
+  await operator.fetch(close, review, "POST", 409);
+  const newScan = {package_id:pkg.id,print_job_id:replacement.job.id};
+  const oldCode = await operator.fetch(readback, {...newScan,scanned_codes:[unit.code]}, "POST", 409);
+  assert.equal(oldCode.body.error.code, "MISLABEL_REPRINT_READBACK_REQUIRED");
+  await operator.fetch(readback, {...newScan,scanned_codes:[sticker.label_serial]}, "POST", 409);
+  await operator.fetch(readback, {package_id:pkg.id,scanned_codes:[unit.code]}, "POST", 409);
+  assert.deepEqual((await units())[0], reset);
+  await operator.fetch(readback, {...newScan,scanned_codes:[fresh.rendered_fields.qr_payload]});
+  assert.equal((await operator.fetch(close, review)).body.status, "resolved");
+  const {rows:[final]} = await pool.query(`SELECT w.label_readback_job_id, k.state,
+      a.after->>'verified_print_job_id' AS verified_job
+    FROM receiving_exceptions re JOIN warehouse_items w ON w.id=re.item_id JOIN tickets k ON k.id=re.ticket_id
+    JOIN audit_events a ON a.entity_id=re.id AND a.action='resolve_receiving_exception' WHERE re.id=$1`, [opened.id]);
+  assert.deepEqual(final, {label_readback_job_id: replacement.job.id, state:"resolved", verified_job: replacement.job.id});
+  assert.deepEqual((await units())[1], untouched);
+  // A mobile caller without a print row may report the one current live sticker.
+  const {body: mobile} = await operator.fetch(casePath, {
+    exception_type:"mislabelled_item", scope_level:"item_level", item_id:peer.id, note:"Incorrect label at second station.",
+  }, "POST", 201);
+  assert.equal(mobile.item_id, peer.id);
+  assert.equal((await units())[1].status, "voided");
+});
+
+test("T42-11: WH-02 derives paid order from the selected line, isolates physical exceptions and only releases the confirmed case", async () => {
+  const operator = whAdminA;
+  const order = await createPaidOrderForCustomer(custAOrgId,custAUserId,3);
+  const unrelated = await createPaidOrderForCustomer(custAOrgId,custAUserId,1);
+  const pkg = await lateTestParcel({orderId:order.orderId,operator});
+  const route = `/staff/receiving/packages/${pkg.id}`;
+  const identify = `/staff/packages/${pkg.id}/identify`;
+  const {body:unpacked} = await operator.fetch(route+"/unpack", {
+    revision:pkg.revision, batch_units:{quantity:3,location_id:locPostAId,component_roles:["top"]}, complete_unpack:true,
+  },"POST",201);
+  const [first,second,third] = (await operator.fetch(identify)).body.physical_units;
+  const wrong = {
+    revision:unpacked.revision, mode:"wrong_item_exception", item_ids:[first.id],
+    order_line_id:order.orderLineId, note:"Black jacket received in place of a blue coat.",
+  };
+  const unrelatedLine = await operator.fetch(identify,{...wrong,order_line_id:unrelated.orderLineId},"POST",409);
+  assert.equal(unrelatedLine.body.error.code,"RECEIVING_EXCEPTION_SCOPE_MISMATCH");
+  const {body:batch} = await operator.fetch(identify,wrong);
+  assert.equal(batch.exception.order_id,order.orderId);
+  assert.equal(batch.exception.item_id,first.id);
+  assert.equal(batch.billing_unit_count,0);
+  const endpoint = route+"/exceptions";
+  const extra = {exception_type:"overage_uncommissioned",scope_level:"item_level",note:"Uncommissioned spare coat."};
+  await operator.fetch(endpoint,extra,"POST",422);
+  const {body:over} = await operator.fetch(endpoint,{...extra,item_id:second.id,order_line_id:order.orderLineId},"POST",201);
+  assert.equal(over.order_id,order.orderId);
+  assert.equal(over.actual_qty,1);
+  assert.equal(over.customer_options.length,4);
+  const desk = (await operator.fetch(identify)).body;
+  const flags = (id:string) => desk.exceptions.find((x:{id:string}) => x.id===id);
+  assert.equal(flags(batch.exception.id).can_resolve_order_block,true);
+  assert.equal(flags(batch.exception.id).order_public_no,order.publicNo);
+  assert.deepEqual(flags(batch.exception.id).affected_physical_units,[{id:first.id,code:first.code}]);
+  assert.equal(flags(over.id).can_resolve_order_block,false);
+  const facts = async () => (await pool.query(`SELECT re.status,k.state,b.id AS block_id,b.resolved_at IS NULL AS active,
+      w.commission_state,(SELECT count(*)::int FROM order_line_item_links l WHERE l.item_id=w.id AND l.unlinked_at IS NULL) links
+    FROM receiving_exceptions re JOIN tickets k ON k.id=re.ticket_id JOIN warehouse_items w ON w.id=re.item_id
+    JOIN order_blocks b ON b.order_id=re.order_id AND b.object_key=$2 WHERE re.id=$1`,
+    [batch.exception.id,"wrong_item:"+batch.batch_id])).rows[0];
+  const before = await facts();
+  assert.equal(before.commission_state,"wrong_item_hold");
+  assert.equal(before.links,0);
+  assert.equal(before.active,true);
+  assert.equal(before.state,"waiting_customer");
+  assert.equal((await pool.query("SELECT commission_state FROM warehouse_items WHERE id=$1", [second.id])).rows[0].commission_state,"extra_overage");
+  const close = (id:string) => `/staff/receiving/exceptions/${id}/resolve`;
+  const resolve = close(batch.exception.id);
+  const note = "Verified the wrong coat with the customer; retain it for return.";
+  const approval = {note,resolve_order_blocks:true};
+  const unrelatedCase = await operator.fetch(close(over.id),approval,"POST",409);
+  assert.equal(unrelatedCase.body.error.code,"RECEIVING_EXCEPTION_BLOCK_MISMATCH");
+  for (const omission of [{note},{note,resolve_order_blocks:false}]) {
+    const waiting = await operator.fetch(resolve,omission,"POST",409);
+    assert.equal(waiting.body.error.code,"RECEIVING_EXCEPTION_BLOCK_CONFIRMATION_REQUIRED");
+  }
+  for (const placeholder of ["OK","仓库核实后已妥善处理"]) {
+    const denied = await operator.fetch(resolve,{...approval,note:placeholder},"POST",422);
+    assert.equal(denied.body.error.code,"RECEIVING_EXCEPTION_NOTE_REQUIRED");
+  }
+  assert.deepEqual(await facts(),before);
+  const key = randomUUID();
+  const resolved = await supportClient.fetch(resolve,approval,"POST",200,key);
+  assert.equal(resolved.body.status,"resolved");
+  assert.deepEqual((await supportClient.fetch(resolve,approval,"POST",200,key)).body,resolved.body);
+  assert.deepEqual(await facts(),{...before,status:"resolved",state:"resolved",active:false});
+  const {rows:proof} = await pool.query(`SELECT a.after->>'resolved_block_id' AS block_id,
+      e.visibility,e.body FROM audit_events a JOIN ticket_events e ON e.ticket_id=$2 AND e.kind='state_change'
+      WHERE a.action='resolve_receiving_exception' AND a.entity_id=$1`, [batch.exception.id,batch.exception.ticket_id]);
+  assert.deepEqual(proof,[{block_id:before.block_id,visibility:"internal",body:note}]);
+  assert.equal((await pool.query("SELECT id FROM order_blocks WHERE order_id=$1",[unrelated.orderId])).rowCount,0);
+
+  const component = third.components[0];
+  const damage = {exception_type:"damaged_item", scope_level:"item_level", note:"Torn fabric on removable component."};
+  await operator.fetch(endpoint,damage,"POST",422);
+  await operator.fetch(endpoint,{...damage,item_id:component.id,exception_type:"missing_component"},"POST",409);
+  const {body:part} = await operator.fetch(endpoint,{...damage,item_id:component.id},"POST",201);
+  assert.equal(part.item_id,component.id);
+  const {rows:conditions} = await pool.query(`SELECT id,condition_state FROM warehouse_items
+    WHERE id=ANY($1::uuid[]) ORDER BY (id=$2) DESC`,[[component.id,third.id],component.id]);
+  assert.deepEqual(conditions,[{id:component.id,condition_state:"damaged"},{id:third.id,condition_state:"unchecked"}]);
+  const blocked = await operator.fetch(identify,{...wrong,item_ids:[third.id],revision:part.package_revision},"POST",409);
+  assert.equal(blocked.body.error.code,"RECEIVING_EXCEPTION_REVIEW_REQUIRED");
+  const legacyBlocked=await operator.fetch(`/staff/items/${third.id}/assign`,{
+    revision:third.revision,order_line_id:order.orderLineId,expected_item_id:order.expectedItemIds[0],
+    evidence_ids:[await operator.uploadPhoto("label_photo")],
+  },"POST",409);
+  assert.equal(legacyBlocked.body.error.code,"RECEIVING_EXCEPTION_REVIEW_REQUIRED");
+  assert.equal((await pool.query("SELECT id FROM inspection_tasks WHERE order_line_id=$1",[order.orderLineId])).rowCount,0);
 });

@@ -304,6 +304,22 @@ export async function caseDetail(db:DB,actor:Actor,id:string,orderNumber:string|
     case when $2::boolean then u.display_name else null end actor_name
     from ticket_events e left join users u on u.id=e.actor_id
     where e.ticket_id=$1 and ($2::boolean or (e.kind='message' and e.visibility='public')) order by e.created_at,e.id`,[id,actor.kind==="staff"]);
+  if(actor.kind==="customer") {
+    const referenced=[...new Set<string>(events.flatMap(event=>event.media_ids??[]))];
+    if(referenced.length) {
+      const receivingIds=new Set((await db.query<{id:string}>(
+        "SELECT id FROM media_assets WHERE id=ANY($1::uuid[]) AND org_id=$2 AND kind='label_photo'",
+        [referenced,k.org_id],
+      )).rows.map(row=>row.id));
+      if(receivingIds.size) {
+        const accessible=new Set(k.order_id?(await (await import("./media")).publishedReceivingPhotos(db,actor,{
+          orderId:k.order_id,ticketId:k.id,
+        })).map(row=>row.id):[]);
+        for(const entry of events)entry.media_ids=(entry.media_ids??[]).filter((mediaId:string)=>
+          !receivingIds.has(mediaId)||accessible.has(mediaId));
+      }
+    }
+  }
   const recovery=actor.kind==="staff"?(await db.query(`select r.id,r.user_id,r.state,r.requested_by as support_reviewer_id,
     r.approved_by as admin_approver_id,r.execute_after as executable_after,r.executed_at,p.receiving_code,u.status as user_status
     from recovery_requests r left join users u on u.id=r.user_id left join customer_receiving_profiles p on p.user_id=u.id

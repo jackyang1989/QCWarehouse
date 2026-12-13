@@ -57,9 +57,10 @@ const samplingErrors: Record<string, string> = {
 };
 
 class UnconfirmedReview extends Error {}
+class SamplingInputError extends Error {}
 
 function samplingError(locale: EnabledLocale, cause: unknown, mode: "read" | "write" | "replay") {
-  if (cause instanceof SyntaxError) return t(locale, "h16.sampling.invalidJson");
+  if (cause instanceof SamplingInputError) return t(locale, cause.message);
   if (cause instanceof UnconfirmedReview) return t(locale, "h16.sampling.caseMissing");
   const fallback = t(locale, mode === "read" ? "h16.loadFailed" : "h16.writeUnknown");
   if (!(cause instanceof RequestError)) return fallback;
@@ -94,32 +95,239 @@ function describeMismatch(locale: EnabledLocale, detail: Row | undefined) {
 }
 
 type SamplingNotice = {
-  key: "h16.sampling.previewed" | "h16.sampling.lockedResult" | "h16.sampling.compiledResult" | "h16.sampling.cancelledResult";
+  key: "h16.sampling.previewed" | "h16.sampling.lockedResult" | "h16.sampling.compiledResult" | "h16.sampling.cancelledResult" | "h16.sampling.replacedResult";
   params: Record<string, string | number>;
 };
 
-export function WarehouseSamplingSection({ packageId, actor }: { packageId: string; actor: Actor }) {
+function scanCode(value: unknown) {
+  return String(value ?? "").trim().toUpperCase().replace(/[-\s]/g, "");
+}
+
+function SamplingCandidatePicker({candidates,disabled,onSelectionChange}:{
+  candidates:Row[];disabled:boolean;onSelectionChange:()=>void;
+}) {
+  const {locale}=useLocale();
+  const [scanned,setScanned]=useState("");
+  const [chosen,setChosen]=useState<string[]>([]);
+  const [note,setNote]=useState<"h16.sampling.scanMiss"|"h16.sampling.scanDuplicate"|"h16.sampling.selectionCap">();
+  const activeSelected=chosen.filter(id=>candidates.some(candidate=>candidate.id===id));
+  const remaining=candidates.filter(candidate=>!activeSelected.includes(candidate.id));
+  function pick(id:string) {
+    if (disabled) return;
+    if (activeSelected.includes(id)) {setNote("h16.sampling.scanDuplicate");return;}
+    if (activeSelected.length>=500) {setNote("h16.sampling.selectionCap");return;}
+    if (!candidates.some(candidate=>candidate.id===id)) {setNote("h16.sampling.scanMiss");return;}
+    setChosen([...activeSelected,id]);setNote(undefined);setScanned("");onSelectionChange();
+  }
+  function acceptScan() {
+    const normalized=scanCode(scanned);
+    const matched=normalized ? candidates.filter(candidate=>scanCode(candidate.code)===normalized) : [];
+    if (matched.length!==1) {setNote("h16.sampling.scanMiss");return;}
+    pick(matched[0]!.id);
+  }
+  return <fieldset className="card" disabled={disabled}>
+    <legend>{t(locale,"h16.sampling.candidateSelection")}</legend>
+    <p className="small">{t(locale,"h16.sampling.selectedCandidateCount",{selected:activeSelected.length,count:candidates.length})}</p>
+    {candidates.length?<>
+      <div className="actions flexwrap">
+        <label>{t(locale,"h16.sampling.scanCode")}
+          <input value={scanned} onChange={event=>{setScanned(event.target.value);setNote(undefined);}}
+            autoComplete="off" maxLength={80} onKeyDown={event=>{
+              if(event.key==="Enter"){event.preventDefault();acceptScan();}
+            }} />
+        </label>
+        <button className="button sm" type="button" onClick={acceptScan}>{t(locale,"h16.sampling.addScan")}</button>
+        <label>{t(locale,"h16.sampling.chooseCandidate")}
+          <select value="" onChange={event=>{if(event.target.value)pick(event.target.value);}}>
+            <option value="">{t(locale,"h16.sampling.chooseCandidate")}</option>
+            {remaining.map(candidate=><option key={candidate.id} value={candidate.id}>
+              {candidate.code} · {candidate.package_code ?? "—"} · {candidate.sku_key}
+            </option>)}
+          </select>
+        </label>
+      </div>
+      {note && <div role="alert" className="notice warning">{t(locale,note)}</div>}
+      {chosen.length!==activeSelected.length && <p role="status">{t(locale,"h16.sampling.removedUnavailable")}</p>}
+      <div className="actions flexwrap">{activeSelected.map(id=>{
+        const candidate=candidates.find(entry=>entry.id===id)!;
+        return <div key={id}>
+          <input type="hidden" name="designated_item_id" value={id} />
+          <button type="button" className="button sm" onClick={()=>{setChosen(current=>current.filter(value=>value!==id));onSelectionChange();}}
+            aria-label={t(locale,"h16.sampling.removeCandidate",{code:candidate.code})}>
+            <bdi translate="no">{candidate.code}</bdi> ×
+          </button>
+        </div>;
+      })}</div>
+    </>:<Empty>{t(locale,"h16.sampling.noCandidates")}</Empty>}
+  </fieldset>;
+}
+
+function SkuAllocationFields({line}:{line:Row}) {
+  const {locale}=useLocale();
+  const candidates:Row[]=line.eligible_candidates ?? [];
+  const summaries:Row[]=line.sku_breakdown ?? [];
+  const available=new Map<string,number>();
+  for (const row of candidates) {
+    const sku=String(row.sku_key);
+    available.set(sku,(available.get(sku)??0)+1);
+  }
+  const keys=new Set([...summaries.map(row=>String(row.sku_key)),...available.keys()]);
+  return <fieldset className="card">
+    <legend>{t(locale,"h16.sampling.skuFields")}</legend>
+    {keys.size ? <div className="fields two">{[...keys].map(key=>{
+      const summary=summaries.find(row=>row.sku_key===key);
+      const count=available.get(key)??0;
+      return <div key={key}>
+        <label><bdi translate="no">{key}</bdi> · {t(locale,"h16.sampling.skuFieldQty")}
+          <input name={`sku_qty_${key}`} type="number" min={0} max={Math.min(count,500)} step={1} disabled={count===0} />
+        </label>
+        <p className="small">{t(locale,"h16.sampling.skuFieldCounts",{
+          available:count, selected:summary?.selected??0, custody:summary?.uninspected??0,
+        })}</p>
+      </div>;
+    })}</div>:<Empty>{t(locale,"h16.sampling.noCandidates")}</Empty>}
+  </fieldset>;
+}
+
+const replacementReasons = {
+  damaged:"h16.sampling.replaceDamaged",
+  lost:"h16.sampling.replaceLost",
+  uninspectable:"h16.sampling.replaceUninspectable",
+  wrong_item:"h16.sampling.replaceWrong",
+} as const;
+
+function SamplingPlanMaintenance({plan,line,actor,current,onChange}:{plan:Row;line:Row;actor:Actor;current:boolean;
+  onChange:(notice:SamplingNotice)=>void}) {
+  const {locale}=useLocale();
+  const reportDenial=useReportAccessDenial();
+  const detail=useLoad(`/staff/sampling-plans/${plan.id}`,{clearOnDenied:true});
+  const [originalId,setOriginalId]=useState("");
+  const [expandScope,setExpandScope]=useState(false);
+  const canApprove=actor.roles.includes("warehouse_admin")||actor.roles.includes("super_admin");
+  const [replace,setReplace]=useState(false);
+  const [cancel,setCancel]=useState(false);
+  const format=(cause:unknown)=>samplingError(locale,cause,"write");
+  const loaded=detail.data;
+  const model=loaded && loaded.plan?.id===plan.id && loaded.plan.order_line_id===line.order_line_id ? loaded : undefined;
+  const ready=current&&!detail.error&&!detail.refreshing&&!!model;
+  useEffect(()=>{
+    if (detail.errorCause instanceof RequestError && detail.errorCause.status===401) reportDenial(detail.errorCause);
+  },[detail.errorCause,reportDenial]);
+  const originals:Row[]=(model?.items??[]).filter((item:Row)=>["selected_for_inspection","replacement_in"].includes(item.selection_role));
+  const original=originals.find(item=>item.warehouse_item_id===originalId);
+  const selectedSku=String(original?.sku_key??"").trim().toUpperCase();
+  const candidates:Row[]=(line.eligible_candidates??[]).filter((candidate:Row)=>!!original && candidate.id!==original.warehouse_item_id &&
+    (canApprove&&expandScope || (selectedSku!=="" && String(candidate.sku_key??"").trim().toUpperCase()===selectedSku)));
+  const status=model?.plan.status;
+  const writable=ready&&(status==="locked"||status==="compiled");
+  return <div className="card">
+    <h4>{t(locale,"h16.sampling.manageVersion",{version:plan.plan_version})}</h4>
+    {detail.refreshing && <p role="status">{t(locale,"h16.sampling.loading")}</p>}
+    {detail.error && <>
+      <ErrorBlock error={samplingError(locale,detail.errorCause,"read")} />
+      <button type="button" className="button sm" onClick={detail.reload}>{t(locale,"h16.sampling.reload")}</button>
+    </>}
+    {model && <>
+      <p className="small">{t(locale,canApprove?"h16.sampling.scopeForSupervisor":"h16.sampling.inScopeOnly")}</p>
+      <div className="actions flexwrap">
+        <button type="button" className="button sm" disabled={!writable} aria-expanded={replace}
+          onClick={()=>{setReplace(value=>!value);setCancel(false);}}>{t(locale,"h16.sampling.replace")}</button>
+        <button type="button" className="button sm" disabled={!writable} aria-expanded={cancel}
+          onClick={()=>{setCancel(value=>!value);setReplace(false);}}>{t(locale,"h16.sampling.cancel")}</button>
+      </div>
+      {replace && <Form idempotent disabled={!writable} submitDisabled={!original||!candidates.length}
+        label={t(locale,"h16.sampling.confirmReplacement")} formatError={format} run={async(f,key)=>{
+          const replacementId=text(f,"replacement_item_id");
+          if(!original||!candidates.some(candidate=>candidate.id===replacementId))throw new SamplingInputError("h16.sampling.replacementUnavailable");
+          const note=text(f,"reason_note").trim();
+          if(note.length<4)throw new SamplingInputError("h16.sampling.reasonRequired");
+          const response=await request(`/staff/sampling-plans/${plan.id}/replace`,"POST",{
+            original_item_id:original.warehouse_item_id,replacement_item_id:replacementId,
+            reason_code:text(f,"reason_code"),reason_note:note,
+            same_approved_scope:!expandScope,
+            ...(canApprove&&expandScope&&f.get("approve_scope_change")==="on"?{supervisor_approved_by:actor.id}:{}),
+          },key);
+          if(response?.plan?.id!==plan.id||!response?.replacements?.some((event:Row)=>
+            event.original_item_id===original.warehouse_item_id&&event.replacement_item_id===replacementId))throw new Error();
+          setReplace(false);setOriginalId("");setExpandScope(false);detail.reload();
+          onChange({key:"h16.sampling.replacedResult",params:{version:plan.plan_version}});
+        }}>
+        {canApprove && <label className="check">
+          <input type="checkbox" checked={expandScope} onChange={event=>setExpandScope(event.target.checked)} />
+          {t(locale,"h16.sampling.proposeSupervisor")}
+        </label>}
+        <div className="fields two">
+          <label>{t(locale,"h16.sampling.oldSample")}
+            <select value={originalId} onChange={event=>setOriginalId(event.target.value)} required>
+              <option value="">{t(locale,"h16.sampling.chooseCandidate")}</option>
+              {originals.map(item=><option key={item.warehouse_item_id} value={item.warehouse_item_id}>
+                {item.item_code} · {item.sku_key}
+              </option>)}
+            </select>
+          </label>
+          <Select key={`${originalId}:${expandScope}`} label={t(locale,"h16.sampling.newSample")} name="replacement_item_id"
+            choices={candidates.map(item=>({id:item.id,label:`${item.code} · ${item.package_code??"—"} · ${item.sku_key}`}))} />
+        </div>
+        {original&&!candidates.length&&<p role="status">{t(locale,"h16.sampling.replacementUnavailable")}</p>}
+        <Select label={t(locale,"h16.sampling.replacementReasonCode")} name="reason_code"
+          choices={Object.entries(replacementReasons).map(([id,key])=>({id,label:t(locale,key)}))} />
+        <label>{t(locale,"h16.sampling.replacementNote")}<textarea name="reason_note" minLength={4} maxLength={1000} required /></label>
+        {canApprove&&expandScope&&<label className="check">
+          <input type="checkbox" name="approve_scope_change" required />{t(locale,"h16.sampling.confirmSupervisor")}
+        </label>}
+      </Form>}
+      {cancel && <Form idempotent disabled={!writable} label={t(locale,"h16.sampling.confirmCancellation")} formatError={format} run={async(f,key)=>{
+        const reason=text(f,"reason").trim();
+        if(reason.length<4)throw new SamplingInputError("h16.sampling.reasonRequired");
+        const result=await request(`/staff/sampling-plans/${plan.id}/cancel`,"POST",{reason},key);
+        if(result?.plan?.id!==plan.id||result.plan.status!=="cancelled")throw new Error();
+        setCancel(false);detail.reload();
+        onChange({key:"h16.sampling.cancelledResult",params:{version:plan.plan_version}});
+      }}>
+        <label>{t(locale,"h16.sampling.cancellationReason")}<textarea name="reason" minLength={4} maxLength={1000} required /></label>
+      </Form>}
+      {(model.replacements??[]).length>0 && <Table
+        headers={[t(locale,"h16.sampling.oldSample"),t(locale,"h16.sampling.newSample"),t(locale,"h16.sampling.replacementNote")]}
+        rows={model.replacements.map((entry:Row)=>[
+          <bdi translate="no">{entry.original_item_code}</bdi>,<bdi translate="no">{entry.replacement_item_code}</bdi>,
+          <bdi translate="no">{entry.reason_note}</bdi>,
+        ])} />}
+    </>}
+  </div>;
+}
+
+export function WarehouseSamplingSection({ packageId, actor, receiptReadVersion }: {
+  packageId: string; actor: Actor; receiptReadVersion?: number;
+}) {
   const { locale } = useLocale();
   const [cartonTask, setCartonTask] = useState<Row | null>(null);
   const reportDenial = useReportAccessDenial();
-  const ctxLoad = useLoad(packageId ? `/staff/sampling-plans/context?package_id=${packageId}` : null, { clearOnDenied: true });
+  const ctxLoad = useLoad(packageId ? `/staff/sampling-plans/context?package_id=${packageId}` : null, { clearOnDenied: true, refreshKey: receiptReadVersion });
   useEffect(() => {
     const cause = ctxLoad.errorCause;
     if (cause instanceof RequestError && (cause.status === 401 || cause.status === 403)) reportDenial(cause);
   }, [ctxLoad.errorCause, reportDenial]);
   const [selectedOrderLineId, setSelectedOrderLineId] = useState("");
   const [mode, setMode] = useState("lock");
-  const [previewData, setPreviewData] = useState<Row | null>(null);
+  const [method, setMethod] = useState("full");
+  const [previewRead, setPreviewRead] = useState<{scope:string;data:Row}|null>(null);
+  const [criteriaVersion,setCriteriaVersion]=useState(0);
+  const invalidatePreview=()=>setCriteriaVersion(version=>version+1);
   const [reconcileData, setReconcileData] = useState<Row | null>(null);
   const [reconcileDenied, setReconcileDenied] = useState<string | null>(null);
   const reconcileRequest = useRef(0);
   const [samplingMsg, setSamplingMsg] = useState<SamplingNotice | null>(null);
+  const [maintenancePlan,setMaintenancePlan]=useState<string|null>(null);
   const [videoHold,setVideoHold] = useState<{plan:string;task?:string;review?:Row}|null>(null);
   const current = !!ctxLoad.data && !ctxLoad.refreshing && !ctxLoad.error && !ctxLoad.denied && !ctxLoad.interrupted;
   const canReview = current && actor.roles.some(r=>r==="warehouse_admin" || r==="super_admin");
   const canWrite = actor.roles.some((r) => ["receiver", "warehouse_admin", "super_admin"].includes(r));
   const lines: Row[] = ctxLoad.denied ? [] : (ctxLoad.data as Row | undefined)?.lines ?? [];
   const activeLine = lines.find((l) => l.order_line_id === selectedOrderLineId) ?? lines[0] ?? null;
+  const previewScope=JSON.stringify([packageId,activeLine?.order_line_id,receiptReadVersion,ctxLoad.loadedVersion,
+    criteriaVersion,method,mode]);
+  const previewData=current&&previewRead?.scope===previewScope?previewRead.data:null;
+  const maintainedPlan:Row|undefined=activeLine?.plans?.find((plan:Row)=>plan.id===maintenancePlan);
   const label = (keys: Record<string, string>, value: string) =>
     t(locale, Object.hasOwn(keys, value) ? keys[value]! : "h16.unknown");
   const moduleLabel = (code: string) => code === "base_inspection" ? t(locale, "h16.sampling.base") : code;
@@ -185,6 +393,7 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
                 <span>{ln.expected_inbound_qty} / {ln.arrived_physical_qty} / <strong>{ln.identified_ready_qty}</strong></span>
                 {ln.unidentified_pending_qty > 0 && <small>{t(locale, "h16.sampling.identifyPending", { count: ln.unidentified_pending_qty })}</small>}
                 {ln.unverified_readback_qty > 0 && <small>{t(locale, "h16.sampling.readbackPending", { count: ln.unverified_readback_qty })}</small>}
+                {ln.receiving_review_pending_qty > 0 && <small>{t(locale,"h16.sampling.receivingReviewCounts",{count:ln.receiving_review_pending_qty})}</small>}
               </div>,
               <strong>{ln.purchased_base_inspection_qty}</strong>,
               ln.module_coverages?.length > 0
@@ -202,9 +411,11 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
                   disabled={!current}
                   onClick={() => {
                     setSelectedOrderLineId(String(ln.order_line_id));
+                    setMethod("full");
+                    setMaintenancePlan(null);
                     setVideoHold(null);
                     setSamplingMsg(null);
-                    setPreviewData(null);
+                    setPreviewRead(null);
                     setCartonTask(null);
                   }}
                 >
@@ -249,22 +460,37 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
             </Form>}
           {activeLine && canWrite && (
             <div className="grid cols2" style={{ marginTop: 14, alignItems: "start" }}>
+              <div onChange={invalidatePreview}>
               <Form
+                key={activeLine.order_line_id}
                 label={t(locale, mode === "preview" ? "h16.sampling.runPreview" : "h16.sampling.runLock", { order: activeLine.order_public_no })}
                 disabled={!current}
                 clearErrorKey={mode === "preview" ? 1 : 0}
                 formatError={mode === "preview" ? formatReadError : formatWriteError}
                 run={async (f) => {
                   setSamplingMsg(null);
-                  setPreviewData(null);
+                  setPreviewRead(null);
                   const actionMode = text(f, "action_mode") || "lock";
                   const method = text(f, "selection_method") || "full";
                   const seed = text(f, "selection_seed").trim();
                   const targetQtyStr = text(f, "target_qty").trim();
                   const pctStr = text(f, "percentage").trim();
                   const allowPartial = f.get("allow_partial_batch") === "on";
-                  const rawSkuAlloc = text(f, "sku_allocations_json").trim();
-                  const designatedStr = text(f, "designated_item_ids").trim();
+                  const candidates: Row[] = activeLine.eligible_candidates ?? [];
+                  const candidateIds = new Set(candidates.map(candidate => String(candidate.id)));
+                  const designatedIds = f.getAll("designated_item_id").map(String);
+                  const skuKeys = [...new Set(candidates.map(candidate => String(candidate.sku_key)))];
+                  const skuAllocations = skuKeys.flatMap(sku_key => {
+                    const quantity = text(f, `sku_qty_${sku_key}`);
+                    return quantity === "" ? [] : [{ sku_key, qty: Number(quantity) }];
+                  });
+                  if (method === "designated_samples" && (!designatedIds.length ||
+                    designatedIds.some(id => !candidateIds.has(id)))) throw new SamplingInputError("h16.sampling.selectAtLeastOne");
+                  if (method === "per_sku" && (!skuAllocations.some(entry => entry.qty > 0) ||
+                    skuAllocations.some(entry => !Number.isSafeInteger(entry.qty) || entry.qty < 0 ||
+                      entry.qty > candidates.filter(candidate => String(candidate.sku_key) === entry.sku_key).length))) {
+                    throw new SamplingInputError("h16.sampling.invalidSkuAllocation");
+                  }
                   const payload: Record<string, any> = {
                     order_id: activeLine.order_id,
                     order_line_id: activeLine.order_line_id,
@@ -276,20 +502,12 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
                     ...(targetQtyStr ? { target_qty: Number(targetQtyStr) } : {}),
                     ...(pctStr ? { percentage: Number(pctStr) } : {}),
                   };
-                  if (rawSkuAlloc) {
-                    payload.sku_allocations = JSON.parse(rawSkuAlloc);
-                  }
-                  if (designatedStr) {
-                    payload.designated_item_ids = designatedStr.split(/[\s,]+/).filter(Boolean);
-                  }
+                  if (method === "per_sku") payload.sku_allocations = skuAllocations;
+                  if (method === "designated_samples") payload.designated_item_ids = designatedIds;
                   if (actionMode === "preview") {
                     const prev = (await request("/staff/sampling-plans/preview", "POST", payload)) as Row;
                     if (prev.order_line_id !== activeLine.order_line_id || prev.preview !== true) throw new Error();
-                    setPreviewData(prev);
-                    setSamplingMsg({
-                      key: "h16.sampling.previewed",
-                      params: { selected: prev.selected_qty, custody: prev.uninspected_qty },
-                    });
+                    setPreviewRead({scope:previewScope,data:prev});
                   } else {
                     const locked = (await request("/staff/sampling-plans/lock", "POST", payload)) as Row;
                     if (locked?.plan?.order_line_id !== activeLine.order_line_id || locked.plan.status !== "locked") throw new Error();
@@ -308,26 +526,31 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
                       <option value="preview">{t(locale, "h16.sampling.preview")}</option>
                     </select>
                   </label>
-                  <Select
-                    name="selection_method"
-                    label={t(locale, "h16.sampling.method")}
-                    value="full"
-                    choices={Object.entries(methods).map(([id, key]) => ({ id, label: t(locale, key) }))}
-                  />
+                  <label>{t(locale, "h16.sampling.method")}
+                    <select name="selection_method" value={method} onChange={event => {
+                      setMethod(event.target.value);
+                      setSamplingMsg(null);
+                      setPreviewRead(null);
+                    }}>
+                      {Object.entries(methods).map(([id,key]) => <option value={id} key={id}>{t(locale,key)}</option>)}
+                    </select>
+                  </label>
                 </div>
                 <div className="fields three">
                   <Field name="target_qty" label={t(locale, "h16.sampling.target")} type="number" min={1} required={false} />
                   <Field name="percentage" label={t(locale, "h16.sampling.pct")} type="number" min={1} max={100} required={false} />
                   <Field name="selection_seed" label={t(locale, "h16.sampling.seed")} required={false} />
                 </div>
-                <Field name="sku_allocations_json" label={t(locale, "h16.sampling.skuJson", { example: '[{"sku_key":"BLK-S","qty":5}]' })} required={false} />
-                <Field name="designated_item_ids" label={t(locale, "h16.sampling.itemIds")} required={false} />
+                {method === "designated_samples" && <SamplingCandidatePicker candidates={activeLine.eligible_candidates ?? []}
+                  disabled={!current} onSelectionChange={invalidatePreview} />}
+                {method === "per_sku" && <SkuAllocationFields line={activeLine} />}
                 <label className="check" style={{ marginBottom: 8 }}>
                   <input type="checkbox" name="allow_partial_batch" /> {t(locale, "h16.sampling.partial")}
                 </label>
                 {(activeLine.service_type === "compare" || activeLine.service_type === "reference_match") &&
                   <p className="small">{t(locale, "h16.sampling.completeGroup")}</p>}
               </Form>
+              </div>
 
               <div className="panel" style={{ margin: 0 }}>
                 <h3>{t(locale, "h16.sampling.versions", { count: activeLine.plans?.length ?? 0 })}</h3>
@@ -389,35 +612,25 @@ export function WarehouseSamplingSection({ packageId, actor }: { packageId: stri
                             setVideoHold({plan:p.id,review:result.paid_scope_review});
                             ctxLoad.reload();
                           }}>{t(locale, "h16.sampling.escalate")}</Action>}
-                        {(p.status === "locked" || p.status === "compiled") && (
-                          <Action
-                            sm
-                            disabled={!current}
-                            formatError={formatWriteError}
-                            run={async () => {
-                              setSamplingMsg(null);
-                              const result = await request(`/staff/sampling-plans/${p.id}/cancel`, "POST", {
-                                reason: "仓库主管撤销未开始选样计划",
-                              });
-                              if (result?.plan?.id !== p.id || result.plan.status !== "cancelled") throw new Error();
-                              setSamplingMsg({ key: "h16.sampling.cancelledResult", params: { version: p.plan_version } });
-                              setVideoHold(null);
-                              ctxLoad.reload();
-                            }}
-                          >
-                            {t(locale, "h16.sampling.cancel")}
-                          </Action>
-                        )}
+                        <button type="button" className="button sm" disabled={!current} aria-expanded={maintenancePlan===p.id}
+                          onClick={()=>setMaintenancePlan(open=>open===p.id?null:p.id)}>
+                          {t(locale,"h16.sampling.planOperations")}
+                        </button>
                       </div>,
                     ])}
                   />
                 )}
+                {maintainedPlan && <SamplingPlanMaintenance key={maintainedPlan.id}
+                  plan={maintainedPlan} line={activeLine} actor={actor} current={current}
+                  onChange={notice=>{setSamplingMsg(notice);setVideoHold(null);ctxLoad.reload();}} />}
               </div>
             </div>
           )}
 
+          {current&&mode==="preview"&&previewRead&&!previewData&&<p role="status">{t(locale,"h16.sampling.previewOutdated")}</p>}
           {previewData && previewData.order_line_id === activeLine?.order_line_id && (
             <StatusBanner tone="info" title={t(locale, "h16.sampling.previewTitle")}>
+              <p role="status">{t(locale,"h16.sampling.previewed",{selected:previewData.selected_qty,custody:previewData.uninspected_qty})}</p>
               {t(locale, "h16.sampling.proposed")}{" "}
               {previewData.selected_items?.map((i: Row) => {
                 const groups = i.functional_test_groups?.length

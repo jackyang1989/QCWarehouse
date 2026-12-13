@@ -559,6 +559,59 @@ export async function cleanupStaleMediaUploads(db: DB) {
   return { cleaned: rows.length, media_ids: rows.map(r => r.id) };
 }
 
+type ReceivingPhoto = { id: string; kind: "label_photo"; sha256: string; status: "ready" };
+type ReceivingPhotoScope = { orderId: string; exceptionId?: string; ticketId?: string };
+
+// Membership and a label_photo kind alone never publish a warehouse image.
+// Recheck this exact publication for the order DTO, URL issue and every read.
+async function receivingPublication(
+  db: DB,
+  orgId: string,
+  scope: ReceivingPhotoScope | { mediaId: string; packageId: string },
+): Promise<ReceivingPhoto[]> {
+  const target = "mediaId" in scope
+    ? { where: "m.id=$2 AND p.id=$3", values: [scope.mediaId, scope.packageId] }
+    : {
+        where: "re.order_id=$2 AND ($3::uuid IS NULL OR re.id=$3) AND ($4::uuid IS NULL OR t.id=$4)",
+        values: [scope.orderId, scope.exceptionId ?? null, scope.ticketId ?? null],
+      };
+  return (await db.query<ReceivingPhoto>(
+    `SELECT m.id, m.kind, m.sha256, m.status
+     FROM receiving_exceptions re
+     JOIN orders o ON o.id=re.order_id AND o.org_id=re.org_id
+     JOIN packages p ON p.id=re.package_id AND p.org_id=re.org_id
+     JOIN tickets t ON t.id=re.ticket_id AND t.org_id=re.org_id AND t.order_id=o.id
+     JOIN media_assets m ON m.id=ANY(re.evidence_media_ids) AND m.org_id=re.org_id AND m.package_id=p.id
+     WHERE re.org_id=$1 AND ${target.where}
+       AND re.status<>'quarantined' AND re.exception_type<>'unmatched_parcel'
+       AND p.state NOT IN ('unmatched','quarantined')
+       AND t.category='receipt_mismatch' AND t.details->>'package_id'=p.id::text
+       AND m.kind='label_photo' AND m.status='ready' AND m.mime='image/jpeg'
+       AND m.uploaded_by=re.created_by AND (m.order_id IS NULL OR m.order_id=o.id)
+       AND (m.item_id IS NULL OR m.item_id=re.item_id)
+       AND (re.item_id IS NULL OR EXISTS (
+         SELECT 1 FROM warehouse_items wi WHERE wi.id=re.item_id AND wi.package_id=p.id AND wi.org_id=re.org_id
+       ))
+       AND m.task_id IS NULL AND m.result_id IS NULL AND m.point_code IS NULL AND m.shot_code IS NULL
+       AND m.shipment_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM outbound_attachment_scopes s WHERE s.media_id=m.id)
+       AND NOT EXISTS (SELECT 1 FROM package_claims c WHERE m.id=ANY(c.evidence_ids))
+       AND EXISTS (
+         SELECT 1 FROM ticket_events e WHERE e.ticket_id=t.id AND e.actor_type='staff'
+           AND e.kind='message' AND e.visibility='public' AND m.id=ANY(e.media_ids)
+       )
+     GROUP BY m.id
+     ORDER BY min(array_position(re.evidence_media_ids,m.id)), m.id`,
+    [orgId, ...target.values],
+  )).rows;
+}
+
+export async function publishedReceivingPhotos(db: DB, actor: Actor, scope: ReceivingPhotoScope) {
+  const orgId = organization(actor);
+  if (!scope.exceptionId && !scope.ticketId) return [];
+  return receivingPublication(db, orgId, scope);
+}
+
 export async function authorizeMediaRead(db: DB, actor: Actor, id: string) {
   const m = await one<{
     id: string;
@@ -661,6 +714,12 @@ export async function authorizeMediaRead(db: DB, actor: Actor, id: string) {
   }
   if (actor.kind === "customer") {
     const org = organization(actor);
+    if (m.kind === "label_photo") {
+      guard(m.org_id === org && m.package_id, "NOT_FOUND", "Photo not found.", 404);
+      const visible = await receivingPublication(db, org, {mediaId: id, packageId: m.package_id});
+      guard(visible.length, "NOT_FOUND", "Photo not found.", 404);
+      return m;
+    }
     if (m.kind === "attachment" && m.org_id === org) {
       if (m.uploaded_by === actor.id) {
         return m;
@@ -737,6 +796,17 @@ export async function authorizeMediaRead(db: DB, actor: Actor, id: string) {
     );
   } else {
     role(actor, "receiver", "warehouse_admin", "inspector", "reviewer", "support", "finance", "super_admin");
+    if(m.kind==="label_photo" && m.package_id && !m.shipment_id) {
+      const scope=await resolveScopedWarehouses(db,actor);
+      if(scope!==null) {
+        // Detaching evidence from a public event or exception does not detach
+        // the original intake media from its warehouse or expand staff access.
+        const {rows:[parcel]}=await db.query<{warehouse_id:string|null}>(`
+          SELECT COALESCE(p.warehouse_id,sl.warehouse_id) AS warehouse_id FROM packages p
+          LEFT JOIN storage_locations sl ON sl.id=p.location_id WHERE p.id=$1`,[m.package_id]);
+        guard(parcel?.warehouse_id && scope.includes(parcel.warehouse_id),"NOT_FOUND","Photo not found.",404);
+      }
+    }
     const claimProof =
       m.kind === "attachment" &&
       actor.roles.some(r => ["support", "super_admin"].includes(r)) &&

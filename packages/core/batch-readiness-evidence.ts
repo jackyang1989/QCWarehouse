@@ -54,13 +54,31 @@ export function verifiedBatchReadiness(evidence: BatchReadinessEvidence): Date |
   return new Date(Math.max(paid, locked, delivery, physical.getTime()));
 }
 
+export async function needsMislabelRecovery(db: DB, itemId: string): Promise<boolean> {
+  const {rows:[row]}=await db.query<{needed:boolean}>(`
+    SELECT EXISTS(SELECT 1 FROM receiving_exceptions
+      WHERE item_id=$1 AND exception_type='mislabelled_item' AND scope_level='item_level' AND status<>'resolved') AS needed`,
+    [itemId]);
+  return row?.needed===true;
+}
+
 // Call only after the warehouse command has verified the current label.
-export async function recordVerifiedLabelReadback(db: DB, itemId: string, actorId: string, jobId: string | null) {
-  const {rows:[latest]} = await db.query<{job_id:string;status:string;job_status:string}>(`
-    SELECT li.job_id,li.status,j.status AS job_status
+export async function recordVerifiedLabelReadback(db: DB, itemId: string, actorId: string, jobId: string | null, scannedSerial?: string) {
+  const {rows:[latest]} = await db.query<{job_id:string;status:string;job_status:string;label_serial:string;printed_after_exception:boolean;recovery_qr:boolean}>(`
+    SELECT li.job_id,li.status,j.status AS job_status,li.label_serial,
+      (li.rendered_fields->>'qr_payload'=li.label_serial) AS recovery_qr,
+      NOT EXISTS(SELECT 1 FROM receiving_exceptions ex WHERE ex.item_id=$1
+        AND ex.exception_type='mislabelled_item' AND ex.scope_level='item_level' AND ex.status<>'resolved'
+        AND li.created_at<=ex.created_at) AS printed_after_exception
     FROM label_print_job_items li JOIN label_print_jobs j ON j.id=li.job_id AND NOT j.is_test
     WHERE li.target_type='item' AND li.target_id=$1
     ORDER BY li.created_at DESC,li.id DESC LIMIT 1`, [itemId]);
+  if (await needsMislabelRecovery(db,itemId)) {
+    guard(latest?.printed_after_exception && latest.recovery_qr && latest.job_id===jobId &&
+      latest.label_serial.toUpperCase()===scannedSerial?.trim().toUpperCase(),
+      "MISLABEL_REPRINT_READBACK_REQUIRED",
+      "Print a replacement sticker and use the print job to scan its unique QR before resolving the exception.",409);
+  }
   // A never-printed legacy item can still use its verified identity code.
   // Once printed, a voided/superseded/still-unprinted sticker is not evidence.
   guard(latest

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useLocale } from "./i18n-client";
 import { linkedMismatch, missingComparisonPosition } from "./order-action-targets";
 import { useState } from "react";
-import { Empty, ErrorBlock, Field, Form, Panel, request, Select, stamp, Tag, text, useLoad, type Row } from "./ui";
+import { Empty, ErrorBlock, Field, Form, MediaButton, Panel, request, Select, stamp, Tag, text, useLoad, type Row } from "./ui";
 import { StatusBanner } from "./admin-labels";
 
 const exceptionLabels:Record<string,[string,string]>={
@@ -22,7 +22,7 @@ const exceptionLabels:Record<string,[string,string]>={
 };
 
 export function CustomerOrderExceptionDetail({ orderRef, exceptionId }: { orderRef: string; exceptionId: string }) {
-  const { data, error, reload } = useLoad(`/orders/${encodeURIComponent(orderRef)}/exceptions/${encodeURIComponent(exceptionId)}`);
+  const { data, error, reload } = useLoad(`/orders/${encodeURIComponent(orderRef)}/exceptions/${encodeURIComponent(exceptionId)}`, {clearOnDenied: true});
   const zh=useLocale().locale==="zh-CN";
   const copy=(en:string,cn:string)=>zh?cn:en;
   const label=(code:string)=>exceptionLabels[code]?.[zh?1:0]??copy("See details","查看详情");
@@ -41,7 +41,17 @@ export function CustomerOrderExceptionDetail({ orderRef, exceptionId }: { orderR
   const order = detail.order as Row;
   const exc = detail.exception as Row;
   const blocks: Row[] = (detail.order_blocks ?? []).filter((b:Row)=>!b.resolved_at);
-  const media: Row[] = detail.evidence_media ?? [];
+  // Only the order-scoped publication DTO can power the viewer. A raw
+  // evidence ID in a ticket, note or legacy parcel summary is not a grant.
+  const exactOrder = !!order.id && exc.order_id === order.id &&
+    (order.public_no === orderRef || order.id === orderRef.toLowerCase()) &&
+    exc.id === exceptionId.toLowerCase() && (detail.kind === "receiving_exception" || detail.kind === "ticket");
+  const media: Row[] = Array.isArray(detail.evidence_media) ? detail.evidence_media : [];
+  const photoIds: string[] = exactOrder ? media
+    .filter(m => m.kind === "label_photo" && m.status === "ready")
+    .map(m => m.id) : [];
+  const otherEvidence = media.filter(m => m.kind !== "label_photo");
+  const evidenceCount = photoIds.length + otherEvidence.length;
 
   return (
     <>
@@ -92,15 +102,23 @@ export function CustomerOrderExceptionDetail({ orderRef, exceptionId }: { orderR
             <ul>{blocks.map(b=><li key={b.id}><Tag tone="red">{label(b.reason)}</Tag> {stamp(b.opened_at)}</li>)}</ul>
           )}
 
-          <h3>{copy("Warehouse evidence","仓库凭证")} ({media.length})</h3>
-          {media.length === 0 ? (
-            <Empty>{copy("No warehouse photos attached.","此异常未附仓库照片。")}</Empty>
-          ) : (
+          <h3>{copy("Warehouse evidence","仓库凭证")} ({evidenceCount})</h3>
+          {!evidenceCount && (
+            <Empty>{copy("No warehouse evidence has been shared for this discrepancy.","此异常暂无已向您公开的仓库凭证。")}</Empty>
+          )}
+          {photoIds.length > 0 && (
+            <MediaButton
+              key={[order.id, exc.id, ...photoIds].join(":")}
+              ids={photoIds}
+              sm={false}
+              labels={photoIds.map((_, i) => copy(`Receiving photo ${i + 1}`, `收货现场照片 ${i + 1}`))}
+              label={copy(`View receiving photos (${photoIds.length})`, `查看收货现场照片（${photoIds.length}）`)}
+            />
+          )}
+          {otherEvidence.length > 0 && (
             <ul>
-              {media.map((m) => (
-                <li key={m.id} className="code">
-                  {label(m.kind)} · {m.sha256.slice(0, 12)}… ({label(m.status)})
-                </li>
+              {otherEvidence.map(m => (
+                <li key={m.id}>{label(m.kind)} · {label(m.status)}</li>
               ))}
             </ul>
           )}

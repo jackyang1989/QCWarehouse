@@ -1155,6 +1155,20 @@ test("T43-3: Audited replacement, SQLSTATE 55000 immutability, expired calibrati
     409,
   );
   assert.equal(cancelStartedErr.body.error.code, "SAMPLING_PLAN_ALREADY_STARTED");
+
+  // A real authenticated supervisor can record their own explicit approval
+  // on the other READY task. The already-started task is not changed.
+  const approval=await adminClient.fetch(`/staff/sampling-plans/${plan2Id}/replace`, {
+    original_item_id:recv.identifiedIds[1]!, replacement_item_id:recv.identifiedIds[3]!,
+    reason_code:"damaged",reason_note:"Supervisor inspected the damaged carton and approved its spare",
+    same_approved_scope:false,supervisor_approved_by:adminId,
+  }, "POST", 200);
+  const approved=approval.body.replacements.find((entry:{replacement_item_id:string})=>entry.replacement_item_id===recv.identifiedIds[3]);
+  assert.equal(approved.supervisor_approved_by,adminId);
+  assert.equal(approved.created_by,adminId);
+  assert.equal(approved.customer_approved_by,null);
+  assert.equal(Number(approved.fee_delta_cents),0);
+  assert.equal((await pool.query("SELECT state FROM inspection_tasks WHERE id=$1",[repTaskId])).rows[0].state,"IN_PROGRESS");
 });
 
 test("T43-4 (PUB-11 task segment): Manual quote -> claim -> demo payment -> receive/identify -> lock/compile -> scope reconciliation", async () => {
@@ -1404,6 +1418,10 @@ test("T43-5 (AT-14 / AT-30 / PAGE-C08 / WH Scope): Shadow bag category zero-code
   const excPageA = await customerAClient.fetch(`/orders/${bagPublicNo}/exceptions/${excCreated.body.id}`);
   assert.equal(excPageA.body.order.public_no, bagPublicNo);
   assert.equal(excPageA.body.exception.exception_type, "damaged_item");
+  assert.equal(excPageA.body.exception.order_id,bagOrderId);
+  assert(!Object.hasOwn(excPageA.body.exception,"resolution_note"));
+  assert(!Object.hasOwn(excPageA.body.exception,"resolved_by"));
+  assert(!Object.hasOwn(excPageA.body.exception,"ticket_details"));
   await customerBClient.fetch(`/orders/${bagPublicNo}/exceptions/${excCreated.body.id}`, undefined, "GET", 404);
 
   // Bilingual i18n errors, route resolution & exact adminTabs parity
@@ -1579,6 +1597,29 @@ test("T43-6: Audit P1/P2 regression locks (compiled cancel cleanup, pre-unpack W
   ).rowCount;
   assert.equal(activeLinksAfterCancel, 0, "Cancelling a compiled full-batch plan MUST unlink deferred order_line_item_links");
 
+  const caseRoute=`/staff/receiving/packages/${pkgPre.body.id}/exceptions`;
+  async function reportOpenDamage() {
+    const {rows:[state]}=await pool.query("SELECT revision FROM packages WHERE id=$1",[pkgPre.body.id]);
+    const {body:report}=await receiverA.fetch(caseRoute,{
+      revision:state.revision,exception_type:"damaged_item",scope_level:"item_level",item_id:items[0]!.id,
+      order_line_id:lineId,note:"Observed damage during receiving review; set the affected item aside.",
+    },"POST",201);
+    return report;
+  }
+  async function closeDamage(id:string) {
+    await receiverA.fetch(`/staff/receiving/exceptions/${id}/resolve`,{
+      note:"Verified the sample remains inspectable and documented the observed damage.",
+      resolve_order_blocks:false,
+    },"POST",200);
+  }
+  const intakeHold=await reportOpenDamage();
+  const {body:heldContext}=await receiverA.fetch(`/staff/sampling-plans/context?package_id=${pkgPre.body.id}`);
+  const heldLine=heldContext.lines.find((line:{order_line_id:string})=>line.order_line_id===lineId);
+  assert.equal(heldLine.receiving_review_pending_qty,1);
+  assert(!heldLine.eligible_candidates.some((sample:{id:string})=>sample.id===items[0]!.id));
+  assert(heldLine.eligible_candidates.some((sample:{id:string})=>sample.id===items[1]!.id));
+  await closeDamage(intakeHold.id);
+
   // 3) Re-lock & compile partial batch 1 (items[0], items[1]) -> uses the 1 measurement quota!
   const p1 = await receiverA.fetch(
     "/staff/sampling-plans/lock",
@@ -1593,7 +1634,22 @@ test("T43-6: Audit P1/P2 regression locks (compiled cancel cleanup, pre-unpack W
     "POST",
     201,
   );
+  const afterLockHold=await reportOpenDamage();
+  const blockedCompile=await receiverA.fetch(`/staff/sampling-plans/${p1.body.plan.id}/compile`,{},"POST",409);
+  assert.equal(blockedCompile.body.error.code,"RECEIVING_EXCEPTION_REVIEW_REQUIRED");
+  assert.equal((await pool.query("SELECT id FROM compiled_task_batches WHERE plan_version_id=$1",[p1.body.plan.id])).rowCount,0);
+  await closeDamage(afterLockHold.id);
   await receiverA.fetch(`/staff/sampling-plans/${p1.body.plan.id}/compile`, {}, "POST", 200);
+  const compiledHold=await reportOpenDamage();
+  const {rows:[pending]}=await pool.query(`
+    SELECT t.id,t.revision FROM inspection_tasks t JOIN order_line_item_links link ON link.id=t.assignment_id
+    WHERE t.sampling_plan_version_id=$1 AND link.item_id=$2 AND t.state='READY'`,[p1.body.plan.id,items[0]!.id]);
+  assert(pending,"The affected item must have a real queued inspection before the new exception");
+  const blockedStart=await inspectorA.fetch(`/staff/inspection-tasks/${pending.id}/start`,
+    {revision:pending.revision},"POST",409);
+  assert.equal(blockedStart.body.error.code,"RECEIVING_EXCEPTION_REVIEW_REQUIRED");
+  assert.equal((await pool.query("SELECT state FROM inspection_tasks WHERE id=$1",[pending.id])).rows[0].state,"READY");
+  await closeDamage(compiledHold.id);
 
   // Cross-SKU replacement MUST fail 409 REPLACEMENT_OUT_OF_SCOPE even if same_approved_scope: true is passed!
   const crossSkuRepErr = await receiverA.fetch(

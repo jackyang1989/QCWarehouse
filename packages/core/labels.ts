@@ -487,7 +487,7 @@ export async function renderLabelPng(
   code: string,
   targetType: "package" | "item" | "location",
   size: LabelSize = "standard_80x50",
-  options: { labelTitle?: string; testBanner?: boolean } = {}
+  options: { labelTitle?: string; testBanner?: boolean; qrPayload?: string } = {}
 ): Promise<Buffer> {
   const baseDims =
     size === "compact_50x30"
@@ -498,7 +498,7 @@ export async function renderLabelPng(
 
   const cleanCode = code.trim();
   guard(cleanCode.length >= 1 && cleanCode.length <= 48, "LABEL_CODE_INVALID", "Warehouse label code must be 1..48 characters.", 422);
-  const qr = encodeQrMatrix(cleanCode);
+  const qr = encodeQrMatrix(options.qrPayload ?? cleanCode);
   const qrSize = qr.length;
   const barcode = encodeCode128B(cleanCode);
   const typeLabel =

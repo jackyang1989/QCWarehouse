@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import type { EnabledLocale } from "../packages/core/locale-contract";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useLocale } from "./locale-context";
 import { localizeErrorCode, t } from "../packages/core/i18n/messages";
 import {
@@ -800,10 +800,25 @@ function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedV
     (l) => !parcel.warehouse_id || !l.warehouse_id || String(l.warehouse_id) === String(parcel.warehouse_id),
   );
   const physicalUnits: Row[] = detail.physical_units ?? [];
+  const items: Row[] = detail.all_items ?? [];
+  const batchPhotos = useReceivingPhotos();
+  const [batchVersion, setBatchVersion] = useState(0);
+  const [batchMode, setBatchMode] = useState("same_scope_batch");
   const intakeContext: Row | undefined = detail.intake_context;
   const serviceGroups: Row[] = detail.service_groups ?? [];
   const exceptions: Row[] = detail.exceptions ?? [];
   const printJobs: Row[] = detail.print_jobs ?? [];
+  const [scanVersion, setScanVersion] = useState(0);
+  // The job picker is capped at 20 recent jobs. Keep a current older sticker selectable
+  // by its own parcel item, without exposing the QR value or claiming job-wide status.
+  const historicalJobs = new Map<string, Row>();
+  for (const row of items) {
+    if (row.package_id === parcel.id && row.active_print_job_id && row.active_print_job_item_id &&
+      !printJobs.some(job => job.id === row.active_print_job_id)) {
+      historicalJobs.set(row.active_print_job_id, row);
+    }
+  }
+  const staleJob = !!printJobId && !printJobs.some(job => job.id === printJobId) && !historicalJobs.has(printJobId);
 
   const allOrders: Row[] = intakeContext?.orders ?? [];
   const orderLineChoices = allOrders.flatMap((ord) => {
@@ -819,7 +834,7 @@ function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedV
       const expected = lines.reduce((sum, line) => sum + Number(line.expected_qty), 0);
       const identified = lines.reduce((sum, line) => sum + Number(line.identified_qty), 0);
       return {
-        id, lines,
+        id, lines, orderId: ord.id,
         label: `${ord.public_no} · ${first.product_name || first.sku_code || t(locale, "h16.orderLine")} · ${t(locale, "h16.lineCounts", {
           declared: expected, identified,
         })}`,
@@ -972,15 +987,18 @@ function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedV
 
           <div style={{ display: "grid", gap: 16 }}>
             <Panel
+              id="h16-identification"
               title={t(locale, "h16.identifyAndScan")}
               subtitle={t(locale, "h16.selection", { count: selectedItemIds.length })}
             >
               {canWrite && parcel.org_id && parcel.state !== "quarantined" ? (
                 <>
                   <Form
-                    formatError={formatError}
+                    idempotent
+                    disabled={blocked}
+                    formatError={error => receiptError(locale, error)}
                     label={t(locale, "h16.apply")}
-                    run={async (f) => {
+                    run={async (f, key) => {
                       setStatus(undefined);
                       if (selectedItemIds.length === 0) {
                         throw new IdentifyInputError("h16.chooseItems");
@@ -993,20 +1011,23 @@ function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedV
                         const value = text(f, key).trim();
                         return value ? [[key, value]] : [];
                       }));
-                      const photoFile = f.get("label_photo");
-                      const mediaIds: string[] = [];
-                      if (photoFile instanceof File && photoFile.size > 0) {
-                        try {
-                          mediaIds.push(await upload(photoFile, "label_photo"));
-                        } catch (error) {
-                          if (error instanceof RequestError) throw error;
-                          throw new IdentifyInputError("h16.uploadFailed");
-                        }
+                      const routing = mode === "wrong_item_exception" || mode === "uncommissioned_extra";
+                      const line = orderLineChoices.find(row => row.id === orderLineId);
+                      const group = serviceGroups.find(row => row.id === serviceGroupId);
+                      if (routing && note.length < 4) {
+                        throw new IdentifyInputError("error.RECEIVING_EXCEPTION_NOTE_REQUIRED");
                       }
+                      if (routing && ((orderLineId && !line) || (serviceGroupId && !group) ||
+                        (line && group && group.converted_order_id !== line.orderId))) {
+                        throw new IdentifyInputError("error.RECEIVING_EXCEPTION_SCOPE_MISMATCH");
+                      }
+                      const orderId = line?.orderId ?? group?.converted_order_id;
+                      const mediaIds = await batchPhotos.collect(f, key, "label_photo");
                       const res = (await request(`/staff/packages/${parcel.id}/identify`, "POST", {
                         revision: parcel.revision,
                         mode,
                         item_ids: selectedItemIds,
+                        ...(routing && orderId ? { order_id: orderId } : {}),
                         ...(orderLineId ? { order_line_id: orderLineId } : {}),
                         ...(serviceGroupId ? { service_group_id: serviceGroupId } : {}),
                         ...(Object.keys(observed).length ? { observed_attributes: observed } : {}),
@@ -1014,7 +1035,9 @@ function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedV
                         ...(mediaIds.length > 0 ? { evidence_media_ids: mediaIds } : {}),
                         require_label_readback: true,
                         auto_create_print_job: mode === "same_scope_batch" || mode === "single_item",
-                      })) as Row;
+                      }, key)) as Row;
+                      if (res.mode !== mode || !res.batch_id) throw new IdentifyInputError("h16.exceptionUnconfirmed");
+                      setBatchVersion(v => v + 1);
                       if (res.print_job?.job?.id) {
                         setPrintJobId(String(res.print_job.job.id));
                       }
@@ -1030,16 +1053,20 @@ function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedV
                       reload();
                     }}
                   >
-                    <Select
-                      name="mode"
-                      label={t(locale, "h16.mode")}
-                      value="same_scope_batch"
-                      choices={[
-                        { id: "same_scope_batch", label: t(locale, "h16.batch") },
-                        { id: "uncommissioned_extra", label: t(locale, "h16.overage") },
-                        { id: "wrong_item_exception", label: t(locale, "h16.hold") },
-                      ]}
-                    />
+                    <input type="hidden" name="revision" value={parcel.revision} />
+                    <input type="hidden" name="item_ids" value={selectedItemIds.join(",")} />
+                    <label>
+                      {t(locale, "h16.mode")}
+                      <select name="mode" value={batchMode} onChange={event => setBatchMode(event.target.value)}>
+                        <option value="same_scope_batch">{t(locale, "h16.batch")}</option>
+                        <option value="uncommissioned_extra">{t(locale, "h16.overage")}</option>
+                        <option value="wrong_item_exception">{t(locale, "h16.hold")}</option>
+                      </select>
+                    </label>
+                    {batchMode !== "same_scope_batch" && <p className="notice">
+                      {batchMode === "wrong_item_exception" && <>{t(locale, "h16.exceptionWrongOrder")}{" "}</>}
+                      {t(locale, "h16.exceptionShared")}
+                    </p>}
                     <Select
                       name="order_line_id"
                       label={t(locale, "h16.targetLine")}
@@ -1067,7 +1094,8 @@ function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedV
                       }))}
                       required={false}
                     />
-                    <Field name="note" label={t(locale, "h16.note")} required={false} />
+                    <Field key={batchVersion} name="note" required={batchMode !== "same_scope_batch"}
+                      label={t(locale, batchMode === "same_scope_batch" ? "h16.note" : "h16.describe")} />
                     <fieldset className="fields">
                       <legend>{t(locale, "h16.observed")}</legend>
                       <Field name="sku_code" label={t(locale, "h16.sku")} required={false} />
@@ -1076,16 +1104,20 @@ function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedV
                     </fieldset>
                     <label>
                       {t(locale, "h16.photo")}
-                      <FileInput name="label_photo" accept="image/jpeg,image/png,image/webp" />
+                      <FileInput key={batchVersion} name="label_photo" accept="image/jpeg,image/png,image/webp" />
                     </label>
+                    {batchPhotos.progress && <p role="status">{t(locale, "h16.exceptionUploading", batchPhotos.progress)}</p>}
                   </Form>
 
-                  <hr className="sep" />
+                  <hr className="sep" id="h16-readback" />
 
                   <Form
-                    formatError={formatError}
+                    idempotent
+                    disabled={blocked}
+                    submitDisabled={staleJob}
+                    formatError={error => receiptError(locale, error)}
                     label={t(locale, "h16.verify")}
-                    run={async (f) => {
+                    run={async (f, key) => {
                       setStatus(undefined);
                       const rawScanned = text(f, "scanned_codes")
                         .split(/[\s,，;；]+/)
@@ -1094,11 +1126,18 @@ function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedV
                       if (rawScanned.length === 0) {
                         throw new IdentifyInputError("h16.emptyScan");
                       }
-                      const chosenJobId = printJobId.trim();
-                      await request("/staff/receiving/readback", "POST", {
-                        ...(chosenJobId ? { print_job_id: chosenJobId } : { package_id: parcel.id }),
+                      const chosenJobId = text(f, "print_job_id");
+                      if (staleJob || chosenJobId !== printJobId) throw new IdentifyInputError("h16.exceptionStaleJob");
+                      const result = await request("/staff/receiving/readback", "POST", {
+                        package_id: parcel.id,
+                        ...(chosenJobId ? { print_job_id: chosenJobId } : {}),
                         scanned_codes: rawScanned,
-                      });
+                      }, key);
+                      if (!(result.verified === true && result.package_id === parcel.id) &&
+                        !(chosenJobId && result.job?.id === chosenJobId)) {
+                        throw new IdentifyInputError("h16.exceptionUnconfirmed");
+                      }
+                      setScanVersion(v => v + 1);
                       setStatus({ key: "h16.scanDone" });
                       reload();
                     }}
@@ -1111,6 +1150,10 @@ function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedV
                         onChange={(e) => setPrintJobId(e.target.value)}
                       >
                         <option value="">{t(locale, "h16.noJob")}</option>
+                        {staleJob && <option value={printJobId} disabled>{t(locale, "h16.exceptionStaleJob")}</option>}
+                        {[...historicalJobs].map(([id, row]) => (
+                          <option key={id} value={id}>{row.active_print_job_no ?? t(locale, "h16.printJob")} · {row.code}</option>
+                        ))}
                         {printJobs.map((pj) => (
                           <option key={pj.id} value={String(pj.id)}>
                             {pj.job_no} · {identifyLabel(locale, "print", pj.status)} · {t(locale, "h16.verifiedCount", {
@@ -1120,7 +1163,9 @@ function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedV
                         ))}
                       </select>
                     </label>
+                    {staleJob && <ErrorBlock error={t(locale, "h16.exceptionStaleJob")} />}
                     <Field
+                      key={scanVersion}
                       name="scanned_codes"
                       label={t(locale, "h16.scanHint")}
                     />
@@ -1133,110 +1178,414 @@ function IdentifyOperations({ actor, parcel, detail, locations, blocked, loadedV
               )}
             </Panel>
 
-            <Panel title={t(locale, "h16.exceptions", { count: exceptions.length })} subtitle={t(locale, "h16.shortageHint")}>
-              {canWrite && (
-                <Form
-                  formatError={formatError}
-                  label={t(locale, "h16.report")}
-                  run={async (f) => {
-                    setStatus(undefined);
-                    const excType = text(f, "exception_type");
-                    const scopeLevel = text(f, "scope_level") || "item_level";
-                    const orderLineId = text(f, "order_line_id");
-                    const note = text(f, "exc_note").trim();
-                    const expectedQty = text(f, "expected_qty");
-                    const actualQty = text(f, "actual_qty");
-                    const created = (await request(`/staff/receiving/packages/${parcel.id}/exceptions`, "POST", {
-                      revision: parcel.revision,
-                      exception_type: excType,
-                      scope_level: scopeLevel,
-                      ...(orderLineId ? { order_line_id: orderLineId } : {}),
-                      ...(expectedQty ? { expected_qty: Number(expectedQty) } : {}),
-                      ...(actualQty ? { actual_qty: Number(actualQty) } : {}),
-                      note,
-                    })) as Row;
+            <Panel title={t(locale, "h16.exceptions", { count: exceptions.length })}>
+              {canWrite && <>
+                {parcel.org_id && parcel.state !== "quarantined" &&
+                  <p className="small"><a href="#h16-identification">{t(locale, "h16.exceptionRouting")}</a></p>}
+                <ReceivingExceptionForm
+                  parcel={parcel} items={items} lines={orderLineChoices} orders={allOrders}
+                  groups={serviceGroups} printJobs={printJobs} blocked={blocked} reload={reload}
+                  onStart={() => setStatus(undefined)}
+                  onSaved={created => {
                     setStatus(created.ticket_no
                       ? { key: "h16.reported", params: { ticket: created.ticket_no } }
                       : { key: "h16.reportNoTicket" });
                     reload();
                   }}
-                >
-                  <div className="fields two">
-                    <Select
-                      name="exception_type"
-                      label={t(locale, "h16.exceptionType")}
-                      value="shortage_confirmed"
-                      choices={[
-                        { id: "shortage_confirmed", label: identifyLabel(locale, "exception", "shortage_confirmed") },
-                        { id: "damaged_item", label: identifyLabel(locale, "exception", "damaged_item") },
-                        { id: "damaged_outer", label: identifyLabel(locale, "exception", "damaged_outer") },
-                        { id: "wrong_item", label: identifyLabel(locale, "exception", "wrong_item") },
-                        { id: "mislabelled_item", label: identifyLabel(locale, "exception", "mislabelled_item") },
-                      ]}
-                    />
-                    <Select
-                      name="scope_level"
-                      label={t(locale, "h16.scope")}
-                      value="sku_level"
-                      choices={[
-                        { id: "sku_level", label: identifyLabel(locale, "scope", "sku_level") },
-                        { id: "parcel_level", label: identifyLabel(locale, "scope", "parcel_level") },
-                        { id: "item_level", label: identifyLabel(locale, "scope", "item_level") },
-                      ]}
-                    />
-                  </div>
-                  <div className="fields three">
-                    <Select
-                      name="order_line_id"
-                      label={t(locale, "h16.linkLine")}
-                      choices={orderLineChoices}
-                      required={false}
-                    />
-                    <Field name="expected_qty" label={t(locale, "h16.expected")} type="number" min={0} required={false} />
-                    <Field name="actual_qty" label={t(locale, "h16.actual")} type="number" min={0} required={false} />
-                  </div>
-                  <Field name="exc_note" label={t(locale, "h16.describe")} />
-                </Form>
-              )}
-              <Table
-                headers={[
-                  t(locale, "h16.exceptionType"), t(locale, "h16.scope"), t(locale, "h16.status"),
-                  t(locale, "h16.ticket"), t(locale, "h16.summary"), t(locale, "h16.actions"),
-                ]}
-                rows={exceptions.map((ex) => [
-                  identifyLabel(locale, "exception", ex.exception_type),
-                  identifyLabel(locale, "scope", ex.scope_level),
-                  <Tag key="st" tone={ex.status === "resolved" ? "green" : "red"}>{identifyLabel(locale, "case", ex.status)}</Tag>,
-                  <span key="tk" className="code">{ex.ticket_no ?? "—"}</span>,
-                  ex.observed_summary,
-                  canWrite && ex.status !== "resolved" ? (
-                    <Action
-                      key={ex.id}
-                      formatError={formatError}
-                      sm
-                      run={async () => {
-                        setStatus(undefined);
-                        await request(`/staff/receiving/exceptions/${ex.id}/resolve`, "POST", {
-                          // Stored audit text, not a UI label. Never rewrite it on a locale switch.
-                          note: "仓库核实后已妥善处理",
-                        });
-                        setStatus({ key: "h16.resolved" });
-                        reload();
-                      }}
-                    >
-                      {t(locale, "h16.resolve")}
-                    </Action>
-                  ) : (
-                    "—"
-                  ),
-                ])}
-                empty={t(locale, "h16.noExceptions")}
+                />
+              </>}
+              <ReceivingExceptionHistory
+                parcel={parcel} items={items} orders={allOrders} exceptions={exceptions} blocked={blocked} reload={reload}
+                canReview={canWrite} onStart={() => setStatus(undefined)}
+                canPrint={actor.roles.some(role => ["receiver","warehouse_admin","super_admin"].includes(role))}
+                onRecoveryJob={jobId=>{setPrintJobId(jobId);setScanVersion(v=>v+1);reload();}}
+                onSaved={() => { setStatus({ key: "h16.resolved" }); reload(); }}
               />
             </Panel>
           </div>
         </div>
-        <WarehouseSamplingSection packageId={String(parcel.id)} actor={actor} />
+        <WarehouseSamplingSection packageId={String(parcel.id)} actor={actor} receiptReadVersion={loadedVersion} />
       </fieldset>
     </>
   );
+}
+
+type ReceivingLine = { id: string; orderId: string; label: string };
+
+// Form fingerprints the selected files and fields. Retry with the same evidence IDs and
+// request key if an upload or the final response is interrupted; discard them on a new draft.
+function useReceivingPhotos() {
+  const attempt = useRef<{ key: string; ids: string[] } | null>(null);
+  const mounted = useRef(false);
+  const [progress, setProgress] = useState<{ current: number; total: number }>();
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  async function collect(form: FormData, key: string | undefined, field: string) {
+    if (!key || !mounted.current) throw new IdentifyInputError("h16.changed");
+    const files = form.getAll(field).filter((v): v is File => v instanceof File && (!!v.name || v.size > 0));
+    if (files.length > 12 || files.some(file =>
+      !file.size || !["image/jpeg", "image/png", "image/webp", "image/heic"].includes(file.type))) {
+      throw new IdentifyInputError("h16.exceptionPhotosInvalid");
+    }
+    if (attempt.current?.key !== key) attempt.current = { key, ids: [] };
+    const { ids } = attempt.current;
+    try {
+      for (const file of files.slice(ids.length)) {
+        setProgress({ current: ids.length + 1, total: files.length });
+        const id = await upload(file, "label_photo");
+        if (!mounted.current || !id) throw new IdentifyInputError("h16.uploadFailed");
+        ids.push(id);
+      }
+      return ids;
+    } catch (error) {
+      if (error instanceof RequestError && error.status !== undefined) throw error;
+      throw new IdentifyInputError("h16.exceptionRetryUpload");
+    } finally {
+      if (mounted.current) setProgress(undefined);
+    }
+  }
+
+  return { collect, progress };
+}
+
+function receiptError(locale: EnabledLocale, error: unknown) {
+  if (error instanceof RequestError) {
+    if (error.status === undefined || error.status >= 500) return t(locale, "h16.exceptionUnconfirmed");
+    if (["EVIDENCE_REQUIRED", "EVIDENCE_MISMATCH", "MEDIA_NOT_READY", "FILE_INVALID"].includes(error.code ?? "")) {
+      return t(locale, "h16.exceptionMedia");
+    }
+  }
+  return identifyError(locale, error);
+}
+
+function exceptionScopes(type: string, empty: boolean, owned: boolean): string[] {
+  switch (type) {
+    case "damaged_outer": return ["parcel_level"];
+    case "shortage_confirmed": return ["sku_level", "parcel_level"];
+    case "damaged_item": return ["item_level"];
+    case "mislabelled_item": return [empty ? "parcel_level" : "item_level"];
+    case "missing_component": return empty ? (owned ? [] : ["parcel_level"]) : ["item_level"];
+    default: return [];
+  }
+}
+
+function ReceivingExceptionForm({ parcel, items, lines, orders, groups, printJobs, blocked, reload, onStart, onSaved }: {
+  parcel: Row; items: Row[]; lines: ReceivingLine[]; orders: Row[]; groups: Row[]; printJobs: Row[];
+  blocked: boolean; reload: () => void; onStart: () => void; onSaved: (record: Row) => void;
+}) {
+  const { locale } = useLocale();
+  const [kind, setKind] = useState("shortage_confirmed");
+  const [scope, setScope] = useState("sku_level");
+  const [target, setTarget] = useState("");
+  const [version, setVersion] = useState(0);
+  const photos = useReceivingPhotos();
+  const scopes = exceptionScopes(kind, items.length === 0, !!parcel.org_id);
+  const itemLevel = scope === "item_level";
+  const sku = scope === "sku_level";
+  const missing = kind === "missing_component";
+  const mislabel = kind === "mislabelled_item" && itemLevel;
+  const byId = new Map(items.map(row => [row.id, row]));
+  const candidates = items.filter(item => item.package_id === parcel.id &&
+    ["received", "stored"].includes(item.custody_state) && (!missing || !item.parent_item_id));
+  const item = itemLevel ? candidates.find(row => row.id === target) : undefined;
+  const main = item?.parent_item_id ? byId.get(item.parent_item_id) : item;
+  const group = main?.service_group_id ? groups.find(row => row.id === main.service_group_id) : undefined;
+  const ownerOrder = main?.order_id ?? group?.converted_order_id;
+  const linked = main?.order_line_id;
+  const lineChoices = ownerOrder ? lines.filter(line => line.orderId === ownerOrder) : lines;
+  const activeLabel = mislabel ? item?.active_print_job_item_id : undefined;
+  const jobNo = item?.active_print_job_no ?? printJobs.find(job => job.id === item?.active_print_job_id)?.job_no;
+  const labelBlocked = !!activeLabel && !["device_printed", "awaiting_readback", "readback_verified"].includes(item?.active_print_item_status);
+  const incomplete = sku && (parcel.unpack_status !== "contents_mapped" || items.some(row =>
+    !row.parent_item_id && row.identity_state === "pending" && row.commission_state === "uncommissioned"));
+  const stale = !scopes.includes(scope) || !!target && (!item || !main);
+  const unavailable = blocked || stale || incomplete || labelBlocked || (itemLevel && !item) || (sku && !lineChoices.length);
+  const resetTarget = (nextScope: string) => {
+    setTarget("");
+    setScope(nextScope);
+    setVersion(v => v + 1);
+  };
+
+  return (
+    <Form
+      idempotent
+      label={t(locale, "h16.report")}
+      disabled={blocked}
+      submitDisabled={unavailable}
+      clearErrorKey={version}
+      formatError={error => receiptError(locale, error)}
+      secondaryActions={<button type="button" className="button sm" onClick={reload}>{t(locale, "unpack.reload")}</button>}
+      run={async (f, key) => {
+        onStart();
+        const note = text(f, "exc_note");
+        if (note.length < 4) throw new IdentifyInputError("error.RECEIVING_EXCEPTION_NOTE_REQUIRED");
+        if (unavailable || (itemLevel && (!item || item.id !== text(f, "item_id")))) {
+          throw new IdentifyInputError("error.RECEIVING_EXCEPTION_TARGET_REQUIRED");
+        }
+        if (mislabel && (text(f, "print_job_item_id") !== (activeLabel ?? "") || !f.has("confirm_label"))) {
+          throw new IdentifyInputError("error.RECEIVING_LABEL_TARGET_MISMATCH");
+        }
+        const lineId = linked ?? text(f, "order_line_id");
+        const line = lineChoices.find(row => row.id === lineId);
+        if ((sku && !line) || (lineId && !linked && !line)) {
+          throw new IdentifyInputError("error.RECEIVING_EXCEPTION_SCOPE_MISMATCH");
+        }
+        const orderId = ownerOrder ?? line?.orderId ?? text(f, "order_id");
+        const expected = text(f, "expected_qty");
+        const actual = text(f, "actual_qty");
+        if ((expected || actual) && (!expected || !actual || !Number.isSafeInteger(Number(expected)) ||
+          !Number.isSafeInteger(Number(actual)) || Number(actual) < 0 || Number(expected) <= Number(actual))) {
+          throw new IdentifyInputError("h16.exceptionQuantity");
+        }
+        const evidence = await photos.collect(f, key, "exception_photo");
+        const created = (await request(`/staff/receiving/packages/${parcel.id}/exceptions`, "POST", {
+          revision: parcel.revision, exception_type: kind, scope_level: scope, note,
+          ...(item ? { item_id: item.id } : {}),
+          ...(activeLabel ? { print_job_item_id: activeLabel } : {}),
+          ...(orderId ? { order_id: orderId } : {}),
+          ...(lineId ? { order_line_id: lineId } : {}),
+          ...(main?.service_group_id ? { service_group_id: main.service_group_id } : {}),
+          ...(expected && actual ? { expected_qty: Number(expected), actual_qty: Number(actual) } : {}),
+          ...(evidence.length ? { evidence_media_ids: evidence } : {}),
+        }, key)) as Row;
+        if (!created.id || created.package_id !== parcel.id || created.exception_type !== kind ||
+          created.scope_level !== scope || (item && created.item_id !== item.id)) {
+          throw new IdentifyInputError("h16.exceptionUnconfirmed");
+        }
+        resetTarget(scope);
+        onSaved(created);
+      }}
+    >
+      <input type="hidden" name="revision" value={parcel.revision} />
+      <div className="fields two">
+        <label>
+          {t(locale, "h16.exceptionType")}
+          <select name="exception_type" value={kind} onChange={event => {
+            const next = event.target.value;
+            setKind(next);
+            resetTarget(exceptionScopes(next, !items.length, !!parcel.org_id)[0] ?? "");
+          }}>
+            {["shortage_confirmed", "damaged_outer", "damaged_item", "missing_component", "mislabelled_item"].map(type =>
+              <option key={type} value={type}>{identifyLabel(locale, "exception", type)}</option>)}
+          </select>
+        </label>
+        <label>
+          {t(locale, "h16.scope")}
+          <select name="scope_level" value={scopes.includes(scope) ? scope : ""} required
+            onChange={event => resetTarget(event.target.value)}>
+            {!scopes.includes(scope) && <option value="">{t(locale, "h16.select")}</option>}
+            {scopes.map(value => <option key={value} value={value}>{identifyLabel(locale, "scope", value)}</option>)}
+          </select>
+        </label>
+      </div>
+      {!scopes.length&&<p role="status">{t(locale,"h16.exceptionNeedsMainUnit")}</p>}
+      {stale && <ErrorBlock error={t(locale, "h16.changed")} />}
+      {itemLevel && <label>
+        {t(locale, missing ? "h16.exceptionParent" : "h16.exceptionTarget")}
+        <select name="item_id" required value={item?.id ?? ""} onChange={event => {
+          setTarget(event.target.value);
+          setVersion(v => v + 1);
+        }}>
+          <option value="">{t(locale, "h16.select")}</option>
+          {candidates.map(row => <option key={row.id} value={row.id}>
+            {row.code} · {row.parent_item_id
+              ? `${identifyLabel(locale, "component", row.component_role)} · ${t(locale, "h16.partOf", {
+                code: byId.get(row.parent_item_id)?.code ?? "—",
+              })}`
+              : t(locale, "h16.mainUnit")}
+          </option>)}
+        </select>
+      </label>}
+      {itemLevel && !candidates.length && <Empty>{t(locale, "h16.exceptionNoItems")}</Empty>}
+      {scope === "parcel_level" && (missing || kind === "mislabelled_item") &&
+        <p className="notice">{t(locale, "h16.exceptionParcelOnly")}</p>}
+      {mislabel && item && <fieldset key={activeLabel ?? item.id} className="fields">
+        <legend>{t(locale, "h16.readback")}</legend>
+        {labelBlocked ? <ErrorBlock error={t(locale, "error.RECEIVING_LABEL_TARGET_MISMATCH")} /> : <>
+          {activeLabel ? <Select name="print_job_item_id" label={t(locale, "h16.exceptionLabel")}
+            choices={[{ id: activeLabel, label: [
+              item.code, jobNo, item.active_label_serial && `…${String(item.active_label_serial).slice(-6)}`,
+              identifyLabel(locale, "print", item.active_print_item_status),
+            ].filter(Boolean).join(" · ") }]} /> : <p className="notice">{t(locale, "h16.exceptionNoLabel")}</p>}
+          <label className="check">
+            <input type="checkbox" name="confirm_label" required />
+            {t(locale, activeLabel ? "h16.exceptionVoid" : "h16.exceptionRescan", { code: item.code })}
+          </label>
+        </>}
+      </fieldset>}
+      <fieldset key={version} style={{ display: "contents" }}>
+        {sku && (!lineChoices.length ? <Empty>{t(locale, "h16.exceptionNoLines")}</Empty>
+          : incomplete && <p className="notice">{t(locale, "h16.shortageHint")}</p>)}
+        {linked || main?.service_group_id ? (
+          <p className="code">{main?.order_public_no ?? group?.order_public_no} {main?.expected_position ? `#${main.expected_position}` : ""}
+            {" "}{main?.group_label ?? group?.group_label}</p>
+        ) : (sku || item) && lineChoices.length > 0 ? (
+          <Select name="order_line_id" label={t(locale, sku ? "h16.exceptionOrderLine" : "h16.linkLine")}
+            choices={lineChoices} required={sku} />
+        ) : scope === "parcel_level" && orders.length > 0 && (
+          <Select name="order_id" label={t(locale, "h16.exceptionOrder")} required={false}
+            choices={orders.map(order => ({ id: order.id, label: order.public_no }))} />
+        )}
+        {kind === "shortage_confirmed" && <div className="fields two">
+          <Field name="expected_qty" label={t(locale, "h16.expected")} type="number" min={1} required={false} />
+          <Field name="actual_qty" label={t(locale, "h16.actual")} type="number" min={0} required={false} />
+        </div>}
+        <p className="small muted">{t(locale, parcel.org_id ? "h16.exceptionPublishedOnly" : "h16.exceptionInternal")}</p>
+        <label>{t(locale, "h16.describe")}<textarea name="exc_note" rows={3} minLength={4} maxLength={1000} required /></label>
+        <label>{t(locale, "h16.exceptionCamera")}<FileInput name="exception_photo" capture="environment" /></label>
+        <label>{t(locale, "h16.exceptionPhotos")}<FileInput name="exception_photo" multiple /></label>
+      </fieldset>
+      {photos.progress && <p role="status">{t(locale, "h16.exceptionUploading", photos.progress)}</p>}
+    </Form>
+  );
+}
+
+function ReceivingExceptionHistory({ parcel, items, orders, exceptions, canReview, canPrint, blocked, reload, onStart, onSaved, onRecoveryJob }: {
+  parcel: Row; items: Row[]; orders: Row[]; exceptions: Row[];
+  canReview: boolean; canPrint: boolean; blocked: boolean; reload: () => void; onStart: () => void; onSaved: () => void;
+  onRecoveryJob:(jobId:string)=>void;
+}) {
+  const { locale } = useLocale();
+  const [reviewId, setReviewId] = useState("");
+  const [printReview,setPrintReview]=useState("");
+  const validRecovery=(row:Row|undefined,ex:Row)=>!!row?.active_print_job_id&&row.active_print_recovery_qr===true&&
+    !["failed","quarantined","voided"].includes(row.active_print_item_status) &&
+    Date.parse(row.active_print_created_at)>Date.parse(ex.created_at);
+  const byId = new Map(items.map(row => [row.id, row]));
+  const needsOwnership = (ex: Row) => !parcel.org_id || parcel.state==="quarantined" || ex.status === "quarantined" || ex.exception_type === "unmatched_parcel";
+  const needsScan = (ex: Row) => {
+    if (ex.exception_type !== "mislabelled_item" || !ex.item_id) return false;
+    const target = byId.get(ex.item_id);
+    return !validRecovery(target,ex) || !target?.label_readback_verified_at || target.active_print_item_status !== "readback_verified" ||
+      !target.active_print_job_id || target.label_readback_job_id !== target.active_print_job_id;
+  };
+  const review = exceptions.find(ex => ex.id === reviewId && ex.status !== "resolved" &&
+    !needsOwnership(ex) && !needsScan(ex));
+  const needsRelease = review?.can_resolve_order_block === true;
+  const affected:Row[]=review?.affected_physical_units ?? [];
+  const orderNo = review?.order_public_no ?? orders.find(row => row.id === review?.order_id)?.public_no;
+
+  return <>
+    <Table
+      headers={[
+        t(locale, "h16.exceptionType"), t(locale, "h16.scope"), t(locale, "h16.status"),
+        t(locale, "h16.ticket"), t(locale, "h16.summary"), t(locale, "h16.actions"),
+      ]}
+      rows={exceptions.map(ex => {
+        const target = byId.get(ex.item_id);
+        const job = validRecovery(target,ex)?{job:target!.active_print_job_id,code:target!.active_print_job_no}:undefined;
+        return [
+          identifyLabel(locale, "exception", ex.exception_type),
+          <div key="scope" className="cell-stack">
+            {identifyLabel(locale, "scope", ex.scope_level)}
+            {ex.item_id && <span className="code">{target?.code ?? t(locale, "h16.unknown")}</span>}
+          </div>,
+          <Tag key="st" tone={ex.status === "resolved" ? "green" : "red"}>{identifyLabel(locale, "case", ex.status)}</Tag>,
+          <span key="tk" className="code">{ex.ticket_no ?? "—"}</span>,
+          <div key={ex.id} className="cell-stack">
+            <span style={{ whiteSpace: "pre-wrap" }}>{ex.observed_summary}</span>
+            {(ex.expected_qty != null || ex.actual_qty != null) && <small>{t(locale, "h16.exceptionCount", {
+              expected: ex.expected_qty ?? "—", actual: ex.actual_qty ?? "—",
+            })}</small>}
+            {!!ex.evidence_media_ids?.length && <MediaButton ids={ex.evidence_media_ids} />}
+            {ex.resolution_note && <small style={{ whiteSpace: "pre-wrap" }}>
+              {t(locale, "h16.exceptionOutcome")}: {ex.resolution_note}
+            </small>}
+          </div>,
+          ex.status === "resolved" ? "—" : needsOwnership(ex) ? (
+            <Link key="owner" href={`/wh/packages/${encodeURIComponent(parcel.code)}`}>{t(locale, "h16.exceptionCheckParcel")}</Link>
+          ) : needsScan(ex) ? (
+            <div key="rescan" className="cell-stack">
+              <span>{t(locale, "h16.exceptionQr")}</span>
+              {target && job && <>
+                <a className="button sm" href={`/api/v1/staff/labels/${job.job}/file`} target="_blank" rel="noreferrer">
+                  {t(locale,"h16.exceptionDownloadReplacement")} · <bdi translate="no">{job.code}</bdi>
+                </a>
+                <button type="button" className="button sm" disabled={blocked}
+                  onClick={()=>onRecoveryJob(job.job)}>{t(locale,"h16.exceptionSelectReplacement")}</button>
+              </>}
+              {canPrint && target && !job && <>
+                <button type="button" className="button sm" aria-expanded={printReview===ex.id} disabled={blocked}
+                  onClick={()=>setPrintReview(current=>current===ex.id?"":ex.id)}>{t(locale,"h16.exceptionMakeReplacement")}</button>
+                {printReview===ex.id && <Form idempotent disabled={blocked} label={t(locale,"h16.exceptionGenerateReplacement")}
+                  formatError={err=>receiptError(locale,err)} run={async(f,key)=>{
+                    const reason=text(f,"reprint_reason").trim();
+                    if(reason.length<4)throw new IdentifyInputError("error.RECEIVING_EXCEPTION_NOTE_REQUIRED");
+                    const issued=await request("/staff/print-jobs","POST",{
+                      label_type:"item",target_ids:[target.id],copies:1,reprint_reason:reason,print_mode:"browser_pdf",
+                    },key);
+                    if(!issued.job?.id||!issued.job.pdf_url||issued.items?.length!==1||issued.items[0]?.target_id!==target.id||
+                      issued.items[0]?.rendered_fields?.qr_payload!==issued.items[0]?.label_serial) {
+                      throw new IdentifyInputError("h16.exceptionUnconfirmed");
+                    }
+                    setPrintReview("");
+                    onRecoveryJob(issued.job.id);
+                  }}>
+                    <label>{t(locale,"h16.exceptionPrintReason")}<textarea name="reprint_reason" minLength={4} maxLength={500} required /></label>
+                </Form>}
+              </>}
+              {canReview && parcel.state !== "quarantined" && <a href="#h16-readback">{t(locale, "h16.exceptionReadback")}</a>}
+              <button type="button" className="button sm" onClick={reload}>{t(locale, "unpack.reload")}</button>
+            </div>
+          ) : canReview ? (
+            <button type="button" key={ex.id} className="button sm" aria-expanded={reviewId === ex.id}
+              onClick={() => setReviewId(reviewId === ex.id ? "" : ex.id)}>
+              {t(locale, reviewId === ex.id ? "h16.exceptionCancel" : "h16.exceptionReview")}
+            </button>
+          ) : "—",
+        ];
+      })}
+      empty={t(locale, "h16.noExceptions")}
+    />
+    {canReview && review && <Form
+      key={review.id}
+      idempotent
+      disabled={blocked}
+      formatError={error => receiptError(locale, error)}
+      label={t(locale, "h16.resolve")}
+      secondaryActions={<button type="button" className="button sm" onClick={() => setReviewId("")}>
+        {t(locale, "h16.exceptionCancel")}
+      </button>}
+      run={async (f, key) => {
+        onStart();
+        const note = text(f, "resolution_note");
+        if (note.length < 4) throw new IdentifyInputError("error.RECEIVING_EXCEPTION_NOTE_REQUIRED");
+        if (!f.has("confirm_resolution")) throw new IdentifyInputError("error.RECEIVING_EXCEPTION_REVIEW_REQUIRED");
+        const release = needsRelease && f.get("resolve_order_blocks") === "on";
+        if (needsRelease && !release) throw new IdentifyInputError("error.RECEIVING_EXCEPTION_BLOCK_CONFIRMATION_REQUIRED");
+        const result = await request(`/staff/receiving/exceptions/${review.id}/resolve`, "POST", {
+          note, resolve_order_blocks: release,
+        }, key);
+        if (result.id !== review.id || result.status !== "resolved" || result.resolution_note !== note) {
+          throw new IdentifyInputError("h16.exceptionUnconfirmed");
+        }
+        setReviewId("");
+        onSaved();
+      }}
+    >
+      <strong>{review.ticket_no} · {identifyLabel(locale, "exception", review.exception_type)} {byId.get(review.item_id)?.code}</strong>
+      {affected.length>0&&<div className="notice">
+        <strong>{t(locale,"h16.exceptionAffectedUnits")}</strong>
+        <ul>{affected.map(row=><li key={row.id}><bdi translate="no">{row.code}</bdi></li>)}</ul>
+      </div>}
+      <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{review.observed_summary}</p>
+      <label>{t(locale, "h16.exceptionDecision")}
+        <textarea name="resolution_note" autoFocus rows={3} minLength={4} maxLength={1000} required />
+      </label>
+      {needsRelease && <>
+        <p className="notice">{t(locale, "h16.exceptionReleaseHint")}</p>
+        <label className="check">
+          <input type="checkbox" name="resolve_order_blocks" required />
+          {t(locale, "h16.exceptionRelease", { order: orderNo ?? t(locale, "h16.unknown") })}
+        </label>
+      </>}
+      <label className="check">
+        <input type="checkbox" name="confirm_resolution" required />
+        {t(locale, "h16.exceptionClose")}
+      </label>
+    </Form>}
+  </>;
 }

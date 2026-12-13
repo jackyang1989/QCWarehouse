@@ -4931,11 +4931,11 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return json(await transaction(db=>getPackageIdentificationWorkspace(db,actorRequired(actor),idSchema.parse(pkgIdentifyRoute[1]))));
   }
   if(method==="POST" && pkgIdentifyRoute) {
-    return extraWrite(req,path,actor,batchIdentifySchema,(db,a,b)=>batchIdentifyPackageItems(db,a,idSchema.parse(pkgIdentifyRoute[1]),b));
+    return parcelReceiptWrite(req,path,actor,pkgIdentifyRoute[1],batchIdentifySchema,batchIdentifyPackageItems);
   }
   const recvPkgExcRoute=path.match(/^\/staff\/receiving\/packages\/([a-f0-9-]{36})\/exceptions$/i);
   if(method==="POST" && recvPkgExcRoute) {
-    return extraWrite(req,path,actor,recordReceivingExceptionSchema,(db,a,b)=>recordReceivingException(db,a,idSchema.parse(recvPkgExcRoute[1]),b),201);
+    return parcelReceiptWrite(req,path,actor,recvPkgExcRoute[1],recordReceivingExceptionSchema,recordReceivingException,201);
   }
   const recvExcResolveRoute=path.match(/^\/staff\/receiving\/exceptions\/([a-f0-9-]{36})\/resolve$/i);
   if(method==="POST" && recvExcResolveRoute) {

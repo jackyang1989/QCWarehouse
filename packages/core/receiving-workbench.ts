@@ -17,6 +17,7 @@ import {
 } from "./common";
 import {
   assertIntakeParcelAccess,
+  assertReceivingAssignmentReview,
   attachEvidence,
   candidates,
   checkIn,
@@ -35,7 +36,7 @@ import {
   voidPrintJobItem,
 } from "./label-templates";
 import { orderAcceptsSampleAssignmentSql, readyOrder, refreshOrdersAfterDeclaredCarton, refreshOrdersAfterSampleReadback } from "./orders";
-import { recordVerifiedLabelReadback } from "./batch-readiness-evidence";
+import { recordVerifiedLabelReadback, withReadbackLock } from "./batch-readiness-evidence";
 import { sampleCodePattern } from "./portal-routes";
 import { assertZonePurpose, requireSpace } from "./storage";
 
@@ -156,7 +157,7 @@ export const recordReceivingExceptionSchema = z.object({
 
 export const resolveReceivingExceptionSchema = z.object({
   note: z.string().trim().min(2).max(1000),
-  resolve_order_blocks: z.boolean().default(true),
+  resolve_order_blocks: z.boolean().default(false),
 });
 
 export const verifyReceivingReadbackSchema = z
@@ -1205,6 +1206,79 @@ export async function unpackPackageWithComponents(
   };
 }
 
+// Use the newest production row, including a voided newest row: never fall back
+// to a superseded sticker. This is the ordering used by recordVerifiedLabelReadback.
+const latestReceivingLabel = `
+  SELECT ji.id, ji.job_id, ji.label_serial, ji.status, ji.entity_code, ji.created_at,
+         ji.readback_verified_at, ji.readback_verified_by,
+         (ji.rendered_fields->>'qr_payload'=ji.label_serial) AS unique_recovery_qr, j.status AS job_status, j.warehouse_id, j.job_no
+  FROM label_print_job_items ji JOIN label_print_jobs j ON j.id=ji.job_id AND NOT j.is_test
+  WHERE ji.target_type='item' AND ji.target_id=w.id
+  ORDER BY ji.created_at DESC, ji.id DESC LIMIT 1`;
+
+// The mutable ticket alone is not proof of the block to release. The original
+// batch, creation audit and the current exception must identify the same case.
+const receivingBlock = `
+  SELECT ob.id, ib.id AS batch_id
+  FROM identification_batches ib
+  JOIN order_blocks ob ON ob.order_id=ib.order_id AND ob.reason='identity_mismatch'
+    AND ob.object_key='wrong_item:' || ib.id::text AND ob.resolved_at IS NULL
+  WHERE re.exception_type='wrong_item' AND re.status IN ('open','waiting_customer')
+    AND ib.batch_mode='wrong_item_exception' AND ib.package_id=re.package_id AND ib.org_id=re.org_id
+    AND ib.order_id=re.order_id AND ib.service_group_id IS NOT DISTINCT FROM re.service_group_id
+    AND k.category='receipt_mismatch' AND k.org_id=re.org_id AND k.order_id=re.order_id
+    AND k.details->>'package_id'=re.package_id::text AND k.details->>'identification_batch_id'=ib.id::text
+    AND k.details->'item_ids'=to_jsonb(ib.item_ids)
+    AND EXISTS (SELECT 1 FROM audit_events ae
+      WHERE ae.action='identify_wrong_item_exception' AND ae.entity_type='packages'
+        AND ae.entity_id=re.package_id AND ae.after->>'exception_id'=re.id::text AND ae.after->>'batch_id'=ib.id::text)`;
+
+type ReceivingScope = { order_id?: string; order_line_id?: string; service_group_id?: string };
+
+async function verifiedExceptionScope(db: DB, pkg: Record<string, any>, input: ReceivingScope, item?: Record<string, any>) {
+  const lineId = input.order_line_id ?? item?.bound_line_id ?? null;
+  let orderId = input.order_id ?? null;
+  let groupId = input.service_group_id ?? item?.bound_group_id ?? null;
+  guard(!item || ((!item.bound_line_id || lineId === item.bound_line_id) &&
+    (!item.bound_group_id || groupId === item.bound_group_id)), "RECEIVING_EXCEPTION_SCOPE_MISMATCH",
+    "Check the assignment of the selected physical unit.", 409);
+  guard(pkg.org_id || (!orderId && !lineId && !groupId), "PARCEL_OWNER_UNVERIFIED",
+    "Verify parcel ownership before associating an order.", 409);
+  if (lineId) {
+    const line = await one<{order_id: string; group_id: string | null}>(db,
+      "SELECT order_id, options->>'service_group_id' AS group_id FROM order_lines WHERE id=$1 AND org_id=$2",
+      [lineId, pkg.org_id]);
+    guard(!orderId || orderId === line.order_id, "ORDER_LINE_NOT_IN_ORDER", "Check the order line.", 409);
+    guard(!groupId || !line.group_id || groupId === line.group_id,
+      "SERVICE_GROUP_NOT_IN_ORDER", "Check the service group for this order line.", 409);
+    orderId = line.order_id;
+    groupId ??= line.group_id;
+  }
+  if (groupId) {
+    const group = await one<{converted_order_id: string | null}>(db,
+      "SELECT converted_order_id FROM commerce_service_groups WHERE id=$1 AND org_id=$2", [groupId, pkg.org_id]);
+    guard(group.converted_order_id && (!orderId || orderId === group.converted_order_id),
+      "SERVICE_GROUP_NOT_IN_ORDER", "Check the paid order for the selected service group.", 409);
+    orderId = group.converted_order_id;
+  }
+  if (orderId) {
+    const order = await one<{paid_at: Date | null; related: boolean}>(db, `SELECT o.paid_at,
+      (EXISTS (SELECT 1 FROM advice_orders ao WHERE ao.advice_id=$3 AND ao.order_id=o.id)
+       OR EXISTS (SELECT 1 FROM warehouse_items w
+         JOIN order_line_item_links a ON a.item_id=w.id AND a.org_id=o.org_id AND a.unlinked_at IS NULL
+         JOIN order_lines l ON l.id=a.order_line_id AND l.order_id=o.id AND l.org_id=o.org_id
+         WHERE w.package_id=$4 AND w.org_id=o.org_id AND ($5::uuid IS NULL OR l.id=$5))
+       OR EXISTS (SELECT 1 FROM warehouse_items w
+         JOIN commerce_service_groups g ON g.id=w.service_group_id AND g.org_id=o.org_id AND g.converted_order_id=o.id
+         WHERE w.package_id=$4 AND w.org_id=o.org_id AND ($6::uuid IS NULL OR g.id=$6))) AS related
+      FROM orders o WHERE o.id=$1 AND o.org_id=$2 FOR UPDATE OF o`,
+      [orderId, pkg.org_id, pkg.advice_id, pkg.id, lineId, groupId]);
+    guard(order.paid_at && order.related, "RECEIVING_EXCEPTION_SCOPE_MISMATCH",
+      "Select a paid order associated with this parcel.", 409);
+  }
+  return { orderId, lineId, groupId };
+}
+
 export async function getPackageIdentificationWorkspace(db: DB, actor: Actor, packageId: string) {
   role(actor, "receiver", "warehouse_admin", "support", "super_admin");
   const parcel = await one<Record<string, any>>(
@@ -1218,7 +1292,7 @@ export async function getPackageIdentificationWorkspace(db: DB, actor: Actor, pa
      WHERE p.id = $1`,
     [packageId],
   );
-  await assertIntakeParcelAccess(db,actor,{warehouse_id:parcel.warehouse_id??null,location_id:parcel.location_id??null});
+  const { warehouseId } = await assertIntakeParcelAccess(db,actor,{warehouse_id:parcel.warehouse_id??null,location_id:parcel.location_id??null});
   if (parcel.state==="checked_in" && parcel.unpack_status==="quarantined") {
     parcel.unpack_status=await verifiedLateUnpackStatus(db,packageId) ?? parcel.unpack_status;
   }
@@ -1229,16 +1303,14 @@ export async function getPackageIdentificationWorkspace(db: DB, actor: Actor, pa
               a.order_line_id, a.expected_item_id, e.position AS expected_position,
               ol.order_id, o.public_no AS order_public_no,
               csg.group_short_code, csg.group_label,
-              (SELECT j.id FROM label_print_job_items ji JOIN label_print_jobs j ON j.id = ji.job_id
-               WHERE ji.target_type = 'item' AND ji.target_id = w.id AND ji.status <> 'voided'
-               ORDER BY ji.created_at DESC LIMIT 1) AS active_print_job_id,
-              (SELECT ji.id FROM label_print_job_items ji
-               WHERE ji.target_type = 'item' AND ji.target_id = w.id AND ji.status <> 'voided'
-               ORDER BY ji.created_at DESC LIMIT 1) AS active_print_job_item_id,
-              (SELECT ji.status FROM label_print_job_items ji
-               WHERE ji.target_type = 'item' AND ji.target_id = w.id AND ji.status <> 'voided'
-               ORDER BY ji.created_at DESC LIMIT 1) AS active_print_item_status
+              label.job_id AS active_print_job_id, label.id AS active_print_job_item_id,
+              label.status AS active_print_item_status, label.label_serial AS active_label_serial,
+              label.job_no AS active_print_job_no, label.created_at AS active_print_created_at,
+              label.unique_recovery_qr AS active_print_recovery_qr
        FROM warehouse_items w
+       LEFT JOIN LATERAL (${latestReceivingLabel}) label
+         ON label.entity_code=w.code AND label.warehouse_id IS NOT DISTINCT FROM $2::uuid
+         AND label.job_status<>'cancelled' AND label.status NOT IN ('voided','quarantined')
        LEFT JOIN storage_locations sl ON sl.id = w.location_id
        LEFT JOIN order_line_item_links a ON a.item_id = w.id AND a.unlinked_at IS NULL
        LEFT JOIN expected_items e ON e.id = a.expected_item_id
@@ -1247,7 +1319,7 @@ export async function getPackageIdentificationWorkspace(db: DB, actor: Actor, pa
        LEFT JOIN commerce_service_groups csg ON csg.id = w.service_group_id
        WHERE w.package_id = $1
        ORDER BY w.received_at ASC, w.code ASC`,
-      [packageId],
+      [packageId, warehouseId],
     )
   ).rows;
 
@@ -1303,12 +1375,30 @@ export async function getPackageIdentificationWorkspace(db: DB, actor: Actor, pa
 
   const exceptions = (
     await db.query(
-      `SELECT re.*, k.public_no AS ticket_no
+      `SELECT re.*, k.public_no AS ticket_no, o.public_no AS order_public_no,
+              EXISTS (${receivingBlock}) AS can_resolve_order_block,
+              CASE WHEN re.exception_type IN ('wrong_item','overage_uncommissioned') THEN (
+                SELECT COALESCE(jsonb_agg(jsonb_build_object('id',w.id,'code',w.code) ORDER BY w.code),'[]'::jsonb)
+                FROM warehouse_items w
+                WHERE w.package_id=re.package_id AND w.org_id=re.org_id AND
+                  (w.id=re.item_id OR EXISTS (
+                    SELECT 1 FROM identification_batches b
+                    JOIN audit_events ae ON ae.entity_type='packages' AND ae.entity_id=b.package_id
+                      AND ae.after->>'batch_id'=b.id::text AND ae.after->>'exception_id'=re.id::text
+                    WHERE b.package_id=re.package_id AND b.org_id=re.org_id AND w.id=ANY(b.item_ids)
+                      AND (
+                        (re.exception_type='wrong_item' AND b.batch_mode='wrong_item_exception' AND ae.action='identify_wrong_item_exception')
+                        OR (re.exception_type='overage_uncommissioned' AND b.batch_mode='uncommissioned_extra' AND ae.action='identify_uncommissioned_extra')
+                      )
+                  ))
+              ) ELSE '[]'::jsonb END AS affected_physical_units
        FROM receiving_exceptions re
-       LEFT JOIN tickets k ON k.id = re.ticket_id
+       LEFT JOIN orders o ON o.id=re.order_id AND o.org_id=re.org_id AND o.org_id=$2
+       LEFT JOIN tickets k ON k.id = re.ticket_id AND k.org_id IS NOT DISTINCT FROM re.org_id
+         AND k.order_id IS NOT DISTINCT FROM re.order_id AND k.details->>'package_id'=re.package_id::text
        WHERE re.package_id = $1
        ORDER BY re.created_at DESC`,
-      [packageId],
+      [packageId, parcel.org_id],
     )
   ).rows;
 
@@ -1376,7 +1466,7 @@ export async function batchIdentifyPackageItems(
     "SELECT * FROM packages WHERE id = $1 AND org_id = $2 FOR UPDATE",
     [packageId, initial.org_id],
   );
-  await assertWarehouseAccess(db, actor, pkg.warehouse_id ?? null);
+  const {warehouseId} = await assertIntakeParcelAccess(db, actor, {warehouse_id: pkg.warehouse_id, location_id: pkg.location_id});
   revision(pkg.revision, input.revision);
   guard(
     pkg.state !== "quarantined",
@@ -1445,6 +1535,8 @@ export async function batchIdentifyPackageItems(
   const componentIds = componentRows.map((c) => c.id);
   const componentCount = componentIds.length;
 
+  await assertReceivingAssignmentReview(db, packageId, sortedItemIds);
+
   const evidenceIds = [...new Set(input.evidence_media_ids ?? [])];
   if (evidenceIds.length > 0) {
     await attachEvidence(db, actor, evidenceIds, "label_photo", {
@@ -1458,26 +1550,26 @@ export async function batchIdentifyPackageItems(
 
   // Branch A: Uncommissioned extra items (overage) -> NEVER bill, NEVER create inspection tasks!
   if (normalizedMode === "uncommissioned_extra") {
-    if (input.order_id) {
-      await one(db, "SELECT id FROM orders WHERE id = $1 AND org_id = $2", [input.order_id, initial.org_id]);
-    }
+    const {orderId, lineId, groupId} = await verifiedExceptionScope(db, pkg, input);
     const note = (input.note ?? "Uncommissioned extra physical unit(s) received inside parcel").trim();
     const batch = await one<{ id: string }>(
       db,
       `INSERT INTO identification_batches
-         (org_id, package_id, order_id, batch_mode, item_ids, physical_unit_count, component_count, billing_unit_count, observed_summary, evidence_media_ids, requires_label_readback, operator_id)
-       VALUES ($1, $2, $3, 'uncommissioned_extra', $4, $5, $6, 0, $7::jsonb, $8, false, $9)
+         (org_id, package_id, order_id, order_line_id, service_group_id, batch_mode, item_ids, physical_unit_count, component_count, billing_unit_count, observed_summary, evidence_media_ids, requires_label_readback, operator_id)
+       VALUES ($1, $2, $3, $10, $11, 'uncommissioned_extra', $4, $5, $6, 0, $7::jsonb, $8, false, $9)
        RETURNING id`,
       [
         initial.org_id,
         packageId,
-        input.order_id ?? null,
+        orderId,
         sortedItemIds,
         sortedItemIds.length,
         componentCount,
         JSON.stringify({ ...(input.observed_attributes ?? {}), note }),
         evidenceIds,
         actor.id,
+        lineId,
+        groupId,
       ],
     );
 
@@ -1506,12 +1598,14 @@ export async function batchIdentifyPackageItems(
         ticketId,
         ticketNo,
         initial.org_id,
-        input.order_id ?? null,
+        orderId,
         `Uncommissioned extra item(s) received in parcel ${pkg.code} (${sortedItemIds.length} unit(s))`,
         JSON.stringify({
           package_id: packageId,
           package_code: pkg.code,
           identification_batch_id: batch.id,
+          order_line_id: lineId,
+          service_group_id: groupId,
           item_ids: sortedItemIds,
           customer_options: customerOptions,
           note,
@@ -1528,26 +1622,29 @@ export async function batchIdentifyPackageItems(
     const exception = await one<Record<string, any>>(
       db,
       `INSERT INTO receiving_exceptions
-         (org_id, warehouse_id, package_id, order_id, exception_type, scope_level, status, expected_qty, actual_qty, observed_summary, evidence_media_ids, ticket_id, customer_options, created_by)
-       VALUES ($1, $2, $3, $4, 'overage_uncommissioned', 'item_level', 'waiting_customer', 0, $5, $6, $7, $8, $9::jsonb, $10)
+         (org_id, warehouse_id, package_id, order_id, exception_type, scope_level, status, expected_qty, actual_qty, observed_summary, evidence_media_ids, ticket_id, customer_options, created_by, service_group_id, item_id)
+       VALUES ($1, $2, $3, $4, 'overage_uncommissioned', 'item_level', 'waiting_customer', 0, $5, $6, $7, $8, $9::jsonb, $10, $11, $12)
        RETURNING *`,
       [
         initial.org_id,
-        pkg.warehouse_id ?? null,
+        warehouseId,
         packageId,
-        input.order_id ?? null,
+        orderId,
         sortedItemIds.length,
         note,
         evidenceIds,
         ticketId,
         JSON.stringify(customerOptions),
         actor.id,
+        groupId,
+        sortedItemIds.length === 1 ? sortedItemIds[0] : null,
       ],
     );
     await db.query("UPDATE packages SET revision = revision + 1 WHERE id = $1", [packageId]);
     await event(db, "order.receiving_exception", {
       org_id: initial.org_id,
       package_id: packageId,
+      order_id: orderId,
       exception_id: exception.id,
       exception_type: "overage_uncommissioned",
       ticket_id: ticketId,
@@ -1555,6 +1652,7 @@ export async function batchIdentifyPackageItems(
     await audit(db, actor, "identify_uncommissioned_extra", "packages", packageId, {
       batch_id: batch.id,
       item_ids: sortedItemIds,
+      ticket_id: ticketId, order_id: orderId, order_line_id: lineId, service_group_id: groupId,
       exception_id: exception.id,
     });
 
@@ -1580,35 +1678,7 @@ export async function batchIdentifyPackageItems(
       "Provide a clear description of the wrong item discrepancy (at least 4 characters).",
       422,
     );
-    if (input.order_id) {
-      await one(db, "SELECT id FROM orders WHERE id = $1 AND org_id = $2", [input.order_id, initial.org_id]);
-    }
-    if (input.order_line_id) {
-      const ol = await one<{ order_id: string }>(
-        db,
-        "SELECT order_id FROM order_lines WHERE id = $1 AND org_id = $2",
-        [input.order_line_id, initial.org_id],
-      );
-      if (input.order_id) {
-        guard(ol.order_id === input.order_id, "ORDER_LINE_NOT_IN_ORDER", "Selected order line does not belong to this order.", 409);
-      }
-    }
-    if (input.service_group_id) {
-      const grp = await one<{ org_id: string; converted_order_id: string | null }>(
-        db,
-        "SELECT org_id, converted_order_id FROM commerce_service_groups WHERE id = $1 AND org_id = $2",
-        [input.service_group_id, initial.org_id],
-      );
-      if (input.order_id) {
-        guard(
-          grp.converted_order_id === input.order_id,
-          "SERVICE_GROUP_NOT_IN_ORDER",
-          "Selected service group does not belong to this order.",
-          409,
-        );
-      }
-    }
-
+    const {orderId, lineId, groupId} = await verifiedExceptionScope(db, pkg, input);
     const batch = await one<{ id: string }>(
       db,
       `INSERT INTO identification_batches
@@ -1618,9 +1688,9 @@ export async function batchIdentifyPackageItems(
       [
         initial.org_id,
         packageId,
-        input.order_id ?? null,
-        input.order_line_id ?? null,
-        input.service_group_id ?? null,
+        orderId,
+        lineId,
+        groupId,
         sortedItemIds,
         sortedItemIds.length,
         componentCount,
@@ -1655,12 +1725,14 @@ export async function batchIdentifyPackageItems(
         ticketId,
         ticketNo,
         initial.org_id,
-        input.order_id ?? null,
+        orderId,
         `Wrong item received in parcel ${pkg.code} (${sortedItemIds.length} unit(s))`,
         JSON.stringify({
           package_id: packageId,
           package_code: pkg.code,
           identification_batch_id: batch.id,
+          order_line_id: lineId,
+          service_group_id: groupId,
           item_ids: sortedItemIds,
           customer_options: customerOptions,
           note,
@@ -1674,39 +1746,40 @@ export async function batchIdentifyPackageItems(
       [uuid(), ticketId, actor.id, note, evidenceIds.length ? evidenceIds : null],
     );
 
-    if (input.order_id) {
+    if (orderId) {
       await db.query(
         `INSERT INTO order_blocks (id, order_id, reason, object_key, opened_at)
          VALUES ($1, $2, 'identity_mismatch', $3, now())
          ON CONFLICT (order_id, reason, object_key) WHERE resolved_at IS NULL DO NOTHING`,
-        [uuid(), input.order_id, `wrong_item:${batch.id}`],
+        [uuid(), orderId, `wrong_item:${batch.id}`],
       );
     }
 
     const exception = await one<Record<string, any>>(
       db,
       `INSERT INTO receiving_exceptions
-         (org_id, warehouse_id, package_id, order_id, service_group_id, exception_type, scope_level, status, observed_summary, evidence_media_ids, ticket_id, customer_options, created_by)
-       VALUES ($1, $2, $3, $4, $5, 'wrong_item', 'item_level', 'waiting_customer', $6, $7, $8, $9::jsonb, $10)
+         (org_id, warehouse_id, package_id, order_id, service_group_id, exception_type, scope_level, status, observed_summary, evidence_media_ids, ticket_id, customer_options, created_by, item_id)
+       VALUES ($1, $2, $3, $4, $5, 'wrong_item', 'item_level', 'waiting_customer', $6, $7, $8, $9::jsonb, $10, $11)
        RETURNING *`,
       [
         initial.org_id,
-        pkg.warehouse_id ?? null,
+        warehouseId,
         packageId,
-        input.order_id ?? null,
-        input.service_group_id ?? null,
+        orderId,
+        groupId,
         note,
         evidenceIds,
         ticketId,
         JSON.stringify(customerOptions),
         actor.id,
+        sortedItemIds.length === 1 ? sortedItemIds[0] : null,
       ],
     );
     await db.query("UPDATE packages SET revision = revision + 1 WHERE id = $1", [packageId]);
     await event(db, "order.receiving_exception", {
       org_id: initial.org_id,
       package_id: packageId,
-      order_id: input.order_id ?? null,
+      order_id: orderId,
       exception_id: exception.id,
       exception_type: "wrong_item",
       ticket_id: ticketId,
@@ -1714,6 +1787,7 @@ export async function batchIdentifyPackageItems(
     await audit(db, actor, "identify_wrong_item_exception", "packages", packageId, {
       batch_id: batch.id,
       item_ids: sortedItemIds,
+      ticket_id: ticketId, order_id: orderId, order_line_id: lineId, service_group_id: groupId,
       exception_id: exception.id,
     });
 
@@ -1965,9 +2039,11 @@ export async function batchIdentifyPackageItems(
 
   let printJob: Record<string, any> | null = null;
   if (input.auto_create_print_job) {
+    guard(sortedItemIds.length+componentIds.length<=100,"IDENTIFY_PRINT_BATCH_TOO_LARGE",
+      "Split this identification batch so no main unit or component is left without its required sticker.",422);
     printJob = await createPrintJob(db, actor, {
       label_type: "item",
-      target_ids: [...sortedItemIds, ...componentIds].slice(0, 100),
+      target_ids: [...sortedItemIds, ...componentIds],
       ...(pkg.warehouse_id ? { warehouse_id: pkg.warehouse_id } : {}),
       ...(input.workstation_id ? { workstation_id: input.workstation_id } : {}),
       ...(input.device_id ? { device_id: input.device_id } : {}),
@@ -2029,45 +2105,66 @@ export async function recordReceivingException(
     "SELECT * FROM packages WHERE id = $1 FOR UPDATE",
     [packageId],
   );
-  await assertWarehouseAccess(db, actor, pkg.warehouse_id ?? null);
-  if (input.revision !== undefined) {
-    revision(pkg.revision, input.revision);
+  const { warehouseId } = await assertIntakeParcelAccess(db, actor, {warehouse_id: pkg.warehouse_id, location_id: pkg.location_id});
+  if (input.revision !== undefined) revision(pkg.revision, input.revision);
+  const kind = input.exception_type;
+  const itemScope = input.scope_level === "item_level";
+  const parcelScope = input.scope_level === "parcel_level";
+  guard(itemScope === Boolean(input.item_id) &&
+    (!input.print_job_item_id || (itemScope && kind === "mislabelled_item")),
+    "RECEIVING_EXCEPTION_TARGET_REQUIRED", "Select a physical target for item-level exceptions only.", 422);
+  if (kind === "wrong_item" || kind === "overage_uncommissioned") {
+    // The mobile/single-item route must use the same isolation, ticket, billing
+    // and order-block transaction as the identification workbench.
+    guard(input.item_id && itemScope, "RECEIVING_EXCEPTION_TARGET_REQUIRED", "Select a physical unit.", 422);
+    const result = await batchIdentifyPackageItems(db, actor, packageId, {
+      revision: pkg.revision, mode: kind === "wrong_item" ? "wrong_item_exception" : "uncommissioned_extra",
+      item_ids: [input.item_id], order_id: input.order_id, order_line_id: input.order_line_id,
+      service_group_id: input.service_group_id, evidence_media_ids: input.evidence_media_ids, note: input.note,
+    });
+    guard("exception" in result && result.exception, "RECEIVING_EXCEPTION_REVIEW_REQUIRED", "Recheck the isolated unit.", 409);
+    return {...result.exception, ticket_no: result.ticket_no, package_revision: Number(pkg.revision) + 1};
   }
-  let effectiveOrderId: string | null = input.order_id ?? null;
-  if (effectiveOrderId) {
-    guard(pkg.org_id, "PARCEL_OWNER_UNVERIFIED", "Verify parcel customer ownership before linking an order exception.", 409);
-    await one(db, "SELECT id FROM orders WHERE id = $1 AND org_id = $2", [effectiveOrderId, pkg.org_id]);
+  // Preserve a dock-level mobile observation before any unit has been recorded
+  // on an unowned parcel. Once unpacked, a missing part belongs to its main unit.
+  const dockObservation = kind === "missing_component" && parcelScope && !pkg.org_id &&
+    !(await db.query("SELECT 1 FROM warehouse_items WHERE package_id=$1 LIMIT 1", [packageId])).rowCount;
+  const scopeAllowed = kind === "mislabelled_item" ? parcelScope || itemScope
+    : kind === "damaged_item" ? itemScope
+    : kind === "missing_component" ? itemScope || dockObservation
+    : kind === "shortage_confirmed" ? !itemScope
+    : parcelScope;
+  guard(scopeAllowed, "RECEIVING_EXCEPTION_TARGET_REQUIRED", "Choose a valid target for this exception.", 422);
+  guard(kind !== "unmatched_parcel" || (!pkg.org_id && pkg.state === "unmatched"),
+    "RECEIVING_EXCEPTION_SCOPE_MISMATCH", "This parcel has already been attributed.", 409);
+  const item = input.item_id ? await one<Record<string, any>>(db, `
+    SELECT w.*, sl.warehouse_id AS item_warehouse_id, a.order_line_id AS bound_line_id,
+           COALESCE(parent.service_group_id,w.service_group_id) AS bound_group_id
+    FROM warehouse_items w
+    LEFT JOIN warehouse_items parent ON parent.id=w.parent_item_id AND parent.package_id=w.package_id
+      AND parent.org_id IS NOT DISTINCT FROM w.org_id AND parent.item_kind='physical_unit'
+    LEFT JOIN order_line_item_links a ON a.item_id=COALESCE(parent.id,w.id) AND a.org_id=w.org_id AND a.unlinked_at IS NULL
+    LEFT JOIN storage_locations sl ON sl.id=w.location_id
+    WHERE w.id=$1 AND w.package_id=$2 AND w.org_id IS NOT DISTINCT FROM $3::uuid
+      AND ((w.parent_item_id IS NULL AND w.item_kind='physical_unit') OR (w.item_kind='set_component' AND parent.id IS NOT NULL))
+    FOR UPDATE OF w`, [input.item_id, packageId, pkg.org_id]) : undefined;
+  if (item) {
+    guard((!item.item_warehouse_id || item.item_warehouse_id === warehouseId) &&
+      ["received","stored"].includes(item.custody_state) && pkg.state !== "quarantined" &&
+      item.identity_state !== "quarantined" && item.condition_state !== "restricted" &&
+      (kind !== "missing_component" || !item.parent_item_id),
+      "RECEIVING_EXCEPTION_SCOPE_MISMATCH", "Recheck the target and its current custody.", 409);
+    const pending = await db.query(`SELECT 1 FROM receiving_exceptions
+      WHERE package_id=$1 AND item_id=$2 AND exception_type=$3 AND status<>'resolved' LIMIT 1`,
+      [packageId, item.id, kind]);
+    guard(!pending.rowCount, "RECEIVING_EXCEPTION_REVIEW_REQUIRED", "Review the existing exception for this unit.", 409);
   }
-  if (input.order_line_id) {
-    guard(pkg.org_id, "PARCEL_OWNER_UNVERIFIED", "Verify parcel customer ownership before linking an order line.", 409);
-    const ol = await one<{ order_id: string }>(
-      db,
-      "SELECT order_id FROM order_lines WHERE id = $1 AND org_id = $2",
-      [input.order_line_id, pkg.org_id],
-    );
-    if (effectiveOrderId) {
-      guard(ol.order_id === effectiveOrderId, "ORDER_LINE_NOT_IN_ORDER", "Selected order line does not belong to this order.", 409);
-    } else {
-      effectiveOrderId = ol.order_id;
-    }
-  }
-  if (input.service_group_id) {
-    guard(pkg.org_id, "PARCEL_OWNER_UNVERIFIED", "Verify parcel customer ownership before linking a service group.", 409);
-    const grp = await one<{ converted_order_id: string | null }>(
-      db,
-      "SELECT converted_order_id FROM commerce_service_groups WHERE id = $1 AND org_id = $2",
-      [input.service_group_id, pkg.org_id],
-    );
-    if (effectiveOrderId) {
-      guard(
-        grp.converted_order_id === effectiveOrderId,
-        "SERVICE_GROUP_NOT_IN_ORDER",
-        "Selected service group does not belong to this order.",
-        409,
-      );
-    } else if (grp.converted_order_id) {
-      effectiveOrderId = grp.converted_order_id;
-    }
+  const {orderId: effectiveOrderId, lineId, groupId} = await verifiedExceptionScope(db, pkg, input, item);
+  if (kind === "shortage_confirmed") {
+    guard(parcelScope || effectiveOrderId, "RECEIVING_EXCEPTION_TARGET_REQUIRED", "Select the paid scope being counted.", 422);
+    guard((input.expected_qty === undefined && input.actual_qty === undefined) ||
+      (input.expected_qty !== undefined && input.actual_qty !== undefined && input.expected_qty > input.actual_qty),
+      "RECEIVING_EXCEPTION_SCOPE_MISMATCH", "Check the expected and actual shortage counts.", 409);
   }
 
   // Anti-fabrication guard: NEVER allow SKU-level shortage while parcel/order unpacking is incomplete or unidentified items remain!
@@ -2139,37 +2236,38 @@ export async function recordReceivingException(
     });
   }
 
-  if (input.item_id) {
-    const targetItem = await one<{ id: string; package_id: string }>(
-      db,
-      "SELECT id, package_id FROM warehouse_items WHERE id = $1 FOR UPDATE",
-      [input.item_id],
-    );
-    guard(targetItem.package_id === packageId, "NOT_FOUND", "Item does not belong to this package.", 404);
-    if (input.exception_type === "damaged_item") {
-      await db.query(
-        "UPDATE warehouse_items SET condition_state = 'damaged', revision = revision + 1 WHERE id = $1",
-        [input.item_id],
-      );
-    } else if (input.exception_type === "mislabelled_item") {
-      await db.query(
-        `UPDATE warehouse_items
-         SET label_readback_verified_at = NULL,
-             label_readback_verified_by = NULL,
-             label_readback_job_id = NULL,
-             label_readback_required = true,
-             revision = revision + 1
-         WHERE id = $1`,
-        [input.item_id],
-      );
-    }
+  let voidedPrintItem: string | null = null;
+  if (item && kind === "damaged_item") {
+    await db.query("UPDATE warehouse_items SET condition_state='damaged',revision=revision+1 WHERE id=$1", [item.id]);
   }
-
-  if (input.exception_type === "mislabelled_item" && input.print_job_item_id) {
-    await voidPrintJobItem(db, actor, input.print_job_item_id, {
-      reason: input.note,
-      quarantine: false,
-    });
+  if (item && kind === "mislabelled_item") {
+    const {rows:[label]} = await withReadbackLock(() => db.query(`
+      SELECT current_label.* FROM warehouse_items w
+      JOIN LATERAL (${latestReceivingLabel} FOR UPDATE OF ji,j NOWAIT) current_label ON true
+      WHERE w.id=$1`, [item.id]));
+    const live = label && label.job_status !== "cancelled" && !["voided","quarantined"].includes(label.status);
+    // Older mobile clients have no print row selector. Never guess between two
+    // live labels, or silently void a previous sticker after a reprint.
+    const otherLive = !input.print_job_item_id && (await db.query(`
+      SELECT 1 FROM label_print_job_items ji JOIN label_print_jobs j ON j.id=ji.job_id
+      WHERE ji.target_type='item' AND ji.target_id=$1 AND NOT j.is_test AND j.status<>'cancelled'
+        AND ji.status NOT IN ('voided','quarantined') AND ji.id IS DISTINCT FROM $2::uuid LIMIT 1`,
+      [item.id, label?.id ?? null])).rowCount;
+    guard(!otherLive && (!input.print_job_item_id || (live && label.id === input.print_job_item_id)) &&
+      (!live || (label.entity_code === item.code && label.warehouse_id === warehouseId &&
+        ["device_printed","awaiting_readback","readback_verified"].includes(label.status))),
+      "RECEIVING_LABEL_TARGET_MISMATCH", "Recheck the current production sticker on this unit.", 409);
+    if (live) {
+      voidedPrintItem = label.id;
+      await voidPrintJobItem(db, actor, label.id, {reason: input.note.slice(0,500), quarantine: false});
+    }
+    // voidPrintJobItem already clears the last verified sticker. Older history
+    // must never keep this unit verified, and a never-printed unit needs a label too.
+    await db.query(`UPDATE warehouse_items SET label_readback_verified_at=NULL,
+      label_readback_verified_by=NULL, label_readback_job_id=NULL, label_readback_required=true, revision=revision+1
+      WHERE id=$1 AND ($2::uuid IS NULL OR label_readback_verified_at IS NOT NULL
+        OR label_readback_verified_by IS NOT NULL OR label_readback_job_id IS NOT NULL OR NOT label_readback_required)`,
+      [item.id, voidedPrintItem]);
   }
 
   let ticketId: string | null = null;
@@ -2191,6 +2289,9 @@ export async function recordReceivingException(
           package_code: pkg.code,
           exception_type: input.exception_type,
           scope_level: input.scope_level,
+          item_id: input.item_id ?? null,
+          order_line_id: lineId,
+          service_group_id: groupId,
           expected_qty: input.expected_qty ?? null,
           actual_qty: input.actual_qty ?? null,
           note: input.note,
@@ -2213,11 +2314,11 @@ export async function recordReceivingException(
      RETURNING *`,
     [
       pkg.org_id ?? null,
-      pkg.warehouse_id ?? null,
+      warehouseId,
       packageId,
       input.item_id ?? null,
       effectiveOrderId,
-      input.service_group_id ?? null,
+      groupId,
       input.exception_type,
       input.scope_level,
       pkg.org_id ? "waiting_customer" : "open",
@@ -2232,7 +2333,16 @@ export async function recordReceivingException(
   );
 
   await db.query("UPDATE packages SET revision = revision + 1 WHERE id = $1", [packageId]);
+  if (pkg.org_id) {
+    await event(db, "order.receiving_exception", {
+      org_id: pkg.org_id, package_id: packageId, order_id: effectiveOrderId,
+      exception_id: exception.id, exception_type: kind, ticket_id: ticketId,
+    });
+  }
   await audit(db, actor, "record_receiving_exception", "packages", packageId, {
+    item_id: input.item_id ?? null, order_id: effectiveOrderId, order_line_id: lineId,
+    service_group_id: groupId, voided_print_job_item_id: voidedPrintItem,
+    evidence_media_ids: evidenceIds, ticket_id: ticketId,
     exception_id: exception.id,
     exception_type: input.exception_type,
     scope_level: input.scope_level,
@@ -2254,59 +2364,91 @@ export async function resolveReceivingException(
 ) {
   role(actor, "receiver", "warehouse_admin", "support", "super_admin");
   const input = resolveReceivingExceptionSchema.parse(rawInput);
-  const exc = await one<Record<string, any>>(
-    db,
-    "SELECT * FROM receiving_exceptions WHERE id = $1 FOR UPDATE",
-    [exceptionId],
-  );
-  await assertWarehouseAccess(db, actor, exc.warehouse_id ?? null);
-  guard(
-    exc.status !== "resolved",
-    "RECEIVING_EXCEPTION_ALREADY_RESOLVED",
-    "This receiving exception has already been resolved.",
-    409,
-  );
+  guard(input.note.length >= 4 && input.note !== "仓库核实后已妥善处理", "RECEIVING_EXCEPTION_NOTE_REQUIRED",
+    "Record the checks performed and their outcome.", 422);
+  const initial = await one<{package_id:string; org_id:string|null}>(db,`
+    SELECT re.package_id,p.org_id FROM receiving_exceptions re JOIN packages p ON p.id=re.package_id WHERE re.id=$1`,
+    [exceptionId]);
+  if (initial.org_id) await lock(db, "org:" + initial.org_id);
+  const pkg = await one<Record<string,any>>(db, "SELECT * FROM packages WHERE id=$1 FOR UPDATE", [initial.package_id]);
+  const {warehouseId} = await assertIntakeParcelAccess(db, actor, {warehouse_id:pkg.warehouse_id, location_id:pkg.location_id});
+  const exc = await one<Record<string,any>>(db,
+    "SELECT * FROM receiving_exceptions WHERE id=$1 AND package_id=$2 FOR UPDATE", [exceptionId, pkg.id]);
+  guard(!exc.warehouse_id || exc.warehouse_id === warehouseId, "NOT_FOUND", "Receiving exception not found.", 404);
+  guard(exc.status !== "resolved", "RECEIVING_EXCEPTION_ALREADY_RESOLVED",
+    "This receiving exception has already been resolved.", 409);
+  guard(pkg.org_id && exc.exception_type !== "unmatched_parcel" && exc.status !== "quarantined" &&
+    pkg.state !== "quarantined" && (!exc.org_id || exc.org_id === pkg.org_id),
+    "RECEIVING_EXCEPTION_REVIEW_REQUIRED", "Complete ownership or quarantine review through intake first.", 409);
 
-  const updated = await one<Record<string, any>>(
-    db,
-    `UPDATE receiving_exceptions
-     SET status = 'resolved',
-         resolution_note = $2,
-         resolved_by = $3,
-         resolved_at = now(),
-         updated_at = now()
-     WHERE id = $1
-     RETURNING *`,
-    [exceptionId, input.note, actor.id],
-  );
+  let verifiedJobId: string | null = null;
+  if (exc.exception_type === "mislabelled_item" && exc.scope_level === "item_level") {
+    // Compare timestamps inside PostgreSQL to retain microseconds. Both the
+    // production row and the physical unit must attest to the replacement.
+    const {rows:[verified]} = await withReadbackLock(() => db.query(`
+      SELECT label.job_id FROM receiving_exceptions re
+      JOIN warehouse_items w ON w.id=re.item_id AND w.package_id=re.package_id
+      JOIN LATERAL (${latestReceivingLabel} FOR UPDATE OF ji,j NOWAIT) label ON true
+      WHERE re.id=$1 AND w.org_id IS NOT DISTINCT FROM $2::uuid AND label.entity_code=w.code
+        AND label.warehouse_id IS NOT DISTINCT FROM $3::uuid AND label.created_at>re.created_at
+        AND label.unique_recovery_qr AND label.job_status<>'cancelled' AND label.status='readback_verified'
+        AND label.readback_verified_at>=label.created_at AND label.readback_verified_by IS NOT NULL
+        AND w.label_readback_job_id=label.job_id AND w.label_readback_verified_at>=label.created_at
+        AND w.label_readback_verified_by IS NOT NULL
+      FOR UPDATE OF w NOWAIT`, [exceptionId, pkg.org_id, warehouseId]));
+    guard(verified, "RECEIVING_LABEL_RECHECK_REQUIRED", "Reprint and verify the new sticker on this unit first.", 409);
+    verifiedJobId = verified.job_id;
+  }
 
   if (exc.ticket_id) {
-    await db.query(
-      `UPDATE tickets
-       SET state = 'resolved', resolved_at = now(), next_action_at = null, revision = revision + 1
-       WHERE id = $1 AND state <> 'closed'`,
-      [exc.ticket_id],
-    );
-  }
-  if (input.resolve_order_blocks && exc.order_id && exc.exception_type === "wrong_item" && exc.ticket_id) {
-    const tkRow = (
-      await db.query<{ batch_id: string | null }>(
-        "SELECT details->>'identification_batch_id' AS batch_id FROM tickets WHERE id = $1",
-        [exc.ticket_id],
-      )
-    ).rows[0];
-    if (tkRow?.batch_id) {
-      await db.query(
-        `UPDATE order_blocks
-         SET resolved_at = now()
-         WHERE order_id = $1 AND reason = 'identity_mismatch' AND object_key = $2 AND resolved_at IS NULL`,
-        [exc.order_id, `wrong_item:${tkRow.batch_id}`],
-      );
-    }
+    const {rows:[ticket]} = await db.query(`SELECT k.id FROM tickets k
+      WHERE k.id=$1 AND k.category='receipt_mismatch' AND k.org_id=$2 AND k.order_id IS NOT DISTINCT FROM $3::uuid
+        AND k.details->>'package_id'=$4 AND k.merged_into_ticket_id IS NULL
+        AND (k.warehouse_id IS NULL OR k.warehouse_id=$5)
+        AND (k.details->>'exception_type' IS NULL OR k.details->>'exception_type'=$6)
+        AND (k.details->>'item_id' IS NULL OR k.details->>'item_id'=$7)
+      FOR UPDATE OF k`, [exc.ticket_id, exc.org_id, exc.order_id, pkg.id, warehouseId, exc.exception_type, exc.item_id]);
+    guard(ticket, "RECEIVING_EXCEPTION_REVIEW_REQUIRED", "Recheck the receiving case and linked ticket.", 409);
   }
 
+  const {rows:[block]} = await db.query(`SELECT link.* FROM receiving_exceptions re
+    JOIN tickets k ON k.id=re.ticket_id JOIN LATERAL (${receivingBlock} FOR UPDATE OF ob) link ON true
+    WHERE re.id=$1`, [exceptionId]);
+  guard(!input.resolve_order_blocks || block, "RECEIVING_EXCEPTION_BLOCK_MISMATCH",
+    "No active order block is confirmed for this case.", 409);
+  guard(!block || input.resolve_order_blocks, "RECEIVING_EXCEPTION_BLOCK_CONFIRMATION_REQUIRED",
+    "Confirm the outcome before releasing this case's order block.", 409);
+  if (block) {
+    await db.query("UPDATE order_blocks SET resolved_at=now() WHERE id=$1 AND resolved_at IS NULL", [block.id]);
+  } else if (exc.exception_type === "wrong_item") {
+    // A mismatched ticket must not turn a real active block into an orphan.
+    const unverified = await db.query(`
+      SELECT 1 FROM audit_events ae JOIN identification_batches ib ON ib.id::text=ae.after->>'batch_id'
+      JOIN order_blocks ob ON ob.order_id=ib.order_id AND ob.reason='identity_mismatch'
+        AND ob.object_key='wrong_item:' || ib.id::text AND ob.resolved_at IS NULL
+      WHERE ae.action='identify_wrong_item_exception' AND ae.entity_type='packages'
+        AND ae.entity_id=$1 AND ae.after->>'exception_id'=$2 LIMIT 1`, [pkg.id, exceptionId]);
+    guard(!unverified.rowCount, "RECEIVING_EXCEPTION_BLOCK_MISMATCH", "Recheck the original wrong-item hold.", 409);
+  }
+
+  const updated = await one<Record<string,any>>(db, `UPDATE receiving_exceptions
+    SET status='resolved', resolution_note=$2, resolved_by=$3, resolved_at=now(), updated_at=now()
+    WHERE id=$1 RETURNING *`, [exceptionId, input.note, actor.id]);
+  if (exc.ticket_id) {
+    const changed = await db.query(`UPDATE tickets SET state='resolved', resolved_at=now(),
+      next_action_at=NULL, next_follow_up_at=NULL, revision=revision+1
+      WHERE id=$1 AND state IN ('open','waiting_customer','waiting_internal')`, [exc.ticket_id]);
+    if (changed.rowCount) {
+      await db.query(`INSERT INTO ticket_events (id,ticket_id,actor_type,actor_id,kind,body,visibility,source_channel)
+        VALUES ($1,$2,'staff',$3,'state_change',$4,'internal','staff_portal')`, [uuid(),exc.ticket_id,actor.id,input.note]);
+    }
+  }
+  await db.query("UPDATE packages SET revision=revision+1 WHERE id=$1", [pkg.id]);
   await audit(db, actor, "resolve_receiving_exception", "receiving_exceptions", exceptionId, {
-    resolution_note: input.note,
+    resolution_note: input.note, package_id: pkg.id, item_id: exc.item_id, order_id: exc.order_id,
+    ticket_id: exc.ticket_id, verified_print_job_id: verifiedJobId,
+    resolved_block_id: block?.id ?? null, identification_batch_id: block?.batch_id ?? null,
+    resolve_order_blocks: input.resolve_order_blocks,
   });
   return updated;
 }
@@ -2340,7 +2482,7 @@ export async function verifyReceivingReadback(db: DB, actor: Actor, rawInput: un
       result = await verifyPrintJobReadback(db, actor, input.print_job_id, {
         scanned_codes: scannedCodes,
         scanner_device_id: input.scanner_device_id,
-      });
+      }, {packageId: input.package_id});
     } catch (err) {
       if (err instanceof Problem && err.code === "VERSION_CONFLICT") throw err;
       await persistBlockedScanAudit({

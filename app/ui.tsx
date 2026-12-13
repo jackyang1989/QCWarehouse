@@ -319,10 +319,13 @@ export function FileInput({name="photo",accept="image/jpeg,image/png,image/webp,
   name?:string;accept?:string;required?:boolean;capture?:"user"|"environment";multiple?:boolean;
 }) {
   const zh=useIsChinese();
-  const [fileName,setFileName]=useState("");
+  const [fileNames,setFileNames]=useState<string[]>([]);
+  const selectedName=fileNames.length>1
+    ? (zh?`已选 ${fileNames.length} 张照片 (${fileNames.join(", ")})`:`${fileNames.length} files: ${fileNames.join(", ")}`)
+    : (fileNames[0]??"");
   return <span className="file-picker">
     <span className="file-picker-btn">{zh?(multiple?"选择多张照片":"选择文件"):(multiple?"Choose photos":"Choose file")}</span>
-    <span className="file-picker-name">{fileName||(zh?"未选择文件":"No file chosen")}</span>
+    <span className="file-picker-name">{selectedName||(zh?"未选择文件":"No file chosen")}</span>
     <input
       type="file"
       name={name}
@@ -331,21 +334,20 @@ export function FileInput({name="photo",accept="image/jpeg,image/png,image/webp,
       multiple={multiple}
       required={required}
       onChange={e=>{
-        const files=Array.from(e.target.files??[]);
-        setFileName(files.length>1?(zh?`已选 ${files.length} 张照片 (${files.map(f=>f.name).join(", ")})`:`${files.length} files: ${files.map(f=>f.name).join(", ")}`):(files[0]?.name??""));
+        setFileNames(Array.from(e.target.files??[],file=>file.name));
       }}
     />
   </span>;
 }
-export function useLoad(path:string|null,{clearOnDenied=false}:{clearOnDenied?:boolean}={}) {
+export function useLoad(path:string|null,{clearOnDenied=false,refreshKey}:{clearOnDenied?:boolean;refreshKey?:number}={}) {
   const [result,setResult]=useState<{
-    path:string;version:number;loadedVersion?:number;data?:Row;error:string;errorCause?:unknown;interrupted?:boolean;denied?:boolean;
+    path:string;version:number;refreshKey?:number;loadedVersion?:number;data?:Row;error:string;errorCause?:unknown;interrupted?:boolean;denied?:boolean;
   }>();
   const [version,tick]=useState(0);
   useEffect(()=>{
     if(!path)return;
     let active=true;
-    request(path).then(data=>{if(active)setResult({path,version,loadedVersion:version,data,error:""});}).catch(e=>{
+    request(path).then(data=>{if(active)setResult({path,version,refreshKey,loadedVersion:version,data,error:""});}).catch(e=>{
       if(active)setResult(previous=>{
         const prior=previous?.path===path?previous:undefined;
         // A transport interruption can retain a verified draft, never a
@@ -355,14 +357,14 @@ export function useLoad(path:string|null,{clearOnDenied=false}:{clearOnDenied?:b
         // Failed refreshes cannot republish a previously denied object.
         const denied=(clearOnDenied&&prior?.denied===true)||
           (e instanceof RequestError&&[401,403,404].includes(e.status??0));
-        return {path,version,loadedVersion:prior?.loadedVersion,data:denied&&clearOnDenied ? undefined : prior?.data,error:e.message,errorCause:e,interrupted,denied};
+        return {path,version,refreshKey,loadedVersion:prior?.loadedVersion,data:denied&&clearOnDenied ? undefined : prior?.data,error:e.message,errorCause:e,interrupted,denied};
       });
     });
     return ()=>{active=false;};
-  },[path,version,clearOnDenied]);
+  },[path,version,clearOnDenied,refreshKey]);
   const reload=useCallback(()=>tick(x=>x+1),[]);
   const current=result?.path===path?result:undefined;
-  return {data:current?.data,error:current?.error??"",errorCause:current?.errorCause,reload,loadedVersion:current?.loadedVersion,refreshing:!!path&&current?.version!==version,
+  return {data:current?.data,error:current?.error??"",errorCause:current?.errorCause,reload,loadedVersion:current?.loadedVersion,refreshing:!!path&&(!current||current.version!==version||current.refreshKey!==refreshKey),
     interrupted:current?.interrupted===true,denied:current?.denied===true};
 }
 type ErrorCopy=(cause:unknown, context:{idempotent:boolean})=>string;

@@ -25,7 +25,7 @@ const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin
 
 const { handle } = await import("../packages/core/http");
 const { pool } = await import("../packages/db");
-const { decodeLabelImage } = await import("../packages/core/labels");
+const { decodeLabelImage, decodeQrMatrix, encodeQrMatrix, renderLabelPng } = await import("../packages/core/labels");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
 const { resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
 const { signBridgeDispatchTicket, sha256Hex } = await import("../packages/core/print-bridge-protocol");
@@ -871,4 +871,22 @@ test("T41-4: Append-only label_print_events proof, void/quarantine, RBAC, portal
     const zhMsg = localizeErrorCode(code, "zh-CN");
     assert(enMsg && zhMsg && enMsg !== zhMsg, `Missing bilingual error localization for ${code}`);
   }
+});
+
+test("Wrong-label recovery preview uses the replacement sticker QR and preserves the physical item barcode", async () => {
+  const {default:sharp}=await import("sharp");
+  const itemCode="S54881";
+  const replacementSerial="LBL-S54881-3AC8DE";
+  const png=await renderLabelPng(itemCode,"item","standard_80x50",{qrPayload:replacementSerial});
+  const {data,info}=await sharp(png).grayscale().raw().toBuffer({resolveWithObject:true});
+  const size=encodeQrMatrix(replacementSerial).length;
+  const px=Math.max(3,Math.floor(Math.floor(info.height*0.58)/(size+8)));
+  const center=Math.floor(px/2);
+  const matrix=Array.from({length:size},(_,row)=>Array.from({length:size},(_,col)=>{
+    const x=16+(col+4)*px+center, y=14+(row+4)*px+center;
+    return data[(y*info.width+x)*info.channels]!<128;
+  }));
+  assert.equal(decodeQrMatrix(matrix),replacementSerial);
+  const barcode=await decodeLabelImage(png);
+  assert.deepEqual([barcode.decoded,barcode.symbology,barcode.code],[true,"CODE_128B",itemCode]);
 });

@@ -2,7 +2,7 @@ import { projectInstructionHolds } from "./instruction-delta";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { type DB } from "../db";
-import { audit, code, event, guard, one, organization, role, uuid, type Actor } from "./common";
+import { audit, code, event, guard, lock, one, organization, role, uuid, type Actor } from "./common";
 import { hasDeclaredVariant, matchesDeclaredVariant, type VariantAllocations } from "./commerce-variants";
 import { assertBenchmarkCallableForMatching, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
@@ -14,6 +14,8 @@ import { readInspectionBatchDelivery } from "./inspection-batch-agreement";
 import { verifiedBatchReadiness, verifiedPhysicalReadiness } from "./batch-readiness-evidence";
 import { requireVideoTaskRoute } from "./commercial-video";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
+import { receivingReviewItemIds } from "./intake";
+import { publishedReceivingPhotos } from "./media";
 import { purchasedWeighing } from "./weighing-execution";
 
 export const SAMPLING_METHODS = [
@@ -113,6 +115,7 @@ interface CandidateItemRow {
   active_plan_role: string | null;
   sku_key: string;
   declared_variant_id?: string;
+  receiving_review_pending?: boolean;
 }
 
 interface ModuleCoverageDef {
@@ -357,7 +360,9 @@ async function loadLineScopeContext(
     )
   ).rows;
 
+  const receivingReview=await receivingReviewItemIds(db,rawItems.map(row=>row.id));
   const allItems: CandidateItemRow[] = rawItems.map((r) => ({
+    receiving_review_pending:receivingReview.has(r.id),
     ...r,
     sku_key: deriveSkuKey(r.actual_attributes, r.linked_declared_fields),
     declared_variant_id: identifySamplingVariant(declaredVariants, r.actual_attributes, r.linked_declared_fields),
@@ -411,7 +416,7 @@ async function loadLineScopeContext(
   const eligibleCandidates = allItems.filter(
     (it) =>
       it.identity_state === "identified" &&
-      (!usesVariantAllocation || Boolean(it.declared_variant_id)) &&
+      !it.receiving_review_pending && (!usesVariantAllocation || Boolean(it.declared_variant_id)) &&
       (!it.label_readback_required || Boolean(it.label_readback_verified_at)) &&
       it.sampling_disposition !== "selected_for_inspection" &&
       it.sampling_disposition !== "replaced_out" &&
@@ -909,7 +914,7 @@ export async function getSamplingContext(db: DB, actor: Actor, rawQuery: unknown
           if (it.sampling_disposition === "selected_for_inspection") entry.selected += 1;
           else if (it.sampling_disposition === "uninspected_custody_only") entry.uninspected += 1;
           if (
-            (!it.label_readback_required || Boolean(it.label_readback_verified_at)) &&
+            !it.receiving_review_pending && (!it.label_readback_required || Boolean(it.label_readback_verified_at)) &&
             it.sampling_disposition !== "selected_for_inspection" &&
             it.sampling_disposition !== "replaced_out"
           ) {
@@ -934,6 +939,7 @@ export async function getSamplingContext(db: DB, actor: Actor, rawQuery: unknown
           identified_ready_qty: ctx.eligibleCandidates.length,
           unidentified_pending_qty: ctx.unidentifiedPending.length,
           unverified_readback_qty: ctx.unverifiedReadback.length,
+          receiving_review_pending_qty:ctx.allItems.filter(item=>item.receiving_review_pending).length,
           purchased_base_inspection_qty: ctx.purchasedBaseQty,
           is_full_batch_inbound: Boolean(ctx.serviceGroup?.is_full_batch_inbound),
           sampling_strategy: ctx.serviceGroup?.sampling_strategy ?? "full",
@@ -1038,6 +1044,8 @@ export async function previewSamplingPlan(db: DB, actor: Actor, rawInput: unknow
 export async function lockSamplingPlan(db: DB, actor: Actor, rawInput: unknown) {
   role(actor, "receiver", "warehouse_admin", "super_admin");
   const input = lockSamplingPlanSchema.parse(rawInput);
+  const orderIdentity=await one<{org_id:string}>(db,"SELECT org_id FROM orders WHERE id=$1",[input.order_id]);
+  await lock(db,"org:"+orderIdentity.org_id);
   await db.query("SELECT id FROM orders WHERE id = $1 FOR UPDATE", [input.order_id]);
   const ctx = await loadLineScopeContext(db, actor, {
     order_id: input.order_id,
@@ -1359,6 +1367,8 @@ export async function replaceSamplingPlanItem(
 ) {
   role(actor, "receiver", "warehouse_admin", "inspector", "super_admin");
   const input = replaceSamplingItemSchema.parse(rawInput);
+  const planIdentity=await one<{org_id:string}>(db,"SELECT org_id FROM sampling_plan_versions WHERE id=$1",[planId]);
+  await lock(db,"org:"+planIdentity.org_id);
 
   const plan = await one<Record<string, any>>(
     db,
@@ -1378,14 +1388,15 @@ export async function replaceSamplingPlanItem(
     409,
   );
 
-  if (!input.same_approved_scope) {
-    guard(
-      Boolean(input.customer_approved_by || input.supervisor_approved_by),
-      "REPLACEMENT_OUT_OF_SCOPE",
-      "Replacement outside the originally approved SKU/scope requires explicit customer or supervisor authorization.",
-      409,
-    );
-  }
+  // A submitted user identifier is not evidence of someone else's consent.
+  // Cross-scope approval must come from the authenticated warehouse supervisor.
+  // Customer authorization and paid changes must use their separate workflow.
+  const actingSupervisor = (actor.roles.includes("warehouse_admin") || actor.roles.includes("super_admin")) &&
+    input.supervisor_approved_by===actor.id;
+  guard(!input.customer_approved_by && (!input.supervisor_approved_by || actingSupervisor),
+    "REPLACEMENT_OUT_OF_SCOPE","Replacement approval must be recorded by the authenticated authorized approver.",409);
+  guard(input.fee_delta_cents===0,"REPLACEMENT_OUT_OF_SCOPE",
+    "A fee-changing replacement requires a separate approved commercial adjustment.",409);
 
   const origPlanItem = await one<Record<string, any>>(
     db,
@@ -1439,14 +1450,19 @@ export async function replaceSamplingPlanItem(
 
   const repItem = await one<Record<string, any>>(
     db,
-    `SELECT w.*, p.warehouse_id AS pkg_warehouse_id, p.advice_id AS pkg_advice_id,
+    `SELECT w.*, COALESCE(p.warehouse_id,sl.warehouse_id) AS pkg_warehouse_id, p.advice_id AS pkg_advice_id,
             COALESCE(w.actual_attributes, '{}'::jsonb) AS attrs
      FROM warehouse_items w
      JOIN packages p ON p.id = w.package_id
+     LEFT JOIN storage_locations sl ON sl.id=w.location_id
      WHERE w.id = $1 AND w.org_id = $2 FOR UPDATE OF w`,
     [input.replacement_item_id, plan.org_id],
   );
   await assertWarehouseAccess(db, actor, repItem.pkg_warehouse_id ?? null);
+  guard(!(await receivingReviewItemIds(db,[repItem.id])).size,"RECEIVING_EXCEPTION_REVIEW_REQUIRED",
+    "Resolve the replacement unit's receiving exception before using it.",409);
+  guard(!plan.warehouse_id||plan.warehouse_id===repItem.pkg_warehouse_id,"REPLACEMENT_OUT_OF_SCOPE",
+    "The replacement sample must be in the warehouse assigned to the sampling plan.",409);
   guard(
     repItem.parent_item_id === null &&
       repItem.identity_state === "identified" &&
@@ -1514,7 +1530,7 @@ export async function replaceSamplingPlanItem(
   const effectiveSameApprovedScope = input.same_approved_scope && !skuChanged;
   if (!effectiveSameApprovedScope) {
     guard(
-      Boolean(input.customer_approved_by || input.supervisor_approved_by),
+      actingSupervisor,
       "REPLACEMENT_OUT_OF_SCOPE",
       "Replacement outside the originally approved SKU/scope requires explicit customer or supervisor authorization.",
       409,
@@ -1740,11 +1756,11 @@ export async function replaceSamplingPlanItem(
       replacementTaskId,
       input.reason_code,
       input.reason_note,
-      input.same_approved_scope && !skuChanged,
-      !(input.same_approved_scope && !skuChanged),
-      input.customer_approved_by ?? null,
-      input.supervisor_approved_by ?? null,
-      input.fee_delta_cents,
+      effectiveSameApprovedScope,
+      !effectiveSameApprovedScope,
+      null,
+      actingSupervisor ? actor.id : null,
+      0,
       actor.id,
     ],
   );
@@ -2010,6 +2026,8 @@ export async function compileSamplingPlanBatch(
   const escalate = command.escalate_video_scope === true;
   if (escalate) role(actor,"warehouse_admin","super_admin");
   const input = escalate ? normalCompile.parse({}) : command;
+  const planIdentity=await one<{org_id:string}>(db,"SELECT org_id FROM sampling_plan_versions WHERE id=$1",[planId]);
+  await lock(db,"org:"+planIdentity.org_id);
 
   const plan = await one<Record<string, any>>(
     db,
@@ -2061,6 +2079,8 @@ export async function compileSamplingPlanBatch(
   ).rows;
   guard(selectedPlanItems.length > 0, "SAMPLING_CANDIDATES_INSUFFICIENT", "No selected items in sampling plan.", 409);
 
+  guard(!(await receivingReviewItemIds(db,selectedPlanItems.map(item=>item.warehouse_item_id))).size,
+    "RECEIVING_EXCEPTION_REVIEW_REQUIRED","Resolve open receiving exceptions on selected items before compiling.",409);
   for (const sit of selectedPlanItems) {
     guard(matchesDeclaredVariant(sit.declared_fields, sit.actual_attributes), "EXPECTED_VARIANT_MISMATCH",
       "The observed variant no longer matches the locked sample. Review the physical item before compilation.", 409);
@@ -3017,11 +3037,27 @@ export async function getCustomerOrderExceptionDetail(
   const recExc =
     (
       await db.query<Record<string, any>>(
-        `SELECT re.*, p.code AS package_code, t.public_no AS ticket_no, t.state AS ticket_state, t.details AS ticket_details
+        `SELECT re.id, re.order_id, re.package_id, re.item_id, re.scope_level, re.exception_type, re.status,
+                re.expected_qty, re.actual_qty, re.observed_summary, re.evidence_media_ids, re.customer_options,
+                re.created_at, re.updated_at, re.resolved_at, p.code AS package_code,
+                t.id AS ticket_id, t.public_no AS ticket_no, t.state AS ticket_state
          FROM receiving_exceptions re
-         LEFT JOIN packages p ON p.id = re.package_id
-         LEFT JOIN tickets t ON t.id = re.ticket_id
-         WHERE re.id = $1 AND re.org_id = $2 AND (re.order_id = $3 OR re.order_id IS NULL)`,
+         JOIN packages p ON p.id=re.package_id AND p.org_id=re.org_id
+         LEFT JOIN tickets t ON t.id=re.ticket_id AND t.org_id=re.org_id AND (t.order_id IS NULL OR t.order_id=$3)
+         WHERE re.id=$1 AND re.org_id=$2 AND (
+           re.order_id=$3 OR (re.order_id IS NULL AND (
+             t.order_id=$3 OR
+             (re.scope_level='parcel_level' AND EXISTS (
+               SELECT 1 FROM advice_orders ao WHERE ao.advice_id=p.advice_id AND ao.order_id=$3
+             )) OR
+             (re.item_id IS NOT NULL AND EXISTS (
+               SELECT 1 FROM warehouse_items w JOIN order_line_item_links link
+                 ON link.item_id=w.id AND link.org_id=re.org_id AND link.unlinked_at IS NULL
+               JOIN order_lines line ON line.id=link.order_line_id AND line.org_id=re.org_id
+               WHERE w.id=re.item_id AND w.package_id=p.id AND w.org_id=re.org_id AND line.order_id=$3
+             ))
+           ))
+         )`,
         [exceptionId, orgId, order.id],
       )
     ).rows[0] ?? null;
@@ -3053,18 +3089,29 @@ export async function getCustomerOrderExceptionDetail(
   const customerTicket = privateReview ? {
     id:ticketExc.id, public_no:ticketExc.public_no, subject:ticketExc.subject, state:ticketExc.state,
   } : ticketExc;
-  const mediaIds: string[] = [...(recExc?.evidence_media_ids ?? customerTicket?.details?.evidence_ids ?? [])].filter(
-    (x) => typeof x === "string",
-  );
-  const evidenceMedia =
-    mediaIds.length > 0
-      ? (
-          await db.query<{ id: string; kind: string; sha256: string; status: string }>(
-            `SELECT id, kind, sha256, status FROM media_assets WHERE id = ANY($1::uuid[]) AND org_id = $2`,
-            [mediaIds, orgId],
-          )
-        ).rows
-      : [];
+  const publishedPhotos=recExc ? await publishedReceivingPhotos(db,actor,{orderId:order.id,exceptionId:recExc.id})
+    : customerTicket?.category==="receipt_mismatch"
+      ? await publishedReceivingPhotos(db,actor,{orderId:order.id,ticketId:customerTicket.id}) : [];
+  const otherIds = customerTicket ? (customerTicket.details?.evidence_ids ?? []).filter(
+    (id:unknown) => typeof id==="string" && /^[a-f0-9-]{36}$/i.test(id),
+  ) : [];
+  const legacyMedia = otherIds.length ? (await db.query<{id:string;kind:string;sha256:string;status:string}>(
+    `SELECT id,kind,sha256,status FROM media_assets WHERE id=ANY($1::uuid[]) AND org_id=$2 AND kind<>'label_photo'`,
+    [otherIds,orgId],
+  )).rows : [];
+  const evidenceMedia=[...new Map([...publishedPhotos,...legacyMedia].map(row=>[row.id,row])).values()];
+  const customerException = recExc ? {...recExc,evidence_media_ids:publishedPhotos.map(row=>row.id)}
+    : customerTicket?.category==="receipt_mismatch" ? {
+      id:customerTicket.id, order_id:customerTicket.order_id, public_no:customerTicket.public_no,
+      subject:customerTicket.subject, category:customerTicket.category, state:customerTicket.state,
+      created_at:customerTicket.created_at, updated_at:customerTicket.updated_at,
+      details: {
+        expected_item_id:customerTicket.details?.expected_item_id, item_id:customerTicket.details?.item_id,
+        exception_type:customerTicket.details?.exception_type, discrepancy_type:customerTicket.details?.discrepancy_type,
+        discrepancy_kind:customerTicket.details?.discrepancy_kind, evidence_ids:evidenceMedia.map(row=>row.id),
+      },
+    } : customerTicket;
+
 
   return {
     order: {
@@ -3073,7 +3120,7 @@ export async function getCustomerOrderExceptionDetail(
       state: order.state,
       revision: order.revision,
     },
-    exception: recExc ?? customerTicket,
+    exception: customerException,
     kind: recExc ? "receiving_exception" : "ticket",
     order_blocks: blocks,
     evidence_media: evidenceMedia,
