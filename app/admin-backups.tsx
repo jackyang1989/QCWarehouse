@@ -104,7 +104,7 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
   const receipts: Row[] = d?.reviewed_recovery_receipts ?? [];
 
   return (
-    <>
+    <div className="m28-backup">
       <div className="page-head">
         <h1>{copy("系统备份与恢复", "System backup and recovery")}</h1>
         <p className="muted">
@@ -270,7 +270,13 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
             {(d.backup_runs ?? []).map((b: Row) => (
               <details className="card" key={b.id}>
                 <summary>
-                  <span className="code">{b.run_code}</span> · <Tag tone={BACKUP_STATUS_TONE(b.status)}>{runStatus(b)}</Tag> · {copy("独立副本", "Separate copy")} {b.independent_copy_verified ? copy("已核验", "verified") : copy("待核验", "not verified")} · {copy("迁移数", "Migrations")} {b.migrations_count ?? "—"} · {stamp(b.created_at)}
+                  <span className="m28-run-summary">
+                    <strong className="code">{b.run_code}</strong>
+                    <Tag tone={BACKUP_STATUS_TONE(b.status)}>{runStatus(b)}</Tag>
+                    <span>{copy("独立副本", "Separate copy")} {b.independent_copy_verified ? copy("已核验", "verified") : copy("待核验", "not verified")}</span>
+                    <span>{copy("迁移数", "Migrations")} {b.migrations_count ?? "—"}</span>
+                    <span>{stamp(b.created_at)}</span>
+                  </span>
                 </summary>
                 <p>
                   {b.schedule_slot ? `${copy("计划时段", "Scheduled slot")} ${b.schedule_slot.replace("T", " ")}` : copy("运维登记", "Registered by operations")}
@@ -401,6 +407,6 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
           </Panel>
         </>
       )}
-    </>
+    </div>
   );
 }
