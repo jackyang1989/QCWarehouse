@@ -637,7 +637,14 @@ export async function identifyItem(
   guard(["awaiting_samples","on_hold","samples_ready","queued"].includes(order.state) && !startedTasks.rowCount,
     "ORDER_NOT_EDITABLE","Sample identity can only be verified before inspection begins.");
   if(input.matches_advice) {
-    await db.query("update warehouse_items set identity_state='identified',custody_state='stored',revision=revision+1 where id=$1",[itemId]);
+    await db.query(`UPDATE warehouse_items SET identity_state='identified',custody_state='stored',
+      identified_at=CASE WHEN identity_state='identified' THEN COALESCE(identified_at,statement_timestamp())
+        ELSE statement_timestamp() END,
+      identified_by=CASE WHEN identity_state='identified' AND identified_at IS NOT NULL THEN identified_by ELSE $2 END,
+      label_readback_verified_at=CASE WHEN identity_state<>'identified' AND label_readback_required THEN NULL ELSE label_readback_verified_at END,
+      label_readback_verified_by=CASE WHEN identity_state<>'identified' AND label_readback_required THEN NULL ELSE label_readback_verified_by END,
+      label_readback_job_id=CASE WHEN identity_state<>'identified' AND label_readback_required THEN NULL ELSE label_readback_job_id END,
+      revision=revision+1 WHERE id=$1`, [itemId,actor.id]);
     if(input.actual_label_info && Object.keys(input.actual_label_info).length) {
       await db.query(
         "update expected_items set declared_fields=declared_fields||jsonb_build_object('verified_label_info',$2::jsonb) where id=$1",
@@ -671,7 +678,14 @@ export async function identifyItem(
   }
   const mismatchNote=(input.mismatch_note??"").trim();
   guard(mismatchNote.length>=2,"VALIDATION_FAILED","Describe the label or sample discrepancy so the customer can respond.",422);
-  await db.query("update warehouse_items set identity_state='mismatch',custody_state='stored',revision=revision+1 where id=$1",[itemId]);
+  // The employee observed the physical item. A subsequent customer decision
+  // can accept the discrepancy, but it is not a warehouse identification.
+  await db.query(`UPDATE warehouse_items SET identity_state='mismatch',custody_state='stored',
+    identified_at=statement_timestamp(),identified_by=$2,
+    label_readback_verified_at=CASE WHEN label_readback_required THEN NULL ELSE label_readback_verified_at END,
+    label_readback_verified_by=CASE WHEN label_readback_required THEN NULL ELSE label_readback_verified_by END,
+    label_readback_job_id=CASE WHEN label_readback_required THEN NULL ELSE label_readback_job_id END,
+    revision=revision+1 WHERE id=$1`, [itemId,actor.id]);
   await db.query(
     "update expected_items set declared_fields=declared_fields||jsonb_build_object('actual_label_info',$2::jsonb,'mismatch_note',$3::text) where id=$1",
     [expected.id,JSON.stringify(input.actual_label_info??{}),mismatchNote]

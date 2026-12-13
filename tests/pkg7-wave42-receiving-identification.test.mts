@@ -999,11 +999,34 @@ test("T42-5: Real print job & readback gate, partial-arrival anti-fabrication, v
   assert.equal(wrongScanErr.body.error.code, "LABEL_READBACK_MISMATCH");
 
   // Partial readback (3 of 5) NEVER fakes 5/5 completion: order stays awaiting_samples!
+  const firstReadback={ print_job_id: jobId, scanned_codes: itemCodes.slice(0, 3) };
+  const key = randomUUID();
+  const countMismatch = async () => (await pool.query<{ n:number }>(`SELECT count(*)::int AS n FROM receiving_scan_events
+    WHERE outcome='readback_mismatch' AND detail->>'print_job_id'=$1`, [jobId])).rows[0]!.n;
+  const beforeContention = await countMismatch();
+  for (const statement of [
+    "SELECT id FROM label_print_job_items WHERE id=$1 FOR UPDATE",
+    "SELECT id FROM warehouse_items WHERE id=$1 FOR UPDATE",
+  ]) {
+    const blocker = await pool.connect();
+    try {
+      await blocker.query("BEGIN");
+      await blocker.query(statement, [statement.includes("label_print") ? jobItems[0]!.id : itemIds[0]]);
+      const busy = await receiverA.fetch("/staff/receiving/readback", firstReadback, "POST", 409, key);
+      assert.equal(busy.body.error.code, "VERSION_CONFLICT");
+    } finally {
+      try { await blocker.query("ROLLBACK"); } finally { blocker.release(); }
+    }
+    assert.equal(await countMismatch(), beforeContention, "Contention is not a wrong barcode.");
+    const {rows:[unverified]} = await pool.query("SELECT label_readback_verified_at FROM warehouse_items WHERE id=$1", [itemIds[0]]);
+    assert.equal(unverified.label_readback_verified_at, null);
+  }
   await receiverA.fetch(
     "/staff/receiving/readback",
-    { print_job_id: jobId, scanned_codes: itemCodes.slice(0, 3) },
+    firstReadback,
     "POST",
     200,
+    key,
   );
   const ordMid = (await pool.query(`SELECT state FROM orders WHERE id = $1`, [ord5.orderId])).rows[0]!;
   assert.equal(ordMid.state, "awaiting_samples", "3/5 readback must NOT fake 5/5 queued transition");
@@ -1035,6 +1058,16 @@ test("T42-5: Real print job & readback gate, partial-arrival anti-fabrication, v
   ).rows[0]!;
   assert.equal(afterVoidItem.label_readback_verified_at, null);
   assert.equal(afterVoidItem.label_readback_required, true);
+  for (const [route, body] of [
+    ["/staff/receiving/readback", {package_id:pkgRes.body.id,scanned_codes:[targetJobItem.entity_code]}],
+    ["/staff/labels/verify-readback", {expected_code:targetJobItem.entity_code,scanned_code:targetJobItem.entity_code}],
+  ] as const) {
+    const invalid = await receiverA.fetch(route, body, "POST", 409);
+    assert.equal(invalid.body.error.code, "LABEL_READBACK_MISMATCH");
+    const {rows:[voided]} = await pool.query("SELECT label_readback_verified_at FROM warehouse_items WHERE id=$1",
+      [targetJobItem.target_id]);
+    assert.equal(voided.label_readback_verified_at, null, "A voided sticker must not be reinstated by a different readback entry.");
+  }
 
   // Warehouse scope isolation: receiverB (whB) CANNOT read/unpack/identify whA package!
   await receiverB.fetch(`/staff/packages/${pkgRes.body.id}/identify`, undefined, "GET", 403);

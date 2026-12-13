@@ -17,7 +17,8 @@ import {
   type ThermalItemPayload,
 } from "./print-bridge-protocol";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
-import { readyOrder } from "./orders";
+import { refreshOrdersAfterSampleReadback } from "./orders";
+import { recordVerifiedLabelReadback, withReadbackLock } from "./batch-readiness-evidence";
 
 export const LABEL_TYPES = [
   "item",
@@ -2480,7 +2481,7 @@ export async function verifyPrintJobReadback(db: DB, actor: Actor, jobId: string
 
   // Only printed/awaiting_readback/readback_verified stickers can be verified via scan; failed or queued stickers MUST be printed first
   const activeItems = (
-    await db.query<{
+    await withReadbackLock(() => db.query<{
       id: string;
       seq_no: number;
       target_type: string;
@@ -2492,9 +2493,9 @@ export async function verifyPrintJobReadback(db: DB, actor: Actor, jobId: string
       `SELECT id, seq_no, target_type, target_id, entity_code, label_serial, status
        FROM label_print_job_items
        WHERE job_id = $1 AND status IN ('device_printed', 'awaiting_readback', 'readback_verified')
-       ORDER BY seq_no ASC FOR UPDATE`,
+       ORDER BY seq_no ASC FOR UPDATE NOWAIT`,
       [jobId],
-    )
+    ))
   ).rows;
   guard(
     activeItems.length > 0,
@@ -2530,14 +2531,22 @@ export async function verifyPrintJobReadback(db: DB, actor: Actor, jobId: string
     );
   }
 
+  const itemIds = verifiedHits.flatMap(item => item.target_type === "item" && item.target_id ? [item.target_id] : []);
+  if (itemIds.length) {
+    // The package and single-code paths can acquire item locks before the
+    // job. Avoid waiting in the opposite order while we hold the job.
+    await withReadbackLock(() => db.query(
+      `SELECT id FROM warehouse_items WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE NOWAIT`, [itemIds],
+    ));
+  }
   const verifiedItemIds: string[] = [];
   for (const hit of verifiedHits) {
     await db.query(
       `UPDATE label_print_job_items
        SET status = 'readback_verified',
-           readback_verified_at = now(),
-           readback_verified_by = $2,
-           readback_scanner_device_id = $3,
+           readback_verified_at = COALESCE(readback_verified_at,now()),
+           readback_verified_by = COALESCE(readback_verified_by,$2),
+           readback_scanner_device_id = CASE WHEN readback_verified_at IS NULL THEN $3 ELSE readback_scanner_device_id END,
            updated_at = now()
        WHERE id = $1`,
       [hit.id, actor.id, input.scanner_device_id ?? null],
@@ -2548,36 +2557,12 @@ export async function verifyPrintJobReadback(db: DB, actor: Actor, jobId: string
       [jobId, hit.id, actor.id, input.scanner_device_id ?? null, JSON.stringify({ scanned_count: scannedList.length })],
     );
     if (hit.target_type === "item" && hit.target_id) {
-      await db.query(
-        `UPDATE warehouse_items
-         SET label_readback_verified_at = now(),
-             label_readback_verified_by = $2,
-             label_readback_job_id = $3
-         WHERE id = $1`,
-        [hit.target_id, actor.id, jobId],
-      );
+      await recordVerifiedLabelReadback(db, hit.target_id, actor.id, jobId);
       verifiedItemIds.push(hit.target_id);
     }
   }
 
-  if (verifiedItemIds.length > 0) {
-    const linkedOrders = (
-      await db.query<{ order_id: string }>(
-        `SELECT DISTINCT l.order_id
-         FROM order_line_item_links a
-         JOIN order_lines l ON l.id = a.order_line_id
-         JOIN orders o ON o.id = l.order_id
-         WHERE a.item_id = ANY($1::uuid[])
-           AND a.unlinked_at IS NULL
-           AND o.state = 'awaiting_samples'
-         ORDER BY l.order_id`,
-        [verifiedItemIds],
-      )
-    ).rows;
-    for (const ord of linkedOrders) {
-      await readyOrder(db, ord.order_id);
-    }
-  }
+  await refreshOrdersAfterSampleReadback(db, verifiedItemIds);
 
   return recalculatePrintJobCounts(db, actor, jobId);
 }

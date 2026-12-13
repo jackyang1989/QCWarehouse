@@ -25,7 +25,7 @@ import { Action, checked, CodeButton, Empty, ErrorBlock, Field, FileInput, Form,
 const states:Record<string,string>={
   checked_in:"Received at warehouse",awaiting_warehouse:"Awaiting warehouse check-in",samples_ready:"Samples ready",
   pending_safe_storage:"Pending safe storage",draft:"Draft",awaiting_payment:"Awaiting payment",awaiting_samples:"Awaiting items",
-  queued:"Ready for inspection",inspecting:"Inspection underway",qa_review:"Under review",report_ready:"Report ready",
+  queued:"In inspection queue",inspecting:"Inspection underway",qa_review:"Under review",report_ready:"Report ready",
   action_pending:"Awaiting disposition",cancelled:"Cancelled",closed:"Closed",on_hold:"On hold",stored:"In storage",
   waiting_customer:"Awaiting your reply",waiting_internal:"With support",identity_unclear:"Parcel ownership review",
   non_standard_quote:"General inquiry",not_due:"Not due",needs_verification:"Verification needed",needs_carrier:"Carrier needed",
@@ -47,7 +47,7 @@ const orderNext:Record<string,string>={
   awaiting_payment:"Review or resume the inspection payment.",
   awaiting_samples:"Inspection starts after all commissioned items are received and identified.",
   samples_ready:"All commissioned samples are received and identified, waiting in the warehouse inspection queue.",
-  queued:"The items are ready and the order is waiting for an inspector.",
+  queued:"A batch is in the inspection queue. Check the receipt and identification progress for the order.",
   inspecting:"The warehouse is checking the commissioned items.",
   qa_review:"The report is undergoing independent review.",
   report_ready:"Review the published report, then choose what happens to each item.",
@@ -545,6 +545,8 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   }
   const unlinkedAdvices:Row[]=(desk.data?.advices??[]).filter((a:Row)=>!(a.order_numbers??[]).includes(number));
   const reconSummary=o?.expected_lines_summary;
+  const hasOutstandingSamples=Number(reconSummary?.outstanding_units_total??0)>0;
+  const allSamplesReceipt=!hasOutstandingSamples && o?.samples_ready_confirmed_at;
   const orderTasks:Row[]=Array.isArray(o?.tasks)?o.tasks:[];
   const tasksSummary=o?.tasks_summary;
   const rawUnits:Row[]=Array.isArray(o?.items)?o.items:[];
@@ -665,12 +667,13 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
       {!section&&!scopePayment&&orderNext[o.state]&&<div className="order-next"><div><strong>{copy("下一步", "Next Step")}</strong><p>
         {o.state==="awaiting_samples"
           ? copy("请将样品寄往仓库，运单可稍后补充。","Send the samples to the warehouse. You can add tracking later.")
+          : o.state==="queued" ? copy("已有批次排队待检，请查看本单收货与核身进度。",orderNext.queued)
           : o.state==="awaiting_payment" ? copy("查看报价与付款状态，或继续付款。",orderNext[o.state]) : orderNext[o.state]}
       </p></div>
         <div className="actions">
           {o.state==="awaiting_payment"&&<Link className="button primary sm" href={links.onOrder(base+"/payment")}>{copy("查看付款", "Review payment")}</Link>}
           {o.state==="draft"&&<Link className="button primary sm" href={"/orders/new?draft="+encodeURIComponent(number)}>{copy("带入购物车核对","Review in cart")}</Link>}
-          {o.state==="awaiting_samples"&&<>
+          {(o.state==="awaiting_samples"||(hasOutstandingSamples&&["queued","inspecting"].includes(o.state)))&&<>
             <Link className="button primary sm" href={links.onOrder(base+"/send-items")}>{copy("寄送样品", "Send Your Items")}</Link>
             <Link className="button sm" href={links.onOrder(base+"/parcels")}>{copy("跟踪入仓包裹", "Track inbound parcels")}</Link>
           </>}
@@ -705,7 +708,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
           <ol className="timeline">
             <li>Order created <small>{stamp(o.created_at)}</small></li>
             {o.paid_at&&<li>Payment confirmed <small>{stamp(o.paid_at)}</small></li>}
-            {o.samples_ready_at&&<li>Items received and identified <small>{stamp(o.samples_ready_at)}</small></li>}
+            {allSamplesReceipt&&<li>{copy("全部委托样件首次完成核身", "All commissioned samples first verified")} <small>{stamp(allSamplesReceipt)}</small></li>}
             {o.report_published_at&&<li>{reportHref?<Link href={reportHref}>Report published</Link>:"Report published"} <small>{stamp(o.report_published_at)}</small></li>}
             {o.closed_at&&<li>Order closed <small>{stamp(o.closed_at)}</small></li>}
           </ol>
@@ -2019,7 +2022,11 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
       <summary>Register incoming parcel</summary>
       {parcelOrder&&preferredParcelOrder.error&&<><ErrorBlock error={preferredParcelOrder.error}/><button type="button" onClick={preferredParcelOrder.reload}>Retry requested order</button></>}
       {parcelOrder&&!preferredParcelOrder.data&&!preferredParcelOrder.error&&<p role="status">Loading the requested order…</p>}
-      {preferredParcelOrder.data&&!parcelLinkStates.includes(preferredParcelOrder.data.state)&&<p className="notice">The requested order is no longer accepting parcels.</p>}
+      {preferredParcelOrder.data&&!parcelLinkStates.includes(preferredParcelOrder.data.state)&&(
+        parcelOrder&&["queued","inspecting"].includes(preferredParcelOrder.data.state)
+          ? <p className="notice"><Link href={"/orders/"+encodeURIComponent(parcelOrder)+"/send-items"}>{copy("在此订单继续登记入仓包裹", "Continue registering inbound parcels on this order")}</Link></p>
+          : <p className="notice">{copy("此订单不再接收入仓包裹。", "The requested order is no longer accepting parcels.")}</p>
+      )}
       {carriers.error?<><ErrorBlock error={carriers.error}/><button type="button" onClick={carriers.reload}>Retry carriers</button></>:
         !carriers.data?<p role="status">Loading carriers…</p>:
         <InboundParcelForm address={addr} carriers={carriers.data.carriers} orders={linkableOrders} preferredOrder={parcelOrder}

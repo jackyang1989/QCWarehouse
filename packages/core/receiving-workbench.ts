@@ -8,6 +8,7 @@ import {
   guard,
   lock,
   one,
+  Problem,
   revision,
   role,
   sampleCode,
@@ -30,7 +31,8 @@ import {
   verifyPrintJobReadback,
   voidPrintJobItem,
 } from "./label-templates";
-import { orderAcceptsSampleAssignmentSql, readyOrder } from "./orders";
+import { orderAcceptsSampleAssignmentSql, readyOrder, refreshOrdersAfterSampleReadback } from "./orders";
+import { recordVerifiedLabelReadback } from "./batch-readiness-evidence";
 import { sampleCodePattern } from "./portal-routes";
 import { assertZonePurpose, requireSpace } from "./storage";
 
@@ -2334,6 +2336,7 @@ export async function verifyReceivingReadback(db: DB, actor: Actor, rawInput: un
         scanner_device_id: input.scanner_device_id,
       });
     } catch (err) {
+      if (err instanceof Problem && err.code === "VERSION_CONFLICT") throw err;
       await persistBlockedScanAudit({
         sessionId: input.session_id ?? null,
         operatorId: actor.id,
@@ -2509,14 +2512,7 @@ export async function verifyReceivingReadback(db: DB, actor: Actor, rawInput: un
   }
 
   for (const itemId of matchedIds) {
-    await db.query(
-      `UPDATE warehouse_items
-       SET label_readback_verified_at = now(),
-           label_readback_verified_by = $2,
-           label_readback_job_id = COALESCE($3, label_readback_job_id)
-       WHERE id = $1`,
-      [itemId, actor.id, verifiedJobIdByItem.get(itemId) ?? null],
-    );
+    await recordVerifiedLabelReadback(db, itemId, actor.id, verifiedJobIdByItem.get(itemId) ?? null);
   }
   for (const sc of scannedCodes) {
     const hit = pkgItems.find(
@@ -2530,22 +2526,7 @@ export async function verifyReceivingReadback(db: DB, actor: Actor, rawInput: un
     );
   }
 
-  const linkedOrders = (
-    await db.query<{ order_id: string }>(
-      `SELECT DISTINCT l.order_id
-       FROM order_line_item_links a
-       JOIN order_lines l ON l.id = a.order_line_id
-       JOIN orders o ON o.id = l.order_id
-       WHERE a.item_id = ANY($1::uuid[])
-         AND a.unlinked_at IS NULL
-         AND o.state = 'awaiting_samples'
-       ORDER BY l.order_id`,
-      [matchedIds],
-    )
-  ).rows;
-  for (const ord of linkedOrders) {
-    await readyOrder(db, ord.order_id);
-  }
+  const checkedOrders = await refreshOrdersAfterSampleReadback(db, matchedIds);
 
   await audit(db, actor, "verify_receiving_readback", "packages", pkg.id, {
     verified_item_ids: matchedIds,
@@ -2556,6 +2537,6 @@ export async function verifyReceivingReadback(db: DB, actor: Actor, rawInput: un
     package_id: pkg.id,
     verified_count: matchedIds.length,
     verified_item_ids: matchedIds,
-    checked_orders: linkedOrders.map((o) => o.order_id),
+    checked_orders: checkedOrders,
   };
 }

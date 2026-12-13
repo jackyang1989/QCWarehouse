@@ -9,6 +9,7 @@ import { inboundParcelOrders, inboundShortageConfirmed, orderAttributedParcelIte
 import { scopeSupplementForOrder } from "./scope-payment";
 import { customerItemHandlingHoldSql } from "./storage";
 import { itemInspectionStageSql } from "./inspection-stage";
+import { verifiedPhysicalReadiness, type PhysicalReadinessEvidence } from "./batch-readiness-evidence";
 
 export const checkSchema = z.object({
   key:z.string().min(1).max(80), label:z.string().min(1).max(120), zh:z.string().min(1).max(120),
@@ -173,6 +174,11 @@ export function orderItemReadiness(db:DB,id:string) {
     left join warehouse_items w on w.id=a.item_id where l.order_id=$1`,[id]);
 }
 
+export const orderReceiptForDisplaySql=`CASE WHEN o.sampled_receipt_verified_at IS NOT NULL
+  THEN o.sampled_receipt_verified_at
+  WHEN NOT EXISTS (SELECT 1 FROM compiled_task_batches b WHERE b.order_id=o.id AND b.org_id=o.org_id)
+  THEN o.samples_ready_at ELSE NULL END`;
+
 export const orderAcceptsSampleAssignmentSql=`o.paid_at is not null and (
   o.state='awaiting_samples'
   or (o.state in ('queued','inspecting')
@@ -187,8 +193,73 @@ export const orderAcceptsSampleAssignmentSql=`o.paid_at is not null and (
   )
 )`;
 
+// The order lock is held by both callers. Queuing one paid batch does not
+// certify the receipt of any other commissioned item or change an old fact.
+export async function recordSampledOrderReceipt(db: DB, id: string) {
+  const {rows} = await db.query<PhysicalReadinessEvidence & {
+    verified: boolean;
+    not_after: Date;
+  }>(`SELECT w.received_at AS "receivedAt", w.identified_at AS "identifiedAt",
+        COALESCE(w.label_readback_required,false) AS "labelReadbackRequired",
+        w.label_readback_verified_at AS "verifiedReadbackAt",
+        COALESCE(w.identity_state='identified' AND p.state IN ('checked_in','stored') AND
+          (w.custody_state IN ('received','stored') OR
+            (w.custody_state IN ('outbound','disposed','shipped','dispatched','handed_over') AND
+              EXISTS(SELECT 1 FROM inspection_tasks t
+                WHERE t.order_line_id=l.id AND t.state IN ('SUBMITTED','QA_APPROVED')
+                  AND (t.assignment_id=a.id OR EXISTS(SELECT 1 FROM group_members gm
+                    WHERE gm.group_id=t.group_id AND gm.assignment_id=a.id AND gm.order_line_id=l.id))))),false) AS verified,
+        statement_timestamp() AS not_after
+      FROM orders o
+      JOIN order_lines l ON l.order_id=o.id AND l.org_id=o.org_id
+      JOIN expected_items e ON e.order_line_id=l.id AND e.in_scope
+      LEFT JOIN order_line_item_links a ON a.expected_item_id=e.id AND a.order_line_id=l.id
+        AND a.org_id=o.org_id AND a.unlinked_at IS NULL
+      LEFT JOIN warehouse_items w ON w.id=a.item_id AND w.org_id=o.org_id
+      LEFT JOIN packages p ON p.id=w.package_id AND p.org_id=o.org_id
+      WHERE o.id=$1 AND o.sampled_receipt_verified_at IS NULL AND o.paid_at IS NOT NULL
+        AND o.state IN ('awaiting_samples','queued','inspecting','qa_review')
+        AND EXISTS(SELECT 1 FROM compiled_task_batches b
+          WHERE b.order_id=o.id AND b.org_id=o.org_id AND b.status<>'cancelled')
+        AND NOT EXISTS(SELECT 1 FROM order_blocks ob WHERE ob.order_id=o.id AND ob.resolved_at IS NULL)`, [id]);
+  if (!rows.length || rows.some(r => !r.verified)) return;
+  const readyAt = verifiedPhysicalReadiness(rows, rows[0]!.not_after);
+  if (readyAt) await db.query(`UPDATE orders SET samples_ready_at=COALESCE(samples_ready_at,$2),
+      sampled_receipt_verified_at=$2,revision=revision+1
+    WHERE id=$1 AND sampled_receipt_verified_at IS NULL`, [id, readyAt]);
+}
+
+export async function refreshOrdersAfterSampleReadback(db: DB, verifiedItemIds: readonly string[]): Promise<string[]> {
+  if (!verifiedItemIds.length) return [];
+  let rows: {order_id:string}[];
+  try {
+    // Readback already holds the item lock; compilation can hold the order
+    // lock first. Abort/retry rather than waiting in the opposite order.
+    rows = (await db.query<{order_id:string}>(`
+      SELECT o.id AS order_id FROM orders o
+      WHERE EXISTS(SELECT 1 FROM order_line_item_links a
+        JOIN order_lines l ON l.id=a.order_line_id AND l.org_id=a.org_id
+        WHERE l.order_id=o.id AND l.org_id=o.org_id
+          AND a.item_id=ANY($1::uuid[]) AND a.unlinked_at IS NULL)
+        AND (o.state='awaiting_samples' OR
+          (o.state IN ('queued','inspecting','qa_review') AND o.sampled_receipt_verified_at IS NULL
+            AND EXISTS(SELECT 1 FROM compiled_task_batches b
+              WHERE b.order_id=o.id AND b.org_id=o.org_id AND b.status<>'cancelled')))
+      ORDER BY o.id FOR UPDATE OF o NOWAIT`, [verifiedItemIds])).rows;
+  } catch (error) {
+    guard((error as {code?:string}).code !== "55P03", "VERSION_CONFLICT",
+      "Order preparation is changing. Reload the receiving list and retry the readback.", 409);
+    throw error;
+  }
+  for (const row of rows) await readyOrder(db, row.order_id);
+  return rows.map(row => row.order_id);
+}
+
 export async function readyOrder(db:DB,id:string) {
   const order=await one(db,"select * from orders where id=$1 for update",[id]);
+  if (!order.sampled_receipt_verified_at && order.paid_at && ["queued","inspecting","qa_review"].includes(order.state)) {
+    await recordSampledOrderReceipt(db, id);
+  }
   if(order.state!=="awaiting_samples" || !order.paid_at) return;
   const samplingControlled=await one<{n:number}>(db,`select count(*)::int n
     from order_lines l
@@ -718,6 +789,7 @@ export async function orderDetail(db:DB,actor:Actor,id:string) {
     left join packages pkg on pkg.id=w.package_id and pkg.org_id=w.org_id
     where l.order_id=$1 order by l.id,e.position`,[id,order.org_id])).rows;
   const progress=await one(db,`select r.published_version,${orderBusinessReportStateSql} business_report_state,${scopeSupplementForOrder} scope_payment,
+    ${orderReceiptForDisplaySql} samples_ready_confirmed_at,
     inbound_registration.parcel_registration_due,inbound_registration.unregistered_waybills
     from orders o left join reports r on r.order_id=o.id ${orderInboundRegistration}
     where o.id=$1 and o.org_id=$2`,[id,order.org_id]);
@@ -788,7 +860,8 @@ export async function orderDetail(db:DB,actor:Actor,id:string) {
   return {...orderDTO(order as Parameters<typeof orderDTO>[0]),price_cents:order.price_cents,
     late_sample_registration:lateSampleRegistration,
     customer_notes:order.customer_notes??null,held_at:order.held_at??null,held_from_state:order.held_from_state??null,hold_reason:order.hold_reason??null,
-    created_at:order.created_at,report_published_at:order.report_published_at??null,closed_at:order.closed_at??null,paid_at:order.paid_at??null,samples_ready_at:order.samples_ready_at??null,sla_due_at:order.sla_due_at??null,
+    created_at:order.created_at,report_published_at:order.report_published_at??null,closed_at:order.closed_at??null,paid_at:order.paid_at??null,samples_ready_at:order.samples_ready_at??null,
+    samples_ready_confirmed_at:progress.samples_ready_confirmed_at,sla_due_at:order.sla_due_at??null,
     lines,items,expected_lines_summary,tasks_summary,tasks,business_report_state:progress.business_report_state,report_version:progress.published_version??null,scope_payment:progress.scope_payment,manual_quote:manual??null,manual_quote_renewable:manualQuoteRenewable,
     parcel_registration_due:progress.parcel_registration_due,unregistered_waybills:progress.unregistered_waybills,
     parcels,cases,shipments,quotes,consents};

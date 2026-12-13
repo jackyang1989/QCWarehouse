@@ -7,7 +7,8 @@ import { audit, extractReceivingCode, guard, one, resolveReceivingProfile, resol
 import { lookup, waybill } from "./intake";
 import { sampleCodePattern } from "./portal-routes";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
-import { readyOrder } from "./orders";
+import { refreshOrdersAfterSampleReadback } from "./orders";
+import { recordVerifiedLabelReadback } from "./batch-readiness-evidence";
 
 export const labelSizeEnum = z.enum(["standard_80x50", "compact_50x30", "shelf_100x60"]);
 export type LabelSize = z.infer<typeof labelSizeEnum>;
@@ -1617,27 +1618,8 @@ async function verifySingleReadback(db: DB, actor: Actor, expected: string) {
           await syncPrintJobCountsAfterReadback(db, latestJobItem.job_id);
         }
       }
-      await db.query(
-        `UPDATE warehouse_items
-         SET label_readback_verified_at = now(),
-             label_readback_verified_by = $2,
-             label_readback_job_id = COALESCE($3, label_readback_job_id)
-         WHERE id = $1`,
-        [item.id, actor.id, verifiedJobId],
-      );
-      const linkedOrders = (
-        await db.query<{ order_id: string }>(
-          `SELECT DISTINCT l.order_id
-           FROM order_line_item_links a
-           JOIN order_lines l ON l.id = a.order_line_id
-           JOIN orders o ON o.id = l.order_id
-           WHERE a.item_id = $1 AND a.unlinked_at IS NULL AND o.state = 'awaiting_samples'`,
-          [item.id],
-        )
-      ).rows;
-      for (const ord of linkedOrders) {
-        await readyOrder(db, ord.order_id);
-      }
+      await recordVerifiedLabelReadback(db, item.id, actor.id, verifiedJobId);
+      await refreshOrdersAfterSampleReadback(db, [item.id]);
     }
     await audit(db, actor, "verify_label_readback", "warehouse_items", item.id, { code: item.code });
     return { target_type: "item" as const, target_id: item.id, code: item.code };

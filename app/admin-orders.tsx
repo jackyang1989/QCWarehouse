@@ -680,7 +680,8 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
                     <div className="admin-kv-item"><dt>当前业务阶段</dt><dd><BizTag dict={ORDER_STATE_ZH} value={order.state} /></dd></div>
                     <div className="admin-kv-item"><dt>创建时间</dt><dd>{stamp(data.created_at, true)}</dd></div>
                     <div className="admin-kv-item"><dt>付款确认时间</dt><dd>{data.paid_at ? stamp(data.paid_at, true) : "—"}</dd></div>
-                    <div className="admin-kv-item"><dt>样件全部核身就绪</dt><dd>{data.samples_ready_at ? stamp(data.samples_ready_at, true) : "—"}</dd></div>
+                    <div className="admin-kv-item"><dt>委托样件首次全部核身</dt><dd>{data.samples_ready_confirmed_at && !(Number(skuSummary?.outstanding_units_total??0)>0) ? stamp(data.samples_ready_confirmed_at, true) : "—"}</dd></div>
+                    {data.samples_ready_at&&!data.samples_ready_confirmed_at&&<div className="admin-kv-item"><dt>历史样件时间（未证实整单齐套）</dt><dd>{stamp(data.samples_ready_at,true)}</dd></div>}
                     <div className="admin-kv-item"><dt>SLA 截至时间</dt><dd>{data.sla_due_at ? stamp(data.sla_due_at, true) : "—"}</dd></div>
                     <div className="admin-kv-item"><dt>报告发布时间</dt><dd>{data.report_published_at ? stamp(data.report_published_at, true) : "—"}</dd></div>
                     <div className="admin-kv-item"><dt>结案归档时间</dt><dd>{data.closed_at ? stamp(data.closed_at, true) : "—"}</dd></div>
@@ -961,7 +962,7 @@ export function AdminOrderDetailWorkbench({ number, actor }: { number: string; a
                     <BizTag key="st" dict={TASK_STATE_ZH} value={t.state} />,
                     `${t.result_count} 项 · ${t.evidence_count} 图`,
                   ])}
-                  empty="样件全部核身就绪后系统会自动生成质检任务。"
+                  empty="已付款且满足收货、核身及授权条件的批次可生成质检任务。"
                 />
               </Panel>
 

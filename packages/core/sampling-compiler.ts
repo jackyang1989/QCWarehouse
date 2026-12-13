@@ -8,7 +8,7 @@ import { assertBenchmarkCallableForMatching, type GoldenBenchmarkContract } from
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { applyPaidScope, preflightArchivedVideo, queuePaidScopeGaps } from "./paid-scope-recovery";
 import { inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
-import { businessDeadline, parseDateList } from "./orders";
+import { businessDeadline, parseDateList, recordSampledOrderReceipt } from "./orders";
 import { resolveFrozenLineSlaDays, type FrozenSlaLine } from "./frozen-batch-sla";
 import { requireVideoTaskRoute } from "./commercial-video";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
@@ -2485,13 +2485,13 @@ export async function compileSamplingPlanBatch(
     await db.query(
       `UPDATE orders
        SET state = 'queued',
-           samples_ready_at = COALESCE(samples_ready_at, now()),
            sla_due_at = COALESCE(sla_due_at, $2),
            revision = revision + 1
        WHERE id = $1`,
       [plan.order_id, batchSlaDueAt],
     );
   }
+  await recordSampledOrderReceipt(db, plan.order_id);
 
   await event(db, "sampling.batch_compiled", {
     org_id: plan.org_id,

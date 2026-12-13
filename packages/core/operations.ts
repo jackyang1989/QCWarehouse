@@ -406,7 +406,7 @@ export async function resumeOrder(db:DB,actor:Actor,id:string,reason:string) {
   await syncOrderSlaOnResume(db,actor,id,reason.trim());
   if(paidWhileHeld) {
     await activatePaidOrder(db,id);
-  } else if(fromState==="awaiting_samples") {
+  } else if(["awaiting_samples","queued","inspecting","qa_review"].includes(fromState)) {
     await readyOrder(db,id);
   }
   const updated=await one(db,"select id,state,revision,sla_due_at from orders where id=$1",[id]);

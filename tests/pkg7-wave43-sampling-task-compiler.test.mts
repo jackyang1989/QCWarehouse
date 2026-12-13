@@ -178,6 +178,7 @@ async function checkInUnpackAndIdentify(params: {
   orderLineId: string;
   serviceGroupId?: string;
   skuBatches: Array<{ skuKey: string; qty: number; identifyCount?: number }>;
+  beforeReadback?: (details: {jobId:string; codes:string[]}) => Promise<void>;
 }) {
   const trackNo = `YT43${Date.now().toString().slice(-6)}${Math.floor(Math.random() * 90 + 10)}`;
   await params.custClient.fetch(
@@ -249,6 +250,7 @@ async function checkInUnpackAndIdentify(params: {
       curRev = Number((await pool.query(`SELECT revision FROM packages WHERE id = $1`, [pkgRes.body.id])).rows[0]!.revision);
       const jobId = String(identified.body.print_job.job.id);
       const sliceCodes = slice.map((s) => s.code);
+      if (params.beforeReadback) await params.beforeReadback({jobId,codes:sliceCodes});
       await params.recClient.fetch(
         "/staff/receiving/readback",
         { print_job_id: jobId, scanned_codes: sliceCodes },
@@ -698,8 +700,20 @@ test("T43-2 (WH-01): Three-supplier partial arrival compiles independent Supplie
   assert.equal(compSupA.body.compiled_batch.batch_sla_days, 3);
 
   // Order transitioned to queued for Supplier A batch while remaining partial-open for Supplier B & Compare 3rd sample
-  const ordMid = (await pool.query(`SELECT state FROM orders WHERE id = $1`, [orderId])).rows[0]!;
+  const ordMid = (await pool.query(`SELECT state,samples_ready_at FROM orders WHERE id = $1`, [orderId])).rows[0]!;
   assert.equal(ordMid.state, "queued");
+  assert.equal(ordMid.samples_ready_at, null, "One independently queued batch is not an all-samples receipt.");
+  const {body:initialReceiptView} = await customerAClient.fetch(`/orders/${orderId}`);
+  assert.equal(initialReceiptView.samples_ready_confirmed_at, null);
+  assert(initialReceiptView.expected_lines_summary.outstanding_units_total > 0);
+  assert.equal((await adminClient.fetch(`/staff/orders/by-number/${publicNo}`)).body.samples_ready_confirmed_at, null);
+  // Represent an old first-batch marker carried forward during an upgrade.
+  const oldMarker = "2025-01-02T03:04:05.000Z";
+  await pool.query("UPDATE orders SET samples_ready_at=$2 WHERE id=$1", [orderId,oldMarker]);
+  assert.equal((await customerAClient.fetch(`/orders/${orderId}`)).body.samples_ready_confirmed_at, null);
+  const {body:oldStaffReceiptView} = await adminClient.fetch(`/staff/orders/by-number/${publicNo}`);
+  assert.equal(oldStaffReceiptView.samples_ready_confirmed_at, null);
+  assert.equal(oldStaffReceiptView.samples_ready_at, oldMarker);
 
   // Compare group at 2/3 MUST reject lock with 409 COMPARE_GROUP_INCOMPLETE
   const cmpIncompleteErr = await receiverA.fetch(
@@ -721,7 +735,10 @@ test("T43-2 (WH-01): Three-supplier partial arrival compiles independent Supplie
     orderLineId: lineSupB,
     skuBatches: [{ skuKey: "SUPB-NVY", qty: 4 }],
   });
-  await checkInUnpackAndIdentify({
+  assert.equal((await pool.query("SELECT sampled_receipt_verified_at FROM orders WHERE id=$1", [orderId]))
+    .rows[0]!.sampled_receipt_verified_at, null, "A comparison member remains unreceived.");
+  let lateReadback: {jobId:string; codes:string[]} | undefined;
+  const lastParcel = await checkInUnpackAndIdentify({
     custClient: customerAClient,
     recClient: receiverA,
     warehouseId: whAId,
@@ -730,7 +747,29 @@ test("T43-2 (WH-01): Three-supplier partial arrival compiles independent Supplie
     orderIds: [orderId],
     orderLineId: lineCmp,
     skuBatches: [{ skuKey: "CMP-MEM", qty: 1 }],
+    beforeReadback: async (details) => {
+      lateReadback=details;
+      const {body:beforeReadback} = await customerAClient.fetch(`/orders/${orderId}`);
+      assert.equal(beforeReadback.expected_lines_summary.outstanding_units_total, 0);
+      assert.equal(beforeReadback.samples_ready_confirmed_at, null, "An identity match without required readback is not a completed receipt.");
+    },
   });
+  const {rows:[finalReceipt]} = await pool.query<{ samples_ready_at: Date | null; sampled_receipt_verified_at: Date | null; latest_readback: Date | null }>(`
+    SELECT o.samples_ready_at,o.sampled_receipt_verified_at,(SELECT max(w.label_readback_verified_at)
+      FROM order_lines l JOIN order_line_item_links a ON a.order_line_id=l.id AND a.unlinked_at IS NULL
+      JOIN warehouse_items w ON w.id=a.item_id AND w.org_id=o.org_id WHERE l.order_id=o.id) latest_readback
+    FROM orders o WHERE o.id=$1`, [orderId]);
+  assert(finalReceipt?.latest_readback);
+  const verifiedStamp = finalReceipt.latest_readback.toISOString();
+  assert.equal(finalReceipt.sampled_receipt_verified_at?.toISOString(), verifiedStamp);
+  assert.equal(finalReceipt.samples_ready_at?.toISOString(), oldMarker, "Recording new evidence must not rewrite the old field.");
+  assert.equal((await customerAClient.fetch(`/orders/${orderId}`)).body.samples_ready_confirmed_at, verifiedStamp);
+  assert.equal((await adminClient.fetch(`/staff/orders/by-number/${publicNo}`)).body.samples_ready_confirmed_at, verifiedStamp);
+  assert(lateReadback);
+  await receiverA.fetch("/staff/receiving/readback", {print_job_id:lateReadback.jobId,scanned_codes:lateReadback.codes}, "POST", 200);
+  assert.equal((await pool.query("SELECT label_readback_verified_at FROM warehouse_items WHERE id=$1", [lastParcel.identifiedIds[0]]))
+    .rows[0]!.label_readback_verified_at.toISOString(), verifiedStamp, "A same-label repeat must preserve the first readback.");
+  await assert.rejects(() => pool.query("UPDATE orders SET sampled_receipt_verified_at=NULL WHERE id=$1", [orderId]), {code:"55000"});
 
   const lockSupB = await receiverA.fetch(
     "/staff/sampling-plans/lock",
@@ -753,6 +792,9 @@ test("T43-2 (WH-01): Three-supplier partial arrival compiles independent Supplie
   assert.equal(compCmp.body.compiled_batch.batch_sla_days, 4);
   assert.equal(compCmp.body.tasks.length, 1);
   assert(compCmp.body.tasks[0].group_id, "Compare group compiled task references inspection_groups");
+  assert.equal((await pool.query("SELECT sampled_receipt_verified_at FROM orders WHERE id=$1", [orderId]))
+    .rows[0]!.sampled_receipt_verified_at?.toISOString(), verifiedStamp,
+    "Compiling the late batch cannot reset an evidenced all-samples receipt.");
 });
 
 test("T43-7 (T13 / T31): compiler keeps different frozen same-service terms and never borrows a missing line's deadline", async () => {

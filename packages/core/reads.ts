@@ -5,7 +5,7 @@ import { instructionChargeJoins, instructionPaymentSql, openMismatchSql, receipt
 import { extractReceivingCode, guard, hash, one, organization, paymentAwaitingResolution, paymentGrossCents, resolveSampleCode, role, unresolvedQuotePayment, type Actor } from "./common";
 import { receiving } from "./auth";
 import { customerEmailDeliveryStatus } from "./email";
-import { eligibleManualQuoteOrderSql, expiredManualInspectionPaymentSql, orderAcceptsSampleAssignmentSql, orderDTO, orderBusinessReportStateSql, referenceCategorySql, summarizeExpectedLines, uniqueInboundByPackage } from "./orders";
+import { eligibleManualQuoteOrderSql, expiredManualInspectionPaymentSql, orderAcceptsSampleAssignmentSql, orderDTO, orderBusinessReportStateSql, orderReceiptForDisplaySql, referenceCategorySql, summarizeExpectedLines, uniqueInboundByPackage } from "./orders";
 import { declaredItemTracking, inboundParcelOrders, inboundShortageConfirmed, orderAttributedParcelItems, orderInboundRegistration, orderShipments } from "./fulfillment-reads";
 import { getIntakeContext, pendingIntakeClaimSql, waybill } from "./intake";
 import { scopeSupplementForOrder, scopeSupplementState } from "./scope-payment";
@@ -1543,11 +1543,12 @@ export async function searchStaffOrders(db:DB,actor:Actor,filters:z.infer<typeof
 }
 export async function staffOrderDetail(db:DB,actor:Actor,publicNo:string) {
   role(actor,...staffAccess.orders);
-  const order=await one<Parameters<typeof orderDTO>[0]&{business_report_state:"partial"|"published"|null;org_id:string;created_at:Date;updated_at:Date|null;paid_at:Date|null;samples_ready_at:Date|null;
+  const order=await one<Parameters<typeof orderDTO>[0]&{business_report_state:"partial"|"published"|null;org_id:string;created_at:Date;updated_at:Date|null;paid_at:Date|null;samples_ready_at:Date|null;samples_ready_confirmed_at:Date|null;
     sla_due_at:Date|null;report_published_at:Date|null;closed_at:Date|null;held_at:Date|null;held_from_state:string|null;hold_reason:string|null;
     price_cents:number|null;currency:string|null;customer_notes:string|null;is_test:boolean}>(
     db,
-    `select id,org_id,public_no,state,revision,created_at,updated_at,paid_at,samples_ready_at,sla_due_at,
+    `select id,org_id,public_no,state,revision,created_at,updated_at,paid_at,samples_ready_at,
+            ${orderReceiptForDisplaySql} samples_ready_confirmed_at,sla_due_at,
             report_published_at,closed_at,held_at,held_from_state,hold_reason,price_cents,currency,customer_notes,coalesce(is_test,false) is_test,
             ${orderBusinessReportStateSql} business_report_state
      from orders o where replace(upper(public_no),'-','')=replace(upper($1),'-','')`,
@@ -1659,7 +1660,8 @@ export async function staffOrderDetail(db:DB,actor:Actor,publicNo:string) {
   return {order:orderDTO(order),business_report_state:order.business_report_state,is_test:order.is_test,price_cents:order.price_cents,currency:order.currency??"USD",
     customer_notes:order.customer_notes??null,held_at:order.held_at,held_from_state:order.held_from_state,hold_reason:order.hold_reason,
     created_at:order.created_at,updated_at:order.updated_at,paid_at:order.paid_at,
-    samples_ready_at:order.samples_ready_at,sla_due_at:order.sla_due_at,report_published_at:order.report_published_at,closed_at:order.closed_at,
+    samples_ready_at:order.samples_ready_at,samples_ready_confirmed_at:order.samples_ready_confirmed_at,
+    sla_due_at:order.sla_due_at,report_published_at:order.report_published_at,closed_at:order.closed_at,
     customer,lines,items,expected_lines_summary,parcels,tasks,reports,quotes,charges,
     payments:payments.map(p=>({...p,display_ref:`PAY-${String(p.id).replace(/-/g,"").slice(0,8).toUpperCase()}`})),
     refunds:refunds.map(r=>({...r,display_ref:`RFD-${String(r.id).replace(/-/g,"").slice(0,8).toUpperCase()}`})),
