@@ -285,7 +285,13 @@ test("2. Draft optimistic lock, XSS/CTA sanitization, live stability during in_r
   assert.equal(savedDraft.page.draft_revision, initialRev + 1);
 
   // Submit for review by template_admin
-  await tplAdmin.fetch(`/staff/admin/website/pages/${faqPage.id}/submit`, { note: "Ready for review" }, "POST", 200);
+  const submitted = (await tplAdmin.fetch(`/staff/admin/website/pages/${faqPage.id}/submit`, {
+    note: "Ready for review", expected_revision: savedDraft.page.draft_revision,
+    expected_updated_at: savedDraft.page.updated_at,
+  }, "POST", 200)).body.page;
+  const reviewBinding=(page:{draft_revision:number;updated_at:string})=>({
+    expected_revision:page.draft_revision, expected_updated_at:page.updated_at,
+  });
 
   // P0 Regression Check: While page is 'in_review', public /faq, nav, and sitemap MUST stay live on v1 and NOT leak draft nav or indexable=false
   const { body: liveFaqWhileInReview } = await visitor.fetch("/public/cms/page?path=/faq&locale=en-US");
@@ -347,14 +353,19 @@ test("2. Draft optimistic lock, XSS/CTA sanitization, live stability during in_r
     "PUT",
     200,
   );
-  await reviewer.fetch(`/staff/admin/website/pages/${faqPage.id}/submit`, { note: "Reviewer edited" }, "POST", 200);
+  const currentReview=(await reviewer.fetch(`/staff/admin/website/pages/${faqPage.id}/submit`, { note: "Reviewer edited" }, "POST", 200)).body.page;
   await reviewer.fetch(`/staff/admin/website/pages/${faqPage.id}/publish`, {}, "POST", 403);
+  const stalePublish = await admin.fetch(`/staff/admin/website/pages/${faqPage.id}/publish`, reviewBinding(submitted), "POST", 409);
+  assert.equal(stalePublish.body.error.code,"VERSION_CONFLICT","Approval of the earlier draft must not publish a new submission");
+  const unboundPublish = await admin.fetch(`/staff/admin/website/pages/${faqPage.id}/publish`, {}, "POST", 409);
+  assert.equal(unboundPublish.body.error.code,"VERSION_CONFLICT","An independent approver must still identify the reviewed draft");
+  assert.equal((await visitor.fetch("/public/cms/page?path=/faq&locale=en-US")).body.page.version,1);
 
   // P1 Regression Check: Future-scheduled publish by distinct super_admin must NOT expose v2 prematurely
   const futureIso = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
   const { body: pubScheduled } = await admin.fetch(
     `/staff/admin/website/pages/${faqPage.id}/publish`,
-    { note: "Schedule v2 for later", effective_from: futureIso },
+    { ...reviewBinding(currentReview), note: "Schedule v2 for later", effective_from: futureIso },
     "POST",
     200,
   );
@@ -365,10 +376,13 @@ test("2. Draft optimistic lock, XSS/CTA sanitization, live stability during in_r
   assert.equal(liveBeforeEffective.page.version, 1, "Future-scheduled v2 must not become live before effective_from");
 
   // Publish v3 immediately by super_admin (after tplAdmin submits) -> becomes live
-  await tplAdmin.fetch(`/staff/admin/website/pages/${faqPage.id}/submit`, { note: "Immediate v3" }, "POST", 200);
+  const nextReview=(await tplAdmin.fetch(`/staff/admin/website/pages/${faqPage.id}/submit`, { note: "Immediate v3" }, "POST", 200)).body.page;
+  assert.equal(nextReview.draft_revision,currentReview.draft_revision);
+  const staleSubmission=await admin.fetch(`/staff/admin/website/pages/${faqPage.id}/publish`,reviewBinding(currentReview),"POST",409);
+  assert.equal(staleSubmission.body.error.code,"VERSION_CONFLICT","The same draft under a new submission must be reviewed again");
   const { body: pubNow } = await admin.fetch(
     `/staff/admin/website/pages/${faqPage.id}/publish`,
-    { note: "Publish v3 immediately" },
+    { ...reviewBinding(nextReview), note: "Publish v3 immediately" },
     "POST",
     200,
   );
@@ -397,7 +411,7 @@ test("2. Draft optimistic lock, XSS/CTA sanitization, live stability during in_r
   // Rollback to v1 creates immutable v4 with rollback_from_version=1
   const { body: rb } = await reviewer.fetch(
     `/staff/admin/website/pages/${faqPage.id}/rollback`,
-    { target_version: 1, reason: "Revert temporary FAQ update" },
+    { ...reviewBinding(pubNow.page), target_version: 1, reason: "Revert temporary FAQ update" },
     "POST",
     200,
   );

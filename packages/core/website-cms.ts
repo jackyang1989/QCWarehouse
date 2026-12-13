@@ -117,9 +117,14 @@ const structuredRefsSchema = z
   })
   .strict();
 
+const cmsReviewedState = {
+  expected_revision: z.number().int().min(1).optional(),
+  expected_updated_at: z.string().datetime({ offset: true }).optional(),
+};
+
 export const updateCmsPageDraftSchema = z
   .object({
-    expected_revision: z.number().int().min(1).optional(),
+    ...cmsReviewedState,
     indexable: z.boolean().optional(),
     nav_group: z.enum(["header", "footer_services", "footer_company", "footer_legal", "none"]),
     nav_order: z.number().int().min(0).max(9999),
@@ -138,12 +143,14 @@ export const updateCmsPageDraftSchema = z
 
 export const cmsSubmitReviewSchema = z
   .object({
+    ...cmsReviewedState,
     note: z.string().trim().max(500).optional(),
   })
   .strict();
 
 export const cmsPublishSchema = z
   .object({
+    ...cmsReviewedState,
     note: z.string().trim().max(500).optional(),
     effective_from: z.string().datetime().optional(),
   })
@@ -151,6 +158,7 @@ export const cmsPublishSchema = z
 
 export const cmsRollbackSchema = z
   .object({
+    ...cmsReviewedState,
     target_version: z.number().int().min(1),
     reason: z.string().trim().min(6).max(500),
   })
@@ -158,6 +166,7 @@ export const cmsRollbackSchema = z
 
 export const cmsArchiveSchema = z
   .object({
+    ...cmsReviewedState,
     reason: z.string().trim().min(6).max(500),
   })
   .strict();
@@ -760,14 +769,7 @@ export async function saveCmsPageDraft(db: DB, actor: Actor, pageId: string, raw
   guard(!input.apply_approved_translations || input.expected_revision!==undefined,"VERSION_CONFLICT",
     "Reload the current draft before applying approved translations.",409);
   const existing = await one<Record<string, any>>(db, "select * from cms_pages where id = $1 for update", [pageId]);
-  if (input.expected_revision !== undefined) {
-    guard(
-      Number(existing.draft_revision) === input.expected_revision,
-      "VERSION_CONFLICT",
-      "Page draft has changed; reload the latest draft revision before saving.",
-      409,
-    );
-  }
+  requireCmsReviewedState(existing,input);
   const appliedTranslations = input.apply_approved_translations
     ? await applyApprovedCmsTranslations(db,pageId,Number(existing.draft_revision),input) : 0;
   validatePageTextsAndBlocks({
@@ -1011,10 +1013,24 @@ export async function getCmsPreviewByToken(db: DB, actor: Actor, rawToken: strin
   };
 }
 
+function requireCmsReviewedState(
+  page:Record<string,any>, input:{expected_revision?:number;expected_updated_at?:string}, required=false,
+) {
+  // All callers hold the page lock. Bind publication to both the content
+  // and the current submission (resubmitting may leave draft_revision alone).
+  const revision = input.expected_revision;
+  const timestamp = input.expected_updated_at;
+  guard((!required || revision !== undefined && timestamp !== undefined) &&
+    (revision === undefined || revision === Number(page.draft_revision)) &&
+    (timestamp === undefined || Date.parse(timestamp) === new Date(page.updated_at).getTime()),
+    "VERSION_CONFLICT","Reload the CMS page and review the current draft and submission before proceeding.",409);
+}
+
 export async function submitCmsPageForReview(db: DB, actor: Actor, pageId: string, rawBody: unknown) {
   role(actor, ...CMS_EDITOR_ROLES);
   const input = cmsSubmitReviewSchema.parse(rawBody ?? {});
   const page = await one<Record<string, any>>(db, "select * from cms_pages where id = $1 for update", [pageId]);
+  requireCmsReviewedState(page,input);
   const blocks = (Array.isArray(page.draft_blocks) ? page.draft_blocks : []) as CmsStructuredBlock[];
 
   validatePageTextsAndBlocks({
@@ -1077,6 +1093,7 @@ export async function publishCmsPage(
     "Non-author approval is required: the last draft editor cannot publish their own CMS edit.",
     403,
   );
+  requireCmsReviewedState(page,input,true);
 
   const blocks = (Array.isArray(page.draft_blocks) ? page.draft_blocks : []) as CmsStructuredBlock[];
   validatePageTextsAndBlocks({
@@ -1161,6 +1178,8 @@ export async function publishCmsPage(
     slug: updatedPage.slug,
     version: nextVersion,
     version_id: versionId,
+    reviewed_draft_revision: page.draft_revision,
+    reviewed_submitted_at: page.submitted_at,
     scheduled_future: isScheduledFuture,
     effective_from: effectiveFrom,
     diff_summary: diffSummary,
@@ -1209,6 +1228,7 @@ export async function rollbackCmsPageVersion(
   const input = cmsRollbackSchema.parse(rawBody);
 
   const page = await one<Record<string, any>>(db, "select * from cms_pages where id = $1 for update", [pageId]);
+  requireCmsReviewedState(page,input);
   const targetVer = await one<{ id: string; version: number; state: string; snapshot: Record<string, any> }>(
     db,
     "select id, version, state, snapshot from cms_page_versions where page_id = $1 and version = $2",
@@ -1324,6 +1344,7 @@ export async function archiveCmsPage(
   const input = cmsArchiveSchema.parse(rawBody);
 
   const page = await one<Record<string, any>>(db, "select * from cms_pages where id = $1 for update", [pageId]);
+  requireCmsReviewedState(page,input);
   guard(
     !PROTECTED_CORE_SLUGS.has(String(page.slug)),
     "CORE_PAGE_PROTECTED",
