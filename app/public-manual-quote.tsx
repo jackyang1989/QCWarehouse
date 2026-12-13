@@ -20,7 +20,7 @@ type ManualQuoteLine = {
 };
 
 const QUOTE_STATUS = {
-  sent: ["可接受", "Ready for your review"],
+  sent: ["待您核对", "Ready for your review"],
   expired: ["已过期", "Expired"],
   declined: ["已拒绝", "Declined"],
   superseded: ["已由新版替代", "Replaced by a newer quote"],
@@ -307,8 +307,8 @@ export function PublicManualQuotePage({ token, locale }: { token: string; locale
                   >
                     {quote.status === "sent"
                       ? isZh
-                        ? "登录验证身份并认领报价"
-                        : "Sign In to Claim & Accept Quote"
+                        ? "登录后核对报价"
+                        : "Sign in to review quote"
                       : isZh
                         ? "登录客户工作区"
                         : "Sign In to Workspace"}

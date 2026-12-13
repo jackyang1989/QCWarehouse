@@ -13,7 +13,7 @@ function fmtMoney(cents: number | null | undefined, currency = "USD") {
 }
 
 const QUOTE_LABELS = new Map<string, readonly [string, string]>([
-  ["sent", ["Ready for your review", "可接受"]],
+  ["sent", ["Ready for your review", "待您核对"]],
   ["claimed", ["Claimed", "已认领"]],
   ["declined", ["Declined", "已拒绝"]],
   ["expired", ["Expired", "已过期"]],
