@@ -1713,6 +1713,51 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
       assert.equal(charge.invocation, "invalid_output");
     }
   };
+  const firstDelivery = async (jobId: string) => (await pool.query(
+    `select id, attempts, outcome_state, last_error, processed_at, finished_at, cancelled_at,
+            lease_token, lease_owner, lease_expires_at
+       from outbox_events where type='ai.translate' and payload->>'job_id'=$1 order by id limit 1`, [jobId],
+  )).rows[0];
+  const expectOpsDelivery = async (eventId: string, jobId: string, outcome: string, status: string) => {
+    const ops = await admin1.fetch("/staff/admin/jobs/overview");
+    const row = ops.actionable_jobs.find((e: { id: string }) => e.id === eventId);
+    assert.ok(row);
+    assert.equal(row.outcome_state, outcome);
+    assert.equal(row.translation_entity_type, "category_label_draft");
+    assert.equal(row.translation_status, status);
+    assert.deepEqual(row.payload_summary, { job_id: jobId });
+    assert.equal(row.lease_token, undefined);
+    assert.equal(row.payload, undefined);
+  };
+  const expectQuarantinedDelivery = async (jobId: string, code: string, fallback = false) => {
+    const event = await firstDelivery(jobId);
+    assert.equal(event.outcome_state, "unknown_outcome");
+    assert.equal(event.processed_at, null);
+    assert.equal(event.cancelled_at, null);
+    assert.ok(event.finished_at);
+    assert.equal(event.attempts, 1);
+    assert.equal(event.last_error, code);
+    assert.equal(event.lease_owner, null);
+    assert.equal(event.lease_token, null);
+    assert.equal(event.lease_expires_at, null);
+    const evidence = (await pool.query(`select a.event_type, a.error_code, a.details,
+          v.id invocation_id, v.reservation_id
+        from worker_execution_audit_logs a
+        join ai_invocations v on v.logical_task_id=$2 and v.attempt_key=$3
+        where a.outbox_event_id=$1 and a.event_type in ('unknown_outcome_marked','completed')`,
+      [event.id, jobId, `job:${jobId}:a1:${fallback ? "fallback" : "primary"}`])).rows;
+    assert.equal(evidence.length, 1);
+    const row = evidence[0];
+    assert.equal(row.event_type, "unknown_outcome_marked");
+    assert.equal(row.error_code, code);
+    assert.equal(row.details.job_id, jobId);
+    assert.equal(row.details.attempt, 1);
+    assert.equal(row.details.invocation_id, row.invocation_id);
+    assert.equal(row.details.reservation_id, row.reservation_id);
+    assert.equal(row.details.auto_replay_blocked, true);
+    return event;
+  };
+
   await suite.test("T11b: a lost primary receipt holds the budget and requires an explicitly authorized retry", async () => {
     const input = categoryInput("catalog-lost-receipt", "轻薄防风长外套");
     const draft = await tplAdmin.fetch(names, input);
@@ -1731,6 +1776,20 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     assert.equal(receipt.used_fallback_route, false);
     assert.equal(receipt.candidate_text, null);
     await expectPendingCharge(jobId, false, "AI_NETWORK_ERROR", null);
+    const event = await expectQuarantinedDelivery(jobId, "AI_NETWORK_ERROR");
+    const queuePath = `/staff/admin/jobs/${event.id}`;
+    await reviewer.fetch("/staff/admin/jobs/overview", undefined, "GET", 403);
+    await expectOpsDelivery(event.id, jobId, "unknown_outcome", "unknown_outcome");
+    await admin1.fetch(queuePath + "/retry", { attempts: 1, reason: "Check delivery" }, "POST", 409);
+    await admin1.fetch(queuePath + "/cancel", { reason: "Check delivery" }, "POST", 409);
+    const verify = (external_status: string, operator_approved_replay: boolean, status: number) =>
+      admin1.fetch(queuePath + "/reconcile-unknown", {
+        external_status, operator_approved_replay, evidence_note: "Synthetic W20 provider status check",
+      }, "POST", status);
+    await verify("still_unknown", false, 409);
+    await verify("still_unknown", true, 409);
+    await verify("confirmed_not_sent", true, 409);
+    assert.deepEqual(await firstDelivery(jobId), event);
     await expectSkip(draft.id, input.source_text);
     for (const mode of ["auto_blur", "whole_form", "single_field", "force_retranslate"]) {
       const auto = mode === "auto_blur" || mode === "whole_form";
@@ -1748,7 +1807,21 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     assert.equal((await jobReceipt(jobId)).status, "unknown_outcome");
     const confirmRetry = () => admin1.fetch(jobPath + "/retry", { confirm_unknown_retry: true });
     await race(confirmRetry(), confirmRetry());
+    assert.deepEqual(await firstDelivery(jobId), event);
+    // Verifying the old delivery must never enqueue that row as a second
+    // carrier for a separately approved attempt on the same logical job.
+    await verify("confirmed_not_sent", false, 200);
+    const resolved = await firstDelivery(jobId);
+    assert.ok(resolved.processed_at);
+    assert.equal(resolved.outcome_state, "reconciled");
+    assert.equal(resolved.attempts, 1);
+    assert.equal((await jobReceipt(jobId)).status, "queued");
+    await verify("confirmed_not_sent", false, 409);
     while (await workOnce()) {}
+    assert.deepEqual(await firstDelivery(jobId), resolved);
+    const newDelivery = await pool.query(`select id from outbox_events where type='ai.translate'
+      and payload->>'job_id'=$1 and id<>$2 and processed_at is not null and outcome_state='normal'`, [jobId, event.id]);
+    assert.equal(newDelivery.rowCount, 1);
     assert.equal(aiCallCount, before + 2);
     assert.equal(fallbackCalls, backups);
     assert.equal((await jobReceipt(jobId)).provider_calls, 2);
@@ -1774,6 +1847,7 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     assert.equal(receipt.used_fallback_route, true);
     assert.equal(receipt.candidate_text, null);
     await expectPendingCharge(jobId, true, "AI_NETWORK_ERROR", null);
+    const event = await expectQuarantinedDelivery(jobId, "AI_NETWORK_ERROR", true);
     const batchPath = `${actions}/batches/${batch.batch.id}`;
     assert.equal((await reviewer.fetch(batchPath)).items[0].error_code, "AI_NETWORK_ERROR");
     await tplAdmin.fetch(batchPath + "/retry-failed", {}, "POST", 409);
@@ -1781,6 +1855,12 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     // No retry is also a valid decision: the manual route stays open without
     // cancelling the sent attempt or erasing its outstanding charge.
     await tplAdmin.fetch(editor, manual(draft.id, 1, input.source_text, "Cashmere pullovers"), "POST", 201);
+    await admin1.fetch(`/staff/admin/jobs/${event.id}/reconcile-unknown`, {
+      external_status: "confirmed_applied", evidence_note: "Synthetic W20 fallback processing confirmed",
+    });
+    const resolved = await firstDelivery(jobId);
+    assert.equal(resolved.outcome_state, "reconciled");
+    assert.ok(resolved.processed_at);
     await admin1.fetch(`/staff/admin/ai/jobs/${jobId}/retry`, { confirm_unknown_retry: true }, "POST", 409);
     while (await workOnce()) {}
     assert.equal((await labelsFor(draft.id))[0].translated_text, "Cashmere pullovers");
@@ -1807,6 +1887,11 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
       assert.equal(receipt.provider_calls, 1);
       assert.equal(receipt.candidate_text, null);
       await expectPendingCharge(jobId, false, code, "req_w20_partial");
+      if (fault === "malformed") {
+        const event = await firstDelivery(jobId);
+        assert.equal(event.outcome_state, "normal");
+        assert.ok(event.processed_at, "known invalid output is not an unknown delivery");
+      } else await expectQuarantinedDelivery(jobId, code);
     }
     assert.equal(aiCallCount, before + 3);
     assert.equal(fallbackCalls, backups);
@@ -2047,6 +2132,62 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
         assert.ok(receipt.rows[0].cost_cents > 0);
         assert.equal(receipt.rows[0].cost_status, "estimated");
       }
+    }
+  });
+
+  await suite.test("T11h: a lost queue lease cannot erase a real ambiguous receipt or deliver the next approved attempt", async () => {
+    for (const deferred of [false, true]) {
+      const draft = await tplAdmin.fetch(names, deferred
+        ? categoryInput("catalog-deferred-unknown", "宽松连帽风衣")
+        : categoryInput("catalog-expired-unknown", "落肩针织背心"));
+      const jobId = (await labelsFor(draft.id))[0].ai_job_id;
+      const before = aiCallCount, backups = fallbackCalls;
+      const run = (workerId: string) => workPoolOnce("translation_batch", { workerId });
+      const retry = (status: number) =>
+        admin1.fetch(`/staff/admin/ai/jobs/${jobId}/retry`, { confirm_unknown_retry: true }, "POST", status);
+      duringCatalogCall = async () => {
+        const sent = await firstDelivery(jobId);
+        await expectOpsDelivery(sent.id, jobId, "normal", "running");
+        const due = await pool.query(`update outbox_events set lease_expires_at=clock_timestamp()-interval '1 second'
+          where id=$1 and lease_owner='w20-ambiguous' and lease_token=$2 and processed_at is null`,
+          [sent.id, sent.lease_token]);
+        assert.equal(due.rowCount, 1);
+        if (deferred) assert.equal(await run("w20-deferrer"), true);
+        await admin1.fetch(`/staff/admin/jobs/${sent.id}/cancel`, {reason:"In-flight W20 attempt"}, "POST", 409);
+      };
+      breakResponse = "primary";
+      try { await assert.rejects(run("w20-ambiguous"), { code: "STALE_QUEUE_LEASE" }); }
+      finally { breakResponse = undefined; }
+      assert.ifError(callbackError);
+      assert.equal(duringCatalogCall, undefined);
+      const pending = await firstDelivery(jobId);
+      assert.equal(pending.processed_at, null);
+      assert.equal(pending.outcome_state, "normal", "the expired owner cannot transition the queue");
+      assert.equal(pending.attempts, 0);
+      assert.equal((await jobReceipt(jobId)).status, "unknown_outcome");
+      await expectPendingCharge(jobId, false, "AI_NETWORK_ERROR", null);
+      await admin1.fetch(`/staff/admin/jobs/${pending.id}/cancel`, {reason:"Pending W20 receipt"}, "POST", 409);
+      await retry(409);
+      if (deferred) {
+        assert.equal(await run("w20-recover-unknown"), false);
+        const due = await pool.query(`update outbox_events set next_attempt_at=clock_timestamp()-interval '1 second'
+          where id=$1 and processed_at is null and lease_token is null`, [pending.id]);
+        assert.equal(due.rowCount, 1);
+      }
+      assert.equal(await run("w20-recover-unknown"), true);
+      assert.equal(await run("w20-recover-unknown"), false);
+      const first = await expectQuarantinedDelivery(jobId, "AI_NETWORK_ERROR");
+      assert.equal(aiCallCount, before + 1);
+      assert.equal((await jobReceipt(jobId)).provider_calls, 1);
+      await retry(200);
+      assert.equal(await run("w20-approved-after-reclaim"), true);
+      assert.equal(await run("w20-approved-after-reclaim"), false);
+      assert.deepEqual(await firstDelivery(jobId), first);
+      assert.equal((await jobReceipt(jobId)).status, "succeeded");
+      await expectOpsDelivery(first.id, jobId, "unknown_outcome", "succeeded");
+      await expectPendingCharge(jobId, false, "AI_NETWORK_ERROR", null);
+      assert.equal(aiCallCount, before + 2);
+      assert.equal(fallbackCalls, backups);
     }
   });
 

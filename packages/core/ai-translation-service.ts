@@ -1392,6 +1392,16 @@ async function stopCatalogJob(db:DB, jobId:string, code:string, sent:number) {
 
 type TranslationClaim = { id: string; lease_token: string };
 
+async function lockCatalogClaim(db: DB, jobId: string, claim: TranslationClaim, owner: string) {
+  const locked = await db.query(
+    `select 1 from outbox_events where id=$1 and type='ai.translate' and pool='translation_batch'
+       and payload->>'job_id'=$2 and lease_owner=$3 and lease_token=$4 and lease_expires_at>clock_timestamp()
+       and processed_at is null and cancelled_at is null and outcome_state<>'unknown_outcome' for update`,
+    [claim.id, jobId, owner, claim.lease_token],
+  );
+  return Boolean(locked.rowCount);
+}
+
 // Called with the parent batch (if any) and the business job locked. A queue
 // lease normally expires at 90s, before the 120s translation lease. A second
 // claim is not authority to infer either success or a safe second submission.
@@ -1434,30 +1444,47 @@ async function recoverCatalogAttempt(db: DB, job: Record<string, any>, claim: Tr
     });
   }
 
-  // Fence the queue transition last. If the claim expired while waiting for
-  // any domain lock, the entire recovery (including holds and audit) rolls back.
-  const updated = await db.query(
+  // Failed fencing rolls back speculative recovery, never a real receipt.
+  const updated = await finishCatalogClaim(db, job.id, job.attempts, claim, owner, live, code);
+  guard(updated, "STALE_QUEUE_LEASE", "Queue lease lost during category recovery.", 409);
+  return { skip: true as const, outboxHandled: true as const, status: live ? "running" : "unknown_outcome" };
+}
+
+// Both rows are locked. Check wall time again after waiting for the locks.
+// The current attempt may have no receipt at all after a process loss. Never
+// use a previous attempt's receipt (or the failed primary of a lost fallback).
+async function finishCatalogClaim(db: DB, jobId: string, attempt: number, claim: TranslationClaim,
+                                  owner: string, live: boolean, code: string) {
+  const updated = await db.query<{ invocation_id: string | null; reservation_id: string | null }>(
     `update outbox_events e set lease_owner=null, lease_token=null, lease_expires_at=null,
        next_attempt_at=case when $5 then j.lease_expires_at else e.next_attempt_at end,
        attempts=e.attempts+case when $5 then 0 else 1 end,
        outcome_state=case when $5 then e.outcome_state else 'unknown_outcome' end,
        last_error=case when $5 then e.last_error else $6 end,
        finished_at=case when $5 then e.finished_at else clock_timestamp() end
-     from ai_translation_jobs j where j.id=$1 and e.id=$2 and e.type='ai.translate'
+     from ai_translation_jobs j left join ai_invocations v on v.logical_task_id=j.id
+       and v.attempt_key='job:'||j.id::text||':a'||j.attempts::text||
+         case when j.used_fallback_route then ':fallback' else ':primary' end
+     where j.id=$1 and j.attempts=$7 and j.entity_type=$8
+       and j.status=case when $5 then 'running' else 'unknown_outcome' end
+       and e.id=$2 and e.type='ai.translate'
        and e.pool='translation_batch' and e.payload->>'job_id'=j.id::text
        and e.lease_owner=$3 and e.lease_token=$4 and e.lease_expires_at>clock_timestamp()
-       and e.processed_at is null and e.cancelled_at is null and e.outcome_state<>'unknown_outcome'`,
-    [job.id, claim.id, owner, claim.lease_token, live, code],
+       and e.processed_at is null and e.cancelled_at is null and e.outcome_state<>'unknown_outcome'
+     returning v.id invocation_id, v.reservation_id`,
+    [jobId, claim.id, owner, claim.lease_token, live, code, attempt, categoryLabelEntity],
   );
-  guard(updated.rowCount, "STALE_QUEUE_LEASE", "Queue lease lost during category recovery.", 409);
+  const receipt = updated.rows[0];
+  if (!receipt) return false;
   await db.query(
     `insert into worker_execution_audit_logs
        (outbox_event_id,pool,event_type,worker_id,lease_token,error_code,details)
      values ($1,'translation_batch',$2,$3,$4,$5,$6::jsonb)`,
     [claim.id, live ? "retry_scheduled" : "unknown_outcome_marked", owner, claim.lease_token, code,
-      JSON.stringify({outbox_type: "ai.translate", job_id: job.id, attempt: job.attempts, auto_replay_blocked: !live})],
+      JSON.stringify({outbox_type: "ai.translate", job_id: jobId, attempt, auto_replay_blocked: !live,
+        ...(receipt.invocation_id ? receipt : {})})],
   );
-  return { skip: true as const, outboxHandled: true as const, status: live ? "running" : "unknown_outcome" };
+  return true;
 }
 
 export async function processTranslationJob(jobId: string, workerOwner = "worker-main", claim?: TranslationClaim) {
@@ -1471,13 +1498,8 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     ).rows[0];
     if (claim && job?.entity_type === categoryLabelEntity) {
       // An old delivery cannot run a new, explicitly authorized attempt.
-      const current = await db.query(
-        `select 1 from outbox_events where id=$1 and type='ai.translate' and pool='translation_batch'
-           and payload->>'job_id'=$2 and lease_owner=$3 and lease_token=$4 and lease_expires_at>clock_timestamp()
-           and processed_at is null and cancelled_at is null and outcome_state<>'unknown_outcome' for update`,
-        [claim.id, job.id, workerOwner, claim.lease_token],
-      );
-      guard(current.rowCount, "STALE_QUEUE_LEASE", "Queue lease lost before category execution.", 409);
+      guard(await lockCatalogClaim(db, job.id, claim, workerOwner),
+        "STALE_QUEUE_LEASE", "Queue lease lost before category execution.", 409);
       if (job.status === "running" || job.status === "unknown_outcome") {
         return recoverCatalogAttempt(db, job, claim, workerOwner);
       }
@@ -2195,7 +2217,17 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
       const { syncCompletedTicketTranslationJob } = await import("./support-center");
       await syncCompletedTicketTranslationJob(db, job.id);
     }
-      return { skip: false, status: nextJobStatus, invocation_id: inv.id };
+      const result = { skip: false, status: nextJobStatus, invocation_id: inv.id };
+      if (catalogSends > 0 && unknown && claim) {
+        // A 90s queue lease can lapse while the 120s business lease is valid.
+        // Commit the real receipt either way. If superseded, leave the event
+        // for its next legitimate owner to quarantine before any new attempt.
+        const outboxHandled = await lockCatalogClaim(db, job.id, claim, workerOwner) &&
+          await finishCatalogClaim(db, job.id, attemptNum, claim, workerOwner, false,
+            callResult.errorCode ?? "AI_LEASE_OUTCOME_UNKNOWN");
+        return { ...result, outboxHandled };
+      }
+      return result;
     }
 
     const outByField = new Map(callResult.items.map((o) => [o.field_id, o]));
@@ -2420,6 +2452,18 @@ export async function retryTranslationJob(
     );
   } else {
     guard(job.status === "failed", "RECORD_CONFLICT", "Only failed or confirmed unknown_outcome jobs can be retried.", 409);
+  }
+
+  if (catalogJob) {
+    // The envelope identifies a logical job, not an attempt. An unfinished
+    // older delivery must not become the carrier of a newly authorized retry.
+    const pending = await db.query(
+      `select 1 from outbox_events where type='ai.translate' and payload->>'job_id'=$1
+         and processed_at is null and cancelled_at is null and outcome_state<>'unknown_outcome' limit 1`,
+      [job.id],
+    );
+    guard(!pending.rowCount, "AI_PREVIOUS_DELIVERY_PENDING",
+      "Wait for the previous catalog delivery to finish or enter review before retrying.", 409);
   }
 
   await db.query("update ai_translation_jobs set status = 'queued', updated_at = now(), completed_at = null where id = $1", [job.id]);

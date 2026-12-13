@@ -4,6 +4,7 @@ import { audit, guard, lock, one, role, uuid, type Actor } from "./common";
 import { QUEUE_EXECUTION_POOLS, resolveUnknownOutcomeJob, type QueuePoolName, type ReliableQueueJob } from "./queue-contract";
 import { startWorkerLeaseHeartbeat } from "./worker-lease";
 import { staffTrackingRecordPath } from "./tracking-path";
+import { categoryLabelEntity } from "./category-label-source";
 
 export const POOL_PRIORITY_ORDER: readonly QueuePoolName[] = [
   "payment_settlement",
@@ -713,6 +714,15 @@ export async function runScheduledJobCheckpoints(
   return { executed, skipped_paused: skippedPaused, failed };
 }
 
+// The envelope references a logical job. Use the same authoritative subtype
+// for operator controls and writes, without exposing draft content or relying
+// on an untrusted payload flag. A malformed id must not break the overview.
+const catalogDeliveryStatusSql = `(
+  select j.status from ai_translation_jobs j where j.entity_type=$1
+    and j.id=case when e.type='ai.translate' and pg_input_is_valid(e.payload->>'job_id','uuid')
+      then (e.payload->>'job_id')::uuid end
+)`;
+
 export async function getWorkerOperationsOverview(db: DB, actor: Actor) {
   role(actor, "super_admin");
   const poolStats = await Promise.all(
@@ -777,13 +787,15 @@ export async function getWorkerOperationsOverview(db: DB, actor: Actor) {
       next_attempt_at: Date;
       created_at: Date;
       payload: Record<string, unknown>;
+      catalog_status: string | null;
     }>(
-      `SELECT id, type, pool, attempts, outcome_state, last_error, lease_owner, lease_expires_at, next_attempt_at, created_at, payload
-       FROM outbox_events
+      `SELECT id, type, pool, attempts, outcome_state, last_error, lease_owner, lease_expires_at, next_attempt_at, created_at, payload,
+              ${catalogDeliveryStatusSql} AS catalog_status
+       FROM outbox_events e
        WHERE processed_at IS NULL AND cancelled_at IS NULL
          AND (attempts > 0 OR outcome_state = 'unknown_outcome' OR lease_token IS NOT NULL)
        ORDER BY (outcome_state = 'unknown_outcome') DESC, attempts DESC, next_attempt_at ASC, id ASC
-       LIMIT 60`,
+       LIMIT 60`, [categoryLabelEntity],
     ),
     db.query(
       `SELECT l.id, l.outbox_event_id, l.scheduled_job_key, l.pool, l.event_type, l.worker_id, l.error_code, l.duration_ms, l.details, l.created_at
@@ -836,10 +848,22 @@ export async function getWorkerOperationsOverview(db: DB, actor: Actor) {
         created_at: r.created_at,
         payload_summary: sanitized.summary,
         business_link: sanitized.business_link,
+        ...(r.catalog_status ? { translation_entity_type: categoryLabelEntity, translation_status: r.catalog_status } : {}),
       };
     }),
     recent_audit_logs: auditRes.rows,
   };
+}
+
+// Outbox operators hold the event row. Only read the business state here:
+// workers take their locks in the opposite order (job, then event).
+async function catalogDeliveryStatus(db: DB, job: { type: string; id: string }) {
+  if (job.type !== "ai.translate") return null;
+  const result = await db.query<{ status: string | null }>(
+    `select ${catalogDeliveryStatusSql} as status from outbox_events e where e.id=$2`,
+    [categoryLabelEntity, job.id],
+  );
+  return result.rows[0]?.status ?? null;
 }
 
 export async function cancelOutboxJob(
@@ -869,6 +893,9 @@ export async function cancelOutboxJob(
     "External outcome is unknown; reconcile the external status instead of blind cancellation.",
     409,
   );
+  const catalogStatus = await catalogDeliveryStatus(db, job);
+  guard(catalogStatus !== "running" && catalogStatus !== "unknown_outcome",
+    "UNKNOWN_OUTCOME_REQUIRES_RECONCILE", "An in-flight or unverified catalog delivery cannot be cancelled.", 409);
   if (expectedAttempts !== undefined) {
     guard(job.attempts === expectedAttempts, "VERSION_CONFLICT", "Reload the job queue before cancelling.", 409);
   }
@@ -943,12 +970,19 @@ export async function reconcileUnknownOutcomeOutboxJob(
     lastErrorCode: job.last_error,
   };
 
-  const resolved = resolveUnknownOutcomeJob(
+  const catalogDelivery = (await catalogDeliveryStatus(db, job)) !== null;
+  guard(!catalogDelivery || !input.operator_approved_replay, "AI_UNKNOWN_OUTCOME_RETRY_REQUIRES_CONFIRMATION",
+    "Verify this delivery without replay. Approve any new attempt on the translation job.", 409);
+  const decision = resolveUnknownOutcomeJob(
     contractJob,
     input.external_status,
     Boolean(input.operator_approved_replay),
   );
 
+  // A verified non-delivery can close this technical event, not enqueue
+  // another paid call. The business job (and budget) are separate decisions.
+  const resolved = catalogDelivery && decision.state === "pending"
+    ? { ...decision, state: "completed" as const } : decision;
   if (resolved.state === "completed") {
     await db.query(
       `UPDATE outbox_events
@@ -995,6 +1029,7 @@ export async function reconcileUnknownOutcomeOutboxJob(
         external_status: input.external_status,
         operator_approved_replay: Boolean(input.operator_approved_replay),
         resulting_state: resolved.state,
+        ...(catalogDelivery ? { delivery_only: true, auto_replay_blocked: true } : {}),
         evidence_note: input.evidence_note,
       }),
     ],

@@ -457,9 +457,14 @@ async function executeClaimedOutboxJob(claimed: ClaimedOutboxJob, workerId: stri
     if (claimed.type === "ai.translate") {
       if (claimed.payload?.job_id) {
         const result = await processTranslationJob(claimed.payload.job_id, workerId, claimed);
-        // A live category attempt was deferred or an expired one quarantined
-        // together with this very event. It is not a completed queue job.
-        if ("outboxHandled" in result && result.outboxHandled) return true;
+        if ("outboxHandled" in result) {
+          // The receipt is already durable. A lost lease cannot roll it
+          // back, acknowledge the event, or schedule a replay.
+          if (!result.outboxHandled) {
+            throw new Problem("STALE_QUEUE_LEASE", "Queue lease lost before category outcome review.", 409);
+          }
+          return true;
+        }
       }
       const durationMs = Math.max(0, Date.now() - startedMs);
       await transaction(async (db) => {
