@@ -1057,12 +1057,27 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     return scope && check ? [{ row, scope, check }] : [];
   });
   const visualPhotos = await loadVisualPhotos(db, visualRows.map(({ row }) => row.id));
-  const groupedItems = (await db.query<{ id:string; code:string }>(
-    `select distinct w.id,w.code from inspection_tasks t join group_members gm on gm.group_id=t.group_id
-       join order_line_item_links a on a.id=gm.assignment_id join warehouse_items w on w.id=a.item_id
-       where t.id=any($1::uuid[])`,[tasks.filter(task=>task.group_id).map(task=>task.id)],
+  const groupedItems = (await db.query<{ id:string; code:string; task_id:string; active_match:boolean }>(
+    `select distinct w.id,w.code,t.id task_id,
+       (g.purpose='reference_match' and a.unlinked_at is null and w.identity_state='identified'
+        and a.org_id=$2 and w.org_id=$2 and t.order_line_id=$3) active_match
+       from inspection_tasks t join inspection_groups g on g.id=t.group_id and g.order_line_id=t.order_line_id
+       join group_members gm on gm.group_id=g.id and gm.order_line_id=t.order_line_id
+       join order_line_item_links a on a.id=gm.assignment_id and a.order_line_id=t.order_line_id
+       join warehouse_items w on w.id=a.item_id
+       where t.id=any($1::uuid[])`,[tasks.filter(task=>task.group_id).map(task=>task.id),line.org_id,line.id],
   )).rows;
   const groupedItemCode = new Map(groupedItems.map(item=>[item.id,item.code]));
+  // A matching group has no single task-level item. Freeze the exact member
+  // for new measurements, never reconstruct it from a similar reading later.
+  const matchingItems = new Map<string,string | null>();
+  for (const member of groupedItems) {
+    if (!member.active_match) continue;
+    for (const alias of new Set([member.id, member.code])) {
+      const key = member.task_id + ":" + alias;
+      matchingItems.set(key, matchingItems.has(key) ? null : member.code);
+    }
+  }
   const visualObservations = visualRows.map(({ row, scope, check }) => ({
     result_id: row.id, task_id: row.task_id, component: row.component, module_code: scope.module_code,
     ...(scope.billing_unit === "per_carton" ? { carton_code: cartonCodesByTask.get(row.task_id) } : {}),
@@ -1110,6 +1125,8 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     const customerTol = suppliedTolerances[r.item_key] ?? null;
     const numericVal = numericMeasurement(r.typed_value);
     const point = scopedMeasurement?.points.find(entry => entry.point_id === r.item_key);
+    const matchingCode = point && input.report_kind === "golden_sample_matching"
+      ? matchingItems.get(r.task_id + ":" + r.component) : null;
     const weighing = scopedWeighing?.check.key === r.item_key ? scopedWeighing.check : undefined;
     let toleranceEvaluation: Record<string, unknown> | null = null;
     if (customerTol && numericVal !== null && r.status === "RECORDED") {
@@ -1133,6 +1150,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       task_id: r.task_id,
       item_key: r.item_key,
       ...(point ? { point_label_en: point.name_en, point_label_zh: point.name_zh } : {}),
+      ...(matchingCode ? { item_code:matchingCode } : {}),
       ...(weighing ? { point_label_en: weighing.label, point_label_zh: weighing.zh, weighing: true } : {}),
       component: r.component,
       attempt: r.attempt,
@@ -1418,6 +1436,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     const memberRows = groupIds.length
       ? (
           await db.query<{
+            group_id: string;
             assignment_id: string;
             position: number | null;
             declared_fields: Record<string, unknown> | null;
@@ -1430,16 +1449,17 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
             label_readback_verified_at: string | null;
             actual_attributes: Record<string, unknown> | null;
           }>(
-            `SELECT gm.assignment_id, e.position, e.declared_fields,
+            `SELECT gm.group_id, gm.assignment_id, e.position, e.declared_fields,
                     w.id AS item_id, w.code AS item_code, w.identity_state, w.condition_state, w.custody_state,
                     w.label_readback_required, w.label_readback_verified_at::text, w.actual_attributes
              FROM group_members gm
              JOIN order_line_item_links l ON l.id = gm.assignment_id AND l.unlinked_at IS NULL
              LEFT JOIN expected_items e ON e.id = l.expected_item_id
              LEFT JOIN warehouse_items w ON w.id = l.item_id
-             WHERE gm.group_id = ANY($1::uuid[])
+             WHERE gm.group_id = ANY($1::uuid[]) AND gm.order_line_id=$2
+               AND l.order_line_id=$2 AND l.org_id=$3 AND w.org_id=$3
              ORDER BY e.position ASC NULLS LAST, w.code ASC NULLS LAST, gm.assignment_id ASC`,
-            [groupIds],
+            [groupIds,line.id,line.org_id],
           )
         ).rows
       : [];
@@ -1466,6 +1486,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       );
       const memberCat = String(attr.category_slug ?? decl.category_slug ?? line.category_slug).trim() || line.category_slug;
       return {
+        group_id:m.group_id,
         assignment_id: String(m.assignment_id),
         item_id: String(m.item_id),
         item_code: String(m.item_code),
@@ -1533,6 +1554,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
 
     const metricSpreads = comparisonMetricSpreads(
       inspectionResults,comparisonMembers,expectedMemberCount,numericCheckKeys,taskItemCodeMap,
+      {tasks,group_ids:groupIds,assessments,points:scopedMeasurement?.points},
     );
 
     comparisonSection = {

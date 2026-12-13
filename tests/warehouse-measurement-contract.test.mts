@@ -29,6 +29,269 @@ test("RP-04: legacy PDF shows only exact symmetric measurement tolerances withou
   assert.equal(legacySymmetricTolerance({ tolerance_min:52, target:52.5, unit:"cm" }), "");
 });
 
+test("T24: same-point readings require one verified member in the source group and comparable units", async () => {
+  const { comparisonMetricSpreads, refreshGroupMeasurements } = await import("../packages/core/report-reinspection-groups");
+  const members = ["a","b","c","d"].map((item_id,i) => ({
+    item_id, item_code:"UNIT-" + item_id.toUpperCase(), group_id: i < 2 ? "g1" : "g2",
+  }));
+  const tasks = [{id:"t1",group_id:"g1"},{id:"t2",group_id:"g2"},
+    {id:"t3",item_code:"UNIT-B",warehouse_item_id:"b"},
+    {id:"recheck",item_code:"UNIT-B",warehouse_item_id:"b",reinspection:true}];
+  const scoped = {
+    tasks:tasks.map(t=>({...t,compiled_modules:["M02"]})),group_ids:["g1","g2"],
+    points:[{point_id:"width",method_en:"tape",unit:"cm"}],
+  };
+  const row = (component:string, typed_value:number, unit:string|null, task_id="t1") => ({
+    id:component, task_id, component, item_key:"width", status:"RECORDED", typed_value, unit, method:"tape",
+  });
+  const a = row("a",21.5,"inch"), b = row("UNIT-B",40.1,"cm");
+  const matrix = (...rows:ReturnType<typeof row>[]) => comparisonMetricSpreads(
+    rows,members,4,new Set(["width"]),new Map([["t3","UNIT-B"]]),scoped,
+  );
+  const complete = matrix(a,b,row("c",42,"cm","t2"),row("d",43,"cm","t2"));
+  assert.equal(complete.length,2);
+  assert.deepEqual(complete.map(m=>[m.group_id,m.display_diff]),[["g1","5.7126 inch"],["g2","1 cm"]]);
+  assert.deepEqual(complete[0].values_by_member,{"UNIT-A":21.5,"UNIT-B":15.7874});
+  assert.deepEqual(complete[1].values_by_member,{"UNIT-C":42,"UNIT-D":43});
+  for (const [rows,count] of [
+    [[a,b,row("unknown",911,"cm")],2],
+    [[a,row("UNIT-A",40,"cm")],0],
+    [[a,row("b",40,null)],1],
+    [[a,row("b",40,"kg")],1],
+    [[row("a",40,"kg"),row("b",41,"kg")],0],
+    [[row("a",40,"??"),row("b",41,"??")],0],
+    [[a,row("b",40,9 as unknown as string)],1],
+    [[a,{...b,method:"different tape method"}],1],
+    [[a,row("d",43,"cm")],1],
+    [[row("main",21.5,"inch"),row("main",40.1,"cm","t3")],1],
+  ] as const) {
+    const [m] = matrix(...rows);
+    assert.equal(m.sample_count_recorded,count);
+    assert.equal(m.max_minus_min,null);
+    assert.equal(m.display_diff,"—");
+    assert(m.unverified_count && m.unverified_count > 0);
+  }
+  const revised = {...b, task_id:"recheck", source_task_id:"t1", source_result_id:"previous",typed_value:50.8};
+  const facts = { tasks,report_kind:"sample_comparison",inspection_results:[a,revised,row("c",42,"cm","t2"),row("d",43,"cm","t2")],
+    comparison:{members,group_ids:scoped.group_ids,expected_member_count:4,metric_spreads:complete,side_by_side_evidence:[]} };
+  refreshGroupMeasurements(facts,new Set(["previous"]));
+  assert.deepEqual(facts.comparison.metric_spreads.map(m=>m.display_diff),["1.5 inch","1 cm"]);
+  assert.deepEqual(facts.comparison.metric_spreads[1], complete[1]);
+  assert.deepEqual(complete.map(m=>m.display_diff),["5.7126 inch","1 cm"]);
+});
+
+test("RP-04: bilingual diagram readings follow frozen item and point identities across pages and reinspection", async () => {
+  const { SEED_MEASUREMENT_TEMPLATES } = await import("../packages/core/measurement-seed");
+  const { getDefaultReportTemplateSpecs } = await import("../packages/core/report-templates");
+  const { sha256Canonical } = await import("../packages/core/report-facts");
+  const { buildCanonicalRenderDocument, prepareReportIllustrations, renderReportHtml, renderReportPdf } =
+    await import("../packages/core/report-renderer");
+  const { inspectPdf } = await import("./_helpers/pdf-inspection");
+  const tee = SEED_MEASUREMENT_TEMPLATES.find(t => t.code === "short_sleeve_top")!;
+  const [length, chest] = tee.points;
+  const measurement_diagrams = [{ view: tee.views[0], points: [length, chest] }];
+  const { comparisonMetricSpreads } = await import("../packages/core/report-reinspection-groups");
+  const m02 = { compiled_modules:["M02"],measurement_scope:{point_ids:[length.point_id,chest.point_id]} };
+  const tasks = Array.from({ length: 100 }, (_, i) => ({ ...m02,id:"task-" + i,item_code:"ITEM-" + (100 + i) }));
+  const readings = tasks.map((t, i) => ({
+    id:"r-" + i, task_id:t.id, item_key:chest.point_id, method:chest.method_en, point_label_en:chest.name_en, point_label_zh:chest.name_zh,
+    status:"RECORDED", component:"measurement",
+    unit:i === 0 ? "inch" : "cm", typed_value:i === 0 ? "21.50" : 40 + i / 10,
+    tolerance:i <= 1 ? { customer_supplied:true, within_customer_tolerance:i === 0, target:54, plus:1, minus:1,
+      unit:"cm", deviation:i === 0 ? 0.61 : -13.9 } : null,
+  }));
+  const cases = [
+    { ...readings[0], item_key:length.point_id, status:"NOT_TESTED", typed_value:null, tolerance:null },
+    { ...readings[1], item_key:length.point_id, status:"NOT_APPLICABLE", typed_value:null, tolerance:null },
+    { ...readings[2], item_key:length.point_id, typed_value:null },
+    { ...readings[3], item_key:length.point_id, typed_value:0 },
+  ].map(row => ({...row, id:"length-"+row.id, method:length.method_en, point_label_en:length.name_en, point_label_zh:length.name_zh}));
+  const facts = {
+    report_kind:"product_inspection", business_report_code:"RP04-DIAGRAM-TEST", tasks, measurement_diagrams,
+    scope:{order_public_no:"TEST-ONLY",category_slug:"apparel",offer_sku_code:"M02"},
+    sampling_disclosure:{declared_qty:100, arrived_physical_qty:100, selected_for_inspection_qty:100},
+    inspection_results:[...cases, ...readings.slice().reverse()],
+  };
+  const render = async (input: Record<string, unknown>, locale: "zh-CN" | "en-US", kind:string,fixture=kind) => {
+    const template = { ...getDefaultReportTemplateSpecs().find(t => t.template_kind === kind)!,
+      version_id:"diagram-template", version_no:1, semantic_version:"diagram-test", config_hash:sha256Canonical(kind) };
+    const { document, source_document_hash } = buildCanonicalRenderDocument({
+      template, locale, facts:input, factVersionId:"test-frozen", factVersion:1, factHash:sha256Canonical(input),
+    });
+    await assert.rejects(prepareReportIllustrations(document, { ...input, inspection_results:[] }),
+      {code:"REPORT_QA_DRIFT_DETECTED"});
+    const images = await prepareReportIllustrations(document, input);
+    assert.throws(()=>renderReportHtml(document,sha256Canonical("different"),images),{code:"REPORT_QA_DRIFT_DETECTED"});
+    const { html } = renderReportHtml(document, source_document_hash, images);
+    const { bytes } = await renderReportPdf(document, source_document_hash, images);
+    assert.equal(source_document_hash, sha256Canonical(document));
+    assert(html.includes(source_document_hash));
+    assert(html.includes("data:image/png;base64,"));
+    const legend = html.split('<figure class="measurement-diagram">')[1]?.split("<figcaption>")[1]?.split("</figcaption>")[0];
+    assert(legend, "The actual measurement figure must include its own per-item legend.");
+    const pages: string[] = JSON.parse(await inspectPdf(bytes, `
+import sys, json, pypdfium2 as pdfium
+doc = pdfium.PdfDocument(sys.stdin.buffer.read())
+texts = []
+for page in doc:
+    bmp = page.render(scale=1, grayscale=True)
+    assert min(bytes(bmp.buffer)) < 120
+    chars = page.get_textpage()
+    texts.append(chars.get_text_bounded())
+    for i in range(chars.count_chars()):
+        if chars.get_text_range(i, 1).strip():
+            x0,y0,x1,y1 = chars.get_charbox(i)
+            assert x0 >= 0 and y0 >= 0 and x1 <= page.get_width() and y1 <= page.get_height()
+print(json.dumps(texts))
+`));
+    if (process.env.QCW_CAPTURE_REPORT_FIXTURES === "1") {
+      const { mkdirSync, writeFileSync } = await import("node:fs");
+      mkdirSync(".next/qc-report-review/verified", {recursive:true});
+      const stem = ".next/qc-report-review/verified/diagram-" + fixture + "-" + locale;
+      writeFileSync(stem+".pdf", bytes);
+      writeFileSync(stem+".html", html);
+    }
+    const body = html.split(/<body[^>]*>/)[1].replace(/<[^>]*>/g," ").replace(/\s+/g,"");
+    const pdf = pages.join("").replace(/\s+/g,"");
+    return { legend, pages:pages.map(p=>p.replace(/\s+/g, "")),outputs:[body,pdf] };
+  };
+
+  for (const locale of ["zh-CN", "en-US"] as const) {
+    const zh = locale === "zh-CN";
+    const { legend, pages, outputs } = await render(facts, locale, "product_inspection");
+    const title = zh ? tee.views[0].label_zh : tee.views[0].label_en;
+    const illustratedPages = pages.filter(p=>p.includes(title.replace(/\s+/g,"")));
+    assert(illustratedPages.length >= 2);
+    for (const row of [
+      ["ITEM-100", "21.50 inch", zh ? "公差内" : "Within tolerance"],
+      ["ITEM-101", "40.1 cm", zh ? "超出公差" : "Outside tolerance"],
+      ["ITEM-199", "49.9 cm", zh ? "仅记录" : "Recorded only"],
+      ["ITEM-100", zh ? "未检测" : "Not tested"],
+      ["ITEM-101", zh ? "不适用" : "Not applicable"],
+      ["ITEM-102", zh ? "缺少读数" : "Reading missing"],
+      ["ITEM-103", "0 cm", zh ? "仅记录" : "Recorded only"],
+    ]) {
+      const line = row.join(" · ");
+      assert(legend.includes(line), line);
+      assert(illustratedPages.some(p => p.includes(line.replace(/\s+/g,""))), line);
+    }
+    assert.equal(legend.match(/ITEM-\d{3}/g)?.length, 104);
+    for (const text of outputs) {
+      assert.equal(text.split(zh ? "缺少读数":"Readingmissing").length,3);
+      assert(text.includes("50.0%(1/2)"));
+    }
+    const groups = ["g","h"];
+    const members = ["a","b","c","d"].map((item_id,i)=>({
+      item_id,item_code:"UNIT-"+item_id.toUpperCase(),group_id:groups[Math.floor(i/2)],
+      supplier_alias:"Supplier "+(i+1),product_name:"Tee",sku_code:"TEE-"+(i+1),color_label:"Navy",size_label:"M",
+    }));
+    const groupTasks = [{...m02,id:"group",group_id:"g"},{...m02,id:"group-2",group_id:"h"},
+      {id:"recheck",item_code:"UNIT-B",warehouse_item_id:"b",reinspection:true,compiled_modules:["M02"]}];
+    const groupResults = [
+      { ...readings[0],task_id:"group",component:"a" },
+      { ...readings[1],task_id:"recheck",component:"UNIT-B",source_task_id:"group",attempt:2 },
+      { ...readings[2],task_id:"group-2",component:"c",typed_value:42 },
+      { ...readings[3],task_id:"group-2",component:"d",typed_value:43 },
+    ];
+    const spreads = comparisonMetricSpreads(groupResults,members,4,new Set([chest.point_id]),new Map(),
+      {tasks:groupTasks,group_ids:groups});
+    const group = {
+      ...facts, report_kind:"sample_comparison",
+      sampling_disclosure:{declared_qty:4, arrived_physical_qty:4, selected_for_inspection_qty:4},
+      tasks:groupTasks,inspection_results:groupResults,
+      comparison:{members,group_ids:groups,expected_member_count:4,metric_spreads:spreads},
+    };
+    const opposed = await render(group,locale,"sample_comparison");
+    assert(opposed.legend.includes("UNIT-A · 21.50 inch"));
+    assert(opposed.legend.includes("UNIT-B · 40.1 cm"));
+    assert(!opposed.legend.includes("911"));
+    assert(opposed.pages.some(p=>p.includes("UNIT-B·40.1cm")));
+    for (const text of opposed.outputs) for (const value of ["UNIT-A:21.5","UNIT-B:15.7874","5.7126inch","UNIT-C:42","UNIT-D:43","1cm"]) {
+      assert(text.includes(value),value);
+    }
+    const unbound = { ...group, inspection_results:[...groupResults,
+      {...readings[0],task_id:"group",component:"d",typed_value:911},
+      {...readings[0],task_id:"group",component:"unknown",typed_value:917},
+      {...readings[0],task_id:"other",component:"a",typed_value:924}],
+      tasks:[...groupTasks,{id:"other",group_id:"g",compiled_modules:["M05"]}],
+      comparison:{...group.comparison,members:[...members,{item_id:"a",item_code:"UNIT-X",group_id:"g"}]} };
+    const ambiguous = await render(unbound,locale,"reinspection_revision");
+    assert(!ambiguous.legend.includes("UNIT-A") && !ambiguous.legend.includes("UNIT-X"));
+    assert(ambiguous.legend.includes(zh ? "实物待核实" : "Item unverified"));
+    const rejected = await render(unbound,locale,"sample_comparison","comparison_unverified");
+    for (const text of [...ambiguous.outputs,...rejected.outputs]) {
+      assert(!/911inch|917inch|924inch|21\.50inch|5\.7126inch|\+0\.61/.test(text));
+      assert(text.includes(zh ? "实物待核实" : "Itemunverified"));
+      assert(text.includes(zh ? "未计入" : "Excludedfromthetolerancerate"));
+    }
+    for (const text of rejected.outputs) {
+      assert(!text.includes("UNIT-X") && !text.includes("UNIT-A"));
+      assert(text.includes(zh ? "身份待核实的记录：2条":"Unverifiedidentityrecords:2."));
+      assert(text.includes(zh ? "样品码供应商品名SKU颜色尺码":"SampleSupplierProductSKUColorSize"));
+      assert(text.includes("0.0%(0/1)") && text.includes("1/2") && text.includes("2/2"));
+      assert(text.includes("UNIT-B:15.7874") && text.includes("UNIT-C:42") && text.includes("UNIT-D:43"));
+    }
+    const supplement = await render({ ...facts, tasks:[tasks[0]],
+      sampling_disclosure:{declared_qty:1, arrived_physical_qty:1, selected_for_inspection_qty:1},
+      inspection_results:[{...readings[0], unit:null}, cases[0]] }, locale, "measurement_supplement");
+    assert(supplement.legend.includes(zh ? "单位待核实" : "Unit unverified"));
+    assert(!supplement.legend.includes(zh ? "公差内" : "Within tolerance"));
+    for (const text of supplement.outputs) {
+      assert(!text.includes("100.0%") && !text.includes("+0.61"));
+      assert(text.includes(zh ? "未计入" : "Excludedfromthetolerancerate"));
+    }
+    const golden = await render({ ...group, report_kind:"golden_sample_matching", comparison:undefined,
+      sampling_disclosure:{declared_qty:2, arrived_physical_qty:2, selected_for_inspection_qty:2},
+      inspection_results:[{ ...readings[1], task_id:"group", component:"uuid", item_code:"UNIT-SIGNED" },
+        { ...readings[0], task_id:"group", component:"historical-id", typed_value:812 }] },locale,"golden_sample_matching");
+    assert(golden.legend.includes("UNIT-SIGNED · 40.1 cm"));
+    assert(!golden.legend.includes("812") && !golden.legend.includes("historical-id"));
+    assert(golden.pages.some(p=>p.includes("UNIT-SIGNED·40.1cm")));
+    for (const text of golden.outputs) {
+      assert(!text.includes("812inch") && !text.includes("+0.61") && text.includes("0.0%(0/1)"));
+      assert(text.includes(zh ? "未计入" : "Excludedfromthetolerancerate"));
+    }
+
+    const archived = {value:52,unit:"cm",method_en:chest.method_en,tolerance_plus:1,tolerance_minus:1};
+    const benchmark = {id:"reference",benchmark_code:"GOLDEN-1",version:1,state:"sealed",seal_code:"SEAL-1",
+      archived_measurement_spec_hash:sha256Canonical(archived),measurement_snapshot:{[chest.point_id]:archived}};
+    const positive = {benchmark_code:benchmark.benchmark_code,metric_key:chest.point_id,
+      ...evaluateBenchmarkMeasurement({baseline:archived,actual:52,actualUnit:"cm",actualMethod:chest.method_en}),display_delta:"0 cm"};
+    const paired = async (changes:Record<string,unknown>[],suffix:string) => {
+      const records = changes.map((_,i)=>({...readings[2],id:"match-"+i,task_id:"group",component:"named-"+i,
+        item_code:"MEMBER-"+i,typed_value:"52.00"}));
+      const comparisons=changes.map((change,i)=>({...positive,item_code:records[i].item_code,...change}));
+      if (changes.length>1) comparisons.push({...comparisons.at(-1)!});
+      return render({...facts,report_kind:"golden_sample_matching",tasks:[groupTasks[0]],
+        sampling_disclosure:{declared_qty:records.length,arrived_physical_qty:records.length,selected_for_inspection_qty:records.length},
+        inspection_results:records, golden_benchmark:{benchmarks:[benchmark],
+          locked_benchmarks:[{...benchmark,benchmark_id:benchmark.id}],benchmark_deltas:comparisons},
+      },locale,"golden_sample_matching","golden_"+suffix);
+    };
+    const good = await paired([{}],"reference");
+    for (const text of good.outputs) {
+      assert(text.includes(zh ? "在公差内" : "Withintolerance") && text.includes("52.00cm"));
+      assert(text.includes(zh ? "基准公差内" : "Withinbenchmarktolerance"));
+      assert(!text.includes(chest.point_id) && !text.includes("method_en"));
+    }
+    const staleOnly = await paired([{actual_value:959,delta:907,display_delta:"+907 cm"}],"stale_single");
+    for (const text of staleOnly.outputs) {
+      assert(text.includes("52.00cm") && !/959cm|907cm/.test(text));
+      assert(!text.includes(zh ? "在公差内" : "Withintolerance") && text.includes(zh ? "待复核":"Reviewrequired"));
+      assert(text.includes(zh ? "基准待核实":"Benchmarkunverified"));
+    }
+    const stale = await paired([
+      {actual_value:959,delta:907,display_delta:"+907 cm"}, {baseline_value:878}, {delta:-928,display_delta:"-928 cm"},
+      {display_delta:"+999 cm"},{tolerance_plus:900},{comparison_status:"outside_tolerance"}, {},
+    ],"stale");
+    for (const text of stale.outputs) {
+      assert(text.includes("52.00cm") && !/959cm|907cm|878cm|928cm|999cm/.test(text));
+      assert(!text.includes(zh ? "在公差内" : "Withintolerance") && !text.includes(zh ? "超出公差":"Outsidetolerance"));
+      assert.equal(text.split(zh ? "待复核":"Reviewrequired").length-1,8);
+    }
+  }
+});
+
 test("QC-AUD-010: archived methods and asymmetric limits determine the signed deviation in the actual unit", () => {
   const baseline = { value: 520, unit: "mm", method: "Relaxed flat tape", tolerance_plus: 5, tolerance_minus: 10 };
   const evaluate = (actual: number) => evaluateBenchmarkMeasurement({

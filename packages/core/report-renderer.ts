@@ -7,6 +7,8 @@ import sharp from "sharp";
 import { readReportFont } from "./report-font";
 import { BRAND_ASSETS } from "./brand";
 import { reportMediaSource } from "./report-evidence";
+import { evaluateBenchmarkMeasurement, numericMeasurement, type BenchmarkComparison } from "./measurement-execution";
+import { comparableValue, comparisonMember, comparisonMetricSpreads, type MeasurementTask } from "./report-reinspection-groups";
 import { validateAndSanitizeSvg } from "./svg-sanitizer";
 import type { MeasurementSvgView, MeasurementPoint } from "./measurement-templates";
 import { z } from "zod";
@@ -622,6 +624,11 @@ export function buildPreviewFactsForScenario(
   return { facts, fact_version: 1, fact_hash: sha256Canonical(facts) };
 }
 
+function resultSection(component:string,itemKey:string,canShowVisual:boolean) {
+  if (canShowVisual && (component==="visual" || ["appearance","label"].includes(itemKey))) return "visual";
+  return /packag/i.test(component) || /packag/i.test(itemKey) ? "packaging" : "measurement";
+}
+
 export function buildCanonicalRenderDocument(params: {
   template: TemplateRenderSnapshot;
   locale: ReportLocale;
@@ -840,6 +847,7 @@ export function buildCanonicalRenderDocument(params: {
 
     const row: CanonicalMeasurementRow = {
       sample_code: groupReport ? memberCode(r.component,true) ?? taskCodeById.get(taskId) ?? "—"
+        : facts.report_kind === "golden_sample_matching" && typeof r.item_code === "string" ? r.item_code
         : taskCodeById.get(taskId) ?? (taskId.slice(0, 8) || "—"),
       point_key: groupReport ? pointName(itemKey) : typeof pointLabel === "string" && pointLabel
         ? pointLabel : labels[itemKey]?.[locale==="zh-CN"?0:1] ?? itemKey,
@@ -854,9 +862,10 @@ export function buildCanonicalRenderDocument(params: {
     };
 
     pointNames.set(taskId+":"+itemKey,row.point_key);
-    if (canShowVisual && (component==="visual" || ["appearance","label"].includes(itemKey))) {
+    const section = resultSection(component,itemKey,canShowVisual);
+    if (section==="visual") {
       visualChecks.push(row);
-    } else if (component.toLowerCase().includes("packag") || itemKey.toLowerCase().includes("packag")) {
+    } else if (section==="packaging") {
       packagingItems.push(row);
     } else {
       measurements.push(row);
@@ -1203,7 +1212,247 @@ export function buildCanonicalRenderDocument(params: {
   return { document, source_document_hash: sha256Canonical(document) };
 }
 
-type ReportIllustrations = Map<string,Buffer>;
+class ReportIllustrations extends Map<string, Buffer> {
+  readonly diagramLegends: { label:string; entries:string[] }[][] = [];
+  display?:CanonicalRenderDocument;
+  sourceHash?:string;
+  reviewNotice?:string;
+  memberReviewNotice?:string;
+
+  forPrint(doc:CanonicalRenderDocument,hash:string) {
+    if (!doc.diagrams?.length) return doc;
+    guard(this.display && this.sourceHash===hash && sha256Canonical(doc)===hash,
+      "REPORT_QA_DRIFT_DETECTED","Use the illustrations prepared for this exact document.",409);
+    return this.display;
+  }
+}
+
+function measurementStatus(status:string, zh:boolean) {
+  const states:Record<string, [string,string]> = {
+    NOT_TESTED:["未检测","Not tested"], NOT_APPLICABLE:["不适用","Not applicable"],
+    BLOCKED:["受阻","Blocked"], PENDING_RETEST:["待复测","Retest pending"],
+    UNABLE_TO_TEST:["无法检测","Unable to test"],
+  };
+  return states[status]?.[zh ? 0 : 1] ?? (zh ? "待复核" : "Review required");
+}
+
+function diagramSection(doc: CanonicalRenderDocument) {
+  return ["item_measurements", "comparison_matrix", "summary"].find(key => doc.conditional_sections_included.includes(key));
+}
+
+// The immutable facts already contain final readings. Bind the printable
+// overlay by point ID and physical identity, not by translated label, value
+// or position. Keep the source document of earlier approvals unchanged.
+function prepareMeasurementLegends(doc: CanonicalRenderDocument, facts: Record<string,unknown>, images:ReportIllustrations) {
+  if (!doc.diagrams?.length) return;
+  guard(sha256Canonical(facts) === doc.fact_hash, "REPORT_QA_DRIFT_DETECTED",
+    "Measurement diagrams require the exact frozen report facts.", 409);
+  const zh = doc.locale === "zh-CN";
+  type Reading = Parameters<typeof comparisonMetricSpreads>[0][number] & {
+    item_code?:string; tolerance?:{customer_supplied:boolean; target:number; plus:number; minus:number; unit:string;
+      converted_value?:number; deviation:number; within_customer_tolerance:boolean};
+  };
+  type Comparison = {
+    members:Parameters<typeof comparisonMetricSpreads>[1]; group_ids:string[];
+    metric_spreads:ReturnType<typeof comparisonMetricSpreads>; expected_member_count:number;
+  };
+  const tasks = facts.tasks as MeasurementTask[] ?? [];
+  const taskById = new Map(tasks.map(task => [task.id, task]));
+  const comparison = facts.comparison as Comparison | undefined;
+  const diagrams = facts.measurement_diagrams as {points:MeasurementPoint[]}[];
+  const scope = {tasks,group_ids:comparison?.group_ids ?? [],points:diagrams.flatMap(d=>d.points)};
+  const points = new Map(scope.points.map(p => [p.point_id,p]));
+  const unidentified = zh ? "实物待核实" : "Item unverified";
+  const review = zh ? "待复核" : "Review required";
+  const missing = zh ? "缺少读数" : "Reading missing";
+  const noUnit = zh ? "单位待核实" : "Unit unverified";
+  const labels = new Map<string,Array<()=>string>>();
+  const benchmarkVerdicts = new Map<string,string>();
+  const stats = {...doc.tolerance_stats};
+  const visualIds = new Set((facts.visual_observations as {result_id:string}[] ?? []).map(v=>v.result_id));
+  const canShowVisual = doc.sections.some(s => s.key==="visual_workmanship" && s.display_condition==="always");
+  // Use precisely the canonical row filter. Only the translated cell text is
+  // carried forward from that row. Identity always comes from signed links.
+  const rows = (facts.inspection_results as Reading[] ?? []).filter(r =>
+    !visualIds.has(r.id) && resultSection(r.component ?? "measurement",r.item_key ?? "point",canShowVisual)==="measurement");
+  guard(rows.length===doc.measurements.length,"REPORT_QA_DRIFT_DETECTED","Measurement table drifted.",409);
+  const linked = rows.map(r => {
+    const task = taskById.get(r.task_id);
+    const source = task?.reinspection ? taskById.get(r.source_task_id ?? "") : task;
+    if (!points.has(r.item_key) || !source?.compiled_modules?.includes("M02") ||
+        !source.measurement_scope?.point_ids.includes(r.item_key) || !task?.compiled_modules?.includes("M02")) return;
+    let code = task.item_code;
+    if (comparison) code = comparisonMember(r,comparison.members,scope)?.item_code;
+    else if (task.group_id) code = facts.report_kind==="golden_sample_matching" ? r.item_code : undefined;
+    else if (task.reinspection && facts.report_kind==="golden_sample_matching" &&
+             r.component!==task.warehouse_item_id && r.component!==code) return;
+    if (code && r.item_code && r.item_code!==code) return;
+    return code?.trim() && !z.string().uuid().safeParse(code).success ? code : undefined;
+  });
+  const frequencies = new Map<string,number>();
+  const key = (point:string,code:string) => JSON.stringify([point,code]);
+  linked.forEach((code,i)=>{
+    if (!code) return;
+    const k = key(rows[i].item_key,code);
+    frequencies.set(k,(frequencies.get(k) ?? 0)+1);
+  });
+  const verified = new Map<string,Reading>();
+  const comparable:Reading[] = [];
+  let excluded = 0;
+  const measurements = doc.measurements.map((row,i) => {
+    const r = rows[i];
+    const p = points.get(r.item_key);
+    if (!p) return row;
+    const bound = linked[i];
+    const code = bound && frequencies.get(key(r.item_key,bound))===1 ? bound : undefined;
+    const value = r.status==="RECORDED" ? numericMeasurement(r.typed_value) : null;
+    const unitOk = value!==null && comparableValue(value,r.unit,p.unit)!==null;
+    const reading = typeof r.typed_value==="string" ? r.typed_value.trim() : String(value);
+    const trusted = code && unitOk && r.method===p.method_en;
+    if (trusted) verified.set(key(r.item_key,code),r);
+    comparable.push(trusted ? r : {...r,unit:null});
+    const tol = r.tolerance;
+    const converted = trusted && tol?.customer_supplied ? comparableValue(value!,r.unit,tol.unit) : null;
+    const delta = converted!==null && tol ? Math.round((converted-tol.target)*10000)/10000 : null;
+    const evaluated = tol?.customer_supplied===true && delta!==null && delta===tol.deviation &&
+      (tol.converted_value===undefined || tol.converted_value===converted) &&
+      [tol.target,tol.plus,tol.minus].every(Number.isFinite) && tol.plus>=0 && tol.minus>=0 &&
+      tol.within_customer_tolerance===(delta>=-tol.minus && delta<=tol.plus);
+    if (row.within_tolerance!==null && !evaluated) {
+      stats.evaluated_count--;
+      if (row.within_tolerance) stats.within_count--;
+      else stats.out_of_tolerance_count--;
+      excluded++;
+    }
+    const status = !code ? unidentified : r.status!=="RECORDED" ? measurementStatus(r.status,zh) :
+      value===null ? missing : !unitOk ? noUnit : !trusted ? review : !tol?.customer_supplied ? (zh ? "仅记录" : "Recorded only")
+        : !evaluated ? review : tol.within_customer_tolerance ? (zh ? "公差内" : "Within tolerance")
+        : (zh ? "超出公差" : "Outside tolerance");
+    const entries = labels.get(p.point_id) ?? [];
+    entries.push(()=>{
+      const benchmark = code && benchmarkVerdicts.get(key(r.item_key,code));
+      const decision = benchmark && trusted && !tol?.customer_supplied ? benchmark : status;
+      return [code,code && value!==null ? reading + (unitOk ? " " + r.unit : "") : null,decision].filter(Boolean).join(" · ");
+    });
+    labels.set(p.point_id,entries);
+    return {...row,sample_code:code ?? unidentified,
+      actual_display:!code ? review : value===null ? status : reading,
+      unit:!code || value===null ? "—" : unitOk ? row.unit : noUnit,
+      ...(!evaluated ? {spec_display:"—",deviation_display:tol?.customer_supplied ? review : "—",within_tolerance:null} : {}),
+    };
+  });
+  const projection = {...doc,measurements,tolerance_stats:stats};
+  if (excluded) {
+    const {evaluated_count:n,within_count:within} = stats;
+    stats.pass_rate_display = n ? `${(100*within/n).toFixed(1)}% (${within}/${n})` : null;
+    images.reviewNotice = zh ? `待核实：${excluded} 个测点未计入客户公差符合率。`
+      : `Excluded from the tolerance rate: ${excluded} unverified reading(s).`;
+  }
+  const memberCodes = new Set<string>();
+  if (comparison?.members) {
+    projection.comparison_members = doc.comparison_members?.filter((_,i)=>{
+      const member = comparison.members[i];
+      const group = member.group_id ?? (scope.group_ids.length===1 ? scope.group_ids[0] : undefined);
+      if (!group || !scope.group_ids.includes(group) || !member.item_id || !member.item_code?.trim() ||
+          z.string().uuid().safeParse(member.item_code).success || comparison.members.some(m => m!==member &&
+            (m.item_id===member.item_id || m.item_code===member.item_code || m.item_code===member.item_id ||
+             m.item_id===member.item_code))) return false;
+      memberCodes.add(member.item_code);
+      return true;
+    });
+    const rejected = comparison.members.length-memberCodes.size;
+    if (rejected) images.memberReviewNotice = zh ? `身份待核实的记录：${rejected} 条，未作为独立样品列示。`
+      : `Unverified identity records: ${rejected}. These are not listed as distinct samples.`;
+  }
+  if (comparison?.metric_spreads) {
+    const confirmed = comparisonMetricSpreads(comparable,comparison.members,
+      comparison.expected_member_count,new Set(points.keys()),new Map(),scope);
+    projection.comparison_spreads = doc.comparison_spreads.map((cell,i) => {
+      const raw = comparison.metric_spreads[i];
+      if (!points.has(raw.item_key)) return cell;
+      const group = raw.group_id ?? (scope.group_ids.length===1 ? scope.group_ids[0] : undefined);
+      const current = confirmed.find(m=>m.group_id===group && m.item_key===raw.item_key);
+      const members = Object.fromEntries(Object.keys(raw.values_by_member ?? {}).filter(code=>memberCodes.has(code)).map(code => {
+        const value=current?.values_by_member[code];
+        const converted=value==null ? null : comparableValue(value,current?.unit,raw.unit);
+        return [code,converted===raw.values_by_member[code] ? converted : null];
+      }));
+      const count = Object.values(members).filter(v=>v!==null).length;
+      const valid = current && current.max_minus_min!==null && count===current.expected_member_count &&
+        count===raw.sample_count_recorded && count===raw.expected_member_count && current.min===raw.min &&
+        current.max===raw.max && current.display_diff===raw.display_diff;
+      const groupLabel = group && scope.group_ids.length>1 ? (zh ? "组 " : "Group ")+(scope.group_ids.indexOf(group)+1)+" · " : "";
+      return {...cell,item_key:groupLabel+cell.item_key+(count && raw.unit ? " ("+raw.unit+")" : ""),
+        values_by_member:members,sample_count_recorded:count,
+        ...(!valid ? {min_display:"—",max_display:"—",diff_display:review} : {})};
+    });
+  }
+  // Do not trust a stale derived comparison merely because its item and
+  // unit match. Revalidate the signed baseline, numbers and verdict together.
+  const golden = facts.golden_benchmark as {
+    benchmarks?:{id:string;benchmark_code:string;version:number;archived_measurement_spec_hash:string;
+      measurement_snapshot:Record<string,unknown>}[];
+    locked_benchmarks?:{benchmark_id:string;benchmark_code:string;version:number;archived_measurement_spec_hash:string}[];
+    benchmark_deltas?:Array<BenchmarkComparison & {display_delta:string}>;
+  } | undefined;
+  projection.benchmarks = doc.benchmarks.map(b=>({
+    ...b, state:zh && b.state==="sealed" ? "已封存" : zh && b.state==="active" ? "有效" : b.state,
+    measurement_snapshot:Object.fromEntries(Object.entries(b.measurement_snapshot).map(([id,raw])=>{
+      const p = points.get(id);
+      if (!p) return [id,raw];
+      const stored = raw as {method_en?:string;method?:string;unit?:string} | null;
+      const method = stored?.method_en ?? stored?.method;
+      const value = numericMeasurement(raw);
+      const check = evaluateBenchmarkMeasurement({baseline:raw,actual:value,actualUnit:stored?.unit,actualMethod:method});
+      const text = [value===null ? missing : value+" "+(check.baseline_unit ?? noUnit),
+        check.tolerance_plus!==null ? `+${check.tolerance_plus}/-${check.tolerance_minus} ${check.unit}` : null,
+        zh && method===p.method_en ? p.method_zh : method,
+        check.review_reason ? review : null].filter(Boolean).join(" · ");
+      return [p.marker_code+" · "+(zh ? p.name_zh : p.name_en),text];
+    })),
+  }));
+  const deltas=doc.benchmark_deltas ?? [];
+  projection.benchmark_deltas = deltas.map((d,i) => {
+    const point = points.get(d.metric_key);
+    if (!point) return d;
+    const metric_key = zh ? point.name_zh : point.name_en;
+    const r = verified.get(key(d.metric_key,d.item_code));
+    const raw = golden?.benchmark_deltas?.[i];
+    const id = key(d.metric_key,d.item_code);
+    const oneReference = !benchmarkVerdicts.has(id);
+    benchmarkVerdicts.set(id,zh ? "基准待核实" : "Benchmark unverified");
+    const refs = golden?.benchmarks?.filter(b => b.benchmark_code===d.benchmark_code);
+    const locks = golden?.locked_benchmarks?.filter(b => b.benchmark_code===d.benchmark_code);
+    if (r && raw && refs?.length===1 && locks?.length===1 && refs[0].id===locks[0].benchmark_id &&
+        refs[0].version===locks[0].version && refs[0].archived_measurement_spec_hash===locks[0].archived_measurement_spec_hash &&
+        !deltas.some(other=>other!==d && other.benchmark_code===d.benchmark_code &&
+          other.item_code===d.item_code && other.metric_key===d.metric_key)) {
+      const expected = evaluateBenchmarkMeasurement({baseline:refs[0].measurement_snapshot?.[d.metric_key],
+        actual:r.typed_value,actualUnit:r.unit,actualMethod:r.method});
+      const delta = expected.delta;
+      const text = delta===null ? "Review required" : `${delta>0?"+":""}${delta} ${expected.unit}`;
+      if (raw.display_delta===text && (Object.keys(expected) as (keyof BenchmarkComparison)[]).every(k=>raw[k]===expected[k])) {
+        const verdict = expected.comparison_status;
+        if (oneReference && verdict!=="review_required") {
+          benchmarkVerdicts.set(id,verdict==="within_tolerance" ? (zh ? "基准公差内":"Within benchmark tolerance") :
+            verdict==="outside_tolerance" ? (zh ? "超出基准公差":"Outside benchmark tolerance") :
+            (zh ? "仅对比基准":"Benchmark comparison only"));
+        }
+        return {...d,metric_key};
+      }
+    }
+    return {...d,metric_key,item_code:r ? d.item_code : unidentified,baseline_display:"—",actual_display:"—",delta_display:review};
+  });
+  for (const d of diagrams) {
+    images.diagramLegends.push(d.points.map(p => ({
+      label:p.marker_code + " · " + (zh ? p.name_zh : p.name_en),
+      entries:labels.get(p.point_id)?.map(format=>format()) ?? [zh ? "无最终读数" : "No final reading"],
+    })));
+  }
+  images.sourceHash = sha256Canonical(doc);
+  images.display = projection;
+}
+
 function evidenceUrl(doc:CanonicalRenderDocument,id:string) {
   if (!doc.fact_version_id || doc.is_test_sample || !z.string().uuid().safeParse(id).success) return null;
   return `${appOrigin()}/api/v1/me/report-facts/${doc.fact_version_id}/evidence/${id}`;
@@ -1224,7 +1473,8 @@ function artifactRendererVersion(doc:CanonicalRenderDocument) {
   // Layout is an artifact property. Keep the canonical hash of frozen facts,
   // including previously reviewed translations, independent of this revision.
   const customerSource = doc.commercial_photos?.some(photo=>photo.detail) || doc.videos.some(video=>video.clip);
-  return doc.renderer_version + (customerSource ? "+customer-source.1" : "") + "+report-layout.2";
+  return doc.renderer_version + (customerSource ? "+customer-source.1" : "") +
+    (doc.diagrams?.length ? "+report-layout.3" : "+report-layout.2");
 }
 function evidenceCaption(doc:CanonicalRenderDocument,photo:CanonicalEvidenceRow) {
   const zh=doc.locale==="zh-CN";
@@ -1337,7 +1587,8 @@ function visualText(row:CanonicalMeasurementRow) {
   return row.sample_code+" · "+row.point_key+": "+[row.actual_display,row.reason].filter(Boolean).join(" · ");
 }
 export async function prepareReportIllustrations(doc: CanonicalRenderDocument,facts:Record<string,unknown>) {
-  const images:ReportIllustrations = new Map();
+  const images = new ReportIllustrations();
+  prepareMeasurementLegends(doc, facts, images);
   for (const [i,diagram] of (doc.diagrams??[]).entries()) {
     images.set("diagram:"+i,await sharp(Buffer.from(diagram.svg),{density:144,limitInputPixels:32_000_000})
       .resize({width:1200,height:800,fit:"inside"}).flatten({background:"#fff"}).png().toBuffer());
@@ -1367,8 +1618,9 @@ export async function prepareReportIllustrations(doc: CanonicalRenderDocument,fa
 export function renderReportHtml(
   doc: CanonicalRenderDocument,
   sourceDocumentHash: string,
-  images:ReportIllustrations=new Map(),
+  images:ReportIllustrations=new ReportIllustrations(),
 ): { html: string; buffer: Buffer; sha256: string; byte_length: number; page_count: number } {
+  doc = images.forPrint(doc,sourceDocumentHash);
   const isZh = doc.locale === "zh-CN";
   const headerText = isZh ? doc.page_config.header_text_zh : doc.page_config.header_text_en;
   const footerText = isZh ? doc.page_config.footer_text_zh : doc.page_config.footer_text_en;
@@ -1457,6 +1709,7 @@ export function renderReportHtml(
         `</tbody></table>`;
     } else if (sec.key === "comparison_matrix") {
       const membersList = doc.comparison_members ?? [];
+      const memberNotice = images.memberReviewNotice ? `<p class="notice">${escapeHtml(images.memberReviewNotice)}</p>` : "";
       const memberTableHtml =
         membersList.length > 0
           ? `<p class="notice">${isZh ? "参与横向比较样品身份" : "Compared Sample Identities"}</p><table><thead><tr>
@@ -1508,7 +1761,7 @@ export function renderReportHtml(
               .join("") +
             `</ul>`
           : "";
-      body = memberTableHtml + sizeNoteHtml + spreadsHtml + sbsHtml;
+      body = memberNotice + memberTableHtml + sizeNoteHtml + spreadsHtml + sbsHtml;
     } else if (sec.key === "tolerance_summary") {
       body = `<p>${isZh ? "客户公差符合率" : "Customer Tolerance Rate"}: <strong>${escapeHtml(doc.tolerance_stats.pass_rate_display ?? "—")}</strong>
         (${isZh ? "符合" : "Within"}: ${doc.tolerance_stats.within_count}, ${isZh ? "超差" : "Outside"}: ${doc.tolerance_stats.out_of_tolerance_count})</p>`;
@@ -1561,12 +1814,17 @@ export function renderReportHtml(
       body = `<ul>${doc.copy.not_inspected_items.map((it) => `<li>${escapeHtml(it)}</li>`).join("")}</ul>
         <p class="signoff"><strong>${escapeHtml(doc.copy.signoff_label)}</strong> · ${escapeHtml(doc.template_semantic_version)}</p>`;
     }
-    if(sec.key==="item_measurements" && doc.diagrams?.length) {
-      body=doc.diagrams.map((diagram,i)=>{
-        const bitmap=images.get("diagram:"+i);
-        return `<figure class="photo-card">${bitmap?`<img src="data:image/png;base64,${bitmap.toString("base64")}" alt="${escapeHtml(diagram.caption)}">`:""}
-          <figcaption>${escapeHtml(diagram.caption+" · "+diagram.legend.join(" / "))}</figcaption></figure>`;
-      }).join("")+body;
+    if (doc.diagrams?.length && sec.key === diagramSection(doc)) {
+      body = doc.diagrams.map((diagram, i) => {
+        const bitmap = images.get("diagram:" + i);
+        const rows = images.diagramLegends[i];
+        guard(bitmap && rows?.length, "REPORT_FACTS_INCOMPLETE", "Missing measurement illustration.", 409);
+        return `<figure class="measurement-diagram">
+          <img src="data:image/png;base64,${bitmap.toString("base64")}" alt="${escapeHtml(diagram.caption)}">
+          <figcaption><strong>${escapeHtml(diagram.caption)}</strong>
+          ${rows.map(row => `<div><b>${escapeHtml(row.label)}</b>
+            <ul>${row.entries.map(entry=>`<li>${escapeHtml(entry)}</li>`).join("")}</ul></div>`).join("")}</figcaption></figure>`;
+      }).join("") + (images.reviewNotice ? `<p class="notice">${escapeHtml(images.reviewNotice)}</p>` : "") + body;
     }
     sectionHtmlParts.push(`<section data-section="${escapeHtml(sec.key)}"><h2>${escapeHtml(sec.title)}</h2>${body}</section>`);
   }
@@ -1621,6 +1879,12 @@ export function renderReportHtml(
     `th { background: #f1f5f9; }`,
     `.finding { margin:4px 0; font-weight:600; color:${doc.page_config.brand_primary_hex}; }`,
     `.measurement-note td { background:#f8fafc; line-height:1.55; padding:8px; }`,
+    ...(doc.diagrams?.length ? [`.measurement-diagram {display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);align-items:start;gap:12px;margin:10px 0;padding:10px;border:1px solid #cbd5e1;}
+    .measurement-diagram img {width:100%;max-height:320px;object-fit:contain;position:sticky;top:8px;}
+    .measurement-diagram figcaption>div {margin-top:10px;} .measurement-diagram b {color:${doc.page_config.brand_primary_hex};}
+    .measurement-diagram ul {padding:0;margin:4px 0;list-style:none;}
+    .measurement-diagram li {padding:5px 0;border-top:1px solid #e2e8f0;break-inside:avoid;}
+    @media (max-width:640px),print {.measurement-diagram {display:block;} .measurement-diagram img {position:static;}}`] : []),
     `.notice { background: #f8fafc; border-left: 3px solid ${doc.page_config.brand_accent_hex}; padding: 6px 8px; }`,
     `.photo-grid { display: grid; gap: 8px; grid-template-columns: repeat(${doc.page_config.photo_columns}, 1fr); }`,
     `.photo-card { margin:0; break-inside:avoid; overflow-wrap:anywhere; } .photo-card img {width:100%;max-height:280px;object-fit:contain;} td, code { overflow-wrap:anywhere; } tr {break-inside:avoid;}`,
@@ -1662,8 +1926,9 @@ function parseHexColor(hex: string) {
 export async function renderReportPdf(
   doc: CanonicalRenderDocument,
   sourceDocumentHash: string,
-  images:ReportIllustrations=new Map(),
+  images:ReportIllustrations=new ReportIllustrations(),
 ): Promise<{ bytes: Buffer; sha256: string; byte_length: number; page_count: number }> {
+  doc = images.forPrint(doc,sourceDocumentHash);
   const isZh = doc.locale === "zh-CN";
   const pdf = await PDFDocument.create();
   pdf.registerFontkit(fontkit);
@@ -2130,7 +2395,7 @@ export async function renderReportPdf(
       (shortGallery && images.size && galleryHeight+tail+signoff<pageHeight-m.top-m.bottom-52 ? tail+signoff : 0) :
       sec.key==="exclusions_and_signoff" ? signoff-20 :
       sec.key==="video_links" ? Math.min(videoLines+signoff,190) :
-      sec.key==="item_measurements" && doc.diagrams?.length ? 223 : 55;
+      doc.diagrams?.length && sec.key === diagramSection(doc) ? 223 : 55;
     ensureSpace(reserve+heading.length*14);
     headings.push({ page, pageNo: pages.length, top: y+14 });
     page.drawRectangle({x:m.left, y:y-4, width:3, height:14,color:accentColor});
@@ -2140,6 +2405,54 @@ export async function renderReportPdf(
       y-=15;
     }
 
+    if (doc.diagrams?.length && sec.key === diagramSection(doc)) {
+      for (const [i, diagram] of doc.diagrams.entries()) {
+        const bitmap = images.get("diagram:" + i);
+        const readings = images.diagramLegends[i];
+        guard(bitmap && readings?.length, "REPORT_FACTS_INCOMPLETE", "Missing measurement illustration.", 409);
+        const image = await pdf.embedPng(bitmap);
+        const dims = image.scaleToFit(contentWidth * .42, 155);
+        const x = m.left + contentWidth * .45;
+        const width = contentWidth * .55, size = 9, lineH = 12;
+        const heading = wrapLineToWidth(diagram.caption, size, width, true);
+        const rows = readings.flatMap(({label, entries}) => {
+          const key = wrapLineToWidth(label, size, width, true);
+          return entries.map(entry => ({key, text:wrapLineToWidth(entry, size, width)}));
+        });
+        // Repeat both the view and point heading on continuation pages.
+        // Keep the item, reading, unit and decision together.
+        let index = 0;
+        while (index < rows.length) {
+          const firstHeight = (heading.length + rows[index].key.length + rows[index].text.length) * lineH + 4;
+          ensureSpace(Math.max(dims.height, firstHeight) + 12);
+          page.drawImage(image, { x:m.left, y:y-dims.height, ...dims });
+          let cursor = y - 9;
+          const drawLines = (lines:string[], bold:boolean) => {
+            for (const line of lines) {
+              drawTextRunLine(page, line, {x, y:cursor, size, color:bold ? accentColor : primaryColor, isBold:bold});
+              cursor -= lineH;
+            }
+          };
+          drawLines(heading, true);
+          const first = index;
+          for (; index < rows.length; index++) {
+            const {key, text} = rows[index];
+            const showKey = index === first || key !== rows[index-1].key;
+            const height = lineH * (text.length + (showKey ? key.length : 0));
+            if (cursor - height < m.bottom + 23) {
+              guard(index > first, "REPORT_FACTS_INCOMPLETE", "Measurement entry exceeds the printable area.", 409);
+              break;
+            }
+            if (showKey) drawLines(key, true);
+            drawLines(text, false);
+            cursor -= 4;
+          }
+          y = Math.min(y - dims.height, cursor) - 12;
+          if (index < rows.length) openPage();
+        }
+      }
+      if (images.reviewNotice) drawTextLines(images.reviewNotice,{size:9,bold:true,color:primaryColor});
+    }
     if (sec.key === "identification") {
       drawTextLines(
         isZh
@@ -2201,37 +2514,31 @@ export async function renderReportPdf(
           [18,16,18,13,12,23],(doc.benchmark_deltas??[]).map(d=>[d.benchmark_code,d.item_code,d.metric_key,d.baseline_display,d.actual_display,d.delta_display]));
       }
     } else if (sec.key === "item_measurements") {
-      for(const [i,diagram] of (doc.diagrams??[]).entries()) {
-        const bitmap=images.get("diagram:"+i);
-        if(!bitmap)continue;
-        const image=await pdf.embedPng(bitmap);
-        const dims=image.scaleToFit(contentWidth*.5,155);
-        const legend=wrapLineToWidth([diagram.caption,...diagram.legend].join("  |  "),8,contentWidth*.44);
-        const boxHeight=Math.max(dims.height,legend.length*11)+15;
-        ensureSpace(boxHeight+45);
-        page.drawImage(image,{x:m.left,y:y-dims.height,...dims});
-        legend.forEach((line,n)=>drawTextRunLine(page,line,{x:m.left+contentWidth*.54,y:y-10-11*n,size:8,color:primaryColor}));
-        y-=boxHeight;
-      }
       const headers=isZh?["样品","测点","实测值","单位","目标 / 公差","偏差"]:["Sample","Point","Actual","Unit","Target / tolerance","Deviation"];
       const ratios=[19,22,14,9,23,13];
       // Only borrow unused Actual space when it keeps a whole point name
       // together. Preserve the header, every reading and the original type size.
       const part=contentWidth/100, pointWidth=ratios[1]*part-2*cellInset;
-      const widestReading=doc.measurements.reduce((w,r)=>Math.max(w,measureTextWidth(r.actual_display,tableTextSize)),
+      const measurements = doc.measurements;
+      const widestReading=measurements.reduce((w,r)=>Math.max(w,measureTextWidth(r.actual_display,tableTextSize)),
         measureTextWidth(headers[2],tableTextSize,true));
       const spare=ratios[2]*part-2*cellInset-widestReading-0.5;
-      const shift=doc.measurements.reduce((best,r)=>{
+      const shift=measurements.reduce((best,r)=>{
         const extra=measureTextWidth(r.point_key,tableTextSize)-pointWidth;
         return extra>0 && extra+0.5<=spare ? Math.max(best,extra+0.5) : best;
       },0)/part;
       ratios[1]+=shift;
       ratios[2]-=shift;
-      drawTable(headers,ratios,doc.measurements.map(r => [r.sample_code, r.point_key,
+      drawTable(headers,ratios,measurements.map(r => [r.sample_code, r.point_key,
           r.actual_display, r.unit, r.spec_display, r.deviation_display]),
-        doc.measurements.map(r => measurementNote(r, isZh)));
+        measurements.map(r => measurementNote(r, isZh)));
     } else if (sec.key === "comparison_matrix") {
-      if ((doc.comparison_members ?? []).length > 0) {
+      if (images.memberReviewNotice) drawTextLines(images.memberReviewNotice,{size:9,bold:true,color:primaryColor});
+      if (doc.diagrams?.length && doc.comparison_members?.length) {
+        drawTable(isZh ? ["样品码","供应商","品名","SKU","颜色","尺码"] : ["Sample","Supplier","Product","SKU","Color","Size"],
+          [21,19,21,15,13,11],doc.comparison_members.map(m=>[m.item_code,m.supplier_alias ?? "—",
+            m.product_name ?? "—",m.sku_code ?? "—",m.color_label ?? "—",m.size_label ?? "—"]));
+      } else if ((doc.comparison_members ?? []).length > 0) {
         for (const m of doc.comparison_members ?? []) {
           drawTextLines(
             `${m.item_code} | ${m.supplier_alias ?? "—"} | ${m.product_name ?? "—"} | ${m.sku_code ?? "—"} | ${m.color_label ?? "—"} | ${m.size_label ?? "—"}`,

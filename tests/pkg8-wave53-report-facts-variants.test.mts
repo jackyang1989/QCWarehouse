@@ -409,13 +409,15 @@ before(async () => {
   await pool.query(
     `INSERT INTO inspection_results (id, task_id, item_key, component, attempt, status, typed_value, unit, method, reason, is_final, recorded_by)
      VALUES
-       ($1,$2,'body_length','main',1,'RECORDED','70.0'::jsonb,'cm','flat_tape',NULL,true,$5),
+       ($1,$2,'body_length',$10,1,'RECORDED','70.0'::jsonb,'cm','flat_tape',NULL,true,$5),
        ($3,$4,'body_length','main',1,'RECORDED','71.6'::jsonb,'cm','flat_tape',NULL,true,$5),
-       ($6,$2,'sleeve_length','main',1,'RECORDED','62.0'::jsonb,'cm','flat_tape',NULL,true,$5),
+       ($6,$2,'sleeve_length',$10,1,'RECORDED','62.0'::jsonb,'cm','flat_tape',NULL,true,$5),
        ($7,$4,'sleeve_length','main',1,'NOT_TESTED',NULL,NULL,'flat_tape','Sleeveless sample variant',true,$5),
        ($8,$2,'seam_finish_obs','visual',1,'RECORDED','"Even flatlock seam"'::jsonb,NULL,'visual_check',NULL,true,$5),
        ($9,$4,'seam_finish_obs','visual',1,'RECORDED','"Even flatlock seam"'::jsonb,NULL,'visual_check',NULL,true,$5)`,
-    [randomUUID(), scTaskId, randomUUID(), scTask2Id, inspectorA.userId, randomUUID(), randomUUID(), randomUUID(), randomUUID()],
+    // The group task itself does not identify a sample. Bind A explicitly;
+    // the separate task for B already carries its own assignment.
+    [randomUUID(), scTaskId, randomUUID(), scTask2Id, inspectorA.userId, randomUUID(), randomUUID(), randomUUID(), randomUUID(), scItem1],
   );
   await pool.query(
     `INSERT INTO comparison_assessments (

@@ -1,6 +1,6 @@
 import { guard } from "./common";
 
-function normalizeMeasurementUnit(unit: string | null | undefined): {
+export function normalizeMeasurementUnit(unit: string | null | undefined): {
   group: "length" | "mass" | "count" | "percent";
   factorToBase: number;
   canonical: string;

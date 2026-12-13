@@ -1631,14 +1631,19 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
     assert(pdfText.includes(weightLabel));
     assert(pdfText.includes("100% cotton"));
   }
+  const {sha256Canonical} = await import("../packages/core/report-facts");
   const assignedPackaging = structuredClone(reportFacts);
   assignedPackaging.tasks[0].compiled_modules.push("M08");
   const packagingReport = buildCanonicalRenderDocument({
     template: format, locale: "en-US", facts: assignedPackaging,
     factVersionId: frozen.fact_version.id, factVersion: 1,
-    factHash: sha256(JSON.stringify(assignedPackaging)), isTestSample: true,
+    factHash: sha256Canonical(assignedPackaging), isTestSample: true,
   });
-  const packagingHtml = renderReportHtml(packagingReport.document, packagingReport.source_document_hash).html;
+  await assert.rejects(prepareReportIllustrations(packagingReport.document,reportFacts),
+    {code:"REPORT_QA_DRIFT_DETECTED"});
+  const packagingImages = await prepareReportIllustrations(packagingReport.document,assignedPackaging);
+  const packagingHtml = renderReportHtml(packagingReport.document, packagingReport.source_document_hash,packagingImages).html;
+  assert(packagingImages.has("diagram:0") && packagingHtml.includes("data:image/png;base64,"));
   assert(packagingHtml.includes("No packaging check results are recorded in this report."));
   assert(!packagingHtml.includes("verification completed per commissioned scope"));
 
