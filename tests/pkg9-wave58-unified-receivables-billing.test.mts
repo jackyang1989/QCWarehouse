@@ -182,7 +182,7 @@ registerStripeClientFactory((apiKey) => {
           ref: refId,
           metadata: (params.metadata ?? {}) as Record<string, string>,
         });
-        if (timeoutAfterAcceptance && params.metadata?.billing_refund_id === timeoutAfterAcceptance) {
+        if (timeoutAfterAcceptance && params.metadata && params.metadata.billing_refund_id === timeoutAfterAcceptance) {
           throw Object.assign(new Error("Isolated timeout after acceptance"), { type: "StripeConnectionError" });
         }
         return {
