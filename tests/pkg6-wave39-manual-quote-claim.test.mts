@@ -950,6 +950,41 @@ test("T39-3 (PUB-12): Superseded v1, wrong version, expired, declined, withdrawn
   )).rows[0]?.count, 1);
 
   await pool.query("update payments set state='failed' where id=$1", [attempt.rows[0]!.id]);
+
+  // The finance workflow keeps an issued PayPal invoice locally canceled while
+  // a subsequently recorded receipt awaits independent review. Model just the
+  // established database state; no invoice, file transport or provider call.
+  const proofId = randomUUID();
+  await pool.query(
+    `insert into media_assets(id,kind,object_key,mime,size_bytes,sha256,status)
+     values($1,'attachment',$2,'image/png',1,$3,'ready')`,
+    [proofId, "qcw-test-receipt/" + proofId, sha256("synthetic receipt metadata only")],
+  );
+  const paypal = await pool.query<{id:string}>(
+    `insert into payments(id,charge_item_id,provider,environment,amount_cents,state,idempotency_key,
+       manual_state,external_invoice_no,external_transaction_id,recorded_by,evidence_media_id)
+     select gen_random_uuid(),ch.id,'paypal_manual','sandbox',ch.amount_cents,'canceled',$2,
+       'receipt_recorded',$3,$4,c.claimed_by_user_id,$5
+       from structured_manual_quote_claims c join charge_items ch on ch.id=c.initial_charge_item_id
+      where c.quote_id=$1 returning id`,
+    [qC1.quote.id, "qcw-test-canceled-receipt-" + proofId, "qcw-test-invoice-" + proofId,
+      "qcw-test-transaction-" + proofId, proofId],
+  );
+  assert.equal(paypal.rowCount, 1);
+  const awaitingReview = await clientA.fetch(`/me/manual-quotes/${qC2.quote.id}`, undefined, "GET", 200);
+  assert.equal(awaitingReview.body.quote.can_accept, false);
+  assert.equal(awaitingReview.body.quote.acceptance_block, "MANUAL_QUOTE_PREVIOUS_ORDER_UNRESOLVED");
+  const deniedReceipt = await clientA.fetch("/me/manual-quotes/accept", {
+    quote_id: qC2.quote.id, expected_version: qC2.quote.current_version,
+    acknowledgements: fullAcks, initiate_payment: false,
+  }, "POST", 409);
+  assert.equal(deniedReceipt.body.error.code, "MANUAL_QUOTE_PREVIOUS_ORDER_UNRESOLVED");
+
+  // Match the existing rejected-receipt projection; keep the historical row.
+  await pool.query(
+    "update payments set external_transaction_id=null,recorded_by=null,manual_state='canceled' where id=$1",
+    [paypal.rows[0]!.id],
+  );
   const accC2 = await clientA.fetch("/me/manual-quotes/accept", {
     quote_id: qC2.quote.id,
     expected_version: qC2.quote.current_version,

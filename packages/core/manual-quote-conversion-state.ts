@@ -1,5 +1,5 @@
 import type { DB } from "../db";
-import { guard } from "./common";
+import { guard, paypalCanceledReceiptAwaitingReview } from "./common";
 
 export const manualQuotePredecessorCode = "MANUAL_QUOTE_PREVIOUS_ORDER_UNRESOLVED";
 
@@ -27,7 +27,9 @@ export async function requireClearedManualQuotePredecessor(db: DB, inquiryId: st
                  and (c.id=claim.initial_charge_item_id or i.order_id=claim.converted_order_id)
                  and (c.applied_payment_id is not null or exists (
                    select 1 from payments p
-                    where p.charge_item_id=c.id and p.state not in ('failed','canceled')
+                    where p.charge_item_id=c.id and (
+                      p.state not in ('failed','canceled') or ${paypalCanceledReceiptAwaitingReview}
+                    )
                  ))
             )
           )
