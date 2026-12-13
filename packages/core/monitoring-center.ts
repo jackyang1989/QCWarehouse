@@ -174,6 +174,7 @@ export function getHostRuntimeMetrics() {
     tmp_free_mb: Math.round(diskFreeBytes / 1048576),
     tmp_total_mb: Math.round(diskTotalBytes / 1048576),
     tmp_free_pct: diskFreePct,
+    tmp_disk_measured: classifyTempDisk({ tmp_free_mb: Math.round(diskFreeBytes / 1048576), tmp_total_mb: Math.round(diskTotalBytes / 1048576), tmp_free_pct: diskFreePct }).status !== "unknown",
   };
 }
 
