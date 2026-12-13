@@ -2256,7 +2256,7 @@ function AdminConfigurationDesk({actor,path,demo=false}:{actor:Row;path:string;d
   if(page==="incidents") return <>{alertBanner}<AdminIncidentsWorkbench actor={actor}/></>;
   if(page==="refunds") return <>{alertBanner}<AdminRefundsWorkbench/></>;
   if(page==="payments") return <>{alertBanner}<AdminPaymentsWorkbench demo={demo} actor={actor}/></>;
-  if(page==="finance") return <>{alertBanner}<AdminFinanceAnalytics demo={demo}/></>;
+  if(page==="finance") return <>{alertBanner}<AdminFinanceAnalytics demo={demo} actor={actor}/></>;
 
   const heading:Record<string,[string,string]>={
     catalog:["品类与检验模板","管理品类准入、服务类型与已批准模板；商业费率由版本化价目表管理。"],

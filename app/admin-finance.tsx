@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { AiReservationReview } from "./ai-reservation-review";
 import { useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -1277,7 +1278,9 @@ export function AdminRefundDetail({ id, demo = false, actor: _actor }: { id: str
   );
 }
 
-export function AdminFinanceAnalytics({ demo = false }: { demo?: boolean }) {
+export function AdminFinanceAnalytics({ demo = false, actor }: { demo?: boolean; actor: Row }) {
+  const canReviewAiReservations = actor.kind === "staff" && Array.isArray(actor.roles) && (actor.roles.includes("finance") || actor.roles.includes("super_admin"));
+  const aiCostLedger = useLoad(canReviewAiReservations ? "/staff/admin/ai/costs" : null);
   const [includeTest, setIncludeTest] = useState(false);
   const [limit, setLimit] = useState(50);
   const [orderSearch, setOrderSearch] = useState("");
@@ -1308,6 +1311,7 @@ export function AdminFinanceAnalytics({ demo = false }: { demo?: boolean }) {
       </div>
 
       <FinanceSubNav active="finance" />
+      {canReviewAiReservations && <AiReservationReview ledger={aiCostLedger} returnTo="/admin/finance" />}
 
       {demo && (
         <StatusBanner tone="warning" title="口径与演示边界">
