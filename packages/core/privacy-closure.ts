@@ -6,6 +6,7 @@ import { invalidateTenantTranslationCacheInternal } from "./ai-translation-servi
 import { requireCustomerReauth, requireStaffMfa } from "./auth";
 import { audit, code, guard, hash, lock, one, organization, Problem, role, uuid, type Actor } from "./common";
 import { recordRevocationTombstone } from "./media-center";
+import { verifiedOnSiteSql } from "./customer-shipment-read";
 import { openStorageLedgers } from "./ordinary-storage";
 
 export const PRIVACY_REQUEST_KINDS = [
@@ -199,7 +200,8 @@ export async function evaluateCustomerClosureObligations(
     db.query<{ id: string }>(
       `SELECT s.id FROM shipments s
        JOIN dispatch_batches db ON db.id = s.batch_id
-       WHERE db.org_id = $1 AND s.state = 'shipped'`,
+       WHERE db.org_id = $1 AND s.state = 'shipped'
+         AND NOT ${verifiedOnSiteSql("s", "db.org_id")}`,
       [orgId],
     ),
     db.query<{ id: string }>(

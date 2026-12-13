@@ -4,6 +4,7 @@ import { requireCustomerActive, requireStaffMfa } from "./auth";
 import { Problem, audit, event, guard, lock, one, organization, revision, role, uuid, type Actor } from "./common";
 import { assertWarehouseAccess } from "./label-templates";
 import { cancelOrder } from "./operations";
+import { verifiedOnSiteSql } from "./customer-shipment-read";
 import { openStorageLedgers } from "./ordinary-storage";
 import { requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
@@ -402,8 +403,9 @@ export async function evaluateOrderSixDimensionClosure(
           `SELECT DISTINCT s.id, s.state, s.carrier_code, s.tracking_norm
            FROM shipments s
            JOIN shipment_items si ON si.shipment_id = s.id
-           WHERE si.item_id = ANY($1::uuid[]) AND s.state = 'shipped'`,
-          [allItemIds],
+           WHERE si.item_id = ANY($1::uuid[]) AND s.state = 'shipped'
+             AND NOT ${verifiedOnSiteSql("s", "$2")}`,
+          [allItemIds, order.org_id],
         )
       ).rows
     : [];

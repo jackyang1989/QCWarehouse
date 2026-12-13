@@ -1,3 +1,4 @@
+import { customerShipmentReceiptFields, customerShipmentReceiptJoin } from "./customer-shipment-read";
 import { availableChannelsSql, itemWarehouseSql, assertNewChannel } from "./dispatch-availability";
 import { z } from "zod";
 import { assertOrdinaryDispatch, checkLegacyExits, finishLegacyExit } from "./pre-report-exit";
@@ -570,9 +571,11 @@ export async function readDispatchBatch(db:DB,actor:Actor,id:string) {
     [id,org]
   )).rows;
   const shipments=(await db.query(
-    `select id,revision,state,weight_g,carrier_code,tracking_norm,shipped_at,returned_at
-     from shipments where batch_id=$1 order by shipped_at nulls first,id`,
-    [id]
+    `select s.id,s.revision,s.state,s.weight_g,s.carrier_code,s.tracking_norm,s.shipped_at,s.returned_at,
+       ${customerShipmentReceiptFields}
+     from shipments s join dispatch_batches b on b.id=s.batch_id and b.org_id=$2 ${customerShipmentReceiptJoin}
+     where s.batch_id=$1 order by s.shipped_at nulls first,s.id`,
+    [id,org]
   )).rows;
   return {...batch,batch,items,quotes,shipments};
 }

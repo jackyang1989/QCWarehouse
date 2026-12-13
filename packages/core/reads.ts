@@ -1,3 +1,4 @@
+import { customerShipmentReceiptFields, customerShipmentReceiptJoin, customerShipmentReceiptJson } from "./customer-shipment-read";
 import { availableChannelsSql, itemWarehouseSql } from "./dispatch-availability";
 import { auditedReceiptOrderSql } from "./pre-report-exit";
 import { projectInstructionHolds } from "./instruction-delta";
@@ -109,8 +110,11 @@ export async function items(db:DB,actor:Actor,options?:{page:number;filter:keyof
     (select jsonb_build_object('id',d.id,'action',d.action,'state',d.state,'destination',d.destination,'return_info',d.return_info)
      from disposition_requests d where d.item_id=w.id and d.state not in ('completed','cancelled') order by d.revision desc limit 1) active_disposition,
     (select bi.batch_id from dispatch_batch_items bi where bi.item_id=w.id and bi.released_at is null limit 1) active_batch_id,
-    (select jsonb_build_object('id',s.id,'batch_id',s.batch_id,'tracking_norm',s.tracking_norm,'carrier_code',s.carrier_code,'state',s.state,'shipped_at',s.shipped_at)
-     from shipment_items si join shipments s on s.id=si.shipment_id where si.item_id=w.id order by s.shipped_at desc nulls last,s.id desc limit 1) outbound_shipment,
+    (select jsonb_build_object('id',s.id,'batch_id',s.batch_id,'tracking_norm',s.tracking_norm,'carrier_code',s.carrier_code,'state',s.state,
+       'shipped_at',s.shipped_at,${customerShipmentReceiptJson})
+     from shipment_items si join shipments s on s.id=si.shipment_id and s.batch_id=si.batch_id
+     join dispatch_batches b on b.id=s.batch_id and b.org_id=w.org_id ${customerShipmentReceiptJoin}
+     where si.item_id=w.id order by s.shipped_at desc nulls last,s.id desc limit 1) outbound_shipment,
     array(select d.id from disposition_requests d where d.item_id=w.id and d.state='requested'
       and d.action in ('to_forwarder','to_domestic_address','return_to_seller')
       and not exists(select 1 from dispatch_batch_items bi where bi.disposition_id=d.id and bi.released_at is null)) instructions,
@@ -568,8 +572,10 @@ const customerAdviceSource=`
           and tr.closed_at is null and tr.tracking_norm=t.tracking_norm
           where other.order_id=ao.order_id and other.org_id=ao.org_id and other.advice_id<>a.id)
     ) planned on true where a.org_id=$1`;
-const customerShipmentSelect=`select s.id,s.batch_id,s.state,s.tracking_norm,s.carrier_code,s.shipped_at,b.action
-    from shipments s join dispatch_batches b on b.id=s.batch_id where b.org_id=$1 and s.shipped_at is not null`;
+const customerShipmentSelect=`select s.id,s.batch_id,s.state,s.tracking_norm,s.carrier_code,s.shipped_at,b.action,
+    ${customerShipmentReceiptFields}
+    from shipments s join dispatch_batches b on b.id=s.batch_id ${customerShipmentReceiptJoin}
+    where b.org_id=$1 and s.shipped_at is not null`;
 const attentionCond=`(t.sync_state in ('needs_carrier','needs_verification') or p.state='quarantined' or p.condition_note ~ '^\\[outer:(crushed|torn|wet)\\]' or (p.id is not null and coalesce(planned.item_count,0)>0 and coalesce((select count(*)::int from warehouse_items wi where wi.package_id=p.id and wi.parent_item_id is null),p.received_quantity,0)<>planned.item_count))`;
 const parcelFilters={all:"true",incoming:"p.id is null",received:"p.id is not null",
   attention:attentionCond} as const;
@@ -625,8 +631,9 @@ export async function customerDesk(db:DB,actor:Actor,includeItems=true,focusedCh
     q.id quote_id,q.amount_cents quote_amount_cents,q.expires_at quote_expires_at,
     coalesce((select array_agg(w.code order by w.code) from dispatch_batch_items bi join warehouse_items w on w.id=bi.item_id where bi.batch_id=b.id and bi.released_at is null),array[]::text[]) item_codes,
     coalesce((select array_agg(distinct s.tracking_norm) filter (where s.tracking_norm is not null) from shipments s where s.batch_id=b.id),array[]::text[]) waybills,
-    coalesce((select jsonb_agg(jsonb_build_object('id',s.id,'tracking_norm',s.tracking_norm) order by s.shipped_at,s.id)
-      from shipments s where s.batch_id=b.id and s.shipped_at is not null and s.tracking_norm is not null),'[]'::jsonb) outbound_shipments
+    coalesce((select jsonb_agg(jsonb_build_object('id',s.id,'tracking_norm',s.tracking_norm,'state',s.state,
+      'shipped_at',s.shipped_at,${customerShipmentReceiptJson}) order by s.shipped_at,s.id)
+      from shipments s ${customerShipmentReceiptJoin} where s.batch_id=b.id and s.shipped_at is not null),'[]'::jsonb) outbound_shipments
     from dispatch_batches b
     left join lateral(select id,amount_cents,expires_at from dispatch_quote_versions where batch_id=b.id order by revision desc limit 1) q on true
     where b.org_id=$1 order by b.id desc limit 60`,[org])).rows;

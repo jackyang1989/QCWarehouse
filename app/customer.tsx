@@ -10,6 +10,7 @@ import { RecentUpdates } from "./notifications";
 import { useLocale } from "./i18n-client";
 import { storageClockDisplay } from "./storage-clock-display";
 import { customerFulfillmentCopy } from "./customer-fulfillment-copy";
+import { CustomerShipmentHandover, CustomerShipmentLink, shipmentPresentation } from "./customer-shipment-receipt";
 import {commonChannels,enteredSeller} from "./customer-delivery-options";
 import type { EnabledLocale } from "../packages/core/locale-contract";
 import { formatCurrencyFact, localizeErrorCode, t } from "../packages/core/i18n/messages";
@@ -202,16 +203,19 @@ function OrderOrdinaryStoragePanel({orderNo}:{orderNo:string}) {
 type CustomerTrackingTarget={kind:"parcels"|"shipments";id:string;code?:string};
 
 function CustomerTrackingDrawer({target,onClose,origin}:{target:CustomerTrackingTarget|null;onClose:()=>void;origin?:{number:string;filters:string}}) {
+  const {locale}=useLocale();
+  const {copy}=customerFulfillmentCopy(locale);
   if(!target) return null;
+  const outbound=target.kind==="shipments";
   const fullHref=origin&&target.kind==="parcels"?customerLinks(origin.number,origin.filters).parcel(target.id):`/${target.kind}/${target.id}`;
   return <ModalDrawer
     open={Boolean(target)}
     onClose={onClose}
-    title={`Tracking Details${target.code?` · ${target.code}`:""}`}
-    subtitle={target.kind==="parcels"?"Inbound seller delivery & warehouse check-in status":"Outbound carrier handover & delivery tracking"}
-    footer={<div className="actions"><Link className="button sm" href={fullHref} onClick={onClose}>Open full tracking page →</Link></div>}
+    title={`${outbound?copy("物流详情","Tracking Details"):"Tracking Details"}${target.code?` · ${target.code}`:""}`}
+    subtitle={outbound?copy("发出包裹的承运商交接与配送轨迹","Outbound carrier handover & delivery tracking"):"Inbound seller delivery & warehouse check-in status"}
+    footer={<div className="actions"><Link className="button sm" href={fullHref} onClick={onClose}>{outbound?copy("打开发运详情","Open shipment details"):"Open full tracking page"} →</Link></div>}
   >
-    <TrackView kind={target.kind} id={target.id} fullHref={fullHref} embedded/>
+    <TrackView kind={target.kind} id={target.id} fullHref={fullHref} embedded fulfillmentLocale={outbound?locale:undefined}/>
   </ModalDrawer>;
 }
 
@@ -270,7 +274,8 @@ function CustomerItemDrawer({
         <dl className="def"><dt>Active instruction</dt><dd>{disp?`${label(disp.action)} (${label(disp.state)})`:"None"}</dd></dl>
         <dl className="def"><dt>Dispatch / Outbound</dt><dd className="actions">
           {item.active_batch_id&&onOpenBatch&&<CodeButton code={`Batch #${String(item.active_batch_id).slice(0,8)}`} onClick={()=>{onClose();onOpenBatch(item.active_batch_id);}}/>}
-          {item.outbound_shipment?.id&&onOpenTracking&&<CodeButton code={item.outbound_shipment.tracking_norm} onClick={()=>{onClose();onOpenTracking({kind:"shipments",id:item.outbound_shipment.id,code:item.outbound_shipment.tracking_norm});}}/>}
+          {item.outbound_shipment?.id&&<CustomerShipmentLink shipment={item.outbound_shipment} locale={itemLocale} onNavigate={onClose}
+            onPreview={onOpenTracking&&((target)=>{onClose();onOpenTracking(target);})}/>}
           {!item.active_batch_id&&!item.outbound_shipment?.id&&"—"}
         </dd></dl>
       </div>
@@ -314,7 +319,9 @@ function CustomerBatchDrawer({
   batchId:string|null;onClose:()=>void;onOpenTracking?:(t:CustomerTrackingTarget)=>void;onSaved?:()=>void;
 }) {
   const stamp=useWorkspaceStamp();
-  const view=useLoad(batchId?`/dispatch-batches/${batchId}`:null);
+  const {locale}=useLocale();
+  const {copy}=customerFulfillmentCopy(locale);
+  const view=useLoad(batchId?`/dispatch-batches/${batchId}`:null,{clearOnDenied:true});
   const [removeIds,setRemoveIds]=useState<string[]>([]);
   const [amendNotice,setAmendNotice]=useState<string>();
   const [batchItemPage,setBatchItemPage]=useState(1);
@@ -326,6 +333,7 @@ function CustomerBatchDrawer({
   const hasShipped=activeItems.some((i:Row)=>Boolean(i.shipped));
   const canAmend=Boolean(d&&["draft","confirmed","quoted","paid"].includes(d.state)&&unshippedItems.length>0);
   const dest=d?.destination_snapshot??{};
+  const signedShipment=d?.shipments?.find((shipment:Row)=>shipment.pickup_receipt);
   const allBatchItems:Row[]=d?.items??[];
   const BATCH_PER_PAGE=10;
   const batchTotalPages=Math.max(1,Math.ceil(allBatchItems.length/BATCH_PER_PAGE));
@@ -335,8 +343,8 @@ function CustomerBatchDrawer({
     open={Boolean(batchId)}
     wide
     onClose={onClose}
-    title={`Dispatch Batch · #${batchId.slice(0,8)}`}
-    subtitle="Inspect batch items, shipping quotes, carrier handovers, or amend unshipped details"
+    title={`${copy("发运批次","Dispatch Batch")} · #${batchId.slice(0,8)}`}
+    subtitle={copy("查看本批次的实物、报价和仓库交接记录。","Review batch items, quotes and warehouse handovers.")}
     footer={<div className="actions">
       <Link className="button sm" href="/account/billing" onClick={onClose}>Open Billing &amp; Quotes →</Link>
       <Link className="button sm" href="/items" onClick={onClose}>Open Warehouse Items →</Link>
@@ -347,12 +355,12 @@ function CustomerBatchDrawer({
     {d&&<>
       <div className="panel" style={{margin:0}}>
         <div className="row">
-          <div><strong>{label(d.action)}</strong> <span className="code">#{d.id.slice(0,8)}</span></div>
+          <div><strong>{signedShipment?shipmentPresentation(signedShipment,locale).method:label(d.action)}</strong> <span className="code">#{d.id.slice(0,8)}</span></div>
           <Tag>{label(d.state)}</Tag>
         </div>
-        <p className="small muted" style={{marginTop:8}}>
-          <strong>Destination:</strong> {dest.recipient??"—"} · {dest.phone??"—"} · {dest.address??"—"}{dest.member_code?` · Member ${dest.member_code}`:""}
-        </p>
+        {!signedShipment&&<p className="small muted" style={{marginTop:8}}>
+          <strong>{copy("目的地","Destination")}:</strong> {dest.recipient??"—"} · {dest.phone??"—"} · {dest.address??"—"}{dest.member_code?` · ${copy("会员号","Member")} ${dest.member_code}`:""}
+        </p>}
         {d.state==="draft"&&<Action primary run={async()=>{
           await request(`/dispatch-batches/${d.id}/confirm`,"POST",{revision:d.revision});
           view.reload();onSaved?.();
@@ -379,15 +387,17 @@ function CustomerBatchDrawer({
         ])}/>
       </div>}
       {(d.shipments??[]).length>0&&<div className="panel" style={{margin:0}}>
-        <h3>Outbound parcels</h3>
-        <Table headers={["Tracking","Carrier","Weight","Handed over"]} rows={(d.shipments??[]).map((s:Row)=>[
-          s.shipped_at&&s.tracking_norm&&onOpenTracking
-            ?<CodeButton code={s.tracking_norm} onClick={()=>{onClose();onOpenTracking({kind:"shipments",id:s.id,code:s.tracking_norm});}}/>
-            :<span className="code">{s.tracking_norm??"Packing"}</span>,
-          s.carrier_code??"—",
-          s.weight_g?`${s.weight_g} g`:"—",
-          stamp(s.shipped_at),
-        ])}/>
+        <h3>{copy("发出包裹","Outbound parcels")}</h3>
+        <Table headers={locale==="zh-CN"?["签收记录或运单","承运商","重量","仓库交接时间"]:["Receipt or waybill","Carrier","Weight","Warehouse handover"]} rows={(d.shipments??[]).map((s:Row)=>{
+          const view=shipmentPresentation(s,locale);
+          return [
+            <CustomerShipmentLink shipment={s} locale={locale} onNavigate={onClose} withMethod={false}
+              onPreview={onOpenTracking&&((target)=>{onClose();onOpenTracking(target);})}/>,
+            view.onsite?"—":s.carrier_code??"—",
+            s.weight_g?`${s.weight_g} g`:"—",
+            stamp(view.handedAt),
+          ];
+        })}/>
       </div>}
       {canAmend&&<details className="card">
         <summary>Amend destination or remove unshipped items before carrier handover</summary>
@@ -2138,17 +2148,17 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
         ];
       })} empty="No parcels match this view."/>
     </Panel>}
-    {parcelList.data&&parcelTab==="outgoing"&&<Panel title="Outbound parcels">
-      <Table headers={["Tracking number","Batch","Destination type","Warehouse handover",""]} rows={parcelRows.map(s=>[
-        <div className="actions">
-          <CodeButton code={s.tracking_norm} title="Preview outbound tracking" onClick={()=>setTrackTarget({kind:"shipments",id:s.id,code:s.tracking_norm})}/>
-          <Link className="small muted" href={"/shipments/"+s.id}>Page →</Link>
-        </div>,
-        s.batch_id?<CodeButton code={`#${String(s.batch_id).slice(0,8)}`} onClick={()=>setBatchTarget(s.batch_id)}/>:"—",
-        label(s.action),
-        stamp(s.shipped_at),
-        <CodeButton code="Track" onClick={()=>setTrackTarget({kind:"shipments",id:s.id,code:s.tracking_norm})}/>,
-      ])} empty="No outbound shipments yet."/>
+    {parcelList.data&&parcelTab==="outgoing"&&<Panel title={copy("Outbound parcels","发出包裹")}>
+      <Table headers={locale==="zh-CN"?["签收记录或运单","批次","处置方式","仓库交接时间",""]:["Receipt or waybill","Batch","Handling","Warehouse handover",""]} rows={parcelRows.map(s=>{
+        const view=shipmentPresentation(s,locale);
+        return [
+          <CustomerShipmentLink shipment={s} locale={locale} onPreview={setTrackTarget} withMethod={false}/>,
+          s.batch_id?<CodeButton code={`#${String(s.batch_id).slice(0,8)}`} onClick={()=>setBatchTarget(s.batch_id)}/>:"—",
+          view.method,
+          stamp(view.handedAt),
+          <Link className="small" href={"/shipments/"+s.id}>{copy("Details","详情")} →</Link>,
+        ];
+      })} empty={copy("No outbound shipments yet.","暂无发出包裹。")}/>
     </Panel>}
     {parcelList.data&&(parcelPage>1||parcelList.data.has_more)&&<nav className="actions" aria-label="Parcel pages">
       {parcelPage>1&&<Link className="button" href={parcelPageHref(parcelPage-1)}>Previous page</Link>}
@@ -2240,7 +2250,7 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
               :`${w.reference_sample.state==="active"?(w.reference_sample.expired?"Expired":"Active"):"Released"}${w.reference_sample.seal_code?` · Seal ${w.reference_sample.seal_code}`:""}${w.reference_sample.in_use?" · In comparison":""}`
           }</span>}
           {w.active_batch_id&&<small><CodeButton code={`Batch #${String(w.active_batch_id).slice(0,8)}`} onClick={()=>setBatchTarget(w.active_batch_id)}/></small>}
-          {w.outbound_shipment?.id&&<small><CodeButton code={w.outbound_shipment.tracking_norm} onClick={()=>setTrackTarget({kind:"shipments",id:w.outbound_shipment.id,code:w.outbound_shipment.tracking_norm})}/></small>}
+          {w.outbound_shipment?.id&&<small><CustomerShipmentLink shipment={w.outbound_shipment} locale={locale} onPreview={setTrackTarget}/></small>}
           {!w.reference_sample&&!w.active_batch_id&&!w.outbound_shipment?.id&&"—"}
         </div>,
         w.handling_hold?<Tag tone="yellow">{handlingHoldLabel[w.handling_hold]}</Tag>:
@@ -2274,18 +2284,21 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
       }}>Confirm selected items for quoting ({batchIds.length})</Action>}
       {data.batches.map((b:Row)=><div key={b.id} className="notice row"><span>Draft shipping batch <strong className="code">#{b.id.slice(0,8)}</strong></span><div className="actions"><CodeButton code="Inspect / Amend" onClick={()=>setBatchTarget(b.id)}/><Action run={async()=>{await request("/dispatch-batches/"+b.id+"/confirm","POST",{revision:b.revision});refreshInventory();}}>Confirm draft batch</Action></div></div>)}
     </Panel>
-    {(data.active_batches??[]).length>0&&<Panel title="Dispatch batches" subtitle="Click any batch to view items, quotes, outbound tracking, or amend destination before carrier handover.">
-      <Table headers={["Batch","Handling","Status","Items","Destination","Latest quote","Outbound waybills"]} rows={(data.active_batches??[]).map((b:Row)=>[
-        <CodeButton code={`#${String(b.id).slice(0,8)}`} onClick={()=>setBatchTarget(b.id)}/>,
-        label(b.action),
-        <Tag>{label(b.state)}</Tag>,
-        <span className="code">{(b.item_codes??[]).join(", ")||"—"}</span>,
-        <small>{b.destination_snapshot?.recipient??"—"} · {b.destination_snapshot?.address??"—"}</small>,
-        b.quote_id?usd(b.quote_amount_cents):"Awaiting quote",
-        b.outbound_shipments.length>0?<div className="actions">{b.outbound_shipments.map((shipment:Row)=>
-          <CodeButton key={shipment.id} code={shipment.tracking_norm} onClick={()=>setTrackTarget({kind:"shipments",id:shipment.id,code:shipment.tracking_norm})}/>
-        )}</div>:"—",
-      ])}/>
+    {(data.active_batches??[]).length>0&&<Panel title={copy("Dispatch batches","发运批次")} subtitle={copy("Open a batch for its items, quotes and warehouse handovers.","打开批次查看实物、报价和仓库交接记录。")}>
+      <Table headers={locale==="zh-CN"?["批次","处置方式","状态","实物","目的地","最新报价","签收记录或运单"]:["Batch","Handling","Status","Items","Destination","Latest quote","Receipts or waybills"]} rows={(data.active_batches??[]).map((b:Row)=>{
+        const signedShipment=b.outbound_shipments.find((shipment:Row)=>shipment.pickup_receipt);
+        return [
+          <CodeButton code={`#${String(b.id).slice(0,8)}`} onClick={()=>setBatchTarget(b.id)}/>,
+          signedShipment?shipmentPresentation(signedShipment,locale).method:label(b.action),
+          <Tag>{label(b.state)}</Tag>,
+          <span className="code">{(b.item_codes??[]).join(", ")||"—"}</span>,
+          signedShipment?"—":<small>{b.destination_snapshot?.recipient??"—"} · {b.destination_snapshot?.address??"—"}</small>,
+          b.quote_id?usd(b.quote_amount_cents):copy("Awaiting quote","待报价"),
+          b.outbound_shipments.length>0?<div className="actions">{b.outbound_shipments.map((shipment:Row)=>
+            <CustomerShipmentLink key={shipment.id} shipment={shipment} locale={locale} onPreview={setTrackTarget} withMethod={false}/>
+          )}</div>:"—",
+        ];
+      })}/>
     </Panel>}
     <Panel id="reference-samples" title="Reference samples">
       <Table headers={["Item","Revision","Status","Valid through",""]} rows={(data.references??[]).map((r:Row)=>[
@@ -3307,14 +3320,18 @@ function OrderHandling({
           onSave={onSave}
         />}
     </Panel>
-    {!storage&&<Panel title={copy("已交接给承运商的包裹","Parcels handed over to a carrier")}>
-      <Table headers={locale==="zh-CN"?["处置方式","实际运单号","批次","仓库交接时间",""]:["Handling","Actual tracking number","Batch","Warehouse handover",""]} rows={order.shipments.map((shipment:Row)=>[
-        handling(shipment.action),
-        onOpenTracking?<CodeButton code={shipment.tracking_norm} onClick={()=>onOpenTracking({kind:"shipments",id:shipment.id,code:shipment.tracking_norm})}/>:<Link className="code" href={"/orders/"+order.public_no+"/shipments/"+shipment.id}>{shipment.tracking_norm}</Link>,
-        shipment.batch_id&&onOpenBatch?<CodeButton code={`#${String(shipment.batch_id).slice(0,8)}`} onClick={()=>onOpenBatch(shipment.batch_id)}/>:"—",
-        stamp(shipment.shipped_at),
-        <Link className="small" href={"/orders/"+order.public_no+"/shipments/"+shipment.id}>{copy("详情","Details")} →</Link>,
-      ])} empty={copy("本单暂无已交接给承运商的包裹。","The warehouse has not handed over any parcels linked to this order.")}/>
+    {!storage&&<Panel title={copy("仓库已交接的包裹","Parcels handed over by the warehouse")}>
+      <Table headers={locale==="zh-CN"?["处置方式","签收记录或运单","批次","仓库交接时间",""]:["Handling","Receipt or waybill","Batch","Warehouse handover",""]} rows={order.shipments.map((shipment:Row)=>{
+        const view=shipmentPresentation(shipment,locale);
+        const href="/orders/"+order.public_no+"/shipments/"+shipment.id;
+        return [
+          view.method,
+          <CustomerShipmentLink shipment={shipment} locale={locale} href={href} onPreview={onOpenTracking} withMethod={false}/>,
+          shipment.batch_id&&onOpenBatch?<CodeButton code={`#${String(shipment.batch_id).slice(0,8)}`} onClick={()=>onOpenBatch(shipment.batch_id)}/>:"—",
+          stamp(view.handedAt),
+          <Link className="small" href={href}>{copy("详情","Details")} →</Link>,
+        ];
+      })} empty={copy("本单暂无仓库已交接的包裹。","The warehouse has not handed over any parcels linked to this order.")}/>
     </Panel>}
   </>;
 }
@@ -3322,33 +3339,23 @@ function OrderHandling({
 export function OrderFulfillment({order,id,kind}:{order?:string;id:string;kind:"quotes"|"shipments"}) {
   const stamp=useWorkspaceStamp();
   const {locale}=useLocale();
-  const {copy,handling}=customerFulfillmentCopy(locale);
-  const lookup=useLoad(order?"/orders/by-number/"+order:null);
-  const record=useLoad(order?(lookup.data?"/orders/"+lookup.data.id+"/"+kind+"/"+id:null):"/"+kind+"/"+id);
+  const {copy}=customerFulfillmentCopy(locale);
+  const lookup=useLoad(order?"/orders/by-number/"+order:null,{clearOnDenied:true});
+  const record=useLoad(order?(lookup.data?"/orders/"+lookup.data.id+"/"+kind+"/"+id:null):"/"+kind+"/"+id,{clearOnDenied:true});
   const error=lookup.error||record.error;
   const data=error?undefined:record.data;
-  const destination=data?.destination_snapshot;
   return <>
     <div className="page-head"><Link href={order?"/orders/"+order+"/dispositions":"/parcels?tab=outgoing"}>{order?copy("← 订单处置指令","← Order item instructions"):copy("← 发出包裹","← Outgoing parcels")}</Link>
       <h1>{kind==="quotes"?copy("履约报价","Fulfillment quote"):copy("发运详情","Shipment details")}</h1>{order&&<p className="code">{order}</p>}</div>
     {error&&<><ErrorBlock error={lookup.denied||record.denied?copy("记录不存在或无权查看。","Record not found or access denied."):copy("未能加载履约详情。","The fulfillment record could not be loaded.")}/><button type="button" onClick={()=>{lookup.reload();record.reload();}}>{copy("重新加载详情","Retry details")}</button></>}
     {!data&&!error&&<p role="status">{copy("正在加载订单记录…","Loading the order record…")}</p>}
     {data&&kind==="quotes"&&<FulfillmentQuote quote={data} onUpdate={record.reload}/>}
-    {data&&kind==="shipments"&&<>
-      <Panel title={copy("仓库交接","Warehouse handover")}>
-        <ContactSupport kind="shipment" reference={id} order={order}/>
-        <dl className="location-facts">
-          <div><dt>{copy("处置方式","Handling")}</dt><dd>{handling(data.action)}</dd></div>
-          <div><dt>{copy("运单号","Tracking number")}</dt><dd className="code">{data.tracking_norm}</dd></div>
-          <div><dt>{copy("交接给承运商","Handed to carrier")}</dt><dd>{stamp(data.shipped_at)}</dd></div>
-          <div><dt>{copy("记录重量","Recorded weight")}</dt><dd>{data.weight_g==null?"—":data.weight_g+" g"}</dd></div>
-          {destination&&<div><dt>{copy("目的地","Destination")}</dt><dd>{destination.recipient} · {destination.address}{destination.member_code?" · "+destination.member_code:""}</dd></div>}
-        </dl>
-        <Table headers={locale==="zh-CN"?["实物编号","退回仓库时间"]:["Item code","Returned to warehouse"]} empty={copy("本次发运暂无可查看的实物记录。","No item records are available for this shipment.")} rows={(data.items??[]).map((item:Row)=>[
-          <Link className="code" href={"/items?item="+encodeURIComponent(item.code)}>{item.code}</Link>,stamp(item.returned_at),
-        ])}/>
-      </Panel>
-      <TrackView kind="shipments" id={id} embedded fulfillmentLocale={locale}/>
-    </>}
+    {data&&kind==="shipments"&&<CustomerShipmentHandover shipment={data} locale={locale} stamp={stamp}
+      support={<ContactSupport kind="shipment" reference={id} order={order}/>}
+      renderTracking={()=><TrackView kind="shipments" id={id} embedded fulfillmentLocale={locale}/>}>
+      <Table headers={locale==="zh-CN"?["实物编号","退回仓库时间"]:["Item code","Returned to warehouse"]} empty={copy("本次发运暂无可查看的实物记录。","No item records are available for this shipment.")} rows={(data.items??[]).map((item:Row)=>[
+        <Link className="code" href={"/items?item="+encodeURIComponent(item.code)}>{item.code}</Link>,stamp(item.returned_at),
+      ])}/>
+    </CustomerShipmentHandover>}
   </>;
 }

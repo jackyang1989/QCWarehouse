@@ -1,3 +1,4 @@
+import { customerShipmentReceiptFields, customerShipmentReceiptJoin } from "./customer-shipment-read";
 import type { DB } from "../db";
 import { guard, one, organization, paymentAwaitingResolution, unresolvedQuotePayment, type Actor } from "./common";
 import { customerDispatchQuoteSnapshot, latestDispatchQuote, latestStorageQuote } from "./dispatch";
@@ -69,12 +70,14 @@ export const orderInboundRegistration=`left join lateral (
 
 export async function orderShipments(db:DB,orderId:string|null,org:string,shipmentId:string|null=null) {
   return (await db.query(`with related as (${relatedItems})
-    select s.id,s.batch_id,s.carrier_code,s.state,s.tracking_norm,s.shipped_at,s.weight_g,b.action,b.destination_snapshot,
+    select s.id,s.batch_id,s.carrier_code,s.state,s.tracking_norm,s.shipped_at,s.weight_g,b.action,
+    case when s.pickup_pass_id is null then b.destination_snapshot else null end as destination_snapshot,
+    ${customerShipmentReceiptFields},
     (select jsonb_agg(jsonb_build_object('code',w.code,'returned_at',sr.received_at) order by w.code)
       from shipment_items si join warehouse_items w on w.id=si.item_id and w.org_id=b.org_id
       left join shipment_return_items sr on sr.shipment_id=s.id and sr.item_id=w.id
       where si.shipment_id=s.id) items
-    from shipments s join dispatch_batches b on b.id=s.batch_id
+    from shipments s join dispatch_batches b on b.id=s.batch_id ${customerShipmentReceiptJoin}
     where b.org_id=$2 and s.shipped_at is not null and ($3::uuid is null or s.id=$3) and ($1::uuid is null or exists(
       select 1 from shipment_items si join related a on a.item_id=si.item_id
       where si.shipment_id=s.id and a.linked_at<=s.shipped_at and (a.unlinked_at is null or a.unlinked_at>s.shipped_at)))
