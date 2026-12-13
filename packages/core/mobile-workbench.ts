@@ -6,7 +6,7 @@ import { executePutawayMove } from "./compare-golden-desk";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { scanWarehouseCode } from "./labels";
 import {
-  handoverCartonByScanIsolated,
+  handoverCartonByScanWithReceipt,
   registerManualCartonWaybillIsolated,
 } from "./outbound-handover";
 import {
@@ -1342,7 +1342,9 @@ export async function mobileRegisterCartonWaybillIsolated(actor: Actor, rawInput
   };
 }
 
-export async function mobileHandoverCartonIsolated(actor: Actor, rawInput: unknown, sessionHash: string) {
+export async function mobileHandoverCartonIsolated(actor: Actor, rawInput: unknown, sessionHash: string,
+  receipt:{scope:string;key:string},
+) {
   const { liveActor, input } = await transaction(async (db) => {
     const ctx = await resolveLiveMobileAuthContext(db, actor, sessionHash);
     await assertHandheldModeReady(db, ctx.liveActor.id);
@@ -1357,7 +1359,19 @@ export async function mobileHandoverCartonIsolated(actor: Actor, rawInput: unkno
     return { liveActor: ctx.liveActor, input: parsed };
   });
 
-  const result = await handoverCartonByScanIsolated(liveActor, input.job_id, input.carton_id, input.payload);
+  const result=await handoverCartonByScanWithReceipt(liveActor,input.job_id,input.carton_id,input.payload,{
+    ...receipt,sessionHash,requestBody:rawInput,
+    // Only reads here: mobile session/lease cleanup stays in the preflight
+    // transaction, before the organization lock for fulfillment is acquired.
+    afterLock:async (db,current)=>{
+      await assertHandheldModeReady(db,current.id);
+      const effective=await computeEffectiveStaffPermissions(db,current);
+      const capabilities=deriveMobileCapabilities(current.roles,effective.permissions);
+      guard(capabilities.outbound_handover.handover_scan_enabled,"MOBILE_CAPABILITY_NOT_GRANTED",
+        "Role lacks logistics.handover permission to execute outbound carton handover.",403);
+      await assertJobMobileScope(db,current,input.job_id,input.warehouse_id);
+    },
+  });
   return {
     ...result,
     pc_handoff_url: "/wh/dispatch",

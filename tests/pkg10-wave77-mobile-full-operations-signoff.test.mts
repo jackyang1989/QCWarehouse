@@ -943,21 +943,31 @@ test("T77-3 (Pick/Pack/Seal + Mis-Pick Audit + Waybill & Handover Payment/Freeze
   assert.equal("cost_ledger_entry_id" in (regRes.body.dispatch ?? {}), false);
 
   // Now mobile handover scan passes payment/freeze guard, deducts inventory to outbound, and stops storage custody clocks
-  const handoverRes = await whAdminA.client.fetch(
-    "/staff/mobile/inventory/handover",
-    {
-      job_id: jobId,
-      carton_id: cartonId,
-      payload: {
-        scanned_carton_code: cartonNo,
-        carrier_code: "zto",
-        tracking_no: "ZTO770000111222",
-        evidence_ids: [handoverMedia],
-      },
+  const handoverPath="/staff/mobile/inventory/handover";
+  const mobileHandover={
+    job_id:jobId,carton_id:cartonId,warehouse_id:whAId,
+    payload:{
+      scanned_carton_code:cartonNo,carrier_code:"zto",
+      tracking_no:"ZTO770000111222",evidence_ids:[handoverMedia],
     },
-    "POST",
-    200,
-  );
+  };
+  const handoverKey=randomUUID();
+  const confirmHandover=(status=200)=>whAdminA.client.fetch(handoverPath,mobileHandover,"POST",status,handoverKey);
+  const [handoverRes,retry]=await Promise.all([confirmHandover(),confirmHandover()]);
+  assert.deepEqual(retry.body,handoverRes.body);
+  assert.equal((await pool.query("SELECT count(*)::int n FROM audit_events WHERE entity_id=$1 AND action='handover'",
+    [handoverRes.body.shipment_id])).rows[0].n,1);
+  const assignWarehouse=(warehouseId:string)=>pool.query(
+    "UPDATE staff_profiles SET allowed_warehouse_ids=ARRAY[$2::text] WHERE user_id=$1",[whAdminA.userId,warehouseId]);
+  assert.equal((await assignWarehouse(whBId)).rowCount,1);
+  try {
+    const denied=await confirmHandover(403);
+    assert.deepEqual(Object.keys(denied.body),["error"]);
+    assert.equal(denied.body.error.code,"MOBILE_WAREHOUSE_SCOPE_DENIED");
+  } finally {
+    assert.equal((await assignWarehouse(whAId)).rowCount,1);
+  }
+  assert.deepEqual((await confirmHandover()).body,handoverRes.body);
   assert.equal(handoverRes.body.pc_handoff_url, "/wh/dispatch");
   assert.equal("actual_shipping_cost_cny_cents" in (handoverRes.body.dispatch ?? {}), false);
   assert.equal("cost_voucher_media_ids" in (handoverRes.body.dispatch ?? {}), false);

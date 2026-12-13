@@ -6329,7 +6329,7 @@ async function handleWave76MobileWorkbenchRoutes(req:Request,path:string,url:URL
   if(method==="POST" && path==="/staff/mobile/inventory/handover") {
     csrf(req);
     const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=z.unknown().parse(await input(req));
-    return json(await runIdempotentExternal(a.id+":"+path,key,data,()=>mobileHandoverCartonIsolated(a,data,sess)));
+    return json(await mobileHandoverCartonIsolated(a,data,sess,{scope:a.id+":"+path,key}));
   }
   return null;
 }

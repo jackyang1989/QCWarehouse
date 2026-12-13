@@ -1951,7 +1951,8 @@ export async function handoverCartonByScan(
 // Known scan failures still commit the rejection log, never a success receipt.
 export async function handoverCartonByScanWithReceipt(
   actor:Actor,jobId:string,cartonId:string,input:unknown,receipt:{
-    scope:string;key:string;sessionHash:string;
+    scope:string;key:string;sessionHash:string;requestBody?:unknown;
+    afterLock?:(db:DB,current:Actor)=>Promise<void>;
   },
 ) {
   guard(actor.kind==="staff","FORBIDDEN","Staff session required.",403);
@@ -1961,12 +1962,13 @@ export async function handoverCartonByScanWithReceipt(
     const initial=await one<{org_id:string}>(db,"SELECT org_id FROM outbound_pick_pack_jobs WHERE id=$1",[jobId]);
     await lock(db,"org:"+initial.org_id);
     const current=await requireLiveStaffSession(db,actor.id,sessionHash);
+    await receipt.afterLock?.(db,current);
     await requireStaffPermission(db,current,"logistics.handover");
     const job=await one<{warehouse_id:string}>(db,`SELECT j.warehouse_id FROM outbound_pick_pack_jobs j
       JOIN outbound_pick_pack_cartons c ON c.job_id=j.id WHERE j.id=$1 AND c.id=$2 AND j.org_id=$3`,
       [jobId,cartonId,initial.org_id]);
     await assertWarehouseAccess(db,current,job.warehouse_id);
-    const hashValue=hash(JSON.stringify(input));
+    const hashValue=hash(JSON.stringify(receipt.requestBody ?? input));
     const {rows:[prior]}=await db.query<{request_hash:string;response:Record<string,unknown>}>(`
       SELECT request_hash,response FROM idempotency_keys WHERE scope=$1 AND key=$2`,[scope,key]);
     if(prior) {
