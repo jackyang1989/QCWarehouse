@@ -274,8 +274,8 @@ export async function exerciseArchivedVideo({newClient,customerB,tShirtId,admin,
   const { qualifyVideoRoute, matchingVideoStation, freezeCommercialVideos }=await import("../../packages/core/commercial-video");
   const { resolveOfferTemplateForGroup }=await import("../../packages/core/commerce-checkout");
   const { orderCode }=await import("../../packages/core/common");
-  const { readyOrder }=await import("../../packages/core/orders");
-  const customer=newClient(), inspector=newClient();
+  const customer=newClient(), inspector=newClient(), receiver=newClient();
+  await receiver.loginWithMfa("receiving@qcw.test");
   await customer.loginWithMfa(customerB.email);
   await inspector.loginWithMfa("inspector@qcw.test");
   const {orgId,userId}=customerB;
@@ -328,7 +328,7 @@ export async function exerciseArchivedVideo({newClient,customerB,tShirtId,admin,
       await db.query(`INSERT INTO orders(id,public_no,org_id,created_by,state,is_test,price_cents,currency,commerce_cart_id,
           legal_entity_id,merchant_instance_id,commercial_snapshot)
         VALUES($1,$2,$3,$4,'awaiting_payment',true,$5,'USD',$6,$7,$8,$9)`,
-        [orderId,orderCode(),orgId,userId,total,cart.id,legalEntityId,merchantInstanceId,orderSnapshot]);
+        [orderId,orderCode(3),orgId,userId,total,cart.id,legalEntityId,merchantInstanceId,orderSnapshot]);
       const attributes={service_group_id:g.id,expected_inbound_qty:1,purchased_base_inspection_qty:1,
         module_coverages:[coverage],...(kind==="intact"?{commercial_videos:clips}:{})};
       const lineId=(await db.query(`INSERT INTO order_lines(order_id,org_id,offer_id,category_id,template_version_id,
@@ -377,14 +377,14 @@ export async function exerciseArchivedVideo({newClient,customerB,tShirtId,admin,
     const item=await insertWarehouseItem(orgId,userId,"S-"+randomUUID().slice(0,6).toUpperCase());
     const parcel=(await pool.query(`UPDATE packages p SET warehouse_id=$1 FROM warehouse_items w
       WHERE w.id=$2 AND p.id=w.package_id RETURNING p.*`,[wh.id,item])).rows[0];
-    await admin.fetch(`/staff/packages/${parcel.id}/identify`,{
+    await receiver.fetch(`/staff/packages/${parcel.id}/identify`,{
       revision:parcel.revision,mode:"same_scope_batch",item_ids:[item],order_line_id:lineId,
       auto_create_print_job:false,require_label_readback:false,
     });
     if(kind==="uncompiled") {
       // The earlier intake path legitimately queues a full ready order without
       // compiling any modules first. A missing paid M10 must still block work.
-      await transaction(db=>readyOrder(db,orderId));
+      // /identify itself calls readyOrder. Do not synthesize an inspection task.
       const task=(await pool.query(`SELECT t.* FROM inspection_tasks t WHERE t.order_line_id=$1`,[lineId])).rows[0];
       assert.ok(task);
       assert.deepEqual(task.compiled_modules,[]);
