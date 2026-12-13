@@ -2554,11 +2554,29 @@ test("T58-29 QC-AUD-003: stop review reminders before outbox, inbox and email tr
     assert(campaign);
     // A second administrator publishes a new template for actual reminders.
     const author=await createStaff(["super_admin"],"notification-rule-w58");
+    const templates="/staff/admin/notification-templates";
+    const template=(await author.client.fetch(templates,{template_code:"billing.reminder.custom",locale:"en-US",
+      subject_template:"Statement review W58{ref}",body_template:"Review your billing statement at {link}.",
+      allowed_variables:["ref","link"]},"POST",201)).body;
+    await author.client.fetch(`${templates}/${template.id}/publish`,{},"POST",403);
+    const published=(await superAdmin.client.fetch(`${templates}/${template.id}/publish`,{},"POST",200)).body;
+    assert.deepEqual([published.status,published.approved_by,template.created_by],["published",superAdmin.userId,author.userId]);
+    // Isolated qcw_test seed only: model a first publication with no competing
+    // optional rule. 073 binds published_at exclusively to the published state;
+    // replacing an existing rule version via the admin route is a separate gap.
+    const seed=await pool.query(`UPDATE notification_automation_rules SET status='retired',published_at=NULL
+      WHERE rule_code='RULE.BILLING.REMINDER_24H' AND event_type='billing.payment_reminder'
+      AND version=1 AND status='published' AND NOT is_mandatory_transactional AND created_by IS NULL`);
+    assert.equal(seed.rowCount,1);
     const rules="/staff/admin/notifications/rules";
-    const draft=(await author.client.fetch(rules,{rule_code:"RULE.BILLING.REMINDER_24H",event_type:"billing.payment_reminder",
+    const draft=(await author.client.fetch(rules,{rule_code:"RULE.BILLING.W58.FIRST",event_type:"billing.payment_reminder",
       audience_resolver:"order_owner_customer",channels:["in_app","email"],template_code:"billing.reminder.custom",
       stop_conditions:["statement_paid","statement_cancelled","statement_superseded"]},"POST",201)).body;
+    await author.client.fetch(`${rules}/${draft.id}/publish`,{},"POST",403);
     await superAdmin.client.fetch(`${rules}/${draft.id}/publish`,{},"POST",200);
+    assert.deepEqual((await pool.query(`SELECT id,template_code,created_by,approved_by FROM notification_automation_rules
+      WHERE event_type='billing.payment_reminder' AND status='published' AND enabled`)).rows,
+      [{id:draft.id,template_code:published.template_code,created_by:author.userId,approved_by:superAdmin.userId}]);
     const held=await openBillingCheckout(892), valid=await openBillingCheckout(893);
     const issued=await signedSummary(held.statement.id);
     await issued.read("payable");
@@ -2595,6 +2613,8 @@ test("T58-29 QC-AUD-003: stop review reminders before outbox, inbox and email tr
       channel_state:"cancelled",provider_message_id:null});
     assert.equal(attempts.filter(id=>id===blocked.id).length,0);
     assert.equal((await email(normal)).state,"submitted");
+    assert.equal((await pool.query("SELECT template_version FROM email_deliveries WHERE id=$1",[healthy.id])).rows[0].template_version,
+      published.version);
     assert.equal(attempts.filter(id=>id===healthy.id).length,1);
     assert.equal(attempts.filter(id=>id===campaign.id).length,1);
     await issued.read("payment_review");
