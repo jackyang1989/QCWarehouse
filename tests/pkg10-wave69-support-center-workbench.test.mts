@@ -1376,6 +1376,42 @@ test("COM21: dedicated decisions and unknown business scopes cannot be closed by
   await verifySeparate(ordinary,await historical({unmapped_case_id:randomUUID()}));
 });
 
+test("COM21: an incident's ticket link protects both merge directions even when historical details are empty", async () => {
+  const order=await seedOrderWithReport(custA.orgId,custA.userId,"stored");
+  const incident=randomUUID(),linked=randomUUID(),ordinary=randomUUID(),duplicate=randomUUID();
+  // Mirror W77's persisted shape. The tickets differ only by their relational link.
+  for (const id of [linked,ordinary,duplicate]) {
+    await pool.query(`INSERT INTO tickets(id,public_no,org_id,order_id,category,state,subject,details)
+      VALUES($1,$2,$3,$4,'damage_or_loss','open','Check the damaged sample','{}'::jsonb)`,
+      [id,"C-69-"+id.slice(0,8),custA.orgId,order.orderId]);
+  }
+  await pool.query(`INSERT INTO incident_cases(id,item_id,ticket_id,evidence,state,resolution)
+    VALUES($1,$2,$3,'{}'::jsonb,'open','{}'::jsonb)`,[incident,order.itemId,linked]);
+  const staff=support1.client,work=(id:string)=>"/staff/support/tickets/"+id;
+  const read=async(id:string)=>(await staff.fetch(work(id))).body;
+  const merge=(from:string,to:string,status:number)=>staff.fetch(work(from)+"/merge",{
+    target_ticket_id:to,reason:"Same damaged sample inquiry.",
+  },"POST",status);
+  const original=await read(linked);
+  assert.equal(original.incident.id,incident);
+  assert.deepEqual(original.duplicate_candidates,[]);
+  assert.deepEqual((await read(ordinary)).duplicate_candidates.map((t:{id:string})=>t.id),[duplicate]);
+  for (const [from,to] of [[linked,ordinary],[ordinary,linked]]) {
+    assert.equal((await merge(from,to,409)).body.error.code,"SUPPORT_CONTEXT_MISMATCH");
+  }
+  await merge(duplicate,ordinary,200);
+  const after=await read(linked),primary=await read(ordinary);
+  assert.deepEqual(after.incident,original.incident);
+  assert.deepEqual(after.lifecycle_history,original.lifecycle_history);
+  assert.equal(after.state,"open");
+  assert.equal(after.revision,original.revision);
+  assert.equal(after.merged_into_ticket_id,null);
+  assert.equal(primary.assignee_id,null);
+  assert.equal(primary.state,"open");
+  assert.equal(primary.merged_children.length,1);
+  assert.equal(primary.merged_children[0].id,duplicate);
+});
+
 test("COM21: a merge preserves an existing primary owner and inherits the source owner, not the supervising admin", async () => {
   const c=custA.client, admin=superAdmin.client;
   const create=async(owner?:Client)=>{

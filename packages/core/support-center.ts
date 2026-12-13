@@ -1627,6 +1627,10 @@ async function eligibleDuplicateTargets(
          SELECT 1 FROM users u JOIN staff_roles r ON r.user_id=u.id
          WHERE u.id=coalesce(p.assignee_id,s.assignee_id) AND u.status='active' AND r.role IN ('support','super_admin')))
        AND s.category<>'identity_unclear' AND s.category=p.category AND s.taxonomy_code IS NOT DISTINCT FROM p.taxonomy_code
+       -- Historical incident tickets can have empty JSON. The dedicated
+       -- decision and compensation history belongs to its original ticket.
+       AND NOT EXISTS (SELECT 1 FROM incident_cases ic WHERE ic.ticket_id=s.id)
+       AND NOT EXISTS (SELECT 1 FROM incident_cases ic WHERE ic.ticket_id=p.id)
        AND CASE WHEN jsonb_typeof(s.details)='object' AND jsonb_typeof(p.details)='object'
                 THEN (s.details - $8::text[])='{}'::jsonb AND (p.details - $8::text[])='{}'::jsonb
                 ELSE false END
