@@ -17,7 +17,8 @@ import {
   type AiProtocolType,
 } from "./ai-adapter";
 import { requireStaffMfa } from "./auth";
-import { audit, guard, hash, one, Problem, role, uuid, type Actor } from "./common";
+import { audit, guard, hash, idempotent, one, Problem, role, uuid, type Actor } from "./common";
+import { categoryLabelEntity } from "./category-label-source";
 import { seal, unseal } from "./crypto";
 import { maskSecret } from "./integrations-admin";
 import { assertEnabledLocale } from "./locale-contract";
@@ -102,16 +103,25 @@ export const syntheticTestSchema = z.object({
   source_text: z.string().trim().min(4).max(800).optional(),
 });
 
-export const reconciliationSchema = z.object({
+const invoiceSchema = z.strictObject({
   invocation_id: z.uuid().nullable().optional(),
   instance_id: z.uuid(),
   billing_period: z.string().trim().min(4).max(32),
   provider_invoice_ref: z.string().trim().min(2).max(128).nullable().optional(),
-  billed_cents: z.number().int().min(0),
+  billed_cents: z.number().int().min(0).max(2147483647),
   currency: z.string().trim().length(3).default("USD"),
   fx_rate_to_usd: z.number().positive().max(1000).nullable().optional(),
   notes: z.string().trim().max(500).nullable().optional(),
 });
+
+// A hold without an invocation is never a free-form invoice. Both branches
+// must reject extra fields, rather than stripping a failed evidence link.
+const holdReconciliationSchema = z.strictObject({
+  reservation_id: z.uuid(),
+  instance_id: z.uuid(),
+  evidence_id: z.uuid(),
+});
+export const reconciliationSchema = z.union([invoiceSchema, holdReconciliationSchema]);
 
 export type AiInstanceRow = {
   id: string;
@@ -1036,6 +1046,13 @@ export async function upsertAiBudgetPolicy(
   return { policy };
 }
 
+async function lockAiBudget(db: DB, instanceId: string) {
+  // All budget changes take the global lock before the provider lock.
+  await db.query("select pg_advisory_xact_lock(hashtext('ai_budget_global'))");
+  await db.query("select pg_advisory_xact_lock(hashtext($1))", [`ai_budget_inst:${instanceId}`]);
+  return one<AiInstanceRow>(db, "select * from ai_provider_instances where id = $1 for share", [instanceId]);
+}
+
 export async function reserveAiBudgetAtomic(
   db: DB,
   params: {
@@ -1055,15 +1072,7 @@ export async function reserveAiBudgetAtomic(
     422,
   );
 
-  // Strict fixed advisory lock ordering (global first, then instance) prevents concurrent races and deadlocks.
-  await db.query("select pg_advisory_xact_lock(hashtext('ai_budget_global'))");
-  await db.query("select pg_advisory_xact_lock(hashtext($1))", [`ai_budget_inst:${params.instanceId}`]);
-
-  const inst = await one<AiInstanceRow>(
-    db,
-    "select * from ai_provider_instances where id = $1 for share",
-    [params.instanceId],
-  );
+  const inst = await lockAiBudget(db, params.instanceId);
   const nowRows = (
     await db.query<{ today_str: string; month_str: string }>(
       "select CURRENT_DATE::text as today_str, to_char(CURRENT_DATE, 'YYYY-MM') as month_str",
@@ -1073,8 +1082,8 @@ export async function reserveAiBudgetAtomic(
   const instUsage = (
     await db.query<{ day_used: number; month_used: number }>(
       `select
-         coalesce(sum(case when period_day = CURRENT_DATE then case when status = 'settled' then coalesce(settled_cents, 0) when status in ('reserved', 'unknown_pending') then reserved_cents else 0 end else 0 end), 0)::int as day_used,
-         coalesce(sum(case when status = 'settled' then coalesce(settled_cents, 0) when status in ('reserved', 'unknown_pending') then reserved_cents else 0 end), 0)::int as month_used
+         to_json(coalesce(sum(case when period_day = CURRENT_DATE then case when status = 'settled' then coalesce(settled_cents, 0) when status in ('reserved', 'unknown_pending') then reserved_cents else 0 end else 0 end), 0)) as day_used,
+         to_json(coalesce(sum(case when status = 'settled' then coalesce(settled_cents, 0) when status in ('reserved', 'unknown_pending') then reserved_cents else 0 end), 0)) as month_used
        from ai_budget_reservations
        where instance_id = $1 and period_month = $2`,
       [inst.id, nowRows.month_str],
@@ -1124,7 +1133,7 @@ export async function reserveAiBudgetAtomic(
     }
     const scopeUsageRow = (
       await db.query<{ used: number }>(
-        `select coalesce(sum(case when status = 'settled' then coalesce(settled_cents, 0) when status in ('reserved', 'unknown_pending') then reserved_cents else 0 end), 0)::int as used
+        `select to_json(coalesce(sum(case when status = 'settled' then coalesce(settled_cents, 0) when status in ('reserved', 'unknown_pending') then reserved_cents else 0 end), 0)) as used
          from ai_budget_reservations
          where ($1 = 'global' or ($1 = 'instance' and instance_id = $2::uuid) or ($1 = 'purpose' and purpose_code = $3))
            and (($4 = 'daily' and period_day = CURRENT_DATE) or ($4 = 'monthly' and period_month = $5))`,
@@ -1401,16 +1410,124 @@ export async function runSyntheticTranslationTest(
   });
 }
 
+// The recovery audit is immutable. A retry can advance job.attempts or change
+// the job's state, but can never redirect an older hold to a different leg.
+// Reading and posting use this same selection, under a reservation lock for POST.
+async function openAiReservationHolds(db: DB, reservationId?: string) {
+  return (await db.query(
+    `select r.id as reservation_id, r.instance_id, r.model_id, r.rate_version_id, r.purpose_code,
+            r.period_day::text, r.period_month, r.reserved_cents, rv.currency as budget_currency,
+            j.id as job_id, a.id::text as recovery_audit_id, a.after->'attempt' as attempt,
+            split_part(r.reservation_key, ':', 4) as leg, r.created_at,
+            e.id as evidence_id, e.billing_period, e.provider_invoice_ref, e.provider_line_ref,
+            e.billed_cents, e.outcome, e.currency, e.verified_at,
+            case
+              when e.id is null then 'evidence_required'
+              when rv.id is null or rv.approved_by is null or rv.currency <> 'USD'
+                or rv.rate_source not in ('official_schedule','contract_rate')
+                or rv.input_micros_per_1k_tokens is null or rv.output_micros_per_1k_tokens is null
+                or e.currency <> rv.currency then 'budget_unit_unverified'
+              when exists (select 1 from ai_cost_reconciliation_adjustments d
+                where d.instance_id=r.instance_id and d.evidence_id is null
+                  and lower(trim(d.provider_invoice_ref))=lower(e.provider_invoice_ref))
+                then 'invoice_scope_conflict'
+              else 'ready'
+            end as reconciliation_state
+     from ai_budget_reservations r
+     join ai_models m on m.id=r.model_id and m.instance_id=r.instance_id
+     join audit_events a on a.action='category_translation_outcome_unknown' and a.actor_type='system'
+       and a.actor_id is null and a.entity_type='ai_translation_jobs'
+       and a.after->>'error_code'='AI_LEASE_OUTCOME_UNKNOWN'
+       and a.after->'held_reservation_ids' @> jsonb_build_array(r.id::text)
+       and jsonb_typeof(a.after->'attempt')='number' and a.after->>'attempt' ~ '^[1-9][0-9]*$'
+     join ai_translation_jobs j on j.id=a.entity_id and j.entity_type=$1
+       and j.purpose_code='KNOWLEDGE_TRANSLATION_DRAFT' and j.purpose_code=r.purpose_code
+       and j.created_by=r.created_by and a.after->'attempt' <= to_jsonb(j.attempts)
+     join outbox_events o on o.id::text=a.after->>'outbox_event_id'
+       and o.type='ai.translate' and o.pool='translation_batch' and o.payload->>'job_id'=j.id::text
+     join ai_purpose_routes p on p.id=j.route_version_id and p.purpose_code=j.purpose_code
+       and ((r.reservation_key='job:'||j.id::text||':a'||(a.after->>'attempt')||':primary'
+             and p.primary_instance_id=r.instance_id and p.primary_model_id=r.model_id)
+         or (r.reservation_key='job:'||j.id::text||':a'||(a.after->>'attempt')||':fallback'
+             and p.fallback_instance_id=r.instance_id and p.fallback_model_id=r.model_id))
+     left join ai_model_rate_versions rv on rv.id=r.rate_version_id and rv.model_id=r.model_id
+     left join ai_reservation_billing_evidence e on e.reservation_id=r.id and e.instance_id=r.instance_id
+       and e.recovery_audit_id=a.id and e.verified_at>=a.at and e.verified_at<=clock_timestamp()
+     where r.status='unknown_pending' and r.settled_cents is null and r.settled_at is null
+       and ($2::uuid is null or r.id=$2)
+       and not exists (select 1 from ai_invocations v where v.reservation_id=r.id
+         or v.attempt_key in (r.reservation_key,r.reservation_key||'-fail',r.reservation_key||':exc'))
+       and not exists (select 1 from ai_cost_reconciliation_adjustments d where d.reservation_id=r.id)
+     order by r.created_at, r.id`,
+    [categoryLabelEntity, reservationId ?? null],
+  )).rows;
+}
+
+async function reconcileAiReservationHold(db: DB, actor: Actor, input: z.infer<typeof holdReconciliationSchema>) {
+  // Do not acquire a translation job/queue lock here. The receipt writer may
+  // already hold those locks. A fresh statement after FOR UPDATE observes
+  // any real invocation committed by that writer while we waited.
+  await one(db, "select id from ai_budget_reservations where id=$1 and instance_id=$2 for update",
+    [input.reservation_id, input.instance_id]);
+  const rows = await openAiReservationHolds(db, input.reservation_id);
+  const hold = rows[0];
+  guard(rows.length === 1 && hold, "AI_HOLD_NOT_OPEN", "Refresh the pending reservations before reconciling.");
+  guard(hold.evidence_id === input.evidence_id, "AI_HOLD_EVIDENCE_REQUIRED",
+    "A verified provider statement for this exact reservation is required.");
+  guard(hold.reconciliation_state === "ready", "AI_HOLD_REVIEW_REQUIRED",
+    "The statement or budget units require separate verification.");
+
+  const status = hold.outcome === "confirmed_no_charge" ? "released" : "settled";
+  const adjustment = await one(db,
+    `insert into ai_cost_reconciliation_adjustments (
+       id, instance_id, reservation_id, evidence_id, billing_period, provider_invoice_ref,
+       billed_cents, currency, fx_rate_to_usd, recorded_by
+     ) select $1, instance_id, reservation_id, id, billing_period, provider_invoice_ref,
+              billed_cents, currency, 1, $2 from ai_reservation_billing_evidence where id=$3
+     returning *`, [uuid(), actor.id, hold.evidence_id]);
+  const result = await db.query(
+    `update ai_budget_reservations set status=$2, settled_cents=$3, settled_at=clock_timestamp()
+     where id=$1 and status='unknown_pending' and settled_cents is null and settled_at is null`,
+    [hold.reservation_id, status, adjustment.billed_cents]);
+  guard(result.rowCount === 1, "AI_HOLD_NOT_OPEN", "The reservation has changed.");
+  await audit(db, actor, "ai_cost_reconciled", "ai_cost_reconciliation_adjustments", adjustment.id, {
+    instance_id: hold.instance_id, reservation_id: hold.reservation_id, evidence_id: hold.evidence_id,
+    recovery_audit_id: hold.recovery_audit_id, job_id: hold.job_id, attempt: hold.attempt, leg: hold.leg,
+    status, reserved_cents: hold.reserved_cents, billed_cents: adjustment.billed_cents,
+    billing_period: adjustment.billing_period, currency: adjustment.currency,
+  });
+  return { adjustment };
+}
+
 export async function recordAiCostReconciliation(
   db: DB,
   actor: Actor,
   sessionHash: string,
   rawBody: Record<string, unknown>,
+  request: { path: string; key: string },
 ) {
+  // Check the current session even on a cached successful response.
   role(actor, ...AI_FINANCE_ROLES);
   await requireStaffMfa(db, actor, sessionHash, 15);
   const input = reconciliationSchema.parse(rawBody);
-  await one(db, "select id from ai_provider_instances where id = $1", [input.instance_id]);
+  return idempotent(db, actor.id + ":" + request.path, request.key, input, async () => {
+    await lockAiBudget(db, input.instance_id);
+    return "reservation_id" in input
+      ? reconcileAiReservationHold(db, actor, input)
+      : recordAiInvoiceAdjustment(db, actor, input);
+  });
+}
+
+async function recordAiInvoiceAdjustment(db: DB, actor: Actor, input: z.infer<typeof invoiceSchema>) {
+  // A legacy invoice lacks a line ID. It cannot safely be combined with
+  // already recorded lines of that invoice as if they were extra charges.
+  if (input.provider_invoice_ref) {
+    const booked = await db.query(
+      `select 1 from ai_cost_reconciliation_adjustments
+       where instance_id=$1 and evidence_id is not null and lower(provider_invoice_ref)=lower($2)`,
+      [input.instance_id, input.provider_invoice_ref]);
+    guard(!booked.rowCount, "AI_INVOICE_SCOPE_CONFLICT", "This invoice already has verified line adjustments.");
+  }
   let linkedReservationId: string | null = null;
   if (input.invocation_id) {
     const invRow = await one<{ id: string; reservation_id: string | null }>(
@@ -1419,6 +1536,12 @@ export async function recordAiCostReconciliation(
       [input.invocation_id, input.instance_id],
     );
     linkedReservationId = invRow.reservation_id;
+    const prior = await db.query(
+      `select 1 from ai_cost_reconciliation_adjustments d
+       left join ai_invocations v on v.id=d.invocation_id
+       where d.invocation_id=$1 or d.reservation_id=$2 or v.reservation_id=$2`,
+      [invRow.id, linkedReservationId]);
+    guard(!prior.rowCount, "AI_ATTEMPT_RECONCILED", "This attempt already has a reconciliation.");
   }
 
   const adj = await one(
@@ -1537,10 +1660,14 @@ export async function getAdminAiOverview(db: DB, actor: Actor) {
          (select count(*)::int from ai_invocations where status in ('failed','refused','truncated','invalid_output','budget_blocked')) as failed_calls,
          (select count(*)::int from ai_invocations where status = 'timeout_unknown') as unknown_timeout_calls,
          (select count(*)::int from ai_invocations where cache_hit = true) as cache_hits,
-         coalesce((select sum(cost_cents) from ai_invocations where cost_cents is not null), 0)::int as estimated_cost_cents,
-         coalesce((select sum(billed_cents) from ai_cost_reconciliation_adjustments), 0)::int as reconciled_billed_cents,
-         (select count(*)::int from ai_invocations where cost_status = 'unknown_pending') as unknown_pending_count,
-         coalesce((select sum(reserved_cents) from ai_budget_reservations where status in ('reserved', 'unknown_pending')), 0)::int as unknown_reserved_cents`,
+         to_json(coalesce((select sum(v.cost_cents) from ai_invocations v where v.cost_status='estimated'
+           and not exists (select 1 from ai_cost_reconciliation_adjustments d where d.reservation_id=v.reservation_id)),0)) as estimated_cost_cents,
+         to_json(coalesce((select sum(billed_cents) from ai_cost_reconciliation_adjustments),0)) as reconciled_billed_cents,
+         ((select count(*) from ai_invocations v where v.cost_status='unknown_pending'
+             and not exists (select 1 from ai_cost_reconciliation_adjustments d where d.reservation_id=v.reservation_id))
+           + (select count(*) from ai_budget_reservations r where r.status='unknown_pending'
+             and not exists (select 1 from ai_invocations v where v.reservation_id=r.id)))::int as unknown_pending_count,
+         to_json(coalesce((select sum(reserved_cents) from ai_budget_reservations where status in ('reserved','unknown_pending')),0)) as unknown_reserved_cents`,
     )
   ).rows[0]!;
 
@@ -1586,8 +1713,10 @@ export async function listAiInvocations(
               source_locale, target_locale, provider_request_id, observed_model_snapshot,
               status, error_code, error_summary, cache_hit, used_fallback_route,
               input_tokens, output_tokens, cached_input_tokens, usage_source,
-              cost_cents, cost_status, currency, duration_ms, created_at
-       from ai_invocations
+              cost_cents, cost_status as receipt_cost_status,
+              case when exists (select 1 from ai_cost_reconciliation_adjustments d where d.reservation_id=v.reservation_id)
+                then 'reconciled' else cost_status end as cost_status, currency, duration_ms, created_at
+       from ai_invocations v
        ${where}
        order by created_at desc
        limit 200`,
@@ -1597,15 +1726,16 @@ export async function listAiInvocations(
   return { invocations };
 }
 
-export async function getAdminAiCostLedger(db: DB, actor: Actor) {
+export async function getAdminAiCostLedger(db: DB, actor: Actor, sessionHash: string) {
   role(actor, ...AI_VIEW_ROLES);
   const byCostCenter = (
     await db.query(
       `select cost_center,
               count(*)::int as call_count,
-              coalesce(sum(cost_cents), 0)::int as known_estimated_cents,
-              count(*) filter (where cost_status = 'unknown_pending')::int as unknown_pending_count
-       from ai_invocations
+              to_json(coalesce(sum(v.cost_cents) filter (where v.cost_status='estimated' and d.id is null),0)) as known_estimated_cents,
+              count(*) filter (where v.cost_status='unknown_pending' and d.id is null)::int as unknown_pending_count
+       from ai_invocations v
+       left join ai_cost_reconciliation_adjustments d on d.reservation_id=v.reservation_id
        group by cost_center
        order by cost_center`,
     )
@@ -1617,8 +1747,8 @@ export async function getAdminAiCostLedger(db: DB, actor: Actor) {
               i.instance_key,
               i.daily_budget_cents,
               i.monthly_budget_cents,
-              coalesce(sum(case when r.period_day = CURRENT_DATE then case when r.status = 'settled' then coalesce(r.settled_cents,0) when r.status in ('reserved','unknown_pending') then r.reserved_cents else 0 end else 0 end), 0)::int as today_used_or_reserved_cents,
-              coalesce(sum(case when r.period_month = to_char(CURRENT_DATE, 'YYYY-MM') then case when r.status = 'settled' then coalesce(r.settled_cents,0) when r.status in ('reserved','unknown_pending') then r.reserved_cents else 0 end else 0 end), 0)::int as month_used_or_reserved_cents
+              to_json(coalesce(sum(case when r.period_day = CURRENT_DATE then case when r.status = 'settled' then coalesce(r.settled_cents,0) when r.status in ('reserved','unknown_pending') then r.reserved_cents else 0 end else 0 end), 0)) as today_used_or_reserved_cents,
+              to_json(coalesce(sum(case when r.period_month = to_char(CURRENT_DATE, 'YYYY-MM') then case when r.status = 'settled' then coalesce(r.settled_cents,0) when r.status in ('reserved','unknown_pending') then r.reserved_cents else 0 end else 0 end), 0)) as month_used_or_reserved_cents
        from ai_provider_instances i
        left join ai_budget_reservations r on r.instance_id = i.id
        group by r.instance_id, i.id
@@ -1626,15 +1756,26 @@ export async function getAdminAiCostLedger(db: DB, actor: Actor) {
     )
   ).rows;
 
-  const adjustments = (
-    await db.query("select * from ai_cost_reconciliation_adjustments order by created_at desc limit 100")
-  ).rows;
-
-  return {
+  const summary = {
     no_customer_surcharge: true,
     by_cost_center: byCostCenter,
     by_instance: byInstance,
-    adjustments,
     guard_export_reference: assertAiInvocationAuthorized.name,
   };
+  if (!AI_FINANCE_ROLES.some((r) => actor.roles.includes(r))) return summary;
+  try {
+    await requireStaffMfa(db, actor, sessionHash, 15);
+  } catch (error) {
+    if (error instanceof Problem && error.code === "STAFF_REAUTH_REQUIRED") {
+      return { ...summary, finance_reauth_required: true };
+    }
+    throw error;
+  }
+  const adjustments = (await db.query(
+    `select d.*, e.outcome, e.provider_line_ref
+       from ai_cost_reconciliation_adjustments d
+       left join ai_reservation_billing_evidence e on e.id=d.evidence_id
+       order by d.created_at desc limit 100`,
+  )).rows;
+  return { ...summary, adjustments, open_reservations: await openAiReservationHolds(db) };
 }
