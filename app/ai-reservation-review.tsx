@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { formatAiBillingMinor } from "./ai-billing-money";
 import { AiReservationEvidenceActions } from "./ai-reservation-evidence-actions";
 import { useState } from "react";
 import { useLocale } from "./i18n-client";
@@ -50,15 +51,15 @@ export function AiReservationReview({ ledger, returnTo }: {
             <dd><code>{String(row.instance_id)} / {String(row.job_id)}</code></dd>
             <dt>{copy("Attempt / route", "尝试 / 通道")}</dt>
             <dd>{String(row.attempt)} / {row.leg === "fallback" ? copy("Backup", "备用") : copy("Primary", "主通道")}</dd>
-            <dt>{copy("Budget period / hold (minor units)", "预算期间 / 预留额（最小币种单位）")}</dt>
-            <dd>{String(row.period_day)} / {String(row.reserved_cents)} {String(row.budget_currency ?? "—")}</dd>
+            <dt>{copy("Budget date / reserved amount", "预算日期 / 预留金额")}</dt>
+            <dd>{String(row.period_day)} / {formatAiBillingMinor(row.reserved_cents, row.budget_currency, copy)}</dd>
             {row.evidence_id && <>
               <dt>{copy("Verified statement and line", "已核实账单和明细编号")}</dt>
               <dd><code>{String(row.provider_invoice_ref ?? "—")} / {String(row.provider_line_ref ?? "—")}</code></dd>
-              <dt>{copy("Statement outcome / amount (minor units)", "账单结果 / 金额（最小币种单位）")}</dt>
+              <dt>{copy("Statement outcome / amount", "账单结果 / 金额")}</dt>
               <dd>{noCharge ? copy("Provider confirmed no charge", "供应商已确认未收费")
                 : charged ? copy("Charge recorded", "账单已记录收费") : copy("Not verified", "未核实")}
-                {row.billed_cents != null ? ` · ${row.billed_cents} ${row.currency ?? ""}` : ""}</dd>
+                {row.billed_cents != null ? <>{" · "}{formatAiBillingMinor(row.billed_cents, row.currency, copy)}</> : null}</dd>
             </>}
           </dl>
           {row.evidence_source === "manual_verified" && <p className="small">{copy("Verified independently by staff, not automatically by the provider.", "此凭证由员工独立人工复核，不是供应商自动验真。")}</p>}
@@ -100,7 +101,7 @@ export function AiReservationReview({ ledger, returnTo }: {
         <Table
           headers={[
             copy("Reservation", "预占编号"), copy("Statement and line", "账单及明细行"),
-            copy("Actual provider amount (minor units)", "供应商实账（最小币种单位）"),
+            copy("Actual provider amount", "供应商实账"),
             copy("Outcome", "核销结果"), copy("Evidence provenance", "凭证来源"), copy("Period / recorded time", "账期 / 入账时间"),
           ]}
           empty={copy("No reconciled reservation records.", "暂无已经核销的预占。")}
@@ -108,13 +109,29 @@ export function AiReservationReview({ ledger, returnTo }: {
             .map((entry: Row) => [
               <code key="reservation">{entry.reservation_id}</code>,
               <code key="invoice">{entry.provider_invoice_ref ?? "—"} / {entry.provider_line_ref ?? "—"}</code>,
-              entry.billed_cents == null ? "—" : String(entry.billed_cents) + " " + String(entry.currency ?? ""),
+              formatAiBillingMinor(entry.billed_cents, entry.currency, copy),
               entry.outcome === "confirmed_no_charge" ? copy("Released; no charge verified", "已释放；经查未收费")
                 : entry.outcome === "charged" ? copy("Charged; reconciled", "已收费；已核销")
                 : copy("Reconciled", "已核销"),
               entry.evidence_source === "manual_verified" ? copy("Independently reviewed by staff", "员工独立人工复核") : copy("Verification source not recorded", "未记录验真来源"),
               String(entry.billing_period ?? "—") + " / " + (entry.created_at ? stamp(entry.created_at) : "—"),
             ])}
+        />
+      </section>
+    )}
+    {!ledger.error && !ledger.data?.finance_reauth_required &&
+      Array.isArray(ledger.data?.superseded_submissions) && ledger.data.superseded_submissions.length > 0 && (
+      <section aria-label={copy("Manual submissions superseded by a receipt", "因收到回执而失效的人工登记")}>
+        <h3>{copy("Manual submissions superseded by a receipt", "因收到回执而失效的人工登记")}</h3>
+        <p className="muted">{copy("These submissions can no longer be approved. Use the provider receipt for any remaining billing review.", "此处登记不可再批准。若仍需费用核对，请按收到的供应商回执处理。")}</p>
+        <Table
+          headers={[copy("Reservation","预占编号"),copy("Submission","原登记"),copy("Receipt","供应商回执"),copy("Superseded at","失效时间")]}
+          rows={ledger.data.superseded_submissions.map((row: Row) => [
+            <code key="reserve">{String(row.reservation_id)}</code>,
+            <code key="submission">{String(row.submission_id)}</code>,
+            <code key="receipt">{String(row.invocation_id)}</code>,
+            row.superseded_at ? stamp(row.superseded_at) : "—",
+          ])}
         />
       </section>
     )}

@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
+import { formatAiBillingMinor } from "./ai-billing-money";
 import { Form, request, RequestError, text, type Row } from "./ui";
 
 type Copy = (english: string, chinese: string) => string;
@@ -127,7 +128,7 @@ export function AiReservationEvidenceActions({ row, copy, refreshing, reload, no
         <dt>{copy("Declared result and amount", "登记的结果及金额")}</dt>
         <dd>{pending.outcome === "confirmed_no_charge" ? copy("Provider confirmed no charge", "供应商确认未收费")
           : pending.outcome === "charged" ? copy("Provider charged this attempt", "供应商对本次尝试计费")
-          : copy("Outcome not identified", "结果未标明")}{" · "}{String(pending.billed_cents ?? "—")} {copy("US cents", "美分")}</dd>
+          : copy("Outcome not identified", "结果未标明")}{" · "}{formatAiBillingMinor(pending.billed_cents, pending.currency, copy)}</dd>
       </dl>
       {pending.can_review === true ? <Form idempotent disabled={refreshing}
         label={copy("Record independent review", "记录独立复核决定")}
