@@ -6,7 +6,10 @@ import { normalizeLocaleTag, toLegacyDbLocale } from "../packages/core/locale-co
 import { sanitizeSvgPure } from "../packages/core/svg-sanitizer-pure";
 import { EvidencePhotoEditorModal } from "./evidence-photo-editor";
 import { PaidScopeRecovery } from "./warehouse-paid-scope-recovery";
-import { inspectionFocusTarget } from "./warehouse-inspection-focus";
+import {
+  confirmedInspectionDraft, inspectionBindings, inspectionDraftReading, sameInspectionTarget,
+  type InspectionDraft, type InspectionTarget,
+} from "./warehouse-inspection-focus";
 import { OperationNotes } from "./operation-notes";
 import { PcCaptureConsole } from "./pc-capture-console";
 import { useLocale } from "./locale-context";
@@ -173,15 +176,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   const { data, error, reload } = useLoad(`/staff/inspection-tasks/${id}`);
   const storageKey = `qcw_wb_queue_${actor?.id ?? "staff"}_${id}`;
 
-  const [selectedPoint, setSelectedPoint] = useState<{ taskId: string; pointId: string; rowKey: string } | null>(null);
-  const selectedPointId = selectedPoint?.taskId === id ? selectedPoint.pointId : null;
+  const [selectedPoint, setSelectedPoint] = useState<InspectionTarget | null>(null);
   const [focusRequest, setFocusRequest] = useState<typeof selectedPoint>(null);
   const [editingEvidenceId, setEditingEvidenceId] = useState<string | null>(null);
   const [editorMediaList, setEditorMediaList] = useState<Row[]>([]);
   const [activeViewKey, setActiveViewKey] = useState<string | null>(null);
   const [centerTab, setCenterTab] = useState<"diagram" | "spec" | "reference" | "camera">("diagram");
   const [checkFilter, setCheckFilter] = useState<"all" | "pending" | "issue" | "done">("all");
-  const [draftValues, setDraftValues] = useState<Record<string, string>>({});
+  const [draftValues, setDraftValues] = useState<Record<string, InspectionDraft>>({});
   const [proofError,setProofError]=useState<{key:string;message:string}|null>(null);
   const [pendingProof,setPendingProof]=useState<string|null>(null);
   const [photoSlotError,setPhotoSlotError]=useState("");
@@ -234,6 +236,18 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   const writable = Boolean(data?.can_resume && !paidScopeBlocked && actor.roles?.includes("inspector"));
   const canStart = Boolean(data?.can_claim && actor.roles?.includes("inspector"));
 
+  useEffect(() => {
+    if (!data || data.id !== id) return;
+    setDraftValues(current => {
+      const confirmed = Object.keys(current).filter(key =>
+        confirmedInspectionDraft(current[key], data.id, data.last_sync_client_seq, pointsState));
+      if (!confirmed.length) return current;
+      const remaining = { ...current };
+      for (const key of confirmed) delete remaining[key];
+      return remaining;
+    });
+  }, [id, data, pointsState]);
+
   // A filter change mounts the input in the same commit. Never leave a
   // deferred jump armed across a task switch, read-only view or later edit.
   useLayoutEffect(() => {
@@ -241,7 +255,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
     setFocusRequest(null);
     if (!writable || focusRequest.taskId !== id || data?.id !== id) return;
     const input = rightInputRefs.current[focusRequest.rowKey];
-    if (!input?.isConnected || input.disabled || input.readOnly) return;
+    if (!input?.isConnected || input.disabled || input.readOnly ||
+        input.dataset.measurementPoint !== focusRequest.pointId) return;
     input.focus({ preventScroll: true });
     if (document.activeElement !== input) return;
     setSelectedPoint(focusRequest);
@@ -286,6 +301,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         setOfflineStore(queuedStore);
         setSaveError(say("网络或服务端暂不可用，测量草稿已暂存本地队列，联网后点击同步即可按序幂等补传。", "Connection unavailable. Sync the pending measurements in order when you are back online."));
       }
+      return nextSeq;
     },
     [data, id, reload, storageKey, writable, say],
   );
@@ -331,21 +347,33 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
       return !c.component || c.component === member.id;
     }),
   }));
+  const bindings = inspectionBindings(id, writable && data.id === id, pointsState, checkGroups);
+  const activeTarget = selectedPoint && sameInspectionTarget(selectedPoint, bindings.get(selectedPoint.rowKey))
+    ? selectedPoint : null;
+  const selectedPointId = activeTarget?.pointId;
   function focusRightCheck(point: Row | undefined, qaReturn = false) {
-    const target = inspectionFocusTarget(writable && data?.id === id, point, checkGroups);
-    if (!target) return;
+    if (!point) return;
+    const target = bindings.get(`${point.component}:${point.check_key}`);
+    if (!target || target.pointId !== point.point_id) return;
     if (qaReturn) setCheckFilter("issue");
     else if (!rightInputRefs.current[target.rowKey]) setCheckFilter("all");
-    setFocusRequest({ taskId: id, ...target });
+    setFocusRequest(target);
   }
   const translationsByResult = new Map<string, Row>();
   for (const tr of Array.isArray(data.result_translations) ? data.result_translations : []) {
     translationsByResult.set(String(tr.result_id), tr);
   }
-  const pointsStateMap = new Map<string, Row>();
-  for (const ps of pointsState) {
-    pointsStateMap.set(String(ps.check_key), ps);
-    pointsStateMap.set(String(ps.point_id), ps);
+  function draftForRow(rowKey: string) {
+    const draft = draftValues[rowKey], target = bindings.get(rowKey);
+    return (!target && !draft?.target) || sameInspectionTarget(draft?.target, target) ? draft : undefined;
+  }
+  function previewReading(point?: Row) {
+    if (!point) return null;
+    const target = bindings.get(`${point.component}:${point.check_key}`);
+    if (!target || target.pointId !== point.point_id) return null;
+    if ((draftStatuses[target.rowKey] ?? (point.result_id ? point.status : "RECORDED")) !== "RECORDED") return null;
+    const text = inspectionDraftReading(target, draftValues[target.rowKey], point.unit);
+    return text === null ? null : say(`${text}（未保存）`, `${text} (unsaved)`);
   }
 
   const currentView = diagramViews.find((v) => v.view_key === activeViewKey) ?? diagramViews[0] ?? null;
@@ -368,10 +396,12 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
   ) => {
     const rowKey = `${compId}:${chk.key}`;
     if(pendingProof===rowKey || proofError?.key===rowKey) return;
+    const initialFocus = document.activeElement;
     setSavingKey(rowKey);
     try {
       const status = draftStatuses[rowKey] ?? "RECORDED";
-      const rawVal = draftValues[rowKey];
+      const draft = draftForRow(rowKey);
+      const rawVal = draft?.value;
       const noteZh = draftNotesZh[rowKey]?.trim();
       const reason = draftReasons[rowKey]?.trim();
       const severity = draftSeverities[rowKey] || undefined;
@@ -453,11 +483,18 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
         ...(Object.keys(details).length > 0 ? { details } : {}),
       };
 
-      await persistAutosavePayload([itemPayload]);
+      const seq = await persistAutosavePayload([itemPayload]);
+      if (seq !== undefined && status === "RECORDED" && draft?.target) {
+        // Never acknowledge a newer edit typed while the request was in flight.
+        setDraftValues(current => current[rowKey] === draft
+          ? { ...current, [rowKey]: { ...draft, submitted: { seq, attempt: attemptsCount + 1 } } }
+          : current);
+      }
       // This proof belongs to the just-saved attempt (or its queued draft),
       // never to a subsequent reading, including after a targeted QA return.
       if(data.reinspection) setDraftEvidenceIds(prev=>({...prev,[rowKey]:[]}));
-      if (nextFocusKey && rightInputRefs.current[nextFocusKey]) {
+      if (nextFocusKey && document.activeElement === initialFocus &&
+          (!(initialFocus instanceof HTMLInputElement) || initialFocus.value === rawVal)) {
         rightInputRefs.current[nextFocusKey]?.focus();
       }
     } finally {
@@ -816,13 +853,15 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                       {viewPoints.map((pt: Row) => {
                         const stateRow = pointsState.find(ps => ps.point_id === pt.point_id &&
                           (!pt.check_item_code || ps.check_key === pt.check_item_code));
-                        const statusKey = String(stateRow?.tolerance_status ?? "pending");
+                        const preview = previewReading(stateRow);
+                        const statusKey = preview ? "pending" : String(stateRow?.tolerance_status ?? "pending");
                         const strokeColor = TOLERANCE_COLORS[statusKey] ?? "#64748b";
                         const isSelected = selectedPointId === pt.point_id;
                         const labelX = Number(pt.label_x ?? pt.start_x ?? 0);
                         const inward = labelX > (sanitizedView?.ok ? sanitizedView.value.width : Number(currentView.width ?? 520)) / 2;
                         const pointLabel = locale === "zh-CN" ? pt.name_zh ?? pt.name_en : pt.name_en ?? pt.name_zh;
-                        const reading = stateRow?.actual_value != null ? ` · ${stateRow.actual_value}${stateRow.unit ?? ""}` : "";
+                        const reading = preview ? ` · ${preview}`
+                          : stateRow?.actual_value != null ? ` · ${stateRow.actual_value}${stateRow.unit ?? ""}` : "";
                         return (
                           <g
                             key={String(pt.point_id)}
@@ -880,8 +919,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
 
                 {pointsState.length > 0 && (
                   <div className={layout.pointList}>
-                    {pointsState.map((ps: Row) => (
-                      <button
+                    {pointsState.map((ps: Row) => {
+                      const preview = previewReading(ps);
+                      return <button
                         key={String(ps.point_id)}
                         type="button"
                         className={selectedPointId === ps.point_id ? "button sm primary" : "button sm"}
@@ -894,11 +934,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                             : <><strong className="code">{ps.point_id}</strong> {zh ? ps.name_zh ?? ps.name_en : ps.name_en ?? ps.name_zh}</>}
                         </span>
                         <span>
-                          {say("目标", "Target")} {ps.target_value ?? say("仅实测", "Record only")} {ps.actual_value != null ? `→ ${say("实测", "Measured")} ${ps.actual_value}${ps.unit}` : say("· 待测", "· Pending")}
+                          {preview && <strong style={{ display: "block" }}>{preview}</strong>}
+                          {say("目标", "Target")} {ps.target_value ?? say("仅实测", "Record only")} {ps.actual_value != null
+                            ? `→ ${preview ? say("已存实测", "Saved reading") : say("实测", "Measured")} ${ps.actual_value}${ps.unit}`
+                            : say("· 待测", "· Pending")}
                           {ps.deviation != null ? ` (${say("偏差", "Deviation")} ${Number(ps.deviation) > 0 ? `+${ps.deviation}` : ps.deviation})` : ""}
                         </span>
-                      </button>
-                    ))}
+                      </button>;
+                    })}
                   </div>
                 )}
               </div>
@@ -1007,7 +1050,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                     key={fk}
                     type="button"
                     className={checkFilter === fk ? "button sm primary" : "button sm"}
-                    onClick={() => setCheckFilter(fk)}
+                    onClick={() => { setSelectedPoint(null); setCheckFilter(fk); }}
                   >
                     {fl}
                   </button>
@@ -1034,7 +1077,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                     const latestResult = currentAttempts.find((r: Row) => r.is_final) ?? currentAttempts.at(-1) ?? null;
                     const returned = data.reinspection?.returns?.find((entry:Row)=>entry.key===c.key);
                     const needsNewReading = Boolean(returned && !latestResult);
-                    const pointState = pointsStateMap.get(String(c.key));
+                    const pointState = pointsState.find(ps => ps.component === m.id && ps.check_key === c.key);
+                    const target = bindings.get(rowKey);
                     const tolStatus = String(pointState?.tolerance_status ?? (latestResult ? "recorded" : "pending"));
                     const isIssue = Boolean(
                       needsNewReading || pointState?.retry_required ||
@@ -1054,7 +1098,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                     const nextFocusKey = nextPending ? `${m.id}:${nextPending.key}` : null;
                     const currentStatus = draftStatuses[rowKey] ?? String(latestResult?.status ?? "RECORDED");
                     const currentVal =
-                      draftValues[rowKey] ??
+                      draftForRow(rowKey)?.value ??
                       (latestResult?.typed_value !== undefined && latestResult?.typed_value !== null ? String(latestResult.typed_value) : "");
                     const activeTranslation = latestResult ? translationsByResult.get(String(latestResult.id)) : undefined;
                     const visualCheck = typeof c.limit_en === "string";
@@ -1070,15 +1114,23 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                         style={{
                           marginBottom: 10,
                           borderLeft: `4px solid ${TOLERANCE_COLORS[tolStatus] ?? "#94a3b8"}`,
-                          background: selectedPoint?.taskId === id && selectedPoint.rowKey === rowKey ? "#eff6ff" : undefined,
+                          background: activeTarget?.rowKey === rowKey ? "#eff6ff" : undefined,
+                        }}
+                        onFocus={() => {
+                          // Includes Tab, manual entry and Enter-to-next, not just diagram clicks.
+                          setSelectedPoint(target ?? null);
+                          if (target && pointState && diagramViews.some(view => view.view_key === pointState.view_key)) {
+                            setActiveViewKey(pointState.view_key);
+                          }
                         }}
                       >
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                           <div>
                             <strong>{zh ? c.zh ?? c.label : c.label ?? c.zh}</strong>{" "}
                             {c.functional_test_group && <span className="small muted">{locale === "zh-CN" ? `测试组 ${c.functional_test_group}` : `Test group ${c.functional_test_group}`}</span>}
                             <span className="small muted code">{c.method_zh || data.reinspection ? c.unit : `(${c.key}${c.unit ? `, ${c.unit}` : ""})`}</span>
                           </div>
+                          {previewReading(pointState) && <Tag tone="yellow">{say("未保存", "Unsaved")}</Tag>}
                           <Tag tone={TOLERANCE_TAGS[tolStatus] ?? "gray"}>{formatStateLabel(tolStatus)}</Tag>
                         </div>
 
@@ -1129,18 +1181,26 @@ export function ThreeColumnInspectionWorkbench({ id, actor }: { id: string; acto
                                 aria-label={locale === "zh-CN" ? "实物观察结果" : "Observed findings"}
                                 placeholder={locale === "zh-CN" ? "记录实物观察结果及适用的比较对象" : "Describe the observation and applicable reference"}
                                 rows={3} value={currentVal}
-                                onChange={e => setDraftValues(prev => ({ ...prev, [rowKey]: e.target.value }))}
+                                onChange={e => {
+                                  const value = e.currentTarget.value;
+                                  setDraftValues(prev => ({ ...prev, [rowKey]: { value } }));
+                                }}
                               />}
                               {currentStatus === "RECORDED" && !visualCheck && (
                                 <input
                                   ref={(el) => {
                                     rightInputRefs.current[rowKey] = el;
                                   }}
+                                  data-measurement-point={target?.pointId}
+                                  aria-label={zh ? c.zh ?? c.label : c.label ?? c.zh}
                                   type={c.type === "number" ? "number" : "text"}
                                   step={c.type === "number" ? "0.1" : undefined}
                                   placeholder={c.unit ? say(`输入实测值 (${c.unit})`, `Measurement (${c.unit})`) : say("输入结果", "Enter result")}
                                   value={currentVal}
-                                  onChange={(e) => setDraftValues((prev) => ({ ...prev, [rowKey]: e.target.value }))}
+                                  onChange={e => {
+                                    const value = e.currentTarget.value;
+                                    setDraftValues(prev => ({ ...prev, [rowKey]: { value, target } }));
+                                  }}
                                   onKeyDown={(e) => {
                                     if (e.key === "Enter") {
                                       e.preventDefault();

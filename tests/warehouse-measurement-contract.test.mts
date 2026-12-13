@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inspectionFocusTarget } from "../app/warehouse-inspection-focus";
+import {
+  confirmedInspectionDraft, inspectionBindings, inspectionDraftReading, inspectionFocusTarget, sameInspectionTarget,
+} from "../app/warehouse-inspection-focus";
 import { evaluateBenchmarkMeasurement, parseMeasurementSelection } from "../packages/core/measurement-execution";
 
 test("QC-AUD-010: archived methods and asymmetric limits determine the signed deviation in the actual unit", () => {
@@ -74,4 +76,59 @@ test("H08: a read-only, unavailable or ambiguous binding cannot redirect to a si
     [other, { ...sample, member: { ...sample.member, is_reference: true } }],
     [other, { ...sample, checks: [{ key: "width", limit_en: "visual check" }] }],
   ]) assert.equal(inspectionFocusTarget(true, target, groups), null);
+});
+
+test("H08: reverse focus and camera selection match one task, component, check and diagram point", () => {
+  const groups = ["main", "sample-b"].map(id => ({ member: { id }, checks: [{ key: "width" }, { key: "length" }] }));
+  const a = { component: "main", check_key: "width", point_id: "P01" };
+  const b = { ...a, component: "sample-b", point_id: "P02" };
+  const points = [a, b];
+  const bindings = inspectionBindings("task-1", true, points, groups);
+  const first = bindings.get("main:width"), second = bindings.get("sample-b:width");
+  assert.equal(first?.pointId, "P01");
+  assert.equal(second?.pointId, "P02");
+  assert.equal(sameInspectionTarget(first, second), false);
+  assert.equal(sameInspectionTarget(first, inspectionBindings("task-1", true, [b, a], groups).get("main:width")), true);
+  for (const replacement of [
+    inspectionBindings("task-2", true, points, groups),
+    inspectionBindings("task-1", false, points, groups),
+    inspectionBindings("task-1", true, [{ ...a, point_id: "P03" }], groups),
+    inspectionBindings("task-1", true, [a, { ...a, point_id: "P04" }], groups),
+    inspectionBindings("task-1", true, [a, { ...b, point_id: "P01" }], groups),
+    inspectionBindings("task-1", true, [a, a], groups),
+  ]) assert.equal(sameInspectionTarget(first, replacement.get("main:width")), false);
+  assert.equal(sameInspectionTarget(undefined, undefined), false);
+});
+
+test("H08: only a fresh server measurement confirms a draft, not an old value, receipt or cleared field", () => {
+  const target = { taskId: "task-1", pointId: "P01", rowKey: "measurement:width", component: "measurement", checkKey: "width" };
+  const draft = { value: "54.50", target, submitted: { attempt: 2, seq: 8 } };
+  const saved = { point_id: "P01", component: "measurement", check_key: "width", status: "RECORDED",
+    actual_value: 54.5, attempt: 2, result_id: "new" };
+  assert.equal(confirmedInspectionDraft(draft, "task-1", "8", [saved]), true);
+  assert.equal(confirmedInspectionDraft(draft, "task-1", 9, [saved]), true);
+  assert.equal(confirmedInspectionDraft(draft, "task-2", 8, [saved]), false);
+  assert.equal(confirmedInspectionDraft(draft, "task-1", 7, [saved]), false);
+  assert.equal(confirmedInspectionDraft({ ...draft, submitted: undefined }, "task-1", 8, [saved]), false);
+  assert.equal(confirmedInspectionDraft({ ...draft, value: "54.6" }, "task-1", 8, [saved]), false);
+  for (const change of [
+    { attempt: 1 }, { result_id: null }, { status: "PENDING" }, { actual_value: null },
+    { component: "other" }, { point_id: "P02" }, { check_key: "length" },
+  ]) assert.equal(confirmedInspectionDraft(draft, "task-1", 8, [{ ...saved, ...change }]), false);
+  const zero = [{ ...saved, actual_value: 0 }];
+  assert.equal(confirmedInspectionDraft({ ...draft, value: "0" }, "task-1", 8, zero), true);
+  assert.equal(confirmedInspectionDraft({ ...draft, value: "" }, "task-1", 8, zero), false);
+});
+
+test("H08: preview only the bound edit, preserving typed precision, zero and a cleared draft", () => {
+  const target = { taskId: "task", pointId: "P02", rowKey: "b:width", component: "b", checkKey: "width" };
+  const draft = { target, value: "22.60" };
+  assert.equal(inspectionDraftReading(target, draft, "cm"), "22.60 cm");
+  assert.equal(inspectionDraftReading(target, { ...draft, value: "0" }, "cm"), "0 cm");
+  assert.equal(inspectionDraftReading(target, { ...draft, value: "" }, "cm"), "—");
+  assert.equal(inspectionDraftReading(target, undefined, "cm"), null);
+  assert.equal(inspectionDraftReading(undefined, draft, "cm"), null);
+  for (const mismatch of [{ taskId: "new" }, { pointId: "P03" }, { component: "a" }, { checkKey: "height" }]) {
+    assert.equal(inspectionDraftReading({ ...target, ...mismatch }, draft, "cm"), null);
+  }
 });
