@@ -1674,9 +1674,9 @@ export async function getPublicManualQuoteByToken(db: DB, rawToken: string) {
     can_decline: effectiveStatus === "sent",
     can_claim_into_order: false,
     claim_handoff_note_en:
-      "Formal quote acceptance, workspace identity claim, and order conversion open in the signed-in Workspace flow (TASK-202B). Viewing this link never creates an order or charge.",
+      "Sign in with the receiving email to review this quote and check whether you can accept it. Opening this link does not place an order or charge you.",
     claim_handoff_note_zh:
-      "正式接受报价、工作区身份认领与转单付款在登录后工作区闭环（TASK-202B）开放。仅打开此链接不会创建任何订单或扣款。",
+      "请使用接收报价的邮箱登录，核对报价并查看能否接受。仅打开链接不会下单或扣款。",
     is_formal_order: false,
     payment_required_now: false,
     currency: String(snap.currency ?? row.currency),
