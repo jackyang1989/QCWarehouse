@@ -71,6 +71,21 @@ export function writeOfflineQueue(key: string, expected: OfflineQueueStore, next
   }
 }
 
+export type UnverifiedQueueWrite = { key: string; before: OfflineQueueStore; after: OfflineQueueStore };
+
+// A failed read after setItem is not proof the write failed. Resolve only
+// these exact snapshots, without sending a command or rewriting storage.
+export function recheckOfflineWrite(key: string, write: UnverifiedQueueWrite,
+  open: () => QueueStorage = browserStorage) {
+  if (key !== write.key) return null;
+  const queue = readOfflineQueue(key, open);
+  if (!queue) return null;
+  const raw = JSON.stringify(queue);
+  if (raw === JSON.stringify(write.before)) return { queue, applied: false };
+  if (raw === JSON.stringify(write.after)) return { queue, applied: true };
+  return null;
+}
+
 function inspectionSavePath(queue: OfflineQueueStore, item: OfflineQueueItem) {
   if (!queue.pending.length) return "send";
   // Until a queued attempt is read back, another save to the same row
@@ -126,6 +141,25 @@ function samePhotos(left: unknown[], right: unknown) {
     left.every(id => typeof id === "string" && !!id) && includesFields([...left].sort(), [...right].sort());
 }
 
+// recordResults decides the winner using only the first three numeric
+// readings. Check its archived decision, never select a new final reading
+// from the fourth or subsequent submissions.
+function matchesPriorDecision(readings: ResultRow[], winner: ResultRow) {
+  const details = winner.details as ResultRow | null;
+  const threshold = details?.threshold;
+  if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold <= 0) return false;
+  const first = readings.slice().sort((a, b) => Number(a.attempt) - Number(b.attempt)).slice(0, 3);
+  const [a, b, c] = first;
+  const distance = (x: ResultRow, y: ResultRow) =>
+    Math.round(Math.abs(Number(x.typed_value) - Number(y.typed_value)) * 1e6) / 1e6;
+  const ab = distance(a, b), ac = distance(a, c), bc = distance(b, c);
+  const min = Math.min(ab, ac, bc);
+  if (details?.min_diff !== min) return false;
+  if (min <= threshold) return details.retry_required === false && winner === (ab === min || ac === min ? a : b);
+  return details.uncertain === true && details.median_selected === true &&
+    winner === first.sort((x, y) => Number(x.typed_value) - Number(y.typed_value) || Number(x.attempt) - Number(y.attempt))[1];
+}
+
 // extraWrite authenticates a cached command by actor + task path + UUID
 // and the complete parsed request hash. Its original response has
 // idempotent:false; a bare sequence replay has idempotent:true and is NOT a receipt.
@@ -162,14 +196,21 @@ export function verifiedInspectionReplay(entry: OfflineQueueItem, taskId: string
     // operator's submitted reading with the server's chosen final value.
     if (requestedFinal !== true || row.is_final !== false || row.status !== "RECORDED" ||
         typeof row.typed_value !== "number") return false;
-    const readings = family.filter(r => r.current_round !== false && r.status === "RECORDED" && typeof r.typed_value === "number");
-    const winners = readings.filter(r => r.is_final === true);
-    if (![2, 3].includes(readings.length) || winners.length !== 1 ||
+    // Task detail includes the complete attempt history. A missing row or
+    // unknown round could make a fourth reading look like a third.
+    if (family.length !== row.attempt || new Set(family.map(r => r.attempt)).size !== family.length ||
+        family.some(r => !validInspectionAttempt(r.attempt) || Number(r.attempt) > Number(row.attempt) ||
+          (task.reinspection ? typeof r.current_round !== "boolean" : r.current_round === false))) return false;
+    const current = family.filter(r => r.current_round !== false);
+    const readings = current.filter(r => r.status === "RECORDED" && typeof r.typed_value === "number");
+    const winners = current.filter(r => r.is_final === true);
+    if (readings.length < 2 || winners.length !== 1 || !readings.includes(winners[0]) ||
         new Set(readings.map(r => r.id)).size !== readings.length ||
-        new Set(readings.map(r => r.attempt)).size !== readings.length ||
-        readings.some(r => !r.id || r.task_id !== taskId || r.recorded_by !== actorId ||
-          !validInspectionAttempt(r.attempt) || Number(r.attempt) > Number(row.attempt) ||
-          r.unit !== row.unit || r.method !== row.method || (task.reinspection && r.current_round !== true))) return false;
+        readings.some(r => !r.id || !Number.isFinite(r.typed_value) || r.task_id !== taskId || r.recorded_by !== actorId ||
+          r.unit !== row.unit || r.method !== row.method)) return false;
+    // The server can move photos only among attempts in the winning trio.
+    // A later reading must retain its own complete, uniquely linked set.
+    if (readings.length > 3) return exactPhotos && matchesPriorDecision(readings, winners[0]);
     if (exactPhotos) return true;
     // Only ordinary measurements can move an entire evidence set onto
     // the unique winner. Never infer provenance from a subset or a suffix.

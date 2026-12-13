@@ -5,7 +5,7 @@ import {
 } from "../app/warehouse-inspection-focus";
 import {
   advanceInspectionQueue, correctedInspectionHead, inspectionCommand, inspectionReadbackReady, readOfflineQueue,
-  reviewableInspectionHead, saveInspectionItem, stageInspectionCorrection,
+  recheckOfflineWrite, reviewableInspectionHead, saveInspectionItem, stageInspectionCorrection,
   validInspectionAttempt, validInspectionReason, verifiedInspectionReplay, writeOfflineQueue,
   type OfflineQueueItem, type OfflineQueueStore,
 } from "../app/warehouse-inspection-queue";
@@ -387,4 +387,121 @@ test("H09: lost correction response uses the same persisted command, key and act
   cache.clear();
   assert.equal(verifiedInspectionReplay(head, "task", "inspector", task, await send(head)), false);
   assert.deepEqual(readOfflineQueue("actor-task", open), persisted);
+});
+
+test("H17: a failed local verification needs read-only reconciliation before any corrected draft can be sent", () => {
+  const key = "operator:task";
+  const original = queueItem(1, "chest");
+  original.request_id = crypto.randomUUID();
+  original.results[0].typed_value = 48.3;
+  const before = { next_seq: 3, pending: [original, queueItem(2, "sleeve")] };
+  const edit = { ...original.results[0], typed_value: 48.6, evidence_ids: ["new-photo", "detail"] };
+  const approved = correctedInspectionHead(before, original, 5, true, edit)!;
+  const after = stageInspectionCorrection(before, approved);
+  const write = { key, before, after };
+  for (const fault of ["before-read", "set", "after-read"]) {
+    let raw = JSON.stringify(before), reads = 0, writes = 0;
+    const open = () => ({
+      getItem: (k: string) => {
+        assert.equal(k, key);
+        reads++;
+        if ((fault === "before-read" && reads === 1) || (fault === "after-read" && reads === 2)) throw new Error("read failed");
+        return raw;
+      },
+      setItem: (k: string, value: string) => {
+        assert.equal(k, key);
+        if (fault === "set") throw new Error("storage full");
+        raw = value;
+        writes++;
+      },
+    });
+    assert.equal(writeOfflineQueue(key, before, after, open), false);
+    const persisted = fault === "after-read";
+    const readsBefore = reads;
+    assert.equal(recheckOfflineWrite("other:task", write, open), null);
+    assert.equal(reads, readsBefore);
+    const checked = recheckOfflineWrite(key, write, open)!;
+    assert.equal(reads, readsBefore + 1);
+    assert.equal(writes, persisted ? 1 : 0, "a local check cannot retry a write");
+    assert.equal(checked.applied, persisted);
+    assert.deepEqual(checked.queue, persisted ? after : before);
+    const [head, tail] = checked.queue.pending;
+    assert.deepEqual(tail, before.pending[1]);
+    assert.equal(correctedInspectionHead(checked.queue, original, 5, false, edit), null);
+    if (persisted) {
+      assert.equal(correctedInspectionHead(checked.queue, original, 5, true, edit), null);
+      assert.equal(head.results[0].typed_value, 48.6);
+      assert.equal(head.request_id, after.pending[0].request_id);
+      assert.equal(head.corrected_from?.results[0].typed_value, 48.3);
+      const nextEdit = { ...edit, typed_value: 48.7 };
+      const next = stageInspectionCorrection(checked.queue, correctedInspectionHead(checked.queue, head, 6, true, nextEdit)!);
+      assert.equal(next.pending[0].corrected_from?.results[0].typed_value, 48.3);
+      assert.equal(next.pending[0].results[0].typed_value, 48.7);
+    } else {
+      assert.deepEqual(correctedInspectionHead(checked.queue, original, 5, true, edit), approved);
+      assert.deepEqual(edit.evidence_ids, ["new-photo", "detail"]);
+      assert.equal(edit.typed_value, 48.6);
+    }
+    for (raw of ["{", JSON.stringify({ ...after, next_seq: 5 }), JSON.stringify(advanceInspectionQueue(after))]) {
+      assert.equal(recheckOfflineWrite(key, write, open), null);
+    }
+    assert.equal(writes, persisted ? 1 : 0);
+  }
+});
+
+test("H17: a fourth or later non-final reading requires its own receipt and photos, and the archived first-three decision", () => {
+  for (const [first, index, min, median, count] of [
+    [[50, 51, 50.1], 0, 0.1, false, 4],
+    [[50, 51, 51.1], 1, 0.1, false, 4],
+    [[50, 55, 52], 2, 2, true, 4],
+    [[50, 50.2, 50.4], 0, 0.2, false, 5],
+    [[50, 51, 50.1], 0, 0.1, false, 20],
+  ] as const) {
+    const { entry, task, receipt, photo } = retainedWinner(3);
+    entry.revision = 5;
+    entry.client_seq = count;
+    const submitted = { ...entry.results[0], attempt: count, typed_value: 50.3 };
+    entry.results = [submitted];
+    assert.equal(autosaveWorkbenchSchema.safeParse(inspectionCommand(entry)).success, true);
+    const decision = { min_diff: min, threshold: 0.5,
+      ...(median ? { uncertain: true, median_selected: true } : { retry_required: false }) };
+    const rows: Record<string, unknown>[] = Array.from({ length: count }, (_, i) => ({
+      ...submitted, id: "r" + i, task_id: "task", recorded_by: "inspector", attempt: i + 1,
+      typed_value: first[i] ?? 50.3, is_final: i === index,
+      details: i === index ? decision : submitted.details,
+      evidence_ids: i === count - 1 ? [photo] : i === index && !median ? ["old-photo"] : [],
+    }));
+    const ack = { ...receipt, last_sync_client_seq: count, task: { ...receipt.task, revision: 6 } };
+    const snapshot = { ...task, revision: 6, last_sync_client_seq: String(count), results: rows };
+    const verify = (results: typeof rows) => verifiedInspectionReplay(entry, "task", "inspector", { ...snapshot, results }, ack);
+    const changed = (which: number, patch: Record<string, unknown>) =>
+      rows.map((row, i) => i === which ? { ...row, ...patch } : row);
+    assert.equal(verify([...rows].reverse()), true);
+    assert.equal(verifiedInspectionReplay(entry, "task", "inspector", snapshot), false);
+    assert.equal(verifiedInspectionReplay(entry, "task", "inspector", snapshot, { ...ack, idempotent: true }), false);
+    assert.equal(verify(rows.slice(1)), false);
+    for (const patch of [{ current_round: false }, { task_id: "wrong" }, { recorded_by: "other" },
+      { details: null }, { details: { ...decision, min_diff: 10 } }, { evidence_ids: [photo] },
+      { details: { ...decision, ...(median ? { median_selected: false } : { retry_required: true }) } }]) {
+      assert.equal(verify(changed(index, patch)), false);
+    }
+    for (const patch of [{ current_round: false }, { recorded_by: "other" }, { typed_value: 50.2 },
+      { evidence_ids: [] }, { evidence_ids: [photo, "foreign"] }, { is_final: true }]) {
+      assert.equal(verify(changed(count - 1, patch)), false);
+    }
+    const wrongWinner = (index + 1) % 3;
+    assert.equal(verify(changed(index, { is_final: false }).map((r, i) =>
+      i === wrongWinner ? { ...r, is_final: true, details: decision } : r)), false);
+    assert.equal(verify(changed(count - 1, { evidence_ids: [] }).map((r, i) =>
+      i === index ? { ...r, evidence_ids: [photo] } : r)), false);
+    if (count === 4) {
+      const current = rows.map(r => ({ ...r, current_round: true, attempt: Number(r.attempt) + 1 }));
+      const old = { ...rows[0], current_round: false, id: "historical", is_final: true, typed_value: 100, evidence_ids: ["old"] };
+      const recheck = { ...entry, results: [{ ...submitted, attempt: 5 }] };
+      const reinspection = { ...snapshot, reinspection: {}, results: [old, ...current] };
+      assert.equal(verifiedInspectionReplay(recheck, "task", "inspector", reinspection, ack), true);
+      assert.equal(verifiedInspectionReplay(recheck, "task", "inspector", { ...reinspection,
+        results: [old, ...rows.map((r, i) => ({ ...r, attempt: i + 2 }))] }, ack), false);
+    }
+  }
 });

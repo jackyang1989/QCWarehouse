@@ -12,9 +12,9 @@ import {
 } from "./warehouse-inspection-focus";
 import {
   advanceInspectionQueue, correctedInspectionHead, inspectionCommand, inspectionReadbackReady, readOfflineQueue,
-  reviewableInspectionHead, saveInspectionItem, stageInspectionCorrection,
+  recheckOfflineWrite, reviewableInspectionHead, saveInspectionItem, stageInspectionCorrection,
   validInspectionAttempt, validInspectionReason, verifiedInspectionReplay, writeOfflineQueue,
-  type InspectionWatermark, type OfflineQueueItem, type OfflineQueueStore, type SaveReceipt,
+  type InspectionWatermark, type OfflineQueueItem, type OfflineQueueStore, type SaveReceipt, type UnverifiedQueueWrite,
 } from "./warehouse-inspection-queue";
 import { OperationNotes } from "./operation-notes";
 import { PcCaptureConsole } from "./pc-capture-console";
@@ -186,6 +186,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [offlineStore, setOfflineStore] = useState<OfflineQueueStore | null>(null);
+  const [unverifiedWrite, setUnverifiedWrite] = useState<(UnverifiedQueueWrite & { onStored?: () => void }) | null>(null);
   const [editedRows, setEditedRows] = useState<Record<string, number>>({});
   const writing = useRef(false);
   const lastAccepted = useRef<InspectionWatermark | null>(null);
@@ -266,14 +267,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
     input.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [focusRequest, id, data?.id, writable]);
 
-  const queueError = say("无法核实本机草稿队列。请勿离开，检查浏览器存储后重试。",
-    "Local drafts could not be verified. Stay here, check browser storage and retry.");
+  const queueError = say("无法核实本机草稿队列。请勿离开，检查浏览器存储后重新核对本机草稿。",
+    "Local drafts could not be verified. Stay here, check browser storage and recheck local drafts.");
   const receiptError = say("无法凭原始回执核实本次记录。请保留草稿并联系仓库主管核对任务和原件，勿重复录入。",
     "The original receipt does not verify this entry. Keep the draft and ask a supervisor to check the task and originals before re-entering it.");
   const attemptError = say("本项已达 20 次录入上限。当前草稿未丢失，请联系仓库主管核对，不要覆盖历史读数。",
     "This check reached its 20-attempt limit. Draft retained. Ask a supervisor to review; do not overwrite earlier readings.");
   const leaveError = say("当前实物仍有未保存的修改，请先保存再切换。", "Save changes to this sample before switching tasks.");
-  const switchBlocked = !!savingKey || !!pendingProof || Object.keys(editedRows).length > 0;
+  const switchBlocked = !!savingKey || !!pendingProof || !!unverifiedWrite || Object.keys(editedRows).length > 0;
   const pendingCount = offlineStore?.pending.length ?? 0;
   const waitingForReadback = refreshing || !inspectionReadbackReady(lastAccepted.current, data?.last_sync_client_seq, data?.revision);
   const readbackError = say("正在核对最新版本，本次修改仍在输入区，尚未提交或入队。请等刷新后再保存。",
@@ -327,7 +328,39 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
     return "accepted";
   }
 
-  async function persistAutosavePayload(results: Array<Record<string, unknown>>) {
+  function storeQueue(before: OfflineQueueStore, after: OfflineQueueStore, onStored?: () => void) {
+    if (writeOfflineQueue(storageKey, before, after)) return true;
+    // Do not let a stale rejection hide the route back to actual storage.
+    setUnverifiedWrite({ key: storageKey, before, after, onStored });
+    setOfflineStore(null);
+    setRejected(old => old && { ...old, confirmed: false });
+    setStatusMessage(null);
+    setSaveError(queueError);
+    return false;
+  }
+
+  function recheckLocalDrafts() {
+    if (writing.current || !actor.id || !writable || data?.id !== id) return;
+    const checked = unverifiedWrite ? recheckOfflineWrite(storageKey, unverifiedWrite) : null;
+    const queue = unverifiedWrite ? checked?.queue : readOfflineQueue(storageKey);
+    if (!queue) {
+      setSaveError(say("本机草稿无法读取或与本次写入前后均不符。输入和原件仍保留，请检查存储或联系仓库主管。",
+        "Local drafts could not be read or matched to this write. Your edits and originals remain here. Check storage or contact a supervisor."));
+      return;
+    }
+    setOfflineStore(queue);
+    setUnverifiedWrite(null);
+    setRejected(old => old?.storageKey === storageKey &&
+      JSON.stringify(old.entry) === JSON.stringify(queue.pending[0]) ? old : null);
+    if (checked?.applied) unverifiedWrite?.onStored?.();
+    setSaveError(null);
+    setStatusMessage(checked && !checked.applied
+      ? say("本机队列仍是写入前的内容。本页修改已保留，请重新确认后再操作。本次核对未发送请求。",
+        "Local drafts are unchanged. Edits remain on screen. Confirm again before retrying. This check sent no request.")
+      : say("已重新核对本机草稿。本次核对未向服务器发送请求。", "Local drafts rechecked. This check sent no server request."));
+  }
+
+  async function persistAutosavePayload(results: Array<Record<string, unknown>>, onStored: (seq: number) => void) {
     if (!data || data.id !== id || !writable || !actor.id) { setSaveError(queueError); return; }
     setSaveError(null);
     setStatusMessage(null);
@@ -338,12 +371,11 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
     const item = { client_seq: nextSeq, revision: Number(data.revision), results, created_at: new Date().toISOString(),
       request_id: queue.pending.length ? undefined : crypto.randomUUID() };
     const result = await saveInspectionItem(queue, item, sendEntry,
-      next => writeOfflineQueue(storageKey, queue, next));
+      next => storeQueue(queue, next, () => onStored(nextSeq)));
     if (result === "attempt-limit") { setSaveError(attemptError); return; }
     if (result === "storage-failed") {
       setSaveError(say("未能确认本地保存。读数和已选原件仍在此页，请勿切换，检查浏览器存储后重试。",
         "Local save failed verification. Your entry and selected originals remain on screen. Check browser storage and retry before leaving."));
-      setOfflineStore(readOfflineQueue(storageKey));
       return;
     }
     if (result === "blocked") {
@@ -357,14 +389,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
       reload();
     } else {
       setOfflineStore(result);
-      setStatusMessage(say("本次记录已保存在此浏览器，尚未同步至服务器。请联网后按序同步。",
-        "Saved in this browser only. Sync the queued entries in order when online."));
+      setStatusMessage(say("本机已保存，服务器是否接收尚未确认。请联网后按序同步。",
+        "Saved locally. Server acceptance is unconfirmed. Sync in order when online."));
     }
     return nextSeq;
   }
 
   async function flushOfflineQueue() {
-    if (!data || data.id !== id || !writable || !actor.id || writing.current) return;
+    if (!data || data.id !== id || !writable || !actor.id || writing.current || unverifiedWrite || !offlineStore) return;
     if (waitingForReadback) { setSaveError(readbackError); return; }
     writing.current = true;
     setSavingKey("queue");
@@ -376,6 +408,11 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
       let queue = readOfflineQueue(storageKey);
       setOfflineStore(queue);
       if (!queue) { setSaveError(queueError); return; }
+      if (JSON.stringify(queue) !== JSON.stringify(offlineStore)) {
+        setSaveError(say("本机队列已变化，本次未发送。请核对当前草稿后再同步。",
+          "The local queue changed. Nothing was sent. Check the current drafts before syncing."));
+        return;
+      }
       while (queue.pending.length) {
         if (queue.pending[0].results.some(row => !validInspectionAttempt(row.attempt))) {
           setSaveError(attemptError);
@@ -391,7 +428,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
           const keyed: OfflineQueueStore = { ...queue, pending: [
             { ...queue.pending[0], request_id: crypto.randomUUID() }, ...queue.pending.slice(1),
           ] };
-          if (!writeOfflineQueue(storageKey, queue, keyed)) { setSaveError(queueError); return; }
+          if (!storeQueue(queue, keyed)) return;
           queue = keyed;
           setOfflineStore(keyed);
         }
@@ -406,8 +443,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
         confirmed = true;
         lastAccepted.current = { seq: entry.client_seq, revision: entry.revision + 1 };
         const next = advanceInspectionQueue(queue);
-        if (!writeOfflineQueue(storageKey, queue, next)) {
-          setOfflineStore(readOfflineQueue(storageKey));
+        if (!storeQueue(queue, next)) {
           setSaveError(say("服务器已接收记录，但本机队列更新未核实，已停止后续同步。请检查浏览器存储后重试。",
             "The server accepted an entry, but the local queue update could not be verified. Sync stopped. Check browser storage and retry."));
           return;
@@ -485,24 +521,33 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
     if ((draftStatuses[target.rowKey] ?? (point.result_id ? point.status : "RECORDED")) !== "RECORDED") return null;
     const text = inspectionDraftReading(target, draftValues[target.rowKey], point.unit);
     if (text === null) return null;
-    return locallyQueued(target.rowKey) ? say(`${text}（本地待同步）`, `${text} (local, not synced)`)
+    return locallyQueued(target.rowKey) ? say(`${text}（本机待确认）`, `${text} (pending confirmation)`)
       : say(`${text}（未保存）`, `${text} (unsaved)`);
   }
 
-  // A 409/422 is a definite rejection. Keep the on-disk head intact until
-  // an inspector has compared it with a fresh read and the server accepts it.
+  // A correction rejected again is distinct from its original backup.
+  const head = offlineStore?.pending[0];
+  function draftSummary(label: string, row: Row, revision: number) {
+    return <p>{label}: {formatStateLabel(String(row.status ?? ""))}
+      {row.typed_value != null && ` · ${String(row.typed_value)} ${row.unit ?? ""}`}
+      {row.reason && ` · ${row.reason}`}
+      {" · "}{say("原件", "Original files")}: {row.evidence_ids?.length ?? 0}
+      {" · "}{say("草稿版本", "Draft revision")} {revision}
+    </p>;
+  }
+
   const review = rejected?.storageKey === storageKey && writable &&
-    JSON.stringify(offlineStore?.pending[0]) === JSON.stringify(rejected.entry) ? rejected : null;
-  const original: Row | undefined = review?.entry.results[0];
-  const matches = original ? checkGroups.flatMap(({ member, checks }) => checks
-    .filter(check => member.id === original.component && check.key === original.item_key)
+    JSON.stringify(head) === JSON.stringify(rejected.entry) ? rejected : null;
+  const rejectedRow: Row | undefined = review?.entry.results[0];
+  const matches = rejectedRow ? checkGroups.flatMap(({ member, checks }) => checks
+    .filter(check => member.id === rejectedRow.component && check.key === rejectedRow.item_key)
     .map(check => ({ member, check }))) : [];
   const matched = matches.length === 1 && !matches[0].member.is_reference ? matches[0] : null;
   const reviewKey = matched ? `${matched.member.id}:${matched.check.key}` : null;
   const sampleCode = matched && (matched.member.id === "main" || matched.member.id === "measurement"
     ? data.item_code : matched.member.code);
-  const reviewAttempts: Row[] = original ? (data.results ?? []).filter((row: Row) =>
-    row.component === original.component && row.item_key === original.item_key) : [];
+  const reviewAttempts: Row[] = rejectedRow ? (data.results ?? []).filter((row: Row) =>
+    row.component === rejectedRow.component && row.item_key === rejectedRow.item_key) : [];
   const canReview = !!review && !!matched && !waitingForReadback && data !== review.rejectedData &&
     reviewableInspectionHead(review.entry, {
       writable: data.assignee_id === actor.id && data.state === "IN_PROGRESS",
@@ -514,19 +559,19 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
     });
   const reviewing = canReview && review?.reviewedAt === data.revision;
   function resumeRejectedRow() {
-    if (!canReview || !review || !reviewKey || !original || !data) return;
-    const key = reviewKey, details = original.details ?? {};
+    if (!canReview || !review || !reviewKey || !rejectedRow || !data) return;
+    const key = reviewKey, details = rejectedRow.details ?? {};
     // Preserve edits made since the upload failed. A freshly opened task,
     // on the other hand, has no form state and needs all of the saved fields.
     function restore<T>(prev: Record<string, T>, saved: T): Record<string, T> {
       return editedRows[key] && Object.hasOwn(prev, key) ? prev : { ...prev, [key]: saved };
     }
     setDraftValues(prev => restore<InspectionDraft>(prev, {
-      value: String(original.typed_value ?? ""), target: bindings.get(key),
-      submitted: { seq: review.entry.client_seq, attempt: original.attempt },
+      value: String(rejectedRow.typed_value ?? ""), target: bindings.get(key),
+      submitted: { seq: review.entry.client_seq, attempt: rejectedRow.attempt },
     }));
-    setDraftStatuses(prev => restore(prev, original.status));
-    setDraftReasons(prev => restore(prev, original.reason ?? ""));
+    setDraftStatuses(prev => restore(prev, rejectedRow.status));
+    setDraftReasons(prev => restore(prev, rejectedRow.reason ?? ""));
     setDraftNotesZh(prev => restore(prev, details.note_zh ?? details.note ?? ""));
     setDraftParts(prev => restore(prev, details.part_code ?? ""));
     setDraftSeverities(prev => restore(prev, details.severity ?? ""));
@@ -537,8 +582,8 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
       label_status: details.label_transcription?.status, label_text: details.label_transcription?.text,
       ...(editedRows[key] ? prev[key] : {}),
     } }));
-    if (Array.isArray(original.evidence_ids)) {
-      setDraftEvidenceIds(prev => ({ ...prev, [key]: [...new Set([...original.evidence_ids, ...(prev[key] ?? [])])] }));
+    if (Array.isArray(rejectedRow.evidence_ids)) {
+      setDraftEvidenceIds(prev => ({ ...prev, [key]: [...new Set([...rejectedRow.evidence_ids, ...(prev[key] ?? [])])] }));
       if (proofError?.key === key) setProofError(null);
     }
     setCheckFilter("all");
@@ -546,14 +591,14 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
     setSaveError(null);
   }
 
-  async function resubmitReviewedRow(payload: Record<string, unknown>) {
-    const queue = readOfflineQueue(storageKey);
+  async function resubmitReviewedRow(payload: Record<string, unknown>, onStored: (seq: number) => void) {
+    const queue = offlineStore;
     if (!queue || !review || !reviewing || !data) { setSaveError(queueError); return; }
     const approved = correctedInspectionHead(queue, review.entry, data.revision, review.confirmed, payload);
     if (!approved) { setSaveError(receiptError); return; }
     const staged = stageInspectionCorrection(queue, approved);
-    if (!writeOfflineQueue(storageKey, queue, staged)) { setSaveError(queueError); return; }
     const entry = staged.pending[0];
+    if (!storeQueue(queue, staged, () => onStored(entry.client_seq))) return;
     setOfflineStore(staged);
     setRejected(null);
     setStatusMessage(null);
@@ -569,15 +614,15 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
     }
     if (result !== "accepted") {
       setSaveError(result === "conflict" ? receiptError : say(
-        "原始记录与修正已在本机保留，尚未核实服务器回执。请联网后同步，仍会核对本次修正。",
-        "Original and correction retained locally. Sync again when online to verify this correction."));
+        "原草稿与修正已在本机保留，服务器是否接收尚未确认。联网后可同步重发修正。",
+        "Original and correction retained locally. Server acceptance is unconfirmed. Sync when online to resend the correction."));
       return entry.client_seq; // Verified local draft, not a server acknowledgement.
     }
     lastAccepted.current = { seq: entry.client_seq, revision: entry.revision + 1 };
     const next = advanceInspectionQueue(staged);
-    if (!writeOfflineQueue(storageKey, staged, next)) {
-      setSaveError(say("服务器已接收本次修正。请检查浏览器存储并重新同步以核对回执。",
-        "Server accepted the correction. Check browser storage and sync again to verify the receipt."));
+    if (!storeQueue(staged, next)) {
+      setSaveError(say("服务器已接收本次修正。请检查浏览器存储并重新核对本机队列。",
+        "Server accepted the correction. Check browser storage and recheck the local queue."));
       reload();
       return entry.client_seq;
     }
@@ -610,6 +655,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
   ) => {
     const rowKey = `${compId}:${chk.key}`;
     if (writing.current || pendingProof === rowKey || proofError?.key === rowKey) return;
+    if (unverifiedWrite || !offlineStore) { setSaveError(queueError); return; }
     if (!validInspectionAttempt(attemptsCount + 1)) { setSaveError(attemptError); return; }
     if (review && reviewKey === rowKey && !retryRejected) {
       setSaveError(say("请先核对队首草稿，再明确确认重新提交。", "Review the blocked draft before explicitly resubmitting it."));
@@ -711,25 +757,27 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
         ...(Object.keys(details).length > 0 ? { details } : {}),
       };
 
-      const seq = retryRejected ? await resubmitReviewedRow(itemPayload) : await persistAutosavePayload([itemPayload]);
+      const markStored = (seq: number) => {
+        // Never acknowledge a newer edit made during a save or a local check.
+        setEditedRows(current => {
+          if (current[rowKey] !== editedRows[rowKey]) return current;
+          const remaining = { ...current };
+          delete remaining[rowKey];
+          return remaining;
+        });
+        if (status === "RECORDED" && draft?.target) {
+          setDraftValues(current => current[rowKey] === draft
+            ? { ...current, [rowKey]: { ...draft, submitted: { seq, attempt: attemptsCount + 1 } } }
+            : current);
+        }
+        // Proof belongs only to this saved attempt or its verified local draft.
+        if (data.reinspection) setDraftEvidenceIds(prev => ({
+          ...prev, [rowKey]: (prev[rowKey] ?? []).filter(evidence => !evidenceIds.includes(evidence)),
+        }));
+      };
+      const seq = retryRejected ? await resubmitReviewedRow(itemPayload, markStored) : await persistAutosavePayload([itemPayload], markStored);
       if (seq === undefined) return;
-      setEditedRows(current => {
-        if (current[rowKey] !== editedRows[rowKey]) return current;
-        const remaining = { ...current };
-        delete remaining[rowKey];
-        return remaining;
-      });
-      if (status === "RECORDED" && draft?.target) {
-        // Never acknowledge a newer edit typed while the request was in flight.
-        setDraftValues(current => current[rowKey] === draft
-          ? { ...current, [rowKey]: { ...draft, submitted: { seq, attempt: attemptsCount + 1 } } }
-          : current);
-      }
-      // This proof belongs to the just-saved attempt (or its queued draft),
-      // never to a subsequent reading, including after a targeted QA return.
-      if (data.reinspection) setDraftEvidenceIds(prev => ({
-        ...prev, [rowKey]: (prev[rowKey] ?? []).filter(evidence => !evidenceIds.includes(evidence)),
-      }));
+      markStored(seq);
       if (nextFocusKey && document.activeElement === initialFocus &&
           (!(initialFocus instanceof HTMLInputElement) || initialFocus.value === rawVal)) {
         rightInputRefs.current[nextFocusKey]?.focus();
@@ -1299,36 +1347,35 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
                   </button>
                 ))}
               </div>
-              {!offlineStore && writable && <div className="notice warning" role="alert">{queueError}{" "}
-                <button type="button" className="button sm" onClick={() => {
-                  setOfflineStore(actor.id ? readOfflineQueue(storageKey) : null);
-                }}>{say("重新检查", "Check again")}</button>
+              {(!offlineStore || unverifiedWrite) && writable && <div className="notice warning" role="alert">{queueError}{" "}
+                <button type="button" className="button sm" disabled={!!savingKey || !!pendingProof} onClick={recheckLocalDrafts}>
+                  {say("重新核对本机草稿（不发送）", "Recheck local drafts without sending")}
+                </button>
               </div>}
-              {pendingCount > 0 && writable && !review && (
+              {pendingCount > 0 && writable && !review && !unverifiedWrite && (
                 <Action primary run={flushOfflineQueue} disabled={savingKey !== null}>
                   {say("同步离线队列", "Sync offline records")} ({pendingCount})
                 </Action>
               )}
             </div>
 
-            {offlineStore?.pending[0]?.corrected_from && writable && <p className="notice" role="status">
-              {say("原草稿与修正均已保留。同步只核对已确认的修正，不会重发旧内容。",
-                "Original and correction retained. Sync checks the reviewed correction, never the superseded draft.")}
-            </p>}
-            {review && original && <div className="notice warning" role="alert" style={{ overflowWrap: "anywhere" }}>
+            {head?.corrected_from && writable && <div className="notice" role="status" style={{ overflowWrap: "anywhere" }}>
+              {draftSummary(say("原草稿", "Original draft"), head.corrected_from.results[0], head.corrected_from.revision)}
+              {draftSummary(review ? say("被退回的修正", "Rejected correction") : say("已核对的修正", "Reviewed correction"),
+                head.results[0], head.revision)}
+              {!review && say("同步会用同一请求标识发送已核对的修正，可能首次生效。不会另发原草稿。",
+                "Sync sends the reviewed correction with the same request ID. It may take effect for the first time. The original draft is not sent separately.")}
+            </div>}
+            {review && rejectedRow && <div className="notice warning" role="alert" style={{ overflowWrap: "anywhere" }}>
               <strong>{say("首条草稿未能同步", "First queued draft blocked")} #{review.entry.client_seq} · {review.status}</strong>
               <p>{review.error}</p>
               <p>{sampleCode && !/^[a-f0-9-]{36}$/i.test(sampleCode) ? sampleCode : say("实物待核实", "Sample not verified")}
                 {" · "}{(zh ? matched?.check.zh : matched?.check.label) ?? say("检查项待核实", "Check not verified")}
-                {" · "}{say("原尝试", "Original attempt")} #{original.attempt}
+                {" · "}{say("原尝试", "Original attempt")} #{rejectedRow.attempt}
                 {" · "}{say("当前下一次", "Next attempt")} #{reviewAttempts.length + 1}
+                {" · "}{say("当前版本", "Current revision")} {data.revision}
               </p>
-              <p>{say("原草稿", "Original draft")}: {formatStateLabel(original.status)}
-                {original.typed_value != null && ` · ${String(original.typed_value)} ${original.unit ?? ""}`}
-                {original.reason && ` · ${original.reason}`}
-                {" · "}{say("原件", "Original files")}: {original.evidence_ids?.length ?? 0}
-                {" · "}{say("草稿版本", "Draft revision")} {review.entry.revision} / {say("当前版本", "Current revision")} {data.revision}
-              </p>
+              {!review.entry.corrected_from && draftSummary(say("原草稿", "Original draft"), rejectedRow, review.entry.revision)}
               {canReview ? (
                 <button type="button" className="button sm" disabled={!!savingKey || !!pendingProof} onClick={resumeRejectedRow}>
                   {say("在原项核对并继续", "Review in the original check")}
@@ -1410,7 +1457,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
                             <span className="small muted code">{c.method_zh || data.reinspection ? c.unit : `(${c.key}${c.unit ? `, ${c.unit}` : ""})`}</span>
                           </div>
                           {previewReading(pointState) && <Tag tone="yellow">{locallyQueued(rowKey)
-                            ? say("本地待同步", "Local, not synced") : say("未保存", "Unsaved")}</Tag>}
+                            ? say("本机待确认", "Pending confirmation") : say("未保存", "Unsaved")}</Tag>}
                           <Tag tone={TOLERANCE_TAGS[tolStatus] ?? "gray"}>{formatStateLabel(tolStatus)}</Tag>
                         </div>
 
@@ -1662,7 +1709,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
                               {proofError?.key===rowKey&&<span role="alert" className="bad small">{proofError.message}</span>}
                               {reviewKey !== rowKey && <Action
                                 primary
-                                disabled={savingKey !== null || pendingProof === rowKey || proofError?.key === rowKey}
+                                disabled={!offlineStore || !!unverifiedWrite || savingKey !== null || pendingProof === rowKey || proofError?.key === rowKey}
                                 run={() => saveSingleCheck(String(m.id), c, attempts.length, nextFocusKey, currentStatus)}
                               >
                                 {savingKey === rowKey ? say("保存中…", "Saving…") : say("保存实测 (Enter)", "Save result (Enter)")}
@@ -1891,7 +1938,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
           </Panel>}
           <Panel title={say("提交复核前检查", "Ready for review?")}>
             {switchBlocked && <p role="status">{leaveError}</p>}
-            {pendingCount > 0 && <p role="status">{say("离线记录尚未同步。请先联网同步，再提交复核。", "Sync offline records before submitting for review.")}</p>}
+            {pendingCount > 0 && <p role="status">{say("本机仍有待确认记录。请先处理本机队列，再提交复核。", "Resolve pending local entries before submitting for review.")}</p>}
             {openExceptions.length > 0 && <p role="status">{say("请先处理未关闭的异常", "Resolve open exceptions before submission")}: {openExceptions.length}</p>}
             {completeness.ok && openExceptions.length === 0 && !blockReview ? (
               <div className="notice">{say("所有必测项、证据图、追加指令已读确认与阻断异常均已齐备。", "Required checks, photos and acknowledgements are complete. No blocking exceptions remain.")}</div>
