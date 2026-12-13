@@ -1,3 +1,4 @@
+import { domesticDefaults } from "./dispatch-availability";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { assertOrdinaryDispatch, bindExitToBatch, retireExitTicket, validBoundExit } from "./pre-report-exit";
@@ -209,9 +210,7 @@ function mapExitChannelToLegacyAction(
 function defaultChannelPolicy(warehouseId: string) {
   return {
     warehouse_id: warehouseId,
-    to_forwarder: true,
-    return_to_seller: true,
-    to_domestic_address: true,
+    ...domesticDefaults,
     customer_courier_pickup: false,
     forwarder_pickup: false,
     customer_self_pickup: false,
@@ -222,11 +221,14 @@ function defaultChannelPolicy(warehouseId: string) {
   };
 }
 
-async function readWarehouseChannelPolicyInternal(db: DB, warehouseId: string) {
+async function readWarehouseChannelPolicyInternal(db: DB, warehouseId: string, forNewDispatch=false) {
   const wh = (
-    await db.query<{ id: string }>(`SELECT id FROM warehouses WHERE id = $1`, [warehouseId])
+    await db.query<{ id: string; status:string; allow_dispatch:boolean }>(
+      `SELECT id,status,allow_dispatch FROM warehouses WHERE id = $1`, [warehouseId])
   ).rows[0];
   guard(wh, "NOT_FOUND", `Warehouse '${warehouseId}' not found.`, 404);
+  if(forNewDispatch)guard(wh.status==="active"&&wh.allow_dispatch,
+    "DISPATCH_CHANNEL_DISABLED","New dispatch is unavailable at this warehouse.",409);
   const row = (
     await db.query<Record<string, unknown>>(
       `SELECT warehouse_id, to_forwarder, return_to_seller, to_domestic_address,
@@ -708,7 +710,7 @@ export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, ra
     }
     await checkCurrentAddressSelection(db,orgId,input.address_book_id,input.address_snapshot_id);
   }
-  const channelPolicy = await readWarehouseChannelPolicyInternal(db, warehouseId);
+  const channelPolicy = await readWarehouseChannelPolicyInternal(db, warehouseId,true);
   const channelEnabled = Boolean(channelPolicy[input.exit_channel]);
   if (!channelEnabled) {
     throw new Problem(

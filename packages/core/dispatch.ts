@@ -1,3 +1,4 @@
+import { availableChannelsSql, itemWarehouseSql, assertNewChannel } from "./dispatch-availability";
 import { z } from "zod";
 import { assertOrdinaryDispatch, checkLegacyExits, finishLegacyExit } from "./pre-report-exit";
 import { activeDispatchBlockSql } from "./report-corrections";
@@ -25,7 +26,17 @@ export async function instruct(db:DB,actor:Actor,itemId:string,input:Instruction
   guard(!orderId || order?.id===orderId,"NOT_FOUND","Item is not in this order.",404);
   guard(!order || ["report_ready","action_pending","cancelled","closed"].includes(order.state),
     "ITEM_IN_INSPECTION","Resolve the active inspection before requesting shipment.");
-  if(["to_forwarder","to_domestic_address","return_to_seller"].includes(input.action))await assertOrdinaryDispatch(db,[itemId],"legacy");
+  if(["to_forwarder","to_domestic_address","return_to_seller"].includes(input.action)) {
+    await assertOrdinaryDispatch(db,[itemId],"legacy");
+    const availability=await one<{channels:string[]|null;has_warehouse:boolean}>(db,
+      `SELECT ${availableChannelsSql(itemWarehouseSql("sl","p"))} AS channels,
+         (sl.warehouse_id IS NOT NULL OR p.warehouse_id IS NOT NULL) has_warehouse
+       FROM packages p LEFT JOIN storage_locations sl ON sl.id=$1 WHERE p.id=$2 AND p.org_id=$3`,
+      [w.location_id,w.package_id,org]);
+    // Historical T107 items may predate warehouse identifiers. A mismatch
+    // between two known warehouses, however, must never fall back to that path.
+    if(availability.has_warehouse)assertNewChannel(availability.channels,input.action);
+  }
   const activeLock=(await db.query<{id:string}>(`select r.id from reference_reservations rr join reference_samples r on r.id=rr.reference_id
     where r.item_id=$1 and rr.released_at is null`,[itemId])).rows[0];
   if(activeLock) {
@@ -97,9 +108,9 @@ export async function instruct(db:DB,actor:Actor,itemId:string,input:Instruction
         Boolean(input.destination?.recipient?.trim() && input.destination?.phone?.trim() && input.destination?.address?.trim()),
         "DESTINATION_INCOMPLETE","Provide the recipient, phone number, and full shipping address.",422
       );
-      if(input.action==="to_forwarder") {
-        guard(Boolean(input.destination?.member_code?.trim()),"DESTINATION_INCOMPLETE","Provide your freight forwarder warehouse member/inbound code.",422);
-      }
+      guard(!/[*＊]{2,}/.test(input.destination?.phone??""),"MASKED_PHONE_NOT_DISPATCHABLE","Confirm the complete phone number.",422);
+      if(input.action==="to_forwarder"&&input.destination?.member_code!==undefined)
+        guard(input.destination.member_code.trim(),"DESTINATION_INCOMPLETE","Check the original forwarder address.",422);
     }
   }
    let storedReturnInfo:Record<string,unknown>|null=input.return_info??null;
@@ -123,8 +134,13 @@ export async function instruct(db:DB,actor:Actor,itemId:string,input:Instruction
   const out=await one(db,`insert into disposition_requests(org_id,item_id,action,destination,address_book_id,address_snapshot_id,return_info,authorization_snapshot,state,created_by)
     values($1,$2,$3,$4,$5,$6,$7,jsonb_build_object('terms_version_id',$8::uuid,'authorized_at',now()),'requested',$9)
     returning id,item_id,state,revision`,[org,itemId,input.action,storedDestination,resolvedBookId,resolvedSnapshotId,storedReturnInfo,input.terms_version_id,actor.id]);
-  if(["to_forwarder","to_domestic_address","return_to_seller"].includes(input.action))
-    await checkLegacyExits(db,{dispositions:[String(out.id)]},actor);
+  if(["to_forwarder","to_domestic_address","return_to_seller"].includes(input.action)){
+    const reviewedCount=await checkLegacyExits(db,{dispositions:[String(out.id)]},actor);
+    // Only preserve standalone fields on legacy payloads. New addresses
+    // come from a confirmed snapshot or the exact independently reviewed text.
+    if(input.action==="to_forwarder"&&!resolvedSnapshotId&&!input.destination?.member_code)
+      guard(reviewedCount===1,"DESTINATION_INCOMPLETE","Choose a confirmed or approved forwarder address.",422);
+  }
   if(resolvedSnapshotId) {
     await recordAddressUsage(db,{
       orgId:org,
@@ -606,9 +622,9 @@ export async function amendDispatchBatch(
         Boolean(input.destination.recipient?.trim() && input.destination.phone?.trim() && input.destination.address?.trim()),
         "DESTINATION_INCOMPLETE","Provide the recipient, phone number, and full shipping address.",422
       );
-      if(b.action==="to_forwarder") {
-        guard(Boolean(input.destination.member_code?.trim()),"DESTINATION_INCOMPLETE","Provide your freight forwarder warehouse member code.",422);
-      }
+      guard(!/[*＊]{2,}/.test(input.destination.phone),"MASKED_PHONE_NOT_DISPATCHABLE","Confirm the complete phone number.",422);
+      if(b.action==="to_forwarder"&&input.destination.member_code!==undefined)
+        guard(input.destination.member_code.trim(),"DESTINATION_INCOMPLETE","Check the original forwarder address.",422);
     }
   }
 
@@ -707,7 +723,12 @@ export async function amendDispatchBatch(
      where id=$1`,
     [id,nextDestination,nextSnapshotId,nextState,nextRev]
   );
-  if(!job && nextDestination)await checkLegacyExits(db,{batch:id},actor);
+  if(!job && nextDestination) {
+    const reviewedCount=await checkLegacyExits(db,{batch:id},actor);
+    if(b.action==="to_forwarder"&&!nextSnapshotId&&!input.destination?.member_code)
+      guard(reviewedCount>0&&reviewedCount===remainingUnshipped.length,"DESTINATION_INCOMPLETE",
+        "Use a confirmed forwarder address or renew the affected approvals.",422);
+  }
   if(nextSnapshotId) {
     await recordAddressUsage(db,{
       orgId:org,

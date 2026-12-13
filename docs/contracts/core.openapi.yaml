@@ -1273,6 +1273,7 @@ paths:
                       type: string
                       minLength: 1
                     member_code:
+                      description: 仅兼容原集运快照；新申请按已核准的原文核对收件人和地址，不要求独立编号。
                       type: string
                       minLength: 1
                   required:
@@ -1325,15 +1326,6 @@ paths:
                 then:
                   required:
                   - return_info
-              - if:
-                  properties:
-                    action:
-                      const: to_forwarder
-                then:
-                  properties:
-                    destination:
-                      required:
-                      - member_code
   /dispatch-batches:
     post:
       operationId: planBatch
@@ -2144,6 +2136,7 @@ paths:
                       type: string
                       minLength: 1
                     member_code:
+                      description: 仅兼容原集运快照；新申请按已核准的原文核对收件人和地址，不要求独立编号。
                       type: string
                       minLength: 1
                   required:
@@ -2196,15 +2189,6 @@ paths:
                 then:
                   required:
                   - return_info
-              - if:
-                  properties:
-                    action:
-                      const: to_forwarder
-                then:
-                  properties:
-                    destination:
-                      required:
-                      - member_code
   /me/billing:
     get:
       operationId: billing

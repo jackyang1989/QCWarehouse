@@ -1,3 +1,4 @@
+import { availableChannelsSql } from "./dispatch-availability";
 import { z } from "zod";
 import type { DB } from "../db";
 import { frozenVideoReceivingRoute, type VideoReceivingRoute } from "./commercial-video";
@@ -918,12 +919,14 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
   const exitRequests = (
     await db.query<Record<string, any>>(
       `SELECT r.id,r.reason,r.exit_action,r.customer_note,r.review_note,r.created_at,r.reviewed_at,
-          r.destination_snapshot,s.item_ids,s.return_deadline_at,s.fee_obligations,
+          r.destination_snapshot,r.seller_identity,s.item_ids,s.return_deadline_at,s.fee_obligations,
+          ${availableChannelsSql("s.warehouse_id")} AS enabled_dispatch_channels,
           r.created_by=$3 AS can_withdraw,
           ARRAY(SELECT e->>'code' FROM jsonb_array_elements(s.unit_evidence) e) AS item_codes,
           coalesce(d.batch_id,legacy.batch_id) batch_id,CASE WHEN x.request_id IS NOT NULL THEN 'withdrawn'
             WHEN legacy.superseded THEN 'superseded'
             WHEN legacy.state='cancelled' THEN 'cancelled'
+            WHEN legacy.state='requested' AND legacy.batch_id IS NULL THEN 'awaiting_combination'
             WHEN legacy.state='requested' THEN 'packing'
             WHEN EXISTS(SELECT FROM pre_report_exit_dispatches n WHERE n.batch_id=d.batch_id AND n.revision>d.revision) THEN 'superseded'
             WHEN b.state='cancelled' THEN 'cancelled'
@@ -1018,8 +1021,8 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
     unlinked_parcels: unlinkedParcels,
     pending_attribution_requests: pendingAttributions,
     exit_requests: exitRequests,
-    exit_units: exitUnits.map(({item_id,code,package_code,declared_deadline,reason_keys})=>({
-      item_id,code,package_code,declared_deadline,reason_keys,
+    exit_units: exitUnits.map(({item_id,code,package_code,declared_deadline,reason_keys,enabled_dispatch_channels})=>({
+      item_id,code,package_code,declared_deadline,reason_keys,enabled_dispatch_channels,
     })),
     exit_fees: await exitFees(db,orgId,order.id,exitUnits.map(u=>u.item_id)),
     preferences: {
@@ -1877,6 +1880,11 @@ async function createPreReportExitRequestInternal(
     );
   }
 
+  if(destination){
+    guard(!/[*＊]{2,}/.test(String(destination.phone??"")),"MASKED_PHONE_NOT_DISPATCHABLE","Confirm the complete phone number.",422);
+    guard(destination.member_code===undefined||String(destination.member_code).trim(),
+      "DESTINATION_INCOMPLETE","Confirm the full original destination.",422);
+  }
   const exitId = uuid();
   const ticketId = uuid();
   const ticketNo = code("EXIT-");
@@ -1929,7 +1937,7 @@ async function createPreReportExitRequestInternal(
     ],
   );
   if(input.item_ids)await recordExitScope(db,{
-    id:exitId,org_id:orgId,order_id:orderId,reason:input.reason,
+    id:exitId,org_id:orgId,order_id:orderId,reason:input.reason,exit_action:input.exit_action,
     package_id:input.package_id,advice_id:input.advice_id,service_group_ids:refs.groupIds,
   },input.item_ids,input.return_deadline_at);
   await audit(db, actor, "send_items.pre_report_exit_requested", "pre_report_exit_requests", exitId, {

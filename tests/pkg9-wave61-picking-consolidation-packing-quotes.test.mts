@@ -1129,6 +1129,66 @@ test("T61-5: DB 55000 triggers, warehouse/tenant isolation, route & adminTabs pa
   );
 });
 
+test("RUX07: disabled warehouse route refuses new approval and both bindings, not a previously bound disposition", async()=>{
+  const {reviewedDisposition}=await import("../app/customer-delivery-options");
+  const order=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:1,
+    orderState:"cancelled",locationId:locA1Id,warehouseId:wh1Id,tag:"INLINE"});
+  const path="/orders/"+order.orderId+"/send-items";
+  const switchRoute=async(enabled:boolean)=>{
+    const result=await whAdmin1.client.fetch("/staff/warehouses/"+wh1Id+"/dispatch-channels",
+      {to_forwarder:enabled,reason:"Verify approved early-exit forwarder eligibility"},"PUT",200);
+    assert.equal(result.body.to_forwarder,enabled);
+  };
+  const destination={recipient:"中转仓 J00958",phone:"13800001111",address:"深圳市宝安区转运路26号 A栋"};
+  const request={item_ids:order.itemIds,reason:"cancelled_before_inspection",exit_action:"to_forwarder",destination,
+    customer_note:"I confirmed the inline address and third-party parcel acceptance."};
+  const submit=path+"/exit-request";
+  const read=async()=>(await custA.client.fetch(path)).body;
+  const termsId=(await custA.client.fetch("/public/terms")).body.terms.find((t:{kind:string})=>t.kind==="terms").id;
+  try{
+    await switchRoute(false);
+    const unavailable=(await read()).exit_units[0];
+    assert.deepEqual(unavailable.enabled_dispatch_channels,["return_to_seller","to_domestic_address"]);
+    const detail=(await custA.client.fetch("/orders/"+order.orderId)).body.items[0];
+    assert.deepEqual(detail.enabled_dispatch_channels,unavailable.enabled_dispatch_channels);
+    const inventory=(await custA.client.fetch("/me/inventory?filter=in_warehouse")).body.rows;
+    assert.deepEqual(inventory.find((w:{item_id:string})=>w.item_id===order.itemIds[0]).enabled_dispatch_channels,
+      unavailable.enabled_dispatch_channels);
+    assert.equal((await custA.client.fetch(submit,request,"POST",409)).body.error.code,"DISPATCH_CHANNEL_DISABLED");
+    assert.equal((await read()).exit_requests.length,0);
+    await switchRoute(true);
+    const {id}=(await custA.client.fetch(submit,request,"POST",201)).body;
+    await whAdmin1.client.fetch("/staff/exit-requests/"+id+"/review",
+      {decision:"approve",note:"Confirmed receipt, single item and exact forwarder address."});
+    const approved=(await read()).exit_requests[0];
+    const payload=reviewedDisposition(approved,order.orderId,termsId);
+    assert(payload&&"destination" in payload);
+    assert.deepEqual(payload.destination,destination);
+    const {order_id,...instruction}=payload;
+    const route="/orders/"+order_id+"/dispositions";
+    await switchRoute(false);
+    assert.equal(reviewedDisposition((await read()).exit_requests[0],order.orderId,termsId),null);
+    const rejected=await custA.client.fetch(route,instruction,"POST",409);
+    assert.equal(rejected.body.error.code,"DISPATCH_CHANNEL_DISABLED");
+    const blocked=await custA.client.fetch("/me/dispatch/consolidate",{item_ids:order.itemIds,exit_request_id:id,
+      pre_report_exit_reason:request.reason,exit_channel:"to_forwarder",destination},"POST",409);
+    assert.equal(blocked.body.error.code,"DISPATCH_CHANNEL_DISABLED");
+    await switchRoute(true);
+    const wrong=await custA.client.fetch(route,{...instruction,destination:{...destination,recipient:"中转仓"}},"POST",409);
+    assert.equal(wrong.body.error.code,"PRE_REPORT_EXIT_INVALID");
+    assert.equal((await pool.query("SELECT FROM disposition_requests WHERE item_id=$1",[order.itemIds[0]])).rowCount,0);
+    const saved=(await custA.client.fetch(route,instruction,"POST",201)).body;
+    assert.equal((await read()).exit_requests[0].status,"awaiting_combination");
+    await switchRoute(false);
+    const combined=(await custA.client.fetch("/dispatch-batches",{disposition_ids:[saved.id]},"POST",201)).body;
+    assert.deepEqual((await custA.client.fetch("/dispatch-batches/"+combined.batch_id)).body.destination_snapshot,destination);
+    await custA.client.fetch("/me/dispositions/"+saved.id+"/cancel",{});
+    assert.equal((await read()).exit_requests[0].status,"cancelled");
+  }finally{
+    await switchRoute(true);
+  }
+});
+
 test("RUX07: cancellation preserves single-item starts and comparison results after VOID; untouched peer remains eligible",async()=>{
   const {orderId,lineId,itemIds}=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:4,
     orderState:"inspecting",locationId:locA1Id,warehouseId:wh1Id,tag:"VOID"});

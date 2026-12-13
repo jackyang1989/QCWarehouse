@@ -1,3 +1,4 @@
+import { availableChannelsSql, itemWarehouseSql } from "./dispatch-availability";
 import { auditedReceiptOrderSql } from "./pre-report-exit";
 import { projectInstructionHolds } from "./instruction-delta";
 import type { DB } from "../db";
@@ -48,6 +49,26 @@ const referenceLocationCode=`case when r.state='active' and sl.zone='reference' 
 export async function items(db:DB,actor:Actor,options?:{page:number;filter:keyof typeof itemFilters;code?:string}) {
   return (await db.query(`select w.id item_id,w.code,w.custody_state,w.revision,w.identity_state,w.condition_state,w.storage_until,w.received_at,
     ${customerItemHandlingHoldSql} handling_hold,${itemInspectionStageSql} inspection_stage,
+    ${availableChannelsSql(itemWarehouseSql("sl","p"))} AS enabled_dispatch_channels,
+    -- Historical T107: a verified original parcel can still request a
+    -- single return for manual review. This is *not* a channel grant or
+    -- release; the shipment still needs the full custody/fee proof.
+    CASE WHEN sl.warehouse_id IS NULL AND p.warehouse_id IS NULL AND w.identity_state='pending'
+      AND w.commission_state='uncommissioned' AND w.item_kind='physical_unit' AND w.service_group_id IS NULL
+      AND w.condition_state IN ('unchecked','good') AND sl.zone NOT IN ('quarantine','unmatched')
+      AND p.state IN ('checked_in','stored') AND p.received_at<=w.received_at
+      AND NOT EXISTS (SELECT FROM order_line_item_links h WHERE h.item_id=w.id)
+      THEN EXISTS (SELECT FROM package_advices own WHERE own.id=p.advice_id AND own.org_id=w.org_id AND own.user_id=$5
+          AND (EXISTS (SELECT FROM audit_events ev WHERE ev.entity_id=own.id AND ev.actor_type='customer'
+            AND ev.actor_id=own.user_id AND ev.action='advise_parcel' AND ev.at<=p.received_at)
+            OR EXISTS (SELECT FROM package_claims c WHERE c.package_id=p.id AND c.applicant_id=own.user_id
+              AND c.state='approved' AND c.reviewed_by IS NOT NULL AND c.decided_at<=now() AND cardinality(c.evidence_ids)>0))
+          AND EXISTS(SELECT FROM audit_events ev WHERE ev.entity_id=p.id AND ev.action='physical_check_in'
+            AND ev.actor_type='staff' AND ev.actor_id=p.received_by)
+          AND EXISTS(SELECT FROM storage_events se JOIN audit_events ev ON ev.actor_id=se.operator_id
+            WHERE se.item_id=w.id AND se.action='intake' AND ev.entity_id=p.id AND ev.action='intake_items'
+              AND ev.actor_type='staff' AND ev.after->>'intake_batch_id'=w.intake_batch_id::text))
+      ELSE false END AS original_return_review_available,
     p.code package_code,p.advice_id inbound_advice_id,
     (select t.tracking_norm from tracking_records t where t.package_id=p.id and t.direction='inbound' and t.closed_at is null order by t.generation desc limit 1) inbound_tracking_norm,
     (select max(sp.ends_at) from storage_periods sp where sp.item_id=w.id) paid_storage_until,
@@ -99,7 +120,7 @@ export async function items(db:DB,actor:Actor,options?:{page:number;filter:keyof
     where w.org_id=$1 and w.parent_item_id is null and ($2::text is null or replace(upper(w.code),'-','')=replace(upper($2),'-',''))
       and (${itemFilters[options?.filter??"all"]})
     order by w.received_at desc,w.id desc limit $3 offset $4`,[
-      organization(actor),options?.code??null,options?21:400,options?(options.page-1)*20:0,
+      organization(actor),options?.code??null,options?21:400,options?(options.page-1)*20:0,actor.id,
     ])).rows.map(w=>({
       ...w,allowed_actions:["stored","received"].includes(w.custody_state)&&!w.handling_hold&&!( !w.order_id && w.identity_state==="pending" && Array.isArray(w.pending_order_numbers) && w.pending_order_numbers.length>0 )?["request_disposition"]:[],
     }));

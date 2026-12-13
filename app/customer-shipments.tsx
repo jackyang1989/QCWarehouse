@@ -1,6 +1,8 @@
 "use client";
 
 import Link from "next/link";
+import {deliveryNotes,SellerReturnInputs} from "./seller-return-inputs";
+import {commonChannels} from "./customer-delivery-options";
 import { useState } from "react";
 import { localizeErrorCode } from "../packages/core/i18n/messages";
 import { useLocale } from "./i18n-client";
@@ -47,7 +49,7 @@ const destinationTypes={
 type DispatchRoute=keyof typeof destinationTypes;
 const inventoryPath=(page:number)=>"/me/inventory?filter=in_warehouse&page="+page;
 const initialDelivery={route:"" as DispatchRoute|"",book:"",snapshot:"",prepaid:false,carrier:"",waybill:"",reference:"",deadline:"",note:""};
-type DispatchChoice={id:string;code:string;order:string;page:number;revision:number};
+type DispatchChoice={enabled_dispatch_channels:string[]|null;id:string;code:string;order:string;page:number;revision:number};
 type ShipmentReceipt={id:string;code:string;prepaid:boolean};
 type Submission={key:string;body:{item_ids:string[];address_book_id:string;address_snapshot_id:string;exit_channel:DispatchRoute;
   customer_note?:string;prepaid_label_info?:{carrier_code:string;waybill_no:string;return_deadline_at:string;seller_return_ref?:string}}};
@@ -71,51 +73,12 @@ function matchesDestination(a:Row,route:DispatchRoute|"") {
   return !!route&&a.status==="active"&&a.address_type===destinationTypes[route]&&a.market_scope==="cn_mainland"&&
     a.domestic_deliverable===true&&!!a.id&&!!a.latest_snapshot_id;
 }
-// Use the offset at the seller's actual deadline, not today's offset. Reject
-// nonexistent wall times and repeated local times instead of guessing one.
-function deadlineWithOffset(value:string) {
-  if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(value))return null;
-  const date=new Date(value);
-  const two=(v:number)=>String(v).padStart(2,"0");
-  const wall=(d:Date)=>`${d.getFullYear()}-${two(d.getMonth()+1)}-${two(d.getDate())}T${two(d.getHours())}:${two(d.getMinutes())}`;
-  if(!Number.isFinite(date.getTime())||wall(date)!==value)return null;
-  const tomorrow=new Date(date);
-  tomorrow.setDate(date.getDate()+1);
-  const overlap=tomorrow.getTimezoneOffset()-date.getTimezoneOffset();
-  if(overlap>0&&wall(new Date(date.getTime()+overlap*60000))===value)return null;
-  const offset=-date.getTimezoneOffset(),minutes=Math.abs(offset);
-  return `${value}:00${offset<0?"-":"+"}${two(Math.floor(minutes/60))}:${two(minutes%60)}`;
-}
-
 function buildSubmission(key:string,items:DispatchChoice[],draft:typeof initialDelivery,l:Copy):Submission {
-  const {route,book,snapshot,prepaid}=draft;
+  const {route,book,snapshot}=draft;
   if(!route||!book||!snapshot||!items.length||items.length>100||new Set(items.map(i=>i.id)).size!==items.length)
     throw new Error(l("请核对实物、寄送方式和地址。","Check the items, shipping method and address."));
   const body:Submission["body"]={item_ids:items.map(i=>i.id),exit_channel:route,address_book_id:book,address_snapshot_id:snapshot};
-  const notes:string[]=[];
-  if(route==="return_to_seller") {
-    const carrier=draft.carrier.trim(),waybill=draft.waybill.trim(),ref=draft.reference.trim();
-    const deadline=deadlineWithOffset(draft.deadline);
-    if((draft.deadline||prepaid)&&!deadline)
-      throw new Error(l("请填写卖家确认的、在本地时区唯一有效的截止时间。","Enter the seller's confirmed deadline as an unambiguous local time."));
-    if(deadline&&Date.parse(deadline)<=Date.now())
-      throw new Error(l("退货截止时间已过，请先向卖家确认延期。","The return deadline has passed. Ask the seller for an extension first."));
-    if(prepaid) {
-      if(!carrier||waybill.length<3||!deadline)
-        throw new Error(l("请填写预付面单的承运商代码、运单号和退货截止时间。","Enter the prepaid carrier code, waybill number and return deadline."));
-      body.prepaid_label_info={carrier_code:carrier,waybill_no:waybill,return_deadline_at:deadline,...(ref?{seller_return_ref:ref}:{})};
-    } else {
-      // Ordinary returns have no prepaid label. Keep explicit instructions in
-      // the supported customer note, not a synthetic waybill or verified flag.
-      if(ref)notes.push("退货编号 / Return reference: "+ref);
-      if(carrier)notes.push("指定承运商 / Carrier: "+carrier);
-      if(deadline)notes.push("退货截止 / Deadline: "+deadline);
-    }
-  }
-  if(draft.note.trim())notes.push(draft.note.trim());
-  const note=notes.join("\n");
-  if(note.length>600)throw new Error(l("退货说明与备注合计不能超过 600 个字符，请缩短后重试。","Return details and notes must fit within 600 characters. Shorten the note and try again."));
-  if(note)body.customer_note=note;
+  Object.assign(body,deliveryNotes(draft,route==="return_to_seller",l));
   return {key,body};
 }
 function shipmentRequestError(error:unknown,locale:"zh-CN"|"en-US",l:Copy) {
@@ -143,11 +106,12 @@ function ShipmentRequest({accepted}:{accepted:(receipt:ShipmentReceipt)=>void}) 
   const [unresolved,setUnresolved]=useState<Submission|null>(null);
   const inventory=useLoad(inventoryPath(page));
   const addresses=useLoad("/me/addresses");
-  const seller=draft.route==="return_to_seller";
-  const carriers=useLoad(seller?"/carriers":null);
+  const methods=commonChannels(chosen);
+  const activeRoute=(methods.includes(draft.route)?draft.route:"");
+  const seller=activeRoute==="return_to_seller";
   const items:Row[]=inventory.error||inventory.denied?[]:inventory.data?.rows??[];
   const books:Row[]=addresses.error||addresses.denied?[]:addresses.data?.items??[];
-  const addressesForRoute=books.filter(a=>matchesDestination(a,draft.route));
+  const addressesForRoute=books.filter(a=>matchesDestination(a,activeRoute));
   const destination=addressesForRoute.find(a=>a.id===draft.book&&a.latest_snapshot_id===draft.snapshot);
   const failed=!!(inventory.error||addresses.error||inventory.denied||addresses.denied);
   const loading=inventory.refreshing||addresses.refreshing;
@@ -189,7 +153,7 @@ function ShipmentRequest({accepted}:{accepted:(receipt:ShipmentReceipt)=>void}) 
           throw new Error(l("地址已变更或停用，尚未提交。请重新选择当前地址。","The address changed or is inactive. Nothing submitted. Select the current address."));
         }
         if(!chosen.every(i=>freshItems.some(r=>r.item_id===i.id&&r.code===i.code&&r.order_no===i.order&&
-          r.revision===i.revision&&!dispatchBlock(r,l)))) {
+          r.revision===i.revision&&!dispatchBlock(r,l)&&commonChannels([r]).includes(draft.route)))) {
           inventory.reload();setConfirmed(false);
           throw new Error(l("库存或出库资格有变化，尚未提交。请移除并重新选择相关实物。","Inventory or eligibility changed. Nothing submitted. Remove and reselect the affected items."));
         }
@@ -239,7 +203,9 @@ function ShipmentRequest({accepted}:{accepted:(receipt:ShipmentReceipt)=>void}) 
                       disabled={!selected&&(!!block||chosen.length>=100)} onChange={e=>{
                         if(!e.target.checked)return remove(row.item_id);
                         if(block||selected||chosen.length>=100)return;
-                        setChosen(prev=>[...prev,{id:row.item_id,code:row.code,order:row.order_no,page,revision:row.revision}]);change();
+                        const next=[...chosen,{id:row.item_id,code:row.code,order:row.order_no,page,revision:row.revision,
+                          enabled_dispatch_channels:row.enabled_dispatch_channels}];
+                        setChosen(next);change(commonChannels(next).includes(draft.route)?{}:{...initialDelivery,note:draft.note});
                       }}/>
                     <span><strong>{row.code}</strong> · {row.order_no??l("未关联订单","No order")}</span>
                   </label>
@@ -256,14 +222,15 @@ function ShipmentRequest({accepted}:{accepted:(receipt:ShipmentReceipt)=>void}) 
           <section className="stack">
             <h3>{l("2. 选择寄送方式和地址","2. Choose shipping and address")}</h3>
             <label>{l("寄送方式","Shipping method")}
-              <select name="exit_channel" value={draft.route} onChange={e=>change({...initialDelivery,route:e.target.value as DispatchRoute|"",note:draft.note})}>
+              <select name="exit_channel" value={activeRoute} onChange={e=>change({...initialDelivery,route:e.target.value as DispatchRoute|"",note:draft.note})}>
                 <option value="">{l("请选择寄送方式","Select a method")}</option>
-                {Object.keys(destinationTypes).map(k=><option key={k} value={k}>{l(...channels[k])}</option>)}
+                {methods.map(k=><option key={k} value={k}>{l(...channels[k])}</option>)}
               </select>
             </label>
+            {chosen.length>0&&!methods.length&&<p className="notice">{l("所选实物没有共同可用的寄送方式，请核实收货仓或分开选择。","No shared shipping option. Check the warehouse or select items separately.")}</p>}
             {addresses.error||addresses.denied?<ErrorBlock error={l("无法读取地址簿，请刷新后重试。","Could not load addresses. Refresh and try again.")}/>:
               addresses.refreshing?<p role="status">{l("正在读取地址簿…","Loading addresses…")}</p>:
-              draft.route&&<><label>{seller?l("商家退货地址","Seller return address"):l("收件地址","Destination")}
+              activeRoute&&<><label>{seller?l("商家退货地址","Seller return address"):l("收件地址","Destination")}
                 <select name="address_book_id" value={destination?.id??""} onChange={e=>{
                   const selected=addressesForRoute.find(a=>a.id===e.target.value);
                   change({book:selected?.id??"",snapshot:selected?.latest_snapshot_id??""});
@@ -276,31 +243,7 @@ function ShipmentRequest({accepted}:{accepted:(receipt:ShipmentReceipt)=>void}) 
                 !addressesForRoute.length&&<p>{l("没有可用的同类型大陆地址，请先在地址簿添加并确认。","Add and confirm a matching mainland China address in your address book.")}</p>}</>}
             <Link href="/addresses">{l("管理地址簿","Manage addresses")}</Link>
 
-            {seller&&<>
-              <p className="small">{l("请先与卖家确认退货和退款条件，仓库只负责寄回实物。","Arrange returns and refunds with the seller. The warehouse only ships the items back.")}</p>
-              <label>{l("退货申请或卖家订单号","Return reference or seller order number")}
-                <input name="seller_return_ref" maxLength={120} value={draft.reference} onChange={e=>change({reference:e.target.value})}/></label>
-              <label className="check"><input type="checkbox" name="seller_prepaid" checked={draft.prepaid}
-                onChange={e=>change({prepaid:e.target.checked,waybill:""})}/>
-                {l("卖家已提供预付面单","Seller supplied a prepaid label")}</label>
-              <label>{l("指定承运商代码","Requested carrier code")}
-                <input name="carrier_code" list="shipment-carriers" maxLength={40} required={draft.prepaid}
-                  value={draft.carrier} onChange={e=>change({carrier:e.target.value})}/></label>
-              <datalist id="shipment-carriers">{(carriers.data?.carriers??[]).map((c:Row)=>
-                <option key={c.code} value={c.code}>{c.labels?.[locale]??l(c.name_zh,c.name_en)??c.code}</option>)}</datalist>
-              {draft.prepaid&&<>
-                <label>{l("预付面单运单号","Prepaid waybill number")}
-                  <input name="waybill_no" minLength={3} maxLength={80} required value={draft.waybill} onChange={e=>change({waybill:e.target.value})}/></label>
-                <p className="small">{l("须填写面单承运商、运单号和卖家截止时间。面单须经仓库核验，不代表已免除其他费用。",
-                  "Carrier, waybill and seller deadline are required. The warehouse verifies the label; other charges may still apply.")}</p>
-              </>}
-              <label>{l("退货截止时间（浏览器本地时区）","Return deadline (browser local time)")}
-                <input type="datetime-local" name="return_deadline_at" required={draft.prepaid} value={draft.deadline}
-                  onChange={e=>change({deadline:e.target.value})}/></label>
-              {draft.deadline&&<small>{deadlineWithOffset(draft.deadline)??l("请核对本地时间。","Check the local time.")}</small>}
-              {!draft.prepaid&&<small className="muted">{l("退货编号、指定承运商和截止时间会随备注交给仓库，不代表自动预约或保证按期交寄。",
-                "Return details go to the warehouse as instructions. They do not schedule or guarantee handover by the deadline.")}</small>}
-            </>}
+            {seller&&<SellerReturnInputs draft={draft} change={change}/>}
             <label>{l("商品要求和客户备注（选填）","Item instructions and customer note (optional)")}
               <textarea name="customer_note" maxLength={600} value={draft.note} onChange={e=>change({note:e.target.value})}/></label>
             <h3>{l("3. 确认申请","3. Confirm the request")}</h3>

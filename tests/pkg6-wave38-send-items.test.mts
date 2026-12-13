@@ -1087,6 +1087,10 @@ test("T38-5: Unclaimed parcel self-claim anti-duplicate/anti-conflict + R07 cont
   const scoped={item_ids:[unit],reason:"wrong_item",exit_action:"forward_domestic",customer_note:"Forward the confirmed wrong item",
     destination:{recipient:"Forwarder Hub A",phone:"13800001234",address:"Shenzhen Baoan District Forwarder Bay 9"}};
   const create=`/orders/${ordA.orderId}/send-items/exit-request`;
+  // A real warehouse with allow_dispatch=false cannot inherit open domestic defaults.
+  assert.equal(options[0].enabled_dispatch_channels,null);
+  assert.equal((await clientA.fetch(create,scoped,"POST",409)).body.error.code,"DISPATCH_CHANNEL_DISABLED");
+  await pool.query("UPDATE warehouses SET allow_dispatch=true WHERE id=$1 AND status='active'",[wh]);
   const withdrawn=(await clientA.fetch(create,scoped,"POST",201)).body;
   await clientB.fetch(`/me/exit-requests/${withdrawn.id}/withdraw`,{reason:"Wrong customer."},"POST",404);
   await clientA.fetch(`/me/exit-requests/${withdrawn.id}/withdraw`,{reason:"Need to correct address."});

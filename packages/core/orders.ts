@@ -1,3 +1,4 @@
+import { availableChannelsSql, itemWarehouseSql } from "./dispatch-availability";
 import { z } from "zod";
 import { receiptDecisionSql } from "./customer-order-actions";
 import type { DB } from "../db";
@@ -758,6 +759,7 @@ export async function orderDetail(db:DB,actor:Actor,id:string) {
   const rows=(await db.query(`select e.id,e.position,e.declared_fields,e.in_scope,l.id as order_line_id,l.quantity,so.title,st.code service,
     w.id item_id,w.code,w.identity_state,w.condition_state,w.custody_state,w.storage_until,pkg.code package_code,pkg.id package_id,
     ${itemInspectionStageSql} inspection_stage,
+    ${availableChannelsSql(itemWarehouseSql("channel_loc","pkg"))} AS enabled_dispatch_channels,
     ${customerItemHandlingHoldSql} handling_hold,
     (select max(p.ends_at) from storage_periods p where p.item_id=w.id) paid_storage_until,
     (select jsonb_build_object('id',d.id,'action',d.action,'state',d.state,
@@ -771,6 +773,7 @@ export async function orderDetail(db:DB,actor:Actor,id:string) {
     left join order_line_item_links a on a.expected_item_id=e.id and a.unlinked_at is null
     left join warehouse_items w on w.id=a.item_id and w.org_id=$2
     left join packages pkg on pkg.id=w.package_id and pkg.org_id=w.org_id
+    left join storage_locations channel_loc on channel_loc.id=w.location_id
     where l.order_id=$1 order by l.id,e.position`,[id,order.org_id])).rows;
   const progress=await one(db,`select r.published_version,${orderBusinessReportStateSql} business_report_state,${scopeSupplementForOrder} scope_payment,
     ${orderReceiptForDisplaySql} samples_ready_confirmed_at,

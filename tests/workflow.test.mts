@@ -4455,6 +4455,9 @@ test("intake quarantine, half-unpacking, suit components, post-pay & cross-order
   }
 
   // 4. TASK-170 & T107: Zero-order uncommissioned item return to seller (mainItem2Id has no inspection order)
+  const original=(await c.fetch("/me/inventory")).rows.find((r:{item_id:string})=>r.item_id===mainItem2Id);
+  assert.equal(original.original_return_review_available,true,"Allow review of the proven historical original parcel.");
+  assert.equal(original.enabled_dispatch_channels,null,"Do not invent a warehouse channel policy for old stock.");
   const disp=await c.fetch(`/me/items/${mainItem2Id}/dispositions`,{
     action:"return_to_seller",
     destination:{recipient:"Seller Return Dept",phone:"13800138000",address:"No. 88 Return Rd, Hangzhou"},

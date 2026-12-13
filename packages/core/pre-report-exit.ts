@@ -1,3 +1,4 @@
+import { availableChannelsSql, assertNewChannel } from "./dispatch-availability";
 import type { DB } from "../db";
 import { audit, guard, lock, one, organization, role, type Actor } from "./common";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
@@ -15,6 +16,7 @@ const dispatchReasons: Record<string,string> = {
 };
 
 type Unit = {
+  enabled_dispatch_channels:string[]|null;
   item_id:string; code:string; package_id:string; package_code:string; warehouse_id:string;
   advice_id:string|null; assignment_id:string|null; service_group_id:string|null;
   order_line_id:string|null; declared_deadline:string|null; reason_keys:string[];
@@ -67,6 +69,7 @@ export const auditedReceiptOrderSql=`      SELECT re.id AS exception_id,b.servic
 export async function earlyExitUnits(db:DB,orgId:string,orderId:string,itemIds?:string[]) {
   return (await db.query<Unit>(`
     SELECT w.id item_id,w.code,p.id package_id,p.code package_code,p.advice_id,
+      ${availableChannelsSql("COALESCE(sl.warehouse_id,p.warehouse_id)")} AS enabled_dispatch_channels,
       COALESCE(sl.warehouse_id,p.warehouse_id) warehouse_id,COALESCE(w.service_group_id,proof.service_group_id) service_group_id,
       l.id assignment_id,COALESCE(l.order_line_id,proof.order_line_id) order_line_id,w.condition_state,
       w.identification_batch_id,proof.exception_id,
@@ -144,7 +147,7 @@ function invalid(ok:unknown):asserts ok {
   guard(ok,"PRE_REPORT_EXIT_INVALID","Check the original scope, warehouse review and return destination before dispatch.",409);
 }
 
-export async function recordExitScope(db:DB,request:{id:string;org_id:string;order_id:string;reason:string;
+export async function recordExitScope(db:DB,request:{id:string;org_id:string;order_id:string;reason:string;exit_action:string;
   package_id?:string|null;advice_id?:string|null;service_group_ids:string[]},ids:string[],deadline?:string) {
   const units=await earlyExitUnits(db,request.org_id,request.order_id,ids);
   invalid(units.length===ids.length && new Set(ids).size===ids.length && units.length>0);
@@ -152,6 +155,7 @@ export async function recordExitScope(db:DB,request:{id:string;org_id:string;ord
     (!request.package_id || request.package_id===u.package_id) && (!request.advice_id||request.advice_id===u.advice_id) &&
     (!request.service_group_ids.length || (u.service_group_id&&request.service_group_ids.includes(u.service_group_id))) &&
     u.reason_keys.includes(request.reason)));
+  if(request.exit_action!=="hold_uncommissioned")assertNewChannel(units[0].enabled_dispatch_channels,request.exit_action);
   const previous=await db.query(`SELECT 1 FROM pre_report_exit_scopes s JOIN pre_report_exit_requests r ON r.id=s.request_id
     WHERE s.org_id=$1 AND s.item_ids && $2::uuid[] AND r.status IN ('pending_warehouse_review','approved_for_exit')
       AND NOT EXISTS (SELECT FROM pre_report_exit_dispatches d WHERE d.request_id=r.id)
@@ -338,6 +342,8 @@ export async function bindExitToBatch(db:DB,actor:Actor,id:string|undefined,plan
   invalid((await db.query(`SELECT FROM pre_report_exit_requests WHERE id=$1 AND destination_snapshot=$2::jsonb`,
     [id,JSON.stringify(plan.destination)])).rowCount);
   invalid(await stillEligible(db,row,plan.itemIds));
+  const current=await one<{channels:string[]|null}>(db,`SELECT ${availableChannelsSql("$1::uuid")} channels`,[plan.warehouseId]);
+  assertNewChannel(current.channels,plan.channel);
   guard(await exitOrderClear(db,row),"ITEM_FROZEN_OR_BLOCKED","Resolve the order or payment hold first.",409);
   await db.query(`INSERT INTO pre_report_exit_dispatches(request_id,org_id,batch_id,revision,authorized_by)
     VALUES ($1,$2,$3,$4,$5)`,[id,plan.orgId,plan.batchId,Number(prior.rows[0]?.revision??0)+1,row.created_by]);
@@ -431,6 +437,8 @@ export async function checkLegacyExits(db:DB,target:{dispositions:string[]}|{bat
     guard(await exitOrderClear(db,review),"ITEM_FROZEN_OR_BLOCKED","Resolve the order or payment hold first.",409);
     if(d.prior_id===d.request_id)continue;
     invalid(bind && d.customer_id===bind.id && !review.used);
+    const current=await one<{channels:string[]|null}>(db,`SELECT ${availableChannelsSql("$1::uuid")} channels`,[review.warehouse_id]);
+    assertNewChannel(current.channels,d.action);
     await db.query(`INSERT INTO pre_report_exit_legacy_dispositions (request_id,org_id,item_id,disposition_id,revision)
       VALUES ($1,$2,$3,$4,$5)`,[d.request_id,d.org_id,d.item_id,d.disposition_id,d.revision+1]);
     if(d.prior_id)await retireExitTicket(db,bind,d.prior_id,d.org_id,"superseded");
@@ -440,6 +448,7 @@ export async function checkLegacyExits(db:DB,target:{dispositions:string[]}|{bat
     await audit(db,bind,"bind_pre_report_exit","pre_report_exit_requests",d.request_id,
       {disposition_id:d.disposition_id,item_id:d.item_id,reviewer_id:review.reviewed_by});
   }
+  return rows.length;
 }
 
 export async function finishLegacyExit(db:DB,actor:Actor,dispositionId:string,outcome:"completed"|"cancelled") {

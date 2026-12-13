@@ -10,6 +10,7 @@ import { RecentUpdates } from "./notifications";
 import { useLocale } from "./i18n-client";
 import { storageClockDisplay } from "./storage-clock-display";
 import { customerFulfillmentCopy } from "./customer-fulfillment-copy";
+import {commonChannels,enteredSeller} from "./customer-delivery-options";
 import type { EnabledLocale } from "../packages/core/locale-contract";
 import { formatCurrencyFact, localizeErrorCode, t } from "../packages/core/i18n/messages";
 import { ParcelOwnershipReviews } from "./ticket-desk";
@@ -287,6 +288,26 @@ function CustomerItemDrawer({
   </ModalDrawer>;
 }
 
+function ConfirmedForwarder({amend=false}:{amend?:boolean}) {
+  const {locale}=useLocale();
+  const zh=locale==="zh-CN";
+  const addresses=useLoad("/me/addresses");
+  const books:Row[]=addresses.error||addresses.denied?[]:(addresses.data?.items??[]).filter((a:Row)=>
+    a.status==="active"&&a.address_type==="freight_forwarder"&&a.market_scope==="cn_mainland"&&
+    a.domestic_deliverable&&a.latest_snapshot_id);
+  return <>
+    <label>{zh?"已确认的集运仓地址":"Confirmed freight forwarder address"}
+      <select name="forwarder_snapshot" required={!amend} defaultValue="">
+        <option value="">{amend?(zh?"保留原收件信息":"Keep the original destination"):(zh?"请选择集运仓地址":"Select a forwarder address")}</option>
+        {books.map(a=><option key={a.latest_snapshot_id} value={a.id+":"+a.latest_snapshot_id}>{a.nickname} · {a.recipient_name} · {a.phone_masked} · {a.address_summary}</option>)}
+      </select>
+    </label>
+    {addresses.error&&<ErrorBlock error={addresses.error}/>}
+    <p className="small">{zh?"按集运仓原文保留姓名和地址内的编号，不要重复填写。":"Keep any identification exactly where the forwarder supplied it. Do not repeat it."}
+      {" "}<Link href="/addresses">{zh?"核对或添加地址":"Review or add an address"}</Link></p>
+  </>;
+}
+
 function CustomerBatchDrawer({
   batchId,onClose,onOpenTracking,onSaved,
 }:{
@@ -372,15 +393,16 @@ function CustomerBatchDrawer({
         <summary>Amend destination or remove unshipped items before carrier handover</summary>
         <p className="small muted">Changes expire unaccepted quotes so the warehouse can re-weigh and re-quote. If already paid, a finance reconciliation case is opened automatically.</p>
         <Form label="Save batch amendment" run={async f=>{
-          const nextDest=!hasShipped?{
+          const [book,snapshot]=(!hasShipped&&d.action==="to_forwarder"?text(f,"forwarder_snapshot"):"").split(":");
+          const nextDest=!hasShipped&&d.action!=="to_forwarder"?{
             recipient:text(f,"recipient"),
             phone:text(f,"phone"),
             address:text(f,"address"),
-            ...(d.action==="to_forwarder"?{member_code:text(f,"member_code")}:{}),
           }:undefined;
+          if(snapshot&&!checked(f,"confirm_forwarder"))throw new Error("Confirm that the forwarder accepts third-party shipments.");
           const res=await request(`/dispatch-batches/${d.id}/amend`,"POST",{
             revision:d.revision,
-            ...(nextDest?{destination:nextDest}:{}),
+            ...(snapshot?{address_book_id:book,address_snapshot_id:snapshot}:nextDest?{destination:nextDest}:{}),
             ...(removeIds.length?{remove_item_ids:removeIds}:{}),
             reason:text(f,"reason")||"Customer updated dispatch batch before shipment",
           });
@@ -388,11 +410,14 @@ function CustomerBatchDrawer({
           setAmendNotice(res.refund_ticket_no?`Batch updated. Reconciliation case ${res.refund_ticket_no} opened.`:`Batch updated (${label(res.state)}).`);
           view.reload();onSaved?.();
         }}>
-          {!hasShipped&&<>
+          {!hasShipped&&d.action==="to_forwarder"&&<>
+            <ConfirmedForwarder amend/>
+            <label className="check"><input type="checkbox" name="confirm_forwarder"/>I checked the replacement address and confirmed the forwarder accepts third-party shipments.</label>
+          </>}
+          {!hasShipped&&d.action!=="to_forwarder"&&<>
             <Field name="recipient" label="Recipient" value={dest.recipient??""}/>
             <Field name="phone" label="Destination phone" value={dest.phone??""}/>
             <label>Shipping address<textarea name="address" defaultValue={dest.address??""} required/></label>
-            {d.action==="to_forwarder"&&<Field name="member_code" label="Forwarder member code" value={dest.member_code??""}/>}
           </>}
           {unshippedItems.length>0&&<div>
             <small className="muted">Optional: select unshipped items to remove from this batch</small>
@@ -3051,7 +3076,6 @@ function ItemInstructionForm({items,orderId,orderLocale,storage=false,preselecte
   const [recipient,setRecipient]=useState("");
   const [phone,setPhone]=useState("");
   const [address,setAddress]=useState("");
-  const [memberCode,setMemberCode]=useState("");
   const [saved,setSaved]=useState<{codes:string[];partial:boolean}>();
   const codes=saved?.codes.join(", ");
   const savedNotice=saved&&(saved.partial
@@ -3089,8 +3113,11 @@ function ItemInstructionForm({items,orderId,orderLocale,storage=false,preselecte
       return valid;
     });
   },[items.map(i=>i.item_id).join(",")]);
-  const currentAction=storage?"retain":action;
-  const needsDestination=!["retain","reserve_reference"].includes(currentAction);
+  const chosen=preselected?items:items.filter(row=>selectedIds.includes(row.item_id));
+  const originalReturn=chosen.length===1&&chosen[0].original_return_review_available===true;
+  const channels=originalReturn?["return_to_seller"]:commonChannels(chosen);
+  const currentAction=storage?"retain":(["retain","reserve_reference",...channels].includes(action)?action:"");
+  const needsDestination=!!currentAction&&!["retain","reserve_reference","to_forwarder"].includes(currentAction);
   const termsId=terms.data?.terms.find((t:Row)=>t.kind==="terms")?.id;
   if(!items.length&&!pendingPlan)return <>
     {recoveryError&&<ErrorBlock error={recoveryError}/>}{savedNotice&&<p className="notice" role="status">{savedNotice}</p>}
@@ -3099,28 +3126,29 @@ function ItemInstructionForm({items,orderId,orderLocale,storage=false,preselecte
   if(terms.error)return <><ErrorBlock error={orderLocale?copy("未能读取服务条款。","Service terms could not be loaded."):terms.error}/><button type="button" onClick={terms.reload}>{copy("重新加载服务条款","Retry service terms")}</button></>;
   if(!terms.data)return <p role="status">{copy("正在加载服务条款…","Loading service terms…")}</p>;
   if(!termsId)return <Empty>{copy("当前服务条款不可用，暂时无法提交处置指令。","Current service terms are unavailable. Handling instructions cannot be submitted yet.")}</Empty>;
-  const chosen=preselected?items:items.filter(row=>selectedIds.includes(row.item_id));
   return <>
-    <Form key={formKey} idempotent disabled={Boolean(pendingPlan)} clearErrorKey={errorVersion} label={(storage?copy("申请延长保管","Request storage extension"):copy("保存处置指令","Save handling instruction"))+(chosen.length>1?copy(`（${chosen.length} 件）`,` (${chosen.length} items)`):"")} run={async f=>{
+    <Form key={formKey} idempotent submitDisabled={!currentAction} disabled={Boolean(pendingPlan)} clearErrorKey={errorVersion} label={(storage?copy("申请延长保管","Request storage extension"):copy("保存处置指令","Save handling instruction"))+(chosen.length>1?copy(`（${chosen.length} 件）`,` (${chosen.length} items)`):"")} run={async f=>{
       setSaved(undefined);setRecoveryError("");
       if(!chosen.length||!checked(f,"agree"))throw new Error(copy("请至少选择一件实物并确认处置指令。","Select at least one item and confirm the instruction."));
       const destination=needsDestination?{
         recipient:recipient.trim()||text(f,"recipient"),
         phone:phone.trim()||text(f,"phone"),
         address:address.trim()||text(f,"address"),
-        ...(currentAction==="to_forwarder"?{member_code:memberCode.trim()||text(f,"member_code")}:{}),
       }:undefined;
       const deadline=text(f,"deadline");
       const sellerName=text(f,"seller_name"),sellerId=text(f,"seller_id");
+      const [book,snapshot]=(currentAction==="to_forwarder"?text(f,"forwarder_snapshot"):"").split(":");
+      if(!currentAction||currentAction==="to_forwarder"&&!snapshot)throw new Error(copy("请选择可用的寄送方式和地址。","Choose an available route and address."));
       const retainDays=currentAction==="retain"?Number(text(f,"days")):undefined;
       if(retainDays!==undefined&&(!Number.isInteger(retainDays)||retainDays<1||retainDays>365))
         throw new Error(copy("延长保管天数须为 1 至 365 的整数。","Choose between 1 and 365 additional storage days."));
       const plan=chosen.map(item=>{
-        const path=orderId?"/orders/"+orderId+"/dispositions":"/me/items/"+item.item_id+"/dispositions";
-        const body={...(orderId?{item_id:item.item_id}:{}),action:currentAction,terms_version_id:termsId,...(destination?{destination}:{}),
+        const path=snapshot?"/me/dispositions":orderId?"/orders/"+orderId+"/dispositions":"/me/items/"+item.item_id+"/dispositions";
+        const body={...(orderId||snapshot?{item_id:item.item_id}:{}),action:currentAction,terms_version_id:termsId,...(destination?{destination}:{}),
+          ...(snapshot?{address_book_id:book,address_snapshot_id:snapshot,...(orderId?{order_id:orderId}:{})}:{}),
           ...(retainDays!==undefined?{days:retainDays}:{}),
           ...(currentAction==="return_to_seller"?{return_info:{requested_from_seller:true,customer_pays_shipping:true,
-            ...(sellerName?{seller_name:sellerName}:{}),...(sellerId?{seller_id:sellerId}:{}),
+            ...enteredSeller(sellerId,sellerName),
             ...(deadline?{deadline:new Date(deadline).toISOString()}:{})}}:{})};
         const identity=path+":"+item.item_id,fingerprint=JSON.stringify(body);
         if(instructionKeys.current.get(identity)?.fingerprint!==fingerprint)instructionKeys.current.set(identity,{fingerprint,key:crypto.randomUUID()});
@@ -3153,9 +3181,13 @@ function ItemInstructionForm({items,orderId,orderLocale,storage=false,preselecte
         </div>
       )}
       {!storage&&<label>{copy("处置方式","Requested action")}<select name="action" value={action} onChange={e=>setAction(e.target.value)}>
-        <option value="return_to_seller">{copy("退回卖家","Return to seller")}</option><option value="to_forwarder">{copy("寄往集运仓","Send to freight forwarder")}</option>
-        <option value="to_domestic_address">{copy("寄往境内地址","Send to a domestic address")}</option><option value="retain">{copy("延长仓储","Extend storage")}</option>
+        <option value="">{copy("请选择可用方式","Choose an available option")}</option>
+        {channels.includes("return_to_seller")&&<option value="return_to_seller">{copy("退回卖家","Return to seller")}</option>}
+        {channels.includes("to_forwarder")&&<option value="to_forwarder">{copy("寄往集运仓","Send to freight forwarder")}</option>}
+        {channels.includes("to_domestic_address")&&<option value="to_domestic_address">{copy("寄往境内地址","Send to a domestic address")}</option>}<option value="retain">{copy("延长仓储","Extend storage")}</option>
         <option value="reserve_reference">{copy("留作参考样（90 天）","Reserve as reference sample (90 days)")}</option></select></label>}
+      {!storage&&originalReturn&&<p className="notice">{copy("此历史包裹须按原收货凭证核对仓库和实物后，方可单件退回。","This historical parcel requires the original warehouse receipt and item to be checked before a single-item return.")}</p>}
+      {!storage&&chosen.length>0&&!channels.length&&<p className="notice">{copy("暂无共同可用寄送方式，请核实收货仓或分开选择。","No shared shipping option. Check the warehouse or select items separately.")}</p>}
       {currentAction==="retain"&&<Field name="days" label={copy("延长保管天数","Additional storage days")} type="number" min={1} max={365} step={1} value={30}/>}
       {needsDestination&&<>
         {recentDestinations.length>0&&<label>{copy("从已保存或最近使用的地址填入（选填）","Quick-fill from saved / recent addresses (optional)")}
@@ -3166,7 +3198,6 @@ function ItemInstructionForm({items,orderId,orderLocale,storage=false,preselecte
             setRecipient(String(picked.recipient??""));
             setPhone(String(picked.phone??""));
             setAddress(String(picked.address??""));
-            setMemberCode(String(picked.member_code??""));
           }}>
             <option value="">{copy("选择最近使用的收件人及地址","— Choose a recent recipient & address —")}</option>
             {recentDestinations.map((d:Row,idx:number)=><option key={idx} value={String(idx)}>
@@ -3178,7 +3209,7 @@ function ItemInstructionForm({items,orderId,orderLocale,storage=false,preselecte
         <label>{copy("收件电话","Destination phone")}<input name="phone" required value={phone} onChange={e=>setPhone(e.target.value)}/></label>
         <label>{currentAction==="return_to_seller"?copy("卖家提供的退货地址","Return address supplied by your seller"):copy("收件地址","Destination address")}<textarea name="address" required value={address} onChange={e=>setAddress(e.target.value)}/></label>
       </>}
-      {currentAction==="to_forwarder"&&<label>{copy("集运仓会员号","Forwarder member code")}<input name="member_code" required value={memberCode} onChange={e=>setMemberCode(e.target.value)}/></label>}
+      {currentAction==="to_forwarder"&&<ConfirmedForwarder/>}
       {currentAction==="return_to_seller"&&<>
         <Field name="deadline" label={copy("卖家退货截止时间（本地时间）","Seller’s return deadline (your local time)")} type="datetime-local" required={false}/>
         <details className="card">
@@ -3191,7 +3222,8 @@ function ItemInstructionForm({items,orderId,orderLocale,storage=false,preselecte
       </>}
       <label className="check"><input name="agree" required type="checkbox"/>{currentAction==="return_to_seller"?
         copy("我已与卖家商定退货，并由我承担退货运费。","I have arranged the return with my seller and will pay the return shipping fee."):
-        copy("我同意依据当前条款和报价授权此申请。","I authorize this request subject to the current terms and quote.")}</label>
+        currentAction==="to_forwarder"?copy("我已核对完整地址，确认集运仓接受第三方寄件，并同意按现行条款办理。","I checked the full address, confirmed the forwarder accepts third-party shipments and agree to the terms."):
+          copy("我同意依据当前条款和报价授权此申请。","I authorize this request subject to the current terms and quote.")}</label>
     </Form>
     {pendingPlan&&<div className="notice">
       <p role="status">{copy("这些实物的先前指令可能已保存：","Previous instructions for ")}<span className="code">{pendingPlan.map(entry=>entry.item.code).join(", ")}</span>{copy("。提交新指令前，请先核对当前请求。"," may already be saved. Check these requests before starting new instructions.")}</p>
