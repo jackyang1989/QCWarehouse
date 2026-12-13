@@ -168,6 +168,16 @@ async function createStaffAccount(
   return { client: c, userId };
 }
 
+async function confirmTestBatchChoice(orderId: string, mode: "independent_first" | "wait_for_all") {
+  const route = `/orders/${orderId}/send-items`;
+  const {body:before} = await customerAClient.fetch(route);
+  const {body:updated} = await customerAClient.fetch(route+"/preferences", {
+    batch_delivery_mode:mode,allow_partial_batch_inspection:mode==="independent_first",
+    confirm_batch_choice:true,expected_batch_choice_revision:before.preferences.batch_choice_revision,
+  });
+  assert.equal(updated.batch_choice,mode);
+}
+
 async function checkInUnpackAndIdentify(params: {
   custClient: Client;
   recClient: Client;
@@ -612,6 +622,13 @@ test("T43-1 (§109.2 / 32-C / AT-67 / F05): 50 declared / 47 arrived / 45 identi
   assert.equal(rerollErr.body.error.code, "SAMPLING_PLAN_ALREADY_LOCKED");
 
   // Compile batch & verify idempotent replay produces exact same batch and ONLY 20 inspection tasks (0 for 25 uninspected!)
+  await confirmTestBatchChoice(orderId,"wait_for_all");
+  const missingBulk = await receiverA.fetch(`/staff/sampling-plans/${planId}/compile`, {}, "POST", 409);
+  assert.equal(missingBulk.body.error.code,"ORDER_GATE_UNSATISFIED");
+  const stillLocked = await receiverA.fetch(`/staff/sampling-plans/${planId}`);
+  assert.equal(stillLocked.body.plan.status,"locked");
+  assert.equal(stillLocked.body.compiled_batch,null);
+  await confirmTestBatchChoice(orderId,"independent_first");
   const comp1 = await receiverA.fetch(`/staff/sampling-plans/${planId}/compile`, {}, "POST", 200);
   const comp2 = await receiverA.fetch(`/staff/sampling-plans/${planId}/compile`, {}, "POST", 200);
   assert.equal(comp1.body.compiled_batch.id, comp2.body.compiled_batch.id);
@@ -694,7 +711,19 @@ test("T43-2 (WH-01): Three-supplier partial arrival compiles independent Supplie
     "POST",
     201,
   );
-  const compSupA = await receiverA.fetch(`/staff/sampling-plans/${lockSupA.body.plan.id}/compile`, {}, "POST", 200);
+  const compileSupA = `/staff/sampling-plans/${lockSupA.body.plan.id}/compile`;
+  const compileKey = randomUUID();
+  const initialDenial=await receiverA.fetch(compileSupA,{},"POST",409,compileKey);
+  assert.equal(initialDenial.body.error.code,"ORDER_GATE_UNSATISFIED");
+  await confirmTestBatchChoice(orderId,"wait_for_all");
+  const waitDenial=await receiverA.fetch(compileSupA,{},"POST",409,compileKey);
+  assert.equal(waitDenial.body.error.code,"ORDER_GATE_UNSATISFIED");
+  const unstarted = await receiverA.fetch(`/staff/sampling-plans/${lockSupA.body.plan.id}`);
+  assert.equal(unstarted.body.plan.status,"locked");
+  assert.equal(unstarted.body.compiled_batch,null);
+  assert.equal((await pool.query("SELECT state FROM orders WHERE id=$1",[orderId])).rows[0]!.state,"awaiting_samples");
+  await confirmTestBatchChoice(orderId,"independent_first");
+  const compSupA = await receiverA.fetch(compileSupA,{}, "POST", 200,compileKey);
   assert.equal(compSupA.body.compiled_batch.is_partial_batch, true);
   assert.equal(compSupA.body.tasks.length, 4);
   assert.equal(compSupA.body.compiled_batch.batch_sla_days, 3);
@@ -818,6 +847,7 @@ test("T43-7 (T13 / T31): compiler keeps different frozen same-service terms and 
     );
     await pool.query("INSERT INTO expected_items (order_line_id,position,declared_fields) VALUES ($1,1,'{}')", [orderLineId]);
   }
+  await confirmTestBatchChoice(orderId,"independent_first");
   for (const [orderLineId, days, skuKey] of [[first, 7, "SLA-A"], [second, 2, "SLA-B"], [missing, null, "SLA-C"]] as const) {
     await checkInUnpackAndIdentify({
       custClient: customerAClient, recClient: receiverA, warehouseId: whAId,
@@ -1400,6 +1430,7 @@ test("T43-6: Audit P1/P2 regression locks (compiled cancel cleanup, pre-unpack W
   }
 
   const trPre = `YT43R6PRE${Date.now().toString().slice(-5)}`;
+  await confirmTestBatchChoice(orderId,"independent_first");
   await customerAClient.fetch(
     "/me/parcels",
     { tracking_no: trPre, address_id: warehouseAddressId, carrier_code: carrierCode, order_ids: [orderId] },

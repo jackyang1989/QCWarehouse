@@ -1091,6 +1091,67 @@ test("T42-5: Real print job & readback gate, partial-arrival anti-fabrication, v
   assert(whAdminA);
 });
 
+test("T42-7: an accepted wait needs final parcel intake and explicit clearance of tracking still pending", async () => {
+  for (const clearAt of ["before", "half_unpacked", "after"] as const) {
+    const {orderId,orderLineId}=await createPaidOrderForCustomer(custAOrgId,custAUserId,1);
+    const route=`/orders/${orderId}`;
+    const track = [`YT42-${randomUUID().slice(0,12)}`, `YT42-${randomUUID().slice(0,12)}`];
+    const {body:context} = await customerAClient.fetch(route+"/send-items");
+    await customerAClient.fetch(route+"/send-items/preferences",{
+      batch_delivery_mode:"wait_for_all",allow_partial_batch_inspection:false,confirm_batch_choice:true,
+      expected_batch_choice_revision:context.preferences.batch_choice_revision,tracking_pending_declared:true,
+    });
+    await customerAClient.fetch(route+"/parcels",{parcels:track.map(tracking_no=>({
+      tracking_no,carrier_code:carrierCode,address_id:warehouseAddressId,
+    }))},"POST",201);
+    assert.equal((await customerAClient.fetch(route+"/send-items")).body.preferences.tracking_pending_declared,true,
+      "Registering some parcels does not attest that no tracking remains outstanding.");
+    const checkIn=async (n:number)=>(await receiverA.fetch("/staff/receiving/check-in",{
+      warehouse_id:whAId,tracking_no:track[n],carrier_code:carrierCode,location_id:locRecAId,
+      outer_condition:"intact",outer_media_ids:[await receiverA.uploadPhoto("intake_outer")],
+    },"POST",201)).body;
+    const first=await checkIn(0);
+    const firstUnpack=(await receiverA.fetch(`/staff/receiving/packages/${first.id}/unpack`,{
+      revision:first.revision,batch_units:{quantity:1,location_id:locPostAId},complete_unpack:true,
+    },"POST",201)).body;
+    const identified=(await receiverA.fetch(`/staff/packages/${first.id}/identify`,{
+      revision:firstUnpack.revision,mode:"single_item",item_ids:[firstUnpack.items[0].id],
+      order_line_id:orderLineId,auto_create_print_job:true,require_label_readback:true,
+    },"POST",200)).body;
+    await receiverA.fetch("/staff/receiving/readback",{
+      print_job_id:identified.print_job.job.id,scanned_codes:[firstUnpack.items[0].code],
+    },"POST",200);
+    const counts=async()=>(await pool.query(`SELECT o.state,(SELECT count(*)::int FROM inspection_tasks t
+      WHERE t.order_line_id=$2 AND t.state<>'VOID') AS tasks FROM orders o WHERE o.id=$1`,[orderId,orderLineId])).rows[0];
+    const clear=async(key?:string)=>customerAClient.fetch(route+"/send-items/preferences",
+      {tracking_pending_declared:false},"POST",200,key);
+    assert.deepEqual(await counts(),{state:"awaiting_samples",tasks:0});
+    if (clearAt==="before") await clear();
+    const last=await checkIn(1);
+    assert.deepEqual(await counts(),{state:"awaiting_samples",tasks:0},"An outer scan is not final parcel intake.");
+    const {body:half}=await receiverA.fetch(`/staff/receiving/packages/${last.id}/unpack`,{
+      revision:last.revision,batch_units:{quantity:1,location_id:locPostAId},complete_unpack:false,
+    },"POST",201);
+    assert.equal(half.unpack_status,"in_progress");
+    assert.equal(half.physical_units_created,1);
+    if (clearAt==="half_unpacked") await clear();
+    assert.deepEqual(await counts(),{state:"awaiting_samples",tasks:0},
+      "A positive quantity in a half-unpacked carton is not a completed receipt.");
+    const unpackKey=randomUUID();
+    const finish={revision:half.revision,complete_unpack:true};
+    const replay=()=>receiverA.fetch(`/staff/receiving/packages/${last.id}/unpack`,finish,"POST",201,unpackKey);
+    await replay();
+    if (clearAt==="after") {
+      assert.deepEqual(await counts(),{state:"awaiting_samples",tasks:0});
+      const key=randomUUID();
+      await clear(key);
+      await clear(key);
+    }
+    await replay();
+    assert.deepEqual(await counts(),{state:"queued",tasks:1},"The actual last gate should re-evaluate the order exactly once.");
+  }
+});
+
 test("T42-6: Audit P1 regression locks (cross-org extra order_id, readback reset/package-mode/scope, auto-bin WH isolation, shortage unpack & block scope)", async () => {
   const ordA = await createPaidOrderForCustomer(custAOrgId, custAUserId, 2);
   const ordB = await createPaidOrderForCustomer(custBOrgId, custBUserId, 1);

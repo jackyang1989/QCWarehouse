@@ -31,7 +31,7 @@ import {
   verifyPrintJobReadback,
   voidPrintJobItem,
 } from "./label-templates";
-import { orderAcceptsSampleAssignmentSql, readyOrder, refreshOrdersAfterSampleReadback } from "./orders";
+import { orderAcceptsSampleAssignmentSql, readyOrder, refreshOrdersAfterDeclaredCarton, refreshOrdersAfterSampleReadback } from "./orders";
 import { recordVerifiedLabelReadback } from "./batch-readiness-evidence";
 import { sampleCodePattern } from "./portal-routes";
 import { assertZonePurpose, requireSpace } from "./storage";
@@ -1180,6 +1180,9 @@ export async function unpackPackageWithComponents(
     components_created: componentsCreated,
     unpack_status: nextUnpackStatus,
   });
+  if (nextUnpackStatus==="contents_mapped" && pkg.unpack_status!=="contents_mapped") {
+    await refreshOrdersAfterDeclaredCarton(db,packageId);
+  }
 
   const summary = await one<{ physical_unit_count: number; component_count: number }>(
     db,

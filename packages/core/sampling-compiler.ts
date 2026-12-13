@@ -10,6 +10,8 @@ import { applyPaidScope, preflightArchivedVideo, queuePaidScopeGaps } from "./pa
 import { inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
 import { businessDeadline, parseDateList, recordSampledOrderReceipt } from "./orders";
 import { resolveFrozenLineSlaDays, type FrozenSlaLine } from "./frozen-batch-sla";
+import { readInspectionBatchDelivery } from "./inspection-batch-agreement";
+import { verifiedPhysicalReadiness } from "./batch-readiness-evidence";
 import { requireVideoTaskRoute } from "./commercial-video";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
 import { purchasedWeighing } from "./weighing-execution";
@@ -491,6 +493,10 @@ function buildSelectionAndModules(params: {
       409,
     );
   }
+  if (serviceType === "reference_match") {
+    guard(!allowPartialBatch && remainingQuota === purchasedBaseQty && eligibleCandidates.length >= purchasedBaseQty,
+      "ORDER_GATE_UNSATISFIED", "Verify every commissioned sample before locking a reference matching group.", 409);
+  }
 
   let selectedItems: CandidateItemRow[] = [];
   const availableByVariant = (candidates: CandidateItemRow[]) => {
@@ -621,6 +627,10 @@ function buildSelectionAndModules(params: {
     selectedItems = available.slice(0, desired);
   }
 
+  if (serviceType === "reference_match") {
+    guard(selectedItems.length === purchasedBaseQty, "ORDER_GATE_UNSATISFIED",
+      "Select the complete reference matching group; partial matching is not allowed.", 409);
+  }
   guard(availableByVariant(selectedItems).length === selectedItems.length, "SAMPLING_TARGET_MISSING",
     "Selected items exceed the remaining quantity of a declared variant.", 409);
   if (remainingVariants.size && !allowPartialBatch) {
@@ -1935,14 +1945,18 @@ export async function compileSamplingPlanBatch(
     `Sampling plan in status '${plan.status}' cannot be compiled.`,
     409,
   );
+  guard(plan.paid_at && ["awaiting_samples","samples_ready","queued","inspecting"].includes(plan.order_state),
+    "ORDER_GATE_UNSATISFIED", "Verify payment and resume receiving or inspection before compiling this batch.", 409);
 
   const selectedPlanItems = (
     await db.query<Record<string, any>>(
       `SELECT spi.*, ei.declared_fields, wi.actual_attributes, wi.identity_state, wi.custody_state,
+              wi.org_id AS item_org_id, wi.received_at, wi.identified_at, p.state AS parcel_state,
               COALESCE(wi.label_readback_required, false) AS label_readback_required,
-              wi.label_readback_verified_at
+              wi.label_readback_verified_at, statement_timestamp() AS evidence_observed_at
        FROM sampling_plan_items spi
        JOIN warehouse_items wi ON wi.id = spi.warehouse_item_id
+       LEFT JOIN packages p ON p.id=wi.package_id AND p.org_id=wi.org_id
        LEFT JOIN expected_items ei ON ei.id = spi.expected_item_id
        WHERE spi.plan_version_id = $1
          AND spi.selection_role IN ('selected_for_inspection', 'replacement_in')
@@ -1956,14 +1970,19 @@ export async function compileSamplingPlanBatch(
     guard(matchesDeclaredVariant(sit.declared_fields, sit.actual_attributes), "EXPECTED_VARIANT_MISMATCH",
       "The observed variant no longer matches the locked sample. Review the physical item before compilation.", 409);
     guard(
-      sit.identity_state === "identified" &&
-        ["received", "stored"].includes(sit.custody_state) &&
+      sit.item_org_id === plan.org_id && sit.identity_state === "identified" &&
+        ["received", "stored"].includes(sit.custody_state) && ["checked_in","stored"].includes(sit.parcel_state) &&
         (!sit.label_readback_required || Boolean(sit.label_readback_verified_at)),
       "CANDIDATE_NOT_IDENTIFIED",
       "Every selected physical item must remain identified and label readback-verified before batch compilation.",
       409,
     );
   }
+  guard(verifiedPhysicalReadiness(selectedPlanItems.map(sit => ({
+    receivedAt:sit.received_at, identifiedAt:sit.identified_at, labelReadbackRequired:sit.label_readback_required,
+    verifiedReadbackAt:sit.label_readback_verified_at,
+  })), selectedPlanItems[0]!.evidence_observed_at), "CANDIDATE_NOT_IDENTIFIED",
+  "The batch requires recorded physical receipt, identification and any required label readback in that order.", 409);
 
   // Compare group dependency: NEVER compile partial compare batch with missing members!
   if (plan.service_type === "compare") {
@@ -1973,6 +1992,10 @@ export async function compileSamplingPlanBatch(
       `Compare group requires all ${plan.purchased_base_qty} samples ready before compilation (currently ${selectedPlanItems.length}).`,
       409,
     );
+  }
+  if (plan.service_type === "reference_match") {
+    guard(selectedPlanItems.length === Number(plan.purchased_base_qty), "ORDER_GATE_UNSATISFIED",
+      "Verify every commissioned sample before starting the reserved reference matching group.", 409);
   }
 
   const referenceId = plan.line_options?.reference_id ?? null;
@@ -2284,22 +2307,36 @@ export async function compileSamplingPlanBatch(
   for (const sit of selectedPlanItems) {
     let assignId = sit.assignment_id as string | null;
     let expId = sit.expected_item_id as string | null;
+    if (assignId) {
+      const latest = (await db.query<{expected_item_id:string;declared_fields:Record<string,unknown>}>(`
+        SELECT a.expected_item_id,e.declared_fields FROM order_line_item_links a
+        JOIN expected_items e ON e.id=a.expected_item_id AND e.order_line_id=a.order_line_id AND e.in_scope
+        WHERE a.id=$1 AND a.org_id=$2 AND a.order_line_id=$3 AND a.item_id=$4 AND a.unlinked_at IS NULL
+        FOR UPDATE OF a,e`, [assignId,plan.org_id,plan.order_line_id,sit.warehouse_item_id])).rows[0];
+      guard(latest && (!expId || latest.expected_item_id === expId), "ASSIGNMENT_UNAVAILABLE",
+        "The selected item's assignment changed after the sampling plan was locked.", 409);
+      guard(matchesDeclaredVariant(latest.declared_fields,sit.actual_attributes),"EXPECTED_VARIANT_MISMATCH",
+        "The selected item no longer matches the approved position.",409);
+      expId = latest.expected_item_id;
+    }
     if (!assignId) {
       const existingItemLink = (
-        await db.query<{ id: string; order_line_id: string; expected_item_id: string }>(
-          `SELECT id, order_line_id, expected_item_id FROM order_line_item_links
-           WHERE item_id = $1 AND unlinked_at IS NULL FOR UPDATE`,
-          [sit.warehouse_item_id],
+        await db.query<{ id: string; order_line_id: string; expected_item_id: string; in_scope: boolean; declared_fields:Record<string,unknown> }>(
+          `SELECT a.id,a.order_line_id,a.expected_item_id,e.in_scope,e.declared_fields FROM order_line_item_links a
+           JOIN expected_items e ON e.id=a.expected_item_id AND e.order_line_id=a.order_line_id
+           WHERE a.item_id = $1 AND a.unlinked_at IS NULL AND a.org_id=$2 FOR UPDATE OF a,e`,
+          [sit.warehouse_item_id,plan.org_id],
         )
       ).rows[0];
       if (existingItemLink) {
         guard(
-          existingItemLink.order_line_id === plan.order_line_id,
+          existingItemLink.order_line_id === plan.order_line_id && existingItemLink.in_scope,
           "ASSIGNMENT_UNAVAILABLE",
           "Selected item is already linked to a different order line.",
           409,
         );
-        guard(!hasDeclaredVariant(sit.declared_fields) || existingItemLink.expected_item_id === expId,
+        guard(matchesDeclaredVariant(existingItemLink.declared_fields,sit.actual_attributes)
+          && (!hasDeclaredVariant(sit.declared_fields) || existingItemLink.expected_item_id === expId),
           "EXPECTED_VARIANT_MISMATCH", "The linked position differs from the locked declared variant position.", 409);
         assignId = existingItemLink.id;
         expId = existingItemLink.expected_item_id;
@@ -2481,7 +2518,7 @@ export async function compileSamplingPlanBatch(
 
   await db.query(`UPDATE sampling_plan_versions SET status = 'compiled', updated_at = now() WHERE id = $1`, [planId]);
 
-  if (plan.order_state === "awaiting_samples") {
+  if (plan.order_state === "awaiting_samples" || plan.order_state === "samples_ready") {
     await db.query(
       `UPDATE orders
        SET state = 'queued',
@@ -2492,6 +2529,11 @@ export async function compileSamplingPlanBatch(
     );
   }
   await recordSampledOrderReceipt(db, plan.order_id);
+  const delivery = await readInspectionBatchDelivery(db, plan.order_id, plan.org_id, plan.service_type, true);
+  guard(delivery.ready, "ORDER_GATE_UNSATISFIED",
+    !delivery.ready && delivery.reason === "approval_required"
+      ? "Confirm independent batch inspection before starting a partial delivery."
+      : "Verify the required parcels and commissioned items before starting this delivery.", 409);
 
   await event(db, "sampling.batch_compiled", {
     org_id: plan.org_id,

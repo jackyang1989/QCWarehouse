@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import Stripe from "stripe";
+import sharp from "sharp";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
 const target = process.env.TEST_DATABASE_URL;
@@ -158,6 +159,22 @@ class Client {
     const parsed = text ? JSON.parse(text) : {};
     assert.equal(res.status, expected, `${method} ${path} expected ${expected} got ${res.status}: ${text}`);
     return { status: res.status, body: parsed, headers: res.headers };
+  }
+
+  async uploadOuterPhoto() {
+    const png = await sharp({create:{width:16,height:16,channels:3,background:{r:210,g:225,b:240}}}).png().toBuffer();
+    const form = new FormData();
+    form.set("kind", "intake_outer");
+    form.set("photo", new File([new Uint8Array(png)], "outer.png", {type:"image/png"}));
+    const request = new Request(`${appOrigin}/api/v1/staff/media`, {
+      method:"POST", body:form, headers:{
+        cookie:[...this.jar].map(([k,v]) => k + "=" + v).join("; "),
+        "x-csrf-token":this.jar.get("qcw_csrf")!, origin:appOrigin,
+      },
+    });
+    const response = await handle(request, "/staff/media");
+    assert.equal(response.status, 201);
+    return (await response.json()).id as string;
   }
 
   async loginWithMfa(email: string, freshMfa = true) {
@@ -546,6 +563,139 @@ after(async () => {
   await pool.end();
 });
 
+// Preserve the buyer's signed intake condition while exercising the later shipping choice.
+// The original scope here is one designated QC unit per selected line, not the whole shipment.
+async function receiveQuotedSamples(
+  receiver: Client, orderId: string, selectedLines: string[], expectedTotal: number, acceptedTerms: string,
+) {
+  const contract = async () => (await pool.query(
+    `SELECT c.quote_version,c.accepted_snapshot_hash,v.snapshot_hash,v.snapshot->>'terms_conditions_zh' terms,
+            md5(o.submission_snapshot::text) frozen_order,md5(c.accepted_scope_snapshot::text) claim_scope
+       FROM orders o JOIN structured_manual_quote_claims c ON c.converted_order_id=o.id AND c.org_id=o.org_id
+       JOIN structured_manual_quote_versions v ON v.id=c.quote_version_id AND v.quote_id=c.quote_id AND v.version=c.quote_version
+      WHERE o.id=$1 AND o.paid_at IS NOT NULL AND c.payment_status='paid'`, [orderId])).rows[0]!;
+  const signed = await contract();
+  assert.equal(signed.terms, acceptedTerms);
+  const route = `/orders/${orderId}`;
+  const {body:ctx} = await clientA.fetch(route + "/send-items");
+  assert.equal(ctx.preferences.batch_choice, null);
+  const {body:choice} = await clientA.fetch(route + "/send-items/preferences", {
+    batch_delivery_mode:"independent_first", allow_partial_batch_inspection:true,
+    confirm_batch_choice:true, expected_batch_choice_revision:ctx.preferences.batch_choice_revision,
+  });
+  assert.equal(choice.batch_choice, "independent_first");
+  assert.equal(choice.batch_choice_revision, ctx.preferences.batch_choice_revision + 1);
+  assert(choice.batch_choice_at);
+
+  const {rows:lines} = await pool.query<{id:string; quantity:number; group_id:string}>(
+    "SELECT id,quantity,options->>'service_group_id' group_id FROM order_lines WHERE order_id=$1 ORDER BY id", [orderId]);
+  assert.equal(lines.reduce((n,l) => n + l.quantity, 0), expectedTotal);
+  const cartons = [
+    ...selectedLines.map(id => ({line:lines.find(l => l.id === id)!, qty:1, select:true})),
+    ...lines.map(line => ({line, qty:line.quantity - Number(selectedLines.includes(line.id)), select:false})),
+  ].filter(c => c.qty > 0);
+  const parcels = cartons.map(({line,qty}) => ({
+    tracking_no:"YT39" + randomUUID().replaceAll("-","").slice(0,14).toUpperCase(),
+    carrier_code:"yto", service_group_ids:[line.group_id], expected_parcel_qty:qty,
+  }));
+  const {body:registered} = await clientA.fetch(route + "/parcels", {parcels}, "POST", 201);
+  assert.equal(registered.parcels.length, cartons.length);
+  const {body:afterRegistration} = await clientA.fetch(route + "/send-items");
+  assert.equal(afterRegistration.preferences.batch_choice, "independent_first");
+  assert.equal(afterRegistration.preferences.batch_choice_revision, choice.batch_choice_revision);
+  assert.equal(afterRegistration.preferences.batch_choice_at, choice.batch_choice_at);
+  const {rows:[locations]} = await pool.query(`SELECT
+    (SELECT id FROM storage_locations WHERE code='R-01' AND active) receiving,
+    (SELECT id FROM storage_locations WHERE code='S-01' AND active) storage`);
+  assert(locations.receiving && locations.storage);
+
+  const plans = new Map<string, {id:string; itemId:string; key:string}>();
+  const progress = async () => (await pool.query(`SELECT count(*)::int AS identified,
+      count(*) FILTER (WHERE w.label_readback_required AND w.label_readback_verified_at IS NOT NULL)::int AS verified,
+      max(w.label_readback_verified_at) AS latest
+    FROM order_lines l JOIN order_line_item_links a ON a.order_line_id=l.id AND a.unlinked_at IS NULL
+    JOIN warehouse_items w ON w.id=a.item_id AND w.org_id=l.org_id
+    WHERE l.order_id=$1 AND w.identity_state='identified' AND w.identified_at IS NOT NULL`, [orderId])).rows[0]!;
+  async function assertBlocked(lineId: string) {
+    const plan = plans.get(lineId)!;
+    const state = async () => (await pool.query(`SELECT o.state,o.revision,o.sampled_receipt_verified_at,
+        o.samples_ready_at,o.sla_due_at,p.status,p.selected_qty,
+        (SELECT count(*)::int FROM compiled_task_batches WHERE order_id=o.id) AS batches,
+        (SELECT count(*)::int FROM inspection_tasks t JOIN order_lines l ON l.id=t.order_line_id WHERE l.order_id=o.id) AS tasks,
+        (SELECT count(*)::int FROM outbox_events WHERE type='sampling.batch_compiled' AND payload->>'order_id'=o.id::text) AS emitted
+      FROM orders o JOIN sampling_plan_versions p ON p.order_id=o.id WHERE o.id=$1 AND p.id=$2`,
+      [orderId,plan.id])).rows[0]!;
+    const before = await state();
+    assert.equal(before.state, "awaiting_samples");
+    assert.equal(before.status, "locked");
+    assert.equal(before.selected_qty, 1);
+    assert.equal(before.sampled_receipt_verified_at, null);
+    assert.equal(before.batches, 0);
+    assert.equal(before.tasks, 0);
+    assert.equal(before.emitted, 0);
+    const {body:denied} = await receiver.fetch(`/staff/sampling-plans/${plan.id}/compile`, {}, "POST", 409, plan.key);
+    assert.equal(denied.error.code, "ORDER_GATE_UNSATISFIED");
+    assert.deepEqual(await state(), before, "A premature compile must roll back the plan, order, tasks, batch and event.");
+  }
+
+  for (const [i,{line,qty,select}] of cartons.entries()) {
+    const {body:pkg} = await receiver.fetch("/staff/receiving/check-in", {
+      tracking_no:parcels[i]!.tracking_no, carrier_code:"yto", location_id:locations.receiving,
+      outer_condition:"intact", outer_media_ids:[await receiver.uploadOuterPhoto()],
+    }, "POST", 201);
+    assert.equal(pkg.advice_id, registered.parcels[i].advice_id);
+    const {body:unpacked} = await receiver.fetch(`/staff/receiving/packages/${pkg.id}/unpack`, {
+      revision:pkg.revision, batch_units:{quantity:qty, location_id:locations.storage}, complete_unpack:true,
+    }, "POST", 201);
+    const items = unpacked.items as Array<{id:string; code:string}>;
+    assert.equal(items.length, qty);
+    const {body:identified} = await receiver.fetch(`/staff/packages/${pkg.id}/identify`, {
+      revision:unpacked.revision, mode:"same_scope_batch", item_ids:items.map(item => item.id),
+      order_line_id:line.id, service_group_id:line.group_id, auto_create_print_job:true, require_label_readback:true,
+    });
+    assert.equal(identified.label_readback_required, true);
+    if (i === cartons.length - 1) {
+      const pending = await progress();
+      assert.equal(pending.identified, expectedTotal);
+      assert.equal(pending.verified, expectedTotal - qty);
+      await assertBlocked(selectedLines[0]!); // All cartons present, but the last mandatory labels are unread.
+    }
+    await receiver.fetch("/staff/receiving/readback", {
+      print_job_id:identified.print_job.job.id, scanned_codes:items.map(item => item.code),
+    });
+    if (select) {
+      const itemId = items[0]!.id;
+      const {body:{plan}} = await receiver.fetch("/staff/sampling-plans/lock", {
+        order_id:orderId, order_line_id:line.id, selection_method:"designated_samples",
+        designated_item_ids:[itemId], allow_partial_batch:true,
+      }, "POST", 201);
+      plans.set(line.id, {id:plan.id, itemId, key:randomUUID()});
+      assert.equal((await progress()).verified, i + 1);
+      await assertBlocked(line.id); // Both the customer and operator requested a partial batch.
+    }
+  }
+
+  const received = await progress();
+  assert.equal(received.verified, expectedTotal);
+  assert(received.latest);
+  const results = new Map<string, {itemId:string; compiled:{tasks:{id:string}[];compiled_batch:{id:string}}}>();
+  assert.equal(plans.size, selectedLines.length);
+  for (const [lineId,plan] of plans) {
+    const {body:compiled} = await receiver.fetch(`/staff/sampling-plans/${plan.id}/compile`, {}, "POST", 200, plan.key);
+    assert.equal(compiled.tasks.length, 1);
+    assert.equal(compiled.compiled_batch.compiled_qty, 1);
+    const {rows:[task]} = await pool.query(`SELECT a.item_id,o.sampled_receipt_verified_at
+      FROM inspection_tasks t JOIN order_line_item_links a ON a.id=t.assignment_id
+      JOIN order_lines l ON l.id=t.order_line_id JOIN orders o ON o.id=l.order_id
+      WHERE t.id=$1 AND t.order_line_id=$2 AND o.id=$3`, [compiled.tasks[0].id,lineId,orderId]);
+    assert.equal(task.item_id, plan.itemId);
+    assert.equal(task.sampled_receipt_verified_at.toISOString(), received.latest.toISOString());
+    results.set(lineId, {itemId:plan.itemId, compiled});
+  }
+  assert.deepEqual(await contract(), signed, "Receipt and a later shipping choice must not rewrite the accepted quote.");
+  return results;
+}
+
 test("T39-1 (PUB-11): Guest inquiry -> verified identity claim -> idempotent order -> Stripe webhook settlement -> Send Your Items unlock", async () => {
   const inq = await createVerifiedGuestInquiry(customerA.email, "T39-1 Oversized & 5-Supplier Compare");
   const sent = await issueStructuredManualQuote(inq.inquiryId, { discountCents: 5000,specialScope:true });
@@ -679,19 +829,10 @@ test("T39-1 (PUB-11): Guest inquiry -> verified identity claim -> idempotent ord
   await receiver.loginWithMfa("receiving@qcw.test");
   await inspector.loginWithMfa("inspector@qcw.test");
   const {rows:[operator]} = await pool.query("SELECT user_id FROM user_emails WHERE normalized_email='inspector@qcw.test'");
-  const pkgId = randomUUID(), itemId = randomUUID();
-  await pool.query(`INSERT INTO packages(id,code,org_id,received_by,received_at,received_quantity,state)
-    VALUES($1,$2,$3,$4,now(),1,'checked_in')`, [pkgId,`P-${randomUUID().slice(0,6).toUpperCase()}`,specialLine.org_id,operator.user_id]);
-  await pool.query(`INSERT INTO warehouse_items(id,code,org_id,package_id,intake_batch_id,identity_state,condition_state,custody_state,received_at)
-    VALUES($1,$2,$3,$4,$5,'identified','good','stored',now())`,
-    [itemId,`S-${randomUUID().slice(0,6).toUpperCase()}`,specialLine.org_id,pkgId,randomUUID()]);
-  await receiver.fetch(`/staff/packages/${pkgId}/identify`,{
-    revision:1,mode:"same_scope_batch",item_ids:[itemId],order_line_id:specialLine.id,auto_create_print_job:false,require_label_readback:false,
-  });
-  const {body:{plan}} = await receiver.fetch("/staff/sampling-plans/lock",{
-    order_id:orderId,order_line_id:specialLine.id,selection_method:"designated_samples",designated_item_ids:[itemId],allow_partial_batch:true,
-  },"POST",201);
-  const {body:compiled} = await receiver.fetch(`/staff/sampling-plans/${plan.id}/compile`,{});
+  const intake = await receiveQuotedSamples(receiver, orderId, [specialLine.id], 10, "全件到仓点收后 4 个工作日内完成。");
+  const {itemId, compiled} = intake.get(specialLine.id)!;
+  assert.equal((await pool.query("SELECT batch_sla_days FROM compiled_task_batches WHERE id=$1",
+    [compiled.compiled_batch.id])).rows[0]!.batch_sla_days, 4);
   const taskPath = `/staff/inspection-tasks/${compiled.tasks[0].id}`;
   const {body:task} = await inspector.fetch(taskPath);
   assert.equal(task.template_version_id, specialLine.template_version_id);
@@ -1591,21 +1732,9 @@ test("T39-5: two non-default products remain bound through approval, conversion,
 
   const receiver = new Client();
   await receiver.loginWithMfa("receiving@qcw.test");
-  const {rows:[operator]} = await pool.query("SELECT user_id FROM user_emails WHERE normalized_email='receiving@qcw.test'");
+  const intake = await receiveQuotedSamples(receiver, orderId, result.map(line => line.id), 5, "以所列商品点收完成为起算条件。");
   for (const line of result) {
-    const pkgId = randomUUID(), itemId = randomUUID();
-    await pool.query(`INSERT INTO packages(id,code,org_id,received_by,received_at,received_quantity,state)
-      VALUES($1,$2,$3,$4,now(),1,'checked_in')`, [pkgId,`P-${randomUUID().slice(0,6).toUpperCase()}`,line.org_id,operator.user_id]);
-    await pool.query(`INSERT INTO warehouse_items(id,code,org_id,package_id,intake_batch_id,identity_state,condition_state,custody_state,received_at)
-      VALUES($1,$2,$3,$4,$5,'identified','good','stored',now())`,
-      [itemId,`S-${randomUUID().slice(0,6).toUpperCase()}`,line.org_id,pkgId,randomUUID()]);
-    await receiver.fetch(`/staff/packages/${pkgId}/identify`, {
-      revision:1, mode:"same_scope_batch", item_ids:[itemId], order_line_id:line.id, auto_create_print_job:false, require_label_readback:false,
-    });
-    const {body:{plan}} = await receiver.fetch("/staff/sampling-plans/lock", {
-      order_id:orderId, order_line_id:line.id, selection_method:"designated_samples", designated_item_ids:[itemId], allow_partial_batch:true,
-    }, "POST", 201);
-    const {body:compiled} = await receiver.fetch(`/staff/sampling-plans/${plan.id}/compile`, {});
+    const {compiled} = intake.get(line.id)!;
     const {rows:[task]} = await pool.query(`SELECT t.template_version_id,b.batch_sla_days
       FROM inspection_tasks t JOIN compiled_task_batches b ON b.id=t.compiled_batch_id
       WHERE t.id=$1 AND t.order_line_id=$2`, [compiled.tasks[0].id,line.id]);

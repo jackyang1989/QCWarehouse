@@ -83,3 +83,45 @@ export async function withReadbackLock<T>(read: () => Promise<T>): Promise<T> {
     throw error;
   }
 }
+
+// Called under the order lock. The displayed first receipt is historical;
+// permission to start a new batch requires the *current* linked scope.
+export async function readCurrentSampledReceipt(db: DB, id: string, lockItems = false): Promise<Date | null> {
+  if (lockItems) {
+    await withReadbackLock(() => db.query(`SELECT w.id FROM orders o
+      JOIN order_lines l ON l.order_id=o.id AND l.org_id=o.org_id
+      JOIN expected_items e ON e.order_line_id=l.id AND e.in_scope
+      JOIN order_line_item_links a ON a.expected_item_id=e.id AND a.order_line_id=l.id
+        AND a.org_id=o.org_id AND a.unlinked_at IS NULL
+      JOIN warehouse_items w ON w.id=a.item_id AND w.org_id=o.org_id
+      WHERE o.id=$1 ORDER BY w.id FOR SHARE OF w NOWAIT`, [id]));
+  }
+  const {rows} = await db.query<PhysicalReadinessEvidence & {
+    verified: boolean;
+    not_after: Date;
+  }>(`SELECT w.received_at AS "receivedAt", w.identified_at AS "identifiedAt",
+        COALESCE(w.label_readback_required,false) AS "labelReadbackRequired",
+        w.label_readback_verified_at AS "verifiedReadbackAt",
+        COALESCE(w.identity_state='identified' AND p.state IN ('checked_in','stored') AND
+          (w.custody_state IN ('received','stored') OR
+            (w.custody_state IN ('outbound','disposed','shipped','dispatched','handed_over') AND
+              EXISTS(SELECT 1 FROM inspection_tasks t
+                WHERE t.order_line_id=l.id AND t.state IN ('SUBMITTED','QA_APPROVED')
+                  AND (t.assignment_id=a.id OR EXISTS(SELECT 1 FROM group_members gm
+                    WHERE gm.group_id=t.group_id AND gm.assignment_id=a.id AND gm.order_line_id=l.id))))),false) AS verified,
+        statement_timestamp() AS not_after
+      FROM orders o
+      JOIN order_lines l ON l.order_id=o.id AND l.org_id=o.org_id
+      JOIN expected_items e ON e.order_line_id=l.id AND e.in_scope
+      LEFT JOIN order_line_item_links a ON a.expected_item_id=e.id AND a.order_line_id=l.id
+        AND a.org_id=o.org_id AND a.unlinked_at IS NULL
+      LEFT JOIN warehouse_items w ON w.id=a.item_id AND w.org_id=o.org_id
+      LEFT JOIN packages p ON p.id=w.package_id AND p.org_id=o.org_id
+      WHERE o.id=$1 AND o.paid_at IS NOT NULL
+        AND o.state IN ('awaiting_samples','queued','inspecting','qa_review')
+        AND EXISTS(SELECT 1 FROM compiled_task_batches b
+          WHERE b.order_id=o.id AND b.org_id=o.org_id AND b.status<>'cancelled')
+        AND NOT EXISTS(SELECT 1 FROM order_blocks ob WHERE ob.order_id=o.id AND ob.resolved_at IS NULL)`, [id]);
+  if (!rows.length || rows.some(r => !r.verified)) return null;
+  return verifiedPhysicalReadiness(rows, rows[0]!.not_after);
+}

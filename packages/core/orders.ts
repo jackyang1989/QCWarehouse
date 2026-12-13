@@ -9,7 +9,8 @@ import { inboundParcelOrders, inboundShortageConfirmed, orderAttributedParcelIte
 import { scopeSupplementForOrder } from "./scope-payment";
 import { customerItemHandlingHoldSql } from "./storage";
 import { itemInspectionStageSql } from "./inspection-stage";
-import { verifiedPhysicalReadiness, type PhysicalReadinessEvidence } from "./batch-readiness-evidence";
+import { readCurrentSampledReceipt } from "./batch-readiness-evidence";
+import { canQueueOrderAfterLegacyReceipt } from "./inspection-batch-agreement";
 
 export const checkSchema = z.object({
   key:z.string().min(1).max(80), label:z.string().min(1).max(120), zh:z.string().min(1).max(120),
@@ -193,37 +194,11 @@ export const orderAcceptsSampleAssignmentSql=`o.paid_at is not null and (
   )
 )`;
 
-// The order lock is held by both callers. Queuing one paid batch does not
-// certify the receipt of any other commissioned item or change an old fact.
 export async function recordSampledOrderReceipt(db: DB, id: string) {
-  const {rows} = await db.query<PhysicalReadinessEvidence & {
-    verified: boolean;
-    not_after: Date;
-  }>(`SELECT w.received_at AS "receivedAt", w.identified_at AS "identifiedAt",
-        COALESCE(w.label_readback_required,false) AS "labelReadbackRequired",
-        w.label_readback_verified_at AS "verifiedReadbackAt",
-        COALESCE(w.identity_state='identified' AND p.state IN ('checked_in','stored') AND
-          (w.custody_state IN ('received','stored') OR
-            (w.custody_state IN ('outbound','disposed','shipped','dispatched','handed_over') AND
-              EXISTS(SELECT 1 FROM inspection_tasks t
-                WHERE t.order_line_id=l.id AND t.state IN ('SUBMITTED','QA_APPROVED')
-                  AND (t.assignment_id=a.id OR EXISTS(SELECT 1 FROM group_members gm
-                    WHERE gm.group_id=t.group_id AND gm.assignment_id=a.id AND gm.order_line_id=l.id))))),false) AS verified,
-        statement_timestamp() AS not_after
-      FROM orders o
-      JOIN order_lines l ON l.order_id=o.id AND l.org_id=o.org_id
-      JOIN expected_items e ON e.order_line_id=l.id AND e.in_scope
-      LEFT JOIN order_line_item_links a ON a.expected_item_id=e.id AND a.order_line_id=l.id
-        AND a.org_id=o.org_id AND a.unlinked_at IS NULL
-      LEFT JOIN warehouse_items w ON w.id=a.item_id AND w.org_id=o.org_id
-      LEFT JOIN packages p ON p.id=w.package_id AND p.org_id=o.org_id
-      WHERE o.id=$1 AND o.sampled_receipt_verified_at IS NULL AND o.paid_at IS NOT NULL
-        AND o.state IN ('awaiting_samples','queued','inspecting','qa_review')
-        AND EXISTS(SELECT 1 FROM compiled_task_batches b
-          WHERE b.order_id=o.id AND b.org_id=o.org_id AND b.status<>'cancelled')
-        AND NOT EXISTS(SELECT 1 FROM order_blocks ob WHERE ob.order_id=o.id AND ob.resolved_at IS NULL)`, [id]);
-  if (!rows.length || rows.some(r => !r.verified)) return;
-  const readyAt = verifiedPhysicalReadiness(rows, rows[0]!.not_after);
+  const current = await one<{sampled_receipt_verified_at:Date|null}>(db,
+    "SELECT sampled_receipt_verified_at FROM orders WHERE id=$1", [id]);
+  if (current.sampled_receipt_verified_at) return;
+  const readyAt = await readCurrentSampledReceipt(db,id);
   if (readyAt) await db.query(`UPDATE orders SET samples_ready_at=COALESCE(samples_ready_at,$2),
       sampled_receipt_verified_at=$2,revision=revision+1
     WHERE id=$1 AND sampled_receipt_verified_at IS NULL`, [id, readyAt]);
@@ -255,6 +230,14 @@ export async function refreshOrdersAfterSampleReadback(db: DB, verifiedItemIds: 
   return rows.map(row => row.order_id);
 }
 
+export async function refreshOrdersAfterDeclaredCarton(db: DB, packageId: string) {
+  const {rows} = await db.query<{id:string}>(`SELECT o.id FROM packages p
+    JOIN advice_orders a ON a.advice_id=p.advice_id AND a.org_id=p.org_id
+    JOIN orders o ON o.id=a.order_id AND o.org_id=a.org_id
+    WHERE p.id=$1 AND o.state='awaiting_samples' AND o.paid_at IS NOT NULL ORDER BY o.id`,[packageId]);
+  for (const row of rows) await readyOrder(db,row.id);
+}
+
 export async function readyOrder(db:DB,id:string) {
   const order=await one(db,"select * from orders where id=$1 for update",[id]);
   if (!order.sampled_receipt_verified_at && order.paid_at && ["queued","inspecting","qa_review"].includes(order.state)) {
@@ -272,6 +255,7 @@ export async function readyOrder(db:DB,id:string) {
   if(samplingControlled.n>0) return;
   const counts=await orderItemReadiness(db,id);
   if(!counts.total || counts.total!==counts.ready || (await db.query("select 1 from order_blocks where order_id=$1 and resolved_at is null",[id])).rowCount) return;
+  if(!await canQueueOrderAfterLegacyReceipt(db,id,order.org_id)) return;
   const lines=(await db.query(`select l.*,st.code service from order_lines l join service_offers o on o.id=l.offer_id join service_types st on st.id=o.service_type_id where l.order_id=$1`,[id])).rows;
   for(const line of lines) {
     const inScopeCount=await one<{n:number}>(db,"select count(*)::int n from expected_items where order_line_id=$1 and in_scope",[line.id]);

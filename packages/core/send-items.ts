@@ -5,6 +5,7 @@ import { requireCustomerActive } from "./auth";
 import { audit, code, event, guard, isDemo, lock, one, organization, Problem, role, uuid, type Actor } from "./common";
 import { demoWarehouseAddressZh, usableWarehouseAddressSql } from "./demo-fixtures";
 import { advise, candidates, linkParcelToOrder, pendingIntakeClaimSql, savePhoto, validCarrier, waybill } from "./intake";
+import { readyOrder } from "./orders";
 
 export const registerOrderParcelItemSchema = z
   .object({
@@ -1053,7 +1054,7 @@ export async function registerOrderParcels(db: DB, actor: Actor, orderId: string
 
   await db.query(
     `UPDATE order_send_items_configs
-     SET tracking_pending_declared = false, updated_at = now(), updated_by = $2
+     SET updated_at = now(), updated_by = $2
      WHERE order_id = $1`,
     [order.id, actor.id],
   );
@@ -1246,6 +1247,10 @@ export async function updateOrderSendItemsPreferences(db: DB, actor: Actor, orde
     batch_delivery_mode: updated.batch_delivery_mode,
     tracking_pending_declared: updated.tracking_pending_declared,
   });
+  if (order.state==="awaiting_samples" && (choiceChanged ||
+      (config.tracking_pending_declared && input.tracking_pending_declared===false))) {
+    await readyOrder(db,order.id);
+  }
   return {
     order_id: order.id,
     ...evidence,

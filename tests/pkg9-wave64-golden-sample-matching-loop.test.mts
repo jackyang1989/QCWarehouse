@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
+import sharp from "sharp";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
@@ -131,6 +132,22 @@ class Client {
     const data = text ? JSON.parse(text) : {};
     return { status: raw.status, headers: raw.headers, body: data };
   }
+  async uploadOuterPhoto() {
+    const png = await sharp({create:{width:16,height:16,channels:3,background:{r:210,g:225,b:240}}}).png().toBuffer();
+    const form = new FormData();
+    form.set("kind", "intake_outer");
+    form.set("photo", new File([new Uint8Array(png)], "outer.png", {type:"image/png"}));
+    const request = new Request(`${appOrigin}/api/v1/staff/media`, {
+      method:"POST", body:form, headers:{
+        cookie:[...this.jar].map(([k,v]) => k + "=" + v).join("; "),
+        "x-csrf-token":this.jar.get("qcw_csrf")!, origin:appOrigin,
+      },
+    });
+    const response = await handle(request, "/staff/media");
+    assert.equal(response.status, 201);
+    return (await response.json()).id as string;
+  }
+
   async loginEmail(email: string, withMfa = true) {
     const start = await this.fetch("/auth/otp/request", { email }, "POST", 202);
     await this.fetch("/auth/otp/verify", {
@@ -217,6 +234,7 @@ let custB: Awaited<ReturnType<typeof createCustomer>>;
 
 let whAId: string;
 let whBId: string;
+let locReceivingId: string;
 let locPostId: string;
 let locVaultId: string;
 let tShirtId: string;
@@ -258,6 +276,7 @@ before(async () => {
 
   whAId = randomUUID();
   whBId = randomUUID();
+  locReceivingId = randomUUID();
   locPostId = randomUUID();
   locVaultId = randomUUID();
   await pool.query(
@@ -269,8 +288,10 @@ before(async () => {
   await pool.query(
     `INSERT INTO storage_locations (id, code, zone, capacity, active, warehouse_id)
      VALUES ($1, $3, 'post_inspection', 500, true, $5),
-            ($2, $4, 'reference', 200, true, $5)`,
-    [locPostId, locVaultId, `PST64-${locPostId.slice(0, 4)}`, `VLT64-${locVaultId.slice(0, 4)}`, whAId],
+            ($2, $4, 'reference', 200, true, $5),
+            ($6, $7, 'receiving', 500, true, $5)`,
+    [locPostId, locVaultId, `PST64-${locPostId.slice(0, 4)}`, `VLT64-${locVaultId.slice(0, 4)}`, whAId,
+      locReceivingId, `RCV64-${locReceivingId.slice(0, 4)}`],
   );
 
   superAdmin = await createStaff(["super_admin"], "sa-228b", [whAId, whBId]);
@@ -558,6 +579,7 @@ async function createAndPayMatchingCart(
       catalog_product_type_id: tShirtId,
       reference_sample_id: referenceSampleId,
       group_label: `Match-${qty}pcs`,
+      sampling_strategy: "designated_samples",
       expected_inbound_qty: qty,
       purchased_base_inspection_qty: qty,
       preset: "basic",
@@ -591,52 +613,119 @@ async function receiveAndIdentifyIncomingMatchSamples(args: {
   serviceGroupId: string;
   qty: number;
   prefix: string;
+  splitDelivery?: boolean;
 }) {
-  const pkgId = randomUUID();
-  await pool.query(
-    `INSERT INTO packages (id, code, org_id, warehouse_id, location_id, received_by, received_at, state, outer_condition, unpack_status)
-     VALUES ($1, $2, $3, $4, $5, $6, now(), 'stored', 'intact', 'contents_mapped')`,
-    [pkgId, `P64M-${pkgId.slice(0, 6).toUpperCase()}`, args.orgId, whAId, locPostId, receiverA.userId],
+  const { rows: expectedRows } = await pool.query<{ id:string; position:number; order_id:string; reference_id:string }>(
+    `SELECT e.id,e.position,l.order_id,l.options->>'reference_id' reference_id
+       FROM expected_items e JOIN order_lines l ON l.id=e.order_line_id
+       JOIN commerce_service_groups g ON g.id=$3 AND g.converted_order_id=l.order_id AND g.org_id=l.org_id
+      WHERE l.id=$1 AND l.org_id=$2 AND e.in_scope AND l.options->>'service_group_id'=g.id::text
+        AND g.service_type='reference_match' AND g.sampling_strategy='designated_samples'
+      ORDER BY e.position`, [args.orderLineId,args.orgId,args.serviceGroupId],
   );
-  const expectedRows = (
-    await pool.query<{ id: string; position: number }>(
-      `SELECT id, position FROM expected_items WHERE order_line_id = $1 AND in_scope ORDER BY position ASC`,
-      [args.orderLineId],
-    )
-  ).rows;
   assert.equal(expectedRows.length, args.qty);
+  assert.equal(args.orgId, custA.orgId);
+  const { order_id:orderId, reference_id:referenceId } = expectedRows[0]!;
+  assert(referenceId);
+  const route = `/orders/${orderId}`;
+  const receiver = receiverA.client;
   const itemIds: string[] = [];
   const itemCodes: string[] = [];
-  for (let i = 0; i < args.qty; i++) {
-    const exp = expectedRows[i]!;
-    const itemId = randomUUID();
-    const itemCode = `${args.prefix}-U${i + 1}-${itemId.slice(0, 4).toUpperCase()}`;
-    await pool.query(
-      `INSERT INTO warehouse_items (
-         id, code, org_id, package_id, location_id, intake_batch_id,
-         service_group_id, identity_state, condition_state, custody_state,
-         received_at, item_kind, actual_attributes, label_readback_required, label_readback_verified_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,'identified','good','stored',now(),'physical_unit',$8::jsonb,true,now())`,
-      [
-        itemId,
-        itemCode,
-        args.orgId,
-        pkgId,
-        locPostId,
-        randomUUID(),
-        args.serviceGroupId,
-        JSON.stringify({ sku_code: `SKU-${args.prefix}`, size_label: "M" }),
-      ],
-    );
-    await pool.query(
-      `INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at)
-       VALUES ($1,$2,$3,$4,$5,now())`,
-      [randomUUID(), args.orgId, args.orderLineId, exp.id, itemId],
-    );
-    itemIds.push(itemId);
-    itemCodes.push(itemCode);
+
+  // A signed independent-first choice for ordinary items cannot split a matching group.
+  if (args.splitDelivery) {
+    assert.equal(args.qty, 5);
+    const {body:before} = await custA.client.fetch(route + "/send-items");
+    const {body:choice} = await custA.client.fetch(route + "/send-items/preferences", {
+      batch_delivery_mode:"independent_first", allow_partial_batch_inspection:true,
+      confirm_batch_choice:true, expected_batch_choice_revision:before.preferences.batch_choice_revision,
+    });
+    assert.equal(choice.batch_choice, "independent_first");
+    assert.equal(choice.batch_choice_revision, before.preferences.batch_choice_revision + 1);
+    assert(choice.batch_choice_at);
   }
-  return { pkgId, itemIds, itemCodes };
+  const quantities = args.splitDelivery ? [1,3,1] : [args.qty];
+  const parcels = quantities.map(qty => ({
+    tracking_no:"YT64" + randomUUID().replaceAll("-","").slice(0,14).toUpperCase(),
+    carrier_code:"yto", service_group_ids:[args.serviceGroupId], expected_parcel_qty:qty,
+  }));
+  const {body:registered} = await custA.client.fetch(route + "/parcels", {parcels}, "POST", 201);
+  assert.equal(registered.parcels.length, quantities.length);
+
+  async function rejectIncomplete(ids:string[], verified:number, allowPartial=false) {
+    const {body:ctx} = await custA.client.fetch(route + "/send-items");
+    assert.equal(ctx.preferences.batch_choice, "independent_first");
+    assert.equal(ctx.preferences.allow_partial_batch_inspection, true);
+    assert(ctx.preferences.batch_choice_at);
+    for (const action of ["preview","lock"]) {
+      const {body:denied} = await receiver.fetch("/staff/sampling-plans/" + action, {
+        order_id:orderId, order_line_id:args.orderLineId, service_group_id:args.serviceGroupId,
+        selection_method:"designated_samples", designated_item_ids:ids, target_qty:ids.length,
+        allow_partial_batch:allowPartial,
+      }, "POST", 409);
+      assert.equal(denied.error.code, "ORDER_GATE_UNSATISFIED");
+    }
+    // No partial plan to compile, not even a reservation that was immediately released.
+    const {rows:[state]} = await pool.query(`SELECT
+      (SELECT count(*)::int FROM warehouse_items w WHERE w.service_group_id=$1 AND w.identity_state='identified'
+        AND w.label_readback_required AND w.label_readback_verified_at>=w.identified_at) verified,
+      (SELECT count(*)::int FROM sampling_plan_versions WHERE order_line_id=$2) plans,
+      (SELECT count(*)::int FROM compiled_task_batches WHERE order_id=$3) batches,
+      (SELECT count(*)::int FROM inspection_tasks WHERE order_line_id=$2) tasks,
+      (SELECT count(*)::int FROM reference_reservations WHERE reference_id=$4) reservations`,
+      [args.serviceGroupId,args.orderLineId,orderId,referenceId]);
+    assert.deepEqual(state, {verified,plans:0,batches:0,tasks:0,reservations:0});
+  }
+
+  for (const [i,qty] of quantities.entries()) {
+    const {body:pkg} = await receiver.fetch("/staff/receiving/check-in", {
+      warehouse_id:whAId, location_id:locReceivingId, carrier_code:"yto",
+      tracking_no:parcels[i]!.tracking_no, outer_condition:"intact", outer_media_ids:[await receiver.uploadOuterPhoto()],
+    }, "POST", 201);
+    assert.equal(pkg.advice_id, registered.parcels[i].advice_id);
+    const {body:unpacked} = await receiver.fetch(`/staff/receiving/packages/${pkg.id}/unpack`, {
+      revision:pkg.revision, batch_units:{quantity:qty,location_id:locPostId}, complete_unpack:true,
+    }, "POST", 201);
+    const items = unpacked.items as Array<{id:string;code:string}>;
+    assert.equal(items.length, qty);
+    const expected = expectedRows.slice(itemIds.length,itemIds.length+qty);
+    const {body:identified} = await receiver.fetch(`/staff/packages/${pkg.id}/identify`, {
+      revision:unpacked.revision, mode:"same_scope_batch", item_ids:items.map(item=>item.id),
+      order_line_id:args.orderLineId, service_group_id:args.serviceGroupId, expected_item_ids:expected.map(e=>e.id),
+      observed_attributes:{sku_code:`SKU-${args.prefix}`,size_label:"M"}, require_label_readback:true, auto_create_print_job:true,
+    });
+    assert.equal(identified.order_id, orderId);
+    assert.equal(identified.label_readback_required, true);
+    const jobId = identified.print_job.job.id;
+    itemIds.push(...items.map(item=>item.id));
+    itemCodes.push(...items.map(item=>item.code));
+    if (args.splitDelivery && itemIds.length===5) await rejectIncomplete(itemIds,4); // Last unit identified, label still unread.
+    const {body:readback} = await receiver.fetch("/staff/receiving/readback", {
+      print_job_id:jobId, scanned_codes:items.map(item=>item.code),
+    });
+    assert.equal(readback.job.id, jobId);
+    assert.equal(readback.job.status, "readback_verified");
+    assert.equal(readback.job.verified_items, qty);
+    assert.deepEqual(readback.items.map((row:{target_id:string})=>row.target_id).sort(), items.map(item=>item.id).sort());
+    const {rows:confirmed} = await pool.query(
+      `SELECT e.id AS expected_id,w.id,w.code FROM warehouse_items w
+         JOIN packages p ON p.id=w.package_id AND p.org_id=w.org_id
+         JOIN order_line_item_links a ON a.item_id=w.id AND a.org_id=w.org_id AND a.unlinked_at IS NULL
+         JOIN expected_items e ON e.id=a.expected_item_id AND e.order_line_id=a.order_line_id AND e.in_scope
+        WHERE w.package_id=$1 AND w.service_group_id=$2 AND a.order_line_id=$3 AND w.identification_batch_id=$4
+          AND p.state IN ('checked_in','stored') AND p.received_at<=w.received_at AND w.received_at<=w.identified_at
+          AND w.identity_state='identified' AND w.identified_by=$5 AND w.label_readback_required
+          AND w.label_readback_verified_at>=w.identified_at AND w.label_readback_verified_by=$5 AND w.label_readback_job_id=$6
+        ORDER BY e.position`, [pkg.id,args.serviceGroupId,args.orderLineId,identified.batch_id,receiverA.userId,jobId],
+    );
+    assert.deepEqual(confirmed, items.map((item,index)=>({expected_id:expected[index]!.id,id:item.id,code:item.code})));
+    if (args.splitDelivery && itemIds.length<5) {
+      await rejectIncomplete(itemIds,itemIds.length);
+      if (itemIds.length===1) await rejectIncomplete(itemIds,1,true); // Customer and operator both asked for early processing.
+    }
+  }
+  if (args.splitDelivery) await rejectIncomplete(itemIds.slice(0,1),5); // All ready, but selected only one.
+  return { itemIds, itemCodes };
 }
 
 async function compileReferenceMatchTask(orderId: string, lineId: string, serviceGroupId: string, itemIds: string[]) {
@@ -701,8 +790,9 @@ async function publishMatchingFixture() {
     serviceGroupId: matchOrd.serviceGroupId,
     qty: 5,
     prefix: "M5",
+    splitDelivery: true,
   });
-  const { taskId } = await compileReferenceMatchTask(matchOrd.orderId, matchOrd.lineId, matchOrd.serviceGroupId, recv5.itemIds);
+  const { taskId, planId, batchId } = await compileReferenceMatchTask(matchOrd.orderId, matchOrd.lineId, matchOrd.serviceGroupId, recv5.itemIds);
 
   const activeResRows = (
     await pool.query<{ id: string; released_at: string | null }>(
@@ -711,6 +801,27 @@ async function publishMatchingFixture() {
     )
   ).rows;
   assert.equal(activeResRows.length, 1, "Compiled reference_match group must hold 1 active unreleased reservation");
+
+  // A retry through the same plan must retain the one task, group and reservation.
+  const {body:replay} = await receiverA.client.fetch(`/staff/sampling-plans/${planId}/compile`, {}, "POST", 200);
+  assert.deepEqual(replay.tasks.map((t:{id:string})=>t.id),[taskId]);
+  assert.equal(replay.compiled_batch.id,batchId);
+  assert.equal(replay.compiled_batch.compiled_qty,5);
+  assert.equal(replay.compiled_batch.is_partial_batch,false);
+  const {rows:members} = await pool.query(
+    `SELECT w.id,w.code,e.position FROM reference_reservations r
+       JOIN inspection_groups g ON g.id=r.group_id AND g.reference_id=r.reference_id AND g.purpose='reference_match'
+       JOIN inspection_tasks t ON t.group_id=g.id AND t.order_line_id=g.order_line_id
+       JOIN group_members m ON m.group_id=g.id AND m.order_line_id=g.order_line_id
+       JOIN order_line_item_links a ON a.id=m.assignment_id AND a.unlinked_at IS NULL
+       JOIN expected_items e ON e.id=a.expected_item_id AND e.order_line_id=g.order_line_id AND e.in_scope
+       JOIN warehouse_items w ON w.id=a.item_id AND w.org_id=a.org_id
+      WHERE r.id=$1 AND t.id=$2 AND t.compiled_batch_id=$3 AND w.service_group_id=$4
+      ORDER BY e.position`, [activeResRows[0]!.id,taskId,batchId,matchOrd.serviceGroupId],
+  );
+  assert.deepEqual(members,recv5.itemIds.map((id,i)=>({id,code:recv5.itemCodes[i],position:i+1})));
+  assert.equal((await pool.query("SELECT id FROM reference_reservations WHERE reference_id=$1",
+    [b1.referenceSampleId])).rowCount,1);
 
   // 3. Vault callout -> measure all 5 samples -> reseal to vault -> usage_count === 1
   const calloutRes = await inspectorA.client.fetch(`/staff/golden-samples/${b1.benchmarkId}/callout`, {
@@ -1389,7 +1500,17 @@ test("T64-7: matching reinspection by UUID revises the measured member against t
     members:original.matchingItemIds.map((id,i)=>({id,code:original.itemCodes[i]})),
     async verifyWorkstation({taskPath,detail,worker,support,foreignReviewer}){
       const code=original.itemCodes[2]!;
-      assert.match(code,/^M5-U3-/);
+      // Real unpack allocates S codes, never fixture-only M5-U3 prefixes.
+      assert.match(code,/^S\d{5,6}$/);
+      const {rows:third} = await pool.query(
+        `SELECT w.id,w.code FROM warehouse_items w
+           JOIN order_line_item_links a ON a.item_id=w.id AND a.org_id=w.org_id AND a.unlinked_at IS NULL
+           JOIN expected_items e ON e.id=a.expected_item_id AND e.order_line_id=a.order_line_id AND e.in_scope
+           JOIN label_print_job_items li ON li.job_id=w.label_readback_job_id AND li.target_id=w.id
+          WHERE e.order_line_id=$1 AND e.position=3 AND w.label_readback_verified_at>=w.identified_at
+            AND li.target_type='item' AND li.status='readback_verified'`, [original.lineId],
+      );
+      assert.deepEqual(third,[{id:member,code}]);
       assert.equal(detail.item_code,code);
       assert.deepEqual(detail.components.map((row:any)=>[row.id,row.code]),[[member,code]]);
       const checkOrigin=(tasks:any[])=>{
