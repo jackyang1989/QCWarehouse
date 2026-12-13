@@ -1615,6 +1615,24 @@ function orderNextAction(o:Row):{label:string;href:string} {
     default: return {label:"View progress",href:base};
   }
 }
+// /orders display labels only. Keep continuation URLs owned by orderNextAction
+// and preserve the configured service title even when a category is known.
+const orderListStateZh:Record<string,string>={
+  draft:"草稿",awaiting_payment:"待付款",awaiting_samples:"待收货",samples_ready:"样品已齐备",
+  queued:"待质检",inspecting:"质检中",qa_review:"复核中",report_ready:"报告已发布",
+  action_pending:"待处置",on_hold:"已暂停",cancelled:"已取消",closed:"已关闭",
+};
+const orderListServiceZh:Record<string,string>={
+  inspection:"商品质检",std:"标准质检",compare:"样品横向对比",reference_match:"确认样一致性核对",
+};
+const orderListSupplementZh:Record<string,string>={open:"待补款",expired:"补款报价已过期",processing:"补款处理中"};
+const orderListActionZh:Record<string,string>={
+  "Review scope charge":"查看范围变更补款","Review in cart":"在购物车中继续",
+  "Review expired quote":"查看已过期报价","Check previous payment status":"核对上次付款状态",
+  "Track payment confirmation":"查看付款确认进度","Complete payment":"继续付款",
+  "Register seller tracking":"登记卖家运单号","Track inbound parcels":"跟踪到仓包裹",
+  "Choose item handling":"选择实物处置方式","Review hold reason":"查看暂停原因","View progress":"查看进度",
+};
 const billingNames:Record<string,[string,string]>={
   inspection:["Inspection","质检"],dispatch:["Shipping","发运"],storage:["Storage","仓储"],
   open:["Awaiting payment","待付款"],paid:["Paid","已付款"],processing:["Processing","处理中"],void:["Voided","已作废"],
@@ -1811,8 +1829,10 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
       </div>
     </>}
     {isSecurity&&<AccountSecurity receivingCode={data.profile.receiving_code}/>}
-    {isOrders&&<div className="page-head row"><div><h1>Inspection orders</h1><p className="muted">Search by order number, SKU or seller tracking, monitor intake reconciliation, or continue an existing draft.</p></div>
-      <Link className="button primary" href="/orders/new">New inspection <span aria-hidden="true">→</span></Link></div>}
+    {isOrders&&<div className="page-head row"><div><h1>{copy("Inspection orders","质检订单")}</h1>
+      <p className="muted">{copy("Search by order number, SKU or seller tracking, monitor intake reconciliation, or continue an existing draft.",
+        "按订单号、SKU 或卖家运单号搜索，查看收货核对进度，或继续填写草稿。")}</p></div>
+      <Link className="button primary" href="/orders/new">{copy("New inspection","新建质检委托")} <span aria-hidden="true">→</span></Link></div>}
     {isHome&&(()=>{
       const inProgress=orders.filter((o:Row)=>!["closed","cancelled","report_ready","action_pending"].includes(o.state));
       const completed=orders.filter((o:Row)=>["report_ready","action_pending","closed"].includes(o.state));
@@ -1843,12 +1863,12 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
         </Panel>}
       </>;
     })()}
-    {isOrders&&<Panel title="Your orders">
+    {isOrders&&<Panel title={copy("Your orders","我的订单")}>
       <>
         <div className="actions" style={{marginBottom:10}}>
-          <Link className="button sm" href="/quotes">Structured Manual Quotes &amp; Claims →</Link>
+          <Link className="button sm" href="/quotes">{copy("Structured Manual Quotes & Claims →","人工报价与认领 →")}</Link>
         </div>
-        <div className="actions workspace-filters" style={{marginTop:0,marginBottom:12}} aria-label="Quick order status presets">
+        <div className="actions workspace-filters" style={{marginTop:0,marginBottom:12}} role="group" aria-label={copy("Quick order status presets","按订单状态快速筛选")}>
           {[
             ["","All orders"],
             ["awaiting_payment","Awaiting payment"],
@@ -1863,7 +1883,7 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
             const nextParams=new URLSearchParams(orderParams);
             nextParams.delete("page");
             if(st) nextParams.set("state",st); else nextParams.delete("state");
-            return <Link key={st||"all"} className={active?"button sm primary":"button sm"} href={"/orders"+(nextParams.size?"?"+nextParams:"")}>{lbl}</Link>;
+            return <Link key={st||"all"} aria-current={active?"true":undefined} className={active?"button sm primary":"button sm"} href={"/orders"+(nextParams.size?"?"+nextParams:"")}>{st?copy(lbl,orderListStateZh[st]):copy(lbl,"全部订单")}</Link>;
           })}
         </div>
         <form className="form inline-form" key={orderParams.toString()} onSubmit={event=>{
@@ -1876,49 +1896,59 @@ export function CustomerDesk({path,demo=false}:{path:string;demo?:boolean}) {
           }
           router.push("/orders"+(params.size?"?"+params:""));
         }}>
-          <label>Order, SKU, or tracking<input name="q" type="search" maxLength={68} defaultValue={orderParams.get("q")??""} placeholder="QW-..., SKU, or tracking…"/></label>
-          <label>Status<select name="state" defaultValue={orderParams.get("state")??""}><option value="">All statuses</option>
-            {Object.keys(orderNext).map(state=><option key={state} value={state}>{label(state)}</option>)}
-            <option value="closed">Closed</option>
+          <label>{copy("Order, SKU, or tracking","订单号、SKU 或运单号")}<input name="q" type="search" maxLength={68} defaultValue={orderParams.get("q")??""} placeholder={copy("QW-..., SKU, or tracking…","输入订单号、SKU 或运单号…")}/></label>
+          <label>{copy("Status","订单状态")}<select name="state" defaultValue={orderParams.get("state")??""}><option value="">{copy("All statuses","全部状态")}</option>
+            {Object.keys(orderNext).map(state=><option key={state} value={state}>{copy(label(state),orderListStateZh[state])}</option>)}
+            <option value="closed">{copy("Closed",orderListStateZh.closed)}</option>
           </select></label>
-          <button type="submit" className="button">Apply filters</button>
-          {orderParams.size>0&&<Link href="/orders">Clear filters</Link>}
+          <button type="submit" className="button">{copy("Apply filters","应用筛选")}</button>
+          {orderParams.size>0&&<Link href="/orders">{copy("Clear filters","清除筛选")}</Link>}
         </form>
       </>
-      {orderList.error&&<><ErrorBlock error={orderList.error}/><button type="button" onClick={orderList.reload}>Retry orders</button></>}
-      {!orderList.data&&!orderList.error&&<p role="status">Loading orders…</p>}
-      {visibleOrders.length?<Table headers={["Order","Service & intake counts","Inspection status","Payment","Report","Updated","Next action"]} rows={visibleOrders.map(o=>{
+      {orderList.denied||orderList.error?<><ErrorBlock error={orderList.denied
+        ?copy("Cannot access orders. Check your sign-in and account permissions.","无法查看订单，请检查登录状态和账户权限。")
+        :copy(orderList.error,orderList.interrupted||orderList.error==="Connection interrupted. Check your connection and try again."
+          ?"网络连接中断，未能加载订单。请检查网络后重试。":"未能加载订单，请稍后重试。")}/>
+        <button type="button" onClick={orderList.reload}>{copy("Retry orders","重新加载订单")}</button></>
+        :!orderList.data?<p role="status">{copy("Loading orders…","正在加载订单…")}</p>:<>
+      {visibleOrders.length?<Table headers={locale==="zh-CN"?["订单号","服务与收货数量","质检状态","付款","报告","更新时间","下一步"]:
+        ["Order","Service & intake counts","Inspection status","Payment","Report","Updated","Next action"]} rows={visibleOrders.map(o=>{
         const nextAction=orderNextAction(o);
         const logged=o.arrived_item_count??0;
         const identified=o.identified_item_count??0;
         const expected=o.item_count??0;
         const lineSummary=[
-          o.expected_lines_count>1?`${o.expected_lines_count} lines`:null,
-          expected?`Expected ${expected}`:null,
-          o.parcel_count>0?`${o.parcel_count} ${o.parcel_count===1?"parcel":"parcels"}`:null,
-          logged>0||identified>0?`${logged} logged · ${identified} identified`:null,
+          o.expected_lines_count>1?copy(`${o.expected_lines_count} lines`,`${o.expected_lines_count} 行明细`):null,
+          expected?copy(`Expected ${expected}`,`预计 ${expected} 件`):null,
+          o.parcel_count>0?copy(`${o.parcel_count} ${o.parcel_count===1?"parcel":"parcels"}`,`${o.parcel_count} 个包裹`):null,
+          logged>0||identified>0?copy(`${logged} logged · ${identified} identified`,`已登记 ${logged} 件 · 已核对 ${identified} 件`):null,
         ].filter(Boolean).join(" · ");
-        const service=<div className="cell-stack"><span>{o.service_title??"—"}</span>{lineSummary&&<small>{lineSummary}</small>}</div>;
+        const serviceType=locale==="zh-CN"&&Object.hasOwn(orderListServiceZh,o.service_code)?orderListServiceZh[o.service_code]:null;
+        const service=<div className="cell-stack"><span>{serviceType??o.service_title??"—"}</span>
+          {serviceType&&o.service_title&&o.service_title!==serviceType&&<small>{o.service_title}</small>}
+          {lineSummary&&<small>{lineSummary}</small>}</div>;
         const statusCell=<div className="cell-stack">
-          <Tag tone={o.state==="on_hold"?"red":["report_ready","action_pending"].includes(o.state)?"green":o.state==="draft"?"gray":"blue"}>{label(o.state)}</Tag>
-          {o.has_intake_discrepancy&&<Tag tone="yellow">Discrepancy</Tag>}
+          <Tag tone={o.state==="on_hold"?"red":["report_ready","action_pending"].includes(o.state)?"green":o.state==="draft"?"gray":"blue"}>{Object.hasOwn(orderListStateZh,o.state)?copy(label(o.state),orderListStateZh[o.state]):copy("Pending verification","状态待核实")}</Tag>
+          {o.has_intake_discrepancy&&<Tag tone="yellow">{copy("Discrepancy","收货差异")}</Tag>}
         </div>;
         return [
           <Link className="code" href={"/orders/"+o.public_no}>{o.public_no}</Link>,
           service,
           statusCell,
-          o.scope_payment?<Tag tone="yellow">{scopePaymentLabels[o.scope_payment.state]}</Tag>:
-            o.payment_state?<Tag tone={o.payment_state==="paid"?"green":o.payment_state==="processing"?"yellow":"outline"}>{label(o.payment_state)}</Tag>:o.state==="draft"?<span className="muted small">Not submitted</span>:"—",
-          o.report_version?<Link className="code-btn" href={`/orders/${o.public_no}/report`}>v{o.report_version}</Link>:<span className="muted small">Pending</span>,
+          o.scope_payment?<Tag tone="yellow">{Object.hasOwn(scopePaymentLabels,o.scope_payment.state)?copy(scopePaymentLabels[o.scope_payment.state],orderListSupplementZh[o.scope_payment.state]):copy("Pending verification","补款状态待核实")}</Tag>:
+            o.payment_state?<Tag tone={o.payment_state==="paid"?"green":o.payment_state==="processing"?"yellow":"outline"}>{copy(label(o.payment_state),billLabel(o.payment_state))}</Tag>:o.state==="draft"?<span className="muted small">{copy("Not submitted","未提交")}</span>:"—",
+          o.report_version?<Link className="code-btn" href={`/orders/${o.public_no}/report`}>v{o.report_version}</Link>:<span className="muted small">{copy("Pending","待发布")}</span>,
           stamp(o.updated_at??o.created_at),
-          <Link className="small" href={nextAction.href}>{nextAction.label} →</Link>,
+          <Link className="small" href={nextAction.href}>{copy(nextAction.label,orderListActionZh[nextAction.label]??"查看订单")} →</Link>,
         ];
-      })}/>:(orderList.data)&&<Empty>{orderParams.size?"No orders match your filters.":"You haven't created an inspection yet. Start one from New Inspection."}</Empty>}
-      {orderList.data&&(page>1||orderList.data.has_more)&&<nav className="actions" aria-label="Order pages">
-        {page>1&&<Link className="button" href={ordersHref(page-1)}>Previous page</Link>}
-        <span>Page {page}</span>
-        {orderList.data.has_more&&<Link className="button" href={ordersHref(page+1)}>Next page</Link>}
+      })}/>:<Empty>{orderParams.size?copy("No orders match your filters.","没有符合筛选条件的订单。"):
+        copy("You haven't created an inspection yet. Start one from New Inspection.","暂无质检订单。点击上方「新建质检委托」即可开始。")}</Empty>}
+      {(page>1||orderList.data.has_more)&&<nav className="actions" aria-label={copy("Order pages","订单分页")}>
+        {page>1&&<Link className="button" href={ordersHref(page-1)}>{copy("Previous page","上一页")}</Link>}
+        <span>{copy(`Page ${page}`,`第 ${page} 页`)}</span>
+        {orderList.data.has_more&&<Link className="button" href={ordersHref(page+1)}>{copy("Next page","下一页")}</Link>}
       </nav>}
+      </>}
     </Panel>}
     {isHome&&<Panel title={copy("China warehouse receiving address","中国仓库收件地址")} subtitle={copy("Include your permanent receiving code on the seller’s shipping label.","请在卖家运单上保留您的专属收件码。")}
       badge={demo?<Tag tone="yellow">{copy("Test address", "测试地址")}</Tag>:addr?<Tag tone="green">{copy("Current address", "当前地址")}</Tag>:undefined}>
