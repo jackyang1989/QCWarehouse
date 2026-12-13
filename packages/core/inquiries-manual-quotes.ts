@@ -24,7 +24,7 @@ import { maskEmail } from "./email";
 import { submitEmail } from "./email-transport";
 import { emailSettings } from "./integrations";
 import { resolveCurrentEffectiveVersion } from "./pricing-engine";
-import { requireClearedManualQuotePredecessor } from "./manual-quote-conversion-state";
+import { lockManualQuoteParent, requireClearedManualQuotePredecessor } from "./manual-quote-conversion-state";
 
 const INQUIRY_VERIFY_TTL_MINUTES = 15;
 const INQUIRY_RATE_LIMIT_PER_HOUR = 5;
@@ -1094,12 +1094,11 @@ export async function saveStructuredManualQuoteDraft(
 
   let saved;
   if (input.quote_id) {
-    const existing = await one<{ id: string; inquiry_id: string; status: string; revision: number }>(
-      db,
-      "select id, inquiry_id, status, revision from structured_manual_quotes where id = $1 for update",
-      [input.quote_id],
+    const {rows: [existing]} = await db.query<{ id: string; status: string; revision: number }>(
+      "select id, status, revision from structured_manual_quotes where id = $1 and inquiry_id = $2 and ticket_id = $3 for update",
+      [input.quote_id, inquiry.id, inquiry.ticket_id],
     );
-    guard(existing.inquiry_id === inquiryId, "NOT_FOUND", "Manual quote does not belong to this inquiry.", 404);
+    guard(existing, "NOT_FOUND", "Manual quote does not belong to this inquiry.", 404);
     guard(
       existing.status === "draft",
       "QUOTE_IMMUTABLE",
@@ -1253,6 +1252,7 @@ export async function submitStructuredManualQuote(
   role(actor, ...INQUIRY_STAFF_READ_ROLES);
   const input = manualQuoteActionSchema.parse(rawInput);
 
+  const parent = await lockManualQuoteParent(db, {quoteId});
   const cur = await one<{
     id: string;
     quote_no: string;
@@ -1261,7 +1261,8 @@ export async function submitStructuredManualQuote(
     revision: number;
     valid_until: Date | null;
     line_items: unknown[];
-  }>(db, "select id, quote_no, inquiry_id, status, revision, valid_until, line_items from structured_manual_quotes where id = $1 for update", [quoteId]);
+  }>(db, "select id, quote_no, inquiry_id, status, revision, valid_until, line_items from structured_manual_quotes where id = $1 and inquiry_id = $2 and ticket_id = $3 for update",
+    [quoteId, parent.inquiry_id, parent.ticket_id]);
 
   assertRevision(cur.revision, input.expected_revision);
   guard(cur.status === "draft", "INVALID_STATE", `Only 'draft' quotes can be submitted for review (current: '${cur.status}').`, 409);
@@ -1301,6 +1302,7 @@ export async function approveAndSendStructuredManualQuote(
   await requireStaffMfa(db, actor, sessionHash, 15);
   const input = manualQuoteActionSchema.parse(rawInput);
 
+  const parent = await lockManualQuoteParent(db, {quoteId});
   const cur = await one<{
     id: string;
     quote_no: string;
@@ -1332,8 +1334,11 @@ export async function approveAndSendStructuredManualQuote(
     updated_by: string;
     submitted_by: string | null;
     revision: number;
-  }>(db, "select * from structured_manual_quotes where id = $1 for update", [quoteId]);
+  }>(db, "select * from structured_manual_quotes where id = $1 and inquiry_id = $2 and ticket_id = $3 for update",
+    [quoteId, parent.inquiry_id, parent.ticket_id]);
 
+  // The session may have been revoked while waiting on the inquiry.
+  await requireStaffMfa(db, actor, sessionHash, 15);
   assertRevision(cur.revision, input.expected_revision);
   guard(cur.status === "in_review", "INVALID_STATE", `Only 'in_review' quotes can be approved and sent (current: '${cur.status}').`, 409);
 
@@ -1359,7 +1364,7 @@ export async function approveAndSendStructuredManualQuote(
     contact_email_encrypted: Buffer;
     contact_email_masked: string;
     locale: string;
-  }>(db, "select id, public_no, status, contact_email_encrypted, contact_email_masked, locale from inquiry_requests where id = $1 for update", [cur.inquiry_id]);
+  }>(db, "select id, public_no, status, contact_email_encrypted, contact_email_masked, locale from inquiry_requests where id = $1", [parent.inquiry_id]);
 
   guard(inquiry.status !== "closed" && inquiry.status !== "converted", "INQUIRY_CLOSED", "Cannot send quote for a closed or converted inquiry.", 409);
   // The locked inquiry serializes this check with conversion across quote versions.
@@ -1543,6 +1548,7 @@ export async function withdrawStructuredManualQuote(
   role(actor, ...INQUIRY_STAFF_READ_ROLES);
   const input = manualQuoteWithdrawSchema.parse(rawInput);
 
+  const parent = await lockManualQuoteParent(db, {quoteId});
   const cur = await one<{
     id: string;
     quote_no: string;
@@ -1550,7 +1556,8 @@ export async function withdrawStructuredManualQuote(
     ticket_id: string;
     status: string;
     revision: number;
-  }>(db, "select id, quote_no, inquiry_id, ticket_id, status, revision from structured_manual_quotes where id = $1 for update", [quoteId]);
+  }>(db, "select id, quote_no, inquiry_id, ticket_id, status, revision from structured_manual_quotes where id = $1 and inquiry_id = $2 and ticket_id = $3 for update",
+    [quoteId, parent.inquiry_id, parent.ticket_id]);
 
   assertRevision(cur.revision, input.expected_revision);
   guard(
@@ -1717,6 +1724,7 @@ export async function declinePublicManualQuoteByToken(
   const input = guestQuoteDeclineSchema.parse(rawInput);
   const tokenHash = hash(token);
 
+  const parent = await lockManualQuoteParent(db, {tokenHash}, "Quote link not found or no longer available.");
   const cur = (
     await db.query<{
       id: string;
@@ -1730,9 +1738,9 @@ export async function declinePublicManualQuoteByToken(
       `select q.id, q.quote_no, q.inquiry_id, q.ticket_id, q.status, q.valid_until, ir.assignee_id
        from structured_manual_quotes q
        join inquiry_requests ir on ir.id = q.inquiry_id
-       where q.access_token_hash = $1
+       where q.access_token_hash = $1 and q.id = $2 and q.inquiry_id = $3 and q.ticket_id = $4
        for update of q`,
-      [tokenHash],
+      [tokenHash, parent.quote_id, parent.inquiry_id, parent.ticket_id],
     )
   ).rows[0];
 

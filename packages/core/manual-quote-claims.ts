@@ -29,7 +29,7 @@ import { supportQueueRecipients } from "./inquiries-manual-quotes";
 import { buildLockedOrderStoragePolicySnapshot } from "./ordinary-storage";
 import { resolveMerchantStripeCredentials } from "./payment-merchants";
 import { listCustomerPaymentChannels } from "./payment-providers";
-import { manualQuotePredecessorCode, requireClearedManualQuotePredecessor } from "./manual-quote-conversion-state";
+import { lockManualQuoteParent, manualQuotePredecessorCode, requireClearedManualQuotePredecessor } from "./manual-quote-conversion-state";
 import { checkout } from "./payments";
 
 const localeEnum = z.enum(CART_SUPPORTED_LOCALES);
@@ -150,9 +150,16 @@ async function loadAuthorizedQuoteContext(
   db: DB,
   actor: Actor,
   selector: { token?: string; quoteId?: string; quoteNo?: string },
-  forUpdate = false,
+  forUpdate?: Pick<AuthorizedQuoteContext["quote"], "id" | "inquiry_id" | "ticket_id">,
 ): Promise<AuthorizedQuoteContext> {
   const orgId = organization(actor);
+  if (forUpdate) {
+    const missing = "Structured manual quote not found.";
+    const parent = await lockManualQuoteParent(db, {quoteId: forUpdate.id}, missing);
+    guard(parent.inquiry_id === forUpdate.inquiry_id && parent.ticket_id === forUpdate.ticket_id,
+      "NOT_FOUND", missing, 404);
+    await requireCustomerActive(db, actor);
+  }
   const verifiedEmailHashes = await loadVerifiedUserEmailHashes(db, actor.id);
 
   let whereClause = "";
@@ -170,7 +177,7 @@ async function loadAuthorizedQuoteContext(
     throw new Problem("INVALID_REQUEST", "Missing quote identifier.", 422);
   }
 
-  const lockSuffix = forUpdate ? "FOR UPDATE OF q, ir" : "";
+  const lockSuffix = forUpdate ? "AND q.id = $2 AND q.inquiry_id = $3 AND q.ticket_id = $4 FOR UPDATE OF q" : "";
   const row = (
     await db.query<Record<string, any>>(
       `SELECT
@@ -190,7 +197,7 @@ async function loadAuthorizedQuoteContext(
        WHERE ${whereClause}
          AND q.status IN ('sent', 'declined', 'expired', 'superseded', 'withdrawn', 'claimed')
        ${lockSuffix}`,
-      [param],
+      forUpdate ? [param, forUpdate.id, forUpdate.inquiry_id, forUpdate.ticket_id] : [param],
     )
   ).rows[0];
 
@@ -378,7 +385,7 @@ export async function getMyManualQuotePreview(
   selector: { token?: string; quoteId?: string; quoteNo?: string },
 ) {
   await requireCustomerActive(db, actor);
-  const ctx = await loadAuthorizedQuoteContext(db, actor, selector, false);
+  const ctx = await loadAuthorizedQuoteContext(db, actor, selector);
   const effStatus = effectiveManualQuoteStatus(ctx.quote.status, ctx.quote.valid_until);
   const snap = ctx.versionRow?.snapshot ?? {};
 
@@ -489,7 +496,6 @@ export async function executeAcceptManualQuote(
       db,
       actor,
       { token: input.token, quoteId: input.quote_id },
-      false,
     );
     await lock(db, `org:${orgId}`);
     await lock(db, `manual_quote:${initialCtx.quote.id}`);
@@ -497,7 +503,7 @@ export async function executeAcceptManualQuote(
       db,
       actor,
       { token: input.token, quoteId: input.quote_id },
-      true,
+      initialCtx.quote,
     );
 
     const existingClaim = (
@@ -1218,7 +1224,8 @@ export async function declineMyManualQuote(db: DB, actor: Actor, quoteId: string
   const orgId = organization(actor);
   await lock(db, `org:${orgId}`);
   await lock(db, `manual_quote:${quoteId}`);
-  const ctx = await loadAuthorizedQuoteContext(db, actor, { quoteId }, true);
+  const initialCtx = await loadAuthorizedQuoteContext(db, actor, { quoteId });
+  const ctx = await loadAuthorizedQuoteContext(db, actor, { quoteId }, initialCtx.quote);
 
   const eff = effectiveManualQuoteStatus(ctx.quote.status, ctx.quote.valid_until);
   if (eff === "expired") {

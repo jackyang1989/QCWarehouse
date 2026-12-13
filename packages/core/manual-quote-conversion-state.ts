@@ -3,6 +3,27 @@ import { guard, paypalCanceledReceiptAwaitingReview } from "./common";
 
 export const manualQuotePredecessorCode = "MANUAL_QUOTE_PREVIOUS_ORDER_UNRESOLVED";
 
+// Lock only the parent in this statement. A joined lock on both tables does
+// not establish parent-first order. Callers re-read the bound quote for update
+// in a separate statement, including the original selector and these identities.
+export async function lockManualQuoteParent(
+  db: DB,
+  selector: {quoteId: string} | {tokenHash: string},
+  missing = "Record not found.",
+) {
+  const byToken = "tokenHash" in selector;
+  const {rows: [parent]} = await db.query<{inquiry_id: string; ticket_id: string; quote_id: string}>(
+    `select ir.id as inquiry_id, ir.ticket_id, q.id as quote_id
+       from inquiry_requests ir
+       join structured_manual_quotes q on q.inquiry_id = ir.id and q.ticket_id = ir.ticket_id
+      where ${byToken ? "q.access_token_hash" : "q.id"} = $1
+      for update of ir`,
+    [byToken ? selector.tokenHash : selector.quoteId],
+  );
+  guard(parent, "NOT_FOUND", missing, 404);
+  return parent;
+}
+
 // Replacement is not cancellation. Preserve the old order, its provider evidence
 // and its original charge. Only a confirmed unpaid cancellation releases the
 // inquiry for a replacement. Do not infer this from inquiry.status or expiry.
