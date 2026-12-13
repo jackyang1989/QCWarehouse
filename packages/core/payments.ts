@@ -513,7 +513,7 @@ async function postPayment(db:DB,pid:string,providerRef:string,details:object,co
     where c.id=$1 for update of c`,[payment.charge_item_id]);
   if(pi) {
     await claimStripeReceipt(db,pi,false,{id:pid,merchant_instance_id:payment.merchant_instance_id,environment:payment.environment});
-    guard(!payment.provider_data.payment_intent || payment.provider_data.payment_intent===pi,
+    guard(!payment.provider_data.payment_intent || stripePaymentIntentId(payment.provider_data.payment_intent)===pi,
       "PAYMENT_MISMATCH","This receipt is already bound to another Stripe transaction.",409);
   }
   if(["succeeded","partially_refunded","refunded"].includes(payment.state)) return;
@@ -677,7 +677,8 @@ export async function acceptStripeDisputeTransition(
   const previous=(await db.query<{created:number|null}>(`select max(case when jsonb_typeof(payload->'created')='number'
       then (payload->>'created')::double precision end) created
     from payment_events where provider='stripe' and type in ('charge.dispute.created','charge.dispute.updated','charge.dispute.closed')
-      and payload#>>'{data,object,id}'=$1 and processed_at is not null`,[dispute.id])).rows[0];
+      and payload#>>'{data,object,id}'=$1 and processed_at is not null
+      and payload#>>'{data,object,payment_intent}'=$2`,[dispute.id,stripePaymentIntentId(dispute.payment_intent)])).rows[0];
   const stale=previous.created!==null&&(!Number.isSafeInteger(event.created)||event.created<previous.created);
   const duplicateOpening=event.type==="charge.dispute.created"&&previous.created!==null&&event.created===previous.created;
   const appeal=dispute.status.startsWith("appeal_")&&Number.isSafeInteger(event.created)&&previous.created!==null&&event.created>previous.created;
@@ -794,7 +795,8 @@ async function reconcileStripeRefund(db:DB,refund:Stripe.Refund,receipt:StripeRe
     select p.id,c.org_id,p.provider_ref,p.currency,p.amount_cents,q.order_id,p.merchant_instance_id
     from payments p join charge_items c on c.id=p.charge_item_id
     left join inspection_quotes q on q.id=c.inspection_quote_id
-    where p.provider='stripe' and p.id=$1 and p.provider_data->>'payment_intent'=$2`,
+    where p.provider='stripe' and p.id=$1 and
+      coalesce(p.provider_data#>>'{payment_intent,id}',p.provider_data->>'payment_intent')=$2`,
     [receipt.id,stripePaymentIntentId(refund.payment_intent)]);
   const live=receipt.environment==="live";
   const mode=stripeCheckoutMode(p.provider_ref);
@@ -827,6 +829,10 @@ async function reconcileStripeRefund(db:DB,refund:Stripe.Refund,receipt:StripeRe
     return;
   }
   guard(!refund.metadata?.refund_id,"REFUND_MISMATCH","Unknown platform refund.",409);
+  if(state!=="failed") {
+    const balance=await one(db,`SELECT amount_cents-(${committedRefunds}) AS available FROM payments p WHERE id=$1`,[p.id]);
+    guard(refund.amount<=balance.available,"REFUND_MISMATCH","The refund exceeds the remaining paid balance.",409);
+  }
   const added=(await db.query<{id:string}>(`insert into refunds(id,payment_id,merchant_instance_id,source,amount_cents,reason,state,provider_ref,succeeded_at)
     values($1,$2,$3,'provider_dashboard',$4,'Stripe dashboard',$5,$6,case when $5='succeeded' then to_timestamp($7) end) on conflict do nothing returning id`,
   [uuid(),p.id,p.merchant_instance_id,refund.amount,state,refund.id,eventTime])).rows[0];
@@ -874,7 +880,7 @@ function adjustmentFacts(e:Stripe.Event) {
   const obj=e.data.object as Stripe.Refund|Stripe.Dispute;
   const due=(obj as Stripe.Dispute).evidence_details?.due_by;
   const metadata:Record<string,string>={};
-  for(const key of ["merchant_instance_id","legal_entity_id","refund_id","billing_refund_id"]) {
+  for(const key of ["merchant_instance_id","legal_entity_id","payment_id","billing_intent_id","refund_id","billing_refund_id"]) {
     const value=obj.metadata?.[key];
     if(value==null)continue;
     if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value))return null;
@@ -902,13 +908,24 @@ async function stripeReceipts(db:DB,pi:string) {
     FROM payments p JOIN charge_items c ON c.id=p.charge_item_id
     LEFT JOIN merchant_instances m ON m.id=p.merchant_instance_id
     WHERE p.provider='stripe' AND p.state IN ('succeeded','partially_refunded','refunded')
-      AND p.provider_data->>'payment_intent'=$1
+      AND coalesce(p.provider_data#>>'{payment_intent,id}',p.provider_data->>'payment_intent')=$1
     UNION ALL
     SELECT b.id,true,b.org_id,b.merchant_instance_id,b.legal_entity_id,b.environment,
       coalesce(b.provider_data->>'account_id',m.external_account_id),b.amount_cents,b.currency,NULL,NULL,NULL
     FROM billing_payment_intents b JOIN merchant_instances m ON m.id=b.merchant_instance_id
     WHERE b.provider='stripe' AND b.confirmed_by_server AND b.state IN ('succeeded','partially_refunded','refunded')
       AND b.provider_payment_intent_id=$1`,[pi])).rows;
+}
+
+// Internal account-authenticated domain callers may predate the journal
+// dispatcher. Resolve the same exact, confirmed target; no "first PI" fallback.
+export async function secondaryAdjustmentTarget(db:DB,e:Stripe.Event,merchant?:string|null) {
+  if(!merchant || !adjustmentTypes.includes(e.type))return;
+  const pi=stripePaymentIntentId((e.data.object as Stripe.Refund|Stripe.Dispute).payment_intent);
+  if(!pi)return;
+  const matches=(await stripeReceipts(db,pi)).filter(row=>row.merchant_instance_id===merchant &&
+    row.environment===(e.livemode?"live":"sandbox") && (!e.account || row.account===e.account));
+  return matches.length===1 && matches[0].secondary ? matches[0].id : undefined;
 }
 
 // Cash writers already own the organization lock. Serialize the claim across
@@ -931,6 +948,18 @@ async function applyStripeAdjustment(db:DB,e:Stripe.Event,p:StripeReceipt) {
     (!obj.metadata?.billing_intent_id||(p.secondary && obj.metadata.billing_intent_id===p.id)) &&
     !(p.secondary ? obj.metadata?.refund_id : obj.metadata?.billing_refund_id),
     "PAYMENT_MISMATCH","The adjustment references a different receipt.",409);
+  if(e.type.startsWith("charge.dispute.")) {
+    // Raw provider dispute IDs are also order-block keys. Never let the
+    // same key acquire different owners in the two ledgers.
+    guard(obj.id.length>=3 && obj.id.length<=128 && obj.status && /^[a-z_]{2,64}$/.test(obj.status) &&
+      (!p.secondary || obj.amount<=50_000_000),
+      "PAYMENT_MISMATCH","This dispute requires original merchant review.",409);
+    await lock(db,"secondary-dispute:"+obj.id);
+    const other=await db.query(p.secondary
+      ? "SELECT 1 FROM payment_disputes WHERE provider_id=$1"
+      : "SELECT 1 FROM billing_disputes WHERE provider_dispute_id=$1",[obj.id]);
+    guard(!other.rowCount,"PAYMENT_MISMATCH","The dispute already belongs to another payment.",409);
+  }
   if(p.secondary) {
     const {reconcileStripeSecondaryBillingWebhook}=await import("./unified-receivables");
     const res=await reconcileStripeSecondaryBillingWebhook(db,e,p.merchant_instance_id,"webhook",undefined,p.id);
@@ -1043,6 +1072,9 @@ async function receiveStripeAdjustment(db:DB,e:Stripe.Event,eventId:string,merch
   const p=matches[0];
   await lock(db,"org:"+p.org_id);
   await lock(db,"stripe-receipt:"+pi);
+  const locked=scoped(await stripeReceipts(db,pi));
+  guard(locked.length===1 && locked[0].id===p.id && locked[0].secondary===p.secondary,
+    "PAYMENT_MISMATCH","The original receipt changed during adjustment processing.",409);
   if(await applyStripeAdjustment(db,e,p)) {
     await db.query("UPDATE payment_events SET processed_at=clock_timestamp() WHERE id=$1",[eventId]);
   } else {
@@ -1199,8 +1231,9 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
     }
     if(pid && /^[0-9a-f-]{36}$/i.test(pid)) {
       const p=await one(db,`select p.*,c.org_id,c.inspection_quote_id from payments p join charge_items c on c.id=p.charge_item_id where p.id=$1`,[pid]);
-      if((ctx?.merchantInstanceId && p.merchant_instance_id && p.merchant_instance_id!==ctx.merchantInstanceId) ||
-         (s.metadata?.merchant_instance_id && p.merchant_instance_id && s.metadata.merchant_instance_id!==p.merchant_instance_id)) {
+      if(p.merchant_instance_id!==(ctx?.merchantInstanceId??null) ||
+         (s.metadata?.merchant_instance_id && s.metadata.merchant_instance_id!==p.merchant_instance_id) ||
+         (s.metadata?.legal_entity_id && s.metadata.legal_entity_id!==p.legal_entity_id)) {
         await audit(db,null,"webhook_merchant_mismatch","payments",pid,{
           event_id:e.id,expected_merchant_id:p.merchant_instance_id,received_merchant_id:ctx?.merchantInstanceId??s.metadata?.merchant_instance_id??null,
         });
@@ -1208,10 +1241,10 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
         return rejectedMerchantMismatch();
       }
       const mode=stripeCheckoutMode(s.id);
-      guard(p.provider==="stripe"&&mode&&(mode==="live")===e.livemode&&
+      guard(p.provider==="stripe"&&mode&&(mode==="live")===e.livemode&&p.environment===envLabel&&
         (!p.provider_data?.checkout_mode||p.provider_data.checkout_mode===mode),
         "PAYMENT_MODE_MISMATCH","Payment does not match the Stripe attempt environment.",400);
-      guard(p.charge_item_id===s.metadata?.charge_item_id && p.org_id===s.metadata?.org_id && (!p.provider_ref || p.provider_ref===s.id),
+      guard(!s.metadata?.billing_intent_id && p.charge_item_id===s.metadata?.charge_item_id && p.org_id===s.metadata?.org_id && (!p.provider_ref || p.provider_ref===s.id),
         "PAYMENT_MISMATCH","Payment does not match the accepted charge.");
       if(p.amount_cents!==s.amount_total || s.currency!=="usd") {
         const orderId=p.inspection_quote_id

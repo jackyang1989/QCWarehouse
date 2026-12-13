@@ -8,7 +8,7 @@ import { seal, unseal } from "./crypto";
 import { stripeCheckoutMode, stripeSettingsFromDb } from "./integrations";
 import {
   acceptStripeDisputeTransition, claimStripeReceipt, isProviderDisputeClosed,
-  resumeStripeAdjustments, stripePaymentIntentId,
+  resumeStripeAdjustments, secondaryAdjustmentTarget, stripePaymentIntentId,
 } from "./payments";
 import {
   createStripeClient,
@@ -3464,19 +3464,20 @@ export async function reconcileStripeSecondaryBillingWebhook(
     return { handled: true, result: { state: nextState } };
   }
 
+  adjustmentIntentId ??= await secondaryAdjustmentTarget(db,e,merchantInstanceId);
+  if (!adjustmentIntentId) return { handled: false };
   if (e.type === "refund.created" || e.type === "refund.updated" || e.type === "refund.failed") {
     const refund = e.data.object as Stripe.Refund;
     const pi = stripePaymentIntentId(refund.payment_intent);
-    if (!pi || !adjustmentIntentId) return { handled: false };
-    const intents = (await db.query<{
+    if (!pi) return { handled: false };
+    const bIntent = (await db.query<{
       id: string; statement_id: string; org_id: string; merchant_instance_id: string;
       currency: string; amount_cents: number; environment: string;
     }>(`SELECT id, statement_id, org_id, merchant_instance_id, currency, amount_cents, environment
         FROM billing_payment_intents WHERE provider='stripe' AND provider_payment_intent_id=$1
-          AND confirmed_by_server AND id=$2`, [pi,adjustmentIntentId])).rows;
-    if (!intents.length) return { handled: false };
-    const bIntent = merchantInstanceId ? intents.find((i) => i.merchant_instance_id === merchantInstanceId) : intents[0];
-    if (!bIntent || (!merchantInstanceId && intents.length !== 1) ||
+          AND confirmed_by_server AND id=$2`, [pi,adjustmentIntentId])).rows[0];
+    if (!bIntent) return { handled: false };
+    if (bIntent.merchant_instance_id !== merchantInstanceId ||
         (refund.metadata?.merchant_instance_id && refund.metadata.merchant_instance_id !== bIntent.merchant_instance_id) ||
         (bIntent.environment === "live") !== e.livemode) {
       throw new Error("MERCHANT_INSTANCE_MISMATCH_WEBHOOK");
@@ -3547,7 +3548,7 @@ export async function reconcileStripeSecondaryBillingWebhook(
   if (e.type === "charge.dispute.created" || e.type === "charge.dispute.updated" || e.type === "charge.dispute.closed") {
     const dispute = e.data.object as Stripe.Dispute;
     const pi = stripePaymentIntentId(dispute.payment_intent);
-    if (!pi || !adjustmentIntentId) return { handled: false };
+    if (!pi) return { handled: false };
     const intent = (
       await db.query(`SELECT id,environment,merchant_instance_id,legal_entity_id,currency,amount_cents FROM billing_payment_intents
         WHERE provider='stripe' AND provider_payment_intent_id=$1 AND confirmed_by_server AND id=$2`,

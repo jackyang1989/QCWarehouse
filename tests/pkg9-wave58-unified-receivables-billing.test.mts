@@ -1628,6 +1628,35 @@ test("T58-42 QC-AUD-004: conflicting early facts require review but cannot roll 
   assert.deepEqual(reviews.sort(),["PAYMENT_MISMATCH","legacy_event_verify_original_merchant"]);
 });
 
+test("T58-43 QC-AUD-004: trusted domain refund still requires a unique confirmed PI, merchant, account and mode",async()=>{
+  const {reconcileStripeSecondaryBillingWebhook}=await import("../packages/core/unified-receivables");
+  const item=await openBillingCheckout(348);
+  const t=Math.floor(Date.now()/1000),ref="re_internal_"+randomUUID();
+  const event={id:"evt_internal_"+randomUUID(),type:"refund.updated",livemode:false,created:t+1,
+    data:{object:{id:ref,payment_intent:item.session.payment_intent,status:"succeeded",amount:91,currency:"usd"}}};
+  const apply=(merchant:string,patch:Record<string,unknown>={})=>transaction(db=>
+    reconcileStripeSecondaryBillingWebhook(db,{...event,...patch} as unknown as Stripe.Event,merchant));
+  assert.equal((await apply(merchantBId)).handled,false);
+  assert.equal((await sendBillingCash(item,t)).status,200);
+  assert.equal((await apply(merchantAId)).handled,false);
+  assert.equal((await apply(merchantBId,{account:ACCT_A})).handled,false);
+  assert.equal((await apply(merchantBId,{livemode:true})).handled,false);
+  assert.equal((await pool.query("SELECT 1 FROM billing_refunds WHERE provider_ref=$1",[ref])).rowCount,0);
+  issuedRefunds.set(ref,{key:KEY_B,pi:item.session.payment_intent,amount:91});
+  assert.equal((await apply(merchantBId)).handled,true);
+  assert.equal((await apply(merchantBId)).handled,true);
+  assert.deepEqual((await pool.query(`SELECT r.payment_intent_id,r.state,r.merchant_instance_id,o.refunded_cents
+    FROM billing_refunds r JOIN receivable_obligations o ON o.id=$2 WHERE r.provider_ref=$1`,
+    [ref,item.obligation])).rows,[{payment_intent_id:item.intent.id,state:"succeeded",merchant_instance_id:merchantBId,refunded_cents:91}]);
+  assert.equal((await pool.query("SELECT 1 FROM payment_events WHERE event_id=$1",[event.id])).rowCount,0);
+
+  const other=await openBillingCheckout(348);
+  assert.equal((await sendBillingCash(other,t,"evt_collision_"+randomUUID(),
+    {payment_intent:item.session.payment_intent})).status,409);
+  assert.equal((await pool.query("SELECT 1 FROM billing_payment_allocations WHERE payment_intent_id=$1",[other.intent.id])).rowCount,0);
+  assert.equal((await sendBillingCash(other,Math.floor(Date.now()/1000))).status,200);
+});
+
 test("T58-12: only proven non-submission resumes under MFA with original merchant and exact remote balance", async () => {
   const read = async () => (await superAdmin.client.fetch("/staff/billing/refunds")).body.refunds as any[];
   const row = (await read()).find(r => r.payment_intent_id === stripeIntentId && r.manual_followup_required);
@@ -2514,6 +2543,30 @@ test("T58-27 QC-AUD-003: a delayed independent amount discrepancy cannot replace
     FROM receivable_obligations o WHERE id=$1`,[old.obligation])).rows;
   assert.deepEqual(ob,{paid_cents:790,applied_payment_intent_id:winner.intent.id,allocations:1});
   assert.equal((await pool.query("SELECT state FROM billing_statements WHERE id=$1",[old.statement.id])).rows[0].state,"cancelled");
+});
+
+test("T58-44 QC-AUD-003/004: an early refund of proved discrepancy cash cannot settle the original statement",async()=>{
+  const item=await openBillingCheckout(651);
+  const cash=mockDiscrepancy(item,623);
+  const ref="re_early_cash_"+randomUUID();
+  const returned={id:"evt_early_cash_"+randomUUID(),type:"refund.updated",account:ACCT_B,livemode:false,created:cash.created+1,
+    data:{object:{id:ref,payment_intent:item.session.payment_intent,status:"succeeded",amount:623,currency:"usd"}}};
+  issuedRefunds.set(ref,{key:KEY_B,pi:item.session.payment_intent,amount:623});
+  assert.equal((await sendSignedWebhook(returned,WHSEC_B)).status,200);
+  assert.equal((await discrepancyLegs(item.intent.id)).length,0);
+  assert.equal((await sendSignedWebhook(cash,WHSEC_B)).status,409);
+  assert.equal((await sendSignedWebhook(returned,WHSEC_B)).status,200);
+  const [leg]=await discrepancyLegs(item.intent.id);
+  assert.equal(leg.state,"refunded");
+  assert.equal((await pool.query("SELECT 1 FROM payment_events WHERE event_id=$1 AND processed_at IS NOT NULL",
+    [returned.id])).rowCount,1);
+  const rows=(await pool.query(`SELECT r.amount_cents,r.state,r.payment_intent_id,
+      (SELECT count(*)::int FROM billing_refund_allocations WHERE refund_id=r.id) AS allocations,
+      o.paid_cents,o.refunded_cents,o.applied_payment_intent_id,s.applied_payment_intent_id AS winner
+    FROM billing_refunds r JOIN receivable_obligations o ON o.id=$2 JOIN billing_statements s ON s.id=r.statement_id
+    WHERE r.provider_ref=$1`,[ref,item.obligation])).rows;
+  assert.deepEqual(rows,[{amount_cents:623,state:"succeeded",payment_intent_id:leg.id,allocations:0,
+    paid_cents:0,refunded_cents:0,applied_payment_intent_id:null,winner:null}]);
 });
 
 test("T58-28 QC-AUD-003: only a proved pre-114 processed paid mismatch blocks re-display and re-billing; finance rechecks the original", async()=>{
