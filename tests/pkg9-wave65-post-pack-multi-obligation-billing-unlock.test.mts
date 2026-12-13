@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import Stripe from "stripe";
 import { historicalWaitingVersions, waitingOrder } from "./_helpers/accepted-waiting";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -957,13 +958,55 @@ test("T65-4: Partial handover flags dispute/refund manual risk review, blocks al
   const verifyBlocked = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 409);
   assert.equal(verifyBlocked.body.error.code, "DISPUTED_OBLIGATION_BLOCKS_DISPATCH");
 
-  // Dispute won -> MFA release_freeze clears blocks & unlocks Carton 2 again
-  await financeStaff.client.fetch(
+  // A manual report is not a provider decision. Neither it nor a signed
+  // close alone may make the remaining carton releasable.
+  const manualWin = await financeStaff.client.fetch(
     `/staff/billing/intents/${intentId}/disputes`,
     { provider_dispute_id: disp.body.provider_dispute_id, state: "won" },
     "POST",
-    201,
+    409,
   );
+  assert.equal(manualWin.body.error.code, "DISPUTE_STILL_OPEN");
+  assert.equal((await pool.query("SELECT state FROM billing_disputes WHERE id=$1",[disp.body.id])).rows[0].state,"needs_response");
+  const original=(await pool.query(`SELECT p.merchant_instance_id,p.provider_payment_intent_id,p.currency,p.amount_cents,
+      p.environment,m.external_account_id FROM billing_payment_intents p JOIN merchant_instances m ON m.id=p.merchant_instance_id
+    WHERE p.id=$1 AND p.confirmed_by_server AND p.provider='stripe'`,[intentId])).rows[0];
+  assert.equal(original.merchant_instance_id,primaryMerchantId);
+  assert.equal(original.environment,"sandbox");
+  assert.equal(original.external_account_id,"acct_w65_primary");
+  assert.equal(original.currency,"USD");
+  assert.equal(original.amount_cents,totalPaid);
+  assert.match(original.provider_payment_intent_id,/^pi_w65_/);
+  const secret="whsec_w65_local_"+randomUUID();
+  await superAdmin.client.fetch(`/staff/admin/payments/merchants/${primaryMerchantId}/secrets`,
+    {secret_name:"webhook_secret",secret_value:secret});
+  const eventId="evt_w65_closed_"+randomUUID();
+  const payload=JSON.stringify({id:eventId,type:"charge.dispute.closed",account:original.external_account_id,
+    created:Math.floor(Date.now()/1000),livemode:false,data:{object:{
+      id:disp.body.provider_dispute_id,payment_intent:original.provider_payment_intent_id,
+      amount:totalPaid,currency:"usd",status:"won",metadata:{billing_intent_id:intentId,merchant_instance_id:primaryMerchantId},
+    }}});
+  const path="/webhooks/stripe/stripe-w65-primary";
+  const demo=process.env.QCW_DEMO;
+  try {
+    // The production transport verifier is disabled in demo mode. Exercise
+    // only the in-process callback with the fixture's sandbox signing key.
+    process.env.QCW_DEMO="0";
+    for(let i=0;i<2;i++) {
+      const req=new Request(appOrigin+"/api/v1"+path,{method:"POST",body:payload,headers:{
+        "content-type":"application/json","stripe-signature":Stripe.webhooks.generateTestHeaderString({payload,secret}),
+      }});
+      const response=await handle(req,path);
+      assert.equal(response.status,200,await response.text());
+    }
+  } finally {process.env.QCW_DEMO=demo;}
+  assert.equal((await pool.query(`SELECT 1 FROM payment_events WHERE event_id=$1 AND merchant_instance_id=$2
+    AND external_account_id=$3 AND environment='sandbox' AND processed_at IS NOT NULL`,
+    [eventId,primaryMerchantId,original.external_account_id])).rowCount,1);
+  assert.equal((await pool.query("SELECT state FROM billing_disputes WHERE id=$1",[disp.body.id])).rows[0].state,"won");
+  const stillHeld=await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`,{},"POST",409);
+  assert.equal(stillHeld.body.error.code,"DISPUTED_OBLIGATION_BLOCKS_DISPATCH");
+  // A fresh, authorized MFA release is still required after a verified win.
   await superAdmin.client.fetch(
     `/staff/billing/disputes/${disp.body.id}/resolve`,
     { decision: "release_freeze", reason: "Issuer closed chargeback in merchant favor" },
