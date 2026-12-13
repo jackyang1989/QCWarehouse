@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { AiReservationEvidenceActions } from "./ai-reservation-evidence-actions";
 import { useState } from "react";
 import { useLocale } from "./i18n-client";
 import { ErrorBlock, Form, request, RequestError, Tag, useLoad, type Row } from "./ui";
@@ -36,6 +37,7 @@ export function AiReservationReview({ ledger, returnTo }: {
         const charged = row.outcome === "charged";
         const status = ({
           ready: copy("Verified statement line available", "有已核实账单明细"),
+          pending_review: copy("Awaiting independent review", "等待独立复核"),
           evidence_required: copy("Verified statement evidence required", "缺少已核实账单凭证"),
           budget_unit_unverified: copy("Budget currency or rate not verified", "预算币种或费率未核实"),
           invoice_scope_conflict: copy("Statement line does not match this reservation", "账单明细与此预占不匹配"),
@@ -59,6 +61,7 @@ export function AiReservationReview({ ledger, returnTo }: {
                 {row.billed_cents != null ? ` · ${row.billed_cents} ${row.currency ?? ""}` : ""}</dd>
             </>}
           </dl>
+          <AiReservationEvidenceActions key={String(row.pending_submission?.submission_id ?? row.reservation_id)} row={row} copy={copy} refreshing={ledger.refreshing} reload={ledger.reload} notice={setBillingNotice} />
           {ready && (noCharge || charged) && <Form
             key={String(row.evidence_id)} idempotent disabled={ledger.refreshing}
             label={noCharge ? copy("Release the verified no-charge hold", "释放已确认未收费的预占")
