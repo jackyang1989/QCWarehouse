@@ -1044,7 +1044,8 @@ async function resolveProviderConfirmation(db: DB, org: string, evidence:
 
 export async function closeSecondaryStripeCheckout(db: DB, id: string) {
   const row = await one(db, "SELECT * FROM billing_payment_intents WHERE id=$1", [id]);
-  if (row.state !== "canceled" || row.confirmed_by_server || row.provider_data.checkout_unpaid_event_id) return;
+  if (row.state !== "canceled" || row.confirmed_by_server || row.provider_data.checkout_unpaid_event_id ||
+      row.provider_data.stripe_amount_review) return;
   const mode = stripeCheckoutMode(row.provider_ref);
   guard(!isDemo() && !row.provider_data.demo && row.provider === "stripe" &&
     mode && (mode === "live") === (row.environment === "live"),
@@ -1245,9 +1246,15 @@ export async function initiateSecondaryStatementCheckout(
   // that issues a fresh version of the same outbound freight/handling bill.
   const unknown = await db.query(`
     SELECT 1 FROM billing_payment_intents p
-    WHERE p.org_id=$2 AND p.provider='stripe' AND p.provider_ref IS NULL
-      AND p.provider_data ? 'checkout_submitted_at'
-      AND NOT (p.statement_id=$1 AND p.state='requires_payment' AND p.checkout_expires_at>clock_timestamp())
+    WHERE p.org_id=$2 AND p.provider='stripe' AND (
+      (p.provider_ref IS NULL AND p.provider_data ? 'checkout_submitted_at'
+        AND NOT (p.statement_id=$1 AND p.state='requires_payment' AND p.checkout_expires_at>clock_timestamp()))
+      OR (p.provider_data ? 'stripe_amount_review' AND NOT EXISTS (
+        SELECT 1 FROM billing_payment_intents cash WHERE cash.discrepant_checkout_id=p.id
+          AND cash.state='refunded' AND cash.amount_cents=(SELECT sum(r.amount_cents) FROM billing_refunds r
+            WHERE r.payment_intent_id=cash.id AND r.state='succeeded' AND r.currency=cash.currency
+              AND r.merchant_instance_id=cash.merchant_instance_id AND r.provider_ref IS NOT NULL)
+      )))
       AND (p.statement_id=$1 OR EXISTS (
         SELECT 1 FROM billing_statement_items prev
         JOIN receivable_obligations o ON o.id=prev.obligation_id
@@ -1455,9 +1462,10 @@ type SecondaryStripeReservation = {
   id: string; statement_id: string; org_id: string; provider_ref: string|null;
   merchant_instance_id: string; legal_entity_id: string; amount_cents: number;
   currency: string; environment: string; state: string; checkout_expires_at: Date;
-  confirmed_by_server:boolean; provider_payment_intent_id:string|null;
+  confirmed_by_server:boolean; provider_payment_intent_id:string|null; discrepant_checkout_id:string|null;
   provider_data: { checkout_request_enc?:string; checkout_submitted_at?:string; checkout_mode?:string;
-    checkout_lease_until?:number; checkout_link_id?:string; checkout_unpaid_event_id?:string };
+    checkout_lease_until?:number; checkout_link_id?:string; checkout_unpaid_event_id?:string;
+    stripe_amount_review?:{event:string;pi:string|null}; verified_nonbookable_cash?:unknown };
 };
 
 // All recovery paths, including a signed webhook delivered before the POST
@@ -1612,10 +1620,12 @@ export async function settleSecondaryBillingIntent(
     checkout_expires_at: Date | null;
     provider_ref: string | null;
     provider_payment_intent_id: string | null;
-    reconciliation_reason: string | null;
+    reconciliation_reason: string | null; discrepant_checkout_id: string | null;
     provider_data: Record<string, unknown>;
   }>(db, `SELECT * FROM billing_payment_intents WHERE id = $1 FOR UPDATE`, [params.paymentIntentId]);
 
+  guard(!intent.discrepant_checkout_id && !intent.provider_data.stripe_amount_review,
+    "PAYMENT_MISMATCH", "Unapplied cash cannot be used to settle this statement.",409);
   if (["succeeded", "partially_refunded", "refunded"].includes(intent.state)) {
     guard(intent.provider_ref === params.providerRef &&
       (!params.providerPaymentIntentId || intent.provider_payment_intent_id === params.providerPaymentIntentId),
@@ -2219,11 +2229,13 @@ async function verifyRefundRecoveryBalance(db: DB, refundId: string, stripe: Str
   const charge = typeof pi.latest_charge === "object" ? pi.latest_charge : null;
   guard(!row.other_in_flight && pi.id === row.provider_payment_intent_id && pi.status === "succeeded" &&
     pi.livemode === (mode === "live") && pi.amount_received === row.amount_cents &&
-    pi.currency?.toUpperCase() === row.currency && pi.metadata?.billing_intent_id === row.id &&
+    pi.currency?.toUpperCase() === row.currency && pi.metadata?.billing_intent_id === (row.discrepant_checkout_id ?? row.id) &&
     pi.metadata.merchant_instance_id === row.merchant_instance_id && pi.metadata.org_id === row.org_id &&
     pi.metadata.legal_entity_id === row.legal_entity_id && pi.metadata.billing_statement_id === row.statement_id &&
     charge?.paid && !charge.disputed && charge.livemode === pi.livemode &&
-    charge.amount === row.amount_cents && charge.currency.toUpperCase() === row.currency &&
+    (row.discrepant_checkout_id ? charge.id===row.provider_data.charge_id && charge.captured &&
+      charge.status==="succeeded" && charge.amount_captured===row.amount_cents && charge.disputed===false :
+      charge.amount === row.amount_cents) && charge.currency.toUpperCase() === row.currency &&
     (typeof charge.payment_intent === "string" ? charge.payment_intent : charge.payment_intent?.id) === pi.id &&
     charge.amount_refunded === row.already_refunded && row.already_refunded + row.requested <= row.amount_cents,
     "REFUND_NOT_ALLOWED", "Verify the original payment, disputes and provider refund balance before retrying.", 409);
@@ -2246,6 +2258,7 @@ export async function executeSecondaryBillingRefund(db: DB, refundId: string) {
     provider_ref: string | null;
     manual_followup_required: boolean;
     intent_provider_pi: string | null;
+    discrepant_checkout_id: string | null;
     intent_provider_ref: string | null;
     intent_provider_data: Record<string, unknown>;
     legal_entity_id: string;
@@ -2257,7 +2270,7 @@ export async function executeSecondaryBillingRefund(db: DB, refundId: string) {
     `SELECT r.*, bpi.environment AS intent_environment,
             EXISTS (SELECT 1 FROM audit_events a WHERE a.entity_type='billing_refund' AND a.entity_id=r.id
               AND a.action='resume_secondary_billing_refund' AND a.after->>'revision'=r.revision::text) AS resumed,
-            bpi.provider_payment_intent_id AS intent_provider_pi,
+            bpi.provider_payment_intent_id AS intent_provider_pi, bpi.discrepant_checkout_id,
             bpi.provider_ref AS intent_provider_ref, bpi.provider_data AS intent_provider_data
      FROM billing_refunds r
      JOIN billing_payment_intents bpi ON bpi.id = r.payment_intent_id
@@ -2323,7 +2336,12 @@ export async function executeSecondaryBillingRefund(db: DB, refundId: string) {
     const pi = r.intent_provider_pi;
     guard(typeof pi === "string" && pi.startsWith("pi_"), "PAYMENT_REFERENCE_MISSING", "Missing original Stripe payment_intent.", 409);
     const stripe = createStripeClient(creds.key, { timeout: 10_000, maxNetworkRetries: 1 });
-    if (r.resumed) await verifyRefundRecoveryBalance(db, r.id, stripe, creds.mode);
+    if (r.discrepant_checkout_id) {
+      guard(creds.externalAccountId && creds.externalAccountId===r.intent_provider_data.account_id &&
+        (await stripe.accounts.retrieve(null)).id===creds.externalAccountId, "ORIGINAL_MERCHANT_UNAVAILABLE",
+        "The original capture account is not verified.",409);
+    }
+    if (r.resumed || r.discrepant_checkout_id) await verifyRefundRecoveryBalance(db, r.id, stripe, creds.mode);
     const created = await stripe.refunds.create(
       {
         payment_intent: pi,
@@ -2430,6 +2448,11 @@ async function applySecondaryRefundOutcome(
     paymentIntentId,
     nextTermState,
   ]);
+  if(nextTermState==="refunded") {
+    await db.query(`UPDATE billing_payment_intents p SET state='canceled',checkout_stop_reason='discrepancy_refunded',updated_at=now()
+       FROM billing_payment_intents cash WHERE cash.id=$1 AND cash.discrepant_checkout_id=p.id
+         AND p.state='processing' AND p.provider_data ? 'stripe_amount_review'`,[paymentIntentId]);
+  }
   await db.query(`UPDATE billing_statements SET state = $2, updated_at = now()
     WHERE id = $1 AND applied_payment_intent_id = $3 AND state <> 'disputed'`,
     [statementId, nextTermState, paymentIntentId]);
@@ -2500,18 +2523,20 @@ export async function approveOrRejectSecondaryBillingRefund(
     return rejected;
   }
 
-  const intent = await one<{ amount_cents: number; state: string }>(
+  const intent = await one<{ amount_cents: number; state: string; discrepant_checkout_id: string | null }>(
     db,
-    `SELECT amount_cents, state FROM billing_payment_intents WHERE id = $1 FOR UPDATE`,
+    `SELECT amount_cents, state, discrepant_checkout_id FROM billing_payment_intents WHERE id = $1 FOR UPDATE`,
     [r.payment_intent_id],
   );
-  const otherCommitted = (
-    await db.query<{ c: number }>(
-      `SELECT COALESCE(SUM(amount_cents), 0)::int AS c FROM billing_refunds
-       WHERE payment_intent_id = $1 AND id <> $2 AND state IN ('approved', 'succeeded')`,
-      [r.payment_intent_id, r.id],
-    )
-  ).rows[0]!.c;
+  const { committed: otherCommitted, in_flight } = await one<{committed:number;in_flight:boolean}>(
+    db,`SELECT COALESCE(SUM(amount_cents), 0)::int AS committed,
+         COUNT(*) FILTER (WHERE state='approved')>0 AS in_flight
+       FROM billing_refunds WHERE payment_intent_id=$1 AND id<>$2 AND state IN ('approved','succeeded')`,
+    [r.payment_intent_id,r.id]);
+  // Keep the next request reviewable. Two approved attempts would each
+  // block the other's mandatory original-merchant balance check.
+  guard(!intent.discrepant_checkout_id || !in_flight,"SECONDARY_REFUND_IN_PROGRESS",
+    "Wait for the prior refund on this receipt to finish, then review again.",409);
   guard(
     otherCommitted + r.amount_cents <= intent.amount_cents,
     "REFUND_EXCEEDS_PAID",
@@ -2832,6 +2857,153 @@ export async function resolveSecondaryBillingDispute(
 
 // ---------- 4. Stripe Webhook Delegation Hook ----------
 
+// A Checkout total is a quote, not proof of a capture. Resolve the exact
+// merchant and recross the Session -> PI -> charge chain before taking locks.
+// This value is internal only: never accepted from the HTTP request body.
+export type SecondaryCaptureProof = {
+  original: string; session: string; merchant: string; entity: string; org: string; statement: string;
+  account: string; event: string; occurred: number; pi: string; charge: string;
+  minor: number; currency: string; environment: string;
+};
+
+const stripeRef = (s: string | { id: string } | null | undefined) => typeof s === "string" ? s : s?.id;
+const providerId = (v: unknown, prefix: string): v is string =>
+  typeof v === "string" && v.startsWith(prefix) && v.length > prefix.length && /^[A-Za-z0-9_-]{1,160}$/.test(v);
+function originalMetadata(row: SecondaryStripeReservation, m: Stripe.Metadata | null) {
+  return m?.billing_intent_id===row.id && !m.payment_id && m.billing_statement_id===row.statement_id &&
+    m.legal_entity_id===row.legal_entity_id && m.merchant_instance_id===row.merchant_instance_id && m.org_id===row.org_id;
+}
+function matchingPaidSession(row: SecondaryStripeReservation, session: Stripe.Checkout.Session) {
+  return row.provider_ref===session.id && session.livemode===(row.environment==="live") &&
+    stripeCheckoutMode(session.id)===(session.livemode?"live":"test") && session.payment_status==="paid" &&
+    session.client_reference_id===row.statement_id && originalMetadata(row,session.metadata);
+}
+
+export async function verifySecondaryCapture(db: Pick<DB, "query">, e: Stripe.Event, merchant: string | null)
+  : Promise<SecondaryCaptureProof | undefined> {
+  if (!merchant || !["checkout.session.completed","checkout.session.async_payment_succeeded"].includes(e.type)) return;
+  const s=e.data.object as Stripe.Checkout.Session;
+  const id=s.metadata?.billing_intent_id, piId=stripeRef(s.payment_intent);
+  if (!id || s.metadata?.payment_id || s.payment_status!=="paid" || !providerId(piId,"pi_") ||
+      !providerId(e.id,"evt_") || !Number.isSafeInteger(e.created) || e.created<=0 ||
+      e.created>Math.floor(Date.now()/1000) || !z.uuid().safeParse(id).success) return;
+  const row = (await db.query<SecondaryStripeReservation>(`SELECT p.* FROM billing_payment_intents p
+    WHERE p.id=$1 AND p.provider='stripe' AND p.merchant_instance_id=$2 AND p.provider_ref=$3
+      AND p.discrepant_checkout_id IS NULL AND NOT p.confirmed_by_server
+      AND NOT (p.provider_data ? 'verified_nonbookable_cash')
+      AND NOT EXISTS (SELECT 1 FROM billing_payment_intents x WHERE x.discrepant_checkout_id=p.id)`,
+    [id,merchant,s.id])).rows[0];
+  if (!row || (s.amount_total===row.amount_cents && s.currency?.toUpperCase()===row.currency) ||
+      e.livemode!==(row.environment==="live") || !originalMetadata(row,s.metadata) ||
+      (s.client_reference_id && s.client_reference_id!==row.statement_id) ||
+      (s.livemode!=null && s.livemode!==e.livemode) || stripeCheckoutMode(s.id)!==(e.livemode?"live":"test")) return;
+  const submitted=Math.floor(Date.parse(row.provider_data.checkout_submitted_at??"")/1000);
+  if (!Number.isSafeInteger(submitted) || e.created<submitted) return;
+  const creds=await resolveMerchantStripeCredentials(db,{merchantInstanceId:merchant,forNewCheckout:false});
+  if (!creds.available || !creds.key || creds.source!=="merchant_vault" || creds.merchantInstanceId!==merchant ||
+      creds.mode!==(e.livemode?"live":"test") || creds.legalEntityId!==row.legal_entity_id ||
+      !creds.externalAccountId || (e.account && e.account!==creds.externalAccountId)) return;
+  try {
+    const stripe=createStripeClient(creds.key,{timeout:5000,maxNetworkRetries:0});
+    const [account,session,pi]=await Promise.all([
+      stripe.accounts.retrieve(null), stripe.checkout.sessions.retrieve(s.id),
+      stripe.paymentIntents.retrieve(piId,{expand:["latest_charge"]}),
+    ]);
+    const ch=typeof pi.latest_charge==="object" ? pi.latest_charge : null;
+    const minor=pi.amount_received, currency=pi.currency?.toUpperCase();
+    if (account.id!==creds.externalAccountId || !matchingPaidSession(row,session) || session.status!=="complete" ||
+        stripeRef(session.payment_intent)!==piId || pi.id!==piId || pi.livemode!==e.livemode || pi.status!=="succeeded" ||
+        !originalMetadata(row,pi.metadata) || !Number.isSafeInteger(minor) || minor<=0 || !/^[A-Z]{3}$/.test(currency) ||
+        !ch || !providerId(ch.id,"ch_") || ch.livemode!==pi.livemode || ch.status!=="succeeded" ||
+        !ch.paid || !ch.captured || ch.amount_captured!==minor || ch.currency?.toUpperCase()!==currency ||
+        stripeRef(ch.payment_intent)!==piId || !Number.isSafeInteger(ch.created) ||
+        ch.created<submitted || ch.created>e.created) return;
+    return {original:id,session:s.id,merchant,entity:row.legal_entity_id,org:row.org_id,statement:row.statement_id,
+      account:account.id,event:e.id,occurred:e.created,pi:piId,charge:ch.id,minor,currency,environment:row.environment};
+  } catch {
+    // A transport failure is an unresolved case, not a zero receipt.
+    return;
+  }
+}
+
+async function holdSecondaryDiscrepancy(db:DB, e:Stripe.Event, row:SecondaryStripeReservation,
+  merchant:string|null, source:"webhook"|"reconciliation", proof?:SecondaryCaptureProof) {
+  const s=e.data.object as Stripe.Checkout.Session;
+  const pi=stripeRef(s.payment_intent);
+  const current=await reservedIntent(db,row.id,row.org_id);
+  const identity=merchant===current.merchant_instance_id && current.provider_ref===s.id &&
+    originalMetadata(current,s.metadata) && e.livemode===(current.environment==="live") &&
+    (s.livemode==null || s.livemode===e.livemode) && (!s.client_reference_id || s.client_reference_id===current.statement_id);
+  const reviewed=current.provider_data.stripe_amount_review;
+  const existing=(await db.query(`SELECT id,provider_payment_intent_id,amount_cents,currency FROM billing_payment_intents
+    WHERE discrepant_checkout_id=$1`,[current.id])).rows[0];
+  const mayHold=identity && !current.confirmed_by_server && !current.provider_payment_intent_id &&
+    !current.discrepant_checkout_id && ["requires_payment","processing","canceled","failed"].includes(current.state);
+  const bound=mayHold && proof && proof.original===current.id && proof.session===current.provider_ref &&
+    proof.merchant===current.merchant_instance_id && proof.entity===current.legal_entity_id && proof.org===current.org_id &&
+    proof.statement===current.statement_id && proof.environment===current.environment && proof.pi===pi &&
+    proof.event===e.id && proof.occurred===e.created && (!reviewed?.pi || reviewed.pi===pi);
+  if (mayHold && !reviewed) {
+    await db.query(`UPDATE billing_payment_intents SET
+      state=CASE WHEN state='requires_payment' THEN 'processing' ELSE state END,
+      provider_data=(provider_data-'checkout_url')||jsonb_build_object('stripe_amount_review',$2::jsonb),updated_at=now()
+      WHERE id=$1`,[current.id,{event:e.id,pi:providerId(pi,"pi_")?pi:null}]);
+  }
+  let receipt:string|undefined;
+  if (bound && proof && !existing && !current.provider_data.verified_nonbookable_cash) {
+    // Other monetary scales stay in provider minor units for manual review.
+    if (["USD","CNY"].includes(proof.currency) && proof.minor<=2147483647 &&
+        (proof.minor!==current.amount_cents || proof.currency!==current.currency)) {
+      await lock(db,`secondary-pi:${proof.merchant}:${proof.environment}:${proof.pi}`);
+      const posted=await db.query<{id:string}>(`INSERT INTO billing_payment_intents (
+          discrepant_checkout_id,statement_id,org_id,provider,environment,merchant_instance_id,legal_entity_id,
+          currency,amount_cents,received_amount_cents,state,provider_ref,provider_payment_intent_id,
+          confirmed_by_server,confirmed_at,idempotency_key,provider_data,reconciliation_reason)
+        SELECT p.id,p.statement_id,p.org_id,p.provider,p.environment,p.merchant_instance_id,p.legal_entity_id,
+          $2,$3,$3,'succeeded',p.provider_ref,$4,true,to_timestamp($5),'stripe-discrepancy:'||p.id,$6::jsonb,'stripe_amount_discrepancy'
+        FROM billing_payment_intents p JOIN merchant_instances m ON m.id=p.merchant_instance_id
+        WHERE p.id=$1 AND m.external_account_id=$7 AND m.environment=p.environment AND m.legal_entity_id=p.legal_entity_id
+          AND NOT EXISTS (SELECT 1 FROM billing_payment_intents x WHERE x.provider='stripe'
+            AND x.merchant_instance_id=p.merchant_instance_id AND x.environment=p.environment AND x.provider_payment_intent_id=$4)
+          AND NOT EXISTS (SELECT 1 FROM payments v WHERE v.provider='stripe' AND v.merchant_instance_id=p.merchant_instance_id
+            AND v.environment=p.environment AND v.provider_data->>'payment_intent'=$4)
+        ON CONFLICT DO NOTHING RETURNING id`,[current.id,proof.currency,proof.minor,proof.pi,proof.occurred,
+          {event_id:e.id,charge_id:proof.charge,account_id:proof.account,source},proof.account]);
+      receipt=posted.rows[0]?.id;
+      if (receipt) {
+        await audit(db,null,"billing_reconciliation_required","billing_payment_intent",receipt,{
+          reason:"stripe_amount_discrepancy",original_intent_id:current.id,statement_id:current.statement_id,
+          event_id:e.id,source,received_cents:proof.minor,currency:proof.currency,received_at:proof.occurred});
+        await resolveProviderConfirmation(db,current.org_id,{payment_intent_id:current.id,reason:"completed_pending_webhook"},s.id);
+      }
+    }
+    // This also preserves PI-equals-contract / Checkout-disagrees evidence.
+    // Neither the checkout total nor an inconsistent provider record can settle this statement.
+    if (!receipt) {
+      await db.query(`UPDATE billing_payment_intents SET provider_data=provider_data||$2::jsonb,updated_at=now()
+        WHERE id=$1 AND NOT provider_data ? 'verified_nonbookable_cash'`,[current.id,{
+          verified_nonbookable_cash:{currency:proof.currency,minor:proof.minor,occurred:proof.occurred,
+            session_minor:s.amount_total,session_currency:s.currency,
+            event_id:e.id,pi:proof.pi,charge_id:proof.charge,account_id:proof.account}}]);
+    }
+  }
+  await db.query(`INSERT INTO tickets (id, public_no, org_id, category, subject, details)
+      SELECT $1,$2,$3,'payment_refund','Reconcile secondary billing amount or currency mismatch',$4::jsonb
+      WHERE NOT EXISTS (SELECT 1 FROM tickets WHERE org_id=$3 AND category='payment_refund'
+        AND details->>'payment_intent_id'=$5 AND details->>'reason'='stripe_amount_review')`,
+    [uuid(),code("PAY-"),current.org_id,{reason:"stripe_amount_review",payment_intent_id:current.id,
+      statement_id:current.statement_id,expected_cents:current.amount_cents,currency:current.currency,event_id:e.id},current.id]);
+  if (source==="webhook" && !(await db.query(`SELECT 1 FROM audit_events WHERE action='payment_amount_mismatch'
+      AND entity_type='payments' AND entity_id=$1 AND after->>'event_id'=$2`,[current.id,e.id])).rowCount)
+    await audit(db,null,"payment_amount_mismatch","payments",current.id,{
+    event_id:e.id,expected_cents:current.amount_cents,expected_currency:current.currency,
+    session_amount_minor:s.amount_total,session_currency:s.currency,unapplied_receipt:receipt??existing?.id??null});
+  return {handled:true,result:{mismatch:"amount",intent_id:current.id,reconciled_only:true,
+    idempotent:Boolean(existing),receipt_id:receipt??existing?.id}};
+}
+
+
+
 // Invoked only after an authenticated read under the original merchant.
 // A local timeout, an empty event list or an unpaid but open checkout is
 // never sufficient to release a submitted attempt. Re-read under the same
@@ -2839,7 +3011,7 @@ export async function resolveSecondaryBillingDispute(
 export async function confirmSecondaryUnpaidEvent(db:DB,actor:Actor,
   expected:{id:string;org_id:string;merchant_instance_id:string|null},e:Stripe.Event) {
   const row=await reservedIntent(db,expected.id,expected.org_id);
-  if(row.confirmed_by_server || row.provider_data.checkout_unpaid_event_id ||
+  if(row.confirmed_by_server || row.provider_data.checkout_unpaid_event_id || row.provider_data.stripe_amount_review ||
     !["requires_payment","processing","canceled"].includes(row.state)) return "stale";
   const s=e.data.object as Stripe.Checkout.Session;
   const pi=typeof s.payment_intent==="string" ? s.payment_intent : s.payment_intent?.id;
@@ -2869,6 +3041,7 @@ export async function reconcileStripeSecondaryBillingWebhook(
   e: Stripe.Event,
   merchantInstanceId?: string | null,
   source: "webhook" | "reconciliation" = "webhook",
+  capture?: SecondaryCaptureProof,
 ): Promise<{ handled: boolean; result?: unknown }> {
   if (
     e.type === "checkout.session.completed" ||
@@ -2880,22 +3053,9 @@ export async function reconcileStripeSecondaryBillingWebhook(
     const billingIntentId = s.metadata?.billing_intent_id;
     if (!billingIntentId) return { handled: false };
 
-    const row = (
-      await db.query<{
-        id: string;
-        merchant_instance_id: string;
-        amount_cents: number;
-        currency: string;
-        provider_ref: string;
-        environment: string;
-        org_id: string;
-        statement_id: string;
-        legal_entity_id: string;
-      }>(`SELECT id, merchant_instance_id, amount_cents, currency, provider_ref, environment, org_id, statement_id, legal_entity_id
-          FROM billing_payment_intents WHERE id = $1 AND provider='stripe'`, [
-        billingIntentId,
-      ])
-    ).rows[0];
+    const row = (await db.query<SecondaryStripeReservation>(
+      `SELECT * FROM billing_payment_intents WHERE id=$1 AND provider='stripe' AND discrepant_checkout_id IS NULL`,
+      [billingIntentId])).rows[0];
     if (!row) return { handled: false };
 
     if (
@@ -2918,35 +3078,9 @@ export async function reconcileStripeSecondaryBillingWebhook(
       (!s.metadata?.billing_statement_id || s.metadata.billing_statement_id === row.statement_id),
       "PAYMENT_MISMATCH", "Stripe session does not match this statement.", 409);
     if ((e.type === "checkout.session.completed" || e.type === "checkout.session.async_payment_succeeded") && s.payment_status === "paid") {
-      if (s.amount_total !== row.amount_cents || s.currency?.toUpperCase() !== row.currency) {
-        const intentFull = await one<{ org_id: string; statement_id: string }>(
-          db,
-          `SELECT org_id, statement_id FROM billing_payment_intents WHERE id = $1`,
-          [row.id],
-        );
-        await db.query(
-          `INSERT INTO tickets (id, public_no, org_id, category, subject, details)
-           VALUES ($1, $2, $3, 'payment_refund', 'Reconcile secondary billing amount or currency mismatch', $4::jsonb)`,
-          [
-            uuid(),
-            code("PAY-"),
-            intentFull.org_id,
-            canonicalJson({
-              payment_intent_id: row.id,
-              statement_id: intentFull.statement_id,
-              expected_cents: row.amount_cents,
-              actual_cents: s.amount_total ?? null,
-              currency: s.currency ?? null,
-              event_id: e.id,
-            }),
-          ],
-        );
-        await audit(db, null, "payment_amount_mismatch", "payments", row.id, {
-          event_id: e.id,
-          expected_cents: row.amount_cents,
-          actual_cents: s.amount_total ?? null,
-        });
-        return { handled: true, result: { mismatch: "amount" } };
+      if (s.amount_total !== row.amount_cents || s.currency?.toUpperCase() !== row.currency ||
+          row.provider_data.stripe_amount_review) {
+        return holdSecondaryDiscrepancy(db,e,row,merchantInstanceId ?? null,source,capture);
       }
       const pi = typeof s.payment_intent === "string" ? s.payment_intent : s.payment_intent?.id ?? null;
       guard(pi?.startsWith("pi_") && Number.isSafeInteger(e.created) && e.created > 0,
@@ -2970,7 +3104,7 @@ export async function reconcileStripeSecondaryBillingWebhook(
     await db.query(
       `UPDATE billing_payment_intents SET state = $2, provider_ref = $3, updated_at = now(),
          checkout_stop_reason=CASE WHEN $2='canceled' THEN 'provider_expired' ELSE checkout_stop_reason END
-       WHERE id = $1 AND state IN ('requires_payment', 'processing')`,
+       WHERE id = $1 AND state IN ('requires_payment', 'processing') AND NOT (provider_data ? 'stripe_amount_review')`,
       [row.id, nextState, s.id],
     );
     return { handled: true, result: { state: nextState } };
@@ -3312,6 +3446,8 @@ export async function listStaffSecondaryRefundsAndDisputes(db: DB, actor: Actor)
   const receipts = (await db.query(
     `SELECT p.id, p.statement_id, s.statement_no, m.instance_code, p.merchant_instance_id,
         org.name AS customer, p.provider, p.currency, p.amount_cents, p.confirmed_at, p.state,
+        CASE WHEN p.discrepant_checkout_id IS NOT NULL THEN s.total_cents END AS expected_amount_cents,
+        CASE WHEN p.discrepant_checkout_id IS NOT NULL THEN s.currency END AS expected_currency,
         coalesce(p.reconciliation_reason, CASE WHEN s.applied_payment_intent_id IS DISTINCT FROM p.id
           THEN 'unapplied_receipt' END) AS reconciliation_reason,
         (p.amount_cents - reserved.cents)::int AS refundable_cents,
@@ -3359,13 +3495,17 @@ export async function listStaffSecondaryRefundsAndDisputes(db: DB, actor: Actor)
   ).rows;
   const pending = (await db.query(
     `SELECT s.statement_no,m.instance_code,org.name AS customer,p.currency,p.amount_cents,
-            t.public_no AS ticket_no,t.created_at,t.details->>'reason' AS reason
+            t.public_no AS ticket_no,t.created_at,t.details->>'reason' AS reason,
+            p.provider_data#>'{verified_nonbookable_cash,minor}' AS received_minor,
+            p.provider_data#>>'{verified_nonbookable_cash,currency}' AS received_currency
      FROM tickets t JOIN billing_payment_intents p ON t.details->>'payment_intent_id'=p.id::text AND t.org_id=p.org_id
      JOIN billing_statements s ON s.id=p.statement_id JOIN merchant_instances m ON m.id=p.merchant_instance_id
      JOIN organizations org ON org.id=p.org_id
-     WHERE t.category='payment_refund' AND t.details->>'reason' IN ('completed_pending_webhook','checkout_creation_unknown')
-       AND t.state NOT IN ('resolved','closed') AND NOT p.confirmed_by_server
-       AND NOT (p.provider_data ? 'checkout_unpaid_event_id')
+     WHERE t.category='payment_refund' AND NOT p.confirmed_by_server AND (
+       (t.details->>'reason' IN ('completed_pending_webhook','checkout_creation_unknown')
+         AND t.state NOT IN ('resolved','closed') AND NOT (p.provider_data ?| ARRAY['checkout_unpaid_event_id','stripe_amount_review']))
+       OR (t.details->>'reason'='stripe_amount_review' AND p.provider_data ? 'stripe_amount_review'
+         AND NOT EXISTS (SELECT 1 FROM billing_payment_intents x WHERE x.discrepant_checkout_id=p.id)))
      ORDER BY t.created_at DESC LIMIT 50`)).rows;
   return {
     receipts, refunds, disputes, pending,

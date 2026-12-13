@@ -1073,8 +1073,11 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
       select b.id,b.provider_ref,b.amount_cents,b.currency,b.statement_id,b.org_id,b.merchant_instance_id,
              true,b.legal_entity_id,b.environment,(case when q.intent is null then '1:' else '0:' end)||b.id::text,b.checkout_expires_at
       from billing_payment_intents b left join awaiting q on q.org_id=b.org_id and q.intent=b.id::text
-      where b.provider='stripe' and not b.confirmed_by_server and not (b.provider_data ? 'checkout_unpaid_event_id')
-        and ((b.provider_ref ~ '^cs_(test|live)_' and (b.state in ('requires_payment','processing') or q.intent is not null))
+      where b.provider='stripe' and not b.confirmed_by_server
+        and (not (b.provider_data ? 'checkout_unpaid_event_id') or b.provider_data ? 'stripe_amount_review')
+        and not exists(select 1 from billing_payment_intents x where x.discrepant_checkout_id=b.id)
+        and ((b.provider_ref ~ '^cs_(test|live)_' and (b.state in ('requires_payment','processing') or q.intent is not null
+            or b.provider_data ? 'stripe_amount_review'))
           or (b.provider_ref is null and b.provider_data ? 'checkout_submitted_at'
             and not (b.provider_data ? 'checkout_lease_until')))
     ), ranked as (
@@ -1214,6 +1217,16 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
     }
   }
 
+  // Complete provider reads before taking the first organization lock.
+  const {verifySecondaryCapture,reconcileStripeSecondaryBillingWebhook}=await import("./unified-receivables");
+  const confirmations=new Map<string,Awaited<ReturnType<typeof verifySecondaryCapture>>>();
+  for (const [row,evt] of eventsByRow) {
+    if (!row.secondary) continue;
+    const s=evt.data.object as Stripe.Checkout.Session;
+    if (s.amount_total!==row.amount_cents || s.currency?.toUpperCase()!==row.currency) {
+      confirmations.set(row.id,await verifySecondaryCapture(db,evt,row.merchant_instance_id));
+    }
+  }
   for(const row of pending.sort((a,b)=>a.org_id.localeCompare(b.org_id)||a.id.localeCompare(b.id))) {
     const evt=eventsByRow.get(row);
     // A paid event has priority regardless of listing order. Never turn
@@ -1232,8 +1245,8 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
     if (row.secondary) {
       const meta = session.metadata;
       const pi = typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id;
-      if (!evt.id || !pi?.startsWith("pi_") || session.amount_total !== row.amount_cents ||
-          session.currency?.toUpperCase() !== row.currency || meta?.payment_id ||
+      const mismatch=session.amount_total!==row.amount_cents || session.currency?.toUpperCase()!==row.currency;
+      if (!evt.id || (!mismatch && !pi?.startsWith("pi_")) || (mismatch && !row.provider_ref) || meta?.payment_id ||
           meta?.billing_intent_id !== row.id || meta.billing_statement_id !== row.charge_item_id ||
           meta.org_id !== row.org_id || meta.merchant_instance_id !== row.merchant_instance_id ||
           (meta.legal_entity_id && meta.legal_entity_id !== row.legal_entity_id) ||
@@ -1243,14 +1256,16 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
       }
       // This is an authenticated provider read, not proof of webhook delivery or signing-key health.
       // Share receipt rules, not the signed webhook journal or merchant verification flag.
-      const { reconcileStripeSecondaryBillingWebhook } = await import("./unified-receivables");
-      const receipt = await reconcileStripeSecondaryBillingWebhook(db, evt, row.merchant_instance_id, "reconciliation");
-      const facts = receipt.result as { intent_id?:string; idempotent?:boolean; reconciled_only?:boolean } | undefined;
-      if (!receipt.handled || facts?.intent_id !== row.id) {
+      const receipt = await reconcileStripeSecondaryBillingWebhook(db, evt, row.merchant_instance_id, "reconciliation",confirmations.get(row.id));
+      const facts = receipt.result as { intent_id?:string; idempotent?:boolean; reconciled_only?:boolean;
+        mismatch?:string; receipt_id?:string } | undefined;
+      if (!receipt.handled || facts?.intent_id !== row.id || (facts.mismatch && !facts.receipt_id)) {
         errors.push(`${row.id}: no matching secondary receipt confirmed`);
         continue;
       }
+      if (facts.idempotent && facts.mismatch) continue;
       await audit(db, actor, "secondary_active_reconcile", "billing_payment_intent", row.id, {
+        unapplied_receipt:facts.receipt_id,
         event_id: evt.id, merchant_instance_id: row.merchant_instance_id, statement_id: row.charge_item_id,
         received_at: evt.created, unallocated: Boolean(facts.reconciled_only), already_recorded: Boolean(facts.idempotent),
       });

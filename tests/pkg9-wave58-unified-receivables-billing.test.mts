@@ -61,6 +61,8 @@ const mockSessions = new Map<
 >();
 let afterAcceptedCheckout: ((id: string) => Promise<void>) | undefined;
 const checkoutReservations = new Map<string, { id: string; hash: string }>();
+// Intentionally separate the original Session quote from provider-captured cash.
+const discrepancyProofs = new Map<string, { received:number; currency:string; created:number; captured:boolean }>();
 let additionalProviderRefundCents = 0;
 let timeoutAfterAcceptance: string | undefined;
 const issuedRefunds = new Map<string, { key: string; pi: string; amount: number }>();
@@ -153,19 +155,23 @@ registerStripeClientFactory((apiKey) => {
         assert(sess && sess.key === apiKey, "A settlement must use the original merchant");
         const ch = "ch_" + id;
         const refunded = [...issuedRefunds.values()].filter(r => r.pi === id).reduce((sum, r) => sum + r.amount, 0);
-        return { id, livemode: false, status: "succeeded", amount_received: sess.amount_total,
-          currency: sess.currency, metadata: sess.metadata,
-          latest_charge: { id: ch, amount: sess.amount_total, currency: sess.currency, paid: true,
+        const proof = discrepancyProofs.get(id);
+        const captured = proof?.received ?? sess.amount_total, currency = proof?.currency ?? sess.currency;
+        return { id, livemode: false, status: "succeeded", amount_received: captured,
+          currency, metadata: sess.metadata,
+          latest_charge: { id: ch, amount: Math.max(sess.amount_total,captured), currency, paid: true,
+            ...(proof && { status:"succeeded", captured:proof.captured, amount_captured:captured, created:proof.created }),
             amount_refunded: refunded + additionalProviderRefundCents, disputed: false,
-            livemode: false, payment_intent: id, balance_transaction: mockBalance(ch, sess.amount_total) } };
+            livemode: false, payment_intent: id, balance_transaction: { ...mockBalance(ch, captured), currency: proof?.currency ?? "usd" } } };
       },
     },
     refunds: {
       async retrieve(id: string) {
         const refund = issuedRefunds.get(id);
         assert(refund && refund.key === apiKey, "Refund settlement must use the original merchant");
-        return { id, status: "succeeded", payment_intent: refund.pi, amount: refund.amount, currency: "usd",
-          balance_transaction: mockBalance(id, -refund.amount) };
+        const currency = discrepancyProofs.get(refund.pi)?.currency ?? "usd";
+        return { id, status: "succeeded", payment_intent: refund.pi, amount: refund.amount, currency,
+          balance_transaction: { ...mockBalance(id, -refund.amount), currency } };
       },
       async create(params: Stripe.RefundCreateParams) {
         const refId = `re_test_w58_${seq++}`;
@@ -183,7 +189,8 @@ registerStripeClientFactory((apiKey) => {
           id: refId,
           status: "succeeded",
           amount: params.amount,
-          currency: "usd",
+          currency: discrepancyProofs.get(String(params.payment_intent))?.currency ?? "usd",
+          ...(discrepancyProofs.has(String(params.payment_intent)) && { created: Math.floor(Date.now()/1000) }),
           payment_intent: params.payment_intent,
         };
       },
@@ -1614,6 +1621,16 @@ function providerPaymentEvent(sessionId: string) {
   };
 }
 
+function mockDiscrepancy(item:Awaited<ReturnType<typeof openBillingCheckout>>, receivedMinor:number,
+  currency:"usd"|"cny"|"jpy"="usd") {
+  // No credential/network: both signed-event and original-merchant lookup paths
+  // use the registered, isolated Stripe client. Three different numbers on purpose.
+  Object.assign(item.session,{amount_total:item.session.amount_total+13,currency,status:"complete",payment_status:"paid"});
+  const event=providerPaymentEvent(item.session.id);
+  discrepancyProofs.set(item.session.payment_intent,{received:receivedMinor,currency,created:event.created,captured:true});
+  return event;
+}
+
 const requestStripe = {provider:"stripe"};
 async function statementIntents(statementId:string) {
   return (await pool.query(`SELECT id,provider_data,provider_ref,merchant_instance_id,legal_entity_id,state,
@@ -2101,4 +2118,194 @@ test("T58-24: a packed shipment cannot open or issue a separate PayPal freight i
     AND details->>'reason'='DISPATCH_UNIFIED_BILLING_REQUIRED'`, [existing])).rowCount, 1);
   assert.equal((await pool.query("SELECT state FROM dispatch_batches WHERE id=$1", [legacy.batch])).rows[0].state, "quoted");
   assert.equal(stripeCallLog.length, providerCalls);
+});
+
+async function discrepancyLegs(id:string) {
+  return (await pool.query(`SELECT * FROM billing_payment_intents WHERE discrepant_checkout_id=$1`,[id])).rows;
+}
+async function expectBlockedDiscrepancy(item:Awaited<ReturnType<typeof openBillingCheckout>>) {
+  const before=mockSessions.size;
+  const blocked=await custA.client.fetch(item.checkoutPath,requestStripe,"POST",409);
+  assert.equal(blocked.body.error.code,"CHECKOUT_UNAVAILABLE");
+  assert(!JSON.stringify(blocked.body).includes(item.session.url));
+  assert.equal(mockSessions.size,before);
+}
+
+test("T58-25 QC-AUD-003: signed discrepancy is merchant-proved cash once, not service; exact SoD refund frees a new checkout",async()=>{
+  const item=await openBillingCheckout(751);
+  const event=mockDiscrepancy(item,711,"usd");
+  const results=await Promise.all([1,2].map(()=>sendSignedWebhook(event,WHSEC_B)));
+  for (const r of results) assert.equal(r.status,409,JSON.stringify(r.body));
+  assert.equal((await sendSignedWebhook({...event,id:"evt_late_"+randomUUID()},WHSEC_B)).status,409);
+  assert.equal((await pool.query(`SELECT 1 FROM payment_events WHERE event_id=$1 AND processed_at IS NOT NULL`,[event.id])).rowCount,1);
+  assert.equal((await pool.query(`SELECT 1 FROM audit_events WHERE action='payment_amount_mismatch'
+    AND entity_id=$1 AND after->>'event_id'=$2`,[item.intent.id,event.id])).rowCount,1);
+  assert.equal((await pool.query(`SELECT 1 FROM tickets WHERE details->>'payment_intent_id'=$1
+    AND details->>'reason'='stripe_amount_review'`,[item.intent.id])).rowCount,1);
+  const legs=await discrepancyLegs(item.intent.id);
+  assert.equal(legs.length,1);
+  const [cash]=legs;
+  assert.equal(cash.amount_cents,711);
+  assert.equal(cash.received_amount_cents,711);
+  assert.equal(cash.currency,"USD");
+  assert.equal(cash.confirmed_at.valueOf(),event.created*1000);
+  assert.equal(cash.provider_ref,item.session.id);
+  assert.equal(cash.provider_payment_intent_id,item.session.payment_intent);
+  assert.equal(cash.provider_data.charge_id,"ch_"+item.session.payment_intent);
+  assert.equal(cash.merchant_instance_id,merchantBId);
+  const [original]=(await pool.query("SELECT * FROM billing_payment_intents WHERE id=$1",[item.intent.id])).rows;
+  assert(!original.confirmed_by_server && !original.provider_data.checkout_url);
+  assert.equal(original.currency,"USD"); assert.equal(original.amount_cents,751);
+  assert.equal(original.received_amount_cents,null);
+  const checkUnpaid=async()=>{
+    const proof=(await pool.query(`SELECT s.applied_payment_intent_id AS applied,o.paid_cents,o.refunded_cents,
+        o.applied_payment_intent_id AS winner,s.state,s.total_cents,
+        (SELECT count(*)::int FROM billing_payment_allocations WHERE obligation_id=o.id) AS allocations
+      FROM billing_statements s JOIN receivable_obligations o ON o.id=$2 WHERE s.id=$1`,
+      [item.statement.id,item.obligation])).rows[0];
+    assert.deepEqual(proof,{applied:null,paid_cents:0,refunded_cents:0,winner:null,state:"open",total_cents:751,allocations:0});
+  };
+  await checkUnpaid();
+  await expectBlockedDiscrepancy(item);
+  // Even a direct DB caller cannot turn this supplementary cash fact into payment.
+  await assert.rejects(pool.query(`INSERT INTO billing_payment_allocations
+    (payment_intent_id,statement_id,obligation_id,org_id,merchant_instance_id,legal_entity_id,currency,allocated_cents)
+    SELECT id,statement_id,$2,org_id,merchant_instance_id,legal_entity_id,currency,amount_cents
+    FROM billing_payment_intents WHERE id=$1`,[cash.id,item.obligation]),{code:"55000"});
+  for (const [table,id] of [["billing_statements",item.statement.id],["receivable_obligations",item.obligation]]) {
+    await assert.rejects(pool.query(`UPDATE ${table} SET applied_payment_intent_id=$2 WHERE id=$1`,[id,cash.id]),{code:"55000"});
+  }
+  await assert.rejects(pool.query("UPDATE billing_payment_intents SET state='requires_payment' WHERE id=$1",[cash.id]),{code:"55000"});
+  await assert.rejects(pool.query("UPDATE billing_payment_intents SET state='refunded' WHERE id=$1",[cash.id]),{code:"55000"});
+  const details=(await financeStaff.client.fetch("/staff/billing/refunds")).body;
+  const row=details.receipts.find((r:{id:string})=>r.id===cash.id);
+  assert.equal(row.reconciliation_reason,"stripe_amount_discrepancy");
+  assert.deepEqual([row.currency,row.amount_cents,row.refundable_cents,row.expected_currency,row.expected_amount_cents],
+    ["USD",711,711,"USD",751]);
+  assert(!details.pending.some((p:{statement_no:string})=>p.statement_no===item.statement.statement_no));
+  const request=`/staff/billing/intents/${cash.id}/refunds`;
+  const reason="Return demonstrated unallocated capture only";
+  await financeStaff.client.fetch(request,{amount_cents:712,reason},"POST",409);
+  await financeStaff.client.fetch(request,{amount_cents:711,reason,target_merchant_instance_id:merchantAId},"POST",409);
+  const refunds=await Promise.all([1,2].map(()=>financeStaff.client.fetchRaw(request,{amount_cents:711,reason})));
+  assert.deepEqual(refunds.map(x=>x.status).sort(),[201,409]);
+  const accepted=refunds.find(x=>x.status===201)!.body;
+  assert.deepEqual(accepted.allocations,[]);
+  const decision=`/staff/billing/refunds/${accepted.refund.id}/decision`;
+  const approve={decision:"approve",revision:1,reason:"Rechecked original account and unallocated capture"};
+  await financeStaff.client.fetch(decision,approve,"POST",403);
+  await noMfaSuperAdmin.client.fetch(decision,approve,"POST",403);
+  await superAdmin.client.fetch(decision,approve);
+  await expectBlockedDiscrepancy(item);
+  await drainBillingWorkers();
+  const refund=(await pool.query("SELECT * FROM billing_refunds WHERE id=$1",[accepted.refund.id])).rows[0];
+  assert.equal(refund.state,"succeeded");
+  assert.deepEqual(issuedRefunds.get(refund.provider_ref),{key:KEY_B,pi:item.session.payment_intent,amount:711});
+  assert.equal((await sendSignedWebhook(event,WHSEC_B)).status,409);
+  assert.equal((await discrepancyLegs(item.intent.id)).length,1);
+  const held=discrepancyProofs.get(item.session.payment_intent)!;
+  held.captured=false;
+  await assert.rejects(transaction(db=>importStripeSettlement(db,cash.id,new Date(),"billing_payment_intent_id")),
+    {code:"STRIPE_SETTLEMENT_MISMATCH"});
+  held.captured=true;
+  await transaction(db=>importStripeSettlement(db,cash.id,new Date(),"billing_payment_intent_id"));
+  await transaction(db=>importStripeSettlement(db,refund.id,new Date(),"billing_refund_id"));
+  const movements=(await pool.query(`SELECT movement_cents,fee_cents::int,net_cents::int,movement_at,currency
+    FROM payment_cash_movements WHERE secondary AND id=$1 ORDER BY movement_cents DESC`,[cash.id])).rows;
+  assert.deepEqual(movements.map(x=>[x.movement_cents,x.currency,x.fee_cents,x.net_cents,x.movement_at.valueOf()]),
+    [[711,"USD",17,694,event.created*1000],[-711,"USD",-2,-709,refund.succeeded_at.valueOf()]]);
+  await checkUnpaid();
+  const replacement=(await custA.client.fetch(item.checkoutPath,requestStripe)).body;
+  assert(replacement.checkout_url && replacement.intent.id!==item.intent.id && replacement.intent.provider_ref!==item.session.id);
+});
+
+test("T58-26 QC-AUD-003: missing proof holds, original merchant recovers actual currency; conflicting and unsupported units never auto-post",async()=>{
+  const item=await openBillingCheckout(761);
+  const evt=mockDiscrepancy(item,815,"cny");
+  const proof=discrepancyProofs.get(item.session.payment_intent)!;
+  assert.equal((await sendSignedWebhook({...evt,id:"evt_foreign_"+randomUUID(),account:ACCT_A},WHSEC_A)).status,409);
+  assert(!(await statementIntents(item.statement.id))[0].provider_data.stripe_amount_review);
+  proof.captured=false;
+  assert.equal((await sendSignedWebhook(evt,WHSEC_B)).status,409);
+  assert.equal((await discrepancyLegs(item.intent.id)).length,0);
+  await expectBlockedDiscrepancy(item);
+  const pending=async (statement:string)=>{
+    const account=(await financeStaff.client.fetch("/staff/billing/refunds")).body;
+    return account.pending.find((r:{statement_no:string})=>r.statement_no===statement);
+  };
+  const missing=await pending(item.statement.statement_no);
+  assert.equal(missing.reason,"stripe_amount_review");assert.equal(missing.received_minor,null);
+  proof.captured=true;
+  const recovered={...evt,id:"evt_manual_"+randomUUID()};
+  providerEvents.set(KEY_B,[recovered]);
+  try {
+    for(let i=0;i<4 && !(await discrepancyLegs(item.intent.id)).length;i++)
+      await financeStaff.client.fetch(reconcilePath,{});
+    await financeStaff.client.fetch(reconcilePath,{});
+  } finally { providerEvents.clear(); }
+  const cash=await discrepancyLegs(item.intent.id);
+  assert.equal(cash.length,1);
+  assert.deepEqual([cash[0].amount_cents,cash[0].currency,cash[0].provider_data.source],[815,"CNY","reconciliation"]);
+  assert.equal((await pool.query("SELECT 1 FROM payment_events WHERE event_id=$1",[recovered.id])).rowCount,0);
+  assert.deepEqual((await pool.query(`SELECT movement_cents,currency FROM payment_cash_movements
+    WHERE secondary AND id=$1`,[cash[0].id])).rows,[{movement_cents:815,currency:"CNY"}]);
+  assert.equal(await pending(item.statement.statement_no),undefined);
+  const receipt=(await financeStaff.client.fetch("/staff/billing/refunds")).body.receipts.find((p:{id:string})=>p.id===cash[0].id);
+  assert.deepEqual([receipt.expected_currency,receipt.expected_amount_cents,receipt.refundable_cents],["USD",761,815]);
+  await expectBlockedDiscrepancy(item);
+  const first=await financeStaff.client.fetch(`/staff/billing/intents/${cash[0].id}/refunds`,
+    {amount_cents:430,reason:"Return first actual CNY receipt share"},"POST",201);
+  const second=await financeStaff.client.fetch(`/staff/billing/intents/${cash[0].id}/refunds`,
+    {amount_cents:385,reason:"Return remaining CNY receipt share"},"POST",201);
+  const act=(id:string,status=200)=>superAdmin.client.fetch(`/staff/billing/refunds/${id}/decision`,
+    {decision:"approve",revision:1,reason:"Matches original unallocated CNY receipt"},"POST",status);
+  await act(first.body.refund.id);
+  assert.equal((await act(second.body.refund.id,409)).body.error.code,"SECONDARY_REFUND_IN_PROGRESS");
+  assert.deepEqual((await pool.query("SELECT state,revision FROM billing_refunds WHERE id=$1",[second.body.refund.id])).rows,
+    [{state:"requested",revision:1}]);
+  await drainBillingWorkers();
+  assert.equal((await discrepancyLegs(item.intent.id))[0].state,"partially_refunded");
+  await expectBlockedDiscrepancy(item);
+  await act(second.body.refund.id);
+  await drainBillingWorkers();
+  assert.deepEqual((await pool.query(`SELECT movement_cents,currency FROM payment_cash_movements
+    WHERE secondary AND id=$1 ORDER BY movement_cents DESC`,[cash[0].id])).rows,
+    [{movement_cents:815,currency:"CNY"},{movement_cents:-385,currency:"CNY"},{movement_cents:-430,currency:"CNY"}]);
+  assert.equal((await discrepancyLegs(item.intent.id))[0].state,"refunded");
+  for(const [actual,unit] of [[812,"jpy"],[771,"usd"]] as const) {
+    const review=await openBillingCheckout(771);
+    const evidence=mockDiscrepancy(review,actual,unit);
+    assert.equal((await sendSignedWebhook(evidence,WHSEC_B)).status,409);
+    assert.equal((await discrepancyLegs(review.intent.id)).length,0);
+    const info=await pending(review.statement.statement_no);
+    assert.deepEqual([info.reason,info.received_currency,info.received_minor],["stripe_amount_review",unit.toUpperCase(),actual]);
+    const [held]=await statementIntents(review.statement.id);
+    assert.equal(held.provider_data.verified_nonbookable_cash.pi,review.session.payment_intent);
+    assert.equal(held.provider_data.verified_nonbookable_cash.occurred,evidence.created);
+    assert(!held.confirmed_by_server);
+    await expectBlockedDiscrepancy(review);
+  }
+  const undated=await openBillingCheckout(801);
+  const missingDate=mockDiscrepancy(undated,714);
+  assert.equal((await sendSignedWebhook({...missingDate,created:0},WHSEC_B)).status,409);
+  assert.equal((await discrepancyLegs(undated.intent.id)).length,0);
+  await expectBlockedDiscrepancy(undated);
+});
+
+test("T58-27 QC-AUD-003: a delayed independent amount discrepancy cannot replace a paid winner or allocate to its obligation",async()=>{
+  const old=await openBillingCheckout(790);
+  await financeStaff.client.fetch(`/staff/billing/statements/${old.statement.id}/cancel`,{reason:"Replacement statement requested"});
+  await drainBillingWorkers();
+  const winner=await openBillingCheckout(790,old.obligation);
+  assert.equal((await sendBillingCash(winner,Math.floor(Date.now()/1000))).status,200);
+  const late=mockDiscrepancy(old,813);
+  assert.equal((await sendSignedWebhook(late,WHSEC_B)).status,409);
+  const [cash]=await discrepancyLegs(old.intent.id);
+  assert.equal(cash.amount_cents,813);
+  assert.equal(cash.reconciliation_reason,"stripe_amount_discrepancy");
+  const [ob]=(await pool.query(`SELECT paid_cents, applied_payment_intent_id,
+      (SELECT count(*)::int FROM billing_payment_allocations WHERE obligation_id=o.id) AS allocations
+    FROM receivable_obligations o WHERE id=$1`,[old.obligation])).rows;
+  assert.deepEqual(ob,{paid_cents:790,applied_payment_intent_id:winner.intent.id,allocations:1});
+  assert.equal((await pool.query("SELECT state FROM billing_statements WHERE id=$1",[old.statement.id])).rows[0].state,"cancelled");
 });

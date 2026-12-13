@@ -53,7 +53,11 @@ export async function importStripeSettlement(db:DB,paymentId:string,jobCreated:D
     id:string;anchor_id:string;org_id:string;checkout_ref:string|null;intent_ref:string|null;provider_ref:string;
     amount_cents:number;movement_cents:number;currency:string;is_demo:boolean;merchant_instance_id:string|null;
     legal_entity_id:string|null;secondary:boolean;environment:string;
-  }>(db,`select * from payment_cash_movements where provider='stripe' and source_kind=$1 and source_id=$2`,
+    discrepant_checkout_id:string|null;verified_charge_id:string|null;verified_account_id:string|null;
+  }>(db,`select c.*,p.discrepant_checkout_id,p.provider_data->>'charge_id' as verified_charge_id,
+      p.provider_data->>'account_id' as verified_account_id
+    from payment_cash_movements c left join billing_payment_intents p on c.secondary and p.id=c.id
+    where c.provider='stripe' and c.source_kind=$1 and c.source_id=$2`,
     [kind,paymentId]);
   const mode=stripeCheckoutMode(payment.checkout_ref);
   const intentId=payment.intent_ref;
@@ -68,6 +72,11 @@ export async function importStripeSettlement(db:DB,paymentId:string,jobCreated:D
     payment.merchant_instance_id?"ORIGINAL_MERCHANT_UNAVAILABLE":"STRIPE_UNAVAILABLE",
     "The Stripe key for the original merchant instance or environment is unavailable.",503);
   const api=createStripeClient(creds.key,{timeout:10_000,maxNetworkRetries:1});
+  if(payment.discrepant_checkout_id) {
+    guard(payment.verified_account_id && payment.verified_account_id===creds.externalAccountId &&
+      (await api.accounts.retrieve(null)).id===payment.verified_account_id,
+      "STRIPE_SETTLEMENT_MISMATCH","The original capture account does not match.",409);
+  }
   let balance: Stripe.BalanceTransaction | string | null;
   let sourceId: string;
   if (isRefund) {
@@ -82,11 +91,14 @@ export async function importStripeSettlement(db:DB,paymentId:string,jobCreated:D
   } else {
     const intent=await api.paymentIntents.retrieve(intentId,{expand:["latest_charge.balance_transaction"]});
     const charge=verifiedStripeCharge(intent,{
-      intentId,paymentId:payment.id,chargeId:payment.anchor_id,
+      intentId,paymentId:payment.discrepant_checkout_id??payment.id,chargeId:payment.anchor_id,
       orgId:payment.org_id,amountCents:payment.amount_cents,currency:payment.currency,mode,
       secondaryMerchantId:payment.secondary ? payment.merchant_instance_id! : undefined,
+      verifiedSecondaryCaptureId:payment.discrepant_checkout_id ? payment.verified_charge_id! : undefined,
     });
-    guard(charge,"STRIPE_SETTLEMENT_MISMATCH","The Stripe charge does not match the verified payment.",409);
+    guard(charge && (!payment.discrepant_checkout_id || (charge.id===payment.verified_charge_id &&
+        intent.metadata.legal_entity_id===payment.legal_entity_id)),
+      "STRIPE_SETTLEMENT_MISMATCH","The Stripe charge does not match the verified payment.",409);
     balance=charge.balance_transaction;
     sourceId=charge.id;
   }

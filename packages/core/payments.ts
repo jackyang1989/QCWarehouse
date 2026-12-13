@@ -196,7 +196,7 @@ export async function closeSupersededStripeAttempt(pid:string):Promise<"canceled
 }
 export function verifiedStripeCharge(intent:Stripe.PaymentIntent,expected:{
   intentId:string;paymentId:string;chargeId:string;orgId:string;currency:string;amountCents:number;mode:"test"|"live";
-  secondaryMerchantId?: string;
+  secondaryMerchantId?: string; verifiedSecondaryCaptureId?: string;
 }) {
   const charge=intent.latest_charge;
   const metadata=intent.metadata;
@@ -208,7 +208,10 @@ export function verifiedStripeCharge(intent:Stripe.PaymentIntent,expected:{
       : metadata?.payment_id===expected.paymentId && metadata.charge_item_id===expected.chargeId) &&
     metadata.org_id===expected.orgId&&
     charge&&typeof charge==="object"&&charge.paid&&charge.livemode===intent.livemode&&
-    charge.amount===intent.amount_received&&charge.currency===intent.currency&&charge.payment_intent===intent.id
+    (expected.secondaryMerchantId && expected.verifiedSecondaryCaptureId
+      ? charge.id===expected.verifiedSecondaryCaptureId && charge.status==="succeeded" &&
+        charge.captured && charge.amount_captured===intent.amount_received
+      : charge.amount===intent.amount_received) && charge.currency===intent.currency && charge.payment_intent===intent.id
     ?charge:null;
 }
 
@@ -696,6 +699,7 @@ export interface VerifiedStripeWebhookContext {
   externalAccountId:string|null;
   environment:"sandbox"|"live";
   matchedViaGraceSecret:boolean;
+  secondaryCapture?:import("./unified-receivables").SecondaryCaptureProof;
   raw:string;
 }
 
@@ -729,8 +733,14 @@ export async function verifyStripeWithContext(
     if(matchedCandidate.externalAccountId && matchedEvent.account && matchedEvent.account!==matchedCandidate.externalAccountId) {
       throw new Problem("MERCHANT_ACCOUNT_MISMATCH","Webhook account does not match merchant instance.",409);
     }
+    // Resolve anomalous secondary receipts before the event transaction.
+    // No network calls are made under the fulfillment/organization lock.
+    const secondaryCapture = (matchedEvent.type==="checkout.session.completed" ||
+      matchedEvent.type==="checkout.session.async_payment_succeeded") && matchedEvent.data.object.metadata?.billing_intent_id
+      ? await (await import("./unified-receivables")).verifySecondaryCapture(pool,matchedEvent,matchedCandidate.merchantInstanceId)
+      : undefined;
     return {
-      event:matchedEvent,
+      event:matchedEvent,secondaryCapture,
       merchantInstanceId:matchedCandidate.merchantInstanceId,
       instanceCode:matchedCandidate.instanceCode,
       externalAccountId:matchedCandidate.externalAccountId,
@@ -852,7 +862,18 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
   if(!inserted.rowCount) {
     const rejectedAmount=await db.query(`select 1 from audit_events where action='payment_amount_mismatch'
       and entity_type='payments' and after->>'event_id'=$1 limit 1`,[e.id]);
-    if(rejectedAmount.rowCount) return rejectedPaymentAmount();
+    if(rejectedAmount.rowCount) {
+      // A repeat can supply missing independent evidence (e.g. after a
+      // temporary credential outage). Keep the original rejection and audit.
+      if(ctx?.secondaryCapture && (await db.query(`SELECT 1 FROM payment_events
+          WHERE provider='stripe' AND event_id=$1 AND merchant_instance_id=$2 AND environment=$3
+            AND payload=$4::jsonb AND type=$5`,
+        [e.id,ctx.merchantInstanceId,envLabel,stripeEventSummary(e),e.type])).rowCount) {
+        await (await import("./unified-receivables")).reconcileStripeSecondaryBillingWebhook(
+          db,e,ctx.merchantInstanceId??null,"webhook",ctx.secondaryCapture);
+      }
+      return rejectedPaymentAmount();
+    }
     const rejectedMerchant=await db.query(`select 1 from audit_events where action='webhook_merchant_mismatch'
       and entity_type='payments' and after->>'event_id'=$1 limit 1`,[e.id]);
     if(rejectedMerchant.rowCount) return rejectedMerchantMismatch();
@@ -871,7 +892,7 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
     if(!pid && s.metadata?.billing_intent_id) {
       const {reconcileStripeSecondaryBillingWebhook}=await import("./unified-receivables");
       try {
-        const secondary = await reconcileStripeSecondaryBillingWebhook(db,e,ctx?.merchantInstanceId??null);
+        const secondary = await reconcileStripeSecondaryBillingWebhook(db,e,ctx?.merchantInstanceId??null,"webhook",ctx?.secondaryCapture);
         guard(secondary.handled,"PAYMENT_MISMATCH","The secondary checkout could not be matched to a payment attempt.",409);
         if ((secondary.result as {mismatch?:string})?.mismatch==="amount") {
           await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
