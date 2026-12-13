@@ -34,6 +34,7 @@ const jobSafetyNotes:Record<string,string>={
 };
 export function OperationsDesk() {
   const zh = useLocale().locale === "zh-CN";
+  const say = (cn: string, en: string) => zh ? cn : en;
   const {data,error,reload}=useLoad("/staff/admin/jobs");
   const workerOverview = useLoad("/staff/admin/jobs/overview");
   const reloadQueues = () => { reload(); workerOverview.reload(); };
@@ -43,15 +44,15 @@ export function OperationsDesk() {
   const [scheduled,setScheduled]=useState<string>();
   const [retriedEmail,setRetriedEmail]=useState<string>();
   return <>
-    <div className="page-head"><h1>后台作业与邮件通道恢复</h1>
-      <p className="muted">核对失败原因、重试幂等安全性、邮件通道告警与退信抑制状态，完成修复后重新安排作业或受控补发通知。</p>
-      <div className="actions" style={{marginTop:8}}><Link className="button sm" href="/admin/reconciliation">前往六维事实守恒对账中心 (PAGE-M39) →</Link></div></div>
+    <div className="page-head"><h1>{say("后台作业与邮件通道恢复", "Background jobs and email recovery")}</h1>
+      <p className="muted">{say("核对失败原因与通道状态，再执行受控恢复。", "Review failures and delivery status before taking recovery actions.")}</p>
+      <div className="actions" style={{marginTop:8}}><Link className="button sm" href="/admin/reconciliation">{say("前往六维事实守恒对账中心 →", "Open reconciliation center →")}</Link></div></div>
     {error&&<ErrorBlock error={error}/>}
     {email.error&&<ErrorBlock error={email.error}/>}
     {email.data?.channel_alert?.message&&<div className="notice" role="alert"><strong>邮件通道独立告警：</strong>{email.data.channel_alert.message}</div>}
-    {!data&&!error&&<p role="status">正在读取失败队列…</p>}
-    {data&&!error&&<Panel title="失败待处理作业队列" subtitle="所有受控重试均携带原乐观锁尝试次数 (attempts) 校验，避免并发重复重排。" badge={<button type="button" className="button sm" onClick={reloadQueues}>刷新作业状态</button>}>
-      {!data.rows.length&&<Empty>当前没有可重排的失败作业。</Empty>}
+    {!data&&!error&&<p role="status">{say("正在读取失败队列…", "Loading failed jobs…")}</p>}
+    {data&&!error&&<Panel title={say("失败待处理作业队列", "Failed jobs requiring review")} subtitle={say("重排前会核对原尝试次数，避免并发重复重排。", "The attempt count is checked before rescheduling to prevent duplicate actions.")} badge={<button type="button" className="button sm" onClick={reloadQueues}>{say("刷新作业状态", "Refresh job status")}</button>}>
+      {!data.rows.length&&<Empty>{say("当前没有失败作业需要处理。", "No failed jobs to review.")}</Empty>}
       {data.rows.map((job:Row)=>{
         const maxAtt=job.max_attempts??data.max_attempts;
         const categoryTranslation = job.translation_entity_type === "category_label_draft";
@@ -59,24 +60,24 @@ export function OperationsDesk() {
           job.translation_status === "running" || job.translation_status === "unknown_outcome");
         const queueRetryBlocked = job.lease_active === true || categoryRetryBlocked;
         return <details className="card" key={job.id+"-"+job.attempts}>
-        <summary><span className="code">#{job.id}</span> · {jobNames[job.type]??job.type} · <Tag>
+        <summary><span className="code">#{job.id}</span> · {categoryTranslation ? say("类目翻译", "Category translation") : (zh ? jobNames[job.type]??job.type : job.type)} · <Tag>
           {categoryRetryBlocked ? (zh ? "类目翻译：待核对" : "Category translation: needs review")
             : job.lease_active === true ? (zh ? "正在执行" : "In progress")
-            : job.attempts>=maxAtt?"自动重试已耗尽":"等待自动重试"}
+            : job.attempts>=maxAtt ? say("自动重试已耗尽", "Automatic attempts exhausted") : say("等待自动重试", "Waiting for automatic retry")}
         </Tag></summary>
         <p className="small muted" style={{margin:"8px 0"}}>{categoryTranslation
           ? (zh ? "类目翻译可能已发往供应商。正在处理或结果不明时，不可从通用队列重排。"
             : "The translation may already have reached the provider. The standard queue cannot reschedule an active or unverified delivery.")
-          : jobSafetyNotes[job.type]??"幂等通知作业：若目标邮箱处于硬退信/投诉抑制状态将自动拦截外发。"}</p>
-        <Table headers={["已尝试","最近错误码","下一自动重试","关联订单"]} rows={[[
+          : (zh && jobSafetyNotes[job.type]) || say("先核对该作业的失败原因和处理状态，再决定是否重排。", "Review the reason for failure and the current outcome before rescheduling.")}</p>
+        <Table headers={zh ? ["已尝试", "最近错误码", "下一自动重试", "关联订单"] : ["Attempts", "Last error", "Next automatic retry", "Related order"]} rows={[[
           `${job.attempts} / ${maxAtt}`,job.last_error??"—",categoryRetryBlocked
-            ? (zh ? "不安排重发" : "No resend scheduled") : job.attempts>=maxAtt?"等待人工恢复":stamp(job.next_attempt_at),
+            ? (zh ? "不安排重发" : "No resend scheduled") : job.lease_active === true ? say("正在执行", "In progress") : job.attempts>=maxAtt ? say("等待人工恢复", "Awaiting manual recovery") : stamp(job.next_attempt_at),
           job.order_number?<Link href={"/admin/orders/"+job.order_number}>{job.order_number}</Link>:"—",
         ]]}/>
         {categoryRetryBlocked && <p className="small"><a href="#worker-pool-outcomes">{zh
           ? "查看运行池与外部结果核对" : "Review worker queues and provider outcomes"}</a></p>}
-        {!queueRetryBlocked && <Form label={categoryTranslation && !zh ? "Reschedule the original job" : "重新安排原作业"} run={async fields=>{
-          if(!window.confirm(categoryTranslation && !zh ? "Have you reviewed the failure and confirmed rescheduling the original job?" : "确认已核对失败原因，并重新安排这个原作业？"))return;
+        {!queueRetryBlocked && <Form label={say("重新安排原作业", "Reschedule the original job")} run={async fields=>{
+          if(!window.confirm(say("确认已核对失败原因，并重新安排这个原作业？", "Have you reviewed the failure and confirmed rescheduling the original job?")))return;
           try {
             await request("/staff/admin/jobs/"+job.id+"/retry","POST",{attempts:job.attempts,reason:text(fields,"reason")});
             setScheduled(job.id);reloadQueues();
@@ -84,7 +85,7 @@ export function OperationsDesk() {
             if(e instanceof RequestError&&e.code==="STAFF_REAUTH_REQUIRED")setReauth(true);
             throw e;
           }
-        }}><label>{categoryTranslation && !zh ? "What was fixed and why reschedule?" : "修复内容与重排依据"}<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>}
+        }}><label>{say("修复内容与重排依据", "What was fixed and why reschedule?")}<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>}
       </details>;
       })}
     </Panel>}
@@ -129,7 +130,7 @@ export function OperationsDesk() {
         }}><label>核查结论与重发原因<textarea name="reason" required minLength={4} maxLength={1000}/></label></Form>}
       </details>)}
     </Panel>
-    {scheduled&&<p className="notice" role="status">作业 #{scheduled} 已重新排队，处理结果请刷新核对。</p>}
+    {scheduled&&<p className="notice" role="status">{say(`作业 #${scheduled} 已重新排队，处理结果请刷新核对。`, `Job #${scheduled} has been queued. Refresh to check the outcome.`)}</p>}
     {retriedEmail&&<p className="notice" role="status">邮件记录 {retriedEmail} 已创建新投递尝试并加入队列。</p>}
     {reauth&&<p className="notice"><Link href="/staff/login?next=%2Fadmin%2Foperations">重新验证员工身份后继续</Link></p>}
     <div id="worker-pool-outcomes"><WorkerPoolRuntimePanel overview={workerOverview} reloadQueues={reloadQueues}/></div>
@@ -377,6 +378,7 @@ function LaunchReadinessAndRehearsalPanel() {
 
 function WorkerPoolRuntimePanel({overview, reloadQueues}: {overview: ReturnType<typeof useLoad>; reloadQueues: () => void}) {
   const zh = useLocale().locale === "zh-CN";
+  const say = (cn: string, en: string) => zh ? cn : en;
   const d = overview.data;
   const [opMsg, setOpMsg] = useState<string>();
   const [opErr, setOpErr] = useState<string>();
@@ -388,7 +390,7 @@ function WorkerPoolRuntimePanel({overview, reloadQueues}: {overview: ReturnType<
         ? { reason: "Paused from Operations Console" }
         : { reason: "Triggered from Operations Console" };
       await request(`/staff/admin/jobs/schedules/${jobKey}/${action}`, "POST", payload);
-      setOpMsg(`定时任务 ${jobKey} 操作 (${action}) 已执行。`);
+      setOpMsg(say(`定时任务 ${jobKey} 操作 (${action}) 已执行。`, `Scheduled job ${jobKey}: ${action} completed.`));
       overview.reload();
     } catch (e) {
       setOpErr(e instanceof Error ? e.message : String(e));
@@ -397,40 +399,40 @@ function WorkerPoolRuntimePanel({overview, reloadQueues}: {overview: ReturnType<
 
   return (
     <Panel
-      title="多池 Worker 运行时、心跳、死信与定时调度控制台"
-      subtitle="隔离 5 级执行池防止批翻/视频/渲染阻塞支付与通知；支持失租回收监测、unknown_outcome 外部对账与 10 类定时任务单实例检查点。"
-      badge={<button type="button" className="button sm" onClick={overview.reload}>刷新运行池</button>}
+      title={say("多池运行、心跳、死信与调度", "Worker pools, heartbeats, dead letters and schedules")}
+      subtitle={say("分别核对各执行池、失租、外部结果不明及定时任务。", "Review individual pools, expired leases, unknown provider outcomes and scheduled jobs.")}
+      badge={<button type="button" className="button sm" onClick={reloadQueues}>{say("刷新运行池", "Refresh worker queues")}</button>}
     >
       {overview.error && <ErrorBlock error={overview.error} />}
       {opErr && <ErrorBlock error={opErr} />}
       {opMsg && <p className="notice" role="status">{opMsg}</p>}
       {d && (
         <>
-          <div className="metric-strip" aria-label="多池实时队列概览">
+          <div className="metric-strip" aria-label={say("多池实时队列概览", "Live worker queue overview")}>
             <div className="metric">
-              <span>全站维护暂停</span>
-              <strong>{d.maintenance_mode ? "已暂停定时副作用" : "正常运行中"}</strong>
-              <small>渲染 {d.secondary_queues?.render_pending ?? 0} · OCR {d.secondary_queues?.ocr_pending ?? 0}</small>
+              <span>{say("全站维护暂停", "Maintenance pause")}</span>
+              <strong>{d.maintenance_mode ? say("已暂停定时副作用", "Scheduled side effects paused") : say("正常运行中", "Operating normally")}</strong>
+              <small>{say("渲染", "Render")} {d.secondary_queues?.render_pending ?? 0} · OCR {d.secondary_queues?.ocr_pending ?? 0}</small>
             </div>
             <div className="metric">
-              <span>AI 翻译 / 隐私归档 / WA</span>
+              <span>{say("AI 翻译 / 隐私归档 / WhatsApp", "AI translation / Privacy exports / WhatsApp")}</span>
               <strong>{d.secondary_queues?.ai_pending ?? 0} / {d.secondary_queues?.privacy_pending ?? 0} / {d.secondary_queues?.wa_queued ?? 0}</strong>
-              <small>独立分池隔离执行</small>
+              <small>{say("独立分池隔离执行", "Run in separate worker pools")}</small>
             </div>
             <div className="metric">
-              <span>活跃心跳进程</span>
+              <span>{say("活跃心跳进程", "Active worker heartbeats")}</span>
               <strong>{(d.heartbeats ?? []).length}</strong>
-              <small>含 5 执行池与 Scheduler</small>
+              <small>{say("含执行池与调度器", "Worker pools and scheduler")}</small>
             </div>
             <div className="metric">
-              <span>待处置 / Unknown 作业</span>
+              <span>{say("待处置 / 结果不明", "Actionable / Unknown jobs")}</span>
               <strong>{(d.actionable_jobs ?? []).length}</strong>
-              <small>已脱敏载荷 + 业务跳转</small>
+              <small>{say("脱敏摘要与业务链接", "Redacted summaries and related links")}</small>
             </div>
           </div>
 
           <Table
-            headers={["执行池", "优先级", "活跃租约 / 并发上限", "待跑 / 重试中", "死信 / Unknown", "24h 完成 / 最老等待"]}
+            headers={zh ? ["执行池", "优先级", "活跃租约 / 并发上限", "待跑 / 重试中", "死信 / 结果不明", "24h 完成 / 最老等待"] : ["Pool", "Priority", "Leases / Limit", "Pending / Retrying", "Dead letters / Unknown", "Done in 24h / Oldest wait"]}
             rows={(d.pools ?? []).map((p: Row) => [
               <span key="p" className="code">{p.pool}</span>,
               p.priority,
@@ -444,7 +446,7 @@ function WorkerPoolRuntimePanel({overview, reloadQueues}: {overview: ReturnType<
           <div className="ops-columns" style={{ marginTop: 12 }}>
             <div>
               <Table
-                headers={["Worker ID", "所属池", "状态", "活跃 / 上限", "RSS / Heap (MB)", "最近心跳"]}
+                headers={zh ? ["Worker ID", "所属池", "状态", "活跃 / 上限", "RSS / Heap (MB)", "最近心跳"] : ["Worker ID", "Pool", "Status", "Active / Limit", "RSS / Heap (MB)", "Last heartbeat"]}
                 rows={(d.heartbeats ?? []).map((h: Row) => [
                   <span key="w" className="code">{h.worker_id}</span>,
                   h.pool,
@@ -453,13 +455,13 @@ function WorkerPoolRuntimePanel({overview, reloadQueues}: {overview: ReturnType<
                   `${h.rss_mb} / ${h.heap_used_mb}`,
                   stamp(h.last_heartbeat_at),
                 ])}
-                empty="暂无 Worker 心跳记录。"
+                empty={say("暂无 Worker 心跳记录。", "No worker heartbeats yet.")}
               />
             </div>
 
             <div>
               <Table
-                headers={["定时任务", "池", "周期", "状态 / 漏跑", "上次影响 / 耗时", "操作"]}
+                headers={zh ? ["定时任务", "池", "周期", "状态 / 漏跑", "上次影响 / 耗时", "操作"] : ["Scheduled job", "Pool", "Interval", "Status / Missed", "Last affected / Duration", "Actions"]}
                 rows={(d.scheduled_jobs ?? []).map((s: Row) => [
                   <span key="k" className="code">{s.job_key}</span>,
                   s.pool,
@@ -468,10 +470,10 @@ function WorkerPoolRuntimePanel({overview, reloadQueues}: {overview: ReturnType<
                   `${s.last_affected_count ?? 0} (${s.last_duration_ms ?? 0}ms)`,
                   <div className="actions" key="a">
                     {s.paused
-                      ? <button type="button" className="button sm" onClick={() => runSchedAction(s.job_key, "resume")}>恢复</button>
-                      : <button type="button" className="button sm" onClick={() => runSchedAction(s.job_key, "pause")}>暂停</button>}
+                      ? <button type="button" className="button sm" onClick={() => runSchedAction(s.job_key, "resume")}>{say("恢复", "Resume")}</button>
+                      : <button type="button" className="button sm" onClick={() => runSchedAction(s.job_key, "pause")}>{say("暂停", "Pause")}</button>}
                     {!s.paused && (
-                      <button type="button" className="button sm" onClick={() => runSchedAction(s.job_key, "run-now")}>立即触发</button>
+                      <button type="button" className="button sm" onClick={() => runSchedAction(s.job_key, "run-now")}>{say("立即触发", "Run now")}</button>
                     )}
                   </div>,
                 ])}
@@ -486,11 +488,11 @@ function WorkerPoolRuntimePanel({overview, reloadQueues}: {overview: ReturnType<
             return <details className="card" key={"op-" + j.id}>
               <summary>
                 <span className="code">#{j.id}</span> · {categoryTranslation ? (zh ? "类目翻译" : "Category translation") : j.type}
-                {" · "}{categoryTranslation && !zh ? "Pool" : "池"} <span className="code">{j.pool}</span>
-                {" · "}{categoryTranslation && !zh ? "Outcome" : "结果态"} <Tag>{j.outcome_state}</Tag>
-                {" · "}{categoryTranslation && !zh ? "Attempts" : "尝试"} {j.attempts}
+                {" · "}{say("池", "Pool")} <span className="code">{j.pool}</span>
+                {" · "}{say("结果态", "Outcome")} <Tag>{j.outcome_state}</Tag>
+                {" · "}{say("尝试", "Attempts")} {j.attempts}
               </summary>
-              <p className="small muted">{categoryTranslation && !zh ? "Redacted details: " : "脱敏摘要："}<span className="code">{JSON.stringify(j.payload_summary ?? {})}</span>{j.business_link ? <> · <Link href={j.business_link}>跳转关联业务模块 →</Link></> : null}</p>
+              <p className="small muted">{say("脱敏摘要：", "Redacted details: ")}<span className="code">{JSON.stringify(j.payload_summary ?? {})}</span>{j.business_link ? <> · <Link href={j.business_link}>{say("跳转关联业务模块 →", "Open linked record →")}</Link></> : null}</p>
               {categoryTranslation && (
                 <p className="small"><Link href="/admin/translations">{zh ? "查看翻译与审核" : "View translations and reviews"}</Link>
                   {" · "}<Link href="/admin/integrations/ai">{zh ? "查看 AI 调用与费用汇总" : "View AI calls and cost summary"}</Link></p>
