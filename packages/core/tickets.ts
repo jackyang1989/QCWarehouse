@@ -128,10 +128,57 @@ export function needsPublicReviewResult(details:Record<string,unknown>) {
     Boolean(details.business_report_id && details.warehouse_item_id && details.affected_release_id);
 }
 
+// A support request can acquire a physical review after intake. A completed
+// collaboration note is not a warehouse result. Use the correction service's
+// immutable decisions, including a genuine outbound limitation, without
+// copying private task evidence or employee notes into the customer response.
+export async function ticketReviewGate(db:DB,id:string,orgId:string|null,details:Record<string,unknown>) {
+  const required=needsPublicReviewResult(details);
+  if (!orgId) return {required,pending:false,basis:null};
+  const {rows}=await db.query<{
+    collaboration_id:string; case_id:string|null; status:string|null; new_release_id:string|null; final:boolean;
+  }>(`SELECT tc.id AS collaboration_id, c.id AS case_id, c.status, c.new_release_id,
+      (c.closed_by IS NOT NULL AND c.closed_at IS NOT NULL AND (
+        (c.status='closed_with_limitations' AND nullif(btrim(c.reinspection_blocked_reason),'') IS NOT NULL)
+        OR (c.status='superseded' AND EXISTS (
+          SELECT 1 FROM report_publish_releases r
+          JOIN report_fact_versions f ON f.id=r.fact_version_id AND f.fact_hash=r.fact_hash
+            AND f.org_id=r.org_id AND f.business_report_id=r.business_report_id
+          WHERE r.id=c.new_release_id AND r.org_id=c.org_id AND r.order_id=c.order_id
+            AND r.business_report_id=c.business_report_id AND r.release_kind='amendment'
+            AND f.facts#>>'{reinspection,case_id}'=c.id::text
+            AND f.facts#>>'{reinspection,source_release_id}'=c.affected_release_id::text
+        ) AND work.approved)
+      )) AS final
+    FROM ticket_collaborations tc JOIN tickets k ON k.id=tc.ticket_id
+    LEFT JOIN report_correction_cases c ON tc.linked_entity_type='report_correction_cases'
+      AND c.id::text=tc.linked_entity_id AND c.org_id=tc.org_id AND c.org_id=k.org_id
+      AND (k.order_id IS NULL OR c.order_id=k.order_id)
+      AND (k.details->>'business_report_id' IS NULL OR k.details->>'business_report_id'=c.business_report_id::text)
+      AND (k.details->>'affected_release_id' IS NULL OR k.details->>'affected_release_id'=c.affected_release_id::text)
+    CROSS JOIN LATERAL (
+      SELECT count(*)>0 AS started, bool_and(t.state='QA_APPROVED') AS approved
+      FROM report_reinspection_tasks rt JOIN inspection_tasks t ON t.id=rt.task_id
+      WHERE rt.correction_case_id=c.id
+    ) work
+    WHERE tc.ticket_id=$1 AND k.org_id=$2 AND (
+      tc.collab_type='reinspection_retest'
+      OR (tc.linked_entity_type='report_correction_cases' AND (
+        tc.collab_type='outbound_limitation_review' OR c.correction_kind='reinspection_required'
+        OR c.status IN ('reinspection_in_progress','awaiting_qa_revision') OR work.started))
+    ) ORDER BY tc.id`,[id,orgId]);
+  // A new collaboration invalidates a previously sent conclusion even if no
+  // new public message was added and the ticket is still in the same round.
+  return {required:required||rows.length>0,pending:rows.some(r=>!r.final),
+    basis:rows.length ? hash(JSON.stringify(rows.map(r=>[r.collaboration_id,r.case_id,r.status,r.new_release_id]))) : null};
+}
+
 // All conversation writers first lock the ticket. The public-message count
 // invalidates an earlier result on *any* further message, even with tied dates.
 // The reopen count also covers staff reopenings that add only a private note.
-export async function currentPublicReviewResult(db:DB,id:string,orgId:string) {
+export async function currentPublicReviewResult(
+  db:DB,id:string,orgId:string,gate:Awaited<ReturnType<typeof ticketReviewGate>>,
+) {
   const {rows:[result]}=await db.query<{id:string}>(`
     SELECT e.id
     FROM tickets k
@@ -139,6 +186,8 @@ export async function currentPublicReviewResult(db:DB,id:string,orgId:string) {
     JOIN ticket_events e ON e.ticket_id=k.id AND e.id::text=h.details->>'review_result_event_id'
     JOIN ticket_message_translations m ON m.ticket_event_id=e.id AND m.ticket_id=k.id AND m.org_id=k.org_id
     WHERE k.id=$1 AND k.org_id=$2 AND k.state<>'waiting_customer'
+      AND (k.state='closed' OR (NOT $3::boolean AND
+        (h.details->>'reinspection_basis') IS NOT DISTINCT FROM $4::text))
       AND h.details->>'review_round'=k.reopen_count::text
       AND h.details->>'public_message_count'=(
         SELECT count(*)::text FROM ticket_events p
@@ -148,7 +197,7 @@ export async function currentPublicReviewResult(db:DB,id:string,orgId:string) {
       AND m.direction='outbound_staff' AND m.translation_status='human_confirmed' AND m.reviewed_by=e.actor_id
       AND m.target_locale=e.delivered_locale AND m.frozen_at IS NOT NULL
       AND m.frozen_sent_snapshot=e.delivered_body_snapshot AND length(btrim(m.frozen_sent_snapshot))>=2
-    LIMIT 1`,[id,orgId]);
+    LIMIT 1`,[id,orgId,gate.pending,gate.basis]);
   return result?.id??null;
 }
 
@@ -242,10 +291,11 @@ export async function caseDetail(db:DB,actor:Actor,id:string,orderNumber:string|
       [id],
     )
   ).rows[0]??null:null;
-  const reviewRequired=needsPublicReviewResult(k.details);
-  const reviewEventId=reviewRequired ? await currentPublicReviewResult(db,k.id,k.org_id) : null;
+  const gate=await ticketReviewGate(db,k.id,k.org_id,k.details);
+  const reviewEventId=gate.required ? await currentPublicReviewResult(db,k.id,k.org_id,gate) : null;
   return {id:k.id,public_no:k.public_no,subject:k.subject,category:k.category,state:k.state,revision:k.revision,
-    ...(reviewRequired?{review_result_required:true,review_result_event_id:events.some(e=>e.id===reviewEventId)?reviewEventId:null}:{}),
+    ...(actor.kind==="staff"&&gate.pending&&k.state!=="closed"?{review_result_pending:true}:{}),
+    ...(gate.required?{review_result_required:true,review_result_event_id:events.some(e=>e.id===reviewEventId)?reviewEventId:null}:{}),
     original_locale:k.original_locale,source_channel:k.source_channel,merged_into_ticket_id:k.merged_into_ticket_id,
     created_at:k.created_at,resolved_at:k.resolved_at,
     next_action_at:k.next_action_at,order_number:k.order_number,
@@ -471,8 +521,9 @@ export async function writeStaffTicket(db:DB,actor:Actor,id:string,input:z.infer
       guard(k.category!=="identity_unclear","CLAIM_DECISION_REQUIRED","Use the separate parcel ownership decision.");
       guard(!k.details.late_comparison_parcel||k.details.warehouse_verified_at,"WAREHOUSE_REVIEW_REQUIRED","The warehouse must complete verification of this late parcel first.");
       guard(!k.details.order_instruction,"INSTRUCTION_DECISION_REQUIRED","Record the instruction decision and reply to the customer.");
-      if(needsPublicReviewResult(k.details)) {
-        resultId=await currentPublicReviewResult(db,k.id,k.org_id);
+      const gate=await ticketReviewGate(db,k.id,k.org_id,k.details);
+      if(gate.required) {
+        resultId=await currentPublicReviewResult(db,k.id,k.org_id,gate);
         guard(resultId,"INVALID_STATE","Send a confirmed public review result for this round before resolving.",409);
       }
       state="resolved";due=null;

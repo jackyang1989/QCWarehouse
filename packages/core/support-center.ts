@@ -18,7 +18,7 @@ import {
 import { staffAccess } from "./staff-access";
 import { reinspectionSummarySql } from "./report-reinspection";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
-import { caseDetail, currentPublicReviewResult, customerTeamLabels, needsPublicReviewResult, writeStaffTicket } from "./tickets";
+import { caseDetail, currentPublicReviewResult, customerTeamLabels, needsPublicReviewResult, ticketReviewGate, writeStaffTicket } from "./tickets";
 import {
   createReceivableObligation,
   createSecondaryBillingStatement,
@@ -597,9 +597,9 @@ export async function customerConfirmOrReopenCase(
 
   if (input.action === "confirm_resolved") {
     guard(row.state === "resolved", "INVALID_STATE", "Only resolved support cases can be confirmed closed.", 409);
-    const reviewRequired = needsPublicReviewResult(row.context);
-    const resultId = reviewRequired ? await currentPublicReviewResult(db, row.id, orgId) : null;
-    guard(!reviewRequired || resultId, "INVALID_STATE",
+    const gate = await ticketReviewGate(db, row.id, orgId, row.context);
+    const resultId = gate.required ? await currentPublicReviewResult(db, row.id, orgId, gate) : null;
+    guard(!gate.required || resultId, "INVALID_STATE",
       "No public result is available for this review. Reopen the case to request one.", 409);
     const updated = await one(
       db,
@@ -1613,6 +1613,11 @@ async function eligibleDuplicateTargets(
     if (!items.success || new Set(items.data).size !== items.data.length) return [];
   } else if ("after_sales_kind" in details || (review && !reviewMergeSource.safeParse(details).success)) return [];
 
+  // Merging closes the source. A work note cannot stand in for a pending
+  // physical decision or for its still-undelivered public result.
+  const gate = await ticketReviewGate(db, sourceId, orgId, details);
+  if (gate.basis && !(await currentPublicReviewResult(db, sourceId, orgId, gate))) return [];
+
   // Filter before pagination. On writes both tickets are already locked in UUID
   // order; re-evaluate the exact selected primary, not the last displayed list.
   return (await db.query<{id: string; public_no: string; subject: string}>(
@@ -2102,8 +2107,11 @@ export async function sendTranslatedStaffPublicReply(
     k.category,
   );
 
-  if (input.review_result) {
-    guard(needsPublicReviewResult(k.details) && !input.reply_by, "INVALID_STATE",
+  const review = input.review_result ? await ticketReviewGate(db,k.id,k.org_id,k.details) : null;
+  if (review) {
+    guard(!review.pending, "INVALID_STATE",
+      "Wait for the reinspection decision or a verified outbound limitation before sending a result.", 409);
+    guard(review.required && !input.reply_by, "INVALID_STATE",
       "Only a review conclusion without a request for a customer reply can be marked as a result.", 409);
     if (!riskFlags.includes("measurement_spec_or_verdict")) riskFlags.push("measurement_spec_or_verdict");
   }
@@ -2196,6 +2204,7 @@ export async function sendTranslatedStaffPublicReply(
 
   const resultProof = input.review_result ? {
     review_result_event_id: evId,
+    ...(review?.basis ? { reinspection_basis: review.basis } : {}),
     review_round: k.reopen_count,
     public_message_count: (await one<{count:string}>(db,
       "SELECT count(*)::text FROM ticket_events WHERE ticket_id=$1 AND kind='message' AND visibility='public'", [k.id])).count,
@@ -2453,6 +2462,10 @@ export async function createTicketCollaborationAction(
 
   if (t.state === "open") {
     await db.query(`UPDATE tickets SET state = 'waiting_internal', revision = revision + 1 WHERE id = $1`, [t.id]);
+  } else if (linkedEntityType === "report_correction_cases" &&
+      (input.collab_type === "reinspection_retest" || input.correction_kind === "reinspection_required")) {
+    // A stale draft must not be confirmed against a different review scope.
+    await db.query(`UPDATE tickets SET revision = revision + 1 WHERE id = $1`, [t.id]);
   }
   await recordLifecycleHistory(db, {
     ticketId: t.id,

@@ -132,10 +132,13 @@ export function Composer({l,data,refresh}:Context) {
   const [translation,translate]=useState<string>(pub?.translated_preview || "");
   const [target,changeTarget]=useState<string>(pub?.target_locale || (data.original_locale==="zh-CN"?"zh-CN":"en-US"));
   const [template,choose]=useState<Row>();
-  const [confirmedRevision,approve]=useState<number|null>(null), [revision,clearFiles]=useState(0);
-  const [reviewResult,markResult]=useState(false);
-  const confirmed=confirmedRevision===data.revision;
-  const confirm=(value:boolean)=>approve(value?data.revision:null);
+  const [confirmedRevision,approve]=useState<string|null>(null), [revision,clearFiles]=useState(0);
+  const [resultRevision,selectResult]=useState<number|null>(null);
+  const markResult=(value:boolean)=>selectResult(value?data.revision:null);
+  const reviewResult=resultRevision===data.revision && !data.review_result_pending;
+  const confirmationKey=String(data.revision)+":"+Boolean(data.review_result_pending);
+  const confirmed=confirmedRevision===confirmationKey;
+  const confirm=(value:boolean)=>approve(value?confirmationKey:null);
   const [notice,notify]=useState("");
   const [attachments,setFiles]=useState<string[]>([]);
   const sourceLanguage=/[\u4e00-\u9fff]/.test(source)?"zh-CN":"en-US";
@@ -200,7 +203,10 @@ export function Composer({l,data,refresh}:Context) {
             }}/></label>
           {cross && <label>{l("拟发送译文（修改原文后须重新核实）","Final translation (review again if the source changes)")}
             <textarea name="translation" minLength={2} maxLength={2000} value={translation} required onChange={e=>{translate(e.target.value);confirm(false);notify("");}}/></label>}
-          {data.review_result_required&&<label className="check">
+          {data.review_result_pending ? <p className="notice" role="status">{l(
+            "复检尚无正式处理结果。可发送进度或追问，暂不能作为本轮结论。",
+            "The reinspection decision is pending. You can send an update or a question, but not a final result."
+          )}</p> : data.review_result_required&&<label className="check">
             <input type="checkbox" name="review_result" checked={reviewResult} onChange={e=>{markResult(e.target.checked);confirm(false);}}/>
             {l("作为本轮公开处理结论发送。请说明所核实的依据、结果、无法复测的限制及可行后续。普通询问或进度更新请勿勾选。",
               "Send as this round’s review result. Explain the evidence, outcome, any retest limits and next steps. Leave unchecked for questions and updates.")}

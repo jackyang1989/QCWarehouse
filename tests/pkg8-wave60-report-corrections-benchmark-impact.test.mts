@@ -842,7 +842,8 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   ).rows[0]!;
   const initialFreeMs = new Date(initialClock.free_until_at).getTime();
 
-  const support = (await createStaff(["support"], "support-w60", [wh1Id], true)).client;
+  const supportWorker = await createStaff(["support"], "support-w60", [wh1Id], true);
+  const support = supportWorker.client;
   const originalTicket=(await custA.client.fetch("/me/support/cases",{
     order_id:revOrd.orderId,item_id:revOrd.itemId,report_id:revOrd.reportId,taxonomy_code:"inspection_retest",
     subject:"Please check the chest width", message:"Could the original sample be measured again?",
@@ -858,6 +859,20 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   const caseId=String(requested.linked_entity_id);
   const workProgress=async()=>(await support.fetch(originalDesk)).body.collaborations.find((c:any)=>c.id===requested.id).reinspection;
   assert.equal((await workProgress()).stage,"approval_required");
+  const ticketEvents="/staff/tickets/"+originalTicket.id+"/events";
+  const active=async()=>(await support.fetch(originalDesk)).body;
+  await support.fetch(ticketEvents,{kind:"claim",revision:(await active()).revision});
+  const resultInput={source_locale:"en-US",target_locale:"en-US",confirm_high_risk:true,review_result:true};
+  const earlyResult=async()=>{
+    const pending=await active();
+    assert.equal(pending.review_result_pending,true);
+    assert.equal(pending.review_result_event_id,null);
+    assert.equal(pending.assignee_id,supportWorker.userId);
+    await support.fetch(originalDesk+"/reply-translated",{...resultInput,revision:pending.revision,
+      source_body:"The visit has finished."},"POST",409);
+    await support.fetch(ticketEvents,{kind:"resolve",revision:pending.revision,body:"Not final yet."},"POST",409);
+  };
+  await earlyResult();
   assert.deepEqual((await workProgress()).jobs,[]);
   const noAccess=(await createStaff(["support"],"support-b60",[wh2Id],true)).client;
   assert.equal((await noAccess.fetch(originalDesk)).body.collaborations[0].reinspection,null);
@@ -1211,6 +1226,8 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   assert.equal(staged.release_code,v2ReleaseCode);
   assert.equal(staged.jobs[0].outcome[0].value,54.8);
   assert.equal(staged.jobs[0].state,"QA_APPROVED");
+  // Publication alone is not a decision on the affected edition.
+  await earlyResult();
   assert(!JSON.stringify(staged).includes(upload.media_id));
   assert(!JSON.stringify(staged).includes(digest));
   const v2PdfSha = (pubV2.body.release.published_variants_manifest as Array<{ locale: string; artifact_kind: string; sha256: string }>).find(
@@ -1325,6 +1342,27 @@ test("T60-3: Complete correction with amendment release, unblock order, resume s
   const verifyNew = await custA.client.fetch(`/public/reports/verify/${encodeURIComponent(revOrd.reportCode)}?pdf_sha256=${v2PdfSha}`);
   assert.equal(verifyNew.body.status, "valid_current");
   assert.equal((await workProgress()).stage,"superseded");
+  const readyCase=await active();
+  assert.equal(readyCase.review_result_required,true);
+  assert(!readyCase.review_result_pending);
+  const replyBody=`The independent review confirmed a chest width of 54.8 cm. The corrected edition is ${v2ReleaseCode}.`;
+  const sentResult=(await support.fetch(originalDesk+"/reply-translated",{
+    ...resultInput,revision:readyCase.revision,source_body:replyBody,
+  },"POST",201)).body;
+  const solved=(await support.fetch(ticketEvents,{kind:"resolve",revision:sentResult.revision,
+    body:"Private sign-off linked to the revised edition."})).body;
+  const customerPath="/cases/"+originalTicket.id;
+  const resolution=(await custA.client.fetch(customerPath)).body;
+  assert.equal(resolution.review_result_event_id,sentResult.event_id);
+  assert.equal(resolution.events.at(-1).body,replyBody);
+  assert.doesNotMatch(JSON.stringify(resolution),/Private sign-off|reinspection_basis|_requesters/);
+  assert(!JSON.stringify(resolution).includes(upload.media_id));
+  const confirmation=(await custA.client.fetch(customerPath+"/confirm-or-reopen",{
+    action:"confirm_resolved",revision:solved.revision,
+  })).body;
+  assert.equal(confirmation.state,"closed");
+  assert.equal((await workProgress()).stage,"superseded");
+  assert.deepEqual(await signedEditions(),editionsBefore);
 });
 
 test("T60-4: Outbound physical custody blocks reinspection (REINSPECTION_BLOCKED_OUTBOUND) and supports closed_with_limitations", async () => {

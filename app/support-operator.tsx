@@ -355,7 +355,10 @@ export function StaffTicket({id,actor}:{id:string;actor:Row}) {
         </Panel>
         <Collaboration {...ctx} canWork={canWork}/>
         {canWork && data.category!=="identity_unclear" && !data.order_instruction && <Panel title={l("结案","Resolution")}>
-          {data.review_result_required&&!publishedResult ?
+          {data.review_result_pending ?
+            <p role="status">{l("请等待复检的独立复核和报告修订结案，或核实无法复检的出库限制。协作备注不能替代业务结果。",
+              "Wait for independent review and correction closure, or a verified outbound limitation. A work note is not the decision.")}</p> :
+            data.review_result_required&&!publishedResult ?
             <p role="status">{l("请先通过公开回复发送本轮处理结论。内部备注、普通询问和上轮答复不能作为解决依据。",
               "Send this round’s result in a public reply before resolving. Private notes, questions and previous replies do not count.")}</p> :
             <>

@@ -751,6 +751,58 @@ test("T69-4 (COM20 / F01): Real retest collaboration, outbound limitation honest
   );
   assert.equal(doneCollab.body.status, "completed");
 
+  // This report-only request had no pinned item at intake. Once the real
+  // visit is linked, a completion note cannot certify or silently close it.
+  const admin = superAdmin.client;
+  const desk = "/staff/support/tickets/" + tStored.body.id;
+  const pending = (await admin.fetch(desk)).body;
+  assert.equal(pending.review_result_required, true);
+  assert.equal(pending.review_result_pending, true);
+  assert.equal(pending.review_result_event_id, null);
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { Composer } = await import("../app/support-actions");
+  const render = (data: typeof pending, zh: boolean) => renderToStaticMarkup(createElement(Composer, {
+    data, actor: { id: superAdmin.userId, roles: ["super_admin"] }, refresh: () => {},
+    l: (cn: string, en: string) => zh ? cn : en,
+  }));
+  assert.match(render(pending, true), /复检尚无正式处理结果/);
+  assert.match(render(pending, false), /reinspection decision is pending/);
+  assert.doesNotMatch(render(pending, false), /name="review_result"/);
+  const conclusion = { source_body: "The review is final.", source_locale: "en-US", target_locale: "en-US",
+    confirm_high_risk: true, review_result: true };
+  const resolve = { kind: "resolve", body: "A coordination note alone cannot conclude this case." };
+  const visible = async () => (await custA.client.fetch("/cases/" + tStored.body.id)).body;
+  const before = await visible();
+  assert.equal(before.review_result_pending, undefined);
+  await admin.fetch(desk + "/reply-translated", { ...conclusion, revision: pending.revision }, "POST", 409);
+  await admin.fetch("/staff/tickets/" + tStored.body.id + "/events", { ...resolve, revision: pending.revision }, "POST", 409);
+  assert.deepEqual((await visible()).events, before.events);
+  const progress = (await admin.fetch(desk + "/reply-translated", { ...conclusion, revision: pending.revision,
+    review_result: false, source_body: "We are waiting for the warehouse review." }, "POST", 201)).body;
+  assert.equal((await visible()).events.at(-1).body, progress.delivered_body_snapshot);
+  await admin.fetch("/staff/tickets/" + tStored.body.id + "/events", { ...resolve, revision: progress.revision }, "POST", 409);
+
+  // A real limitation is a valid decision, not a retest. The customer still
+  // needs a confirmed public result before they can close this ticket.
+  const outboundDesk = "/staff/support/tickets/" + tOut.body.id;
+  const ready = (await admin.fetch(outboundDesk)).body;
+  assert.equal(ready.review_result_required, true);
+  assert(!ready.review_result_pending);
+  assert.match(render(ready, false), /name="review_result"/);
+  const events = "/staff/tickets/" + tOut.body.id + "/events";
+  await admin.fetch(events, { ...resolve, revision: ready.revision }, "POST", 409);
+  const delivered = (await admin.fetch(outboundDesk + "/reply-translated", { ...conclusion, revision: ready.revision,
+    source_body: "The sample has shipped. No physical retest took place. We can review the original photos." }, "POST", 201)).body;
+  const solved = (await admin.fetch(events, { kind: "resolve", body: "Outbound limitation verified.", revision: delivered.revision })).body;
+  const outCase = "/cases/" + tOut.body.id;
+  assert.equal((await custA.client.fetch(outCase)).body.review_result_event_id, delivered.event_id);
+  const confirmed = await custA.client.fetch(outCase + "/confirm-or-reopen", { action: "confirm_resolved", revision: solved.revision });
+  assert.equal(confirmed.body.state, "closed");
+  const history = (await custA.client.fetch(outCase)).body;
+  assert.equal(history.review_result_event_id, delivered.event_id);
+  assert.doesNotMatch(JSON.stringify(history), /reinspection_basis|Outbound limitation verified/);
+
   // Run worker cleanly so queued staff task notifications settle with zero errors
   await workOnce();
 });
@@ -1886,7 +1938,21 @@ test("Report center: a published sample, order and release travel together; open
   const collaboration={collab_type:"reinspection_retest",title:"Check this sleeve",instructions:"Only the item linked by the customer."};
   await staff.fetch(actions,{...collaboration,affected_release_id:adjacent.releaseId},"POST",409);
   await staff.fetch(actions,{...collaboration,business_report_id:adjacent.reportId},"POST",409);
+  const desk="/staff/support/tickets/"+submitted.id;
+  const originalResult={source_body:"The existing photo was reviewed. No new measurement has been taken.",
+    source_locale:"en-US",target_locale:"en-US",confirm_high_risk:true,review_result:true};
+  const sent=(await staff.fetch(desk+"/reply-translated",{...originalResult,revision:received.revision},"POST",201)).body;
+  assert.equal((await c.fetch("/cases/"+submitted.id)).body.review_result_event_id,sent.event_id);
   const opened=(await staff.fetch(actions,collaboration,"POST",201)).body;
+  const pending=(await staff.fetch(desk)).body;
+  assert.equal(pending.review_result_pending,true);
+  assert.equal(pending.review_result_event_id,null);
+  assert(pending.revision>sent.revision);
+  await staff.fetch(desk+"/reply-translated",{...originalResult,revision:pending.revision},"POST",409);
+  await staff.fetch("/staff/tickets/"+submitted.id+"/events",{
+    kind:"resolve",revision:pending.revision,body:"This earlier public reply predates the physical visit.",
+  },"POST",409);
+  assert.equal((await c.fetch("/cases/"+submitted.id)).body.review_result_event_id,null);
   assert.deepEqual((await pool.query(
     "select affected_release_id,frozen_item_ids from report_correction_cases where id=$1",[opened.linked_entity_id],
   )).rows,[{affected_release_id:first.releaseId,frozen_item_ids:[first.itemId]}]);
