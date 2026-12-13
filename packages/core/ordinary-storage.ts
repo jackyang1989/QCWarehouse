@@ -724,6 +724,76 @@ export async function startPostReportStorageClockForRelease(
   return { started_clocks: startedClocks };
 }
 
+// `64.2: accepting the post-report free period is NOT permission to bill
+// earlier waiting. Resolve only an explicit historical agreement: the same
+// customer, linked item, frozen terms, consent and then-effective tariff.
+// This is a read of existing evidence, not a way for staff to grant consent.
+const waitingAgreement = `
+  SELECT o.id AS order_id, l.id AS order_line_id, cat.slug AS category,
+         a.id AS consent_id, terms.id AS terms_version_id,
+         p.id AS policy_version_id, p.semantic_version AS policy_version,
+         p.waiting_default_days AS free_days, p.timezone, p.rate_schedule, p.reminder_schedule
+  FROM warehouse_items w
+  JOIN packages pkg ON pkg.id=w.package_id AND pkg.org_id=w.org_id
+  JOIN order_line_item_links link ON link.item_id=w.id AND link.org_id=w.org_id
+    AND link.linked_at<=r.started_at AND link.unlinked_at IS NULL
+  JOIN order_lines l ON l.id=link.order_line_id AND l.org_id=w.org_id
+  JOIN categories cat ON cat.id=l.category_id
+  JOIN orders o ON o.id=l.order_id AND o.org_id=w.org_id
+  JOIN memberships m ON m.org_id=o.org_id AND m.user_id=o.created_by
+  JOIN LATERAL (
+    SELECT * FROM consents WHERE order_id=o.id AND user_id=o.created_by
+      AND created_at<=o.paid_at ORDER BY created_at DESC,id DESC LIMIT 1
+  ) a ON true
+  JOIN terms_versions terms ON terms.kind='terms' AND terms.id=ANY(a.terms_version_ids)
+    AND terms.id::text=o.commercial_snapshot->>'terms_version_id'
+    AND terms.effective_at<=a.created_at
+  JOIN storage_policy_versions p ON p.id::text=a.acknowledgements->>'waiting_policy_version_id'
+    AND p.policy_code='ORDINARY-DEFAULT' AND p.status IN ('published','superseded')
+    AND p.published_at<=a.created_at AND (p.superseded_at IS NULL OR p.superseded_at>a.created_at)
+  WHERE w.id=r.item_id AND w.org_id=r.org_id AND w.received_at<=r.started_at AND pkg.received_at<=r.started_at
+    AND (r.order_id IS NULL OR o.id=r.order_id) AND (r.order_line_id IS NULL OR l.id=r.order_line_id)
+    AND o.created_at<=a.created_at AND o.paid_at<=r.started_at AND r.started_at<=clock_timestamp()
+    AND (o.report_published_at IS NULL OR o.report_published_at>r.started_at)
+    AND a.acknowledgements->'terms_accepted'='true'::jsonb
+    AND o.commercial_snapshot->'acknowledgements'=a.acknowledgements
+    AND o.commercial_snapshot->'terms_version_ids'=to_jsonb(a.terms_version_ids)
+    AND o.commercial_snapshot->'storage_policy_snapshot' @> jsonb_build_object(
+      'policy_version_id',p.id,'policy_version',p.semantic_version,'timezone',p.timezone,
+      'waiting_default_days',p.waiting_default_days,'rate_schedule',p.rate_schedule)
+    AND o.commercial_snapshot->'storage_policy_snapshot'->'rate_schedule'=p.rate_schedule
+    AND p.rate_schedule->'billing_cycle_hours'='24'::jsonb
+    AND p.rate_schedule->>'rounding_mode'='started_24h_cycle'
+    AND p.rate_schedule->>'currency' IN ('USD','CNY')
+    AND NOT EXISTS (
+      SELECT 1 FROM commerce_quote_receivable_links q WHERE q.order_id=o.id AND q.org_id=o.org_id AND q.status='paid'
+        AND (q.frozen_snapshot->'storage_policy_snapshot' IS DISTINCT FROM o.commercial_snapshot->'storage_policy_snapshot'
+          OR q.frozen_snapshot->'acknowledgements' IS DISTINCT FROM a.acknowledgements)
+    )`;
+
+async function unverifiedWaitingClocks(db: DB, clockIds: string[]) {
+  if (!clockIds.length) return new Set<string>();
+  const rows = await db.query<{ id:string }>(
+    `SELECT c.id FROM storage_custody_clocks c
+      CROSS JOIN LATERAL (SELECT c.warehouse_item_id item_id,c.org_id,c.order_id,c.order_line_id,c.free_started_at started_at) r
+      LEFT JOIN LATERAL (${waitingAgreement}) p ON p.order_id=c.order_id AND p.order_line_id=c.order_line_id
+        AND p.policy_version_id=c.policy_version_id AND p.timezone=c.policy_timezone AND p.free_days=c.free_window_days
+        AND c.locked_policy_snapshot->'rate_schedule'=p.rate_schedule
+        AND c.locked_policy_snapshot->>'policy_version_id'=p.policy_version_id::text
+        AND c.locked_policy_snapshot->>'policy_version'=p.policy_version
+        AND c.locked_policy_snapshot->>'consent_id'=p.consent_id::text
+        AND c.locked_policy_snapshot->>'terms_version_id'=p.terms_version_id::text
+        AND c.free_until_at>=((c.free_started_at AT TIME ZONE p.timezone)+make_interval(days=>p.free_days)) AT TIME ZONE p.timezone
+        AND NOT EXISTS (SELECT 1 FROM storage_billing_segments s WHERE s.clock_id=c.id AND s.billing_mode<>'special_manual_quote'
+          AND (s.org_id<>c.org_id OR s.warehouse_item_id<>c.warehouse_item_id
+            OR s.unit_rate_cents<=0 OR to_jsonb(s.unit_rate_cents) IS DISTINCT FROM p.rate_schedule->(s.tier_code||'_cents')
+            OR s.currency<>p.rate_schedule->>'currency' OR (s.tier_code LIKE '%apparel' AND p.category<>'apparel')))
+      WHERE c.id=ANY($1::uuid[]) AND c.clock_kind='customer_waiting' AND p.consent_id IS NULL`,[clockIds]);
+  return new Set(rows.rows.map(row=>row.id));
+}
+
+const waitingReviewMessage = "Confirm the customer's original waiting-period terms and price before billing.";
+
 export async function startCustomerWaitingClock(
   db: DB,
   actor: Actor,
@@ -732,13 +802,15 @@ export async function startCustomerWaitingClock(
 ) {
   await requireStaffPermission(db, actor, "storage.clock_manage");
   const input = startWaitingClockSchema.parse(rawInput ?? {});
+  const owner = await one<{org_id:string|null}>(db, "SELECT org_id FROM warehouse_items WHERE id=$1", [itemId]);
+  if (owner.org_id) await lock(db, "org:" + owner.org_id);
   const item = (
-    await db.query<{ id: string; org_id: string | null; custody_state: string }>(
-      `SELECT id, org_id, custody_state FROM warehouse_items WHERE id = $1 FOR UPDATE`,
+    await db.query<{ id: string; org_id: string | null; custody_state: string; identity_state:string }>(
+      `SELECT id, org_id, custody_state, identity_state FROM warehouse_items WHERE id = $1 FOR UPDATE`,
       [itemId],
     )
   ).rows[0];
-  guard(item, "NOT_FOUND", `Warehouse item '${itemId}' not found.`, 404);
+  guard(item && item.org_id===owner.org_id, "NOT_FOUND", `Warehouse item '${itemId}' not found.`, 404);
   guard(
     item.org_id,
     "STORAGE_UNKNOWN_OWNER_BILLING_FORBIDDEN",
@@ -812,25 +884,35 @@ export async function startCustomerWaitingClock(
     );
   }
 
-  const activePolicy = await resolveActivePublishedPolicySnapshot(db, "ORDINARY-DEFAULT");
-  const waitDays = input.free_days_override ?? activePolicy.waiting_default_days;
-  const startedTs = input.started_at ?? new Date().toISOString();
-  const freeUntilTs = (
-    await one<{ until_at: string }>(
-      db,
-      `SELECT ($1::timestamptz + make_interval(days => $2))::text AS until_at`,
-      [startedTs, waitDays],
-    )
-  ).until_at;
-  const snapshot = {
-    source: "customer_waiting_policy",
-    policy_version_id: activePolicy.policy_version_id,
-    policy_version: activePolicy.semantic_version,
-    free_days: waitDays,
-    timezone: activePolicy.timezone,
-    rate_schedule: activePolicy.rate_schedule,
-    reminder_schedule: activePolicy.reminder_schedule,
-  };
+  // Keep the same millisecond precision as the worker and pause/resume
+  // events. A round trip through JS Date must not shorten the agreement.
+  const startedTs = (await one<{at:string}>(db,
+    "SELECT date_trunc('milliseconds',COALESCE($1::timestamptz,clock_timestamp()))::text AS at",
+    [input.started_at??null])).at;
+  const agreement = (await db.query<{
+    order_id: string; order_line_id: string; category:string; consent_id:string; terms_version_id:string;
+    policy_version_id:string; policy_version:string; free_days:number; timezone:string;
+    rate_schedule:RateSchedule; reminder_schedule:ReminderSchedule; until_at:string;
+  }>(
+    `SELECT p.*, (((r.started_at AT TIME ZONE p.timezone)+make_interval(days=>p.free_days))
+             AT TIME ZONE p.timezone)::text AS until_at
+     FROM (SELECT $1::uuid item_id,$2::uuid org_id,$3::uuid order_id,$4::uuid order_line_id,$5::timestamptz started_at) r
+     CROSS JOIN LATERAL (${waitingAgreement}) p
+     WHERE NOT EXISTS (SELECT 1 FROM storage_custody_clocks c WHERE c.warehouse_item_id=r.item_id
+       AND c.clock_kind='post_report_free')
+       AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.id=p.order_id AND o.report_published_at IS NOT NULL)`,
+    [item.id,item.org_id,input.order_id??null,input.order_line_id??null,startedTs])).rows[0];
+  guard(agreement && item.identity_state==="identified" &&
+    (input.free_days_override===undefined || input.free_days_override===agreement.free_days),
+    "STORAGE_WAITING_REVIEW_REQUIRED",waitingReviewMessage,409);
+  const {until_at: freeUntilTs, ...terms} = agreement;
+  const waitDays = terms.free_days;
+  const snapshot = { ...terms, source:"customer_waiting_policy" };
+  guard(input.tier_code==="special_manual_quote" || (
+    Number.isSafeInteger(terms.rate_schedule[`${input.tier_code}_cents`]) &&
+    terms.rate_schedule[`${input.tier_code}_cents`]>0 &&
+    (!input.tier_code.endsWith("_apparel") || terms.category==="apparel")
+  ), "STORAGE_WAITING_REVIEW_REQUIRED",waitingReviewMessage,409);
 
   const clock = await one<Record<string, unknown>>(
     db,
@@ -846,11 +928,11 @@ export async function startCustomerWaitingClock(
     [
       item.org_id,
       item.id,
-      input.order_id ?? null,
-      input.order_line_id ?? null,
-      activePolicy.policy_version_id,
+      terms.order_id,
+      terms.order_line_id,
+      terms.policy_version_id,
       canonicalJson(snapshot),
-      activePolicy.timezone,
+      terms.timezone,
       waitDays,
       startedTs,
       freeUntilTs,
@@ -890,7 +972,7 @@ export async function startCustomerWaitingClock(
 
   await audit(db, actor, "start_customer_waiting_storage_clock", "storage_custody_clock", String(clock.id), {
     item_id: item.id,
-    wait_days: waitDays,
+    wait_days: waitDays, consent_id:terms.consent_id, policy_version_id:terms.policy_version_id,
   });
   return clock;
 }
@@ -1223,6 +1305,9 @@ export async function transitionStorageClockState(
       "STORAGE_CLOCK_INVALID_STATE", "Release the outstanding dispatch or correction hold first.", 409);
   }
   if (input.action === "resolve_return_responsibility") return resolveReturnResponsibility(db, actor, clock, input);
+  if (clock.clock_kind === "customer_waiting" && ["customer_cancel_or_awaiting_payment","resume_from_platform_pause"].includes(input.action)) {
+    guard(!(await unverifiedWaitingClocks(db,[clock.id])).size,"STORAGE_WAITING_REVIEW_REQUIRED",waitingReviewMessage,409);
+  }
   if (clock.clock_kind === "return_reintake" && !["stop_dispatched", "stop_cancelled"].includes(input.action)) {
     guard(await returnCanAccrue(db, clock.id), "RETURN_STORAGE_REVIEW_REQUIRED", "This return cannot resume customer billing.", 409);
   }
@@ -1583,6 +1668,9 @@ export async function changeStorageBillingSegment(
     409,
   );
 
+  if (clock.clock_kind === "customer_waiting") {
+    guard(!(await unverifiedWaitingClocks(db,[clock.id])).size,"STORAGE_WAITING_REVIEW_REQUIRED",waitingReviewMessage,409);
+  }
   if (clock.clock_kind === "return_reintake") {
     guard(await returnCanAccrue(db, clock.id, true), "RETURN_STORAGE_REVIEW_REQUIRED", "Return storage has not been approved.", 409);
     const rates = clock.locked_policy_snapshot.rate_schedule as Record<string, unknown>;
@@ -1591,7 +1679,7 @@ export async function changeStorageBillingSegment(
        (!input.tier_code.endsWith("_apparel") || clock.locked_policy_snapshot.category === "apparel")),
       "RETURN_STORAGE_REVIEW_REQUIRED", "No approved rate for this tier.", 409);
   }
-  if ((clock.locked_policy_snapshot.legacy_report_version_id || clock.locked_policy_snapshot.report_release_id) &&
+  if ((clock.clock_kind === "customer_waiting" || clock.locked_policy_snapshot.legacy_report_version_id || clock.locked_policy_snapshot.report_release_id) &&
       input.tier_code !== "special_manual_quote") {
     const rates = clock.locked_policy_snapshot.rate_schedule as Record<string, unknown> | undefined;
     const cents = rates?.[`${input.tier_code}_cents`];
@@ -1727,10 +1815,13 @@ async function runStorageCycle(db: DB, opts: { asOf?: Date; clockIds?: string[] 
   const clocks = (await db.query<{
     id: string; org_id: string; warehouse_item_id: string; order_id: string | null;
     status: string; clock_kind: string; locked_policy_snapshot: Record<string, unknown>;
-    free_until_at: Date; accrued_cycles: number; accrued_gross_cents: number; disposal_review_flagged_at: Date | null;
+    free_until_at: Date; accrued_cycles: number; accrued_gross_cents: number; disposal_review_flagged_at: Date | null; has_adjustment:boolean;
   }>(
     `SELECT id, org_id, warehouse_item_id, order_id, clock_kind, status, locked_policy_snapshot,
-            free_until_at, accrued_cycles, accrued_gross_cents, disposal_review_flagged_at
+            free_until_at, accrued_cycles, accrued_gross_cents, disposal_review_flagged_at,
+            EXISTS (SELECT 1 FROM storage_fee_accruals a WHERE a.clock_id=storage_custody_clocks.id AND a.entry_kind<>'accrual'
+              AND NOT EXISTS (SELECT 1 FROM receivable_obligation_sources s WHERE s.source_kind='storage_fee_accrual' AND s.source_id=a.id)
+            ) AS has_adjustment
        FROM storage_custody_clocks
        WHERE id=ANY($1::uuid[]) AND warehouse_item_id=ANY($2::uuid[])
          AND status NOT IN ('dispatched_stopped', 'cancelled_stopped')
@@ -1755,7 +1846,15 @@ async function runStorageCycle(db: DB, opts: { asOf?: Date; clockIds?: string[] 
   let clocksProcessed = 0;
   const accruedItemIds: string[] = [];
 
+  const unverified = await unverifiedWaitingClocks(db, clocks.filter(c=>c.clock_kind==="customer_waiting").map(c=>c.id));
+  const adjusted = clocks.filter(c=>c.has_adjustment).map(c=>c.id);
+  if (adjusted.length) {
+    for (const ledger of await openStorageLedgers(db,{clockIds:adjusted})) {
+      if (ledger.review) unverified.add(ledger.clock_id);
+    }
+  }
   for (const clock of clocks) {
+    if (unverified.has(clock.id)) continue;
     if (clock.clock_kind === "return_reintake" && !(await returnCanAccrue(db, clock.id))) continue;
     clocksProcessed++;
     const freeUntilMs = clock.free_until_at.getTime();
@@ -1973,6 +2072,102 @@ async function runStorageCycle(db: DB, opts: { asOf?: Date; clockIds?: string[] 
   };
 }
 
+type StorageEntry = {
+  id: string; clock_id: string; warehouse_item_id: string; clock_kind: string;
+  segment_id:string; cycle_index:number; accrual_period_key:string;
+  entry_kind:"accrual"|"waiver"|"reversal"; amount_cents:number; currency:"USD"|"CNY";
+  valid_source:boolean; allocations:unknown;
+};
+type StorageBalance = { entry:StorageEntry; remaining:number };
+type Allocation = { accrual_id:string; period_key:string; amount_cents:number; currency:string };
+export type OpenStorageLedger = {
+  clock_id:string; warehouse_item_id:string; review:boolean; balances:StorageBalance[];
+  sources:StorageEntry[]; net_cents:number;
+};
+
+// The MFA approval is one immutable adjustment, even when it covers several
+// days. Its event must allocate every cent to a still-open original period.
+// A pre-upgrade unallocated credit is neither a payment for tomorrow nor
+// permission to bill the same day again: keep the whole clock under review.
+function resolveOpenStorage(entries: StorageEntry[], unverified:boolean): OpenStorageLedger {
+  const first=entries[0]!;
+  const ledger:OpenStorageLedger={clock_id:first.clock_id,warehouse_item_id:first.warehouse_item_id,
+    review:true,balances:[],sources:[],net_cents:0};
+  if (unverified || entries.some(a=>!a.valid_source || a.currency!==first.currency)) return ledger;
+  const periods=new Map<string,StorageBalance>();
+  const adjustments: Array<{ entry:StorageEntry; allocations:Allocation[] }>=[];
+  for (const entry of entries) {
+    if (entry.entry_kind==="accrual") periods.set(entry.id,{entry,remaining:entry.amount_cents});
+    else if (Array.isArray(entry.allocations)) adjustments.push({entry,allocations:entry.allocations});
+    else return ledger;
+  }
+  for (const {entry,allocations} of adjustments) {
+    let amount=-entry.amount_cents;
+    const seen=new Set<string>();
+    for (const a of allocations) {
+      const source=periods.get(a?.accrual_id);
+      if (!source || seen.has(a.accrual_id) || source.entry.accrual_period_key!==a.period_key ||
+          a.currency!==entry.currency || !Number.isSafeInteger(a.amount_cents) || a.amount_cents<=0 ||
+          a.amount_cents>source.remaining) return ledger;
+      seen.add(a.accrual_id);
+      source.remaining-=a.amount_cents;
+      amount-=a.amount_cents;
+    }
+    if (amount!==0) return ledger;
+  }
+  ledger.balances=[...periods.values()].filter(p=>p.remaining>0).sort((a,b)=>a.entry.cycle_index-b.entry.cycle_index);
+  ledger.net_cents=ledger.balances.reduce((n,p)=>n+p.remaining,0);
+  // Fully settled periods stay out of subsequent bills. When one adjustment
+  // spans several sources, post the entire linked group together or not at all.
+  const selected=new Set(ledger.balances.map(p=>p.entry.id));
+  for (const {entry,allocations} of adjustments.reverse()) {
+    if (allocations.some(a=>selected.has(a.accrual_id))) {
+      selected.add(entry.id);
+      for (const a of allocations) selected.add(a.accrual_id);
+    }
+  }
+  ledger.sources=entries.filter(a=>selected.has(a.id));
+  ledger.review=ledger.sources.reduce((n,a)=>n+a.amount_cents,0)!==ledger.net_cents;
+  return ledger;
+}
+
+export async function openStorageLedgers(
+  db:DB, scope:{clockIds:string[]}|{orgId:string;itemIds:string[]},
+) {
+  const byClock="clockIds" in scope;
+  const rows=(await db.query<StorageEntry>(
+    `SELECT a.id,a.clock_id,c.warehouse_item_id,c.clock_kind,a.segment_id,a.cycle_index,a.accrual_period_key,
+            a.entry_kind,a.amount_cents,a.currency,
+            (a.receivable_obligation_id IS NULL AND a.org_id=c.org_id AND a.warehouse_item_id=c.warehouse_item_id
+              AND seg.clock_id=c.id AND seg.org_id=c.org_id AND seg.warehouse_item_id=c.warehouse_item_id
+              AND seg.currency=a.currency) AS valid_source,
+            e.metadata->'allocations' AS allocations
+       FROM storage_custody_clocks c JOIN storage_fee_accruals a ON a.clock_id=c.id
+       JOIN storage_billing_segments seg ON seg.id=a.segment_id
+       LEFT JOIN storage_clock_events e ON a.entry_kind<>'accrual' AND e.clock_id=a.clock_id
+         AND e.event_type='storage_fee_'||a.entry_kind AND e.metadata->>'entry_id'=a.id::text
+         AND e.org_id=a.org_id AND e.warehouse_item_id=a.warehouse_item_id AND e.actor_id=a.waived_by
+         AND e.metadata->'amount_cents'=to_jsonb(-a.amount_cents)
+       WHERE ${byClock ? "c.id=ANY($1::uuid[])" : "c.warehouse_item_id=ANY($1::uuid[]) AND c.org_id=$2"}
+         AND NOT EXISTS (SELECT 1 FROM receivable_obligation_sources s
+           WHERE s.source_kind='storage_fee_accrual' AND s.source_id=a.id)
+       ORDER BY c.id,a.cycle_index,e.id,a.id`,
+    byClock ? [scope.clockIds] : [scope.itemIds,scope.orgId])).rows;
+  const groups=new Map<string,StorageEntry[]>();
+  for (const row of rows) {
+    const entries=groups.get(row.clock_id)??[];
+    entries.push(row);
+    groups.set(row.clock_id,entries);
+  }
+  const unverified=await unverifiedWaitingClocks(db,[...groups].filter(([,a])=>a[0]!.clock_kind==="customer_waiting").map(([id])=>id));
+  return [...groups].map(([id,entries])=>resolveOpenStorage(entries,unverified.has(id)));
+}
+
+export function assertStorageLedgerVerified(ledger:OpenStorageLedger|undefined) {
+  guard(!ledger?.review,"STORAGE_LEDGER_REVIEW_REQUIRED",
+    "Verify the original waiting terms and storage adjustment periods before billing or release.",409);
+}
+
 export async function applyStorageFeeWaiverOrReversal(
   db: DB,
   actor: Actor,
@@ -1997,59 +2192,36 @@ export async function applyStorageFeeWaiverOrReversal(
     }>(`SELECT id, org_id, warehouse_item_id, status, accrued_gross_cents, waived_cents, accrued_cycles FROM storage_custody_clocks WHERE id = $1 FOR UPDATE`, [clockId])
   ).rows[0];
   guard(clock, "NOT_FOUND", `Storage clock '${clockId}' not found.`, 404);
-  const remaining = clock.accrued_gross_cents - clock.waived_cents;
-  guard(
-    input.amount_cents <= remaining,
+  const [ledger] = await openStorageLedgers(db,{clockIds:[clock.id]});
+  assertStorageLedgerVerified(ledger);
+  guard(ledger && input.amount_cents<=ledger.net_cents &&
+        input.amount_cents<=clock.accrued_gross_cents-clock.waived_cents,
     "STORAGE_WAIVER_EXCEEDS_OUTSTANDING",
-    `Waiver/reversal amount (${input.amount_cents}) exceeds remaining outstanding storage fees (${remaining}).`,
-    422,
-  );
+    "Only unbilled storage periods can be adjusted here. Review an existing bill or payment in Finance.",422);
 
-  const seg = await one<{
-    id: string;
-    billing_mode: string;
-    tier_code: string;
-    unit_rate_cents: number;
-    quantity_units: string;
-    currency: string;
-  }>(
-    db,
-    `SELECT id, billing_mode, tier_code, unit_rate_cents, quantity_units, currency
-     FROM storage_billing_segments WHERE clock_id = $1 ORDER BY effective_from DESC LIMIT 1`,
-    [clock.id],
-  );
-
-  const periodKey = `${input.entry_kind}:${clock.id}:${uuid()}`;
-  const entry = await one(
-    db,
+  const allocations:Allocation[]=[];
+  let needed=input.amount_cents;
+  for (const {entry,remaining} of ledger.balances) {
+    const cents=Math.min(needed,remaining);
+    allocations.push({accrual_id:entry.id,period_key:entry.accrual_period_key,currency:entry.currency,amount_cents:cents});
+    needed-=cents;
+    if (needed===0) break;
+  }
+  // Keep the original API's one negative entry and amount per approval.
+  // Its coverage spans the allocated periods, not the time of the approval
+  // or the latest segment. The event below contains the exact allocation.
+  const entry = await one(db,
     `INSERT INTO storage_fee_accruals (
        clock_id, segment_id, org_id, warehouse_item_id, accrual_period_key, entry_kind,
        cycle_index, cycle_started_at, cycle_ended_at, billing_mode, tier_code,
        unit_rate_cents, quantity_units, amount_cents, currency, waived_by, reason
-     ) VALUES (
-       $1, $2, $3, $4, $5, $6,
-       $7, now(), now(), $8, $9,
-       $10, $11, $12, $13, $14, $15
-     )
-     RETURNING *`,
-    [
-      clock.id,
-      seg.id,
-      clock.org_id,
-      clock.warehouse_item_id,
-      periodKey,
-      input.entry_kind,
-      Math.max(1, clock.accrued_cycles),
-      seg.billing_mode,
-      seg.tier_code,
-      seg.unit_rate_cents,
-      seg.quantity_units,
-      -input.amount_cents,
-      seg.currency,
-      actor.id,
-      input.reason,
-    ],
-  );
+     ) SELECT a.clock_id,a.segment_id,a.org_id,a.warehouse_item_id,$3,$4,
+         a.cycle_index,a.cycle_started_at,b.cycle_ended_at,a.billing_mode,a.tier_code,
+         a.unit_rate_cents,a.quantity_units,$5,a.currency,$6,$7
+       FROM storage_fee_accruals a JOIN storage_fee_accruals b ON b.clock_id=a.clock_id
+       WHERE a.id=$1 AND b.id=$2 RETURNING *`,
+    [allocations[0]!.accrual_id,allocations.at(-1)!.accrual_id,`${input.entry_kind}:${clock.id}:${uuid()}`,
+      input.entry_kind,-input.amount_cents,actor.id,input.reason]);
 
   await db.query(
     `UPDATE storage_custody_clocks SET waived_cents = waived_cents + $2, updated_at = now() WHERE id = $1`,
@@ -2069,13 +2241,13 @@ export async function applyStorageFeeWaiverOrReversal(
       clock.status,
       actor.id,
       input.reason,
-      canonicalJson({ amount_cents: input.amount_cents, entry_id: entry.id }),
+      canonicalJson({ amount_cents: input.amount_cents, entry_id: entry.id, allocations }),
     ],
   );
 
   await audit(db, actor, `storage_fee_${input.entry_kind}`, "storage_custody_clock", clock.id, {
     amount_cents: input.amount_cents,
-    entry_id: entry.id,
+    entry_id: entry.id, allocations,
   });
   const { syncOutboundDispatchBatchReleaseFromItems } = await import("./outbound-packing");
   await syncOutboundDispatchBatchReleaseFromItems(db, [clock.warehouse_item_id]);
@@ -2083,6 +2255,40 @@ export async function applyStorageFeeWaiverOrReversal(
 }
 
 // ---------- 4. Customer Order Storage View (PAGE-C13) & Staff Ledger ----------
+
+// The clock column is gross less local adjustments, not the balance of a
+// receivable. Settle only exact original sources, once per obligation. A
+// refund preserves the payment record and is not permission to rebill.
+const storageBalanceProjection = `
+  LEFT JOIN LATERAL (
+    SELECT SUM(CASE WHEN o.voided_at IS NOT NULL OR o.state IN ('cancelled','superseded')
+                      THEN o.amount_cents ELSE LEAST(o.amount_cents,o.paid_cents+o.waived_cents) END) AS settled
+    FROM receivable_obligations o
+    WHERE o.storage_clock_id=c.id AND o.org_id=c.org_id AND o.warehouse_item_id=c.warehouse_item_id
+      AND o.purpose='overdue_storage' AND o.amount_cents=(
+        SELECT SUM(s.amount_cents) FROM receivable_obligation_sources s
+        JOIN storage_fee_accruals a ON a.id=s.source_id AND a.clock_id=c.id AND a.org_id=c.org_id
+          AND a.warehouse_item_id=c.warehouse_item_id AND a.amount_cents=s.amount_cents AND a.currency=o.currency
+        WHERE s.obligation_id=o.id AND s.source_kind='storage_fee_accrual' AND s.org_id=c.org_id)
+  ) balance ON true
+  LEFT JOIN LATERAL (
+    SELECT currency FROM storage_billing_segments s WHERE s.clock_id=c.id
+      AND s.org_id=c.org_id AND s.warehouse_item_id=c.warehouse_item_id ORDER BY effective_from DESC,id LIMIT 1
+  ) last_rate ON true`;
+const currentStorageCurrency = `COALESCE(last_rate.currency,c.locked_policy_snapshot#>>'{rate_schedule,currency}') AS currency`;
+
+async function reviewStorageBalances(
+  db:DB, clocks: Array<{id:string;clock_kind:string;item_code:string;order_public_no:string|null}>,
+) {
+  const unverified=await unverifiedWaitingClocks(db,clocks.filter(c=>c.clock_kind==="customer_waiting").map(c=>c.id));
+  const ledgers=await openStorageLedgers(db,{clockIds:clocks.map(c=>c.id)});
+  const allocationReview=new Set(ledgers.filter(l=>l.review).map(l=>l.clock_id));
+  const pending=clocks.flatMap(c=>{
+    const reason=unverified.has(c.id)?"waiting_unverified":allocationReview.has(c.id)?"allocation_unverified":null;
+    return reason ? [{item_code:c.item_code,order_public_no:c.order_public_no,reason}] : [];
+  });
+  return {unverified,allocationReview,pending};
+}
 
 export async function getOrderStorageSummaryForCustomer(
   db: DB,
@@ -2132,11 +2338,13 @@ export async function getOrderStorageSummaryForCustomer(
       `SELECT c.id, c.warehouse_item_id, w.code AS item_code, c.clock_kind, c.status,
               c.policy_timezone, c.free_window_days, c.free_started_at, c.free_until_at,
               c.accumulated_platform_paused_seconds, c.paused_started_at, c.last_accrued_cycle_end,
-              c.accrued_cycles, c.accrued_gross_cents, c.waived_cents, c.outstanding_cents,
+              c.accrued_cycles, c.accrued_gross_cents, c.waived_cents,
+              GREATEST(0,c.outstanding_cents-COALESCE(balance.settled,0))::int AS outstanding_cents,
               c.locked_policy_snapshot,
-              seg.billing_mode, seg.tier_code, seg.unit_rate_cents, seg.quantity_units, seg.currency
+              seg.billing_mode, seg.tier_code, seg.unit_rate_cents, seg.quantity_units, ${currentStorageCurrency}
        FROM storage_custody_clocks c
-       JOIN warehouse_items w ON w.id = c.warehouse_item_id
+       JOIN warehouse_items w ON w.id = c.warehouse_item_id AND w.org_id=c.org_id
+       ${storageBalanceProjection}
        LEFT JOIN storage_billing_segments seg ON seg.clock_id = c.id AND seg.effective_to IS NULL
        WHERE c.org_id = $1
          AND (
@@ -2153,7 +2361,10 @@ export async function getOrderStorageSummaryForCustomer(
   ).rows;
 
   const nowMs = Date.now();
-  const totalOutstandingCents = clocks.reduce((acc, c) => acc + Number(c.outstanding_cents ?? 0), 0);
+  const review=await reviewStorageBalances(db,clocks.map(c=>({...c,order_public_no:ord.public_no})));
+  const currencies=new Set(clocks.map(c=>c.currency));
+  const totalOutstandingCents = review.pending.length || currencies.size>1 || currencies.has(null)
+    ? null : clocks.reduce((acc, c) => acc + Number(c.outstanding_cents), 0);
   const publicPolicy = await getPublicStoragePolicySummary(db);
 
   return {
@@ -2162,9 +2373,10 @@ export async function getOrderStorageSummaryForCustomer(
     order_state: ord.state,
     report_published_at: ord.report_published_at,
     total_outstanding_cents: totalOutstandingCents,
-    pending_reviews: await listPendingStorageReviews(db, orgId, ord.id, null),
+    pending_reviews: [...await listPendingStorageReviews(db, orgId, ord.id, null), ...review.pending],
     policy_summary: publicPolicy,
     items: clocks.map((c) => {
+      const unknownWaiting=review.unverified.has(c.id);
       const remainingMs = new Date(c.free_until_at).getTime() - (c.paused_started_at ? new Date(c.paused_started_at).getTime() : nowMs);
       return {
         clock_id: c.id,
@@ -2174,20 +2386,20 @@ export async function getOrderStorageSummaryForCustomer(
         status: c.status,
         policy_timezone: c.policy_timezone,
         locked_policy_version: (c.locked_policy_snapshot?.policy_version as string) ?? "locked",
-        free_window_days: c.free_window_days,
+        free_window_days: unknownWaiting ? null : c.free_window_days,
         free_started_at: c.free_started_at,
-        free_until_at: c.free_until_at,
-        remaining_free_days: remainingMs > 0 ? Math.ceil(remainingMs / 86_400_000) : 0,
+        free_until_at: unknownWaiting ? null : c.free_until_at,
+        remaining_free_days: unknownWaiting ? null : remainingMs > 0 ? Math.ceil(remainingMs / 86_400_000) : 0,
         platform_paused_seconds: Number(c.accumulated_platform_paused_seconds ?? 0),
         billing_mode: c.billing_mode,
         tier_code: c.tier_code,
-        daily_rate_cents: c.unit_rate_cents && c.quantity_units ? Math.round(c.unit_rate_cents * Number(c.quantity_units)) : 0,
-        currency: c.currency ?? "USD",
+        daily_rate_cents: !unknownWaiting && c.unit_rate_cents && c.quantity_units ? Math.round(c.unit_rate_cents * Number(c.quantity_units)) : null,
+        currency: c.currency,
         accrued_cycles: c.accrued_cycles,
         last_accrued_cycle_end: c.last_accrued_cycle_end,
         accrued_gross_cents: c.accrued_gross_cents,
         waived_cents: c.waived_cents,
-        outstanding_cents: c.outstanding_cents,
+        outstanding_cents: unknownWaiting || review.allocationReview.has(c.id) ? null : c.outstanding_cents,
       };
     }),
   };
@@ -2204,11 +2416,14 @@ export async function listStaffStorageClocks(
     return { items: [] };
   }
   const clocks = (
-    await db.query(
+    await db.query<{id:string;clock_kind:string;item_code:string;order_public_no:string|null;balance_cents:number}>(
       `SELECT c.*, w.code AS item_code, COALESCE(sl.warehouse_id, p.warehouse_id)::text AS warehouse_id,
-              seg.billing_mode, seg.tier_code, seg.unit_rate_cents, seg.quantity_units, seg.currency
+              (SELECT o.public_no FROM orders o WHERE o.id=c.order_id AND o.org_id=c.org_id) AS order_public_no,
+              GREATEST(0,c.outstanding_cents-COALESCE(balance.settled,0))::int AS balance_cents,
+              seg.billing_mode, seg.tier_code, seg.unit_rate_cents, seg.quantity_units, ${currentStorageCurrency}
        FROM storage_custody_clocks c
-       JOIN warehouse_items w ON w.id = c.warehouse_item_id
+       JOIN warehouse_items w ON w.id = c.warehouse_item_id AND w.org_id=c.org_id
+       ${storageBalanceProjection}
        LEFT JOIN storage_locations sl ON sl.id = w.location_id
        LEFT JOIN packages p ON p.id = w.package_id
        LEFT JOIN storage_billing_segments seg ON seg.clock_id = c.id AND seg.effective_to IS NULL
@@ -2220,5 +2435,12 @@ export async function listStaffStorageClocks(
       [opts?.status ?? null, opts?.orgId ?? null, scopedWarehouses],
     )
   ).rows;
-  return { items: clocks, pending_reviews: await listPendingStorageReviews(db, opts?.orgId ?? null, null, scopedWarehouses) };
+  const review=await reviewStorageBalances(db,clocks);
+  return {
+    items:clocks.map(({balance_cents,order_public_no: _order,...c})=>({
+      ...c, outstanding_cents:review.unverified.has(c.id)||review.allocationReview.has(c.id) ? null : balance_cents,
+      ...(review.unverified.has(c.id) ? {free_window_days:null,free_until_at:null,unit_rate_cents:null} : {}),
+    })),
+    pending_reviews:[...await listPendingStorageReviews(db, opts?.orgId ?? null, null, scopedWarehouses), ...review.pending],
+  };
 }

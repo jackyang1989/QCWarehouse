@@ -27,6 +27,7 @@ import {
   type ReceivableState,
 } from "./receivables-contract";
 import { canonicalJson } from "./report-facts";
+import { assertStorageLedgerVerified, openStorageLedgers } from "./ordinary-storage";
 import { recordPostClosureEventInternal } from "./post-closure-events";
 
 export const createObligationSchema = z.object({
@@ -241,8 +242,17 @@ async function resolveDefaultMerchantBinding(
 // ---------- 1. Unified Receivable Obligations, Rework $0 Guard & Storage Materialization ----------
 
 export async function createReceivableObligation(db: DB, actor: Actor, rawInput: unknown) {
+  return createObligationFromSource(db,actor,rawInput,"general");
+}
+
+// Storage clock identities and reserved source tags come only from the
+// locked materializer below, never from a staff request, even with MFA.
+async function createObligationFromSource(db: DB, actor: Actor, rawInput: unknown, source:"general"|"storage") {
   await requireStaffPermission(db, actor, "billing.obligations_manage");
   const input = createObligationSchema.parse(rawInput ?? {});
+  guard(source==="storage" || (!input.storage_clock_id &&
+      !["storage_clock_batch","storage_fee_accrual"].includes(input.source_ref_type.toLowerCase())),
+    "STORAGE_LEDGER_REVIEW_REQUIRED","Use the original storage periods to issue this receivable.",409);
   await lock(db, `org:${input.org_id}`);
 
   const draftContract: ReceivableObligationContract = {
@@ -554,22 +564,11 @@ export async function materializeStorageObligationsForClock(db: DB, actor: Actor
   ).rows[0];
   guard(clock, "NOT_FOUND", `Storage clock '${clockId}' not found.`, 404);
 
-  const accruals = (
-    await db.query<{ id: string; amount_cents: number; currency: "USD" | "CNY"; cycle_index: number }>(
-      `SELECT a.id, a.amount_cents, a.currency, a.cycle_index
-       FROM storage_fee_accruals a
-       WHERE a.clock_id = $1
-         AND NOT EXISTS (
-           SELECT 1 FROM receivable_obligation_sources s
-           WHERE s.source_kind = 'storage_fee_accrual' AND s.source_id = a.id
-         )
-       ORDER BY a.created_at ASC, a.cycle_index ASC`,
-      [clockId],
-    )
-  ).rows;
-
-  const netCents = accruals.reduce((sum, a) => sum + Number(a.amount_cents), 0);
-  if (accruals.length === 0 || netCents <= 0) {
+  const [ledger] = await openStorageLedgers(db,{clockIds:[clock.id]});
+  assertStorageLedgerVerified(ledger);
+  const accruals = ledger?.sources ?? [];
+  const netCents = ledger?.net_cents ?? 0;
+  if (!accruals.length || netCents<=0) {
     return { created: false, net_cents: netCents, accrual_count: accruals.length, obligation: null };
   }
 
@@ -589,7 +588,7 @@ export async function materializeStorageObligationsForClock(db: DB, actor: Actor
   const currency = accruals[0]!.currency === "CNY" ? "CNY" : "USD";
   guard(accruals.every(a => a.currency === currency), "STORAGE_CLOCK_INVALID_STATE",
     "Storage entries with different currencies require separate review.", 409);
-  const ob = await createReceivableObligation(db, actor, {
+  const ob = await createObligationFromSource(db, actor, {
     org_id: clock.org_id,
     purpose: "overdue_storage",
     currency,
@@ -605,7 +604,7 @@ export async function materializeStorageObligationsForClock(db: DB, actor: Actor
     source_ref_id: `${clock.id}:${accruals[0]!.id}`,
     description_en: `Overdue ordinary storage fees (${accruals.length} ledger entries)`,
     description_zh: `超期普通仓储应收费用（共 ${accruals.length} 笔周期计提）`,
-  });
+  },"storage");
 
   for (const a of accruals) {
     await db.query(

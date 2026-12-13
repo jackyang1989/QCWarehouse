@@ -821,12 +821,11 @@ async function legacyReleaseObligations(db:DB,batchId:string,orgId:string,itemId
        ORDER BY o.id FOR UPDATE`,[orgId,batchId,itemIds])).rows;
   if (!rows.every(r=>r.settled)) throw new LegacyCustodyHold("UNPAID_NEW_OBLIGATIONS_BLOCK_DISPATCH",
     "Resolve outstanding, disputed or refunded item and batch charges before handover.");
-  const overdue=await db.query(
-    `SELECT a.clock_id FROM storage_fee_accruals a
-      WHERE a.org_id=$1 AND a.warehouse_item_id=ANY($2::uuid[])
-        AND NOT EXISTS (SELECT 1 FROM receivable_obligation_sources s WHERE s.source_kind='storage_fee_accrual' AND s.source_id=a.id)
-      GROUP BY a.clock_id,a.currency HAVING SUM(a.amount_cents)>0`,[orgId,itemIds]);
-  if (overdue.rowCount) throw new LegacyCustodyHold("OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH",
+  const {openStorageLedgers}=await import("./ordinary-storage");
+  const ledgers=await openStorageLedgers(db,{orgId,itemIds});
+  if (ledgers.some(c=>c.review)) throw new LegacyCustodyHold("STORAGE_LEDGER_REVIEW_REQUIRED",
+    "Verify the original waiting terms and storage adjustments before release.");
+  if (ledgers.some(c=>c.net_cents>0)) throw new LegacyCustodyHold("OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH",
     "Bill and settle or approve a waiver for outstanding storage entries before release.");
   return rows.map(r=>r.id);
 }

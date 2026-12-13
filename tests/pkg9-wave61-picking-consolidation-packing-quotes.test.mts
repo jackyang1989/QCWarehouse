@@ -744,9 +744,22 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
   );
   assert.equal(pickupDisabled.body.error.code, "DISPATCH_CHANNEL_DISABLED");
 
-  const waiting = (await whAdmin1.client.fetch(`/staff/warehouse/items/${uninspOrd.itemIds[0]}/waiting-clock`,{
+  const rejected = await whAdmin1.client.fetch(`/staff/warehouse/items/${uninspOrd.itemIds[0]}/waiting-clock`,{
     reason:"Warehouse seller return waiting fixture",free_days_override:15,
-  },"POST",201)).body;
+  },"POST",409);
+  assert.equal(rejected.body.error.code,"STORAGE_WAITING_REVIEW_REQUIRED");
+  assert.equal((await pool.query("SELECT 1 FROM storage_custody_clocks WHERE warehouse_item_id=$1",[uninspOrd.itemIds[0]])).rowCount,0);
+  // Also retain a pre-upgrade, unproved waiting record. Verify every real
+  // packing/hold transition below without turning it into a charge.
+  const waiting=(await pool.query(`INSERT INTO storage_custody_clocks(org_id,warehouse_item_id,order_id,order_line_id,
+      clock_kind,status,locked_policy_snapshot,free_window_days,free_started_at,free_until_at)
+    VALUES ($1,$2,$3,$4,'customer_waiting','waiting_free','{}',15,now(),now()+interval '15 days') RETURNING id`,
+    [custA.orgId,uninspOrd.itemIds[0],uninspOrd.orderId,uninspOrd.lineId])).rows[0];
+  const history=(await custA.client.fetch(`/orders/${uninspOrd.orderId}/storage`)).body;
+  assert.equal(history.items[0].free_until_at,null);
+  assert.equal(history.items[0].outstanding_cents,null);
+  assert.equal(history.total_outstanding_cents,null);
+  assert(history.pending_reviews.some((r:{reason:string})=>r.reason==="waiting_unverified"));
   const readClock = async () => (await pool.query("SELECT * FROM storage_custody_clocks WHERE id=$1",[waiting.id])).rows[0];
   for (const deadline of [undefined,new Date(Date.now()-60000).toISOString()]) {
     const denied = await custA.client.fetch("/me/dispatch/consolidate",{
@@ -894,6 +907,8 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
   assert.deepEqual(renewed.body.job.active_receivable_ids,[requote.body.receivables[0].id]);
   assert.equal(renewed.body.job.active_quote_version_id,requote.body.quote.quote_id);
   assert.equal((await verdict()).body.eligible,true);
+  assert.equal((await pool.query("SELECT 1 FROM storage_fee_accruals WHERE clock_id=$1",[waiting.id])).rowCount,0);
+  assert.equal((await pool.query("SELECT 1 FROM storage_reminder_dispatches WHERE clock_id=$1",[waiting.id])).rowCount,0);
   const wrongWaybill = await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/cartons/${redone.body.carton.id}/waybill`,{
     external_channel:"seller_prepaid_label",carrier_code:"yto",tracking_no:"YTO999887766",
   },"POST",409);

@@ -478,35 +478,37 @@ before(async () => {
     [locId, `LOC58-${locId.slice(0, 4)}`, whId],
   );
   await pool.query(
-    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, legal_entity_id, merchant_instance_id)
-     VALUES ($1, $2, $3, $4, 'report_ready', 1, 5000, 'USD', now(), $5, $6)`,
+    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, legal_entity_id, merchant_instance_id,
+                         created_at,report_published_at,commercial_snapshot)
+     VALUES ($1, $2, $3, $4, 'report_ready', 1, 5000, 'USD', now()-interval '20 days', $5, $6,now()-interval '21 days',
+       now()-interval '17 days 12 hours','{"storage_policy_snapshot":{"policy_version":"W58-original-terms","free_days":15,
+         "timezone":"Asia/Shanghai","rate_schedule":{"standard_apparel_cents":25,"currency":"USD"}}}')`,
     [orderAId, custA.orgId, custA.userId, `QW58A${randomUUID().replace(/-/g, "").slice(0, 5).toUpperCase()}`, leAId, merchantAId],
   );
   await pool.query(
     `INSERT INTO packages (id, code, org_id, warehouse_id, location_id, received_by, received_at, state, outer_condition, unpack_status)
-     VALUES ($1, $2, $3, $4, $5, $6, now(), 'stored', 'intact', 'contents_mapped')`,
+     VALUES ($1, $2, $3, $4, $5, $6, now()-interval '19 days', 'stored', 'intact', 'contents_mapped')`,
     [pkgId, `P58-${pkgId.slice(0, 5).toUpperCase()}`, custA.orgId, whId, locId, superAdmin.userId],
   );
   await pool.query(
     `INSERT INTO warehouse_items (id, code, org_id, package_id, location_id, intake_batch_id, identity_state, condition_state, custody_state, received_at, item_kind)
-     VALUES ($1, $2, $3, $4, $5, $6, 'identified', 'good', 'stored', now(), 'physical_unit')`,
+     VALUES ($1, $2, $3, $4, $5, $6, 'identified', 'good', 'stored', now()-interval '19 days', 'physical_unit')`,
     [shippedItemId, `ITM58-${shippedItemId.slice(0, 5).toUpperCase()}`, custA.orgId, pkgId, locId, randomUUID()],
   );
 
-  // Create real overdue storage clock (2.5 days past 15d -> 3 started cycles * $0.25 = 75 cents)
-  const pastStart = new Date(Date.now() - (17 * 86_400_000 + 12 * 3600_000)).toISOString();
-  const waitClock = await superAdmin.client.fetch(
-    `/staff/warehouse/items/${shippedItemId}/waiting-clock`,
-    {
-      order_id: orderAId,
-      free_days_override: 15,
-      started_at: pastStart,
-      reason: "Wave 58 overdue storage source fixture",
-    },
-    "POST",
-    201,
-  );
-  storageClockId = waitClock.body.id;
+  // A historical, already-released report with its original agreed rate.
+  // No customer waiting tariff, no hand-inserted charges; accrue 3 x 25 cents.
+  storageClockId=randomUUID();
+  await pool.query(`INSERT INTO storage_custody_clocks(id,org_id,warehouse_item_id,order_id,clock_kind,status,
+      locked_policy_snapshot,free_window_days,free_started_at,free_until_at)
+    SELECT $1,org_id,$2,id,'post_report_free','free_active',commercial_snapshot->'storage_policy_snapshot',
+      15,report_published_at,report_published_at+interval '15 days' FROM orders WHERE id=$3`,
+    [storageClockId,shippedItemId,orderAId]);
+  await pool.query(`INSERT INTO storage_billing_segments(clock_id,org_id,warehouse_item_id,billing_mode,tier_code,
+      unit_rate_cents,currency,effective_from,change_reason)
+    SELECT id,org_id,warehouse_item_id,'per_item','standard_apparel',
+      (locked_policy_snapshot#>>'{rate_schedule,standard_apparel_cents}')::int,locked_policy_snapshot#>>'{rate_schedule,currency}',
+      free_started_at,'Original released report terms' FROM storage_custody_clocks WHERE id=$1`,[storageClockId]);
   await transaction((db) => runStorageAccrualAndReminderCycle(db, { asOf: new Date(), clockIds: [storageClockId] }));
 });
 

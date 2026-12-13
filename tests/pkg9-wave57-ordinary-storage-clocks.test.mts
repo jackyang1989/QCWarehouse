@@ -1,3 +1,4 @@
+import { waitingOrder } from "./_helpers/accepted-waiting";
 import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -578,12 +579,9 @@ test("T57-2 (STG-02 · Unknown-Owner Guard, Waiting->PostReport Switch, Non-Refr
   const waitItemId = randomUUID();
   const waitLinkId = randomUUID();
   const waitTaskId = randomUUID();
-  await pool.query(
-    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, commercial_snapshot)
-     VALUES ($1, $2, $3, $4, 'inspecting', 1, 7000, 'USD', now(),
-             '{"report_locale_set":["en-US"],"primary_report_locale":"en-US"}'::jsonb || jsonb_build_object('storage_policy_snapshot',$5::jsonb))`,
-    [waitOrderId, custA.orgId, custA.userId, `QW57W${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`,JSON.stringify(waitStorageSnap)],
-  );
+  const waitAgreement = await waitingOrder(pool,{orderId:waitOrderId,orgId:custA.orgId,userId:custA.userId,
+    publicNo:`QW57W${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`,state:"inspecting",price:7000});
+  assert.deepEqual(waitAgreement.storage,waitStorageSnap);
   await pool.query(
     `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
      VALUES ($1, $2, $3, $4, $5, $6, 1, '{}'::jsonb, '{}'::jsonb)`,
@@ -850,12 +848,9 @@ test("T57-5 (Audit Remediations · Overdue Waiting Switch, Uninspected Exclusion
   const linkUninspId = randomUUID();
   const remTaskId = randomUUID();
 
-  await pool.query(
-    `INSERT INTO orders (id, org_id, created_by, public_no, state, revision, price_cents, currency, paid_at, commercial_snapshot)
-     VALUES ($1, $2, $3, $4, 'inspecting', 1, 7000, 'USD', now(),
-             '{"report_locale_set":["en-US"],"primary_report_locale":"en-US"}'::jsonb || jsonb_build_object('storage_policy_snapshot',$5::jsonb))`,
-    [remOrderId, custA.orgId, custA.userId, `QW57R${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`,JSON.stringify(lockedOrderSnap)],
-  );
+  const remAgreement = await waitingOrder(pool,{orderId:remOrderId,orgId:custA.orgId,userId:custA.userId,
+    publicNo:`QW57R${randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase()}`,state:"inspecting",price:7000});
+  assert.deepEqual(remAgreement.storage,lockedOrderSnap);
   await pool.query(
     `INSERT INTO order_lines (id, org_id, order_id, offer_id, category_id, template_version_id, quantity, options, attributes)
      VALUES ($1, $2, $3, $4, $5, $6, 2, '{}'::jsonb, '{}'::jsonb)`,
@@ -888,22 +883,20 @@ test("T57-5 (Audit Remediations · Overdue Waiting Switch, Uninspected Exclusion
     [linkInspId, custA.orgId, remLineId, expInsp, itemInspId, linkUninspId, expUninsp, itemUninspId],
   );
 
-  // Start waiting clock 20 days ago -> accrue into 'overdue_accruing'
-  const waitStartedPast = new Date(Date.now() - 20 * DAY);
+  // Use a controlled future cycle boundary; never predate receipt or consent.
   const waitClock = await warehouseAdmin.client.fetch(
     `/staff/warehouse/items/${itemInspId}/waiting-clock`,
     {
       order_id: remOrderId,
       order_line_id: remLineId,
       free_days_override: 15,
-      started_at: waitStartedPast.toISOString(),
       reason: "Customer delayed supplement confirmation",
     },
     "POST",
     201,
   );
   await transaction((db) =>
-    runStorageAccrualAndReminderCycle(db, { asOf: new Date(), clockIds: [waitClock.body.id] }),
+    runStorageAccrualAndReminderCycle(db, { asOf: new Date(Date.parse(waitClock.body.free_until_at)+5*DAY), clockIds: [waitClock.body.id] }),
   );
   const overdueWaitRow = (await pool.query(`SELECT status FROM storage_custody_clocks WHERE id = $1`, [waitClock.body.id])).rows[0];
   assert.equal(overdueWaitRow.status, "overdue_accruing");
@@ -1082,6 +1075,18 @@ test("T57-5 (Audit Remediations · Overdue Waiting Switch, Uninspected Exclusion
   }
 });
 
+async function attachWaitingOrder(id:string,acceptance?:"post_only"|"wrong_version") {
+  const orderId=randomUUID(), lineId=randomUUID(), exp=randomUUID();
+  const {storage}=await waitingOrder(pool,{orderId,orgId:custA.orgId,userId:custA.userId,
+    publicNo:"QW57F"+orderId.slice(0,7),state:"inspecting",price:7000,acceptance});
+  await pool.query(`INSERT INTO order_lines(id,org_id,order_id,offer_id,category_id,template_version_id,quantity,options,attributes)
+    VALUES ($1,$2,$3,$4,$5,$6,1,'{}','{}')`,[lineId,custA.orgId,orderId,tplRef.offer_id,tplRef.category_id,tplRef.template_version_id]);
+  await pool.query(`INSERT INTO expected_items(id,order_line_id,position,declared_fields,in_scope) VALUES ($1,$2,1,'{}',true)`,[exp,lineId]);
+  await pool.query(`INSERT INTO order_line_item_links(id,org_id,order_line_id,expected_item_id,item_id,linked_at)
+    VALUES ($1,$2,$3,$4,$5,now())`,[randomUUID(),custA.orgId,lineId,exp,id]);
+  return {orderId,lineId,storage};
+}
+
 test("T57-6: a missed cycle keeps its pre-pause rate when a later segment starts during rework", async () => {
   const id = randomUUID();
   await pool.query(
@@ -1089,8 +1094,9 @@ test("T57-6: a missed cycle keeps its pre-pause rate when a later segment starts
         condition_state,custody_state,received_at,item_kind)
      SELECT $1,$2,org_id,package_id,location_id,$3,'identified','good','stored',now(),'physical_unit'
      FROM warehouse_items WHERE id=$4`, [id,"W57-"+id.slice(0,8),randomUUID(),histOrdItemId]);
+  const {orderId,lineId}=await attachWaitingOrder(id);
   const c = (await warehouseAdmin.client.fetch(`/staff/warehouse/items/${id}/waiting-clock`,
-    {reason:"Customer requested delayed intake",free_days_override:1},"POST",201)).body;
+    {order_id:orderId,order_line_id:lineId,reason:"Customer requested delayed intake"},"POST",201)).body;
   const day = 86400000;
   const until = Date.parse(c.free_until_at);
   const pause = new Date(until + 3600000);
@@ -1115,4 +1121,67 @@ test("T57-6: a missed cycle keeps its pre-pause rate when a later segment starts
   assert.deepEqual(entries.map(e => [e.cycle_index,e.amount_cents,e.cycle_started_at.getTime()]),[
     [1,25,until],[2,40,until+3*day],
   ]);
+});
+
+test("T57-7: no inferred waiting charge from post-report consent, unrelated terms, an employee override or a stale clock",async()=>{
+  for (const acceptance of ["post_only","wrong_version",undefined] as const) {
+    const item=randomUUID();
+    await pool.query(`INSERT INTO warehouse_items (id,code,org_id,package_id,location_id,intake_batch_id,identity_state,
+        condition_state,custody_state,received_at,item_kind)
+      SELECT $1,$2,org_id,package_id,location_id,$3,'identified','good','stored',now(),'physical_unit'
+      FROM warehouse_items WHERE id=$4`,[item,"W57-U-"+item.slice(0,8),randomUUID(),histOrdItemId]);
+    const {orderId,lineId,storage}=await attachWaitingOrder(item,acceptance);
+    const path=`/staff/warehouse/items/${item}/waiting-clock`;
+    const input={order_id:orderId,order_line_id:lineId,reason:"Customer information pending"};
+    for (const extra of acceptance ? [{}] : [
+      {free_days_override:1},
+      {started_at:new Date(Date.now()-86400000).toISOString()},
+      {order_id:histOrderId,order_line_id:histLineId},
+    ]) {
+      const denied=await warehouseAdmin.client.fetch(path,{...input,...extra},"POST",409);
+      assert.equal(denied.body.error.code,"STORAGE_WAITING_REVIEW_REQUIRED");
+      assert.equal((await pool.query("SELECT 1 FROM storage_custody_clocks WHERE warehouse_item_id=$1",[item])).rowCount,0);
+    }
+    if (!acceptance) {
+      // A new publication does not replace accepted terms on the existing order.
+      const d=await financeStaff.client.fetch("/staff/admin/storage-policy",{
+        waiting_default_days:3,rate_schedule:{standard_apparel_cents:89},
+      },"POST",201);
+      await financeStaff.client.fetch(`/staff/admin/storage-policy/versions/${d.body.id}/submit`,{});
+      await reviewerStaff.client.fetch(`/staff/admin/storage-policy/versions/${d.body.id}/publish`,{});
+      const verified=(await warehouseAdmin.client.fetch(path,input,"POST",201)).body;
+      assert.equal(verified.policy_version_id,storage.policy_version_id);
+      assert.equal(verified.free_window_days,15);
+      const run=await transaction(db=>runStorageAccrualAndReminderCycle(db,{
+        clockIds:[verified.id],asOf:new Date(Date.parse(verified.free_until_at)+60000),
+      }));
+      assert.equal(run.accrued_total_cents,25);
+      continue;
+    }
+    // A previously activated old clock with a real positive-rate segment,
+    // but no independent consent, must not turn into a bill or reminder.
+    const legacy=(await pool.query(`INSERT INTO storage_custody_clocks(org_id,warehouse_item_id,order_id,order_line_id,
+      clock_kind,status,locked_policy_snapshot,free_window_days,free_started_at,free_until_at)
+      VALUES ($1,$2,$3,$4,'customer_waiting','waiting_free',$5,15,now(),now()+interval '15 days') RETURNING id`,
+      [custA.orgId,item,orderId,lineId,storage])).rows[0];
+    await pool.query(`INSERT INTO storage_billing_segments(clock_id,org_id,warehouse_item_id,billing_mode,tier_code,
+      unit_rate_cents,currency,effective_from,change_reason) VALUES ($1,$2,$3,'per_item','standard_apparel',25,'USD',now(),'Legacy import')`,
+      [legacy.id,custA.orgId,item]);
+    const run=await transaction(db=>runStorageAccrualAndReminderCycle(db,{clockIds:[legacy.id],asOf:new Date(Date.now()+90*86400000)}));
+    assert.equal(run.accrued_entries_created,0);
+    assert.equal(run.reminders_queued,0);
+    const seg=await warehouseAdmin.client.fetch(`/staff/storage/clocks/${legacy.id}/segment`,
+      {tier_code:"heavy_apparel",reason:"Cannot authorize an unaccepted fee"},"POST",409);
+    assert.equal(seg.body.error.code,"STORAGE_WAITING_REVIEW_REQUIRED");
+    const view=(await custA.client.fetch(`/orders/${orderId}/storage`)).body;
+    const staff=(await superAdmin.client.fetch("/staff/storage/clocks")).body;
+    for (const row of [view.items[0],staff.items.find((r:{id:string})=>r.id===legacy.id)]) {
+      assert.equal(row.outstanding_cents,null);
+      assert.equal(row.free_until_at,null);
+    }
+    assert.equal(view.total_outstanding_cents,null);
+    assert.equal(view.items[0].daily_rate_cents,null);
+    assert(view.pending_reviews.some((r:{reason:string})=>r.reason==="waiting_unverified"));
+    await custB.client.fetch(`/orders/${orderId}/storage`,undefined,"GET",404);
+  }
 });

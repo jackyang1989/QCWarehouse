@@ -34,7 +34,7 @@ import {
   materializeStorageObligationsForClock,
   invalidatePaymentLinksAndRemindersForStatement,
 } from "./unified-receivables";
-import { prepareOutboundStorage, setOutboundStoragePhase, unmarkedOutboundClocks } from "./ordinary-storage";
+import { assertStorageLedgerVerified, openStorageLedgers, prepareOutboundStorage, setOutboundStoragePhase, unmarkedOutboundClocks } from "./ordinary-storage";
 
 export const EXIT_CHANNELS = [
   "to_forwarder",
@@ -2172,14 +2172,11 @@ export async function issueActualPackFormalQuote(db: DB, actor: Actor, jobId: st
   }
 
   const boundary = await prepareOutboundStorage(db,job.org_id,job.dispatch_batch_id);
-  const overdueClocks = (await db.query<{ clock_id: string }>(
-    `SELECT a.clock_id FROM storage_fee_accruals a
-      WHERE a.org_id=$1 AND a.warehouse_item_id=ANY($2::uuid[]) AND NOT EXISTS (
-        SELECT 1 FROM receivable_obligation_sources s WHERE s.source_kind='storage_fee_accrual' AND s.source_id=a.id
-      ) GROUP BY a.clock_id, a.currency HAVING SUM(a.amount_cents)>0 ORDER BY a.clock_id`,
-    [job.org_id,boundary.itemIds],
-  )).rows;
-  for (const c of overdueClocks) await materializeStorageObligationsForClock(db,actor,c.clock_id);
+  const overdueClocks = await openStorageLedgers(db,{orgId:job.org_id,itemIds:boundary.itemIds});
+  for (const c of overdueClocks) {
+    assertStorageLedgerVerified(c);
+    if (c.net_cents>0) await materializeStorageObligationsForClock(db,actor,c.clock_id);
+  }
 
   // Create recomputable receivable obligations
   const createdReceivables: Array<Record<string, unknown>> = [];
@@ -2830,20 +2827,12 @@ export async function evaluateOutboundJobReleaseEligibility(
 
   // Catch unmaterialized positive storage_fee_accruals on remaining items
   if (remainingItemIds.length > 0) {
-    const unbilledStorage = (
-      await db.query<{ warehouse_item_id: string; unbilled_cents: number }>(
-        `SELECT a.warehouse_item_id, SUM(a.amount_cents)::int AS unbilled_cents
-         FROM storage_fee_accruals a
-         WHERE a.warehouse_item_id = ANY($1::uuid[])
-           AND NOT EXISTS (
-             SELECT 1 FROM receivable_obligation_sources s
-             WHERE s.source_kind = 'storage_fee_accrual' AND s.source_id = a.id
-           )
-         GROUP BY a.warehouse_item_id, a.clock_id, a.currency
-         HAVING SUM(a.amount_cents) > 0`,
-        [remainingItemIds],
-      )
-    ).rows;
+    const ledgers = await openStorageLedgers(db,{orgId:job.org_id,itemIds:remainingItemIds});
+    if (ledgers.some(c=>c.review)) blockers.push({
+      code:"STORAGE_LEDGER_REVIEW_REQUIRED",message:"Verify the original waiting terms and storage adjustments before release.",
+    });
+    const unbilledStorage = ledgers.filter(c=>!c.review && c.net_cents>0)
+      .map(c=>({warehouse_item_id:c.warehouse_item_id,unbilled_cents:c.net_cents}));
     if (unbilledStorage.length > 0) {
       blockers.push({
         code: "OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH",
@@ -3086,7 +3075,7 @@ export async function syncOutboundJobRelease(
     // A warehouse freeze isn't an unpaid customer balance. Keep paid time
     // stopped while operations resolves it, but do relock physical release.
     const financial = verdict.blockers.filter(b =>
-      !["ITEM_FROZEN_OR_BLOCKED","PACKING_INCOMPLETE","PREPAID_LABEL_REVIEW_REQUIRED"].includes(b.code));
+      !["ITEM_FROZEN_OR_BLOCKED","PACKING_INCOMPLETE","PREPAID_LABEL_REVIEW_REQUIRED","STORAGE_LEDGER_REVIEW_REQUIRED"].includes(b.code));
     // Only clocks individually restored from that paid history retain the
     // existing hold while finance resolves the missing pre-payment cycles.
     const storageOnly = financial.length>0 && financial.every(b=>b.code==="OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH" ||
