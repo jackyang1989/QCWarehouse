@@ -2482,7 +2482,7 @@ async function renderPDF(db:Pick<DB,"query">,org:string,snapshot:Snapshot,versio
   // Contents and bookmarks target the actual heading coordinates, including
   // when photographs or an amendment moved the next section to a new page.
   const titles = [...snapshot.sections.map((s,i) => {
-    const item = s.results[0]?.item;
+    const item = [...new Set(s.results.map(r=>r.item).filter(Boolean))].join(" / ");
     return `${String(i+1).padStart(2,"0")}  ${s.title}${item ? " · " + item : ""}`;
   }), "Scope & Exclusions (Not Inspected):"];
   const contents = titles.map((title,i) => {
@@ -2537,8 +2537,14 @@ async function renderPDF(db:Pick<DB,"query">,org:string,snapshot:Snapshot,versio
     }
     for(const r of s.results) {
       const circ=typeof r.derived_circumference==="number"?` (Circumference: ${r.derived_circumference} cm)`:"";
+      // State ± only for genuinely symmetric, point-bound frozen limits.
+      // Never infer a tolerance from member notes or round unequal bounds.
+      const symmetric=typeof r.target==="number" && typeof r.tolerance_min==="number" &&
+        typeof r.tolerance_max==="number" && r.unit && r.target>r.tolerance_min &&
+        r.tolerance_max-r.target===r.target-r.tolerance_min
+        ?` ±${r.tolerance_max-r.target} ${r.unit}`:"";
       const tolRange=(typeof r.tolerance_min==="number" || typeof r.tolerance_max==="number")
-        ?` [Target ${r.target??"-"} | Range ${r.tolerance_min??"-"}-${r.tolerance_max??"-"} ${r.unit??""}${typeof r.deviation==="number"?` | Dev ${r.deviation>0?"+":""}${r.deviation}`:""}]`
+        ?` [Target ${r.target??"-"}${symmetric} | Range ${r.tolerance_min??"-"}-${r.tolerance_max??"-"} ${r.unit??""}${typeof r.deviation==="number"?` | Dev ${r.deviation>0?"+":""}${r.deviation}`:""}]`
         :"";
       const tol=typeof r.within_tolerance==="boolean"?`${tolRange} [${r.within_tolerance?"Within stated tolerance":"Outside stated tolerance"}]`:"";
       const sev=r.severity?` [Severity: ${r.severity}]`:"";

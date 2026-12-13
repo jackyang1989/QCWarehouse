@@ -7724,7 +7724,9 @@ test("independent review remediation (NEW-001 to NEW-011) and 4-step Golden Samp
     category_id:topsCompareOffer.category_id,
     offer_id:topsCompareOffer.offer_id,
     quantity:2,
-    options:{size_mismatch_confirmed:true},
+    // Only a line rule carrying a real point code drives the frozen verdict;
+    // member-level dimension_mm metadata must not leak onto other checks.
+    options:{size_mismatch_confirmed:true,customer_tolerance:[{point_code:"chest_flat_cm",target:52.5,min:52,max:53,unit:"cm"}]},
     items:[
       {sample_code:"CMP-TOP-A",size_label:"M",color_declared:"Ivory",supplier_alias:"TopAtelier",garment_type:"tops",tolerances:{dimension_mm:5}},
       {sample_code:"CMP-TOP-B",size_label:"M",color_declared:"Ivory",supplier_alias:"TopAtelier",garment_type:"tops",tolerances:{dimension_mm:5}},
@@ -7855,6 +7857,9 @@ test("independent review remediation (NEW-001 to NEW-011) and 4-step Golden Samp
   assert.equal(chestRes0.attempts.length,2);
   assert.equal(chestRes0.attempts[0].typed_value,52.0);
   assert.equal(chestRes0.attempts[1].typed_value,52.4);
+  assert.deepEqual([chestRes0.target,chestRes0.tolerance_min,chestRes0.tolerance_max,chestRes0.unit],[52.5,52,53,"cm"]);
+  assert.equal(chestRes0.within_tolerance,true);
+  assert.ok(secCmp.results.every((r:{item_key:string;within_tolerance?:boolean})=>r.item_key==="chest_flat_cm" || r.within_tolerance===undefined));
   assert.ok(chestRes0.recorded_by && chestRes0.recorded_at);
 
   // Verify NEW-007: Approval blocked if typed_value or annotations[0].label still has Chinese even after reason_en is translated
@@ -7907,6 +7912,11 @@ test("independent review remediation (NEW-001 to NEW-011) and 4-step Golden Samp
   const rawPdf:Buffer=pdfDownload.pdf;
   assert.equal(rawPdf.subarray(0,5).toString(),"%PDF-");
 
+  if (process.env.QCW_CAPTURE_REPORT_FIXTURES==="1") {
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    mkdirSync(".next/qc-report-review",{recursive:true});
+    writeFileSync(".next/qc-report-review/legacy-comparison.pdf",rawPdf);
+  }
   // Inspect visible text through each embedded font's Unicode map. Decoding
   // raw WinAnsi bytes can falsely match unrelated compressed image streams.
   const allPdfText = (await extractPdfText(rawPdf)).replace(/\s+/gu," ");
@@ -7914,6 +7924,7 @@ test("independent review remediation (NEW-001 to NEW-011) and 4-step Golden Samp
   // 1) Special characters: middle dot \xb7 (·) and plus-minus \xb1 (±) preserved in PDF!
   assert.ok(allPdfText.includes("\xb7"),"PDF preserves middle dot (· / 0xB7)");
   assert.ok(allPdfText.includes("\xb15mm") || allPdfText.includes("\xb1"),"PDF preserves plus-minus (± / 0xB1) tolerance symbol");
+  assert.equal(allPdfText.match(/Target 52\.5 ±0\.5 cm \| Range 52-53 cm/gu)?.length,2,"Only the two bound chest results show the agreed tolerance");
   // 2) Measurement traceability: conditions, method, attempts #1/#2, inspector, and English annotation label
   assert.ok(allPdfText.includes("Garment laid flat"),"PDF includes measurement conditions");
   assert.ok(allPdfText.includes("Method:"),"PDF includes measurement method");
