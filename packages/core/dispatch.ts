@@ -530,6 +530,10 @@ export async function amendDispatchBatch(
   await requireCustomerActive(db,actor);
   const org=organization(actor);
   await lock(db,"org:"+org);
+  const job=(await db.query<{id:string; org_id:string; dispatch_batch_id:string; active_receivable_ids:string[]}>(
+    `SELECT id,org_id,dispatch_batch_id,active_receivable_ids FROM outbound_pick_pack_jobs
+       WHERE dispatch_batch_id=$1 AND org_id=$2 AND status NOT IN ('cancelled','superseded') FOR UPDATE`,
+    [id,org])).rows[0];
   const b=await one(db,"select * from dispatch_batches where id=$1 and org_id=$2 for update",[id,org]);
   revision(b.revision,input.revision);
   guard(["draft","confirmed","quoted","paid"].includes(b.state),"BATCH_UNAVAILABLE","This dispatch batch can no longer be amended.");
@@ -575,6 +579,16 @@ export async function amendDispatchBatch(
         guard(Boolean(input.destination.member_code?.trim()),"DESTINATION_INCOMPLETE","Provide your freight forwarder warehouse member code.",422);
       }
     }
+  }
+
+  if(job) {
+    guard(!members.some(m=>m.shipped),"SHIPMENT_ALREADY_HANDED_OVER","Cannot change a partly shipped packing job.",409);
+    guard(b.state!=="paid","DISPATCH_PAYMENT_IN_PROGRESS_OR_PAID","Resolve the settled dispatch before changing this request.",409);
+    const {amendCustomerPacking}=await import("./outbound-packing");
+    await amendCustomerPacking(db,actor,job,{
+      remove:[...removeSet],destination:nextDestination,snapshotId:nextSnapshotId,reason:input.reason,
+      cancelled:members.every(m=>removeSet.has(m.item_id)),
+    });
   }
 
   // Unpack any unshipped packed shipments if items or destination change

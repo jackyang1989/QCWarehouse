@@ -24,6 +24,7 @@ const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin
 
 const { handle } = await import("../packages/core/http");
 const { pool, transaction } = await import("../packages/db");
+const { runStorageAccrualAndReminderCycle } = await import("../packages/core/ordinary-storage");
 const { seedAuthoritativeChinaRegions } = await import("../packages/core/regions-seed");
 const { reconcileStripeSecondaryBillingWebhook } = await import("../packages/core/unified-receivables");
 const { localizeErrorCode } = await import("../packages/core/i18n/messages");
@@ -819,27 +820,24 @@ test("T65-3: Overdue storage accrual/obligation arising after pack settlement re
   await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 200);
 
   // Before handover completes, a new overdue storage accrual hits this remaining item -> blocks release with OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH!
+  // Controlled late import: a 4.5-day expired clock and its original rate,
+  // no pre-inserted charges. The release guard itself must catch up 5 cycles.
   const clockId = randomUUID();
-  const segId = randomUUID();
   await pool.query(
     `INSERT INTO storage_custody_clocks (
-       id, org_id, warehouse_item_id, order_id, clock_kind, status, locked_policy_snapshot, free_window_days, free_started_at, free_until_at, accrued_cycles, accrued_gross_cents
-     ) VALUES ($1,$2,$3,$4,'post_report_free','overdue_accruing','{"free_days":15}'::jsonb,15,now() - interval '20 days',now() - interval '5 days',5,250)`,
-    [clockId, custA.orgId, o3.itemIds[0], o3.orderId],
+       id,org_id,warehouse_item_id,order_id,clock_kind,status,locked_policy_snapshot,
+       free_window_days,free_started_at,free_until_at
+     ) VALUES ($1,$2,$3,$4,'post_report_free','free_active','{"free_days":15}'::jsonb,
+               15,now()-interval '19 days 12 hours',now()-interval '4 days 12 hours')`,
+    [clockId,custA.orgId,o3.itemIds[0],o3.orderId],
   );
   await pool.query(
     `INSERT INTO storage_billing_segments (
-       id, clock_id, org_id, warehouse_item_id, billing_mode, tier_code, unit_rate_cents, quantity_units, currency, effective_from, change_reason
-     ) VALUES ($1,$2,$3,$4,'per_item','standard_apparel',50,1,'USD',now() - interval '5 days','overdue_accrual_test')`,
-    [segId, clockId, custA.orgId, o3.itemIds[0]],
+       clock_id,org_id,warehouse_item_id,billing_mode,tier_code,unit_rate_cents,quantity_units,currency,effective_from,change_reason
+     ) VALUES ($1,$2,$3,'per_item','standard_apparel',50,1,'USD',now()-interval '19 days 12 hours','overdue_accrual_test')`,
+    [clockId,custA.orgId,o3.itemIds[0]],
   );
-  await pool.query(
-    `INSERT INTO storage_fee_accruals (
-       id, clock_id, segment_id, org_id, warehouse_item_id, accrual_period_key, entry_kind, cycle_index,
-       cycle_started_at, cycle_ended_at, billing_mode, tier_code, unit_rate_cents, quantity_units, amount_cents, currency
-     ) VALUES ($1,$2,$3,$4,$5,'2026-12-06:5','accrual',1,now() - interval '5 days',now(),'per_item','standard_apparel',50,1,250,'USD')`,
-    [randomUUID(), clockId, segId, custA.orgId, o3.itemIds[0]],
-  );
+  assert.equal((await pool.query("SELECT 1 FROM storage_fee_accruals WHERE clock_id=$1",[clockId])).rowCount,0);
 
   const errAccrual = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 409);
   assert.equal(errAccrual.body.error.code, "OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH");
@@ -857,6 +855,8 @@ test("T65-3: Overdue storage accrual/obligation arising after pack settlement re
 
   // Materializing the accrual creates an 'open' overdue_storage obligation and re-locks dispatch_batches -> 'quoted'
   const mat = await superAdmin.client.fetch(`/staff/billing/clocks/${clockId}/materialize-storage`, {}, "POST", 201);
+  assert.equal(mat.body.net_cents,250);
+  assert.equal(mat.body.accrual_count,5);
   const newOvId = String(mat.body.obligation.id);
   const errNewOb = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`, {}, "POST", 409);
   assert.equal(errNewOb.body.error.code, "UNPAID_NEW_OBLIGATIONS_BLOCK_DISPATCH");
@@ -1071,5 +1071,94 @@ test("T65-5: Cross-warehouse 403, cross-tenant 403, no-fake-zero guard & bilingu
     const zh = localizeErrorCode(code, "zh-CN");
     assert(en.length > 8 && en !== code, `Missing en-US localization for ${code}`);
     assert(zh.length > 6 && zh !== code, `Missing zh-CN localization for ${code}`);
+  }
+});
+
+test("T65-6: original clock → missed worker → quote storage once → consolidated settlement → no platform billing", async () => {
+  const order = await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:1,orderState:"report_ready",tag:"T6W"});
+  const [item] = order.itemIds;
+  const clock = (await whAdmin1.client.fetch(`/staff/warehouse/items/${item}/waiting-clock`,{
+    order_id:order.orderId,order_line_id:order.lineId,free_days_override:30,
+    reason:"Confirmed supplier waiting window",started_at:new Date(Date.now()-30.5*86400000).toISOString(),
+  },"POST",201)).body;
+  const packed = await consolidateAndPackCartons({customer:custA,itemGroups:[order.itemIds],itemCodes:order.itemCodes});
+  const storage = packed.quoteRes.receivables.filter((o:{purpose:string})=>o.purpose==="overdue_storage");
+  assert.equal(storage.length,1);
+  assert.equal(storage[0].amount_cents,25);
+  assert(!packed.quoteRes.job.active_receivable_ids.includes(storage[0].id));
+  const read = async () => (await pool.query("SELECT * FROM storage_custody_clocks WHERE id=$1",[clock.id])).rows[0];
+  const quoted = await read();
+  assert.equal(quoted.clock_kind,"customer_waiting");
+  assert.equal(quoted.status,"overdue_accruing");
+  assert.equal(quoted.free_window_days,30);
+  assert.equal(quoted.free_started_at.toISOString(),new Date(clock.free_started_at).toISOString());
+  assert.deepEqual(quoted.locked_policy_snapshot,clock.locked_policy_snapshot);
+  assert.equal(quoted.accrued_cycles,1);
+  assert.equal(quoted.accrued_gross_cents,25);
+  const storagePath = `/staff/billing/clocks/${clock.id}/materialize-storage`;
+  const repeat = await Promise.all([0,1].map(()=>superAdmin.client.fetch(storagePath,{},"POST",201)));
+  assert(repeat.every(r=>!r.body.created));
+  assert.equal((await pool.query("SELECT 1 FROM receivable_obligation_sources WHERE obligation_id=$1",[storage[0].id])).rowCount,1);
+  const stmt = await custA.client.fetch("/me/billing/statements",{obligation_ids:packed.receivableIds},"POST",201);
+  const check = await custA.client.fetch(`/me/billing/statements/${stmt.body.statement.id}/checkout`,{provider:"stripe"});
+  await deliverStripeBillingWebhook(check.body.intent.id,Number(stmt.body.statement.total_cents));
+  const paid = await read();
+  assert.equal(paid.status,"paused_platform");
+  assert(paid.paused_started_at);
+  await Promise.all([
+    transaction(db=>runStorageAccrualAndReminderCycle(db,{clockIds:[clock.id],asOf:new Date(Date.now()+60*86400000)})),
+    whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/verify-release`,{}),
+  ]);
+  assert.deepEqual(await read(),paid);
+  const batch = (await pool.query("SELECT * FROM dispatch_batches WHERE id=$1",[packed.dispatchBatchId])).rows[0];
+  assert.equal(batch.state,"paid");
+  const reject = await custA.client.fetch(`/dispatch-batches/${batch.id}/amend`,
+    {revision:batch.revision,remove_item_ids:[item],reason:"Cannot erase settled records"},"POST",409);
+  assert.equal(reject.body.error.code,"DISPATCH_PAYMENT_IN_PROGRESS_OR_PAID");
+  assert.deepEqual(await read(),paid);
+  const events = (await pool.query(`SELECT metadata->>'phase' AS phase FROM storage_clock_events
+     WHERE clock_id=$1 AND metadata->>'source'='outbound_dispatch' ORDER BY id`,[clock.id])).rows;
+  assert.deepEqual(events.map(e=>e.phase),["packing","customer","handover"]);
+});
+
+test("T65-7: customer withdrawal releases real item locks, preserves manual delay and reuses the exact remaining term", async () => {
+  const o = await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:2,orderState:"report_ready",tag:"T7W"});
+  const [a,b] = await Promise.all(o.itemIds.map(async item => (await whAdmin1.client.fetch(
+    `/staff/warehouse/items/${item}/waiting-clock`,{order_id:o.orderId,reason:"Customer waiting for supplier",
+      started_at:new Date(Date.now()-10*86400000).toISOString(),free_days_override:15},"POST",201)).body));
+  await whAdmin1.client.fetch(`/staff/storage/clocks/${b.id}/transition`,{action:"pause_platform_delay",reason:"Unrelated QA hold"});
+  const read = async (id:string) => (await pool.query("SELECT * FROM storage_custody_clocks WHERE id=$1",[id])).rows[0];
+  const before = await read(b.id);
+  const submit = async () => (await custA.client.fetch("/me/dispatch/consolidate",{
+    item_ids:o.itemIds,exit_channel:"to_forwarder",address_book_id:forwarderBookId,
+  },"POST",201)).body;
+  for (let i=0;i<2;i++) {
+    const plan = await submit();
+    const held = await read(a.id);
+    assert.equal(held.status,"paused_platform");
+    assert.deepEqual(await read(b.id),before);
+    const blocked = await whAdmin1.client.fetch(`/staff/storage/clocks/${a.id}/transition`,
+      {action:"resume_from_platform_pause",reason:"Must not bypass the active dispatch"},"POST",409);
+    assert.equal(blocked.body.error.code,"STORAGE_CLOCK_INVALID_STATE");
+    const run = await transaction(db=>runStorageAccrualAndReminderCycle(db,{
+      clockIds:[a.id,b.id],asOf:new Date(Date.now()+45*86400000),
+    }));
+    assert.equal(run.accrued_total_cents,0);
+    const path = `/dispatch-batches/${plan.dispatch_batch_id}/amend`;
+    const input = {revision:1,remove_item_ids:o.itemIds,reason:"Customer cancelled unquoted request"};
+    const key = randomUUID();
+    await custA.client.fetch(path,input,"POST",200,key);
+    await custA.client.fetch(path,input,"POST",200,key);
+    const resumed = await read(a.id);
+    assert.equal(resumed.status,"waiting_free");
+    assert.equal(resumed.free_started_at.toISOString(),new Date(a.free_started_at).toISOString());
+    assert.equal(resumed.free_window_days,15);
+    assert.equal(resumed.paused_started_at,null);
+    assert.deepEqual(await read(b.id),before);
+    const e = (await pool.query(`SELECT effective_at FROM storage_clock_events
+      WHERE clock_id=$1 AND metadata->>'batch_id'=$2 ORDER BY id`,[a.id,plan.dispatch_batch_id])).rows;
+    assert.equal(e.length,2);
+    assert.equal(resumed.free_until_at.getTime()-e[1].effective_at.getTime(),held.free_until_at.getTime()-e[0].effective_at.getTime());
+    assert.equal((await pool.query("SELECT status FROM outbound_pick_pack_jobs WHERE id=$1",[plan.job.id])).rows[0].status,"cancelled");
   }
 });

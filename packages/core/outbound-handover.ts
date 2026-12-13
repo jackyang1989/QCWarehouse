@@ -7,11 +7,11 @@ import {
 } from "./label-templates";
 import { computeEffectiveStaffPermissions, requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
-import { Problem, audit, event, guard, idempotent, one, revision, role, type Actor } from "./common";
+import { Problem, audit, event, guard, idempotent, lock, one, revision, role, type Actor } from "./common";
 import { validCarrier, waybill } from "./intake";
 import { correctStaffTracking } from "./logistics";
 import { approvedReturnRate, lockReturnStorageTerms, openReviewedReturnSegment } from "./ordinary-storage";
-import { evaluateOutboundJobReleaseEligibility } from "./outbound-packing";
+import { evaluateOutboundJobReleaseEligibility, syncOutboundJobRelease } from "./outbound-packing";
 import { recordPostClosureEventInternal } from "./post-closure-events";
 import { assertZonePurpose, requireSpace } from "./storage";
 
@@ -245,21 +245,11 @@ async function insertHandoverScanLog(
   );
 }
 
-async function relockBatchIfPaidAndIneligible(
-  db: DB,
-  verdict: Awaited<ReturnType<typeof evaluateOutboundJobReleaseEligibility>>,
-) {
-  if (!verdict.eligible && verdict.dispatch_batch_state === "paid") {
-    await db.query(
-      `UPDATE dispatch_batches SET state = 'quoted', revision = revision + 1 WHERE id = $1 AND state = 'paid'`,
-      [verdict.dispatch_batch_id],
-    );
-    await audit(db, null, "outbound_dispatch_relocked", "dispatch_batches", verdict.dispatch_batch_id, {
-      job_id: verdict.job_id,
-      blockers: verdict.blockers,
-    });
-    verdict.dispatch_batch_state = "quoted";
-  }
+function assertVerifiedLabelWaybill(info: Record<string,unknown> | null, carrier: string, tracking: string) {
+  if (!info) return;
+  guard(info.verified === true && String(info.carrier_code).trim().toLowerCase() === carrier &&
+      waybill(String(info.waybill_no)) === tracking,
+    "PREPAID_LABEL_REVIEW_REQUIRED","Scan the verified seller carrier and waybill for this carton.",409);
 }
 
 async function insertCarrierFreightCostEntry(
@@ -638,7 +628,7 @@ async function executeRegisterManualCartonWaybill(
   ).rows[0];
   guard(pre, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
   await assertWarehouseAccess(db, actor, pre.warehouse_id);
-  await lockKey(db, `org:${pre.org_id}`);
+  await lock(db, `org:${pre.org_id}`);
 
   const job = await one<{
     id: string;
@@ -699,9 +689,8 @@ async function executeRegisterManualCartonWaybill(
     };
   }
 
-  const eligibility = await evaluateOutboundJobReleaseEligibility(db, jobId, { lockRows: true });
+  const eligibility = await syncOutboundJobRelease(db, { job_id: jobId, org_id: job.org_id }, actor);
   if (!eligibility.eligible) {
-    await relockBatchIfPaidAndIneligible(db, eligibility);
     await insertHandoverScanLog(db, {
       jobId,
       batchId: job.dispatch_batch_id,
@@ -728,6 +717,7 @@ async function executeRegisterManualCartonWaybill(
   if (parsed.carrier_code && parsed.tracking_no) {
     carrierCode = await validCarrier(db, parsed.carrier_code);
     trackingNorm = waybill(parsed.tracking_no);
+    assertVerifiedLabelWaybill(job.prepaid_label_info,carrierCode,trackingNorm);
     await lockKey(db, `waybill:${trackingNorm}`);
 
     const activeTrackerConflict = (
@@ -939,7 +929,7 @@ export async function previewAndImportBatchWaybills(db: DB, actor: Actor, rawInp
       )
     ).rows;
     for (const o of candidateOrgRows) {
-      await lockKey(db, `org:${o.org_id}`);
+      await lock(db, `org:${o.org_id}`);
     }
   }
 
@@ -1104,7 +1094,7 @@ export async function cancelExternalCartonBooking(
   ).rows[0];
   guard(pre, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
   await assertWarehouseAccess(db, actor, pre.warehouse_id);
-  await lockKey(db, `org:${pre.org_id}`);
+  await lock(db, `org:${pre.org_id}`);
 
   const row = (
     await db.query<{
@@ -1214,7 +1204,7 @@ async function executeHandoverCartonByScan(
   ).rows[0];
   guard(pre, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
   await assertWarehouseAccess(db, actor, pre.warehouse_id);
-  await lockKey(db, `org:${pre.org_id}`);
+  await lock(db, `org:${pre.org_id}`);
 
   const job = await one<{
     id: string;
@@ -1223,6 +1213,7 @@ async function executeHandoverCartonByScan(
     warehouse_id: string;
     dispatch_batch_id: string;
     exit_channel: string;
+    prepaid_label_info: Record<string, unknown> | null;
     status: string;
   }>(db, `SELECT * FROM outbound_pick_pack_jobs WHERE id = $1 FOR UPDATE`, [jobId]);
   await lockKey(db, `batch:${job.dispatch_batch_id}`);
@@ -1334,9 +1325,8 @@ async function executeHandoverCartonByScan(
     };
   }
 
-  const eligibility = await evaluateOutboundJobReleaseEligibility(db, jobId, { lockRows: true });
+  const eligibility = await syncOutboundJobRelease(db, { job_id: jobId, org_id: job.org_id }, actor);
   if (!eligibility.eligible) {
-    await relockBatchIfPaidAndIneligible(db, eligibility);
     await insertHandoverScanLog(db, {
       jobId,
       batchId: batch.id,
@@ -1405,6 +1395,7 @@ async function executeHandoverCartonByScan(
   );
   const carrierCode = await validCarrier(db, resolvedCarrierRaw!);
   const trackingNorm = waybill(resolvedTrackingRaw!);
+  assertVerifiedLabelWaybill(job.prepaid_label_info,carrierCode,trackingNorm);
 
   if (
     existingDispatch?.tracking_norm &&
@@ -1655,15 +1646,21 @@ async function executeHandoverCartonByScan(
          WHERE clock_id = $1 AND effective_to IS NULL`,
         [liveClock.id, handedIso],
       );
-      await db.query(
-        `UPDATE storage_custody_clocks
+      const stopped = await one<{deadline: string}>(db,
+        `WITH hold AS (
+           SELECT id, CASE WHEN paused_started_at IS NULL THEN interval '0'
+                     ELSE greatest(interval '0',$2::timestamptz-paused_started_at) END AS delta
+             FROM storage_custody_clocks WHERE id=$1
+         ) UPDATE storage_custody_clocks sc
          SET status = 'dispatched_stopped',
+             free_until_at = free_until_at + delta,
+             accumulated_platform_paused_seconds = accumulated_platform_paused_seconds + floor(extract(epoch FROM delta))::bigint,
              paused_started_at = NULL,
              paused_responsibility = NULL,
              stopped_at = $2::timestamptz,
              stop_reason = $3,
              updated_at = now()
-         WHERE id = $1`,
+         FROM hold WHERE sc.id = hold.id RETURNING sc.free_until_at::text AS deadline`,
         [liveClock.id, handedIso, `outbound_carton_handover:${carton.carton_no}`],
       );
       await db.query(
@@ -1672,7 +1669,7 @@ async function executeHandoverCartonByScan(
            responsibility, effective_at, free_until_before, free_until_after, actor_id, reason
          ) VALUES (
            $1, $2, $3, 'stop_dispatched', $4, 'dispatched_stopped',
-           'system', $5::timestamptz, $6::timestamptz, $6::timestamptz, $7, $8
+           'system', $5::timestamptz, $6::timestamptz, $9::timestamptz, $7, $8
          )`,
         [
           liveClock.id,
@@ -1683,6 +1680,7 @@ async function executeHandoverCartonByScan(
           liveClock.free_until_at,
           actor.id,
           `Physical handover of carton ${carton.carton_no}`,
+          stopped.deadline,
         ],
       );
       stoppedClockIds.push(liveClock.id);
@@ -1908,7 +1906,7 @@ export async function recordCartonActualShippingCost(
   ).rows[0];
   guard(pre, "NOT_FOUND", `Pick-pack job '${jobId}' not found.`, 404);
   await assertWarehouseAccess(db, actor, pre.warehouse_id);
-  await lockKey(db, `org:${pre.org_id}`);
+  await lock(db, `org:${pre.org_id}`);
 
   const carton = (
     await db.query<{ id: string; carton_no: string; status: string }>(
@@ -2017,7 +2015,7 @@ export async function correctOutboundShipmentWaybill(
   if (meta.warehouse_id) {
     await assertWarehouseAccess(db, actor, meta.warehouse_id);
   }
-  await lockKey(db, `org:${meta.org_id}`);
+  await lock(db, `org:${meta.org_id}`);
 
   const corrected = await correctStaffTracking(
     db,
@@ -2086,7 +2084,7 @@ export async function receiveRejectedShipmentReturn(
   if (shMeta.warehouse_id) {
     await assertWarehouseAccess(db, actor, shMeta.warehouse_id);
   }
-  await lockKey(db, `org:${shMeta.org_id}`);
+  await lock(db, `org:${shMeta.org_id}`);
   await lockKey(db, `batch:${shMeta.batch_id}`);
 
   const sh = await one<{

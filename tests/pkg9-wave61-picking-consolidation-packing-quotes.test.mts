@@ -749,6 +749,8 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
   );
   await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/cartons/${cPre.body.carton.id}/seal`, {}, "POST", 200);
 
+  const notVerified = await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/formal-quote`,{},"POST",409);
+  assert.equal(notVerified.body.error.code,"PREPAID_LABEL_REVIEW_REQUIRED");
   // Staff verifies prepaid seller label
   const verifiedJob = await whAdmin1.client.fetch(
     `/staff/packing/jobs/${preJobId}/verify-prepaid-label`,
@@ -773,6 +775,31 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
   );
   assert.equal(preQuoted.body.receivables.length, 1);
   assert.equal(preQuoted.body.receivables[0].purpose, "packing_handling");
+
+  // Check the active pack binding at release too, including labels covering
+  // only carrier freight (independently billed handling remains due).
+  const verdict = () => whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/release-eligibility`);
+  assert.equal((await verdict()).body.blockers.some((b:{code:string})=>b.code==="PREPAID_LABEL_REVIEW_REQUIRED"),false);
+  await pool.query("UPDATE dispatch_quote_versions SET expires_at=now()-interval '1 minute' WHERE id=$1",
+    [preQuoted.body.quote.quote_id]);
+  assert((await verdict()).body.blockers.some((b:{code:string})=>b.code==="PREPAID_LABEL_REVIEW_REQUIRED"));
+  const reopened = await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/reopen-repack`,{
+    reason:"New box and destination require a fresh seller label decision",
+    new_destination:{recipient:"Seller",phone:"13800138061",address:"Confirmed new seller address"},
+  });
+  assert.equal(reopened.body.job.prepaid_label_info.verified,false);
+  const redone = await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/cartons`,{
+    carton_template_id:cartonTemplateId,item_ids:uninspOrd.itemIds,actual_weight_g:915,
+  },"POST",201);
+  await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/cartons/${redone.body.carton.id}/seal`,{});
+  const retired = await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/formal-quote`,{},"POST",409);
+  assert.equal(retired.body.error.code,"PREPAID_LABEL_REVIEW_REQUIRED");
+  await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/verify-prepaid-label`,{
+    verified:true,note:"Seller approved the new carton, physical label and current address",
+  });
+  const requote = await whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/formal-quote`,{},"POST",201);
+  assert.equal(requote.body.quote.carrier_freight_usd_cents,0);
+  assert.notEqual(requote.body.quote.quote_id,preQuoted.body.quote.quote_id);
 
   // MFA check on channel switch update + toggle customer_self_pickup ON
   await noMfaWhAdmin1.client.fetch(

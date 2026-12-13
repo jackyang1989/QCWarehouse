@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
-import { audit, guard, one, organization, uuid, type Actor } from "./common";
+import { audit, guard, lock, one, organization, uuid, type Actor } from "./common";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { requireStaffPermission } from "./rbac-admin";
 import { canonicalJson } from "./report-facts";
@@ -1041,6 +1041,115 @@ async function returnCanAccrue(db: DB, clockId: string, replacingManualQuote = f
                AND s.currency = p.rate_schedule->>'currency')))`, [clockId, replacingManualQuote])).rowCount);
 }
 
+// Clock identity is immutable. Observe it without a row lock, then follow
+// settlement's org -> warehouse item -> clock order before rereading the row.
+async function lockClockOwner(db: DB, clockId: string) {
+  const owner = (await db.query<{ org_id: string; warehouse_item_id: string }>(
+    "SELECT org_id, warehouse_item_id FROM storage_custody_clocks WHERE id=$1", [clockId],
+  )).rows[0];
+  if (!owner) return;
+  await lock(db, "org:" + owner.org_id);
+  await db.query("SELECT id FROM warehouse_items WHERE id=$1 FOR UPDATE", [owner.warehouse_item_id]);
+}
+
+type OutboundPhase = "packing" | "customer" | "handover";
+type OutboundMarker = { batch_id: string; phase: OutboundPhase; owns_pause: boolean };
+const lastOutboundMarker = `SELECT e.metadata FROM storage_clock_events e
+  WHERE e.clock_id=sc.id AND e.metadata->>'source'='outbound_dispatch' ORDER BY e.id DESC LIMIT 1`;
+const correctionOwnsPause = `EXISTS (SELECT 1 FROM report_correction_cases c
+  WHERE c.org_id=sc.org_id AND c.status NOT IN ('superseded','closed_with_limitations')
+    AND sc.id=ANY(c.paused_clock_ids))`;
+
+/**
+ * One authoritative instant per batch boundary. Catch up customer time before
+ * checking debts, never during platform holds. No reminder or nested release
+ * callback: the caller decides after seeing the committed-in-this-TX entries.
+ */
+export async function prepareOutboundStorage(
+  db: DB, orgId: string, batchId: string, itemIds?: string[],
+) {
+  await lock(db, "org:" + orgId);
+  const items = (await db.query<{ id: string }>(
+    `SELECT w.id FROM warehouse_items w JOIN dispatch_batch_items bi ON bi.item_id=w.id
+      WHERE bi.batch_id=$1 AND bi.org_id=$2 AND bi.released_at IS NULL
+        AND ($3::uuid[] IS NULL OR w.id=ANY($3))
+      ORDER BY w.id FOR UPDATE OF w`, [batchId,orgId,itemIds ?? null],
+  )).rows;
+  const clocks = (await db.query<{ id: string; org_id: string; status: string }>(
+    `SELECT id, org_id, status FROM storage_custody_clocks
+      WHERE warehouse_item_id=ANY($1::uuid[]) AND status NOT IN ('dispatched_stopped','cancelled_stopped')
+      ORDER BY id FOR UPDATE`, [items.map(i => i.id)],
+  )).rows;
+  guard(clocks.every(c => c.org_id === orgId), "STORAGE_CLOCK_INVALID_STATE", "Custody organization mismatch.", 409);
+  const at = (await one<{ at: Date }>(db, "SELECT clock_timestamp() AS at")).at;
+  const active = clocks.filter(c => c.status !== "paused_platform" && c.status !== "paused_manual_quote");
+  if (active.length) await runStorageCycle(db, { clockIds: active.map(c => c.id), asOf: at }, false);
+  return { at, batchId, orgId, clockIds: clocks.map(c => c.id), itemIds: items.map(i => i.id) };
+}
+
+/** A platform hold is a union, not a stack of free windows. Preserve an
+ * unrelated manual hold; otherwise the final owner credits the interval once. */
+export async function setOutboundStoragePhase(
+  db: DB, boundary: Awaited<ReturnType<typeof prepareOutboundStorage>>, phase: OutboundPhase, actorId: string | null,
+) {
+  const { at, batchId, orgId, clockIds } = boundary;
+  if (!clockIds.length) return;
+  const clocks = (await db.query<{
+    id: string; warehouse_item_id: string; status: string; free_until_at: string;
+    marker: OutboundMarker | null; correction: boolean;
+  }>(
+    `SELECT sc.id, sc.warehouse_item_id, sc.status, sc.free_until_at::text,
+            (${lastOutboundMarker}) AS marker, ${correctionOwnsPause} AS correction
+       FROM storage_custody_clocks sc WHERE sc.id=ANY($1::uuid[]) AND sc.org_id=$2
+       AND sc.status NOT IN ('dispatched_stopped','cancelled_stopped') ORDER BY sc.id FOR UPDATE OF sc`,
+    [clockIds, orgId],
+  )).rows;
+  for (const c of clocks) {
+    const previous = c.marker?.batch_id === batchId ? c.marker : null;
+    const held = previous && previous.phase !== "customer" && previous.owns_pause;
+    const paused = c.status === "paused_platform" || c.status === "paused_manual_quote";
+    const owns = phase !== "customer" && (!paused || (c.status === "paused_platform" && Boolean(held || c.correction)));
+    const enter = owns && !paused;
+    const leave = phase === "customer" && held && !c.correction && c.status === "paused_platform";
+    if (!enter && !leave && previous?.phase === phase && previous.owns_pause === owns) continue;
+    let next = c.status;
+    let deadline = c.free_until_at;
+    if (enter) {
+      next = "paused_platform";
+      await db.query(
+        `UPDATE storage_custody_clocks SET status='paused_platform', paused_started_at=$2,
+            paused_responsibility='platform', updated_at=clock_timestamp() WHERE id=$1`, [c.id,at],
+      );
+    } else if (leave) {
+      const after = await one<{ status: string; deadline: string }>(db,
+        `WITH hold AS (
+           SELECT id, greatest(interval '0',$2::timestamptz-paused_started_at) AS delta
+           FROM storage_custody_clocks WHERE id=$1 AND paused_started_at IS NOT NULL
+         ) UPDATE storage_custody_clocks sc
+            SET status=CASE WHEN $2>free_until_at+delta THEN 'overdue_accruing'
+                     WHEN clock_kind='customer_waiting' THEN 'waiting_free' ELSE 'free_active' END,
+                free_until_at=free_until_at+delta, last_accrued_cycle_end=last_accrued_cycle_end+delta,
+                accumulated_platform_paused_seconds=accumulated_platform_paused_seconds+floor(extract(epoch FROM delta))::bigint,
+                paused_started_at=NULL, paused_responsibility=NULL, updated_at=clock_timestamp()
+           FROM hold WHERE sc.id=hold.id RETURNING sc.status,sc.free_until_at::text AS deadline`, [c.id,at]);
+      next = after.status;
+      deadline = after.deadline;
+      await db.query("UPDATE warehouse_items SET storage_until=$2 WHERE id=$1", [c.warehouse_item_id,deadline]);
+    }
+    await db.query(
+      `INSERT INTO storage_clock_events
+        (clock_id,org_id,warehouse_item_id,event_type,previous_status,new_status,responsibility,
+         effective_at,free_until_before,free_until_after,actor_id,reason,metadata)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb)`,
+      [c.id,orgId,c.warehouse_item_id, enter ? "pause_platform_outbound" :
+        leave ? "customer_cancel_or_awaiting_payment" : "outbound_phase_changed",
+       c.status,next,next.startsWith("paused_") ? "platform" : "customer",
+       at,c.free_until_at,deadline,actorId,"Outbound dispatch: " + phase,
+       canonicalJson({ source:"outbound_dispatch", batch_id:batchId, phase, owns_pause:owns })],
+    );
+  }
+}
+
 export async function transitionStorageClockState(
   db: DB,
   actor: Actor,
@@ -1049,6 +1158,7 @@ export async function transitionStorageClockState(
 ) {
   await requireStaffPermission(db, actor, "storage.clock_manage");
   const input = transitionClockSchema.parse(rawInput ?? {});
+  await lockClockOwner(db, clockId);
   const clock = (
     await db.query<{
       id: string;
@@ -1072,6 +1182,17 @@ export async function transitionStorageClockState(
     409,
   );
 
+  const { marker, correction } = await one<{ marker: OutboundMarker | null; correction: boolean }>(
+    db, `SELECT (${lastOutboundMarker}) AS marker, ${correctionOwnsPause} AS correction
+         FROM storage_custody_clocks sc WHERE sc.id=$1`, [clock.id]);
+  const outbound = marker && marker.phase !== "customer";
+  // A generic transition cannot release an automatic hold, stop the clock
+  // ahead of an actual scan, or erase another still-active responsibility.
+  if (outbound || correction) {
+    guard(!input.action.startsWith("stop_") && input.action !== "customer_cancel_or_awaiting_payment" &&
+      !(input.action === "resume_from_platform_pause" && (correction || (marker?.owns_pause && clock.status === "paused_platform"))),
+      "STORAGE_CLOCK_INVALID_STATE", "Release the outstanding dispatch or correction hold first.", 409);
+  }
   if (input.action === "resolve_return_responsibility") return resolveReturnResponsibility(db, actor, clock, input);
   if (clock.clock_kind === "return_reintake" && !["stop_dispatched", "stop_cancelled"].includes(input.action)) {
     guard(await returnCanAccrue(db, clock.id), "RETURN_STORAGE_REVIEW_REQUIRED", "This return cannot resume customer billing.", 409);
@@ -1152,6 +1273,14 @@ export async function transitionStorageClockState(
     );
   }
 
+  const transfer = outbound && input.action === "resume_from_platform_pause";
+  if (transfer) {
+    nextStatus = "paused_platform";
+    pausedStartedAt = clock.paused_started_at;
+    pausedResp = "platform";
+    extraPlatformPauseSecs = 0;
+    newFreeUntil = clock.free_until_at;
+  }
   const updated = await one<Record<string, unknown>>(
     db,
     `UPDATE storage_custody_clocks
@@ -1203,7 +1332,8 @@ export async function transitionStorageClockState(
       newFreeUntil,
       actor.id,
       input.reason,
-      canonicalJson({ extra_platform_paused_seconds: extraPlatformPauseSecs }),
+      canonicalJson({ extra_platform_paused_seconds: extraPlatformPauseSecs,
+        ...(transfer ? { ...marker, source: "outbound_dispatch", owns_pause: true } : {}) }),
     ],
   );
 
@@ -1229,6 +1359,12 @@ export async function pauseOrResumeOrderStorageForPlatformRework(
   // Scope ownership must be visible to the next overlapping open or resolution
   // before it decides which clocks to resume. Unrelated pauses never transfer.
   if (correction) await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", ["correction-clocks:"+orderId]);
+  await db.query(
+    `SELECT w.id FROM warehouse_items w WHERE EXISTS (
+        SELECT 1 FROM order_line_item_links l JOIN order_lines ol ON ol.id=l.order_line_id
+         WHERE l.item_id=w.id AND l.unlinked_at IS NULL AND ol.order_id=$1)
+       AND ($2::uuid[] IS NULL OR w.id=ANY($2)) ORDER BY w.id FOR UPDATE`,
+    [orderId,correction?.itemIds ?? null]);
   const effectiveAt = new Date().toISOString();
   const effectiveMs = new Date(effectiveAt).getTime();
   const touchedIds: string[] = [];
@@ -1247,9 +1383,8 @@ export async function pauseOrResumeOrderStorageForPlatformRework(
          FROM storage_custody_clocks sc
          WHERE ($2::uuid[] is null or sc.warehouse_item_id=any($2))
            AND (sc.status IN ('free_active', 'waiting_free', 'overdue_accruing')
-             OR ($2::uuid[] is not null and sc.status='paused_platform' and exists (
-               select 1 from report_correction_cases c where c.order_id=$1 and c.org_id=sc.org_id
-                 and c.status not in ('superseded','closed_with_limitations') and sc.id=any(c.paused_clock_ids)
+             OR ($2::uuid[] is not null and sc.status='paused_platform' AND (
+               ${correctionOwnsPause} OR (${lastOutboundMarker})->>'owns_pause'='true'
              )))
            AND EXISTS (
              SELECT 1
@@ -1314,13 +1449,14 @@ export async function pauseOrResumeOrderStorageForPlatformRework(
       paused_started_at: string | null;
     }>(
       `SELECT id, org_id, warehouse_item_id, clock_kind, status, free_until_at, paused_started_at
-       FROM storage_custody_clocks
+       FROM storage_custody_clocks sc
        WHERE id = ANY($1::uuid[])
          AND status = 'paused_platform'
+         AND ((${lastOutboundMarker})->>'owns_pause') IS DISTINCT FROM 'true'
          AND ($2::uuid is null or not exists (
            select 1 from report_correction_cases c where c.id<>$2 and c.order_id=$3
              and c.status not in ('superseded','closed_with_limitations')
-             and storage_custody_clocks.id=any(c.paused_clock_ids)
+             and sc.id=any(c.paused_clock_ids)
          ))
        FOR UPDATE`,
       [targetClockIds,correction?.caseId??null,orderId],
@@ -1388,6 +1524,7 @@ export async function changeStorageBillingSegment(
 ) {
   await requireStaffPermission(db, actor, "storage.clock_manage");
   const input = changeBillingSegmentSchema.parse(rawInput ?? {});
+  await lockClockOwner(db, clockId);
   const mode = TIER_TO_MODE[input.tier_code];
   if (mode === "per_volume_cbm") {
     guard(
@@ -1528,39 +1665,49 @@ export async function runStorageAccrualAndReminderCycle(
   db: DB,
   opts?: { asOf?: Date; clockIds?: string[] },
 ) {
+  return runStorageCycle(db, opts, true);
+}
+
+// Never wait for a tenant while holding a clock: settlement locks the org
+// before checking a job and its items. Scheduled scans can skip busy tenants;
+// targeted and boundary accruals must reread the selected clocks under lock.
+async function runStorageCycle(db: DB, opts: { asOf?: Date; clockIds?: string[] } | undefined, syncJobs: boolean) {
   const asOf = opts?.asOf ?? new Date();
   const asOfMs = asOf.getTime();
   const DAY_MS = 86_400_000;
-
-  const clocks = (
-    await db.query<{
-      id: string;
-      org_id: string;
-      warehouse_item_id: string;
-      order_id: string | null;
-      status: string;
-      clock_kind: string;
-      locked_policy_snapshot: Record<string, unknown>;
-      free_until_at: Date;
-      accrued_cycles: number;
-      accrued_gross_cents: number;
-      disposal_review_flagged_at: Date | null;
-    }>(
-      opts?.clockIds?.length
-        ? `SELECT id, org_id, warehouse_item_id, order_id, clock_kind, status, locked_policy_snapshot,
-                  free_until_at, accrued_cycles, accrued_gross_cents, disposal_review_flagged_at
-           FROM storage_custody_clocks
-           WHERE id = ANY($1::uuid[]) AND status NOT IN ('dispatched_stopped', 'cancelled_stopped')
-           ORDER BY id FOR UPDATE`
-        : `SELECT id, org_id, warehouse_item_id, order_id, clock_kind, status, locked_policy_snapshot,
-                  free_until_at, accrued_cycles, accrued_gross_cents, disposal_review_flagged_at
-           FROM storage_custody_clocks
-           WHERE status NOT IN ('dispatched_stopped', 'cancelled_stopped', 'paused_platform', 'paused_manual_quote')
+  const targets = (await db.query<{ id: string; org_id: string; warehouse_item_id: string }>(
+    opts?.clockIds
+      ? `SELECT id, org_id, warehouse_item_id FROM storage_custody_clocks WHERE id=ANY($1::uuid[])`
+      : `SELECT id, org_id, warehouse_item_id FROM storage_custody_clocks
+           WHERE status IN ('free_active','waiting_free','overdue_accruing')
              AND free_until_at <= $1::timestamptz + interval '5 days'
-           ORDER BY COALESCE(last_accrued_cycle_end, free_until_at) ASC LIMIT 500 FOR UPDATE SKIP LOCKED`,
-      opts?.clockIds?.length ? [opts.clockIds] : [asOf.toISOString()],
-    )
-  ).rows;
+           ORDER BY COALESCE(last_accrued_cycle_end, free_until_at), id LIMIT 500`,
+    [opts?.clockIds ?? asOf.toISOString()],
+  )).rows;
+  const ready = new Set<string>();
+  for (const org of [...new Set(targets.map(c => c.org_id))].sort()) {
+    if (opts?.clockIds) await lock(db, "org:" + org);
+    else if (!(await one<{ ok: boolean }>(db,
+      "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS ok", ["org:" + org])).ok) continue;
+    ready.add(org);
+  }
+  const available = (await db.query<{ id: string }>(
+    `SELECT id FROM warehouse_items WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE ${opts?.clockIds ? "" : "SKIP LOCKED"}`,
+    [targets.filter(c => ready.has(c.org_id)).map(c => c.warehouse_item_id)],
+  )).rows;
+  const clocks = (await db.query<{
+    id: string; org_id: string; warehouse_item_id: string; order_id: string | null;
+    status: string; clock_kind: string; locked_policy_snapshot: Record<string, unknown>;
+    free_until_at: Date; accrued_cycles: number; accrued_gross_cents: number; disposal_review_flagged_at: Date | null;
+  }>(
+    `SELECT id, org_id, warehouse_item_id, order_id, clock_kind, status, locked_policy_snapshot,
+            free_until_at, accrued_cycles, accrued_gross_cents, disposal_review_flagged_at
+       FROM storage_custody_clocks
+       WHERE id=ANY($1::uuid[]) AND warehouse_item_id=ANY($2::uuid[])
+         AND status NOT IN ('dispatched_stopped', 'cancelled_stopped')
+       ORDER BY id FOR UPDATE ${opts?.clockIds ? "" : "SKIP LOCKED"}`,
+    [targets.map(c => c.id), available.map(w => w.id)],
+  )).rows;
 
   let accruedEntriesCreated = 0;
   let accruedTotalCents = 0;
@@ -1583,7 +1730,7 @@ export async function runStorageAccrualAndReminderCycle(
     // 1. Deduplicated reminders (before expiry, day 0, and overdue thresholds; pauses suppress overdue reminders)
     const reminderCandidates: Array<{ stageCode: string; reminderKey: string }> = [];
     const msUntilExpiry = freeUntilMs - asOfMs;
-    if (clock.status !== "paused_platform" && clock.status !== "paused_manual_quote") {
+    if (syncJobs && clock.status !== "paused_platform" && clock.status !== "paused_manual_quote") {
       if (msUntilExpiry > 0) {
         for (const d of beforeDays) {
           if (msUntilExpiry <= d * DAY_MS && (d === 5 || d === 3 || d === 1)) {
@@ -1675,15 +1822,29 @@ export async function runStorageAccrualAndReminderCycle(
     ).rows;
     if (segments.length === 0) continue;
 
-    let cycleIndex = 1;
+    // Undo completed pauses in reverse order for boundaries that happened
+    // BEFORE the hold. A missed cycle that started at the old rate cannot
+    // move onto a newer segment just because the deadline slid during rework.
+    const shifts = (await db.query<{ at: Date; delta_ms: string }>(
+      `SELECT effective_at AS at, extract(epoch FROM (free_until_after-free_until_before))*1000 AS delta_ms
+       FROM storage_clock_events WHERE clock_id=$1 AND free_until_after>free_until_before
+         AND previous_status IN ('paused_platform','paused_manual_quote')
+       ORDER BY id DESC`, [clock.id],
+    )).rows;
+    const wallTime = (ms: number) => shifts.reduce((t, p) =>
+      t < p.at.getTime() ? t - Number(p.delta_ms) : t, ms);
+
+    // The immutable cycle number, not the moving wall-clock deadline, is the cursor.
+    let cycleIndex = clock.accrued_cycles + 1;
     let clockAddedCents = 0;
     let lastCycleEndIso: string | null = null;
     let highestCycleIndex = clock.accrued_cycles;
 
     while (true) {
-      const cycleStartMs = freeUntilMs + (cycleIndex - 1) * DAY_MS;
-      const cycleEndMs = cycleStartMs + DAY_MS;
-      if (cycleStartMs >= asOfMs) break; // Charge every started 24h service cycle strictly after free_until_at
+      const serviceStart = freeUntilMs + (cycleIndex - 1) * DAY_MS;
+      if (serviceStart >= asOfMs) break;
+      const cycleStartMs = wallTime(serviceStart);
+      const cycleEndMs = wallTime(serviceStart + DAY_MS); // Charge every started 24h service cycle strictly after free_until_at
 
       // Find the segment covering cycleStartMs (falling back to latest segment started before cycleEndMs)
       const activeSeg =
@@ -1759,7 +1920,7 @@ export async function runStorageAccrualAndReminderCycle(
     }
   }
 
-  if (accruedItemIds.length > 0) {
+  if (syncJobs && accruedItemIds.length > 0) {
     const { syncOutboundDispatchBatchReleaseFromItems } = await import("./outbound-packing");
     await syncOutboundDispatchBatchReleaseFromItems(db, [...new Set(accruedItemIds)]);
   }
@@ -1782,6 +1943,7 @@ export async function applyStorageFeeWaiverOrReversal(
   await requireStaffPermission(db, actor, "storage.fee_waive");
   await requireStaffMfa(db, actor, sessionHash, 15);
   const input = waiveStorageFeeSchema.parse(rawInput ?? {});
+  await lockClockOwner(db, clockId);
 
   const clock = (
     await db.query<{
@@ -1875,6 +2037,8 @@ export async function applyStorageFeeWaiverOrReversal(
     amount_cents: input.amount_cents,
     entry_id: entry.id,
   });
+  const { syncOutboundDispatchBatchReleaseFromItems } = await import("./outbound-packing");
+  await syncOutboundDispatchBatchReleaseFromItems(db, [clock.warehouse_item_id]);
   return entry;
 }
 
@@ -1912,6 +2076,7 @@ export async function getOrderStorageSummaryForCustomer(
       free_started_at: string;
       free_until_at: string;
       accumulated_platform_paused_seconds: string;
+      paused_started_at: string | null;
       last_accrued_cycle_end: string | null;
       accrued_cycles: number;
       accrued_gross_cents: number;
@@ -1926,7 +2091,7 @@ export async function getOrderStorageSummaryForCustomer(
     }>(
       `SELECT c.id, c.warehouse_item_id, w.code AS item_code, c.clock_kind, c.status,
               c.policy_timezone, c.free_window_days, c.free_started_at, c.free_until_at,
-              c.accumulated_platform_paused_seconds, c.last_accrued_cycle_end,
+              c.accumulated_platform_paused_seconds, c.paused_started_at, c.last_accrued_cycle_end,
               c.accrued_cycles, c.accrued_gross_cents, c.waived_cents, c.outstanding_cents,
               c.locked_policy_snapshot,
               seg.billing_mode, seg.tier_code, seg.unit_rate_cents, seg.quantity_units, seg.currency
@@ -1960,7 +2125,7 @@ export async function getOrderStorageSummaryForCustomer(
     pending_reviews: await listPendingStorageReviews(db, orgId, ord.id, null),
     policy_summary: publicPolicy,
     items: clocks.map((c) => {
-      const remainingMs = new Date(c.free_until_at).getTime() - nowMs;
+      const remainingMs = new Date(c.free_until_at).getTime() - (c.paused_started_at ? new Date(c.paused_started_at).getTime() : nowMs);
       return {
         clock_id: c.id,
         item_id: c.warehouse_item_id,

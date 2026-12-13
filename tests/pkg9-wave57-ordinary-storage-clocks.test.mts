@@ -1081,3 +1081,38 @@ test("T57-5 (Audit Remediations · Overdue Waiting Switch, Uninspected Exclusion
     process.env.NODE_ENV = prevEnv;
   }
 });
+
+test("T57-6: a missed cycle keeps its pre-pause rate when a later segment starts during rework", async () => {
+  const id = randomUUID();
+  await pool.query(
+    `INSERT INTO warehouse_items (id,code,org_id,package_id,location_id,intake_batch_id,identity_state,
+        condition_state,custody_state,received_at,item_kind)
+     SELECT $1,$2,org_id,package_id,location_id,$3,'identified','good','stored',now(),'physical_unit'
+     FROM warehouse_items WHERE id=$4`, [id,"W57-"+id.slice(0,8),randomUUID(),histOrdItemId]);
+  const c = (await warehouseAdmin.client.fetch(`/staff/warehouse/items/${id}/waiting-clock`,
+    {reason:"Customer requested delayed intake",free_days_override:1},"POST",201)).body;
+  const day = 86400000;
+  const until = Date.parse(c.free_until_at);
+  const pause = new Date(until + 3600000);
+  const resume = new Date(pause.getTime() + 2 * day);
+  const url = `/staff/storage/clocks/${c.id}`;
+  await warehouseAdmin.client.fetch(url+"/transition",{
+    action:"pause_platform_delay",reason:"Inspection rework",effective_at:pause.toISOString(),
+  });
+  await financeStaff.client.fetch(url+"/segment",{
+    tier_code:"heavy_apparel",effective_from:new Date(pause.getTime()+day).toISOString(),reason:"Approved weight confirmation",
+  });
+  await warehouseAdmin.client.fetch(url+"/transition",{
+    action:"resume_from_platform_pause",reason:"Rework resolved",effective_at:resume.toISOString(),
+  });
+  const run = () => transaction(db => runStorageAccrualAndReminderCycle(db,{
+    clockIds:[c.id],asOf:new Date(resume.getTime()+day),
+  }));
+  const [a,b] = await Promise.all([run(),run()]);
+  assert.equal(a.accrued_total_cents+b.accrued_total_cents,65);
+  assert.equal(a.accrued_entries_created+b.accrued_entries_created,2);
+  const entries = (await pool.query("SELECT * FROM storage_fee_accruals WHERE clock_id=$1 ORDER BY cycle_index",[c.id])).rows;
+  assert.deepEqual(entries.map(e => [e.cycle_index,e.amount_cents,e.cycle_started_at.getTime()]),[
+    [1,25,until],[2,40,until+3*day],
+  ]);
+});

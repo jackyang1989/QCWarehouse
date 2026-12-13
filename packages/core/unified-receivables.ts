@@ -531,6 +531,14 @@ export async function createPlatformReworkZeroObligation(
 
 export async function materializeStorageObligationsForClock(db: DB, actor: Actor, clockId: string) {
   await requireStaffPermission(db, actor, "billing.obligations_manage");
+  // Same lock prefix as the worker, quote and scan. Another transaction may
+  // have materialized this exact ledger while we waited: select sources last.
+  const owner = (await db.query<{ org_id: string; warehouse_item_id: string }>(
+    "SELECT org_id, warehouse_item_id FROM storage_custody_clocks WHERE id=$1", [clockId],
+  )).rows[0];
+  guard(owner, "NOT_FOUND", "Storage clock not found.", 404);
+  await lock(db, "org:" + owner.org_id);
+  await db.query("SELECT id FROM warehouse_items WHERE id=$1 FOR UPDATE", [owner.warehouse_item_id]);
   const clock = (
     await db.query<{
       id: string;
@@ -579,6 +587,8 @@ export async function materializeStorageObligationsForClock(db: DB, actor: Actor
   }
 
   const currency = accruals[0]!.currency === "CNY" ? "CNY" : "USD";
+  guard(accruals.every(a => a.currency === currency), "STORAGE_CLOCK_INVALID_STATE",
+    "Storage entries with different currencies require separate review.", 409);
   const ob = await createReceivableObligation(db, actor, {
     org_id: clock.org_id,
     purpose: "overdue_storage",

@@ -740,8 +740,16 @@ test("T66-1 (SHP-02 / UX-W10): Manual CaiNiao copy sheet, payment unlock gate, b
   assert.equal((await pool.query(`SELECT 1 FROM shipments WHERE batch_id = $1`, [packed.dispatchBatchId])).rowCount, 0);
   const { rows: afterRegItems } = await pool.query(`SELECT custody_state FROM warehouse_items WHERE id = ANY($1::uuid[])`, [o1.itemIds]);
   assert(afterRegItems.every((r) => r.custody_state === "stored"));
-  const { rows: liveClocks } = await pool.query(`SELECT status FROM storage_custody_clocks WHERE warehouse_item_id = ANY($1::uuid[])`, [o1.itemIds]);
-  assert(liveClocks.every((c) => c.status === "free_active"));
+  const { rows: liveClocks } = await pool.query(
+    `SELECT id, warehouse_item_id, status, paused_started_at, stopped_at FROM storage_custody_clocks WHERE warehouse_item_id = ANY($1::uuid[])`,
+    [o1.itemIds]);
+  assert.equal(liveClocks.length,o1.itemIds.length);
+  assert(liveClocks.every((c) => c.status === "paused_platform" && c.paused_started_at && !c.stopped_at));
+  const whileBooked = await transaction(db => runStorageAccrualAndReminderCycle(db,{
+    clockIds:liveClocks.map(c => c.id),asOf:new Date(Date.now()+40*86400000),
+  }));
+  assert.equal(whileBooked.accrued_entries_created,0);
+  assert.equal(whileBooked.reminders_queued,0);
 
   // Add a real label, then verify cancellation never widens access to its historical original.
   const oldLabel=await createReadyMedia("label_photo",whAdmin1.userId);
@@ -795,6 +803,11 @@ test("T66-2 (SHP-03 / UX-W10): Per-carton scan handover, partial batch handover,
   });
   await payObligationsViaStripe(custA.client, packed.receivableIds);
 
+  const liveClocks = (await pool.query(
+    "SELECT id,warehouse_item_id,status,paused_started_at FROM storage_custody_clocks WHERE warehouse_item_id=ANY($1::uuid[])",
+    [o1.itemIds])).rows;
+  assert.equal(liveClocks.length,3);
+  assert(liveClocks.every(c=>c.status==="paused_platform"&&c.paused_started_at));
   const wbCarton1 = "ZTO66HAND001";
   const wbCarton2 = "YTO66HAND002";
   await whAdmin1.client.fetch(
@@ -876,13 +889,19 @@ test("T66-2 (SHP-03 / UX-W10): Per-carton scan handover, partial batch handover,
   assert.equal(byId.get(o1.itemIds[2]!), "stored");
 
   const { rows: clocksAfterHo1 } = await pool.query(
-    `SELECT warehouse_item_id, status, stopped_at FROM storage_custody_clocks WHERE warehouse_item_id = ANY($1::uuid[])`,
+    `SELECT warehouse_item_id, status, stopped_at, paused_started_at FROM storage_custody_clocks WHERE warehouse_item_id = ANY($1::uuid[])`,
     [o1.itemIds],
   );
   const clkMap = new Map(clocksAfterHo1.map((c) => [c.warehouse_item_id, c]));
   assert.equal(clkMap.get(o1.itemIds[0]!)?.status, "dispatched_stopped");
   assert.equal(clkMap.get(o1.itemIds[1]!)?.status, "dispatched_stopped");
-  assert.equal(clkMap.get(o1.itemIds[2]!)?.status, "free_active");
+  assert.equal(clkMap.get(o1.itemIds[2]!)?.status, "paused_platform");
+  assert.equal(clkMap.get(o1.itemIds[2]!)?.stopped_at,null);
+  assert.deepEqual(clkMap.get(o1.itemIds[2]!)?.paused_started_at,
+    liveClocks.find(c => c.warehouse_item_id === o1.itemIds[2])!.paused_started_at);
+  const stopEvents = (await pool.query(`SELECT warehouse_item_id FROM storage_clock_events
+    WHERE clock_id=ANY($1::uuid[]) AND event_type='stop_dispatched'`,[liveClocks.map(c => c.id)])).rows;
+  assert.deepEqual(stopEvents.map(e=>e.warehouse_item_id).sort(),o1.itemIds.slice(0,2).sort());
 
   // Reopen repack blocked once any carton is handed over
   await whAdmin1.client.fetch(
