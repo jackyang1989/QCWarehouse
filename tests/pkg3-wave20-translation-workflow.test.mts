@@ -38,6 +38,7 @@ let aiCallCount = 0;
 let failFields = new Set<string>();
 let failPrimary = false;
 let fallbackCalls = 0;
+let breakResponse: "primary" | "fallback" | "body" | "stall" | "malformed" | undefined;
 // One-shot actions after the isolated adapter has actually received a request.
 // The HTTP request itself, not a database status edit, marks the in-flight boundary.
 let duringCatalogCall: (()=>Promise<void>) | undefined;
@@ -71,6 +72,30 @@ const aiServer = createServer(async (req: IncomingMessage, res: ServerResponse) 
   if (shouldFailAll) {
     res.writeHead(500, { "content-type": "application/json", "x-request-id": "req_w20_500" });
     res.end(JSON.stringify({ error: { message: "Simulated provider failure for retry test" } }));
+    return;
+  }
+
+  // Read the entire POST first. These faults are after delivery, not local
+  // validation failures. Never fabricate a database outcome for the worker.
+  if (breakResponse === (fallback ? "fallback" : "primary")) {
+    res.destroy();
+    return;
+  }
+  if (breakResponse === "body" || breakResponse === "stall" || breakResponse === "malformed") {
+    res.writeHead(200, { "content-type": "application/json", "x-request-id": "req_w20_partial" });
+    if (breakResponse === "malformed") {
+      res.end("not JSON");
+    } else {
+      const stall = breakResponse === "stall";
+      res.write('{"choices":[', () => {
+        if (!stall) res.destroy();
+      });
+      if (stall) {
+        // Bound fixture lifetime even if the client fails to enforce its deadline.
+        const watchdog = setTimeout(() => res.destroy(), 5000);
+        res.on("close", () => clearTimeout(watchdog));
+      }
+    }
     return;
   }
 
@@ -1571,7 +1596,7 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
       output_micros_per_1k_tokens:600,rate_source:"official_schedule"},"POST",201);
     await admin1.fetch(modelApi+"/test",{target_locale:"en-US"});
     await admin2.fetch(modelApi+"/approve",{});
-    const route=(await admin1.fetch("/staff/admin/ai/routes",{...old,purpose_code:purpose,
+    const route=(await admin1.fetch("/staff/admin/ai/routes",{...old,purpose_code:purpose,timeout_ms:1500,
       fallback_instance_id:instance.id,fallback_model_id:model.id},"POST",201)).route;
     const review=(await admin1.fetch("/staff/admin/ai/evals/run",{
       purpose_code:purpose,route_version_id:route.id,candidates_by_case_code:{
@@ -1655,6 +1680,134 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
       assert.equal(aiCallCount,before+4); assert.equal(fallbackCalls,beforeFallback+1);
       assert.equal((await labelsFor(denied.id))[0].status,"failed");
     } finally {failPrimary=false;duringCatalogCall=undefined;}
+  });
+
+  const expectPendingCharge = async (jobId: string, fallback: boolean, code: string, requestId: string | null) => {
+    const rows = (await pool.query(`select v.id, v.status invocation, v.cost_status, v.cost_cents, v.usage_source, v.error_code,
+        v.provider_request_id, v.cache_hit, v.used_fallback_route, r.status, r.reserved_cents, r.settled_cents, r.settled_at
+      from ai_invocations v join ai_budget_reservations r on r.id=v.reservation_id
+      where v.logical_task_id=$1 and v.attempt_key=$2`, [jobId, `job:${jobId}:a1:${fallback ? "fallback" : "primary"}`])).rows;
+    assert.equal(rows.length, 1);
+    const charge = rows[0];
+    assert.equal(charge.cost_status, "unknown_pending");
+    assert.equal(charge.cost_cents, null);
+    assert.equal(charge.usage_source, "unknown");
+    assert.equal(charge.error_code, code);
+    assert.equal(charge.provider_request_id, requestId);
+    assert.equal(charge.cache_hit, false);
+    assert.equal(charge.used_fallback_route, fallback);
+    assert.equal(charge.status, "unknown_pending");
+    assert.ok(charge.reserved_cents > 0);
+    assert.equal(charge.settled_cents, null);
+    assert.equal(charge.settled_at, null);
+    if (code !== "AI_OUTPUT_MALFORMED") {
+      assert.equal(charge.invocation, code === "AI_TIMEOUT_UNKNOWN" ? "timeout_unknown" : "failed");
+      const audit = await pool.query(`select after from audit_events
+        where entity_type='ai_translation_jobs' and entity_id=$1 and action='category_translation_outcome_unknown'`, [jobId]);
+      assert.deepEqual(audit.rows.map(row => row.after), [{
+        attempt: 1, invocation_id: charge.id, error_code: code, used_fallback_route: fallback,
+      }]);
+    } else {
+      assert.equal(charge.invocation, "invalid_output");
+    }
+  };
+  await suite.test("T11b: a lost primary receipt holds the budget and requires an explicitly authorized retry", async () => {
+    const input = categoryInput("catalog-lost-receipt", "轻薄防风长外套");
+    const draft = await tplAdmin.fetch(names, input);
+    const jobId = (await labelsFor(draft.id))[0].ai_job_id;
+    const jobPath = `/staff/admin/ai/jobs/${jobId}`;
+    const before = aiCallCount, backups = fallbackCalls;
+    breakResponse = "primary";
+    try { while (await workOnce()) {} } finally { breakResponse = undefined; }
+    assert.equal(aiCallCount, before + 1);
+    assert.equal(fallbackCalls, backups);
+    const receipt = await jobReceipt(jobId);
+    assert.equal(receipt.status, "unknown_outcome");
+    assert.equal(receipt.last_error_code, "AI_NETWORK_ERROR");
+    assert.equal(receipt.provider_calls, 1);
+    assert.equal(receipt.calls, 1);
+    assert.equal(receipt.used_fallback_route, false);
+    assert.equal(receipt.candidate_text, null);
+    await expectPendingCharge(jobId, false, "AI_NETWORK_ERROR", null);
+    await expectSkip(draft.id, input.source_text);
+    for (const mode of ["auto_blur", "whole_form", "single_field", "force_retranslate"]) {
+      const auto = mode === "auto_blur" || mode === "whole_form";
+      const result = await tplAdmin.fetch(actions + "/request", { mode, entity_type: entity, entity_id: draft.id,
+        fields: [{ field_key: "display_name", source_text: input.source_text }] }, "POST", auto ? 200 : 409);
+      if (auto) assert.equal(result.queued, false);
+    }
+    await tplAdmin.fetch(jobPath + "/cancel", {}, "POST", 409);
+    for (const [client, confirm] of [[tplAdmin, true], [admin1, false]] as const) {
+      const denied = await client.fetch(jobPath + "/retry", { confirm_unknown_retry: confirm }, "POST", 409);
+      assert.equal(denied.error.code, "AI_UNKNOWN_OUTCOME_RETRY_REQUIRES_CONFIRMATION");
+    }
+    while (await workOnce()) {}
+    assert.equal(aiCallCount, before + 1);
+    assert.equal((await jobReceipt(jobId)).status, "unknown_outcome");
+    const confirmRetry = () => admin1.fetch(jobPath + "/retry", { confirm_unknown_retry: true });
+    await race(confirmRetry(), confirmRetry());
+    while (await workOnce()) {}
+    assert.equal(aiCallCount, before + 2);
+    assert.equal(fallbackCalls, backups);
+    assert.equal((await jobReceipt(jobId)).provider_calls, 2);
+    assert.equal((await labelsFor(draft.id))[0].translated_text, "Translated " + input.source_text);
+    // A later success is not billing evidence for the first attempt.
+    await expectPendingCharge(jobId, false, "AI_NETWORK_ERROR", null);
+  });
+
+  await suite.test("T11c: fallback transport loss does not permit an ordinary batch retry", async () => {
+    const input = categoryInput("catalog-lost-backup", "针织羊绒套衫", false);
+    const draft = await tplAdmin.fetch(names, input);
+    const batch = await categoryBatch(tplAdmin, draft.id, input.source_text);
+    const jobId = batch.items[0].ai_job_id;
+    const before = aiCallCount, backups = fallbackCalls;
+    failPrimary = true;
+    breakResponse = "fallback";
+    try { while (await workOnce()) {} } finally { failPrimary = false; breakResponse = undefined; }
+    const receipt = await jobReceipt(jobId);
+    assert.equal(receipt.status, "unknown_outcome");
+    assert.equal(receipt.last_error_code, "AI_NETWORK_ERROR");
+    assert.equal(receipt.provider_calls, 2);
+    assert.equal(receipt.calls, 2);
+    assert.equal(receipt.used_fallback_route, true);
+    assert.equal(receipt.candidate_text, null);
+    await expectPendingCharge(jobId, true, "AI_NETWORK_ERROR", null);
+    const batchPath = `${actions}/batches/${batch.batch.id}`;
+    assert.equal((await reviewer.fetch(batchPath)).items[0].error_code, "AI_NETWORK_ERROR");
+    await tplAdmin.fetch(batchPath + "/retry-failed", {}, "POST", 409);
+    await expectSkip(draft.id, input.source_text);
+    // No retry is also a valid decision: the manual route stays open without
+    // cancelling the sent attempt or erasing its outstanding charge.
+    await tplAdmin.fetch(editor, manual(draft.id, 1, input.source_text, "Cashmere pullovers"), "POST", 201);
+    await admin1.fetch(`/staff/admin/ai/jobs/${jobId}/retry`, { confirm_unknown_retry: true }, "POST", 409);
+    while (await workOnce()) {}
+    assert.equal((await labelsFor(draft.id))[0].translated_text, "Cashmere pullovers");
+    assert.equal((await jobReceipt(jobId)).status, "unknown_outcome");
+    await expectPendingCharge(jobId, true, "AI_NETWORK_ERROR", null);
+    assert.equal(aiCallCount, before + 2);
+    assert.equal(fallbackCalls, backups + 1);
+  });
+
+  await suite.test("T11d: interrupted or stalled 2xx bodies differ from a complete invalid reply; all keep unreported usage pending", async () => {
+    const before = aiCallCount, backups = fallbackCalls;
+    for (const [fault, text, code] of [
+      ["body", "翻领牛仔衬衫", "AI_NETWORK_ERROR"],
+      ["stall", "拼色滑雪外套", "AI_TIMEOUT_UNKNOWN"],
+      ["malformed", "细条纹长裤", "AI_OUTPUT_MALFORMED"],
+    ] as const) {
+      const draft = await tplAdmin.fetch(names, categoryInput("catalog-response-" + fault, text));
+      const jobId = (await labelsFor(draft.id))[0].ai_job_id;
+      breakResponse = fault;
+      try { while (await workOnce()) {} } finally { breakResponse = undefined; }
+      const receipt = await jobReceipt(jobId);
+      assert.equal(receipt.last_error_code, code);
+      assert.equal(receipt.status, fault === "malformed" ? "failed" : "unknown_outcome");
+      assert.equal(receipt.provider_calls, 1);
+      assert.equal(receipt.candidate_text, null);
+      await expectPendingCharge(jobId, false, code, "req_w20_partial");
+    }
+    assert.equal(aiCallCount, before + 3);
+    assert.equal(fallbackCalls, backups);
   });
 
   await suite.test("T12: retaining general translation access after catalog role loss and retiring the prompt both fail closed",async()=>{

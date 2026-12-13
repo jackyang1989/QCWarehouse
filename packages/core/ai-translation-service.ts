@@ -1020,6 +1020,19 @@ export async function enqueueTranslationJob(
     return { job: existingJob, items, deduplicated: true };
   }
 
+  if (input.entity_type === categoryLabelEntity) {
+    // A category draft is a single immutable source. Its lock is held above.
+    // A fresh key (single-field/forced translation included) must not bypass
+    // the original attempt's confirmation or race an outstanding send.
+    const pending = await db.query(
+      `select 1 from ai_translation_jobs where entity_type=$1 and entity_id=$2
+        and tenant_scope_key=$3 and target_locale=$4
+        and status in ('queued','running','retry_wait','unknown_outcome') limit 1`,
+      [categoryLabelEntity, input.entity_id, tenantScopeKey, tgtLoc],
+    );
+    guard(!pending.rowCount, "RECORD_CONFLICT", "Resolve the outstanding catalog translation before starting another.", 409);
+  }
+
   const route = (
     await db.query<Record<string, any>>(
       "select * from ai_purpose_routes where purpose_code = $1 and status = 'published' limit 1",
@@ -1800,8 +1813,15 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     });
   }
 
+  // After dispatch, a broken connection is not evidence of a rejection.
+  // The adapter retains the transport error (not a fictitious timeout).
+  const outcomeUnknown = (result: typeof callResult) =>
+    result.status === "timeout_unknown" ||
+    (catalogSends > 0 && (result.errorCode === "AI_NETWORK_ERROR" || result.errorCode === "AI_EXECUTION_ERROR"));
+
   const isTransientPrimaryFailure =
     !callResult.ok &&
+    !outcomeUnknown(callResult) &&
     callResult.status === "failed" &&
     ["AI_PROVIDER_ERROR", "AI_RATE_OR_QUOTA_LIMITED", "AI_NETWORK_ERROR"].includes(
       callResult.errorCode ?? "",
@@ -1919,8 +1939,11 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
     const receipt=job.entity_type===categoryLabelEntity
       ? await lockCatalogExecution(db,job,attemptNum,workerOwner,prep.leaseToken,uncachedItems)
       : null;
-    const isTimeoutUnknown = callResult.status === "timeout_unknown";
-    const costInfo = isTimeoutUnknown
+    const unknown = outcomeUnknown(callResult);
+    // A complete but invalid/refused answer is a known output failure, not
+    // proof of zero usage. Keep an unpriced response available to finance.
+    const unreportedUsage = catalogSends > 0 && callResult.status !== "failed" && callResult.usageSource === "unknown";
+    const costInfo = unknown || unreportedUsage
       ? { costCents: null, costStatus: "unknown_pending" as const, currency: usedEndpoint.rate?.currency ?? "USD" }
       : callResult.ok || callResult.inputTokens !== null
         ? computeActualCostFromUsage({
@@ -1932,10 +1955,11 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
           })
         : { costCents: 0, costStatus: "cache_zero" as const, currency: usedEndpoint.rate?.currency ?? "USD" };
 
-    if (isTimeoutUnknown || (callResult.ok && costInfo.costStatus === "unknown_pending")) {
+    if (costInfo.costStatus === "unknown_pending" && (catalogSends > 0 || callResult.ok || unknown)) {
       await db.query(
-        "update ai_budget_reservations set status = 'unknown_pending', settled_at = now() where id = $1",
-        [usedReservationId],
+        `update ai_budget_reservations set status = 'unknown_pending',
+           settled_at = case when $2 then null else now() end where id = $1`,
+        [usedReservationId, catalogSends > 0],
       );
     } else if (costInfo.costCents !== null && costInfo.costCents > 0) {
       await db.query(
@@ -2026,15 +2050,20 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
           [it.id, inv.id, JSON.stringify([{ code: callResult.errorCode ?? "AI_CALL_FAILED", message: callResult.errorSummary ?? "Call failed." }])],
         );
       }
-      const nextJobStatus = isTimeoutUnknown ? "unknown_outcome" : "failed";
+      const nextJobStatus = unknown ? "unknown_outcome" : "failed";
       await db.query(
         `update ai_translation_jobs
          set status = $2, used_fallback_route = $3, cache_hits = cache_hits + $4, provider_calls = provider_calls + $5,
              last_error_code = $6, last_error_summary = $7, lease_token = null, lease_owner = null,
-             completed_at = now(), updated_at = now()
+             lease_expires_at = null, completed_at = now(), updated_at = now()
          where id = $1`,
         [job.id, nextJobStatus, usedFallback, cacheHits, attemptedProviderCalls, callResult.errorCode, callResult.errorSummary],
       );
+      if (catalogSends > 0 && unknown) {
+        await audit(db, null, "category_translation_outcome_unknown", "ai_translation_jobs", job.id, {
+          attempt: attemptNum, invocation_id: inv.id, error_code: callResult.errorCode, used_fallback_route: usedFallback,
+        });
+      }
       await syncCompletedTranslationJobToDynamicFields(db, job.id);
     if (job.entity_type === "order_inspection_instructions") {
       const { syncCompletedInstructionTranslationJob } = await import("./order-instructions");
@@ -2207,13 +2236,16 @@ export async function getTranslationJobDetail(db: DB, actor: Actor, jobId: strin
 export async function cancelTranslationJob(db: DB, actor: Actor, jobId: string) {
   role(actor, "super_admin", "support", "template_admin", "reviewer");
   await guardCatalogJob(db,actor,jobId,true);
-  const job = await one<{ id: string; status: string }>(
+  const job = await one<{ id: string; status: string; entity_type: string }>(
     db,
-    "select id, status from ai_translation_jobs where id = $1 for update",
+    "select id, status, entity_type from ai_translation_jobs where id = $1 for update",
     [jobId],
   );
+  // Cancelling a sent, unresolved attempt would free the slot for automatic
+  // re-dispatch without confirmation. Manual translation remains available.
   guard(
-    ["queued", "retry_wait", "failed", "unknown_outcome"].includes(job.status),
+    ["queued", "retry_wait", "failed"].includes(job.status) ||
+      (job.status === "unknown_outcome" && job.entity_type !== categoryLabelEntity),
     "RECORD_CONFLICT",
     `Job in status '${job.status}' cannot be cancelled.`,
     409,

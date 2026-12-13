@@ -188,7 +188,7 @@ async function safeAiFetch(
   init: RequestInit,
   timeoutMs: number,
   bodyObject?: Record<string, unknown>,
-  beforeSend?: () => Promise<boolean>,
+  guarded?: { beforeSend: () => Promise<boolean>; read: (res: Response) => Promise<void> },
 ): Promise<Response> {
   const parsedBase = await assertSafeAiBaseUrlDns(baseUrl, adapterType);
   const normalizedBase = parsedBase.toString().replace(/\/+$/, "");
@@ -201,9 +201,9 @@ async function safeAiFetch(
 
   // DNS and payload validation may yield. Check scoped, asynchronous work
   // at the last controllable point, before starting the provider timeout.
-  if (beforeSend) {
+  if (guarded) {
     let allowed: boolean;
-    try { allowed = await beforeSend(); }
+    try { allowed = await guarded.beforeSend(); }
     catch { throw new Problem("AI_DISPATCH_CHECK_FAILED", "Could not confirm permission to send this request.",503); }
     if (!allowed) throw new Problem("AI_DISPATCH_STOPPED", "The queued request is no longer authorized.",409);
   }
@@ -223,15 +223,19 @@ async function safeAiFetch(
         422,
       );
     }
+    // fetch resolves on headers. For a guarded dispatch its one deadline
+    // must cover receipt of the body too, not just the connection.
+    if (guarded) await guarded.read(res);
     return res;
   } catch (err) {
     if (err instanceof Problem) throw err;
-    if (err instanceof Error && err.name === "AbortError") {
+    if (ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
       throw new Problem("AI_TIMEOUT_UNKNOWN", "AI provider request timed out; outcome unknown.", 504);
     }
     throw new Problem(
       "AI_NETWORK_ERROR",
-      `AI provider connection error: ${err instanceof Error ? err.message : "network error"}`,
+      guarded ? "AI provider connection interrupted; outcome unknown."
+        : `AI provider connection error: ${err instanceof Error ? err.message : "network error"}`,
       502,
     );
   } finally {
@@ -506,6 +510,23 @@ export async function executeStructuredTranslationCall(
             : {}),
       };
 
+  let reqId: string | null = null;
+  const reply: { payload: Record<string, any> | null; errorText: string } = { payload: null, errorText: "" };
+  const read = async (res: Response) => {
+    reqId = res.headers.get("x-request-id");
+    if (!res.ok) {
+      // A definite HTTP rejection is already known, even if its detail is unavailable.
+      reply.errorText = await res.text().catch(() => "");
+      return;
+    }
+    try {
+      reply.payload = await res.json();
+    } catch (error) {
+      // A complete non-JSON reply is an output error; losing the stream is not.
+      if (params.beforeSend && !(error instanceof SyntaxError)) throw error;
+    }
+  };
+
   try {
     const res = await safeAiFetch(
       cfg.baseUrl,
@@ -518,14 +539,13 @@ export async function executeStructuredTranslationCall(
       },
       cfg.timeoutMs,
       bodyObj,
-      params.beforeSend,
+      params.beforeSend ? { beforeSend: params.beforeSend, read } : undefined,
     );
     const durationMs = Date.now() - started;
-    const reqId = res.headers.get("x-request-id");
+    if (!params.beforeSend) await read(res);
 
     if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      const cls = classifyHttpFailure(res.status, errText);
+      const cls = classifyHttpFailure(res.status, reply.errorText);
       return {
         ok: false,
         status: "failed",
@@ -542,7 +562,7 @@ export async function executeStructuredTranslationCall(
       };
     }
 
-    const payload = (await res.json().catch(() => null)) as Record<string, any> | null;
+    const { payload } = reply;
     if (!payload) {
       return {
         ok: false,
@@ -732,7 +752,7 @@ export async function executeStructuredTranslationCall(
           status: "timeout_unknown",
           errorCode: "AI_TIMEOUT_UNKNOWN",
           errorSummary: err.message,
-          providerRequestId: null,
+          providerRequestId: reqId,
           observedModelSnapshot: null,
           items: [],
           inputTokens: null,
@@ -747,7 +767,7 @@ export async function executeStructuredTranslationCall(
         status: err.code.startsWith("AI_OUTPUT_") ? "invalid_output" : "failed",
         errorCode: err.code,
         errorSummary: err.message,
-        providerRequestId: null,
+        providerRequestId: reqId,
         observedModelSnapshot: null,
         items: [],
         inputTokens: null,
@@ -761,8 +781,9 @@ export async function executeStructuredTranslationCall(
       ok: false,
       status: "failed",
       errorCode: "AI_EXECUTION_ERROR",
-      errorSummary: err instanceof Error ? err.message : "AI call failed.",
-      providerRequestId: null,
+      errorSummary: params.beforeSend ? "Could not verify the provider response; outcome unknown."
+        : err instanceof Error ? err.message : "AI call failed.",
+      providerRequestId: reqId,
       observedModelSnapshot: null,
       items: [],
       inputTokens: null,
