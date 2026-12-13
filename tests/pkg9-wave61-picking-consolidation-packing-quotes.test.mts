@@ -843,6 +843,9 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
   assert.equal(customerQuote.body.unified_dispatch_billing,true);
   assert.equal(orderQuote.body.unified_dispatch_billing,true);
   assert.equal(customerOrder.body.quotes.find((quote:{id:string})=>quote.id===prepaidQuoteId)?.unified_dispatch_billing,true);
+  const lockedInstruction=customerOrder.body.items.find((item:{item_id:string})=>item.item_id===uninspOrd.itemIds[0])?.instruction;
+  assert.equal(lockedInstruction?.state,"requested");
+  assert.equal(lockedInstruction?.can_cancel,false);
   for (const quote of [customerQuote.body,orderQuote.body,batchQuote,shipmentQuote]) {
     assert.equal(quote.id,prepaidQuoteId);
     assert.equal(quote.snapshot.billing_mode,"prepaid_seller_label");

@@ -5264,6 +5264,9 @@ test("TASK-086..100 & TASK-160: per-item dispositions, shipping rates & calculat
     terms_version_id:termsId,
   },"POST",201);
   assert.ok(retainDisp.id);
+  const instructionOf = async (orderId:string,itemId:string) =>
+    (await c.fetch(`/orders/${orderId}`)).items.find((row:{item_id:string})=>row.item_id===itemId)?.instruction;
+  assert.equal((await instructionOf(o1.id,item1B))?.can_cancel,true,"An unbatched retain request remains cancellable");
 
   // Duplicate active disposition on item1B is rejected with 409 ITEM_RESERVED
   const dupDisp=await c.fetch(`/orders/${o1.id}/dispositions`,{
@@ -5302,8 +5305,10 @@ test("TASK-086..100 & TASK-160: per-item dispositions, shipping rates & calculat
   },"POST",201);
 
   const batch=await c.fetch("/dispatch-batches",{disposition_ids:[disp1A.id,disp2A.id,dispZero.id]},"POST",201);
+  assert.equal((await instructionOf(o1.id,item1A))?.can_cancel,true,"A draft batch must not hide a valid cancellation");
   const confirmedBatch=await c.fetch(`/dispatch-batches/${batch.batch_id}/confirm`,{revision:batch.revision});
   assert.equal(confirmedBatch.revision,batch.revision+1);
+  assert.equal((await instructionOf(o1.id,item1A))?.can_cancel,false,"A confirmed batch can no longer be cancelled by item");
 
   // Attempting to cancel a disposition locked in a confirmed batch is rejected with 409 BATCH_LOCKED
   const lockedCancelErr=await c.fetch(`/me/dispositions/${disp1A.id}/cancel`,{},"POST",409);

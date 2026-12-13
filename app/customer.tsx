@@ -3157,9 +3157,9 @@ function OrderHandling({
         {item.instruction?<><Tag>{label(item.instruction.action)}</Tag>{!storage&&!item.handling_hold&&item.instruction.awaiting_batch&&
           <label className="small"><input type="checkbox" checked={selection.includes(item.instruction.id)} onChange={e=>
             setSelected(current=>e.target.checked?[...current,item.instruction.id]:current.filter(id=>id!==item.instruction.id))}/> Select for shipping</label>}
-          {item.instruction.state==="requested"&&<Action key={item.instruction.id} idempotent onSettled={onSave} run={async key=>{
+          {item.instruction.can_cancel===true&&<Action key={item.instruction.id} idempotent onSettled={onSave} run={async key=>{
             await request("/me/dispositions/"+item.instruction.id+"/cancel","POST",{},key);
-          }}>Cancel</Action>}</>:!item.handling_hold?"—":null}</div>,
+          }}>{locale==="zh-CN"?"撤回申请":"Cancel"}</Action>}</>:!item.handling_hold?"—":null}</div>,
       ])} empty="No warehouse items are linked to this inspection."/>
       {!storage&&selection.length>0&&<Action primary run={async()=>{
         let batch:Row|undefined;

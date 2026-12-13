@@ -682,7 +682,10 @@ export async function orderDetail(db:DB,actor:Actor,id:string) {
     ${customerItemHandlingHoldSql} handling_hold,
     (select max(p.ends_at) from storage_periods p where p.item_id=w.id) paid_storage_until,
     (select jsonb_build_object('id',d.id,'action',d.action,'state',d.state,
-      'awaiting_batch',d.action<>'retain' and not exists(select 1 from dispatch_batch_items bi where bi.disposition_id=d.id and bi.released_at is null))
+      'awaiting_batch',d.action<>'retain' and not exists(select 1 from dispatch_batch_items bi where bi.disposition_id=d.id and bi.released_at is null),
+      'can_cancel',d.state='requested' and not exists(
+        select 1 from dispatch_batch_items bi join dispatch_batches b on b.id=bi.batch_id and b.org_id=bi.org_id
+        where bi.disposition_id=d.id and bi.org_id=d.org_id and bi.released_at is null and b.state<>'draft'))
       from disposition_requests d where d.item_id=w.id and d.org_id=w.org_id and d.state not in ('completed','cancelled')) instruction
     from order_lines l join service_offers so on so.id=l.offer_id join service_types st on st.id=so.service_type_id
     left join expected_items e on e.order_line_id=l.id and e.in_scope
