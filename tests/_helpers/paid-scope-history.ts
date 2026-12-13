@@ -30,12 +30,13 @@ export async function exercisePaidScopeHistory({newClient,customerB,tShirtId,adm
     point_ids:shirt.measurement_point_options.slice(-3).map((p:any)=>p.point_id)};
   const operator = (await pool.query("SELECT user_id FROM user_emails WHERE normalized_email='inspector@qcw.test'")).rows[0];
 
-  async function historical(kind:"complete"|"partial"|"absent"|"conflict") {
+  async function historical(kind:"complete"|"partial"|"absent"|"conflict",siblings=false) {
+    const quantity=siblings?2:1;
     const {body:{cart}}=await customer.fetch("/me/commerce/carts",{},"POST",201);
     const {body:{service_group:group}}=await customer.fetch(`/me/commerce/carts/${cart.id}/service-groups`,{
       service_type:"inspection",catalog_product_type_id:tShirtId,preset:"custom",
-      expected_inbound_qty:1,purchased_base_inspection_qty:1,
-      module_coverages:[{module_code:"M02",coverage_qty:1,overlap_mode:"allow_overlap",
+      expected_inbound_qty:quantity,purchased_base_inspection_qty:quantity,
+      module_coverages:[{module_code:"M02",coverage_qty:quantity,overlap_mode:"allow_overlap",
         pricing_snapshot:{option_code:"points_3",measurement_selection:selection}}],
     },"POST",201);
     const {body:payment}=await customer.fetch(`/cart/${cart.id}/pay`,{channel:"stripe",confirm_price_change:true,
@@ -67,11 +68,22 @@ export async function exercisePaidScopeHistory({newClient,customerB,tShirtId,adm
     assert.equal(original.amount_cents,payment.commercial_snapshot.total_cents);
     const item = await insertWarehouseItem(customerB.orgId,customerB.userId,"S-"+randomUUID().slice(0,6).toUpperCase());
     const parcel = (await pool.query("SELECT p.* FROM packages p JOIN warehouse_items w ON w.package_id=p.id WHERE w.id=$1",[item])).rows[0];
+    const items=[item];
+    if(siblings) {
+      const {rows:[wh]}=await pool.query(`INSERT INTO warehouses(warehouse_code,name_zh,name_en,status,allow_fulfillment)
+        VALUES($1,'同仓补证','Review origin','active',true) RETURNING id`,["S"+randomUUID().slice(0,6).toUpperCase()]);
+      await pool.query("UPDATE packages SET warehouse_id=$1,received_quantity=2 WHERE id=$2",[wh.id,parcel.id]);
+      const {rows:[other]}=await pool.query(`INSERT INTO warehouse_items(id,org_id,package_id,intake_batch_id,code,
+          identity_state,condition_state,custody_state,received_at)
+        SELECT gen_random_uuid(),org_id,package_id,intake_batch_id,$2,'identified','good','stored',now()
+        FROM warehouse_items WHERE id=$1 RETURNING id`,[item,"S-"+randomUUID().slice(0,6).toUpperCase()]);
+      items.push(other.id);
+    }
     await warehouse.fetch(`/staff/packages/${parcel.id}/identify`,{
-      revision:parcel.revision,mode:"same_scope_batch",item_ids:[item],order_line_id:line.id,auto_create_print_job:false,require_label_readback:false,
+      revision:parcel.revision,mode:"same_scope_batch",item_ids:items,order_line_id:line.id,auto_create_print_job:false,require_label_readback:false,
     });
     const {body:{plan}}=await warehouse.fetch("/staff/sampling-plans/lock",{
-      order_id:orderId,order_line_id:line.id,selection_method:"designated_samples",designated_item_ids:[item],allow_partial_batch:true,
+      order_id:orderId,order_line_id:line.id,selection_method:"designated_samples",designated_item_ids:items,allow_partial_batch:true,
     },"POST",201);
     const {body:compiled}=await warehouse.fetch(`/staff/sampling-plans/${plan.id}/compile`,{});
     const taskId = compiled.tasks[0].id;
@@ -80,7 +92,7 @@ export async function exercisePaidScopeHistory({newClient,customerB,tShirtId,adm
     const state = async (user:Client) => (await user.fetch(path)).body.items[0];
     const payload = (action:string,s:any) => ({action,module_code:"M02",note:"Verified against accepted quote and original allocation.",
       expected_hash:s.expected_hash,previous_id:s.previous_id});
-    return {original,financial,item,line,path,taskPath,taskId,state,payload,orderId,scope};
+    return {original,financial,item,line,path,taskPath,taskId,state,payload,orderId,scope,tasks:compiled.tasks};
   }
 
   async function assertQueueScope(id:string, blocked:boolean, claim:boolean) {
@@ -209,6 +221,49 @@ export async function exercisePaidScopeHistory({newClient,customerB,tShirtId,adm
     assert.deepEqual(cases.rows,[{status:"escalated",state:"waiting_internal"}]);
     assert.deepEqual(record.original,await record.financial());
   }
+
+  // Two purchased samples share a line-level approval but only its actual
+  // originating task can be used to decide, revoke or withdraw that approval.
+  const pair=await historical("partial",true);
+  const sibling=pair.tasks.find((t:any)=>t.id!==pair.taskId);
+  assert.ok(sibling && sibling.warehouse_id && sibling.compiled_modules.includes("M02"));
+  const pathB=`/staff/inspection-tasks/${sibling.id}/paid-scope-recovery`;
+  const {rows:[work]}=await pool.query("SELECT * FROM dispatch_work_items WHERE inspection_task_id=$1",[sibling.id]);
+  assert.ok(work?.required_skill_code);
+  await reviewer.fetch("/staff/inspector-skills",{
+    user_id:operator.user_id,skill_code:work.required_skill_code,status:"active",
+  },"PUT");
+  const leasePath=`/staff/dispatch/work-items/${work.id}/leases`;
+  const readWork=async()=>(await pool.query(`SELECT w.dispatch_status,w.current_assignee_id,t.assignee_id,
+      (SELECT count(*)::int FROM task_execution_leases l WHERE l.work_item_id=w.id) leases
+    FROM dispatch_work_items w JOIN inspection_tasks t ON t.id=w.inspection_task_id WHERE w.id=$1`,[work.id])).rows[0];
+  await warehouse.fetch(pair.path,pair.payload("propose",await pair.state(warehouse)),"POST",201);
+  const onSibling=(await reviewer.fetch(pathB)).body.items[0];
+  assert.equal(onSibling.status,"pending");
+  assert.equal(onSibling.source_task_id,pair.taskId);
+  assert.equal(onSibling.allowed.approve,false);
+  assert.equal((await reviewer.fetch(pathB,pair.payload("approve",onSibling),"POST",409)).body.error.code,
+    "PAID_SCOPE_REVIEW_CONFLICT");
+  assert.equal((await inspector.fetch(leasePath,{duration_minutes:120},"POST",409)).body.error.code,
+    "PAID_SCOPE_EVIDENCE_REQUIRED");
+  assert.deepEqual(await readWork(),{dispatch_status:"queued",current_assignee_id:null,assignee_id:null,leases:0});
+  const source=await pair.state(reviewer);
+  assert.equal(source.source_task_id,undefined);
+  await reviewer.fetch(pair.path,pair.payload("approve",source),"POST",201);
+  const accepted=(await reviewer.fetch(pathB)).body.items[0];
+  assert.equal(accepted.source_task_id,pair.taskId);
+  assert.equal(accepted.allowed.revoke,false);
+  await reviewer.fetch(pathB,pair.payload("revoke",accepted),"POST",409);
+  const {body:lease}=await inspector.fetch(leasePath,{duration_minutes:120},"POST",201);
+  const evidence={work_item_id:work.id,lease_token:lease.lease_token,execution_generation:lease.execution_generation,
+    evidence_sha256:"d".repeat(64),item_key:selection.point_ids[0],component:"main"};
+  const submission="/staff/dispatch/evidence-submit";
+  assert.equal((await inspector.fetch(submission,evidence)).body.accepted,true);
+  await reviewer.fetch(pair.path,pair.payload("revoke",await pair.state(reviewer)),"POST",201);
+  assert.equal((await inspector.fetch(submission,evidence,"POST",409)).body.error.code,"PAID_SCOPE_EVIDENCE_REQUIRED");
+  assert.equal((await readWork()).leases,1);
+  assert.equal((await reviewer.fetch(pathB)).body.items[0].source_task_id,undefined);
+  assert.deepEqual(await pair.financial(),pair.original);
 }
 
 // Recreate a historical *unpaid* video quote in the disposable W32 database.

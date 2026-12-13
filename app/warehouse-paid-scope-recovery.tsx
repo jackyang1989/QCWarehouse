@@ -10,7 +10,7 @@ export function PaidScopeRecovery({ taskId, refresh }: { taskId: string; refresh
   const zh = locale === "zh-CN";
   const copy = (cn:string,en:string) => zh ? cn : en;
   const path = "/staff/inspection-tasks/" + taskId + "/paid-scope-recovery";
-  const { data, error, reload } = useLoad(path);
+  const { data, error, reload, refreshing } = useLoad(path);
   const [notes, setNotes] = useState<Record<string,string>>({});
   const labels:Record<string,string> = {
     propose: copy("提交原始凭证","Submit original records"), approve: copy("独立复核通过","Approve after review"),
@@ -22,8 +22,9 @@ export function PaidScopeRecovery({ taskId, refresh }: { taskId: string; refresh
     unverified:copy("原始证据不足","Insufficient evidence"), recoverable:copy("待核对原件","Verify originals"),
     pending:copy("待异人复核","Independent review pending"), approved:copy("已补证","Evidence approved"),
   };
-  if (error) return <ErrorBlock error={error}/>;
-  if (!data?.items?.length) return null;
+  if (error) return <><ErrorBlock error={error}/><button type="button" className="button sm" onClick={reload}>
+    {copy("重新读取凭证","Reload original records")}</button></>;
+  if (refreshing || !data?.items?.length) return null;
   return <Panel title={copy("已付范围核对","Recover original purchase scope")}
     subtitle={copy("只补登记原始凭证。原金额、范围及历史报告不变。写入需近期二次验证。",
       "Only original records can restore scope. Payment, purchase terms and past reports do not change. Recent MFA required.")}>
