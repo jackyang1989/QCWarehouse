@@ -765,6 +765,9 @@ test("OPS-03: checkout and tracking configuration cannot turn green without curr
   await pool.query("UPDATE merchant_instances SET status='paused' WHERE provider='stripe' AND status='accepting_new'");
   await pool.query(`INSERT INTO merchant_instances(id,instance_code,provider,environment,legal_entity_id,external_account_id,settlement_account_masked,status,is_primary_for_new_orders,updated_at)
                      VALUES ($1,'ops-proof-merchant','stripe','sandbox',$2,'acct_localproof','synthetic','accepting_new',true,now()-interval '1 minute')`,[merchant,legal]);
+  await pool.query(`INSERT INTO merchant_instance_secrets(merchant_instance_id,secret_name,ciphertext,masked_hint,created_at)
+      VALUES ($1,'secret_key',decode('00','hex'),'test-only',now()-interval '20 seconds'),
+             ($1,'webhook_secret',decode('00','hex'),'test-only',now()-interval '20 seconds')`,[merchant]);
   await pool.query(`INSERT INTO package_advices(id,user_id,org_id,address_id,address_snapshot)
                      VALUES ($1,$2,$3,$4,'{}'::jsonb)`,[advice,org.userId,org.orgId,address]);
   await pool.query(`INSERT INTO tracking_records(id,org_id,direction,advice_id,tracking_norm,generation,transport_state,sync_state)
@@ -806,6 +809,8 @@ test("OPS-03: checkout and tracking configuration cannot turn green without curr
       VALUES ($1,$2,'stripe','cs_live_local_monitor_fixture',500,'USD','succeeded',$4,$3,now()-interval '4 seconds')`,[paid,charge,merchant,'local-ops:'+paid]);
   const matching=await probe();
   assert.deepEqual(state(matching),["operational","operational"]);
+  await pool.query("UPDATE merchant_instances SET updated_at=now(),last_checked_at=now() WHERE id=$1",[merchant]);
+  assert.deepEqual(state(await probe()),["operational","operational"],"A routine health check is not a credential rotation");
   assert(matching.every((s:{freshness_ttl_seconds:number})=>s.freshness_ttl_seconds<300));
   const bill = randomUUID(), pending = randomUUID(), ticket = randomUUID();
   await pool.query(`INSERT INTO billing_statements(id,statement_no,org_id,currency,legal_entity_id,merchant_instance_id,total_cents,state,expires_at)
@@ -830,4 +835,9 @@ test("OPS-03: checkout and tracking configuration cannot turn green without curr
   await pool.query("UPDATE tracking_records SET sync_state='stopped' WHERE id=$1",[tracker]);
   await pool.query("INSERT INTO tracking_alerts(tracker_id,kind,episode,state) VALUES ($1,'subscription_aborted',1,'open')",[tracker]);
   assert.deepEqual(state(await probe()),["degraded","degraded"],"An aborted tracker cannot remain operational behind an active subscription flag");
+  await pool.query(`UPDATE merchant_instance_secrets SET status='rotating_grace',grace_until=now()+interval '10 minutes',rotated_at=now()
+      WHERE merchant_instance_id=$1 AND secret_name='webhook_secret'`,[merchant]);
+  await pool.query(`INSERT INTO merchant_instance_secrets(merchant_instance_id,secret_name,ciphertext,masked_hint,key_version,created_at)
+      VALUES ($1,'webhook_secret',decode('00','hex'),'test-only',2,now())`,[merchant]);
+  assert.deepEqual(state(await probe()),["unknown","degraded"],"Pre-rotation live events must not prove the new signing key");
 });

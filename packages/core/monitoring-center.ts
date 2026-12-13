@@ -300,14 +300,19 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
       pay_outbox_dead: number; pay_unknown: number; unresolved_secondary: number; recent_rejected: boolean;
     }>(
       `WITH active_primary AS (
-         SELECT m.* FROM merchant_instances m WHERE m.status='accepting_new'
-           AND m.provider='stripe' AND m.environment='live' AND m.is_primary_for_new_orders
+         SELECT m.*,greatest(sk.created_at,wh.created_at) AS credential_active_at
+         FROM merchant_instances m
+         JOIN merchant_instance_secrets sk ON sk.merchant_instance_id=m.id AND sk.secret_name='secret_key'
+           AND sk.status='active' AND sk.revoked_at IS NULL AND sk.rotated_at IS NULL
+         JOIN merchant_instance_secrets wh ON wh.merchant_instance_id=m.id AND wh.secret_name='webhook_secret'
+           AND wh.status='active' AND wh.revoked_at IS NULL AND wh.rotated_at IS NULL
+         WHERE m.status='accepting_new' AND m.provider='stripe' AND m.environment='live' AND m.is_primary_for_new_orders
        ), current_live_events AS (
          SELECT e.*,m.id AS primary_id
          FROM payment_events e JOIN active_primary m ON m.id=e.merchant_instance_id
          WHERE e.provider='stripe' AND e.environment='live'
            AND e.external_account_id=m.external_account_id AND e.encrypted_raw_payload IS NOT NULL
-           AND NOT e.matched_via_grace_secret AND e.received_at>=m.updated_at
+           AND NOT e.matched_via_grace_secret AND e.received_at>=m.credential_active_at
            AND e.processed_at BETWEEN now()-make_interval(secs => $1) AND now()
        ), rejected_receipts AS (
          SELECT e.event_id,e.processed_at FROM current_live_events e
@@ -687,7 +692,7 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
 
 
   if (domainKey === "logistics_tracking") {
-    const res = await db.query<{ active_subs: number; failed_subs: number; open_alerts: number; invalid_pushes: number; proof_ttl: number }>(
+    const res = await db.query<{ active_subs: number; failed_subs: number; open_alerts: number; open_abort_alerts: number; invalid_pushes: number; proof_ttl: number }>(
       `WITH callbacks AS (
          SELECT i.*,t.id AS tracker_id FROM tracking_inbox i
          JOIN tracking_subscriptions s ON s.id=i.subscription_id AND s.provider='kuaidi100' AND s.status='active'
@@ -709,8 +714,9 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
                 AND ((s.status IN ('failed','unknown') AND NOT EXISTS (SELECT 1 FROM tracking_subscriptions r
                       WHERE r.tracker_id=t.id AND r.provider=s.provider AND r.status='active'))
                      OR t.sync_state='stopped')) AS failed_subs,
+         (SELECT count(*)::int FROM tracking_alerts WHERE state <> 'resolved') AS open_alerts,
          (SELECT count(*)::int FROM tracking_alerts a JOIN tracking_records t ON t.id=a.tracker_id
-             WHERE a.state <> 'resolved' AND a.kind='subscription_aborted' AND t.closed_at IS NULL) AS open_alerts,
+             WHERE a.state <> 'resolved' AND a.kind='subscription_aborted' AND t.closed_at IS NULL) AS open_abort_alerts,
          (SELECT count(DISTINCT i.subscription_id)::int FROM callbacks i WHERE i.error_code IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM usable_callbacks u WHERE u.subscription_id=i.subscription_id
               AND u.processed_at>i.processed_at)) AS invalid_pushes,
@@ -719,10 +725,10 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
-    if (r.failed_subs > 0 || r.open_alerts > 0 || r.invalid_pushes > 0) return {
+    if (r.failed_subs > 0 || r.open_abort_alerts > 0 || r.invalid_pushes > 0) return {
       domain_key:domainKey, probe_kind:"passive_metrics", status:"degraded", latency_ms:latency,
-      summary_en:`Tracking requires attention: ${r.failed_subs} open tracker faults, ${r.open_alerts} abort alerts, ${r.invalid_pushes} recent invalid pushes.`,
-      summary_zh:`当前物流需核对：未关闭运单的订阅故障 ${r.failed_subs}，中止告警 ${r.open_alerts}，近期无效推送 ${r.invalid_pushes}。`,
+      summary_en:`Tracking requires attention: ${r.failed_subs} open tracker faults, ${r.open_abort_alerts} abort alerts, ${r.invalid_pushes} recent invalid pushes.`,
+      summary_zh:`当前物流需核对：未关闭运单的订阅故障 ${r.failed_subs}，中止告警 ${r.open_abort_alerts}，近期无效推送 ${r.invalid_pushes}。`,
       error_code:"TRACKING_SUB_FAILED", alert_code:"TRACKING_SUB_FAILED", alert_severity:"warning",
       runbook_hint:"Review only current carrier subscriptions and their verified events.", metrics:r,
     };
