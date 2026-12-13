@@ -16,6 +16,7 @@ import {
   reportWarehouseSql,
 } from "./report-corrections";
 import { staffAccess } from "./staff-access";
+import { cancelledPickupPaymentSql, pickupFinanceReview } from "./pickup-finance-review";
 import { reinspectionSummarySql } from "./report-reinspection";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
 import { activeTicketOwner, caseDetail, currentPublicReviewResult, customerTeamLabels, needsPublicReviewResult, ticketReviewGate, writeStaffTicket } from "./tickets";
@@ -886,6 +887,7 @@ export async function searchStaffSupportQueue(db: DB, actor: Actor, rawQuery: un
 
 export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticketId: string) {
   role(actor, ...staffAccess.orders);
+  const pickupReview=await pickupFinanceReview(db,actor,ticketId);
   const base = await caseDetail(db, actor, ticketId, null);
 
   const {review_context,...meta} = (
@@ -993,7 +995,7 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
   ).rows[0] ?? null;
 
   let customer360: Record<string, unknown> | null = null;
-  if (meta.org_id) {
+  if (meta.org_id && !pickupReview) {
     const waRow = (
       await db.query<{ verification_status: string; consent_status: string; masked_phone: string }>(
         `SELECT c.verification_status, c.consent_status, c.masked_phone
@@ -1018,7 +1020,10 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
     const openStatements = (
       await db.query(
         `SELECT id, statement_no, currency, total_cents, state, expires_at
-         FROM billing_statements WHERE org_id = $1 ORDER BY created_at DESC LIMIT 5`,
+         FROM billing_statements s WHERE s.org_id = $1
+           AND NOT EXISTS (SELECT FROM billing_payment_intents p WHERE p.statement_id=s.id AND p.org_id=s.org_id
+             AND ${cancelledPickupPaymentSql})
+         ORDER BY created_at DESC LIMIT 5`,
         [meta.org_id],
       )
     ).rows;
@@ -1074,7 +1079,7 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
     )
   ).rows;
 
-  const eligibleReports = meta.org_id ? (await db.query(
+  const eligibleReports = meta.org_id && !pickupReview ? (await db.query(
     `select br.id,br.report_code,f.fact_version current_fact_version,o.public_no order_no,
        rel.id affected_release_id,rel.release_code,coalesce(ov.status,'published') release_status
      from tickets k join report_business_reports br on br.org_id=k.org_id and (k.order_id is null or k.order_id=br.order_id)
@@ -1096,12 +1101,13 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
        ))
      order by rel.published_at desc,rel.id desc limit 100`, [ticketId,await resolveScopedWarehouses(db,actor)],
   )).rows : [];
-  const eligibleRefunds = meta.org_id ? (await db.query(
+  const eligibleRefunds = meta.org_id && !pickupReview ? (await db.query(
     `SELECT p.id, p.currency, p.created_at, s.statement_no,
        p.amount_cents - COALESCE((SELECT sum(r.amount_cents) FROM billing_refunds r
          WHERE r.payment_intent_id=p.id AND r.state IN ('requested','approved','succeeded')),0)::integer AS available_cents
      FROM billing_payment_intents p JOIN billing_statements s ON s.id=p.statement_id AND s.org_id=p.org_id
      WHERE p.org_id=$1 AND p.state IN ('succeeded','partially_refunded')
+       AND NOT (${cancelledPickupPaymentSql})
        AND EXISTS (SELECT 1 FROM billing_payment_allocations a JOIN receivable_obligations ro ON ro.id=a.obligation_id
          WHERE a.payment_intent_id=p.id AND ro.org_id=$1 AND ($2::uuid IS NULL OR ro.order_id=$2))
      ORDER BY p.created_at DESC LIMIT 100`, [meta.org_id,meta.order_id],
@@ -1134,7 +1140,7 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
     `SELECT * FROM (SELECT DISTINCT ON (code) * FROM support_quick_replies
       ORDER BY code, version DESC) newest WHERE enabled ORDER BY code`,
   )).rows;
-  const duplicateCandidates = await eligibleDuplicateTargets(db, actor, ticketId, meta.org_id, review_context);
+  const duplicateCandidates = pickupReview ? [] : await eligibleDuplicateTargets(db, actor, ticketId, meta.org_id, review_context);
 
   return {
     ...base,
@@ -1146,8 +1152,18 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
     duplicate_candidates: duplicateCandidates,
     eligible_reports: eligibleReports,
     eligible_refunds: eligibleRefunds,
-    collaborations,
-    lifecycle_history: lifecycleHistory,
+    ...(pickupReview ? {
+      pickup_cancellation_review:pickupReview, source:null, linked_payment_id:null, linked_charge_item_id:null,
+    } : {}),
+    // Historical links can predate the scoped workflow. Preserve the record
+    // and state, but never borrow a generic case's unverified billing link.
+    collaborations: pickupReview ? collaborations.map(c=>
+      ["billing_refunds","billing_statements"].includes(c.linked_entity_type)
+        ? {...c,linked_entity_id:null,linked_code:null,linked_amount_cents:null,linked_currency:null}
+        : c) : collaborations,
+    lifecycle_history: pickupReview ? lifecycleHistory.map(h=>
+      ["billing_refunds","billing_statements"].includes(h.details?.linked_entity_type)
+        ? {...h,details:{...h.details,linked_entity_id:null}} : h) : lifecycleHistory,
     merged_children: mergedChildren,
     categories,
     quick_replies: quickReplies,
@@ -2289,11 +2305,31 @@ export async function createTicketCollaborationAction(
     public_no: string;
     org_id: string | null;
     order_id: string | null;
+    assignee_id: string | null;
     state: string;
     warehouse_id: string | null;
     details: Record<string, unknown>;
-  }>(db, `SELECT id, public_no, org_id, order_id, state, warehouse_id, details FROM tickets WHERE id = $1 FOR UPDATE`, [ticketId]);
+  }>(db, `SELECT id, public_no, org_id, order_id, assignee_id, state, warehouse_id, details FROM tickets WHERE id = $1 FOR UPDATE`, [ticketId]);
   guard(!["resolved", "closed"].includes(t.state), "CASE_CLOSED", "Cannot initiate collaborations on a closed ticket.", 409);
+
+  const review=await pickupFinanceReview(db,actor,ticketId,false);
+  if (review) {
+    // No approved per-carton allocation or refundable pickup tariff exists.
+    // Even fully uncollected goods do not prove that packing was not done.
+    guard(["finance_check","warehouse_verification","general_internal"].includes(input.collab_type),
+      "PICKUP_FINANCE_REVIEW_REQUIRED","Use a scoped finance check. The original amount is not a refund authorization.",409);
+    if (input.collab_type==="finance_check") {
+      guard(actor.roles.includes("super_admin") || (t.assignee_id===actor.id && await activeTicketOwner(db,actor.id)),
+        "FORBIDDEN","Claim the case before requesting a finance review.",403);
+      guard(input.assigned_role==="finance" && !input.assigned_user_id &&
+        !input.payment_intent_id && !input.refund_amount_cents && !input.supplement_amount_cents &&
+        input.due_at && Date.parse(input.due_at)>Date.now(),
+        "PICKUP_FINANCE_REVIEW_INVALID","Choose finance and a future due date, without entering a charge or refund.",422);
+      const pending=await db.query(`SELECT 1 FROM ticket_collaborations WHERE ticket_id=$1 AND collab_type='finance_check'
+        AND status NOT IN ('completed','cancelled') LIMIT 1`,[ticketId]);
+      guard(!pending.rowCount,"PICKUP_FINANCE_REVIEW_PENDING","This case already has a pending finance check.",409);
+    }
+  }
 
   if (input.assigned_user_id) {
     const validStaff = (
@@ -2404,14 +2440,20 @@ export async function createTicketCollaborationAction(
   } else if (input.collab_type === "refund_request") {
     guard(t.org_id, "CASE_CONTACT_REQUIRED", "Customer org_id required to initiate a refund request.", 409);
     guard(input.payment_intent_id && input.refund_amount_cents, "INVALID_REQUEST", "Provide payment_intent_id and refund_amount_cents.", 422);
+    // Same organization lock used by pickup cancellation and the existing
+    // finance reservation. Recheck after acquiring it, not from a stale GET.
+    await lock(db,"org:"+t.org_id);
     const piRow = (
-      await db.query<{ id: string; org_id: string }>(
-        `SELECT id, org_id FROM billing_payment_intents WHERE id = $1`,
+      await db.query<{ id: string; org_id: string; cancelled_pickup:boolean }>(
+        `SELECT p.id,p.org_id,${cancelledPickupPaymentSql} AS cancelled_pickup
+           FROM billing_payment_intents p WHERE p.id=$1`,
         [input.payment_intent_id!],
       )
     ).rows[0];
     guard(piRow, "NOT_FOUND", "Payment intent not found.", 404);
     guard(piRow.org_id === t.org_id, "CROSS_TENANT_FORBIDDEN", "Payment intent belongs to another customer.", 403);
+    guard(!piRow.cancelled_pickup,"PICKUP_FINANCE_REVIEW_REQUIRED",
+      "A cancelled pickup shares this payment. Reconcile it through the original cancellation review.",409);
     if(t.order_id) {
       const linked = await db.query(
         `SELECT 1 FROM billing_payment_allocations a JOIN receivable_obligations o ON o.id=a.obligation_id

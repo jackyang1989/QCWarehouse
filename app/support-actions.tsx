@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import {useState} from "react";
-import {Action, ErrorBlock, Field, FileInput, Form, MediaButton, Panel, Select, request, text, useLoad, useWorkspaceStamp, type Row} from "./ui";
+import {Action, ErrorBlock, Field, FileInput, Form, MediaButton, Panel, RequestError, Select, request, text, useLoad, useWorkspaceStamp, type Row} from "./ui";
 
 export type Language=(cn:string,en:string)=>string;
 type Context={l:Language; data:Row; actor:Row; refresh:()=>void};
@@ -245,9 +245,63 @@ const outcome:Pair[]=[["completed","已完成","Completed"],["blocked","受阻",
 const resultNames:Pair[]=[...outcome,["requested","待审批","Pending approval"],["approved","已批准","Approved"],["succeeded","已退款","Refunded"],
   ["paid","已支付","Paid"],["open","待处理","Open"],["in_progress","处理中","In progress"],["reinspection_in_progress","复测中","Retesting"],
   ["closed_with_limitations","受限结案","Closed with limitations"],["review_required","需复核","Review required"]];
+function PickupCancellationEvidence({review,l}:{review:Row;l:Language}) {
+  const stamp=useWorkspaceStamp();
+  const labels:Pair[]=[
+    ["packing_handling","包装及操作费","Packing and handling"],
+    ["domestic_freight","国内运费","Domestic freight"],
+    ["seller_return","退货运费","Seller return freight"],
+    ["overdue_storage","超期保管","Storage"],
+  ];
+  return <section style={{overflowWrap:"anywhere"}} aria-label={l("取件取消核查","Pickup cancellation review")}>
+    <h3>{l("取件取消核查","Pickup cancellation review")}</h3>
+    {review.verified ? <>
+      <p><strong>{review.job_code}</strong> · {stamp(review.recorded_at)}</p>
+      <p>{l("已撤回未取件商品","Uncollected items cancelled")}: <strong>{review.removed_count}</strong>
+        {" · "}{l("已交接商品","Items handed over")}: <strong>{review.handed_count}</strong>
+        {" · "}{l("已交接箱数","Cartons handed over")}: {review.handed_shipments}</p>
+      <p style={{whiteSpace:"pre-wrap"}}>{l("取消原因（原文）","Original cancellation reason")}: {review.reason}</p>
+      <p className="notice warning">{review.handed_count>0
+        ?l("已交接的商品不在本次取消范围，不能按整笔付款退款。","Items already collected are excluded. Do not refund the entire payment.")
+        :l("尚未交接不等于包装等服务未发生。","No collection does not mean packing or other work was not performed.")}</p>
+      {review.finance===null&&<p role="status" className="notice warning">{l(
+        "无法核全原账单、收款和分摊，须先对账。","The original statement, payment and allocations could not be reconciled. Verify them first.")}</p>}
+      {review.finance&&<>
+        <strong>{l("原收款分摊（不是可退金额）","Original allocations, not refundable amounts")}</strong>
+        {review.finance.charges.map((c:Row)=><div className="card small" key={c.obligation_no} style={{padding:10,marginTop:6}}>
+          <strong>{c.statement_no} · {c.obligation_no}</strong>
+          <p>{l("原收款编号","Original payment ID")}: <span className="code">{c.payment_intent_id}</span></p>
+          <p>{labels.some(a=>a[0]===c.purpose)?titles(l,labels,c.purpose):l("原应收","Original receivable")} · {money(c.allocated_cents,c.currency)}</p>
+          <p>{l("退款申请已占用","Reserved for refunds")}: {money(c.reserved_cents,c.currency)} · {l("已退","Refunded")}: {money(c.refunded_cents,c.currency)}</p>
+          {c.shared_payment&&<p>{l("此收款还涉及其他费用，不得以整笔金额处理。","This payment covers multiple charges. Review separately.")}</p>}
+          {c.reconciliation_required&&<p>{l("有争议或对账差异，须先核实。","Reconcile disputes or discrepancies first.")}</p>}
+        </div>)}
+      </>}
+    </> : <p role="status" className="notice warning">{l(
+      "原取消记录与交接证据尚未核实。请核对来源，不要以工单标题或同一客户的其他收款代替。",
+      "The cancellation and handoff evidence could not be verified. Do not substitute another payment from this customer.")}</p>}
+    <p>{l("请发起财务核实，核对未取商品对应的实际收费和适用规则。此工单不能直接补收、发起通用退款或批准退款。",
+      "Request a finance check of the cancelled items, actual charges and applicable policy. This case cannot issue a new bill, request a generic refund or approve one.")}</p>
+  </section>;
+}
+
+function pickupReviewError(cause:unknown,l:Language) {
+  const code=cause instanceof RequestError?cause.code:undefined;
+  if (code==="PICKUP_FINANCE_REVIEW_PENDING") return l("已有待核财务任务，请刷新查看。","A finance check is already pending. Refresh this case.");
+  if (code==="PICKUP_FINANCE_REVIEW_INVALID") return l("请选择未来的财务核实截止时间，不要提交金额。","Choose a future finance review deadline without entering an amount.");
+  if (code==="NETWORK_ERROR") return l("保存结果不确定。保留原内容重试。","Save not confirmed. Retry with the same details.");
+  if (code==="FORBIDDEN") return l("请先确认当前权限及工单负责人。","Check your access and case assignment.");
+  return l("未能登记核实任务，请刷新后核对当前工单。","Unable to record the review. Refresh and check the current case.");
+}
+
 export function Collaboration({data,actor,l,refresh,canWork}:Context & {canWork:boolean}) {
   const stamp=useWorkspaceStamp();
-  const [kind,setKind]=useState("warehouse_verification"), [intent,select]=useState("");
+  const pickup=data.pickup_cancellation_review;
+  const [requested,setKind]=useState(pickup?"finance_check":"warehouse_verification"), [intent,select]=useState("");
+  const allowed=pickup?["finance_check","warehouse_verification","general_internal"]:null;
+  const kind=allowed&&!allowed.includes(requested)?"finance_check":requested;
+  const checking=!!pickup&&kind==="finance_check";
+  const pending=!!pickup&&data.collaborations.some((r:Row)=>r.collab_type==="finance_check"&&!["completed","cancelled"].includes(r.status));
   const [result,show]=useState(""), [release,chooseRelease]=useState("");
   const charge=kind==="scope_supplement_quote", refund=kind==="refund_request";
   const report=["reinspection_retest","report_correction"].includes(kind);
@@ -268,19 +322,22 @@ export function Collaboration({data,actor,l,refresh,canWork}:Context & {canWork:
   const published=(data.eligible_reports as Row[]).filter(r=>r.affected_release_id && r.release_status!=="revoked");
   const releaseStates:Pair[]=[["published","已发布","Published"],["under_revision","修订中","Under revision"],
     ["superseded_by_revision","已替代","Superseded"],["revoked","已撤销","Revoked"]];
-  const disabled=(retestBlocked&&kind==="reinspection_retest") || (report&&!published.length) || (refund&&!pi) || ((charge || refund || report)&&!data.org_id);
+  const disabled=(checking&&pending) || (retestBlocked&&kind==="reinspection_retest") || (report&&!published.length) || (refund&&!pi) || ((charge || refund || report)&&!data.org_id);
   const join=(op:string)=>staff+data.id+"/collaborations"+op;
   return <Panel title={l("跨部门协作","Cross-team work")} subtitle={l("协作进展与实际业务状态分别记录。备注不会执行退款或放行实物。","Coordination is distinct from actual business status. Notes cannot refund or release items.")}>
+    {pickup&&<PickupCancellationEvidence review={pickup} l={l}/>}
+    {pending&&<p role="status" className="notice">{l("财务核实进行中，请跟进现有任务。","Finance review pending. Follow the existing task.")}</p>}
     {canWork && <details>
-      <summary>{l("发起协作","Request action")}</summary>
-      {mustVerify&&!evidenceOnly&&<p className="notice" role="status">{l(
+      <summary>{pickup?l("发起取件核实协作","Request pickup review"):l("发起协作","Request action")}</summary>
+      {!pickup&&mustVerify&&!evidenceOnly&&<p className="notice" role="status">{l(
         "原实物复检申请或样品范围无法核实。可继续处理一般咨询，复检须另行确认授权。",
         "We cannot verify the original retest request or its sample scope. Continue support here, but obtain a separate authorization for a physical retest."
       )}</p>}
       <label className="form">{l("业务操作","Business action")}<select value={kind} name="collab_type" onChange={e=>{setKind(e.target.value);select("");chooseRelease("");show("");}}>
-        {options(l,kinds.filter(([id])=>id!=="outbound_limitation_review"&&(!retestBlocked||id!=="reinspection_retest"))).map(o=><option key={o.id} value={o.id}>{o.label}</option>)}
+        {options(l,kinds.filter(([id])=>(!allowed||allowed.includes(id))&&id!=="outbound_limitation_review"&&(!retestBlocked||id!=="reinspection_retest"))).map(o=><option key={o.id} value={o.id}>{o.label}</option>)}
       </select></label>
-      <Form key={kind+data.revision} label={charge?l("生成补款账单","Issue bill"):refund?l("提交退款申请","Request refund"):l("提交协作","Create request")}
+      <Form key={data.id+kind+data.revision} formatError={pickup?e=>pickupReviewError(e,l):undefined}
+        label={checking?l("提交财务核实","Request finance check"):charge?l("生成补款账单","Issue bill"):refund?l("提交退款申请","Request refund"):l("提交协作","Create request")}
         idempotent submitDisabled={disabled} run={async(f,key)=>{
           const amount=Math.round(Number(text(f,"amount"))*100);
           const selected=report?published.find(r=>r.affected_release_id===text(f,"report")):undefined;
@@ -326,8 +383,9 @@ export function Collaboration({data,actor,l,refresh,canWork}:Context & {canWork:
               l("仅登记正式退款申请，须另行审批，不表示钱已退回。","Requests approval, not a completed refund.")}</p>
           <Field type="number" name="amount" step="0.01" min={0.01} max={pi?pi.available_cents/100:500000} label={l("金额","Amount")+" "+(pi?.currency || "")}/>
         </>}
-        <Select name="assigned_role" label={l("负责岗位","Team role")} choices={options(l,roles)} value={report?"reviewer":charge || refund || kind==="finance_check"?"finance":"warehouse_admin"}/>
-        <Field name="due" type="datetime-local" label={l("截止时间（本机时区）","Deadline (local time)")} required={false}/>
+        {checking?<p>{l("负责岗位：财务（只核实，不发起退款）","Assigned to finance for verification only. No refund request.")}<input type="hidden" name="assigned_role" value="finance"/></p>:
+          <Select name="assigned_role" label={l("负责岗位","Team role")} choices={options(l,roles)} value={report?"reviewer":charge || refund || kind==="finance_check"?"finance":"warehouse_admin"}/>}
+        <Field name="due" type="datetime-local" label={l("截止时间（本机时区）","Deadline (local time)")} required={checking}/>
         <label>{l("任务标题","Task title")}<input name="title" minLength={2} maxLength={160} required/></label>
         <label>{l("处理要求与依据","Instructions and grounds")}<textarea name="instructions" minLength={2} maxLength={refund ? 400:1000} required/></label>
         {(charge || refund || report) && <label className="check"><input key={report?release:""} type="checkbox" required/>{l("已核实对象、客户依据和本次操作影响","I verified the item, customer authorization and effect of this action.")}</label>}
