@@ -7,6 +7,8 @@ import { OrderReportReview, ReportShares } from "./report-sharing";
 import { RecentUpdates } from "./notifications";
 import { useLocale } from "./i18n-client";
 import { storageClockDisplay } from "./storage-clock-display";
+import { customerFulfillmentCopy } from "./customer-fulfillment-copy";
+import type { EnabledLocale } from "../packages/core/locale-contract";
 import { formatCurrencyFact, localizeErrorCode, t } from "../packages/core/i18n/messages";
 import { ParcelOwnershipReviews } from "./ticket-desk";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -404,7 +406,13 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const {locale}=useLocale();
   const zh=locale==="zh-CN";
   const copy=(chinese:string,english:string)=>zh?chinese:english;
+  const handlingSection=section==="dispositions"||section==="storage";
   const orderStateLabel=(state:string)=>{
+    if(handlingSection&&zh) {
+      if(state==="action_pending") return "待处置";
+      if(state==="on_hold") return "已暂停";
+      if(state==="cancelled") return "已取消";
+    }
     const key="state."+state;
     const translated=t(locale,key);
     return translated===key?label(state):translated;
@@ -441,7 +449,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
   const [trackTarget,setTrackTarget]=useState<CustomerTrackingTarget|null>(null);
   const [itemTarget,setItemTarget]=useState<Row|null>(null);
   const [batchTarget,setBatchTarget]=useState<string|null>(null);
-  const o=detail.data;
+  const o=handlingSection&&(lookup.denied||detail.denied)?undefined:detail.data;
   const manualRenewal=o?.manual_quote_renewable;
   const paymentState=payment.data?.previous_checkout_expired?"reconciliation":payment.data?.state;
   const scopePayment=o?.scope_payment;
@@ -502,13 +510,13 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
       {o&&<Tag>{orderStateLabel(o.state)}</Tag>}
     </div>
   </div>
-    {(lookup.error||detail.error)&&<><ErrorBlock error={lookup.error||detail.error}/>
+    {(lookup.error||detail.error)&&<><ErrorBlock error={handlingSection?(lookup.denied||detail.denied?copy("订单不存在或无权查看。","Order not found or access denied."):copy("未能加载订单，请重试。","The order could not be loaded. Try again.")):lookup.error||detail.error}/>
       <button type="button" onClick={()=>{lookup.reload();detail.reload();}}>{copy("重新载入订单", "Retry order")}</button></>}
     {!o&&!lookup.error&&!detail.error&&<p role="status">{copy("正在载入质检委托…", "Loading inspection order…")}</p>}
     {o&&<>
       <Tabs path={section?base+"/"+section:base} links={sectionLinks}/>
       {!section&&reportReview&&<OrderReportReview key={o.id} orderId={o.id}/>}
-      {o.state==="on_hold"&&<div className="notice" role="status"><strong>This order is currently on hold</strong>{o.hold_reason?`: ${o.hold_reason}`:""}.{paymentState==="paid"?" Your payment is recorded and will be applied when the hold is lifted.":""}</div>}
+      {o.state==="on_hold"&&<div className="notice" role="status"><strong>{handlingSection?copy("本单已暂停","This order is currently on hold"):"This order is currently on hold"}</strong>{o.hold_reason?`: ${o.hold_reason}`:""}{handlingSection&&zh?"。":"."}{paymentState==="paid"?" Your payment is recorded and will be applied when the hold is lifted.":""}</div>}
       {section==="send-items"&&id&&<CustomerSendItemsPanel orderId={id} orderPublicNo={number} onUpdated={()=>{detail.reload();desk.reload();}}/>}
       {section==="parcels"&&parcelLinkStates.includes(o.state)&&<>
         {desk.error&&<><ErrorBlock error={desk.error}/><button type="button" onClick={desk.reload}>Retry registered parcels</button></>}
@@ -1409,7 +1417,7 @@ function ReportSection({section,results,grouped,showPhoto}:{section:Row;results:
     {orderShotsBlock}
   </div>;
 }
-export function TrackView({kind,id,embedded=false}:{kind:"parcels"|"shipments";id:string;embedded?:boolean}) {
+export function TrackView({kind,id,embedded=false,fulfillmentLocale}:{kind:"parcels"|"shipments";id:string;embedded?:boolean;fulfillmentLocale?:EnabledLocale}) {
   const stamp=useWorkspaceStamp();
   const path=kind==="parcels"?"/me/parcels/":"/shipments/";
   const {data,error,reload}=useLoad(path+id+"/tracking?locale=en");
@@ -1445,15 +1453,18 @@ export function TrackView({kind,id,embedded=false}:{kind:"parcels"|"shipments";i
   useEffect(()=>{const timer=setInterval(()=>{reload();if(kind==="parcels")parcelCtx.reload();},60000);return ()=>clearInterval(timer);},[reload,parcelCtx.reload,kind]);
 
   if(embedded) {
+    // Fulfillment localizes controls, not the carrier's English customer record.
+    const {copy,tracking}=customerFulfillmentCopy(fulfillmentLocale??"en-US");
+    const status=fulfillmentLocale?tracking:label;
     return <>
-      {error&&<><ErrorBlock error={error}/><button type="button" onClick={reload}>Retry tracking</button></>}
-      {!data&&!error&&<p role="status">Loading parcel preview…</p>}
-      {data&&<Panel title={data.carrier??"Carrier pending"}>
+      {error&&<><ErrorBlock error={fulfillmentLocale?copy("未能读取承运商轨迹。","Carrier tracking could not be loaded."):error}/><button type="button" onClick={reload}>{copy("重新加载轨迹","Retry tracking")}</button></>}
+      {!data&&!error&&<p role="status">{copy("正在加载包裹概况…","Loading parcel preview…")}</p>}
+      {data&&(!fulfillmentLocale||!error)&&<Panel title={data.carrier??copy("承运商待确认","Carrier pending")}>
         <p className="code">{data.tracking_no}</p>
         <div className="actions" style={{marginBottom:10}}>
-          <Tag>{label(data.transport_state)}</Tag>
-          <Tag>{label(data.sync_state)}</Tag>
-          {data.warehouse_state&&<Tag tone="green">Warehouse · {label(data.warehouse_state)}</Tag>}
+          <Tag>{status(data.transport_state)}</Tag>
+          <Tag>{status(data.sync_state)}</Tag>
+          {data.warehouse_state&&<Tag tone="green">{copy("仓库","Warehouse")} · {status(data.warehouse_state)}</Tag>}
           {outerCondition&&<Tag tone={isDamagedOuter?"red":"green"}>Outer box · {outerCondition}</Tag>}
         </div>
         {isDamagedOuter&&<div className="notice warning" role="status" style={{marginBottom:10}}>
@@ -1466,11 +1477,11 @@ export function TrackView({kind,id,embedded=false}:{kind:"parcels"|"shipments";i
           {openMediaIds.length>0&&<li><span>Open-Box Photos</span><strong>{openMediaIds.length} photo(s) attached</strong></li>}
           {linkedOrders.length>0&&<li><span>Linked Order(s)</span><strong className="code">{linkedOrders.join(", ")}</strong></li>}
         </ul>}
-        <h3 style={{margin:"12px 0 6px",fontSize:14}}>Latest Carrier Events ({data.events.length})</h3>
-        {data.events.length?<ol className="timeline">{data.events.slice(0,5).map((e:Row)=><li key={e.id}><small>{stamp(e.occurred_at)}</small><br/>{e.text}</li>)}</ol>:<Empty>No carrier events yet.</Empty>}
-        {data.events.length>5&&<p className="small muted">Showing latest 5 of {data.events.length} events.</p>}
+        <h3 style={{margin:"12px 0 6px",fontSize:14}}>{copy("最新承运商轨迹（英文）","Latest Carrier Events")} ({data.events.length})</h3>
+        {data.events.length?<ol className="timeline">{data.events.slice(0,5).map((e:Row)=><li key={e.id}><small>{stamp(e.occurred_at)}</small><br/>{e.text}</li>)}</ol>:<Empty>{fulfillmentLocale?copy("暂无可显示的英文轨迹。","No English tracking events are available yet."):"No carrier events yet."}</Empty>}
+        {data.events.length>5&&<p className="small muted">{copy(`共 ${data.events.length} 条轨迹，显示最近 5 条。`,`Showing latest 5 of ${data.events.length} events.`)}</p>}
         <div className="actions" style={{marginTop:12}}>
-          <Link className="button primary sm" href={`/${kind}/${id}`}>Open full parcel &amp; logged items ({loggedItems.length||receipt?.logged_item_count||0}) →</Link>
+          <Link className="button primary sm" href={`/${kind}/${id}`}>{fulfillmentLocale?copy("查看发运详情","View shipment details"):`Open full parcel & logged items (${loggedItems.length||receipt?.logged_item_count||0})`} →</Link>
         </div>
       </Panel>}
     </>;
@@ -2423,6 +2434,12 @@ function AccountSecurity({receivingCode}:{receivingCode:string}) {
   const methods=useLoad("/auth/providers");
   const obligations=useLoad("/me/privacy/obligations");
   const privQueue=useLoad("/me/privacy/requests");
+  const {locale}=useLocale();
+  const {copy,privacy,obligation,error:privacyError}=customerFulfillmentCopy(locale);
+  const onPrivacyFailure=(e:unknown):never=>{throw new Error(privacyError(e instanceof RequestError?e.code:undefined));};
+  const closure=obligations.error||obligations.denied||obligations.refreshing?undefined:obligations.data;
+  const blockers:Row[]=closure?.blocking_obligations??[];
+  const history=privQueue.error||privQueue.denied||privQueue.refreshing?undefined:privQueue.data;
   const [pendingLink,setPendingLink]=useState<"google"|"microsoft">();
   const [reauthChallenge,setReauthChallenge]=useState<{challenge_id:string;demo_code?:string;email?:string}>();
   const [backupChallenge,setBackupChallenge]=useState<{email:string;challenge_id:string;demo_code?:string}>();
@@ -2693,79 +2710,93 @@ function AccountSecurity({receivingCode}:{receivingCode:string}) {
         await request("/me/sessions/revoke-others","POST",{});sessions.reload();
       }}>Sign out all other devices</Action>}
     </Panel>
-    <Panel title="Privacy, data export &amp; retention policy">
-      <p className="muted">Download a redacted archive of your account, orders, items, charges, and consent records, queue a private export bundle, or manage formal privacy requests.</p>
-      {obligations.data&&<div style={{marginBottom:12}}>
+    <Panel title={copy("隐私、数据导出与保留政策","Privacy, data export & retention policy")}>
+      <p className="muted">{copy("可下载经过脱敏的账号、订单、实物、费用和授权记录，申请生成私密导出档案，或管理正式隐私请求。",
+        "Download a redacted archive of your account, orders, items, charges, and consent records, queue a private export bundle, or manage formal privacy requests.")}</p>
+      {obligations.error||obligations.denied?<><ErrorBlock error={copy("暂时无法核对关户条件。","Closure eligibility could not be checked.")}/>
+        <button type="button" onClick={obligations.reload}>{copy("重新核对关户条件","Retry eligibility check")}</button></>:
+        !closure?<p role="status">{copy("正在核对关户条件…","Checking closure eligibility…")}</p>:
+        <div style={{marginBottom:12}}>
         <p className="small">
-          <strong>Closure readiness:</strong>{" "}
-          {obligations.data.can_close_immediately
-            ? "Eligible to close immediately (0 blocking obligations)."
-            : `${(obligations.data.blocking_obligations??[]).length} active obligation category(ies) must be settled before account closure.`}
-          {obligations.data.zero_fee_authorized_count>0&&` (${obligations.data.zero_fee_authorized_count} zero-fee authorized record(s) do not block closure.)`}
+          <strong>{copy("关户条件：","Closure readiness:")}</strong>{" "}
+          {blockers.length>0?copy(`关户前还有 ${blockers.length} 类事项需要处理。`,`Resolve the following categories before closing your account (${blockers.length}).`)
+            :closure.can_close_immediately===true?copy("当前无阻断事项，可申请关闭账号。","Eligible to close immediately (0 blocking obligations).")
+            :copy("关户条件有待核实。","Closure eligibility has not been confirmed.")}
+          {closure.zero_fee_authorized_count>0&&copy(` 已授权的 ${closure.zero_fee_authorized_count} 条零费用记录不影响关户。`,
+            ` (${closure.zero_fee_authorized_count} zero-fee authorized record(s) do not block closure.)`)}
         </p>
-        {(obligations.data.blocking_obligations??[]).length>0&&<ul>
-          {(obligations.data.blocking_obligations??[]).map((b:Row)=><li key={b.category}>{b.category}: <strong>{b.count}</strong> — {b.summary_en}</li>)}
+        {blockers.length>0&&<ul>
+          {blockers.map(b=>{
+            const summary=locale==="zh-CN"?b.summary_zh:b.summary_en;
+            return <li key={b.category}>{obligation(b.category)}: <strong>{b.count}</strong> · {summary?.trim()
+              ?summary:copy("暂无中文说明，待核对。","English details are not available yet.")}</li>;
+          })}
         </ul>}
       </div>}
       <div className="actions">
-        <a className="button" href="/api/v1/me/privacy/export" target="_blank" rel="noreferrer">Download personal data JSON</a>
+        <a className="button" href="/api/v1/me/privacy/export" target="_blank" rel="noreferrer">{copy("下载个人数据 JSON","Download personal data JSON")}</a>
         <Action run={async()=>{
-          await request("/me/privacy/exports","POST",{});
+          await request("/me/privacy/exports","POST",{}).catch(onPrivacyFailure);
           refreshAll();
-        }}>Queue private export archive</Action>
+        }}>{copy("申请生成私密导出档案","Queue private export archive")}</Action>
         <Action run={async()=>{
-          await request("/me/privacy/requests","POST",{kind:"export",note:"Customer requested personal data archive"});
+          await request("/me/privacy/requests","POST",{kind:"export",note:"Customer requested personal data archive"}).catch(onPrivacyFailure);
           refreshAll();
-        }}>Request formal data export</Action>
+        }}>{copy("提交正式数据导出申请","Request formal data export")}</Action>
         <Action run={async()=>{
-          await request("/me/privacy/requests","POST",{kind:"deletion",note:"Customer requested account deletion review"});
+          await request("/me/privacy/requests","POST",{kind:"deletion",note:"Customer requested account deletion review"}).catch(onPrivacyFailure);
           refreshAll();
-        }}>Request data deletion review</Action>
-        {info.status==="active"&&(obligations.data?.service_restriction_status??"active")==="active"&&info.reauthenticated&&<Action run={async()=>{
-          await request("/me/account/restrict","POST",{reason:"Freeze new orders while settling active obligations"});
+        }}>{copy("申请审核数据删除请求","Request data deletion review")}</Action>
+        {info.status==="active"&&closure?.service_restriction_status==="active"&&info.reauthenticated&&<Action run={async()=>{
+          await request("/me/account/restrict","POST",{reason:"Freeze new orders while settling active obligations"}).catch(onPrivacyFailure);
           refreshAll();
-        }}>Freeze new orders before closure</Action>}
-        {obligations.data?.service_restriction_status==="restricted"&&<p className="notice" role="status">New commerce orders are frozen while you settle remaining obligations or close your account.</p>}
+        }}>{copy("关户前暂停新订单","Freeze new orders before closure")}</Action>}
+        {closure?.service_restriction_status==="restricted"&&<p className="notice" role="status">{copy("已暂停新订单。你仍可处理未完事项或关闭账号。","New commerce orders are frozen while you settle remaining obligations or close your account.")}</p>}
       </div>
-      {(privQueue.data?.export_bundles??[]).length>0&&<div style={{marginTop:12}}>
-        <strong className="small">Private export archives</strong>
+      {privQueue.error||privQueue.denied?<><ErrorBlock error={copy("暂时无法读取导出档案和隐私请求。","Export archives and privacy requests could not be loaded.")}/>
+        <button type="button" onClick={privQueue.reload}>{copy("重新加载隐私记录","Retry privacy history")}</button></>:
+        !history?<p role="status">{copy("正在加载隐私记录…","Loading privacy history…")}</p>:
+        !history.export_bundles?.length&&!history.requests?.length&&<Empty>{copy("暂无私密导出档案或正式隐私请求。","No private export archives or formal privacy requests.")}</Empty>}
+      {history&&history.export_bundles?.length>0&&<div style={{marginTop:12}}>
+        <strong className="small">{copy("私密导出档案","Private export archives")}</strong>
         <Table
-          headers={["Archive","Status","Size","Expires","Actions"]}
-          rows={(privQueue.data?.export_bundles??[]).map((b:Row)=>[
+          headers={locale==="zh-CN"?["档案","状态","大小","到期时间","操作"]:["Archive","Status","Size","Expires","Actions"]}
+          rows={history.export_bundles.map((b:Row)=>[
             <span key="id" className="code">{String(b.id).slice(0,8)}</span>,
-            <Tag key="st" tone={b.status==="ready"?"green":b.status==="failed"?"red":"yellow"}>{b.status}</Tag>,
+            <Tag key="st" tone={b.status==="ready"?"green":b.status==="failed"?"red":"yellow"}>{privacy(b.status)}</Tag>,
             b.byte_size!=null?`${Math.round(Number(b.byte_size)/1024)} KB`:"—",
             stamp(b.expires_at),
             <div key="act" className="actions">
-              {b.status==="ready"&&<a className="button sm" href={`/api/v1/me/privacy/exports/${b.id}/download`} target="_blank" rel="noreferrer">Download</a>}
-              {!["revoked","expired"].includes(b.status)&&<Action sm run={async()=>{await request(`/me/privacy/exports/${b.id}/revoke`,"POST",{});privQueue.reload();}}>Revoke</Action>}
+              {b.status==="ready"&&<a className="button sm" href={`/api/v1/me/privacy/exports/${b.id}/download`} target="_blank" rel="noreferrer">{copy("下载","Download")}</a>}
+              {!["revoked","expired"].includes(b.status)&&<Action sm run={async()=>{await request(`/me/privacy/exports/${b.id}/revoke`,"POST",{}).catch(onPrivacyFailure);privQueue.reload();}}>{copy("撤销","Revoke")}</Action>}
             </div>,
           ])}
         />
       </div>}
-      {(privQueue.data?.requests??[]).length>0&&<div style={{marginTop:12}}>
-        <strong className="small">Formal privacy requests</strong>
+      {history&&history.requests?.length>0&&<div style={{marginTop:12}}>
+        <strong className="small">{copy("正式隐私请求","Formal privacy requests")}</strong>
         <Table
-          headers={["Ref","Kind","Status","Submitted","Actions"]}
-          rows={(privQueue.data?.requests??[]).map((r:Row)=>[
+          headers={locale==="zh-CN"?["请求编号","类型","状态","提交时间","操作"]:["Ref","Kind","Status","Submitted","Actions"]}
+          rows={history.requests.map((r:Row)=>[
             <span key="no" className="code">{r.public_no}</span>,
-            r.request_kind,
-            <Tag key="st" tone={r.status==="completed"?"green":r.status==="withdrawn"?"gray":r.status==="failed_retryable"?"red":"yellow"}>{r.status}</Tag>,
+            privacy(r.request_kind),
+            <Tag key="st" tone={r.status==="completed"?"green":r.status==="withdrawn"?"gray":r.status==="failed_retryable"?"red":"yellow"}>{privacy(r.status)}</Tag>,
             stamp(r.created_at),
             <div key="act" className="actions">
-              {r.status==="identity_verification_pending"&&info.reauthenticated&&<Action sm run={async()=>{await request(`/me/privacy/requests/${r.id}/verify-identity`,"POST",{});privQueue.reload();}}>Verify identity</Action>}
-              {!["completed","partially_retained","withdrawn","processing"].includes(r.status)&&<Action sm run={async()=>{await request(`/me/privacy/requests/${r.id}/withdraw`,"POST",{reason:"Customer withdrew request"});privQueue.reload();}}>Withdraw</Action>}
+              {r.status==="identity_verification_pending"&&info.reauthenticated&&<Action sm run={async()=>{await request(`/me/privacy/requests/${r.id}/verify-identity`,"POST",{}).catch(onPrivacyFailure);privQueue.reload();}}>{copy("验证身份","Verify identity")}</Action>}
+              {!["completed","partially_retained","withdrawn","processing"].includes(r.status)&&<Action sm run={async()=>{await request(`/me/privacy/requests/${r.id}/withdraw`,"POST",{reason:"Customer withdrew request"}).catch(onPrivacyFailure);privQueue.reload();}}>{copy("撤回","Withdraw")}</Action>}
             </div>,
           ])}
         />
       </div>}
     </Panel>
-    <Panel title="Close account">
-      <p className="muted">You can close your account once all authoritative obligations (active orders, stored items, Golden Samples, unpaid charges, pending refunds, disputes, or open tickets) are settled. Lawfully required records follow category retention policies.</p>
+    <Panel title={copy("关闭账号","Close account")}>
+      <p className="muted">{copy("请先处理未结订单、在库实物、确认样、费用、退款、争议或未结工单等事项。提交时将重新核对关户条件，依法需保留的记录按各类保留政策处理。",
+        "Resolve open orders, stored items, Golden Samples, fees, refunds, disputes or open tickets first. Eligibility is checked again when you submit. Records required by law are retained under the applicable category policies.")}</p>
       <Action run={async()=>{
-        await request("/me/account/close","POST",{});
+        await request("/me/account/close","POST",{}).catch(onPrivacyFailure);
         location.assign("/login");
-      }}>Close my account</Action>
+      }}>{copy("关闭我的账号","Close my account")}</Action>
     </Panel>
   </>;
 }
@@ -2824,7 +2855,7 @@ function FulfillmentQuote({quote,onUpdate,onOpenBatch,focused=false}:{quote:Row;
     {(state==="accepted"||state==="processing")&&quote.charge_id&&<Link className="button" href={billingPaymentHref(quote.charge_id)}>
       {state==="accepted"?copy("Payment options","付款方式"):copy("Track payment confirmation","跟踪付款确认")}
     </Link>}
-    {state==="paid"&&<Tag>{copy("Payment confirmed","已确认付款")}</Tag>}
+    {state==="paid"&&<Tag>{copy("Settled","已结清")}</Tag>}
     {state==="expired"&&<p className="notice">{copy("This quote has expired. Check ","此报价已过期，请到")}<Link href="/account/billing">{copy("Billing","费用账单")}</Link>{copy(" for a new quote from the warehouse.","查看仓库的新报价。")}</p>}
     {state==="inactive"&&<Empty>{copy("This quote is closed. Check ","此报价已关闭，请到")}<Link href="/account/billing">{copy("Billing","费用账单")}</Link>{copy(" for current quotes.","查看当前报价。")}</Empty>}
     </>}
@@ -2977,17 +3008,22 @@ function InboundParcelForm({address,carriers,orderId,orders=[],preferredOrder,pe
 }
 
 const instructionRequestTimeoutMs=20_000;
-function ItemInstructionForm({items,orderId,storage=false,preselected=false,recentDestinations=[],onSave}:{
-  items:Row[];orderId?:string;storage?:boolean;preselected?:boolean;recentDestinations?:Row[];onSave:(recorded:Row[])=>void;
+function ItemInstructionForm({items,orderId,orderLocale,storage=false,preselected=false,recentDestinations=[],onSave}:{
+  items:Row[];orderId?:string;orderLocale?:EnabledLocale;storage?:boolean;preselected?:boolean;recentDestinations?:Row[];onSave:(recorded:Row[])=>void;
 }) {
   const terms=useLoad("/public/terms");
+  const {copy,error:failureText}=customerFulfillmentCopy(orderLocale??"en-US");
   const [action,setAction]=useState(storage?"retain":"return_to_seller");
   const [selectedIds,setSelectedIds]=useState<string[]>(()=>items[0]?.item_id?[items[0].item_id]:[]);
   const [recipient,setRecipient]=useState("");
   const [phone,setPhone]=useState("");
   const [address,setAddress]=useState("");
   const [memberCode,setMemberCode]=useState("");
-  const [savedNotice,setSavedNotice]=useState<string>();
+  const [saved,setSaved]=useState<{codes:string[];partial:boolean}>();
+  const codes=saved?.codes.join(", ");
+  const savedNotice=saved&&(saved.partial
+    ? copy(`已记录以下实物的指令：${codes}。`,`Instructions recorded for ${codes}.`)
+    : copy(`已记录 ${saved.codes.length} 件实物的指令（${codes}）。`,`Recorded instruction for ${saved.codes.length} ${saved.codes.length===1?"item":"items"} (${codes}).`));
   const [formKey,setFormKey]=useState(0);
   type PlannedInstruction={path:string;body:Row;key:string;item:Row};
   const instructionKeys=useRef(new Map<string,{fingerprint:string;key:string}>());
@@ -3003,13 +3039,15 @@ function ItemInstructionForm({items,orderId,storage=false,preselected=false,rece
           ?new RequestError("The request timed out. Check the previous instructions before starting a new request.","NETWORK_ERROR"):error;
         const uncertain=failure instanceof RequestError&&(failure.code==="NETWORK_ERROR"||failure.status===undefined||failure.status>=500);
         if(uncertain)setPendingPlan(plan.slice(index));
-        else if(recovering){setPendingPlan(null);setRecoveryError(failure instanceof Error?failure.message:"Instruction could not be confirmed.");setErrorVersion(value=>value+1);}
-        if(recorded.length){setSavedNotice("Instructions recorded for "+recorded.map(item=>item.code).join(", ")+".");onSave(recorded);}
-        throw failure;
+        const message=orderLocale?failureText(failure instanceof RequestError?failure.code:undefined)
+          :failure instanceof Error?failure.message:"Instruction could not be confirmed.";
+        if(!uncertain&&recovering){setPendingPlan(null);setRecoveryError(message);setErrorVersion(value=>value+1);}
+        if(recorded.length){setSaved({codes:recorded.map(item=>item.code),partial:true});onSave(recorded);}
+        throw orderLocale?new Error(message):failure;
       }
     }
     setPendingPlan(null);setRecoveryError("");
-    setSavedNotice(`Recorded instruction for ${recorded.length} ${recorded.length===1?"item":"items"} (${recorded.map(item=>item.code).join(", ")}).`);
+    setSaved({codes:recorded.map(item=>item.code),partial:false});
     instructionKeys.current.clear();setFormKey(value=>value+1);onSave(recorded);
   }
   useEffect(()=>{
@@ -3023,16 +3061,16 @@ function ItemInstructionForm({items,orderId,storage=false,preselected=false,rece
   const termsId=terms.data?.terms.find((t:Row)=>t.kind==="terms")?.id;
   if(!items.length&&!pendingPlan)return <>
     {recoveryError&&<ErrorBlock error={recoveryError}/>}{savedNotice&&<p className="notice" role="status">{savedNotice}</p>}
-    <Empty>No items are available for a new instruction.</Empty>
+    <Empty>{copy("目前没有可提交新处置指令的实物。","No items are available for a new instruction.")}</Empty>
   </>;
-  if(terms.error)return <><ErrorBlock error={terms.error}/><button type="button" onClick={terms.reload}>Retry service terms</button></>;
-  if(!terms.data)return <p role="status">Loading service terms…</p>;
-  if(!termsId)return <Empty>Current service terms are unavailable. Handling instructions cannot be submitted yet.</Empty>;
+  if(terms.error)return <><ErrorBlock error={orderLocale?copy("未能读取服务条款。","Service terms could not be loaded."):terms.error}/><button type="button" onClick={terms.reload}>{copy("重新加载服务条款","Retry service terms")}</button></>;
+  if(!terms.data)return <p role="status">{copy("正在加载服务条款…","Loading service terms…")}</p>;
+  if(!termsId)return <Empty>{copy("当前服务条款不可用，暂时无法提交处置指令。","Current service terms are unavailable. Handling instructions cannot be submitted yet.")}</Empty>;
   const chosen=preselected?items:items.filter(row=>selectedIds.includes(row.item_id));
   return <>
-    <Form key={formKey} idempotent disabled={Boolean(pendingPlan)} clearErrorKey={errorVersion} label={(storage?"Request storage extension":"Save handling instruction")+(chosen.length>1?` (${chosen.length} items)`:"")} run={async f=>{
-      setSavedNotice(undefined);setRecoveryError("");
-      if(!chosen.length||!checked(f,"agree"))throw new Error("Select at least one item and confirm the instruction.");
+    <Form key={formKey} idempotent disabled={Boolean(pendingPlan)} clearErrorKey={errorVersion} label={(storage?copy("申请延长保管","Request storage extension"):copy("保存处置指令","Save handling instruction"))+(chosen.length>1?copy(`（${chosen.length} 件）`,` (${chosen.length} items)`):"")} run={async f=>{
+      setSaved(undefined);setRecoveryError("");
+      if(!chosen.length||!checked(f,"agree"))throw new Error(copy("请至少选择一件实物并确认处置指令。","Select at least one item and confirm the instruction."));
       const destination=needsDestination?{
         recipient:recipient.trim()||text(f,"recipient"),
         phone:phone.trim()||text(f,"phone"),
@@ -3043,7 +3081,7 @@ function ItemInstructionForm({items,orderId,storage=false,preselected=false,rece
       const sellerName=text(f,"seller_name"),sellerId=text(f,"seller_id");
       const retainDays=currentAction==="retain"?Number(text(f,"days")):undefined;
       if(retainDays!==undefined&&(!Number.isInteger(retainDays)||retainDays<1||retainDays>365))
-        throw new Error("Choose between 1 and 365 additional storage days.");
+        throw new Error(copy("延长保管天数须为 1 至 365 的整数。","Choose between 1 and 365 additional storage days."));
       const plan=chosen.map(item=>{
         const path=orderId?"/orders/"+orderId+"/dispositions":"/me/items/"+item.item_id+"/dispositions";
         const body={...(orderId?{item_id:item.item_id}:{}),action:currentAction,terms_version_id:termsId,...(destination?{destination}:{}),
@@ -3057,16 +3095,16 @@ function ItemInstructionForm({items,orderId,storage=false,preselected=false,rece
       });
       await submitInstructions(plan);
     }}>
-      {preselected?<p><strong>{items.length} selected</strong> · <span className="code">{items.map(item=>item.code).join(", ")}</span></p>:items.length===1?(
+      {preselected?<p><strong>{copy(`已选 ${items.length} 件`,`${items.length} selected`)}</strong> · <span className="code">{items.map(item=>item.code).join(", ")}</span></p>:items.length===1?(
         <label className="check"><input type="checkbox" checked={selectedIds.includes(items[0].item_id)}
-          onChange={event=>setSelectedIds(event.target.checked?[items[0].item_id]:[])}/><span>Select <strong className="code">{items[0].code}</strong></span></label>
+          onChange={event=>setSelectedIds(event.target.checked?[items[0].item_id]:[])}/><span>{copy("选择","Select")} <strong className="code">{items[0].code}</strong></span></label>
       ):(
         <div>
           <div className="row">
-            <span className="small"><strong>Items ({selectedIds.length} of {items.length} selected)</strong></span>
+            <span className="small"><strong>{copy(`实物（已选 ${selectedIds.length} / ${items.length} 件）`,`Items (${selectedIds.length} of ${items.length} selected)`)}</strong></span>
             <div className="actions">
-              <button type="button" className="button sm" onClick={()=>setSelectedIds(items.map(i=>i.item_id))}>Select all ({items.length})</button>
-              <button type="button" className="button sm" onClick={()=>setSelectedIds(items[0]?.item_id?[items[0].item_id]:[])}>Select first only</button>
+              <button type="button" className="button sm" onClick={()=>setSelectedIds(items.map(i=>i.item_id))}>{copy("全选","Select all")} ({items.length})</button>
+              <button type="button" className="button sm" onClick={()=>setSelectedIds(items[0]?.item_id?[items[0].item_id]:[])}>{copy("只选第一件","Select first only")}</button>
             </div>
           </div>
           <div className="role-grid" style={{marginTop:6}}>
@@ -3076,18 +3114,18 @@ function ItemInstructionForm({items,orderId,storage=false,preselected=false,rece
                 checked={selectedIds.includes(item.item_id)}
                 onChange={e=>setSelectedIds(cur=>e.target.checked?[...cur,item.item_id]:cur.filter(x=>x!==item.item_id))}
               />
-              <span><strong className="code">{item.code}</strong><small>{item.order_no?`Order ${item.order_no}`:"Uncommissioned"}</small></span>
+              <span><strong className="code">{item.code}</strong><small>{item.order_no?copy("订单 ","Order ")+item.order_no:copy("未委托","Uncommissioned")}</small></span>
             </label>)}
           </div>
         </div>
       )}
-      {!storage&&<label>Requested action<select name="action" value={action} onChange={e=>setAction(e.target.value)}>
-        <option value="return_to_seller">Return to seller</option><option value="to_forwarder">Send to freight forwarder</option>
-        <option value="to_domestic_address">Send to a domestic address</option><option value="retain">Extend storage</option>
-        <option value="reserve_reference">Reserve as reference sample (90 days)</option></select></label>}
-      {currentAction==="retain"&&<Field name="days" label="Additional storage days" type="number" min={1} max={365} step={1} value={30}/>}
+      {!storage&&<label>{copy("处置方式","Requested action")}<select name="action" value={action} onChange={e=>setAction(e.target.value)}>
+        <option value="return_to_seller">{copy("退回卖家","Return to seller")}</option><option value="to_forwarder">{copy("寄往集运仓","Send to freight forwarder")}</option>
+        <option value="to_domestic_address">{copy("寄往境内地址","Send to a domestic address")}</option><option value="retain">{copy("延长仓储","Extend storage")}</option>
+        <option value="reserve_reference">{copy("留作参考样（90 天）","Reserve as reference sample (90 days)")}</option></select></label>}
+      {currentAction==="retain"&&<Field name="days" label={copy("延长保管天数","Additional storage days")} type="number" min={1} max={365} step={1} value={30}/>}
       {needsDestination&&<>
-        {recentDestinations.length>0&&<label>Quick-fill from saved / recent addresses (optional)
+        {recentDestinations.length>0&&<label>{copy("从已保存或最近使用的地址填入（选填）","Quick-fill from saved / recent addresses (optional)")}
           <select defaultValue="" onChange={e=>{
             const idx=Number(e.target.value);
             const picked=Number.isInteger(idx)&&idx>=0?recentDestinations[idx]:null;
@@ -3097,32 +3135,34 @@ function ItemInstructionForm({items,orderId,storage=false,preselected=false,rece
             setAddress(String(picked.address??""));
             setMemberCode(String(picked.member_code??""));
           }}>
-            <option value="">— Choose a recent recipient &amp; address —</option>
+            <option value="">{copy("选择最近使用的收件人及地址","— Choose a recent recipient & address —")}</option>
             {recentDestinations.map((d:Row,idx:number)=><option key={idx} value={String(idx)}>
-              {d.recipient} · {d.phone} · {String(d.address??"").slice(0,48)}{d.member_code?` (Member ${d.member_code})`:""}
+              {d.recipient} · {d.phone} · {String(d.address??"").slice(0,48)}{d.member_code?copy(`（会员号 ${d.member_code}）`,` (Member ${d.member_code})`):""}
             </option>)}
           </select>
         </label>}
-        <label>Recipient<input name="recipient" required value={recipient} onChange={e=>setRecipient(e.target.value)}/></label>
-        <label>Destination phone<input name="phone" required value={phone} onChange={e=>setPhone(e.target.value)}/></label>
-        <label>{currentAction==="return_to_seller"?"Return address supplied by your seller":"Destination address"}<textarea name="address" required value={address} onChange={e=>setAddress(e.target.value)}/></label>
+        <label>{copy("收件人","Recipient")}<input name="recipient" required value={recipient} onChange={e=>setRecipient(e.target.value)}/></label>
+        <label>{copy("收件电话","Destination phone")}<input name="phone" required value={phone} onChange={e=>setPhone(e.target.value)}/></label>
+        <label>{currentAction==="return_to_seller"?copy("卖家提供的退货地址","Return address supplied by your seller"):copy("收件地址","Destination address")}<textarea name="address" required value={address} onChange={e=>setAddress(e.target.value)}/></label>
       </>}
-      {currentAction==="to_forwarder"&&<label>Forwarder member code<input name="member_code" required value={memberCode} onChange={e=>setMemberCode(e.target.value)}/></label>}
+      {currentAction==="to_forwarder"&&<label>{copy("集运仓会员号","Forwarder member code")}<input name="member_code" required value={memberCode} onChange={e=>setMemberCode(e.target.value)}/></label>}
       {currentAction==="return_to_seller"&&<>
-        <Field name="deadline" label="Seller’s return deadline (your local time)" type="datetime-local" required={false}/>
+        <Field name="deadline" label={copy("卖家退货截止时间（本地时间）","Seller’s return deadline (your local time)")} type="datetime-local" required={false}/>
         <details className="card">
-          <summary>Seller details for a combined return</summary>
-          <p className="small muted">If you plan to combine returns from different orders and inbound parcels, enter the same seller’s shop name or shop ID for each return. The warehouse checks the items’ declared supplier before they can be combined.</p>
-          <label>Seller’s shop name (optional)<input name="seller_name" maxLength={120}/></label>
-          <label>Seller’s shop ID (optional)<input name="seller_id" maxLength={120}/></label>
+          <summary>{copy("合并退货的卖家信息","Seller details for a combined return")}</summary>
+          <p className="small muted">{copy("如需合并不同订单或入仓包裹的退货，请为每件实物填写同一卖家的店铺名称或编号。仓库须核对申报的供应商后才可合并。",
+            "If you plan to combine returns from different orders and inbound parcels, enter the same seller’s shop name or shop ID for each return. The warehouse checks the items’ declared supplier before they can be combined.")}</p>
+          <label>{copy("卖家店铺名称（选填）","Seller’s shop name (optional)")}<input name="seller_name" maxLength={120}/></label>
+          <label>{copy("卖家店铺编号（选填）","Seller’s shop ID (optional)")}<input name="seller_id" maxLength={120}/></label>
         </details>
       </>}
       <label className="check"><input name="agree" required type="checkbox"/>{currentAction==="return_to_seller"?
-        "I have arranged the return with my seller and will pay the return shipping fee.":"I authorize this request subject to the current terms and quote."}</label>
+        copy("我已与卖家商定退货，并由我承担退货运费。","I have arranged the return with my seller and will pay the return shipping fee."):
+        copy("我同意依据当前条款和报价授权此申请。","I authorize this request subject to the current terms and quote.")}</label>
     </Form>
     {pendingPlan&&<div className="notice">
-      <p role="status">Previous instructions for <span className="code">{pendingPlan.map(entry=>entry.item.code).join(", ")}</span> may already be saved. Check these requests before starting new instructions.</p>
-      <Action primary run={()=>submitInstructions(pendingPlan,true)}>Check previous instructions</Action>
+      <p role="status">{copy("这些实物的先前指令可能已保存：","Previous instructions for ")}<span className="code">{pendingPlan.map(entry=>entry.item.code).join(", ")}</span>{copy("。提交新指令前，请先核对当前请求。"," may already be saved. Check these requests before starting new instructions.")}</p>
+      <Action primary run={()=>submitInstructions(pendingPlan,true)}>{copy("核对先前指令","Check previous instructions")}</Action>
     </div>}
     {recoveryError&&<ErrorBlock error={recoveryError}/>}
     {savedNotice&&<p className="notice" role="status">{savedNotice}</p>}
@@ -3139,6 +3179,7 @@ function OrderHandling({
 }) {
   const stamp=useWorkspaceStamp();
   const {locale}=useLocale();
+  const {copy,handling,error:failure}=customerFulfillmentCopy(locale);
   const desk=useLoad("/me/desk");
   const [selected,setSelected]=useState<string[]>([]);
   const items:Row[]=order.items.filter((item:Row)=>item.item_id);
@@ -3147,20 +3188,22 @@ function OrderHandling({
   const awaiting=items.filter(item=>!item.handling_hold&&item.instruction?.awaiting_batch);
   const selection=selected.filter(id=>awaiting.some(item=>item.instruction.id===id));
   return <>
-    {desk.error&&<><ErrorBlock error={desk.error}/><button type="button" onClick={desk.reload}>Retry saved destinations</button></>}
-    {!desk.data&&!desk.error&&<p role="status">Loading saved destinations…</p>}
-    <Panel title={storage?"Storage by item":"Instructions by item"}>
-      <Table headers={["Item","Warehouse status","Storage through","Paid through","Active instruction"]} rows={items.map(item=>[
+    {desk.error&&<><ErrorBlock error={copy("无法读取已保存的收件地址。","Saved destinations could not be loaded.")}/>
+      <button type="button" onClick={desk.reload}>{copy("重新加载收件地址","Retry saved destinations")}</button></>}
+    {!desk.data&&!desk.error&&<p role="status">{copy("正在加载收件地址…","Loading saved destinations…")}</p>}
+    <Panel title={storage?copy("逐件保管状态","Storage by item"):copy("逐件处置指令","Instructions by item")}>
+      <Table headers={locale==="zh-CN"?["实物","仓储状态","保管到期","已付费至","当前指令"]:["Item","Warehouse status","Storage through","Paid through","Active instruction"]} rows={items.map(item=>[
         onOpenItem?<CodeButton code={item.code} onClick={()=>onOpenItem({...item,order_no:order.public_no})}/>:<span className="code">{item.code}</span>,
-        label(item.custody_state),stamp(item.storage_until),stamp(item.paid_storage_until),
-        <div className="actions">{item.handling_hold&&<Tag tone="yellow">{handlingHoldLabel[item.handling_hold]}</Tag>}
-        {item.instruction?<><Tag>{label(item.instruction.action)}</Tag>{!storage&&!item.handling_hold&&item.instruction.awaiting_batch&&
+        handling(item.custody_state),stamp(item.storage_until),stamp(item.paid_storage_until),
+        <div className="actions">{item.handling_hold&&<Tag tone="yellow">{handling(item.handling_hold)}</Tag>}
+        {item.instruction?<><Tag>{handling(item.instruction.action)}</Tag>{!storage&&!item.handling_hold&&item.instruction.awaiting_batch&&
           <label className="small"><input type="checkbox" checked={selection.includes(item.instruction.id)} onChange={e=>
-            setSelected(current=>e.target.checked?[...current,item.instruction.id]:current.filter(id=>id!==item.instruction.id))}/> Select for shipping</label>}
+            setSelected(current=>e.target.checked?[...current,item.instruction.id]:current.filter(id=>id!==item.instruction.id))}/> {copy("选入发运批次","Select for shipping")}</label>}
           {item.instruction.can_cancel===true&&<Action key={item.instruction.id} idempotent onSettled={onSave} run={async key=>{
-            await request("/me/dispositions/"+item.instruction.id+"/cancel","POST",{},key);
+            await request("/me/dispositions/"+item.instruction.id+"/cancel","POST",{},key)
+              .catch(e=>{throw new Error(failure(e instanceof RequestError?e.code:undefined));});
           }}>{locale==="zh-CN"?"撤回申请":"Cancel"}</Action>}</>:!item.handling_hold?"—":null}</div>,
-      ])} empty="No warehouse items are linked to this inspection."/>
+      ])} empty={copy("本单尚未关联在库实物。","No warehouse items are linked to this inspection.")}/>
       {!storage&&selection.length>0&&<Action primary run={async()=>{
         let batch:Row|undefined;
         try {
@@ -3170,73 +3213,77 @@ function OrderHandling({
           await request("/dispatch-batches/"+created.batch_id+"/confirm","POST",{revision:created.revision});
         } catch(error) {
           if(batch) onOpenBatch?.(batch.batch_id);
-          throw error;
+          throw new Error(failure(error instanceof RequestError?error.code:undefined));
         } finally {onSave();desk.reload();}
-      }}>Confirm selected items for quoting ({selection.length})</Action>}
-      <p><Link href={storage?"/orders/"+order.public_no+"/dispositions":"/account/billing"}>{storage?"Review other handling options":"Open shipping and storage quotes"}</Link></p>
-      {!storage&&<p className="muted"><Link href="/items">Review shipping batches and warehouse items</Link> to resume an unconfirmed batch, combine eligible items across orders, or amend unshipped details.</p>}
+      }}>{copy("确认所选实物并申请报价","Confirm selected items for quoting")} ({selection.length})</Action>}
+      <p><Link href={storage?"/orders/"+order.public_no+"/dispositions":"/account/billing"}>{storage?copy("查看其他处置方式","Review other handling options"):copy("查看发运和仓储报价","Open shipping and storage quotes")}</Link></p>
+      {!storage&&<p className="muted"><Link href="/items">{copy("查看发运批次和在库实物","Review shipping batches and warehouse items")}</Link>
+        {copy("，可继续处理未确认的批次、跨单合并符合条件的实物，或修改尚未发运的信息。"," to resume an unconfirmed batch, combine eligible items across orders, or amend unshipped details.")}</p>}
     </Panel>
-    <Panel title={storage?"Storage quotes":"Shipping and storage quotes"}>
-      <Table headers={["Action","Batch","Quote version","Amount","Status","Expires"]} rows={order.quotes.filter((q:Row)=>!storage||q.purpose==="storage").map((q:Row)=>[
-        label(q.action),
+    <Panel title={storage?copy("仓储报价","Storage quotes"):copy("发运和仓储报价","Shipping and storage quotes")}>
+      <Table headers={locale==="zh-CN"?["处置方式","批次","报价版本","金额","状态","到期时间"]:["Action","Batch","Quote version","Amount","Status","Expires"]} rows={order.quotes.filter((q:Row)=>!storage||q.purpose==="storage").map((q:Row)=>[
+        handling(q.action),
         q.batch_id&&onOpenBatch?<CodeButton code={`#${String(q.batch_id).slice(0,8)}`} onClick={()=>onOpenBatch(q.batch_id)}/>:"—",
-        <Link href={"/orders/"+order.public_no+"/quotes/"+q.id}>Version {q.revision}</Link>,
-        usd(q.amount_cents),
-        q.unified_dispatch_billing?<Link href="/shipments">{locale==="zh-CN"?"查看发运账单":"Open shipment billing"}</Link>:<Tag>{label(q.state)}</Tag>,
+        <Link href={"/orders/"+order.public_no+"/quotes/"+q.id}>{copy("版本","Version")} {q.revision}</Link>,
+        Number.isSafeInteger(q.amount_cents)?formatCurrencyFact(q.amount_cents,"USD",locale):copy("待核对","Under review"),
+        q.unified_dispatch_billing?<Link href="/shipments">{locale==="zh-CN"?"查看发运账单":"Open shipment billing"}</Link>:<Tag>{handling(q.state)}</Tag>,
         stamp(q.expires_at),
-      ])} empty="No fulfillment quotes are linked to this inspection."/>
+      ])} empty={storage?copy("本单暂无仓储报价。","No storage quotes are linked to this inspection."):copy("本单暂无发运或仓储报价。","No fulfillment quotes are linked to this inspection.")}/>
     </Panel>
-    <Panel title={storage?"Request more storage time":"Give the warehouse an instruction"}>
-      {!allowed?<Empty>Item handling becomes available after the inspection is complete or cancelled.</Empty>:
+    <Panel title={storage?copy("申请延长保管时间","Request more storage time"):copy("向仓库提交处置指令","Give the warehouse an instruction")}>
+      {!allowed?<Empty>{copy("质检完成或取消后方可提交处置指令。","Item handling becomes available after the inspection is complete or cancelled.")}</Empty>:
         <ItemInstructionForm
           key={String(storage)}
           items={eligible.map(i=>({...i,order_no:order.public_no}))}
           orderId={order.id}
+          orderLocale={locale}
           storage={storage}
-          recentDestinations={desk.data?.recent_destinations??[]}
+          recentDestinations={desk.error?[]:desk.data?.recent_destinations??[]}
           onSave={onSave}
         />}
     </Panel>
-    {!storage&&<Panel title="Parcels handed over to a carrier">
-      <Table headers={["Handling","Actual tracking number","Batch","Warehouse handover",""]} rows={order.shipments.map((shipment:Row)=>[
-        label(shipment.action),
+    {!storage&&<Panel title={copy("已交接给承运商的包裹","Parcels handed over to a carrier")}>
+      <Table headers={locale==="zh-CN"?["处置方式","实际运单号","批次","仓库交接时间",""]:["Handling","Actual tracking number","Batch","Warehouse handover",""]} rows={order.shipments.map((shipment:Row)=>[
+        handling(shipment.action),
         onOpenTracking?<CodeButton code={shipment.tracking_norm} onClick={()=>onOpenTracking({kind:"shipments",id:shipment.id,code:shipment.tracking_norm})}/>:<Link className="code" href={"/orders/"+order.public_no+"/shipments/"+shipment.id}>{shipment.tracking_norm}</Link>,
         shipment.batch_id&&onOpenBatch?<CodeButton code={`#${String(shipment.batch_id).slice(0,8)}`} onClick={()=>onOpenBatch(shipment.batch_id)}/>:"—",
         stamp(shipment.shipped_at),
-        <Link className="small" href={"/orders/"+order.public_no+"/shipments/"+shipment.id}>Details →</Link>,
-      ])} empty="The warehouse has not handed over any parcels linked to this order."/>
+        <Link className="small" href={"/orders/"+order.public_no+"/shipments/"+shipment.id}>{copy("详情","Details")} →</Link>,
+      ])} empty={copy("本单暂无已交接给承运商的包裹。","The warehouse has not handed over any parcels linked to this order.")}/>
     </Panel>}
   </>;
 }
 
 export function OrderFulfillment({order,id,kind}:{order?:string;id:string;kind:"quotes"|"shipments"}) {
   const stamp=useWorkspaceStamp();
+  const {locale}=useLocale();
+  const {copy,handling}=customerFulfillmentCopy(locale);
   const lookup=useLoad(order?"/orders/by-number/"+order:null);
   const record=useLoad(order?(lookup.data?"/orders/"+lookup.data.id+"/"+kind+"/"+id:null):"/"+kind+"/"+id);
-  const data=record.data;
   const error=lookup.error||record.error;
+  const data=error?undefined:record.data;
   const destination=data?.destination_snapshot;
   return <>
-    <div className="page-head"><Link href={order?"/orders/"+order+"/dispositions":"/parcels?tab=outgoing"}>{order?"← Order item instructions":"← Outgoing parcels"}</Link>
-      <h1>{kind==="quotes"?"Fulfillment quote":"Shipment details"}</h1>{order&&<p className="code">{order}</p>}</div>
-    {error&&<><ErrorBlock error={error}/><button type="button" onClick={()=>{lookup.reload();record.reload();}}>Retry details</button></>}
-    {!data&&!error&&<p role="status">Loading the order record…</p>}
+    <div className="page-head"><Link href={order?"/orders/"+order+"/dispositions":"/parcels?tab=outgoing"}>{order?copy("← 订单处置指令","← Order item instructions"):copy("← 发出包裹","← Outgoing parcels")}</Link>
+      <h1>{kind==="quotes"?copy("履约报价","Fulfillment quote"):copy("发运详情","Shipment details")}</h1>{order&&<p className="code">{order}</p>}</div>
+    {error&&<><ErrorBlock error={lookup.denied||record.denied?copy("记录不存在或无权查看。","Record not found or access denied."):copy("未能加载履约详情。","The fulfillment record could not be loaded.")}/><button type="button" onClick={()=>{lookup.reload();record.reload();}}>{copy("重新加载详情","Retry details")}</button></>}
+    {!data&&!error&&<p role="status">{copy("正在加载订单记录…","Loading the order record…")}</p>}
     {data&&kind==="quotes"&&<FulfillmentQuote quote={data} onUpdate={record.reload}/>}
     {data&&kind==="shipments"&&<>
-      <Panel title="Warehouse handover">
+      <Panel title={copy("仓库交接","Warehouse handover")}>
         <ContactSupport kind="shipment" reference={id} order={order}/>
         <dl className="location-facts">
-          <div><dt>Handling</dt><dd>{label(data.action)}</dd></div>
-          <div><dt>Tracking number</dt><dd className="code">{data.tracking_norm}</dd></div>
-          <div><dt>Handed to carrier</dt><dd>{stamp(data.shipped_at)}</dd></div>
-          <div><dt>Recorded weight</dt><dd>{data.weight_g} g</dd></div>
-          {destination&&<div><dt>Destination</dt><dd>{destination.recipient} · {destination.address}{destination.member_code?" · "+destination.member_code:""}</dd></div>}
+          <div><dt>{copy("处置方式","Handling")}</dt><dd>{handling(data.action)}</dd></div>
+          <div><dt>{copy("运单号","Tracking number")}</dt><dd className="code">{data.tracking_norm}</dd></div>
+          <div><dt>{copy("交接给承运商","Handed to carrier")}</dt><dd>{stamp(data.shipped_at)}</dd></div>
+          <div><dt>{copy("记录重量","Recorded weight")}</dt><dd>{data.weight_g==null?"—":data.weight_g+" g"}</dd></div>
+          {destination&&<div><dt>{copy("目的地","Destination")}</dt><dd>{destination.recipient} · {destination.address}{destination.member_code?" · "+destination.member_code:""}</dd></div>}
         </dl>
-        <Table headers={["Item code","Returned to warehouse"]} rows={(data.items??[]).map((item:Row)=>[
+        <Table headers={locale==="zh-CN"?["实物编号","退回仓库时间"]:["Item code","Returned to warehouse"]} empty={copy("本次发运暂无可查看的实物记录。","No item records are available for this shipment.")} rows={(data.items??[]).map((item:Row)=>[
           <Link className="code" href={"/items?item="+encodeURIComponent(item.code)}>{item.code}</Link>,stamp(item.returned_at),
         ])}/>
       </Panel>
-      <TrackView kind="shipments" id={id} embedded/>
+      <TrackView kind="shipments" id={id} embedded fulfillmentLocale={locale}/>
     </>}
   </>;
 }
