@@ -117,9 +117,18 @@ export function AiReservationEvidenceActions({ row, copy, refreshing, reload, no
       <SourceDigestFields copy={copy} />
     </Form>}
     {pending && <>
-      <p className="small">{copy("Awaiting independent review", "等待独立复核")}{" · "}
-        <code>{String(pending.provider_invoice_ref)} / {String(pending.provider_line_ref)}</code>
-        {" · "}{String(pending.billed_cents)} {copy("US cents", "美分")}</p>
+      <dl className="small">
+        <dt>{copy("Evidence awaiting independent review", "等待独立复核的凭证")}</dt>
+        <dd><code>{String(pending.provider_invoice_ref)} / {String(pending.provider_line_ref)}</code></dd>
+        <dt>{copy("Declared source and billing period", "登记的来源及账期")}</dt>
+        <dd>{pending.source_kind === "provider_statement" ? copy("Provider statement", "供应商账单")
+          : pending.source_kind === "provider_confirmation" ? copy("Provider confirmation", "供应商书面确认")
+          : copy("Source not identified", "来源未标明")}{" · "}{String(pending.billing_period ?? "—")}</dd>
+        <dt>{copy("Declared result and amount", "登记的结果及金额")}</dt>
+        <dd>{pending.outcome === "confirmed_no_charge" ? copy("Provider confirmed no charge", "供应商确认未收费")
+          : pending.outcome === "charged" ? copy("Provider charged this attempt", "供应商对本次尝试计费")
+          : copy("Outcome not identified", "结果未标明")}{" · "}{String(pending.billed_cents ?? "—")} {copy("US cents", "美分")}</dd>
+      </dl>
       {pending.can_review === true ? <Form idempotent disabled={refreshing}
         label={copy("Record independent review", "记录独立复核决定")}
         run={async (f, key) => {
@@ -148,7 +157,7 @@ export function AiReservationEvidenceActions({ row, copy, refreshing, reload, no
             <input name="provider_attempt_ref" required pattern="[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}" maxLength={128} />
           </label>
           <SourceDigestFields copy={copy} />
-          <label><input name="exact" type="checkbox" required />{" "}{copy("I verified this source, exact attempt and amount.", "我已核对供应商原始凭证、本次唯一尝试和金额。")}</label>
+          <label><input name="exact" type="checkbox" required />{" "}{copy("I verified the source, exact attempt, billing period and amount.", "我已核对供应商原始凭证、唯一对应的尝试、账期和金额。")}</label>
         </>}
         {decision === "reject" && <label>{copy("Reason", "驳回原因")}
           <select name="reason_code" required defaultValue="">

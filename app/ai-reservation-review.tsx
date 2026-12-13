@@ -101,7 +101,7 @@ export function AiReservationReview({ ledger, returnTo }: {
           headers={[
             copy("Reservation", "预占编号"), copy("Statement and line", "账单及明细行"),
             copy("Actual provider amount (minor units)", "供应商实账（最小币种单位）"),
-            copy("Outcome", "核销结果"), copy("Period / recorded time", "账期 / 入账时间"),
+            copy("Outcome", "核销结果"), copy("Evidence provenance", "凭证来源"), copy("Period / recorded time", "账期 / 入账时间"),
           ]}
           empty={copy("No reconciled reservation records.", "暂无已经核销的预占。")}
           rows={ledger.data.adjustments.filter((entry: Row) => typeof entry.reservation_id === "string" && entry.reservation_id)
@@ -112,6 +112,7 @@ export function AiReservationReview({ ledger, returnTo }: {
               entry.outcome === "confirmed_no_charge" ? copy("Released; no charge verified", "已释放；经查未收费")
                 : entry.outcome === "charged" ? copy("Charged; reconciled", "已收费；已核销")
                 : copy("Reconciled", "已核销"),
+              entry.evidence_source === "manual_verified" ? copy("Independently reviewed by staff", "员工独立人工复核") : copy("Verification source not recorded", "未记录验真来源"),
               String(entry.billing_period ?? "—") + " / " + (entry.created_at ? stamp(entry.created_at) : "—"),
             ])}
         />
