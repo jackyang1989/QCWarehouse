@@ -455,6 +455,12 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
     assert.equal(staffTabs("warehouse",[role]).some(([url])=>url===h24),allowed);
   }
   const desk="/staff/dispatch/shift-handover?warehouse_id="+wh.id;
+  const {shiftHandoverEntry}=await import("../app/warehouse-shift-entry");
+  const link=shiftHandoverEntry(new URLSearchParams({warehouse_id:wh.id.toUpperCase(),work_item_id:wi.id,page:"99",extra:"omit"}));
+  assert.equal(link,`warehouse_id=${wh.id}&work_item_id=${wi.id}`);
+  assert.equal(shiftHandoverEntry(new URLSearchParams({work_item_id:wi.id})), "");
+  assert.equal(shiftHandoverEntry(new URLSearchParams({warehouse_id:wh.id,work_item_id:"not-a-task"})), `warehouse_id=${wh.id}`);
+  assert.equal((await admin.fetch("/staff/dispatch/shift-handover?"+link)).detail.id,wi.id);
   await customer.fetch(desk,undefined,"GET",403);
   await admin.fetch("/staff/dispatch/shift-handover?warehouse_id="+randomUUID(),undefined,"GET",404);
   const pre=await inspector1.fetch(desk);

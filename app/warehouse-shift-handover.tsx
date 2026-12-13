@@ -2,6 +2,8 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { shiftHandoverEntry } from "./warehouse-shift-entry";
 import { useLocale } from "./locale-context";
 import { readPersistedCapture, sha256HexOfBlob } from "./capture-local-store";
 import { Action, ErrorBlock, Form, request, stamp, text, useLoad, type Row } from "./ui";
@@ -62,7 +64,10 @@ function Pages({data,name,change}:{data:Row;name:Page;change:Change}) {
 
 export function WarehouseShiftHandover() {
   const {t,zh,state}=useCopy();
-  const [params,setParams]=useState("");
+  const entry=shiftHandoverEntry(useSearchParams());
+  const [selection,setSelection]=useState<{entry:string;params:string}>();
+  const params=selection?.entry===entry?selection.params:entry;
+  const setParams=(next:string)=>setSelection({entry,params:next});
   const [view,setView]=useState("tasks");
   const [message,setMessage]=useState("");
   const {data:d,error,reload}=useLoad(base+"?"+params);
@@ -229,10 +234,12 @@ function Work({w,supervisor,done}:{w:Row;supervisor:boolean;done:Done}) {
         ? t("复核退回：待主管重派并扫码接班。","QA return: a supervisor must reassign the task and the delegate must scan to accept.")
         : w.pause_reason}</p>}
       <h3>{t("指定接班人","Select next operator")}</h3>
-      <small>{t("提交后暂停当前执行权。请先保存本机工作，核实设备状态，说明剩余事项。接班时会重验岗位、排班和技能。","Submission pauses execution. Save local work, check equipment and describe remaining steps. Eligibility is rechecked at acceptance.")}</small>
+      <small>{qaReturn
+        ? t("任务会保持暂停，直到接手人核验实物并扫码接班。","The task stays paused until the delegate verifies the physical items and scans to accept.")
+        : t("提交后暂停当前执行权。请先保存本机工作，核实设备状态，说明剩余事项。接班时会重验岗位、排班和技能。","Submission pauses execution. Save local work, check equipment and describe remaining steps. Eligibility is rechecked at acceptance.")}</small>
       {qaReturn&&!supervisor?<div className={styles.hold}>{t("此任务须由主管发起复核退回重派。","Only a supervisor can reassign this returned task.")}</div>:
       !w.staff.length?<div className={styles.hold}>{t("没有可接班的在岗员工，请主管核对排班、仓库授权和技能。","No eligible replacement. Ask a supervisor to check shifts, scope and skills.")}</div>:
-      <Form idempotent label={t("暂停并发起交接","Pause and hand over")} run={async(f,key)=>{
+      <Form idempotent label={qaReturn?t("发起复核退回重派","Start QA-return reassignment"):t("暂停并发起交接","Pause and hand over")} run={async(f,key)=>{
         await request("/staff/dispatch/work-items/"+w.id+"/handovers","POST",{
           expected_generation:w.execution_generation,to_user_id:text(f,"person"),to_workstation_id:text(f,"station")||null,
           handover_type:qaReturn?"qa_return_reassign":text(f,"kind")||"relay",reason:text(f,"reason"),

@@ -361,7 +361,10 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
         "A supervisor must reassign the returned task in Shift Handover and the designated inspector must scan to accept. A regular departure handover cannot replace this.")}</p>}
       {awaiting && !qaHandoverPending && <p className="notice">{l("尚有交接未确认或撤销后无人接班，不能归档。请在班次交接页核对，未指派任务由主管重新分派后刷新。","Departure blocked by an outstanding handover or unassigned task. Review Shift Handover, have a supervisor reassign unclaimed work, then refresh.")}</p>}
       {work.map(w => <p key={w.id}>{taskLabel(w)} · {status(w.dispatch_status==="queued"?"queued_task":w.dispatch_status,l)} · {stamp(w.sla_due_at)}
-        {w.handover_id && (w.incoming ? l(" · 待该员工接班"," · Awaiting this employee") : " → "+w.delegate_name)}</p>)}
+        {w.handover_id && (w.incoming ? l(" · 待该员工接班"," · Awaiting this employee") : " → "+w.delegate_name)}
+        {w.qa_return_handover_required===true && w.warehouse_id && <> · <Link
+          href={"/wh/shift-handover?"+new URLSearchParams({warehouse_id:w.warehouse_id,work_item_id:w.id}).toString()}>
+          {l("打开此任务的班次交接","Open this task in Shift Handover")}</Link></>}</p>)}
     </Panel>}
     {tickets.length > 0 && <Panel title={l("未结客服工单","Open support cases")} badge={<Link href="/admin/tickets">{l("客服工作台","Support desk")}</Link>}>
       {tickets.map(k=><p key={k.id}><Link href={"/admin/tickets/"+k.id}>{k.public_no}</Link> · {status(k.state,l)}
