@@ -781,13 +781,37 @@ export function customerIncidentProposal(state:string,resolution:Record<string,u
     customer_note:proposal_visible&&!decision_required?resolution.customer_note??null:null};
 }
 
+// A support conversation may already be resolved when the separate incident
+// decision brings it back into the queue. Lock the ticket before its owner,
+// matching offboarding, and before any message obtains a ticket FK lock.
+function lockIncidentTicket(db:DB,id:string) {
+  return one<{id:string;org_id:string|null;order_id:string|null;assignee_id:string|null}>(
+    db,"select id,org_id,order_id,assignee_id from tickets where id=$1 for update",[id]);
+}
+
+async function transitionIncidentTicket(
+  db:DB,
+  ticket:Awaited<ReturnType<typeof lockIncidentTicket>>,
+  state:"waiting_customer"|"waiting_internal"|"resolved",
+) {
+  if(state!=="resolved" && ticket.assignee_id) {
+    // tickets also imports the customer-facing incident projection.
+    const {activeTicketOwner}=await import("./tickets");
+    if(!await activeTicketOwner(db,ticket.assignee_id)) {
+      await db.query("update tickets set state=$2,assignee_id=null,revision=revision+1 where id=$1",[ticket.id,state]);
+      return;
+    }
+  }
+  await db.query("update tickets set state=$2 where id=$1",[ticket.id,state]);
+}
+
 export async function approveIncidentResolution(db:DB,actor:Actor,incidentId:string,input:{reason?:string}) {
   role(actor,"finance","super_admin");
   const ic=await one(db,"select * from incident_cases where id=$1 for update",[incidentId]);
   guard(ic.state==="proposed","INCIDENT_UNAVAILABLE","Only proposed incident resolutions can be approved.");
   const res=(ic.resolution??{}) as Record<string,unknown>;
   guard(res.proposed_by!==actor.id,"SELF_REVIEW_FORBIDDEN","Incident compensation proposals must be approved by a different reviewer.",403);
-  const ticket=await one(db,"select * from tickets where id=$1 for update",[ic.ticket_id]);
+  const ticket=await lockIncidentTicket(db,ic.ticket_id);
 
   // If service_refund_cents > 0, create a standard Stripe refund request on the original inspection payment (not exceeding Stripe balance)
   let serviceRefundId:string|null=null;
@@ -817,7 +841,7 @@ export async function approveIncidentResolution(db:DB,actor:Actor,incidentId:str
     compensation_state:Number(res.compensation_cents??0)>0?"approved_unpaid":"none",
   };
   await db.query("update incident_cases set state=$3,resolution=$2 where id=$1",[incidentId,nextRes,incidentAwaitingCustomer]);
-  await db.query("update tickets set state='waiting_customer' where id=$1",[ic.ticket_id]);
+  await transitionIncidentTicket(db,ticket,"waiting_customer");
   await db.query(
     `insert into ticket_events(id,ticket_id,actor_type,actor_id,kind,body)
      values($1,$2,'staff',$3,'message',$4)`,
@@ -885,6 +909,7 @@ export async function customerRespondIncident(
   );
   guard(row.state===incidentAwaitingCustomer,"INCIDENT_UNAVAILABLE","This incident case is not awaiting customer confirmation.");
   const res=(row.resolution??{}) as Record<string,unknown>;
+  const ticket=await lockIncidentTicket(db,row.ticket_id);
   const compCents=Number(res.compensation_cents??0);
   // T103: Customer acceptance records agreement ONLY; if compensation > 0, it enters 'awaiting_payout' and is NEVER marked 'paid' until payment_proof is recorded!
   const nextState=input.decision==="reject"
@@ -906,10 +931,7 @@ export async function customerRespondIncident(
      values($1,$2,'customer',$3,'message',$4)`,
     [uuid(),row.ticket_id,actor.id,input.note?.trim()||`Customer ${input.decision}ed the incident resolution.`]
   );
-  await db.query(
-    "update tickets set state=$2 where id=$1",
-    [row.ticket_id,nextState==="resolved"?"resolved":"waiting_internal"]
-  );
+  await transitionIncidentTicket(db,ticket,nextState==="resolved"?"resolved":"waiting_internal");
   await audit(db,actor,"customer_respond_incident","incident_cases",incidentId,{decision:input.decision,state:nextState});
   return {
     id:incidentId,

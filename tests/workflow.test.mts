@@ -5712,11 +5712,72 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
   assert.equal(recvIncRow.resolution.financial_restricted,true);
   assert.equal(recvIncRow.resolution.compensation_cents,undefined);
 
+  // TASK-179 × T103: resolving the conversation does not settle the incident.
+  // Use each support agent's own activation, claim and resolution, then retire
+  // them via the normal endpoint while the ticket is outside the open set.
+  const incidentEvents="/staff/tickets/"+incCreated.ticket_id+"/events";
+  const ticketSnapshot=async(db:Pick<import("../packages/db").DB,"query">=pool)=>(await db.query(
+    "select id,public_no,org_id,order_id,warehouse_id,assignee_id,state,revision from tickets where id=$1",
+    [incCreated.ticket_id])).rows[0];
+  async function retireIncidentOwner(expectedState:"open"|"waiting_internal") {
+    const agent=new Client(),email="incident-"+randomUUID()+"@qcw.test",password="Test7-"+randomUUID();
+    const invite=await admin.fetch("/staff/admin/employees",{
+      display_name:"Incident support",work_email:email,roles:["support"],
+    },"POST",201);
+    const token=invite.activation_token;
+    const setup=await agent.fetch("/staff/invitations/start-mfa",{token});
+    const otp=(offset:number)=>{
+      const counter=Buffer.alloc(8);
+      counter.writeBigUInt64BE(BigInt(Math.floor(Date.now()/30000)+offset));
+      const h=createHmac("sha1",Buffer.from(setup.totp_secret_hex,"hex")).update(counter).digest();
+      return String((h.readUInt32BE(h[19]&15)&0x7fffffff)%1000000).padStart(6,"0");
+    };
+    await agent.fetch("/staff/invitations/accept",{token,password,totp_code:otp(0)});
+    await agent.fetch("/staff/auth/login",{email,password,otp:otp(1)});
+    const taken=await agent.fetch(incidentEvents,{kind:"claim",revision:(await ticketSnapshot()).revision});
+    assert.equal(taken.state,expectedState);
+    const completed=await agent.fetch(incidentEvents,{kind:"resolve",revision:taken.revision,body:"Support conversation completed."});
+    assert.equal(completed.state,"resolved");
+    const before=await ticketSnapshot();
+    assert.equal(before.assignee_id,invite.user_id);
+    if(expectedState==="waiting_internal") {
+      // Exercise rejection with an eligible owner on the same approved offer.
+      // Roll it back so the existing acceptance and payout tests are unchanged.
+      const {customerRespondIncident}=await import("../packages/core/storage");
+      const customer=(await c.fetch("/me")).actor;
+      const client=await pool.connect();
+      try {
+        await client.query("begin");
+        const rejected=await customerRespondIncident(client,customer,incId,{decision:"reject"});
+        assert.equal(rejected.state,"customer_rejected");
+        assert.deepEqual(await ticketSnapshot(client),{...before,state:"waiting_internal"});
+      } finally {
+        await client.query("rollback");
+        client.release();
+      }
+    }
+    const departure=await admin.fetch("/staff/admin/employees/"+invite.user_id+"/offboard",{reason:"Resolved support duty ended"});
+    assert.equal(departure.employment_status,"offboarded");
+    assert.deepEqual(await ticketSnapshot(),before);
+    return before;
+  }
+  async function assertReclaimed(before:Awaited<ReturnType<typeof ticketSnapshot>>,state:string) {
+    assert.deepEqual(await ticketSnapshot(),{...before,state,assignee_id:null,revision:before.revision+1});
+    const queue=await admin.fetch("/staff/tickets?assignee=unassigned&state="+state+"&reference="+before.public_no);
+    assert.ok(queue.rows.some((r:{id:string})=>r.id===before.id));
+    const stale=await admin.fetch(incidentEvents,{kind:"claim",revision:before.revision},"POST",409);
+    assert.equal(stale.error.code,"VERSION_CONFLICT");
+    assert.equal((await pool.query("select id from ticket_events where ticket_id=$1 and actor_id=$2 and kind='internal_note'",
+      [before.id,before.assignee_id])).rowCount,1);
+  }
+  const approvalOwner=await retireIncidentOwner("open");
+
   // Admin (finance/super_admin) approves independently
   const approvedInc=await admin.fetch(`/staff/incidents/${incId}/approve`,{
     reason:"Approved $5 service refund and $25 compensation",
   });
   assert.equal(approvedInc.state,"approved_awaiting_customer");
+  await assertReclaimed(approvalOwner,"waiting_customer");
   assert.ok(approvedInc.service_refund_id,"Service refund creates a linked refund record without mixing merchandise compensation into Stripe refund");
 
   // Verify the created refund record only has 500 cents (service fee), NOT 3000 cents
@@ -5741,11 +5802,13 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
     if(!await workOnce()) break;
   }
   assert.equal((await c.fetch("/me/notifications")).rows.filter(row=>row.case_id===incCreated.ticket_id&&row.template==="ticket.reply").length,1);
+  const responseOwner=await retireIncidentOwner("waiting_internal");
   const custAcceptInc=await c.fetch(`/me/incidents/${incId}/response`,{
     decision:"accept",
     note:"I accept the $5 service refund + $25 compensation.",
   });
   assert.equal(custAcceptInc.state,"awaiting_payout");
+  await assertReclaimed(responseOwner,"waiting_internal");
   assert.equal(custAcceptInc.paid,false,"Accepting compensation proposal must not mark payout as completed until payment_proof is recorded (T103)");
   assert(!(await c.fetch("/actions")).rows.some(row=>row.id===incCreated.ticket_id));
   const acceptedCase=(await c.fetch(incidentCasePath)).incident;
