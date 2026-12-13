@@ -100,7 +100,7 @@ export async function planInstructionDelta(db:DB,order:Order,scope:InstructionSc
   const calendar=days ? businessCalendar ?? await resolveCalendarParams(db) : {holidays:new Set<string>(),extraWorkdays:new Set<string>()};
   const committed: string[]=[];
   for(const task of tasks) {
-    const date=dateIso(task.batch_sla_due_at)??current;
+    const date=dateIso(task.batch_sla_due_at)??(task.batch_sla_unverified?null:current);
     if(!date) continue;
     if(days && selected.includes(task)) {
       const next=shiftDeadline(date,days,calendar);

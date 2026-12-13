@@ -447,6 +447,8 @@ async function assertInspectionTaskGatesOpen(
     order_line_id:string;
     line_attributes:Record<string,unknown>;
     compiled_modules:string[]|null;
+    compiled_batch_id:string|null;
+    compiled_sla_due_at:Date|null;
     commerce_cart_id:string|null;
     commercial_snapshot:Record<string,unknown>|null;
     paid_at:Date|null;
@@ -464,12 +466,15 @@ async function assertInspectionTaskGatesOpen(
     db,
     `select t.id, t.state, t.assignment_id, t.group_id, l.order_id, o.state as order_state,
         t.assignee_id,t.planned_assignee_id,t.execution_generation,t.paused_at,t.pause_reason,t.priority,t.required_skill_code,
-        t.order_line_id,t.compiled_modules,l.attributes as line_attributes,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
+        t.order_line_id,t.compiled_modules,t.compiled_batch_id,
+        coalesce(t.batch_sla_due_at,cb.batch_sla_due_at) compiled_sla_due_at,
+        l.attributes as line_attributes,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
         t.warehouse_id,t.reinspection_case_id,
         case when t.reinspection_case_id is not null then ${activeReinspectionSql} else false end reinspection_active
      from inspection_tasks t
      join order_lines l on l.id = t.order_line_id
      join orders o on o.id = l.order_id
+     left join compiled_task_batches cb on cb.id=t.compiled_batch_id and cb.org_id=o.org_id
      where t.id = $1 for update of t`,
     [inspectionTaskId],
   );
@@ -635,7 +640,7 @@ export async function registerDispatchWorkItem(
        planned_assignee_id,current_assignee_id,dispatch_status,execution_generation,paused_at,pause_reason
      ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
      returning id, warehouse_id, task_domain, source_entity_id, inspection_task_id,
-               required_role, required_skill_code, priority, dispatch_status, execution_generation,current_assignee_id`,
+               required_role, required_skill_code, priority, sla_due_at, dispatch_status, execution_generation,current_assignee_id`,
     [
       uuid(),
       input.warehouse_id,
@@ -645,7 +650,7 @@ export async function registerDispatchWorkItem(
       input.required_role,
       input.required_skill_code ?? null,
       input.priority,
-      input.sla_due_at ?? null,
+      carry?.compiled_batch_id ? carry.compiled_sla_due_at : input.sla_due_at ?? null,
       actor.id,
       carry?.planned_assignee_id ?? carry?.assignee_id ?? null,
       carry?.assignee_id ?? null,

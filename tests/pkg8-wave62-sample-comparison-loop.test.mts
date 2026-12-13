@@ -530,7 +530,8 @@ async function receiveAndIdentifyCompareSamples(args: {
   return { pkgId, itemIds, itemCodes, photoIds };
 }
 
-async function compileCompareTask(orderId: string, lineId: string, serviceGroupId: string, itemIds: string[]) {
+async function compileCompareTask(orderId: string, lineId: string, serviceGroupId: string, itemIds: string[],
+  beforeCompile?: (planId:string, key:string) => Promise<void>) {
   const lockRes = await receiverA.client.fetch(
     "/staff/sampling-plans/lock",
     {
@@ -544,10 +545,13 @@ async function compileCompareTask(orderId: string, lineId: string, serviceGroupI
     "POST",
     201,
   );
-  const compRes = await receiverA.client.fetch(`/staff/sampling-plans/${lockRes.body.plan.id}/compile`, {}, "POST", 200);
+  const planId = String(lockRes.body.plan.id);
+  const compileKey = randomUUID();
+  if (beforeCompile) await beforeCompile(planId, compileKey);
+  const compRes = await receiverA.client.fetch(`/staff/sampling-plans/${planId}/compile`, {}, "POST", 200, compileKey);
   const batchId = String(compRes.body.compiled_batch.id);
   const taskId = String(compRes.body.tasks[0].id);
-  return { batchId, taskId, planId: String(lockRes.body.plan.id) };
+  return { batchId, taskId, planId };
 }
 
 let issuedCompare:{orderId:string;lineId:string;reportId:string;rootId:string;releaseId:string;ids:string[];codes:string[]};
@@ -784,6 +788,11 @@ test("T62-2 (32-G): Approved 4-sample online compare pricing & workflow vs > com
 
 test("T62-3 (T47/T48): Commerce-cart 3-to-2 exception conversion & independent R07 pre-report exit on wrong-item sample", async () => {
   const cmp3to2 = await createAndPayCompareCart(custA.client, 3, { locales: ["en-US"] });
+  const {rows:[originalTerm]} = await pool.query<{term: {quantity:number;business_days:number}}>(`
+    SELECT line.term FROM orders o CROSS JOIN LATERAL jsonb_array_elements(o.submission_snapshot->'lines') line(term)
+    WHERE o.id=$1 AND line.term->>'order_line_id'=$2::text`, [cmp3to2.orderId, cmp3to2.lineId]);
+  assert.equal(originalTerm?.term.quantity, 3);
+  assert(originalTerm.term.business_days > 0);
   const recv2 = await receiveAndIdentifyCompareSamples({
     orgId: custA.orgId,
     orderId: cmp3to2.orderId,
@@ -820,9 +829,44 @@ test("T62-3 (T47/T48): Commerce-cart 3-to-2 exception conversion & independent R
   // Now compiling the remaining 2 samples as a 2-sample comparison succeeds cleanly!
   const queued = await pool.query("SELECT id,group_id FROM inspection_tasks WHERE order_line_id=$1 AND state='READY' AND compiled_batch_id IS NULL",[cmp3to2.lineId]);
   assert.equal(queued.rowCount,1,"Conversion created a pending comparison that compilation must preserve");
-  const { taskId } = await compileCompareTask(cmp3to2.orderId, cmp3to2.lineId, cmp3to2.serviceGroupId, recv2.itemIds);
+  const provisionalDeadline = new Date(Date.now() + 40 * 86_400_000).toISOString();
+  const dispatch = await superAdmin.client.fetch("/staff/dispatch/work-items", {
+    warehouse_id: whAId, task_domain: "inspection", source_entity_id: queued.rows[0].id,
+    inspection_task_id: queued.rows[0].id, required_role: "inspector", sla_due_at: provisionalDeadline,
+  }, "POST", 201);
+  assert.equal(dispatch.body.work_item.sla_due_at, provisionalDeadline);
+  const { taskId, batchId, planId } = await compileCompareTask(cmp3to2.orderId, cmp3to2.lineId,
+    cmp3to2.serviceGroupId, recv2.itemIds, async (lockedPlanId, compileKey) => {
+      const blocker = await pool.connect();
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query("SELECT id FROM dispatch_work_items WHERE id=$1 FOR UPDATE", [dispatch.body.work_item.id]);
+        const failure = await receiverA.client.fetch(`/staff/sampling-plans/${lockedPlanId}/compile`, {}, "POST", 409, compileKey);
+        assert.equal(failure.body.error.code, "VERSION_CONFLICT");
+      } finally {
+        try { await blocker.query("ROLLBACK"); } finally { blocker.release(); }
+      }
+      const lockedDetail = await receiverA.client.fetch(`/staff/sampling-plans/${lockedPlanId}`);
+      assert.equal(lockedDetail.body.plan.status, "locked");
+      assert.equal(lockedDetail.body.compiled_batch, null);
+    });
   assert.equal(taskId,queued.rows[0].id);
   assert.deepEqual((await pool.query("SELECT id,group_id FROM inspection_tasks WHERE order_line_id=$1 AND state<>'VOID'",[cmp3to2.lineId])).rows,queued.rows);
+  const compileReplay = await receiverA.client.fetch(`/staff/sampling-plans/${planId}/compile`, {}, "POST", 200);
+  const comparisonBatch = compileReplay.body.compiled_batch;
+  assert.equal(comparisonBatch.id, batchId);
+  assert.equal(comparisonBatch.compiled_qty, 2);
+  assert.equal(comparisonBatch.batch_sla_days, originalTerm.term.business_days);
+  assert(comparisonBatch.batch_sla_due_at);
+  assert.notEqual(comparisonBatch.batch_sla_due_at, provisionalDeadline);
+  assert.equal(compileReplay.body.tasks[0].batch_sla_due_at, comparisonBatch.batch_sla_due_at);
+  const {rows:[sameDispatch]} = await pool.query(
+    "SELECT id,sla_due_at,dispatch_status,execution_generation FROM dispatch_work_items WHERE inspection_task_id=$1", [taskId],
+  );
+  assert.equal(sameDispatch.id, dispatch.body.work_item.id);
+  assert.equal(sameDispatch.sla_due_at.toISOString(), comparisonBatch.batch_sla_due_at);
+  assert.equal(sameDispatch.execution_generation, dispatch.body.work_item.execution_generation);
+  assert.equal(sameDispatch.dispatch_status, dispatch.body.work_item.dispatch_status);
   const premature = await inspectorA.client.fetch("/staff/reports/business/freeze",{order_line_id:cmp3to2.lineId,report_kind:"sample_comparison"},"POST",422);
   assert.equal(premature.body.error.code,"REPORT_FACTS_INCOMPLETE");
   await inspectorA.client.fetch(`/staff/inspection-tasks/${taskId}/compare/assessment`, {

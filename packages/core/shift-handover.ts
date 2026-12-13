@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { DB } from "../db";
 import { guard, one, role, type Actor } from "./common";
 import { handoverPreflight, requireHandoverScope } from "./handover-preflight";
-import { inspectionWarehouseAllowed, inspectionWarehouseJoin } from "./inspection-queue";
+import { inspectionDeadlineSql, inspectionWarehouseAllowed, inspectionWarehouseJoin } from "./inspection-queue";
 import { resolveScopedWarehouses } from "./label-templates";
 import { ALLOWED_STATION_TYPES_BY_DOMAIN, TASK_DOMAINS } from "./scheduling-dispatch";
 import { isSupervisor } from "./wireless-capture";
@@ -96,10 +96,12 @@ export async function shiftHandover(db:DB,actor:Actor,query:URLSearchParams) {
        or exists(select 1 from capture_local_upload_queue_items q where q.device_id=d.id
          and q.queue_state not in ('cleaned_on_device','ready_verified','cleanup_eligible')))
      order by (d.online_status='online') asc,d.device_code`,[wh])).rows;
+  const deadline=inspectionDeadlineSql("coalesce(t.batch_sla_due_at,ctb.batch_sla_due_at,d.sla_due_at,o.sla_due_at)");
   const workSql=`from dispatch_work_items d
     left join inspection_tasks t on t.id=d.inspection_task_id
     ${inspectionWarehouseJoin()}
     left join order_lines l on l.id=t.order_line_id left join orders o on o.id=l.order_id
+    left join compiled_task_batches ctb on ctb.id=t.compiled_batch_id and ctb.org_id=o.org_id
     left join users u on u.id=d.current_assignee_id left join workstations ws on ws.id=d.workstation_id
     left join task_handovers h on h.work_item_id=d.id and h.status='pending_acceptance'
     left join users target on target.id=h.to_user_id left join workstations dest on dest.id=h.to_workstation_id
@@ -108,8 +110,7 @@ export async function shiftHandover(db:DB,actor:Actor,query:URLSearchParams) {
       and ($3 or d.current_assignee_id=$2 or h.to_user_id=$2 or h.initiated_by=$2)`;
   const workColumns=`select d.id,d.warehouse_id,d.inspection_task_id,d.task_domain,d.dispatch_status,
       d.required_role,d.required_skill_code,d.current_assignee_id,d.execution_generation,d.priority,
-      coalesce(d.sla_due_at,t.batch_sla_due_at,o.sla_due_at) deadline,
-      coalesce(d.sla_due_at,t.batch_sla_due_at,o.sla_due_at)<now() overdue,
+      ${deadline} deadline, ${deadline}<now() overdue,
       o.public_no,case when d.source_entity_id !~* '^[0-9a-f-]{36}$' then d.source_entity_id end business_code,
       u.display_name owner,ws.station_code,d.pause_reason,h.id handover_id,h.reason,h.created_at requested_at,
       h.preflight_snapshot->'objects' frozen_objects,h.preflight_snapshot->'saved_inspection_results_count' saved_count,
@@ -121,7 +122,7 @@ export async function shiftHandover(db:DB,actor:Actor,query:URLSearchParams) {
     order by (h.to_user_id=$2) desc nulls last,(h.id is not null) desc,deadline asc nulls last,d.priority,d.created_at,d.id
     limit ${size+1} offset $5`,[...params,(f.work_page-1)*size])).rows;
   const summary=await one(db,`select count(*)::int work,
-      count(*) filter(where coalesce(d.sla_due_at,t.batch_sla_due_at,o.sla_due_at)<now())::int overdue,
+      count(*) filter(where ${deadline}<now())::int overdue,
       count(*) filter(where h.id is not null)::int handovers,count(*) filter(where d.current_assignee_id is null)::int unassigned
       ${workSql}`,params);
   const selected=f.work_item_id?(await db.query<Item>(`${workColumns} ${workSql} and d.id=$5`,[...params,f.work_item_id])).rows[0]:tasks[0];

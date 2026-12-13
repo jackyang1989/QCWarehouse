@@ -51,6 +51,7 @@ export interface ScopedTaskCandidate {
   compiled_modules: string[];
   compiled_batch_id: string | null;
   batch_sla_due_at: string | null;
+  batch_sla_unverified: boolean;
   line_service_group_id: string | null;
   expected_item_id: string | null;
   item_id: string | null;
@@ -111,7 +112,9 @@ export async function loadScopedOrderTasks(
               t.active_instruction_ids,
               t.compiled_modules,
               t.compiled_batch_id,
-              t.batch_sla_due_at,
+              case when t.compiled_batch_id is not null and cb.batch_sla_days is null
+                then coalesce(t.batch_sla_due_at,cb.batch_sla_due_at) else t.batch_sla_due_at end AS batch_sla_due_at,
+              (t.compiled_batch_id is not null and cb.batch_sla_days is null) AS batch_sla_unverified,
               ol.options->>'service_group_id' AS line_service_group_id,
               olil.expected_item_id,
               w.id AS item_id,
@@ -123,7 +126,7 @@ export async function loadScopedOrderTasks(
               COALESCE(cb.warehouse_id, pkg.warehouse_id, sl.warehouse_id) AS warehouse_id
        FROM inspection_tasks t
        JOIN order_lines ol ON ol.id = t.order_line_id
-       LEFT JOIN compiled_task_batches cb ON cb.id = t.compiled_batch_id
+       LEFT JOIN compiled_task_batches cb ON cb.id = t.compiled_batch_id AND cb.org_id=ol.org_id
        LEFT JOIN order_line_item_links olil ON olil.id = t.assignment_id AND olil.unlinked_at IS NULL
        LEFT JOIN warehouse_items w ON w.id = olil.item_id
        LEFT JOIN packages pkg ON pkg.id = w.package_id
@@ -200,6 +203,7 @@ export async function loadScopedOrderTasks(
         : [],
       compiled_modules: Array.isArray(r.compiled_modules) ? r.compiled_modules.map(String) : [],
       compiled_batch_id: r.compiled_batch_id ? String(r.compiled_batch_id) : null,
+      batch_sla_unverified: Boolean(r.batch_sla_unverified),
       batch_sla_due_at:
         r.batch_sla_due_at instanceof Date
           ? r.batch_sla_due_at.toISOString()

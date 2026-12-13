@@ -46,7 +46,12 @@ export async function inspectionTaskWarehouse(db:DB,id:string,actor?:Actor) {
   return scope.warehouse_id;
 }
 
-export const queueDeadlineSql="coalesce(t.batch_sla_due_at,ctb.batch_sla_due_at,dwi.sla_due_at,o.sla_due_at)";
+// An explicitly unverified batch cannot borrow a sibling's order-wide date.
+export function inspectionDeadlineSql(legacyFallback:string) {
+  return `case when t.compiled_batch_id is not null and ctb.batch_sla_days is null
+    then coalesce(t.batch_sla_due_at,ctb.batch_sla_due_at) else ${legacyFallback} end`;
+}
+export const queueDeadlineSql=inspectionDeadlineSql("coalesce(t.batch_sla_due_at,ctb.batch_sla_due_at,dwi.sla_due_at,o.sla_due_at)");
 export const queuePrioritySql="coalesce(dwi.priority,t.priority)";
 export const queueOrderSql=`${queueDeadlineSql} asc nulls last,${queuePrioritySql} asc,o.samples_ready_at asc nulls last,o.created_at asc,t.id asc`;
 export const queueStateSql=`t.paused_at,coalesce(t.pause_reason,dwi.pause_reason) pause_reason,dwi.dispatch_status,

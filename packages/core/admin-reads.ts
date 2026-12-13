@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { DB } from "../db";
 import { extractReceivingCode, guard, one, paymentGrossCents, role, type Actor } from "./common";
 import { taskDetail } from "./inspection";
+import { inspectionDeadlineSql } from "./inspection-queue";
 import { computeOrderRefundStage } from "./operations";
 import { hasStaffAccess, staffAccess } from "./staff-access";
 import { incidentAwaitingCustomer } from "./storage";
@@ -1074,10 +1075,11 @@ export async function adminInspectionsOverview(db: DB, actor: Actor, opts?: { q?
   role(actor, "inspector", "reviewer", "warehouse_admin", "support", "super_admin");
   const search = (opts?.q ?? "").trim().toUpperCase();
   const stateFilter = (opts?.state ?? "").trim();
+  const deadline = inspectionDeadlineSql("coalesce(t.batch_sla_due_at,ctb.batch_sla_due_at,o.sla_due_at)");
 
   const tasks = (await db.query(
     `select t.id, t.state, t.revision, t.assignee_id, u.display_name assignee_name,
-            o.id order_id, o.public_no order_no, o.state order_state, o.sla_due_at,
+            o.id order_id, o.public_no order_no, o.state order_state, ${deadline} AS sla_due_at,
             crp.receiving_code,
             st.code service_code, st.labels->>'zh-CN' service_label,
             cat.labels->>'zh-CN' category_label,
@@ -1095,6 +1097,7 @@ export async function adminInspectionsOverview(db: DB, actor: Actor, opts?: { q?
      join service_types st on st.id = so.service_type_id
      join categories cat on cat.id = l.category_id
      join template_versions tv on tv.id = t.template_version_id
+     left join compiled_task_batches ctb on ctb.id=t.compiled_batch_id and ctb.org_id=o.org_id
      left join customer_receiving_profiles crp on crp.org_id = o.org_id
      left join users u on u.id = t.assignee_id
      left join order_line_item_links a on a.id = t.assignment_id
@@ -1102,7 +1105,7 @@ export async function adminInspectionsOverview(db: DB, actor: Actor, opts?: { q?
      where t.state <> 'VOID'
        and ($1 = '' or t.state = $1)
        and ($2 = '' or strpos(upper(o.public_no), $2) > 0 or strpos(upper(coalesce(crp.receiving_code, '')), $2) > 0 or strpos(upper(coalesce(w.code, '')), $2) > 0)
-     order by t.state = 'SUBMITTED' desc, t.state = 'IN_PROGRESS' desc, o.sla_due_at asc nulls last, o.created_at desc
+     order by t.state = 'SUBMITTED' desc, t.state = 'IN_PROGRESS' desc, sla_due_at asc nulls last, o.created_at desc
      limit 150`,
     [stateFilter, search]
   )).rows;

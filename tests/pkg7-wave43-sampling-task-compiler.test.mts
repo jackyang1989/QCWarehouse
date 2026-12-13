@@ -695,6 +695,7 @@ test("T43-2 (WH-01): Three-supplier partial arrival compiles independent Supplie
   const compSupA = await receiverA.fetch(`/staff/sampling-plans/${lockSupA.body.plan.id}/compile`, {}, "POST", 200);
   assert.equal(compSupA.body.compiled_batch.is_partial_batch, true);
   assert.equal(compSupA.body.tasks.length, 4);
+  assert.equal(compSupA.body.compiled_batch.batch_sla_days, 3);
 
   // Order transitioned to queued for Supplier A batch while remaining partial-open for Supplier B & Compare 3rd sample
   const ordMid = (await pool.query(`SELECT state FROM orders WHERE id = $1`, [orderId])).rows[0]!;
@@ -739,6 +740,7 @@ test("T43-2 (WH-01): Three-supplier partial arrival compiles independent Supplie
   );
   const compSupB = await receiverA.fetch(`/staff/sampling-plans/${lockSupB.body.plan.id}/compile`, {}, "POST", 200);
   assert.equal(compSupB.body.tasks.length, 4);
+  assert.equal(compSupB.body.compiled_batch.batch_sla_days, 3);
 
   const lockCmp = await receiverA.fetch(
     "/staff/sampling-plans/lock",
@@ -748,8 +750,89 @@ test("T43-2 (WH-01): Three-supplier partial arrival compiles independent Supplie
   );
   const compCmp = await receiverA.fetch(`/staff/sampling-plans/${lockCmp.body.plan.id}/compile`, {}, "POST", 200);
   assert.equal(compCmp.body.compiled_batch.compiled_qty, 3);
+  assert.equal(compCmp.body.compiled_batch.batch_sla_days, 4);
   assert.equal(compCmp.body.tasks.length, 1);
   assert(compCmp.body.tasks[0].group_id, "Compare group compiled task references inspection_groups");
+});
+
+test("T43-7 (T13 / T31): compiler keeps different frozen same-service terms and never borrows a missing line's deadline", async () => {
+  const orderId = randomUUID();
+  const [first, second, missing] = [randomUUID(), randomUUID(), randomUUID()] as const;
+  const publicNo = `QW43-SLA-${orderId.slice(0,12)}`;
+  const frozen = (order_line_id: string, business_days: number) => ({
+    order_line_id, offer_id: inspectionOfferId, template_version_id: templateVersionId, quantity: 1, business_days,
+  });
+  await pool.query(
+    `INSERT INTO orders (id, public_no, org_id, created_by, state, paid_at, submission_snapshot)
+     VALUES ($1,$2,$3,$4,'awaiting_samples',now(),$5::jsonb)`,
+    [orderId, publicNo, custAOrgId, custAUserId,
+      JSON.stringify({ lines: [frozen(second, 2), frozen(first, 7)] })],
+  );
+  for (const orderLineId of [first, second, missing]) {
+    await pool.query(
+      `INSERT INTO order_lines (id, order_id, org_id, offer_id, category_id, template_version_id, quantity, attributes, options)
+       VALUES ($1,$2,$3,$4,$5,$6,1,'{}','{}')`,
+      [orderLineId, orderId, custAOrgId, inspectionOfferId, apparelCatId, templateVersionId],
+    );
+    await pool.query("INSERT INTO expected_items (order_line_id,position,declared_fields) VALUES ($1,1,'{}')", [orderLineId]);
+  }
+  for (const [orderLineId, days, skuKey] of [[first, 7, "SLA-A"], [second, 2, "SLA-B"], [missing, null, "SLA-C"]] as const) {
+    await checkInUnpackAndIdentify({
+      custClient: customerAClient, recClient: receiverA, warehouseId: whAId,
+      locRecId: locRecAId, locPostId: locPostAId, orderIds: [orderId], orderLineId,
+      skuBatches: [{ skuKey, qty: 1 }],
+    });
+    const locked = await receiverA.fetch("/staff/sampling-plans/lock",
+      { order_id: orderId, order_line_id: orderLineId, selection_method: "full" }, "POST", 201);
+    const route = `/staff/sampling-plans/${locked.body.plan.id}/compile`;
+    const {body: result} = await receiverA.fetch(route, {}, "POST", 200);
+    const {compiled_batch: batch, tasks} = result;
+    assert.equal(batch.batch_sla_days, days);
+    assert.equal(tasks.length, 1);
+    assert.equal(tasks[0].batch_sla_due_at, batch.batch_sla_due_at);
+    assert.equal(batch.batch_sla_due_at === null, days === null);
+    assert.equal(batch.readiness_warnings.some((warning: string) => warning.startsWith("Batch SLA deadline")), days === null);
+    const {body: replay} = await receiverA.fetch(route, {}, "POST", 200);
+    assert.equal(replay.compiled_batch.id, batch.id);
+    assert.equal(replay.compiled_batch.batch_sla_due_at, batch.batch_sla_due_at);
+    const queue = await inspectorA.fetch(`/staff/queue?warehouse_id=${whAId}&limit=200`);
+    const queuedTask = queue.body.tasks.find((task: {id: string}) => task.id === tasks[0].id);
+    assert.equal(queuedTask.sla_due_at, batch.batch_sla_due_at);
+    const adminOverview = await adminClient.fetch(`/staff/admin/inspections?q=${publicNo}`);
+    assert.equal(adminOverview.body.tasks.find((task: {id: string}) => task.id === tasks[0].id).sla_due_at, batch.batch_sla_due_at);
+    if (days === null) {
+      assert.equal(queuedTask.sla_remaining_minutes, null);
+      assert.equal(queuedTask.sla_overdue, false);
+      assert.equal(queuedTask.state, "READY");
+      assert.deepEqual(queue.body.tasks.filter((task: {order_id:string}) => task.order_id === orderId)
+        .map((task: {order_line_id:string}) => task.order_line_id), [second, first, missing]);
+      const {rows:[order]} = await pool.query<{ id: string; sla_due_at: Date | null }>(
+        "SELECT id,sla_due_at FROM orders WHERE id=$1", [orderId],
+      );
+      assert(order?.sla_due_at, "The previous line's order-level date must exist to exercise fallback.");
+      const {rows:[work]} = await pool.query<{ id: string; sla_due_at: Date | null }>(
+        "SELECT id,sla_due_at FROM dispatch_work_items WHERE inspection_task_id=$1", [tasks[0].id],
+      );
+      assert(work);
+      assert.equal(work.sla_due_at, null);
+      const shift = await adminClient.fetch(`/staff/dispatch/shift-handover?warehouse_id=${whAId}&work_item_id=${work.id}`);
+      assert.equal(shift.body.detail.id, work.id);
+      assert.equal(shift.body.detail.deadline, null);
+      const {planInstructionDelta} = await import("../packages/core/instruction-delta");
+      const {transaction} = await import("../packages/db");
+      await assert.rejects(
+        () => transaction(db => planInstructionDelta(db, order, {
+          target_scope_type: "order_line", order_line_id: missing,
+        }, {}, 1)),
+        {code: "INSTRUCTION_NOT_APPLICABLE", status: 409, message: "Every affected task needs a scheduled deadline."},
+      );
+      const changed = await transaction(db => planInstructionDelta(db, order, {
+        target_scope_type: "order_line", order_line_id: second,
+      }, {}, 1));
+      assert.equal(changed.taskDeadlines.size, 1);
+      assert(changed.taskDeadlines.has(queue.body.tasks.find((task: {order_line_id:string}) => task.order_line_id === second).id));
+    }
+  }
 });
 
 test("T43-3: Audited replacement, SQLSTATE 55000 immutability, expired calibration block, post-inspection lock & unstarted cancel", async () => {

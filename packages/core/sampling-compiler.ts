@@ -9,6 +9,7 @@ import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-template
 import { applyPaidScope, preflightArchivedVideo, queuePaidScopeGaps } from "./paid-scope-recovery";
 import { inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
 import { businessDeadline, parseDateList } from "./orders";
+import { resolveFrozenLineSlaDays, type FrozenSlaLine } from "./frozen-batch-sla";
 import { requireVideoTaskRoute } from "./commercial-video";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
 import { purchasedWeighing } from "./weighing-execution";
@@ -22,6 +23,7 @@ export const SAMPLING_METHODS = [
 ] as const;
 
 export const REPLACEMENT_REASONS = ["damaged", "lost", "uninspectable", "wrong_item"] as const;
+const MAX_AUTOMATIC_SLA_BUSINESS_DAYS = 10_000;
 
 export const samplingContextQuerySchema = z.object({
   order_id: z.string().uuid().optional(),
@@ -1854,6 +1856,46 @@ export async function cancelSamplingPlan(
   return getSamplingPlanDetail(db, actor, planId);
 }
 
+async function bindCompiledInspectionDispatch(db: DB, actor: Actor, taskId: string, warehouseId: string | null,
+  requiredSkill: string, due: Date | null) {
+  type DispatchBinding = {id:string; inspection_task_id:string|null; task_domain:string; source_entity_id:string; warehouse_id:string};
+  let existing: DispatchBinding[];
+  try {
+    // Compilation already holds the task lock; dispatch assignment can hold
+    // the work-item lock first. Do not wait in the inverse lock order.
+    existing = (await db.query<DispatchBinding>(
+      `SELECT id,inspection_task_id,task_domain,source_entity_id,warehouse_id FROM dispatch_work_items
+       WHERE inspection_task_id=$1::uuid OR (task_domain='inspection' AND lower(source_entity_id)=$1::uuid::text)
+       ORDER BY id FOR UPDATE NOWAIT`, [taskId],
+    )).rows;
+  } catch (error) {
+    guard((error as {code?:string}).code !== "55P03", "VERSION_CONFLICT",
+      "Dispatch is updating this task. Reload the batch and retry.", 409);
+    throw error;
+  }
+  if (existing.length) {
+    const binding = existing[0]!;
+    guard(existing.length === 1 && binding.inspection_task_id === taskId && binding.task_domain === "inspection"
+      && binding.source_entity_id.toLowerCase() === taskId, "INSPECTION_CUSTODY_DOMAIN_MISMATCH",
+      "Ask a supervisor to verify the inspection's dispatch record.", 409);
+    guard(!warehouseId || binding.warehouse_id === warehouseId, "WAREHOUSE_SCOPE_DENIED",
+      "Ask a supervisor to verify the inspection's existing dispatch warehouse.", 403);
+    await db.query(`UPDATE dispatch_work_items SET sla_due_at=$2,updated_at=now()
+      WHERE id=$1 AND sla_due_at IS DISTINCT FROM $2`, [binding.id, due]);
+    return;
+  }
+  if (warehouseId) {
+    await db.query(
+      `INSERT INTO dispatch_work_items (
+         warehouse_id, task_domain, source_entity_id, inspection_task_id,
+         required_role, required_skill_code, priority, dispatch_status, sla_due_at, created_by
+       ) VALUES ($1, 'inspection', $2, $3, 'inspector', $4, 100, 'queued', $5, $6)
+       ON CONFLICT (task_domain, source_entity_id) DO NOTHING`,
+      [warehouseId, taskId, taskId, requiredSkill, due, actor.id],
+    );
+  }
+}
+
 export async function compileSamplingPlanBatch(
   db: DB,
   actor: Actor,
@@ -2122,13 +2164,51 @@ export async function compileSamplingPlanBatch(
     );
   }
 
-  const { holidays, extraWorkdays } = await resolveCalendarParams(db);
-  const snapLines = Array.isArray(plan.submission_snapshot?.lines)
-    ? (plan.submission_snapshot.lines as Array<{ service_code?: string; business_days?: number }>)
-    : [];
-  const matchingSnap = snapLines.find((s) => s.service_code === plan.service_type) ?? snapLines[0];
-  const slaDays = Math.max(1, Number(matchingSnap?.business_days ?? 3));
-  const batchSlaDueAt = businessDeadline(new Date(), slaDays, holidays, extraWorkdays);
+  const orderSlaLines = (await db.query<FrozenSlaLine>(`
+    SELECT l.id, l.options->>'service_group_id' AS "serviceGroupId", l.offer_id AS "offerId",
+           l.template_version_id AS "templateVersionId", l.category_id AS "categoryId",
+           st.code AS "serviceType", l.quantity
+    FROM order_lines l
+    JOIN service_offers so ON so.id=l.offer_id
+    JOIN service_types st ON st.id=so.service_type_id
+    WHERE l.order_id=$1 AND l.org_id=$2
+  `, [plan.order_id, plan.org_id])).rows;
+  const currentSlaLine = orderSlaLines.find(line => line.id === plan.order_line_id);
+  guard(currentSlaLine, "SAMPLING_SCOPE_UNAVAILABLE", "The locked order line is unavailable.", 409);
+  let slaDays = resolveFrozenLineSlaDays(plan.submission_snapshot?.lines, currentSlaLine, orderSlaLines);
+  if (slaDays === null && orderSlaLines.some(line => line.serviceType === "compare" && line.quantity === 2)) {
+    // A recorded three-to-two revision may replace a price-tier offer without
+    // replacing the accepted report deadline. Only trust this line's recorded transition.
+    const conversions = (await db.query<{ lineId: string; originalOffer: string; currentOffer: string }>(`
+      SELECT l.id AS "lineId", sr.previous_snapshot->>'offer_id' AS "originalOffer", l.offer_id AS "currentOffer"
+      FROM scope_revisions sr
+      JOIN order_lines l ON l.order_id=sr.order_id AND l.org_id=$2
+        AND l.id::text=sr.proposed_snapshot->>'order_line_id'
+        AND l.offer_id::text=sr.proposed_snapshot->>'offer_id' AND l.quantity=2
+      JOIN expected_items ei ON ei.order_line_id=l.id AND NOT ei.in_scope
+        AND ei.id::text=sr.proposed_snapshot->>'dropped_expected_item_id'
+      WHERE sr.order_id=$1 AND sr.accepted_at IS NOT NULL AND sr.accepted_by IS NOT NULL
+        AND sr.proposed_snapshot->>'conversion'='three_to_two'
+        AND nullif(sr.previous_snapshot->>'offer_id','') IS NOT NULL
+    `, [plan.order_id, plan.org_id])).rows;
+    const originals = orderSlaLines.map(line => {
+      if (line.serviceType !== "compare" || line.quantity !== 2) return line;
+      const matches = conversions.filter(item => item.lineId === line.id && item.currentOffer === line.offerId);
+      return matches.length === 1 ? { ...line, offerId: matches[0]!.originalOffer, quantity: 3 } : line;
+    });
+    const original = originals.find(line => line.id === currentSlaLine.id)!;
+    slaDays = resolveFrozenLineSlaDays(plan.submission_snapshot?.lines, original, originals);
+  }
+  // Keep processing verified items when the contract is unresolvable. Never
+  // manufacture a deadline; exceptionally large terms need manual scheduling.
+  if (slaDays !== null && slaDays > MAX_AUTOMATIC_SLA_BUSINESS_DAYS) slaDays = null;
+  let batchSlaDueAt: Date | null = null;
+  if (slaDays !== null) {
+    const { holidays, extraWorkdays } = await resolveCalendarParams(db);
+    batchSlaDueAt = businessDeadline(new Date(), slaDays, holidays, extraWorkdays);
+  } else {
+    warnings.push("Batch SLA deadline requires manual verification against the accepted order line.");
+  }
   const otherIncomplete = await one<{ n: number }>(
     db,
     `SELECT count(*)::int AS n
@@ -2317,16 +2397,7 @@ export async function compileSamplingPlanBatch(
         );
         taskRowId = taskRow.id;
       }
-      if (warehouseId) {
-        await db.query(
-          `INSERT INTO dispatch_work_items (
-             warehouse_id, task_domain, source_entity_id, inspection_task_id,
-             required_role, required_skill_code, priority, dispatch_status, sla_due_at, created_by
-           ) VALUES ($1, 'inspection', $2, $3, 'inspector', $4, 100, 'queued', $5, $6)
-           ON CONFLICT (task_domain, source_entity_id) DO NOTHING`,
-          [warehouseId, taskRowId, taskRowId, requiredSkillCode, batchSlaDueAt, actor.id],
-        );
-      }
+      await bindCompiledInspectionDispatch(db, actor, taskRowId, warehouseId, requiredSkillCode, batchSlaDueAt);
     }
   }
 
@@ -2405,16 +2476,7 @@ export async function compileSamplingPlanBatch(
         ],
       );
     }
-    if (warehouseId) {
-      await db.query(
-        `INSERT INTO dispatch_work_items (
-           warehouse_id, task_domain, source_entity_id, inspection_task_id,
-           required_role, required_skill_code, priority, dispatch_status, sla_due_at, created_by
-         ) VALUES ($1, 'inspection', $2, $3, 'inspector', $4, 100, 'queued', $5, $6)
-         ON CONFLICT (task_domain, source_entity_id) DO NOTHING`,
-        [warehouseId, grpTask.id, grpTask.id, requiredSkillCode, batchSlaDueAt, actor.id],
-      );
-    }
+    await bindCompiledInspectionDispatch(db, actor, grpTask.id, warehouseId, requiredSkillCode, batchSlaDueAt);
   }
 
   await db.query(`UPDATE sampling_plan_versions SET status = 'compiled', updated_at = now() WHERE id = $1`, [planId]);
