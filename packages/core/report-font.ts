@@ -16,7 +16,11 @@ export function readReportFont(face: keyof typeof files): Buffer {
   if (existsSync(installed)) return wordAlignReportFont(readFileSync(installed));
   const local = createRequire(import.meta.url);
   const manifest = face === "latin" ? local.resolve("next/package.json") : local.resolve("@reogrid/font-sc/package.json");
-  return wordAlignReportFont(readFileSync(path.join(path.dirname(manifest), files[face])));
+  // Only non-root workers use this fallback. Its three allowlisted assets
+  // are traced explicitly in next.config.ts; inferring a package root from
+  // the resolved manifest would otherwise bundle the entire repository.
+  const fallback = path.join(/*turbopackIgnore: true*/ path.dirname(manifest), files[face]);
+  return wordAlignReportFont(readFileSync(/*turbopackIgnore: true*/ fallback));
 }
 
 // Fontkit compacts a small subset's loca offsets into *two-byte units*.
