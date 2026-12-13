@@ -4,7 +4,7 @@ export function formatAiBillingMinor(
   copy: (english: string, chinese: string) => string,
 ) {
   const currency = typeof rawCurrency === "string" ? rawCurrency : "";
-  if (!/^[A-Z]{3}$/.test(currency) || raw == null || raw === "") return "—";
+  if (!/^[A-Z]{3}$/.test(currency) || (typeof raw !== "number" && (typeof raw !== "string" || !/^[0-9]+$/.test(raw)))) return "—";
   const amount = Number(raw);
   if (!Number.isSafeInteger(amount) || amount < 0) return "—";
   const locale = copy("en-US", "zh-CN");
