@@ -6,7 +6,10 @@ import { appOrigin, requireCustomerActive, requireStaffMfa } from "./auth";
 import { Problem, audit, code, event, guard, hash, idempotent, isDemo, lock, one, organization, uuid, type Actor } from "./common";
 import { seal, unseal } from "./crypto";
 import { stripeCheckoutMode, stripeSettingsFromDb } from "./integrations";
-import { acceptStripeDisputeTransition, isProviderDisputeClosed } from "./payments";
+import {
+  acceptStripeDisputeTransition, claimStripeReceipt, isProviderDisputeClosed,
+  resumeStripeAdjustments, stripePaymentIntentId,
+} from "./payments";
 import {
   createStripeClient,
   resolveMerchantStripeCredentials,
@@ -1718,6 +1721,7 @@ export async function settleSecondaryBillingIntent(
     state: PaymentIntentContract["state"];
     checkout_stop_reason: string | null;
     checkout_expires_at: Date | null;
+    environment: string;
     provider_ref: string | null;
     provider_payment_intent_id: string | null;
     reconciliation_reason: string | null; discrepant_checkout_id: string | null;
@@ -1727,6 +1731,8 @@ export async function settleSecondaryBillingIntent(
   guard(!intent.discrepant_checkout_id && !intent.provider_data.stripe_amount_review &&
     (intent.provider!=="stripe" || !await legacySecondaryReview(db,intent.id)),
     "PAYMENT_MISMATCH", "Unapplied cash cannot be used to settle this statement.",409);
+  if (intent.provider==="stripe" && params.providerPaymentIntentId && !params.details?.demo)
+    await claimStripeReceipt(db,params.providerPaymentIntentId,true,intent);
   if (["succeeded", "partially_refunded", "refunded"].includes(intent.state)) {
     guard(intent.provider_ref === params.providerRef &&
       (!params.providerPaymentIntentId || intent.provider_payment_intent_id === params.providerPaymentIntentId),
@@ -3296,7 +3302,7 @@ async function holdSecondaryDiscrepancy(db:DB, e:Stripe.Event, row:SecondaryStri
     // Other monetary scales stay in provider minor units for manual review.
     if (["USD","CNY"].includes(proof.currency) && proof.minor<=2147483647 &&
         (proof.minor!==current.amount_cents || proof.currency!==current.currency)) {
-      await lock(db,`secondary-pi:${proof.merchant}:${proof.environment}:${proof.pi}`);
+      await lock(db,"stripe-receipt:"+proof.pi);
       const posted=await db.query<{id:string}>(`INSERT INTO billing_payment_intents (
           discrepant_checkout_id,statement_id,org_id,provider,environment,merchant_instance_id,legal_entity_id,
           currency,amount_cents,received_amount_cents,state,provider_ref,provider_payment_intent_id,
@@ -3317,6 +3323,7 @@ async function holdSecondaryDiscrepancy(db:DB, e:Stripe.Event, row:SecondaryStri
           reason:"stripe_amount_discrepancy",original_intent_id:current.id,statement_id:current.statement_id,
           event_id:e.id,source,received_cents:proof.minor,currency:proof.currency,received_at:proof.occurred});
         await resolveProviderConfirmation(db,current.org_id,{payment_intent_id:current.id,reason:"completed_pending_webhook"},s.id);
+        await resumeStripeAdjustments(db,proof.pi,receipt,true);
       }
     }
     // This also preserves PI-equals-contract / Checkout-disagrees evidence.
@@ -3386,6 +3393,7 @@ export async function reconcileStripeSecondaryBillingWebhook(
   merchantInstanceId?: string | null,
   source: "webhook" | "reconciliation" = "webhook",
   capture?: SecondaryCaptureProof,
+  adjustmentIntentId?: string,
 ): Promise<{ handled: boolean; result?: unknown }> {
   if (
     e.type === "checkout.session.completed" ||
@@ -3426,8 +3434,8 @@ export async function reconcileStripeSecondaryBillingWebhook(
           row.provider_data.stripe_amount_review) {
         return holdSecondaryDiscrepancy(db,e,row,merchantInstanceId ?? null,source,capture);
       }
-      const pi = typeof s.payment_intent === "string" ? s.payment_intent : s.payment_intent?.id ?? null;
-      guard(pi?.startsWith("pi_") && Number.isSafeInteger(e.created) && e.created > 0,
+      const pi = stripePaymentIntentId(s.payment_intent);
+      guard(pi && Number.isSafeInteger(e.created) && e.created > 0,
         "PAYMENT_MISMATCH", "The provider receipt is missing its original transaction or event date.", 409);
       const res = await settleSecondaryBillingIntent(db, {
         paymentIntentId: row.id,
@@ -3435,8 +3443,9 @@ export async function reconcileStripeSecondaryBillingWebhook(
         providerPaymentIntentId: pi,
         confirmedByServerWebhookOrFinance: true,
         confirmedAtSec: e.created,
-        details: { event_id: e.id, payment_intent: pi },
+        details: { event_id: e.id, payment_intent: pi, account_id:e.account },
       });
+      await resumeStripeAdjustments(db,pi,row.id,true);
       return { handled: true, result: res };
     }
     if (await legacySecondaryReview(db,row.id)) return {handled:true,result:{state:row.state}};
@@ -3457,13 +3466,14 @@ export async function reconcileStripeSecondaryBillingWebhook(
 
   if (e.type === "refund.created" || e.type === "refund.updated" || e.type === "refund.failed") {
     const refund = e.data.object as Stripe.Refund;
-    const pi = typeof refund.payment_intent === "string" ? refund.payment_intent : refund.payment_intent?.id;
-    if (!pi) return { handled: false };
+    const pi = stripePaymentIntentId(refund.payment_intent);
+    if (!pi || !adjustmentIntentId) return { handled: false };
     const intents = (await db.query<{
       id: string; statement_id: string; org_id: string; merchant_instance_id: string;
       currency: string; amount_cents: number; environment: string;
     }>(`SELECT id, statement_id, org_id, merchant_instance_id, currency, amount_cents, environment
-        FROM billing_payment_intents WHERE provider='stripe' AND provider_payment_intent_id=$1`, [pi])).rows;
+        FROM billing_payment_intents WHERE provider='stripe' AND provider_payment_intent_id=$1
+          AND confirmed_by_server AND id=$2`, [pi,adjustmentIntentId])).rows;
     if (!intents.length) return { handled: false };
     const bIntent = merchantInstanceId ? intents.find((i) => i.merchant_instance_id === merchantInstanceId) : intents[0];
     if (!bIntent || (!merchantInstanceId && intents.length !== 1) ||
@@ -3536,11 +3546,12 @@ export async function reconcileStripeSecondaryBillingWebhook(
 
   if (e.type === "charge.dispute.created" || e.type === "charge.dispute.updated" || e.type === "charge.dispute.closed") {
     const dispute = e.data.object as Stripe.Dispute;
-    const pi = typeof dispute.payment_intent === "string" ? dispute.payment_intent : dispute.payment_intent?.id;
-    if (!pi) return { handled: false };
+    const pi = stripePaymentIntentId(dispute.payment_intent);
+    if (!pi || !adjustmentIntentId) return { handled: false };
     const intent = (
       await db.query(`SELECT id,environment,merchant_instance_id,legal_entity_id,currency,amount_cents FROM billing_payment_intents
-        WHERE provider='stripe' AND provider_payment_intent_id=$1 ORDER BY (merchant_instance_id=$2) DESC`, [pi,merchantInstanceId ?? null])
+        WHERE provider='stripe' AND provider_payment_intent_id=$1 AND confirmed_by_server AND id=$2`,
+        [pi,adjustmentIntentId])
     ).rows[0];
     if (!intent) return { handled: false };
     guard((!merchantInstanceId || merchantInstanceId === intent.merchant_instance_id) &&

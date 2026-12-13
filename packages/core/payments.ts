@@ -497,6 +497,13 @@ export async function checkout(actor:Actor,id:string,rev:number,request:{scope:s
   throw new Problem("CHECKOUT_UNAVAILABLE","Checkout expired. Retry to start a new payment attempt.",409);
 }
 export async function applyPayment(db:DB,pid:string,providerRef:string,details:object,confirmedAt:number,exactReceiptTime?:Date,reconciliationReason?:string) {
+  const pi=stripeCheckoutMode(providerRef) ? stripePaymentIntentId((details as {payment_intent?:unknown}).payment_intent) : null;
+  await postPayment(db,pid,providerRef,details,confirmedAt,exactReceiptTime,reconciliationReason,pi);
+  if(pi)await resumeStripeAdjustments(db,pi,pid,false);
+}
+
+async function postPayment(db:DB,pid:string,providerRef:string,details:object,confirmedAt:number,
+  exactReceiptTime:Date|undefined,reconciliationReason:string|undefined,pi:string|null) {
   const link=await one(db,`select c.org_id from payments p join charge_items c on c.id=p.charge_item_id where p.id=$1`,[pid]);
   await lock(db,"org:"+link.org_id);
   const payment=await one(db,"select * from payments where id=$1 for update",[pid]);
@@ -504,6 +511,11 @@ export async function applyPayment(db:DB,pid:string,providerRef:string,details:o
     from charge_items c left join inspection_quotes i on i.id=c.inspection_quote_id
     left join dispatch_quote_versions d on d.id=c.dispatch_quote_id left join storage_quotes s on s.id=c.storage_quote_id
     where c.id=$1 for update of c`,[payment.charge_item_id]);
+  if(pi) {
+    await claimStripeReceipt(db,pi,false,{id:pid,merchant_instance_id:payment.merchant_instance_id,environment:payment.environment});
+    guard(!payment.provider_data.payment_intent || payment.provider_data.payment_intent===pi,
+      "PAYMENT_MISMATCH","This receipt is already bound to another Stripe transaction.",409);
+  }
   if(["succeeded","partially_refunded","refunded"].includes(payment.state)) return;
   await db.query(`update payments set state='succeeded',provider_ref=$2,provider_data=provider_data||$3::jsonb,
     funds_received_at=coalesce($4::timestamptz,to_timestamp($5)),updated_at=now() where id=$1`,
@@ -775,19 +787,16 @@ function stripeRefundState(status:Stripe.Refund["status"]) {
   }
 }
 
-async function reconcileStripeRefund(db:DB,refund:Stripe.Refund,live:boolean,merchantInstanceId:string|null, eventTime:number) {
-  const intent=typeof refund.payment_intent==="string"?refund.payment_intent:refund.payment_intent?.id;
+async function reconcileStripeRefund(db:DB,refund:Stripe.Refund,receipt:StripeReceipt,eventTime:number) {
   const state=stripeRefundState(refund.status);
-  if(!intent||!state)return {mismatch:false as const};
-  const p=(await db.query<{id:string;org_id:string;provider_ref:string;currency:string;amount_cents:number;order_id:string|null;merchant_instance_id:string|null}>(`
+  guard(state,"REFUND_MISMATCH","Unknown Stripe refund state.",409);
+  const p=await one(db,`
     select p.id,c.org_id,p.provider_ref,p.currency,p.amount_cents,q.order_id,p.merchant_instance_id
     from payments p join charge_items c on c.id=p.charge_item_id
     left join inspection_quotes q on q.id=c.inspection_quote_id
-    where p.provider='stripe' and p.provider_data->>'payment_intent'=$1`,[intent])).rows[0];
-  if(!p)return {mismatch:false as const};
-  if(merchantInstanceId && p.merchant_instance_id && p.merchant_instance_id!==merchantInstanceId) {
-    return {mismatch:true as const,paymentId:p.id,expectedMerchantId:p.merchant_instance_id};
-  }
+    where p.provider='stripe' and p.id=$1 and p.provider_data->>'payment_intent'=$2`,
+    [receipt.id,stripePaymentIntentId(refund.payment_intent)]);
+  const live=receipt.environment==="live";
   const mode=stripeCheckoutMode(p.provider_ref);
   guard(mode&&(mode==="live")===live&&refund.currency===p.currency.toLowerCase()&&
     Number.isSafeInteger(refund.amount)&&refund.amount>0&&refund.amount<=p.amount_cents,
@@ -801,31 +810,32 @@ async function reconcileStripeRefund(db:DB,refund:Stripe.Refund,live:boolean,mer
   [refund.id,p.id,refund.metadata?.refund_id??""])).rows[0];
   if(current) {
     guard(current.payment_id===p.id&&current.amount_cents===refund.amount&&
+      (!refund.metadata?.refund_id||refund.metadata.refund_id===current.id)&&
       (!current.provider_ref||current.provider_ref===refund.id),
       "REFUND_MISMATCH","The refund does not match the approved refund record.",409);
     // Pending snapshots can arrive after a terminal result. A returned refund is terminal for this provider reference.
     if(current.state==="succeeded" && state==="succeeded" && current.provider_ref) {
       await db.query("update refunds set succeeded_at=least(succeeded_at,to_timestamp($2)) where id=$1 and $2::double precision>0",
         [current.id,eventTime??null]);
-      return {mismatch:false as const};
+      return;
     }
     if(current.state==="failed"||current.state==="succeeded"&&state==="approved"||
-      current.state===state&&current.provider_ref)return {mismatch:false as const};
+      current.state===state&&current.provider_ref)return;
     await db.query("update refunds set provider_ref=$2,state=$3,merchant_instance_id=coalesce(merchant_instance_id,$4),revision=revision+1,succeeded_at=coalesce(succeeded_at,case when $3='succeeded' then to_timestamp($5) end) where id=$1",
-      [current.id,refund.id,state,p.merchant_instance_id??merchantInstanceId??null,eventTime]);
+      [current.id,refund.id,state,p.merchant_instance_id,eventTime]);
     await recordRefundOutcome(db,current.id,p.id,state);
-    return {mismatch:false as const};
+    return;
   }
+  guard(!refund.metadata?.refund_id,"REFUND_MISMATCH","Unknown platform refund.",409);
   const added=(await db.query<{id:string}>(`insert into refunds(id,payment_id,merchant_instance_id,source,amount_cents,reason,state,provider_ref,succeeded_at)
     values($1,$2,$3,'provider_dashboard',$4,'Stripe dashboard',$5,$6,case when $5='succeeded' then to_timestamp($7) end) on conflict do nothing returning id`,
-  [uuid(),p.id,p.merchant_instance_id??merchantInstanceId??null,refund.amount,state,refund.id,eventTime])).rows[0];
-  if(!added)return {mismatch:false as const};
+  [uuid(),p.id,p.merchant_instance_id,refund.amount,state,refund.id,eventTime])).rows[0];
+  guard(added,"REFUND_MISMATCH","Refund reference is already in use.",409);
   await db.query(`insert into tickets(id,public_no,org_id,order_id,category,subject,details)
     values($1,$2,$3,$4,'payment_refund','Reconcile Stripe dashboard refund',$5)`,
   [uuid(),code("PAY-"),p.org_id,p.order_id,{payment_id:p.id,refund_id:added.id,provider_ref:refund.id,
-    merchant_instance_id:p.merchant_instance_id??merchantInstanceId??null,amount_cents:refund.amount,source:"provider_dashboard"}]);
+    merchant_instance_id:p.merchant_instance_id,amount_cents:refund.amount,source:"provider_dashboard"}]);
   await recordRefundOutcome(db,added.id,p.id,state);
-  return {mismatch:false as const};
 }
 
 // The ordinary event journal is intentionally *not* a copy of the webhook.
@@ -850,16 +860,294 @@ export function stripeEventSummary(e: Pick<Stripe.Event, "created" | "data">) {
   };
 }
 
+const adjustmentTypes=["refund.created","refund.updated","refund.failed",
+  "charge.dispute.created","charge.dispute.updated","charge.dispute.closed"];
+
+export function stripePaymentIntentId(value:unknown) {
+  const id=typeof value==="object" && value ? (value as {id?:unknown}).id : value;
+  return typeof id==="string" && /^pi_[A-Za-z0-9_-]{1,157}$/.test(id) ? id : null;
+}
+
+// Keep just enough signed facts to reconcile a late receipt even after the
+// encrypted original expires. No provider descriptions, evidence or raw metadata.
+function adjustmentFacts(e:Stripe.Event) {
+  const obj=e.data.object as Stripe.Refund|Stripe.Dispute;
+  const due=(obj as Stripe.Dispute).evidence_details?.due_by;
+  const metadata:Record<string,string>={};
+  for(const key of ["merchant_instance_id","legal_entity_id","refund_id","billing_refund_id"]) {
+    const value=obj.metadata?.[key];
+    if(value==null)continue;
+    if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value))return null;
+    metadata[key]=value;
+  }
+  if(!Number.isSafeInteger(obj.amount)||obj.amount<=0 || !/^[a-z]{3}$/i.test(obj.currency) ||
+    !Number.isSafeInteger(e.created)||e.created<=0 || e.created>253402300799 ||
+    (due!=null && (!Number.isSafeInteger(due)||due<0||due>253402300799)))return null;
+  return {version:1,amount:obj.amount,currency:obj.currency,metadata,due_by:due??null};
+}
+
+type StripeReceipt={
+  id:string; secondary:boolean; org_id:string; merchant_instance_id:string|null; legal_entity_id:string|null;
+  environment:string; account:string|null; amount_cents:number; currency:string;
+  charge_item_id:string|null; inspection_quote_id:string|null; dispatch_quote_id:string|null;
+};
+
+// A provider intent is not a globally unique account identifier. Never
+// dispatch to both ledgers, or treat the first row as authoritative.
+async function stripeReceipts(db:DB,pi:string) {
+  return (await db.query<StripeReceipt>(`
+    SELECT p.id,false AS secondary,c.org_id,p.merchant_instance_id,p.legal_entity_id,p.environment,
+      coalesce(p.provider_data->>'stripe_account_id',m.external_account_id) AS account,
+      p.amount_cents,p.currency,p.charge_item_id,c.inspection_quote_id,c.dispatch_quote_id
+    FROM payments p JOIN charge_items c ON c.id=p.charge_item_id
+    LEFT JOIN merchant_instances m ON m.id=p.merchant_instance_id
+    WHERE p.provider='stripe' AND p.state IN ('succeeded','partially_refunded','refunded')
+      AND p.provider_data->>'payment_intent'=$1
+    UNION ALL
+    SELECT b.id,true,b.org_id,b.merchant_instance_id,b.legal_entity_id,b.environment,
+      coalesce(b.provider_data->>'account_id',m.external_account_id),b.amount_cents,b.currency,NULL,NULL,NULL
+    FROM billing_payment_intents b JOIN merchant_instances m ON m.id=b.merchant_instance_id
+    WHERE b.provider='stripe' AND b.confirmed_by_server AND b.state IN ('succeeded','partially_refunded','refunded')
+      AND b.provider_payment_intent_id=$1`,[pi])).rows;
+}
+
+// Cash writers already own the organization lock. Serialize the claim across
+// organizations and both ledgers before any allocation / service release.
+export async function claimStripeReceipt(db:DB,pi:string,secondary:boolean,
+  target:{id:string;merchant_instance_id:string|null;environment:string}) {
+  await lock(db,"stripe-receipt:"+pi);
+  const existing=(await stripeReceipts(db,pi)).filter(row=>row.environment===target.environment &&
+    row.merchant_instance_id===target.merchant_instance_id);
+  guard(existing.every(row=>row.secondary===secondary && row.id===target.id),
+    "PAYMENT_MISMATCH","This Stripe receipt is already bound to another payment.",409);
+}
+
+async function applyStripeAdjustment(db:DB,e:Stripe.Event,p:StripeReceipt) {
+  const obj=e.data.object as Stripe.Refund|Stripe.Dispute;
+  guard((!obj.metadata?.merchant_instance_id||obj.metadata.merchant_instance_id===p.merchant_instance_id) &&
+    (!obj.metadata?.legal_entity_id||obj.metadata.legal_entity_id===p.legal_entity_id),
+    "MERCHANT_INSTANCE_MISMATCH","The adjustment does not belong to the original merchant.",409);
+  guard((!obj.metadata?.payment_id||(!p.secondary && obj.metadata.payment_id===p.id)) &&
+    (!obj.metadata?.billing_intent_id||(p.secondary && obj.metadata.billing_intent_id===p.id)) &&
+    !(p.secondary ? obj.metadata?.refund_id : obj.metadata?.billing_refund_id),
+    "PAYMENT_MISMATCH","The adjustment references a different receipt.",409);
+  if(p.secondary) {
+    const {reconcileStripeSecondaryBillingWebhook}=await import("./unified-receivables");
+    const res=await reconcileStripeSecondaryBillingWebhook(db,e,p.merchant_instance_id,"webhook",undefined,p.id);
+    guard(res.handled,"PAYMENT_MISMATCH","The adjustment could not be matched to confirmed funds.",409);
+    // A discrepancy ticket is not a confirmed refund.
+    return !(res.result as {reconciliation?:string})?.reconciliation;
+  }
+  if(e.type.startsWith("refund.")) {
+    await reconcileStripeRefund(db,obj as Stripe.Refund,p,e.created);
+  } else {
+    guard((obj.amount==null || (Number.isSafeInteger(obj.amount)&&obj.amount>0&&obj.amount<=p.amount_cents)) &&
+      (obj.currency==null || obj.currency.toUpperCase()===p.currency),
+      "PAYMENT_MISMATCH","Dispute does not match the amount or currency of the receipt.",409);
+    await applyPrimaryDispute(db,e,p);
+  }
+  return true;
+}
+
+type AdjustmentRow={id:string;event_id:string;type:string;
+  payload:ReturnType<typeof stripeEventSummary>&{adjustment?:ReturnType<typeof adjustmentFacts>}};
+
+async function reviewStripeAdjustment(db:DB,row:Pick<AdjustmentRow,"id"|"event_id">,reason:string,p?:StripeReceipt) {
+  await audit(db,null,"stripe_adjustment_review","payment_events",row.id,
+    {event_id:row.event_id,reason,receipt_id:p?.id,secondary:p?.secondary});
+  if(!p)return;
+  await db.query(`INSERT INTO tickets(id,public_no,org_id,category,subject,details)
+      VALUES($1,$2,$3,'payment_refund','Verify original merchant receipt and Stripe adjustment',$4)`,
+    [uuid(),code("PAY-"),p.org_id,{reason:"stripe_adjustment_review",event_id:row.event_id,
+      merchant_instance_id:p.merchant_instance_id,...(p.secondary?{payment_intent_id:p.id}:{payment_id:p.id})}]);
+}
+
+// Called by both signed checkout and authenticated finance lookup in the same
+// transaction, after (and never instead of) real cash confirmation. No replay
+// of old processed events, no second invocation of the cash allocator.
+export async function resumeStripeAdjustments(db:DB,pi:string,id:string,secondary:boolean) {
+  const receipts=await stripeReceipts(db,pi);
+  const p=receipts.find(row=>row.id===id && row.secondary===secondary);
+  if(!p)return;
+  const pending=(await db.query<AdjustmentRow>(`SELECT id,event_id,type,payload FROM payment_events e
+    WHERE provider='stripe' AND processed_at IS NULL AND type=ANY($1::text[])
+      AND payload#>>'{data,object,payment_intent}'=$2 AND merchant_instance_id IS NOT DISTINCT FROM $3::uuid
+      AND environment=$4 AND external_account_id IS NOT DISTINCT FROM $5
+      AND NOT EXISTS(SELECT 1 FROM audit_events a WHERE a.entity_type='payment_events' AND a.entity_id=e.id
+        AND a.action='stripe_adjustment_review')
+    ORDER BY payload->'created',CASE WHEN type LIKE '%.created' THEN 0 WHEN type LIKE '%.updated' THEN 1 ELSE 2 END,
+      received_at,event_id FOR UPDATE`,[adjustmentTypes,pi,p.merchant_instance_id,p.environment,p.account])).rows;
+  for(const row of pending) {
+    const facts=row.payload.adjustment, obj=row.payload.data.object;
+    if(facts?.version!==1 || !obj.id || !obj.status || !row.payload.created) {
+      await reviewStripeAdjustment(db,row,"missing_signed_facts",p);
+      continue;
+    }
+    const e={id:row.event_id,type:row.type,created:row.payload.created,livemode:p.environment==="live",
+      data:{object:{...obj,amount:facts.amount,currency:facts.currency,
+        metadata:{...obj.metadata,...facts.metadata},evidence_details:{due_by:facts.due_by}}}} as unknown as Stripe.Event;
+    await db.query("SAVEPOINT stripe_adjustment");
+    try {
+      if(await applyStripeAdjustment(db,e,p)) {
+        await db.query("UPDATE payment_events SET processed_at=clock_timestamp() WHERE id=$1 AND processed_at IS NULL",[row.id]);
+        await audit(db,null,"stripe_adjustment_resumed","payment_events",row.id,{receipt_id:p.id,secondary,event_id:e.id});
+      } else {
+        // The secondary refund handler has already filed the reconciliation ticket.
+        await audit(db,null,"stripe_adjustment_review","payment_events",row.id,{event_id:e.id,reason:"refund_review"});
+      }
+    } catch(err) {
+      // A conflicting adjustment must not lose a valid receipt. Database or
+      // unexpected errors still roll back the whole transaction for retry.
+      if(!(err instanceof Problem) || !["PAYMENT_MISMATCH","REFUND_MISMATCH","MERCHANT_INSTANCE_MISMATCH"].includes(err.code))throw err;
+      await db.query("ROLLBACK TO SAVEPOINT stripe_adjustment");
+      await reviewStripeAdjustment(db,row,err.code,p);
+    }
+    await db.query("RELEASE SAVEPOINT stripe_adjustment");
+  }
+}
+
+async function receiveStripeAdjustment(db:DB,e:Stripe.Event,eventId:string,merchant:string|null,environment:string,account:string|null) {
+  const obj=e.data.object as Stripe.Refund|Stripe.Dispute;
+  const pi=stripePaymentIntentId(obj.payment_intent);
+  const row={id:eventId,event_id:e.id};
+  if(!pi || !obj.id || !obj.status) {
+    await reviewStripeAdjustment(db,row,"missing_reference_or_status");
+    return {received:true};
+  }
+  const scoped=(rows:StripeReceipt[])=>rows.filter(p=>p.merchant_instance_id===merchant &&
+    p.environment===environment && p.account===account);
+  let receipts=await stripeReceipts(db,pi);
+  if(!receipts.length) {
+    // Close the race with an uncommitted receipt. If one just committed,
+    // release this probe lock before acquiring org -> PI in normal order.
+    await db.query("SAVEPOINT stripe_receipt_probe");
+    await lock(db,"stripe-receipt:"+pi);
+    receipts=await stripeReceipts(db,pi);
+    if(receipts.length)await db.query("ROLLBACK TO SAVEPOINT stripe_receipt_probe");
+    await db.query("RELEASE SAVEPOINT stripe_receipt_probe");
+    if(!receipts.length) {
+      await audit(db,null,"stripe_adjustment_awaiting_receipt","payment_events",eventId,{event_id:e.id,type:e.type});
+      return {received:true};
+    }
+  }
+  const matches=scoped(receipts);
+  if(!matches.length) {
+    await audit(db,null,"webhook_merchant_mismatch","payments",null,{event_id:e.id,received_merchant_id:merchant});
+    await reviewStripeAdjustment(db,row,"merchant_mismatch");
+    return rejectedMerchantMismatch();
+  }
+  if(matches.length!==1) {
+    await reviewStripeAdjustment(db,row,"ambiguous_receipt");
+    return {received:true};
+  }
+  const p=matches[0];
+  await lock(db,"org:"+p.org_id);
+  await lock(db,"stripe-receipt:"+pi);
+  if(await applyStripeAdjustment(db,e,p)) {
+    await db.query("UPDATE payment_events SET processed_at=clock_timestamp() WHERE id=$1",[eventId]);
+  } else {
+    await audit(db,null,"stripe_adjustment_review","payment_events",eventId,{event_id:e.id,reason:"refund_review"});
+  }
+  return {received:true};
+}
+
+async function applyPrimaryDispute(db:DB,e:Stripe.Event,p:StripeReceipt) {
+  const dispute=e.data.object as Stripe.Dispute;
+  const transition=await acceptDisputeEvent(db,e,dispute,p.id);
+  if(!transition.accepted)return;
+  await db.query(`insert into payment_disputes(provider_id,payment_id,merchant_instance_id,state,evidence_due_at,updated_at) values($1,$2,$3,$4,$5,now())
+    on conflict(provider_id) do update set state=excluded.state,merchant_instance_id=coalesce(payment_disputes.merchant_instance_id,excluded.merchant_instance_id),evidence_due_at=excluded.evidence_due_at,updated_at=now()`,
+    [dispute.id,p.id,p.merchant_instance_id,dispute.status,dispute.evidence_details?.due_by?new Date(dispute.evidence_details.due_by*1000):null]);
+  if(transition.freeze) {
+    const linkedOrders=(await db.query<{order_id:string}>(
+      `select order_id from inspection_quotes where id=$1
+       union
+       select order_id from charge_allocations where charge_id=$2
+       union
+       select distinct l.order_id from dispatch_quote_versions dq
+       join dispatch_batch_items bi on bi.batch_id=dq.batch_id
+       join order_line_item_links a on a.item_id=bi.item_id and a.unlinked_at is null
+       join order_lines l on l.id=a.order_line_id
+       where dq.id=$3`,
+      [p.inspection_quote_id,p.charge_item_id,p.dispatch_quote_id]
+    )).rows.map(r=>r.order_id);
+    for(const ordId of linkedOrders) {
+      const ord=await one(db,"select id,state from orders where id=$1 for update",[ordId]);
+      if(["awaiting_payment","awaiting_samples","queued","inspecting","qa_review","report_ready","action_pending"].includes(ord.state)) {
+        await db.query(
+          "update orders set state='on_hold',held_at=now(),held_from_state=state,hold_reason='payment_dispute',revision=revision+1 where id=$1",
+          [ordId]
+        );
+      }
+      await db.query(
+        `insert into order_blocks(id,order_id,reason,object_key,opened_at)
+         values($1,$2,'payment_dispute',$3,now())
+         on conflict(order_id,reason,object_key) where resolved_at is null do nothing`,
+        [uuid(),ordId,dispute.id]
+      );
+      if(ord.state==="closed") {
+        await recordPostClosureEventInternal(db,{
+          orderId:ordId,
+          orgId:p.org_id,
+          eventKind:"payment_dispute",
+          affectedDimensions:["financial","after_sales"],
+          sourceEntityType:"legacy_payment_dispute",
+          sourceEntityId:p.id,
+          reopenedScope:"financial_only",
+          summary:`Post-closure legacy payment dispute '${dispute.id}' (${dispute.status}) opened.`,
+        });
+      }
+    }
+    const existingTicket=(await db.query(
+      "select 1 from tickets where org_id=$1 and category='payment_refund' and details->>'dispute_id'=$2",
+      [p.org_id,dispute.id]
+    )).rowCount;
+    if(!existingTicket) {
+      await db.query(
+        `insert into tickets(id,public_no,org_id,order_id,category,subject,details)
+         values($1,$2,$3,$4,'payment_refund','Payment dispute opened',$5)`,
+        [
+          uuid(),
+          code("DSP-"),
+          p.org_id,
+          linkedOrders[0]??null,
+          {dispute_id:dispute.id,payment_id:p.id,charge_item_id:p.charge_item_id,merchant_instance_id:p.merchant_instance_id,linked_order_ids:linkedOrders,priority:"urgent"},
+        ]
+      );
+    }
+  }
+}
+
 export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStripeWebhookContext>) {
   const rawEncrypted=encryptSecret(ctx?.raw??JSON.stringify(e));
   const envLabel=ctx?.environment??(e.livemode?"live":"sandbox");
+  const eventId=uuid(), account=ctx?.externalAccountId??e.account??null;
+  const adjustment=adjustmentTypes.includes(e.type);
+  const payload={...stripeEventSummary(e),...(adjustment?{adjustment:adjustmentFacts(e)}:{})};
   const inserted=await db.query(
     `insert into payment_events(id,provider,event_id,type,payload,merchant_instance_id,environment,external_account_id,encrypted_raw_payload,raw_payload_expires_at,matched_via_grace_secret)
      values($1,'stripe',$2,$3,$4,$5,$6,$7,$8,now()+interval '30 days',$9)
      on conflict(provider,event_id) do nothing`,
-    [uuid(),e.id,e.type,stripeEventSummary(e),ctx?.merchantInstanceId??null,envLabel,ctx?.externalAccountId??e.account??null,rawEncrypted,Boolean(ctx?.matchedViaGraceSecret)],
+    [eventId,e.id,e.type,payload,ctx?.merchantInstanceId??null,envLabel,account,rawEncrypted,Boolean(ctx?.matchedViaGraceSecret)],
   );
   if(!inserted.rowCount) {
+    if(adjustment) {
+      const prior=(await db.query<AdjustmentRow&{identical:boolean}>(`
+        SELECT id,event_id,type,payload,payload=$6::jsonb AS identical FROM payment_events
+        WHERE provider='stripe' AND event_id=$1 AND type=$2 AND merchant_instance_id IS NOT DISTINCT FROM $3::uuid
+          AND environment=$4 AND external_account_id IS NOT DISTINCT FROM $5`,
+        [e.id,e.type,ctx?.merchantInstanceId??null,envLabel,account,payload])).rows[0];
+      guard(prior,"MERCHANT_INSTANCE_MISMATCH","This event is bound to another merchant or environment.",409);
+      if(!("adjustment" in prior.payload)) {
+        // Prior releases could acknowledge a webhook without matching funds.
+        // Never reconstruct or post a historical adjustment on redelivery.
+        if(!(await db.query(`SELECT 1 FROM audit_events WHERE action='stripe_adjustment_review'
+            AND entity_type='payment_events' AND entity_id=$1`,[prior.id])).rowCount)
+          await reviewStripeAdjustment(db,prior,"legacy_event_verify_original_merchant");
+        return {received:true};
+      }
+      guard(prior.identical,"PAYMENT_MISMATCH","This event conflicts with the original adjustment.",409);
+    }
     const rejectedAmount=await db.query(`select 1 from audit_events where action='payment_amount_mismatch'
       and entity_type='payments' and after->>'event_id'=$1 limit 1`,[e.id]);
     if(rejectedAmount.rowCount) {
@@ -938,134 +1226,17 @@ export async function stripeEvent(db:DB,e:Stripe.Event,ctx?:Partial<VerifiedStri
         return rejectedPaymentAmount();
       }
       if((e.type==="checkout.session.completed" || e.type==="checkout.session.async_payment_succeeded") && s.payment_status==="paid") {
-        await applyPayment(db,pid,s.id,{payment_intent:s.payment_intent},e.created);
+        const pi=stripePaymentIntentId(s.payment_intent);
+        guard(pi,"PAYMENT_MISMATCH","The paid checkout lacks its original Stripe payment intent.",409);
+        await applyPayment(db,pid,s.id,{payment_intent:pi,stripe_account_id:account},e.created);
       } else {
         await lock(db,"org:"+p.org_id);
         const state=e.type==="checkout.session.expired"?"canceled":e.type==="checkout.session.async_payment_failed"?"failed":"processing";
         await db.query(`update payments set state=$2,provider_ref=$3 where id=$1 and state in ('requires_payment','processing')`,[pid,state,s.id]);
       }
     }
-  } else if(e.type==="charge.dispute.created" || e.type==="charge.dispute.closed" || e.type==="charge.dispute.updated") {
-    const dispute=e.data.object;
-    const p=(await db.query<{id:string;charge_item_id:string;org_id:string;inspection_quote_id:string|null;dispatch_quote_id:string|null;merchant_instance_id:string|null}>(
-      `select p.id,p.charge_item_id,c.org_id,c.inspection_quote_id,c.dispatch_quote_id,p.merchant_instance_id
-       from payments p join charge_items c on c.id=p.charge_item_id
-       where p.provider='stripe' and p.provider_data->>'payment_intent'=$1`,
-      [typeof dispute.payment_intent==="string"?dispute.payment_intent:dispute.payment_intent?.id]
-    )).rows[0];
-    if(!p) {
-      const {reconcileStripeSecondaryBillingWebhook}=await import("./unified-receivables");
-      try {
-        await reconcileStripeSecondaryBillingWebhook(db,e,ctx?.merchantInstanceId??null);
-      } catch(err) {
-        if(err instanceof Problem && err.code==="MERCHANT_INSTANCE_MISMATCH") {
-          await audit(db,null,"webhook_merchant_mismatch","payments",null,{
-            event_id:e.id,dispute_id:dispute.id,received_merchant_id:ctx?.merchantInstanceId??null,
-          });
-          await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
-          return rejectedMerchantMismatch();
-        }
-        throw err;
-      }
-    }
-    if(p) {
-      if(ctx?.merchantInstanceId && p.merchant_instance_id && p.merchant_instance_id!==ctx.merchantInstanceId) {
-        await audit(db,null,"webhook_merchant_mismatch","payments",p.id,{
-          event_id:e.id,dispute_id:dispute.id,expected_merchant_id:p.merchant_instance_id,received_merchant_id:ctx.merchantInstanceId,
-        });
-        await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
-        return rejectedMerchantMismatch();
-      }
-      await lock(db,"org:"+p.org_id);
-      const transition=await acceptDisputeEvent(db,e,dispute,p.id);
-      if(!transition.accepted) {
-        await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
-        return {received:true};
-      }
-      await db.query(`insert into payment_disputes(provider_id,payment_id,merchant_instance_id,state,evidence_due_at,updated_at) values($1,$2,$3,$4,$5,now())
-        on conflict(provider_id) do update set state=excluded.state,merchant_instance_id=coalesce(payment_disputes.merchant_instance_id,excluded.merchant_instance_id),evidence_due_at=excluded.evidence_due_at,updated_at=now()`,
-        [dispute.id,p.id,p.merchant_instance_id??ctx?.merchantInstanceId??null,dispute.status,dispute.evidence_details?.due_by?new Date(dispute.evidence_details.due_by*1000):null]);
-      if(transition.freeze) {
-        const linkedOrders=(await db.query<{order_id:string}>(
-          `select order_id from inspection_quotes where id=$1
-           union
-           select order_id from charge_allocations where charge_id=$2
-           union
-           select distinct l.order_id from dispatch_quote_versions dq
-           join dispatch_batch_items bi on bi.batch_id=dq.batch_id
-           join order_line_item_links a on a.item_id=bi.item_id and a.unlinked_at is null
-           join order_lines l on l.id=a.order_line_id
-           where dq.id=$3`,
-          [p.inspection_quote_id,p.charge_item_id,p.dispatch_quote_id]
-        )).rows.map(r=>r.order_id);
-        for(const ordId of linkedOrders) {
-          const ord=await one(db,"select id,state from orders where id=$1 for update",[ordId]);
-          if(["awaiting_payment","awaiting_samples","queued","inspecting","qa_review","report_ready","action_pending"].includes(ord.state)) {
-            await db.query(
-              "update orders set state='on_hold',held_at=now(),held_from_state=state,hold_reason='payment_dispute',revision=revision+1 where id=$1",
-              [ordId]
-            );
-          }
-          await db.query(
-            `insert into order_blocks(id,order_id,reason,object_key,opened_at)
-             values($1,$2,'payment_dispute',$3,now())
-             on conflict(order_id,reason,object_key) where resolved_at is null do nothing`,
-            [uuid(),ordId,dispute.id]
-          );
-          if(ord.state==="closed") {
-            await recordPostClosureEventInternal(db,{
-              orderId:ordId,
-              orgId:p.org_id,
-              eventKind:"payment_dispute",
-              affectedDimensions:["financial","after_sales"],
-              sourceEntityType:"legacy_payment_dispute",
-              sourceEntityId:p.id,
-              reopenedScope:"financial_only",
-              summary:`Post-closure legacy payment dispute '${dispute.id}' (${dispute.status}) opened.`,
-            });
-          }
-        }
-        const existingTicket=(await db.query(
-          "select 1 from tickets where org_id=$1 and category='payment_refund' and details->>'dispute_id'=$2",
-          [p.org_id,dispute.id]
-        )).rowCount;
-        if(!existingTicket) {
-          await db.query(
-            `insert into tickets(id,public_no,org_id,order_id,category,subject,details)
-             values($1,$2,$3,$4,'payment_refund','Payment dispute opened',$5)`,
-            [
-              uuid(),
-              code("DSP-"),
-              p.org_id,
-              linkedOrders[0]??null,
-              {dispute_id:dispute.id,payment_id:p.id,charge_item_id:p.charge_item_id,merchant_instance_id:p.merchant_instance_id??ctx?.merchantInstanceId??null,linked_order_ids:linkedOrders,priority:"urgent"},
-            ]
-          );
-        }
-      }
-    }
-  } else if(e.type==="refund.created"||e.type==="refund.updated"||e.type==="refund.failed") {
-    const refRes=await reconcileStripeRefund(db,e.data.object,e.livemode,ctx?.merchantInstanceId??null,e.created);
-    if(refRes.mismatch) {
-      await audit(db,null,"webhook_merchant_mismatch","payments",refRes.paymentId,{
-        event_id:e.id,expected_merchant_id:refRes.expectedMerchantId,received_merchant_id:ctx?.merchantInstanceId??null,
-      });
-      await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
-      return rejectedMerchantMismatch();
-    }
-    const {reconcileStripeSecondaryBillingWebhook}=await import("./unified-receivables");
-    try {
-      await reconcileStripeSecondaryBillingWebhook(db,e,ctx?.merchantInstanceId??null);
-    } catch(err) {
-      if(err instanceof Error && err.message==="MERCHANT_INSTANCE_MISMATCH_WEBHOOK") {
-        await audit(db,null,"webhook_merchant_mismatch","payments",null,{
-          event_id:e.id,provider_ref:e.data.object.id,received_merchant_id:ctx?.merchantInstanceId??null,
-        });
-        await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
-        return rejectedMerchantMismatch();
-      }
-      throw err;
-    }
+  } else if(adjustment) {
+    return receiveStripeAdjustment(db,e,eventId,ctx?.merchantInstanceId??null,envLabel,account);
   }
   await db.query("update payment_events set processed_at=now() where provider='stripe' and event_id=$1",[e.id]);
   return {received:true};

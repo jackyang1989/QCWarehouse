@@ -1514,6 +1514,120 @@ test("T58-11: finance recovers missed confirmation only from original merchant; 
   providerEvents.clear();
 });
 
+test("T58-40 QC-AUD-004/006: out-of-order refunds survive purge, obey original scope and consume only one allocation", async () => {
+  const item=await openBillingCheckout(765);
+  const t=Math.floor(Date.now()/1000);
+  const pi=item.session.payment_intent;
+  const ref="re_early_"+randomUUID();
+  const refund=(status:string,created:number)=>({
+    id:"evt_early_"+randomUUID(),type:status==="pending"?"refund.created":"refund.updated",
+    account:ACCT_B,livemode:false,created,data:{object:{
+      id:ref,payment_intent:{id:pi,description:"private expanded PI"},status,amount:169,currency:"usd",
+      metadata:{merchant_instance_id:merchantBId,private_note:"never in summary"},
+    }},
+  });
+  const opened=refund("pending",t+1),paid=refund("succeeded",t+2);
+  const foreign={...refund("succeeded",t+1),account:ACCT_A,data:{object:{...paid.data.object,
+    id:"re_other_"+randomUUID(),metadata:{merchant_instance_id:merchantAId}}}};
+  assert.equal((await sendSignedWebhook(foreign,WHSEC_A)).status,200);
+  for(const e of [paid,paid,opened])assert.equal((await sendSignedWebhook(e,WHSEC_B)).status,200);
+  const journal=async()=>(await pool.query(`SELECT event_id,payload,processed_at,encrypted_raw_payload
+    FROM payment_events WHERE event_id=ANY($1::text[])`,[[paid.id,opened.id,foreign.id]])).rows;
+  const early=await journal();
+  assert.equal(early.length,3);
+  assert(early.every(e=>!e.processed_at && e.encrypted_raw_payload));
+  assert.doesNotMatch(JSON.stringify(early.map(e=>e.payload)),/private|never in summary/);
+  assert.equal((await pool.query("SELECT 1 FROM billing_refunds WHERE provider_ref=$1",[ref])).rowCount,0);
+  await pool.query("UPDATE payment_events SET raw_payload_expires_at=now()-interval '1 minute' WHERE event_id=ANY($1::text[])",
+    [[opened.id,paid.id]]);
+  await superAdmin.client.fetch("/staff/admin/payments/webhooks/purge-expired",{});
+  assert((await journal()).filter(e=>e.event_id!==foreign.id).every(e=>e.encrypted_raw_payload===null && !e.processed_at));
+
+  issuedRefunds.set(ref,{key:KEY_B,pi,amount:169});
+  assert.equal((await sendBillingCash(item,t)).status,200);
+  const after=await journal();
+  assert(after.filter(e=>e.event_id!==foreign.id).every(e=>e.processed_at && !e.encrypted_raw_payload));
+  assert.equal(after.find(e=>e.event_id===foreign.id)!.processed_at,null);
+  assert.equal((await pool.query("SELECT 1 FROM billing_refunds WHERE provider_ref=$1",[foreign.data.object.id])).rowCount,0);
+  assert.equal((await sendSignedWebhook(paid,WHSEC_B)).status,200);
+  assert.equal((await sendSignedWebhook(refund("succeeded",t+3),WHSEC_B)).status,200);
+  assert.equal((await sendBillingCash(item,t)).status,200);
+  assert.equal((await sendSignedWebhook({...paid,data:{object:{...paid.data.object,amount:170}}},WHSEC_B)).status,409);
+  assert.equal((await sendSignedWebhook({...paid,account:ACCT_A},WHSEC_A)).status,409);
+  const postings=(await pool.query(`SELECT r.amount_cents,r.state,r.merchant_instance_id,
+      extract(epoch FROM r.succeeded_at)::int AS occurred,o.refunded_cents,
+      (SELECT count(*)::int FROM billing_payment_allocations WHERE payment_intent_id=r.payment_intent_id) AS allocations,
+      (SELECT count(*)::int FROM tickets WHERE details->>'provider_ref'=r.provider_ref
+        AND details->>'reason'='provider_dashboard') AS cases
+    FROM billing_refunds r JOIN receivable_obligations o ON o.id=$2
+    WHERE r.provider_ref=$1 AND r.payment_intent_id=$3`,[ref,item.obligation,item.intent.id])).rows;
+  assert.deepEqual(postings,[{amount_cents:169,state:"succeeded",merchant_instance_id:merchantBId,occurred:t+2,
+    refunded_cents:169,allocations:1,cases:1}]);
+  assert.equal((await pool.query("SELECT 1 FROM refunds WHERE provider_ref=$1",[ref])).rowCount,0);
+});
+
+test("T58-41 QC-AUD-004: finance or simultaneous signed receipt consumes early dispute once without invented webhook",async()=>{
+  for(const source of ["lookup","concurrent"]) {
+    const item=await openBillingCheckout(493);
+    const cash=providerPaymentEvent(item.session.id);
+    const ref="dp_early_"+randomUUID();
+    const dispute={id:"evt_"+randomUUID(),type:"charge.dispute.created",account:ACCT_B,livemode:false,
+      created:cash.created+1,data:{object:{id:ref,payment_intent:item.session.payment_intent,amount:493,currency:"usd",
+        status:"needs_response",evidence_details:{due_by:cash.created+7200}}}};
+    if(source==="lookup") {
+      assert.equal((await sendSignedWebhook(dispute,WHSEC_B)).status,200);
+      assert.equal((await pool.query("SELECT processed_at FROM payment_events WHERE event_id=$1",[dispute.id])).rows[0].processed_at,null);
+      providerEvents.set(KEY_B,[cash]);
+      try {
+        const check=await financeStaff.client.fetch("/staff/finance/stripe/reconcile",{});
+        assert.equal(check.body.reconciled,1,JSON.stringify(check.body));
+        assert.equal((await pool.query("SELECT 1 FROM payment_events WHERE event_id=$1",[cash.id])).rowCount,0);
+      } finally { providerEvents.clear(); }
+    } else {
+      const results=await Promise.all([dispute,cash,dispute].map(e=>sendSignedWebhook(e,WHSEC_B)));
+      for(const r of results)assert.equal(r.status,200,JSON.stringify(r.body));
+    }
+    assert.equal((await pool.query("SELECT 1 FROM payment_events WHERE event_id=$1 AND processed_at IS NOT NULL",
+      [dispute.id])).rowCount,1);
+    assert.equal((await sendSignedWebhook(cash,WHSEC_B)).status,200);
+    assert.equal((await sendSignedWebhook(dispute,WHSEC_B)).status,200);
+    const rows=(await pool.query(`SELECT d.payment_intent_id,d.state,d.merchant_instance_id,s.state AS statement_state,
+        o.state AS obligation_state,extract(epoch FROM d.evidence_due_at)::int AS due,
+        (SELECT count(*)::int FROM tickets WHERE details->>'provider_dispute_id'=d.provider_dispute_id) AS cases,
+        (SELECT count(*)::int FROM billing_payment_allocations WHERE payment_intent_id=d.payment_intent_id) AS allocations
+      FROM billing_disputes d JOIN billing_statements s ON s.id=d.statement_id
+      JOIN receivable_obligations o ON o.id=$2 WHERE d.provider_dispute_id=$1`,[ref,item.obligation])).rows;
+    assert.deepEqual(rows,[{payment_intent_id:item.intent.id,state:"needs_response",merchant_instance_id:merchantBId,
+      statement_state:"disputed",obligation_state:"disputed",due:cash.created+7200,cases:1,allocations:1}]);
+  }
+});
+
+test("T58-42 QC-AUD-004: conflicting early facts require review but cannot roll back a valid receipt or replay legacy events",async()=>{
+  const item=await openBillingCheckout(384);
+  const t=Math.floor(Date.now()/1000);
+  const bad={id:"evt_bad_"+randomUUID(),type:"charge.dispute.created",account:ACCT_B,livemode:false,created:t+1,
+    data:{object:{id:"dp_bad_"+randomUUID(),payment_intent:item.session.payment_intent,amount:384,currency:"cny",status:"needs_response"}}};
+  assert.equal((await sendSignedWebhook(bad,WHSEC_B)).status,200);
+  const old={...bad,id:"evt_old_"+randomUUID(),data:{object:{...bad.data.object,id:"dp_old_"+randomUUID(),currency:"usd"}}};
+  const { stripeEventSummary }=await import("../packages/core/payments");
+  await pool.query(`INSERT INTO payment_events(id,provider,event_id,type,payload,merchant_instance_id,environment,
+      external_account_id,processed_at) VALUES($1,'stripe',$2,$3,$4,$5,'sandbox',$6,now())`,
+    [randomUUID(),old.id,old.type,stripeEventSummary(old as unknown as Pick<Stripe.Event,"created"|"data">),merchantBId,ACCT_B]);
+  for(let i=0;i<2;i++) {
+    assert.equal((await sendBillingCash(item,t)).status,200);
+    assert.equal((await sendSignedWebhook(old,WHSEC_B)).status,200);
+  }
+  assert.equal((await pool.query("SELECT state FROM billing_statements WHERE id=$1",[item.statement.id])).rows[0].state,"paid");
+  assert.equal((await pool.query("SELECT 1 FROM billing_payment_allocations WHERE payment_intent_id=$1",[item.intent.id])).rowCount,1);
+  assert.equal((await pool.query("SELECT 1 FROM billing_disputes WHERE payment_intent_id=$1",[item.intent.id])).rowCount,0);
+  assert.equal((await pool.query("SELECT processed_at FROM payment_events WHERE event_id=$1",[bad.id])).rows[0].processed_at,null);
+  assert.equal((await pool.query(`SELECT 1 FROM tickets WHERE details->>'event_id'=$1
+    AND details->>'reason'='stripe_adjustment_review'`,[bad.id])).rowCount,1);
+  const reviews=(await pool.query(`SELECT after->>'reason' AS reason FROM audit_events WHERE action='stripe_adjustment_review'
+    AND after->>'event_id'=ANY($1::text[]) ORDER BY reason`,[[old.id,bad.id]])).rows.map(r=>r.reason);
+  assert.deepEqual(reviews.sort(),["PAYMENT_MISMATCH","legacy_event_verify_original_merchant"]);
+});
+
 test("T58-12: only proven non-submission resumes under MFA with original merchant and exact remote balance", async () => {
   const read = async () => (await superAdmin.client.fetch("/staff/billing/refunds")).body.refunds as any[];
   const row = (await read()).find(r => r.payment_intent_id === stripeIntentId && r.manual_followup_required);

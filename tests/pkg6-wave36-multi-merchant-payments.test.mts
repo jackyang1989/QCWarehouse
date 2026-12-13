@@ -734,6 +734,82 @@ test("PKG-6 Wave 36 (TASK-207A · E313–E318): Multi-Merchant Stripe Governance
     }
   });
 
+  await t.test("T36-4b: early dispute waits for the original receipt; expanded intent works on both confirmation paths", async () => {
+    for (const source of ["reconciliation", "webhook"]) {
+      const order = await createSubmittedOpenOrder(customer, 2);
+      await pool.query("UPDATE orders SET is_test=false WHERE id=$1", [order.orderId]);
+      process.env.QCW_DEMO = "0";
+      try {
+        const attempt = await customer.fetch(`/charges/${order.chargeId}/checkout`, { quote_revision: order.quoteRevision });
+        const sess = [...mockSessions.values()].find(s => s.metadata.payment_id === attempt.attempt_id)!;
+        assert.equal(sess.key, KEY_B);
+        const checkout = makeCheckoutCompletedEvent(sess, ACCT_B, 0);
+        const expanded = { id:sess.payment_intent, object:"payment_intent", description:"private expanded payment" };
+        const receipt = (pi: unknown) => ({ ...checkout, data: { object: { ...checkout.data.object,
+          payment_intent:pi } } }) as unknown as Stripe.Event;
+        const ref = "dp_early_" + randomUUID();
+        const due = checkout.created + 86400;
+        const dispute = { id:"evt_early_" + randomUUID(), account:ACCT_B, livemode:false,
+          type:"charge.dispute.created", created:checkout.created + 1, data:{object:{
+            id:ref, payment_intent:expanded, amount:sess.amount_total, currency:"usd", status:"needs_response",
+            evidence_details:{due_by:due}, evidence:{ customer_name:"private dispute" },
+          }} };
+        const deliver = (e: unknown, status=200) =>
+          postSignedWebhook("/webhooks/stripe/stripe-hk-b", e as Stripe.Event, WHSEC_B1, status);
+        const recorded = async () => (await pool.query(
+          "SELECT processed_at,payload FROM payment_events WHERE event_id=$1", [dispute.id])).rows;
+        await deliver(dispute);
+        await deliver(dispute);
+        const before = await recorded();
+        assert.equal(before.length,1);
+        assert.equal(before[0].processed_at,null);
+        assert.doesNotMatch(JSON.stringify(before[0].payload),/private|evidence/);
+        assert.equal((await pool.query("SELECT 1 FROM payment_disputes WHERE provider_id=$1",[ref])).rowCount,0);
+        if(source==="reconciliation") {
+          mockEventsByKey.set(KEY_B,[receipt(null)]);
+          const absent = await finance.fetch("/staff/finance/stripe/reconcile",{});
+          assert.equal(absent.reconciled,0);
+          assert(absent.errors.some((s:string)=>s.includes(attempt.attempt_id)));
+        } else {
+          const rejected = await deliver(receipt(null),409);
+          assert.equal(rejected.error.code,"PAYMENT_MISMATCH");
+        }
+        assert.equal((await pool.query("SELECT applied_payment_id FROM charge_items WHERE id=$1",
+          [order.chargeId])).rows[0].applied_payment_id,null);
+        assert.equal((await recorded())[0].processed_at,null);
+
+        if(source==="reconciliation") {
+          mockEventsByKey.set(KEY_B,[receipt(expanded)]);
+          const lookup = await finance.fetch("/staff/finance/stripe/reconcile",{});
+          assert.equal(lookup.reconciled,1,JSON.stringify(lookup));
+          assert.equal((await pool.query("SELECT 1 FROM payment_events WHERE event_id=$1",[checkout.id])).rowCount,0);
+        } else {
+          await deliver(receipt(expanded));
+        }
+        assert((await recorded())[0].processed_at);
+        // A later delivery of either notification cannot credit or freeze twice.
+        await deliver(receipt(expanded));
+        await deliver(dispute);
+        const rows = (await pool.query(`SELECT p.id,p.provider_data->>'payment_intent' AS pi,
+            p.merchant_instance_id, d.state, extract(epoch FROM d.evidence_due_at)::int AS due,
+            (SELECT count(*)::int FROM order_blocks WHERE reason='payment_dispute' AND object_key=d.provider_id
+              AND order_id=$2 AND resolved_at IS NULL) AS blocks,
+            (SELECT count(*)::int FROM tickets WHERE details->>'dispute_id'=d.provider_id) AS cases
+          FROM payment_disputes d JOIN payments p ON p.id=d.payment_id JOIN charge_items c ON c.applied_payment_id=p.id
+          WHERE d.provider_id=$1`,[ref,order.orderId])).rows;
+        assert.deepEqual(rows,[{id:attempt.attempt_id,pi:sess.payment_intent,merchant_instance_id:merchantB.id,
+          state:"needs_response",due,blocks:1,cases:1}]);
+        await deliver({...dispute,id:"evt_closed_"+randomUUID(),type:"charge.dispute.closed",created:checkout.created+2,
+          data:{object:{...dispute.data.object,status:"won"}}});
+        await finance.fetch(`/staff/disputes/${ref}/resolve`,{decision:"release_freeze",reason:"Original merchant evidence verified"});
+        assert.equal((await pool.query("SELECT 1 FROM order_blocks WHERE object_key=$1 AND resolved_at IS NULL",[ref])).rowCount,0);
+      } finally {
+        mockEventsByKey.delete(KEY_B);
+        process.env.QCW_DEMO = "1";
+      }
+    }
+  });
+
   await t.test("T36-5: Revoked/missing original merchant blocks retire and marks manual_followup_required without cross-merchant leak", async () => {
     process.env.QCW_DEMO = "0";
     try {

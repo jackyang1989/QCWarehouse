@@ -11,7 +11,7 @@ import {
   type EnvMode,
   type ProviderRow,
 } from "./integrations-admin";
-import { applyPayment, recordRefundOutcome } from "./payments";
+import { applyPayment, recordRefundOutcome, stripePaymentIntentId } from "./payments";
 import { requireProductionCommerce } from "./production-commerce";
 import { createStripeClient, resolveMerchantStripeCredentials, resolvePrimaryActiveMerchant } from "./payment-merchants";
 import type { DB } from "../db";
@@ -1068,7 +1068,7 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
         and state not in ('closed','resolved')
     ), legacy as (${legacySecondaryReviewSql}), candidates as (
       select p.id,p.provider_ref,p.amount_cents,p.currency,p.charge_item_id,c.org_id,p.merchant_instance_id,
-             false secondary,null::uuid legal_entity_id,null::text environment,p.id::text lookup_key,
+             false secondary,p.legal_entity_id,p.environment,p.id::text lookup_key,
              null::timestamptz checkout_expires_at,null::text[] legacy_event_ids
       from payments p join charge_items c on c.id=p.charge_item_id
       where p.provider='stripe' and p.state in ('requires_payment','processing') and p.provider_ref ~ '^cs_(test|live)_'
@@ -1109,7 +1109,7 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
     for(const row of pending) {
       const m=row.secondary && !row.provider_ref ? (row.environment==="live" ? "live" : "test") : stripeCheckoutMode(row.provider_ref);
       if(!m) continue;
-      if(row.secondary && (!row.merchant_instance_id || (row.environment==="live")!==(m==="live"))) {
+      if((row.secondary && !row.merchant_instance_id) || (row.environment==="live")!==(m==="live")) {
         errors.push(`${row.id}: original merchant or environment does not match the checkout`);
         continue;
       }
@@ -1247,11 +1247,11 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
       continue;
     }
     const session=evt.data.object as Stripe.Checkout.Session;
+    const pi = stripePaymentIntentId(session.payment_intent);
     if (row.secondary) {
       const meta = session.metadata;
-      const pi = typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id;
       const mismatch=session.amount_total!==row.amount_cents || session.currency?.toUpperCase()!==row.currency;
-      if (!evt.id || (!mismatch && !pi?.startsWith("pi_")) || (mismatch && !row.provider_ref) || meta?.payment_id ||
+      if (!evt.id || (!mismatch && !pi) || (mismatch && !row.provider_ref) || meta?.payment_id ||
           meta?.billing_intent_id !== row.id || meta.billing_statement_id !== row.charge_item_id ||
           meta.org_id !== row.org_id || meta.merchant_instance_id !== row.merchant_instance_id ||
           (meta.legal_entity_id && meta.legal_entity_id !== row.legal_entity_id) ||
@@ -1277,13 +1277,16 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
       reconciled++;
       continue;
     }
-    if(session.amount_total!==row.amount_cents||session.currency?.toLowerCase()!==row.currency.toLowerCase()||
+    if(!pi || session.metadata?.billing_intent_id ||
+      (session.metadata?.merchant_instance_id && session.metadata.merchant_instance_id!==row.merchant_instance_id) ||
+      (session.metadata?.legal_entity_id && session.metadata.legal_entity_id!==row.legal_entity_id) ||
+      session.amount_total!==row.amount_cents||session.currency?.toLowerCase()!==row.currency.toLowerCase()||
       session.metadata?.payment_id!==row.id||session.metadata?.charge_item_id!==row.charge_item_id||session.metadata?.org_id!==row.org_id) {
       errors.push(`${row.id}: Stripe payment event does not match the charge`);
       continue;
     }
     await applyPayment(db,row.id,session.id,{
-      payment_intent:typeof session.payment_intent==="string"?session.payment_intent:null,
+      payment_intent:pi,stripe_account_id:evt.account,
       reconciled:true,stripe_event_id:evt.id,
     },evt.created);
     reconciled++;
