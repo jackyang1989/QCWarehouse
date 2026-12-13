@@ -318,6 +318,11 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                     ? Object.entries(aiExpenses.reconciled_by_currency).map(([currency, amount]) =>
                         formatAiBillingMinor(amount, currency, copy)).join(" / ")
                     : copy("No verified amount", "暂无已核实金额")}</strong>
+                  {Object.keys(aiExpenses.linked_invocation_reconciled_by_currency ?? {}).length > 0 && <small>
+                    {copy("Linked invoice adjustments (separate source)", "关联调用的人工核销（另列来源）")}{": "}
+                    {Object.entries(aiExpenses.linked_invocation_reconciled_by_currency).map(([currency, amount]) =>
+                      formatAiBillingMinor(amount, currency, copy)).join(" / ")}
+                  </small>}
                   {Object.keys(aiExpenses.estimated_by_currency ?? {}).length > 0 && <small>
                     {copy("Separate call estimates", "调用估算（单列）")}{": "}
                     {Object.entries(aiExpenses.estimated_by_currency).map(([currency, amount]) =>
