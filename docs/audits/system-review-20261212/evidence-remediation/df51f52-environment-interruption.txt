@@ -1,0 +1,42 @@
+QC Warehouse local gate evidence; host environmental interruption, not a product verdict
+candidate=df51f52f02af3531d0f29e01e404607c66bf01aa
+first_run=gate.sh all; lint/typecheck/database/build passed; integration interrupted
+first_run_task=TASK-181; PostgreSQL SQLSTATE 53100; server log No space left on device
+first_run_log=gate-all-short-transaction.log
+rerun=gate.sh integration; same clean candidate; newly provisioned disposable native PostgreSQL 16 database
+rerun_log=gate-integration-short-transaction-rerun.log
+scope=isolated local synthetic only; no production or remote writes
+independent_acceptance=not signed
+completed_local=2026-12-13T01:58:40+08:00
+first_run_sha256=ffa8701971bdd076386109662fe8d43b40c0125a462db30586b8d0312e75dbd1
+rerun_log_sha256=2aa8953688264fe9e82e2ae7d2e4933982b5fd45de83bc47b44aa1f814e2dde1
+rerun_exit=0
+rerun_tests=589
+rerun_pass=589
+rerun_fail=0
+rerun_cancelled=0
+rerun_skipped=0
+rerun_duration_ms=384677.846833
+legacy_interruption_case=TASK-181 rerun passed
+specific_integrations=T60-3/T60-8/T62-6/T64-7 passed; not a standalone browser/role signoff
+run_shape=first four gate stages from first run plus entire integration from an independent retry at identical SHA; not a single successful gate.sh all invocation
+disposable_gate_databases_remaining=0 (checked exact owned names)
+historical_role_preview=exact df51f52, 127.0.0.1:63149, no demo, isolated synthetic historical dataset
+historical_migration=109 incremental; five existing media IDs, sha256 and status unmodified; original orientation still null
+warehouse_capture_log_sha256=7950388e41af2cbca023d7a2c3d981dfe28a1005c016b127f4a0c0298bfdfac7
+product_crosscheck=actual independent staff detail/completeness reads and 12 captures for en/zh & 360/1320; no independent browser clicks represented
+role_denial=customer-support staff detail/completeness HTTP 403 with no changes
+h08_partial=original versus reinspection distinct; old chest 54.5 excluded; chest still missing; sleeve 22.6 remains; original/preview caption clear
+h08_not_passed=footer renders component key measurement in English and Chinese rather than target sample; no-photo list renders internal point codes and breaks Chinese sleeve label; input mode says measured when point is still blank
+stops=63149 and 63169 explicitly stopped after both roles logged out
+independent_technical_df51=section 70 reinspection writes and completion replay ONLY; W60-3/8 2/2 exit 0 at same frozen SHA; physical production and ordinary GET out of scope
+independent_environment=actual native PostgreSQL 16/109 + application handler + local loopback object transport; synthetic demo OTP authentication only
+independent_retry_failure=first run was interrupted in auth initialization before any object request due missing test-only OTP configuration; redone from new empty isolated DB without changing the harness
+independent_transfers=12 conditional PUTs all used guard; recoverable 503 and 412; NOWAIT seven tables/two advisory locks while object transfer paused
+independent_replay=parallel same or different key rejects duplicate; expired lease takeover rejects old owner; loss of warehouse authorization rejects; ready replay reads both variants; missing originals/subobjects 404 and damaged thumbnail 502; only one terminal completion
+independent_media=EXIF6 raw 3200x2000 display 2000x3200 thumb 500x800; five frozen references four distinct private correctly linked object pairs; preserved SHA; eight old/new per-variant manifest/readback entries matched
+independent_transport_summary_sha256=cbb22eaa785991ed9e349aa9f5618920c50a6331ba53f721581a06098f95ef43
+QC_TECH_TRANSPORT {"mini:GET:200":14,"mini:GET:404":2,"mini:HEAD:200":7,"mini:HEAD:404":7,"mini:PUT:200":5,"mini:PUT:412":1,"mini:PUT:503":1,"src:GET:200":31,"src:GET:404":2,"src:HEAD:200":9,"src:HEAD:404":5,"src:PUT:200":5} ifAbsent 12 unknown 0
+independent_test_summary_sha256=f35596a0ea640685413feee1e4c7ea0ff3c7798959d307eebed2fe57030030b8
+df51f52f02af3531d0f29e01e404607c66bf01aa|39156489|T60-3=8951.640042ms|T60-8=6127.744459ms|2/2|exit=0|REV80136=1completed,3aborted,1expired,0open|EXIF6=3200x2000,2000x3200,500x800|NEWE6218=v2:54.5,v3:54.7,sleeve:22.6|manifest=8/8
+historical_migration_file_read_independently=true; exact five old-media before/after hash match is implementer operational evidence, not independently reproduced

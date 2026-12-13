@@ -1,0 +1,11 @@
+QC Warehouse | 2026-12-13 | Independent technical W20, isolated only
+candidate=dbe2563653b7918e59d11939f368581dbfd22423
+lane_source_commit=aa36af6bb236d88cf507fc08828fef9150cbb13a
+environment=Node 24.11.1 / tsx 4.23.15 / pg 8.23.1, native PostgreSQL 16.15 on private Unix socket, separate detached candidate, no real AI
+command=node --import tsx --test --test-concurrency=1 tests/pkg3-wave20-translation-workflow.test.mts
+outcome=20/20 pass, exit 0, 0 fail/cancelled/skipped/todo; separate readonly fixture-state crosscheck confirmed four unknown-outcome audits and no pending translation events
+scope=Definite 500 allows the valid fallback; revoked scope blocks it. Primary and fallback lost responses, 2xx body interruption and timeout do not blindly replay or record a zero fee. Approved retry retains the earlier held unknown cost record. Invalid complete response does not create a zero-cost claim. No real vendor, crash/expired business lease, full-suite or production conclusions.
+limit=First isolate failed auth initialization before business verification; rerun with proper synthetic test-only OTP configuration on a second fresh private DB. Both self-created DB instances were confirmed stopped.
+test_log_sha256=5a3c37943264ed48ab0d5fd1429c888069a6af7c88fc8a154e03c0fc2d0b648b
+receipt_sha256=7d3e3750bdc29aa7025b2ddc079f3623116616cb802e64f6bf66f924c0babd9e
+manifest_sha256=adf02f5c1cefda973907b87d6e4d9f6dd44fb9ff73aae177a2969e83f80e2677

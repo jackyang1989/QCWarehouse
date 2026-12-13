@@ -1,0 +1,122 @@
+﻿PAGE,规格行,规格地址,角色,归口任务,路由匹配,浏览器已有内容观察,未匹配地址与测试状态,本次判定
+PAGE-W01,2871,/,访客；实际授权按统一RBAC和对象范围。,TASK-200,/ → app/page.tsx,/,,已列路由与读页状态，尚待逐控件验收
+PAGE-W02a,2872,/services/compare,访客；实际授权按统一RBAC和对象范围。,TASK-200,/services/compare → public:catalog,/services/compare,,已列路由与读页状态，尚待逐控件验收
+PAGE-W02b,2873,/services/inspection,访客；实际授权按统一RBAC和对象范围。,TASK-200,/services/inspection → public:catalog,/services/inspection,,已列路由与读页状态，尚待逐控件验收
+PAGE-W03,2874,/pricing,访客；实际授权按统一RBAC和对象范围。,TASK-201,/pricing → public:catalog,/pricing,,已列路由与读页状态，尚待逐控件验收
+PAGE-W04a,2875,/how-it-works,访客；实际授权按统一RBAC和对象范围。,TASK-200,/how-it-works → public:how-it-works,/how-it-works,,已列路由与读页状态，尚待逐控件验收
+PAGE-W04b,2876,/faq,访客；实际授权按统一RBAC和对象范围。,TASK-200,/faq → public:faq,/faq,,已列路由与读页状态，尚待逐控件验收
+PAGE-W05,2877,/sample-report,访客；实际授权按统一RBAC和对象范围。,TASK-220,,,/sample-report 404,文档地址与运行入口待对齐
+PAGE-W06,2878,"/legal/{terms,privacy,restricted-items,report-notice}",访客；实际授权按统一RBAC和对象范围。,TASK-203,/legal/terms → public:legal / /legal/privacy → public:legal / /legal/restricted-items → public:legal / /legal/report-notice → public:legal,/legal/terms / /legal/privacy / /legal/restricted-items / /legal/report-notice,,已列路由与读页状态，尚待逐控件验收
+PAGE-W09,2879,/contact,访客；实际授权按统一RBAC和对象范围。,TASK-202 TASK-202B TASK-242,/contact → public:public-inquiry,/contact,,已列路由与读页状态，尚待逐控件验收
+PAGE-W07,2880,/categories,访客；实际授权按统一RBAC和对象范围。,TASK-200,/categories → public:catalog,/categories,,已列路由与读页状态，尚待逐控件验收
+PAGE-W02c,2881,/services/reference,访客；实际授权按统一RBAC和对象范围。,TASK-200,/services/reference → public:catalog,/services/reference,,已列路由与读页状态，尚待逐控件验收
+PAGE-W08,2882,/r/[token],获授权链接的访客；实际授权按统一RBAC和对象范围。,TASK-220,/r/[token] → app/r/[token]/page.tsx,,,已列路由与读页状态，尚待逐控件验收
+PAGE-W10,2883,/shipping-calculator,访客；实际授权按统一RBAC和对象范围。,TASK-223,/shipping-calculator → public:public-shipping-calculator,/shipping-calculator,,已列路由与读页状态，尚待逐控件验收
+PAGE-W11,2884,/report-verify/[code],访客、买方合作方；实际授权按统一RBAC和对象范围。,TASK-220,,,/report-verify/[code] 404,文档地址与运行入口待对齐
+PAGE-W12,2885,/storage,访客、客户；实际授权按统一RBAC和对象范围。,TASK-227,/storage → app/storage/page.tsx,/storage,,已列路由与读页状态，尚待逐控件验收
+PAGE-W13,2886,/estimate,访客；实际授权按统一RBAC和对象范围。,TASK-201,,,/estimate 404,文档地址与运行入口待对齐
+PAGE-C01,2887,/login 与 /signup,客户；实际授权按统一RBAC和对象范围。,TASK-178,/login → public:login / /signup → public:login,/login / /signup,,已列路由与读页状态，尚待逐控件验收
+PAGE-C02,2888,/orders,客户；实际授权按统一RBAC和对象范围。,TASK-204,/orders → customer:customer,/orders,,已列路由与读页状态，尚待逐控件验收
+PAGE-C03,2889,/actions,客户；实际授权按统一RBAC和对象范围。,TASK-194 TASK-231,/actions → customer:customer-actions,/actions,,已列路由与读页状态，尚待逐控件验收
+PAGE-C04,2890,/orders/new,客户；实际授权按统一RBAC和对象范围。,TASK-205 TASK-207,/orders/new → customer:new-order,/orders/new,,已列路由与读页状态，尚待逐控件验收
+PAGE-C05,2891,/orders/[o],客户；实际授权按统一RBAC和对象范围。,TASK-204 TASK-209B TASK-220 TASK-226,/orders/[o] → customer:order,/orders/[o],,已列路由与读页状态，尚待逐控件验收
+PAGE-C06,2892,/orders/[o]/payment,客户；实际授权按统一RBAC和对象范围。,TASK-207,/orders/[o]/payment → customer:order,/orders/[o]/payment,,已列路由与读页状态，尚待逐控件验收
+PAGE-C07,2893,/parcels 与 /orders/[o]/parcels,客户；实际授权按统一RBAC和对象范围。,TASK-208,/parcels → customer:customer / /orders/[o]/parcels → customer:order,/parcels,,已列路由与读页状态，尚待逐控件验收
+PAGE-C08,2894,/orders/[o]/exceptions/[id],客户；实际授权按统一RBAC和对象范围。,TASK-210,/orders/[o]/exceptions/[id] → customer:order-exception,,,已列路由与读页状态，尚待逐控件验收
+PAGE-C09,2895,/orders/[o]/report 与 /orders/[o]/report/versions/[v],客户；实际授权按统一RBAC和对象范围。,TASK-220,/orders/[o]/report → customer:report / /orders/[o]/report/versions/[v] → customer:report,,,已列路由与读页状态，尚待逐控件验收
+PAGE-C10,2896,/orders/[o]/dispositions,客户；实际授权按统一RBAC和对象范围。,TASK-224,/orders/[o]/dispositions → customer:order,,,已列路由与读页状态，尚待逐控件验收
+PAGE-C11,2897,/orders/[o]/quotes/[id],客户；实际授权按统一RBAC和对象范围。,TASK-224,/orders/[o]/quotes/[id] → customer:order-quote,,,已列路由与读页状态，尚待逐控件验收
+PAGE-C12,2898,/orders/[o]/shipments/[id],客户；实际授权按统一RBAC和对象范围。,TASK-225,/orders/[o]/shipments/[id] → customer:order-shipment,,,已列路由与读页状态，尚待逐控件验收
+PAGE-C13,2899,/orders/[o]/storage,客户；实际授权按统一RBAC和对象范围。,TASK-227,/orders/[o]/storage → customer:order,,,已列路由与读页状态，尚待逐控件验收
+PAGE-C14,2900,/orders/[o]/after-sales,客户；实际授权按统一RBAC和对象范围。,TASK-232,,,/orders/[o]/after-sales 404,文档地址与运行入口待对齐
+PAGE-C15,2901,/orders/[o]/cases/[id],客户；实际授权按统一RBAC和对象范围。,TASK-232,/orders/[o]/cases/[id] → customer:customer-case,,,已列路由与读页状态，尚待逐控件验收
+PAGE-C16,2902,/account,客户；实际授权按统一RBAC和对象范围。,TASK-204,/account → customer:customer,/account,,已列路由与读页状态，尚待逐控件验收
+PAGE-C17,2903,/parcels/[id],客户；实际授权按统一RBAC和对象范围。,TASK-208,/parcels/[id] → customer:parcel,,,已列路由与读页状态，尚待逐控件验收
+PAGE-C18,2904,/onboarding,客户候选身份；实际授权按统一RBAC和对象范围。,TASK-178,/onboarding → public:onboarding,/onboarding,,已列路由与读页状态，尚待逐控件验收
+PAGE-C19,2905,/account/security,客户；实际授权按统一RBAC和对象范围。,TASK-178,/account/security → customer:customer,/account/security,,已列路由与读页状态，尚待逐控件验收
+PAGE-C20,2906,/account/recovery,无法登录客户；实际授权按统一RBAC和对象范围。,TASK-178,/account/recovery → public:account-recovery,/account/recovery,,已列路由与读页状态，尚待逐控件验收
+PAGE-C21,2907,/items,客户；实际授权按统一RBAC和对象范围。,TASK-204 TASK-216 TASK-224,/items → customer:customer,/items,,已列路由与读页状态，尚待逐控件验收
+PAGE-C22,2908,/account/billing,客户；实际授权按统一RBAC和对象范围。,TASK-229,/account/billing → customer:customer,/account/billing,,已列路由与读页状态，尚待逐控件验收
+PAGE-C23,2909,/reports,客户；实际授权按统一RBAC和对象范围。,TASK-220,/reports → customer:customer,/reports,,已列路由与读页状态，尚待逐控件验收
+PAGE-C24,2910,/cart,客户；实际授权按统一RBAC和对象范围。,TASK-205 TASK-201B,/cart → customer:customer-cart,/cart,,已列路由与读页状态，尚待逐控件验收
+PAGE-C25,2911,/orders/[o]/send-items,客户；实际授权按统一RBAC和对象范围。,TASK-208,/orders/[o]/send-items → customer:order,,,已列路由与读页状态，尚待逐控件验收
+PAGE-C26,2912,/addresses,客户；实际授权按统一RBAC和对象范围。,TASK-222,/addresses → customer:customer-addresses,/addresses,,已列路由与读页状态，尚待逐控件验收
+PAGE-C27,2913,/pay/[token],持有效签名令牌者；实际授权按统一RBAC和对象范围。,TASK-230,/pay/[token] → app/pay/[token]/page.tsx,,,已列路由与读页状态，尚待逐控件验收
+PAGE-C28,2914,/golden-samples,客户；实际授权按统一RBAC和对象范围。,TASK-228 TASK-228B,/golden-samples → customer:customer-golden-samples,/golden-samples,,已列路由与读页状态，尚待逐控件验收
+PAGE-C29,2915,/product-history,客户；实际授权按统一RBAC和对象范围。,TASK-205,/product-history → customer:product-history,/product-history,,已列路由与读页状态，尚待逐控件验收
+PAGE-C30,2916,/shipments,客户；实际授权按统一RBAC和对象范围。,TASK-224,/shipments → customer:customer-shipments,/shipments,,已列路由与读页状态，尚待逐控件验收
+PAGE-C31,2917,/support 与 /support/[id],客户；实际授权按统一RBAC和对象范围。,TASK-232,/support → customer:customer,/support,/support/[id] 404,文档地址与运行入口待对齐
+PAGE-C32,2918,/notifications 与 /account/notifications,客户；实际授权按统一RBAC和对象范围。,TASK-231,/notifications → customer:customer / /account/notifications → customer:customer,/notifications / /account/notifications,,已列路由与读页状态，尚待逐控件验收
+PAGE-H01,2919,/staff/login 与 /staff/mfa,员工；实际授权按统一RBAC和对象范围。,TASK-179,/staff/login → public:staff-login,/staff/login,/staff/mfa 404,文档地址与运行入口待对齐
+PAGE-H02,2920,/wh,仓库员工；实际授权按统一RBAC和对象范围。,TASK-184,/wh → warehouse:warehouse,/wh,,已列路由与读页状态，尚待逐控件验收
+PAGE-H03,2921,/wh/scan,仓库员工；实际授权按统一RBAC和对象范围。,TASK-211,/wh/scan → warehouse:warehouse-scan,/wh/scan,,已列路由与读页状态，尚待逐控件验收
+PAGE-H04,2922,/wh/intake,收货员；实际授权按统一RBAC和对象范围。,TASK-211,/wh/intake → warehouse:warehouse,/wh/intake,,已列路由与读页状态，尚待逐控件验收
+PAGE-H05,2923,/wh/packages/[code],收货员、客服；实际授权按统一RBAC和对象范围。,TASK-211,/wh/packages/[code] → warehouse:warehouse-package,,,已列路由与读页状态，尚待逐控件验收
+PAGE-H06,2924,/wh/samples/[s],收货员；实际授权按统一RBAC和对象范围。,TASK-211,/wh/samples/[s] → warehouse:warehouse-item,,,已列路由与读页状态，尚待逐控件验收
+PAGE-H07,2925,/wh/storage,收货员、仓管；实际授权按统一RBAC和对象范围。,TASK-216,/wh/storage → warehouse:storage-move,/wh/storage,,已列路由与读页状态，尚待逐控件验收
+PAGE-H08,2926,/wh/queue,检查员、复核员；实际授权按统一RBAC和对象范围。,TASK-184,,,/wh/queue 404,文档地址与运行入口待对齐
+PAGE-H09,2927,/wh/orders/[o]/inspect,检查员；实际授权按统一RBAC和对象范围。,TASK-212,/wh/orders/[o]/inspect → warehouse:order-inspect,/wh/orders/[o]/inspect,,已列路由与读页状态，尚待逐控件验收
+PAGE-H10,2928,/wh/sync,当前登录员工；实际授权按统一RBAC和对象范围。,TASK-187,/wh/sync → warehouse:warehouse,/wh/sync,,已列路由与读页状态，尚待逐控件验收
+PAGE-H11,2929,/wh/review/[v],复核员；实际授权按统一RBAC和对象范围。,TASK-219,/wh/review/[v] → warehouse:staff-report,,,已列路由与读页状态，尚待逐控件验收
+PAGE-H12,2930,/wh/dispatch,仓管；实际授权按统一RBAC和对象范围。,TASK-225,/wh/dispatch → warehouse:warehouse,/wh/dispatch,,已列路由与读页状态，尚待逐控件验收
+PAGE-H13,2931,/wh/dispatch/[id],仓管；实际授权按统一RBAC和对象范围。,TASK-225,/wh/dispatch/[id] → warehouse:dispatch-batch,,,已列路由与读页状态，尚待逐控件验收
+PAGE-H14,2932,/wh/stocktakes 与 /wh/stocktakes/[id],收货员、仓管；实际授权按统一RBAC和对象范围。,TASK-216,/wh/stocktakes → warehouse:storage-move,/wh/stocktakes,/wh/stocktakes/[id] 404,文档地址与运行入口待对齐
+PAGE-H15,2933,/wh/receiving,收货员；实际授权按统一RBAC和对象范围。,TASK-211,/wh/receiving → warehouse:warehouse-receiving,/wh/receiving,,已列路由与读页状态，尚待逐控件验收
+PAGE-H16,2934,/wh/identify,收货员；实际授权按统一RBAC和对象范围。,TASK-211 TASK-210,/wh/identify → warehouse:warehouse-identify,/wh/identify,,已列路由与读页状态，尚待逐控件验收
+PAGE-H17,2935,/wh/inspect/[id],检查员；实际授权按统一RBAC和对象范围。,TASK-212 TASK-213 TASK-215,/wh/inspect/[id] → warehouse:task,/wh/inspect/[id],,已列路由与读页状态，尚待逐控件验收
+PAGE-H18,2936,/wh/compare,检查员；实际授权按统一RBAC和对象范围。,TASK-216 TASK-216B TASK-228B,/wh/compare → warehouse:warehouse-compare,/wh/compare,,已列路由与读页状态，尚待逐控件验收
+PAGE-H19,2937,/wh/qa/[id],复核员；实际授权按统一RBAC和对象范围。,TASK-219,,,/wh/qa/[id] 404,文档地址与运行入口待对齐
+PAGE-H20,2938,/wh/putaway,收货员、仓管；实际授权按统一RBAC和对象范围。,TASK-182 TASK-216 TASK-228,/wh/putaway → warehouse:warehouse-putaway,/wh/putaway,,已列路由与读页状态，尚待逐控件验收
+PAGE-H21,2939,/wh/packing,仓管；实际授权按统一RBAC和对象范围。,TASK-224,/wh/packing → warehouse:warehouse-packing,/wh/packing,,已列路由与读页状态，尚待逐控件验收
+PAGE-H22,2940,/wh/dispatch-desk,仓管；实际授权按统一RBAC和对象范围。,TASK-225,,,/wh/dispatch-desk 404,文档地址与运行入口待对齐
+PAGE-H23,2941,/wh/mobile-capture,授权员工、固定机位设备；实际授权按统一RBAC和对象范围。,TASK-214 TASK-214B,/wh/mobile-capture → warehouse:warehouse-mobile,/wh/mobile-capture,,已列路由与读页状态，尚待逐控件验收
+PAGE-H24,2942,/wh/shift-handover,仓库主管、仓库员工；实际授权按统一RBAC和对象范围。,TASK-184,,,/wh/shift-handover 404,文档地址与运行入口待对齐
+PAGE-M01,2943,/admin,管理人员；实际授权按统一RBAC和对象范围。,TASK-239,/admin → admin:admin,/admin,,已列路由与读页状态，尚待逐控件验收
+PAGE-M02,2944,/admin/orders,客服、超管；实际授权按统一RBAC和对象范围。,TASK-204,/admin/orders → admin:admin,/admin/orders,,已列路由与读页状态，尚待逐控件验收
+PAGE-M03,2945,/admin/orders/[o],客服、超管；实际授权按统一RBAC和对象范围。,TASK-204,/admin/orders/[o] → admin:staff-order,/admin/orders/[o],,已列路由与读页状态，尚待逐控件验收
+PAGE-M04,2946,/admin/tickets 与 /admin/tickets/[id]（升级客服中心 /admin/support）,客服、超管；实际授权按统一RBAC和对象范围。,TASK-232,/admin/tickets → admin:staff-tickets / /admin/tickets/[id] → admin:staff-ticket,/admin/tickets / /admin/tickets/[id],/admin/support 404,文档地址与运行入口待对齐
+PAGE-M05,2947,/admin/dispositions 与 /admin/dispositions/[id],仓管、超管；实际授权按统一RBAC和对象范围。,TASK-224,/admin/dispositions → admin:admin,/admin/dispositions,/admin/dispositions/[id] 404,文档地址与运行入口待对齐
+PAGE-M06,2948,/admin/refunds 与 /admin/refunds/[id],客服、超管；实际授权按统一RBAC和对象范围。,TASK-229,/admin/refunds → admin:admin / /admin/refunds/[id] → admin:admin-refund,/admin/refunds,,已列路由与读页状态，尚待逐控件验收
+PAGE-M07,2949,/admin/payments,财务、超管；实际授权按统一RBAC和对象范围。,TASK-229,/admin/payments → admin:admin,/admin/payments,,已列路由与读页状态，尚待逐控件验收
+PAGE-M08,2950,/admin/finance,财务、超管；实际授权按统一RBAC和对象范围。,TASK-239,/admin/finance → admin:admin,/admin/finance,,已列路由与读页状态，尚待逐控件验收
+PAGE-M09,2951,/admin/catalog,超管；实际授权按统一RBAC和对象范围。,TASK-195,/admin/catalog → admin:admin,/admin/catalog,,已列路由与读页状态，尚待逐控件验收
+PAGE-M10,2952,/admin/shipping-rates,超管；实际授权按统一RBAC和对象范围。,TASK-223,/admin/shipping-rates → admin:admin-shipping-rates,/admin/shipping-rates,,已列路由与读页状态，尚待逐控件验收
+PAGE-M11,2953,/admin/config,超管；实际授权按统一RBAC和对象范围。,TASK-235,/admin/config → admin:admin,/admin/config,,已列路由与读页状态，尚待逐控件验收
+PAGE-M12,2954,/admin/legal,超管；实际授权按统一RBAC和对象范围。,TASK-203,/admin/legal → admin:admin,/admin/legal,,已列路由与读页状态，尚待逐控件验收
+PAGE-M13,2955,/admin/users,超管；实际授权按统一RBAC和对象范围。,TASK-179,/admin/users → admin:admin,/admin/users,,已列路由与读页状态，尚待逐控件验收
+PAGE-M14,2956,/admin/audit,超管、获授权客服；实际授权按统一RBAC和对象范围。,TASK-180,/admin/audit → admin:admin,/admin/audit,,已列路由与读页状态，尚待逐控件验收
+PAGE-M15,2957,/admin/operations,超管；实际授权按统一RBAC和对象范围。,TASK-238,/admin/operations → admin:operations,/admin/operations,,已列路由与读页状态，尚待逐控件验收
+PAGE-M16,2958,/admin/logistics 与 /admin/logistics/[id],客服、仓管、超管；实际授权按统一RBAC和对象范围。,TASK-225,/admin/logistics → admin:logistics,/admin/logistics,/admin/logistics/[id] 404,文档地址与运行入口待对齐
+PAGE-M17,2959,/admin/integrations/logistics,超管；实际授权按统一RBAC和对象范围。,TASK-225,/admin/integrations/logistics → admin:logistics-configuration,/admin/integrations/logistics,,已列路由与读页状态，尚待逐控件验收
+PAGE-M18,2960,/admin/templates 与 /admin/templates/[id],模板管理员、独立审批者；实际授权按统一RBAC和对象范围。,TASK-195,/admin/templates → admin:admin,/admin/templates,/admin/templates/[id] 404,文档地址与运行入口待对齐
+PAGE-M19,2961,/admin/incidents 与 /admin/incidents/[id],客服、仓管、财务、超管按权限；实际授权按统一RBAC和对象范围。,TASK-239,/admin/incidents → admin:admin / /admin/incidents/[id] → admin:admin-incident,/admin/incidents,,已列路由与读页状态，尚待逐控件验收
+PAGE-M20,2962,/admin/storage/locations,超管；实际授权按统一RBAC和对象范围。,TASK-182,/admin/storage/locations → admin:storage-locations,/admin/storage/locations,,已列路由与读页状态，尚待逐控件验收
+PAGE-M21,2963,/admin/integrations/storage,超管；实际授权按统一RBAC和对象范围。,TASK-186,/admin/integrations/storage → admin:admin-integrations,/admin/integrations/storage,,已列路由与读页状态，尚待逐控件验收
+PAGE-M22,2964,/admin/pricing,超管、财务；实际授权按统一RBAC和对象范围。,TASK-197,/admin/pricing → admin:admin-pricing,/admin/pricing,,已列路由与读页状态，尚待逐控件验收
+PAGE-M23,2965,/admin/measurement-templates,模板管理员、超管；实际授权按统一RBAC和对象范围。,TASK-196,/admin/measurement-templates → admin:admin-measurement-templates,/admin/measurement-templates,,已列路由与读页状态，尚待逐控件验收
+PAGE-M24,2966,/admin/report-templates,模板管理员、超管；实际授权按统一RBAC和对象范围。,TASK-218,/admin/report-templates → admin:admin-report-templates,/admin/report-templates,,已列路由与读页状态，尚待逐控件验收
+PAGE-M25,2967,/admin/label-templates,仓管、超管；实际授权按统一RBAC和对象范围。,TASK-216 TASK-216A,/admin/label-templates → admin:admin-label-templates,/admin/label-templates,,已列路由与读页状态，尚待逐控件验收
+PAGE-M26,2968,/admin/storage-policy,超管、财务；实际授权按统一RBAC和对象范围。,TASK-227,/admin/storage-policy → admin:admin-storage-policy,/admin/storage-policy,,已列路由与读页状态，尚待逐控件验收
+PAGE-M27,2969,/admin/notifications,客服、超管；实际授权按统一RBAC和对象范围。,TASK-231,/admin/notifications → admin:staff-notifications,/admin/notifications,,已列路由与读页状态，尚待逐控件验收
+PAGE-M28,2970,/admin/backups,超管、运维；实际授权按统一RBAC和对象范围。,TASK-236,/admin/backups → admin:admin-backups,/admin/backups,,已列路由与读页状态，尚待逐控件验收
+PAGE-M29,2971,/admin/monitoring,超管、运维；实际授权按统一RBAC和对象范围。,TASK-237,/admin/monitoring → admin:admin-monitoring,/admin/monitoring,,已列路由与读页状态，尚待逐控件验收
+PAGE-M30,2972,/admin/exceptions,客服、仓管、超管；实际授权按统一RBAC和对象范围。,TASK-239,/admin/exceptions → admin:admin-exceptions,/admin/exceptions,,已列路由与读页状态，尚待逐控件验收
+PAGE-M31,2973,/admin/setup,首个 Owner、超管；实际授权按统一RBAC和对象范围。,TASK-178,,,/admin/setup 404,文档地址与运行入口待对齐
+PAGE-M32,2974,/admin/invitations,超管、获授权主管；实际授权按统一RBAC和对象范围。,TASK-179,,,/admin/invitations 404,文档地址与运行入口待对齐
+PAGE-M33,2975,/admin/roles,超管；实际授权按统一RBAC和对象范围。,TASK-180,,,/admin/roles 404,文档地址与运行入口待对齐
+PAGE-M34,2976,/admin/warehouses,超管、仓库主管；实际授权按统一RBAC和对象范围。,TASK-182,,,/admin/warehouses 404,文档地址与运行入口待对齐
+PAGE-M35,2977,/admin/workstations 与 /admin/devices,超管、仓库主管；实际授权按统一RBAC和对象范围。,TASK-183 TASK-189 TASK-188,,,/admin/workstations 404 / /admin/devices 404,文档地址与运行入口待对齐
+PAGE-M36,2978,/admin/dispatch,仓库主管、超管；实际授权按统一RBAC和对象范围。,TASK-184 TASK-199B,/admin/dispatch → admin:admin-dispatch,/admin/dispatch,,已列路由与读页状态，尚待逐控件验收
+PAGE-M37,2979,/admin/website,内容运营、超管；实际授权按统一RBAC和对象范围。,TASK-203,/admin/website → admin:admin-website,/admin/website,,已列路由与读页状态，尚待逐控件验收
+PAGE-M38,2980,/admin/privacy,客服、法务/超管；实际授权按统一RBAC和对象范围。,TASK-233,,,/admin/privacy 404,文档地址与运行入口待对齐
+PAGE-M39,2981,/admin/reconciliation,财务、运维、超管；实际授权按统一RBAC和对象范围。,TASK-234,/admin/reconciliation → admin:admin-reconciliation,/admin/reconciliation,,已列路由与读页状态，尚待逐控件验收
+PAGE-M40,2982,/admin/settings/regions,超管、物流管理；实际授权按统一RBAC和对象范围。,TASK-181,,,/admin/settings/regions 404,文档地址与运行入口待对齐
+PAGE-M41,2983,/admin/media 与 /admin/media/[id],超管、仓管主管、QA 按权；实际授权按统一RBAC和对象范围。,TASK-188,/admin/media → admin:admin-media / /admin/media/[id] → admin:admin-media-detail,/admin/media / /admin/media/[id],,已列路由与读页状态，尚待逐控件验收
+PAGE-M42,2984,/admin/integrations/ai,超管、获授权管理员；实际授权按统一RBAC和对象范围。,TASK-191 TASK-192,/admin/integrations/ai → admin:admin-integrations,/admin/integrations/ai,,已列路由与读页状态，尚待逐控件验收
+PAGE-M43,2985,/admin/translations,模板管理员、内容运营、超管；实际授权按统一RBAC和对象范围。,TASK-193,/admin/translations → admin:admin-translations,/admin/translations,,已列路由与读页状态，尚待逐控件验收
+PAGE-M44,2986,/admin/integrations/whatsapp,超管、客服主管；实际授权按统一RBAC和对象范围。,TASK-231,,,/admin/integrations/whatsapp 404,文档地址与运行入口待对齐
+PAGE-M45,2987,/admin/integrations/ocr,集成管理员；实际授权按统一RBAC和对象范围。,TASK-206 TASK-206A,/admin/integrations/ocr → admin:admin-integrations,/admin/integrations/ocr,,已列路由与读页状态，尚待逐控件验收
+PAGE-M46,2988,/admin/integrations/payments,Owner/财务/集成管理员按权；实际授权按统一RBAC和对象范围。,TASK-207 TASK-207A,/admin/integrations/payments → admin:admin-integrations,/admin/integrations/payments,,已列路由与读页状态，尚待逐控件验收
+PAGE-M47,2989,/admin/knowledge,知识库管理员/独立审核；实际授权按统一RBAC和对象范围。,TASK-195,/admin/knowledge → admin:admin-knowledge,/admin/knowledge,,已列路由与读页状态，尚待逐控件验收
+PAGE-M48,2990,/admin/golden-samples,仓管/主管/财务按权；实际授权按统一RBAC和对象范围。,TASK-228 TASK-228B,,,/admin/golden-samples 404,文档地址与运行入口待对齐
+PAGE-M49,2991,/admin/inquiries,客服/报价审批者；实际授权按统一RBAC和对象范围。,TASK-202 TASK-202B TASK-242,/admin/inquiries → admin:admin-inquiries,/admin/inquiries,,已列路由与读页状态，尚待逐控件验收

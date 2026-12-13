@@ -1,0 +1,22 @@
+Exact isolated Mac candidate: 78dee226cdebfcf982748e081e6c96babc0fcaa4
+Original gate script exit code: 1; build and prerequisite stages succeeded.
+==> [gate:python-contracts] Using /Users/jianouyang/Project/QCWarehouse/.venv/bin/python3 (Python 3.9.6)
+==> [gate:node-checks] Using /opt/homebrew/bin/node (v26.13.1)
+==> [gate:database] Applying migrations 001..latest to empty database (isolated)
+==> [gate:database] Running docs/contracts/verify.sql
+==> [gate:database] Asserting core immutable triggers on expected tables (origin/always enabled)
+==> [gate:database] Empty-DB migrations, verify.sql, and exact table/trigger immutability verified.
+==> [gate:build] Running QCW_DEMO=0 npx next build
+==> [gate:integration] Creating disposable test database (isolated)
+==> [gate:integration] Running npm run test:integration (isolated)
+✖ T62-6: exact comparison member by code, multiple amendments preserve prior values, neighbors and signed history (2283.61975ms)
+ℹ tests 589
+ℹ pass 588
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+✖ T62-6: exact comparison member by code, multiple amendments preserve prior values, neighbors and signed history (2283.61975ms)
+  AssertionError [ERR_ASSERTION]: POST /me/support/cases: expected 201, got 409 ({"error":{"code":"SUPPORT_CONTEXT_MISMATCH","message":"Refresh the report and check the selected sample, version and current availability."}})
+
+Exact test raised SUPPORT_CONTEXT_MISMATCH 409 on multi-release repeat visit without explicit affected release. New protected report form carries precise source; legacy item support selecting a report still has no version selector (independent static review, subsequent fix owned). Keep ambiguous legacy rejection; positive same-member must send the actual current published version. Do not remove the original C/C/B, exact historical SHA, and quantities assertions. Mac user retains previous b999406 at 63155.

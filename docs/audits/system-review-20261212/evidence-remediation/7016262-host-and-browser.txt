@@ -1,0 +1,22 @@
+Exact isolated Mac candidate: 70162622a777ac32656306843c33ee51ac14c4d5
+Original gate script exit code: 0
+==> [gate:python-contracts] Using /Users/jianouyang/Project/QCWarehouse/.venv/bin/python3 (Python 3.9.6)
+Ran 26 tests in 8.878s
+OK
+==> [gate:node-checks] Using /opt/homebrew/bin/node (v26.13.1)
+i18n CI check OK: 557 fixed keys (en-US/zh-CN complete, 0 placeholder mismatches, 16 SEO routes paired).
+==> [gate:database] Applying migrations 001..latest to empty database (isolated)
+==> [gate:database] Running docs/contracts/verify.sql
+==> [gate:database] Asserting core immutable triggers on expected tables (origin/always enabled)
+==> [gate:database] Empty-DB migrations, verify.sql, and exact table/trigger immutability verified.
+==> [gate:build] Running QCW_DEMO=0 npx next build
+==> [gate:integration] Creating disposable test database (isolated)
+==> [gate:integration] Running npm run test:integration (isolated)
+ℹ tests 582
+ℹ pass 582
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+
+Local health endpoint HTTP 200 and real browser navigation from homepage to /zh/report-guide verified at 63151. The default preview explicitly distinguishes demonstration data and imagery. Exact W54/W56 13/13. Actual M37 in separate synthetic site generated and independently viewed all 12 bilingual new files; numbers, source-fact SHA and template SHA unchanged. Older-copy candidate correctly refused approval even after 4/4 reads. No publication POST sent for the new drafts after tooling stopped that step; no anonymous publication proof for this new copy. Previous 4516acd publish-and-retire evidence remains separate. No formal real materials, production or 597/67 signoff.

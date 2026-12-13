@@ -1,0 +1,15 @@
+Candidate 82c195c12c7c0f4308cf53fdb46bff5e7ec45c18; BUILD_ID 82c195c12c7c0f4308cf53fdb46bff5e7ec45c18
+==> [gate:python-contracts] Using /Users/jianouyang/Project/QCWarehouse/.venv/bin/python3 (Python 3.9.6)
+==> [gate:node-checks] Using /opt/homebrew/bin/node (v26.13.1)
+==> [gate:database] Applying migrations 001..latest to empty database 'qcw_test_gate6'
+==> [gate:database] Running docs/contracts/verify.sql
+==> [gate:database] Asserting core immutable triggers on expected tables (origin/always enabled)
+==> [gate:database] Empty-DB migrations, verify.sql, and exact table/trigger immutability verified.
+==> [gate:build] Running QCW_DEMO=0 npx next build
+==> [gate:integration] Creating disposable test database 'qcw_test-gate-1797086463-93790'
+==> [gate:integration] Running npm run test:integration on 'qcw_test-gate-1797086463-93790' (/Users/jianouyang/Project/QCWarehouse/.venv/bin/python3, /opt/homebrew/bin/node)
+ℹ tests 564
+ℹ pass 564
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 300065.8075

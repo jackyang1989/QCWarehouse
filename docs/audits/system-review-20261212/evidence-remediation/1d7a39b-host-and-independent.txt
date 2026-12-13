@@ -1,0 +1,22 @@
+Exact isolated Mac candidate: 1d7a39b90cfde7ef686dfe1d3cda07589fe67846
+Original gate script exit code: 0
+==> [gate:python-contracts] Using /Users/jianouyang/Project/QCWarehouse/.venv/bin/python3 (Python 3.9.6)
+Ran 26 tests in 8.320s
+OK
+==> [gate:node-checks] Using /opt/homebrew/bin/node (v26.13.1)
+i18n CI check OK: 557 fixed keys (en-US/zh-CN complete, 0 placeholder mismatches, 16 SEO routes paired).
+==> [gate:database] Applying migrations 001..latest to empty database (isolated)
+==> [gate:database] Running docs/contracts/verify.sql
+==> [gate:database] Asserting core immutable triggers on expected tables (origin/always enabled)
+==> [gate:database] Empty-DB migrations, verify.sql, and exact table/trigger immutability verified.
+==> [gate:build] Running QCW_DEMO=0 npx next build
+==> [gate:integration] Creating disposable test database (isolated)
+==> [gate:integration] Running npm run test:integration (isolated)
+ℹ tests 584
+ℹ pass 584
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+
+Exact browser developer verification: unchanged candidate reopened without new submission; selected synthetic JPEG and transmitted body both 47603 bytes with the same SHA-256; visible 503 private storage unavailable, no file/evidence recorded. This proves original client bytes and honest unavailable behavior, not a successful provider upload. Independent product review authenticated in isolated separate read-only roles and matched warehouse submitted versus QA single pinned candidate. Still found duplicate-looking workbench records without origin/state. Independent technical review reproduced erroneous added/removed QA diff across v2/v3 and a production-storage implementation gap; no functional independent signoff. All findings remain tracked under L07.85.

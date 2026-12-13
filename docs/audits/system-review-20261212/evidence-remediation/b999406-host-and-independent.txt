@@ -1,0 +1,22 @@
+Exact isolated Mac candidate: b999406805ef177e5b4da17a6309ef033aa9afe7
+Original gate script exit code: 0
+==> [gate:python-contracts] Using /Users/jianouyang/Project/QCWarehouse/.venv/bin/python3 (Python 3.9.6)
+Ran 26 tests in 8.389s
+OK
+==> [gate:node-checks] Using /opt/homebrew/bin/node (v26.13.1)
+i18n CI check OK: 557 fixed keys (en-US/zh-CN complete, 0 placeholder mismatches, 16 SEO routes paired).
+==> [gate:database] Applying migrations 001..latest to empty database (isolated)
+==> [gate:database] Running docs/contracts/verify.sql
+==> [gate:database] Asserting core immutable triggers on expected tables (origin/always enabled)
+==> [gate:database] Empty-DB migrations, verify.sql, and exact table/trigger immutability verified.
+==> [gate:build] Running QCW_DEMO=0 npx next build
+==> [gate:integration] Creating disposable test database (isolated)
+==> [gate:integration] Running npm run test:integration (isolated)
+ℹ tests 588
+ℹ pass 588
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+
+Isolated preview 63155 operational, homepage 200. Independent product verified language intent and real login route with no outbound message, and matched genuine same-role stored evidence of original-vs-retest, QA single point, accepted previous unaffected measurement and no fake zero progress. Independent technical executed stable item/result resolver and storage read checks; found §67.3 raw-dimensions/orientation mismatch and §70 media/task locks across processing/network, which remain open in this candidate. 108 W60/62/64 integration present, not an external financial or hardware/production signoff. Rendering labels and protected report item support from later commits are not included.

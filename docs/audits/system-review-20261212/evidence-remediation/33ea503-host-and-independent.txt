@@ -1,0 +1,22 @@
+Exact isolated Mac candidate: 33ea5037a8d6d0661e5a244512bddcabb1e9e6e1
+Original gate script exit code: 0
+==> [gate:python-contracts] Using /Users/jianouyang/Project/QCWarehouse/.venv/bin/python3 (Python 3.9.6)
+Ran 26 tests in 8.324s
+OK
+==> [gate:node-checks] Using /opt/homebrew/bin/node (v26.13.1)
+i18n CI check OK: 557 fixed keys (en-US/zh-CN complete, 0 placeholder mismatches, 16 SEO routes paired).
+==> [gate:database] Applying migrations 001..latest to empty database (isolated)
+==> [gate:database] Running docs/contracts/verify.sql
+==> [gate:database] Asserting core immutable triggers on expected tables (origin/always enabled)
+==> [gate:database] Empty-DB migrations, verify.sql, and exact table/trigger immutability verified.
+==> [gate:build] Running QCW_DEMO=0 npx next build
+==> [gate:integration] Creating disposable test database (isolated)
+==> [gate:integration] Running npm run test:integration (isolated)
+ℹ tests 586
+ℹ pass 586
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+
+Local isolated preview 63154 health and home HTTP 200. Developer targeted W60/62/64 21/21, group originals/revisions and T60-8 added role test. Non-implementer technical review independently ran exact revision diff and grouped spread/delta functions on controlled facts, found stable member distinction and unchanged rows now correctly preserved. Separately reproduced same-named member return targeting the first item, so independent acceptance remains blocked; old exact evidence and contact fix are not carried into this freeze. Real external object storage and customer contact language fix are still outside this candidate, no production or 597/67 formal signoff.

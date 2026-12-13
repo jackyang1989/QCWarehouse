@@ -1,0 +1,10 @@
+Candidate: e855c50c14485092a25a7fa6a06facc43f44a35f
+BUILD_ID: e855c50c14485092a25a7fa6a06facc43f44a35f
+PASS production-mode Mac browser /admin/templates
+PASS production-mode Mac browser /admin/dispositions
+PASS production-mode Mac browser /admin/support
+PASS production-mode Mac browser /wh/dispatch-desk
+PASS production-mode Mac browser /wh/queue
+PASS production-mode Mac browser /wh/shift-handover
+{"verifiedMode":"staging_only","missingLaunchGates":12}
+Independent local workflows on exact fixed build: bilingual QA viewport/readonly release, real report verification invalid input cleared, case/language mismatch reported, network retry, single-locale limited online share and revocation. Wrong language and PDF denied, revoked access denied, published bytes match approved candidate. Synthetic fixture only; not production signoff.

@@ -1,0 +1,12 @@
+QC Warehouse | 2026-12-13 | isolated full engineering gate, no production sign-off
+candidate=17ff0bcfd8b660bd7eac083f83e0bca04262bf49
+build_id=17ff0bcfd8b660bd7eac083f83e0bca04262bf49
+source_tree=d260e84dee4020ca97143552290aea5d4f04a5af
+command=bash scripts/gate.sh all
+environment=Mac, Node24.11.1, Python3.9.6, native PostgreSQL16.15, fresh dedicated loopback synthetic DB; no .env or real providers
+python_contracts=26/26; TypeScript and i18n=passed; database=001–110 (108 actual migrations), verify.sql and immutable trigger checks passed; non-demo release-bound build=passed
+integration=625/625, exit 0, 0 failures/cancelled/skipped, 440956.251791ms
+gate_log_sha256=212466d9cfa4bc85c15116301381d3409c0c8947bf3900e1202e87d1322e1eaf
+independent_technical=H17 16/16 exact SHA, including preflight and bounded conflict review; W69 18/18 and W20 22/22 independently executed on d919293 and exact scopes confirmed source-equal; distinct developer true clock test on b9c3ba8 only
+independent_product=see 17ff0bc-independent-product.txt; exact build genuine local Chrome synthetic roles, support claim/review and H09/H17 normal and controlled conflict cases; no real media/provider/hardware. All own Chrome/Next/PG test instances stopped.
+remaining=Lost success acknowledgement with repeated measurement and full financing/unknown-budget reconciliation not closed on this SHA. Never represent engineering results as 597 formal cases or 67 production gates. No permission to push/deploy.

@@ -1,0 +1,9 @@
+Mac · Chrome headless via a fresh local profile; QCW_DEMO=1, isolated PG16, no production inputs.
+Candidate scope: app/chrome.tsx, app/mobile-navigation.ts, app/portal.tsx (drawer), app/marketing.css and app/i18n-client.tsx.
+Command: QCW_TEST_BROWSER_ORIGIN=http://127.0.0.1:63139 QCW_TEST_CHROME_ORIGIN=http://127.0.0.1:63140 node scripts/verify-mobile-navigation.mjs
+
+PASS Chinese pricing 360px: menu fits, focus cycles and Escape returns focus {"width":360,"right":331,"scroll":345}
+PASS language switch preserved comparison service, quantity 3 and anchor; English 320px drawer is usable
+PASS warehouse workspace drawer: focus cycles and Escape returns focus
+
+Only these shared navigation paths are covered. The other four-end pages, the full six-width matrix and actual devices are not signed off.

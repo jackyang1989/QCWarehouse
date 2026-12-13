@@ -1,0 +1,22 @@
+Exact isolated Mac candidate: 4d878ea0b7841597aa6e3ca9fc322b09c9c18640
+Original gate script exit code: 0
+==> [gate:python-contracts] Using /Users/jianouyang/Project/QCWarehouse/.venv/bin/python3 (Python 3.9.6)
+Ran 26 tests in 8.543s
+OK
+==> [gate:node-checks] Using /opt/homebrew/bin/node (v26.13.1)
+i18n CI check OK: 557 fixed keys (en-US/zh-CN complete, 0 placeholder mismatches, 16 SEO routes paired).
+==> [gate:database] Applying migrations 001..latest to empty database (isolated)
+==> [gate:database] Running docs/contracts/verify.sql
+==> [gate:database] Asserting core immutable triggers on expected tables (origin/always enabled)
+==> [gate:database] Empty-DB migrations, verify.sql, and exact table/trigger immutability verified.
+==> [gate:build] Running QCW_DEMO=0 npx next build
+==> [gate:integration] Creating disposable test database (isolated)
+==> [gate:integration] Running npm run test:integration (isolated)
+ℹ tests 583
+ℹ pass 583
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+
+Local isolated preview health + home HTTP 200 at 63152. Independent test app on same frozen candidate used three scoped roles and normal navigation; support only had its case state, QA saw original and revised 54.2/54.8 states, warehouse list showed READY and SUBMITTED. W60 7/7 and related 65/65. Two actual UI defects remain in THIS revision: browser regular-image path reduced selected synthetic JPEG 47603B to 32679B before issuing a real storage check, and 503 was not visible; same unchanged submission returned HTTP 201 twice, creating a redundant revision with same manifest. Browser did not store the original, as real external object storage is unconfigured and not authorized. Subsequent UI/dedup patch remains outside initial gate. Does not claim real warehouse operations, group/repeat retests or 597/67 formal signoffs.

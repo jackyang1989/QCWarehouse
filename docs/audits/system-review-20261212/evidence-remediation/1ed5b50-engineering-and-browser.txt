@@ -1,0 +1,19 @@
+Candidate: 1ed5b50a7d52871e4b321d0deade92e1acb6c0ac
+Build ID: 1ed5b50a7d52871e4b321d0deade92e1acb6c0ac
+Detached Mac-native PG16, no production credentials, non-demo Next build.
+==> [gate:python-contracts] Using /Users/jianouyang/Project/QCWarehouse/.venv/bin/python3 (Python 3.9.6)
+==> [gate:node-checks] Using /opt/homebrew/bin/node (v26.13.1)
+==> [gate:database] Applying migrations 001..latest to empty database 'qcw_test_gate5'
+==> [gate:database] Running docs/contracts/verify.sql
+==> [gate:database] Asserting core immutable triggers on expected tables (origin/always enabled)
+==> [gate:database] Empty-DB migrations, verify.sql, and exact table/trigger immutability verified.
+==> [gate:build] Running QCW_DEMO=0 npx next build
+==> [gate:integration] Creating disposable test database 'qcw_test-gate-1797085930-86136'
+==> [gate:integration] Running npm run test:integration on 'qcw_test-gate-1797085930-86136' (/Users/jianouyang/Project/QCWarehouse/.venv/bin/python3, /opt/homebrew/bin/node)
+ℹ tests 560
+ℹ pass 560
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 290018.302083
+Owner: independently W56 3/3. Browser new isolated DB: only normal login before authorization, expiry 403, mismatched secret 403, wrong MFA 422, concurrent 201+403, eight recovery codes shown once, single MFA owner created. Created and selected default synthetic legal entity and persisted paused test merchant. English 390px no overflow.
+After-sales: non-implementer entered from Orders, read stage and estimate, submitted once, saw a real case and persisted reason, new other-customer session denied; 390px horizontal overflow 74px and ineligible reinspection control incorrectly shown, follow-up still open. No actual external release or payment made.

@@ -1,0 +1,31 @@
+Exact isolated Mac candidate: 4516acd76a176844103e8bf69b8a850c645bf093
+Original gate script exit code: 0
+==> [gate:python-contracts] Using /Users/jianouyang/Project/QCWarehouse/.venv/bin/python3 (Python 3.9.6)
+Ran 26 tests in 7.932s
+OK
+==> [gate:node-checks] Using /opt/homebrew/bin/node (v26.13.1)
+i18n CI check OK: 557 fixed keys (en-US/zh-CN complete, 0 placeholder mismatches, 16 SEO routes paired).
+==> [gate:database] Applying migrations 001..latest to empty database (isolated)
+==> [gate:database] Running docs/contracts/verify.sql
+==> [gate:database] Asserting core immutable triggers on expected tables (origin/always enabled)
+==> [gate:database] Empty-DB migrations, verify.sql, and exact table/trigger immutability verified.
+==> [gate:build] Running QCW_DEMO=0 npx next build
+==> [gate:integration] Creating disposable test database (isolated)
+==> [gate:integration] Running npm run test:integration (isolated)
+ℹ tests 582
+ℹ pass 582
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+
+Chrome loopback smoke:
+PASS production-mode Mac browser /admin/templates
+PASS production-mode Mac browser /admin/dispositions
+PASS production-mode Mac browser /admin/support
+PASS production-mode Mac browser /wh/dispatch-desk
+PASS production-mode Mac browser /wh/queue
+PASS production-mode Mac browser /wh/shift-handover
+{"verifiedMode":"staging_only","missingLaunchGates":12}
+
+M37/W05 two independently scoped staff sessions, actual product navigation, three services, twelve offline synthetic approved files, source and published bytes matched, all four old URLs HTTP 410 upon withdrawal, the other four PDFs unchanged. Chrome product/browser evidence manifest SHA-256 prefix 2d10658cf051e008. Sample language leaves technical keys and some English in current Chinese templates; no real film/photo permission. After-sales report scope W60/61/64/66/67/69 and measured Golden matching verified with targeted local restarts, not actual physical re-inspection. Secondary checkout recovery verified with local controlled provider behaviour only. Not equivalent to 597 original cases or 67 formal production gates.
