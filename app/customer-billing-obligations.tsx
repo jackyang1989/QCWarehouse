@@ -29,7 +29,7 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
   };
   const money=(value:number|string|null|undefined,currency:string="USD")=>value==null?"—":formatCurrencyFact(Number(value),currency==="CNY"?"CNY":"USD",locale);
   const failure=(error:unknown,fallback:string)=>error instanceof RequestError?localizeErrorCode(error.code,locale,locale==="zh-CN"?fallback:error.message):fallback;
-  const { data, error, reload } = useLoad("/me/billing/unified");
+  const { data, error, denied, interrupted, refreshing, reload } = useLoad("/me/billing/unified");
   const paymentChannels=useLoad("/me/payment-channels");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [provider, setProvider] = useState<"stripe" | "paypal_manual">("stripe");
@@ -37,9 +37,13 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
   const [errMsg, setErrMsg] = useState("");
   const [issuedPayUrl, setIssuedPayUrl] = useState("");
   const [issuedLinkId, setIssuedLinkId] = useState("");
+  const [issuedStatementId, setIssuedStatementId] = useState("");
 
   const obligations: Row[] = data?.obligations ?? [];
   const statements: Row[] = data?.statements ?? [];
+  const mayPay = (st: Row) => !refreshing && !error && !denied && !interrupted &&
+    st.state === "open" && st.payment_review_required === false;
+  const showIssuedPayUrl = Boolean(issuedPayUrl && statements.some(s => s.id === issuedStatementId && mayPay(s)));
   const currencyTotals=(["USD","CNY"] as const).flatMap(currency=>{
     const rows=obligations.filter(ob=>ob.currency===currency);
     if(!rows.length)return [];
@@ -73,11 +77,13 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
         {error && <ErrorBlock error={error} />}
         {errMsg && <ErrorBlock error={errMsg} />}
         {busyMsg && <p role="status" className="notice">{busyMsg}</p>}
-        {issuedPayUrl && (
+        {!error && !denied && !interrupted && (showIssuedPayUrl || issuedLinkId) && (
           <div className="notice" style={{ marginBottom: 12 }}>
             <div className="row flexwrap" style={{ gap: 8, alignItems: "center" }}>
-              <span className="small">{l("无需登录的限用途付款链接","Limited-use payment link (no sign-in required)")}:</span>
-              <code className="code" style={{overflowWrap:"anywhere",minWidth:0}}>{issuedPayUrl}</code>
+              {showIssuedPayUrl && <>
+                <span className="small">{l("无需登录的限用途付款链接","Limited-use payment link (no sign-in required)")}:</span>
+                <code className="code" style={{overflowWrap:"anywhere",minWidth:0}}>{issuedPayUrl}</code>
+              </>}
               {issuedLinkId && (
                 <Action
                   sm
@@ -85,6 +91,7 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
                     await request(`/me/billing/payment-links/${issuedLinkId}/revoke`, "POST", { reason: "Customer revoked payment link" });
                     setIssuedPayUrl("");
                     setIssuedLinkId("");
+                    setIssuedStatementId("");
                     setBusyMsg(l("付款链接已撤销。","Payment link revoked."));
                     reload();
                   }}
@@ -193,8 +200,10 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
                   <ContactSupport kind="statement" reference={st.id}/></div>,
                 <span key="m" className="code">{st.instance_code}</span>,
                 <strong key="tot">{money(st.total_cents,st.currency)}</strong>,
-                <Tag key="s" tone={st.state === "paid" ? "green" : st.state === "disputed" ? "red" : "yellow"}>{label(statuses,st.state)}</Tag>,
-                st.state === "open" ? (
+                <Tag key="s" tone={st.state === "paid" ? "green" : st.state === "disputed" ? "red" : "yellow"}>
+                  {st.state === "open" && st.payment_review_required === true ? l("付款待核", "Payment under review") : label(statuses,st.state)}
+                </Tag>,
+                mayPay(st) ? (
                   <div key="pay-actions" className="row flexwrap" style={{ gap: 6 }}>
                     <Action
                       primary
@@ -230,6 +239,7 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
                         setErrMsg("");
                         try {
                           const res = await request(`/me/billing/statements/${st.id}/payment-links`, "POST", { purpose: "statement_checkout" });
+                          setIssuedStatementId(st.id);
                           setIssuedPayUrl(res.payment_url ?? "");
                           setIssuedLinkId(res.link?.id ?? "");
                           setBusyMsg(l(`已生成 ${st.statement_no} 的限用途付款链接。`,`Generated a limited-use payment link for ${st.statement_no}.`));
@@ -242,7 +252,11 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
                     </Action>
                   </div>
                 ) : (
-                  <span key="done" className="small muted">{st.paid_at ? l("收据可用（非税务发票）","Receipt ready (not a tax invoice)") : label(statuses,st.state)}</span>
+                  <span key="done" className="small muted">{st.state === "open"
+                    ? st.payment_review_required === true
+                      ? l("付款正在核对，请勿重复支付。","We’re checking this payment. Do not pay again.")
+                      : l("正在确认可付款状态","Checking payment availability")
+                    : st.paid_at ? l("收据可用（非税务发票）","Receipt ready (not a tax invoice)") : label(statuses,st.state)}</span>
                 ),
               ])}
             />

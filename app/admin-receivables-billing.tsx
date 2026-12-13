@@ -74,6 +74,7 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
   const [costCents, setCostCents] = useState("1200");
   const [costNote, setCostNote] = useState("Actual domestic parcel freight voucher");
   const [staffPayUrl, setStaffPayUrl] = useState("");
+  const [staffPayStatementId, setStaffPayStatementId] = useState("");
 
   const feedbackError = feedback?.source === "statements" ? obLoad.error
     : feedback?.source === "cost" ? recLoad.error : rfLoad.error;
@@ -85,6 +86,9 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
 
   const obligations: Row[] = obLoad.data?.obligations ?? [];
   const statements: Row[] = obLoad.data?.statements ?? [];
+  const mayIssueLink = (st: Row) => !obLoad.refreshing && !obLoad.error &&
+    st.state === "open" && st.payment_review_required === false;
+  const showStaffPayUrl = staffPayUrl && statements.some(s => s.id === staffPayStatementId && mayIssueLink(s));
   const byMerchant: Row[] = recLoad.data?.by_merchant ?? [];
   const agingByCur: Row[] = recLoad.data?.receivables_aging_by_currency ?? [];
   const aging = recLoad.data?.receivables_aging ?? {};
@@ -129,7 +133,7 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
         {rfLoad.error && <ErrorBlock error={rfLoad.error} />}
         {!feedbackError && feedback?.error && <ErrorBlock error={feedback.error} />}
         {!feedbackError && feedback?.status && <p role="status" className="notice">{feedback.status}</p>}
-        {obLoad.data && staffPayUrl && (
+        {showStaffPayUrl && (
           <p className="notice">
             {label("已签发免登录账单链接（仅展示一次）：", "Payment link issued. No sign-in needed. Shown once: ")}<code className="code">{staffPayUrl}</code>
           </p>
@@ -333,8 +337,11 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                 <span key="no" className="code">{st.statement_no}</span>,
                 <span key="m" className="code">{st.instance_code}</span>,
                 fmtCur(st.currency, st.total_cents),
-                <Tag key="s" tone={st.state === "paid" ? "green" : st.state === "open" ? "yellow" : "gray"}>{display(billingStates, st.state)}</Tag>,
-                st.state === "open" ? (
+                <Tag key="s" tone={st.state === "paid" ? "green" : st.state === "open" ? "yellow" : "gray"}>
+                  {st.state === "open" && st.payment_review_required === true
+                    ? label("付款待核", "Payment under review") : display(billingStates, st.state)}
+                </Tag>,
+                mayIssueLink(st) ? (
                   <Action
                     key="lnk"
                     sm
@@ -342,6 +349,7 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                       setFeedback(undefined);
                       try {
                         const res = await request(`/staff/billing/statements/${st.id}/payment-links`, "POST", { purpose: "statement_checkout" });
+                        setStaffPayStatementId(st.id);
                         setStaffPayUrl(res.payment_url ?? "");
                         setFeedback({ source: "statements", status: zh ? `已为 ${st.statement_no} 生成签名免登录链接 ${res.link?.link_code ?? ""}。` : `Signed payment link ${res.link?.link_code ?? ""} issued for ${st.statement_no}. No sign-in required.` });
                       } catch (e) {
@@ -352,7 +360,11 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                     {label("生成付款链接", "Create payment link")}
                   </Action>
                 ) : (
-                  <span key="done" className="small muted">{display(billingStates, st.state)}</span>
+                  <span key="done" className="small muted">{st.state === "open"
+                    ? st.payment_review_required === true
+                      ? label("核对既有付款，暂不签发新链接", "Check the existing payment before issuing another link")
+                      : label("正在确认可付款状态", "Checking payment availability")
+                    : display(billingStates, st.state)}</span>
                 ),
               ])}
             />

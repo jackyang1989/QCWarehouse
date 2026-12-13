@@ -219,24 +219,24 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
       {paypalQueue.error && <ErrorBlock error={paypalQueue.error} />}
 
       {d && (
-        <div className="metric-strip" aria-label={l("支付统计概览", "Payment summary")}>
+        <div className="metric-strip" aria-label={l("主支付流水统计（不含二次账单）", "Primary payment summary, excluding secondary bills")}>
           <div className="metric">
-            <span>{l("累计成功收款", "Total collected")}</span>
+            <span>{l("主支付累计收款", "Primary payments collected")}</span>
             <strong><Money cents={summary.succeeded_cents ?? 0} align="left" /></strong>
-            <small>{l("包含已部分/全额退款原收款", "Includes original payments later refunded in part or in full")}</small>
+            <small>{l("含后来退款的原收款；二次账单见下方。", "Includes later-refunded receipts. Secondary bills appear below.")}</small>
           </div>
           <div className="metric">
-            <span>{l("已执行成功退款", "Completed refunds")}</span>
+            <span>{l("主支付已完成退款", "Completed primary refunds")}</span>
             <strong><Money cents={summary.refunded_cents ?? 0} align="left" /></strong>
             <small>{l("受原交易可退余额与独立审批约束", "Limited to the refundable balance and subject to independent approval")}</small>
           </div>
           <div className="metric">
-            <span>{l("待支付 / 确认中", "Pending payments")}</span>
+            <span>{l("主支付待确认", "Pending primary payments")}</span>
             <strong><Money cents={summary.pending_cents ?? 0} align="left" /></strong>
             <small>{l("尚未收到最终入账确认", "Awaiting final confirmation")}</small>
           </div>
           <div className="metric">
-            <span>{l("对账关注 / 异常笔数", "Reconciliation issues")}</span>
+            <span>{l("主支付待核笔数", "Primary reconciliation issues")}</span>
             <strong>{summary.reconciliation_issue_count ?? 0}</strong>
             <small>{l("争议冻结、迟到回调或账目待核销", "Dispute holds, late callbacks or unresolved entries")}</small>
           </div>
