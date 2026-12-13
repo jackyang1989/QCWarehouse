@@ -840,6 +840,17 @@ test("QC-AUD-030.12: operator desk, verified parties, private drafts, versioned 
   await custB.client.fetchRaw(customerURL,undefined,"GET",404);
 });
 
+async function claimForMerge(id:string) {
+  const staff=support1.client;
+  const path="/staff/support/tickets/"+id;
+  const before=(await staff.fetch(path)).body;
+  await staff.fetch("/staff/tickets/"+id+"/events",{kind:"claim",revision:before.revision});
+  const claimed=(await staff.fetch(path)).body;
+  assert.equal(claimed.assignee_id,support1.userId);
+  assert.equal(claimed.state,before.state);
+  return claimed;
+}
+
 test("T69-5 (COM21): Same-org merge, cross-org merge block, controlled reopen, config governance, 55000 triggers & i18n keys", async () => {
   const a1 = await custA.client.fetch("/me/support/cases", { subject: "Primary Case", message: "Main ticket body" }, "POST", 201);
   const a2 = await custA.client.fetch("/me/support/cases", { subject: "Duplicate Case", message: "Duplicate ticket body" }, "POST", 201);
@@ -852,6 +863,27 @@ test("T69-5 (COM21): Same-org merge, cross-org merge block, controlled reopen, c
     "POST",
     403,
   );
+
+  const sourcePath="/staff/support/tickets/"+a2.body.id;
+  const mergeRequest={target_ticket_id:a1.body.id,reason:"Customer submitted duplicate inquiry"};
+  for (const client of [support1.client,superAdmin.client]) {
+    const before=(await client.fetch(sourcePath)).body;
+    assert.equal(before.assignee_id,null);
+    assert.equal(before.state,"open");
+    assert.ok(!before.duplicate_candidates.some((t:{id:string})=>t.id===a1.body.id));
+    await client.fetch(sourcePath+"/merge",mergeRequest,"POST",409);
+    const after=(await client.fetch(sourcePath)).body;
+    assert.equal(after.revision,before.revision);
+    assert.equal(after.state,"open");
+    assert.equal(after.merged_into_ticket_id,null);
+    assert.deepEqual(after.lifecycle_history,before.lifecycle_history);
+  }
+  // An owned primary is not permission for ordinary support to close a queue entry.
+  await support1.client.fetch(`/staff/tickets/${a1.body.id}/events`, { kind: "claim", revision: 1 }, "POST", 200);
+  assert.deepEqual((await support1.client.fetch(sourcePath)).body.duplicate_candidates,[]);
+  await support1.client.fetch(sourcePath+"/merge",mergeRequest,"POST",409);
+  const claimed=await claimForMerge(a2.body.id);
+  assert.ok(claimed.duplicate_candidates.some((t:{id:string})=>t.id===a1.body.id));
 
   // Same-org merge succeeds, preserves history & blocks reopening merged duplicate (409 TICKET_REOPEN_FORBIDDEN)
   const merged = await support1.client.fetch(
@@ -866,7 +898,6 @@ test("T69-5 (COM21): Same-org merge, cross-org merge block, controlled reopen, c
   await support1.client.fetch(`/staff/support/tickets/${a2.body.id}/reopen`, { reason: "Should fail on merged" }, "POST", 409);
 
   // Resolve and controlled-reopen non-merged primary case a1
-  await support1.client.fetch(`/staff/tickets/${a1.body.id}/events`, { kind: "claim", revision: 1 }, "POST", 200);
   await support1.client.fetch(`/staff/tickets/${a1.body.id}/events`, { kind: "resolve", revision: 2, body: "Initial fix" }, "POST", 200);
   const reopened = await support1.client.fetch(`/staff/support/tickets/${a1.body.id}/reopen`, { reason: "Additional QA question" }, "POST", 200);
   assert.equal(reopened.body.state, "waiting_internal");
@@ -1261,12 +1292,13 @@ test("COM21: merge only a live duplicate of the same review, preserving its hist
   const original=await read(source.id);
   assert.deepEqual(await candidates(source.id),[primary.id]);
   for(const incorrect of [old,other,physical,plain]) await deny(source.id,incorrect.id);
+  await claimForMerge(plain.id);
   await deny(plain.id,source.id);
   await deny(source.id,primary.id,support2.client);
   assert.deepEqual(await read(source.id),original);
 
   // A once-valid selection can become terminal before staff submit the form.
-  const prior=await create();
+  const prior=await claimForMerge((await create()).id);
   assert.ok((await candidates(source.id)).includes(prior.id));
   const delivered=(await admin.fetch(work(prior.id)+"/reply-translated",{
     revision:prior.revision,source_body:"We verified the original photo; it shows a 61 cm sleeve. No retest took place.",
@@ -1320,6 +1352,7 @@ test("COM21: merge only a live duplicate of the same review, preserving its hist
   const follow=await followClosedCase(kept,{},"We checked the original photo: 61 cm. No retest was performed.");
   assert.equal((await read(primary.id)).state,"closed");
   assert.equal((await read(source.id)).merged_into_ticket_id,primary.id);
+  await claimForMerge(follow.id);
   await deny(follow.id,successor.id);
 });
 
@@ -1328,6 +1361,8 @@ test("COM21: dedicated decisions and unknown business scopes cannot be closed by
   const work=(id:string)=>"/staff/support/tickets/"+id;
   const verifySeparate=async(first:string,second:string)=>{
     assert.notEqual(first,second);
+    await claimForMerge(first);
+    await claimForMerge(second);
     for(const [from,to] of [[first,second],[second,first]]) {
       const original=(await staff.fetch(work(from))).body;
       assert.ok(!original.duplicate_candidates.some((row:{id:string})=>row.id===to));
@@ -1392,6 +1427,11 @@ test("COM21: an incident's ticket link protects both merge directions even when 
   const merge=(from:string,to:string,status:number)=>staff.fetch(work(from)+"/merge",{
     target_ticket_id:to,reason:"Same damaged sample inquiry.",
   },"POST",status);
+  assert.equal((await read(ordinary)).assignee_id,null);
+  await merge(duplicate,ordinary,409);
+  await claimForMerge(linked);
+  await claimForMerge(ordinary);
+  await claimForMerge(duplicate);
   const original=await read(linked);
   assert.equal(original.incident.id,incident);
   assert.deepEqual(original.duplicate_candidates,[]);
@@ -1406,7 +1446,7 @@ test("COM21: an incident's ticket link protects both merge directions even when 
   assert.equal(after.state,"open");
   assert.equal(after.revision,original.revision);
   assert.equal(after.merged_into_ticket_id,null);
-  assert.equal(primary.assignee_id,null);
+  assert.equal(primary.assignee_id,support1.userId);
   assert.equal(primary.state,"open");
   assert.equal(primary.merged_children.length,1);
   assert.equal(primary.merged_children[0].id,duplicate);
@@ -1441,6 +1481,8 @@ test("COM21: order reinspection merges compare the original sample set, not toda
   await seedOrderWithReport(custA.orgId,custA.userId,"stored","single",false,first);
   const expanded=await request();
   const work="/staff/support/tickets/"+from;
+  await claimForMerge(from);
+  await claimForMerge(expanded);
   const view=(await staff.fetch(work)).body;
   assert.deepEqual(view.duplicate_candidates.map((r:{id:string})=>r.id),[primary]);
   const reason="Repeated request for the same stored sample.";

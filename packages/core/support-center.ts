@@ -1622,10 +1622,12 @@ async function eligibleDuplicateTargets(
        AND s.merged_into_ticket_id IS NULL AND p.merged_into_ticket_id IS NULL
        AND s.state IN ('open','waiting_internal','waiting_customer')
        AND p.state IN ('open','waiting_internal','waiting_customer')
-       AND (s.assignee_id IS NULL OR s.assignee_id=$4 OR $5)
-       AND (coalesce(p.assignee_id,s.assignee_id) IS NULL OR EXISTS (
+       -- Match the workbench's owner/admin actions. Even an admin must
+       -- leave a valid owner on the primary, existing or inherited.
+       AND (s.assignee_id=$4 OR $5)
+       AND EXISTS (
          SELECT 1 FROM users u JOIN staff_roles r ON r.user_id=u.id
-         WHERE u.id=coalesce(p.assignee_id,s.assignee_id) AND u.status='active' AND r.role IN ('support','super_admin')))
+         WHERE u.id=coalesce(p.assignee_id,s.assignee_id) AND u.status='active' AND r.role IN ('support','super_admin'))
        AND s.category<>'identity_unclear' AND s.category=p.category AND s.taxonomy_code IS NOT DISTINCT FROM p.taxonomy_code
        -- Historical incident tickets can have empty JSON. The dedicated
        -- decision and compensation history belongs to its original ticket.
@@ -1692,7 +1694,7 @@ export async function mergeDuplicateTickets(db: DB, actor: Actor, sourceTicketId
   );
   const eligible = await eligibleDuplicateTargets(db, actor, source.id, source.org_id, source.details, target.id);
   guard(eligible.length === 1, "SUPPORT_CONTEXT_MISMATCH",
-    "Keep both cases open unless they cover the same issue and scope without leaving work behind.", 409);
+    "Check case ownership, matching scope and unfinished work. The primary case must retain an active owner.", 409);
 
   // Keep an existing primary owner. If only the duplicate was claimed, transfer
   // responsibility through the normal assignment checks and history atomically.
