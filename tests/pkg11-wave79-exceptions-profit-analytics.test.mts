@@ -440,6 +440,171 @@ test("T79-2: R10 unique physical storage bytes deduplication across multi-report
   assert(afterRate.body.cost_estimate.estimated_monthly_storage_cents >= 1);
 });
 
+test("T79-7: catalog AI holds, verified lines and late receipts share one UTC period and never a customer", async () => {
+  const endpoint = "/staff/admin/profit-analytics";
+  const date = "2025-12-31";
+  const range = `?from=${date}&to=${date}`;
+  const nextDay = "?from=2026-01-01&to=2026-01-01";
+  const when = date + "T23:59:59.999Z";
+  const report = async (suffix = "", period = range) => (await financeStaff.client.fetch(endpoint + period + suffix)).body;
+  const costs = (data: any) => data.direct_variable_costs.ai_services;
+  const org = "&org_id=" + customerUser.orgId;
+  const purpose = "KNOWLEDGE_TRANSLATION_DRAFT";
+  // Deliberately give the operator membership in this customer organization.
+  // This must not attribute operating expenses to the operator's customer slice.
+  await pool.query("insert into memberships(user_id,org_id) values($1,$2)",[superAdmin.id,customerUser.orgId]);
+  const prompt = (await pool.query(
+    `insert into ai_prompt_versions(purpose_code,version,title,semantic_guidance,content_hash,created_by)
+     values($1,1,'W79 source','Isolated cost projection',$2,$3) returning id`,
+    [purpose,sha256("test-79"),superAdmin.id])).rows[0].id;
+  async function provider(environment:"production"|"test", version:number) {
+    const instance=(await pool.query(
+      `insert into ai_provider_instances(instance_key,display_name,adapter_type,api_protocol,environment,base_url,
+        data_region_policy,created_by) values($1,'W79 local only','openai_compatible','openai_chat_completions',
+        $2,'https://unused.invalid','isolated',$3) returning id`,
+      [randomUUID(),environment,superAdmin.id])).rows[0].id;
+    const model=(await pool.query(
+      "insert into ai_models(instance_id,requested_model_id,created_by) values($1,'W79',$2) returning id",
+      [instance,superAdmin.id])).rows[0].id;
+    const rate=(await pool.query(
+      `insert into ai_model_rate_versions(model_id,version,currency,input_micros_per_1k_tokens,output_micros_per_1k_tokens,
+        rate_source,created_by,approved_by) values($1,1,'USD',150,600,'official_schedule',$2,$2) returning id`,
+      [model,superAdmin.id])).rows[0].id;
+    const route=(await pool.query(
+      `insert into ai_purpose_routes(purpose_code,version,primary_instance_id,primary_model_id,prompt_version_id,created_by)
+       values($1,$2,$3,$4,$5,$6) returning id`,[purpose,version,instance,model,prompt,superAdmin.id])).rows[0].id;
+    return {instance,model,rate,route,environment};
+  }
+  const prod = await provider("production",1);
+  const sandbox = await provider("test",2);
+  async function recover(p:typeof prod) {
+    const job=randomUUID(), entity=randomUUID(), key=`job:${job}:a1:primary`;
+    await pool.query(
+      `insert into ai_translation_jobs(id,idempotency_key,request_hash,purpose_code,tenant_scope_key,entity_type,entity_id,
+         source_locale,target_locale,route_version_id,prompt_version_id,glossary_hash,cost_center,status,attempts,created_by)
+       values($1,$2,$3,$4,'w79','category_label_draft',$5,'en-US','zh-CN',$6,$7,$3,
+         'operating_expense','unknown_outcome',1,$8)`,
+      [job,randomUUID(),sha256(job),purpose,entity,p.route,prompt,superAdmin.id]);
+    const event=(await pool.query(
+      `insert into outbox_events(type,payload,pool,outcome_state)
+       values('ai.translate',$1,'translation_batch','unknown_outcome') returning id`,[{job_id:job,purpose_code:purpose}])).rows[0].id;
+    const hold=(await pool.query(
+      `insert into ai_budget_reservations(reservation_key,instance_id,model_id,rate_version_id,purpose_code,
+         period_day,period_month,reserved_cents,status,created_by,created_at)
+       values($1,$2,$3,$4,$5,$6,'2025-12',50,'unknown_pending',$7,$8) returning id`,
+      [key,p.instance,p.model,p.rate,purpose,date,superAdmin.id,when])).rows[0].id;
+    const audit=(await pool.query(
+      `insert into audit_events(actor_type,action,entity_type,entity_id,after)
+       values('system','category_translation_outcome_unknown','ai_translation_jobs',$1,$2) returning id`,[job,{
+        attempt:1,outbox_event_id:event,error_code:"AI_LEASE_OUTCOME_UNKNOWN",
+        held_reservation_ids:[hold],confirmed_invocation_ids:[],
+      }])).rows[0].id;
+    return {...p,hold,audit,job,key,entity};
+  }
+  type CatalogHold = Awaited<ReturnType<typeof recover>>;
+  const billing="/staff/admin/ai/costs";
+  async function confirm(h:CatalogHold,cents:number) {
+    const target={instance_id:h.instance,reservation_id:h.hold};
+    const refs={provider_attempt_ref:"req-"+randomUUID(),source_line_sha256:sha256(randomUUID())};
+    const staged=await financeStaff.client.fetch(billing+"/evidence",{
+      ...target,...refs,recovery_audit_id:h.audit,provider_invoice_ref:"INV-"+randomUUID(),provider_line_ref:"line-1",
+      source_kind:cents?"provider_statement":"provider_confirmation",currency:"USD",billing_period:"2026-01",
+      outcome:cents?"charged":"confirmed_no_charge",billed_cents:cents,
+    },"POST",201);
+    const checked=await superAdmin.client.fetch(billing+"/evidence/review",{
+      ...target,...refs,submission_id:staged.body.submission.submission_id,decision:"confirm",confirmed_exact_attempt:true,
+    },"POST",201);
+    return ()=>financeStaff.client.fetch(billing+"/reconcile",{...target,evidence_id:checked.body.evidence_id},"POST",201);
+  }
+  async function late(h:CatalogHold,cents:number|null) {
+    await pool.query(
+      `insert into ai_invocations(attempt_key,logical_task_id,reservation_id,instance_id,model_id,rate_version_id,
+        purpose_code,invocation_kind,environment,actor_user_id,entity_type,entity_id,cost_center,status,
+        usage_source,cost_cents,cost_status,currency,created_at)
+       values($1,$2,$3,$4,$5,$6,$7,'production_translation',$8,$9,'category_label_draft',$10,'operating_expense',
+        $11,$12,$13,$14,'USD','2026-01-01T00:00:00Z')`,
+      [h.key,h.job,h.hold,h.instance,h.model,h.rate,purpose,h.environment,superAdmin.id,h.entity,
+       cents===null?"timeout_unknown":"succeeded",cents===null?"unknown":"provider_reported",cents,
+       cents===null?"unknown_pending":"estimated"]);
+  }
+  const legacyEstimate = (currency:string,cents:number,at:string) => pool.query(
+    `insert into ai_invocations(attempt_key,instance_id,model_id,purpose_code,invocation_kind,environment,cost_center,
+      status,usage_source,cost_cents,cost_status,currency,created_at)
+     values($1,$2,$3,$4,'production_translation','production','ticket','succeeded','provider_reported',$5,'estimated',$6,$7)`,
+    [randomUUID(),prod.instance,prod.model,purpose,cents,currency,at]);
+
+  await pool.query(
+    `insert into cost_models(code,name_zh,name_en,currency,labor_hourly_rate_cents,qa_hourly_rate_cents,
+       warehouse_fixed_monthly_cents,expected_monthly_orders,barcode_label_per_item_cents,packaging_consumable_per_item_cents,
+       camera_lighting_per_item_cents,payment_fixed_fee_cents,payment_fee_rate_bps,fx_cny_per_usd,fx_source,status,published_at,created_by)
+     values('w79_utc_ai','AI核算','AI test','USD',1800,2400,20000,200,10,15,10,30,340,7.2000,'W79_LOCAL','published',now(),$1)`,
+    [superAdmin.id]);
+  try {
+    const base=await report(), scoped=await report(org);
+    assert.equal(typeof base.profitability.operating_profit_usd_cents,"number");
+    const h=await recover(prod);
+    const pending=await report();
+    assert.equal(costs(pending).unknown_reservation_count,1);
+    assert.equal(costs(pending).unknown_invocation_count,0);
+    assert.deepEqual(costs(pending).known_by_currency,{});
+    assert.equal(pending.profitability.operating_profit_usd_cents,null);
+    assert.deepEqual(costs(await report(org)),costs(scoped));
+    const settle=await confirm(h,17);
+    assert.equal(costs(await report()).unknown_reservation_count,1,"review is not settlement");
+    await settle();
+    const settled=await report();
+    assert.deepEqual(costs(settled).known_by_currency,{USD:17});
+    assert.deepEqual(costs(settled).reconciled_by_currency,{USD:17});
+    assert.deepEqual(costs(settled).operating_expense_by_currency,{USD:17});
+    assert.deepEqual(costs(settled).estimated_by_currency,{});
+    assert.equal(settled.profitability.contribution_margin_usd_cents,base.profitability.contribution_margin_usd_cents);
+    assert.equal(settled.profitability.operating_profit_usd_cents,base.profitability.operating_profit_usd_cents-17);
+    await late(h,4);
+    assert.deepEqual(costs(await report()),costs(settled),"a later estimate cannot duplicate a confirmed line");
+    assert.deepEqual(costs(await report("",nextDay)).known_by_currency,{});
+    assert.deepEqual(costs(await report(org)),costs(scoped));
+    const noCharge=await recover(prod);
+    await (await confirm(noCharge,0))();
+    await late(noCharge,null);
+    assert.deepEqual(costs(await report()),costs(settled),"zero is authoritative only on confirmed no-charge evidence");
+
+    const testHold=await recover(sandbox);
+    assert.equal(costs(await report("&include_test=true")).unknown_reservation_count,1);
+    assert.equal(costs(await report("&include_test=false")).unknown_reservation_count,0);
+    await (await confirm(testHold,31))();
+    for (const flag of ["false","0"]) assert.deepEqual(costs(await report("&include_test="+flag)),costs(settled));
+    for (const flag of ["true","1"]) assert.deepEqual(costs(await report("&include_test="+flag)).known_by_currency,{USD:48});
+    await financeStaff.client.fetch(endpoint+range+"&include_test=ambiguous",undefined,"GET",422);
+
+    await legacyEstimate("CNY",720,when);
+    const priced=await report();
+    assert.deepEqual(costs(priced).estimated_by_currency,{CNY:720});
+    assert.deepEqual(costs(priced).known_by_currency,{USD:17,CNY:720});
+    assert.equal(priced.fx.cny_per_usd,7.2);
+    assert.equal(priced.profitability.contribution_margin_usd_cents,base.profitability.contribution_margin_usd_cents-100);
+    assert.equal(priced.profitability.operating_profit_usd_cents,base.profitability.operating_profit_usd_cents-117);
+    await legacyEstimate("EUR",700,"2026-01-01T00:00:00Z");
+    const missingFx=await report("",nextDay);
+    assert.equal(missingFx.fx.missing_fx_for_non_usd,true);
+    assert.equal(missingFx.profitability.operating_profit_usd_cents,null);
+
+    const unknown=await recover(prod);
+    await late(unknown,null);
+    const awaiting=await report();
+    assert.equal(costs(awaiting).unknown_reservation_count,0);
+    assert.equal(costs(awaiting).unknown_invocation_count,1);
+    assert.equal(awaiting.profitability.has_unknown_costs,true);
+    assert.equal(awaiting.profitability.operating_profit_usd_cents,null);
+    assert.deepEqual(costs(await report(org+"&include_test=true")),costs(scoped));
+    assert.deepEqual((await report(org)).profitability,scoped.profitability);
+    for (const user of [customerUser,reviewerStaff,supportStaff]) {
+      await user.client.fetch(endpoint+range,undefined,"GET",403);
+    }
+  } finally {
+    await pool.query("update cost_models set status='retired' where code='w79_utc_ai'");
+  }
+});
+
 test("T79-3: multi-currency profit analytics, test-order exclusion (T56), honest unknown costs, and CSV formula neutralization", async () => {
   const prodOrderId = randomUUID();
   const testOrderId = randomUUID();

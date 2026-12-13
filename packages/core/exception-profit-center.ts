@@ -2,6 +2,7 @@ import { FINANCE_PERIOD_CTES, financePeriodBounds, getPeriodFinanceFacts, inFina
 import { z } from "zod";
 import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
+import { categoryLabelEntity } from "./category-label-source";
 import { audit, guard, lock, one, role, uuid, type Actor } from "./common";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
@@ -101,7 +102,10 @@ const analyticsQuerySchema = z.object({
   from: z.iso.date().optional(),
   to: z.iso.date().optional(),
   org_id: z.string().uuid().optional(),
-  include_test: z.coerce.boolean().default(false),
+  include_test: z.union([
+    z.boolean(),
+    z.enum(["true", "false", "1", "0"]).transform((flag) => flag === "true" || flag === "1"),
+  ]).default(false),
   limit: z.coerce.number().int().min(1).max(500).default(100),
 }).strict().refine((v) => !v.from || !v.to || v.from <= v.to, "End date cannot be earlier than start date.");
 
@@ -1503,33 +1507,77 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
     )
   ).rows[0]!;
 
-  // 6. AI Invocations Cost (real 025 enum 'unknown_pending', excludes environment='test' by default, scopes org_id!)
-  const aiRows = (
-    await db.query<{ currency: string; known_cents: string; known_count: number; unknown_count: number }>(
-      `SELECT
-         upper(coalesce(ai.currency, 'USD')) AS currency,
-         coalesce(sum(ai.cost_cents) FILTER (WHERE ai.cost_cents IS NOT NULL AND ai.cost_status <> 'unknown_pending'), 0)::text AS known_cents,
-         count(*) FILTER (WHERE ai.cost_cents IS NOT NULL AND ai.cost_status <> 'unknown_pending')::int AS known_count,
-         count(*) FILTER (WHERE ai.cost_cents IS NULL OR ai.cost_status = 'unknown_pending')::int AS unknown_count
-       FROM ai_invocations ai
-       WHERE ($1::boolean OR ai.environment = 'production')
-         AND ($2::uuid IS NULL OR (
-           (ai.entity_type = 'order' AND EXISTS (SELECT 1 FROM orders o WHERE o.id::text = ai.entity_id::text AND o.org_id = $2))
-           OR (ai.entity_type = 'ticket' AND EXISTS (SELECT 1 FROM tickets tk WHERE tk.id::text = ai.entity_id::text AND tk.org_id = $2))
-           OR EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = ai.actor_user_id AND m.org_id = $2)
-         ))
-         AND ($3::timestamptz IS NULL OR ai.created_at >= $3)
-         AND ($4::timestamptz IS NULL OR ai.created_at < $4)
-       GROUP BY upper(coalesce(ai.currency, 'USD'))`,
-      [q.include_test, q.org_id ?? null, fromTs, toTs],
-    )
-  ).rows;
+  // `53.12: a catalog reservation and its later receipt are the same
+  // attempt. Anchor it to the original UTC event *before* period filtering.
+  // A monthly invoice is evidence, not another expense on its posting date.
+  const aiRows = (await db.query<{
+    currency: string | null; cents: string | null; entries: number; catalog: boolean;
+    source: "reconciled" | "estimated" | "other_known" | "unknown_invocation" | "unknown_reservation";
+  }>(
+    `WITH catalog AS (
+       SELECT r.id,r.reservation_key,r.created_at,r.status,p.environment,
+              bill.currency,bill.billed_cents
+       FROM ai_budget_reservations r
+       JOIN ai_provider_instances p ON p.id=r.instance_id
+       JOIN ai_translation_jobs j ON j.id::text=split_part(r.reservation_key,':',2)
+         AND j.entity_type=$5 AND j.purpose_code=r.purpose_code
+       LEFT JOIN (
+         SELECT d.reservation_id,d.instance_id,d.currency,d.billed_cents
+         FROM ai_cost_reconciliation_adjustments d
+         JOIN ai_reservation_billing_evidence e ON e.id=d.evidence_id
+           AND e.reservation_id=d.reservation_id AND e.instance_id=d.instance_id
+           AND e.currency=d.currency AND e.billed_cents=d.billed_cents
+           AND e.billing_period=d.billing_period AND e.provider_invoice_ref=d.provider_invoice_ref
+       ) bill ON bill.reservation_id=r.id AND bill.instance_id=r.instance_id
+       WHERE r.reservation_key ~ '^job:[0-9a-f-]{36}:a[1-9][0-9]*:(primary|fallback)$'
+     ), costs AS (
+       SELECT upper(v.currency) AS currency,v.cost_cents AS cents,
+              CASE WHEN v.cost_cents IS NULL OR v.cost_status='unknown_pending' THEN 'unknown_invocation'
+                   WHEN v.cost_status='estimated' THEN 'estimated' ELSE 'other_known' END AS source,
+              (c.id IS NOT NULL OR v.entity_type IS NOT DISTINCT FROM $5 OR j.id IS NOT NULL) AS catalog,
+              coalesce(c.created_at,v.created_at) AS event_at
+       FROM ai_invocations v
+       LEFT JOIN catalog c ON c.id=v.reservation_id
+       LEFT JOIN ai_translation_jobs j ON j.id=v.logical_task_id AND j.entity_type=$5
+       WHERE c.billed_cents IS NULL
+         AND ($1::boolean OR (v.environment='production' AND coalesce(c.environment,'production')='production'))
+         AND ($2::uuid IS NULL OR (c.id IS NULL AND v.entity_type IS DISTINCT FROM $5 AND j.id IS NULL AND (
+           (v.entity_type='order' AND EXISTS (SELECT 1 FROM orders o WHERE o.id=v.entity_id AND o.org_id=$2))
+           OR (v.entity_type='ticket' AND EXISTS (SELECT 1 FROM tickets tk WHERE tk.id=v.entity_id AND tk.org_id=$2))
+           OR EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=v.actor_user_id AND m.org_id=$2)
+         )))
+       UNION ALL
+       SELECT c.currency,c.billed_cents,
+              CASE WHEN c.billed_cents IS NULL THEN 'unknown_reservation' ELSE 'reconciled' END,
+              true,c.created_at
+       FROM catalog c
+       WHERE $2::uuid IS NULL AND ($1::boolean OR c.environment='production')
+         AND (c.billed_cents IS NOT NULL OR (c.status='unknown_pending'
+           AND NOT EXISTS (SELECT 1 FROM ai_invocations v WHERE v.reservation_id=c.id)))
+     )
+     SELECT currency,source,catalog,count(*)::int AS entries,sum(cents)::text AS cents
+     FROM costs WHERE ${inFinancePeriod("event_at")}
+     GROUP BY currency,source,catalog`,
+    [q.include_test, q.org_id ?? null, fromTs, toTs, categoryLabelEntity],
+  )).rows;
   const aiCostByCurrency: Record<string, number> = {};
-  let aiUnknownCount = 0;
-  for (const r of aiRows) {
-    aiCostByCurrency[r.currency] = (aiCostByCurrency[r.currency] ?? 0) + Number(r.known_cents);
-    aiUnknownCount += r.unknown_count;
+  const aiReconciled: Record<string, number> = {};
+  const aiEstimated: Record<string, number> = {};
+  const aiOperating: Record<string, number> = {};
+  const aiDirect: Record<string, number> = {};
+  let aiUnknownInvocations = 0, aiUnknownReservations = 0;
+  for (const row of aiRows) {
+    if (row.source === "unknown_invocation") { aiUnknownInvocations += row.entries; continue; }
+    if (row.source === "unknown_reservation") { aiUnknownReservations += row.entries; continue; }
+    guard(row.currency && row.cents !== null, "AI_COST_UNVERIFIED", "Missing AI cost or currency.");
+    const currency = row.currency, cents = Number(row.cents);
+    const add = (map: Record<string,number>) => { map[currency] = (map[currency] ?? 0) + cents; };
+    add(aiCostByCurrency);
+    add(row.catalog ? aiOperating : aiDirect);
+    if (row.source === "reconciled") add(aiReconciled);
+    if (row.source === "estimated") add(aiEstimated);
   }
+  const aiUnknownCount = aiUnknownInvocations + aiUnknownReservations;
 
   // 7. Notification Channel Cost Ledger (scopes org_id via recipient_user_id -> memberships!)
   const notifRows = (
@@ -1618,7 +1666,8 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
   const feeConv = convertCurrencyMapToUsd(paymentFeesByCurrency, fxCnyPerUsd);
   const shipConv = convertSingleAmountToUsd(actualShippingCnyCents, "CNY", fxCnyPerUsd);
   const packConv = convertSingleAmountToUsd(actualPackingCnyCents, "CNY", fxCnyPerUsd);
-  const aiConv = convertCurrencyMapToUsd(aiCostByCurrency, fxCnyPerUsd);
+  const aiConv = convertCurrencyMapToUsd(aiDirect, fxCnyPerUsd);
+  const aiOperatingConv = convertCurrencyMapToUsd(aiOperating, fxCnyPerUsd);
   const notifActConv = convertCurrencyMapToUsd(notifActualByCurrency, fxCnyPerUsd);
   const notifEstConv = convertCurrencyMapToUsd(notifEstimatedByCurrency, fxCnyPerUsd);
   const laborConv = convertSingleAmountToUsd(estimatedLaborCents, costModel?.currency ?? null, fxCnyPerUsd);
@@ -1640,6 +1689,7 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
     shipConv.missingFx ||
     packConv.missingFx ||
     aiConv.missingFx ||
+    aiOperatingConv.missingFx ||
     notifActConv.missingFx ||
     notifEstConv.missingFx ||
     laborConv.missingFx ||
@@ -1671,7 +1721,9 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
       (storageConv.usdCents ?? 0);
     consolidatedContributionUsdCents = netConv.usdCents - directVarUsd;
     consolidatedOperatingProfitUsdCents =
-      fixedConv.usdCents !== null ? consolidatedContributionUsdCents - fixedConv.usdCents : null;
+      fixedConv.usdCents !== null
+        ? consolidatedContributionUsdCents - fixedConv.usdCents - aiOperatingConv.usdCents
+        : null;
   }
 
   return {
@@ -1731,8 +1783,13 @@ export async function getRealProfitAnalytics(db: DB, actor: Actor, rawQuery: unk
       },
       ai_services: {
         cost_basis: aiUnknownCount > 0 ? "partial_unknown" : "actual_or_rated",
+        // Subsets of known_by_currency, not additional charges.
         known_by_currency: aiCostByCurrency,
-        unknown_invocation_count: aiUnknownCount,
+        reconciled_by_currency: aiReconciled,
+        estimated_by_currency: aiEstimated,
+        operating_expense_by_currency: aiOperating,
+        unknown_invocation_count: aiUnknownInvocations,
+        unknown_reservation_count: aiUnknownReservations,
       },
       notifications: {
         cost_basis: notifUnknownCount > 0 ? "partial_unknown" : "actual_or_estimated",
