@@ -644,17 +644,30 @@ test("TASK-205 (2/4): TASK-228A Golden Sample benchmark matrix (candidate/sealed
     isolatedClient.release();
   }
   const values = Object.fromEntries(scope.points.map((point,index)=>[point.point_id,40+index]));
-  const archiveId = randomUUID();
   const snapshotHash = createHash("sha256").update(JSON.stringify(values)).digest("hex");
-  await pool.query(`insert into golden_sample_benchmarks (
-    id,benchmark_code,org_id,item_id,reference_sample_id,category_slug,state,seal_code,archived_measurement_spec_hash,
-    measurement_snapshot,proposed_by,qa_approved_by,qa_approved_at,sealed_by,sealed_at,custody_receivable_settled
-  ) select $1,$2,r.org_id,r.item_id,r.id,'apparel','active',$3,$4,$5::jsonb,
-    author.user_id,reviewer.user_id,now(),author.user_id,now(),true
-    from reference_samples r
-    join user_emails author on author.normalized_email='admin@qcw.test'
-    join user_emails reviewer on reviewer.normalized_email='reviewer@qcw.test' where r.id=$6`,
-  [archiveId,`GS-W32-${archiveId}`,`SEAL-W32-${archiveId}`,snapshotHash,JSON.stringify(values),refValidA]);
+  async function seedHistoricalArchive(referenceId:string, archiveState:"active"|"sealed", settled:boolean) {
+    const id=randomUUID();
+    await pool.query(`insert into golden_sample_benchmarks (
+      id,benchmark_code,org_id,item_id,reference_sample_id,category_slug,state,seal_code,archived_measurement_spec_hash,
+      measurement_snapshot,proposed_by,qa_approved_by,qa_approved_at,sealed_by,sealed_at,custody_receivable_settled
+    ) select $1,$2,r.org_id,r.item_id,r.id,'apparel',$7,$3,$4,$5::jsonb,
+      author.user_id,reviewer.user_id,now(),author.user_id,now(),$8
+      from reference_samples r
+      join user_emails author on author.normalized_email='admin@qcw.test'
+      join user_emails reviewer on reviewer.normalized_email='reviewer@qcw.test' where r.id=$6`,
+    [id,`GS-W32-${id}`,`SEAL-W32-${id}`,snapshotHash,JSON.stringify(values),referenceId,archiveState,settled]);
+    return id;
+  }
+  const incompleteRef=await seedRef(customerA.orgId,{state:"active",benchmarkState:"active",settled:true,
+    contractId:randomUUID(),expiresOffsetDays:90});
+  await seedHistoricalArchive(incompleteRef,"sealed",false);
+  const unverifiedLegacy=await clientA.fetch(`/me/commerce/carts/${cartId}/service-groups`,{
+    service_type:"reference_match",catalog_product_type_id:tShirtId,reference_sample_id:incompleteRef,
+    expected_inbound_qty:2,purchased_base_inspection_qty:2,
+  },"POST",409);
+  assert.equal(unverifiedLegacy.body.error.code,"BENCHMARK_VERSION_CHANGED",
+    "An incomplete historical measurement archive cannot borrow the reference's active status.");
+  const archiveId=await seedHistoricalArchive(refValidA,"active",true);
   await clientA.fetch(groupPath,measurementCoverage,"PATCH",200);
   const pricedWithBaseline = await clientA.fetch(`/me/commerce/carts/${cartId}/reprice`,{});
   const pricedMatch = pricedWithBaseline.body.summary.groups.find((group:any)=>group.group_id===validMatch.body.service_group.id);
@@ -1228,6 +1241,41 @@ test("TASK-205: published construction conditions govern estimates, restored car
   assert.deepEqual(orderLine.attributes.priced_structure, approvedStructure);
 });
 
+// A warehouse partial-selection flag is not a customer's delivery choice.
+// Preserve the real first-batch lock and retry the same request after consent.
+async function compileFirstPartialBatch(
+  customer: Client, receiver: Client, orderId: string, planId: string, input: { warehouse_id?: string } = {},
+) {
+  const sendPath = `/orders/${orderId}/send-items`;
+  const planPath = `/staff/sampling-plans/${planId}`;
+  const key = randomUUID();
+  const { body: before } = await customer.fetch(sendPath);
+  assert.equal(before.order.id, orderId);
+  assert.equal(before.preferences.batch_choice, null);
+  assert.equal(before.preferences.effective_group_rules.standard_inspection_supports_independent_batches, false);
+  const denied = await receiver.fetch(planPath + "/compile", input, "POST", 409, key);
+  assert.equal(denied.body.error.code, "ORDER_GATE_UNSATISFIED");
+  const { body: untouched } = await receiver.fetch(planPath);
+  assert.equal(untouched.plan.status, "locked");
+  assert.equal(untouched.compiled_batch, null);
+  assert.deepEqual(untouched.tasks, []);
+
+  const { body: choice } = await customer.fetch(sendPath + "/preferences", {
+    confirm_batch_choice: true,
+    expected_batch_choice_revision: before.preferences.batch_choice_revision,
+    batch_delivery_mode: "independent_first",
+    allow_partial_batch_inspection: true,
+  });
+  const { body: saved } = await customer.fetch(sendPath);
+  assert.equal(saved.preferences.batch_choice, "independent_first");
+  assert.equal(saved.preferences.batch_choice_revision, before.preferences.batch_choice_revision + 1);
+  assert.equal(saved.preferences.batch_choice_at, choice.batch_choice_at);
+  assert(Number.isFinite(Date.parse(saved.preferences.batch_choice_at)));
+  const result = await receiver.fetch(planPath + "/compile", input, "POST", 200, key);
+  assert.equal(result.body.compiled_batch.is_partial_batch, true);
+  return result;
+}
+
 test("UX-C02: 50 units in six declared variants survive checkout and identify the correct received positions", async () => {
   const customer = new Client();
   await customer.loginWithMfa(customerA.email);
@@ -1425,7 +1473,9 @@ test("UX-C02: 50 units in six declared variants survive checkout and identify th
   await pool.query("UPDATE packages SET warehouse_id = $2 WHERE id = $1", [parcel.id, warehouse.id]);
   await receiver.fetch("/staff/sampling-plans/preview", { ...planScope, allow_partial_batch: false }, "POST", 409);
   const { body: firstBatch } = await receiver.fetch("/staff/sampling-plans/lock", planScope, "POST", 201);
-  const { body: firstCompiled } = await receiver.fetch(`/staff/sampling-plans/${firstBatch.plan.id}/compile`, { warehouse_id: warehouse.id });
+  const { body: firstCompiled } = await compileFirstPartialBatch(
+    customer, receiver, payment.order_id, firstBatch.plan.id, { warehouse_id: warehouse.id },
+  );
   assert.deepEqual(firstCompiled.tasks.map((task: any) => task.compiled_modules), [["base_inspection", "M02", "M03", "M04", "M05"]]);
   for (const variant of [sixth, variants[1]!, first]) {
     const id = await insertWarehouseItem(customerA.orgId, customerA.userId, `S-${randomUUID().slice(0, 6)}`);
@@ -1773,7 +1823,7 @@ test("M06 and M07 enforce purchased test groups, per-item options and original e
   const groupLine = lines.find(line => line.attributes.service_group_id === groupQuote.group_id);
   const pieceLine = lines.find(line => line.id !== groupLine.id);
 
-  async function receiveAndCompile(lineId: string) {
+  async function receiveAndCompile(lineId: string, firstArrival = false) {
     const item = await insertWarehouseItem(customerA.orgId, customerA.userId, `S-${randomUUID().slice(0, 6)}`);
     const { rows: [parcel] } = await pool.query(
       "SELECT p.id, p.revision FROM packages p JOIN warehouse_items w ON w.package_id=p.id WHERE w.id=$1", [item]);
@@ -1784,14 +1834,16 @@ test("M06 and M07 enforce purchased test groups, per-item options and original e
     const { body: locked } = await receiver.fetch("/staff/sampling-plans/lock", {
       order_id: payment.order_id, order_line_id: lineId, selection_method: "full", allow_partial_batch: true,
     }, "POST", 201);
-    const { body: compiled } = await receiver.fetch(`/staff/sampling-plans/${locked.plan.id}/compile`, {});
+    const { body: compiled } = firstArrival
+      ? await compileFirstPartialBatch(customer, receiver, payment.order_id, locked.plan.id)
+      : await receiver.fetch(`/staff/sampling-plans/${locked.plan.id}/compile`, {});
     assert.equal(compiled.tasks.length, 1);
     const path = `/staff/inspection-tasks/${compiled.tasks[0].id}`;
     const { body: detail } = await inspector.fetch(path);
     return { lineId, item, path, detail, batch: compiled.compiled_batch.id };
   }
 
-  const representative = await receiveAndCompile(groupLine.id);
+  const representative = await receiveAndCompile(groupLine.id, true);
   assert.deepEqual(representative.detail.functional_test_groups, [1, 2, 3]);
   const groupChecks = representative.detail.content.checks.filter((check: any) => check.visual_input === "functional_test");
   assert.deepEqual(groupChecks.map((check: any) => check.functional_test_group), [1, 2, 3]);

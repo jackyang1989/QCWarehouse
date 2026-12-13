@@ -10,7 +10,8 @@ import {
   CART_SUPPORTED_LOCALES,
   cartAcknowledgementsSchema,
   loadOwnedCartBundle,
-  mapReferenceSampleToContract,
+  assertCartBenchmarkCallable,
+  matchingQuoteVersionSql,
   repriceCommerceCart,
   updateCommerceCart,
   type CartCommerceLocale,
@@ -19,7 +20,6 @@ import { validateCommerceVariants, type VariantAllocations } from "./commerce-va
 import type { PurchasedMeasurement } from "./measurement-execution";
 import type { PurchasedWeighing } from "./weighing-execution";
 import type { PurchasedVisualInspection } from "./visual-inspection-execution";
-import { assertBenchmarkCallableForMatching } from "./golden-sample-contract";
 import { assertSiteAcceptingOrders } from "./global-config-inventory";
 import { stripeSettingsFromDb } from "./integrations";
 import { listCustomerPaymentChannels } from "./payment-providers";
@@ -338,6 +338,14 @@ async function lockAndVerifyCartBenchmarks(
   serviceGroups: Record<string, any>[],
   priorLockedVersions?: Map<string, number | null>,
 ) {
+  // Lock canonical benchmarks first, in deterministic order, as in compilation.
+  // Then re-read and lock the reference mirrors, including on quote renewal.
+  const refs = serviceGroups.filter(g => g.service_type === "reference_match" && g.reference_sample_id)
+    .map(g => String(g.reference_sample_id));
+  if (refs.length) await db.query(
+    `SELECT id FROM golden_sample_benchmarks WHERE org_id=$1 AND reference_sample_id=ANY($2::uuid[])
+     ORDER BY id FOR UPDATE`, [orgId, refs],
+  );
   for (const grp of serviceGroups) {
     if (grp.service_type !== "reference_match") continue;
     const refId = grp.reference_sample_id ? String(grp.reference_sample_id) : "";
@@ -361,12 +369,14 @@ async function lockAndVerifyCartBenchmarks(
         expires_at: string | Date | null;
         archived_measurement_spec_hash: string | null;
         authorization_snapshot: Record<string, unknown> | null;
+        matching_version: number | null;
         parent_order_closed: boolean | null;
       }>(
         `SELECT r.id, r.org_id, r.item_id, r.revision, r.state, r.benchmark_state,
                 r.category_slug, r.qa_approved_by, r.custody_contract_id,
                 r.custody_receivable_settled, r.frozen_reason, r.expires_at,
                 r.archived_measurement_spec_hash, r.authorization_snapshot,
+                ${matchingQuoteVersionSql} AS matching_version,
                 (SELECT c2.slug
                  FROM order_line_item_links a
                  JOIN order_lines l ON l.id = a.order_line_id
@@ -390,8 +400,7 @@ async function lockAndVerifyCartBenchmarks(
       )
     ).rows[0];
     guard(row, "REFERENCE_SAMPLE_NOT_FOUND", "Referenced Golden Sample benchmark not found.", 404);
-    const contract = mapReferenceSampleToContract(row);
-    const checked = assertBenchmarkCallableForMatching(contract, orgId, String(grp.catalog_category_slug));
+    const checked = assertCartBenchmarkCallable(row, orgId, String(grp.catalog_category_slug));
     const expectedLocked = priorLockedVersions?.has(String(grp.id))
       ? priorLockedVersions.get(String(grp.id))
       : grp.locked_benchmark_version;

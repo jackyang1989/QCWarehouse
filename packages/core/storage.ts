@@ -172,7 +172,7 @@ export async function storageMovementDesk(
 
 // Apply before pagination, including empty bins in the original scope. A missing
 // warehouse, a mixed snapshot or a later move cannot expose a partial count.
-const stocktakeScopeSql=`($2::uuid[] is null or (
+export const stocktakeScopeSql=`($2::uuid[] is null or (
   select coalesce(bool_and(coalesce(covered.wh=any($2::uuid[]),false)),false) from (
     select loc.warehouse_id wh
     from jsonb_array_elements_text(case when jsonb_typeof(s.scope->'location_ids')='array'

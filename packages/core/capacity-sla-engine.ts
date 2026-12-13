@@ -1,6 +1,11 @@
 import { z } from "zod";
 import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
+import { verifiedPhysicalReadiness, withReadbackLock, type PhysicalReadinessEvidence } from "./batch-readiness-evidence";
+import { matchesDeclaredVariant } from "./commerce-variants";
+import { blocksPaidWork } from "./inspection-queue";
+import { queuePaidScopeGaps } from "./paid-scope-recovery";
+import { readInspectionBatchDelivery } from "./inspection-batch-agreement";
 import { audit, event, guard, hash, lock, one, role, uuid, type Actor } from "./common";
 import {
   DEFAULT_COMPLEXITY_PROFILES,
@@ -124,10 +129,10 @@ export const capacitySimulationSchema = z.object({
 
 export const startOrderSlaSchema = z.object({
   batch_key: z.string().trim().min(1).max(80).default("ORDER"),
-  commitment_kind: z.enum(["order_total", "independent_batch", "compare_group", "golden_group"]).default("order_total"),
+  commitment_kind: z.enum(["order_total", "independent_batch", "compare_group", "golden_group"]).optional(),
   partial_batch_allowed: z.boolean().default(false),
   dependency_group_ready: z.boolean().default(true),
-  simulation: capacitySimulationSchema.optional(),
+  simulation: capacitySimulationSchema.extend({ service_mode: z.enum(SERVICE_MODES).optional() }).optional(),
   reason: z.string().trim().min(3).max(500).default("Order passed payment, arrival & block checks; SLA started"),
 });
 
@@ -913,12 +918,56 @@ export async function rollbackCapacityPolicy(db: DB, actor: Actor, policyId: str
   return { policy: normalizePolicyRow(updated) };
 }
 
+// The order row also serializes us with hold/resume/cancel. Never take the
+// advisory key while holding a commitment row that those commands may need.
+type ClockOrder = { id: string; org_id: string; state: string; paid: boolean };
+async function lockClockOrder(db: DB, orderId: string) {
+  await lock(db, `order_sla:${orderId}`);
+  return one<ClockOrder>(db,
+    `select id, org_id, state, paid_at is not null and isfinite(paid_at) and paid_at<=statement_timestamp() as paid
+       from orders where id=$1 for update`, [orderId]);
+}
+
+async function lockClockById(db: DB, commitmentId: string) {
+  const owner = await one<{order_id: string}>(db, "select order_id from order_sla_commitments where id=$1", [commitmentId]);
+  const order = await lockClockOrder(db, owner.order_id);
+  const cur = await one<Record<string, any>>(db,
+    "select * from order_sla_commitments where id=$1 and order_id=$2 for update", [commitmentId, order.id]);
+  return { cur, order };
+}
+
+async function requireRunnableOrder(db: DB, order: ClockOrder) {
+  guard(!["cancelled", "closed", "draft", "on_hold", "report_ready", "action_pending"].includes(order.state),
+    "SLA_GATE_ORDER_STATE", "This order is not eligible to run its inspection clock.", 409);
+  guard(order.paid, "SLA_GATE_UNPAID", "Confirm payment for this order before running its SLA.", 409);
+  guard(["awaiting_samples", "samples_ready", "queued", "inspecting", "qa_review"].includes(order.state),
+    "SLA_GATE_ORDER_STATE", "This order is not ready for inspection.", 409);
+  const blocks = await db.query("select 1 from order_blocks where order_id=$1 and resolved_at is null limit 1", [order.id]);
+  guard(!blocks.rowCount, "SLA_GATE_BLOCKED", "Resolve the active order blocks before running this SLA.", 409);
+}
+
+function requireDraftClock(cur?: Record<string, any>) {
+  if (!cur) return;
+  guard(!cur.sla_started_at, "SLA_ALREADY_STARTED", "The original SLA start is immutable.", 409);
+  guard(!["met", "cancelled"].includes(cur.status), "SLA_TERMINAL", "This commitment is already closed.", 409);
+  guard(cur.status === "pending_start" && !cur.manual_sla_required && !cur.original_due_at && cur.provenance !== "manual_override",
+    "MANUAL_SLA_REVIEW_REQUIRED", "Review this existing commitment before replacing or starting it.", 409);
+}
+
 export async function calculateWorkloadAndSla(db: DB, actor: Actor, rawInput: unknown, sessionHash: string = "") {
   role(actor, ...CAPACITY_READ_ROLES);
   const input = capacitySimulationSchema.parse(rawInput);
   if (input.persist_commitment) {
     role(actor, ...CAPACITY_EDIT_ROLES);
     await requireStaffMfa(db, actor, sessionHash, 15);
+  }
+  const simulationOrder = input.persist_commitment && input.order_id ? await lockClockOrder(db, input.order_id) : null;
+  if (simulationOrder) {
+    guard(!["cancelled", "closed"].includes(simulationOrder.state), "SLA_TERMINAL", "A closed order cannot receive a new commitment.", 409);
+    requireDraftClock((await db.query(
+      "select * from order_sla_commitments where order_id=$1 and batch_key=$2 for update",
+      [simulationOrder.id, input.batch_key],
+    )).rows[0]);
   }
 
   const frozen = input.order_id ? (await db.query<{ policy_id: string; id: string; version: number; snapshot: Record<string, unknown> }>(
@@ -1119,8 +1168,8 @@ export async function calculateWorkloadAndSla(db: DB, actor: Actor, rawInput: un
   };
 
   let persistedCommitment: Record<string, any> | null = null;
-  if (input.persist_commitment && input.order_id) {
-    const orderRow = await one<{ id: string }>(db, "select id from orders where id=$1", [input.order_id]);
+  if (simulationOrder) {
+    const orderRow = simulationOrder;
     const commitKind =
       input.service_mode === "compare_horizontal"
         ? "compare_group"
@@ -1129,14 +1178,6 @@ export async function calculateWorkloadAndSla(db: DB, actor: Actor, rawInput: un
           : partialBatchEligible
             ? "independent_batch"
             : "order_total";
-
-    const existingStarted = (
-      await db.query<{ sla_started_at: string | null }>(
-        "select sla_started_at from order_sla_commitments where order_id=$1 and batch_key=$2",
-        [orderRow.id, input.batch_key],
-      )
-    ).rows[0];
-    guard(!existingStarted?.sla_started_at, "SLA_ALREADY_STARTED", "Cannot overwrite an already-started SLA commitment via simulation.", 409);
 
     persistedCommitment = await one<Record<string, any>>(db,
       `insert into order_sla_commitments (
@@ -1153,7 +1194,6 @@ export async function calculateWorkloadAndSla(db: DB, actor: Actor, rawInput: un
         commitment_kind=excluded.commitment_kind,
         policy_id=excluded.policy_id,
         policy_version_id=excluded.policy_version_id,
-        warehouse_id=excluded.warehouse_id,
         dependency_locked=excluded.dependency_locked,
         dependency_reason=excluded.dependency_reason,
         status=case when order_sla_commitments.sla_started_at is null then excluded.status else order_sla_commitments.status end,
@@ -1177,7 +1217,7 @@ export async function calculateWorkloadAndSla(db: DB, actor: Actor, rawInput: un
         commitKind,
         policy.id,
         policy.latest_published_version_id ?? null,
-        whSnapshot.warehouse_id,
+        null, // A projected warehouse is not a dispatch or reporting assignment.
         compareLockActive,
         compareLockActive ? `Service mode ${input.service_mode} / dependency lock active` : null,
         manualSlaRequired ? "manual_review_required" : "pending_start",
@@ -1314,6 +1354,116 @@ async function createCustomerSlaNotification(
   return inserted?.id ?? null;
 }
 
+type ClockBatch = {
+  id: string; plan_version_id: string; order_line_id: string; service_group_id: string | null;
+  service_type: "inspection" | "compare" | "reference_match";
+  reference_id: string | null; category_slug: string; warehouse_id: string | null;
+  compiled_qty: number; purchased_qty: number; dates_verified: boolean; observed_at: Date;
+};
+
+function sameAssignments(actual: (string | null)[], expected: Set<string>) {
+  return actual.length === expected.size && new Set(actual).size === expected.size &&
+    actual.every(id => !!id && expected.has(id));
+}
+
+async function verifyReservedReference(db: DB, order: ClockOrder, batch: ClockBatch, taskId: string, groupId: string) {
+  const reserved = await withReadbackLock(() => db.query<{item_id: string;reserved_at:Date}>(`
+    select r.item_id,rr.reserved_at from reference_reservations rr
+    join reference_samples r on r.id=rr.reference_id and r.org_id=$2
+    join warehouse_items w on w.id=r.item_id and w.org_id=r.org_id
+    where rr.group_id=$1 and rr.released_at is null and r.id::text=$3
+      and r.state='active' and r.expires_at>statement_timestamp() and w.custody_state='stored'
+      and not exists (select 1 from disposition_requests d where d.item_id=w.id and d.state not in ('completed','cancelled'))
+    for share of rr,r,w nowait`, [groupId, order.org_id, batch.reference_id]));
+  guard(reserved.rows.length === 1, "SLA_GATE_DEPENDENCY_LOCKED", "The reserved reference is unavailable.", 409);
+
+  // A legacy reference can predate the benchmark catalog. If a canonical
+  // benchmark exists, never silently fall back to the legacy reference.
+  const benchmarks = await withReadbackLock(() => db.query<{valid: boolean; version: number}>(`
+    select version, (org_id=$2 and item_id=$3 and category_slug=$4 and state='active'
+      and custody_contract_id is not null and custody_receivable_settled and frozen_reason is null
+      and expires_at>statement_timestamp() and (active_callout_task_id is null or active_callout_task_id=$5)) as valid
+    from golden_sample_benchmarks where reference_sample_id=$1 for share nowait`,
+    [batch.reference_id, order.org_id, reserved.rows[0]!.item_id, batch.category_slug, taskId]));
+  const benchmark = benchmarks.rows[0];
+  guard(!benchmark || (benchmarks.rows.length === 1 && benchmark.valid),
+    "SLA_GATE_DEPENDENCY_LOCKED", "The reference benchmark is no longer callable.", 409);
+  if (batch.service_group_id) {
+    const groups = await withReadbackLock(() => db.query<{locked_benchmark_version: number | null}>(`
+      select locked_benchmark_version from commerce_service_groups where id=$1 and org_id=$2 for share nowait`,
+      [batch.service_group_id, order.org_id]));
+    const group = groups.rows[0];
+    guard(group && (group.locked_benchmark_version === null || group.locked_benchmark_version === benchmark?.version),
+      "SLA_GATE_DEPENDENCY_LOCKED", "Reconfirm the locked reference version.", 409);
+  }
+  return reserved.rows[0]!.reserved_at;
+}
+
+async function verifyClockMembers(db: DB, order: ClockOrder, batch: ClockBatch) {
+  const {rows} = await withReadbackLock(() => db.query<PhysicalReadinessEvidence & {
+    assignment_id: string; item_id: string; declared_fields: Record<string, unknown>; actual_attributes: Record<string, unknown>;
+  }>(`select a.id as assignment_id, w.id as item_id, e.declared_fields, w.actual_attributes,
+      w.received_at as "receivedAt", w.identified_at as "identifiedAt",
+      coalesce(w.label_readback_required,false) as "labelReadbackRequired",
+      w.label_readback_verified_at as "verifiedReadbackAt"
+    from sampling_plan_items i
+    join order_line_item_links a on a.id=i.assignment_id and a.org_id=i.org_id and a.order_line_id=i.order_line_id
+      and a.expected_item_id=i.expected_item_id and a.item_id=i.warehouse_item_id and a.unlinked_at is null
+    join expected_items e on e.id=a.expected_item_id and e.order_line_id=a.order_line_id and e.in_scope
+    join warehouse_items w on w.id=a.item_id and w.org_id=a.org_id
+    join packages p on p.id=w.package_id and p.org_id=w.org_id
+    left join storage_locations sl on sl.id=w.location_id
+    where i.plan_version_id=$1 and i.org_id=$2 and i.order_line_id=$3
+      and i.selection_role in ('selected_for_inspection','replacement_in')
+      and w.sampling_plan_version_id=i.plan_version_id and w.sampling_disposition='selected_for_inspection'
+      and w.item_kind='physical_unit' and w.identity_state='identified' and w.custody_state in ('received','stored')
+      and p.state in ('checked_in','stored') and coalesce(sl.warehouse_id,p.warehouse_id)=$4
+      and (p.warehouse_id is null or p.warehouse_id=$4)
+      and (w.service_group_id is null or w.service_group_id=$5)
+    order by w.id for share of i,a,e,w,p nowait`,
+    [batch.plan_version_id, order.org_id, batch.order_line_id, batch.warehouse_id, batch.service_group_id]));
+  const assignments = new Set(rows.map(row => row.assignment_id));
+  guard(rows.length === batch.compiled_qty && assignments.size === rows.length &&
+    new Set(rows.map(row => row.item_id)).size === rows.length && verifiedPhysicalReadiness(rows, batch.observed_at) &&
+    rows.every(row => matchesDeclaredVariant(row.declared_fields, row.actual_attributes)),
+    "SLA_GATE_SAMPLES_NOT_READY", "Recheck the compiled samples, their assignments and required labels.", 409);
+
+  const {rows: tasks} = await withReadbackLock(() => db.query<{
+    id: string; assignment_id: string | null; group_id: string | null;
+    order_line_id: string; compiled_modules: string[]; runnable: boolean;
+  }>(`select t.id,t.assignment_id,t.group_id,t.order_line_id,t.compiled_modules,
+        (t.state in ('READY','ASSIGNED','IN_PROGRESS') and t.paused_at is null and
+         d.dispatch_status in ('queued','assigned','in_progress') and d.paused_at is null) as runnable
+      from inspection_tasks t join dispatch_work_items d on d.inspection_task_id=t.id
+        and d.task_domain='inspection' and lower(d.source_entity_id)=t.id::text and d.warehouse_id=t.warehouse_id
+      where t.compiled_batch_id=$1 and t.sampling_plan_version_id=$2 and t.order_line_id=$3
+        and t.warehouse_id=$4 and t.state<>'VOID'
+      order by t.id for share of t,d nowait`,
+    [batch.id, batch.plan_version_id, batch.order_line_id, batch.warehouse_id]));
+  const gaps = (await queuePaidScopeGaps(db, tasks)).get(batch.order_line_id);
+  guard(tasks.length && tasks.every(t => t.runnable && !blocksPaidWork(t.compiled_modules, gaps)),
+    "SLA_GATE_BLOCKED", "Verify the current dispatch and resolve any pending paid inspection scope.", 409);
+  if (batch.service_type === "inspection") {
+    guard(sameAssignments(tasks.map(t => t.assignment_id), assignments),
+      "SLA_GATE_SAMPLES_NOT_READY", "Review the current tasks for this batch.", 409);
+    return null;
+  }
+  const task = tasks[0];
+  guard(tasks.length === 1 && task?.group_id && batch.compiled_qty === batch.purchased_qty,
+    "SLA_GATE_DEPENDENCY_LOCKED", "Verify the entire comparison group first.", 409);
+  const {rows: members} = await withReadbackLock(() => db.query<{assignment_id: string}>(`
+    select m.assignment_id from inspection_groups g
+    join group_members m on m.group_id=g.id and m.order_line_id=g.order_line_id
+    where g.id=$1 and g.order_line_id=$2 and g.purpose=$3 and g.reference_id::text is not distinct from $4
+    order by m.assignment_id for share of g,m nowait`,
+    [task.group_id, batch.order_line_id, batch.service_type, batch.reference_id]));
+  guard(sameAssignments(members.map(m => m.assignment_id), assignments),
+    "SLA_GATE_DEPENDENCY_LOCKED", "The current group does not match the compiled samples.", 409);
+  return batch.service_type === "reference_match"
+    ? verifyReservedReference(db, order, batch, task.id, task.group_id)
+    : null;
+}
+
 export async function startOrderSlaCommitment(
   db: DB,
   actor: Actor,
@@ -1325,117 +1475,76 @@ export async function startOrderSlaCommitment(
   await requireStaffMfa(db, actor, sessionHash, 15);
   const input = startOrderSlaSchema.parse(rawInput);
 
-  await lock(db, `order_sla:${orderId}`);
-  const order = await one<Record<string, any>>(db, "select * from orders where id=$1 for update", [orderId]);
-  guard(
-    !["cancelled", "closed", "draft", "report_ready", "action_pending"].includes(order.state),
-    "SLA_GATE_ORDER_STATE",
-    `Order in state '${order.state}' is not eligible to start SLA.`,
-    409,
-  );
+  const order = await lockClockOrder(db, orderId);
+  await requireRunnableOrder(db, order);
+  const existing = (await db.query<Record<string, any>>(
+    "select * from order_sla_commitments where order_id=$1 and batch_key=$2 for update",
+    [order.id, input.batch_key],
+  )).rows[0];
+  requireDraftClock(existing);
 
-  const paidCharge = (
-    await db.query<{ id: string }>(
-      `select c.id
-       from charge_items c
-       join inspection_quotes q on q.id = c.inspection_quote_id
-       where q.order_id=$1 and c.voided_at is null and (c.applied_payment_id is not null or c.free_authorization is not null)
-       limit 1`,
-      [orderId],
-    )
-  ).rows[0];
-  const isPaid = Boolean(order.paid_at) || Boolean(paidCharge);
-  guard(isPaid, "SLA_GATE_UNPAID", "SLA cannot start before order payment / authorization is confirmed.", 409);
+  // ORDER is a legacy aggregate, not an alias for whichever batch arrived
+  // first. No independently signed order-wide anchor/due pair exists here.
+  guard(input.batch_key !== "ORDER", "MANUAL_SLA_REVIEW_REQUIRED",
+    "Verify the original whole-order commitment separately or select a compiled batch.", 409);
 
-  const openBlocks = (
-    await db.query<{ reason: string }>(
-      "select reason from order_blocks where order_id=$1 and resolved_at is null",
-      [orderId],
-    )
-  ).rows;
-  guard(openBlocks.length === 0, "SLA_GATE_BLOCKED", `SLA blocked by active order blocks: ${openBlocks.map((b) => b.reason).join(", ")}`, 409);
+  const {rows: [batch]} = await withReadbackLock(() => db.query<ClockBatch>(`
+    select b.id,b.plan_version_id,b.order_line_id,b.service_group_id,b.service_type,b.warehouse_id,
+      b.compiled_qty,b.purchased_qty,l.options->>'reference_id' as reference_id,c.slug as category_slug,
+      statement_timestamp() as observed_at,
+      (b.batch_sla_days>0 and isfinite(b.batch_sla_started_at) and isfinite(b.batch_sla_due_at)
+        and b.batch_sla_started_at<=statement_timestamp()
+        and b.batch_sla_started_at>=date_trunc('milliseconds',o.paid_at)
+        and b.batch_sla_due_at>b.batch_sla_started_at) as dates_verified
+    from compiled_task_batches b
+    join orders o on o.id=b.order_id and o.org_id=b.org_id
+    join sampling_plan_versions sp on sp.id=b.plan_version_id and sp.org_id=o.org_id and sp.order_id=o.id
+      and sp.order_line_id=b.order_line_id and sp.service_group_id is not distinct from b.service_group_id
+      and sp.status='compiled' and sp.selected_qty=b.compiled_qty and sp.purchased_base_qty=b.purchased_qty
+    join order_lines l on l.id=b.order_line_id and l.org_id=o.org_id and l.order_id=o.id
+    join categories c on c.id=l.category_id
+    join service_offers so on so.id=l.offer_id
+    join service_types st on st.id=so.service_type_id and st.code=b.service_type
+    where b.order_id=$1 and b.org_id=$2 and b.batch_code=$3 and b.status in ('compiled','in_progress')
+      and b.batch_sla_paused_at is null
+      and (l.options->>'service_group_id' is null or l.options->>'service_group_id'=b.service_group_id::text)
+    for share of b,sp,l nowait`, [order.id, order.org_id, input.batch_key]));
+  guard(batch, "SLA_GATE_SAMPLES_NOT_READY", "Select a current compiled batch for this order.", 409);
+  guard(batch.warehouse_id && batch.dates_verified, "MANUAL_SLA_REVIEW_REQUIRED",
+    "Verify the batch warehouse, original start and promised deadline. A simulation cannot supply them.", 409);
+  const [kind, mode] = ({
+    inspection: ["independent_batch", "batch_standard"],
+    compare: ["compare_group", "compare_horizontal"],
+    reference_match: ["golden_group", "golden_sample"],
+  } as const)[batch.service_type];
+  guard((!input.commitment_kind || input.commitment_kind === kind) &&
+    (kind === "independent_batch" || input.dependency_group_ready) &&
+    (!input.simulation?.service_mode || input.simulation.service_mode === mode),
+    "SLA_GATE_DEPENDENCY_LOCKED", "Choose the actual service and confirm all required group dependencies.", 409);
+  const reservedAt=await verifyClockMembers(db, order, batch);
+  const delivery = await readInspectionBatchDelivery(db, order.id, order.org_id, batch.service_type, reservedAt);
+  guard(delivery.ready, "SLA_GATE_SAMPLES_NOT_READY", "Verify current receipt and the agreed delivery terms.", 409);
 
-  const existing = (
-    await db.query<Record<string, any>>(
-      "select * from order_sla_commitments where order_id=$1 and batch_key=$2 for update",
-      [orderId, input.batch_key],
-    )
-  ).rows[0];
-  if (existing?.sla_started_at) {
-    guard(false, "SLA_ALREADY_STARTED", "sla_started_at is immutable once started and cannot be restarted or overwritten.", 409);
-  }
-
-  let preSim: Awaited<ReturnType<typeof calculateWorkloadAndSla>> | null = null;
-  if (!existing) {
-    preSim = await calculateWorkloadAndSla(
-      db,
-      actor,
-      {
-        ...(input.simulation ?? {}),
-        order_id: orderId,
-        batch_key: input.batch_key,
-        persist_commitment: false,
-      },
-      sessionHash,
-    );
-  }
-
-  const effectiveDependencyLocked = Boolean(existing?.dependency_locked) || Boolean(preSim?.dependencies.dependency_locked);
-  const effectiveKind =
-    (existing?.commitment_kind as string | undefined) ??
-    (preSim?.dependencies.dependency_locked
-      ? input.simulation?.service_mode === "golden_sample"
-        ? "golden_group"
-        : "compare_group"
-      : input.commitment_kind);
-
-  if (effectiveDependencyLocked || effectiveKind === "compare_group" || effectiveKind === "golden_group") {
-    guard(input.dependency_group_ready, "SLA_GATE_DEPENDENCY_LOCKED", "Compare/Golden dependency group samples are not all ready; SLA remains locked.", 409);
-  }
-
-  const samplesReady = Boolean(order.samples_ready_at) || ["samples_ready", "queued", "inspecting", "qa_review"].includes(order.state);
-  if (!samplesReady) {
-    guard(
-      !effectiveDependencyLocked && input.partial_batch_allowed && effectiveKind === "independent_batch",
-      "SLA_GATE_SAMPLES_NOT_READY",
-      "SLA cannot start before physical arrival & ownership verification completes (unless an independent non-locked ready batch is explicitly authorized).",
-      409,
-    );
-  }
-
-  let commitment = existing;
-  if (!commitment) {
-    const simResult = await calculateWorkloadAndSla(
-      db,
-      actor,
-      {
-        ...(input.simulation ?? {}),
-        order_id: orderId,
-        batch_key: input.batch_key,
-        persist_commitment: true,
-      },
-      sessionHash,
-    );
-    commitment = simResult.commitment!;
-  }
-
-  guard(!commitment.manual_sla_required, "MANUAL_SLA_REVIEW_REQUIRED", "Manual SLA confirmation is required before auto-starting this high-load/high-complexity commitment.", 409);
-
-  const now = new Date();
-  const targetDue = commitment.current_due_at ? new Date(commitment.current_due_at) : new Date(now.getTime() + 48 * 3600 * 1000);
+  // The simulation can still require manual review. Its ETA, caller-supplied
+  // readiness flags and a draft's prior warehouse never establish a clock.
+  const {commitment} = await calculateWorkloadAndSla(db, actor, {
+    ...input.simulation, order_id: order.id, batch_key: input.batch_key, persist_commitment: true,
+    warehouse_id: batch.warehouse_id ?? undefined, service_mode: mode,
+    quantity: batch.purchased_qty, ready_units_count: batch.compiled_qty,
+  }, sessionHash);
+  guard(commitment && !commitment.manual_sla_required, "MANUAL_SLA_REVIEW_REQUIRED",
+    "Manual SLA confirmation is required before starting this commitment.", 409);
   const started = await one<Record<string, any>>(db,
-    `update order_sla_commitments set
-       status='active',
-       sla_started_at=coalesce(sla_started_at, now()),
-       original_due_at=coalesce(original_due_at, $2),
-       current_due_at=coalesce(current_due_at, $2),
-       updated_by=$3::uuid,
-       updated_at=now()
-     where id=$1 returning *`,
-    [commitment.id, targetDue.toISOString(), actor.id],
+    `update order_sla_commitments c set
+       status='active', commitment_kind=$3, warehouse_id=b.warehouse_id,
+       sla_started_at=b.batch_sla_started_at, original_due_at=b.batch_sla_due_at, current_due_at=b.batch_sla_due_at,
+       dependency_locked=false, dependency_reason=null, updated_by=$4::uuid, updated_at=now()
+     from compiled_task_batches b
+     where c.id=$1 and b.id=$2 and c.order_id=b.order_id and c.batch_key=b.batch_code
+       and c.status='pending_start' and c.sla_started_at is null and c.original_due_at is null
+     returning c.*`,
+    [commitment.id, batch.id, kind, actor.id],
   );
-
-  await db.query("update orders set sla_due_at=coalesce(sla_due_at,$2), updated_at=now() where id=$1", [orderId, started.current_due_at]);
 
   const notifId = await createCustomerSlaNotification(db, orderId, "sla.started", `sla_started:${started.id}`, {
     commitment_id: started.id,
@@ -1481,9 +1590,8 @@ export async function pauseOrderSlaCommitment(
   await requireStaffMfa(db, actor, sessionHash, 15);
   const input = slaPauseSchema.parse(rawInput);
 
-  const cur = await one<Record<string, any>>(db, "select * from order_sla_commitments where id=$1 for update", [commitmentId]);
-  await lock(db, `order_sla:${cur.order_id}`);
-  guard(cur.status === "active" || cur.status === "extended", "SLA_NOT_ACTIVE", "Only active SLA commitments can be paused.", 409);
+  const { cur } = await lockClockById(db, commitmentId);
+  guard(cur.sla_started_at && (cur.status === "active" || cur.status === "extended"), "SLA_NOT_ACTIVE", "Only active SLA commitments can be paused.", 409);
 
   const paused = await one<Record<string, any>>(db,
     `update order_sla_commitments set
@@ -1527,9 +1635,9 @@ export async function resumeOrderSlaCommitment(
   await requireStaffMfa(db, actor, sessionHash, 15);
   const input = slaResumeSchema.parse(rawInput);
 
-  const cur = await one<Record<string, any>>(db, "select * from order_sla_commitments where id=$1 for update", [commitmentId]);
-  await lock(db, `order_sla:${cur.order_id}`);
-  guard(cur.status === "paused" && cur.pause_started_at, "SLA_NOT_PAUSED", "SLA commitment is not currently paused.", 409);
+  const { cur, order } = await lockClockById(db, commitmentId);
+  await requireRunnableOrder(db, order);
+  guard(cur.sla_started_at && cur.status === "paused" && cur.pause_started_at, "SLA_NOT_PAUSED", "SLA commitment is not currently paused.", 409);
 
   const resumed = await one<Record<string, any>>(db,
     `update order_sla_commitments set
@@ -1546,7 +1654,7 @@ export async function resumeOrderSlaCommitment(
     [commitmentId, actor.id, cur.pause_started_at],
   );
 
-  if (resumed.current_due_at) {
+  if (cur.batch_key === "ORDER" && cur.commitment_kind === "order_total" && resumed.current_due_at) {
     await db.query("update orders set sla_due_at=greatest(coalesce(sla_due_at,$2),$2), updated_at=now() where id=$1", [
       cur.order_id,
       resumed.current_due_at,
@@ -1599,59 +1707,32 @@ export async function extendOrderSlaCommitment(
   await requireStaffMfa(db, actor, sessionHash, 15);
   const input = slaExtendSchema.parse(rawInput);
 
-  const cur = await one<Record<string, any>>(db, "select * from order_sla_commitments where id=$1 for update", [commitmentId]);
-  await lock(db, `order_sla:${cur.order_id}`);
+  const { cur, order } = await lockClockById(db, commitmentId);
   guard(!["cancelled", "met"].includes(cur.status), "SLA_TERMINAL", "Cannot extend a completed or cancelled SLA commitment.", 409);
   guard(cur.status !== "paused", "SLA_PAUSED_RESUME_FIRST", "Resume a paused SLA commitment before extending or adjusting its due date.", 409);
+
+  // A manual date adjustment is not an approval or evidence of receipt.
+  guard(cur.sla_started_at && cur.original_due_at && ["active", "extended", "breached"].includes(cur.status),
+    "MANUAL_SLA_REVIEW_REQUIRED", "Verify and start the commitment before adjusting its due date.", 409);
+  await requireRunnableOrder(db, order);
 
   const newDue = new Date(input.new_due_at);
   if (cur.current_due_at && input.override_type === "extended") {
     guard(newDue.getTime() > new Date(cur.current_due_at).getTime(), "INVALID_SLA_EXTENSION", "New SLA due timestamp must be later than current due timestamp.", 422);
   }
 
-  let canActivateNow = Boolean(cur.sla_started_at);
-  if (!canActivateNow) {
-    const order = await one<Record<string, any>>(db, "select state, paid_at, samples_ready_at from orders where id=$1 for update", [cur.order_id]);
-    const paidCharge = (
-      await db.query<{ id: string }>(
-        `select c.id
-         from charge_items c
-         join inspection_quotes q on q.id = c.inspection_quote_id
-         where q.order_id=$1 and c.voided_at is null and (c.applied_payment_id is not null or c.free_authorization is not null)
-         limit 1`,
-        [cur.order_id],
-      )
-    ).rows[0];
-    const openBlocks = (
-      await db.query<{ reason: string }>("select reason from order_blocks where order_id=$1 and resolved_at is null limit 1", [cur.order_id])
-    ).rowCount ?? 0;
-    const isPaid = Boolean(order.paid_at) || Boolean(paidCharge);
-    const samplesReady = Boolean(order.samples_ready_at) || ["samples_ready", "queued", "inspecting", "qa_review", "report_ready"].includes(order.state);
-    canActivateNow = isPaid && openBlocks === 0 && (samplesReady || cur.commitment_kind === "independent_batch");
-  }
-
-  const nextStatus = !canActivateNow
-    ? "pending_start"
-    : cur.status === "manual_review_required" || cur.status === "pending_start"
-      ? "active"
-      : input.override_type === "extended"
-        ? "extended"
-        : cur.status;
   const updated = await one<Record<string, any>>(db,
     `update order_sla_commitments set
-       status=$2,
-       manual_sla_required=false,
-       sla_started_at=case when $6::boolean then coalesce(sla_started_at, now()) else sla_started_at end,
-       original_due_at=case when $6::boolean then coalesce(original_due_at, $3) else original_due_at end,
-       current_due_at=$3,
-       provenance=case when $4='manual_override' then 'manual_override' else provenance end,
-       updated_by=$5::uuid,
+       status=case when $3='extended' then 'extended' else status end,
+       current_due_at=$2,
+       provenance=case when $3='manual_override' then 'manual_override' else provenance end,
+       updated_by=$4::uuid,
        updated_at=now()
      where id=$1 returning *`,
-    [commitmentId, nextStatus, newDue.toISOString(), input.override_type, actor.id, canActivateNow],
+    [commitmentId, newDue.toISOString(), input.override_type, actor.id],
   );
 
-  if (canActivateNow) {
+  if (cur.batch_key === "ORDER" && cur.commitment_kind === "order_total") {
     await db.query("update orders set sla_due_at=$2, updated_at=now() where id=$1", [cur.order_id, updated.current_due_at]);
   }
 
@@ -1784,7 +1865,7 @@ export async function syncOrderSlaOnHold(db: DB, actor: Actor, orderId: string, 
 export async function syncOrderSlaOnResume(db: DB, actor: Actor, orderId: string, reason: string, pauseDeltaExprSql?: string) {
   const { rows } = await db.query<Record<string, any>>(
     `select * from order_sla_commitments
-     where order_id=$1 and status='paused' and pause_started_at is not null for update`,
+     where order_id=$1 and status='paused' and sla_started_at is not null and pause_started_at is not null for update`,
     [orderId],
   );
   if (rows.length === 0) return { updated: 0 };

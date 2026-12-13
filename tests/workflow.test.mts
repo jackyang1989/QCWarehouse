@@ -103,6 +103,37 @@ class Client {
     return (await this.fetch("/staff/media",f,"POST",201)).id;
   }
 }
+
+// The legacy /items write records one or more units, not an end-of-carton scan.
+// Call this only when the fixture has physically accounted for the entire parcel.
+// Completing a parcel does not confirm its order positions or any other parcel.
+async function completeRecordedParcel(
+  receiver:Client, packageId:string, intake:{revision:number;item_ids:string[]}, expectedUnits:number,
+) {
+  assert(expectedUnits>0);
+  assert.equal(intake.item_ids.length,expectedUnits);
+  assert.equal(new Set(intake.item_ids).size,expectedUnits);
+  const path=`/staff/packages/${packageId}`;
+  const {parcel,items}=await receiver.fetch(path);
+  assert.equal(parcel.unpack_status,"in_progress");
+  assert.equal(parcel.revision,intake.revision);
+  assert.equal(parcel.received_quantity,expectedUnits);
+  assert.deepEqual(items.map((item:{id:string})=>item.id).sort(),[...intake.item_ids].sort());
+
+  const completed=await receiver.fetch(`/staff/receiving/packages/${packageId}/unpack`,{
+    revision:intake.revision,complete_unpack:true,
+  },"POST",201);
+  assert.equal(completed.package_id,packageId);
+  assert.equal(completed.revision,intake.revision+1);
+  assert.equal(completed.unpack_status,"contents_mapped");
+  assert.equal(completed.physical_units_created,0);
+  assert.equal(completed.components_created,0);
+  assert.deepEqual(completed.items,[]);
+  assert.equal(completed.summary.physical_unit_count,expectedUnits);
+  assert.equal((await receiver.fetch(path)).parcel.unpack_status,"contents_mapped");
+  return completed.revision as number;
+}
+
 async function reviewCandidate(reviewer:Client,path:string,revision:number,inspect?: (bytes:Buffer,pages:number)=>Promise<void>) {
   const base=["reviewed_en","evidence_checked"];
   await reviewer.fetch(path+"/approve",{revision,checklist:base},"POST",409);
@@ -728,13 +759,16 @@ test("33 physical items from three parcels share one order, report and selective
     const pkg=await staff.fetch("/staff/intake/check-in",{tracking_no:tracking,advice_id:advice.id,carrier_code:"zto",outer_media_ids:[await staff.photo("intake_outer")]},"POST",201);
     const positions=[...individual.slice(batch*10,batch*10+10),comparison[batch]];
     const listed=positions.map(()=>({code:newSampleCode(),location_id:location}));
-    const {item_ids}=await staff.fetch("/staff/packages/"+pkg.id+"/items",{revision:pkg.revision,items:listed},"POST",201);
+    const intake=await staff.fetch("/staff/packages/"+pkg.id+"/items",{revision:pkg.revision,items:listed},"POST",201);
+    const {item_ids}=intake;
     assert.equal(item_ids.length,11);
     itemIds.push(...item_ids);
     for(const [index,position] of positions.entries()) {
       await staff.fetch("/staff/items/"+item_ids[index]+"/assign",{revision:1,order_line_id:position.order_line_id,
         expected_item_id:position.id,evidence_ids:[await staff.photo("label_photo")]});
     }
+    assert.equal((await c.fetch(path)).state,"awaiting_samples","Assigning the last item must not close a parcel");
+    await completeRecordedParcel(staff,pkg.id,intake,11);
     assert.equal((await c.fetch(path)).state,batch<2?"awaiting_samples":"queued");
   }
   assert.equal((await c.fetch(path)).parcels.length,3);
@@ -3310,6 +3344,7 @@ test("order drafts preserve per-item declarations, attachments, compare size mis
     revision:pkg.revision,
     items:[{code:newSampleCode(),location_id:loc},{code:newSampleCode(),location_id:loc}],
   },"POST",201);
+  await completeRecordedParcel(receiver,pkg.id,createdItems,2);
   const orderAfterPay=await c.fetch("/orders/"+confirmedCompare.id);
   assert.equal(orderAfterPay.items.length,2);
   assert.equal(orderAfterPay.items[0].declared_fields.sample_code,"Hoodie-1");
@@ -4490,6 +4525,7 @@ test("item identity mismatch, customer discrepancy response, 3-to-2 conversion, 
     revision:pkgA.revision,
     items:[{code:codeWrong,location_id:r01.id},{code:codeReplacement,location_id:r01.id}],
   },"POST",201);
+  await completeRecordedParcel(receiving,pkgA.id,unpackedA,2);
   const [wrongItemId,replacementItemId]=unpackedA.item_ids;
 
   const wrongLookup=await receiving.fetch("/staff/items/by-code?"+new URLSearchParams({code:codeWrong}));
@@ -4622,6 +4658,7 @@ test("item identity mismatch, customer discrepancy response, 3-to-2 conversion, 
     revision:cmpPkg.revision,
     items:[{code:cmpCode1,location_id:r01.id},{code:cmpCode2,location_id:r01.id}],
   },"POST",201);
+  await completeRecordedParcel(receiving,cmpPkg.id,cmpUnpacked,2);
   const cmpPositions=(await receiving.fetch("/staff/items/by-code?"+new URLSearchParams({code:cmpCode1}))).positions
     .filter((p:{public_no:string})=>p.public_no===cmpOrder.public_no);
   assert.equal(cmpPositions.length,3);
@@ -4632,6 +4669,7 @@ test("item identity mismatch, customer discrepancy response, 3-to-2 conversion, 
     revision:1,order_line_id:cmpPositions[1].order_line_id,expected_item_id:cmpPositions[1].id,evidence_ids:[await receiving.photo("label_photo")],
   });
 
+  assert.equal((await c.fetch(`/orders/${cmpOrder.id}`)).state,"awaiting_samples");
   // Convert 3-to-2 by dropping the 3rd unreceived position (cmpPositions[2])
   const conv=await c.fetch(`/orders/${cmpOrder.id}/convert-to-two`,{
     expected_item_id:cmpPositions[2].id,
@@ -4810,6 +4848,7 @@ test("inspection workbench: SLA queue, scan switching, multi-component suit, ret
     ],
   },"POST",201);
 
+  await completeRecordedParcel(receiving,suitPkg.id,suitItems,2);
   const suitPos=(await receiving.fetch("/staff/items/by-code?"+new URLSearchParams({code:suitCode1}))).positions
     .filter((p:{public_no:string})=>p.public_no===suitOrder.public_no);
   assert.equal(suitPos.length,2);
@@ -5057,6 +5096,7 @@ test("report review, wording guard, English translation review, comparison diffs
       {code:code2,location_id:locId},
     ],
   },"POST",201);
+  await completeRecordedParcel(receiving,pkg.id,intake,2);
   const positions=(await receiving.fetch("/staff/items/by-code?"+new URLSearchParams({code:code1}))).positions
     .filter((p:{public_no:string})=>p.public_no===draft.public_no);
   assert.equal(positions.length,2);
@@ -5545,6 +5585,7 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
   assert.equal(prevReceived.stage.refund_rate_pct,100);
   assert.equal(prevReceived.stage.can_request_reinspection,false);
 
+  await completeRecordedParcel(receiving,pkg.id,unpacked,2);
   // Identify both items onto oMain and start inspection -> stage becomes inspecting (50%)
   const positions=(await receiving.fetch("/staff/items/by-code?"+new URLSearchParams({code:codeA}))).positions
     .filter((p:{public_no:string})=>p.public_no===oMain.public_no);
@@ -6160,6 +6201,7 @@ test("tickets queue assignment, linked incidents, work-hours contribution, and 3
   const unp=await receiving.fetch(`/staff/packages/${pkg.id}/items`,{
     revision:pkg.revision,items:[{code:itemCode,location_id:locId}]
   },"POST",201);
+  await completeRecordedParcel(receiving,pkg.id,unp,1);
   const itemProd=unp.item_ids[0] as string;
   const pos=(await receiving.fetch("/staff/items/by-code?"+new URLSearchParams({code:itemCode}))).positions
     .find((p:{public_no:string})=>p.public_no===oProd.public_no)!;
@@ -6693,6 +6735,7 @@ test("Week 28 full-chain regression: 1/5-item standard & 3-item compare, 3-to-2 
   },"POST",201);
   assert.equal(fiveIntake.item_ids.length,5);
 
+  await completeRecordedParcel(receiving,fivePkg.id,fiveIntake,5);
   for(let i=0;i<5;i++) {
     await receiving.fetch(`/staff/items/${fiveIntake.item_ids[i]}/assign`,{
       revision:1,
@@ -6759,6 +6802,8 @@ test("Week 28 full-chain regression: 1/5-item standard & 3-item compare, 3-to-2 
     });
   }
 
+  await completeRecordedParcel(receiving,earlyPkg.id,earlyItems,2);
+  assert.equal((await c.fetch(`/orders/${cmp3Order.id}`)).state,"awaiting_samples");
   // Convert 3-item comparison to 2-item comparison before 3rd sample arrives (T47)
   const convRes=await c.fetch(`/orders/${cmp3Order.id}/convert-to-two`,{
     expected_item_id:cmp3Detail.items[2].id,
@@ -6819,12 +6864,15 @@ test("Week 28 full-chain regression: 1/5-item standard & 3-item compare, 3-to-2 
   const clearedLate=await receiving.fetch(`/staff/packages/${latePkg.id}/late-sample-review`,{
     revision:latePkg.revision,reason:"The return label and receiving code match the late third comparison sample.",
   });
+  assert.equal(clearedLate.state,"checked_in");
   assert.equal((await c.fetch(lateCasePath)).state,"waiting_internal");
   assert.equal((await c.fetch(`/orders/${cmp3Order.id}`)).state,"report_ready");
   const lateIntake=await receiving.fetch(`/staff/packages/${latePkg.id}/items`,{
     revision:clearedLate.revision,
     items:[{code:newSampleCode(),location_id:locId}],
   },"POST",201);
+  // The late third item is for separate custody only; it cannot reopen the published comparison.
+  assert.equal((await c.fetch(`/orders/${cmp3Order.id}`)).state,"report_ready");
   const lateItemId=lateIntake.item_ids[0] as string;
 
   // Late item cannot be assigned to the already-dropped 3rd position
@@ -7397,6 +7445,7 @@ test("warehouse expert audit remediations (AUD-001 to AUD-015) and 12 warehouse 
   const pkgBot=await receiving.fetch("/staff/intake/check-in",{tracking_no:wbBot,advice_id:advBot.id,carrier_code:"jd",outer_media_ids:[await receiving.photo("intake_outer")]},"POST",201);
   const botCode=makeSampleCode(501);
   const unpBot=await receiving.fetch(`/staff/packages/${pkgBot.id}/items`,{revision:pkgBot.revision,items:[{code:botCode,location_id:locR01.id}]},"POST",201);
+  await completeRecordedParcel(receiving,pkgBot.id,unpBot,1);
   const botItemId=unpBot.item_ids[0];
   const botLookup=await receiving.fetch("/staff/items/by-code?"+new URLSearchParams({code:botCode}));
   const botPos=botLookup.positions.find((p:{public_no:string})=>p.public_no===orderBottoms.public_no)!;
@@ -7875,6 +7924,7 @@ test("independent review remediation (NEW-001 to NEW-011) and 4-step Golden Samp
     revision:pkgCmp.revision,
     items:[{code:cmpCodeA,location_id:locR01.id},{code:cmpCodeB,location_id:locR01.id}],
   },"POST",201);
+  await completeRecordedParcel(receiving,pkgCmp.id,unpCmp,2);
   const [cmpItemA,cmpItemB]=unpCmp.item_ids;
   const cmpPosList=(await receiving.fetch("/staff/items/by-code?"+new URLSearchParams({code:cmpCodeA}))).positions.filter((p:{public_no:string})=>p.public_no===orderCmp.public_no);
   await receiving.fetch(`/staff/items/${cmpItemA}/assign`,{revision:1,order_line_id:cmpPosList[0].order_line_id,expected_item_id:cmpPosList[0].id,evidence_ids:[await receiving.photo("label_photo")]});
@@ -8244,6 +8294,7 @@ test("order instructions and operation notes reach the authorized staff without 
     outer_media_ids:[await receiver.photo("intake_outer")]},"POST",201);
   const loc=(await pool.query<{id:string}>("select id from storage_locations where code='R-01'")).rows[0].id;
   const unpacked=await receiver.fetch(`/staff/packages/${parcel.id}/items`,{revision:parcel.revision,items:[{code:newSampleCode(),location_id:loc}]},"POST",201);
+  await completeRecordedParcel(receiver,parcel.id,unpacked,1);
   await receiver.fetch(`/staff/items/${unpacked.item_ids[0]}/assign`,{revision:1,order_line_id:order.items[0].order_line_id,
     expected_item_id:order.items[0].id,evidence_ids:[await receiver.photo("label_photo")]});
   const task=(await admin.fetch(adminPath)).tasks[0];
@@ -8374,7 +8425,8 @@ test("a ten-item shortage stays frozen until the case is resolved and all ten it
       await receiver.fetch(itemPath+"/assign",{revision:1,order_line_id:position.order_line_id,
         expected_item_id:position.id,evidence_ids:[evidence]});
     }
-    return {id:pkg.id,revision:intake.revision};
+    const revision=await completeRecordedParcel(receiver,pkg.id,intake,positions.length);
+    return {id:pkg.id,revision};
   }
 
   const first=await advise(),later=await advise();
@@ -8661,6 +8713,8 @@ test("a standalone 30-item inspection splits a documented defect, a reference sa
         order_line_id:position.order_line_id,evidence_ids:[await receiver.photo("label_photo")]});
       physical.push({id,code:batch[offset].code});
     }
+    assert.equal((await c.fetch(path)).state,"awaiting_samples");
+    await completeRecordedParcel(receiver,pkg.id,intake,10);
     assert.equal((await c.fetch(path)).state,index<2?"awaiting_samples":"queued");
   }
   const firstInventory=await c.fetch("/me/inventory?filter=inspection");

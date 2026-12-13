@@ -240,7 +240,46 @@ export function normalizeReportLocaleSet(
   return { localeSet: deduped, primary };
 }
 
+// reference_samples.revision counts references for ONE physical item. The
+// independently approved Golden version continues across replacements. Do not
+// choose the latest row or promote an orphaned mirror on the strength of JSON.
+export const matchingQuoteVersionSql = `(
+  SELECT CASE
+    WHEN count(*)=1 AND bool_and(
+      b.org_id=r.org_id AND b.item_id=r.item_id AND b.category_slug=r.category_slug
+      AND r.authorization_snapshot->>'source'='golden_sample_benchmarks'
+      AND r.authorization_snapshot->>'benchmark_id'=b.id::text
+      AND r.authorization_snapshot->'version'=to_jsonb(b.version)
+      AND b.measurement_snapshot->>'item_id'=b.item_id::text
+      AND b.measurement_snapshot->>'category_slug'=b.category_slug
+      AND b.archived_measurement_spec_hash=r.archived_measurement_spec_hash
+      AND b.archived_measurement_spec_hash ~ '^[0-9a-f]{64}$'
+      AND b.qa_approved_by=r.qa_approved_by AND b.qa_approved_at IS NOT NULL
+      AND b.sealed_at IS NOT NULL AND b.seal_photo_media_id IS NOT NULL
+      AND b.state=r.benchmark_state AND (b.state<>'active' OR (
+        r.state='active' AND b.custody_contract_id=r.custody_contract_id::text
+        AND b.custody_receivable_settled AND b.frozen_reason IS NULL AND b.expires_at>now()))
+    ) THEN min(b.version)
+    -- Pre-mirror references may have a bare measurement archive. That archive
+    -- has no independent custody contract or version lineage to sell.
+    WHEN r.archived_measurement_spec_hash IS NULL
+      AND r.authorization_snapshot->>'source' IS DISTINCT FROM 'golden_sample_benchmarks'
+      AND NOT (r.authorization_snapshot ?| ARRAY['benchmark_id','benchmark_code','version'])
+      AND (count(*)=0 OR (count(*)=1 AND bool_and(
+        b.org_id=r.org_id AND b.item_id=r.item_id AND b.category_slug=r.category_slug
+        AND b.custody_contract_id IS NULL AND b.supersedes_benchmark_id IS NULL
+        AND b.state='active' AND b.custody_receivable_settled AND b.frozen_reason IS NULL
+        AND b.qa_approved_by IS NOT NULL AND b.qa_approved_by<>b.proposed_by AND b.qa_approved_at IS NOT NULL
+        AND b.sealed_by IS NOT NULL AND b.sealed_at>=b.qa_approved_at AND NULLIF(b.seal_code,'') IS NOT NULL
+        AND b.archived_measurement_spec_hash ~ '^[0-9a-f]{64}$'
+        AND jsonb_typeof(b.measurement_snapshot)='object' AND b.measurement_snapshot<>'{}'::jsonb
+        AND (b.expires_at IS NULL OR b.expires_at>now())
+        AND NOT (b.measurement_snapshot ? 'item_id')))) THEN r.revision
+  END FROM golden_sample_benchmarks b WHERE b.reference_sample_id=r.id
+)`;
+
 export function mapReferenceSampleToContract(r: {
+  matching_version?: number | null;
   id: string;
   org_id: string;
   item_id: string;
@@ -290,7 +329,7 @@ export function mapReferenceSampleToContract(r: {
 
   return {
     benchmarkId: r.id,
-    version: Number(r.revision ?? 1),
+    version: Number(r.matching_version ?? r.revision),
     orgId: r.org_id,
     itemId: r.item_id,
     categorySlug: resolvedCategorySlug,
@@ -308,6 +347,18 @@ export function mapReferenceSampleToContract(r: {
       (typeof snap.spec_hash === "string" ? snap.spec_hash : `legacy-rev-${r.revision ?? 1}`),
     parentOrderClosed: Boolean(r.parent_order_closed),
   };
+}
+
+// Preserve the existing ownership, availability and payment error precedence.
+// A fallback local revision is for the ineligible list only, never a quote.
+export function assertCartBenchmarkCallable(
+  row: Parameters<typeof mapReferenceSampleToContract>[0] & { matching_version: number | null },
+  orgId: string, category: string, now?: Date,
+) {
+  const checked = assertBenchmarkCallableForMatching(mapReferenceSampleToContract(row), orgId, category, now);
+  guard(row.matching_version !== null && checked.lockedVersion === row.matching_version && checked.lockedVersion > 0,
+    "BENCHMARK_VERSION_CHANGED", "Verify the approved Golden Sample version before matching.", 409);
+  return checked;
 }
 
 function assertCompareSizeMismatchConfirmed(
@@ -568,12 +619,14 @@ export async function validateServiceGroupEligibility(
         expires_at: string | Date | null;
         archived_measurement_spec_hash: string | null;
         authorization_snapshot: Record<string, unknown> | null;
+        matching_version: number | null;
         parent_order_closed: boolean | null;
       }>(
         `SELECT r.id, r.org_id, r.item_id, r.revision, r.state, r.benchmark_state,
                 r.category_slug, r.qa_approved_by, r.custody_contract_id,
                 r.custody_receivable_settled, r.frozen_reason, r.expires_at,
                 r.archived_measurement_spec_hash, r.authorization_snapshot,
+                ${matchingQuoteVersionSql} AS matching_version,
                 (SELECT c2.slug
                  FROM order_line_item_links a
                  JOIN order_lines l ON l.id = a.order_line_id
@@ -596,8 +649,7 @@ export async function validateServiceGroupEligibility(
       ),
     );
     guard(refRow, "REFERENCE_SAMPLE_NOT_FOUND", "Referenced Golden Sample benchmark not found.", 404);
-    const contract = mapReferenceSampleToContract(refRow);
-    const check = assertBenchmarkCallableForMatching(contract, orgId, ptRow.category_slug);
+    const check = assertCartBenchmarkCallable(refRow, orgId, ptRow.category_slug);
     lockedBenchmarkVersion = check.lockedVersion;
   }
 
@@ -1416,12 +1468,14 @@ export async function listCustomerCallableGoldenSamples(
       expires_at: string | Date | null;
       archived_measurement_spec_hash: string | null;
       authorization_snapshot: Record<string, unknown> | null;
+      matching_version: number | null;
       parent_order_closed: boolean | null;
     }>(
       `SELECT r.id, r.org_id, r.item_id, w.code AS item_code, r.revision, r.state, r.benchmark_state,
               r.category_slug, r.qa_approved_by, r.custody_contract_id,
               r.custody_receivable_settled, r.frozen_reason, r.expires_at,
               r.archived_measurement_spec_hash, r.authorization_snapshot,
+              ${matchingQuoteVersionSql} AS matching_version,
               (SELECT c2.slug
                FROM order_line_item_links a
                JOIN order_lines l ON l.id = a.order_line_id
@@ -1487,7 +1541,7 @@ export async function listCustomerCallableGoldenSamples(
       continue;
     }
     try {
-      assertBenchmarkCallableForMatching(contract, orgId, targetCat, now);
+      assertCartBenchmarkCallable(r, orgId, targetCat, now);
       callable_samples.push({
         reference_sample_id: r.id,
         item_id: r.item_id,

@@ -456,11 +456,21 @@ async function receiveAndIdentifyCompareSamples(args: {
   }>;
 }) {
   const pkgId = randomUUID();
-  await pool.query(
+  // The checked-in parcel is synthetic. Let receiving record actual sample codes,
+  // timestamps, actors and position links instead of seeding the completed state.
+  const parcel = await pool.query(
     `INSERT INTO packages (id, code, org_id, warehouse_id, location_id, received_by, received_at, state, outer_condition, unpack_status)
-     VALUES ($1, $2, $3, $4, $5, $6, now(), 'stored', 'intact', 'contents_mapped')`,
+     VALUES ($1, $2, $3, $4, $5, $6, now(), 'stored', 'intact', 'pending') RETURNING revision`,
     [pkgId, `P62-${pkgId.slice(0, 6).toUpperCase()}`, args.orgId, whAId, locPostId, receiverA.userId],
   );
+  const unpacked = await receiverA.client.fetch(`/staff/receiving/packages/${pkgId}/unpack`, {
+    revision: Number(parcel.rows[0].revision),
+    batch_units: { quantity: args.samples.length, location_id: locPostId },
+    complete_unpack: true,
+  }, "POST", 201);
+  assert.equal(unpacked.body.unpack_status, "contents_mapped");
+  assert.equal(unpacked.body.items.length, args.samples.length);
+  let revision = Number(unpacked.body.revision);
   const expectedRows = (
     await pool.query<{ id: string; position: number }>(
       `SELECT id, position FROM expected_items WHERE order_line_id = $1 AND in_scope ORDER BY position ASC`,
@@ -473,8 +483,7 @@ async function receiveAndIdentifyCompareSamples(args: {
   for (let i = 0; i < args.samples.length; i++) {
     const s = args.samples[i];
     const exp = expectedRows[s.expectedPosition ? s.expectedPosition - 1 : i]!;
-    const itemId = randomUUID();
-    const itemCode = `ITM62-${i + 1}-${itemId.slice(0, 5).toUpperCase()}`;
+    const { id: itemId, code: itemCode } = unpacked.body.items[i] as { id: string; code: string };
     await pool.query(
       `UPDATE expected_items SET declared_fields = $2::jsonb WHERE id = $1`,
       [
@@ -488,35 +497,34 @@ async function receiveAndIdentifyCompareSamples(args: {
         }),
       ],
     );
-    await pool.query(
-      `INSERT INTO warehouse_items (
-         id, code, org_id, package_id, location_id, intake_batch_id,
-         service_group_id, identity_state, condition_state, custody_state,
-         received_at, item_kind, actual_attributes, label_readback_required, label_readback_verified_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,'identified','good','stored',now(),'physical_unit',$8::jsonb,true,now())`,
-      [
-        itemId,
-        itemCode,
-        args.orgId,
-        pkgId,
-        locPostId,
-        randomUUID(),
-        args.serviceGroupId,
-        JSON.stringify({
-          supplier_alias: s.supplierAlias,
-          product_name: s.productName,
-          sku_code: s.skuCode,
-          color_label: s.color,
-          size_label: s.size,
-          sku_key: s.skuCode,
-        }),
-      ],
+    const identified = await receiverA.client.fetch(`/staff/packages/${pkgId}/identify`, {
+      revision, mode: "single_item", item_ids: [itemId], expected_item_ids: [exp.id],
+      order_line_id: args.orderLineId, service_group_id: args.serviceGroupId,
+      observed_attributes: {
+        supplier_alias: s.supplierAlias, product_name: s.productName, sku_code: s.skuCode,
+        color_label: s.color, size_label: s.size, sku_key: s.skuCode,
+      },
+      require_label_readback: true,
+    }, "POST", 200);
+    assert.equal(identified.body.order_id, args.orderId);
+    assert.deepEqual(identified.body.item_ids, [itemId]);
+    const verified = await receiverA.client.fetch("/staff/labels/verify", {
+      expected_code: itemCode, scanned_code: itemCode,
+    });
+    assert.equal(verified.body.verified, true);
+    assert.equal(verified.body.target_id, itemId);
+    const proof = await pool.query(
+      `SELECT p.revision FROM warehouse_items w
+       JOIN packages p ON p.id=w.package_id AND p.org_id=w.org_id
+       JOIN order_line_item_links a ON a.item_id=w.id AND a.org_id=w.org_id AND a.unlinked_at IS NULL
+       WHERE w.id=$1 AND p.id=$2 AND a.expected_item_id=$3 AND a.order_line_id=$4
+         AND w.identified_by=$5 AND w.label_readback_verified_by=$5 AND w.label_readback_required
+         AND p.received_at<=w.received_at AND w.received_at<=w.identified_at
+         AND w.identified_at<=w.label_readback_verified_at AND w.label_readback_verified_at<=statement_timestamp()`,
+      [itemId, pkgId, exp.id, args.orderLineId, receiverA.userId],
     );
-    await pool.query(
-      `INSERT INTO order_line_item_links (id, org_id, order_line_id, expected_item_id, item_id, linked_at)
-       VALUES ($1,$2,$3,$4,$5,now())`,
-      [randomUUID(), args.orgId, args.orderLineId, exp.id, itemId],
-    );
+    assert.equal(proof.rowCount, 1, "Each member needs ordered receipt, identity and readback on its own position");
+    revision = Number(proof.rows[0].revision);
     const photoId = randomUUID();
     await pool.query(
       `INSERT INTO media_assets (id, org_id, order_id, item_id, kind, object_key, mime, size_bytes, sha256, status, uploaded_by)
@@ -598,7 +606,31 @@ test("T62-1 (32-F): Complete 3-sample compare E2E lifecycle -> delivery -> QR ve
   const allItemIds = [...recvFirst2.itemIds, ...recv3rd.itemIds];
   const allItemCodes = [...recvFirst2.itemCodes, ...recv3rd.itemCodes];
 
-  const { taskId } = await compileCompareTask(cmp3.orderId, cmp3.lineId, cmp3.serviceGroupId, allItemIds);
+  const { taskId } = await compileCompareTask(cmp3.orderId, cmp3.lineId, cmp3.serviceGroupId, allItemIds,
+    async (planId, compileKey) => {
+      // Reproduce the historical incomplete record after locking. Preserve the exact
+      // database timestamp (including microseconds) from the authenticated identification.
+      const member = recv3rd.itemIds[0]!;
+      const { rows: [proof] } = await pool.query(
+        "SELECT identified_at::text AS stamp FROM warehouse_items WHERE id=$1 AND identified_by=$2",
+        [member, receiverA.userId],
+      );
+      assert(proof?.stamp);
+      await pool.query("UPDATE warehouse_items SET identified_at=NULL WHERE id=$1", [member]);
+      try {
+        const failed = await receiverA.client.fetch(`/staff/sampling-plans/${planId}/compile`, {}, "POST", 409, compileKey);
+        assert.equal(failed.body.error.code, "CANDIDATE_NOT_IDENTIFIED");
+        const detail = await receiverA.client.fetch(`/staff/sampling-plans/${planId}`);
+        assert.equal(detail.body.plan.status, "locked");
+        assert.equal(detail.body.compiled_batch, null);
+      } finally {
+        const restored = await pool.query(
+          "UPDATE warehouse_items SET identified_at=$2::timestamptz WHERE id=$1 AND identified_at IS NULL",
+          [member, proof.stamp],
+        );
+        assert.equal(restored.rowCount, 1);
+      }
+    });
 
   // PAGE-H18 comparison desk exposes full member identity + photos
   const deskRes = await inspectorA.client.fetch(`/staff/inspection-tasks/${taskId}/compare`);

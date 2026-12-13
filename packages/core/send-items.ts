@@ -1206,6 +1206,8 @@ export async function updateOrderSendItemsPreferences(db: DB, actor: Actor, orde
      SET allow_partial_batch_inspection = $3,
          batch_delivery_mode = $4,
          tracking_pending_declared = COALESCE($5, tracking_pending_declared),
+         tracking_pending_resolved_at = CASE WHEN tracking_pending_declared AND $5::boolean IS FALSE
+           THEN clock_timestamp() ELSE tracking_pending_resolved_at END,
          customer_shipping_note = CASE WHEN $6::boolean THEN $7 ELSE customer_shipping_note END,
          batch_choice_at = CASE WHEN NOT $9::boolean THEN batch_choice_at WHEN $10::boolean THEN clock_timestamp() END,
          batch_choice_by = CASE WHEN NOT $9::boolean THEN batch_choice_by WHEN $10::boolean THEN $8 END,

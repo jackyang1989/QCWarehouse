@@ -569,6 +569,7 @@ async function createAndPayMatchingCart(
   referenceSampleId: string,
   qty: number,
   locales: Array<"en-US" | "zh-CN"> = ["en-US", "zh-CN"],
+  strategy: "designated_samples" | "full" = "designated_samples",
 ) {
   const cartCreated = await client.fetch("/me/commerce/carts", { ui_locale_at_creation: "en-US" }, "POST", 201);
   const cartId = String(cartCreated.body.cart.id);
@@ -579,7 +580,7 @@ async function createAndPayMatchingCart(
       catalog_product_type_id: tShirtId,
       reference_sample_id: referenceSampleId,
       group_label: `Match-${qty}pcs`,
-      sampling_strategy: "designated_samples",
+      ...(strategy==="full" ? {} : {sampling_strategy:strategy}), // Exercise the actual checkout default.
       expected_inbound_qty: qty,
       purchased_base_inspection_qty: qty,
       preset: "basic",
@@ -614,14 +615,15 @@ async function receiveAndIdentifyIncomingMatchSamples(args: {
   qty: number;
   prefix: string;
   splitDelivery?: boolean;
+  strategy?: "full";
 }) {
   const { rows: expectedRows } = await pool.query<{ id:string; position:number; order_id:string; reference_id:string }>(
     `SELECT e.id,e.position,l.order_id,l.options->>'reference_id' reference_id
        FROM expected_items e JOIN order_lines l ON l.id=e.order_line_id
        JOIN commerce_service_groups g ON g.id=$3 AND g.converted_order_id=l.order_id AND g.org_id=l.org_id
       WHERE l.id=$1 AND l.org_id=$2 AND e.in_scope AND l.options->>'service_group_id'=g.id::text
-        AND g.service_type='reference_match' AND g.sampling_strategy='designated_samples'
-      ORDER BY e.position`, [args.orderLineId,args.orgId,args.serviceGroupId],
+        AND g.service_type='reference_match' AND g.sampling_strategy=$4
+      ORDER BY e.position`, [args.orderLineId,args.orgId,args.serviceGroupId,args.strategy ?? 'designated_samples'],
   );
   assert.equal(expectedRows.length, args.qty);
   assert.equal(args.orgId, custA.orgId);
@@ -1218,6 +1220,69 @@ test("T64-3 (T109): Active reservation blocks replace/retire/retrieve with 409 B
     )
   ).rows[0]!;
   assert.equal(v1Fv.facts.golden_benchmark.locked_benchmarks[0]!.version, 1);
+
+  // A replacement starts its own item-local reference at 1. It must be quoted,
+  // paid and compiled against approved benchmark version 2, never "fixed" by
+  // changing the reference revision or rewriting either historical artifact.
+  const v2Id = String(replOk.body.replacement_candidate.id);
+  await reviewerA.client.fetch(`/staff/golden-samples/${v2Id}/qa-approve`, {}, "POST", 200);
+  await whAdminA.client.fetch("/staff/golden-samples/seal", {
+    benchmark_id:v2Id, vault_location_id:locVaultId,
+    seal_code:`GS64-V2-${v2Id.slice(0,8)}`, seal_photo_media_id:replFix.mediaId,
+  });
+  const {body:custody} = await custA.client.fetch(`/me/golden-samples/${v2Id}/contracts`, {
+    term_days:90, size_tier:"standard", auto_renew:false,
+  }, "POST", 201);
+  await settleStatementViaServerHook(custA, String(custody.billing_statement.id), Number(custody.contract.total_fee_cents));
+  const {body:v2Detail} = await custA.client.fetch(`/me/golden-samples/${v2Id}`);
+  assert.equal(v2Detail.benchmark.state,"active");
+  const v2Ref = String(v2Detail.benchmark.reference_sample_id);
+  assert.notEqual(v2Ref,b3.referenceSampleId);
+  const knownArchive = {category_slug:"apparel",chest_width:52.5,item_code:replFix.itemCode,
+    item_id:replFix.itemId,supersedes_benchmark_id:b3.benchmarkId};
+  const expectedHash = sha256(JSON.stringify(knownArchive));
+  const {rows:mirrors} = await pool.query(`SELECT r.revision,r.authorization_snapshot->'version' AS mirrored,
+      r.authorization_snapshot->>'benchmark_id' AS benchmark_id,r.archived_measurement_spec_hash AS mirror_hash,
+      b.version,b.measurement_snapshot,b.archived_measurement_spec_hash AS archive_hash,b.qa_approved_by,b.sealed_by
+    FROM reference_samples r JOIN golden_sample_benchmarks b
+      ON b.reference_sample_id=r.id AND b.item_id=r.item_id AND b.org_id=r.org_id
+    WHERE r.id=$1 AND b.id=$2 AND b.supersedes_benchmark_id=$3 AND b.qa_approved_by<>b.proposed_by
+      AND b.state='active' AND b.custody_receivable_settled AND b.custody_contract_id=$4`,
+    [v2Ref,v2Id,b3.benchmarkId,custody.contract.id]);
+  assert.deepEqual(mirrors,[{revision:1,mirrored:2,benchmark_id:v2Id,mirror_hash:expectedHash,version:2,
+    measurement_snapshot:knownArchive,archive_hash:expectedHash,qa_approved_by:reviewerA.userId,sealed_by:whAdminA.userId}]);
+  const {body:available} = await custA.client.fetch("/me/commerce/golden-samples?category_slug=apparel");
+  const callable = available.callable_samples as Array<{reference_sample_id:string;version:number}>;
+  assert.equal(callable.find(row=>row.reference_sample_id===v2Ref)?.version,2);
+  assert(!callable.some(row=>row.reference_sample_id===b3.referenceSampleId));
+
+  const nextOrder = await createAndPayMatchingCart(custA.client,v2Ref,1,["en-US"],"full");
+  assert.equal(nextOrder.lockedBenchmarkVersion,2);
+  const v2Units = await receiveAndIdentifyIncomingMatchSamples({
+    orgId:custA.orgId,orderLineId:nextOrder.lineId,serviceGroupId:nextOrder.serviceGroupId,qty:1,prefix:"T3V2",strategy:"full",
+  });
+  const {body:nextLock} = await receiverA.client.fetch("/staff/sampling-plans/lock",{
+    order_id:nextOrder.orderId,order_line_id:nextOrder.lineId,service_group_id:nextOrder.serviceGroupId,selection_method:"full",
+  },"POST",201);
+  const {body:nextBatch} = await receiverA.client.fetch(`/staff/sampling-plans/${nextLock.plan.id}/compile`,{},"POST",200);
+  assert.equal(nextBatch.tasks.length,1);
+  const {rows:compiledV2} = await pool.query(`SELECT r.revision,g.locked_benchmark_version,a.item_id,t.id
+    FROM commerce_service_groups g JOIN reference_samples r ON r.id=g.reference_sample_id
+    JOIN reference_reservations rr ON rr.reference_id=r.id AND rr.released_at IS NULL
+    JOIN inspection_groups ig ON ig.id=rr.group_id AND ig.reference_id=r.id AND ig.purpose='reference_match'
+    JOIN inspection_tasks t ON t.group_id=ig.id AND t.order_line_id=ig.order_line_id
+    JOIN group_members m ON m.group_id=ig.id AND m.order_line_id=ig.order_line_id
+    JOIN order_line_item_links a ON a.id=m.assignment_id AND a.order_line_id=ig.order_line_id AND a.unlinked_at IS NULL
+    WHERE g.id=$1 AND g.converted_order_id=$2 AND r.id=$3 AND ig.order_line_id=$4 AND t.compiled_batch_id=$5`,
+    [nextOrder.serviceGroupId,nextOrder.orderId,v2Ref,nextOrder.lineId,nextBatch.compiled_batch.id]);
+  assert.deepEqual(compiledV2,[{revision:1,locked_benchmark_version:2,item_id:v2Units.itemIds[0],id:nextBatch.tasks[0].id}]);
+  const original = await pool.query(`SELECT g.locked_benchmark_version,f.facts
+    FROM commerce_service_groups g JOIN report_fact_versions f ON f.business_report_id=$2
+    WHERE g.id=$1 AND g.reference_sample_id=$3 ORDER BY f.fact_version DESC LIMIT 1`,
+    [ord.serviceGroupId,brId,b3.referenceSampleId]);
+  assert.deepEqual(original.rows,[{locked_benchmark_version:1,facts:v1Fv.facts}]);
+  const originalPdf = await inspectorA.client.fetchRaw(`/staff/reports/render-artifacts/${pdfArtId}/download`);
+  assert.equal(sha256(originalPdf.buffer),shaBefore);
 });
 
 // ============================================================================
@@ -1563,4 +1628,76 @@ test("T64-7: matching reinspection by UUID revises the measured member against t
     assert(html.includes(original.benchmark.benchmarkCode) && html.includes(original.itemCodes[2]));
     assert(html.includes("+1 cm") && !html.includes("+1.5 cm"));
   }
+});
+
+test("T64-8: default full receipt keeps its exact READY group and one reservation on compile, never lending it to another order",async()=>{
+  const benchmark = await createActivePaidBenchmark(custA,{codePrefix:"G64FULL"});
+  // Both orders are bought before the first one reaches the warehouse.
+  const full = await createAndPayMatchingCart(custA.client,benchmark.referenceSampleId,2,["en-US"],"full");
+  const other = await createAndPayMatchingCart(custA.client,benchmark.referenceSampleId,1,["en-US"]);
+  const contender = await receiveAndIdentifyIncomingMatchSamples({
+    orgId:custA.orgId,orderLineId:other.lineId,serviceGroupId:other.serviceGroupId,qty:1,prefix:"OTHER",
+  });
+  const {body:otherLock} = await receiverA.client.fetch("/staff/sampling-plans/lock",{
+    order_id:other.orderId,order_line_id:other.lineId,service_group_id:other.serviceGroupId,
+    selection_method:"designated_samples",designated_item_ids:contender.itemIds,
+  },"POST",201);
+  const arrived = await receiveAndIdentifyIncomingMatchSamples({
+    orgId:custA.orgId,orderLineId:full.lineId,serviceGroupId:full.serviceGroupId,qty:2,prefix:"FULL",strategy:"full",
+  });
+  const state = async () => {
+    const {rows} = await pool.query(`SELECT r.id AS hold,r.reserved_at,r.released_at,g.id AS group_id,
+        t.id AS task_id,t.state,t.assignee_id,t.revision,t.sampling_plan_version_id,t.compiled_batch_id,
+        (SELECT array_agg(a.item_id ORDER BY e.position) FROM group_members m
+          JOIN order_line_item_links a ON a.id=m.assignment_id AND a.order_line_id=m.order_line_id AND a.unlinked_at IS NULL
+          JOIN expected_items e ON e.id=a.expected_item_id AND e.in_scope
+          WHERE m.group_id=g.id AND m.order_line_id=g.order_line_id) AS members,
+        (SELECT count(*)::int FROM reference_reservations WHERE reference_id=$1) AS reservations,
+        (SELECT count(*)::int FROM inspection_tasks WHERE order_line_id=$2) AS tasks,
+        (SELECT count(*)::int FROM dispatch_work_items WHERE inspection_task_id=t.id) AS work_items
+      FROM reference_reservations r JOIN inspection_groups g ON g.id=r.group_id AND g.reference_id=r.reference_id
+      JOIN inspection_tasks t ON t.group_id=g.id AND t.order_line_id=g.order_line_id
+      WHERE r.reference_id=$1 AND g.order_line_id=$2 AND g.purpose='reference_match'`,
+      [benchmark.referenceSampleId,full.lineId]);
+    assert.equal(rows.length,1);
+    const row=rows[0]!;
+    assert.equal(row.reservations,1);
+    assert.equal(row.released_at,null);
+    assert.equal(row.tasks,1);
+    assert.equal(row.state,"READY");
+    assert.equal(row.assignee_id,null);
+    assert.deepEqual(row.members,arrived.itemIds);
+    return row;
+  };
+  const before = await state();
+  assert.equal(before.revision,1);
+  assert.equal(before.compiled_batch_id,null);
+  assert.equal(before.sampling_plan_version_id,null);
+  assert.equal(before.work_items,0);
+  const denyOther = async () => {
+    const {body:denied} = await receiverA.client.fetch(
+      `/staff/sampling-plans/${otherLock.plan.id}/compile`,{},"POST",409);
+    assert.equal(denied.error.code,"BENCHMARK_IN_USE");
+    const {body:untouched} = await receiverA.client.fetch(`/staff/sampling-plans/${otherLock.plan.id}`);
+    assert.equal(untouched.plan.status,"locked");
+    assert.equal(untouched.compiled_batch,null);
+    assert.deepEqual(untouched.tasks,[]);
+  };
+  await denyOther();
+  assert.deepEqual(await state(),before);
+  const {body:locked} = await receiverA.client.fetch("/staff/sampling-plans/lock",{
+    order_id:full.orderId,order_line_id:full.lineId,service_group_id:full.serviceGroupId,selection_method:"full",
+  },"POST",201);
+  assert.equal(locked.plan.selected_qty,2);
+  const compile = async () => (await receiverA.client.fetch(`/staff/sampling-plans/${locked.plan.id}/compile`,{},"POST",200)).body;
+  const compiled = await compile();
+  assert.deepEqual(compiled.tasks.map((t:{id:string})=>t.id),[before.task_id]);
+  assert.equal(compiled.compiled_batch.compiled_qty,2);
+  assert.equal(compiled.compiled_batch.is_partial_batch,false);
+  const after = await state();
+  assert.deepEqual(after,{...before,revision:before.revision+1,sampling_plan_version_id:locked.plan.id,
+    compiled_batch_id:compiled.compiled_batch.id,work_items:1});
+  assert.equal((await compile()).compiled_batch.id,compiled.compiled_batch.id);
+  await denyOther();
+  assert.deepEqual(await state(),after);
 });

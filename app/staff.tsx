@@ -7,6 +7,8 @@ import { Action, checked, CodeButton, DateInput, DefectAnnotator, type DefectAnn
 import { switchDemoPortal } from "./chrome";
 import { InspectionReportActions } from "./report-facts-panel";
 import { useLocale } from "./i18n-client";
+import { t } from "../packages/core/i18n/messages";
+import { ParcelUnpackControls } from "./warehouse-receiving";
 import { staffAccess } from "../packages/core/staff-access";
 import { staffTabs } from "../packages/core/portal-routes";
 import {
@@ -224,7 +226,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
   const m=data.metrics??{};
   const intakeMetrics:[string,string,number,string][]=[
     ["/wh/logistics",copy("Awaiting warehouse receipt","签收未实收"),Number(m.delivered_unreceived_count??0),"承运商妥投待扫码入库"],
-    ["/wh/intake#intake-unpack",copy("Awaiting unpacking","待拆包包裹"),Number(m.unpacked_pending_count??0),"已核收待逐件建档"],
+    ["/wh/intake#intake-unpack",copy("Unpacking pending or in progress","待拆包 / 拆包中"),Number(m.unpacked_pending_count??0),copy("Received, full count not yet confirmed","已实收，尚未完成整包清点")],
     ["/wh/packages",copy("Unclaimed parcels","无主待认领"),Number(m.unmatched_parcel_count??0),"缺专属收件码或未绑定"],
     ["/wh/samples",copy("Awaiting identification","待核身绑定"),Number(m.pending_id_count??0),"在库待绑定订单/SKU"],
     ["/wh/storage",copy("Samples awaiting storage","待封存留样"),Number(m.pending_reference_count??0),"待移入专柜/盘点 ("+Number(m.active_stocktakes_count??0)+"进行中)"],
@@ -327,7 +329,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
 
   const pkgQuery=pkgSearch.trim().toLowerCase();
   const filteredPackages=(data.packages??[]).filter((p:Row)=>{
-    if(pkgTab==="unpacked" && Number(p.logged_item_count??p.received_quantity??0)>0) return false;
+    if(pkgTab==="unpacked" && (!["checked_in","unmatched"].includes(p.state) || !["pending","in_progress"].includes(p.unpack_status))) return false;
     if(pkgTab==="unmatched" && p.state!=="unmatched") return false;
     if(pkgTab==="quarantined" && p.state!=="quarantined") return false;
     if(pkgTab==="checked_in" && p.state!=="checked_in") return false;
@@ -588,25 +590,32 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
             <span className="small muted">第 {safePkgItemPage} / {pkgItemTotalPages} 页</span>
             <button type="button" className="button sm" disabled={safePkgItemPage>=pkgItemTotalPages} onClick={()=>setPkgItemPage(p=>Math.min(pkgItemTotalPages,p+1))}>下一页</button>
           </div>}
-          {canIntakeWrite&&selectedPackage.parcel.state!=="quarantined"&&<Form key={packageId} label="逐件建档（自动生成无歧义 6 位 Base32 样品码）" run={async f=>{
-            const n=Number(text(f,"quantity"));
-            const parentId=text(f,"component_of");
-            if(!Number.isInteger(n) || n<1 || n>100)throw new Error("请填写实际件数。");
-            const items=Array.from({length:n},()=>({
-              code:generateRandomSampleCode(),
-              location_id:text(f,"location"),
-              ...(parentId?{component_of:parentId}:{}),
-            }));
-            await request("/staff/packages/"+selectedPackage.parcel.id+"/items","POST",{revision:selectedPackage.parcel.revision,items});
-            packageDetail.reload();reload();
-          }}>
-            <div className="fields three">
-              <Field name="quantity" label="本次新增实物件数" type="number" min={1} max={100} value={1}/>
-              <Select name="location" label="目标库位（系统自动校验分区用途）" choices={locations}/>
-              <Select name="component_of" label="套装主件（登记子组件时选择，主件留空）" required={false}
-                choices={selectedPackage.items.filter((i:Row)=>!i.parent_item_id).map((i:Row)=>({id:i.id,label:i.code}))}/>
-            </div>
-          </Form>}
+          {canIntakeWrite&&!packageDetail.error&&!packageDetail.refreshing&&<ParcelUnpackControls
+            key={`${packageId}:${selectedPackage.parcel.revision}`}
+            parcel={selectedPackage.parcel}
+            items={selectedPackage.items}
+            reloadAction={()=>{packageDetail.reload();reload();}}
+          >
+            <Form label={t(locale,"unpack.add")} run={async f=>{
+              const n=Number(text(f,"quantity"));
+              const parentId=text(f,"component_of");
+              if(!Number.isInteger(n) || n<1 || n>100)throw new Error(t(locale,"unpack.qtyInvalid"));
+              const items=Array.from({length:n},()=>({
+                code:generateRandomSampleCode(),
+                location_id:text(f,"location"),
+                ...(parentId?{component_of:parentId}:{}),
+              }));
+              await request("/staff/packages/"+selectedPackage.parcel.id+"/items","POST",{revision:selectedPackage.parcel.revision,items});
+              packageDetail.reload();reload();
+            }}>
+              <div className="fields three">
+                <Field name="quantity" label={t(locale,"unpack.qty")} type="number" min={1} max={100} value={1}/>
+                <Select name="location" label={t(locale,"unpack.location")} choices={locations}/>
+                <Select name="component_of" label={t(locale,"unpack.parent")} required={false}
+                  choices={selectedPackage.items.filter((i:Row)=>!i.parent_item_id).map((i:Row)=>({id:i.id,label:i.code}))}/>
+              </div>
+            </Form>
+          </ParcelUnpackControls>}
           {canPrintLabels&&selectedPackage.items.length>0&&<div className="card" style={{marginTop:12}}>
             <h3 style={{marginTop:0}}>同屏批量打印本包样品标签与独立扫码回读 ({selectedPackage.items.length} 件)</h3>
             <Form inline label="批量生成本包样品条码标签" run={async f=>{
@@ -711,7 +720,7 @@ export function WarehouseDesk({path,actor,demo=false}:{path:string;actor:Row;dem
           <div className="actions" aria-label="包裹状态筛选">
             {([
               ["all","全部"],
-              ["unpacked","待拆包建档"],
+              ["unpacked",copy("Unpacking pending or in progress","待拆包 / 拆包中")],
               ["unmatched","无主待认领"],
               ["quarantined","已隔离"],
               ["checked_in","已实收"],

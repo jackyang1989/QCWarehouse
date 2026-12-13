@@ -176,6 +176,7 @@ async function confirmTestBatchChoice(orderId: string, mode: "independent_first"
     confirm_batch_choice:true,expected_batch_choice_revision:before.preferences.batch_choice_revision,
   });
   assert.equal(updated.batch_choice,mode);
+  return updated;
 }
 
 async function checkInUnpackAndIdentify(params: {
@@ -722,16 +723,19 @@ test("T43-2 (WH-01): Three-supplier partial arrival compiles independent Supplie
   assert.equal(unstarted.body.plan.status,"locked");
   assert.equal(unstarted.body.compiled_batch,null);
   assert.equal((await pool.query("SELECT state FROM orders WHERE id=$1",[orderId])).rows[0]!.state,"awaiting_samples");
-  await confirmTestBatchChoice(orderId,"independent_first");
+  const granted = await confirmTestBatchChoice(orderId,"independent_first");
   const compSupA = await receiverA.fetch(compileSupA,{}, "POST", 200,compileKey);
   assert.equal(compSupA.body.compiled_batch.is_partial_batch, true);
   assert.equal(compSupA.body.tasks.length, 4);
   assert.equal(compSupA.body.compiled_batch.batch_sla_days, 3);
+  assert.equal(compSupA.body.compiled_batch.batch_sla_started_at, granted.batch_choice_at,
+    "The earlier locked batch starts on the customer's actual authorization, not on the compile request.");
 
   // Order transitioned to queued for Supplier A batch while remaining partial-open for Supplier B & Compare 3rd sample
-  const ordMid = (await pool.query(`SELECT state,samples_ready_at FROM orders WHERE id = $1`, [orderId])).rows[0]!;
+  const ordMid = (await pool.query(`SELECT state,samples_ready_at,sla_due_at FROM orders WHERE id = $1`, [orderId])).rows[0]!;
   assert.equal(ordMid.state, "queued");
   assert.equal(ordMid.samples_ready_at, null, "One independently queued batch is not an all-samples receipt.");
+  assert.equal(ordMid.sla_due_at,null,"An independent first batch cannot make an order-wide deadline.");
   const {body:initialReceiptView} = await customerAClient.fetch(`/orders/${orderId}`);
   assert.equal(initialReceiptView.samples_ready_confirmed_at, null);
   assert(initialReceiptView.expected_lines_summary.outstanding_units_total > 0);
@@ -753,6 +757,11 @@ test("T43-2 (WH-01): Three-supplier partial arrival compiles independent Supplie
   );
   assert.equal(cmpIncompleteErr.body.error.code, "COMPARE_GROUP_INCOMPLETE");
 
+  // An additional carton remains declared in transit even after all purchased
+  // positions have been recognized. Independent consent does not waive this
+  // gate for the comparison batch.
+  const preferences = `/orders/${orderId}/send-items/preferences`;
+  await customerAClient.fetch(preferences, {tracking_pending_declared:true}, "POST", 200);
   // Late arrival: Supplier B (4/4) & 3rd Compare sample (1/3 -> 3/3) while order is ALREADY 'queued'
   await checkInUnpackAndIdentify({
     custClient: customerAClient,
@@ -816,7 +825,22 @@ test("T43-2 (WH-01): Three-supplier partial arrival compiles independent Supplie
     "POST",
     201,
   );
-  const compCmp = await receiverA.fetch(`/staff/sampling-plans/${lockCmp.body.plan.id}/compile`, {}, "POST", 200);
+  const compCmpRoute = `/staff/sampling-plans/${lockCmp.body.plan.id}/compile`;
+  const cmpKey = randomUUID();
+  const waitingForCarton=await receiverA.fetch(compCmpRoute, {}, "POST", 409, cmpKey);
+  assert.equal(waitingForCarton.body.error.code, "ORDER_GATE_UNSATISFIED");
+  assert.equal((await receiverA.fetch(`/staff/sampling-plans/${lockCmp.body.plan.id}`)).body.compiled_batch, null);
+  await customerAClient.fetch(preferences, {tracking_pending_declared:false}, "POST", 200);
+  const clearance = async () => (await pool.query<{tracking_pending_resolved_at:Date}>(`
+    SELECT tracking_pending_resolved_at FROM order_send_items_configs
+    WHERE order_id=$1 AND org_id=$2`,[orderId,custAOrgId])).rows[0]!.tracking_pending_resolved_at.toISOString();
+  const clearedAt = await clearance();
+  assert(Date.parse(clearedAt) >= Date.parse(verifiedStamp));
+  await customerAClient.fetch(preferences, {tracking_pending_declared:false,customer_shipping_note:"No other cartons in transit"}, "POST", 200);
+  assert.equal(await clearance(), clearedAt, "A repeated clear or note edit cannot postpone a verified gate.");
+  const compCmp = await receiverA.fetch(compCmpRoute, {}, "POST", 200, cmpKey);
+  assert.equal(compCmp.body.compiled_batch.batch_sla_started_at, clearedAt,
+    "A fully received comparison batch starts at the later verified tracking clearance.");
   assert.equal(compCmp.body.compiled_batch.compiled_qty, 3);
   assert.equal(compCmp.body.compiled_batch.batch_sla_days, 4);
   assert.equal(compCmp.body.tasks.length, 1);
@@ -824,6 +848,11 @@ test("T43-2 (WH-01): Three-supplier partial arrival compiles independent Supplie
   assert.equal((await pool.query("SELECT sampled_receipt_verified_at FROM orders WHERE id=$1", [orderId]))
     .rows[0]!.sampled_receipt_verified_at?.toISOString(), verifiedStamp,
     "Compiling the late batch cannot reset an evidenced all-samples receipt.");
+  const orderDue=(await pool.query("SELECT sla_due_at FROM orders WHERE id=$1",[orderId])).rows[0]!.sla_due_at;
+  assert.equal(orderDue.toISOString(),
+    [compSupA,compSupB,compCmp].map(x=>x.body.compiled_batch.batch_sla_due_at).sort().at(-1));
+  await assert.rejects(() => pool.query("UPDATE compiled_task_batches SET batch_sla_started_at=NULL WHERE id=$1",
+    [compSupA.body.compiled_batch.id]),{code:"55000"});
 });
 
 test("T43-7 (T13 / T31): compiler keeps different frozen same-service terms and never borrows a missing line's deadline", async () => {
@@ -834,8 +863,8 @@ test("T43-7 (T13 / T31): compiler keeps different frozen same-service terms and 
     order_line_id, offer_id: inspectionOfferId, template_version_id: templateVersionId, quantity: 1, business_days,
   });
   await pool.query(
-    `INSERT INTO orders (id, public_no, org_id, created_by, state, paid_at, submission_snapshot)
-     VALUES ($1,$2,$3,$4,'awaiting_samples',now(),$5::jsonb)`,
+    `INSERT INTO orders (id, public_no, org_id, created_by, state, paid_at, submission_snapshot,sla_due_at)
+     VALUES ($1,$2,$3,$4,'awaiting_samples',now(),$5::jsonb,statement_timestamp()+interval '8 days')`,
     [orderId, publicNo, custAOrgId, custAUserId,
       JSON.stringify({ lines: [frozen(second, 2), frozen(first, 7)] })],
   );

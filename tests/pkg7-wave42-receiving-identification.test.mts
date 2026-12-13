@@ -1173,6 +1173,10 @@ test("T42-6: Audit P1 regression locks (cross-org extra order_id, readback reset
     201,
   );
   assert.equal(pkgBRes.body.warehouse_id, whBId, "Warehouse B check-in without location_id must bind whBId");
+  const {rows:[localBin]}=await pool.query(`SELECT p.location_id,sl.warehouse_id FROM packages p
+    LEFT JOIN storage_locations sl ON sl.id=p.location_id WHERE p.id=$1`,[pkgBRes.body.id]);
+  assert(localBin?.location_id===null || localBin?.warehouse_id===whBId,
+    "An unassigned unmatched parcel must not claim Warehouse A's open bin.");
 
   // 2) Cross-org order_id MUST fail 404 in uncommissioned_extra + pending item readback blocked 409 + unassign/reprint reset readback
   const trackA1 = `YTO42REG1${Date.now().toString().slice(-6)}`;
@@ -1438,4 +1442,241 @@ test("T42-6: Audit P1 regression locks (cross-org extra order_id, readback reset
   ).rows;
   assert.equal(openBlocks.length, 1);
   assert.equal(openBlocks[0]!.object_key, `wrong_item:${wrong2.body.batch_id}`);
+});
+
+async function lateTestParcel(args:{orderId?:string;late?:boolean;legacy?:Client}={}) {
+  const tracking_no="YT42"+randomUUID().replaceAll("-","").slice(0,14).toUpperCase();
+  const {body:advice}=await customerAClient.fetch("/me/parcels",{
+    tracking_no,address_id:warehouseAddressId,carrier_code:carrierCode,order_ids:args.orderId?[args.orderId]:[],
+    ...(args.late?{late_comparison_order_id:args.orderId}:{}),
+  },"POST",201);
+  const receiver=args.legacy??receiverA;
+  const outer_media_ids=[await receiver.uploadPhoto("intake_outer")];
+  if(args.legacy) {
+    const {rows:[bin]}=await pool.query("select id from storage_locations where code='R-01' and warehouse_id is null");
+    assert(bin);
+    return (await receiver.fetch("/staff/intake/check-in",{
+      tracking_no,advice_id:advice.id,carrier_code:carrierCode,outer_media_ids,location_id:bin.id,
+    },"POST",201)).body;
+  }
+  return (await receiver.fetch("/staff/receiving/check-in",{
+    tracking_no,carrier_code:carrierCode,outer_media_ids,warehouse_id:whAId,
+    location_id:args.late?locQuarAId:locRecAId,
+  },"POST",201)).body;
+}
+
+async function intakeEvidence(id:string) {
+  const {rows:[facts]}=await pool.query(`select p.state,p.revision,p.received_quantity,p.unpack_status,
+    p.location_id,p.warehouse_id,
+    (select count(*)::int from warehouse_items w where w.package_id=p.id) units,
+    (select count(*)::int from audit_events a where a.entity_type='packages' and a.entity_id=p.id) audits,
+    (select count(*)::int from storage_events se where se.package_id=p.id or se.item_id in
+      (select w.id from warehouse_items w where w.package_id=p.id)) moves
+    from packages p where p.id=$1`,[id]);
+  return facts;
+}
+
+function oldIntakeItem(location_id:string) {
+  return {location_id,code:"S-"+randomUUID().slice(0,8).toUpperCase()};
+}
+
+test("T42-8: the manual unpack desk preserves warehouse scope, stock and an unscoped historical receipt",async()=>{
+  const multi=(await createStaffAccount("warehouse_admin","w42-both",[whAId,whBId])).client;
+  const pkg=await lateTestParcel();
+  const path=`/staff/packages/${pkg.id}/items`;
+  const before=await intakeEvidence(pkg.id);
+  assert.equal(before.warehouse_id,whAId);
+  const local=oldIntakeItem(locPostAId),other=oldIntakeItem(locRecBId);
+  const localRequest={revision:pkg.revision,items:[local]};
+  const mixed={revision:pkg.revision,items:[local,other]};
+  const outside=await receiverB.fetch(path,{revision:pkg.revision,items:[other]},"POST",403);
+  assert.equal(outside.body.error.code,"WAREHOUSE_SCOPE_DENIED");
+  const wrongBin=await receiverA.fetch(path,mixed,"POST",403);
+  assert.equal(wrongBin.body.error.code,"WAREHOUSE_SCOPE_DENIED");
+  const mismatch=await multi.fetch(path,mixed,"POST",422);
+  assert.equal(mismatch.body.error.code,"WAREHOUSE_LOCATION_MISMATCH");
+  await supportClient.fetch(path,localRequest,"POST",403);
+  assert.deepEqual(await intakeEvidence(pkg.id),before);
+  const key=randomUUID();
+  const {body:saved}=await receiverA.fetch(path,localRequest,"POST",201,key);
+  assert.equal(saved.item_ids.length,1);
+  assert.equal(saved.revision,pkg.revision+1);
+  assert.deepEqual((await receiverA.fetch(path,localRequest,"POST",201,key)).body,saved);
+  assert.deepEqual(await intakeEvidence(pkg.id),{...before,units:1,received_quantity:1,
+    revision:pkg.revision+1,unpack_status:"in_progress",audits:before.audits+1,moves:before.moves+1});
+
+  // Migration 050 deliberately left parcels without an attributable warehouse
+  // unbound. A scoped role cannot claim them just by choosing a local bin.
+  const legacy=(await createStaffAccount("receiver","w42-legacy",null)).client;
+  const archived=await lateTestParcel({legacy});
+  const archivedPath=`/staff/packages/${archived.id}/items`;
+  const oldFacts=await intakeEvidence(archived.id);
+  assert.equal(oldFacts.warehouse_id,null);
+  const noSource=await whAdminA.fetch(archivedPath,{revision:archived.revision,items:[oldIntakeItem(locPostAId)]},"POST",403);
+  assert.equal(noSource.body.error.code,"WAREHOUSE_SCOPE_DENIED");
+  assert.deepEqual(await intakeEvidence(archived.id),oldFacts);
+  const {rows:[oldBin]}=await pool.query("select id from storage_locations where code='S-01' and warehouse_id is null");
+  assert(oldBin);
+  await legacy.fetch(archivedPath,{revision:archived.revision,items:[oldIntakeItem(oldBin.id)]},"POST",201);
+  assert.equal((await intakeEvidence(archived.id)).unpack_status,"in_progress");
+
+  for (const desk of ["/staff/desk","/staff/receiving/workbench"]) {
+    const [same,otherDesk,unrestricted]=await Promise.all([
+      receiverA.fetch(desk),receiverB.fetch(desk),legacy.fetch(desk),
+    ]);
+    assert(same.body.packages.some((p:{id:string})=>p.id===pkg.id));
+    assert(!otherDesk.body.packages.some((p:{id:string})=>p.id===pkg.id));
+    assert(!same.body.packages.some((p:{id:string})=>p.id===archived.id));
+    assert(unrestricted.body.packages.some((p:{id:string})=>p.id===archived.id));
+    assert(!otherDesk.body.locations.some((row:{id:string})=>row.id===locPostAId));
+  }
+  await receiverB.fetch(`/staff/packages/${pkg.id}`,undefined,"GET",403);
+  await receiverB.fetch(`/staff/packages/${pkg.id}/identify`,undefined,"GET",403);
+  const deskB=await receiverB.fetch("/staff/desk");
+  assert(!deskB.body.items.some((item:{id:string})=>item.id===saved.item_ids[0]));
+
+  // Finishing the existing count does not mint another unit. Both entry
+  // points must reject a fresh mutation, but exact retries remain readable.
+  const modern=`/staff/receiving/packages/${pkg.id}/unpack`;
+  const finish={revision:saved.revision,complete_unpack:true},finishKey=randomUUID();
+  const {body:done}=await receiverA.fetch(modern,finish,"POST",201,finishKey);
+  assert.equal(done.unpack_status,"contents_mapped");
+  assert.equal(done.physical_units_created,0);
+  const finalFacts=async()=>({
+    ...await intakeEvidence(pkg.id),
+    mappedAt:(await pool.query("select contents_mapped_at::text mapped from packages where id=$1",[pkg.id])).rows[0].mapped,
+  });
+  const sealed=await finalFacts();
+  assert(sealed.mappedAt);
+  assert.equal(sealed.units,1);
+  assert.equal(sealed.received_quantity,1);
+  assert.equal(sealed.revision,saved.revision+1);
+  assert.deepEqual((await receiverA.fetch(modern,finish,"POST",201,finishKey)).body,done);
+  assert.deepEqual((await receiverA.fetch(path,localRequest,"POST",201,key)).body,saved);
+  for(const [route,request] of [
+    [modern,{revision:sealed.revision,complete_unpack:true}],
+    [modern,{revision:sealed.revision,batch_units:{quantity:1,location_id:locPostAId}}],
+    [path,{revision:sealed.revision,items:[oldIntakeItem(locPostAId)]}],
+  ] as const) {
+    const refused=await receiverA.fetch(route,request,"POST",409);
+    assert.equal(refused.body.error.code,"UNPACK_ALREADY_COMPLETED");
+  }
+  assert.deepEqual(await finalFacts(),sealed);
+});
+
+test("T42-9: a verified late comparison parcel returns to counting, never to the signed two-item group",async()=>{
+  // An isolated, pre-cart paid order, using the seeded comparison offer.
+  // Acceptance, the two receipts and the late review all use normal commands.
+  const {rows:[offer]}=await pool.query(`select so.id,ot.category_id,ot.template_version_id,
+      (sp.rules->>'package_cents')::int as cents,(sp.rules->>'business_days')::int as days
+    from service_offers so join offer_templates ot on ot.offer_id=so.id
+    join sku_prices sp on sp.offer_id=so.id where so.sku_code='apparel-compare-3' order by sp.version desc limit 1`);
+  assert(offer?.cents>0 && offer.days>0);
+  const orderId=randomUUID(),lineId=randomUUID(),dropped=randomUUID();
+  const publicNo=`QW2612${String(Math.floor(10000+Math.random()*89999))}`;
+  await pool.query(`insert into orders(id,public_no,org_id,created_by,state,paid_at,price_cents,currency,submission_snapshot)
+    values($1,$2,$3,$4,'awaiting_samples',now(),$5,'USD',$6)`,[orderId,publicNo,custAOrgId,custAUserId,
+    offer.cents,{lines:[{order_line_id:lineId,service_code:"compare",quantity:3,amount_cents:offer.cents,business_days:offer.days}]}]);
+  await pool.query(`insert into order_lines(id,order_id,org_id,offer_id,category_id,template_version_id,quantity,options,attributes)
+    values($1,$2,$3,$4,$5,$6,3,'{}','{}')`,[lineId,orderId,custAOrgId,offer.id,offer.category_id,offer.template_version_id]);
+  await pool.query(`insert into expected_items(id,order_line_id,position,declared_fields)
+    values ($1,$4,1,'{}'),($2,$4,2,'{}'),($3,$4,3,'{}')`,[randomUUID(),randomUUID(),dropped,lineId]);
+  const early=await lateTestParcel({orderId});
+  const {body:two}=await receiverA.fetch(`/staff/receiving/packages/${early.id}/unpack`,{
+    revision:early.revision,batch_units:{quantity:2,location_id:locPostAId},complete_unpack:true,
+  },"POST",201);
+  const {body:identified}=await receiverA.fetch(`/staff/packages/${early.id}/identify`,{
+    revision:two.revision,mode:"same_scope_batch",item_ids:two.items.map((i:{id:string})=>i.id),
+    order_line_id:lineId,auto_create_print_job:true,require_label_readback:true,
+  });
+  await receiverA.fetch("/staff/receiving/readback",{
+    print_job_id:identified.print_job.job.id,scanned_codes:two.items.map((i:{code:string})=>i.code),
+  });
+  const {body:converted}=await customerAClient.fetch(`/orders/${orderId}/convert-to-two`,{
+    expected_item_id:dropped,reason:"Complete the comparison using only the two samples already received.",
+  });
+  assert.equal(converted.state,"queued");
+  assert.equal(converted.dropped_expected_item_id,dropped);
+  const signedScope=async()=>(await pool.query(`select o.state,o.submission_snapshot,s.id scope_id,
+      l.quantity,e.in_scope,t.id task,t.state task_state,
+      array(select assignment_id from group_members where group_id=t.group_id order by assignment_id) members
+    from orders o join order_lines l on l.order_id=o.id join expected_items e on e.order_line_id=l.id
+    join scope_revisions s on s.order_id=o.id and s.accepted_at is not null
+    join inspection_tasks t on t.order_line_id=l.id where o.id=$1 and e.id=$2 order by t.id`,[orderId,dropped])).rows;
+  const before=await signedScope();
+  assert.equal(before.length,1);
+  assert.equal(before[0].scope_id,converted.scope_revision_id);
+  assert.equal(before[0].in_scope,false);
+  assert.equal(before[0].quantity,2);
+  assert.equal(before[0].members.length,2);
+
+  const late=await lateTestParcel({orderId,late:true});
+  const held=await intakeEvidence(late.id);
+  assert.equal(held.state,"quarantined");
+  assert.equal(held.unpack_status,"quarantined");
+  const path=`/staff/packages/${late.id}`;
+  const review={revision:late.revision,reason:"Checked the late tracking number and original third position."};
+  const denied=await receiverB.fetch(path+"/late-sample-review",review,"POST",403);
+  assert.equal(denied.body.error.code,"WAREHOUSE_SCOPE_DENIED");
+  assert.deepEqual(await intakeEvidence(late.id),held);
+  const {body:released}=await receiverA.fetch(path+"/late-sample-review",review);
+  const cleared=await intakeEvidence(late.id);
+  assert.equal(cleared.state,"checked_in");
+  assert.equal(cleared.unpack_status,"pending");
+  assert.equal(cleared.units,0);
+  assert.equal(cleared.location_id,locRecAId);
+
+  // Restore ONLY the old status defect in this test database. The ticket,
+  // accepted revision, movement and review audit must remain genuine.
+  const {transaction}=await import("../packages/db");
+  const {verifiedLateUnpackStatus}=await import("../packages/core/intake");
+  const effective=(id:string)=>transaction(db=>verifiedLateUnpackStatus(db,id));
+  const restoreHistoricalFlag=async(id:string,status:"pending"|"in_progress")=>{
+    assert.equal((await pool.query(`update packages set unpack_status='quarantined'
+      where id=$1 and state='checked_in' and unpack_status=$2`,[id,status])).rowCount,1);
+  };
+  await restoreHistoricalFlag(late.id,"pending");
+  assert.equal(await effective(late.id),"pending");
+  const {body:counted}=await receiverA.fetch(path+"/items",{
+    revision:released.revision,items:[oldIntakeItem(locPostAId)],
+  },"POST",201);
+  assert.equal(counted.item_ids.length,1);
+  assert.equal((await intakeEvidence(late.id)).unpack_status,"in_progress");
+  await restoreHistoricalFlag(late.id,"in_progress");
+  assert.equal(await effective(late.id),"in_progress");
+  const {body:finished}=await receiverA.fetch(`/staff/receiving/packages/${late.id}/unpack`,{
+    revision:counted.revision,complete_unpack:true,
+  },"POST",201);
+  assert.equal(finished.physical_units_created,0);
+  assert.equal(finished.unpack_status,"contents_mapped");
+  assert.equal((await intakeEvidence(late.id)).units,1);
+  assert.deepEqual(await signedScope(),before);
+
+  const unrelated=await lateTestParcel();
+  await restoreHistoricalFlag(unrelated.id,"pending");
+  const unchanged=await intakeEvidence(unrelated.id);
+  assert.equal(await effective(unrelated.id),null);
+  const noProof=await receiverA.fetch(`/staff/packages/${unrelated.id}/items`,{
+    revision:unrelated.revision,items:[oldIntakeItem(locPostAId)],
+  },"POST",409);
+  assert.equal(noProof.body.error.code,"PACKAGE_QUARANTINED");
+  assert.deepEqual(await intakeEvidence(unrelated.id),unchanged);
+
+  // Neither the unscoped demo bin nor A's quarantine may stand in for B.
+  const tracking_no="YT42"+randomUUID().replaceAll("-","").slice(0,14).toUpperCase();
+  const {body:advice}=await customerAClient.fetch("/me/parcels",{
+    tracking_no,carrier_code:carrierCode,address_id:warehouseAddressId,order_ids:[orderId],late_comparison_order_id:orderId,
+  },"POST",201);
+  const auto=(client:Client,warehouse_id:string,status:number)=>client.uploadPhoto("intake_outer").then(photo=>
+    client.fetch("/staff/receiving/check-in",{tracking_no,carrier_code:carrierCode,
+      warehouse_id,outer_media_ids:[photo]},"POST",status));
+  const missing=await auto(receiverB,whBId,422);
+  assert.equal(missing.body.error.code,"QUARANTINE_LOCATION_REQUIRED");
+  assert.equal((await pool.query("select id from packages where advice_id=$1",[advice.id])).rowCount,0);
+  const {body:placed}=await auto(receiverA,whAId,201);
+  const quarantined=await intakeEvidence(placed.id);
+  assert.equal(quarantined.state,"quarantined");
+  assert.equal(quarantined.location_id,locQuarAId);
+  assert.equal(quarantined.warehouse_id,whAId);
+  assert.deepEqual(await signedScope(),before);
 });

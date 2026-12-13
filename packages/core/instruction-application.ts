@@ -786,7 +786,8 @@ export async function applyOrderInstructionToTasks(
       SELECT max(t.batch_sla_due_at) FROM inspection_tasks t WHERE t.compiled_batch_id=b.id AND t.state<>'VOID'
     ) WHERE b.id=any($1::uuid[]) AND b.org_id=$2 AND b.order_id=$3`,[batchIds,order.org_id,order.id]);
     await db.query(
-      `UPDATE orders SET sla_due_at = $2, revision = revision + 1 WHERE id = $1`,
+      `UPDATE orders SET sla_due_at = $2, revision = revision + 1
+       WHERE id = $1 AND sla_due_at IS NOT NULL`,
       [order.id, proposed.schedule.proposed_due_at],
     );
   }

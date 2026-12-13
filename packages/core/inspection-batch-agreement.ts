@@ -39,18 +39,18 @@ export function decideInspectionBatchDelivery(facts: BatchDeliveryFacts): Releas
   const depends = facts.service !== "inspection";
   const dependency = actualAt(facts.dependencyReadyAt, facts.observedAt);
   if (depends && dependency === null) return { ready: false, reason: "dependency_incomplete" };
-  if (allArrived !== null) return { ready: true, via: "all_arrived", at: new Date(Math.max(allArrived, dependency ?? allArrived)) };
   const choice = facts.choice;
-  if (facts.contractRequiresAll || choice?.mode === "wait_for_all" || choice?.allowsPartial === false) {
-    return { ready: false, reason: "waiting_for_all" };
-  }
-  if (facts.service !== "inspection") return { ready: false, reason: "waiting_for_all" };
   const authorized = actualAt(choice?.confirmedAt ?? null, facts.observedAt);
-  if (choice?.mode !== "independent_first" || !choice.allowsPartial || !choice.confirmedBy ||
-      !Number.isSafeInteger(choice.revision) || choice.revision < 1 || authorized === null) {
-    return { ready: false, reason: "approval_required" };
+  const mustWait = facts.contractRequiresAll || depends || choice?.mode === "wait_for_all" || choice?.allowsPartial === false;
+  const explicit = !mustWait && choice?.mode === "independent_first" && choice.allowsPartial && choice.confirmedBy &&
+    Number.isSafeInteger(choice.revision) && choice.revision >= 1 && authorized !== null;
+  // The full shipment can arrive while a truly independent batch is already
+  // authorized and locked. Do not retrospectively move its first valid gate.
+  if (explicit && (allArrived === null || authorized < allArrived)) {
+    return { ready: true, via: "customer_authorized_batch", at: new Date(authorized) };
   }
-  return { ready: true, via: "customer_authorized_batch", at: new Date(Math.max(authorized, dependency ?? authorized)) };
+  if (allArrived !== null) return { ready: true, via: "all_arrived", at: new Date(Math.max(allArrived, dependency ?? allArrived)) };
+  return { ready:false, reason:mustWait?"waiting_for_all":"approval_required" };
 }
 
 function readOrderDeliveryTerms(db: DB, orderId: string, orgId: string) {
@@ -63,6 +63,7 @@ function readOrderDeliveryTerms(db: DB, orderId: string, orgId: string) {
     batch_choice_by: string | null;
     pending_cartons: boolean;
     last_check_in: Date | null;
+    pending_resolved_at: Date | null;
     last_bulk_readback: Date | null;
     observed_at: Date;
   }>(db,`SELECT (o.structured_manual_quote_id IS NOT NULL OR EXISTS (
@@ -71,16 +72,22 @@ function readOrderDeliveryTerms(db: DB, orderId: string, orgId: string) {
        )) AS manual_order,
        c.batch_delivery_mode,c.allow_partial_batch_inspection,c.batch_choice_revision,c.batch_choice_at,c.batch_choice_by,
        (COALESCE(c.tracking_pending_declared,false) OR inbound.incomplete OR bulk.incomplete) AS pending_cartons,
-       inbound.last_check_in,bulk.last_bulk_readback,
+       inbound.last_check_in,bulk.last_bulk_readback,c.tracking_pending_resolved_at AS pending_resolved_at,
        statement_timestamp() AS observed_at
      FROM orders o
      LEFT JOIN order_send_items_configs c ON c.order_id=o.id AND c.org_id=o.org_id
      CROSS JOIN LATERAL (
        SELECT COALESCE(bool_or(p.id IS NULL OR p.state NOT IN ('checked_in','stored')
-                OR p.unpack_status IS DISTINCT FROM 'contents_mapped'),false) AS incomplete,
-              max(p.received_at) AS last_check_in
+                OR p.unpack_status IS DISTINCT FROM 'contents_mapped'
+                OR COALESCE(p.contents_mapped_at,prior.completed_at) IS NULL),false) AS incomplete,
+              max(COALESCE(p.contents_mapped_at,prior.completed_at)) AS last_check_in
        FROM advice_orders a
        LEFT JOIN packages p ON p.advice_id=a.advice_id AND p.org_id=a.org_id
+       LEFT JOIN LATERAL (
+         SELECT min(ev.at) AS completed_at FROM audit_events ev
+         WHERE p.contents_mapped_at IS NULL AND ev.entity_type='packages' AND ev.entity_id=p.id
+           AND ev.action='unpack_package_with_components' AND ev.after->>'unpack_status'='contents_mapped'
+       ) prior ON true
        LEFT JOIN tracking_records t ON t.advice_id=a.advice_id AND t.org_id=a.org_id
          AND t.direction='inbound' AND t.closed_at IS NULL
        WHERE a.order_id=o.id AND a.org_id=o.org_id
@@ -209,7 +216,7 @@ export async function readInspectionBatchDelivery(
   orderId: string,
   orgId: string,
   service: BatchDeliveryFacts["service"],
-  dependencyComplete: boolean,
+  dependencyReadyAt: Date | null,
 ) {
   const readTerms = () => readOrderDeliveryTerms(db,orderId,orgId);
   const currentReceiptAt = async (lock: boolean) => await readCurrentSampledReceipt(db,orderId,lock)
@@ -227,15 +234,17 @@ export async function readInspectionBatchDelivery(
   }
   const allArrivedAt = !facts.pending_cartons && currentReceipt
     ? new Date(Math.max(currentReceipt.getTime(),facts.last_check_in?.getTime()??-Infinity,
+      facts.pending_resolved_at?.getTime()??-Infinity,
       facts.last_bulk_readback?.getTime()??-Infinity)) : null;
   const choice = facts.batch_delivery_mode === null
     ? null
     : {mode:facts.batch_delivery_mode, allowsPartial:facts.allow_partial_batch_inspection===true,
       revision:facts.batch_choice_revision??0, confirmedAt:facts.batch_choice_at, confirmedBy:facts.batch_choice_by};
-  return decideInspectionBatchDelivery({
+  const decision=decideInspectionBatchDelivery({
     // Legacy manual quotes have prose terms, not a separately signed per-batch
     // choice. Their waiting condition cannot be removed by a shipping preference.
     contractRequiresAll:facts.manual_order, choice, allArrivedAt, service,
-    dependencyReadyAt:dependencyComplete?facts.observed_at:null, observedAt:facts.observed_at,
+    dependencyReadyAt, observedAt:facts.observed_at,
   });
+  return { ...decision, allArrivedAt };
 }

@@ -7,9 +7,9 @@ import { receiving } from "./auth";
 import { customerEmailDeliveryStatus } from "./email";
 import { eligibleManualQuoteOrderSql, expiredManualInspectionPaymentSql, orderAcceptsSampleAssignmentSql, orderDTO, orderBusinessReportStateSql, orderReceiptForDisplaySql, referenceCategorySql, summarizeExpectedLines, uniqueInboundByPackage } from "./orders";
 import { declaredItemTracking, inboundParcelOrders, inboundShortageConfirmed, orderAttributedParcelItems, orderInboundRegistration, orderShipments } from "./fulfillment-reads";
-import { getIntakeContext, pendingIntakeClaimSql, waybill } from "./intake";
+import { assertIntakeParcelAccess, getIntakeContext, pendingIntakeClaimSql, verifiedLateUnpackStatus, waybill } from "./intake";
 import { scopeSupplementForOrder, scopeSupplementState } from "./scope-payment";
-import { customerItemHandlingHoldSql, incidentAwaitingCustomer, itemHandlingHoldSql, itemQuarantineSql } from "./storage";
+import { customerItemHandlingHoldSql, incidentAwaitingCustomer, itemHandlingHoldSql, itemQuarantineSql, stocktakeScopeSql } from "./storage";
 import { hasStaffAccess, staffAccess } from "./staff-access";
 import { effectiveDispatchCharge, pendingDispatchQuote, pendingStorageQuote, renewableFulfillmentQuote } from "./dispatch";
 import { inspectionPaymentForOrder, isProviderDisputeClosed } from "./payments";
@@ -807,7 +807,8 @@ export async function markAllNotificationsRead(db:DB,actor:Actor) {
 }
 export async function warehousePackage(db:DB,actor:Actor,value:string,byCode=false) {
   role(actor,...staffAccess.intake);
-  const parcel=await one(db,`select p.id,p.code,p.state,p.unpack_status,p.warehouse_id,p.declared_parcel_count,p.weight_purpose,
+  const parcel=await one(db,`select p.id,p.code,p.state,p.unpack_status,
+    p.warehouse_id,p.location_id,p.declared_parcel_count,p.weight_purpose,
     p.revision,p.received_quantity,p.received_at,p.weight_g,
     p.condition_note,p.org_id,sl.code location_code,sl.zone location_zone,
     coalesce(p.outer_condition,substring(p.condition_note from '^\\[outer:([a-z_]+)\\]'),'intact') outer_condition,
@@ -826,6 +827,13 @@ export async function warehousePackage(db:DB,actor:Actor,value:string,byCode=fal
     left join storage_locations sl on sl.id=p.location_id
     left join tracking_records t on t.package_id=p.id and t.direction='inbound' and t.closed_at is null
     where ${byCode?"replace(upper(p.code),'-','')=replace(upper($1),'-','')":"p.id=$1"}`,[value]);
+  await assertIntakeParcelAccess(db,actor,{
+    warehouse_id:typeof parcel.warehouse_id==="string"?parcel.warehouse_id:null,
+    location_id:typeof parcel.location_id==="string"?parcel.location_id:null,
+  });
+  if (parcel.state==="checked_in" && parcel.unpack_status==="quarantined") {
+    parcel.unpack_status=await verifiedLateUnpackStatus(db,String(parcel.id)) ?? parcel.unpack_status;
+  }
   const items=(await db.query(`select w.id,w.code,w.revision,w.parent_item_id,w.intake_batch_id,w.identity_state,w.condition_state,w.custody_state,
     w.item_kind,w.component_role,w.commission_state,w.service_group_id,w.label_readback_required,w.label_readback_verified_at,
     l.code location,l.zone location_zone,o.public_no order_number,e.position expected_position,e.declared_fields,
@@ -1091,42 +1099,67 @@ export async function warehouseDesk(db:DB,actor:Actor) {
   const canReceive=actor.roles.some(r=>["receiver","warehouse_admin","super_admin"].includes(r)),canShip=actor.roles.some(r=>["warehouse_admin","super_admin"].includes(r));
   const canInspect=actor.roles.some(r=>["inspector","reviewer","warehouse_admin","super_admin"].includes(r));
   const canReview=actor.roles.some(r=>["reviewer","warehouse_admin","super_admin"].includes(r));
-  const metrics=await one(db,`select
-    ${canReceive?"(select count(*)::int from tracking_records where closed_at is null and direction='inbound' and transport_state='delivered' and package_id is null)":"0::int"} delivered_unreceived_count,
-    ${canReceive?"(select count(*)::int from packages p where p.state in ('checked_in','unmatched') and coalesce(p.received_quantity,0)=0 and not exists(select 1 from warehouse_items wi where wi.package_id=p.id))":"0::int"} unpacked_pending_count,
-    ${canReceive?"(select count(*)::int from packages where state='unmatched' or org_id is null)":"0::int"} unmatched_parcel_count,
-    ${canReceive?"(select count(*)::int from warehouse_items where custody_state in ('received','stored') and parent_item_id is null and identity_state<>'identified')":"0::int"} pending_id_count,
-    ${canReceive?"(select count(*)::int from packages where state='quarantined')":"0::int"} quarantined_packages_count,
-    ${canReceive?"(select count(*)::int from reference_samples where state='pending_safe_storage')":"0::int"} pending_reference_count,
-    ${canReceive?"(select count(*)::int from stocktakes where state in ('in_progress','submitted'))":"0::int"} active_stocktakes_count,
+  const warehouseScope=await resolveScopedWarehouses(db,actor);
+  // Null alone is unrestricted. An empty intersection (including unusable custom ids) stays empty.
+  const receivingWarehouses=warehouseScope?.filter(id=>z.uuid().safeParse(id).success)??null;
+  const receivingParams=[canReceive,receivingWarehouses];
+  // The parcel's own bin can establish a legacy source. An item's destination cannot.
+  const receivingRows=`desk_packages as not materialized (
+    select p.*,coalesce(p.warehouse_id,sl.warehouse_id) desk_warehouse_id
+    from packages p left join storage_locations sl on sl.id=p.location_id
+    where $1::boolean and ($2::uuid[] is null or (
+      coalesce(p.warehouse_id,sl.warehouse_id)=any($2::uuid[])
+      and (p.warehouse_id is null or sl.warehouse_id is null or p.warehouse_id=sl.warehouse_id)
+    ))
+  ), desk_items as not materialized (
+    select w.*,l.code desk_bin_code,p.code desk_package_code
+    from warehouse_items w join desk_packages p on p.id=w.package_id AND w.org_id IS NOT DISTINCT FROM p.org_id
+    left join storage_locations l on l.id=w.location_id
+    where $2::uuid[] is null or l.warehouse_id=p.desk_warehouse_id
+  )`;
+  // Until physical check-in, only the advice's destination identifies the receiving warehouse.
+  const deliveredWhere=`$1::boolean and t.closed_at is null and t.direction='inbound'
+    and t.transport_state='delivered' and t.package_id is null
+    and ($2::uuid[] is null or exists(
+      select 1 from package_advices a where a.id=t.advice_id and a.org_id=t.org_id
+      and lower(a.address_snapshot->>'warehouse_id')=any($2::uuid[]::text[])
+    ))`;
+  const metrics=await one(db,`with ${receivingRows} select
+    (select count(*)::int from tracking_records t where ${deliveredWhere}) delivered_unreceived_count,
+    (select count(*)::int from desk_packages where state in ('checked_in','unmatched') and unpack_status in ('pending','in_progress')) unpacked_pending_count,
+    (select count(*)::int from desk_packages where state='unmatched' or org_id is null) unmatched_parcel_count,
+    (select count(*)::int from desk_items where custody_state in ('received','stored') and parent_item_id is null and identity_state<>'identified') pending_id_count,
+    (select count(*)::int from desk_packages where state='quarantined') quarantined_packages_count,
+    (select count(*)::int from reference_samples r join desk_items w on w.id=r.item_id where r.state='pending_safe_storage') pending_reference_count,
+    (select count(*)::int from stocktakes s where $1::boolean and s.state in ('in_progress','submitted') and ${stocktakeScopeSql}) active_stocktakes_count,
     ${canReview?"(select count(*)::int from report_versions where state='submitted')":"0::int"} pending_qa_count,
-    ${canShip?"(select count(*)::int from dispatch_batches where state in ('confirmed','quoted','paid'))":"0::int"} actionable_dispatch_count`);
-  const packages=canReceive?(await db.query(`select p.id,p.code,p.state,p.org_id,p.revision,p.received_quantity,p.received_at,p.weight_g,p.condition_note,
+    ${canShip?"(select count(*)::int from dispatch_batches where state in ('confirmed','quoted','paid'))":"0::int"} actionable_dispatch_count`,receivingParams);
+  const packages=canReceive?(await db.query(`with ${receivingRows} select p.id,p.code,p.state,p.unpack_status,p.org_id,p.revision,p.received_quantity,p.received_at,p.weight_g,p.condition_note,
     substring(p.condition_note from '^\\[outer:(intact|crushed|torn|wet)\\]') outer_condition,
     t.tracking_norm,ru.display_name received_by_name,
     (select crp.receiving_code from customer_receiving_profiles crp where crp.org_id=p.org_id limit 1) receiving_code,
     coalesce((select array_agg(distinct o.public_no order by o.public_no) from advice_orders ao join orders o on o.id=ao.order_id where ao.advice_id=p.advice_id),array[]::text[]) order_numbers,
-    (select count(*)::int from warehouse_items wi where wi.package_id=p.id and wi.parent_item_id is null) logged_item_count,
+    (select count(*)::int from desk_items wi where wi.package_id=p.id and wi.parent_item_id is null) logged_item_count,
     (select min(o.sla_due_at) from advice_orders ao join orders o on o.id=ao.order_id where ao.advice_id=p.advice_id) sla_due_at
-    from packages p left join tracking_records t on t.package_id=p.id and t.direction='inbound' and t.closed_at is null
+    from desk_packages p left join tracking_records t on t.package_id=p.id and t.direction='inbound' and t.closed_at is null
     left join users ru on ru.id=p.received_by
-    order by p.received_at desc limit 100`)).rows:[];
-  const items=canReceive?(await db.query(`select w.id,w.code,w.package_id,w.org_id,w.revision,w.identity_state,w.condition_state,w.custody_state,
-    ${itemInspectionStageSql} inspection_stage,l.code location,p.code package_code,o.public_no order_no,
+    order by p.received_at desc limit 100`,receivingParams)).rows:[];
+  const items=canReceive?(await db.query(`with ${receivingRows} select w.id,w.code,w.package_id,w.org_id,w.revision,w.identity_state,w.condition_state,w.custody_state,
+    ${itemInspectionStageSql} inspection_stage,w.desk_bin_code location,w.desk_package_code package_code,o.public_no order_no,
     (select crp.receiving_code from customer_receiving_profiles crp where crp.org_id=w.org_id limit 1) receiving_code,
     e.declared_fields,
     coalesce(
       (select m.id from media_assets m where m.item_id=w.id and m.kind='shot' and m.status='ready' order by m.captured_at asc nulls last,m.id asc limit 1),
       (select m.id from media_assets m where m.package_id=w.package_id and m.kind in ('intake_open','intake_outer') and m.status='ready' order by m.captured_at desc nulls last,m.id desc limit 1)
     ) thumbnail_media_id
-    from warehouse_items w join packages p on p.id=w.package_id
-    left join storage_locations l on l.id=w.location_id
+    from desk_items w
     left join order_line_item_links a on a.item_id=w.id and a.unlinked_at is null
     left join expected_items e on e.id=a.expected_item_id
     left join order_lines ol on ol.id=a.order_line_id
     left join orders o on o.id=ol.order_id
-    where w.custody_state in ('received','stored') order by w.received_at desc limit 400`)).rows:[];
-  const locations=canReceive?(await db.query(activeLocations)).rows:[];
+    where w.custody_state in ('received','stored') order by w.received_at desc limit 400`,receivingParams)).rows:[];
+  const locations=canReceive?(await db.query(`select id,code from storage_locations
+    where active and ($1::uuid[] is null or warehouse_id=any($1::uuid[])) order by code`,[receivingWarehouses])).rows:[];
   const tasks:Record<string,any>[]=canInspect?(await db.query(`select t.id,t.state,t.revision,coalesce(t.assignee_id,dwi.current_assignee_id) assignee_id,
     au.display_name assignee_name,l.order_id,o.public_no,o.state order_state,o.samples_ready_at,t.carton_package_id,
     task_scope.warehouse_id,wh.warehouse_code,t.required_skill_code,t.required_device_roles,t.compiled_modules,
@@ -1162,7 +1195,7 @@ export async function warehouseDesk(db:DB,actor:Actor) {
       and ((t.reinspection_case_id is not null and ${activeReinspectionSql})
         or (t.reinspection_case_id is null and (o.state in ('queued','inspecting','qa_review','on_hold')
           or (t.carton_package_id is not null and o.state in ('awaiting_samples','samples_ready')))))
-    order by ${queueOrderSql}`,[await resolveScopedWarehouses(db,actor)])).rows:[];
+    order by ${queueOrderSql}`,[warehouseScope])).rows:[];
   await projectInstructionHolds(db,tasks);
   const paidGaps=await queuePaidScopeGaps(db,tasks);
   for(const task of tasks) Object.assign(task,queueAction(task,actor,paidGaps.get(task.order_line_id)));
@@ -1202,8 +1235,8 @@ export async function warehouseDesk(db:DB,actor:Actor) {
     coalesce((select array_agg(distinct o.public_no order by o.public_no) from advice_orders ao join orders o on o.id=ao.order_id where ao.advice_id=t.advice_id),array[]::text[]) order_numbers,
     (select max(ts.latest_event_at) from tracking_snapshots ts where ts.tracker_id=t.id) delivered_at
     from tracking_records t
-    where t.closed_at is null and t.direction='inbound' and t.transport_state='delivered' and t.package_id is null
-    order by delivered_at desc nulls last,t.id desc limit 10`)).rows:[];
+    where ${deliveredWhere}
+    order by delivered_at desc nulls last,t.id desc limit 10`,receivingParams)).rows:[];
   return {metrics,packages,items,locations,tasks,reports,batches,shipments,rates,retain,delivered_unreceived};
 }
 async function inspectionTemplateRows(db:DB,id?:string) {

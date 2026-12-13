@@ -278,6 +278,20 @@ test("2. Fixed-60s bug eliminated, real-clock auto-hooks (start/pause/resume/han
   const itemCode = `S${Math.floor(10000 + Math.random() * 89999)}`;
   const unp = await receiving.fetch(`/staff/packages/${pkg.id}/items`, { revision: pkg.revision, items: [{ code: itemCode, location_id: locId }] }, "POST", 201);
   const itemId = unp.item_ids[0] as string;
+  // The intake endpoint records individual items, not a completed carton count.
+  const pending = await pool.query<{ unpack_status: string; task_count: number }>(
+    `select p.unpack_status, (select count(*)::int from inspection_tasks t
+       join order_lines l on l.id=t.order_line_id where l.order_id=$2) as task_count
+     from packages p where p.id=$1`,
+    [pkg.id, draft.id],
+  );
+  assert.deepEqual(pending.rows, [{ unpack_status: "in_progress", task_count: 0 }]);
+  const mapped = await receiving.fetch(`/staff/receiving/packages/${pkg.id}/unpack`, {
+    revision: unp.revision, complete_unpack: true,
+  }, "POST", 201);
+  assert.equal(mapped.unpack_status, "contents_mapped");
+  assert.equal(mapped.physical_units_created, 0);
+  assert.equal(mapped.summary.physical_unit_count, 1);
   const expItem = (
     await pool.query<{ id: string; order_line_id: string }>(
       "select e.id, e.order_line_id from expected_items e join order_lines l on l.id = e.order_line_id where l.order_id = $1 limit 1",

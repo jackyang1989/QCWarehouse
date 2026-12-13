@@ -85,6 +85,23 @@ export async function planInstructionDelta(db:DB,order:Order,scope:InstructionSc
   const proposed:AssessedDelta=add_modules?{add_modules,fulfillment_checks}:{};
   if(!add_modules&&!days) return {proposed,taskDeadlines};
   const tasks=allTasks??await loadScopedOrderTasks(db,order.id,true);
+  if (scope.target_scope_type==="order" && !scope.target_sku_ref && tasks.length) {
+    const {rows:[live]}=await db.query<{partial:boolean}>(`
+      SELECT EXISTS (SELECT 1 FROM compiled_task_batches b
+        WHERE b.order_id=o.id AND b.org_id=o.org_id AND b.status<>'cancelled' AND b.batch_sla_started_at IS NOT NULL)
+        AND EXISTS (SELECT 1 FROM order_lines l JOIN expected_items e ON e.order_line_id=l.id AND e.in_scope
+          WHERE l.order_id=o.id AND l.org_id=o.org_id AND NOT EXISTS (
+            SELECT 1 FROM order_line_item_links a JOIN inspection_tasks t ON t.order_line_id=l.id AND t.state<>'VOID'
+            WHERE a.expected_item_id=e.id AND a.org_id=l.org_id AND a.order_line_id=l.id
+              AND a.unlinked_at IS NULL AND (t.assignment_id=a.id OR EXISTS (
+                SELECT 1 FROM group_members gm WHERE gm.group_id=t.group_id
+                  AND gm.order_line_id=l.id AND gm.assignment_id=a.id))
+          )
+        ) AS partial
+      FROM orders o WHERE o.id=$1`,[order.id]);
+    guard(!live?.partial,"INSTRUCTION_NOT_APPLICABLE",
+      "Wait for the full order to be scheduled, or select a specific item or batch.",409);
+  }
   const selected=tasks.filter(task=>taskMatchesInstructionScope(task,scope));
   if (days && tasks.length) {
     guard(selected.length > 0 && selected.every(task => task.state === "READY"),
@@ -144,8 +161,40 @@ export async function verifyInstructionPlan(db:DB,order:Order,instr:Record<strin
   guard(!days || schedule, "INSTRUCTION_NOT_APPLICABLE", "Reassess the missing deadline before authorizing.", 409);
   if(schedule?.target_digest || schedule?.current_due_at) {
     const live=plan.proposed.schedule;
-    guard(live&&(!schedule.target_digest||live.target_digest===schedule.target_digest)&&live.current_due_at===schedule.current_due_at&&
-      live.proposed_due_at===schedule.proposed_due_at&&live.business_days===schedule.business_days,
+    // The digest seals the exact target deadlines and approved actions. An
+    // overall projection first appearing when unrelated batches become ready
+    // does not change a scoped acceptance made before any overall promise.
+    // No-day procedure amendments do not bargain for an overall date at all.
+    const checkOverallDates=Boolean(days && (!schedule.target_digest || schedule.current_due_at!==null));
+    if (days>0 && instr.authorized_at && instr.target_scope_type==="order" && !instr.target_sku_ref &&
+        !schedule.target_digest && schedule.target_count===0 && schedule.current_due_at &&
+        schedule.proposed_due_at && live?.target_digest &&
+        live.current_due_at===schedule.current_due_at && live.business_days===schedule.business_days) {
+      // Historical whole-order extensions were sometimes signed against the
+      // existing fixed promise before any assignments were scheduled. Honor
+      // that exact promise after evidenced whole receipt if the scoped task
+      // adjustments still fit within it. Never infer new terms or readiness.
+      const {rows:[receipt]}=await db.query<{received:boolean}>(`
+        SELECT o.sampled_receipt_verified_at IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM order_lines l JOIN expected_items e ON e.order_line_id=l.id AND e.in_scope
+          WHERE l.order_id=o.id AND l.org_id=o.org_id AND NOT EXISTS (
+            SELECT 1 FROM order_line_item_links a JOIN inspection_tasks t ON t.order_line_id=l.id
+              AND t.state<>'VOID' AND t.batch_sla_due_at IS NOT NULL
+            WHERE a.expected_item_id=e.id AND a.org_id=l.org_id AND a.order_line_id=l.id
+              AND a.unlinked_at IS NULL AND (t.assignment_id=a.id OR EXISTS (
+                SELECT 1 FROM group_members gm WHERE gm.group_id=t.group_id
+                  AND gm.order_line_id=l.id AND gm.assignment_id=a.id))
+          )
+        ) AS received FROM orders o WHERE o.id=$1 AND o.org_id=$2`,[order.id,instr.org_id]);
+      const approvedDue=shiftDeadline(schedule.current_due_at,days,calendar??await resolveCalendarParams(db));
+      guard(receipt?.received && approvedDue===schedule.proposed_due_at && live.proposed_due_at &&
+        live.proposed_due_at<=approvedDue && plan.taskDeadlines.size===live.target_count,
+        "INSTRUCTION_VERSION_STALE","Wait for all samples and confirm the original whole-order promise.",409);
+      live.proposed_due_at=approvedDue;
+    }
+    guard(live&&(!schedule.target_digest||live.target_digest===schedule.target_digest)&&
+      (!checkOverallDates || (live.current_due_at===schedule.current_due_at&&live.proposed_due_at===schedule.proposed_due_at))&&
+      live.business_days===schedule.business_days,
       "INSTRUCTION_VERSION_STALE","The target items or promised deadline changed. Request a new assessment.",409);
   }
   return plan;

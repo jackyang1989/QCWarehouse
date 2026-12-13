@@ -2,6 +2,7 @@ import type { DB } from "../db";
 import { audit, code, event, guard, hash, isDemo, lock, one, organization, packageCode, resolveReceivingProfile, revision, role, uuid, type Actor } from "./common";
 import { requireCustomerActive } from "./auth";
 import { assertVideoParcelRoute } from "./commercial-video";
+import { resolveScopedWarehouses } from "./label-templates";
 import { matchesDeclaredVariant } from "./commerce-variants";
 import { demoWarehouseAddressZh, usableWarehouseAddressSql } from "./demo-fixtures";
 import { isPdfBytes, processImageBytes, validatePdfBytes } from "./media";
@@ -182,7 +183,13 @@ export async function checkIn(
   guard(rows.length<=1,"TRACKING_REVIEW_REQUIRED","More than one parcel matches. Verify the carrier.");
   const t=rows[0];
   guard(!input.advice_id || t?.advice_id===input.advice_id,"TRACKING_REVIEW_REQUIRED","The selected advice does not match the tracking number.");
-  if(t?.package_id) return one(db,"select id,state,revision from packages where id=$1",[t.package_id]);
+  if(t?.package_id) {
+    const {id,state,revision:current,warehouse_id,location_id}=await one<IntakeParcel & {
+      id:string;state:string;revision:number
+    }>(db,"select id,state,revision,warehouse_id,location_id from packages where id=$1",[t.package_id]);
+    await assertIntakeParcelAccess(db,actor,{warehouse_id,location_id});
+    return {id,state,revision:current};
+  }
   guard(t?.org_id||cleanNote.length>=4,"UNMATCHED_PARCEL_NOTE_REQUIRED",
     "Describe the unmatched parcel before placing it in the verification area (at least 4 characters).",422);
   const late=t?.org_id&&t.advice_id?await lateComparisonParcel(db,t.advice_id,tracking):null;
@@ -201,35 +208,45 @@ export async function checkIn(
     )).rows[0]??null
     :null;
   const quarantinedArrival=Boolean(late || cancelledOrderOnly);
+  const declared=!input.warehouse_id && t?.advice_id ? (await db.query<{warehouse_id:string|null}>(
+    `select address_snapshot->>'warehouse_id' as warehouse_id from package_advices
+     where id=$1 and org_id=$2`,[t.advice_id,t.org_id])).rows[0]?.warehouse_id : null;
+  guard(!declared || /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(declared),
+    "WAREHOUSE_LOCATION_REQUIRED","Verify the receiving warehouse for this parcel.",422);
+  const scope=await resolveScopedWarehouses(db,actor);
+  const declaredWarehouse=input.warehouse_id ?? declared ?? null;
+  if(declaredWarehouse) checkIntakeScope(scope,declaredWarehouse);
+  const expectedWarehouse=declaredWarehouse ??
+    (!input.location_id && scope?.length===1 ? scope[0]! : null);
+  guard(expectedWarehouse || input.location_id || scope===null,
+    "WAREHOUSE_LOCATION_REQUIRED","Select your receiving warehouse or workstation before check-in.",422);
+
   let targetLocId:string|null=null;
-  if(quarantinedArrival) targetLocId=await resolveQuarantineLocation(db,input.location_id);
-  else if(input.location_id) {
+  if(quarantinedArrival) {
+    const {rows:[bin]}=await db.query<{id:string;warehouse_id:string|null}>(`
+      select id,warehouse_id from storage_locations where active and zone='quarantine'
+        and (id=$1::uuid or ($1 is null and warehouse_id is not distinct from $2::uuid))
+      order by code,id limit 1 for share`,[input.location_id??null,expectedWarehouse]);
+    guard(bin,"QUARANTINE_LOCATION_REQUIRED","Select an active quarantine bin in the receiving warehouse.",422);
+    targetLocId=bin.id;
+  } else if(input.location_id) {
     await assertZonePurpose(db,input.location_id,{hasOwner:Boolean(t?.org_id),quarantined:false});
     targetLocId=input.location_id;
-  } else if(!t?.org_id) {
-    const loc=(await db.query<{id:string}>(
-      `select id from storage_locations
-       where zone='unmatched' and active
-         and ($1::uuid is null or warehouse_id=$1 or warehouse_id is null)
-       order by case when warehouse_id=$1 then 0 else 1 end, code limit 1`,
-      [input.warehouse_id??null]
-    )).rows[0];
-    targetLocId=loc?.id??null;
   } else {
-    const loc=(await db.query<{id:string}>(
-      `select id from storage_locations
-       where zone='receiving' and active
-         and ($1::uuid is null or warehouse_id=$1 or warehouse_id is null)
-       order by case when warehouse_id=$1 then 0 else 1 end, code limit 1`,
-      [input.warehouse_id??null]
-    )).rows[0];
+    const loc=(await db.query<{id:string}>(`
+      select id from storage_locations where zone=$2 and active
+        and ($1::uuid is null or warehouse_id=$1)
+      order by code,id limit 1`,[expectedWarehouse,t?.org_id?"receiving":"unmatched"])).rows[0];
     targetLocId=loc?.id??null;
   }
-  let resolvedWarehouseId:string|null=input.warehouse_id??null;
-  if(targetLocId) {
-    const locWh=(await db.query<{warehouse_id:string|null}>("select warehouse_id from storage_locations where id=$1",[targetLocId])).rows[0];
-    resolvedWarehouseId=input.warehouse_id??locWh?.warehouse_id??null;
-  }
+  // An unknown arrival can be recorded as unmatched in the explicitly
+  // authorized warehouse before a bin is assigned. Never borrow another
+  // warehouse's bin or represent it as placed. Quarantines require a bin.
+  guard(targetLocId || !expectedWarehouse || (!t?.org_id && !quarantinedArrival),
+    "WAREHOUSE_LOCATION_REQUIRED","Verify an active intake bin in the receiving warehouse.",422);
+  const resolvedWarehouseId=await lockIntakeLocations(db,scope,{
+    warehouse_id:expectedWarehouse,location_id:targetLocId,
+  },[]);
   let pkg: { id: string; state: string; revision: number } | undefined;
   for (let attempt = 0; attempt < 10; attempt++) {
     const inserted = await db.query<{ id: string; state: string; revision: number }>(
@@ -344,21 +361,135 @@ export async function checkIn(
   return pkg;
 }
 
+type IntakeParcel = { warehouse_id:string|null; location_id:string|null };
+
+// The 050 migration backfilled a parcel warehouse only when the original
+// bin was attributable. A new destination cannot prove an unknown source.
+function checkIntakeScope(scope:string[]|null, warehouseId:string|null) {
+  guard(scope===null || (warehouseId && scope.includes(warehouseId)),
+    "WAREHOUSE_SCOPE_DENIED","Verify the parcel and bin in your authorized warehouse.",403);
+}
+
+// Existing route roles still apply (the read-only desk also permits support).
+// Return internal scope only; never include it in customer or staff DTOs.
+export async function assertIntakeParcelAccess(db:DB,actor:Actor,parcel:IntakeParcel) {
+  guard(actor.kind==="staff","FORBIDDEN","This action requires staff permission.",403);
+  const scope=await resolveScopedWarehouses(db,actor);
+  if(parcel.warehouse_id) checkIntakeScope(scope,parcel.warehouse_id);
+  const bin=parcel.location_id ? await one<{warehouse_id:string|null}>(db,
+    "select warehouse_id from storage_locations where id=$1",[parcel.location_id]) : null;
+  const warehouseId=parcel.warehouse_id ?? bin?.warehouse_id ?? null;
+  checkIntakeScope(scope,warehouseId);
+  if(bin?.warehouse_id) checkIntakeScope(scope,bin.warehouse_id);
+  guard(!bin?.warehouse_id || bin.warehouse_id===warehouseId,"WAREHOUSE_LOCATION_MISMATCH",
+    "The parcel and its current bin belong to different warehouses.",422);
+  return {scope,warehouseId};
+}
+
+export async function lockIntakeLocations(
+  db:DB, scope:string[]|null, parcel:IntakeParcel, destinations:string[],
+) {
+  if(parcel.warehouse_id) checkIntakeScope(scope,parcel.warehouse_id);
+  // Lock the whole set in storage order before capacity checks. Do not allow
+  // a route that spans two warehouses, even for an operator assigned to both.
+  const ids=new Set(destinations.map(id=>id.toLowerCase()));
+  if(parcel.location_id) ids.add(parcel.location_id);
+  const {rows}=await db.query<{id:string;warehouse_id:string|null}>(`
+    select id,warehouse_id from storage_locations where id=any($1::uuid[]) order by id for update`,[[...ids]]);
+  guard(rows.length===ids.size,"NOT_FOUND","Storage location not found.",404);
+  const warehouses=new Map(rows.map(row=>[row.id,row.warehouse_id]));
+  const source=parcel.warehouse_id ?? (parcel.location_id && warehouses.get(parcel.location_id)) ?? null;
+  checkIntakeScope(scope,source);
+  for(const row of rows) if(row.warehouse_id) checkIntakeScope(scope,row.warehouse_id);
+  for(const id of destinations) checkIntakeScope(scope,warehouses.get(id.toLowerCase())??null);
+  const identified=new Set([source,...warehouses.values()].filter(Boolean));
+  guard(identified.size<=1,"WAREHOUSE_LOCATION_MISMATCH",
+    "Target storage bin does not belong to the parcel's warehouse.",422);
+  return source;
+}
+
+// A late-parcel ticket by itself is not a release. Tie it to the accepted
+// three-to-two change, the excluded position and this exact inbound parcel.
+const lateUnpackFacts = `
+  select k.id ticket_id,
+    case when actual.foreign_item or actual.units<>coalesce(p.received_quantity,0) then null
+         when actual.units>0 then 'in_progress' else 'pending' end as progress
+  from packages p
+  join advice_orders ao on ao.advice_id=p.advice_id and ao.org_id=p.org_id
+  join tickets k on k.org_id=p.org_id and k.order_id=ao.order_id
+    and k.category='receipt_mismatch' and k.details->>'late_comparison_parcel'='true'
+    and k.details->>'package_id'=p.id::text
+  join scope_revisions s on s.id::text=k.details->>'scope_revision_id' and s.order_id=k.order_id
+    and s.accepted_by is not null and s.accepted_at is not null and s.proposed_snapshot->>'conversion'='three_to_two'
+  join order_lines l on l.order_id=s.order_id and l.org_id=p.org_id and l.id::text=s.proposed_snapshot->>'order_line_id'
+  join expected_items e on e.id::text=s.proposed_snapshot->>'dropped_expected_item_id'
+    and e.order_line_id=l.id and not e.in_scope
+  cross join lateral (
+    select count(*) filter (where w.parent_item_id is null) units,
+      bool_or(w.org_id is distinct from p.org_id) foreign_item
+    from warehouse_items w where w.package_id=p.id
+  ) actual
+  where p.id=$1 and p.unpack_status='quarantined'
+    and exists(select 1 from tracking_records tr
+      where tr.package_id=p.id and tr.org_id=p.org_id and tr.advice_id=p.advice_id
+        and tr.direction='inbound' and tr.tracking_norm=k.details->>'tracking_no')
+    and exists(select 1 from audit_events held
+      where held.action='late_comparison_parcel_held' and held.entity_type='packages' and held.entity_id=p.id
+        and held.after->>'ticket_id'=k.id::text and held.after->>'order_id'=k.order_id::text)
+    and not exists(select 1 from audit_events hold
+      where hold.entity_type='packages' and hold.entity_id=p.id and hold.action='quarantine_package')`;
+
+type LateUnpackFacts = {ticket_id:string;progress:"pending"|"in_progress"|null};
+
+// Read-only compatibility for pre-fix reviews. This is neither authorization
+// nor proof of completed unpacking. Commands must first scope and lock the
+// parcel and only persist progress resulting from a real warehouse action.
+export async function verifiedLateUnpackStatus(db:DB,packageId:string):Promise<"pending"|"in_progress"|null> {
+  const {rows}=await db.query<LateUnpackFacts>(`${lateUnpackFacts}
+    and p.state='checked_in' and exists(
+      select 1 from audit_events v
+      join storage_events se on se.package_id=p.id and se.action='late_parcel_review'
+        and se.operator_id=v.actor_id and se.created_at=v.at and se.to_location_id=p.location_id
+      join storage_locations src on src.id=se.from_location_id and src.zone='quarantine'
+      join storage_locations dest on dest.id=se.to_location_id and dest.zone='receiving'
+      where v.action='late_comparison_parcel_verified' and v.entity_type='packages'
+        and v.entity_id=p.id and v.actor_type='staff' and v.after->>'ticket_id'=k.id::text
+        and length(trim(v.after->>'reason'))>=4
+        and case when pg_input_is_valid(k.details->>'warehouse_verified_at','timestamptz')
+          then (k.details->>'warehouse_verified_at')::timestamptz=v.at else false end
+        and (src.warehouse_id is null or src.warehouse_id=coalesce(p.warehouse_id,dest.warehouse_id,src.warehouse_id))
+        and (dest.warehouse_id is null or dest.warehouse_id=coalesce(p.warehouse_id,src.warehouse_id,dest.warehouse_id))
+    )`,[packageId]);
+  return rows.length===1 ? rows[0]!.progress : null;
+}
+
 export async function reviewLateComparisonParcel(db:DB,actor:Actor,packageId:string,input:{revision:number;reason:string}) {
   role(actor,"receiver","warehouse_admin");
   const {org_id}=await one<{org_id:string|null}>(db,"select org_id from packages where id=$1",[packageId]);
   guard(org_id,"NOT_FOUND","Late parcel review not found.",404);
   await lock(db,"org:"+org_id);
-  const parcel=await one<{revision:number;state:string;location_id:string|null}>(db,
-    "select revision,state,location_id from packages where id=$1 and org_id=$2 for update",[packageId,org_id]);
+  const parcel=await one<IntakeParcel & {revision:number;state:string}>(db,
+    "select revision,state,warehouse_id,location_id from packages where id=$1 and org_id=$2 for update",[packageId,org_id]);
+  const {scope}=await assertIntakeParcelAccess(db,actor,parcel);
   revision(parcel.revision,input.revision);
-  const ticket=await one<{id:string}>(db,`select id from tickets where org_id=$1 and details->>'package_id'=$2
-    and details->>'late_comparison_parcel'='true' and not (details ? 'warehouse_verified_at') for update`,[org_id,packageId]);
-  const otherHold=await db.query(`select 1 from audit_events where entity_type='packages' and entity_id=$1
-    and action='quarantine_package' limit 1`,[packageId]);
-  guard(parcel.state==="quarantined"&&!otherHold.rowCount,"PACKAGE_QUARANTINED","Resolve the separate warehouse quarantine before releasing this parcel.");
-  const receiving=await one<{id:string}>(db,"select id from storage_locations where zone='receiving' and active order by code limit 1");
-  await db.query("update packages set state='checked_in',location_id=$2,revision=revision+1 where id=$1",[packageId,receiving.id]);
+  const {rows}=await db.query<LateUnpackFacts>(`${lateUnpackFacts}
+    and p.org_id=$2 and p.state='quarantined' and not (k.details ? 'warehouse_verified_at')
+    for update of k`,[packageId,org_id]);
+  const facts=rows[0];
+  guard(rows.length===1 && facts?.progress,"PACKAGE_QUARANTINED",
+    "Verify the accepted late sample and resolve any separate warehouse quarantine before release.");
+  const ticket={id:facts.ticket_id};
+  const receiving=await one<{id:string}>(db,`select r.id from storage_locations r
+    where r.zone='receiving' and r.active and r.warehouse_id is not distinct from
+      coalesce($1::uuid,(select warehouse_id from storage_locations where id=$2))
+    order by r.code,r.id limit 1`,[parcel.warehouse_id,parcel.location_id]);
+  const warehouseId=await lockIntakeLocations(db,scope,parcel,[receiving.id]);
+  const bins=await db.query(`select 1 from storage_locations src,storage_locations dst
+    where src.id=$1 and src.zone='quarantine' and dst.id=$2 and dst.active and dst.zone='receiving'
+    and dst.warehouse_id is not distinct from $3::uuid`,[parcel.location_id,receiving.id,warehouseId]);
+  guard(bins.rowCount,"WAREHOUSE_LOCATION_MISMATCH","Verify this warehouse's quarantine and receiving bins.",422);
+  await db.query(`update packages set state='checked_in',unpack_status=$3,location_id=$2,revision=revision+1
+    where id=$1`,[packageId,receiving.id,facts.progress]);
   await db.query("insert into storage_events(package_id,from_location_id,to_location_id,action,operator_id) values($1,$2,$3,'late_parcel_review',$4)",
     [packageId,parcel.location_id,receiving.id,actor.id]);
   await db.query(`update tickets set state=case when state='waiting_internal' then state else 'resolved' end,
@@ -374,11 +505,20 @@ export async function intakeItems(db:DB,actor:Actor,id:string,input:{revision:nu
   role(actor,"receiver","warehouse_admin");
   const initial=await one(db,"select org_id from packages where id=$1",[id]);
   if(initial.org_id) await lock(db,"org:"+initial.org_id);
-  const pkg=await one(db,"select * from packages where id=$1 for update",[id]);
+  const pkg=await one<IntakeParcel & {org_id:string|null;revision:number;state:string;unpack_status:string}>(db,
+    "select * from packages where id=$1 for update",[id]);
+  const {scope}=await assertIntakeParcelAccess(db,actor,pkg);
   revision(pkg.revision,input.revision);
-  guard(pkg.state!=="quarantined","PACKAGE_QUARANTINED","Quarantined parcels cannot be unpacked into regular inventory.");
+  guard(pkg.state!=="quarantined" &&
+    (pkg.unpack_status!=="quarantined" || await verifiedLateUnpackStatus(db,id)),
+    "PACKAGE_QUARANTINED","Quarantined parcels cannot be unpacked into regular inventory.");
+  guard(pkg.unpack_status!=="contents_mapped","UNPACK_ALREADY_COMPLETED",
+    "This parcel has already been counted. Review the recorded contents before correcting stock.",409);
   const seenNormalized=new Set<string>();
+  const counts=new Map<string,number>();
   for(const item of input.items) {
+    const target=item.location_id.toLowerCase();
+    counts.set(target,(counts.get(target)??0)+1);
     const trimmedCode=item.code.trim();
     const normalizedCode=trimmedCode.toUpperCase();
     const stripped=normalizedCode.replace(/-/g,"");
@@ -389,10 +529,9 @@ export async function intakeItems(db:DB,actor:Actor,id:string,input:{revision:nu
     item.code=normalizedCode;
   }
   for(const normalized of [...seenNormalized].sort())await lock(db,"sample-code:"+normalized);
+  await lockIntakeLocations(db,scope,pkg,[...counts.keys()]);
   const existingCode=(await db.query<{code:string}>("select code from warehouse_items where replace(upper(code),'-','')=any($1::text[]) limit 1",[[...seenNormalized]])).rows[0];
   guard(!existingCode,"SAMPLE_CODE_ALREADY_EXISTS",`Sample code ${existingCode?.code} has already been issued and cannot be reused.`,409);
-  const counts=new Map<string,number>();
-  for(const item of input.items) counts.set(item.location_id,(counts.get(item.location_id)??0)+1);
   for(const locId of [...counts.keys()].sort()) {
     await assertZonePurpose(db,locId,{hasOwner:Boolean(pkg.org_id),quarantined:false,allowReferenceZone:true});
     await requireSpace(db,locId,counts.get(locId)!);
@@ -424,7 +563,7 @@ export async function intakeItems(db:DB,actor:Actor,id:string,input:{revision:nu
     `update packages
      set revision=revision+1,
          received_quantity=received_quantity+$2,
-         unpack_status=case when unpack_status='pending' then 'in_progress' else unpack_status end
+         unpack_status=case when unpack_status in ('pending','quarantined') then 'in_progress' else unpack_status end
      where id=$1`,
     [id,input.items.filter(x=>!x.component_of).length]
   );

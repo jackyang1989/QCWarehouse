@@ -14,6 +14,9 @@ test("defaults, old double-true payloads, and dangling confirmation are not auth
     assert.deepEqual(decide({...pending,choice}),{ready:false,reason:"approval_required"});
   }
   assert.deepEqual(decide(pending),{ready:true,via:"customer_authorized_batch",at:time(4)});
+  assert.deepEqual(decide({...pending,allArrivedAt:time(6)}),
+    {ready:true,via:"customer_authorized_batch",at:time(4)});
+  assert.deepEqual(decide({...pending,allArrivedAt:time(3)}),{ready:true,via:"all_arrived",at:time(3)});
 });
 
 test("a stored restriction or signed all-cartons condition wins over partial preferences", () => {

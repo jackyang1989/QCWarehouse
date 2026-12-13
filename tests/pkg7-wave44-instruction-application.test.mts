@@ -337,6 +337,8 @@ let compareTemplateVersionId: string;
 async function createCompiledOrderFixture(opts?: {
   label?: string;
   withCompiledTasks?: boolean;
+  splitTerms?: true;
+  fixedOrderDue?: string;
   withPublishedReport?: boolean;
   bilingual?: boolean;
   taskAState?: "READY" | "IN_PROGRESS" | "SUBMITTED";
@@ -348,7 +350,8 @@ async function createCompiledOrderFixture(opts?: {
   const lineBId = randomUUID();
   const expAId = randomUUID();
   const expBId = randomUUID();
-  const slaDueAt = new Date(Date.now() + 72 * 3600 * 1000).toISOString();
+  if (opts?.splitTerms) assert(!withCompiledTasks);
+  const slaDueAt = opts?.splitTerms ? opts.fixedOrderDue ?? null : new Date(Date.now() + 72 * 3600 * 1000).toISOString();
 
   await pool.query(
     `INSERT INTO orders (
@@ -364,7 +367,9 @@ async function createCompiledOrderFixture(opts?: {
       slaDueAt,
       merchantW44Id,
       legalEntityId,
-      JSON.stringify({ label: opts?.label ?? "W44", lines: [] }),
+      JSON.stringify({ label: opts?.label ?? "W44", lines: opts?.splitTerms ? [lineAId,lineBId].map((id,i)=>({
+        order_line_id:id,offer_id:offerId,template_version_id:templateVersionId,quantity:1,business_days:i===0?2:6,
+      })) : [] }),
       opts?.bilingual ? JSON.stringify({report_locale_set:["en-US","zh-CN"],primary_report_locale:"en-US"}) : null,
     ],
   );
@@ -1871,3 +1876,257 @@ test("UX-C04: two simultaneous requests for the same task cannot produce two cha
     assert.equal(applied.status,"applied");
   }
 });
+
+// The old contract has its own fixed overall date, not the maximum of
+// whichever batch happens to arrive first. Calculate expectations using a
+// separate calendar query, not the instruction planner or the live wall clock.
+async function signedOrderDate44(source: string, days: number) {
+  const {parseDateList}=await import("../packages/core/orders");
+  const {rows:calendar}=await pool.query(`SELECT key,value FROM app_config
+    WHERE key IN ('calendar.holidays','business_holidays','calendar.extra_workdays')`);
+  const holidays:string[]=[], extra:string[]=[];
+  for(const entry of calendar) {
+    (entry.key==="calendar.extra_workdays"?extra:holidays).push(...parseDateList(entry.value));
+  }
+  const {rows:[day]}=await pool.query(`SELECT instant FROM (
+      SELECT $1::timestamptz + n*interval '24 hours' AS instant FROM generate_series(1,366) AS seq(n)
+    ) dates CROSS JOIN LATERAL (SELECT (instant AT TIME ZONE 'Asia/Shanghai')::date AS local_day) china
+    WHERE local_day=ANY($2::date[]) OR (extract(isodow FROM local_day)<=5 AND NOT local_day=ANY($3::date[]))
+    ORDER BY instant LIMIT 1 OFFSET $4`,[source,extra,holidays,days-1]);
+  assert(day);
+  return day.instant.toISOString() as string;
+}
+
+// The existing paid-order fixture supplies only the initial frozen terms.
+// Every choice, receipt, sticker, assessment, authorization and binding is made via its own actor's route.
+for (const sequence of ["apply-first","compile-first","check-only","legacy-fixed"] as const) {
+  test(sequence==="legacy-fixed" ? "QCW-SLA-44: retain a pre-arrival fixed order promise after both batches compile" :
+    "QCW-SLA-44: item A's signed change and independent batch B ("+sequence+")", async () => {
+    const fixedDue=sequence==="legacy-fixed"
+      ? await signedOrderDate44((await pool.query("SELECT statement_timestamp() AS issued")).rows[0]!.issued.toISOString(),10)
+      : undefined;
+    const fx = await createCompiledOrderFixture({withCompiledTasks:false,splitTerms:true,fixedOrderDue:fixedDue});
+    const receiver = (await createStaff("receiver","w44-sla",[whAId])).client;
+    const receiving = randomUUID();
+    await pool.query(`INSERT INTO storage_locations (id,code,zone,capacity,active,warehouse_id)
+      VALUES ($1,$2,'receiving',500,true,$3)`,[receiving,"W44R-"+receiving.slice(0,8),whAId]);
+    const {rows:[address]} = await pool.query("SELECT id FROM warehouse_addresses WHERE active ORDER BY is_default DESC LIMIT 1");
+    const {rows:[carrier]} = await pool.query("SELECT code FROM carriers WHERE enabled ORDER BY code LIMIT 1");
+    const route = "/orders/"+fx.orderId;
+    const {body:terms} = await custA.client.fetch(route+"/send-items");
+    const {body:choice} = await custA.client.fetch(route+"/send-items/preferences",{
+      batch_delivery_mode:"independent_first",allow_partial_batch_inspection:true,confirm_batch_choice:true,
+      expected_batch_choice_revision:terms.preferences.batch_choice_revision,
+    });
+    assert.equal(choice.batch_choice,"independent_first");
+    assert(choice.batch_choice_at);
+    const receive = async (line:string, position:string, sku:string) => {
+      const tracking_no="YT44"+randomUUID().replaceAll("-","").slice(0,14).toUpperCase();
+      await custA.client.fetch("/me/parcels",{tracking_no,address_id:address.id,carrier_code:carrier.code,
+        order_ids:[fx.orderId]},"POST",201);
+      const form = new FormData();
+      const png = await sharp({create:{width:16,height:16,channels:3,background:"#174890"}}).png().toBuffer();
+      form.set("kind","intake_outer");
+      form.set("photo",new File([new Uint8Array(png)],"outer.png",{type:"image/png"}));
+      const {body:photo}=await receiver.fetch("/staff/media",form,"POST",201);
+      const {body:parcel}=await receiver.fetch("/staff/receiving/check-in",{
+        tracking_no,warehouse_id:whAId,location_id:receiving,carrier_code:carrier.code,
+        outer_condition:"intact",outer_media_ids:[photo.id],
+      },"POST",201);
+      const {body:opened}=await receiver.fetch("/staff/receiving/packages/"+parcel.id+"/unpack",{
+        revision:parcel.revision,batch_units:{quantity:1,location_id:locAId},complete_unpack:true,
+      },"POST",201);
+      const [unit]=opened.items;
+      const {body:identified}=await receiver.fetch("/staff/packages/"+parcel.id+"/identify",{
+        revision:opened.revision,mode:"same_scope_batch",item_ids:[unit.id],order_line_id:line,
+        expected_item_ids:[position],observed_attributes:{sku_code:sku},require_label_readback:true,auto_create_print_job:true,
+      });
+      const {body:verified}=await receiver.fetch("/staff/receiving/readback",{
+        print_job_id:identified.print_job.job.id,scanned_codes:[unit.code],
+      });
+      assert.equal(verified.job.status,"readback_verified");
+      const {body:locked}=await receiver.fetch("/staff/sampling-plans/lock",{
+        order_id:fx.orderId,order_line_id:line,selection_method:"full",
+      },"POST",201);
+      const {body:result}=await receiver.fetch("/staff/sampling-plans/"+locked.plan.id+"/compile",{});
+      assert.equal(result.tasks.length,1);
+      assert.equal(result.tasks[0].item_id,unit.id);
+      assert(result.compiled_batch.batch_sla_started_at);
+      assert.equal(result.tasks[0].batch_sla_due_at,result.compiled_batch.batch_sla_due_at);
+      return result;
+    };
+    const orderDue = async () => (await pool.query("SELECT sla_due_at FROM orders WHERE id=$1",[fx.orderId]))
+      .rows[0]!.sla_due_at?.toISOString() ?? null;
+    if (sequence==="legacy-fixed") {
+      assert(fixedDue);
+      assert.equal(await orderDue(),fixedDue);
+      const path=route+"/inspection-instructions";
+      const {body:submitted}=await custA.client.fetch(path,{
+        category:"general_note",target_scope_type:"order",source_locale:"en-US",
+        body:"Adjust the deadline for this entire order.",
+      },"POST",201);
+      const id=submitted.instruction_id;
+      const staff="/staff/instructions/"+id;
+      await supportClient.fetch(staff+"/translations",{
+        direction:"customer_to_staff",confirm_translation:true,translated_text:"请调整整张订单的交期。",
+      },"POST",201);
+      const {body:assessment}=await supportClient.fetch(staff+"/assess",{
+        action:"send_for_customer_authorization",executable_assessment:"executable_as_is",
+        category:"platform_correction",responsibility_party:"platform_error",fee_delta_cents:0,
+        assessment_note_en:"Extend the entire order by 1 business day.",
+        assessment_note_zh:"整张订单的交期延长 1 个工作日。",sla_impact_business_days:1,
+      });
+      const read=async ()=>(await custA.client.fetch(path)).body.instructions.find((i:any)=>i.id===id);
+      const offer=await read();
+      const due=await signedOrderDate44(fixedDue,1);
+      assert.equal(offer.status,"awaiting_acceptance");
+      assert.equal(offer.target_scope_type,"order");
+      assert.equal(offer.fee_delta_cents,0);
+      assert.deepEqual(offer.proposed_scope_delta.schedule,{
+        current_due_at:fixedDue,proposed_due_at:due,business_days:1,target_count:0,target_digest:null,
+      });
+      const auth=await custA.client.authorize({id,version:assessment.version});
+      assert.equal(auth.status,200);
+      assert.equal(auth.body.status,"approved");
+      const approved=await read();
+      assert.deepEqual(approved.customer_acknowledgements.proposed_scope_delta,offer.proposed_scope_delta);
+      const instr=(await supportClient.fetch(staff)).body.instruction;
+      const agreed={expected_instruction_revision:instr.revision,expected_version:assessment.version};
+      const notReady=await whAdminAClient.fetch(staff+"/apply",agreed,"POST",409);
+      assert.equal(notReady.body.error.code,"NO_TARGET_TASKS_COMPILED");
+      const first=await receive(fx.lineAId,fx.expAId,"SKU-ALPHA");
+      assert.equal(first.compiled_batch.is_partial_batch,true);
+      assert.equal(await orderDue(),fixedDue);
+      const onlyTask=first.tasks[0];
+      const premature=await whAdminAClient.fetch(staff+"/apply",{
+        ...agreed,task_bindings:[{task_id:onlyTask.id,expected_task_revision:onlyTask.revision}],
+      },"POST",409);
+      assert.equal(premature.body.error.code,"INSTRUCTION_NOT_APPLICABLE");
+      assert.equal(await orderDue(),fixedDue);
+      assert.equal((await read()).status,"approved");
+      assert.deepEqual((await read()).task_bindings,[]);
+      const earlyOrderWide=await whAdminAClient.fetch(`/staff/orders/${fx.orderId}/instructions/propose`,{
+        target_scope_type:"order",category:"platform_correction",fee_delta_cents:0,sla_impact_business_days:1,
+        original_text_en:"An alternate whole-order schedule.",staff_note_zh:"改整单排期备选。",
+      },"POST",409);
+      assert.equal(earlyOrderWide.body.error.code,"INSTRUCTION_NOT_APPLICABLE");
+      const second=await receive(fx.lineBId,fx.expBId,"SKU-BETA");
+      assert.equal(second.compiled_batch.is_partial_batch,false);
+      assert.equal(await orderDue(),fixedDue);
+      const tasks=[first.tasks[0],second.tasks[0]];
+      const before=await read();
+      assert.equal(before.status,"approved");
+      assert.deepEqual(before.task_bindings,[]);
+      assert.deepEqual(before.customer_acknowledgements,approved.customer_acknowledgements);
+      const {body:applied}=await whAdminAClient.fetch(staff+"/apply",{...agreed,
+        task_bindings:tasks.map(t=>({task_id:t.id,expected_task_revision:t.revision})),
+      });
+      assert.equal(applied.status,"applied");
+      assert.deepEqual(applied.task_bindings.map((b:any)=>b.task_id).sort(),tasks.map(t=>t.id).sort());
+      const current=await read();
+      assert.equal(current.supplemental_charge_item_id,null);
+      assert.deepEqual(current.customer_acknowledgements,approved.customer_acknowledgements);
+      assert.equal(await orderDue(),due);
+      for(const task of tasks) {
+        const shifted=await signedOrderDate44(task.batch_sla_due_at,1);
+        assert(Date.parse(shifted)<Date.parse(due),"This fixture must distinguish the agreed date from both task dates.");
+        const {rows}=await pool.query(`SELECT t.batch_sla_due_at AS task_at,b.batch_sla_due_at AS batch_at,
+            w.sla_due_at AS dispatch_at,t.active_instruction_ids
+          FROM inspection_tasks t JOIN compiled_task_batches b ON b.id=t.compiled_batch_id
+          JOIN dispatch_work_items w ON w.inspection_task_id=t.id
+          WHERE b.order_id=$1 AND b.org_id=$2 AND t.id=$3`,[fx.orderId,custA.orgId,task.id]);
+        assert.equal(rows.length,1);
+        for(const date of [rows[0]!.task_at,rows[0]!.batch_at,rows[0]!.dispatch_at]) assert.equal(date.toISOString(),shifted);
+        assert.deepEqual(rows[0]!.active_instruction_ids,[id]);
+      }
+      return;
+    }
+    const first = await receive(fx.lineAId,fx.expAId,"SKU-ALPHA");
+    const taskA = first.tasks[0];
+    assert.equal(first.compiled_batch.batch_sla_days,2);
+    assert.equal(first.compiled_batch.is_partial_batch,true);
+    assert.equal(await orderDue(),null);
+
+    const checkOnly=sequence==="check-only";
+    const path=route+"/inspection-instructions";
+    const {body:submitted}=await custA.client.fetch(path,{
+      category:"general_note",target_scope_type:"expected_item",order_line_id:fx.lineAId,expected_item_id:fx.expAId,
+      body:checkOnly?"Measure the interior pocket opening.":"Adjust the deadline for this item.",source_locale:"en-US",
+    },"POST",201);
+    const id=submitted.instruction_id;
+    const staff="/staff/instructions/"+id;
+    await supportClient.fetch(staff+"/translations",{direction:"customer_to_staff",confirm_translation:true,
+      translated_text:checkOnly?"请测量内袋袋口宽度。":"请调整这件样品的交期。"},"POST",201);
+    const {body:assessment}=await supportClient.fetch(staff+"/assess",{
+      action:"send_for_customer_authorization",executable_assessment:"executable_as_is",
+      category:"platform_correction",responsibility_party:"platform_error",fee_delta_cents:0,
+      assessment_note_en:checkOnly?"Record the pocket opening.":"Adjust the deadline by 1 business day.",
+      assessment_note_zh:checkOnly?"记录袋口宽度。":"将交期调整 1 个工作日。",
+      sla_impact_business_days:checkOnly?0:1,
+      ...(checkOnly?{proposed_scope_delta:{add_modules:["pocket_width"],fulfillment_checks:[{
+        module_code:"pocket_width",check:{label_en:"Pocket opening",label_zh:"袋口宽度",
+          method_en:"Lay flat and measure the inside opening.",method_zh:"平铺后测量袋口内宽。",
+          result_type:"measurement",unit:"mm",requires_photo:false},
+      }]}}:{}),
+    });
+    const read = async () => (await custA.client.fetch(path)).body.instructions.find((i:any)=>i.id===id);
+    const offer=await read();
+    assert.equal(offer.status,"awaiting_acceptance");
+    assert.equal(offer.fee_delta_cents,0);
+    assert.equal(offer.sla_impact_business_days,checkOnly?0:1);
+    const schedule=offer.proposed_scope_delta.schedule;
+    assert.equal(schedule.target_count,1);
+    assert.equal(schedule.current_due_at,null);
+    if (!checkOnly) assert(Date.parse(schedule.proposed_due_at)>Date.parse(taskA.batch_sla_due_at));
+    const auth=await custA.client.authorize({id,version:assessment.version});
+    assert.equal(auth.status,200);
+    assert.equal(auth.body.status,"approved");
+    const signed=await read();
+    assert.deepEqual(signed.customer_acknowledgements.proposed_scope_delta,offer.proposed_scope_delta);
+    assert.equal(signed.supplemental_charge_item_id,null);
+    const instruction=(await supportClient.fetch(staff)).body.instruction;
+    const apply = async () => {
+      const {body:applied}=await whAdminAClient.fetch(staff+"/apply",{
+        expected_instruction_revision:instruction.revision,expected_version:assessment.version,
+        task_bindings:[{task_id:taskA.id,expected_task_revision:taskA.revision}],
+      });
+      assert.equal(applied.status,"applied");
+      assert.deepEqual(applied.task_bindings.map((t:any)=>t.task_id),[taskA.id]);
+    };
+    if (sequence==="apply-first") {
+      await apply();
+      assert.equal(await orderDue(),null,"A single signed task does not set a whole-order deadline.");
+    }
+    const second = await receive(fx.lineBId,fx.expBId,"SKU-BETA");
+    const taskB=second.tasks[0];
+    assert.equal(second.compiled_batch.batch_sla_days,6);
+    assert.equal(second.compiled_batch.is_partial_batch,false);
+    assert.equal(await orderDue(),taskB.batch_sla_due_at);
+    if (sequence!=="apply-first") {
+      assert.deepEqual((await read()).customer_acknowledgements,signed.customer_acknowledgements);
+      await apply();
+    }
+    const final=await read();
+    assert.equal(final.status,"applied");
+    assert.equal(final.supplemental_charge_item_id,null);
+    assert.deepEqual(final.customer_acknowledgements,signed.customer_acknowledgements);
+    const aDue=checkOnly?taskA.batch_sla_due_at:schedule.proposed_due_at;
+    assert(Date.parse(aDue)<Date.parse(taskB.batch_sla_due_at));
+    assert.equal(await orderDue(),taskB.batch_sla_due_at,"Order deadline must still cover B.");
+    const {rows}=await pool.query(`SELECT t.id,t.batch_sla_due_at AS due,b.batch_sla_due_at AS batch_due,
+        b.batch_sla_started_at AS started,w.sla_due_at AS dispatch_due,t.active_instruction_ids,t.compiled_modules,t.revision
+      FROM inspection_tasks t JOIN compiled_task_batches b ON b.id=t.compiled_batch_id
+      JOIN dispatch_work_items w ON w.inspection_task_id=t.id
+      WHERE b.order_id=$1 AND b.org_id=$2`,[fx.orderId,custA.orgId]);
+    assert.equal(rows.length,2);
+    for(const [task,expected,started] of [[taskA,aDue,first.compiled_batch.batch_sla_started_at],
+      [taskB,taskB.batch_sla_due_at,second.compiled_batch.batch_sla_started_at]] as const) {
+      const row=rows.find(r=>r.id===task.id)!;
+      assert.equal(row.started.toISOString(),started);
+      for(const value of [row.due,row.batch_due,row.dispatch_due]) assert.equal(value.toISOString(),expected);
+      assert.deepEqual(row.active_instruction_ids,task===taskA?[id]:[]);
+      assert.deepEqual(row.compiled_modules,task===taskA&&checkOnly?[...task.compiled_modules,"pocket_width"]:task.compiled_modules);
+      assert.equal(row.revision,task.revision+(task===taskA?1:0));
+    }
+  });
+}

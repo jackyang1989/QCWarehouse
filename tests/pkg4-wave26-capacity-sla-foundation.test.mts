@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import sharp from "sharp";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
@@ -356,6 +357,98 @@ test("2. Dynamic workload & SLA differentiation (50pc L1 vs 50pc L4), bottleneck
   assert.equal(calibrated.is_draft_uncalibrated, false);
 });
 
+// Exercise the current sandbox checkout and warehouse APIs. The batch identity,
+// signed dates and physical receipt must all come from the compiler, not SQL
+// test setup or the planner's suggested dates.
+async function receiveFirstInspectionBatch(customer: Client) {
+  const { seedDemoCheckout } = await import("../scripts/demo-checkout-fixtures");
+  await seedDemoCheckout(); // Dedicated loopback qcw_test + demo-only guard.
+  const { cart } = await customer.fetch("/me/commerce/carts", {ui_locale_at_creation:"en-US"}, "POST", 201);
+  const { rows: [type] } = await pool.query("select id from catalog_product_types where code='t_shirt'");
+  assert(type?.id);
+  const cartRoute = `/me/commerce/carts/${cart.id}`;
+  await customer.fetch(cartRoute + "/service-groups", {
+    service_type:"inspection", catalog_product_type_id:type.id, preset:"basic",
+    expected_inbound_qty:2, purchased_base_inspection_qty:2, is_full_batch_inbound:false, module_coverages:[],
+  }, "POST", 201);
+  await customer.fetch(cartRoute + "/reprice", {});
+  const payment = await customer.fetch(`/cart/${cart.id}/pay`, {
+    channel:"stripe", confirm_price_change:true, acknowledgements:{
+      terms_accepted:true, scope_limitations_accepted:true, storage_policy_accepted:true, no_aql_certification_accepted:true,
+    },
+  });
+  assert.equal(payment.state, "requires_payment");
+  await customer.fetch(`/checkout/demo/${payment.attempt_id}`, {});
+  const orderId: string = payment.order_id;
+  const {rows: [line]} = await pool.query(`
+    select l.id,l.options->>'service_group_id' group_id,l.quantity
+    from order_lines l join orders o on o.id=l.order_id and o.org_id=l.org_id
+    where o.id=$1 and o.paid_at is not null`, [orderId]);
+  assert(line?.group_id);
+  assert.equal(line.quantity, 2);
+
+  const route = `/orders/${orderId}`;
+  const choose = async (mode: "independent_first" | "wait_for_all") => {
+    const { preferences } = await customer.fetch(route + "/send-items");
+    const saved = await customer.fetch(route + "/send-items/preferences", {
+      batch_delivery_mode:mode, allow_partial_batch_inspection:mode === "independent_first",
+      confirm_batch_choice:true, expected_batch_choice_revision:preferences.batch_choice_revision,
+    });
+    assert.equal(saved.batch_choice, mode);
+    assert(saved.batch_choice_at);
+  };
+  await choose("independent_first");
+  const parcels = [1,2].map(() => ({
+    tracking_no:"YT26" + randomUUID().replaceAll("-","").slice(0,14).toUpperCase(),
+    carrier_code:"yto", service_group_ids:[line.group_id], expected_parcel_qty:1,
+  }));
+  const registered = await customer.fetch(route + "/parcels", {parcels}, "POST", 201);
+  assert.equal(registered.parcels.length, 2);
+
+  const receiver = new Client();
+  await receiver.loginWithMfa("receiving@qcw.test");
+  const {rows:[locations]} = await pool.query(`select
+    (select id from storage_locations where code='R-01' and active) receiving,
+    (select id from storage_locations where code='S-01' and active) storage`);
+  assert(locations.receiving && locations.storage);
+  const png = await sharp({create:{width:16,height:16,channels:3,background:{r:200,g:225,b:239}}}).png().toBuffer();
+  const form = new FormData();
+  form.set("kind", "intake_outer");
+  form.set("photo", new File([new Uint8Array(png)], "parcel.png", {type:"image/png"}));
+  const photo = await receiver.fetch("/staff/media", form, "POST", 201);
+  const pkg = await receiver.fetch("/staff/receiving/check-in", {
+    warehouse_id:defaultWarehouseId, tracking_no:parcels[0]!.tracking_no, carrier_code:"yto",
+    location_id:locations.receiving, outer_condition:"intact", outer_media_ids:[photo.id],
+  }, "POST", 201);
+  assert.equal(pkg.advice_id, registered.parcels[0].advice_id);
+  const unpacked = await receiver.fetch(`/staff/receiving/packages/${pkg.id}/unpack`, {
+    revision:pkg.revision, batch_units:{quantity:1,location_id:locations.storage}, complete_unpack:true,
+  }, "POST", 201);
+  assert.equal(unpacked.items.length, 1);
+  const [item] = unpacked.items;
+  const identified = await receiver.fetch(`/staff/packages/${pkg.id}/identify`, {
+    revision:unpacked.revision, mode:"same_scope_batch", item_ids:[item.id], order_line_id:line.id,
+    service_group_id:line.group_id, auto_create_print_job:true, require_label_readback:true,
+  });
+  assert.equal(identified.label_readback_required, true);
+  await receiver.fetch("/staff/receiving/readback", {
+    print_job_id:identified.print_job.job.id, scanned_codes:[item.code],
+  });
+  const {plan} = await receiver.fetch("/staff/sampling-plans/lock", {
+    order_id:orderId, order_line_id:line.id, warehouse_id:defaultWarehouseId,
+    selection_method:"designated_samples", designated_item_ids:[item.id], allow_partial_batch:true,
+  }, "POST", 201);
+  const {compiled_batch: batch, tasks} = await receiver.fetch(`/staff/sampling-plans/${plan.id}/compile`, {});
+  assert.equal(tasks.length, 1);
+  assert.equal(batch.compiled_qty, 1);
+  assert.equal(batch.purchased_qty, 2);
+  assert.equal(batch.is_partial_batch, true);
+  assert.equal(batch.warehouse_id, defaultWarehouseId);
+  assert(batch.batch_code && batch.batch_sla_started_at && batch.batch_sla_due_at);
+  assert(Date.parse(batch.batch_sla_started_at) < Date.parse(batch.batch_sla_due_at));
+  return { orderId, batch, choose };
+}
+
 test("3. SLA start gates (unpaid/arrival/dependency lock), sla_started_at immutability, T32 pause/resume & holdOrder/resumeOrder sync", async () => {
   const admin = new Client();
   await admin.loginWithMfa("admin@qcw.test");
@@ -378,7 +471,7 @@ test("3. SLA start gates (unpaid/arrival/dependency lock), sla_started_at immuta
     409,
   );
 
-  // Pay order, still awaiting samples -> full ORDER start blocked, but independent batch succeeds!
+  // A prior payment flag is not a sample receipt, a real batch key or an order-wide SLA.
   await pool.query("update orders set paid_at=now(), state='awaiting_samples' where id=$1", [unpaidOrderId]);
   await admin.fetch(
     `/staff/admin/orders/${unpaidOrderId}/sla/start`,
@@ -393,23 +486,84 @@ test("3. SLA start gates (unpaid/arrival/dependency lock), sla_started_at immuta
     409,
   );
 
-  const batch1 = await admin.fetch(
-    `/staff/admin/orders/${unpaidOrderId}/sla/start`,
-    {
-      batch_key: "BATCH-1",
-      commitment_kind: "independent_batch",
-      partial_batch_allowed: true,
-      simulation: {
-        policy_id: seededPolicyId,
-        warehouse_id: defaultWarehouseId,
-        complexity_code: "L2",
-        quantity: 2,
-        ready_units_count: 1,
-      },
-    },
-    "POST",
-    201,
-  );
+  const simulated = {
+    order_id:unpaidOrderId, batch_key:"BATCH-1", policy_id:seededPolicyId, warehouse_id:defaultWarehouseId,
+    complexity_code:"L2", quantity:2, ready_units_count:1, persist_commitment:true,
+  };
+  const attempted = await admin.fetch(`/staff/admin/orders/${unpaidOrderId}/sla/start`, {
+    batch_key:"BATCH-1", commitment_kind:"independent_batch", partial_batch_allowed:true,
+    dependency_group_ready:true, simulation:simulated,
+  }, "POST", 409);
+  assert.equal(attempted.error.code, "SLA_GATE_SAMPLES_NOT_READY");
+  const {commitment: pending} = await admin.fetch("/staff/admin/capacity/simulate", simulated);
+  assert.equal(pending.status, "pending_start");
+  assert.equal(pending.commitment_kind, "independent_batch");
+  assert.equal(pending.warehouse_id, null);
+  const snapshot = async (id: string) => (await pool.query(`select o.state,o.sla_due_at,
+    (select count(*)::int from order_sla_commitments where order_id=o.id) as commitments,
+    (select count(*)::int from sla_clock_events where order_id=o.id) as clock_events,
+    (select count(*)::int from notifications where order_id=o.id and template like 'sla.%') as notifications
+    from orders o where o.id=$1`, [id])).rows[0]!;
+  const pendingSnapshot = await snapshot(unpaidOrderId);
+  assert.equal(pendingSnapshot.notifications, 0);
+  assert.equal(pendingSnapshot.clock_events, 1);
+  for (const override_type of ["extended", "manual_override"]) {
+    const denied = await admin.fetch(`/staff/admin/sla/${pending.id}/extend`, {
+      override_type, new_due_at:new Date(Date.parse(pending.current_due_at) + 86400000).toISOString(),
+      reason:"Unverified draft must remain pending", notify_customer:true,
+    }, "POST", 409);
+    assert.equal(denied.error.code, "MANUAL_SLA_REVIEW_REQUIRED");
+  }
+  assert.deepEqual(await snapshot(unpaidOrderId), pendingSnapshot);
+  await admin.fetch(`/staff/orders/${unpaidOrderId}/hold`, {reason:"First carton is missing"});
+  const restored = await admin.fetch(`/staff/orders/${unpaidOrderId}/resume`, {reason:"Resume inbound receiving"});
+  assert.equal(restored.state, "awaiting_samples");
+  const afterResume = await admin.fetch(`/staff/admin/orders/${unpaidOrderId}/sla`);
+  assert.deepEqual(afterResume.commitments[0], pending);
+  assert.deepEqual(await snapshot(unpaidOrderId), pendingSnapshot);
+
+  const customer = new Client();
+  await customer.loginWithMfa("customer@qcw.test");
+  const {orderId, batch, choose} = await receiveFirstInspectionBatch(customer);
+  const startPath = `/staff/admin/orders/${orderId}/sla/start`;
+  const startInput = {
+    batch_key:batch.batch_code, commitment_kind:"independent_batch", partial_batch_allowed:true,
+    dependency_group_ready:true, simulation:{policy_id:seededPolicyId, warehouse_id:defaultWarehouseId,
+      complexity_code:"L2", quantity:2, ready_units_count:2, start_at:"2020-01-02T10:00:00+08:00"},
+  };
+  const first = await snapshot(orderId);
+  assert.equal(first.state, "queued");
+  assert.equal(first.commitments, 0);
+  const noTotal = await admin.fetch(startPath, {batch_key:"ORDER", commitment_kind:"order_total"}, "POST", 409);
+  assert.equal(noTotal.error.code, "MANUAL_SLA_REVIEW_REQUIRED");
+  const mismatched = await admin.fetch(startPath, {...startInput, commitment_kind:"compare_group"}, "POST", 409);
+  assert.equal(mismatched.error.code, "SLA_GATE_DEPENDENCY_LOCKED");
+  const wrongOrder = await admin.fetch(`/staff/admin/orders/${unpaidOrderId}/sla/start`, startInput, "POST", 409);
+  assert.equal(wrongOrder.error.code, "SLA_GATE_SAMPLES_NOT_READY");
+  const manual = await admin.fetch(startPath, {
+    ...startInput, simulation:{...startInput.simulation, complexity_code:"L4"},
+  }, "POST", 409);
+  assert.equal(manual.error.code, "MANUAL_SLA_REVIEW_REQUIRED");
+  await choose("wait_for_all");
+  const waiting = await admin.fetch(startPath, startInput, "POST", 409);
+  assert.equal(waiting.error.code, "SLA_GATE_SAMPLES_NOT_READY");
+  assert.deepEqual(await snapshot(orderId), first, "Failed starts cannot alter a clock, ETA, event or notification.");
+  await choose("independent_first");
+
+  // Re-read current approval, without resetting the original compiler evidence.
+  const batch1 = await admin.fetch(startPath, startInput, "POST", 201);
+  assert.equal(batch1.commitment.sla_started_at, batch.batch_sla_started_at);
+  assert.equal(batch1.commitment.original_due_at, batch.batch_sla_due_at);
+  assert.equal(batch1.commitment.current_due_at, batch.batch_sla_due_at);
+  assert.equal(batch1.commitment.warehouse_id, batch.warehouse_id);
+  assert.equal(batch1.commitment.commitment_kind, "independent_batch");
+  assert.equal(batch1.commitment.batch_key, batch.batch_code);
+  assert.equal(batch1.commitment.status, "active");
+  assert.deepEqual((await snapshot(orderId)).sla_due_at, first.sla_due_at);
+  const alreadyStarted = await admin.fetch("/staff/admin/capacity/simulate", {
+    ...simulated, order_id:orderId, batch_key:batch.batch_code,
+  }, "POST", 409);
+  assert.equal(alreadyStarted.error.code, "SLA_ALREADY_STARTED");
   const commitmentId = batch1.commitment.id as string;
   assert.ok(batch1.commitment.sla_started_at);
   assert.ok(batch1.commitment.original_due_at);
@@ -417,8 +571,8 @@ test("3. SLA start gates (unpaid/arrival/dependency lock), sla_started_at immuta
 
   // Re-starting same batch_key blocked + DB trigger blocks tampering sla_started_at / original_due_at / DELETE
   await admin.fetch(
-    `/staff/admin/orders/${unpaidOrderId}/sla/start`,
-    { batch_key: "BATCH-1", commitment_kind: "independent_batch", partial_batch_allowed: true },
+    `/staff/admin/orders/${orderId}/sla/start`,
+    { batch_key: batch.batch_code, commitment_kind: "independent_batch", partial_batch_allowed: true },
     "POST",
     409,
   );
@@ -465,24 +619,27 @@ test("3. SLA start gates (unpaid/arrival/dependency lock), sla_started_at immuta
   );
 
   // Verify operations.ts holdOrder / resumeOrder hook pauses & resumes SLA commitments in sync
-  const held = await admin.fetch(`/staff/orders/${unpaidOrderId}/hold`, { reason: "Staff inspection bench re-calibration hold" }, "POST", 200);
+  const held = await admin.fetch(`/staff/orders/${orderId}/hold`, { reason: "Staff inspection bench re-calibration hold" }, "POST", 200);
   assert.equal(held.state, "on_hold");
-  let readAfterHold = await admin.fetch(`/staff/admin/orders/${unpaidOrderId}/sla`);
+  let readAfterHold = await admin.fetch(`/staff/admin/orders/${orderId}/sla`);
   assert.equal(readAfterHold.commitments[0].status, "paused");
+  const stillHeld = await admin.fetch(`/staff/admin/sla/${commitmentId}/resume`,
+    {reason:"Manual resume cannot override the order hold"}, "POST", 409);
+  assert.equal(stillHeld.error.code, "SLA_GATE_ORDER_STATE");
 
   // Backdate pause/hold slightly and resume via /staff/orders/:id/resume
   await pool.query("update order_sla_commitments set pause_started_at = now() - interval '60 seconds' where id=$1", [commitmentId]);
-  await pool.query("update orders set held_at = now() - interval '60 seconds' where id=$1", [unpaidOrderId]);
-  const unheld = await admin.fetch(`/staff/orders/${unpaidOrderId}/resume`, { reason: "Calibration completed; resuming order" }, "POST", 200);
-  assert.equal(unheld.state, "awaiting_samples");
-  const readAfterUnhold = await admin.fetch(`/staff/admin/orders/${unpaidOrderId}/sla`);
+  await pool.query("update orders set held_at = now() - interval '60 seconds' where id=$1", [orderId]);
+  const unheld = await admin.fetch(`/staff/orders/${orderId}/resume`, { reason: "Calibration completed; resuming order" }, "POST", 200);
+  assert.equal(unheld.state, "queued");
+  const readAfterUnhold = await admin.fetch(`/staff/admin/orders/${orderId}/sla`);
   assert.equal(readAfterUnhold.commitments[0].status, "active");
   assert(readAfterUnhold.events.some((e: { event_type: string }) => e.event_type === "resumed"));
 
   const notifs = (
     await pool.query<{ template: string }>(
       "select template from notifications where order_id=$1 order by created_at asc",
-      [unpaidOrderId],
+      [orderId],
     )
   ).rows.map((r) => r.template);
   assert(notifs.includes("sla.started"));
@@ -490,7 +647,8 @@ test("3. SLA start gates (unpaid/arrival/dependency lock), sla_started_at immuta
   assert(notifs.includes("sla.resumed"));
 
   // Extend active commitment: preserves immutable sla_started_at & original_due_at while shifting current_due_at
-  const extendedDueIso = new Date(Date.now() + 7 * 86400 * 1000).toISOString();
+  const originalHeader = (await snapshot(orderId)).sla_due_at;
+  const extendedDueIso = new Date(Date.parse(readAfterUnhold.commitments[0].current_due_at) + 7 * 86400 * 1000).toISOString();
   const extendedRes = await admin.fetch(
     `/staff/admin/sla/${commitmentId}/extend`,
     {
@@ -505,6 +663,7 @@ test("3. SLA start gates (unpaid/arrival/dependency lock), sla_started_at immuta
   assert.equal(extendedRes.commitment.status, "extended");
   assert.equal(extendedRes.commitment.sla_started_at, batch1.commitment.sla_started_at);
   assert.equal(extendedRes.commitment.original_due_at, batch1.commitment.original_due_at);
+  assert.deepEqual((await snapshot(orderId)).sla_due_at, originalHeader, "One batch cannot extend the whole order.");
 
   // P1-3: Compare/Golden simulation cannot bypass dependency_locked arrival gate via commitment_kind='independent_batch'
   await admin.fetch(
@@ -567,17 +726,14 @@ test("3. SLA start gates (unpaid/arrival/dependency lock), sla_started_at immuta
     "POST",
     409,
   );
-  const customer = new Client();
-  await customer.loginWithMfa("customer@qcw.test");
-  await pool.query("update orders set state='awaiting_samples', revision=revision where id=$1", [unpaidOrderId]);
-  const revRow = (await pool.query<{ revision: number }>("select revision from orders where id=$1", [unpaidOrderId])).rows[0]!;
-  await customer.fetch(`/orders/${unpaidOrderId}/cancel`, { revision: revRow.revision }, "POST", 200);
-  const afterCancel = await admin.fetch(`/staff/admin/orders/${unpaidOrderId}/sla`);
+  const revRow = (await pool.query<{ revision: number }>("select revision from orders where id=$1", [orderId])).rows[0]!;
+  await customer.fetch(`/orders/${orderId}/cancel`, { revision: revRow.revision }, "POST", 200);
+  const afterCancel = await admin.fetch(`/staff/admin/orders/${orderId}/sla`);
   assert.equal(afterCancel.commitments[0].status, "cancelled");
   assert(afterCancel.events.some((e: { event_type: string }) => e.event_type === "cancelled"));
   // P1-3: Cancelled order cannot start SLA
   await admin.fetch(
-    `/staff/admin/orders/${unpaidOrderId}/sla/start`,
+    `/staff/admin/orders/${orderId}/sla/start`,
     { batch_key: "POST-CANCEL", commitment_kind: "order_total" },
     "POST",
     409,

@@ -7,11 +7,11 @@ import { hasDeclaredVariant, matchesDeclaredVariant, type VariantAllocations } f
 import { assertBenchmarkCallableForMatching, type GoldenBenchmarkContract } from "./golden-sample-contract";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { applyPaidScope, preflightArchivedVideo, queuePaidScopeGaps } from "./paid-scope-recovery";
-import { inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
+import { inspectionTaskWarehouse, inspectionWarehouseAllowed, inspectionWarehouseJoin, queueAction, queueOrderSql, queueStateSql } from "./inspection-queue";
 import { businessDeadline, parseDateList, recordSampledOrderReceipt } from "./orders";
 import { resolveFrozenLineSlaDays, type FrozenSlaLine } from "./frozen-batch-sla";
 import { readInspectionBatchDelivery } from "./inspection-batch-agreement";
-import { verifiedPhysicalReadiness } from "./batch-readiness-evidence";
+import { verifiedBatchReadiness, verifiedPhysicalReadiness } from "./batch-readiness-evidence";
 import { requireVideoTaskRoute } from "./commercial-video";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
 import { purchasedWeighing } from "./weighing-execution";
@@ -1906,6 +1906,92 @@ async function bindCompiledInspectionDispatch(db: DB, actor: Actor, taskId: stri
   }
 }
 
+type QueuedGroupTask = {
+  id:string; group_id:string; state:string; assignee_id:string|null;
+  template_version_id:string; warehouse_id:string|null; pristine:boolean;
+};
+
+// readyOrder can reserve the full matching group on the final sticker scan.
+// This is not an exemption for an arbitrary reservation held by the same customer.
+async function lockReservedMatchingTask(
+  db: DB, plan: Record<string,any>, reservationId:string, benchmarkId:string, warehouseId:string,
+): Promise<QueuedGroupTask> {
+  // The compiler already holds the order, benchmark, reference and reservation.
+  // Dispatch can take the task first; avoid an inverse wait on an in-flight claim.
+  let taskId:string|undefined;
+  try {
+    const {rows} = await db.query<{id:string}>(`
+      SELECT t.id FROM reference_reservations rr
+      JOIN inspection_groups g ON g.id=rr.group_id AND g.reference_id=rr.reference_id AND g.purpose='reference_match'
+      JOIN inspection_tasks t ON t.group_id=g.id AND t.order_line_id=g.order_line_id AND t.state<>'VOID'
+      JOIN order_lines l ON l.id=g.order_line_id AND l.options->>'reference_id'=rr.reference_id::text
+      JOIN commerce_service_groups c ON c.id::text=l.options->>'service_group_id'
+        AND c.converted_order_id=l.order_id AND c.org_id=l.org_id AND c.reference_sample_id=rr.reference_id
+      JOIN reference_samples r ON r.id=rr.reference_id AND r.org_id=l.org_id
+      JOIN golden_sample_benchmarks b ON b.reference_sample_id=r.id AND b.org_id=r.org_id AND b.item_id=r.item_id
+      WHERE rr.id=$1 AND rr.released_at IS NULL AND rr.reference_id=$10 AND l.id=$2 AND l.order_id=$3 AND l.org_id=$4
+        AND c.id=$5 AND c.cart_id=$6 AND c.service_type='reference_match'
+        AND c.sampling_strategy='full' AND NOT c.is_full_batch_inbound AND l.attributes->>'sampling_strategy'='full'
+        AND c.purchased_base_inspection_qty=l.quantity AND c.expected_inbound_qty=l.quantity AND l.quantity=$7
+        AND b.id=$8 AND b.warehouse_id=$9 AND b.qa_approved_by IS NOT NULL AND b.sealed_at IS NOT NULL
+        AND c.locked_benchmark_version=b.version
+        AND r.authorization_snapshot->>'benchmark_id'=b.id::text AND r.authorization_snapshot->>'version'=b.version::text
+        AND r.archived_measurement_spec_hash=b.archived_measurement_spec_hash AND r.benchmark_state=b.state
+        AND r.custody_receivable_settled AND r.custody_contract_id::text=b.custody_contract_id AND r.frozen_reason IS NULL
+        AND (l.attributes#>'{measurement_execution,reference}' IS NULL OR (
+          l.attributes#>>'{measurement_execution,reference,benchmark_id}'=b.id::text AND
+          l.attributes#>>'{measurement_execution,reference,snapshot_hash}'=b.archived_measurement_spec_hash))
+      FOR UPDATE OF t,g,l,c NOWAIT`,
+      [reservationId,plan.order_line_id,plan.order_id,plan.org_id,plan.service_group_id,plan.commerce_cart_id,
+        plan.purchased_base_qty,benchmarkId,warehouseId,plan.line_options.reference_id]);
+    if (rows.length===1) taskId=rows[0]!.id;
+  } catch (error) {
+    guard((error as {code?:string}).code!=="55P03","VERSION_CONFLICT",
+      "The reserved matching task is changing. Reload the batch and retry.",409);
+    throw error;
+  }
+  guard(taskId,"BENCHMARK_IN_USE","This reservation cannot be used for the selected matching group.",409);
+
+  // Take a fresh snapshot after locking the task. Even a completed and
+  // resealed callout, or a draft with no submitted result yet, is real work.
+  const task=await one<QueuedGroupTask>(db,`
+    SELECT t.id,t.group_id,t.state,t.assignee_id,t.template_version_id,t.warehouse_id,
+      (t.revision=1 AND t.execution_generation=1 AND t.planned_assignee_id IS NULL
+        AND t.workstation_id IS NULL AND t.paused_at IS NULL AND t.pause_reason IS NULL
+        AND t.compiled_batch_id IS NULL AND t.sampling_plan_version_id IS NULL AND t.reinspection_case_id IS NULL
+        AND t.batch_sla_due_at IS NULL AND t.required_skill_code IS NULL AND NOT t.calibration_verified
+        AND cardinality(t.compiled_modules)=0 AND cardinality(t.required_device_roles)=0
+        AND cardinality(t.functional_test_groups)=0 AND cardinality(t.active_instruction_ids)=0
+        AND t.instruction_generation=0 AND t.applied_measurement_spec_version_id IS NULL
+        AND t.measurement_template_version_id IS NULL AND t.active_camera_preset_code IS NULL
+        AND t.workbench_autosave_at IS NULL AND t.last_sync_client_seq=0
+        AND NOT EXISTS (SELECT 1 FROM inspection_tasks other WHERE other.order_line_id=t.order_line_id
+          AND other.id<>t.id AND other.state<>'VOID' AND other.group_id IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM dispatch_work_items w WHERE w.inspection_task_id=t.id
+          OR (w.task_domain='inspection' AND lower(w.source_entity_id)=t.id::text))
+        AND NOT EXISTS (SELECT 1 FROM inspection_results WHERE task_id=t.id)
+        AND NOT EXISTS (SELECT 1 FROM inspection_defect_findings WHERE inspection_task_id=t.id)
+        AND NOT EXISTS (SELECT 1 FROM task_evidence WHERE task_id=t.id)
+        AND NOT EXISTS (SELECT 1 FROM media_assets WHERE task_id=t.id)
+        AND NOT EXISTS (SELECT 1 FROM capture_commands WHERE inspection_task_id=t.id)
+        AND NOT EXISTS (SELECT 1 FROM media_evidence_links WHERE (entity_type='inspection_task' AND entity_id=t.id)
+          OR (entity_type='comparison_group' AND entity_id=t.group_id))
+        AND NOT EXISTS (SELECT 1 FROM comparison_assessments WHERE task_id=t.id)
+        AND NOT EXISTS (SELECT 1 FROM comparison_side_by_side_evidence WHERE task_id=t.id)
+        AND NOT EXISTS (SELECT 1 FROM golden_sample_callout_events WHERE task_id=t.id)
+        AND NOT EXISTS (SELECT 1 FROM golden_sample_benchmarks WHERE task_id=t.id OR active_callout_task_id=t.id)
+        AND NOT EXISTS (SELECT 1 FROM labor_time_events WHERE inspection_task_id=t.id)
+        AND NOT EXISTS (SELECT 1 FROM inspection_task_exceptions WHERE task_id=t.id)
+        AND NOT EXISTS (SELECT 1 FROM order_instruction_task_bindings WHERE task_id=t.id)
+        AND NOT EXISTS (SELECT 1 FROM report_qa_return_items WHERE task_id=t.id)
+      ) pristine
+    FROM inspection_tasks t WHERE t.id=$1`,[taskId]);
+  guard(task.state==="READY" && task.pristine && !task.assignee_id &&
+    task.template_version_id===plan.template_version_id && (!task.warehouse_id || task.warehouse_id===warehouseId),
+    "SAMPLING_PLAN_ALREADY_STARTED","Review the reserved matching task before compiling this plan.",409);
+  return task;
+}
+
 export async function compileSamplingPlanBatch(
   db: DB,
   actor: Actor,
@@ -1921,6 +2007,7 @@ export async function compileSamplingPlanBatch(
   const plan = await one<Record<string, any>>(
     db,
     `SELECT spv.*, o.state AS order_state, o.submission_snapshot, o.commercial_snapshot, o.commerce_cart_id, o.paid_at,
+            o.sla_due_at AS prior_order_due_at, o.samples_ready_at AS prior_order_receipt_at,
             ol.template_version_id, ol.options AS line_options, ol.attributes AS line_attributes,
             st.code AS service_type, c.slug AS category_code
      FROM sampling_plan_versions spv
@@ -1952,6 +2039,7 @@ export async function compileSamplingPlanBatch(
     await db.query<Record<string, any>>(
       `SELECT spi.*, ei.declared_fields, wi.actual_attributes, wi.identity_state, wi.custody_state,
               wi.org_id AS item_org_id, wi.received_at, wi.identified_at, p.state AS parcel_state,
+              wi.service_group_id AS physical_group_id, p.warehouse_id AS physical_warehouse_id,
               COALESCE(wi.label_readback_required, false) AS label_readback_required,
               wi.label_readback_verified_at, statement_timestamp() AS evidence_observed_at
        FROM sampling_plan_items spi
@@ -1978,10 +2066,12 @@ export async function compileSamplingPlanBatch(
       409,
     );
   }
-  guard(verifiedPhysicalReadiness(selectedPlanItems.map(sit => ({
+  const physicalFacts = selectedPlanItems.map(sit => ({
     receivedAt:sit.received_at, identifiedAt:sit.identified_at, labelReadbackRequired:sit.label_readback_required,
     verifiedReadbackAt:sit.label_readback_verified_at,
-  })), selectedPlanItems[0]!.evidence_observed_at), "CANDIDATE_NOT_IDENTIFIED",
+  }));
+  const physicalAt = verifiedPhysicalReadiness(physicalFacts, selectedPlanItems[0]!.evidence_observed_at);
+  guard(physicalAt, "CANDIDATE_NOT_IDENTIFIED",
   "The batch requires recorded physical receipt, identification and any required label readback in that order.", 409);
 
   // Compare group dependency: NEVER compile partial compare batch with missing members!
@@ -1999,13 +2089,15 @@ export async function compileSamplingPlanBatch(
   }
 
   const referenceId = plan.line_options?.reference_id ?? null;
+  let reservedMatch:QueuedGroupTask | undefined;
   if (plan.service_type === "reference_match") {
-    const canonicalBench = (
+    const canonicalRows = (
       await db.query<Record<string, any>>(
         `SELECT * FROM golden_sample_benchmarks WHERE reference_sample_id = $1 FOR UPDATE`,
         [referenceId],
       )
-    ).rows[0];
+    ).rows;
+    const canonicalBench = canonicalRows[0];
     if (canonicalBench) {
       const benchContract: GoldenBenchmarkContract = {
         benchmarkId: String(canonicalBench.id),
@@ -2066,12 +2158,18 @@ export async function compileSamplingPlanBatch(
         [referenceId],
       )
     ).rows[0];
-    guard(
-      !activeReservation,
-      "BENCHMARK_IN_USE",
-      "The selected Golden Sample benchmark is already reserved by an active matching inspection.",
-      409,
-    );
+    if (activeReservation) {
+      guard(canonicalRows.length===1 && canonicalBench && warehouseId && warehouseId===plan.warehouse_id &&
+        selectedPlanItems.every(s=>s.assignment_id && s.expected_item_id &&
+          s.physical_group_id===plan.service_group_id && s.physical_warehouse_id===warehouseId),
+        "BENCHMARK_IN_USE","This reservation cannot be used for the selected matching group.",409);
+      reservedMatch=await lockReservedMatchingTask(db,plan,activeReservation.id,canonicalBench.id,warehouseId);
+    } else {
+      const orphan=await db.query(`SELECT id FROM inspection_tasks WHERE order_line_id=$1
+        AND group_id IS NOT NULL AND state<>'VOID' LIMIT 1`,[plan.order_line_id]);
+      guard(!orphan.rows.length,"SAMPLING_PLAN_ALREADY_STARTED",
+        "Resolve the matching task without a current reservation before compiling.",409);
+    }
   }
 
   const allModules = new Set<string>();
@@ -2225,11 +2323,10 @@ export async function compileSamplingPlanBatch(
   // Keep processing verified items when the contract is unresolvable. Never
   // manufacture a deadline; exceptionally large terms need manual scheduling.
   if (slaDays !== null && slaDays > MAX_AUTOMATIC_SLA_BUSINESS_DAYS) slaDays = null;
+  // Capture the date only after the same transaction has verified all
+  // delivery gates and bound the exact selected positions.
   let batchSlaDueAt: Date | null = null;
-  if (slaDays !== null) {
-    const { holidays, extraWorkdays } = await resolveCalendarParams(db);
-    batchSlaDueAt = businessDeadline(new Date(), slaDays, holidays, extraWorkdays);
-  } else {
+  if (slaDays === null) {
     warnings.push("Batch SLA deadline requires manual verification against the accepted order line.");
   }
   const otherIncomplete = await one<{ n: number }>(
@@ -2303,6 +2400,9 @@ export async function compileSamplingPlanBatch(
   const remainingExpected = new Map(freeExpectedRows.map(exp => [exp.id, exp]));
   const scopedVariants = freeExpectedRows.some(exp => hasDeclaredVariant(exp.declared_fields));
   const boundAssignmentIds: string[] = [];
+  const compiledTaskIds: string[] = [];
+  let dependencyReadyAt: Date | null = plan.service_type === "compare" ? physicalAt : null;
+  let reusedQueuedGroup = false;
 
   for (const sit of selectedPlanItems) {
     let assignId = sit.assignment_id as string | null;
@@ -2390,7 +2490,7 @@ export async function compileSamplingPlanBatch(
                compiled_modules = $6::text[],
                required_device_roles = $7::text[],
                calibration_verified = $8,
-               batch_sla_due_at = $9,
+               batch_sla_due_at = COALESCE(batch_sla_due_at,$9),
                functional_test_groups = $10::integer[],
                revision = revision + 1
            WHERE id = $1`,
@@ -2434,7 +2534,7 @@ export async function compileSamplingPlanBatch(
         );
         taskRowId = taskRow.id;
       }
-      await bindCompiledInspectionDispatch(db, actor, taskRowId, warehouseId, requiredSkillCode, batchSlaDueAt);
+      compiledTaskIds.push(taskRowId);
     }
   }
 
@@ -2442,10 +2542,7 @@ export async function compileSamplingPlanBatch(
     // A three-to-two conversion can already have queued one uncompiled compare
     // group via readyOrder(). Bind the plan to that exact, untouched task. A
     // second group would leave a phantom pending inspection at QA/publication.
-    const pending = plan.service_type==="compare" ? (await db.query<{
-      id:string;group_id:string;state:string;assignee_id:string|null;template_version_id:string;
-      warehouse_id:string|null;pristine:boolean;
-    }>(`SELECT t.id,t.group_id,t.state,t.assignee_id,t.template_version_id,t.warehouse_id,
+    const pending = plan.service_type==="compare" ? (await db.query<QueuedGroupTask>(`SELECT t.id,t.group_id,t.state,t.assignee_id,t.template_version_id,t.warehouse_id,
          (g.purpose='compare' AND g.reference_id IS NULL AND t.sampling_plan_version_id IS NULL
            AND NOT EXISTS (SELECT 1 FROM inspection_results ir WHERE ir.task_id=t.id)
            AND NOT EXISTS (SELECT 1 FROM inspection_defect_findings d WHERE d.inspection_task_id=t.id)
@@ -2453,10 +2550,11 @@ export async function compileSamplingPlanBatch(
            AND NOT EXISTS (SELECT 1 FROM comparison_assessments ca WHERE ca.task_id=t.id)) pristine
        FROM inspection_tasks t JOIN inspection_groups g ON g.id=t.group_id AND g.order_line_id=t.order_line_id
        WHERE t.order_line_id=$1 AND t.state<>'VOID' AND t.compiled_batch_id IS NULL
-       ORDER BY t.id FOR UPDATE OF t,g`,[plan.order_line_id])).rows : [];
+       ORDER BY t.id FOR UPDATE OF t,g`,[plan.order_line_id])).rows : reservedMatch ? [reservedMatch] : [];
     let grpTask:{id:string};
     if(pending.length) {
       const task=pending[0];
+      reusedQueuedGroup = true;
       guard(pending.length===1 && task.state==="READY" && task.pristine && !task.assignee_id &&
         task.template_version_id===plan.template_version_id && (!task.warehouse_id||task.warehouse_id===warehouseId),
         "SAMPLING_PLAN_ALREADY_STARTED","Review the active comparison task before compiling this plan.",409);
@@ -2465,12 +2563,18 @@ export async function compileSamplingPlanBatch(
         [task.group_id,plan.order_line_id])).rows;
       const expected=new Set(boundAssignmentIds);
       guard(expected.size===boundAssignmentIds.length && members.length===expected.size &&
-        members.every(member=>expected.has(member.assignment_id)), "COMPARE_GROUP_INCOMPLETE",
-        "The queued comparison group does not match the locked samples.",409);
+        members.every(member=>expected.has(member.assignment_id)),
+        reservedMatch ? "ORDER_GATE_UNSATISFIED" : "COMPARE_GROUP_INCOMPLETE",
+        reservedMatch ? "The reserved matching group does not match the locked samples." :
+          "The queued comparison group does not match the locked samples.",409);
+      if (reservedMatch) {
+        guard((await inspectionTaskWarehouse(db,task.id,actor)) === warehouseId,"WAREHOUSE_SCOPE_DENIED",
+          "The reserved matching group does not belong to the current inventory warehouse.",403);
+      }
       grpTask=await one<{id:string}>(db,`UPDATE inspection_tasks SET warehouse_id=COALESCE($2,warehouse_id),
           required_skill_code=COALESCE($3,required_skill_code),sampling_plan_version_id=$4,compiled_batch_id=$5,
           compiled_modules=$6::text[],required_device_roles=$7::text[],calibration_verified=$8,
-          batch_sla_due_at=$9,revision=revision+1 WHERE id=$1 RETURNING id`,
+          batch_sla_due_at=COALESCE(batch_sla_due_at,$9),revision=revision+1 WHERE id=$1 RETURNING id`,
         [task.id,warehouseId,requiredSkillCode,plan.id,compiledBatch.id,[...allModules],requiredDeviceRoles,calibrationReady,batchSlaDueAt]);
     } else {
       const grp = await one<{ id: string }>(
@@ -2513,7 +2617,13 @@ export async function compileSamplingPlanBatch(
         ],
       );
     }
-    await bindCompiledInspectionDispatch(db, actor, grpTask.id, warehouseId, requiredSkillCode, batchSlaDueAt);
+    if (plan.service_type === "reference_match") {
+      const {reserved_at} = await one<{reserved_at:Date}>(db,`SELECT r.reserved_at FROM reference_reservations r
+        JOIN inspection_tasks t ON t.group_id=r.group_id
+        WHERE t.id=$1 AND r.reference_id=$2 AND r.released_at IS NULL`,[grpTask.id,referenceId]);
+      dependencyReadyAt = reserved_at;
+    }
+    compiledTaskIds.push(grpTask.id);
   }
 
   await db.query(`UPDATE sampling_plan_versions SET status = 'compiled', updated_at = now() WHERE id = $1`, [planId]);
@@ -2522,18 +2632,89 @@ export async function compileSamplingPlanBatch(
     await db.query(
       `UPDATE orders
        SET state = 'queued',
-           sla_due_at = COALESCE(sla_due_at, $2),
            revision = revision + 1
        WHERE id = $1`,
-      [plan.order_id, batchSlaDueAt],
+      [plan.order_id],
     );
   }
   await recordSampledOrderReceipt(db, plan.order_id);
-  const delivery = await readInspectionBatchDelivery(db, plan.order_id, plan.org_id, plan.service_type, true);
+  const delivery = await readInspectionBatchDelivery(db, plan.order_id, plan.org_id, plan.service_type, dependencyReadyAt);
   guard(delivery.ready, "ORDER_GATE_UNSATISFIED",
     !delivery.ready && delivery.reason === "approval_required"
       ? "Confirm independent batch inspection before starting a partial delivery."
       : "Verify the required parcels and commissioned items before starting this delivery.", 409);
+  const { observed_at }=await one<{observed_at:Date}>(db,"SELECT statement_timestamp() AS observed_at",[]);
+  const acceptedScopeAt = reusedQueuedGroup && delivery.allArrivedAt
+    ? (plan.service_type === "reference_match" ? dependencyReadyAt : plan.prior_order_receipt_at) ?? plan.created_at
+    : plan.created_at;
+  const startedAt=verifiedBatchReadiness({ paidAt:plan.paid_at, scopeLockedAt:acceptedScopeAt,
+    deliveryGatesReadyAt:delivery.at, actualNotAfter:observed_at, items:physicalFacts });
+  guard(startedAt,"ORDER_GATE_UNSATISFIED","The batch has no complete verified readiness timestamp.",409);
+  if (slaDays !== null) {
+    const {holidays,extraWorkdays}=await resolveCalendarParams(db);
+    batchSlaDueAt=businessDeadline(startedAt,slaDays,holidays,extraWorkdays);
+    if (reusedQueuedGroup && plan.prior_order_due_at) {
+      const existingDue = new Date(plan.prior_order_due_at);
+      // A previously queued whole group can already have a customer promise.
+      // Preserve a stricter one; a contradictory past date needs manual review.
+      if (existingDue < startedAt) batchSlaDueAt=null;
+      else if (existingDue < batchSlaDueAt) batchSlaDueAt=existingDue;
+    }
+  }
+  // The readiness fact can be valid even when no deadline can be published.
+  // Capacity may open a clock only when both dates have verified authority.
+  await db.query(`UPDATE compiled_task_batches SET batch_sla_started_at=$2,batch_sla_due_at=$3,
+      readiness_warnings=CASE WHEN $3::timestamptz IS NULL AND batch_sla_days IS NOT NULL
+        THEN readiness_warnings||'["Verify the existing deadline before starting a new batch SLA."]'::jsonb
+        ELSE readiness_warnings END
+    WHERE id=$1 AND org_id=$4`,[compiledBatch.id,startedAt,batchSlaDueAt,plan.org_id]);
+  const taskDates=(await db.query<{id:string;batch_sla_due_at:Date|null}>(`
+    UPDATE inspection_tasks SET batch_sla_due_at=COALESCE(batch_sla_due_at,$2)
+    WHERE compiled_batch_id=$1 AND id=ANY($3::uuid[]) RETURNING id,batch_sla_due_at`,[
+    compiledBatch.id,batchSlaDueAt,compiledTaskIds,
+  ])).rows;
+  for (const task of taskDates) {
+    await bindCompiledInspectionDispatch(db, actor, task.id, warehouseId, requiredSkillCode, task.batch_sla_due_at);
+  }
+  // Do not present any one partial batch as the order-wide promise. Only
+  // initialize that legacy summary once every active position has a real
+  // scheduled task; never replace an existing (possibly signed) deadline.
+  if (delivery.allArrivedAt) await db.query(`WITH current_scope AS (
+    SELECT e.id,(SELECT max(t.batch_sla_due_at)
+      FROM inspection_tasks t JOIN compiled_task_batches b ON b.id=t.compiled_batch_id
+        AND b.org_id=l.org_id AND b.status<>'cancelled' AND b.batch_sla_started_at IS NOT NULL
+      WHERE t.order_line_id=l.id AND t.state<>'VOID' AND
+        (t.assignment_id=a.id OR EXISTS(SELECT 1 FROM group_members gm
+          WHERE gm.group_id=t.group_id AND gm.order_line_id=l.id AND gm.assignment_id=a.id))) AS due_at
+    FROM order_lines l JOIN expected_items e ON e.order_line_id=l.id AND e.in_scope
+    LEFT JOIN order_line_item_links a ON a.expected_item_id=e.id AND a.order_line_id=l.id
+      AND a.org_id=l.org_id AND a.unlinked_at IS NULL
+    WHERE l.order_id=$1 AND l.org_id=$2
+  ), known AS (
+    SELECT max(due_at) AS due_at FROM current_scope HAVING count(*)>0 AND count(due_at)=count(*)
+  )
+  UPDATE orders o SET sla_due_at=known.due_at,revision=o.revision+1 FROM known
+    WHERE o.id=$1 AND o.org_id=$2 AND o.sla_due_at IS NULL AND o.sampled_receipt_verified_at IS NOT NULL`,[
+    plan.order_id,plan.org_id,
+  ]);
+  const pendingAgreedSchedule = (await db.query<Record<string,any>>(`SELECT i.* FROM order_inspection_instructions i
+    WHERE i.order_id=$1 AND i.org_id=$2 AND i.authorized_at IS NOT NULL AND i.applied_at IS NULL
+      AND i.status IN ('approved','awaiting_payment') AND i.sla_impact_business_days<>0
+      AND i.proposed_scope_delta #>> '{schedule,target_digest}' IS NOT NULL
+    ORDER BY i.id`, [plan.order_id,plan.org_id])).rows;
+  if (pendingAgreedSchedule.length) {
+    // Reuse the exact authorization proof check. If scheduling this batch
+    // would change an already accepted adjustment, roll back the compilation
+    // rather than silently invalidating that customer's terms.
+    const {verifyInstructionPlan}=await import("./instruction-delta");
+    const {loadScopedOrderTasks}=await import("./instruction-scope");
+    const order=await one<{id:string;sla_due_at:Date|null}>(db,
+      "SELECT id,sla_due_at FROM orders WHERE id=$1 AND org_id=$2",[plan.order_id,plan.org_id]);
+    const currentTasks=await loadScopedOrderTasks(db,plan.order_id);
+    for (const adjustment of pendingAgreedSchedule) {
+      await verifyInstructionPlan(db,order,adjustment,currentTasks);
+    }
+  }
 
   await event(db, "sampling.batch_compiled", {
     org_id: plan.org_id,

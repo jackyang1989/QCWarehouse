@@ -16,11 +16,14 @@ import {
   type Actor,
 } from "./common";
 import {
+  assertIntakeParcelAccess,
   attachEvidence,
   candidates,
   checkIn,
   getIntakeContext,
+  lockIntakeLocations,
   validCarrier,
+  verifiedLateUnpackStatus,
   waybill,
 } from "./intake";
 import {
@@ -395,7 +398,7 @@ export async function getReceivingWorkbenchState(
        LEFT JOIN warehouses w ON w.id = rs.warehouse_id
        LEFT JOIN workstations ws ON ws.id = rs.workstation_id
        WHERE rs.operator_id = $1 AND rs.status = 'active'
-         AND ($2::uuid[] IS NULL OR rs.warehouse_id IS NULL OR rs.warehouse_id = ANY($2::uuid[]))
+         AND ($2::uuid[] IS NULL OR rs.warehouse_id = ANY($2::uuid[]))
        ORDER BY rs.started_at DESC LIMIT 1`,
       [actor.id, effectiveFilter],
     )
@@ -404,15 +407,17 @@ export async function getReceivingWorkbenchState(
   const recentScans = activeSession
     ? (
         await db.query(
-          `SELECT * FROM receiving_scan_events WHERE session_id = $1 ORDER BY created_at DESC LIMIT 25`,
-          [activeSession.id],
+          `SELECT * FROM receiving_scan_events WHERE session_id = $1
+             AND ($2::uuid[] IS NULL OR warehouse_id = ANY($2::uuid[]))
+           ORDER BY created_at DESC LIMIT 25`,
+          [activeSession.id,effectiveFilter],
         )
       ).rows
     : (
         await db.query(
           `SELECT * FROM receiving_scan_events
            WHERE operator_id = $1
-             AND ($2::uuid[] IS NULL OR warehouse_id IS NULL OR warehouse_id = ANY($2::uuid[]))
+             AND ($2::uuid[] IS NULL OR warehouse_id = ANY($2::uuid[]))
            ORDER BY created_at DESC LIMIT 25`,
           [actor.id, effectiveFilter],
         )
@@ -432,7 +437,10 @@ export async function getReceivingWorkbenchState(
        FROM packages p
        LEFT JOIN storage_locations sl ON sl.id = p.location_id
        LEFT JOIN tracking_records t ON t.package_id = p.id AND t.direction = 'inbound' AND t.closed_at IS NULL
-       WHERE ($1::uuid[] IS NULL OR p.warehouse_id IS NULL OR p.warehouse_id = ANY($1::uuid[]))
+       WHERE ($1::uuid[] IS NULL OR (
+         COALESCE(p.warehouse_id,sl.warehouse_id)=ANY($1::uuid[])
+         AND (sl.warehouse_id IS NULL OR p.warehouse_id IS NULL OR sl.warehouse_id=p.warehouse_id)
+       ))
        ORDER BY p.received_at DESC NULLS LAST, p.id DESC
        LIMIT 60`,
       [effectiveFilter],
@@ -445,11 +453,16 @@ export async function getReceivingWorkbenchState(
               k.public_no AS ticket_no
        FROM receiving_exceptions re
        JOIN packages p ON p.id = re.package_id
+       LEFT JOIN storage_locations sl ON sl.id=p.location_id
        LEFT JOIN warehouse_items wi ON wi.id = re.item_id
        LEFT JOIN orders o ON o.id = re.order_id
        LEFT JOIN tickets k ON k.id = re.ticket_id
        WHERE re.status IN ('open', 'waiting_customer')
-         AND ($1::uuid[] IS NULL OR re.warehouse_id IS NULL OR re.warehouse_id = ANY($1::uuid[]))
+         AND ($1::uuid[] IS NULL OR (
+           COALESCE(p.warehouse_id,sl.warehouse_id)=ANY($1::uuid[])
+           AND (sl.warehouse_id IS NULL OR p.warehouse_id IS NULL OR sl.warehouse_id=p.warehouse_id)
+           AND (re.warehouse_id IS NULL OR re.warehouse_id=COALESCE(p.warehouse_id,sl.warehouse_id))
+         ))
        ORDER BY re.created_at DESC
        LIMIT 50`,
       [effectiveFilter],
@@ -472,7 +485,7 @@ export async function getReceivingWorkbenchState(
       `SELECT id, code, zone, warehouse_id
        FROM storage_locations
        WHERE active
-         AND ($1::uuid[] IS NULL OR warehouse_id IS NULL OR warehouse_id = ANY($1::uuid[]))
+         AND ($1::uuid[] IS NULL OR warehouse_id = ANY($1::uuid[]))
        ORDER BY code ASC`,
       [effectiveFilter],
     )
@@ -970,10 +983,14 @@ export async function unpackPackageWithComponents(
     "SELECT * FROM packages WHERE id = $1 FOR UPDATE",
     [packageId],
   );
-  await assertWarehouseAccess(db, actor, pkg.warehouse_id ?? null);
+  const parcelScope={warehouse_id:pkg.warehouse_id??null,location_id:pkg.location_id??null};
+  const {scope}=await assertIntakeParcelAccess(db,actor,parcelScope);
   revision(pkg.revision, input.revision);
+  const effectiveUnpack = pkg.state==="checked_in" && pkg.unpack_status==="quarantined"
+    ? await verifiedLateUnpackStatus(db,packageId) ?? pkg.unpack_status
+    : pkg.unpack_status;
   guard(
-    pkg.state !== "quarantined",
+    pkg.state !== "quarantined" && effectiveUnpack !== "quarantined",
     "PACKAGE_QUARANTINED",
     "Quarantined parcels cannot be unpacked into regular inventory.",
   );
@@ -1052,21 +1069,11 @@ export async function unpackPackageWithComponents(
     });
   }
 
-  for (const locId of [...locationDemand.keys()].sort()) {
-    const locWh = await one<{ id: string; warehouse_id: string | null }>(
-      db,
-      "SELECT id, warehouse_id FROM storage_locations WHERE id = $1",
-      [locId],
-    );
-    await assertWarehouseAccess(db, actor, locWh.warehouse_id);
-    if (pkg.warehouse_id && locWh.warehouse_id && pkg.warehouse_id !== locWh.warehouse_id) {
-      guard(
-        false,
-        "WAREHOUSE_LOCATION_MISMATCH",
-        "Target storage bin does not belong to the parcel's warehouse.",
-        422,
-      );
-    }
+  guard(effectiveUnpack!=="contents_mapped","UNPACK_ALREADY_COMPLETED",
+    "This parcel already has a completed inventory. Use the controlled correction workflow.",409);
+  const orderedLocations=[...locationDemand.keys()].sort();
+  await lockIntakeLocations(db,scope,parcelScope,orderedLocations);
+  for (const locId of orderedLocations) {
     await assertZonePurpose(db, locId, {
       hasOwner: Boolean(pkg.org_id),
       quarantined: false,
@@ -1149,27 +1156,30 @@ export async function unpackPackageWithComponents(
     );
   }
 
-  const totalPhysicalAfter = Number(pkg.received_quantity ?? 0) + physicalUnitsCreated;
+  const counted=await one<{ physical_unit_count:number;component_count:number;same_owner:boolean }>(db,`
+    SELECT count(*) FILTER (WHERE parent_item_id IS NULL)::int AS physical_unit_count,
+      count(*) FILTER (WHERE parent_item_id IS NOT NULL)::int AS component_count,
+      COALESCE(bool_and(org_id IS NOT DISTINCT FROM $2::uuid),true) AS same_owner
+    FROM warehouse_items WHERE package_id=$1`,[packageId,pkg.org_id]);
+  const {same_owner,...summary}=counted;
   if (input.complete_unpack) {
-    guard(
-      totalPhysicalAfter > 0 || input.empty_parcel_confirmed,
-      "UNPACK_INCOMPLETE_EMPTY",
-      "Record at least one physical item or explicitly confirm an empty parcel before completing unpack.",
-      422,
-    );
+    guard(same_owner && summary.physical_unit_count===Number(pkg.received_quantity??0)+physicalUnitsCreated &&
+      !(summary.physical_unit_count===0 && summary.component_count>0) &&
+      !(input.empty_parcel_confirmed && (summary.physical_unit_count>0 || summary.component_count>0)),
+      "UNPACK_COUNT_MISMATCH","Reconcile the parcel inventory before completing it.",409);
+    guard(summary.physical_unit_count>0 || input.empty_parcel_confirmed,
+      "UNPACK_INCOMPLETE_EMPTY","Record at least one physical item or explicitly confirm an empty parcel before completing unpack.",422);
   }
 
-  const nextUnpackStatus = input.complete_unpack
-    ? "contents_mapped"
-    : pkg.unpack_status === "contents_mapped"
-      ? "contents_mapped"
-      : "in_progress";
+  const nextUnpackStatus=input.complete_unpack?"contents_mapped":"in_progress";
 
   await db.query(
     `UPDATE packages
      SET revision = revision + 1,
          received_quantity = received_quantity + $2,
-         unpack_status = $3
+         unpack_status = $3,
+         contents_mapped_at = CASE WHEN $3='contents_mapped' AND unpack_status<>'contents_mapped'
+           THEN statement_timestamp() ELSE contents_mapped_at END
      WHERE id = $1`,
     [packageId, physicalUnitsCreated, nextUnpackStatus],
   );
@@ -1183,16 +1193,6 @@ export async function unpackPackageWithComponents(
   if (nextUnpackStatus==="contents_mapped" && pkg.unpack_status!=="contents_mapped") {
     await refreshOrdersAfterDeclaredCarton(db,packageId);
   }
-
-  const summary = await one<{ physical_unit_count: number; component_count: number }>(
-    db,
-    `SELECT
-       count(*) FILTER (WHERE parent_item_id IS NULL)::int AS physical_unit_count,
-       count(*) FILTER (WHERE parent_item_id IS NOT NULL)::int AS component_count
-     FROM warehouse_items
-     WHERE package_id = $1`,
-    [packageId],
-  );
 
   return {
     package_id: packageId,
@@ -1218,7 +1218,10 @@ export async function getPackageIdentificationWorkspace(db: DB, actor: Actor, pa
      WHERE p.id = $1`,
     [packageId],
   );
-  await assertWarehouseAccess(db, actor, parcel.warehouse_id ?? null);
+  await assertIntakeParcelAccess(db,actor,{warehouse_id:parcel.warehouse_id??null,location_id:parcel.location_id??null});
+  if (parcel.state==="checked_in" && parcel.unpack_status==="quarantined") {
+    parcel.unpack_status=await verifiedLateUnpackStatus(db,packageId) ?? parcel.unpack_status;
+  }
 
   const rawItems = (
     await db.query(

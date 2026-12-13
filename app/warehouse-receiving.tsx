@@ -1,7 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { useLocale } from "./locale-context";
+import { localizeErrorCode, t } from "../packages/core/i18n/messages";
 import {
   Action,
   Empty,
@@ -13,6 +15,7 @@ import {
   Panel,
   Photo,
   request,
+  RequestError,
   Select,
   stamp,
   Table,
@@ -464,7 +467,69 @@ export function WarehouseReceivingWorkbench({ actor }: { actor: Actor }) {
   );
 }
 
+// Both desks must confirm the saved count, never submit the add-item form's default quantity.
+export function ParcelUnpackControls({
+  parcel, items, reloadAction, children,
+}: {
+  parcel: Row;
+  items: Row[];
+  reloadAction: () => void;
+  children: ReactNode;
+}) {
+  const { locale } = useLocale();
+  const [confirmed, setConfirmed] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [failure, setFailure] = useState("");
+  if (parcel.state === "quarantined" || parcel.unpack_status === "quarantined") return null;
+  if (parcel.unpack_status === "contents_mapped") {
+    return <p className="notice" role="status">{t(locale, "unpack.done", { code: parcel.code })}</p>;
+  }
+  if (!["pending", "in_progress"].includes(parcel.unpack_status)) return null;
+
+  const count = Array.isArray(items) ? items.filter(item => item.parent_item_id === null).length : -1;
+  const empty = count === 0 && items.length === 0;
+  const consistent = (empty || count > 0) && count === parcel.received_quantity &&
+    Number.isSafeInteger(parcel.revision) && parcel.revision > 0;
+
+  if (!consistent || failure) {
+    return <div className="notice error" role="alert">
+      <p>{failure || t(locale, "unpack.countMismatch")}</p>
+      <button className="button sm" type="button" onClick={reloadAction}>{t(locale, "unpack.reload")}</button>
+    </div>;
+  }
+
+  return <>
+    <fieldset disabled={confirmed} style={{ display: "contents" }}>{children}</fieldset>
+    <div className="card">
+      <label className="check">
+        <input type="checkbox" name={empty ? "empty_parcel_confirmed" : "existing_count_confirmed"}
+          disabled={saving} checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />
+        {empty ? t(locale, "unpack.confirmEmpty", { code: parcel.code })
+          : t(locale, "unpack.confirmExisting", { code: parcel.code, count })}
+      </label>
+      <Action disabled={!confirmed || saving} idempotent run={async key => {
+        setSaving(true);
+        try {
+          await request(`/staff/receiving/packages/${parcel.id}/unpack`, "POST", {
+            revision: parcel.revision,
+            complete_unpack: true,
+            ...(empty ? { empty_parcel_confirmed: true } : {}),
+          }, key);
+          reloadAction();
+        } catch (error) {
+          const code = error instanceof RequestError ? error.code : undefined;
+          setFailure(code === "VERSION_CONFLICT" ? t(locale, "unpack.changed")
+            : localizeErrorCode(code, locale, t(locale, "unpack.unverified")));
+        }
+      }}>
+        {t(locale, empty ? "unpack.finishEmpty" : "unpack.finishExisting")}
+      </Action>
+    </div>
+  </>;
+}
+
 export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
+  const { locale } = useLocale();
   const wbLoad = useLoad("/staff/receiving/workbench");
   const [packageId, setPackageId] = useState("");
   const pkgDetailLoad = useLoad(packageId ? `/staff/packages/${packageId}/identify` : null);
@@ -594,7 +659,10 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
         </StatusBanner>
       )}
 
-      {pkgDetailLoad.error && <ErrorBlock error={pkgDetailLoad.error} />}
+      {pkgDetailLoad.error && <>
+        <ErrorBlock error={pkgDetailLoad.error} />
+        <button className="button sm" type="button" onClick={pkgDetailLoad.reload}>{t(locale, "unpack.reload")}</button>
+      </>}
       {packageId && !detail && !pkgDetailLoad.error && <p role="status">正在加载包裹核身上下文…</p>}
 
       {detail && parcel && (
@@ -629,71 +697,67 @@ export function WarehouseIdentifyWorkbench({ actor }: { actor: Actor }) {
             </Panel>
 
             <Panel title={`中栏 · 本包物理实物与套装组件 (${physicalUnits.length} 件)`}>
-              {canWrite && parcel.state !== "quarantined" && (
-                <Form
-                  label="拆包批量建档（区分半拆包与完全清点）"
-                  run={async (f) => {
+              {canWrite && !pkgDetailLoad.error && !pkgDetailLoad.refreshing && parcel.id === packageId && (
+                <ParcelUnpackControls
+                  key={`${parcel.id}:${parcel.revision}`}
+                  parcel={parcel}
+                  items={detail.all_items}
+                  reloadAction={() => {
                     setOpError("");
                     setStatusMsg("");
-                    const qty = Number(text(f, "qty") || "1");
-                    const locId = text(f, "loc");
-                    const hasTop = f.get("role_top") === "on";
-                    const hasBottom = f.get("role_bottom") === "on";
-                    const emptyConfirmed = f.get("empty_parcel_confirmed") === "on";
-                    const completeUnpack = emptyConfirmed || f.get("complete_unpack") === "on";
-                    const roles: string[] = [];
-                    if (hasTop) roles.push("top");
-                    if (hasBottom) roles.push("bottom");
-                    if (!emptyConfirmed && qty < 1) {
-                      throw new Error("非空包清点时，本次拆包实物件数至少为 1；如为空包请勾选“确认空包”。");
-                    }
-                    const res = (await request(`/staff/receiving/packages/${parcel.id}/unpack`, "POST", {
-                      revision: parcel.revision,
-                      ...(!emptyConfirmed
-                        ? {
-                            batch_units: {
-                              quantity: qty,
-                              location_id: locId,
-                              ...(roles.length > 0 ? { component_roles: roles } : {}),
-                            },
-                          }
-                        : {}),
-                      complete_unpack: completeUnpack,
-                      empty_parcel_confirmed: emptyConfirmed,
-                    })) as Row;
-                    setStatusMsg(
-                      emptyConfirmed
-                        ? `已确认空包（0 件实物）；包裹拆包状态：${labelZh(res.unpack_status)}。`
-                        : `本次新增物理主件 ${res.physical_units_created} 件、套装组件 ${res.components_created} 个；包裹拆包状态：${labelZh(res.unpack_status)}。`,
-                    );
                     pkgDetailLoad.reload();
                     wbLoad.reload();
                   }}
                 >
-                  <div className="fields two">
-                    <Field name="qty" label="本次拆包实物件数" type="number" min={0} max={100} value={1} />
-                    <Select
-                      name="loc"
-                      label="目标库位（按包裹所属仓过滤）"
-                      choices={parcelLocs.map((l) => ({ id: String(l.id), label: `${l.code} (${l.zone})` }))}
-                      required={false}
-                    />
-                  </div>
-                  <div className="actions flexwrap" style={{ gap: 14, marginBottom: 8 }}>
-                    <label className="check">
-                      <input type="checkbox" name="role_top" /> 含上衣组件 (top)
-                    </label>
-                    <label className="check">
-                      <input type="checkbox" name="role_bottom" /> 含下装组件 (bottom)
-                    </label>
-                    <label className="check">
-                      <input type="checkbox" name="complete_unpack" /> 本次后标记整包拆包完成 (contents_mapped)
-                    </label>
-                    <label className="check">
-                      <input type="checkbox" name="empty_parcel_confirmed" /> 确认空包 (empty_parcel_confirmed)
-                    </label>
-                  </div>
-                </Form>
+                  <Form
+                    label={t(locale, "unpack.batch")}
+                    run={async (f) => {
+                      setOpError("");
+                      setStatusMsg("");
+                      const qty = Number(text(f, "qty"));
+                      if (!Number.isInteger(qty) || qty < 1 || qty > 100) {
+                        throw new Error(t(locale, "unpack.qtyInvalid"));
+                      }
+                      const roles: string[] = [];
+                      if (f.get("role_top") === "on") roles.push("top");
+                      if (f.get("role_bottom") === "on") roles.push("bottom");
+                      const res = (await request(`/staff/receiving/packages/${parcel.id}/unpack`, "POST", {
+                        revision: parcel.revision,
+                        batch_units: {
+                          quantity: qty,
+                          location_id: text(f, "loc"),
+                          ...(roles.length > 0 ? { component_roles: roles } : {}),
+                        },
+                        complete_unpack: f.get("complete_unpack") === "on",
+                      })) as Row;
+                      setStatusMsg(t(locale, "unpack.added", {
+                        count: res.physical_units_created, components: res.components_created,
+                      }));
+                      pkgDetailLoad.reload();
+                      wbLoad.reload();
+                    }}
+                  >
+                    <div className="fields two">
+                      <Field name="qty" label={t(locale, "unpack.qty")} type="number" min={1} max={100} value={1} />
+                      <Select
+                        name="loc"
+                        label={t(locale, "unpack.location")}
+                        choices={parcelLocs.map((l) => ({ id: String(l.id), label: `${l.code} (${l.zone})` }))}
+                      />
+                    </div>
+                    <div className="actions flexwrap" style={{ gap: 14, marginBottom: 8 }}>
+                      <label className="check">
+                        <input type="checkbox" name="role_top" /> {t(locale, "unpack.top")}
+                      </label>
+                      <label className="check">
+                        <input type="checkbox" name="role_bottom" /> {t(locale, "unpack.bottom")}
+                      </label>
+                      <label className="check">
+                        <input type="checkbox" name="complete_unpack" /> {t(locale, "unpack.finishBatch")}
+                      </label>
+                    </div>
+                  </Form>
+                </ParcelUnpackControls>
               )}
 
               <Table
