@@ -136,9 +136,22 @@ export async function ticketReviewGate(db:DB,id:string,orgId:string|null,details
   const required=needsPublicReviewResult(details);
   if (!orgId) return {required,pending:false,basis:null};
   const {rows}=await db.query<{
-    collaboration_id:string; case_id:string|null; status:string|null; new_release_id:string|null; final:boolean;
+    collaboration_id:string; case_id:string|null; status:string|null; new_release_id:string|null;
+    opening_id:string|null; scoped_items:unknown; final:boolean|null;
   }>(`SELECT tc.id AS collaboration_id, c.id AS case_id, c.status, c.new_release_id,
-      (c.closed_by IS NOT NULL AND c.closed_at IS NOT NULL AND (
+      opened.id AS opening_id, opened.after->'scoped_item_ids' AS scoped_items,
+      (opened.actor_type='staff' AND opened.actor_id=c.opened_by AND tc.created_by=c.opened_by
+       AND opened.after->>'source_ticket_id'=k.id::text
+       AND opened.after->>'scope_contract'='published_samples_v1'
+       AND opened.after->>'business_report_id'=c.business_report_id::text
+       AND opened.after->>'affected_release_id'=c.affected_release_id::text
+       AND opened.after->>'physical_custody_at_open'=c.physical_custody_at_open
+       AND opened.after->'frozen_item_ids'=to_jsonb(c.frozen_item_ids)
+       AND (opened.after->'scoped_item_ids') @> to_jsonb(c.frozen_item_ids)
+       AND EXISTS (SELECT 1 FROM report_publish_releases original
+         WHERE original.id=c.affected_release_id AND original.org_id=k.org_id AND original.order_id=c.order_id
+           AND original.business_report_id=c.business_report_id AND original.fact_version_id=c.affected_fact_version_id)
+       AND c.closed_by IS NOT NULL AND c.closed_at IS NOT NULL AND (
         (c.status='closed_with_limitations' AND nullif(btrim(c.reinspection_blocked_reason),'') IS NOT NULL)
         OR (c.status='superseded' AND EXISTS (
           SELECT 1 FROM report_publish_releases r
@@ -156,21 +169,47 @@ export async function ticketReviewGate(db:DB,id:string,orgId:string|null,details
       AND (k.order_id IS NULL OR c.order_id=k.order_id)
       AND (k.details->>'business_report_id' IS NULL OR k.details->>'business_report_id'=c.business_report_id::text)
       AND (k.details->>'affected_release_id' IS NULL OR k.details->>'affected_release_id'=c.affected_release_id::text)
+    LEFT JOIN audit_events opened ON opened.entity_type='report_correction_case' AND opened.entity_id=c.id
+      AND opened.action='report_correction_opened'
     CROSS JOIN LATERAL (
-      SELECT count(*)>0 AS started, bool_and(t.state='QA_APPROVED') AS approved
+      SELECT count(*)>0 AS started, bool_and(t.state='QA_APPROVED' AND rt.warehouse_item_id=ANY(c.frozen_item_ids)) AS approved
       FROM report_reinspection_tasks rt JOIN inspection_tasks t ON t.id=rt.task_id
       WHERE rt.correction_case_id=c.id
     ) work
     WHERE tc.ticket_id=$1 AND k.org_id=$2 AND (
       tc.collab_type='reinspection_retest'
       OR (tc.linked_entity_type='report_correction_cases' AND (
-        tc.collab_type='outbound_limitation_review' OR c.correction_kind='reinspection_required'
-        OR c.status IN ('reinspection_in_progress','awaiting_qa_revision') OR work.started))
+        c.id IS NULL OR tc.collab_type='outbound_limitation_review' OR c.correction_kind='reinspection_required'
+        OR c.status IN ('reinspection_in_progress','awaiting_qa_revision') OR work.started
+        OR EXISTS (SELECT 1 FROM audit_events started
+          WHERE started.entity_type='report_correction_case' AND started.entity_id=c.id
+            AND started.action='report_correction_reinspection_started' AND started.actor_type='staff')))
     ) ORDER BY tc.id`,[id,orgId]);
+  if (!rows.length) return {required,pending:false,basis:null};
+
+  // One order request may span several published reports. Each opening
+  // certifies only its selected samples. Even a fully outbound decision must
+  // cover exactly the original request, never just an empty frozen set.
+  const ids=z.array(z.uuid().toLowerCase()).min(1);
+  const expected=details.after_sales_kind==="re_inspect"
+    ? ids.safeParse(details.reinspection_item_ids)
+    : details.warehouse_item_id!==undefined || details.report_review_intent==="reinspection_request"
+      ? ids.safeParse([details.warehouse_item_id]) : null;
+  const covered=new Set<string>();
+  const links=new Set<string>();
+  let pending=false;
+  for (const row of rows) {
+    const scope=ids.safeParse(row.scoped_items);
+    if (!row.final || !scope.success || links.has(row.collaboration_id)) pending=true;
+    links.add(row.collaboration_id);
+    if (scope.success) for (const item of scope.data) covered.add(item);
+  }
+  if (expected && (!expected.success || new Set(expected.data).size!==covered.size ||
+      expected.data.some(item=>!covered.has(item)))) pending=true;
   // A new collaboration invalidates a previously sent conclusion even if no
   // new public message was added and the ticket is still in the same round.
-  return {required:required||rows.length>0,pending:rows.some(r=>!r.final),
-    basis:rows.length ? hash(JSON.stringify(rows.map(r=>[r.collaboration_id,r.case_id,r.status,r.new_release_id]))) : null};
+  return {required:true,pending,
+    basis:hash(JSON.stringify(rows.map(r=>[r.collaboration_id,r.case_id,r.opening_id,r.status,r.new_release_id])))};
 }
 
 // All conversation writers first lock the ticket. The public-message count

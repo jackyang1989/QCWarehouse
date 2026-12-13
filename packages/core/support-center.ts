@@ -2370,7 +2370,7 @@ export async function createTicketCollaborationAction(
       reason: `[${t.public_no}] ${input.title}`,
       scope_summary: input.instructions,
       assigned_to: input.assigned_user_id,
-    }, itemIds ? {ticketId,itemIds} : needsApproval ? {ticketId,reviewOnly:true} : undefined,
+    }, itemIds ? {ticketId,itemIds} : needsApproval ? {ticketId,reviewOnly:true} : {ticketId},
     input.collab_type === "reinspection_retest");
 
     linkedEntityType = "report_correction_cases";

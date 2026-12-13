@@ -697,6 +697,10 @@ test("T69-4 (COM20 / F01): Real retest collaboration, outbound limitation honest
   assert.equal(cOut.body.collab_type, "outbound_limitation_review");
   const rcOut = (await pool.query<{ status: string }>(`SELECT status FROM report_correction_cases WHERE id = $1`, [cOut.body.linked_entity_id])).rows[0]!;
   assert.equal(rcOut.status, "closed_with_limitations");
+  const proof = (await pool.query(`SELECT after->>'source_ticket_id' AS source, after->'scoped_item_ids' AS items,
+    after->'frozen_item_ids' AS frozen FROM audit_events WHERE entity_type='report_correction_case'
+    AND entity_id=$1 AND action='report_correction_opened'`, [cOut.body.linked_entity_id])).rows;
+  assert.deepEqual(proof, [{ source: tOut.body.id, items: [outWh.itemId], frozen: [] }]);
 
   // 3) Supplemental quote opens real unpaid billing statement (never auto-marks paid)
   const quoteCollab = await support1.client.fetch(
@@ -829,6 +833,64 @@ test("T69-4 (COM20 / F01): Real retest collaboration, outbound limitation honest
 
   // Run worker cleanly so queued staff task notifications settle with zero errors
   await workOnce();
+});
+
+test("T69-4b (COM20): outbound decisions must cover this ticket's exact original samples across reports", async () => {
+  const customer = custA.client, staff = superAdmin.client;
+  const first = await seedOrderWithReport(custA.orgId, custA.userId, "outbound");
+  const second = await seedOrderWithReport(custA.orgId, custA.userId, "outbound", "single", false, first);
+  // A pre-existing order request whose samples have since shipped. Do not
+  // change stock, author a correction decision, or bypass the visit handler.
+  const id = randomUUID();
+  await pool.query(
+    `INSERT INTO tickets (id,public_no,org_id,order_id,category,state,subject,details)
+     VALUES ($1,$2,$3,$4,'measurement_dispute','open','Review both original samples',$5)`,
+    [id, "TKT-" + id.slice(0,8).toUpperCase(), custA.orgId, first.orderId,
+      { after_sales_kind: "re_inspect", reinspection_item_ids: [second.itemId,first.itemId] }],
+  );
+  const desk = "/staff/support/tickets/" + id;
+  const check = async () => (await staff.fetch(desk)).body;
+  const request = async (r: typeof first) => (await staff.fetch(desk + "/collaborations", {
+    collab_type: "reinspection_retest", title: "Check original storage", instructions: "Verify custody and record any limits.",
+    business_report_id: r.reportId, affected_release_id: r.releaseId,
+  }, "POST", 201)).body;
+  const one = await request(first);
+  assert.equal(one.collab_type,"outbound_limitation_review");
+  const partial = await check();
+  assert.equal(partial.collaborations[0].linked_state,"closed_with_limitations");
+  assert.equal(partial.review_result_pending,true);
+  const result = { review_result:true, confirm_high_risk:true, source_locale:"en-US", target_locale:"en-US",
+    source_body:"Both original samples have shipped. We can review the existing photos but not remeasure the samples." };
+  await staff.fetch(desk + "/reply-translated", {...result,revision:partial.revision}, "POST", 409);
+  const two = await request(second);
+  assert.equal(two.collab_type,"outbound_limitation_review");
+  const complete = await check();
+  assert(!complete.review_result_pending);
+  const sent = (await staff.fetch(desk + "/reply-translated", {...result,revision:complete.revision}, "POST", 201)).body;
+  const solved = (await staff.fetch("/staff/tickets/" + id + "/events", {
+    kind:"resolve", revision:sent.revision, body:"Both limitations recorded.",
+  })).body;
+  const confirmed = (await customer.fetch("/cases/" + id + "/confirm-or-reopen", {
+    action:"confirm_resolved", revision:solved.revision,
+  })).body;
+  assert.equal(confirmed.state,"closed");
+
+  // Historical bad association: even the identical report, release and item
+  // cannot donate a different ticket's immutable outbound determination.
+  const other = (await customer.fetch("/me/support/cases", {
+    subject:"Check the first sample separately",message:"Please verify this specific report entry.",
+    order_id:first.orderId, report_id:first.reportId, item_id:first.itemId, taxonomy_code:"report_revision",
+  },"POST",201)).body;
+  await pool.query(
+    `INSERT INTO ticket_collaborations (ticket_id,org_id,collab_type,status,title,instructions,linked_entity_type,linked_entity_id,created_by)
+     SELECT $1,org_id,collab_type,'completed',title,instructions,linked_entity_type,linked_entity_id,created_by
+     FROM ticket_collaborations WHERE id=$2`,[other.id,one.id],
+  );
+  const otherPath="/staff/support/tickets/"+other.id;
+  const mislinked=(await staff.fetch(otherPath)).body;
+  assert.equal(mislinked.review_result_pending,true);
+  await staff.fetch(otherPath+"/reply-translated",{...result,revision:mislinked.revision},"POST",409);
+  assert.equal((await customer.fetch("/cases/"+id)).body.review_result_event_id,sent.event_id);
 });
 
 test("QC-AUD-030.12: operator desk, verified parties, private drafts, versioned replies and staff photo boundaries", async () => {
