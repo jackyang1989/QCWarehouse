@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { useLocale } from "./locale-context";
 import { Empty, ErrorBlock, Form, Panel, request, RequestError, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
 import { BizTag, StatusBanner } from "./admin-labels";
 import { AdminCaptureVerificationPanel } from "./admin-capture-verification";
@@ -360,6 +361,7 @@ function LaunchReadinessAndRehearsalPanel() {
 }
 
 function WorkerPoolRuntimePanel() {
+  const zh = useLocale().locale === "zh-CN";
   const overview = useLoad("/staff/admin/jobs/overview");
   const d = overview.data;
   const [opMsg, setOpMsg] = useState<string>();
@@ -463,29 +465,49 @@ function WorkerPoolRuntimePanel() {
             </div>
           </div>
 
-          {(d.actionable_jobs ?? []).map((j: Row) => (
-            <details className="card" key={"op-" + j.id}>
+          {(d.actionable_jobs ?? []).map((j: Row) => {
+            const categoryTranslation = j.translation_entity_type === "category_label_draft";
+            const categoryCancellationBlocked = categoryTranslation &&
+              (j.translation_status === "running" || j.translation_status === "unknown_outcome");
+            return <details className="card" key={"op-" + j.id}>
               <summary>
                 <span className="code">#{j.id}</span> · {j.type} · 池 <span className="code">{j.pool}</span> · 结果态 <Tag>{j.outcome_state}</Tag> · 尝试 {j.attempts}
               </summary>
               <p className="small muted">脱敏摘要：<span className="code">{JSON.stringify(j.payload_summary ?? {})}</span>{j.business_link ? <> · <Link href={j.business_link}>跳转关联业务模块 →</Link></> : null}</p>
+              {categoryTranslation && (
+                <p className="small"><Link href="/admin/translations">{zh ? "查看翻译与审核" : "View translations and reviews"}</Link>
+                  {" · "}<Link href="/admin/integrations/ai">{zh ? "查看 AI 调用与费用汇总" : "View AI calls and cost summary"}</Link></p>
+              )}
+              {categoryTranslation && j.outcome_state === "unknown_outcome" && (
+                <p className="small muted">{zh
+                  ? "核对供应商凭据后，只记录这条技术队列的外部结果。此操作不重发翻译、不补写译文，也不确认费用。供应商结果未明时，保留待核对状态。"
+                  : "Check provider evidence before recording the outcome of this queue entry. This does not resend the translation, create translated text, or reconcile charges. Leave it unresolved if the provider outcome is not known."}</p>
+              )}
               {j.outcome_state === "unknown_outcome" ? (
-                <Form label="外部状态对账与授权（禁止盲目重放）" run={async (f) => {
+                <Form label={categoryTranslation
+                  ? (zh ? "记录类目翻译外部状态（不重发）" : "Record category translation outcome (no resend)")
+                  : "外部状态对账与授权（禁止盲目重放）"} run={async (f) => {
                   await request(`/staff/admin/jobs/${j.id}/reconcile-unknown`, "POST", {
                     external_status: text(f, "external_status"),
-                    operator_approved_replay: f.get("operator_approved_replay") === "on",
+                    operator_approved_replay: !categoryTranslation && f.get("operator_approved_replay") === "on",
                     evidence_note: text(f, "evidence_note"),
                   });
                   overview.reload();
                 }}>
-                  <label>外部实际状态<select name="external_status" defaultValue="confirmed_applied">
-                    <option value="confirmed_applied">外部已确认完成（confirmed_applied）</option>
-                    <option value="confirmed_not_sent">外部确认未执行（confirmed_not_sent）</option>
-                    <option value="still_unknown">仍未明（still_unknown）</option>
-                  </select></label>
-                  <label><input type="checkbox" name="operator_approved_replay" /> 人工已复核并显式批准安全重放</label>
-                  <label>对账凭据说明<input name="evidence_note" required minLength={4} /></label>
+                  <label>{!categoryTranslation || zh ? "外部实际状态" : "Actual provider outcome"}
+                    <select name="external_status" defaultValue={categoryTranslation ? "" : "confirmed_applied"} required>
+                      {categoryTranslation && <option value="" disabled>{zh ? "请选择已核对的状态" : "Select the verified outcome"}</option>}
+                      <option value="confirmed_applied">{!categoryTranslation || zh ? "外部已确认完成（confirmed_applied）" : "Provider confirmed completion"}</option>
+                      <option value="confirmed_not_sent">{!categoryTranslation || zh ? "外部确认未执行（confirmed_not_sent）" : "Provider confirmed no execution"}</option>
+                      <option value="still_unknown">{!categoryTranslation || zh ? "仍未明（still_unknown）" : "Still unknown"}</option>
+                    </select>
+                  </label>
+                  {!categoryTranslation && <label><input type="checkbox" name="operator_approved_replay" /> 人工已复核并显式批准安全重放</label>}
+                  <label>{!categoryTranslation || zh ? "对账凭据说明" : "Provider evidence note"}<input name="evidence_note" required minLength={4} /></label>
                 </Form>
+              ) : categoryCancellationBlocked ? (
+                <p className="small muted">{zh ? "翻译仍在处理中或外部结果尚未确认，不能取消此队列项。"
+                  : "This queue entry cannot be cancelled while translation is active or the provider outcome is unknown."}</p>
               ) : (
                 <Form label="受控取消该滞留/死信作业" run={async (f) => {
                   await request(`/staff/admin/jobs/${j.id}/cancel`, "POST", {
@@ -497,8 +519,8 @@ function WorkerPoolRuntimePanel() {
                   <label>取消原因与审计说明<input name="reason" required minLength={4} /></label>
                 </Form>
               )}
-            </details>
-          ))}
+            </details>;
+          })}
         </>
       )}
     </Panel>
