@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { assertOrdinaryDispatch } from "./pre-report-exit";
+import { assertOrdinaryDispatch, checkLegacyExits, finishLegacyExit } from "./pre-report-exit";
 import { activeDispatchBlockSql } from "./report-corrections";
 import { pool, type DB } from "../db";
 import { currentTerms, requireCustomerActive } from "./auth";
@@ -25,7 +25,7 @@ export async function instruct(db:DB,actor:Actor,itemId:string,input:Instruction
   guard(!orderId || order?.id===orderId,"NOT_FOUND","Item is not in this order.",404);
   guard(!order || ["report_ready","action_pending","cancelled","closed"].includes(order.state),
     "ITEM_IN_INSPECTION","Resolve the active inspection before requesting shipment.");
-  if(["to_forwarder","to_domestic_address","return_to_seller"].includes(input.action))await assertOrdinaryDispatch(db,[itemId]);
+  if(["to_forwarder","to_domestic_address","return_to_seller"].includes(input.action))await assertOrdinaryDispatch(db,[itemId],"legacy");
   const activeLock=(await db.query<{id:string}>(`select r.id from reference_reservations rr join reference_samples r on r.id=rr.reference_id
     where r.item_id=$1 and rr.released_at is null`,[itemId])).rows[0];
   if(activeLock) {
@@ -123,6 +123,8 @@ export async function instruct(db:DB,actor:Actor,itemId:string,input:Instruction
   const out=await one(db,`insert into disposition_requests(org_id,item_id,action,destination,address_book_id,address_snapshot_id,return_info,authorization_snapshot,state,created_by)
     values($1,$2,$3,$4,$5,$6,$7,jsonb_build_object('terms_version_id',$8::uuid,'authorized_at',now()),'requested',$9)
     returning id,item_id,state,revision`,[org,itemId,input.action,storedDestination,resolvedBookId,resolvedSnapshotId,storedReturnInfo,input.terms_version_id,actor.id]);
+  if(["to_forwarder","to_domestic_address","return_to_seller"].includes(input.action))
+    await checkLegacyExits(db,{dispositions:[String(out.id)]},actor);
   if(resolvedSnapshotId) {
     await recordAddressUsage(db,{
       orgId:org,
@@ -166,6 +168,7 @@ export async function cancelDisposition(db:DB,actor:Actor,id:string,input:{revis
     [id]
   );
   await db.query("update disposition_requests set state='cancelled',revision=revision+1 where id=$1",[id]);
+  await finishLegacyExit(db,actor,id,"cancelled");
   if(d.action==="reserve_reference") {
     await db.query(`update reference_samples set state='released',
       authorization_snapshot=(authorization_snapshot-'pending_safe_storage')||
@@ -224,7 +227,8 @@ export async function planBatch(db:DB,actor:Actor,ids:string[]) {
     [ids,org]
   )).rows;
   guard(rows.length===ids.length,"DISPOSITION_UNAVAILABLE","Some instructions cannot be combined or are already in an active batch.");
-  await assertOrdinaryDispatch(db,rows.map(r=>r.item_id));
+  await assertOrdinaryDispatch(db,rows.map(r=>r.item_id),"legacy");
+  await checkLegacyExits(db,{dispositions:ids});
   const first=rows[0];
   const norm=(s:unknown)=>String(s??"").trim().replace(/\s+/g," ").toLowerCase();
   const dest=(d:Destination)=>[norm(d.recipient),norm(d.phone),norm(d.address),norm(d.member_code??"")].join("\n");
@@ -296,6 +300,7 @@ export async function planBatch(db:DB,actor:Actor,ids:string[]) {
     : null;
   const b=await one<{id:string;revision:number}>(db,`insert into dispatch_batches(org_id,destination_snapshot,address_snapshot_id,action,revision,state) values($1,$2,$3,$4,1,'draft') returning id,revision`,[org,first.destination,batchAddressSnapshotId,first.action]);
   for(const r of rows) await db.query("insert into dispatch_batch_items(batch_id,item_id,disposition_id,org_id) values($1,$2,$3,$4)",[b.id,r.item_id,r.id,org]);
+  await checkLegacyExits(db,{batch:b.id});
   if(batchAddressSnapshotId) {
     await recordAddressUsage(db,{
       orgId:org,
@@ -329,6 +334,7 @@ export async function confirmBatch(db:DB,actor:Actor,id:string,rev:number) {
   await lock(db,"org:"+org);
   const b=await one(db,"select * from dispatch_batches where id=$1 and org_id=$2 for update",[id,org]);
   revision(b.revision,rev);guard(b.state==="draft","BATCH_UNAVAILABLE","The batch was already confirmed.");
+  await checkLegacyExits(db,{batch:id});
   await db.query("update dispatch_batches set state='confirmed',revision=revision+1 where id=$1",[id]);
   await audit(db,actor,"confirm_dispatch","dispatch_batches",id);
   await continueLegacyStorage(db,id,"packing",actor.id);
@@ -440,6 +446,7 @@ export async function quoteBatch(
       amount_cents:r.first_cents+Math.ceil(Math.max(0,p.weight_g-r.first_weight_g)/r.extra_step_g)*r.extra_cents,
     };
   });
+  await checkLegacyExits(db,{batch:id});
   const total=r.handling_cents+planned.reduce((n,p)=>n+p.amount_cents,0);
   const nextQuoteRev=(await one<{n:number}>(db,"select coalesce(max(revision),0)::int+1 n from dispatch_quote_versions where batch_id=$1",[id])).n;
   const nextBatchRev=Math.max(rev+1,nextQuoteRev);
@@ -477,6 +484,7 @@ export async function acceptQuote(db:DB,actor:Actor,id:string,rev:number) {
     "Use the shipment's billing statement instead of accepting a separate freight charge.",409);
   const latestQuote=(await one<{id:string}>(db,"select id from dispatch_quote_versions where batch_id=$1 order by revision desc limit 1",[q.batch_id])).id;
   guard(q.valid && !q.accepted_at && q.batch_state==="quoted" && q.id===latestQuote,"QUOTE_EXPIRED","Review the current quote.");
+  await checkLegacyExits(db,{batch:q.batch_id});
   await db.query("update dispatch_quote_versions set accepted_at=now() where id=$1",[id]);
   const charge=await one(db,`insert into charge_items(org_id,purpose,dispatch_quote_id,amount_cents,currency,snapshot) values($1,'dispatch',$2,$3,'USD',$4)
     returning id as charge_item_id,amount_cents,currency`,[org,id,q.amount_cents,q.snapshot]);
@@ -699,6 +707,7 @@ export async function amendDispatchBatch(
      where id=$1`,
     [id,nextDestination,nextSnapshotId,nextState,nextRev]
   );
+  if(!job && nextDestination)await checkLegacyExits(db,{batch:id},actor);
   if(nextSnapshotId) {
     await recordAddressUsage(db,{
       orgId:org,
@@ -878,6 +887,7 @@ export async function packShipment(db:DB,actor:Actor,id:string,input:{revision:n
   guard(q.id===input.quote_id && q.snapshot.parcels.some((p:ParcelPlan)=>sameItems(p.item_ids,input.item_ids) && p.weight_g===input.weight_g),
     "PACK_MISMATCH","Match the quoted parcel contents and weight.");
   await assertItemsNotBlockedByOrderOrDispute(db,input.item_ids);
+  await checkLegacyExits(db,{batch:id,items:input.item_ids});
   await continueLegacyStorage(db,id,"handover",actor.id);
   const sh=await one<{id:string;revision:number}>(db,`insert into shipments(batch_id,weight_g,state,packed_media_ids) values($1,$2,'packed',$3) returning id,revision`,[id,input.weight_g,input.packed_media_ids]);
   await shipEvidence(db,actor,sh.id,b.org_id,input.packed_media_ids);
@@ -949,6 +959,7 @@ export async function handover(db:DB,actor:Actor,id:string,input:{revision:numbe
   guard(sameItems(input.item_ids,list.map(r=>r.item_id)) && list.every(r=>["received","stored"].includes(r.custody_state) &&
     (!r.return_info?.deadline || new Date(r.return_info.deadline)>new Date())),"PACK_MISMATCH","Verify the authorized items and deadline.");
   await assertItemsNotBlockedByOrderOrDispute(db,input.item_ids);
+  await checkLegacyExits(db,{batch:b.id,items:input.item_ids});
   guard(list.every(r=>r.identity_state==="identified") ||
     (b.action==="return_to_seller" && list.length===1 && list[0].identity_state==="pending" &&
      Array.isArray(q.snapshot?.parcels) && q.snapshot.parcels.length===1 &&
@@ -977,6 +988,7 @@ export async function handover(db:DB,actor:Actor,id:string,input:{revision:numbe
     await db.query("update warehouse_items set custody_state='outbound',location_id=null,storage_until=null,revision=revision+1 where id=$1",[item.item_id]);
     await db.query("update disposition_requests set state='completed',revision=revision+1 where id=$1",[item.disposition_id]);
     await db.query("update dispatch_batch_items set released_at=$3 where batch_id=$1 and item_id=$2",[b.id,item.item_id,handed]);
+    await finishLegacyExit(db,actor,item.disposition_id,"completed");
     await stopHandedClock(db,actor,b.org_id,item.item_id,handed.toISOString(),id);
     await db.query("insert into storage_events(item_id,action,operator_id) values($1,'handover',$2)",[item.item_id,actor.id]);
   }

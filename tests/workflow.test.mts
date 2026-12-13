@@ -202,6 +202,32 @@ async function createAndPay(c:Client,lines:object[],terms:{id:string}[],storageP
   return {draft,quote,submitted,pay};
 }
 
+// The historical seed predates named warehouses. Give only the parcels in
+// these cases an actual receiving bin at check-in, never a post-hoc assignment.
+async function reviewedExitBin() {
+  const wh=randomUUID(),bin=randomUUID();
+  await pool.query(`INSERT INTO warehouses(id,warehouse_code,name_zh,name_en,status,allow_dispatch,allow_fulfillment)
+    VALUES($1,$2,'测试退货仓','Test returns','active',true,true)`,[wh,"WH-EXIT-"+wh.slice(0,8)]);
+  await pool.query(`INSERT INTO storage_locations(id,code,zone,warehouse_id)
+    VALUES($1,$2,'receiving',$3)`,[bin,"Z-EXIT-"+bin.slice(0,8),wh]);
+  return bin;
+}
+
+async function reviewCancelledItem(customer:Client,order:string,item:string,destination:Record<string,string>,
+    seller_identity?:{seller_id:string;seller_name:string}) {
+  const supervisor=await staffLogin("receiving");
+  const request=await customer.fetch("/orders/"+order+"/send-items/exit-request",{
+    item_ids:[item],reason:"cancelled_before_inspection",exit_action:destination.member_code?"to_forwarder":"return_to_seller",
+    destination,seller_identity,customer_note:"Please return or forward this specific unit from my cancelled order.",
+  },"POST",201);
+  assert.equal(request.status,"pending_warehouse_review");
+  const approval=await supervisor.fetch("/staff/exit-requests/"+request.id+"/review",{
+    decision:"approve",note:"Verified the physical item, customer ownership, receipt, cancellation and destination.",
+  });
+  assert.equal(approval.status,"approved_for_exit");
+  return request.id;
+}
+
 type InspectionView = {
   content:{checks:{key:string;method:string;unit?:string;type:string;required:boolean}[]};
   components:{id:string}[];
@@ -5296,11 +5322,12 @@ test("TASK-086..100 & TASK-160: per-item dispositions, shipping rates & calculat
   const desk=await receiving.fetch("/staff/desk");
   const locId=(desk.locations.find((l:{code:string})=>l.code==="R-01")??desk.locations[0]).id as string;
 
+  const approvedBin=await reviewedExitBin();
   async function receiveAndIdentify(order:{id:string;public_no:string},count:number) {
     const trk="SF"+randomUUID().replaceAll("-","").slice(0,10).toUpperCase();
     const adv=await c.fetch("/me/parcels",{address_id:addr,carrier_code:"sf",tracking_no:trk,order_ids:[order.id]},"POST",201);
     const pkg=await receiving.fetch("/staff/intake/check-in",{
-      tracking_no:trk,carrier_code:"sf",advice_id:adv.id,weight_g:900,outer_media_ids:[await receiving.photo("intake_outer")],
+      tracking_no:trk,carrier_code:"sf",advice_id:adv.id,location_id:approvedBin,weight_g:900,outer_media_ids:[await receiving.photo("intake_outer")],
     },"POST",201);
     const codes=Array.from({length:count},()=>newSampleCode());
     const unpacked=await receiving.fetch(`/staff/packages/${pkg.id}/items`,{
@@ -5371,6 +5398,15 @@ test("TASK-086..100 & TASK-160: per-item dispositions, shipping rates & calculat
   const cancelledDisp=await c.fetch(`/me/dispositions/${retainDisp.id}/cancel`,{});
   assert.equal(cancelledDisp.state,"cancelled");
 
+  // Verified cancellation alone cannot reserve stock or authorize a parcel.
+  const returnDest={recipient:"Seller Return Dept",phone:"13900002222",address:"Hangzhou Binjiang Rd"};
+  const missingReview=await c.fetch(`/orders/${o1.id}/dispositions`,{
+    item_id:item1B,action:"return_to_seller",terms_version_id:termsId,destination:returnDest,
+    return_info:{requested_from_seller:true,customer_pays_shipping:true},
+  },"POST",409);
+  assert.equal(missingReview.error.code,"PRE_REPORT_EXIT_INVALID");
+  assert.equal((await pool.query("SELECT FROM disposition_requests WHERE item_id=$1 AND state='requested'",[item1B])).rowCount,0);
+  const cancelledReturn=await reviewCancelledItem(c,o1.id,item1B,returnDest);
   // Now item1B can be instructed to return_to_seller!
   const retDisp1B=await c.fetch(`/orders/${o1.id}/dispositions`,{
     item_id:item1B,
@@ -5383,6 +5419,8 @@ test("TASK-086..100 & TASK-160: per-item dispositions, shipping rates & calculat
 
   // 4. TASK-160 (T76, T79, T80, T111): Consolidate item1A (order 1), item2A (order 2), and itemZero (zero-order) into a single to_forwarder batch!
   const fwdDest={recipient:"Fwd Warehouse",phone:"13800001111",address:"Shenzhen Logistics Park",member_code:"MBR-8899"};
+  const approval1=await reviewCancelledItem(c,o1.id,item1A,fwdDest);
+  const approval2=await reviewCancelledItem(c,o2.id,item2A,fwdDest);
   const disp1A=await c.fetch(`/orders/${o1.id}/dispositions`,{
     item_id:item1A,action:"to_forwarder",terms_version_id:termsId,destination:fwdDest,
   },"POST",201);
@@ -5433,6 +5471,17 @@ test("TASK-086..100 & TASK-160: per-item dispositions, shipping rates & calculat
 
   // 6. TASK-160 (T80): Customer amends the batch BEFORE paying (changes destination address), which voids charge1 and resets batch to confirmed
   const batchBeforeAmend=await c.fetch(`/dispatch-batches/${batch.batch_id}`);
+  const newForwarder={...fwdDest,address:"Shenzhen New Bonded Zone #2"};
+  const beforeAmend=await c.fetch(`/dispatch-batches/${batch.batch_id}/amend`,{
+    revision:batchBeforeAmend.revision,destination:newForwarder,
+  },"POST",409);
+  assert.equal(beforeAmend.error.code,"PRE_REPORT_EXIT_INVALID");
+  const renewed1=await reviewCancelledItem(c,o1.id,item1A,newForwarder);
+  // One renewed authorization never covers a second order in this batch.
+  await c.fetch(`/dispatch-batches/${batch.batch_id}/amend`,{
+    revision:batchBeforeAmend.revision,destination:newForwarder,
+  },"POST",409);
+  const renewed2=await reviewCancelledItem(c,o2.id,item2A,newForwarder);
   const amendedPrePay=await c.fetch(`/dispatch-batches/${batch.batch_id}/amend`,{
     revision:batchBeforeAmend.revision,
     destination:{...fwdDest,address:"Shenzhen New Bonded Zone #2"},
@@ -5479,6 +5528,14 @@ test("TASK-086..100 & TASK-160: per-item dispositions, shipping rates & calculat
     handed_at:new Date().toISOString(),
   });
   assert.equal(ship1.state,"shipped");
+  const decisions=async (order:string)=>(await c.fetch("/orders/"+order+"/send-items")).exit_requests;
+  const stateOf=async(order:string,id:string)=>(await decisions(order)).find((r:{id:string})=>r.id===id)?.status;
+  assert.equal(await stateOf(o1.id,approval1),"superseded");
+  assert.equal(await stateOf(o2.id,approval2),"superseded");
+  assert.equal(await stateOf(o1.id,renewed1),"completed");
+  assert.equal(await stateOf(o2.id,renewed2),"completed");
+  assert.equal((await pool.query(`SELECT FROM tickets k JOIN pre_report_exit_requests r ON r.ticket_id=k.id
+    WHERE r.id=ANY($1::uuid[]) AND k.state='resolved'`,[[approval1,approval2,renewed1,renewed2]])).rowCount,4);
 
   // Attempting to remove already-shipped item1A via amend is rejected with 409 SHIPMENT_ALREADY_HANDED_OVER
   const batchPart=await c.fetch(`/dispatch-batches/${batch.batch_id}`);
@@ -5507,6 +5564,7 @@ test("TASK-086..100 & TASK-160: per-item dispositions, shipping rates & calculat
 
   // 8. TASK-099 (T53): Cancel retDisp1B so item1B has no pending instruction, then check storage reminders and verify round deduplication
   await c.fetch(`/me/dispositions/${retDisp1B.id}/cancel`,{});
+  assert.equal(await stateOf(o1.id,cancelledReturn),"cancelled");
   await pool.query("update warehouse_items set storage_until=now() + interval '2 days' where id=$1",[item1B]);
   const rem1=await admin.fetch("/staff/admin/storage/check-reminders",{});
   assert.ok(rem1.sent_count>=1);
@@ -7289,7 +7347,7 @@ test("warehouse expert audit remediations (AUD-001 to AUD-015) and 12 warehouse 
   },"POST",201);
 
   const pkgTen=await receiving.fetch("/staff/intake/check-in",{
-    tracking_no:wbTen,
+    tracking_no:wbTen,location_id:await reviewedExitBin(),
     advice_id:advTen.id,
     carrier_code:"sf",
     weight_g:3200,
@@ -7598,11 +7656,12 @@ test("warehouse expert audit remediations (AUD-001 to AUD-015) and 12 warehouse 
   await receiving.fetch(`/staff/items/${item1Id}/assign`,{revision:1,order_line_id:pos1.order_line_id,expected_item_id:pos1.id,evidence_ids:[await receiving.photo("label_photo")]});
   await receiving.fetch(`/staff/items/${item5Id}/assign`,{revision:1,order_line_id:pos5.order_line_id,expected_item_id:pos5.id,evidence_ids:[await receiving.photo("label_photo")]});
 
-  // Cancel orderTen so items become eligible for post-order disposition immediately
+  // Cancel and verify each affected physical unit before seller consolidation.
   const orderTenDetail=await cust1.fetch(`/orders/${orderTen.id}`);
   await cust1.fetch(`/orders/${orderTen.id}/cancel`,{revision:orderTenDetail.revision});
 
   const sameReturnDest={recipient:"SupplierAlpha Returns",phone:"13811112222",address:"Room 301, Apparel Park, Hangzhou"};
+  for(const item of [item0Id,item1Id,item5Id])await reviewCancelledItem(cust1,orderTen.id,item,sameReturnDest);
   const d0=await cust1.fetch(`/orders/${orderTen.id}/dispositions`,{
     item_id:item0Id,action:"return_to_seller",destination:sameReturnDest,
     return_info:{requested_from_seller:true,customer_pays_shipping:true},terms_version_id:termsId,
@@ -7828,8 +7887,9 @@ test("independent review remediation (NEW-001 to NEW-011) and 4-step Golden Samp
   const wbBlank2="ZT"+randomUUID().replace(/-/g,"").slice(0,10).toUpperCase();
   const advB1=await cust.fetch("/me/parcels",{address_id:reg.warehouse_address.id,tracking_no:wbBlank1,carrier_code:"zto",order_ids:[orderBlankSeller.id]},"POST",201);
   const advB2=await cust.fetch("/me/parcels",{address_id:reg.warehouse_address.id,tracking_no:wbBlank2,carrier_code:"zto",order_ids:[orderBlankSeller.id]},"POST",201);
-  const pkgB1=await receiving.fetch("/staff/intake/check-in",{tracking_no:wbBlank1,advice_id:advB1.id,carrier_code:"zto",outer_media_ids:[await receiving.photo("intake_outer")]},"POST",201);
-  const pkgB2=await receiving.fetch("/staff/intake/check-in",{tracking_no:wbBlank2,advice_id:advB2.id,carrier_code:"zto",outer_media_ids:[await receiving.photo("intake_outer")]},"POST",201);
+  const sellerBin=await reviewedExitBin();
+  const pkgB1=await receiving.fetch("/staff/intake/check-in",{location_id:sellerBin,tracking_no:wbBlank1,advice_id:advB1.id,carrier_code:"zto",outer_media_ids:[await receiving.photo("intake_outer")]},"POST",201);
+  const pkgB2=await receiving.fetch("/staff/intake/check-in",{location_id:sellerBin,tracking_no:wbBlank2,advice_id:advB2.id,carrier_code:"zto",outer_media_ids:[await receiving.photo("intake_outer")]},"POST",201);
   const cB1="S-BL"+randomUUID().replace(/-/g,"").slice(0,4).toUpperCase();
   const cB2="S-BL"+randomUUID().replace(/-/g,"").slice(0,4).toUpperCase();
   const uB1=await receiving.fetch(`/staff/packages/${pkgB1.id}/items`,{revision:pkgB1.revision,items:[{code:cB1,location_id:locR01.id}]},"POST",201);
@@ -7841,6 +7901,7 @@ test("independent review remediation (NEW-001 to NEW-011) and 4-step Golden Samp
   await cust.fetch(`/orders/${orderBlankSeller.id}/cancel`,{revision:ordBlankCur.revision});
 
   const retAddr={recipient:"Return Warehouse",phone:"13900001111",address:"No. 99 Textile Ave, Keqiao"};
+  for(const item of [uB1.item_ids[0],uB2.item_ids[0]])await reviewCancelledItem(cust,orderBlankSeller.id,item,retAddr);
   const dispB1=await cust.fetch(`/orders/${orderBlankSeller.id}/dispositions`,{
     item_id:uB1.item_ids[0],action:"return_to_seller",destination:retAddr,
     return_info:{requested_from_seller:true,customer_pays_shipping:true},terms_version_id:termsId,
@@ -7867,8 +7928,8 @@ test("independent review remediation (NEW-001 to NEW-011) and 4-step Golden Samp
   const wbV2="SF"+randomUUID().replace(/-/g,"").slice(0,10).toUpperCase();
   const advV1=await cust.fetch("/me/parcels",{address_id:reg.warehouse_address.id,tracking_no:wbV1,carrier_code:"sf",order_ids:[orderVerifiedSeller.id]},"POST",201);
   const advV2=await cust.fetch("/me/parcels",{address_id:reg.warehouse_address.id,tracking_no:wbV2,carrier_code:"sf",order_ids:[orderVerifiedSeller.id]},"POST",201);
-  const pkgV1=await receiving.fetch("/staff/intake/check-in",{tracking_no:wbV1,advice_id:advV1.id,carrier_code:"sf",outer_media_ids:[await receiving.photo("intake_outer")]},"POST",201);
-  const pkgV2=await receiving.fetch("/staff/intake/check-in",{tracking_no:wbV2,advice_id:advV2.id,carrier_code:"sf",outer_media_ids:[await receiving.photo("intake_outer")]},"POST",201);
+  const pkgV1=await receiving.fetch("/staff/intake/check-in",{location_id:sellerBin,tracking_no:wbV1,advice_id:advV1.id,carrier_code:"sf",outer_media_ids:[await receiving.photo("intake_outer")]},"POST",201);
+  const pkgV2=await receiving.fetch("/staff/intake/check-in",{location_id:sellerBin,tracking_no:wbV2,advice_id:advV2.id,carrier_code:"sf",outer_media_ids:[await receiving.photo("intake_outer")]},"POST",201);
   const cV1="S-VR"+randomUUID().replace(/-/g,"").slice(0,4).toUpperCase();
   const cV2="S-VR"+randomUUID().replace(/-/g,"").slice(0,4).toUpperCase();
   const cV3="S-VR"+randomUUID().replace(/-/g,"").slice(0,4).toUpperCase();
@@ -7881,6 +7942,15 @@ test("independent review remediation (NEW-001 to NEW-011) and 4-step Golden Samp
   const ordVerCur=await cust.fetch(`/orders/${orderVerifiedSeller.id}`);
   await cust.fetch(`/orders/${orderVerifiedSeller.id}/cancel`,{revision:ordVerCur.revision});
 
+  for(const item of [uV1.item_ids[0],uV2.item_ids[0]])await reviewCancelledItem(cust,orderVerifiedSeller.id,item,retAddr,
+    {seller_id:"SHOP-KQ-01",seller_name:"Keqiao Official Mill"});
+  await reviewCancelledItem(cust,orderVerifiedSeller.id,uV2.item_ids[1],retAddr,
+    {seller_id:"SHOP-DIFFERENT-99",seller_name:"Other Shop"});
+  const wrongSeller=await cust.fetch(`/orders/${orderVerifiedSeller.id}/dispositions`,{
+    item_id:uV1.item_ids[0],action:"return_to_seller",destination:retAddr,
+    return_info:{requested_from_seller:true,customer_pays_shipping:true,seller_id:"OTHER",seller_name:"Other Shop"},terms_version_id:termsId,
+  },"POST",409);
+  assert.equal(wrongSeller.error.code,"PRE_REPORT_EXIT_INVALID");
   const dispV1=await cust.fetch(`/orders/${orderVerifiedSeller.id}/dispositions`,{
     item_id:uV1.item_ids[0],action:"return_to_seller",destination:retAddr,
     return_info:{requested_from_seller:true,customer_pays_shipping:true,seller_id:"SHOP-KQ-01",seller_name:"Keqiao Official Mill"},terms_version_id:termsId,

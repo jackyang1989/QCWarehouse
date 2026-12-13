@@ -14,6 +14,7 @@ const labels:Record<string,[string,string]>={
   seller_return_deadline:["退货期限临近，待核实","Return deadline approaching, review needed"],
   return_to_seller:["退回卖家","Return to seller"],
   forward_domestic:["转寄其他国内地址","Forward within mainland China"],
+  to_forwarder:["寄往集运仓","Send to a freight forwarder"],
   hold_uncommissioned:["暂存未委托实物","Hold uncommissioned items"],
   pending_warehouse_review:["待仓库主管核实","Awaiting warehouse review"],
   approved_for_exit:["审核通过","Approved"],
@@ -64,7 +65,7 @@ function CustomerExit({row,refresh,busy}:{row:Row;refresh:()=>void;busy:boolean}
     {eligible&&<Action sm primary idempotent disabled={busy} run={async key=>{
       await request("/me/dispatch/consolidate","POST",{
         exit_request_id:row.id,item_ids:row.item_ids,pre_report_exit_reason:reasons[row.reason],
-        exit_channel:row.exit_action==="return_to_seller"?"return_to_seller":"to_domestic_address",
+        exit_channel:row.exit_action==="forward_domestic"?"to_domestic_address":row.exit_action,
         ...(dest.address_snapshot_id?{address_book_id:dest.address_book_id,address_snapshot_id:dest.address_snapshot_id}:{destination:dest}),
       },key);
       refresh();
@@ -105,7 +106,7 @@ export function CustomerEarlyExit({orderId,units,fees,requests,refresh,busy,focu
   const chosen=candidates.filter(u=>selection.includes(u.item_id));
   const available:Row[]=addresses.error||addresses.denied?[]:(addresses.data?.items??[]).filter((a:Row)=>
     a.market_scope==="cn_mainland"&&a.domestic_deliverable&&a.status==="active"&&
-    a.address_type===(action==="return_to_seller"?"supplier_return":"other_domestic"));
+    a.address_type===(action==="return_to_seller"?"supplier_return":action==="to_forwarder"?"freight_forwarder":"other_domestic"));
   const addressEntry=available.find(a=>a.latest_snapshot_id===book);
   const known=chosen.flatMap(u=>u.declared_deadline?[Date.parse(u.declared_deadline)]:[]);
   const cutoff=deadline?new Date(deadline+":00+08:00").getTime():known.length?Math.min(...known):null;
@@ -129,7 +130,7 @@ export function CustomerEarlyExit({orderId,units,fees,requests,refresh,busy,focu
     <div className="form">
       <label>{say("处置方式","Action")}
         <select value={action} onChange={e=>{setAction(e.target.value);setBook("");setAck(false);}}>
-          {["return_to_seller","forward_domestic","hold_uncommissioned"].map(k=><option value={k} key={k}>{label(k)}</option>)}
+          {["return_to_seller","forward_domestic","to_forwarder","hold_uncommissioned"].map(k=><option value={k} key={k}>{label(k)}</option>)}
         </select>
       </label>
       <label>{say("申请原因","Reason")}<select value={reason} onChange={e=>{setReason(e.target.value);setSelection([]);setAck(false);}}>
@@ -149,6 +150,7 @@ export function CustomerEarlyExit({orderId,units,fees,requests,refresh,busy,focu
           {available.map(a=><option key={a.latest_snapshot_id} value={a.latest_snapshot_id}>{a.nickname} · {a.recipient_name} · {a.address_summary}</option>)}
         </select></label>
         {addresses.error&&<ErrorBlock error={addresses.error}/>}
+        {action==="to_forwarder"&&<p className="small">{say("请将集运仓会员识别信息写在收件人或地址内。","Include forwarder identification in the recipient or address.")}</p>}
         {!book&&<>
           <label>{say("收件人","Recipient")}<input value={recipient} maxLength={120} onChange={e=>{setRecipient(e.target.value);setAck(false);}}/></label>
           <label>{say("联系电话","Phone")}<input type="tel" maxLength={40} value={phone} onChange={e=>{setPhone(e.target.value);setAck(false);}}/></label>
@@ -195,6 +197,8 @@ export function EarlyExitReviewQueue() {
         {row.unit_evidence?.map((u:Row)=><p className="code" key={u.item_id}>{u.code} · {u.package_code??u.package_id}</p>)}
         {!canApprove&&<p className="notice">{say("缺少实物范围，须退回补充。","Missing physical scope. Return the request for clarification.")}</p>}
         {row.return_deadline_at&&<p>{say("卖家截止时间","Seller deadline")}: {stamp(row.return_deadline_at,zh,"Asia/Shanghai")} UTC+8</p>}
+        {row.seller_identity?.seller_name&&<p translate="no">{row.seller_identity.seller_name}</p>}
+        {row.seller_identity?.seller_id&&<p translate="no">{row.seller_identity.seller_id}</p>}
         <p translate="no">{row.customer_note}</p>
         <Fees entries={row.fee_obligations??[]}/>
         <label className="check"><input type="checkbox" checked={!!checked[row.id]} disabled={!canApprove}

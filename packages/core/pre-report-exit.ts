@@ -155,6 +155,7 @@ export async function recordExitScope(db:DB,request:{id:string;org_id:string;ord
   const previous=await db.query(`SELECT 1 FROM pre_report_exit_scopes s JOIN pre_report_exit_requests r ON r.id=s.request_id
     WHERE s.org_id=$1 AND s.item_ids && $2::uuid[] AND r.status IN ('pending_warehouse_review','approved_for_exit')
       AND NOT EXISTS (SELECT FROM pre_report_exit_dispatches d WHERE d.request_id=r.id)
+      AND NOT EXISTS (SELECT FROM pre_report_exit_legacy_dispositions d WHERE d.request_id=r.id)
       AND NOT EXISTS (SELECT FROM pre_report_exit_withdrawals x WHERE x.request_id=r.id) LIMIT 1`,[request.org_id,ids]);
   invalid(!previous.rowCount);
   const dates=units.flatMap(u=>u.declared_deadline?[new Date(u.declared_deadline).getTime()]:[]);
@@ -169,7 +170,8 @@ async function readExit(db:DB,id:string,orgId:string) {
   return one<Exit>(db,`SELECT r.*,s.warehouse_id,s.item_ids,s.unit_evidence,
     (s.return_deadline_at IS NULL OR s.return_deadline_at>clock_timestamp()) deadline_valid,
     EXISTS(SELECT FROM pre_report_exit_withdrawals x WHERE x.request_id=r.id) withdrawn,
-    EXISTS(SELECT FROM pre_report_exit_dispatches d WHERE d.request_id=r.id) used
+    (EXISTS(SELECT FROM pre_report_exit_dispatches d WHERE d.request_id=r.id)
+       OR EXISTS(SELECT FROM pre_report_exit_legacy_dispositions d WHERE d.request_id=r.id)) used
     FROM pre_report_exit_requests r LEFT JOIN pre_report_exit_scopes s ON s.request_id=r.id
     WHERE r.id=$1 AND r.org_id=$2`,[id,orgId]);
 }
@@ -188,7 +190,7 @@ async function stillEligible(db:DB,row:Exit,ids:string[]) {
 // Exceptional receipt units may have no assignment at all. Both old
 // disposition URLs and packing must keep the same narrow early-exit gate.
 // A genuine, separately proven original return does not have these markers.
-export async function assertOrdinaryDispatch(db:DB,ids:string[],phase:"request"|"release"="request") {
+export async function assertOrdinaryDispatch(db:DB,ids:string[],phase:"request"|"legacy"|"release"="request") {
   const blocked=await db.query(`SELECT FROM warehouse_items w
     LEFT JOIN order_line_item_links l ON l.item_id=w.id AND l.unlinked_at IS NULL
     LEFT JOIN order_lines ol ON ol.id=l.order_line_id LEFT JOIN orders o ON o.id=ol.order_id
@@ -196,12 +198,12 @@ export async function assertOrdinaryDispatch(db:DB,ids:string[],phase:"request"|
       w.commission_state IN ('wrong_item_hold','extra_overage') OR
       EXISTS(SELECT FROM identification_batches ib WHERE ib.id=w.identification_batch_id
         AND ib.batch_mode IN ('wrong_item_exception','uncommissioned_extra') AND w.id=ANY(ib.item_ids))
-      OR (o.paid_at IS NOT NULL AND o.state='cancelled' AND
+      OR ($2 AND o.paid_at IS NOT NULL AND o.state='cancelled' AND
         NOT EXISTS(SELECT FROM reports WHERE order_id=o.id AND published_version IS NOT NULL)
         AND NOT EXISTS(SELECT FROM report_publish_releases r WHERE r.order_id=o.id
           AND (cardinality(r.free_storage_item_ids)=0 OR w.id=ANY(r.free_storage_item_ids))
           AND NOT EXISTS(SELECT FROM report_release_status_overrides ov WHERE ov.release_id=r.id AND ov.status='revoked')))
-    ) LIMIT 1`,[ids]);
+    ) LIMIT 1`,[ids,phase==="request"]);
   if(phase==="release")guard(!blocked.rowCount,"ITEM_FROZEN_OR_BLOCKED","Review this item before physical handover.",409);
   invalid(!blocked.rowCount);
 }
@@ -269,7 +271,7 @@ export async function validateExitApproval(db:DB,actor:Actor,row:Exit) {
 export async function listExitReviews(db:DB,actor:Actor) {
   role(actor,"warehouse_admin","super_admin");
   const scope=await resolveScopedWarehouses(db,actor);
-  const {rows}=await db.query(`SELECT r.id,r.order_id,o.public_no,r.reason,r.exit_action,r.customer_note,r.created_at,
+  const {rows}=await db.query(`SELECT r.id,r.order_id,o.public_no,r.reason,r.exit_action,r.customer_note,r.created_at,r.seller_identity,
       s.warehouse_id,s.unit_evidence,s.fee_obligations,s.return_deadline_at
     FROM pre_report_exit_requests r JOIN orders o ON o.id=r.order_id AND o.org_id=r.org_id
     LEFT JOIN pre_report_exit_scopes s ON s.request_id=r.id
@@ -318,6 +320,7 @@ function matchesOperation(row:Exit,reason:string,channel:string) {
   return (dispatchReasons[row.reason]===reason ||
     (row.reason==="uncommissioned_extra"&&reason==="over_received_surplus")) &&
     ((row.exit_action==="return_to_seller"&&channel==="return_to_seller") ||
+     (row.exit_action==="to_forwarder"&&channel==="to_forwarder") ||
      (row.exit_action==="forward_domestic"&&channel==="to_domestic_address"));
 }
 
@@ -376,4 +379,78 @@ export async function completeBoundExit(db:DB,actor:Actor,batchId:string) {
   invalid(row);
   await retireExitTicket(db,actor,row.id,row.org_id,"completed");
   await audit(db,actor,"complete_pre_report_exit","pre_report_exit_requests",row.id,{dispatch_batch_id:batchId});
+}
+
+// The legacy API takes one customer instruction per unit. Never infer a
+// multi-order authorization from a single order or from another carton.
+// Run inside the existing org transaction. A provisional instruction write
+// must roll back unless we bind an exact, unconsumed, single-unit approval.
+export async function checkLegacyExits(db:DB,target:{dispositions:string[]}|{batch:string;items?:string[]},
+    bind?:Actor) {
+  const {rows}=await db.query<{
+    disposition_id:string; item_id:string; org_id:string; order_id:string|null;
+    prior_id:string|null; request_id:string|null; revision:number; identity_state:string;
+    action:string; customer_id:string; same_destination:boolean; batch_matches:boolean;
+  }>(`SELECT d.id disposition_id,d.item_id,d.org_id,d.created_by customer_id,d.action,w.identity_state,
+       o.id order_id,prior.request_id prior_id,COALESCE(prior.revision,0) revision,r.id request_id,
+       (r.destination_snapshot=d.destination) same_destination,
+       ($2::uuid IS NULL OR (b.destination_snapshot=d.destination AND b.action=d.action)) batch_matches
+    FROM disposition_requests d JOIN warehouse_items w ON w.id=d.item_id AND w.org_id=d.org_id
+    LEFT JOIN order_line_item_links l ON l.item_id=w.id AND l.unlinked_at IS NULL
+    LEFT JOIN order_lines ol ON ol.id=l.order_line_id LEFT JOIN orders o ON o.id=ol.order_id AND o.org_id=d.org_id
+    LEFT JOIN dispatch_batch_items bi ON bi.batch_id=$2 AND bi.disposition_id=d.id AND bi.released_at IS NULL
+    LEFT JOIN dispatch_batches b ON b.id=bi.batch_id AND b.org_id=d.org_id
+    LEFT JOIN LATERAL (SELECT request_id,revision FROM pre_report_exit_legacy_dispositions
+      WHERE disposition_id=d.id ORDER BY revision DESC LIMIT 1) prior ON true
+    LEFT JOIN LATERAL (
+      SELECT x.id,x.destination_snapshot FROM pre_report_exit_requests x
+      JOIN pre_report_exit_scopes s ON s.request_id=x.id AND s.item_ids=ARRAY[d.item_id]
+      WHERE x.org_id=d.org_id AND x.order_id=o.id AND x.created_by=d.created_by AND x.status='approved_for_exit'
+        AND x.reason='cancelled_before_inspection' AND x.reviewed_by IS NOT NULL AND x.destination_snapshot=d.destination
+        AND x.seller_identity=jsonb_strip_nulls(jsonb_build_object('seller_id',d.return_info->>'seller_id',
+          'seller_name',d.return_info->>'seller_name','seller_phone',d.return_info->>'seller_phone'))
+        AND d.action=CASE WHEN x.exit_action='forward_domestic' THEN 'to_domestic_address' ELSE x.exit_action END
+        AND NOT EXISTS (SELECT FROM pre_report_exit_withdrawals v WHERE v.request_id=x.id)
+        AND (x.id=prior.request_id OR ($4 AND NOT EXISTS (SELECT FROM pre_report_exit_dispatches j WHERE j.request_id=x.id)
+           AND NOT EXISTS (SELECT FROM pre_report_exit_legacy_dispositions v WHERE v.request_id=x.id)))
+      ORDER BY (x.id=prior.request_id) DESC,x.created_at,x.id LIMIT 1
+    ) r ON true
+    WHERE (($1::uuid[] IS NOT NULL AND d.id=ANY($1)) OR ($2 IS NOT NULL AND b.id=$2
+      AND ($3::uuid[] IS NULL OR d.item_id=ANY($3))))
+      AND d.state='requested' AND (prior.request_id IS NOT NULL OR (o.paid_at IS NOT NULL AND o.state='cancelled'
+        AND NOT EXISTS (SELECT FROM reports WHERE order_id=o.id AND published_version IS NOT NULL)
+        AND NOT EXISTS (SELECT FROM report_publish_releases pub WHERE pub.order_id=o.id
+          AND (cardinality(pub.free_storage_item_ids)=0 OR w.id=ANY(pub.free_storage_item_ids))
+          AND NOT EXISTS (SELECT FROM report_release_status_overrides ov WHERE ov.release_id=pub.id AND ov.status='revoked'))))
+    ORDER BY d.id`,["dispositions" in target?target.dispositions:null,"batch" in target?target.batch:null,
+      "items" in target?target.items:null,Boolean(bind)]);
+  for(const d of rows){
+    invalid(d.request_id && d.order_id && d.identity_state==="identified" && d.same_destination && d.batch_matches);
+    const review=await readExit(db,d.request_id,d.org_id);
+    invalid(review.order_id===d.order_id && await stillEligible(db,review,[d.item_id]));
+    guard(await exitOrderClear(db,review),"ITEM_FROZEN_OR_BLOCKED","Resolve the order or payment hold first.",409);
+    if(d.prior_id===d.request_id)continue;
+    invalid(bind && d.customer_id===bind.id && !review.used);
+    await db.query(`INSERT INTO pre_report_exit_legacy_dispositions (request_id,org_id,item_id,disposition_id,revision)
+      VALUES ($1,$2,$3,$4,$5)`,[d.request_id,d.org_id,d.item_id,d.disposition_id,d.revision+1]);
+    if(d.prior_id)await retireExitTicket(db,bind,d.prior_id,d.org_id,"superseded");
+    await db.query(`UPDATE tickets SET state='waiting_internal',revision=revision+1
+      WHERE id=(SELECT ticket_id FROM pre_report_exit_requests WHERE id=$1) AND org_id=$2 AND state='waiting_customer'`,
+      [d.request_id,d.org_id]);
+    await audit(db,bind,"bind_pre_report_exit","pre_report_exit_requests",d.request_id,
+      {disposition_id:d.disposition_id,item_id:d.item_id,reviewer_id:review.reviewed_by});
+  }
+}
+
+export async function finishLegacyExit(db:DB,actor:Actor,dispositionId:string,outcome:"completed"|"cancelled") {
+  const {rows:[row]}=await db.query<{request_id:string;org_id:string}>(`SELECT request_id,org_id
+    FROM pre_report_exit_legacy_dispositions WHERE disposition_id=$1 ORDER BY revision DESC LIMIT 1`,[dispositionId]);
+  if(!row)return;
+  if(outcome==="completed"){
+    const done=await db.query(`UPDATE pre_report_exit_requests SET status='completed',updated_at=now()
+      WHERE id=$1 AND status='approved_for_exit'`,[row.request_id]);
+    invalid(done.rowCount===1);
+    await audit(db,actor,"complete_pre_report_exit","pre_report_exit_requests",row.request_id,{disposition_id:dispositionId});
+  }
+  await retireExitTicket(db,actor,row.request_id,row.org_id,outcome);
 }

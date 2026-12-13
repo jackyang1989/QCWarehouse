@@ -174,7 +174,12 @@ export const preReportExitRequestSchema = z
       "cannot_inspect",
       "scope_change_declined",
     ]),
-    exit_action: z.enum(["return_to_seller", "forward_domestic", "hold_uncommissioned"]),
+    exit_action: z.enum(["return_to_seller", "forward_domestic", "to_forwarder", "hold_uncommissioned"]),
+    seller_identity:z.object({
+      seller_id:z.string().trim().min(1).max(120).optional(),
+      seller_name:z.string().trim().min(1).max(120).optional(),
+      seller_phone:z.string().trim().min(1).max(60).optional(),
+    }).strict().optional(),
     destination: z
       .object({
         recipient: z.string().trim().min(1).max(120),
@@ -916,13 +921,24 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
           r.destination_snapshot,s.item_ids,s.return_deadline_at,s.fee_obligations,
           r.created_by=$3 AS can_withdraw,
           ARRAY(SELECT e->>'code' FROM jsonb_array_elements(s.unit_evidence) e) AS item_codes,
-          d.batch_id,CASE WHEN x.request_id IS NOT NULL THEN 'withdrawn'
+          coalesce(d.batch_id,legacy.batch_id) batch_id,CASE WHEN x.request_id IS NOT NULL THEN 'withdrawn'
+            WHEN legacy.superseded THEN 'superseded'
+            WHEN legacy.state='cancelled' THEN 'cancelled'
+            WHEN legacy.state='requested' THEN 'packing'
             WHEN EXISTS(SELECT FROM pre_report_exit_dispatches n WHERE n.batch_id=d.batch_id AND n.revision>d.revision) THEN 'superseded'
             WHEN b.state='cancelled' THEN 'cancelled'
             WHEN d.request_id IS NOT NULL AND r.status='approved_for_exit' THEN 'packing'
             WHEN s.request_id IS NULL AND r.status='approved_for_exit' AND r.exit_action<>'hold_uncommissioned' THEN 'needs_review'
             ELSE r.status END AS status
         FROM pre_report_exit_requests r LEFT JOIN pre_report_exit_scopes s ON s.request_id=r.id
+        LEFT JOIN LATERAL (
+          SELECT di.state,bi.batch_id,EXISTS(SELECT FROM pre_report_exit_legacy_dispositions n
+            WHERE n.disposition_id=di.id AND n.revision>link.revision) superseded
+          FROM pre_report_exit_legacy_dispositions link JOIN disposition_requests di ON di.id=link.disposition_id
+          LEFT JOIN dispatch_batch_items bi ON bi.disposition_id=di.id AND
+            (bi.released_at IS NULL OR EXISTS(SELECT FROM shipment_items si WHERE si.batch_id=bi.batch_id AND si.item_id=di.item_id))
+          WHERE link.request_id=r.id
+        ) legacy ON true
         LEFT JOIN pre_report_exit_dispatches d ON d.request_id=r.id
         LEFT JOIN dispatch_batches b ON b.id=d.batch_id
         LEFT JOIN pre_report_exit_withdrawals x ON x.request_id=r.id
@@ -1843,11 +1859,12 @@ async function createPreReportExitRequestInternal(
     purchase_material_ids: [],
   });
 
+  guard(!input.seller_identity||input.exit_action==="return_to_seller","INVALID_REQUEST","Seller details require a seller return.",422);
   let destination:Record<string,unknown>|undefined=input.destination;
   if(input.address_book_id || input.address_snapshot_id) {
     guard(!input.destination && input.exit_action!=="hold_uncommissioned","INVALID_REQUEST","Choose one destination.",422);
     await checkCurrentAddressSelection(db,orgId,input.address_book_id,input.address_snapshot_id);
-    destination=(await resolveAddressForDispatch(db,orgId,input.exit_action==="return_to_seller"?"return_to_seller":"to_domestic_address",{
+    destination=(await resolveAddressForDispatch(db,orgId,input.exit_action==="forward_domestic"?"to_domestic_address":input.exit_action,{
       address_book_id:input.address_book_id,address_snapshot_id:input.address_snapshot_id,
     })).destination;
   }
@@ -1892,8 +1909,8 @@ async function createPreReportExitRequestInternal(
     `INSERT INTO pre_report_exit_requests (
        id, org_id, order_id, package_id, advice_id, service_group_ids,
        reason, exit_action, destination_snapshot, customer_note,
-       status, ticket_id, created_by
-     ) VALUES ($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9::jsonb, $10, 'pending_warehouse_review', $11, $12)
+       status, ticket_id, created_by, seller_identity
+     ) VALUES ($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9::jsonb, $10, 'pending_warehouse_review', $11, $12, $13::jsonb)
      RETURNING *`,
     [
       exitId,
@@ -1908,6 +1925,7 @@ async function createPreReportExitRequestInternal(
       input.customer_note,
       ticketId,
       actor.id,
+      JSON.stringify(input.seller_identity??{}),
     ],
   );
   if(input.item_ids)await recordExitScope(db,{
