@@ -291,9 +291,13 @@ export function PublicInquiry({ actorKind }: { actorKind?: "staff" | "customer" 
                 <Tag tone="green">{receipt.public_no}</Tag>
                 <Tag tone="outline">{receipt.ticket_public_no}</Tag>
                 <Tag tone={receipt.verification_status === "unverified" ? "yellow" : "blue"}>
-                  {receipt.verification_status === "verified_guest_email" || receipt.verification_status === "authenticated_customer"
+                  {receipt.verification_status === "verified_guest_email"
                     ? (isZh ? "邮箱已验证" : "Email verified")
-                    : (isZh ? "邮箱未验证" : "Email not verified")}
+                    : receipt.verification_status === "authenticated_customer"
+                      ? (isZh ? "已登录客户" : "Signed-in customer")
+                      : receipt.verification_status === "unverified"
+                        ? (isZh ? "邮箱未验证" : "Email not verified")
+                        : (isZh ? "咨询已接收" : "Inquiry received")}
                 </Tag>
                 {receipt.deduplicated && (
                   <Tag tone="outline">{isZh ? "已自动防重合并" : "Deduplicated"}</Tag>
