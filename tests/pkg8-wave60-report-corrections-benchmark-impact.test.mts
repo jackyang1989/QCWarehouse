@@ -1852,3 +1852,54 @@ test("T60-8: targeted return requires a new reading and its own original before 
   assert.equal(published.release.fact_version_id,v3.fact_version.id);
   assert.deepEqual(await originSnapshot(),frozenOrigin);
 });
+
+test("T60-9: a linked support resolution serializes with a physical reinspection upgrade", async () => {
+  const support=(await createStaff(["support"],"close-race-60",[wh1Id],true)).client;
+  const ord=await createAndPublishOrderReport({orgId:custA.orgId,userId:custA.userId,custodyState:"stored",tag:"TICKETLOCK"});
+  const ticket=(await custA.client.fetch("/me/support/cases",{
+    subject:"Review an existing report", message:"Please check what the report describes.",
+    order_id:ord.orderId, report_id:ord.reportId, taxonomy_code:"inspection_retest",
+  },"POST",201)).body;
+  const linked=(await support.fetch(`/staff/support/tickets/${ticket.id}/collaborations`,{
+    collab_type:"report_correction", business_report_id:ord.reportId, affected_release_id:ord.v1ReleaseId,
+    title:"Review the original report", instructions:"Review the existing approved written finding.",
+    correction_kind:"major_factual_error", responsibility:"platform_error",
+  },"POST",201)).body;
+  assert(linked.linked_entity_id);
+  const startPath=`/staff/reports/corrections/${linked.linked_entity_id}/reinspection/start`;
+  const closer=await pool.connect();
+  let start:Promise<unknown>|undefined;
+  let waited=false;
+  try {
+    await closer.query("begin");
+    const pid=(await closer.query("select pg_backend_pid() id")).rows[0].id;
+    // Synthetic concurrent resolution has won the ticket lock but has not committed.
+    await closer.query("update tickets set state='resolved', resolved_at=now() where id=$1",[ticket.id]);
+    start=reviewerA.client.fetch(startPath,{note:"Review whether an actual second visit is possible."},"POST",409);
+    void start.catch(()=>{});
+    for (let i=0;i<100&&!waited;i++) {
+      waited=(await pool.query("select exists(select 1 from pg_stat_activity a where $1::int=ANY(pg_blocking_pids(a.pid))) as waited",[pid])).rows[0].waited;
+      if(!waited) await new Promise(resolve=>setTimeout(resolve,20));
+    }
+    await closer.query("commit");
+  } finally {
+    await closer.query("rollback");
+    closer.release();
+  }
+  const denied=await start as {body:{error:{code:string}}};
+  assert(waited,"Physical upgrade must wait for the existing ticket decision to commit");
+  assert.equal(denied.body.error.code,"CASE_CLOSED");
+  const physical=(await pool.query("select status from report_correction_cases where id=$1",[linked.linked_entity_id])).rows[0];
+  assert.notEqual(physical.status,"reinspection_in_progress");
+  assert.equal((await pool.query("select count(*)::int n from report_reinspection_tasks where correction_case_id=$1",[linked.linked_entity_id])).rows[0].n,0);
+  const reopened=(await support.fetch(`/staff/support/tickets/${ticket.id}/reopen`,{
+    reason:"New evidence warrants checking whether a physical visit is possible.",
+  })).body;
+  assert.equal(reopened.state,"waiting_internal");
+  const active=(await reviewerA.client.fetch(startPath,{note:"Physical review after reopening the linked case."})).body;
+  assert.equal(active.case.status,"reinspection_in_progress");
+  const stillPending=await support.fetch(`/staff/tickets/${ticket.id}/events`,{
+    kind:"resolve",revision:reopened.revision,
+  },"POST",409);
+  assert.equal(stillPending.body.error.code,"INVALID_STATE");
+});

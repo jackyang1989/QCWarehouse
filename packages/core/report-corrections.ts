@@ -242,7 +242,7 @@ function requireSource(condition:unknown): asserts condition {
 
 type ReportTarget = {id:string;org_id:string;order_id:string;order_line_id:string;compiled_batch_id:string|null};
 type RequestedItems = {itemIds: string[]; ticketId: string};
-type TicketSource = RequestedItems | {ticketId:string; itemIds?:never; reviewOnly:true};
+type TicketSource = RequestedItems | {ticketId:string; itemIds?:never; reviewOnly?:true};
 
 // Following up on a closed case does not grant new physical work. Only the
 // original one-sample request or the bounded order-level request can carry it.
@@ -1159,6 +1159,26 @@ export async function initiateReportReinspection(
   await requireCorrectionStaffOpen(db, actor);
   const input = initiateReinspectionSchema.parse(rawInput ?? {});
 
+  const candidate = (await db.query<CorrectionCaseRow>(
+    `SELECT * FROM report_correction_cases WHERE id=$1`, [caseId],
+  )).rows[0];
+  guard(candidate, "NOT_FOUND", `Report correction case '${caseId}' not found.`, 404);
+  await requireCaseWarehouse(db, actor, candidate);
+
+  // Support decisions already lock tickets. Acquire the same rows before
+  // locking the correction so closure and starting a visit cannot cross.
+  const relatedTickets = await db.query<{state:string;details:Record<string,unknown>}>(
+    `SELECT t.state,t.details FROM tickets t
+     WHERE t.org_id=$2 AND (t.order_id=$3 OR t.order_id IS NULL) AND (
+       EXISTS (SELECT 1 FROM ticket_collaborations tc WHERE tc.ticket_id=t.id AND tc.org_id=t.org_id
+         AND tc.linked_entity_type='report_correction_cases' AND tc.linked_entity_id=$1::uuid::text)
+       OR EXISTS (SELECT 1 FROM audit_events a WHERE a.entity_type='report_correction_case'
+         AND a.entity_id=$1::uuid AND a.action='report_correction_opened' AND a.actor_type='staff' AND a.actor_id=$4
+         AND a.after->>'source_ticket_id'=t.id::text AND a.after->>'business_report_id'=$5 AND a.after->>'affected_release_id'=$6)
+     ) ORDER BY t.id FOR UPDATE OF t`,
+    [caseId,candidate.org_id,candidate.order_id,candidate.opened_by,candidate.business_report_id,candidate.affected_release_id],
+  );
+
   const caseRow = (
     await db.query<CorrectionCaseRow>(
       `SELECT * FROM report_correction_cases WHERE id = $1 FOR UPDATE`,
@@ -1176,18 +1196,12 @@ export async function initiateReportReinspection(
     409,
   );
 
+  guard(!relatedTickets.rows.some(({state})=>state==="resolved"||state==="closed"),
+    "CASE_CLOSED","Reopen the linked support case before starting or authorizing physical re-inspection.",409);
+
   // A general correction can be opened for an evidence-only request. A later
   // return to stock cannot upgrade that same request to a physical visit.
-  const source=await db.query<{details:Record<string,unknown>}>(
-    `select t.details from audit_events a join tickets t on t.id::text=a.after->>'source_ticket_id'
-     where a.entity_type='report_correction_case' and a.entity_id=$1 and a.action='report_correction_opened'
-       and a.actor_type='staff' and a.actor_id=$2 and t.org_id=$3
-       and a.after->>'business_report_id'=$5 and a.after->>'affected_release_id'=$6
-       and ((t.order_id=$4 and t.details->>'business_report_id'=$5 and t.details->>'affected_release_id'=$6)
-         or ((t.order_id=$4 or t.order_id is null) and t.details ? 'follow_up_of_ticket_id'))`,
-    [caseId,caseRow.opened_by,caseRow.org_id,caseRow.order_id,caseRow.business_report_id,caseRow.affected_release_id],
-  );
-  guard(!source.rows.some(({details})=>details.report_review_intent==="evidence_only" || followUpNeedsReinspectionApproval(details)),
+  guard(!relatedTickets.rows.some(({details})=>details.report_review_intent==="evidence_only" || followUpNeedsReinspectionApproval(details)),
     "SUPPORT_CONTEXT_MISMATCH","Physical work requires a separate, verified customer request.",409);
 
   const custody = await caseCustody(db,caseRow);
