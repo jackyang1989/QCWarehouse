@@ -1223,6 +1223,117 @@ test("QC-AUD-030.05: new follow-ups use the enabled exact category, not a siblin
   await admin.fetch(api,{revision:reclassified.revision,taxonomy_code:first.code},"PATCH",404);
 });
 
+test("COM21: merge only a live duplicate of the same review, preserving its history and primary result gate", async () => {
+  const c=custA.client, staff=support1.client, admin=superAdmin.client;
+  const pair=await seedOrderWithReport(custA.orgId,custA.userId,"stored","amended");
+  const sibling=await seedOrderWithReport(custA.orgId,custA.userId,"stored","single",false,pair);
+  const report=(await c.fetch("/me/business-reports/"+pair.reportId)).body;
+  const review={
+    subject:"Check my sleeve photo", message:"Please verify this sleeve from the original photo only.",
+    taxonomy_code:"report_revision", order_id:pair.orderId, report_id:pair.reportId, item_id:pair.itemId,
+    report_review_intent:"evidence_only", affected_release_id:report.review_release.release_id,
+  };
+  const create=async(overrides:Record<string,unknown>={})=>
+    (await c.fetch("/me/support/cases",{...review,...overrides},"POST",201)).body;
+  const source=await create(), primary=await create({subject:"Duplicate question about the same photo"});
+  const old=await create({affected_release_id:pair.releaseId});
+  const other=await create({item_id:sibling.itemId,report_id:sibling.reportId,affected_release_id:sibling.releaseId});
+  const physical=await create({report_review_intent:"reinspection_request",taxonomy_code:"inspection_retest",
+    message:"Please remeasure this sample in the warehouse."});
+  // Sharing a queue and category after a routing edit must not erase the original intent.
+  const routed=(await admin.fetch("/staff/support/tickets/"+physical.id+"/metadata",{
+    revision:physical.revision,taxonomy_code:review.taxonomy_code,
+  },"PATCH")).body;
+  assert.equal(routed.taxonomy_code,review.taxonomy_code);
+  const plain=await create({report_id:undefined,report_review_intent:undefined,affected_release_id:undefined});
+  const work=(id:string)=>"/staff/support/tickets/"+id;
+  const read=async(id:string)=>(await c.fetch("/cases/"+id)).body;
+  const candidates=async(id:string,client=staff)=>
+    (await client.fetch(work(id))).body.duplicate_candidates.map((t:{id:string})=>t.id);
+  const dedupe=(id:string)=>({target_ticket_id:id,reason:"Same customer request and original photograph."});
+  const deny=async(from:string,to:string,client=staff)=>{
+    assert.ok(!(await candidates(from,client)).includes(to));
+    const denied=await client.fetch(work(from)+"/merge",dedupe(to),"POST",409);
+    assert.equal(denied.body.error.code,"SUPPORT_CONTEXT_MISMATCH");
+  };
+
+  await staff.fetch("/staff/tickets/"+source.id+"/events",{kind:"claim",revision:source.revision});
+  const original=await read(source.id);
+  assert.deepEqual(await candidates(source.id),[primary.id]);
+  for(const incorrect of [old,other,physical,plain]) await deny(source.id,incorrect.id);
+  await deny(plain.id,source.id);
+  await deny(source.id,primary.id,support2.client);
+  assert.deepEqual(await read(source.id),original);
+
+  // A once-valid selection can become terminal before staff submit the form.
+  const prior=await create();
+  assert.ok((await candidates(source.id)).includes(prior.id));
+  const delivered=(await admin.fetch(work(prior.id)+"/reply-translated",{
+    revision:prior.revision,source_body:"We verified the original photo; it shows a 61 cm sleeve. No retest took place.",
+    source_locale:"en-US",target_locale:"en-US",confirm_high_risk:true,review_result:true,
+  },"POST",201)).body;
+  const solved=(await admin.fetch("/staff/tickets/"+prior.id+"/events",{
+    kind:"resolve",revision:delivered.revision,body:"Verified the requested evidence.",
+  })).body;
+  await deny(source.id,prior.id);
+  await c.fetch("/cases/"+prior.id+"/confirm-or-reopen",{action:"confirm_resolved",revision:solved.revision});
+  const closed=await read(prior.id);
+  await deny(source.id,prior.id);
+  await deny(prior.id,primary.id);
+  assert.deepEqual(await read(prior.id),closed);
+
+  const jobs=work(source.id)+"/collaborations";
+  const job=(await staff.fetch(jobs,{collab_type:"general_internal",title:"Verify original photo",
+    instructions:"Check the source before merging.",assigned_user_id:support1.userId},"POST",201)).body;
+  await deny(source.id,primary.id);
+  await staff.fetch(jobs+"/"+job.id+"/complete",{status:"completed",outcome_summary:"Verified same original photo."});
+  assert.deepEqual(await candidates(source.id),[primary.id]);
+  const key=randomUUID();
+  const merge=async()=>(await staff.fetch(work(source.id)+"/merge",dedupe(primary.id),"POST",200,key)).body;
+  const [merged,again]=await Promise.all([merge(),merge()]);
+  assert.deepEqual(merged,again);
+  assert.equal(merged.merged,true);
+  const duplicate=await read(source.id), kept=await read(primary.id);
+  assert.equal(duplicate.state,"closed");
+  assert.equal(duplicate.related_cases.find((t:{relation:string})=>t.relation==="primary").id,primary.id);
+  assert.deepEqual(duplicate.events,original.events);
+  assert.equal(kept.state,"open");
+  assert.equal(kept.review_result_required,true);
+  assert.equal(kept.review_result_event_id,null);
+  await admin.fetch("/staff/tickets/"+primary.id+"/events",{
+    kind:"resolve",revision:kept.revision,body:"Internal merge note is not a result.",
+  },"POST",409);
+  const history=(await staff.fetch(work(source.id))).body;
+  assert.equal(history.collaborations.find((j:{id:string})=>j.id===job.id).status,"completed");
+  assert.equal(history.lifecycle_history.filter((h:{event_type:string})=>h.event_type==="merged_into").length,1);
+  const successor=await create();
+  await deny(primary.id,successor.id);
+  const follow=await followClosedCase(kept,{},"We checked the original photo: 61 cm. No retest was performed.");
+  assert.equal((await read(primary.id)).state,"closed");
+  assert.equal((await read(source.id)).merged_into_ticket_id,primary.id);
+  await deny(follow.id,successor.id);
+});
+
+test("COM21: order reinspection merges compare the original sample set, not today's entire order", async () => {
+  const first=await seedOrderWithReport(custA.orgId,custA.userId,"stored");
+  const c=custA.client, staff=support1.client;
+  const request=async()=>(await c.fetch("/orders/"+first.orderId+"/after-sales",{
+    resolution_type:"re_inspect",reason:"Please review my original stored samples.",
+  },"POST",201)).body.ticket_id;
+  const from=await request(), primary=await request();
+  await seedOrderWithReport(custA.orgId,custA.userId,"stored","single",false,first);
+  const expanded=await request();
+  const work="/staff/support/tickets/"+from;
+  const view=(await staff.fetch(work)).body;
+  assert.deepEqual(view.duplicate_candidates.map((r:{id:string})=>r.id),[primary]);
+  const reason="Repeated request for the same stored sample.";
+  await staff.fetch(work+"/merge",{target_ticket_id:expanded,reason},"POST",409);
+  await staff.fetch("/staff/support/tickets/"+expanded+"/merge",{target_ticket_id:primary,reason},"POST",409);
+  await staff.fetch(work+"/merge",{target_ticket_id:primary,reason},"POST",200);
+  assert.equal((await c.fetch("/cases/"+from)).body.merged_into_ticket_id,primary);
+  assert.equal((await c.fetch("/cases/"+expanded)).body.state,"open");
+});
+
 test("QC-AUD-030.05: only a delivered public result in this review round permits confirmation",async()=>{
   const own=await seedOrderWithReport(custA.orgId,custA.userId,"outbound");
   const c=custA.client,staff=support1.client;

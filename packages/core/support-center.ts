@@ -1132,11 +1132,7 @@ export async function getStaffTicketWorkbenchDetail(db: DB, actor: Actor, ticket
     `SELECT * FROM (SELECT DISTINCT ON (code) * FROM support_quick_replies
       ORDER BY code, version DESC) newest WHERE enabled ORDER BY code`,
   )).rows;
-  const duplicateCandidates = meta.org_id ? (await db.query(
-    `SELECT id,public_no,subject FROM tickets WHERE org_id=$1 AND id<>$2 AND merged_into_ticket_id IS NULL
-       AND state NOT IN ('closed','resolved') ORDER BY created_at DESC LIMIT 100`,
-    [meta.org_id,ticketId],
-  )).rows : [];
+  const duplicateCandidates = await eligibleDuplicateTargets(db, actor, ticketId, meta.org_id, review_context);
 
   return {
     ...base,
@@ -1580,6 +1576,57 @@ export const mergeTicketsSchema = z.object({
   reason: z.string().trim().min(2).max(500),
 });
 
+// Staff confirm the actual issue and record a reason. Neither a similar title
+// nor a shared customer can substitute for the same verified business context.
+const duplicateContextKeys = [
+  "parcel_advice_id", "shipment_id", "statement_id", "follow_up_of_ticket_id",
+  "business_report_id", "warehouse_item_id", "affected_release_id", "report_review_intent", "after_sales_kind",
+];
+const reviewMergeSource = z.object({
+  business_report_id: z.uuid(), warehouse_item_id: z.uuid(), affected_release_id: z.uuid(),
+  report_review_intent: z.enum(["evidence_only", "reinspection_request"]),
+});
+
+async function eligibleDuplicateTargets(
+  db: DB, actor: Actor, sourceId: string, orgId: string | null, details: Record<string, unknown>, targetId?: string,
+) {
+  if (!orgId || !STAFF_SUPPORT_ROLES.some(role => actor.roles.includes(role))) return [];
+  // A legacy request with an unknown scope must remain independently actionable.
+  const review = needsPublicReviewResult(details);
+  if (details.after_sales_kind === "re_inspect") {
+    const items = z.array(z.uuid()).min(1).safeParse(details.reinspection_item_ids);
+    if (!items.success || new Set(items.data).size !== items.data.length) return [];
+  } else if (review && !reviewMergeSource.safeParse(details).success) return [];
+
+  // Filter before pagination. On writes both tickets are already locked in UUID
+  // order; re-evaluate the exact selected primary, not the last displayed list.
+  return (await db.query<{id: string; public_no: string; subject: string}>(
+    `SELECT p.id, p.public_no, p.subject
+     FROM tickets s JOIN tickets p ON p.org_id=s.org_id AND p.id<>s.id
+     WHERE s.id=$1 AND s.org_id=$2 AND ($3::uuid IS NULL OR p.id=$3)
+       AND s.merged_into_ticket_id IS NULL AND p.merged_into_ticket_id IS NULL
+       AND s.state IN ('open','waiting_internal','waiting_customer')
+       AND p.state IN ('open','waiting_internal','waiting_customer')
+       AND (s.assignee_id IS NULL OR s.assignee_id=$4 OR $5)
+       AND s.category=p.category AND s.taxonomy_code IS NOT DISTINCT FROM p.taxonomy_code
+       AND s.warehouse_id IS NOT DISTINCT FROM p.warehouse_id
+       AND s.order_id IS NOT DISTINCT FROM p.order_id AND (NOT $6 OR s.order_id IS NOT NULL)
+       AND NOT EXISTS (SELECT 1 FROM unnest($7::text[]) AS scope(key)
+                       WHERE (s.details->key) IS DISTINCT FROM (p.details->key))
+       AND CASE WHEN s.details->>'after_sales_kind'='re_inspect' THEN
+           CASE WHEN jsonb_typeof(p.details->'reinspection_item_ids')='array' THEN
+             jsonb_array_length(s.details->'reinspection_item_ids')=jsonb_array_length(p.details->'reinspection_item_ids')
+             AND (p.details->'reinspection_item_ids') @> (s.details->'reinspection_item_ids')
+           ELSE false END
+         ELSE true END
+       AND NOT EXISTS (SELECT 1 FROM ticket_collaborations c WHERE c.ticket_id=s.id
+                       AND c.status NOT IN ('completed','cancelled'))
+       AND NOT EXISTS (SELECT 1 FROM ticket_merge_links l WHERE l.target_ticket_id=s.id)
+     ORDER BY p.created_at DESC, p.id DESC LIMIT 100`,
+    [sourceId, orgId, targetId ?? null, actor.id, actor.roles.includes("super_admin"), review, duplicateContextKeys],
+  )).rows;
+}
+
 export async function mergeDuplicateTickets(db: DB, actor: Actor, sourceTicketId: string, rawInput: unknown) {
   role(actor, ...STAFF_SUPPORT_ROLES);
   const input = mergeTicketsSchema.parse(rawInput ?? {});
@@ -1597,7 +1644,8 @@ export async function mergeDuplicateTickets(db: DB, actor: Actor, sourceTicketId
       org_id: string | null;
       state: string;
       merged_into_ticket_id: string | null;
-    }>(`SELECT id, public_no, org_id, state, merged_into_ticket_id FROM tickets WHERE id IN ($1, $2) ORDER BY id ASC FOR UPDATE`, [
+      details: Record<string, unknown>;
+    }>(`SELECT id, public_no, org_id, state, merged_into_ticket_id, details FROM tickets WHERE id IN ($1, $2) ORDER BY id ASC FOR UPDATE`, [
       firstId,
       secondId,
     ])
@@ -1613,6 +1661,9 @@ export async function mergeDuplicateTickets(db: DB, actor: Actor, sourceTicketId
     "Tickets can only be merged within the exact same customer organization.",
     403,
   );
+  const eligible = await eligibleDuplicateTargets(db, actor, source.id, source.org_id, source.details, target.id);
+  guard(eligible.length === 1, "SUPPORT_CONTEXT_MISMATCH",
+    "Keep both cases open unless they cover the same issue and scope without leaving work behind.", 409);
 
   await db.query(
     `INSERT INTO ticket_merge_links (source_ticket_id, target_ticket_id, org_id, reason, merged_by)
