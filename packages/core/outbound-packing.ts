@@ -1,3 +1,5 @@
+import { acceptPickup, currentPickup, isPickup, pickupAppointment, pickupProjection } from "./pickup-authorization";
+import { newQuoteValidity } from "./quote-policy";
 import { domesticDefaults } from "./dispatch-availability";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -135,6 +137,7 @@ export const consolidateDispatchSchema = z.object({
   org_id: z.string().uuid().optional(),
   item_ids: z.array(z.string().uuid()).min(1).max(100),
   exit_channel: z.enum(EXIT_CHANNELS),
+  pickup_appointment: pickupAppointment.optional(),
   pre_report_exit_reason: z.enum(PRE_REPORT_EXIT_REASONS).optional(),
   exit_request_id:z.string().uuid().optional(),
   address_book_id: z.string().uuid().optional(),
@@ -680,7 +683,7 @@ async function lockAndCheckItemsEligibility(
   return { lockedItems, warehouseId: warehouseIds[0]! };
 }
 
-export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, rawInput: unknown) {
+export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, rawInput: unknown, sessionHash="") {
   const input = consolidateDispatchSchema.parse(rawInput ?? {});
   guard(!input.exit_request_id || input.pre_report_exit_reason,"PRE_REPORT_EXIT_INVALID","Specify the reviewed reason.",409);
   let orgId: string;
@@ -719,6 +722,12 @@ export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, ra
       409,
     );
   }
+
+  const pickup=isPickup(input.exit_channel);
+  guard(pickup===Boolean(input.pickup_appointment) && (!pickup || (actor.kind==="customer" &&
+    !input.destination && !input.address_book_id && !input.address_snapshot_id && !input.prepaid_label_info &&
+    !input.pre_report_exit_reason && !input.exit_request_id)), "PICKUP_APPOINTMENT_INVALID",
+    "Customer pickup requires an appointment, not a shipping address or pre-report request.",422);
 
   // Prepaid label return validation: customers cannot self-verify prepaid labels!
   let sanitizedPrepaidLabelInfo: Record<string, unknown> | null = null;
@@ -762,7 +771,9 @@ export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, ra
   let destinationSnapshot: Record<string, unknown>;
   const legacyAction = mapExitChannelToLegacyAction(input.exit_channel);
 
-  if (input.address_book_id || input.address_snapshot_id) {
+  if (pickup) {
+    destinationSnapshot={pickup_channel:input.exit_channel,warehouse_id:warehouseId};
+  } else if (input.address_book_id || input.address_snapshot_id) {
     const resolved = await resolveAddressForDispatch(db, orgId, legacyAction, {
       address_book_id: input.address_book_id,
       address_snapshot_id: input.address_snapshot_id,
@@ -882,6 +893,9 @@ export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, ra
     )
   ).rows[0]!;
 
+  const appointment=pickup ? await acceptPickup(db,actor,sessionHash,{
+    job_id:jobId,warehouse_id:warehouseId,channel:input.exit_channel,batch_id:batchRow.id,item_ids:input.item_ids,
+  },input.pickup_appointment!) : undefined;
   const boundary = await prepareOutboundStorage(db,orgId,batchRow.id);
   await setOutboundStoragePhase(db,boundary,"packing",actor.id);
 
@@ -913,6 +927,7 @@ export async function createCrossOrderConsolidationPlan(db: DB, actor: Actor, ra
 
   return {
     job: jobRow,
+    ...appointment,
     dispatch_batch_id: batchRow.id,
     pick_list: pickList,
   };
@@ -1599,6 +1614,11 @@ export async function upsertPackCarton(db: DB, actor: Actor, jobId: string, rawI
   }
 
   const tareWeightG = input.tare_weight_g ?? tplRow?.tare_weight_g ?? 0;
+  if(isPickup(job.exit_channel)) {
+    guard(tplRow && (input.packing_material_cny_cents===undefined ||
+      input.packing_material_cny_cents===tplRow.material_sell_cny_cents),"PICKUP_NOT_READY",
+      "Select the current warehouse carton template. Pickup does not waive published material or handling fees.",409);
+  }
   const materialSellCny = input.packing_material_cny_cents ?? tplRow?.material_sell_cny_cents ?? 0;
   const materialCostCny = input.packing_material_cost_cny_cents ?? tplRow?.material_cost_cny_cents ?? 0;
   const volumeCbm = Number(((lengthCm * widthCm * heightCm) / 1_000_000).toFixed(6));
@@ -1972,6 +1992,9 @@ export async function issueActualPackFormalQuote(db: DB, actor: Actor, jobId: st
     height_cm: c.height_cm,
   }));
 
+  const pickup=isPickup(job.exit_channel) ? await currentPickup(db,job.id) : null;
+  guard(!isPickup(job.exit_channel) || (pickup && sameItems(pickup.item_ids,coveredItemIds)),
+    "PICKUP_AUTHORIZATION_REQUIRED","Check the accepted pickup and its items before quoting.",409);
   const isVerifiedPrepaidReturn = job.exit_channel === "return_to_seller" && Boolean(job.prepaid_label_info);
   if (isVerifiedPrepaidReturn) {
     const scope = await prepaidScope(db,job.id,job.prepaid_label_info!);
@@ -1986,8 +2009,8 @@ export async function issueActualPackFormalQuote(db: DB, actor: Actor, jobId: st
   let packingHandlingUsdCents = 0;
   let quoteResponse: Record<string, unknown>;
 
-  if (isVerifiedPrepaidReturn) {
-    // Prepaid label supplied & staff-verified: $0 carrier freight, still converts carton material/handling via non-expired FX
+  if (isVerifiedPrepaidReturn || pickup) {
+    // Verified label or customer-arranged pickup: $0 carrier freight, still converts carton material/handling via non-expired FX
     const latestFx = (
       await db.query<{ cny_per_usd: string }>(
         `SELECT cny_per_usd::text FROM freight_fx_rates
@@ -2011,7 +2034,8 @@ export async function issueActualPackFormalQuote(db: DB, actor: Actor, jobId: st
       )
     ).n;
     const nextBatchRev = Math.max(batchRow.revision + 1, nextQuoteRev);
-    quoteExpiresAt = new Date(Math.min(Date.now() + 72 * 3_600_000,
+    const validity=pickup ? await newQuoteValidity(db,"dispatch") : null;
+    quoteExpiresAt = validity ? validity.expires_at.toISOString() : new Date(Math.min(Date.now() + 72 * 3_600_000,
       Date.parse(String(job.prepaid_label_info!.return_deadline_at)))).toISOString();
 
     const dq = await one<{ quote_id: string; revision: number; amount_cents: number }>(
@@ -2024,7 +2048,9 @@ export async function issueActualPackFormalQuote(db: DB, actor: Actor, jobId: st
         job.dispatch_batch_id,
         nextBatchRev,
         canonicalJson({
-          billing_mode: "prepaid_seller_label",
+          billing_mode: pickup ? "authorized_pickup" : "prepaid_seller_label",
+          ...(pickup ? {pickup_job_id:job.id,warehouse_id:job.warehouse_id,pickup_channel:job.exit_channel,
+            pickup_items:pickup.item_ids,validity:validity!.snapshot} : {}),
           sell_cny_cents: totalCartonFeesCnyCents,
           sell_usd_cents: packingHandlingUsdCents,
           carrier_freight_usd_cents: 0,
@@ -2034,6 +2060,7 @@ export async function issueActualPackFormalQuote(db: DB, actor: Actor, jobId: st
           destination: job.destination_snapshot,
           prepaid_label_info: job.prepaid_label_info,
           parcels: cartons.map((c) => ({
+            ...(pickup ? {carton_id:c.id} : {}),
             parcel_label: c.carton_no,
             item_ids: c.item_ids,
             weight_g: c.actual_weight_g,
@@ -2056,7 +2083,8 @@ export async function issueActualPackFormalQuote(db: DB, actor: Actor, jobId: st
       amount_cents: dq.amount_cents,
       carrier_freight_usd_cents: 0,
       packing_handling_usd_cents: packingHandlingUsdCents,
-      prepaid_seller_label: true,
+      prepaid_seller_label: isVerifiedPrepaidReturn,
+      ...(pickup ? {customer_arranged_pickup:true} : {}),
       expires_at: quoteExpiresAt,
     };
   } else {
@@ -2296,6 +2324,9 @@ export async function amendCustomerPacking(
   change: {remove: string[]; destination: Record<string, unknown> | null; snapshotId: string | null;
     reason: string; cancelled: boolean},
 ) {
+  const booking=(await db.query("SELECT exit_channel,created_by FROM outbound_pick_pack_jobs WHERE id=$1",[job.id])).rows[0];
+  guard(!isPickup(booking?.exit_channel) || (change.cancelled && !change.destination && actor.id===booking.created_by),
+    "PICKUP_APPOINTMENT_INVALID","Only the customer who booked this pickup can cancel the whole request.",409);
   const early=await db.query("SELECT request_id FROM pre_report_exit_dispatches WHERE batch_id=$1 ORDER BY revision DESC LIMIT 1",[job.dispatch_batch_id]);
   guard(!early.rowCount || change.cancelled,"PRE_REPORT_EXIT_INVALID",
     "Cancel this request or have a new address and item selection reviewed.",409);
@@ -2400,6 +2431,8 @@ export async function reopenPackForRepackOrAddressChange(
 
   await supersedePackObligations(db,actor,job,input);
 
+  guard(!isPickup(job.exit_channel) || !(input.new_address_book_id || input.new_address_snapshot_id || input.new_destination),
+    "PICKUP_APPOINTMENT_INVALID","A pickup cannot be changed to another destination.",409);
   let nextAddressSnapshotId = job.address_snapshot_id;
   let nextDestination = job.destination_snapshot;
   const legacyAction = mapExitChannelToLegacyAction(job.exit_channel);
@@ -2541,6 +2574,7 @@ export async function evaluateOutboundJobReleaseEligibility(
     await db.query<{
       id: string;
       job_code: string;
+      exit_channel:string;
       pre_report_exit_reason:string|null;
       org_id: string;
       warehouse_id: string;
@@ -2623,9 +2657,10 @@ export async function evaluateOutboundJobReleaseEligibility(
     blockers.push({code:"HANDOVER_EVIDENCE_REQUIRED",message:"Verify the original custody, quote and settlement intervals before release."});
   }
   let validZeroPrepaid = false;
+  let validZeroPickup = false;
   if (job.active_quote_version_id && remainingItemIds.length) {
-    const q = (await db.query<{ amount_cents: number; mode: string; current_label: boolean; valid: boolean }>(
-      `SELECT amount_cents, snapshot->>'billing_mode' AS mode,
+    const q = (await db.query<{ amount_cents: number; mode: string; current_label: boolean; valid: boolean; snapshot: Record<string,unknown> }>(
+      `SELECT amount_cents, snapshot, snapshot->>'billing_mode' AS mode,
          (snapshot->'prepaid_label_info')=$3::jsonb AS current_label,
          (expires_at>clock_timestamp() OR EXISTS (
            SELECT 1 FROM audit_events e WHERE e.entity_id=$4 AND e.actor_type='staff'
@@ -2635,6 +2670,19 @@ export async function evaluateOutboundJobReleaseEligibility(
          FROM dispatch_quote_versions q WHERE id=$1 AND batch_id=$2`,
       [job.active_quote_version_id,job.dispatch_batch_id,job.prepaid_label_info,job.id],
     )).rows[0];
+    if(isPickup(job.exit_channel) || q?.mode==="authorized_pickup") {
+      const a=await currentPickup(db,job.id),s=q?.snapshot;
+      const parcels=z.array(z.object({carton_id:z.uuid(),item_ids:z.array(z.uuid())})).safeParse(s?.parcels);
+      const exact=Boolean(a && q?.mode==="authorized_pickup" && s.pickup_job_id===job.id &&
+        s.warehouse_id===job.warehouse_id && s.pickup_channel===job.exit_channel && s.carrier_freight_usd_cents===0 &&
+        s.sell_usd_cents===q.amount_cents && canonicalJson(s.pickup_items)===canonicalJson(a.item_ids) &&
+        parcels.success && parcels.data.length===sealedCartons.length && sealedCartons.every(c=>
+          parcels.data.some(p=>p.carton_id===c.id && sameItems(p.item_ids,c.item_ids))));
+      validZeroPickup=exact && Number(q?.amount_cents)===0 && s.packing_material_cny_cents===0 && s.carton_handling_cny_cents===0;
+      if(!exact || (q?.amount_cents===0 && !validZeroPickup)) {
+        blockers.push({code:"PICKUP_AUTHORIZATION_REQUIRED",message:"Check the original pickup, sealed cartons and formal quote."});
+      }
+    }
     if (q?.mode === "prepaid_seller_label" || job.prepaid_label_info) {
       const scope = job.prepaid_label_info && await prepaidScope(db,job.id,job.prepaid_label_info);
       // Expiry blocks physical release, not a second bill or resumption of
@@ -2648,10 +2696,10 @@ export async function evaluateOutboundJobReleaseEligibility(
     }
   }
   if (reqObIds.length === 0) {
-    if (!validZeroPrepaid) {
+    if (!validZeroPrepaid && !validZeroPickup) {
       blockers.push({
         code: "MISSING_DISPATCH_OBLIGATIONS",
-        message: "Outbound dispatch release requires active billable receivable obligations or verified $0 prepaid label quote.",
+        message: "Outbound dispatch release requires active billable receivable obligations or a verified $0 prepaid label or customer-arranged pickup quote.",
       });
     }
   } else {
@@ -3019,7 +3067,7 @@ export async function syncOutboundJobRelease(
     // A warehouse freeze isn't an unpaid customer balance. Keep paid time
     // stopped while operations resolves it, but do relock physical release.
     const financial = verdict.blockers.filter(b =>
-      !["ITEM_FROZEN_OR_BLOCKED","PACKING_INCOMPLETE","PREPAID_LABEL_REVIEW_REQUIRED","STORAGE_LEDGER_REVIEW_REQUIRED","PRE_REPORT_EXIT_INVALID"].includes(b.code));
+      !["ITEM_FROZEN_OR_BLOCKED","PACKING_INCOMPLETE","PREPAID_LABEL_REVIEW_REQUIRED","STORAGE_LEDGER_REVIEW_REQUIRED","PRE_REPORT_EXIT_INVALID","PICKUP_AUTHORIZATION_REQUIRED"].includes(b.code));
     // Only clocks individually restored from that paid history retain the
     // existing hold while finance resolves the missing pre-payment cycles.
     const storageOnly = financial.length>0 && financial.every(b=>b.code==="OVERDUE_STORAGE_UNPAID_BLOCKS_DISPATCH" ||
@@ -3167,6 +3215,7 @@ export async function listCustomerOutboundShipments(db: DB, actor: Actor) {
     const detail = await loadJobFullDetail(db, job, false, false, true);
     items.push({
       job: detail.job,
+      ...(isPickup(job.exit_channel)?{pickup:await pickupProjection(db,String(job.id),actor)}:{}),
       item_count: detail.pick_list.length,
       items: detail.pick_list,
       cartons: detail.cartons,

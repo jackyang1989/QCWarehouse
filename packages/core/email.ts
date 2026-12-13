@@ -982,12 +982,19 @@ function templateActionLink(templateCode: string, orderPublicNo: string | null, 
 
 export async function renderTransactionalEmailFromTemplate(
   db: Pick<DB, "query">,
-  params: { templateCode: string; locale?: string | null; orderPublicNo: string | null; isTest?: boolean },
+  params: { templateCode: string; locale?: string | null; orderPublicNo: string | null; isTest?: boolean; authorizedCollection?:boolean },
 ): Promise<{ subject: string; text: string; locale: EnabledLocale; templateVersion: number | null }> {
   const normalized = normalizeLocaleTag(params.locale);
   const locale: EnabledLocale = normalized === "zh-CN" ? "zh-CN" : "en-US";
   const prefix = params.isTest ? "[TEST] " : "";
   const origin = appOrigin();
+  if(params.templateCode==="shipment.handed_over" && params.authorizedCollection) {
+    const zh=locale==="zh-CN";
+    const link=templateActionLink(params.templateCode,params.orderPublicNo,origin);
+    return {locale,templateVersion:null,subject:prefix+(zh?"取件人已签收包裹":"Your parcel was collected"),
+      text:(zh?"仓库已核验授权，取件人已签收本箱。请在发货记录中核对详情。":
+        "The warehouse verified your authorization and the recipient signed for this carton. Check your shipment history for details.")+"\n"+link};
+  }
 
   const row = (
     await db.query<{ version: number; subject_template: string; body_template: string }>(

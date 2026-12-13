@@ -534,7 +534,13 @@ export async function emitCommunicationEvent(db: DB, input: EmitCommunicationEve
     input.orderPublicNo,
     effectiveRecipients.length === 1 ? effectiveRecipients[0]?.kind ?? "customer" : "staff",
   );
+  // Do not infer a collection from arbitrary event text. Check the actual signed shipment.
+  const authorizedCollection=templateCode==="shipment.handed_over" && input.entityType==="shipments" &&
+    Boolean(input.entityId && (await db.query(`SELECT 1 FROM outbound_pickup_handoffs h JOIN shipments s
+      ON s.id=h.shipment_id AND s.pickup_pass_id=h.pass_id WHERE s.id::text=$1
+        AND s.carrier_code IS NULL AND s.tracking_norm IS NULL`,[input.entityId])).rowCount);
   const masterRendered = await renderTransactionalEmailFromTemplate(db, {
+    authorizedCollection,
     templateCode,
     locale: masterLocale,
     orderPublicNo: input.orderPublicNo ?? null,
@@ -615,12 +621,13 @@ export async function emitCommunicationEvent(db: DB, input: EmitCommunicationEve
   for (const target of effectiveRecipients) {
     const recLocale = await resolveRecipientLocale(db, target.userId, target.kind, target.locale);
     const recRendered = await renderTransactionalEmailFromTemplate(db, {
+      authorizedCollection,
       templateCode,
       locale: recLocale,
       orderPublicNo: input.orderPublicNo ?? null,
       isTest: Boolean(input.isTest),
     });
-    const recTitle = recRendered.templateVersion !== null
+    const recTitle = authorizedCollection || recRendered.templateVersion !== null
       ? recRendered.subject
       : buildInAppTitle(templateCode, recLocale, input.orderPublicNo);
     const recCta = notificationActionPath(templateCode, metadataPayload, input.orderPublicNo, target.kind);
@@ -641,7 +648,8 @@ export async function emitCommunicationEvent(db: DB, input: EmitCommunicationEve
             input.orderId ?? null,
             templateCode,
             recLocale,
-            JSON.stringify(metadataPayload),
+            JSON.stringify(authorizedCollection ? {...metadataPayload,explicit_subject:recRendered.subject,
+              explicit_body:recRendered.text} : metadataPayload),
             legacyDedupe,
           ],
         )

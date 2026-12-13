@@ -271,7 +271,8 @@ async function consolidateAndPackCartons(args: {
   itemGroups: string[][];
   itemCodes: string[];
   weightsG?: number[];
-  exitChannel?: "to_forwarder" | "to_domestic_address" | "customer_self_pickup";
+  exitChannel?: "to_forwarder" | "to_domestic_address" | "customer_self_pickup" | "forwarder_pickup" | "customer_courier_pickup";
+  freeCarton?:string;
   addressBookId?: string;
 }) {
   const allItemIds = args.itemGroups.flat();
@@ -280,7 +281,8 @@ async function consolidateAndPackCartons(args: {
     {
       item_ids: allItemIds,
       exit_channel: args.exitChannel ?? "to_forwarder",
-      address_book_id: args.addressBookId ?? forwarderBookId,
+      ...(args.exitChannel?.endsWith("_pickup")?{pickup_appointment:appointment(args.exitChannel)}:
+        {address_book_id: args.addressBookId ?? forwarderBookId}),
     },
     "POST",
     201,
@@ -295,7 +297,7 @@ async function consolidateAndPackCartons(args: {
     const cRes = await whAdmin1.client.fetch(
       `/staff/packing/jobs/${jobId}/cartons`,
       {
-        carton_template_id: cartonTemplateId,
+        carton_template_id: args.freeCarton??cartonTemplateId,
         item_ids: args.itemGroups[i],
         actual_weight_g: args.weightsG?.[i] ?? 1200,
         weigh_source: "electronic_scale",
@@ -322,8 +324,35 @@ async function consolidateAndPackCartons(args: {
     dispatchBatchId,
     cartons,
     quoteRes: quoteRes.body,
+    appointmentId:String(planRes.body.appointment_id),
     receivableIds: (quoteRes.body.receivables as Array<{ id: string }>).map((r) => r.id),
   };
+}
+
+function appointment(channel:string,ms=3_600_000) {
+  return {person_name:"Li Picked Up",phone:"13800138066",customer_arranged:true,
+    starts_at:new Date(Date.now()-60_000).toISOString(),expires_at:new Date(Date.now()+ms).toISOString(),
+    ...(channel==="forwarder_pickup"?{forwarder_name:"Test consolidator"}:{}),
+    ...(channel==="customer_courier_pickup"?{carrier_code:"zto"}:{})};
+}
+type Packed=Awaited<ReturnType<typeof consolidateAndPackCartons>>;
+async function issuePickup(p:Packed,previous:string|null=null,index=0) {
+  const base="/me/dispatch/jobs/"+p.jobId;
+  const issued=await custA.client.fetch(base+"/pickup",{action:"issue",appointment_id:p.appointmentId,
+    carton_id:p.cartons[index]!.id,previous_pass_id:previous});
+  assert.equal(issued.body.code,undefined);
+  const passId=issued.body.pass_id;
+  const path=base+"/pickup-passes/"+passId;
+  const revealed=await custA.client.fetch(path);
+  assert.match(revealed.headers.get("cache-control")??"",/no-store/);
+  assert.match(revealed.body.code,/^[A-F0-9]{24}$/);
+  return {passId,path,code:revealed.body.code as string};
+}
+function pickupScan(p:Packed,code:string,evidence:string,scans:string[],index=0) {
+  return {scanned_carton_code:p.cartons[index]!.internal_label_code,evidence_ids:[evidence],
+    external_channel:"authorized_pickup",pickup_authorization_code:code,pickup_person_name:"Li Picked Up",
+    pickup_phone_last4:"8066",counted_items:scans.length,scanned_item_codes:scans,identity_checked:true,
+    signature_confirmed:true};
 }
 
 async function payObligationsViaStripe(customer: Client, obligationIds: string[]) {
@@ -1570,28 +1599,71 @@ test("T66-5 (RBAC / SHP-04 / DB-55000): Unauthorized role/warehouse blocks, disa
   );
   assert.equal(missingAuthPickup.body.error.code, "PICKUP_AUTHORIZATION_REQUIRED");
 
-  const okPickup = await whAdmin1.client.fetch(
-    `/staff/packing/jobs/${packedPickup.jobId}/cartons/${packedPickup.cartons[0]!.id}/handover`,
-    {
-      scanned_carton_code: packedPickup.cartons[0]!.internal_label_code,
-      carrier_code: "zto",
-      tracking_no: "ZTO66PICKUP1",
-      evidence_ids: [pickupEvidence],
-      pickup_authorization_code: "AUTH-W66-999",
-      pickup_person_name: "Li Picked Up",
-    },
-    "POST",
-    200,
-  );
-  assert.equal(okPickup.body.batch_state, "completed");
+  const route="/staff/packing/jobs/"+packedPickup.jobId+"/cartons/"+packedPickup.cartons[0]!.id+"/handover";
+  const channelRoute="/staff/warehouses/"+wh1Id+"/dispatch-channels";
+  const pickupBase="/me/dispatch/jobs/"+packedPickup.jobId;
+  assert.equal(packedPickup.quoteRes.quote.carrier_freight_usd_cents,0);
+  assert.equal(packedPickup.quoteRes.quote.prepaid_seller_label,false);
+  assert.ok(packedPickup.quoteRes.quote.packing_handling_usd_cents>0);
+  const previouslyAccepted=await whAdmin1.client.fetch(route,{
+    scanned_carton_code:packedPickup.cartons[0]!.internal_label_code,carrier_code:"zto",tracking_no:"ZTO66PICKUP1",
+    evidence_ids:[pickupEvidence],pickup_authorization_code:"AUTH-W66-999",pickup_person_name:"Li Picked Up",
+  },"POST",422);
+  assert.equal(previouslyAccepted.body.error.code,"PICKUP_AUTHORIZATION_REQUIRED");
 
-  // Disable pickup again cleanly (closing channel after verification)
-  await superAdmin.client.fetch(
-    `/staff/warehouses/${wh1Id}/dispatch-channels`,
-    { customer_self_pickup: false, reason: "Close self-pickup after T66-5 check" },
-    "PUT",
-    200,
-  );
+  // An already accepted request survives shutdown; a new one must not.
+  const cancelItem=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:1,orderState:"report_ready",tag:"T5C"});
+  const cancelBody={item_ids:cancelItem.itemIds,exit_channel:"customer_self_pickup",pickup_appointment:appointment("customer_self_pickup")};
+  const cancelPlan=await custA.client.fetch("/me/dispatch/consolidate",cancelBody,"POST",201);
+  await superAdmin.client.fetch(channelRoute,{customer_self_pickup:false,reason:"Close self-pickup after acceptance"},"PUT",200);
+  const progress=(await custA.client.fetch("/me/outbound-shipments")).body.items;
+  const toCancel=progress.find((r:any)=>r.job.id===cancelPlan.body.job.id);
+  assert.equal(toCancel.pickup.appointment_id,cancelPlan.body.appointment_id);
+  assert.equal(toCancel.pickup.contact_ciphertext,undefined);
+  await custA.client.fetch("/dispatch-batches/"+cancelPlan.body.dispatch_batch_id+"/amend",{
+    revision:toCancel.pickup.batch_revision,remove_item_ids:cancelItem.itemIds,reason:"Cancel after closure"});
+  const refused=await custA.client.fetch("/me/dispatch/consolidate",cancelBody,"POST",409);
+  assert.equal(refused.body.error.code,"DISPATCH_CHANNEL_DISABLED");
+
+  const first=await issuePickup(packedPickup);
+  const other=await createCustomer("otherw66");
+  await other.client.fetch(first.path,undefined,"GET",404);
+  const revoked=await custA.client.fetch(pickupBase+"/pickup",{action:"revoke",appointment_id:packedPickup.appointmentId,
+    carton_id:packedPickup.cartons[0]!.id,previous_pass_id:first.passId});
+  await custA.client.fetch(first.path,undefined,"GET",409);
+  const pass=await issuePickup(packedPickup,revoked.body.pass_id);
+  const scan=pickupScan(packedPickup,pass.code,pickupEvidence,oPick.itemCodes);
+  await whAdmin2.client.fetch(route,scan,"POST",403);
+  for(const patch of [{pickup_authorization_code:first.code},{pickup_authorization_code:"AUTH-W66-999"},
+      {pickup_person_name:"Other person"},{pickup_phone_last4:"0000"},{signature_confirmed:false},
+      {identity_checked:false},{counted_items:2},{scanned_item_codes:[]},{carrier_code:"zto",tracking_no:"ZTO66PICKUP1"},
+      {actual_shipping_cost_cny_cents:100}]) {
+    const result=await whAdmin1.client.fetch(route,{...scan,...patch},"POST",422);
+    assert.equal(result.body.error.code,"PICKUP_AUTHORIZATION_REQUIRED");
+  }
+  assert.equal((await pool.query("SELECT 1 FROM shipments WHERE batch_id=$1",[packedPickup.dispatchBatchId])).rowCount,0);
+
+  const key=randomUUID(),okPickup=await whAdmin1.client.fetch(route,scan,"POST",200,key);
+  assert.equal(okPickup.body.batch_state,"completed");
+  assert.equal(okPickup.body.tracking_id,null);
+  assert.equal(okPickup.body.carrier_code,null);
+  assert.equal(okPickup.body.tracking_no,null);
+  assert.equal((await whAdmin1.client.fetch(route,scan,"POST",200,key)).body.shipment_id,okPickup.body.shipment_id);
+  await whAdmin1.client.fetch(route,scan,"POST",409);
+  await custA.client.fetch(pass.path,undefined,"GET",404);
+  const facts=(await pool.query(`SELECT s.tracking_norm,s.carrier_code,h.identity_checked,h.signature_confirmed,
+      h.counted_items,h.evidence_ids,d.outbound_tracker_id,d.cost_ledger_entry_id,d.waybill_registered_at
+    FROM shipments s JOIN outbound_pickup_handoffs h ON h.shipment_id=s.id
+      JOIN outbound_carton_dispatches d ON d.shipment_id=s.id AND d.pickup_pass_id=h.pass_id
+    WHERE h.pass_id=$1`,[pass.passId])).rows;
+  assert.deepEqual(facts,[{tracking_norm:null,carrier_code:null,identity_checked:true,signature_confirmed:true,
+    counted_items:1,evidence_ids:[pickupEvidence],outbound_tracker_id:null,cost_ledger_entry_id:null,waybill_registered_at:null}]);
+  assert.equal((await pool.query("SELECT 1 FROM tracking_records WHERE shipment_id=$1",[okPickup.body.shipment_id])).rowCount,0);
+  const traces=(await pool.query(`SELECT after FROM audit_events WHERE entity_id=ANY($1::uuid[])`,
+    [[packedPickup.jobId,okPickup.body.shipment_id]])).rows;
+  assert.ok(!JSON.stringify(traces).includes(pass.code) && !JSON.stringify(traces).includes(scan.pickup_person_name));
+  await assert.rejects(()=>pool.query("DELETE FROM outbound_pickup_handoffs WHERE pass_id=$1",[pass.passId]),
+    (e:{code?:string})=>e.code==="55000");
 
   // 3. Handover normal carton + receive return -> verify DB 55000 triggers block tampering & deletes
   const ho = await whAdmin1.client.fetch(
@@ -1637,6 +1709,69 @@ test("T66-5 (RBAC / SHP-04 / DB-55000): Unauthorized role/warehouse blocks, disa
     () => pool.query(`DELETE FROM outbound_shipment_return_receipts WHERE shipment_id = $1`, [ho.body.shipment_id]),
     (e: { code?: string }) => e.code === "55000",
   );
+});
+
+test("SHP-04: three independent methods, renewal, expiry, quote-bound cartons and carrier evidence",async()=>{
+  const channels="/staff/warehouses/"+wh1Id+"/dispatch-channels";
+  await superAdmin.client.fetch(channels,{forwarder_pickup:true,customer_courier_pickup:true,
+    reason:"Verify authorized appointment channels in isolation"},"PUT");
+  const current=(await superAdmin.client.fetch(channels)).body;
+  assert.equal(current.customer_self_pickup,false);
+  const order=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:2,orderState:"report_ready",tag:"PKF"});
+  await custA.client.fetch("/me/dispatch/consolidate",{item_ids:order.itemIds,exit_channel:"forwarder_pickup"},"POST",422);
+  const p=await consolidateAndPackCartons({customer:custA,itemGroups:order.itemIds.map(id=>[id]),
+    itemCodes:order.itemCodes,exitChannel:"forwarder_pickup"});
+  const carton=p.cartons[0]!;
+  const route="/staff/packing/jobs/"+p.jobId+"/cartons/"+carton.id;
+  const first=await issuePickup(p);
+  const evidence=await createReadyMedia("dispatch",whAdmin1.userId);
+  const body={...pickupScan(p,first.code,evidence,[order.itemCodes[0]!]),pickup_forwarder_name:"Test consolidator"};
+  const pending=await whAdmin1.client.fetch(route+"/handover",body,"POST",409);
+  assert.equal(pending.body.error.code,"OUTBOUND_RELEASE_BLOCKED");
+  await whAdmin1.client.fetch(route+"/waybill",{carrier_code:"zto",tracking_no:"ZTO66WRONG"},"POST",409);
+  await whAdmin1.client.fetch(route+"/actual-cost",{actual_shipping_cost_cny_cents:100,voucher_note:"Not payable",external_ref:"W66WRONG"},"POST",409);
+  await payObligationsViaStripe(custA.client,p.receivableIds);
+  const renew=async(ms:number)=>{
+    const next=await custA.client.fetch("/me/dispatch/jobs/"+p.jobId+"/pickup",{
+      action:"renew",appointment_id:p.appointmentId,pickup_appointment:appointment("forwarder_pickup",ms)});
+    p.appointmentId=next.body.appointment_id;
+  };
+  await renew(1800);
+  await custA.client.fetch(first.path,undefined,"GET",409);
+  const short=await issuePickup(p,first.passId);
+  await new Promise(resolve=>setTimeout(resolve,1850));
+  await custA.client.fetch(short.path,undefined,"GET",409);
+  await whAdmin1.client.fetch(route+"/handover",{...body,pickup_authorization_code:short.code},"POST",422);
+  await renew(3_600_000);
+  const a=await issuePickup(p,short.passId),b=await issuePickup(p,null,1);
+  await whAdmin1.client.fetch(route+"/handover",{...body,pickup_authorization_code:b.code},"POST",422);
+  const firstOut=await whAdmin1.client.fetch(route+"/handover",{...body,pickup_authorization_code:a.code});
+  assert.equal(firstOut.body.remaining_unreleased_count,1);
+  assert.equal(firstOut.body.tracking_id,null);
+  await custA.client.fetch(a.path,undefined,"GET",409);
+  const secondOut=await whAdmin1.client.fetch("/staff/packing/jobs/"+p.jobId+"/cartons/"+p.cartons[1]!.id+"/handover",{
+    ...pickupScan(p,b.code,await createReadyMedia("dispatch",whAdmin1.userId),[order.itemCodes[1]!],1),
+    pickup_forwarder_name:"Test consolidator"});
+  assert.equal(secondOut.body.batch_state,"completed");
+
+  const courier=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:1,orderState:"report_ready",tag:"PKZ"});
+  const zero=(await whAdmin1.client.fetch("/staff/packing/carton-templates",{
+    warehouse_id:wh1Id,code:"CTN-W66-Z",name_zh:"客户提供包材",name_en:"Customer provided",length_cm:40,width_cm:30,
+    height_cm:25,tare_weight_g:400,material_cost_cny_cents:0,material_sell_cny_cents:0,handling_sell_cny_cents:0,
+  },"POST",201)).body;
+  const q=await consolidateAndPackCartons({customer:custA,itemGroups:[courier.itemIds],itemCodes:courier.itemCodes,
+    exitChannel:"customer_courier_pickup",freeCarton:zero.id});
+  assert.deepEqual(q.receivableIds,[]);
+  assert.equal(q.quoteRes.quote.amount_cents,0);
+  const initial=await issuePickup(q);
+  const out="/staff/packing/jobs/"+q.jobId+"/cartons/"+q.cartons[0]!.id+"/handover";
+  const pickup=pickupScan(q,initial.code,await createReadyMedia("dispatch",whAdmin1.userId),courier.itemCodes);
+  await superAdmin.client.fetch(channels,{forwarder_pickup:false,customer_courier_pickup:false,reason:"Close pickup after acceptance"},"PUT");
+  await whAdmin1.client.fetch(out,pickup,"POST",422);
+  await whAdmin1.client.fetch(out,{...pickup,carrier_code:"sf",tracking_no:"SF66PKZ001"},"POST",422);
+  const delivered=await whAdmin1.client.fetch(out,{...pickup,carrier_code:"zto",tracking_no:"ZTO66PKZ001"});
+  assert.ok(delivered.body.tracking_id);
+  assert.equal(delivered.body.tracking_no,"ZTO66PKZ001");
 });
 
 async function shipReturnFixture(tag: string, count = 1, storageSnapshot?: Record<string, unknown>, categorySlug?: string) {

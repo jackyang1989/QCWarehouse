@@ -1,3 +1,4 @@
+import {pickupChange,changePickup,revealPickup} from "./pickup-authorization";
 import { getPaidScopeRecovery, paidScopeRecoverySchema, writePaidScopeRecovery } from "./paid-scope-recovery";
 import { createCartonInspection, createCartonInspectionSchema } from "./carton-inspection";
 import { readFileSync } from "node:fs";
@@ -753,6 +754,30 @@ async function handleRbacRevision(req:Request,actor:Actor|null,rbacRevisionRoute
     : rbacRevisionSchema.parse(raw);
   return json(await transaction(db=>writeRoleRevision(db,a,roleId,command,key,hash(getCookie(req,"session")))),
     rbacRevisionRoute[2] ? 200 : 201);
+}
+async function handleDispatchRequest(req:Request,path:string,actor:Actor|null) {
+  const method=req.method;
+  const pickupWrite=path.match(/^\/me\/dispatch\/jobs\/([a-f0-9-]{36})\/pickup$/i);
+  const pickupRead=path.match(/^\/me\/dispatch\/jobs\/([a-f0-9-]{36})\/pickup-passes\/([a-f0-9-]{36})$/i);
+  if(pickupWrite && method==="POST"){
+    const session=hash(getCookie(req,"session"));
+    return extraWrite(req,path,actor,pickupChange,(db,a,b)=>changePickup(db,a,session,idSchema.parse(pickupWrite[1]),b));
+  }
+  if(pickupRead && method==="GET"){
+    return privateJson(await transaction(db=>revealPickup(db,actorRequired(actor),hash(getCookie(req,"session")),
+      idSchema.parse(pickupRead[1]),idSchema.parse(pickupRead[2]))));
+  }
+  if(path==="/me/dispatch/consolidate" && method==="POST") {
+    guard(actorRequired(actor).kind==="customer","FORBIDDEN","Customer session required.",403);
+    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createCrossOrderConsolidationPlan(db,a,b,hash(getCookie(req,"session"))),201);
+  }
+  if(path==="/staff/dispatch/pre-report-exit" && method==="POST") {
+    return exitStaffWrite(req,path,actor,{operation:"pack"},createCrossOrderConsolidationPlan);
+  }
+  if(path==="/me/outbound-shipments" && method==="GET") {
+    return privateJson(await transaction(db=>listCustomerOutboundShipments(db,actorRequired(actor))));
+  }
+  return null;
 }
 async function extras(req:Request,path:string,actor:Actor|null):Promise<Response|null> {
   const method=req.method;
@@ -5764,15 +5789,9 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(path==="/staff/packing/carton-templates" && method==="POST") {
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createCartonTemplate(db,a,b),201);
   }
-  if(path==="/me/dispatch/consolidate" && method==="POST") {
-    guard(actorRequired(actor).kind==="customer","FORBIDDEN","Customer session required.",403);
-    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createCrossOrderConsolidationPlan(db,a,b),201);
-  }
-  if(path==="/staff/dispatch/pre-report-exit" && method==="POST") {
-    return exitStaffWrite(req,path,actor,{operation:"pack"},createCrossOrderConsolidationPlan);
-  }
-  if(path==="/me/outbound-shipments" && method==="GET") {
-    return json(await transaction(db=>listCustomerOutboundShipments(db,actorRequired(actor))));
+  if(path.startsWith("/me/dispatch/") || path==="/me/outbound-shipments" || path==="/staff/dispatch/pre-report-exit") {
+    const response=await handleDispatchRequest(req,path,actor);
+    if(response)return response;
   }
   if(path==="/staff/packing/jobs" && method==="GET") {
     return privateJson(await transaction(db=>listStaffPickPackJobs(db,actorRequired(actor),{

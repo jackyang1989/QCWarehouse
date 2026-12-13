@@ -3,8 +3,9 @@ import {guard} from "./common";
 // Same customer-facing domestic defaults as the warehouse control panel.
 // Null is unknown, not a permission. Never expose staff notes or policy history.
 export const domesticDefaults={to_forwarder:true,return_to_seller:true,to_domestic_address:true} as const;
-export function availableChannelsSql(warehouse:string) {
-  const entries=Object.entries(domesticDefaults)
+const pickupDefaults={customer_self_pickup:false,forwarder_pickup:false,customer_courier_pickup:false} as const;
+export function availableChannelsSql(warehouse:string,pickup=false) {
+  const entries=Object.entries(pickup ? pickupDefaults : domesticDefaults)
     .map(([name,enabled])=>"CASE WHEN COALESCE(ch."+name+","+enabled+") THEN '"+name+"' END").join(",");
   return "(SELECT array_remove(ARRAY["+entries+"]::text[],NULL) FROM warehouses wh_avail "+
     "LEFT JOIN warehouse_dispatch_channel_policies ch ON ch.warehouse_id=wh_avail.id WHERE wh_avail.id="+warehouse+

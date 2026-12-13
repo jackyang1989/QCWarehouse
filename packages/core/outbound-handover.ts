@@ -1,3 +1,4 @@
+import {isPickup,pickupProjection,verifyPickup} from "./pickup-authorization";
 import { z } from "zod";
 import { completeBoundExit } from "./pre-report-exit";
 import { requireLiveStaffSession } from "./staff-session-read";
@@ -91,6 +92,11 @@ export const handoverCartonScanSchema = z.object({
   voucher_note: z.string().trim().min(2).max(500).optional(),
   pickup_authorization_code: z.string().trim().min(2).max(80).optional(),
   pickup_person_name: z.string().trim().min(1).max(80).optional(),
+  pickup_phone_last4:z.string().trim().regex(/^\d{4}$/).optional(),
+  pickup_forwarder_name:z.string().trim().min(1).max(100).optional(),
+  counted_items:z.number().int().positive().max(100).optional(),
+  identity_checked:z.boolean().optional(),
+  signature_confirmed:z.boolean().optional(),
   operation_note: z.string().trim().max(500).optional(),
 });
 
@@ -122,12 +128,6 @@ export const receiveShipmentReturnSchema = z.object({
   responsibility: z.enum(RETURN_RESPONSIBILITIES).default("pending_review"),
   return_reason: z.string().trim().min(2).max(600),
 });
-
-const PICKUP_CHANNELS = new Set([
-  "customer_self_pickup",
-  "customer_courier_pickup",
-  "forwarder_pickup",
-]);
 
 async function lockKey(db: DB, key: string) {
   await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [key]);
@@ -444,7 +444,8 @@ export async function getManualCaiNiaoDispatchSheet(db: DB, actor: Actor, jobId:
   };
   const senderComplete = Boolean(sender.contact_name && sender.contact_phone && sender.address_zh);
   const eligibility = await evaluateOutboundJobReleaseEligibility(db, jobId);
-  const released = eligibility.eligible && eligibility.remaining_item_count > 0;
+  const pickup=isPickup(job.exit_channel);
+  const released = !pickup && eligibility.eligible && eligibility.remaining_item_count > 0;
 
   const dest = job.destination_snapshot ?? {};
   const recipientName = String(dest.recipient ?? dest.recipient_name ?? "");
@@ -528,10 +529,10 @@ export async function getManualCaiNiaoDispatchSheet(db: DB, actor: Actor, jobId:
 
   return {
     permissions: {
-      copy: permSet.has("address.copy_shipping_text"),
-      register: permSet.has("logistics.dispatch"),
+      copy: !pickup && permSet.has("address.copy_shipping_text"),
+      register: !pickup && permSet.has("logistics.dispatch"),
       handover: permSet.has("logistics.handover"),
-      record_cost: permSet.has("logistics.dispatch") || permSet.has("logistics.handover") || permSet.has("finance.read_receivables"),
+      record_cost: !pickup && (permSet.has("logistics.dispatch") || permSet.has("logistics.handover") || permSet.has("finance.read_receivables")),
       read_cost: canCost,
     },
     job: {
@@ -546,6 +547,7 @@ export async function getManualCaiNiaoDispatchSheet(db: DB, actor: Actor, jobId:
       revision: job.revision,
     },
     manual_mode: MANUAL_DISPATCH_CAPABILITIES,
+    ...(pickup ? {pickup:await pickupProjection(db,jobId)}:{}),
     sender: released ? sender : null,
     recipient: released ? {
       recipient_name: recipientName,
@@ -641,6 +643,8 @@ async function executeRegisterManualCartonWaybill(
     prepaid_label_info: Record<string, unknown> | null;
     status: string;
   }>(db, `SELECT * FROM outbound_pick_pack_jobs WHERE id = $1 FOR UPDATE`, [jobId]);
+  guard(!isPickup(job.exit_channel) && parsed.external_channel!=="authorized_pickup",
+    "PICKUP_AUTHORIZATION_REQUIRED","Use the signed pickup handover instead of carrier registration.",409);
   await lockKey(db, `batch:${job.dispatch_batch_id}`);
   await db.query(`SELECT id FROM dispatch_batches WHERE id = $1 FOR UPDATE`, [job.dispatch_batch_id]);
 
@@ -967,9 +971,10 @@ export async function previewAndImportBatchWaybills(db: DB, actor: Actor, rawInp
           carton_no: string;
           status: string;
           warehouse_id: string;
+          exit_channel:string;
           dispatch_state: string | null;
         }>(
-          `SELECT c.id, c.job_id, c.carton_no, c.status, j.warehouse_id, d.dispatch_state
+          `SELECT c.id, c.job_id, c.carton_no, c.status, j.warehouse_id, j.exit_channel, d.dispatch_state
            FROM outbound_pick_pack_cartons c
            JOIN outbound_pick_pack_jobs j ON j.id = c.job_id
            LEFT JOIN outbound_carton_dispatches d ON d.carton_id = c.id
@@ -984,6 +989,8 @@ export async function previewAndImportBatchWaybills(db: DB, actor: Actor, rawInp
       if (scoped !== null && !scoped.includes(carton.warehouse_id)) {
         throw new Problem("FORBIDDEN", `Warehouse scope does not allow carton '${carton.carton_no}'.`, 403);
       }
+      guard(!isPickup(carton.exit_channel) && row.external_channel!=="authorized_pickup",
+        "PICKUP_AUTHORIZATION_REQUIRED","Do not import a waybill for customer-arranged pickup.",409);
       if (carton.status !== "sealed") {
         throw new Problem("PACKING_INCOMPLETE", `Carton '${carton.carton_no}' is not sealed.`, 409);
       }
@@ -1472,120 +1479,106 @@ async function executeHandoverCartonByScan(
     };
   }
 
-  if (PICKUP_CHANNELS.has(job.exit_channel)) {
-    const chRow = (
-      await db.query<Record<string, boolean>>(
-        `SELECT customer_courier_pickup, forwarder_pickup, customer_self_pickup
-         FROM warehouse_dispatch_channel_policies
-         WHERE warehouse_id = $1`,
-        [job.warehouse_id],
-      )
-    ).rows[0];
-    const pickupEnabled = Boolean(chRow && chRow[job.exit_channel]);
-    if (!pickupEnabled || !parsed.pickup_authorization_code || !parsed.pickup_person_name) {
-      await insertHandoverScanLog(db, {
-        jobId,
-        batchId: batch.id,
-        cartonId,
-        orgId: job.org_id,
-        warehouseId: job.warehouse_id,
-        eventType: "handover_rejected_pickup_disabled",
-        scannedCartonCode: parsed.scanned_carton_code,
-        scannedWaybill: parsed.tracking_no ?? null,
-        resultCode: !pickupEnabled ? "DISPATCH_CHANNEL_DISABLED" : "PICKUP_AUTHORIZATION_REQUIRED",
-        note: "Rejected pickup handover due to disabled pickup channel or missing pickup authorization.",
-        actorId: actor.id,
-      });
-      return {
-        ok: false,
-        code: !pickupEnabled ? "DISPATCH_CHANNEL_DISABLED" : "PICKUP_AUTHORIZATION_REQUIRED",
-        message: !pickupEnabled
-          ? `Pickup channel '${job.exit_channel}' is disabled for this warehouse.`
-          : "Authorized pickup handover requires pickup_authorization_code and pickup_person_name.",
-        status: !pickupEnabled ? 409 : 422,
-      };
-    }
+  const isCollection=isPickup(job.exit_channel);
+  guard(isCollection || (parsed.external_channel!=="authorized_pickup" && !parsed.pickup_authorization_code &&
+    !parsed.pickup_person_name && !parsed.pickup_phone_last4 && !parsed.pickup_forwarder_name),
+    "PICKUP_AUTHORIZATION_REQUIRED","Pickup is not the authorized channel for this carton.",422);
+  const pickup=isCollection && !existingDispatch ?
+    await verifyPickup(db,jobId,cartonId,carton.item_ids.length,handedDate,parsed) : null;
+  if(isCollection && !pickup) {
+    await insertHandoverScanLog(db,{
+      jobId,batchId:batch.id,cartonId,orgId:job.org_id,warehouseId:job.warehouse_id,
+      eventType:"handover_rejected_pickup_disabled",scannedCartonCode:parsed.scanned_carton_code,
+      resultCode:"PICKUP_AUTHORIZATION_REQUIRED",note:"Pickup authority, window or evidence did not match.",
+      actorId:actor.id,
+    });
+    return {ok:false,code:"PICKUP_AUTHORIZATION_REQUIRED",status:422,
+      message:"Check the current customer authorization, pickup window, recipient, item count and signed evidence."};
   }
+  const onSite=Boolean(pickup && !pickup.carrier_code);
 
   await assertHandoverFacts(db,{
     batchId:batch.id,orgId:job.org_id,itemIds:carton.item_ids,handed:handedDate,
     obligationIds:eligibility.required_obligation_ids,
     parcel:{jobId,cartonId,quoteId:eligibility.active_quote_version_id!},
   });
-  const resolvedCarrierRaw = parsed.carrier_code ?? existingDispatch?.carrier_code ?? undefined;
-  // A booking is not evidence that the carrier label on this carton was scanned.
-  const resolvedTrackingRaw = parsed.tracking_no;
-  guard(
-    Boolean(resolvedCarrierRaw && resolvedTrackingRaw),
-    "WAYBILL_REQUIRED",
-    "Scan or register carrier_code and tracking_no before carton handover.",
-    422,
-  );
-  const carrierCode = await validCarrier(db, resolvedCarrierRaw!);
-  const trackingNorm = waybill(resolvedTrackingRaw!);
-  assertVerifiedLabelWaybill(job.prepaid_label_info,carrierCode,trackingNorm);
+  let carrierCode:string|null=null,trackingNorm:string|null=null;
+  if(!onSite) {
+    const resolvedCarrierRaw = parsed.carrier_code ?? existingDispatch?.carrier_code ?? undefined;
+    // A booking is not evidence that the carrier label on this carton was scanned.
+    const resolvedTrackingRaw = parsed.tracking_no;
+    guard(
+      Boolean(resolvedCarrierRaw && resolvedTrackingRaw),
+      "WAYBILL_REQUIRED",
+      "Scan or register carrier_code and tracking_no before carton handover.",
+      422,
+    );
+    carrierCode = await validCarrier(db, resolvedCarrierRaw!);
+    trackingNorm = waybill(resolvedTrackingRaw!);
+    assertVerifiedLabelWaybill(job.prepaid_label_info,carrierCode,trackingNorm);
 
-  if (
-    existingDispatch?.tracking_norm &&
-    (trackingNorm !== existingDispatch.tracking_norm ||
-      (existingDispatch.carrier_code && carrierCode !== existingDispatch.carrier_code))
-  ) {
-    await insertHandoverScanLog(db, {
-      jobId,
-      batchId: batch.id,
-      cartonId,
-      orgId: job.org_id,
-      warehouseId: job.warehouse_id,
-      eventType: "handover_rejected_waybill_mismatch",
-      scannedCartonCode: parsed.scanned_carton_code,
-      scannedWaybill: trackingNorm,
-      resultCode: "WAYBILL_SCAN_MISMATCH",
-      note: `Registered waybill '${existingDispatch.carrier_code}:${existingDispatch.tracking_norm}' does not match scanned '${carrierCode}:${trackingNorm}'.`,
-      actorId: actor.id,
-    });
-    return {
-      ok: false,
-      code: "WAYBILL_SCAN_MISMATCH",
-      message: `Scanned waybill '${carrierCode}:${trackingNorm}' does not match registered carton waybill '${existingDispatch.carrier_code}:${existingDispatch.tracking_norm}'.`,
-      status: 409,
-    };
-  }
+    if (
+      existingDispatch?.tracking_norm &&
+      (trackingNorm !== existingDispatch.tracking_norm ||
+        (existingDispatch.carrier_code && carrierCode !== existingDispatch.carrier_code))
+    ) {
+      await insertHandoverScanLog(db, {
+        jobId,
+        batchId: batch.id,
+        cartonId,
+        orgId: job.org_id,
+        warehouseId: job.warehouse_id,
+        eventType: "handover_rejected_waybill_mismatch",
+        scannedCartonCode: parsed.scanned_carton_code,
+        scannedWaybill: trackingNorm,
+        resultCode: "WAYBILL_SCAN_MISMATCH",
+        note: `Registered waybill '${existingDispatch.carrier_code}:${existingDispatch.tracking_norm}' does not match scanned '${carrierCode}:${trackingNorm}'.`,
+        actorId: actor.id,
+      });
+      return {
+        ok: false,
+        code: "WAYBILL_SCAN_MISMATCH",
+        message: `Scanned waybill '${carrierCode}:${trackingNorm}' does not match registered carton waybill '${existingDispatch.carrier_code}:${existingDispatch.tracking_norm}'.`,
+        status: 409,
+      };
+    }
 
-  await lockKey(db, `waybill:${trackingNorm}`);
-  const activeTrackerConflict = (
-    await db.query(
-      `SELECT 1 FROM tracking_records WHERE closed_at IS NULL AND carrier_code = $1 AND tracking_norm = $2`,
-      [carrierCode, trackingNorm],
-    )
-  ).rowCount;
-  const otherCartonConflict = (
-    await db.query(
-      `SELECT 1 FROM outbound_carton_dispatches
-       WHERE carton_id <> $1 AND dispatch_state <> 'booking_cancelled'
-         AND carrier_code = $2 AND tracking_norm = $3`,
-      [cartonId, carrierCode, trackingNorm],
-    )
-  ).rowCount;
-  if (activeTrackerConflict || otherCartonConflict) {
-    await insertHandoverScanLog(db, {
-      jobId,
-      batchId: batch.id,
-      cartonId,
-      orgId: job.org_id,
-      warehouseId: job.warehouse_id,
-      eventType: "handover_rejected_duplicate_waybill",
-      scannedCartonCode: parsed.scanned_carton_code,
-      scannedWaybill: trackingNorm,
-      resultCode: "TRACKING_REVIEW_REQUIRED",
-      note: `Tracking '${carrierCode}:${trackingNorm}' is already assigned to another active record.`,
-      actorId: actor.id,
-    });
-    return {
-      ok: false,
-      code: "TRACKING_REVIEW_REQUIRED",
-      message: `Tracking number '${trackingNorm}' is already in active use.`,
-      status: 409,
-    };
+    await lockKey(db, `waybill:${trackingNorm}`);
+    const activeTrackerConflict = (
+      await db.query(
+        `SELECT 1 FROM tracking_records WHERE closed_at IS NULL AND carrier_code = $1 AND tracking_norm = $2`,
+        [carrierCode, trackingNorm],
+      )
+    ).rowCount;
+    const otherCartonConflict = (
+      await db.query(
+        `SELECT 1 FROM outbound_carton_dispatches
+         WHERE carton_id <> $1 AND dispatch_state <> 'booking_cancelled'
+           AND carrier_code = $2 AND tracking_norm = $3`,
+        [cartonId, carrierCode, trackingNorm],
+      )
+    ).rowCount;
+    if (activeTrackerConflict || otherCartonConflict) {
+      await insertHandoverScanLog(db, {
+        jobId,
+        batchId: batch.id,
+        cartonId,
+        orgId: job.org_id,
+        warehouseId: job.warehouse_id,
+        eventType: "handover_rejected_duplicate_waybill",
+        scannedCartonCode: parsed.scanned_carton_code,
+        scannedWaybill: trackingNorm,
+        resultCode: "TRACKING_REVIEW_REQUIRED",
+        note: `Tracking '${carrierCode}:${trackingNorm}' is already assigned to another active record.`,
+        actorId: actor.id,
+      });
+      return {
+        ok: false,
+        code: "TRACKING_REVIEW_REQUIRED",
+        message: `Tracking number '${trackingNorm}' is already in active use.`,
+        status: 409,
+      };
+    }
   }
 
   const cartonItems = (
@@ -1712,7 +1705,7 @@ async function executeHandoverCartonByScan(
     db,
     job.org_id,
     parsed.evidence_ids,
-    ["dispatch", "label_photo"],
+    pickup ? ["dispatch"] : ["dispatch", "label_photo"],undefined,pickup ? actor.id : undefined,
   );
   const sealMediaIds = carton.seal_photo_media_ids ?? [];
   const allPackedMedia = [...new Set([...sealMediaIds, ...evidenceIds])];
@@ -1720,10 +1713,10 @@ async function executeHandoverCartonByScan(
   const shipment = await one<{ id: string; revision: number }>(
     db,
     `INSERT INTO shipments (
-       batch_id, weight_g, state, packed_media_ids, handed_by, shipped_at, carrier_code, tracking_norm
-     ) VALUES ($1, $2, 'shipped', $3::uuid[], $4, $5::timestamptz, $6, $7)
+       batch_id, weight_g, state, packed_media_ids, handed_by, shipped_at, carrier_code, tracking_norm, pickup_pass_id
+     ) VALUES ($1, $2, 'shipped', $3::uuid[], $4, $5::timestamptz, $6, $7, $8)
      RETURNING id, revision`,
-    [batch.id, carton.actual_weight_g, allPackedMedia, actor.id, handedIso, carrierCode, trackingNorm],
+    [batch.id, carton.actual_weight_g, allPackedMedia, actor.id, handedIso, carrierCode, trackingNorm, pickup?.id??null],
   );
   await validateAndBindMediaAssets(db, job.org_id, allPackedMedia, ["dispatch", "label_photo", "attachment"], shipment.id);
 
@@ -1782,9 +1775,9 @@ async function executeHandoverCartonByScan(
         ? "outbound_forward"
         : "outbound_domestic";
   const destPhone = typeof batch.destination_snapshot?.phone === "string" ? batch.destination_snapshot.phone : undefined;
-  const phoneCipher = await shippingLabelCipherIfNeeded(db, carrierCode, parsed.phone ?? destPhone);
+  const phoneCipher = onSite ? null : await shippingLabelCipherIfNeeded(db, carrierCode!, parsed.phone ?? destPhone);
 
-  const tracker = await one<{ id: string }>(
+  const tracker = onSite ? null : await one<{ id: string }>(
     db,
     `INSERT INTO tracking_records (
        org_id, direction, shipment_id, batch_id, carrier_code, tracking_norm,
@@ -1805,7 +1798,7 @@ async function executeHandoverCartonByScan(
       orgId: job.org_id,
       batchId: batch.id,
       externalChannel: channel,
-      externalRef: externalOrderRef ?? trackingNorm,
+      externalRef: externalOrderRef ?? trackingNorm!,
       costCnyCents: parsed.actual_shipping_cost_cny_cents,
       voucherNote: parsed.voucher_note ?? `Handover freight cost for carton ${carton.carton_no} (${trackingNorm})`,
     });
@@ -1818,13 +1811,14 @@ async function executeHandoverCartonByScan(
        external_channel, external_order_ref, carrier_code, tracking_norm,
        handover_evidence_media_ids, actual_shipping_cost_cny_cents, cost_ledger_entry_id, cost_voucher_media_ids,
        shipment_id, outbound_tracker_id, booked_at, booked_by, waybill_registered_at, waybill_registered_by,
-       handed_over_at, handed_over_by
+       handed_over_at, handed_over_by, pickup_pass_id
      ) VALUES (
        $1,$2,$3,$4,$5,'handed_over',
        $6,$7,$8,$9,
        $10::uuid[],$11,$12,$13::uuid[],
-       $14,$15,$16::timestamptz,$17,$16::timestamptz,$17,
-       $16::timestamptz,$17
+       $14,$15,CASE WHEN $18::uuid IS NULL THEN $16::timestamptz END,CASE WHEN $18::uuid IS NULL THEN $17::uuid END,
+       CASE WHEN $9::text IS NOT NULL THEN $16::timestamptz END,CASE WHEN $9::text IS NOT NULL THEN $17::uuid END,
+       $16::timestamptz,$17,$18
      )
      ON CONFLICT (carton_id) DO UPDATE SET
        dispatch_state = 'handed_over',
@@ -1841,6 +1835,7 @@ async function executeHandoverCartonByScan(
        END,
        shipment_id = EXCLUDED.shipment_id,
        outbound_tracker_id = EXCLUDED.outbound_tracker_id,
+       pickup_pass_id = EXCLUDED.pickup_pass_id,
        handed_over_at = EXCLUDED.handed_over_at,
        handed_over_by = EXCLUDED.handed_over_by,
        revision = outbound_carton_dispatches.revision + 1,
@@ -1861,11 +1856,19 @@ async function executeHandoverCartonByScan(
       costLedgerEntryId,
       costVoucherIds,
       shipment.id,
-      tracker.id,
+      tracker?.id??null,
       handedIso,
       actor.id,
+      pickup?.id??null,
     ],
   );
+  if(pickup) {
+    await db.query(`INSERT INTO outbound_pickup_handoffs
+      (pass_id,shipment_id,carton_id,handed_by,handed_at,counted_items,identity_checked,signature_confirmed,evidence_ids)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [pickup.id,shipment.id,cartonId,actor.id,handedIso,parsed.counted_items,parsed.identity_checked,
+        parsed.signature_confirmed,evidenceIds]);
+  }
 
   await insertHandoverScanLog(db, {
     jobId,
@@ -1877,7 +1880,7 @@ async function executeHandoverCartonByScan(
     scannedCartonCode: parsed.scanned_carton_code,
     scannedWaybill: trackingNorm,
     resultCode: "HANDED_OVER",
-    note: parsed.operation_note ?? `Carton ${carton.carton_no} physically handed over (${cartonItems.length} item(s)).`,
+    note: pickup ? "Signed pickup verified." : parsed.operation_note ?? `Carton ${carton.carton_no} physically handed over (${cartonItems.length} item(s)).`,
     actorId: actor.id,
   });
 
@@ -1885,21 +1888,21 @@ async function executeHandoverCartonByScan(
     job_id: jobId,
     carton_id: cartonId,
     carton_no: carton.carton_no,
-    tracking_id: tracker.id,
+    tracking_id: tracker?.id??null,
     carrier_code: carrierCode,
     tracking_norm: trackingNorm,
     item_count: cartonItems.length,
     stopped_clock_ids: stoppedClockIds,
     batch_completed: allBatchItemsHandedOver,
-    pickup_authorization_code: parsed.pickup_authorization_code ?? null,
-    pickup_person_name: parsed.pickup_person_name ?? null,
+    ...(pickup ? {pickup_pass_id:pickup.id,appointment_id:pickup.appointment_id,channel:job.exit_channel,
+      identity_checked:true,signature_confirmed:true,evidence_ids:evidenceIds} : {}),
   });
   if(allBatchItemsHandedOver && job.pre_report_exit_reason)await completeBoundExit(db,actor,batch.id);
   const { noteSecondaryRefundHandover } = await import("./unified-receivables");
   await noteSecondaryRefundHandover(db, actor, job.org_id, shipment.id);
   await event(db, "shipment.handed_over", {
     shipment_id: shipment.id,
-    tracking_id: tracker.id,
+    tracking_id: tracker?.id??null,
     job_id: jobId,
     carton_id: cartonId,
     batch_completed: allBatchItemsHandedOver,
@@ -1908,6 +1911,7 @@ async function executeHandoverCartonByScan(
     carrier_code: carrierCode,
     tracking_no: trackingNorm,
     item_count: cartonItems.length,
+    ...(onSite ? {authorized_collection:true} : {}),
     partial_handover: !allBatchItemsHandedOver,
   });
 
@@ -1917,17 +1921,18 @@ async function executeHandoverCartonByScan(
     ok: true,
     data: {
       shipment_id: shipment.id,
-      tracking_id: tracker.id,
+      tracking_id: tracker?.id??null,
       carrier_code: carrierCode,
       tracking_no: trackingNorm,
-      direction,
+      direction:onSite ? "authorized_pickup" : direction,
       carton_id: cartonId,
       carton_no: carton.carton_no,
       handed_over_item_ids: cartonItems.map((it) => it.item_id),
       stopped_clock_ids: stoppedClockIds,
       remaining_unreleased_count: remainingUnreleased.cnt,
       batch_state: allBatchItemsHandedOver ? "completed" : "paid",
-      partial_handover: !allBatchItemsHandedOver,
+      ...(onSite ? {authorized_collection:true} : {}),
+    partial_handover: !allBatchItemsHandedOver,
       dispatch: sanitizeDispatchForRole(dispatchRow, canCost),
     },
   };
@@ -2019,8 +2024,8 @@ export async function recordCartonActualShippingCost(
   const parsed = recordCartonCostSchema.parse(rawInput ?? {});
 
   const pre = (
-    await db.query<{ org_id: string; warehouse_id: string; dispatch_batch_id: string }>(
-      `SELECT org_id, warehouse_id, dispatch_batch_id FROM outbound_pick_pack_jobs WHERE id = $1`,
+    await db.query<{ org_id: string; warehouse_id: string; dispatch_batch_id: string; exit_channel:string }>(
+      `SELECT org_id, warehouse_id, dispatch_batch_id, exit_channel FROM outbound_pick_pack_jobs WHERE id = $1`,
       [jobId],
     )
   ).rows[0];
@@ -2035,6 +2040,7 @@ export async function recordCartonActualShippingCost(
     )
   ).rows[0];
   guard(carton, "NOT_FOUND", `Carton '${cartonId}' not found on job '${jobId}'.`, 404);
+  guard(!isPickup(pre.exit_channel),"PICKUP_AUTHORIZATION_REQUIRED","No platform freight applies to customer-arranged pickup.",409);
   guard(carton.status === "sealed", "PACKING_INCOMPLETE", "Carton must be sealed before recording shipping cost.", 409);
 
   const voucherMediaIds = parsed.cost_voucher_media_ids?.length

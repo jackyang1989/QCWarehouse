@@ -50,6 +50,8 @@ export async function items(db:DB,actor:Actor,options?:{page:number;filter:keyof
   return (await db.query(`select w.id item_id,w.code,w.custody_state,w.revision,w.identity_state,w.condition_state,w.storage_until,w.received_at,
     ${customerItemHandlingHoldSql} handling_hold,${itemInspectionStageSql} inspection_stage,
     ${availableChannelsSql(itemWarehouseSql("sl","p"))} AS enabled_dispatch_channels,
+    ${availableChannelsSql(itemWarehouseSql("sl","p"),true)} AS enabled_pickup_channels,
+    ${itemWarehouseSql("sl","p")} AS pickup_warehouse_id,
     -- Historical T107: a verified original parcel can still request a
     -- single return for manual review. This is *not* a channel grant or
     -- release; the shipment still needs the full custody/fee proof.
