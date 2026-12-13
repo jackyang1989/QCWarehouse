@@ -2006,3 +2006,97 @@ test("T58-23: canceled checkout worker cannot reopen pending after a concurrent 
     }
   }
 });
+
+test("T58-24: a packed shipment cannot open or issue a separate PayPal freight invoice; historical funds stay reconcilable", async () => {
+  // All records and provider settings here belong to the disposable W58 database.
+  await custA.client.fetch("/me/payment-channels");
+  await pool.query("UPDATE integration_providers SET enabled=true, lifecycle_state='enabled' WHERE provider_key='paypal_manual'");
+  const providerCalls = stripeCallLog.length;
+  const amount = 1281;
+  async function freight() {
+    const batch = randomUUID(), quote = randomUUID(), charge = randomUUID();
+    await pool.query(`INSERT INTO dispatch_batches(id,org_id,destination_snapshot,action,revision,state)
+      VALUES ($1,$2,'{}','forward',1,'quoted')`, [batch,custA.orgId]);
+    await pool.query(`INSERT INTO dispatch_quote_versions(id,batch_id,revision,snapshot,amount_cents,expires_at,accepted_at)
+      VALUES ($1,$2,1,'{}',$3,now()+interval '1 hour',now())`, [quote,batch,amount]);
+    await pool.query(`INSERT INTO charge_items(id,org_id,purpose,dispatch_quote_id,amount_cents,currency,snapshot)
+      VALUES ($1,$2,'dispatch',$3,$4,'USD','{}')`, [charge,custA.orgId,quote,amount]);
+    return { batch, quote, charge, path: `/charges/${charge}/paypal-invoice` };
+  }
+  const addJob = (batch: string, status: "pick_queued" | "superseded") =>
+    pool.query(`INSERT INTO outbound_pick_pack_jobs(job_code,org_id,warehouse_id,dispatch_batch_id,
+      exit_channel,destination_snapshot,status,created_by)
+      VALUES ($1,$2,$3,$4,'to_forwarder','{}',$5,$6)`,
+      [`PKJ-W58-${randomUUID().slice(0,8).toUpperCase()}`,custA.orgId,whId,batch,status,superAdmin.userId]);
+  const issued = (payment: string) => `/staff/finance/paypal-invoices/${payment}`;
+  const snapshot = async (charge: string) => (await pool.query(
+    "SELECT * FROM payments WHERE charge_item_id=$1 ORDER BY id", [charge])).rows;
+  const blocked = (response: {status: number; body: {error: {code: string}}}) => {
+    assert.equal(response.status, 409);
+    assert.equal(response.body.error.code, "DISPATCH_UNIFIED_BILLING_REQUIRED");
+  };
+
+  const packed = await freight();
+  await addJob(packed.batch, "pick_queued");
+  await custB.client.fetch(packed.path, {}, "POST", 403);
+  blocked(await custA.client.fetchRaw(packed.path, {}));
+  assert.deepEqual(await snapshot(packed.charge), []);
+
+  // This exact shipment still accepts a single manual attempt via the statement.
+  const obligation = (await financeStaff.client.fetch("/staff/billing/obligations", {
+    org_id: custA.orgId, purpose: "domestic_freight", amount_cents: amount,
+    merchant_instance_id: merchantBId, legal_entity_id: leBId,
+    dispatch_batch_id: packed.batch, quote_version_id: packed.quote,
+    description_en: "Packed shipment freight", description_zh: "已打包运费",
+  }, "POST", 201)).body.id;
+  const bill = await prepareBillingCheckout(amount, obligation);
+  const checkout = { provider: "paypal_manual", payer_email: custA.email };
+  const beforeQuote = await custA.client.fetch(bill.checkoutPath, checkout, "POST", 409);
+  assert.equal(beforeQuote.body.error.code, "STALE_PACK_QUOTE_SUPERSEDED");
+  await pool.query(`UPDATE outbound_pick_pack_jobs SET status='quoted_pending_payment',
+    active_quote_version_id=$2, active_receivable_ids=ARRAY[$3]::uuid[], revision=revision+1
+    WHERE dispatch_batch_id=$1`, [packed.batch,packed.quote,obligation]);
+  const statementPayment = (await custA.client.fetch(bill.checkoutPath, checkout)).body.intent;
+  assert.equal(statementPayment.provider, "paypal_manual");
+  assert.equal((await statementIntents(bill.statement.id)).length, 1);
+  assert.deepEqual(await snapshot(packed.charge), []);
+
+  // Legacy requests made before the switch cannot be converted, even if the
+  // first job has been superseded. No invoice number or issuing audit is added.
+  const pending = await freight();
+  const requested = (await custA.client.fetch(pending.path, {})).body;
+  assert.equal(requested.manual_state, "requested");
+  const pendingBefore = await snapshot(pending.charge);
+  await addJob(pending.batch, "superseded");
+  const issuePath = issued(requested.payment_id) + "/issue";
+  const proposed = { external_invoice_no: "INV2-W58-UNISSUED" };
+  await noMfaSuperAdmin.client.fetch(issuePath, proposed, "POST", 403);
+  blocked(await financeStaff.client.fetchRaw(issuePath, proposed));
+  assert.deepEqual(await snapshot(pending.charge), pendingBefore);
+  assert.equal((await pool.query(`SELECT 1 FROM audit_events WHERE entity_id=$1
+    AND action='paypal_manual_invoice_issued'`, [requested.payment_id])).rowCount, 0);
+
+  // No job: the original request and issuance still work. Once the job exists,
+  // prevent renumbering without losing the original invoice or a later receipt.
+  const legacy = await freight();
+  const existing = (await custA.client.fetch(legacy.path, {})).body.payment_id;
+  const historyPath = issued(existing);
+  const original = { external_invoice_no: "INV2-W58-LEGACY" };
+  assert.equal((await financeStaff.client.fetch(historyPath + "/issue", original)).body.manual_state, "invoice_sent");
+  const prior = await snapshot(legacy.charge);
+  await addJob(legacy.batch, "pick_queued");
+  blocked(await financeStaff.client.fetchRaw(historyPath + "/issue", proposed));
+  blocked(await custA.client.fetchRaw(legacy.path, {}));
+  assert.deepEqual(await snapshot(legacy.charge), prior);
+  await financeStaff.client.fetch(historyPath + "/record-receipt", {
+    external_transaction_id: "W58-LEGACY-RECEIPT", received_amount_cents: amount, received_at: new Date().toISOString(),
+  });
+  const verified = (await superAdmin.client.fetch(historyPath + "/verify", { decision: "approve" })).body;
+  assert.equal(verified.applied, false);
+  assert.equal(verified.reconciliation_required, true);
+  assert.equal((await snapshot(legacy.charge))[0].external_invoice_no, original.external_invoice_no);
+  assert.equal((await pool.query(`SELECT 1 FROM tickets WHERE details->>'payment_id'=$1
+    AND details->>'reason'='DISPATCH_UNIFIED_BILLING_REQUIRED'`, [existing])).rowCount, 1);
+  assert.equal((await pool.query("SELECT state FROM dispatch_batches WHERE id=$1", [legacy.batch])).rows[0].state, "quoted");
+  assert.equal(stripeCallLog.length, providerCalls);
+});

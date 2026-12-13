@@ -179,6 +179,20 @@ export const paypalAutoAdapter = {
   },
 };
 
+// Separate charge invoices are not an alternate payment route for a packed shipment.
+// Both writers hold the charge owner's org lock. Use the quote's actual batch, never
+// a cached provider snapshot or a job's current status, to resolve the billing model.
+async function requireLegacyDispatchInvoice(db: DB, orgId: string, quoteId: string | null) {
+  if (!quoteId) return;
+  const { batch_id } = await one<{ batch_id: string }>(db,
+    `SELECT q.batch_id FROM dispatch_quote_versions q
+       JOIN dispatch_batches b ON b.id = q.batch_id AND b.org_id = $2
+      WHERE q.id = $1 FOR UPDATE OF q, b`, [quoteId, orgId]);
+  const { hasPackingJob } = await import("./dispatch");
+  guard(!await hasPackingJob(db, batch_id), "DISPATCH_UNIFIED_BILLING_REQUIRED",
+    "Use the shipment's billing statement instead of a separate freight invoice.", 409);
+}
+
 export async function requestPaypalManualInvoice(
   db: DB,
   actor: Actor,
@@ -235,6 +249,7 @@ export async function requestPaypalManualInvoice(
   guard(charge.org_id === org, "FORBIDDEN", "This charge item belongs to another workspace.", 403);
   guard(charge.voided_at === null, "CHARGE_VOIDED", "This charge has been voided.", 409);
   guard(charge.applied_payment_id === null && charge.free_authorization === null, "ALREADY_PAID", "This charge has already been settled.", 409);
+  await requireLegacyDispatchInvoice(db, org, charge.dispatch_quote_id);
   guard(!(await db.query(`select 1 from payments p where p.charge_item_id=$1 and ${paymentAwaitingResolution}
     and (p.provider<>'paypal_manual' or p.state in ('succeeded','partially_refunded') or ${paypalCanceledReceiptAwaitingReview})`,[chargeItemId])).rowCount,
     "PAYMENT_PROCESSING","An existing payment must be resolved before starting a new payment attempt.",409);
@@ -461,15 +476,22 @@ export async function issuePaypalManualInvoice(
     assertSafeExternalUrl(input.invoice_url.trim(), ["paypal.com", "www.paypal.com", "sandbox.paypal.com"]);
   }
 
+  const owner = await one<{ org_id: string }>(db,
+    "select c.org_id from payments p join charge_items c on c.id=p.charge_item_id where p.id=$1", [paymentId]);
+  await lock(db, "org:" + owner.org_id);
   const p = await one<{
     id: string;
     provider: string;
     state: string;
     manual_state: string | null;
     environment: EnvMode;
-  }>(db, "select id, provider, state, manual_state, environment from payments where id=$1 for update", [paymentId]);
+    dispatch_quote_id: string | null;
+  }>(db, `select p.id, p.provider, p.state, p.manual_state, p.environment, c.dispatch_quote_id
+           from payments p join charge_items c on c.id=p.charge_item_id
+          where p.id=$1 and c.org_id=$2 for update of p,c`, [paymentId, owner.org_id]);
   guard(p.provider === "paypal_manual", "INVALID_PROVIDER", "Only paypal_manual payments support manual invoice issuance.", 400);
   guard(!["succeeded", "partially_refunded", "refunded", "canceled"].includes(p.state), "INVALID_PAYMENT_STATE", "Cannot issue invoice on settled or canceled payment.", 409);
+  await requireLegacyDispatchInvoice(db, owner.org_id, p.dispatch_quote_id);
 
   await db.query(
     `update payments
