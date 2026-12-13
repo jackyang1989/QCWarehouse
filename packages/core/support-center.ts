@@ -18,7 +18,7 @@ import {
 import { staffAccess } from "./staff-access";
 import { reinspectionSummarySql } from "./report-reinspection";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
-import { caseDetail, currentPublicReviewResult, customerTeamLabels, needsPublicReviewResult, ticketReviewGate, writeStaffTicket } from "./tickets";
+import { activeTicketOwner, caseDetail, currentPublicReviewResult, customerTeamLabels, needsPublicReviewResult, ticketReviewGate, writeStaffTicket } from "./tickets";
 import {
   createReceivableObligation,
   createSecondaryBillingStatement,
@@ -698,16 +698,17 @@ export async function customerConfirmOrReopenCase(
   }
 
   guard(row.state === "resolved", "INVALID_STATE", "Only resolved support cases can be reopened.", 409);
+  const owner = (await activeTicketOwner(db, row.assignee_id))?.id ?? null;
   const reopened = await one(
     db,
     `UPDATE tickets
-     SET state = 'waiting_internal',
+     SET state = 'waiting_internal', assignee_id = $2,
          reopen_count = reopen_count + 1,
          next_action_at = now() + interval '12 hours',
          revision = revision + 1
      WHERE id = $1
      RETURNING id, public_no, state, reopen_count, revision`,
-    [row.id],
+    [row.id, owner],
   );
   await db.query(
     `INSERT INTO ticket_events (
@@ -722,9 +723,10 @@ export async function customerConfirmOrReopenCase(
     actorId: actor.id,
     fromState: row.state,
     toState: "waiting_internal",
+    fromAssigneeId: row.assignee_id, toAssigneeId: owner,
     details: { reason: input.reason },
   });
-  const staffRecipients = await resolveSupportQueueRecipients(db, row.assignee_id);
+  const staffRecipients = await resolveSupportQueueRecipients(db, owner);
   if (staffRecipients.length > 0) {
     await emitCommunicationEvent(db, {
       sourceKind: "auto_event",
@@ -1248,17 +1250,8 @@ export async function proactiveCreateStaffTicket(db: DB, actor: Actor, rawInput:
       ).rows[0]?.warehouse_id ?? null;
   }
 
-  let assigneeId: string | null = input.assignee_id ?? actor.id;
-  if (assigneeId) {
-    const validStaff = (
-      await db.query(
-        `SELECT u.id FROM users u JOIN staff_roles sr ON sr.user_id = u.id
-         WHERE u.id = $1 AND u.status = 'active' AND sr.role IN ('support', 'super_admin') LIMIT 1`,
-        [assigneeId],
-      )
-    ).rows[0];
-    guard(validStaff, "ASSIGNEE_INVALID", "Assignee must be an active support or super_admin staff member.", 422);
-  }
+  const assigneeId = input.assignee_id ?? actor.id;
+  guard(await activeTicketOwner(db, assigneeId), "ASSIGNEE_INVALID", "Assignee must be an active support or super_admin staff member.", 422);
 
   if (input.send_initial_public_reply && !orgId) {
     guard(
@@ -1428,17 +1421,6 @@ export async function batchAssignStaffTickets(db: DB, actor: Actor, rawInput: un
   const ids = [...new Set(input.ticket_ids)].sort();
   guard(ids.length <= 50, "SUPPORT_BATCH_LIMIT_EXCEEDED", "Batch ticket assignment is limited to at most 50 tickets.", 422);
 
-  if (input.assignee_id) {
-    const validTarget = (
-      await db.query(
-        `SELECT u.id FROM users u JOIN staff_roles sr ON sr.user_id = u.id
-         WHERE u.id = $1 AND u.status = 'active' AND sr.role IN ('support', 'super_admin') LIMIT 1`,
-        [input.assignee_id],
-      )
-    ).rows[0];
-    guard(validTarget, "ASSIGNEE_INVALID", "Target assignee must be an active support or super_admin user.", 422);
-  }
-
   const locked = (
     await db.query<{ id: string; state: string; assignee_id: string | null; merged_into_ticket_id: string | null }>(
       `SELECT id, state, assignee_id, merged_into_ticket_id FROM tickets WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`,
@@ -1446,6 +1428,10 @@ export async function batchAssignStaffTickets(db: DB, actor: Actor, rawInput: un
     )
   ).rows;
   guard(locked.length === ids.length, "NOT_FOUND", "One or more selected tickets do not exist.", 404);
+
+  if (input.assignee_id) {
+    guard(await activeTicketOwner(db, input.assignee_id), "ASSIGNEE_INVALID", "Target assignee must be an active support or super_admin user.", 422);
+  }
 
   const updatedIds: string[] = [];
   const skippedIds: string[] = [];
@@ -1768,10 +1754,11 @@ export async function reopenClosedTicket(db: DB, actor: Actor, ticketId: string,
     public_no: string;
     state: string;
     merged_into_ticket_id: string | null;
+    assignee_id: string | null;
     reopen_count: number;
   }>(
     db,
-    `SELECT id, public_no, state, merged_into_ticket_id, reopen_count FROM tickets WHERE id = $1 FOR UPDATE`,
+    `SELECT id, public_no, state, merged_into_ticket_id, reopen_count, assignee_id FROM tickets WHERE id = $1 FOR UPDATE`,
     [ticketId],
   );
   guard(
@@ -1786,10 +1773,11 @@ export async function reopenClosedTicket(db: DB, actor: Actor, ticketId: string,
     `Ticket in state '${cur.state}' is already open.`,
     409,
   );
+  const owner = (await activeTicketOwner(db, cur.assignee_id))?.id ?? null;
   const updated = await one(
     db,
     `UPDATE tickets
-     SET state = 'waiting_internal',
+     SET state = 'waiting_internal', assignee_id = $2,
          reopen_count = reopen_count + 1,
          closed_at = NULL,
          closed_reason = NULL,
@@ -1797,7 +1785,7 @@ export async function reopenClosedTicket(db: DB, actor: Actor, ticketId: string,
          revision = revision + 1
      WHERE id = $1
      RETURNING id, public_no, state, reopen_count, revision`,
-    [cur.id],
+    [cur.id, owner],
   );
   await db.query(
     `INSERT INTO ticket_events (id, ticket_id, actor_type, actor_id, kind, visibility, source_channel, body)
@@ -1810,6 +1798,7 @@ export async function reopenClosedTicket(db: DB, actor: Actor, ticketId: string,
     actorId: actor.id,
     fromState: cur.state,
     toState: "waiting_internal",
+    fromAssigneeId: cur.assignee_id, toAssigneeId: owner,
     details: { reason: parsed.reason },
   });
   await audit(db, actor, "reopen_ticket", "tickets", cur.id, { reason: parsed.reason });

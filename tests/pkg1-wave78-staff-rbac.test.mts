@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
 
@@ -23,7 +23,8 @@ process.env.NODE_ENV = "test";
 const origin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
 const { handle } = await import("../packages/core/http");
 const { pool, transaction } = await import("../packages/db");
-const { addEmailOtpIdentity } = await import("../packages/core/auth");
+const { seal } = await import("../packages/core/crypto");
+const { addEmailOtpIdentity, passwordHash } = await import("../packages/core/auth");
 
 before(async () => {
   const actual = await pool.query<{ name: string }>("select current_database() name");
@@ -85,6 +86,20 @@ class Client {
   }
 }
 
+// Synthetic pre-onboarding owners still need a usable password + second factor;
+// a demo role or an old session alone must not satisfy the last-owner check.
+async function loginLegacyOwner(client:Client,email:string) {
+  const password="W78-Owner-"+randomUUID(), secret=randomBytes(20).toString("hex");
+  const initialized = await pool.query(
+    `update users u set password_hash=$2,mfa_secret_enc=$3
+       from user_emails e where u.id=e.user_id and e.normalized_email=$1 and e.login_enabled and e.verified_at is not null
+         and exists(select 1 from staff_roles s where s.user_id=u.id and s.role='super_admin')
+         and not exists(select 1 from staff_profiles p where p.user_id=u.id)`,
+    [email,passwordHash(password),seal(secret).toString("base64url")]);
+  assert.equal(initialized.rowCount,1);
+  assert.equal((await client.fetch("/staff/auth/login",{email,password,otp:generateTotp(secret)})).kind,"staff");
+}
+
 async function createSuperAdmin(prefix: string) {
   const email = `${prefix}-${randomUUID().slice(0, 6)}@qcw.test`;
   const userId = randomUUID();
@@ -99,13 +114,13 @@ async function createSuperAdmin(prefix: string) {
     await db.query("insert into staff_roles(user_id,role) values($1,'super_admin')", [userId]);
   });
   const c = new Client();
-  await c.loginOtp(email);
+  await loginLegacyOwner(c,email);
   return { client: c, userId, email };
 }
 
 test("TASK-179 & TASK-180: staff invite/MFA/offboard lifecycle and dynamic RBAC with instant revocation", async () => {
   const admin = new Client();
-  await admin.loginOtp("admin@qcw.test");
+  await loginLegacyOwner(admin,"admin@qcw.test");
   const { client: admin2 } = await createSuperAdmin("owner-rbac");
   const receiver = new Client();
   await receiver.loginOtp("receiving@qcw.test");
@@ -444,9 +459,29 @@ test("TASK-179 & TASK-180: staff invite/MFA/offboard lifecycle and dynamic RBAC 
   );
   assert.equal(selfOffboardAttempt.error.code, "SELF_OFFBOARD_FORBIDDEN");
   await admin.fetch(`/staff/admin/employees/${customerId}/offboard`, { reason: "Not staff" }, "POST", 422);
+  // Use a real owned support case, not a made-up inspection task string.
+  await admin.fetch(`/staff/users/${invited.user_id}/roles`, {roles:["inspector","support"],reason:"Handle support case handover"});
+  const activeCase = await admin.fetch("/staff/support/tickets", {
+    contact_email:"case-w78@qcw.test",subject:"W78 outstanding inquiry",body:"Private staff note",
+    assignee_id:invited.user_id,
+  },"POST",201);
+  const duty = {entity_type:"tickets",entity_id:activeCase.id,revision:1};
+  const profilePath = `/staff/admin/employees/${invited.user_id}`;
+  const snapshot = await admin.fetch(profilePath);
+  assert.equal(snapshot.open_work.length,0);
+  assert.deepEqual(snapshot.open_tickets.map((item:{id:string})=>item.id),[activeCase.id]);
+  assert(!JSON.stringify(snapshot).includes("Private staff note"));
+  assert(!JSON.stringify(snapshot).includes("case-w78@qcw.test"));
+  assert.equal((await admin.fetch(profilePath+"/offboard",{reason:"Missing case"},"POST",409)).error.code,"HANDOVER_CHANGED");
+  await admin.fetch(profilePath+"/offboard",{reason:"Stale revision",handover_to_user_id:adminMe.actor.id,
+    handover_items:[{...duty,revision:3}]},"POST",409);
+  await admin.fetch(profilePath+"/offboard",{reason:"Fabricated record",handover_to_user_id:adminMe.actor.id,
+    handover_items:[duty,{entity_type:"inspection_task",entity_id:"task-001"}]},"POST",409);
+  await admin.fetch(profilePath+"/offboard",{reason:"Wrong role",handover_to_user_id:receiverId,
+    handover_items:[duty]},"POST",422);
   await admin.fetch(
     `/staff/admin/employees/${invited.user_id}/offboard`,
-    { reason: "Missing delegate", handover_items: [{ entity_type: "inspection_task", entity_id: "t1" }] },
+    { reason: "Missing delegate", handover_items: [duty] },
     "POST",
     422,
   );
@@ -455,7 +490,7 @@ test("TASK-179 & TASK-180: staff invite/MFA/offboard lifecycle and dynamic RBAC 
     {
       reason: "Self handover",
       handover_to_user_id: invited.user_id,
-      handover_items: [{ entity_type: "inspection_task", entity_id: "t1" }],
+      handover_items: [duty],
     },
     "POST",
     422,
@@ -465,7 +500,7 @@ test("TASK-179 & TASK-180: staff invite/MFA/offboard lifecycle and dynamic RBAC 
     {
       reason: "Customer delegate",
       handover_to_user_id: customerId,
-      handover_items: [{ entity_type: "inspection_task", entity_id: "t1" }],
+      handover_items: [duty],
     },
     "POST",
     409,
@@ -483,10 +518,23 @@ test("TASK-179 & TASK-180: staff invite/MFA/offboard lifecycle and dynamic RBAC 
   const offboarded = await admin.fetch(`/staff/admin/employees/${invited.user_id}/offboard`, {
     reason: "Employee resignation handover complete",
     handover_to_user_id: adminMe.actor.id,
-    handover_items: [{ entity_type: "inspection_task", entity_id: "task-001" }],
+    handover_items: [duty],
   });
   assert.equal(offboarded.employment_status, "offboarded");
   assert.equal(offboarded.handovers_created, 1);
+  assert.equal(offboarded.cases_transferred,1);
+  assert.equal(offboarded.pending_acceptance,0);
+  const assigned = await admin.fetch("/staff/support/tickets/"+activeCase.id);
+  assert.equal(assigned.assignee_id,adminMe.actor.id);
+  assert.equal(assigned.revision,2);
+  assert.equal(assigned.state,"open");
+  const history = (await admin.fetch(profilePath)).handovers;
+  assert.equal(history[0].status,"completed");
+  assert.equal(history[0].entity_id,activeCase.id);
+  assert.equal(history[0].to_user_id,adminMe.actor.id);
+  const owner = (await admin.fetch("/staff/admin/employees/"+adminMe.actor.id));
+  assert(owner.open_tickets.some((t:{id:string})=>t.id===activeCase.id));
+  assert.equal(owner.handovers[0].id,history[0].id);
   await newLogin.fetch("/staff/me/effective-permissions", undefined, "GET", 401);
   await admin.fetch(`/staff/admin/employees/${invited.user_id}/offboard`, { reason: "Double offboard attempt" }, "POST", 409);
   await admin.fetch("/staff/admin/rbac/assignments", { user_id: invited.user_id, role_id: roleB.id }, "POST", 409);
@@ -605,4 +653,162 @@ test("QC-AUD-032: non-demo transport delivers a private single-use invitation, n
       if (env[key] === undefined) delete process.env[key]; else process.env[key] = env[key];
     }
   }
+});
+
+test("T78-3 `86.4: real support ownership, pending shift acceptance, cancellation, re-open and immutable authors", async () => {
+  const {client:admin} = await createSuperAdmin("offboard-team");
+  const site = randomUUID(), other = randomUUID();
+  await pool.query(
+    `insert into warehouses(id,warehouse_code,name_zh,name_en,status,allow_fulfillment,allow_dispatch)
+     values ($1,'W78-ONE','一仓','First','active',true,true),($2,'W78-TWO','二仓','Second','active',true,true)`,
+    [site,other]);
+  async function employee(roles:string[], warehouseId:string) {
+    const id = randomUUID(), email="staff-"+id+"@qcw.test";
+    await transaction(async db=>{
+      await db.query("insert into users(id,display_name,locale) values($1,$2,'zh-CN')",[id,"Employee "+id.slice(0,6)]);
+      const row = await db.query(
+        `insert into user_emails(user_id,original_email,normalized_email,verified_at,is_primary,login_enabled)
+           values($1,$2::text,($2::text)::citext,now(),true,true) returning id`,[id,email]);
+      await addEmailOtpIdentity(db,id,row.rows[0].id);
+      for(const role of roles) await db.query("insert into staff_roles(user_id,role) values($1,$2)",[id,role]);
+      await db.query(
+        `insert into staff_profiles(user_id,employee_no,work_email,employment_status,account_security_status,allowed_warehouse_ids)
+          values($1,$2,$3,'active','active',$4::text[])`,[id,"W78-"+id.slice(0,10),email,[warehouseId]]);
+    });
+    const client = new Client();
+    await client.loginOtp(email);
+    return {client,id};
+  }
+  const leaving = await employee(["receiver","support"],site);
+  const shift = await employee(["receiver"],site);
+  const support = await employee(["support"],site);
+  const wrong = await employee(["receiver","support"],other);
+  const customer = new Client();
+  await customer.loginOtp("customer@qcw.test");
+  const path = "/staff/admin/employees/"+leaving.id, exit=path+"/offboard";
+  const employeeState = () => admin.fetch(path);
+  const reason="Private departure reason W78";
+  const casePath = (id:string)=>"/staff/support/tickets/"+id;
+  const events = (id:string)=>"/staff/tickets/"+id+"/events";
+  const makeCase = async (mode:"waiting_customer"|"waiting_internal"|"resolved")=>{
+    const t = await customer.fetch("/me/support/cases",{
+      subject:"Packaging inquiry "+mode,message:"Private question W78 "+mode,taxonomy_code:"presales",
+    },"POST",201);
+    const taken = await leaving.client.fetch(events(t.id),{kind:"claim",revision:t.revision});
+    const linked = await leaving.client.fetch(casePath(t.id)+"/metadata",{warehouse_id:site,revision:taken.revision},"PATCH");
+    const updated = await leaving.client.fetch(events(t.id),{
+      kind:mode==="resolved"?"resolve":"reply",revision:linked.revision,body:"Handling original request",
+      ...(mode==="waiting_customer"?{reply_by:new Date(Date.now()+86400000).toISOString()}:{}),
+    });
+    assert.equal(updated.state,mode);
+    return {entity_type:"tickets",entity_id:t.id,revision:updated.revision,to_user_id:support.id};
+  };
+  const c1=await makeCase("waiting_customer"), c2=await makeCase("waiting_internal");
+  const old=await makeCase("resolved"), oldStaff=await makeCase("resolved");
+  const initial = await employeeState();
+  assert.deepEqual(initial.open_tickets.map((k:{state:string})=>k.state).sort(),["waiting_customer","waiting_internal"]);
+  assert(!JSON.stringify(initial).includes("Private question W78"));
+  assert(!JSON.stringify(initial).includes("Handling original request"));
+  await support.client.fetch(path,undefined,"GET",403);
+  await support.client.fetch(exit,{reason},"POST",403);
+  const doNotSkip = await admin.fetch(exit,{reason,handover_items:[c1]},"POST",409);
+  assert.equal(doNotSkip.error.code,"HANDOVER_CHANGED");
+  await admin.fetch(exit,{reason,handover_items:[c1,c1]},"POST",409);
+  const denied=await admin.fetch(exit,{reason,handover_items:[c1,{...c2,to_user_id:wrong.id}]},"POST",403);
+  assert.equal(denied.error.code,"WAREHOUSE_SCOPE_DENIED");
+  assert.equal((await employeeState()).handovers.length,0);
+  const originals = () => pool.query(
+    `select t.id,t.org_id,t.order_id,t.state,t.details,t.next_action_at,e.actor_id,e.kind,e.body,e.visibility
+       from tickets t join ticket_events e on e.ticket_id=t.id
+       where t.id=any($1::uuid[]) order by t.id,e.id`,[[c1.entity_id,c2.entity_id]]);
+  const before = (await originals()).rows;
+  const stations = "/staff/dispatch/work-items";
+  const work = (await admin.fetch(stations,{
+    warehouse_id:site,task_domain:"receiving",source_entity_id:"W78-INCOMING",required_role:"receiver",
+  },"POST",201)).work_item;
+  await admin.fetch(stations+"/"+work.id+"/assign",{assignee_id:leaving.id,reason:"Assign inbound preparation"});
+  const plan = async () => ({
+    reason,handover_items:[c1,c2,...(await employeeState()).open_work.map((w:{id:string;execution_generation:number})=>({
+      entity_type:"dispatch_work_item",entity_id:w.id,expected_generation:w.execution_generation,to_user_id:shift.id,
+    }))],
+  });
+  const request = await plan(), bad=await plan();
+  bad.handover_items[2].to_user_id=wrong.id;
+  assert.equal((await admin.fetch(exit,bad,"POST",403)).error.code,"WAREHOUSE_SCOPE_FORBIDDEN");
+  assert.equal((await employeeState()).open_tickets.length,2);
+  assert.equal((await employeeState()).handovers.length,0);
+  const key=randomUUID();
+  const staged=await admin.fetch(exit,request,"POST",200,key);
+  assert.equal(staged.employment_status,"active");
+  assert.equal(staged.departure_status,"handover_pending");
+  assert.equal(staged.pending_acceptance,1);
+  assert.equal(staged.cases_transferred,2);
+  assert.deepEqual(await admin.fetch(exit,request,"POST",200,key),staged);
+  const pending=await employeeState();
+  assert.equal(pending.handovers.length,3);
+  assert.equal(pending.open_tickets.length,0);
+  assert.equal(pending.open_work[0].dispatch_status,"handover_pending");
+  const first=pending.open_work[0].handover_id;
+  assert.ok(first);
+  assert.equal(pending.handovers.find((h:{entity_id:string})=>h.entity_id===first).status,"pending_acceptance");
+  assert.equal(pending.profile.user_status,"active");
+  await leaving.client.fetch("/staff/me/effective-permissions");
+  assert.equal((await admin.fetch(exit,{reason},"POST",409)).error.code,"HANDOVER_PENDING");
+  const recipient="/staff/admin/employees/"+shift.id;
+  assert.equal((await admin.fetch(recipient)).open_work[0].incoming,true);
+  assert.equal((await admin.fetch(recipient+"/offboard",{reason},"POST",409)).error.code,"HANDOVER_PENDING");
+  const queue = await support.client.fetch("/staff/support/queue?tab=mine");
+  for (const item of [c1,c2]) {
+    assert(queue.rows.some((r:{id:string})=>r.id===item.entity_id));
+    const detail = await support.client.fetch(casePath(item.entity_id));
+    assert.equal(detail.assignee_id,support.id);
+    assert.equal(detail.revision,item.revision+1);
+    assert(!JSON.stringify(detail).includes(reason));
+    const customerDetail = await customer.fetch("/cases/"+item.entity_id);
+    assert(!JSON.stringify(customerDetail).includes(reason));
+    assert(!JSON.stringify(customerDetail).includes(support.id));
+    assert.equal((await pool.query(
+      `select count(*)::int n from ticket_lifecycle_history where ticket_id=$1 and from_assignee_id=$2
+        and to_assignee_id=$3 and event_type='batch_assigned'`,[item.entity_id,leaving.id,support.id])).rows[0].n,1);
+  }
+  assert.deepEqual((await originals()).rows,before);
+
+  // The same pair can have a cancelled and an accepted handover for one task.
+  const ho="/staff/dispatch/handovers/";
+  await leaving.client.fetch(ho+first+"/accept",{},"POST",403);
+  await shift.client.fetch(ho+first+"/cancel",{reason:"Restart shift verification"});
+  await admin.fetch(exit,{reason},"POST",409);
+  const afterCancel=await employeeState();
+  assert.equal(afterCancel.handovers.find((h:{entity_id:string})=>h.entity_id===first).status,"cancelled");
+  const next=await plan();
+  await admin.fetch(exit,{reason,handover_items:next.handover_items.slice(2)});
+  const second=(await employeeState()).open_work[0].handover_id;
+  assert.notEqual(first,second);
+  await shift.client.fetch(ho+first+"/accept",{},"POST",409);
+  await shift.client.fetch(ho+second+"/accept",{scanned_codes:[]});
+  assert.equal((await employeeState()).open_work.length,0);
+  assert.equal((await admin.fetch(recipient)).open_work[0].id,work.id);
+  const afterAccept = (await employeeState()).handovers;
+  assert.equal(afterAccept.find((h:{entity_id:string})=>h.entity_id===first).status,"cancelled");
+  assert.equal(afterAccept.find((h:{entity_id:string})=>h.entity_id===second).status,"accepted");
+  assert.equal((await admin.fetch(exit,{reason})).employment_status,"offboarded");
+  await leaving.client.fetch("/staff/me/effective-permissions",undefined,"GET",401);
+  assert.equal((await employeeState()).profile.employment_status,"offboarded");
+  assert.equal((await pool.query("select count(*)::int n from staff_handovers where from_user_id=$1 and status='pending'",[leaving.id])).rows[0].n,0);
+
+  // Resolved history remains unchanged until a genuine re-open. An archived
+  // owner is not a valid route for a new customer reply or staff follow-up.
+  assert.equal((await admin.fetch(casePath(old.entity_id))).assignee_id,leaving.id);
+  await customer.fetch("/cases/"+old.entity_id+"/confirm-or-reopen",{action:"reopen",reason:"Follow up",revision:old.revision});
+  await support.client.fetch(casePath(oldStaff.entity_id)+"/reopen",{reason:"New question"});
+  for (const oldCase of [old,oldStaff]) {
+    const reopened=await admin.fetch(casePath(oldCase.entity_id));
+    assert.equal(reopened.assignee_id,null);
+    assert.equal(reopened.state,"waiting_internal");
+    await admin.fetch(events(oldCase.entity_id),{kind:"assign",revision:reopened.revision,assignee_id:leaving.id},"POST",422);
+  }
+  await admin.fetch("/staff/support/tickets/batch-assign",{ticket_ids:[old.entity_id],assignee_id:leaving.id},"POST",422);
+  await admin.fetch("/staff/support/tickets",{
+    subject:"Follow-up",body:"Private question",contact_email:"customer-w78@qcw.test",assignee_id:leaving.id,
+  },"POST",422);
 });

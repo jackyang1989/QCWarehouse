@@ -25,6 +25,9 @@ const states: Record<string, StateLabel> = {
   delivered:["已送达","Delivered"], unknown:["结果待核实","Unknown"], bounced:["退信","Bounced"], complained:["投诉","Complaint"],
   failed:["投递失败","Failed"], deferred:["延迟投递","Deferred"], pending_acceptance:["待接收","Pending acceptance"],
   completed:["已完成","Completed"], cancelled:["已取消","Cancelled"], handover_pending:["交接中","Awaiting handover"],
+  open:["待处理","Open"], waiting_customer:["等待客户","Waiting for customer"], waiting_internal:["等待内部处理","Waiting internally"],
+  inspection:["质检","Inspection"], receiving:["收货","Receiving"], stocktake:["盘点","Stocktake"], packing:["打包","Packing"],
+  qa_review:["复核","QA review"], ticket:["工单","Case"], queued_task:["待指派","Unassigned"],
   assigned:["已指派","Assigned"], in_progress:["作业中","In progress"], paused:["已暂停","Paused"],
 };
 const failedDelivery = ["bounced", "complained", "failed", "deferred", "unknown"];
@@ -53,6 +56,12 @@ export function StaffAdministration({ actor, rolesPage }: { actor: Row; rolesPag
       }
       if (e instanceof RequestError && e.code === "EMAIL_CONFLICT") {
         throw new Error(l("此邮箱已有账号。请核对员工身份并改用独立工作邮箱。", "This address is in use. Verify the employee and use a separate work email."));
+      }
+      if (e instanceof RequestError && url.endsWith("/offboard")) {
+        if (e.code==="HANDOVER_CHANGED" || e.code==="HANDOVER_PENDING" || e.code==="HANDOVER_SNAPSHOT_STALE")
+          throw new Error(l("交接事项已变化或仍待接班。请刷新记录后重新核对。","Handover details changed or acceptance is pending. Refresh the employee record."));
+        if (["WAREHOUSE_SCOPE_DENIED","WAREHOUSE_SCOPE_FORBIDDEN","ASSIGNEE_INVALID","INVALID_HANDOVER_DELEGATE","ROLE_MISMATCH"].includes(e.code ?? ""))
+          throw new Error(l("接手人账号、岗位或仓库范围不符。请刷新记录并重新选择。","The delegate’s account, role or warehouse scope is not eligible. Refresh and select again."));
       }
       throw e;
     }
@@ -193,7 +202,7 @@ function InviteForm({hub, done}: {hub: StaffHub; done: (r: Row) => void}) {
 function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNames: (codes:string[]) => string}) {
   const {actor, l, save, staff, warehouses, warehouseName} = hub;
   const path = "/staff/admin/employees/" + id;
-  const {data, error, reload} = useLoad(path), stamp = useWorkspaceStamp();
+  const {data, error, reload, refreshing} = useLoad(path), stamp = useWorkspaceStamp();
   const [message, setMessage] = useState(""), [action, setAction] = useState("");
   if (error) return <ErrorBlock error={error}/>;
   if (!data) return <p role="status">{l("正在读取员工档案…","Loading employee…")}</p>;
@@ -202,6 +211,17 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
   const archived = employee.employment_status === "offboarded";
   const enabled = employee.user_status === "active" && !archived && !pending;
   const work: Row[] = data.open_work;
+  const tickets: Row[] = data.open_tickets;
+  const awaiting = work.some(w=>w.handover_id || w.unassigned || w.dispatch_status==="handover_pending");
+  const snapshot = [...work.map(w=>w.id+":"+w.execution_generation), ...tickets.map(k=>k.id+":"+k.revision)].join(",");
+  const options = (item:Row, support:boolean) => staff.filter(s => s.user_id!==id && s.user_status==="active" &&
+    s.employment_status==="active" && s.account_security_status==="active" &&
+    (support ? s.roles.includes("support") || s.roles.includes("super_admin") : s.roles.includes(item.required_role)) &&
+    (!item.warehouse_id || ((!s.allowed_warehouse_ids.length || s.allowed_warehouse_ids.includes(item.warehouse_id)) &&
+      s.custom_warehouse_scopes.every((ids:string[])=>ids.includes(item.warehouse_id)))))
+    .map(s=>({id:s.user_id,label:s.display_name+" · "+(s.employee_no || s.work_email)}));
+  const taskLabel = (w:Row) => [l(w.name_zh,w.name_en),status(w.task_domain,l),w.source_entity_id].join(" · ");
+
   const warehouseLabels = (ids:string[]) => ids.map(id => {
     const w = warehouses.find(w => w.id === id);
     return w ? warehouseName(w) : l("历史仓库","Historical site");
@@ -209,7 +229,9 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
   const actions:Record<string,string> = {
     resend:l("重新发送邀请","Resend invitation"), revoke:l("撤销邀请","Revoke invitation"),
     sessions:l("撤销全部会话","Revoke all sessions"), disable:l("紧急停用","Disable immediately"),
-    restore:l("恢复已停用账号","Restore disabled account"), offboard:l("离职归档","Archive departure"),
+    restore:l("恢复已停用账号","Restore disabled account"), offboard:work.length
+      ? l("发起离职交接","Start departure handover") : tickets.length
+      ? l("转派工单并归档","Reassign cases and archive") : l("离职归档","Archive departure"),
   };
   const available = pending ? ["resend", ...(latest?.status === "pending" ? ["revoke"] : [])] :
     (enabled ? ["sessions","disable","offboard"] : ["restore","offboard"]);
@@ -219,16 +241,16 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
       <Tag>{status(employee.employment_status,l)}</Tag>
       <Tag>{pending ? status("pending_activation",l) : enabled ? l("账号正常","Account enabled") : status(employee.user_status,l)}</Tag>
       {employee.offboarded_at && <span>{stamp(employee.offboarded_at)}</span>}
-      <button className="button sm" type="button" onClick={reload}>{l("刷新记录","Refresh history")}</button>
+      <button className="button sm" type="button" onClick={()=>{setAction("");setMessage("");reload();hub.refresh();}}>{l("刷新记录","Refresh history")}</button>
     </div>
     <p>{pending ? l("预授权","Preauthorized") : l("岗位记录","Role record")} · {roleNames(pending ? latest?.preassigned_roles || [] : employee.roles)}</p>
     <p>{l("仓库范围","Warehouse scope")} · {warehouseLabels(employee.allowed_warehouse_ids)}</p>
     {!archived && actor.id !== id && <div className="actions">
-      {available.map(k => <button key={k} type="button" className={"button sm" + (action === k ? " primary" : "")}
+      {available.filter(k=>k!=="offboard"||!awaiting).map(k => <button key={k} type="button" className={"button sm" + (action === k ? " primary" : "")}
         onClick={() => {setAction(k);setMessage("");}}>{actions[k]}</button>)}
     </div>}
-    {action && !archived && <Panel title={actions[action]} subtitle={employee.display_name + " · " + employee.work_email}>
-      <Form key={action} idempotent label={l("确认","Confirm") + " · " + actions[action]}
+    {action && !archived && !(action==="offboard" && awaiting) && <Panel title={actions[action]} subtitle={employee.display_name + " · " + employee.work_email}>
+      <Form key={action==="offboard" ? action+snapshot : action} idempotent disabled={refreshing} label={l("确认","Confirm") + " · " + actions[action]}
         secondaryActions={<button type="button" className="button" onClick={() => setAction("")}>{l("取消","Cancel")}</button>}
         run={async (f,key) => {
           const reason = text(f,"reason");
@@ -241,10 +263,18 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
             setMessage(l("已撤销会话：","Sessions revoked: ") + r.revoked_sessions_count);
           } else if (action === "offboard") {
             const r = await save(path + "/offboard", {
-              reason, handover_to_user_id:text(f,"delegate") || undefined,
-              handover_items:work.map(w => ({entity_type:"dispatch_work_item",entity_id:w.id})),
+              reason, handover_items:[
+                ...work.map(w=>({entity_type:"dispatch_work_item",entity_id:w.id,
+                  to_user_id:text(f,"delegate-"+w.id),expected_generation:w.execution_generation})),
+                ...tickets.map(k=>({entity_type:"tickets",entity_id:k.id,
+                  to_user_id:text(f,"ticket-"+k.id),revision:k.revision})),
+              ],
             },key);
-            setMessage(l("员工已归档。已发起交接，待接收：","Employee archived. Handovers awaiting acceptance: ") + r.handovers_created);
+            setMessage((r.departure_status==="handover_pending"
+              ? l(`还有 ${r.pending_acceptance} 项待接班，员工未归档。接班后请刷新并确认离职。`,
+                  `${r.pending_acceptance} pending acceptance. Not archived. Refresh and confirm departure after acceptance.`)
+              : l("员工已归档，原会话已撤销。","Departure archived. Previous sessions revoked.")) +
+              (r.cases_transferred ? l(` 工单已转派：${r.cases_transferred}。`,` Cases reassigned: ${r.cases_transferred}.`) : ""));
           } else {
             await save("/staff/users/" + id + "/status", {reason,status:action === "disable" ? "disabled" : "active"},key);
             setMessage(action === "disable" ? l("账号已停用，旧会话已撤销。未完成任务仍需交接。","Access suspended, sessions revoked. Open tasks still require handover.")
@@ -256,17 +286,27 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
         {action === "revoke" && <p>{l("当前邀请将立即失效。","The current link will stop working immediately.")}</p>}
         {action === "disable" && <p>{l("立即阻止登录，保留档案和未完成任务。","Block sign-in immediately without discarding tasks or history.")}</p>}
         {action === "offboard" && <>
-          {work.length > 0 && <Select name="delegate" label={l("未完成任务接手人","Delegate for open tasks")} choices={staff.filter(s =>
-            s.user_id !== id && s.user_status === "active" && s.employment_status === "active" && work.every(w => s.roles.includes(w.required_role)))
-            .map(s => ({id:s.user_id,label:s.display_name + " · " + (s.employee_no || s.work_email)}))}/>}
-          <label className="check"><input name="checked" type="checkbox" required/>{l("已核对工单、待审批、设备、实物与待传证据，确认办理离职并撤销访问。","I checked cases, approvals, devices, physical custody and pending uploads, and confirm departure and revocation.")}</label>
-          <p>{l("没有合资格接手人或任务已在交接时，先处理调度。需要立即止损请单独紧急停用。","If no eligible delegate is available or a handover is pending, resolve it in dispatch. For urgent cases, disable access separately.")}</p>
+          {work.map(w=><Select key={w.id} name={"delegate-"+w.id} label={l("任务接手人","Task delegate")+" · "+taskLabel(w)} choices={options(w,false)}/>)}
+          {tickets.map(k=><Select key={k.id} name={"ticket-"+k.id}
+            label={l("客服接手人","Case delegate")+" · "+k.public_no+" · "+status(k.state,l)} choices={options(k,true)}/>)}
+          {work.length>0 ? <>
+            <p>{l("工单立即转派，调度任务须由接手人在班次交接页核对并接班。本次不会归档或停用账号。","Cases transfer immediately. Dispatch requires the delegate to verify and accept on Shift Handover. This does not archive or disable access.")}</p>
+            <label className="check"><input name="checked" type="checkbox" required/>{l("已核对任务、仓库与接手人，确认发起交接。","I have checked the tasks, warehouses and delegates.")}</label>
+          </> :
+            <label className="check"><input name="checked" type="checkbox" required/>{l("已逐项核对工单、审批、预约、设备、钥匙、实物和待传证据，确认交接与数据安全，办理离职并撤销访问。","I checked cases, approvals, appointments, devices, keys, physical custody and pending uploads. I confirm handover, data security, departure and access revocation.")}</label>}
+          <p>{l("无合格接手人时，请先在对应工作台处理。需立即撤销访问请选择紧急停用。","If no eligible delegate is available, use the relevant workbench first. To revoke access now, disable immediately.")}</p>
         </>}
         {!pending && <label>{l("操作原因","Reason")}<textarea minLength={4} maxLength={500} name="reason" required/></label>}
       </Form>
     </Panel>}
-    {work.length > 0 && <Panel title={l("未完成的调度任务","Open dispatch tasks")} badge={<Link href="/admin/dispatch">{l("进入调度","Dispatch")}</Link>}>
-      {work.map(w => <p key={w.id}>{l(w.name_zh,w.name_en)} · {w.task_domain} · {w.source_entity_id} · {status(w.dispatch_status,l)} · {stamp(w.sla_due_at)}</p>)}
+    {work.length > 0 && <Panel title={l("未完成的调度任务","Open dispatch tasks")} badge={<Link href="/wh/shift-handover">{l("班次交接","Shift Handover")}</Link>}>
+      {awaiting && <p className="notice">{l("尚有交接未确认或撤销后无人接班，不能归档。请在班次交接页核对，未指派任务由主管重新分派后刷新。","Departure blocked by an outstanding handover or unassigned task. Review Shift Handover, have a supervisor reassign unclaimed work, then refresh.")}</p>}
+      {work.map(w => <p key={w.id}>{taskLabel(w)} · {status(w.dispatch_status==="queued"?"queued_task":w.dispatch_status,l)} · {stamp(w.sla_due_at)}
+        {w.handover_id && (w.incoming ? l(" · 待该员工接班"," · Awaiting this employee") : " → "+w.delegate_name)}</p>)}
+    </Panel>}
+    {tickets.length > 0 && <Panel title={l("未结客服工单","Open support cases")} badge={<Link href="/admin/tickets">{l("客服工作台","Support desk")}</Link>}>
+      {tickets.map(k=><p key={k.id}><Link href={"/admin/tickets/"+k.id}>{k.public_no}</Link> · {status(k.state,l)}
+        {k.warehouse_id && " · "+l(k.name_zh,k.name_en)} · {stamp(k.next_action_at)}</p>)}
     </Panel>}
     {latest && <Panel title={l("邀请与投递记录","Invitations and delivery")}>
       <Table headers={[l("签发人 · 时间","Issued by · time"),l("邀请","Invitation"),l("邮件","Email"),l("有效期至","Expires")]}
@@ -292,7 +332,8 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
       ])}/>
     </Panel>}
     {!!data.handovers.length && <Panel title={l("交接记录","Handover history")}>
-      {data.handovers.map((h:Row) => <p key={h.id}>{stamp(h.created_at)} · {h.previous_name} → {h.delegate_name} · {status(h.dispatch_status || h.status,l)} · {h.reason}</p>)}
+      {data.handovers.map((h:Row) => <p key={h.id}>{stamp(h.created_at)} · {h.previous_name} → {h.delegate_name} · {h.public_no || status(h.task_domain,l)} · {status(h.status,l)}
+        {h.decision_at && " · "+stamp(h.decision_at)} · {h.reason}</p>)}
     </Panel>}
   </>;
 }

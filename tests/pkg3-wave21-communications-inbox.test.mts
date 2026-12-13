@@ -298,7 +298,7 @@ test("Real Owner & Staff lifecycle events emit deduplicated notifications to sco
     {
       display_name: "Wave21 Staff",
       work_email: staffEmail,
-      roles: ["inspector"],
+      roles: ["inspector", "support"],
       allowed_warehouse_ids: [],
       locale: "zh-CN",
       expiry_hours: 24,
@@ -371,12 +371,16 @@ test("Real Owner & Staff lifecycle events emit deduplicated notifications to sco
     "POST",
     200,
   );
+  const assignedCase = await admin.fetch("/staff/support/tickets", {
+    assignee_id: invited.user_id, contact_email:"handover-w21@qcw.test",
+    subject:"Wave 21 support inquiry", body:"Private work to transfer",
+  }, "POST", 201);
   await admin.fetch(
     `/staff/admin/employees/${invited.user_id}/offboard`,
     {
       reason: "Wave 21 handover test",
       handover_to_user_id: staffSupportId,
-      handover_items: [{ entity_type: "tickets", entity_id: randomUUID() }],
+      handover_items: [{ entity_type: "tickets", entity_id: assignedCase.id, revision: 1 }],
     },
     "POST",
     200,
@@ -411,9 +415,10 @@ test("Real Owner & Staff lifecycle events emit deduplicated notifications to sco
   assert(empEvents.includes("staff.role_changed"));
   assert(empEvents.includes("staff.sessions_revoked"));
 
-  // Check handover delegate received staff.handover_assigned
+  // Check handover delegate received staff.handover_assigned and now really owns the case.
   const sup = new Client();
   await sup.loginWithMfa("support.w21@qcw.test");
+  assert.equal((await sup.fetch("/staff/support/tickets/"+assignedCase.id)).assignee_id,staffSupportId);
   const supInbox = await sup.fetch("/staff/me/notifications");
   assert(supInbox.notifications.some((n: { template: string }) => n.template === "staff.handover_assigned"));
 

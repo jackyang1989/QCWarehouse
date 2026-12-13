@@ -15,6 +15,23 @@ function inferTextLocale(text: string, hint?: string | null): EnabledLocale {
   return /[\u4e00-\u9fff]/.test(text) ? "zh-CN" : "en-US";
 }
 
+// Lock a proposed owner after the affected ticket rows (if any). Offboarding
+// locks in the same order, then rechecks the complete open set. Re-read grants
+// after the user lock: a role/status change may have finished while we waited.
+export async function activeTicketOwner(db: DB, userId: string | null) {
+  if (!userId) return null;
+  const account = (await db.query<{id:string; name:string}>(
+    `select u.id, coalesce(u.display_name,u.id::text) as name from users u
+      where u.id=$1 and u.status='active' for share of u`, [userId])).rows[0];
+  if (!account) return null;
+  const eligible = await db.query(
+    `select 1 from staff_roles r left join staff_profiles p on p.user_id=r.user_id
+       where r.user_id=$1 and r.role in ('support','super_admin')
+         and (p.user_id is null or (p.employment_status='active' and p.account_security_status='active'))
+       limit 1`, [userId]);
+  return eligible.rowCount ? account : null;
+}
+
 async function supportQueueRecipients(db: DB, assigneeId: string | null) {
   if (assigneeId) return [{ userId: assigneeId, kind: "staff" as const }];
   const { rows } = await db.query<{ user_id: string }>(
@@ -463,14 +480,13 @@ export async function writeStaffTicket(db:DB,actor:Actor,id:string,input:z.infer
   let resultId:string|null=null;
   if(input.kind==="claim") {
     guard(!assignee||assignee===actor.id,"CASE_ASSIGNED","This case is already assigned to another employee.");
+    guard(await activeTicketOwner(db,actor.id),"ASSIGNEE_INVALID","Only active support staff can claim a case.",422);
     if(assignee===actor.id)return {id,state,revision:k.revision};
     assignee=actor.id;
     await append(db,actor,id,"state_change","Assigned to current employee.");
   } else if(input.kind==="assign") {
     if(input.assignee_id) {
-      const target=(await db.query(`select u.id,coalesce(u.display_name,u.id::text) as name
-        from users u join staff_roles sr on sr.user_id=u.id
-        where u.id=$1 and u.status='active' and sr.role in ('support','super_admin') limit 1`,[input.assignee_id])).rows[0];
+      const target=await activeTicketOwner(db,input.assignee_id);
       guard(target,"ASSIGNEE_INVALID","Select an active support or admin employee.",422);
       assignee=target.id;
       await append(db,actor,id,"state_change",input.body?.trim()||`Assigned to ${target.name}.`);

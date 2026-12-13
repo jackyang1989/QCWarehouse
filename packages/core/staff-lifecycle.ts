@@ -6,6 +6,7 @@ import { passwordHash, requireStaffMfa } from "./auth";
 import { assertLastOwnerPreserved, STAFF_ROLES, type StaffRole } from "./authz-contract";
 import { seal, unseal } from "./crypto";
 import { computeEffectiveStaffPermissions } from "./rbac-admin";
+import { batchAssignStaffTickets } from "./support-center";
 import { initiateTaskHandover } from "./scheduling-dispatch";
 import { staffInvitationToken } from "./staff-invitation-link";
 import { emitActiveSuperAdminEvent, emitCommunicationEvent } from "./communications";
@@ -30,12 +31,15 @@ export const staffAcceptInviteSchema = z.object({
 
 export const staffOffboardSchema = z.object({
   reason: z.string().trim().min(4).max(500),
-  handover_to_user_id: z.uuid().optional(),
+  handover_to_user_id: z.uuid().toLowerCase().optional(),
   handover_items: z
     .array(
       z.object({
         entity_type: z.string().trim().min(1).max(60),
         entity_id: z.string().trim().min(1).max(120),
+        to_user_id: z.uuid().toLowerCase().optional(),
+        revision: z.number().int().positive().optional(),
+        expected_generation: z.number().int().positive().optional(),
       }),
     )
     .max(100)
@@ -519,6 +523,124 @@ export async function revokeAllStaffSessions(db: DB, actor: Actor, targetUserId:
   return { revoked_sessions_count: revoked.rowCount ?? 0 };
 }
 
+// Dispatch acceptance and case ownership have different authorities. A pending
+// incoming offer also blocks departure — the recipient still needs to decline it.
+const liveWorkWhere = `
+  (d.current_assignee_id=$1 and d.dispatch_status not in ('completed','cancelled'))
+  or exists (select 1 from task_handovers th where th.work_item_id=d.id
+       and th.status='pending_acceptance' and $1 in (th.from_user_id,th.to_user_id))
+  or (d.current_assignee_id is null and d.dispatch_status not in ('completed','cancelled')
+      and exists (select 1 from task_handovers cancelled where cancelled.work_item_id=d.id
+        and cancelled.from_user_id=$1 and cancelled.status='cancelled'
+        and cancelled.to_generation+1=d.execution_generation))`;
+const openCasesWhere = `k.assignee_id=$1 and k.state in ('open','waiting_customer','waiting_internal')`;
+const changed = "Open tasks or cases changed. Refresh and verify the handover before retrying.";
+type Departure = z.infer<typeof staffOffboardSchema>;
+
+async function lockDeparture(db: DB, target: string, people: string[]) {
+  // Same ordering as emergency disable, assignment and acceptance, including
+  // cross-transfers A→B and B→A. Never acquire a work-item key after its row.
+  for (const id of people) await lock(db, `staff-execution:${id}`);
+  const work = (await db.query<{id:string}>(
+    `select d.id from dispatch_work_items d where ${liveWorkWhere} order by d.id`,[target])).rows;
+  for (const w of work) await lock(db, `work-item:${w.id}`);
+  const workIds = work.map(w=>w.id);
+  await db.query("select id from dispatch_work_items where id=any($1::uuid[]) order by id for update",[workIds]);
+  const tickets = (await db.query<{id:string}>(
+    `select k.id from tickets k where ${openCasesWhere} order by k.id for update`,[target])).rows;
+  // SHARE on a ticket recipient conflicts with NO KEY UPDATE, but FK history
+  // references do not. Never wait for a new ticket row after locking users.
+  await db.query("select id from users where id=any($1::uuid[]) order by id for no key update",[people]);
+  const activeWork = (await db.query<{
+    id:string; execution_generation:number; dispatch_status:string; accepting:boolean; unassigned:boolean;
+  }>(`select d.id,d.execution_generation,d.dispatch_status,d.current_assignee_id is null as unassigned,
+           exists(select 1 from task_handovers h where h.work_item_id=d.id and h.status='pending_acceptance') as accepting
+         from dispatch_work_items d where ${liveWorkWhere} order by d.id`,[target])).rows;
+  const activeCases = (await db.query<{id:string; revision:number; warehouse_id:string|null}>(
+    `select k.id,k.revision,k.warehouse_id from tickets k where ${openCasesWhere} order by k.id`,[target])).rows;
+  guard(activeWork.every(w=>workIds.includes(w.id)) &&
+    activeCases.length === tickets.length && activeCases.every((k,i)=>k.id===tickets[i].id),
+    "HANDOVER_CHANGED", changed, 409);
+  return {activeWork, activeCases};
+}
+
+async function transferDuties(
+  db: DB, actor: Actor, target: string, input: Departure, duties: Awaited<ReturnType<typeof lockDeparture>>,
+) {
+  const {activeWork,activeCases} = duties;
+  const items = input.handover_items;
+  guard(!activeWork.some(w=>w.accepting || w.unassigned || w.dispatch_status==="handover_pending"),
+    "HANDOVER_PENDING", "Finish or cancel the existing dispatch handover first.", 409);
+  const groups = new Map<string, typeof items>();
+  for (const item of items) {
+    const delegate = item.to_user_id ?? input.handover_to_user_id;
+    guard(delegate, "HANDOVER_DELEGATE_REQUIRED", "Choose a delegate for each item.", 422);
+    guard(delegate!==target, "INVALID_HANDOVER_DELEGATE", "Cannot hand over items to the departing employee.", 422);
+    const group = groups.get(delegate) ?? [];
+    group.push(item);
+    groups.set(delegate,group);
+  }
+  const work = items.filter(i=>i.entity_type==="dispatch_work_item");
+  const tickets = items.filter(i=>i.entity_type==="tickets");
+  guard(work.length===activeWork.length && tickets.length===activeCases.length &&
+    activeWork.every(w=>work.some(i=>i.entity_id===w.id &&
+      (i.expected_generation===undefined || i.expected_generation===w.execution_generation))) &&
+    activeCases.every(k=>tickets.some(i=>i.entity_id===k.id && i.revision===k.revision)),
+    "HANDOVER_CHANGED",changed,409);
+
+  for (const [delegate,group] of groups) {
+    const person = (await db.query<{roles:string[]}>(
+      `select array(select role from staff_roles where user_id=u.id) roles from users u
+         left join staff_profiles p on p.user_id=u.id
+        where u.id=$1 and u.status='active' and
+          (p.user_id is null or (p.employment_status='active' and p.account_security_status='active'))`,[delegate])).rows[0];
+    guard(person?.roles.length, "INVALID_HANDOVER_DELEGATE", "Handover delegate must be an active staff account.", 409);
+    guard(group.every(i=>i.entity_type==="dispatch_work_item" || i.entity_type==="tickets"),
+      "HANDOVER_CHANGED",changed,409);
+    const ticketIds = group.filter(i=>i.entity_type==="tickets").map(i=>i.entity_id);
+    if (ticketIds.length) {
+      const effective = await computeEffectiveStaffPermissions(db,{id:delegate,roles:person.roles,kind:"staff",org:null});
+      guard(effective.permissions.includes("tickets.manage") &&
+        person.roles.some(r=>r==="support"||r==="super_admin"),
+        "ASSIGNEE_INVALID","Choose an active support employee or administrator.",422);
+      guard(!effective.warehouse_restricted || activeCases.every(k=>!ticketIds.includes(k.id) ||
+        k.warehouse_id===null || effective.allowed_warehouse_ids.includes(k.warehouse_id)),
+        "WAREHOUSE_SCOPE_DENIED", "Choose a delegate authorized for the case warehouse.", 403);
+      // This is the support desk's actual assignment transaction, not an HR
+      // label. Do not copy private departure reasons into customer case history.
+      for (let offset=0;offset<ticketIds.length;offset+=50) {
+        const batch = ticketIds.slice(offset,offset+50);
+        const result = await batchAssignStaffTickets(db,actor,{ticket_ids:batch,assignee_id:delegate});
+        guard(result.updated_ids.length===batch.length && !result.skipped_ids.length,"HANDOVER_CHANGED",changed,409);
+      }
+    }
+    let firstAssignment: string | undefined;
+    for (const item of group) {
+      const dispatch = item.entity_type==="dispatch_work_item";
+      const recordId=uuid();
+      if (!dispatch) firstAssignment ??= recordId;
+      const id = dispatch ? (await initiateTaskHandover(db,actor,item.entity_id,{
+        handover_type:"reassign", to_user_id:delegate, reason:"Staff handover", expected_generation:item.expected_generation,
+      })).handover.id : item.entity_id;
+      // Bind directly to this acceptance attempt; the same task and delegate
+      // can be requested again after cancellation. Never infer by timestamps.
+      await db.query(
+        `insert into staff_handovers(id,from_user_id,to_user_id,entity_type,entity_id,status,completed_at,reason,created_by)
+         values ($1,$2,$3,$4,$5,$6,case when $6='completed' then now() end,$7,$8)`,
+        [recordId,target,delegate,dispatch?"dispatch_handover":"tickets",id,dispatch?"pending":"completed",input.reason,actor.id]);
+    }
+    if (firstAssignment) {
+      await emitCommunicationEvent(db, {
+        sourceKind:"auto_event",eventType:"staff.handover_assigned",entityType:"staff_handovers",
+        entityId:firstAssignment,dedupeKey:`staff.handover_assigned:${firstAssignment}`,
+        metadata:{from_user_id:target,handover_count:ticketIds.length},createdBy:actor.id,
+        channels:["in_app"], recipients:[{userId:delegate,kind:"staff"}],
+      });
+    }
+  }
+  return {handovers_created:items.length, cases_transferred:tickets.length, pending_acceptance:work.length};
+}
+
 export async function offboardStaffAccount(
   db: DB,
   actor: Actor,
@@ -528,11 +650,11 @@ export async function offboardStaffAccount(
 ) {
   role(actor, "super_admin");
   await requireStaffMfa(db, actor, sessionHash, 15);
-  const targetUser = await one<{ id: string; status: string }>(
-    db,
-    "select id, status from users where id = $1 for update",
-    [targetUserId],
-  );
+  targetUserId = targetUserId.toLowerCase();
+  const people = [...new Set([targetUserId,...input.handover_items.map(i=>i.to_user_id ?? input.handover_to_user_id)
+    .filter((id):id is string=>!!id)])].sort();
+  const duties = await lockDeparture(db,targetUserId,people);
+  const targetUser = await one<{id:string; status:string}>(db,"select id,status from users where id=$1",[targetUserId]);
   const existingProfile = (
     await db.query<{ employment_status: string }>(
       "select employment_status from staff_profiles where user_id = $1 for update",
@@ -556,61 +678,27 @@ export async function offboardStaffAccount(
   }
   guard(targetUserId !== actor.id, "SELF_OFFBOARD_FORBIDDEN", "An administrator cannot offboard their own account.", 409);
 
-  // Normal archive is separate from immediate emergency disable. Re-read
-  // assignments under lock: a newly assigned task requires a fresh review.
-  const activeWork = (await db.query<{ id: string; dispatch_status: string }>(
-    `select id, dispatch_status from dispatch_work_items where current_assignee_id = $1
-       and dispatch_status not in ('completed','cancelled') order by id for update`, [targetUserId])).rows;
-  const selectedWork = input.handover_items.filter((item) => item.entity_type === "dispatch_work_item");
-  guard(activeWork.length === selectedWork.length &&
-    activeWork.every((work) => selectedWork.some((item) => item.entity_id === work.id)),
-    "HANDOVER_CHANGED", "Open tasks changed; review all handovers again before archiving.", 409);
-  let handoversCreated = 0;
-  if (input.handover_items.length > 0) {
-    guard(
-      Boolean(input.handover_to_user_id),
-      "HANDOVER_DELEGATE_REQUIRED",
-      "A handover delegate is required when handover items are provided.",
-      422,
-    );
+  const transferred = await transferDuties(db,actor,targetUserId,input,duties);
+  await db.query(
+    `update staff_handovers h set status=t.status, completed_at=case when t.status='accepted' then t.accepted_at end
+       from task_handovers t
+      where h.from_user_id=$1 and h.entity_type='dispatch_handover' and h.entity_id=t.id::text
+        and h.from_user_id=t.from_user_id and h.to_user_id=t.to_user_id and h.status='pending'
+        and t.accepted_at is not null and (t.status='cancelled' or (t.status='accepted' and t.accepted_by=t.to_user_id))`,[targetUserId]);
+  if (transferred.pending_acceptance) {
+    await audit(db,actor,"request_staff_handover","staff_profiles",targetUserId,{...transferred,reason:input.reason});
+    return {user_id:targetUserId,employment_status:existingProfile?.employment_status ?? "active",
+      departure_status:"handover_pending" as const,...transferred};
   }
-  if (input.handover_to_user_id) {
-    guard(
-      input.handover_to_user_id !== targetUserId,
-      "INVALID_HANDOVER_DELEGATE",
-      "Cannot hand over items to the departing employee.",
-      422,
-    );
-    const delegate = await one<{ status: string; is_active_staff: boolean }>(
-      db,
-      `select u.status,
-              (exists(select 1 from staff_roles where user_id = u.id)
-               or exists(select 1 from staff_profiles where user_id = u.id and employment_status = 'active')) as is_active_staff
-       from users u where u.id = $1`,
-      [input.handover_to_user_id],
-    );
-    guard(
-      delegate.status === "active" && delegate.is_active_staff,
-      "INVALID_HANDOVER_DELEGATE",
-      "Handover delegate must be an active staff account.",
-      409,
-    );
-    for (const item of input.handover_items) {
-      if (item.entity_type === "dispatch_work_item") {
-        // Reuse the operational handover: eligibility, shifts, leases, work
-        // generation, pending recipient acceptance, labor pauses and inbox.
-        await initiateTaskHandover(db, actor, item.entity_id, {
-          handover_type: "reassign", to_user_id: input.handover_to_user_id, reason: input.reason,
-        });
-      }
-      await db.query(
-        `insert into staff_handovers(id, from_user_id, to_user_id, entity_type, entity_id, status, reason, created_by)
-         values($1, $2, $3, $4, $5, 'pending', $6, $7)`,
-        [uuid(), targetUserId, input.handover_to_user_id, item.entity_type, item.entity_id, input.reason, actor.id],
-      );
-      handoversCreated += 1;
-    }
-  }
+  // A fresh final confirmation must see no unresolved authority. A queued
+  // request never substitutes for the designated operator's own acceptance.
+  const remaining = await db.query(
+    `select 1 from dispatch_work_items d where ${liveWorkWhere}
+     union all select 1 from tickets k where ${openCasesWhere}
+     union all select 1 from staff_handovers h where h.from_user_id=$1 and h.entity_type='dispatch_handover' and h.status='pending'
+     union all select 1 from task_execution_leases where holder_user_id=$1 and status='active' limit 1`,[targetUserId]);
+  guard(!remaining.rowCount,"HANDOVER_CHANGED",changed,409);
+  const handoversCreated = transferred.handovers_created;
 
   // Archive staff employment & revoke sessions; NEVER delete historical user/order/audit authorship (§86.4).
   await db.query(
@@ -646,20 +734,7 @@ export async function offboardStaffAccount(
     createdBy: actor.id,
     channels: ["in_app"],
   });
-  if (input.handover_to_user_id && handoversCreated > 0) {
-    await emitCommunicationEvent(db, {
-      sourceKind: "auto_event",
-      eventType: "staff.handover_assigned",
-      entityType: "staff_handovers",
-      entityId: targetUserId,
-      dedupeKey: `staff.handover_assigned:${targetUserId}:${input.handover_to_user_id}`,
-      metadata: { from_user_id: targetUserId, handover_count: handoversCreated },
-      createdBy: actor.id,
-      channels: ["in_app"],
-      recipients: [{ userId: input.handover_to_user_id, kind: "staff" }],
-    });
-  }
-  return { user_id: targetUserId, employment_status: "offboarded" as const, handovers_created: handoversCreated };
+  return {user_id:targetUserId, employment_status:"offboarded" as const, departure_status:"offboarded" as const, ...transferred};
 }
 
 // Profile-less staff predate onboarding. Do not silently hide them, treat a
@@ -671,6 +746,9 @@ const staffProfilesSql = `
          coalesce(sp.account_security_status, u.status) as account_security_status,
          coalesce(sp.preferred_locale, u.locale) as preferred_locale, sp.default_warehouse_id,
          coalesce(sp.allowed_warehouse_ids, '{}'::text[]) as allowed_warehouse_ids,
+         coalesce((select jsonb_agg(a.warehouse_scope) from staff_custom_role_assignments a
+           join rbac_roles r on r.id=a.role_id where a.user_id=u.id and r.status='active'
+             and cardinality(a.warehouse_scope)>0),'[]'::jsonb) as custom_warehouse_scopes,
          sp.mfa_enrolled_at, greatest(sp.last_login_at, (select max(created_at) from sessions where user_id=u.id and kind='staff')) as last_login_at,
          coalesce(sp.offboarded_at, archived.at) as offboarded_at,
          array(select sr.role from staff_roles sr where sr.user_id = u.id order by sr.role) as roles,
@@ -719,19 +797,31 @@ export async function getStaffDetail(db: Pick<DB, "query">, actor: Actor, userId
                            where notification_id=n.id order by attempt desc limit 1) d on true
       where i.user_id=$1 order by i.created_at desc limit 20`, [userId])).rows;
   const handovers = (await db.query(
-    `select h.id, h.from_user_id, h.to_user_id, h.entity_type, h.entity_id, h.status, h.reason, h.created_at,
-            f.display_name as previous_name, t.display_name as delegate_name, th.status as dispatch_status
+    `select h.id, h.from_user_id, h.to_user_id, h.entity_type, h.entity_id, h.reason, h.created_at,
+            f.display_name as previous_name, t.display_name as delegate_name, th.status as dispatch_status,
+            th.work_item_id, th.accepted_at as decision_at, k.public_no, d.task_domain,
+            case when h.entity_type='dispatch_handover' then coalesce(th.status,'unknown') else h.status end as status
        from staff_handovers h join users f on f.id=h.from_user_id join users t on t.id=h.to_user_id
-       left join lateral (select status from task_handovers where work_item_id::text=h.entity_id
-         and from_user_id=h.from_user_id and to_user_id=h.to_user_id and created_at=h.created_at
-         order by created_at desc limit 1) th on h.entity_type='dispatch_work_item'
-      where h.from_user_id=$1 or h.to_user_id=$1 order by h.created_at desc limit 20`, [userId])).rows;
+       left join task_handovers th on h.entity_type='dispatch_handover' and th.id::text=h.entity_id
+          and th.from_user_id=h.from_user_id and th.to_user_id=h.to_user_id
+          and (th.status='pending_acceptance' or (th.accepted_at is not null and (th.status='cancelled' or th.accepted_by=th.to_user_id)))
+       left join dispatch_work_items d on d.id=th.work_item_id
+       left join tickets k on h.entity_type='tickets' and k.id::text=h.entity_id
+      where h.from_user_id=$1 or h.to_user_id=$1 order by h.created_at desc,h.id limit 20`, [userId])).rows;
   const open_work = (await db.query(
-    `select d.id, d.task_domain, d.source_entity_id, d.dispatch_status, d.required_role,
-            d.required_skill_code, d.sla_due_at, w.name_zh, w.name_en, w.warehouse_code
+    `select d.id, d.task_domain, d.source_entity_id, d.dispatch_status, d.required_role, d.warehouse_id, d.execution_generation,
+            d.required_skill_code, d.sla_due_at, w.name_zh, w.name_en, w.warehouse_code,
+            th.id as handover_id, th.to_user_id=$1 as incoming, u.display_name as delegate_name,
+            d.current_assignee_id is null as unassigned
        from dispatch_work_items d join warehouses w on w.id=d.warehouse_id
-      where d.current_assignee_id=$1 and d.dispatch_status not in ('completed','cancelled')
-      order by d.sla_due_at nulls last,d.id`, [userId])).rows;
+       left join task_handovers th on th.work_item_id=d.id and th.status='pending_acceptance'
+       left join users u on u.id=th.to_user_id
+      where ${liveWorkWhere} order by d.sla_due_at nulls last,d.id`, [userId])).rows;
+  // No subject, conversation, order, contact or customer identity on HR surfaces.
+  const open_tickets = (await db.query(
+    `select k.id,k.public_no,k.state,k.revision,k.next_action_at,k.warehouse_id,w.name_zh,w.name_en,w.warehouse_code
+       from tickets k left join warehouses w on w.id=k.warehouse_id
+      where ${openCasesWhere} order by k.next_action_at nulls last,k.id`,[userId])).rows;
   const sessions = (await db.query(
     `select s.created_at, s.expires_at, s.revoked_at, s.mfa_at,
             s.revoked_at is null and s.expires_at>now() and s.auth_version=u.auth_version and u.status='active' as active
@@ -739,5 +829,5 @@ export async function getStaffDetail(db: Pick<DB, "query">, actor: Actor, userId
       where s.user_id=$1 and s.kind='staff' order by s.created_at desc limit 10`, [userId])).rows;
   const effective = profile.user_status === "active" && profile.employment_status === "active"
     ? await computeEffectiveStaffPermissions(db, { id: userId, kind: "staff", roles: profile.roles, org: null }) : null;
-  return { profile, invitations, handovers, open_work, sessions, effective };
+  return { profile, invitations, handovers, open_work, open_tickets, sessions, effective };
 }
