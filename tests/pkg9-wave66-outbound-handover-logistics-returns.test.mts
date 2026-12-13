@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import sharp from "sharp";
-import "./pickup-custody-ui.test.mts";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
