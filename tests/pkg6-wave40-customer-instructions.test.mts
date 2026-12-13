@@ -1490,3 +1490,117 @@ test("T40-4: Legacy ticket compatibility, RBAC boundaries, portal routes & bilin
     assert(enMsg && zhMsg && enMsg !== zhMsg, `Missing bilingual message for ${code}`);
   }
 });
+
+test("UX-C04: converted cart charts can be revised and clarified without changing the purchased version or another group", async () => {
+  const reviewer = new Client();
+  await reviewer.loginWithMfa("reviewer@qcw.test", "staff");
+  for (const seed of ["knowledge", "measurement-templates", "pricing"]) {
+    await adminClient.fetch(`/staff/admin/${seed}/seed-init`, {});
+  }
+  const cap = await adminClient.fetch("/staff/admin/capabilities", { code:"measurement_tool", method:"calibrated_tape_ruler" });
+  await reviewer.fetch(`/staff/admin/capabilities/${cap.body.id}/approve`, {});
+  for (const [endpoint, field] of [
+    ["knowledge/entities/inspection_module", "items"], ["measurement-templates", "templates"],
+    ["knowledge/entities/product_type", "items"],
+  ]) {
+    const { body } = await adminClient.fetch("/staff/admin/" + endpoint);
+    const ids = body[field].filter((r: {category_slug: string}) =>
+      !endpoint.endsWith("product_type") || r.category_slug === "apparel").map((r: {id: string}) => r.id);
+    await reviewer.fetch(`/staff/admin/${endpoint}/batch-publish`, {
+      ids, ...(field === "items" ? { public_sellable: true } : {}), note: "Customer clarification test catalog",
+    });
+  }
+  const books = (await adminClient.fetch("/staff/admin/pricing/books")).body.books;
+  const book = books.find((b: {code: string}) => b.code === "apparel_modular_usd");
+  await adminClient.fetch(`/staff/admin/pricing/books/${book.id}/submit`, {note:"Test price book"});
+  await reviewer.fetch(`/staff/admin/pricing/books/${book.id}/publish`, {note:"Approve test price book"});
+  const catalog = (await clientA.fetch("/me/commerce/catalog")).body;
+  const shirt = catalog.product_types.find((pt: {code: string}) => pt.code === "t_shirt");
+  const cart = (await clientA.fetch("/me/commerce/carts", {}, "POST", 201)).body.cart;
+  const addGroup = async (label: string) => (await clientA.fetch(`/me/commerce/carts/${cart.id}/service-groups`, {
+    service_type: "inspection", catalog_product_type_id: shirt.id, group_label: label, expected_inbound_qty: 2,
+    purchased_base_inspection_qty: 2, preset:"custom", optional_sku_ref:label,
+    module_coverages:[{module_code:"M02", coverage_qty:2, overlap_mode:"allow_overlap",
+      unit_cents:0,subtotal_cents:0, pricing_snapshot:{option_code:"points_3"}}],
+  }, "POST", 201)).body.service_group.id;
+  const group = await addGroup("C04-A"), other = await addGroup("C04-B");
+  const chest = { size_label:"M", point_code:"chest_half", point_label:"Chest width", circumference_mode:"flat_half",
+    unit:"cm", target_value:52, tolerance_plus:1, tolerance_minus:1, human_verified:true };
+  const sleeve = {...chest, point_code:"sleeve", point_label:"Sleeve", circumference_mode:"linear"};
+  const chart = async (service_group_id:string) => {
+    const { body: { spec } } = await clientA.fetch("/me/size-charts", {
+      service_group_id, source_kind:"manual", title:"C04 size chart", rows:[chest, {...chest, size_label:"L"}, sleeve],
+    }, "POST", 201);
+    return (await clientA.fetch(`/me/size-charts/${spec.id}/confirm`, {})).body.spec;
+  };
+  const v1 = await chart(group), neighbor = await chart(other);
+  assert.equal(v1.order_id, null);
+  assert.equal(process.env.QCW_DEMO, "1");
+  const {body: pay} = await clientA.fetch(`/cart/${cart.id}/pay`, {channel:"stripe", confirm_price_change:true,
+    acknowledgements:{terms_accepted:true,scope_limitations_accepted:true,storage_policy_accepted:true,no_aql_certification_accepted:true}});
+  await clientA.fetch(`/checkout/demo/${pay.attempt_id}`, {});
+  const orderId = pay.order_id;
+  const order = (await clientA.fetch("/orders/" + orderId)).body;
+  const line = order.lines.find((r: any) => r.options.service_group_id === group);
+  assert.equal(line.options.measurement_spec_version_id, v1.id);
+  const chartList = `/me/size-charts?order_id=${orderId}&status=confirmed`;
+  const listed = (await clientA.fetch(chartList)).body.specs;
+  assert.equal(listed.find((r: any) => r.id === v1.id).order_id, orderId);
+  assert.deepEqual((await clientB.fetch(chartList)).body.specs, []);
+  const path = `/orders/${orderId}/inspection-instructions`;
+  const request = {body:"Check the size chart for this group.", category:"spec_correction",
+    target_scope_type:"service_group", service_group_id:group};
+  await clientA.fetch(path, {...request, measurement_spec_version_id:neighbor.id}, "POST", 404);
+  const different = await createPaidOrderFixture("Different order, same customer");
+  await clientA.fetch(`/orders/${different.orderId}/inspection-instructions`, {
+    body:"This chart belongs to another order.", measurement_spec_version_id:v1.id,
+  }, "POST", 404);
+  await clientA.fetch("/me/size-charts", {order_id:different.orderId, service_group_id:group, source_kind:"manual",
+    rows:[chest]}, "POST", 409);
+  const { body: submitted } = await clientA.fetch(path, {...request, measurement_spec_version_id:v1.id}, "POST", 201);
+  const instruction = submitted.instruction_id;
+  await supportClient.fetch(`/staff/instructions/${instruction}/clarification`, {
+    reasons:["measurement_basis_unclear"], prompt_en:"Please submit the corrected size chart.",
+  });
+  const pending = await instructionCard(clientA,orderId,instruction);
+  const {body:{spec:revision}} = await clientA.fetch(`/me/size-charts/${v1.id}/revise`, {}, "POST", 201);
+  await clientA.fetch(`/me/size-charts/${revision.id}`, {
+    rows:[{...chest, size_label:"L"}, {...chest, target_value:54}],
+  }, "PATCH");
+  const v2 = (await clientA.fetch(`/me/size-charts/${revision.id}/confirm`, {})).body.spec;
+  assert.equal(v2.version_no, 2);
+  const prior = (await clientA.fetch(`/me/size-charts/${v1.id}`)).body.spec;
+  assert.equal(prior.spec_sha256, v1.spec_sha256);
+  assert.equal(prior.status, "confirmed");
+  assert.equal(prior.order_id, null);
+  assert.equal((await pool.query("select active_measurement_spec_version_id from commerce_service_groups where id=$1",
+    [group])).rows[0].active_measurement_spec_version_id, v1.id);
+  const reply = {expected_revision:pending.revision, response_text:"Chest 54 cm, without sleeve."};
+  const clarify = `/me/instructions/${instruction}/clarify`;
+  await clientA.fetch(clarify, {...reply, measurement_spec_version_id:neighbor.id}, "POST", 404);
+  assert.deepEqual(await instructionActions(clientA,instruction), ["instruction_clarification"]);
+  const payload = {...reply, measurement_spec_version_id:v2.id};
+  const key = randomUUID();
+  const result = await clientA.fetch(clarify, payload, "POST", 200, key);
+  assert.deepEqual((await clientA.fetch(clarify, payload, "POST", 200, key)).body,result.body);
+  assert.deepEqual(await instructionActions(clientA,instruction), []);
+  const final = await instructionCard(clientA,orderId,instruction);
+  assert.equal(final.status, "requested");
+  assert.equal(final.measurement_spec_version_id,v2.id);
+  assert.equal(final.previous_measurement_spec_version_id,v1.id);
+  const changes = final.spec_diff_summary.changed_points;
+  assert.deepEqual(changes.map((r:any) => [r.change,r.point]), [["modified","chest_half"],["removed","sleeve"]]);
+  assert.equal(changes[0].previous.target_value,52);
+  assert.equal(changes[0].next.target_value,54);
+  assert.equal(changes[0].next.size_label,"M");
+  const moduleTarget = {body:"Measure the requested points",target_scope_type:"module",order_line_id:line.id};
+  await clientA.fetch(path, {...moduleTarget, target_module_code:"M10"}, "POST", 422);
+  const moduleRequest = await clientA.fetch(path, {...moduleTarget, target_module_code:"M02"}, "POST", 201);
+  assert.equal((await instructionCard(clientA,orderId,moduleRequest.body.instruction_id)).target_module_code,"M02");
+  const historyCopy = (await clientA.fetch("/me/size-charts", {
+    order_id:different.orderId, source_kind:"history_reuse", reuse_spec_version_id:v2.id,
+  }, "POST", 201)).body.spec;
+  await clientA.fetch(`/me/size-charts/${historyCopy.id}/confirm`, {});
+  await clientA.fetch(`/orders/${different.orderId}/inspection-instructions`,
+    {body:"Use my explicitly confirmed copy", measurement_spec_version_id:historyCopy.id}, "POST", 201);
+});

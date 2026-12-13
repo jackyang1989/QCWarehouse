@@ -3,32 +3,77 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useLocale } from "./i18n-client";
-import { confirmedInstructionSpecs, instructionChargeIsOpen } from "./order-action-targets";
+import { CustomerSizeChartPanel } from "./customer-size-chart-panel";
+import { instructionModules } from "../packages/core/instruction-scope";
+import { confirmedInstructionSpecs, instructionChargeIsOpen, instructionTarget, linesForInstruction } from "./order-action-targets";
 import { Action, ErrorBlock, Panel, request, Tag, useLoad, type Row } from "./ui";
 
-const CATEGORY_LABELS: Record<string, string> = {
-  general_note: "General inspection note (No cost/scope change)",
-  material_supplement: "Additional reference / size chart / attachments",
-  spec_correction: "Specification / tolerance correction",
-  paid_scope_change: "Paid scope / quantity / module change",
-  benchmark_change: "Golden sample / comparison benchmark change",
-  platform_correction: "Platform correction / post-publish review",
+type Labels=Record<string,[string,string]>;
+const CATEGORY_LABELS: Labels = {
+  general_note: ["General inspection note (no cost or scope change)", "一般质检备注（不变更费用和范围）"],
+  material_supplement: ["Additional references, size charts or attachments", "补充参考资料、尺码表或附件"],
+  spec_correction: ["Specification or tolerance correction", "规格或公差更正"],
+  paid_scope_change: ["Paid scope, quantity or module change", "付费变更范围、数量或模块"],
+  benchmark_change: ["Reference sample or comparison benchmark change", "留样或对比基准变更"],
+  platform_correction: ["Platform correction or post-publication review", "平台更正或报告发布后复核"],
+};
+const SCOPE_LABELS:Labels={
+  order:["Whole order","整张订单"],order_line:["Order line","订单行"],service_group:["Service group","服务组"],
+  expected_item:["Physical item or position","具体实物或样品位置"],comparison_group:["Comparison group or benchmark","对比组或基准"],
+  module:["Inspection module","质检模块"],
+};
+const LABELS:Labels={
+  ...SCOPE_LABELS,...CATEGORY_LABELS,
+  requested:["Submitted","已提交"],clarification:["Clarification needed","待补充说明"],assessed:["Assessed","已评估"],
+  awaiting_acceptance:["Awaiting authorization","待授权"],awaiting_payment:["Payment due","待付款"],approved:["Approved","已批准"],
+  applied:["Applied","已应用"],rejected:["Rejected","已驳回"],cancelled:["Cancelled","已取消"],
+  declined:["Declined","已拒绝"],superseded:["Replaced","已被替换"],expired:["Expired","已过期"],
+  pre_inspection:["Before inspection","质检前"],inspection_started:["In progress","质检中"],
+  qa_submitted:["Submitted for review","已提交复核"],report_published:["Report published","报告已发布"],
+  same_locale:["Not needed","无需翻译"],pending:["Pending","处理中"],manual_required:["Manual review needed","待人工核对"],
+  translated:["Translated","已翻译"],confirmed:["Confirmed","已确认"],failed:["Failed","未成功"],none:["None","无"],
+  in_place_pre_inspection:["Before inspection","检前更新"],in_progress_append_only:["Added during inspection","检中追加"],
+  retest_attempt_required:["Retest required","需复测"],post_publish_revision_pending:["Revision pending","待修订"],
+  missing_measurement_location:["Measurement location needed","请明确测量位置"],
+  measurement_basis_unclear:["Clarify the measurement basis","请明确测量口径"],
+  missing_tolerance:["Missing tolerance","缺少公差"],missing_spec:["Specification needed","缺少规格"],
+  missing_size_chart:["Size chart needed","缺少尺码表"],unclear_scope:["Unclear scope","范围待明确"],
+  added:["Added","新增"],modified:["Changed","修改"],removed:["Removed","删除"],
+  garment_flat:["Garment flat","成衣平铺"],garment_full_circumference:["Garment circumference","成衣整围"],
+  body_size_reference:["Body reference","人体参考"],record_actual_only:["Actual only","仅记录实测值"],
+  spec_with_tolerance:["Spec with tolerance","标准值及公差"],cm:["cm","厘米"],inch:["inch","英寸"],
 };
 
 export function CustomerOrderInstructionsPanel({
   orderId,
   orderState,
+  lines,
+  items,
   onChanged,
 }: {
   orderId: string;
   orderState: string;
+  lines: Row[];
+  items: Row[];
   onChanged?: () => void;
 }) {
   const {locale}=useLocale();
   const copy=(en:string,zh:string)=>locale==="zh-CN"?zh:en;
+  const label=(key:unknown)=>LABELS[String(key)]?.[locale==="zh-CN"?1:0]??copy("Under review","待核对");
+  const lineLabel=(line:Row)=>[
+    copy("Line ","订单行 ")+(lines.indexOf(line)+1),
+    line.attributes?.group_label,
+    typeof line.title==="string"?line.title:locale==="zh-CN"?line.title?.zh??line.title?.en:line.title?.en??line.title?.zh,
+    line.sku_code,
+  ].filter(Boolean).join(" · ");
+  const itemLabel=(item:Row)=>[copy("Position ","位置 ")+item.position,item.code,item.declared_fields?.sample_code,
+    item.declared_fields?.sku_code,item.declared_fields?.size_label,item.declared_fields?.color_declared].filter(Boolean).join(" · ");
   const listLoad = useLoad(`/orders/${orderId}/inspection-instructions`);
   const [category, setCategory] = useState("general_note");
   const [targetScope, setTargetScope] = useState("order");
+  const [selectedLine,setSelectedLine]=useState("");
+  const [selectedItem,setSelectedItem]=useState("");
+  const [selectedModule,setSelectedModule]=useState("");
   const [targetSkuRef, setTargetSkuRef] = useState("");
   const [specVersionId, setSpecVersionId] = useState("");
   const [objectiveOnly, setObjectiveOnly] = useState(false);
@@ -52,8 +97,27 @@ export function CustomerOrderInstructionsPanel({
   const [checkoutInfo, setCheckoutInfo] = useState<Row | null>(null);
   const [specMap,setSpecMap]=useState<Record<string,string>>({});
   const instructions:Row[]=!listLoad.error&&Array.isArray(listLoad.data?.instructions)?listLoad.data.instructions:[];
-  const needsSpec=instructions.some(i=>i.status==="clarification");
+  const eligibleLines=linesForInstruction(lines,items,targetScope);
+  const line=eligibleLines.find(l=>l.id===selectedLine);
+  const groupId=line?.options?.service_group_id;
+  const eligibleItems=items.filter(item=>item.id&&item.in_scope===true&&
+    (targetScope==="order"||item.order_line_id===line?.id));
+  const skuRefs=[...new Set<string>(eligibleItems.filter(item=>!selectedItem||item.id===selectedItem)
+    .map(item=>item.declared_fields?.sku_code?.trim()).filter(Boolean))];
+  const target=instructionTarget(lines,items,{
+    target_scope_type:targetScope,...(selectedLine?{order_line_id:selectedLine}:{}),
+    ...(selectedItem?{expected_item_id:selectedItem}:{}),...(selectedModule?{target_module_code:selectedModule}:{}),
+    ...(targetScope==="service_group"&&groupId?{service_group_id:groupId}:{}),
+    ...(targetSkuRef?{target_sku_ref:targetSkuRef}:{}),
+  });
+  function changeLine(id:string) {
+    setSelectedLine(id);setSelectedItem("");setSelectedModule("");setTargetSkuRef("");setSpecVersionId("");
+  }
+  const needsSpec=!["draft","closed","cancelled"].includes(orderState);
   const specs=useLoad(needsSpec?`/me/size-charts?order_id=${orderId}&status=confirmed`:null);
+  const selectableSpecs=target&&!specs.error?confirmedInstructionSpecs(specs.data?.specs,orderId,
+    {...target,service_group_id:groupId}):[];
+  const staleSpec=!!specVersionId&&!selectableSpecs.some(s=>s.id===specVersionId);
   const {data:current,reload}=listLoad;
   useEffect(()=>{
     const id=location.hash.slice(1);
@@ -76,6 +140,20 @@ export function CustomerOrderInstructionsPanel({
 
   if (["draft", "closed", "cancelled"].includes(orderState)) return null;
 
+  function chartEditor(group:string|undefined,scopeLabel:string) {
+    return <CustomerSizeChartPanel key={orderId+":"+(group??"order")} locale={locale} serviceGroupId={group}
+      groupLabel={scopeLabel} orderId={orderId} activeSpec={null} purchaseMaterialsCount={0} onUpdated={specs.reload}/>;
+  }
+
+  function pointText(row?:Row) {
+    if(!row) return "—";
+    const value=row.target_value??row.target;
+    return [row.sku_ref,row.size_label,row.item_index!=null?"#"+row.item_index:null,
+      row.point_label??row.label_en??row.point_code??row.pom_code,
+      value==null?label("record_actual_only"):[value,row.unit].filter(Boolean).join(" "),
+      row.tolerance_plus!=null||row.tolerance_minus!=null?"+"+(row.tolerance_plus??"—")+"/−"+(row.tolerance_minus??"—"):null,
+    ].filter(Boolean).join(" · ");
+  }
   function getAckState(instrId: string) {
     return (
       ackMap[instrId] ?? {
@@ -116,7 +194,16 @@ export function CustomerOrderInstructionsPanel({
           {instructions.map((instr: Row) => {
             const key=`${instr.id}:${instr.version}:${instr.revision}`;
             const ack = getAckState(key);
-            const confirmed=specs.error?[]:confirmedInstructionSpecs(specs.data?.specs,orderId,instr);
+            const instrLine=lines.find(l=>l.id===instr.order_line_id);
+            const instrItem=items.find(item=>item.id===instr.expected_item_id&&item.order_line_id===instrLine?.id);
+            const instrGroup=instr.service_group_id??instrLine?.options?.service_group_id;
+            const confirmed=specs.error?[]:confirmedInstructionSpecs(specs.data?.specs,orderId,{...instr,service_group_id:instrGroup});
+            const diff=instr.spec_diff_summary;
+            const attachedSpec=confirmed.find(s=>s.id===instr.measurement_spec_version_id);
+            const adjustments: [string,Row][]=[
+              [copy("Unit","单位"),diff?.unit_changed],[copy("Measurement basis","测量口径"),diff?.basis_changed],
+              [copy("Evaluation","判定模式"),diff?.evaluation_mode_changed],
+            ];
             const checkout=checkoutInfo?.key===key&&checkoutInfo?.charge===instr.supplemental_charge_item_id?checkoutInfo:null;
             const appliedFlag = Boolean(instr.applied_at) || instr.status === "applied";
             return (
@@ -125,14 +212,14 @@ export function CustomerOrderInstructionsPanel({
                   <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                     <span className="code">{String(instr.public_no)}</span>
                     <Tag tone={instr.status === "approved" || appliedFlag ? "green" : instr.status === "rejected" || instr.status === "cancelled" ? "gray" : "blue"}>
-                      {String(instr.status)}
+                      {label(instr.status)}
                     </Tag>
                     {instr.status === "approved" && !appliedFlag && (
                       <Tag tone="blue">{copy("Approved · Pending Task Binding (Not Applied Yet)","已批准，待关联任务（尚未执行）")}</Tag>
                     )}
                     {appliedFlag && <Tag tone="green">{copy("Applied to Warehouse Tasks","已应用至仓库任务")}</Tag>}
-                    <Tag tone="gray">{CATEGORY_LABELS[String(instr.category)] ?? String(instr.category)}</Tag>
-                    <Tag tone="gray">Stage: {String(instr.execution_stage_at_assessment)}</Tag>
+                    <Tag tone="gray">{label(instr.category)}</Tag>
+                    <Tag tone="gray">{copy("Stage: ","阶段：")}{label(instr.execution_stage_at_assessment)}</Tag>
                   </div>
                   <span className="small muted">
                     v{String(instr.version)} · r{String(instr.revision)}
@@ -141,17 +228,31 @@ export function CustomerOrderInstructionsPanel({
 
                 <p style={{ marginTop: 8 }}>{String(instr.original_text)}</p>
                 <p className="small muted">
-                  Target: <strong>{String(instr.target_scope_type)}</strong>
+                  {copy("Target: ","范围：")}<strong>{label(instr.target_scope_type)}</strong>
+                  {instrLine&&" · "+lineLabel(instrLine)}
+                  {instrItem&&" · "+itemLabel(instrItem)}
+                  {instr.target_module_code&&" · "+instr.target_module_code}
                   {instr.target_sku_ref ? ` · SKU: ${String(instr.target_sku_ref)}` : ""}
-                  {" · "}Translation ({String(instr.staff_translation_locale ?? "zh-CN")}):{" "}
-                  <strong>{String(instr.staff_translation_status)}</strong>
+                  {" · "}{copy("Translation","翻译")} ({String(instr.staff_translation_locale ?? "zh-CN")}):{" "}
+                  <strong>{label(instr.staff_translation_status)}</strong>
                 </p>
+
+                {diff?.next_version_no!=null&&<div className="small" style={{overflowWrap:"anywhere"}}>
+                  <strong>{copy("Measurement chart","尺码表")} · {attachedSpec?.title??diff.spec_code??""}{" "}
+                    {diff.previous_version_no!=null&&"v"+diff.previous_version_no+" → "}v{diff.next_version_no}</strong>
+                  {adjustments.map(([name,change])=>change&&<p key={name}>{name}：{label(change.from)} → {label(change.to)}</p>)}
+                  {Array.isArray(diff.changed_points)&&diff.changed_points.length>0&&<ul>
+                    {diff.changed_points.map((point:Row,index:number)=><li key={index}>
+                      {point.change&&label(point.change)+" · "}{pointText(point.previous)} → {pointText(point.next)}
+                    </li>)}
+                  </ul>}
+                </div>}
 
                 {instr.ticket_id && (
                   <p className="small muted">
-                    Linked Case:{" "}
+                    {copy("Linked case: ","关联工单：")}
                     <Link className="code" href={`/support/cases/${String(instr.ticket_id)}`}>
-                      {String(instr.ticket_public_no ?? instr.ticket_id)}
+                      {instr.ticket_public_no??copy("View case","查看工单")}
                     </Link>
                   </p>
                 )}
@@ -159,19 +260,19 @@ export function CustomerOrderInstructionsPanel({
                 {appliedFlag && Array.isArray(instr.task_bindings) && instr.task_bindings.length > 0 && (
                   <div className="card" style={{ padding: 8, marginTop: 8 }}>
                     <strong className="small">
-                      Bound Warehouse Tasks ({instr.task_bindings.length})
+                      {copy("Bound warehouse tasks","已关联仓库任务")} ({instr.task_bindings.length})
                     </strong>
                     <div style={{ display: "grid", gap: 4, marginTop: 4 }}>
-                      {(instr.task_bindings as Array<Record<string, unknown>>).map((tb) => (
+                      {(instr.task_bindings as Array<Record<string, unknown>>).map((tb,index) => (
                         <div key={String(tb.id)} className="small muted code">
-                          {tb.item_code ? String(tb.item_code) : String(tb.task_id).slice(0, 8)} ·{" "}
-                          {String(tb.binding_mode)} · task rev {String(tb.task_revision_before)} →{" "}
+                          {tb.item_code ? String(tb.item_code) : copy("Task ","任务 ")+(index+1)} ·{" "}
+                          {label(tb.binding_mode)} · {copy("Task version","任务版本")} {String(tb.task_revision_before)} →{" "}
                           {String(tb.task_revision_after)}
                           {tb.binding_mode === "post_publish_revision_pending"
-                            ? " · Pending Post-Publish Revision"
+                            ? copy(" · Pending post-publication revision"," · 待发布后修订")
                             : tb.acknowledged_at
-                              ? " · Inspector Acknowledged"
-                              : " · Ready for Warehouse Execution"}
+                              ? copy(" · Inspector acknowledged"," · 质检员已确认")
+                              : copy(" · Ready for warehouse execution"," · 待仓库执行")}
                         </div>
                       ))}
                     </div>
@@ -183,12 +284,12 @@ export function CustomerOrderInstructionsPanel({
                     <strong>{copy("Clarification Requested by Support","客服请您补充说明")}</strong>
                     <p className="small">{String((locale==="zh-CN"?instr.clarification_prompt_zh:instr.clarification_prompt_en)??instr.clarification_prompt_en??instr.clarification_prompt_zh??"")}</p>
                     {Array.isArray(instr.clarification_reasons) && instr.clarification_reasons.length > 0 && (
-                      <p className="small muted">Reasons: {instr.clarification_reasons.join(", ")}</p>
+                      <p className="small muted">{copy("Reasons: ","原因：")}{instr.clarification_reasons.map((r:string)=>Object.hasOwn(LABELS,r)?label(r):r).join(", ")}</p>
                     )}
                     <label>
                       {copy("Your Clarification Response","补充说明")}
                       <textarea
-                        rows={2}
+                        rows={2} minLength={2} maxLength={2000}
                         value={clarifyMap[key] ?? ""}
                         onChange={(e) => setClarifyMap((p) => ({ ...p, [key]: e.target.value }))}
                       />
@@ -200,18 +301,20 @@ export function CustomerOrderInstructionsPanel({
                         {confirmed.map(spec=><option key={spec.id} value={spec.id}>{spec.spec_code} v{spec.version_no} · {spec.title}</option>)}
                       </select>
                     </label>}
+                    {chartEditor(instrGroup,instrLine?lineLabel(instrLine):label(instr.target_scope_type))}
                     <div className="actions" style={{ marginTop: 6 }}>
                       <Action
-                        primary
-                        disabled={listLoad.refreshing}
-                        run={async () => {
+                        key={JSON.stringify([key,specMap[key],clarifyMap[key]])}
+                        primary idempotent
+                        disabled={listLoad.refreshing||!clarifyMap[key]?.trim()||clarifyMap[key].trim().length<2||!!specMap[key]&&specs.refreshing}
+                        run={async attempt => {
                           if(specMap[key]&&!confirmed.some(spec=>spec.id===specMap[key]))
                             throw new Error(copy("Reload the confirmed specification before submitting.","请刷新已确认的规格后重新提交。"));
                           await request(`/me/instructions/${String(instr.id)}/clarify`, "POST", {
                             ...(specMap[key]?{measurement_spec_version_id:specMap[key]}:{}),
                             expected_revision: Number(instr.revision),
                             response_text: clarifyMap[key] ?? "",
-                          });
+                          },attempt);
                           setNotice(copy("Clarification submitted for re-assessment.","补充说明已提交，等待重新评估。"));
                           listLoad.reload();
                           onChanged?.();
@@ -227,24 +330,24 @@ export function CustomerOrderInstructionsPanel({
                   <div className="card" style={{ padding: 10, marginTop: 8 }}>
                     <strong>{copy("Scope & Cost Assessment Awaiting Your Authorization","范围和费用评估待您确认")}</strong>
                     <p className="small" style={{ marginTop: 4 }}>
-                      {String(instr.assessment_note_en ?? "")}
+                      {String((locale==="zh-CN"?instr.assessment_note_zh:instr.assessment_note_en)??instr.assessment_note_en??instr.assessment_note_zh??"")}
                     </p>
                     {instr.customer_assessment_translation && (
                       <p className="small muted" style={{ marginTop: 4 }}>
                         [{String(instr.customer_assessment_locale ?? "zh-CN")} ·{" "}
-                        {String(instr.customer_assessment_translation_status ?? "")}]{" "}
+                        {label(instr.customer_assessment_translation_status)}]{" "}
                         {String(instr.customer_assessment_translation)}
                       </p>
                     )}
                     <p className="small muted">
-                      Fee Delta:{" "}
+                      {copy("Fee change: ","费用变更：")}
                       <strong>
                         {Number(instr.fee_delta_cents ?? 0) === 0
                           ? "$0.00 USD"
                           : `${Number(instr.fee_delta_cents) > 0 ? "+" : "-"}$${(Math.abs(Number(instr.fee_delta_cents)) / 100).toFixed(2)} USD`}
                       </strong>
                       {Number(instr.sla_impact_business_days ?? 0) !== 0
-                        ? ` · SLA Impact: ${Number(instr.sla_impact_business_days)} business day(s)`
+                        ? copy(` · Time impact: ${Number(instr.sla_impact_business_days)} business day(s)`,` · 时限变更：${Number(instr.sla_impact_business_days)} 个工作日`)
                         : ""}
                     </p>
 
@@ -341,7 +444,7 @@ export function CustomerOrderInstructionsPanel({
                             decision: "decline",
                             expected_version: Number(instr.version),
                             exit_action: ack.exitAction,
-                            decline_reason: ack.declineReason || "Customer declined scope assessment",
+                            decline_reason: ack.declineReason || copy("Customer declined scope assessment","客户拒绝本次范围评估"),
                           });
                           setNotice(copy("Instruction declined and original scope/exit option recorded.","已拒绝本次评估，已记录保留原范围或退出的选择。"));
                           listLoad.reload();
@@ -400,87 +503,111 @@ export function CustomerOrderInstructionsPanel({
       )}
 
       <details className="card">
-        <summary>Send structured instruction or specification change request</summary>
+        <summary>{copy("Send an instruction or request a specification change","提交质检要求或申请修改规格")}</summary>
         <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
-          <label>
-            Instruction Category
-            <select value={category} onChange={(e) => setCategory(e.target.value)}>
-              {Object.entries(CATEGORY_LABELS).map(([k, lbl]) => (
-                <option key={k} value={k}>
-                  {lbl}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label>
-            Target Scope
-            <select value={targetScope} onChange={(e) => setTargetScope(e.target.value)}>
-              <option value="order">Whole Order</option>
-              <option value="order_line">Specific Order Line / SKU</option>
-              <option value="service_group">Specific Service Group</option>
-              <option value="expected_item">Specific Physical Item / Position</option>
-              <option value="comparison_group">Comparison Group / Benchmark</option>
-              <option value="module">Specific Module</option>
-            </select>
-          </label>
-
           <div className="grid2">
             <label>
-              Target SKU / Style Reference (Optional)
-              <input value={targetSkuRef} onChange={(e) => setTargetSkuRef(e.target.value)} maxLength={120} />
+              {copy("Instruction category","要求类别")}
+              <select value={category} onChange={e=>setCategory(e.target.value)}>
+                {Object.keys(CATEGORY_LABELS).map(k=><option key={k} value={k}>{label(k)}</option>)}
+              </select>
             </label>
             <label>
-              Confirmed Measurement Spec Version ID (Optional UUID)
-              <input value={specVersionId} onChange={(e) => setSpecVersionId(e.target.value)} />
+              {copy("Target scope","适用范围")}
+              <select value={targetScope} onChange={e=>{setTargetScope(e.target.value);changeLine("");}}>
+                {Object.keys(SCOPE_LABELS).map(k=><option key={k} value={k}
+                  disabled={k!=="order"&&!linesForInstruction(lines,items,k).length}>{label(k)}</option>)}
+              </select>
             </label>
           </div>
+          {targetScope!=="order"&&<label>
+            {targetScope==="service_group"?copy("Choose a service group","选择服务组"):copy("Choose an order line","选择订单行")}
+            <select required value={selectedLine} onChange={e=>changeLine(e.target.value)}>
+              <option value="">{copy("Select…","请选择…")}</option>
+              {eligibleLines.map(l=><option key={l.id} value={l.id}>{lineLabel(l)}</option>)}
+            </select>
+          </label>}
+          {line&&targetScope==="expected_item"&&<label>
+            {copy("Choose an item or position","选择实物或样品位置")}
+            <select required value={selectedItem} onChange={e=>{setSelectedItem(e.target.value);setTargetSkuRef("");setSpecVersionId("");}}>
+              <option value="">{copy("Select…","请选择…")}</option>
+              {eligibleItems.map(item=><option key={item.id} value={item.id}>{itemLabel(item)}</option>)}
+            </select>
+          </label>}
+          {line&&targetScope==="module"&&<label>
+            {copy("Choose a purchased module","选择已购买的质检模块")}
+            <select required value={selectedModule} onChange={e=>{setSelectedModule(e.target.value);setTargetSkuRef("");setSpecVersionId("");}}>
+              <option value="">{copy("Select…","请选择…")}</option>
+              {instructionModules(line.attributes).map(code=><option key={code} value={code}>{code}</option>)}
+            </select>
+          </label>}
+          {skuRefs.length>0&&targetScope!=="expected_item"&&<label>
+            {copy("Limit to a SKU (optional)","限定 SKU（可选）")}
+            <select value={targetSkuRef} onChange={e=>{setTargetSkuRef(e.target.value);setSpecVersionId("");}}>
+              <option value="">{copy("All SKUs in this scope","此范围内的所有 SKU")}</option>
+              {skuRefs.map(sku=><option key={sku} value={sku}>{sku}</option>)}
+            </select>
+          </label>}
+          {target&&<>
+            {specs.error&&<><ErrorBlock error={specs.error}/><button type="button" onClick={specs.reload}>{copy("Reload charts","重新读取尺码表")}</button></>}
+            <label>{copy("Confirmed measurement chart (optional)","已确认尺码表（选填）")}
+              <select value={specVersionId} onChange={e=>setSpecVersionId(e.target.value)}>
+                <option value="">{copy("No chart change","不变更尺码表")}</option>
+                {staleSpec&&<option value={specVersionId} disabled>{copy("Unavailable. Please choose again.","该版本不可用，请重新选择。")}</option>}
+                {selectableSpecs.map(spec=><option key={spec.id} value={spec.id}>{spec.spec_code} v{spec.version_no} · {spec.title}</option>)}
+              </select>
+            </label>
+            {targetScope==="order"&&lines.some(l=>l.options?.service_group_id)&&
+              <p className="small muted">{copy("To attach a service group's chart, choose that group or one of its items.",
+                "如需附上服务组的尺码表，请选择该服务组或组内具体实物。")}</p>}
+            {chartEditor(groupId,line?lineLabel(line):label(targetScope))}
+          </>}
 
           <div className="row" style={{ gap: 16, flexWrap: "wrap" }}>
             <label className="row" style={{ gap: 6 }}>
               <input type="checkbox" checked={objectiveOnly} onChange={(e) => setObjectiveOnly(e.target.checked)} />
-              <span className="small">Objective measurement recording only (no tolerance pass/fail)</span>
+              <span className="small">{copy("Record actual measurements only (no tolerance verdict)","仅记录实测值，不判定公差合格与否")}</span>
             </label>
             <label className="row" style={{ gap: 6 }}>
               <input type="checkbox" checked={destructiveRisk} onChange={(e) => setDestructiveRisk(e.target.checked)} />
-              <span className="small">Involves potentially destructive testing</span>
+              <span className="small">{copy("Includes potentially destructive testing","涉及可能损坏样品的测试")}</span>
             </label>
           </div>
 
           <label>
-            Instruction Details (English or 中文)
+            {copy("Instruction details (English or Chinese)","质检要求详情（中文或英文）")}
             <textarea
               rows={3}
               value={body}
               onChange={(e) => setBody(e.target.value)}
               minLength={2}
               maxLength={2000}
-              placeholder="Describe exact POMs, zipper/label checks, or scope changes…"
+              placeholder={copy("Describe specific measurement points, label checks or changes…","请说明测量点位、标签核对事项或范围变更…")}
             />
           </label>
 
           <div className="actions">
             <Action
-              primary
-              run={async () => {
+              key={JSON.stringify([body,category,target,specVersionId,objectiveOnly,destructiveRisk])}
+              primary idempotent
+              disabled={!target||staleSpec||body.trim().length<2||listLoad.refreshing||!!specVersionId&&specs.refreshing}
+              run={async attempt => {
+                if(!target||staleSpec) throw new Error(copy("Please reselect a current target and chart.","请重新选择有效范围及尺码表。"));
                 await request(`/orders/${orderId}/inspection-instructions`, "POST", {
-                  body,
-                  category,
-                  target_scope_type: targetScope,
-                  ...(targetSkuRef.trim() ? { target_sku_ref: targetSkuRef.trim() } : {}),
-                  ...(specVersionId.trim() ? { measurement_spec_version_id: specVersionId.trim() } : {}),
+                  body,category,...target,
+                  ...(specVersionId ? { measurement_spec_version_id: specVersionId } : {}),
                   objective_measurement_only: objectiveOnly,
                   destructive_test_risk: destructiveRisk,
-                });
+                },attempt);
                 setBody("");
-                setTargetSkuRef("");
-                setSpecVersionId("");
-                setNotice("Instruction request submitted.");
+                setTargetScope("order");changeLine("");setCategory("general_note");
+                setObjectiveOnly(false);setDestructiveRisk(false);
+                setNotice(copy("Instruction submitted for review.","质检要求已提交，等待审核。"));
                 listLoad.reload();
                 onChanged?.();
               }}
             >
-              Submit Structured Instruction
+              {copy("Submit instruction","提交质检要求")}
             </Action>
           </div>
         </div>

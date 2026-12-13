@@ -1271,3 +1271,37 @@ test("T44-5: Customer PAGE-C05 sanitization, cross-customer isolation, staffOrde
     ["/admin", "/admin/settings", "/admin/translations"],
   );
 });
+
+test("UX-C04: targeted requests fail closed; the item, warehouse read and application preview agree", async () => {
+  const fx = await createCompiledOrderFixture({ label:"UX-C04" });
+  const path = `/orders/${fx.orderId}/inspection-instructions`;
+  const note = { body:"Check the print on this sample only." };
+  for (const scope of ["service_group", "expected_item", "order_line", "comparison_group", "module"]) {
+    await custA.client.fetch(path, {...note, target_scope_type:scope}, "POST", 422);
+  }
+  for (const invalid of [
+    {target_scope_type:"order", order_line_id:fx.lineAId},
+    {target_scope_type:"order_line", order_line_id:fx.lineBId, target_sku_ref:"SKU-ALPHA"},
+    {target_scope_type:"comparison_group", order_line_id:fx.lineAId},
+    {target_scope_type:"expected_item", order_line_id:fx.lineBId, expected_item_id:fx.expAId},
+    {target_scope_type:"module", order_line_id:fx.lineAId, target_module_code:" "},
+  ]) await custA.client.fetch(path, {...note,...invalid}, "POST", 422);
+  assert.equal((await custA.client.fetch(path)).body.instructions.length,0);
+
+  const itemRequest = {...note, target_scope_type:"expected_item", expected_item_id:fx.expAId};
+  await custB.client.fetch(path,itemRequest,"POST",404);
+  const sent = await custA.client.fetch(path,itemRequest,"POST",201);
+  const instructionId = sent.body.instruction_id;
+  const route = `/staff/instructions/${instructionId}`;
+  const assess = await supportClient.fetch(route+"/assess", {
+    action:"approve_now",executable_assessment:"executable_as_is",assessment_note_en:"Check the selected item.",
+  });
+  const task = async (id: string|null) => (await inspectorAClient.fetch(`/staff/inspection-tasks/${id}`)).body;
+  assert.deepEqual((await task(fx.taskAId)).pending_approved_instructions.map((r:any)=>r.id),[instructionId]);
+  assert.deepEqual((await task(fx.taskBId)).pending_approved_instructions,[]);
+  const preview = await whAdminAClient.fetch(route+"/apply-preview");
+  assert.deepEqual(preview.body.target_tasks.map((r:any)=>r.task_id),[fx.taskAId]);
+  await whAdminAClient.fetch(route+"/apply", {expected_instruction_revision:assess.body.revision});
+  assert.deepEqual((await task(fx.taskAId)).applied_instructions.map((r:any)=>r.instruction_id),[instructionId]);
+  assert.deepEqual((await task(fx.taskBId)).applied_instructions,[]);
+});

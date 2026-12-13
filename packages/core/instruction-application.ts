@@ -1,3 +1,4 @@
+import { loadScopedOrderTasks, taskMatchesInstructionScope, type ScopedTaskCandidate } from "./instruction-scope";
 import { z } from "zod";
 import type { DB } from "../db";
 import { verifySemanticFactIntegrity } from "./ai-semantic-guard";
@@ -87,110 +88,6 @@ export type BindingMode =
   | "retest_attempt_required"
   | "post_publish_revision_pending";
 
-interface ScopedTaskCandidate {
-  task_id: string;
-  state: string;
-  revision: number;
-  order_line_id: string;
-  group_id: string | null;
-  assignee_id: string | null;
-  template_version_id: string;
-  measurement_template_version_id: string | null;
-  instruction_generation: number;
-  applied_measurement_spec_version_id: string | null;
-  active_instruction_ids: string[];
-  compiled_modules: string[];
-  compiled_batch_id: string | null;
-  batch_sla_due_at: string | null;
-  line_service_group_id: string | null;
-  expected_item_id: string | null;
-  item_id: string | null;
-  item_code: string | null;
-  item_service_group_id: string | null;
-  batch_service_group_id: string | null;
-  actual_sku_code: string | null;
-  declared_sku_code: string | null;
-  warehouse_id: string | null;
-  member_expected_item_ids: string[];
-  member_sku_codes: string[];
-  member_warehouse_ids: string[];
-}
-
-function normSku(v: string | null | undefined): string {
-  return String(v ?? "")
-    .trim()
-    .toUpperCase();
-}
-
-function taskMatchesInstructionScope(
-  task: ScopedTaskCandidate,
-  instr: {
-    target_scope_type: string;
-    service_group_id: string | null;
-    order_line_id: string | null;
-    expected_item_id: string | null;
-    target_sku_ref: string | null;
-    target_module_code: string | null;
-  },
-): boolean {
-  let scopeMatch = false;
-  switch (instr.target_scope_type) {
-    case "order":
-      scopeMatch = true;
-      break;
-    case "service_group":
-      scopeMatch = Boolean(
-        instr.service_group_id &&
-          (task.line_service_group_id === instr.service_group_id ||
-            task.item_service_group_id === instr.service_group_id ||
-            task.batch_service_group_id === instr.service_group_id),
-      );
-      break;
-    case "order_line":
-      scopeMatch = Boolean(instr.order_line_id && task.order_line_id === instr.order_line_id);
-      break;
-    case "expected_item":
-      scopeMatch = Boolean(
-        instr.expected_item_id &&
-          (task.expected_item_id === instr.expected_item_id ||
-            task.member_expected_item_ids.includes(instr.expected_item_id)),
-      );
-      break;
-    case "comparison_group":
-      scopeMatch = Boolean(
-        task.group_id && (!instr.order_line_id || task.order_line_id === instr.order_line_id),
-      );
-      break;
-    case "module":
-      if (instr.target_module_code && instr.target_module_code.trim()) {
-        scopeMatch =
-          task.compiled_modules.includes(instr.target_module_code.trim()) &&
-          (!instr.order_line_id || task.order_line_id === instr.order_line_id);
-      } else {
-        scopeMatch = !instr.order_line_id || task.order_line_id === instr.order_line_id;
-      }
-      break;
-    default:
-      scopeMatch = false;
-  }
-
-  if (!scopeMatch) return false;
-
-  if (instr.target_sku_ref && instr.target_sku_ref.trim()) {
-    const targetSku = normSku(instr.target_sku_ref);
-    const taskSkus = [
-      normSku(task.actual_sku_code),
-      normSku(task.declared_sku_code),
-      ...task.member_sku_codes.map(normSku),
-    ].filter(Boolean);
-    if (!taskSkus.includes(targetSku)) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
 function chooseBindingMode(params: {
   taskState: string;
   hasPublishedReport: boolean;
@@ -276,136 +173,6 @@ async function resolveOrderWarehouseIds(
   return [...wids];
 }
 
-async function loadScopedOrderTasks(
-  db: DB,
-  orderId: string,
-  forUpdate = false,
-): Promise<ScopedTaskCandidate[]> {
-  const lockSql = forUpdate ? " FOR UPDATE OF t" : "";
-  const rows = (
-    await db.query<Record<string, any>>(
-      `SELECT t.id AS task_id,
-              t.state,
-              t.revision,
-              t.order_line_id,
-              t.group_id,
-              t.assignee_id,
-              t.template_version_id,
-              t.measurement_template_version_id,
-              t.instruction_generation,
-              t.applied_measurement_spec_version_id,
-              t.active_instruction_ids,
-              t.compiled_modules,
-              t.compiled_batch_id,
-              t.batch_sla_due_at,
-              ol.options->>'service_group_id' AS line_service_group_id,
-              olil.expected_item_id,
-              w.id AS item_id,
-              w.code AS item_code,
-              w.service_group_id AS item_service_group_id,
-              cb.service_group_id AS batch_service_group_id,
-              w.actual_attributes->>'sku_code' AS actual_sku_code,
-              ei.declared_fields->>'sku_code' AS declared_sku_code,
-              COALESCE(cb.warehouse_id, pkg.warehouse_id, sl.warehouse_id) AS warehouse_id
-       FROM inspection_tasks t
-       JOIN order_lines ol ON ol.id = t.order_line_id
-       LEFT JOIN compiled_task_batches cb ON cb.id = t.compiled_batch_id
-       LEFT JOIN order_line_item_links olil ON olil.id = t.assignment_id AND olil.unlinked_at IS NULL
-       LEFT JOIN warehouse_items w ON w.id = olil.item_id
-       LEFT JOIN packages pkg ON pkg.id = w.package_id
-       LEFT JOIN storage_locations sl ON sl.id = w.location_id
-       LEFT JOIN expected_items ei ON ei.id = olil.expected_item_id
-       WHERE ol.order_id = $1
-         AND t.state <> 'VOID'
-       ORDER BY t.id ASC${lockSql}`,
-      [orderId],
-    )
-  ).rows;
-
-  const groupIds = [
-    ...new Set(rows.map((r) => r.group_id).filter((g): g is string => typeof g === "string")),
-  ];
-  const memberInfoByGroup = new Map<
-    string,
-    { expectedIds: string[]; skus: string[]; warehouseIds: string[] }
-  >();
-  if (groupIds.length > 0) {
-    const memberRows = (
-      await db.query<Record<string, any>>(
-        `SELECT gm.group_id,
-                gl.expected_item_id,
-                gw.actual_attributes->>'sku_code' AS actual_sku_code,
-                ge.declared_fields->>'sku_code' AS declared_sku_code,
-                COALESCE(gp.warehouse_id, gsl.warehouse_id) AS warehouse_id
-         FROM group_members gm
-         JOIN order_line_item_links gl ON gl.id = gm.assignment_id AND gl.unlinked_at IS NULL
-         LEFT JOIN warehouse_items gw ON gw.id = gl.item_id
-         LEFT JOIN packages gp ON gp.id = gw.package_id
-         LEFT JOIN storage_locations gsl ON gsl.id = gw.location_id
-         LEFT JOIN expected_items ge ON ge.id = gl.expected_item_id
-         WHERE gm.group_id = ANY($1::uuid[])`,
-        [groupIds],
-      )
-    ).rows;
-    for (const mr of memberRows) {
-      const gid = String(mr.group_id);
-      const entry = memberInfoByGroup.get(gid) ?? {
-        expectedIds: [],
-        skus: [],
-        warehouseIds: [],
-      };
-      if (mr.expected_item_id) entry.expectedIds.push(String(mr.expected_item_id));
-      if (mr.actual_sku_code) entry.skus.push(String(mr.actual_sku_code));
-      if (mr.declared_sku_code) entry.skus.push(String(mr.declared_sku_code));
-      if (mr.warehouse_id) entry.warehouseIds.push(String(mr.warehouse_id));
-      memberInfoByGroup.set(gid, entry);
-    }
-  }
-
-  return rows.map((r) => {
-    const mInfo = r.group_id ? memberInfoByGroup.get(String(r.group_id)) : undefined;
-    return {
-      task_id: String(r.task_id),
-      state: String(r.state),
-      revision: Number(r.revision),
-      order_line_id: String(r.order_line_id),
-      group_id: r.group_id ? String(r.group_id) : null,
-      assignee_id: r.assignee_id ? String(r.assignee_id) : null,
-      template_version_id: String(r.template_version_id),
-      measurement_template_version_id: r.measurement_template_version_id
-        ? String(r.measurement_template_version_id)
-        : null,
-      instruction_generation: Number(r.instruction_generation ?? 0),
-      applied_measurement_spec_version_id: r.applied_measurement_spec_version_id
-        ? String(r.applied_measurement_spec_version_id)
-        : null,
-      active_instruction_ids: Array.isArray(r.active_instruction_ids)
-        ? r.active_instruction_ids.map(String)
-        : [],
-      compiled_modules: Array.isArray(r.compiled_modules) ? r.compiled_modules.map(String) : [],
-      compiled_batch_id: r.compiled_batch_id ? String(r.compiled_batch_id) : null,
-      batch_sla_due_at:
-        r.batch_sla_due_at instanceof Date
-          ? r.batch_sla_due_at.toISOString()
-          : r.batch_sla_due_at
-            ? String(r.batch_sla_due_at)
-            : null,
-      line_service_group_id: r.line_service_group_id ? String(r.line_service_group_id) : null,
-      expected_item_id: r.expected_item_id ? String(r.expected_item_id) : null,
-      item_id: r.item_id ? String(r.item_id) : null,
-      item_code: r.item_code ? String(r.item_code) : null,
-      item_service_group_id: r.item_service_group_id ? String(r.item_service_group_id) : null,
-      batch_service_group_id: r.batch_service_group_id ? String(r.batch_service_group_id) : null,
-      actual_sku_code: r.actual_sku_code ? String(r.actual_sku_code) : null,
-      declared_sku_code: r.declared_sku_code ? String(r.declared_sku_code) : null,
-      warehouse_id: r.warehouse_id ? String(r.warehouse_id) : null,
-      member_expected_item_ids: mInfo?.expectedIds ?? [],
-      member_sku_codes: mInfo?.skus ?? [],
-      member_warehouse_ids: mInfo?.warehouseIds ?? [],
-    };
-  });
-}
-
 async function loadLatestPublishedReportVersion(db: DB, orderId: string) {
   return (
     await db.query<{ id: string; version: number; published_at: string | null }>(
@@ -462,8 +229,11 @@ export async function previewInstructionApplication(
     String(instr.order_state),
     {
       target_scope_type: instr.target_scope_type,
+      service_group_id: instr.service_group_id,
       order_line_id: instr.order_line_id,
       expected_item_id: instr.expected_item_id,
+      target_module_code: instr.target_module_code,
+      target_sku_ref: instr.target_sku_ref,
     },
   );
   const hasPublished = Boolean(publishedReport) || String(instr.order_state) === "report_ready";
@@ -1209,13 +979,14 @@ export async function proposeStaffOrderInstruction(
       service_group_id: input.service_group_id ?? null,
       order_line_id: input.order_line_id ?? null,
       expected_item_id: input.expected_item_id ?? null,
+      target_module_code: input.target_module_code,
+      target_sku_ref: input.target_sku_ref,
       measurement_spec_version_id: input.measurement_spec_version_id ?? null,
     });
 
   const liveStage = await detectOrderInstructionExecutionStage(db, order.id, order.state, {
-    target_scope_type: input.target_scope_type,
+    ...input,
     order_line_id: resolvedLineId,
-    expected_item_id: input.expected_item_id ?? null,
   });
 
   const postPublishRequired = liveStage === "report_published";

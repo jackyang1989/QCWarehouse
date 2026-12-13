@@ -1,3 +1,4 @@
+import { loadScopedOrderTasks, taskMatchesInstructionScope, type InstructionScope } from "./instruction-scope";
 import { applyPaidScope, assertOriginalPaidScopeValid, hydratePaidTask } from "./paid-scope-recovery";
 import { assignedCommercialVideos, commercialVideoDeliveries, loadCommercialVideoEvidence, purchasedCommercialVideos } from "./commercial-video";
 import { specialInspectionChecks } from "./special-inspection";
@@ -864,7 +865,7 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
   for(const ai of appliedInstructions) {
     pushAttachments(ai.attachment_media_ids,"attachment",String(ai.instruction_public_no??"Instruction attachment"),"instruction");
   }
-  const pendingApprovedRows=(await db.query<Record<string,unknown>>(`select i.id,i.public_no,i.category,i.target_scope_type,
+  const pendingApprovedRows=(await db.query<Record<string,unknown> & InstructionScope>(`select i.id,i.public_no,i.category,i.target_scope_type,
     i.service_group_id,i.order_line_id,i.expected_item_id,i.target_sku_ref,i.target_module_code,
     i.original_locale,i.original_text,i.staff_translation_locale,i.staff_translation_text,
     i.version,i.revision,i.approved_at,i.retest_required,i.post_publish_revision_required
@@ -875,9 +876,6 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     order by i.approved_at desc nulls last,i.created_at desc`,[t.order_id,t.order_line_id,id])).rows;
   const taskActualAttr=(typeof t.actual_attributes==="object"&&t.actual_attributes?t.actual_attributes:{}) as Record<string,unknown>;
   const taskLineOpts=(typeof t.line_options==="object"&&t.line_options?t.line_options:{}) as Record<string,unknown>;
-  const taskCompiledModules=Array.isArray(t.compiled_modules)?t.compiled_modules.map(String):[];
-  const taskGroupId=t.group_id?String(t.group_id):null;
-  const taskExpectedItemId=t.expected_item_id?String(t.expected_item_id):null;
   const taskLineServiceGroupId=typeof taskLineOpts.service_group_id==="string"?taskLineOpts.service_group_id:null;
   const taskItemServiceGroupId=t.item_service_group_id?String(t.item_service_group_id):null;
   const taskSkuNorms=new Set([
@@ -885,15 +883,9 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     String(itemDecl.sku_code??"").trim().toUpperCase(),
     String(attrs.sku_code??"").trim().toUpperCase(),
   ].filter(Boolean));
-  const pendingApprovedInstructions=pendingApprovedRows.filter(row=>{
-    const scope=String(row.target_scope_type??"order");
-    if(scope==="expected_item" && row.expected_item_id && String(row.expected_item_id)!==taskExpectedItemId) return false;
-    if(scope==="service_group" && row.service_group_id && String(row.service_group_id)!==taskLineServiceGroupId && String(row.service_group_id)!==taskItemServiceGroupId) return false;
-    if(scope==="comparison_group" && !taskGroupId) return false;
-    if(scope==="module" && row.target_module_code && !taskCompiledModules.includes(String(row.target_module_code).trim())) return false;
-    const ref=typeof row.target_sku_ref==="string"?row.target_sku_ref.trim().toUpperCase():"";
-    return !ref || taskSkuNorms.has(ref);
-  });
+  const scopedTask = pendingApprovedRows.length ? (await loadScopedOrderTasks(db, t.order_id, false, id))[0] : null;
+  const pendingApprovedInstructions = scopedTask
+    ? pendingApprovedRows.filter(row => taskMatchesInstructionScope(scopedTask, row)) : [];
   const purchaseEvidences=Array.isArray(lineAttr.purchase_evidences)?lineAttr.purchase_evidences:[];
   const productUrl=(typeof itemDecl.product_url==="string"&&itemDecl.product_url.trim())
     ||(typeof lineAttr.product_url==="string"&&lineAttr.product_url.trim())

@@ -1,7 +1,8 @@
+import { sizeChartOrderSql } from "./instruction-scope";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { DB } from "../db";
-import { audit, guard, hash, one, organization, Problem, role, uuid, type Actor } from "./common";
+import { audit, guard, hash, lock, one, organization, Problem, role, uuid, type Actor } from "./common";
 import { enqueueOcrJob } from "./ocr";
 import type { OcrRawBlock } from "./ocr-parser";
 import {
@@ -263,6 +264,14 @@ export async function createSizeChartDraft(
   const input = createSizeChartDraftSchema.parse(rawInput);
   const orgId = organization(actor);
   await assertOwnedServiceGroupAndOrder(db, orgId, input.service_group_id, input.order_id);
+  if (input.service_group_id && input.order_id) {
+    const mapped = await db.query(
+      `select 1 from commerce_service_groups g
+       join orders o on o.id=g.converted_order_id and o.org_id=g.org_id and o.commerce_cart_id=g.cart_id
+       where g.id=$1 and g.org_id=$2 and o.id=$3`, [input.service_group_id, orgId, input.order_id],
+    );
+    guard(mapped.rows.length, "SERVICE_GROUP_NOT_IN_ORDER", "The selected service group is not part of this order.", 409);
+  }
   await assertOwnedFileAttachments(db, orgId, input.source_media_id, input.source_storage_object_id);
 
   let unit: SizeChartUnit = input.unit ?? "cm";
@@ -625,6 +634,9 @@ export async function confirmSizeChartSpec(
 ) {
   const input = confirmSizeChartSpecSchema.parse(rawInput);
   const orgId = organization(actor);
+  // Serialize with cart conversion so a late confirmation cannot replace
+  // the specification already quoted or assigned to a warehouse task.
+  await lock(db, "org:" + orgId);
   const current = await one<Record<string, any>>(
     db,
     "select * from measurement_spec_versions where id = $1 for update",
@@ -735,14 +747,23 @@ export async function confirmSizeChartSpec(
     rows,
   });
 
-  // Supersede prior confirmed specs for the same spec_code or linked service_group_id
-  await db.query(
-    `update measurement_spec_versions
-     set status = 'superseded', updated_at = now()
-     where org_id = $1 and status = 'confirmed' and id <> $2
-       and (spec_code = $3 or ($4::uuid is not null and service_group_id = $4::uuid))`,
-    [orgId, specId, current.spec_code, current.service_group_id ?? null],
-  );
+  const group = current.service_group_id ? await one<{ converted_order_id: string | null }>(
+    db, "select converted_order_id from commerce_service_groups where id=$1 and org_id=$2 for update",
+    [current.service_group_id, orgId],
+  ) : null;
+  const orderBound = Boolean(current.order_id || group?.converted_order_id);
+  // Post-conversion versions are proposals. Approval & application, not
+  // confirming a draft, determine the version used by a specific task.
+  if (!orderBound) {
+    await db.query(
+      `update measurement_spec_versions
+       set status = 'superseded', updated_at = now()
+       where org_id = $1 and status = 'confirmed' and id <> $2 and order_id is null
+         and service_group_id is not distinct from $4::uuid
+         and (spec_code = $3 or $4::uuid is not null)`,
+      [orgId, specId, current.spec_code, current.service_group_id ?? null],
+    );
+  }
 
   const confirmed = await one<Record<string, any>>(
     db,
@@ -777,7 +798,7 @@ export async function confirmSizeChartSpec(
     ],
   );
 
-  if (current.service_group_id) {
+  if (current.service_group_id && !orderBound) {
     await db.query(
       `update commerce_service_groups
        set active_measurement_spec_version_id = $2,
@@ -881,7 +902,7 @@ export async function listCustomerSizeChartSpecs(
   }
   if (filters?.order_id) {
     params.push(filters.order_id);
-    clauses.push(`order_id = $${params.length}`);
+    clauses.push(sizeChartOrderSql(`$${params.length}`));
   }
   if (filters?.status) {
     params.push(filters.status);
@@ -890,14 +911,17 @@ export async function listCustomerSizeChartSpecs(
 
   const rows = (
     await db.query<Record<string, any>>(
-      `select * from measurement_spec_versions
+      `select s.* from measurement_spec_versions s
        where ${clauses.join(" and ")}
        order by updated_at desc, version_no desc
        limit 100`,
       params,
     )
   ).rows;
-  return { specs: rows.map(decorateSpecRow) };
+  // Expose the verified effective parent on this order-scoped projection
+  // only. The original group-only version remains immutable in storage.
+  return { specs: rows.map(row => decorateSpecRow(filters?.order_id
+    ? { ...row, order_id: row.order_id ?? filters.order_id } : row)) };
 }
 
 export async function getSizeChartSpecDetail(db: Pick<DB, "query">, actor: Actor, specId: string) {

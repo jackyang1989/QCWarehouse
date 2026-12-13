@@ -413,6 +413,9 @@ function ParcelResponse({parcel,order,reload,disabled}:{parcel:Row;order:Row;rel
   const [pending,setPending]=useState(false);
   const [receipt,setReceipt]=useState<Row>();
   const record=parcel.discrepancy_case??receipt;
+  const issue=parcel.discrepancy_kind==="damaged_outer"?copy("Damaged outer carton","外箱破损"):
+    parcel.discrepancy_kind==="shortage"?copy("Fewer items received","实收数量不足"):
+    parcel.discrepancy_kind==="overage"?copy("Extra items received","实收数量超出"):null;
   const choices=[
     ["proceed_with_received","Request inspection of received items","申请先检已收实物","proceed"],
     ["wait_remaining","Request a wait for remaining items","申请等其余货到齐","wait"],
@@ -428,19 +431,24 @@ function ParcelResponse({parcel,order,reload,disabled}:{parcel:Row;order:Row;rel
       {choice?copy("Request recorded: ","已登记请求：")+copy(choice[1],choice[2]):copy("Review case","核查工单")} · {" "}
       <Link className="code-btn" href={"/support/cases/"+record.id}>{record.public_no}</Link> · {locale==="zh-CN"?({open:"待处理",waiting_internal:"等待内部处理",waiting_customer:"待您回复",closed:"已关闭",resolved:"已解决"} as Record<string,string>)[record.state]??label(record.state):label(record.state)}
     </div>:parcel.discrepancy_response_due&&<>
+      <p role="status">{issue??copy("Refresh this order before responding.","请刷新订单后再处理。")}</p>
       <p className="small">{copy("This sends a request to support for this parcel only. It does not change your inspection scope, fees or deadline.",
         "仅就此包裹向客服提交请求，不会直接改变质检范围、费用或时限。")}</p>
       <div className="actions">{choices.map(([resolution,en,cn,test])=><span key={resolution} data-testid={"discrepancy-action-"+test}>
-        <Action idempotent sm disabled={pending||disabled} run={async key=>{
+        <Action idempotent sm disabled={pending||disabled||!issue} run={async key=>{
           setPending(true);
           try {
             const saved=await request("/me/cases","POST",{
               order_id:order.id,parcel_id:parcel.id,category:"receipt_mismatch",
-              subject:`${order.public_no} · ${parcel.package_code}: ${en}`,
+              subject:`${order.public_no} · ${parcel.package_code}: ${issue}`,
               message:`${en} for parcel ${parcel.package_code}, tracking ${parcel.tracking_norm}. Please review before changing scope or timing.`,
-              discrepancy_resolution:resolution,
+              discrepancy_resolution:resolution,discrepancy_kind:parcel.discrepancy_kind,
             },key);
             setReceipt({...saved,discrepancy_resolution:resolution});
+          } catch(error) {
+            if(error instanceof RequestError&&error.code==="SUPPORT_CONTEXT_MISMATCH")
+              throw new Error(copy("This parcel changed. Review the latest discrepancy before replying.","包裹状态已变更，请查看最新异常再回复。"));
+            throw error;
           } finally {setPending(false);reload();}
         }}>{copy(en,cn)}</Action>
       </span>)}</div>
@@ -876,7 +884,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
           )}
 
           {o.parcels.filter((p:Row)=>p.discrepancy_response_due||p.discrepancy_case).map((p:Row)=>
-            <ParcelResponse key={o.id+":"+p.id+":"+p.package_id} parcel={p} order={o} reload={detail.reload}
+            <ParcelResponse key={o.id+":"+p.id+":"+p.package_id+":"+p.discrepancy_kind} parcel={p} order={o} reload={detail.reload}
               disabled={!!detail.error||detail.refreshing}/>)}
           {s.has_intake_discrepancy&&!o.parcels.some((p:Row)=>p.discrepancy_response_due||p.discrepancy_case)&&
             <p className="notice">{copy("收货差异待核。请查阅下方具体实物或联系订单客服。","Intake under review. Check the affected items below or contact support for this order.")}</p>}
@@ -1084,7 +1092,7 @@ export function OrderView({number,section,demo=false}:{number:string;section?:Or
       <div className="actions"><Link href="/account">View your warehouse address</Link><Link href="/parcels">Open all parcels</Link></div>
     </Panel>}
     {!section&&<ScopeReview key={o.revision} orderId={id} onSave={detail.reload}/>}
-    {!section&&<CustomerOrderInstructionsPanel key={id} orderId={id} orderState={o.state} onChanged={detail.reload}/>}
+    {!section&&<CustomerOrderInstructionsPanel key={id} orderId={id} orderState={o.state} lines={o.lines??[]} items={o.items??[]} onChanged={detail.reload}/>}
     {!section&&(o.state!=="draft"||o.cases.length>0)&&<Panel title="Support, after-sales &amp; order actions">
       {(o.state!=="draft"||o.cases.length>0)&&<Table headers={["Case","Subject","Status"]} rows={o.cases.map((c:Row)=>[<Link className="code" href={base+"/cases/"+c.id}>{c.public_no}</Link>,c.subject,label(c.state)])} empty="No support cases are linked to this order."/>}
       {!['draft','closed','cancelled'].includes(o.state)&&<details className="card">

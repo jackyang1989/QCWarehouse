@@ -2094,7 +2094,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     const schema=z.object({subject:z.string().trim().min(2,"Enter a subject of at least 2 characters.").max(150,"Use 150 characters or fewer for the subject."),
       message:z.string().trim().min(2,"Enter a message of at least 2 characters.").max(2000,"Use 2,000 characters or fewer for the message."),
       order_id:idSchema.optional(),category:orderCaseCategory.optional(),parcel_id:idSchema.optional(),
-      discrepancy_resolution:discrepancyResolutionKind.optional()});
+      discrepancy_resolution:discrepancyResolutionKind.optional(),
+      discrepancy_kind:z.enum(["shortage","overage","damaged_outer"]).optional()});
     if(req.headers.get("content-type")?.startsWith("multipart/form-data")) {
       csrf(req);
       const customer=actorRequired(actor);organization(customer);
@@ -2102,11 +2103,11 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       const {form,photos}=await supportPhotosForm(req);
       const v=schema.parse({subject:form.get("subject"),message:form.get("message"),
         order_id:form.get("order_id")||undefined,category:form.get("category")||undefined,parcel_id:form.get("parcel_id")||undefined,
-        discrepancy_resolution:form.get("discrepancy_resolution")||undefined});
+        discrepancy_resolution:form.get("discrepancy_resolution")||undefined,discrepancy_kind:form.get("discrepancy_kind")||undefined});
       return json(await transaction(db=>idempotent(db,customer.id+":"+path,key,{...v,photo:hash(Buffer.concat(photos))},
-        ()=>reportIssue(db,customer,v.subject,v.message,v.order_id,v.category,v.parcel_id,photos,v.discrepancy_resolution))));
+        ()=>reportIssue(db,customer,v.subject,v.message,v.order_id,v.category,v.parcel_id,photos,v.discrepancy_resolution,v.discrepancy_kind))));
     }
-    return extraWrite(req,path,actor,schema,(db,a,v)=>reportIssue(db,a,v.subject,v.message,v.order_id,v.category,v.parcel_id,undefined,v.discrepancy_resolution));
+    return extraWrite(req,path,actor,schema,(db,a,v)=>reportIssue(db,a,v.subject,v.message,v.order_id,v.category,v.parcel_id,undefined,v.discrepancy_resolution,v.discrepancy_kind));
   }
   if(method==="POST" && path==="/staff/admin/warehouse-addresses")
     return extraWrite(req,path,actor,staffSchemas.address,setAddress);

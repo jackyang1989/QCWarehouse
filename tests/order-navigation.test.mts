@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {confirmedInstructionSpecs,instructionChargeIsOpen,isOpenSample,linkedMismatch,orderActionTarget} from "../app/order-action-targets";
+import {measurementPointChanges,taskMatchesInstructionScope,type ScopedTaskCandidate} from "../packages/core/instruction-scope";
+import {confirmedInstructionSpecs,instructionTarget,linesForInstruction,missingComparisonPosition,instructionChargeIsOpen,isOpenSample,linkedMismatch,orderActionTarget} from "../app/order-action-targets";
 import {
   customerLinks, customerOrderQuery, fromOrders, isPublishedOrderReport,
   orderNumberFrom, scopedReportOrder, staffOrderQuery, staffTrackerRef,
@@ -128,4 +129,78 @@ test("UX-C04: specification choices are confirmed on this order and match an exp
   assert.deepEqual(confirmedInstructionSpecs(rows,id,{service_group_id:tracker}),[one]);
   assert.deepEqual(confirmedInstructionSpecs(rows,id,{}),[one,two]);
   assert.deepEqual(confirmedInstructionSpecs(undefined,id,{}),[]);
+});
+
+test("UX-C04: instruction selectors use only live targets from the current order, never a neighboring item",()=>{
+  const lines=[
+    {id:"a",service:"inspection",options:{service_group_id:"ga"},attributes:{module_coverages:[
+      {module_code:"M01",coverage_qty:0},{module_code:"M02",coverage_qty:1}]}},
+    {id:"b",service:"compare",options:{service_group_id:"gb"}},
+    {id:"c",service:"reference_match"},{id:"removed",service:"inspection"},
+  ];
+  const items=[
+    {id:"item",order_line_id:"a",in_scope:true,declared_fields:{sku_code:"SAME"}},
+    {id:"adjacent",order_line_id:"b",in_scope:true,declared_fields:{sku_code:"SAME"}},
+    {id:"golden",order_line_id:"c",in_scope:true},{id:"old",order_line_id:"removed",in_scope:false},
+  ];
+  assert.deepEqual(linesForInstruction(lines,items,"comparison_group"),[lines[1],lines[2]]);
+  assert.deepEqual(linesForInstruction(lines,items,"module"),[lines[0]]);
+  assert.deepEqual(linesForInstruction(lines,items,"service_group"),lines.slice(0,2));
+  for(const scope of ["service_group","order_line","comparison_group","module","expected_item"]) {
+    assert.equal(instructionTarget(lines,items,{target_scope_type:scope}),null);
+  }
+  const exact={target_scope_type:"expected_item",order_line_id:"a",expected_item_id:"item",target_sku_ref:"SAME"};
+  assert.deepEqual(instructionTarget(lines,items,exact),exact);
+  assert.equal(instructionTarget(lines,items,{...exact,expected_item_id:"adjacent"}),null);
+  assert.equal(instructionTarget(lines,items.slice(1),exact),null);
+  assert.equal(instructionTarget(lines,items,{...exact,target_sku_ref:"GONE"}),null);
+  const group={target_scope_type:"service_group",order_line_id:"a",service_group_id:"ga"};
+  assert.deepEqual(instructionTarget(lines,items,group),group);
+  assert.equal(instructionTarget(lines,items,{...group,service_group_id:"gb"}),null);
+  const module={target_scope_type:"module",order_line_id:"a",target_module_code:"M02"};
+  assert.deepEqual(instructionTarget(lines,items,module),module);
+  assert.equal(instructionTarget(lines,items,{...module,target_module_code:"M01"}),null);
+  assert.equal(instructionTarget(lines,items,{...module,order_line_id:"b"}),null);
+  assert.equal(instructionTarget(lines,items,{target_scope_type:"order",order_line_id:"a"}),null);
+  const direct={id:"d",order_id:id,status:"confirmed"};
+  const grouped={...direct,id:"g",service_group_id:"ga"};
+  assert.deepEqual(confirmedInstructionSpecs([direct,grouped],id,{target_scope_type:"order"}),[direct]);
+  assert.deepEqual(confirmedInstructionSpecs([direct,grouped],id,group),[grouped]);
+});
+
+test("UX-C04: scoped task and point matching keeps module, size, SKU and physical position independent",()=>{
+  const task={order_line_id:"line",compiled_modules:["M02"],line_service_group_id:"group",
+    expected_item_id:"item",declared_sku_code:"SAME",member_expected_item_ids:[],member_sku_codes:[]} as unknown as ScopedTaskCandidate;
+  const selection={target_scope_type:"module",target_module_code:"M02",order_line_id:"line"};
+  assert.equal(taskMatchesInstructionScope(task,selection),true);
+  assert.equal(taskMatchesInstructionScope({...task,compiled_modules:["M01"]},selection),false);
+  assert.equal(taskMatchesInstructionScope(task,{...selection,order_line_id:null}),false);
+  assert.equal(taskMatchesInstructionScope(task,{target_scope_type:"expected_item",expected_item_id:"other",target_sku_ref:"SAME"}),false);
+  assert.equal(taskMatchesInstructionScope(task,{target_scope_type:"service_group",service_group_id:"other"}),false);
+  const first={point_code:"chest",sku_ref:"T",size_label:"M",item_index:1,target_value:52,row_id:"r1"};
+  const other={...first,item_index:2};
+  const large={...first,size_label:"L"};
+  const otherSku={...first,sku_ref:"U"};
+  const sleeve={...first,point_code:"sleeve"};
+  const changes=measurementPointChanges([first,other,large,otherSku,sleeve],
+    [otherSku,{...large,row_id:"reordered"},other,{...first,target_value:54},{...first,point_code:"length"}]);
+  assert.deepEqual(changes.map(r=>[r.change,r.point]),[["modified","chest"],["added","length"],["removed","sleeve"]]);
+  assert.deepEqual(changes[0].previous,first);
+  assert.equal(measurementPointChanges([{pom_code:"chest",target:1}],[{pom_code:"chest",target:2}])[0].change,"modified");
+});
+
+test("UX-C04: only a same-order shortage with a unique missing comparison position offers conversion",()=>{
+  const order={id,state:"awaiting_samples",revision:2};
+  const exception={order_id:id,state:"waiting_customer",details:{discrepancy_type:"shortage"}};
+  const positions=[0,1,2].map(index=>({service:"compare",line_id:advice,id:"p"+index,
+    in_scope:true,item_id:index===2?null:"received"+index}));
+  const target=(exc:Record<string,unknown>,rows:Record<string,unknown>[]=positions)=>
+    missingComparisonPosition({order,exception:exc},{order,positions:rows});
+  assert.equal(target(exception)?.id,"p2");
+  assert.equal(target({...exception,order_id:tracker}),undefined);
+  assert.equal(target({...exception,state:"resolved"}),undefined);
+  assert.equal(target({...exception,details:{discrepancy_kind:"damaged_outer"}}),undefined);
+  assert.equal(target({...exception,details:{discrepancy_type:"shortage",expected_item_id:"p1"}}),undefined);
+  assert.equal(target(exception,[...positions,{service:"inspection",in_scope:true,line_id:tracker}]),undefined);
+  assert.equal(target(exception,positions.map(p=>({...p,item_id:null}))),undefined);
 });

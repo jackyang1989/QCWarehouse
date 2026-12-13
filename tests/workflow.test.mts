@@ -8400,6 +8400,10 @@ test("UX-C04: only the selected damaged parcel is answered, even for concurrent 
   const [first,second]=parcels;
   const actions=async(client:Client)=> (await client.fetch("/actions")).rows.filter(
     (r:{kind:string;order_public_no:string})=>r.kind==="parcel_discrepancy"&&r.order_public_no===active.public_no);
+  const unrelated=await receiver.fetch(`/staff/receiving/packages/${first.package_id}/exceptions`,{
+    exception_type:"mislabelled_item",scope_level:"parcel_level",order_id:active.id,
+    note:"Label audit is separate from damage to the carton."},"POST",201);
+  assert.ok(unrelated.ticket_no.startsWith("EXC-"));
   const initial=await actions(c);
   assert.deepEqual(initial.map((r:{id:string})=>r.id).sort(),[first.id,second.id].sort());
   assert(initial.every((r:{state:string;received_units:number})=>r.state==="condition_discrepancy"&&r.received_units===0));
@@ -8407,6 +8411,10 @@ test("UX-C04: only the selected damaged parcel is answered, even for concurrent 
   const detail=async()=>c.fetch("/orders/"+active.id);
   const before=await detail();
   assert(before.parcels.every((p:{discrepancy_response_due:boolean})=>p.discrepancy_response_due));
+  assert.equal(before.parcels.find((p:{id:string})=>p.id===first.id).discrepancy_case,null);
+  await receiver.fetch(`/staff/receiving/exceptions/${unrelated.id}/resolve`,{
+    note:"The label has now been checked. The carton is still damaged."});
+  assert.deepEqual((await actions(c)).map((r:{id:string})=>r.id).sort(),[first.id,second.id].sort());
   const data={subject:"Review the affected carton",message:"Please review the damage and wait for my reply.",
     category:"damage_or_loss",order_id:active.id,discrepancy_resolution:"wait_remaining"};
   const body={...data,parcel_id:second.id};
@@ -8440,6 +8448,88 @@ test("UX-C04: only the selected damaged parcel is answered, even for concurrent 
   await c.fetch("/me/cases",{...data,parcel_id:first.id,discrepancy_resolution:"replace_or_dispute"});
   assert.equal((await actions(c)).length,0);
   assert.equal((await detail()).parcels.find((p:{id:string})=>p.id===second.id).discrepancy_case.id,created.id);
+});
+
+test("UX-C04: receiving cases cover only their own parcel issue in either order",async()=>{
+  const {c,terms,registration}=await signCustomer();
+  const receiver=await staffLogin("receiving");
+  const support=await staffLogin("admin");
+  const offer=(await c.fetch("/catalog")).offers.find((row:{sku_code:string})=>row.sku_code==="apparel-inspection-1");
+  const receiving=(await receiver.fetch("/staff/desk")).locations.find((l:{code:string})=>l.code==="R-01");
+  for(const first of ["quantity","carton","customer"]) {
+    const tracking_no="SF"+randomUUID().replaceAll("-","").slice(0,10).toUpperCase();
+    const items=[1,2].map(n=>({tracking_no,sample_code:"RECEIPT-"+n,supplier_alias:"Fixture",size_label:"M",color_declared:"Blue"}));
+    const {draft}=await createAndPay(c,[{category_id:offer.category_id,offer_id:offer.offer_id,quantity:2,items}],terms);
+    const order=()=>c.fetch("/orders/"+draft.id);
+    const line=(await order()).lines[0].id;
+    const advice=await c.fetch("/me/parcels",{address_id:registration.warehouse_address.id,tracking_no,
+      carrier_code:"sf",order_ids:[draft.id]},"POST",201);
+    const pkg=await receiver.fetch("/staff/intake/check-in",{tracking_no,advice_id:advice.id,carrier_code:"sf",
+      outer_media_ids:[await receiver.photo("intake_outer")],outer_condition:"torn",condition_note:"Outer carton split."},"POST",201);
+    const unpacked=await receiver.fetch("/staff/packages/"+pkg.id+"/items",{revision:pkg.revision,
+      items:[{code:newSampleCode(),location_id:receiving.id}]},"POST",201);
+    const position=(await order()).items[0];
+    await receiver.fetch("/staff/items/"+unpacked.item_ids[0]+"/assign",{revision:1,order_line_id:line,
+      expected_item_id:position.id,evidence_ids:[await receiver.photo("label_photo")]});
+    const actions=async()=> (await c.fetch("/actions")).rows;
+    const decisions=async()=> (await actions()).filter((r:{kind:string;id:string})=>r.kind==="parcel_discrepancy"&&r.id===advice.id);
+    const decision={subject:"Review the remaining discrepancy",message:"Please wait for confirmation.",
+      category:"receipt_mismatch",order_id:draft.id,parcel_id:advice.id,discrepancy_resolution:"wait_remaining"};
+    const reportDamage=(revision:number)=>receiver.fetch(`/staff/receiving/packages/${pkg.id}/exceptions`,{
+      revision,exception_type:"damaged_outer",scope_level:"parcel_level",order_line_id:line,note:"Outer carton torn on delivery."},"POST",201);
+    const reportShortage=(revision:number)=>receiver.fetch("/staff/packages/"+pkg.id+"/discrepancy",{
+      revision,order_id:draft.id,discrepancy_type:"shortage",expected_qty:2,actual_qty:1,note:"One missing unit in this parcel."});
+    assert.equal((await order()).parcels[0].discrepancy_kind,"shortage");
+    await c.fetch("/me/cases",decision,"POST",409);
+    if(first==="customer") {
+      const answered=await c.fetch("/me/cases",{...decision,discrepancy_kind:"shortage"});
+      assert.equal((await order()).parcels[0].discrepancy_kind,"damaged_outer");
+      assert.equal((await decisions())[0].state,"condition_discrepancy");
+      await c.fetch("/me/cases",{...decision,discrepancy_kind:"shortage"},"POST",409);
+      const remaining=await c.fetch("/me/cases",{...decision,discrepancy_kind:"damaged_outer"});
+      assert.notEqual(remaining.id,answered.id);
+      assert.deepEqual(await decisions(),[]);
+      continue;
+    }
+    const quantityFirst=first==="quantity";
+    const initial=await (quantityFirst?reportShortage:reportDamage)(unpacked.revision);
+    assert.ok(initial.ticket_no.startsWith(quantityFirst?"QTY-":"EXC-"));
+    assert.ok((await actions()).some((r:{id:string;kind:string})=>r.kind==="support"&&r.id===initial.ticket_id));
+    const due=(await order()).parcels[0];
+    assert.equal(due.discrepancy_response_due,true);
+    assert.equal(due.discrepancy_case,null);
+    assert.equal(due.discrepancy_kind,quantityFirst?"damaged_outer":"shortage");
+    assert.deepEqual((await decisions()).map((r:{state:string})=>r.state),
+      [quantityFirst?"condition_discrepancy":"quantity_discrepancy"]);
+    await c.fetch("/me/cases",{...decision,discrepancy_kind:quantityFirst?"shortage":"damaged_outer"},"POST",409);
+    const other=await (quantityFirst?reportDamage:reportShortage)(initial.package_revision??initial.revision);
+    assert.ok(other.ticket_no.startsWith(quantityFirst?"EXC-":"QTY-"));
+    const finished=(await order()).parcels[0];
+    assert.equal(finished.discrepancy_response_due,false);
+    assert.equal(finished.discrepancy_kind,null);
+    assert.ok([initial.ticket_id,other.ticket_id].includes(finished.discrepancy_case.id));
+    assert.deepEqual(await decisions(),[]);
+    await c.fetch("/me/cases",{...decision,discrepancy_kind:due.discrepancy_kind},"POST",409);
+    await c.fetch("/me/cases",decision,"POST",409);
+    for(const incident of [initial,other]) {
+      const ticket=await c.fetch("/cases/"+incident.ticket_id);
+      const reply=await c.fetch("/cases/"+incident.ticket_id+"/messages",{revision:ticket.revision,
+        body:"Noted this specific discrepancy. The seller will provide a replacement."});
+      if(incident.ticket_no.startsWith("EXC-")) {
+        await receiver.fetch("/staff/receiving/exceptions/"+incident.id+"/resolve",{note:"Customer reviewed the outer carton."});
+      } else {
+        await support.fetch("/staff/tickets/"+incident.ticket_id+"/events",{kind:"resolve",
+          revision:reply.revision,body:"Seller will supply the missing unit."});
+      }
+      assert.deepEqual(await decisions(),[]);
+      const refreshed=(await order()).parcels[0];
+      assert.equal(refreshed.discrepancy_response_due,false);
+      assert.equal(refreshed.discrepancy_kind,null);
+      assert.ok([initial.ticket_id,other.ticket_id].includes(refreshed.discrepancy_case.id));
+      assert.ok(!(await actions()).some((row:{id:string})=>row.id===incident.ticket_id));
+      await c.fetch("/me/cases",{...decision,discrepancy_kind:due.discrepancy_kind},"POST",409);
+    }
+  }
 });
 
 test("a shared inbound parcel attributes scanned items only to their own inspection orders",async()=>{

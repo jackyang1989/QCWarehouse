@@ -738,9 +738,11 @@ export async function reportIssue(
   category?:z.infer<typeof orderCaseCategory>,
   parcelId?:string,
   photo?:Buffer|Buffer[],
-  discrepancyResolution?:z.infer<typeof discrepancyResolutionKind>
+  discrepancyResolution?:z.infer<typeof discrepancyResolutionKind>,
+  discrepancyKind?:"shortage"|"overage"|"damaged_outer"
 ) {
   const org=organization(actor);
+  guard(!discrepancyKind||discrepancyResolution,"SUPPORT_CONTEXT_MISMATCH","Choose a response for this discrepancy.",422);
   guard(!category||orderId,"ORDER_REQUIRED","Select an order for this type of support case.",422);
   if(discrepancyResolution) {
     guard(orderId&&parcelId&&(category==="receipt_mismatch"||category==="damage_or_loss"),
@@ -757,8 +759,12 @@ export async function reportIssue(
     guard(!orderId||parcel.matches_order,"SUPPORT_CONTEXT_MISMATCH","Choose a parcel linked to this order.",409);
   }
   let packageId:string|undefined;
+  let pendingKind:string|undefined;
+  let quantities:{expected_qty:number;actual_qty:number}|undefined;
   if(discrepancyResolution) {
-    const parcel=(await db.query<{package_id:string;needs_response:boolean}>(`select p.id package_id,receipt.needs_response
+    const parcel=(await db.query<{package_id:string;needs_response:boolean;pending_kind:string;multiple:boolean;expected_qty:number;actual_qty:number}>(
+      `select p.id package_id,receipt.needs_response,receipt.pending_kind,declared.cnt expected_qty,attributed.logged actual_qty,
+        (receipt_issue.quantity_issue and receipt_issue.outer_issue) multiple
       from advice_orders ao join orders o on o.id=ao.order_id and o.org_id=ao.org_id
       join tracking_records t on t.advice_id=ao.advice_id and t.org_id=ao.org_id and t.direction='inbound' and t.closed_at is null
       join packages p on p.id=t.package_id and p.org_id=ao.org_id and (p.advice_id is null or p.advice_id=ao.advice_id)
@@ -767,12 +773,16 @@ export async function reportIssue(
       where ao.order_id=$1 and ao.org_id=$2 and ao.advice_id=$3 for update of p`,[orderId,org,parcelId])).rows;
     guard(parcel.length===1&&parcel[0].needs_response,"SUPPORT_CONTEXT_MISMATCH",
       "No unanswered discrepancy matches this parcel. Refresh the order to check the current case.",409);
+    guard(discrepancyKind?discrepancyKind===parcel[0].pending_kind:!parcel[0].multiple,
+      "SUPPORT_CONTEXT_MISMATCH","The discrepancy changed. Refresh the order and review the affected parcel.",409);
+    pendingKind=parcel[0].pending_kind;
+    if(pendingKind!=="damaged_outer") quantities={expected_qty:parcel[0].expected_qty,actual_qty:parcel[0].actual_qty};
     packageId=parcel[0].package_id;
   }
   const id=uuid();
   const details:Record<string,unknown>={
     ...(parcelId?{parcel_advice_id:parcelId}:{}),
-    ...(discrepancyResolution?{package_id:packageId,discrepancy_resolution:discrepancyResolution}:{}),
+    ...(discrepancyResolution?{package_id:packageId,...quantities,discrepancy_kind:pendingKind,discrepancy_resolution:discrepancyResolution}:{}),
   };
   const ticket=await one(db,`insert into tickets(id,public_no,org_id,order_id,category,subject,next_action_at,details)
     values($1,$2,$3,$4,$5,$6,now()+interval '24 hours',$7) returning id,public_no,state`,

@@ -1,3 +1,7 @@
+import {
+  hasInstructionTarget, instructionModules, loadScopedOrderTasks, measurementPointChanges,
+  sizeChartOrderSql, taskMatchesInstructionScope, type InstructionScope,
+} from "./instruction-scope";
 import { z } from "zod";
 import type { DB } from "../db";
 import { verifySemanticFactIntegrity, type SemanticViolation } from "./ai-semantic-guard";
@@ -207,58 +211,66 @@ export async function validateScopeTargetsAndComputeSpecDiff(
   db: DB,
   orgId: string,
   orderId: string,
-  input: {
+  input: InstructionScope & {
     target_scope_type: InstructionTargetScope;
-    service_group_id?: string | null;
-    order_line_id?: string | null;
-    expected_item_id?: string | null;
     measurement_spec_version_id?: string | null;
   },
 ) {
-  if (input.service_group_id) {
-    const grp = (
-      await db.query<{ id: string; active_measurement_spec_version_id: string | null }>(
-        `SELECT g.id, g.active_measurement_spec_version_id
-         FROM commerce_service_groups g
-         JOIN orders o ON o.commerce_cart_id = g.cart_id
-         WHERE g.id = $1 AND g.org_id = $2 AND o.id = $3`,
-        [input.service_group_id, orgId, orderId],
-      )
-    ).rows[0];
-    guard(grp, "NOT_FOUND", "Referenced service group does not belong to this order.", 404);
-  }
-
+  guard(hasInstructionTarget(input), "VALIDATION_FAILED", "Select the exact target for this instruction.", 422);
   let resolvedLineId = input.order_line_id ?? null;
-  if (input.order_line_id) {
-    const line = (
-      await db.query<{ id: string }>(
-        `SELECT id FROM order_lines WHERE id = $1 AND order_id = $2 AND org_id = $3`,
-        [input.order_line_id, orderId, orgId],
-      )
-    ).rows[0];
-    guard(line, "NOT_FOUND", "Referenced order line does not belong to this order.", 404);
+  if (input.expected_item_id) {
+    const item = (await db.query<{ order_line_id: string }>(
+      `select e.order_line_id from expected_items e join order_lines l on l.id=e.order_line_id
+       where e.id=$1 and e.in_scope and l.order_id=$2 and l.org_id=$3`,
+      [input.expected_item_id, orderId, orgId],
+    )).rows[0];
+    guard(item, "NOT_FOUND", "Expected item is unavailable for this order.", 404);
+    guard(!resolvedLineId || resolvedLineId === item.order_line_id,
+      "VALIDATION_FAILED", "This item does not belong to the selected order line.", 422);
+    resolvedLineId = item.order_line_id;
   }
 
-  if (input.expected_item_id) {
-    const ei = (
-      await db.query<{ id: string; order_line_id: string }>(
-        `SELECT e.id, e.order_line_id
-         FROM expected_items e
-         JOIN order_lines l ON l.id = e.order_line_id
-         WHERE e.id = $1 AND l.order_id = $2 AND l.org_id = $3`,
-        [input.expected_item_id, orderId, orgId],
-      )
-    ).rows[0];
-    guard(ei, "NOT_FOUND", "Referenced expected item does not belong to this order.", 404);
-    if (input.order_line_id) {
-      guard(
-        ei.order_line_id === input.order_line_id,
-        "VALIDATION_FAILED",
-        "Referenced expected_item_id does not belong to the specified order_line_id.",
-        422,
-      );
+  let groupId: string | null = null;
+  let frozenSpecId: string | null = null;
+  if (resolvedLineId || input.service_group_id) {
+    const lines = (await db.query<{
+      id: string; service: string; group_id: string | null; frozen_spec_id: string | null;
+      attributes: Record<string, unknown>;
+    }>(
+      `select l.id, st.code service, g.id group_id, l.options->>'measurement_spec_version_id' frozen_spec_id,
+              l.attributes
+       from order_lines l join orders o on o.id=l.order_id and o.org_id=l.org_id
+       join service_offers so on so.id=l.offer_id join service_types st on st.id=so.service_type_id
+       left join commerce_service_groups g on g.id::text=l.options->>'service_group_id'
+         and g.org_id=o.org_id and g.converted_order_id=o.id and g.cart_id=o.commerce_cart_id
+       where l.order_id=$1 and l.org_id=$2 and ($3::uuid is null or l.id=$3)
+         and ($4::uuid is null or g.id=$4)`,
+      [orderId, orgId, resolvedLineId, input.service_group_id ?? null],
+    )).rows;
+    guard(lines.length === 1, "NOT_FOUND", "No matching order line or converted service group.", 404);
+    const line = lines[0];
+    resolvedLineId = line.id;
+    groupId = line.group_id;
+    frozenSpecId = line.frozen_spec_id;
+    if (input.target_scope_type === "comparison_group") {
+      guard(["compare", "reference_match"].includes(line.service),
+        "VALIDATION_FAILED", "Choose a comparison or reference matching line.", 422);
     }
-    if (!resolvedLineId) resolvedLineId = ei.order_line_id;
+    if (input.target_scope_type === "module") {
+      guard(instructionModules(line.attributes).includes(input.target_module_code!),
+        "VALIDATION_FAILED", "Choose a module purchased for this order line.", 422);
+    }
+  }
+  if (input.target_sku_ref) {
+    const found = await db.query(
+      `select 1 from order_lines l join expected_items e on e.order_line_id=l.id and e.in_scope
+       left join order_line_item_links a on a.expected_item_id=e.id and a.org_id=l.org_id and a.unlinked_at is null
+       left join warehouse_items w on w.id=a.item_id and w.org_id=l.org_id
+       where l.order_id=$1 and l.org_id=$2 and ($3::uuid is null or l.id=$3) and ($4::uuid is null or e.id=$4)
+         and upper(trim($5::text)) in (upper(trim(e.declared_fields->>'sku_code')),upper(trim(w.actual_attributes->>'sku_code')))
+       limit 1`, [orderId, orgId, resolvedLineId, input.expected_item_id ?? null, input.target_sku_ref],
+    );
+    guard(found.rows.length, "VALIDATION_FAILED", "The selected SKU is not in this scope.", 422);
   }
 
   let previousSpecId: string | null = null;
@@ -277,9 +289,11 @@ export async function validateScopeTargetsAndComputeSpecDiff(
         rows: Array<Record<string, unknown>>;
       }>(
         `SELECT id, spec_code, version_no, status, unit, measurement_basis, evaluation_mode, parent_spec_version_id, rows
-         FROM measurement_spec_versions
-         WHERE id = $1 AND org_id = $2`,
-        [input.measurement_spec_version_id, orgId],
+         FROM measurement_spec_versions s
+         WHERE s.id = $1 AND s.org_id = $2 AND ${sizeChartOrderSql("$3")}
+           AND (s.service_group_id IS NULL OR s.service_group_id = $4::uuid)
+         FOR SHARE OF s`,
+        [input.measurement_spec_version_id, orgId, orderId, groupId],
       )
     ).rows[0];
     guard(nextSpec, "NOT_FOUND", "Measurement specification version not found.", 404);
@@ -292,16 +306,8 @@ export async function validateScopeTargetsAndComputeSpecDiff(
 
     if (nextSpec.parent_spec_version_id) {
       previousSpecId = nextSpec.parent_spec_version_id;
-    } else if (input.service_group_id) {
-      const grp = (
-        await db.query<{ active_measurement_spec_version_id: string | null }>(
-          `SELECT active_measurement_spec_version_id FROM commerce_service_groups WHERE id = $1 AND org_id = $2`,
-          [input.service_group_id, orgId],
-        )
-      ).rows[0];
-      if (grp?.active_measurement_spec_version_id && grp.active_measurement_spec_version_id !== nextSpec.id) {
-        previousSpecId = grp.active_measurement_spec_version_id;
-      }
+    } else if (frozenSpecId && frozenSpecId !== nextSpec.id) {
+      previousSpecId = frozenSpecId;
     }
 
     if (previousSpecId) {
@@ -322,22 +328,10 @@ export async function validateScopeTargetsAndComputeSpecDiff(
       ).rows[0];
 
       if (prevSpec) {
-        const prevRows = new Map<string, Record<string, unknown>>();
-        for (const r of Array.isArray(prevSpec.rows) ? prevSpec.rows : []) {
-          const k = String(r.pom_code ?? r.label_en ?? r.label ?? r.name ?? "");
-          if (k) prevRows.set(k, r);
-        }
-        const changedPoints: Array<Record<string, unknown>> = [];
-        for (const r of Array.isArray(nextSpec.rows) ? nextSpec.rows : []) {
-          const k = String(r.pom_code ?? r.label_en ?? r.label ?? r.name ?? "");
-          if (!k) continue;
-          const prev = prevRows.get(k);
-          if (!prev) {
-            changedPoints.push({ point: k, change: "added", next: r });
-          } else if (JSON.stringify(prev) !== JSON.stringify(r)) {
-            changedPoints.push({ point: k, change: "modified", previous: prev, next: r });
-          }
-        }
+        const changedPoints = measurementPointChanges(
+          Array.isArray(prevSpec.rows) ? prevSpec.rows : [],
+          Array.isArray(nextSpec.rows) ? nextSpec.rows : [],
+        );
         specDiffSummary = {
           previous_spec_id: prevSpec.id,
           previous_version_no: prevSpec.version_no,
@@ -373,7 +367,7 @@ export async function detectOrderInstructionExecutionStage(
   db: DB,
   orderId: string,
   orderState: string,
-  scope: { target_scope_type?: string | null; order_line_id?: string | null; expected_item_id?: string | null },
+  scope: InstructionScope,
 ): Promise<"pre_inspection" | "inspection_started" | "qa_submitted" | "report_published"> {
   const publishedReport = (
     await db.query<{ id: string }>(
@@ -389,40 +383,7 @@ export async function detectOrderInstructionExecutionStage(
     return "report_published";
   }
 
-  let scopedTasks: Array<{ state: string }>;
-  if (scope.expected_item_id) {
-    scopedTasks = (
-      await db.query<{ state: string }>(
-        `SELECT t.state
-         FROM inspection_tasks t
-         LEFT JOIN order_line_item_links l ON l.id = t.assignment_id
-         LEFT JOIN group_members gm ON gm.group_id = t.group_id
-         LEFT JOIN order_line_item_links gl ON gl.id = gm.assignment_id
-         WHERE (l.expected_item_id = $1 OR gl.expected_item_id = $1)
-           AND t.state <> 'VOID'`,
-        [scope.expected_item_id],
-      )
-    ).rows;
-  } else if (scope.order_line_id) {
-    scopedTasks = (
-      await db.query<{ state: string }>(
-        `SELECT t.state
-         FROM inspection_tasks t
-         WHERE t.order_line_id = $1 AND t.state <> 'VOID'`,
-        [scope.order_line_id],
-      )
-    ).rows;
-  } else {
-    scopedTasks = (
-      await db.query<{ state: string }>(
-        `SELECT t.state
-         FROM inspection_tasks t
-         JOIN order_lines ol ON ol.id = t.order_line_id
-         WHERE ol.order_id = $1 AND t.state <> 'VOID'`,
-        [orderId],
-      )
-    ).rows;
-  }
+  const scopedTasks = (await loadScopedOrderTasks(db, orderId)).filter(task => taskMatchesInstructionScope(task, scope));
 
   if (scopedTasks.some((t) => t.state === "SUBMITTED" || t.state === "QA_APPROVED")) {
     return "qa_submitted";
@@ -563,9 +524,8 @@ export async function submitOrderInstruction(
     input,
   );
   const executionStage = await detectOrderInstructionExecutionStage(db, orderId, order.state, {
-    target_scope_type: input.target_scope_type,
+    ...input,
     order_line_id: resolvedLineId,
-    expected_item_id: input.expected_item_id ?? null,
   });
 
   const origLocale = inferTextLocale(input.body, input.source_locale);
@@ -1050,6 +1010,8 @@ export async function respondToInstructionClarification(
       service_group_id: instr.service_group_id,
       order_line_id: instr.order_line_id,
       expected_item_id: instr.expected_item_id,
+      target_module_code: instr.target_module_code,
+      target_sku_ref: instr.target_sku_ref,
       measurement_spec_version_id: input.measurement_spec_version_id,
     });
     prevSpecId = scopeCheck.previousSpecId ?? prevSpecId;
@@ -1185,8 +1147,11 @@ export async function assessOrderInstruction(
 
   const executionStage = await detectOrderInstructionExecutionStage(db, order.id, order.state, {
     target_scope_type: instr.target_scope_type,
+    service_group_id: instr.service_group_id,
     order_line_id: instr.order_line_id,
     expected_item_id: instr.expected_item_id,
+    target_module_code: instr.target_module_code,
+    target_sku_ref: instr.target_sku_ref,
   });
 
   const nextCategory = input.category ?? String(instr.category);
@@ -2482,8 +2447,11 @@ export async function getStaffInstructionDetail(db: DB, actor: Actor, instructio
   ).rows;
   const liveExecutionStage = await detectOrderInstructionExecutionStage(db, instr.order_id, instr.order_state, {
     target_scope_type: instr.target_scope_type,
+    service_group_id: instr.service_group_id,
     order_line_id: instr.order_line_id,
     expected_item_id: instr.expected_item_id,
+    target_module_code: instr.target_module_code,
+    target_sku_ref: instr.target_sku_ref,
   });
 
   const taskBindings = (

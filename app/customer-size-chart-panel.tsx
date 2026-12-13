@@ -7,7 +7,8 @@ import { request, RequestError, stamp, Table, Tag, useLoad, type Row } from "./u
 
 interface Props {
   locale: EnabledLocale;
-  serviceGroupId: string;
+  serviceGroupId?: string;
+  orderId?: string;
   groupLabel: string;
   activeSpec: {
     id: string;
@@ -55,6 +56,7 @@ interface PurchaseMaterialInputs {
 export function CustomerSizeChartPanel({
   locale,
   serviceGroupId,
+  orderId,
   groupLabel,
   activeSpec,
   purchaseMaterialsCount,
@@ -70,20 +72,34 @@ export function CustomerSizeChartPanel({
   const [previewBroken, setPreviewBroken] = useState(false);
   const [showAllRows, setShowAllRows] = useState(false);
 
+  const target = { service_group_id: serviceGroupId, order_id: orderId };
+  const query = new URLSearchParams();
+  if (orderId) query.set("order_id", orderId);
+  if (serviceGroupId) query.set("service_group_id", serviceGroupId);
+  const chartLabels: Record<string, [string, string]> = {
+    draft: ["Draft", "草稿"], confirmed: ["Confirmed", "已确认"], superseded: ["Superseded", "已被替换"],
+    garment_flat: ["Garment flat", "成衣平铺"], garment_full_circumference: ["Garment circumference", "成衣整围"],
+    body_size_reference: ["Body reference", "人体参考"], natural_relaxed: ["Relaxed", "自然平放"],
+    stretched: ["Stretched", "拉伸后"], both_recorded: ["Relaxed and stretched", "自然与拉伸均记录"],
+    flat_half: ["Flat half", "平铺半围"], full_circumference: ["Full circumference", "整围"], linear: ["Linear", "直线"],
+    record_actual_only: ["Actual measurements only", "仅记录实测值"], spec_with_tolerance: ["Spec with tolerance", "标准值及公差"],
+    conflict: ["Conflict", "有冲突"], low_conf: ["Low confidence", "低置信度"], verified: ["Verified", "已核对"], pending: ["Pending", "待核对"],
+  };
+  const chartLabel = (key:string) => chartLabels[key]?.[zh ? 1 : 0] ?? "—";
   const ocrStatusLoad = useLoad(expanded ? "/me/ocr/status" : null);
-  const specsLoad = useLoad(expanded ? `/me/size-charts?service_group_id=${encodeURIComponent(serviceGroupId)}` : null);
+  const specsLoad = useLoad(expanded && query.size ? `/me/size-charts?${query}` : null);
   const historySpecsLoad = useLoad(expanded ? "/me/size-charts?status=confirmed" : null);
-  const materialsLoad = useLoad(expanded ? `/me/purchase-materials?service_group_id=${encodeURIComponent(serviceGroupId)}` : null);
+  const materialsLoad = useLoad(expanded && !orderId && serviceGroupId ? `/me/purchase-materials?service_group_id=${encodeURIComponent(serviceGroupId)}` : null);
 
   // Size chart creation form state
   const [rawTableText, setRawTableText] = useState("");
-  const [specTitle, setSpecTitle] = useState(`${groupLabel} Size Spec`);
+  const [specTitle, setSpecTitle] = useState(zh ? `${groupLabel} 尺码规格` : `${groupLabel} Size Spec`);
   const [selectedSpecId, setSelectedSpecId] = useState<string>("");
   const [confirmFlagged, setConfirmFlagged] = useState(false);
   const [bodySizeConfirmed, setBodySizeConfirmed] = useState(false);
   const [suggestedTolConfirmed, setSuggestedTolConfirmed] = useState(false);
   const [reuseSpecId, setReuseSpecId] = useState("");
-  const [manualPointLabel, setManualPointLabel] = useState("Chest Width (flat half)");
+  const [manualPointLabel, setManualPointLabel] = useState(zh ? "胸宽（平铺半围）" : "Chest Width (flat half)");
   const [manualSize, setManualSize] = useState("M");
   const [manualTarget, setManualTarget] = useState("54");
   const [manualTol, setManualTol] = useState("1.0");
@@ -102,7 +118,8 @@ export function CustomerSizeChartPanel({
   const [sizeChartFile, setSizeChartFile] = useState<File | null>(null);
   const [materialInputs, setMaterialInputs] = useState<Record<string, PurchaseMaterialInputs>>({});
 
-  const specs: Row[] = specsLoad.data?.specs ?? [];
+  const specs: Row[] = (specsLoad.data?.specs ?? []).filter((s:Row) =>
+    !orderId || (s.order_id === orderId && (s.service_group_id ?? null) === (serviceGroupId ?? null)));
   const activeEditingSpec: Row | undefined = specs.find((s) => s.id === selectedSpecId) ?? specs[0];
   const historySpecs: Row[] = historySpecsLoad.data?.specs ?? [];
   const materials: Row[] = materialsLoad.data?.materials ?? [];
@@ -179,7 +196,7 @@ export function CustomerSizeChartPanel({
     setNoticeMsg(undefined);
     try {
       const res = await request("/me/size-charts", "POST", {
-        service_group_id: serviceGroupId,
+        ...target,
         title: specTitle,
         source_kind: "csv_paste",
         raw_table_text: rawTableText,
@@ -208,7 +225,7 @@ export function CustomerSizeChartPanel({
       const targetNum = manualEvalMode === "record_actual_only" ? null : Number(manualTarget || 0);
       const tolNum = manualEvalMode === "record_actual_only" ? null : Number(manualTol || 0);
       const res = await request("/me/size-charts", "POST", {
-        service_group_id: serviceGroupId,
+        ...target,
         title: specTitle,
         source_kind: "manual",
         evaluation_mode: manualEvalMode,
@@ -218,7 +235,7 @@ export function CustomerSizeChartPanel({
             size_label: manualSize.trim() || "M",
             point_code: manualPointLabel.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "pom_1",
             point_label: manualPointLabel.trim() || "Chest Width",
-            circumference_mode: manualPointLabel.toLowerCase().includes("half") ? "flat_half" : "linear",
+            circumference_mode: /half|半围/i.test(manualPointLabel) ? "flat_half" : "linear",
             stretch_state: "natural_relaxed",
             unit: manualUnit,
             target_value: targetNum,
@@ -251,7 +268,7 @@ export function CustomerSizeChartPanel({
     try {
       const mediaId = await uploadPrivateAttachment(sizeChartFile);
       const res = await request("/me/size-charts", "POST", {
-        service_group_id: serviceGroupId,
+        ...target,
         title: specTitle,
         source_kind: useOcr ? "ocr_assisted" : "manual",
         source_media_id: mediaId,
@@ -283,12 +300,12 @@ export function CustomerSizeChartPanel({
     setErrorMsg(undefined);
     try {
       const res = await request("/me/size-charts", "POST", {
-        service_group_id: serviceGroupId,
+        ...target,
         source_kind: "history_reuse",
         reuse_spec_version_id: reuseSpecId,
       });
       setSelectedSpecId(String(res.spec.id));
-      setNoticeMsg(zh ? "已复制历史确认规格为新草稿，确认后绑定本服务组。" : "Copied historical spec into new draft.");
+      setNoticeMsg(zh ? "已复制历史确认规格为新草稿，请核对后再确认。" : "Copied historical spec into new draft.");
       specsLoad.reload();
       onUpdated();
     } catch (e) {
@@ -298,38 +315,42 @@ export function CustomerSizeChartPanel({
     }
   }
 
+  function persistDraft(specId:string) {
+    return request(`/me/size-charts/${specId}`, "PATCH", {
+      evaluation_mode: draftEvalMode,
+      unit: draftUnit,
+      measurement_basis: draftBasis,
+      body_size_conversion_confirmed: bodySizeConfirmed,
+      suggested_tolerance_confirmed: suggestedTolConfirmed,
+      rows: draftRows.map((r) => ({
+        ...(r.row_id ? { row_id: r.row_id } : {}),
+        sku_ref: r.sku_ref,
+        size_label: r.size_label,
+        item_index: r.item_index,
+        point_code: r.point_code,
+        point_label: r.point_label,
+        measurement_method: r.measurement_method,
+        circumference_mode: r.circumference_mode,
+        stretch_state: r.stretch_state ?? "natural_relaxed",
+        unit: r.unit,
+        target_value: r.target_value.trim() ? Number(r.target_value) : null,
+        tolerance_plus: r.tolerance_plus.trim() ? Number(r.tolerance_plus) : null,
+        tolerance_minus: r.tolerance_minus.trim() ? Number(r.tolerance_minus) : null,
+        confidence: r.confidence,
+        low_confidence_flag: r.low_confidence_flag,
+        semantic_conflict_flag: r.semantic_conflict_flag,
+        conflict_reason: r.conflict_reason,
+        human_verified: r.human_verified,
+      })),
+    });
+  }
+
   async function saveDraftChanges(specId: string) {
     setBusy(true);
     setErrorMsg(undefined);
     setNoticeMsg(undefined);
     try {
-      await request(`/me/size-charts/${specId}`, "PATCH", {
-        evaluation_mode: draftEvalMode,
-        unit: draftUnit,
-        measurement_basis: draftBasis,
-        body_size_conversion_confirmed: bodySizeConfirmed,
-        suggested_tolerance_confirmed: suggestedTolConfirmed,
-        rows: draftRows.map((r) => ({
-          ...(r.row_id ? { row_id: r.row_id } : {}),
-          sku_ref: r.sku_ref,
-          size_label: r.size_label,
-          item_index: r.item_index,
-          point_code: r.point_code,
-          point_label: r.point_label,
-          measurement_method: r.measurement_method,
-          circumference_mode: r.circumference_mode,
-          stretch_state: r.stretch_state ?? "natural_relaxed",
-          unit: r.unit,
-          target_value: r.target_value.trim() ? Number(r.target_value) : null,
-          tolerance_plus: r.tolerance_plus.trim() ? Number(r.tolerance_plus) : null,
-          tolerance_minus: r.tolerance_minus.trim() ? Number(r.tolerance_minus) : null,
-          confidence: r.confidence,
-          low_confidence_flag: r.low_confidence_flag,
-          semantic_conflict_flag: r.semantic_conflict_flag,
-          conflict_reason: r.conflict_reason,
-          human_verified: r.human_verified,
-        })),
-      });
+      await persistDraft(specId);
       setNoticeMsg(zh ? "已保存草稿修改与公差，核对无误后可点击确认锁定。" : "Saved draft edits; confirm to lock version.");
       specsLoad.reload();
       onUpdated();
@@ -344,6 +365,8 @@ export function CustomerSizeChartPanel({
     setBusy(true);
     setErrorMsg(undefined);
     try {
+      // Confirm the edited rows, never an older draft still on the server.
+      await persistDraft(specId);
       await request(`/me/size-charts/${specId}/confirm`, "POST", {
         evaluation_mode: draftEvalMode,
         unit: draftUnit,
@@ -353,7 +376,9 @@ export function CustomerSizeChartPanel({
         confirm_flagged_rows: confirmFlagged,
       });
       setNoticeMsg(
-        zh
+        orderId ? (zh ? "候选版本已锁定。请回到要求中选择此版本并提交；仓库标准暂未变更。"
+          : "Candidate locked. Select this version in the request and submit it. Warehouse criteria have not changed.")
+          : zh
           ? "已锁定不可变尺码规格版本，仓库将按该确认版本执行测量。"
           : "Confirmed & locked immutable measurement spec version.",
       );
@@ -466,14 +491,14 @@ export function CustomerSizeChartPanel({
     <div className="card flat stack-xs" style={{ padding: 10, borderColor: "#e5e7eb" }}>
       <div className="card-head">
         <div className="row small" style={{ gap: 8, flexWrap: "wrap" }}>
-          <strong>{zh ? "选填：尺码表规格与采购参考资料" : "Optional: Size Chart & Purchase Reference"}</strong>
-          <Tag tone={activeSpec ? "green" : "gray"}>
+          <strong>{orderId ? (zh ? "新建或修订本范围的尺码表" : "Create or revise a chart for this scope") : zh ? "选填：尺码表规格与采购参考资料" : "Optional: Size Chart & Purchase Reference"}</strong>
+          {!orderId && <Tag tone={activeSpec ? "green" : "gray"}>
             {activeSpec
-              ? `${activeSpec.spec_code} v${activeSpec.version_no} (${activeSpec.evaluation_mode})`
+              ? `${activeSpec.spec_code} v${activeSpec.version_no} (${chartLabel(activeSpec.evaluation_mode)})`
               : zh
                 ? "未附尺码表 · 默认仅记录实测值"
                 : "No chart attached · Record actual only"}
-          </Tag>
+          </Tag>}
           {purchaseMaterialsCount > 0 && (
             <Tag tone="blue">{zh ? `已附资料 ${purchaseMaterialsCount} 份` : `${purchaseMaterialsCount} ref(s)`}</Tag>
           )}
@@ -486,7 +511,8 @@ export function CustomerSizeChartPanel({
       {expanded && (
         <div className="stack-xs" style={{ marginTop: 8 }}>
           <p className="small muted">
-            {zh
+            {orderId ? (zh ? "确认规格后还需选中该版本并提交要求。确认不会自动授权或更改仓库作业标准。"
+              : "After confirmation, select the version and submit your request. Confirmation alone does not authorize or change warehouse work.") : zh
               ? "全部为选填：无需商品档案、SKU 清单或采购截图即可完成下单；若上传，OCR 仅输出独立文字候选，必须人工确认后才锁定版本。"
               : "100% optional: checkout never requires product profiles, SKUs, or screenshots. Any OCR output stays candidate-only until human confirmation."}
             {" "}
@@ -497,7 +523,7 @@ export function CustomerSizeChartPanel({
               : null}
           </p>
 
-          <div className="row" style={{ gap: 8 }}>
+          {!orderId && <div className="row" style={{ gap: 8 }}>
             <button
               type="button"
               className={`button sm ${tab === "size_chart" ? "primary" : "ghost"}`}
@@ -512,8 +538,10 @@ export function CustomerSizeChartPanel({
             >
               {zh ? "选填采购凭证 / 备注" : "Optional Purchase Reference"}
             </button>
-          </div>
+          </div>}
 
+          {specsLoad.error && <div role="alert">{zh ? "尺码表读取失败。" : "Could not load charts."}
+            <button type="button" onClick={specsLoad.reload}>{zh ? "重试" : "Retry"}</button></div>}
           {errorMsg && <div className="small" style={{ color: "#b91c1c" }}>{errorMsg}</div>}
           {noticeMsg && <div className="small" style={{ color: "#0369a1" }}>{noticeMsg}</div>}
 
@@ -610,7 +638,7 @@ export function CustomerSizeChartPanel({
                       >
                         {specs.map((sp) => (
                           <option key={sp.id} value={sp.id}>
-                            {sp.spec_code} v{sp.version_no} ({sp.status}) · {sp.title}
+                            {sp.spec_code} v{sp.version_no} ({chartLabel(sp.status)}) · {sp.title}
                           </option>
                         ))}
                       </select>
@@ -621,9 +649,9 @@ export function CustomerSizeChartPanel({
                     <>
                       <div className="row small" style={{ gap: 6, flexWrap: "wrap" }}>
                         <strong>{activeEditingSpec.spec_code} v{activeEditingSpec.version_no}</strong>
-                        <Tag tone={activeEditingSpec.status === "confirmed" ? "green" : "yellow"}>{activeEditingSpec.status}</Tag>
-                        <Tag tone="blue">{activeEditingSpec.measurement_basis}</Tag>
-                        <Tag tone="gray">{activeEditingSpec.stretch_state}</Tag>
+                        <Tag tone={activeEditingSpec.status === "confirmed" ? "green" : "yellow"}>{chartLabel(activeEditingSpec.status)}</Tag>
+                        <Tag tone="blue">{chartLabel(activeEditingSpec.measurement_basis)}</Tag>
+                        <Tag tone="gray">{chartLabel(activeEditingSpec.stretch_state)}</Tag>
                         {activeEditingSpec.spec_sha256 && <code className="code">{String(activeEditingSpec.spec_sha256).slice(0, 12)}</code>}
                       </div>
 
@@ -669,8 +697,8 @@ export function CustomerSizeChartPanel({
                             <label className="small">
                               {zh ? "测量口径" : "Basis"}
                               <select value={draftBasis} onChange={(e) => setDraftBasis(e.target.value as "garment_flat" | "garment_full_circumference" | "body_size_reference")}>
-                                <option value="garment_flat">{zh ? "成衣平铺 (garment_flat)" : "Garment flat"}</option>
-                                <option value="garment_full_circumference">{zh ? "成衣整围 (full_circum)" : "Garment full circum."}</option>
+                                <option value="garment_flat">{zh ? "成衣平铺" : "Garment flat"}</option>
+                                <option value="garment_full_circumference">{zh ? "成衣整围" : "Garment full circum."}</option>
                                 <option value="body_size_reference">{zh ? "人体参考 (需人工确认)" : "Body size reference"}</option>
                               </select>
                             </label>
@@ -697,9 +725,9 @@ export function CustomerSizeChartPanel({
                                       setDraftRows((prev) => prev.map((row, i) => (i === idx ? { ...row, circumference_mode: v } : row)));
                                     }}
                                   >
-                                    <option value="flat_half">flat_half</option>
-                                    <option value="full_circumference">full_circum</option>
-                                    <option value="linear">linear</option>
+                                    <option value="flat_half">{chartLabel("flat_half")}</option>
+                                    <option value="full_circumference">{chartLabel("full_circumference")}</option>
+                                    <option value="linear">{chartLabel("linear")}</option>
                                   </select>
                                   <select
                                     value={r.unit}
@@ -755,7 +783,7 @@ export function CustomerSizeChartPanel({
                                     }}
                                   />
                                   {r.semantic_conflict_flag || r.low_confidence_flag ? (
-                                    <Tag tone="yellow">{r.semantic_conflict_flag ? "conflict" : "low_conf"}</Tag>
+                                    <Tag tone="yellow">{chartLabel(r.semantic_conflict_flag ? "conflict" : "low_conf")}</Tag>
                                   ) : null}
                                 </label>,
                               ])}
@@ -785,7 +813,7 @@ export function CustomerSizeChartPanel({
                           {activeEditingSpec.tolerance_source === "platform_suggested_confirmed" && (
                             <label className="row small" style={{ gap: 6 }}>
                               <input type="checkbox" checked={suggestedTolConfirmed} onChange={(e) => setSuggestedTolConfirmed(e.target.checked)} />
-                              <span>{zh ? "我确认采用平台建议公差默认值（TASK-196）" : "Confirm platform-suggested tolerance defaults"}</span>
+                              <span>{zh ? "我确认采用平台建议的默认公差" : "Confirm platform-suggested tolerance defaults"}</span>
                             </label>
                           )}
                           <label className="row small" style={{ gap: 6 }}>
@@ -804,10 +832,10 @@ export function CustomerSizeChartPanel({
                               rows={(showAllRows ? (activeEditingSpec.rows as Row[]) : (activeEditingSpec.rows as Row[]).slice(0, 15)).map((r) => [
                                 <span key="s">{r.sku_ref ? `${r.sku_ref} / ${r.size_label}` : r.size_label}</span>,
                                 <span key="p">{r.point_label}</span>,
-                                <span key="b" className="small">{r.circumference_mode} · {r.unit}</span>,
-                                <span key="v" className="mono">{r.target_value != null ? `${r.target_value} +${r.tolerance_plus ?? 0}/-${r.tolerance_minus ?? 0}` : "actual_only"}</span>,
+                                <span key="b" className="small">{chartLabel(r.circumference_mode)} · {r.unit}</span>,
+                                <span key="v" className="mono">{r.target_value != null ? `${r.target_value} +${r.tolerance_plus ?? 0}/-${r.tolerance_minus ?? 0}` : chartLabel("record_actual_only")}</span>,
                                 <Tag key="st" tone={r.semantic_conflict_flag || r.low_confidence_flag ? "yellow" : r.human_verified ? "green" : "gray"}>
-                                  {r.semantic_conflict_flag ? "conflict" : r.low_confidence_flag ? "low_conf" : r.human_verified ? "verified" : "pending"}
+                                  {chartLabel(r.semantic_conflict_flag ? "conflict" : r.low_confidence_flag ? "low_conf" : r.human_verified ? "verified" : "pending")}
                                 </Tag>,
                               ])}
                             />
@@ -828,7 +856,7 @@ export function CustomerSizeChartPanel({
                       )}
                     </>
                   ) : (
-                    <p className="small muted">{zh ? "本服务组尚未绑定尺码表版本，默认按实测值记录。" : "No size chart attached yet; warehouse records actual measurements by default."}</p>
+                    <p className="small muted">{orderId ? (zh ? "当前范围暂无尺码表。" : "No charts for this scope yet.") : zh ? "本服务组尚未绑定尺码表版本，默认按实测值记录。" : "No size chart attached yet; warehouse records actual measurements by default."}</p>
                   )}
                 </div>
               </div>

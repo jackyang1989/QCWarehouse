@@ -735,6 +735,7 @@ export async function orderDetail(db:DB,actor:Actor,id:string) {
     attributed.logged logged_item_count,attributed.identified identified_item_count,
     attributed.damaged damaged_item_count,attributed.item_codes,${inboundParcelOrders}>1 shared_parcel,
     ${inboundShortageConfirmed} shortage_confirmed,receipt.needs_response discrepancy_response_due,
+    case when receipt.needs_response then receipt.pending_kind end discrepancy_kind,
     case when receipt_case.id is not null then jsonb_build_object('id',receipt_case.id,'public_no',receipt_case.public_no,
       'state',receipt_case.state,'discrepancy_resolution',receipt_case.resolution,'created_at',receipt_case.created_at) end discrepancy_case
     from advice_orders ao join orders o on o.id=ao.order_id and o.org_id=ao.org_id
