@@ -3718,10 +3718,12 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   if(method==="GET" && path==="/staff/admin/ai/costs") {
     return privateJson(await transaction(db=>getAdminAiCostLedger(db,actorRequired(actor),hash(getCookie(req,"session")))));
   }
-  if(method==="POST" && path==="/staff/admin/ai/costs/reconcile") {
+  if(method==="POST" && (path==="/staff/admin/ai/costs/reconcile" ||
+      path==="/staff/admin/ai/costs/evidence" || path==="/staff/admin/ai/costs/evidence/review")) {
+    const action=path.endsWith("/review")?"review":path.endsWith("/evidence")?"submit":"reconcile";
     csrf(req);
     const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),body=await input(req);
-    return privateJson(await transaction(db=>recordAiCostReconciliation(db,a,hash(getCookie(req,"session")),body,{path,key})),201);
+    return privateJson(await transaction(db=>recordAiCostReconciliation(db,a,hash(getCookie(req,"session")),body,{path,key,action})),201);
   }
 
   // ---------- TASK-192 9-Purpose Routing, Prompts, Glossary, Jobs & Semantic Evals ----------

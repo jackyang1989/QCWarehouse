@@ -949,6 +949,7 @@ test("PKG-3 Wave 18 (TASK-191): AI providers, encrypted secrets, capability prob
     }
     const wrong = await recovered();
     const wrongLine = await evidence(wrong,2,{auditId:h.auditId});
+    assert.equal((await open(wrong)).can_submit_evidence,false);
     await finance.fetch(reconcile,wrongLine,"POST",409);
     await finance.fetch(reconcile,{...wrongLine,reservation_id:h.reservation_id},"POST",409);
     for (const item of [
@@ -1054,21 +1055,21 @@ test("PKG-3 Wave 18 (TASK-191): AI providers, encrypted secrets, capability prob
     assert.equal(mockUpstreamCalls,calls);
   });
 
+  const simultaneous = async (client:Client,path:string,body:unknown) => {
+    const csrf=client.getCookie("qcw_csrf")!;
+    const req=new Request(appOrigin+"/api/v1"+path,{method:"POST",headers:{
+      cookie:`session=${client.getCookie("session")}; qcw_csrf=${csrf}`,
+      origin:appOrigin,"x-csrf-token":csrf,"Idempotency-Key":randomUUID(),"content-type":"application/json",
+    },body:JSON.stringify(body)});
+    const res=await handle(req,path);
+    return {status:res.status,data:await res.json()};
+  };
   await suite.test("A08: two finance writers, a late fallback receipt, and an already-received attempt each count once", async () => {
     const calls = mockUpstreamCalls;
     const hold=await recovered({fallback:true});
     const body=await evidence(hold,4);
     assert.equal((await open(hold)).leg,"fallback");
-    const simultaneous = async (client:Client) => {
-      const csrf=client.getCookie("qcw_csrf")!;
-      const req=new Request(appOrigin+"/api/v1"+reconcile,{method:"POST",headers:{
-        cookie:`session=${client.getCookie("session")}; qcw_csrf=${csrf}`,
-        origin:appOrigin,"x-csrf-token":csrf,"Idempotency-Key":randomUUID(),"content-type":"application/json",
-      },body:JSON.stringify(body)});
-      const res=await handle(req,reconcile);
-      return {status:res.status,data:await res.json()};
-    };
-    const results=await Promise.all([simultaneous(finance),simultaneous(admin1)]);
+    const results=await Promise.all([simultaneous(finance,reconcile,body),simultaneous(admin1,reconcile,body)]);
     assert.deepEqual(results.map(r=>r.status).sort(),[201,409]);
     assert.equal(results.find(r=>r.status===409)!.data.error.code,"AI_HOLD_NOT_OPEN");
     const before=(await finance.fetch("/staff/admin/ai/overview")).metrics;
@@ -1107,6 +1108,150 @@ test("PKG-3 Wave 18 (TASK-191): AI providers, encrypted secrets, capability prob
     await finance.fetch(reconcile,duplicateBody,"POST",409);
     assert.deepEqual(await status(duplicateHeader),{status:"unknown_pending",settled_cents:null});
     assert.equal(mockUpstreamCalls,calls);
+  });
+
+  const stagePath = ledger + "/evidence";
+  const reviewPath = stagePath + "/review";
+  const proposedLine = (h: Hold, cents = 11) => ({
+    reservation_id: h.reservation_id, instance_id: h.instance_id, recovery_audit_id: h.auditId,
+    source_kind: cents ? "provider_statement" : "provider_confirmation",
+    provider_invoice_ref: "W18-"+randomUUID(), provider_line_ref: "LINE-42",
+    provider_attempt_ref: "req-"+randomUUID(), source_line_sha256: sha256("w18-line-"+randomUUID()),
+    currency: "USD", billing_period: "2026-11", outcome: cents ? "charged" : "confirmed_no_charge", billed_cents: cents,
+  });
+  const decision = (line: ReturnType<typeof proposedLine>, submission_id: string) => ({
+    reservation_id: line.reservation_id, instance_id: line.instance_id, submission_id,
+    decision: "confirm", confirmed_exact_attempt: true, provider_attempt_ref: line.provider_attempt_ref,
+    source_line_sha256: line.source_line_sha256,
+  });
+  const reviewCount = async (h: Hold) => (await pool.query(
+    "select count(*)::int n from ai_reservation_billing_evidence where reservation_id=$1", [h.reservation_id])).rows[0].n;
+
+  await suite.test("A10: manual source requires a separate blind review, then a separate finance reconciliation", async () => {
+    const h=await recovered(), line=proposedLine(h);
+    const calls=mockUpstreamCalls;
+    const fresh=await open(h);
+    assert.equal(fresh.can_submit_evidence,true);
+    assert.equal(fresh.pending_submission,null);
+    const mfa=(client:Client,expired:boolean)=>pool.query(
+      "update sessions set mfa_at=now()-make_interval(mins=>$2) where token_hash=$1",
+      [sha256(client.getCookie("session")!),expired?16:0]);
+    const stageKey=randomUUID(), reviewKey=randomUUID();
+    await reviewer.fetch(stagePath,line,"POST",403);
+    for (const invalid of [
+      {currency:"CNY"}, {billed_cents:0}, {billed_cents:0.5}, {outcome:"confirmed_no_charge"},
+      {source_kind:"manual_guess"}, {provider_invoice_ref:"sk-test-not-a-reference"},
+      {provider_line_ref:"a@b.test"}, {provider_attempt_ref:h.key}, {provider_attempt_ref:h.reservation_id},
+      {provider_attempt_ref:"unknown"}, {source_line_sha256:"0".repeat(64)}, {notes:"not evidence"},
+    ]) await finance.fetch(stagePath,{...line,...invalid},"POST",422);
+    await finance.fetch(stagePath,{...line,recovery_audit_id:"9000001"},"POST",409);
+    const staged=(await finance.fetch(stagePath,line,"POST",201,stageKey)).submission;
+    assert.equal(staged.status,"pending");
+    await mfa(finance,true);
+    await finance.fetch(stagePath,line,"POST",403,stageKey);
+    await mfa(finance,false);
+    const seen=await open(h);
+    assert.equal(seen.reconciliation_state,"pending_review");
+    assert.equal(seen.can_submit_evidence,false);
+    assert.equal(seen.pending_submission.can_review,false);
+    assert.equal(seen.evidence_id,null);
+    const reviewRow=(await admin1.fetch(ledger)).open_reservations.find((r:any)=>r.reservation_id===h.reservation_id);
+    assert.equal(reviewRow.pending_submission.can_review,true);
+    assert.equal(reviewRow.pending_submission.provider_line_ref,line.provider_line_ref);
+    assert.ok(!JSON.stringify(reviewRow).includes(line.provider_attempt_ref));
+    assert.ok(!JSON.stringify(reviewRow).includes(line.source_line_sha256));
+    await assert.rejects(pool.query("update ai_billing_evidence_submissions set billed_cents=4 where id=$1",
+      [staged.submission_id]),{code:"23514"});
+    await finance.fetch(stagePath,line,"POST",409);
+    const check=decision(line,staged.submission_id);
+    await finance.fetch(reviewPath,check,"POST",403);
+    await reviewer.fetch(reviewPath,check,"POST",403);
+    await admin1.fetch(reviewPath,{...check,billed_cents:2},"POST",422);
+    await admin1.fetch(reviewPath,{...check,confirmed_exact_attempt:false},"POST",422);
+    await admin1.fetch(reviewPath,{...check,provider_attempt_ref:"other-attempt"},"POST",409);
+    await admin1.fetch(reviewPath,{...check,source_line_sha256:sha256("other-line")},"POST",409);
+    assert.equal(await reviewCount(h),0);
+    assert.deepEqual(await status(h),{status:"unknown_pending",settled_cents:null});
+
+    const [decision1,decision2]=await Promise.all([
+      admin1.fetch(reviewPath,check,"POST",201,reviewKey),admin1.fetch(reviewPath,check,"POST",201,reviewKey),
+    ]);
+    assert.equal(decision1.review.status,"manual_verified");
+    assert.equal(decision1.evidence_id,decision2.evidence_id);
+    assert.equal(await reviewCount(h),1);
+    await mfa(admin1,true);
+    await admin1.fetch(reviewPath,check,"POST",403,reviewKey);
+    await mfa(admin1,false);
+    await admin2.fetch(reviewPath,check,"POST",409);
+    const reviewed=await open(h);
+    assert.equal(reviewed.evidence_source,"manual_verified");
+    assert.equal(reviewed.reconciliation_state,"ready");
+    assert.equal(reviewed.pending_submission,null);
+    assert.equal(reviewed.billed_cents,11);
+    assert.deepEqual(await status(h),{status:"unknown_pending",settled_cents:null});
+    const body={instance_id:h.instance_id,reservation_id:h.reservation_id,evidence_id:decision1.evidence_id};
+    await finance.fetch(reconcile,body,"POST",201);
+    assert.deepEqual(await status(h),{status:"settled",settled_cents:11});
+    const recorded=(await finance.fetch(ledger)).adjustments.find((r:any)=>r.evidence_id===body.evidence_id);
+    assert.equal(recorded.evidence_source,"manual_verified");
+    const events=(await pool.query(
+      "select actor_id,action,after from audit_events where entity_type='ai_billing_evidence_submissions' and entity_id=$1 order by id",
+      [staged.submission_id])).rows;
+    assert.deepEqual(events.map(x=>x.action),["ai_billing_evidence_submitted","ai_billing_evidence_reviewed"]);
+    assert.notEqual(events[0].actor_id,events[1].actor_id);
+    assert.ok(!JSON.stringify(events).includes(line.provider_attempt_ref));
+    assert.equal(mockUpstreamCalls,calls);
+  });
+
+  await suite.test("A11: ambiguous source stays held, stale approvals cannot target corrections, receipt wins before review", async () => {
+    const h=await recovered({fallback:true}), current=proposedLine(h,0);
+    const first=(await admin1.fetch(stagePath,current,"POST",201)).submission;
+    const decline={instance_id:h.instance_id,reservation_id:h.reservation_id,submission_id:first.submission_id,
+      decision:"reject",reason_code:"ambiguous_attempt"};
+    await admin1.fetch(reviewPath,decline,"POST",403);
+    const rejection=await finance.fetch(reviewPath,decline,"POST",201);
+    assert.equal(rejection.evidence_id,null);
+    assert.equal(rejection.review.reason_code,"ambiguous_attempt");
+    assert.equal(await reviewCount(h),0);
+    assert.equal((await open(h)).can_submit_evidence,true);
+    assert.deepEqual(await status(h),{status:"unknown_pending",settled_cents:null});
+    const replacement=proposedLine(h,0);
+    const next=(await admin1.fetch(stagePath,replacement,"POST",201)).submission;
+    await finance.fetch(reviewPath,decision(current,first.submission_id),"POST",409);
+    await finance.fetch(reviewPath,decision(current,next.submission_id),"POST",409);
+    const approved=await finance.fetch(reviewPath,decision(replacement,next.submission_id),"POST",201);
+    assert.deepEqual(await status(h),{status:"unknown_pending",settled_cents:null});
+    await admin1.fetch(reconcile,{reservation_id:h.reservation_id,instance_id:h.instance_id,
+      evidence_id:approved.evidence_id},"POST",201);
+    assert.deepEqual(await status(h),{status:"released",settled_cents:0});
+    const other=await recovered({fallback:true}), line=proposedLine(other);
+    await admin1.fetch(stagePath,{...line,provider_attempt_ref:replacement.provider_attempt_ref},"POST",409);
+    await admin1.fetch(stagePath,{...line,source_line_sha256:replacement.source_line_sha256},"POST",409);
+    const stale=(await admin1.fetch(stagePath,line,"POST",201)).submission;
+    await receipt(other,null);
+    await finance.fetch(reviewPath,decision(line,stale.submission_id),"POST",409);
+    assert.equal(await reviewCount(other),0);
+    assert.deepEqual(await status(other),{status:"unknown_pending",settled_cents:null});
+  });
+
+  await suite.test("A12: simultaneous independent acceptance and rejection cannot both succeed", async () => {
+    const h=await recovered(), line=proposedLine(h);
+    const staged=(await finance.fetch(stagePath,line,"POST",201)).submission;
+    const outcomes=await Promise.all([
+      simultaneous(admin1,reviewPath,decision(line,staged.submission_id)),
+      simultaneous(admin2,reviewPath,{instance_id:h.instance_id,reservation_id:h.reservation_id,
+        submission_id:staged.submission_id,decision:"reject",reason_code:"source_mismatch"}),
+    ]);
+    assert.deepEqual(outcomes.map(x=>x.status).sort(),[201,409]);
+    const winner=outcomes.find(x=>x.status===201)!.data;
+    assert.equal(outcomes.find(x=>x.status===409)!.data.error.code,"AI_EVIDENCE_STALE");
+    assert.equal(await reviewCount(h),winner.review.status==="manual_verified"?1:0);
+    assert.equal((await open(h)).reconciliation_state,winner.evidence_id?"ready":"evidence_required");
+    assert.deepEqual(await status(h),{status:"unknown_pending",settled_cents:null});
+    const audit=await pool.query(
+      "select actor_id from audit_events where action='ai_billing_evidence_reviewed' and entity_id=$1",
+      [staged.submission_id]);
+    assert.equal(audit.rowCount,1);
   });
 
   await suite.test("A09: a proven no-charge line frees capacity under the same lock; actuals can exceed the original cap", async () => {

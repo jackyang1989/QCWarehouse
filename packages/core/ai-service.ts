@@ -123,6 +123,38 @@ const holdReconciliationSchema = z.strictObject({
 });
 export const reconciliationSchema = z.union([invoiceSchema, holdReconciliationSchema]);
 
+const opaqueProviderRef = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/)
+  .refine((ref) => !/^(unknown|pending|unmatched|unverified|none|missing|null|undefined)$/i.test(ref) &&
+    !/(^|[._:-])(?:sk|rk|pk|bearer|authorization|api[_-]?key|token|password|secret)[._:-]|^eyJ[A-Za-z0-9_-]+\./i.test(ref),
+    "Use only a redacted provider reference.");
+const independentCheck = {
+  provider_attempt_ref: opaqueProviderRef,
+  source_line_sha256: z.string().regex(/^[a-f0-9]{64}$/)
+    .refine((s) => s !== hash("") && !/^([a-f0-9])\1+$/.test(s), "A line-specific SHA-256 digest is required."),
+};
+const submitBillingEvidenceSchema = z.strictObject({
+  instance_id: z.uuid(),
+  reservation_id: z.uuid(),
+  recovery_audit_id: z.string().regex(/^[1-9][0-9]{0,18}$/),
+  source_kind: z.enum(["provider_statement", "provider_confirmation"]),
+  provider_invoice_ref: opaqueProviderRef,
+  provider_line_ref: opaqueProviderRef,
+  ...independentCheck,
+  billing_period: z.string().regex(/^[0-9]{4}-(0[1-9]|1[0-2])$/),
+  currency: z.literal("USD"),
+  outcome: z.enum(["charged", "confirmed_no_charge"]),
+  billed_cents: z.number().int().min(0).max(2147483647),
+}).refine((s) => (s.outcome === "charged") === (s.billed_cents > 0),
+  "Only a confirmed no-charge line has zero billed cents.");
+const reviewTarget = { submission_id: z.uuid(), reservation_id: z.uuid(), instance_id: z.uuid() };
+const reviewBillingEvidenceSchema = z.discriminatedUnion("decision", [
+  z.strictObject({ ...reviewTarget, decision: z.literal("confirm"), confirmed_exact_attempt: z.literal(true), ...independentCheck }),
+  z.strictObject({
+    ...reviewTarget, decision: z.literal("reject"),
+    reason_code: z.enum(["ambiguous_attempt","source_mismatch","amount_mismatch","invalid_evidence"]),
+  }),
+]);
+
 export type AiInstanceRow = {
   id: string;
   instance_key: string;
@@ -1413,7 +1445,7 @@ export async function runSyntheticTranslationTest(
 // The recovery audit is immutable. A retry can advance job.attempts or change
 // the job's state, but can never redirect an older hold to a different leg.
 // Reading and posting use this same selection, under a reservation lock for POST.
-async function openAiReservationHolds(db: DB, reservationId?: string) {
+async function openAiReservationHolds(db: DB, actor: Actor, reservationId?: string) {
   return (await db.query(
     `select r.id as reservation_id, r.instance_id, r.model_id, r.rate_version_id, r.purpose_code,
             r.period_day::text, r.period_month, r.reserved_cents, rv.currency as budget_currency,
@@ -1421,12 +1453,23 @@ async function openAiReservationHolds(db: DB, reservationId?: string) {
             split_part(r.reservation_key, ':', 4) as leg, r.created_at,
             e.id as evidence_id, e.billing_period, e.provider_invoice_ref, e.provider_line_ref,
             e.billed_cents, e.outcome, e.currency, e.verified_at,
+            case when s.status='manual_verified' and s.evidence_id=e.id then 'manual_verified' end as evidence_source,
+            not exists (select 1 from ai_reservation_billing_evidence any_line
+              where any_line.reservation_id=r.id) as can_submit_evidence,
+            case when s.status='pending' then jsonb_build_object(
+              'submission_id',s.id, 'reservation_id',s.reservation_id, 'instance_id',s.instance_id,
+              'recovery_audit_id',s.recovery_audit_id::text, 'provider_invoice_ref',s.provider_invoice_ref,
+              'provider_line_ref',s.provider_line_ref, 'source_kind',s.source_kind, 'billing_period',s.billing_period,
+              'currency',s.currency, 'outcome',s.outcome, 'billed_cents',s.billed_cents,
+              'submitted_at',s.submitted_at, 'can_review',s.submitted_by<>$3::uuid
+            ) end as pending_submission,
             case
-              when e.id is null then 'evidence_required'
               when rv.id is null or rv.approved_by is null or rv.currency <> 'USD'
                 or rv.rate_source not in ('official_schedule','contract_rate')
                 or rv.input_micros_per_1k_tokens is null or rv.output_micros_per_1k_tokens is null
                 or e.currency <> rv.currency then 'budget_unit_unverified'
+              when s.status='pending' then 'pending_review'
+              when e.id is null then 'evidence_required'
               when exists (select 1 from ai_cost_reconciliation_adjustments d
                 where d.instance_id=r.instance_id and d.evidence_id is null
                   and lower(trim(d.provider_invoice_ref))=lower(e.provider_invoice_ref))
@@ -1453,25 +1496,35 @@ async function openAiReservationHolds(db: DB, reservationId?: string) {
      left join ai_model_rate_versions rv on rv.id=r.rate_version_id and rv.model_id=r.model_id
      left join ai_reservation_billing_evidence e on e.reservation_id=r.id and e.instance_id=r.instance_id
        and e.recovery_audit_id=a.id and e.verified_at>=a.at and e.verified_at<=clock_timestamp()
+     left join ai_billing_evidence_submissions s on s.reservation_id=r.id and s.instance_id=r.instance_id
+       and s.recovery_audit_id=a.id and s.status<>'rejected'
      where r.status='unknown_pending' and r.settled_cents is null and r.settled_at is null
        and ($2::uuid is null or r.id=$2)
        and not exists (select 1 from ai_invocations v where v.reservation_id=r.id
          or v.attempt_key in (r.reservation_key,r.reservation_key||'-fail',r.reservation_key||':exc'))
        and not exists (select 1 from ai_cost_reconciliation_adjustments d where d.reservation_id=r.id)
      order by r.created_at, r.id`,
-    [categoryLabelEntity, reservationId ?? null],
-  )).rows;
+    [categoryLabelEntity, reservationId ?? null, actor.id],
+  )).rows.map(row => {
+    row.can_submit_evidence &&= row.reconciliation_state === "evidence_required" && !row.pending_submission;
+    return row;
+  });
 }
 
-async function reconcileAiReservationHold(db: DB, actor: Actor, input: z.infer<typeof holdReconciliationSchema>) {
+async function lockOpenAiHold(db: DB, actor: Actor, input: {reservation_id:string; instance_id:string}) {
   // Do not acquire a translation job/queue lock here. The receipt writer may
   // already hold those locks. A fresh statement after FOR UPDATE observes
   // any real invocation committed by that writer while we waited.
   await one(db, "select id from ai_budget_reservations where id=$1 and instance_id=$2 for update",
     [input.reservation_id, input.instance_id]);
-  const rows = await openAiReservationHolds(db, input.reservation_id);
+  const rows = await openAiReservationHolds(db, actor, input.reservation_id);
   const hold = rows[0];
   guard(rows.length === 1 && hold, "AI_HOLD_NOT_OPEN", "Refresh the pending reservations before reconciling.");
+  return hold;
+}
+
+async function reconcileAiReservationHold(db: DB, actor: Actor, input: z.infer<typeof holdReconciliationSchema>) {
+  const hold = await lockOpenAiHold(db, actor, input);
   guard(hold.evidence_id === input.evidence_id, "AI_HOLD_EVIDENCE_REQUIRED",
     "A verified provider statement for this exact reservation is required.");
   guard(hold.reconciliation_state === "ready", "AI_HOLD_REVIEW_REQUIRED",
@@ -1492,6 +1545,7 @@ async function reconcileAiReservationHold(db: DB, actor: Actor, input: z.infer<t
   guard(result.rowCount === 1, "AI_HOLD_NOT_OPEN", "The reservation has changed.");
   await audit(db, actor, "ai_cost_reconciled", "ai_cost_reconciliation_adjustments", adjustment.id, {
     instance_id: hold.instance_id, reservation_id: hold.reservation_id, evidence_id: hold.evidence_id,
+    evidence_source: hold.evidence_source,
     recovery_audit_id: hold.recovery_audit_id, job_id: hold.job_id, attempt: hold.attempt, leg: hold.leg,
     status, reserved_cents: hold.reserved_cents, billed_cents: adjustment.billed_cents,
     billing_period: adjustment.billing_period, currency: adjustment.currency,
@@ -1499,19 +1553,106 @@ async function reconcileAiReservationHold(db: DB, actor: Actor, input: z.infer<t
   return { adjustment };
 }
 
+// Manual verification is a separate provenance path. Never store the raw
+// provider attempt locator and never expose either blind check in the DTO.
+async function checkProviderLineAvailable(
+  db: DB, instanceId: string, invoice: string, line: string, digest: string, attemptRef: string,
+) {
+  const conflict = await db.query(
+    `select 1 from ai_reservation_billing_evidence
+       where line_sha256=$4 or (instance_id=$1 and lower(provider_invoice_ref)=lower($2) and lower(provider_line_ref)=lower($3))
+     union all select 1 from ai_cost_reconciliation_adjustments
+       where instance_id=$1 and evidence_id is null and lower(trim(provider_invoice_ref))=lower($2)
+     union all select 1 from ai_invocations
+       where instance_id=$1 and lower(provider_request_id)=lower($5)
+     limit 1`, [instanceId, invoice, line, digest, attemptRef]);
+  guard(!conflict.rowCount, "AI_EVIDENCE_CONFLICT", "The provider line or attempt is already accounted for.");
+}
+
+async function submitAiBillingEvidence(db: DB, actor: Actor, input: z.infer<typeof submitBillingEvidenceSchema>) {
+  const hold = await lockOpenAiHold(db, actor, input);
+  guard(hold.can_submit_evidence && hold.recovery_audit_id === input.recovery_audit_id,
+    "AI_EVIDENCE_NOT_ELIGIBLE", "Refresh the pending hold and verify its source and currency.");
+  guard(![hold.job_id, hold.reservation_id, hold.instance_id].includes(input.provider_attempt_ref.toLowerCase()) &&
+    !input.provider_attempt_ref.toLowerCase().startsWith("job:"), "AI_EVIDENCE_NOT_ELIGIBLE",
+    "The attempt reference must identify the provider original, not a local record.", 422);
+  await checkProviderLineAvailable(db, input.instance_id, input.provider_invoice_ref, input.provider_line_ref,
+    input.source_line_sha256, input.provider_attempt_ref);
+  const submission = await one(db,
+    `insert into ai_billing_evidence_submissions (
+       reservation_id, instance_id, recovery_audit_id, provider_invoice_ref, provider_line_ref,
+       provider_attempt_sha256, source_kind, source_line_sha256, billing_period, currency, outcome,
+       billed_cents, submitted_by
+     ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+     returning id as submission_id, reservation_id, instance_id, recovery_audit_id::text, status, submitted_at`,
+    [hold.reservation_id, hold.instance_id, hold.recovery_audit_id, input.provider_invoice_ref, input.provider_line_ref,
+     hash(input.provider_attempt_ref), input.source_kind, input.source_line_sha256, input.billing_period, input.currency,
+     input.outcome, input.billed_cents, actor.id]);
+  await audit(db, actor, "ai_billing_evidence_submitted", "ai_billing_evidence_submissions", submission.submission_id, {
+    reservation_id: hold.reservation_id, recovery_audit_id: hold.recovery_audit_id, source_kind: input.source_kind,
+  });
+  return { submission };
+}
+
+async function reviewAiBillingEvidence(db: DB, actor: Actor, input: z.infer<typeof reviewBillingEvidenceSchema>) {
+  const hold = await lockOpenAiHold(db, actor, input);
+  const staged = await one(db,
+    `select * from ai_billing_evidence_submissions
+     where id=$1 and reservation_id=$2 and instance_id=$3 and recovery_audit_id=$4 for update`,
+    [input.submission_id, hold.reservation_id, hold.instance_id, hold.recovery_audit_id]);
+  guard(staged.status === "pending" && hold.pending_submission?.submission_id === staged.id,
+    "AI_EVIDENCE_STALE", "The selected submission is no longer pending.");
+  guard(staged.submitted_by !== actor.id, "SELF_REVIEW_FORBIDDEN",
+    "A different finance reviewer must verify the provider original.", 403);
+
+  let evidenceId: string | null = null;
+  if (input.decision === "confirm") {
+    guard(hash(input.provider_attempt_ref) === staged.provider_attempt_sha256 &&
+      input.source_line_sha256 === staged.source_line_sha256, "AI_EVIDENCE_MISMATCH",
+      "The independently checked provider original does not match the submission.");
+    await checkProviderLineAvailable(db, staged.instance_id, staged.provider_invoice_ref, staged.provider_line_ref,
+      staged.source_line_sha256, input.provider_attempt_ref);
+    const evidence = await one<{id:string}>(db,
+      `insert into ai_reservation_billing_evidence (
+         reservation_id, instance_id, recovery_audit_id, provider_invoice_ref, provider_line_ref,
+         line_sha256, billing_period, currency, outcome, billed_cents, verified_at
+       ) select reservation_id, instance_id, recovery_audit_id, provider_invoice_ref, provider_line_ref,
+                source_line_sha256, billing_period, currency, outcome, billed_cents, clock_timestamp()
+         from ai_billing_evidence_submissions where id=$1 and status='pending' and submitted_by<>$2
+       returning id`, [staged.id, actor.id]);
+    evidenceId = evidence.id;
+  }
+  const review = await one(db,
+    `update ai_billing_evidence_submissions
+     set status=$2, reviewed_by=$3, reviewed_at=clock_timestamp(), reason_code=$4, evidence_id=$5
+     where id=$1 and status='pending' and submitted_by<>$3
+     returning id as submission_id, status, reviewed_at, reason_code`,
+    [staged.id, evidenceId ? "manual_verified" : "rejected", actor.id,
+     input.decision === "reject" ? input.reason_code : null, evidenceId]);
+  await audit(db, actor, "ai_billing_evidence_reviewed", "ai_billing_evidence_submissions", staged.id, {
+    reservation_id: staged.reservation_id, recovery_audit_id: staged.recovery_audit_id, evidence_id: evidenceId,
+    status: review.status, reason_code: review.reason_code, source_kind: staged.source_kind,
+  });
+  return { review, evidence_id: evidenceId };
+}
+
 export async function recordAiCostReconciliation(
   db: DB,
   actor: Actor,
   sessionHash: string,
   rawBody: Record<string, unknown>,
-  request: { path: string; key: string },
+  request: { path: string; key: string; action: "submit" | "review" | "reconcile" },
 ) {
   // Check the current session even on a cached successful response.
   role(actor, ...AI_FINANCE_ROLES);
   await requireStaffMfa(db, actor, sessionHash, 15);
-  const input = reconciliationSchema.parse(rawBody);
+  const input = request.action === "submit" ? submitBillingEvidenceSchema.parse(rawBody)
+    : request.action === "review" ? reviewBillingEvidenceSchema.parse(rawBody)
+    : reconciliationSchema.parse(rawBody);
   return idempotent(db, actor.id + ":" + request.path, request.key, input, async () => {
     await lockAiBudget(db, input.instance_id);
+    if ("submission_id" in input) return reviewAiBillingEvidence(db, actor, input);
+    if ("provider_attempt_ref" in input) return submitAiBillingEvidence(db, actor, input);
     return "reservation_id" in input
       ? reconcileAiReservationHold(db, actor, input)
       : recordAiInvoiceAdjustment(db, actor, input);
@@ -1772,10 +1913,11 @@ export async function getAdminAiCostLedger(db: DB, actor: Actor, sessionHash: st
     throw error;
   }
   const adjustments = (await db.query(
-    `select d.*, e.outcome, e.provider_line_ref
+    `select d.*, e.outcome, e.provider_line_ref, s.status as evidence_source
        from ai_cost_reconciliation_adjustments d
        left join ai_reservation_billing_evidence e on e.id=d.evidence_id
+       left join ai_billing_evidence_submissions s on s.evidence_id=e.id and s.status='manual_verified'
        order by d.created_at desc limit 100`,
   )).rows;
-  return { ...summary, adjustments, open_reservations: await openAiReservationHolds(db) };
+  return { ...summary, adjustments, open_reservations: await openAiReservationHolds(db, actor) };
 }
