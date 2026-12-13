@@ -1,4 +1,5 @@
 import type { DB } from "../db";
+import { requireStaffMfa } from "./auth";
 import { getEffectiveCommercialApproval } from "./commercial-approval";
 import { audit, guard, lock, one, role, type Actor } from "./common";
 import { verifiedDeployedAcceptance } from "./production-acceptance";
@@ -220,9 +221,32 @@ async function acceptedPublication(db: DB, acceptance: Acceptance) {
   )).rows[0] ?? null;
 }
 
-export async function publishProductionCommerce(
-  db: DB, actor: Actor, target: { bookId: string } | { policyId: string },
+export type ProductionTarget = { bookId: string } | { policyId: string };
+
+// Called after serializing the actor/path/key. The session and role captured
+// before reading the HTTP body may no longer be current after either wait.
+export async function requireCurrentLaunchOperator(
+  db: DB, actor: Actor, sessionHash: string, mode: "production" | "staging_only",
 ) {
+  role(actor, "super_admin");
+  await lock(db, mode === "production" ? "commercial_approval:197b" : "launch:signoff");
+  // Older rehearsal accounts need not have a staff profile. A production
+  // publisher must have one, and a disabled profile never confers access.
+  const active = await db.query(
+    `SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id AND u.status = 'active'
+       JOIN staff_roles r ON r.user_id = u.id AND r.role = 'super_admin'
+       LEFT JOIN staff_profiles p ON p.user_id = u.id
+     WHERE s.token_hash = $1 AND s.user_id = $2 AND s.kind = 'staff'
+       AND s.revoked_at IS NULL AND s.expires_at > statement_timestamp() AND s.auth_version = u.auth_version
+       AND (($3::boolean AND p.user_id IS NULL)
+         OR (p.employment_status = 'active' AND p.account_security_status = 'active'))`,
+    [sessionHash, actor.id, mode === "staging_only"],
+  );
+  guard(active.rowCount === 1, "FORBIDDEN", "A current administrator session is required.", 403);
+  if (mode === "production") await requireStaffMfa(db, actor, sessionHash, 15, "statement");
+}
+
+async function publicationContext(db: DB, actor: Actor, target: ProductionTarget) {
   role(actor, "super_admin");
   await lock(db, "commercial_approval:197b");
   const acceptance = await currentAcceptance();
@@ -231,7 +255,23 @@ export async function publishProductionCommerce(
   guard(versions && ("bookId" in target ? versions.book_id === target.bookId : versions.policy_id === target.policyId),
     "PRODUCTION_APPROVAL_REQUIRED", "A current TASK-197B approval and matching accepted pricing and SLA versions are required.", 403);
 
-  const existing = await acceptedPublication(db, acceptance);
+  return { acceptance, versions, existing: await acceptedPublication(db, acceptance) };
+}
+
+// A cached success is historical evidence, never authority to insert a
+// replacement publication. Return only a projection of current facts.
+export async function revalidatePublishedCommerce(db: DB, actor: Actor, target: ProductionTarget, receipt: unknown) {
+  const { versions, existing } = await publicationContext(db, actor, target);
+  guard(existing && receipt && typeof receipt === "object", "PRODUCTION_APPROVAL_REQUIRED",
+    "The accepted publication is no longer available.", 403);
+  const current = { publication_id: existing.id, ...versions, publication_scope: "production" as const };
+  guard(Object.entries(current).every(([key, value]) => (receipt as Record<string, unknown>)[key] === value),
+    "PRODUCTION_APPROVAL_REQUIRED", "The receipt does not match the current publication.", 403);
+  return current;
+}
+
+export async function publishProductionCommerce(db: DB, actor: Actor, target: ProductionTarget) {
+  const { acceptance, versions, existing } = await publicationContext(db, actor, target);
   if (existing) return { publication_id: existing.id, ...versions, publication_scope: "production" as const };
 
   const publication = await one<{ id: string }>(db,

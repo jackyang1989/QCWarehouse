@@ -67,6 +67,7 @@ import { createAttributionRequestSchema, createParcelAttributionRequest, createP
 import { initializeCapacitySlaDefaults } from "./capacity-sla-seed";
 import { calculateWorkloadAndSla, extendOrderSlaCommitment, getCapacityPolicyDetail, getOrderSlaCommitments, getWarehouseCapacityDashboard, listCapacitySlaPolicies, pauseOrderSlaCommitment, publishCapacityPolicy, resumeOrderSlaCommitment, retireCapacityPolicy, rollbackCapacityPolicy, saveCapacityPolicyDraft, startOrderSlaCommitment, submitCapacityPolicy } from "./capacity-sla-engine";
 import { completeLaborEvent, correctLaborEvent, generateStandardCostMatrix, getCostModelDetail, getLaborCostOverview, getLaborStatistics, getOrderCostProfitBreakdown, listCostModels, listLaborBaselines, listLaborEvents, markStaleOpenLaborEventsPendingCalibration, pauseLaborEvent, publishCostModel, recordBackgroundSystemMetric, recordOrderCostEntry, resumeLaborEvent, retireCostModel, rollbackCostModel, saveCostModelDraft, simulateUnitEconomicsAndMargin, startLaborEvent, submitCostModel, updateLaborBaselineAssumption } from "./labor-cost-engine";
+import { requireCurrentLaunchOperator, revalidatePublishedCommerce, type ProductionTarget } from "./production-commerce";
 import { batchAdjustPricingBook, clonePricingBook, createUnifiedQuote, exportPricingBookSnapshot, getPricingBookDetail, getPricingOverview, getPublicPublishedPricingProjection, getUnifiedQuoteDetail, listPricingBooks, listPricingBookVersions, publishPricingBook, quoteRequestSchema, retirePricingBook, revokeScheduledPricingBookVersion, rollbackPricingBook, runSection43WorkedExamples, savePricingBookDraft, submitPricingBook, verifyAndLockUnifiedQuote } from "./pricing-engine";
 import { batchPublishMeasurementTemplates, cloneMeasurementTemplate, getMeasurementOverview, getMeasurementTemplateDetail, listMeasurementTemplates, listMeasurementTemplateVersions, MEASUREMENT_READ_ROLES, publishMeasurementTemplate, retireMeasurementTemplate, rollbackMeasurementTemplate, saveCameraPreset, saveMeasurementTemplateDraft, submitMeasurementTemplate } from "./measurement-templates";
 import { batchKnowledgeTransition, cloneProductType, compileKnowledgeTaskBlueprint, exportKnowledgeSnapshot, getCatalogFormSchema, getKnowledgeRevisionHistory, getPublicCatalogKnowledge, listKnowledgeEntities, listKnowledgeOverview, parseKnowledgeKind, publishKnowledgeEntity, retireKnowledgeEntity, rollbackKnowledgeEntity, saveKnowledgeEntity, submitKnowledgeEntity } from "./knowledge-base";
@@ -250,7 +251,7 @@ import {
 } from "./support-center";
 import { approveDisposalCase, approveIncidentResolution, approveStocktake, createDisposalCase, createIncident, createLocations, createStocktake, customerReadIncident, customerRespondIncident, executeDisposalCase, listIncidents, listOverdueAndRestrictedQueue, listStocktakes, locationBatchSchema, locationMaster, proposeIncidentResolution, resolveIncidentCompensation, scanStocktakeItem, setLocationActive, storageMovementDesk, submitStocktake } from "./storage";
 import { listCategoryLabels, publishCategoryLabel, publishCategoryLabelSchema, saveCategoryLabel, saveCategoryLabelSchema, withdrawCategoryLabel } from "./category-localization";
-import { acceptScope, approveCapability, cancelOrder, computeOrderRefundStage, configureLegalEntity, convertOrderToTwo, createCapability, createCategory, createTermsVersion, discrepancyResolutionKind, evaluateLaunchReadiness, exportCustomerPrivacyData, extendOrderArrival, holdOrder, moveItem, newTemplate, orderCaseCategory, retireSkuPriceWrite, publishTemplate, publishTermsVersion, recordLaunchSignoff, recordRecoveryDrill, recordRehearsalRun, reportIssue, requestCustomerPrivacyAction, requestOrderAfterSales, respondOrderMismatch, resumeOrder, revokeCapability, scopeProposal, scopeReview, setAddress, setDisposalExecutionSwitch, setOfferEnabled, staffSchemas, systemHealthAndBackupCheck, updateBusinessCalendar, updateCategoryStatus, updateWarehouseAddress, upsertOffer } from "./operations";
+import { acceptScope, approveCapability, cancelOrder, computeOrderRefundStage, configureLegalEntity, convertOrderToTwo, createCapability, createCategory, createTermsVersion, discrepancyResolutionKind, evaluateLaunchReadiness, exportCustomerPrivacyData, extendOrderArrival, holdOrder, moveItem, newTemplate, orderCaseCategory, retireSkuPriceWrite, publishTemplate, publishTermsVersion, recordLaunchSignoff, requireStagingSignoff, recordRecoveryDrill, recordRehearsalRun, reportIssue, requestCustomerPrivacyAction, requestOrderAfterSales, respondOrderMismatch, resumeOrder, revokeCapability, scopeProposal, scopeReview, setAddress, setDisposalExecutionSwitch, setOfferEnabled, staffSchemas, systemHealthAndBackupCheck, updateBusinessCalendar, updateCategoryStatus, updateWarehouseAddress, upsertOffer } from "./operations";
 import {
   approvePrivacyRequest,
   completeManualPrivacyTask,
@@ -2078,8 +2079,19 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return extraWrite(req,path,actor,staffSchemas.rehearsalRun,recordRehearsalRun,201);
   if(method==="POST" && path==="/staff/admin/legal-entity")
     return extraWrite(req,path,actor,staffSchemas.legalEntity,configureLegalEntity);
-  if(method==="POST" && path==="/staff/admin/launch-signoff")
-    return extraWrite(req,path,actor,staffSchemas.launchSignoff,recordLaunchSignoff);
+  if(method==="POST" && path==="/staff/admin/launch-signoff") {
+    csrf(req);
+    const a=actorRequired(actor), key=idSchema.parse(req.headers.get("idempotency-key"));
+    const data=staffSchemas.launchSignoff.parse(await input(req)), scope=a.id+":"+path;
+    return privateJson(await transaction(async db=>{
+      requireStagingSignoff(a,data.target_mode);
+      await lock(db,scope+":"+key);
+      await requireCurrentLaunchOperator(db,a,hash(getCookie(req,"session")),"staging_only");
+      const result=await idempotent(db,scope,key,data,()=>recordLaunchSignoff(db,a,data));
+      requireStagingSignoff(a,result?.effective_mode,result?.signoff?.target_mode,result?.signoff?.effective_mode);
+      return result;
+    }));
+  }
   const manual=path.match(/^\/orders\/([a-f0-9-]{36})\/manual-quote-request$/i);
   if(method==="POST" && manual) return extraWrite(req,path,actor,z.object({revision:revSchema,reason:z.string().trim().min(4).max(1200)}),
     (db,a)=>{ organization(a); idSchema.parse(manual[1]); return retiredOrderEntry(db,a,"requestManualQuote"); });
@@ -4095,7 +4107,9 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       return extraWrite(req,path,actor,z.object({note:z.string().optional()}),(db,a,b)=>submitPricingBook(db,a,id,b.note,staffSessionHash));
     }
     if(act==="publish") {
-      return extraWrite(req,path,actor,z.object({note:z.string().optional(),publication_scope:z.enum(["sandbox_acceptance","production_pending_197b","production"]).optional()}),(db,a,b)=>publishPricingBook(db,a,id,b.note,staffSessionHash,b.publication_scope));
+      return commercialPublicationWrite(req,path,actor,{bookId:id},
+        z.object({note:z.string().optional(),publication_scope:z.enum(["sandbox_acceptance","production_pending_197b","production"]).optional()}),
+        (db,a,b)=>publishPricingBook(db,a,id,b.note,staffSessionHash,b.publication_scope));
     }
     if(act==="retire") {
       return extraWrite(req,path,actor,z.object({note:z.string().optional()}),(db,a,b)=>retirePricingBook(db,a,id,b.note,staffSessionHash));
@@ -4250,7 +4264,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
       return extraWrite(req,path,actor,z.object({note:z.string().optional()}).default({}),(db,a,b)=>submitCapacityPolicy(db,a,id,b.note,staffSessionHash));
     }
     if(act==="publish") {
-      return extraWrite(req,path,actor,z.object({publication_scope:z.enum(["sandbox_acceptance","production"]).optional(),note:z.string().optional()}).default({}),
+      return commercialPublicationWrite(req,path,actor,{policyId:id},
+        z.object({publication_scope:z.enum(["sandbox_acceptance","production"]).optional(),note:z.string().optional()}).default({}),
         (db,a,b)=>publishCapacityPolicy(db,a,id,b,staffSessionHash));
     }
     if(act==="retire") {
@@ -6535,6 +6550,31 @@ async function handleWave70PrivacyRoutes(req:Request,path:string,url:URL,actor:A
   }
   return null;
 }
+// The two publication routes share one production release. Sandbox and
+// pending-review requests keep their existing idempotency semantics.
+async function commercialPublicationWrite<S extends z.ZodType<{publication_scope?:string}>>(
+  req:Request,path:string,actor:Actor|null,target:ProductionTarget,schema:S,
+  publish:(db:DB,actor:Actor,data:z.output<S>)=>Promise<unknown>,
+) {
+  csrf(req);
+  const a=actorRequired(actor), key=idSchema.parse(req.headers.get("idempotency-key"));
+  const data=schema.parse(await input(req)), scope=a.id+":"+path;
+  const production=data.publication_scope==="production";
+  const result=await transaction(async db=>{
+    if(production) {
+      await lock(db,scope+":"+key);
+      await requireCurrentLaunchOperator(db,a,hash(getCookie(req,"session")),"production");
+    }
+    let replay=true;
+    const receipt=await idempotent(db,scope,key,data,()=>{
+      replay=false;
+      return publish(db,a,data);
+    });
+    return production && replay ? revalidatePublishedCommerce(db,a,target,receipt) : receipt;
+  });
+  return production ? privateJson(result) : json(result);
+}
+
 // Only personal control/lease actions take the staff gate. Handover, admin
 // actions and the recovery/upload of existing originals have their own order.
 function staffControlOnce<T>(req:Request,path:string,a:Actor,key:string,data:unknown,run:(db:DB)=>Promise<T>) {

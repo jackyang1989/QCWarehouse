@@ -979,7 +979,8 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
       remediation: "Restored prerequisite and ran the entire suite again" });
     const corrected = acceptanceReceipt(row, retry);
     retry.ledger = retry.ledger.replace(priorReceipt, corrected);
-    setAcceptance({ report_sha256: storeReport(retry) });
+    const otherValidReport = storeReport(retry);
+    setAcceptance({ report_sha256: otherValidReport });
     assert.match(checkLedger(retry.ledger), /Signed ledger matches/);
     const failedAt = retry.objects[sha256(log)].observed_at;
     retry.objects[sha256(log)].observed_at = new Date(Date.parse(identity.reviewed_at) - 1000).toISOString();
@@ -1014,8 +1015,13 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     } finally {
       await pool.query("UPDATE merchant_instance_secrets SET status='active' WHERE id=$1", [apiKey.id]);
     }
-    const published = await ownerA.client.fetch(slaPath, request);
-    const replay = await ownerA.client.fetch(pricePath, request);
+    const priceKey = randomUUID(), slaKey = randomUUID();
+    const [published, concurrent] = await Promise.all([
+      ownerA.client.fetch(slaPath, request, "POST", 200, slaKey),
+      ownerA.client.fetch(slaPath, request, "POST", 200, slaKey),
+    ]);
+    assert.deepEqual(concurrent.body, published.body);
+    const replay = await ownerA.client.fetch(pricePath, request, "POST", 200, priceKey);
     assert.equal(replay.body.publication_id, published.body.publication_id);
     assert.equal(published.body.pricing_version_id, releasePricingVersionId);
     assert.equal(published.body.sla_version_id, releaseSlaVersionId);
@@ -1031,6 +1037,59 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
       (error: { code?: string }) => error.code === "PRODUCTION_APPROVAL_REQUIRED");
     await assert.rejects(pool.query("UPDATE production_commercial_publications SET published_at = now() WHERE id = $1",
       [published.body.publication_id]), (error: { code?: string }) => error.code === "55000");
+
+    // Reuse the original actor, route, payload AND key. An ordinary request
+    // with a fresh key exercises the domain, but not the HTTP replay branch.
+    const receipts = async () => (await pool.query(
+      `SELECT scope, key, request_hash, response, created_at::text FROM idempotency_keys
+         WHERE (scope=$1 AND key=$2) OR (scope=$3 AND key=$4) ORDER BY scope`,
+      [ownerA.id + ":" + pricePath, priceKey, ownerA.id + ":" + slaPath, slaKey],
+    )).rows;
+    const savedReceipts = await receipts();
+    assert.equal(savedReceipts.length, 2);
+    const replayBoth = async (status: number, code?: string) => {
+      for (const [route, key] of [[pricePath, priceKey], [slaPath, slaKey]] as const) {
+        const result = await ownerA.client.fetch(route, request, "POST", status, key);
+        if (status === 200) assert.deepEqual(result.body, published.body);
+        else assert.equal(result.body.error.code, code);
+      }
+    };
+    await replayBoth(200);
+    const conflict = await ownerA.client.fetch(pricePath, { ...request, note: "different" }, "POST", 409, priceKey);
+    assert.equal(conflict.body.error.code, "IDEMPOTENCY_CONFLICT");
+    const tokenHash = sha256(ownerA.client.jar.get("session")!);
+    const originalMfa = (await pool.query("SELECT mfa_at::text FROM sessions WHERE token_hash=$1", [tokenHash])).rows[0].mfa_at;
+    await pool.query("UPDATE sessions SET mfa_at=now()-interval '16 minutes' WHERE token_hash=$1", [tokenHash]);
+    try {
+      await replayBoth(403, "STAFF_REAUTH_REQUIRED");
+    } finally {
+      await pool.query("UPDATE sessions SET mfa_at=$2 WHERE token_hash=$1", [tokenHash, originalMfa]);
+    }
+    await pool.query("UPDATE sessions SET revoked_at=now() WHERE token_hash=$1", [tokenHash]);
+    try {
+      await replayBoth(401, "SIGN_IN_REQUIRED");
+    } finally {
+      await pool.query("UPDATE sessions SET revoked_at=NULL WHERE token_hash=$1", [tokenHash]);
+    }
+    await pool.query("UPDATE staff_profiles SET account_security_status='disabled' WHERE user_id=$1", [ownerA.id]);
+    try {
+      await replayBoth(403, "FORBIDDEN");
+    } finally {
+      await pool.query("UPDATE staff_profiles SET account_security_status='active' WHERE user_id=$1", [ownerA.id]);
+    }
+    await pool.query("UPDATE staff_roles SET role='support' WHERE user_id=$1 AND role='super_admin'", [ownerA.id]);
+    try {
+      await replayBoth(403, "FORBIDDEN");
+    } finally {
+      await pool.query("UPDATE staff_roles SET role='super_admin' WHERE user_id=$1 AND role='support'", [ownerA.id]);
+    }
+    await replayBoth(200);
+    // This other isolated report has already passed the independent CLI
+    // checks for the same candidate and versions. It was never published.
+    setAcceptance({ report_sha256: otherValidReport });
+    await replayBoth(403, "PRODUCTION_APPROVAL_REQUIRED");
+    setAcceptance();
+    await replayBoth(200);
 
     // A valid publication is not a perpetual grant: revoked evidence,
     // disabled reviewers and mismatched deployments close all new reads.
@@ -1061,6 +1120,7 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     // Warm-cache reads must revalidate the current pins and actual deployment.
     delete process.env.TASK243_CI_ATTESTATION_PUBLIC_KEY;
     assert.equal((await estimate()).can_checkout_online, false);
+    await replayBoth(403, "PRODUCTION_APPROVAL_REQUIRED");
     process.env.TASK243_CI_ATTESTATION_PUBLIC_KEY = ciPublic;
     process.env.TASK243_CI_REPOSITORY_ID = "1234568";
     assert.equal((await estimate()).can_checkout_online, false);
@@ -1097,6 +1157,7 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     assert.equal((await estimate()).can_checkout_online, true);
     writeFileSync(buildId, "b".repeat(40));
     assert.equal((await estimate()).can_checkout_online, false);
+    await replayBoth(403, "PRODUCTION_APPROVAL_REQUIRED");
     await assert.rejects(transaction(db => requireProductionCommerce(db, releasePricingVersionId)),
       (error: { code?: string }) => error.code === "PRODUCTION_APPROVAL_REQUIRED");
     await ownerA.client.fetch(slaPath, request, "POST", 403);
@@ -1112,11 +1173,19 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
     try {
       assert.equal((await estimate()).can_checkout_online, false);
       await ownerA.client.fetch(pricePath, request, "POST", 403);
+      await replayBoth(403, "PRODUCTION_APPROVAL_REQUIRED");
     } finally {
       await pool.query("UPDATE warehouses SET allow_dispatch = true WHERE id = $1", [whId]);
     }
+    await replayBoth(200);
     process.env.QCW_RELEASE_GIT_SHA = "e".repeat(40);
     assert.equal((await estimate()).can_checkout_online, false);
+    await replayBoth(403, "PRODUCTION_APPROVAL_REQUIRED");
+    assert.deepEqual(await receipts(), savedReceipts);
+    assert.deepEqual((await pool.query("SELECT id FROM production_commercial_publications")).rows,
+      [{ id: published.body.publication_id }]);
+    assert.deepEqual((await pool.query("SELECT entity_id FROM audit_events WHERE action='publish_production_commerce'")).rows,
+      [{ entity_id: published.body.publication_id }]);
   } finally {
     process.chdir(checkout);
     if (priorBuild === undefined) delete runtime.QCW_BUILT_RELEASE_SHA;
@@ -1279,4 +1348,29 @@ test("T81-5: RBAC boundaries, bilingual approval errors, and protected admin tab
     assert(entry, `Missing FIXED_I18N_RESOURCES entry for ${code}`);
     assert(entry.values["zh-CN"].length > 0 && entry.values["en-US"].length > 0);
   }
+});
+
+test("T81-8: the legacy signoff replays staging only, never a production decision", async () => {
+  const path = "/staff/admin/launch-signoff", key = randomUUID();
+  const input = { target_mode: "staging_only", rollback_contact: "isolated-oncall@qcw.test", notes: "Isolated rehearsal" };
+  const count = async () => (await pool.query(
+    "SELECT count(*)::int AS n FROM audit_events WHERE action='record_launch_signoff'",
+  )).rows[0].n;
+  const before = await count();
+  const first = await ownerB.client.fetch(path, input, "POST", 200, key);
+  assert.equal(first.body.effective_mode, "staging_only");
+  const replay = await ownerB.client.fetch(path, input, "POST", 200, key);
+  assert.deepEqual(replay.body, first.body);
+  const blocked = await ownerB.client.fetch(path, { ...input, target_mode: "production" }, "POST", 409, key);
+  assert.equal(blocked.body.error.code, "LAUNCH_GATES_INCOMPLETE");
+  await pool.query("UPDATE staff_profiles SET account_security_status='disabled' WHERE user_id=$1", [ownerB.id]);
+  try {
+    await ownerB.client.fetch(path, input, "POST", 403, key);
+  } finally {
+    await pool.query("UPDATE staff_profiles SET account_security_status='active' WHERE user_id=$1", [ownerB.id]);
+  }
+  assert.equal(await count(), before + 1);
+  const readiness = await ownerB.client.fetch("/staff/admin/launch-readiness");
+  assert.deepEqual(readiness.body.signoff, first.body.signoff);
+  assert.equal(readiness.body.effective_mode, "staging_only");
 });

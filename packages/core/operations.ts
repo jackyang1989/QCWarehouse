@@ -2028,6 +2028,16 @@ async function launchReadiness(db:DB) {
   };
 }
 
+export function requireStagingSignoff(actor:Actor,target:unknown,...recordedModes:unknown[]) {
+  role(actor,"super_admin");
+  guard(
+    target==="staging_only" && recordedModes.every(mode=>mode==="staging_only"),
+    "LAUNCH_GATES_INCOMPLETE",
+    "Production authorization requires a valid commercial approval and TASK-243 acceptance for the frozen candidate. The legacy sign-off stays in staging_only.",
+    409
+  );
+}
+
 export async function recordLaunchSignoff(
   db:DB,
   actor:Actor,
@@ -2039,13 +2049,7 @@ export async function recordLaunchSignoff(
     notes:string;
   }
 ) {
-  role(actor,"super_admin");
-  guard(
-    input.target_mode==="staging_only",
-    "LAUNCH_GATES_INCOMPLETE",
-    "Production authorization requires a valid commercial approval and TASK-243 acceptance for the frozen candidate. The legacy sign-off stays in staging_only.",
-    409
-  );
+  requireStagingSignoff(actor,input.target_mode);
   await lock(db,"launch:signoff");
   const readiness=await evaluateLaunchReadiness(db,actor);
   const effectiveMode=readiness.effective_mode;
