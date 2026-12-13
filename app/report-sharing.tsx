@@ -2,6 +2,7 @@
 
 import { Fragment, useRef, useState, useEffect } from "react";
 import { useLocale } from "./locale-context";
+import { reportCheckDimension, reportCheckName, reportResultStatus, reportTitleOrFallback } from "../packages/core/report-localization";
 import Link from "next/link";
 import { customerLinks, customerOrderQuery, fromOrders, isPublishedOrderReport, scopedReportOrder } from "./order-navigation";
 import { ContactSupport, ReportSampleSupport } from "./customer-support";
@@ -360,12 +361,32 @@ export function ReportShares({orderId,version}:{orderId:string;version:number}) 
   </Panel>;
 }
 
+// A share can omit the frozen point title. A geometric key alone cannot
+// distinguish the old standard point from a renamed customer measurement.
+// Only fixed non-geometric checks have an unambiguous name and unit here.
+function sharedReading(key:string, value:unknown, unit:unknown, zh:boolean, publishedTitle=false) {
+  const seeReport=zh?"详见完整报告":"See full report";
+  const dimension=reportCheckDimension(key);
+  const fixedMass=dimension==="mass" || dimension==="mass-per-area";
+  const title=publishedTitle ? reportTitleOrFallback(key,zh) : reportCheckName(key,zh) ?? seeReport;
+  const numeric=typeof value==="number" || typeof value==="string" && /^-?\d+(\.\d+)?$/.test(value.trim());
+  if (dimension==="length" || (!fixedMass && (numeric || unit) && (!publishedTitle || title!==key))) {
+    if (publishedTitle) return {title:zh?"请向报告分享人确认该测量项":"Ask the person who shared this report to confirm the measurement.",
+      value:null,unit:null};
+    return {title:zh?"请在完整报告中查看该测量项":"See full report for this measurement",
+      value:value==null ? null : seeReport,unit:null};
+  }
+  const display=typeof value==="boolean" ? (zh ? value?"是":"否" : value?"Yes":"No")
+    : typeof value==="string" || typeof value==="number" ? String(value) : null;
+  const known=dimension==="mass" ? unit==="g" : unit==="g/m²" || unit==="g/m2";
+  return {title,value:display,unit:fixedMass && numeric && !known ? zh?"单位待核实":"Unit unverified"
+    : typeof unit==="string" && unit ? unit : null};
+}
+
 export function SharedReport({token}:{token:string}) {
   const {zh,say}=useReportCopy();
   const path="/public/report-shares/"+token;
   const {data,error,reload}=useLoad(path);
-  const labels:Record<string,string>={RECORDED:say("Recorded","已记录"),OBSERVED_ISSUE:say("Issue observed","发现问题"),NOT_OBSERVED:say("Not observed","未发现"),
-    NOT_TESTED:say("Not tested","未检测"),NOT_APPLICABLE:say("Not applicable","不适用"),BLOCKED:say("Blocked","受阻")};
   return <main id="main-content">
     <div className="page-head"><p className="eyebrow">{say("SHARED INSPECTION","质检报告分享")}</p>
       <h1>{data&&!error?data.report_number:say("Shared inspection report","分享的质检报告")}</h1>
@@ -374,35 +395,26 @@ export function SharedReport({token}:{token:string}) {
     {error&&<><ErrorBlock error={say("This shared report is unavailable.","此分享报告不可用。")}/><button type="button" onClick={reload}>{say("Try again","重试")}</button></>}
     {!data&&!error&&<p role="status">{say("Loading shared report…","正在读取分享报告…")}</p>}
       {data&&!error&&data.sections.map((section:Row,s:number)=><Panel title={section.title} key={s}>
-      <Table headers={zh?["实物","检查项","结果","证据"]:["Item","Check","Result","Evidence"]} rows={section.results.map((result:Row,r:number)=>[
-        result.item,result.label,[labels[result.status]??result.status,result.value,result.unit].filter(v=>v!==null&&v!==undefined).map(String).join(" · "),
-        <div className="actions">{Array.from({length:result.photo_count},(_,p)=><a key={p} className="evidence-open"
-          href={"/api/v1"+path+"/photos/"+s+"/"+r+"/"+p} target="_blank" rel="noreferrer">
-          <img className="thumb" src={"/api/v1"+path+"/photos/"+s+"/"+r+"/"+p} alt={result.label+say(" evidence "," 证据 ")+(p+1)} loading="lazy"/>
-        </a>)}</div>,
-      ])}/>
+      <Table headers={zh?["实物","检查项","结果","证据"]:["Item","Check","Result","Evidence"]} rows={section.results.map((result:Row,r:number)=>{
+        const reading=sharedReading(result.label,result.value,result.unit,zh,true);
+        return [result.item,reading.title,[reportResultStatus(result.status,zh),reading.value,reading.unit].filter(Boolean).join(" · "),
+          <div className="actions">{Array.from({length:result.photo_count},(_,p)=><a key={p} className="evidence-open"
+            href={"/api/v1"+path+"/photos/"+s+"/"+r+"/"+p} target="_blank" rel="noreferrer">
+            <img className="thumb" src={"/api/v1"+path+"/photos/"+s+"/"+r+"/"+p} alt={reading.title+say(" evidence "," 证据 ")+(p+1)} loading="lazy"/>
+          </a>)}</div>,
+        ];
+      })}/>
     </Panel>)}
   </main>;
 }
 
-function SharedInspectionSummary({facts}:{facts:Row}) {
+export function SharedInspectionSummary({facts}:{facts:Row}) {
   const {zh,say}=useReportCopy();
   // Only labels are localized. Text values come from the server's approved,
   // release-pinned projection, never an alternative locale or a raw fact.
-  const points=new Map([
-    ["appearance",say("Appearance","外观")],["label",say("Label","标签")],
-    ["body_length",say("Body length","衣长")],["chest_width",say("Chest width","胸宽")],
-    ["shoulder_width",say("Shoulder width","肩宽")],["outer_diameter",say("Outer diameter","外径")],
-    ["barcode_scannable",say("Barcode scan","条码识读")],["fabric_gsm",say("Fabric weight","面料克重")],
-  ]);
   const parts=new Map([
     ["main",say("Whole item","整件")],["visual",say("Visual check","外观检查")],
     ["measurement",say("Measurement","测量")],
-  ]);
-  const states=new Map([
-    ["RECORDED",say("Recorded","已记录")],["NOT_OBSERVED",say("Not observed","未观察到")],
-    ["NOT_TESTED",say("Not tested","未检测")],["NOT_APPLICABLE",say("Not applicable","不适用")],
-    ["OBSERVED_ISSUE",say("Issue observed","发现问题")],["BLOCKED",say("Blocked","受阻")],
   ]);
   const scope=facts.sampling_disclosure;
   const counts=[
@@ -423,11 +435,11 @@ function SharedInspectionSummary({facts}:{facts:Row}) {
       </div>)}</div>
       : <p className="muted">{say("See the published report for sampling details.","抽样范围请查看已发布的报告。")}</p>}
     <Table headers={zh?["检查项","部位 / 类型","状态","记录值","单位"]:["Check","Component / type","Status","Recorded value","Unit"]}
-      rows={(facts.measurements??[]).map((m:Row)=>[
-        points.get(m.item_key)??seeReport,parts.get(m.component)??seeReport,states.get(m.status)??seeReport,
-        typeof m.typed_value==="boolean"?(m.typed_value?say("Yes","是"):say("No","否")):String(m.typed_value??"—"),
-        String(m.unit??"—"),
-      ])} empty={say("No measurement rows recorded.","没有已记录的测量项。")}/>
+      rows={(facts.measurements??[]).map((m:Row)=>{
+        const reading=sharedReading(m.item_key,m.typed_value,m.unit,zh);
+        return [reading.title,parts.get(m.component)??seeReport,reportResultStatus(m.status,zh),
+          reading.value??"—",reading.unit??"—"];
+      })} empty={say("No measurement rows recorded.","没有已记录的测量项。")}/>
   </Panel></div>;
 }
 

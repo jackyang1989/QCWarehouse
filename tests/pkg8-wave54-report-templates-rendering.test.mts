@@ -831,22 +831,178 @@ test("T54-4 (Large-Batch Multi-Page A4 Pagination & Golden Sample Matching Callo
     201,
   );
   const gsFactId = gsFreeze.body.fact_version.id;
-  const gsHtml = await reviewerA.client.fetch(
-    `/staff/admin/report-templates/versions/${gsTemplateV1Id}/preview`,
-    { locale: "en-US", artifact_kind: "online_document", fact_version_id: gsFactId },
-    "POST",
-    200,
-  );
-  const gsPdf = await reviewerA.client.fetch(
-    `/staff/admin/report-templates/versions/${gsTemplateV1Id}/preview`,
-    { locale: "en-US", artifact_kind: "pdf", fact_version_id: gsFactId },
-    "POST",
-    200,
-  );
-  assert.equal(gsHtml.body.source_document_hash, gsPdf.body.source_document_hash);
-  assert(gsHtml.body.html.includes("callout_checked_out") && gsHtml.body.html.includes("chest_width_cm"));
-  const gsTxt = await extractPdfText(Buffer.from(gsPdf.body.pdf_base64, "base64"));
-  assert(gsTxt.includes("callout_checked_out") && gsTxt.includes("chest_width_cm"));
+  // The exact keys remain in the frozen audit record, not the customer copy.
+  const {benchmarks,callout_events}=gsFreeze.body.fact_version.facts.golden_benchmark;
+  assert.equal(benchmarks.length,1);
+  const [benchmark]=benchmarks;
+  assert(Object.hasOwn(benchmark.measurement_snapshot,"chest_width_cm"));
+  assert.equal(benchmark.measurement_snapshot.chest_width_cm,52);
+  assert.equal(benchmark.measurement_snapshot.shoulder_cm,44.5);
+  assert.equal(callout_events.length,1);
+  assert.equal(callout_events[0].event_type,"callout_checked_out");
+  assert.equal(callout_events[0].benchmark_id,benchmark.id);
+  assert.equal(callout_events[0].seal_code_before,benchmark.seal_code);
+  assert.equal(callout_events[0].seal_code_after,benchmark.seal_code);
+  assert(benchmark.seal_code.startsWith("SEAL54-"));
+  for(const locale of ["en-US","zh-CN"] as const) {
+    const preview=(artifact_kind:"pdf"|"online_document")=>reviewerA.client.fetch(
+      `/staff/admin/report-templates/versions/${gsTemplateV1Id}/preview`,
+      {locale,artifact_kind,fact_version_id:gsFactId},"POST",200);
+    const gsHtml=await preview("online_document"), gsPdf=await preview("pdf");
+    assert.equal(gsHtml.body.source_document_hash,gsPdf.body.source_document_hash);
+    const gsTxt=await extractPdfText(Buffer.from(gsPdf.body.pdf_base64,"base64"));
+    for (const file of [gsHtml.body.html,gsTxt]) {
+      const compact=file.replace(/\s+/g,"");
+      for(const expected of [benchmark.benchmark_code,benchmark.seal_code,"44.5","Issued under seal for matching",
+        ...(locale==="zh-CN" ? ["胸宽: 52 单位待核实","调用出库","已封存"] : ["Chest width: 52 Unit unverified","Checked out","Sealed"])]) {
+        assert(compact.includes(expected.replace(/\s+/g,"")),expected);
+      }
+      assert.doesNotMatch(compact,/callout_checked_out|chest_width_cm|shoulder_cm/);
+    }
+  }
+});
+
+test("Reader copy: localized checks and states retain exact measurements without audit metadata",async()=>{
+  const {getDefaultReportTemplateSpecs}=await import("../packages/core/report-templates");
+  const {sha256Canonical}=await import("../packages/core/report-facts");
+  const {buildCanonicalRenderDocument,prepareReportIllustrations,renderReportHtml,renderReportPdf}=
+    await import("../packages/core/report-renderer");
+  const {createElement}=await import("react");
+  const {renderToStaticMarkup}=await import("react-dom/server");
+  const {SharedInspectionSummary}=await import("../app/report-sharing");
+  const {LocaleContext}=await import("../app/locale-context");
+  const task={id:randomUUID(),item_code:"SAMPLE-04",compiled_modules:["measurements","packaging_check"]};
+  const checks=[
+    ["body_length_cm","NOT_APPLICABLE",null,null],
+    ["sleeve_length_cm","NOT_TESTED",null,null],
+    ["underbust_flat_cm","BLOCKED",null,null],
+    ["hip_flat_cm","RECORDED",0,"inch"],
+    ["shoulder_width_cm","RECORDED","21.50","cm"],
+    ["chest_flat_cm","NOT_OBSERVED",null,null],
+    ["leg_opening_flat_cm","OBSERVED_ISSUE",null,null],
+    ["future_controlled_point","FUTURE_STATE",null,null],
+    ["appearance","RECORDED",false,null],
+  ] as const;
+  const privateId=randomUUID();
+  const visible=(v:string)=>v.replace(/\s+/g,"");
+  for (const locale of ["en-US","zh-CN"] as const) {
+    const zh=locale==="zh-CN";
+    const items=checks.map(([item_key,status,typed_value,unit],i)=>({
+      id:"frozen-"+i, task_id:task.id,component:"measurement",item_key,status,typed_value,unit,
+    }));
+    const expectLabels=(raw:string)=>{
+      const text=visible(raw);
+      for (const label of zh
+        ? ["前衣长（肩顶至下摆）","不适用","袖长","未检测","受阻","未见异常","发现异常","待复核","21.50","inch"]
+        : ["Front body length (HPS)","Not applicable","Sleeve length","Not tested","Blocked","No issue observed","Issue observed","Review required","21.50","inch"]) {
+        assert(text.includes(visible(label)),label);
+      }
+      assert.doesNotMatch(text,/body_length_cm|sleeve_length_cm|NOT_APPLICABLE|NOT_TESTED|BLOCKED|NOT_OBSERVED|OBSERVED_ISSUE|future_controlled_point|FUTURE_STATE/);
+      assert(!text.includes(privateId) && !text.includes("PRIVATEFIXTURE"));
+    };
+    const custom=zh ? "肩顶至后身接缝（客户指定）" : "Shoulder seam to back panel (customer point)";
+    const customRow={...items[0],id:"custom",point_label_en:"Shoulder seam to back panel (customer point)",
+      point_label_zh:"肩顶至后身接缝（客户指定）",status:"RECORDED",typed_value:47.5,unit:"mm"};
+    // Exactly the fields available to a shared reader: a renamed point and
+    // the default of the same ID have no distinct title in this contract.
+    const sharedRows=[...items,customRow].map(({item_key,component,status,typed_value,unit})=>
+      ({item_key,component,status,typed_value,unit,method:null,tolerance:null}));
+    const share=renderToStaticMarkup(createElement(LocaleContext.Provider,
+      {value:{locale,saving:false,switchLocale:async()=>{}}},
+      createElement(SharedInspectionSummary,{facts:{measurements:[...sharedRows,
+        {item_key:"ins_"+privateId,component:privateId,status:"RECORDED",typed_value:"Approved entry",method:"PRIVATEFIXTURE"},
+        {item_key:"finished_garment_weight",component:"main",status:"RECORDED",typed_value:0,unit:"g"},
+        {item_key:"fabric_gsm",component:"main",status:"RECORDED",typed_value:390,unit:"g/m²"},
+        {item_key:"finished_garment_weight",component:"main",status:"RECORDED",typed_value:201,unit:"cm"},
+        {item_key:"finished_garment_weight",component:"main",status:"RECORDED",typed_value:115,unit:"PRIVATEFIXTURE"},
+      ]}})));
+    for (const expected of [zh?"详见完整报告":"See full report","Approved entry",zh?"否":"No",">0<",">—<",
+      zh?"请在完整报告中查看该测量项":"See full report for this measurement",
+      zh?"整件重量":"Finished garment weight",zh?"单位待核实":"Unit unverified","390","g/m²","201","115",
+      ...(zh ? ["不适用","未检测","受阻","未见异常","发现异常","待复核"]
+        : ["Not applicable","Not tested","Blocked","No issue observed","Issue observed","Review required"])]) {
+      assert(share.includes(expected),expected);
+    }
+    assert.doesNotMatch(share,/body_length_cm|sleeve_length_cm|NOT_APPLICABLE|future_controlled_point|FUTURE_STATE|PRIVATEFIXTURE|>cm</);
+    assert(!share.includes(privateId) && !share.includes("47.5") && !share.includes("21.50") && !share.includes(custom));
+    assert(!share.includes(zh?"前衣长":"Front body length"));
+    for (const kind of ["product_inspection","golden_sample_matching","measurement_supplement","reinspection_revision","sample_comparison"] as const) {
+      const spec=getDefaultReportTemplateSpecs().find(t=>t.template_kind===kind)!;
+      const template={...spec,page_config:{...spec.page_config,
+        ...(kind==="reinspection_revision"?{orientation:"landscape" as const,margin_pt:{left:72,right:72,top:72,bottom:72}}:{})},
+        version_id:randomUUID(),version_no:1,semantic_version:"reader-v1",config_hash:sha256Canonical(kind)};
+      const facts={report_kind:kind,scope:{order_public_no:"TEST-READER"},tasks:[task],
+        inspection_results:[...items,
+          customRow,
+          {...items[4],id:"object",typed_value:{value:37.75,operator:"PRIVATEFIXTURE"}},
+          {...items[4],id:"invalid-unit",item_key:"neck_opening_cm",typed_value:18.125,unit:"kg",
+            tolerance:{customer_supplied:true,target:18.125,unit:"kg",plus:1,minus:1,deviation:0,within_customer_tolerance:true}},
+          {...items[1],id:"long",item_key:"recorded_text",point_label_en:"Marking",point_label_zh:"印字",
+            status:"RECORDED",typed_value:"QA_<12>",reason:(zh?"保持实物测量记录。":"Keep the actual measurement. ").repeat(30)+"END44"},
+        ],
+        ...(kind==="golden_sample_matching"?{golden_benchmark:{benchmarks:[{
+          benchmark_code:"REF-01",version:1,state:"sealed",seal_code:"SEAL-04",
+          measurement_snapshot:{item_id:privateId,category_slug:"PRIVATEFIXTURE",item_code:"GOLD-04",
+            note:"PRIVATEFIXTURE",supersedes_benchmark_id:privateId,
+            chest_width_cm:{value:52,unit:"cm",internal:{id:privateId}},
+            body_length_cm:{measured:0,unit:"inch",operator_note:"PRIVATEFIXTURE"},
+            neck_opening_cm:{value:8.25,unit:"kg"},strap_to_hem_cm:{measured:9.5,unit:"PRIVATEFIXTURE"},
+            unknown_snapshot:{internal:"PRIVATEFIXTURE"},sleeve_length_cm:51.25},
+        }],callout_events:[{event_type:"seal_verified",note:"AUTHORISED NOTE"}],
+          benchmark_deltas:[{benchmark_code:"REF-01",item_code:"SAMPLE-04",metric_key:"neck_opening_cm",
+            baseline_value:8.25,actual_value:8.75,unit:"kg",display_delta:"+0.5 kg",comparison_status:"within_tolerance"}]}}:{}),
+        ...(kind==="sample_comparison"?{comparison:{metric_spreads:[
+          ["sleeve_length_cm","cm",0],["shoulder_width_cm","inch",21.5],["inseam_cm",null,12.75],
+          ["chest_width_cm","kg",53.5],["waist_flat_cm","PRIVATEFIXTURE",7.25],
+        ].map(([item_key,unit,value])=>({item_key,unit,
+          sample_count_recorded:1,expected_member_count:2,min:null,max:null,display_diff:"—",
+          values_by_member:{"UNIT-A":value,"UNIT-B":null}}))}}:{}),
+      };
+      const factHash=sha256Canonical(facts);
+      const {document,source_document_hash}=buildCanonicalRenderDocument({
+        template,locale,facts,factHash,factVersion:1,factVersionId:randomUUID(),
+      });
+      const images=await prepareReportIllustrations(document,facts);
+      const html=renderReportHtml(document,source_document_hash,images);
+      const pdf=await renderReportPdf(document,source_document_hash,images);
+      assert.equal(sha256Canonical(document),source_document_hash);
+      assert.equal(sha256Canonical(facts),factHash);
+      assert.equal(sha256(html.buffer),html.sha256);
+      assert.equal(sha256(pdf.bytes),pdf.sha256);
+      const extracted=await extractPdfText(pdf.bytes);
+      for (const raw of [html.html,extracted]) {
+        const text=visible(raw);
+        if (kind==="sample_comparison") {
+          for(const label of [zh?"袖长":"Sleeve length","UNIT-A: 0","UNIT-B: —","1/2"]) {
+            assert(text.includes(visible(label)),label);
+          }
+          const verify=zh?"单位待核实":"Unit unverified";
+          for(const label of [zh?"袖长 (cm)":"Sleeve length (cm)",zh?"肩宽 (inch)":"Shoulder width (inch)",
+            (zh?"内长":"Inseam length")+" ("+verify+")",(zh?"胸宽":"Chest width")+" ("+verify+")",
+            "UNIT-A: 21.5","UNIT-A: 12.75","UNIT-A: 53.5","UNIT-A: 7.25"]) assert(text.includes(visible(label)),label);
+          assert.equal(text.split("UNIT-B:—").length-1,5);
+          assert.doesNotMatch(text,/sleeve_length_cm|shoulder_width_cm|chest_width_cm|PRIVATEFIXTURE|\(kg\)/);
+          continue;
+        }
+        expectLabels(raw);
+        for(const value of [custom,"47.5","37.75","END44","18.125",zh?"单位待核实":"Unit unverified"]) assert(text.includes(visible(value)),value);
+        assert.doesNotMatch(text,/18\.125kg|100\.0%\(1\/1\)/);
+        if (kind==="golden_sample_matching") {
+          for (const token of ["GOLD-04","52 cm","0 inch","51.25","AUTHORISED NOTE",
+            zh?"验封":"Seal verified",zh?"单位待核实":"Unit unverified"]) assert(text.includes(visible(token)),token);
+          for (const value of ["8.25","9.5","51.25"]) assert(text.includes(value+(zh?"单位待核实":"Unitunverified")));
+          assert(text.includes("8.75") && !text.includes(zh?"在公差内":"Withintolerance"));
+          assert.doesNotMatch(text,/item_id|category_slug|supersedes_benchmark_id|operator_note|unknown_snapshot|seal_verified|8\.25kg|8\.75kg|0\.5kg/);
+        }
+      }
+      if (kind!=="sample_comparison") {
+        assert(html.html.includes("QA_&lt;12&gt;") && !html.html.includes("QA_<12>"));
+        assert(extracted.includes("QA_<12>"));
+        assert.match(html.html,/<td>0<\/td><td>inch<\/td>/);
+        assert(html.html.includes(`<td>18.125</td><td>${zh?"单位待核实":"Unit unverified"}</td>`));
+      }
+    }
+  }
 });
 
 test("Historical supplemental records cannot generate new PDF or HTML without frozen approval and evidence",async()=>{

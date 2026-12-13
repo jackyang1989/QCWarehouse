@@ -1276,6 +1276,14 @@ test("T44-3 (32-P / CART-04 / T108 / I18N09 / AI13): Staff complexity proposal, 
       zh?procedure.method_zh:procedure.method,zh?"内衬未卡入拉链齿。":result.typed_value,
       observations[0].photos[0].original_sha256]) assert(compact.includes(field.replace(/\s+/g,"")),field);
     assert(!text.includes("ins_") && !text.includes(fx.itemBCode!));
+    assert(facts.inspection_results.some((r:any)=>r.item_key==="body_length_cm" &&
+      r.status==="NOT_APPLICABLE" && r.typed_value===null));
+    for (const copy of zh
+      ? ["前衣长（肩顶至下摆）","不适用","留存原件 SHA-256","已移除元数据的 JPEG 副本"]
+      : ["Front body length (HPS)","Not applicable","Original SHA-256","JPEG copy without metadata"]) {
+      assert(compact.includes(copy.replace(/\s+/g,"")),copy);
+    }
+    assert.doesNotMatch(compact,/body_length_cm|shoulder_width_cm|waist_flat_cm|NOT_APPLICABLE/);
     await reviewerClient.fetch(route+"/qa-review",{...candidate,decision:"approve"});
     reviewed.set(variant.id,buffer);
   }

@@ -5,6 +5,9 @@ import fontkit from "@pdf-lib/fontkit";
 import { PDFDocument, PDFString, PDFHexString, PDFName, rgb, beginText, endText, setFillingColor, setFontAndSize, setTextMatrix, showText, type PDFFont, type PDFPage } from "pdf-lib";
 import sharp from "sharp";
 import { readReportFont } from "./report-font";
+import { canonicalReportCheck, reportBenchmarkState, reportCaptureName, reportCheckDimension, reportCheckName, reportCustodyEvent, reportResultStatus,
+  reportTitleOrFallback } from "./report-localization";
+import { normalizeMeasurementUnit } from "./measurement-units";
 import { BRAND_ASSETS } from "./brand";
 import { reportMediaSource } from "./report-evidence";
 import { evaluateBenchmarkMeasurement, numericMeasurement, type BenchmarkComparison } from "./measurement-execution";
@@ -791,11 +794,6 @@ export function buildCanonicalRenderDocument(params: {
   const measurements: CanonicalMeasurementRow[] = [];
   const visualChecks: CanonicalMeasurementRow[] = [];
   const pointNames = new Map<string,string>();
-  const labels:Record<string,[string,string]> = {
-    appearance:["外观","Appearance"], label:["标签","Label"], body_length:["衣长","Body length"],
-    chest_width:["胸宽","Chest width"], shoulder_width:["肩宽","Shoulder width"], sleeve_width:["袖宽","Sleeve width"],
-    outer_diameter:["外径","Outer diameter"], barcode_scannable:["条码识读","Barcode scan"],
-  };
   const compRaw = facts.comparison && typeof facts.comparison === "object"
     ? (facts.comparison as Record<string, unknown>)
     : null;
@@ -832,7 +830,7 @@ export function buildCanonicalRenderDocument(params: {
     const known = pointLabels.get(code);
     const unverified = locale === "zh-CN" ? "测量项待核实" : "Measurement name unverified";
     if (known) return known.size === 1 ? [...known][0] : unverified;
-    return Object.hasOwn(labels, code) ? labels[code][locale === "zh-CN" ? 0 : 1] : unverified;
+    return canonicalReportCheck(code, locale === "zh-CN") ?? unverified;
   };
   const comparisonCaption = (e: Record<string, unknown>) => {
     if (!groupReport) return undefined;
@@ -903,7 +901,7 @@ export function buildCanonicalRenderDocument(params: {
         : facts.report_kind === "golden_sample_matching" && typeof r.item_code === "string" ? r.item_code
         : taskCodeById.get(taskId) ?? (taskId.slice(0, 8) || "—"),
       point_key: groupReport ? pointName(itemKey) : typeof pointLabel === "string" && pointLabel
-        ? pointLabel : labels[itemKey]?.[locale==="zh-CN"?0:1] ?? itemKey,
+        ? pointLabel : canonicalReportCheck(itemKey, locale === "zh-CN") ?? itemKey,
       component,
       status,
       actual_display: actualDisplay,
@@ -1284,20 +1282,164 @@ class ReportIllustrations extends Map<string, Buffer> {
   memberReviewNotice?:string;
 
   forPrint(doc:CanonicalRenderDocument,hash:string) {
-    if (!doc.diagrams?.length) return doc;
+    if (!doc.diagrams?.length && !this.display) return readerDocument(doc);
     guard(this.display && this.sourceHash===hash && sha256Canonical(doc)===hash,
       "REPORT_QA_DRIFT_DETECTED","Use the illustrations prepared for this exact document.",409);
     return this.display;
   }
 }
 
-function measurementStatus(status:string, zh:boolean) {
-  const states:Record<string, [string,string]> = {
-    NOT_TESTED:["未检测","Not tested"], NOT_APPLICABLE:["不适用","Not applicable"],
-    BLOCKED:["受阻","Blocked"], PENDING_RETEST:["待复测","Retest pending"],
-    UNABLE_TO_TEST:["无法检测","Unable to test"],
+// The canonical builder assigns one row per non-visual result in source
+// order. Both text and diagram projections use exactly the same partition.
+function displayRows(doc:CanonicalRenderDocument, facts?:Record<string,unknown>) {
+  const readings=(Array.isArray(facts?.inspection_results) ? facts.inspection_results : []) as {
+    id:string; item_key:string; component?:string; point_label_en?:string; point_label_zh?:string; typed_value?:unknown;
+  }[];
+  const sources:{[key in ReturnType<typeof resultSection>]:typeof readings}={measurement:[],visual:[],packaging:[]};
+  const observations=Array.isArray(facts?.visual_observations) ? facts.visual_observations : [];
+  const observed=new Set(observations.map(row=>row.result_id));
+  const showVisual=doc.sections.some(s=>s.key==="visual_workmanship" && s.display_condition==="always");
+  for (const r of readings) {
+    if (!observed.has(r.id)) sources[resultSection(r.component ?? "measurement",r.item_key ?? "point",showVisual)].push(r);
+  }
+  return {readings,...sources};
+}
+
+function reportUnit(value:unknown, key:string) {
+  if (typeof value!=="string") return;
+  const dimension=reportCheckDimension(key);
+  const actual=["g/m²","g/m2"].includes(value) ? "mass-per-area" : normalizeMeasurementUnit(value)?.group;
+  if (actual && (!dimension || actual===dimension)) return value;
+}
+
+// Resolve titles only on the reader copy. A recorded value, note or
+// translation that happens to equal a code is still customer data.
+function readerDocument(doc:CanonicalRenderDocument, facts?:Record<string,unknown>):CanonicalRenderDocument {
+  if (doc.is_test_sample && doc.sample_badge) return doc; // separately versioned public examples
+  const zh=doc.locale==="zh-CN";
+  const sources=displayRows(doc,facts);
+  const named=new Set<string>(), titles=new Set<string>();
+  for (const r of sources.readings) {
+    const title=zh ? r.point_label_zh : r.point_label_en;
+    if (typeof title==="string" && title.trim() && title!==r.item_key && !z.string().uuid().safeParse(title).success) {
+      named.add(r.item_key);
+      titles.add(title);
+    }
+  }
+  const name=(title:string)=>titles.has(title) ? title : reportTitleOrFallback(title,zh);
+  const stats={...doc.tolerance_stats};
+  const unverified=zh?"单位待核实":"Unit unverified";
+  const check=(section:keyof typeof sources)=>(row:CanonicalMeasurementRow,index:number):CanonicalMeasurementRow=>{
+    const source=sources[section][index];
+    let actual=row.actual_display;
+    if (row.status!=="RECORDED" && actual===row.status) actual=reportResultStatus(row.status,zh);
+    const raw=source?.typed_value;
+    if (row.status==="RECORDED" && raw && typeof raw==="object" && actual===JSON.stringify(raw)) {
+      actual=String(numericMeasurement(raw) ?? (zh?"待复核":"Review required"));
+    }
+    const result={...row,point_key:groupName(row.point_key,source?.item_key),actual_display:actual};
+    if (source && row.status==="RECORDED" && numericMeasurement(raw)!==null &&
+        reportCheckDimension(source.item_key) && !reportUnit(row.unit,source.item_key)) {
+      // Do not count a historical dimensional mismatch as either pass or fail.
+      if (row.within_tolerance!==null) {
+        stats.evaluated_count--;
+        if (row.within_tolerance) stats.within_count--;
+        else stats.out_of_tolerance_count--;
+      }
+      return {...result,unit:unverified,spec_display:"—",deviation_display:"—",within_tolerance:null};
+    }
+    return result;
   };
-  return states[status]?.[zh ? 0 : 1] ?? (zh ? "待复核" : "Review required");
+  // The old canonical comparison intentionally hides unmapped codes.
+  // Resolve only a known key with no conflicting frozen member labels.
+  const comparison=facts?.comparison as {metric_spreads?:{item_key:string}[];
+    side_by_side_evidence?:{check_key:string}[]} | undefined;
+  const groupName=(title:string,key?:string)=>{
+    if (key && !named.has(key) && title===(zh?"测量项待核实":"Measurement name unverified")) {
+      return reportCheckName(key,zh) ?? title;
+    }
+    if (key===title && /^[a-z0-9_.:-]+$/i.test(key)) {
+      return reportCheckName(key,zh) ?? (zh?"检查项名称待核实":"Check name unverified");
+    }
+    return name(title);
+  };
+  const golden=facts?.golden_benchmark as {benchmark_deltas?:(BenchmarkComparison & {metric_key:string})[]} | undefined;
+  const photo=(p:CanonicalEvidenceRow)=>p.point_label ? {...p,point_label:name(p.point_label)} : p;
+  const measurements=doc.measurements.map(check("measurement"));
+  const visual_checks=doc.visual_checks?.map(check("visual"));
+  const packaging_items=doc.packaging_items.map(check("packaging"));
+  if (stats.evaluated_count!==doc.tolerance_stats.evaluated_count) {
+    const n=stats.evaluated_count, within=stats.within_count;
+    stats.pass_rate_display=n ? `${(100*within/n).toFixed(1)}% (${within}/${n})` : null;
+  }
+  return {...doc,measurements,visual_checks,packaging_items,tolerance_stats:stats,
+    photos:doc.photos.map(photo), videos:doc.videos.map(photo),
+    comparison_spreads:doc.comparison_spreads.map((r,i)=>{
+      const key=comparison?.metric_spreads?.[i]?.item_key ?? r.item_key;
+      const unit=reportUnit(r.unit,key);
+      const title=groupName(r.item_key,key);
+      return {...r,item_key:title+" ("+(unit ?? unverified)+")",
+        ...(!unit ? {min_display:"—",max_display:"—",diff_display:unverified} : {})};
+    }),
+    comparison_side_by_side:doc.comparison_side_by_side?.map((r,i)=>({...r,
+      check_key:r.check_key && groupName(r.check_key,comparison?.side_by_side_evidence?.[i]?.check_key)})),
+    benchmarks:doc.benchmarks.map(b=>({...b,
+      state:reportBenchmarkState(b.state,zh)})),
+    benchmark_callout_events:doc.benchmark_callout_events.map(e=>({...e,event_type:reportCustodyEvent(e.event_type,zh)})),
+    benchmark_deltas:doc.benchmark_deltas?.map((d,i)=>{
+      const row={...d,metric_key:name(d.metric_key)};
+      const raw=golden?.benchmark_deltas?.[i];
+      // Never reintroduce a value withheld by the diagram provenance check.
+      if (!raw || d.metric_key!==raw.metric_key || !reportCheckDimension(raw.metric_key)) return row;
+      const unit=reportUnit(raw.unit,raw.metric_key);
+      const baseline=raw.baseline_value ?? raw.original_baseline_value;
+      const baseUnit=raw.baseline_value==null ? reportUnit(raw.baseline_unit,raw.metric_key) : unit;
+      if (unit && (baseline==null || baseUnit)) return row;
+      const reading=(shown:string,value:unknown,u?:string)=>shown==="—" || numericMeasurement(value)===null
+        ? "—" : numericMeasurement(value)+" "+(u ?? unverified);
+      return {...row,baseline_display:reading(d.baseline_display,baseline,baseUnit),
+        actual_display:reading(d.actual_display,raw.actual_value,unit),delta_display:unverified};
+    }),
+  };
+}
+
+// The snapshot also holds internal custody metadata and the proposal
+// note. These are not readings. Keep the actual public item code and the
+// separately approved custody events; never serialize arbitrary objects.
+// Format entries as a list so equivalent labels cannot overwrite one another.
+class DiagramReading {
+  constructor(readonly label:string, readonly text:string) {}
+}
+function benchmarkSnapshotText(doc:CanonicalRenderDocument, snapshot:Record<string,unknown>) {
+  const zh=doc.locale==="zh-CN";
+  const unavailable=zh?"单位待核实":"Unit unverified";
+  const lines:string[]=[];
+  for (const [key,raw] of Object.entries(snapshot)) {
+    if (["item_id","category_slug","supersedes_benchmark_id","note"].includes(key)) continue;
+    if (key==="item_code") {
+      if (typeof raw==="string" && raw.trim() && !z.string().uuid().safeParse(raw).success) {
+        lines.push((zh?"实物编号: ":"Item: ")+raw);
+      }
+      continue;
+    }
+    if (raw instanceof DiagramReading) {
+      lines.push(raw.label+": "+raw.text);
+      continue;
+    }
+    const label=reportTitleOrFallback(key,zh);
+    if (doc.is_test_sample && doc.sample_badge && typeof raw==="number") {
+      lines.push(key+": "+raw);
+      continue;
+    }
+    const value=numericMeasurement(raw);
+    if (value===null) {
+      lines.push(label+": "+(raw==null?"—":zh?"待复核":"Review required"));
+      continue;
+    }
+    const unit=raw && typeof raw==="object" ? (raw as {unit?:unknown}).unit : null;
+    lines.push(label+": "+(typeof raw==="string" ? raw : value)+" "+(reportUnit(unit,key) ?? unavailable));
+  }
+  return lines.join(" | ");
 }
 
 function diagramSection(doc: CanonicalRenderDocument) {
@@ -1309,8 +1451,6 @@ function diagramSection(doc: CanonicalRenderDocument) {
 // or position. Keep the source document of earlier approvals unchanged.
 function prepareMeasurementLegends(doc: CanonicalRenderDocument, facts: Record<string,unknown>, images:ReportIllustrations) {
   if (!doc.diagrams?.length) return;
-  guard(sha256Canonical(facts) === doc.fact_hash, "REPORT_QA_DRIFT_DETECTED",
-    "Measurement diagrams require the exact frozen report facts.", 409);
   const zh = doc.locale === "zh-CN";
   type Reading = Parameters<typeof comparisonMetricSpreads>[0][number] & {
     item_code?:string; tolerance?:{customer_supplied:boolean; target:number; plus:number; minus:number; unit:string;
@@ -1333,12 +1473,7 @@ function prepareMeasurementLegends(doc: CanonicalRenderDocument, facts: Record<s
   const labels = new Map<string,Array<()=>string>>();
   const benchmarkVerdicts = new Map<string,string>();
   const stats = {...doc.tolerance_stats};
-  const visualIds = new Set((facts.visual_observations as {result_id:string}[] ?? []).map(v=>v.result_id));
-  const canShowVisual = doc.sections.some(s => s.key==="visual_workmanship" && s.display_condition==="always");
-  // Use precisely the canonical row filter. Only the translated cell text is
-  // carried forward from that row. Identity always comes from signed links.
-  const rows = (facts.inspection_results as Reading[] ?? []).filter(r =>
-    !visualIds.has(r.id) && resultSection(r.component ?? "measurement",r.item_key ?? "point",canShowVisual)==="measurement");
+  const rows = displayRows(doc,facts).measurement as Reading[];
   guard(rows.length===doc.measurements.length,"REPORT_QA_DRIFT_DETECTED","Measurement table drifted.",409);
   const linked = rows.map(r => {
     const task = taskById.get(r.task_id);
@@ -1388,7 +1523,7 @@ function prepareMeasurementLegends(doc: CanonicalRenderDocument, facts: Record<s
       else stats.out_of_tolerance_count--;
       excluded++;
     }
-    const status = !code ? unidentified : r.status!=="RECORDED" ? measurementStatus(r.status,zh) :
+    const status = !code ? unidentified : r.status!=="RECORDED" ? reportResultStatus(r.status,zh) :
       value===null ? missing : !unitOk ? noUnit : !trusted ? review : !tol?.customer_supplied ? (zh ? "仅记录" : "Recorded only")
         : !evaluated ? review : tol.within_customer_tolerance ? (zh ? "公差内" : "Within tolerance")
         : (zh ? "超出公差" : "Outside tolerance");
@@ -1446,7 +1581,7 @@ function prepareMeasurementLegends(doc: CanonicalRenderDocument, facts: Record<s
         count===raw.sample_count_recorded && count===raw.expected_member_count && current.min===raw.min &&
         current.max===raw.max && current.display_diff===raw.display_diff;
       const groupLabel = group && scope.group_ids.length>1 ? (zh ? "组 " : "Group ")+(scope.group_ids.indexOf(group)+1)+" · " : "";
-      return {...cell,item_key:groupLabel+cell.item_key+(count && raw.unit ? " ("+raw.unit+")" : ""),
+      return {...cell,item_key:groupLabel+cell.item_key,unit:count ? cell.unit : "—",
         values_by_member:members,sample_count_recorded:count,
         ...(!valid ? {min_display:"—",max_display:"—",diff_display:review} : {})};
     });
@@ -1460,7 +1595,7 @@ function prepareMeasurementLegends(doc: CanonicalRenderDocument, facts: Record<s
     benchmark_deltas?:Array<BenchmarkComparison & {display_delta:string}>;
   } | undefined;
   projection.benchmarks = doc.benchmarks.map(b=>({
-    ...b, state:zh && b.state==="sealed" ? "已封存" : zh && b.state==="active" ? "有效" : b.state,
+    ...b,
     measurement_snapshot:Object.fromEntries(Object.entries(b.measurement_snapshot).map(([id,raw])=>{
       const p = points.get(id);
       if (!p) return [id,raw];
@@ -1468,11 +1603,12 @@ function prepareMeasurementLegends(doc: CanonicalRenderDocument, facts: Record<s
       const method = stored?.method_en ?? stored?.method;
       const value = numericMeasurement(raw);
       const check = evaluateBenchmarkMeasurement({baseline:raw,actual:value,actualUnit:stored?.unit,actualMethod:method});
-      const text = [value===null ? missing : value+" "+(check.baseline_unit ?? noUnit),
+      const unit=comparableValue(1,check.baseline_unit,p.unit)===null ? noUnit : check.baseline_unit;
+      const text = [value===null ? missing : value+" "+unit,
         check.tolerance_plus!==null ? `+${check.tolerance_plus}/-${check.tolerance_minus} ${check.unit}` : null,
         zh && method===p.method_en ? p.method_zh : method,
         check.review_reason ? review : null].filter(Boolean).join(" · ");
-      return [p.marker_code+" · "+(zh ? p.name_zh : p.name_en),text];
+      return [id,new DiagramReading(p.marker_code+" · "+(zh ? p.name_zh : p.name_en),text)];
     })),
   }));
   const deltas=doc.benchmark_deltas ?? [];
@@ -1513,7 +1649,6 @@ function prepareMeasurementLegends(doc: CanonicalRenderDocument, facts: Record<s
       entries:labels.get(p.point_id)?.map(format=>format()) ?? [zh ? "无最终读数" : "No final reading"],
     })));
   }
-  images.sourceHash = sha256Canonical(doc);
   images.display = projection;
 }
 
@@ -1538,7 +1673,19 @@ function artifactRendererVersion(doc:CanonicalRenderDocument) {
   // including previously reviewed translations, independent of this revision.
   const customerSource = doc.commercial_photos?.some(photo=>photo.detail) || doc.videos.some(video=>video.clip);
   return doc.renderer_version + (customerSource ? "+customer-source.1" : "") +
-    (doc.diagrams?.length ? "+report-layout.3" : "+report-layout.2");
+    (doc.diagrams?.length ? "+report-layout.3" : "+report-layout.2") +
+    (doc.is_test_sample && doc.sample_badge ? "" : "+reader-copy.1");
+}
+function photoCopy(doc:CanonicalRenderDocument) {
+  const zh=doc.locale==="zh-CN";
+  const real=doc.fact_version_id && !doc.is_test_sample;
+  return {
+    note:!real ? "" : zh
+      ? "照片的 SHA-256 对应仓库留存的原件。高清链接提供已移除元数据的 JPEG 副本，其哈希值可能不同。"
+      : "Photo SHA-256 identifies the warehouse original. Full-resolution links open a JPEG copy without metadata. Its hash may differ.",
+    digest:real ? zh ? "留存原件 SHA-256" : "Original SHA-256" : "SHA-256",
+    link:zh ? "查看高清 JPEG 副本" : "Open full-size JPEG",
+  };
 }
 function evidenceCaption(doc:CanonicalRenderDocument,photo:CanonicalEvidenceRow) {
   const zh=doc.locale==="zh-CN";
@@ -1552,7 +1699,7 @@ function evidenceCaption(doc:CanonicalRenderDocument,photo:CanonicalEvidenceRow)
   };
   const index = (photo.media_kind === "video" ? doc.videos : doc.photos).indexOf(photo);
   const number = (photo.media_kind === "video" ? "V" : "P") + String(index+1).padStart(3, "0");
-  let capture = photo.point_label ?? (!z.string().uuid().safeParse(photo.capture_key).success ? photo.capture_key : null);
+  let capture=photo.point_label ?? reportCaptureName(photo.capture_key,zh);
   if (doc.template_kind === "product_inspection" && photo.media_kind === "photo" &&
       (photo.purpose === "inspection_measurement" || photo.purpose === "measurement_photo")) {
     // A task-level photo alone never proves which reading was photographed.
@@ -1566,7 +1713,8 @@ function evidenceCaption(doc:CanonicalRenderDocument,photo:CanonicalEvidenceRow)
         (reading ? (zh ? " · 同件记录：" : " · Item record: ") + reading : "");
   }
   return [number, detail?.item_code??obs?.sample_code??photo.sample_code,...(photo.defect_nos??[]),
-    detail?.title??obs?.title??labels[photo.purpose]?.[zh?0:1]??photo.purpose,
+    detail?.title??obs?.title??(Object.hasOwn(labels,photo.purpose) ? labels[photo.purpose][zh?0:1] : null)??
+      (doc.is_test_sample ? photo.purpose : zh ? "检查证据" : "Inspection evidence"),
     detail||obs ? null:capture,photo.annotated_sha256 ? (zh?"已标注":"Annotated"):null,photo.capture_time].filter(Boolean).join(" · ");
 }
 function defectSummary(doc:CanonicalRenderDocument) {
@@ -1652,7 +1800,11 @@ function visualText(row:CanonicalMeasurementRow) {
 }
 export async function prepareReportIllustrations(doc: CanonicalRenderDocument,facts:Record<string,unknown>) {
   const images = new ReportIllustrations();
+  guard(sha256Canonical(facts)===doc.fact_hash, "REPORT_QA_DRIFT_DETECTED",
+    "Use the frozen facts for this report.",409);
+  images.sourceHash=sha256Canonical(doc);
   prepareMeasurementLegends(doc, facts, images);
+  images.display=readerDocument(images.display ?? doc,facts);
   for (const [i,diagram] of (doc.diagrams??[]).entries()) {
     images.set("diagram:"+i,await sharp(Buffer.from(diagram.svg),{density:144,limitInputPixels:32_000_000})
       .resize({width:1200,height:800,fit:"inside"}).flatten({background:"#fff"}).png().toBuffer());
@@ -1686,6 +1838,7 @@ export function renderReportHtml(
 ): { html: string; buffer: Buffer; sha256: string; byte_length: number; page_count: number } {
   doc = images.forPrint(doc,sourceDocumentHash);
   const isZh = doc.locale === "zh-CN";
+  const photoText = photoCopy(doc);
   const headerText = isZh ? doc.page_config.header_text_zh : doc.page_config.header_text_en;
   const footerText = isZh ? doc.page_config.footer_text_zh : doc.page_config.footer_text_en;
   const m = doc.page_config.margin_pt;
@@ -1723,10 +1876,7 @@ export function renderReportHtml(
         <p>${isZh ? "在库未检编号" : "Uninspected Item Codes"}: ${escapeHtml(doc.sampling.uninspected_item_codes.join(", ") || "—")}</p>`;
     } else if (sec.key === "benchmark_reference") {
       const benchRows = doc.benchmarks.map((b) => {
-        const snapEntries = Object.entries(b.measurement_snapshot).slice(0, 6);
-        const snapStr = snapEntries.length
-          ? snapEntries.map(([k, v]) => `${k}: ${typeof v === "object" && v !== null ? JSON.stringify(v) : String(v)}`).join(" | ")
-          : "—";
+        const snapStr = benchmarkSnapshotText(doc,b.measurement_snapshot) || "—";
         return `<tr><td>${escapeHtml(b.benchmark_code)}</td><td>v${b.version}</td><td>${escapeHtml(b.seal_code ?? "—")}</td><td>${escapeHtml(b.state)}</td><td><code>${escapeHtml(b.spec_hash.slice(0, 14))}</code></td><td>${escapeHtml(snapStr)}</td></tr>`;
       }).join("");
       const calloutHtml = doc.benchmark_callout_events.length
@@ -1851,20 +2001,21 @@ export function renderReportHtml(
         <h3>${escapeHtml(`${row.sample_code} · ${row.title}`)}</h3>
         <p>${escapeHtml(row.observation)}</p><p>${escapeHtml(row.method)}</p><p>${escapeHtml(row.limit)}</p>
         ${row.context.map(value => `<p>${escapeHtml(value)}</p>`).join("")}
-        <ul>${row.photos.map(photo => `<li>${evidenceAnchor(photo.evidence_id,isZh?"高清证据":"Full-resolution evidence")} · SHA-256 <code>${escapeHtml(photo.original_sha256)}</code></li>`).join("")}</ul>
+        <ul>${row.photos.map(photo => `<li>${evidenceAnchor(photo.evidence_id,photoText.link)} · ${photoText.digest} <code>${escapeHtml(photo.original_sha256)}</code></li>`).join("")}</ul>
       </article>`).join("");
     } else if (sec.key === "commercial_photos") {
       body = `<ul>${(doc.commercial_photos ?? []).map(photo => `<li><strong>${escapeHtml(photo.item_code + " · " + photo.title)}</strong>
-        ${photo.detail ? `<p>${escapeHtml(customerDirection(isZh,photo.detail))}</p>` : ""}<p>${evidenceAnchor(photo.evidence_id,isZh ? "打开高清证据" : "Open full-resolution evidence")}
-        · SHA-256 <code>${escapeHtml(photo.original_sha256)}</code></p></li>`).join("")}</ul>`;
+        ${photo.detail ? `<p>${escapeHtml(customerDirection(isZh,photo.detail))}</p>` : ""}<p>${evidenceAnchor(photo.evidence_id,photoText.link)}
+        · ${photoText.digest} <code>${escapeHtml(photo.original_sha256)}</code></p></li>`).join("")}</ul>`;
     } else if (sec.key === "photo_evidence") {
-      body = `<div class="photo-grid cols-${doc.page_config.photo_columns}">` +
+      body = (photoText.note ? `<p class="notice">${escapeHtml(photoText.note)}</p>` : "") +
+        `<div class="photo-grid cols-${doc.page_config.photo_columns}">` +
         doc.photos.map((p) => {
           const image=images.get(p.evidence_id);
           const caption=escapeHtml(evidenceCaption(doc,p));
           return `<figure class="photo-card">${image?`<img alt="${caption}" src="data:image/jpeg;base64,${image.toString("base64")}">`:""}
-            <figcaption><strong>${caption}</strong><br>${evidenceAnchor(p.evidence_id,isZh?"查看高清证据":"Open full-resolution evidence")}
-            · SHA-256 <code>${escapeHtml(p.original_sha256.slice(0,16))}</code></figcaption></figure>`;
+            <figcaption><strong>${caption}</strong><br>${evidenceAnchor(p.evidence_id,photoText.link)}
+            · SHA-256 <code>${escapeHtml(p.original_sha256.slice(0,16))}${photoText.note ? "…" : ""}</code></figcaption></figure>`;
         }).join("") +
         `</div>`;
     } else if (sec.key === "video_links") {
@@ -1994,6 +2145,7 @@ export async function renderReportPdf(
 ): Promise<{ bytes: Buffer; sha256: string; byte_length: number; page_count: number }> {
   doc = images.forPrint(doc,sourceDocumentHash);
   const isZh = doc.locale === "zh-CN";
+  const photoText = photoCopy(doc);
   const pdf = await PDFDocument.create();
   pdf.registerFontkit(fontkit);
 
@@ -2310,9 +2462,9 @@ export async function renderReportPdf(
         }
         captions[j].forEach((line,n)=>drawTextRunLine(page,line,
           {x:x+5,y:y-height-10-n*10,size:8,isBold:true,color:primaryColor}));
-        drawTextRunLine(page,"SHA-256  "+photo.original_sha256.slice(0,16),{x:x+5,y:y-h+17,size:6.8,color:primaryColor});
+        drawTextRunLine(page,"SHA-256  "+photo.original_sha256.slice(0,16)+"…",{x:x+5,y:y-h+17,size:6.8,color:primaryColor});
         if(url){
-          drawTextRunLine(page,isZh?"打开高清证据":"Open full-resolution evidence",
+          drawTextRunLine(page,photoText.link,
             {x:x+5,y:y-h+6,size:7.5,isBold:true,color:accentColor});
           addLink(page,url,x,y-h+3,width,h);
         }
@@ -2453,7 +2605,7 @@ export async function renderReportPdf(
     const signoff = 54+doc.copy.not_inspected_items.length*13;
     const videoLines = doc.videos.reduce((n,v)=>n+(v.clip?78:42),0);
     const shortGallery = doc.photos.length <= doc.page_config.photo_columns;
-    const galleryHeight = images.size ? 249 : 101;
+    const galleryHeight = (images.size ? 249 : 101)+(photoText.note ? 30 : 0);
     const tail = doc.videos.length ? videoLines+24 : 0;
     const reserve = sec.key==="photo_evidence" ? galleryHeight+
       (shortGallery && images.size && galleryHeight+tail+signoff<pageHeight-m.top-m.bottom-52 ? tail+signoff : 0) :
@@ -2554,11 +2706,8 @@ export async function renderReportPdf(
             ? `确认样 ${b.benchmark_code} v${b.version} ｜ 封签：${b.seal_code ?? "—"} ｜ 状态：${b.state} ｜ 规格哈希：${b.spec_hash.slice(0, 16)}`
             : `Benchmark ${b.benchmark_code} v${b.version} | Seal: ${b.seal_code ?? "—"} | State: ${b.state} | SpecHash: ${b.spec_hash.slice(0, 16)}`,
         );
-        const snapEntries = Object.entries(b.measurement_snapshot).slice(0, 6);
-        if (snapEntries.length > 0) {
-          const snapLine = snapEntries
-            .map(([k, v]) => `${k}: ${typeof v === "object" && v !== null ? JSON.stringify(v) : String(v)}`)
-            .join(" | ");
+        const snapLine=benchmarkSnapshotText(doc,b.measurement_snapshot);
+        if (snapLine) {
           drawTextLines(
             isZh ? `基准测量快照：${snapLine}` : `Baseline Measurement Snapshot: ${snapLine}`,
             { size: 8.2 },
@@ -2658,8 +2807,8 @@ export async function renderReportPdf(
         drawTextLines(`${row.sample_code} | ${row.title}`, { bold: true });
         for (const line of [row.observation, row.method, row.limit, ...row.context]) drawTextLines(line, { size: 8.2 });
         for (const photo of row.photos) {
-          drawEvidenceLink(photo.evidence_id,isZh?"打开高清证据":"Open full-resolution evidence");
-          drawTextLines(`SHA-256 ${photo.original_sha256}`, { size: 8 });
+          drawEvidenceLink(photo.evidence_id,photoText.link);
+          drawTextLines(`${photoText.digest} ${photo.original_sha256}`, { size: 8 });
         }
       }
     } else if (sec.key === "commercial_photos") {
@@ -2667,10 +2816,11 @@ export async function renderReportPdf(
         ensureSpace(46);
         drawTextLines(`${photo.item_code} | ${photo.title}`, { bold:true });
         if (photo.detail) drawTextLines(customerDirection(isZh,photo.detail), { size:8.2 });
-        drawEvidenceLink(photo.evidence_id,isZh?"打开高清证据":"Open full-resolution evidence");
-        drawTextLines(`SHA-256 ${photo.original_sha256}`, { size:8 });
+        drawEvidenceLink(photo.evidence_id,photoText.link);
+        drawTextLines(`${photoText.digest} ${photo.original_sha256}`, { size:8 });
       }
     } else if (sec.key === "photo_evidence") {
+      if (photoText.note) drawTextLines(photoText.note,{size:8.2});
       await drawPhotoGrid();
     } else if (sec.key === "video_links") {
       for (const v of doc.videos) {
