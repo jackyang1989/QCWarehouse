@@ -190,6 +190,7 @@ type ProbeResult = {
   alert_severity: "info" | "warning" | "critical" | null;
   runbook_hint: string;
   metrics: Record<string, unknown>;
+  evidence_ttl_seconds?: number;
 };
 
 async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: MonitoringDomainKey, ttl = 300): Promise<ProbeResult> {
@@ -292,77 +293,124 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
     };
   }
 
+
   if (domainKey === "payments") {
-    const res = await db.query<{ active_merchants: number; failed_payments: number; pay_outbox_dead: number; pay_unknown: number }>(
-      `SELECT
-         (SELECT COUNT(*)::int FROM merchant_instances WHERE status = 'accepting_new') AS active_merchants,
-         (SELECT COUNT(*)::int FROM payments WHERE state = 'failed') AS failed_payments,
-         (SELECT COUNT(*)::int FROM outbox_events WHERE pool = 'payment_settlement' AND processed_at IS NULL AND cancelled_at IS NULL AND attempts >= 8) AS pay_outbox_dead,
-         (SELECT COUNT(*)::int FROM outbox_events WHERE pool = 'payment_settlement' AND processed_at IS NULL AND cancelled_at IS NULL AND outcome_state = 'unknown_outcome') AS pay_unknown`,
+    const res = await db.query<{
+      live_primary: number; proof_ttl: number; failed_payments: number;
+      pay_outbox_dead: number; pay_unknown: number; unresolved_secondary: number;
+    }>(
+      `WITH active_primary AS (
+         SELECT m.* FROM merchant_instances m WHERE m.status='accepting_new'
+           AND m.provider='stripe' AND m.environment='live' AND m.is_primary_for_new_orders
+       ), live_receipt AS (
+         SELECT max(e.processed_at) AS observed_at
+         FROM payment_events e JOIN active_primary m ON m.id=e.merchant_instance_id
+         WHERE e.provider='stripe' AND e.environment='live'
+           AND e.external_account_id=m.external_account_id AND e.encrypted_raw_payload IS NOT NULL
+           AND NOT e.matched_via_grace_secret AND e.received_at>=m.updated_at
+           AND e.processed_at BETWEEN now()-make_interval(secs => $1) AND now()
+           AND e.type IN ('checkout.session.completed','checkout.session.async_payment_succeeded')
+           AND e.payload #>> '{data,object,payment_status}'='paid'
+           AND NOT EXISTS (SELECT 1 FROM audit_events a WHERE a.entity_type='payments'
+             AND a.action IN ('payment_amount_mismatch','webhook_merchant_mismatch') AND a.after->>'event_id'=e.event_id)
+           AND (
+             EXISTS (SELECT 1 FROM payments p JOIN charge_items c ON c.id=p.charge_item_id
+               LEFT JOIN inspection_quotes q ON q.id=c.inspection_quote_id
+               LEFT JOIN orders o ON o.id=q.order_id
+               WHERE p.provider='stripe' AND p.merchant_instance_id=m.id
+                 AND p.provider_ref=e.payload #>> '{data,object,id}'
+                 AND p.id::text=e.payload #>> '{data,object,metadata,payment_id}'
+                 AND p.funds_received_at IS NOT NULL AND NOT coalesce(o.is_test,false)
+                 AND p.state IN ('succeeded','partially_refunded','refunded'))
+             OR EXISTS (SELECT 1 FROM billing_payment_intents b WHERE b.provider='stripe' AND b.environment='live'
+               AND b.merchant_instance_id=m.id AND b.provider_ref=e.payload #>> '{data,object,id}'
+               AND b.id::text=e.payload #>> '{data,object,metadata,billing_intent_id}'
+               AND b.confirmed_by_server AND b.state IN ('succeeded','partially_refunded','refunded'))
+           )
+       )
+       SELECT
+         (SELECT count(*)::int FROM active_primary) AS live_primary,
+         (SELECT GREATEST(0,floor(EXTRACT(EPOCH FROM (observed_at + make_interval(secs => $1) - clock_timestamp())))::int - 1)
+             FROM live_receipt) AS proof_ttl,
+         (SELECT count(*)::int FROM payments WHERE state='failed') AS failed_payments,
+         (SELECT count(*)::int FROM outbox_events WHERE pool='payment_settlement' AND processed_at IS NULL AND cancelled_at IS NULL AND attempts>=8) AS pay_outbox_dead,
+         (SELECT count(*)::int FROM outbox_events WHERE pool='payment_settlement' AND processed_at IS NULL AND cancelled_at IS NULL AND outcome_state='unknown_outcome') AS pay_unknown,
+         (SELECT count(*)::int FROM billing_payment_intents WHERE environment='live' AND reconciliation_reason IS NOT NULL
+            AND NOT confirmed_by_server AND provider_data->>'checkout_unpaid_event_id' IS NULL) AS unresolved_secondary`, [ttl],
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
-    if (r.active_merchants === 0) {
+    const degraded = Boolean(r.pay_outbox_dead || r.pay_unknown || r.unresolved_secondary);
+    if (degraded) {
       return {
-        domain_key: domainKey,
-        probe_kind: "passive_metrics",
-        status: "unknown",
-        latency_ms: latency,
-        summary_en: "No active merchant instance accepting new payments.",
-        summary_zh: "尚无接单中的商户收款实例（状态未知）。",
-        error_code: "MERCHANT_UNCONFIGURED",
-        alert_code: null,
-        alert_severity: null,
-        runbook_hint: "Activate a Stripe/PayPal merchant instance before accepting live checkout.",
-        metrics: r,
+        domain_key: domainKey, probe_kind: "passive_metrics", status: "degraded", latency_ms: latency,
+        summary_en: `Payments require attention: ${r.pay_outbox_dead} dead jobs, ${r.pay_unknown} unknown jobs and ${r.unresolved_secondary} secondary intents awaiting reconciliation.`,
+        summary_zh: `支付需要核对：死信 ${r.pay_outbox_dead}，未知作业 ${r.pay_unknown}，待核二次账单 ${r.unresolved_secondary}。`,
+        error_code: "PAYMENT_OUTBOX_DEGRADED", alert_code: "PAYMENT_SETTLEMENT_FAULT", alert_severity: "critical",
+        runbook_hint: "Verify original merchant and actual receipt before any manual recovery.", metrics: r,
       };
     }
-    const status: MonitoringStatus = r.pay_outbox_dead > 0 || r.pay_unknown > 0 ? "degraded" : "operational";
+    if (r.live_primary !== 1 || r.proof_ttl < 10) {
+      return {
+        domain_key: domainKey, probe_kind: "passive_metrics", status: "unknown", latency_ms: latency,
+        summary_en: "Missing current verified paid checkout evidence from the active Stripe live primary merchant. Sandbox evidence does not qualify.",
+        summary_zh: "现用 Stripe 正式主商户缺少有效期内的已验真收款回执，沙盒记录不作替代。",
+        error_code: r.live_primary === 0 ? "MERCHANT_UNCONFIGURED" : "PAYMENT_PROOF_MISSING",
+        alert_code: null, alert_severity: null,
+        runbook_hint: "Review the live primary configuration and verified receipt evidence; do not initiate a payment here.", metrics:r,
+      };
+    }
     return {
-      domain_key: domainKey,
-      probe_kind: "passive_metrics",
-      status,
-      latency_ms: latency,
-      summary_en: status === "operational" ? `Payments operational (${r.active_merchants} active merchant instances).` : `Payment settlement alerts: dead=${r.pay_outbox_dead}, unknown_outcome=${r.pay_unknown}.`,
-      summary_zh: status === "operational" ? `支付渠道与结算正常（${r.active_merchants} 个接单商户实例）。` : `支付结算存在异常积压（死信=${r.pay_outbox_dead}，未知状态=${r.pay_unknown}）。`,
-      error_code: status === "degraded" ? "PAYMENT_OUTBOX_DEGRADED" : null,
-      alert_code: status === "degraded" ? "PAYMENT_SETTLEMENT_FAULT" : null,
-      alert_severity: status === "degraded" ? "critical" : null,
-      runbook_hint: "Reconcile unknown_outcome jobs on /admin/operations against Stripe Dashboard before any retry.",
-      metrics: r,
+      domain_key: domainKey, probe_kind: "passive_metrics", status: "operational", latency_ms:latency,
+      evidence_ttl_seconds:r.proof_ttl,
+      summary_en: "Verified recent paid checkout receipt from the active Stripe live primary; no current reconciliation fault.",
+      summary_zh: "现用 Stripe 正式主商户有新近已验真收款回执，当前未检出待核对故障。",
+      error_code:null,alert_code:null,alert_severity:null,
+      runbook_hint:"Review payment settlements and independently approved release evidence separately.",metrics:r,
     };
   }
 
   if (domainKey === "email") {
     const res = await db.query<{
       enabled_providers: number;
-      proven_providers: number; unhealthy_providers: number;
+      proven_providers: number; proven_ttl: number; unhealthy_providers: number;
       failed_24h: number;
       submitted_24h: number;
       delivered_24h: number;
       dead_notify_outbox: number;
     }>(
-      `SELECT
-         (SELECT COUNT(*)::int FROM integration_providers WHERE domain = 'email' AND enabled = true AND lifecycle_state IN ('configured', 'verified', 'enabled')) AS enabled_providers,
-         (SELECT COUNT(*)::int FROM integration_providers p WHERE p.domain='email' AND p.enabled
+      `WITH enabled AS (
+         SELECT * FROM integration_providers WHERE domain = 'email' AND enabled
+           AND lifecycle_state IN ('configured', 'verified', 'enabled')
+       ), live_delivery AS (
+         SELECT e.provider,e.state,e.provider_message_id,e.updated_at
+         FROM email_deliveries e JOIN notifications n ON n.id=e.notification_id
+         JOIN enabled p ON p.provider_key=e.provider AND p.environment='live' AND n.created_at>=p.updated_at
+         LEFT JOIN orders o ON o.id=n.order_id
+         WHERE NOT coalesce(o.is_test,false)
+           AND coalesce(e.provider_message_id,'') NOT LIKE 'demo-%'
+           AND coalesce(e.delivery_evidence_note,'') NOT LIKE 'routed_to_test_inbox:%'
+           AND coalesce(e.delivery_evidence_note,'') <> 'test_order_prefix_applied'
+           AND e.updated_at <= now()
+       ), proof AS (
+         SELECT e.provider, max(e.updated_at) AS proven_at FROM live_delivery e
+         WHERE e.state='delivered' AND nullif(e.provider_message_id,'') IS NOT NULL
+           AND e.updated_at >= now() - make_interval(secs => $1)
+           AND NOT EXISTS (SELECT 1 FROM live_delivery newer WHERE newer.provider=e.provider
+               AND newer.state IN ('failed','unknown') AND newer.updated_at > e.updated_at)
+         GROUP BY e.provider
+       )
+       SELECT
+         (SELECT count(*)::int FROM enabled) AS enabled_providers,
+         (SELECT count(*)::int FROM proof) AS proven_providers,
+         (SELECT GREATEST(0,floor(EXTRACT(EPOCH FROM (min(proven_at) + make_interval(secs => $1) - clock_timestamp())))::int - 1)
+            FROM proof) AS proven_ttl,
+         (SELECT count(*)::int FROM integration_providers p WHERE p.domain='email' AND p.enabled
           AND (p.lifecycle_state='degraded' OR p.health_status IN ('error','degraded','blocked'))) AS unhealthy_providers,
-         (SELECT COUNT(*)::int FROM integration_providers p WHERE p.domain='email' AND p.enabled AND p.lifecycle_state IN ('configured', 'verified', 'enabled')
-          AND p.environment='live' AND EXISTS (
-            SELECT 1 FROM email_deliveries e JOIN notifications n ON n.id=e.notification_id
-            LEFT JOIN orders o ON o.id=n.order_id
-            WHERE e.provider=p.provider_key AND e.state='delivered'
-              AND nullif(e.provider_message_id,'') IS NOT NULL AND e.provider_message_id NOT LIKE 'demo-%'
-              AND NOT coalesce(o.is_test,false) AND coalesce(e.delivery_evidence_note,'') NOT LIKE 'routed_to_test_inbox:%'
-              AND n.created_at>=p.updated_at
-              AND e.updated_at BETWEEN now() - make_interval(secs => $1) AND now()
-              AND NOT EXISTS (SELECT 1 FROM email_deliveries newer
-                WHERE newer.provider=e.provider AND newer.state IN ('failed','unknown')
-                  AND newer.updated_at > e.updated_at AND newer.updated_at <= now())
-          )) AS proven_providers,
-         (SELECT COUNT(*)::int FROM email_deliveries WHERE state IN ('failed', 'unknown') AND updated_at >= now() - interval '24 hours') AS failed_24h,
-         (SELECT COUNT(*)::int FROM email_deliveries WHERE state = 'submitted' AND updated_at >= now() - interval '24 hours') AS submitted_24h,
-         (SELECT COUNT(*)::int FROM email_deliveries WHERE state = 'delivered' AND updated_at >= now() - interval '24 hours') AS delivered_24h,
-         (SELECT COUNT(*)::int FROM outbox_events WHERE pool = 'delivery_notification' AND processed_at IS NULL AND cancelled_at IS NULL AND attempts >= 8) AS dead_notify_outbox`, [ttl],
+         (SELECT count(*)::int FROM live_delivery WHERE state IN ('failed','unknown') AND updated_at >= now() - interval '24 hours') AS failed_24h,
+         (SELECT count(*)::int FROM live_delivery WHERE state='submitted' AND updated_at >= now() - interval '24 hours') AS submitted_24h,
+         (SELECT count(*)::int FROM live_delivery WHERE state='delivered' AND updated_at >= now() - interval '24 hours') AS delivered_24h,
+         (SELECT count(*)::int FROM outbox_events WHERE pool='delivery_notification' AND processed_at IS NULL AND cancelled_at IS NULL AND attempts >= 8) AS dead_notify_outbox`, [ttl],
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
@@ -397,7 +445,7 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
       };
     }
 
-    if (r.proven_providers !== r.enabled_providers) {
+    if (r.proven_providers !== r.enabled_providers || r.proven_ttl < 10) {
       return {
         domain_key: domainKey, probe_kind: "passive_metrics", status: "unknown", latency_ms: latency,
         summary_en: "Enabled transactional email providers lack current delivery confirmation. Submission is not delivery.",
@@ -411,6 +459,7 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
       domain_key: domainKey,
       probe_kind: "passive_metrics",
       status: "operational",
+      evidence_ttl_seconds: r.proven_ttl,
       latency_ms: latency,
       summary_en: `Email pipeline operational (${r.enabled_providers} enabled provider(s), 24h delivered=${r.delivered_24h}, submitted=${r.submitted_24h}).`,
       summary_zh: `邮件通道正常（${r.enabled_providers} 个启用通道，24h 送达=${r.delivered_24h}，已提交=${r.submitted_24h}）。`,
@@ -523,21 +572,36 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
   }
 
   if (domainKey === "ocr") {
-    const res = await db.query<{ enabled_providers: number; proven_providers: number; unhealthy_providers: number; failed_ocr: number; stuck_ocr: number; total_ocr: number }>(
-      `SELECT
-         (SELECT COUNT(*)::int FROM integration_providers WHERE domain = 'ocr' AND enabled = true AND lifecycle_state IN ('configured', 'verified', 'enabled')) AS enabled_providers,
-         (SELECT COUNT(*)::int FROM integration_providers p WHERE p.domain='ocr' AND p.enabled
+    const res = await db.query<{ enabled_providers: number; proven_providers: number; proven_ttl: number; unhealthy_providers: number; failed_ocr: number; stuck_ocr: number; total_ocr: number }>(
+      `WITH enabled AS (
+         SELECT * FROM integration_providers WHERE domain='ocr' AND enabled
+           AND lifecycle_state IN ('configured','verified','enabled')
+       ), live_job AS (
+         SELECT j.* FROM ocr_jobs j JOIN enabled p ON p.provider_key=j.provider_key AND p.environment='live'
+         WHERE NOT j.is_test AND coalesce(j.started_at,j.created_at)>=p.updated_at
+       ), proof AS (
+         SELECT j.provider_key,max(j.completed_at) AS proven_at FROM live_job j
+         WHERE j.state IN ('completed','needs_review') AND j.error_code IS NULL AND j.latency_ms>=0
+           AND j.completed_at BETWEEN now() - make_interval(secs => $1) AND now()
+           AND NOT EXISTS (SELECT 1 FROM live_job newer WHERE newer.provider_key=j.provider_key
+             AND newer.state='failed' AND coalesce(newer.completed_at,newer.started_at,newer.created_at)>j.completed_at
+             AND coalesce(newer.completed_at,newer.started_at,newer.created_at)<=now())
+         GROUP BY j.provider_key
+       )
+       SELECT
+         (SELECT count(*)::int FROM enabled) AS enabled_providers,
+         (SELECT count(*)::int FROM proof) AS proven_providers,
+         (SELECT GREATEST(0,floor(EXTRACT(EPOCH FROM (min(proven_at) + make_interval(secs => $1) - clock_timestamp())))::int - 1)
+            FROM proof) AS proven_ttl,
+         (SELECT count(*)::int FROM integration_providers p WHERE p.domain='ocr' AND p.enabled
           AND (p.lifecycle_state='degraded' OR p.health_status IN ('error','degraded','blocked'))) AS unhealthy_providers,
-         (SELECT COUNT(*)::int FROM integration_providers p WHERE p.domain='ocr' AND p.enabled AND p.lifecycle_state IN ('configured', 'verified', 'enabled')
-          AND p.environment='live' AND EXISTS (
-            SELECT 1 FROM ocr_jobs j WHERE j.provider_key=p.provider_key AND NOT j.is_test
-              AND j.state IN ('completed','needs_review') AND j.error_code IS NULL AND j.latency_ms >= 0
-              AND j.started_at>=p.updated_at
-              AND j.completed_at BETWEEN now() - make_interval(secs => $1) AND now()
-          )) AS proven_providers,
-         (SELECT COUNT(*)::int FROM ocr_jobs WHERE state = 'failed') AS failed_ocr,
-         (SELECT COUNT(*)::int FROM ocr_jobs WHERE state = 'processing' AND COALESCE(started_at, created_at) < now() - interval '10 minutes') AS stuck_ocr,
-         (SELECT COUNT(*)::int FROM ocr_jobs) AS total_ocr`, [ttl],
+         (SELECT count(*)::int FROM live_job j WHERE j.state='failed'
+          AND coalesce(j.completed_at,j.started_at,j.created_at) BETWEEN now() - interval '24 hours' AND now()
+          AND NOT EXISTS (SELECT 1 FROM proof p WHERE p.provider_key=j.provider_key AND
+            p.proven_at>coalesce(j.completed_at,j.started_at,j.created_at))) AS failed_ocr,
+         (SELECT count(*)::int FROM live_job WHERE state='processing'
+           AND coalesce(started_at,created_at)<now() - interval '10 minutes') AS stuck_ocr,
+         (SELECT count(*)::int FROM ocr_jobs) AS total_ocr`, [ttl],
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
@@ -556,7 +620,7 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
         metrics: r,
       };
     }
-    if (r.enabled_providers === 0 && r.total_ocr === 0) {
+    if (r.enabled_providers === 0) {
       return {
         domain_key: domainKey,
         probe_kind: "passive_metrics",
@@ -572,7 +636,7 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
       };
     }
 
-    if (!r.enabled_providers || r.proven_providers !== r.enabled_providers) {
+    if (!r.enabled_providers || r.proven_providers !== r.enabled_providers || r.proven_ttl < 10) {
       return {
         domain_key: domainKey, probe_kind: "passive_metrics", status: "unknown", latency_ms: latency,
         summary_en: "No current extraction proof for the active OCR configuration. Manual entry remains available.",
@@ -586,6 +650,7 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
       domain_key: domainKey,
       probe_kind: "passive_metrics",
       status: "operational",
+      evidence_ttl_seconds: r.proven_ttl,
       latency_ms: latency,
       summary_en: `OCR queue nominal (${r.enabled_providers} enabled provider(s), failed=${r.failed_ocr}, stuck=${r.stuck_ocr}).`,
       summary_zh: `OCR 队列正常（${r.enabled_providers} 个启用通道，失败=${r.failed_ocr}，超时=${r.stuck_ocr}）。`,
@@ -597,43 +662,52 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
     };
   }
 
+
   if (domainKey === "logistics_tracking") {
-    const res = await db.query<{ active_subs: number; failed_subs: number; open_alerts: number }>(
-      `SELECT
-         (SELECT COUNT(*)::int FROM tracking_subscriptions WHERE status = 'active') AS active_subs,
-         (SELECT COUNT(*)::int FROM tracking_subscriptions WHERE status = 'failed') AS failed_subs,
-         (SELECT COUNT(*)::int FROM tracking_alerts WHERE state <> 'resolved') AS open_alerts`,
+    const res = await db.query<{ active_subs: number; failed_subs: number; open_alerts: number; proof_ttl: number }>(
+      `WITH valid_push AS (
+         SELECT max(i.processed_at) AS observed_at
+         FROM tracking_inbox i JOIN tracking_subscriptions s ON s.id=i.subscription_id AND s.provider='kuaidi100' AND s.status='active'
+         JOIN tracking_records t ON t.id=s.tracker_id AND t.closed_at IS NULL
+         WHERE i.error_code IS NULL AND i.verified_at IS NOT NULL AND i.encrypted_payload IS NOT NULL
+           AND i.processed_at BETWEEN now()-make_interval(secs => $1) AND now()
+           AND EXISTS (SELECT 1 FROM integration_providers p WHERE p.domain='logistics' AND p.provider_key='kuaidi100'
+             AND p.enabled AND p.environment='live' AND p.updated_at<=i.received_at)
+           AND EXISTS (SELECT 1 FROM tracking_snapshots snap WHERE snap.tracker_id=t.id AND snap.source='kuaidi100_push'
+             AND snap.fetched_at BETWEEN i.received_at AND i.processed_at)
+       )
+       SELECT
+         (SELECT count(*)::int FROM tracking_subscriptions s JOIN tracking_records t ON t.id=s.tracker_id
+              WHERE t.closed_at IS NULL AND s.status='active' AND s.provider='kuaidi100') AS active_subs,
+         (SELECT count(*)::int FROM tracking_subscriptions s JOIN tracking_records t ON t.id=s.tracker_id
+              WHERE t.closed_at IS NULL AND s.status='failed' AND s.provider='kuaidi100') AS failed_subs,
+         (SELECT count(*)::int FROM tracking_alerts WHERE state <> 'resolved') AS open_alerts,
+         (SELECT GREATEST(0,floor(EXTRACT(EPOCH FROM (observed_at + make_interval(secs => $1) - clock_timestamp())))::int - 1)
+            FROM valid_push) AS proof_ttl`, [ttl],
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
-    if (r.active_subs === 0 && r.failed_subs === 0) {
-      return {
-        domain_key: domainKey,
-        probe_kind: "passive_metrics",
-        status: "unknown",
-        latency_ms: latency,
-        summary_en: `No active Kuaidi100 subscriptions yet (open_tracking_alerts=${r.open_alerts}).`,
-        summary_zh: `暂无活跃物流订阅实例（未知待验证；未关闭物流告警=${r.open_alerts}）。`,
-        error_code: null,
-        alert_code: null,
-        alert_severity: null,
-        runbook_hint: "Manual shipping closure stays operational; validate Kuaidi100 subscription callbacks when credentials arrive.",
-        metrics: r,
-      };
-    }
-    const status: MonitoringStatus = r.failed_subs > 0 ? "degraded" : "operational";
+    if (r.failed_subs > 0) return {
+      domain_key:domainKey, probe_kind:"passive_metrics", status:"degraded", latency_ms:latency,
+      summary_en:`Tracking faults on ${r.failed_subs} currently open subscriptions.`,
+      summary_zh:`当前未关闭运单中有 ${r.failed_subs} 项物流订阅失败。`,
+      error_code:"TRACKING_SUB_FAILED", alert_code:"TRACKING_SUB_FAILED", alert_severity:"warning",
+      runbook_hint:"Review only current carrier subscriptions and their verified events.", metrics:r,
+    };
+    if (r.proof_ttl < 10) return {
+      domain_key:domainKey, probe_kind:"passive_metrics", status:"unknown", latency_ms:latency,
+      summary_en:"No current verified push from the enabled live carrier route. Registration alone is not proof.",
+      summary_zh:"当前启用的生产物流通道缺少有效期内的验真推送；订阅登记不等于通道已验证。",
+      error_code:"TRACKING_PROOF_MISSING", alert_code:null, alert_severity:null,
+      runbook_hint:"Continue authorized manual shipping if needed; verify a current callback when available.", metrics:r,
+    };
     return {
-      domain_key: domainKey,
-      probe_kind: "passive_metrics",
-      status,
-      latency_ms: latency,
-      summary_en: status === "operational" ? `Tracking subscriptions active (${r.active_subs}).` : `${r.failed_subs} tracking subscription failures.`,
-      summary_zh: status === "operational" ? `物流订阅正常（活跃 ${r.active_subs}）。` : `存在 ${r.failed_subs} 个失败的物流轨迹订阅。`,
-      error_code: status === "degraded" ? "TRACKING_SUB_FAILED" : null,
-      alert_code: status === "degraded" ? "TRACKING_SUB_FAILED" : null,
-      alert_severity: status === "degraded" ? "warning" : null,
-      runbook_hint: "Review tracking_subscriptions on /admin/integrations/logistics.",
-      metrics: r,
+      domain_key:domainKey, probe_kind:"passive_metrics", status:"operational", latency_ms:latency,
+      evidence_ttl_seconds:r.proof_ttl,
+      summary_en:`Recent verified carrier push on an open tracker (${r.active_subs} active subscriptions).`,
+      summary_zh:`当前运单有新近验真物流推送（活跃订阅 ${r.active_subs}）。`,
+      error_code:null,alert_code:null,alert_severity:null,
+      runbook_hint:"Check the individual tracker for its last verified event.",metrics:r,
     };
   }
 
@@ -876,7 +950,7 @@ async function probeMonitoringDomains(db: DB, actor: Actor | null, input: z.outp
         res.probe_kind,
         res.status,
         res.latency_ms,
-        input.freshness_ttl_seconds,
+        Math.min(input.freshness_ttl_seconds, res.evidence_ttl_seconds ?? input.freshness_ttl_seconds),
         res.summary_en,
         res.summary_zh,
         res.error_code,

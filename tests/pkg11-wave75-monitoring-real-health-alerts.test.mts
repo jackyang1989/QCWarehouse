@@ -501,6 +501,11 @@ test("T75-4 (§69.2 / §70): External alert channel SSRF guard, Daily/Weekly/Mon
     409,
   );
   assert.equal(blockUnk.body.error.code, "UNKNOWN_OUTCOME_REQUIRES_RECONCILE");
+  const degradedPayment = await superAdmin.client.fetch("/staff/admin/monitoring/probe",
+    { domains:["payments"], freshness_ttl_seconds:300 }, "POST", 201);
+  assert.equal(degradedPayment.body.snapshots[0].status, "degraded", "Current ambiguous settlement must take priority over missing proof");
+  // This synthetic job belongs only to T75-4. Do not contaminate later proof-only scenarios.
+  await pool.query("DELETE FROM outbox_events WHERE id=$1", [unkJob.rows[0].id]);
 
   const safeJob = await pool.query<{ id: string }>(
     `INSERT INTO outbox_events (type, pool, payload, outcome_state, attempts, last_error)
@@ -707,6 +712,24 @@ test("OPS-03: current provider-specific evidence, not a flag or test record, con
   await pool.query(`INSERT INTO ocr_jobs(file_sha256,file_mime,provider_key,state,latency_ms,is_test,started_at,completed_at)
       VALUES (repeat('c',64),'image/png',$1,'needs_review',12,false,now(),now())`,[ocr]);
   assert.deepEqual(stages(await proof()), ["operational", "operational"], "A current delivery/real extraction may provide positive proof");
+  await pool.query(`INSERT INTO email_deliveries(notification_id,address_snapshot,provider,provider_message_id,attempt,state,updated_at)
+      VALUES ($1,decode('00','hex'),$2,'demo-later-negative',4,'failed',clock_timestamp())`,[notification,email]);
+  await pool.query(`INSERT INTO ocr_jobs(file_sha256,file_mime,provider_key,state,latency_ms,is_test,started_at,completed_at)
+      VALUES (repeat('d',64),'image/png',$1,'failed',10,true,now(),now()),
+             (repeat('e',64),'image/png',$1,'failed',11,false,now()-interval '2 days',now()-interval '2 days')`,[ocr]);
+  assert.deepEqual(stages(await proof()), ["operational","operational"], "Old and test failures must not suppress real recovery");
+  await pool.query("UPDATE integration_providers SET updated_at=now()-interval '10 minutes' WHERE provider_key=ANY($1::text[])", [[email,ocr]]);
+  await pool.query("UPDATE email_deliveries SET updated_at=now()-interval '200 seconds' WHERE notification_id=$1 AND attempt=3",[notification]);
+  await pool.query("UPDATE ocr_jobs SET started_at=now()-interval '210 seconds',completed_at=now()-interval '200 seconds' WHERE file_sha256=repeat('c',64)");
+  const beforeExpiry=await proof();
+  assert.deepEqual(stages(beforeExpiry),["operational","operational"]);
+  for(const row of beforeExpiry) assert(row.freshness_ttl_seconds>=10 && row.freshness_ttl_seconds<100,
+    "Stored green snapshot must expire no later than its earliest proving activity");
+  await pool.query("UPDATE email_deliveries SET updated_at=now()-interval '294 seconds' WHERE notification_id=$1 AND attempt=3",[notification]);
+  await pool.query("UPDATE ocr_jobs SET started_at=now()-interval '296 seconds',completed_at=now()-interval '294 seconds' WHERE file_sha256=repeat('c',64)");
+  assert.deepEqual(stages(await proof()),["unknown","unknown"],"Near-expiry evidence must not outlive the 10-second minimum snapshot TTL");
+  await pool.query("UPDATE email_deliveries SET updated_at=now() WHERE notification_id=$1 AND attempt=3",[notification]);
+  await pool.query("UPDATE ocr_jobs SET started_at=now(),completed_at=now() WHERE file_sha256=repeat('c',64)");
   await pool.query("UPDATE integration_providers SET health_status='degraded' WHERE provider_key=ANY($1::text[])", [[email,ocr]]);
   assert.deepEqual(stages(await proof()), ["degraded", "degraded"], "A current provider fault overrides otherwise recent evidence");
   await pool.query("UPDATE integration_providers SET health_status='unknown',updated_at=clock_timestamp() WHERE provider_key=ANY($1::text[])", [[email,ocr]]);
@@ -721,4 +744,57 @@ test("OPS-03: unavailable or impossible temp filesystem readings must not be rep
   assert.equal(classifyTempDisk({tmp_free_mb:0,tmp_total_mb:15000,tmp_free_pct:0}).status,"unavailable");
   assert.equal(classifyTempDisk({tmp_free_mb:950,tmp_total_mb:5000,tmp_free_pct:19}).status,"degraded");
   assert.equal(classifyTempDisk({tmp_free_mb:2000,tmp_total_mb:10000,tmp_free_pct:20}).status,"operational");
+});
+test("OPS-03: checkout and tracking configuration cannot turn green without current live evidence", async () => {
+  const org = await createCustomer("ops-proof");
+  const legal = randomUUID(), merchant = randomUUID(), advice = randomUUID(), tracker = randomUUID(), sub = randomUUID();
+  const address = (await pool.query("SELECT id FROM warehouse_addresses LIMIT 1")).rows[0]?.id;
+  assert(address,"synthetic warehouse address exists");
+  await pool.query(`INSERT INTO legal_entities(id,entity_code,entity_type,public_trade_name,legal_name,jurisdiction,contact_email,service_address,status)
+                     VALUES ($1,'local-ops-proof','company','Proof Lab','Proof Lab','HK','proof@qcw.test','Synthetic','active')`,[legal]);
+  await pool.query("UPDATE merchant_instances SET status='paused' WHERE provider='stripe' AND status='accepting_new'");
+  await pool.query(`INSERT INTO merchant_instances(id,instance_code,provider,environment,legal_entity_id,external_account_id,settlement_account_masked,status,is_primary_for_new_orders,updated_at)
+                     VALUES ($1,'ops-proof-merchant','stripe','sandbox',$2,'acct_localproof','synthetic','accepting_new',true,now()-interval '1 minute')`,[merchant,legal]);
+  await pool.query(`INSERT INTO package_advices(id,user_id,org_id,address_id,address_snapshot)
+                     VALUES ($1,$2,$3,$4,'{}'::jsonb)`,[advice,org.userId,org.orgId,address]);
+  await pool.query(`INSERT INTO tracking_records(id,org_id,direction,advice_id,tracking_norm,generation,transport_state,sync_state)
+                     VALUES ($1,$2,'inbound',$3,'QCW75PROOF',1,'in_transit','pending')`,[tracker,org.orgId,advice]);
+  await pool.query(`INSERT INTO tracking_subscriptions(id,tracker_id,provider,callback_token,salt_ciphertext,credential_version,status)
+                     VALUES ($1,$2,'kuaidi100','local-only-proof-token',decode('00','hex'),'test-key','active')`,[sub,tracker]);
+  await pool.query(`INSERT INTO integration_providers(provider_key, domain, display_name, lifecycle_state, environment, enabled, updated_at)
+      VALUES ('kuaidi100','logistics','Local proof only','verified','live',true,now()-interval '1 minute')
+      ON CONFLICT(provider_key) DO UPDATE SET enabled=true,environment='live',updated_at=excluded.updated_at`);
+  const probe=async()=>(await superAdmin.client.fetch("/staff/admin/monitoring/probe",
+    {domains:["payments","logistics_tracking"],freshness_ttl_seconds:300},"POST",201)).body.snapshots;
+  const state=(snapshots:Array<{status:string}>)=>snapshots.map(x=>x.status);
+  assert.deepEqual(state(await probe()),["unknown","unknown"],"A sandbox primary and an active subscription with no callback are unproved");
+  const stripeEvent=randomUUID(), order=randomUUID(), quote=randomUUID(), charge=randomUUID(), paid=randomUUID();
+  await pool.query(`INSERT INTO orders (id,public_no,org_id,created_by,state,revision,price_cents,currency,is_test)
+    VALUES ($1,'QC-W75-PROOF',$2,$3,'closed',1,500,'USD',false)`,[order,org.orgId,org.userId]);
+  await pool.query(`INSERT INTO inspection_quotes (id,order_id,revision,line_snapshot,terms_snapshot,amount_cents,currency,expires_at)
+    VALUES ($1,$2,1,'{}','{}',500,'USD',now()+interval '1 day')`,[quote,order]);
+  await pool.query(`INSERT INTO charge_items (id,org_id,purpose,inspection_quote_id,amount_cents,currency,snapshot)
+    VALUES ($1,$2,'inspection',$3,500,'USD','{}')`,[charge,org.orgId,quote]);
+  await pool.query(`UPDATE merchant_instances SET environment='live' WHERE id=$1`,[merchant]);
+  await pool.query(`INSERT INTO payment_events(id,provider,event_id,type,payload,received_at,processed_at,merchant_instance_id,environment,external_account_id,encrypted_raw_payload)
+                     VALUES ($1,'stripe','evt_local_only_monitor_fixture','checkout.session.completed',$3::jsonb,
+                             now()-interval '4 seconds',now()-interval '3 seconds',$2,'sandbox','acct_localproof',decode('00','hex'))`,[stripeEvent,merchant,
+    JSON.stringify({data:{object:{id:"cs_live_local_monitor_fixture",payment_status:"paid",metadata:{payment_id:paid}}}})]);
+  const inbox=randomUUID();
+  await pool.query(`INSERT INTO tracking_inbox(id,subscription_id,payload_sha256,received_at,encrypted_payload,verified_at,processed_at)
+                     VALUES ($1,$2,repeat('f',64),now()-interval '60 minutes',decode('00','hex'),now()-interval '60 minutes',now()-interval '59 minutes')`,[inbox,sub]);
+  await pool.query(`INSERT INTO tracking_snapshots(tracker_id,source,locale,payload_hash,fetched_at,events_json,schema_version)
+                     VALUES ($1,'kuaidi100_push','zh-CN',repeat('e',64),now()-interval '59 minutes 30 seconds','[]'::jsonb,1)`,[tracker]);
+  assert.deepEqual(state(await probe()),["unknown","unknown"],"Sandbox receipt and stale carrier proof cannot turn live health green");
+  await pool.query(`UPDATE payment_events SET environment='live' WHERE id=$1`,[stripeEvent]);
+  await pool.query(`INSERT INTO tracking_inbox(id,subscription_id,payload_sha256,received_at,encrypted_payload,verified_at,processed_at)
+                     VALUES ($1,$2,repeat('a',64),now()-interval '5 seconds',decode('00','hex'),now()-interval '5 seconds',now()-interval '2 seconds')`,[randomUUID(),sub]);
+  await pool.query(`INSERT INTO tracking_snapshots(tracker_id,source,locale,payload_hash,fetched_at,events_json,schema_version)
+                     VALUES ($1,'kuaidi100_push','zh-CN',repeat('b',64),now()-interval '3 seconds','[]'::jsonb,1)`,[tracker]);
+  assert.deepEqual(state(await probe()),["unknown","operational"],"A paid webhook shape without a matching applied receipt cannot qualify");
+  await pool.query(`INSERT INTO payments(id,charge_item_id,provider,provider_ref,amount_cents,currency,state,idempotency_key,merchant_instance_id,funds_received_at)
+      VALUES ($1,$2,'stripe','cs_live_local_monitor_fixture',500,'USD','succeeded',$4,$3,now()-interval '4 seconds')`,[paid,charge,merchant,'local-ops:'+paid]);
+  const matching=await probe();
+  assert.deepEqual(state(matching),["operational","operational"]);
+  assert(matching.every((s:{freshness_ttl_seconds:number})=>s.freshness_ttl_seconds<300));
 });
