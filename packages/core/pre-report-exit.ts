@@ -3,6 +3,8 @@ import { audit, guard, lock, one, organization, role, type Actor } from "./commo
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { requireCustomerActive } from "./auth";
 import { z } from "zod";
+import { requireLiveStaffSession } from "./staff-session-read";
+import { requireStaffPermission } from "./rbac-admin";
 
 // A seller deadline is a scheduling fact, not independent permission to ship.
 // Keep the customer reason separate from the warehouse operation it authorizes.
@@ -75,10 +77,22 @@ export async function earlyExitUnits(db:DB,orgId:string,orderId:string,itemIds?:
       array_remove(ARRAY[
         CASE WHEN w.commission_state='wrong_item_hold' OR w.identity_state='mismatch' THEN 'wrong_item' END,
         CASE WHEN w.commission_state IN ('extra_overage','uncommissioned') AND l.id IS NULL THEN 'uncommissioned_extra' END,
-        CASE WHEN o.state='cancelled' AND NOT EXISTS (
-          SELECT 1 FROM inspection_tasks t WHERE (t.assignment_id=l.id OR EXISTS
-            (SELECT FROM group_members m WHERE m.group_id=t.group_id AND m.assignment_id=l.id))
-            AND t.state IN ('IN_PROGRESS','SUBMITTED','QA_APPROVED')
+        -- A cancellation can turn an in-progress or submitted task into VOID.
+        -- Keep historical assignments and comparison membership for this unit;
+        -- a sibling's start on the same line is not a start for this unit.
+        CASE WHEN o.state='cancelled' AND l.id IS NOT NULL AND NOT EXISTS (
+          SELECT FROM order_line_item_links h
+          JOIN order_lines line ON line.id=h.order_line_id AND line.order_id=o.id
+          JOIN inspection_tasks t ON t.order_line_id=line.id AND (t.assignment_id=h.id
+            OR EXISTS (SELECT FROM group_members m WHERE m.group_id=t.group_id AND m.assignment_id=h.id))
+          WHERE h.org_id=o.org_id AND h.item_id=w.id AND (
+            t.state IN ('IN_PROGRESS','SUBMITTED','QA_APPROVED')
+            OR EXISTS (SELECT FROM audit_events a WHERE a.entity_type='inspection_tasks' AND a.entity_id=t.id
+              AND a.action IN ('start_task','record_results','record_task_shot','record_commercial_photo','submit_task'))
+            OR EXISTS (SELECT FROM inspection_results r WHERE r.task_id=t.id)
+            OR EXISTS (SELECT FROM labor_time_events e WHERE e.inspection_task_id=t.id AND e.order_id=o.id
+              AND e.source_kind='auto_hook' AND e.activity_code='visual_inspect')
+          )
         ) THEN 'cancelled_before_inspection' END,
         CASE WHEN w.condition_state IN ('damaged','unusable') OR incident.id IS NOT NULL THEN 'cannot_inspect' END,
         CASE WHEN declined.id IS NOT NULL THEN 'scope_change_declined' END
@@ -208,6 +222,32 @@ async function exitOrderClear(db:DB,row:Exit) {
       WHERE bi.obligation_id=ro.id AND d.resolved_by IS NULL)))
     )`,[row.order_id,row.org_id,row.item_ids]);
   return !holds.rowCount;
+}
+
+// The caller holds the actor/path/idempotency key lock. Wait for the
+// organization and target before checking the original, live staff session.
+// An old success receipt never substitutes for current warehouse access.
+export async function currentExitOperator(db:DB,actor:Actor,sessionHash:string,id:string,
+    operation:"review"|"pack"|"repack",requestedOrg?:string) {
+  guard(actor.kind==="staff","FORBIDDEN","Staff access required.",403);
+  if(operation==="review")role(actor,"warehouse_admin","super_admin");
+  else await requireStaffPermission(db,actor,"logistics.pick_pack");
+  const {org_id}=await one<{org_id:string}>(db,operation==="repack"
+    ?"SELECT org_id FROM outbound_pick_pack_jobs WHERE id=$1"
+    :"SELECT org_id FROM pre_report_exit_requests WHERE id=$1",[id]);
+  guard(operation!=="pack"||requestedOrg===org_id,"NOT_FOUND","Exit request not found.",404);
+  await lock(db,"org:"+org_id);
+  const target=await one<{warehouse_id:string|null}>(db,operation==="repack"
+    ?"SELECT warehouse_id FROM outbound_pick_pack_jobs WHERE id=$1 AND org_id=$2 FOR UPDATE"
+    :`SELECT s.warehouse_id FROM pre_report_exit_requests r LEFT JOIN pre_report_exit_scopes s
+        ON s.request_id=r.id AND s.org_id=r.org_id WHERE r.id=$1 AND r.org_id=$2 FOR UPDATE OF r`,[id,org_id]);
+  const current=await requireLiveStaffSession(db,actor.id,sessionHash);
+  if(operation==="review")role(current,"warehouse_admin","super_admin");
+  else await requireStaffPermission(db,current,"logistics.pick_pack");
+  if(target.warehouse_id)await assertWarehouseAccess(db,current,target.warehouse_id);
+  else guard(operation==="review"&&await resolveScopedWarehouses(db,current)===null,
+    "WAREHOUSE_SCOPE_DENIED","Confirm the receiving warehouse first.",403);
+  return current;
 }
 
 export async function authorizeExitReview(db:DB,actor:Actor,id:string) {

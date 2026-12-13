@@ -1251,6 +1251,8 @@ export async function recordPickScan(db: DB, actor: Actor, jobId: string, rawInp
     )
   ).rows;
 
+  if(job.pre_report_exit_reason)guard(await validBoundExit(db,jobId,authorizedRows.map(r=>r.item_id)),
+    "PRE_REPORT_EXIT_INVALID","Recheck the approved scope before picking.",409);
   const normalizedScan = input.scanned_code.trim();
   const matched = authorizedRows.find(
     (r) =>

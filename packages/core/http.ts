@@ -63,7 +63,8 @@ import { archiveTemplateVersion, bridgeAckSchema, cancelPrintJob, cloneLabelTemp
 import { addCartServiceGroup, addCartServiceGroupSchema, b2bProfileUpdateSchema, createCommerceCart, createCommerceCartSchema, freezeCartQuoteReceivableLinkSchema, freezeCommerceQuoteReceivableLink, getAdminCustomerB2bProfile, getCommerceCart, getCustomerB2bProfile, listCustomerProductHistory, precipitateCustomerProductHistory, precipitateHistoryProductSchema, resolveReceivingCodeAttribution, rotateCustomerReceivingCode, rotateReceivingCodeSchema, splitCustomerProductHistory, splitHistoryProductSchema, staffCustomerRestrictionSchema, updateAdminCustomerRestriction, updateCustomerB2bProfile, updateCustomerProductHistory, updateHistoryProductSchema } from "./commerce-domain";
 import { addCartFromHistorySchema, addCartFromProductHistory, applyCartModulesBatch, applyModulesBatchSchema, cartCheckoutSchema, deleteCartServiceGroup, duplicateCartServiceGroup, getActiveCustomerCart, getCustomerCommerceCatalog, listCustomerCallableGoldenSamples, listCustomerCommerceCarts, prepareCartCheckout, repriceCartSchema, repriceCommerceCart, updateCartServiceGroup, updateCartServiceGroupSchema, updateCommerceCart, updateCommerceCartSchema } from "./commerce-cart";
 import { cartPayInputSchema, executeCartPayment, executeRenewCartOrderQuote, getOrderPaymentContext, releaseExpiredCartCheckout, renewCartOrderQuoteSchema } from "./commerce-checkout";
-import { authorizeExitReview, listExitReviews, withdrawExitRequest, withdrawExitSchema } from "./pre-report-exit";
+import { currentExitOperator, listExitReviews, withdrawExitRequest, withdrawExitSchema } from "./pre-report-exit";
+import { requireLiveStaffSession } from "./staff-session-read";
 import { createAttributionRequestSchema, createParcelAttributionRequest, createPreReportExitRequest, getOrderSendItemsContext, linkExistingParcelToOrderGroups, linkOrderParcelInputSchema, listCustomerAttributionRequests, parcelClaimJsonSchema, preReportExitRequestSchema, registerOrderParcels, registerOrderParcelsInputSchema, resolveAttributionRequestSchema, resolveParcelAttributionRequest, reviewPreReportExitRequest, reviewPreReportExitSchema, submitParcelClaim, updateOrderParcelBinding, updateOrderSendItemsPreferences, updateParcelBindingSchema, updateSendItemsPreferencesSchema } from "./send-items";
 import { initializeCapacitySlaDefaults } from "./capacity-sla-seed";
 import { calculateWorkloadAndSla, extendOrderSlaCommitment, getCapacityPolicyDetail, getOrderSlaCommitments, getWarehouseCapacityDashboard, listCapacitySlaPolicies, pauseOrderSlaCommitment, publishCapacityPolicy, resumeOrderSlaCommitment, retireCapacityPolicy, rollbackCapacityPolicy, saveCapacityPolicyDraft, startOrderSlaCommitment, submitCapacityPolicy } from "./capacity-sla-engine";
@@ -5754,12 +5755,11 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createCartonTemplate(db,a,b),201);
   }
   if(path==="/me/dispatch/consolidate" && method==="POST") {
+    guard(actorRequired(actor).kind==="customer","FORBIDDEN","Customer session required.",403);
     return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>createCrossOrderConsolidationPlan(db,a,b),201);
   }
   if(path==="/staff/dispatch/pre-report-exit" && method==="POST") {
-    guard(actorRequired(actor).kind==="staff","FORBIDDEN","Staff access required.",403);
-    return extraWrite(req,path,actor,z.object({pre_report_exit_reason:z.string(),exit_request_id:z.string().uuid()}).passthrough(),
-      (db,a,b)=>createCrossOrderConsolidationPlan(db,a,b),201);
+    return exitStaffWrite(req,path,actor,{operation:"pack"},createCrossOrderConsolidationPlan);
   }
   if(path==="/me/outbound-shipments" && method==="GET") {
     return json(await transaction(db=>listCustomerOutboundShipments(db,actorRequired(actor))));
@@ -5799,7 +5799,8 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   const packReopenRoute=path.match(/^\/staff\/packing\/jobs\/([a-f0-9-]{36})\/reopen-repack$/i);
   if(packReopenRoute && method==="POST") {
-    return extraWrite(req,path,actor,z.unknown(),(db,a,b)=>reopenPackForRepackOrAddressChange(db,a,idSchema.parse(packReopenRoute[1]),b));
+    const id=idSchema.parse(packReopenRoute[1]);
+    return exitStaffWrite(req,path,actor,{operation:"repack",id},(db,a,b)=>reopenPackForRepackOrAddressChange(db,a,id,b));
   }
   const packReleaseEligRoute=path.match(/^\/staff\/(?:packing\/jobs|outbound\/pick-pack-jobs)\/([a-f0-9-]{36})\/release-eligibility$/i);
   if(packReleaseEligRoute && method==="GET") {
@@ -6910,7 +6911,9 @@ async function earlyExitRoutes(req:Request,path:string,actor:Actor|null):Promise
     return extraWrite(req,path,actor,preReportExitRequestSchema,(db,a,b)=>createPreReportExitRequest(db,a,idSchema.parse(orderExitReqMatch[1]),b),201);
   }
   if(method==="GET" && path==="/staff/exit-requests") {
-    return privateJson(await transaction(db=>listExitReviews(db,actorRequired(actor))));
+    const a=actorRequired(actor);
+    role(a,"warehouse_admin","super_admin");
+    return privateJson(await transaction(async db=>listExitReviews(db,await requireLiveStaffSession(db,a.id,hash(getCookie(req,"session"))))));
   }
   const withdrawExitMatch=path.match(/^\/me\/exit-requests\/([a-f0-9-]{36})\/withdraw$/i);
   if(method==="POST" && withdrawExitMatch) {
@@ -6918,14 +6921,34 @@ async function earlyExitRoutes(req:Request,path:string,actor:Actor|null):Promise
   }
   const staffExitReviewMatch=path.match(/^\/staff\/exit-requests\/([a-f0-9-]{36})\/review$/i);
   if(method==="POST" && staffExitReviewMatch) {
-    csrf(req);
-    const a=actorRequired(actor),id=idSchema.parse(staffExitReviewMatch[1]);
-    const key=idSchema.parse(req.headers.get("idempotency-key")),body=reviewPreReportExitSchema.parse(await input(req));
-    return privateJson(await transaction(async db=>{
-      // Never replay a former supervisor's receipt after a warehouse transfer.
-      await authorizeExitReview(db,a,id);
-      return idempotent(db,a.id+":"+path,key,body,()=>reviewPreReportExitRequest(db,a,id,body));
-    }));
+    const id=idSchema.parse(staffExitReviewMatch[1]);
+    return exitStaffWrite(req,path,actor,{operation:"review",id},(db,a,b)=>reviewPreReportExitRequest(db,a,id,b));
   }
   return null;
+}
+
+async function exitStaffWrite(req:Request,path:string,actor:Actor|null,
+    target:{operation:"review"|"repack";id:string}|{operation:"pack"},
+    run:(db:DB,actor:Actor,body:unknown)=>Promise<unknown>) {
+  csrf(req);
+  const a=actorRequired(actor),sessionHash=hash(getCookie(req,"session"));
+  guard(a.kind==="staff","FORBIDDEN","Staff access required.",403);
+  const key=idSchema.parse(req.headers.get("idempotency-key")),scope=a.id+":"+path;
+  const raw=await input(req);
+  const plan=target.operation==="pack"
+    ?z.object({pre_report_exit_reason:z.string(),exit_request_id:z.string().uuid(),org_id:z.string().uuid()}).passthrough().parse(raw)
+    :null;
+  const body=target.operation==="review"?reviewPreReportExitSchema.parse(raw):plan??raw;
+  const id=target.operation==="pack"?plan!.exit_request_id:target.id;
+  const result=await transaction(async db=>{
+    await lock(db,scope+":"+key);
+    const current=()=>currentExitOperator(db,a,sessionHash,id,target.operation,plan?.org_id);
+    const staff=await current();
+    const receipt=await idempotent(db,scope,key,body,()=>run(db,staff,body));
+    // A fresh operation can wait on more inventory, ticket or charge rows.
+    // Roll it back if authority changed while waiting for those resources.
+    await current();
+    return receipt;
+  });
+  return privateJson(result,target.operation==="pack"?201:200);
 }

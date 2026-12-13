@@ -1129,6 +1129,98 @@ test("T61-5: DB 55000 triggers, warehouse/tenant isolation, route & adminTabs pa
   );
 });
 
+test("RUX07: cancellation preserves single-item starts and comparison results after VOID; untouched peer remains eligible",async()=>{
+  const {orderId,lineId,itemIds}=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:4,
+    orderState:"inspecting",locationId:locA1Id,warehouseId:wh1Id,tag:"VOID"});
+  const inspector=await createStaff(["inspector"],"void-audit",[wh1Id]);
+  const [started,comparison,untouched,group]=Array.from({length:4},()=>randomUUID());
+  await pool.query("INSERT INTO inspection_groups(id,order_line_id,purpose) VALUES($1,$2,'compare')",[group,lineId]);
+  await pool.query(`INSERT INTO group_members(group_id,assignment_id,order_line_id)
+    SELECT $1,id,order_line_id FROM order_line_item_links WHERE order_line_id=$2 AND item_id=ANY($3::uuid[])`,
+    [group,lineId,itemIds.slice(1,3)]);
+  await pool.query(`INSERT INTO inspection_tasks(id,order_line_id,template_version_id,assignment_id,state,assignee_id)
+    SELECT CASE WHEN item_id=$5 THEN $1::uuid ELSE $2::uuid END,$3,$4,id,
+      CASE WHEN item_id=$5 THEN 'IN_PROGRESS' ELSE 'READY' END, $7
+    FROM order_line_item_links WHERE order_line_id=$3 AND item_id IN ($5,$6)`,
+    [started,untouched,lineId,tplRef.template_version_id,itemIds[0],itemIds[3],inspector.userId]);
+  await pool.query(`INSERT INTO inspection_tasks(id,order_line_id,template_version_id,group_id,state,assignee_id)
+    VALUES($1,$2,$3,$4,'SUBMITTED',$5)`,[comparison,lineId,tplRef.template_version_id,group,inspector.userId]);
+  await pool.query(`INSERT INTO audit_events(actor_type,actor_id,action,entity_type,entity_id,after)
+    VALUES('staff',$1,'start_task','inspection_tasks',$2,'{}')`,[inspector.userId,started]);
+  await pool.query(`INSERT INTO inspection_results(task_id,item_key,attempt,status,method,is_final,recorded_by)
+    VALUES($1,'comparison',1,'RECORDED','visual',true,$2)`,[comparison,inspector.userId]);
+  const cancelled=(await custA.client.fetch("/orders/"+orderId+"/cancel",{revision:1})).body;
+  assert.equal(cancelled.state,"cancelled");
+  assert.equal(cancelled.refund_stage,"inspecting");
+  assert.equal((await pool.query("SELECT FROM inspection_tasks WHERE order_line_id=$1 AND state='VOID'",[lineId])).rowCount,3);
+  const path="/orders/"+orderId+"/send-items";
+  const actual=(await custA.client.fetch(path)).body.exit_units;
+  assert.deepEqual(actual.map((r:{item_id:string})=>r.item_id),itemIds.slice(3));
+  const submit=async (item_id:string,status:number)=>custA.client.fetch(path+"/exit-request",{
+    item_ids:[item_id],address_book_id:sellerBookId,reason:"cancelled_before_inspection",exit_action:"return_to_seller",
+    customer_note:"Return the unit only if its inspection never started.",
+  },"POST",status);
+  for(const id of itemIds.slice(0,3))assert.equal((await submit(id,409)).body.error.code,"PRE_REPORT_EXIT_INVALID");
+  assert.equal((await submit(itemIds[3],201)).body.status,"pending_warehouse_review");
+  assert.equal((await pool.query("SELECT FROM inspection_results WHERE task_id=$1",[comparison])).rowCount,1);
+});
+
+test("RUX07: staff must still hold the original session and warehouse after waits on review and pack receipts",async()=>{
+  const order=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:1,
+    orderState:"cancelled",locationId:locA1Id,warehouseId:wh1Id,tag:"REPLAY"});
+  const employee=await createStaff(["warehouse_admin"],"exit-admin",[wh1Id]);
+  const body={item_ids:order.itemIds,address_book_id:sellerBookId,reason:"cancelled_before_inspection",
+    exit_action:"return_to_seller",customer_note:"Only return this verified item."};
+  const requested=(await custA.client.fetch("/orders/"+order.orderId+"/send-items/exit-request",body,"POST",201)).body;
+  const review="/staff/exit-requests/"+requested.id+"/review",plan="/staff/dispatch/pre-report-exit";
+  const decision={decision:"approve",note:"Confirmed customer, items and cancellation before inspection."};
+  const pack={exit_request_id:requested.id,org_id:custA.orgId,item_ids:order.itemIds,address_book_id:sellerBookId,
+    exit_channel:"return_to_seller",pre_report_exit_reason:"cancelled_before_inspection"};
+  const reviewKey=randomUUID(),packKey=randomUUID();
+  const move=async (warehouse:string)=>pool.query("UPDATE staff_profiles SET allowed_warehouse_ids=ARRAY[$2::text] WHERE user_id=$1",[employee.userId,warehouse]);
+  const behindOrgLock=async (path:string,payload:object,key:string,expected:number,revoke:()=>Promise<unknown>)=>{
+    const blocker=await pool.connect();
+    let pending:ReturnType<Client["fetch"]>|undefined;
+    try{
+      await blocker.query("BEGIN");
+      const {lock}=await import("../packages/core/common");
+      await lock(blocker,"org:"+custA.orgId);
+      pending=employee.client.fetch(path,payload,"POST",expected,key);
+      void pending.catch(()=>{});
+      const deadline=Date.now()+5000;
+      let waiting=false;
+      while(!waiting && Date.now()<deadline){
+        waiting=(await blocker.query(`SELECT EXISTS(SELECT FROM pg_locks held JOIN pg_locks queued
+          USING(locktype,database,classid,objid,objsubid) WHERE held.pid=pg_backend_pid() AND held.granted
+            AND NOT queued.granted AND held.locktype='advisory') waiting`)).rows[0].waiting;
+        if(!waiting)await new Promise(resolve=>setTimeout(resolve,10));
+      }
+      assert(waiting,"Request did not reach its organization lock.");
+      await revoke();
+    }finally{
+      await blocker.query("ROLLBACK");
+      blocker.release();
+    }
+    assert(pending);
+    assert.deepEqual(Object.keys((await pending).body),["error"]);
+  };
+  await behindOrgLock(review,decision,reviewKey,403,()=>move(wh2Id));
+  assert.equal((await pool.query("SELECT status FROM pre_report_exit_requests WHERE id=$1",[requested.id])).rows[0].status,"pending_warehouse_review");
+  await move(wh1Id);
+  const reviewed=await employee.client.fetch(review,decision,"POST",200,reviewKey);
+  assert.deepEqual((await employee.client.fetch(review,decision,"POST",200,reviewKey)).body,reviewed.body);
+  await behindOrgLock(review,decision,reviewKey,403,()=>move(wh2Id));
+  await move(wh1Id);
+  await behindOrgLock(plan,pack,packKey,403,()=>move(wh2Id));
+  assert.equal((await pool.query("SELECT FROM pre_report_exit_dispatches WHERE request_id=$1",[requested.id])).rowCount,0);
+  await move(wh1Id);
+  const packed=await employee.client.fetch(plan,pack,"POST",201,packKey);
+  assert.deepEqual((await employee.client.fetch(plan,pack,"POST",201,packKey)).body,packed.body);
+  await behindOrgLock(plan,pack,packKey,401,()=>employee.client.fetch("/auth/logout",{}));
+  assert.equal((await pool.query("SELECT FROM pre_report_exit_dispatches WHERE request_id=$1",[requested.id])).rowCount,1);
+  assert.equal((await pool.query("SELECT FROM audit_events WHERE action='send_items.pre_report_exit_reviewed' AND entity_id=$1",[requested.id])).rowCount,1);
+});
+
 test("T61-6: RUX07 reviewed cancellation binds two exact units, survives partial handover and completes only on the final carton",async()=>{
   const order=await createOrderWithItems({orgId:custA.orgId,userId:custA.userId,count:3,orderState:"cancelled",
     locationId:locA1Id,warehouseId:wh1Id,tag:"RUX07"});

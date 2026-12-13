@@ -1065,7 +1065,7 @@ test("T38-5: Unclaimed parcel self-claim anti-duplicate/anti-conflict + R07 cont
   for(const id of [unit,peer])await pool.query(`INSERT INTO warehouse_items
     (id,code,org_id,package_id,service_group_id,commission_state,intake_batch_id,identity_state,condition_state,custody_state,received_at)
     VALUES($1,$2,$3,$4,$5,'uncommissioned',$6,'pending','good','stored',now())`,
-    [id,'S38-'+id.slice(0,6),customerA.orgId,parcel,ordA.groupId,randomUUID()]);
+    [id,'S-38-'+id.slice(0,8).toUpperCase(),customerA.orgId,parcel,ordA.groupId,randomUUID()]);
   const found=(await receivingClient.fetch(`/staff/packages/${parcel}/identify`,{
     revision:1,mode:"wrong_item_exception",item_ids:[unit,peer],order_id:ordA.orderId,service_group_id:ordA.groupId,
     note:"Two confirmed mismatched units for this order.",
