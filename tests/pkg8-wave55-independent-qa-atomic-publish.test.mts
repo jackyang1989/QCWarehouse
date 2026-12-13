@@ -693,6 +693,82 @@ test("T55-1 (E508 · One-Click Submit, Completeness Gate, Idempotency & Pre-QA R
   assert.equal(wbAfterRender.body.variants.every((v: any) => v.render_status === "rendered" && Boolean(v.latest_artifact)), true);
 });
 
+// Fork the real, reviewed T55-1 candidate. All role, review and dispatch changes
+// roll back together before T55-2 exercises the ordinary on-duty return.
+test("T55-1b (TASK-179 · Modern QA holds only the specified sample after inspector access is withdrawn)", async () => {
+  const { staffUpdateUserRoles } = await import("../packages/core/auth");
+  const { createReportQaTargetedReturn } = await import("../packages/core/report-qa-publish");
+  const { qaReturnHold } = await import("../packages/core/qa-return-status");
+  const dispatch = await import("../packages/core/scheduling-dispatch");
+  const db = await pool.connect();
+  try {
+    await db.query("BEGIN");
+    const staff = async (id: string) => {
+      const { rows } = await db.query<{ role: string }>("SELECT role FROM staff_roles WHERE user_id=$1", [id]);
+      return { id, kind: "staff" as const, org: null, roles: rows.map(r => r.role) };
+    };
+    const admin = await staff(superAdmin.userId), qa = await staff(reviewerA.userId);
+    const successor = await staff(photoEditorA.userId);
+    assert(successor.roles.includes("inspector"));
+    const session = await db.query(
+      "SELECT token_hash FROM sessions WHERE user_id=$1 AND kind='staff' AND revoked_at IS NULL AND expires_at>now()",
+      [admin.id],
+    );
+    assert.equal(session.rowCount, 1);
+    const read = async (id: string) => (await db.query(
+      `SELECT state, assignee_id, warehouse_id, priority, required_skill_code, revision,
+              execution_generation, paused_at IS NOT NULL AS paused, pause_reason
+       FROM inspection_tasks WHERE id=$1`, [id])).rows[0];
+    const readings = async () => (await db.query(
+      "SELECT * FROM inspection_results WHERE task_id=ANY($1::uuid[]) ORDER BY id", [[piTask1Id, piTask2Id]])).rows;
+    const target = await read(piTask1Id), sibling = await read(piTask2Id), original = await readings();
+    for (const task of [target, sibling]) {
+      assert.equal(task.state, "SUBMITTED");
+      assert.equal(task.assignee_id, inspectorA.userId);
+      assert.equal(task.paused, false);
+    }
+    assert.equal(original.length, 2);
+    assert.deepEqual((await staff(inspectorA.userId)).roles, ["inspector"]);
+    await staffUpdateUserRoles(db, admin, inspectorA.userId,
+      { roles: [], reason: "Inspection assignment ended after the report was submitted" }, session.rows[0].token_hash);
+    assert.deepEqual((await staff(inspectorA.userId)).roles, []);
+    const returned = await createReportQaTargetedReturn(db, qa, piEnPdfVarId, {
+      reason: "Remeasure chest width with a new inspector",
+      items: [{ target_type: "measurement_point", target_ref: "chest_width", task_id: piTask1Id,
+        issue_category: "RETEST_PENDING", owner_role: "inspector", reason: "Check the tape origin on the original unit" }],
+    });
+    assert.deepEqual(returned.reopened_task_ids, [piTask1Id]);
+    assert.equal(returned.return_items[0].task_id, piTask1Id);
+    const held = { ...target, state: "IN_PROGRESS", revision: target.revision + 1,
+      execution_generation: target.execution_generation + 1, paused: true, pause_reason: qaReturnHold };
+    assert.deepEqual(await read(piTask1Id), held);
+    assert.deepEqual(await read(piTask2Id), sibling);
+
+    const { work_item: work } = await dispatch.registerDispatchWorkItem(db, admin, dispatch.workItemRegisterSchema.parse({
+      warehouse_id: whId, task_domain: "inspection", source_entity_id: piTask1Id, inspection_task_id: piTask1Id,
+      required_role: "inspector", priority: held.priority, required_skill_code: held.required_skill_code,
+    }));
+    assert.equal(work.dispatch_status, "paused");
+    assert.equal(work.current_assignee_id, inspectorA.userId);
+    assert.equal(work.execution_generation, held.execution_generation);
+    const rejection = { code: "QA_RETURN_HANDOVER_REQUIRED", status: 409 };
+    await assert.rejects(dispatch.assignWorkItem(db, admin, work.id,
+      dispatch.workItemAssignSchema.parse({ assignee_id: successor.id })), rejection);
+    await assert.rejects(dispatch.claimTaskLease(db, successor, work.id, dispatch.taskLeaseClaimSchema.parse({})), rejection);
+    const workState = (await db.query(
+      `SELECT dispatch_status, current_assignee_id, execution_generation, pause_reason,
+              EXISTS (SELECT 1 FROM task_execution_leases WHERE work_item_id=$1) AS leased
+       FROM dispatch_work_items WHERE id=$1`, [work.id])).rows[0];
+    assert.deepEqual(workState, { dispatch_status: "paused", current_assignee_id: inspectorA.userId,
+      execution_generation: held.execution_generation, pause_reason: qaReturnHold, leased: false });
+    assert.deepEqual(await read(piTask1Id), held);
+    assert.deepEqual(await read(piTask2Id), sibling);
+    assert.deepEqual(await readings(), original);
+  } finally {
+    try { await db.query("ROLLBACK"); } finally { db.release(); }
+  }
+});
+
 test("T55-2 (E509 & E511 · 9-Category QA Workbench, Translation-Only vs Fact-Level Return & Diff · RP-03)", async () => {
   // 1. Verify queue and workbench issue filtering
   const qRes = await reviewerA.client.fetch("/staff/reports/qa-queue?issue_category=SIZE_OUT_OF_TOLERANCE", undefined, "GET", 200);
