@@ -355,7 +355,9 @@ test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isola
     await assert.rejects(() => verifyControlledBackup(untrustedManifestRunId, sha256("different manifest")), /BACKUP_INTEGRITY_MISMATCH/);
     await assert.rejects(() => verifyControlledBackup(corruptBackupRunId, manifestDigests.get(corruptBackupRunId)), /BACKUP_INTEGRITY_MISMATCH/);
     await assert.rejects(() => verifyControlledBackup(missingMirrorBackupRunId, manifestDigests.get(missingMirrorBackupRunId)), /STORAGE_GET_FAILED/);
-    const verification = await verifyControlledBackup(verifiedBackupRunId, manifestDigests.get(verifiedBackupRunId));
+    // The actual object keys and manifest identify the canonical lowercase UUID.
+    const verification = await verifyControlledBackup(verifiedBackupRunId.toUpperCase(), manifestDigests.get(verifiedBackupRunId));
+    assert.equal(verification.backup_run_id, verifiedBackupRunId);
     verifiedRestoreRunId = verification.restore_verification_run_id;
   } finally {
     registerTestAllowedStorageEndpointOrigin(null);
@@ -733,9 +735,31 @@ test("T74-6 controlled schedule captures an encrypted independent dump and media
     assert.equal(retained[1].status, "restore_verified");
     assert.equal(store.size, 6);
     const manual = async () => (await superAdmin1.client.fetch("/staff/admin/backups/runs", { trigger_kind: "manual" }, "POST", 201)).body.backup_run.id;
-    const failed = await manual();
+    const failed: string = await manual();
+    const beforeClaim = async () => (await pool.query(
+      "SELECT status, execution_format, started_at, manifest_sha256 FROM backup_runs WHERE id=$1", [failed])).rows[0];
+    const initial = await beforeClaim();
+    assert.equal(initial.execution_format, null);
+    const verifier = await pool.connect();
+    try {
+      // Simulate a legacy verification already reading an unclaimed manual run.
+      await verifier.query("SELECT pg_advisory_lock(hashtextextended($1,0))", [`backup:verify:${failed}`]);
+      await assert.rejects(verifyControlledBackup(failed.toUpperCase(), sha256("fixture")), { code: "BACKUP_VERIFICATION_BUSY" });
+      await assert.rejects(runDueBackup(failed), /BACKUP_VERIFICATION_BUSY/);
+      await assert.rejects(runDueBackup(failed.toUpperCase()), /BACKUP_VERIFICATION_BUSY/);
+      assert.deepEqual(await beforeClaim(), initial);
+      assert.equal((await pool.query(`SELECT id FROM audit_events WHERE entity_type='backup_runs' AND entity_id=$1
+        AND action IN ('claim_controlled_backup','controlled_backup_upload_intent','upload_controlled_backup')`, [failed])).rowCount, 0);
+      assert.equal(store.size, 6);
+      assert.deepEqual(firstWriteGuards, [true, true]);
+      await verifier.query("SELECT pg_advisory_unlock(hashtextextended($1,0))", [`backup:verify:${failed}`]);
+    } finally {
+      verifier.release(true);
+    }
     corruptRead = true;
-    await assert.rejects(() => runDueBackup(failed), /BACKUP_INTEGRITY_MISMATCH/);
+    // Claim COMMIT must release its short verifier lock before self-verification.
+    await assert.rejects(() => runDueBackup(failed.toUpperCase()), /BACKUP_INTEGRITY_MISMATCH/);
+    assert(store.has(`/qcw-dr-offsite-74/backups/${failed}/database.dump`));
     const after = (await superAdmin1.client.fetch("/staff/admin/backups/overview")).body;
     assert.equal(after.honest_status, "degraded");
     assert.equal(after.backup_runs[0].status, "failed");
@@ -911,6 +935,8 @@ test("T74-8 controlled capture loss: recover only an unlocked pre-upload claim, 
       }
       assert.equal((await pool.query("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS free",
         [`backup:capture:${victim}`])).rows[0].free, false);
+      assert.equal((await pool.query("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS free",
+        [`backup:verify:${victim}`])).rows[0].free, true, "claim must not retain the verifier lock across capture");
       assert.equal((await runDueBackup()).status, "busy");
     } finally {
       if (runner.exitCode === null && runner.signalCode === null) runner.kill("SIGKILL");

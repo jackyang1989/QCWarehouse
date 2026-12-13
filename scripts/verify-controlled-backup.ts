@@ -109,7 +109,7 @@ async function verifyMediaCopies(restore: pg.Client, provider: BackupReader, pre
 }
 
 export async function verifyControlledBackup(runId: string, expectedManifestSha256: string | undefined) {
-  const id = z.string().uuid().parse(runId);
+  const id = z.string().uuid().parse(runId).toLowerCase();
   const manifestSha256 = sha256.parse(expectedManifestSha256);
   const sourceUrl = z.url().parse(process.env.SOURCE_DATABASE_URL);
   const restoreAdminUrl = z.url().parse(process.env.RECOVERY_ISOLATED_ADMIN_URL);

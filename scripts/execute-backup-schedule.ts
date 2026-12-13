@@ -94,6 +94,11 @@ async function commitUploadIntent(pool: pg.Pool, id: string) {
 
 async function claimRun(db: DB, policy: Policy, requestedRunId?: string) {
   if (requestedRunId) {
+    // A legacy verifier may already be reading this unclaimed registration.
+    // Serialize only until claim COMMIT: afterwards the manifest guard applies.
+    const verify = await one<{ acquired: boolean }>(db,
+      "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS acquired", [`backup:verify:${requestedRunId}`]);
+    guard(verify.acquired, "BACKUP_VERIFICATION_BUSY", "The backup is already being verified.", 409);
     return one<Registration>(db,
       `UPDATE backup_runs SET execution_format = 'aes256gcm-v1', started_at = now()
        WHERE id = $1 AND status = 'queued' AND policy_key = $2 AND execution_format IS NULL
@@ -206,7 +211,7 @@ export async function runDueBackup(requestedRunId?: string) {
   guard([source, admin].every(u => ["postgres:", "postgresql:"].includes(u.protocol) && u.hostname && u.username)
     && admin.pathname === "/postgres" && source.pathname.length > 1 && source.pathname !== "/postgres",
     "RECOVERY_NOT_ISOLATED", "Explicit source and recovery admin connections are required.", 409);
-  if (requestedRunId !== undefined) requestedRunId = z.string().uuid().parse(requestedRunId);
+  if (requestedRunId !== undefined) requestedRunId = z.string().uuid().parse(requestedRunId).toLowerCase();
   const pool = new pg.Pool({ connectionString: source.href, max: 2 });
   const db = await pool.connect();
   let claimed: Registration | null = null;
