@@ -725,8 +725,8 @@ export async function orderDetail(db:DB,actor:Actor,id:string) {
     from consents c join terms_versions t on t.id=any(c.terms_version_ids)
     where c.order_id=$1 group by c.id order by c.created_at desc,c.id`,[id])).rows;
   const shipments=await orderShipments(db,id,order.org_id);
-  const quotes=(await orderQuotes(db,id,order.org_id)).map(({id,revision,purpose,action,state,amount_cents,expires_at,batch_id,item_codes})=>
-    ({id,revision,purpose,action,state,amount_cents,expires_at,batch_id:batch_id??null,item_codes:item_codes??null}));
+  const quotes=(await orderQuotes(db,id,order.org_id)).map(({id,revision,purpose,action,state,amount_cents,expires_at,batch_id,item_codes,unified_dispatch_billing})=>
+    ({id,revision,purpose,action,state,amount_cents,expires_at,batch_id:batch_id??null,item_codes:item_codes??null,unified_dispatch_billing}));
   const tasks=(await db.query(`select t.id,t.state,tv.template_key,w.code item_code,
     so.title->>'en' service_title,st.code service,
     e.declared_fields->>'name' product_name,e.declared_fields->>'sku_code' sku_code,

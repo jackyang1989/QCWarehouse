@@ -2791,7 +2791,8 @@ function FulfillmentQuote({quote,onUpdate,onOpenBatch,focused=false}:{quote:Row;
         i+1,<span className="code">{parcel.item_ids.map((id:string)=>quote.item_codes?.[id]??id).join(", ")}</span>,
         parcel.weight_g+" g",amount(parcel.amount_cents),
       ])}/>
-      <p>{copy("Handling","作业费")} · {amount(snapshot.handling_cents)}</p>
+      {!usesUnifiedBilling&&Number.isSafeInteger(snapshot.handling_cents)&&
+        <p>{copy("Handling","作业费")} · {amount(snapshot.handling_cents)}</p>}
     </>:<p>{copy(String(snapshot.days)+" additional days","续存 "+snapshot.days+" 天")} · <span className="code">{Object.values(quote.item_codes).join(", ")}</span></p>}
     {usesUnifiedBilling?<p className="notice" role="status">{copy("Review this shipment’s current charges and payment status in Shipments. Do not pay a separate quote.","该发运使用统一账单。请在发运页查看本批费用与付款状态，不要另付旧报价。")}{" "}
       <Link href="/shipments">{copy("Open shipment billing","查看发运账单")}</Link></p>:<>
@@ -3117,6 +3118,7 @@ function OrderHandling({
   onOpenBatch?:(batchId:string)=>void;
 }) {
   const stamp=useWorkspaceStamp();
+  const {locale}=useLocale();
   const desk=useLoad("/me/desk");
   const [selected,setSelected]=useState<string[]>([]);
   const items:Row[]=order.items.filter((item:Row)=>item.item_id);
@@ -3160,7 +3162,7 @@ function OrderHandling({
         q.batch_id&&onOpenBatch?<CodeButton code={`#${String(q.batch_id).slice(0,8)}`} onClick={()=>onOpenBatch(q.batch_id)}/>:"—",
         <Link href={"/orders/"+order.public_no+"/quotes/"+q.id}>Version {q.revision}</Link>,
         usd(q.amount_cents),
-        <Tag>{label(q.state)}</Tag>,
+        q.unified_dispatch_billing?<Link href="/shipments">{locale==="zh-CN"?"查看发运账单":"Open shipment billing"}</Link>:<Tag>{label(q.state)}</Tag>,
         stamp(q.expires_at),
       ])} empty="No fulfillment quotes are linked to this inspection."/>
     </Panel>

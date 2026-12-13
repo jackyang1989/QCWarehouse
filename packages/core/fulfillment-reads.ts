@@ -1,6 +1,6 @@
 import type { DB } from "../db";
 import { guard, one, organization, paymentAwaitingResolution, unresolvedQuotePayment, type Actor } from "./common";
-import { latestDispatchQuote, latestStorageQuote } from "./dispatch";
+import { customerDispatchQuoteSnapshot, latestDispatchQuote, latestStorageQuote } from "./dispatch";
 
 const relatedItems=`select a.item_id,a.linked_at,a.unlinked_at
   from order_line_item_links a join order_lines l on l.id=a.order_line_id
@@ -89,7 +89,7 @@ export async function customerShipment(db:DB,actor:Actor,id:string) {
 
 async function fulfillmentQuotes(db:DB,orderId:string|null,org:string,quoteId:string|null) {
   return (await db.query(`with related as (${relatedItems}), quotes as (
-    select q.id,q.revision,q.amount_cents,q.expires_at,q.accepted_at,'dispatch' purpose,b.action,b.id batch_id,q.snapshot,b.state parent_state,
+    select q.id,q.revision,q.amount_cents,q.expires_at,q.accepted_at,'dispatch' purpose,b.action,b.id batch_id,${customerDispatchQuoteSnapshot} snapshot,b.state parent_state,
       (select jsonb_object_agg(w.id::text,w.code) from dispatch_batch_items bi join warehouse_items w
         on w.id=bi.item_id and w.org_id=bi.org_id where bi.batch_id=b.id and bi.org_id=$2) item_codes,
       c.id charge_id,c.applied_payment_id,c.free_authorization,c.voided_at,${latestDispatchQuote} current_quote,${unresolvedQuotePayment} unresolved_payment

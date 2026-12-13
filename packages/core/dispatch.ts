@@ -389,6 +389,8 @@ export const renewableFulfillmentQuote=`coalesce(q.expires_at<=now() and (q.acce
 )),false)`;
 export const latestDispatchQuote=`not exists(select 1 from dispatch_quote_versions newer where newer.batch_id=q.batch_id and newer.revision>q.revision)`;
 export const latestStorageQuote=`not exists(select 1 from storage_quotes newer where newer.disposition_id=q.disposition_id and newer.revision>q.revision)`;
+// Keep the internal verification record frozen in the quote, not in the customer projection.
+export const customerDispatchQuoteSnapshot=`q.snapshot-'prepaid_label_info'`;
 export const pendingDispatchQuote=`b.state='quoted' and q.accepted_at is null and q.expires_at>now() and ${latestDispatchQuote}
   and not exists(select 1 from outbound_pick_pack_jobs j where j.dispatch_batch_id=b.id)`;
 export const pendingStorageQuote=`d.state='requested' and q.accepted_at is null and q.expires_at>now() and ${latestStorageQuote}`;
@@ -522,10 +524,11 @@ export async function readDispatchBatch(db:DB,actor:Actor,id:string) {
     [id,org]
   )).rows;
   const quotes=(await db.query(
-    `select q.id,q.revision,q.amount_cents,q.expires_at,q.accepted_at,q.snapshot,c.id charge_item_id,c.applied_payment_id,c.voided_at
-     from dispatch_quote_versions q left join charge_items c on c.dispatch_quote_id=q.id
+    `select q.id,q.revision,q.amount_cents,q.expires_at,q.accepted_at,${customerDispatchQuoteSnapshot} snapshot,
+       c.id charge_item_id,c.applied_payment_id,c.voided_at
+     from dispatch_quote_versions q left join charge_items c on c.dispatch_quote_id=q.id and c.org_id=$2
      where q.batch_id=$1 order by q.revision desc`,
-    [id]
+    [id,org]
   )).rows;
   const shipments=(await db.query(
     `select id,revision,state,weight_g,carrier_code,tracking_norm,shipped_at,returned_at

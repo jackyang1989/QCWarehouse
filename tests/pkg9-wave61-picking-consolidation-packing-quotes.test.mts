@@ -820,6 +820,27 @@ test("T61-3 (R07 / §62.1 Prepaid Label & Switches): Channel defaults/MFA toggle
   assert.equal(preQuoted.body.receivables.length, 1);
   assert.equal(preQuoted.body.receivables[0].purpose, "packing_handling");
 
+  const prepaidQuoteId=preQuoted.body.quote.quote_id;
+  const prepaidBatchId=prepaidPlan.body.job.dispatch_batch_id;
+  const customerQuote=await custA.client.fetch(`/quotes/${prepaidQuoteId}`);
+  const orderQuote=await custA.client.fetch(`/orders/${uninspOrd.orderId}/quotes/${prepaidQuoteId}`);
+  const batchQuote=(await custA.client.fetch(`/dispatch-batches/${prepaidBatchId}`)).body.quotes.find((quote:{id:string})=>quote.id===prepaidQuoteId);
+  const customerOrder=await custA.client.fetch(`/orders/${uninspOrd.orderId}`);
+  assert.equal(customerQuote.body.unified_dispatch_billing,true);
+  assert.equal(orderQuote.body.unified_dispatch_billing,true);
+  assert.equal(customerOrder.body.quotes.find((quote:{id:string})=>quote.id===prepaidQuoteId)?.unified_dispatch_billing,true);
+  for (const quote of [customerQuote.body,orderQuote.body,batchQuote]) {
+    assert.equal(quote.snapshot.billing_mode,"prepaid_seller_label");
+    assert.equal(quote.snapshot.parcels[0].amount_cents,0);
+    assert.equal(quote.amount_cents,preQuoted.body.quote.amount_cents);
+    assert(!Object.hasOwn(quote.snapshot,"prepaid_label_info"));
+  }
+  const frozenQuote=(await pool.query("select snapshot from dispatch_quote_versions where id=$1",[prepaidQuoteId])).rows[0].snapshot;
+  assert.equal(frozenQuote.prepaid_label_info.verified_by,whAdmin1.userId);
+  assert.equal(frozenQuote.prepaid_label_info.verification_note,"Confirmed seller QR waybill SF999888777666");
+  assert.match(frozenQuote.prepaid_label_info.verified_scope_sha256,/^[a-f0-9]{64}$/);
+  await custB.client.fetch(`/quotes/${prepaidQuoteId}`,undefined,"GET",404);
+
   // Check the active pack binding at release too, including labels covering
   // only carrier freight (independently billed handling remains due).
   const verdict = () => whAdmin1.client.fetch(`/staff/packing/jobs/${preJobId}/release-eligibility`);
