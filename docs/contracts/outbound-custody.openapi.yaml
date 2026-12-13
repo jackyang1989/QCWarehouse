@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: QC Warehouse outbound custody and seller prepaid labels
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Existing extra routes for TASK-224/225/227 and §§62–64. This supplement documents
     the actual Zod handlers in packages/core/http.ts and outbound-packing.ts; it is
@@ -24,6 +24,11 @@ paths:
         saved-address revision. Existing accepted batches retain their original snapshot.
         A seller prepaid label is submitted-unverified, never accepted as paid via
         this write. This operation does not charge funds or authorize physical release.
+        The three pickup methods are independently off by default. Only active, dispatchable,
+        positively enabled warehouses may accept a new appointment. Every item must belong
+        to that warehouse. No shipping destination, prepaid or pre-report override is valid.
+        A later closure stops new bookings (409 DISPATCH_CHANNEL_DISABLED), not previously
+        authorized bookings. No courier, payment, external label or personal ID scan is created.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -43,6 +48,10 @@ paths:
                 properties:
                   job:
                     type: object
+                  appointment_id:
+                    description: Present only for an authorized customer pickup request.
+                    type: string
+                    format: uuid
                   dispatch_batch_id:
                     type: string
                     format: uuid
@@ -56,16 +65,31 @@ paths:
     get:
       operationId: listCustomerOutboundShipments
       summary: Read actual request, quote and per-carton delivery progress
-      description: Active customer only; the organization is resolved from the session.
+      description: |
+        Active customer only; the organization is resolved from the session. Use tab=pickup
+        for all pages of the original customer's pending pickups including legacy cases,
+        even if they have fallen out of the latest 100 jobs. The list never returns a pass
+        code or collector contact details. A legacy request is not current authorization.
+      parameters:
+        - in: query
+          name: tab
+          schema: {type: string, enum: [pickup]}
+        - in: query
+          name: page
+          description: One-based, 20 active bookings per page, only with tab=pickup.
+          schema: {type: integer, minimum: 1, maximum: 1000000, default: 1}
       responses:
         '200':
-          description: Up to 100 latest customer jobs; recorded waybill and handover are distinct
+          description: Latest 100 jobs or requested pickup page. Recording a waybill is not handover.
           content:
             application/json:
               schema:
                 type: object
-                required: [items]
+                required: [items, has_active_pickups]
                 properties:
+                  has_active_pickups: {type: boolean}
+                  page: {type: integer}
+                  has_more: {type: boolean}
                   items:
                     type: array
                     items:
@@ -73,6 +97,17 @@ paths:
                       properties:
                         job:
                           type: object
+                        pickup:
+                          anyOf:
+                            - $ref: '#/components/schemas/CustomerPickup'
+                            - type: 'null'
+                        legacy_pickup:
+                          allOf:
+                            - $ref: '#/components/schemas/PendingPickup'
+                            - type: object
+                              required: [status]
+                              properties:
+                                status: {const: review_required}
                         cartons:
                           type: array
                           items:
@@ -85,6 +120,274 @@ paths:
                           type: array
                           items:
                             type: object
+        default:
+          $ref: '#/components/responses/Error'
+  /me/dispatch/jobs/{id}/pickup:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    post:
+      operationId: changeCustomerPickup
+      summary: Authorize one sealed carton, revoke a pass or replace the appointment
+      description: |
+        Session of the original customer required. Issue against a sealed, uncollected
+        carton and current authorized-pickup quote. Send previous_pass_id=null on first
+        issue and the latest ID (including revoked or superseded) on replacement.
+        Renewal with the current appointment ID keeps the same channel, courier, warehouse
+        and items, invalidating all outstanding passes without reversing prior receipts.
+        Stale versions return 409 VERSION_CONFLICT. No mutation receipt includes a code.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [action, appointment_id, carton_id, previous_pass_id]
+                  properties:
+                    action: {enum: [issue, revoke]}
+                    appointment_id: {type: string, format: uuid}
+                    carton_id: {type: string, format: uuid}
+                    previous_pass_id: {type: [string, 'null'], format: uuid}
+                - type: object
+                  additionalProperties: false
+                  required: [action, appointment_id, pickup_appointment]
+                  properties:
+                    action: {const: renew}
+                    appointment_id: {type: string, format: uuid}
+                    pickup_appointment: {$ref: '#/components/schemas/PickupAppointment'}
+      responses:
+        '200':
+          description: New appointment ID after renewal, or pass revision ID with its action.
+          content:
+            application/json:
+              schema:
+                type: object
+                oneOf:
+                  - required: [appointment_id]
+                  - required: [pass_id, action]
+                properties:
+                  appointment_id: {type: string, format: uuid}
+                  pass_id: {type: string, format: uuid}
+                  action: {enum: [issue, revoke]}
+        default:
+          $ref: '#/components/responses/Error'
+  /me/dispatch/jobs/{id}/pickup-passes/{passId}:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+      - name: passId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      operationId: revealCustomerCartonPass
+      summary: Reveal the current code only to the original customer
+      description: |
+        Private no-store response. Display in memory only. Revealing does not consume
+        the pass or authorize early collection. Revoked, expired, repacked, superseded
+        and consumed passes are unusable. The warehouse receives no code from this API.
+      responses:
+        '200':
+          description: Current pass for one carton. Never cache, log or persist in an offline draft.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, expires_at]
+                properties:
+                  code: {type: string, pattern: '^[A-F0-9]{24}$'}
+                  expires_at: {type: string, format: date-time}
+        default:
+          $ref: '#/components/responses/Error'
+  /dispatch-batches/{batchId}/amend:
+    parameters:
+      - name: batchId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    post:
+      operationId: cancelUncollectedPickupRemainder
+      summary: Pickup cancellation variant of the existing batch amendment
+      description: |
+        Pickup only here; ordinary shipment amendments retain their separate behavior.
+        Supply exactly all uncollected item IDs and no address changes. Signed receipts,
+        collected stock, original quotes and actual payments are not reversed.
+        In-progress checkout, disputed or unproven paid facts block cancellation.
+        A settled positive amount opens a payment_refund review, never an automatic
+        refund. A verified zero settlement does not open a refund ticket. Legacy jobs
+        without a provable payment and custody chain require manual investigation.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, remove_item_ids]
+              properties:
+                revision: {type: integer}
+                remove_item_ids: {type: array, minItems: 1, items: {type: string, format: uuid}}
+                reason: {type: string, minLength: 2, maxLength: 1000}
+      responses:
+        '200':
+          description: Completed if any previously handed carton remains, otherwise cancelled.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [batch_id, revision, state]
+                properties:
+                  batch_id: {type: string, format: uuid}
+                  revision: {type: integer}
+                  state: {enum: [completed, cancelled]}
+                  refund_ticket_no: {type: [string, 'null']}
+                  refund_ticket_id: {type: [string, 'null'], description: Compatibility alias for the public ticket number.}
+        default:
+          $ref: '#/components/responses/Error'
+  /staff/warehouses/{warehouseId}/dispatch-channels:
+    parameters:
+      - name: warehouseId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      operationId: getWarehouseDispatchPolicy
+      summary: Get the warehouse policy with effective logistics.pick_pack permission
+      responses:
+        '200':
+          $ref: '#/components/responses/PickupPolicy'
+        default:
+          $ref: '#/components/responses/Error'
+    put:
+      operationId: updateWarehouseDispatchPolicy
+      summary: Change selected warehouse switches and record the previous and next policy
+      description: |
+        Also accepted as POST. Scope and live logistics.quote permission plus recent
+        staff MFA are required. Changes are serialized on the warehouse, including the
+        first policy write. Omitted values retain the latest state. Supply the exact
+        updated_at value (or null for defaults) to reject stale updates.
+        International direct cannot be enabled. A warehouse-wide stop wins over any switch.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/ChannelSettings'
+                - type: object
+                  required: [reason]
+                  properties:
+                    reason: {type: string, minLength: 2, maxLength: 600}
+                    expected_updated_at: {type: [string, 'null'], maxLength: 80}
+      responses:
+        '200':
+          $ref: '#/components/responses/PickupPolicy'
+        default:
+          $ref: '#/components/responses/Error'
+  /staff/packing/jobs/{id}/cartons/{cartonId}/pickup-evidence:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+      - $ref: '#/components/parameters/CartonId'
+    post:
+      operationId: authorizePickupSignatureUpload
+      summary: Issue a scoped upload URL after live verification, not a handover
+      description: |
+        Requires CSRF, current staff session, warehouse access, logistics.handover,
+        eligible payment, real scans and the active appointment window. No generic
+        upload qualifies. In the same staff session PUT the actual image bytes to the
+        returned upload_url then POST /media/{media_id}/complete before handover.
+        The server verifies the content digest, decoded image, stored bytes, audit and
+        binding to this pass and carton. Unconsumed signatures are not public attachments.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [media, verification]
+              properties:
+                media:
+                  type: object
+                  additionalProperties: false
+                  required: [kind, mime, size_bytes, sha256]
+                  properties:
+                    kind: {const: dispatch}
+                    mime: {enum: [image/jpeg, image/png, image/webp, image/heic]}
+                    size_bytes: {type: integer, minimum: 1, maximum: 25000000}
+                    sha256: {type: string, pattern: '^[a-fA-F0-9]{64}$'}
+                verification:
+                  allOf:
+                    - $ref: '#/components/schemas/PickupVerification'
+                  unevaluatedProperties: false
+      responses:
+        '201':
+          description: Private temporary upload ticket. No stock released or pass consumed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [media_id, upload_url, expires_at]
+                properties:
+                  media_id: {type: string, format: uuid}
+                  upload_url: {type: string, format: uri}
+                  expires_at: {type: string, format: date-time}
+        default:
+          $ref: '#/components/responses/Error'
+  /staff/packing/jobs/{id}/cartons/{cartonId}/handover:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+      - $ref: '#/components/parameters/CartonId'
+    post:
+      operationId: handOverAuthorizedPickupCarton
+      summary: Online pickup branch of the existing per-carton handover
+      description: |
+        Recheck session, permission, warehouse, exact items, financial release, pass
+        and fresh signature. A new request cannot consume a signed carton twice.
+        Repeat an uncertain write only with the same idempotency key and body.
+        Ordinary shipping and seller prepaid label paths use the normal carrier contract.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PickupHandover'
+      responses:
+        '200':
+          $ref: '#/components/responses/SignedHandover'
+        default:
+          $ref: '#/components/responses/Error'
+  /staff/mobile/inventory/handover:
+    post:
+      operationId: handOverAuthorizedMobilePickupCarton
+      summary: Same signed pickup transaction via an authorized online handheld
+      description: Requires live handheld capability and warehouse access. No offline submission.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [job_id, carton_id, payload]
+              properties:
+                job_id: {type: string, format: uuid}
+                carton_id: {type: string, format: uuid}
+                warehouse_id: {type: string, format: uuid}
+                payload: {$ref: '#/components/schemas/PickupHandover'}
+      responses:
+        '200':
+          $ref: '#/components/responses/SignedHandover'
         default:
           $ref: '#/components/responses/Error'
   /staff/packing/jobs/{id}:
@@ -203,7 +506,40 @@ components:
       schema:
         type: string
         format: uuid
+    CartonId:
+      in: path
+      name: cartonId
+      required: true
+      schema: {type: string, format: uuid}
   responses:
+    PickupPolicy:
+      description: Current policy or effective defaults when the warehouse has no saved policy.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ChannelSettings'
+              - type: object
+                properties:
+                  warehouse_id: {type: string, format: uuid}
+                  updated_at: {type: [string, 'null']}
+    SignedHandover:
+      description: Verified handover and immutable receipt for this carton only.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [shipment_id, carton_id, batch_state, handed_over_item_ids, partial_handover]
+            properties:
+              shipment_id: {type: string, format: uuid}
+              carton_id: {type: string, format: uuid}
+              tracking_id: {type: [string, 'null'], format: uuid}
+              carrier_code: {type: [string, 'null']}
+              tracking_no: {type: [string, 'null']}
+              authorized_collection: {const: true, description: On-site receipt only.}
+              partial_handover: {type: boolean}
+              batch_state: {enum: [paid, completed]}
+              handed_over_item_ids: {type: array, items: {type: string, format: uuid}}
     Error:
       description: Request rejected; user interface must not imply quote, payment or handover
       content:
@@ -239,14 +575,149 @@ components:
                   - $ref: '#/components/schemas/PrepaidLabelReview'
                   - type: 'null'
   schemas:
+    ChannelSettings:
+      type: object
+      properties:
+        to_forwarder: {type: boolean}
+        return_to_seller: {type: boolean}
+        to_domestic_address: {type: boolean}
+        customer_courier_pickup: {type: boolean, default: false}
+        forwarder_pickup: {type: boolean, default: false}
+        customer_self_pickup: {type: boolean, default: false}
+        international_direct: {const: false}
+        note: {type: [string, 'null'], maxLength: 500}
+    PickupChannel:
+      type: string
+      enum: [customer_self_pickup, forwarder_pickup, customer_courier_pickup]
+    PickupAppointment:
+      type: object
+      additionalProperties: false
+      description: |
+        Supply explicit offsets. The end must be later than both the start and current
+        server time. Only courier pickup uses carrier_code; only consolidator pickup
+        uses forwarder_name. For renewals the original courier cannot be changed.
+        Collection does not waive packing, handling or applicable storage fees.
+      required: [person_name, phone, customer_arranged, starts_at, expires_at]
+      properties:
+        person_name: {type: string, minLength: 1, maxLength: 80}
+        phone: {type: string, pattern: '^\+?[0-9]{6,20}$'}
+        starts_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time}
+        customer_arranged: {const: true}
+        carrier_code: {type: string, minLength: 1, maxLength: 40}
+        forwarder_name: {type: string, minLength: 1, maxLength: 100}
+    PendingPickup:
+      type: object
+      required: [batch_revision, batch_state, item_ids]
+      properties:
+        batch_revision: {type: integer}
+        batch_state: {type: string}
+        item_ids:
+          description: Uncollected items only. Never send signed items to the cancellation endpoint.
+          type: array
+          items: {type: string, format: uuid}
+    CustomerPickup:
+      allOf:
+        - $ref: '#/components/schemas/PendingPickup'
+        - type: object
+          required: [appointment_id, starts_at, expires_at, channel, passes]
+          properties:
+            appointment_id: {type: string, format: uuid}
+            starts_at: {type: string, format: date-time}
+            expires_at: {type: string, format: date-time}
+            carrier_code: {type: [string, 'null']}
+            channel: {$ref: '#/components/schemas/PickupChannel'}
+            passes:
+              type: array
+              items:
+                type: object
+                required: [id, carton_id, action]
+                properties:
+                  id: {type: string, format: uuid}
+                  carton_id: {type: string, format: uuid}
+                  action: {enum: [issue, revoke, superseded]}
+    PickupVerification:
+      description: |
+        Exact real carton and item scans. Match person and phone suffix to the booking;
+        check identity in person without storing identity documents. For a consolidator
+        verify its name. For a customer-arranged courier require the actual carrier
+        and distinct waybill. Self pickup and consolidator pickup use no carrier data.
+        No cost, external-order or voucher override. Never log codes or contact details.
+      type: object
+      required: [external_channel, scanned_carton_code, scanned_item_codes, counted_items,
+        identity_checked, signature_confirmed, pickup_authorization_code, pickup_person_name, pickup_phone_last4]
+      properties:
+        external_channel: {const: authorized_pickup}
+        scanned_carton_code: {type: string, minLength: 2, maxLength: 80}
+        scanned_item_codes:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items: {type: string, minLength: 2, maxLength: 80}
+        expected_item_ids: {type: array, maxItems: 200, items: {type: string, format: uuid}}
+        counted_items: {type: integer, minimum: 1, maximum: 100}
+        identity_checked: {const: true}
+        signature_confirmed: {const: true}
+        pickup_authorization_code: {type: string, writeOnly: true, pattern: '^[a-fA-F0-9]{24}$'}
+        pickup_person_name: {type: string, minLength: 1, maxLength: 80, writeOnly: true}
+        pickup_phone_last4: {type: string, pattern: '^[0-9]{4}$', writeOnly: true}
+        pickup_forwarder_name: {type: string, minLength: 1, maxLength: 100, writeOnly: true}
+        carrier_code: {type: string, minLength: 1, maxLength: 40}
+        tracking_no: {type: string, minLength: 5, maxLength: 80}
+        phone: {type: string, minLength: 4, maxLength: 30, writeOnly: true}
+        operation_note: {type: string, maxLength: 500}
+      dependentRequired:
+        carrier_code: [tracking_no]
+        tracking_no: [carrier_code]
+        phone: [carrier_code, tracking_no]
+      not: {required: [pickup_forwarder_name, carrier_code]}
+    PickupHandover:
+      allOf:
+        - $ref: '#/components/schemas/PickupVerification'
+        - type: object
+          required: [evidence_ids]
+          properties:
+            evidence_ids:
+              description: Exactly one fresh receipt from the dedicated pickup-evidence upload.
+              type: array
+              minItems: 1
+              maxItems: 1
+              items: {type: string, format: uuid}
+            handed_at: {type: string, format: date-time}
+      unevaluatedProperties: false
     CustomerConsolidation:
       type: object
       required: [item_ids, exit_channel]
-      anyOf:
-        - required: [address_book_id]
-        - required: [address_snapshot_id]
-        - required: [destination]
+      if:
+        properties:
+          exit_channel: {$ref: '#/components/schemas/PickupChannel'}
+      then:
+        required: [pickup_appointment]
+        not:
+          anyOf:
+            - required: [destination]
+            - required: [address_book_id]
+            - required: [address_snapshot_id]
+            - required: [prepaid_label_info]
+            - required: [pre_report_exit_reason]
+            - required: [exit_request_id]
+        allOf:
+          - if: {properties: {exit_channel: {const: customer_courier_pickup}}}
+            then: {properties: {pickup_appointment: {required: [carrier_code]}}}
+            else: {properties: {pickup_appointment: {not: {required: [carrier_code]}}}}
+          - if: {properties: {exit_channel: {const: forwarder_pickup}}}
+            then: {properties: {pickup_appointment: {required: [forwarder_name]}}}
+            else: {properties: {pickup_appointment: {not: {required: [forwarder_name]}}}}
+      else:
+        not: {required: [pickup_appointment]}
+        anyOf:
+          - required: [address_book_id]
+          - required: [address_snapshot_id]
+          - required: [destination]
       properties:
+        pickup_appointment:
+          $ref: '#/components/schemas/PickupAppointment'
         item_ids:
           type: array
           minItems: 1
