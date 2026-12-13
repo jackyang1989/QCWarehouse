@@ -1899,7 +1899,7 @@ test("T60-9: a linked support resolution serializes with a physical reinspection
   const active=(await reviewerA.client.fetch(startPath,{note:"Physical review after reopening the linked case."})).body;
   assert.equal(active.case.status,"reinspection_in_progress");
   const stillPending=await support.fetch(`/staff/tickets/${ticket.id}/events`,{
-    kind:"resolve",revision:reopened.revision,
+    kind:"resolve",revision:reopened.revision,body:"Resolution attempted while the second visit is still open.",
   },"POST",409);
   assert.equal(stillPending.body.error.code,"INVALID_STATE");
 });
