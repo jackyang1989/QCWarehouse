@@ -75,7 +75,13 @@ export async function earlyExitUnits(db:DB,orgId:string,orderId:string,itemIds?:
       w.identification_batch_id,proof.exception_id,
       (SELECT min(pb.declared_return_deadline_at) FROM parcel_group_bindings pb
         WHERE pb.order_id=o.id AND pb.org_id=o.org_id AND pb.advice_id=p.advice_id
-          AND (pb.service_group_id IS NULL OR w.service_group_id IS NULL OR pb.service_group_id=w.service_group_id)) declared_deadline,
+          AND (
+            -- An audited exception can carry the exact group without an
+            -- inspection assignment. A missing group is not a wildcard.
+            (pb.service_group_id IS NOT NULL AND pb.service_group_id=COALESCE(w.service_group_id,proof.service_group_id))
+            OR (pb.service_group_id IS NULL AND
+                (pb.order_line_id IS NULL OR pb.order_line_id=COALESCE(l.order_line_id,proof.order_line_id)))
+          )) declared_deadline,
       declined.id decline_id,incident.id incident_id,
       array_remove(ARRAY[
         CASE WHEN w.commission_state='wrong_item_hold' OR w.identity_state='mismatch' THEN 'wrong_item' END,
