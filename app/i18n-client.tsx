@@ -5,6 +5,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { t } from "../packages/core/i18n/messages";
 import { localizePublicPath, type EnabledLocale } from "../packages/core/locale-contract";
 import { request } from "./ui";
+import { resolvePortalRoute } from "../packages/core/portal-routes";
 import { inquiryEntry } from "./public-inquiry-entry";
 
 import { LocaleContext, useLocale } from "./locale-context";
@@ -96,7 +97,11 @@ export function PublicLanguageSwitcher({ path = "/", locale }: {
   locale?: EnabledLocale;
 }) {
   const ctx = useLocale();
-  return <LanguageSelect active={locale ?? ctx.locale} publicPath={path} />;
+  // A denied private route can render the public shell, and a manual quote
+  // has a token-only URL. Neither has a /zh alias. Switch in place instead.
+  const route=resolvePortalRoute(path);
+  const canLocalizePath=!route || (route.area==="public" && route.view!=="public-manual-quote");
+  return <LanguageSelect active={locale ?? ctx.locale} publicPath={canLocalizePath?path:undefined} />;
 }
 
 export function WorkspaceLanguageSwitcher({ locale }: { locale?: EnabledLocale }) {

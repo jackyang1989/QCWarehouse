@@ -43,8 +43,8 @@ import { ROLE_ZH } from "./admin-labels";
 import { AdminDispositionReview, AdminDisposalDetail, AdminIncidentDetail, AdminInspectionsWorkbench, AdminInspectionTaskDetail } from "./admin-operations";
 import { AdminMediaCenterDesk, AdminMediaDetailDesk } from "./admin-media";
 import { AdminOrderDetailWorkbench } from "./admin-orders";
-import { Action, request, Tag, useLoad, WorkspaceTimeZone } from "./ui";
-import { Brand, InternalWorkspaceFooter, PublicFooter, PublicHeader, QuickSwitch, SiteFooter, switchDemoPortal, WorkspaceNavigation } from "./chrome";
+import { Tag, useLoad, WorkspaceTimeZone } from "./ui";
+import { Brand, InternalWorkspaceFooter, PublicFooter, PublicHeader, QuickSwitch, SignOut, SiteFooter, switchDemoPortal, WorkspaceNavigation, workspacePosition } from "./chrome";
 import { useMobileNavigation } from "./mobile-navigation";
 import { FAQ } from "./faq";
 import { PublicContactWidget } from "./public-contact-widget";
@@ -57,7 +57,6 @@ import { CustomerCase, StaffTicket, StaffTicketQueue } from "./ticket-desk";
 import { ReportDesk, ReportQaTarget, StaffReport } from "./report-desk";
 import { OperationsDesk } from "./operations-desk";
 import { PublishedReports } from "./report-sharing";
-import { clearCustomerDraftRecovery } from "./draft-recovery";
 import { AuditDesk } from "./audit-desk";
 import { NotificationInbox, StaffNotificationInbox, WorkspaceNotificationBell } from "./notifications";
 import { LocaleProvider, useLocale, WorkspaceLanguageSwitcher } from "./i18n-client";
@@ -156,7 +155,8 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   ]);
   const links=route.area==="warehouse"?warehouseLinks:route.area==="admin"?adminLinks:a?.kind==="customer"?localizedCustomerTabs:[];
   const staffRoleLabel = (role: string) => (locale === "zh-CN" ? ROLE_ZH : STAFF_ROLE_EN)[role] ?? role;
-  const waitingOcrRbacCheck=isStaff&&a?.kind==="staff"&&path==="/admin/integrations/ocr"&&!staffPermsLoad.data&&!staffPermsLoad.error;
+  const needsPermissionCheck=isStaff&&a?.kind==="staff"&&!canOpenStaffPage(path,route,a.roles)&&
+    (path==="/admin/integrations/ocr"||route.view==="warehouse-mobile"||route.view==="warehouse-camera");
   let content;
   if(route.view==="catalog") content=<PublicCatalogRouter path={canonicalPublicPath}/>;
   else if(route.view==="public-shipping-calculator") content=<PublicShippingCalculator/>;
@@ -166,7 +166,13 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="public-manual-quote") content=<PublicManualQuotePage token={route.id} locale={locale}/>;
   else if(route.view==="report-guide") content=<ReportGuide/>;
   else if(route.view==="legal") content=<PublicLegal path={canonicalPublicPath}/>;
-  else if(!a || waitingOcrRbacCheck) content=null;
+  else if(!a) content=null;
+  else if(needsPermissionCheck&&!staffPermsLoad.data&&!staffPermsLoad.denied) content=staffPermsLoad.refreshing
+    ? <section className="panel" role="status">{t(locale,"workspace.checkAccess")}</section>
+    : <section className="panel">
+        <p role="alert">{t(locale,"workspace.checkAccessFailed")}</p>
+        <button type="button" className="button" onClick={staffPermsLoad.reload}>{t(locale,"workspace.retry")}</button>
+      </section>;
   else if(isStaff && a.kind!=="staff") content=<section className="panel narrow"><h1>{t(locale,"workspace.staffAccessRequired")}</h1>
     <p>{t(locale,"workspace.staffAccessAccount",{workspace:t(locale,route.area==="warehouse"?"workspace.warehouseTitle":"workspace.adminTitle")})}</p>
     <div className="actions">
@@ -241,13 +247,13 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="warehouse-dispatch-desk") content=<WarehouseDispatchDesk/>;
   else if(route.view==="task") content=<ThreeColumnInspectionWorkbench key={route.id} id={route.id} actor={a}/>;
   else if(route.view==="warehouse") content=<WarehouseDesk path={path} actor={a} demo={demo}/>;
-  else if(a.kind!=="customer") content=<section className="panel narrow"><h1>Customer account required</h1>
-    <p>Use your customer account to open the customer workspace.</p>
+  else if(a.kind!=="customer") content=<section className="panel narrow"><h1>{t(locale,"workspace.customerAccessRequired")}</h1>
+    <p>{t(locale,"workspace.customerAccessAccount")}</p>
     <div className="actions">
       {demo&&<button type="button" className="button primary" onClick={()=>void switchDemoPortal(customerDestination(target)??"/orders","customer@qcw.test")}>
-        One-click switch to Demo Customer
+        {t(locale,"workspace.demoSwitchCustomer")}
       </button>}
-      <Link className={demo?"button":"button primary"} href={withDestination("/login",customerDestination(target))}>Sign in as a customer</Link>
+      <Link className={demo?"button":"button primary"} href={withDestination("/login",customerDestination(target))}>{t(locale,"workspace.customerSignIn")}</Link>
     </div></section>;
   else if(route.view==="customer-cart") content=<CustomerInspectionCart key={a.id+target} customerId={a.id}/>;
   else if(route.view==="customer-manual-quotes") content=<CustomerManualQuotesDesk key={a.id+target}/>;
@@ -268,24 +274,22 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
   else if(route.view==="parcel") content=<TrackView kind="parcels" id={route.id}/>;
   else if(route.view==="shipment") content=<OrderFulfillment key={route.id} id={route.id} kind="shipments"/>;
   else content=<CustomerDesk key={path==="/support"?a.id+":"+a.org:undefined} path={path==="/billing"?"/account/billing":path} demo={demo}/>;
-  const signOut=a?<Action run={async()=>{await request("/auth/logout","POST",{});try{window.localStorage.removeItem("qcw_anon_estimate_v1");}catch{}if(a.kind==="customer") clearCustomerDraftRecovery(a.id);else{try{for(const k of Object.keys(window.localStorage)){if(k.startsWith("qcw_task_draft_"))window.localStorage.removeItem(k);}}catch{}}location.assign(a.kind==="staff"?"/staff/login":"/login");}}>{a.kind==="staff"?t(locale,"workspace.signOutStaff"):t(locale,"workspace.signOutCustomer")}</Action>:undefined;
   const homeLink=a?.kind==="customer"?"/account":undefined;
   if(publicPage||!a||links.length===0) {
     const showContactWidget = publicPage && !["login", "staff-login", "onboarding", "account-recovery"].includes(route.view);
     return <>
-      <PublicHeader path={path} accountHref={homeLink} staff={a?.kind==="staff"} accountAction={a?.kind==="customer"?signOut:undefined} actor={a} demo={demo} locale={locale}/>
-      <main className={`public-shell view-${route.view}`} id="main-content" lang={locale}>{content}</main>
+      <PublicHeader path={path} accountHref={homeLink} staff={a?.kind==="staff"} actor={a} demo={demo} locale={locale}/>
+      <main className={`public-shell view-${route.view}`} id="main-content" lang={locale} tabIndex={-1}>{content}</main>
       {publicPage ? <PublicFooter locale={locale} path={canonicalPublicPath} authenticated={Boolean(a)}/> : <SiteFooter locale={locale}/>}
       {showContactWidget && <PublicContactWidget locale={locale} actor={a}/>}
     </>;
   }
 
-  const normPath = path==="/billing"?"/account/billing":path==="/notifications"?"/account/notifications":path;
   const section=route.area==="admin"?t(locale,"workspace.adminTitle"):route.area==="warehouse"?t(locale,"workspace.warehouseTitle"):t(locale,"workspace.customerTitle");
-  const currentLink=links.find(([href])=>href===normPath);
-  const parentLink =
-    links.filter(([href])=>href!=="/wh"&&href!=="/admin"&&normPath.startsWith(href+"/")).sort(([left],[right])=>right.length-left.length)[0]
-    ?? (normPath.startsWith("/admin/disposals/") ? links.find(([href])=>href==="/admin/dispositions") : normPath.startsWith("/admin/inspections/") ? links.find(([href])=>href==="/admin/inspections") : undefined);
+  const {currentLink,parentLink}=workspacePosition(path,links);
+  const workspaceSwitch=route.area==="admin"||route.area==="warehouse"
+    ? <QuickSwitch active={route.area} warehouse={warehouseLinks[0]} admin={adminLinks[0]} demo={demo} locale={locale}/>
+    : null;
   const staffRoleSummary = a?.kind==="staff"
     ? a.roles.slice(0,2).map(staffRoleLabel).join(" / ") + (a.roles.length>2?` +${a.roles.length-2}`:"")
     : "";
@@ -301,7 +305,7 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
           aria-expanded={mobileNavOpen}
           aria-haspopup="dialog"
           aria-controls="workspace-sidebar-nav"
-          aria-label={mobileNavOpen?t(locale,"a11y.closeMenu"):t(locale,"a11y.openMenu")}
+          aria-label={t(locale,mobileNavOpen?"workspace.closeNavigation":"a11y.openWorkspace")}
           onClick={()=>setMobileNavOpen(v=>!v)}
         >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
@@ -311,18 +315,18 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
         <Brand locale={locale}/>
         <span className="workspace-context">{route.area==="admin"?t(locale,"workspace.adminTitle"):route.area==="warehouse"?t(locale,"workspace.warehouseTitle"):t(locale,"workspace.customerBadge")}</span>
       </div>
-      <span className="topspacer"/>
       <div className="header-right">
         <WorkspaceNotificationBell area={route.area as "customer"|"warehouse"|"admin"} actor={a} locale={locale}/>
         <WorkspaceLanguageSwitcher locale={locale}/>
         {!isStaff&&a.kind==="customer"&&<Link className="workspace-account" href="/account/security" aria-current={path==="/account/security"?"page":undefined}>
           <strong title={customerAccount}>{customerAccount??t(locale,"workspace.account")}</strong>
-          <span>{t(locale,"workspace.securityLink")}</span>
+          <span className="workspace-security-full">{t(locale,"workspace.securityLink")}</span>
+          <span className="workspace-security-short">{t(locale,"workspace.securityShort")}</span>
         </Link>}
         {isStaff && staffRoleSummary && <Tag tone="blue">{t(locale,"workspace.rolePrefix",{roles:staffRoleSummary})}</Tag>}
-        {isStaff && <QuickSwitch active={route.area as "customer"|"warehouse"|"admin"} actor={a} demo={demo} locale={locale}/>}
+        {!mobileNavOpen && workspaceSwitch}
         {demo&&isStaff&&<Tag tone="outline">{t(locale,"workspace.demoBadge")}</Tag>}
-        {signOut}
+        <SignOut actor={a} locale={locale}/>
       </div>
     </header>
     {mobileNavOpen && <div className="workspace-drawer-backdrop" data-mobile-navigation-backdrop onClick={closeMobileNavigation} aria-hidden="true"/>}
@@ -331,7 +335,8 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
         area={route.area as "admin"|"warehouse"|"customer"}
         title={section}
         links={links}
-        path={normPath}
+        path={path}
+        switcher={workspaceSwitch}
         demo={demo}
         mobileOpen={mobileNavOpen}
         panelRef={mobileNavigation}
@@ -346,14 +351,15 @@ function PortalInner({path,target,route,actor:a,demo=false,timeZone,customerAcco
               {isStaff ? (
                 <>
                   <Link href={links[0][0]}>{section}</Link>
-                  {parentLink && <><span aria-hidden="true">›</span><Link href={parentLink[0]}>{parentLink[1]}</Link></>}
+                  {parentLink && parentLink[0]!==links[0][0] && <><span aria-hidden="true">›</span><Link href={parentLink[0]}>{parentLink[1]}</Link></>}
                   <span aria-hidden="true">›</span><strong>{t(locale,"workspace.detailTitle")}</strong>
                 </>
               ) : (
                 <>
                   <Link href={localizePublicPath("/", locale)}>QC Warehouse</Link><span aria-hidden="true">›</span>
-                  {links[0][0]===normPath?<strong>{section}</strong>:<><Link href={links[0][0]}>{section}</Link>
-                    {(currentLink||parentLink)&&<><span aria-hidden="true">›</span>{currentLink?<strong>{currentLink[1]}</strong>:<Link href={parentLink[0]}>{parentLink[1]}</Link>}</>}
+                  {links[0][0]===currentLink?.[0]?<strong>{section}</strong>:<><Link href={links[0][0]}>{section}</Link>
+                    {currentLink&&<><span aria-hidden="true">›</span><strong>{currentLink[1]}</strong></>}
+                    {parentLink&&parentLink[0]!==links[0][0]&&<><span aria-hidden="true">›</span><Link href={parentLink[0]}>{parentLink[1]}</Link></>}
                   </>}
                 </>
               )}

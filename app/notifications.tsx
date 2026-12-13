@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { useLocale } from "./i18n-client";
 import { useSearchParams } from "next/navigation";
-import { useState } from "react";
+import { useId, useRef, useState } from "react";
+import { PlatformIcon } from "./chrome";
 import type { Actor } from "../packages/core/common";
 import { t } from "../packages/core/i18n/messages";
 import type { EnabledLocale } from "../packages/core/locale-contract";
@@ -387,76 +388,84 @@ export function WorkspaceNotificationBell({
   locale: EnabledLocale;
 }) {
   const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const dialogId = useId();
   const endpoint = area === "customer" ? "/me/notifications" : "/staff/me/notifications";
   const inboxHref = area === "customer" ? "/account/notifications" : area === "warehouse" ? "/wh/notifications" : "/admin/notifications";
-  const { data, reload } = useLoad(endpoint);
-  const unreadCount = Number(data?.unread_count ?? 0);
-  const rows = ((data?.rows ?? data?.notifications ?? []) as Row[]).slice(0, 5);
+  const { data, error, refreshing, reload } = useLoad(endpoint);
+  const source = data?.rows ?? data?.notifications;
+  const count = data?.unread_count;
+  const available = !error && Array.isArray(source) && Number.isSafeInteger(count) && count >= 0;
+  const unreadCount: number | null = available ? count : null;
+  const rows: Row[] = available ? source.slice(0, 5) : [];
+  const label = t(locale, "bell.label");
+  const status = unreadCount === null ? t(locale,refreshing?"bell.loading":"bell.unavailable")
+    : t(locale, "bell.unreadCount", { count: unreadCount });
+
+  function close() {
+    setOpen(false);
+    trigger.current?.focus({preventScroll:true});
+  }
 
   if (!actor) return null;
-
   return (
-    <div style={{ position: "relative", display: "inline-flex", alignItems: "center" }}>
-      <button
-        type="button"
-        className="button sm"
-        aria-expanded={open}
-        aria-label={t(locale, "bell.unreadCount", { count: unreadCount })}
+    <div className="workspace-bell"
+      onBlur={event=>{
+        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+      onKeyDown={event=>{
+        if (open && event.key==="Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          close();
+        }
+      }}>
+      <button type="button" className="button sm" ref={trigger}
+        aria-expanded={open} aria-haspopup="dialog" aria-controls={open?dialogId:undefined}
+        aria-label={label+": "+status} title={status}
         onClick={() => {
-          setOpen((v) => !v);
-          reload();
-        }}
-      >
-        <span>{t(locale, "bell.label")}</span>
-        {unreadCount > 0 && <Tag tone="yellow">{unreadCount}</Tag>}
+          if (!open) reload();
+          setOpen(!open);
+        }}>
+        <PlatformIcon name="notifications"/>
+        <span className="workspace-bell-label">{label}</span>
+        {unreadCount !== null && unreadCount > 0 && <Tag tone="yellow">{unreadCount>99?"99+":unreadCount}</Tag>}
       </button>
       {open && (
-        <div
-          className="panel"
-          role="dialog"
-          aria-label={t(locale, "bell.label")}
-          style={{
-            position: "absolute",
-            right: 0,
-            top: "calc(100% + 8px)",
-            width: 340,
-            maxWidth: "90vw",
-            zIndex: 40,
-            boxShadow: "0 12px 32px rgba(15, 23, 42, 0.16)",
-          }}
-        >
-          <div className="row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-            <strong>{t(locale, "bell.label")} ({unreadCount})</strong>
-            <button type="button" className="button sm" onClick={() => setOpen(false)}>
-              ×
-            </button>
+        <div className="panel workspace-notice-preview" id={dialogId} role="dialog" aria-label={label}>
+          <div className="row">
+            <strong>{label}{unreadCount!==null && " ("+unreadCount+")"}</strong>
+            <button type="button" className="button sm" autoFocus ref={closeButton}
+              aria-label={t(locale,"bell.close")} onClick={close}>×</button>
           </div>
-          {rows.length === 0 ? (
+          {unreadCount===null ? refreshing ? <p role="status">{status}</p> : <>
+            <p role="alert">{status}</p>
+            <button type="button" className="button sm" onClick={()=>{
+              closeButton.current?.focus({preventScroll:true});
+              reload();
+            }}>{t(locale,"workspace.retry")}</button>
+          </> : rows.length === 0 ? (
             <p className="muted small">{t(locale, "bell.empty")}</p>
           ) : (
-            <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "grid", gap: 8 }}>
-              {rows.map((r) => (
-                <li key={String(r.id)} style={{ borderBottom: "1px solid var(--line)", paddingBottom: 6 }}>
-                  <div style={{ fontWeight: r.read_at ? 500 : 700, fontSize: "0.9rem" }}>
-                    {String(r.title ?? r.title_snapshot ?? noticeTitles[r.template] ?? r.template)}
-                  </div>
-                  <div className="actions" style={{ marginTop: 4 }}>
-                    <Link
-                      href={String(r.action_path ?? (area === "customer" ? customerHrefForNotice(r) ?? inboxHref : inboxHref))}
-                      onClick={() => setOpen(false)}
-                    >
-                      {t(locale, "bell.openInbox")}
-                    </Link>
-                  </div>
-                </li>
-              ))}
+            <ul>
+              {rows.map(r=>{
+                const path=r.action_path ?? (area==="customer" ? customerHrefForNotice(r) : null);
+                const href=typeof path==="string" && path.startsWith("/") && !path.startsWith("//") && !/[\\\u0000-\u001f\u007f]/.test(path)
+                  ? path : inboxHref;
+                const original=r.title || r.title_snapshot;
+                const title=original || noticeTitles[r.template] || t(locale,"bell.untitled");
+                const language=original ? r.locale : noticeTitles[r.template] ? "en-US" : locale;
+                return <li key={String(r.id)}>
+                  <div lang={language==="zh-CN"||language==="en-US"?language:undefined} className={r.read_at?"":"strong"}>{String(title)}</div>
+                  {href!==inboxHref && <Link href={href} onClick={()=>setOpen(false)}>{t(locale,"bell.openRecord")}</Link>}
+                </li>;
+              })}
             </ul>
           )}
-          <div className="actions" style={{ marginTop: 8 }}>
-            <Link className="button primary sm" href={inboxHref} onClick={() => setOpen(false)}>
-              {t(locale, "bell.openInbox")}
-            </Link>
-          </div>
+          <Link className="button primary sm" href={inboxHref} onClick={()=>setOpen(false)}>
+            {t(locale, "bell.openInbox")}
+          </Link>
         </div>
       )}
     </div>

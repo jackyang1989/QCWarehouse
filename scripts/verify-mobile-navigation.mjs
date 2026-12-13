@@ -56,4 +56,31 @@ try{
  await until('location.pathname === "/wh" && !!document.querySelector(".workspace-menu-toggle")','Warehouse fixture could not sign in');
  await drawer('.workspace-menu-toggle','#workspace-sidebar-nav');
  console.log('PASS warehouse workspace drawer: focus cycles and Escape returns focus');
+ const warehouseLinks=await js('Array.from(document.querySelectorAll(".workspace-nav a"),el=>el.pathname)');
+ for(const path of ["/wh/mobile-capture","/wh/receiving","/wh/identify","/wh/compare","/wh/putaway"]) {
+   assert.equal(warehouseLinks.filter(href=>href===path).length,1,"Missing or duplicate staff tab: "+path);
+ }
+ for(const locale of ["en-US","zh-CN"]) {
+   await js(`(()=>{const el=document.querySelector(".workspace-top select");
+     if(el.value!==${JSON.stringify(locale)}){el.value=${JSON.stringify(locale)};el.dispatchEvent(new Event("change",{bubbles:true}));}})()`);
+   await until(`document.querySelector(".workspace")?.lang===${JSON.stringify(locale)} && !document.querySelector(".workspace-top select")?.disabled`,"Workspace language not applied");
+   assert.equal(await js("location.pathname"),"/wh");
+   assert.equal(await js('document.querySelector(".workspace-signout button").textContent'),locale==="en-US"?"Sign out":"退出登录");
+   for(const w of [320,360,390,768,1280,1440]) {
+     await mobile(w);
+     const geometry=await js(`(()=>{
+       const width=document.documentElement.clientWidth;
+       const buttons=Array.from(document.querySelectorAll(".workspace-top :is(a,button,select)")).filter(el=>el.getClientRects().length);
+       const outside=buttons.filter(el=>{const r=el.getBoundingClientRect();return r.left<0||r.right>width+0.5;}).map(el=>el.className);
+       return {width,outside,signout:document.querySelector(".workspace-signout button").getBoundingClientRect().width};
+     })()`);
+     assert(geometry.signout>0 && !geometry.outside.length,locale+" "+w+": "+JSON.stringify(geometry));
+     await clickSel(".workspace-bell > button");
+     await until("document.activeElement.matches('.workspace-notice-preview button')","Notification preview did not focus Close");
+     assert(await js('(()=>{const r=document.querySelector(".workspace-notice-preview").getBoundingClientRect();return r.left>=0&&r.right<=document.documentElement.clientWidth+0.5})()'),"Inbox outside "+w);
+     await tap("Escape");
+     await until("document.activeElement.matches('.workspace-bell > button')","Inbox did not return focus");
+   }
+ }
+ console.log("PASS both languages: role-assigned links, 12 header widths, keyboard-accessible inbox");
 }finally{ws.close();await fetch(cdp+'/json/close/'+target.id).catch(()=>{});}

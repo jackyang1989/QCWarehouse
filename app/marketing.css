@@ -14,7 +14,7 @@ html:has(.public-top) {
   scroll-behavior: auto;
   scroll-padding-top: 88px;
 }
-@media (max-width: 1023px) {
+@media (max-width: 1279px) {
   html:has(.public-top) {
     scroll-padding-top: 120px;
   }
@@ -63,6 +63,9 @@ html:has(.public-top) {
   gap: 4px;
   margin-inline: auto;
   min-width: 0;
+  flex-shrink: 1;
+  flex-wrap: wrap;
+  justify-content: center;
 }
 .public-top .public-nav a {
   color: #31455d;
@@ -96,7 +99,7 @@ html:has(.public-top) {
   border-radius: 8px;
   white-space: nowrap;
 }
-@media (max-width: 1420px) and (min-width: 1280px) {
+@media (max-width: 1559px) and (min-width: 1280px) {
   .public-top .workspace-brand {
     flex-direction: column;
     align-items: flex-start;
@@ -107,15 +110,20 @@ html:has(.public-top) {
     width: 168px;
   }
   .public-top .workspace-context {
-    max-width: none;
+    max-width: 172px;
     padding-left: 0;
     border-left: 0;
     font-size: 8.5px;
     letter-spacing: 0.05em;
-    white-space: nowrap;
+    white-space: normal;
   }
 }
-/* Tier 2 (1024px–1279px): Single-row compact navigation, brand subtitle hidden first */
+@media (min-width: 1280px) and (max-width: 1439px) {
+  .public-top .public-nav { gap: 2px; }
+  .public-top .public-nav a { padding-inline: 6px; font-size: 12.5px; }
+  .public-top .public-header-actions .button { padding-inline: 9px; }
+}
+/* Compact brand on small desktops and tablets */
 @media (max-width: 1279px) {
   .public-top-inner {
     padding: 0 14px;
@@ -143,8 +151,21 @@ html:has(.public-top) {
     font-size: 12.5px;
   }
 }
-.public-mobile-signout {
-  grid-column: 1 / -1;
+.public-signout-btn, .public-header-actions .locale-select {
+  display: inline-grid;
+  max-width: 8rem;
+}
+.public-top :is(.public-signout-btn,.public-mobile-signout,.locale-select) [role="alert"] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--warn);
+  margin: 0;
+  padding: 4px;
+  font-size: 12px;
+}
+.public-mobile-signout { grid-column: 1 / -1; }
+.public-mobile-signout .action-wrap { display: grid; }
+.public-mobile-signout .button {
   color: #b42318;
   border-color: #f3c6c3;
   background: #fffafa;
@@ -176,11 +197,14 @@ html:has(.public-top) {
 .public-drawer-close { margin-inline-start: auto; margin-bottom: 8px; }
 .public-mobile-drawer nav {
   display: grid;
+  grid-template-columns: minmax(0,1fr);
   gap: 4px;
   margin-bottom: 14px;
 }
 .public-mobile-drawer nav a {
   display: flex;
+  white-space: normal;
+  height: auto;
   align-items: center;
   min-height: 42px;
   padding: 9px 12px;
@@ -2175,8 +2199,8 @@ html:has(.public-top) {
   }
 }
 
-/* Tier 3 (768px–1023px): Two-row navigation layout */
-@media (max-width: 1023px) {
+/* Two complete rows keep account actions and navigation readable. */
+@media (max-width: 1279px) {
   .public-top-inner {
     flex-wrap: wrap;
     padding: 10px 20px 8px;
@@ -2311,14 +2335,21 @@ html:has(.public-top) {
   .public-top .public-nav {
     display: none;
   }
-  .public-menu-toggle {
+  .public-menu-toggle, .public-top .public-header-actions .public-menu-toggle {
     display: inline-flex;
-    width: 38px;
-    height: 38px;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+  }
+  .public-top .workspace-brand, .public-top .workspace-brand .wordmark {
+    min-width: 0;
+    flex-shrink: 1;
   }
   .public-top .brand-wordmark-img {
     width: clamp(114px, 34vw, 158px);
   }
+  .public-top .public-header-actions .locale-select { max-width: 6.5rem; }
+  .public-top .public-header-actions select { min-width: 0; width: 100%; }
   .public-top .workspace-context { display: none; }
   .public-top .public-header-actions {
     gap: 8px;

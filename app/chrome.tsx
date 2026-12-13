@@ -7,7 +7,8 @@ import { t } from "../packages/core/i18n/messages";
 import { localizePublicPath, type EnabledLocale } from "../packages/core/locale-contract";
 import { PublicLanguageSwitcher, useLocale } from "./i18n-client";
 import { useMobileNavigation } from "./mobile-navigation";
-import { request } from "./ui";
+import { Action, request } from "./ui";
+import { clearCustomerDraftRecovery } from "./draft-recovery";
 import type { Actor } from "../packages/core/common";
 
 export function Brand({
@@ -32,7 +33,7 @@ export function Brand({
   return <Link
     className={`wordmark${isMark ? " wordmark-compact" : ""}${className ? ` ${className}` : ""}`}
     href={localizePublicPath("/", locale)}
-    aria-label={`${BRAND_NAME} home`}
+    aria-label={t(locale, "a11y.brandHome", {brand: BRAND_NAME})}
   >
     <img
       className={isMark ? "brand-open-qc-img" : "brand-wordmark-img"}
@@ -56,40 +57,58 @@ export async function switchDemoPortal(targetHref:string, demoEmail:string) {
   location.assign(targetHref);
 }
 
-export function QuickSwitch({active,actor,demo=false,locale:explicitLocale}:{active:"public"|"customer"|"warehouse"|"admin";actor?:Actor|null;demo?:boolean;locale?:EnabledLocale}) {
-  const { locale: ctxLocale } = useLocale();
-  const locale = explicitLocale ?? ctxLocale;
-  const canCustomer = actor?.kind==="customer";
-  const canWarehouse = actor?.kind==="staff" && actor.roles.some(r=>["receiver","warehouse_admin","inspector","reviewer","super_admin"].includes(r));
-  const canAdmin = actor?.kind==="staff" && actor.roles.some(r=>["super_admin","finance","support","template_admin"].includes(r));
-
-  return <div className="quick-switch" role="navigation" aria-label={t(locale,"workspace.switchNavigation")}>
-    <Link href={localizePublicPath("/", locale)} className={active==="public"?"on":""}>{t(locale, "workspace.switchHome")}</Link>
-    {(canCustomer || demo) && (
-      <Link
-        href="/orders"
-        className={active==="customer"?"on":""}
-        title={t(locale, canCustomer?"workspace.customerTitle":"workspace.demoSwitchCustomer")}
-        onClick={canCustomer?undefined:(e=>{e.preventDefault();void switchDemoPortal("/orders","customer@qcw.test");})}
-      >{t(locale, "workspace.switchCustomer")}</Link>
-    )}
-    {(canWarehouse || demo) && (
-      <Link
-        href="/wh"
-        className={active==="warehouse"?"on":""}
-        title={t(locale, canWarehouse?"workspace.warehouseTitle":"workspace.demoSwitchWarehouse")}
-        onClick={canWarehouse?undefined:(e=>{e.preventDefault();void switchDemoPortal("/wh","admin@qcw.test");})}
-      >{t(locale, "workspace.switchWarehouse")}</Link>
-    )}
-    {(canAdmin || demo) && (
-      <Link
-        href="/admin"
-        className={active==="admin"?"on":""}
-        title={t(locale, canAdmin?"workspace.adminTitle":"workspace.demoSwitchAdmin")}
-        onClick={canAdmin?undefined:(e=>{e.preventDefault();void switchDemoPortal("/admin","admin@qcw.test");})}
-      >{t(locale, "workspace.switchAdmin")}</Link>
-    )}
+export function SignOut({actor,locale,placement="workspace"}:{
+  actor?:Actor|null;locale:EnabledLocale;placement?:"workspace"|"public"|"drawer";
+}) {
+  const [failed,setFailed]=useState(false);
+  const label = placement==="workspace" ? actor?.kind==="staff"?"workspace.signOutStaff":"workspace.signOutCustomer" : "public.signOut";
+  const className = placement==="workspace" ? "workspace-signout" : placement==="drawer" ? "public-mobile-signout" : "public-signout-btn";
+  return <div className={className}>
+    <Action sm={placement==="public"} run={async()=>{
+      setFailed(false);
+      const response=await request("/auth/logout","POST",{}).catch(()=>null);
+      if (response?.ok!==true) {
+        setFailed(true);
+        return;
+      }
+      // An unsuccessful sign-out must not discard the current session's recovery data.
+      try {
+        window.localStorage.removeItem("qcw_anon_estimate_v1");
+        if (actor?.kind==="staff") {
+          for (const key of Object.keys(window.localStorage)) {
+            if (key.startsWith("qcw_task_draft_")) window.localStorage.removeItem(key);
+          }
+        }
+      } catch { /* Browser storage can be unavailable. */ }
+      if (actor?.kind==="customer") clearCustomerDraftRecovery(actor.id);
+      location.assign(actor?.kind==="staff"?"/staff/login":"/login");
+    }}>{t(locale,label)}</Action>
+    {failed && <span className="notice error" role="alert">{t(locale,"workspace.signOutFailed")}</span>}
   </div>;
+}
+
+type NavigationLink=[string,string];
+
+// The destination comes from the same filtered tabs as the sidebar. Access to
+// one area (e.g. Mobile Workbench) does not imply access to its overview.
+export function QuickSwitch({active,warehouse,admin,demo=false,locale}:{
+  active:"warehouse"|"admin";warehouse?:NavigationLink;admin?:NavigationLink;demo?:boolean;locale:EnabledLocale;
+}) {
+  const toWarehouse=active==="admin";
+  const destination=toWarehouse?warehouse:admin;
+  const fallback=toWarehouse?"/wh":"/admin";
+  if (!destination && !demo) return null;
+  return <nav className="quick-switch" aria-label={t(locale,"workspace.switchNavigation")}>
+    {demo && <Link href="/orders" title={t(locale,"workspace.demoSwitchCustomer")}
+      onClick={event=>{event.preventDefault();void switchDemoPortal("/orders","customer@qcw.test");}}>
+      {t(locale,"workspace.switchCustomer")}
+    </Link>}
+    <Link href={destination?.[0]??fallback}
+      title={destination?.[1]??t(locale,toWarehouse?"workspace.demoSwitchWarehouse":"workspace.demoSwitchAdmin")}
+      onClick={destination?undefined:event=>{event.preventDefault();void switchDemoPortal(fallback,"admin@qcw.test");}}>
+      {destination?.[0]==="/wh/mobile-capture"?destination[1]:t(locale,toWarehouse?"workspace.switchWarehouse":"workspace.switchAdmin")}
+    </Link>
+  </nav>;
 }
 
 const publicNavLinks: [string, string][] = [
@@ -103,7 +122,7 @@ const publicNavLinks: [string, string][] = [
 ];
 
 export function PublicHeader({accountHref,staff,path="/",actor,locale:explicitLocale}:{
-  accountHref?:string;accountAction?:ReactNode;staff?:boolean;path?:string;actor?:Actor|null;demo?:boolean;locale?:EnabledLocale;
+  accountHref?:string;staff?:boolean;path?:string;actor?:Actor|null;demo?:boolean;locale?:EnabledLocale;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menu = useRef<HTMLDivElement>(null);
@@ -127,15 +146,6 @@ export function PublicHeader({accountHref,staff,path="/",actor,locale:explicitLo
   const customerHref = isCustomer ? (accountHref ?? "/account") : "/login";
   const customerLabel = isCustomer ? t(locale, "public.myWorkspace") : t(locale, "public.signIn");
 
-  async function handleSignOut() {
-    try {
-      try { window.localStorage.removeItem("qcw_anon_estimate_v1"); } catch {}
-      await request("/auth/logout", "POST");
-    } finally {
-      location.assign("/login");
-    }
-  }
-
   return <>
     <a className="skip-link" href="#main-content">{t(locale, "a11y.skipToContent")}</a>
     <header className="top public-top">
@@ -154,11 +164,7 @@ export function PublicHeader({accountHref,staff,path="/",actor,locale:explicitLo
           <Link className="button sm public-signin-btn" href={customerHref}>
             {customerLabel}
           </Link>
-          {isCustomer && (
-            <button type="button" className="button sm public-signout-btn" onClick={() => void handleSignOut()}>
-              {t(locale, "public.signOut")}
-            </button>
-          )}
+          {isCustomer && <SignOut actor={actor} locale={locale} placement="public"/>}
           <Link className="button primary sm public-cta-btn" href="/orders/new">
             {t(locale, "public.startInspection")}
           </Link>
@@ -203,15 +209,7 @@ export function PublicHeader({accountHref,staff,path="/",actor,locale:explicitLo
             <Link className="button primary full" href="/orders/new" onClick={() => setMenuOpen(false)}>
               {t(locale, "public.startInspection")}
             </Link>
-            {isCustomer && (
-              <button
-                type="button"
-                className="button full public-mobile-signout"
-                onClick={() => { setMenuOpen(false); void handleSignOut(); }}
-              >
-                {t(locale, "public.signOut")}
-              </button>
-            )}
+            {isCustomer && <SignOut actor={actor} locale={locale} placement="drawer"/>}
           </div>
         </div>
       )}
@@ -383,11 +381,18 @@ export function categoryIconName(value:string):string {
 }
 const navIcons:Record<string,string>={
   "/account":"overview","/orders":"orders","/orders/new":"add","/cart":"add","/product-history":"catalog","/actions":"actions","/reports":"reports",
-  "/parcels":"packages","/items":"items","/account/billing":"payments","/billing":"payments",
+  "/addresses":"locations","/shipments":"dispatch","/golden-samples":"compare","/parcels":"packages","/items":"items","/account/billing":"payments","/billing":"payments",
   "/account/notifications":"notifications","/notifications":"notifications","/support":"support",
+  "/wh/receiving":"intake","/wh/identify":"items","/wh/compare":"compare","/wh/putaway":"storage","/wh/mobile-capture":"scan",
   "/wh":"overview","/wh/scan":"scan","/wh/intake":"intake","/wh/packages":"packages","/wh/samples":"items",
   "/wh/storage":"storage","/wh/inspection":"inspection","/wh/execute":"execute","/wh/sync":"sync",
   "/wh/review":"review","/wh/dispatch":"dispatch","/wh/packing":"storage","/wh/shift-handover":"dispatch","/wh/dispatch-desk":"dispatch","/wh/logistics":"logistics","/wh/stocktakes":"stocktakes","/wh/notifications":"notifications",
+  "/admin/instructions":"execute","/admin/inquiries":"support","/admin/privacy":"review","/admin/reconciliation":"finance",
+  "/admin/report-templates":"reports","/admin/label-templates":"templates","/admin/storage-policy":"storage","/admin/translations":"templates",
+  "/admin/setup":"settings","/admin/warehouses":"warehouse_address","/admin/workstations":"locations","/admin/devices":"scan",
+  "/admin/settings/regions":"logistics","/admin/invitations":"users","/admin/roles":"review","/admin/monitoring":"analytics",
+  "/admin/dispatch":"dispatch","/admin/exceptions":"incidents","/admin/backups":"storage","/admin/integrations/ai":"integrations",
+  "/admin/integrations/whatsapp":"notifications",
   "/admin":"overview","/admin/orders":"orders","/admin/customers":"users","/admin/tickets":"support","/admin/notifications":"notifications",
   "/admin/inspections":"inspection","/admin/media":"reports","/admin/golden-samples":"compare","/admin/dispositions":"compare",
   "/admin/refunds":"refunds","/admin/payments":"payments","/admin/finance":"analytics","/admin/logistics":"logistics",
@@ -405,37 +410,77 @@ export function PlatformIcon({name}:{name:string}) {
 const navigationSections = {
   customer: [
     ["workspace.groupOrders",["/orders/new","/orders","/product-history","/actions","/reports"]],
-    ["workspace.groupLogistics",["/parcels","/items"]],
+    ["workspace.groupLogistics",["/parcels","/items","/golden-samples","/shipments","/addresses"]],
     ["workspace.groupAccount",["/account","/account/billing","/account/notifications","/support"]],
   ],
   warehouse: [
-    ["workspace.groupWarehouse",["/wh","/wh/scan","/wh/intake","/wh/packages","/wh/samples","/wh/storage","/wh/inspection","/wh/execute","/wh/sync","/wh/review","/wh/dispatch","/wh/packing","/wh/shift-handover","/wh/dispatch-desk","/wh/logistics","/wh/stocktakes","/wh/notifications"]],
+    ["workspace.groupWarehouse",["/wh","/wh/scan","/wh/mobile-capture","/wh/notifications"]],
+    ["workspace.groupIntake",["/wh/receiving","/wh/identify","/wh/intake","/wh/packages","/wh/samples","/wh/putaway","/wh/storage","/wh/stocktakes"]],
+    ["workspace.groupInspection",["/wh/inspection","/wh/execute","/wh/compare","/wh/sync","/wh/review"]],
+    ["workspace.groupDispatch",["/wh/dispatch","/wh/packing","/wh/dispatch-desk","/wh/logistics","/wh/shift-handover"]],
   ],
   admin: [
-    ["workspace.groupAdmin",["/admin","/admin/orders","/admin/customers","/admin/tickets","/admin/notifications","/admin/inspections","/admin/media","/admin/golden-samples","/admin/dispositions","/admin/refunds","/admin/payments","/admin/finance","/admin/logistics","/admin/incidents","/admin/privacy"]],
-    ["workspace.groupConfiguration",["/admin/catalog","/admin/pricing","/admin/knowledge","/admin/measurement-templates","/admin/website","/admin/templates","/admin/storage/locations","/admin/warehouses","/admin/workstations","/admin/devices","/admin/settings/regions","/admin/shipping-rates","/admin/config","/admin/legal","/admin/users","/admin/invitations","/admin/roles","/admin/audit","/admin/operations","/admin/integrations","/admin/integrations/payments","/admin/integrations/ocr","/admin/integrations/logistics","/admin/integrations/email","/admin/integrations/storage"]],
+    ["workspace.groupAdmin",["/admin","/admin/orders","/admin/customers","/admin/tickets","/admin/inquiries","/admin/instructions","/admin/notifications","/admin/dispositions","/admin/logistics","/admin/incidents","/admin/privacy"]],
+    ["workspace.groupInspection",["/admin/inspections","/admin/media","/admin/golden-samples","/admin/dispatch"]],
+    ["workspace.groupFinance",["/admin/refunds","/admin/payments","/admin/finance","/admin/reconciliation","/admin/exceptions"]],
+    ["workspace.groupConfiguration",["/admin/setup","/admin/catalog","/admin/pricing","/admin/knowledge","/admin/measurement-templates","/admin/website","/admin/templates","/admin/report-templates","/admin/label-templates","/admin/translations","/admin/settings","/admin/settings/regions","/admin/shipping-rates","/admin/storage-policy","/admin/config","/admin/legal"]],
+    ["workspace.groupFacilities",["/admin/warehouses","/admin/storage/locations","/admin/workstations","/admin/devices"]],
+    ["workspace.groupPeople",["/admin/users","/admin/invitations","/admin/roles"]],
+    ["workspace.groupSystem",["/admin/audit","/admin/operations","/admin/monitoring","/admin/backups","/admin/integrations","/admin/integrations/payments","/admin/integrations/ocr","/admin/integrations/logistics","/admin/integrations/email","/admin/integrations/storage","/admin/integrations/ai","/admin/integrations/whatsapp"]],
   ],
 } satisfies Record<string,[string,string[]][]>;
 
+// Aliases and deeply nested records keep their canonical menu context. Never
+// manufacture a link to a parent which the viewer was not assigned.
+const aliases:Record<string,string>={
+  "/billing":"/account/billing", "/notifications":"/account/notifications",
+  "/cart":"/orders/new", "/wh/queue":"/wh/inspection", "/wh/camera":"/wh/mobile-capture",
+  "/admin/categories":"/admin/catalog", "/admin/support":"/admin/tickets",
+};
+const detailParents:[RegExp,string][]=[
+  [/^\/orders\/[^/]+\/report(?:\/|$)/,"/reports"],
+  [/^\/wh\/(?:task|inspect)\//,"/wh/execute"],
+  [/^\/wh\/orders\/[^/]+\/inspect$/,"/wh/inspection"],
+  [/^\/wh\/qa\//,"/wh/review"],
+  [/^\/admin\/disposals\//,"/admin/dispositions"],
+  [/^\/admin\/support\//,"/admin/tickets"],
+];
+
+export function workspacePosition(path:string,links:NavigationLink[]) {
+  const normPath=aliases[path]??path;
+  const currentLink=links.find(([href])=>href===normPath);
+  const special=detailParents.find(([pattern])=>pattern.test(normPath));
+  const parentLink=currentLink?undefined:
+    links.find(([href])=>href===special?.[1])??
+    links.filter(([href])=>href!=="/wh"&&href!=="/admin"&&normPath.startsWith(href+"/"))
+      .sort(([left],[right])=>right.length-left.length)[0];
+  return {currentLink,parentLink};
+}
+
 export function WorkspaceNavigation({
-  area,title,links,path,demo=false,mobileOpen=false,onCloseMobile,collapsed=false,onToggleCollapse,panelRef,
+  area,title,links,path,demo=false,mobileOpen=false,onCloseMobile,collapsed=false,onToggleCollapse,panelRef,switcher,
 }:{
-  area:keyof typeof navigationSections;title:string;links:[string,string][];path:string;demo?:boolean;mobileOpen?:boolean;onCloseMobile?:()=>void;collapsed?:boolean;onToggleCollapse?:()=>void;panelRef?:RefObject<HTMLElement|null>;
+  area:keyof typeof navigationSections;title:string;links:NavigationLink[];switcher?:ReactNode;path:string;demo?:boolean;mobileOpen?:boolean;onCloseMobile?:()=>void;collapsed?:boolean;onToggleCollapse?:()=>void;panelRef?:RefObject<HTMLElement|null>;
 }) {
   const { locale } = useLocale();
-  const normPath = path==="/billing"?"/account/billing":path==="/notifications"?"/account/notifications":path;
-  const current=(/^\/orders\/[^/]+\/report(\/|$)/.test(normPath)?"/reports":undefined)
-    ?? links.find(([href])=>href===normPath)?.[0]
-    ?? links.filter(([href])=>href!=="/wh"&&href!=="/admin"&&normPath.startsWith(href+"/")).sort(([left],[right])=>right.length-left.length)[0]?.[0]
-    ?? (normPath.startsWith("/wh/task/")?"/wh/execute":normPath.startsWith("/shipments/")?"/parcels":normPath.startsWith("/support/cases/")?"/support":normPath.startsWith("/admin/disposals/")?"/admin/dispositions":normPath.startsWith("/admin/inspections/")?"/admin/inspections":undefined);
-  const grouped = navigationSections[area].map(([name,paths])=>[name,paths.flatMap(href=>links.filter(([url])=>url===href))] as const);
-  const hasAdminCatalog = links.some(([url])=>url==="/admin/catalog");
-  const otherLinks = area==="warehouse"
-    ? []
-    : links.filter(([href])=>!(area==="admin"&&hasAdminCatalog&&href==="/admin/settings") && !grouped.some(([,group])=>group.some(([url])=>url===href)));
-  const sections = area==="admin"
-    ? grouped.map(([name, group])=>[name,name==="workspace.groupConfiguration"?[...group,...otherLinks]:group] as const)
-    : [...grouped,["workspace.groupMore",otherLinks] as const];
+  const {currentLink,parentLink}=workspacePosition(path,links);
+  const current=(currentLink??parentLink)?.[0];
+  const remaining=new Map(links);
+  // The old combined settings entry duplicates catalog/configuration/templates
+  // for owners; it remains the assigned entry point for template staff.
+  if (area==="admin"&&remaining.has("/admin/catalog")) remaining.delete("/admin/settings");
+  const sections:[string,NavigationLink[]][]=navigationSections[area].map(([name,paths])=>{
+    const group:NavigationLink[]=[];
+    for (const href of paths) {
+      const label=remaining.get(href);
+      if (label!==undefined) {
+        group.push([href,label]);
+        remaining.delete(href);
+      }
+    }
+    return [name,group];
+  });
+  if (remaining.size) sections.push(["workspace.groupMore",[...remaining]]);
   const isStaff = area==="warehouse" || area==="admin";
   const toggleLabel = t(locale, collapsed ? "workspace.expandSidebar" : "workspace.collapseSidebar");
   const localRef = useRef<HTMLElement | null>(null);
@@ -443,19 +488,25 @@ export function WorkspaceNavigation({
 
   useEffect(() => {
     const aside = asideRef.current;
-    if (!aside) return;
+    if (!aside || mobileOpen) return;
     const activeEl = aside.querySelector<HTMLElement>('a[aria-current="page"]');
     if (!activeEl) return;
-    const top = activeEl.offsetTop;
-    const bottom = top + activeEl.offsetHeight;
-    const viewTop = aside.scrollTop;
-    const viewBottom = viewTop + aside.clientHeight;
-    if (top < viewTop + 16) {
-      aside.scrollTop = Math.max(0, top - 64);
-    } else if (bottom > viewBottom - 16) {
-      aside.scrollTop = Math.max(0, bottom - aside.clientHeight + 24);
-    }
-  }, [current, asideRef]);
+    const revealCurrent = () => {
+      // Never move a focused keyboard control off screen while resizing.
+      if (aside.contains(document.activeElement)) return;
+      const top = activeEl.offsetTop;
+      const bottom = top + activeEl.offsetHeight;
+      if (top < aside.scrollTop + 16) {
+        aside.scrollTop = Math.max(0, top - 64);
+      } else if (bottom > aside.scrollTop + aside.clientHeight - 16) {
+        aside.scrollTop = Math.max(0, bottom - aside.clientHeight + 24);
+      }
+    };
+    revealCurrent();
+    const observer = new ResizeObserver(revealCurrent);
+    observer.observe(aside);
+    return () => observer.disconnect();
+  }, [current, asideRef, locale, mobileOpen, collapsed]);
 
   return <aside
     className={`workspace-sidebar${mobileOpen?" mobile-open":""}${collapsed?" collapsed":""}`}
@@ -508,6 +559,7 @@ export function WorkspaceNavigation({
         )}
       </div>
     </div>
+    {mobileOpen && switcher}
     <nav className="workspace-nav" aria-label={title}>
       {sections.filter(([,group])=>group.length>0).map(([name,group])=><div className="workspace-nav-group" key={name}>
         <p>{t(locale,name)}</p>
