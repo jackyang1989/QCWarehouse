@@ -6641,21 +6641,6 @@ async function staffControlWrite<S extends z.ZodType>(req:Request,path:string,ac
   const a=actorRequired(actor),key=idSchema.parse(req.headers.get("idempotency-key")),data=schema.parse(await input(req));
   return json(await staffControlOnce(req,path,a,key,data,db=>run(db,a,data)),status);
 }
-// Resolve the original session after the key and parcel waits. Do not take
-// a staff-execution lock here: that would invert the staff control order.
-async function currentParcelStaff(db:DB,actorId:string,sessionHash:string,roles:readonly string[]) {
-  const {rows:[current]}=await db.query<Actor & {available:boolean}>(`
-    select u.id,s.kind,null as org,array(select role from staff_roles where user_id=u.id) roles,
-      (p.user_id is null or (p.employment_status='active' and p.account_security_status='active')) available
-    from sessions s join users u on u.id=s.user_id and s.auth_version=u.auth_version
-      left join staff_profiles p on p.user_id=u.id
-    where s.token_hash=$1 and s.user_id=$2 and s.kind='staff' and u.status='active'
-      and s.revoked_at is null and s.expires_at>clock_timestamp()`,[sessionHash,actorId]);
-  guard(current,"SIGN_IN_REQUIRED","Sign in to continue.",401);
-  guard(current.available,"FORBIDDEN","The staff profile is no longer active.",403);
-  role(current,...roles);
-  return current;
-}
 // A receipt proves a past write, not current access to the parcel. Inspect
 // only the request digest under the same key lock before reading any result.
 // New commands retain the domain's org -> parcel -> bin lock order.
@@ -6680,7 +6665,8 @@ async function scopedReceivingReceiptOnce<T>(
     guard(prior.request_hash===hash(JSON.stringify(data)),"IDEMPOTENCY_CONFLICT","This key was used for a different request.");
     role(a,...roles);
     const recheck=await loadScope();
-    const current=await currentParcelStaff(db,a.id,hash(getCookie(req,"session")),roles);
+    const current=await requireLiveStaffSession(db,a.id,hash(getCookie(req,"session")));
+    role(current,...roles);
     await recheck(current);
   }
   return idempotent(db,scope,key,data,run);
