@@ -134,6 +134,18 @@ export async function getPublicReadiness(db: Pick<DB, "query">): Promise<{
   }
 }
 
+
+export function classifyTempDisk(host: { tmp_free_mb: number; tmp_total_mb: number; tmp_free_pct: number }) {
+  const { tmp_free_mb: free, tmp_total_mb: total, tmp_free_pct: percent } = host;
+  if (![free, total, percent].every(Number.isFinite) || total <= 0 || free < 0 || free > total ||
+      percent < 0 || percent > 100) {
+    return { status: "unknown", code: "TEMP_DISK_UNVERIFIED", severity: "warning" } as const;
+  }
+  if (percent < 5 || free < 512) return { status: "unavailable", code: "TEMP_DISK_CRITICAL", severity: "critical" } as const;
+  if (percent < 12 || free < 1024) return { status: "degraded", code: "TEMP_DISK_LOW", severity: "warning" } as const;
+  return { status: "operational", code: null, severity: null } as const;
+}
+
 export function getHostRuntimeMetrics() {
   const mem = process.memoryUsage();
   const tmpDir = os.tmpdir();
@@ -323,6 +335,7 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
   if (domainKey === "email") {
     const res = await db.query<{
       enabled_providers: number;
+      proven_providers: number;
       failed_24h: number;
       submitted_24h: number;
       delivered_24h: number;
@@ -330,10 +343,20 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
     }>(
       `SELECT
          (SELECT COUNT(*)::int FROM integration_providers WHERE domain = 'email' AND enabled = true AND lifecycle_state IN ('configured', 'verified', 'enabled')) AS enabled_providers,
+         (SELECT COUNT(*)::int FROM integration_providers p WHERE p.domain='email' AND p.enabled AND p.lifecycle_state IN ('configured', 'verified', 'enabled')
+          AND p.environment='live' AND EXISTS (
+            SELECT 1 FROM email_deliveries e JOIN notifications n ON n.id=e.notification_id
+            LEFT JOIN orders o ON o.id=n.order_id
+            WHERE e.provider=p.provider_key AND e.state='delivered'
+              AND nullif(e.provider_message_id,'') IS NOT NULL AND e.provider_message_id NOT LIKE 'demo-%'
+              AND NOT coalesce(o.is_test,false) AND coalesce(e.delivery_evidence_note,'') NOT LIKE 'routed_to_test_inbox:%'
+              AND n.created_at>=p.updated_at
+              AND e.updated_at BETWEEN now() - make_interval(secs => $1) AND now()
+          )) AS proven_providers,
          (SELECT COUNT(*)::int FROM email_deliveries WHERE state IN ('failed', 'unknown') AND updated_at >= now() - interval '24 hours') AS failed_24h,
          (SELECT COUNT(*)::int FROM email_deliveries WHERE state = 'submitted' AND updated_at >= now() - interval '24 hours') AS submitted_24h,
          (SELECT COUNT(*)::int FROM email_deliveries WHERE state = 'delivered' AND updated_at >= now() - interval '24 hours') AS delivered_24h,
-         (SELECT COUNT(*)::int FROM outbox_events WHERE pool = 'delivery_notification' AND processed_at IS NULL AND cancelled_at IS NULL AND attempts >= 8) AS dead_notify_outbox`,
+         (SELECT COUNT(*)::int FROM outbox_events WHERE pool = 'delivery_notification' AND processed_at IS NULL AND cancelled_at IS NULL AND attempts >= 8) AS dead_notify_outbox`, [ttl],
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
@@ -364,6 +387,17 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
         alert_code: null,
         alert_severity: null,
         runbook_hint: "Configure and enable Postmark or Resend on /admin/integrations/email.",
+        metrics: r,
+      };
+    }
+
+    if (r.proven_providers !== r.enabled_providers) {
+      return {
+        domain_key: domainKey, probe_kind: "passive_metrics", status: "unknown", latency_ms: latency,
+        summary_en: "Enabled transactional email providers lack current delivery confirmation. Submission is not delivery.",
+        summary_zh: "已启用的事务邮件通道缺少有效期内的送达回执。通道受理不等于送达。",
+        error_code: "EMAIL_DELIVERY_PROOF_MISSING", alert_code: "EMAIL_DELIVERY_PROOF_MISSING", alert_severity: "warning",
+        runbook_hint: "Check a current verified delivery receipt for the active provider configuration. Do not send a test without authorization.",
         metrics: r,
       };
     }
@@ -483,12 +517,19 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
   }
 
   if (domainKey === "ocr") {
-    const res = await db.query<{ enabled_providers: number; failed_ocr: number; stuck_ocr: number; total_ocr: number }>(
+    const res = await db.query<{ enabled_providers: number; proven_providers: number; failed_ocr: number; stuck_ocr: number; total_ocr: number }>(
       `SELECT
          (SELECT COUNT(*)::int FROM integration_providers WHERE domain = 'ocr' AND enabled = true AND lifecycle_state IN ('configured', 'verified', 'enabled')) AS enabled_providers,
+         (SELECT COUNT(*)::int FROM integration_providers p WHERE p.domain='ocr' AND p.enabled AND p.lifecycle_state IN ('configured', 'verified', 'enabled')
+          AND p.environment='live' AND EXISTS (
+            SELECT 1 FROM ocr_jobs j WHERE j.provider_key=p.provider_key AND NOT j.is_test
+              AND j.state IN ('completed','needs_review') AND j.error_code IS NULL AND j.latency_ms >= 0
+              AND j.started_at>=p.updated_at
+              AND j.completed_at BETWEEN now() - make_interval(secs => $1) AND now()
+          )) AS proven_providers,
          (SELECT COUNT(*)::int FROM ocr_jobs WHERE state = 'failed') AS failed_ocr,
          (SELECT COUNT(*)::int FROM ocr_jobs WHERE state = 'processing' AND COALESCE(started_at, created_at) < now() - interval '10 minutes') AS stuck_ocr,
-         (SELECT COUNT(*)::int FROM ocr_jobs) AS total_ocr`,
+         (SELECT COUNT(*)::int FROM ocr_jobs) AS total_ocr`, [ttl],
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
@@ -519,6 +560,17 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
         alert_code: null,
         alert_severity: null,
         runbook_hint: "Enable an OCR provider on /admin/integrations/ocr when needed.",
+        metrics: r,
+      };
+    }
+
+    if (!r.enabled_providers || r.proven_providers !== r.enabled_providers) {
+      return {
+        domain_key: domainKey, probe_kind: "passive_metrics", status: "unknown", latency_ms: latency,
+        summary_en: "No current extraction proof for the active OCR configuration. Manual entry remains available.",
+        summary_zh: "现用 OCR 配置缺少有效期内的真实提取证据。手工录入仍可用。",
+        error_code: "OCR_EXTRACTION_PROOF_MISSING", alert_code: null, alert_severity: null,
+        runbook_hint: "Check recent completed extraction from the active provider. Continue with manual entry when necessary.",
         metrics: r,
       };
     }
@@ -686,33 +738,25 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
     };
   }
 
+
   if (domainKey === "temp_disk_runtime") {
     const host = getHostRuntimeMetrics();
     const latency = Math.max(1, Date.now() - t0);
-    let status: MonitoringStatus = "operational";
-    let errCode: string | null = null;
-    let sev: "info" | "warning" | "critical" | null = null;
-    if (host.tmp_total_mb > 0 && (host.tmp_free_pct < 5 || host.tmp_free_mb < 512)) {
-      status = "unavailable";
-      errCode = "TEMP_DISK_CRITICAL";
-      sev = "critical";
-    } else if (host.tmp_total_mb > 0 && (host.tmp_free_pct < 12 || host.tmp_free_mb < 1024)) {
-      status = "degraded";
-      errCode = "TEMP_DISK_LOW";
-      sev = "warning";
-    }
+    const assessment = classifyTempDisk(host);
     return {
       domain_key: domainKey,
       probe_kind: "active_safe_probe",
-      status,
+      status: assessment.status,
       latency_ms: latency,
-      summary_en: `Tmp disk free ${host.tmp_free_mb} MiB (${host.tmp_free_pct}%), Node RSS ${host.rss_mb} MiB, load1=${host.load_avg_1m}.`,
-      summary_zh: `临时盘可用 ${host.tmp_free_mb} MiB (${host.tmp_free_pct}%)，Node RSS ${host.rss_mb} MiB，负载 ${host.load_avg_1m}。`,
-      error_code: errCode,
-      alert_code: errCode,
-      alert_severity: sev,
-      runbook_hint: "Clean stale /tmp media/export workdirs and run scheduled orphaned temp file sweep.",
-      metrics: host,
+      summary_en: assessment.status === "unknown" ? "Temporary disk capacity could not be measured (unknown, not green)." :
+        `Tmp disk free ${host.tmp_free_mb} MiB (${host.tmp_free_pct}%), Node RSS ${host.rss_mb} MiB, load1=${host.load_avg_1m}.`,
+      summary_zh: assessment.status === "unknown" ? "无法测量临时盘容量（未知状态，不得显示正常）。" :
+        `临时盘可用 ${host.tmp_free_mb} MiB（${host.tmp_free_pct}%），Node RSS ${host.rss_mb} MiB，负载 ${host.load_avg_1m}。`,
+      error_code: assessment.code,
+      alert_code: assessment.code,
+      alert_severity: assessment.severity,
+      runbook_hint: "Verify the worker's temporary filesystem and use only approved cleanup or capacity procedures.",
+      metrics: assessment.status === "unknown" ? { ...host, tmp_free_mb: null, tmp_total_mb: null, tmp_free_pct: null } : host,
     };
   }
 

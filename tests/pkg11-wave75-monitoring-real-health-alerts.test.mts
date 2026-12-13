@@ -28,7 +28,7 @@ const { localizeErrorCode } = await import("../packages/core/i18n/messages");
 const { resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
 const { ADMIN_DIRECT_ROUTE_ROLES } = await import("../packages/core/authz-contract");
 const { GET: nextHealthRoute } = await import("../app/api/health/[probe]/route");
-const { dispatchQueuedMonitoringAlerts, getPublicReadiness } = await import("../packages/core/monitoring-center");
+const { classifyTempDisk, dispatchQueuedMonitoringAlerts, getPublicReadiness } = await import("../packages/core/monitoring-center");
 const { buildScheduledHandlers } = await import("../packages/core/worker");
 const { runScheduledJobCheckpoints } = await import("../packages/core/worker-runtime");
 
@@ -259,9 +259,9 @@ test("T75-2 (OPS-03 / §69): Worker down fault detection, alert dedup, optional 
   const waDom = ov1.body.domains.find((d: { domain_key: string }) => d.domain_key === "whatsapp");
   assert.equal(waDom.effective_status, "disabled");
   const emailDom = ov1.body.domains.find((d: { domain_key: string }) => d.domain_key === "email");
-  assert.equal(emailDom.effective_status, "operational", "Seeded enabled email provider should report operational");
+  assert.equal(emailDom.effective_status, "unknown", "Enabled email is not delivery evidence");
   const ocrDom = ov1.body.domains.find((d: { domain_key: string }) => d.domain_key === "ocr");
-  assert.equal(ocrDom.effective_status, "operational", "Seeded enabled OCR provider should report operational");
+  assert.equal(ocrDom.effective_status, "unknown", "Enabled OCR is not extraction evidence");
 
   // Disable email & ocr providers -> email MUST become 'unknown' (critical) & ocr 'disabled' (optional)
   const prevEmailProviders = (
@@ -671,4 +671,52 @@ test("OPS-03: a status flag, stale read/write probe or cached AI translation can
   const alerts = await pool.query(`SELECT alert_code FROM monitoring_alerts WHERE status = 'open'
     AND alert_code IN ('STORAGE_PROOF_MISSING','AI_PROOF_MISSING')`);
   assert.deepEqual(alerts.rows.map(r => r.alert_code).sort(), ["AI_PROOF_MISSING", "STORAGE_PROOF_MISSING"]);
+});
+
+test("OPS-03: current provider-specific evidence, not a flag or test record, controls email and OCR health", async () => {
+  await pool.query("UPDATE integration_providers SET enabled=false WHERE domain IN ('email','ocr')");
+  const p = (await pool.query<{ provider_key: string; domain: string }>(
+    `UPDATE integration_providers SET enabled=true, lifecycle_state='verified', environment='live',
+        updated_at=now()-interval '60 seconds'
+      WHERE id IN (
+        (SELECT id FROM integration_providers WHERE domain='email' AND provider_key IN ('postmark','resend') ORDER BY provider_key LIMIT 1),
+        (SELECT id FROM integration_providers WHERE domain='ocr' ORDER BY provider_key LIMIT 1)
+      ) RETURNING provider_key, domain`,
+  )).rows;
+  assert.equal(p.length, 2);
+  const email = p.find(r => r.domain==="email")!.provider_key;
+  const ocr = p.find(r => r.domain==="ocr")!.provider_key;
+  const proof = async () => (await superAdmin.client.fetch("/staff/admin/monitoring/probe",
+    { domains:["email", "ocr"], freshness_ttl_seconds:300 }, "POST", 201)).body.snapshots;
+  const stages = (snapshots: Array<{status:string}>) => snapshots.map(s => s.status);
+  const initial = await proof();
+  assert.deepEqual(stages(initial), ["unknown", "unknown"]);
+  assert.deepEqual(initial.map((x: {error_code:string})=>x.error_code), ["EMAIL_DELIVERY_PROOF_MISSING","OCR_EXTRACTION_PROOF_MISSING"]);
+  const notification = randomUUID();
+  await pool.query(`INSERT INTO notifications(id,user_id,template,locale,payload,dedupe_key)
+       VALUES ($1,$2,'test.ops-proof','en-US','{}'::jsonb,$3)`,[notification,superAdmin.userId,'proof:'+notification]);
+  await pool.query(`INSERT INTO email_deliveries (notification_id, address_snapshot, provider, provider_message_id, attempt, state, updated_at)
+      VALUES ($1,decode('00','hex'),$2,'mock-accepted-not-delivered',1,'submitted',now()),
+             ($1,decode('00','hex'),$2,'demo-not-live',2,'delivered',now())`,[notification,email]);
+  await pool.query(`INSERT INTO ocr_jobs(file_sha256,file_mime,provider_key,state,latency_ms,is_test,started_at,completed_at)
+      VALUES (repeat('a',64),'image/png',$1,'completed',10,true,now(),now()),
+             (repeat('b',64),'image/png',$1,'completed',15,false,now()-interval '1 hour',now()-interval '1 hour')`,[ocr]);
+  assert.deepEqual(stages(await proof()), ["unknown", "unknown"], "Acceptance/demo and stale/test extraction are not live proof");
+  await pool.query(`INSERT INTO email_deliveries (notification_id, address_snapshot, provider, provider_message_id, attempt, state, updated_at)
+      VALUES ($1,decode('00','hex'),$2,'local-fixture-confirmed-delivery',3,'delivered',now())`,[notification,email]);
+  await pool.query(`INSERT INTO ocr_jobs(file_sha256,file_mime,provider_key,state,latency_ms,is_test,started_at,completed_at)
+      VALUES (repeat('c',64),'image/png',$1,'needs_review',12,false,now(),now())`,[ocr]);
+  assert.deepEqual(stages(await proof()), ["operational", "operational"], "A current delivery/real extraction may provide positive proof");
+  await pool.query("UPDATE integration_providers SET updated_at=clock_timestamp() WHERE provider_key=ANY($1::text[])", [[email,ocr]]);
+  assert.deepEqual(stages(await proof()), ["unknown", "unknown"], "Prior deliveries cannot prove newly changed configuration");
+});
+
+test("OPS-03: unavailable or impossible temp filesystem readings must not be reported healthy", () => {
+  assert.deepEqual(classifyTempDisk({tmp_free_mb:0,tmp_total_mb:0,tmp_free_pct:0}),
+    {status:"unknown",code:"TEMP_DISK_UNVERIFIED",severity:"warning"});
+  assert.equal(classifyTempDisk({tmp_free_mb:NaN,tmp_total_mb:1500,tmp_free_pct:0}).status,"unknown");
+  assert.equal(classifyTempDisk({tmp_free_mb:2000,tmp_total_mb:1500,tmp_free_pct:99}).status,"unknown");
+  assert.equal(classifyTempDisk({tmp_free_mb:0,tmp_total_mb:15000,tmp_free_pct:0}).status,"unavailable");
+  assert.equal(classifyTempDisk({tmp_free_mb:950,tmp_total_mb:5000,tmp_free_pct:19}).status,"degraded");
+  assert.equal(classifyTempDisk({tmp_free_mb:2000,tmp_total_mb:10000,tmp_free_pct:20}).status,"operational");
 });
