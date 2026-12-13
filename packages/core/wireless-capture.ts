@@ -3,6 +3,7 @@ import { z } from "zod";
 import { pool, type DB } from "../db";
 import { audit, guard, hash, lock, one, uuid, type Actor } from "./common";
 import { requireStaffMfa } from "./auth";
+import { lockActiveDeviceOperator } from "./staff-custody-holds";
 import { decryptSecret, encryptSecret } from "./crypto";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { requireStaffPermission } from "./rbac-admin";
@@ -503,6 +504,7 @@ export async function confirmCapturePairingChallenge(
   rawInput: z.infer<typeof confirmPairingChallengeSchema>,
 ) {
   await requireStaffPermission(db, actor, "capture_channel.pair");
+  await lockActiveDeviceOperator(db,actor);
   const input = confirmPairingChallengeSchema.parse(rawInput);
 
   const challenge = (
@@ -658,6 +660,7 @@ export async function reconnectCaptureSession(
   rawInput: z.infer<typeof reconnectCaptureSessionSchema>,
 ) {
   await requireStaffPermission(db, actor, "capture_channel.control");
+  await lockActiveDeviceOperator(db,actor);
   const input = reconnectCaptureSessionSchema.parse(rawInput);
 
   const pairing = (
@@ -1523,6 +1526,7 @@ export async function registerLocalPersistedCapture(
   rawInput: z.infer<typeof registerLocalQueueItemSchema>,
 ) {
   await requireStaffPermission(db, actor, "capture_channel.control");
+  await lockActiveDeviceOperator(db,actor);
   const input = registerLocalQueueItemSchema.parse(rawInput);
 
   if (input.local_storage_backend.toLowerCase().includes("localstorage") || input.local_storage_backend.toLowerCase() === "none") {

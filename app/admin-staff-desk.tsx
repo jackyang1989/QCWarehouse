@@ -61,6 +61,8 @@ export function StaffAdministration({ actor, rolesPage }: { actor: Row; rolesPag
       if (e instanceof RequestError && url.endsWith("/offboard")) {
         if (e.code==="INSPECTION_HANDOVER_REQUIRED")
           throw new Error(l("仍有在手质检未纳入交接。请核对质检和派工记录后刷新。","An inspection still needs handover. Review inspection and dispatch records, then refresh."));
+        if (e.code==="STAFF_CUSTODY_HANDOVER_REQUIRED")
+          throw new Error(l("仍有设备控制或已登记原件待核。请在班次交接中处理后刷新。","Device control or registered originals still need review. Check Shift Handover, then refresh."));
         if (e.code==="STAFF_NOT_ACTIVATED")
           throw new Error(l("员工尚未激活。请在邀请记录中撤销邀请。","This employee has not activated their account. Revoke the invitation instead."));
         if (e.code==="HANDOVER_CHANGED" || e.code==="HANDOVER_PENDING" || e.code==="HANDOVER_SNAPSHOT_STALE")
@@ -219,7 +221,16 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
   const tickets: Row[] = data.open_tickets;
   const awaiting = work.some(w=>w.handover_id || w.unassigned || w.dispatch_status==="handover_pending");
   const unlinked: Row[] = data.unlinked_inspections ?? [];
-  const departureBlocked = awaiting || unlinked.length > 0;
+  const deviceHolds: Row[] = data.custody_holds?.active_devices ?? [];
+  const uploadHolds: Row[] = data.custody_holds?.open_uploads ?? [];
+  const held = deviceHolds.length > 0 || uploadHolds.length > 0;
+  const departureBlocked = awaiting || unlinked.length > 0 || (held && work.length === 0);
+  const uploadLabels: Record<string,string> = {
+    pending_upload:l("待补传","Pending upload"),
+    pending_verification:l("待核验","Pending verification"),
+    quarantined:l("隔离待复核","Quarantined for review"),
+    manual_review:l("需人工核对","Manual verification required"),
+  };
   const snapshot = [...work.map(w=>w.id+":"+w.execution_generation), ...tickets.map(k=>k.id+":"+k.revision)].join(",");
   const options = (item:Row, support:boolean) => staff.filter(s => s.user_id!==id && s.user_status==="active" &&
     s.employment_status==="active" && s.account_security_status==="active" &&
@@ -305,6 +316,14 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
         </>}
         {!pending && <label>{l("操作原因","Reason")}<textarea minLength={4} maxLength={500} name="reason" required/></label>}
       </Form>
+    </Panel>}
+    {held && <Panel title={l("设备与已登记原件待交接","Device control and registered originals")}
+      badge={<Link href="/wh/shift-handover">{l("核对班次交接","Review Shift Handover")}</Link>}>
+      <p className="notice">{l("归档前须完成设备接管与原件核验。系统只列已登记的原件；仍须现场确认未登记的离线文件。紧急停用不受影响。",
+        "Verify device handover and originals before archiving. Only registered originals appear here; check unregistered offline files on site. Emergency disable remains available.")}</p>
+      {deviceHolds.map((d,i)=><p key={d.device_code+":"+i}>{d.warehouse_code} · {d.device_code} · {d.kind==="paired_session" ?
+        l("当前有配对会话","Active paired session") : l("持有当前设备控制","Current control lease")}</p>)}
+      {uploadHolds.map((u,i)=><p key={u.warehouse_code+":"+i}>{u.warehouse_code} · {u.device_code || l("设备待核","Device to verify")} · {uploadLabels[u.kind] ?? l("待核","To verify")} · {u.count}</p>)}
     </Panel>}
     {unlinked.length > 0 && <Panel title={l("在手质检未纳入交接","Inspections outside dispatch handover")}
       badge={<Link href="/wh/inspection">{l("质检队列","Inspection queue")}</Link>}>

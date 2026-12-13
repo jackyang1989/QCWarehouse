@@ -1,5 +1,14 @@
 import type { DB } from "../db";
-import { one, role, type Actor } from "./common";
+import { guard, lock, one, role, type Actor } from "./common";
+
+// Device custody creation and the departure check share the per-employee
+// transaction gate. Supervisors recovering frozen originals are not actors
+// in these live-control methods and continue through the existing recovery flow.
+export async function lockActiveDeviceOperator(db: DB, actor: Actor) {
+  await lock(db,`staff-execution:${actor.id}`);
+  const account = await one<{status:string}>(db,"select status from users where id=$1",[actor.id]);
+  guard(account.status==="active","STAFF_INACTIVE","Only active staff may take device control or register an original.",409);
+}
 
 export type StaffCustodyHolds = {
   active_devices: { warehouse_code: string; device_code: string; kind: "control_lease" | "paired_session" }[];

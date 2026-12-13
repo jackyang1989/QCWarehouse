@@ -955,11 +955,18 @@ test("PKG-2 Wave 15 (TASK-187): Capture Commands, Truthful Time/Author, Async De
     const holds=()=>admin.custodyHolds(inspUser.id);
     await assert.rejects(inspector.custodyHolds(inspUser.id),{code:"FORBIDDEN",status:403});
     assert.deepEqual(await holds(),{active_devices:[{...codes,kind:"paired_session"}],open_uploads:[pending("pending_upload")]});
+    const staffPath = "/staff/admin/employees/"+inspUser.id;
+    const departure = {reason:"Verify registered custody before any departure",handover_items:[]};
+    assert.deepEqual((await admin.fetch(staffPath)).custody_holds,await holds());
+    const blockedDevice = await admin.fetch(staffPath+"/offboard",departure,"POST",409);
+    assert.equal(blockedDevice.error.code,"STAFF_CUSTODY_HANDOVER_REQUIRED");
     const url="/staff/dispatch/shift-handover/uploads/"+queued.item.id+"/recover";
     const body={reason:"Isolated warehouse shift recovery",size_bytes:photoBytes.length,sha256:photoSha};
     await admin.fetch(url,body,"POST",409);
     await admin.fetch("/staff/devices/"+deviceId+"/revoke",{reason:"H24 isolated device retired"});
     assert.deepEqual(await holds(),{active_devices:[],open_uploads:[pending("pending_upload")]});
+    const blockedOriginal = await admin.fetch(staffPath+"/offboard",departure,"POST",409);
+    assert.equal(blockedOriginal.error.code,"STAFF_CUSTODY_HANDOVER_REQUIRED");
     await inspector.fetch(url,body,"POST",403);
     await admin.fetch(url,{...body,sha256:"0".repeat(64)},"POST",409);
     const recovered=await admin.fetch(url,body,"POST",201);

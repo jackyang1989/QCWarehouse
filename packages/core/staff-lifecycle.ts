@@ -9,6 +9,7 @@ import { computeEffectiveStaffPermissions } from "./rbac-admin";
 import { batchAssignStaffTickets } from "./support-center";
 import { inspectionWarehouseJoin } from "./inspection-queue";
 import { initiateTaskHandover } from "./scheduling-dispatch";
+import { getStaffCustodyHolds } from "./staff-custody-holds";
 import { staffInvitationToken } from "./staff-invitation-link";
 import { emitActiveSuperAdminEvent, emitCommunicationEvent } from "./communications";
 
@@ -580,6 +581,12 @@ async function lockDeparture(db: DB, target: string, people: string[]) {
   return {activeWork, activeCases, directInspection:!!unlinked.rowCount};
 }
 
+async function requireClearedStaffCustody(db: DB, actor: Actor, employeeId: string) {
+  const holds = await getStaffCustodyHolds(db,actor,employeeId);
+  guard(!(holds.active_devices.length || holds.open_uploads.length),"STAFF_CUSTODY_HANDOVER_REQUIRED",
+    "Review the employee's active devices or registered originals in Shift Handover before departure.",409);
+}
+
 async function transferDuties(
   db: DB, actor: Actor, target: string, input: Departure, duties: Awaited<ReturnType<typeof lockDeparture>>,
 ) {
@@ -700,6 +707,7 @@ export async function offboardStaffAccount(
   }
   guard(targetUserId !== actor.id, "SELF_OFFBOARD_FORBIDDEN", "An administrator cannot offboard their own account.", 409);
 
+  if (!input.handover_items.length) await requireClearedStaffCustody(db,actor,targetUserId);
   guard(!duties.directInspection, "INSPECTION_HANDOVER_REQUIRED", inspectionBlocked, 409);
   const transferred = await transferDuties(db,actor,targetUserId,input,duties);
   await db.query(
@@ -724,6 +732,7 @@ export async function offboardStaffAccount(
      union all select 1 from staff_handovers h where h.from_user_id=$1 and h.entity_type='dispatch_handover' and h.status='pending'
      union all select 1 from task_execution_leases where holder_user_id=$1 and status='active' limit 1`,[targetUserId]);
   guard(!remaining.rowCount,"HANDOVER_CHANGED",changed,409);
+  if (input.handover_items.length) await requireClearedStaffCustody(db,actor,targetUserId);
   const handoversCreated = transferred.handovers_created;
 
   // Archive staff employment & revoke sessions; NEVER delete historical user/order/audit authorship (§86.4).
@@ -861,5 +870,6 @@ export async function getStaffDetail(db: Pick<DB, "query">, actor: Actor, userId
       where s.user_id=$1 and s.kind='staff' order by s.created_at desc limit 10`, [userId])).rows;
   const effective = profile.user_status === "active" && profile.employment_status === "active"
     ? await computeEffectiveStaffPermissions(db, { id: userId, kind: "staff", roles: profile.roles, org: null }) : null;
-  return { profile, invitations, handovers, open_work, unlinked_inspections, open_tickets, sessions, effective };
+  const custody_holds = await getStaffCustodyHolds(db, actor, userId);
+  return { profile, invitations, handovers, open_work, unlinked_inspections, open_tickets, sessions, effective, custody_holds };
 }

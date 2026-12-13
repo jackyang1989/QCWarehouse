@@ -3,6 +3,7 @@ import { createPublicKey, publicEncrypt, randomBytes, timingSafeEqual } from "no
 import { z } from "zod";
 import type { DB } from "../db";
 import { requireStaffMfa } from "./auth";
+import { lockActiveDeviceOperator } from "./staff-custody-holds";
 import { audit, event, guard, hash, idempotent, lock, one, role, uuid, type Actor } from "./common";
 import { listStaffInbox, markStaffInboxRead } from "./communications";
 import { recordRevocationTombstone } from "./media-center";
@@ -984,6 +985,7 @@ export async function claimDeviceLease(
   input: z.infer<typeof deviceLeaseClaimSchema>,
 ) {
   role(actor, ...READ_ROLES);
+  await lockActiveDeviceOperator(db,actor);
   const device = await one<{
     id: string;
     warehouse_id: string;
