@@ -1254,17 +1254,19 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
   const operator=await one<{status:string}>(db,"select status from users where id=$1",[actor.id]);
   guard(operator.status==="active","STAFF_INACTIVE","Staff must be active to start an inspection.",409);
   const dispatch=(await db.query(
-    "select id from dispatch_work_items where inspection_task_id=$1 and task_domain='inspection' and source_entity_id=$1::uuid::text",[id])).rows[0];
+    "select id from dispatch_work_items where inspection_task_id=$1",[id])).rows[0];
   if(dispatch) await lock(db,"work-item:"+dispatch.id);
   const t=await lockedTask(db,actor,id);
   revision(t.revision,rev);
   guard(!t.paused_at,"TASK_PAUSED","This task is currently paused or undergoing handover.");
   guard(!t.assignee_id || t.assignee_id===actor.id,"TASK_ASSIGNED_TO_OTHER","This task is assigned to another inspector.",403);
-  const wi=(await db.query<{dispatch_status:string;current_assignee_id:string|null}>(
-    "select dispatch_status,current_assignee_id from dispatch_work_items where inspection_task_id=$1 and task_domain='inspection' and source_entity_id=$1::uuid::text for update",
+  const wi=(await db.query<{dispatch_status:string;current_assignee_id:string|null;inspection_link:boolean}>(
+    `select dispatch_status,current_assignee_id,(task_domain='inspection' and lower(source_entity_id)=$1::uuid::text) inspection_link
+     from dispatch_work_items where inspection_task_id=$1 for update`,
     [id],
   )).rows[0];
   if(wi) {
+    guard(wi.inspection_link,"INSPECTION_CUSTODY_DOMAIN_MISMATCH","Ask a supervisor to verify the inspection's dispatch record.",409);
     guard(!["paused","handover_pending","completed","cancelled"].includes(wi.dispatch_status),"TASK_PAUSED","This task is currently paused or undergoing handover.");
     guard(!wi.current_assignee_id || wi.current_assignee_id===actor.id,"TASK_ASSIGNED_TO_OTHER","This task is assigned to another inspector.",403);
   }
@@ -1314,7 +1316,7 @@ export async function startTask(db:DB,actor:Actor,id:string,rev:number) {
     // Mirror the successful claim, not a device lease. The dispatch service
     // still owns lease issuance, station/skill checks, pause and handover.
     await db.query(`update dispatch_work_items set current_assignee_id=$2,dispatch_status='assigned',updated_at=now()
-      where inspection_task_id=$1 and task_domain='inspection' and source_entity_id=$1::uuid::text
+      where inspection_task_id=$1 and task_domain='inspection' and lower(source_entity_id)=$1::uuid::text
         and current_assignee_id is null and dispatch_status in ('queued','assigned')`,[id,actor.id]);
   }
   if (!t.reinspection && !t.carton_package_id) await db.query("update orders set state='inspecting',revision=revision+1 where id=$1 and state='queued'",[t.order_id]);

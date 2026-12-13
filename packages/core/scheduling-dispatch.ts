@@ -583,10 +583,10 @@ export async function registerDispatchWorkItem(
   if (custodySnapshot?.assignee_id) await lock(db,`staff-execution:${custodySnapshot.assignee_id}`);
 
   const task = await assertDispatchGatesOpen(db, input.warehouse_id, resolvedTaskId, actor);
-  // QA/packing/etc. can register their own work sources, not overwrite
-  // current inspection custody or bypass an existing inspection pause.
-  guard(input.task_domain==="inspection" || !task || (!task.assignee_id && !task.paused_at),
-    "INSPECTION_CUSTODY_DOMAIN_MISMATCH","Register the existing custody as inspection work before handing it over.",409);
+  // QA/packing/etc. use their own source records. They cannot occupy the
+  // unique inspection link before or after the actual assignment begins.
+  guard(input.task_domain==="inspection" || !task,
+    "INSPECTION_CUSTODY_DOMAIN_MISMATCH","Only inspection dispatch can bind directly to this inspection. Use the work domain's source record.",409);
   // Opening the dispatch record must not erase hands-on custody already
   // recorded by the normal inspection workbench, or race account shutdown.
   const carry = custodySnapshot && task ? task : null;
@@ -720,7 +720,8 @@ async function syncInspectionTaskDispatch(
          paused_at = case when $10::boolean then $11 else paused_at end,
          pause_reason = case when $10::boolean then $12 else pause_reason end,
          revision = case when $13::boolean then revision + 1 else revision end
-     where id = $1`,
+     where id = $1 and exists (select 1 from dispatch_work_items d where d.inspection_task_id=$1
+       and d.task_domain='inspection' and lower(d.source_entity_id)=$1::uuid::text)`,
     [
       params.inspectionTaskId,
       params.warehouseId ?? null,

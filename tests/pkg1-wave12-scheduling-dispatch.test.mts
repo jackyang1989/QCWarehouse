@@ -782,10 +782,18 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   // Registration must inherit its current real operator and cannot create a second lease.
   const direct = await createReadyInspectionTask(customer,receiver);
   assert.equal((await pool.query("select 1 from dispatch_work_items where inspection_task_id=$1",[direct.taskId])).rowCount,0);
+  const qaRequest = {
+    warehouse_id:wh.id,task_domain:"qa_review",source_entity_id:`qa:${direct.taskId}`,required_role:"reviewer",
+  };
+  const wrongBefore = await admin.fetch("/staff/dispatch/work-items",
+    {...qaRequest,inspection_task_id:direct.taskId},"POST",409);
+  assert.equal(wrongBefore.error.code,"INSPECTION_CUSTODY_DOMAIN_MISMATCH");
+  const standaloneQa = await admin.fetch("/staff/dispatch/work-items", qaRequest,"POST",201);
+  assert.equal(standaloneQa.work_item.inspection_task_id,null);
   const startedDirect=await inspector1.fetch(`/staff/inspection-tasks/${direct.taskId}/start`,{revision:direct.taskRevision});
   assert.equal(startedDirect.state,"IN_PROGRESS");
   const wrongDomain = await admin.fetch("/staff/dispatch/work-items", {
-    warehouse_id:wh.id,task_domain:"qa_review",source_entity_id:`qa:${direct.taskId}`,inspection_task_id:direct.taskId,required_role:"reviewer",
+    ...qaRequest,source_entity_id:`qa-after:${direct.taskId}`,inspection_task_id:direct.taskId,
   },"POST",409);
   assert.equal(wrongDomain.error.code,"INSPECTION_CUSTODY_DOMAIN_MISMATCH");
   assert.equal((await pool.query("select 1 from dispatch_work_items where inspection_task_id=$1",[direct.taskId])).rowCount,0);
