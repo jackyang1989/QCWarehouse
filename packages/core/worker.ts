@@ -8,6 +8,7 @@ import { emitCommunicationEvent } from "./communications";
 import { cleanupStaleMediaUploads } from "./media";
 import { cleanupExpiredUnfinishedUploads, processMediaJob } from "./capture-evidence";
 import { processTranslationJob } from "./ai-translation-service";
+import { categoryLabelEntity } from "./category-label-source";
 import { executeReportRenderJobIsolated } from "./report-renderer";
 import { QUEUE_EXECUTION_POOLS, type QueuePoolName } from "./queue-contract";
 import { audit, guard, isDemo, lock, one, Problem, role, type Actor } from "./common";
@@ -25,9 +26,12 @@ import { workNextPrivacyExportFromPool } from "./privacy-closure";
 import { runScheduledMonitoringDispatch, runScheduledMonitoringSweep, runScheduledPeriodicOpsCheck } from "./monitoring-center";
 import {
   ALL_MANAGED_OUTBOX_EVENTS,
+  catalogDeliveryFields,
+  catalogDeliveryStatusSql,
   claimNextOutboxJobForPool,
   deferOutboxJobFenced,
   failOutboxJobFenced,
+  guardCatalogDeliveryReset,
   isGlobalMaintenancePaused,
   POOL_PRIORITY_ORDER,
   recordWorkerHeartbeat,
@@ -114,6 +118,8 @@ function eventDedupeKey(j: { id: string; type: string; payload: Record<string, u
   }
 }
 
+const activeLeaseSql = "lease_token is not null and coalesce(lease_expires_at > clock_timestamp(), false)";
+
 export async function failedJobs(db: DB, actor: Actor) {
   role(actor, "super_admin");
   const { rows } = await db.query<{
@@ -129,19 +135,22 @@ export async function failedJobs(db: DB, actor: Actor) {
     created_at: Date;
     payload: Record<string, unknown>;
     order_number: string | null;
+    lease_active: boolean;
+    catalog_status: string | null;
   }>(
-    `select j.id, j.type, j.pool, j.attempts, j.outcome_state, j.last_error, j.next_attempt_at,
-       j.lease_owner, j.lease_expires_at, j.created_at, j.payload,
+    `select e.id, e.type, e.pool, e.attempts, e.outcome_state, e.last_error, e.next_attempt_at,
+       e.lease_owner, e.lease_expires_at, e.created_at, e.payload,
+       (${activeLeaseSql}) lease_active, ${catalogDeliveryStatusSql} catalog_status,
        (select o.public_no from report_versions v join reports r on r.id=v.report_id join orders o on o.id=r.order_id
-         where v.id::text=j.payload->>'version_id' and j.type='report.render') order_number
-     from outbox_events j
-     where j.processed_at is null
-       and j.cancelled_at is null
-       and (j.attempts > 0 or j.outcome_state = 'unknown_outcome')
-       and j.type = any($1::text[])
-     order by (j.outcome_state = 'unknown_outcome') desc, j.attempts >= $2 desc, j.next_attempt_at, j.id
+         where v.id::text=e.payload->>'version_id' and e.type='report.render') order_number
+     from outbox_events e
+     where e.processed_at is null
+       and e.cancelled_at is null
+       and (e.attempts > 0 or e.outcome_state = 'unknown_outcome')
+       and e.type = any($2::text[])
+     order by (e.outcome_state = 'unknown_outcome') desc, e.attempts >= $3 desc, e.next_attempt_at, e.id
      limit 100`,
-    [ALL_MANAGED_OUTBOX_EVENTS, maxJobAttempts],
+    [categoryLabelEntity, ALL_MANAGED_OUTBOX_EVENTS, maxJobAttempts],
   );
   return {
     rows: rows.map((r) => {
@@ -158,10 +167,12 @@ export async function failedJobs(db: DB, actor: Actor) {
         next_attempt_at: r.next_attempt_at,
         lease_owner: r.lease_owner,
         lease_expires_at: r.lease_expires_at,
+        lease_active: r.lease_active,
         created_at: r.created_at,
         order_number: r.order_number,
         payload_summary: sanitized.summary,
         business_link: sanitized.business_link,
+        ...catalogDeliveryFields(r.catalog_status),
       };
     }),
     max_attempts: maxJobAttempts,
@@ -186,7 +197,9 @@ export async function retryFailedJob(
     cancelled_at: Date | null;
     outcome_state: string;
     last_error: string | null;
-  }>(db, "select id, type, attempts, processed_at, cancelled_at, outcome_state, last_error from outbox_events where id=$1 for update", [id]);
+    lease_active: boolean;
+  }>(db, `select id, type, attempts, processed_at, cancelled_at, outcome_state, last_error, (${activeLeaseSql}) lease_active
+           from outbox_events where id=$1 for update`, [id]);
 
   guard(!job.cancelled_at, "JOB_ALREADY_CANCELLED", "Cancelled jobs cannot be retried.", 409);
   guard(
@@ -200,6 +213,8 @@ export async function retryFailedJob(
     "JOB_NOT_RETRYABLE",
     "This job is already processed, pending, or requires a separate recovery procedure.",
   );
+  await guardCatalogDeliveryReset(db, job);
+  guard(!job.lease_active, "JOB_NOT_RETRYABLE", "The current worker still owns this job. Reload after its lease ends.", 409);
   guard(job.attempts === attempts, "VERSION_CONFLICT", "Reload the job queue and review the current failure.");
   await db.query(
     `update outbox_events
@@ -468,12 +483,25 @@ async function executeClaimedOutboxJob(claimed: ClaimedOutboxJob, workerId: stri
       }
       const durationMs = Math.max(0, Date.now() - startedMs);
       await transaction(async (db) => {
+        // The business receipt commits independently. Lock before rechecking
+        // wall time: a late catalog worker must leave acknowledgement to the
+        // next owner even when its old queue token has not yet been replaced.
         const res = await db.query(
-          `update outbox_events
-           set processed_at = now(), finished_at = now(), duration_ms = $3, last_error = null,
+          `with delivery as materialized (
+             select e.id, e.pool, e.lease_owner, e.lease_expires_at, e.payload->>'job_id' job_id,
+                    ${catalogDeliveryStatusSql} catalog_status
+             from outbox_events e
+             where e.id=$2 and e.type='ai.translate' and e.lease_token=$3
+               and e.processed_at is null and e.cancelled_at is null and e.outcome_state<>'unknown_outcome'
+             for update of e
+           )
+           update outbox_events e
+           set processed_at = now(), finished_at = now(), duration_ms = $4, last_error = null,
                lease_owner = null, lease_token = null, lease_expires_at = null
-           where id = $1 and lease_token = $2 and processed_at is null and cancelled_at is null`,
-          [claimed.id, claimed.lease_token, durationMs],
+           from delivery d where e.id=d.id and (d.catalog_status is null or (
+             d.catalog_status not in ('running','unknown_outcome') and d.pool='translation_batch'
+             and d.job_id=$5 and d.lease_owner=$6 and d.lease_expires_at>clock_timestamp()))`,
+          [categoryLabelEntity, claimed.id, claimed.lease_token, durationMs, claimed.payload?.job_id, workerId],
         );
         if (!res.rowCount) {
           throw new Problem("STALE_QUEUE_LEASE", "Worker lease expired or reclaimed before AI completion commit.", 409);

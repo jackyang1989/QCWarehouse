@@ -28,6 +28,7 @@ const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin
 const { handle } = await import("../packages/core/http");
 const { pool } = await import("../packages/db");
 const { workOnce, workPoolOnce } = await import("../packages/core/worker");
+const { claimNextOutboxJobForPool, failOutboxJobFenced } = await import("../packages/core/worker-runtime");
 const { processTranslationJob } = await import("../packages/core/ai-translation-service");
 const { registerTestAllowedAiEndpointOrigin } = await import("../packages/core/ai-adapter");
 const { resolvePortalRoute, canOpenStaffPage } = await import("../packages/core/portal-routes");
@@ -1715,7 +1716,7 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
   };
   const firstDelivery = async (jobId: string) => (await pool.query(
     `select id, attempts, outcome_state, last_error, processed_at, finished_at, cancelled_at,
-            lease_token, lease_owner, lease_expires_at
+            lease_token, lease_owner, lease_expires_at, next_attempt_at
        from outbox_events where type='ai.translate' and payload->>'job_id'=$1 order by id limit 1`, [jobId],
   )).rows[0];
   const expectOpsDelivery = async (eventId: string, jobId: string, outcome: string, status: string) => {
@@ -1729,13 +1730,13 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     assert.equal(row.lease_token, undefined);
     assert.equal(row.payload, undefined);
   };
-  const expectQuarantinedDelivery = async (jobId: string, code: string, fallback = false) => {
+  const expectQuarantinedDelivery = async (jobId: string, code: string, fallback = false, priorAttempts = 0) => {
     const event = await firstDelivery(jobId);
     assert.equal(event.outcome_state, "unknown_outcome");
     assert.equal(event.processed_at, null);
     assert.equal(event.cancelled_at, null);
     assert.ok(event.finished_at);
-    assert.equal(event.attempts, 1);
+    assert.equal(event.attempts, priorAttempts + 1);
     assert.equal(event.last_error, code);
     assert.equal(event.lease_owner, null);
     assert.equal(event.lease_token, null);
@@ -2135,12 +2136,49 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     }
   });
 
+  const priorFailure = async (jobId: string) => {
+    // Fail the actual outbox claim before any provider work and advance only
+    // its retry deadline, not the business job or the worker attempt count.
+    const claim = await claimNextOutboxJobForPool("translation_batch", "w20-prior");
+    assert.equal(claim?.payload.job_id, jobId);
+    assert.ok(claim);
+    const result = await failOutboxJobFenced(claim.id, claim.lease_token, claim.pool, "w20-prior", "W20_TRANSIENT", 1);
+    assert.equal(result.outcome, "retry_scheduled");
+    const due = await pool.query(`update outbox_events set next_attempt_at=clock_timestamp()-interval '1 second'
+      where id=$1 and attempts=1 and lease_token is null`, [claim.id]);
+    assert.equal(due.rowCount, 1);
+  };
+  const operatorRetries = (id: string) => [`/staff/admin/jobs/${id}/retry`, `/staff/admin/monitoring/jobs/${id}/safe-retry`];
+  const failedRow = async (id: string, jobId: string) => {
+    const failed = (await admin1.fetch("/staff/admin/jobs")).rows.find((r: { id: string }) => r.id === id);
+    assert.ok(failed);
+    assert.equal(failed.attempts, 1);
+    assert.equal(failed.outcome_state, "normal");
+    assert.deepEqual(failed.payload_summary, { job_id: jobId });
+    assert.equal(failed.lease_token, undefined);
+    assert.equal(failed.payload, undefined);
+    return failed;
+  };
+  const rejectOperatorRetries = async (jobId: string, code: string) => {
+    const before = await firstDelivery(jobId);
+    for (const path of operatorRetries(before.id)) {
+      const denied = await admin1.fetch(path, { attempts: 1, reason: "Verify W20 queue fence" }, "POST", 409);
+      assert.equal(denied.error.code, code);
+    }
+    assert.deepEqual(await firstDelivery(jobId), before);
+    const retried = await pool.query(`select 1 from worker_execution_audit_logs
+      where outbox_event_id=$1 and event_type='operator_retried'`, [before.id]);
+    assert.equal(retried.rowCount, 0);
+  };
+
   await suite.test("T11h: a lost queue lease cannot erase a real ambiguous receipt or deliver the next approved attempt", async () => {
-    for (const deferred of [false, true]) {
+    await reviewer.fetch("/staff/admin/jobs", undefined, "GET", 403);
+    for (const prior of [0, 1]) for (const deferred of [false, true]) {
       const draft = await tplAdmin.fetch(names, deferred
-        ? categoryInput("catalog-deferred-unknown", "宽松连帽风衣")
-        : categoryInput("catalog-expired-unknown", "落肩针织背心"));
+        ? categoryInput("catalog-deferred-unknown" + prior, prior ? "带帽长款风衣" : "宽松连帽风衣")
+        : categoryInput("catalog-expired-unknown" + prior, prior ? "羊毛开襟背心" : "落肩针织背心"));
       const jobId = (await labelsFor(draft.id))[0].ai_job_id;
+      if (prior) await priorFailure(jobId);
       const before = aiCallCount, backups = fallbackCalls;
       const run = (workerId: string) => workPoolOnce("translation_batch", { workerId });
       const retry = (status: number) =>
@@ -2154,6 +2192,13 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
         assert.equal(due.rowCount, 1);
         if (deferred) assert.equal(await run("w20-deferrer"), true);
         await admin1.fetch(`/staff/admin/jobs/${sent.id}/cancel`, {reason:"In-flight W20 attempt"}, "POST", 409);
+        if (prior && deferred) {
+          const listed = await failedRow(sent.id, jobId);
+          await rejectOperatorRetries(jobId, "UNKNOWN_OUTCOME_REQUIRES_RECONCILE");
+          assert.equal(listed.lease_active, false);
+          assert.equal(listed.translation_entity_type, entity);
+          assert.equal(listed.translation_status, "running");
+        }
       };
       breakResponse = "primary";
       try { await assert.rejects(run("w20-ambiguous"), { code: "STALE_QUEUE_LEASE" }); }
@@ -2163,8 +2208,15 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
       const pending = await firstDelivery(jobId);
       assert.equal(pending.processed_at, null);
       assert.equal(pending.outcome_state, "normal", "the expired owner cannot transition the queue");
-      assert.equal(pending.attempts, 0);
+      assert.equal(pending.attempts, prior);
       assert.equal((await jobReceipt(jobId)).status, "unknown_outcome");
+      if (prior) {
+        const listed = await failedRow(pending.id, jobId);
+        await rejectOperatorRetries(jobId, "UNKNOWN_OUTCOME_REQUIRES_RECONCILE");
+        assert.equal(listed.lease_active, false);
+        assert.equal(listed.translation_entity_type, entity);
+        assert.equal(listed.translation_status, "unknown_outcome");
+      }
       await expectPendingCharge(jobId, false, "AI_NETWORK_ERROR", null);
       await admin1.fetch(`/staff/admin/jobs/${pending.id}/cancel`, {reason:"Pending W20 receipt"}, "POST", 409);
       await retry(409);
@@ -2176,7 +2228,7 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
       }
       assert.equal(await run("w20-recover-unknown"), true);
       assert.equal(await run("w20-recover-unknown"), false);
-      const first = await expectQuarantinedDelivery(jobId, "AI_NETWORK_ERROR");
+      const first = await expectQuarantinedDelivery(jobId, "AI_NETWORK_ERROR", false, prior);
       assert.equal(aiCallCount, before + 1);
       assert.equal((await jobReceipt(jobId)).provider_calls, 1);
       await retry(200);
@@ -2189,6 +2241,62 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
       assert.equal(aiCallCount, before + 2);
       assert.equal(fallbackCalls, backups);
     }
+  });
+
+  await suite.test("T11i: an expired queue owner cannot acknowledge a valid category receipt (controlled clock)", async () => {
+    const draft = await tplAdmin.fetch(names, categoryInput("catalog-expired-success", "可拆卸羽绒内胆"));
+    const jobId = (await labelsFor(draft.id))[0].ai_job_id;
+    const event = await firstDelivery(jobId);
+    const before = aiCallCount;
+    duringCatalogCall = async () => {
+      const due = await pool.query(`update outbox_events set lease_expires_at=clock_timestamp()-interval '1 second'
+        where id=$1 and lease_owner='w20-expired-success' and processed_at is null`, [event.id]);
+      assert.equal(due.rowCount, 1);
+    };
+    const run = (workerId: string) => workPoolOnce("translation_batch", { workerId });
+    const [expired] = await Promise.allSettled([run("w20-expired-success")]);
+    assert.ifError(callbackError);
+    assert.equal(duringCatalogCall, undefined);
+    const receipt = await jobReceipt(jobId);
+    assert.equal(receipt.status, "succeeded");
+    assert.equal(receipt.provider_calls, 1);
+    assert.equal(receipt.calls, 1);
+    assert.equal((await firstDelivery(jobId)).processed_at, null);
+    assert.equal(expired.status, "rejected");
+    assert.equal(expired.reason.code, "STALE_QUEUE_LEASE");
+    assert.equal(await run("w20-ack-success"), true);
+    assert.equal(await run("w20-ack-success"), false);
+    assert.ok((await firstDelivery(jobId)).processed_at);
+    assert.deepEqual(await jobReceipt(jobId), receipt);
+    assert.equal(aiCallCount, before + 1);
+    const log = await pool.query(`select worker_id from worker_execution_audit_logs
+      where outbox_event_id=$1 and event_type='completed'`, [event.id]);
+    assert.deepEqual(log.rows, [{ worker_id: "w20-ack-success" }]);
+  });
+
+  await suite.test("T11j: generic recovery respects a live lease without treating other translations as catalog work", async () => {
+    const entityId = randomUUID();
+    const before = aiCallCount;
+    await tplAdmin.fetch(actions + "/request", {
+      mode: "whole_form", purpose_code: "KNOWLEDGE_TRANSLATION_DRAFT", entity_type: "inspection_template",
+      entity_id: entityId, fields: [{ field_key: "description", source_text: "下摆拉链张开后量取总长", source_revision: 1 }],
+    });
+    const jobId = (await pool.query("select id from ai_translation_jobs where entity_id=$1", [entityId])).rows[0].id;
+    await priorFailure(jobId);
+    const claim = await claimNextOutboxJobForPool("translation_batch", "w20-normal");
+    assert.ok(claim && claim.payload.job_id === jobId);
+    const listed = await failedRow(claim.id, jobId);
+    await rejectOperatorRetries(jobId, "JOB_NOT_RETRYABLE");
+    assert.equal(listed.lease_active, true);
+    assert.equal(listed.translation_entity_type, undefined);
+    assert.equal(listed.translation_status, undefined);
+    const released = await failOutboxJobFenced(claim.id, claim.lease_token, claim.pool, "w20-normal", "W20_TRANSIENT", 1);
+    assert.equal(released.outcome, "retry_scheduled");
+    const res = await admin1.fetch(operatorRetries(claim.id)[1], { attempts: 2, reason: "Retry after release" });
+    assert.equal(res.state, "pending");
+    assert.equal(await workPoolOnce("translation_batch", { workerId: "w20-retry-normal" }), true);
+    assert.equal(aiCallCount, before + 1);
+    assert.ok((await firstDelivery(jobId)).processed_at);
   });
 
   await suite.test("T12: retaining general translation access after catalog role loss and retiring the prompt both fail closed",async()=>{

@@ -717,11 +717,15 @@ export async function runScheduledJobCheckpoints(
 // The envelope references a logical job. Use the same authoritative subtype
 // for operator controls and writes, without exposing draft content or relying
 // on an untrusted payload flag. A malformed id must not break the overview.
-const catalogDeliveryStatusSql = `(
+export const catalogDeliveryStatusSql = `(
   select j.status from ai_translation_jobs j where j.entity_type=$1
     and j.id=case when e.type='ai.translate' and pg_input_is_valid(e.payload->>'job_id','uuid')
       then (e.payload->>'job_id')::uuid end
 )`;
+
+export function catalogDeliveryFields(status: string | null) {
+  return status ? { translation_entity_type: categoryLabelEntity, translation_status: status } : {};
+}
 
 export async function getWorkerOperationsOverview(db: DB, actor: Actor) {
   role(actor, "super_admin");
@@ -848,7 +852,7 @@ export async function getWorkerOperationsOverview(db: DB, actor: Actor) {
         created_at: r.created_at,
         payload_summary: sanitized.summary,
         business_link: sanitized.business_link,
-        ...(r.catalog_status ? { translation_entity_type: categoryLabelEntity, translation_status: r.catalog_status } : {}),
+        ...catalogDeliveryFields(r.catalog_status),
       };
     }),
     recent_audit_logs: auditRes.rows,
@@ -864,6 +868,14 @@ async function catalogDeliveryStatus(db: DB, job: { type: string; id: string }) 
     [categoryLabelEntity, job.id],
   );
   return result.rows[0]?.status ?? null;
+}
+
+// An expired or deferred outer delivery can coexist with a live or
+// unverified business attempt. Neither operator action may bypass that fence.
+export async function guardCatalogDeliveryReset(db: DB, job: { type: string; id: string }) {
+  const status = await catalogDeliveryStatus(db, job);
+  guard(status !== "running" && status !== "unknown_outcome",
+    "UNKNOWN_OUTCOME_REQUIRES_RECONCILE", "An in-flight or unverified catalog delivery cannot be cancelled or retried.", 409);
 }
 
 export async function cancelOutboxJob(
@@ -893,9 +905,7 @@ export async function cancelOutboxJob(
     "External outcome is unknown; reconcile the external status instead of blind cancellation.",
     409,
   );
-  const catalogStatus = await catalogDeliveryStatus(db, job);
-  guard(catalogStatus !== "running" && catalogStatus !== "unknown_outcome",
-    "UNKNOWN_OUTCOME_REQUIRES_RECONCILE", "An in-flight or unverified catalog delivery cannot be cancelled.", 409);
+  await guardCatalogDeliveryReset(db, job);
   if (expectedAttempts !== undefined) {
     guard(job.attempts === expectedAttempts, "VERSION_CONFLICT", "Reload the job queue before cancelling.", 409);
   }
