@@ -1891,6 +1891,8 @@ async function executeHandoverCartonByScan(
     pickup_authorization_code: parsed.pickup_authorization_code ?? null,
     pickup_person_name: parsed.pickup_person_name ?? null,
   });
+  const { noteSecondaryRefundHandover } = await import("./unified-receivables");
+  await noteSecondaryRefundHandover(db, actor, job.org_id, shipment.id);
   await event(db, "shipment.handed_over", {
     shipment_id: shipment.id,
     tracking_id: tracker.id,

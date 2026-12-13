@@ -3,7 +3,7 @@ import { paypalReference, reservePaypalReference } from "./paypal-receipt";
 import { z } from "zod";
 import { transaction, type DB } from "../db";
 import { appOrigin, requireCustomerActive, requireStaffMfa } from "./auth";
-import { Problem, audit, code, event, guard, idempotent, isDemo, lock, one, organization, uuid, type Actor } from "./common";
+import { Problem, audit, code, event, guard, hash, idempotent, isDemo, lock, one, organization, uuid, type Actor } from "./common";
 import { seal, unseal } from "./crypto";
 import { stripeCheckoutMode, stripeSettingsFromDb } from "./integrations";
 import { acceptStripeDisputeTransition, isProviderDisputeClosed } from "./payments";
@@ -118,6 +118,7 @@ export const decideBillingRefundSchema = z.object({
   decision: z.enum(["approve", "reject", "retry_original"]),
   revision: z.number().int().min(1),
   reason: z.string().trim().min(3).max(500),
+  handover_review_token: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 
 export const openDisputeSchema = z.object({
@@ -2196,6 +2197,148 @@ export async function verifySecondaryPaypalManualPayment(
 
 // ---------- 3. Original-Merchant Refunds, Disputes & Physical Custody Risk Flag ----------
 
+// Refund risk follows the refunded cents, not all payments on the same bill.
+// A shipment_item is created at pack time on the legacy route, so the actual
+// handover (shipped_at + operator) is essential. A returned item can travel again.
+type RefundHandoverFact = {
+  refund_id: string | null;
+  obligation_id: string;
+  obligation_no: string;
+  allocated_cents: number;
+  item_id: string | null;
+  shipment_id: string | null;
+  handed_at: string | null;
+  recorded_after_request: boolean;
+  evidence: "handed" | "pending" | "legacy" | "unknown";
+};
+
+type ReviewableRefund = {
+  id: string;
+  revision: number;
+  physical_custody_already_handed_over: boolean;
+  requires_manual_risk_review: boolean;
+};
+
+async function refundHandoverFacts(db: DB, scope:
+  | { paymentIntentId: string; obligationIds: string[] }
+  | { refundIds: string[] }
+  | { orgId: string; shipmentId: string },
+) {
+  if (("refundIds" in scope && !scope.refundIds.length) ||
+      ("obligationIds" in scope && !scope.obligationIds.length)) return [];
+  const targets = "paymentIntentId" in scope
+    ? `SELECT NULL::uuid AS refund_id, NULL::timestamptz AS requested_at, a.org_id, a.obligation_id, a.allocated_cents
+       FROM billing_payment_allocations a
+       WHERE a.payment_intent_id=$1 AND a.obligation_id=ANY($2::uuid[])`
+    : `SELECT r.id AS refund_id, r.created_at AS requested_at, a.org_id, a.obligation_id, ra.allocated_cents
+       FROM billing_refunds r
+       JOIN billing_refund_allocations ra ON ra.refund_id=r.id AND ra.org_id=r.org_id
+       JOIN billing_payment_allocations a ON a.org_id=r.org_id AND a.payment_intent_id=r.payment_intent_id
+         AND a.obligation_id=ra.obligation_id AND a.statement_id=r.statement_id
+       WHERE r.state='requested' AND ${"shipmentId" in scope ? "r.org_id=$1" : "r.id=ANY($1::uuid[])"}`;
+  const args = "paymentIntentId" in scope ? [scope.paymentIntentId, scope.obligationIds]
+    : "shipmentId" in scope ? [scope.orgId, scope.shipmentId] : [scope.refundIds];
+  const statesArg = args.push([...HANDED_OVER_CUSTODY_STATES]);
+
+  // An explicit batch survives charges posted after dispatch. An item-only
+  // charge belongs to the physical cycle between two verified item returns.
+  // The operator may post it either before or after this cycle's shipment.
+  return (await db.query<RefundHandoverFact>(
+    `WITH target AS (${targets})
+     SELECT t.refund_id,t.obligation_id,t.allocated_cents,o.obligation_no,i.item_id,h.shipment_id,h.handed_at,
+       coalesce(h.recorded_at>t.requested_at,false) AS recorded_after_request,
+       CASE WHEN h.shipment_id IS NOT NULL THEN 'handed'
+         WHEN i.custody_state=ANY($${statesArg}::text[]) AND NOT EXISTS (
+           SELECT 1 FROM shipment_items si JOIN shipments s ON s.id=si.shipment_id
+           WHERE si.item_id=i.item_id AND s.shipped_at IS NOT NULL) THEN 'legacy'
+         WHEN NOT i.released AND i.custody_state IN ('stored','received') THEN 'pending'
+         ELSE 'unknown' END AS evidence
+     FROM target t JOIN receivable_obligations o ON o.id=t.obligation_id AND o.org_id=t.org_id
+     LEFT JOIN LATERAL (
+       SELECT w.id AS item_id,w.custody_state,false AS released
+       FROM warehouse_items w
+       WHERE o.dispatch_batch_id IS NULL AND w.id=o.warehouse_item_id AND w.org_id=o.org_id
+       UNION ALL
+       SELECT bi.item_id,w.custody_state,bi.released_at IS NOT NULL
+       FROM dispatch_batch_items bi
+       JOIN warehouse_items w ON w.id=bi.item_id AND w.org_id=bi.org_id
+       JOIN disposition_requests d ON d.id=bi.disposition_id AND d.item_id=bi.item_id AND d.org_id=bi.org_id
+       WHERE bi.batch_id=o.dispatch_batch_id AND bi.org_id=o.org_id AND d.state<>'cancelled'
+         AND (o.warehouse_item_id IS NULL OR o.warehouse_item_id=bi.item_id)
+     ) i ON true
+     LEFT JOIN LATERAL (
+       SELECT s.id AS shipment_id,
+         to_char(s.shipped_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS handed_at,
+         coalesce((SELECT max(e.at) FROM audit_events e WHERE e.entity_type='shipments'
+           AND e.entity_id=s.id AND e.action='handover'),s.shipped_at) AS recorded_at
+       FROM shipment_items si
+       JOIN shipments s ON s.batch_id=si.batch_id AND s.id=si.shipment_id
+       JOIN dispatch_batches b ON b.id=si.batch_id AND b.org_id=o.org_id
+       WHERE si.item_id=i.item_id AND s.state<>'packed' AND s.shipped_at IS NOT NULL AND s.handed_by IS NOT NULL
+         AND (o.dispatch_batch_id=si.batch_id OR (o.dispatch_batch_id IS NULL AND NOT EXISTS (
+           SELECT 1 FROM shipment_return_items rr
+           JOIN shipment_items prior ON prior.shipment_id=rr.shipment_id AND prior.item_id=rr.item_id
+           JOIN dispatch_batches rb ON rb.id=prior.batch_id AND rb.org_id=o.org_id
+           WHERE rr.item_id=si.item_id AND (
+             (rr.shipment_id=s.id AND rr.received_at<=o.created_at) OR
+             (rr.shipment_id<>s.id AND rr.received_at>o.created_at AND rr.received_at<=s.shipped_at)))))
+     ) h ON true
+     ${"shipmentId" in scope ? "WHERE h.shipment_id=$2" : ""}
+     ORDER BY t.refund_id,t.obligation_id,i.item_id,h.shipment_id`, args,
+  )).rows;
+}
+
+function hasHandoverRisk(facts: RefundHandoverFact[]) {
+  return facts.some(f => f.evidence === "handed" || f.evidence === "legacy");
+}
+
+// Both dispatch writers already hold org:<id>. One real parcel can touch
+// multiple lines of one request: invalidate its revision just once.
+export async function noteSecondaryRefundHandover(db: DB, actor: Actor, orgId: string, shipmentId: string) {
+  const facts = await refundHandoverFacts(db, { orgId, shipmentId });
+  for (const id of new Set(facts.map(f => f.refund_id))) {
+    if (!id) continue;
+    const changed = (await db.query<{ revision: number }>(
+      `UPDATE billing_refunds r SET physical_custody_already_handed_over=true,requires_manual_risk_review=true,
+         revision=revision+1,updated_at=now()
+       WHERE r.id=$1 AND r.org_id=$2 AND r.state='requested' AND NOT EXISTS (
+         SELECT 1 FROM audit_events e WHERE e.entity_id=r.id AND e.entity_type='billing_refund'
+           AND e.action='secondary_refund_handover' AND e.after->>'shipment_id'=$3)
+       RETURNING revision`, [id, orgId, shipmentId],
+    )).rows[0];
+    if (changed) await audit(db, actor, "secondary_refund_handover", "billing_refund", id, {
+      shipment_id: shipmentId, revision: changed.revision,
+      obligation_ids: [...new Set(facts.filter(f => f.refund_id === id).map(f => f.obligation_id))],
+    });
+  }
+}
+
+function handoverReview(r: ReviewableRefund, facts: RefundHandoverFact[], actor: Actor) {
+  const flagged = r.requires_manual_risk_review || r.physical_custody_already_handed_over || hasHandoverRisk(facts);
+  // Older pending rows may have missed the handover event entirely. Never
+  // mutate a GET, or update then throw inside a transaction that will roll back.
+  const changed = flagged && (!r.requires_manual_risk_review || !r.physical_custody_already_handed_over ||
+    r.revision > 1 || facts.some(f => f.recorded_after_request));
+  const handed = facts.filter(f => f.evidence === "handed");
+  const pending = facts.filter(f => f.evidence === "pending");
+  const unknown = facts.some(f => f.evidence === "unknown" || f.evidence === "legacy") || (flagged && !handed.length);
+  // Charges can overlap the same parcel and several items can share it. Never
+  // present the number of allocation joins as a number of dispatched parcels.
+  const summary = {
+    charges: [...new Map(facts.map(f => [f.obligation_id, {
+      obligation_no: f.obligation_no, amount_cents: f.allocated_cents,
+    }])).values()],
+    coverage: unknown ? "unknown" : !facts.length ? "unallocated" : !handed.length ? "pending" :
+      pending.length ? "partial" : "handed",
+    shipment_count: unknown && !handed.length ? null : new Set(handed.map(f => f.shipment_id)).size,
+    handed_item_count: unknown && !handed.length ? null : new Set(handed.map(f => f.item_id)).size,
+    pending_item_count: unknown ? null : new Set(pending.map(f => f.item_id)).size,
+    latest_handover_at: handed.map(f => f.handed_at).sort().at(-1) ?? null,
+  };
+  const token = flagged ? hash(canonicalJson({ refund: r.id, revision: r.revision, reviewer: actor.id, facts, summary })) : null;
+  return { flagged, changed, token, summary };
+}
+
 export async function requestSecondaryBillingRefund(
   db: DB,
   actor: Actor,
@@ -2255,11 +2398,9 @@ async function reserveSecondaryRefund(
     await db.query<{
       obligation_id: string;
       allocated_cents: number;
-      warehouse_item_id: string | null;
-      custody_state: string | null;
       already_refunded_cents: number;
     }>(
-      `SELECT bpa.obligation_id, bpa.allocated_cents, o.warehouse_item_id, w.custody_state,
+      `SELECT bpa.obligation_id, bpa.allocated_cents,
               COALESCE((
                 SELECT SUM(bra.allocated_cents)::int
                 FROM billing_refund_allocations bra
@@ -2267,32 +2408,11 @@ async function reserveSecondaryRefund(
                 WHERE bra.obligation_id = bpa.obligation_id AND br.state IN ('requested','approved','succeeded')
               ), 0) AS already_refunded_cents
        FROM billing_payment_allocations bpa
-       JOIN receivable_obligations o ON o.id = bpa.obligation_id
-       LEFT JOIN warehouse_items w ON w.id = o.warehouse_item_id
        WHERE bpa.payment_intent_id = $1
        ORDER BY bpa.created_at ASC, bpa.obligation_id ASC`,
       [intent.id],
     )
   ).rows;
-
-  const custodyInfo = await resolveObligationCustodyAndOrders(
-    db,
-    allocs.map((a) => a.obligation_id),
-  );
-  const physicalCustodyAlreadyHandedOver = custodyInfo.anyHandedOver;
-
-  const checkRes = assertOriginalMerchantRefund({
-    payment: {
-      id: intent.id,
-      merchantInstanceId: intent.merchant_instance_id,
-      paidCents: intent.amount_cents,
-      refundedCents: refTotals.succeeded_cents,
-      pendingRefundCents: refTotals.pending_cents,
-    },
-    targetMerchantInstanceId: input.target_merchant_instance_id ?? intent.merchant_instance_id,
-    requestedRefundCents: input.amount_cents,
-    physicalCustodyAlreadyHandedOver,
-  });
 
   // Resolve exact per-obligation refund allocations (never allocate more than paid - prior refunded/pending)
   const resolvedAllocations: Array<{ obligation_id: string; amount_cents: number }> = [];
@@ -2330,6 +2450,22 @@ async function reserveSecondaryRefund(
     }
     guard(left === 0, "REFUND_EXCEEDS_PAID", "Insufficient refundable obligation allocations.", 409);
   }
+
+  const physicalCustodyAlreadyHandedOver = hasHandoverRisk(await refundHandoverFacts(db, {
+    paymentIntentId: intent.id, obligationIds: resolvedAllocations.map(a => a.obligation_id),
+  }));
+  const checkRes = assertOriginalMerchantRefund({
+    payment: {
+      id: intent.id,
+      merchantInstanceId: intent.merchant_instance_id,
+      paidCents: intent.amount_cents,
+      refundedCents: refTotals.succeeded_cents,
+      pendingRefundCents: refTotals.pending_cents,
+    },
+    targetMerchantInstanceId: input.target_merchant_instance_id ?? intent.merchant_instance_id,
+    requestedRefundCents: input.amount_cents,
+    physicalCustodyAlreadyHandedOver,
+  });
 
   const refundId = uuid();
   const refundRow = await one(
@@ -2679,6 +2815,8 @@ export async function approveOrRejectSecondaryBillingRefund(
     state: string;
     requested_by: string | null;
     revision: number;
+    physical_custody_already_handed_over: boolean;
+    requires_manual_risk_review: boolean;
     can_retry_original: boolean;
     legal_entity_id: string;
     intent_environment: string;
@@ -2708,6 +2846,12 @@ export async function approveOrRejectSecondaryBillingRefund(
     );
     await audit(db, actor, "reject_secondary_billing_refund", "billing_refund", r.id, { reason: input.reason });
     return rejected;
+  }
+
+  const review = resume ? null : handoverReview(r, await refundHandoverFacts(db, { refundIds: [r.id] }), actor);
+  if (review && (review.changed || input.handover_review_token !== undefined)) {
+    guard(review.token && input.handover_review_token === review.token, "VERSION_CONFLICT",
+      "Handover evidence changed. Reload the refund and review the current dispatch risk before approval.", 409);
   }
 
   const intent = await one<{ amount_cents: number; state: string; discrepant_checkout_id: string | null }>(
@@ -2746,9 +2890,11 @@ export async function approveOrRejectSecondaryBillingRefund(
     `UPDATE billing_refunds SET manual_followup_required=false,manual_followup_reason=null,
        revision=revision+1,updated_at=now() WHERE id=$1 RETURNING *`, [r.id]) : await one(
     db,
-    `UPDATE billing_refunds SET state = 'approved', approved_by = $2, revision = revision + 1, updated_at = now()
+    `UPDATE billing_refunds SET state = 'approved', approved_by = $2, revision = revision + 1, updated_at = now(),
+       physical_custody_already_handed_over=physical_custody_already_handed_over OR $3,
+       requires_manual_risk_review=requires_manual_risk_review OR $3
      WHERE id = $1 RETURNING *`,
-    [r.id, actor.id],
+    [r.id, actor.id, review!.flagged],
   );
   await db.query(
     `INSERT INTO outbox_events (type, payload) VALUES ('billing.refund_execute', $1::jsonb)`,
@@ -2757,6 +2903,9 @@ export async function approveOrRejectSecondaryBillingRefund(
   await audit(db, actor, resume ? "resume_secondary_billing_refund" : "approve_secondary_billing_refund", "billing_refund", r.id, {
     merchant_instance_id: r.merchant_instance_id,
     reason: input.reason, revision: approved.revision,
+    ...(review?.flagged ? { requires_manual_risk_review: true, reviewed_revision: r.revision,
+      handover_summary: review.summary,
+      handover_evidence_confirmed: input.handover_review_token === review.token } : {}),
   });
   const allocObs = (
     await db.query<{ obligation_id: string }>(
@@ -3682,6 +3831,18 @@ export async function listStaffSecondaryRefundsAndDisputes(db: DB, actor: Actor,
          (r.state='requested' OR r.manual_followup_required) DESC, r.created_at DESC LIMIT 150`, [actor.id],
     )
   ).rows;
+  const pendingReview = refunds.filter(r => r.state === "requested");
+  const handovers = await refundHandoverFacts(db, { refundIds: pendingReview.map(r => r.id) });
+  for (const row of pendingReview) {
+    const review = handoverReview(row, handovers.filter(f => f.refund_id === row.id), actor);
+    row.handover_summary = review.summary;
+    if (!review.flagged) continue;
+    row.requires_manual_risk_review = true;
+    row.physical_custody_already_handed_over = true;
+    if (access.permissions.includes("finance.refund_approve") && !row.is_requester) {
+      row.handover_review_token = review.token;
+    }
+  }
   const disputes = (
     await db.query(
       `SELECT d.*, m.instance_code, s.statement_no

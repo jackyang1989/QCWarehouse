@@ -989,6 +989,13 @@ test("T65-4: Partial handover flags dispute/refund manual risk review, blocks al
   );
   assert.equal(refReq.body.refund.physical_custody_already_handed_over, true);
   assert.equal(refReq.body.refund.requires_manual_risk_review, true);
+  // This historical fixture records terminal custody but no genuine shipment
+  // time or parcel. Preserve its warning without inventing that evidence.
+  const historical = (await superAdmin.client.fetch("/staff/billing/refunds")).body.refunds
+    .find((r: { id: string }) => r.id === refReq.body.refund.id);
+  assert.equal(historical.handover_summary.coverage, "unknown");
+  assert.equal(historical.handover_summary.shipment_count, null);
+  assert.equal(historical.handover_summary.latest_handover_at, null);
 
   await superAdmin.client.fetch(
     `/staff/billing/refunds/${refReq.body.refund.id}/decision`,
@@ -1553,4 +1560,55 @@ test("T65-15: an unallocated historical waiver cannot net against a later charge
   assert.equal(actual.accrued_gross_cents,25);
   assert.equal((await pool.query("SELECT 1 FROM receivable_obligations WHERE storage_clock_id=$1",[c.id])).rowCount,1);
   assert.equal((await pool.query("SELECT 1 FROM outbound_carton_dispatches WHERE job_id=$1",[packed.jobId])).rowCount,0);
+});
+
+test("T65-16: a packed direct shipment is not a handover; dispatch invalidates a pending item refund exactly once", async () => {
+  const f = await legacyCheckoutFixture(false);
+  await custA.client.fetch(`/checkout/demo/${f.attempt}`, {});
+  const sh = (await f.pack()).body;
+  const ob = (await superAdmin.client.fetch("/staff/billing/obligations", {
+    org_id: custA.orgId, purpose: "scope_addition", amount_cents: 125, warehouse_item_id: f.item,
+    description_en: "Additional check for this parcel", description_zh: "此件追加检查",
+  }, "POST", 201)).body;
+  const st = (await custA.client.fetch("/me/billing/statements", { obligation_ids: [ob.id] }, "POST", 201)).body.statement;
+  const co = (await custA.client.fetch(`/me/billing/statements/${st.id}/checkout`, { provider: "stripe" })).body;
+  await deliverStripeBillingWebhook(co.intent.id, st.total_cents);
+  const request = (await financeStaff.client.fetch(`/staff/billing/intents/${co.intent.id}/refunds`, {
+    amount_cents: 25, reason: "Review extra inspection service on this item",
+  }, "POST", 201)).body.refund;
+  assert.equal(request.requires_manual_risk_review, false);
+  assert.equal(request.revision, 1);
+  const review = async () => (await superAdmin.client.fetch("/staff/billing/refunds")).body.refunds
+    .find((r: { id: string }) => r.id === request.id);
+  const packed = await review();
+  assert.equal(packed.handover_summary.coverage, "pending");
+  assert.equal(packed.handover_summary.shipment_count, 0);
+  assert.equal(packed.handover_summary.pending_item_count, 1);
+  const path = `/staff/shipments/${sh.shipment_id}/handover`;
+  const key = randomUUID();
+  const scan = { revision: sh.revision, item_ids: [f.item], carrier_code: "yto", tracking_no: "YTO650000123516",
+    evidence_ids: [f.evidence], handed_at: new Date().toISOString() };
+  await whAdmin1.client.fetch(path, scan, "POST", 200, key);
+  await whAdmin1.client.fetch(path, scan, "POST", 200, key);
+  const refreshed = (await pool.query(
+    `SELECT revision,requires_manual_risk_review,physical_custody_already_handed_over,
+       (SELECT count(*)::int FROM audit_events e WHERE e.action='secondary_refund_handover' AND e.entity_id=r.id
+          AND e.after->>'shipment_id'=$2) AS audits
+       FROM billing_refunds r WHERE r.id=$1`, [request.id, sh.shipment_id])).rows[0];
+  assert.deepEqual(refreshed, { revision: 2, requires_manual_risk_review: true, physical_custody_already_handed_over: true, audits: 1 });
+  const actual = await review();
+  assert.deepEqual(actual.handover_summary.charges, [{ obligation_no: ob.obligation_no, amount_cents: 25 }]);
+  assert.equal(actual.handover_summary.coverage, "handed");
+  assert.equal(actual.handover_summary.shipment_count, 1);
+  assert.equal(actual.handover_summary.handed_item_count, 1);
+  assert.equal(actual.handover_summary.pending_item_count, 0);
+  assert.equal(Date.parse(actual.handover_summary.latest_handover_at), Date.parse(scan.handed_at));
+  const decision = `/staff/billing/refunds/${request.id}/decision`;
+  const stale = await superAdmin.client.fetch(decision, { decision: "approve", revision: 1, reason: "Previously reviewed" }, "POST", 409);
+  assert.equal(stale.body.error.code, "VERSION_CONFLICT");
+  const reject = await superAdmin.client.fetch(decision, { decision: "reject", revision: 2, reason: "Charge confirmed at handover" });
+  assert.equal(reject.body.state, "rejected");
+  assert.equal((await pool.query("SELECT 1 FROM outbox_events WHERE type='billing.refund_execute' AND payload->>'billing_refund_id'=$1",
+    [request.id])).rowCount, 0);
+  assert.equal((await pool.query("SELECT custody_state FROM warehouse_items WHERE id=$1", [f.item])).rows[0].custody_state, "outbound");
 });

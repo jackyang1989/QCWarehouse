@@ -30,6 +30,10 @@ const manualStates: BillingLabels = {
   receipt_recorded: ["待独立复核", "Awaiting independent review"], underpaid: ["少收待核", "Short payment"],
   overpaid: ["多收待核", "Overpayment"], discrepancy_flagged: ["差异未解决", "Unresolved discrepancy"],
 };
+const handoverCoverage: BillingLabels = {
+  pending: ["尚未交接", "Not handed over"], partial: ["部分已交接", "Partially handed over"],
+  handed: ["全部已交接", "All handed over"], unknown: ["交接范围待核", "Handover scope unverified"],
+};
 const refundStates: BillingLabels = {
   requested: ["待独立审批", "Awaiting review"], approved: ["已批待渠道退款", "Approved, awaiting provider"],
   succeeded: ["退款成功", "Refunded"], failed: ["退款失败", "Refund failed"], rejected: ["已驳回", "Rejected"],
@@ -508,24 +512,62 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
               rows={[
                 ...refunds.map((r) => [
                   <div key="ref"><strong>{r.statement_no}</strong><br/>{r.customer}
-                    <br/><small>{r.source === "provider_dashboard" ? label("渠道发起", "Provider initiated") : r.reason}</small></div>,
+                    <br/><small>{r.source === "provider_dashboard" ? label("渠道发起", "Provider initiated") : r.reason}</small>
+                    {r.state === "requested" && <div className="small" style={{ overflowWrap: "anywhere" }}>
+                      {label("退款申请", "Refund request")}: {r.id}
+                    </div>}
+                  </div>,
                   <span key="m" className="code">{r.instance_code}</span>,
                   `${r.currency} ${(Number(r.amount_cents) / 100).toFixed(2)}`,
                   <Tag key="st" tone={r.state === "succeeded" ? "green" : r.state === "rejected" ? "red" : "yellow"}>{display(refundStates, r.state)}</Tag>,
-                  r.requires_manual_risk_review ? label("实物已出库：人工风险复核", "Already dispatched: manual risk review required") : r.reconciliation_reason ? label("未分配款", "Unapplied payment") : label("未标记交接风险", "No handover risk flagged"),
+                  <div key="risk">
+                    {r.requires_manual_risk_review
+                      ? <strong>{label("交接风险须人工复核", "Dispatch risk requires review")}</strong>
+                      : r.reconciliation_reason ? label("未分配款", "Unapplied payment") : label("未标记交接风险", "No handover risk flagged")}
+                    {r.handover_summary && r.handover_summary.coverage !== "unallocated" && <>
+                      <div>{display(handoverCoverage, r.handover_summary.coverage)}</div>
+                      {r.handover_summary.shipment_count != null && <div className="small">{label(
+                        `已交 ${r.handover_summary.shipment_count} 箱，${r.handover_summary.handed_item_count} 件`,
+                        `Handed over: ${r.handover_summary.shipment_count} parcel(s), ${r.handover_summary.handed_item_count} item(s)`,
+                      )}</div>}
+                      <div className="small">{label("未交件数", "Items awaiting handover")}: {r.handover_summary.pending_item_count ?? label("待核", "Unverified")}</div>
+                      {r.requires_manual_risk_review && <div className="small">{label("最近交接", "Last handover")}: {r.handover_summary.latest_handover_at
+                        ? new Date(r.handover_summary.latest_handover_at).toLocaleString(locale) : label("待核", "Unverified")}</div>}
+                      {r.handover_summary.charges.length > 0 && <details>
+                        <summary>{label("退款分摊", "Refund allocations")} ({r.handover_summary.charges.length})</summary>
+                        {r.handover_summary.charges.map((charge: Row) => <div key={charge.obligation_no} className="small">
+                          {charge.obligation_no} · {r.currency} {(charge.amount_cents / 100).toFixed(2)}
+                        </div>)}
+                      </details>}
+                    </>}
+                  </div>,
                   r.state === "requested" && rfLoad.data?.can_approve_refund && !r.is_requester ?
-                    <details key={r.id}>
+                    <details key={`${r.id}:${r.revision}:${r.handover_review_token ?? ""}`}>
                       <summary>{label("独立复核", "Review")}</summary>
-                      <Form idempotent label={label("确认决定", "Confirm decision")} run={async (data, key) => {
-                        await request(`/staff/billing/refunds/${r.id}/decision`, "POST", {
-                          decision: data.get("decision"), revision: r.revision, reason: String(data.get("reason")).trim(),
-                        }, key);
+                      <Form idempotent disabled={rfLoad.refreshing} label={label("确认决定", "Confirm decision")} run={async (data, key) => {
+                        const confirmed = data.get("decision") === "approve_handover";
+                        try {
+                          await request(`/staff/billing/refunds/${r.id}/decision`, "POST", {
+                            decision: confirmed ? "approve" : data.get("decision"),
+                            revision: r.revision, reason: String(data.get("reason")).trim(),
+                            ...(confirmed ? { handover_review_token: r.handover_review_token } : {}),
+                          }, key);
+                        } catch (error) {
+                          if (!(error instanceof RequestError) || error.code !== "VERSION_CONFLICT") throw error;
+                          setFeedback({ source: "refunds", error: label("退款或交接记录已更新。请核对最新出库风险后重新决定。",
+                            "Refund or handover details changed. Review the latest dispatch risk before deciding again.") });
+                          reloadRefunds();
+                          return;
+                        }
                         setFeedback({ source: "refunds", status: label("复核决定已保存。批准的退款须等待渠道确认。", "Decision saved. Approved refunds await provider confirmation.") });
                         reloadAll();
                       }}>
                         <label>{label("复核决定", "Decision")}<select name="decision" defaultValue="" required>
                           <option value="" disabled>{label("请选择", "Choose")}</option>
-                          <option value="approve">{label("批准并提交原商户", "Approve and submit to original merchant")}</option>
+                          {r.requires_manual_risk_review
+                            ? <option value="approve_handover" disabled={!r.handover_review_token}>{label(
+                              "已复核实物出库风险，批准并提交原商户", "I reviewed the dispatch risk. Approve and submit to the original merchant.")}</option>
+                            : <option value="approve">{label("批准并提交原商户", "Approve and submit to original merchant")}</option>}
                           <option value="reject">{label("驳回", "Reject")}</option>
                         </select></label>
                         <label>{label("复核依据", "Decision reason")}<textarea name="reason" minLength={3} maxLength={500} required /></label>

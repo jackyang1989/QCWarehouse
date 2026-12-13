@@ -981,6 +981,8 @@ export async function handover(db:DB,actor:Actor,id:string,input:{revision:numbe
     values($1,$2,$3,$4,$5,1,'unknown','pending',now(),$6) returning id`,[b.org_id,dir,id,carrier,tracking,b.id]);
   const note=input.operation_note?.trim();
   await audit(db,actor,"handover","shipments",id,{tracking_id:t.id,...(note?{body:note}:{})});
+  const {noteSecondaryRefundHandover}=await import("./unified-receivables");
+  await noteSecondaryRefundHandover(db,actor,b.org_id,id);
   await event(db,"shipment.handed_over",{shipment_id:id,tracking_id:t.id});
   return {shipment_id:id,tracking_id:t.id,state:"shipped"};
 }

@@ -356,6 +356,7 @@ async function payObligationsViaStripe(customer: Client, obligationIds: string[]
     },
   } as unknown as Parameters<typeof reconcileStripeSecondaryBillingWebhook>[1];
   await transaction((db) => reconcileStripeSecondaryBillingWebhook(db, stripeEvent, primaryMerchantId));
+  return intentId;
 }
 
 before(async () => {
@@ -1644,7 +1645,7 @@ async function shipReturnFixture(tag: string, count = 1, storageSnapshot?: Recor
     tag, startLiveStorageClocks: true, storageSnapshot, categorySlug,
   });
   const packed = await consolidateAndPackCartons({ customer: custA, itemGroups: [order.itemIds], itemCodes: order.itemCodes });
-  await payObligationsViaStripe(custA.client, packed.receivableIds);
+  const intentId = await payObligationsViaStripe(custA.client, packed.receivableIds);
   const carton = packed.cartons[0]!;
   const ho = await whAdmin1.client.fetch(`/staff/packing/jobs/${packed.jobId}/cartons/${carton.id}/handover`, {
     scanned_carton_code: carton.internal_label_code, carrier_code: "zto", tracking_no: `ZTO66OUT${tag}`,
@@ -1657,7 +1658,8 @@ async function shipReturnFixture(tag: string, count = 1, storageSnapshot?: Recor
     revision: shipment.revision, item_ids: order.itemIds, location_id: locReturnId,
     return_reason: "Return label and dock receipt confirmed", evidence_ids: [await createReadyMedia("dispatch", whAdmin1.userId)],
   };
-  return { ...order, path, shipmentId, jobId: packed.jobId, payload, shippedAt: shipment.shipped_at as Date };
+  return { ...order, path, shipmentId, jobId: packed.jobId, payload, shippedAt: shipment.shipped_at as Date,
+    intentId, obligationId: packed.receivableIds[0]! };
 }
 
 test("T66-6 QC-AUD-024: reject impossible receipt instants atomically, allow zoned backfill, preserve the correct partial receipt on replay", async () => {
@@ -1846,4 +1848,226 @@ test("T66-9 QC-AUD-021: one localized handover and one notification per distinct
     assert.equal(m.cta_path, `/shipments/${f.shipmentId}`);
     assert.equal(m.payload.receipt_id ? m.payload.returned_item_count : m.payload.item_count, m.payload.receipt_id ? 1 : 2);
   }
+});
+
+async function refundItemCharge(itemId: string) {
+  return (await superAdmin.client.fetch("/staff/billing/obligations", {
+    org_id: custA.orgId, purpose: "scope_addition", warehouse_item_id: itemId, amount_cents: 150,
+    description_en: "Individual item check", description_zh: "单件增项服务",
+  }, "POST", 201)).body.id as string;
+}
+async function requestRefund(intentId: string, ids: string[], client = financeStaff.client) {
+  return (await client.fetch(`/staff/billing/intents/${intentId}/refunds`, {
+    amount_cents: ids.length, allocations: ids.map(obligation_id => ({ obligation_id, amount_cents: 1 })),
+    reason: "Review the specified handling charges",
+  }, "POST", 201)).body.refund;
+}
+async function refundReview(id: string, client = superAdmin.client) {
+  const response = await client.fetch("/staff/billing/refunds");
+  const row = response.body.refunds.find((r: { id: string }) => r.id === id);
+  assert(row, "The refund must remain in the staff queue");
+  return row;
+}
+async function queuedRefunds(id: string) {
+  return (await pool.query("SELECT 1 FROM outbox_events WHERE type='billing.refund_execute' AND payload->>'billing_refund_id'=$1", [id])).rowCount;
+}
+
+test("T66-10: pending refunds follow only their own cartons and allocations; each handover invalidates prior review", async () => {
+  const o = await createOrderWithItems({ orgId: custA.orgId, userId: custA.userId, count: 4, orderState: "report_ready", tag: "RF10" });
+  const a = await consolidateAndPackCartons({ customer: custA, itemGroups: o.itemIds.slice(0, 3).map(id => [id]),
+    itemCodes: o.itemCodes.slice(0, 3) });
+  const b = await consolidateAndPackCartons({ customer: custA, itemGroups: [[o.itemIds[3]!]], itemCodes: [o.itemCodes[3]!] });
+  const itemCharge = await refundItemCharge(o.itemIds[2]!);
+  assert.equal(a.receivableIds.length, 2, "The refund must cover both freight and handling on this batch");
+  const payment = await payObligationsViaStripe(custA.client, [...a.receivableIds, ...b.receivableIds, itemCharge]);
+  const request = await requestRefund(payment, a.receivableIds);
+  const sibling = await requestRefund(payment, [itemCharge]);
+  const separate = await requestRefund(payment, [b.receivableIds[0]!]);
+  const decision = `/staff/billing/refunds/${request.id}/decision`;
+  const approve = { decision: "approve", revision: 1, reason: "Independently verified original service charges" };
+  const scan = async (job: typeof a, index: number, tracking_no: string) => {
+    const c = job.cartons[index]!;
+    return { path: `/staff/packing/jobs/${job.jobId}/cartons/${c.id}/handover`,
+      body: { scanned_carton_code: c.internal_label_code, carrier_code: "zto", tracking_no,
+        evidence_ids: [await createReadyMedia("dispatch", whAdmin1.userId)] } };
+  };
+  const first = await scan(a, 0, "ZTO66RFA1001");
+  const mismatch = await whAdmin1.client.fetch(first.path, { ...first.body,
+    scanned_carton_code: a.cartons[1]!.internal_label_code }, "POST", 409);
+  assert.equal(mismatch.body.error.code, "CARTON_SCAN_MISMATCH");
+  const before = await refundReview(request.id);
+  assert.equal(before.revision, 1);
+  assert.equal(request.requires_manual_risk_review, false);
+  const charges = (await pool.query(
+    "SELECT obligation_no,1::int AS amount_cents FROM receivable_obligations WHERE id=ANY($1::uuid[]) ORDER BY id",
+    [a.receivableIds])).rows;
+  assert.deepEqual(before.handover_summary, { charges, coverage: "pending", shipment_count: 0, handed_item_count: 0,
+    pending_item_count: 3, latest_handover_at: null });
+  const scanKey = randomUUID();
+  const handover = (await whAdmin1.client.fetch(first.path, first.body, "POST", 200, scanKey)).body;
+  const replay = (await whAdmin1.client.fetch(first.path, first.body, "POST", 200, scanKey)).body;
+  assert.equal(replay.shipment_id, handover.shipment_id);
+  const firstReview = await refundReview(request.id);
+  assert.equal(firstReview.revision, 2);
+  assert.equal(firstReview.requires_manual_risk_review, true);
+  assert.equal(firstReview.physical_custody_already_handed_over, true);
+  assert.match(firstReview.handover_review_token, /^[0-9a-f]{64}$/);
+  const lastHandover = async () => (await pool.query(
+    "SELECT max(shipped_at) AS actual FROM shipments WHERE batch_id=$1", [a.dispatchBatchId])).rows[0].actual as Date;
+  assert.deepEqual(firstReview.handover_summary, { charges, coverage: "partial", shipment_count: 1, handed_item_count: 1,
+    pending_item_count: 2, latest_handover_at: firstReview.handover_summary.latest_handover_at });
+  assert.equal(Date.parse(firstReview.handover_summary.latest_handover_at), (await lastHandover()).getTime());
+  assert.equal((await refundReview(request.id, financeStaff.client)).handover_review_token, undefined);
+  const riskEvents = async () => (await pool.query(
+    "SELECT after FROM audit_events WHERE entity_id=$1 AND action='secondary_refund_handover' ORDER BY at", [request.id])).rows;
+  assert.deepEqual((await riskEvents()).map(e => e.after), [{
+    shipment_id: handover.shipment_id, revision: 2, obligation_ids: [...a.receivableIds].sort(),
+  }]);
+  // The first carton has really left before a related batch add-on is issued.
+  const addOn = (await superAdmin.client.fetch("/staff/billing/obligations", {
+    org_id: custA.orgId, purpose: "scope_addition", amount_cents: 160, dispatch_batch_id: a.dispatchBatchId,
+    description_en: "Carton reinforcement after initial handover", description_zh: "首箱交接后追加加固费",
+  }, "POST", 201)).body;
+  const addOnPayment = await payObligationsViaStripe(custA.client, [addOn.id]);
+  const later = await requestRefund(addOnPayment, [addOn.id]);
+  assert.equal(later.requires_manual_risk_review, true);
+  const firstAddOn = await refundReview(later.id);
+  assert.deepEqual(firstAddOn.handover_summary, { ...firstReview.handover_summary,
+    charges: [{ obligation_no: addOn.obligation_no, amount_cents: 1 }] });
+  const unrelated = await requestRefund(payment, [itemCharge]);
+  assert.notEqual(unrelated.id, sibling.id);
+  for (const r of [sibling, separate, unrelated]) {
+    const current = await refundReview(r.id);
+    assert.equal(current.revision, 1);
+    assert.equal(current.requires_manual_risk_review, false);
+    assert.equal(current.handover_review_token, undefined);
+  }
+  const stale = await superAdmin.client.fetch(decision, approve, "POST", 409);
+  assert.equal(stale.body.error.code, "VERSION_CONFLICT");
+  const staleFacts = await superAdmin.client.fetch(decision, { ...approve, revision: 2 }, "POST", 409);
+  assert.equal(staleFacts.body.error.code, "VERSION_CONFLICT");
+  assert.equal(await queuedRefunds(request.id), 0);
+
+  // Approval wins the opposite ordering on B: the real scan cannot dispatch it,
+  // but an unrelated batch on the same order, payment and merchant can proceed.
+  await superAdmin.client.fetch(`/staff/billing/refunds/${separate.id}/decision`, approve);
+  const blocked = await scan(b, 0, "ZTO66RFB1001");
+  const denied = await whAdmin1.client.fetch(blocked.path, blocked.body, "POST", 409);
+  assert.equal(denied.body.error.code, "OUTBOUND_RELEASE_BLOCKED");
+  assert.equal((await pool.query("SELECT 1 FROM shipments WHERE batch_id=$1", [b.dispatchBatchId])).rowCount, 0);
+  assert.equal(await queuedRefunds(separate.id), 1);
+  const second = await scan(a, 1, "ZTO66RFA1002");
+  await whAdmin1.client.fetch(second.path, second.body);
+  const fresh = await refundReview(request.id);
+  assert.equal(fresh.revision, 3);
+  assert.notEqual(fresh.handover_review_token, firstReview.handover_review_token);
+  assert.deepEqual(fresh.handover_summary, { charges, coverage: "partial", shipment_count: 2, handed_item_count: 2,
+    pending_item_count: 1, latest_handover_at: fresh.handover_summary.latest_handover_at });
+  assert.equal(Date.parse(fresh.handover_summary.latest_handover_at), (await lastHandover()).getTime());
+  assert.equal((await riskEvents()).length, 2);
+  const secondAddOn = await refundReview(later.id);
+  assert.equal(secondAddOn.revision, 2);
+  assert.equal(secondAddOn.handover_summary.shipment_count, 2);
+  assert.notEqual(secondAddOn.handover_review_token, firstAddOn.handover_review_token);
+  const addOnPath = `/staff/billing/refunds/${later.id}/decision`;
+  const oldAddOn = await superAdmin.client.fetch(addOnPath, { ...approve, revision: 2,
+    handover_review_token: firstAddOn.handover_review_token }, "POST", 409);
+  assert.equal(oldAddOn.body.error.code, "VERSION_CONFLICT");
+  await superAdmin.client.fetch(addOnPath, { ...approve, revision: 2, decision: "reject" });
+  assert.equal(await queuedRefunds(later.id), 0);
+  const wrongFacts = await superAdmin.client.fetch(decision, { ...approve, revision: fresh.revision,
+    handover_review_token: firstReview.handover_review_token }, "POST", 409);
+  assert.equal(wrongFacts.body.error.code, "VERSION_CONFLICT");
+  const latest = { ...approve, revision: fresh.revision, handover_review_token: fresh.handover_review_token };
+  const noMfa = await createStaff(["super_admin"], "rf66-no-mfa", [wh1Id], false);
+  await noMfa.client.fetch(decision, latest, "POST", 403);
+  await financeStaff.client.fetch(decision, latest, "POST", 403);
+  const own = await requestRefund(payment, [itemCharge], superAdmin.client);
+  const self = await superAdmin.client.fetch(`/staff/billing/refunds/${own.id}/decision`, approve, "POST", 403);
+  assert.equal(self.body.error.code, "SELF_REVIEW_FORBIDDEN");
+  assert.equal(await queuedRefunds(request.id), 0);
+  const key = randomUUID();
+  const responses = await Promise.all([0, 1].map(() => superAdmin.client.fetch(decision, latest, "POST", 200, key)));
+  assert(responses.every(r => r.body.state === "approved" && r.body.revision === 4));
+  assert.equal(await queuedRefunds(request.id), 1);
+  const approval = await pool.query("SELECT after FROM audit_events WHERE entity_id=$1 AND action='approve_secondary_billing_refund'", [request.id]);
+  assert.equal(approval.rowCount, 1);
+  assert.equal(approval.rows[0].after.handover_evidence_confirmed, true);
+  assert.equal(approval.rows[0].after.reviewed_revision, 3);
+  assert.deepEqual(approval.rows[0].after.handover_summary, fresh.handover_summary);
+  const remaining = await scan(a, 2, "ZTO66RFA1003");
+  assert.equal((await whAdmin1.client.fetch(remaining.path, remaining.body, "POST", 409)).body.error.code, "OUTBOUND_RELEASE_BLOCKED");
+  const custody = (await pool.query("SELECT id,custody_state FROM warehouse_items WHERE id=ANY($1::uuid[])", [o.itemIds])).rows;
+  const states = new Map(custody.map(r => [r.id, r.custody_state]));
+  assert.deepEqual(o.itemIds.map(id => states.get(id)), ["outbound", "outbound", "stored", "stored"]);
+  assert.equal((await refundReview(sibling.id)).revision, 1);
+  assert.equal((await pool.query("SELECT sum(refunded_cents)::int AS cents FROM receivable_obligations WHERE applied_payment_intent_id=$1",
+    [payment])).rows[0].cents, 0);
+});
+
+test("T66-11: a pre-upgrade unflagged pending refund requires an evidence-bound reread, without changing a GET or a later return cycle", async () => {
+  const f = await shipReturnFixture("RF11");
+  // An item-only charge booked while the item is still away belongs to the
+  // original handover, unlike the later charge issued after verified re-intake.
+  const postDispatch = await refundItemCharge(f.itemIds[0]!);
+  const postPayment = await payObligationsViaStripe(custA.client, [postDispatch]);
+  const prior = await requestRefund(postPayment, [postDispatch]);
+  assert.equal(prior.requires_manual_risk_review, true);
+  const priorReview = await refundReview(prior.id);
+  assert.equal(priorReview.handover_summary.coverage, "handed");
+  assert.equal(priorReview.handover_summary.shipment_count, 1);
+  assert.equal(priorReview.handover_summary.pending_item_count, 0);
+  assert.equal(Date.parse(priorReview.handover_summary.latest_handover_at), f.shippedAt.getTime());
+  // Model only the missed old notification. Use actual test payment allocation
+  // and actual scan; never edit, unship or fabricate a physical handover.
+  const legacyId = randomUUID();
+  const imported = await pool.query(
+    `WITH legacy AS (
+       INSERT INTO billing_refunds(id,payment_intent_id,statement_id,org_id,merchant_instance_id,legal_entity_id,
+         provider,currency,amount_cents,source,reason,requested_by,created_at)
+       SELECT $1,p.id,p.statement_id,p.org_id,p.merchant_instance_id,p.legal_entity_id,
+         p.provider,p.currency,1,'platform','Historical pending service review',$2,a.created_at
+       FROM billing_payment_intents p JOIN billing_payment_allocations a ON a.payment_intent_id=p.id
+       WHERE p.id=$3 AND a.obligation_id=$4 AND p.confirmed_by_server AND p.environment='sandbox'
+       RETURNING id,org_id)
+     INSERT INTO billing_refund_allocations(refund_id,obligation_id,org_id,allocated_cents)
+     SELECT id,$4,org_id,1 FROM legacy`, [legacyId, financeStaff.userId, f.intentId, f.obligationId]);
+  assert.equal(imported.rowCount, 1);
+  const path = `/staff/billing/refunds/${legacyId}/decision`;
+  const decision = { decision: "approve", revision: 1, reason: "Review only the original charge and actual handover" };
+  const key = randomUUID();
+  const deny = await superAdmin.client.fetch(path, decision, "POST", 409, key);
+  assert.equal(deny.body.error.code, "VERSION_CONFLICT");
+  assert.equal(await queuedRefunds(legacyId), 0);
+  const view = await refundReview(legacyId);
+  assert.equal(view.requires_manual_risk_review, true);
+  assert.equal(view.physical_custody_already_handed_over, true);
+  assert.match(view.handover_review_token, /^[0-9a-f]{64}$/);
+  assert.equal(view.revision, 1);
+  const raw = (await pool.query("SELECT state,revision,requires_manual_risk_review FROM billing_refunds WHERE id=$1", [legacyId])).rows[0];
+  assert.deepEqual(raw, { state: "requested", revision: 1, requires_manual_risk_review: false });
+  const otherReviewer = await createStaff(["super_admin"], "rf66-second", [wh1Id]);
+  const other = await refundReview(legacyId, otherReviewer.client);
+  assert.notEqual(other.handover_review_token, view.handover_review_token);
+  const foreign = await superAdmin.client.fetch(path, { ...decision, handover_review_token: other.handover_review_token }, "POST", 409);
+  assert.equal(foreign.body.error.code, "VERSION_CONFLICT");
+  const confirmed = { ...decision, handover_review_token: view.handover_review_token };
+  const ok = await superAdmin.client.fetch(path, confirmed, "POST", 200, key);
+  assert.equal(ok.body.state, "approved");
+  assert.equal(ok.body.requires_manual_risk_review, true);
+  assert.equal(ok.body.physical_custody_already_handed_over, true);
+  await superAdmin.client.fetch(path, confirmed, "POST", 200, key);
+  assert.equal(await queuedRefunds(legacyId), 1);
+  await whAdmin1.client.fetch(f.path, f.payload);
+  const next = await refundItemCharge(f.itemIds[0]!);
+  const newPayment = await payObligationsViaStripe(custA.client, [next]);
+  const later = await requestRefund(newPayment, [next]);
+  assert.equal(later.requires_manual_risk_review, false);
+  const subsequent = await refundReview(later.id);
+  assert.equal(subsequent.handover_review_token, undefined);
+  assert.equal(subsequent.handover_summary.latest_handover_at, null);
+  assert.equal(subsequent.handover_summary.coverage, "pending");
+  assert.equal(subsequent.handover_summary.pending_item_count, 1);
+  assert.deepEqual((await refundReview(prior.id)).handover_summary, priorReview.handover_summary);
+  assert.equal((await refundReview(legacyId)).requires_manual_risk_review, true);
 });
