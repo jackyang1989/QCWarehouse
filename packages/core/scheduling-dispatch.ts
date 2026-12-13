@@ -452,9 +452,15 @@ async function assertInspectionTaskGatesOpen(
     warehouse_id:string|null;
     reinspection_case_id:string|null;
     reinspection_active:boolean;
+    assignee_id:string|null;
+    planned_assignee_id:string|null;
+    execution_generation:number;
+    paused_at:Date|null;
+    pause_reason:string|null;
   }>(
     db,
     `select t.id, t.state, t.assignment_id, t.group_id, l.order_id, o.state as order_state,
+        t.assignee_id,t.planned_assignee_id,t.execution_generation,t.paused_at,t.pause_reason,
         t.order_line_id,t.compiled_modules,l.attributes as line_attributes,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
         t.warehouse_id,t.reinspection_case_id,
         case when t.reinspection_case_id is not null then ${activeReinspectionSql} else false end reinspection_active
@@ -530,9 +536,10 @@ async function assertDispatchGatesOpen(
   );
   guard(wh.status === "active" && wh.allow_fulfillment, "WAREHOUSE_UNAVAILABLE", "Warehouse is not active for fulfillment dispatch.", 409);
   if (inspectionTaskId) {
-    await assertInspectionTaskGatesOpen(db, inspectionTaskId,warehouseId,operatorId,
+    return assertInspectionTaskGatesOpen(db, inspectionTaskId,warehouseId,operatorId,
       registeringActor ? { actor: registeringActor, warehouseId } : undefined);
   }
+  return null;
 }
 
 async function assertDispatchPaidScope(db:DB,taskId:string) {
@@ -565,14 +572,29 @@ export async function registerDispatchWorkItem(
   await assertWarehouseAccess(db,actor,input.warehouse_id);
   let resolvedTaskId: string | null = input.inspection_task_id ?? null;
   if (input.task_domain === "inspection") {
-    const parsedSource = z.uuid().parse(input.source_entity_id);
-    if (resolvedTaskId && resolvedTaskId !== parsedSource) {
+    const parsedSource = z.uuid().parse(input.source_entity_id).toLowerCase();
+    if (resolvedTaskId && resolvedTaskId.toLowerCase() !== parsedSource) {
       guard(false, "SOURCE_TASK_MISMATCH", "source_entity_id must match inspection_task_id for inspection domain.", 422);
     }
-    resolvedTaskId = resolvedTaskId ?? parsedSource;
+    resolvedTaskId = parsedSource;
   }
+  const custodySnapshot = input.task_domain==="inspection" && resolvedTaskId ? await one<{assignee_id:string|null}>(
+    db,"select assignee_id from inspection_tasks where id=$1",[resolvedTaskId]) : null;
+  if (custodySnapshot?.assignee_id) await lock(db,`staff-execution:${custodySnapshot.assignee_id}`);
 
-  await assertDispatchGatesOpen(db, input.warehouse_id, resolvedTaskId, actor);
+  const task = await assertDispatchGatesOpen(db, input.warehouse_id, resolvedTaskId, actor);
+  // Opening the dispatch record must not erase hands-on custody already
+  // recorded by the normal inspection workbench, or race account shutdown.
+  const carry = custodySnapshot && task ? task : null;
+  guard(!carry || carry.assignee_id===custodySnapshot?.assignee_id,
+    "ASSIGNEE_CHANGED","Recheck the inspection after its assignee changed.",409);
+  const holder = carry?.assignee_id ? await one<{status:string}>(
+    db,"select status from users where id=$1",[carry.assignee_id]) : null;
+  const paused = carry?.paused_at ?? (holder && holder.status!=="active" ? new Date() : null);
+  const pauseReason = carry?.paused_at ? carry.pause_reason : paused ? "staff_security_disabled" : null;
+  const dispatchStatus = paused ? "paused" : carry?.assignee_id
+    ? (carry.state==="IN_PROGRESS" ? "in_progress" : "assigned") : "queued";
+  const sourceId = input.task_domain==="inspection" ? resolvedTaskId : input.source_entity_id;
 
   if (resolvedTaskId) {
     await db.query(
@@ -587,7 +609,7 @@ export async function registerDispatchWorkItem(
 
   const existing = await db.query(
     "select 1 from dispatch_work_items where task_domain = $1 and source_entity_id = $2",
-    [input.task_domain, input.source_entity_id],
+    [input.task_domain, sourceId],
   );
   guard(existing.rowCount === 0, "WORK_ITEM_ALREADY_EXISTS", "Dispatch work item already registered.", 409);
 
@@ -595,26 +617,38 @@ export async function registerDispatchWorkItem(
     db,
     `insert into dispatch_work_items(
        id, warehouse_id, task_domain, source_entity_id, inspection_task_id,
-       required_role, required_skill_code, priority, sla_due_at, created_by
-     ) values($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       required_role, required_skill_code, priority, sla_due_at, created_by,
+       planned_assignee_id,current_assignee_id,dispatch_status,execution_generation,paused_at,pause_reason
+     ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
      returning id, warehouse_id, task_domain, source_entity_id, inspection_task_id,
-               required_role, required_skill_code, priority, dispatch_status, execution_generation`,
+               required_role, required_skill_code, priority, dispatch_status, execution_generation,current_assignee_id`,
     [
       uuid(),
       input.warehouse_id,
       input.task_domain,
-      input.source_entity_id,
+      sourceId,
       resolvedTaskId,
       input.required_role,
       input.required_skill_code ?? null,
       input.priority,
       input.sla_due_at ?? null,
       actor.id,
+      carry?.planned_assignee_id ?? carry?.assignee_id ?? null,
+      carry?.assignee_id ?? null,
+      dispatchStatus,
+      carry?.execution_generation ?? 1,
+      paused,
+      pauseReason,
     ],
   );
+  if (carry && paused && !carry.paused_at) {
+    await syncInspectionTaskDispatch(db,{inspectionTaskId:carry.id,pausedAt:paused,pauseReason});
+    await pauseOpenTaskOrWorkItemLaborEvents(db,{inspectionTaskId:carry.id,dispatchWorkItemId:item.id as string,waitReason:pauseReason!});
+  }
   await audit(db, actor, "dispatch_work_item_registered", "dispatch_work_items", item.id as string, {
     task_domain: input.task_domain,
-    source_entity_id: input.source_entity_id,
+    source_entity_id: sourceId,
+    preexisting_assignee_retained: !!carry?.assignee_id,
   });
   return { work_item: item };
 }

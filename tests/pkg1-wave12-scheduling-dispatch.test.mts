@@ -777,6 +777,19 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   const archived = await pool.query("select 1 from account_security_events where user_id=$1 and kind='staff_offboarded'",[inspector2Id]);
   assert.equal(archived.rowCount,0);
   await admin.fetch(`/staff/dispatch/work-items/${unassigned.id}/assign`, {assignee_id:inspector1Id});
+
+  // A normal direct inspection can begin before the dispatcher registers it.
+  // Registration must inherit its current real operator and cannot create a second lease.
+  const direct = await createReadyInspectionTask(customer,receiver);
+  assert.equal((await pool.query("select 1 from dispatch_work_items where inspection_task_id=$1",[direct.taskId])).rowCount,0);
+  const startedDirect=await inspector1.fetch(`/staff/inspection-tasks/${direct.taskId}/start`,{revision:direct.taskRevision});
+  assert.equal(startedDirect.state,"IN_PROGRESS");
+  const reattached = (await admin.fetch("/staff/dispatch/work-items", {
+    warehouse_id:wh.id,task_domain:"inspection",source_entity_id:direct.taskId.toUpperCase(),inspection_task_id:direct.taskId,required_role:"inspector",
+  },"POST",201)).work_item;
+  assert.equal(reattached.current_assignee_id,inspector1Id);
+  assert.equal(reattached.dispatch_status,"in_progress");
+  assert.equal((await pool.query("select 1 from task_execution_leases where work_item_id=$1",[reattached.id])).rowCount,0);
   await admin.fetch(`/staff/users/${inspector1Id}/roles`, {roles:[],reason:"Duties removed while custody remains"});
   assert.equal((await pool.query("select 1 from staff_roles where user_id=$1",[inspector1Id])).rowCount,0);
   await admin.fetch(`/staff/users/${inspector1Id}/status`, {status:"disabled",reason:"Synthetic custody escalation"});
@@ -784,4 +797,6 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
     .find((entry:{id:string})=>entry.id===unassigned.id);
   assert.equal(handoverAfterRoles.current_assignee_id,inspector1Id);
   assert.equal(handoverAfterRoles.pause_reason,"staff_security_disabled");
+  const retained = (await admin.fetch(queue+"&dispatch_status=paused")).work_items.find((entry:{id:string})=>entry.id===reattached.id);
+  assert.equal(retained.current_assignee_id,inspector1Id);
 });
