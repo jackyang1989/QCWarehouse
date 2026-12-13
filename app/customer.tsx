@@ -330,7 +330,7 @@ function CustomerBatchDrawer({
   const d=view.data;
   const activeItems:Row[]=(d?.items??[]).filter((i:Row)=>!i.released_at);
   const unshippedItems=activeItems.filter((i:Row)=>!i.shipped);
-  const hasShipped=activeItems.some((i:Row)=>Boolean(i.shipped));
+  const hasShipped=(d?.items??[]).some((i:Row)=>Boolean(i.shipped));
   const pickup=typeof d?.pickup_channel==="string" && Boolean(d.pickup_channel);
   const canAmend=Boolean(d&&!pickup&&["draft","confirmed","quoted","paid"].includes(d.state)&&unshippedItems.length>0);
   const dest=d?.destination_snapshot??{};
@@ -377,7 +377,7 @@ function CustomerBatchDrawer({
         <Table headers={["Item","Order","Status"]} rows={batchItemSlice.map((i:Row)=>[
           <span className="code">{i.code}</span>,
           i.order_no?<Link className="code-btn" href={`/orders/${i.order_no}`} onClick={onClose}>{i.order_no}</Link>:"Uncommissioned",
-          i.released_at?<Tag tone="outline">Removed</Tag>:i.shipped?<Tag tone="green">Handed over</Tag>:<Tag tone="blue">{label(i.custody_state)}</Tag>,
+          i.shipped?<Tag tone="green">{copy("已交接","Handed over")}</Tag>:i.released_at?<Tag tone="outline">{copy("已移出","Removed")}</Tag>:<Tag tone="blue">{label(i.custody_state)}</Tag>,
         ])} empty="No items in this batch."/>
         {batchTotalPages>1&&<div className="actions" style={{marginTop:8}}>
           <button type="button" className="button sm" disabled={safeBatchPage<=1} onClick={()=>setBatchItemPage(p=>Math.max(1,p-1))}>Previous</button>

@@ -554,8 +554,8 @@ export async function storageQuote(db:DB,actor:Actor,id:string,input?:{days?:num
 export async function readDispatchBatch(db:DB,actor:Actor,id:string) {
   const org=organization(actor);
   const batch=await one(db,`select b.id,b.action,b.state,b.revision,b.destination_snapshot,b.address_snapshot_id,
-      (select j.exit_channel from outbound_pick_pack_jobs j
-       where j.org_id=b.org_id and j.dispatch_batch_id=b.id and j.exit_channel=any($3::text[])
+      (select case when j.exit_channel=any($3::text[]) then j.exit_channel end from outbound_pick_pack_jobs j
+       where j.org_id=b.org_id and j.dispatch_batch_id=b.id
        order by (j.status in ('cancelled','superseded')), j.created_at desc,j.id desc limit 1) pickup_channel
       from dispatch_batches b where b.id=$1 and b.org_id=$2`,[id,org,pickupChannels]);
   const items=(await db.query(
