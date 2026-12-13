@@ -211,8 +211,8 @@ export function AdminUnifiedReceivablesPanel() {
 
         {pending.length > 0 && <section style={{ marginTop: 14 }}>
           <h4>{label("待原商户确认的收银台", "Checkouts awaiting original merchant confirmation")}</h4>
-          <p className="muted">{label("未按到账入账。核对只读取原商户的付款事件，不会扣款。已撤销、过期或重复的到账需另行处理。",
-            "Not booked as receipts. Checking reads the original merchant’s payment events without charging. Canceled, late or duplicate receipts require separate review.")}</p>
+          <p className="muted">{label("未按到账入账。核对只读取原商户事件，不会扣款。已证实未付款的过期或失败会话不计入收款。已撤销、过期或重复的到账需另行处理。",
+            "Not booked as receipts. Checking reads the original merchant’s events without charging. Confirmed unpaid expirations or failures are not receipts. Canceled, late or duplicate receipts require separate review.")}</p>
           <Table headers={[label("客户 / 账单", "Customer / statement"), label("原商户", "Merchant"), label("待核金额", "Pending amount"), label("跟进工单", "Case")]}
             rows={pending.map((p) => [
               <div key={p.ticket_no}><strong>{p.statement_no}</strong><br/>{p.customer}<br/>
@@ -226,8 +226,8 @@ export function AdminUnifiedReceivablesPanel() {
             setNotice("");
             try {
               const result = await request("/staff/finance/stripe/reconcile", "POST", {});
-              setNotice(label(`本次共核查 ${result.checked} 笔，确认 ${result.reconciled} 笔，仍待核 ${result.still_pending} 笔。未确认的款项请保留工单。`,
-                `Checked ${result.checked}, confirmed ${result.reconciled}, still pending ${result.still_pending}. Keep unresolved cases open.`));
+              setNotice(label(`本次共核查 ${result.checked} 笔，核实实收 ${result.reconciled} 笔、确定未付 ${result.confirmed_unpaid ?? 0} 笔，仍待核 ${result.still_pending} 笔。未确认的款项请保留工单。`,
+                `Checked ${result.checked}, paid ${result.reconciled}, confirmed unpaid ${result.confirmed_unpaid ?? 0}, still pending ${result.still_pending}. Keep unresolved cases open.`));
               reloadAll();
             } catch (error) {
               setErr(error instanceof Error ? error.message : label("主动核对未成功", "Could not reconcile"));

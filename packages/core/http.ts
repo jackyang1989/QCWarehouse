@@ -7,7 +7,7 @@ import addFormats from "ajv-formats";
 import { parse } from "yaml";
 import { z } from "zod";
 import { transaction, pool, type DB } from "../db";
-import { actorFrom, appOrigin, closeCustomerAccount, completeRegistration, confirmBackupEmail, confirmEmailChange, cookie, csrfCookie, csrfTokenFor, currentTerms, customerPreferences, decideAccountRecovery, demoSwitchAccount, executeAccountRecovery, finishProvider, getCookie, linkProviderIdentity, listIdentities, listSessions, pendingProvider, publicPolicy, readAccountRecoveryStatus, readRecoveryProgress, reportDownloadSignature, reportShareToken, requestAccountRecovery, requestBackupEmail, requestEmailChange, requestIdentityRemoval, revokeOtherSessions, revokeSession, runOtpVerification, staffSignIn, staffUpdateUserRoles, staffUpdateUserStatus, startCustomerReauth, startOtp, startProvider, startProviderAccountRefresh, unlinkIdentity, updateCustomerPreferences, verifyCsrfToken, verifyCustomerReauth, verifyOtp, verifyReportDownload } from "./auth";
+import { actorFrom, appOrigin, closeCustomerAccount, completeRegistration, confirmBackupEmail, confirmEmailChange, cookie, csrfCookie, csrfTokenFor, currentTerms, customerPreferences, decideAccountRecovery, demoSwitchAccount, executeAccountRecovery, finishProvider, getCookie, linkProviderIdentity, listIdentities, listSessions, pendingProvider, publicPolicy, readAccountRecoveryStatus, readRecoveryProgress, reportDownloadSignature, reportShareToken, requestAccountRecovery, requestBackupEmail, requestEmailChange, requestIdentityRemoval, requireStaffMfa, revokeOtherSessions, revokeSession, runOtpVerification, staffSignIn, staffUpdateUserRoles, staffUpdateUserStatus, startCustomerReauth, startOtp, startProvider, startProviderAccountRefresh, unlinkIdentity, updateCustomerPreferences, verifyCsrfToken, verifyCustomerReauth, verifyOtp, verifyReportDownload } from "./auth";
 import { Problem, audit, guard, hash, idempotent, isDemo, lock, one, organization, role, uuid, type Actor } from "./common";
 import { integrationPreflight, signInMethods } from "./integrations";
 import { failedJobs, retryFailedJob, triggerScheduledJobNow } from "./worker";
@@ -6656,7 +6656,10 @@ export async function handle(req:Request,path:string) {
       await transaction(db=>assertStripeCheckoutAllowed(db));
       return json(await checkout(a,args[0],data.quote_revision,{scope:a.id+":"+req.method+":"+path,key}),status);
     }
-    return json(await transaction(db=>{
+    return json(await transaction(async db=>{
+      // Current operation roles were checked above. A cached finance result
+      // still requires a fresh second factor on this session.
+      if(op.operationId==="reconcileStripeStatus") await requireStaffMfa(db,a,hash(getCookie(req,"session")),15);
       const run=()=>dispatch(db,a,args[0]??"",op.operationId,data,req);
       const scope=op.operationId==="confirmOcrCandidates"||op.operationId==="reconcileStripeStatus"
         ?a.id+":"+path:a.id+":"+req.method+":"+path;

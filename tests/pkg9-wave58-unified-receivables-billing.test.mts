@@ -76,9 +76,10 @@ registerStripeClientFactory((apiKey) => {
   const acctId = apiKey === KEY_A ? ACCT_A : ACCT_B;
   return {
     events: {
-      async list() {
+      async list(params?: Stripe.EventListParams) {
         stripeCallLog.push({ apiKey, op: "events.list" });
-        return { data: providerEvents.get(apiKey) ?? [], has_more: false };
+        const events = providerEvents.get(apiKey) ?? [];
+        return { data: events.filter(e => !params?.types || params.types.includes(String(e.type))), has_more: false };
       },
     },
     accounts: {
@@ -1756,4 +1757,118 @@ test("T58-18: an unknown creation past Stripe deadline blocks both same-bill and
   assert(late.confirmed_by_server && late.reconciliation_reason);
   assert.equal((await pool.query("SELECT 1 FROM billing_payment_allocations WHERE payment_intent_id=$1",[late.id])).rowCount,0);
   assert.equal(mockSessions.size,before+1);
+});
+
+const reconcilePath="/staff/finance/stripe/reconcile";
+async function lostResponse(amount:number) {
+  const bill=await prepareBillingCheckout(amount,undefined,72);
+  let sessionId="";
+  afterAcceptedCheckout=async(id)=>{sessionId=id;throw new Error("Synthetic lost response")};
+  await custA.client.fetch(bill.checkoutPath,requestStripe,"POST",503);
+  assert(sessionId);
+  const [attempt]=await statementIntents(bill.statement.id);
+  assert.equal(attempt.provider_ref,null);
+  const paid=providerPaymentEvent(sessionId);
+  const expired={...paid,id:"evt_cancel_"+randomUUID(),type:"checkout.session.expired",data:{object:{
+    ...paid.data.object,status:"expired",payment_status:"unpaid",payment_intent:null,
+  }}};
+  return {bill,attempt,sessionId,paid,expired};
+}
+
+test("T58-19: merchant-confirmed unpaid expiry after a lost response frees a replacement, never books a receipt",async()=>{
+  const {bill,attempt,sessionId,expired}=await lostResponse(997);
+  await financeStaff.client.fetch(`/staff/billing/statements/${bill.statement.id}/cancel`,{
+    reason:"Reissue the unchanged obligation after original checkout confirmation",
+  });
+  const replacement=await prepareBillingCheckout(997,bill.obligation);
+  const before=mockSessions.size;
+  const old=async()=> (await statementIntents(bill.statement.id))[0];
+  const check=()=>financeStaff.client.fetch(reconcilePath,{});
+  const s=expired.data.object;
+  try {
+    // No event, the wrong account, a conflicting line, and an unpaid but
+    // still open/processing session are NOT proof that a new attempt is safe.
+    for(const events of [[],[{...expired,account:ACCT_A}],
+      [{...expired,data:{object:{...s,amount_total:998}}}],
+      [{...expired,data:{object:{...s,status:"open"}}}],
+      [{...expired,data:{object:{...s,metadata:{...s.metadata,legal_entity_id:leAId}}}}],
+      [{...expired,data:{object:{...s,expires_at:s.expires_at!+1}}}],
+      [{...expired,data:{object:{...s,payment_status:"paid"}}}],
+      [expired,{...expired,id:"evt_conflict_"+randomUUID(),data:{object:{...s,id:"cs_test_conflicting"}}}],
+      [{...expired,type:"checkout.session.completed",data:{object:{...s,status:"complete"}}}],
+    ]) {
+      providerEvents.set(KEY_B,events);
+      await check();
+      assert.equal((await old()).provider_ref,null);
+    }
+    await custA.client.fetch(replacement.checkoutPath,requestStripe,"POST",409);
+    providerEvents.set(KEY_B,[expired]);
+    const results=[];
+    for (let n=0;n<3 && !(await old()).provider_ref;n++) {
+      results.push(...(await Promise.all([check(),check()])).map(r=>r.body));
+    }
+    const confirmed=await old();
+    assert.equal(confirmed.provider_ref,sessionId);
+    assert.equal(confirmed.state,"canceled");
+    assert.equal(confirmed.confirmed_by_server,false);
+    assert.equal(results.reduce((sum,r)=>sum+r.reconciled,0),0);
+    assert.equal(results.reduce((sum,r)=>sum+r.confirmed_unpaid,0),1);
+    assert.equal((await check()).body.confirmed_unpaid,0);
+    assert.equal(mockSessions.size,before);
+    assert.equal((await pool.query("select 1 from payment_events where event_id=$1",[expired.id])).rowCount,0);
+    assert.equal((await pool.query("select 1 from billing_payment_allocations where payment_intent_id=$1",[attempt.id])).rowCount,0);
+    assert.equal((await pool.query(`select 1 from audit_events where entity_id=$1 and action='secondary_unpaid_confirmed'
+      and after->>'event_id'=$2`,[attempt.id,expired.id])).rowCount,1);
+    assert.equal((await pool.query(`select state from tickets where details->>'reason'='checkout_creation_unknown'
+      and details->>'payment_intent_id'=$1`,[attempt.id])).rows[0].state,"resolved");
+    await custA.client.fetch(replacement.checkoutPath,requestStripe);
+    assert.equal(mockSessions.size,before+1);
+    assert.equal((await sendSignedWebhook(expired,WHSEC_B)).status,200);
+    assert.equal((await old()).confirmed_by_server,false);
+  } finally { providerEvents.clear(); }
+});
+
+test("T58-20: paid evidence outranks terminal notifications; an async failure alone is not a receipt",async()=>{
+  const a=await lostResponse(999), b=await lostResponse(1001);
+  const failed={...b.paid,id:"evt_failed_"+randomUUID(),type:"checkout.session.async_payment_failed",
+    data:{object:{...b.paid.data.object,status:"complete",payment_status:"unpaid"}}};
+  providerEvents.set(KEY_B,[a.expired,a.paid,failed]);
+  try {
+    let paid=0,unpaid=0;
+    for(let i=0;i<3;i++){
+      const r=(await financeStaff.client.fetch(reconcilePath,{})).body;
+      paid+=r.reconciled;
+      unpaid+=r.confirmed_unpaid;
+    }
+    const [winner]=await statementIntents(a.bill.statement.id);
+    const [rejected]=await statementIntents(b.bill.statement.id);
+    assert.equal(winner.confirmed_by_server,true);
+    assert.equal(rejected.state,"failed");
+    assert.equal(rejected.confirmed_by_server,false);
+    assert.equal(paid,1);
+    assert.equal(unpaid,1);
+    assert.deepEqual((await pool.query(`select payment_intent_id from billing_payment_allocations
+      where payment_intent_id=any($1::uuid[])`,[[a.attempt.id,b.attempt.id]])).rows,[{payment_intent_id:a.attempt.id}]);
+    await custA.client.fetch(b.bill.checkoutPath,requestStripe);
+    assert.equal((await statementIntents(b.bill.statement.id)).length,2);
+  } finally {providerEvents.clear();}
+});
+
+test("T58-21: an idempotent finance reconciliation replay still needs current staff MFA",async()=>{
+  const key=randomUUID();
+  const replay=()=>financeStaff.client.fetchRaw(reconcilePath,{},"POST",key);
+  const result=await replay();
+  assert.equal(result.status,200);
+  const countBefore=stripeCallLog.length;
+  const aged=await pool.query("update sessions set mfa_at=now()-interval '16 minutes' where user_id=$1",[financeStaff.userId]);
+  assert.equal(aged.rowCount,1);
+  try {
+    const stale=await replay();
+    assert.equal(stale.status,403);
+    assert.equal(stale.body.error.code,"STAFF_REAUTH_REQUIRED");
+  } finally {
+    await pool.query("update sessions set mfa_at=now() where user_id=$1",[financeStaff.userId]);
+  }
+  assert.deepEqual(await replay(),result);
+  assert.equal(stripeCallLog.length,countBefore);
 });

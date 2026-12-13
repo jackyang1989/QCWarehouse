@@ -71,6 +71,8 @@ const MANUAL_PAYPAL_STATE_ZH: Record<string, { label: string; tone: "green" | "b
 };
 
 export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean; actor?: Row }) {
+  const { locale } = useLocale();
+  const zh = locale.startsWith("zh");
   const searchParams = useSearchParams();
   const initTab = searchParams.get("tab") ?? "all";
   const [tab, setTab] = useState(initTab);
@@ -124,16 +126,20 @@ export function AdminPaymentsWorkbench({ demo = false, actor }: { demo?: boolean
                 setChannelNotice({
                   tone: res.ok ? "success" : "warning",
                   text: res.configured
-                    ? `Stripe 已核查 ${res.checked} 笔，处理 ${res.reconciled} 笔付款事件，${res.still_pending} 笔仍待核对。`
-                    : `Stripe 主动对账未执行实时拉取（未配置 Secret Key，待核会话 ${res.checked} 笔）。`,
+                    ? zh
+                      ? `Stripe 已核查 ${res.checked} 笔，实收 ${res.reconciled} 笔、确定未付 ${res.confirmed_unpaid ?? 0} 笔，${res.still_pending} 笔仍待核对。`
+                      : `Stripe: checked ${res.checked}, paid ${res.reconciled}, confirmed unpaid ${res.confirmed_unpaid ?? 0}, still pending ${res.still_pending}.`
+                    : zh
+                      ? `Stripe 未能查询原商户，仍待核 ${res.still_pending} 笔。`
+                      : `Could not check the original Stripe merchant. Still pending: ${res.still_pending}.`,
                 });
                 reloadAll();
               } catch (e) {
-                setChannelError(e instanceof Error ? e.message : "主动对账失败");
+                setChannelError(e instanceof Error ? e.message : zh ? "主动对账失败" : "Stripe reconciliation failed.");
               }
             }}
           >
-            Stripe 主动对账
+            {zh ? "Stripe 主动对账" : "Reconcile Stripe"}
           </Action>
           <button type="button" className="button sm" onClick={reloadAll}>刷新数据</button>
         </div>

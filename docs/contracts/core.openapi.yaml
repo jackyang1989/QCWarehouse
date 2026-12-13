@@ -3143,7 +3143,8 @@ paths:
   /staff/finance/stripe/reconcile:
     post:
       operationId: reconcileStripeStatus
-      summary: 按已付款 Checkout 事件的时间主动对账
+      summary: 按原商户 Checkout 事件核对实收和二次账单确定未付的终态
+      description: 需当前财务或超管身份及 15 分钟内 MFA（含幂等回读）。已付款按渠道实收事件时间处理。仅精确匹配原商户、账单及尝试的未付过期或异步失败事件可解除对应待核，不由超时、无事件或客户回跳推断。
       security: [{cookieSession: []}]
       x-roles: [finance, super_admin]
       parameters:
@@ -3167,8 +3168,9 @@ paths:
                   configured: {type: boolean}
                   environment: {enum: [sandbox, live]}
                   checked: {type: integer, minimum: 0}
-                  reconciled: {type: integer, minimum: 0}
-                  still_pending: {type: integer, minimum: 0}
+                  reconciled: {type: integer, minimum: 0, description: 本次核实的实收笔数，含待分配到账，不含未付终态}
+                  confirmed_unpaid: {type: integer, minimum: 0, description: 本次核实的二次账单未付终态笔数，不作资金入账。仅旧幂等结果可能缺少此字段}
+                  still_pending: {type: integer, minimum: 0, description: 扣除已核实实收及确定未付后仍待核对的笔数}
                   errors: {type: array, items: {type: string}}
         default:
           description: See stable HTTP error codes in §7.2
