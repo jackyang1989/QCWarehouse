@@ -556,6 +556,8 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.REPORT_RELEASE_UNDER_REVISION", "Sharing is temporarily paused while this report release is under post-publish correction review.", "该版质检报告正在发布后纠偏复核中，线上分享功能已暂时冻结。"),
   entry("error.REINSPECTION_BLOCKED_OUTBOUND", "Physical re-inspection is blocked because all commissioned items have already left warehouse custody.", "涉事样品已全部出库离开本仓托管，无法在仓内执行物理复检。"),
   entry("error.BENCHMARK_FROZEN_BY_CORRECTION", "This golden sample benchmark is frozen while an open report correction is under review.", "该标杆件基准当前处于质检报告纠偏冻结状态，暂不可调出用于横向比对。"),
+  entry("error.HANDOVER_EVIDENCE_REQUIRED", "Verify the recorded receipt, carton sealing, quote or settlement authorization before handing the goods over.", "缺少可核对的收货、封箱、报价或结算授权记录，请核实后再交接。"),
+  entry("error.HANDOVER_TIME_INVALID", "Enter an actual handover time after the required receipt, sealing, quote and settlement records and within the permitted time limit.", "请填写实际交接时间，不得早于适用的收货、封箱、报价或结算授权记录，也不得晚于允许时限。"),
   entry("error.PREPAID_LABEL_REVIEW_REQUIRED", "Recheck the seller’s prepaid label, tracking number, carton, delivery address and expiry date before release.", "放货前，请重新核对卖家预付面单、运单号、箱件、收件地址和有效期。"),
   entry("error.DISPATCH_CHANNEL_DISABLED", "This outbound dispatch channel is currently disabled for the selected warehouse.", "所选仓库当前未开启该出库寄送方式，暂无法受理此类发运申请。"),
   entry("error.CROSS_ORG_CONSOLIDATION_FORBIDDEN", "Items from different customer accounts cannot be consolidated or dispatched together.", "不同客户名下的实物严禁跨客户合并装箱发运。"),
