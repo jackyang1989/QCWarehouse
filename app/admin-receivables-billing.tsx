@@ -180,7 +180,8 @@ export function AdminUnifiedReceivablesPanel({ refreshVersion = 0, onRefreshPaym
                       {p.received_minor} {p.received_currency}</small>
                   )}
                 </div>
-              ) : fmtCur(p.currency, p.amount_cents), p.ticket_no,
+              ) : fmtCur(p.currency, p.amount_cents),
+              p.ticket_no ?? label("未关联工单", "No linked case"),
             ])} />
         </section>}
 
