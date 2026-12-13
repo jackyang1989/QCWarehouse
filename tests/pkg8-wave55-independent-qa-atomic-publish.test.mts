@@ -1187,6 +1187,9 @@ test("T55-4 (E512 · Out-of-TX Storage Verify Failure Recovery, Atomic Same-Hash
     assert.deepEqual(part.buffer,clip.bytes.subarray(16,116));
   }
   await custA.client.fetch(`/me/report-facts/${piFactVersion1Id}/evidence/${randomUUID()}`,undefined,"GET",404);
+  const { rows: [published] } = await pool.query<{ report_code: string }>(
+    "SELECT report_code FROM report_business_reports WHERE id=$1", [piBusinessReportId],
+  );
   for(const item of pubRes.body.release.published_variants_manifest) {
     const download=await reviewerA.client.fetchRaw(`/staff/reports/render-artifacts/${item.render_artifact_id}/download`);
     assert.equal(sha256(download.buffer),item.sha256);
@@ -1194,12 +1197,51 @@ test("T55-4 (E512 · Out-of-TX Storage Verify Failure Recovery, Atomic Same-Hash
     if(pdf) {
       await inspectPdf(download.buffer, `
 import io,pypdf,sys
+from pypdf.generic import FloatObject, IndirectObject, NullObject, NumberObject
+from urllib.parse import urlsplit
+
 doc=pypdf.PdfReader(io.BytesIO(sys.stdin.buffer.read()))
 assert any(im.image.size==(750,430) for p in doc.pages for im in p.images)
-links=[a.get_object()["/A"]["/URI"] for p in doc.pages for a in p.get("/Annots",[])]
-assert all(any(path in url for url in links) for path in sys.argv[1:])
+origin, code, *paths = sys.argv[1:]
+links, destinations = [], []
+for page in doc.pages:
+    for ref in page.get("/Annots", []):
+        link = ref.get_object()
+        assert link["/Type"] == "/Annot" and link["/Subtype"] == "/Link"
+        assert ("/A" in link) != ("/Dest" in link)
+        left, bottom, right, top = link["/Rect"]
+        assert page.mediabox.left <= left < right <= page.mediabox.right
+        assert page.mediabox.bottom <= bottom < top <= page.mediabox.top
+        if "/A" in link:
+            action = link["/A"]
+            assert action["/Type"] == "/Action" and action["/S"] == "/URI" and "/Next" not in action
+            uri = action["/URI"]
+            assert urlsplit(uri).scheme in ("http", "https") and uri.startswith(origin + "/")
+            links.append(uri)
+        else:
+            dest = link["/Dest"]
+            target, mode, x, y, zoom = dest
+            assert isinstance(target, IndirectObject) and mode == "/XYZ"
+            assert isinstance(x, NullObject) and isinstance(zoom, NullObject)
+            assert isinstance(y, (NumberObject, FloatObject))
+            destinations.append(dest)
+
+assert all(any(path in url for url in links) for path in paths)
 assert any("/verify/report/" in url for url in links)
-`,mediaPath,...selectedVideos.map(v=>clipPath(v.id)));
+assert set(links) == {origin + "/api/v1" + path for path in paths} | {origin + "/verify/report/" + code}
+# The default fixture has an inline contents table, one link for each numbered section.
+outline = doc.outline
+assert len(destinations) == len(outline) > 0
+assert len({(d[0].idnum, d[3]) for d in destinations}) == len(outline)
+for i, (dest, bookmark) in enumerate(zip(destinations, outline), 1):
+    index = doc.get_destination_page_number(bookmark)
+    assert index is not None and 0 <= index < len(doc.pages)
+    target = doc.pages[index]
+    assert dest[0] == target.indirect_reference and dest[0].get_object()["/Type"] == "/Page"
+    assert bookmark.typ == "/XYZ" and dest[3] == bookmark.top
+    assert target.mediabox.bottom < dest[3] <= target.mediabox.top
+    assert bookmark.title.startswith(f"{i:02}  ") and bookmark.title[4:].strip()
+`,appOrigin,published.report_code,mediaPath,...selectedVideos.map(v=>clipPath(v.id)));
     }else {
       assert(download.buffer.toString("utf8").includes("data:image/jpeg;base64,"));
       assert(download.buffer.toString("utf8").includes(mediaPath));
