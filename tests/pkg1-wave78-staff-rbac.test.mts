@@ -65,11 +65,11 @@ class Client {
               origin,
               "Idempotency-Key": key,
               ...(csrf ? { "x-csrf-token": csrf } : {}),
-              "content-type": "application/json",
+              ...(body instanceof FormData ? {} : { "content-type": "application/json" }),
             }
           : {}),
       },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      ...(body !== undefined ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {}),
     });
     const res = await handle(req, path.split("?")[0]);
     for (const c of res.headers.getSetCookie()) {
@@ -893,6 +893,8 @@ test("T78-5: real direct inspection start blocks departure until dispatch regist
         values ($1,$2,$3,$4,$5,$6)`,[taskId,line,assignment,tpl,i?"SUBMITTED":"READY",i?id:null]);
       if (!i) await db.query("update inspection_tasks set priority=42 where id=$1",[taskId]);
     }
+    await db.query(`insert into inspection_results(task_id,item_key,component,attempt,status,typed_value,unit,method,is_final,recorded_by)
+      values ($1,'width','main',1,'RECORDED','48.3'::jsonb,'cm','Measure laid flat without stretching',true,$2)`,[history,id]);
   });
   await delegate.loginOtp(email);
   const path="/staff/admin/employees/"+id, exit=path+"/offboard", reason="Inspector leaving the warehouse";
@@ -944,4 +946,116 @@ test("T78-5: real direct inspection start blocks departure until dispatch regist
   const rows=(await pool.query("select id,assignee_id,state from inspection_tasks where id=any($1::uuid[])",[[task,history]])).rows;
   assert.deepEqual(rows.find(r=>r.id===task),{id:task,assignee_id:successor,state:"IN_PROGRESS"});
   assert.deepEqual(rows.find(r=>r.id===history),{id:history,assignee_id:id,state:"SUBMITTED"});
+
+  // This submitted unit was created before the departure. A later QA return
+  // must not create an executable assignment for that departed operator.
+  const reviewer=new Client();
+  await reviewer.loginOtp("reviewer@qcw.test");
+  const sharp=(await import("sharp")).default;
+  const taskUrl=(taskId:string)=>"/staff/inspection-tasks/"+taskId;
+  const shot=async()=>{
+    const photo=new FormData();
+    const bytes=await sharp({ create:{width:100,height:80,channels:3,background:"#11736d"} }).png().toBuffer();
+    photo.set("photo",new Blob([new Uint8Array(bytes)],{type:"image/png"}),"test.png");
+    photo.set("kind","shot");
+    return (await delegate.fetch("/staff/media",photo,"POST",201)).id;
+  };
+  const inspect=async(taskId:string,attempt:number)=>{
+    const url=taskUrl(taskId);
+    const current=await delegate.fetch(url);
+    assert.equal(current.can_resume,true);
+    const results=[];
+    for(const key of ["appearance","width"]) {
+      const check=current.content.checks.find((c:{key:string})=>c.key===key);
+      results.push({item_key:key,component:current.components[0].id,attempt:key==="width"?attempt:1,
+        status:"RECORDED",method:check.method,typed_value:key==="width"?48.5:true,
+        ...(check.unit?{unit:check.unit}:{}),is_final:true,evidence_ids:[await shot()]});
+    }
+    if (attempt===2) {
+      const overwrite=await delegate.fetch(url+"/results",{revision:current.revision,results:[{...results[1],attempt:1}]},"PUT",409);
+      assert.equal(overwrite.error.code,"HISTORICAL_AUTHOR_IMMUTABLE");
+    }
+    const saved=await delegate.fetch(url+"/results",{revision:current.revision,results},"PUT");
+    await delegate.fetch(url+"/submit",{revision:saved.revision});
+  };
+  const submit=async()=>delegate.fetch("/staff/orders/"+order+"/report/submit",{
+    revision:(await pool.query("select revision from orders where id=$1",[order])).rows[0].revision,task_ids:[task,history],
+  });
+  await inspect(task,1);
+  const firstReport=await submit();
+  const reject="/staff/reports/"+firstReport.id+"/reject";
+  const feedback={revision:1,reason:"Repeat the flat width check."};
+  // A lifecycle writer holding staff→work must cause an explicit retry, not
+  // wait in the opposite order or leave a half-returned report.
+  await transaction(async db=>{
+    await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))",["staff-execution:"+id]);
+    assert.equal((await reviewer.fetch(reject,feedback,"POST",409)).error.code,"HANDOVER_CHANGED");
+  });
+  assert.equal((await pool.query("select state from report_versions where id=$1",[firstReport.id])).rows[0].state,"submitted");
+  const key=randomUUID();
+  const returned=await reviewer.fetch(reject,feedback,"POST",200,key);
+  assert.deepEqual(await reviewer.fetch(reject,feedback,"POST",200,key),returned);
+  const normal=await delegate.fetch(taskUrl(task));
+  assert(normal.can_resume && normal.assignee_id===successor && !normal.paused);
+  const held=await delegate.fetch(taskUrl(history));
+  assert.equal(held.state,"IN_PROGRESS");
+  assert.equal(held.assignee_id,id);
+  assert(held.paused && !held.can_resume && !held.can_claim);
+  assert.match(held.pause_reason,/复核退回/);
+  assert.equal((await delegate.fetch(taskUrl(history)+"/submit",{revision:held.revision},"POST",409)).error.code,"TASK_PAUSED");
+  const unlinked=(await admin.fetch(path)).unlinked_inspections;
+  assert.deepEqual(unlinked.map((r:{id:string})=>r.id),[history]);
+  const old=unlinked[0];
+  assert.equal(old.warehouse_id,site);
+  const registration={warehouse_id:old.warehouse_id,task_domain:"inspection",source_entity_id:old.id,
+    inspection_task_id:old.id,required_role:"inspector",priority:old.priority,required_skill_code:old.required_skill_code};
+  await admin.fetch("/staff/dispatch/work-items",{...registration,required_role:"receiver"},"POST",409);
+  const recovered=(await admin.fetch("/staff/dispatch/work-items",registration,"POST",201)).work_item;
+  assert.equal(recovered.current_assignee_id,id);
+  assert.equal(recovered.dispatch_status,"paused");
+  const work="/staff/dispatch/work-items/"+recovered.id;
+  for (const [suffix,body] of [["/assign",{assignee_id:successor}],["/resume",{}],["/leases",{}]] as const) {
+    assert.equal((await admin.fetch(work+suffix,body,"POST",409)).error.code,"QA_RETURN_HANDOVER_REQUIRED");
+  }
+  const offerAgain=async(generation:number)=>{
+    const request={handover_type:"qa_return_reassign",to_user_id:successor,expected_generation:generation,
+      reason:"Check item S78002 and repeat the measurement."};
+    await admin.fetch(work+"/handovers",{...request,handover_type:"emergency_takeover"},"POST",409);
+    const offered=await admin.fetch(work+"/handovers",request,"POST",201);
+    return "/staff/dispatch/handovers/"+offered.handover.id;
+  };
+  const firstOffer=await offerAgain(recovered.execution_generation);
+  await admin.fetch(firstOffer+"/accept",{scanned_codes:["S78002"]},"POST",403);
+  assert.equal((await delegate.fetch(firstOffer+"/accept",{scanned_codes:[code]},"POST",409)).error.code,"HANDOVER_SCAN_MISMATCH");
+  const cancelled=(await delegate.fetch(firstOffer+"/cancel",{reason:"Recheck the sample at its original location."})).work_item;
+  assert.equal(cancelled.dispatch_status,"paused");
+  assert.equal(cancelled.current_assignee_id,id);
+  const afterCancel=await delegate.fetch(taskUrl(history));
+  assert(afterCancel.paused && !afterCancel.can_resume && afterCancel.assignee_id===id);
+  assert.equal(afterCancel.pause_reason,held.pause_reason);
+  const nextOffer=await offerAgain(cancelled.execution_generation);
+  await delegate.fetch(nextOffer+"/accept",{scanned_codes:["S78002"]});
+  const lease=await delegate.fetch(work+"/leases",{},"POST",201);
+  await inspect(history,2);
+  const attempts=(await pool.query(
+    "select typed_value,recorded_by from inspection_results where task_id=$1 and item_key='width' order by attempt",[history])).rows;
+  assert.deepEqual(attempts,[{typed_value:48.3,recorded_by:id},{typed_value:48.5,recorded_by:successor}]);
+  await delegate.fetch(taskUrl(task)+"/submit",{revision:normal.revision});
+  const secondReport=await submit();
+  assert.equal(secondReport.version,2);
+
+  // Now both units have linked dispatch. Revocation of the inspector role
+  // between submission and QA must stop both, including the active device lease.
+  await admin.fetch("/staff/users/"+successor+"/roles",{roles:[],reason:"Inspection assignment revoked after submission"});
+  await reviewer.fetch("/staff/reports/"+secondReport.id+"/reject",feedback);
+  const matched=(await pool.query(
+    `select t.assignee_id,t.paused_at,t.pause_reason,d.current_assignee_id,d.dispatch_status,
+            t.execution_generation=d.execution_generation same_generation
+     from inspection_tasks t join dispatch_work_items d on d.inspection_task_id=t.id
+     where t.id=any($1::uuid[])`,[[history,task]])).rows;
+  assert.equal(matched.length,2);
+  assert(matched.every(r=>r.assignee_id===successor && r.current_assignee_id===successor && r.dispatch_status==="paused" &&
+    r.paused_at && r.pause_reason===held.pause_reason && r.same_generation));
+  assert.equal((await pool.query("select status from task_execution_leases where id=$1",[lease.lease.id])).rows[0].status,"paused");
+  await admin.fetch(work+"/assign",{assignee_id:successor},"POST",409);
 });

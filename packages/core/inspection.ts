@@ -17,6 +17,7 @@ import { audit, code, event, guard, hash, lock, one, organization, reportCode, r
 import { attachEvidence } from "./intake";
 import { checkSchema, templateSchema } from "./orders";
 import { requireReinspectionDispatch } from "./scheduling-dispatch";
+import { reopenQaInspections } from "./qa-return-custody";
 import { hydrateReinspection, checkReinspectionEvidence, reinspectionAttemptCurrent, unverifiedReinspectionItem } from "./report-reinspection";
 import { compileKnowledgeTaskBlueprint } from "./knowledge-base";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
@@ -2106,10 +2107,8 @@ export async function returnReport(db:DB,actor:Actor,id:string,rev:number,reason
   }
   guard(v.published_version===null,"REPORT_REVISION_REQUIRED","Use the revision workflow for a published report.");
   const taskIds=v.snapshot.sections.map((section:{task_id:string})=>section.task_id);
-  const updated=await db.query(`update inspection_tasks t set state='IN_PROGRESS',revision=t.revision+1
-    from order_lines l where l.id=t.order_line_id and l.order_id=$1 and t.id=any($2::uuid[]) and t.state='SUBMITTED'`,
-    [v.order_id,taskIds]);
-  guard(taskIds.length>0&&updated.rowCount===taskIds.length,"REPORT_UNAVAILABLE","The submitted tasks have changed. Reload the review.");
+  const reopened=await reopenQaInspections(db,actor,{orderId:v.order_id,ids:taskIds});
+  guard(taskIds.length>0&&reopened.length===taskIds.length,"REPORT_UNAVAILABLE","The submitted tasks have changed. Reload the review.");
   await db.query("update report_versions set state='draft',reviewed_by=$2,reviewed_at=now(),revision=revision+1 where id=$1",[id,actor.id]);
   await db.query("update orders set state='inspecting',revision=revision+1 where id=$1",[v.order_id]);
   await audit(db,actor,"return_report","report_versions",id,{reason:message,task_count:taskIds.length});

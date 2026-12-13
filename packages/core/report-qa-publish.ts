@@ -3,6 +3,7 @@ import { reportMediaSource } from "./report-evidence";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { activePublishBlockSql } from "./report-corrections";
+import { reopenQaInspections } from "./qa-return-custody";
 import { applyReinspectionRelease, pendingQaReturnSql } from "./report-reinspection";
 import { pool, transaction, type DB } from "../db";
 import { audit, guard, lock, one, Problem, role, uuid, type Actor } from "./common";
@@ -1394,22 +1395,10 @@ export async function createReportQaTargetedReturn(
   }
 
   // Only reopen the exact targeted SUBMITTED tasks (never reset untouched verified tasks or other locales!)
-  const reopenedTaskIds: string[] = [];
-  if (tasksToReopen.size > 0) {
-    const reopened = (
-      await db.query<{ id: string }>(
-        `UPDATE inspection_tasks
-         SET state = 'IN_PROGRESS', revision = revision + 1
-         WHERE id = ANY($1::uuid[])
-           AND order_line_id = $2
-           AND ($3::uuid IS NULL OR compiled_batch_id = $3)
-           AND state = 'SUBMITTED'
-         RETURNING id`,
-        [[...tasksToReopen], businessReport.order_line_id, businessReport.compiled_batch_id ?? null],
-      )
-    ).rows;
-    reopenedTaskIds.push(...reopened.map((r) => r.id));
-  }
+  const reopenedTaskIds = tasksToReopen.size ? await reopenQaInspections(db, actor, {
+    orderId: businessReport.order_id, lineId: businessReport.order_line_id,
+    batchId: businessReport.compiled_batch_id, ids: [...tasksToReopen],
+  }) : [];
 
   await audit(db, actor, "report_qa_targeted_return_created", "report_qa_reviews", qaReview.id, {
     variant_id: variant.id,

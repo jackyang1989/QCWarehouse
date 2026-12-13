@@ -6,6 +6,7 @@ import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-template
 import { handoverPreflight, requireHandoverScope, verifyHandoverObjects } from "./handover-preflight";
 import { activeReinspectionSql, requireReinspectionOperator } from "./report-reinspection";
 import { inspectionTaskWarehouse } from "./inspection-queue";
+import { qaReturnHold } from "./qa-return-custody";
 import { dispatchNoteSql } from "./quarantine-binding";
 import { assertItemsOutsideQuarantine } from "./storage";
 import { hydratePaidTask } from "./paid-scope-recovery";
@@ -455,12 +456,14 @@ async function assertInspectionTaskGatesOpen(
     assignee_id:string|null;
     planned_assignee_id:string|null;
     execution_generation:number;
+    priority:number;
+    required_skill_code:string|null;
     paused_at:Date|null;
     pause_reason:string|null;
   }>(
     db,
     `select t.id, t.state, t.assignment_id, t.group_id, l.order_id, o.state as order_state,
-        t.assignee_id,t.planned_assignee_id,t.execution_generation,t.paused_at,t.pause_reason,
+        t.assignee_id,t.planned_assignee_id,t.execution_generation,t.paused_at,t.pause_reason,t.priority,t.required_skill_code,
         t.order_line_id,t.compiled_modules,l.attributes as line_attributes,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
         t.warehouse_id,t.reinspection_case_id,
         case when t.reinspection_case_id is not null then ${activeReinspectionSql} else false end reinspection_active
@@ -475,7 +478,7 @@ async function assertInspectionTaskGatesOpen(
     // can become a warehouse fact. Conflicts and unknown scoped tasks are rejected by
     // inspectionTaskWarehouse; only an unrestricted manager may place unbound work.
     const actual = await inspectionTaskWarehouse(db, task.id, registration.actor);
-    guard(actual === null || actual === registration.warehouseId,
+    guard(actual === registration.warehouseId || (actual === null && task.pause_reason !== qaReturnHold),
       "WAREHOUSE_SCOPE_DENIED", "派工仓与既有任务或实物归属不符。", 403);
   }
   guard(
@@ -592,6 +595,11 @@ export async function registerDispatchWorkItem(
   const carry = custodySnapshot && task ? task : null;
   guard(!carry || carry.assignee_id===custodySnapshot?.assignee_id,
     "ASSIGNEE_CHANGED","Recheck the inspection after its assignee changed.",409);
+  if (carry?.pause_reason === qaReturnHold) {
+    guard(carry.assignee_id && carry.paused_at && input.required_role==="inspector" &&
+      (input.required_skill_code ?? null)===carry.required_skill_code && input.priority===carry.priority,
+      "INSPECTION_CUSTODY_REVIEW_REQUIRED", "Register the original QA return with its existing role, skill and priority.", 409);
+  }
   const holder = carry?.assignee_id ? await one<{status:string}>(
     db,"select status from users where id=$1",[carry.assignee_id]) : null;
   const paused = carry?.paused_at ?? (holder && holder.status!=="active" ? new Date() : null);
@@ -743,12 +751,19 @@ async function syncInspectionTaskDispatch(
 }
 
 async function requireCanonicalInspectionWork(db:DB, wi:{id:string;inspection_task_id:string|null}) {
-  if(!wi.inspection_task_id) return;
+  if(!wi.inspection_task_id) return false;
   const valid=await db.query(
-    `select 1 from dispatch_work_items where id=$1 and inspection_task_id=$2
+    `select pause_reason from dispatch_work_items where id=$1 and inspection_task_id=$2
        and task_domain='inspection' and lower(source_entity_id)=$2::uuid::text`,[wi.id,wi.inspection_task_id]);
   guard(valid.rowCount===1,"INSPECTION_CUSTODY_DOMAIN_MISMATCH",
     "Ask a supervisor to verify the inspection's dispatch record.",409);
+  return valid.rows[0].pause_reason === qaReturnHold;
+}
+
+// A QA hold is not an ordinary pause: only a supervisor's physical handover
+// may replace the operator. No direct assignment or pause toggle can clear it.
+async function requireOrdinaryDispatch(db: DB, wi: {id:string; inspection_task_id:string|null}) {
+  guard(!await requireCanonicalInspectionWork(db,wi), "QA_RETURN_HANDOVER_REQUIRED", qaReturnHold, 409);
 }
 
 export async function assignWorkItem(
@@ -781,7 +796,7 @@ export async function assignWorkItem(
     [workItemId],
   );
   await requireHandoverScope(db,actor,wi);
-  await requireCanonicalInspectionWork(db,wi);
+  await requireOrdinaryDispatch(db,wi);
   guard(
     !["completed", "cancelled", "handover_pending"].includes(wi.dispatch_status),
     "WORK_ITEM_NOT_ASSIGNABLE",
@@ -906,7 +921,7 @@ export async function claimTaskLease(
     [workItemId],
   );
   await requireHandoverScope(db,actor,wi);
-  await requireCanonicalInspectionWork(db,wi);
+  await requireOrdinaryDispatch(db,wi);
   guard(
     !["paused", "handover_pending", "completed", "cancelled"].includes(wi.dispatch_status),
     "WORK_ITEM_NOT_CLAIMABLE",
@@ -1003,7 +1018,8 @@ export async function pauseWorkItem(
     [workItemId],
   );
   await requireHandoverScope(db,actor,wi);
-  await requireCanonicalInspectionWork(db,wi);
+  await requireOrdinaryDispatch(db,wi);
+  guard(input.reason !== qaReturnHold, "INVALID_REQUEST", "This reason is reserved for submitted QA returns.", 422);
   const isAdmin = ADMIN_ROLES.some((r) => actor.roles.includes(r));
   guard(isAdmin || wi.current_assignee_id === actor.id, "FORBIDDEN", "Only supervisor or assignee can pause this work item.", 403);
   guard(!["paused", "completed", "cancelled"].includes(wi.dispatch_status), "WORK_ITEM_NOT_PAUSABLE", "Work item is already paused or terminal.", 409);
@@ -1068,7 +1084,7 @@ export async function resumeWorkItem(db: DB, actor: Actor, workItemId: string) {
     [workItemId],
   );
   await requireHandoverScope(db,actor,wi);
-  await requireCanonicalInspectionWork(db,wi);
+  await requireOrdinaryDispatch(db,wi);
   const isAdmin = ADMIN_ROLES.some((r) => actor.roles.includes(r));
   guard(isAdmin || wi.current_assignee_id === actor.id, "FORBIDDEN", "Only supervisor or assignee can resume this work item.", 403);
   guard(wi.current_assignee_id===snapshot.current_assignee_id,"ASSIGNEE_CHANGED","Recheck the work item after its assignment changed.",409);
@@ -1134,7 +1150,7 @@ export async function initiateTaskHandover(
     [workItemId],
   );
   await requireHandoverScope(db,actor,wi);
-  await requireCanonicalInspectionWork(db,wi);
+  const qaHeld = await requireCanonicalInspectionWork(db,wi);
   const isAdmin = ADMIN_ROLES.some((r) => actor.roles.includes(r));
   guard(
     isAdmin || (input.handover_type === "relay" && wi.current_assignee_id === actor.id),
@@ -1148,6 +1164,9 @@ export async function initiateTaskHandover(
     `Cannot initiate handover from status '${wi.dispatch_status}'.`,
     409,
   );
+  guard(!qaHeld || (isAdmin && wi.current_assignee_id && wi.required_role==="inspector" &&
+    input.handover_type==="qa_return_reassign" && input.expected_generation===wi.execution_generation),
+    "QA_RETURN_HANDOVER_REQUIRED", qaReturnHold, 409);
   guard(input.to_user_id !== wi.current_assignee_id, "HANDOVER_SAME_USER", "Handover target must differ from current assignee.", 422);
 
   guard(input.expected_generation===undefined||wi.execution_generation===input.expected_generation,
@@ -1168,6 +1187,8 @@ export async function initiateTaskHandover(
   });
 
   const preflight = await handoverPreflight(db,wi);
+  guard(!qaHeld || preflight.objects.some((o: {kind:string})=>o.kind==="item" || o.kind==="package"),
+    "HANDOVER_OBJECTS_CHANGED", "Verify the physical items before a QA return handover.", 409);
   const nextGeneration = wi.execution_generation + 1;
   const endedLeases = (
     await db.query<{ id: string; holder_user_id: string }>(
@@ -1214,18 +1235,17 @@ export async function initiateTaskHandover(
   await db.query(
     `update dispatch_work_items
      set dispatch_status = 'handover_pending',
-         paused_at = now(),
-         pause_reason = $2,
+         paused_at = case when $4 then paused_at else now() end,
+         pause_reason = case when $4 then pause_reason else $2 end,
          execution_generation = $3,
          updated_at = now()
      where id = $1`,
-    [wi.id, `Handover pending: ${input.reason}`, nextGeneration],
+    [wi.id, `Handover pending: ${input.reason}`, nextGeneration, qaHeld],
   );
   await syncInspectionTaskDispatch(db, {
     inspectionTaskId: wi.inspection_task_id,
     executionGeneration: nextGeneration,
-    pausedAt: new Date(),
-    pauseReason: `Handover pending: ${input.reason}`,
+    ...(!qaHeld && {pausedAt: new Date(), pauseReason: `Handover pending: ${input.reason}`}),
   });
   await pauseOpenTaskOrWorkItemLaborEvents(db, {
     inspectionTaskId: wi.inspection_task_id,
@@ -1288,7 +1308,7 @@ export async function acceptTaskHandover(
     [snap.work_item_id],
   );
   await requireHandoverScope(db,actor,wi);
-  await requireCanonicalInspectionWork(db,wi);
+  const qaHeld = await requireCanonicalInspectionWork(db,wi);
   const ho = await one<{
     id: string;
     from_user_id: string | null;
@@ -1313,6 +1333,9 @@ export async function acceptTaskHandover(
     403,
   );
 
+  guard(!qaHeld || (ho.handover_type==="qa_return_reassign" && ho.to_user_id===actor.id &&
+    ho.preflight_snapshot.objects?.some(o=>o.kind==="item" || o.kind==="package")),
+    "QA_RETURN_HANDOVER_REQUIRED", qaReturnHold, 409);
   await assertDispatchGatesOpen(db, wi.warehouse_id, wi.inspection_task_id,undefined,ho.to_user_id);
   guard(ho.to_generation===wi.execution_generation,"HANDOVER_SNAPSHOT_STALE","执行版本有变，请主管核对任务。",409);
   await assertWorkstationActiveInWarehouse(db, ho.to_workstation_id, wi.warehouse_id, wi.task_domain);
@@ -1428,7 +1451,7 @@ export async function cancelTaskHandover(
     [snap.work_item_id],
   );
   await requireHandoverScope(db,actor,wi);
-  await requireCanonicalInspectionWork(db,wi);
+  const qaHeld = await requireCanonicalInspectionWork(db,wi);
   const ho = await one<{
     id: string;
     from_user_id: string | null;
@@ -1456,8 +1479,10 @@ export async function cancelTaskHandover(
     [ho.id, actor.id],
   );
 
-  let restoreAssigneeId: string | null = null;
-  if (ho.from_user_id) {
+  // Restoring a QA hold preserves accountability, not permission to execute.
+  guard(!qaHeld || ho.from_user_id, "INSPECTION_CUSTODY_REVIEW_REQUIRED", qaReturnHold, 409);
+  let restoreAssigneeId: string | null = qaHeld ? ho.from_user_id : null;
+  if (!qaHeld && ho.from_user_id) {
     try {
       await assertAssigneeEligible(db, {
         userId: ho.from_user_id,
@@ -1471,7 +1496,7 @@ export async function cancelTaskHandover(
     }
   }
 
-  const nextStatus = restoreAssigneeId ? "assigned" : "queued";
+  const nextStatus = qaHeld ? "paused" : restoreAssigneeId ? "assigned" : "queued";
   const nextGen = wi.execution_generation + 1;
   const updatedWi = await one(
     db,
@@ -1479,21 +1504,20 @@ export async function cancelTaskHandover(
      set current_assignee_id = $2,
          workstation_id = coalesce($3, workstation_id),
          dispatch_status = $4,
-         paused_at = null,
-         pause_reason = null,
+         paused_at = case when $6 then paused_at end,
+         pause_reason = case when $6 then pause_reason end,
          execution_generation = $5,
          updated_at = now()
      where id = $1
      returning id, dispatch_status, current_assignee_id, workstation_id, execution_generation`,
-    [wi.id, restoreAssigneeId, ho.from_workstation_id, nextStatus, nextGen],
+    [wi.id, restoreAssigneeId, ho.from_workstation_id, nextStatus, nextGen, qaHeld],
   );
   await syncInspectionTaskDispatch(db, {
     inspectionTaskId: wi.inspection_task_id,
     assigneeId: restoreAssigneeId,
     workstationId: ho.from_workstation_id,
     executionGeneration: nextGen,
-    pausedAt: null,
-    pauseReason: null,
+    ...(!qaHeld && {pausedAt: null, pauseReason: null}),
     bumpRevision: true,
   });
 
@@ -1526,6 +1550,7 @@ export async function revokeStaffActiveLeases(
 ) {
   if (emergencyDisable) role(actor, "super_admin");
   else role(actor, ...ADMIN_ROLES);
+  guard(reason !== qaReturnHold, "INVALID_REQUEST", "This reason is reserved for submitted QA returns.", 422);
   targetUserId=targetUserId.toLowerCase();
   await lock(db, `staff-execution:${targetUserId}`);
   const candidates = (
