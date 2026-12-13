@@ -380,9 +380,9 @@ export async function hydratePaidTask(db: DB, task: Data, forWork = false) {
   const attrs=task.line_attributes;
   if (task.compiled_modules?.length===0 && attrs?.service_group_id && frozenModuleCoverage(attrs,"M10")) {
     guard(!forWork,"COMMERCIAL_VIDEO_SCOPE_INVALID","Compile the paid video assignment before starting this sample.",409);
-    if (!attrs.paid_scope_blocked?.includes("M10")) {
-      task.line_attributes={...attrs,paid_scope_blocked:[...(attrs.paid_scope_blocked??[]),"M10"]};
-    }
+    // Keep missing evidence distinct from a complete purchase still awaiting
+    // a qualified assignment. Only the latter has no evidence case to open.
+    if (!attrs.paid_scope_blocked?.includes("M10")) task.paid_video_compilation_pending=true;
   }
 }
 

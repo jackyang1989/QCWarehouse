@@ -233,8 +233,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
 
   const paidScopeBlocked = data?.paid_scope_blocked === true ||
     data?.line_attributes?.paid_scope_blocked?.some((code:string) => data.compiled_modules?.includes(code));
-  const videoPlanPending = paidScopeBlocked && data?.compiled_modules?.length===0 &&
-    data.line_attributes?.paid_scope_blocked?.includes("M10");
+  const videoCompilationPending = data?.paid_video_compilation_pending === true;
+  const videoPlanPending = videoCompilationPending || (paidScopeBlocked && data?.compiled_modules?.length===0 &&
+    data.line_attributes?.paid_scope_blocked?.includes("M10"));
   const writable = Boolean(data?.can_resume && !paidScopeBlocked && actor.roles?.includes("inspector"));
   const canStart = Boolean(data?.can_claim && actor.roles?.includes("inspector"));
 
@@ -841,7 +842,9 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
         </div>
         <div className={`actions ${layout.summaryActions}`}>
           <Tag tone={data.state === "IN_PROGRESS" ? "blue" : data.state === "SUBMITTED" ? "green" : "yellow"}>
-            {formatStateLabel(String(data.state))}
+            {paidScopeBlocked && data.state==="READY"
+              ? videoCompilationPending ? say("待编译","Awaiting compilation") : say("待补证","Scope on hold")
+              : formatStateLabel(String(data.state))}
           </Tag>
           {data.reinspection && <Tag tone={summary.pending ? "yellow" : "blue"}>
             {say("本轮复测已录", "Reinspection recorded")} {summary.recorded}/{summary.total}
@@ -903,7 +906,10 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
       {(data.skill_ready===false||data.calibration_ready===false)&&<p className="notice warning">
         {locale==="zh-CN"?"本批次编译时资质或设备校准未齐。正式现场开工前须核实，不得将任务领取当作资质批准。":"Batch qualifications or calibration were incomplete at compilation. Claiming does not approve on-site work."}
       </p>}
-      {paidScopeBlocked && <p role="alert" className="notice warning">{videoPlanPending
+      {paidScopeBlocked && <p role="alert" className="notice warning">{videoCompilationPending
+        ? say("待编译，请仓管完成合规工位核验和选样编译。",
+          "Awaiting compilation. Ask a warehouse supervisor to verify the workstation and compile the sampling plan.")
+        : videoPlanPending
         ? say("原录像委托尚未核实，不能开检。请仓管在原包裹完成选样编译或转售后核查。",
           "Inspection is on hold. A warehouse supervisor must compile the sampling plan on the original parcel or refer the video request for review.")
         : locale === "zh-CN"

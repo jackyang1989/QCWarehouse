@@ -101,6 +101,7 @@ export async function exercisePaidScopeHistory({newClient,customerB,tShirtId,adm
       const row=queue.find((t:any)=>t.id===id);
       assert.ok(row);
       assert.equal(row.paid_scope_blocked,blocked);
+      assert.ok(!("paid_video_compilation_pending" in row));
       assert.equal(row.can_claim,claim);
       if (blocked) {
         assert.equal(row.blocked,true);
@@ -112,6 +113,7 @@ export async function exercisePaidScopeHistory({newClient,customerB,tShirtId,adm
     }
     const detail=(await inspector.fetch("/staff/inspection-tasks/"+id)).body;
     assert.equal(detail.paid_scope_blocked,blocked);
+    assert.ok(!("paid_video_compilation_pending" in detail));
     assert.equal(detail.can_claim,claim);
   }
 
@@ -403,7 +405,9 @@ export async function exerciseArchivedVideo({newClient,customerB,tShirtId,admin,
       for (const row of [detail,...await Promise.all(["/staff/queue","/staff/desk"].map(async url=>
         (await inspector.fetch(url)).body.tasks.find((t:any)=>t.id===task.id)))]) {
         assert.equal(row.paid_scope_blocked,true);
+        assert.ok(!("paid_video_compilation_pending" in row));
         assert.equal(row.can_claim,false);
+        assert.equal(row.can_resume,false);
       }
     }
     const {body:{plan}}=await admin.fetch("/staff/sampling-plans/lock",{
@@ -416,6 +420,8 @@ export async function exerciseArchivedVideo({newClient,customerB,tShirtId,admin,
     if(kind==="intact") {
       // Even a complete purchase is not a station-approved assignment.
       const {body:detail}=await inspector.fetch("/staff/inspection-tasks/"+held[0].id);
+      assert.equal(detail.paid_video_compilation_pending,true);
+      assert.ok(!detail.line_attributes.paid_scope_blocked?.includes("M10"));
       assert.deepEqual(detail.commercial_video_slots,[]);
       assert.deepEqual(detail.commercial_video_evidence,[]);
       assert.ok(!("commercial_snapshot" in detail));
@@ -445,7 +451,9 @@ export async function exerciseArchivedVideo({newClient,customerB,tShirtId,admin,
       for(const row of [(await inspector.fetch(taskPath)).body,...await Promise.all(["/staff/queue","/staff/desk"].map(
         async url=>(await inspector.fetch(url)).body.tasks.find((t:any)=>t.id===task.id)))]) {
         assert.equal(row.paid_scope_blocked,true);
+        assert.equal(row.paid_video_compilation_pending,true);
         assert.equal(row.can_claim,false);
+        assert.equal(row.can_resume,false);
       }
       // Feed the real frozen order into the shared policy as plain data.
       // These are classifier controls, not persisted tasks or a hardware pass.
@@ -459,6 +467,8 @@ export async function exerciseArchivedVideo({newClient,customerB,tShirtId,admin,
           ({...sameLine,state:"READY",order_state:"queued",compiled_modules}));
         const gaps=await queuePaidScopeGaps(db,rows);
         assert.deepEqual(rows.map(row=>queueAction(row,actor,gaps.get(lineId)).can_claim),[false,true,true]);
+        assert.deepEqual(rows.map(row=>queueAction(row,actor,gaps.get(lineId)).paid_video_compilation_pending),
+          [true,undefined,undefined]);
         await hydratePaidTask(db,rows[1],true);
         await hydratePaidTask(db,{...rows[0],line_attributes:{service_group_id:g.id,module_coverages:[]},
           commercial_snapshot:{groups:[]}},true);

@@ -91,7 +91,11 @@ export function blocksPaidWork(compiled:string[]|null|undefined,gaps:string[]=[]
 }
 
 export function queueAction(task:Record<string,any>,actor:Actor,gaps:string[]=task.line_attributes?.paid_scope_blocked??[]) {
-  const paidScopeBlocked=blocksPaidWork(task.compiled_modules,gaps);
+  // Queue rows use the server's line-level gaps; task detail is hydrated
+  // individually. Missing evidence takes priority over compilation on both.
+  const videoCompilationPending=task.compiled_modules?.length===0 && !gaps.includes("M10") &&
+    (gaps.includes(uncompiledPaidVideo) || task.paid_video_compilation_pending===true);
+  const paidScopeBlocked=videoCompilationPending || blocksPaidWork(task.compiled_modules,gaps);
   const assignedElsewhere=Boolean([task.assignee_id,task.dispatch_assignee_id].some(id=>id&&id!==actor.id));
   const paused=Boolean(task.paused_at||["paused","handover_pending","cancelled","completed"].includes(task.dispatch_status));
   const available=task.reinspection?Boolean(task.reinspection.active):["queued","inspecting"].includes(task.order_state)||
@@ -106,6 +110,7 @@ export function queueAction(task:Record<string,any>,actor:Actor,gaps:string[]=ta
       returned_reason:task.reinspection.returns?.[0]?.reason??null,
       independent_operator_required:requester} : {}),
     assigned_elsewhere:assignedElsewhere, blocked, paused, paid_scope_blocked:paidScopeBlocked,
+    ...(videoCompilationPending ? {paid_video_compilation_pending:true} : {}),
     can_claim:canAct&&task.state==="READY",
     can_resume:canAct&&task.state==="IN_PROGRESS"&&task.assignee_id===actor.id&&
       (Boolean(task.reinspection?.active)||task.order_state==="inspecting"||Boolean(task.carton_package_id)),
