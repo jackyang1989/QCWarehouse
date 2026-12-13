@@ -4,7 +4,8 @@ import Link from "next/link";
 import { CustomerEarlyExit } from "./pre-report-exits";
 import { useLocale } from "./locale-context";
 import { useEffect, useRef, useState } from "react";
-import { Action, Empty, ErrorBlock, Panel, request, RequestError, Table, Tag, useLoad, useWorkspaceStamp, type Row } from "./ui";
+import { ParcelBindings } from "./send-items-bindings";
+import { AccessDenialBoundary, Action, ErrorBlock, Panel, request, RequestError, Table, Tag, useLoad, useWorkspaceStamp, type Row } from "./ui";
 
 type BatchChoice = "independent_first" | "wait_for_all";
 
@@ -26,17 +27,6 @@ export function verifiedBatchPreference(data: Row | undefined, orderId: string) 
   };
 }
 
-type ParcelDraft = {
-  tracking_no: string;
-  carrier_code: string;
-  service_group_ids: string[];
-  expected_parcel_qty: string;
-  supplier_alias: string;
-  po_ref: string;
-  purchase_material_ids: string[];
-  customer_note: string;
-};
-
 const SEND_ITEMS_STATUS: Record<string, [string, string]> = {
   paid_awaiting_inbound: ["已付款，待收货", "Paid, awaiting arrival"],
   partially_received: ["部分到仓", "Partially received"],
@@ -52,19 +42,6 @@ const SERVICE_NAMES: Record<string, [string, string]> = {
   compare: ["横向比较", "Sample comparison"],
   reference_match: ["确认样匹配", "Golden sample match"],
 };
-
-function makeDraftParcel(defaultGroupIds: string[]): ParcelDraft {
-  return {
-    tracking_no: "",
-    carrier_code: "",
-    service_group_ids: defaultGroupIds,
-    expected_parcel_qty: "",
-    supplier_alias: "",
-    po_ref: "",
-    purchase_material_ids: [],
-    customer_note: "",
-  };
-}
 
 function sendItemsStatusTone(status?: string): "green" | "yellow" | "blue" | "red" | "gray" | "outline" {
   switch (status) {
@@ -83,22 +60,31 @@ function sendItemsStatusTone(status?: string): "green" | "yellow" | "blue" | "re
   }
 }
 
-export function CustomerSendItemsPanel({
-  orderId,
-  orderPublicNo,
-  focusCode,
-  onUpdated,
-}: {
+type SendItemsProps = {
   orderId: string;
   orderPublicNo: string;
   focusCode?: string;
   onUpdated?: () => void;
-}) {
+};
+
+export function CustomerSendItemsPanel(props: SendItemsProps) {
+  const {locale}=useLocale();
+  const [denied,setDenied]=useState(false);
+  if (denied) return <p className="notice error" role="alert">
+    {locale==="zh-CN"?"访问权限已变更，请重新核实账户后打开。":"Access changed. Verify your account before reopening."}
+    <button className="button sm" type="button" onClick={()=>setDenied(false)}>{locale==="zh-CN"?"重新打开":"Reopen"}</button>
+  </p>;
+  return <AccessDenialBoundary onDenied={()=>setDenied(true)}>
+    <SendItemsWorkspace key={props.orderId} {...props}/>
+  </AccessDenialBoundary>;
+}
+
+function SendItemsWorkspace({orderId,orderPublicNo,focusCode,onUpdated}: SendItemsProps) {
   const { locale } = useLocale();
   const zh = locale === "zh-CN";
   const copy = (chinese: string, english: string) => zh ? chinese : english;
   const stamp = useWorkspaceStamp();
-  const ctx = useLoad("/orders/" + encodeURIComponent(orderId) + "/send-items");
+  const ctx = useLoad("/orders/" + encodeURIComponent(orderId) + "/send-items", {clearOnDenied:true});
   const carriers = useLoad("/carriers");
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -109,23 +95,6 @@ export function CustomerSendItemsPanel({
   const batchAttempt = useRef<{ fingerprint: string; key: string } | null>(null);
   const [trackingPending, setTrackingPending] = useState<boolean>(false);
   const [shippingNote, setShippingNote] = useState<string>("");
-
-  // Multi-parcel add drafts
-  const [draftParcels, setDraftParcels] = useState<ParcelDraft[]>([makeDraftParcel([])]);
-
-  // Link unlinked parcel state
-  const [linkAdviceId, setLinkAdviceId] = useState<string>("");
-  const [linkGroupIds, setLinkGroupIds] = useState<string[]>([]);
-  const [linkExpectedQty, setLinkExpectedQty] = useState<string>("");
-  const [linkSupplierAlias, setLinkSupplierAlias] = useState<string>("");
-  const [linkPoRef, setLinkPoRef] = useState<string>("");
-
-  // Existing parcel binding edits
-  const [editingAdviceId, setEditingAdviceId] = useState<string | null>(null);
-  const [editGroupIds, setEditGroupIds] = useState<string[]>([]);
-  const [editExpectedQty, setEditExpectedQty] = useState<string>("");
-  const [editSupplierAlias, setEditSupplierAlias] = useState<string>("");
-  const [editPoRef, setEditPoRef] = useState<string>("");
 
   // Photo attribution split assignments: requestId -> { orderId -> qtyString }
   const [attrSplitQtys, setAttrSplitQtys] = useState<Record<string, Record<string, string>>>({});
@@ -142,7 +111,6 @@ export function CustomerSendItemsPanel({
   const serviceGroups: Row[] = Array.isArray(data?.service_groups) ? data.service_groups : [];
   const purchaseMaterials: Row[] = Array.isArray(data?.purchase_materials) ? data.purchase_materials : [];
   const parcels: Row[] = Array.isArray(data?.parcels) ? data.parcels : [];
-  const unlinkedParcels: Row[] = Array.isArray(data?.unlinked_parcels) ? data.unlinked_parcels : [];
   const pendingAttributions: Row[] = Array.isArray(data?.pending_attribution_requests)
     ? data.pending_attribution_requests
     : [];
@@ -157,15 +125,6 @@ export function CustomerSendItemsPanel({
     if (!data?.unlocked || !data?.preferences) return;
     setTrackingPending(Boolean(data.preferences.tracking_pending_declared));
     setShippingNote(data.preferences.customer_shipping_note ?? "");
-    const firstGroupId = serviceGroups[0]?.id ? [String(serviceGroups[0].id)] : [];
-    setDraftParcels((prev) =>
-      prev.length === 1 && !prev[0].tracking_no && prev[0].service_group_ids.length === 0 && firstGroupId.length > 0
-        ? [makeDraftParcel(firstGroupId)]
-        : prev,
-    );
-    if (!linkGroupIds.length && firstGroupId.length > 0) {
-      setLinkGroupIds(firstGroupId);
-    }
   }, [orderId, data?.unlocked, data?.preferences, serviceGroups.length]);
 
   const reloadAll = () => {
@@ -179,11 +138,7 @@ export function CustomerSendItemsPanel({
     setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 2500);
   }
 
-  function toggleId(list: string[], id: string): string[] {
-    return list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
-  }
-
-  if (ctx.error) {
+  if (ctx.error && !ctx.interrupted) {
     return (
       <Panel title={copy("寄送样品", "Send Your Items")}>
         <ErrorBlock error={ctx.error} />
@@ -269,6 +224,11 @@ export function CustomerSendItemsPanel({
 
   return (
     <>
+      {ctx.interrupted&&<div role="alert" className="notice warning">
+        {copy("网络中断。下方为上次读取的内容，请重新连接后核对。","Offline. Showing the last loaded data. Reconnect and refresh before submitting.")}
+        <button type="button" className="button sm" onClick={ctx.reload}>{copy("刷新","Refresh")}</button>
+      </div>}
+      <fieldset disabled={ctx.interrupted} style={{display:"contents"}}>
       {actionNotice && (
         <p className="notice" role="status" style={{ marginBottom: 12 }}>
           {actionNotice}
@@ -530,370 +490,8 @@ export function CustomerSendItemsPanel({
         title={copy("卖家运单与委托关联", "4. Seller Tracking & Service-Group Bindings")}
         subtitle={copy("登记卖家运单，为先到仓的包裹关联委托，仓库实收前可调整关联。", "Add one or multiple seller tracking numbers, link zero-order parcels arrived early, and adjust group bindings before physical receipt.")}
       >
-        {parcels.length > 0 ? (
-          <div style={{ marginBottom: 16 }}>
-            <h3 style={{ fontSize: 15, marginBottom: 8 }}>{copy("已登记包裹", "Registered parcels")} ({parcels.length})</h3>
-            {parcels.map((p: Row) => {
-              const isEditing = editingAdviceId === p.advice_id;
-              const bindings: Row[] = Array.isArray(p.bindings) ? p.bindings : [];
-              const firstBinding = bindings[0];
-              const groupBoundIds = bindings
-                .filter((b: Row) => Boolean(b.service_group_id))
-                .map((b: Row) => String(b.service_group_id));
-              return (
-                <div key={p.advice_id} className="card" style={{ padding: 12, marginBottom: 8 }}>
-                  <div className="row between flexwrap" style={{ gap: 8 }}>
-                    <div className="actions">
-                      <Link className="code" href={`/parcels/${p.advice_id}`}>
-                        {p.tracking_norm}
-                      </Link>
-                      <Tag>{String(p.transport_state ?? "pending")}</Tag>
-                      {p.package_state && <Tag tone="green">{String(p.package_state)}</Tag>}
-                      {p.address_snapshot_is_historical && <Tag tone="yellow">{copy("历史收件地址", "Historical address snapshot")}</Tag>}
-                      {!p.editable_bindings && <Tag tone="outline">{copy("实收后已锁定", "Locked after receipt")}</Tag>}
-                    </div>
-                    {p.editable_bindings && (
-                      <button
-                        type="button"
-                        className="button sm"
-                        onClick={() => {
-                          if (isEditing) {
-                            setEditingAdviceId(null);
-                            return;
-                          }
-                          setEditingAdviceId(String(p.advice_id));
-                          setEditGroupIds(groupBoundIds);
-                          setEditExpectedQty(
-                            firstBinding?.expected_parcel_qty != null ? String(firstBinding.expected_parcel_qty) : "",
-                          );
-                          setEditSupplierAlias(firstBinding?.supplier_alias ?? "");
-                          setEditPoRef(firstBinding?.po_ref ?? "");
-                        }}
-                      >
-                        {isEditing ? copy("取消编辑", "Cancel edit") : copy("编辑关联", "Edit binding")}
-                      </button>
-                    )}
-                  </div>
-                  <div className="small muted" style={{ marginTop: 6 }}>
-                    {copy("关联分组", "Bound groups")}{" "}
-                    {groupBoundIds.length > 0
-                      ? bindings
-                          .filter((b: Row) => Boolean(b.service_group_id))
-                          .map((b: Row) => b.group_short_code ?? b.group_label)
-                          .join(", ")
-                      : copy("关联此委托", "Order-level only")}
-                    {firstBinding?.expected_parcel_qty != null && <> · {copy("预计到仓", "Expected quantity")} {firstBinding.expected_parcel_qty}</>}
-                    {firstBinding?.supplier_alias && <> · {copy("供应商", "Supplier")} {firstBinding.supplier_alias}</>}
-                    {firstBinding?.po_ref && <> · {copy("采购单号", "Purchase order")} {firstBinding.po_ref}</>}
-                  </div>
-                  {isEditing && (
-                    <div className="form" style={{ marginTop: 10 }}>
-                      <div className="actions flexwrap">
-                        {serviceGroups.map((g: Row) => (
-                          <label key={g.id} className="row" style={{ gap: 4 }}>
-                            <input
-                              type="checkbox"
-                              checked={editGroupIds.includes(String(g.id))}
-                              onChange={() => setEditGroupIds((prev) => toggleId(prev, String(g.id)))}
-                            />
-                            <span className="small">{g.group_short_code} · {g.group_label}</span>
-                          </label>
-                        ))}
-                      </div>
-                      <div className="fields three">
-                        <label>
-                          {copy("预计到仓数量", "Expected qty")}
-                          <input
-                            type="number"
-                            min={1}
-                            value={editExpectedQty}
-                            onChange={(e) => setEditExpectedQty(e.target.value)}
-                          />
-                        </label>
-                        <label>
-                          {copy("供应商简称", "Supplier alias")}
-                          <input value={editSupplierAlias} onChange={(e) => setEditSupplierAlias(e.target.value)} />
-                        </label>
-                        <label>
-                          {copy("采购单号", "PO reference")}
-                          <input value={editPoRef} onChange={(e) => setEditPoRef(e.target.value)} />
-                        </label>
-                      </div>
-                      <Action
-                        primary
-                        sm
-                        run={async () => {
-                          await request(
-                            `/orders/${encodeURIComponent(orderId)}/parcels/${encodeURIComponent(String(p.advice_id))}/binding`,
-                            "PATCH",
-                            {
-                              service_group_ids: editGroupIds,
-                              expected_parcel_qty: editExpectedQty.trim() ? Number(editExpectedQty) : null,
-                              supplier_alias: editSupplierAlias.trim() || null,
-                              po_ref: editPoRef.trim() || null,
-                            },
-                          );
-                          setEditingAdviceId(null);
-                          setActionNotice(copy(`已更新运单 ${p.tracking_norm} 的关联。`, `Updated bindings for ${p.tracking_norm}.`));
-                          reloadAll();
-                        }}
-                      >
-                        {copy("保存包裹关联", "Save Parcel Binding")}
-                      </Action>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        ) : (
-          <Empty>{copy("此委托尚未登记运单。", "No seller tracking numbers registered on this order yet.")}</Empty>
-        )}
-
-        {!videoPaused && unlinkedParcels.length > 0 && (
-          <div className="card" style={{ padding: 12, marginBottom: 16 }}>
-            <h3 style={{ fontSize: 15, marginBottom: 6 }}>{copy("关联未委托包裹", "Link uncommissioned parcels")} ({unlinkedParcels.length})</h3>
-            <div className="form">
-              <label>
-                {copy("选择已到仓或已预报的包裹", "Select arrived or pre-registered parcel")}
-                <select value={linkAdviceId} onChange={(e) => setLinkAdviceId(e.target.value)}>
-                  <option value="">{copy("请选择包裹…", "Choose parcel…")}</option>
-                  {unlinkedParcels.map((u: Row) => (
-                    <option key={u.advice_id} value={u.advice_id}>
-                      {u.tracking_norm} ({u.package_state ?? u.transport_state})
-                      {u.received_quantity != null ? copy(` · 已登记 ${u.received_quantity} 件`, ` · ${u.received_quantity} units logged`) : ""}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <div className="actions flexwrap">
-                {serviceGroups.map((g: Row) => (
-                  <label key={g.id} className="row" style={{ gap: 4 }}>
-                    <input
-                      type="checkbox"
-                      checked={linkGroupIds.includes(String(g.id))}
-                      onChange={() => setLinkGroupIds((prev) => toggleId(prev, String(g.id)))}
-                    />
-                    <span className="small">{g.group_short_code} · {g.group_label}</span>
-                  </label>
-                ))}
-              </div>
-              <div className="fields three">
-                <label>
-                  {copy("预计到仓数量", "Expected qty")}
-                  <input type="number" min={1} value={linkExpectedQty} onChange={(e) => setLinkExpectedQty(e.target.value)} />
-                </label>
-                <label>
-                  {copy("供应商简称", "Supplier alias")}
-                  <input value={linkSupplierAlias} onChange={(e) => setLinkSupplierAlias(e.target.value)} />
-                </label>
-                <label>
-                  {copy("采购单号", "PO reference")}
-                  <input value={linkPoRef} onChange={(e) => setLinkPoRef(e.target.value)} />
-                </label>
-              </div>
-              <Action
-                primary
-                disabled={!linkAdviceId}
-                run={async () => {
-                  await request(`/orders/${encodeURIComponent(orderId)}/parcels/link`, "POST", {
-                    advice_id: linkAdviceId,
-                    service_group_ids: linkGroupIds,
-                    expected_parcel_qty: linkExpectedQty.trim() ? Number(linkExpectedQty) : null,
-                    supplier_alias: linkSupplierAlias.trim() || null,
-                    po_ref: linkPoRef.trim() || null,
-                  });
-                  setLinkAdviceId("");
-                  setLinkExpectedQty("");
-                  setLinkSupplierAlias("");
-                  setLinkPoRef("");
-                  setActionNotice(copy("已将包裹关联到此委托。", "Linked existing parcel to this order."));
-                  reloadAll();
-                }}
-              >
-                {copy("关联到此委托", "Link Parcel to Order")}
-              </Action>
-            </div>
-          </div>
-        )}
-
-        {videoPaused ? <p className="notice warning" role="status">{shippingPause}</p> :
-        <div className="card" style={{ padding: 12 }}>
-          <h3 style={{ fontSize: 15, marginBottom: 6 }}>{copy("登记卖家运单", "Register Seller Tracking Number(s)")}</h3>
-          <div className="form">
-            {draftParcels.map((draft, idx) => (
-              <div key={idx} className="card" style={{ padding: 10, marginBottom: 8 }}>
-                <div className="row between" style={{ marginBottom: 6 }}>
-                  <strong className="small">{copy("包裹", "Parcel")} {idx + 1}</strong>
-                  {draftParcels.length > 1 && (
-                    <button
-                      type="button"
-                      className="button sm"
-                      onClick={() => setDraftParcels((prev) => prev.filter((_, i) => i !== idx))}
-                    >
-                      {copy("移除", "Remove")}
-                    </button>
-                  )}
-                </div>
-                <div className="fields">
-                  <label>
-                    {copy("运单号", "Tracking number")}
-                    <input
-                      value={draft.tracking_no}
-                      onChange={(e) =>
-                        setDraftParcels((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, tracking_no: e.target.value } : row)),
-                        )
-                      }
-                      placeholder="SF1234567890"
-                    />
-                  </label>
-                  <label>
-                    {copy("承运商（选填）", "Carrier (Optional)")}
-                    <select
-                      value={draft.carrier_code}
-                      onChange={(e) =>
-                        setDraftParcels((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, carrier_code: e.target.value } : row)),
-                        )
-                      }
-                    >
-                      <option value="">{copy("自动识别", "Auto-detect")}</option>
-                      {carrierChoices.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-                <div className="fields three">
-                  <label>
-                    {copy("预计到仓数量（选填）", "Expected qty (Optional)")}
-                    <input
-                      type="number"
-                      min={1}
-                      value={draft.expected_parcel_qty}
-                      onChange={(e) =>
-                        setDraftParcels((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, expected_parcel_qty: e.target.value } : row)),
-                        )
-                      }
-                    />
-                  </label>
-                  <label>
-                    {copy("供应商简称（选填）", "Supplier alias (Optional)")}
-                    <input
-                      value={draft.supplier_alias}
-                      onChange={(e) =>
-                        setDraftParcels((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, supplier_alias: e.target.value } : row)),
-                        )
-                      }
-                    />
-                  </label>
-                  <label>
-                    {copy("采购单号（选填）", "PO ref (Optional)")}
-                    <input
-                      value={draft.po_ref}
-                      onChange={(e) =>
-                        setDraftParcels((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, po_ref: e.target.value } : row)),
-                        )
-                      }
-                    />
-                  </label>
-                </div>
-                {serviceGroups.length > 0 && (
-                  <div style={{ marginTop: 6 }}>
-                    <span className="small muted">{copy("关联委托分组", "Bind Service Group(s):")}</span>
-                    <div className="actions flexwrap" style={{ marginTop: 4 }}>
-                      {serviceGroups.map((g: Row) => (
-                        <label key={g.id} className="row" style={{ gap: 4 }}>
-                          <input
-                            type="checkbox"
-                            checked={draft.service_group_ids.includes(String(g.id))}
-                            onChange={() =>
-                              setDraftParcels((prev) =>
-                                prev.map((row, i) =>
-                                  i === idx ? { ...row, service_group_ids: toggleId(row.service_group_ids, String(g.id)) } : row,
-                                ),
-                              )
-                            }
-                          />
-                          <span className="small">{g.group_short_code} · {g.group_label}</span>
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {purchaseMaterials.length > 0 && (
-                  <div style={{ marginTop: 6 }}>
-                    <span className="small muted">{copy("关联已有资料", "Reuse Existing Step-2 Material(s):")}</span>
-                    <div className="actions flexwrap" style={{ marginTop: 4 }}>
-                      {purchaseMaterials.map((m: Row) => (
-                        <label key={m.id} className="row" style={{ gap: 4 }}>
-                          <input
-                            type="checkbox"
-                            checked={draft.purchase_material_ids.includes(String(m.id))}
-                            onChange={() =>
-                              setDraftParcels((prev) =>
-                                prev.map((row, i) =>
-                                  i === idx
-                                    ? { ...row, purchase_material_ids: toggleId(row.purchase_material_ids, String(m.id)) }
-                                    : row,
-                                ),
-                              )
-                            }
-                          />
-                          <span className="small">{m.original_filename ?? m.material_kind}</span>
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            ))}
-            <div className="actions">
-              <button
-                type="button"
-                className="button sm"
-                onClick={() =>
-                  setDraftParcels((prev) => [
-                    ...prev,
-                    makeDraftParcel(serviceGroups[0]?.id ? [String(serviceGroups[0].id)] : []),
-                  ])
-                }
-              >
-                {copy("添加运单", "+ Add another tracking number")}
-              </button>
-              <Action
-                primary
-                disabled={draftParcels.every((d) => !d.tracking_no.trim())}
-                run={async () => {
-                  const payload = draftParcels
-                    .filter((d) => d.tracking_no.trim().length > 0)
-                    .map((d) => ({
-                      tracking_no: d.tracking_no.trim(),
-                      ...(d.carrier_code ? { carrier_code: d.carrier_code } : {}),
-                      ...(d.service_group_ids.length ? { service_group_ids: d.service_group_ids } : {}),
-                      ...(d.expected_parcel_qty.trim() ? { expected_parcel_qty: Number(d.expected_parcel_qty) } : {}),
-                      ...(d.supplier_alias.trim() ? { supplier_alias: d.supplier_alias.trim() } : {}),
-                      ...(d.po_ref.trim() ? { po_ref: d.po_ref.trim() } : {}),
-                      ...(d.purchase_material_ids.length ? { purchase_material_ids: d.purchase_material_ids } : {}),
-                      ...(d.customer_note.trim() ? { customer_note: d.customer_note.trim() } : {}),
-                    }));
-                  await request(`/orders/${encodeURIComponent(orderId)}/parcels`, "POST", { parcels: payload });
-                  setDraftParcels([makeDraftParcel(serviceGroups[0]?.id ? [String(serviceGroups[0].id)] : [])]);
-                  setActionNotice(copy(`已登记 ${payload.length} 个卖家运单。`, `Registered ${payload.length} tracking numbers.`));
-                  reloadAll();
-                }}
-              >
-                {copy("保存运单", "Save Tracking Number(s)")}
-              </Action>
-            </div>
-          </div>
-        </div>}
+        <ParcelBindings orderId={orderId} data={data} carriers={carrierChoices} paused={videoPaused?shippingPause:undefined}
+          busy={ctx.refreshing||ctx.interrupted} reload={reloadAll}/>
       </Panel>
 
       {pendingAttributions.length > 0 && (
@@ -1106,6 +704,7 @@ export function CustomerSendItemsPanel({
             requests={exitRequests} busy={ctx.refreshing} focusCode={focusCode} refresh={reloadAll}/>
         </div>
       </Panel>
+      </fieldset>
     </>
   );
 }

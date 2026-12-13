@@ -4,7 +4,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import Stripe from "stripe";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
-import "./pre-report-exit-ui.test.mts";
 
 const target = process.env.TEST_DATABASE_URL;
 assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
@@ -280,6 +279,7 @@ async function createAndSettleCartOrder(
   qty: number,
   groupLabel: string,
   withMaterial = false,
+  secondLabel?: string,
 ) {
   const created = await client.fetch("/me/commerce/carts", { ui_locale_at_creation: "en-US" }, "POST", 201);
   const cartId = created.body.cart.id as string;
@@ -299,6 +299,15 @@ async function createAndSettleCartOrder(
     201,
   );
   const groupId = grp.service_group.id as string;
+  let secondGroupId:string|undefined;
+  if (secondLabel) {
+    const added=await client.fetch(`/me/commerce/carts/${cartId}/service-groups`,{
+      service_type:"inspection",group_label:secondLabel,catalog_product_type_id:productTypeId,
+      expected_inbound_qty:1,purchased_base_inspection_qty:1,preset:"basic",module_coverages:[],
+    },"POST",201);
+    secondGroupId=added.body.service_group.id;
+    assert(secondGroupId&&secondGroupId!==groupId);
+  }
 
   let materialId: string | undefined;
   if (withMaterial) {
@@ -382,7 +391,7 @@ async function createAndSettleCartOrder(
     process.env.QCW_DEMO = "1";
   }
 
-  return { cartId, groupId, orderId, orderPublicNo, materialId };
+  return { cartId, groupId, orderId, orderPublicNo, materialId, secondGroupId };
 }
 
 before(async () => {
@@ -589,7 +598,7 @@ test("T38-1: Pre-payment boundary, settlement auto-unlock, group short codes, ma
 });
 
 test("T38-2: Zero-OCR multi-parcel registration, delivery preferences, pre-receipt edit & post-receipt lock", async () => {
-  const ord = await createAndSettleCartOrder(clientA, customerA, tShirtId, 12, "W38 Multi-Parcel Tee", true);
+  const ord = await createAndSettleCartOrder(clientA, customerA, tShirtId, 12, "W38 Multi-Parcel Tee", true, "W38 Secondary");
 
   // Update batch delivery preferences
   const initialPreferences = (await clientA.fetch(`/orders/${ord.orderId}/send-items`)).body.preferences;
@@ -609,6 +618,24 @@ test("T38-2: Zero-OCR multi-parcel registration, delivery preferences, pre-recei
   assert(!("batch_choice_by" in prefRes.body));
   assert.equal(prefRes.body.customer_shipping_note, "Split 2 cartons cleanly");
 
+  const start=(await clientA.fetch(`/orders/${ord.orderId}/send-items`)).body;
+  const lineA=start.order_lines.find((l:any)=>l.options?.service_group_id===ord.groupId).id;
+  const lineB=start.order_lines.find((l:any)=>l.options?.service_group_id===ord.secondGroupId).id;
+  assert.notEqual(lineA,lineB);
+  const deadlineA="2036-04-16T15:20:46.123+08:00";
+  const deadlineB="2036-04-10T09:45:00+08:00";
+  const orderPath=`/orders/${ord.orderId}/parcels`;
+  const material=ord.materialId!;
+  const note="PO 包裹 A · keep original text";
+  const invalidLines=await clientA.fetch(orderPath,{
+    tracking_no:"SFW38NOLOSTLINE",order_line_ids:[lineA,lineB],
+  },"POST",422);
+  assert.equal(invalidLines.body.error.code,"PARCEL_BINDING_LINES_AMBIGUOUS");
+  await clientA.fetch(orderPath,{
+    tracking_no:"SFW38NOLOSTLINE",service_group_ids:[ord.groupId,ord.secondGroupId],order_line_ids:[lineB,lineA],
+  },"POST",404);
+  await clientA.fetch(orderPath,{tracking_no:"SFW38NOLOSTLINE",declared_return_deadline_at:"2036-04-16T15:20:46"},"POST",422);
+  assert.equal((await pool.query("SELECT 1 FROM tracking_records WHERE tracking_norm='SFW38NOLOSTLINE'")).rowCount,0);
   // Register 2 parcels in one batch directly without any OCR upload
   const regRes = await clientA.fetch(
     `/orders/${ord.orderId}/parcels`,
@@ -617,7 +644,10 @@ test("T38-2: Zero-OCR multi-parcel registration, delivery preferences, pre-recei
         {
           tracking_no: "SFW38MULTI001",
           carrier_code: "sf",
-          service_group_ids: [ord.groupId],
+          service_group_ids: [ord.groupId,ord.secondGroupId],
+          order_line_ids: [lineA,lineB],
+          declared_return_deadline_at: deadlineA,
+          customer_note: note,
           expected_parcel_qty: 6,
           supplier_alias: "Supplier Alpha",
           po_ref: "PO-W38-A",
@@ -638,6 +668,39 @@ test("T38-2: Zero-OCR multi-parcel registration, delivery preferences, pre-recei
   assert.equal(regRes.body.parcels.length, 2);
   const advice1Id = regRes.body.parcels[0].advice_id as string;
 
+  const read=async()=> (await clientA.fetch(`/orders/${ord.orderId}/send-items`)).body.parcels;
+  const parcelRows=async(advice:string)=>(await read()).find((p:any)=>p.advice_id===advice).bindings;
+  const path=orderPath+"/"+advice1Id+"/binding";
+  const advice2Id=regRes.body.parcels[1].advice_id;
+  const beforeSecond=await parcelRows(advice2Id);
+  const original=await parcelRows(advice1Id);
+  assert.equal(original.length,2);
+  const a=original.find((r:any)=>r.service_group_id===ord.groupId);
+  const b=original.find((r:any)=>r.service_group_id===ord.secondGroupId);
+  assert.equal(a.order_line_id,lineA);
+  assert.equal(b.order_line_id,lineB);
+  assert.match(a.binding_revision,/^\d+$/);
+  assert.equal(a.declared_return_deadline_at,new Date(deadlineA).toISOString());
+  assert.deepEqual(a.purchase_material_ids,[material]);
+  const token=(r:any)=>({binding_id:r.id,expected_binding_revision:r.binding_revision});
+  const write=await clientA.fetch(path,{...token(b),expected_parcel_qty:1,supplier_alias:"Factory B",
+    po_ref:"B-PO",declared_return_deadline_at:deadlineB,customer_note:"Batch B"},"PATCH");
+  assert.notEqual(write.body.binding_revision,b.binding_revision);
+  const b1=(await parcelRows(advice1Id)).find((r:any)=>r.id===b.id);
+  assert.equal(b1.declared_return_deadline_at,new Date(deadlineB).toISOString());
+  assert.equal((await clientA.fetch(path,{...token(b),customer_note:"Stale"},"PATCH",409)).body.error.code,
+    "PARCEL_BINDING_CHANGED");
+  assert.equal((await clientA.fetch(path,{supplier_alias:"Do not guess"},"PATCH",409)).body.error.code,
+    "PARCEL_BINDING_TARGET_REQUIRED");
+  await clientA.fetch(path,{...token(a),order_line_ids:[lineB]},"PATCH",404);
+  await clientA.fetch(path,{...token(a),service_group_ids:[],order_line_ids:[]},"PATCH",409);
+  await clientA.fetch(path,{...token(a),service_group_ids:[ord.secondGroupId],confirm_target_change:true},"PATCH",409);
+  await clientA.fetch(path,{...token(beforeSecond[0]),customer_note:"Different waybill"},"PATCH",404);
+  await clientB.fetch(path,{...token(a),expected_parcel_qty:1},"PATCH",404);
+  await clientA.fetch(orderPath+"/link",{advice_id:advice1Id,service_group_ids:[ord.groupId],customer_note:"Overwrote!"},"POST",409);
+  await clientA.fetch(orderPath,{tracking_no:"SFW38MULTI001",carrier_code:"sf",service_group_ids:[ord.groupId]},"POST",409);
+  assert.deepEqual((await parcelRows(advice1Id)).find((r:any)=>r.id===a.id),a);
+
   // Edit binding while parcel is still pre-receipt
   const patchRes = await clientA.fetch(
     `/orders/${ord.orderId}/parcels/${advice1Id}/binding`,
@@ -649,7 +712,78 @@ test("T38-2: Zero-OCR multi-parcel registration, delivery preferences, pre-recei
     "PATCH",
     200,
   );
-  assert.deepEqual(patchRes.body.service_group_ids, [ord.groupId]);
+  assert.deepEqual(patchRes.body.service_group_ids.sort(),[ord.groupId,ord.secondGroupId].sort());
+  const after=await parcelRows(advice1Id);
+  assert.equal(after.length,2);
+  const a1=after.find((r:any)=>r.id===a.id);
+  assert.equal(patchRes.body.binding_id,a.id);
+  assert.deepEqual(a1,{...a,expected_parcel_qty:8,supplier_alias:"Supplier Alpha Revised",
+    updated_at:a1.updated_at,binding_revision:patchRes.body.binding_revision});
+  assert.equal(a1.po_ref,"PO-W38-A");
+  assert.equal(a1.customer_note,note);
+  assert.deepEqual(a1.purchase_material_ids,[material]);
+  assert.equal(a1.declared_return_deadline_at,new Date(deadlineA).toISOString());
+  assert.deepEqual(after.find((r:any)=>r.id===b.id),b1);
+  assert.deepEqual(await parcelRows(advice2Id),beforeSecond);
+
+  // Explicit clears affect exactly this row; a lost response replays one save.
+  const clear={...token(b1),declared_return_deadline_at:null,customer_note:null,
+    purchase_material_ids:[],supplier_alias:null,po_ref:null,expected_parcel_qty:null};
+  const requestKey=randomUUID();
+  const cleared=(await clientA.fetch(path,clear,"PATCH",200,requestKey)).body;
+  assert.deepEqual((await clientA.fetch(path,clear,"PATCH",200,requestKey)).body,cleared);
+  const b2=(await parcelRows(advice1Id)).find((r:any)=>r.id===b.id);
+  for(const k of ["declared_return_deadline_at","customer_note","supplier_alias","po_ref","expected_parcel_qty"]) {
+    assert.equal(b2[k],null,k);
+  }
+  assert.deepEqual(b2.purchase_material_ids,[]);
+  assert.equal(b2.order_line_id,lineB);
+  assert.deepEqual((await parcelRows(advice1Id)).find((r:any)=>r.id===a.id),a1);
+
+  // Append creates a genuinely new row. Missing metadata cannot be inherited from A.
+  const append=await clientA.fetch(orderPath+"/"+advice2Id+"/binding",{
+    append_binding:true,service_group_ids:[ord.secondGroupId],declared_return_deadline_at:deadlineB,
+  },"PATCH");
+  const appended=await parcelRows(advice2Id);
+  assert.equal(appended.length,2);
+  assert.deepEqual(appended.find((r:any)=>r.id===beforeSecond[0].id),beforeSecond[0]);
+  const rowB=appended.find((r:any)=>r.id===append.body.binding_id);
+  assert.equal(rowB.supplier_alias,null);
+  assert.equal(rowB.order_line_id,lineB);
+
+  // 046 permits only one ungrouped row. Neither a repeated link nor a partial
+  // PATCH may turn line A's deadline into line B's evidence without consent.
+  const loose=(await clientA.fetch("/me/parcels",{
+    address_id:initialAddressId,tracking_no:"SFW38LINEONLY",carrier_code:"sf",
+  },"POST",201)).body.id;
+  const toLink={advice_id:loose,order_line_ids:[lineA],declared_return_deadline_at:deadlineA,purchase_material_ids:[material]};
+  await clientA.fetch(orderPath+"/link",toLink);
+  const from=(await parcelRows(loose))[0];
+  const linePath=orderPath+"/"+loose+"/binding";
+  assert.equal((await clientA.fetch(orderPath+"/link",{advice_id:loose,order_line_ids:[lineB]},"POST",409)).body.error.code,
+    "PARCEL_BINDING_EXISTS");
+  assert.equal((await clientA.fetch(linePath,{...token(from),order_line_ids:[lineB]},"PATCH",409)).body.error.code,
+    "PARCEL_BINDING_CONFIRM_REQUIRED");
+  await clientA.fetch(linePath,{binding_id:from.id,confirm_target_change:true,order_line_ids:[lineB]},"PATCH",409);
+  assert.deepEqual((await parcelRows(loose))[0],from);
+  await clientA.fetch(linePath,{...token(from),confirm_target_change:true,order_line_ids:[lineB],
+    declared_return_deadline_at:null,purchase_material_ids:[]},"PATCH");
+  const moved=(await parcelRows(loose))[0];
+  assert.equal(moved.id,from.id);
+  assert.equal(moved.order_line_id,lineB);
+  assert.equal(moved.declared_return_deadline_at,null);
+  assert.deepEqual(moved.purchase_material_ids,[]);
+  assert.equal(moved.binding_source,"customer_post_link");
+
+  // A real receipt lock on another parcel cannot be bypassed by omitting the
+  // count if warehouse identity evidence is already present.
+  const legacyPkg=randomUUID();
+  await pool.query(`INSERT INTO packages(id,code,org_id,advice_id,received_by,received_at,received_quantity,state)
+    VALUES ($1,$2,$3,$4,$5,now(),NULL,'stored')`,[legacyPkg,"P-W38L-"+legacyPkg.slice(0,6),customerA.orgId,loose,receivingId]);
+  await pool.query(`INSERT INTO warehouse_items(code,org_id,package_id,intake_batch_id,identity_state,condition_state,custody_state,received_at)
+    VALUES($1,$2,$3,$4,'identified','good','stored',now())`,["W38L-"+legacyPkg.slice(0,6),customerA.orgId,legacyPkg,randomUUID()]);
+  await clientA.fetch(linePath,{...token(moved),expected_parcel_qty:2},"PATCH",409);
+  assert.deepEqual((await parcelRows(loose))[0],moved);
 
   // Simulate physical warehouse check-in for advice1Id
   const pkgId = randomUUID();
@@ -675,10 +809,43 @@ test("T38-2: Zero-OCR multi-parcel registration, delivery preferences, pre-recei
     409,
   );
   assert.equal(lockErr.body.error.code, "PARCEL_LOCKED_AFTER_RECEIPT");
+  await clientA.fetch(orderPath+"/link",{advice_id:advice1Id,declared_return_deadline_at:null},"POST",409);
+  await clientA.fetch(orderPath,{tracking_no:"SFW38MULTI001",carrier_code:"sf",customer_note:"Locked"},"POST",409);
+  assert.deepEqual((await parcelRows(advice1Id)).find((r:any)=>r.id===a.id),a1);
+});
+
+test("T38-2u: Same serializer used by the browser distinguishes omitted and cleared values, always in warehouse time",async()=>{
+  const {chinaDeadline,deadlineInstant,deadlineRemaining,bindingPayload}=await import("../app/send-items-bindings");
+  const stamp="2035-04-23T12:04:05.678Z";
+  const row={id:randomUUID(),binding_revision:"1780000000000123",service_group_id:randomUUID(),
+    declared_return_deadline_at:stamp,customer_note:"客注 verbatim",supplier_alias:"AB",po_ref:"PO",
+    purchase_material_ids:[randomUUID()],expected_parcel_qty:4};
+  const fields=new FormData();
+  fields.set("target","group:"+row.service_group_id);
+  fields.set("deadline",chinaDeadline(stamp));
+  fields.set("materials",row.purchase_material_ids[0]);
+  for(const name of ["supplier_alias","po_ref","customer_note"] as const) fields.set(name,row[name]);
+  fields.set("expected_parcel_qty","6");
+  const token={binding_id:row.id,expected_binding_revision:row.binding_revision};
+  assert.deepEqual(bindingPayload(fields,"",row),{...token,expected_parcel_qty:6});
+  assert.equal(chinaDeadline(stamp),"2035-04-23T20:04:05.678");
+  assert.equal(deadlineInstant("2035-04-23T20:04:05.678"),stamp);
+  assert.equal(deadlineInstant("2035-04-24T00:00"),"2035-04-23T16:00:00.000Z");
+  assert.match(deadlineRemaining(100,100,(_,en)=>en),/passed/);
+  assert.match(deadlineRemaining(60_000,0,(zh)=>zh),/剩余.*1 分钟/);
+  fields.delete("materials");
+  fields.set("deadline","");
+  fields.set("customer_note","");
+  fields.set("expected_parcel_qty","4");
+  assert.deepEqual(bindingPayload(fields,"",row),{...token,purchase_material_ids:[],declared_return_deadline_at:null,customer_note:null});
+  fields.set("target","order");
+  fields.set("confirm","on");
+  assert.deepEqual(bindingPayload(fields,"",row),{...token,purchase_material_ids:[],declared_return_deadline_at:null,customer_note:null,
+    confirm_target_change:true,service_group_ids:[],order_line_ids:[]});
 });
 
 test("T38-3: T59 historical warehouse address snapshot protection & T63 zero-order pre-arrived parcel post-linking", async () => {
-  const ord1 = await createAndSettleCartOrder(clientA, customerA, tShirtId, 5, "W38 Historical Addr Tee", false);
+  const ord1 = await createAndSettleCartOrder(clientA, customerA, tShirtId, 5, "W38 Historical Addr Tee", true);
 
   // Register parcel under initial warehouse address
   const reg = await clientA.fetch(
@@ -744,24 +911,59 @@ test("T38-3: T59 historical warehouse address snapshot protection & T63 zero-ord
   );
   const unlinkedAdviceId = unlinkedReg.body.id as string;
 
-  const ord2 = await createAndSettleCartOrder(clientA, customerA, tShirtId, 4, "W38 Post-Link Order", false);
-  const preLinkCtx = await clientA.fetch(`/orders/${ord2.orderId}/send-items`);
-  assert(preLinkCtx.body.unlinked_parcels.some((u: { advice_id: string }) => u.advice_id === unlinkedAdviceId));
+  const earlyPackage=randomUUID();
+  await pool.query(`INSERT INTO packages(id,code,org_id,advice_id,received_by,received_at,received_quantity,state)
+    VALUES ($1,$2,$3,$4,$5,now(),5,'checked_in')`,
+    [earlyPackage,"P38-ARR-"+earlyPackage.slice(0,7),customerA.orgId,unlinkedAdviceId,receivingId]);
 
-  const linkRes = await clientA.fetch(`/orders/${ord2.orderId}/parcels/link`, {
-    advice_id: unlinkedAdviceId,
-    service_group_ids: [ord2.groupId],
-    expected_parcel_qty: 4,
-    supplier_alias: "Early Sender Co.",
-  });
-  assert.deepEqual(linkRes.body.service_group_ids, [ord2.groupId]);
+  const ord2=await createAndSettleCartOrder(clientA,customerA,tShirtId,4,"W38 Post-Link Order",true,"Second post-link group");
+  const preLinkCtx=await clientA.fetch(`/orders/${ord2.orderId}/send-items`);
+  assert(preLinkCtx.body.unlinked_parcels.some((u:any)=>u.advice_id===unlinkedAdviceId&&u.received_quantity===5));
+  const linkPath=`/orders/${ord2.orderId}/parcels/link`;
+  const first={service_group_ids:[ord2.groupId],expected_parcel_qty:4,supplier_alias:"Early Sender Co.",
+    customer_note:"到仓原文 · first",purchase_material_ids:[ord2.materialId!],declared_return_deadline_at:"2035-10-18T10:00:00+08:00"};
+  const second={service_group_ids:[ord2.secondGroupId],expected_parcel_qty:1,supplier_alias:"Second",
+    declared_return_deadline_at:"2035-10-16T02:00:00Z"};
+  const firstLine=preLinkCtx.body.order_lines.find((l:any)=>l.options?.service_group_id===ord2.groupId).id;
+  const link=(bindings:unknown[])=>({advice_id:unlinkedAdviceId,bindings});
+  // Every rejected request must leave the counted parcel eligible for a real first link.
+  await clientA.fetch(linkPath,{...link([first,second]),...first},"POST",422);
+  await clientA.fetch(linkPath,link([first,first]),"POST",409);
+  await clientA.fetch(linkPath,link([first,{order_line_ids:[firstLine]}]),"POST",409);
+  await clientA.fetch(linkPath,link([first,{...second,service_group_ids:[ord1.groupId]}]),"POST",404);
+  assert.equal((await clientA.fetch(linkPath,link([first,{...second,purchase_material_ids:[ord1.materialId!]}]),"POST",404)).body.error.code,
+    "PURCHASE_MATERIAL_NOT_FOUND");
+  assert.equal((await pool.query("SELECT 1 FROM advice_orders WHERE advice_id=$1",[unlinkedAdviceId])).rowCount,0);
+  assert.equal((await pool.query("SELECT 1 FROM parcel_group_bindings WHERE advice_id=$1",[unlinkedAdviceId])).rowCount,0);
+  const key=randomUUID();
+  const bound=link([first,second]);
+  const linkRes=await clientA.fetch(linkPath,bound,"POST",200,key);
+  assert.deepEqual(linkRes.body.service_group_ids,[ord2.groupId,ord2.secondGroupId]);
+  assert.deepEqual((await clientA.fetch(linkPath,bound,"POST",200,key)).body,linkRes.body);
 
-  const linkedCtx = await clientA.fetch(`/orders/${ord2.orderId}/send-items`);
-  assert.equal(linkedCtx.body.preferences.batch_choice, null);
-  assert(linkedCtx.body.parcels.some((p: { advice_id: string }) => p.advice_id === unlinkedAdviceId));
+  const linkedCtx=await clientA.fetch(`/orders/${ord2.orderId}/send-items`);
+  assert.equal(linkedCtx.body.preferences.batch_choice,null);
+  const early=linkedCtx.body.parcels.find((p:any)=>p.advice_id===unlinkedAdviceId);
+  assert.equal(early.editable_bindings,false);
+  assert.equal(early.bindings.length,2);
+  for(const row of [first,second]) {
+    const b=early.bindings.find((r:any)=>r.service_group_id===row.service_group_ids[0]);
+    assert.equal(b.expected_parcel_qty,row.expected_parcel_qty);
+    assert.equal(b.binding_source,"customer_post_link");
+    assert.equal(b.declared_return_deadline_at,new Date(row.declared_return_deadline_at).toISOString());
+    assert.deepEqual(b.purchase_material_ids,"purchase_material_ids" in row?row.purchase_material_ids:[]);
+    assert.equal(b.customer_note,"customer_note" in row?row.customer_note:null);
+  }
+  await clientA.fetch(linkPath,bound,"POST",409);
+  await clientA.fetch(`/orders/${ord2.orderId}/parcels/${unlinkedAdviceId}/binding`,{
+    binding_id:early.bindings[0].id,declared_return_deadline_at:null,
+  },"PATCH",409);
+  await clientA.fetch(`/orders/${ord1.orderId}/parcels/link`,{advice_id:unlinkedAdviceId,service_group_ids:[ord1.groupId]},"POST",409);
+  assert.equal((await pool.query("SELECT received_quantity FROM packages WHERE id=$1",[earlyPackage])).rows[0].received_quantity,5);
 
   // Customer B cannot hijack Customer A's unlinked parcel
-  const ordB = await createAndSettleCartOrder(clientB, customerB, tShirtId, 2, "W38 CustB Order", false);
+  const ordB = await createAndSettleCartOrder(clientB, customerB, tShirtId, 2, "W38 CustB Order", true);
+  await clientA.fetch(`/orders/${ord1.orderId}/parcels/${adviceId}/binding`,{purchase_material_ids:[ordB.materialId]},"PATCH",404);
   await clientB.fetch(
     `/orders/${ordB.orderId}/parcels/link`,
     { advice_id: unlinkedAdviceId, service_group_ids: [ordB.groupId] },
@@ -956,7 +1158,7 @@ test("T38-5: Unclaimed parcel self-claim anti-duplicate/anti-conflict + R07 cont
     [proofMediaBId, customerB.orgId, `test/${proofMediaBId}.jpg`, "e".repeat(64), customerB.userId],
   );
 
-  const ordA = await createAndSettleCartOrder(clientA, customerA, tShirtId, 5, "W38 Claim Target", false);
+  const ordA = await createAndSettleCartOrder(clientA, customerA, tShirtId, 5, "W38 Claim Target", false, "Proof B");
 
   // Customer A claims -> creates pending claim ticket (packages.org_id MUST stay NULL until staff approval)
   const claim1 = await clientA.fetch(
@@ -1058,11 +1260,21 @@ test("T38-5: Unclaimed parcel self-claim anti-duplicate/anti-conflict + R07 cont
   });
   assert.equal(rejected.body.status,"rejected");
   // A real receiving batch for two unassigned units on the paid order. The unclaimed parcel stays untouched.
+  const deadlineA=new Date(Date.now()+7*86400_000).toISOString();
+  const deadlineB=new Date(Date.now()+2*86400_000).toISOString();
+  const register=await clientA.fetch(`/orders/${ordA.orderId}/parcels`,{
+    parcels:[
+      {tracking_no:"SFW38PROOFAB01",carrier_code:"sf",service_group_ids:[ordA.groupId],declared_return_deadline_at:deadlineA},
+      {tracking_no:"SFW38PROOFAB01",carrier_code:"sf",service_group_ids:[ordA.secondGroupId],declared_return_deadline_at:deadlineB},
+    ],
+  },"POST",201);
+  const advice=register.body.parcels[0].advice_id;
+  assert.equal(register.body.parcels[1].advice_id,advice);
   const wh=randomUUID(),parcel=randomUUID(),unit=randomUUID(),peer=randomUUID();
   await pool.query(`INSERT INTO warehouses(id,warehouse_code,name_zh,name_en,status)
     VALUES($1,$2,'退寄仓','Early return warehouse','active')`,[wh,'WR38-'+wh.slice(0,6)]);
-  await pool.query(`INSERT INTO packages(id,code,org_id,warehouse_id,received_by,received_at,received_quantity,state,unpack_status)
-    VALUES ($1,$2,$3,$4,$5,now(),2,'stored','contents_mapped')`,[parcel,'P38-'+parcel.slice(0,6),customerA.orgId,wh,receivingId]);
+  await pool.query(`INSERT INTO packages(id,code,org_id,warehouse_id,received_by,received_at,received_quantity,state,unpack_status,advice_id)
+    VALUES ($1,$2,$3,$4,$5,now(),4,'stored','contents_mapped',$6)`,[parcel,'P38-'+parcel.slice(0,6),customerA.orgId,wh,receivingId,advice]);
   for(const id of [unit,peer])await pool.query(`INSERT INTO warehouse_items
     (id,code,org_id,package_id,service_group_id,commission_state,intake_batch_id,identity_state,condition_state,custody_state,received_at)
     VALUES($1,$2,$3,$4,$5,'uncommissioned',$6,'pending','good','stored',now())`,
@@ -1074,6 +1286,30 @@ test("T38-5: Unclaimed parcel self-claim anti-duplicate/anti-conflict + R07 cont
   assert.equal(found.exception.item_id,null);
   const options=(await clientA.fetch(`/orders/${ordA.orderId}/send-items`)).body.exit_units;
   assert.deepEqual(options.map((r:{item_id:string})=>r.item_id).sort(),[unit,peer].sort());
+  for (const option of options) assert.equal(option.declared_deadline,deadlineA,"Audited A cannot inherit B's earlier deadline.");
+  // Same parcel, but this confirmed overage has no group or assigned line.
+  // The paid order alone cannot select either sibling's deadline.
+  const extra=randomUUID(),assignedB=randomUUID();
+  for (const id of [extra,assignedB]) await pool.query(`INSERT INTO warehouse_items
+    (id,code,org_id,package_id,commission_state,intake_batch_id,identity_state,condition_state,custody_state,received_at)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,'stored',now())`, [id,"W38-"+id.slice(0,10),customerA.orgId,parcel,
+      id===extra?"uncommissioned":"assigned_to_order",randomUUID(),id===extra?"pending":"identified",id===extra?"good":"damaged"]);
+  const pkgRevision=(await pool.query("SELECT revision FROM packages WHERE id=$1",[parcel])).rows[0].revision;
+  await receivingClient.fetch(`/staff/packages/${parcel}/identify`,{
+    revision:pkgRevision,mode:"uncommissioned_extra",item_ids:[extra],order_id:ordA.orderId,
+    note:"Confirmed extra with no verified group.",
+  });
+  // Legacy assignments can carry a real converted order line without
+  // warehouse_items.service_group_id. Reuse a real paid expected position.
+  const linked=await pool.query(`INSERT INTO order_line_item_links(org_id,order_line_id,expected_item_id,item_id,linked_at)
+    SELECT l.org_id,l.id,e.id,$3,now() FROM order_lines l JOIN expected_items e ON e.order_line_id=l.id
+      WHERE l.order_id=$1 AND l.options->>'service_group_id'=$2 AND e.in_scope ORDER BY e.position LIMIT 1`,
+    [ordA.orderId,ordA.secondGroupId,assignedB]);
+  assert.equal(linked.rowCount,1);
+  const deadlines=(await clientA.fetch(`/orders/${ordA.orderId}/send-items`)).body.exit_units;
+  assert.equal(deadlines.find((r:any)=>r.item_id===extra).declared_deadline,null);
+  assert.equal(deadlines.find((r:any)=>r.item_id===assignedB).declared_deadline,deadlineB);
+  assert.equal(deadlines.find((r:any)=>r.item_id===unit).declared_deadline,deadlineA);
   const itemCode=options.find((r:{item_id:string})=>r.item_id===unit).code;
   const detail=(await clientA.fetch("/me/inventory?code="+itemCode)).body.rows[0];
   assert.equal(detail.order_no,null,"An exception is not an inspection assignment.");
@@ -1097,6 +1333,8 @@ test("T38-5: Unclaimed parcel self-claim anti-duplicate/anti-conflict + R07 cont
   await clientA.fetch(`/me/exit-requests/${withdrawn.id}/withdraw`,{reason:"Need to correct address."});
   await adminClient.fetch(`/staff/exit-requests/${withdrawn.id}/review`,{decision:"approve",note:"Not active."},"POST",409);
   const exitId=(await clientA.fetch(create,scoped,"POST",201)).body.id;
+  const persisted=(await pool.query("SELECT return_deadline_at FROM pre_report_exit_scopes WHERE request_id=$1",[exitId])).rows[0];
+  assert.equal(new Date(persisted.return_deadline_at).toISOString(),deadlineA);
   await clientA.fetch(`/staff/exit-requests/${exitId}/review`, { decision: "approve", note: "self approve" }, "POST", 403);
   assert.equal((await pool.query("SELECT org_id FROM packages WHERE id=$1",[unPkgId])).rows[0].org_id,null);
   // Warehouse admin approves pre-report exit request

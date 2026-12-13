@@ -11,6 +11,8 @@ import { resolveAddressForDispatch } from "./address-book";
 import { checkCurrentAddressSelection } from "./dispatch";
 import { authorizeExitReview, earlyExitUnits, exitFees, recordExitScope, validateExitApproval } from "./pre-report-exit";
 
+const declaredDeadline = z.string().datetime({offset:true}).refine(v=>Number.isFinite(Date.parse(v))).nullable().optional();
+
 export const registerOrderParcelItemSchema = z
   .object({
     tracking_no: z.string().trim().min(5).max(80),
@@ -21,7 +23,7 @@ export const registerOrderParcelItemSchema = z
     expected_parcel_qty: z.number().int().min(1).max(10_000).nullable().optional(),
     supplier_alias: z.string().trim().max(120).nullable().optional(),
     po_ref: z.string().trim().max(120).nullable().optional(),
-    declared_return_deadline_at: z.string().datetime().nullable().optional(),
+    declared_return_deadline_at: declaredDeadline,
     purchase_material_ids: z.array(z.string().uuid()).max(20).optional().default([]),
     customer_note: z.string().trim().max(1000).nullable().optional(),
     late_comparison_order_id: z.string().uuid().optional(),
@@ -37,32 +39,37 @@ export const registerOrderParcelsInputSchema = z.union([
   registerOrderParcelItemSchema,
 ]);
 
-export const linkOrderParcelInputSchema = z
-  .object({
-    advice_id: z.string().uuid(),
-    service_group_ids: z.array(z.string().uuid()).max(20).optional().default([]),
-    order_line_ids: z.array(z.string().uuid()).max(20).optional().default([]),
-    expected_parcel_qty: z.number().int().min(1).max(10_000).nullable().optional(),
-    supplier_alias: z.string().trim().max(120).nullable().optional(),
-    po_ref: z.string().trim().max(120).nullable().optional(),
-    declared_return_deadline_at: z.string().datetime().nullable().optional(),
-    purchase_material_ids: z.array(z.string().uuid()).max(20).optional().default([]),
-    customer_note: z.string().trim().max(1000).nullable().optional(),
-  })
-  .strict();
+// A counted, unallocated parcel has exactly one opportunity for a first
+// declaration. Let distinct groups declare different facts atomically.
+const linkBinding = registerOrderParcelItemSchema.omit({
+  tracking_no:true,carrier_code:true,address_id:true,late_comparison_order_id:true,
+});
+export const linkOrderParcelInputSchema = z.union([
+  linkBinding.extend({advice_id:z.string().uuid()}).strict(),
+  z.object({advice_id:z.string().uuid(),bindings:z.array(linkBinding).min(1).max(20)}).strict(),
+]);
 
 export const updateParcelBindingSchema = z
   .object({
-    service_group_ids: z.array(z.string().uuid()).max(20).optional().default([]),
-    order_line_ids: z.array(z.string().uuid()).max(20).optional().default([]),
+    // Do NOT default any patch fields. A missing value means "leave this
+    // binding alone"; [] and null are explicit, field-specific clear commands.
+    binding_id: z.string().uuid().toLowerCase().optional(),
+    expected_binding_revision: z.string().regex(/^[0-9]{1,20}$/).optional(),
+    append_binding: z.boolean().optional(),
+    confirm_target_change: z.boolean().optional(),
+    service_group_ids: z.array(z.string().uuid()).max(20).optional(),
+    order_line_ids: z.array(z.string().uuid()).max(20).optional(),
     expected_parcel_qty: z.number().int().min(1).max(10_000).nullable().optional(),
     supplier_alias: z.string().trim().max(120).nullable().optional(),
     po_ref: z.string().trim().max(120).nullable().optional(),
-    declared_return_deadline_at: z.string().datetime().nullable().optional(),
-    purchase_material_ids: z.array(z.string().uuid()).max(20).optional().default([]),
+    declared_return_deadline_at: declaredDeadline,
+    purchase_material_ids: z.array(z.string().uuid()).max(20).optional(),
     customer_note: z.string().trim().max(1000).nullable().optional(),
   })
-  .strict();
+  .strict()
+  .refine(p=>!p.expected_binding_revision || !!p.binding_id)
+  .refine(p=>!p.append_binding || (!p.binding_id && p.service_group_ids!==undefined))
+  .refine(p=>Object.keys(p).some(key=>!["binding_id","expected_binding_revision","append_binding","confirm_target_change"].includes(key)));
 
 export const updateSendItemsPreferencesSchema = z
   .object({
@@ -506,9 +513,14 @@ async function validateBindingReferences(
     purchase_material_ids: string[];
   },
 ) {
-  const groupIds = [...new Set(input.service_group_ids)];
-  const lineIds = [...new Set(input.order_line_ids)];
-  const materialIds = [...new Set(input.purchase_material_ids)];
+  const groupIds = [...new Set(input.service_group_ids.map(id=>id.toLowerCase()))];
+  const lineIds = [...new Set(input.order_line_ids.map(id=>id.toLowerCase()))];
+  const materialIds = [...new Set(input.purchase_material_ids.map(id=>id.toLowerCase()))];
+  // 046 allows exactly one row for each (waybill, order, group), including
+  // one null-group row. Never discard a second line or guess its group.
+  guard(input.service_group_ids.length===groupIds.length &&
+      (!lineIds.length || (input.order_line_ids.length===lineIds.length && lineIds.length===Math.max(1,groupIds.length))),
+    "PARCEL_BINDING_LINES_AMBIGUOUS","Use one corresponding order line per service group.",422);
 
   if (groupIds.length > 0) {
     const found = (
@@ -527,14 +539,15 @@ async function validateBindingReferences(
   }
   if (lineIds.length > 0) {
     const found = (
-      await db.query<{ id: string }>(
-        `SELECT id FROM order_lines
+      await db.query<{ id: string; group_id:string|null }>(
+        `SELECT id,options->>'service_group_id' group_id FROM order_lines
          WHERE id = ANY($1::uuid[]) AND order_id = $2 AND org_id = $3`,
         [lineIds, orderId, orgId],
       )
     ).rows;
     guard(
-      found.length === lineIds.length,
+      found.length === lineIds.length && (!groupIds.length ||
+        lineIds.every((line,i)=>found.some(r=>r.id===line && r.group_id===groupIds[i]))),
       "ORDER_LINE_NOT_IN_ORDER",
       "One or more order_line_ids do not belong to this order.",
       404,
@@ -543,15 +556,18 @@ async function validateBindingReferences(
   if (materialIds.length > 0) {
     const found = (
       await db.query<{ id: string }>(
-        `SELECT id FROM optional_purchase_materials
-         WHERE id = ANY($1::uuid[]) AND org_id = $2`,
-        [materialIds, orgId],
+        `SELECT m.id FROM optional_purchase_materials m
+         WHERE m.id=ANY($1::uuid[]) AND m.org_id=$2 AND (
+            (m.order_id=$3 AND m.service_group_id IS NULL) OR
+            ((m.order_id IS NULL OR m.order_id=$3) AND EXISTS (SELECT 1 FROM commerce_service_groups g
+             WHERE g.id=m.service_group_id AND g.org_id=m.org_id AND g.converted_order_id=$3)))`,
+        [materialIds, orgId, orderId],
       )
     ).rows;
     guard(
       found.length === materialIds.length,
       "PURCHASE_MATERIAL_NOT_FOUND",
-      "One or more purchase_material_ids do not belong to your account.",
+      "One or more materials are not available for this order.",
       404,
     );
   }
@@ -578,6 +594,7 @@ async function upsertParcelGroupBindings(
 ) {
   const defaultLineId = params.lineIds[0] ?? null;
   if (params.groupIds.length === 0) {
+    await requireNewBindingTarget(db,params,null,defaultLineId);
     await db.query(
       `INSERT INTO parcel_group_bindings (
          org_id, advice_id, order_id, service_group_id, order_line_id,
@@ -585,7 +602,7 @@ async function upsertParcelGroupBindings(
          purchase_material_ids, customer_note, binding_source, created_by
        ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8::timestamptz, $9::uuid[], $10, $11, $12)
        ON CONFLICT (advice_id, order_id) WHERE service_group_id IS NULL DO UPDATE
-       SET order_line_id = COALESCE(EXCLUDED.order_line_id, parcel_group_bindings.order_line_id),
+       SET order_line_id = COALESCE(parcel_group_bindings.order_line_id, EXCLUDED.order_line_id),
            expected_parcel_qty = COALESCE(EXCLUDED.expected_parcel_qty, parcel_group_bindings.expected_parcel_qty),
            supplier_alias = COALESCE(EXCLUDED.supplier_alias, parcel_group_bindings.supplier_alias),
            po_ref = COALESCE(EXCLUDED.po_ref, parcel_group_bindings.po_ref),
@@ -619,19 +636,20 @@ async function upsertParcelGroupBindings(
   const lineByGroup = new Map<string, string>();
   const lineRows = (
     await db.query<{ id: string; options: Record<string, any> }>(
-      `SELECT id, options FROM order_lines WHERE order_id = $1 AND org_id = $2`,
+      `SELECT id, options FROM order_lines WHERE order_id = $1 AND org_id = $2 ORDER BY id`,
       [params.orderId, params.orgId],
     )
   ).rows;
   for (const l of lineRows) {
-    if (l.options?.service_group_id) {
+    if (l.options?.service_group_id && !lineByGroup.has(String(l.options.service_group_id))) {
       lineByGroup.set(String(l.options.service_group_id), l.id);
     }
   }
 
   for (let i = 0; i < params.groupIds.length; i++) {
     const gid = params.groupIds[i];
-    const lineId = params.lineIds[i] ?? lineByGroup.get(gid) ?? defaultLineId ?? null;
+    const lineId = params.lineIds[i] ?? lineByGroup.get(gid) ?? null;
+    await requireNewBindingTarget(db,params,gid,lineId);
     await db.query(
       `INSERT INTO parcel_group_bindings (
          org_id, advice_id, order_id, service_group_id, order_line_id,
@@ -639,7 +657,7 @@ async function upsertParcelGroupBindings(
          purchase_material_ids, customer_note, binding_source, created_by
        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, $10::uuid[], $11, $12, $13)
        ON CONFLICT (advice_id, order_id, service_group_id) WHERE service_group_id IS NOT NULL DO UPDATE
-       SET order_line_id = COALESCE(EXCLUDED.order_line_id, parcel_group_bindings.order_line_id),
+       SET order_line_id = COALESCE(parcel_group_bindings.order_line_id, EXCLUDED.order_line_id),
            expected_parcel_qty = COALESCE(EXCLUDED.expected_parcel_qty, parcel_group_bindings.expected_parcel_qty),
            supplier_alias = COALESCE(EXCLUDED.supplier_alias, parcel_group_bindings.supplier_alias),
            po_ref = COALESCE(EXCLUDED.po_ref, parcel_group_bindings.po_ref),
@@ -706,6 +724,12 @@ function batchChoiceEvidence(config: Record<string, unknown>, state: string) {
     batch_choice_editable: batchChoiceEditable(state),
   };
 }
+
+// A confirmed, quarantined or batch-adjudicated unit is not a blank
+// zero-order parcel, even if a legacy count is absent or stale.
+const frozenParcelSql=`(p.state='quarantined' OR p.unpack_status='quarantined' OR
+  EXISTS (SELECT FROM warehouse_items wi WHERE wi.package_id=p.id
+    AND (wi.identity_state IN ('identified','mismatch','quarantined') OR wi.identification_batch_id IS NOT NULL)))`;
 
 export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: string) {
   const orgId = organization(actor);
@@ -800,7 +824,8 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
       `SELECT id, service_group_id, order_id, material_kind, media_id, original_filename,
               customer_note, confirmation_status, confirmed_fields, created_at
        FROM optional_purchase_materials
-       WHERE org_id = $1 AND (order_id = $2 OR service_group_id = ANY($3::uuid[]))
+       WHERE org_id = $1 AND ((order_id = $2 AND service_group_id IS NULL)
+          OR ((order_id IS NULL OR order_id = $2) AND service_group_id = ANY($3::uuid[])))
        ORDER BY created_at DESC`,
       [orgId, order.id, groupIds],
     )
@@ -842,13 +867,13 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
       package_state: string | null;
       received_at: string | null;
       received_quantity: number | null;
-      identified_count: number;
+      frozen: boolean;
     }>(
       `SELECT a.id AS advice_id, a.address_id, a.address_snapshot, a.created_at,
               t.tracking_norm, t.carrier_code, t.transport_state, t.sync_state,
               p.id AS package_id, p.code AS package_code, p.state AS package_state,
               p.received_at, p.received_quantity,
-              (SELECT count(*)::int FROM warehouse_items wi WHERE wi.package_id = p.id AND wi.identity_state IN ('identified', 'mismatch', 'quarantined')) AS identified_count
+              ${frozenParcelSql} AS frozen
        FROM advice_orders ao
        JOIN package_advices a ON a.id = ao.advice_id AND a.org_id = ao.org_id
        JOIN tracking_records t ON t.advice_id = a.id AND t.org_id = a.org_id AND t.direction = 'inbound' AND t.closed_at IS NULL
@@ -859,16 +884,24 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
     )
   ).rows;
 
+  const visibleMaterials=new Set(materials.map(m=>m.id));
   const bindingRows = (
     await db.query<Record<string, any>>(
-      `SELECT pgb.*, csg.group_short_code, csg.group_label
+      `SELECT pgb.*, (extract(epoch FROM pgb.updated_at)*1000000)::bigint::text binding_revision,
+              csg.group_short_code, csg.group_label
        FROM parcel_group_bindings pgb
-       LEFT JOIN commerce_service_groups csg ON csg.id = pgb.service_group_id AND csg.org_id = pgb.org_id
+       LEFT JOIN commerce_service_groups csg ON csg.id = pgb.service_group_id AND csg.org_id = pgb.org_id AND csg.converted_order_id=pgb.order_id
        WHERE pgb.order_id = $1 AND pgb.org_id = $2
-       ORDER BY pgb.created_at ASC`,
+       ORDER BY pgb.created_at ASC, pgb.id`,
       [order.id, orgId],
     )
-  ).rows;
+  ).rows.map((binding):Record<string,any>=>{
+    // Legacy data could reference an unavailable material from a different
+    // order. Do not expose its id or silently detach it on unrelated edits.
+    const ids:string[]=binding.purchase_material_ids??[];
+    const visible=ids.filter(id=>visibleMaterials.has(id));
+    return {...binding,purchase_material_ids:visible,unavailable_material_count:ids.length-visible.length};
+  });
 
   const unlinkedParcels = (
     await db.query<{
@@ -891,6 +924,9 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
        LEFT JOIN packages p ON p.advice_id = a.id AND p.org_id = a.org_id
        WHERE a.org_id = $1
          AND NOT EXISTS (SELECT 1 FROM advice_orders ao WHERE ao.advice_id = a.id AND ao.order_id = $2)
+         AND NOT EXISTS (SELECT FROM packages p WHERE p.org_id=a.org_id AND p.advice_id=a.id AND
+           (${frozenParcelSql} OR (coalesce(p.received_quantity,0)>0 AND
+             EXISTS (SELECT FROM advice_orders ao WHERE ao.advice_id=a.id AND ao.org_id=a.org_id))))
          AND ($3::text IS NULL OR (a.address_id=$4 AND (p.id IS NULL OR p.warehouse_id::text=$3)))
        ORDER BY a.created_at DESC
        LIMIT 50`,
@@ -1007,7 +1043,7 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
     purchase_materials: materials,
     parcels: linkedParcels.map((p) => {
       const receivedLocked = Boolean(
-        p.package_id && (Number(p.received_quantity ?? 0) > 0 || Number(p.identified_count ?? 0) > 0),
+        p.package_id && (Number(p.received_quantity ?? 0) > 0 || p.frozen),
       );
       return {
         ...p,
@@ -1039,6 +1075,41 @@ export async function getOrderSendItemsContext(db: DB, actor: Actor, orderId: st
       },
     },
   };
+}
+
+// Serialize with actual receiving and identification. A customer may still
+// link a known, counted but unallocated zero-order parcel for the first time
+// (T63). That never edits the physical count or bypasses assigned identity.
+async function requireMutableDeclaration(
+  db:DB,orgId:string,adviceId:string,firstLink=false,
+) {
+  await one(db,"SELECT id FROM package_advices WHERE id=$1 AND org_id=$2 FOR UPDATE",[adviceId,orgId]);
+  await db.query("SELECT id FROM packages WHERE advice_id=$1 AND org_id=$2 ORDER BY id FOR UPDATE",[adviceId,orgId]);
+  const blocked=await db.query(
+    `SELECT 1 FROM packages p WHERE p.advice_id=$1 AND p.org_id=$2 AND (
+       ${frozenParcelSql}
+       OR (coalesce(p.received_quantity,0)>0 AND (NOT $3::boolean OR
+           EXISTS (SELECT FROM advice_orders ao WHERE ao.advice_id=p.advice_id AND ao.org_id=p.org_id)))
+     ) LIMIT 1`,[adviceId,orgId,firstLink]);
+  guard(!blocked.rowCount,"PARCEL_LOCKED_AFTER_RECEIPT",
+    "This parcel has been counted or identified. Contact support for controlled updates.",409);
+}
+
+// A second registration/link may add another group, but is not a PATCH.
+// In particular the order-level unique key cannot hold two unrelated lines.
+async function requireNewBindingTarget(
+  db:DB,scope:{orgId:string;orderId:string;adviceId:string;bindingSource:string},
+  groupId:string|null,lineId:string|null,
+) {
+  // Controlled attribution is a distinct, verified workflow. Only the two
+  // customer declaration paths must be insert-only, never implicit edits.
+  if (scope.bindingSource!=="customer_predeclare" && scope.bindingSource!=="customer_post_link") return;
+  const existing=await db.query(
+    `SELECT 1 FROM parcel_group_bindings
+      WHERE org_id=$1 AND order_id=$2 AND advice_id=$3
+      AND (service_group_id IS NOT DISTINCT FROM $4::uuid OR order_line_id=$5)
+      LIMIT 1`,[scope.orgId,scope.orderId,scope.adviceId,groupId,lineId]);
+  guard(!existing.rowCount,"PARCEL_BINDING_EXISTS","Edit the existing binding instead of registering it again.",409);
 }
 
 export async function registerOrderParcels(db: DB, actor: Actor, orderId: string, rawInput: unknown) {
@@ -1075,6 +1146,7 @@ export async function registerOrderParcels(db: DB, actor: Actor, orderId: string
       order_ids: [order.id],
       late_comparison_order_id: item.late_comparison_order_id,
     });
+    await requireMutableDeclaration(db,orgId,res.id);
     await upsertParcelGroupBindings(db, {
       orgId,
       adviceId: res.id,
@@ -1118,28 +1190,27 @@ export async function linkExistingParcelToOrderGroups(db: DB, actor: Actor, orde
   await lock(db, `org:${orgId}`);
 
   const { order } = await ensureOrderSendItemsInitialized(db, orderId, orgId, actor.id);
-  const refs = await validateBindingReferences(db, orgId, order.id, {
-    service_group_ids: input.service_group_ids,
-    order_line_ids: input.order_line_ids,
-    purchase_material_ids: input.purchase_material_ids,
-  });
-  const linked = await linkParcelToOrder(db, actor, input.advice_id, { order_id: order.id });
-  await upsertParcelGroupBindings(db, {
-    orgId,
-    adviceId: input.advice_id,
-    orderId: order.id,
-    actorId: actor.id,
-    groupIds: refs.groupIds,
-    lineIds: refs.lineIds,
-    expectedParcelQty: input.expected_parcel_qty ?? null,
-    supplierAlias: input.supplier_alias ?? null,
-    poRef: input.po_ref ?? null,
-    declaredReturnDeadlineAt: input.declared_return_deadline_at ?? null,
-    purchaseMaterialIds: refs.materialIds,
-    customerNote: input.customer_note ?? null,
-    bindingSource: "customer_post_link",
-  });
-  return { ...linked, service_group_ids: refs.groupIds };
+  const declarations="bindings" in input ? input.bindings : [input];
+  await requireMutableDeclaration(db,orgId,input.advice_id,true);
+  const linked=await linkParcelToOrder(db,actor,input.advice_id,{order_id:order.id});
+  const serviceGroupIds:string[]=[];
+  for (const row of declarations) {
+    const refs=await validateBindingReferences(db,orgId,order.id,row);
+    // Checks see earlier rows in this same transaction. All rows and the
+    // advice/order link roll back together on a conflict or a bad reference.
+    serviceGroupIds.push(...refs.groupIds);
+    guard(serviceGroupIds.length<=20,"PARCEL_BINDING_LINES_AMBIGUOUS","Declare at most 20 service groups.",422);
+    await upsertParcelGroupBindings(db,{
+      orgId,adviceId:input.advice_id,orderId:order.id,actorId:actor.id,
+      groupIds:refs.groupIds,lineIds:refs.lineIds,
+      expectedParcelQty:row.expected_parcel_qty ?? null,
+      supplierAlias:row.supplier_alias ?? null,poRef:row.po_ref ?? null,
+      declaredReturnDeadlineAt:row.declared_return_deadline_at ?? null,
+      purchaseMaterialIds:refs.materialIds,customerNote:row.customer_note ?? null,
+      bindingSource:"customer_post_link",
+    });
+  }
+  return {...linked,service_group_ids:serviceGroupIds};
 }
 
 export async function updateOrderParcelBinding(
@@ -1163,61 +1234,99 @@ export async function updateOrderParcelBinding(
   ).rows[0];
   guard(linkRow, "PARCEL_NOT_LINKED_TO_ORDER", "Parcel advice is not linked to this order.", 404);
 
-  const lockedCheck = (
-    await db.query<{ id: string }>(
-      `SELECT p.id
-       FROM packages p
-       WHERE p.advice_id = $1 AND p.org_id = $2
-         AND (
-           coalesce(p.received_quantity, 0) > 0
-           OR EXISTS (
-             SELECT 1 FROM warehouse_items wi
-             WHERE wi.package_id = p.id AND wi.identity_state IN ('identified', 'mismatch', 'quarantined')
-           )
-         )
-       LIMIT 1`,
-      [adviceId, orgId],
-    )
-  ).rows[0];
-  guard(
-    !lockedCheck,
-    "PARCEL_LOCKED_AFTER_RECEIPT",
-    "This parcel has already been unpacked or identified at the warehouse; contact support or respond to verification tasks for controlled updates.",
-    409,
-  );
-
-  const refs = await validateBindingReferences(db, orgId, order.id, {
-    service_group_ids: input.service_group_ids,
-    order_line_ids: input.order_line_ids,
-    purchase_material_ids: input.purchase_material_ids,
+  await requireMutableDeclaration(db,orgId,adviceId);
+  const refs=await validateBindingReferences(db,orgId,order.id,{
+    service_group_ids:input.service_group_ids ?? [],
+    order_line_ids:input.order_line_ids ?? [],
+    purchase_material_ids:input.purchase_material_ids ?? [],
   });
+  const rows=(await db.query<{id:string;service_group_id:string|null;order_line_id:string|null;binding_revision:string;purchase_material_ids:string[]}>(
+    `SELECT id,service_group_id,order_line_id,purchase_material_ids,(extract(epoch FROM updated_at)*1000000)::bigint::text binding_revision
+       FROM parcel_group_bindings WHERE org_id=$1 AND order_id=$2 AND advice_id=$3
+      ORDER BY created_at,id FOR UPDATE`,[orgId,order.id,adviceId])).rows;
+  const conflict="Select a single parcel binding. Refresh the parcel and review each group separately.";
+  guard(refs.groupIds.length<=1 && refs.lineIds.length<=1,"PARCEL_BINDING_TARGET_REQUIRED",conflict,409);
 
-  await db.query(`DELETE FROM parcel_group_bindings WHERE advice_id = $1 AND order_id = $2 AND org_id = $3`, [
-    adviceId,
-    order.id,
-    orgId,
-  ]);
-  await upsertParcelGroupBindings(db, {
-    orgId,
-    adviceId,
-    orderId: order.id,
-    actorId: actor.id,
-    groupIds: refs.groupIds,
-    lineIds: refs.lineIds,
-    expectedParcelQty: input.expected_parcel_qty ?? null,
-    supplierAlias: input.supplier_alias ?? null,
-    poRef: input.po_ref ?? null,
-    declaredReturnDeadlineAt: input.declared_return_deadline_at ?? null,
-    purchaseMaterialIds: refs.materialIds,
-    customerNote: input.customer_note ?? null,
-    bindingSource: "customer_predeclare",
-  });
+  // A legacy one-row PATCH remains valid. On a multi-group waybill, an
+  // explicit matching group can identify ONE row; no first-row fallback.
+  const selected=input.binding_id ? rows.find(r=>r.id===input.binding_id) :
+    input.append_binding ? undefined : rows.length===1 ? rows[0] :
+      refs.groupIds.length===1 ? rows.find(r=>r.service_group_id===refs.groupIds[0]) : undefined;
+  if (input.binding_id) guard(selected,"PARCEL_BINDING_NOT_FOUND","Binding not found on this parcel.",404);
+  guard(selected || input.append_binding || (!rows.length && input.service_group_ids!==undefined),
+    "PARCEL_BINDING_TARGET_REQUIRED",conflict,409);
+  guard(!input.expected_binding_revision || input.expected_binding_revision===selected?.binding_revision,
+    "PARCEL_BINDING_CHANGED","The parcel was edited. Refresh and review the current binding.",409);
 
-  await audit(db, actor, "send_items.parcel_binding_updated", "package_advices", adviceId, {
-    order_id: order.id,
-    service_group_ids: refs.groupIds,
+  const groupId=input.service_group_ids===undefined ? selected?.service_group_id??null : refs.groupIds[0]??null;
+  guard(!rows.some(r=>r.id!==selected?.id && r.service_group_id===groupId),
+    "PARCEL_BINDING_EXISTS","This group is already linked. Edit the existing binding instead.",409);
+  const groupChanged=!selected || groupId!==selected.service_group_id;
+  let lineId=input.order_line_ids!==undefined ? refs.lineIds[0]??null : selected?.order_line_id??null;
+  if (groupChanged && input.order_line_ids===undefined) {
+    // A moved group cannot inherit a representative line from its sibling.
+    lineId=groupId ? (await db.query<{id:string}>(
+      `SELECT id FROM order_lines WHERE org_id=$1 AND order_id=$2 AND options->>'service_group_id'=$3
+         ORDER BY id LIMIT 1`,[orgId,order.id,groupId])).rows[0]?.id??null : null;
+  }
+  if (lineId && groupId && input.order_line_ids!==undefined) {
+    const match=await db.query(
+      `SELECT id FROM order_lines WHERE id=$1 AND org_id=$2 AND order_id=$3
+          AND options->>'service_group_id'=$4`,
+      [lineId,orgId,order.id,groupId]);
+    guard(match.rowCount,"ORDER_LINE_NOT_IN_ORDER","The line does not belong to the selected group.",404);
+  }
+
+  if (lineId && (!selected || lineId!==selected.order_line_id)) {
+    guard(!rows.some(r=>r.id!==selected?.id && r.order_line_id===lineId),
+      "PARCEL_BINDING_EXISTS","This order line is already declared.",409);
+  }
+  if (selected && (groupChanged || lineId!==selected.order_line_id)) {
+    guard(input.binding_id && input.expected_binding_revision && input.confirm_target_change===true,
+      "PARCEL_BINDING_CONFIRM_REQUIRED","Confirm the new target and each fact to carry across.",409);
+    if (input.purchase_material_ids===undefined && selected.purchase_material_ids.length) {
+      await validateBindingReferences(db,orgId,order.id,{
+        service_group_ids:[],order_line_ids:[],purchase_material_ids:selected.purchase_material_ids,
+      });
+    }
+  }
+  const materialIds=input.purchase_material_ids===undefined ? undefined : refs.materialIds;
+  const saved=selected ? await one<{id:string;binding_revision:string}>(db,
+    `UPDATE parcel_group_bindings SET service_group_id=$5,order_line_id=$6,
+        expected_parcel_qty=CASE WHEN $7::boolean THEN $8::int ELSE expected_parcel_qty END,
+        supplier_alias=CASE WHEN $9::boolean THEN $10::text ELSE supplier_alias END,
+        po_ref=CASE WHEN $11::boolean THEN $12::text ELSE po_ref END,
+        declared_return_deadline_at=CASE WHEN $13::boolean THEN $14::timestamptz ELSE declared_return_deadline_at END,
+        purchase_material_ids=CASE WHEN $15::boolean THEN $16::uuid[] ELSE purchase_material_ids END,
+        customer_note=CASE WHEN $17::boolean THEN $18::text ELSE customer_note END,
+        updated_at=greatest(clock_timestamp(),updated_at+interval '1 microsecond')
+      WHERE id=$1 AND org_id=$2 AND order_id=$3 AND advice_id=$4
+      RETURNING id,(extract(epoch FROM updated_at)*1000000)::bigint::text binding_revision`,
+    [selected.id,orgId,order.id,adviceId,groupId,lineId,
+     input.expected_parcel_qty!==undefined,input.expected_parcel_qty??null,
+     input.supplier_alias!==undefined,input.supplier_alias??null,input.po_ref!==undefined,input.po_ref??null,
+     input.declared_return_deadline_at!==undefined,input.declared_return_deadline_at??null,
+     materialIds!==undefined,materialIds??[],input.customer_note!==undefined,input.customer_note??null])
+    : await one<{id:string;binding_revision:string}>(db,
+      `INSERT INTO parcel_group_bindings
+          (org_id,advice_id,order_id,service_group_id,order_line_id,expected_parcel_qty,supplier_alias,po_ref,
+           declared_return_deadline_at,purchase_material_ids,customer_note,binding_source,created_by)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'customer_predeclare',$12)
+        RETURNING id,(extract(epoch FROM updated_at)*1000000)::bigint::text binding_revision`,
+      [orgId,adviceId,order.id,groupId,lineId,input.expected_parcel_qty??null,input.supplier_alias??null,
+        input.po_ref??null,input.declared_return_deadline_at??null,materialIds??[],input.customer_note??null,actor.id]);
+
+  const serviceGroupIds=rows.filter(r=>r.id!==selected?.id).flatMap(r=>r.service_group_id?[r.service_group_id]:[]);
+  if (groupId) serviceGroupIds.push(groupId);
+  await audit(db,actor,"send_items.parcel_binding_updated","package_advices",adviceId,{
+    order_id:order.id,service_group_ids:serviceGroupIds,binding_id:saved.id,
+    previous_target:selected?{service_group_id:selected.service_group_id,order_line_id:selected.order_line_id}:null,
+    target:{service_group_id:groupId,order_line_id:lineId},target_change_confirmed:input.confirm_target_change===true,
+    previous_revision:selected?.binding_revision??null,binding_revision:saved.binding_revision,
+    changed_fields:Object.keys(input).filter(k=>!["binding_id","expected_binding_revision","append_binding","confirm_target_change"].includes(k)),
   });
-  return { advice_id: adviceId, order_id: order.id, service_group_ids: refs.groupIds };
+  return {advice_id:adviceId,order_id:order.id,service_group_ids:serviceGroupIds,
+    binding_id:saved.id,binding_revision:saved.binding_revision};
 }
 
 export async function updateOrderSendItemsPreferences(db: DB, actor: Actor, orderId: string, rawInput: unknown) {
