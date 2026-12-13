@@ -1959,10 +1959,11 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
         const current = await lockCatalogAttempt(db, job.id, attemptNum, workerOwner, prep.leaseToken);
         if (!current?.lease_live) return false;
       }
-      await db.query(
-        "update ai_budget_reservations set status = 'released', settled_cents = 0, settled_at = now() where id = $1",
+      const released = await db.query(
+        "update ai_budget_reservations set status = 'released', settled_cents = 0, settled_at = now() where id = $1 and status = 'reserved'",
         [primaryReservationId],
       );
+      if (!released.rowCount) return false;
       await db.query(
         `insert into ai_invocations (
            id, attempt_key, logical_task_id, reservation_id, instance_id, model_id, rate_version_id,
@@ -2097,23 +2098,18 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
           })
         : { costCents: 0, costStatus: "cache_zero" as const, currency: usedEndpoint.rate?.currency ?? "USD" };
 
-    if (costInfo.costStatus === "unknown_pending" && (catalogSends > 0 || callResult.ok || unknown)) {
-      await db.query(
-        `update ai_budget_reservations set status = 'unknown_pending',
-           settled_at = case when $2 then null else now() end where id = $1`,
-        [usedReservationId, catalogSends > 0],
-      );
-    } else if (costInfo.costCents !== null && costInfo.costCents > 0) {
-      await db.query(
-        "update ai_budget_reservations set status = 'settled', settled_cents = $2, settled_at = now() where id = $1",
-        [usedReservationId, costInfo.costCents],
-      );
-    } else {
-      await db.query(
-        "update ai_budget_reservations set status = 'released', settled_cents = 0, settled_at = now() where id = $1",
-        [usedReservationId],
-      );
-    }
+    // UPDATE rechecks the predicate after waiting for a competing close.
+    // A late receipt still owns its actual usage, never the finance decision
+    // that may already have settled or released this exact reservation.
+    const pending = costInfo.costStatus === "unknown_pending" && (catalogSends > 0 || callResult.ok || unknown);
+    const settledCents = pending ? null : costInfo.costCents ?? 0;
+    await db.query(
+      `update ai_budget_reservations set status=$2, settled_cents=$3,
+         settled_at=case when $4 then null else now() end
+       where id=$1 and status in ('reserved','unknown_pending')`,
+      [usedReservationId, settledCents === null ? "unknown_pending" : settledCents > 0 ? "settled" : "released",
+        settledCents, pending && catalogSends > 0],
+    );
 
     const inv = await one<{ id: string }>(
       db,
