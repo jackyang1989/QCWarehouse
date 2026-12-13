@@ -60,7 +60,7 @@ export function AiReservationReview({ ledger, returnTo }: {
             </>}
           </dl>
           {ready && (noCharge || charged) && <Form
-            key={String(row.evidence_id)} idempotent
+            key={String(row.evidence_id)} idempotent disabled={ledger.refreshing}
             label={noCharge ? copy("Release the verified no-charge hold", "释放已确认未收费的预占")
               : copy("Reconcile against this statement line", "按此账单明细核销")}
             run={async (fields, key) => {
