@@ -21,7 +21,7 @@ export function customerOrderQuery(search:Search) {
   const q=single(search,"q").trim(), state=stateOf(search), page=single(search,"page");
   // Number, tracking and SKU searches only; do not forward a pasted address,
   // checkout URL, email or nested query string to a different page.
-  if(/^[\p{L}\p{N}][\p{L}\p{N}._ -]{0,67}$/u.test(q)) params.set("q",q);
+  if(/^[\p{L}\p{N}][\p{L}\p{N}._ +/\-]{0,67}$/u.test(q)) params.set("q",q);
   if(state) params.set("state",state);
   if(/^[1-9]\d{0,4}$/.test(page)&&Number(page)<=10000) params.set("page",page);
   return params.toString();
@@ -91,7 +91,9 @@ export function staffOrderQuery(search:Search) {
   const from=dateOnly(single(search,"from")),to=dateOnly(single(search,"to"));
   // Typed email searches still work in the queue; never copy contact details
   // or a cursor dependent on them into the order URL.
-  if(query.length<=254&&/^[A-Z0-9-]{5,64}$/i.test(query.replace(/ /g,""))) params.set("query",query);
+  const waybillOrOrder=/^[A-Z0-9-]{5,64}$/i.test(query.replace(/ /g,""));
+  const receivingTag=/^@(QCW-?[A-Z0-9]{4,12}|[0-9]{5,8})@$/i.test(query);
+  if(waybillOrOrder||receivingTag) params.set("query",query);
   if(state) params.set("state",state);
   if(single(search,"exception")==="1") params.set("exception","1");
   if(test==="production"||test==="test"||test==="all") params.set("test",test);

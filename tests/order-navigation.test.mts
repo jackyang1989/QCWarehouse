@@ -26,6 +26,9 @@ test("UX-C03: scoped parcel, physical item and both report paths preserve only t
   assert.equal(orderNumberFrom(query(links.parcel(advice))),order);
   assert.equal(orderNumberFrom(query(links.item("S-A12345"))),order);
   assert.equal(links.onOrder("/orders/"+order+"#scope-"+id),links.detail+"#scope-"+id);
+  const sku=customerOrderQuery(new URLSearchParams({q:"A+01/XL",state:"awaiting_samples",page:"2"}));
+  const skuReturn=customerOrderQuery(fromOrders(query(customerLinks(order,sku).businessReports)));
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(skuReturn)),{q:"A+01/XL",state:"awaiting_samples",page:"2"});
 });
 
 test("UX-C03: no arbitrary return locations, nested private state or duplicate filter interpretation",()=>{
@@ -62,7 +65,12 @@ test("UX-C03: staff returns retain valid date, queue and cursor fields and omit 
   const outbound=staffOrderQuery(new URLSearchParams({...good,token:"private",limit:"30",href:"/other"}));
   const restored=staffOrderQuery(fromOrders(new URLSearchParams({from_orders:outbound.toString()})));
   assert.deepEqual(Object.fromEntries(restored),good);
-  for(const fields of [{query:"agent@example.invalid"},{query:"a\n12345"},{from:"2026-02-30"},{from:"2027-01-01"},
+  for(const tag of ["@QCW-9A34@", "@91320@"]) {
+    const filters={...good,query:tag};
+    const route=staffOrderQuery(new URLSearchParams(filters)).toString();
+    assert.deepEqual(Object.fromEntries(staffOrderQuery(fromOrders(new URLSearchParams({from_orders:route})))),filters);
+  }
+  for(const fields of [{query:"prefix @QCW-9A34@ address"}, {query:"agent@example.invalid"},{query:"a\n12345"},{from:"2026-02-30"},{from:"2027-01-01"},
     {state:"bad"},{test:"other"},{cursor:"unknown"},{cursor:encoded({...body,token:"private"})},
     {cursor:encoded({...body,at:"2026-02-30T09:00:00.000000Z"})},{cursor:encoded({...body,id:"not-an-id"})}]) {
     const safe=staffOrderQuery(new URLSearchParams({...good,...fields}));
