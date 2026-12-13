@@ -27,6 +27,7 @@ const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin
 
 const { handle } = await import("../packages/core/http");
 const { pool } = await import("../packages/db");
+const { requireStaffMfa, session: issueStaffSession } = await import("../packages/core/auth");
 const { canOpenStaffPage, resolvePortalRoute, staffTabs } = await import("../packages/core/portal-routes");
 const { default: robots } = await import("../app/robots");
 const { ReadOnlyQuoteTerms } = await import("../app/admin-inquiries");
@@ -708,4 +709,41 @@ test("3. Expired quote GET zero-side-effect read, POST decline 409 QUOTE_EXPIRED
   const disallowed = rules.flatMap((r) => (Array.isArray(r.disallow) ? r.disallow : r.disallow ? [r.disallow] : []));
   assert(disallowed.includes("/quotes/manual/"), "robots.txt must disallow /quotes/manual/");
   assert(disallowed.includes("/zh/quotes/manual/"), "robots.txt must disallow /zh/quotes/manual/");
+});
+
+
+test("4. Staff quote MFA and session deadlines advance after a transaction starts", async () => {
+  const db = await pool.connect();
+  try {
+    await db.query("begin");
+    const rows = await db.query<{id:string}>(
+      "select u.id from users u join staff_roles r on r.user_id=u.id where u.status='active' and r.role='reviewer' order by u.id limit 1",
+    );
+    const actor = {id: rows.rows[0]!.id, org: null, kind: "staff" as const, roles: ["reviewer"]};
+    const token = await issueStaffSession(db, actor.id, "staff", true);
+    const sessionHash = sha256(token);
+
+    // Mark this isolated session barely fresh as of BEGIN but expired as of a
+    // subsequent real statement. The legacy default intentionally stays put.
+    await db.query(
+      `update sessions set expires_at=transaction_timestamp()+interval '1 hour',
+         mfa_at=transaction_timestamp()-interval '15 minutes'+interval '1 millisecond'
+       where token_hash=$1`, [sessionHash],
+    );
+    await db.query("select pg_sleep(0.02)");
+    await requireStaffMfa(db, actor, sessionHash, 15);
+    await assert.rejects(requireStaffMfa(db, actor, sessionHash, 15, "statement"), {code:"STAFF_REAUTH_REQUIRED"});
+
+    // Repeat for the session deadline while the second factor itself is fresh.
+    await db.query(
+      `update sessions set expires_at=transaction_timestamp()+interval '1 millisecond',
+         mfa_at=transaction_timestamp()
+       where token_hash=$1`, [sessionHash],
+    );
+    await requireStaffMfa(db, actor, sessionHash, 15);
+    await assert.rejects(requireStaffMfa(db, actor, sessionHash, 15, "statement"), {code:"STAFF_REAUTH_REQUIRED"});
+  } finally {
+    await db.query("rollback");
+    db.release();
+  }
 });
