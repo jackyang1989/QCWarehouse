@@ -7,7 +7,7 @@ import { requireStaffPermission } from "./rbac-admin";
 import { assertWarehouseAccess, resolveScopedWarehouses } from "./label-templates";
 import { frozenModuleCoverage } from "./measurement-execution";
 import { commercialVideoSpecSchema, requireVideoTaskRoute } from "./commercial-video";
-import { blocksPaidWork, inspectionWarehouseJoin } from "./inspection-queue";
+import { blocksPaidWork, inspectionWarehouseJoin, uncompiledPaidVideo } from "./inspection-queue";
 
 const modules = ["M02", "M10"] as const;
 type Module = typeof modules[number];
@@ -316,7 +316,8 @@ function validApproval(event: ApprovalRecord, lineId: string, attrs: Data, snaps
 export async function queuePaidScopeGaps(db: DB, tasks: Data[]) {
   const ids = [...new Set(tasks.filter(t => t.compiled_modules?.length===0 ||
     modules.some(code => t.compiled_modules?.includes(code))).map(t => t.order_line_id))];
-  const gaps = new Map<string, Module[]>();
+  const gaps = new Map<string, (Module | typeof uncompiledPaidVideo)[]>();
+  const uncompiledLines = new Set(tasks.filter(t=>t.compiled_modules?.length===0).map(t=>t.order_line_id));
   if (!ids.length) return gaps;
   const lines = (await db.query<Pick<Origin,"order_line_id"|"attributes"|"commercial_snapshot">>(
     `SELECT l.id order_line_id,l.attributes,o.commercial_snapshot
@@ -326,16 +327,19 @@ export async function queuePaidScopeGaps(db: DB, tasks: Data[]) {
   for (const l of lines) {
     if (!l.attributes?.service_group_id) continue;
     const missingCodes = modules.filter(code => missing(l.attributes,l.commercial_snapshot,code));
-    if (missingCodes.length) gaps.set(l.order_line_id,missingCodes);
+    if (uncompiledLines.has(l.order_line_id) && frozenModuleCoverage(l.attributes,"M10")) {
+      gaps.set(l.order_line_id,[...missingCodes,uncompiledPaidVideo]);
+    } else if (missingCodes.length) gaps.set(l.order_line_id,missingCodes);
   }
-  if (!gaps.size) return gaps;
+  const pending=[...gaps.keys()].filter(id=>gaps.get(id)?.some(code=>code!==uncompiledPaidVideo));
+  if (!pending.length) return gaps;
   const events = await db.query<ApprovalRecord & {order_line_id:string;module_code:Module}>(
     `SELECT DISTINCT ON (e.order_line_id,e.module_code)
        e.order_line_id,e.module_code,e.action,e.evidence,e.evidence_hash
      FROM paid_scope_recovery_events e JOIN order_lines l
        ON l.id=e.order_line_id AND l.order_id=e.order_id AND l.org_id=e.org_id
      WHERE e.order_line_id=ANY($1::uuid[]) ORDER BY e.order_line_id,e.module_code,e.event_no DESC`,
-    [[...gaps.keys()]]);
+    [pending]);
   for (const event of events.rows) {
     const line = byLine.get(event.order_line_id);
     const codes = gaps.get(event.order_line_id);
@@ -371,6 +375,15 @@ export async function hydratePaidTask(db: DB, task: Data, forWork = false) {
   task.line_attributes = await applyPaidScope(db,task.order_line_id,task.line_attributes,task.commercial_snapshot);
   if (forWork) guard(!blocksPaidWork(task.compiled_modules,task.line_attributes?.paid_scope_blocked),
     "PAID_SCOPE_EVIDENCE_REQUIRED",evidenceProblem,409);
+  // Intake may have queued this physical sample before a qualified video
+  // assignment was compiled. A complete purchase is not that assignment.
+  const attrs=task.line_attributes;
+  if (task.compiled_modules?.length===0 && attrs?.service_group_id && frozenModuleCoverage(attrs,"M10")) {
+    guard(!forWork,"COMMERCIAL_VIDEO_SCOPE_INVALID","Compile the paid video assignment before starting this sample.",409);
+    if (!attrs.paid_scope_blocked?.includes("M10")) {
+      task.line_attributes={...attrs,paid_scope_blocked:[...(attrs.paid_scope_blocked??[]),"M10"]};
+    }
+  }
 }
 
 function rights(actor: Actor, origin: Origin, latest?: Event) {

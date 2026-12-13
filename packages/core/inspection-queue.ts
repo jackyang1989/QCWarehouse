@@ -82,9 +82,12 @@ export const queueStateSql=`t.paused_at,coalesce(t.pause_reason,dwi.pause_reason
     order by ob.opened_at) order_blocks`;
 
 // Full-quantity legacy intake can create a READY task before a plan exists.
-// An empty module list is not permission to start past a missing video scope.
+// Distinguish this internal queue marker from an actual missing M10 scope:
+// it must never block a compiled sibling or open a paid-evidence case.
+export const uncompiledPaidVideo = "uncompiled_paid_video";
 export function blocksPaidWork(compiled:string[]|null|undefined,gaps:string[]=[]) {
-  return gaps.some(code=>compiled?.includes(code) || (code==="M10" && compiled?.length===0));
+  return gaps.some(code=>code===uncompiledPaidVideo ? compiled?.length===0 :
+    compiled?.includes(code) || (code==="M10" && compiled?.length===0));
 }
 
 export function queueAction(task:Record<string,any>,actor:Actor,gaps:string[]=task.line_attributes?.paid_scope_blocked??[]) {
