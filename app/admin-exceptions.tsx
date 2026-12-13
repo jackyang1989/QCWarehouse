@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { useLocale } from "./i18n-client";
 import { ErrorBlock, Field, Form, Panel, request, stamp, Table, Tag, text, useLoad, type Row } from "./ui";
 
 function fmtMoneyMap(map: Record<string, number> | undefined | null) {
@@ -20,6 +21,8 @@ function fmtBytes(bytes: number | undefined | null) {
 }
 
 export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
+  const { locale } = useLocale();
+  const copy = (english: string, chinese: string) => locale === "zh-CN" ? chinese : english;
   const roles: string[] = Array.isArray(actor?.roles) ? actor.roles.map(String) : [];
   const canTriage = roles.some((r) => ["super_admin", "warehouse_admin", "support", "finance"].includes(r));
   const canProfit = roles.includes("super_admin") || roles.includes("finance");
@@ -47,6 +50,7 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
   const exc = excLoad.data;
   const storage = storageLoad.data;
   const profit = profitLoad.data;
+  const aiExpenses = profit?.direct_variable_costs?.ai_services;
 
   async function runTriage(dedupKey: string, body: Record<string, unknown>, label: string) {
     if (busyKey === dedupKey) return;
@@ -306,6 +310,18 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                   {profit.direct_variable_costs?.packing_materials_cny?.unknown_cartons ?? 0}
                 </small>
               </div>
+              {aiExpenses && typeof aiExpenses.unknown_reservation_count === "number" && (
+                <div className="metric">
+                  <span>{copy("Reconciled category translation expenses", "已核销的类目翻译费用")}</span>
+                  <strong>{Object.keys(aiExpenses.reconciled_by_currency ?? {}).length
+                    ? fmtMoneyMap(aiExpenses.reconciled_by_currency)
+                    : copy("No verified amount", "暂无已核实金额")}</strong>
+                  <small>{copy(
+                    `Unknown costs: ${aiExpenses.unknown_reservation_count} reserved without a receipt · ${aiExpenses.unknown_invocation_count ?? 0} recorded calls`,
+                    `待核费用：${aiExpenses.unknown_reservation_count} 笔无回执预占 · ${aiExpenses.unknown_invocation_count ?? 0} 次已有调用记录`,
+                  )}</small>
+                </div>
+              )}
               <div className="metric">
                 <span>利润核算完整度</span>
                 <strong>
