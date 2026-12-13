@@ -312,7 +312,7 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                 </small>
               </div>
               {aiExpenses && typeof aiExpenses.unknown_reservation_count === "number" && (
-                <div className="metric">
+                <div className="metric" id="ai-profit-costs">
                   <span>{copy("Reconciled category translation expenses", "已核销的类目翻译费用")}</span>
                   <strong>{Object.keys(aiExpenses.reconciled_by_currency ?? {}).length
                     ? Object.entries(aiExpenses.reconciled_by_currency).map(([currency, amount]) =>
@@ -332,6 +332,7 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                     `Unknown costs: ${aiExpenses.unknown_reservation_count} reserved without a receipt · ${aiExpenses.unknown_invocation_count ?? 0} recorded calls`,
                     `待核费用：${aiExpenses.unknown_reservation_count} 笔无回执预占 · ${aiExpenses.unknown_invocation_count ?? 0} 次已有调用记录`,
                   )}</small>
+                  <small><Link href="/admin/finance#ai-reservations">{copy("Review reservation billing records", "查看预占与核销明细")}</Link></small>
                 </div>
               )}
               <div className="metric">

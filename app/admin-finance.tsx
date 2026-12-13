@@ -1311,7 +1311,7 @@ export function AdminFinanceAnalytics({ demo = false, actor }: { demo?: boolean;
       </div>
 
       <FinanceSubNav active="finance" />
-      {canReviewAiReservations && <AiReservationReview ledger={aiCostLedger} returnTo="/admin/finance" />}
+      {canReviewAiReservations && <div id="ai-reservations"><AiReservationReview ledger={aiCostLedger} returnTo="/admin/finance" /></div>}
 
       {demo && (
         <StatusBanner tone="warning" title="口径与演示边界">

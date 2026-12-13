@@ -15,6 +15,10 @@ export function AiReservationReview({ ledger, returnTo }: {
   const copy = (en: string, zh: string) => locale === "zh-CN" ? zh : en;
   const [billingNotice, setBillingNotice] = useState<string | null>(null);
   return <>
+
+    {returnTo === "/admin/finance" && <p className="small">
+      <Link href="/admin/exceptions#ai-profit-costs">{copy("View AI expenses in operating profit", "查看经营利润中的 AI 费用")}</Link>
+    </p>}
   {ledger.error && <ErrorBlock error={ledger.error} />}
   {ledger.data?.finance_reauth_required && (
     <p className="notice">
