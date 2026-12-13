@@ -335,7 +335,7 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
   if (domainKey === "email") {
     const res = await db.query<{
       enabled_providers: number;
-      proven_providers: number;
+      proven_providers: number; unhealthy_providers: number;
       failed_24h: number;
       submitted_24h: number;
       delivered_24h: number;
@@ -343,6 +343,8 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
     }>(
       `SELECT
          (SELECT COUNT(*)::int FROM integration_providers WHERE domain = 'email' AND enabled = true AND lifecycle_state IN ('configured', 'verified', 'enabled')) AS enabled_providers,
+         (SELECT COUNT(*)::int FROM integration_providers p WHERE p.domain='email' AND p.enabled
+          AND (p.lifecycle_state='degraded' OR p.health_status IN ('error','degraded','blocked'))) AS unhealthy_providers,
          (SELECT COUNT(*)::int FROM integration_providers p WHERE p.domain='email' AND p.enabled AND p.lifecycle_state IN ('configured', 'verified', 'enabled')
           AND p.environment='live' AND EXISTS (
             SELECT 1 FROM email_deliveries e JOIN notifications n ON n.id=e.notification_id
@@ -352,6 +354,9 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
               AND NOT coalesce(o.is_test,false) AND coalesce(e.delivery_evidence_note,'') NOT LIKE 'routed_to_test_inbox:%'
               AND n.created_at>=p.updated_at
               AND e.updated_at BETWEEN now() - make_interval(secs => $1) AND now()
+              AND NOT EXISTS (SELECT 1 FROM email_deliveries newer
+                WHERE newer.provider=e.provider AND newer.state IN ('failed','unknown')
+                  AND newer.updated_at > e.updated_at AND newer.updated_at <= now())
           )) AS proven_providers,
          (SELECT COUNT(*)::int FROM email_deliveries WHERE state IN ('failed', 'unknown') AND updated_at >= now() - interval '24 hours') AS failed_24h,
          (SELECT COUNT(*)::int FROM email_deliveries WHERE state = 'submitted' AND updated_at >= now() - interval '24 hours') AS submitted_24h,
@@ -360,14 +365,14 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
-    if (r.dead_notify_outbox > 0 || r.failed_24h >= 5) {
+    if (r.unhealthy_providers > 0 || r.dead_notify_outbox > 0 || r.failed_24h >= 5) {
       return {
         domain_key: domainKey,
         probe_kind: "passive_metrics",
         status: "degraded",
         latency_ms: latency,
-        summary_en: `Email delivery faults (failed_24h=${r.failed_24h}, dead_outbox=${r.dead_notify_outbox}).`,
-        summary_zh: `邮件投递异常（24h 失败/未知=${r.failed_24h}，死信=${r.dead_notify_outbox}）。`,
+        summary_en: `Email delivery faults (failed_24h=${r.failed_24h}, dead_outbox=${r.dead_notify_outbox}, unhealthy_providers=${r.unhealthy_providers}).`,
+        summary_zh: `邮件投递异常（24h 失败/未知=${r.failed_24h}，死信=${r.dead_notify_outbox}，异常通道=${r.unhealthy_providers}）。`,
         error_code: "EMAIL_DELIVERY_FAULT",
         alert_code: "EMAIL_DELIVERY_FAULT",
         alert_severity: "warning",
@@ -517,9 +522,11 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
   }
 
   if (domainKey === "ocr") {
-    const res = await db.query<{ enabled_providers: number; proven_providers: number; failed_ocr: number; stuck_ocr: number; total_ocr: number }>(
+    const res = await db.query<{ enabled_providers: number; proven_providers: number; unhealthy_providers: number; failed_ocr: number; stuck_ocr: number; total_ocr: number }>(
       `SELECT
          (SELECT COUNT(*)::int FROM integration_providers WHERE domain = 'ocr' AND enabled = true AND lifecycle_state IN ('configured', 'verified', 'enabled')) AS enabled_providers,
+         (SELECT COUNT(*)::int FROM integration_providers p WHERE p.domain='ocr' AND p.enabled
+          AND (p.lifecycle_state='degraded' OR p.health_status IN ('error','degraded','blocked'))) AS unhealthy_providers,
          (SELECT COUNT(*)::int FROM integration_providers p WHERE p.domain='ocr' AND p.enabled AND p.lifecycle_state IN ('configured', 'verified', 'enabled')
           AND p.environment='live' AND EXISTS (
             SELECT 1 FROM ocr_jobs j WHERE j.provider_key=p.provider_key AND NOT j.is_test
@@ -533,14 +540,14 @@ async function runSingleDomainProbe(db: Pick<DB, "query">, domainKey: Monitoring
     );
     const r = res.rows[0];
     const latency = Math.max(1, Date.now() - t0);
-    if (r.failed_ocr > 0 || r.stuck_ocr > 0) {
+    if (r.unhealthy_providers > 0 || r.failed_ocr > 0 || r.stuck_ocr > 0) {
       return {
         domain_key: domainKey,
         probe_kind: "passive_metrics",
         status: "degraded",
         latency_ms: latency,
-        summary_en: `OCR queue degraded (failed=${r.failed_ocr}, stuck=${r.stuck_ocr}).`,
-        summary_zh: `OCR 队列异常（失败=${r.failed_ocr}，超时=${r.stuck_ocr}），手工录入不受影响。`,
+        summary_en: `OCR degraded (failed=${r.failed_ocr}, stuck=${r.stuck_ocr}, unhealthy_providers=${r.unhealthy_providers}).`,
+        summary_zh: `OCR 异常（失败=${r.failed_ocr}，超时=${r.stuck_ocr}，异常通道=${r.unhealthy_providers}）；手工录入仍可用。`,
         error_code: "OCR_QUEUE_DEGRADED",
         alert_code: "OCR_QUEUE_DEGRADED",
         alert_severity: "warning",

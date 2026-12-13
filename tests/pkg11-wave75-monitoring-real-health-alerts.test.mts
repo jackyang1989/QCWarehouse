@@ -676,7 +676,7 @@ test("OPS-03: a status flag, stale read/write probe or cached AI translation can
 test("OPS-03: current provider-specific evidence, not a flag or test record, controls email and OCR health", async () => {
   await pool.query("UPDATE integration_providers SET enabled=false WHERE domain IN ('email','ocr')");
   const p = (await pool.query<{ provider_key: string; domain: string }>(
-    `UPDATE integration_providers SET enabled=true, lifecycle_state='verified', environment='live',
+    `UPDATE integration_providers SET enabled=true, lifecycle_state='verified', environment='live', health_status='unknown',
         updated_at=now()-interval '60 seconds'
       WHERE id IN (
         (SELECT id FROM integration_providers WHERE domain='email' AND provider_key IN ('postmark','resend') ORDER BY provider_key LIMIT 1),
@@ -707,7 +707,9 @@ test("OPS-03: current provider-specific evidence, not a flag or test record, con
   await pool.query(`INSERT INTO ocr_jobs(file_sha256,file_mime,provider_key,state,latency_ms,is_test,started_at,completed_at)
       VALUES (repeat('c',64),'image/png',$1,'needs_review',12,false,now(),now())`,[ocr]);
   assert.deepEqual(stages(await proof()), ["operational", "operational"], "A current delivery/real extraction may provide positive proof");
-  await pool.query("UPDATE integration_providers SET updated_at=clock_timestamp() WHERE provider_key=ANY($1::text[])", [[email,ocr]]);
+  await pool.query("UPDATE integration_providers SET health_status='degraded' WHERE provider_key=ANY($1::text[])", [[email,ocr]]);
+  assert.deepEqual(stages(await proof()), ["degraded", "degraded"], "A current provider fault overrides otherwise recent evidence");
+  await pool.query("UPDATE integration_providers SET health_status='unknown',updated_at=clock_timestamp() WHERE provider_key=ANY($1::text[])", [[email,ocr]]);
   assert.deepEqual(stages(await proof()), ["unknown", "unknown"], "Prior deliveries cannot prove newly changed configuration");
 });
 
