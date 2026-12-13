@@ -630,6 +630,8 @@ test("PKG-6 Wave 36 (TASK-207A · E313–E318): Multi-Merchant Stripe Governance
             id: dispId,
             object: "dispute",
             payment_intent: sess1.payment_intent,
+            amount: sess1.amount_total,
+            currency: sess1.currency,
             status: "needs_response",
             evidence_details: { due_by: Math.floor(Date.now() / 1000) + 86400 },
           } as unknown as Stripe.Dispute,
@@ -758,6 +760,9 @@ test("PKG-6 Wave 36 (TASK-207A · E313–E318): Multi-Merchant Stripe Governance
           postSignedWebhook("/webhooks/stripe/stripe-hk-b", e as Stripe.Event, WHSEC_B1, status);
         const recorded = async () => (await pool.query(
           "SELECT processed_at,payload FROM payment_events WHERE event_id=$1", [dispute.id])).rows;
+        const missing={...dispute,id:"evt_early_missing_"+randomUUID(),type:"charge.dispute.closed",
+          data:{object:{...dispute.data.object,status:"won",amount:undefined}}};
+        await deliver(missing);
         await deliver(dispute);
         await deliver(dispute);
         const before = await recorded();
@@ -790,6 +795,9 @@ test("PKG-6 Wave 36 (TASK-207A · E313–E318): Multi-Merchant Stripe Governance
         // A later delivery of either notification cannot credit or freeze twice.
         await deliver(receipt(expanded));
         await deliver(dispute);
+        assert.equal((await pool.query("SELECT processed_at FROM payment_events WHERE event_id=$1",[missing.id])).rows[0].processed_at,null);
+        assert.equal((await pool.query(`SELECT 1 FROM tickets WHERE details->>'event_id'=$1
+          AND details->>'reason'='stripe_adjustment_review'`,[missing.id])).rowCount,1);
         const rows = (await pool.query(`SELECT p.id,p.provider_data->>'payment_intent' AS pi,
             p.merchant_instance_id, d.state, extract(epoch FROM d.evidence_due_at)::int AS due,
             (SELECT count(*)::int FROM order_blocks WHERE reason='payment_dispute' AND object_key=d.provider_id
@@ -799,6 +807,14 @@ test("PKG-6 Wave 36 (TASK-207A · E313–E318): Multi-Merchant Stripe Governance
           WHERE d.provider_id=$1`,[ref,order.orderId])).rows;
         assert.deepEqual(rows,[{id:attempt.attempt_id,pi:sess.payment_intent,merchant_instance_id:merchantB.id,
           state:"needs_response",due,blocks:1,cases:1}]);
+        for(const patch of [{amount:undefined},{currency:undefined},{currency:"cny"},{amount:sess.amount_total-1}]) {
+          const invalid={...dispute,id:"evt_incomplete_"+randomUUID(),type:"charge.dispute.closed",
+            data:{object:{...dispute.data.object,status:"won",...patch}}};
+          const rejected=await deliver(invalid,409);
+          assert.equal(rejected.error.code,"PAYMENT_MISMATCH");
+          assert.equal((await pool.query("SELECT state FROM payment_disputes WHERE provider_id=$1",[ref])).rows[0].state,"needs_response");
+          assert.equal((await pool.query("SELECT 1 FROM order_blocks WHERE object_key=$1 AND resolved_at IS NULL",[ref])).rowCount,1);
+        }
         await deliver({...dispute,id:"evt_closed_"+randomUUID(),type:"charge.dispute.closed",created:checkout.created+2,
           data:{object:{...dispute.data.object,status:"won"}}});
         await finance.fetch(`/staff/disputes/${ref}/resolve`,{decision:"release_freeze",reason:"Original merchant evidence verified"});
@@ -917,6 +933,40 @@ test("PKG-6 Wave 36 (TASK-207A · E313–E318): Multi-Merchant Stripe Governance
         await send("succeeded");
         assert.deepEqual((await pool.query("SELECT state,amount_cents FROM refunds WHERE payment_id=$1",
           [attempt.attempt_id])).rows,[{state:"failed",amount_cents:95}]);
+        if(explicitReturn) {
+          // Equal approved amounts on a single PI are independent commands.
+          const approve=async()=>{
+            const req=await support.fetch(`/staff/payments/${attempt.attempt_id}/refunds`,
+              {amount_cents:35,reason:"Independent partial refund approval"},"POST",201);
+            await admin.fetch(`/staff/admin/refunds/${req.refund_id}/approve`,
+              {revision:1,reason:"Review separate partial refund under SoD"},"POST",202);
+            return req.refund_id as string;
+          };
+          const a=await approve(), b=await approve();
+          const first="re_approved_"+randomUUID(), second="re_approved_"+randomUUID();
+          const notify=(providerRef:string,approval:string,status:string,type="refund.updated",expected=200)=>
+            postSignedWebhook("/webhooks/stripe/stripe-hk-b",{
+              id:"evt_approved_"+randomUUID(),type,created:cash.created,account:ACCT_B,livemode:false,
+              data:{object:{id:providerRef,payment_intent:sess.payment_intent,status,amount:35,currency:"usd",
+                metadata:{refund_id:approval,payment_id:attempt.attempt_id,merchant_instance_id:merchantB.id}}},
+            } as unknown as Stripe.Event,WHSEC_B1,expected);
+          await notify(first,a,"succeeded");
+          await notify(first,a,"failed");
+          const wrong=await notify(first,b,"failed","refund.failed",409);
+          assert.equal(wrong.error.code,"REFUND_MISMATCH");
+          const state=async(id:string)=>(await pool.query("SELECT state,provider_ref FROM refunds WHERE id=$1",[id])).rows[0];
+          const open=async()=>(await pool.query(`SELECT 1 FROM tickets WHERE details->>'reason'='stripe_adjustment_conflict'
+            AND details->>'provider_object_id'=$1 AND state='open'`,[first])).rowCount;
+          assert.equal(await open(),1);
+          assert.deepEqual(await state(a),{state:"succeeded",provider_ref:first});
+          assert.deepEqual(await state(b),{state:"approved",provider_ref:null});
+          await notify(first,a,"failed","refund.failed");
+          assert.equal(await open(),0);
+          assert.deepEqual(await state(a),{state:"failed",provider_ref:first});
+          assert.deepEqual(await state(b),{state:"approved",provider_ref:null});
+          await notify(second,b,"failed","refund.failed");
+          assert.deepEqual(await state(b),{state:"failed",provider_ref:second});
+        }
       } finally {process.env.QCW_DEMO="1";}
     }
   });

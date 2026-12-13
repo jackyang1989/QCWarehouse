@@ -72,6 +72,7 @@ function mockBalance(source: string, amount: number) {
     type: amount < 0 ? "refund" : "charge", status: "available", available_on: Math.floor(Date.now() / 1000) };
 }
 const providerEvents = new Map<string, Record<string, unknown>[]>();
+let duringDisputeLookup: ((id:string)=>Promise<void>)|undefined;
 const unavailableDisputes = new Set<string>();
 const disputeSnapshots = new Map<string,Record<string,unknown>>();
 let merchantEventPage: ((params: Stripe.EventListParams) => {
@@ -95,6 +96,7 @@ registerStripeClientFactory((apiKey) => {
       async retrieve(id:string) {
         assert.equal(apiKey,KEY_B);
         if(unavailableDisputes.has(id))throw new Error("Fixture: original dispute temporarily unavailable");
+        await duringDisputeLookup?.(id);
         const snapshot=disputeSnapshots.get(id);
         assert(snapshot,"Original account has no such dispute");
         return snapshot;
@@ -1833,6 +1835,64 @@ test("T58-47: resolving one verified dispute cannot release another on the same 
   } finally {for(const c of cases)disputeSnapshots.delete(c.ref);}
 });
 
+test("T58-49: current merchant review stays held and is rechecked after a live finance proof",async()=>{
+  const {cases,fact,release,check}=await holdSiblingDisputes(1);
+  const {ref,id}=cases[0];
+  const path="/staff/finance/stripe/reconcile", key=randomUUID();
+  const retry=()=>financeStaff.client.fetchRaw(path,{},"POST",key);
+  try {
+    disputeSnapshots.set(ref,fact(ref,"under_review"));
+    duringDisputeLookup=async dispute=>{
+      assert.equal(dispute,ref);
+      // A provider lookup must not keep an auth-row lock. Expire this
+      // synthetic session while the mock still controls the response.
+      await transaction(async db=>{
+        await db.query("SET LOCAL lock_timeout='1s'");
+        await db.query("UPDATE sessions SET mfa_at=now()-interval '16 minutes' WHERE user_id=$1",[financeStaff.userId]);
+      });
+    };
+    try {
+      const expired=await retry();
+      assert.equal(expired.status,403);
+      assert.equal(expired.body.error.code,"STAFF_REAUTH_REQUIRED");
+      assert.equal((await pool.query("SELECT 1 FROM idempotency_keys WHERE scope=$1 AND key=$2",
+        [financeStaff.userId+":"+path,key])).rowCount,0);
+      assert.equal((await pool.query("SELECT 1 FROM billing_disputes WHERE provider_dispute_id=$1",[ref])).rowCount,0);
+    } finally {
+      duringDisputeLookup=undefined;
+      await pool.query("UPDATE sessions SET mfa_at=now() WHERE user_id=$1",[financeStaff.userId]);
+    }
+    const open=await retry();
+    assert.equal(open.status,200);
+    assert.equal(open.body.ok,false);
+    assert.equal(open.body.adjustments.checked_now,1);
+    assert.equal(open.body.adjustments.verified_now,0);
+    assert.equal(open.body.adjustments.unverified,1);
+    assert.equal(open.body.adjustments.awaiting_release,0);
+    const row=(await pool.query("SELECT id,state FROM billing_disputes WHERE provider_dispute_id=$1",[ref])).rows[0];
+    assert.equal(row.state,"under_review");
+    const denied=await financeStaff.client.fetch(`/staff/billing/disputes/${row.id}/resolve`,
+      {decision:"release_freeze",reason:"Original merchant is still reviewing"},"POST",409);
+    assert.equal(denied.body.error.code,"DISPUTE_STILL_OPEN");
+    await check(["open"]);
+    const probe=(await pool.query(`SELECT after->>'result' AS result,(after->>'backoff_seconds')::int AS delay,
+        greatest(0,ceil(extract(epoch FROM ((after->>'retry_at')::timestamptz-clock_timestamp()))*1000))::int AS wait_ms
+      FROM audit_events WHERE action='stripe_dispute_probe' AND entity_id=$1 ORDER BY id DESC LIMIT 1`,[id])).rows[0];
+    assert.equal(probe.result,"provider_pending");
+    assert(probe.delay>0 && probe.wait_ms<=3000);
+    // Observe the real retry deadline; never modify the audit trail.
+    await new Promise(resolve=>setTimeout(resolve,probe.wait_ms+25));
+    disputeSnapshots.set(ref,fact(ref,"won"));
+    const closed=(await financeStaff.client.fetch(path,{})).body;
+    assert.equal(closed.adjustments.unverified,0);
+    assert.equal(closed.adjustments.verified_now,1);
+    assert.equal(closed.adjustments.awaiting_release,1);
+    await check(["open"]);
+    await release(ref);
+    await check(["resolved"]);
+  } finally {disputeSnapshots.delete(ref);}
+});
+
 test("T58-48: five unavailable original disputes cannot starve a sixth or free its siblings",async()=>{
   const {cases,fact,release,check}=await holdSiblingDisputes(6);
   const ready=cases[5];
@@ -2247,6 +2307,35 @@ test("T58-21: an idempotent finance reconciliation replay still needs current st
     assert.equal(stale.body.error.code,"STAFF_REAUTH_REQUIRED");
   } finally {
     await pool.query("update sessions set mfa_at=now() where user_id=$1",[financeStaff.userId]);
+  }
+  const holder=await pool.connect();
+  let pending:ReturnType<typeof replay>|undefined, committed=false;
+  try {
+    await holder.query("BEGIN");
+    const pid=(await holder.query("SELECT pg_backend_pid() AS pid,pg_advisory_xact_lock(hashtextextended($1,0))",
+      [financeStaff.userId+":"+reconcilePath+":"+key])).rows[0].pid;
+    pending=replay();
+    let blocked=false;
+    for(let i=0;i<150 && !blocked;i++) {
+      blocked=!!(await holder.query(`SELECT 1 FROM pg_stat_activity
+        WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))`,[pid])).rowCount;
+      if(!blocked)await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    assert(blocked,"Replay must serialize with the original reconciliation receipt");
+    await holder.query("SET LOCAL lock_timeout='1s'");
+    await holder.query("UPDATE sessions SET mfa_at=now()-interval '16 minutes' WHERE user_id=$1",[financeStaff.userId]);
+    await holder.query("COMMIT");
+    committed=true;
+  } finally {
+    if(!committed)await holder.query("ROLLBACK");
+    holder.release();
+  }
+  try {
+    const timedOut=await pending;
+    assert.equal(timedOut.status,403);
+    assert.equal(timedOut.body.error.code,"STAFF_REAUTH_REQUIRED");
+  } finally {
+    await pool.query("UPDATE sessions SET mfa_at=now() WHERE user_id=$1",[financeStaff.userId]);
   }
   assert.deepEqual(await replay(),result);
   assert.equal(stripeCallLog.length,countBefore);

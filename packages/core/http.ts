@@ -6735,7 +6735,6 @@ async function dispatch(db:DB,actor:Actor,id:string,op:string,b:Record<string,an
   if(op==="saveQuotePolicy") return saveQuotePolicy(db,actor,quotePolicyInput.parse(b),hash(getCookie(req,"session")));
   switch(op) {
     case "confirmOcrCandidates": return confirmOcrCandidates(db,actor,id,b.candidate_ids,b.edits);
-    case "reconcileStripeStatus": return reconcileStripeStatus(db,actor,hash(getCookie(req,"session")));
     case "listIntakeClaims": {
       const page=z.coerce.number().int().min(1).max(10000).parse(new URL(req.url).searchParams.get("page")??1);
       return customerIntakeClaims(db,actor,page);
@@ -6856,12 +6855,13 @@ export async function handle(req:Request,path:string) {
       return json(await checkout(a,args[0],data.quote_revision,{scope:a.id+":"+req.method+":"+path,key}),status);
     }
     const result=await transaction(async db=>{
-      // Current operation roles were checked above. A cached finance result
-      // still requires a fresh second factor on this session.
-      if(op.operationId==="reconcileStripeStatus") await requireStaffMfa(db,a,hash(getCookie(req,"session")),15);
+      if(op.operationId==="reconcileStripeStatus") {
+        guard(key,"INVALID_REQUEST","Provide an idempotency key.",422);
+        return reconcileStripeStatus(db,a,hash(getCookie(req,"session")),{scope:a.id+":"+path,key,payload:data});
+      }
       if(op.operationId==="startTask") await lockStaffControlSession(db,a,hash(getCookie(req,"session")));
       const run=()=>dispatch(db,a,args[0]??"",op.operationId,data,req);
-      const scope=op.operationId==="confirmOcrCandidates"||op.operationId==="reconcileStripeStatus"
+      const scope=op.operationId==="confirmOcrCandidates"
         ?a.id+":"+path:a.id+":"+req.method+":"+path;
       if (key && op.operationId==="intakeItems") return parcelReceiptOnce(db,req,a,args[0],scope,key,data,run);
       if (op.operationId==="handover") {

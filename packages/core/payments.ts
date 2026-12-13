@@ -948,6 +948,7 @@ const pendingAdjustmentSql=`FROM payment_events pe
 const disputeProvenSql=`EXISTS (SELECT 1 FROM audit_events v WHERE v.action='stripe_dispute_verified'
   AND v.entity_type='tickets' AND v.entity_id::text=a.after->>'ticket_id'
   AND (v.after->'confirmed_events') ? pe.id::text
+  AND v.after->>'status' IN ('won','warning_closed','prevented')
   AND v.after->>'receipt_id'=a.after->>'receipt_id' AND v.after->>'secondary'=a.after->>'secondary'
   AND v.after->>'provider_dispute_id'=a.after->>'object_id' AND v.after->>'merchant_instance_id'=pe.merchant_instance_id::text
   AND v.after->>'environment'=pe.environment AND v.after->>'amount_cents'=pe.payload#>>'{adjustment,amount}'
@@ -970,11 +971,13 @@ const unresolvedAdjustmentSql=`${pendingAdjustmentSql} AND NOT ${disputeProvenSq
 
 // The initial Actor can predate a lock wait. The session owner, effective
 // permission and statement-time MFA must still be current, even on a replay.
-async function requireCurrentFinance(db:DB,actor:Actor,sessionHash:string,allowCustom:boolean) {
+export async function requireCurrentFinance(db:DB,actor:Actor,sessionHash:string,allowCustom:boolean,protect=true) {
   guard(actor.kind==="staff","FORBIDDEN","A finance staff session is required.",403);
-  await db.query("SELECT id FROM users WHERE id=$1 FOR SHARE",[actor.id]);
-  await db.query("SELECT id FROM sessions WHERE token_hash=$1 AND user_id=$2 FOR SHARE",[sessionHash,actor.id]);
-  const roles=(await db.query<{role:string}>("SELECT role FROM staff_roles WHERE user_id=$1 FOR SHARE",[actor.id])).rows;
+  if(protect) {
+    await db.query("SELECT id FROM users WHERE id=$1 FOR SHARE",[actor.id]);
+    await db.query("SELECT id FROM sessions WHERE token_hash=$1 AND user_id=$2 FOR SHARE",[sessionHash,actor.id]);
+  }
+  const roles=(await db.query<{role:string}>("SELECT role FROM staff_roles WHERE user_id=$1"+(protect?" FOR SHARE":""),[actor.id])).rows;
   const current={...actor,roles:roles.map(r=>r.role)};
   if(!allowCustom)role(current,"finance","super_admin");
   await (await import("./rbac-admin")).requireStaffPermission(db,current,"finance.dispute");
@@ -1084,7 +1087,8 @@ async function holdAdjustment(db:DB,e:Stripe.Event,p:StripeReceipt,dispute:boole
 // Only an original, signed failure for the *same* economic object can
 // resolve contradictory refund snapshots. A posted secondary allocation
 // cannot be rewritten from a snapshot: it needs independent balance proof.
-async function confirmRefundReturn(db:DB,e:Stripe.Event,p:StripeReceipt,ticket:string) {
+async function confirmRefundReturn(db:DB,e:Stripe.Event,p:StripeReceipt,ticket:string,
+  approval:string|null,linkedApproval:string|null) {
   const r=e.data.object as Stripe.Refund;
   const pi=stripePaymentIntentId(r.payment_intent);
   const held=await db.query<{id:string;matches:boolean}>(`SELECT pe.id,
@@ -1092,9 +1096,12 @@ async function confirmRefundReturn(db:DB,e:Stripe.Event,p:StripeReceipt,ticket:s
        AND pe.external_account_id IS NOT DISTINCT FROM $4 AND pe.payload#>>'{data,object,id}'=$5
        AND pe.payload#>>'{data,object,payment_intent}'=$6 AND pe.payload#>>'{adjustment,amount}'=$7
        AND upper(pe.payload#>>'{adjustment,currency}')=$8 AND a.after->>'receipt_id'=$9
-       AND (a.after->>'secondary')::boolean=$10 AND a.after->>'dispute'='false') AS matches
+       AND (a.after->>'secondary')::boolean=$10 AND a.after->>'dispute'='false'
+       AND coalesce(CASE WHEN $10 THEN pe.payload#>>'{adjustment,metadata,billing_refund_id}'
+                         ELSE pe.payload#>>'{adjustment,metadata,refund_id}' END,$12::text)
+              IS NOT DISTINCT FROM $11::text) AS matches
       ${pendingAdjustmentSql} AND a.after->>'ticket_id'=$1 FOR UPDATE OF pe`,
-    [ticket,p.merchant_instance_id,p.environment,p.account,r.id,pi,String(r.amount),p.currency,p.id,p.secondary]);
+    [ticket,p.merchant_instance_id,p.environment,p.account,r.id,pi,String(r.amount),p.currency,p.id,p.secondary,approval,linkedApproval]);
   guard(held.rowCount && held.rows.every(a=>a.matches) && adjustmentFacts(e),
     "REFUND_MISMATCH","Original refund evidence does not match this return.",409);
   if(p.secondary) {
@@ -1125,29 +1132,56 @@ async function confirmRefundReturn(db:DB,e:Stripe.Event,p:StripeReceipt,ticket:s
   return "superseded" as const; // already applied here; do not execute twice
 }
 
+// The primary dispute table predates money columns. Bind every later
+// decision to the accepted, signed economic object rather than the charge
+// ceiling. A pair of incompatible early notices must not choose a winner.
+async function disputeEvidence(db:DB,p:StripeReceipt,d:Stripe.Dispute) {
+  return one<{known:boolean;changed:boolean;pending_conflict:boolean}>(db,`WITH signed AS (
+    SELECT pe.processed_at IS NOT NULL AS settled,
+      pe.payload#>>'{adjustment,amount}'=$6 AND upper(pe.payload#>>'{adjustment,currency}')=$7 AS agrees
+    FROM payment_events pe
+    WHERE pe.provider='stripe' AND pe.type LIKE 'charge.dispute.%' AND pe.payload#>>'{data,object,id}'=$1
+      AND pe.merchant_instance_id IS NOT DISTINCT FROM $2::uuid AND pe.environment=$3
+      AND pe.external_account_id IS NOT DISTINCT FROM $4 AND pe.payload#>>'{data,object,payment_intent}'=$5
+      AND pe.payload#>>'{adjustment,version}'='1'
+      AND NOT EXISTS(SELECT 1 FROM audit_events a WHERE a.entity_type='payment_events'
+        AND a.entity_id=pe.id AND a.action='stripe_adjustment_review')
+  ) SELECT count(*) FILTER(WHERE settled AND agrees)>0 AS known,
+      count(*) FILTER(WHERE settled AND NOT agrees)>0 AS changed,
+      count(*) FILTER(WHERE NOT settled AND NOT agrees)>0 AS pending_conflict FROM signed`,
+    [d.id,p.merchant_instance_id,p.environment,p.account,stripePaymentIntentId(d.payment_intent),String(d.amount),p.currency]);
+}
+
 // Look at all *already known* facts for this object BEFORE applying the
 // first pending notification. An otherwise valid checkout must still settle
 // exactly once. A conflict records risk, not a fabricated refund or dispute.
 async function adjustmentDecision(db:DB,e:Stripe.Event,p:StripeReceipt) {
   const obj=e.data.object as Stripe.Refund|Stripe.Dispute;
   const dispute=e.type.startsWith("charge.dispute.");
-  const prior=(await db.query<{ticket:string;amount:string;currency:string}>(`SELECT a.after->>'ticket_id' AS ticket,
-    pe.payload#>>'{adjustment,amount}' AS amount,upper(pe.payload#>>'{adjustment,currency}') AS currency
+  const prior=(await db.query<{ticket:string;amount:string;currency:string;approval:string|null}>(`SELECT a.after->>'ticket_id' AS ticket,
+    pe.payload#>>'{adjustment,amount}' AS amount,upper(pe.payload#>>'{adjustment,currency}') AS currency,
+    CASE WHEN $2::boolean THEN pe.payload#>>'{adjustment,metadata,billing_refund_id}'
+         ELSE pe.payload#>>'{adjustment,metadata,refund_id}' END AS approval
     ${unresolvedAdjustmentSql}
     AND a.after->>'receipt_id'=$1 AND (a.after->>'secondary')::boolean=$2
     AND a.after->>'object_id'=$3 AND (a.after->>'dispute')::boolean=$4 LIMIT 1`,
     [p.id,p.secondary,obj.id,dispute])).rows[0];
-  if(prior)guard(prior.amount===String(obj.amount) && prior.currency===obj.currency?.toUpperCase(),
-    dispute?"PAYMENT_MISMATCH":"REFUND_MISMATCH","This event does not match the amount and currency already under review.",409);
-  const existing=(await db.query<{id:string;state:string;owner:string;amount_cents:number;source:string}>(dispute
-    ? p.secondary ? "SELECT state,amount_cents,payment_intent_id AS owner FROM billing_disputes WHERE provider_dispute_id=$1"
-      : "SELECT state,payment_id AS owner FROM payment_disputes WHERE provider_id=$1"
+  if(prior && !dispute)guard(prior.amount===String(obj.amount) && prior.currency===obj.currency?.toUpperCase(),
+    "REFUND_MISMATCH","This event does not match the amount and currency already under review.",409);
+  const existing=(await db.query<{id:string;state:string;owner:string;merchant_instance_id:string|null;amount_cents:number;source:string}>(dispute
+    ? p.secondary ? "SELECT state,merchant_instance_id,amount_cents,payment_intent_id AS owner FROM billing_disputes WHERE provider_dispute_id=$1"
+      : "SELECT state,merchant_instance_id,payment_id AS owner FROM payment_disputes WHERE provider_id=$1"
     : p.secondary ? "SELECT id,source,state,amount_cents,payment_intent_id AS owner FROM billing_refunds WHERE provider='stripe' AND provider_ref=$1 AND merchant_instance_id=$2"
       : "SELECT id,source,state,amount_cents,payment_id AS owner FROM refunds WHERE provider_ref=$1",
     !dispute&&p.secondary?[obj.id,p.merchant_instance_id]:[obj.id])).rows[0];
   if(dispute) {
-    guard(!existing || (existing.owner===p.id && (!p.secondary || existing.amount_cents===obj.amount)),
+    guard(!existing || (existing.owner===p.id && existing.merchant_instance_id===p.merchant_instance_id &&
+      (!p.secondary || existing.amount_cents===obj.amount)),
       "PAYMENT_MISMATCH","The dispute belongs to a different receipt or amount.",409);
+    const proof=await disputeEvidence(db,p,obj as Stripe.Dispute);
+    guard(!proof.changed,"PAYMENT_MISMATCH","Signed dispute evidence has a different amount or currency.",409);
+    if(!prior && ((!existing && proof.pending_conflict) || (existing && !p.secondary && !proof.known)))
+      return holdAdjustment(db,e,p,true);
   } else {
     const localId=p.secondary?obj.metadata?.billing_refund_id:obj.metadata?.refund_id;
     guard(e.type!=="refund.failed" || obj.status==="failed","REFUND_MISMATCH","Invalid failure evidence.",409);
@@ -1167,7 +1201,26 @@ async function adjustmentDecision(db:DB,e:Stripe.Event,p:StripeReceipt) {
        (localId && (existing.id!==localId || existing.source!=="platform")))) ||
        !Number.isSafeInteger(obj.amount) || obj.amount<=0 || obj.amount>p.amount_cents ||
        obj.currency?.toUpperCase()!==p.currency || !stripeRefundState(obj.status))return "apply";
-    if(prior && e.type==="refund.failed")return confirmRefundReturn(db,e,p,prior.ticket);
+    // Only an existing merchant refund reference can fill absent approval
+    // metadata. Equal amounts on the same payment are not an identity.
+    const linked=existing?.source==="platform" ? existing.id : null;
+    const approval=localId??linked;
+    if(prior)guard((prior.approval??linked)===approval,
+      "REFUND_MISMATCH","The return does not match the original refund approval.",409);
+    if(prior && e.type==="refund.failed")return confirmRefundReturn(db,e,p,prior.ticket,approval,linked);
+    if(!existing && !prior && e.type==="refund.failed") {
+      const conflicts=await db.query(`SELECT 1 FROM payment_events pe WHERE pe.provider='stripe'
+        AND pe.processed_at IS NULL AND pe.type LIKE 'refund.%' AND pe.payload#>>'{data,object,id}'=$1
+        AND pe.merchant_instance_id IS NOT DISTINCT FROM $2::uuid AND pe.environment=$3
+        AND pe.external_account_id IS NOT DISTINCT FROM $4 AND pe.payload#>>'{data,object,payment_intent}'=$5
+        AND pe.payload#>>'{adjustment,version}'='1'
+        AND (CASE WHEN $6::boolean THEN pe.payload#>>'{adjustment,metadata,billing_refund_id}'
+                  ELSE pe.payload#>>'{adjustment,metadata,refund_id}' END) IS DISTINCT FROM $7::text
+        AND NOT EXISTS(SELECT 1 FROM audit_events a WHERE a.entity_type='payment_events' AND a.entity_id=pe.id
+          AND a.action='stripe_adjustment_review') LIMIT 1`,
+        [obj.id,p.merchant_instance_id,p.environment,p.account,stripePaymentIntentId(obj.payment_intent),p.secondary,approval]);
+      if(conflicts.rowCount)return holdAdjustment(db,e,p,false);
+    }
   }
   if(prior)return holdAdjustment(db,e,p,dispute,prior.ticket);
   const snapshots=(await db.query<{type:string;status:string;pending:boolean}>(`
@@ -1264,12 +1317,14 @@ export async function adjustmentBacklog(db:DB) {
       count(*) FILTER(WHERE NOT dispute)::int AS refund_review FROM cases`);
 }
 
-type ProbeResult="unmatched"|"credentials"|"transport"|"proof_mismatch"|"busy"|"changed"|"verified";
+type ProbeResult="unmatched"|"credentials"|"transport"|"proof_mismatch"|"busy"|"changed"|"provider_pending"|"verified";
 async function recordDisputeProbe(db:DB,actor:Actor,c:DisputeCheck,result:ProbeResult) {
   // One corrected snapshot can be checked immediately. Persistent mismatches
   // and unreachable merchants back off; untouched cases always go first.
   const delay=result==="verified" || (c.attempt===1 && result==="proof_mismatch")
-    ? 0 : Math.min(3600,30*2**Math.min(c.attempt-1,7));
+    ? 0 : result==="provider_pending"
+      ? Math.min(3600,2**Math.min(c.attempt,12))
+      : Math.min(3600,30*2**Math.min(c.attempt-1,7));
   await db.query(`INSERT INTO audit_events(actor_type,actor_id,action,entity_type,entity_id,after)
     VALUES('staff',$1,'stripe_dispute_probe','tickets',$2,
       jsonb_build_object('attempt',$3::int,'result',$4::text,'backoff_seconds',$5::int,
@@ -1279,10 +1334,10 @@ async function recordDisputeProbe(db:DB,actor:Actor,c:DisputeCheck,result:ProbeR
 // A late win is possible. Only a finance-triggered, MFA-protected read of
 // the current dispute on the original account can supersede conflicting
 // signed snapshots. This does not release a hold or mint a webhook receipt.
-export async function recheckDisputeConflicts(db:DB,actor:Actor,sessionHash:string) {
+export async function prepareDisputeRecheck(db:DB,actor:Actor,sessionHash:string) {
   role(actor,"finance","super_admin");
   await requireStaffMfa(db,actor,sessionHash,15,"statement");
-  if(isDemo())return {checked_now:0,verified_now:0};
+  if(isDemo())return async()=>({checked_now:0,verified_now:0});
   const pending=await pendingDisputeChecks(db);
   const results=new Map<DisputeCheck,ProbeResult>();
   const confirmed:{case:DisputeCheck;receipt:StripeReceipt;snapshot:Stripe.Dispute;version:number|null}[]=[];
@@ -1316,58 +1371,64 @@ export async function recheckDisputeConflicts(db:DB,actor:Actor,sessionHash:stri
       results.set(c,"transport");
     }
   }
-  let verified=0;
-  for(const {case:c,receipt:p,snapshot:d,version} of confirmed) {
-    results.set(c,"busy");
-    const take=async(key:string)=>(await db.query(
-      "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS ok",[key])).rows[0].ok;
-    if(!await take("org:"+p.org_id) || !await take("stripe-receipt:"+c.pi) ||
-      !await take("secondary-dispute:"+c.object_id))continue;
-    results.set(c,"changed");
-    const matches=(await stripeReceipts(db,c.pi)).filter(r=>r.merchant_instance_id===c.merchant &&
-      r.environment===c.environment && r.account===c.account);
-    if(matches.length!==1 || matches[0].id!==p.id || matches[0].secondary!==p.secondary ||
-       matches[0].org_id!==p.org_id || matches[0].legal_entity_id!==p.legal_entity_id ||
-       matches[0].amount_cents!==p.amount_cents || matches[0].currency!==p.currency)continue;
-    const occupied=await db.query(`SELECT 1 FROM payment_disputes
-      WHERE provider_id=$1 AND ($2::boolean OR payment_id<>$3 OR merchant_instance_id IS DISTINCT FROM $4::uuid)
-      UNION ALL SELECT 1 FROM billing_disputes WHERE provider_dispute_id=$1
-        AND (NOT $2::boolean OR payment_intent_id<>$3 OR merchant_instance_id<>$4 OR amount_cents<>$5 OR currency<>$6)
-      UNION ALL SELECT 1 ${pendingAdjustmentSql} AND a.after->>'dispute'='true' AND a.after->>'object_id'=$1
-        AND ((a.after->>'secondary')::boolean<>$2 OR (a.after->>'receipt_id')::uuid<>$3)`,
-      [c.object_id,p.secondary,p.id,c.merchant,d.amount,p.currency]);
-    if(occupied.rowCount)continue;
-    const open=(await db.query<{id:string}>(`SELECT pe.id ${unresolvedAdjustmentSql}
-      AND a.after->>'ticket_id'=$1 FOR UPDATE OF pe`,[c.ticket])).rows;
-    if(open.length!==c.event_ids.length || open.some(x=>!c.event_ids.includes(x.id)))continue;
-    if(!(await db.query(`SELECT 1 FROM merchant_instances m JOIN merchant_instance_secrets s
-       ON s.merchant_instance_id=m.id AND s.secret_name='secret_key' AND s.status='active' AND s.revoked_at IS NULL
-       WHERE m.id=$1 AND m.external_account_id=$2 AND m.environment=$3 AND m.legal_entity_id=$4 AND s.key_version=$5
-       AND m.status IN ('accepting_new','legacy_only','paused') FOR SHARE OF m,s`,
-      [c.merchant,c.account,c.environment,p.legal_entity_id,version])).rowCount)continue;
-    await requireCurrentFinance(db,actor,sessionHash,false);
-    const due=d.evidence_details?.due_by ? new Date(d.evidence_details.due_by*1000) : null;
-    if(p.secondary) {
-      await (await import("./unified-receivables")).openOrUpdateSecondaryBillingDispute(db,null,p.id,{
-        provider_dispute_id:d.id,amount_cents:d.amount,state:d.status,evidence_due_at:due?.toISOString(),
-      },p.merchant_instance_id);
-    } else {
-      const updated=await db.query(`INSERT INTO payment_disputes(provider_id,payment_id,merchant_instance_id,
-          state,evidence_due_at,updated_at) VALUES($1,$2,$3,$4,$5,now())
-        ON CONFLICT(provider_id) DO UPDATE SET state=excluded.state,evidence_due_at=excluded.evidence_due_at,updated_at=now()
-        WHERE payment_disputes.payment_id=excluded.payment_id AND payment_disputes.merchant_instance_id=excluded.merchant_instance_id`,
-        [d.id,p.id,p.merchant_instance_id,d.status,due]);
-      if(!updated.rowCount)continue;
+  return async()=>{
+    let verified=0;
+    for(const {case:c,receipt:p,snapshot:d,version} of confirmed) {
+      results.set(c,"busy");
+      const take=async(key:string)=>(await db.query(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS ok",[key])).rows[0].ok;
+      if(!await take("org:"+p.org_id) || !await take("stripe-receipt:"+c.pi) ||
+        !await take("secondary-dispute:"+c.object_id))continue;
+      results.set(c,"changed");
+      const matches=(await stripeReceipts(db,c.pi)).filter(r=>r.merchant_instance_id===c.merchant &&
+        r.environment===c.environment && r.account===c.account);
+      if(matches.length!==1 || matches[0].id!==p.id || matches[0].secondary!==p.secondary ||
+         matches[0].org_id!==p.org_id || matches[0].legal_entity_id!==p.legal_entity_id ||
+         matches[0].amount_cents!==p.amount_cents || matches[0].currency!==p.currency)continue;
+      const occupied=await db.query(`SELECT 1 FROM payment_disputes
+        WHERE provider_id=$1 AND ($2::boolean OR payment_id<>$3 OR merchant_instance_id IS DISTINCT FROM $4::uuid)
+        UNION ALL SELECT 1 FROM billing_disputes WHERE provider_dispute_id=$1
+          AND (NOT $2::boolean OR payment_intent_id<>$3 OR merchant_instance_id<>$4 OR amount_cents<>$5 OR currency<>$6)
+        UNION ALL SELECT 1 ${pendingAdjustmentSql} AND a.after->>'dispute'='true' AND a.after->>'object_id'=$1
+          AND ((a.after->>'secondary')::boolean<>$2 OR (a.after->>'receipt_id')::uuid<>$3)`,
+        [c.object_id,p.secondary,p.id,c.merchant,d.amount,p.currency]);
+      if(occupied.rowCount || (await disputeEvidence(db,p,d)).changed)continue;
+      const open=(await db.query<{id:string}>(`SELECT pe.id ${unresolvedAdjustmentSql}
+        AND a.after->>'ticket_id'=$1 FOR UPDATE OF pe`,[c.ticket])).rows;
+      if(open.length!==c.event_ids.length || open.some(x=>!c.event_ids.includes(x.id)))continue;
+      if(!(await db.query(`SELECT 1 FROM merchant_instances m JOIN merchant_instance_secrets s
+         ON s.merchant_instance_id=m.id AND s.secret_name='secret_key' AND s.status='active' AND s.revoked_at IS NULL
+         WHERE m.id=$1 AND m.external_account_id=$2 AND m.environment=$3 AND m.legal_entity_id=$4 AND s.key_version=$5
+         AND m.status IN ('accepting_new','legacy_only','paused') FOR SHARE OF m,s`,
+        [c.merchant,c.account,c.environment,p.legal_entity_id,version])).rowCount)continue;
+      await requireCurrentFinance(db,actor,sessionHash,false);
+      const due=d.evidence_details?.due_by ? new Date(d.evidence_details.due_by*1000) : null;
+      if(p.secondary) {
+        await (await import("./unified-receivables")).openOrUpdateSecondaryBillingDispute(db,null,p.id,{
+          provider_dispute_id:d.id,amount_cents:d.amount,state:d.status,evidence_due_at:due?.toISOString(),
+        },p.merchant_instance_id);
+      } else {
+        const updated=await db.query(`INSERT INTO payment_disputes(provider_id,payment_id,merchant_instance_id,
+            state,evidence_due_at,updated_at) VALUES($1,$2,$3,$4,$5,now())
+          ON CONFLICT(provider_id) DO UPDATE SET state=excluded.state,evidence_due_at=excluded.evidence_due_at,updated_at=now()
+          WHERE payment_disputes.payment_id=excluded.payment_id AND payment_disputes.merchant_instance_id=excluded.merchant_instance_id`,
+          [d.id,p.id,p.merchant_instance_id,d.status,due]);
+        if(!updated.rowCount)continue;
+      }
+      await audit(db,actor,"stripe_dispute_verified","tickets",c.ticket,{
+        receipt_id:p.id,secondary:p.secondary,provider_dispute_id:c.object_id,merchant_instance_id:c.merchant,
+        status:d.status,confirmed_events:c.event_ids,release_authorized:false,
+        amount_cents:d.amount,currency:p.currency,environment:p.environment,account:c.account,pi:c.pi});
+      // Open, appealed and lost observations prove the risk, not a right
+      // to release. New evidence must be obtainable after the probe delay.
+      if(isProviderDisputeClosed(d.status) && d.status!=="lost") {
+        results.set(c,"verified");
+        verified++;
+      } else results.set(c,"provider_pending");
     }
-    await audit(db,actor,"stripe_dispute_verified","tickets",c.ticket,{
-      receipt_id:p.id,secondary:p.secondary,provider_dispute_id:c.object_id,merchant_instance_id:c.merchant,
-      status:d.status,confirmed_events:c.event_ids,release_authorized:false,
-      amount_cents:d.amount,currency:p.currency,environment:p.environment,account:c.account,pi:c.pi});
-    results.set(c,"verified");
-    verified++;
-  }
-  for(const c of pending)await recordDisputeProbe(db,actor,c,results.get(c)??"changed");
-  return {checked_now:pending.length,verified_now:verified};
+    for(const c of pending)await recordDisputeProbe(db,actor,c,results.get(c)??"changed");
+    return {checked_now:pending.length,verified_now:verified};
+  };
 }
 
 async function applyStripeAdjustment(db:DB,e:Stripe.Event,p:StripeReceipt) {
@@ -1383,8 +1444,8 @@ async function applyStripeAdjustment(db:DB,e:Stripe.Event,p:StripeReceipt) {
     // Raw provider dispute IDs are also order-block keys. Never let the
     // same key acquire different owners in the two ledgers.
     guard(obj.id.length>=3 && obj.id.length<=128 && obj.status && disputePhase(obj.status)>=0 &&
-      (obj.amount==null || (Number.isSafeInteger(obj.amount)&&obj.amount>0&&obj.amount<=p.amount_cents)) &&
-      (obj.currency==null || obj.currency.toUpperCase()===p.currency) &&
+      Number.isSafeInteger(obj.amount) && obj.amount>0 && obj.amount<=p.amount_cents &&
+      typeof obj.currency==="string" && obj.currency.toUpperCase()===p.currency && adjustmentFacts(e) &&
       (!p.secondary || obj.amount<=50_000_000),
       "PAYMENT_MISMATCH","This dispute requires original merchant review.",409);
     await lock(db,"secondary-dispute:"+obj.id);

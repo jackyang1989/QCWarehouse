@@ -11,7 +11,7 @@ import {
   type EnvMode,
   type ProviderRow,
 } from "./integrations-admin";
-import { adjustmentBacklog, applyPayment, assertAdjustmentClear, recheckDisputeConflicts, recordRefundOutcome, stripePaymentIntentId } from "./payments";
+import { adjustmentBacklog, applyPayment, assertAdjustmentClear, prepareDisputeRecheck, requireCurrentFinance, recordRefundOutcome, stripePaymentIntentId } from "./payments";
 import { requireProductionCommerce } from "./production-commerce";
 import { createStripeClient, resolveMerchantStripeCredentials, resolvePrimaryActiveMerchant } from "./payment-merchants";
 import type { DB } from "../db";
@@ -1047,9 +1047,28 @@ export async function executeManualRefund(
   return { refund_id: refundId, payment_id: row.payment_id, state: "succeeded", payment_state: nextPayState, manual_refund_ref: ref };
 }
 
-export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: string) {
-  role(actor, "finance", "super_admin");
-  await requireStaffMfa(db, actor, sessionHash, 15);
+export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: string,
+  request?: {scope:string;key:string;payload:unknown}) {
+  // Do not keep any finance, idempotency or organization lock during a
+  // merchant round trip. An already cached receipt needs no provider call.
+  await requireCurrentFinance(db,actor,sessionHash,false,false);
+  const cached=request && (await db.query("SELECT 1 FROM idempotency_keys WHERE scope=$1 AND key=$2",
+    [request.scope,request.key])).rowCount;
+  const commit=cached ? null : await prepareStripeReconciliation(db,actor,sessionHash);
+  if(request)await lock(db,request.scope+":"+request.key);
+  await requireCurrentFinance(db,actor,sessionHash,false);
+  const write=async()=>{
+    guard(commit,"IDEMPOTENCY_CONFLICT","The original reconciliation receipt is no longer available.",409);
+    return commit();
+  };
+  const result=request ? await idempotent(db,request.scope,request.key,request.payload,write) : await write();
+  // A settlement lock can outlive MFA as well: roll back all writes,
+  // including the protected receipt, if authority expired during the wait.
+  await requireCurrentFinance(db,actor,sessionHash,false);
+  return result;
+}
+
+async function prepareStripeReconciliation(db: DB, actor: Actor, sessionHash: string) {
   const settings = await stripeSettingsFromDb(db);
   const {legacySecondaryReviewSql,verifySecondaryCapture,reconcileStripeSecondaryBillingWebhook}=
     await import("./unified-receivables");
@@ -1233,99 +1252,102 @@ export async function reconcileStripeStatus(db: DB, actor: Actor, sessionHash: s
       confirmations.set(row.id,await verifySecondaryCapture(db,evt,row.merchant_instance_id));
     }
   }
-  const probes=await recheckDisputeConflicts(db,actor,sessionHash);
-  for(const row of pending.sort((a,b)=>a.org_id.localeCompare(b.org_id)||a.id.localeCompare(b.id))) {
-    const evt=eventsByRow.get(row);
-    // A paid event has priority regardless of listing order. Never turn
-    // absence, an unfinished payment or conflicting terminal events into a
-    // cancellation. Settlement remains possible through the signed webhook.
-    if(!evt) {
-      const terminal=unpaidByRow.get(row);
-      if(!terminal)continue;
-      const {confirmSecondaryUnpaidEvent}=await import("./unified-receivables");
-      const outcome=ambiguousUnpaid.has(row) ? "mismatch" : await confirmSecondaryUnpaidEvent(db,actor,row,terminal);
-      if(outcome==="confirmed")confirmedUnpaid++;
-      if(outcome==="mismatch")errors.push(`${row.id}: Stripe unpaid event does not match the original checkout`);
-      continue;
-    }
-    const session=evt.data.object as Stripe.Checkout.Session;
-    const pi = stripePaymentIntentId(session.payment_intent);
-    if (row.secondary) {
-      const meta = session.metadata;
-      const mismatch=session.amount_total!==row.amount_cents || session.currency?.toUpperCase()!==row.currency;
-      if (!evt.id || (!mismatch && !pi) || (mismatch && !row.provider_ref) || meta?.payment_id ||
-          meta?.billing_intent_id !== row.id || meta.billing_statement_id !== row.charge_item_id ||
-          meta.org_id !== row.org_id || meta.merchant_instance_id !== row.merchant_instance_id ||
-          (meta.legal_entity_id && meta.legal_entity_id !== row.legal_entity_id) ||
-          (session.client_reference_id && session.client_reference_id !== row.charge_item_id)) {
-        errors.push(`${row.id}: Stripe payment event does not match the billing statement`);
+  const applyDisputeChecks=await prepareDisputeRecheck(db,actor,sessionHash);
+  return async()=>{
+    const probes=await applyDisputeChecks();
+    for(const row of pending.sort((a,b)=>a.org_id.localeCompare(b.org_id)||a.id.localeCompare(b.id))) {
+      const evt=eventsByRow.get(row);
+      // A paid event has priority regardless of listing order. Never turn
+      // absence, an unfinished payment or conflicting terminal events into a
+      // cancellation. Settlement remains possible through the signed webhook.
+      if(!evt) {
+        const terminal=unpaidByRow.get(row);
+        if(!terminal)continue;
+        const {confirmSecondaryUnpaidEvent}=await import("./unified-receivables");
+        const outcome=ambiguousUnpaid.has(row) ? "mismatch" : await confirmSecondaryUnpaidEvent(db,actor,row,terminal);
+        if(outcome==="confirmed")confirmedUnpaid++;
+        if(outcome==="mismatch")errors.push(`${row.id}: Stripe unpaid event does not match the original checkout`);
         continue;
       }
-      // This is an authenticated provider read, not proof of webhook delivery or signing-key health.
-      // Share receipt rules, not the signed webhook journal or merchant verification flag.
-      const receipt = await reconcileStripeSecondaryBillingWebhook(db, evt, row.merchant_instance_id, "reconciliation",confirmations.get(row.id));
-      const facts = receipt.result as { intent_id?:string; idempotent?:boolean; reconciled_only?:boolean;
-        mismatch?:string; receipt_id?:string } | undefined;
-      if (!receipt.handled || facts?.intent_id !== row.id || (facts.mismatch && !facts.receipt_id)) {
-        errors.push(`${row.id}: no matching secondary receipt confirmed`);
+      const session=evt.data.object as Stripe.Checkout.Session;
+      const pi = stripePaymentIntentId(session.payment_intent);
+      if (row.secondary) {
+        const meta = session.metadata;
+        const mismatch=session.amount_total!==row.amount_cents || session.currency?.toUpperCase()!==row.currency;
+        if (!evt.id || (!mismatch && !pi) || (mismatch && !row.provider_ref) || meta?.payment_id ||
+            meta?.billing_intent_id !== row.id || meta.billing_statement_id !== row.charge_item_id ||
+            meta.org_id !== row.org_id || meta.merchant_instance_id !== row.merchant_instance_id ||
+            (meta.legal_entity_id && meta.legal_entity_id !== row.legal_entity_id) ||
+            (session.client_reference_id && session.client_reference_id !== row.charge_item_id)) {
+          errors.push(`${row.id}: Stripe payment event does not match the billing statement`);
+          continue;
+        }
+        // This is an authenticated provider read, not proof of webhook delivery or signing-key health.
+        // Share receipt rules, not the signed webhook journal or merchant verification flag.
+        const receipt = await reconcileStripeSecondaryBillingWebhook(db, evt, row.merchant_instance_id, "reconciliation",confirmations.get(row.id));
+        const facts = receipt.result as { intent_id?:string; idempotent?:boolean; reconciled_only?:boolean;
+          mismatch?:string; receipt_id?:string } | undefined;
+        if (!receipt.handled || facts?.intent_id !== row.id || (facts.mismatch && !facts.receipt_id)) {
+          errors.push(`${row.id}: no matching secondary receipt confirmed`);
+          continue;
+        }
+        if (facts.idempotent && facts.mismatch) continue;
+        await audit(db, actor, "secondary_active_reconcile", "billing_payment_intent", row.id, {
+          unapplied_receipt:facts.receipt_id,
+          event_id: evt.id, merchant_instance_id: row.merchant_instance_id, statement_id: row.charge_item_id,
+          received_at: evt.created, unallocated: Boolean(facts.reconciled_only), already_recorded: Boolean(facts.idempotent),
+        });
+        reconciled++;
         continue;
       }
-      if (facts.idempotent && facts.mismatch) continue;
-      await audit(db, actor, "secondary_active_reconcile", "billing_payment_intent", row.id, {
-        unapplied_receipt:facts.receipt_id,
-        event_id: evt.id, merchant_instance_id: row.merchant_instance_id, statement_id: row.charge_item_id,
-        received_at: evt.created, unallocated: Boolean(facts.reconciled_only), already_recorded: Boolean(facts.idempotent),
-      });
+      if(!pi || session.metadata?.billing_intent_id ||
+        (session.metadata?.merchant_instance_id && session.metadata.merchant_instance_id!==row.merchant_instance_id) ||
+        (session.metadata?.legal_entity_id && session.metadata.legal_entity_id!==row.legal_entity_id) ||
+        session.amount_total!==row.amount_cents||session.currency?.toLowerCase()!==row.currency.toLowerCase()||
+        session.metadata?.payment_id!==row.id||session.metadata?.charge_item_id!==row.charge_item_id||session.metadata?.org_id!==row.org_id) {
+        errors.push(`${row.id}: Stripe payment event does not match the charge`);
+        continue;
+      }
+      await applyPayment(db,row.id,session.id,{
+        payment_intent:pi,stripe_account_id:evt.account,
+        reconciled:true,stripe_event_id:evt.id,
+      },evt.created);
       reconciled++;
-      continue;
     }
-    if(!pi || session.metadata?.billing_intent_id ||
-      (session.metadata?.merchant_instance_id && session.metadata.merchant_instance_id!==row.merchant_instance_id) ||
-      (session.metadata?.legal_entity_id && session.metadata.legal_entity_id!==row.legal_entity_id) ||
-      session.amount_total!==row.amount_cents||session.currency?.toLowerCase()!==row.currency.toLowerCase()||
-      session.metadata?.payment_id!==row.id||session.metadata?.charge_item_id!==row.charge_item_id||session.metadata?.org_id!==row.org_id) {
-      errors.push(`${row.id}: Stripe payment event does not match the charge`);
-      continue;
-    }
-    await applyPayment(db,row.id,session.id,{
-      payment_intent:pi,stripe_account_id:evt.account,
-      reconciled:true,stripe_event_id:evt.id,
-    },evt.created);
-    reconciled++;
-  }
-  if(!configured)errors.push("Stripe credentials are unavailable for reconciliation.");
-  const adjustments={...probes,...await adjustmentBacklog(db)};
-  if(adjustments.unverified)errors.push(`${adjustments.unverified} Stripe dispute review(s) still require original merchant confirmation.`);
-  if(adjustments.awaiting_release)errors.push(`${adjustments.awaiting_release} Stripe dispute outcome(s) verified. Financial holds still require authorized staff review.`);
-  if(adjustments.refund_review)errors.push(`${adjustments.refund_review} Stripe refund conflict(s) require original return evidence.`);
+    if(!configured)errors.push("Stripe credentials are unavailable for reconciliation.");
+    const adjustments={...probes,...await adjustmentBacklog(db)};
+    if(adjustments.unverified)errors.push(`${adjustments.unverified} Stripe dispute review(s) still require original merchant confirmation.`);
+    if(adjustments.awaiting_release)errors.push(`${adjustments.awaiting_release} Stripe dispute outcome(s) verified. Financial holds still require authorized staff review.`);
+    if(adjustments.refund_review)errors.push(`${adjustments.refund_review} Stripe refund conflict(s) require original return evidence.`);
 
-  await recordIntegrationEvent(db, {
-    provider_key: "stripe",
-    environment: settings.environment,
-    event_kind: "payment_sync",
-    status: errors.length > 0 ? "warn" : "ok",
-    summary: `Stripe active reconcile (${settings.environment}): checked ${pending.length} across ${instancesChecked} merchant scope(s), reconciled ${reconciled}, confirmed unpaid ${confirmedUnpaid}, errors ${errors.length}.`,
-    actor_id: actor.id,
-  });
+    await recordIntegrationEvent(db, {
+      provider_key: "stripe",
+      environment: settings.environment,
+      event_kind: "payment_sync",
+      status: errors.length > 0 ? "warn" : "ok",
+      summary: `Stripe active reconcile (${settings.environment}): checked ${pending.length} across ${instancesChecked} merchant scope(s), reconciled ${reconciled}, confirmed unpaid ${confirmedUnpaid}, errors ${errors.length}.`,
+      actor_id: actor.id,
+    });
 
-  await audit(db, actor, "stripe_active_reconcile", "integration_providers", null, {
-    environment: settings.environment,
-    checked: pending.length,
-    adjustments, total_pending: totalPending, primary_cursor: primaryCursor, secondary_cursor: secondaryCursor,
-    instances_checked: instancesChecked,
-    reconciled,
-    confirmed_unpaid: confirmedUnpaid,
-    error_count: errors.length,
-  });
+    await audit(db, actor, "stripe_active_reconcile", "integration_providers", null, {
+      environment: settings.environment,
+      checked: pending.length,
+      adjustments, total_pending: totalPending, primary_cursor: primaryCursor, secondary_cursor: secondaryCursor,
+      instances_checked: instancesChecked,
+      reconciled,
+      confirmed_unpaid: confirmedUnpaid,
+      error_count: errors.length,
+    });
 
-  return {
-    ok: errors.length === 0,
-    configured,
-    environment: settings.environment,
-    checked: pending.length,
-    reconciled,
-    confirmed_unpaid: confirmedUnpaid,
-    adjustments, still_pending: Math.max(0, totalPending - reconciled - confirmedUnpaid),
-    errors,
+    return {
+      ok: errors.length === 0,
+      configured,
+      environment: settings.environment,
+      checked: pending.length,
+      reconciled,
+      confirmed_unpaid: confirmedUnpaid,
+      adjustments, still_pending: Math.max(0, totalPending - reconciled - confirmedUnpaid),
+      errors,
+    };
   };
 }

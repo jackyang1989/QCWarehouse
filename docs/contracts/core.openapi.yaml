@@ -3155,6 +3155,17 @@ paths:
                   reconciled: {type: integer, minimum: 0, description: 本次核实的实收笔数，含待分配到账，不含未付终态}
                   confirmed_unpaid: {type: integer, minimum: 0, description: 本次核实的二次账单未付终态笔数，不作资金入账。仅旧幂等结果可能缺少此字段}
                   still_pending: {type: integer, minimum: 0, description: 扣除已核实实收及确定未付后仍待核对的笔数}
+                  adjustments:
+                    type: object
+                    additionalProperties: false
+                    description: 原商户争议与退款核对。仅旧幂等结果可缺少此对象。核对结果本身不解除履约冻结。
+                    required: [checked_now, verified_now, unverified, awaiting_release, refund_review]
+                    properties:
+                      checked_now: {type: integer, minimum: 0, maximum: 5, description: 本轮选取的争议案件数，含无法核对的案件}
+                      verified_now: {type: integer, minimum: 0, maximum: 5, description: 本轮原商户证据支持进入人工放行审查的争议数}
+                      unverified: {type: integer, minimum: 0, description: 全部仍无可放行证据的争议数，含渠道未决、败诉及等待重查}
+                      awaiting_release: {type: integer, minimum: 0, description: 全部具备原商户结案证据但仍需授权人工放行的争议数}
+                      refund_review: {type: integer, minimum: 0, description: 全部尚待核实原退款或退回账务凭证的案件数}
                   errors: {type: array, items: {type: string}}
         default:
           description: See stable HTTP error codes in §7.2

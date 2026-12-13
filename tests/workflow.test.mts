@@ -6009,9 +6009,11 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
   const chkMain=await c.fetch(`/charges/${accMain.charge_item_id}/checkout`,{quote_revision:qMain.revision});
   await c.fetch(`/checkout/demo/${chkMain.attempt_id}`,{});
 
-  const payRow=(await pool.query<{id:string;provider_payment_intent_id:string}>(
-    "select id,provider_data->>'payment_intent' as provider_payment_intent_id from payments where id=$1",[chkMain.attempt_id]
+  const payRow=(await pool.query<{id:string;provider_payment_intent_id:string;amount_cents:number;currency:string}>(
+    "select id,provider_data->>'payment_intent' as provider_payment_intent_id,amount_cents,currency from payments where id=$1",[chkMain.attempt_id]
   )).rows[0];
+  assert(payRow.amount_cents>0);
+  assert.equal(payRow.currency,"USD");
   const oBeforePayRow=(await pool.query<{id:string;provider_payment_intent_id:string}>(
     `select p.id,p.provider_data->>'payment_intent' as provider_payment_intent_id
      from inspection_quotes q join charge_items c on c.inspection_quote_id=q.id join payments p on p.charge_item_id=c.id
@@ -6097,10 +6099,11 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
     object:"event",
     livemode:false,
     type:"charge.dispute.created",
+    created:1999,
     data:{object:{
       id:disputeId,
       payment_intent:payRow.provider_payment_intent_id,
-      amount:qMain.amount_cents,
+      amount:payRow.amount_cents,
       currency:"usd",
       status:"needs_response",
       reason:"fraudulent",
@@ -6136,7 +6139,7 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
     data:{object:{
       id:disputeId,
       payment_intent:payRow.provider_payment_intent_id,
-      amount:qMain.amount_cents,
+      amount:payRow.amount_cents,
       currency:"usd",
       status:"won",
       reason:"fraudulent",
@@ -6146,7 +6149,7 @@ test("Stocktake, warehouse incident compensation, stage refunds, dispute freezes
   assert.equal((await disputeRow()).can_review,true);
   async function staleDispute() {
     return sendStripeWebhook({id:"evt_stale_dispute_"+randomUUID(),livemode:false,type:"charge.dispute.created",created:1999,
-      data:{object:{id:disputeId,payment_intent:payRow.provider_payment_intent_id,status:"needs_response"}}});
+      data:{object:{id:disputeId,payment_intent:payRow.provider_payment_intent_id,amount:payRow.amount_cents,currency:"usd",status:"needs_response"}}});
   }
   assert.equal((await staleDispute()).status,200);
   assert.equal((await pool.query("select state from payment_disputes where provider_id=$1",[disputeId])).rows[0].state,"won");
