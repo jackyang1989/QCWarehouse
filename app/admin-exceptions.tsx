@@ -330,7 +330,7 @@ export function AdminExceptionsProfitDesk({ actor }: { actor: Row }) {
                       formatAiBillingMinor(amount, currency, copy)).join(" / ")}
                   </small>}
                   <small>{copy(
-                    `Unknown costs: ${aiExpenses.unknown_reservation_count} reserved without a receipt · ${aiExpenses.unknown_invocation_count ?? 0} recorded calls`,
+                    `Unknown costs: ${aiExpenses.unknown_reservation_count} without a receipt · ${aiExpenses.unknown_invocation_count ?? 0} recorded ${aiExpenses.unknown_invocation_count === 1 ? "call" : "calls"}`,
                     `待核费用：${aiExpenses.unknown_reservation_count} 笔无回执预占 · ${aiExpenses.unknown_invocation_count ?? 0} 次已有调用记录`,
                   )}</small>
                   <small><Link href="/admin/finance#ai-reservations">{copy("Review reservation billing records", "查看预占与核销明细")}</Link></small>
