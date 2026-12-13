@@ -1,0 +1,280 @@
+openapi: 3.1.0
+info:
+  title: QC Warehouse outbound custody and seller prepaid labels
+  version: 1.0.0
+  description: |
+    Existing extra routes for TASK-224/225/227 and §§62–64. This supplement documents
+    the actual Zod handlers in packages/core/http.ts and outbound-packing.ts; it is
+    not registered in the core contract router. No new endpoint or role is created.
+    An application or label review never means the warehouse has handed over the carton.
+servers:
+  - url: /api/v1
+security:
+  - cookieSession: []
+paths:
+  /me/dispatch/consolidate:
+    post:
+      operationId: createCustomerOutboundConsolidation
+      summary: Submit owned, eligible items for packing and quotation
+      description: |
+        Active customer session, organization ownership, authorized physical items,
+        usable addresses and the selected warehouse’s channel policies are checked by
+        the server. When a saved address book ID and its explicit snapshot ID are
+        both supplied for a new customer request, they must be the same current
+        saved-address revision. Existing accepted batches retain their original snapshot.
+        A seller prepaid label is submitted-unverified, never accepted as paid via
+        this write. This operation does not charge funds or authorize physical release.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CustomerConsolidation'
+      responses:
+        '201':
+          description: Confirmed request and queued picking job
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [job, dispatch_batch_id, pick_list]
+                properties:
+                  job:
+                    type: object
+                  dispatch_batch_id:
+                    type: string
+                    format: uuid
+                  pick_list:
+                    type: array
+                    items:
+                      type: object
+        default:
+          $ref: '#/components/responses/Error'
+  /me/outbound-shipments:
+    get:
+      operationId: listCustomerOutboundShipments
+      summary: Read actual request, quote and per-carton delivery progress
+      description: Active customer only; the organization is resolved from the session.
+      responses:
+        '200':
+          description: Up to 100 latest customer jobs; recorded waybill and handover are distinct
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        job:
+                          type: object
+                        cartons:
+                          type: array
+                          items:
+                            type: object
+                        dispatches:
+                          type: array
+                          items:
+                            type: object
+                        receivables:
+                          type: array
+                          items:
+                            type: object
+        default:
+          $ref: '#/components/responses/Error'
+  /staff/packing/jobs/{id}:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      operationId: getStaffPickPackJobDetail
+      summary: Read the authorized warehouse packing job and seller-label review
+      description: Requires effective logistics.pick_pack permission and access to this warehouse. The staff decision projection contains no destination address.
+      responses:
+        '200':
+          $ref: '#/components/responses/JobDetail'
+        default:
+          $ref: '#/components/responses/Error'
+  /staff/packing/jobs/{id}/verify-prepaid-label:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    post:
+      operationId: recordStaffPrepaidSellerLabelReview
+      summary: Record the staff decision for a seller-provided label
+      description: |
+        Requires effective logistics.pick_pack permission and access to this warehouse.
+        Re-evaluates actual seller deadline, current sealed carton and destination.
+        The narrowly permitted existing paid re-review neither changes the original
+        charges nor books shipping. A verified label is not handover authorization.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [verified, note]
+              properties:
+                verified:
+                  type: boolean
+                note:
+                  type: string
+                  minLength: 2
+                  maxLength: 500
+                prepaid_label_media_id:
+                  type: string
+                  format: uuid
+                seller_address_text:
+                  type: string
+                  minLength: 4
+                  maxLength: 500
+      responses:
+        '200':
+          $ref: '#/components/responses/JobDetail'
+        default:
+          $ref: '#/components/responses/Error'
+components:
+  securitySchemes:
+    cookieSession:
+      type: apiKey
+      in: cookie
+      name: session
+  parameters:
+    IdempotencyKey:
+      in: header
+      name: Idempotency-Key
+      required: true
+      schema:
+        type: string
+        format: uuid
+    JobId:
+      in: path
+      name: id
+      required: true
+      schema:
+        type: string
+        format: uuid
+  responses:
+    Error:
+      description: Request rejected; user interface must not imply quote, payment or handover
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [code, message]
+                properties:
+                  code:
+                    type: string
+                  message:
+                    type: string
+    JobDetail:
+      description: Current authorized job detail; an optional projection is null without a seller label
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              job:
+                type: object
+              prepaid_label_review:
+                anyOf:
+                  - $ref: '#/components/schemas/PrepaidLabelReview'
+                  - type: 'null'
+  schemas:
+    CustomerConsolidation:
+      type: object
+      required: [item_ids, exit_channel]
+      anyOf:
+        - required: [address_book_id]
+        - required: [address_snapshot_id]
+        - required: [destination]
+      properties:
+        item_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items:
+            type: string
+            format: uuid
+        exit_channel:
+          type: string
+          enum: [to_forwarder, return_to_seller, to_domestic_address, customer_courier_pickup, forwarder_pickup, customer_self_pickup]
+        address_book_id:
+          type: string
+          format: uuid
+        address_snapshot_id:
+          type: string
+          format: uuid
+        destination:
+          type: object
+          required: [recipient, phone, address]
+          properties:
+            recipient:
+              type: string
+              minLength: 1
+              maxLength: 120
+            phone:
+              type: string
+              minLength: 1
+              maxLength: 40
+            address:
+              type: string
+              minLength: 1
+              maxLength: 500
+            member_code:
+              type: string
+              maxLength: 80
+        customer_note:
+          type: string
+          maxLength: 600
+        prepaid_label_info:
+          description: Supported only for return_to_seller when the seller has provided a prepaid label
+          type: object
+          required: [carrier_code, waybill_no, return_deadline_at]
+          properties:
+            carrier_code:
+              type: string
+              minLength: 1
+              maxLength: 40
+            waybill_no:
+              type: string
+              minLength: 3
+              maxLength: 80
+            return_deadline_at:
+              type: string
+              format: date-time
+            seller_return_ref:
+              type: string
+              minLength: 1
+              maxLength: 120
+            seller_address_text:
+              type: string
+              minLength: 4
+              maxLength: 500
+            prepaid_label_media_id:
+              type: string
+              format: uuid
+    PrepaidLabelReview:
+      type: object
+      required: [state, can_verify, can_reject, checked_at]
+      properties:
+        state:
+          type: string
+          enum: [awaiting_seal, missing_deadline, seller_expired, review_required, verified, reverify_paid, not_releasable, closed]
+        can_verify:
+          type: boolean
+        can_reject:
+          type: boolean
+        checked_at:
+          type: string
+          format: date-time
