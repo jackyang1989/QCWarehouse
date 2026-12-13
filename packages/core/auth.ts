@@ -74,11 +74,12 @@ export async function requireCustomerReauth(db:DB,actor:Actor,sessionHash:string
   const active=await customerSession(db,actor,sessionHash,maxAgeMinutes);
   guard(active?.fresh,"AUTH_REAUTH_REQUIRED","Confirm your identity again before performing this sensitive account action.",403);
 }
-export async function requireStaffMfa(db:DB,actor:Actor,sessionHash:string,maxAgeMinutes=10) {
+export async function requireStaffMfa(db:DB,actor:Actor,sessionHash:string,maxAgeMinutes=10,clock:"transaction"|"statement"="transaction") {
+  const asOf=clock==="statement"?"statement_timestamp()":"now()";
   const verified=(await db.query(`select s.id from sessions s join users u on u.id=s.user_id where s.token_hash=$1
-    and s.user_id=$2 and s.kind='staff' and s.revoked_at is null and s.expires_at>now()
+    and s.user_id=$2 and s.kind='staff' and s.revoked_at is null and s.expires_at>${asOf}
     and s.auth_version=u.auth_version and u.status='active'
-    and s.mfa_at>now()-make_interval(mins=>$3)`,[sessionHash,actor.id,maxAgeMinutes])).rowCount;
+    and s.mfa_at>${asOf}-make_interval(mins=>$3)`,[sessionHash,actor.id,maxAgeMinutes])).rowCount;
   guard(verified,"STAFF_REAUTH_REQUIRED","Sign in with your staff second factor again before continuing.",403);
 }
 export async function session(db: DB, userId: string, kind: Actor["kind"], mfa = false) {

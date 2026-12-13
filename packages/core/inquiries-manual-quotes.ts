@@ -1337,8 +1337,8 @@ export async function approveAndSendStructuredManualQuote(
   }>(db, "select * from structured_manual_quotes where id = $1 and inquiry_id = $2 and ticket_id = $3 for update",
     [quoteId, parent.inquiry_id, parent.ticket_id]);
 
-  // The session may have been revoked while waiting on the inquiry.
-  await requireStaffMfa(db, actor, sessionHash, 15);
+  // Waiting on the inquiry can outlast either the session or its MFA window.
+  await requireStaffMfa(db, actor, sessionHash, 15, "statement");
   assertRevision(cur.revision, input.expected_revision);
   guard(cur.status === "in_review", "INVALID_STATE", `Only 'in_review' quotes can be approved and sent (current: '${cur.status}').`, 409);
 
