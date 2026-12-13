@@ -372,6 +372,14 @@ test("2. Draft optimistic lock, XSS/CTA sanitization, live stability during in_r
   assert.equal(pubScheduled.published_version.version, 2);
   assert.equal(pubScheduled.scheduled_future, true);
 
+  const plannedVersions = (await reviewer.fetch(`/staff/admin/website/pages/${faqPage.id}`)).body.versions;
+  assert.equal(plannedVersions.find((v:{version:number})=>v.version===2)?.rollback_eligible,false);
+  assert.equal(plannedVersions.find((v:{version:number})=>v.version===1)?.rollback_eligible,true);
+  const earlyRollback = await reviewer.fetch(`/staff/admin/website/pages/${faqPage.id}/rollback`, {
+    ...reviewBinding(pubScheduled.page), target_version:2, reason:"Attempt to expose a scheduled draft before its effective time",
+  },"POST",409);
+  assert.equal(earlyRollback.body.error.code,"INVALID_VERSION_STATE");
+
   const { body: liveBeforeEffective } = await visitor.fetch("/public/cms/page?path=/faq&locale=en-US");
   assert.equal(liveBeforeEffective.page.version, 1, "Future-scheduled v2 must not become live before effective_from");
 

@@ -737,7 +737,8 @@ export async function getCmsPageDetail(db: DB, actor: Actor, pageId: string) {
   const versions = (
     await db.query<Record<string, any>>(
       `select id, version, state, is_system_seed, diff_summary, rollback_from_version,
-              submitted_by, approved_by, effective_from, published_at, revoked_at, revoked_reason
+              submitted_by, approved_by, effective_from, published_at, revoked_at, revoked_reason,
+              (state='PUBLISHED' AND effective_from<=now()) as rollback_eligible
        from cms_page_versions
        where page_id = $1
        order by version desc`,
@@ -817,7 +818,7 @@ export async function saveCmsPageDraft(db: DB, actor: Actor, pageId: string, raw
          submitted_by = null,
          submitted_at = null,
          updated_by = $15,
-         updated_at = now()
+         updated_at = greatest(clock_timestamp(), updated_at + interval '1 millisecond')
      where id = $1
      returning *`,
     [
@@ -1051,7 +1052,7 @@ export async function submitCmsPageForReview(db: DB, actor: Actor, pageId: strin
          submitted_by = $2,
          submitted_at = now(),
          submit_note = $3,
-         updated_at = now()
+         updated_at = greatest(clock_timestamp(), updated_at + interval '1 millisecond')
      where id = $1
      returning *`,
     [pageId, actor.id, input.note ?? null],
@@ -1168,7 +1169,7 @@ export async function publishCmsPage(
     `update cms_pages
      set status = 'published',
          active_version_id = $2,
-         updated_at = now()
+         updated_at = greatest(clock_timestamp(), updated_at + interval '1 millisecond')
      where id = $1
      returning *`,
     [pageId, nextActiveVersionId],
@@ -1229,12 +1230,13 @@ export async function rollbackCmsPageVersion(
 
   const page = await one<Record<string, any>>(db, "select * from cms_pages where id = $1 for update", [pageId]);
   requireCmsReviewedState(page,input);
-  const targetVer = await one<{ id: string; version: number; state: string; snapshot: Record<string, any> }>(
+  const targetVer = await one<{ id: string; version: number; rollback_eligible: boolean; snapshot: Record<string, any> }>(
     db,
-    "select id, version, state, snapshot from cms_page_versions where page_id = $1 and version = $2",
+    `select id,version,snapshot,(state='PUBLISHED' and effective_from<=now()) as rollback_eligible
+     from cms_page_versions where page_id=$1 and version=$2`,
     [pageId, input.target_version],
   );
-  guard(targetVer.state === "PUBLISHED", "INVALID_VERSION_STATE", "Target rollback version is not in PUBLISHED state.", 409);
+  guard(targetVer.rollback_eligible, "INVALID_VERSION_STATE", "Rollback requires a published version that has already taken effect.", 409);
 
   const snap = targetVer.snapshot ?? {};
   const blocks = (Array.isArray(snap.blocks) ? snap.blocks : []) as CmsStructuredBlock[];
@@ -1300,7 +1302,7 @@ export async function rollbackCmsPageVersion(
          submitted_by = null,
          submitted_at = null,
          updated_by = $15,
-         updated_at = now()
+         updated_at = greatest(clock_timestamp(), updated_at + interval '1 millisecond')
      where id = $1
      returning *`,
     [
@@ -1404,7 +1406,7 @@ export async function archiveCmsPage(
          archived_at = now(),
          archived_by = $2,
          archive_reason = $3,
-         updated_at = now()
+         updated_at = greatest(clock_timestamp(), updated_at + interval '1 millisecond')
      where id = $1
      returning *`,
     [pageId, actor.id, input.reason],
