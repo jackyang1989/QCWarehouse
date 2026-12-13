@@ -6,7 +6,8 @@ import { pauseOpenTaskOrWorkItemLaborEvents } from "./labor-cost-engine";
 
 // Persisted on the inspection, and on its dispatch if registered. A QA
 // reviewer may request a correction, never appoint an operator or a warehouse.
-export const qaReturnHold = "复核退回：待主管重派并扫码接班 / QA return: supervisor reassignment and scan required";
+import { qaReturnHold } from "./qa-return-status";
+export { qaReturnHold } from "./qa-return-status";
 const retry = "Custody changed during QA review. Refresh the task before returning it.";
 type Target = { orderId: string; ids: string[]; lineId?: string; batchId?: string | null };
 type Source = { id: string; assignee_id: string | null; work_id: string | null; revision: number };
