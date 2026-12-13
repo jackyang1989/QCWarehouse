@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import Stripe from "stripe";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
+import "./pre-report-exit-ui.test.mts";
 
 const target = process.env.TEST_DATABASE_URL;
 assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
