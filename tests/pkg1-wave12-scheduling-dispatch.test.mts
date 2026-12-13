@@ -108,7 +108,7 @@ class Client {
   }
 }
 
-async function createReadyInspectionTask(customer: Client, receiver: Client) {
+async function createReadyInspectionTask(customer: Client, receiver: Client, receivingBinId?: string) {
   const { terms } = await customer.fetch("/public/terms");
   const offer = (await customer.fetch("/catalog")).offers.find((o: { sku_code: string }) => o.sku_code === "apparel-inspection-1");
   const draft = await customer.replayHistoricalOrder("/orders", { lines: [{ category_id: offer.category_id, offer_id: offer.offer_id, quantity: 1 }] }, "POST", 201);
@@ -138,18 +138,29 @@ async function createReadyInspectionTask(customer: Client, receiver: Client) {
       advice_id: advice.id,
       carrier_code: "zto",
       outer_media_ids: [await receiver.photo("intake_outer")],
+      ...(receivingBinId ? { location_id: receivingBinId } : {}),
     },
     "POST",
     201,
   );
-  const desk = await receiver.fetch("/staff/desk");
-  const r01 = desk.locations.find((l: { code: string }) => l.code === "R-01").id;
+  const bin = receivingBinId ?? (await receiver.fetch("/staff/desk")).locations.find((l: { code: string }) => l.code === "R-01").id;
   const createdItems = await receiver.fetch(
     `/staff/packages/${pkg.id}/items`,
-    { revision: pkg.revision, items: [{ code: "S" + randomInt(10000, 99999), location_id: r01 }] },
+    { revision: pkg.revision, items: [{ code: "S" + randomInt(10000, 99999), location_id: bin }] },
     "POST",
     201,
   );
+  if (receivingBinId) {
+    assert.equal(createdItems.item_ids.length, 1);
+    const counted = await receiver.fetch(
+      `/staff/receiving/packages/${pkg.id}/unpack`,
+      { revision: createdItems.revision, complete_unpack: true },
+      "POST",
+      201,
+    );
+    assert.equal(counted.unpack_status, "contents_mapped");
+    assert.equal(counted.physical_units_created, 0, "Finishing the count must not duplicate the item.");
+  }
   const expItem = (
     await pool.query<{ id: string; order_line_id: string }>(
       "select e.id, e.order_line_id from expected_items e join order_lines l on l.id = e.order_line_id where l.order_id = $1 limit 1",
@@ -786,7 +797,16 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
 
   // A normal direct inspection can begin before the dispatcher registers it.
   // Registration must inherit its current real operator and cannot create a second lease.
-  const direct = await createReadyInspectionTask(customer,receiver);
+  // The receiver is now scoped to wh. Give subsequent receipts their own
+  // authorized bin without changing the first task's unbound R-01 history.
+  const receivingBinId = randomUUID();
+  await pool.query(
+    `insert into storage_locations (id, code, zone, capacity, active, warehouse_id)
+     values ($1, 'W12-RECV', 'receiving', 10, true, $2)`,
+    [receivingBinId, wh.id],
+  );
+  const direct = await createReadyInspectionTask(customer, receiver, receivingBinId);
+  assert.equal(await transaction(db => inspectionTaskWarehouse(db, direct.taskId)), wh.id);
   assert.equal((await pool.query("select 1 from dispatch_work_items where inspection_task_id=$1",[direct.taskId])).rowCount,0);
   const qaRequest = {
     warehouse_id:wh.id,task_domain:"qa_review",source_entity_id:`qa:${direct.taskId}`,required_role:"reviewer",
@@ -812,7 +832,8 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
 
   // Historical bad data, not a new QA path: an old dispatcher could attach
   // a QA row to a staffed inspection. The source and labor remain legitimate.
-  const legacy = await createReadyInspectionTask(customer,receiver);
+  const legacy = await createReadyInspectionTask(customer, receiver, receivingBinId);
+  assert.equal(await transaction(db => inspectionTaskWarehouse(db, legacy.taskId)), wh.id);
   await inspector1.fetch(`/staff/inspection-tasks/${legacy.taskId}/start`,{revision:legacy.taskRevision});
   const legacyLink = (await admin.fetch("/staff/dispatch/work-items", {
     warehouse_id:wh.id,task_domain:"inspection",source_entity_id:legacy.taskId,required_role:"inspector",
