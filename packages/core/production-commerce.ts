@@ -21,6 +21,109 @@ type AcceptedVersions = {
   sla_version_id: string;
 };
 
+// Same snapshot as the current commercial approval, for publication *and*
+// every subsequent read. A signed report is not a substitute for consumption.
+// No credentials, addresses, raw webhooks or provider IDs leave the database.
+const verifiedChannels = `
+  NOT EXISTS (
+    SELECT FROM jsonb_to_recordset($14::jsonb->'stripe') AS proof(
+      environment text, merchant_instance_id uuid, payment_event_id uuid, payment_summary_sha256 text,
+      billing_intent_id uuid, statement_id uuid, payment_audit_id bigint,
+      currency text, amount_cents integer, allocated_cents integer[], observed_at timestamptz
+    )
+    WHERE NOT EXISTS (
+      SELECT FROM merchant_instances merchant
+      JOIN payment_events ev ON ev.merchant_instance_id = merchant.id AND ev.provider = 'stripe'
+        AND ev.environment = merchant.environment AND ev.external_account_id = merchant.external_account_id
+      JOIN billing_payment_intents pay ON pay.id = proof.billing_intent_id
+        AND pay.id::text = ev.payload #>> '{data,object,metadata,billing_intent_id}'
+        AND pay.merchant_instance_id = merchant.id AND pay.legal_entity_id = merchant.legal_entity_id
+        AND pay.environment = merchant.environment AND pay.provider = 'stripe'
+      JOIN billing_statements stmt ON stmt.id = pay.statement_id AND stmt.applied_payment_intent_id = pay.id
+        AND stmt.org_id = pay.org_id AND stmt.legal_entity_id = pay.legal_entity_id
+        AND stmt.merchant_instance_id = pay.merchant_instance_id
+        AND stmt.total_cents = pay.amount_cents AND stmt.currency = pay.currency
+      JOIN audit_events paid ON paid.id = proof.payment_audit_id AND paid.actor_type = 'system'
+        AND paid.action = 'billing_statement_paid' AND paid.entity_type = 'billing_statement'
+        AND paid.entity_id = stmt.id AND paid.at <= proof.observed_at
+        AND paid.after @> jsonb_build_object('payment_intent_id', pay.id, 'amount_cents', pay.amount_cents,
+          'merchant_instance_id', merchant.id)
+      WHERE merchant.id = proof.merchant_instance_id AND merchant.provider = 'stripe'
+        AND merchant.environment = proof.environment AND merchant.legal_entity_id = m.legal_entity_id
+        AND (proof.environment = 'sandbox' OR merchant.id = m.id)
+        AND merchant.webhook_verified_at <= proof.observed_at
+        AND ev.id = proof.payment_event_id AND ev.processed_at BETWEEN ev.received_at AND proof.observed_at
+        AND ev.type IN ('checkout.session.completed', 'checkout.session.async_payment_succeeded')
+        AND ev.payload #>> '{data,object,payment_status}' = 'paid' AND ev.payload->>'summary_version' = '1'
+        AND encode(sha256(convert_to(ev.payload::text, 'UTF8')), 'hex') = proof.payment_summary_sha256
+        AND pay.confirmed_by_server AND pay.state IN ('succeeded', 'partially_refunded', 'refunded')
+        AND pay.reconciliation_reason IS NULL AND coalesce(pay.provider_data->>'demo','false') <> 'true'
+        AND starts_with(pay.provider_ref, CASE WHEN proof.environment = 'live' THEN 'cs_live_' ELSE 'cs_test_' END)
+        AND pay.provider_ref = ev.payload #>> '{data,object,id}'
+        AND pay.provider_payment_intent_id = ev.payload #>> '{data,object,payment_intent}'
+        AND pay.provider_data->>'event_id' = ev.event_id
+        AND ev.payload->>'created' = extract(epoch FROM pay.confirmed_at)::bigint::text
+        AND pay.amount_cents = proof.amount_cents AND pay.currency = proof.currency AND stmt.id = proof.statement_id
+        AND (SELECT bool_and(al.statement_id = stmt.id AND al.org_id = pay.org_id AND al.merchant_instance_id = merchant.id
+                     AND al.legal_entity_id = merchant.legal_entity_id AND al.currency = pay.currency AND item.id IS NOT NULL)
+                   AND array_agg(al.allocated_cents ORDER BY al.allocated_cents) = ARRAY(SELECT unnest(proof.allocated_cents) ORDER BY 1)
+             FROM billing_payment_allocations al
+             LEFT JOIN billing_statement_items item ON item.statement_id = stmt.id AND item.obligation_id = al.obligation_id
+               AND item.org_id = pay.org_id AND item.amount_cents = al.allocated_cents
+             WHERE al.payment_intent_id = pay.id)
+    )
+  )
+  AND NOT EXISTS (
+    SELECT FROM jsonb_each($14::jsonb) ch
+    WHERE ch.key IN ('email', 'whatsapp') AND ch.value <> 'null'::jsonb AND NOT EXISTS (
+      SELECT FROM notification_channel_deliveries d
+      JOIN notification_masters n ON n.id = d.notification_id AND NOT n.is_test
+      JOIN notification_delivery_attempts attempt ON attempt.channel_delivery_id = d.id
+        AND attempt.id = (ch.value->>'attempt_id')::uuid AND attempt.provider = d.provider
+        AND attempt.provider_message_id = d.provider_message_id AND attempt.state IN ('delivered', 'read')
+      WHERE d.id = (ch.value->>'delivery_id')::uuid AND d.channel = ch.key AND NOT d.is_test
+        AND d.state IN ('delivered', 'read') AND d.delivered_at <= (ch.value->>'observed_at')::timestamptz
+        AND d.provider = ch.value->>'provider' AND length(trim(d.provider_message_id)) > 0
+        AND encode(sha256(convert_to(d.provider_message_id, 'UTF8')), 'hex') = ch.value->>'message_sha256'
+        AND ((ch.key = 'email' AND EXISTS (
+          SELECT FROM email_webhook_inbox inbox
+          JOIN email_deliveries sent ON sent.id = d.legacy_email_delivery_id AND sent.provider = inbox.provider
+            AND sent.provider_message_id = d.provider_message_id AND sent.attempt = attempt.attempt_no
+            AND sent.state = 'delivered' AND attempt.idempotency_key = concat('notification-', sent.id)
+          WHERE inbox.id = (ch.value->>'webhook_id')::uuid
+            AND inbox.provider = d.provider AND inbox.event_key = attempt.provider_event_id
+            AND inbox.processed_at BETWEEN inbox.received_at AND (ch.value->>'observed_at')::timestamptz
+        )) OR (ch.key = 'whatsapp' AND EXISTS (
+          SELECT FROM whatsapp_webhook_events wh
+          JOIN whatsapp_channel_config cfg ON cfg.config_code = 'WHATSAPP-CLOUD-DEFAULT' AND cfg.enabled
+            AND cfg.environment = 'live' AND cfg.verification_status = 'verified'
+          WHERE wh.id = (ch.value->>'webhook_id')::uuid AND wh.event_kind = 'status'
+            AND wh.processed_at BETWEEN wh.received_at AND (ch.value->>'observed_at')::timestamptz
+            AND NOT starts_with(d.provider_message_id, 'wamid.test.') AND NOT starts_with(d.provider_message_id, 'wamid.sandbox.')
+            AND cfg.business_account_id <> '' AND cfg.phone_number_id <> ''
+            AND jsonb_path_exists(wh.payload,
+              '$.entry[*] ? (@.id == $account).changes[*].value ? (@.metadata.phone_number_id == $phone).statuses[*] ? (@.id == $message && @.status == $state)',
+              jsonb_build_object('account', cfg.business_account_id, 'phone', cfg.phone_number_id,
+                'message', d.provider_message_id, 'state', attempt.state), true)
+            AND left(wh.event_hash, 24) = attempt.provider_event_id
+            AND attempt.idempotency_key = concat('wa-wh:', wh.event_hash, ':', d.id, ':', attempt.attempt_no)
+        )))
+    )
+  )
+  AND EXISTS (
+    SELECT FROM ai_invocations inv
+    JOIN ai_provider_instances ai ON ai.id = inv.instance_id AND ai.id = ($14::jsonb #>> '{ai,instance_id}')::uuid
+      AND ai.environment = 'production' AND ai.status = 'approved' AND ai.approved_by IS NOT NULL
+      AND ai.approved_at <= inv.created_at AND inv.purpose_code = ANY(ai.allowed_purposes)
+    JOIN ai_models model ON model.id = inv.model_id AND model.id = ($14::jsonb #>> '{ai,model_id}')::uuid
+      AND model.instance_id = ai.id AND model.enabled AND model.approved AND NOT model.deprecated
+      AND model.approved_by IS NOT NULL AND model.approved_at <= inv.created_at
+    WHERE inv.id = ($14::jsonb #>> '{ai,invocation_id}')::uuid AND inv.environment = 'production'
+      AND inv.invocation_kind = 'production_translation' AND inv.status = 'succeeded' AND NOT inv.cache_hit
+      AND inv.created_at <= ($14::jsonb #>> '{ai,observed_at}')::timestamptz AND length(trim(inv.provider_request_id)) > 0
+      AND encode(sha256(convert_to(inv.provider_request_id, 'UTF8')), 'hex') = $14::jsonb #>> '{ai,request_sha256}'
+  )`;
+
 async function resolveAcceptedVersions(db: DB, acceptance: Acceptance) {
   const approval = await getEffectiveCommercialApproval(db);
   if (!approval?.valid || approval.approved.id !== acceptance.commercial_approval_id) return null;
@@ -62,6 +165,7 @@ async function resolveAcceptedVersions(db: DB, acceptance: Acceptance) {
          NOT EXISTS (SELECT 1 FROM whatsapp_channel_config WHERE enabled)
          AND NOT EXISTS (SELECT 1 FROM public_contact_settings WHERE whatsapp_enabled)
        ))
+       AND ${verifiedChannels}
        AND p.id = $1 AND p.state = 'PUBLISHED' AND p.publication_scope = 'production_pending_197b' AND p.effective_from <= now()
        AND s.id = $2 AND s.state = 'PUBLISHED' AND s.snapshot->>'model_provenance' = 'field_calibrated'
        AND s.snapshot->>'warehouse_id' IS NULL
@@ -73,7 +177,8 @@ async function resolveAcceptedVersions(db: DB, acceptance: Acceptance) {
        AND a.domain_snapshots_json #> '{capacity_sla,capacity_sla_policies}' @> jsonb_build_array(jsonb_build_object('id', s.id))`,
     [acceptance.pricing_version_id, acceptance.sla_version_id, acceptance.reviewer_user_id, approved.prepared_by, approved.approved_by, approved.id,
       acceptance.businessObservedAt, acceptance.shiftCandidate, acceptance.shiftDigest,
-      JSON.stringify(acceptance.executors), acceptance.whatsappPending, acceptance.assessmentObservedAt, acceptance.merchantId],
+      JSON.stringify(acceptance.executors), acceptance.whatsappPending, acceptance.assessmentObservedAt, acceptance.merchantId,
+      JSON.stringify(acceptance.channels)],
   )).rows[0] ?? null;
 }
 

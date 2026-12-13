@@ -1,20 +1,55 @@
 """CI regression test suite for docs/contracts/check.py enforcing L07.1 contract rules."""
 from pathlib import Path
+import json
 import shutil
 import subprocess
 import sys
 import re
 import tempfile
 import unittest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class ContractCheckerRegressionTest(unittest.TestCase):
+    def test_signed_check_requires_readonly_history_and_locked_tsx_before_gate(self):
+        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/core-contract.yml").read_text())
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        steps = workflow["jobs"]["python-contracts"]["steps"]
+        checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["fetch-depth"], 0)
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        detection = next(s for s in steps if s.get("id") == "acceptance")
+        self.assertIn("TASK243:", detection["run"])
+        node = next(s for s in steps if s.get("uses", "").startswith("actions/setup-node@"))
+        install = next(s for s in steps if s.get("run", "").startswith("npm ci "))
+        gate = next(s for s in steps if s.get("run") == "bash scripts/gate.sh python-contracts")
+        self.assertIn("--ignore-scripts", install["run"])
+        for s in (node, install):
+            self.assertEqual(s["if"], "steps.acceptance.outputs.signed == 'true'")
+        order = [steps.index(s) for s in (checkout, detection, node, install, gate)]
+        self.assertEqual(order, sorted(order))
+
+    @classmethod
+    def setUpClass(cls):
+        # gate.sh checks the real checkout, including the signed report, first.
+        # The mutation suite needs the *pending* ledger and no signing keys.
+        cls.frozen_board = None
+        path = "docs/开发排期与任务台账.md"
+        current = (REPO_ROOT / path).read_text()
+        signed = re.search(r"(?m)^\| PRODUCTION_APPROVED \| TASK-243 \| 已验收 \| TASK243:([0-9a-f]{40}):", current)
+        if signed:
+            subprocess.run([sys.executable, "docs/contracts/check.py"], cwd=REPO_ROOT, check=True)
+            cls.frozen_board = subprocess.check_output(
+                ["git", "show", signed[1] + ":" + path], cwd=REPO_ROOT, text=True)
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.work = Path(self._tmp.name) / "repo"
         shutil.copytree(REPO_ROOT / "docs", self.work / "docs")
+        if self.frozen_board is not None:
+            (self.work / "docs/开发排期与任务台账.md").write_text(self.frozen_board)
         for entry in REPO_ROOT.iterdir():
             if entry.name in ("docs", ".git", "node_modules", ".next"):
                 continue
@@ -305,7 +340,6 @@ class ContractCheckerRegressionTest(unittest.TestCase):
 
     def test_31_rejects_unsigned_business_closure_even_with_completed_predecessors(self):
         def mutate(text):
-            import json
             graph = json.loads((self.work / "docs/contracts/release-scope.json").read_text())["tasks"]
             required = {"TASK-197B"}
             while any(parent not in required for task in required for parent in graph[task]):

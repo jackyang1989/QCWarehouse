@@ -5,6 +5,7 @@ import { after, before, test } from "node:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import Stripe from "stripe";
 import { acceptanceReceipt } from "../packages/core/production-acceptance";
 import { isolatedReleaseReport } from "./_helpers/isolated-release-report";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
@@ -28,7 +29,8 @@ process.env.NODE_ENV = "test";
 
 const { pool, transaction } = await import("../packages/db");
 const { importVerifiedTask240Shift } = await import("../packages/core/task240-shift-evidence");
-const { appOrigin } = await import("../packages/core/auth");
+const { appOrigin, encryptSecret } = await import("../packages/core/auth");
+const { consumeEmailWebhook } = await import("../packages/core/email");
 const { calculatePublicMultiGroupEstimate } = await import("../packages/core/public-estimator");
 const { requireProductionCommerce } = await import("../packages/core/production-commerce");
 const { handle } = await import("../packages/core/http");
@@ -133,6 +135,100 @@ let releaseSlaVersionId = "";
 let trialReport = "";
 const sandboxMerchantId = randomUUID();
 const releaseMerchantId = randomUUID();
+const localSecrets = { sandbox: "whsec_isolated_" + randomUUID(), live: "whsec_isolated_" + randomUUID() };
+
+// Local signature exercise only. Both labels identify synthetic rows in
+// qcw_test; no API key, live account, network, payment or provider is used.
+async function checkoutReceipt(environment: "sandbox" | "live") {
+  const live = environment === "live";
+  const merchant = live ? releaseMerchantId : sandboxMerchantId;
+  const { legal_entity_id: entity, instance_code: code, external_account_id: account } = (await pool.query(
+    "SELECT legal_entity_id,instance_code,external_account_id FROM merchant_instances WHERE id=$1", [merchant],
+  )).rows[0];
+  const [org, statement, intent] = [randomUUID(), randomUUID(), randomUUID()];
+  const session = (live ? "cs_live_" : "cs_test_") + "isolated_" + randomUUID();
+  await pool.query("INSERT INTO organizations(id,name) VALUES ($1,'W81 isolated fixture')", [org]);
+  await pool.query(`INSERT INTO billing_statements(id,statement_no,org_id,currency,legal_entity_id,merchant_instance_id,total_cents,expires_at)
+    VALUES ($1,$2,$3,'USD',$4,$5,300,now()+interval '1 hour')`, [statement, "W81-" + statement, org, entity, merchant]);
+  for (const [purpose, amount] of [["overdue_storage", 100], ["domestic_freight", 200]]) {
+    const obligation = randomUUID();
+    await pool.query(`INSERT INTO receivable_obligations(id,obligation_no,org_id,purpose,currency,amount_cents,
+        legal_entity_id,merchant_instance_id,source_ref_type,source_ref_id,description_en,description_zh)
+      VALUES ($1,$2,$3,$4,'USD',$5,$6,$7,'isolated',$8,'W81 fixture','隔离夹具')`,
+    [obligation, "W81-" + obligation, org, purpose, amount, entity, merchant, obligation]);
+    await pool.query(`INSERT INTO billing_statement_items(statement_id,obligation_id,org_id,amount_cents)
+      VALUES ($1,$2,$3,$4)`, [statement, obligation, org, amount]);
+  }
+  await pool.query(`INSERT INTO billing_payment_intents(id,statement_id,org_id,provider,environment,merchant_instance_id,
+      legal_entity_id,currency,amount_cents,provider_ref,idempotency_key)
+    VALUES ($1,$2,$3,'stripe',$4,$5,$6,'USD',300,$7,$8)`, [intent, statement, org, environment, merchant, entity, session, randomUUID()]);
+  const event = "evt_isolated_" + randomUUID();
+  const payload = JSON.stringify({
+    id: event, type: "checkout.session.completed", livemode: live, created: Math.floor(Date.now() / 1000), account,
+    data: { object: {
+      id: session, payment_status: "paid", payment_intent: "pi_isolated_" + randomUUID(), amount_total: 300, currency: "usd",
+      metadata: { billing_intent_id: intent, billing_statement_id: statement, merchant_instance_id: merchant },
+    } },
+  });
+  const path = "/webhooks/stripe/" + code;
+  const request = (secret: string) => handle(new Request(origin + "/api/v1" + path, {
+    method: "POST", body: payload, headers: {
+      "content-type": "application/json", "stripe-signature": Stripe.webhooks.generateTestHeaderString({ payload, secret }),
+    },
+  }), path);
+  try {
+    process.env.QCW_DEMO = "0";
+    assert.equal((await request(localSecrets[live ? "sandbox" : "live"])).status, 401);
+    const response = await request(localSecrets[environment]);
+    assert.equal(response.status, 200, await response.text());
+  } finally {
+    process.env.QCW_DEMO = "1";
+  }
+  const row = (await pool.query(`SELECT ev.id AS payment_event_id, paid.id::int AS payment_audit_id,
+      encode(sha256(convert_to(ev.payload::text,'UTF8')),'hex') AS payment_summary_sha256,
+      ARRAY(SELECT allocated_cents FROM billing_payment_allocations WHERE payment_intent_id=$3 ORDER BY 1) AS allocated_cents
+    FROM payment_events ev JOIN audit_events paid ON paid.entity_id=$2 AND paid.action='billing_statement_paid'
+    WHERE ev.event_id=$1 AND ev.processed_at IS NOT NULL`, [event, statement, intent])).rows[0];
+  assert.deepEqual(row?.allocated_cents, [100, 200]);
+  return { provider: "stripe", environment, merchant_instance_id: merchant, ...row,
+    billing_intent_id: intent, statement_id: statement, currency: "USD", amount_cents: 300 };
+}
+
+async function isolatedChannelEvidence() {
+  const [notice, delivery, message, inbox] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  const address = "isolated-w81@example.invalid";
+  await pool.query(`INSERT INTO notifications(id,user_id,template,locale,payload,dedupe_key)
+    VALUES ($1,$2,'isolated_delivery','en-US','{}',$3)`, [notice, inspectorStaff.id, randomUUID()]);
+  await pool.query(`INSERT INTO email_deliveries(id,notification_id,address_snapshot,provider_message_id,attempt,state,updated_at,provider)
+    VALUES ($1,$2,$3,$4,1,'submitted',now(),'resend')`, [delivery, notice, encryptSecret(address), message]);
+  await pool.query(`INSERT INTO email_webhook_inbox(id,provider,event_key,payload_ciphertext,received_at)
+    VALUES ($1,'resend',$2,$3,now())`, [inbox, randomUUID(), encryptSecret(JSON.stringify({
+    type: "email.delivered", data: { email_id: message, to: [address] },
+  }))]);
+  assert.equal(await transaction(consumeEmailWebhook), true);
+  const emailRow = (await pool.query(`SELECT d.id AS delivery_id, a.id AS attempt_id FROM notification_channel_deliveries d
+    JOIN notification_delivery_attempts a ON a.channel_delivery_id=d.id AND a.state='delivered'
+    WHERE d.legacy_email_delivery_id=$1`, [delivery])).rows[0];
+  assert.ok(emailRow);
+
+  const [instance, model, invocation, request] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  await pool.query(`INSERT INTO ai_provider_instances(id,instance_key,display_name,adapter_type,api_protocol,environment,
+      base_url,data_region_policy,allowed_purposes,status,created_by,approved_by,approved_at)
+    VALUES ($1,'W81_fixture','Isolated W81','openai_compatible','openai_chat_completions','production',
+      'https://local.invalid','fixture',ARRAY['KNOWLEDGE_TRANSLATION_DRAFT'],'approved',$2,$3,now())`,
+  [instance, ownerA.id, reviewerStaff.id]);
+  await pool.query(`INSERT INTO ai_models(id,instance_id,requested_model_id,approved,enabled,created_by,approved_by,approved_at)
+    VALUES ($1,$2,'isolated-w81',true,true,$3,$4,now())`, [model, instance, ownerA.id, reviewerStaff.id]);
+  await pool.query(`INSERT INTO ai_invocations(id,attempt_key,instance_id,model_id,purpose_code,invocation_kind,environment,
+      cost_center,provider_request_id,status,usage_source,cost_status)
+    VALUES ($1,$2,$3,$4,'KNOWLEDGE_TRANSLATION_DRAFT','production_translation','production',
+      'operating_expense',$5,'succeeded','provider_reported','estimated')`, [invocation, randomUUID(), instance, model, request]);
+  return {
+    sandbox: await checkoutReceipt("sandbox"), live: await checkoutReceipt("live"),
+    email: { provider: "resend", environment: "live", ...emailRow, webhook_id: inbox, message_sha256: sha256(message) },
+    ai: { environment: "production", instance_id: instance, invocation_id: invocation, model_id: model, request_sha256: sha256(request) },
+  };
+}
 
 before(async () => {
   await resetTestPublicSchema(pool);
@@ -224,8 +320,8 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
      ON CONFLICT (instance_code) DO NOTHING`,
     [sandboxMerchantId, activeLeId, ownerA.id],
   );
-  // Metadata only in this reset qcw_test database: no keys, accounts,
-  // production switches, payment calls or external authorization.
+  // Reset qcw_test only: no API keys, accounts, production switches,
+  // payment calls or external authorization.
   await pool.query(
     `INSERT INTO merchant_instances (id, instance_code, provider, environment, legal_entity_id, external_account_id,
        settlement_account_masked, status, is_primary_for_new_orders, created_by)
@@ -233,6 +329,11 @@ test("T81-2: seeding all 8 commercial domains + real R06 + passing RUX10 enables
        'TEST-ONLY', 'accepting_new', true, $3)`,
     [releaseMerchantId, activeLeId, ownerA.id],
   );
+  for (const [id, secret] of [[releaseMerchantId, localSecrets.live], [sandboxMerchantId, localSecrets.sandbox]]) {
+    await ownerA.client.fetch("/staff/admin/payments/merchants/" + id + "/secrets", {
+      secret_name: "webhook_secret", secret_value: secret,
+    });
+  }
 
   await ownerA.client.fetch("/staff/admin/knowledge/seed-init", {});
   await ownerA.client.fetch("/staff/admin/pricing/seed-init", {});
@@ -589,12 +690,13 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
   }));
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const candidate = sha256("isolated-release-candidate").slice(0, 40);
+  const channels = await isolatedChannelEvidence();
   const identity = {
     candidate_git_sha: candidate, commercial_approval_id: approval.id,
     pricing_version_id: releasePricingVersionId, sla_version_id: releaseSlaVersionId,
     reviewer_user_id: reviewerStaff.id, reviewed_at: new Date().toISOString(),
   };
-  const report = isolatedReleaseReport(identity, ownerB.id, inspectorStaff.id, verifiedShiftId, trialReport, releaseMerchantId);
+  const report = isolatedReleaseReport(identity, ownerB.id, inspectorStaff.id, verifiedShiftId, trialReport, releaseMerchantId, channels);
   const directory = mkdtempSync(join(realpathSync(tmpdir()), "qcw-acceptance-test-"));
   const checkout = process.cwd();
   const buildId = join(directory, ".next", "BUILD_ID");
@@ -673,6 +775,19 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
       (r: typeof report) => { evidenceFor(r, "BILLING_NOTIFICATION_VERIFIED").source = "command"; },
       (r: typeof report) => { delete evidenceFor(r, "BILLING_NOTIFICATION_VERIFIED").merchant_instance_id; },
       (r: typeof report) => { evidenceFor(r, "BILLING_NOTIFICATION_VERIFIED").merchant_instance_id = sandboxMerchantId; },
+      (r: typeof report) => { delete evidenceFor(r, "BILL-01").merchant_instance_id; },
+      (r: typeof report) => { evidenceFor(r, "BILL-01").merchant_instance_id = sandboxMerchantId; },
+      (r: typeof report) => { evidenceFor(r, "BILL-01").environment = "live"; },
+      (r: typeof report) => { evidenceFor(r, "BILLING_NOTIFICATION_VERIFIED").environment = "sandbox"; },
+      (r: typeof report) => { evidenceFor(r, "NTF-01").environment = "qcw_test isolated"; },
+      (r: typeof report) => { evidenceFor(r, "AI24").environment = "test"; },
+      (r: typeof report) => { evidenceFor(r, "WHATSAPP_CHANNEL_LIVE_VERIFIED").source = "external"; },
+      (r: typeof report) => {
+        // Upstream evidence exists but its independent *review* is not yet complete.
+        // The old two-axis check accepted this when both observations were early.
+        evidenceFor(r, "TASK-175").observed_at = "2020-01-01T00:00:00Z";
+        evidenceFor(r, "TASK-176").observed_at = "2020-01-02T00:00:00Z";
+      },
       (r: typeof report) => { evidenceFor(r, "PRODUCTION_APPROVED").observed_at = "2020-01-01T00:00:00Z"; },
       (r: typeof report) => {
         const row = r.records.find(entry => entry.id === "PKG-11")!;
@@ -700,6 +815,51 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
       setAcceptance({ report_sha256: storeReport(invalid) });
       const rejected = await ownerA.client.fetch(pricePath, request, "POST", 403);
       assert.equal(rejected.body.error.code, "PRODUCTION_APPROVAL_REQUIRED");
+    }
+    // Every mutated report is freshly hashed, re-ledgered and signed by the
+    // isolated reviewer. These are not merely hash/signature failure tests.
+    for (const id of ["BILL-01", "WHATSAPP_CHANNEL_LIVE_VERIFIED"]) {
+      const invalid = structuredClone(report);
+      const row = invalid.records.find(record => record.id === id)!;
+      const old = acceptanceReceipt(row, invalid);
+      const attempt = row.attempts.at(-1)!;
+      const obj = invalid.objects[attempt.evidence_sha256];
+      delete invalid.objects[attempt.evidence_sha256];
+      if (id === "BILL-01") {
+        // A different release receipt under BILL-01 cannot borrow the aggregate's pass.
+        obj.output_utf8 = JSON.stringify({
+          checkout: channels.sandbox, release_checkout: { ...channels.live, payment_event_id: randomUUID() },
+        });
+      } else {
+        // An unconfigured optional adapter may stay pending but cannot claim delivery.
+        obj.environment = "live";
+        obj.source = "external";
+        obj.output_utf8 = JSON.stringify({ ...channels.email, provider: "whatsapp_cloud" });
+        attempt.result = "PASS";
+        invalid.ledger = invalid.ledger.replace("PENDING_EXTERNAL_VALIDATION | " + old, "已验收 | " + old);
+      }
+      attempt.evidence_sha256 = sha256(obj.output_utf8);
+      invalid.objects[attempt.evidence_sha256] = obj;
+      invalid.ledger = invalid.ledger.replace(old, acceptanceReceipt(row, invalid));
+      setAcceptance({ report_sha256: storeReport(invalid) });
+      await ownerA.client.fetch(pricePath, request, "POST", 403);
+    }
+    for (const bad of [
+      { ...channels, live: { result: "isolated free-text claim" } },
+      { ...channels, live: { ...channels.live, payment_event_id: randomUUID() } },
+      { ...channels, live: { ...channels.live, payment_audit_id: channels.sandbox.payment_audit_id } },
+      { ...channels, live: { ...channels.live, allocated_cents: [150, 150] } },
+      { ...channels, live: { ...channels.live, payment_summary_sha256: sha256("unrelated payment") } },
+      { ...channels, sandbox: { ...channels.sandbox, payment_event_id: randomUUID() } },
+      { ...channels, sandbox: { ...channels.sandbox, allocated_cents: [300] } },
+      { ...channels, email: { ...channels.email, webhook_id: randomUUID() } },
+      { ...channels, email: { ...channels.email, provider: "whatsapp_cloud" } },
+      { ...channels, ai: { ...channels.ai, invocation_id: randomUUID() } },
+      { ...channels, ai: { ...channels.ai, request_sha256: sha256("not the approved request") } },
+    ]) {
+      const invalid = isolatedReleaseReport(identity, ownerB.id, inspectorStaff.id, verifiedShiftId, trialReport, releaseMerchantId, bad);
+      setAcceptance({ report_sha256: storeReport(invalid) });
+      await ownerA.client.fetch(pricePath, request, "POST", 403);
     }
     assert.equal((await pool.query("SELECT count(*)::int AS total FROM production_commercial_publications")).rows[0].total, 0);
     for (const overrides of [
@@ -750,6 +910,24 @@ test("T81-6: production publication and checkout require matching TASK-197B and 
 
     // A valid publication is not a perpetual grant: revoked evidence,
     // disabled reviewers and mismatched deployments close all new reads.
+    for (const [table, field, id, blocked] of [
+      ["payment_events", "processed_at", channels.sandbox.payment_event_id, null],
+      ["payment_events", "processed_at", channels.live.payment_event_id, null],
+      ["email_webhook_inbox", "processed_at", channels.email.webhook_id, null],
+      ["notification_channel_deliveries", "is_test", channels.email.delivery_id, true],
+      ["ai_models", "enabled", channels.ai.model_id, false],
+    ] as const) {
+      const sql = `UPDATE ${table} SET ${field}=$2 WHERE id=$1`;
+      const saved = (await pool.query(`SELECT ${field}::text AS value FROM ${table} WHERE id=$1`, [id])).rows[0].value;
+      await pool.query(sql, [id, blocked]);
+      try {
+        assert.equal((await estimate()).can_checkout_online, false);
+        await ownerA.client.fetch(pricePath, request, "POST", 403);
+      } finally {
+        await pool.query(sql, [id, saved]);
+      }
+      assert.equal((await estimate()).can_checkout_online, true);
+    }
     const path = join(directory, signedResponse.report_sha256 + ".json");
     writeFileSync(path, JSON.stringify({ changed: true }));
     assert.equal((await estimate()).can_checkout_online, false);

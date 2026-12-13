@@ -58,6 +58,32 @@ const recordSchema = z.strictObject({
 const packages = Object.keys(scope.packages);
 const ids = new Set([...Object.keys(scope.cases), ...Object.keys(scope.tasks), ...Object.keys(scope.gates), ...packages]);
 const whatsapp = "WHATSAPP_CHANNEL_LIVE_VERIFIED";
+// Redacted source projections. The signed object hashes cover these exact
+// bytes; IDs are internal references, not gateway credentials or addresses.
+const stripeReceipt = z.strictObject({
+  provider: z.literal("stripe"),
+  environment: z.enum(["live", "sandbox"]),
+  merchant_instance_id: userId,
+  payment_event_id: userId,
+  payment_summary_sha256: digest,
+  billing_intent_id: userId,
+  statement_id: userId,
+  payment_audit_id: z.number().int().positive(),
+  currency: z.enum(["USD", "CNY"]),
+  amount_cents: z.number().int().positive().max(2147483647),
+  allocated_cents: z.array(z.number().int().positive()).min(1),
+}).refine(row => row.allocated_cents.reduce((sum, n) => sum + n, 0) === row.amount_cents);
+const deliveryReceipt = z.strictObject({
+  provider: z.enum(["postmark", "resend", "whatsapp_cloud"]),
+  environment: z.literal("live"),
+  delivery_id: userId, webhook_id: userId, attempt_id: userId, message_sha256: digest,
+});
+const translationReceipt = z.strictObject({
+  environment: z.literal("production"),
+  instance_id: userId, invocation_id: userId, model_id: userId, request_sha256: digest,
+});
+const liveBilling = z.strictObject({ checkout: stripeReceipt, delivery: deliveryReceipt });
+const billingCase = z.strictObject({ checkout: stripeReceipt, release_checkout: stripeReceipt });
 // A command log cannot stand in for a live provider, a physical pilot or
 // actual browser work. These are minimum primary sources, not sign-offs.
 const requiredSources: Partial<Record<keyof typeof scope.gates | keyof typeof scope.cases,
@@ -201,17 +227,15 @@ function verifyReport(report: Report) {
     }
   }
   check(at("PRODUCTION_APPROVED") <= Date.parse(report.reviewed_at));
-  for (const [id, deps] of Object.entries(scope.tasks)) {
-    check(deps.every(dep => at(dep) <= at(id)));
-  }
-  for (const [id, members] of Object.entries(scope.packages)) {
-    check(members.every(member => at(member) <= at(id) && observedAt(member) <= observedAt(id)));
-  }
-  for (const [id, owners] of Object.entries(scope.cases)) {
-    check(owners.every(owner => at(owner) <= at(id)));
+  // The terminal decision itself (not just its later countersignature)
+  // must follow the review of every required predecessor.
+  for (const group of [scope.tasks, scope.packages, scope.cases]) {
+    for (const [id, deps] of Object.entries(group)) {
+      check(deps.every((dep: string) => at(dep) <= observedAt(id)));
+    }
   }
   for (const [id, gate] of Object.entries(scope.gates)) {
-    const available = (dep: string) => at(dep) <= at(id) && observedAt(dep) <= observedAt(id);
+    const available = (dep: string) => at(dep) <= observedAt(id);
     check(gate.cases.every(available));
     check(gate.tasks.every(task => task === gate.owner || available(task)));
   }
@@ -229,18 +253,50 @@ function verifyReport(report: Report) {
   }
   validateLedger(report, records);
   const business = finalObject("BUSINESS_APPROVED");
-  const merchantId = finalObject("BILLING_NOTIFICATION_VERIFIED").merchant_instance_id;
-  check(merchantId && business.role === "super_admin");
+  check(business.role === "super_admin");
+  const source = (id: string, environment: string) => {
+    const obj = finalObject(id);
+    check(obj.environment === environment);
+    return parseJson(Buffer.from(obj.output_utf8));
+  };
+  // §73.2 explicitly requires the sandbox callback. Keep it separate
+  // from the §76.1 real receipt, even when the same reviewer covers both.
+  const bill = billingCase.parse(source("BILL-01", "sandbox"));
+  const live = liveBilling.parse(source("BILLING_NOTIFICATION_VERIFIED", "live"));
+  const merchantId = live.checkout.merchant_instance_id;
+  check(live.checkout.environment === "live" && bill.checkout.environment === "sandbox" &&
+    bill.checkout.allocated_cents.length >= 2 && bill.checkout.merchant_instance_id !== merchantId &&
+    bill.checkout.payment_event_id !== live.checkout.payment_event_id &&
+    bill.checkout.billing_intent_id !== live.checkout.billing_intent_id &&
+    bill.checkout.statement_id !== live.checkout.statement_id &&
+    finalObject("BILL-01").merchant_instance_id === merchantId &&
+    finalObject("BILLING_NOTIFICATION_VERIFIED").merchant_instance_id === merchantId &&
+    JSON.stringify(bill.release_checkout) === JSON.stringify(live.checkout));
+  const email = deliveryReceipt.parse(source("NTF-01", "live"));
+  check(email.provider !== "whatsapp_cloud" && JSON.stringify(live.delivery) === JSON.stringify(email));
+  const ai = translationReceipt.parse(source("AI24", "production"));
+  const verifiedAI = z.strictObject({ translation: translationReceipt }).parse(source("AI_TRANSLATION_LIVE_VERIFIED", "production"));
+  check(JSON.stringify(ai) === JSON.stringify(verifiedAI.translation));
+  const whatsappPending = final(whatsapp).result === "PENDING_EXTERNAL_VALIDATION";
+  const wa = whatsappPending ? null : deliveryReceipt.parse(source(whatsapp, "live"));
+  if (wa) check(wa.provider === "whatsapp_cloud");
+  else check(finalObject(whatsapp).source === "db");
   return {
     executors: [...executors.values()],
     merchantId,
+    channels: {
+      stripe: [bill.checkout, live.checkout].map(row => ({ ...row, observed_at: finalObject("BILL-01").observed_at })),
+      email: { ...email, observed_at: finalObject("NTF-01").observed_at },
+      ai: { ...ai, observed_at: finalObject("AI24").observed_at },
+      whatsapp: wa && { ...wa, observed_at: finalObject(whatsapp).observed_at },
+    },
     assessmentObservedAt: assessment.observed_at,
     businessOwner: business.executor_user_id,
     businessObservedAt: business.observed_at,
     shiftId: shift.verification_id,
     shiftCandidate: shift.candidate_git_sha,
     shiftDigest: sha256(shift.trial_report_utf8),
-    whatsappPending: final(whatsapp).result === "PENDING_EXTERNAL_VALIDATION",
+    whatsappPending,
     ledger: report.ledger,
   };
 }

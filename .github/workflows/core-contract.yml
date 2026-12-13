@@ -29,6 +29,22 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          # A receipt-only commit can be several commits after its candidate.
+          fetch-depth: 0
+      - name: Determine whether the read-only TASK-243 verifier is required
+        id: acceptance
+        run: |
+          if grep -Eq '^\| .*TASK243:[0-9a-f]{40}:' docs/开发排期与任务台账.md; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.acceptance.outputs.signed == 'true'
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Install locked verifier dependencies without lifecycle scripts
+        if: steps.acceptance.outputs.signed == 'true'
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
