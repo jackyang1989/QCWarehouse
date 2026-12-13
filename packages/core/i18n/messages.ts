@@ -558,6 +558,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.BENCHMARK_FROZEN_BY_CORRECTION", "This golden sample benchmark is frozen while an open report correction is under review.", "该标杆件基准当前处于质检报告纠偏冻结状态，暂不可调出用于横向比对。"),
   entry("error.ADDRESS_SNAPSHOT_MISMATCH", "The selected address changed or does not match the address book. Select the address again.", "所选地址已更新或与地址簿不一致，请重新选择地址。"),
   entry("error.RETURN_DEADLINE_EXPIRED", "The seller’s return deadline has expired. Obtain a new authorization before continuing.", "卖家的退回期限已过，请先取得新的退货授权。"),
+  entry("error.STORAGE_LEDGER_REVIEW_REQUIRED", "Review the original storage billing period and the source of any waiver before settlement or release.", "请核对原仓储计费期间和减免来源，再结算或放行。"),
   entry("error.STORAGE_WAITING_REVIEW_REQUIRED", "No agreed fee for waiting before the report can be verified. Review the accepted policy before starting a charge.", "未核实客户已同意的报告前等待收费规则。请复核已接受的政策，确认前不开始计费。"),
   entry("error.HANDOVER_EVIDENCE_REQUIRED", "Verify the recorded receipt, carton sealing, quote or settlement authorization before handing the goods over.", "缺少可核对的收货、封箱、报价或结算授权记录，请核实后再交接。"),
   entry("error.HANDOVER_TIME_INVALID", "Enter an actual handover time after the required receipt, sealing, quote and settlement records and within the permitted time limit.", "请填写实际交接时间，不得早于适用的收货、封箱、报价或结算授权记录，也不得晚于允许时限。"),
