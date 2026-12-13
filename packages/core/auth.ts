@@ -1026,8 +1026,11 @@ export async function staffUpdateUserStatus(
 ) {
   role(actor,"super_admin");
   await requireStaffMfa(db,actor,sessionHash,15);
+  targetUserId=targetUserId.toLowerCase();
   await lock(db,`staff-execution:${targetUserId}`);
-  const u=await one<{id:string;status:string}>(db,"select id,status from users where id=$1 for update",[targetUserId]);
+  // Status writes do not change the account key. A simultaneous handover
+  // may still reference this historical custodian through a foreign key.
+  const u=await one<{id:string;status:string}>(db,"select id,status from users where id=$1 for no key update",[targetUserId]);
   guard(u.status!=="closed","ACCOUNT_CLOSED","Closed accounts cannot be reopened via status toggle.",409);
   if (input.status !== "disabled") {
     const blocked = await db.query(
@@ -1038,7 +1041,14 @@ export async function staffUpdateUserStatus(
     guard(!blocked.rowCount,"STAFF_ACTIVATION_REQUIRED","Invited or offboarded staff cannot be restored with a status toggle.",409);
   }
   const targetRoles=(await db.query<{role:string}>("select role from staff_roles where user_id=$1",[targetUserId])).rows.map(r=>r.role);
-  const isStaff=targetRoles.length>0;
+  // An employee can still hold unfinished work after their last role was
+  // removed. Do not skip custody protections just because permissions are empty.
+  const isStaff=targetRoles.length>0 || Boolean((await db.query(
+    `select 1 from staff_profiles where user_id=$1
+     union all select 1 from dispatch_work_items where current_assignee_id=$1
+         and dispatch_status not in ('completed','cancelled')
+     union all select 1 from task_execution_leases where holder_user_id=$1 and status='active'
+     limit 1`, [targetUserId])).rowCount);
   if(input.status!=="active" && targetRoles.includes("super_admin")) {
     await assertLastOwnerPreserved(db,targetUserId);
   }

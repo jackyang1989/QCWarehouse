@@ -68,7 +68,7 @@ const { archivedOrderScenario } = await import("./_helpers/archived-orders");
 class Client {
   readonly replayHistoricalOrder = archivedOrderScenario(() => this.jar.get("session"), this.fetch.bind(this));
   jar = new Map<string, string>();
-  async fetch(path: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected = 200, key = randomUUID()) {
+  async fetch(path: string, body?: unknown, method = body === undefined ? "GET" : "POST", expected: number | number[] = 200, key = randomUUID()) {
     const headers: Record<string, string> = { origin };
     if (this.jar.size) headers.cookie = [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ");
     if (body !== undefined) {
@@ -91,7 +91,8 @@ class Client {
       if (m) this.jar.set(m[1], m[2]);
     }
     const data = await res.json();
-    assert.equal(res.status, expected, path + " " + JSON.stringify(data));
+    if (Array.isArray(expected)) assert(expected.includes(res.status), path + " " + res.status + " " + JSON.stringify(data));
+    else assert.equal(res.status, expected, path + " " + JSON.stringify(data));
     return data;
   }
   async loginOtp(email: string) {
@@ -742,10 +743,20 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   const unassigned = (await admin.fetch("/staff/dispatch/work-items", {
     warehouse_id:wh.id, task_domain:"stocktake", source_entity_id:`synthetic-unassigned-${randomUUID()}`, required_role:"inspector",
   }, "POST", 201)).work_item;
-  const secur = `/staff/users/${inspector2Id}/status`;
+  const secur = `/staff/users/${inspector2Id.toUpperCase()}/status`;
   await receiver.fetch(secur, {status:"disabled",reason:"No authority to disable"}, "POST",403);
   const baseline = await savedResults();
-  assert.equal((await admin.fetch(secur, {status:"disabled",reason:"Synthetic device lost"})).status,"disabled");
+  const pendingResume = (await admin.fetch("/staff/dispatch/work-items", {
+    warehouse_id:wh.id, task_domain:"stocktake", source_entity_id:`synthetic-resume-${randomUUID()}`, required_role:"inspector",
+  }, "POST", 201)).work_item;
+  await admin.fetch(`/staff/dispatch/work-items/${pendingResume.id}/assign`, {assignee_id:inspector2Id});
+  await admin.fetch(`/staff/dispatch/work-items/${pendingResume.id}/pause`, {reason:"Scheduled pause"});
+  const [disabled, resumed] = await Promise.all([
+    admin.fetch(secur, {status:"disabled",reason:"Synthetic device lost"}),
+    admin.fetch(`/staff/dispatch/work-items/${pendingResume.id}/resume`, {}, "POST", [200,409]),
+  ]);
+  assert.equal(disabled.status,"disabled");
+  assert(resumed.work_item?.dispatch_status==="assigned"||resumed.error?.code==="STAFF_INACTIVE");
   await inspector2.fetch("/staff/desk", undefined, "GET", 401);
   await inspector2.fetch(`/staff/dispatch/work-items/${wi.id}/leases`, {duration_minutes:120}, "POST", 401);
   const leasesAfter = await pool.query("select status, end_reason from task_execution_leases where id=$1",[beforeDisable.lease.id]);
@@ -758,10 +769,19 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
     assert.equal(item.pause_reason,"staff_security_disabled");
   }
   assert(held.some((entry:{id:string;execution_generation:number})=>entry.id===wi.id && entry.execution_generation===beforeDisable.execution_generation+1));
+  assert(held.some((entry:{id:string})=>entry.id===pendingResume.id),"Concurrent resume cannot outlive account disable");
   assert((await admin.fetch(queue+"&dispatch_status=queued")).work_items.some((entry:{id:string})=>entry.id===unassigned.id));
   await admin.fetch(`/staff/dispatch/work-items/${nextWork.id}/resume`, {}, "POST",409);
   await admin.fetch(`/staff/dispatch/work-items/${unassigned.id}/assign`, {assignee_id:inspector2Id}, "POST",409);
   assert.deepEqual(await savedResults(),baseline,"Security hold does not reattribute historical inspections");
   const archived = await pool.query("select 1 from account_security_events where user_id=$1 and kind='staff_offboarded'",[inspector2Id]);
   assert.equal(archived.rowCount,0);
+  await admin.fetch(`/staff/dispatch/work-items/${unassigned.id}/assign`, {assignee_id:inspector1Id});
+  await admin.fetch(`/staff/users/${inspector1Id}/roles`, {roles:[],reason:"Duties removed while custody remains"});
+  assert.equal((await pool.query("select 1 from staff_roles where user_id=$1",[inspector1Id])).rowCount,0);
+  await admin.fetch(`/staff/users/${inspector1Id}/status`, {status:"disabled",reason:"Synthetic custody escalation"});
+  const handoverAfterRoles = (await admin.fetch(queue+"&dispatch_status=paused")).work_items
+    .find((entry:{id:string})=>entry.id===unassigned.id);
+  assert.equal(handoverAfterRoles.current_assignee_id,inspector1Id);
+  assert.equal(handoverAfterRoles.pause_reason,"staff_security_disabled");
 });

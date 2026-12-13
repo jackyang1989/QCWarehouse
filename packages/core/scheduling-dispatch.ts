@@ -708,8 +708,9 @@ export async function assignWorkItem(
   input: z.infer<typeof workItemAssignSchema>,
 ) {
   role(actor, ...ADMIN_ROLES);
+  input = { ...input, assignee_id: input.assignee_id.toLowerCase() };
   await lock(db, `staff-execution:${input.assignee_id}`);
-  await lock(db, `work-item:${workItemId}`);
+  await lock(db, `work-item:${workItemId.toLowerCase()}`);
   const wi = await one<{
     id: string;
     warehouse_id: string;
@@ -834,7 +835,7 @@ export async function claimTaskLease(
   role(actor, ...READ_ROLES);
   // Account disable must either see the newly issued lease or prevent it.
   await lock(db, `staff-execution:${actor.id}`);
-  await lock(db, `work-item:${workItemId}`);
+  await lock(db, `work-item:${workItemId.toLowerCase()}`);
   const wi = await one<{
     id: string;
     warehouse_id: string;
@@ -935,7 +936,7 @@ export async function pauseWorkItem(
   input: z.infer<typeof workItemPauseSchema>,
 ) {
   role(actor, ...READ_ROLES);
-  await lock(db, `work-item:${workItemId}`);
+  await lock(db, `work-item:${workItemId.toLowerCase()}`);
   const wi = await one<{
     id: string;
     warehouse_id: string;
@@ -996,7 +997,7 @@ export async function resumeWorkItem(db: DB, actor: Actor, workItemId: string) {
   const snapshot = await one<{ current_assignee_id: string | null }>(
     db,"select current_assignee_id from dispatch_work_items where id=$1",[workItemId]);
   if (snapshot.current_assignee_id) await lock(db,`staff-execution:${snapshot.current_assignee_id}`);
-  await lock(db, `work-item:${workItemId}`);
+  await lock(db, `work-item:${workItemId.toLowerCase()}`);
   const wi = await one<{
     id: string;
     warehouse_id: string;
@@ -1057,8 +1058,9 @@ export async function initiateTaskHandover(
   input: z.infer<typeof handoverInitiateSchema>,
 ) {
   role(actor, ...READ_ROLES);
+  input = { ...input, to_user_id: input.to_user_id.toLowerCase() };
   await lock(db, `staff-execution:${input.to_user_id}`);
-  await lock(db, `work-item:${workItemId}`);
+  await lock(db, `work-item:${workItemId.toLowerCase()}`);
   const wi = await one<{
     id: string;
     warehouse_id: string;
@@ -1467,6 +1469,7 @@ export async function revokeStaffActiveLeases(
 ) {
   if (emergencyDisable) role(actor, "super_admin");
   else role(actor, ...ADMIN_ROLES);
+  targetUserId=targetUserId.toLowerCase();
   await lock(db, `staff-execution:${targetUserId}`);
   const candidates = (
     await db.query<{work_item_id:string}>(
@@ -1584,7 +1587,7 @@ export async function submitEvidenceWithLease(
   await lock(db, `staff-execution:${actor.id}`);
   const sender = await one<{status:string}>(db,"select status from users where id=$1",[actor.id]);
   guard(sender.status==="active","STAFF_INACTIVE","Staff must be active to submit execution evidence.",409);
-  await lock(db, `work-item:${input.work_item_id}`);
+  await lock(db, `work-item:${input.work_item_id.toLowerCase()}`);
   const wi = await one<{
     id: string;
     warehouse_id: string;
