@@ -138,37 +138,43 @@ export async function listNotificationAutomationRules(db: Pick<DB, "query">, act
   return { rules: rows };
 }
 
+function guardNotificationRuleClass(
+  rule: { is_mandatory_transactional: boolean; enabled: boolean; channels: string[] },
+  activeMandatory: boolean | null | undefined,
+  priorMandatory: boolean | null,
+) {
+  // 073 protects even mandatory drafts. Staging one against an active optional
+  // rule would make that row impossible to retire, blocking every replacement.
+  guard(
+    activeMandatory !== false || !rule.is_mandatory_transactional,
+    "MANDATORY_NOTIFICATION_RULE",
+    "A published optional notification rule cannot become mandatory under the same rule code.",
+    409,
+  );
+  guard(
+    rule.is_mandatory_transactional
+      ? rule.enabled && rule.channels.some((ch) => ch === "in_app" || ch === "email")
+      : !priorMandatory,
+    "MANDATORY_NOTIFICATION_RULE",
+    "Mandatory notification rules must stay mandatory and enabled, retaining in_app or email.",
+    409,
+  );
+}
+
 export async function createNotificationAutomationRuleDraft(db: DB, actor: Actor, rawInput: unknown) {
   await requireStaffPermission(db, actor, "notifications.templates");
   const parsed = createAutomationRuleSchema.parse(rawInput ?? {});
   await lock(db, `notification_rule:${parsed.rule_code}`);
-  const priorMandatory = (
-    await db.query<{ has_mandatory: boolean | null }>(
-      `SELECT bool_or(is_mandatory_transactional) AS has_mandatory FROM notification_automation_rules WHERE rule_code = $1`,
-      [parsed.rule_code],
-    )
-  ).rows[0]?.has_mandatory;
-  const effectiveMandatory = parsed.is_mandatory_transactional || Boolean(priorMandatory);
-  guard(
-    !priorMandatory || (parsed.is_mandatory_transactional && parsed.enabled && parsed.channels.some((ch) => ch === "in_app" || ch === "email")),
-    "MANDATORY_NOTIFICATION_RULE",
-    "Mandatory security and transactional notification rules cannot be disabled, downgraded, or stripped of core channels.",
-    409,
+  const history = await one<{ has_mandatory: boolean | null; active_mandatory: boolean | null; next_version: number }>(
+    db,
+    `SELECT bool_or(is_mandatory_transactional) AS has_mandatory,
+            bool_or(is_mandatory_transactional) FILTER (WHERE status='published') AS active_mandatory,
+            COALESCE(MAX(version), 0)::int + 1 AS next_version
+     FROM notification_automation_rules WHERE rule_code=$1`,
+    [parsed.rule_code],
   );
-  guard(
-    !(effectiveMandatory && !parsed.enabled),
-    "MANDATORY_NOTIFICATION_RULE",
-    "Mandatory security and transactional notification rules cannot be disabled.",
-    409,
-  );
-  const nextVer =
-    (
-      await one<{ v: number }>(
-        db,
-        `SELECT COALESCE(MAX(version), 0)::int + 1 AS v FROM notification_automation_rules WHERE rule_code = $1`,
-        [parsed.rule_code],
-      )
-    ).v;
+  guardNotificationRuleClass(parsed, history.active_mandatory, history.has_mandatory);
+  const nextVer = history.next_version;
   const row = await one(
     db,
     `INSERT INTO notification_automation_rules (
@@ -259,12 +265,7 @@ export async function publishNotificationAutomationRule(
       [target.rule_code, target.id],
     )
   ).rows[0]?.has_mandatory;
-  guard(
-    !priorMandatory || (target.is_mandatory_transactional && target.enabled && target.channels.some((ch) => ch === "in_app" || ch === "email")),
-    "MANDATORY_NOTIFICATION_RULE",
-    "Mandatory notification rules cannot be retired without an enabled mandatory replacement retaining in_app or email.",
-    409,
-  );
+  guardNotificationRuleClass(target, previous?.is_mandatory_transactional, priorMandatory ?? null);
 
   if (previous) {
     // 073 reserves published_at for the active row. Retain the original

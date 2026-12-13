@@ -937,6 +937,20 @@ test("T68-8 PAGE-M27: replace one active rule atomically, preserve historical ap
   assert.equal(original.metadata.automation_rule_id, first.id);
   assert.equal(original.metadata.automation_rule_version, first.version);
 
+  // A mandatory draft alone would engage 073's protection and strand the active optional rule.
+  const firstRequired = { ...rule, rule_code: "RULE.W68.FIRST_REQUIRED", event_type: "fixture.first_required",
+    is_mandatory_transactional: true };
+  for (const invalid of [{ ...rule, is_mandatory_transactional: true },
+    { ...firstRequired, channels: ["whatsapp"] }, { ...firstRequired, enabled: false }]) {
+    assert.equal((await superAdmin1.client.fetch(path, invalid, "POST", 409)).body.error.code, "MANDATORY_NOTIFICATION_RULE");
+  }
+  assert.deepEqual((await pool.query(`SELECT id FROM notification_automation_rules
+    WHERE rule_code IN ($1,$2)`, [rule.rule_code, firstRequired.rule_code])).rows, [{ id: first.id }]);
+  const validFirst = await draft(firstRequired);
+  assert.equal(validFirst.version, 1);
+  assert.equal((await superAdmin2.client.fetch(publish(validFirst.id), {})).body.status, "published");
+  assert.deepEqual(await active(), old);
+
   const drafts = await Promise.all([draft({ ...rule, delay_minutes: 10 }), draft({ ...rule, delay_minutes: 20 })]);
   const [stale, next] = drafts.sort((a, b) => a.version - b.version);
   assert.deepEqual([stale.version, next.version], [2, 3]);
@@ -993,4 +1007,20 @@ test("T68-8 PAGE-M27: replace one active rule atomically, preserve historical ap
   const currentRequired = (await pool.query(`SELECT id FROM notification_automation_rules
     WHERE rule_code=$1 AND status='published' AND enabled AND is_mandatory_transactional`, [mandatory.rule_code])).rows;
   assert.deepEqual(currentRequired, [{ id: replacement.id }]);
+
+  // 073 allowed these historical drafts. Publishing must reject both before retirement,
+  // preserving them for explicit review rather than automatically altering or deleting history.
+  const beforeLegacy = await active();
+  const legacy = (await pool.query(`INSERT INTO notification_automation_rules
+    (rule_code, event_type, version, is_mandatory_transactional, audience_resolver, channels, template_code, created_by)
+    VALUES ($1,$2,$3,true,$4,ARRAY['in_app'],$5,$6),
+           ('RULE.W68.LEGACY_REQUIRED','fixture.legacy_required',1,true,$4,ARRAY['whatsapp'],$5,$6)
+    RETURNING id`, [rule.rule_code, rule.event_type, next.version + 1, rule.audience_resolver, rule.template_code, superAdmin1.userId])).rows;
+  assert.equal(legacy.length, 2);
+  for (const { id } of legacy) {
+    assert.equal((await superAdmin2.client.fetch(publish(id), {}, "POST", 409)).body.error.code, "MANDATORY_NOTIFICATION_RULE");
+    assert.deepEqual((await pool.query(`SELECT status, approved_by, published_at FROM notification_automation_rules
+      WHERE id=$1`, [id])).rows, [{ status: "draft", approved_by: null, published_at: null }]);
+  }
+  assert.deepEqual(await active(), beforeLegacy);
 });
