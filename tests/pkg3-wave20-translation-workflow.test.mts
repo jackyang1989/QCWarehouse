@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { after, before, test } from "node:test";
@@ -26,7 +27,8 @@ const appOrigin = new URL(process.env.APP_URL ?? "http://localhost:3000").origin
 
 const { handle } = await import("../packages/core/http");
 const { pool } = await import("../packages/db");
-const { workOnce } = await import("../packages/core/worker");
+const { workOnce, workPoolOnce } = await import("../packages/core/worker");
+const { processTranslationJob } = await import("../packages/core/ai-translation-service");
 const { registerTestAllowedAiEndpointOrigin } = await import("../packages/core/ai-adapter");
 const { resolvePortalRoute, canOpenStaffPage } = await import("../packages/core/portal-routes");
 
@@ -1596,7 +1598,7 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
       output_micros_per_1k_tokens:600,rate_source:"official_schedule"},"POST",201);
     await admin1.fetch(modelApi+"/test",{target_locale:"en-US"});
     await admin2.fetch(modelApi+"/approve",{});
-    const route=(await admin1.fetch("/staff/admin/ai/routes",{...old,purpose_code:purpose,timeout_ms:1500,
+    const route=(await admin1.fetch("/staff/admin/ai/routes",{...old,purpose_code:purpose,timeout_ms:3000,
       fallback_instance_id:instance.id,fallback_model_id:model.id},"POST",201)).route;
     const review=(await admin1.fetch("/staff/admin/ai/evals/run",{
       purpose_code:purpose,route_version_id:route.id,candidates_by_case_code:{
@@ -1809,6 +1811,167 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     assert.equal(aiCallCount, before + 3);
     assert.equal(fallbackCalls, backups);
   });
+
+  await suite.test("T11e: a reclaimed event waits for the active category lease, then quarantines the expired attempt (controlled clock)", async () => {
+    const input = categoryInput("catalog-lease-reclaim", "双层轻薄马甲");
+    const draft = await tplAdmin.fetch(names, input);
+    const jobId = (await labelsFor(draft.id))[0].ai_job_id;
+    const before = aiCallCount, backups = fallbackCalls;
+    const read = async () => {
+      const rows = (await pool.query(`select e.id, e.processed_at, e.outcome_state, e.attempts, e.last_error,
+          e.lease_token, e.next_attempt_at=j.lease_expires_at deferred, j.status, j.attempts job_attempts,
+          j.lease_token job_token, j.lease_expires_at>clock_timestamp() live, j.last_error_code, j.provider_calls,
+          r.id reservation_id, r.status reservation, r.reserved_cents, r.settled_cents
+        from outbox_events e join ai_translation_jobs j on j.id::text=e.payload->>'job_id'
+          join ai_budget_reservations r on r.reservation_key='job:'||j.id::text||':a1:primary'
+        where e.type='ai.translate' and j.id=$1`, [jobId])).rows;
+      assert.equal(rows.length, 1);
+      return rows[0];
+    };
+    const reclaim = () => workPoolOnce("translation_batch", { workerId: "w20-reclaimer" });
+    duringCatalogCall = async () => {
+      const sent = await read();
+      assert.equal(sent.status, "running");
+      assert.ok(sent.job_token && sent.lease_token);
+      assert.equal(sent.job_attempts, 1);
+      assert.equal(sent.reservation, "reserved");
+      // Let the real short queue lease lapse before the 120s business lease.
+      await pool.query(`select pg_sleep(greatest(0, extract(epoch from lease_expires_at-clock_timestamp())))
+        from outbox_events where id=$1`, [sent.id]);
+      assert.equal(await reclaim(), true);
+      const active = await read();
+      assert.equal(active.processed_at, null);
+      assert.equal(active.lease_token, null);
+      assert.equal(active.outcome_state, "normal");
+      assert.equal(active.attempts, sent.attempts);
+      assert.equal(active.deferred, true);
+      assert.equal(active.status, "running");
+      assert.equal(active.job_token, sent.job_token);
+      assert.equal(active.job_attempts, 1);
+      assert.equal(active.live, true);
+      assert.equal(active.reservation, "reserved");
+      assert.equal(await reclaim(), false, "deferred event must not cause a busy loop");
+
+      // Advance only this synthetic attempt's two deadlines, as in W73. No
+      // status, token, receipt, financial entry, or worker audit is fabricated.
+      const advanced = await pool.query(`with due as (
+          update ai_translation_jobs set lease_expires_at=clock_timestamp()-interval '1 second'
+          where id=$1 and status='running' and lease_token=$2 and attempts=1 returning lease_expires_at)
+        update outbox_events set next_attempt_at=due.lease_expires_at from due
+        where id=$3 and processed_at is null and lease_token is null`, [jobId, sent.job_token, sent.id]);
+      assert.equal(advanced.rowCount, 1);
+      const stale = () => processTranslationJob(jobId, "w20-original", { id: sent.id, lease_token: sent.lease_token });
+      await assert.rejects(stale, { code: "STALE_QUEUE_LEASE" });
+      assert.equal((await read()).status, "running");
+      assert.equal((await read()).reservation, "reserved");
+      assert.equal(await reclaim(), true);
+      const lost = await read();
+      assert.equal(lost.status, "unknown_outcome");
+      assert.equal(lost.last_error_code, "AI_LEASE_OUTCOME_UNKNOWN");
+      assert.equal(lost.outcome_state, "unknown_outcome");
+      assert.equal(lost.last_error, lost.last_error_code);
+      assert.equal(lost.processed_at, null);
+      assert.equal(lost.job_token, null);
+      assert.equal(lost.lease_token, null);
+      assert.equal(lost.job_attempts, 1);
+      assert.equal(lost.provider_calls, 0, "reclaim must not invent a confirmed submission");
+      assert.equal(lost.reservation_id, sent.reservation_id);
+      assert.equal(lost.reservation, "unknown_pending");
+      assert.ok(lost.reserved_cents > 0);
+      assert.equal(lost.settled_cents, null);
+      assert.equal((await jobReceipt(jobId)).calls, 0);
+      await assert.rejects(stale, { code: "STALE_QUEUE_LEASE" });
+      assert.equal(await reclaim(), false);
+      await tplAdmin.fetch(`/staff/admin/ai/jobs/${jobId}/retry`, {}, "POST", 409);
+      await expectSkip(draft.id, input.source_text);
+    };
+    // The original worker gets a real success only after the replacement
+    // has removed its business and queue leases. Only its receipt is valid.
+    const result = await workPoolOnce("translation_batch", { workerId: "w20-original", leaseSecondsOverride: 1 })
+      .then(() => null, error => error);
+    assert.ifError(callbackError);
+    assert.equal(duringCatalogCall, undefined);
+    assert.equal(result?.code, "STALE_QUEUE_LEASE");
+    const final = await read();
+    assert.equal(final.processed_at, null);
+    assert.equal(final.outcome_state, "unknown_outcome");
+    assert.equal(final.status, "unknown_outcome");
+    assert.equal(final.reservation, "settled");
+    assert.ok(final.settled_cents > 0);
+    const actual = await jobReceipt(jobId);
+    assert.equal(actual.calls, 1);
+    assert.equal(actual.candidate_text, null);
+    const label = (await labelsFor(draft.id))[0];
+    assert.equal(label.translated_text, null);
+    assert.equal(label.candidate_text, null);
+    const history = await pool.query(`select event_type from worker_execution_audit_logs
+      where outbox_event_id=$1 order by created_at`, [final.id]);
+    assert.deepEqual(history.rows.map(row => row.event_type),
+      ["leased", "lease_reclaimed", "retry_scheduled", "leased", "unknown_outcome_marked"]);
+    const audit = await pool.query(`select action from audit_events where entity_id=$1
+      and action in ('category_translation_outcome_unknown','category_superseded_execution_receipt')
+      order by id`, [jobId]);
+    assert.deepEqual(audit.rows.map(row => row.action),
+      ["category_translation_outcome_unknown", "category_superseded_execution_receipt"]);
+    assert.equal(await reclaim(), false);
+    assert.equal(aiCallCount, before + 1);
+    assert.equal(fallbackCalls, backups);
+  });
+
+  // Optional wall-clock companion to T11e. The regular regression above
+  // always runs; this one additionally waits for both production durations.
+  if (process.env.QCW_W20_REAL_LEASE === "1") {
+    await suite.test("T11f: actual process loss, unmodified 90s queue and 120s category deadlines", async () => {
+      const draft = await tplAdmin.fetch(names, categoryInput("catalog-crash-clock", "羊毛套头毛衣"));
+      const jobId = (await labelsFor(draft.id))[0].ai_job_id;
+      const before = aiCallCount;
+      const source = `
+        import { registerTestAllowedAiEndpointOrigin } from "./packages/core/ai-adapter.ts";
+        import { workPoolOnce } from "./packages/core/worker.ts";
+        registerTestAllowedAiEndpointOrigin(process.env.W20_ORIGIN);
+        process.stdin.once("data", () => process.exit(71));
+        await workPoolOnce("translation_batch", {workerId: "w20-process-loss"});
+        process.exit(1);
+      `;
+      // Stop only this child, after the loopback server has parsed its POST
+      // and before the server can return a single byte of the response.
+      const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source], {
+        env: { ...process.env, W20_ORIGIN: aiOrigin }, stdio: ["pipe", "inherit", "inherit"],
+      });
+      const exited = once(child, "exit");
+      duringCatalogCall = async () => { child.stdin.end("stop"); await exited; };
+      const [exitCode] = await exited;
+      assert.equal(exitCode, 71);
+      assert.equal(duringCatalogCall, undefined);
+      assert.equal(aiCallCount, before + 1);
+      const row = (await pool.query(`select e.id, e.lease_expires_at-e.started_at=interval '90 seconds' queue_default,
+          j.lease_expires_at-j.updated_at=interval '120 seconds' job_default, j.lease_token
+        from outbox_events e join ai_translation_jobs j on j.id::text=e.payload->>'job_id'
+        where e.type='ai.translate' and j.id=$1 and j.status='running'`, [jobId])).rows[0];
+      assert.ok(row?.queue_default && row.job_default && row.lease_token);
+      await pool.query(`select pg_sleep(greatest(0,extract(epoch from lease_expires_at-clock_timestamp())))
+        from outbox_events where id=$1`, [row.id]);
+      const claim = () => workPoolOnce("translation_batch", { workerId: "w20-clock-recovery" });
+      assert.equal(await claim(), true);
+      const delayed = await pool.query(`select 1 from outbox_events e join ai_translation_jobs j on j.id=$1
+        where e.id=$2 and e.next_attempt_at=j.lease_expires_at and e.processed_at is null
+        and e.attempts=0 and j.status='running' and j.lease_token=$3 and j.attempts=1`, [jobId, row.id, row.lease_token]);
+      assert.equal(delayed.rowCount, 1);
+      assert.equal(await claim(), false);
+      await pool.query(`select pg_sleep(greatest(0,extract(epoch from next_attempt_at-clock_timestamp())))
+        from outbox_events where id=$1`, [row.id]);
+      assert.equal(await claim(), true);
+      const pending = await pool.query(`select 1 from outbox_events e join ai_translation_jobs j on j.id=$1
+        join ai_budget_reservations r on r.reservation_key='job:'||j.id::text||':a1:primary'
+        where e.id=$2 and e.outcome_state='unknown_outcome' and e.processed_at is null
+          and j.status='unknown_outcome' and j.provider_calls=0 and j.attempts=1
+          and r.status='unknown_pending' and r.reserved_cents>0 and r.settled_cents is null`, [jobId, row.id]);
+      assert.equal(pending.rowCount, 1);
+      assert.equal((await jobReceipt(jobId)).calls, 0);
+      assert.equal(await claim(), false);
+      assert.equal(aiCallCount, before + 1);
+    });
+  }
 
   await suite.test("T12: retaining general translation access after catalog role loss and retiring the prompt both fail closed",async()=>{
     const revoked=await blockedPair(tplAdmin,"revoked","防风棉服");

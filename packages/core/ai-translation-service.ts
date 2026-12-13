@@ -1372,7 +1372,77 @@ async function stopCatalogJob(db:DB, jobId:string, code:string, sent:number) {
   return {skip:true as const,status:state,error_code:code};
 }
 
-export async function processTranslationJob(jobId: string, workerOwner = "worker-main") {
+type TranslationClaim = { id: string; lease_token: string };
+
+// Called with the parent batch (if any) and the business job locked. A queue
+// lease normally expires at 90s, before the 120s translation lease. A second
+// claim is not authority to infer either success or a safe second submission.
+async function recoverCatalogAttempt(db: DB, job: Record<string, any>, claim: TranslationClaim, owner: string) {
+  const { live } = await one<{ live: boolean }>(db,
+    `select status='running' and coalesce(lease_expires_at>clock_timestamp(),false) live
+       from ai_translation_jobs where id=$1`, [job.id]);
+  const previousError = job.status === "unknown_outcome" ? job.last_error_code : null;
+  const code = live ? "AI_LEASE_ACTIVE" : previousError ?? "AI_LEASE_OUTCOME_UNKNOWN";
+
+  if (!live && job.status === "running") {
+    // A reservation is not proof of a send. Keep the exact current attempt's
+    // holds for reconciliation and append no invented invocation or token use.
+    const key = `job:${job.id}:a${job.attempts}`;
+    const held = await db.query<{ id: string }>(
+      `update ai_budget_reservations set status='unknown_pending'
+       where reservation_key in ($1,$2) and status='reserved' returning id`,
+      [key + ":primary", key + ":fallback"],
+    );
+    const prior = await db.query<{ id: string }>(
+      "select id from ai_invocations where logical_task_id=$1 and attempt_key=$2",
+      [job.id, key + ":primary-fail"],
+    );
+    const expired = await db.query(
+      `update ai_translation_jobs set status='unknown_outcome', last_error_code=$5,
+         last_error_summary='The translation lease expired without a verified receipt. Check provider activity before retrying.',
+         provider_calls=provider_calls+$6, lease_token=null, lease_owner=null, lease_expires_at=null, updated_at=now()
+       where id=$1 and entity_type=$2 and status='running' and attempts=$3
+         and lease_token is not distinct from $4 and lease_owner is not distinct from $7
+         and (lease_expires_at is null or lease_expires_at<=clock_timestamp())`,
+      [job.id, categoryLabelEntity, job.attempts, job.lease_token, code, prior.rows.length, job.lease_owner],
+    );
+    guard(expired.rowCount, "STALE_QUEUE_LEASE", "The category attempt changed during recovery.", 409);
+    await db.query(`update ai_translation_job_items set status='failed', updated_at=now()
+      where job_id=$1 and status='queued'`, [job.id]);
+    await closeCategoryTranslationFields(db, job.id, code);
+    await audit(db, null, "category_translation_outcome_unknown", "ai_translation_jobs", job.id, {
+      attempt: job.attempts, outbox_event_id: claim.id, error_code: code,
+      held_reservation_ids: held.rows.map(r => r.id), confirmed_invocation_ids: prior.rows.map(r => r.id),
+    });
+  }
+
+  // Fence the queue transition last. If the claim expired while waiting for
+  // any domain lock, the entire recovery (including holds and audit) rolls back.
+  const updated = await db.query(
+    `update outbox_events e set lease_owner=null, lease_token=null, lease_expires_at=null,
+       next_attempt_at=case when $5 then j.lease_expires_at else e.next_attempt_at end,
+       attempts=e.attempts+case when $5 then 0 else 1 end,
+       outcome_state=case when $5 then e.outcome_state else 'unknown_outcome' end,
+       last_error=case when $5 then e.last_error else $6 end,
+       finished_at=case when $5 then e.finished_at else clock_timestamp() end
+     from ai_translation_jobs j where j.id=$1 and e.id=$2 and e.type='ai.translate'
+       and e.pool='translation_batch' and e.payload->>'job_id'=j.id::text
+       and e.lease_owner=$3 and e.lease_token=$4 and e.lease_expires_at>clock_timestamp()
+       and e.processed_at is null and e.cancelled_at is null and e.outcome_state<>'unknown_outcome'`,
+    [job.id, claim.id, owner, claim.lease_token, live, code],
+  );
+  guard(updated.rowCount, "STALE_QUEUE_LEASE", "Queue lease lost during category recovery.", 409);
+  await db.query(
+    `insert into worker_execution_audit_logs
+       (outbox_event_id,pool,event_type,worker_id,lease_token,error_code,details)
+     values ($1,'translation_batch',$2,$3,$4,$5,$6::jsonb)`,
+    [claim.id, live ? "retry_scheduled" : "unknown_outcome_marked", owner, claim.lease_token, code,
+      JSON.stringify({outbox_type: "ai.translate", job_id: job.id, attempt: job.attempts, auto_replay_blocked: !live})],
+  );
+  return { skip: true as const, outboxHandled: true as const, status: live ? "running" : "unknown_outcome" };
+}
+
+export async function processTranslationJob(jobId: string, workerOwner = "worker-main", claim?: TranslationClaim) {
   const prep = await transaction(async (db) => {
     await lockCategoryBatch(db,jobId);
     const job = (
@@ -1381,6 +1451,19 @@ export async function processTranslationJob(jobId: string, workerOwner = "worker
         [jobId],
       )
     ).rows[0];
+    if (claim && job?.entity_type === categoryLabelEntity) {
+      // An old delivery cannot run a new, explicitly authorized attempt.
+      const current = await db.query(
+        `select 1 from outbox_events where id=$1 and type='ai.translate' and pool='translation_batch'
+           and payload->>'job_id'=$2 and lease_owner=$3 and lease_token=$4 and lease_expires_at>clock_timestamp()
+           and processed_at is null and cancelled_at is null and outcome_state<>'unknown_outcome' for update`,
+        [claim.id, job.id, workerOwner, claim.lease_token],
+      );
+      guard(current.rowCount, "STALE_QUEUE_LEASE", "Queue lease lost before category execution.", 409);
+      if (job.status === "running" || job.status === "unknown_outcome") {
+        return recoverCatalogAttempt(db, job, claim, workerOwner);
+      }
+    }
     if (!job || !["queued", "retry_wait"].includes(job.status)) {
       return { skip: true as const };
     }
