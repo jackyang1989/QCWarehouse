@@ -2,7 +2,9 @@
 
 import Link from "next/link";
 import { ContactSupport } from "./customer-support";
-import { useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { useEffect, useRef, useState } from "react";
+import { billingStatementRowId, ownedBillingStatementTarget } from "./billing-statement-navigation";
 import { useLocale } from "./i18n-client";
 import { formatCurrencyFact,localizeErrorCode } from "../packages/core/i18n/messages";
 import { Action, Empty, ErrorBlock, Panel, RequestError, Table, Tag, request, useLoad, type Row } from "./ui";
@@ -22,6 +24,8 @@ const statuses:Record<string,[string,string]>={
 };
 export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?: boolean }) {
   const { locale }=useLocale();
+  const requestedStatement = useSearchParams().get("statement");
+  const focusedStatement = useRef<string | null>(null);
   const l=(zh:string,en:string)=>locale==="zh-CN"?zh:en;
   const label=(map:Record<string,[string,string]>,key:unknown)=>{
     const names=typeof key==="string"&&Object.hasOwn(map,key)?map[key]:null;
@@ -44,6 +48,17 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
   const mayPay = (st: Row) => !refreshing && !error && !denied && !interrupted &&
     st.state === "open" && st.payment_review_required === false;
   const showIssuedPayUrl = Boolean(issuedPayUrl && statements.some(s => s.id === issuedStatementId && mayPay(s)));
+  const statementListReady = Boolean(data && Array.isArray(data.statements) && !refreshing && !error && !denied && !interrupted);
+  const targetRow = statementListReady ? ownedBillingStatementTarget(requestedStatement, statements) : undefined;
+  useEffect(() => {
+    if (!requestedStatement) { focusedStatement.current = null; return; }
+    if (!targetRow || focusedStatement.current === targetRow) return;
+    const row = document.getElementById(targetRow);
+    if (!row) return;
+    row.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "center" });
+    focusedStatement.current = targetRow;
+  }, [requestedStatement, targetRow]);
   const reviewingStatements = new Set(statements.filter(s => s.payment_review_required === true).map(s => s.id));
   const currencyTotals=(["USD","CNY"] as const).flatMap(currency=>{
     const rows=obligations.filter(ob=>ob.currency===currency);
@@ -80,6 +95,9 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
       >
         {error && <ErrorBlock error={error} />}
         {errMsg && <ErrorBlock error={errMsg} />}
+        {requestedStatement !== null && statementListReady && !targetRow &&
+          <p role="status" className="notice">{l("在当前账户的账单列表中找不到所链接的账单。",
+            "The linked statement is not in this account’s current billing list.")}</p>}
         {busyMsg && <p role="status" className="notice">{busyMsg}</p>}
         {!error && !denied && !interrupted && (showIssuedPayUrl || issuedLinkId) && (
           <div className="notice" style={{ marginBottom: 12 }}>
@@ -204,7 +222,8 @@ export function CustomerUnifiedBillingObligationsPanel({ demo = false }: { demo?
             <Table
               headers={[l("账单","Statement"),l("收款主体","Merchant"),l("总额","Total"),l("状态","Status"),l("可用操作","Actions")]}
               rows={statements.map((st) => [
-                <div key="no" className="cell-stack"><strong className="code">{st.statement_no}</strong>
+                <div key="no" id={billingStatementRowId(st.id)} tabIndex={-1} className="cell-stack">
+                  <strong className="code">{st.statement_no}</strong>
                   <ContactSupport kind="statement" reference={st.id}/></div>,
                 <span key="m" className="code">{st.instance_code}</span>,
                 <strong key="tot">{money(st.total_cents,st.currency)}</strong>,
