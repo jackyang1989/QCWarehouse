@@ -39,38 +39,50 @@ function loginErrorZh(error:unknown) {
   }
 }
 
-export function AccessShell({staff,locale="en-US",children}:{staff:boolean;locale?:EnabledLocale;children:ReactNode}) {
-  const effectiveLocale:EnabledLocale=staff?"zh-CN":locale;
-  const zh=!staff&&effectiveLocale==="zh-CN";
-  useEffect(()=>{
-    if(!staff) document.documentElement.lang=effectiveLocale;
-  },[staff,effectiveLocale]);
-  return <div className="access-page" lang={effectiveLocale}>
-    <header className="access-header"><Brand locale={effectiveLocale}/><Link href={staff?"/":localizePublicPath("/",effectiveLocale)}>{staff||zh?"返回官网":"Back to website"}</Link></header>
+function staffLoginErrorEn(error:unknown) {
+  switch(error instanceof RequestError?error.code:null) {
+    case "LOGIN_FAILED":return "Check your work email, password and code, then try again.";
+    case "RATE_LIMITED":return "Too many attempts. Please try again later.";
+    case "OTP_INVALID":return "That code is incorrect, expired or already used. Request a new code.";
+    case "NETWORK_ERROR":return "Connection interrupted. Check your connection and try again.";
+    case "INVALID_REQUEST":
+    case "VALIDATION_FAILED":return "Check the information you entered and try again.";
+    default:return "Unable to sign in. Try again later or contact support.";
+  }
+}
+
+export function AccessShell({staff,locale=staff?"zh-CN":"en-US",children}:{staff:boolean;locale?:EnabledLocale;children:ReactNode}) {
+  const zh=locale==="zh-CN";
+  useEffect(()=>{ document.documentElement.lang=locale; },[locale]);
+  return <div className="access-page" lang={locale}>
+    <header className="access-header"><Brand locale={locale}/><Link href={localizePublicPath("/",locale)}>{zh?"返回官网":"Back to website"}</Link></header>
     <main className="access-main" id="main-content">{children}</main>
-    <footer className="access-footer"><Link href={staff?"/legal/privacy":localizePublicPath("/legal/privacy",effectiveLocale)}>{staff||zh?"隐私政策":"Privacy"}</Link>
-      <Link href={staff?"/contact":localizePublicPath("/contact",effectiveLocale)}>{staff||zh?"联系支持":"Contact support"}</Link></footer>
+    <footer className="access-footer"><Link href={localizePublicPath("/legal/privacy",locale)}>{zh?"隐私政策":"Privacy"}</Link>
+      <Link href={localizePublicPath("/contact",locale)}>{zh?"联系支持":"Contact support"}</Link></footer>
   </div>;
 }
 
 type Challenge={challenge_id:string;demo_code?:string};
 type SignInResult={kind:"staff"|"customer";state:"onboarding"|"signed_in"};
 
-export function Login({staff,methods,next,verify,oauth,locale="en-US"}:{
+export function Login({staff,methods,next,verify,oauth,locale=staff?"zh-CN":"en-US"}:{
   staff:boolean;methods:SignInMethods;next:string|null;verify:boolean;oauth?:string;locale?:EnabledLocale;
 }) {
-  const zh=!staff&&locale==="zh-CN";
+  const zh=locale==="zh-CN";
   const [challenge,setChallenge]=useState<Challenge>();
   const [email,setEmail]=useState("");
   const [demoBusy,setDemoBusy]=useState(false);
   const [useRecovery,setUseRecovery]=useState(false);
   const [demoError,setDemoError]=useState("");
   const emailAvailable=methods.email||methods.demo;
-  const internalCopy=staffLoginCopy(next);
+  const internalCopy=staffLoginCopy(next,locale);
+  useEffect(()=>{
+    if(staff) document.title=`${internalCopy.title} | ${BRAND_NAME}`;
+  },[staff,internalCopy.title]);
 
   function showLoginError(error:unknown):never {
     if(!staff&&!zh) throw error;
-    throw new RequestError(loginErrorZh(error),error instanceof RequestError?error.code:undefined,
+    throw new RequestError(zh?loginErrorZh(error):staffLoginErrorEn(error),error instanceof RequestError?error.code:undefined,
       error instanceof RequestError?error.status:undefined);
   }
 
@@ -111,7 +123,7 @@ export function Login({staff,methods,next,verify,oauth,locale="en-US"}:{
         setEmail(address);
       }
     } catch(error) {
-      setDemoError(zh?loginErrorZh(error):error instanceof Error?error.message:"Sign-in failed. Try again.");
+      setDemoError(zh?loginErrorZh(error):staff?staffLoginErrorEn(error):error instanceof Error?error.message:"Sign-in failed. Try again.");
     } finally {
       setDemoBusy(false);
     }
@@ -131,14 +143,14 @@ export function Login({staff,methods,next,verify,oauth,locale="en-US"}:{
       })}
     </div>}
     {methods.demo&&<div className="notice">
-      <strong>{staff?"本地测试环境 · 一键切换岗位账号":zh?"本地演示环境 · 一键登录测试账户":"Local Demo Environment · One-Click Test Sign-In"}</strong>
+      <strong>{staff?(zh?"本地测试环境 · 一键切换岗位账号":"Local test environment · Switch staff accounts"):zh?"本地演示环境 · 一键登录测试账户":"Local Demo Environment · One-Click Test Sign-In"}</strong>
       <div className="actions" style={{marginTop:8,marginBottom:4}}>
         {staff?(
           [
-            ["admin@qcw.test","超级管理员 / 财务 / 客服 (admin)"],
-            ["receiving@qcw.test","收货与仓管 (receiving)"],
-            ["inspector@qcw.test","质检员 / 模板管理 (inspector)"],
-            ["reviewer@qcw.test","报告复核员 (reviewer)"],
+            ["admin@qcw.test",zh?"超级管理员 / 财务 / 客服 (admin)":"Administrator / Finance / Support (admin)"],
+            ["receiving@qcw.test",zh?"收货与仓管 (receiving)":"Receiving and warehouse management (receiving)"],
+            ["inspector@qcw.test",zh?"质检员 / 模板管理 (inspector)":"Inspection and templates (inspector)"],
+            ["reviewer@qcw.test",zh?"报告复核员 (reviewer)":"Report review (reviewer)"],
           ].map(([addr,label])=><button key={addr} type="button" className="button sm primary" disabled={demoBusy} onClick={()=>void quickDemoSignIn(addr)}>{label}</button>)
         ):(
           <button type="button" className="button sm primary" disabled={demoBusy} onClick={()=>void quickDemoSignIn("customer@qcw.test")}>
@@ -148,20 +160,20 @@ export function Login({staff,methods,next,verify,oauth,locale="en-US"}:{
       </div>
       {demoError&&<ErrorBlock error={demoError}/>}
     </div>}
-    {staff&&<Form label={useRecovery?"密码与恢复码登录":"密码与验证器登录"} clearErrorKey={Number(useRecovery)}
+    {staff&&<Form label={useRecovery?internalCopy.withRecovery:internalCopy.withOtp} clearErrorKey={Number(useRecovery)}
       run={async f=>after(await request("/staff/auth/login","POST",{
         email:text(f,"email"),password:String(f.get("password")??""),
         ...(useRecovery?{recovery_code:text(f,"recovery_code")}:{otp:text(f,"otp")}),
       }).catch(showLoginError))}>
-      <label>登录邮箱<input name="email" type="email" autoComplete="username" required/></label>
-      <label>密码<input name="password" type="password" autoComplete="current-password" required/></label>
-      {useRecovery?<label key="recovery">一次性恢复码
+      <label>{internalCopy.email}<input name="email" type="email" autoComplete="username" required/></label>
+      <label>{internalCopy.password}<input name="password" type="password" autoComplete="current-password" required/></label>
+      {useRecovery?<label key="recovery">{internalCopy.recovery}
         <input name="recovery_code" type="password" autoComplete="one-time-code" spellCheck={false}
           pattern="[A-Fa-f0-9]{12}" required aria-describedby="staff-code-help"/>
-        <small id="staff-code-help">输入激活时保存的一组 12 位恢复码。登录成功后，该码即失效。</small>
-      </label>:<label key="totp">验证器动态码<input name="otp" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" required/></label>}
+        <small id="staff-code-help">{internalCopy.recoveryHelp}</small>
+      </label>:<label key="totp">{internalCopy.otp}<input name="otp" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" required/></label>}
       <button type="button" onClick={()=>setUseRecovery(current=>!current)}>
-        {useRecovery?"改用验证器动态码":"无法使用验证器？改用一次性恢复码"}
+        {useRecovery?internalCopy.switchToOtp:internalCopy.switchToRecovery}
       </button>
     </Form>}
     {(!staff||methods.demo)&&<div className={staff?undefined:"email-sign-in"}>
@@ -170,16 +182,16 @@ export function Login({staff,methods,next,verify,oauth,locale="en-US"}:{
       {!staff&&!verify&&!challenge&&<p className="muted small">{zh?"请使用主邮箱或已验证的备用邮箱登录。新客户可使用能接收验证码的邮箱注册。":"Use your primary or verified backup email to sign in. New customers can use any email they can access."}</p>}
       {challenge?
       <div className="code-step">
-        <p>{staff?"测试账号":zh?(challenge.demo_code?"测试验证码对应邮箱：":"验证码已发送至"):challenge.demo_code?"Test code for":"Code sent to"} <strong>{email}</strong></p>
+        <p>{staff?(zh?"测试账号":"Test account"):zh?(challenge.demo_code?"测试验证码对应邮箱：":"验证码已发送至"):challenge.demo_code?"Test code for":"Code sent to"} <strong>{email}</strong></p>
         {challenge.demo_code&&<p className="code">{challenge.demo_code}</p>}
-        <Form key={challenge.challenge_id} label={staff||zh?"验证并登录":"Verify code"} run={f=>request("/auth/otp/verify","POST",{
+        <Form key={challenge.challenge_id} label={zh?"验证并登录":"Verify code"} run={f=>request("/auth/otp/verify","POST",{
           challenge_id:challenge.challenge_id,code:text(f,"code"),
         }).then(after).catch(showLoginError)}>
-          <label>{staff||zh?"验证码":"Verification code"}<input name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" required/></label>
+          <label>{zh?"验证码":"Verification code"}<input name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" required/></label>
         </Form>
-        <button type="button" onClick={()=>setChallenge(undefined)}>{staff||zh?"更换邮箱或重新获取验证码":"Change email or request another code"}</button>
-      </div>:<Form submitDisabled={!emailAvailable} label={methods.demo?(staff||zh?"获取测试验证码":"Get test code"):zh?"发送验证码":"Send verification code"} run={f=>sendCode(text(f,"email")).catch(showLoginError)}>
-        <label>{staff?"测试员工邮箱 (@qcw.test)":zh?"邮箱地址":"Email address"}<input name="email" type="email" autoComplete="email" defaultValue={email} required aria-describedby={emailAvailable?undefined:"email-sign-in-status"}/></label>
+        <button type="button" onClick={()=>setChallenge(undefined)}>{zh?"更换邮箱或重新获取验证码":"Change email or request another code"}</button>
+      </div>:<Form submitDisabled={!emailAvailable} label={methods.demo?(zh?"获取测试验证码":"Get test code"):zh?"发送验证码":"Send verification code"} run={f=>sendCode(text(f,"email")).catch(showLoginError)}>
+        <label>{staff?(zh?"测试员工邮箱 (@qcw.test)":"Test staff email (@qcw.test)"):zh?"邮箱地址":"Email address"}<input name="email" type="email" autoComplete="email" defaultValue={email} required aria-describedby={emailAvailable?undefined:"email-sign-in-status"}/></label>
       </Form>}
       {!staff&&!emailAvailable&&<p className="muted small" id="email-sign-in-status">{zh?"邮箱验证码服务暂不可用。":"Email verification codes are currently unavailable."}</p>}
     </div>}

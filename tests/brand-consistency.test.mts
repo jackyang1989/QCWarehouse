@@ -183,3 +183,45 @@ test("TASK-190/203 rendered public and workspace controls honor locale and never
     }
   }
 });
+
+test("TASK-179: staff entry honors the resolved locale and keeps customer sign-in separate",async()=>{
+  const {createElement:h}=await import("react");
+  const {renderToStaticMarkup:render}=await import("react-dom/server");
+  const {AccessShell,Login}=await import("../app/account-access");
+  const {staffLoginCopy}=await import("../app/staff-login-copy");
+  const {resolveAccountLocalePreferences}=await import("../packages/core/locale-contract");
+  const page=(staff:boolean,next:string|null,demo:boolean,locale?:"zh-CN"|"en-US")=>
+    render(h(AccessShell,{staff,locale,children:h(Login,{staff,next,locale,verify:false,
+      methods:{email:true,demo,google:false,microsoft:false}})}));
+  assert(page(true,null,false).includes("内部工作区登录"));
+  assert(page(false,null,false).includes("Sign in or create an account"));
+  for(const locale of ["zh-CN","en-US"] as const) {
+    const zh=locale==="zh-CN";
+    const resolved=resolveAccountLocalePreferences({surface:"staff",manualPreference:locale,
+      acceptLanguageHeader:zh?"en-US":"zh-CN"}).uiLocale;
+    for(const [next,heading] of [
+      [null,zh?"内部工作区登录":"Staff sign-in"],
+      ["/admin/payments",zh?"管理后台登录":"Admin sign-in"],
+      ["/wh/inspection",zh?"仓库工作台登录":"Warehouse sign-in"],
+    ] as const) {
+      const copy=staffLoginCopy(next,resolved);
+      assert.equal(copy.title,heading);
+      for(const demo of [false,true]) {
+        const html=page(true,next,demo,resolved);
+        assert(html.includes(`lang="${locale}"`));
+        for(const label of [heading,copy.description,copy.email,copy.password,copy.otp,copy.switchToRecovery,copy.withOtp]) {
+          assert(html.includes(label));
+        }
+        assert(html.includes('name="otp"')&&!html.includes('name="recovery_code"'));
+        assert(!html.includes("/account/recovery"));
+        assert.equal(html.includes(zh?"获取测试验证码":"Get test code"),demo);
+        if(!zh) assert.doesNotMatch(html,/\p{Script=Han}/u);
+      }
+      assert(copy.recoveryHelp.includes(zh?"粘贴":"paste")&&copy.recoveryHelp.includes(zh?"仅限":"only once"));
+      assert(copy.switchToOtp.includes(zh?"验证器":"authenticator"));
+    }
+    const customer=page(false,null,false,resolved);
+    assert(customer.includes(zh?"登录或创建客户账户":"Sign in or create an account"));
+    assert(customer.includes("/account/recovery")&&!customer.includes('name="password"')&&!customer.includes('name="otp"'));
+  }
+});
