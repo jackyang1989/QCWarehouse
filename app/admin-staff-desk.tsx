@@ -329,7 +329,21 @@ function EmployeeDetail({hub, id, roleNames}: {hub: StaffHub; id: string; roleNa
       badge={<Link href="/wh/inspection">{l("质检队列","Inspection queue")}</Link>}>
       <p className="notice">{l("不能归档。请先完成质检，或由主管核实原作业人并登记派工，再刷新档案办理交接。紧急停用不受影响。",
         "Departure blocked. Finish the inspection or have a supervisor register dispatch with the current inspector. Refresh to arrange handover. Emergency disable remains available.")}</p>
-      {unlinked.map(t => <p key={t.id}>{t.warehouse_code ? warehouseName(t) : l("仓库待核","Warehouse to verify")} · {status(t.state,l)} · {t.id}</p>)}
+      {unlinked.map(t => <div key={t.id} className="cell-stack">
+        <p>{t.warehouse_code ? warehouseName(t) : l("仓库待核","Warehouse to verify")} · {status(t.state,l)} · {t.id}</p>
+        {t.warehouse_id && <Form idempotent disabled={refreshing}
+          label={l("登记为原仓派工","Register dispatch at existing warehouse")}
+          run={async (_form,key) => {
+            await save("/staff/dispatch/work-items",{
+              warehouse_id:t.warehouse_id,task_domain:"inspection",source_entity_id:t.id,inspection_task_id:t.id,
+              required_role:"inspector",priority:t.priority,...(t.required_skill_code ? {required_skill_code:t.required_skill_code} : {}),
+            },key);
+            setMessage(l("已登记，保留原质检员。请前往班次交接，由接手人核验并接班。","Dispatch registered with the original inspector. Use Shift Handover for the incoming operator’s verification and acceptance."));
+            reload();
+          }}>
+          <p>{l("登记不更换质检员，也不会归档员工。","Registration does not reassign the inspector or archive the employee.")}</p>
+        </Form>}
+      </div>)}
       <Link href="/wh/shift-handover">{l("核对班次交接","Review Shift Handover")}</Link>
     </Panel>}
     {work.length > 0 && <Panel title={l("未完成的调度任务","Open dispatch tasks")} badge={<Link href="/wh/shift-handover">{l("班次交接","Shift Handover")}</Link>}>

@@ -854,7 +854,7 @@ export async function getStaffDetail(db: Pick<DB, "query">, actor: Actor, userId
        left join users u on u.id=th.to_user_id
       where ${liveWorkWhere} order by d.sla_due_at nulls last,d.id`, [userId])).rows;
   const unlinked_inspections = (await db.query(
-    `select t.id,t.state,w.id as warehouse_id,w.name_zh,w.name_en,w.warehouse_code
+    `select t.id,t.state,t.priority,t.required_skill_code,w.id as warehouse_id,w.name_zh,w.name_en,w.warehouse_code
        from inspection_tasks t ${inspectionWarehouseJoin()}
        left join warehouses w on w.id=task_scope.warehouse_id and not task_scope.conflicting
       where ${unlinkedInspectionsWhere} order by t.id`,[userId])).rows;
