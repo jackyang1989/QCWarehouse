@@ -556,6 +556,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.REPORT_RELEASE_UNDER_REVISION", "Sharing is temporarily paused while this report release is under post-publish correction review.", "该版质检报告正在发布后纠偏复核中，线上分享功能已暂时冻结。"),
   entry("error.REINSPECTION_BLOCKED_OUTBOUND", "Physical re-inspection is blocked because all commissioned items have already left warehouse custody.", "涉事样品已全部出库离开本仓托管，无法在仓内执行物理复检。"),
   entry("error.BENCHMARK_FROZEN_BY_CORRECTION", "This golden sample benchmark is frozen while an open report correction is under review.", "该标杆件基准当前处于质检报告纠偏冻结状态，暂不可调出用于横向比对。"),
+  entry("error.PREPAID_LABEL_REVIEW_REQUIRED", "Recheck the seller’s prepaid label, tracking number, carton, delivery address and expiry date before release.", "放货前，请重新核对卖家预付面单、运单号、箱件、收件地址和有效期。"),
   entry("error.DISPATCH_CHANNEL_DISABLED", "This outbound dispatch channel is currently disabled for the selected warehouse.", "所选仓库当前未开启该出库寄送方式，暂无法受理此类发运申请。"),
   entry("error.CROSS_ORG_CONSOLIDATION_FORBIDDEN", "Items from different customer accounts cannot be consolidated or dispatched together.", "不同客户名下的实物严禁跨客户合并装箱发运。"),
   entry("error.ITEM_ALREADY_LOCKED_FOR_DISPATCH", "One or more selected items are already locked in another active dispatch batch or carton.", "所选实物中存在已被其他出库单或包裹锁定的项目，不可重复拣货出库。"),
