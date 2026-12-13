@@ -8,6 +8,7 @@ import { activeReinspectionSql, requireReinspectionOperator } from "./report-rei
 import { inspectionTaskWarehouse } from "./inspection-queue";
 import { dispatchNoteSql } from "./quarantine-binding";
 import { assertItemsOutsideQuarantine } from "./storage";
+import { hydratePaidTask } from "./paid-scope-recovery";
 import {
   completeOpenTaskLaborEvents,
   openHandoverTaskLaborEvent,
@@ -442,12 +443,19 @@ async function assertInspectionTaskGatesOpen(
     group_id: string | null;
     order_id: string;
     order_state: string;
+    order_line_id:string;
+    line_attributes:Record<string,unknown>;
+    compiled_modules:string[]|null;
+    commerce_cart_id:string|null;
+    commercial_snapshot:Record<string,unknown>|null;
+    paid_at:Date|null;
     warehouse_id:string|null;
     reinspection_case_id:string|null;
     reinspection_active:boolean;
   }>(
     db,
     `select t.id, t.state, t.assignment_id, t.group_id, l.order_id, o.state as order_state,
+        t.order_line_id,t.compiled_modules,l.attributes as line_attributes,o.commerce_cart_id,o.commercial_snapshot,o.paid_at,
         t.warehouse_id,t.reinspection_case_id,
         case when t.reinspection_case_id is not null then ${activeReinspectionSql} else false end reinspection_active
      from inspection_tasks t
@@ -484,6 +492,10 @@ async function assertInspectionTaskGatesOpen(
     [task.order_id,task.reinspection_case_id],
   );
   guard(blocked.rowCount === 0, "ORDER_BLOCKED", "Order has unresolved blocks and cannot be dispatched.", 409);
+
+  // A compiled task may exist solely to review the original paid scope. It
+  // must not gain an assignee, execution generation or lease by another entry.
+  await hydratePaidTask(db,task,true);
 
   if(task.reinspection_case_id && operatorId) await requireReinspectionOperator(db,task.id,operatorId);
   const itemIds = task.group_id
@@ -1570,6 +1582,18 @@ export async function submitEvidenceWithLease(
     input.execution_generation === wi.execution_generation;
 
   if (isCurrentActive) {
+    if (wi.inspection_task_id) {
+      // A previously valid lease is not evidence that its purchase decision
+      // survived a later withdrawal or revocation. Check only paid scope
+      // here; the established stale-lease quarantine path remains unchanged.
+      const scope = await one<Record<string,unknown>>(db,
+        `select t.order_line_id,t.compiled_modules,l.attributes as line_attributes,
+                o.commerce_cart_id,o.commercial_snapshot,o.paid_at
+         from inspection_tasks t join order_lines l on l.id=t.order_line_id
+         join orders o on o.id=l.order_id and o.org_id=l.org_id
+         where t.id=$1 for update of t`, [wi.inspection_task_id]);
+      await hydratePaidTask(db,scope,true);
+    }
     return {
       accepted: true,
       quarantined: false,
