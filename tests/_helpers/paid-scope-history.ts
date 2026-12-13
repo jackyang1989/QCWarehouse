@@ -392,6 +392,12 @@ export async function exerciseArchivedVideo({newClient,customerB,tShirtId,admin,
       const detail=(await inspector.fetch(path)).body;
       assert.deepEqual(detail.line_attributes.paid_scope_blocked,["M10"]);
       assert.ok(!detail.line_attributes.commercial_videos);
+      assert.deepEqual(detail.commercial_video_slots,[]);
+      assert.deepEqual(detail.commercial_video_evidence,[]);
+      assert.ok(!("commercial_snapshot" in detail));
+      assert.deepEqual(original[0].commercial_snapshot.groups[0].commercial_videos,clips);
+      for(const hidden of [...notes,route.qualification_hashes[0]])
+        assert.ok(!JSON.stringify(detail).includes(hidden),"Unapproved purchase material in task detail");
       assert.equal((await inspector.fetch(path+"/start",{revision:detail.revision},"POST",409)).body.error.code,
         "PAID_SCOPE_EVIDENCE_REQUIRED");
       for (const row of [detail,...await Promise.all(["/staff/queue","/staff/desk"].map(async url=>
@@ -407,6 +413,16 @@ export async function exerciseArchivedVideo({newClient,customerB,tShirtId,admin,
     const before=async()=>(await pool.query(`SELECT id,state,assignee_id,compiled_modules,revision,compiled_batch_id
       FROM inspection_tasks WHERE order_line_id=$1 ORDER BY id`,[lineId])).rows;
     const held=await before();
+    if(kind==="intact") {
+      // Even a complete purchase is not a station-approved assignment.
+      const {body:detail}=await inspector.fetch("/staff/inspection-tasks/"+held[0].id);
+      assert.deepEqual(detail.commercial_video_slots,[]);
+      assert.deepEqual(detail.commercial_video_evidence,[]);
+      assert.ok(!("commercial_snapshot" in detail));
+      assert.ok(!detail.line_attributes.commercial_videos);
+      assert.deepEqual(original[0].attributes.commercial_videos,clips);
+      for(const hidden of [...notes,route.qualification_hashes[0]]) assert.ok(!JSON.stringify(detail).includes(hidden));
+    }
     const compile=(await admin.fetch(path,{},"POST",409)).body;
     assert.equal(compile.error.code,["contradiction","unallocated"].includes(kind)?
       "PAID_SCOPE_EVIDENCE_REQUIRED":"COMMERCIAL_VIDEO_STATION_REQUIRED",kind);

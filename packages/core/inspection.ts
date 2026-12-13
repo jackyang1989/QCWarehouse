@@ -1160,8 +1160,21 @@ export async function taskDetail(db:DB,actor:Actor,id:string) {
     : Array.isArray(measurementDiagram?.camera_preset_codes)&&measurementDiagram!.camera_preset_codes.length>0
       ? String(measurementDiagram!.camera_preset_codes[0])
       : null;
+  // The order-wide sale record can contain another sample's demonstrations
+  // or unverified recovery material. It is evidence for the server, not work
+  // instructions. Only the hydrated current assignment supplies video slots.
+  const visible={...t};
+  const sale=t.commercial_snapshot;
+  if(frozenModuleCoverage(t.line_attributes,"M10") || sale?.commercial_videos ||
+      (Array.isArray(sale?.groups) && sale.groups.some((g:Record<string,unknown>)=>g?.commercial_videos))) {
+    delete visible.commercial_snapshot;
+    if(t.line_attributes?.commercial_videos) {
+      visible.line_attributes={...t.line_attributes};
+      delete visible.line_attributes.commercial_videos;
+    }
+  }
   return {
-    ...t,
+    ...visible,
     ...queueAction(t,actor),
     tolerances,
     tolerance_mode:resolvedSpec?specEvaluationMode:toleranceMode,
