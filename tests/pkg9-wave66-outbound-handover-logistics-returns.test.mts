@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import sharp from "sharp";
+import "./pickup-custody-ui.test.mts";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -1706,11 +1707,17 @@ test("T66-5 (RBAC / SHP-04 / DB-55000): Unauthorized role/warehouse blocks, disa
   }
   const signed=await signatureUpload(packedPickup,scan);
   scan.evidence_ids=[signed.mediaId];
+  const receiptUrl="/media/"+signed.mediaId+"/url";
+  for(const viewer of [whAdmin1,whAdmin2,custA,other])await viewer.client.fetch(receiptUrl,undefined,"GET",404);
   const key=randomUUID(),okPickup=await whAdmin1.client.fetch(route,scan,"POST",200,key);
   assert.equal(okPickup.body.batch_state,"completed");
   assert.equal(okPickup.body.tracking_id,null);
   assert.equal(okPickup.body.carrier_code,null);
   assert.equal(okPickup.body.tracking_no,null);
+  await whAdmin1.client.fetch(receiptUrl);
+  await custA.client.fetch(receiptUrl);
+  await other.client.fetch(receiptUrl,undefined,"GET",404);
+  await whAdmin2.client.fetch(receiptUrl,undefined,"GET",404);
   assert.equal((await whAdmin1.client.fetch(route,scan,"POST",200,key)).body.shipment_id,okPickup.body.shipment_id);
   await assertCustomerPickupReceipt(custA.client,okPickup.body.shipment_id,oPick.orderId,"customer_self_pickup",other.client);
   await whAdmin1.client.fetch(route,scan,"POST",409);

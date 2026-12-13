@@ -651,6 +651,20 @@ export async function authorizeMediaRead(db: DB, actor: Actor, id: string) {
     }
   }
 
+  // A pickup upload is private staging, not yet a shipment attachment.
+  // Generic URL issuance and download both require the real signed handoff;
+  // the existing warehouse and customer checks below still apply afterwards.
+  if(m.kind==="dispatch") {
+    const pickup=(await db.query<{signed:boolean}>(`
+      SELECT EXISTS(SELECT FROM outbound_pickup_signatures sig
+        JOIN outbound_pickup_handoffs h ON h.pass_id=sig.pass_id AND h.carton_id=x.carton_id
+        JOIN outbound_carton_dispatches d ON d.pickup_pass_id=h.pass_id AND d.carton_id=h.carton_id
+          AND d.shipment_id=h.shipment_id AND d.org_id=$3 AND x.media_id=ANY(d.handover_evidence_media_ids)
+        WHERE sig.media_id=x.media_id AND sig.pass_id=x.pass_id AND h.shipment_id=$2) AS signed
+      FROM outbound_pickup_uploads x WHERE x.media_id=$1`,[id,m.shipment_id,m.org_id])).rows[0];
+    guard(!pickup || pickup.signed,"NOT_FOUND","Photo not found.",404);
+  }
+
   // An external shipping label is not an ordinary warehouse item label.
   // Enforce its active warehouse and payment hold even on direct media reads.
   if (m.shipment_id && ["label_photo", "dispatch"].includes(m.kind)) {
