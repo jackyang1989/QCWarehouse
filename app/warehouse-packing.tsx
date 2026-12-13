@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ErrorBlock, Panel, Table, Tag, request, stamp, upload, useLoad, type Row } from "./ui";
 
 import { useLocale } from "./locale-context";
@@ -18,6 +18,8 @@ function usePackingCopy(){
     if (job.handed_count > 0) return job.item_count ? tr("部分交接","Partially handed over") : tr("已交接","Handed over");
     if (job.batch_state === "paid" && !["cancelled","repack_required","superseded"].includes(job.status))
       return tr("待核放行","Check release");
+    if (job.status === "quoted_pending_payment" && job.exit_channel === "return_to_seller" && job.prepaid_label_info)
+      return tr("待核款项和面单","Check payment and label");
     const states: Record<string, string> = { pick_queued: tr("待拣货","Awaiting pick"), picking: tr("拣货中","Picking"), packing: tr("打包中","Packing"), quoted_pending_payment: tr("待付款","Awaiting payment"),
       repack_required: tr("待重新打包","Repack required"), cancelled: tr("已取消","Cancelled"), superseded: tr("已替换","Superseded") };
     return states[job.status] ?? (job.status==="weighed_ready_for_quote"?tr("已称重，待报价","Weighed, ready to quote"):job.status);
@@ -52,7 +54,6 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
   const [widthCm, setWidthCm] = useState("30");
   const [heightCm, setHeightCm] = useState("20");
   const [weighSource, setWeighSource] = useState<"electronic_scale" | "manual_verified">("manual_verified");
-  const [verifyNote, setVerifyNote] = useState("");
   const [repackReason, setRepackReason] = useState("");
   const [actionError, setActionError] = useState<string>("");
   const [actionMsg, setActionMsg] = useState<string>("");
@@ -63,6 +64,10 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
 
   const jobDetail = detail.data;
   const activeJob: Row | null = jobDetail?.job ?? null;
+  const dispatchNotes: string[] = !error && !detail.error && !detail.refreshing && activeJob?.id === selectedId &&
+    Array.isArray(jobDetail?.customer_dispatch_notes)
+    ? jobDetail.customer_dispatch_notes.filter((note: unknown) => typeof note === "string" && note.trim().length > 0)
+    : [];
   const pickList: Row[] = jobDetail?.pick_list ?? [];
   const cartons: Row[] = jobDetail?.cartons ?? [];
   const shipments: Row[] = jobDetail?.shipments ?? [];
@@ -118,7 +123,10 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
             <Tag key="st" tone={j.returned_count || j.status === "repack_required" ? "red" : j.handed_count ? "green" : "yellow"}>{packingProgress(j)}</Tag>,
             `v${j.revision}`,
             stamp(j.created_at),
-            <button key="op" type="button" className="button sm" onClick={() => { setSelectedId(String(j.id)); setScanCode(""); setActualWeightG(""); setVerifyNote(""); setRepackReason(""); setActionMsg(""); setActionError(""); }}>{tr("查看详情","View details")}</button>,
+            <button key="op" type="button" className="button sm" onClick={() => {
+              if (selectedId === j.id) detail.reload();
+              setSelectedId(String(j.id)); setScanCode(""); setActualWeightG(""); setRepackReason(""); setActionMsg(""); setActionError("");
+            }}>{tr("查看详情","View details")}</button>,
           ])}
           empty={tr("当前暂无待处理的拣货合箱任务。","No active pick or pack jobs.")}
         />
@@ -131,46 +139,20 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
             <Link className="button sm" href={"/wh/dispatch-desk?job="+encodeURIComponent(activeJob.job_code)}>{tr("核对放行、登记面单与逐箱交接 →","Check release, register labels and hand over cartons →")}</Link>
           </div>
 
+          {dispatchNotes.length > 0 && <section className="notice">
+            <h3>{tr("客户发运备注","Customer dispatch notes")}</h3>
+            <p className="small muted">{tr("仅供参考，不是付款凭证、放行授权或内部作业指令。","For reference only. These notes are not proof of payment, release authorization or staff instructions.")}</p>
+            <ul translate="no" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+              {dispatchNotes.map((note, index) => <li key={index} dir="auto">{note}</li>)}
+            </ul>
+          </section>}
+
           {activeJob.exit_channel === "return_to_seller" && activeJob.prepaid_label_info?.waybill_no && (
-            <div className="panel" style={{ marginBottom: 12, padding: 12 }}>
-              <p className="small">
-                <strong>{tr("卖家预付面单：","Seller prepaid label: ")}</strong>{activeJob.prepaid_label_info.carrier_code} / <span className="code">{activeJob.prepaid_label_info.waybill_no}</span>
-                {" · "}{tr("核验状态：","Verification: ")}<Tag tone={activeJob.prepaid_label_info.verified ? "green" : "yellow"}>{activeJob.prepaid_label_info.verified ? tr("已核验","Verified") : tr("待员工核验","Awaiting verification")}</Tag>
-              </p>
-              {canOperate && !activeJob.prepaid_label_info.verified && !["cancelled", "superseded", "quoted_pending_payment"].includes(String(activeJob.status)) && (
-                <div className="form inline-form" style={{ marginTop: 8 }}>
-                  <input
-                    value={verifyNote}
-                    onChange={(e) => setVerifyNote(e.target.value)}
-                    placeholder={tr("核验备注（如：已比对卖家面单二维码）","Verification note, e.g. seller QR code matched")}
-                  />
-                  <button
-                    type="button"
-                    className="button sm primary"
-                    onClick={() =>
-                      runAction(
-                        () => request(`/staff/packing/jobs/${selectedId}/verify-prepaid-label`, "POST", { verified: true, note: verifyNote || undefined }),
-                        tr("已核验卖家预付面单。","Seller prepaid label verified."),
-                      )
-                    }
-                  >
-                    {tr("确认预付面单有效","Approve prepaid label")}
-                  </button>
-                  <button
-                    type="button"
-                    className="button sm"
-                    onClick={() =>
-                      runAction(
-                        () => request(`/staff/packing/jobs/${selectedId}/verify-prepaid-label`, "POST", { verified: false, note: verifyNote || tr("面单不可用","Invalid shipping label") }),
-                        tr("已驳回卖家预付面单。","Seller prepaid label rejected."),
-                      )
-                    }
-                  >
-                    {tr("驳回面单","Reject label")}
-                  </button>
-                </div>
-              )}
-            </div>
+            detail.error || activeJob.id !== selectedId
+              ? <ErrorBlock error={tr("面单状态暂不可用，请重新查看任务详情。","Label status unavailable. Reopen job details.")} />
+              : <SellerLabelReview key={activeJob.id + ":" + activeJob.revision + ":" + activeJob.prepaid_label_info.waybill_no} job={activeJob} cartons={cartons}
+                  quote={activeQuote} review={detail.refreshing ? null : jobDetail?.prepaid_label_review}
+                  canOperate={canOperate && !error} refresh={detail.reload} runAction={runAction} />
           )}
 
           {canOperate && !["cancelled", "superseded", "quoted_pending_payment"].includes(String(activeJob.status)) && (
@@ -381,6 +363,125 @@ export function WarehousePackingDesk({ actor }: { actor?: Row }) {
       )}
     </>
   );
+}
+
+// The server binds a review to the current carton, destination and seller deadline.
+// The browser can retire a stale decision, never create or extend one from a quote.
+function SellerLabelReview({ job, cartons, quote, review, canOperate, refresh, runAction }: {
+  job: Row; cartons: Row[]; quote: Row | null; review?: Row | null; canOperate: boolean;
+  refresh: () => void; runAction: (fn: () => Promise<void>, message: string) => Promise<void>;
+}) {
+  const { tr } = usePackingCopy();
+  const info = job.prepaid_label_info;
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [staleAt, setStaleAt] = useState<string>();
+  const expires = useRef<number | null>(null);
+  const deadline = info.return_deadline_at;
+  const checkedAt = review?.checked_at;
+  const deadlineMs = typeof deadline === "string" && /(Z|[+-]\d\d:?\d\d)$/.test(deadline) ? Date.parse(deadline) : NaN;
+  const checked = typeof checkedAt === "string" && /(Z|[+-]\d\d:?\d\d)$/.test(checkedAt) ? Date.parse(checkedAt) : NaN;
+  const remaining = deadlineMs - checked;
+  const state = review?.state;
+  const quoted = job.status === "quoted_pending_payment";
+  const active = cartons.filter(c => c.status !== "voided");
+  const carton = active.length === 1 && active[0].status === "sealed" && active[0].job_id === job.id &&
+    job.org_id && job.dispatch_batch_id && active[0].batch_id === job.dispatch_batch_id && active[0].org_id === job.org_id ? active[0] : null;
+  const currentQuote = quote && job.active_quote_version_id && quote.id === job.active_quote_version_id && quote.batch_id === job.dispatch_batch_id;
+  const closed = state === "closed" || ["cancelled", "superseded"].includes(job.status);
+  const current = !closed && checkedAt !== staleAt && remaining > 0 && !!carton;
+  const paidReview = current && state === "reverify_paid" && quoted && !!currentQuote;
+  const verified = current && state === "verified" && (!quoted || !!currentQuote);
+  const canVerify = canOperate && current && review?.can_verify === true && (paidReview || (!quoted && state === "review_required"));
+  const canReject = canOperate && current && review?.can_reject === true && !quoted && (state === "review_required" || verified);
+
+  // A quote timeout only triggers another server read. It never invalidates payment.
+  const untilQuote = quoted && currentQuote ? Date.parse(quote?.expires_at) - checked : NaN;
+  const nextCheck = untilQuote > 0 ? Math.min(remaining, untilQuote) : remaining;
+  useEffect(() => {
+    if (!checkedAt || !(nextCheck > 0) || closed || state === "seller_expired") return;
+    expires.current = performance.now() + nextCheck;
+    const timer = setTimeout(() => {
+      setStaleAt(checkedAt);
+      refresh();
+    }, Math.min(nextCheck, 2_147_483_647));
+    return () => { clearTimeout(timer); expires.current = null; };
+  }, [checkedAt, nextCheck, closed, state, refresh]);
+
+  function statusText() {
+    if (closed) return tr("本任务已关闭","Job closed");
+    if (state === "seller_expired") return tr("卖家退货期限已过","Seller return deadline passed");
+    if (state === "missing_deadline" || !Number.isFinite(deadlineMs)) return tr("缺少有效卖家退货期限","Valid seller deadline required");
+    const unknown = tr("面单资格待确认","Label status not confirmed");
+    if (checkedAt === staleAt || !(remaining > 0)) return unknown;
+    if (state === "not_releasable") return tr("当前不满足面单核验条件","Label review unavailable");
+    if (state === "awaiting_seal" || !carton) return tr("待核对同批封箱、实物与退货地址","Check the sealed carton, items and return address for this batch");
+    if (verified) return tr("面单已核验","Label verified");
+    if (paidReview) return tr("款项已结清，待复核面单","Settled · label recheck required");
+    if (state !== "review_required" || quoted) return unknown;
+    if (info.status === "rejected_by_staff") return tr("面单已驳回","Label rejected");
+    if (info.status === "reverification_required" || info.verified === true) return tr("面单待重新核验","Label recheck required");
+    return tr("待员工核验","Awaiting staff verification");
+  }
+
+  const validNote = note.trim().length >= 2 && note.length <= 500;
+  async function decide(approve: boolean) {
+    if (busy || !validNote || !(approve ? canVerify : canReject)) return;
+    if (expires.current === null || performance.now() >= expires.current) {
+      setStaleAt(checkedAt);
+      refresh();
+      return;
+    }
+    setBusy(true);
+    try {
+      await runAction(async () => {
+        try {
+          const result = await request("/staff/packing/jobs/" + job.id + "/verify-prepaid-label", "POST", { verified: approve, note: note.trim() });
+          if (result.job?.id !== job.id || (approve ? result.prepaid_label_review?.state !== "verified"
+            : result.job.prepaid_label_info?.status !== "rejected_by_staff")) {
+            throw new Error(tr("未确认本次面单核验结果，请核对最新记录。","Label decision not confirmed. Check the latest record."));
+          }
+          setNote("");
+        } catch (error) {
+          refresh();
+          const code = error instanceof Error && "code" in error ? error.code : undefined;
+          if (code === "NETWORK_ERROR") throw new Error(tr("连接中断，请先重新查看面单核验结果，避免重复提交。","Connection lost. Reopen the job and check the label before resubmitting."));
+          if (code === "RETURN_DEADLINE_EXPIRED") throw new Error(tr("卖家退货期限已过，请重新取得卖家授权。","Seller return deadline passed. Obtain fresh seller authorization."));
+          if (code === "PREPAID_LABEL_REVIEW_REQUIRED") throw new Error(tr("请重新核对当前面单、封箱、地址及卖家期限。","Recheck the current label, sealed carton, address and seller deadline."));
+          throw error;
+        }
+      }, "");
+    } finally { setBusy(false); }
+  }
+
+  return <section className="panel" style={{ marginBottom: 12, padding: 12, overflowWrap: "anywhere" }}>
+    <p className="small">
+      <strong>{tr("卖家预付面单：","Seller prepaid label: ")}</strong>{info.carrier_code} / <span className="code">{info.waybill_no}</span>
+      {carton && <> · {tr("本批已封箱：","Sealed carton in this batch: ")}<span className="code">{carton.carton_no}</span></>}
+    </p>
+    <p className="small">{tr("卖家退货期限：","Seller return deadline: ")}
+      {Number.isFinite(deadlineMs) ? <time dateTime={deadline}>{deadline.replace("T", " ").replace(/Z$/, " UTC")}</time> : "—"}
+    </p>
+    <p className="small" role="status">
+      <strong>{statusText()}</strong>{" · "}{tr("面单核验不等于放行。","Label verification does not release stock.")}
+    </p>
+    {paidReview && <p className="small">{tr("仅复核原面单，保留已有付款或合法免付，不重复收费。","Recheck the original label only. The payment or waiver stands. No new charge.")}</p>}
+    {(canVerify || canReject) && <>
+      <p className="small muted">{tr("请核对实际面单、本批封箱、退货地址及卖家期限，并填写核验依据或驳回原因。","Check the actual label, sealed carton, return address and seller deadline. Record the evidence or reason for rejection.")}</p>
+      <div className="form inline-form">
+        <label>{tr("核验备注","Verification note")}
+          <input value={note} onChange={e => setNote(e.target.value)} disabled={busy} required minLength={2} maxLength={500}
+            placeholder={tr("2–500 字","2–500 characters")} />
+        </label>
+        {canVerify && <button type="button" className="button sm primary" disabled={busy || !validNote} onClick={() => decide(true)}>
+          {paidReview || info.status === "reverification_required" || info.verified === true ? tr("重新核验面单","Reverify label") : tr("确认预付面单有效","Approve prepaid label")}
+        </button>}
+        {canReject && <button type="button" className="button sm" disabled={busy || !validNote} onClick={() => decide(false)}>
+          {tr("驳回面单","Reject label")}
+        </button>}
+      </div>
+    </>}
+  </section>;
 }
 
 export function ReturnIntake({ warehouseId, shipments, receipts, runAction }: {
