@@ -6,6 +6,7 @@ import { ScopeReview } from "./scope-review";
 import { OrderReportReview, ReportShares } from "./report-sharing";
 import { RecentUpdates } from "./notifications";
 import { useLocale } from "./i18n-client";
+import { storageClockDisplay } from "./storage-clock-display";
 import { formatCurrencyFact, localizeErrorCode, t } from "../packages/core/i18n/messages";
 import { ParcelOwnershipReviews } from "./ticket-desk";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -142,34 +143,53 @@ export function HowItWorks() {
 }
 function OrderOrdinaryStoragePanel({orderNo}:{orderNo:string}) {
   const stamp=useWorkspaceStamp();
-  const {data,error}=useLoad(`/orders/${encodeURIComponent(orderNo)}/storage`);
+  const {locale}=useLocale();
+  const {copy,pending,review,clock,money}=storageClockDisplay(locale);
+  const result=useLoad(`/orders/${encodeURIComponent(orderNo)}/storage`);
+  const error=result.error||(result.denied?copy("无法读取仓储记录。","Storage records are unavailable."):"");
+  const data=error||result.refreshing?undefined:result.data;
   const items:Row[]=data?.items??[];
+  const reviews:Row[]=data?.pending_reviews??[];
+  const currency=items[0]?.currency;
+  const singleCurrency=currency&&items.every(it=>it.currency===currency);
   return <Panel
-    title="Ordinary Storage & Free Custody Clock (PAGE-C13)"
-    subtitle="Free days start only when your official QA-approved report is published. Platform delays never reduce free days."
+    title={copy("普通仓储与费用","Ordinary storage and fees")}
+    subtitle={copy("报告后免费期从正式报告发布且可查看时起算。平台延误不占用免费期。",
+      "Post-report free storage starts once the approved report is published and accessible. Platform delays do not count against it.")}
   >
     {error&&<ErrorBlock error={error}/>}
-    {!data&&!error&&<p role="status">Loading ordinary storage clocks…</p>}
-    {data&&data.pending_reviews?.length>0&&<div className="notice" role="status">
-      <strong>Storage terms under review</strong>
-      <ul>{data.pending_reviews.map((r:Row)=><li key={r.item_code}>{r.item_code}: {r.reason==="rate_unverified"
-        ? "Your agreed free period is preserved. No rate will be applied while pricing is under review."
-        : "We’re checking the original agreement. No new storage period or fees have started."}</li>)}</ul>
+    {!data&&!error&&<p role="status">{copy("正在加载仓储记录…","Loading storage records…")}</p>}
+    {reviews.length>0&&<div className="notice" role="status">
+      <strong>{copy("仓储记录待核对","Storage records under review")}</strong>
+      <ul>{reviews.map((r,index)=><li key={`${r.item_code}-${r.reason}-${index}`}>{r.item_code}: {review(r.reason)}</li>)}</ul>
     </div>}
+    {data&&items.length>0&&<p>
+      <strong>{copy("未结金额合计","Total outstanding")}: </strong>
+      {singleCurrency ? money(data.total_outstanding_cents,currency) : copy("待核对，请按原币种查看各项金额。","Under review. See each entry in its original currency.")}
+    </p>}
     {data&&<Table
-      headers={["Item","Clock Kind","Status","Locked Policy","Free Until","Remaining Days","Daily Rate","Accrued / Outstanding"]}
-      rows={items.map((it:Row)=>[
-        <span key="c" className="code">{it.item_code}</span>,
-        String(it.clock_kind),
-        <Tag key="s" tone={it.status==="overdue_accruing"?"red":it.status==="paused_platform"?"yellow":"green"}>{it.status}</Tag>,
-        `${it.locked_policy_version} (${it.free_window_days}d · ${it.policy_timezone})`,
-        stamp(it.free_until_at),
-        `${it.remaining_free_days} day(s)`,
-        it.billing_mode==="special_manual_quote" ? "Awaiting confirmed pricing" :
-          `${it.billing_mode??"—"} · ${it.currency==="CNY"?"¥":"$"}${(Number(it.daily_rate_cents??0)/100).toFixed(2)}/day`,
-        `$${(Number(it.accrued_gross_cents??0)/100).toFixed(2)} / $${(Number(it.outstanding_cents??0)/100).toFixed(2)}`,
-      ])}
-      empty="No post-report or customer-waiting ordinary storage clock has started for this order yet."
+      headers={[copy("实物","Item"),copy("阶段","Stage"),copy("状态","Status"),copy("原约定政策","Locked policy"),
+        copy("免费期截止","Free until"),copy("剩余免费天数","Free days left"),copy("日费率","Daily rate"),
+        copy("累计 / 减免 / 未结","Accrued / Waived / Outstanding")]}
+      rows={items.map(it=>{
+        const display=clock(it);
+        const windowDays=it.free_window_days==null?pending:it.free_window_days+copy(" 天","d");
+        return [
+          <span key="c" className="code">{it.item_code}</span>,
+          display.kind,
+          <Tag key="s" tone={display.tone}>{display.status}</Tag>,
+          display.waitingReview?pending:`${it.locked_policy_version??pending} (${windowDays} · ${it.policy_timezone??pending})`,
+          it.free_until_at?stamp(it.free_until_at):pending,
+          it.remaining_free_days??pending,
+          display.mode?`${display.mode} · ${display.rate(it.daily_rate_cents)}`:"—",
+          <span key="amounts">
+            {[it.accrued_gross_cents,it.waived_cents,it.outstanding_cents].map(cents=>money(cents,it.currency)).join(" / ")}
+            {it.last_accrued_cycle_end&&<small><br />{copy("累计至","Through")} {stamp(it.last_accrued_cycle_end)}</small>}
+          </span>,
+        ];
+      })}
+      empty={reviews.length?copy("请先核对以上仓储记录。","See the storage records under review above."):
+        copy("本订单暂无普通仓储计时记录。","No ordinary storage records for this order.")}
     />}
   </Panel>;
 }

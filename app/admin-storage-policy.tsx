@@ -2,11 +2,19 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { Action, ErrorBlock, Panel, Table, Tag, stamp, useLoad, request, type Row } from "./ui";
+import { Action, ErrorBlock, Panel, Table, Tag, stamp, useWorkspaceStamp, useLoad, request, type Row } from "./ui";
+import { useLocale } from "./locale-context";
+import { resolvePortalRoute } from "../packages/core/portal-routes";
+import { storageClockDisplay } from "./storage-clock-display";
 
 export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
   const { data: policyData, error: policyErr, reload: reloadPolicies } = useLoad("/staff/admin/storage-policy");
-  const { data: clockData, error: clockErr, reload: reloadClocks } = useLoad("/staff/storage/clocks");
+  const { locale } = useLocale();
+  const { copy, pending, review, clock, money } = storageClockDisplay(locale);
+  const clockStamp = useWorkspaceStamp();
+  const { data, error, denied, refreshing, reload: reloadClocks } = useLoad("/staff/storage/clocks");
+  const clockErr = error || (denied ? copy("无法读取仓储记录。", "Storage records are unavailable.") : "");
+  const clockData = clockErr || refreshing ? undefined : data;
   const [busy, setBusy] = useState(false);
 
   const versions: Row[] = policyData?.versions ?? [];
@@ -83,31 +91,41 @@ export function AdminStoragePolicyDesk({ actor }: { actor: Row }) {
         />
       </Panel>
 
-      {reviews.length > 0 && <Panel title={`历史订单保管承诺待核对（${reviews.length}）`}
-        subtitle="请对照建单时的已付合同和报价。未核清前不按现行政策补算。">
-        <Table headers={["订单", "实物", "待核内容", "操作"]} rows={reviews.map(r => [
-          r.order_public_no, r.item_code,
-          r.reason === "rate_unverified" ? "免租期已保留，费率待核" : "承诺缺失或冲突，未起算",
-          <Link key="order" href={`/admin/orders/${encodeURIComponent(r.order_public_no)}`}>核对原订单</Link>,
-        ])} empty="暂无待核对项" />
+      {reviews.length > 0 && <Panel title={`${copy("仓储记录待核对", "Storage records under review")} (${reviews.length})`}
+        subtitle={copy("请对照原协议和计费记录核实。不按现行政策追溯补算。", "Check the original agreement and entries. Do not apply current terms retroactively.")}>
+        <Table headers={[copy("订单", "Order"), copy("实物", "Item"), copy("待核内容", "Review needed"), copy("操作", "Action")]}
+          rows={reviews.map(r => {
+            const order = typeof r.order_public_no === "string" ? r.order_public_no.trim() : "";
+            const href = order && `/admin/orders/${encodeURIComponent(order)}`;
+            return [
+              order || "—", r.item_code, review(r.reason),
+              href && resolvePortalRoute(href)?.view === "staff-order" ? <Link key="order" href={href}>{copy("核对原订单", "Review order")}</Link> : "—",
+            ];
+          })} />
       </Panel>}
 
-      <Panel title={`Active Custody Storage Clocks (${clocks.length})`} subtitle="Live item custody clocks tracked independently of order status.">
+      <Panel title={copy("实物仓储计时", "Storage clocks") + (clockData ? ` (${clocks.length})` : "")}
+        subtitle={copy("各件仓储计时与订单状态分开记录。", "Each storage clock is tracked independently of the order status.")}>
         {clockErr && <ErrorBlock error={clockErr} />}
-        <Table
-          headers={["Item Code", "Kind", "Status", "Free Until", "Billing Unit", "Accrued", "Waived", "Outstanding"]}
-          rows={clocks.map((c: Row) => [
-            <span key="ic" className="code">{c.item_code}</span>,
-            String(c.clock_kind),
-            <Tag key="cs" tone={c.status === "overdue_accruing" ? "red" : c.status === "paused_platform" ? "yellow" : "blue"}>{c.status}</Tag>,
-            stamp(c.free_until_at),
-            `${c.billing_mode ?? "—"} (${c.tier_code ?? "—"})`,
-            `$${(Number(c.accrued_gross_cents ?? 0) / 100).toFixed(2)}`,
-            `$${(Number(c.waived_cents ?? 0) / 100).toFixed(2)}`,
-            `$${(Number(c.outstanding_cents ?? 0) / 100).toFixed(2)}`,
-          ])}
-          empty="No active storage custody clocks."
-        />
+        {!clockData && !clockErr && <p role="status">{copy("正在加载仓储记录…", "Loading storage records…")}</p>}
+        {clockData && <Table
+          headers={[copy("实物", "Item"), copy("阶段", "Stage"), copy("状态", "Status"), copy("免费期截止", "Free until"),
+            copy("计费方式 / 单价", "Basis / Unit rate"), copy("累计", "Accrued"), copy("减免", "Waived"), copy("未结", "Outstanding")]}
+          rows={clocks.map(c => {
+            const display = clock(c);
+            return [
+              <span key="ic" className="code">{c.item_code}</span>,
+              display.kind,
+              <Tag key="cs" tone={display.tone}>{display.status}</Tag>,
+              c.free_until_at ? clockStamp(c.free_until_at) : pending,
+              !display.mode ? "—" : <span key="basis">{display.mode}{c.tier_code && ` (${c.tier_code})`}<br />{display.rate(c.unit_rate_cents)}</span>,
+              money(c.accrued_gross_cents, c.currency),
+              money(c.waived_cents, c.currency),
+              money(c.outstanding_cents, c.currency),
+            ];
+          })}
+          empty={copy("暂无实物仓储计时记录。", "No storage clock records.")}
+        />}
       </Panel>
     </div>
   );
