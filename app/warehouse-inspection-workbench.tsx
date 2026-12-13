@@ -973,7 +973,7 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
             >
               <Field name="item_scan" label={say("扫描实物条码 (如 S39204)", "Scan item barcode (e.g. S39204)")} />
             </Form>
-            <div style={{ display: "grid", gap: 6, marginTop: 10 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 6, marginTop: 10 }}>
               {(Array.isArray(data.sibling_tasks) ? data.sibling_tasks : []).map((st: Row) => (
                 <Link
                   key={String(st.id)}
@@ -981,10 +981,11 @@ export function ThreeColumnInspectionWorkbench({ id, actor, onSwitchBlockedChang
                   onNavigate={guardSwitch}
                   className={st.id === id ? "button primary sm" : "button sm"}
                   aria-current={st.id===id?"page":undefined}
-                  style={st.original_inspection||st.reinspection_code
-                    ? {display:"grid",gridTemplateColumns:"minmax(0,1fr)",justifyItems:"start",textAlign:"left",
-                        overflowWrap:"anywhere",height:"auto",paddingBlock:9,whiteSpace:"normal",lineHeight:1.4,gap:3}
-                    : {justifyContent:"space-between",display:"flex",textAlign:"left"}}
+                  style={{
+                    display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 3,
+                    width: "100%", minWidth: 0, height: "auto", paddingBlock: 9,
+                    textAlign: "left", whiteSpace: "normal", overflowWrap: "anywhere", lineHeight: 1.4,
+                  }}
                 >
                   <span>
                     {(st.original_inspection||st.reinspection_code)&&<strong style={{display:"block"}}>
