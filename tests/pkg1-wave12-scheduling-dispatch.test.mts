@@ -784,6 +784,11 @@ test("TASK-184: shifts, skill-scoped assignment, task lease, handover keeping hi
   assert.equal((await pool.query("select 1 from dispatch_work_items where inspection_task_id=$1",[direct.taskId])).rowCount,0);
   const startedDirect=await inspector1.fetch(`/staff/inspection-tasks/${direct.taskId}/start`,{revision:direct.taskRevision});
   assert.equal(startedDirect.state,"IN_PROGRESS");
+  const wrongDomain = await admin.fetch("/staff/dispatch/work-items", {
+    warehouse_id:wh.id,task_domain:"qa_review",source_entity_id:`qa:${direct.taskId}`,inspection_task_id:direct.taskId,required_role:"reviewer",
+  },"POST",409);
+  assert.equal(wrongDomain.error.code,"INSPECTION_CUSTODY_DOMAIN_MISMATCH");
+  assert.equal((await pool.query("select 1 from dispatch_work_items where inspection_task_id=$1",[direct.taskId])).rowCount,0);
   const reattached = (await admin.fetch("/staff/dispatch/work-items", {
     warehouse_id:wh.id,task_domain:"inspection",source_entity_id:direct.taskId.toUpperCase(),inspection_task_id:direct.taskId,required_role:"inspector",
   },"POST",201)).work_item;
