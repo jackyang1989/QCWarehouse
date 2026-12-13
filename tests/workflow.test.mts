@@ -1020,7 +1020,7 @@ for link,bookmark in zip(destinations,r.outline):
   await c.fetch(path+"/dispositions",{...returnBody,return_info:{...returnIntent.return_info,deadline:"2000-01-01T00:00:00.000Z"}},"POST",409);
   const instruction=await c.fetch(path+"/dispositions",returnBody,"POST",201);
   const active=(await c.fetch(path)).items.find((item:{item_id:string})=>item.item_id===itemId).instruction;
-  assert.deepEqual(active,{id:instruction.id,action:"return_to_seller",state:"requested",awaiting_batch:true});
+  assert.deepEqual(active,{id:instruction.id,action:"return_to_seller",state:"requested",can_cancel:true,awaiting_batch:true});
   const {shipment,actual}=await shipOne(c,staff,desk.rates[0].id,instruction.id,itemId);
   assert.equal((await c.fetch("/shipments/"+shipment.shipment_id+"/tracking")).tracking_no,actual);
   assert.deepEqual((await c.fetch(path)).shipments.map((record:{tracking_norm:string})=>record.tracking_norm),[actual]);
