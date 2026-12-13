@@ -1148,8 +1148,12 @@ async function extras(req:Request,path:string,actor:Actor|null):Promise<Response
   }
   if(method==="POST" && path==="/staff/auth/login") {
     csrf(req,"origin_only");
-    const data=z.object({email:emailSchema,password:z.string().min(1).max(256),otp:z.string().regex(/^\d{6}$/)}).parse(await input(req));
-    const secret=await staffSignIn(data.email,data.password,data.otp);
+    const credentials={email:emailSchema,password:z.string().min(1).max(256)};
+    const data=z.union([
+      z.strictObject({...credentials,otp:z.string().regex(/^\d{6}$/)}),
+      z.strictObject({...credentials,recovery_code:z.string().trim().regex(/^[a-f0-9]{12}$/i)}),
+    ]).parse(await input(req));
+    const secret=await staffSignIn(data.email,data.password,"otp" in data?data.otp:{recovery_code:data.recovery_code});
     guard(secret,"LOGIN_FAILED","The staff credentials are invalid.",401);
     return json({state:"signed_in",kind:"staff"},200,[cookie("session",secret,43200),csrfCookie(csrfTokenFor(secret),43200),cookie("qcw_onboarding","",0),cookie("qcw_provider","",0)]);
   }

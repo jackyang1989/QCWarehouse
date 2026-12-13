@@ -515,35 +515,76 @@ export function passwordHash(password:string) {
   const salt=token();
   return salt+":"+scryptSync(password,salt,64).toString("hex");
 }
-export async function staffSignIn(email:string,password:string,otp:string) {
+export async function staffSignIn(email:string,password:string,factor:string|{recovery_code:string}) {
   return transaction(async db=>{
-    const key="staff:"+email.toLowerCase();
+    const address=email.toLowerCase();
+    const key="staff:"+address;
     await lock(db,key);
     const recent=await one<{n:number}>(db,"select count(*)::int n from account_security_events where kind=$1 and occurred_at>now()-interval '15 minutes'",[hash(key)]);
     guard(recent.n<8,"RATE_LIMITED","Too many sign-in attempts.",429);
-    const user=(await db.query(`select u.* from users u join user_emails e on e.user_id=u.id
-      where e.normalized_email=$1 and u.status='active' and exists(select 1 from staff_roles where user_id=u.id)`,[email])).rows[0];
-    const [salt,digest]=(user?.password_hash ?? "invalid:"+"0".repeat(128)).split(":");
-    const verified=timingSafeEqual(scryptSync(password,salt,64),Buffer.from(digest,"hex"));
-    let otpOK=false;
-    if (verified && user?.mfa_secret_enc && /^\d{6}$/.test(otp)) {
+    const prior=(await db.query<{id:string;password_hash:string|null;auth_version:number}>(`
+      select u.id,u.password_hash,u.auth_version from users u join user_emails e on e.user_id=u.id
+       where e.normalized_email=$1 and e.login_enabled and e.verified_at is not null and u.status='active'
+         and exists(select 1 from staff_roles r where r.user_id=u.id)`,[address])).rows[0];
+    const deny=async()=>{
+      // Commit failures under the same throttle for both methods. Never include
+      // submitted material or the reason for rejection in the response/audit.
+      await db.query("insert into account_security_events(user_id,kind,outcome,request_id) values($1,$2,'denied',$3)",[prior?.id??null,hash(key),uuid()]);
+      if(typeof factor!=="string") await audit(db,null,"staff_recovery_login_denied","users",prior?.id??null);
+      return null;
+    };
+    const stored=/^([^:]+):([0-9a-f]{128})$/i.exec(prior?.password_hash??"");
+    const verified=timingSafeEqual(scryptSync(password,stored?.[1]??"invalid",64),
+      stored?Buffer.from(stored[2],"hex"):Buffer.alloc(64));
+    if(!verified || !stored || !prior) return deny();
+
+    // Serialize with emergency disable and departure. A disable/restore or role
+    // change while verifying the password cannot revive an older login attempt.
+    await lock(db,"staff-execution:"+prior.id);
+    const user=(await db.query<{id:string;password_hash:string;mfa_secret_enc:string|null;roles:string[]}>(`
+      select u.id,u.password_hash,u.mfa_secret_enc,array(select r.role from staff_roles r where r.user_id=u.id) roles
+        from users u join user_emails e on e.user_id=u.id left join staff_profiles p on p.user_id=u.id
+       where u.id=$1 and u.auth_version=$2 and u.status='active' and e.normalized_email=$3
+         and e.login_enabled and e.verified_at is not null
+         and ((p.employment_status in ('active','on_leave') and p.account_security_status='active' and p.mfa_enrolled_at is not null)
+           or (p.user_id is null and not exists(select 1 from account_security_events x where x.user_id=u.id and x.kind='staff_offboarded')))
+       for no key update of u`,[prior.id,prior.auth_version,address])).rows[0];
+    if(!user?.roles.length || !user.mfa_secret_enc || user.password_hash!==prior.password_hash) return deny();
+
+    let accepted=false;
+    if(typeof factor!=="string") {
+      const normalized=factor.recovery_code.trim().toUpperCase();
+      if(!/^[A-F0-9]{12}$/.test(normalized)) return deny();
+      // A legacy role or a customer identity has no enrollment ledger. Take the
+      // profile only if available: stale invitation replay locks profile before
+      // user, so never wait in the opposite order. Match and consume atomically.
+      const removed=await db.query(`update staff_profiles
+         set recovery_code_hashes=array_remove(recovery_code_hashes,$2::text),updated_at=now()
+       where user_id=(select user_id from staff_profiles where user_id=$1 for no key update skip locked)
+         and lower(work_email)=$3 and employment_status in ('active','on_leave')
+         and account_security_status='active' and mfa_enrolled_at is not null
+         and $2::text=any(recovery_code_hashes)`,[user.id,hash(normalized),address]);
+      accepted=removed.rowCount===1;
+      if(accepted) {
+        await db.query(`insert into account_security_events(user_id,actor_id,kind,outcome,request_id)
+          values($1,$1,'staff_recovery_code_used','succeeded',$2)`,[user.id,uuid()]);
+        await audit(db,{id:user.id,kind:"staff",roles:user.roles,org:null},"staff_recovery_code_used","staff_profiles",user.id);
+      }
+    } else if(/^\d{6}$/.test(factor)) {
       const secret=unseal(Buffer.from(user.mfa_secret_enc,"base64url"));
       const counter=Math.floor(Date.now()/30000);
       for (const offset of [-1,0,1]) {
         const bytes=Buffer.alloc(8);bytes.writeBigUInt64BE(BigInt(counter+offset));
         const h=createHmac("sha1",Buffer.from(secret,"hex")).update(bytes).digest();
         const number=(h.readUInt32BE(h[19]&15)&0x7fffffff)%1000000;
-        if (String(number).padStart(6,"0")===otp) {
+        if (String(number).padStart(6,"0")===factor) {
           const used=await db.query("insert into idempotency_keys(scope,key,request_hash) values($1,$2,'totp') on conflict do nothing",["mfa:"+user.id,String(counter+offset)]);
-          otpOK=!!used.rowCount;
+          accepted=!!used.rowCount;
           break;
         }
       }
     }
-    if (!verified || !otpOK || !user) {
-      await db.query("insert into account_security_events(user_id,kind,outcome,request_id) values($1,$2,'denied',$3)",[user?.id??null,hash(key),uuid()]);
-      return null;
-    }
+    if(!accepted) return deny();
     return session(db,user.id,"staff",true);
   });
 }

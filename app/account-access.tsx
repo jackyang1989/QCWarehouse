@@ -29,6 +29,7 @@ function loginErrorZh(error:unknown) {
     case "NETWORK_ERROR":return "网络连接中断，请检查网络后重试。";
     case "INVALID_REQUEST":
     case "VALIDATION_FAILED":return "请检查填写的信息后重试。";
+    case "LOGIN_FAILED":return "登录邮箱、密码或验证码有误，请核对后重试。";
     case "STAFF_LOGIN_REQUIRED":return "请使用员工登录入口。";
     case "ACCOUNT_UNAVAILABLE":
     case "ACCOUNT_RESTRICTED":return "该账户暂时无法登录，请联系支持。";
@@ -62,12 +63,13 @@ export function Login({staff,methods,next,verify,oauth,locale="en-US"}:{
   const [challenge,setChallenge]=useState<Challenge>();
   const [email,setEmail]=useState("");
   const [demoBusy,setDemoBusy]=useState(false);
+  const [useRecovery,setUseRecovery]=useState(false);
   const [demoError,setDemoError]=useState("");
   const emailAvailable=methods.email||methods.demo;
   const internalCopy=staffLoginCopy(next);
 
   function showLoginError(error:unknown):never {
-    if(!zh) throw error;
+    if(!staff&&!zh) throw error;
     throw new RequestError(loginErrorZh(error),error instanceof RequestError?error.code:undefined,
       error instanceof RequestError?error.status:undefined);
   }
@@ -146,12 +148,21 @@ export function Login({staff,methods,next,verify,oauth,locale="en-US"}:{
       </div>
       {demoError&&<ErrorBlock error={demoError}/>}
     </div>}
-    {staff&&<Form label="密码与验证器登录" run={async f=>after(await request("/staff/auth/login","POST",{
-      email:text(f,"email"),password:String(f.get("password")??""),otp:text(f,"otp"),
-    }))}>
+    {staff&&<Form label={useRecovery?"密码与恢复码登录":"密码与验证器登录"} clearErrorKey={Number(useRecovery)}
+      run={async f=>after(await request("/staff/auth/login","POST",{
+        email:text(f,"email"),password:String(f.get("password")??""),
+        ...(useRecovery?{recovery_code:text(f,"recovery_code")}:{otp:text(f,"otp")}),
+      }).catch(showLoginError))}>
       <label>登录邮箱<input name="email" type="email" autoComplete="username" required/></label>
       <label>密码<input name="password" type="password" autoComplete="current-password" required/></label>
-      <label>验证器动态码<input name="otp" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" required/></label>
+      {useRecovery?<label key="recovery">一次性恢复码
+        <input name="recovery_code" type="password" autoComplete="one-time-code" spellCheck={false}
+          pattern="[A-Fa-f0-9]{12}" required aria-describedby="staff-code-help"/>
+        <small id="staff-code-help">输入激活时保存的一组 12 位恢复码。登录成功后，该码即失效。</small>
+      </label>:<label key="totp">验证器动态码<input name="otp" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" required/></label>}
+      <button type="button" onClick={()=>setUseRecovery(current=>!current)}>
+        {useRecovery?"改用验证器动态码":"无法使用验证器？改用一次性恢复码"}
+      </button>
     </Form>}
     {(!staff||methods.demo)&&<div className={staff?undefined:"email-sign-in"}>
       {!staff&&<h2>{zh?(verify?"验证您的邮箱":"使用邮箱登录"):(verify?"Verify your email":"Sign in with email")}</h2>}

@@ -98,6 +98,7 @@ async function loginLegacyOwner(client:Client,email:string) {
     [email,passwordHash(password),seal(secret).toString("base64url")]);
   assert.equal(initialized.rowCount,1);
   assert.equal((await client.fetch("/staff/auth/login",{email,password,otp:generateTotp(secret)})).kind,"staff");
+  return password;
 }
 
 async function createSuperAdmin(prefix: string) {
@@ -114,8 +115,8 @@ async function createSuperAdmin(prefix: string) {
     await db.query("insert into staff_roles(user_id,role) values($1,'super_admin')", [userId]);
   });
   const c = new Client();
-  await loginLegacyOwner(c,email);
-  return { client: c, userId, email };
+  const password=await loginLegacyOwner(c,email);
+  return { client: c, userId, email, password };
 }
 
 test("TASK-179 & TASK-180: staff invite/MFA/offboard lifecycle and dynamic RBAC with instant revocation", async () => {
@@ -1063,4 +1064,115 @@ test("T78-5: real direct inspection start blocks departure until dispatch regist
     r.paused_at && r.pause_reason===held.pause_reason && r.same_generation));
   assert.equal((await pool.query("select status from task_execution_leases where id=$1",[lease.lease.id])).rows[0].status,"paused");
   await admin.fetch(work+"/assign",{assignee_id:successor},"POST",409);
+});
+
+test("T78-6: invited staff can use a recovery code once with password, never after disable or departure",async()=>{
+  const {hash}=await import("../packages/core/common");
+  const legacy=await createSuperAdmin("recovery-fixture");
+  const admin=legacy.client, enrollee=new Client();
+  const email="staff-code-"+randomUUID()+"@qcw.test", password="W78-Recovery-"+randomUUID();
+  const employee=await admin.fetch("/staff/admin/employees",{
+    display_name:"Recovery employee",work_email:email,roles:["inspector"],
+  },"POST",201);
+  const token=employee.activation_token;
+  const setup=await enrollee.fetch("/staff/invitations/start-mfa",{token});
+  const activation=await enrollee.fetch("/staff/invitations/accept",{
+    token,password,totp_code:generateTotp(setup.totp_secret_hex,-30),
+  });
+  const codes:string[]=activation.recovery_codes_once;
+  assert.equal(codes.length,8);
+  const uid=employee.user_id;
+  const hashes=async()=>(await pool.query<{recovery_code_hashes:string[]}>(
+    "select recovery_code_hashes from staff_profiles where user_id=$1",[uid])).rows[0].recovery_code_hashes;
+  const initial=await hashes();
+  assert.equal(initial.length,8);
+  assert(codes.every(c=>initial.includes(hash(c))&&!initial.includes(c)));
+  // Use independent HTTP requests, never share a cookie jar between the contenders.
+  async function login(fields:Record<string,string>) {
+    const url="/staff/auth/login";
+    const res=await handle(new Request(origin+"/api/v1"+url,{
+      method:"POST",headers:{origin,"content-type":"application/json"},body:JSON.stringify({email,password,...fields}),
+    }),url);
+    const result=await res.json();
+    const cookie=res.headers.getSetCookie().find(s=>s.startsWith("session="))?.split(";")[0];
+    if(res.status!==200) assert(!cookie);
+    assert(!codes.some(c=>JSON.stringify(result).toUpperCase().includes(c)));
+    return {status:res.status,result,cookie};
+  }
+  async function checkSession(cookie:string|undefined,expected:number){
+    assert(cookie);
+    const path="/staff/me/effective-permissions";
+    const response=await handle(new Request(origin+"/api/v1"+path,{headers:{cookie}}),path);
+    assert.equal(response.status,expected);
+    if(expected===200) assert((await response.json()).permissions.includes("qc.execute"));
+  }
+  const code={recovery_code:codes[0]};
+  const wrong=await login({...code,password:password+"-incorrect"});
+  assert.equal(wrong.status,401);
+  assert.equal(wrong.result.error.code,"LOGIN_FAILED");
+  const denied=async(fields:Record<string,string>)=>{
+    const r=await login(fields);
+    assert.equal(r.status,401);
+    assert.deepEqual(r.result,wrong.result);
+  };
+  await denied({email:"unknown-"+randomUUID()+"@qcw.test",...code});
+  await denied({email:legacy.email,password:legacy.password,...code});
+  let invalid="000000000000";
+  while(codes.includes(invalid)) invalid=randomBytes(6).toString("hex").toUpperCase();
+  await denied({recovery_code:invalid});
+  assert.equal((await login({})).status,422);
+  assert.equal((await login({...code,otp:generateTotp(setup.totp_secret_hex)})).status,422);
+  assert.deepEqual(await hashes(),initial);
+  const attempts=await Promise.all([login(code),login({email:email.toUpperCase(),recovery_code:codes[0].toLowerCase()})]);
+  assert.deepEqual(attempts.map(a=>a.status).sort(),[200,401]);
+  assert.deepEqual(attempts.find(a=>a.status===401)?.result,wrong.result);
+  const winner=attempts.find(a=>a.status===200)!;
+  assert.deepEqual(winner.result,{state:"signed_in",kind:"staff"});
+  await checkSession(winner.cookie,200);
+  await denied(code);
+  assert.deepEqual(await hashes(),initial.filter(h=>h!==hash(codes[0])));
+  assert.equal((await pool.query(`select 1 from sessions where user_id=$1 and kind='staff'
+    and mfa_at is not null and revoked_at is null`,[uid])).rowCount,1);
+  const totp=await login({otp:generateTotp(setup.totp_secret_hex)});
+  assert.equal(totp.status,200);
+  await checkSession(totp.cookie,200);
+  const status=(status:"disabled"|"active")=>admin.fetch("/staff/users/"+uid+"/status",{
+    status,reason:"Isolated access revocation and reactivation",
+  });
+  // Either legal linearization must invalidate *every* original session.
+  const [concurrent]=await Promise.all([login({recovery_code:codes[1]}),status("disabled")]);
+  assert([200,401].includes(concurrent.status));
+  if(concurrent.status===401) assert.deepEqual(concurrent.result,wrong.result);
+  const used=1+Number(concurrent.status===200);
+  assert.deepEqual(await hashes(),initial.slice(used));
+  await denied({recovery_code:codes[2]});
+  assert.deepEqual(await hashes(),initial.slice(used));
+  await status("active");
+  for(const prior of [winner,totp,concurrent]) if(prior.status===200) await checkSession(prior.cookie,401);
+  const restored=await login({recovery_code:codes[2]});
+  assert.equal(restored.status,200);
+  await checkSession(restored.cookie,200);
+  const path="/staff/admin/employees/"+uid;
+  await admin.fetch(path+"/offboard",{reason:"Archive recovery fixture"});
+  await checkSession(restored.cookie,401);
+  await denied({recovery_code:codes[3]});
+  assert.deepEqual(await hashes(),[]);
+  for(const sql of [
+    "select 1 from account_security_events where user_id=$1 and kind='staff_recovery_code_used' and outcome='succeeded'",
+    "select 1 from audit_events where entity_id=$1 and actor_id=$1 and action='staff_recovery_code_used'",
+  ]) assert.equal((await pool.query(sql,[uid])).rowCount,used+1);
+  const traces=await pool.query(`select to_jsonb(a)::text as record from audit_events a where a.entity_id=$1 or a.actor_id=$1
+    union all select to_jsonb(e)::text from account_security_events e where e.user_id=$1
+    union all select to_jsonb(s)::text from sessions s where s.user_id=$1
+    union all select to_jsonb(n)::text from notifications n where n.user_id=$1
+    union all select to_jsonb(k)::text from idempotency_keys k`,[uid]);
+  const retained=JSON.stringify([traces.rows,await admin.fetch(path)]).toUpperCase();
+  for(const value of [...codes,...initial,password,setup.totp_secret_hex]) assert(!retained.includes(value.toUpperCase()));
+  // Deterministically model the same 15-minute denial window with synthetic
+  // history; neither second-factor route may obtain another attempt.
+  const limited="throttle-"+randomUUID()+"@qcw.test";
+  await pool.query(`insert into account_security_events(kind,outcome,request_id)
+    select $1,'denied',gen_random_uuid() from generate_series(1,8)`,[hash("staff:"+limited)]);
+  assert.equal((await login({email:limited,...code})).status,429);
+  assert.equal((await login({email:limited,otp:"000000"})).status,429);
 });
