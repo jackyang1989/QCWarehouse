@@ -24,6 +24,7 @@ import { maskEmail } from "./email";
 import { submitEmail } from "./email-transport";
 import { emailSettings } from "./integrations";
 import { resolveCurrentEffectiveVersion } from "./pricing-engine";
+import { requireClearedManualQuotePredecessor } from "./manual-quote-conversion-state";
 
 const INQUIRY_VERIFY_TTL_MINUTES = 15;
 const INQUIRY_RATE_LIMIT_PER_HOUR = 5;
@@ -1361,6 +1362,8 @@ export async function approveAndSendStructuredManualQuote(
   }>(db, "select id, public_no, status, contact_email_encrypted, contact_email_masked, locale from inquiry_requests where id = $1 for update", [cur.inquiry_id]);
 
   guard(inquiry.status !== "closed" && inquiry.status !== "converted", "INQUIRY_CLOSED", "Cannot send quote for a closed or converted inquiry.", 409);
+  // The locked inquiry serializes this check with conversion across quote versions.
+  await requireClearedManualQuotePredecessor(db, cur.inquiry_id);
 
   // Supersede any existing active 'sent' quote on the same inquiry (guarantees only 1 active sent quote)
   const supersededRows = (

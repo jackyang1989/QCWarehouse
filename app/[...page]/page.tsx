@@ -112,7 +112,10 @@ export default async function Page({params,searchParams}:{params:Promise<{page:s
   const surface=route.area==="public"?"public":route.area==="customer"?"customer":"staff";
   const initialLocale=resolveAccountLocalePreferences({
     surface,
-    explicitRouteLocale:route.area==="public"?resolveLocalizedPublicPath(path).locale:null,
+    // Signed manual quote URLs intentionally have no language alias. Respect the
+    // in-place language choice without changing, redirecting or copying the token.
+    explicitRouteLocale:route.area==="public"&&route.view!=="public-manual-quote"
+      ? resolveLocalizedPublicPath(path).locale : null,
     manualPreference:jar.get("qcw_locale")?.value??null,
     accountUiLocale:acctPrefs?.account_saved.ui_locale??null,
     accountNotificationLocale:acctPrefs?.account_saved.notification_locale??null,

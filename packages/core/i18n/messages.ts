@@ -341,6 +341,7 @@ export const FIXED_I18N_RESOURCES: readonly FixedResourceEntry[] = [
   entry("error.QUOTE_SUPERSEDED", "This manual quote version has been replaced by a newer revision. Open the latest quote version to continue.", "该报价版本已被运营团队发布的更新版本替代，请查看最新有效版本。"),
   entry("error.QUOTE_DECLINED", "This manual quote was already declined and cannot be converted into an order.", "该人工报价已被拒绝，无法继续转为正式订单。"),
   entry("error.QUOTE_WITHDRAWN", "This manual quote was withdrawn by the operations team.", "该人工报价已被运营团队撤回，不再有效。"),
+  entry("error.MANUAL_QUOTE_PREVIOUS_ORDER_UNRESOLVED", "The earlier order must be cancelled and its payment status verified before a replacement quote can proceed.", "须先取消原订单并核清其付款状态，才能继续替换报价。"),
   entry("error.QUOTE_VERSION_MISMATCH", "The active manual quote version changed while you were reviewing it. Refresh and confirm the latest version.", "人工报价版本已更新，请刷新并确认最新报价版本后再提交。"),
   entry("error.EXISTING_CART_CHOICE_REQUIRED", "Choose whether to keep your existing draft cart separate or clear it before claiming this manual quote.", "检测到您存在待结算购物车草稿，请明确选择“保留并单独建单”或“清空旧草稿后建单”。"),
   entry("error.MANUAL_QUOTE_CURRENCY_UNSUPPORTED", "Only USD manual quotes are enabled for direct online payment conversion.", "当前仅支持美元（USD）人工报价在线转单支付，其他币种请联系客服线下/专项处理。"),

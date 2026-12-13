@@ -270,7 +270,10 @@ export function CustomerManualQuotesDesk() {
                 ? (zh ? "暂时停止接收新委托。已有订单不受影响，请稍后重试。" : "New orders are paused. Existing orders are unaffected. Please try again later.")
                 : activeQuote.acceptance_block === "ACCOUNT_SERVICE_RESTRICTED"
                   ? (zh ? "当前账户暂不能创建新委托。请联系支持团队。" : "This account cannot place new orders. Contact support for help.")
-                  : (zh ? "此报价缺少可核验的定价版本，请联系支持团队重新报价。" : "The pricing version could not be verified. Ask support for a new quote.")}
+                  : activeQuote.acceptance_block === "MANUAL_QUOTE_PREVIOUS_ORDER_UNRESOLVED"
+                    ? tr("An earlier order is still open or its payment has not been resolved. Contact support before accepting a replacement quote.",
+                      "原订单仍未关闭或付款尚未核清。请先联系支持团队，再接受替换报价。")
+                    : (zh ? "此报价缺少可核验的定价版本，请联系支持团队重新报价。" : "The pricing version could not be verified. Ask support for a new quote.")}
             </div>
           )}
 

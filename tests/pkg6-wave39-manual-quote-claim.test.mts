@@ -315,9 +315,11 @@ const approvedSpecialCheck = {
   result_type:"measurement", unit:"cm", requires_photo:true,
 };
 
-async function issueStructuredManualQuote(
+type QuoteFixture = { discountCents?: number; validUntilIso?: string; note?: string; specialScope?: boolean };
+
+async function submitStructuredManualQuoteForReview(
   inquiryId: string,
-  opts?: { discountCents?: number; validUntilIso?: string; note?: string; specialScope?: boolean },
+  opts?: QuoteFixture,
 ) {
   const validUntil = opts?.validUntilIso ?? new Date(Date.now() + 7 * 86_400_000).toISOString();
   const { body: draft } = await adminClient.fetch(
@@ -373,9 +375,14 @@ async function issueStructuredManualQuote(
     "POST",
     200,
   );
+  return sub.quote;
+}
+
+async function issueStructuredManualQuote(inquiryId: string, opts?: QuoteFixture) {
+  const quote = await submitStructuredManualQuoteForReview(inquiryId, opts);
   const { body: sent } = await reviewerClient.fetch(
-    `/staff/admin/manual-quotes/${draft.quote.id}/approve-send`,
-    { expected_revision: sub.quote.revision, note: opts?.note ?? "SoD verified manual quote" },
+    `/staff/admin/manual-quotes/${quote.id}/approve-send`,
+    { expected_revision: quote.revision, note: opts?.note ?? "SoD verified manual quote" },
     "POST",
     200,
   );
@@ -862,6 +869,26 @@ test("T39-3 (PUB-12): Superseded v1, wrong version, expired, declined, withdrawn
     acknowledgements: fullAcks,
     initiate_payment: false,
   });
+  const replacement = await submitStructuredManualQuoteForReview(inqC.inquiryId);
+  const blockedIssue = await reviewerClient.fetch(
+    `/staff/admin/manual-quotes/${replacement.id}/approve-send`,
+    { expected_revision: replacement.revision },
+    "POST",
+    409,
+  );
+  assert.equal(blockedIssue.body.error.code, "MANUAL_QUOTE_PREVIOUS_ORDER_UNRESOLVED");
+  assert.deepEqual((await pool.query(
+    `SELECT c.payment_status, ch.voided_at, q.status AS new_status,
+            (SELECT count(*)::int FROM structured_manual_quote_versions WHERE quote_id=q.id) AS new_versions,
+            (SELECT count(*)::int FROM structured_manual_quote_claims WHERE inquiry_id=c.inquiry_id) AS claims
+       FROM structured_manual_quote_claims c
+       JOIN charge_items ch ON ch.id=c.initial_charge_item_id
+       JOIN structured_manual_quotes q ON q.id=$2
+      WHERE c.quote_id=$1`, [qC1.quote.id, replacement.id]
+  )).rows[0], {
+    payment_status: "awaiting_payment", voided_at: null, new_status: "in_review", new_versions: 0, claims: 1,
+  });
+
   const cancelledOrderRow = (
     await pool.query<{ revision: number }>(`SELECT revision FROM orders WHERE id = $1`, [accC1.body.order_id])
   ).rows[0]!;
@@ -889,8 +916,40 @@ test("T39-3 (PUB-12): Superseded v1, wrong version, expired, declined, withdrawn
     409,
   );
 
-  // Staff issues replacement quote qC2 and Customer A converts it cleanly
-  const qC2 = await issueStructuredManualQuote(inqC.inquiryId);
+  // Only the existing in-review replacement is issued after confirmed cancellation.
+  const {body: qC2} = await reviewerClient.fetch(
+    `/staff/admin/manual-quotes/${replacement.id}/approve-send`,
+    { expected_revision: replacement.revision }, "POST", 200,
+  );
+
+  // Synthetic provider observation: a pending attempt is learned after issuance.
+  // No gateway call, fund movement, or historical data. It must block the new
+  // conversion even though its old local order/charge are already cancelled.
+  const attempt = await pool.query<{id:string}>(
+    `insert into payments(charge_item_id,provider,environment,merchant_instance_id,legal_entity_id,amount_cents,state,idempotency_key)
+     select ch.id,'stripe','sandbox',o.merchant_instance_id,o.legal_entity_id,ch.amount_cents,'processing',$2
+       from structured_manual_quote_claims c
+       join charge_items ch on ch.id=c.initial_charge_item_id
+       join orders o on o.id=c.converted_order_id
+      where c.quote_id=$1
+      returning id`, [qC1.quote.id, "qcw-test-observed-pending-" + randomUUID()],
+  );
+  assert.equal(attempt.rowCount, 1);
+  const preview = await clientA.fetch(`/me/manual-quotes/${qC2.quote.id}`, undefined, "GET", 200);
+  assert.equal(preview.body.quote.can_accept, false);
+  assert.equal(preview.body.quote.acceptance_block, "MANUAL_QUOTE_PREVIOUS_ORDER_UNRESOLVED");
+  const blockedClaim = await clientA.fetch("/me/manual-quotes/accept", {
+    quote_id: qC2.quote.id,
+    expected_version: qC2.quote.current_version,
+    acknowledgements: fullAcks,
+    initiate_payment: false,
+  }, "POST", 409);
+  assert.equal(blockedClaim.body.error.code, "MANUAL_QUOTE_PREVIOUS_ORDER_UNRESOLVED");
+  assert.equal((await pool.query(
+    "select count(*)::int as count from structured_manual_quote_claims where inquiry_id=$1", [inqC.inquiryId],
+  )).rows[0]?.count, 1);
+
+  await pool.query("update payments set state='failed' where id=$1", [attempt.rows[0]!.id]);
   const accC2 = await clientA.fetch("/me/manual-quotes/accept", {
     quote_id: qC2.quote.id,
     expected_version: qC2.quote.current_version,

@@ -29,6 +29,7 @@ import { supportQueueRecipients } from "./inquiries-manual-quotes";
 import { buildLockedOrderStoragePolicySnapshot } from "./ordinary-storage";
 import { resolveMerchantStripeCredentials } from "./payment-merchants";
 import { listCustomerPaymentChannels } from "./payment-providers";
+import { manualQuotePredecessorCode, requireClearedManualQuotePredecessor } from "./manual-quote-conversion-state";
 import { checkout } from "./payments";
 
 const localeEnum = z.enum(CART_SUPPORTED_LOCALES);
@@ -409,9 +410,10 @@ export async function getMyManualQuotePreview(
   let acceptanceBlock: string | null = null;
   if (effStatus === "sent" && !existingClaim) {
     try {
+      await requireClearedManualQuotePredecessor(db, ctx.inquiry.id);
       await newClaimSource(db, ctx);
     } catch (e) {
-      if (!(e instanceof Problem) || !["SITE_NOT_ACCEPTING_ORDERS","ACCOUNT_SERVICE_RESTRICTED","QUOTE_SOURCE_UNVERIFIED"].includes(e.code)) throw e;
+      if (!(e instanceof Problem) || ![manualQuotePredecessorCode, "SITE_NOT_ACCEPTING_ORDERS", "ACCOUNT_SERVICE_RESTRICTED", "QUOTE_SOURCE_UNVERIFIED"].includes(e.code)) throw e;
       acceptanceBlock = e.code;
     }
   }
@@ -617,8 +619,9 @@ export async function executeAcceptManualQuote(
       409,
     );
 
-    // Existing-claim replay above is read-only. Gate every NEW conversion before
-    // the existing-cart decision can abandon a draft or create any obligation.
+    // Keep same-quote replay above, then gate every NEW conversion while the
+    // inquiry row is locked, before any cart/charge/provider work.
+    await requireClearedManualQuotePredecessor(db, ctx.inquiry.id);
     const pricing = await newClaimSource(db, ctx);
     const snap = ctx.versionRow.snapshot;
     const currency = String(snap.currency ?? ctx.quote.currency).toUpperCase();
