@@ -355,6 +355,24 @@ test("T74-2 (OPS-02 / CAP28 / F08 / AT-80 / T145): Corrupt dump rejection, isola
     await assert.rejects(() => verifyControlledBackup(untrustedManifestRunId, sha256("different manifest")), /BACKUP_INTEGRITY_MISMATCH/);
     await assert.rejects(() => verifyControlledBackup(corruptBackupRunId, manifestDigests.get(corruptBackupRunId)), /BACKUP_INTEGRITY_MISMATCH/);
     await assert.rejects(() => verifyControlledBackup(missingMirrorBackupRunId, manifestDigests.get(missingMirrorBackupRunId)), /STORAGE_GET_FAILED/);
+    for (const [id, code] of [[corruptBackupRunId, "BACKUP_INTEGRITY_MISMATCH"], [missingMirrorBackupRunId, "STORAGE_GET_FAILED"]]) {
+      const bad = (await pool.query("SELECT status,error_code,independent_copy_verified FROM backup_runs WHERE id=$1", [id])).rows[0];
+      assert.deepEqual(bad, { status: "failed", error_code: code, independent_copy_verified: false });
+    }
+    // Only the existing test cluster: a random, uncreated DB makes admin.connect
+    // fail before any restore starts. Do not recapture this legacy object path.
+    const unavailable = new URL(admin.href);
+    unavailable.pathname = "/qcw_test-unavailable-" + randomUUID();
+    process.env.RECOVERY_ISOLATED_ADMIN_URL = unavailable.href;
+    try {
+      await assert.rejects(verifyControlledBackup(verifiedBackupRunId, manifestDigests.get(verifiedBackupRunId)), /RECOVERY_ADMIN_UNAVAILABLE/);
+    } finally {
+      process.env.RECOVERY_ISOLATED_ADMIN_URL = admin.href;
+    }
+    const { runDueBackup } = await import("../scripts/execute-backup-schedule");
+    await assert.rejects(runDueBackup(verifiedBackupRunId), /BACKUP_RETRY_VERIFICATION_ONLY/);
+    const deferred = (await pool.query("SELECT status,execution_format,error_code FROM backup_runs WHERE id=$1", [verifiedBackupRunId])).rows[0];
+    assert.deepEqual(deferred, { status: "queued", execution_format: null, error_code: "BACKUP_VERIFICATION_INTERRUPTED" });
     // The actual object keys and manifest identify the canonical lowercase UUID.
     const verification = await verifyControlledBackup(verifiedBackupRunId.toUpperCase(), manifestDigests.get(verifiedBackupRunId));
     assert.equal(verification.backup_run_id, verifiedBackupRunId);
@@ -636,10 +654,14 @@ test("T74-6 controlled schedule captures an encrypted independent dump and media
   const firstWriteGuards: boolean[] = [];
   const media = Buffer.from("independent media fixture");
   let corruptRead = false;
+  let unavailableManifest = false;
+  let archiveWrites = 0;
   const server = createServer(async (req, res) => {
     const key = decodeURIComponent(req.url?.split("?")[0] ?? "");
     if (!req.headers.authorization) return res.writeHead(403).end();
+    if (req.method === "GET" && unavailableManifest && key.endsWith("/manifest.json")) return res.writeHead(503).end();
     if (req.method === "PUT" && key.startsWith("/qcw-dr-offsite-74/backups/")) {
+      archiveWrites++;
       if (key.endsWith("/database.dump")) {
         const id = key.split("/")[3];
         const proof = await pool.query(
@@ -763,6 +785,7 @@ test("T74-6 controlled schedule captures an encrypted independent dump and media
     const after = (await superAdmin1.client.fetch("/staff/admin/backups/overview")).body;
     assert.equal(after.honest_status, "degraded");
     assert.equal(after.backup_runs[0].status, "failed");
+    assert.equal(after.backup_runs[0].error_code, "BACKUP_INTEGRITY_MISMATCH");
     assert.equal(after.backup_runs[0].independent_copy_verified, false);
     assert.equal((await pool.query("SELECT id FROM monitoring_alerts WHERE dedup_key='backup_recovery:BACKUP_RUN_FAILED' AND status='open'")).rowCount, 1);
     // A missing intent acknowledgement cannot authorize even one PUT. Simulate
@@ -793,6 +816,51 @@ test("T74-6 controlled schedule captures an encrypted independent dump and media
     await assert.rejects(runDueBackup(uncertain), /NOT_FOUND/);
     assert.equal((await pool.query("SELECT status FROM backup_runs WHERE id=$1", [uncertain])).rows[0].status, "queued");
     assert.equal(firstWriteGuards.length, writes);
+
+    // The upload has committed but verification cannot authenticate its first
+    // object. Preserve that same archive, never emit proof or PUT it again.
+    corruptRead = false;
+    const retry: string = await manual();
+    unavailableManifest = true;
+    await assert.rejects(runDueBackup(retry), /BACKUP_STORAGE_UNAVAILABLE/);
+    unavailableManifest = false;
+    const retryRow = async () => (await pool.query(`SELECT status, error_code, finished_at, independent_copy_verified, manifest_sha256
+      FROM backup_runs WHERE id=$1`, [retry])).rows[0];
+    const waiting = await retryRow();
+    const digest = waiting.manifest_sha256;
+    assert.match(digest, /^[a-f0-9]{64}$/);
+    assert.deepEqual(waiting, { status: "queued", error_code: "BACKUP_VERIFICATION_INTERRUPTED",
+      finished_at: null, independent_copy_verified: false, manifest_sha256: digest });
+    const uploadedCount = archiveWrites;
+    delete process.env.QCW_BACKUP_KEY_BASE64;
+    await assert.rejects(verifyControlledBackup(retry, digest), /BACKUP_ENCRYPTION_KEY_REQUIRED/);
+    assert.deepEqual(await retryRow(), waiting);
+    process.env.QCW_BACKUP_KEY_BASE64 = randomBytes(32).toString("base64");
+    await assert.rejects(verifyControlledBackup(retry, digest), /BACKUP_AUTHENTICATION_UNCONFIRMED/);
+    process.env.QCW_BACKUP_KEY_BASE64 = overrides.QCW_BACKUP_KEY_BASE64;
+    await assert.rejects(runDueBackup(retry), /BACKUP_RETRY_VERIFICATION_ONLY/);
+    await assert.rejects(verifyControlledBackup(retry, sha256("not the recorded digest")), { code: "BACKUP_INTEGRITY_MISMATCH" });
+    assert.deepEqual(await retryRow(), waiting);
+    const pending = (await superAdmin1.client.fetch("/staff/admin/backups/overview")).body;
+    assert.equal(pending.backup_runs[0].id, retry);
+    assert.equal(pending.backup_runs[0].eligible_for_review, false);
+    assert.notEqual(pending.honest_status, "verified");
+    assert.equal((await pool.query("SELECT id FROM restore_verification_runs WHERE backup_run_id=$1", [retry])).rowCount, 0);
+    const auditRows = await pool.query(`SELECT after FROM audit_events WHERE action='defer_independent_backup_verification'
+      AND entity_type='backup_runs' AND entity_id=$1 ORDER BY id`, [retry]);
+    assert.deepEqual(auditRows.rows.map(r => r.after), [
+      { error_code: "BACKUP_STORAGE_UNAVAILABLE" }, { error_code: "BACKUP_ENCRYPTION_KEY_REQUIRED" },
+      { error_code: "BACKUP_AUTHENTICATION_UNCONFIRMED" },
+    ]);
+    const proofAfterRetry = await verifyControlledBackup(retry, digest);
+    assert.equal(proofAfterRetry.backup_run_id, retry);
+    const verified = await retryRow();
+    assert.equal(verified.status, "restore_verified");
+    assert.equal(verified.error_code, null);
+    assert.equal(verified.manifest_sha256, digest);
+    assert.equal(verified.independent_copy_verified, true);
+    assert.equal(archiveWrites, uploadedCount);
+
     delete process.env.QCW_BACKUP_KEY_BASE64;
     const size = store.size;
     const missingKey = await manual();
@@ -840,18 +908,25 @@ test("T74-7 PAGE-M28 shows only current verified recovery evidence and does not 
     { ...captured, id: "legacy", run_code: "BKP-legacy" },
     { ...captured, id: "uploaded", run_code: "BKP-uploaded", manifest_sha256: "b".repeat(64) },
     { ...captured, id: "interrupted", run_code: "BKP-interrupted", status: "failed", error_code: "BACKUP_CAPTURE_INTERRUPTED" },
+    { ...captured, id: "retry", run_code: "BKP-retry", manifest_sha256: "c".repeat(64),
+      error_code: "BACKUP_VERIFICATION_INTERRUPTED", error_summary: "private-driver-message" },
   ] } };
   const en = render("en-US", states);
   assert.match(en, /Claimed; archive not confirmed/);
   assert.match(en, /Do not rerun this batch/);
   assert.match(en, /Upload recorded; isolated verification pending/);
   assert.match(en, /register a new batch with MFA/);
+  assert.match(en, /Retry verification with the original batch and manifest digest/);
+  assert.doesNotMatch(en, /private-driver-message/);
   assert.doesNotMatch(en, />Queued<|>Running<|Current copy verified|Awaiting an isolated drill/);
   const zh = render("zh-CN", states);
   assert.match(zh, /已领取，归档未确认/);
   assert.match(zh, /已上传，待隔离验证/);
   assert.match(zh, /归档中断/);
   assert.match(zh, /多因素验证后登记新批次/);
+  assert.match(zh, /隔离验证中断，尚未核验/);
+  assert.match(zh, /按原批次及清单摘要重新验证/);
+  assert.doesNotMatch(zh, /private-driver-message/);
 
   for (const override of [{ error: "403", denied: true }, { error: "interrupted", interrupted: true }, { refreshing: true }]) {
     const hidden = render("zh-CN", override);

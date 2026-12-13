@@ -7,7 +7,7 @@ import { open } from "node:fs/promises";
 import pg from "pg";
 import { z } from "zod";
 import { collectDomainWatermarkSnapshot, countResurrectedTombstoneZombies } from "../packages/core/backup-recovery-center";
-import { audit, guard, one } from "../packages/core/common";
+import { audit, guard, one, Problem } from "../packages/core/common";
 import { applyRecoveryRevocationTombstones } from "../packages/core/media-center";
 import { resolveConfiguredReadProvider } from "../packages/core/storage-hub";
 import { deploymentHealth } from "../packages/core/deployment-health";
@@ -108,6 +108,32 @@ async function verifyMediaCopies(restore: pg.Client, provider: BackupReader, pre
   }
 }
 
+// Persist only known, non-sensitive reasons, never driver text or arbitrary
+// error.code values. An interrupted check is not a failed integrity verdict.
+function verificationFailure(error: unknown, authenticatedManifest: boolean) {
+  if (error instanceof Problem) {
+    switch (error.code) {
+      case "BACKUP_INTEGRITY_MISMATCH":
+      case "TOMBSTONE_RESURRECTION_DETECTED":
+        return { terminal: true, code: error.code };
+      case "STORAGE_GET_FAILED":
+        return error.status === 404 ? { terminal: true, code: error.code }
+          : { terminal: false, code: "BACKUP_STORAGE_UNAVAILABLE" };
+      case "BACKUP_AUTHENTICATION_UNCONFIRMED":
+        // The same envelope instance authenticated the bound manifest: a
+        // subsequent dump/media tag failure is now a confirmed mismatch.
+        return authenticatedManifest ? { terminal: true, code: "BACKUP_INTEGRITY_MISMATCH" }
+          : { terminal: false, code: error.code };
+      case "BACKUP_ENCRYPTION_KEY_REQUIRED":
+      case "RECOVERY_ADMIN_UNAVAILABLE":
+      case "RECOVERY_NOT_ISOLATED":
+      case "BACKUP_INDEPENDENT_STORAGE_REQUIRED":
+        return { terminal: false, code: error.code };
+    }
+  }
+  return { terminal: false, code: "BACKUP_VERIFICATION_INTERRUPTED" };
+}
+
 export async function verifyControlledBackup(runId: string, expectedManifestSha256: string | undefined) {
   const id = z.string().uuid().parse(runId).toLowerCase();
   const manifestSha256 = sha256.parse(expectedManifestSha256);
@@ -122,6 +148,7 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
   const dir = mkdtempSync(join(tmpdir(), "qcw-controlled-restore-"));
   let created = false;
   let registered = false;
+  let authenticatedManifest = false;
   try {
     await source.connect();
     const lock = await one<{ acquired: boolean }>(source,
@@ -152,7 +179,9 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
     guard(primary.distinct_copy && storage.visibility_scope === "private_evidence",
       "BACKUP_INDEPENDENT_STORAGE_REQUIRED", "Independent backup must use separate private storage from an active primary.", 422);
 
-    await admin.connect();
+    await admin.connect().catch(() => {
+      throw new Problem("RECOVERY_ADMIN_UNAVAILABLE", "Isolated recovery administration is unavailable.", 503);
+    });
     if (storage.environment === "live") {
       const sourceCluster = await one<{ system_identifier: string }>(source, "SELECT system_identifier::text FROM pg_control_system()");
       const restoreCluster = await one<{ system_identifier: string }>(admin, "SELECT system_identifier::text FROM pg_control_system()");
@@ -170,6 +199,7 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
       && (data.git_sha !== null || (run.execution_format === "aes256gcm-v1" && storage.environment === "sandbox"))
       && data.encryption_key_version === run.encryption_key_version && restoredTo <= restoreStartedAt,
     "BACKUP_INTEGRITY_MISMATCH", "Independent backup manifest does not match this registration.", 422);
+    authenticatedManifest = run.execution_format === "aes256gcm-v1";
 
     const dumpPath = join(dir, "database.dump");
     const observed = await inspectObject(reader, `${prefix}/database.dump`, data.dump_bytes, dumpPath);
@@ -188,7 +218,7 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
       corruptRejected = typeof (error as { status?: unknown }).status === "number"
         && (error as { status: number }).status !== 0;
     }
-    guard(corruptRejected, "BACKUP_INTEGRITY_MISMATCH", "The runner did not reject a corrupt archive.", 422);
+    guard(corruptRejected, "BACKUP_VERIFICATION_INTERRUPTED", "The runner could not prove rejection of a corrupt archive.", 422);
 
     await admin.query(`CREATE DATABASE "${restoreName}" TEMPLATE template0`);
     created = true;
@@ -233,7 +263,8 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
     const result = await source.query(
       `UPDATE backup_runs SET status = 'restore_verified', git_sha = $2, latest_migration = $3, migrations_count = $4,
           db_dump_uri = $5, db_dump_bytes = $6, db_dump_sha256 = $7, manifest_sha256 = $8, manifest_json = $9::jsonb,
-          independent_copy_verified = true, object_manifest_count = $10, finished_at = $11
+          independent_copy_verified = true, object_manifest_count = $10, finished_at = $11,
+          error_code = CASE WHEN error_code='BACKUP_VERIFICATION_INTERRUPTED' THEN NULL ELSE error_code END
        WHERE id = $1 AND status = 'queued'`,
       [id, data.git_sha, actualWatermarks.latest_migration, actualWatermarks.migrations_count, `${prefix}/database.dump`, data.dump_bytes,
         observed.digest, manifest.digest, JSON.stringify({ ...data, dump_version_id: observed.versionId, verified_media_copies: verifiedCopies,
@@ -256,12 +287,22 @@ export async function verifyControlledBackup(runId: string, expectedManifestSha2
   } catch (error) {
     if (registered) {
       await source.query("ROLLBACK").catch(() => undefined);
-      const code = error instanceof Error && "code" in error && typeof error.code === "string" && /^[A-Z0-9_]{2,80}$/.test(error.code)
-        ? error.code : "BACKUP_VERIFICATION_FAILED";
-      await source.query(
-        `UPDATE backup_runs SET status = 'failed', error_code = $2, finished_at = now() WHERE id = $1 AND status = 'queued'`,
-        [id, code],
-      );
+      const { terminal, code } = verificationFailure(error, authenticatedManifest);
+      try {
+        await source.query("BEGIN");
+        const updated = await source.query(
+          `UPDATE backup_runs SET status = CASE WHEN $2::boolean THEN 'failed' ELSE status END,
+             error_code = CASE WHEN $2 THEN $3 ELSE 'BACKUP_VERIFICATION_INTERRUPTED' END,
+             finished_at = CASE WHEN $2 THEN now() ELSE finished_at END
+           WHERE id = $1 AND status = 'queued'`, [id, terminal, code]);
+        guard(updated.rowCount === 1, "BACKUP_NOT_QUEUED", "Verification state changed.", 409);
+        await audit(source, null, terminal ? "fail_independent_backup_verification" : "defer_independent_backup_verification",
+          "backup_runs", id, { error_code: code });
+        await source.query("COMMIT");
+      } catch {
+        await source.query("ROLLBACK").catch(() => undefined);
+        throw new Error("BACKUP_VERIFICATION_UNRECORDED");
+      }
       throw new Error(code);
     }
     throw error;

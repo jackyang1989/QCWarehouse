@@ -99,6 +99,11 @@ async function claimRun(db: DB, policy: Policy, requestedRunId?: string) {
     const verify = await one<{ acquired: boolean }>(db,
       "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS acquired", [`backup:verify:${requestedRunId}`]);
     guard(verify.acquired, "BACKUP_VERIFICATION_BUSY", "The backup is already being verified.", 409);
+    // A deferred legacy read also owns its original object path, even without execution_format.
+    const pending = await one<{ error_code: string | null }>(db,
+      "SELECT error_code FROM backup_runs WHERE id=$1 AND status='queued' FOR UPDATE", [requestedRunId]);
+    guard(pending.error_code !== "BACKUP_VERIFICATION_INTERRUPTED", "BACKUP_RETRY_VERIFICATION_ONLY",
+      "Resume isolated verification of the original batch; do not overwrite its archive.", 409);
     return one<Registration>(db,
       `UPDATE backup_runs SET execution_format = 'aes256gcm-v1', started_at = now()
        WHERE id = $1 AND status = 'queued' AND policy_key = $2 AND execution_format IS NULL

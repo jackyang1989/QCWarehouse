@@ -62,7 +62,9 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
     const label = BACKUP_STATUS[code ?? ""];
     return label ? copy(...label) : copy("状态未确认", "Status not confirmed");
   };
+  const verificationInterrupted = (b: Row) => b.status === "queued" && b.error_code === "BACKUP_VERIFICATION_INTERRUPTED";
   const runStatus = (b: Row) => {
+    if (verificationInterrupted(b)) return copy("隔离验证中断，尚未核验", "Isolated verification interrupted; not verified");
     if (b.status === "failed" && b.error_code === "BACKUP_CAPTURE_INTERRUPTED") return copy("归档中断", "Capture interrupted");
     if (b.status !== "queued" || !b.execution_format) return statusText(b.status);
     return b.manifest_sha256
@@ -131,7 +133,7 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
             <div className="metric">
               <span>{copy("最近一次备份", "Latest backup")}</span>
               <strong><Tag tone={BACKUP_STATUS_TONE(d.honest_status)}>{
-                d.honest_status === "awaiting_restore_drill" && latest?.status === "queued" && latest.execution_format
+                d.honest_status === "awaiting_restore_drill" && latest?.status === "queued" && (latest.execution_format || verificationInterrupted(latest))
                   ? runStatus(latest) : statusText(d.honest_status)
               }</Tag></strong>
               <small>{copy("须核验独立副本、隔离恢复及时效目标", "Requires proof of a separate copy, isolated recovery, and recovery targets")}</small>
@@ -284,15 +286,17 @@ export function BackupOverviewPanel({ overview }: { overview: ReturnType<typeof 
                     <span key="ds" className="code">{b.db_dump_sha256 ? b.db_dump_sha256.slice(0, 16)+"…" : "—"}</span>,
                     `${b.object_manifest_count ?? "—"} / ${b.missing_objects_count ?? "—"}`,
                     `${(b.git_sha ?? "—").slice(0, 8)} · ${b.latest_migration ?? "—"}`,
-                    b.error_code ? `${b.error_code}: ${b.error_summary ?? ""}` : "—",
+                    verificationInterrupted(b) ? b.error_code : b.error_code ? `${b.error_code}: ${b.error_summary ?? ""}` : "—",
                   ]]}
                 />
                 {b.status === "queued" && <p>
-                  {!b.execution_format
-                    ? copy("在隔离运维执行器验证此批次。", "Verify this batch on the isolated operations runner.")
-                    : b.manifest_sha256
-                      ? copy("请运维核对清单摘要和隔离验证进度，不要重新上传。", "Have operations check the manifest digest and isolated verification. Do not upload again.")
-                      : copy("请运维核对执行进程和可能已写入的副本，不要重跑此批次或覆盖原路径。", "Have operations check the runner and any partial copies. Do not rerun this batch or overwrite its files.")}
+                  {verificationInterrupted(b)
+                    ? copy("请运维核对密钥、独立存储和隔离环境，按原批次及清单摘要重新验证。不要重新上传或覆盖原路径。", "Have operations check the key, independent storage and isolated environment. Retry verification with the original batch and manifest digest. Do not re-upload or overwrite files.")
+                    : !b.execution_format
+                      ? copy("在隔离运维执行器验证此批次。", "Verify this batch on the isolated operations runner.")
+                      : b.manifest_sha256
+                        ? copy("请运维核对清单摘要和隔离验证进度，不要重新上传。", "Have operations check the manifest digest and isolated verification. Do not upload again.")
+                        : copy("请运维核对执行进程和可能已写入的副本，不要重跑此批次或覆盖原路径。", "Have operations check the runner and any partial copies. Do not rerun this batch or overwrite its files.")}
                   {" "}{copy("批次 ID：", "Batch ID: ")}<code>{b.id}</code>
                 </p>}
                 {b.status === "failed" && b.error_code === "BACKUP_CAPTURE_INTERRUPTED" && (

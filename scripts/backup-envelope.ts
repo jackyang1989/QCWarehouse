@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { guard } from "../packages/core/common";
+import { guard, Problem } from "../packages/core/common";
 import type { ObjectStorageProvider } from "../packages/core/object-storage";
 
 export type BackupReader = Pick<ObjectStorageProvider, "getObjectStream">;
@@ -58,7 +58,8 @@ export function backupEnvelope(version: string) {
             decipher.setAuthTag(bytes.subarray(overhead - 16, overhead));
             plaintext = Buffer.concat([decipher.update(bytes.subarray(overhead)), decipher.final()]);
           } catch {
-            throw Object.assign(new Error("BACKUP_INTEGRITY_MISMATCH"), { code: "BACKUP_INTEGRITY_MISMATCH" });
+            // The initial tag cannot distinguish a wrong key from altered bytes.
+            throw new Problem("BACKUP_AUTHENTICATION_UNCONFIRMED", "Archive authentication was not confirmed.", 422);
           }
           return { ...result, contentLength: plaintext.length, body: new ReadableStream<Uint8Array>({
             start(controller) { controller.enqueue(plaintext); controller.close(); },
