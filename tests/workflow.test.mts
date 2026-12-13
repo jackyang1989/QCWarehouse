@@ -188,7 +188,8 @@ async function submitRequiredChecks(inspector:Client,taskId:string,revision:numb
   const saved=await inspector.fetch(path+"/results",{revision,results},"PUT");
   await inspector.fetch(path+"/submit",{revision:saved.revision});
 }
-async function shipOne(c:Client,staff:Client,rate:string,instructionId:string,itemId:string) {
+async function shipOne(c:Client,staff:Client,rate:string,instructionId:string,itemId:string,
+  beforeRelease?:(path:string,hand:Record<string,unknown>)=>Promise<void>) {
   const batch=await c.fetch("/dispatch-batches",{disposition_ids:[instructionId]},"POST",201);
   const detailPath="/staff/dispatch-batches/"+batch.batch_id;
   const queue=(state:string,reference:string=batch.batch_id)=>"/staff/dispatch-batches?"+new URLSearchParams({state,reference});
@@ -251,6 +252,7 @@ async function shipOne(c:Client,staff:Client,rate:string,instructionId:string,it
   assert.deepEqual((await staff.fetch(queue("handover"))).rows,[]);
   assert.equal((await staff.fetch(detailPath)).shipments[0].state,"packed");
   await restoreFixture();
+  await beforeRelease?.("/staff/shipments/"+shipment.shipment_id+"/handover",hand);
   await staff.fetch("/staff/shipments/"+shipment.shipment_id+"/handover",hand);
   await staff.fetch("/staff/shipments/"+shipment.shipment_id+"/handover",hand,"POST",409);
   const done=await staff.fetch(detailPath);
@@ -4372,7 +4374,22 @@ test("intake quarantine, half-unpacking, suit components, post-pay & cross-order
     return_info:{requested_from_seller:true,customer_pays_shipping:true},
     terms_version_id:termsId,
   },"POST",201);
-  const {shipment,actual:returnWaybill}=await shipOne(c,receiving,rates[0].id,disp.id,mainItem2Id);
+  const {shipment,actual:returnWaybill}=await shipOne(c,receiving,rates[0].id,disp.id,mainItem2Id,async(path,hand)=>{
+    const item=(await pool.query("SELECT identity_state,commission_state FROM warehouse_items WHERE id=$1",[mainItem2Id])).rows[0];
+    assert.deepEqual(item,{identity_state:"pending",commission_state:"uncommissioned"});
+    for(const [identity,commission] of [["mismatch","uncommissioned"],["pending","wrong_item_hold"]]) {
+      try {
+        await pool.query("UPDATE warehouse_items SET identity_state=$2,commission_state=$3 WHERE id=$1",[mainItem2Id,identity,commission]);
+        const denied=await receiving.fetch(path,hand,"POST",409);
+        assert.equal(denied.error.code,"ITEM_FROZEN_OR_BLOCKED");
+        assert.equal((await pool.query("SELECT custody_state FROM warehouse_items WHERE id=$1",[mainItem2Id])).rows[0].custody_state,"received");
+        assert.equal((await pool.query("SELECT 1 FROM tracking_records WHERE tracking_norm=$1",[hand.tracking_no])).rowCount,0);
+      } finally {
+        await pool.query("UPDATE warehouse_items SET identity_state=$2,commission_state=$3 WHERE id=$1",
+          [mainItem2Id,item.identity_state,item.commission_state]);
+      }
+    }
+  });
   const shipmentPath=`/shipments/${shipment.shipment_id}`;
   const directShipment=await c.fetch(shipmentPath);
   assert.equal(directShipment.action,"return_to_seller");

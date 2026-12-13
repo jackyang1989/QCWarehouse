@@ -881,6 +881,48 @@ export async function packShipment(db:DB,actor:Actor,id:string,input:{revision:n
   await audit(db,actor,"pack_shipment","shipments",sh.id,note?{body:note}:undefined);
   return {shipment_id:sh.id,revision:sh.revision};
 }
+// TASK-170/T107: historical single-unit returns have no inspection against
+// which to identify the unit. Pending alone is never an ownership proof.
+async function authorizedOriginalReturn(db:DB,shipmentId:string,itemId:string,quoteId:string) {
+  const proof=await db.query(
+    `SELECT w.id FROM shipments s
+       JOIN dispatch_batches b ON b.id=s.batch_id AND b.action='return_to_seller' AND b.state='paid'
+       JOIN dispatch_quote_versions q ON q.id=$3 AND q.batch_id=b.id AND q.accepted_at IS NOT NULL
+       JOIN dispatch_batch_items bi ON bi.batch_id=b.id AND bi.item_id=$2 AND bi.released_at IS NULL
+       JOIN warehouse_items w ON w.id=bi.item_id AND w.org_id=b.org_id
+       JOIN storage_locations loc ON loc.id=w.location_id AND loc.zone NOT IN ('quarantine','unmatched')
+       JOIN packages p ON p.id=w.package_id AND p.org_id=w.org_id AND p.received_at<=w.received_at
+       JOIN disposition_requests d ON d.id=bi.disposition_id AND d.org_id=w.org_id AND d.item_id=w.id
+       JOIN package_advices a ON a.id=p.advice_id AND a.org_id=w.org_id AND a.user_id=d.created_by
+       JOIN memberships m ON m.user_id=d.created_by AND m.org_id=w.org_id
+      WHERE s.id=$1 AND s.state='packed' AND p.state IN ('checked_in','stored')
+        AND w.identity_state='pending' AND w.condition_state IN ('unchecked','good')
+        AND w.commission_state='uncommissioned' AND w.service_group_id IS NULL
+        AND w.item_kind='physical_unit' AND w.parent_item_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM order_line_item_links l WHERE l.item_id=w.id)
+        AND NOT EXISTS (SELECT 1 FROM dispatch_batch_items other WHERE other.batch_id=b.id AND other.item_id<>w.id)
+        AND NOT EXISTS (SELECT 1 FROM stocktake_items st WHERE st.item_id=w.id AND st.actual_location IS NULL
+          AND st.state IN ('investigating','adjusted','recount_required'))
+        AND d.state='requested' AND d.action=b.action AND d.destination=b.destination_snapshot
+        AND q.snapshot->'destination'=d.destination
+        AND d.return_info @> '{"requested_from_seller":true,"customer_pays_shipping":true}'::jsonb
+        AND EXISTS (SELECT 1 FROM terms_versions t WHERE t.id::text=d.authorization_snapshot->>'terms_version_id' AND t.kind='terms')
+        AND EXISTS (SELECT 1 FROM audit_events e WHERE e.entity_id=d.id AND e.action='authorize_disposition'
+          AND e.actor_type='customer' AND e.actor_id=d.created_by AND e.at>=w.received_at AND e.at<=q.accepted_at)
+        AND EXISTS (SELECT 1 FROM audit_events e WHERE e.entity_id=p.id AND e.action='physical_check_in'
+          AND e.actor_type='staff' AND e.actor_id=p.received_by)
+        AND (EXISTS (SELECT 1 FROM package_claims c WHERE c.package_id=p.id AND c.applicant_id=a.user_id
+               AND c.state='approved' AND c.reviewed_by IS NOT NULL AND c.decided_at<=q.accepted_at AND cardinality(c.evidence_ids)>0)
+          OR EXISTS (SELECT 1 FROM audit_events e WHERE e.entity_id=a.id AND e.action='advise_parcel'
+               AND e.actor_type='customer' AND e.actor_id=a.user_id AND e.at<=p.received_at))
+        AND EXISTS (SELECT 1 FROM storage_events se JOIN audit_events e ON e.actor_id=se.operator_id
+          WHERE se.item_id=w.id AND se.action='intake' AND e.action='intake_items' AND e.entity_id=p.id
+            AND e.actor_type='staff' AND e.after->>'intake_batch_id'=w.intake_batch_id::text)
+        AND EXISTS (SELECT 1 FROM media_assets ma WHERE ma.id=ANY(s.packed_media_ids)
+          AND ma.shipment_id=s.id AND ma.org_id=b.org_id AND ma.kind='dispatch' AND ma.status='ready')
+      FOR SHARE OF p,loc`,[shipmentId,itemId,quoteId]);
+  return Boolean(proof.rowCount);
+}
 export async function handover(db:DB,actor:Actor,id:string,input:{revision:number;item_ids:string[];carrier_code:string;tracking_no:string;evidence_ids:string[];handed_at:string;operation_note?:string}) {
   role(actor,"warehouse_admin","super_admin");
   const found=await one(db,"select batch_id from shipments where id=$1",[id]);
@@ -899,7 +941,12 @@ export async function handover(db:DB,actor:Actor,id:string,input:{revision:numbe
   guard(sameItems(input.item_ids,list.map(r=>r.item_id)) && list.every(r=>["received","stored"].includes(r.custody_state) &&
     (!r.return_info?.deadline || new Date(r.return_info.deadline)>new Date())),"PACK_MISMATCH","Verify the authorized items and deadline.");
   await assertItemsNotBlockedByOrderOrDispute(db,input.item_ids);
-  guard(list.every(r=>r.identity_state==="identified"),"ITEM_FROZEN_OR_BLOCKED",
+  guard(list.every(r=>r.identity_state==="identified") ||
+    (b.action==="return_to_seller" && list.length===1 && list[0].identity_state==="pending" &&
+     Array.isArray(q.snapshot?.parcels) && q.snapshot.parcels.length===1 &&
+     q.snapshot.parcels[0]?.weight_g===sh.weight_g && Array.isArray(q.snapshot.parcels[0].item_ids) &&
+     sameItems(q.snapshot.parcels[0].item_ids,input.item_ids) && await authorizedOriginalReturn(db,id,list[0].item_id,q.id)),
+    "ITEM_FROZEN_OR_BLOCKED",
     "Confirm the physical item identity before handover.",409);
   const handed=new Date(input.handed_at);
   await continueLegacyStorage(db,b.id,"handover",actor.id);
