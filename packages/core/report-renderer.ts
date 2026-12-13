@@ -1862,14 +1862,15 @@ export async function renderReportPdf(
 
   // A row is kept together when possible. Very long notes are split into
   // measured row fragments, each introduced by the same localized header.
+  const tableTextSize=9.2, cellInset=5;
   const drawTable = (
     headers: string[], ratios: number[], rows: string[][],
     notes: ReturnType<typeof measurementNote>[] = [],
   ) => {
     if(!rows.length)return;
     const widths=ratios.map(weight=>weight*contentWidth/ratios.reduce((a,b)=>a+b,0));
-    const lineHeight=12, size=9.2;
-    const cellLines=(row:string[],bold:boolean)=>row.map((text,col)=>wrapLineToWidth(text,size,widths[col]-10,bold));
+    const lineHeight=12, size=tableTextSize;
+    const cellLines=(row:string[],bold:boolean)=>row.map((text,col)=>wrapLineToWidth(text,size,widths[col]-2*cellInset,bold));
     const header=cellLines(headers,true);
     const heightOf=(cells:string[][])=>Math.max(...cells.map(c=>c.length))*lineHeight+7;
     const headerHeight=heightOf(header);
@@ -1880,7 +1881,7 @@ export async function renderReportPdf(
       let x=m.left;
       for (let j=0;j<cells.length;j++) {
         for(const [n,text] of cells[j].entries()) {
-          drawTextRunLine(page,text,{x:x+5,y:y-5-lineHeight*n,size,isBold:bold,
+          drawTextRunLine(page,text,{x:x+cellInset,y:y-5-lineHeight*n,size,isBold:bold,
             color:bold?rgb(1,1,1):rgb(.08,.17,.25)});
         }
         x+=widths[j];
@@ -2212,8 +2213,21 @@ export async function renderReportPdf(
         legend.forEach((line,n)=>drawTextRunLine(page,line,{x:m.left+contentWidth*.54,y:y-10-11*n,size:8,color:primaryColor}));
         y-=boxHeight;
       }
-      drawTable(isZh?["样品","测点","实测值","单位","目标 / 公差","偏差"]:["Sample","Point","Actual","Unit","Target / tolerance","Deviation"],
-        [19,22,14,9,23,13], doc.measurements.map(r => [r.sample_code, r.point_key,
+      const headers=isZh?["样品","测点","实测值","单位","目标 / 公差","偏差"]:["Sample","Point","Actual","Unit","Target / tolerance","Deviation"];
+      const ratios=[19,22,14,9,23,13];
+      // Only borrow unused Actual space when it keeps a whole point name
+      // together. Preserve the header, every reading and the original type size.
+      const part=contentWidth/100, pointWidth=ratios[1]*part-2*cellInset;
+      const widestReading=doc.measurements.reduce((w,r)=>Math.max(w,measureTextWidth(r.actual_display,tableTextSize)),
+        measureTextWidth(headers[2],tableTextSize,true));
+      const spare=ratios[2]*part-2*cellInset-widestReading-0.5;
+      const shift=doc.measurements.reduce((best,r)=>{
+        const extra=measureTextWidth(r.point_key,tableTextSize)-pointWidth;
+        return extra>0 && extra+0.5<=spare ? Math.max(best,extra+0.5) : best;
+      },0)/part;
+      ratios[1]+=shift;
+      ratios[2]-=shift;
+      drawTable(headers,ratios,doc.measurements.map(r => [r.sample_code, r.point_key,
           r.actual_display, r.unit, r.spec_display, r.deviation_display]),
         doc.measurements.map(r => measurementNote(r, isZh)));
     } else if (sec.key === "comparison_matrix") {
