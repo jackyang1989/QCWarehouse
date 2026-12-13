@@ -4,11 +4,14 @@ import {
   confirmedInspectionDraft, inspectionBindings, inspectionDraftReading, inspectionFocusTarget, sameInspectionTarget,
 } from "../app/warehouse-inspection-focus";
 import {
-  advanceInspectionQueue, correctedInspectionHead, inspectionReadbackReady, readOfflineQueue,
-  reviewableInspectionHead, saveInspectionItem,
-  validInspectionReason, verifiedInspectionReplay, writeOfflineQueue,
+  advanceInspectionQueue, correctedInspectionHead, inspectionCommand, inspectionReadbackReady, readOfflineQueue,
+  reviewableInspectionHead, saveInspectionItem, stageInspectionCorrection,
+  validInspectionAttempt, validInspectionReason, verifiedInspectionReplay, writeOfflineQueue,
   type OfflineQueueItem, type OfflineQueueStore,
 } from "../app/warehouse-inspection-queue";
+import { idempotent } from "../packages/core/common";
+import { autosaveWorkbenchSchema } from "../packages/core/inspection-workbench";
+import type { DB } from "../packages/db";
 import { evaluateBenchmarkMeasurement, parseMeasurementSelection } from "../packages/core/measurement-execution";
 
 test("QC-AUD-010: archived methods and asymmetric limits determine the signed deviation in the actual unit", () => {
@@ -270,4 +273,118 @@ test("H09: a legacy rejected missing reason may be amended without changing its 
   const edited = { ...row, reason: "Measuring fixture unavailable" };
   assert.deepEqual(correctedInspectionHead(queue, original, 4, true, edited)?.results, [edited]);
   assert.equal(original.results[0].reason, undefined);
+});
+
+test("H09: enforce the server's 20-attempt cap before sending or queueing", async () => {
+  for (const attempt of [0, 1, 2, 20, 21, 1.5]) {
+    const entry = queueItem(7, "width");
+    entry.results[0].attempt = attempt;
+    delete entry.results[0].evidence_ids;
+    assert.equal(validInspectionAttempt(attempt), autosaveWorkbenchSchema.safeParse(inspectionCommand(entry)).success);
+    if (!validInspectionAttempt(attempt)) {
+      assert.equal(await saveInspectionItem({ next_seq: 7, pending: [] }, entry,
+        async () => assert.fail("no send"), () => assert.fail("no enqueue")), "attempt-limit");
+    }
+  }
+});
+
+function retainedWinner(attempt: 2 | 3) {
+  const entry = queueItem(7, "chest");
+  entry.request_id = crypto.randomUUID();
+  const photo = crypto.randomUUID();
+  const expected = { ...entry.results[0], attempt, is_final: true, typed_value: 54.5, evidence_ids: [photo] };
+  entry.results = [expected];
+  const submitted = { ...expected, id: "submitted", task_id: "task", is_final: false,
+    recorded_by: "inspector", evidence_ids: [] as string[] };
+  const winner = { ...submitted, id: "winner", attempt: 1, typed_value: 54.6, is_final: true, evidence_ids: [photo] };
+  const middle = { ...submitted, id: "middle", attempt: 2, typed_value: 56 };
+  const receipt = { ok: true, idempotent: false, last_sync_client_seq: 7, workbench_autosave_at: "2026-12-13T00:07:00Z",
+    task: { id: "task", revision: 5, template_version_id: "v1" } };
+  const task = { ...receipt.task, workbench_autosave_at: receipt.workbench_autosave_at, last_sync_client_seq: "7",
+    assignee_id: "inspector", state: "IN_PROGRESS", can_resume: true,
+    results: attempt === 2 ? [winner, submitted] : [winner, middle, submitted] };
+  return { entry, photo, winner, submitted, receipt, task };
+}
+
+test("H09: retained winner needs an exact keyed receipt, current attempt and unique same-sample originals", () => {
+  for (const attempt of [2, 3] as const) {
+    const { entry, photo, winner, submitted, receipt, task } = retainedWinner(attempt);
+    const verify = (snapshot: typeof task) => verifiedInspectionReplay(entry, "task", "inspector", snapshot, receipt);
+    assert.equal(verify(task), true);
+    assert.equal(verifiedInspectionReplay(entry, "task", "inspector", task), false);
+    assert.equal(verifiedInspectionReplay({ ...entry, request_id: undefined }, "task", "inspector", task, receipt), false);
+    for (const mismatch of [
+      { idempotent: true }, { ok: false }, { last_sync_client_seq: 6 }, { workbench_autosave_at: "older" },
+      { task: { ...receipt.task, template_version_id: "old" } }, { task: { ...receipt.task, revision: 4 } },
+    ]) assert.equal(verifiedInspectionReplay(entry, "task", "inspector", task, { ...receipt, ...mismatch }), false);
+    assert.equal(verify({ ...task, assignee_id: "other" }), false);
+    assert.equal(verify({ ...task, can_resume: false }), false);
+    assert.equal(verify({ ...task, results: task.results.concat(submitted) }), false);
+    const swap = (row: typeof submitted, fields: Record<string, unknown>) =>
+      ({ ...task, results: task.results.map(record => record === row ? { ...record, ...fields } : record) });
+    for (const bad of [
+      { current_round: false }, { component: "other" }, { task_id: "other" }, { recorded_by: "other" },
+      { evidence_ids: ["other"] }, { evidence_ids: [photo, "other"] }, { is_final: false }, { method: "other" },
+    ]) assert.equal(verify(swap(winner, bad)), false);
+    for (const bad of [
+      { current_round: false }, { recorded_by: "other" }, { typed_value: 54.6 }, { evidence_ids: [photo] },
+      { evidence_ids: ["other"] }, { unit: "mm" }, { details: { note_zh: "已修改" } },
+    ]) assert.equal(verify(swap(submitted, bad)), false);
+    const reinspection = { ...task, reinspection: {}, results: task.results.map(row => ({ ...row, current_round: true })) };
+    assert.equal(verifiedInspectionReplay(entry, "task", "inspector", reinspection, receipt), false);
+    const unchanged = { ...reinspection, results: reinspection.results.map(row =>
+      ({ ...row, evidence_ids: row.id === submitted.id ? [photo] : [] })) };
+    assert.equal(verifiedInspectionReplay(entry, "task", "inspector", unchanged, receipt), true);
+  }
+});
+
+test("H09: lost correction response uses the same persisted command, key and actual hash cache; no cache is not proof", async () => {
+  const { entry, receipt, task } = retainedWinner(2);
+  const original = { ...entry, request_id: crypto.randomUUID(), revision: 3,
+    results: [{ ...entry.results[0], typed_value: 52.0 }] };
+  const tail = queueItem(8, "sleeve");
+  const queue = { next_seq: 9, pending: [original, tail] };
+  const staged = stageInspectionCorrection(queue, entry, () => entry.request_id!);
+  let raw = JSON.stringify(queue);
+  const open = () => ({ getItem: () => raw, setItem: (_key: string, value: string) => { raw = value; } });
+  assert.equal(writeOfflineQueue("actor-task", queue, staged, open), true);
+  const persisted = readOfflineQueue("actor-task", open)!;
+  const head = persisted.pending[0];
+  assert.deepEqual(head.corrected_from?.results, original.results);
+  assert.deepEqual(head.results, entry.results);
+  const broken = structuredClone(persisted);
+  broken.pending[0].corrected_from!.results[0].evidence_ids = ["different"];
+  assert.equal(readOfflineQueue("actor-task", () => ({ ...open(), getItem: () => JSON.stringify(broken) })), null);
+  assert.equal(head.request_id, entry.request_id);
+  assert.equal(stageInspectionCorrection(persisted, head, () => assert.fail("a replay cannot rotate keys")).pending[0].request_id, head.request_id);
+  assert.deepEqual(advanceInspectionQueue(persisted).pending, [tail]);
+  assert.equal("corrected_from" in inspectionCommand(head), false);
+  assert.equal("request_id" in inspectionCommand(head), false);
+
+  // The same schema and idempotency implementation as extraWrite, with an
+  // in-memory transaction store in place of PostgreSQL for this unit test.
+  const cache = new Map<string, { request_hash: string; response: unknown }>();
+  const db = { query: async (sql: string, params: string[]) => {
+    if (sql.startsWith("select pg_advisory")) return { rows: [] };
+    const id = params[0] + ":" + params[1];
+    if (sql.startsWith("select request_hash")) return { rows: cache.has(id) ? [cache.get(id)] : [] };
+    assert(sql.startsWith("insert into idempotency_keys"));
+    cache.set(id, { request_hash: params[2], response: JSON.parse(params[3]) });
+    return { rows: [] };
+  } } as unknown as DB;
+  let writes = 0;
+  const send = (command: OfflineQueueItem, scope = "inspector:/staff/inspection-tasks/task/autosave") =>
+    idempotent(db, scope, command.request_id!, autosaveWorkbenchSchema.parse(inspectionCommand(command)), async () =>
+      writes++ === 0 ? receipt : { ...receipt, idempotent: true });
+  await send(staged.pending[0]); // Success response never reaches the caller.
+  const replay = await send(head);
+  assert.equal(writes, 1);
+  assert.equal(verifiedInspectionReplay(head, "task", "inspector", task, replay), true);
+  await assert.rejects(send({ ...head, results: original.results }), { code: "IDEMPOTENCY_CONFLICT" });
+  for (const scope of ["other:/staff/inspection-tasks/task/autosave", "inspector:/staff/inspection-tasks/other/autosave"]) {
+    assert.equal(verifiedInspectionReplay(head, "task", "inspector", task, await send(head, scope)), false);
+  }
+  cache.clear();
+  assert.equal(verifiedInspectionReplay(head, "task", "inspector", task, await send(head)), false);
+  assert.deepEqual(readOfflineQueue("actor-task", open), persisted);
 });
