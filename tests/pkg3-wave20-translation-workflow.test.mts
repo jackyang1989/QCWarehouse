@@ -2381,6 +2381,113 @@ test("PKG-3 Wave 20 (TASK-193): dynamic translation component workflow, diffs, h
     }
   });
 
+  await suite.test("T11l: receipt and verified billing compete in both lock orders; each attempt contributes one cost", async () => {
+    const costs = "/staff/admin/ai/costs";
+    const reconcile = costs + "/reconcile";
+    const metrics = async () => (await admin1.fetch("/staff/admin/ai/overview")).metrics;
+    for (const [order, source] of [
+      ["charge-first", "直筒休闲长裤"], ["no-charge-first", "复合针织开衫"], ["receipt-first", "高腰慢跑短裤"],
+    ] as const) {
+      const fallback = order === "no-charge-first", billingFirst = order !== "receipt-first";
+      const cents = fallback ? 0 : 17, leg = fallback ? "fallback" : "primary";
+      const draft = await tplAdmin.fetch(names, categoryInput("catalog-billing-" + order, source));
+      const jobId = (await labelsFor(draft.id))[0].ai_job_id;
+      const key = `job:${jobId}:a1:${leg}`;
+      const before = await metrics(), calls = aiCallCount, backups = fallbackCalls;
+      const barrier = await pool.connect();
+      const pid = (await barrier.query("select pg_backend_pid() pid")).rows[0].pid;
+      const hold = async () => (await admin1.fetch(costs)).open_reservations
+        .find((h: {job_id: string}) => h.job_id === jobId);
+      let ready: Awaited<ReturnType<typeof hold>>, post: ReturnType<Client["fetch"]> | undefined;
+      const submit = () => admin1.fetch(reconcile, {
+        instance_id: ready.instance_id, reservation_id: ready.reservation_id, evidence_id: ready.evidence_id,
+      }, "POST", billingFirst ? 201 : 409).catch(error => { callbackError = error; });
+      const firstWriter = async () => {
+        const lost = await reclaimLate(jobId, "w20-racing-receipt");
+        assert.equal(lost.calls, fallback ? 1 : 0);
+        const initial = await hold();
+        assert.equal(initial.reconciliation_state, "evidence_required");
+        assert.equal(initial.leg, leg);
+        // Only the external statement line is synthetic. The reservation,
+        // recovery audit, requests and receipt are from the running services.
+        await pool.query(`insert into ai_reservation_billing_evidence (reservation_id,instance_id,recovery_audit_id,
+            provider_invoice_ref,provider_line_ref,line_sha256,billing_period,currency,outcome,billed_cents,verified_at)
+          values ($1,$2,$3,$4,'line-1',$5,$6,'USD',$7,$8,clock_timestamp())`, [
+          initial.reservation_id, initial.instance_id, initial.recovery_audit_id, "INV-" + jobId, sha256(key),
+          initial.period_month, cents ? "charged" : "confirmed_no_charge", cents,
+        ]);
+        ready = await hold();
+        assert.equal(ready.reconciliation_state, "ready");
+        await barrier.query("begin");
+        await barrier.query("select id from ai_budget_reservations where id=$1 for update", [ready.reservation_id]);
+        if (billingFirst) {
+          post = submit();
+          await waitFor(pid, 1);
+        }
+      };
+      failPrimary = fallback;
+      if (order !== "charge-first") breakResponse = leg;
+      duringCatalogCall = fallback ? async () => { duringCatalogCall = firstWriter; } : firstWriter;
+      const worker = workPoolOnce("translation_batch", { workerId: "w20-racing-receipt" })
+        .then(() => null, error => error);
+      try {
+        if (!billingFirst) {
+          // The receipt keeps the reservation unknown and appends a real
+          // invocation. Finance must re-read that fact after the row lock.
+          await waitFor(pid, 1);
+          post = submit();
+        }
+        await waitFor(pid, 2);
+      } finally {
+        await barrier.query("rollback");
+        barrier.release();
+        await Promise.all([post, worker]);
+        failPrimary = false;
+        breakResponse = undefined;
+        duringCatalogCall = undefined;
+      }
+      assert.ifError(callbackError);
+      assert.equal((await worker)?.code, "STALE_QUEUE_LEASE");
+      assert.ok(post);
+      const response = await post;
+      if (billingFirst) assert.equal(response.adjustment.billed_cents, cents);
+      else assert.equal(response.error.code, "AI_HOLD_NOT_OPEN");
+      assert.equal(await hold(), undefined);
+      const receipt = (await admin1.fetch("/staff/admin/ai/invocations")).invocations
+        .find((v: {attempt_key: string}) => v.attempt_key === key);
+      assert.equal(receipt.reservation_id, ready.reservation_id);
+      assert.equal(receipt.receipt_cost_status, order === "charge-first" ? "estimated" : "unknown_pending");
+      assert.equal(receipt.cost_status, billingFirst ? "reconciled" : "unknown_pending");
+      const closure = (await pool.query(`select r.status, r.settled_cents, d.evidence_id
+        from ai_budget_reservations r left join ai_cost_reconciliation_adjustments d on d.reservation_id=r.id
+        where r.id=$1`, [ready.reservation_id])).rows;
+      assert.deepEqual(closure, [{
+        status: billingFirst ? (cents ? "settled" : "released") : "unknown_pending",
+        settled_cents: billingFirst ? cents : null, evidence_id: billingFirst ? ready.evidence_id : null,
+      }]);
+      if (billingFirst) {
+        const duplicate = await admin1.fetch(reconcile, { instance_id: ready.instance_id, invocation_id: receipt.id,
+          billed_cents: cents, billing_period: ready.period_month }, "POST", 409);
+        assert.equal(duplicate.error.code, "AI_ATTEMPT_RECONCILED");
+      }
+      const after = await metrics();
+      assert.equal(after.total_calls, before.total_calls + (fallback ? 2 : 1));
+      assert.equal(after.estimated_cost_cents, before.estimated_cost_cents);
+      assert.equal(after.reconciled_billed_cents, before.reconciled_billed_cents + (billingFirst ? cents : 0));
+      assert.equal(after.unknown_pending_count, before.unknown_pending_count + (billingFirst ? 0 : 1));
+      assert.equal(after.unknown_reserved_cents, before.unknown_reserved_cents + (billingFirst ? 0 : ready.reserved_cents));
+      const job = await jobReceipt(jobId);
+      assert.equal(job.status, "unknown_outcome");
+      assert.equal(job.calls, fallback ? 2 : 1);
+      assert.equal(job.provider_calls, job.calls);
+      assert.equal(job.candidate_text, null);
+      assert.equal((await firstDelivery(jobId)).outcome_state, "unknown_outcome");
+      assert.equal((await labelsFor(draft.id))[0].translated_text, null);
+      assert.equal(aiCallCount, calls + job.calls);
+      assert.equal(fallbackCalls, backups + Number(fallback));
+    }
+  });
+
   await suite.test("T12: retaining general translation access after catalog role loss and retiring the prompt both fail closed",async()=>{
     const revoked=await blockedPair(tplAdmin,"revoked","防风棉服");
     const owner=(await jobReceipt(revoked.direct.ai_job_id)).created_by;
