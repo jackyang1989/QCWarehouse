@@ -280,9 +280,20 @@ export async function projectInstructionHolds(db: DB, tasks: Record<string, any>
   }
 }
 
-export async function assignedInstructionChecks(db:DB,taskId:string) {
-  const rows=(await db.query<{instruction_id:string;approved_version:number;delta:AssessedDelta; assigned:boolean}>(
-    `SELECT b.instruction_id,b.approved_version,b.approved_scope_snapshot->'proposed_scope_delta' delta,
+// Warehouse execution and report freezing must derive the same check key from
+// the approved binding, never recover identity by parsing a recorded key.
+export async function assignedInstructionProcedures(db:DB,taskIds:string[]) {
+  if (!taskIds.length) return [];
+  const rows=(await db.query<{
+    task_id:string; binding_id:string; instruction_id:string; instruction_no:string;
+    approved_version:number; source_version:number; delta:AssessedDelta; assigned:boolean;
+    acknowledged_task_revision:number|null; task_revision_after:number; acknowledged_at:Date|null;
+    item_id:string; expected_item_id:string; item_code:string; identified:boolean;
+  }>(
+    `SELECT b.task_id,b.id binding_id,b.instruction_id,i.public_no instruction_no,
+       b.approved_version,b.source_version,b.approved_scope_snapshot->'proposed_scope_delta' delta,
+       b.acknowledged_task_revision,b.task_revision_after,b.acknowledged_at,
+       a.item_id,a.expected_item_id,w.code item_code,w.identity_state='identified' identified,
        (i.status='applied' AND i.version=b.approved_version AND b.instruction_id=ANY(t.active_instruction_ids)
         AND t.order_line_id=b.order_line_id AND l.org_id=b.org_id AND l.order_id=b.order_id
         AND a.item_id::text=b.approved_scope_snapshot->'assigned_item'->>'item_id'
@@ -291,17 +302,25 @@ export async function assignedInstructionChecks(db:DB,taskId:string) {
      JOIN inspection_tasks t ON t.id=b.task_id
      JOIN order_lines l ON l.id=t.order_line_id
      LEFT JOIN order_line_item_links a ON a.id=t.assignment_id AND a.order_line_id=l.id AND a.org_id=l.org_id AND a.unlinked_at IS NULL
+     LEFT JOIN warehouse_items w ON w.id=a.item_id AND w.org_id=b.org_id
      LEFT JOIN order_inspection_instructions i ON i.id=b.instruction_id AND i.org_id=b.org_id AND i.order_id=b.order_id
-     WHERE b.task_id=$1 AND b.binding_mode='in_place_pre_inspection'
+     WHERE b.task_id=ANY($1::uuid[]) AND b.binding_mode='in_place_pre_inspection'
        AND b.approved_scope_snapshot->'proposed_scope_delta' ? 'fulfillment_checks'
-     ORDER BY b.applied_at,b.id`,[taskId])).rows;
-  return rows.flatMap(row=>{
-    guard(row.assigned, "INSTRUCTION_VERSION_STALE", "Review the sample assignment before completing the supplemental check.", 409);
-    const {add_modules,fulfillment_checks}=row.delta;
+     ORDER BY b.task_id,b.applied_at,b.id`,[taskIds])).rows;
+  return rows.flatMap(({delta,assigned,instruction_id,...binding})=>{
+    guard(assigned, "INSTRUCTION_VERSION_STALE", "Review the sample assignment before completing the supplemental check.", 409);
+    const {add_modules,fulfillment_checks}=delta;
     const typed=instructionDeltaSchema.parse({add_modules,fulfillment_checks});
     return (typed.fulfillment_checks??[]).map(({module_code,check})=>({
-      ...specialInspectionChecks({special_inspection_checks:[check]})[0],
-      key:`ins_${row.instruction_id.replaceAll("-","")}_${row.approved_version}_${module_code}`,
+      ...binding,module_code,
+      check:{
+        ...specialInspectionChecks({special_inspection_checks:[check]})[0],
+        key:`ins_${instruction_id.replaceAll("-","")}_${binding.approved_version}_${module_code}`,
+      },
     }));
   });
+}
+
+export async function assignedInstructionChecks(db:DB,taskId:string) {
+  return (await assignedInstructionProcedures(db,[taskId])).map(row=>row.check);
 }

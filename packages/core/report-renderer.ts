@@ -156,6 +156,7 @@ export interface CanonicalSectionBlock {
 }
 
 type CanonicalVisualObservation = {
+  additional_check?:true;
   sample_code: string; module_code: string; title: string; observation: string;
   method: string; limit: string; context: string[];
   photos: Array<{ evidence_id: string; original_sha256: string }>;
@@ -678,11 +679,63 @@ export function buildCanonicalRenderDocument(params: {
     ? (facts.inspection_results as Array<Record<string, unknown>>)
     : [];
   const includesWeighing = rawResults.some(result => result.weighing === true);
+  const rawEvidence = Array.isArray(facts.evidence_index)
+    ? (facts.evidence_index as Array<Record<string, unknown>>)
+    : [];
   const rawVisual = (Array.isArray(facts.visual_observations) ? facts.visual_observations : []) as Array<Record<string, any>>;
   const visualIds = new Set(rawVisual.map(row => row.result_id));
+  const byResult = new Map(rawResults.map(r=>[r.id,r]));
+  // Older facts may contain only an internal execution key. Such a record
+  // cannot authorize a new candidate, translation or revision. Published
+  // files are served as reviewed bytes, without calling this projection.
+  const reserved=(key:unknown)=>typeof key==="string" && key.startsWith("ins_");
+  const additionalIds=new Set(rawVisual.filter(row=>row.instruction).map(row=>row.result_id));
+  for (const result of rawResults) {
+    if (!reserved(result.item_key)) continue;
+    guard(additionalIds.has(result.id) && rawVisual.filter(row=>row.result_id===result.id).length===1 &&
+      byResult.get(result.id)===result,
+      "REPORT_QA_DRIFT_DETECTED","Recover the approved additional check before preparing a new candidate.",409);
+  }
+  const additionalPhotos = new Map<string,{title:string;key:string}>();
   const visualObservations = rawVisual.map((row): CanonicalVisualObservation => {
     const zh = locale === "zh-CN";
     const context: string[] = [];
+    if (row.instruction) {
+      const proof=row.instruction;
+      const result=byResult.get(row.result_id);
+      const task=tasks.find(t=>t.id===row.task_id);
+      const title=zh ? row.label_zh : row.label_en;
+      const method=zh ? row.method_zh : row.method_en;
+      guard(result && task && reserved(row.check_key) && row.item_code && proof.item_id &&
+        proof.binding_id && proof.acknowledged_at && proof.acknowledged_task_revision>=proof.task_revision_after &&
+        proof.source_version>0 && proof.approved_version>0 && row.label_en===result.point_label_en &&
+        row.label_zh===result.point_label_zh && task.item_code===row.item_code && task.warehouse_item_id===proof.item_id &&
+        result.task_id===task.id && result.item_code===row.item_code && result.component===row.component &&
+        result.item_key===row.check_key && result.attempt===proof.attempt && result.status==="RECORDED" &&
+        result.method===row.method_en && result.unit===proof.unit && proof.instruction_no && proof.approved_version &&
+        (proof.result_type==="number" ? typeof result.typed_value==="number" && Number.isFinite(result.typed_value)
+          : proof.result_type==="text" && typeof result.typed_value==="string" && result.typed_value.trim()) &&
+        title && method && Array.isArray(row.photos) && (!proof.requires_photo || row.photos.length),
+        "REPORT_QA_DRIFT_DETECTED","Reconcile the additional check with its final item record.",409);
+      for (const photo of row.photos) {
+        guard(!additionalPhotos.has(photo.evidence_id) && rawEvidence.some(e=>e.task_id===task.id &&
+          e.evidence_id===photo.evidence_id && e.original_sha256===photo.original_sha256 && e.media_kind==="photo"),
+          "REPORT_QA_DRIFT_DETECTED","Verify the linked original evidence for the additional check.",409);
+        additionalPhotos.set(photo.evidence_id,{title,key:row.check_key});
+      }
+      const key=`result:${row.task_id}:${row.component}:${row.check_key}`;
+      const value=typeof result.typed_value==="number" ? String(result.typed_value) : trMap.get(key+":typed_value");
+      const note=result.reason ? trMap.get(key+":reason") : null;
+      guard(value && (!result.reason || note),"REPORT_VARIANT_TRANSLATION_BLOCKED",
+        "Review the additional inspection observation in this language.",409);
+      context.push(zh ? `追加指令 ${proof.instruction_no} · 版本 ${proof.approved_version} · 最终记录 第 ${proof.attempt} 次`
+        : `Instruction ${proof.instruction_no} · v${proof.approved_version} · Final record: attempt ${proof.attempt}`);
+      if (note) context.push(note);
+      return {
+        additional_check:true, sample_code:row.item_code,module_code:row.module_code,title,method,
+        observation:[value,result.unit].filter(Boolean).join(" "),limit:"",context,photos:row.photos,
+      };
+    }
     if (row.color_conditions) {
       const { lighting, background, exposure, white_balance } = row.color_conditions;
       context.push(zh
@@ -900,18 +953,18 @@ export function buildCanonicalRenderDocument(params: {
     };
   });
 
-  const rawEvidence = Array.isArray(facts.evidence_index)
-    ? (facts.evidence_index as Array<Record<string, unknown>>)
-    : [];
   const purchasedClips = new Map((Array.isArray(facts.commercial_videos) ? facts.commercial_videos : [])
     .map(clip => [String(clip.evidence_id), {item_code:String(clip.item_code), demonstration:String(clip.demonstration),
       duration_ms:Number(clip.duration_ms), max_duration_sec:Number(clip.max_duration_sec)}]));
   const photos: CanonicalEvidenceRow[] = [];
   const videos: CanonicalEvidenceRow[] = [];
   for (const e of rawEvidence) {
+    const additional=additionalPhotos.get(String(e.evidence_id));
+    guard(!reserved(e.capture_key) || additional?.key===e.capture_key,
+      "REPORT_QA_DRIFT_DETECTED","Recover the item-level evidence for the approved additional check.",409);
     const row: CanonicalEvidenceRow = {
       evidence_id: String(e.evidence_id ?? ""),
-      capture_key: formatMissing(e.capture_key),
+      capture_key: additional?.title ?? formatMissing(e.capture_key),
       media_kind: String(e.media_kind ?? "photo"),
       purpose: formatMissing(e.evidence_purpose),
       original_sha256: formatMissing(e.original_sha256),
@@ -933,6 +986,11 @@ export function buildCanonicalRenderDocument(params: {
     else photos.push(row);
   }
 
+  for (const observation of visualObservations) {
+    if (!observation.additional_check || !observation.photos.length) continue;
+    const labels=observation.photos.map(photo=>"P"+String(photos.findIndex(p=>p.evidence_id===photo.evidence_id)+1).padStart(3,"0"));
+    observation.context.push((locale==="zh-CN"?"原图证据：":"Evidence: ")+labels.join(", "));
+  }
   const clipOrder = Array.from(purchasedClips.keys());
   videos.sort((a,b) => (a.clip?clipOrder.indexOf(a.evidence_id):clipOrder.length) -
     (b.clip?clipOrder.indexOf(b.evidence_id):clipOrder.length));
@@ -1083,8 +1141,14 @@ export function buildCanonicalRenderDocument(params: {
       photo_layout: sec.photo_layout,
     });
   }
-  if (visualObservations.length) {
-    const includesOtherAddOns = visualObservations.some(row => row.module_code !== "M03" && row.module_code !== "M04");
+  if (visualObservations.some(row=>row.additional_check)) {
+    includedKeys.push("approved_instruction_checks");
+    includedSections.push({key:"approved_instruction_checks",display_condition:"always",
+      title:locale==="zh-CN"?"已确认的追加检查":"Approved additional checks"});
+  }
+  const purchasedObservations=visualObservations.filter(row=>!row.additional_check);
+  if (purchasedObservations.length) {
+    const includesOtherAddOns = purchasedObservations.some(row => row.module_code !== "M03" && row.module_code !== "M04");
     includedKeys.push("purchased_visual_observations");
     includedSections.push({ key: "purchased_visual_observations", display_condition: "always",
       title: includesOtherAddOns ? (locale === "zh-CN" ? "加购专项检查" : "Purchased Add-on Checks")
@@ -1782,8 +1846,8 @@ export function renderReportHtml(
           ).join("") +
           `</tbody></table>`
         : `<p>${isZh ? "本报告无已记录的包装核查结果。" : "No packaging check results are recorded in this report."}</p>`;
-    } else if (sec.key === "purchased_visual_observations") {
-      body = (doc.visual_observations ?? []).map(row => `<article>
+    } else if (sec.key === "purchased_visual_observations" || sec.key === "approved_instruction_checks") {
+      body = (doc.visual_observations ?? []).filter(row=>Boolean(row.additional_check)===(sec.key==="approved_instruction_checks")).map(row => `<article>
         <h3>${escapeHtml(`${row.sample_code} · ${row.title}`)}</h3>
         <p>${escapeHtml(row.observation)}</p><p>${escapeHtml(row.method)}</p><p>${escapeHtml(row.limit)}</p>
         ${row.context.map(value => `<p>${escapeHtml(value)}</p>`).join("")}
@@ -2587,8 +2651,9 @@ export async function renderReportPdf(
             : "No packaging check results are recorded in this report.",
         );
       }
-    } else if (sec.key === "purchased_visual_observations") {
+    } else if (sec.key === "purchased_visual_observations" || sec.key === "approved_instruction_checks") {
       for (const row of doc.visual_observations ?? []) {
+        if (Boolean(row.additional_check)!==(sec.key==="approved_instruction_checks")) continue;
         ensureSpace(80);
         drawTextLines(`${row.sample_code} | ${row.title}`, { bold: true });
         for (const line of [row.observation, row.method, row.limit, ...row.context]) drawTextLines(line, { size: 8.2 });

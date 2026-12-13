@@ -356,6 +356,15 @@ export function BusinessReportQaDetail({
       : String(defaultTargetVar?.id ?? "");
 
   const facts=data.current_fact?.facts??{};
+  const additional:Row[]=(facts.visual_observations??[]).filter((row:Row)=>row.instruction);
+  const additionalName=(row:Row)=>[
+    row.instruction.instruction_no+" · v"+row.instruction.approved_version,
+    zh?row.label_zh:row.label_en,
+  ].join(" · ");
+  const evidenceName=(e:Row)=>{
+    const row=additional.find(r=>r.task_id===e.task_id && r.photos.some((photo:Row)=>photo.evidence_id===e.evidence_id));
+    return row?additionalName(row):e.capture_key??e.shot_code??e.kind;
+  };
   const sources:Row[]=data.translation_sources??[];
   const taskName=(id:string)=>{const task=factTasks.find(t=>t.id===id);return task?.item_code??task?.carton_code??say("Group inspection","组合检查");};
   const pointNames:Record<string,string>={
@@ -369,6 +378,8 @@ export function BusinessReportQaDetail({
       const title=field&&field!==display(field)?display(field):say("Report translation","报告译文");
       return [title,d.locale,[...d.formats].map((f:any)=>formatName(f)).join(" / ")].join(" · ");
     }
+    const procedure=additional.find(r=>r.result_id===d.id && r.task_id===d.task_id);
+    if (procedure) return [procedure.item_code,additionalName(procedure)].join(" · ");
     const label=(zh?d.point_label_zh:d.point_label_en) || pointNames[d.item_key] ||
       d.point_label_en || d.point_label_zh || String(d.item_key??d.defect_no??"").replaceAll("_"," ");
     return [d.item_code,label].filter(Boolean).join(" · ") || say("Report correction","报告修订");
@@ -384,7 +395,7 @@ export function BusinessReportQaDetail({
       if(e.media_kind==="video")continue;
       if(returnTargetType==="photo_edit_version"&&!e.latest_edit_version_id)continue;
       targets.push({ref:e.evidence_id,task:e.task_id,edit:e.latest_edit_version_id,
-        name:[taskName(e.task_id),e.capture_key??e.shot_code??e.kind,say("Photo ","照片 ")+(targets.length+1)].filter(Boolean).join(" · ")});
+        name:[taskName(e.task_id),evidenceName(e),say("Photo ","照片 ")+(targets.length+1)].filter(Boolean).join(" · ")});
     }
   }else if(returnTargetType==="customer_requirement"){
     for(const t of factTasks)targets.push({ref:t.item_code??t.carton_code??"customer_requirement",name:taskName(t.id),task:t.id});
@@ -420,7 +431,9 @@ export function BusinessReportQaDetail({
     if(source)return translationLabel(source);
     const ev=(facts.evidence_index??[]).find((e:Row)=>e.evidence_id===it.target_ref);
     const defect=(facts.defects??[]).find((d:Row)=>d.id===(it.defect_id??it.target_ref));
-    return [it.task_id?taskName(it.task_id):"",defect?.defect_no??it.defect_no??ev?.capture_key??it.item_key??
+    const procedure=additional.find(r=>r.task_id===it.task_id && r.check_key===(it.item_key??it.target_ref));
+    if (procedure) return [procedure.item_code,additionalName(procedure)].join(" · ");
+    return [it.task_id?taskName(it.task_id):"",defect?.defect_no??it.defect_no??(ev?evidenceName(ev):null)??it.item_key??
       (it.target_ref?.includes("-")&&it.target_ref.length>=36?display(it.target_type):it.target_ref)].filter(Boolean).join(" · ")||say("Unlabelled","未标注");
   };
   const allIssues=Object.values(issueBuckets).flat();
@@ -504,6 +517,18 @@ export function BusinessReportQaDetail({
         })}
       </div>
 
+      {additional.length>0&&<section>
+        <h3>{say("Approved additional checks","已确认的追加检查")}</h3>
+        <Table headers={[say("Item / instruction","实物 / 指令版本"),say("Method","检查方法"),
+          say("Final observation","最终记录"),say("Original photos","原图证据")]}
+          rows={additional.map(row=>{
+            const result=(facts.inspection_results??[]).find((r:Row)=>r.id===row.result_id && r.task_id===row.task_id);
+            const photos=row.photos.map((p:Row)=>p.original_sha256.slice(0,12));
+            return [[row.item_code,additionalName(row)].join(" · "),zh?row.method_zh:row.method_en,
+              result?[result.typed_value,result.unit,result.reason].filter(v=>v!==null && v!==undefined).join(" "):say("Check required","待核实"),
+              photos.length?"SHA-256 · "+photos.join(", "):say("No linked photo","未关联照片")];
+          })}/>
+      </section>}
       {(issueFilter!=="ALL"||allIssues.length>0)&&<Table
         headers={[say("Source","问题来源"),say("Related record","关联对象"),say("Check required","需核对内容")]}
         rows={((issueFilter==="ALL"?allIssues:data.filtered_issues)??[]).map((it:Row)=>[

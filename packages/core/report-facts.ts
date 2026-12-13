@@ -4,6 +4,8 @@ import { applyPaidScope, assertOriginalPaidScopeValid } from "./paid-scope-recov
 import { pendingQaReturnSql, reinspectionFacts, requireIndependentReinspectionQa } from "./report-reinspection";
 import { assignedCommercialVideos, commercialVideoDeliveries, loadCommercialVideoEvidence, purchasedCommercialVideos } from "./commercial-video";
 import { specialInspectionChecks } from "./special-inspection";
+import { assignedInstructionProcedures } from "./instruction-delta";
+import { freezeInstructionEvidence } from "./report-instruction-evidence";
 import { assignedCommercialPhotos, commercialPhotoEvidence, loadCommercialPhotos, purchasedCommercialPhotos } from "./commercial-photo";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -986,13 +988,25 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     guard(tasks.length === line.quantity && tasks.every(task => task.assignment_id), "REPORT_FACTS_INCOMPLETE",
       "Submit the approved special checks for each purchased item before freezing the full report.", 422);
   }
-  if (scopedMeasurement || scopedWeighing || scopedVisual.length || specialChecks.length) {
+  const taskIds = tasks.map((t) => t.id);
+  const procedures = await assignedInstructionProcedures(db, taskIds);
+  const checkAll = scopedMeasurement || scopedWeighing || scopedVisual.length || specialChecks.length;
+  if (checkAll || procedures.length) {
     for (const task of tasks) {
+      const bound=procedures.filter(row=>row.task_id===task.id);
+      if (!checkAll && !bound.length) continue;
+      if (bound.length) {
+        await resolveTaskWarehouseId(db,task.id,actor);
+        guard(!task.group_id && !task.carton_package_id && bound.every(row=>row.item_id===task.warehouse_item_id &&
+          row.item_code===task.item_code && task.compiled_modules.includes(row.module_code)),
+          "REPORT_FACTS_INCOMPLETE","Recover the approved item assignment for the additional check.",422);
+      }
       if (task.carton_package_id) await assertWarehouseAccess(db, actor, task.warehouse_id);
       guard(["SUBMITTED", "QA_APPROVED"].includes(task.state) && ((!scopedWeighing && !scopedVisual.length) || task.compiled_batch_id || task.carton_package_id), "REPORT_FACTS_INCOMPLETE",
         "Compile and submit each applicable inspection task before freezing its purchased checks.", 422);
       const completion = await evaluateCompleteness(db, {
-        ...task, content: line.template_content, line_attributes: line.attributes, commerce_cart_id: line.commerce_cart_id,
+        ...task, instruction_checks:bound.map(row=>row.check),
+        content: line.template_content, line_attributes: line.attributes, commerce_cart_id: line.commerce_cart_id,
         commercial_snapshot:line.commercial_snapshot,paid_at:line.paid_at,
       });
       guard(completion.ok, "REPORT_FACTS_INCOMPLETE",
@@ -1000,7 +1014,6 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     }
   }
 
-  const taskIds = tasks.map((t) => t.id);
   const photoTaskIds = tasks.filter(task => assignedCommercialPhotos({
     ...task, line_attributes:line.attributes, commerce_cart_id:line.commerce_cart_id,
   }).length && ["SUBMITTED","QA_APPROVED"].includes(task.state)).map(task => task.id);
@@ -1106,6 +1119,10 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       .map(({evidence_id,original_sha256}) => ({evidence_id,original_sha256})),
   }));
 
+  const additionalObservations = await freezeInstructionEvidence(db,procedures,rawResults);
+  const additionalByResult = new Map(additionalObservations.map(row=>[row.result_id,row]));
+  for (const row of additionalObservations) assertAllowedWording(row.label_en,row.label_zh,row.method_en,row.method_zh);
+
   const lineTolerances =
     line.attributes &&
     typeof line.attributes === "object" &&
@@ -1122,7 +1139,8 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     if (r.reason) assertAllowedWording(r.reason);
     if (typeof r.typed_value === "string") assertAllowedWording(r.typed_value);
 
-    const customerTol = suppliedTolerances[r.item_key] ?? null;
+    const additional = additionalByResult.get(r.id);
+    const customerTol = additional ? null : suppliedTolerances[r.item_key] ?? null;
     const numericVal = numericMeasurement(r.typed_value);
     const point = scopedMeasurement?.points.find(entry => entry.point_id === r.item_key);
     const matchingCode = point && input.report_kind === "golden_sample_matching"
@@ -1151,6 +1169,7 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
       item_key: r.item_key,
       ...(point ? { point_label_en: point.name_en, point_label_zh: point.name_zh } : {}),
       ...(matchingCode ? { item_code:matchingCode } : {}),
+      ...(additional ? { item_code:additional.item_code,point_label_en:additional.label_en,point_label_zh:additional.label_zh } : {}),
       ...(weighing ? { point_label_en: weighing.label, point_label_zh: weighing.zh, weighing: true } : {}),
       component: r.component,
       attempt: r.attempt,
@@ -1296,11 +1315,18 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
         and (m.id=any($4::uuid[]) or (m.kind='shot' and (
           (m.result_id is null and (m.shot_code is not null or m.point_code is not null)) or r.id=any($5::uuid[]))))
       order by m.task_id,m.id`,[taskIds,line.org_id,line.order_id,
-        [...commercialPhotos.map(p=>p.evidence_id),...[...visualObservations,...specialObservations].flatMap(r=>r.photos.map(p=>p.evidence_id))],
+        [...commercialPhotos.map(p=>p.evidence_id),...[...visualObservations,...specialObservations,...additionalObservations].flatMap(r=>r.photos.map(p=>p.evidence_id))],
         inspectionResults.map(r=>r.id)])).rows;
   for(const photo of extraPhotos) {
     if(!evidenceIndex.some(row=>row.evidence_id===photo.evidence_id)) evidenceIndex.push({...photo,
       latest_edit_version_id:null,latest_rendered_sha256:null});
+  }
+  for (const row of additionalObservations) {
+    for (const photo of row.photos) {
+      guard(evidenceIndex.some(e=>e.evidence_id===photo.evidence_id && e.task_id===row.task_id &&
+        e.media_kind==="photo" && e.original_sha256===photo.original_sha256),
+        "REPORT_FACTS_INCOMPLETE","Recover the original photo linked to this additional check.",422);
+    }
   }
   // A defect may point to a specifically approved edit, not the most recent
   // draft. Pin that exact derivative and keep the source digest separately.
@@ -1853,8 +1879,8 @@ export async function freezeReportFacts(db: DB, actor: Actor, rawInput: unknown)
     })),
     inspection_results: inspectionResults,
     ...(diagrams.length?{measurement_diagrams:diagrams}:{}),
-    ...(visualObservations.length || specialObservations.length
-      ? { visual_observations:[...visualObservations,...specialObservations] } : {}),
+    ...(visualObservations.length || specialObservations.length || additionalObservations.length
+      ? { visual_observations:[...visualObservations,...specialObservations,...additionalObservations] } : {}),
     ...(commercialPhotos.length ? { commercial_photos: commercialPhotos } : {}),
     defects,
     ...(commercialVideos.length ? { commercial_videos:commercialVideos } : {}),

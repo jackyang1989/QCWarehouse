@@ -5,6 +5,8 @@ import { after, before, test } from "node:test";
 import Stripe from "stripe";
 import sharp from "sharp";
 import { resetTestPublicSchema } from "./_helpers/reset-public-schema";
+import { extractPdfText } from "./_helpers/pdf-inspection";
+import { inspectCandidate } from "./_helpers/review-rendered-candidate";
 
 const target = process.env.TEST_DATABASE_URL;
 assert(target, "Set TEST_DATABASE_URL to an isolated qcw_test database.");
@@ -210,8 +212,17 @@ class Client {
     return { status: res.status, body: data };
   }
 
-  async shot() {
-    const bytes = await sharp({ create: { width: 100, height: 80, channels: 3, background: "#175294" } }).png().toBuffer();
+  async fetchRaw(path:string) {
+    const cookie=[...this.jar].map(([k,v])=>k+"="+v).join("; ");
+    const response=await handle(new Request(appOrigin+"/api/v1"+path,{headers:{cookie}}),path.split("?")[0]);
+    assert.equal(response.status,200,path);
+    return {buffer:Buffer.from(await response.arrayBuffer()), headers:response.headers};
+  }
+
+  async shot(background="#175294") {
+    const fixture=sharp({ create: { width: 100, height: 80, channels: 3, background } });
+    if (background==="#186048") fixture.withExif({IFD0:{Artist:"QCW-W44-TEST-METADATA"}});
+    const bytes = await fixture.png().toBuffer();
     const form = new FormData();
     form.set("photo", new Blob([new Uint8Array(bytes)], { type: "image/png" }), "w44-fixture.png");
     form.set("kind", "shot");
@@ -327,6 +338,7 @@ async function createCompiledOrderFixture(opts?: {
   label?: string;
   withCompiledTasks?: boolean;
   withPublishedReport?: boolean;
+  bilingual?: boolean;
   taskAState?: "READY" | "IN_PROGRESS" | "SUBMITTED";
 }) {
   const withCompiledTasks = opts?.withCompiledTasks ?? true;
@@ -341,8 +353,8 @@ async function createCompiledOrderFixture(opts?: {
   await pool.query(
     `INSERT INTO orders (
        id, public_no, org_id, created_by, state, revision, price_cents, currency, paid_at,
-       sla_due_at, merchant_instance_id, legal_entity_id, submission_snapshot
-     ) VALUES ($1, $2, $3, $4, $5, 1, 8000, 'USD', now(), $6, $7, $8, $9::jsonb)`,
+       sla_due_at, merchant_instance_id, legal_entity_id, submission_snapshot, commercial_snapshot
+     ) VALUES ($1, $2, $3, $4, $5, 1, 8000, 'USD', now(), $6, $7, $8, $9::jsonb, $10::jsonb)`,
     [
       orderId,
       publicNo,
@@ -353,6 +365,7 @@ async function createCompiledOrderFixture(opts?: {
       merchantW44Id,
       legalEntityId,
       JSON.stringify({ label: opts?.label ?? "W44", lines: [] }),
+      opts?.bilingual ? JSON.stringify({report_locale_set:["en-US","zh-CN"],primary_report_locale:"en-US"}) : null,
     ],
   );
   await pool.query(
@@ -943,7 +956,7 @@ test("T44-2: Rejects duplicate apply, cancelled/unapproved/unpaid instructions, 
 });
 
 test("T44-3 (32-P / CART-04 / T108 / I18N09 / AI13): Staff complexity proposal, semantic fact guard, platform-error zero-fee & Stripe settlement -> apply", async () => {
-  const fx = await createCompiledOrderFixture({ label: "T44-3" });
+  const fx = await createCompiledOrderFixture({ label: "T44-3", bilingual:true });
 
   // 1. Semantic fact protection rejects mismatched numbers/USD amounts (422 TRANSLATION_FACT_INTEGRITY_FAILED)
   const factErr = await whAdminAClient.fetch(
@@ -1144,6 +1157,10 @@ test("T44-3 (32-P / CART-04 / T108 / I18N09 / AI13): Staff complexity proposal, 
   assert.equal((await inspectorAClient.fetch(path + "/submit", { revision: noPhoto.revision }, "POST", 409))
     .body.error.code, "INSPECTION_INCOMPLETE");
 
+  const freezePath="/staff/reports/business/freeze";
+  const scope={order_line_id:fx.lineAId,report_kind:"product_inspection"};
+  const premature=await inspectorAClient.fetch(freezePath,scope,"POST",422);
+  assert.equal(premature.body.error.code,"REPORT_FACTS_INCOMPLETE");
   const results = [];
   for (const member of detail.components) {
     for (const check of detail.content.checks.filter((c: any) => c.required)) {
@@ -1152,7 +1169,7 @@ test("T44-3 (32-P / CART-04 / T108 / I18N09 / AI13): Staff complexity proposal, 
         item_key: check.key, component: member.id, attempt: 1, status: "RECORDED", method: check.method, is_final: true,
         typed_value: check.key === procedure.key ? result.typed_value : check.type === "number" ? 12 : check.type === "boolean" ? false : "Observed",
         ...(check.unit ? { unit: check.unit } : {}),
-        ...(check.evidence ? { evidence_ids: [await inspectorAClient.shot()] } : {}),
+        ...(check.evidence ? { evidence_ids: [await inspectorAClient.shot(check.key===procedure.key ? "#186048" : undefined)] } : {}),
       });
     }
   }
@@ -1187,6 +1204,137 @@ test("T44-3 (32-P / CART-04 / T108 / I18N09 / AI13): Staff complexity proposal, 
     "POST",
     409,
   );
+
+  // Continue on the paid, acknowledged and submitted item above, not fabricated facts.
+  // Use the ordinary test-only private_files path. W54 exercises the external adapter on loopback.
+  const templates=(await createStaff("template_admin","w44-tpl",[whAId])).client;
+  const seeded=await templates.fetch("/staff/admin/report-templates/seed",{},"POST",201);
+  for (const t of seeded.body.templates) {
+    const url="/staff/admin/report-templates/versions/"+t.version_id;
+    await templates.fetch(url+"/submit",{});
+    await reviewerClient.fetch(url+"/publish",{});
+  }
+  const frozen=(await inspectorAClient.fetch(freezePath,scope,"POST",201)).body;
+  const facts=frozen.fact_version.facts;
+  const observations=facts.visual_observations.filter((o:any)=>o.instruction);
+  const submitted=results.filter(r=>r.item_key===procedure.key);
+  assert.equal(observations.length,submitted.length);
+  assert.equal(facts.tasks.length,1);
+  assert.equal(facts.tasks[0].id,fx.taskAId);
+  for (const observed of observations) {
+    const input=submitted.find(r=>r.component===observed.component)!;
+    const final=facts.inspection_results.find((r:any)=>r.id===observed.result_id);
+    assert.equal(observed.item_code,fx.itemACode);
+    assert.equal(observed.instruction.binding_id,appliedPaid.body.task_bindings[0].id);
+    assert.equal(observed.instruction.approved_version,appliedPaid.body.task_bindings[0].approved_version);
+    assert(observed.instruction.acknowledged_at);
+    assert.equal(observed.instruction.attempt,final.attempt);
+    assert.equal(final.task_id,fx.taskAId);
+    assert.equal(final.typed_value,result.typed_value);
+    assert.equal(final.tolerance,null);
+    assert.equal(final.point_label_en,"Hidden zipper and lining");
+    assert.equal(final.point_label_zh,"暗袋拉链及内衬");
+    assert.deepEqual(observed.photos.map((p:any)=>p.evidence_id),input.evidence_ids);
+    const [photo]=observed.photos;
+    const original=(await pool.query(
+      `select encode(sha256(f.data),'hex') digest from media_assets m join private_files f on f.key=m.object_key
+        where m.id=$1 and m.result_id=$2 and m.item_id=$3 and m.task_id=$4 and m.component=$5 and m.point_code=$6`,
+      [photo.evidence_id,final.id,observed.instruction.item_id,fx.taskAId,final.component,procedure.key])).rows[0];
+    assert.equal(photo.original_sha256,original.digest);
+  }
+  const base="/staff/reports/business/"+frozen.business_report.id;
+  const qa=(await reviewerClient.fetch(base+"/qa-workbench")).body;
+  assert.equal(qa.current_fact.id,frozen.fact_version.id);
+  assert.equal(frozen.variants.length,4);
+  const translations=qa.translation_sources.filter((r:any)=>r.text_en && !r.text_zh).map((r:any)=>{
+    const text:Record<string,string>={
+      [result.typed_value]:"内衬未卡入拉链齿。",Observed:"已观察记录",
+      "Not applicable for item attributes":"不适用于该实物属性",
+    };
+    assert(text[r.text_en],"An additional source translation must be reviewed: "+r.field);
+    return {source_key:r.source_key,source_text:r.text_en,translated_text:text[r.text_en],source_kind:"human"};
+  });
+  const reviewed=new Map<string,Buffer>();
+  const {executeReportRenderJobIsolated}=await import("../packages/core/report-renderer");
+  for(const variant of frozen.variants) {
+    const zh=variant.locale==="zh-CN";
+    const route="/staff/reports/variants/"+variant.id;
+    if (zh) {
+      assert.equal(variant.render_status,"pending_translation");
+      await inspectorAClient.fetch(route+"/render-jobs",{},"POST",422);
+      await inspectorAClient.fetch(route+"/translations",{translations});
+    }
+    const job=(await inspectorAClient.fetch(route+"/render-jobs",{},"POST",201)).body.job;
+    const executed=await executeReportRenderJobIsolated(job.id,{workerId:"test:w44-report"});
+    assert.equal(executed.status,"succeeded",JSON.stringify(executed.job?.error_code));
+    const candidate=await inspectCandidate(reviewerClient,variant.id);
+    const {buffer}=await reviewerClient.fetchRaw("/staff/reports/render-artifacts/"+candidate.render_artifact_id+"/download");
+    const text=variant.artifact_kind==="pdf" ? await extractPdfText(buffer) : buffer.toString("utf8");
+    const compact=text.replace(/\s+/g,"");
+    for(const field of [fx.itemACode!,observations[0].instruction.instruction_no,
+      zh?"已确认的追加检查":"Approved additional checks",zh?"暗袋拉链及内衬":"Hidden zipper and lining",
+      zh?procedure.method_zh:procedure.method,zh?"内衬未卡入拉链齿。":result.typed_value,
+      observations[0].photos[0].original_sha256]) assert(compact.includes(field.replace(/\s+/g,"")),field);
+    assert(!text.includes("ins_") && !text.includes(fx.itemBCode!));
+    await reviewerClient.fetch(route+"/qa-review",{...candidate,decision:"approve"});
+    reviewed.set(variant.id,buffer);
+  }
+  const expected_candidates=[...reviewed].map(([variant_id,bytes])=>({
+    variant_id,sha256:createHash("sha256").update(bytes).digest("hex"),
+  }));
+  const released=(await reviewerClient.fetch(base+"/publish-release",{
+    expected_fact_version_id:qa.current_fact.id,expected_candidates,
+  })).body.release;
+  const proofs=[];
+  assert.equal(released.published_variants_manifest.length,4);
+  for(const entry of released.published_variants_manifest) {
+    const bytes=reviewed.get(entry.variant_id)!;
+    assert.equal(createHash("sha256").update(bytes).digest("hex"),entry.sha256);
+    const file=`/me/business-reports/${frozen.business_report.id}/file?locale=${entry.locale}&format=${entry.artifact_kind==="pdf"?"pdf":"html"}`;
+    const delivered=await custA.client.fetchRaw(file);
+    assert(delivered.buffer.equals(bytes));
+    const candidate=expected_candidates.find(c=>c.variant_id===entry.variant_id)!;
+    assert(["en-US","zh-CN"].includes(entry.locale) && ["pdf","online_document"].includes(entry.artifact_kind));
+    proofs.push({name:`w44-${entry.locale}.${entry.artifact_kind==="pdf"?"pdf":"html"}`,bytes,
+      candidate_sha256:candidate.sha256,published_sha256:entry.sha256,
+      downloaded_sha256:createHash("sha256").update(delivered.buffer).digest("hex")});
+    await custB.client.fetch(file,undefined,"GET",404);
+  }
+  // The warehouse digest covers the retained file (verified above). The
+  // customer gets full-resolution, metadata-free JPEG pixels, not a raw file.
+  const swatch=await sharp({create:{width:100,height:80,channels:3,background:"#186048"}}).png().toBuffer();
+  const display=await sharp(swatch).jpeg({quality:96,chromaSubsampling:"4:4:4"}).toBuffer();
+  const displaySha=createHash("sha256").update(display).digest("hex");
+  for (const row of observations) for (const image of row.photos) {
+    const evidence=`/me/report-facts/${frozen.fact_version.id}/evidence/${image.evidence_id}`;
+    const opened=await custA.client.fetchRaw(evidence);
+    assert.equal(opened.headers.get("content-type"),"image/jpeg");
+    assert.equal(opened.headers.get("cache-control"),"private, no-store");
+    assert.notEqual(displaySha,image.original_sha256);
+    assert.equal(createHash("sha256").update(opened.buffer).digest("hex"),displaySha);
+    assert.deepEqual(opened.buffer,display);
+    const meta=await sharp(opened.buffer).metadata();
+    assert.deepEqual([meta.width,meta.height,meta.exif,meta.xmp,meta.iptc],[100,80,undefined,undefined,undefined]);
+    assert(!opened.buffer.includes("QCW-W44-TEST-METADATA"));
+    const pixels=await sharp(opened.buffer).raw().toBuffer();
+    assert(pixels.every((v,i)=>Math.abs(v-[24,96,72][i%3])<=2));
+    await custB.client.fetch(evidence,undefined,"GET",404);
+  }
+  if (process.env.QCW_CAPTURE_REPORT_FIXTURES==="1") {
+    // Only these synthetic W44 bytes, in an empty operator-prepared local directory.
+    const {realpathSync,readdirSync,writeFileSync}=await import("node:fs");
+    const {resolve}=await import("node:path");
+    const output=resolve(".next/qc-report-review");
+    assert.equal(realpathSync(output),output);
+    assert.deepEqual(readdirSync(output),[]);
+    assert.equal(new Set(proofs.map(p=>p.name)).size,4);
+    const manifest=proofs.map(({name,bytes,...digests})=>{
+      writeFileSync(resolve(output,name),bytes,{flag:"wx",mode:0o600});
+      return {name,...digests};
+    });
+    writeFileSync(resolve(output,"w44-manifest.json"),JSON.stringify(manifest,null,2)+"\n",{flag:"wx",mode:0o600});
+  }
+  assert.equal((await inspectorAClient.fetch(`/staff/inspection-tasks/${fx.taskBId}`)).body.revision,1);
 });
 
 test("T44-4: In-progress non-overwrite retest binding preserves results; published report enforces explicit post_publish_revision_queue without mutating published task/results/report", async () => {

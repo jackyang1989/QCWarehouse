@@ -1788,8 +1788,10 @@ export async function submitReport(db:DB,actor:Actor,id:string,rev:number,ids:st
   }
   const sections=[];
   for(const t of tasks) {
-    if (t.carton_package_id || assignedCommercialPhotos(t).length || assignedCommercialVideos(t).length || (t.commerce_cart_id && specialInspectionChecks(t.line_attributes).length)) {
-      await assertWarehouseAccess(db,actor,t.warehouse_id);
+    await loadInstructionChecks(db,t);
+    if (t.instruction_checks?.length || t.carton_package_id || assignedCommercialPhotos(t).length || assignedCommercialVideos(t).length || (t.commerce_cart_id && specialInspectionChecks(t.line_attributes).length)) {
+      if (t.instruction_checks?.length) await inspectionTaskWarehouse(db,t.id,actor);
+      else await assertWarehouseAccess(db,actor,t.warehouse_id);
       const completion = await evaluateCompleteness(db,t);
       guard(completion.ok, "REPORT_INCOMPLETE", completion.missing[0]?.hint ?? "Complete the purchased carton inspection.", 422);
     }

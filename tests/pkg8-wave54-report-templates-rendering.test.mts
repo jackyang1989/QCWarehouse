@@ -849,6 +849,44 @@ test("T54-4 (Large-Batch Multi-Page A4 Pagination & Golden Sample Matching Callo
   assert(gsTxt.includes("callout_checked_out") && gsTxt.includes("chest_width_cm"));
 });
 
+test("Historical supplemental records cannot generate new PDF or HTML without frozen approval and evidence",async()=>{
+  const {getDefaultReportTemplateSpecs}=await import("../packages/core/report-templates");
+  const {sha256Canonical}=await import("../packages/core/report-facts");
+  const {buildCanonicalRenderDocument,prepareReportIllustrations,renderReportHtml,renderReportPdf}=
+    await import("../packages/core/report-renderer");
+  const template={...getDefaultReportTemplateSpecs().find(t=>t.template_kind==="product_inspection")!,
+    version_id:randomUUID(),version_no:1,semantic_version:"w54-private-fixture",config_hash:sha256Canonical("w54")};
+  const item_key=`ins_${randomUUID().replaceAll("-","")}_1_supplement_fixture`;
+  const task={id:randomUUID(),item_code:"W54-A",warehouse_item_id:randomUUID(),compiled_modules:["supplement_fixture"]};
+  const result={id:randomUUID(),task_id:task.id,component:"main",item_key,attempt:1,status:"RECORDED",
+    typed_value:"Source observation with no verified translation",method:"Source only"};
+  const oldPhoto={task_id:task.id,evidence_id:randomUUID(),media_kind:"photo",capture_key:item_key,
+    evidence_purpose:"inspection_shot",original_sha256:sha256Canonical("synthetic")};
+  for (const legacy of [
+    {inspection_results:[result],evidence_index:[]},
+    {inspection_results:[],evidence_index:[oldPhoto]},
+    {inspection_results:[result],evidence_index:[oldPhoto],visual_observations:[
+      {result_id:result.id,task_id:task.id,photos:[],label_en:"Unknown",label_zh:"未知"},
+    ]},
+  ]) {
+    const facts={report_kind:"product_inspection",scope:{order_public_no:"TEST-W54"},tasks:[task],...legacy};
+    const factHash=sha256Canonical(facts);
+    for(const locale of ["zh-CN","en-US"] as const) {
+      for(const format of ["pdf","html"]) {
+        await assert.rejects(async()=>{
+          const {document,source_document_hash}=buildCanonicalRenderDocument({
+            template,locale,facts,factHash,factVersion:1,factVersionId:randomUUID(),
+          });
+          const images=await prepareReportIllustrations(document,facts);
+          return format==="pdf" ? renderReportPdf(document,source_document_hash,images)
+            : renderReportHtml(document,source_document_hash,images);
+        },{code:"REPORT_QA_DRIFT_DETECTED"},locale+" "+format);
+      }
+    }
+    assert.equal(sha256Canonical(facts),factHash);
+  }
+});
+
 test("T54-5 (Out-of-TX Worker Pool, Unified S3 Object Storage, Terminal Job 409 & Historical Publish Freeze)", async () => {
   // Freeze Wave 53 facts with pinned template v2 semantic_version ("tpl-product-inspection@2.0.0")
   const freezeRes = await inspectorA.client.fetch(
